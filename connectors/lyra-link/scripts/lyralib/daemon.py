@@ -80,7 +80,8 @@ def run(handle, once=False):
   _log(handle, f'daemon start pid={os.getpid()} claude_pid={pid}')
   models = model_adapter.ModelControl(handle, cfg, log=lambda msg: _log(handle, msg),
                                       is_busy=lambda: activity.turn_running(pid),
-                                      turn_lock=lambda: activity.turn_lock(pid))
+                                      turn_lock=lambda: activity.turn_lock(pid),
+                                      current_status=lambda: status.read(cfg.get('status_file'))[0])
   stop = {'flag': False}
   signal.signal(signal.SIGTERM, lambda *_a: stop.update(flag=True))
   while not stop['flag']:

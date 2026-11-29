@@ -200,11 +200,15 @@ def _alive_hook(paths_or_claim, now=None, started=None):
   return pid if procwatch.is_alive(pid) else None
 
 
-def kill_hook(paths_or_claim, started=None):
-  """Stop a recorded hook's process tree (its own session/process group) and wait for it."""
+def kill_hook(paths_or_claim, started=None, then=None):
+  """Stop a recorded hook's process tree (its own session/process group) and wait for it.
+  `then()` runs between the signal and the wait (stopping a still-running runner lets the killed
+  hook be reaped). True when no recorded hook is left running."""
   pid = _alive_hook(paths_or_claim, started=started)
   if not pid:
-    return
+    if then:
+      then()
+    return True
   try:
     if os.name == 'posix':
       os.killpg(pid, signal.SIGKILL)
@@ -213,9 +217,12 @@ def kill_hook(paths_or_claim, started=None):
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
   except OSError:
     pass
+  if then:
+    then()
   deadline = time.monotonic() + KILL_WAIT_SEC
   while procwatch.is_alive(pid) and time.monotonic() < deadline:
     time.sleep(0.05)
+  return not procwatch.is_alive(pid)
 
 
 def _clear(paths, *keys):
@@ -286,16 +293,24 @@ def apply_config(cfg, desired_model, desired_effort, request_id=None, gate=None,
   # ii. Watchdog: a runner past its own limit is stopped together with the hook's whole tree.
   try:
     proc.wait(timeout=SWITCH_TIMEOUT_SEC + RUNNER_GRACE_SEC)
+    stalled = False
   except subprocess.TimeoutExpired:
-    kill_hook({'hook_pid': paths['hook_pid']})
-    stop_runner()
-    return finish({'ok': False, 'error': 'switch runner stalled; it and its hook were stopped', 'model': None,
-                   'effort': None})
-  result = store.read_json(paths['result'])
-  finish(None)
-  if not isinstance(result, dict):
-    return {'ok': False, 'error': 'switch runner left no result', 'model': None, 'effort': None}
-  return result_record(result, desired_model, desired_effort)
+    stalled = True
+  result = None if stalled else store.read_json(paths['result'])
+  if isinstance(result, dict):
+    finish(None)
+    return result_record(result, desired_model, desired_effort)
+  # iii. No result: the runner stalled or died, and its hook may still be running. The hook's pid
+  #      record is kept until its whole tree is verified gone; then the caller reconciles what may
+  #      already have taken effect (`interrupted`). If it cannot be stopped, nothing is cleared,
+  #      so recovery and turn admission keep waiting for it (`unstopped`).
+  stopped = kill_hook({'hook_pid': paths['hook_pid']}, then=stop_runner if stalled else None)
+  why = 'switch runner stalled' if stalled else 'switch runner exited without a result'
+  if not stopped:
+    return {'ok': False, 'interrupted': True, 'unstopped': True, 'model': None, 'effort': None,
+            'error': f'{why}; its hook is still running'}
+  return finish({'ok': False, 'interrupted': True, 'model': None, 'effort': None,
+                 'error': f'{why}; it and its hook were stopped'})
 
 
 def runner_alive(claim, now=None):
@@ -353,15 +368,18 @@ class ModelControl:
   """
 
   def __init__(self, handle, cfg, discover=discover_catalog, apply=apply_config, clock=time.time, log=None,
-               is_busy=None, turn_lock=None):
+               is_busy=None, turn_lock=None, current_status=None):
     """`is_busy()` reads the live turn state; `turn_lock()` returns activity.turn_lock for the
-    owner. Without them (tests, other runtimes) the switch relies on the check-in's busy flag."""
+    owner. Without them (tests, other runtimes) the switch relies on the check-in's busy flag.
+    `current_status()` reads the session's model and effort now (the statusline snapshot), used
+    to reconcile a switch whose outcome is unknown."""
     self.cfg = {**cfg, 'handle': handle}
     self.handle = handle
     self._discover, self._apply, self._clock = discover, apply, clock
     self._log = log or (lambda msg: None)
     self._is_busy = is_busy or (lambda: False)
     self._turn_lock = turn_lock or (lambda: contextlib.nullcontext(activity.Gate(True)))
+    self._current_status = current_status or (lambda: None)
     self.pending = self._discover(self.cfg)         # reported with the first check-in
     self.sent = None
     self.discovered_at = clock()
@@ -462,6 +480,23 @@ class ModelControl:
     self._ack(client, rid, record['status'], error=record.get('error'), model=record.get('model'),
               effort=record.get('effort'))
 
+  def _reconcile(self, model, effort, reported, error):
+    """The record for a switch whose outcome is unknown: applied when the session now runs the
+    desired model (id or label) and effort, else failed with `error`."""
+    try:
+      now = self._current_status()
+    except Exception:  # noqa: BLE001  an unreadable snapshot counts as no evidence
+      now = None
+    current = now if isinstance(now, dict) and now.get('model') else (reported if isinstance(reported, dict) else {})
+    names = {model}
+    for catalog in (self.sent, self.pending):
+      entry = next((m for m in (catalog or {}).get('models') or [] if m.get('id') == model), None)
+      if entry:
+        names.add(entry.get('label'))
+    if current.get('model') in names and (effort is None or current.get('effort') == effort):
+      return {'status': 'applied', 'error': None, 'model': model, 'effort': effort}
+    return {'status': 'failed', 'model': None, 'effort': None, 'error': error}
+
   def _recover(self, client, rid, req, reported):
     """A claim left at applying by an earlier controller. It is never run again. Under the turn
     lock (on POSIX a surviving runner still holds it), a live runner is waited for; afterwards its
@@ -487,17 +522,8 @@ class ModelControl:
         record = {'status': 'applied' if out['ok'] else 'failed', 'error': out['error'], 'model': out['model'],
                   'effort': out['effort']}
       else:
-        names = {model}
-        for catalog in (self.sent, self.pending):
-          entry = next((m for m in (catalog or {}).get('models') or [] if m.get('id') == model), None)
-          if entry:
-            names.add(entry.get('label'))
-        reported = reported if isinstance(reported, dict) else {}
-        if reported.get('model') in names and (effort is None or reported.get('effort') == effort):
-          record = {'status': 'applied', 'error': None, 'model': model, 'effort': effort}
-        else:
-          record = {'status': 'failed', 'model': None, 'effort': None,
-                    'error': 'interrupted: the connector stopped during the switch; it was not repeated'}
+        record = self._reconcile(model, effort, reported,
+                                 'interrupted: the connector stopped during the switch; it was not repeated')
       self._remember(rid, record)
       self._drop_result(claim)
     self._finish(client, rid, record)
@@ -563,8 +589,17 @@ class ModelControl:
           self._remember(rid, claim)           # only once this is on disk may the hook start
         result = self._apply(self.cfg, model, effort, request_id=rid, gate=gate, on_spawn=spawned,
                              work_dir=str(work))
-        record = {'status': 'applied' if result.get('ok') else 'failed', 'error': result.get('error'),
-                  'model': result.get('model'), 'effort': result.get('effort')}
+        if result.get('unstopped'):
+          # Its hook could not be stopped: the claim and its pid record stay, so turn admission and
+          # recovery keep waiting for that hook instead of anything being reported now.
+          self._log(f"model config {rid}: {result.get('error')}")
+          return
+        if result.get('interrupted'):
+          # The hook was stopped mid-switch: whatever it already changed decides the outcome.
+          record = self._reconcile(model, effort, reported, f"interrupted: {result.get('error')}")
+        else:
+          record = {'status': 'applied' if result.get('ok') else 'failed', 'error': result.get('error'),
+                    'model': result.get('model'), 'effort': result.get('effort')}
         self._remember(rid, record)
         self._drop_result(claim)
     self._finish(client, rid, record)

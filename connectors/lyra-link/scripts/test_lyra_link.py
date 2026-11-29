@@ -677,9 +677,9 @@ class ModelAdapterTests(Base):
       'time.sleep(60)                     # stalls: never enforces its own time limit\n', encoding='utf-8')
     seen = {}
     real_kill = model_adapter.kill_hook
-    def spy(claim, started=None):
+    def spy(claim, started=None, then=None):
       seen['pid'] = (store.read_json(claim.get('hook_pid')) or {}).get('pid')
-      return real_kill(claim, started)
+      return real_kill(claim, started, then)
     with patch.object(model_adapter, 'RUNNER', fake), patch.object(model_adapter, 'SWITCH_TIMEOUT_SEC', 1), \
         patch.object(model_adapter, 'RUNNER_GRACE_SEC', 0.5), patch.object(model_adapter, 'kill_hook', spy):
       started = time.monotonic()
@@ -693,6 +693,58 @@ class ModelAdapterTests(Base):
     while procwatch.is_alive(seen['pid']) and time.time() < deadline:
       time.sleep(0.05)
     self.assertFalse(procwatch.is_alive(seen['pid']), 'the hook tree is gone before the gate is released')
+
+  def test_a_runner_killed_mid_switch_never_lets_its_hook_switch_late(self):
+    import signal
+    kill = getattr(signal, 'SIGKILL', signal.SIGTERM)          # TerminateProcess on Windows
+    hook_code = ('import os, sys, time\n'
+                 'runtime, release, early = sys.argv[1], sys.argv[2], sys.argv[3] == "1"\n'
+                 'def switch():\n'
+                 '  open(runtime, "w").write(os.environ["LYRA_DESIRED_MODEL"])\n'
+                 'if early:\n'
+                 '  switch()\n'
+                 'while not os.path.exists(release):\n'
+                 '  time.sleep(0.02)\n'
+                 'if not early:\n'
+                 '  switch()\n')
+    # i. Blocked before it switches: failed, and still model-a after the next prompt.
+    # ii. Switched to model-b before the runner died: applied, never a false failed.
+    for early, expected, final in ((False, 'failed', 'model-a'), (True, 'applied', 'model-b')):
+      runtime = Path(self.tmp) / f'runtime-{int(early)}.txt'
+      runtime.write_text('model-a', encoding='utf-8')
+      release = Path(self.tmp) / f'release-{int(early)}'
+      hook = self.py(hook_code) + [str(runtime), str(release), '1' if early else '0']
+      mc = model_adapter.ModelControl(
+        'worker', {'switch_cmd': hook}, discover=lambda cfg, **kw: dict(self.OFFERED),
+        turn_lock=lambda: activity.turn_lock(SELF),
+        current_status=lambda: {'model': runtime.read_text(encoding='utf-8').strip(), 'effort': 'high'})
+      c, rid = FakeModelClient(), f'mc_runner_{int(early)}'
+      worker = threading.Thread(target=mc.after_checkin, args=(c, self.directive(rid)),
+                                kwargs={'busy': False, 'sent_catalog': False})
+      worker.start()
+      claim, hook_pid, deadline = {}, None, time.time() + 15
+      while time.time() < deadline:
+        claim = mc.ledger().get(rid) or {}
+        rec = store.read_json(claim['hook_pid_path']) if claim.get('hook_pid_path') else None
+        hook_pid = rec.get('pid') if isinstance(rec, dict) else None
+        switched = runtime.read_text(encoding='utf-8').strip() == 'model-b'
+        if claim.get('runner_pid') and hook_pid and procwatch.is_alive(hook_pid) and switched == early:
+          break
+        time.sleep(0.02)
+      self.assertTrue(claim.get('runner_pid') and hook_pid, claim)
+      os.kill(claim['runner_pid'], kill)                       # only the runner dies; the controller lives
+      worker.join(20)
+      self.assertFalse(worker.is_alive())
+      self.assertEqual([a[1] for a in c.acks], ['applying', expected])
+      if not early:
+        self.assertEqual(c.acks[-1][4], 'interrupted: switch runner exited without a result; it and its hook were stopped')
+      self.assertFalse(procwatch.is_alive(hook_pid), 'the hook tree was stopped before anything was reported')
+      # iii. The next turn starts and the hook's blocker is released: nothing switches late.
+      self.prompt_hook()
+      release.write_text('go', encoding='utf-8')
+      time.sleep(0.5)
+      self.assertEqual(runtime.read_text(encoding='utf-8').strip(), final)
+      self.prompt_hook('Stop')
 
   def test_daemon_reports_the_catalog_and_waits_for_turn_end(self):
     store.write_json(store.link_path('worker'), {'status': 'linked', 'claude_pid': SELF})
