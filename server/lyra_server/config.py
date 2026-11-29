@@ -104,6 +104,9 @@ class Settings:
   remember_me_days: int = 30
   session_idle_hours: int = 12
   max_body_bytes: int = 65536
+  # /checkin and /me/model-catalog may carry a full model catalog (64 models with long
+  # localized text is several hundred KB once JSON-escaped); other routes keep max_body_bytes.
+  max_catalog_body_bytes: int = 1024 * 1024
   max_attachment_bytes: int = 10 * 1024 * 1024
   max_avatar_bytes: int = 512 * 1024
   max_attachments_per_message: int = 4

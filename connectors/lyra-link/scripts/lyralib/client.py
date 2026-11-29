@@ -103,11 +103,12 @@ class Client:
   def model_catalog(self, catalog):
     return self.request('PUT', '/api/v1/me/model-catalog', {'model_catalog': catalog}, timeout=15, retries=0)
 
-  def model_config_ack(self, request_id, status, error=None, model=None, effort=None):
-    # Repeating an ack with the same status is a no-op on the server, so retries are safe.
+  def model_config_ack(self, request_id, status, error=None, model=None, effort=None, timeout=None):
+    # Repeating an ack with the same status is a no-op on the server, so retries are safe;
+    # a short `timeout` (under the turn lock) also means no retry.
     return self.request('POST', '/api/v1/me/model-config/ack',
                         {'request_id': request_id, 'status': status, 'error': error, 'model': model,
-                         'effort': effort}, timeout=15, retries=1)
+                         'effort': effort}, timeout=timeout or 15, retries=0 if timeout else 1)
 
   def teammates(self):
     return self.request('GET', '/api/v1/teammates')

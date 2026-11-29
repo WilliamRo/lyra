@@ -4,9 +4,12 @@
 #   (config.json keys catalog_cmd / catalog_file) and a configured hook
 #   (switch_cmd) performs the switch. Without them the agent reports
 #   {"hot_switch": false, "models": [], "source": "unavailable"}.
-#   Busy-turn invariant: a directive is never applied while a turn runs.
+#   Busy-turn invariant: a directive is never applied while a turn runs, and a
+#   turn is never admitted while a switch runs (activity.turn_lock).
+#   At most once: a request id whose switch started is never switched again.
 # =============================================================================
 
+import contextlib
 import json
 import math
 import os
@@ -22,6 +25,7 @@ from .client import LyraError
 
 CATALOG_TIMEOUT_SEC = 20
 SWITCH_TIMEOUT_SEC = 60
+APPLYING_ACK_TIMEOUT_SEC = 5        # held under the turn lock, so kept short
 REDISCOVER_SEC = 600
 LEDGER_KEEP = 50
 
@@ -33,6 +37,11 @@ def _argv(value):
   if isinstance(value, list) and value and all(isinstance(a, str) and a for a in value):
     return list(value)
   return None
+
+
+def _decode(raw):
+  """Subprocess output as text; hooks may print any bytes."""
+  return raw.decode('utf-8', 'replace') if isinstance(raw, (bytes, bytearray)) else (raw or '')
 
 
 def unavailable():
@@ -107,11 +116,11 @@ def discover_catalog(cfg):
   for source, spec in attempts:
     try:
       if source == 'catalog_cmd':
-        out = subprocess.run(spec, shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        out = subprocess.run(spec, shell=False, stdin=subprocess.DEVNULL, capture_output=True,
                              timeout=CATALOG_TIMEOUT_SEC)
         if out.returncode != 0:
           continue
-        raw = json.loads(out.stdout)
+        raw = json.loads(_decode(out.stdout))
       else:
         raw = json.loads(Path(spec).expanduser().read_text(encoding='utf-8'))
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -126,25 +135,27 @@ def discover_catalog(cfg):
   return unavailable()
 
 
-def apply_config(cfg, desired_model, desired_effort):
-  """Run the configured switch hook (shell=False) with LYRA_DESIRED_MODEL, LYRA_DESIRED_EFFORT
-  and LYRA_HANDLE. A JSON object on its stdout may report the model/effort actually applied."""
+def apply_config(cfg, desired_model, desired_effort, request_id=None):
+  """Run the configured switch hook (shell=False) with LYRA_DESIRED_MODEL, LYRA_DESIRED_EFFORT,
+  LYRA_HANDLE and LYRA_REQUEST_ID (so a hook can be idempotent per request). A JSON object on
+  its stdout may report the model/effort actually applied."""
   argv = _argv(cfg.get('switch_cmd'))
   if not argv:
     return {'ok': False, 'error': 'no switch_cmd is configured', 'model': None, 'effort': None}
   env = {**os.environ, 'LYRA_DESIRED_MODEL': desired_model or '', 'LYRA_DESIRED_EFFORT': desired_effort or '',
-         'LYRA_HANDLE': cfg.get('handle') or ''}
+         'LYRA_HANDLE': cfg.get('handle') or '', 'LYRA_REQUEST_ID': request_id or ''}
   try:
-    out = subprocess.run(argv, shell=False, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+    out = subprocess.run(argv, shell=False, env=env, stdin=subprocess.DEVNULL, capture_output=True,
                          timeout=SWITCH_TIMEOUT_SEC)
   except (OSError, subprocess.SubprocessError) as e:
     return {'ok': False, 'error': f'switch hook did not run: {e}'[:240], 'model': None, 'effort': None}
+  stdout, stderr = _decode(out.stdout), _decode(out.stderr)
   if out.returncode != 0:
-    detail = (out.stderr or '').strip() or (out.stdout or '').strip() or f'exit status {out.returncode}'
+    detail = stderr.strip() or stdout.strip() or f'exit status {out.returncode}'
     return {'ok': False, 'error': detail[-240:], 'model': None, 'effort': None}
   applied = {'model': desired_model, 'effort': desired_effort}
   try:
-    reported = json.loads(out.stdout) if (out.stdout or '').strip() else None
+    reported = json.loads(stdout) if stdout.strip() else None
   except ValueError:
     reported = None
   if isinstance(reported, dict):
@@ -152,6 +163,18 @@ def apply_config(cfg, desired_model, desired_effort):
       if isinstance(reported.get(key), str) and reported[key].strip():
         applied[key] = reported[key].strip()
   return {'ok': True, 'error': None, **applied}
+
+
+def withdrawn(catalog, model, effort):
+  """Why the current catalog no longer allows this switch, or None when it still does."""
+  if not isinstance(catalog, dict) or catalog.get('hot_switch') is not True:
+    return 'withdrawn: this session no longer offers hot switching'
+  entry = next((m for m in catalog.get('models') or [] if m.get('id') == model), None)
+  if entry is None:
+    return f'withdrawn: {model} is no longer offered'
+  if effort is not None and effort not in (entry.get('efforts') or []):
+    return f'withdrawn: {model} no longer offers effort {effort}'
+  return None
 
 
 def _content(catalog):
@@ -165,11 +188,16 @@ def ledger_path(handle):
 class ModelControl:
   """Daemon-side model control: which catalog to report and how far each directive has gone."""
 
-  def __init__(self, handle, cfg, discover=discover_catalog, apply=apply_config, clock=time.time, log=None):
+  def __init__(self, handle, cfg, discover=discover_catalog, apply=apply_config, clock=time.time, log=None,
+               is_busy=None, turn_lock=None):
+    """`is_busy()` reads the live turn state; `turn_lock()` returns activity.turn_lock for the
+    owner. Without them (tests, other runtimes) the switch relies on the check-in's busy flag."""
     self.cfg = {**cfg, 'handle': handle}
     self.handle = handle
     self._discover, self._apply, self._clock = discover, apply, clock
     self._log = log or (lambda msg: None)
+    self._is_busy = is_busy or (lambda: False)
+    self._turn_lock = turn_lock or (lambda: contextlib.nullcontext(None))
     self.pending = self._discover(self.cfg)         # reported with the first check-in
     self.sent = None
     self.discovered_at = clock()
@@ -194,7 +222,8 @@ class ModelControl:
     """The server refused the catalog (422): report the safe unavailable catalog instead."""
     self.pending = unavailable()
 
-  def after_checkin(self, client, response, busy, sent_catalog):
+  def after_checkin(self, client, response, busy, sent_catalog, reported=None):
+    """`reported` is the check-in's status (model, effort) used to settle an interrupted switch."""
     if sent_catalog:
       self.sent, self.pending = self.pending, None
     control = response.get('model_control') if isinstance(response, dict) else None
@@ -212,7 +241,7 @@ class ModelControl:
         self._log(f'model catalog refresh not reported: {e}')
         self.pending = fresh
     if isinstance(control.get('request'), dict):
-      self.handle_request(client, control['request'], busy)
+      self.handle_request(client, control['request'], busy, reported)
 
   # --- directives ----------------------------------------------------------
 
@@ -235,16 +264,43 @@ class ModelControl:
         self.ledger.pop(old, None)
     store.write_json(ledger_path(self.handle), self.ledger)
 
-  def handle_request(self, client, req, busy):
+  def _finish(self, client, rid, record):
+    self._remember(rid, record)
+    self.waiting.discard(rid)
+    self._log(f"model config {rid}: {record['status']} {record.get('error') or ''}".strip())
+    self._ack(client, rid, record['status'], error=record.get('error'), model=record.get('model'),
+              effort=record.get('effort'))
+
+  def _settle_interrupted(self, client, rid, req, reported):
+    """A switch for `rid` started but its result was never recorded (crash or restart). It is never
+    run again: if the session now reports the desired model and effort it counts as applied,
+    otherwise it fails as interrupted."""
+    model, effort = req.get('desired_model'), req.get('desired_effort')
+    names = {model}
+    for catalog in (self.sent, self.pending):
+      entry = next((m for m in (catalog or {}).get('models') or [] if m.get('id') == model), None)
+      if entry:
+        names.add(entry.get('label'))
+    reported = reported if isinstance(reported, dict) else {}
+    if reported.get('model') in names and (effort is None or reported.get('effort') == effort):
+      record = {'status': 'applied', 'error': None, 'model': model, 'effort': effort}
+    else:
+      record = {'status': 'failed', 'model': None, 'effort': None,
+                'error': 'interrupted: the connector stopped during the switch; it was not repeated'}
+    self._finish(client, rid, record)
+
+  def handle_request(self, client, req, busy, reported=None):
     rid = req.get('request_id')
     if not rid:
       return
     done = self.ledger.get(rid)
     if done:
-      # Already applied or failed here, but the server has not recorded it: resend the result only.
       if done['status'] in ('applied', 'failed'):
+        # Recorded here, but the server has not heard: resend the result only.
         self._ack(client, rid, done['status'], error=done.get('error'), model=done.get('model'),
                   effort=done.get('effort'))
+      elif done['status'] == 'applying':
+        self._settle_interrupted(client, rid, req, reported)
       return
     if busy is not False:
       # Busy-turn invariant: never switch during a turn (or when the turn state is unknown).
@@ -252,13 +308,32 @@ class ModelControl:
         if self._ack(client, rid, 'pending_turn_end'):
           self.waiting.add(rid)
       return
-    if not self._ack(client, rid, 'applying'):
-      return
-    result = self._apply(self.cfg, req.get('desired_model'), req.get('desired_effort'))
-    record = {'status': 'applied' if result.get('ok') else 'failed', 'error': result.get('error'),
-              'model': result.get('model'), 'effort': result.get('effort')}
-    self._remember(rid, record)
-    self.waiting.discard(rid)
-    self._log(f"model config {rid}: {record['status']} {record.get('error') or ''}".strip())
-    self._ack(client, rid, record['status'], error=record['error'], model=record['model'],
-              effort=record['effort'])
+    model, effort = req.get('desired_model'), req.get('desired_effort')
+    # The current catalog, read before taking the turn lock (a catalog command may be slow).
+    catalog = self._discover(self.cfg)
+    self.discovered_at = self._clock()
+    if _content(catalog) != _content(self.sent):
+      self.pending = catalog
+    with self._turn_lock() as held:
+      if held is False:
+        return                                  # a prompt is being admitted: next check-in
+      if self._is_busy():
+        return                                  # a turn started after the idle sample
+      try:
+        client.model_config_ack(rid, 'applying', timeout=APPLYING_ACK_TIMEOUT_SEC)
+      except LyraError as e:
+        if e.status == 409:
+          self._remember(rid, {'status': 'dropped', 'reason': e.code})
+        self._log(f'model config ack applying for {rid} not accepted: {e}')
+        return
+      problem = withdrawn(catalog, model, effort)
+      if problem:
+        record = {'status': 'failed', 'error': problem, 'model': None, 'effort': None}
+      else:
+        # Recorded before the side effect, so a crash during it is settled, never replayed.
+        self._remember(rid, {'status': 'applying', 'model': model, 'effort': effort})
+        result = self._apply(self.cfg, model, effort, request_id=rid)
+        record = {'status': 'applied' if result.get('ok') else 'failed', 'error': result.get('error'),
+                  'model': result.get('model'), 'effort': result.get('effort')}
+        self._remember(rid, record)
+    self._finish(client, rid, record)

@@ -161,7 +161,8 @@ MODEL_CONFIG_RANK = {'queued': 0, 'pending_turn_end': 1, 'applying': 2, 'applied
 MODEL_ACK_STATUSES = ('pending_turn_end', 'applying', 'applied', 'failed')
 MODEL_CONFIG_FIELDS = ('request_id', 'desired_model', 'desired_effort', 'apply_when', 'status', 'error',
                        'requested_by_principal_id', 'requested_at', 'updated_at', 'acked_at',
-                       'applied_model', 'applied_effort', 'catalog_refresh_requested_at')
+                       'applied_model', 'applied_effort', 'catalog_refresh_requested_at',
+                       'confirmed_model', 'confirmed_effort')
 
 
 def _catalog_text(value, field, limit, required=False):
@@ -931,8 +932,31 @@ class RegistryMixin:
     cleared = reported and c.execute(
       'UPDATE agent_model_config SET catalog_refresh_requested_at=NULL, updated_at=? '
       'WHERE principal_id=? AND catalog_refresh_requested_at IS NOT NULL', (now, pid)).rowcount > 0
-    if cleared or _catalog_content(old) != _catalog_content(new):
+    changed = _catalog_content(old) != _catalog_content(new)
+    if cleared or changed:
       self.events.append(c, 'principal', id=pid, action='model_catalog_updated')
+    if changed:
+      self._withdraw_unsupported(c, pid, loads(new), now)
+
+  def _withdraw_unsupported(self, c, pid, catalog, now):
+    """Fail a queued or pending_turn_end request whose model, effort or hot switching the agent's
+    new catalog no longer offers (an applying one is settled by the connector itself)."""
+    row = c.execute('SELECT * FROM agent_model_config WHERE principal_id=?', (pid,)).fetchone()
+    if row is None or row['status'] not in ('queued', 'pending_turn_end'):
+      return
+    entry = _find_model(catalog, row['desired_model']) if isinstance(catalog, dict) else None
+    if not isinstance(catalog, dict) or catalog.get('hot_switch') is not True:
+      problem = 'the agent no longer offers hot switching'
+    elif entry is None or entry.get('id') != row['desired_model']:
+      problem = f"the agent no longer offers {row['desired_model']}"
+    elif row['desired_effort'] is not None and row['desired_effort'] not in entry.get('efforts', []):
+      problem = f"{row['desired_model']} no longer offers effort {row['desired_effort']}"
+    else:
+      return
+    c.execute("UPDATE agent_model_config SET status='failed', error=?, updated_at=? WHERE principal_id=?",
+              (f'withdrawn: {problem}', now, pid))
+    self.events.append(c, 'principal', id=pid, action='model_config_updated',
+                       request_id=row['request_id'], status='failed')
 
   def report_model_catalog(self, principal, data):
     """PUT /me/model-catalog with {"model_catalog": <catalog | null>}."""
@@ -1005,12 +1029,12 @@ class RegistryMixin:
       reported = loads(row['status'], {}) if row is not None else {}
       cur = c.execute('SELECT * FROM agent_model_config WHERE principal_id=?', (pid,)).fetchone()
       pending = cur if cur is not None and cur['status'] in MODEL_CONFIG_ACTIVE else None
-      # The current model: a pending request, else what the agent reports, else what was last applied.
-      last = cur if cur is not None and cur['status'] == 'applied' else None
+      # The current model: a pending request, else what the agent reports, else the last one an
+      # applied ack confirmed (kept across later cancelled, failed or replaced requests).
       current_model = ((pending['desired_model'] if pending else None) or reported.get('model')
-                       or (last['applied_model'] if last else None))
+                       or (cur['confirmed_model'] if cur is not None else None))
       current_effort = ((pending['desired_effort'] if pending else None) or reported.get('effort')
-                        or (last['applied_effort'] if last else None))
+                        or (cur['confirmed_effort'] if cur is not None else None))
       target = _find_model(catalog, wanted['model'] or current_model)
       if target is None:
         raise ApiError(422, 'unknown_model', "the model is not in this agent's reported catalog",
@@ -1093,11 +1117,13 @@ class RegistryMixin:
     if cur in ('applied', 'failed', 'cancelled') or MODEL_CONFIG_RANK[st] < MODEL_CONFIG_RANK.get(cur, 0):
       raise ApiError(409, 'invalid_transition', f'a {cur} request cannot move to {st}', current_status=cur)
     applied = st == 'applied'
+    model = (vals['model'] or row['desired_model']) if applied else None
+    effort = (vals['effort'] or row['desired_effort']) if applied else None
     c.execute('UPDATE agent_model_config SET status=?, error=?, acked_at=?, updated_at=?, applied_model=?, '
-              'applied_effort=? WHERE principal_id=?',
-              (st, vals['error'] if st == 'failed' else None, now, now,
-               (vals['model'] or row['desired_model']) if applied else None,
-               (vals['effort'] or row['desired_effort']) if applied else None, pid))
+              'applied_effort=?, confirmed_model=CASE WHEN ? THEN ? ELSE confirmed_model END, '
+              'confirmed_effort=CASE WHEN ? THEN ? ELSE confirmed_effort END WHERE principal_id=?',
+              (st, vals['error'] if st == 'failed' else None, now, now, model, effort,
+               applied, model, applied, effort, pid))
     self.events.append(c, 'principal', id=pid, action='model_config_updated', request_id=rid, status=st)
     return self._model_config_view(
       c.execute('SELECT * FROM agent_model_config WHERE principal_id=?', (pid,)).fetchone())

@@ -316,7 +316,9 @@ CREATE TABLE IF NOT EXISTS agent_model_config (
   acked_at REAL,
   applied_model TEXT,
   applied_effort TEXT,
-  catalog_refresh_requested_at REAL
+  catalog_refresh_requested_at REAL,
+  confirmed_model TEXT,             -- last model/effort an applied ack confirmed; survives new,
+  confirmed_effort TEXT             -- cancelled and failed requests
 );
 CREATE TABLE IF NOT EXISTS infra_nodes (
   id INTEGER PRIMARY KEY,

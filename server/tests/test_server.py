@@ -2835,6 +2835,88 @@ class StageFiveDModelTests(ServerCase):
     self.api(a, 'POST', 'me/model-config/ack', {'request_id': rid, 'status': 'pending_turn_end'})
     self.assertEqual(self.api(o, 'DELETE', path)['model_config']['status'], 'cancelled')
 
+  def test_a_withdrawn_choice_fails_the_pending_request(self):
+    o = self.owner()
+    path = lambda a: f'admin/principals/{a.pid}/model-config'
+    only_a = {**self.CATALOG, 'models': self.CATALOG['models'][:1]}
+    other_effort = {**self.CATALOG, 'models': [self.CATALOG['models'][0],
+                                               {'id': 'model-b', 'efforts': ['other'], 'default_effort': 'other'}]}
+    for name, catalog, via_put, error in [
+        ('hot', {**self.CATALOG, 'hot_switch': False}, False, 'withdrawn: the agent no longer offers hot switching'),
+        ('model', only_a, True, 'withdrawn: the agent no longer offers model-b'),
+        ('effort', other_effort, False, 'withdrawn: model-b no longer offers effort standard'),
+        ('null', None, True, 'withdrawn: the agent no longer offers hot switching')]:
+      a = self.switchable(o, 'mcw' + name, busy=True)
+      rid = self.api(o, 'PUT', path(a), {'model': 'model-b'})['model_config']['request_id']
+      self.assertEqual(self.app.model_config_view(a.pid)['status'], 'pending_turn_end')
+      before = self.app.events.latest_id()
+      if via_put:
+        control = self.api(a, 'PUT', 'me/model-catalog', {'model_catalog': catalog})['model_control']
+      else:
+        control = self.checkin(a, status={'busy': True}, model_catalog=catalog)['model_control']
+      view = self.app.model_config_view(a.pid)
+      self.assertEqual((view['status'], view['error']), ('failed', error), name)
+      self.assertIsNone(control['request'], name)
+      self.assertIn({'id': a.pid, 'action': 'model_config_updated', 'request_id': rid, 'status': 'failed'},
+                    self.events(before), name)
+    # i. A catalog that still offers the choice keeps it; an applying request is left to the connector.
+    a = self.switchable(o, 'mcwkeep', busy=True)
+    rid = self.api(o, 'PUT', path(a), {'model': 'model-b'})['model_config']['request_id']
+    self.checkin(a, status={'busy': True}, model_catalog={**self.CATALOG, 'source': 'other-cli'})
+    self.assertEqual(self.app.model_config_view(a.pid)['status'], 'pending_turn_end')
+    self.api(a, 'POST', 'me/model-config/ack', {'request_id': rid, 'status': 'applying'})
+    self.checkin(a, status={'busy': False}, model_catalog=only_a)
+    self.assertEqual(self.app.model_config_view(a.pid)['status'], 'applying')
+
+  def test_the_confirmed_model_survives_cancelled_and_failed_requests(self):
+    o = self.owner()
+    a = self.switchable(o, 'mcconf')
+    path = f'admin/principals/{a.pid}/model-config'
+    ack = lambda rid, status, **kw: self.api(a, 'POST', 'me/model-config/ack', {'request_id': rid, 'status': status, **kw})
+    first = self.api(o, 'PUT', path, {'model': 'model-a', 'effort': 'low'})['model_config']['request_id']
+    ack(first, 'applying')
+    ack(first, 'applied')
+    # i. The agent stops reporting status.model; B is queued, then cancelled.
+    self.checkin(a, status={'busy': False})
+    self.api(o, 'PUT', path, {'model': 'model-b'})
+    self.api(o, 'DELETE', path)
+    view = self.app.model_config_view(a.pid)
+    self.assertEqual((view['status'], view['confirmed_model'], view['confirmed_effort']), ('cancelled', 'model-a', 'low'))
+    got = self.api(o, 'PUT', path, {'effort': 'medium'})['model_config']
+    self.assertEqual((got['desired_model'], got['desired_effort']), ('model-a', 'medium'))
+    self.assertEqual(self.board_agent(o, a.pid)['model_config']['confirmed_model'], 'model-a')
+    # ii. A failed request keeps it too; the next applied ack replaces it.
+    ack(got['request_id'], 'applying')
+    ack(got['request_id'], 'failed', error='hook exited 1')
+    third = self.api(o, 'PUT', path, {'effort': 'high'})['model_config']
+    self.assertEqual((third['desired_model'], third['confirmed_model'], third['confirmed_effort']),
+                     ('model-a', 'model-a', 'low'))
+    fourth = self.api(o, 'PUT', path, {'model': 'model-b'})['model_config']['request_id']
+    ack(fourth, 'applying')
+    ack(fourth, 'applied', model='model-b', effort='standard')
+    view = self.app.model_config_view(a.pid)
+    self.assertEqual((view['confirmed_model'], view['confirmed_effort']), ('model-b', 'standard'))
+
+  def test_a_full_size_localized_catalog_fits_the_check_in(self):
+    o = self.owner()
+    a = self.agent(o, 'mcbig')
+    wide = '\U0001F600'                  # one character, 12 bytes once JSON-escaped as ASCII
+    models = [{'id': f'{i:02d}' + wide * 126, 'label': wide * 128, 'description': wide * 160,
+               'efforts': [f'{j:02d}' + wide * 30 for j in range(16)], 'default_effort': '00' + wide * 30}
+              for i in range(64)]
+    catalog = {'hot_switch': True, 'source': wide * 64, 'models': models}
+    body = {'instance_id': 'inst-mcbig', 'modes': ['queue'], 'status': {'busy': False}, 'model_catalog': catalog}
+    self.assertGreater(len(json.dumps(body).encode('utf-8')), 8 * 65536)
+    st, got = a.call('POST', '/api/v1/checkin', body)
+    self.assertEqual(st, 200, got.get('error') if isinstance(got, dict) else got)
+    self.assertEqual(len(self.app.presence_view(a.pid)['model_catalog']['models']), 64)
+    st, got = a.call('PUT', '/api/v1/me/model-catalog', {'model_catalog': catalog})
+    self.assertEqual(st, 200)
+    # i. Other routes keep max_body_bytes; the catalog routes stop at max_catalog_body_bytes.
+    self.assertEqual((self.settings.max_body_bytes, self.settings.max_catalog_body_bytes), (65536, 1024 * 1024))
+    st, got = o.call('POST', '/api/v1/messages', {'to': a.pid, 'body': 'x' * 66000})
+    self.assertEqual((st, got['error']), (413, 'body_too_large'))
+
   def test_backup_restore_and_v6_upgrade_keep_model_state(self):
     o = self.owner()
     a = self.switchable(o, 'mcbak')

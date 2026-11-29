@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -124,11 +125,15 @@ class FakeModelClient:
     self.acks, self.catalogs, self.checkins = [], [], []
     self.refuse = refuse or {}
     self.response = {}
+    self.on_ack = None
+    self.fail_checkins = []          # errors raised by the next check-ins, in order
 
-  def model_config_ack(self, request_id, status, error=None, model=None, effort=None):
+  def model_config_ack(self, request_id, status, error=None, model=None, effort=None, timeout=None):
     if status in self.refuse:
       raise self.refuse[status]
     self.acks.append((request_id, status, model, effort, error))
+    if self.on_ack:
+      self.on_ack(status)
     return {'model_config': {}}
 
   def model_catalog(self, catalog):
@@ -136,7 +141,9 @@ class FakeModelClient:
     return {'ok': True}
 
   def checkin(self, payload):
-    self.checkins.append(payload)
+    self.checkins.append(dict(payload))
+    if self.fail_checkins:
+      raise self.fail_checkins.pop(0)
     return self.response
 
 
@@ -217,15 +224,23 @@ class ModelAdapterTests(Base):
     model_adapter.apply_config({'switch_cmd': f'{sys.executable} -c pass ; touch {marker}'}, 'm', None)
     self.assertFalse(marker.exists())
 
-  def control(self, result=None):
+  OFFERED = {'hot_switch': True, 'source': 'fake', 'models': [
+    {'id': 'model-a', 'label': 'Model A', 'efforts': []},
+    {'id': 'model-b', 'label': 'Model B', 'efforts': ['low', 'high']}]}
+
+  def control(self, result=None, catalog=None, **kw):
     self.discovered, self.applied = 0, []
+    self.offered = catalog or self.OFFERED
     def discover(cfg):
       self.discovered += 1
-      return {'hot_switch': True, 'models': [{'id': 'model-a'}], 'source': 'fake', 'updated_at': float(self.discovered)}
-    def apply(cfg, model, effort):
+      return {**self.offered, 'updated_at': float(self.discovered)}
+    def apply(cfg, model, effort, request_id=None):
       self.applied.append((cfg['handle'], model, effort))
+      if kw.get('during_apply'):
+        kw['during_apply']()
       return result or {'ok': True, 'error': None, 'model': model, 'effort': effort}
-    return model_adapter.ModelControl('worker', {}, discover=discover, apply=apply)
+    return model_adapter.ModelControl('worker', {}, discover=discover, apply=apply,
+                                      is_busy=kw.get('is_busy'), turn_lock=kw.get('turn_lock'))
 
   @staticmethod
   def directive(rid='mc_1', status='queued'):
@@ -287,9 +302,133 @@ class ModelAdapterTests(Base):
     mc.catalog_rejected()
     self.assertEqual(mc.decorate({})['model_catalog']['source'], 'unavailable')
 
+  def prompt_hook(self, event='UserPromptSubmit'):
+    return activity.handle_hook(json.dumps({'hook_event_name': event, 'session_id': 's1'}), pid=SELF)
+
+  def test_turn_admission_and_switching_are_mutually_exclusive(self):
+    lock = lambda: activity.turn_lock(SELF)
+    # i. While a prompt is being admitted (the lock is held), nothing is acked or switched.
+    with activity.turn_lock(SELF) as held:
+      self.assertTrue(held)
+      mc, c = self.control(turn_lock=lock, is_busy=lambda: False), FakeModelClient()
+      mc.after_checkin(c, self.directive('mc_t1'), busy=False, sent_catalog=False)
+      self.assertEqual((self.applied, c.acks), ([], []))
+    # ii. A turn that started after the idle sample aborts the switch before 'applying'.
+    self.prompt_hook()
+    mc, c = self.control(turn_lock=lock, is_busy=lambda: activity.turn_running(SELF)), FakeModelClient()
+    mc.after_checkin(c, self.directive('mc_t2'), busy=False, sent_catalog=False)
+    self.assertEqual((self.applied, c.acks), ([], []))
+    # iii. A prompt submitted while the switch runs waits for it to finish, then starts its turn.
+    self.prompt_hook('Stop')
+    order, threads = [], []
+    def submit():
+      self.prompt_hook()
+      order.append('turn admitted')
+    def during_apply():
+      t = threading.Thread(target=submit)
+      t.start()
+      threads.append(t)
+      time.sleep(0.3)
+      order.append('switch finished')
+    mc, c = self.control(turn_lock=lock, is_busy=lambda: activity.turn_running(SELF),
+                         during_apply=during_apply), FakeModelClient()
+    mc.after_checkin(c, self.directive('mc_t3'), busy=False, sent_catalog=False)
+    threads[0].join(10)
+    self.assertEqual(order, ['switch finished', 'turn admitted'])
+    self.assertEqual([a[1] for a in c.acks], ['applying', 'applied'])
+    self.assertEqual(activity.gate(SELF)['state'], 'busy')
+    # iv. A lock that is never released cannot stall a prompt: after the wait it proceeds.
+    with patch.object(activity, 'TURN_LOCK_WAIT_SEC', 0.2), activity.turn_lock(SELF):
+      started = time.monotonic()
+      self.assertEqual(self.prompt_hook()['state'], 'busy')
+      self.assertLess(time.monotonic() - started, 5)
+
+  def test_a_withdrawn_choice_is_never_switched(self):
+    first = self.OFFERED['models'][0]
+    for i, offered in enumerate(({**self.OFFERED, 'hot_switch': False},
+                                 {**self.OFFERED, 'models': [first]},
+                                 {**self.OFFERED, 'models': [first, {'id': 'model-b', 'efforts': ['low']}]})):
+      mc, c = self.control(), FakeModelClient()
+      mc.after_checkin(c, {}, busy=False, sent_catalog=True)          # the full catalog was reported
+      self.offered = offered                                             # then the session withdrew it
+      rid = f'mc_w{i}'
+      mc.after_checkin(c, self.directive(rid), busy=False, sent_catalog=False)
+      self.assertEqual(self.applied, [], offered)
+      self.assertEqual([a[1] for a in c.acks], ['applying', 'failed'])
+      self.assertTrue(c.acks[-1][4].startswith('withdrawn: '), c.acks[-1])
+      self.assertEqual(store.read_json(model_adapter.ledger_path('worker'))[rid]['status'], 'failed')
+      self.assertEqual(mc.decorate({})['model_catalog']['models'], offered['models'], 'reported too')
+
+  def test_a_started_switch_is_never_repeated(self):
+    def killed():
+      raise KeyboardInterrupt('daemon killed during the switch')
+    # i. A crash between the side effect and saving its result leaves the ledger at applying.
+    for rid in ('mc_r1', 'mc_r2'):
+      mc, c = self.control(during_apply=killed), FakeModelClient()
+      with self.assertRaises(KeyboardInterrupt):
+        mc.after_checkin(c, self.directive(rid), busy=False, sent_catalog=False)
+      self.assertEqual(len(self.applied), 1)
+      self.assertEqual(store.read_json(model_adapter.ledger_path('worker'))[rid]['status'], 'applying')
+    # ii. After a restart it is settled from what the session reports, and never run again.
+    mc, c = self.control(), FakeModelClient()
+    mc.after_checkin(c, self.directive('mc_r1', status='applying'), busy=False, sent_catalog=False,
+                     reported={'model': 'Model B', 'effort': 'high'})
+    mc.after_checkin(c, self.directive('mc_r2', status='applying'), busy=False, sent_catalog=False,
+                     reported={'model': 'Model A', 'effort': None})
+    self.assertEqual(self.applied, [])
+    self.assertEqual(c.acks[0], ('mc_r1', 'applied', 'model-b', 'high', None))
+    self.assertEqual(c.acks[1][:2], ('mc_r2', 'failed'))
+    self.assertTrue(c.acks[1][4].startswith('interrupted: '))
+    # iii. The hook learns its request id, and output in any encoding never raises.
+    out = Path(self.tmp) / 'rid.txt'
+    hook = self.py('import os, sys; open(sys.argv[1], "w").write(os.environ["LYRA_REQUEST_ID"])') + [str(out)]
+    self.assertTrue(model_adapter.apply_config({'switch_cmd': hook}, 'model-a', None, request_id='mc_r3')['ok'])
+    self.assertEqual(out.read_text(encoding='utf-8'), 'mc_r3')
+    noisy = self.py('import sys; sys.stdout.buffer.write(b"\\xff\\xfe"); sys.stderr.buffer.write(b"bad \\xc3\\x28"); '
+                    'sys.exit(1)')
+    got = model_adapter.apply_config({'switch_cmd': noisy}, 'model-a', None)
+    self.assertEqual((got['ok'], got['error']), (False, 'bad �('))
+    quiet = self.py('import sys; sys.stdout.buffer.write(b"\\xff not json")')
+    self.assertEqual(model_adapter.apply_config({'switch_cmd': quiet}, 'model-a', 'low'),
+                     {'ok': True, 'error': None, 'model': 'model-a', 'effort': 'low'})
+    listing = self.py('import sys; sys.stdout.buffer.write(b\'{"models": [{"id": "m\\xff"}]}\')')
+    self.assertEqual(model_adapter.discover_catalog({'catalog_cmd': listing})['models'][0]['id'], 'm�')
+
+  def test_a_refused_catalog_never_blocks_presence(self):
+    store.write_json(store.link_path('worker'), {'status': 'linked', 'claude_pid': SELF})
+    cfg = {'catalog_file': self.write('catalog.json', self.OFFERED), 'switch_cmd': self.py('pass'), 'modes': 'queue'}
+    for err in (LyraError(413, 'body_too_large', 'too big'), LyraError(422, 'bad_model_catalog', 'no'),
+                LyraError(0, 'unreachable', 'connection reset mid-body')):
+      c = FakeModelClient()
+      c.fail_checkins = [err]
+      with patch.object(daemon, 'client_for', return_value=(c, cfg, {})):
+        daemon.run('worker', once=True)
+      self.assertEqual(len(c.checkins), 2, err)
+      self.assertIn('model_catalog', c.checkins[0])
+      self.assertNotIn('model_catalog', c.checkins[1], 'the plain heartbeat goes at once')
+    # i. The next check-in reports the safe unavailable catalog instead of retrying the refused one.
+    mc, c = self.control(), FakeModelClient()
+    c.fail_checkins = [LyraError(413, 'body_too_large', 'too big')]
+    payload = mc.decorate({'status': {}})
+    daemon.checkin_once(c, payload, mc, lambda msg: None)
+    mc.after_checkin(c, {}, busy=False, sent_catalog='model_catalog' in payload)
+    self.assertEqual(mc.decorate({})['model_catalog']['source'], 'unavailable')
+    # ii. A server that is down for both attempts raises; the real catalog stays pending.
+    mc, c = self.control(), FakeModelClient()
+    c.fail_checkins = [LyraError(0, 'unreachable', 'down'), LyraError(0, 'unreachable', 'down')]
+    with self.assertRaises(LyraError):
+      daemon.checkin_once(c, mc.decorate({}), mc, lambda msg: None)
+    self.assertEqual(mc.decorate({})['model_catalog']['source'], 'fake')
+    # iii. A revoked credential is never retried.
+    c = FakeModelClient()
+    c.fail_checkins = [LyraError(401, 'bad_token', 'revoked')]
+    with self.assertRaises(LyraError):
+      daemon.checkin_once(c, mc.decorate({}), mc, lambda msg: None)
+    self.assertEqual(len(c.checkins), 1)
+
   def test_daemon_reports_the_catalog_and_waits_for_turn_end(self):
     store.write_json(store.link_path('worker'), {'status': 'linked', 'claude_pid': SELF})
-    path = self.write('catalog.json', self.CATALOG)
+    path = self.write('catalog.json', self.OFFERED)
     cfg = {'catalog_file': path, 'switch_cmd': self.py('pass'), 'modes': 'queue'}
     c = FakeModelClient()
     c.response = self.directive()

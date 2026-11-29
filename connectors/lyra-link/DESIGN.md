@@ -46,9 +46,21 @@ The adapter names no models. Discovery and switching come from optional `config.
 
 - `catalog_cmd` (argv list, or a string split into argv): prints the catalog JSON on stdout; tried first.
 - `catalog_file`: a catalog JSON file; used when the command is missing or fails.
-- `switch_cmd` (argv list or string): performs a switch. It runs with `shell=False` and receives `LYRA_DESIRED_MODEL`, `LYRA_DESIRED_EFFORT` (empty when none) and `LYRA_HANDLE`. Exit status 0 means applied, and a JSON object on stdout may report the `model`/`effort` actually applied. Anything else is `failed` with the stderr tail.
+- `switch_cmd` (argv list or string): performs a switch. It runs with `shell=False` and receives `LYRA_DESIRED_MODEL`, `LYRA_DESIRED_EFFORT` (empty when none), `LYRA_HANDLE` and `LYRA_REQUEST_ID` (so a hook can be idempotent per request). Output is read as bytes and decoded as UTF-8 with replacement. Exit status 0 means applied, and a JSON object on stdout may report the `model`/`effort` actually applied. Anything else is `failed` with the stderr tail.
 
 The catalog is checked locally against the server's limits. A missing, failing, slow (20 s) or invalid source reports `{"hot_switch": false, "models": [], "source": "unavailable"}`, and `hot_switch` is forced off without a `switch_cmd`. The daemon sends the catalog with its first check-in, when a rediscovery every 10 minutes finds a change, and through `PUT /me/model-catalog` when the server's `refresh_requested_at` advances. A `422 bad_model_catalog` makes it report the unavailable catalog instead.
 
-Busy-turn invariant: while the session is busy (or its turn state is unknown) a directive is acknowledged once as `pending_turn_end` and `switch_cmd` never runs. Once the check-in reports `busy: false`, the daemon acks `applying`; only if the server accepts that ack does it run `switch_cmd`, then it acks `applied` or `failed`. A `409` (cancelled or replaced) drops the request for good. Results are kept in `model_control.json` (last 50) so a restart or lost response re-sends the result instead of switching again. Model control errors never stop check-ins.
+Busy-turn invariant: while the session is busy (or its turn state is unknown) a directive is acknowledged once as `pending_turn_end` and `switch_cmd` never runs. Once the check-in reports `busy: false`:
+
+- the daemon reads the current catalog, then takes `activity.turn_lock(pid)` without waiting (a prompt being admitted means "next check-in");
+- inside the lock it re-reads the live turn state (`activity.turn_running`) and stops if a turn started after the idle sample;
+- it acks `applying` (5 s timeout, no retry); a `409` (cancelled or replaced) drops the request for good;
+- if the current catalog no longer offers hot switching, the model or the effort, it acks `failed` (`withdrawn: ...`) and never runs the hook;
+- otherwise it records `applying` in `model_control.json`, runs `switch_cmd`, records the result, releases the lock and acks `applied` or `failed`.
+
+`UserPromptSubmit` takes the same lock before recording the turn, waiting at most `TURN_LOCK_WAIT_SEC` (75 s) and then proceeding anyway, so turn admission and a switch never overlap and neither can deadlock the other. Without `fcntl` (Windows) both fail open.
+
+At most once per `request_id`: a ledger entry still at `applying` after a restart is never run again. It counts as `applied` when the session's reported `status.model` (id or label) and effort match the request, and `failed` (`interrupted: ...`) otherwise. A final result whose ack was lost is re-sent, not re-applied. The ledger keeps the last 50 requests.
+
+A check-in carrying a catalog that fails (413, 422 `bad_model_catalog`, or a dropped connection) is retried at once as a plain heartbeat; when that succeeds the next check-in reports the unavailable catalog. Model control errors never stop check-ins.
 

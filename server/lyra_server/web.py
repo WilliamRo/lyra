@@ -404,7 +404,7 @@ def h_join(ctx):
 
 @route('POST', r'/api/v1/checkin', AGENT)
 def h_checkin(ctx):
-  return ctx.app.checkin(ctx.principal, ctx.body())
+  return ctx.app.checkin(ctx.principal, ctx.body(ctx.settings.max_catalog_body_bytes))
 
 
 @route('GET', r'/api/v1/me', AGENT)
@@ -419,7 +419,7 @@ def h_agent_me(ctx):
 
 @route('PUT', r'/api/v1/me/model-catalog', AGENT)
 def h_model_catalog_report(ctx):
-  return ctx.app.report_model_catalog(ctx.principal, ctx.body())
+  return ctx.app.report_model_catalog(ctx.principal, ctx.body(ctx.settings.max_catalog_body_bytes))
 
 
 @route('POST', r'/api/v1/me/model-config/ack', AGENT)
@@ -549,10 +549,10 @@ class Ctx:
       raise ApiError(400, 'short_body', 'incomplete request body')
     return raw
 
-  def body(self):
+  def body(self, limit=None):
     if self._body is not None:
       return self._body
-    raw = self.read_bytes(self.settings.max_body_bytes, 'body_too_large')
+    raw = self.read_bytes(limit or self.settings.max_body_bytes, 'body_too_large')
     if not raw:
       self._body = {}
       return self._body

@@ -166,6 +166,13 @@ class Database:
           "UPDATE meta SET value='7' WHERE key='schema_version'; COMMIT;"
         )
         v = 7
+      if v == 7:
+        # Pre-release v7 databases may lack the confirmed model columns.
+        cols = {r[1] for r in self.conn.execute('PRAGMA table_info(agent_model_config)')}
+        missing = [c for c in ('confirmed_model', 'confirmed_effort') if c not in cols]
+        if missing:
+          self.conn.executescript('BEGIN;' + ''.join(
+            f'ALTER TABLE agent_model_config ADD COLUMN {c} TEXT;' for c in missing) + 'COMMIT;')
       if v > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {v} is newer than this server ({SCHEMA_VERSION})')
 

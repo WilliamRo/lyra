@@ -53,6 +53,23 @@ def checkin_payload(handle, cfg, pid):
   }
 
 
+def checkin_once(client, payload, models, log):
+  """One check-in. A catalog never blocks presence: if a check-in carrying one fails (413 or
+  422 from the server, or a connection dropped mid-body), the plain heartbeat goes at once,
+  and a catalog the server refused is replaced by the safe unavailable one next time."""
+  try:
+    return client.checkin(payload)
+  except LyraError as e:
+    if e.status in (401, 403) or 'model_catalog' not in payload:
+      raise
+    payload.pop('model_catalog')
+    resp = client.checkin(payload)
+    if e.status in (0, 413) or e.code == 'bad_model_catalog':
+      log(f'model catalog not accepted ({e.status} {e.code}); checked in without it')
+      models.catalog_rejected()
+    return resp
+
+
 def run(handle, once=False):
   link = store.read_json(store.link_path(handle)) or {}
   pid = int(link.get('claude_pid') or 0)
@@ -61,7 +78,9 @@ def run(handle, once=False):
   store.write_json(store.daemon_pid_path(handle), {'pid': os.getpid(), 'claude_pid': pid,
                                                    'started_at': time.time()})
   _log(handle, f'daemon start pid={os.getpid()} claude_pid={pid}')
-  models = model_adapter.ModelControl(handle, cfg, log=lambda msg: _log(handle, msg))
+  models = model_adapter.ModelControl(handle, cfg, log=lambda msg: _log(handle, msg),
+                                      is_busy=lambda: activity.turn_running(pid),
+                                      turn_lock=lambda: activity.turn_lock(pid))
   stop = {'flag': False}
   signal.signal(signal.SIGTERM, lambda *_a: stop.update(flag=True))
   while not stop['flag']:
@@ -78,18 +97,17 @@ def run(handle, once=False):
       payload = models.decorate(checkin_payload(handle, cfg, pid))
       resp = None
       try:
-        resp = client.checkin(payload)
+        resp = checkin_once(client, payload, models, lambda msg: _log(handle, msg))
       except LyraError as e:
         if e.status in (401, 403):
           store.touch(store.revoked_path(handle))
           _log(handle, f'credential rejected ({e.code}); exiting')
           break
-        if e.code == 'bad_model_catalog':
-          models.catalog_rejected()
         _log(handle, f'check-in failed: {e}')
       if resp is not None:
         try:
-          models.after_checkin(client, resp, payload['status'].get('busy'), 'model_catalog' in payload)
+          models.after_checkin(client, resp, payload['status'].get('busy'), 'model_catalog' in payload,
+                               reported=payload['status'])
         except Exception as e:  # noqa: BLE001  model control must never stop presence
           _log(handle, f'model control error: {e!r}')
     if once:
