@@ -13,7 +13,7 @@ Stdlib connector that hot-connects a running Claude Code session to a [Lyra serv
 - `lyralib/client.py` - HTTPS client (CA bundle, loopback-only plain HTTP, proxies bypassed for loopback), agent API calls
 - `lyralib/store.py` - atomic JSON, per-handle files, write-ahead delivery ledger (500 entries)
 - `lyralib/procwatch.py` - nearest `claude*` ancestor PID, liveness
-- `lyralib/activity.py` - hook entry (`UserPromptSubmit` busy, `Stop` idle, `Notification` `idle_prompt` idle), gate summary, mode advertising
+- `lyralib/activity.py` - hook entry (`UserPromptSubmit` busy, `Stop` idle, `Notification` `idle_prompt` idle), gate summary, mode advertising, and the check-in `status.activity` (hook state plus the session transcript's modification time; a busy turn goes stale only when neither has moved for 20 minutes)
 - `lyralib/status.py` - statusline-shaped status file to status fields and provider-neutral usage metrics
 - `lyralib/daemon.py` - check-in loop with pause flag, revocation exit, spawn and stop
 - `lyralib/stream.py` - `Streamer`: reconcile ledger, gate claims on idle when Jump queue is advertised, hand off, acknowledge

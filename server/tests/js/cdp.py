@@ -5,7 +5,10 @@
 # =============================================================================
 
 import base64
-import fcntl
+try:
+  import fcntl
+except ImportError:  # Windows: no pipe-fd duplication; the opt-in browser tests skip there.
+  fcntl = None
 import json
 import os
 import shutil
@@ -23,6 +26,8 @@ CHROME_CANDIDATES = [
 
 
 def find_chrome():
+  if fcntl is None:
+    return None
   for c in CHROME_CANDIDATES:
     if c and os.path.exists(c):
       return c
@@ -40,6 +45,8 @@ class Chrome:
     binary = binary or find_chrome()
     if not binary:
       raise CDPError('Chrome not found')
+    if fcntl is None:
+      raise CDPError('the DevTools pipe transport needs POSIX fcntl')
     self.profile = tempfile.mkdtemp(prefix='lyra-cdp-', dir=os.environ.get('LYRA_TEST_TMP'))
     to_chrome_r, self._w = os.pipe()
     self._r, from_chrome_w = os.pipe()

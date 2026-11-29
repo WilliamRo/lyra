@@ -534,7 +534,9 @@ class RegistryMixin:
     prog_phase = active_row['phase'] if active_row else None
     prog_updated = active_row['updated_at'] if active_row else None
     is_working = bool(prog_phase or busy_flag is True or act_state == 'busy')
-    if status.get('attached') is False:
+    # i. A fresh check-in that reports work outranks a missing Monitor stream: the
+    #    stream is re-armed between turns, so a working agent never reads as detached.
+    if status.get('attached') is False and not is_working:
       return False, 'detached', act_since or last_at
     if stale_waiting and not is_working and not self.is_consumer_active(pid, now):
       return False, 'detached', act_since or last_at

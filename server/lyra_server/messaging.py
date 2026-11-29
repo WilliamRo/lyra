@@ -9,12 +9,14 @@ import threading
 import time
 import unicodedata
 
+from .attachments import attachment_view
 from .db import dumps, loads
 from .events import ApiError
 
 
 PRIORITY = {'queue': 0, 'jump': 1}
 FINAL_STATES = ('delivered', 'failed', 'cancelled')
+VIEW_BATCH = 400  # keys per IN (...) query, well under SQLite's parameter limit
 MENTION_RE = re.compile(r'(?<![A-Za-z0-9_.-])@([a-z0-9][a-z0-9_-]{0,31})')
 
 
@@ -461,79 +463,169 @@ class MessagingMixin:
 
   def _reactions(self, message_id, c=None):
     q = ('SELECT r.emoji, r.reactor_id, p.display_name FROM reactions r JOIN principals p '
-         'ON p.id = r.reactor_id WHERE r.message_id=? ORDER BY r.created_at')
+         'ON p.id = r.reactor_id WHERE r.message_id=? ORDER BY r.created_at, r.reactor_id, r.emoji')
     rows = (c.execute(q, (message_id,)).fetchall() if c else self.db.all(q, (message_id,)))
     return [{'emoji': r['emoji'], 'by': r['reactor_id'], 'by_name': r['display_name']} for r in rows]
 
   def message_view(self, mid, c=None):
-    q = ('SELECT m.*, s.display_name AS sender_name, s.handle AS sender_handle, '
-         's.kind AS sender_kind, r.display_name AS recipient_name, r.handle AS recipient_handle, '
-         's.avatar AS sender_avatar, r.avatar AS recipient_avatar, s.role AS sender_role, r.role AS recipient_role, '
-         'r.kind AS recipient_kind, cv.kind AS conversation_kind, cv.project_id AS project_id, '
-         'cv.task_id AS task_id, '
-         "CASE WHEN cv.kind='task' THEN tk.title WHEN cv.kind='project' THEN pr.name ELSE NULL END AS conversation_title "
-         'FROM messages m '
-         'JOIN principals s ON s.id = m.sender_id JOIN principals r ON r.id = m.recipient_id '
-         'JOIN conversations cv ON cv.id = m.conversation_id '
-         'LEFT JOIN projects pr ON pr.id = cv.project_id '
-         'LEFT JOIN tasks tk ON tk.id = cv.task_id WHERE m.id=?')
-    m = c.execute(q, (mid,)).fetchone() if c else self.db.one(q, (mid,))
-    if not m:
-      return None
-    dq = ('SELECT md.id, md.recipient_id, md.mode, md.state, md.state_reason, md.attempts, '
-          'md.retry, md.delivered_at, md.failed_at, md.cancelled_at, p.handle, p.display_name, '
-          'p.role, p.avatar FROM message_deliveries md JOIN principals p ON p.id=md.recipient_id '
-          'WHERE md.message_id=? ORDER BY md.id')
-    delivs = c.execute(dq, (mid,)).fetchall() if c else self.db.all(dq, (mid,))
-    reply_to = None
-    if m['reply_to_id']:
-      qq = ('SELECT m.id, m.body, p.display_name FROM messages m JOIN principals p '
-            'ON p.id = m.sender_id WHERE m.id=?')
-      o = c.execute(qq, (m['reply_to_id'],)).fetchone() if c else self.db.one(qq, (m['reply_to_id'],))
+    views = self.message_views([mid], c=c)
+    return views[0] if views else None
+
+  def message_views(self, ids, c=None):
+    """Views for a page of messages with a fixed number of batched queries.
+
+    Every per-message part (deliveries, attachments, reactions, progress and the
+    reply quote) is loaded with one IN (...) query per part instead of one query
+    per message, so a 200-message page costs about ten queries, not a thousand.
+    """
+    ids = list(dict.fromkeys(int(i) for i in ids))
+    if not ids:
+      return []
+
+    def run(q, args):
+      return c.execute(q, args).fetchall() if c else self.db.all(q, args)
+
+    def batched(q, keys):
+      keys = list(dict.fromkeys(keys))
+      out = []
+      for i in range(0, len(keys), VIEW_BATCH):
+        chunk = keys[i:i + VIEW_BATCH]
+        out.extend(run(q.format(marks=','.join('?' * len(chunk))), chunk))
+      return out
+
+    rows = {r['id']: r for r in batched(
+      'SELECT m.*, s.display_name AS sender_name, s.handle AS sender_handle, '
+      's.kind AS sender_kind, r.display_name AS recipient_name, r.handle AS recipient_handle, '
+      's.avatar AS sender_avatar, r.avatar AS recipient_avatar, s.role AS sender_role, r.role AS recipient_role, '
+      'r.kind AS recipient_kind, cv.kind AS conversation_kind, cv.project_id AS project_id, '
+      'cv.task_id AS task_id, '
+      "CASE WHEN cv.kind='task' THEN tk.title WHEN cv.kind='project' THEN pr.name ELSE NULL END AS conversation_title "
+      'FROM messages m '
+      'JOIN principals s ON s.id = m.sender_id JOIN principals r ON r.id = m.recipient_id '
+      'JOIN conversations cv ON cv.id = m.conversation_id '
+      'LEFT JOIN projects pr ON pr.id = cv.project_id '
+      'LEFT JOIN tasks tk ON tk.id = cv.task_id WHERE m.id IN ({marks})', ids)}
+    found = [i for i in ids if i in rows]
+    if not found:
+      return []
+    delivs = {}
+    for d in batched(
+        'SELECT md.message_id, md.id, md.recipient_id, md.mode, md.state, md.state_reason, md.attempts, '
+        'md.retry, md.delivered_at, md.failed_at, md.cancelled_at, p.handle, p.display_name, '
+        'p.role, p.avatar FROM message_deliveries md JOIN principals p ON p.id=md.recipient_id '
+        'WHERE md.message_id IN ({marks}) ORDER BY md.message_id, md.id', found):
+      delivs.setdefault(d['message_id'], []).append(d)
+    atts = {}
+    for a in batched(
+        'SELECT ma.message_id AS view_message_id, a.* FROM message_attachments ma '
+        'JOIN attachments a ON ma.attachment_id=a.id WHERE ma.message_id IN ({marks}) '
+        'ORDER BY ma.message_id, ma.position, ma.attachment_id', found):
+      atts.setdefault(a['view_message_id'], []).append(attachment_view(a))
+    reacts = {}
+    for r in batched(
+        'SELECT r.message_id, r.emoji, r.reactor_id, p.display_name FROM reactions r '
+        'JOIN principals p ON p.id = r.reactor_id WHERE r.message_id IN ({marks}) '
+        'ORDER BY r.message_id, r.created_at, r.reactor_id, r.emoji', found):
+      reacts.setdefault(r['message_id'], []).append(
+        {'emoji': r['emoji'], 'by': r['reactor_id'], 'by_name': r['display_name']})
+    # i. Reply quotes: one query for the quoted rows, one for image counts of empty bodies.
+    reply_ids = [rows[i]['reply_to_id'] for i in found if rows[i]['reply_to_id']]
+    quoted = {o['id']: o for o in batched(
+      'SELECT m.id, m.body, p.display_name FROM messages m JOIN principals p '
+      'ON p.id = m.sender_id WHERE m.id IN ({marks})', reply_ids)} if reply_ids else {}
+    empty = [o['id'] for o in quoted.values() if not o['body'].strip()]
+    image_counts = {r['message_id']: r['n'] for r in batched(
+      'SELECT message_id, COUNT(*) AS n FROM message_attachments WHERE message_id IN ({marks}) '
+      'GROUP BY message_id', empty)} if empty else {}
+    progress = self._progress_views(found, rows, batched)
+    positions = self._queue_positions(
+      [rows[mid] for mid in found if rows[mid]['state'] == 'waiting' and not delivs.get(mid)], batched)
+    out = []
+    for mid in found:
+      m = rows[mid]
+      dl = delivs.get(mid, [])
+      reply_to = None
+      o = quoted.get(m['reply_to_id']) if m['reply_to_id'] else None
       if o:
-        reply_to = {'id': o['id'], 'sender_name': o['display_name'], 'excerpt': self.excerpt(o, 160)}
-    return {
-      'id': m['id'], 'conversation_id': m['conversation_id'],
-      'conversation_kind': m['conversation_kind'],
-      'conversation_title': m['conversation_title'],
-      'project_id': m['project_id'], 'task_id': m['task_id'],
-      'progress': self._progress_view(mid),
-      'sender': {'id': m['sender_id'], 'display_name': m['sender_name'],
-                 'handle': m['sender_handle'], 'kind': m['sender_kind'], 'role': m['sender_role'], 'avatar': loads(m['sender_avatar'])},
-      'recipient': {'id': m['recipient_id'], 'display_name': m['recipient_name'],
-                    'handle': m['recipient_handle'], 'kind': m['recipient_kind'], 'role': m['recipient_role'], 'avatar': loads(m['recipient_avatar'])},
-      'mentions': loads(m['mentions'], []),
-      'deliveries': [{'id': d['id'], 'recipient_id': d['recipient_id'], 'handle': d['handle'],
-                      'display_name': d['display_name'], 'role': d['role'], 'avatar': loads(d['avatar']),
-                      'mode': d['mode'], 'state': d['state'], 'state_reason': d['state_reason'],
-                      'attempts': d['attempts'], 'retry': bool(d['retry']),
-                      'delivered_at': d['delivered_at'], 'failed_at': d['failed_at'],
-                      'cancelled_at': d['cancelled_at']} for d in delivs],
-      'attachments': self.message_attachments(mid),
-      'body': m['body'], 'reply_to': reply_to, 'mode': m['mode'], 'state': m['state'],
-      'state_reason': m['state_reason'], 'attempts': m['attempts'], 'retry': bool(m['retry']),
-      'client_sent_at': m['client_sent_at'], 'created_at': m['created_at'],
-      'delivered_at': m['delivered_at'], 'failed_at': m['failed_at'],
-      'cancelled_at': m['cancelled_at'], 'reactions': self._reactions(m['id'], c=c),
-      'queue_position': self._queue_position(m, c) if (m['state'] == 'waiting' and not delivs) else None,
-    }
+        reply_to = {'id': o['id'], 'sender_name': o['display_name'],
+                    'excerpt': self.excerpt(o, 160, count=image_counts.get(o['id'], 0))}
+      out.append({
+        'id': m['id'], 'conversation_id': m['conversation_id'],
+        'conversation_kind': m['conversation_kind'],
+        'conversation_title': m['conversation_title'],
+        'project_id': m['project_id'], 'task_id': m['task_id'],
+        'progress': progress.get(mid),
+        'sender': {'id': m['sender_id'], 'display_name': m['sender_name'],
+                   'handle': m['sender_handle'], 'kind': m['sender_kind'], 'role': m['sender_role'], 'avatar': loads(m['sender_avatar'])},
+        'recipient': {'id': m['recipient_id'], 'display_name': m['recipient_name'],
+                      'handle': m['recipient_handle'], 'kind': m['recipient_kind'], 'role': m['recipient_role'], 'avatar': loads(m['recipient_avatar'])},
+        'mentions': loads(m['mentions'], []),
+        'deliveries': [{'id': d['id'], 'recipient_id': d['recipient_id'], 'handle': d['handle'],
+                        'display_name': d['display_name'], 'role': d['role'], 'avatar': loads(d['avatar']),
+                        'mode': d['mode'], 'state': d['state'], 'state_reason': d['state_reason'],
+                        'attempts': d['attempts'], 'retry': bool(d['retry']),
+                        'delivered_at': d['delivered_at'], 'failed_at': d['failed_at'],
+                        'cancelled_at': d['cancelled_at']} for d in dl],
+        'attachments': atts.get(mid, []),
+        'body': m['body'], 'reply_to': reply_to, 'mode': m['mode'], 'state': m['state'],
+        'state_reason': m['state_reason'], 'attempts': m['attempts'], 'retry': bool(m['retry']),
+        'client_sent_at': m['client_sent_at'], 'created_at': m['created_at'],
+        'delivered_at': m['delivered_at'], 'failed_at': m['failed_at'],
+        'cancelled_at': m['cancelled_at'], 'reactions': reacts.get(mid, []),
+        'queue_position': positions.get(mid) if (m['state'] == 'waiting' and not dl) else None,
+      })
+    return out
 
-  def _progress_view(self, mid):
-    row = self.db.one("SELECT phase,summary,bullets,updated_at FROM message_progress WHERE message_id=? AND phase!='done'", (mid,))
-    if not row:
-      row = self.db.one("SELECT phase,summary,bullets,updated_at FROM delivery_progress WHERE message_id=? AND phase!='done' "
-                        'ORDER BY updated_at DESC LIMIT 1', (mid,))
-    if not row:
-      return None
-    return {**dict(row), 'bullets': loads(row['bullets']),
-            'stale': bool(self.now() - row['updated_at'] > self.settings.progress_stale_sec)}
+  def _queue_positions(self, msgs, batched):
+    """1-based queue position of waiting messages, one query per page.
 
-  def _queue_position(self, m, c=None):
-    q = ("SELECT COUNT(*) FROM messages WHERE recipient_id=? AND state='waiting' AND "
-         '(priority > ? OR (priority = ? AND (created_at < ? OR (created_at = ? AND id < ?))))')
-    args = (m['recipient_id'], m['priority'], m['priority'], m['created_at'], m['created_at'], m['id'])
-    row = c.execute(q, args).fetchone() if c else self.db.one(q, args)
-    return int(row[0]) + 1
+    Same order as the claim queue and _queue_position: priority first, then age, then id.
+    """
+    if not msgs:
+      return {}
+    queues = {}
+    for r in batched("SELECT id, recipient_id, priority, created_at FROM messages "
+                     "WHERE recipient_id IN ({marks}) AND state='waiting'",
+                     [m['recipient_id'] for m in msgs]):
+      queues.setdefault(r['recipient_id'], []).append((-r['priority'], r['created_at'], r['id']))
+    rank = {}
+    for items in queues.values():
+      for pos, (_prio, _created, mid) in enumerate(sorted(items), 1):
+        rank[mid] = pos
+    return {m['id']: rank.get(m['id']) for m in msgs}
+
+  def _progress_views(self, ids, rows, batched):
+    """Active progress per message: the message row, else the freshest delivery row.
+
+    A view is stale when max(progress.updated_at, the owner's last_activity_at)
+    is older than progress_stale_sec, so an agent that keeps working without
+    re-posting progress (tool calls, transcript writes) does not read as stale.
+    """
+    picked = {}
+    for r in batched("SELECT message_id, phase, summary, bullets, updated_at FROM message_progress "
+                     "WHERE message_id IN ({marks}) AND phase!='done'", ids):
+      picked[r['message_id']] = (r, rows[r['message_id']]['recipient_id'])
+    rest = [i for i in ids if i not in picked]
+    if rest:
+      for r in batched("SELECT message_id, recipient_id, phase, summary, bullets, updated_at FROM delivery_progress "
+                       "WHERE message_id IN ({marks}) AND phase!='done' "
+                       'ORDER BY message_id, updated_at DESC, recipient_id', rest):
+        picked.setdefault(r['message_id'], (r, r['recipient_id']))
+    if not picked:
+      return {}
+    owners = list({owner for _r, owner in picked.values()})
+    last_act = {r['principal_id']: r['last_activity_at'] for r in batched(
+      'SELECT principal_id, last_activity_at FROM presence WHERE principal_id IN ({marks})', owners)}
+    now = self.now()
+    out = {}
+    for mid, (r, owner) in picked.items():
+      ref = r['updated_at']
+      act = last_act.get(owner)
+      if isinstance(act, (int, float)) and act > ref:
+        ref = act
+      out[mid] = {'phase': r['phase'], 'summary': r['summary'], 'bullets': loads(r['bullets']),
+                  'updated_at': r['updated_at'], 'stale': bool(now - ref > self.settings.progress_stale_sec)}
+    return out
 
   def conversations_for(self, viewer, include_all=False):
     """Admin sees every conversation (agent-to-agent read-only); agents see their own."""
@@ -633,7 +725,7 @@ class MessagingMixin:
             'read_only': not member,
             'has_more_before': has_more_before, 'has_more_after': has_more_after,
             'oldest_id': oldest_id, 'newest_id': newest_id, 'total_count': total_count,
-            'messages': [self.message_view(r['id']) for r in ids]}
+            'messages': self.message_views([r['id'] for r in ids])}
 
   def search_messages(self, viewer, query, conversation_id=None, limit=30, include_all=False):
     q = str(query or '').strip()[:200]
@@ -728,7 +820,7 @@ class MessagingMixin:
     rows = self.db.all('SELECT id FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT ?',
                        (conv['id'], min(int(limit), 200)))
     return {'conversation_id': conv['id'],
-            'messages': [self.message_view(r['id']) for r in reversed(rows)]}
+            'messages': self.message_views([r['id'] for r in reversed(rows)])}
 
   # --- delivery queue ------------------------------------------------------
 

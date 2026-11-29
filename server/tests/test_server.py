@@ -521,7 +521,7 @@ class AttachmentTests(ServerCase):
         self.assertEqual(o.call('GET', image['url']), (200, data))
         self.assertEqual(o.last_headers['Content-Type'], image['mime_type'])
         self.assertEqual(o.last_headers['X-Content-Type-Options'], 'nosniff')
-        self.assertIn("img-src 'self' data:", o.last_headers['Content-Security-Policy'])
+        self.assertIn("img-src 'self';", o.last_headers['Content-Security-Policy'])
         self.assertTrue(o.last_headers['Content-Disposition'].startswith('inline; filename="'))
         self.assertEqual(o.last_headers['Cache-Control'], 'private, max-age=86400')
     for data, status, code in [(b'', 422, 'empty_attachment'), (self.png * 2, 413, 'attachment_too_large'),
@@ -1748,6 +1748,131 @@ class Stage4BackendTests(ServerCase):
     loc = self.api(a, 'GET', f'messages/{ids[7]}/location')
     self.assertEqual((loc['message_id'], loc['conversation_id']), (ids[7], cid))
     self.api(a, 'GET', f"messages/{m_other['id']}/location", None, 403)
+
+
+
+# =============================================================================
+# Stage 5B backend: working-state presence, progress liveness, page speed, cleanup
+# =============================================================================
+
+class StageFiveBackendTests(ServerCase):
+  png = b'\x89PNG\r\n\x1a\n' + bytes(64)
+
+  def api(self, client, method, path, body=None, expected=200):
+    status, result = client.call(method, '/api/v1/' + path, body)
+    self.assertEqual(status, expected, (method, path, result))
+    return result
+
+  def upload(self, client, name='draft.png'):
+    status, result = client.call('POST', '/api/v1/attachments', self.png, {'X-Filename': name})
+    self.assertEqual(status, 200, result)
+    return result['attachment']
+
+  def test_working_agent_is_never_detached(self):
+    o = self.owner()
+    a = self.agent(o, 'worker')
+    def eff():
+      return self.app.presence_view(a.pid)['effective_status']
+    self.checkin(a, status={'busy': False, 'attached': False})
+    self.assertEqual(eff(), 'detached')
+    # i. A live check-in that reports a turn in progress outranks a missing Monitor stream.
+    self.checkin(a, status={'busy': True, 'attached': False})
+    self.assertEqual(eff(), 'working')
+    now = self.clock()
+    self.checkin(a, status={'attached': False, 'activity': {'state': 'busy', 'since': now, 'last_activity_at': now,
+                                                             'turn_started_at': now}})
+    self.assertEqual(eff(), 'working')
+    m = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': 'which file?'})['message']
+    self.api(a, 'PUT', f"messages/{m['id']}/progress", {'phase': 'input_required', 'summary': 'asking'})
+    self.checkin(a, status={'busy': True, 'attached': False})
+    self.assertEqual(eff(), 'needs_input')
+    self.api(a, 'PUT', f"messages/{m['id']}/progress", {'phase': 'done'})
+    self.checkin(a, status={'busy': False, 'attached': False})
+    self.assertEqual(eff(), 'detached')
+
+  def test_progress_staleness_follows_recipient_activity(self):
+    self.assertEqual(config.Settings.__dataclass_fields__['progress_stale_sec'].default, 300)
+    self.assertEqual(config.Settings.__dataclass_fields__['stall_sec'].default, 600)
+    o = self.owner()
+    a = self.agent(o, 'steady')
+    m = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': 'long job'})['message']
+    self.api(a, 'PUT', f"messages/{m['id']}/progress", {'phase': 'working', 'summary': 'step 1'})
+    self.assertFalse(self.app.message_view(m['id'])['progress']['stale'])
+    self.clock.advance(self.settings.progress_stale_sec + 5)
+    # i. Work without new progress posts (tool calls, transcript writes) keeps the view fresh.
+    self.checkin(a, status={'busy': True, 'activity': {'state': 'busy', 'last_activity_at': self.clock()}})
+    self.assertFalse(self.app.message_view(m['id'])['progress']['stale'])
+    self.clock.advance(self.settings.progress_stale_sec + 5)
+    self.assertTrue(self.app.message_view(m['id'])['progress']['stale'])
+    page = self.api(o, 'GET', f"conversations/{m['conversation_id']}/messages")
+    listed = next(x for x in page['messages'] if x['id'] == m['id'])
+    self.assertEqual(listed['progress'], self.app.message_view(m['id'])['progress'])
+    self.api(a, 'PUT', f"messages/{m['id']}/progress", {'phase': 'done'})
+
+  def test_conversation_page_uses_batched_queries(self):
+    o = self.owner()
+    a = self.agent(o, 'chatty')
+    self.checkin(a, capabilities={'images': True})
+    first = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': 'start'})['message']
+    cid = first['conversation_id']
+    image = self.upload(o)
+    pic = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': '', 'attachment_ids': [image['id']]})['message']
+    quoted = self.api(o, 'POST', f"messages/{pic['id']}/reply", {'body': 'see the picture'})['message']
+    self.assertEqual(quoted['reply_to']['excerpt'], '[Image]')
+    for i in range(40):
+      sent = self.api(o, 'POST', f"messages/{first['id']}/reply", {'body': f'note {i}'})['message']
+      if i % 5 == 0:
+        self.api(o, 'PUT', f"messages/{sent['id']}/reactions/%F0%9F%91%8D")
+    statements = []
+    self.app.db.conn.set_trace_callback(statements.append)
+    try:
+      page = self.api(o, 'GET', f'conversations/{cid}/messages?limit=200')
+    finally:
+      self.app.db.conn.set_trace_callback(None)
+    self.assertEqual(len(page['messages']), 43)
+    selects = [q for q in statements if q.lstrip().upper().startswith('SELECT')]
+    # i. Before batching this page cost about six queries per message (over 250).
+    self.assertLess(len(selects), 40, selects)
+    by_id = {x['id']: x for x in page['messages']}
+    self.assertEqual(by_id[pic['id']]['attachments'][0]['id'], image['id'])
+    self.assertEqual(by_id[quoted['id']]['reply_to']['excerpt'], '[Image]')
+    self.assertEqual(sum(1 for x in page['messages'] if x['reactions']), 8)
+    # ii. Nothing was claimed, so every message is still queued in send order.
+    self.assertEqual([x['queue_position'] for x in page['messages']], list(range(1, 44)))
+    self.assertEqual(page['messages'], [self.app.message_view(x['id']) for x in page['messages']])
+
+  def test_static_assets_revalidate_with_etag(self):
+    with urllib.request.urlopen(self.base + '/static/app.js') as response:
+      etag = response.headers['ETag']
+      self.assertEqual(response.headers.get('Cache-Control'), 'no-cache')
+      body = response.read()
+    self.assertRegex(etag, r'^"[0-9a-f]{32}"$')
+    self.assertEqual(body, (ROOT / 'lyra_server/static/app.js').read_bytes())
+    for tag in (etag, 'W/' + etag, '"other", ' + etag, '*'):
+      with self.subTest(tag=tag):
+        req = urllib.request.Request(self.base + '/static/app.js', headers={'If-None-Match': tag})
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+          urllib.request.urlopen(req)
+        self.assertEqual(caught.exception.code, 304)
+        self.assertEqual(caught.exception.headers['ETag'], etag)
+        self.assertEqual(caught.exception.read(), b'')
+    req = urllib.request.Request(self.base + '/static/app.js', headers={'If-None-Match': '"stale"'})
+    with urllib.request.urlopen(req) as response:
+      self.assertEqual(response.status, 200)
+      self.assertEqual(response.read(), body)
+    with urllib.request.urlopen(self.base + '/static/vendor/katex/katex.min.css') as response:
+      self.assertIsNone(response.headers.get('ETag'))
+      self.assertEqual(response.headers.get('Cache-Control'), 'public, max-age=604800')
+
+  def test_manual_cleanup_keeps_unsent_uploads(self):
+    o = self.owner()
+    self.upload(o, 'unsent.png')
+    self.clock.advance(400)
+    kept = self.app.cleanup_storage(action='sweep_orphans')
+    self.assertEqual(kept['cleaned']['orphans_removed'], 0)
+    self.clock.advance(self.settings.orphan_attachment_ttl_sec)
+    removed = self.app.cleanup_storage(action='sweep_orphans')
+    self.assertGreaterEqual(removed['cleaned']['orphans_removed'], 1)
 
 
 if __name__ == '__main__':

@@ -3,6 +3,7 @@
 # =============================================================================
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 from importlib import resources
 import json
 import logging
@@ -20,7 +21,7 @@ from .events import ApiError
 log = logging.getLogger('lyra.web')
 
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self'; "
-       "style-src-attr 'unsafe-inline'; img-src 'self' data:; "
+       "style-src-attr 'unsafe-inline'; img-src 'self'; "
        "connect-src 'self'; font-src 'self'; manifest-src 'self'; frame-ancestors 'none'; "
        "base-uri 'none'; form-action 'self'")
 STATIC_TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -28,6 +29,21 @@ STATIC_TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; ch
                 '.json': 'application/json', '.woff2': 'font/woff2', '.woff': 'font/woff',
                 '.ttf': 'font/ttf', '.png': 'image/png'}
 ADMIN, AGENT, EITHER, PUBLIC = 'admin', 'agent', 'either', 'public'
+
+
+def static_etag(data):
+  """Strong validator for a static asset: a content hash, stable across restarts."""
+  return '"' + hashlib.sha256(data).hexdigest()[:32] + '"'
+
+
+def etag_matches(header, etag):
+  """True when an If-None-Match header lists the ETag (weak prefixes compare equal, RFC 9110 13.1.2)."""
+  if not header:
+    return False
+  if header.strip() == '*':
+    return True
+  tags = [t.strip() for t in header.split(',')]
+  return any((t[2:] if t.startswith('W/') else t) == etag for t in tags)
 
 ROUTES = []
 
@@ -622,14 +638,22 @@ class Handler(BaseHTTPRequestHandler):
       return self._json(404, {'error': 'not_found'})
     data = res.read_bytes()
     ext = path.suffix.lower()
+    ctype = STATIC_TYPES.get(ext, 'application/octet-stream')
     if parts[0] == 'vendor':
       cache = 'public, max-age=604800'
     elif parts[0] == 'avatars':
       cache = 'public, max-age=86400'
     else:
-      cache = 'no-cache'
-    self._headers(200, STATIC_TYPES.get(ext, 'application/octet-stream'), len(data),
-                  cache=cache)
+      # i. Board assets revalidate on every load (no-cache) but cost a 304 instead of
+      #    a full download when unchanged: a strong ETag over the exact bytes served.
+      etag = static_etag(data)
+      if etag_matches(self.headers.get('If-None-Match'), etag):
+        self._headers(304, ctype, None, {'ETag': etag}, cache='no-cache')
+        return
+      self._headers(200, ctype, len(data), {'ETag': etag}, cache='no-cache')
+      self.wfile.write(data)
+      return
+    self._headers(200, ctype, len(data), cache=cache)
     self.wfile.write(data)
 
   def _dispatch(self, method):
