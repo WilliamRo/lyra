@@ -982,4 +982,72 @@
     assert.eq(LB.reactionProbeQuery(42), 'after=41&limit=1', 're-reads exactly that message');
     assert.eq(LB.reactionProbeQuery('10'), 'after=9&limit=1');
   });
+
+  test('board: reaction grouping is safe for emoji such as "__proto__" and "constructor"', function () {
+    var odd = [{ emoji: '__proto__', by: 'toString', by_name: 'A' }, { emoji: 'constructor', by: 2, by_name: 'B' },
+      { emoji: 'hasOwnProperty', by: 'hasOwnProperty', by_name: 'C' }, { emoji: '__proto__', by: 'valueOf', by_name: 'D' },
+      { emoji: '__proto__', by: 'toString', by_name: 'A' }];
+    var pills = LB.reactionPills(odd, 'valueOf');
+    assert.deep(pills.map(function (p) { return p.emoji + ':' + p.count + (p.mine ? '*' : ''); }),
+      ['__proto__:2*', 'constructor:1', 'hasOwnProperty:1']);
+    assert.eq(({}).polluted, undefined, 'Object.prototype untouched');
+    var shown = LB.overlayReactions([], new Map([['__proto__', true]]), { id: 1 });
+    assert.deep(shown, [{ emoji: '__proto__', by: 1, by_name: 'You' }], 'a Map of wishes overlays too');
+  });
+
+  test('board: reaction writes are serialized per emoji and coalesced to the latest wish', function () {
+    // add, then remove while the PUT is in flight: no DELETE until the PUT settles, then exactly one.
+    var a = LB.rxWant(null, true);
+    assert.eq(a.send, true, 'first wish goes out at once');
+    var b = LB.rxWant(a.entry, false);
+    assert.eq(b.send, null, 'nothing new in flight while the PUT is out');
+    assert.deep(b.entry, { desired: false, sent: true });
+    var c = LB.rxDone(b.entry);
+    assert.eq(c.send, false, 'the PUT settled: one DELETE follows');
+    var d = LB.rxDone(c.entry);
+    assert.eq(d.send, null, 'the DELETE settled with the wish met');
+    assert.eq(d.entry.sent, null);
+    // add, remove, add while the PUT is out: the wish matches what was sent, so no follow-up at all.
+    var e = LB.rxWant(LB.rxWant(LB.rxWant(null, true).entry, false).entry, true);
+    assert.eq(e.send, null);
+    assert.eq(LB.rxDone(e.entry).send, null, 'coalesced: one PUT in all');
+    // a settled key starts a new request on the next wish; inputs are never mutated.
+    var f = LB.rxWant(d.entry, true);
+    assert.eq(f.send, true);
+    assert.eq(d.entry.sent, null, 'rxWant copies its entry');
+    var g = { desired: false, sent: true };
+    LB.rxDone(g);
+    assert.deep(g, { desired: false, sent: true }, 'rxDone copies its entry');
+  });
+
+  test('board: an older transcript read keeps newer single-message reaction re-reads', function () {
+    var latest = new Map([[8, { at: 50, reactions: [{ emoji: 'x', by: 2 }] }], [9, { at: 10, reactions: [] }]]);
+    var msgs = [{ id: 8, reactions: [] }, { id: 9, reactions: [{ emoji: 'y', by: 1 }] }, { id: 10 }];
+    var out = LB.keepNewerReactions(msgs, latest, 20);
+    assert.deep(out[0].reactions, [{ emoji: 'x', by: 2 }], 'the read started at 20, before the re-read at 50');
+    assert.ok(out[1] === msgs[1], 'a re-read older than the transcript read gives way');
+    assert.ok(out[2] === msgs[2] && msgs[0].reactions.length === 0, 'copy on write');
+    assert.ok(LB.keepNewerReactions(msgs, latest, 60) === msgs, 'nothing newer: the same list');
+    assert.ok(LB.keepNewerReactions(msgs, new Map(), 0) === msgs);
+    assert.ok(LB.keepNewerReactions(msgs, null, 0) === msgs);
+  });
+
+  test('board: the keyboard route through a thread (rows, then the controls inside one)', function () {
+    assert.eq(LB.rowStep(5, 4, 'ArrowUp'), 3);
+    assert.eq(LB.rowStep(5, 0, 'ArrowUp'), 0, 'the top stays put (scrolling there loads older history)');
+    assert.eq(LB.rowStep(5, 3, 'ArrowDown'), 4);
+    assert.eq(LB.rowStep(5, 4, 'ArrowDown'), 'composer', 'past the newest message: back to the composer');
+    assert.eq(LB.rowStep(5, 2, 'Home'), 0);
+    assert.eq(LB.rowStep(5, 2, 'End'), 4);
+    assert.eq(LB.rowStep(5, 2, 'Escape'), 'composer');
+    assert.eq(LB.rowStep(5, 2, 'a'), null, 'other keys are not ours (N, X, F, / stay global)');
+    assert.eq(LB.rowStep(0, -1, 'ArrowUp'), null);
+    assert.eq(LB.controlStep(3, 0, 'ArrowRight'), 1);
+    assert.eq(LB.controlStep(3, 2, 'ArrowRight'), 2, 'the last control stays put');
+    assert.eq(LB.controlStep(3, 1, 'ArrowLeft'), 0);
+    assert.eq(LB.controlStep(3, 0, 'ArrowLeft'), 'row', 'left of the first control: back to the message');
+    assert.eq(LB.controlStep(3, 1, 'Escape'), 'row');
+    assert.eq(LB.controlStep(3, 1, 'End'), 2);
+    assert.eq(LB.controlStep(3, 1, 'Enter'), null, 'Enter and Space belong to the button');
+  });
 })(typeof window !== 'undefined' ? window : globalThis);

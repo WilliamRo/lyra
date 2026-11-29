@@ -575,6 +575,9 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .msg-foot .receipt { margin-top: 0; }
 /* Stage 5E: the bubble anchors its hover actions (reactions.css). */
 .bubble { position: relative; }
+/* A message row focused from the keyboard (Up from the composer, arrows between messages). */
+.msg[data-msg-id]:focus { outline: none; }
+.msg[data-msg-id]:focus-visible > .bubble { outline: 2px solid var(--accent); outline-offset: 2px; }
 .msg-menu { width: min(220px, calc(100vw - 16px)); }
 .msg-state { font-size: .74rem; color: var(--muted); }
 .msg-state.failed { color: var(--bad); }

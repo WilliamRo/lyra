@@ -673,6 +673,164 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  # --- Stage 5E review round 1: write ordering and the keyboard route --------------------------------
+
+  THUMBS = '\U0001F44D'
+
+  def kimi_reactions(self, mid):
+    cid = self.board.history['conv']
+    r = self.board.owner.call('GET', f'/api/v1/conversations/{cid}/messages?after={mid - 1}&limit=1')
+    return sorted(x['by_name'] for x in r['messages'][0]['reactions'] if x['emoji'] == self.THUMBS)
+
+  def wait_server(self, mid, want, timeout=5):
+    deadline = time.time() + timeout
+    while self.kimi_reactions(mid) != want and time.time() < deadline:
+      time.sleep(0.1)
+    self.assertEqual(self.kimi_reactions(mid), want)
+
+  def open_kimi(self, chrome):
+    chrome.navigate(self.proxy.base + '/')
+    chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                    timeout=20)
+    cross = self.board.history['cross']
+    self.open_chat(chrome, 'Kimi', ready=f"!!document.querySelector('#messages .msg[data-msg-id=\"{cross}\"] .rx-quick')")
+    row = f"document.querySelector('#messages .msg[data-msg-id=\"{cross}\"]')"
+    state = (f"(() => {{ const r = {row}; const p = r && r.querySelector('.rx-pill'); "
+             f"return !r ? 'gone' : p ? p.getAttribute('aria-pressed') + ' ' + p.textContent : 'none'; }})()")
+    return cross, row, state
+
+  def writes(self, mid):
+    return [e for e in self.proxy.qa.log if e['method'] in ('PUT', 'DELETE') and e['path'].startswith(f'/api/v1/messages/{mid}/reactions/')]
+
+  def test_a_late_write_answer_never_overwrites_a_newer_live_reaction(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      cross, row, state = self.open_kimi(chrome)
+      path = f'/api/v1/messages/{cross}/reactions/%F0%9F%91%8D'
+      release = self.proxy.qa.hold_next(path)          # the server applies the PUT; its answer waits here
+      chrome.eval(f"{row}.querySelector('.rx-quick').click(), true")
+      chrome.wait_for(f"{state} === 'true {self.THUMBS}1'", timeout=3)
+      self.wait_server(cross, ['Owner'])
+      # Kimi reacts after the PUT was applied: the SSE re-read shows both while our answer is still held.
+      self.board.react('kimi', cross, self.THUMBS)
+      chrome.wait_for(f"{state} === 'true {self.THUMBS}2'", timeout=5)
+      chrome.eval(f"(() => {{ window.__seen = []; window.__obs = new MutationObserver(() => __seen.push({state})); __obs"
+                  f".observe(document.getElementById('messages'), {{ childList: true, subtree: true, characterData: true,"
+                  f" attributes: true }}); return true; }})()")
+      release.set()                                       # the late answer carries the older list (Owner only)
+      deadline = time.time() + 5
+      while not (self.writes(cross) and self.writes(cross)[-1]['end']) and time.time() < deadline:
+        time.sleep(0.05)
+      time.sleep(1.0)
+      self.assertEqual(chrome.eval(state), f'true {self.THUMBS}2')
+      self.assertNotIn(f'true {self.THUMBS}1', chrome.eval('window.__seen'), 'the late answer never showed through')
+      chrome.eval('window.__obs.disconnect(), true')
+      # The transcript cache holds the same: a warm reopen (its revalidation stalled) paints 2.
+      self.open_chat(chrome, 'Claude')
+      cid = self.board.history['conv']
+      self.proxy.qa.stall.append({'path': f'/api/v1/conversations/{cid}/messages', 'ms': 1500, 'count': 1})
+      chrome.eval("[...document.querySelectorAll('.conv-row')].find((r) => r.querySelector('.conv-title span').textContent === 'Kimi')"
+                  ".querySelector('.conv-main').click(), true")
+      self.assertEqual(chrome.eval(state), f'true {self.THUMBS}2', 'the warm paint')
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_rapid_reaction_toggles_are_serialized_and_end_on_the_last_wish(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      cross, row, state = self.open_kimi(chrome)
+      path = f'/api/v1/messages/{cross}/reactions/%F0%9F%91%8D'
+      quick = f"{row}.querySelector('.rx-quick').click()"
+      # i. Add then remove while the PUT has not reached the server: the DELETE waits for it, then runs.
+      self.proxy.qa.stall.append({'path': path, 'ms': 1200, 'count': 1})
+      self.proxy.qa.expected.add(path)
+      chrome.eval(f"{quick}, {quick}, true")
+      self.assertEqual(chrome.eval(state), 'none', 'the last wish shows at once')
+      deadline = time.time() + 6
+      while not (len(self.writes(cross)) == 2 and all(e['end'] for e in self.writes(cross))) and time.time() < deadline:
+        time.sleep(0.05)
+      put, delete = self.writes(cross)
+      self.assertEqual([put['method'], delete['method']], ['PUT', 'DELETE'])
+      self.assertGreaterEqual(delete['start'], put['end'], 'at most one write in flight per message and emoji')
+      self.wait_server(cross, [])
+      time.sleep(0.5)
+      self.assertEqual(chrome.eval(state), 'none')
+      # ii. Add, remove, add while the PUT is out: coalesced to one PUT, no DELETE, the reaction stays.
+      self.proxy.qa.stall.append({'path': path, 'ms': 1200, 'count': 1})
+      chrome.eval(f"{quick}, {quick}, {quick}, true")
+      self.assertEqual(chrome.eval(state), f'true {self.THUMBS}1')
+      self.wait_server(cross, ['Owner'])
+      time.sleep(1.0)
+      self.assertEqual([e['method'] for e in self.writes(cross)], ['PUT', 'DELETE', 'PUT'])
+      self.assertEqual(chrome.eval(state), f'true {self.THUMBS}1')
+    finally:
+      chrome.close()
+
+  @staticmethod
+  def raw(chrome, key, code, vk, shift=False):
+    k = {'key': key, 'code': code, 'windowsVirtualKeyCode': vk, 'modifiers': 8 if shift else 0}
+    chrome.send('Input.dispatchKeyEvent', dict(k, type='rawKeyDown'))
+    chrome.send('Input.dispatchKeyEvent', dict(k, type='keyUp'))
+
+  def test_keyboard_route_from_the_composer_to_a_message_reaction_and_back(self):
+    focused = ("(() => { const a = document.activeElement; const r = a && a.closest('.msg[data-msg-id]');"
+               " return (r ? 'msg:' + r.dataset.msgId + ':' : '') + (a.id || a.dataset.act || a.dataset.emoji"
+               " || (a.matches('.msg[data-msg-id]') ? 'row' : a.className)); })()")
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      cross, row, state = self.open_kimi(chrome)
+      chrome.eval("document.activeElement && document.activeElement.blur(), true")
+      self.press(chrome, '/', 'Slash', 191, '/')            # the global shortcut, not a programmatic focus
+      self.assertEqual(chrome.eval(focused), 'compose-body')
+      self.assertEqual(chrome.eval("document.getElementById('compose-body').value"), '')
+      # i. Up from the empty composer: the newest message; Up again until Kimi's cross-check.
+      self.raw(chrome, 'ArrowUp', 'ArrowUp', 38)
+      last = chrome.eval("[...document.querySelectorAll('#messages .msg[data-msg-id]:not(.live)')].pop().dataset.msgId")
+      self.assertEqual(chrome.eval(focused), f'msg:{last}:row')
+      for _ in range(6):
+        if chrome.eval(focused) == f'msg:{cross}:row':
+          break
+        self.raw(chrome, 'ArrowUp', 'ArrowUp', 38)
+      self.assertEqual(chrome.eval(focused), f'msg:{cross}:row')
+      self.assertEqual(chrome.eval(f"getComputedStyle({row}.querySelector('.msg-tools')).pointerEvents"), 'auto',
+                       'a focused message shows its quick actions')
+      # ii. Enter opens the message menu; Enter on "React with" reacts and returns to the message.
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for("!document.getElementById('msg-menu').hidden", timeout=2)
+      self.assertEqual(chrome.eval("document.activeElement.dataset.act"), 'react')
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for(f"{state} === 'true {self.THUMBS}1'", timeout=3)
+      self.assertTrue(chrome.eval("document.getElementById('msg-menu').hidden"))
+      self.assertEqual(chrome.eval(focused), f'msg:{cross}:row')
+      self.wait_server(cross, ['Owner'])
+      # iii. Right steps into the controls (the "#2" chip, then the pill); Space removes the reaction.
+      self.raw(chrome, 'ArrowRight', 'ArrowRight', 39)
+      self.assertIn('md-msg-ref', chrome.eval(focused))
+      self.raw(chrome, 'ArrowRight', 'ArrowRight', 39)
+      self.assertEqual(chrome.eval(focused), f'msg:{cross}:{self.THUMBS}')
+      self.press(chrome, ' ', 'Space', 32, ' ')
+      chrome.wait_for(f"{state} === 'none'", timeout=3)
+      self.assertEqual(chrome.eval(focused), f'msg:{cross}:react', 'the pill went away: focus on the quick action')
+      self.wait_server(cross, [])
+      # iv. Escape: back to the message, then to the composer. Down past the newest message also returns.
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      self.assertEqual(chrome.eval(focused), f'msg:{cross}:row')
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      self.assertEqual(chrome.eval(focused), 'compose-body')
+      self.raw(chrome, 'ArrowUp', 'ArrowUp', 38)
+      self.raw(chrome, 'ArrowDown', 'ArrowDown', 40)
+      self.assertEqual(chrome.eval(focused), 'compose-body')
+      # v. Shift+F10 on a message opens the same menu; Escape returns to the message.
+      self.raw(chrome, 'ArrowUp', 'ArrowUp', 38)
+      self.raw(chrome, 'F10', 'F10', 121, shift=True)
+      chrome.wait_for("!document.getElementById('msg-menu').hidden", timeout=2)
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      self.assertEqual(chrome.eval(focused), f'msg:{last}:row')
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_visual_qa_screenshots(self):
     keep = os.environ.get('LYRA_QA_SHOTS')
     out = keep or tempfile.mkdtemp(prefix='lyra-shots-', dir=os.environ.get('LYRA_TEST_TMP'))

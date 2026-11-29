@@ -41,6 +41,9 @@
 //   LyraBoard.reactionPills(reactions, viewerId) -> [{ emoji, count, mine, names, title, label }] in first-reacted order
 //   LyraBoard.hasReacted(reactions, viewerId, emoji) / toggledReactions(reactions, viewer, emoji, add)
 //   LyraBoard.overlayReactions(reactions, pending, viewer) -> what to show while a toggle is in flight
+//   LyraBoard.rxWant(entry, desired) / rxDone(entry) -> one write in flight per (message, emoji), coalesced
+//   LyraBoard.keepNewerReactions(msgs, latest, startedAt) -> an older transcript read never undoes a newer re-read
+//   LyraBoard.rowStep(count, index, key) / controlStep(count, index, key) -> the thread's keyboard route
 //   LyraBoard.patchReactions(msgs, messageId, reactions) -> a new list with that message's reactions replaced
 //   LyraBoard.canReact(conv, msg)        -> the viewer may add or remove reactions on this message
 //   LyraBoard.reactionPath(messageId, emoji) / reactionProbeQuery(messageId)
@@ -560,14 +563,14 @@
   // The server sends one row per (reactor, emoji): { emoji, by, by_name }.
   function reactionPills(reactions, viewerId) {
     var order = [];
-    var by = {};
+    var by = new Map();                   // never a plain object: an "emoji" may be "__proto__" or "constructor"
     (reactions || []).forEach(function (r) {
       if (!r || !r.emoji) return;
-      var p = by[r.emoji];
-      if (!p) { p = by[r.emoji] = { emoji: r.emoji, count: 0, mine: false, names: [], ids: {} }; order.push(p); }
+      var p = by.get(r.emoji);
+      if (!p) { p = { emoji: r.emoji, count: 0, mine: false, names: [], ids: new Map() }; by.set(r.emoji, p); order.push(p); }
       var key = String(r.by);
-      if (Object.prototype.hasOwnProperty.call(p.ids, key)) return;   // one vote per person
-      p.ids[key] = true;
+      if (p.ids.has(key)) return;         // one vote per person
+      p.ids.set(key, true);
       p.count += 1;
       if (sameId(r.by, viewerId)) p.mine = true;
       p.names.push(sameId(r.by, viewerId) ? 'You' : (r.by_name || 'Someone'));
@@ -593,12 +596,77 @@
     return rest;
   }
 
-  // pending maps emoji -> true (adding) or false (removing) for toggles still in flight.
+  // pending is a Map (or a plain object) of emoji -> true (adding) or false (removing) for toggles that
+  // are not yet confirmed by an authoritative read.
   function overlayReactions(reactions, pending, viewer) {
     var out = (reactions || []).slice();
     if (!pending) return out;
-    Object.keys(pending).forEach(function (e) { out = toggledReactions(out, viewer, e, !!pending[e]); });
+    if (typeof pending.forEach === 'function' && typeof pending.get === 'function') {
+      pending.forEach(function (want, e) { out = toggledReactions(out, viewer, e, !!want); });
+    } else {
+      Object.keys(pending).forEach(function (e) { out = toggledReactions(out, viewer, e, !!pending[e]); });
+    }
     return out;
+  }
+
+  // Writes for one (message, emoji): at most one request in flight, coalesced to the latest wish.
+  //   rxWant(entry, desired) -> { entry, send }: send is the boolean to PUT (true) or DELETE (false) now,
+  //     or null when a request is already in flight (its follow-up is decided by rxDone)
+  //   rxDone(entry)          -> { entry, send }: after the in-flight request settles (answered or failed),
+  //     one follow-up when the wish changed meanwhile, else send null (the key is settled)
+  function rxWant(entry, desired) {
+    var e = entry ? { desired: entry.desired, sent: entry.sent } : { desired: desired, sent: null };
+    e.desired = !!desired;
+    if (e.sent === null) { e.sent = e.desired; return { entry: e, send: e.desired }; }
+    return { entry: e, send: null };
+  }
+
+  function rxDone(entry) {
+    var e = { desired: !!entry.desired, sent: entry.sent };
+    if (e.sent !== null && e.desired !== e.sent) { e.sent = e.desired; return { entry: e, send: e.desired }; }
+    e.sent = null;
+    return { entry: e, send: null };
+  }
+
+  // A transcript read that started before a newer single-message re-read must not put older reactions
+  // back: latest maps message id -> { at, reactions } (at: when that re-read started).
+  function keepNewerReactions(msgs, latest, startedAt) {
+    if (!latest || !latest.size) return msgs;
+    var out = msgs;
+    (msgs || []).forEach(function (m, i) {
+      if (!m || m.id == null) return;
+      var l = latest.get(m.id);
+      if (!l || !(l.at > startedAt)) return;
+      if (out === msgs) out = msgs.slice();
+      var copy = {};
+      Object.keys(m).forEach(function (k) { copy[k] = m[k]; });
+      copy.reactions = l.reactions.slice();
+      out[i] = copy;
+    });
+    return out;
+  }
+
+  // Keyboard route through a thread (no Tab, section 8): rows of messages, and the controls inside one.
+  //   rowStep(count, index, key)     -> a row index, 'composer' (Down past the last row, Escape) or null
+  //   controlStep(count, index, key) -> a control index, 'row' (Left past the first, Escape) or null
+  function rowStep(count, index, key) {
+    if (!count) return key === 'Escape' ? 'composer' : null;
+    if (key === 'ArrowUp') return Math.max(0, index - 1);
+    if (key === 'ArrowDown') return index + 1 < count ? index + 1 : 'composer';
+    if (key === 'Home') return 0;
+    if (key === 'End') return count - 1;
+    if (key === 'Escape') return 'composer';
+    return null;
+  }
+
+  function controlStep(count, index, key) {
+    if (key === 'Escape') return 'row';
+    if (!count) return null;
+    if (key === 'ArrowRight') return Math.min(count - 1, index + 1);
+    if (key === 'ArrowLeft') return index > 0 ? index - 1 : 'row';
+    if (key === 'Home') return 0;
+    if (key === 'End') return count - 1;
+    return null;
   }
 
   function patchReactions(msgs, messageId, reactions) {
@@ -763,6 +831,11 @@
     hasReacted: hasReacted,
     toggledReactions: toggledReactions,
     overlayReactions: overlayReactions,
+    rxWant: rxWant,
+    rxDone: rxDone,
+    keepNewerReactions: keepNewerReactions,
+    rowStep: rowStep,
+    controlStep: controlStep,
     patchReactions: patchReactions,
     canReact: canReact,
     reactionPath: reactionPath,

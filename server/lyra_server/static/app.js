@@ -69,9 +69,11 @@ const S = {
   jump: { id: null, at: 0, seq: 0 },
   // In-thread search ("Search chat").
   ts: { open: false, q: '', results: [], sel: 0, seq: 0, timer: null, loading: false, error: '', shown: false, abort: null },
-  // Stage 5E reactions: per message id, toggles in flight ({ emoji: add }), a sequence per toggle and per
-  // re-read so only the newest answer commits, and the open message menu.
-  rx: { pending: new Map(), seq: new Map(), probe: new Map(), tapped: null },
+  // Stage 5E reactions, per message id: writes (Map emoji -> { desired, sent, settled }: one request in
+  // flight per emoji, coalesced), a sequence per single-message re-read so only the newest commits, the
+  // newest re-read's list (latest: { at, reactions }, so an older transcript read never undoes it), and
+  // the message whose actions a tap opened.
+  rx: { writes: new Map(), probe: new Map(), latest: new Map(), tapped: null },
   msgMenu: null,
 };
 
@@ -319,7 +321,7 @@ function showLogin() {
   // The ended session's work stops: no resync retries, no requests still in flight.
   stopEvents();
   S.cache.clear();                            // transcripts never outlive the session
-  S.rx.pending.clear(); S.rx.seq.clear(); S.rx.probe.clear(); S.rx.tapped = null;
+  S.rx.writes.clear(); S.rx.probe.clear(); S.rx.latest.clear(); S.rx.tapped = null;
   const r = S.resync;
   clearTimeout(r.timer);
   r.pending = false; r.inflight = false; r.again = false; r.attempt = 0; r.initial = false; r.dirty = null;
@@ -2213,6 +2215,7 @@ async function loadWindow(query, opts) {
   S.win.replacing = true;
   let committed = false;
   try {
+    const startedAt = performance.now();         // newer reaction re-reads win (section 16.3)
     const r = await api('GET', `/api/v1/conversations/${id}/messages?${query}`);
     if (navigation !== S.navigation || seq <= v.committed || gen !== S.win.gen) return false;
     v.committed = seq;
@@ -2222,7 +2225,7 @@ async function loadWindow(query, opts) {
     const again = S.win.reloadAfter;
     S.win = Object.assign(freshWindow(gen), { hasBefore: w.hasBefore, hasAfter: w.hasAfter, total: w.total,
       quietUntil: S.win.quietUntil });
-    S.msgs = r.messages || [];
+    S.msgs = freshReactions(r.messages || [], startedAt);
     S.msgsConvId = id;
     noteLoaded(S.msgs, id);
     if (o.jumpTo != null) markJump(o.jumpTo);
@@ -2282,6 +2285,7 @@ async function reloadConv(opts) {
   const query = !tail ? B.windowQuery(S.msgs) : S.win.cached ? B.tailQuery(S.msgs, { keep: S.msgs.length })
     : B.tailQuery(S.msgs);
   try {
+    const startedAt = performance.now();         // newer reaction re-reads win (section 16.3)
     const r = await api('GET', `/api/v1/conversations/${id}/messages?${query}`);
     // Another conversation or window is open now, or a newer read of this transcript already committed.
     if (navigation !== S.navigation || seq <= v.committed || gen !== S.win.gen) return;
@@ -2292,7 +2296,7 @@ async function reloadConv(opts) {
     }
     applyConvMeta(r, id);
     const before = lastMsgId();
-    S.msgs = B.mergeMessages(S.msgs, r.messages || []);
+    S.msgs = freshReactions(B.mergeMessages(S.msgs, r.messages || []), startedAt);
     S.win.cached = false;                         // revalidated: read receipts may now go out
     if (typeof r.total_count === 'number') S.win.total = r.total_count;
     noteLoaded(r.messages || [], id);
@@ -2320,12 +2324,13 @@ async function loadEarlier() {
   w.error = '';
   renderHistoryEdge();
   try {
+    const startedAt = performance.now();         // newer reaction re-reads win (section 16.3)
     const r = await api('GET', `/api/v1/conversations/${id}/messages?${B.earlierQuery(first.id)}`);
     if (gen !== S.win.gen || navigation !== S.navigation) return;
     const box = $('messages');
     const beforeTop = box.scrollTop;
     const beforeHeight = box.scrollHeight;
-    S.msgs = B.mergeMessages(r.messages || [], S.msgs);     // copies already loaded are newer: they win
+    S.msgs = freshReactions(B.mergeMessages(r.messages || [], S.msgs), startedAt);     // copies already loaded are newer: they win
     w.hasBefore = !!r.has_more_before;
     w.earlierLoaded = true;
     w.loadingBefore = false;
@@ -2351,9 +2356,10 @@ async function loadLater() {
   w.loadingAfter = true;
   renderLatestPill();
   try {
+    const startedAt = performance.now();         // newer reaction re-reads win (section 16.3)
     const r = await api('GET', `/api/v1/conversations/${id}/messages?${B.laterQuery(newest)}`);
     if (gen !== S.win.gen || navigation !== S.navigation) return;
-    S.msgs = B.mergeMessages(r.messages || [], S.msgs);
+    S.msgs = freshReactions(B.mergeMessages(r.messages || [], S.msgs), startedAt);
     w.hasAfter = !!r.has_more_after;
     w.loadingAfter = false;
     noteLoaded(r.messages || [], id);
@@ -2736,8 +2742,10 @@ function messageNode(m, ctx) {
   const tapped = tools && m.id != null && S.rx.tapped === String(m.id);
   const node = h('div', { class: 'msg' + (mine ? ' mine' : '') + (m.local ? ' local' : '') + (tapped ? ' is-tools' : ''),
     'data-msg-id': m.id || '',
+    // A row is focusable by script only (the board never moves focus on Tab): see onMsgKey.
+    tabindex: m.id != null && !m.local ? '-1' : null,
     oncontextmenu: (ev) => onMsgContextMenu(ev, m),
-    onkeydown: (ev) => { if (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10')) onMsgContextMenu(ev, m); } });
+    onkeydown: (ev) => onMsgKey(ev, m) });
   if (!mine) node.append(avatar(m.sender, 'sm', { consul }));
   node.append(bubble);
   applyJumpMark(node, m);
@@ -2754,9 +2762,11 @@ function startReply(m) {
 }
 
 // --- Stage 5E: reactions -------------------------------------------------------------------
-// Only reactions that exist are drawn (no empty emoji bar). The viewer's own toggles show at once
-// (S.rx.pending over m.reactions) and the server's answer, or a re-read after an SSE "reaction"
-// event, replaces m.reactions in the open thread and in the transcript cache alike.
+// Only reactions that exist are drawn (no empty emoji bar). The viewer's own toggles show at once (the
+// wishes in S.rx.writes over m.reactions). Writes are serialized per (message, emoji) and coalesced to
+// the latest wish; a write's answer is never committed as such: once a key settles, one authoritative
+// re-read of that message (the same one an SSE "reaction" event triggers) replaces m.reactions in the
+// open thread and in the transcript cache, so a late answer can never undo newer state.
 
 function viewer() {
   const owner = S.board && S.board.owner;
@@ -2764,8 +2774,16 @@ function viewer() {
   return { id, display_name: owner && owner.id === id ? owner.display_name : 'You' };
 }
 
+function wishes(mid) {
+  const per = S.rx.writes.get(mid);
+  if (!per || !per.size) return null;
+  const out = new Map();
+  per.forEach((w, emoji) => out.set(emoji, w.desired));
+  return out;
+}
+
 function shownReactions(m) {
-  return B.overlayReactions(m.reactions, m.id != null ? S.rx.pending.get(m.id) : null, viewer());
+  return B.overlayReactions(m.reactions, m.id != null ? wishes(m.id) : null, viewer());
 }
 
 function reactionRow(m) {
@@ -2784,38 +2802,60 @@ function msgTools(m) {
 
 function currentMsg(id) { return S.msgs.find((x) => x && x.id === id) || null; }
 
-async function toggleReaction(m0, emoji) {
+function toggleReaction(m0, emoji) {
   if (!S.conv || !B.canReact(S.conv, m0)) return;
   const convId = S.conv.id;
   const mid = m0.id;
   const m = currentMsg(mid) || m0;
-  const add = !B.hasReacted(shownReactions(m), viewer().id, emoji);
-  S.rx.pending.set(mid, Object.assign({}, S.rx.pending.get(mid), { [emoji]: add }));
-  const seq = (S.rx.seq.get(mid) || 0) + 1;
-  S.rx.seq.set(mid, seq);
+  const desired = !B.hasReacted(shownReactions(m), viewer().id, emoji);
+  let per = S.rx.writes.get(mid);
+  if (!per) { per = new Map(); S.rx.writes.set(mid, per); }
+  const step = B.rxWant(per.get(emoji), desired);
+  per.set(emoji, Object.assign(step.entry, { settled: false }));
   paintReactions(mid);
-  try {
-    const r = await api(add ? 'PUT' : 'DELETE', B.reactionPath(mid, emoji));
-    if (S.rx.seq.get(mid) !== seq) return;               // a newer toggle on this message owns the pills now
-    S.rx.pending.delete(mid);
-    commitReactions(convId, mid, r.reactions || []);
-  } catch (e) {
-    if (S.rx.seq.get(mid) !== seq) return;
-    S.rx.pending.delete(mid);
-    paintReactions(mid);                                 // back to what the server last said
-    if (e.name !== 'AbortError') toast(`Reaction not saved: ${e.status ? e.message : 'network error'}`, 'bad');
-  }
+  if (step.send !== null) runReactionWrite(convId, mid, emoji, step.send);
 }
 
-// The server's list for one message, written to the open thread (if it shows it) and to the cache.
-function commitReactions(convId, mid, reactions) {
-  if (S.conv && S.conv.id === convId && S.msgsConvId === convId) {
-    S.msgs = B.patchReactions(S.msgs, mid, reactions);
+// One PUT or DELETE; then either the follow-up the user asked for meanwhile, or settle and re-read.
+async function runReactionWrite(convId, mid, emoji, add) {
+  let failed = null;
+  try { await api(add ? 'PUT' : 'DELETE', B.reactionPath(mid, emoji)); } catch (e) { failed = e; }
+  const per = S.rx.writes.get(mid);
+  const w = per && per.get(emoji);
+  if (!w) return;                                        // signed out meanwhile
+  const next = B.rxDone(w);
+  Object.assign(w, next.entry);
+  if (next.send !== null) { runReactionWrite(convId, mid, emoji, next.send); return; }
+  if (failed) {
+    per.delete(emoji);                                   // back to what the server last said
+    if (!per.size) S.rx.writes.delete(mid);
     paintReactions(mid);
+    if (failed.name !== 'AbortError') toast(`Reaction not saved: ${failed.status ? failed.message : 'network error'}`, 'bad');
+  } else {
+    w.settled = true;                                    // shown until the re-read below confirms it
   }
+  probeReactions(convId, mid);
+}
+
+// An authoritative list for one message (from a re-read that started at `at`), written to the open
+// thread (if it shows it) and to the cache; settled wishes are now part of it and stop overlaying.
+function commitReactions(convId, mid, reactions, at) {
+  const now = performance.now();
+  S.rx.latest.forEach((l, id) => { if (now - l.at > 120000) S.rx.latest.delete(id); });
+  S.rx.latest.set(mid, { at, reactions: reactions.slice() });
+  const per = S.rx.writes.get(mid);
+  if (per) {
+    per.forEach((w, emoji) => { if (w.settled) per.delete(emoji); });
+    if (!per.size) S.rx.writes.delete(mid);
+  }
+  if (S.conv && S.conv.id === convId && S.msgsConvId === convId) S.msgs = B.patchReactions(S.msgs, mid, reactions);
+  paintReactions(mid);
   const entry = S.cache.get(convId);                     // get, not lruGet: an update is not a visit
   if (entry) entry.msgs = B.patchReactions(entry.msgs, mid, reactions);
 }
+
+// A transcript read keeps any newer single-message re-read (B.keepNewerReactions).
+function freshReactions(msgs, startedAt) { return B.keepNewerReactions(msgs, S.rx.latest, startedAt); }
 
 // SSE "reaction" names the message but carries no list: re-read that one message when it is on screen
 // or cached (a cold open reads it anyway).
@@ -2832,12 +2872,19 @@ function onReactionEvent(d) {
 async function probeReactions(cid, mid) {
   const seq = (S.rx.probe.get(mid) || 0) + 1;
   S.rx.probe.set(mid, seq);
+  const at = performance.now();
   try {
     const r = await api('GET', `/api/v1/conversations/${cid}/messages?${B.reactionProbeQuery(mid)}`);
-    if (S.rx.probe.get(mid) !== seq) return;
+    if (S.rx.probe.get(mid) !== seq) return;             // a newer re-read of this message owns it
     const m = (r.messages || []).find((x) => x && x.id === mid);
-    if (m) commitReactions(cid, mid, m.reactions || []);
-  } catch (_e) { /* the next revalidation re-reads it */ }
+    if (m) commitReactions(cid, mid, m.reactions || [], at);
+  } catch (_e) {
+    if (S.rx.probe.get(mid) !== seq) return;
+    // No confirmation: stop overlaying settled wishes (the next event or revalidation re-reads it).
+    const per = S.rx.writes.get(mid);
+    if (per) { per.forEach((w, emoji) => { if (w.settled) per.delete(emoji); }); if (!per.size) S.rx.writes.delete(mid); }
+    paintReactions(mid);
+  }
 }
 
 // Redraw one message's pills and quick button in place: no full re-render, focus and scroll kept.
@@ -2849,6 +2896,79 @@ function paintReactions(mid) {
   const stick = B.atBottom(box, 4);
   MOD.rx.paint(node.querySelector(':scope > .bubble'), reactionRow(m), msgTools(m));
   if (stick) box.scrollTop = box.scrollHeight;
+}
+
+// --- keyboard route through the thread (no Tab, section 8) ------------------------------------
+// From an empty composer, Up focuses the newest message; Up and Down (Home, End) move between messages;
+// Enter, Space, Shift+F10 or the ContextMenu key open the message menu; Right steps into the message's
+// controls (pills, Reply, quick actions), Left steps back; Escape goes from a control to its message
+// and from a message to the composer.
+
+function threadRows() {
+  return Array.from($('messages').querySelectorAll('.msg[data-msg-id]:not(.live)')).filter((r) => r.dataset.msgId);
+}
+
+function rowControls(row) {
+  return Array.from(row.querySelectorAll(':scope > .bubble button, :scope > .bubble a[href]'))
+    .filter((el) => !el.disabled && !el.closest('.md-q') && el.getClientRects().length > 0);
+}
+
+function focusRow(row) {
+  if (!row) return;
+  row.focus({ preventScroll: true });
+  row.scrollIntoView({ block: 'nearest' });
+}
+
+function focusComposer() {
+  if (!$('composer').hidden) $('compose-body').focus();
+}
+
+function onMsgKey(ev, m) {
+  const row = ev.currentTarget;
+  if (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10')) { onMsgContextMenu(ev, m); return; }
+  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.isComposing) return;
+  if (ev.target === row) {
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault();
+      if (B.canReact(S.conv, m) || canReply(m)) openMsgMenu(ev, m);
+      return;
+    }
+    if (ev.key === 'ArrowRight') {
+      const c = rowControls(row);
+      if (c.length) { ev.preventDefault(); c[0].focus(); }
+      return;
+    }
+    const rows = threadRows();
+    const to = B.rowStep(rows.length, rows.indexOf(row), ev.key);
+    if (to === null) return;
+    ev.preventDefault();
+    if (to === 'composer') focusComposer(); else focusRow(rows[to]);
+    return;
+  }
+  const ctl = ev.target.closest('button, a[href]');
+  if (!ctl || ctl.closest('.md-q')) return;           // question cards keep their own keys
+  const c = rowControls(row);
+  const to = B.controlStep(c.length, c.indexOf(ctl), ev.key);
+  if (to === null) return;
+  ev.preventDefault();
+  if (to === 'row') focusRow(row); else c[to].focus();
+}
+
+// A thread re-render keeps the keyboard where it was: the same message, pill or quick action.
+function rowFocusMark(box) {
+  const ae = document.activeElement;
+  const row = ae && box.contains(ae) ? ae.closest('.msg[data-msg-id]') : null;
+  if (!row || !row.dataset.msgId || ae.closest('.md-q')) return null;
+  const sel = ae === row ? null : ae.dataset.emoji ? `.rx-pill[data-emoji="${CSS.escape(ae.dataset.emoji)}"]`
+    : ae.dataset.act ? `.msg-tools [data-act="${CSS.escape(ae.dataset.act)}"]` : null;
+  return { mid: row.dataset.msgId, sel };
+}
+
+function rowFocusRestore(box, mark) {
+  if (!mark || (document.activeElement && document.activeElement !== document.body)) return;
+  const row = box.querySelector(`.msg[data-msg-id="${CSS.escape(mark.mid)}"]`);
+  if (!row) return;
+  ((mark.sel && row.querySelector(mark.sel)) || row).focus({ preventScroll: true });
 }
 
 // --- message menu: right-click, the keyboard menu keys, or the "..." hover action ----------------
@@ -2884,7 +3004,8 @@ function openMsgMenu(ev, m) {
   if (!menu.firstChild) return;
   const more = document.querySelector(`#messages .msg[data-msg-id="${CSS.escape(String(m.id))}"] .msg-more`);
   if (more) more.setAttribute('aria-expanded', 'true');
-  S.msgMenu = { id: m.id };
+  const fromRow = document.activeElement && document.activeElement.matches && document.activeElement.matches('.msg[data-msg-id]');
+  S.msgMenu = { id: m.id, fromRow };
   menu.hidden = false;
   const x = fromKeys ? (ev.type === 'click' ? r.right - menu.offsetWidth : r.left + 24) : ev.clientX;
   const y = fromKeys ? (ev.type === 'click' ? r.bottom + 4 : r.top + 24) : ev.clientY;
@@ -2898,13 +3019,14 @@ function closeMsgMenu(restoreFocus) {
   if (!menu || menu.hidden) return;
   menu.hidden = true;
   const id = S.msgMenu && S.msgMenu.id;
+  const fromRow = !!(S.msgMenu && S.msgMenu.fromRow);
   S.msgMenu = null;
   const node = id != null ? document.querySelector(`#messages .msg[data-msg-id="${CSS.escape(String(id))}"]`) : null;
   const more = node && node.querySelector('.msg-more');
   if (more) more.setAttribute('aria-expanded', 'false');
   if (restoreFocus && node) {
-    const back = more || node.querySelector('.rx-pill, .msg-foot button');
-    if (back) back.focus({ preventScroll: true });
+    const back = fromRow ? node : (more || node.querySelector('.rx-pill, .msg-foot button') || node);
+    back.focus({ preventScroll: true });
   }
 }
 
@@ -3024,6 +3146,7 @@ function renderMessages(opts) {
   const wasNear = nearBottom(box);
   const top = box.scrollTop;
   const mark = focusMark(box);
+  const rowMark = rowFocusMark(box);
   clear(box);
   S.receiptNodes.clear();
   if (!S.conv) {
@@ -3079,6 +3202,7 @@ function renderMessages(opts) {
   }
   renderLatestPill();
   focusRestore(box, mark);
+  rowFocusRestore(box, rowMark);
   maybeMarkRead();
 }
 
@@ -3659,6 +3783,12 @@ $('compose-body').addEventListener('keydown', (ev) => {
     closeMention();
     ev.preventDefault();
     if (!$('compose-send').disabled) $('composer').requestSubmit();
+    return;
+  }
+  // Up in an empty box enters the thread at the newest message (keyboard route, section 8).
+  if (ev.key === 'ArrowUp' && !ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey && $('compose-body').value === '') {
+    const rows = threadRows();
+    if (rows.length) { ev.preventDefault(); focusRow(rows[rows.length - 1]); }
   }
 });
 

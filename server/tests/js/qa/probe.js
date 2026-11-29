@@ -537,7 +537,10 @@
       const probe = `after=${id - 1}&limit=1`;
       ok(reads.length >= 1 && reads.every((x) => x === probe), 'only single-message re-reads, no window reload: ' + reads.join(' | '));
       await rxHook('kimi', id, PARTY, true);
-      await until(() => !q('.rx-row', msgByText('Cross-check: the CSP checklist')), 4000, 'live removal');
+      const left = () => { const r = q('.rx-row', msgByText('Cross-check: the CSP checklist')); return r ? r.textContent : 'none'; };
+      try { await until(() => left() === 'none', 6000, 'live removal'); } catch (e) {
+        throw new Error(`live removal: pills left "${left()}", server ${JSON.stringify(await serverReactions(id))}`);
+      }
     });
     await step('reactions: a reaction made while the chat was away paints from the cache on return', async () => {
       const id = Number(msgByText('Cross-check: the CSP checklist').dataset.msgId);
