@@ -1196,7 +1196,7 @@
         'Claude Pro ' + JSON.stringify(bars(poolCard('Claude Pro'))));
       ok(!qa('.rail-card[data-pool-id] .pill').some((p) => /% left/.test(p.textContent)), 'no "% left" pills');
       ok(q('.rail-sub', poolCard('Kimi Coding')) && poolCard('Kimi Coding').textContent.indexOf('quota unknown') !== -1, 'unknown quota');
-      const repeats = (card.textContent.match(/Google AI Ultra \(MiniMAC\)/g) || []).length;
+      const repeats = (card.textContent.match(/Google AI Ultra \(Studio Mac\)/g) || []).length;
       ok(repeats === 1, 'label repeated ' + repeats + ' times');
       ok(!q('#quota-alert').hidden && q('#quota-alert').textContent.indexOf('Claude Pro') !== -1, 'quota alert');
       card.click();
@@ -1213,7 +1213,7 @@
         ok(/\d+% left$/.test(q('.track', m).getAttribute('aria-label'))
           && q('.track', m).getAttribute('aria-label').endsWith(`${left}% left`), 'aria-label: ' + q('.track', m).getAttribute('aria-label'));
       });
-      const open = poolCard('Google AI Ultra (MiniMAC)');
+      const open = poolCard('Google AI Ultra (Studio Mac)');
       ok(open.getAttribute('aria-expanded') === 'true' && getComputedStyle(q('.rail-chev svg', open)).transform !== 'none', 'chevron turned');
       ok(getComputedStyle(q('.rail-chev svg', poolCard('Claude Max'))).transform === 'none', 'closed chevron');
       ok(qa('.rail-card').every((c) => q('.rail-chev svg', c) || !c.matches('button')), 'every card toggle is a chevron');

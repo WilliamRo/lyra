@@ -423,7 +423,7 @@
 
   test('dom markdown: @mentions highlight only known handles, never inside code or emails', function () {
     var el = stage();
-    M.renderInto(el, 'Hi @Gem and @kimi, mail a@gem.com, `@gem` and **@dario**', { mentions: ['gem', 'DARIO'] });
+    M.renderInto(el, 'Hi @Gem and @kimi, mail a@gem.example, `@gem` and **@dario**', { mentions: ['gem', 'DARIO'] });
     var m = Array.prototype.map.call(el.querySelectorAll('.md-mention'), function (s) { return s.textContent; });
     assert.deep(m, ['@Gem', '@dario']);
     assert.eq(el.querySelector('.md-mention').getAttribute('data-handle'), 'gem');

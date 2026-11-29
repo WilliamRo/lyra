@@ -4,6 +4,7 @@
 
 from datetime import datetime
 import hashlib
+import json
 import os
 import re
 import tempfile
@@ -40,6 +41,33 @@ def _asset_path(root, rel):
   path = (root / rel).resolve()
   path.relative_to(root.resolve())
   return path
+
+
+AVATAR_PREFIX = '/api/v1/avatars/'
+AVATAR_NAME_RE = re.compile(r'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}')
+AVATAR_HASHED_RE = re.compile(r'([0-9a-f]{16})\.(?:png|jpg|webp)')
+
+
+def _avatar_names(conn):
+  """Leaf names of the <data_dir>/avatars/ files that principals point at."""
+  names = set()
+  for (raw,) in conn.execute("SELECT avatar FROM principals WHERE avatar LIKE ?", (f'%{AVATAR_PREFIX}%',)):
+    try:
+      image = json.loads(raw).get('image')
+    except (ValueError, AttributeError):
+      continue
+    name = image[len(AVATAR_PREFIX):] if isinstance(image, str) and image.startswith(AVATAR_PREFIX) else ''
+    if AVATAR_NAME_RE.fullmatch(name) and '..' not in name:
+      names.add(name)
+  return sorted(names)
+
+
+def _check_avatar(name, data):
+  if not AVATAR_NAME_RE.fullmatch(name) or '..' in name:
+    raise ValueError('invalid avatar name in backup')
+  hashed = AVATAR_HASHED_RE.fullmatch(name)
+  if hashed and hashlib.sha256(data).hexdigest()[:16] != hashed.group(1):
+    raise ValueError('avatar backup checksum mismatch')
 
 
 def _verify(data, digest):
@@ -90,6 +118,15 @@ def backup(db_path, out=None, keep=14):
     for asset in assets:
       if asset[0] in bound:
         pack(*asset)
+    # Uploaded avatars live next to the database; keep the ones principals use (missing files
+    # already 404 and are skipped).
+    dst.execute('CREATE TABLE backup_avatar_bytes (name TEXT PRIMARY KEY, content BLOB NOT NULL)')
+    for name in _avatar_names(dst):
+      path = db_path.parent / 'avatars' / name
+      if path.is_file():
+        data = path.read_bytes()
+        _check_avatar(name, data)
+        dst.execute('INSERT INTO backup_avatar_bytes VALUES (?, ?)', (name, data))
     dst.commit()
     ok = dst.execute('PRAGMA integrity_check').fetchone()[0]
     if ok != 'ok':
@@ -143,8 +180,19 @@ def restore(src, db_path, force=False):
         with tempfile.NamedTemporaryFile(dir=work, delete=False) as image:
           image.write(row[0])
         os.replace(image.name, target)
-      if packed:
-        staged_db.execute('DROP TABLE backup_image_bytes')
+      avatars = staged_db.execute("SELECT 1 FROM sqlite_master WHERE name='backup_avatar_bytes'").fetchone()
+      if avatars:
+        root = db_path.parent / 'avatars'
+        for name, content in staged_db.execute('SELECT name, content FROM backup_avatar_bytes'):
+          _check_avatar(name, content)
+          root.mkdir(mode=0o700, exist_ok=True)
+          with tempfile.NamedTemporaryFile(dir=work, delete=False) as image:
+            image.write(content)
+          os.replace(image.name, root / name)
+      if packed or avatars:
+        for table, present in (('backup_image_bytes', packed), ('backup_avatar_bytes', avatars)):
+          if present:
+            staged_db.execute(f'DROP TABLE {table}')
         staged_db.commit()
         staged_db.execute('VACUUM')
     finally:

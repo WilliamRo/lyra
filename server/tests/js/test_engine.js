@@ -599,7 +599,7 @@
   });
 
   test('board: @mentions follow the server rule; the query, candidates and insertion', function () {
-    assert.deep(LB.extractMentions('@Gem and @dario, mail a@b.com, x.@no, @dario again, -@no, @ok_1-x.'), ['gem', 'dario', 'ok_1-x']);
+    assert.deep(LB.extractMentions('@Gem and @dario, mail a@b.example, x.@no, @dario again, -@no, @ok_1-x.'), ['gem', 'dario', 'ok_1-x']);
     assert.deep(LB.extractMentions('(@kimi) @-no'), ['kimi']);
     assert.deep(LB.mentionQuery('Hi @da', 6), { start: 3, end: 6, query: 'da' });
     assert.deep(LB.mentionQuery('@', 1), { start: 0, end: 1, query: '' });
@@ -733,7 +733,7 @@
     assert.eq(M.parse('#12 is fixed')[0].type, 'paragraph', '"#12" at the start of a line is not a heading');
     assert.eq(M.parse('# 12')[0].type, 'heading');
     // messageRefs: paragraphs, lists, quotes, callouts and tables; never code, headings or links.
-    var src = 'see #12, #12 and #7\n\n```\n#99\n```\n\n# Head #5\n\n[l #6](https://a.io)\n\n- item #8\n\n> quoted #9\n\n' +
+    var src = 'see #12, #12 and #7\n\n```\n#99\n```\n\n# Head #5\n\n[l #6](https://example.com)\n\n- item #8\n\n> quoted #9\n\n' +
       '> [!NOTE]\n> note #10\n\n| a |\n| --- |\n| #11 |';
     assert.deep(M.messageRefs(src), [12, 7, 8, 9, 10, 11]);
     assert.deep(M.messageRefs('no refs here, only #abc'), []);
