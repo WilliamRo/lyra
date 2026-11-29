@@ -48,6 +48,7 @@ const S = {
   conn: { up: false, attempt: 0, timer: null, tick: null, retryAt: 0, wasDown: false, lastBeat: 0 },
   sending: false, staged: [], navigation: 0, optimistic: [], readInFlight: {}, composeMode: 'queue', composeModes: ['queue'],
   cache: new Map(),
+  modelDraft: {}, modelNote: {}, modelBusy: {},
   pending: { board: false, convs: false, conv: false, timer: null }, receiptNodes: new Map(),
   qs: { items: [], all: [], sel: 0 }, needs: [], needsKeys: null, failed: new Map(), notifyConvs: new Set(),
   audio: null, menuHost: null, seenEventId: null, session: new AbortController(), pendingUploads: new Map(),
@@ -1069,7 +1070,9 @@ function agentRow(a) {
         h('span', { class: 'agent-name', text: a.display_name }),
         p.provider ? prov(p.provider, 13, null) : null,
         h('span', { class: 'agent-handle', text: '@' + a.handle }),
-        consul ? h('span', { class: 'pill consul', text: 'Consul' }) : null),
+        consul ? h('span', { class: 'pill consul', text: 'Consul' }) : null,
+        B.modelPending(a) ? h('span', { class: 'model-pending', title: 'Model change pending',
+          'aria-label': 'Model change pending' }, h('span', { class: 'model-pending-dot', 'aria-hidden': 'true' })) : null),
       h('span', { class: 'agent-line2' },
         a.hold ? h('span', { class: 'pill hold', title: `Held${a.hold.reason ? ': ' + a.hold.reason : ''}`, text: 'held' }) : null,
         statusPill(a),
@@ -1133,9 +1136,100 @@ function agentDetails(a, id) {
   }
   return h('div', { class: 'agent-details', id },
     kv,
+    modelSection(a),
     a.hold ? h('p', { class: 'hold-note', text: 'Delivery is held: messages wait on the server until you resume.' }) : null,
     h('label', {}, a.pool && a.pool.is_reporter ? 'Pool (usage reporter)' : 'Pool', poolSel),
     actions);
+}
+
+// --- Stage 5D: model and effort, strictly from the agent's reported model_catalog -------------------
+// S.modelDraft keeps the owner's unsaved choice per agent across re-renders (board refreshes, events);
+// S.modelNote holds a short per-agent message (an error, "Refresh requested").
+
+function modelSection(a) {
+  const ctl = B.modelControl(a);
+  const cat = ctl.catalog;
+  const sel = B.modelSelection(a, S.modelDraft[a.id]);
+  const status = B.modelStatus(a.model_config, cat);
+  const note = S.modelNote[a.id];
+  const busy = S.modelBusy[a.id];
+  const locked = !ctl.ready || !!busy;
+  const model = cat ? cat.models.find((m) => m.id === sel.model) : null;
+  const box = h('section', { class: 'model-ctl', 'aria-label': `Model and effort for ${a.display_name}`, 'data-agent-id': a.id });
+  box.append(h('div', { class: 'model-ctl-head' },
+    h('span', { class: 'model-ctl-title', text: 'Model' }),
+    status ? h('span', { class: `pill model-state ${status.tone}`.trim(), 'data-status': status.status, role: 'status',
+      text: status.label + (status.detail && status.status !== 'failed' ? `: ${status.detail}` : '') }) : null));
+  if (cat && cat.models.length) {
+    const modelSel = h('select', { 'data-focus': `model-${a.id}`, 'aria-label': `Model for ${a.display_name}`, disabled: locked,
+      onchange: (ev) => {
+        const m = cat.models.find((x) => x.id === ev.target.value);
+        const prev = S.modelDraft[a.id] || sel;
+        S.modelDraft[a.id] = { model: m.id, effort: B.pickEffort(m, prev.effort) };
+        renderAgents();
+      } },
+    ...cat.models.map((m) => h('option', { value: m.id, selected: m.id === sel.model, text: m.label })));
+    const row = h('div', { class: 'model-ctl-row' }, h('label', {}, 'Model', modelSel));
+    if (model && model.efforts.length) {
+      row.append(h('label', {}, 'Effort', h('select', { 'data-focus': `effort-${a.id}`, 'aria-label': `Effort for ${a.display_name}`,
+        disabled: locked, onchange: (ev) => { S.modelDraft[a.id] = { model: sel.model, effort: ev.target.value }; renderAgents(); } },
+      ...model.efforts.map((e) => h('option', { value: e, selected: e === sel.effort, text: e })))));
+    } else {
+      row.append(h('p', { class: 'model-ctl-noeffort muted', text: 'No effort options for this model' }));
+    }
+    box.append(row);
+    if (model && model.description) box.append(h('p', { class: 'model-ctl-desc muted', text: model.description }));
+  }
+  if (!ctl.ready) box.append(h('p', { class: 'model-ctl-note', 'data-reason': ctl.reason, text: ctl.note }));
+  if (status && status.status === 'failed') box.append(h('p', { class: 'error model-ctl-error', role: 'alert', text: status.detail }));
+  if (note) box.append(h('p', { class: (note.bad ? 'error ' : 'muted ') + 'model-ctl-msg', role: note.bad ? 'alert' : 'status', text: note.text }));
+  const actions = h('div', { class: 'model-ctl-actions' });
+  if (cat && cat.models.length) {
+    actions.append(h('button', { type: 'button', class: 'primary', 'data-act': 'model-apply', 'data-focus': `model-apply-${a.id}`,
+      disabled: locked, onclick: () => applyModel(a, sel) }, busy === 'apply' ? 'Applying…' : 'Apply'));
+  }
+  if (status && status.cancellable) {
+    actions.append(h('button', { type: 'button', class: 'ghost', 'data-act': 'model-cancel', 'data-focus': `model-cancel-${a.id}`,
+      disabled: !!busy, onclick: () => cancelModel(a) }, 'Cancel'));
+  }
+  actions.append(h('button', { type: 'button', class: 'quiet', 'data-act': 'model-refresh', 'data-focus': `model-refresh-${a.id}`,
+    disabled: !ctl.canRefresh || !!busy, title: ctl.canRefresh ? 'Ask the connector for its current model list' : 'The agent must be online',
+    onclick: () => refreshCatalog(a) }, 'Refresh catalog'));
+  box.append(actions);
+  return box;
+}
+
+async function modelCall(a, kind, run) {
+  S.modelBusy[a.id] = kind;
+  delete S.modelNote[a.id];
+  renderAgents();
+  try { await run(); }
+  catch (e) { S.modelNote[a.id] = { bad: true, text: `Could not ${kind === 'apply' ? 'apply' : kind === 'cancel' ? 'cancel' : 'refresh'}: ${e.message}` }; }
+  finally { delete S.modelBusy[a.id]; renderAgents(); }
+}
+
+function applyModel(a, sel) {
+  return modelCall(a, 'apply', async () => {
+    const r = await api('PUT', `/api/v1/admin/principals/${a.id}/model-config`, B.modelRequest(sel));
+    const live = agentById(a.id);
+    if (live && r && r.model_config) live.model_config = r.model_config;   // the principal event confirms it
+    delete S.modelDraft[a.id];
+  });
+}
+
+function cancelModel(a) {
+  return modelCall(a, 'cancel', async () => {
+    const r = await api('DELETE', `/api/v1/admin/principals/${a.id}/model-config`);
+    const live = agentById(a.id);
+    if (live && live.model_config) live.model_config = (r && r.model_config) || Object.assign({}, live.model_config, { status: 'cancelled' });
+  });
+}
+
+function refreshCatalog(a) {
+  return modelCall(a, 'refresh', async () => {
+    await api('POST', `/api/v1/admin/principals/${a.id}/model-catalog/refresh`, {});
+    S.modelNote[a.id] = { bad: false, text: 'Refresh requested. The list updates when the connector answers.' };
+  });
 }
 
 // --- Stage 4B control plane: consumer liveness and Consul wake ---------------------------
@@ -1497,6 +1591,9 @@ function renderAgents() {
   renderNeeds();
   const roster = $('roster');
   const keepScroll = roster.scrollTop;
+  // A re-render (an event, a refresh) keeps keyboard focus on the same control (data-focus key).
+  const ae = document.activeElement;
+  const focusKey = ae && roster.contains(ae) && ae.dataset ? ae.dataset.focus : null;
   const root = clear($('roster-groups'));
   if (!agents.length) {
     root.append(h('p', { class: 'list-empty', text: 'No agents yet. Create an invite in Senate.' }));
@@ -1510,6 +1607,10 @@ function renderAgents() {
       h('div', { class: 'rail-group single' }, h('div', { class: 'rail-agents' }, revoked.map(agentRow))));
   }
   roster.scrollTop = keepScroll;
+  if (focusKey) {
+    const back = roster.querySelector(`[data-focus="${CSS.escape(focusKey)}"]`);
+    if (back && !back.disabled) back.focus();
+  }
 }
 
 document.querySelectorAll('.seg-btn[data-group]').forEach((b) => b.addEventListener('click', () => {

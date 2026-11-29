@@ -527,6 +527,131 @@
     });
   }
 
+  // ---------------------------------------------------------------------------
+  // Stage 5D: per-agent model and effort from the agent's own catalog
+  // ---------------------------------------------------------------------------
+  const CATALOG = { hot_switch: true, source: 'qa-connector', updated_at: 1, models: [
+    { id: 'model-a', label: 'Model A', efforts: ['low', 'medium', 'high'], default_effort: 'medium', description: 'Balanced' },
+    { id: 'model-b', label: 'Model B', efforts: [], default_effort: null, description: null },
+    { id: 'model-c', label: 'Model C', efforts: ['fast', 'deep'], default_effort: null, description: 'Two speeds' }] };
+  const stubModel = (handle, catalog) => hook(`model?handle=${handle}&catalog=` + encodeURIComponent(catalog ? JSON.stringify(catalog) : 'none'));
+  const modelStatus = (handle, status, error) => hook(`model-status?handle=${handle}&status=${status}` + (error ? '&error=' + encodeURIComponent(error) : ''));
+  const agentIdOf = (name) => agentMain(name).closest('[data-agent-id]').dataset.agentId;
+  const ctl = (id) => q(`.model-ctl[data-agent-id="${id}"]`);
+  const badge = (id) => q('.model-state', ctl(id));
+  async function openDrawer(name) {
+    q('[data-tab="agents"]') && !q('#pane-agents').offsetParent && q('[data-tab="agents"]').click();
+    const id = agentIdOf(name);
+    if (agentMain(name).getAttribute('aria-expanded') !== 'true') agentMain(name).click();
+    await until(() => ctl(id), 3000, name + ' drawer');
+    return id;
+  }
+  const pick = (sel, value) => { sel.value = value; sel.dispatchEvent(new Event('change', { bubbles: true })); };
+  async function stage5dDesktop() {
+    await step('agents: model and effort come only from the reported catalog; effort follows the model', async () => {
+      await stubModel('claude', CATALOG);
+      const id = await openDrawer('Claude');
+      const models = await until(() => q('select[data-focus^="model-"]', ctl(id)), 3000, 'model select');
+      ok(Array.from(models.options).map((o) => o.textContent).join('|') === 'Model A|Model B|Model C', 'exactly the catalog, no invented models');
+      const effort = () => q('select[data-focus^="effort-"]', ctl(id));
+      ok(models.value === 'model-a' && effort().value === 'medium', 'first model, its default effort');
+      ok(q('.model-ctl-desc', ctl(id)).textContent === 'Balanced', 'the model description');
+      pick(models, 'model-c');
+      await until(() => effort() && Array.from(effort().options).map((o) => o.value).join() === 'fast,deep', 2000, 'Model C efforts');
+      ok(effort().value === 'fast', 'no default: the first effort');
+      pick(q('select[data-focus^="model-"]', ctl(id)), 'model-b');
+      await until(() => !effort() && q('.model-ctl-noeffort', ctl(id)), 2000, 'no efforts');
+      ok(q('.model-ctl-noeffort', ctl(id)).textContent === 'No effort options for this model', 'explicit note');
+      pick(q('select[data-focus^="model-"]', ctl(id)), 'model-a');
+      await until(() => effort() && effort().value === 'medium', 2000, 'back to Model A');
+      pick(effort(), 'high');
+      await until(() => effort().value === 'high', 2000, 'effort picked');
+      ok(!badge(id) && !q('[data-act="model-cancel"]', ctl(id)), 'no request yet: no badge, no Cancel');
+    });
+    await step('agents: Apply queues for the turn end; status, Cancel and the row dot follow the connector', async () => {
+      const id = agentIdOf('Claude');
+      const row = () => q(`.agent[data-agent-id="${id}"] .model-pending`);
+      q('[data-act="model-apply"]', ctl(id)).click();
+      await until(() => badge(id) && badge(id).dataset.status === 'queued', 3000, 'queued');
+      const calls = (await hook('model-calls')).calls;
+      const put = calls.filter((c) => c.method === 'PUT').pop();
+      ok(put && put.body.model === 'model-a' && put.body.effort === 'high' && put.body.apply_when === 'turn_end', 'PUT body ' + JSON.stringify(put && put.body));
+      ok(badge(id).textContent === 'Queued: Model A (high)' && row(), 'Queued, with the row dot');
+      await modelStatus('claude', 'pending_turn_end');
+      await until(() => badge(id).dataset.status === 'pending_turn_end', 3000, 'pending');
+      ok(badge(id).textContent === 'Pending after current turn: Model A (high)' && q('[data-act="model-cancel"]', ctl(id)), 'pending, cancellable');
+      q('[data-act="model-cancel"]', ctl(id)).click();
+      await until(() => badge(id).dataset.status === 'cancelled' && !row(), 3000, 'cancelled');
+      ok(!q('[data-act="model-cancel"]', ctl(id)), 'nothing left to cancel');
+      q('[data-act="model-apply"]', ctl(id)).click();
+      await until(() => badge(id).dataset.status === 'queued', 3000, 'queued again');
+      await modelStatus('claude', 'applying');
+      await until(() => badge(id).dataset.status === 'applying', 3000, 'applying');
+      ok(badge(id).textContent.indexOf('Applying…') === 0 && row() && !q('[data-act="model-cancel"]', ctl(id)), 'applying: dot, no Cancel');
+      await modelStatus('claude', 'applied');
+      await until(() => badge(id).dataset.status === 'applied' && !row(), 3000, 'applied');
+      ok(/^Confirmed: Model A \((low|medium|high)\)$/.test(badge(id).textContent) && badge(id).classList.contains('ok'), 'confirmed: ' + badge(id).textContent);
+      await modelStatus('claude', 'failed', 'model not available on this plan');
+      await until(() => q('.model-ctl-error', ctl(id)), 3000, 'failed');
+      ok(q('.model-ctl-error', ctl(id)).textContent === 'model not available on this plan' && badge(id).classList.contains('bad'), 'clear inline error');
+    });
+    await step('agents: honest read-only states (hot-switch unsupported, no catalog, offline) and Refresh catalog', async () => {
+      await stubModel('gem', Object.assign({}, CATALOG, { hot_switch: false }));
+      await stubModel('iris', null);
+      await stubModel('dario', null);
+      await stubModel('codex', CATALOG);
+      const noteIs = (id, text) => until(() => q('.model-ctl-note', ctl(id)) && q('.model-ctl-note', ctl(id)).textContent === text, 3000, text);
+      const gem = await openDrawer('Gem');
+      await noteIs(gem, 'Hot-switch unsupported by connector');
+      ok(qa('select', ctl(gem)).every((x) => x.disabled) && q('[data-act="model-apply"]', ctl(gem)).disabled, 'Gem: read only');
+      const iris = await openDrawer('Iris');
+      await noteIs(iris, 'Catalog not reported');
+      ok(!q('select', ctl(iris)), 'Iris: no catalog, no choices');
+      const codex = await openDrawer('Codex');
+      await noteIs(codex, 'Agent is offline');
+      ok(q('[data-act="model-apply"]', ctl(codex)).disabled
+        && q('[data-act="model-refresh"]', ctl(codex)).disabled, 'Codex: offline, read only');
+      ok(q('[data-act="model-refresh"]', ctl(iris)).disabled, 'Iris is detached (not online): nothing to ask');
+      const dario = await openDrawer('Dario');
+      await noteIs(dario, 'Catalog not reported');
+      const refresh = q('[data-act="model-refresh"]', ctl(dario));
+      ok(!refresh.disabled, 'an online agent can be asked for its catalog');
+      refresh.click();
+      await until(() => q('.model-ctl-msg', ctl(dario)), 3000, 'refresh requested');
+      ok(/^Refresh requested/.test(q('.model-ctl-msg', ctl(dario)).textContent), 'refresh note');
+      ok((await hook('model-calls')).calls.some((c) => c.method === 'POST' && c.path.endsWith('/model-catalog/refresh')), 'POST refresh sent');
+    });
+    await step('agents: a live update keeps the unsaved choice and the focused control', async () => {
+      const id = agentIdOf('Claude');
+      const models = q('select[data-focus^="model-"]', ctl(id));
+      pick(models, 'model-c');
+      await until(() => q('select[data-focus^="model-"]', ctl(id)).value === 'model-c', 2000, 'draft');
+      q('select[data-focus^="model-"]', ctl(id)).focus();
+      await stubModel('claude', Object.assign({}, CATALOG, { updated_at: 2 }));   // a real principal event, then a board refresh
+      await wait(900);
+      const now = q('select[data-focus^="model-"]', ctl(id));
+      ok(now.value === 'model-c', 'the unsaved choice survives the refresh');
+      ok(document.activeElement === now, 'and keeps keyboard focus');
+      await noCrossing('model controls');
+    });
+  }
+
+  async function stage5dMobile() {
+    await step('mobile: model controls stack on the phone with 44 px targets', async () => {
+      await stubModel('claude', CATALOG);
+      if (q('.chats') && q('.chats').dataset.view === 'thread') q('.conv-back').click();
+      q('[data-tab="agents"]').click();
+      const id = agentIdOf('Claude');
+      if (agentMain('Claude').getAttribute('aria-expanded') !== 'true') agentMain('Claude').click();
+      await until(() => ctl(id) && q('select', ctl(id)), 3000, 'drawer');
+      const sels = qa('select', ctl(id));
+      ok(sels.length === 2 && sels.every((x) => tall(x)), 'two 44 px selects');
+      ok(Math.abs(sels[0].getBoundingClientRect().left - sels[1].getBoundingClientRect().left) < 2, 'stacked, one column');
+      qa('.model-ctl-actions button', ctl(id)).forEach((b) => ok(tall(b), 'button ' + b.textContent));
+      q('[data-tab="chats"]').click();
+    });
+  }
+
   async function stage5aMobile() {
     await step('mobile: back to the list and into another chat, then back: the same message at the same offset', async () => {
       q('[data-tab="chats"]').click();
@@ -1881,6 +2006,7 @@
     await stage4fDesktop();
     await stage5aDesktop();
     await stage5cDesktop();
+    await stage5dDesktop();
     await step('reconnect banner appears on SSE loss and clears on reconnect', async () => {
       await until(() => q('#live').classList.contains('on'), 4000, 'live');
       await fetch('/__qa/drop-sse');
@@ -2097,7 +2223,7 @@
     R.viewport = [window.innerWidth, window.innerHeight];
     R.theme = document.getElementById('themeToggle').getAttribute('aria-checked') === 'true' ? 'dark' : 'light';
     try { localStorage.clear(); } catch (_e) { /* ignore */ }
-    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); } else await desktop();
+    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); await stage5dMobile(); } else await desktop();
     const out = document.createElement('pre');
     out.id = 'lyra-qa';
     out.textContent = JSON.stringify(R);

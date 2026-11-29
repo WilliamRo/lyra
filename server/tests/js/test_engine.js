@@ -949,6 +949,71 @@
     assert.eq(A.spec({ handle: 'kimi', avatar: { image: '/api/v1/avatars/ab12.webp', icon: 'star' } }).image, '/api/v1/avatars/ab12.webp');
   });
 
+  test('board: model catalogs from different providers drive the choices, never a built-in list', function () {
+    function agent(catalog, extra) {
+      return Object.assign({ id: 1, status: 'admitted', presence: { online: true, model_catalog: catalog, status: {} }, model_config: null }, extra || {});
+    }
+    var anthropic = { hot_switch: true, source: 'claude-code', updated_at: 10, models: [
+      { id: 'claude-opus-5-5', label: 'Opus 5.5', efforts: ['low', 'medium', 'high', 'max'], default_effort: 'high', description: 'Most capable' },
+      { id: 'claude-haiku-5-5', label: 'Haiku 5.5', efforts: [], default_effort: null, description: null }] };
+    var openai = { hot_switch: true, source: 'codex', updated_at: 11, models: [
+      { id: 'gpt-x', label: 'GPT X', efforts: ['minimal', 'low', 'high', 'high', ''], default_effort: 'unknown' },
+      { id: '', label: 'nameless' }, { id: 'gpt-x', label: 'duplicate' }] };
+    var c = LB.modelCatalog(agent(openai));
+    assert.deep(c.models.map(function (m) { return m.id; }), ['gpt-x'], 'models need a unique id');
+    assert.deep(c.models[0].efforts, ['minimal', 'low', 'high'], 'efforts unique and non-empty');
+    assert.eq(c.models[0].default_effort, null, 'a default outside the list is ignored');
+    assert.eq(LB.modelCatalog(agent(null)), null);
+    assert.eq(LB.modelCatalog(agent({ hot_switch: true, models: 'nope' })), null);
+    // Effort follows the model: the wanted one if supported, else the default, else the first; none for an empty list.
+    var opus = LB.modelCatalog(agent(anthropic)).models[0];
+    var haiku = LB.modelCatalog(agent(anthropic)).models[1];
+    assert.eq(LB.pickEffort(opus, 'max'), 'max');
+    assert.eq(LB.pickEffort(opus, 'minimal'), 'high', 'unsupported: the default');
+    assert.eq(LB.pickEffort(c.models[0], 'max'), 'minimal', 'no default: the first');
+    assert.eq(LB.pickEffort(haiku, 'high'), null, 'no effort options');
+    // Selection: draft, then a pending request, then the confirmed one, then what the agent runs, then the first.
+    var a = agent(anthropic, { presence: { online: true, model_catalog: anthropic, status: { model: 'Haiku 5.5' } } });
+    assert.deep(LB.modelSelection(a, null), { model: 'claude-haiku-5-5', effort: null }, 'the running model, matched by label');
+    assert.deep(LB.modelSelection(a, { model: 'claude-opus-5-5', effort: 'low' }), { model: 'claude-opus-5-5', effort: 'low' }, 'the draft wins');
+    assert.deep(LB.modelSelection(a, { model: 'gone', effort: 'low' }), { model: 'claude-haiku-5-5', effort: null }, 'a stale draft is ignored');
+    a.model_config = { status: 'pending_turn_end', desired_model: 'claude-opus-5-5', desired_effort: 'max' };
+    assert.deep(LB.modelSelection(a, null), { model: 'claude-opus-5-5', effort: 'max' }, 'a pending request');
+    a.model_config = { status: 'cancelled', desired_model: 'claude-opus-5-5', desired_effort: 'max' };
+    assert.deep(LB.modelSelection(a, null), { model: 'claude-haiku-5-5', effort: null }, 'a cancelled request does not count');
+    assert.deep(LB.modelSelection(agent(null), null), { model: null, effort: null }, 'no catalog: nothing to show');
+    assert.deep(LB.modelRequest({ model: 'claude-opus-5-5', effort: 'max' }), { model: 'claude-opus-5-5', effort: 'max', apply_when: 'turn_end' });
+  });
+
+  test('board: model controls say honestly why they cannot act; status badges and cancellation', function () {
+    var cat = { hot_switch: true, models: [{ id: 'm1', label: 'M1', efforts: ['low'] }] };
+    var base = function (patch) { return Object.assign({ status: 'admitted', presence: { online: true, model_catalog: cat } }, patch); };
+    var ready = LB.modelControl(base({}));
+    assert.ok(ready.ready && ready.canRefresh && ready.note === '');
+    var off = LB.modelControl(base({ presence: { online: false, model_catalog: cat } }));
+    assert.ok(!off.ready && off.reason === 'offline' && off.note === 'Agent is offline' && !off.canRefresh);
+    var none = LB.modelControl(base({ presence: { online: true, model_catalog: null } }));
+    assert.ok(!none.ready && none.note === 'Catalog not reported' && none.canRefresh, 'online: a refresh may bring one');
+    var empty = LB.modelControl(base({ presence: { online: true, model_catalog: { hot_switch: true, models: [] } } }));
+    assert.eq(empty.note, 'Catalog not reported', 'an empty catalog is no catalog');
+    var cold = LB.modelControl(base({ presence: { online: true, model_catalog: { hot_switch: false, models: cat.models } } }));
+    assert.ok(!cold.ready && cold.note === 'Hot-switch unsupported by connector');
+    assert.eq(LB.modelControl(base({ status: 'revoked' })).reason, 'revoked');
+    var s = function (cfg) { return LB.modelStatus(cfg, LB.modelCatalog(base({}))); };
+    assert.eq(s(null), null);
+    assert.deep([s({ status: 'queued', desired_model: 'm1', desired_effort: 'low' }).label, s({ status: 'queued' }).cancellable], ['Queued', true]);
+    assert.ok(s({ status: 'pending_turn_end' }).label === 'Pending after current turn' && s({ status: 'pending_turn_end' }).cancellable);
+    assert.ok(s({ status: 'applying' }).label === 'Applying…' && s({ status: 'applying' }).pending && !s({ status: 'applying' }).cancellable);
+    var done = s({ status: 'applied', applied_model: 'm1', applied_effort: 'low' });
+    assert.ok(done.label === 'Confirmed' && done.detail === 'M1 (low)' && done.tone === 'ok' && !done.pending, 'confirmed with the applied pair');
+    var bad = s({ status: 'failed', error: 'model not available on this plan' });
+    assert.ok(bad.tone === 'bad' && bad.detail === 'model not available on this plan' && !bad.cancellable);
+    assert.eq(s({ status: 'failed' }).detail, 'The connector could not switch.');
+    assert.ok(s({ status: 'cancelled' }).label === 'Cancelled' && !s({ status: 'cancelled' }).pending);
+    assert.eq(s({ status: 'mystery' }), null, 'unknown states are not shown');
+    assert.ok(LB.modelPending({ model_config: { status: 'applying' } }) && !LB.modelPending({ model_config: { status: 'applied' } }) && !LB.modelPending({}));
+  });
+
   test('board: message search paths, snippet marks and the Tab rule', function () {
     assert.ok(!LB.searchable('') && !LB.searchable('   ') && LB.searchable('a') && !LB.searchable('a', 2) && LB.searchable(' ab ', 2));
     assert.eq(LB.searchPath(' seed 4417 ', { convId: 5 }), '/api/v1/messages/search?q=seed%204417&conversation_id=5&limit=30');

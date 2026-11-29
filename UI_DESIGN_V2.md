@@ -1,6 +1,6 @@
 # Lyra v2 UI Design: Visual System and Responsive Desktop + Mobile
 
-Status: design for review, 2026-11-28, branch `feat/lyra-v2-ui`; Wave 2 (schema v6) added 2026-11-29 on `feat/stage4-wave2-ui` (section 13); Stage 4F (windowed history, message search, jump links, no Tab cycling) added 2026-11-29 on `feat/stage4f-ux` (section 14); Stage 5A (delivery toggle, phone polish, transcript cache, project and task chat tree, self-host prompt) added 2026-11-29 on `feat/stage5a-ui` (section 15); Stage 5C UI (edit an agent's name and avatar, live everywhere) on `feat/stage5c-avatar-ui` (section 16). Baseline: `UI_SPEC_AND_QA.md` (owner research spec, referenced below as "spec"). This document adds the visual system, layouts, component designs and the interaction details the spec leaves open, and it records which parts are already implemented as standalone modules on this branch (section 9).
+Status: design for review, 2026-11-28, branch `feat/lyra-v2-ui`; Wave 2 (schema v6) added 2026-11-29 on `feat/stage4-wave2-ui` (section 13); Stage 4F (windowed history, message search, jump links, no Tab cycling) added 2026-11-29 on `feat/stage4f-ux` (section 14); Stage 5A (delivery toggle, phone polish, transcript cache, project and task chat tree, self-host prompt) added 2026-11-29 on `feat/stage5a-ui` (section 15); Stage 5C UI (edit an agent's name and avatar, live everywhere) on `feat/stage5c-avatar-ui` (section 16); Stage 5D UI (per-agent model and effort from the connector's catalog) on `feat/stage5d-model-ui` (section 17). Baseline: `UI_SPEC_AND_QA.md` (owner research spec, referenced below as "spec"). This document adds the visual system, layouts, component designs and the interaction details the spec leaves open, and it records which parts are already implemented as standalone modules on this branch (section 9).
 
 **Design Constitution (section 2.1): every visible surface stays clean and low-noise. It outranks every other section of this document.**
 
@@ -14,7 +14,7 @@ Constraints kept on this branch:
 
 - **Spec:** the v2 contract for layout, state, chat features, agent grouping, Admin & Senate, Projects and QA-01 to QA-28.
 - **Design guidance:** the workspace `frontend-design` skill (two-pass plan and self-critique, avoid templated defaults) and Vercel's `web-design-guidelines` checklist (accessibility, focus, forms, motion, typography, content handling).
-- **Survey of agent-orchestration UIs** (2026-11-28; sources in section 17): Vibe Kanban, Paperclip, Mission Control (builderz-labs), Linear (agent sessions and the March 2026 UI refresh) and the OpenAI Codex app (now documented as part of the ChatGPT desktop app).
+- **Survey of agent-orchestration UIs** (2026-11-28; sources in section 18): Vibe Kanban, Paperclip, Mission Control (builderz-labs), Linear (agent sessions and the March 2026 UI refresh) and the OpenAI Codex app (now documented as part of the ChatGPT desktop app).
 - **Rendering checks:** headless Chrome screenshots of the implemented modules at 1280 px, in dark mode, and at a true 390 x 844 viewport.
 
 ## 2. Design Direction
@@ -367,10 +367,10 @@ The modules still degrade safely: without KaTeX, math shows as TeX source; witho
 - `server/tests/test_js_modules.py` runs with the normal server suite:
   - **Hygiene scan:** no `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, `new Function` or style or event attributes in the modules, plus a check that the vendored KaTeX is present.
   - **Hygiene scan** also covers `app.js`, and a static check pins the live `web.CSP` to `'unsafe-inline'` for style attributes only.
-  - **Engine tests** (`tests/js/test_engine.js`, 56 cases): parser, geometry, storage (theme, sidebar, mutes, draft images), brand, avatar (server formats and image paths) and lifecycle (receipts, the live bubble, server `state` bullets and the `stale` flag), plus the Wave 2 rules (section 13.6), the Stage 4F rules (section 14.6) the Stage 5A rules (section 15.9) and the Stage 5C rules (section 16.4). Runs under JavaScriptCore (`jsc` on macOS) or Node (CI).
+  - **Engine tests** (`tests/js/test_engine.js`, 58 cases): parser, geometry, storage (theme, sidebar, mutes, draft images), brand, avatar (server formats and image paths) and lifecycle (receipts, the live bubble, server `state` bullets and the `stale` flag), plus the Wave 2 rules (section 13.6), the Stage 4F rules (section 14.6) the Stage 5A rules (section 15.9), the Stage 5C rules (section 16.4) and the Stage 5D rules (section 17.5). Runs under JavaScriptCore (`jsc` on macOS) or Node (CI).
   - **Browser tests** (`tests/js/test_dom.js`, 29 cases, plus the engine cases in the page): set `LYRA_BROWSER_TESTS=1` with Chrome or Chromium installed. Pages are served with the live Lyra CSP header; `tests/js/csp_probe.html` checks KaTeX against each blocked vector. Covers XSS payloads (QA-02), KaTeX and currency (QA-20), wide tables on 390 px (QA-18), the dialog size, wheel anchoring, drag clamping, double-click, keyboard, pinch and double-tap (QA-06, QA-07), focus return, avatars (QA-12), lifecycle (QA-21, QA-22) and persistent drafts (QA-11).
 - `server/tests/test_board_e2e.py` (opt-in with `LYRA_BROWSER_TESTS=1`) runs the wired board end to end. It seeds a real server through the public API (`tests/js/qa_board.py`: hosts with telemetry and an alias, pools with usage and a long duplicated label, Consul, PNG avatars, needs-input, stalled, held and offline agents, every message state including cancelled, an image, pins, a team thread, an orphaned upload, projects with all six task states and a blocked reason) and puts a test-only sign-in proxy in front, which can drop SSE streams. It then drives Chrome over the DevTools pipe (`tests/js/cdp.py`) at 1440 x 900 and at 390 x 844 (touch, DPR 2):
-  - `tests/js/qa/probe.js` runs 90 desktop and 14 phone feature checks with DOM events only, in light and in dark (17 desktop and 2 phone checks are Wave 2, section 13.6; 9 desktop and 1 phone check are Stage 4F, section 14.6; 6 desktop and 2 phone checks are Stage 5A, section 15.9; 3 desktop and 1 phone check are Stage 5C, section 16.4). It also fails on any element that crosses its rail, card or row container. Proxy hooks inject failures, stalls and cursor resets, let seeded agents claim or post messages, and log request timing.
+  - `tests/js/qa/probe.js` runs 94 desktop and 15 phone feature checks with DOM events only, in light and in dark (17 desktop and 2 phone checks are Wave 2, section 13.6; 9 desktop and 1 phone check are Stage 4F, section 14.6; 6 desktop and 2 phone checks are Stage 5A, section 15.9; 3 desktop and 1 phone check are Stage 5C, section 16.4; 4 desktop and 1 phone check are Stage 5D, section 17.5). It also fails on any element that crosses its rail, card or row container. Proxy hooks inject failures, stalls and cursor resets, let seeded agents claim or post messages, and log request timing.
   - Six more tests cover:
     - the load order (board, then conversations, then events);
     - the sidebar clamp with the Projects split at 1100 and 1300 px;
@@ -668,7 +668,37 @@ A `principal` event refreshes the board and the conversation list. `applyPrincip
 - **CDP:** `test_right_click_edit_avatar_uploads_a_real_file_and_updates_open_views_without_reload` uses a real right-click and real files through `DOM.setFileInputFiles`: a 600 KB file is refused without a request, a PNG uploads once to the real route, its URL is `/api/v1/avatars/<sha256[:16]>.png` and it decodes at 96 x 96, the card and open messages show it without a reload, and the next board read agrees.
 - **Screenshots (101 in all):** the dialog on desktop and on a 360 px phone, light and dark.
 
-## 17. Survey Notes and References
+## 17. Dynamic Model & Effort Selector (Stage 5D)
+
+Branch `feat/stage5d-model-ui` off `stage5-live` (Project #1, Task #9, UI half). Frontend only; the backend half adds the catalog, the request lifecycle and the endpoints in parallel. Contract: `agent.presence.model_catalog` (`null` or `{hot_switch, source, updated_at, models: [{id, label, efforts[], default_effort, description}]}`), `agent.model_config` (`null` or a request with `desired_model`, `desired_effort`, `apply_when: "turn_end"` and `status` `queued`, `pending_turn_end`, `applying`, `applied`, `failed` or `cancelled`, plus `applied_model`, `applied_effort` and `error`), `PUT` and `DELETE /api/v1/admin/principals/<id>/model-config`, `POST .../model-catalog/refresh`, and `principal` events (`model_config_updated`, `model_catalog_updated`, `model_catalog_refresh`).
+
+### 17.1 Strictly from the catalog
+
+- The board ships no model names and no effort list. Every option comes from the agent's own `model_catalog`, cleaned by `LyraBoard.modelCatalog` (models need a unique id; efforts are unique non-empty strings; a default outside the list is ignored). No catalog, or an empty one, means no choices at all: never a fallback list.
+- **Model, then effort:** the Effort selector always shows the chosen model's `efforts`. Changing the model keeps the effort if the new model supports it, else its `default_effort`, else its first effort (`pickEffort`). A model without efforts shows "No effort options for this model" instead of a selector.
+- **What is shown:** the owner's unsaved choice if it still fits the catalog; else a pending request's desired pair; else the confirmed pair; else what the agent reports it runs (matched by id or label); else the first model (`modelSelection`).
+
+### 17.2 The block in the agent drawer
+
+A quiet "Model" block in `agentDetails`, under the facts: a status badge, the Model and Effort selectors (side by side, one column under 480 px; 44 px on touch), the model's description, and the actions: **Apply** (`PUT` with `{model, effort, apply_when: "turn_end"}`), **Cancel** (shown only for `queued` and `pending_turn_end`, `DELETE`) and **Refresh catalog** (`POST`, for an online agent). The request's answer updates the agent at once; the `principal` event confirms it.
+
+### 17.3 Honest states
+
+- **Read only, with the reason:** "Not admitted"; "Catalog not reported" (Refresh still available while online); "Hot-switch unsupported by connector" (the list is shown, disabled); "Agent is offline" (disabled, no Refresh). `LyraBoard.modelControl` decides, in that order.
+- **Request status** (`modelStatus`): Queued, "Pending after current turn", "Applying…", "Confirmed" with the applied model and effort, Cancelled, and Failed with the connector's error inline (`role="alert"`), each with the pair it concerns. While a request is queued, pending or applying, the agent's row shows a small breathing accent dot beside the name ("Model change pending"; still under reduced motion).
+
+### 17.4 Live updates without losing the owner's place
+
+Catalog and request changes arrive as `principal` events and refresh the board. The owner's unsaved choice lives in `S.modelDraft` (per agent) and survives every re-render, and the roster keeps keyboard focus on the same control across re-renders (`data-focus` keys), so a live update never resets a half-made choice. Controls stay plain native selects and buttons; Tab still never moves focus on this board.
+
+### 17.5 Verification
+
+- **Engine (2 new, 58 cases):** heterogeneous catalogs (cleaning, duplicates, empty and odd efforts, bad defaults), effort picking, the selection order, the request body; the honest states (offline, no or empty catalog, hot-switch off, revoked), every status badge, cancellability and the pending flag.
+- **QA proxy:** until the backend lands, the proxy adds `model_catalog` and `model_config` to `/api/v1/board` for stubbed agents and answers the three endpoints with the same contract, poking a real `principal` event each time; hooks set catalogs and step a request through its states.
+- **Probe (4 desktop and 1 phone checks, both themes):** the options are exactly the catalog's, effort follows the model (default, first, none); Apply sends `{model, effort, apply_when: "turn_end"}` and the badge, Cancel and the row dot follow queued, pending, cancelled, applying, applied and failed; Gem (hot-switch off), Iris (detached, no catalog), Codex (offline) and Dario (no catalog, Refresh) are read only with their reasons; a live refresh keeps the unsaved choice and focus; on the phone the selectors stack with 44 px targets.
+- **Screenshots (105 in all):** the drawer with a change pending after the current turn, on desktop and on a 360 px phone, light and dark.
+
+## 18. Survey Notes and References
 
 | Product | Adopted | Avoided |
 | --- | --- | --- |

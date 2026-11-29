@@ -97,20 +97,20 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['overflow'], [], 'elements crossing their containers')
 
   def test_desktop_board_light(self):
-    self.check(self.run_probe(1440, 900), 'desktop', 90)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 3 Stage 5C
+    self.check(self.run_probe(1440, 900), 'desktop', 94)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 3 Stage 5C + 4 Stage 5D
 
   def test_desktop_board_dark(self):
-    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 90, theme='dark')
+    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 94, theme='dark')
 
   def test_phone_board_light(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2)
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 14)
+    self.check(r, 'mobile', 15)
 
   def test_phone_board_dark(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2, theme='dark')
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 14, theme='dark')
+    self.check(r, 'mobile', 15, theme='dark')
 
   def test_initial_load_reads_board_then_conversations_then_events(self):
     # The SSE cursor comes from /board; /conversations must be read after it and the stream opened
@@ -708,10 +708,12 @@ class WiredBoardTests(unittest.TestCase):
                    'desktop-cold-open', 'desktop-project-tree', 'desktop-mode-toggle', 'desktop-task-dialog',
                    'desktop-sign-in', 'phone360-chats-list', 'phone360-question-card', 'phone360-thread', 'phone360-sign-in',
                    # Stage 5C
-                   'desktop-avatar-dialog', 'phone360-avatar-dialog'):
+                   'desktop-avatar-dialog', 'phone360-avatar-dialog',
+                   # Stage 5D
+                   'desktop-model-controls', 'phone360-model-controls'):
         self.assertIn(f'{view}-{theme}.png', names)
     self.assertIn('favicon-sizes.png', names)
-    self.assertEqual(len(paths), 101)
+    self.assertEqual(len(paths), 105)
     for p in paths:
       data = Path(p).read_bytes()
       self.assertTrue(data.startswith(b'\x89PNG') and len(data) > 10_000, p)

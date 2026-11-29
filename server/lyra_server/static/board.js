@@ -30,6 +30,7 @@
 //   LyraBoard.tailQuery(msgs) / windowQuery(msgs) -> the query that refreshes the live tail / an older window
 //   LyraBoard.cacheEntry(msgs, win, view), lruGet(map, key), lruPut(map, key, value, size) -> transcript cache rules
 //   LyraBoard.avatarFileProblem(file), refreshPeople(list, people) -> avatar upload guard, live name/avatar refresh
+//   LyraBoard.modelCatalog / modelControl / pickEffort / modelSelection / modelStatus -> Stage 5D model selector
 //   LyraBoard.earlierQuery(oldestId), laterQuery(newestId), aroundQuery(id), latestQuery()
 //   LyraBoard.prependScrollTop(beforeTop, beforeHeight, afterHeight) -> keeps the reader's place
 //   LyraBoard.atTop(box, edge) / atBottom(box, edge) -> scroll edges for lazy loading (80 px)
@@ -494,6 +495,119 @@
     return n;
   }
 
+  // --- Stage 5D: per-agent model and effort, strictly from the connector's model_catalog ------------
+  // Nothing here knows a model name: every choice comes from agent.presence.model_catalog, and a
+  // missing or malformed catalog means no choices at all (never a fallback list).
+  var MODEL_PENDING = ['queued', 'pending_turn_end', 'applying'];
+  var MODEL_STATUS = {
+    queued: { label: 'Queued', tone: 'info' },
+    pending_turn_end: { label: 'Pending after current turn', tone: 'info' },
+    applying: { label: 'Applying…', tone: 'info' },
+    applied: { label: 'Confirmed', tone: 'ok' },
+    failed: { label: 'Failed', tone: 'bad' },
+    cancelled: { label: 'Cancelled', tone: '' },
+  };
+
+  function str(v) { return typeof v === 'string' && v.trim() ? v.trim() : null; }
+
+  // The catalog as reported, cleaned: models need an id; efforts are unique non-empty strings.
+  function modelCatalog(agent) {
+    var c = agent && agent.presence && agent.presence.model_catalog;
+    if (!c || typeof c !== 'object' || !Array.isArray(c.models)) return null;
+    var seen = {};
+    var models = c.models.map(function (m) {
+      var id = m && str(m.id);
+      if (!id || seen[id]) return null;
+      seen[id] = true;
+      var efforts = [];
+      (Array.isArray(m.efforts) ? m.efforts : []).forEach(function (e) {
+        var v = str(e);
+        if (v && efforts.indexOf(v) === -1) efforts.push(v);
+      });
+      var def = str(m.default_effort);
+      return { id: id, label: str(m.label) || id, efforts: efforts, default_effort: def && efforts.indexOf(def) !== -1 ? def : null,
+               description: str(m.description) };
+    }).filter(Boolean);
+    return { hot_switch: c.hot_switch === true, source: str(c.source), updated_at: typeof c.updated_at === 'number' ? c.updated_at : null,
+             models: models };
+  }
+
+  // Whether the controls can act, and the honest reason when they cannot.
+  function modelControl(agent) {
+    var a = agent || {};
+    var cat = modelCatalog(a);
+    var online = !!(a.presence && a.presence.online);
+    var out = { ready: false, reason: '', note: '', catalog: cat, online: online,
+                canRefresh: a.status === 'admitted' && online };
+    if (a.status && a.status !== 'admitted') { out.reason = 'revoked'; out.note = 'Not admitted'; out.canRefresh = false; }
+    else if (!cat || !cat.models.length) { out.reason = 'no_catalog'; out.note = 'Catalog not reported'; }
+    else if (!cat.hot_switch) { out.reason = 'no_hot_switch'; out.note = 'Hot-switch unsupported by connector'; }
+    else if (!online) { out.reason = 'offline'; out.note = 'Agent is offline'; }
+    else out.ready = true;
+    return out;
+  }
+
+  function findModel(cat, key) {
+    if (!cat || key == null) return null;
+    var k = String(key).toLowerCase();
+    return cat.models.filter(function (m) { return m.id.toLowerCase() === k; })[0]
+      || cat.models.filter(function (m) { return m.label.toLowerCase() === k; })[0] || null;
+  }
+
+  // The effort to show for a model: the wanted one if the model supports it, else its default, else
+  // its first; null when the model has no effort options.
+  function pickEffort(model, wanted) {
+    if (!model || !model.efforts.length) return null;
+    if (wanted != null && model.efforts.indexOf(wanted) !== -1) return wanted;
+    if (model.default_effort) return model.default_effort;
+    return model.efforts[0];
+  }
+
+  // What the selectors show: the owner's unsaved draft if it still fits the catalog, else the pending
+  // or confirmed request, else what the agent reports it runs, else the first model.
+  function modelSelection(agent, draft) {
+    var cat = modelCatalog(agent);
+    if (!cat || !cat.models.length) return { model: null, effort: null };
+    var cfg = (agent && agent.model_config) || null;
+    var st = (agent && agent.presence && agent.presence.status) || {};
+    var tries = [];
+    if (draft && draft.model) tries.push([draft.model, draft.effort]);
+    if (cfg && MODEL_PENDING.indexOf(cfg.status) !== -1) tries.push([cfg.desired_model, cfg.desired_effort]);
+    if (cfg && cfg.status === 'applied') tries.push([cfg.applied_model || cfg.desired_model, cfg.applied_effort || cfg.desired_effort]);
+    tries.push([st.model, st.effort]);
+    for (var i = 0; i < tries.length; i++) {
+      var m = findModel(cat, tries[i][0]);
+      if (m) return { model: m.id, effort: pickEffort(m, tries[i][1]) };
+    }
+    var first = cat.models[0];
+    return { model: first.id, effort: pickEffort(first, null) };
+  }
+
+  // The status line for a model change request (null when there is none).
+  function modelStatus(config, catalog) {
+    var c = config || null;
+    if (!c || !MODEL_STATUS[c.status]) return null;
+    var meta = MODEL_STATUS[c.status];
+    var name = function (id) { var m = findModel(catalog, id); return m ? m.label : id; };
+    var pair = function (m, e) { return m ? name(m) + (e ? ' (' + e + ')' : '') : (e ? 'effort ' + e : ''); };
+    var detail = c.status === 'applied' ? pair(c.applied_model || c.desired_model, c.applied_effort || c.desired_effort)
+      : c.status === 'failed' ? (str(c.error) || 'The connector could not switch.')
+      : pair(c.desired_model, c.desired_effort);
+    return { status: c.status, label: meta.label, tone: meta.tone, detail: detail,
+             pending: MODEL_PENDING.indexOf(c.status) !== -1,
+             cancellable: c.status === 'queued' || c.status === 'pending_turn_end' };
+  }
+
+  function modelPending(agent) {
+    var c = agent && agent.model_config;
+    return !!(c && MODEL_PENDING.indexOf(c.status) !== -1);
+  }
+
+  // The body for PUT /api/v1/admin/principals/<id>/model-config.
+  function modelRequest(selection) {
+    return { model: (selection && selection.model) || null, effort: (selection && selection.effort) || null, apply_when: 'turn_end' };
+  }
+
   // A Map used as an LRU: reading an entry makes it the newest; putting past the size drops the oldest.
   function lruGet(map, key) {
     if (!map || !map.has(key)) return null;
@@ -693,13 +807,21 @@
   }
 
   root.LyraBoard = {
-    version: '1.4.0',
+    version: '1.5.0',
     ATTACHMENT_CAP: ATTACHMENT_CAP,
     WINDOW: WINDOW,
     windowFrom: windowFrom,
     mergeMessages: mergeMessages,
     tailQuery: tailQuery,
     CACHE: CACHE,
+    MODEL_PENDING: MODEL_PENDING,
+    modelCatalog: modelCatalog,
+    modelControl: modelControl,
+    pickEffort: pickEffort,
+    modelSelection: modelSelection,
+    modelStatus: modelStatus,
+    modelPending: modelPending,
+    modelRequest: modelRequest,
     AVATAR_UPLOAD: AVATAR_UPLOAD,
     avatarFileProblem: avatarFileProblem,
     refreshPeople: refreshPeople,

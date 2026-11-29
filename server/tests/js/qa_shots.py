@@ -288,6 +288,9 @@ def stage5a_desktop(c, outdir, sfx):
   _avatar_dialog(c, False)
   shots.append(_shot(c, outdir, 'desktop-avatar-dialog' + sfx))
   c.eval("__qa.closeDialogs()")
+  # vi. Stage 5D: model and effort in the agent drawer, a change pending after the current turn.
+  _model_controls(c)
+  shots.append(_shot(c, outdir, 'desktop-model-controls' + sfx))
   return shots
 
 
@@ -308,6 +311,31 @@ def _avatar_dialog(c, from_drawer):
     c.eval("document.querySelector('#agent-menu [data-act=\"edit-avatar\"]').click()")
   _ready(c, "document.getElementById('avatar-dialog').open")
   c.eval("document.querySelector('#av-icons [data-icon=\"star\"]').click(); document.querySelector('#av-colors [data-color=\"teal\"]').click()")
+
+
+MODEL_CATALOG = {'hot_switch': True, 'source': 'qa-connector', 'updated_at': 1, 'models': [
+  {'id': 'model-a', 'label': 'Model A', 'efforts': ['low', 'medium', 'high'], 'default_effort': 'medium', 'description': 'Balanced'},
+  {'id': 'model-b', 'label': 'Model B', 'efforts': [], 'default_effort': None, 'description': None},
+  {'id': 'model-c', 'label': 'Model C', 'efforts': ['fast', 'deep'], 'default_effort': None, 'description': 'Two speeds'}]}
+
+
+def _model_controls(c):
+  """Dario's drawer with a model change pending after the current turn (the QA proxy stubs the catalog
+  and the request). Dario reports work, so it stays online for the whole run."""
+  cat = json.dumps(json.dumps(MODEL_CATALOG))
+  c.eval(f"fetch('/__qa/model?handle=dario&catalog=' + encodeURIComponent({cat})).then(() => true)")
+  c.eval("__qa.tab('agents')")
+  c.eval("(() => { const a = __qa.qa('#roster .agent').find((x) => x.querySelector('.agent-name').textContent === 'Dario');"
+         " const m = a.querySelector('.agent-main'); if (m.getAttribute('aria-expanded') !== 'true') m.click(); return true; })()")
+  box = ("(() => { const a = __qa.qa('#roster .agent').find((x) => x.querySelector('.agent-name').textContent === 'Dario');"
+         " return a && a.querySelector('.model-ctl'); })()")
+  apply = f"({box}).querySelector('[data-act=\"model-apply\"]')"
+  _ready(c, f"!!{box} && !!({box}).querySelector('select') && !{apply}.disabled")
+  c.eval(f"{apply}.click(), true")
+  _ready(c, f"!!({box}).querySelector('.model-state[data-status=\"queued\"], .model-state[data-status=\"pending_turn_end\"]')")
+  c.eval("fetch('/__qa/model-status?handle=dario&status=pending_turn_end').then(() => true)")
+  _ready(c, f"!!({box}).querySelector('.model-state[data-status=\"pending_turn_end\"]')")
+  c.eval(f"({box}).scrollIntoView({{ block: 'center' }}), true")
 
 
 def login_page(c, base, outdir, name):
@@ -337,7 +365,10 @@ def narrow(c, base, outdir, theme):
   c.eval("__qa.q('.conv-back') && __qa.q('.conv-back').click()")
   _avatar_dialog(c, True)
   shots.append(_shot(c, outdir, 'phone360-avatar-dialog' + sfx))
-  c.eval("__qa.closeDialogs(); __qa.tab('chats')")
+  c.eval("__qa.closeDialogs()")
+  _model_controls(c)
+  shots.append(_shot(c, outdir, 'phone360-model-controls' + sfx))
+  c.eval("__qa.tab('chats')")
   return shots
 
 

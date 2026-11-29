@@ -1060,6 +1060,27 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
 .av-image-row { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .6rem; }
 .av-image-row .note { flex-basis: 100%; }
 
+/* Stage 5D: model and effort, from the agent's own catalog. A quiet block in the agent drawer. */
+.model-ctl { display: grid; gap: .45rem; margin: .2rem 0 .6rem; padding: .6rem .65rem; border: 1px solid var(--line);
+  border-radius: 10px; background: var(--bg); }
+.model-ctl-head { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .5rem; }
+.model-ctl-title { font-size: .82rem; font-weight: 600; color: var(--text); }
+.model-state { font-size: .72rem; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-ctl-row { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: .45rem; align-items: end; }
+.model-ctl-row label { min-width: 0; }
+.model-ctl-noeffort { margin: 0; font-size: .78rem; align-self: center; }
+.model-ctl-desc, .model-ctl-msg { margin: 0; font-size: .78rem; }
+.model-ctl-note { margin: 0; font-size: .8rem; color: var(--muted); padding-left: .55rem; border-left: 2px solid var(--line-strong); }
+.model-ctl-error { margin: 0; font-size: .8rem; }
+.model-ctl-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.model-ctl-actions .quiet { margin-left: auto; }
+/* A change on its way: a small accent dot that breathes next to the agent's name. */
+.model-pending { display: inline-grid; place-items: center; width: 14px; height: 14px; flex: none; }
+.model-pending-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent);
+  animation: lyra-model-pulse 1.4s ease-in-out infinite; }
+@keyframes lyra-model-pulse { 0%, 100% { opacity: .35; transform: scale(.8); } 50% { opacity: 1; transform: scale(1); } }
+@media (max-width: 480px) { .model-ctl-row { grid-template-columns: minmax(0, 1fr); } }
+
 /* ============================================================================
    10. Small screens, touch, motion
    ============================================================================ */
@@ -1138,5 +1159,6 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
   *, *::before, *::after { transition: none !important; scroll-behavior: auto !important; }
   .toast { animation: none; }
   .skel-bar { animation: none; }
+  .model-pending-dot { animation: none; opacity: 1; }
   .msg.is-jump-target > .bubble { animation: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent); }
 }
