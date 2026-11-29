@@ -1059,16 +1059,21 @@
     assert.deep(g, { desired: false, sent: true }, 'rxDone copies its entry');
   });
 
-  test('board: an older transcript read keeps newer single-message reaction re-reads', function () {
-    var latest = new Map([[8, { at: 50, reactions: [{ emoji: 'x', by: 2 }] }], [9, { at: 10, reactions: [] }]]);
-    var msgs = [{ id: 8, reactions: [] }, { id: 9, reactions: [{ emoji: 'y', by: 1 }] }, { id: 10 }];
-    var out = LB.keepNewerReactions(msgs, latest, 20);
-    assert.deep(out[0].reactions, [{ emoji: 'x', by: 2 }], 'the read started at 20, before the re-read at 50');
-    assert.ok(out[1] === msgs[1], 'a re-read older than the transcript read gives way');
-    assert.ok(out[2] === msgs[2] && msgs[0].reactions.length === 0, 'copy on write');
-    assert.ok(LB.keepNewerReactions(msgs, latest, 60) === msgs, 'nothing newer: the same list');
-    assert.ok(LB.keepNewerReactions(msgs, new Map(), 0) === msgs);
-    assert.ok(LB.keepNewerReactions(msgs, null, 0) === msgs);
+  test('board: a read reconciles only the rows it installs against newer shown records', function () {
+    var shown = new Map([[8, { at: 50, reactions: [{ emoji: 'x', by: 2 }] }], [9, { at: 10, reactions: [] }]]);
+    var rows = [{ id: 8, reactions: [] }, { id: 9, reactions: [{ emoji: 'y', by: 1 }] }, { id: 10 }];
+    var out = LB.reconcileReactions(rows, shown, 20);
+    assert.deep(out[0].reactions, [{ emoji: 'x', by: 2 }], 'shown from a read at 50: the read at 20 keeps that list');
+    assert.ok(out[1] === rows[1] && out[2] === rows[2], 'older records give way (copy on write)');
+    assert.deep(shown.get(9), { at: 20, reactions: [{ emoji: 'y', by: 1 }] }, 'and the newer read becomes the record');
+    assert.deep(shown.get(10), { at: 20, reactions: [] }, 'a row without reactions is recorded as empty');
+    assert.eq(shown.get(8).at, 50, 'a newer record is never moved back');
+    assert.ok(rows[0].reactions.length === 0, 'inputs untouched');
+    // A cached paint takes newer records but records nothing itself.
+    var cached = LB.reconcileReactions([{ id: 8, reactions: [] }, { id: 11, reactions: [] }], shown, -Infinity, { record: false });
+    assert.deep(cached[0].reactions, [{ emoji: 'x', by: 2 }]);
+    assert.ok(!shown.has(11));
+    assert.ok(LB.reconcileReactions(rows, new Map(), 0) === rows, 'nothing newer: the same list');
   });
 
   test('board: the keyboard route through a thread (rows, then the controls inside one)', function () {
@@ -1090,18 +1095,27 @@
     assert.eq(LB.controlStep(3, 1, 'Enter'), null, 'Enter and Space belong to the button');
   });
 
-  test('board: reads of one message are ordered by start, single-message or transcript alike', function () {
-    var readAt = new Map();
-    assert.ok(!LB.staleRead(readAt, 5, 10), 'nothing shown yet: any read may commit');
-    LB.noteRead(readAt, [5, 6, null], 30);          // a reconnect read that started at 30 landed
-    assert.ok(LB.staleRead(readAt, 5, 20), 'a re-read started at 20 is older: never commits');
-    assert.ok(!LB.staleRead(readAt, 5, 30) && !LB.staleRead(readAt, 5, 40), 'same or newer start may commit');
-    assert.ok(!LB.staleRead(readAt, 7, 1), 'other messages are unaffected');
-    LB.noteRead(readAt, [5], 25);                   // an older read noted late never moves the mark back
-    assert.eq(readAt.get(5), 30);
-    LB.noteRead(readAt, [5], 45);
-    assert.eq(readAt.get(5), 45);
-    assert.ok(!readAt.has(null), 'unsent rows (no id) are skipped');
+  test('board: reads of one message are ordered by start, and records outlive any older read', function () {
+    var shown = new Map();
+    assert.ok(!LB.staleRead(shown, 5, 10), 'nothing shown yet: any read may commit');
+    LB.reconcileReactions([{ id: 5, reactions: [] }, { id: 6 }], shown, 30);   // a reconnect read that started at 30
+    assert.ok(LB.staleRead(shown, 5, 20), 'a re-read started at 20 is older: never commits');
+    assert.ok(!LB.staleRead(shown, 5, 30) && !LB.staleRead(shown, 5, 40), 'same or newer start may commit');
+    assert.ok(!LB.staleRead(shown, 7, 1), 'other messages are unaffected');
     assert.ok(!LB.staleRead(null, 5, 1));
+    // Pruning: only records older than keepMs, and never while a read that started before them is out.
+    var inflight = new Map([[20, 1]]);
+    LB.pruneShown(shown, inflight, 1000, 100);
+    assert.ok(shown.has(5) && shown.has(6), 'the read from 20 is still out: records from 30 stay');
+    inflight.delete(20);
+    LB.pruneShown(shown, inflight, 100, 100);
+    assert.ok(shown.has(5), 'not old enough yet (70 ms)');
+    inflight.set(500, 1);
+    LB.pruneShown(shown, inflight, 1000, 100);
+    assert.ok(!shown.has(5) && !shown.has(6), 'old, and every read still out started after them: forgotten');
+    var keep = new Map([[1, { at: 900, reactions: [] }], [2, { at: 990, reactions: [] }]]);
+    LB.pruneShown(keep, new Map([[800, 0]]), 1000, 50);
+    assert.ok(!keep.has(1), 'a zero count is not a read in flight: the old record goes');
+    assert.ok(keep.has(2), 'a young record (10 ms) stays');
   });
 })(typeof window !== 'undefined' ? window : globalThis);

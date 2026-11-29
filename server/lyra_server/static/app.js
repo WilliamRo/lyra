@@ -73,8 +73,10 @@ const S = {
   // flight per emoji, coalesced), a sequence per single-message re-read so only the newest commits, the
   // newest re-read's list (latest: { at, reactions }, so an older transcript read never undoes it), and
   // the message whose actions a tap opened.
-  // readAt: per message, when the newest read already shown started (single-message or transcript).
-  rx: { writes: new Map(), probe: new Map(), latest: new Map(), readAt: new Map(), tapped: null },
+  // shown: per message, the start and list of the newest read already shown (single-message or transcript);
+  // inflight: start times of reads still out (Map start -> count), so no record they need is pruned;
+  // keepMs: how long records are kept otherwise (tests shorten it).
+  rx: { writes: new Map(), probe: new Map(), shown: new Map(), inflight: new Map(), keepMs: 120000, tapped: null },
   msgMenu: null,
 };
 
@@ -322,7 +324,7 @@ function showLogin() {
   // The ended session's work stops: no resync retries, no requests still in flight.
   stopEvents();
   S.cache.clear();                            // transcripts never outlive the session
-  S.rx.writes.clear(); S.rx.probe.clear(); S.rx.latest.clear(); S.rx.readAt.clear(); S.rx.tapped = null;
+  S.rx.writes.clear(); S.rx.probe.clear(); S.rx.shown.clear(); S.rx.inflight.clear(); S.rx.tapped = null;
   const r = S.resync;
   clearTimeout(r.timer);
   r.pending = false; r.inflight = false; r.again = false; r.attempt = 0; r.initial = false; r.dirty = null;
@@ -2406,7 +2408,7 @@ async function openConv(id, opts) {
     S.msgs = [];
     const hit = o.around == null ? B.lruGet(S.cache, id) : null;   // a jump opens on its own window
     if (hit) {                                  // warm open: the cached window now, revalidated below
-      S.msgs = hit.msgs.slice();
+      S.msgs = B.reconcileReactions(hit.msgs.slice(), S.rx.shown, -Infinity, { record: false });   // newest records win
       S.msgsConvId = id;
       Object.assign(S.win, { hasBefore: hit.hasBefore, hasAfter: hit.hasAfter, total: hit.total, cached: true });
       restore = hit.atBottom ? null : { id: hit.anchorId, offset: hit.offset };
@@ -2473,8 +2475,7 @@ async function loadWindow(query, opts) {
   S.win.replacing = true;
   let committed = false;
   try {
-    const startedAt = performance.now();         // newer reaction re-reads win (section 16.3)
-    const r = await api('GET', `/api/v1/conversations/${id}/messages?${query}`);
+    const { r, at: startedAt } = await readMessages(`/api/v1/conversations/${id}/messages?${query}`);   // reads ordered (section 17.3)
     if (navigation !== S.navigation || seq <= v.committed || gen !== S.win.gen) return false;
     v.committed = seq;
     committed = true;
@@ -2483,7 +2484,7 @@ async function loadWindow(query, opts) {
     const again = S.win.reloadAfter;
     S.win = Object.assign(freshWindow(gen), { hasBefore: w.hasBefore, hasAfter: w.hasAfter, total: w.total,
       quietUntil: S.win.quietUntil });
-    S.msgs = freshReactions(r.messages || [], startedAt, r.messages);
+    S.msgs = freshReactions(r.messages || [], startedAt);
     S.msgsConvId = id;
     noteLoaded(S.msgs, id);
     if (o.jumpTo != null) markJump(o.jumpTo);
@@ -2543,8 +2544,7 @@ async function reloadConv(opts) {
   const query = !tail ? B.windowQuery(S.msgs) : S.win.cached ? B.tailQuery(S.msgs, { keep: S.msgs.length })
     : B.tailQuery(S.msgs);
   try {
-    const startedAt = performance.now();         // newer reaction re-reads win (section 16.3)
-    const r = await api('GET', `/api/v1/conversations/${id}/messages?${query}`);
+    const { r, at: startedAt } = await readMessages(`/api/v1/conversations/${id}/messages?${query}`);   // reads ordered (section 17.3)
     // Another conversation or window is open now, or a newer read of this transcript already committed.
     if (navigation !== S.navigation || seq <= v.committed || gen !== S.win.gen) return;
     v.committed = seq;
@@ -2554,7 +2554,7 @@ async function reloadConv(opts) {
     }
     applyConvMeta(r, id);
     const before = lastMsgId();
-    S.msgs = freshReactions(B.mergeMessages(S.msgs, r.messages || []), startedAt, r.messages);   // fresh copies win
+    S.msgs = B.mergeMessages(S.msgs, freshReactions(r.messages || [], startedAt));   // fresh copies win
     S.win.cached = false;                         // revalidated: read receipts may now go out
     if (typeof r.total_count === 'number') S.win.total = r.total_count;
     noteLoaded(r.messages || [], id);
@@ -2582,15 +2582,14 @@ async function loadEarlier() {
   w.error = '';
   renderHistoryEdge();
   try {
-    const startedAt = performance.now();         // newer reaction re-reads win (section 16.3)
-    const r = await api('GET', `/api/v1/conversations/${id}/messages?${B.earlierQuery(first.id)}`);
+    const { r, at: startedAt } = await readMessages(`/api/v1/conversations/${id}/messages?${B.earlierQuery(first.id)}`);
     if (gen !== S.win.gen || navigation !== S.navigation) return;
     const box = $('messages');
     const beforeTop = box.scrollTop;
     const beforeHeight = box.scrollHeight;
+    // Only the rows this page installs are reconciled: copies already loaded win the merge and keep theirs.
     const had = new Set(S.msgs.map((x) => x && x.id));
-    S.msgs = freshReactions(B.mergeMessages(r.messages || [], S.msgs), startedAt,     // copies already loaded are newer: they win
-      (r.messages || []).filter((x) => x && !had.has(x.id)));
+    S.msgs = B.mergeMessages(freshReactions((r.messages || []).filter((x) => x && !had.has(x.id)), startedAt), S.msgs);
     w.hasBefore = !!r.has_more_before;
     w.earlierLoaded = true;
     w.loadingBefore = false;
@@ -2616,12 +2615,10 @@ async function loadLater() {
   w.loadingAfter = true;
   renderLatestPill();
   try {
-    const startedAt = performance.now();         // newer reaction re-reads win (section 16.3)
-    const r = await api('GET', `/api/v1/conversations/${id}/messages?${B.laterQuery(newest)}`);
+    const { r, at: startedAt } = await readMessages(`/api/v1/conversations/${id}/messages?${B.laterQuery(newest)}`);
     if (gen !== S.win.gen || navigation !== S.navigation) return;
-    const had = new Set(S.msgs.map((x) => x && x.id));
-    S.msgs = freshReactions(B.mergeMessages(r.messages || [], S.msgs), startedAt,
-      (r.messages || []).filter((x) => x && !had.has(x.id)));
+    const had = new Set(S.msgs.map((x) => x && x.id));     // as above: only the rows this page installs
+    S.msgs = B.mergeMessages(freshReactions((r.messages || []).filter((x) => x && !had.has(x.id)), startedAt), S.msgs);
     w.hasAfter = !!r.has_more_after;
     w.loadingAfter = false;
     noteLoaded(r.messages || [], id);
@@ -3103,12 +3100,9 @@ async function runReactionWrite(convId, mid, emoji, add) {
 // thread (if it shows it) and to the cache; settled wishes are now part of it and stop overlaying.
 function commitReactions(convId, mid, reactions, at) {
   // A transcript or reconnect read of this message that started later has landed: this one is stale.
-  if (B.staleRead(S.rx.readAt, mid, at)) return false;
-  const now = performance.now();
-  S.rx.latest.forEach((l, id) => { if (now - l.at > 120000) S.rx.latest.delete(id); });
-  S.rx.readAt.forEach((t, id) => { if (now - t > 120000) S.rx.readAt.delete(id); });
-  S.rx.latest.set(mid, { at, reactions: reactions.slice() });
-  B.noteRead(S.rx.readAt, [mid], at);
+  if (B.staleRead(S.rx.shown, mid, at)) return false;
+  B.pruneShown(S.rx.shown, S.rx.inflight, performance.now(), S.rx.keepMs);
+  S.rx.shown.set(mid, { at, reactions: reactions.slice() });
   const per = S.rx.writes.get(mid);
   if (per) {
     per.forEach((w, emoji) => { if (w.settled) per.delete(emoji); });
@@ -3121,12 +3115,27 @@ function commitReactions(convId, mid, reactions, at) {
   return true;
 }
 
-// A transcript read keeps any newer single-message re-read (B.keepNewerReactions) and, for the messages
-// whose copies it shows (shown: those ids), becomes the newest read, so an older re-read still in
-// flight (say, from before a reconnect) can no longer commit over it.
-function freshReactions(msgs, startedAt, shown) {
-  B.noteRead(S.rx.readAt, (shown || []).map((m) => m && m.id), startedAt);
-  return B.keepNewerReactions(msgs, S.rx.latest, startedAt);
+// The rows a transcript read installs (never rows it did not return): each keeps a newer shown list,
+// or becomes the newest record, so an older read still out (from before a reconnect, a held page)
+// can no longer commit over it.
+function freshReactions(rows, startedAt) {
+  B.pruneShown(S.rx.shown, S.rx.inflight, performance.now(), S.rx.keepMs);
+  return B.reconcileReactions(rows, S.rx.shown, startedAt);
+}
+
+// A messages read that may install reactions. Its start stays in S.rx.inflight until just after the
+// caller's own synchronous commit (a timer runs after the await's continuation), so no ordering record
+// it is compared against can be pruned while it is out.
+async function readMessages(path) {
+  const at = performance.now();
+  const fl = S.rx.inflight;
+  fl.set(at, (fl.get(at) || 0) + 1);
+  const end = () => setTimeout(() => { const n = (fl.get(at) || 1) - 1; if (n > 0) fl.set(at, n); else fl.delete(at); }, 0);
+  try {
+    const r = await api('GET', path);
+    end();
+    return { r, at };
+  } catch (e) { end(); throw e; }
 }
 
 // SSE "reaction" names the message but carries no list: re-read that one message when it is on screen
@@ -3144,9 +3153,8 @@ function onReactionEvent(d) {
 async function probeReactions(cid, mid) {
   const seq = (S.rx.probe.get(mid) || 0) + 1;
   S.rx.probe.set(mid, seq);
-  const at = performance.now();
   try {
-    const r = await api('GET', `/api/v1/conversations/${cid}/messages?${B.reactionProbeQuery(mid)}`);
+    const { r, at } = await readMessages(`/api/v1/conversations/${cid}/messages?${B.reactionProbeQuery(mid)}`);
     if (S.rx.probe.get(mid) !== seq) return;             // a newer re-read of this message owns it
     const m = (r.messages || []).find((x) => x && x.id === mid);
     if (m && !commitReactions(cid, mid, m.reactions || [], at)) {

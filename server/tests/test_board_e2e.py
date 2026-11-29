@@ -972,6 +972,126 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  # --- Stage 5E review round 3: page loads and long-held reads ------------------------------------
+
+  def wait_log(self, path, pred, timeout=5, ended=False):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+      hit = [e for e in self.proxy.qa.log if e['path'] == path and pred(e['query'] or '')]
+      if hit and (not ended or all(e['end'] for e in hit)):
+        return hit
+      time.sleep(0.05)
+    self.fail(f'no {"finished " if ended else ""}request to {path} matching the predicate')
+
+  def reconnect_with_second_reaction(self, chrome, mid, state):
+    """Drop SSE and come back with a reset (no replay) while the owner reacts elsewhere: the reconnect's
+    transcript read shows 2."""
+    self.proxy.qa.stall.append({'path': '/api/v1/events', 'ms': 1500, 'count': 1})
+    self.proxy.qa.expected.add('/api/v1/events')
+    self.proxy.qa.reset_next = True
+    chrome.eval("fetch('/__qa/drop-sse').then(() => true)")
+    self.board.react('owner', mid, self.THUMBS)
+    chrome.wait_for(f"{state} === 'true {self.THUMBS}2'", timeout=15)
+    chrome.wait_for("document.getElementById('live').classList.contains('on') && document.getElementById('conn-banner').hidden",
+                    timeout=10)
+
+  def warm_reopen_kimi(self, chrome, state):
+    cid = self.board.history['conv']
+    self.open_chat(chrome, 'Claude')
+    self.proxy.qa.stall.append({'path': f'/api/v1/conversations/{cid}/messages', 'ms': 1500, 'count': 1})
+    chrome.eval("[...document.querySelectorAll('.conv-row')].find((r) => r.querySelector('.conv-title span').textContent === 'Kimi')"
+                ".querySelector('.conv-main').click(), true")
+    return chrome.eval(state)
+
+  def test_a_held_earlier_page_never_rolls_back_rows_it_did_not_return(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      cross, row, state = self.open_kimi(chrome)
+      cid = self.board.history['conv']
+      path = f'/api/v1/conversations/{cid}/messages'
+      # i. "Load earlier" goes out first and its answer is held.
+      release = self.proxy.qa.hold_next(path)
+      chrome.eval("document.querySelector('#messages .load-earlier').click(), true")
+      self.wait_log(path, lambda q: q.startswith('before='))
+      # ii. Kimi reacts: the single-message re-read (newer than the page) shows 1.
+      self.board.react('kimi', cross, self.THUMBS)
+      chrome.wait_for(f"{state} === 'false {self.THUMBS}1'", timeout=5)
+      # iii. Reconnect after the owner reacted elsewhere: 2.
+      self.reconnect_with_second_reaction(chrome, cross, state)
+      # iv. The older page lands last; the visible row it did not return keeps 2.
+      release.set()
+      self.wait_log(path, lambda q: q.startswith('before='), ended=True)
+      chrome.wait_for("document.querySelectorAll('#messages .msg[data-msg-id]:not(.live)').length > 25", timeout=5)
+      time.sleep(0.8)
+      self.assertEqual(chrome.eval(state), f'true {self.THUMBS}2', 'the visible count after the older page landed')
+      self.assertEqual(self.warm_reopen_kimi(chrome, state), f'true {self.THUMBS}2', 'the warm reopen from the cache')
+      self.assertEqual(self.kimi_reactions(cross), ['Kimi', 'Owner'])
+    finally:
+      chrome.close()
+
+  def test_a_held_later_page_never_rolls_back_rows_it_did_not_return(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      cross, _row, _state = self.open_kimi(chrome)
+      cid, sweep = self.board.history['conv'], self.board.history['sweep']
+      path = f'/api/v1/conversations/{cid}/messages'
+      row = f"document.querySelector('#messages .msg[data-msg-id=\"{sweep}\"]')"
+      state = (f"(() => {{ const r = {row}; const p = r && r.querySelector('.rx-pill'); "
+               f"return !r ? 'gone' : p ? p.getAttribute('aria-pressed') + ' ' + p.textContent : 'none'; }})()")
+      # An older window (a jump to the learning-rate sweep), so newer pages load below it.
+      chrome.eval(f"jumpToMessage({sweep}), true")
+      chrome.wait_for(f"!!{row} && !document.getElementById('latest-pill').hidden", timeout=6)
+      time.sleep(0.4)
+      release = self.proxy.qa.hold_next(path)
+      chrome.eval("loadLater(), true")
+      self.wait_log(path, lambda q: q.startswith('after=') and q.endswith('&limit=30'))
+      self.board.react('kimi', sweep, self.THUMBS)
+      chrome.wait_for(f"{state} === 'false {self.THUMBS}1'", timeout=5)
+      self.reconnect_with_second_reaction(chrome, sweep, state)
+      release.set()
+      self.wait_log(path, lambda q: q.startswith('after=') and q.endswith('&limit=30'), ended=True)
+      time.sleep(0.8)
+      self.assertEqual(chrome.eval(state), f'true {self.THUMBS}2', 'the visible count after the newer page landed')
+      self.assertEqual(self.kimi_reactions(sweep), ['Kimi', 'Owner'])
+    finally:
+      chrome.close()
+
+  def test_ordering_records_outlive_their_window_while_an_older_read_is_still_out(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      cross, row, state = self.open_kimi(chrome)
+      chrome.eval("(S.rx.keepMs = 300), true")            # test hook: the 120 s retention, shortened
+      cid = self.board.history['conv']
+      path = f'/api/v1/conversations/{cid}/messages'
+      probe = f'after={cross - 1}&limit=1'
+      # i. Kimi's single-message re-read (1 reaction) is held.
+      release = self.proxy.qa.hold_next(path)
+      self.board.react('kimi', cross, self.THUMBS)
+      self.wait_log(path, lambda q: q == probe)
+      # ii. Reconnect after the owner reacted elsewhere: 2. Then leave for Claude's chat.
+      self.reconnect_with_second_reaction(chrome, cross, state)
+      self.open_chat(chrome, 'Claude', ready="!!document.querySelector('#messages .msg[data-msg-id] .rx-quick')")
+      time.sleep(0.6)                                       # past the (shortened) retention window
+      # iii. A reaction in Claude's chat runs the real commit path, which prunes old records.
+      claude_msg = chrome.eval("document.querySelector('#messages .msg[data-msg-id] .rx-quick').closest('.msg').dataset.msgId")
+      chrome.eval("document.querySelector('#messages .msg[data-msg-id] .rx-quick').click(), true")
+      deadline = time.time() + 5
+      while time.time() < deadline and not any(e['query'] == f'after={int(claude_msg) - 1}&limit=1' and e['end']
+                                               for e in self.proxy.qa.log):
+        time.sleep(0.05)
+      chrome.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{claude_msg}\"] .rx-pill')", timeout=5)
+      # iv. The old re-read lands now; then the warm reopen (revalidation held) must still paint 2.
+      release.set()
+      self.wait_log(path, lambda q: q == probe, ended=True)
+      time.sleep(0.4)
+      self.proxy.qa.stall.append({'path': path, 'ms': 1500, 'count': 1})
+      chrome.eval("[...document.querySelectorAll('.conv-row')].find((r) => r.querySelector('.conv-title span').textContent === 'Kimi')"
+                  ".querySelector('.conv-main').click(), true")
+      self.assertEqual(chrome.eval(state), f'true {self.THUMBS}2', 'the warm reopen from the cache')
+      self.assertEqual(self.kimi_reactions(cross), ['Kimi', 'Owner'])
+    finally:
+      chrome.close()
+
   def test_visual_qa_screenshots(self):
     keep = os.environ.get('LYRA_QA_SHOTS')
     out = keep or tempfile.mkdtemp(prefix='lyra-shots-', dir=os.environ.get('LYRA_TEST_TMP'))

@@ -43,9 +43,9 @@
 //   LyraBoard.hasReacted(reactions, viewerId, emoji) / toggledReactions(reactions, viewer, emoji, add)
 //   LyraBoard.overlayReactions(reactions, pending, viewer) -> what to show while a toggle is in flight
 //   LyraBoard.rxWant(entry, desired) / rxDone(entry) -> one write in flight per (message, emoji), coalesced
-//   LyraBoard.keepNewerReactions(msgs, latest, startedAt) -> an older transcript read never undoes a newer re-read
-//   LyraBoard.staleRead(readAt, id, startedAt) / noteRead(readAt, ids, startedAt) -> a re-read older than the
-//     newest transcript or reconnect read of that message never commits
+//   LyraBoard.staleRead(shown, id, startedAt) / reconcileReactions(rows, shown, startedAt, opts) -> every read
+//     of a message (single-message, tail, window, page, reconnect) is ordered by its start; older ones lose
+//   LyraBoard.pruneShown(shown, inflight, now, keepMs) -> forget old records, never one an older read still needs
 //   LyraBoard.rowStep(count, index, key) / controlStep(count, index, key) -> the thread's keyboard route
 //   LyraBoard.patchReactions(msgs, messageId, reactions) -> a new list with that message's reactions replaced
 //   LyraBoard.canReact(conv, msg)        -> the viewer may add or remove reactions on this message
@@ -673,41 +673,47 @@
     return { entry: e, send: null };
   }
 
-  // A transcript read that started before a newer single-message re-read must not put older reactions
-  // back: latest maps message id -> { at, reactions } (at: when that re-read started).
-  function keepNewerReactions(msgs, latest, startedAt) {
-    if (!latest || !latest.size) return msgs;
-    var out = msgs;
-    (msgs || []).forEach(function (m, i) {
+  // Reads of one message are ordered by when they started, whichever kind they are (a single-message
+  // re-read, or a tail, window, page or reconnect read). shown maps message id -> { at, reactions }: the
+  // start and the list of the newest read already shown for it.
+  //   staleRead(shown, id, startedAt) -> true when a newer read of that message already landed
+  //   reconcileReactions(rows, shown, startedAt, opts) -> the rows a read installs: a row whose message was
+  //     shown from a newer read keeps that list; every other row becomes the record (unless opts.record is
+  //     false: a cached paint only takes newer records). Copy on write; rows the read did not install
+  //     must never be passed (an older page must not roll back rows it did not return).
+  function staleRead(shown, id, startedAt) {
+    var seen = shown ? shown.get(id) : undefined;
+    return !!seen && seen.at > startedAt;
+  }
+
+  function reconcileReactions(rows, shown, startedAt, opts) {
+    var record = !(opts && opts.record === false);
+    var out = rows;
+    (rows || []).forEach(function (m, i) {
       if (!m || m.id == null) return;
-      var l = latest.get(m.id);
-      if (!l || !(l.at > startedAt)) return;
-      if (out === msgs) out = msgs.slice();
-      var copy = {};
-      Object.keys(m).forEach(function (k) { copy[k] = m[k]; });
-      copy.reactions = l.reactions.slice();
-      out[i] = copy;
+      var seen = shown.get(m.id);
+      if (seen && seen.at > startedAt) {
+        if (out === rows) out = rows.slice();
+        var copy = {};
+        Object.keys(m).forEach(function (k) { copy[k] = m[k]; });
+        copy.reactions = seen.reactions.slice();
+        out[i] = copy;
+      } else if (record) {
+        shown.set(m.id, { at: startedAt, reactions: (m.reactions || []).slice() });
+      }
     });
     return out;
   }
 
-  // Reads of one message are ordered by when they started, whichever kind they are (a single-message
-  // re-read or a transcript, reconnect or window read): readAt maps message id -> the start of the newest
-  // read already shown. A read that started earlier is stale for that message and never commits.
-  //   staleRead(readAt, id, startedAt) -> true when a newer read of that message already landed
-  //   noteRead(readAt, ids, startedAt)  -> records a committed read for those ids (keeps the newest)
-  function staleRead(readAt, id, startedAt) {
-    var seen = readAt ? readAt.get(id) : undefined;
-    return seen !== undefined && seen > startedAt;
-  }
-
-  function noteRead(readAt, ids, startedAt) {
-    (ids || []).forEach(function (id) {
-      if (id == null) return;
-      var seen = readAt.get(id);
-      if (seen === undefined || seen < startedAt) readAt.set(id, startedAt);
+  // Records may be forgotten after keepMs, but never while a read that started before them is still
+  // out (inflight: Map start -> count): that read is ordered against them when it lands.
+  function pruneShown(shown, inflight, now, keepMs) {
+    var oldest = Infinity;
+    if (inflight) inflight.forEach(function (n, at) { if (n > 0 && at < oldest) oldest = at; });
+    shown.forEach(function (rec, id) {
+      if (now - rec.at > keepMs && rec.at < oldest) shown.delete(id);
     });
-    return readAt;
+    return shown;
   }
 
   // Keyboard route through a thread (no Tab, section 8): rows of messages, and the controls inside one.
@@ -900,9 +906,9 @@
     overlayReactions: overlayReactions,
     rxWant: rxWant,
     rxDone: rxDone,
-    keepNewerReactions: keepNewerReactions,
     staleRead: staleRead,
-    noteRead: noteRead,
+    reconcileReactions: reconcileReactions,
+    pruneShown: pruneShown,
     rowStep: rowStep,
     controlStep: controlStep,
     patchReactions: patchReactions,
