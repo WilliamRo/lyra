@@ -1015,12 +1015,15 @@ function ctxRing(p) {
     'aria-label': `Context window ${Math.round(v)}% used`, 'data-pct': Math.round(v) }, svg);
 }
 
+// A bar filled to `used` percent. opts: cls (band class), name, ariaLabel (what a screen reader hears,
+// e.g. "Week 93% left" for quota windows, whose bars show what remains).
 function meter(label, used, valueText, opts) {
   const fill = h('span', { class: 'fill ' + ((opts && opts.cls != null) ? opts.cls : fillClass(used)) });
   fill.style.width = pct(used) + '%';
   const name = label || (opts && opts.name) || '';
+  const aria = (opts && opts.ariaLabel) || `${name} ${Math.round(pct(used))}%`.trim();
   return h('div', { class: 'meter' + (label ? '' : ' no-label') }, label ? h('span', { class: 'muted', text: label }) : null,
-    h('span', { class: 'track', role: 'img', 'aria-label': `${name} ${Math.round(pct(used))}%`.trim() }, fill),
+    h('span', { class: 'track', role: 'img', 'aria-label': aria }, fill),
     h('span', { class: 'val', text: valueText }));
 }
 
@@ -1377,8 +1380,9 @@ function poolGroup(pool, agents) {
     for (const m of metrics) {
       const remain = typeof m.remaining_pct === 'number' ? m.remaining_pct : typeof m.used_pct === 'number' ? 100 - m.used_pct : null;
       if (remain == null) continue;
-      details.append(meter(m.name, 100 - remain, `${Math.round(remain)}% left${resetText(m.resets_at) ? ', ' + resetText(m.resets_at) : ''}`,
-        { cls: remClass(remain) === 'ok' ? '' : remClass(remain) }));
+      // Quota windows show what remains, like the collapsed card's bars and the "N% left" text.
+      details.append(meter(m.name, remain, `${Math.round(remain)}% left${resetText(m.resets_at) ? ', ' + resetText(m.resets_at) : ''}`,
+        { cls: remClass(remain), ariaLabel: `${m.name} ${Math.round(pct(remain))}% left` }));
     }
     if (!metrics.length) details.append(h('p', { class: 'muted', text: 'No usage reported yet.' }));
     const kv = h('dl', { class: 'kv' });

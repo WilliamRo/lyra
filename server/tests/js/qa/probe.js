@@ -1201,6 +1201,18 @@
       ok(!q('#quota-alert').hidden && q('#quota-alert').textContent.indexOf('Claude Pro') !== -1, 'quota alert');
       card.click();
       await until(() => q('.rail-details .kv'), 3000, 'pool details');
+      // Window bars in the details show what remains, like the "N% left" text and the collapsed bars.
+      const winBars = qa('.rail-details .meter').filter((m) => /% left/.test(q('.val', m).textContent));
+      ok(winBars.length >= 1, 'quota window bars in the details');
+      winBars.forEach((m) => {
+        const left = Number(q('.val', m).textContent.match(/(\d+)% left/)[1]);
+        const fill = q('.fill', m);
+        const band = left < 10 ? 'bad' : left < 30 ? 'warn' : 'ok';
+        ok(Math.abs(parseFloat(fill.style.width) - left) <= 1, `bar width ${fill.style.width} for ${left}% left`);
+        ok(fill.classList.contains(band), `band ${band} for ${left}% left: ${fill.className}`);
+        ok(/\d+% left$/.test(q('.track', m).getAttribute('aria-label'))
+          && q('.track', m).getAttribute('aria-label').endsWith(`${left}% left`), 'aria-label: ' + q('.track', m).getAttribute('aria-label'));
+      });
       const open = poolCard('Google AI Ultra (MiniMAC)');
       ok(open.getAttribute('aria-expanded') === 'true' && getComputedStyle(q('.rail-chev svg', open)).transform !== 'none', 'chevron turned');
       ok(getComputedStyle(q('.rail-chev svg', poolCard('Claude Max'))).transform === 'none', 'closed chevron');
