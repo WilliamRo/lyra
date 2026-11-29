@@ -17,7 +17,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import lyra_link
-from lyralib import activity, client, daemon, link, procwatch, status, store, stream, telemetry  # noqa: E402
+from lyralib import activity, client, daemon, link, model_adapter, procwatch, status, store, stream, telemetry  # noqa: E402,E501
 from lyralib.client import LyraError  # noqa: E402
 
 SELF = os.getpid()
@@ -115,6 +115,201 @@ class ActivityTests(Base):
     act = daemon.checkin_payload('worker', {}, SELF)['status']['activity']
     self.assertEqual(act['state'], 'busy')
     self.assertTrue({'since', 'last_activity_at', 'turn_started_at'} <= set(act))
+
+
+class FakeModelClient:
+  """Records model acks and catalog reports; `refuse` maps an ack status to the error it raises."""
+
+  def __init__(self, refuse=None):
+    self.acks, self.catalogs, self.checkins = [], [], []
+    self.refuse = refuse or {}
+    self.response = {}
+
+  def model_config_ack(self, request_id, status, error=None, model=None, effort=None):
+    if status in self.refuse:
+      raise self.refuse[status]
+    self.acks.append((request_id, status, model, effort, error))
+    return {'model_config': {}}
+
+  def model_catalog(self, catalog):
+    self.catalogs.append(catalog)
+    return {'ok': True}
+
+  def checkin(self, payload):
+    self.checkins.append(payload)
+    return self.response
+
+
+class ModelAdapterTests(Base):
+  # Fictional models: the adapter itself names none.
+  CATALOG = {'hot_switch': True, 'source': 'fixture', 'models': [
+    {'id': 'model-a', 'label': 'Model A', 'efforts': ['low', 'high'], 'default_effort': 'low'},
+    {'id': 'model-b', 'efforts': []}]}
+
+  def write(self, name, value):
+    path = Path(self.tmp) / name
+    path.write_text(value if isinstance(value, str) else json.dumps(value), encoding='utf-8')
+    return str(path)
+
+  def py(self, code):
+    return [sys.executable, '-c', code]
+
+  def test_catalog_comes_only_from_configured_sources(self):
+    none = model_adapter.discover_catalog({})
+    self.assertEqual({k: v for k, v in none.items() if k != 'updated_at'},
+                     {'hot_switch': False, 'models': [], 'source': 'unavailable'})
+    path = self.write('catalog.json', self.CATALOG)
+    got = model_adapter.discover_catalog({'catalog_file': path})
+    self.assertEqual([m['id'] for m in got['models']], ['model-a', 'model-b'])
+    self.assertEqual(got['models'][1], {'id': 'model-b', 'label': 'model-b', 'efforts': [],
+                                        'default_effort': None, 'description': None})
+    self.assertFalse(got['hot_switch'], 'without a switch hook nothing can be switched')
+    hook = self.py('pass')
+    self.assertTrue(model_adapter.discover_catalog({'catalog_file': path, 'switch_cmd': hook})['hot_switch'])
+    cmd = self.py('import json; print(json.dumps(%r))' % ({**self.CATALOG, 'source': None},))
+    got = model_adapter.discover_catalog({'catalog_cmd': cmd, 'switch_cmd': hook})
+    self.assertEqual((got['source'], got['hot_switch'], len(got['models'])), ('catalog_cmd', True, 2))
+    # i. A failing command falls back to the file.
+    failing = self.py('import sys; sys.exit(3)')
+    self.assertEqual(model_adapter.discover_catalog({'catalog_cmd': failing, 'catalog_file': path})['source'],
+                     'fixture')
+
+  def test_bad_sources_fall_back_to_unavailable(self):
+    for cfg in ({'catalog_file': str(Path(self.tmp) / 'missing.json')},
+                {'catalog_file': self.write('broken.json', '{not json')},
+                {'catalog_file': self.write('dup.json', {'models': [{'id': 'm'}, {'id': 'm'}]})},
+                {'catalog_file': self.write('many.json', {'models': [{'id': 'm%d' % i} for i in range(65)]})},
+                {'catalog_file': self.write('effort.json', {'models': [{'id': 'm', 'efforts': ['a'],
+                                                                         'default_effort': 'b'}]})},
+                {'catalog_file': self.write('inf.json', '{"updated_at": Infinity}')},
+                {'catalog_cmd': self.py('import sys; sys.exit(1)')}, {'catalog_cmd': self.py('print("[]")')},
+                {'catalog_cmd': [str(Path(self.tmp) / 'no-such-command')]}):
+      self.assertEqual(model_adapter.discover_catalog(cfg)['source'], 'unavailable', cfg)
+    with patch.object(model_adapter.subprocess, 'run',
+                      side_effect=model_adapter.subprocess.TimeoutExpired('catalog', 20)):
+      self.assertEqual(model_adapter.discover_catalog({'catalog_cmd': ['catalog']})['source'], 'unavailable')
+
+  def test_apply_config_runs_the_hook_without_a_shell(self):
+    out = Path(self.tmp) / 'env.json'
+    dump = ('import json, os, sys; keys = ("LYRA_DESIRED_MODEL", "LYRA_DESIRED_EFFORT", "LYRA_HANDLE"); '
+            'json.dump({k: os.environ.get(k) for k in keys}, open(sys.argv[1], "w"))')
+    real, seen = model_adapter.subprocess.run, {}
+    def spy(*args, **kwargs):
+      seen.update(kwargs)
+      return real(*args, **kwargs)
+    with patch.object(model_adapter.subprocess, 'run', spy):
+      got = model_adapter.apply_config({'switch_cmd': self.py(dump) + [str(out)], 'handle': 'worker'},
+                                       'model-a', 'high')
+    self.assertEqual(got, {'ok': True, 'error': None, 'model': 'model-a', 'effort': 'high'})
+    self.assertIs(seen['shell'], False)
+    self.assertEqual(json.loads(out.read_text(encoding='utf-8')),
+                     {'LYRA_DESIRED_MODEL': 'model-a', 'LYRA_DESIRED_EFFORT': 'high', 'LYRA_HANDLE': 'worker'})
+    # i. The hook may report what it actually applied; a failure carries its message.
+    told = self.py('print(\'{"model": "model-a-2", "effort": "low"}\')')
+    self.assertEqual(model_adapter.apply_config({'switch_cmd': told}, 'model-a', None),
+                     {'ok': True, 'error': None, 'model': 'model-a-2', 'effort': 'low'})
+    fail = self.py('import sys; sys.stderr.write("unknown model\\n"); sys.exit(2)')
+    self.assertEqual(model_adapter.apply_config({'switch_cmd': fail}, 'model-z', None),
+                     {'ok': False, 'error': 'unknown model', 'model': None, 'effort': None})
+    self.assertEqual(model_adapter.apply_config({}, 'model-a', None)['error'], 'no switch_cmd is configured')
+    # ii. A string command is split into argv, never handed to a shell.
+    marker = Path(self.tmp) / 'shell-ran'
+    model_adapter.apply_config({'switch_cmd': f'{sys.executable} -c pass ; touch {marker}'}, 'm', None)
+    self.assertFalse(marker.exists())
+
+  def control(self, result=None):
+    self.discovered, self.applied = 0, []
+    def discover(cfg):
+      self.discovered += 1
+      return {'hot_switch': True, 'models': [{'id': 'model-a'}], 'source': 'fake', 'updated_at': float(self.discovered)}
+    def apply(cfg, model, effort):
+      self.applied.append((cfg['handle'], model, effort))
+      return result or {'ok': True, 'error': None, 'model': model, 'effort': effort}
+    return model_adapter.ModelControl('worker', {}, discover=discover, apply=apply)
+
+  @staticmethod
+  def directive(rid='mc_1', status='queued'):
+    return {'model_control': {'refresh_requested_at': None, 'request': {
+      'request_id': rid, 'desired_model': 'model-b', 'desired_effort': 'high', 'apply_when': 'turn_end',
+      'status': status, 'requested_at': 1.0}}}
+
+  def test_busy_turn_waits_then_applies_once_at_turn_end(self):
+    mc, c = self.control(), FakeModelClient()
+    mc.after_checkin(c, self.directive(), busy=True, sent_catalog=False)
+    mc.after_checkin(c, self.directive(status='pending_turn_end'), busy=True, sent_catalog=False)
+    mc.after_checkin(c, self.directive(status='pending_turn_end'), busy=None, sent_catalog=False)
+    self.assertEqual(self.applied, [], 'never during a turn or an unknown turn state')
+    self.assertEqual([a[1] for a in c.acks], ['pending_turn_end'])
+    mc.after_checkin(c, self.directive(status='pending_turn_end'), busy=False, sent_catalog=False)
+    self.assertEqual(self.applied, [('worker', 'model-b', 'high')])
+    self.assertEqual([a[1] for a in c.acks], ['pending_turn_end', 'applying', 'applied'])
+    self.assertEqual(c.acks[-1][2:4], ('model-b', 'high'))
+    # i. A late response still listing it re-sends the result and never switches again,
+    #    also after a daemon restart (the ledger is on disk).
+    mc.after_checkin(c, self.directive(status='applying'), busy=False, sent_catalog=False)
+    self.assertEqual((len(self.applied), c.acks[-1][1]), (1, 'applied'))
+    mc2, c2 = self.control(), FakeModelClient()
+    mc2.after_checkin(c2, self.directive(status='applying'), busy=False, sent_catalog=False)
+    self.assertEqual((self.applied, [a[1] for a in c2.acks]), ([], ['applied']))
+
+  def test_refused_or_unreachable_applying_ack_never_switches(self):
+    mc = self.control()
+    c = FakeModelClient(refuse={'applying': LyraError(409, 'invalid_transition', 'cancelled')})
+    mc.after_checkin(c, self.directive(), busy=False, sent_catalog=False)
+    c.refuse = {}
+    mc.after_checkin(c, self.directive(), busy=False, sent_catalog=False)
+    self.assertEqual(self.applied, [], 'a cancelled or replaced request is dropped for good')
+    c = FakeModelClient(refuse={'applying': LyraError(0, 'unreachable', 'down')})
+    mc.after_checkin(c, self.directive('mc_2'), busy=False, sent_catalog=False)
+    self.assertEqual(self.applied, [])
+    c.refuse = {}
+    mc.after_checkin(c, self.directive('mc_2'), busy=False, sent_catalog=False)
+    self.assertEqual(self.applied, [('worker', 'model-b', 'high')])
+    mc = self.control(result={'ok': False, 'error': 'hook failed', 'model': None, 'effort': None})
+    mc.after_checkin(c, self.directive('mc_3'), busy=False, sent_catalog=False)
+    self.assertEqual(c.acks[-1], ('mc_3', 'failed', None, None, 'hook failed'))
+
+  def test_catalog_is_reported_once_and_rediscovered_on_refresh(self):
+    mc, c = self.control(), FakeModelClient()
+    self.assertEqual(self.discovered, 1)
+    self.assertIn('model_catalog', mc.decorate({}))
+    self.assertIn('model_catalog', mc.decorate({}), 'kept until a check-in carrying it succeeds')
+    mc.after_checkin(c, {}, busy=False, sent_catalog=True)
+    self.assertNotIn('model_catalog', mc.decorate({}))
+    refresh = {'model_control': {'request': None, 'refresh_requested_at': 50.0}}
+    mc.after_checkin(c, refresh, busy=False, sent_catalog=False)
+    mc.after_checkin(c, refresh, busy=False, sent_catalog=False)
+    self.assertEqual((self.discovered, len(c.catalogs)), (2, 1))
+    # i. Periodic rediscovery resends only a changed catalog; a refused one becomes unavailable.
+    with patch.object(model_adapter, 'REDISCOVER_SEC', 0):
+      self.assertNotIn('model_catalog', mc.decorate({}))
+    self.assertEqual(self.discovered, 3)
+    mc.catalog_rejected()
+    self.assertEqual(mc.decorate({})['model_catalog']['source'], 'unavailable')
+
+  def test_daemon_reports_the_catalog_and_waits_for_turn_end(self):
+    store.write_json(store.link_path('worker'), {'status': 'linked', 'claude_pid': SELF})
+    path = self.write('catalog.json', self.CATALOG)
+    cfg = {'catalog_file': path, 'switch_cmd': self.py('pass'), 'modes': 'queue'}
+    c = FakeModelClient()
+    c.response = self.directive()
+    activity.handle_hook(json.dumps({'hook_event_name': 'UserPromptSubmit', 'session_id': 's1'}),
+                         now=time.time() - 5, pid=SELF)
+    with patch.object(daemon, 'client_for', return_value=(c, cfg, {})):
+      daemon.run('worker', once=True)
+    self.assertEqual(len(c.checkins), 1)
+    self.assertTrue(c.checkins[0]['model_catalog']['hot_switch'])
+    self.assertEqual([a[1] for a in c.acks], ['pending_turn_end'], 'busy: wait for the turn to end')
+    activity.handle_hook(json.dumps({'hook_event_name': 'Stop', 'session_id': 's1'}), now=time.time(), pid=SELF)
+    with patch.object(daemon, 'client_for', return_value=(c, cfg, {})):
+      daemon.run('worker', once=True)
+    self.assertEqual([a[1] for a in c.acks], ['pending_turn_end', 'applying', 'applied'])
+    # ii. A daemon that crashes in model control still keeps checking in.
+    c2 = FakeModelClient()
+    c2.response = {'model_control': 'garbage'}
+    with patch.object(daemon, 'client_for', return_value=(c2, cfg, {})):
+      self.assertEqual(daemon.run('worker', once=True), 0)
+    self.assertEqual(len(c2.checkins), 1)
 
 
 class StatusTests(unittest.TestCase):

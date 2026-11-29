@@ -1426,8 +1426,10 @@ class SenateAndConsulTests(ServerCase):
     db = Database(db_path)
     try:
       ver = db.one("SELECT value FROM meta WHERE key='schema_version'")[0]
-      self.assertEqual(int(ver), 6)
-      self.assertEqual(SCHEMA_VERSION, 6)
+      self.assertEqual(int(ver), 7)
+      self.assertEqual(SCHEMA_VERSION, 7)
+      self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
+      self.assertEqual(db.all('SELECT * FROM agent_model_config'), [])
       self.assertIn('capabilities', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
       self.assertIn('derived_status', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
       self.assertIn('hold_reason', [r['name'] for r in db.all('PRAGMA table_info(principals)')])
@@ -1719,7 +1721,7 @@ class Stage4BackendTests(ServerCase):
       from lyra_server.db import Database
       db = Database(db_path)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 6)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 7)
         self.assertEqual(db.one('SELECT leader_principal_id FROM tasks WHERE id=10')[0], 2)
         p_conv = db.one("SELECT * FROM conversations WHERE kind='project' AND project_id=1")
         t_conv = db.one("SELECT * FROM conversations WHERE kind='task' AND task_id=10")
@@ -2548,6 +2550,325 @@ class StageFiveCAvatarTests(ServerCase):
       st, body = o.call('GET', '/api/v1/avatars/' + name)
       self.assertEqual((st, body.get('error')), (404, 'no_avatar'), name)
     self.assertEqual(o.call('GET', '/api/v1/avatars/../lyra.sqlite')[0], 404)
+
+
+class StageFiveDModelTests(ServerCase):
+  """Task #9 backend: agent-reported model catalogs and turn-end model/effort directives."""
+
+  # Fictional catalog: the server must not know any provider's real models.
+  CATALOG = {'hot_switch': True, 'source': 'test-cli', 'models': [
+    {'id': 'model-a', 'label': 'Model A', 'efforts': ['low', 'medium', 'high'], 'default_effort': 'medium',
+     'description': 'Balanced'},
+    {'id': 'model-b', 'label': 'Model B', 'efforts': ['standard'], 'default_effort': 'standard'},
+    {'id': 'model-c', 'label': 'Model C'}]}
+
+  def api(self, client, method, path, body=None, expected=200):
+    status, result = client.call(method, '/api/v1/' + path, body)
+    self.assertEqual(status, expected, (method, path, result))
+    return result
+
+  def events(self, before, action=None):
+    return [e['payload'] for e in self.app.events.since(before, limit=1000)
+            if e['type'] == 'principal' and (action is None or e['payload'].get('action') == action)]
+
+  def switchable(self, owner, handle, **status):
+    a = self.agent(owner, handle)
+    self.checkin(a, status={'busy': False, 'model': 'Model A', 'effort': 'high', **status},
+                 model_catalog=self.CATALOG)
+    return a
+
+  def member(self):
+    now = time.time()
+    name = f'viewer-{time.time_ns()}'
+    with self.app.db.tx() as c:
+      pid = c.execute("INSERT INTO principals(kind, handle, display_name, status, created_at, admitted_at) "
+                      "VALUES ('owner', ?, 'Viewer', 'admitted', ?, ?)", (name, now, now)).lastrowid
+      c.execute("INSERT INTO users(username, password_hash, role, status, principal_id, created_at) "
+                "VALUES (?, ?, 'member', 'active', ?, ?)", (name, security.hash_password(PASSWORD), pid, now))
+    viewer = Client(self.base)
+    st, body = viewer.call('POST', '/api/v1/auth/login', {'username': name, 'password': PASSWORD})
+    self.assertEqual(st, 200, body)
+    return viewer
+
+  def test_catalog_is_validated_and_normalized(self):
+    from lyra_server.registry import clean_model_catalog
+    from lyra_server.events import ApiError
+    got = clean_model_catalog({'hot_switch': True, 'models': [
+      {'id': ' m1 ', 'efforts': ['x', 'y'], 'default_effort': 'y', 'description': ' '}]}, 123.0)
+    self.assertEqual(got, {'hot_switch': True, 'source': None, 'updated_at': 123.0, 'models': [
+      {'id': 'm1', 'label': 'm1', 'efforts': ['x', 'y'], 'default_effort': 'y', 'description': None}]})
+    self.assertEqual(clean_model_catalog({}, 5.0), {'hot_switch': False, 'source': None, 'updated_at': 5.0,
+                                                    'models': []})
+    model = {'id': 'm'}
+    bad = [
+      'catalog', [], {'hot_switch': 'yes'}, {'models': 'm'}, {'models': ['m']},
+      {'models': [{'id': 'm%d' % i} for i in range(65)]}, {'models': [model, model]},
+      {'models': [{'id': 'x' * 129}]}, {'models': [{'id': ''}]}, {'models': [{'label': 'no id'}]},
+      {'models': [{'id': 'm', 'efforts': ['e%d' % i for i in range(17)]}]},
+      {'models': [{'id': 'm', 'efforts': ['e', 'e']}]}, {'models': [{'id': 'm', 'efforts': ['e' * 33]}]},
+      {'models': [{'id': 'm', 'efforts': 'low'}]}, {'models': [{'id': 'm', 'efforts': ['a'], 'default_effort': 'b'}]},
+      {'models': [{'id': 'm', 'default_effort': 'b'}]}, {'source': 's' * 65},
+      {'models': [{'id': 'm', 'description': 'd' * 161}]}, {'models': [{'id': 'm', 'label': 'bad\nlabel'}]},
+      {'updated_at': 'now'}, {'updated_at': True}, {'updated_at': -1}]
+    for raw in bad:
+      with self.assertRaises(ApiError, msg=raw) as err:
+        clean_model_catalog(raw, 1.0)
+      self.assertEqual((err.exception.status, err.exception.code), (422, 'bad_model_catalog'))
+    # i. A bad catalog fails the whole check-in before anything is written.
+    o = self.owner()
+    a = self.agent(o, 'catv')
+    self.checkin(a, status={'busy': False, 'model': 'before'})
+    st, body = a.call('POST', '/api/v1/checkin', {'instance_id': 'inst-catv', 'status': {'model': 'after'},
+                                                  'model_catalog': {'models': [model, model]}})
+    self.assertEqual((st, body['error']), (422, 'bad_model_catalog'))
+    pres = self.app.presence_view(a.pid)
+    self.assertEqual((pres['status']['model'], pres['model_catalog']), ('before', None))
+
+  def test_checkin_stores_keeps_and_clears_the_catalog(self):
+    o = self.owner()
+    a = self.agent(o, 'catk')
+    before = self.app.events.latest_id()
+    self.checkin(a, status={'busy': False}, model_catalog=self.CATALOG)
+    stored = self.app.presence_view(a.pid)['model_catalog']
+    self.assertEqual([m['id'] for m in stored['models']], ['model-a', 'model-b', 'model-c'])
+    self.assertEqual(stored['models'][2], {'id': 'model-c', 'label': 'Model C', 'efforts': [],
+                                           'default_effort': None, 'description': None})
+    self.assertEqual(stored['updated_at'], self.clock())
+    self.assertEqual(self.board_agent(o, a.pid)['presence']['model_catalog'], stored)
+    self.assertEqual(len(self.events(before, 'model_catalog_updated')), 1)
+    # i. Omitting it keeps it; re-reporting the same models (new timestamp) is not a change.
+    mark = self.app.events.latest_id()
+    self.clock.advance(15)
+    self.checkin(a, status={'busy': False})
+    self.assertEqual(self.app.presence_view(a.pid)['model_catalog'], stored)
+    self.clock.advance(15)
+    self.checkin(a, status={'busy': False}, model_catalog={**self.CATALOG, 'updated_at': self.clock()})
+    self.assertEqual(self.app.presence_view(a.pid)['model_catalog']['updated_at'], self.clock())
+    self.assertEqual(self.events(mark, 'model_catalog_updated'), [])
+    # ii. A real change and an explicit null are both announced.
+    self.checkin(a, status={'busy': False}, model_catalog={**self.CATALOG, 'hot_switch': False})
+    self.assertFalse(self.app.presence_view(a.pid)['model_catalog']['hot_switch'])
+    self.checkin(a, status={'busy': False}, model_catalog=None)
+    self.assertIsNone(self.app.presence_view(a.pid)['model_catalog'])
+    self.assertEqual(len(self.events(mark, 'model_catalog_updated')), 2)
+    # iii. A new connector instance starts without the old instance's catalog.
+    self.checkin(a, status={'busy': False}, model_catalog=self.CATALOG)
+    self.clock.advance(self.settings.checkin_ttl_sec + 1)
+    st, body = a.call('POST', '/api/v1/checkin', {'instance_id': 'inst-catk-2', 'status': {'busy': False}})
+    self.assertEqual(st, 200, body)
+    self.assertIsNone(self.app.presence_view(a.pid)['model_catalog'])
+
+  def test_agents_can_report_the_catalog_directly(self):
+    o = self.owner()
+    a = self.agent(o, 'catp')
+    got = self.api(a, 'PUT', 'me/model-catalog', {'model_catalog': self.CATALOG})
+    self.assertEqual([m['id'] for m in got['model_catalog']['models']], ['model-a', 'model-b', 'model-c'])
+    self.assertEqual(self.app.presence_view(a.pid)['model_catalog'], got['model_catalog'])
+    self.assertEqual(self.api(a, 'PUT', 'me/model-catalog', {'models': []}, 422)['error'], 'bad_model_catalog')
+    self.assertEqual(self.api(a, 'PUT', 'me/model-catalog', {'model_catalog': {'hot_switch': 1}}, 422)['error'],
+                     'bad_model_catalog')
+    self.assertEqual(o.call('PUT', '/api/v1/me/model-catalog', {'model_catalog': self.CATALOG})[0], 401)
+    self.assertIsNone(self.api(a, 'PUT', 'me/model-catalog', {'model_catalog': None})['model_catalog'])
+    self.assertIsNone(self.app.presence_view(a.pid)['model_catalog'])
+    # i. An agent that never checked in can still report one.
+    b = self.agent(o, 'catq', checkin=False)
+    self.api(b, 'PUT', 'me/model-catalog', {'model_catalog': self.CATALOG})
+    self.assertEqual(len(self.app.presence_view(b.pid)['model_catalog']['models']), 3)
+
+  def test_refresh_request_reaches_the_connector_and_clears_on_report(self):
+    o = self.owner()
+    a = self.switchable(o, 'catr')
+    self.assertEqual(self.checkin(a, status={'busy': False})['model_control'],
+                     {'request': None, 'refresh_requested_at': None})
+    before = self.app.events.latest_id()
+    got = self.api(o, 'POST', f'admin/principals/{a.pid}/model-catalog/refresh')
+    self.assertEqual(got, {'ok': True, 'refresh_requested_at': self.clock()})
+    self.assertEqual([e['action'] for e in self.events(before)], ['model_catalog_refresh'])
+    self.assertEqual(self.checkin(a, status={'busy': False})['model_control']['refresh_requested_at'], self.clock())
+    self.assertEqual(self.api(a, 'GET', 'me')['model_control']['refresh_requested_at'], self.clock())
+    self.assertEqual(self.board_agent(o, a.pid)['model_config']['catalog_refresh_requested_at'], self.clock())
+    # i. Any report satisfies it, even with unchanged models, and the board hears about it.
+    mark = self.app.events.latest_id()
+    self.clock.advance(5)
+    r = self.checkin(a, status={'busy': False}, model_catalog=self.CATALOG)
+    self.assertIsNone(r['model_control']['refresh_requested_at'])
+    self.assertIsNone(self.api(a, 'GET', 'me')['model_control']['refresh_requested_at'])
+    self.assertEqual(len(self.events(mark, 'model_catalog_updated')), 1)
+    # ii. Administrators only; agents only.
+    self.assertEqual(a.call('POST', f'/api/v1/admin/principals/{a.pid}/model-catalog/refresh')[0], 401)
+    self.assertEqual(self.member().call('POST', f'/api/v1/admin/principals/{a.pid}/model-catalog/refresh')[0], 403)
+    self.assertEqual(self.api(o, 'POST', 'admin/principals/999999/model-catalog/refresh', None, 404)['error'],
+                     'no_principal')
+
+  def test_model_config_checks_the_reported_catalog(self):
+    o = self.owner()
+    plain = self.agent(o, 'mcplain')
+    path = lambda a: f'admin/principals/{a.pid}/model-config'
+    for catalog in (None, {**self.CATALOG, 'hot_switch': False}, {'hot_switch': True, 'models': []}):
+      self.checkin(plain, status={'busy': False}, model_catalog=catalog)
+      self.assertEqual(self.api(o, 'PUT', path(plain), {'model': 'model-a'}, 422)['error'], 'unsupported_model_switch')
+    a = self.switchable(o, 'mcval')
+    for body, code in [({'model': 'model-a', 'apply_when': 'now'}, 'invalid_apply_when'),
+                       ({'model': None, 'effort': None}, 'bad_model_config'),
+                       ({'model': 7}, 'bad_model_config'), ({'effort': 'x' * 33}, 'bad_model_config'),
+                       ({'model': 'model-z'}, 'unknown_model'),
+                       ({'model': 'model-a', 'effort': 'extreme'}, 'invalid_effort'),
+                       ({'model': 'model-b', 'effort': 'high'}, 'invalid_effort')]:
+      self.assertEqual(self.api(o, 'PUT', path(a), body, 422)['error'], code, body)
+    self.assertEqual(self.api(o, 'PUT', path(a), {'model': 'model-a', 'effort': 'extreme'}, 422)['efforts'],
+                     ['low', 'medium', 'high'])
+    self.assertEqual(self.api(o, 'PUT', 'admin/principals/999999/model-config', {'model': 'model-a'}, 404)['error'],
+                     'no_principal')
+    self.assertIsNone(self.board_agent(o, a.pid)['model_config'])
+    # i. RBAC: administrators only.
+    self.assertEqual(a.call('PUT', '/api/v1/' + path(a), {'model': 'model-a'})[0], 401)
+    self.assertEqual(self.member().call('PUT', '/api/v1/' + path(a), {'model': 'model-a'})[0], 403)
+    self.assertIsNone(self.board_agent(o, a.pid)['model_config'])
+
+  def test_model_config_resolves_model_and_effort(self):
+    o = self.owner()
+    a = self.switchable(o, 'mcres')
+    path = f'admin/principals/{a.pid}/model-config'
+    before = self.app.events.latest_id()
+    # i. Effort only: the current model comes from status.model (reported by label here).
+    first = self.api(o, 'PUT', path, {'effort': 'low', 'apply_when': 'turn_end'})['model_config']
+    self.assertRegex(first['request_id'], r'^mc_[0-9a-f]{16}$')
+    self.assertEqual((first['desired_model'], first['desired_effort'], first['apply_when'], first['status']),
+                     ('model-a', 'low', 'turn_end', 'queued'))
+    self.assertEqual(first['requested_at'], self.clock())
+    self.assertIsNotNone(first['requested_by_principal_id'])
+    self.assertEqual(self.events(before, 'model_config_updated'),
+                     [{'id': a.pid, 'action': 'model_config_updated', 'request_id': first['request_id'],
+                       'status': 'queued'}])
+    self.assertEqual(self.board_agent(o, a.pid)['model_config'], first)
+    # ii. A model switch with no effort: the pending effort (low) is not offered, so the default.
+    second = self.api(o, 'PUT', path, {'model': 'model-b'})['model_config']
+    self.assertEqual((second['desired_model'], second['desired_effort']), ('model-b', 'standard'))
+    self.assertNotEqual(second['request_id'], first['request_id'])
+    # iii. Back to model-a: the pending effort (standard) is not offered there, so its default.
+    self.assertEqual(self.api(o, 'PUT', path, {'model': 'model-a'})['model_config']['desired_effort'], 'medium')
+    # iv. With nothing pending, a supported current effort (high) is kept; no efforts means null.
+    self.api(o, 'DELETE', path)
+    self.assertEqual(self.api(o, 'PUT', path, {'model': 'model-a'})['model_config']['desired_effort'], 'high')
+    self.assertIsNone(self.api(o, 'PUT', path, {'model': 'Model C'})['model_config']['desired_effort'])
+    self.assertEqual(self.app.model_config_view(a.pid)['desired_model'], 'model-c')
+    # v. A busy agent gets the request as pending_turn_end.
+    b = self.switchable(o, 'mcbusy', busy=True)
+    self.assertEqual(self.api(o, 'PUT', f'admin/principals/{b.pid}/model-config', {'model': 'model-b'})
+                     ['model_config']['status'], 'pending_turn_end')
+
+  def test_connector_delivery_acks_and_transitions(self):
+    o = self.owner()
+    a = self.switchable(o, 'mcack')
+    path = f'admin/principals/{a.pid}/model-config'
+    rid = self.api(o, 'PUT', path, {'model': 'model-b'})['model_config']['request_id']
+    want = {'request_id': rid, 'desired_model': 'model-b', 'desired_effort': 'standard', 'apply_when': 'turn_end',
+            'status': 'queued', 'requested_at': self.clock()}
+    self.assertEqual(self.checkin(a, status={'busy': True})['model_control'], {'request': want, 'refresh_requested_at': None})
+    self.assertEqual(self.api(a, 'GET', 'me')['model_control']['request'], want)
+    ack = lambda status, expected=200, **kw: self.api(a, 'POST', 'me/model-config/ack',
+                                                      {'request_id': rid, 'status': status, **kw}, expected)
+    # i. Bad shapes, stale ids and backward moves are refused.
+    for body in ({}, {'request_id': rid, 'status': 'queued'}, {'request_id': rid, 'status': 'cancelled'},
+                 {'request_id': 7, 'status': 'applying'}, {'request_id': rid, 'status': 'applied', 'model': 3}):
+      self.assertEqual(self.api(a, 'POST', 'me/model-config/ack', body, 422)['error'], 'bad_model_ack', body)
+    self.assertEqual(self.api(a, 'POST', 'me/model-config/ack', {'request_id': 'mc_0000', 'status': 'applying'}, 409)
+                     ['error'], 'stale_request')
+    self.assertEqual(o.call('POST', '/api/v1/me/model-config/ack', {'request_id': rid, 'status': 'applying'})[0], 401)
+    mark = self.app.events.latest_id()
+    self.assertEqual(ack('pending_turn_end')['model_config']['status'], 'pending_turn_end')
+    ack('pending_turn_end')                                   # a repeat changes nothing
+    self.assertEqual(len(self.events(mark, 'model_config_updated')), 1)
+    self.assertEqual(ack('applying')['model_config']['status'], 'applying')
+    self.assertEqual(ack('pending_turn_end', 409)['error'], 'invalid_transition')
+    self.assertEqual(self.api(o, 'DELETE', path, None, 409)['error'], 'model_config_not_cancellable')
+    # ii. Applied records what the hook applied, ends delivery, and is final.
+    done = ack('applied', model='model-b', effort='standard')
+    self.assertEqual((done['model_config']['status'], done['model_config']['applied_model'],
+                      done['model_config']['applied_effort']), ('applied', 'model-b', 'standard'))
+    self.assertIsNone(done['model_control']['request'])
+    self.assertIsNone(self.checkin(a, status={'busy': False})['model_control']['request'])
+    self.assertEqual(ack('applied')['model_config']['status'], 'applied')
+    self.assertEqual(ack('failed', 409, error='late')['error'], 'invalid_transition')
+    self.assertEqual(self.board_agent(o, a.pid)['model_config']['applied_model'], 'model-b')
+    self.assertEqual(len(self.events(mark, 'model_config_updated')), 3)
+    # iii. Acks can ride on a check-in; a refused one never fails the check-in.
+    # The agent no longer reports status.model here: the last applied model is the current one.
+    second = self.api(o, 'PUT', path, {'effort': 'standard'})['model_config']
+    self.assertEqual(second['desired_model'], 'model-b')
+    rid2 = second['request_id']
+    r = self.checkin(a, status={'busy': False, 'model': 'model-b'},
+                     model_config_ack={'request_id': rid, 'status': 'applying'})
+    self.assertEqual(r['model_config_ack'], {'ok': False, 'error': 'stale_request',
+                                             'message': 'this request was replaced or never existed'})
+    self.assertEqual(r['model_control']['request']['request_id'], rid2)
+    self.assertEqual(self.app.presence_view(a.pid)['status']['model'], 'model-b')
+    r = self.checkin(a, status={'busy': False}, model_config_ack={'request_id': rid2, 'status': 'applying'})
+    self.assertEqual((r['model_config_ack'], r['model_control']['request']['status']), ({'ok': True}, 'applying'))
+    r = self.checkin(a, status={'busy': False},
+                     model_config_ack={'request_id': rid2, 'status': 'failed', 'error': 'hook exited 2: ' + 'x' * 300})
+    self.assertIsNone(r['model_control']['request'])
+    failed = self.app.model_config_view(a.pid)
+    self.assertEqual((failed['status'], len(failed['error']), failed['applied_model']), ('failed', 240, None))
+
+  def test_cancel_only_before_applying(self):
+    o = self.owner()
+    a = self.switchable(o, 'mccan')
+    path = f'admin/principals/{a.pid}/model-config'
+    self.assertEqual(self.api(o, 'DELETE', path, None, 404)['error'], 'no_model_config')
+    self.api(o, 'POST', f'admin/principals/{a.pid}/model-catalog/refresh')   # a refresh-only row
+    self.assertEqual(self.api(o, 'DELETE', path, None, 404)['error'], 'no_model_config')
+    rid = self.api(o, 'PUT', path, {'model': 'model-a', 'effort': 'low'})['model_config']['request_id']
+    self.assertEqual(a.call('DELETE', '/api/v1/' + path)[0], 401)
+    self.assertEqual(self.member().call('DELETE', '/api/v1/' + path)[0], 403)
+    before = self.app.events.latest_id()
+    got = self.api(o, 'DELETE', path)['model_config']
+    self.assertEqual((got['request_id'], got['status']), (rid, 'cancelled'))
+    self.assertEqual(self.events(before, 'model_config_updated'),
+                     [{'id': a.pid, 'action': 'model_config_updated', 'request_id': rid, 'status': 'cancelled'}])
+    self.assertIsNone(self.checkin(a, status={'busy': False})['model_control']['request'])
+    self.assertEqual(self.api(a, 'POST', 'me/model-config/ack', {'request_id': rid, 'status': 'applying'}, 409)['error'],
+                     'invalid_transition')
+    self.assertEqual(self.api(o, 'DELETE', path, None, 409)['error'], 'model_config_not_cancellable')
+    # i. A pending_turn_end request can still be cancelled.
+    rid = self.api(o, 'PUT', path, {'model': 'model-b'})['model_config']['request_id']
+    self.api(a, 'POST', 'me/model-config/ack', {'request_id': rid, 'status': 'pending_turn_end'})
+    self.assertEqual(self.api(o, 'DELETE', path)['model_config']['status'], 'cancelled')
+
+  def test_backup_restore_and_v6_upgrade_keep_model_state(self):
+    o = self.owner()
+    a = self.switchable(o, 'mcbak')
+    self.api(o, 'PUT', f'admin/principals/{a.pid}/model-config', {'model': 'model-b'})
+    with tempfile.TemporaryDirectory(dir=os.environ.get('LYRA_TEST_TMP')) as d:
+      snap, target = Path(d) / 'snap.sqlite', Path(d) / 'restored' / 'lyra.sqlite'
+      info = backup.backup(self.settings.db_path, snap)
+      self.assertGreaterEqual(info['rows']['agent_model_config'], 1)
+      self.assertEqual(backup.restore(snap, target)['rows'], info['rows'])
+      conn = sqlite3.connect(str(target))
+      try:
+        row = conn.execute('SELECT desired_model, status FROM agent_model_config WHERE principal_id=?',
+                           (a.pid,)).fetchone()
+        cat = conn.execute('SELECT model_catalog FROM presence WHERE principal_id=?', (a.pid,)).fetchone()[0]
+      finally:
+        conn.close()
+      self.assertEqual(row, ('model-b', 'queued'))
+      self.assertEqual(len(json.loads(cat)['models']), 3)
+      # i. A v6 database (no model_catalog column, no agent_model_config) upgrades in place.
+      from lyra_server.db import Database
+      conn = sqlite3.connect(str(target))
+      conn.executescript("ALTER TABLE presence DROP COLUMN model_catalog; DROP TABLE agent_model_config; "
+                         "UPDATE meta SET value='6' WHERE key='schema_version';")
+      conn.close()
+      v6 = Path(d) / 'v6.sqlite'
+      backup.backup(target, v6)                       # a pre-upgrade backup of the v6 file works
+      db = Database(target)
+      try:
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '7')
+        self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
+        self.assertEqual(db.all('SELECT * FROM agent_model_config'), [])
+        self.assertEqual(db.one('SELECT COUNT(*) FROM presence WHERE principal_id=?', (a.pid,))[0], 1)
+      finally:
+        db.close()
 
 
 class ConversationListScaleTests(ServerCase):

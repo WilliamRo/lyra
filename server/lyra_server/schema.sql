@@ -109,7 +109,8 @@ CREATE TABLE IF NOT EXISTS presence (
   activity_since REAL,
   last_activity_at REAL,
   turn_started_at REAL,
-  derived_status TEXT
+  derived_status TEXT,
+  model_catalog TEXT              -- agent-reported model/effort catalog (JSON), v7
 );
 
 CREATE TABLE IF NOT EXISTS conversations (
@@ -299,6 +300,23 @@ CREATE TABLE IF NOT EXISTS agent_controls (
   capabilities TEXT,
   notes TEXT,
   updated_at REAL NOT NULL
+);
+-- v7: the owner's desired model/effort for one agent, applied by its connector at turn end.
+CREATE TABLE IF NOT EXISTS agent_model_config (
+  principal_id INTEGER PRIMARY KEY REFERENCES principals(id),
+  request_id TEXT,
+  desired_model TEXT,
+  desired_effort TEXT,
+  apply_when TEXT,                 -- turn_end
+  status TEXT,                     -- queued | pending_turn_end | applying | applied | failed | cancelled
+  error TEXT,
+  requested_by_principal_id INTEGER REFERENCES principals(id),
+  requested_at REAL,
+  updated_at REAL NOT NULL,
+  acked_at REAL,
+  applied_model TEXT,
+  applied_effort TEXT,
+  catalog_refresh_requested_at REAL
 );
 CREATE TABLE IF NOT EXISTS infra_nodes (
   id INTEGER PRIMARY KEY,

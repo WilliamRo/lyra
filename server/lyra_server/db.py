@@ -11,7 +11,7 @@ import sqlite3
 import threading
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 def _schema_sql():
@@ -156,7 +156,17 @@ class Database:
           "JOIN projects p ON p.id = cv.project_id WHERE cv.kind='task' AND p.pm_principal_id IS NOT NULL;"
           "UPDATE meta SET value='6' WHERE key='schema_version'; COMMIT;"
         )
-      elif v > SCHEMA_VERSION:
+        v = 6
+      if v == 6:
+        # v7: agent-reported model catalogs and the owner's desired model/effort per agent.
+        presence_cols = {r[1] for r in self.conn.execute('PRAGMA table_info(presence)')}
+        add_catalog = '' if 'model_catalog' in presence_cols else 'ALTER TABLE presence ADD COLUMN model_catalog TEXT;'
+        self.conn.executescript(
+          'BEGIN;' + add_catalog + _schema_sql() +
+          "UPDATE meta SET value='7' WHERE key='schema_version'; COMMIT;"
+        )
+        v = 7
+      if v > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {v} is newer than this server ({SCHEMA_VERSION})')
 
   # --- access --------------------------------------------------------------

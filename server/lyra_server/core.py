@@ -90,6 +90,7 @@ class Lyra(AccountsMixin, RegistryMixin, MessagingMixin, AttachmentMixin, Projec
                 'is_reporter': pool['reporter_principal_id'] == p['id']} if pool else None),
       'presence': pres,
       'control': self._agent_control_view(p['id']),
+      'model_config': self.model_config_view(p['id']),
       'waiting': counts.get('waiting', 0), 'unconfirmed': counts.get('unconfirmed', 0),
     }
 
