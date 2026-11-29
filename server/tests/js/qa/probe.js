@@ -355,6 +355,178 @@
     });
   }
 
+  // ---------------------------------------------------------------------------
+  // Stage 5C: edit an agent's name and avatar; live updates everywhere
+  // ---------------------------------------------------------------------------
+  const pickFile = (file) => {
+    const input = q('#av-file');
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    input.files = dt.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const agentName = (id) => q(`.agent[data-agent-id="${id}"] .agent-name`).textContent;
+  async function stage5cDesktop() {
+    await step('agents: right-click opens Edit name & avatar; a save shows in the sidebar, list, header and messages at once', async () => {
+      q('[data-tab="chats"]').click();
+      await openConvByTitle('Claude');
+      const card = agentMain('Claude');
+      const id = card.closest('[data-agent-id]').dataset.agentId;
+      card.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 160, clientY: 300 }));
+      const menu = await until(() => !q('#agent-menu').hidden && q('#agent-menu'), 2000, 'agent menu');
+      ok(document.activeElement === q('[data-act="edit-avatar"]', menu), 'the first item has focus');
+      ok(qa('[role="menuitem"]', menu).map((b) => b.textContent).join('|') === 'Edit name & avatar…|Message Claude', 'items');
+      q('[data-act="edit-avatar"]', menu).click();
+      await until(() => q('#avatar-dialog').open, 2000, 'dialog');
+      ok(q('#agent-menu').hidden && q('#av-name').value === 'Claude' && document.activeElement === q('#av-name'), 'name field focused');
+      const name = q('#av-name');
+      name.value = 'Claude Prime';
+      name.dispatchEvent(new Event('input', { bubbles: true }));
+      ok(q('#av-preview-name').textContent === 'Claude Prime', 'live preview name');
+      q('#av-icons [data-icon="star"]').click();
+      q('#av-colors [data-color="teal"]').click();
+      ok(q('#av-preview-face .avatar').textContent.indexOf('★') !== -1, 'preview icon');
+      ok(q('#av-colors [data-color="teal"]').getAttribute('aria-checked') === 'true'
+        && q('#av-icons [data-icon="star"]').getAttribute('aria-checked') === 'true', 'one checked swatch per group');
+      const icons = q('#av-icons');
+      key(q('#av-icons [aria-checked="true"]'), 'ArrowRight');
+      ok(document.activeElement.dataset.icon && document.activeElement.dataset.icon !== 'star', 'arrows move the icon choice');
+      key(document.activeElement, 'ArrowLeft');
+      ok(q('#av-icons [aria-checked="true"]').dataset.icon === 'star' && icons.contains(document.activeElement), 'and back');
+      q('#av-save').click();
+      await until(() => !q('#avatar-dialog').open, 3000, 'saved');
+      await until(() => agentName(id) === 'Claude Prime' && convRow('Claude Prime')
+        && q('#conv-header .who-name').textContent.indexOf('Claude Prime') !== -1, 4000, 'sidebar, list and header');
+      const heads = qa('#messages .msg:not(.mine):not(.live) .msg-head strong');
+      ok(heads.length > 0 && heads.every((s) => s.textContent === 'Claude Prime'), 'every message already on screen shows the new name');
+      ok(q(`.agent[data-agent-id="${id}"] .avatar`).textContent.indexOf('★') !== -1, 'the new icon on the card');
+    });
+    await step('agents: a picture uploads at once (PNG, JPEG or WebP up to 512 KB), shows everywhere, and resets to the icon', async () => {
+      const card = agentMain('Claude Prime');
+      const id = card.closest('[data-agent-id]').dataset.agentId;
+      key(card, 'F10', { shiftKey: true });                // the keyboard way in
+      await until(() => !q('#agent-menu').hidden, 2000, 'menu from the keyboard');
+      q('#agent-menu [data-act="edit-avatar"]').click();
+      await until(() => q('#avatar-dialog').open, 2000, 'dialog');
+      const uploads = async () => (await hook('log')).log.filter((e) => e.method === 'POST' && /\/avatar$/.test(e.path)).length;
+      const before = await uploads();
+      pickFile(new File([new Uint8Array(600 * 1024)], 'huge.png', { type: 'image/png' }));
+      ok(q('#av-error').textContent === 'That image is 600 KB. The limit is 512 KB.', 'size guard: ' + q('#av-error').textContent);
+      pickFile(new File([new Uint8Array(64)], 'anim.gif', { type: 'image/gif' }));
+      ok(q('#av-error').textContent === 'Use a PNG, JPEG or WebP image.', 'type guard');
+      ok(await uploads() === before, 'nothing was sent');
+      pickFile(await pngFile('face.png'));
+      await until(() => q('#av-image-note').textContent === 'Picture updated.', 4000, 'uploaded');
+      ok(await uploads() === before + 1 && q('#av-error').textContent === '', 'one upload');
+      const img = (sel) => q(sel + ' img.avatar-img');
+      await until(() => img(`.agent[data-agent-id="${id}"] .avatar`) && img('#av-preview-face'), 3000, 'card and preview show the picture');
+      const cardImg = img(`.agent[data-agent-id="${id}"] .avatar`);
+      ok(/^\/api\/v1\/avatars\/[0-9a-f]{16}\.png$/.test(cardImg.getAttribute('src')), 'the server URL (content hash), never data: ' + cardImg.getAttribute('src'));
+      await until(() => cardImg.complete && cardImg.naturalWidth > 0, 4000, 'the uploaded picture decodes');
+      await until(() => qa('#messages .msg:not(.mine):not(.live) > .avatar').every((a) => img_in(a)), 3000, 'messages on screen too');
+      ok(!q('#av-remove').hidden && q('#av-icons').classList.contains('is-muted'), 'a picture covers the icon');
+      // Reset: icon instead of the picture, the old name and colors back.
+      q('#av-remove').click();
+      const name = q('#av-name');
+      name.value = 'Claude';
+      name.dispatchEvent(new Event('input', { bubbles: true }));
+      q('#av-icons [data-icon="initials"]').click();
+      q('#av-colors [data-color="auto"]').click();
+      q('#av-save').click();
+      await until(() => !q('#avatar-dialog').open && agentName(id) === 'Claude' && !img(`.agent[data-agent-id="${id}"] .avatar`), 4000, 'reset');
+      await until(() => qa('#messages .msg:not(.mine):not(.live) .msg-head strong').every((s) => s.textContent === 'Claude'), 3000, 'messages reset');
+      ok(!qa('img').some((i) => (i.getAttribute('src') || '').indexOf('data:') === 0), 'no data: images anywhere');
+      await noCrossing('avatar edit');
+    });
+    await step('agents: a slow Save never closes or clears a later dialog; the keyboard reaches every field without Tab', async () => {
+      const claude = agentMain('Claude');
+      const cid = claude.closest('[data-agent-id]').dataset.agentId;
+      const openFor = async (main) => {
+        main.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 160, clientY: 300 }));
+        await until(() => !q('#agent-menu').hidden, 2000, 'menu');
+        q('#agent-menu [data-act="edit-avatar"]').click();
+        await until(() => q('#avatar-dialog').open, 2000, 'dialog');
+      };
+      const typeName = (v) => { const n = q('#av-name'); n.value = v; n.dispatchEvent(new Event('input', { bubbles: true })); };
+      // Save Claude while its PATCH is slow, close, then start editing Echo before Claude's save lands.
+      await hook(`stall?path=${encodeURIComponent('/api/v1/admin/principals/' + cid)}&ms=1500&count=1`);
+      await openFor(claude);
+      typeName('Claude Slow');
+      q('#av-save').click();
+      q('#avatar-dialog').close();
+      await openFor(agentMain('Echo'));
+      typeName('Echo draft');
+      await until(() => agentName(cid) === 'Claude Slow', 5000, "Claude's late save lands");
+      await wait(150);
+      ok(q('#avatar-dialog').open && q('#av-name').value === 'Echo draft' && q('#av-preview-handle').textContent === '@echo',
+        "the late save left Echo's dialog and draft alone");
+      ok(q('#av-error').textContent === '' && !q('#av-save').disabled, 'no error, Save still available');
+      q('#avatar-dialog [data-close]').click();
+      // Keyboard: Name -> Icon -> Color -> picture -> Cancel -> Save with Down; Left and Right inside groups.
+      await openFor(agentMain('Claude Slow'));
+      typeName('Claude');
+      q('#av-name').focus();
+      key(q('#av-name'), 'ArrowDown');
+      ok(document.activeElement.closest('#av-icons') && document.activeElement.getAttribute('aria-checked') === 'true', 'Down: the icon group');
+      key(document.activeElement, 'ArrowRight');
+      ok(document.activeElement.closest('#av-icons') && document.activeElement.dataset.icon !== 'initials'
+        && document.activeElement.getAttribute('aria-checked') === 'true', 'Right: the next icon, chosen');
+      key(document.activeElement, 'ArrowLeft');
+      key(document.activeElement, 'ArrowDown');
+      ok(document.activeElement.closest('#av-colors'), 'Down: the color group');
+      key(document.activeElement, 'ArrowDown');
+      ok(document.activeElement === q('#av-upload'), 'Down: Upload image');
+      key(document.activeElement, 'ArrowDown');
+      ok(document.activeElement === q('#avatar-dialog [data-close]'), 'Down: Cancel');
+      key(document.activeElement, 'ArrowRight');
+      ok(document.activeElement === q('#av-save'), 'Right: Save');
+      key(document.activeElement, 'ArrowUp');
+      key(document.activeElement, 'ArrowUp');
+      key(document.activeElement, 'ArrowUp');
+      key(document.activeElement, 'ArrowUp');
+      ok(document.activeElement.closest('#av-icons'), 'Up walks back');
+      q('#av-save').click();
+      await until(() => !q('#avatar-dialog').open && agentName(cid) === 'Claude', 4000, 'Claude again');
+      // A color outside the palette is a checked, focusable "Custom" swatch, kept on Save.
+      await fetch('/api/v1/admin/principals/' + cid, { method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ avatar: { color: '#123456' } }) });
+      await until(() => q(`.agent[data-agent-id="${cid}"] .avatar`) && getComputedStyle(q(`.agent[data-agent-id="${cid}"] .avatar`)).backgroundColor === 'rgb(18, 52, 86)', 4000, 'custom color applied');
+      await openFor(agentMain('Claude'));
+      const custom = q('#av-colors [data-color="custom"]');
+      ok(custom && custom.getAttribute('aria-checked') === 'true' && custom.tabIndex === 0
+        && custom.getAttribute('aria-label') === 'Custom color #123456', 'a checked Custom swatch');
+      ok(qa('#av-colors [tabindex="0"]').length === 1 && qa('#av-icons [tabindex="0"]').length === 1, 'one keyboard stop per group');
+      q('#av-name').focus();
+      key(q('#av-name'), 'ArrowDown');
+      key(document.activeElement, 'ArrowDown');
+      ok(document.activeElement === custom, 'the keyboard lands on it');
+      q('#av-colors [data-color="auto"]').click();
+      q('#av-save').click();
+      await until(() => !q('#avatar-dialog').open, 3000, 'reset');
+    });
+  }
+  function img_in(a) { return !!a.querySelector('img.avatar-img'); }
+
+  async function stage5cMobile() {
+    await step('mobile: the agent drawer opens Edit name & avatar with 44 px swatches', async () => {
+      if (q('.chats').dataset.view === 'thread') q('.conv-back').click();
+      q('[data-tab="agents"]').click();
+      const card = await until(() => agentMain('Claude'), 3000, 'Claude card');
+      const id = card.closest('[data-agent-id]').dataset.agentId;
+      if (card.getAttribute('aria-expanded') !== 'true') card.click();
+      const edit = await until(() => q(`.agent[data-agent-id="${id}"] [data-act="edit-avatar"]`), 3000, 'drawer button');
+      ok(tall(edit), 'a 44 px button in the drawer');
+      edit.click();
+      await until(() => q('#avatar-dialog').open, 2000, 'dialog');
+      qa('#av-icons .av-swatch, #av-colors .av-swatch').forEach((b) => ok(tall(b) && b.getBoundingClientRect().width >= 43.5, 'swatch size'));
+      const r = q('#avatar-dialog').getBoundingClientRect();
+      ok(r.left >= 0 && r.right <= innerWidth + 0.5, 'the dialog fits the phone');
+      q('#avatar-dialog [data-close]').click();
+      await until(() => !q('#avatar-dialog').open, 2000, 'closed');
+      q('[data-tab="chats"]').click();
+    });
+  }
+
   async function stage5aMobile() {
     await step('mobile: back to the list and into another chat, then back: the same message at the same offset', async () => {
       q('[data-tab="chats"]').click();
@@ -1708,6 +1880,7 @@
     await wave2Desktop();
     await stage4fDesktop();
     await stage5aDesktop();
+    await stage5cDesktop();
     await step('reconnect banner appears on SSE loss and clears on reconnect', async () => {
       await until(() => q('#live').classList.contains('on'), 4000, 'live');
       await fetch('/__qa/drop-sse');
@@ -1924,7 +2097,7 @@
     R.viewport = [window.innerWidth, window.innerHeight];
     R.theme = document.getElementById('themeToggle').getAttribute('aria-checked') === 'true' ? 'dark' : 'light';
     try { localStorage.clear(); } catch (_e) { /* ignore */ }
-    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); } else await desktop();
+    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); } else await desktop();
     const out = document.createElement('pre');
     out.id = 'lyra-qa';
     out.textContent = JSON.stringify(R);

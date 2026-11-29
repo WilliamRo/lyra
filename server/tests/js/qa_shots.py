@@ -284,7 +284,30 @@ def stage5a_desktop(c, outdir, sfx):
   _ready(c, "document.getElementById('task-dialog').open")
   shots.append(_shot(c, outdir, 'desktop-task-dialog' + sfx))
   c.eval("__qa.closeDialogs(); __qa.tab('chats')")
+  # v. Stage 5C: Edit name & avatar from the agent card's menu (closed without saving).
+  _avatar_dialog(c, False)
+  shots.append(_shot(c, outdir, 'desktop-avatar-dialog' + sfx))
+  c.eval("__qa.closeDialogs()")
   return shots
+
+
+def _avatar_dialog(c, from_drawer):
+  """Open Edit name & avatar for Claude (right-click on desktop, the drawer button on a phone)."""
+  if from_drawer:
+    c.eval("__qa.tab('agents')")
+    c.eval("(() => { const a = __qa.qa('#roster .agent').find((x) => x.querySelector('.agent-name').textContent === 'Claude');"
+           " const m = a.querySelector('.agent-main'); if (m.getAttribute('aria-expanded') !== 'true') m.click(); return true; })()")
+    _ready(c, "!!document.querySelector('.agent [data-act=\"edit-avatar\"]')")
+    c.eval("document.querySelector('.agent [data-act=\"edit-avatar\"]').click()")
+  else:
+    c.eval("(() => { const m = __qa.qa('#roster .agent').find((x) => x.querySelector('.agent-name').textContent === 'Claude')"
+           ".querySelector('.agent-main'); const r = m.getBoundingClientRect();"
+           " m.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 60, clientY: r.top + 20 }));"
+           " return true; })()")
+    _ready(c, "!document.getElementById('agent-menu').hidden")
+    c.eval("document.querySelector('#agent-menu [data-act=\"edit-avatar\"]').click()")
+  _ready(c, "document.getElementById('avatar-dialog').open")
+  c.eval("document.querySelector('#av-icons [data-icon=\"star\"]').click(); document.querySelector('#av-colors [data-color=\"teal\"]').click()")
 
 
 def login_page(c, base, outdir, name):
@@ -311,6 +334,10 @@ def narrow(c, base, outdir, theme):
   _ready(c, "document.querySelector('.chats').dataset.view === 'thread' && !document.getElementById('compose-mode').hidden")
   c.eval("__qa.bottom()")
   shots.append(_shot(c, outdir, 'phone360-thread' + sfx))
+  c.eval("__qa.q('.conv-back') && __qa.q('.conv-back').click()")
+  _avatar_dialog(c, True)
+  shots.append(_shot(c, outdir, 'phone360-avatar-dialog' + sfx))
+  c.eval("__qa.closeDialogs(); __qa.tab('chats')")
   return shots
 
 

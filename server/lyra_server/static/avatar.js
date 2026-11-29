@@ -6,7 +6,8 @@
 // principal.avatar follows the server (schema v4): a preset string (an icon token such as
 // "star", a short emoji, or initials) or an object { icon, color } where color is a hex value
 // or a palette name. The older { bg, fg } form is also accepted. Colours are validated and
-// applied through the CSSOM, never as markup. Schema v5 adds { image: "/static/avatars/<file>" }:
+// applied through the CSSOM, never as markup. Schema v5 adds { image: "/static/avatars/<file>" } (and
+// Stage 5C uploads, "/api/v1/avatars/<hash>.<ext>"):
 // the picture is cropped to the circle and falls back to the icon or initials if it fails to load.
 (function (root) {
   'use strict';
@@ -28,7 +29,10 @@
                 gem: '◆', orbit: '◎', leaf: '❦', wave: '∿', key: '⚷' };
   var SIZES = { xs: 'avatar-xs', sm: 'avatar-sm', md: 'avatar-md', lg: 'avatar-lg' };
   var HEX_RE = /^#[0-9a-fA-F]{6}$/;
-  var IMAGE_RE = /^\/static\/avatars\/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$/;   // same rule as the server
+  // The same rule as the server (registry.AVATAR_IMAGE_RE): shipped pictures under /static/avatars/ and
+  // Stage 5C uploads under /api/v1/avatars/<content hash>.<ext>, whose name changes with the picture,
+  // so a new upload is a new URL and never a stale cached image.
+  var IMAGE_RE = /^\/(?:static|api\/v1)\/avatars\/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$/;
 
   function imagePath(v) {
     return typeof v === 'string' && IMAGE_RE.test(v) && v.indexOf('..') === -1 ? v : null;
@@ -180,7 +184,7 @@
   }
 
   root.LyraAvatar = {
-    version: '3.0.0',
+    version: '3.1.0',
     PALETTE: PALETTE.map(function (p) { return Object.assign({}, p); }),
     ICONS: Object.assign({}, ICONS),
     spec: spec,

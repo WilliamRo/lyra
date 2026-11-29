@@ -289,6 +289,7 @@
   <div id="toasts" class="toasts" aria-live="polite"></div>
 
   <div id="conv-menu" class="ctx-menu conv-menu" role="menu" aria-label="Conversation actions" hidden></div>
+  <div id="agent-menu" class="ctx-menu" role="menu" aria-label="Agent actions" hidden></div>
 
   <div id="host-menu" class="ctx-menu" role="menu" aria-label="Machine actions" hidden>
     <button type="button" role="menuitem" data-act="rename">Rename machine…</button>
@@ -390,6 +391,32 @@
       <div class="sheet-actions">
         <button type="button" class="ghost" data-close>Cancel</button>
         <button type="submit" class="primary" id="tf-submit">Create task</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="avatar-dialog" class="sheet form-sheet avatar-sheet" aria-labelledby="avatar-dialog-title">
+    <form id="avatar-form" class="sheet-form" novalidate>
+      <h2 id="avatar-dialog-title" class="pane-title">Edit name &amp; avatar</h2>
+      <div class="av-preview" aria-live="polite">
+        <span id="av-preview-face" class="av-preview-face"></span>
+        <span class="av-preview-text"><strong id="av-preview-name"></strong><span id="av-preview-handle" class="muted"></span></span>
+      </div>
+      <label>Name <input id="av-name" required maxlength="64" autocomplete="off" spellcheck="false"></label>
+      <fieldset class="av-field"><legend>Icon</legend><div id="av-icons" class="av-swatches" role="radiogroup" aria-label="Icon"></div></fieldset>
+      <fieldset class="av-field"><legend>Color</legend><div id="av-colors" class="av-swatches" role="radiogroup" aria-label="Color"></div></fieldset>
+      <fieldset class="av-field"><legend>Picture</legend>
+        <div class="av-image-row">
+          <button id="av-upload" type="button" class="ghost">Upload image…</button>
+          <button id="av-remove" type="button" class="quiet" hidden>Use icon instead</button>
+          <span id="av-image-note" class="muted note">PNG, JPEG or WebP, up to 512 KB. Applies right away.</span>
+        </div>
+        <input id="av-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+      </fieldset>
+      <p id="av-error" class="error" role="alert"></p>
+      <div class="sheet-actions">
+        <button type="button" class="ghost" data-close>Cancel</button>
+        <button type="submit" class="primary" id="av-save">Save</button>
       </div>
     </form>
   </dialog>
