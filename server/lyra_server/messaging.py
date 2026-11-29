@@ -12,6 +12,7 @@ import unicodedata
 from .attachments import attachment_view
 from .db import dumps, loads
 from .events import ApiError
+from .registry import progress_left_over
 
 
 PRIORITY = {'queue': 0, 'jump': 1}
@@ -626,17 +627,24 @@ class MessagingMixin:
     if not picked:
       return {}
     owners = list({owner for _r, owner in picked.values()})
-    last_act = {r['principal_id']: r['last_activity_at'] for r in batched(
-      'SELECT principal_id, last_activity_at FROM presence WHERE principal_id IN ({marks})', owners)}
+    presence = {r['principal_id']: r for r in batched(
+      'SELECT principal_id, status, activity_state, activity_since, last_activity_at FROM presence '
+      'WHERE principal_id IN ({marks})', owners)}
     now = self.now()
+    stale_sec = self.settings.progress_stale_sec
     out = {}
     for mid, (r, owner) in picked.items():
+      pr = presence.get(owner)
+      # i. Progress left over from a turn the agent has since ended is not shown (same rule as presence).
+      if pr is not None and progress_left_over(r['phase'], r['updated_at'], loads(pr['status'], {}).get('busy'),
+                                               pr['activity_state'], pr['activity_since'], now, stale_sec):
+        continue
       ref = r['updated_at']
-      act = last_act.get(owner)
+      act = pr['last_activity_at'] if pr is not None else None
       if isinstance(act, (int, float)) and act > ref:
         ref = act
       out[mid] = {'phase': r['phase'], 'summary': r['summary'], 'bullets': loads(r['bullets']),
-                  'updated_at': r['updated_at'], 'stale': bool(now - ref > self.settings.progress_stale_sec)}
+                  'updated_at': r['updated_at'], 'stale': bool(now - ref > stale_sec)}
     return out
 
   def conversations_for(self, viewer, include_all=False):
@@ -660,34 +668,35 @@ class MessagingMixin:
         'WHERE cm.conversation_id IN ({marks}) ORDER BY cm.conversation_id, p.kind DESC, p.display_name, p.id',
         conv_ids):
       members.setdefault(m['conversation_id'], []).append(m)
+    # i. Both lookups start from the requested conversations and seek ix_messages_conv
+    #    (conversation_id, id) per conversation, so read history is never scanned.
     lasts = {r['conversation_id']: r for r in self._batched(
-      'SELECT m.conversation_id, m.id, m.body, m.created_at, m.sender_id FROM messages m '
-      'JOIN (SELECT conversation_id, MAX(id) AS last_id FROM messages WHERE conversation_id IN ({marks}) '
-      'GROUP BY conversation_id) t ON t.last_id = m.id', conv_ids)}
+      'SELECT m.conversation_id, m.id, m.body, m.created_at, m.sender_id FROM messages m WHERE m.id IN ('
+      'SELECT (SELECT x.id FROM messages x WHERE x.conversation_id = cv.id ORDER BY x.id DESC LIMIT 1) '
+      'FROM conversations cv WHERE cv.id IN ({marks}))', conv_ids)}
     empty = [r['id'] for r in lasts.values() if not r['body'].strip()]
     image_counts = {r['message_id']: r['n'] for r in self._batched(
       'SELECT message_id, COUNT(*) AS n FROM message_attachments WHERE message_id IN ({marks}) '
       'GROUP BY message_id', empty)} if empty else {}
-    cursors = {r['conversation_id']: r['last_read_message_id'] for r in self._batched(
-      'SELECT conversation_id, last_read_message_id FROM conversation_reads '
-      'WHERE principal_id=? AND conversation_id IN ({marks})', conv_ids, head=(viewer['id'],))}
-    unread = {r['conversation_id']: r['n'] for r in self._batched(
-      'SELECT m.conversation_id, COUNT(*) AS n FROM messages m LEFT JOIN conversation_reads r '
-      'ON r.conversation_id = m.conversation_id AND r.principal_id = ? '
-      'WHERE m.conversation_id IN ({marks}) AND m.id > COALESCE(r.last_read_message_id, 0) '
-      'AND m.sender_id != ? GROUP BY m.conversation_id', conv_ids,
-      head=(viewer['id'],), tail=(viewer['id'],))}
+    reads = {r['conversation_id']: r for r in self._batched(
+      'SELECT cv.id AS conversation_id, COALESCE(r.last_read_message_id, 0) AS cursor, '
+      '(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = cv.id '
+      'AND m.id > COALESCE(r.last_read_message_id, 0) AND m.sender_id != ?) AS unread '
+      'FROM conversations cv LEFT JOIN conversation_reads r '
+      'ON r.conversation_id = cv.id AND r.principal_id = ? WHERE cv.id IN ({marks})',
+      conv_ids, head=(viewer['id'], viewer['id']))}
     out = []
     for cv in rows:
       mem = members.get(cv['id'], [])
       last = lasts.get(cv['id'])
       member_ids = [m['id'] for m in mem]
-      mid = cursors.get(cv['id'], 0)
+      rd = reads.get(cv['id'])
+      mid = rd['cursor'] if rd else 0
       out.append({
         'id': cv['id'], 'kind': cv['kind'], 'title': cv['title'],
         'project_id': cv['project_id'], 'task_id': cv['task_id'],
         'pinned': bool(cv['pinned']), 'pinned_at': cv['pinned_at'],
-        'unread_count': unread.get(cv['id'], 0), 'last_read_message_id': mid,
+        'unread_count': rd['unread'] if rd else 0, 'last_read_message_id': mid,
         'members': [{'id': m['id'], 'display_name': m['display_name'], 'handle': m['handle'],
                      'kind': m['kind'], 'status': m['status'], 'role': m['role'],
                      'avatar': loads(m['avatar'])} for m in mem],

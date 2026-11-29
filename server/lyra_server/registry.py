@@ -23,6 +23,23 @@ MODES = ('queue', 'jump')
 STATUS_KEYS = ('model', 'effort', 'context_pct', 'busy', 'attached', 'version', 'gate', 'activity')
 ACTIVITY_STATES = ('busy', 'idle', 'waiting_input', 'unknown')
 IDLE_SOURCES = ('stop', 'stop_failure', 'idle_prompt')
+def progress_left_over(phase, updated_at, busy, act_state, act_since, now, stale_sec):
+  """True for active progress left over from an earlier turn.
+
+  The agent explicitly reports idle (busy false or activity idle) and the progress
+  is older than that idle transition or older than stale_sec. input_required is
+  never left over: it marks a question the agent is waiting on. Presence and
+  message views share this rule so they never disagree.
+  """
+  if not phase or phase == 'input_required' or updated_at is None:
+    return False
+  if busy is not False and act_state != 'idle':
+    return False
+  if act_state == 'idle' and isinstance(act_since, (int, float)) and updated_at < act_since:
+    return True
+  return now - updated_at > stale_sec
+
+
 AVATAR_IMAGE_RE = re.compile(r'^/static/avatars/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$')
 
 
@@ -533,13 +550,10 @@ class RegistryMixin:
     busy_flag = status.get('busy')
     prog_phase = active_row['phase'] if active_row else None
     prog_updated = active_row['updated_at'] if active_row else None
-    # i. An explicit idle report outranks progress left over from an earlier turn: progress
-    #    older than the idle transition, or older than progress_stale_sec. Progress posted
-    #    after the agent went idle (for example a fresh handoff's thinking) still counts.
-    explicit_idle = busy_flag is False or act_state == 'idle'
-    left_over = bool(prog_phase and explicit_idle and prog_updated is not None and (
-      (act_state == 'idle' and isinstance(act_since, (int, float)) and prog_updated < act_since)
-      or now - prog_updated > self.settings.progress_stale_sec))
+    # i. An explicit idle report outranks progress left over from an earlier turn
+    #    (progress_left_over); progress posted after the agent went idle still counts.
+    left_over = progress_left_over(prog_phase, prog_updated, busy_flag, act_state, act_since,
+                                   now, self.settings.progress_stale_sec)
     is_working = bool(busy_flag is True or act_state == 'busy' or (prog_phase and not left_over))
     # ii. A fresh check-in that reports work outranks a missing Monitor stream: the
     #     stream is re-armed between turns, so a working agent never reads as detached.

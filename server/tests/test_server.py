@@ -521,7 +521,7 @@ class AttachmentTests(ServerCase):
         self.assertEqual(o.call('GET', image['url']), (200, data))
         self.assertEqual(o.last_headers['Content-Type'], image['mime_type'])
         self.assertEqual(o.last_headers['X-Content-Type-Options'], 'nosniff')
-        self.assertIn("img-src 'self' data:", o.last_headers['Content-Security-Policy'])
+        self.assertIn("img-src 'self';", o.last_headers['Content-Security-Policy'])
         self.assertTrue(o.last_headers['Content-Disposition'].startswith('inline; filename="'))
         self.assertEqual(o.last_headers['Cache-Control'], 'private, max-age=86400')
     for data, status, code in [(b'', 422, 'empty_attachment'), (self.png * 2, 413, 'attachment_too_large'),
@@ -1891,10 +1891,22 @@ class StageFiveBackendTests(ServerCase):
     self.assertEqual(eff(), 'detached')
     self.checkin(a, status={'busy': False, 'attached': True, 'activity': idle})
     self.assertEqual(eff(), 'idle')
-    # i. Progress posted after the idle transition (a fresh turn) counts as work again.
+    # i. Message views follow the same rule: the earlier turn's progress is not shown.
+    self.assertIsNone(self.app.message_view(m['id'])['progress'])
+    page = self.api(o, 'GET', f"conversations/{m['conversation_id']}/messages")
+    self.assertIsNone(next(x for x in page['messages'] if x['id'] == m['id'])['progress'])
+    # ii. Progress posted after the idle transition (a fresh turn) counts as work again.
     self.clock.advance(5)
     self.api(a, 'PUT', f"messages/{m['id']}/progress", {'phase': 'thinking'})
     self.assertEqual(eff(), 'working')
+    self.assertEqual(self.app.message_view(m['id'])['progress']['phase'], 'thinking')
+    # iii. A question the agent is waiting on is never left over, even after it goes idle.
+    self.api(a, 'PUT', f"messages/{m['id']}/progress", {'phase': 'input_required', 'summary': 'which file?'})
+    self.clock.advance(self.settings.progress_stale_sec + 5)
+    later = self.clock()
+    self.checkin(a, status={'busy': False, 'attached': True, 'activity': {'state': 'idle', 'since': later}})
+    self.assertEqual(eff(), 'needs_input')
+    self.assertEqual(self.app.message_view(m['id'])['progress']['phase'], 'input_required')
     self.api(a, 'PUT', f"messages/{m['id']}/progress", {'phase': 'done'})
 
   def test_single_message_queue_position_uses_indexed_count(self):
@@ -1941,6 +1953,53 @@ class StageFiveBackendTests(ServerCase):
     self.clock.advance(self.settings.orphan_attachment_ttl_sec)
     removed = self.app.cleanup_storage(action='sweep_orphans')
     self.assertGreaterEqual(removed['cleaned']['orphans_removed'], 1)
+
+
+
+class ConversationListScaleTests(ServerCase):
+  """The sidebar stays cheap on a large, fully read history (Task #8 review)."""
+
+  def test_sidebar_seeks_the_conversation_index_with_100k_read_messages(self):
+    o = self.owner()
+    owner = self.app.db.one("SELECT * FROM principals WHERE kind='owner'")
+    convs = []
+    for i in range(10):
+      a = self.agent(o, f'bulk{i}')
+      st, r = o.call('POST', '/api/v1/messages', {'to': a.pid, 'body': 'seed'})
+      self.assertEqual(st, 200, r)
+      convs.append((r['message']['conversation_id'], a.pid))
+    now = self.clock()
+    with self.app.db.tx() as c:
+      c.executemany(
+        "INSERT INTO messages(conversation_id, sender_id, recipient_id, body, mode, priority, state, created_at) "
+        "VALUES (?, ?, ?, ?, 'queue', 0, 'delivered', ?)",
+        [(cid, apid if i % 2 else owner['id'], owner['id'] if i % 2 else apid, f'history {i}', now)
+         for i in range(100000) for cid, apid in [convs[i % 10]]])
+      for cid, _apid in convs:
+        last = c.execute('SELECT MAX(id) FROM messages WHERE conversation_id=?', (cid,)).fetchone()[0]
+        c.execute('INSERT OR REPLACE INTO conversation_reads(principal_id, conversation_id, last_read_message_id, '
+                  'updated_at) VALUES (?, ?, ?, ?)', (owner['id'], cid, last, now))
+    conn = self.app.db.conn
+    statements, ticks = [], [0]
+    conn.set_trace_callback(statements.append)
+    conn.set_progress_handler(lambda: ticks.__setitem__(0, ticks[0] + 1) or 0, 1000)
+    try:
+      with self.app.db.lock:
+        listed = self.app.conversations_for(owner)
+    finally:
+      conn.set_progress_handler(None, 1000)
+      conn.set_trace_callback(None)
+    self.assertEqual(len(listed), 10)
+    self.assertTrue(all(c['unread_count'] == 0 and c['last']['excerpt'].startswith('history ') for c in listed))
+    # i. Under 50k SQLite VM instructions for the whole list (a history scan costs millions).
+    self.assertLess(ticks[0], 50, f'{ticks[0] * 1000} instructions')
+    # ii. Every query that reads messages seeks ix_messages_conv; none scans the table.
+    reads = [q for q in statements if 'FROM messages' in q]
+    self.assertGreaterEqual(len(reads), 2, statements)
+    for q in reads:
+      plan = ' | '.join(row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + q).fetchall())
+      self.assertIn('ix_messages_conv', plan, plan)
+      self.assertNotRegex(plan, r'(^|\| )SCAN (m|x|messages)( |$)', plan)
 
 
 if __name__ == '__main__':
