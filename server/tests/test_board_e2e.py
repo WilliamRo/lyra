@@ -20,6 +20,17 @@
 #     retries, a hung reconnect (watchdog), task dialog generations, 401 sign-out
 #   - Round 3: a late reconnect snapshot released after a newer message never
 #     overwrites the transcript or the conversation list
+#   - Stage 4A: pool quota bars (primary and 5 h), no Chat buttons (middle-click
+#     to chat), chevron cards, rail contrast in both themes, thumbnail reference
+#     insert and the 10 MB cap, Direct Message / DM Between Agents groups (owner-
+#     only unread, collapsible, paged), the DM context menu with hide and unhide,
+#     and composer height across tab switches, refreshes and reloads
+#   - Wave 2: the bubble typography scale and callouts, question cards (validate,
+#     keep focus through refreshes, submit as a reply, Answered after a reload,
+#     malformed JSON as code), detached presence and the Wake control plane,
+#     project and task group chats (badges, routing hint, @mention autocomplete,
+#     per-recipient delivery, leader selector), and the Senate Servers tab (offline
+#     map, synced list, filters, add/edit/delete, hidden on 403)
 #   - zero page errors, console errors or CSP violations (except failures the
 #     probe injected on purpose), and no element that crosses its container
 #   - visual QA screenshots in light and dark (kept when LYRA_QA_SHOTS=<dir>)
@@ -78,20 +89,20 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['overflow'], [], 'elements crossing their containers')
 
   def test_desktop_board_light(self):
-    self.check(self.run_probe(1440, 900), 'desktop', 49)
+    self.check(self.run_probe(1440, 900), 'desktop', 72)        # 55 board + 17 Wave 2 steps
 
   def test_desktop_board_dark(self):
-    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 49, theme='dark')
+    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 72, theme='dark')
 
   def test_phone_board_light(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2)
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 8)
+    self.check(r, 'mobile', 10)
 
   def test_phone_board_dark(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2, theme='dark')
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 8, theme='dark')
+    self.check(r, 'mobile', 10, theme='dark')
 
   def test_initial_load_reads_board_then_conversations_then_events(self):
     # The SSE cursor comes from /board; /conversations must be read after it and the stream opened
@@ -217,6 +228,31 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_composer_height_survives_reload_and_tab_switches(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5", timeout=20)
+      row = "[...document.querySelectorAll('.conv-row')].find((r) => r.querySelector('.conv-title span').textContent === 'Claude')"
+      chrome.eval(f"{row}.querySelector('.conv-main').click()")
+      chrome.wait_for("document.getElementById('conv-header').textContent.includes('Claude') && !document.getElementById('composer').hidden")
+      chrome.eval("(() => { const b = document.getElementById('compose-body'); b.value = 'one\\ntwo\\nthree\\nfour\\nfive\\nsix';"
+                  " b.dispatchEvent(new Event('input', { bubbles: true })); return true; })()")
+      height = lambda: chrome.eval("document.getElementById('compose-body').getBoundingClientRect().height")
+      grown = height()
+      self.assertGreater(grown, 100)
+      chrome.navigate(self.proxy.base + '/')                  # reload: the draft comes back at its height
+      chrome.wait_for("document.getElementById('conv-header').textContent.includes('Claude')"
+                      " && document.getElementById('compose-body').value.split('\\n').length === 6", timeout=20)
+      chrome.wait_for(f"Math.abs(document.getElementById('compose-body').getBoundingClientRect().height - {grown}) < 1", timeout=5)
+      for tab in ('projects', 'senate', 'chats'):
+        chrome.eval(f"document.querySelector('[data-tab=\"{tab}\"]').click()")
+        time.sleep(0.15)
+      self.assertAlmostEqual(height(), grown, delta=1)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_sidebar_clamp_and_projects_split(self):
     chrome = Chrome().open_page(1100, 900)
     try:
@@ -247,6 +283,66 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_question_card_submitted_then_answered_after_reload(self):
+    # Submit an open card in a DM, then reload the page: the reply (reply_to.id === question id)
+    # marks the card Answered, read only, with the answers read back from the summary.
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5", timeout=20)
+      row = "[...document.querySelectorAll('.conv-row')].find((r) => r.querySelector('.conv-title span').textContent === 'Codex')"
+      chrome.eval(f"{row}.querySelector('.conv-main').click()")
+      chrome.wait_for("!!document.querySelector('#messages .md-q.is-active')", timeout=10)
+      chrome.eval("(() => { const c = document.querySelector('#messages .md-q.is-active');"
+                  " [...c.querySelectorAll('.md-q-opt')].find((b) => b.textContent === 'main').click();"
+                  " c.querySelector('.md-q-submit').click(); return true; })()")
+      chrome.wait_for("!!document.querySelector('#messages .md-q.is-submitted')", timeout=10)
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.getElementById('conv-header').textContent.includes('Codex')"
+                      " && document.querySelectorAll('#messages .md-q').length >= 2", timeout=20)
+      states = chrome.eval("[...document.querySelectorAll('#messages .md-q')].map((c) => c.className)")
+      self.assertEqual(states, ['md-q is-answered', 'md-q is-answered'])
+      answer = chrome.eval("[...document.querySelectorAll('#messages .md-q')].pop().querySelector('.md-q-answer').textContent")
+      self.assertEqual(answer, 'main')
+      self.assertFalse(chrome.eval("!!document.querySelector('#messages .md-q .md-q-submit')"))
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_servers_tab_hidden_when_forbidden_at_load(self):
+    # The first GET /api/v1/servers after a reload answers 403: Senate never shows the Servers tab,
+    # even when the stored view asked for it, and Governance stays usable. The next allowed read
+    # (after a server event) brings the tab and the stored choice back.
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('#roster .agent').length >= 6", timeout=20)
+      chrome.eval("(() => { const s = JSON.parse(localStorage.getItem('lyra.ui.v2.state') || '{}'); s.activeTab = 'senate';"
+                  " s.senateTab = 'servers'; localStorage.setItem('lyra.ui.v2.state', JSON.stringify(s)); return true; })()")
+      self.arm('fail', '/api/v1/servers', status=403, count=1)
+      start = len(self.proxy.qa.log)
+      chrome.navigate(self.proxy.base + '/')
+      deadline = time.monotonic() + 20
+      while not any(e['path'] == '/api/v1/servers' and e['status'] == 403 for e in self.proxy.qa.log[start:]):
+        self.assertLess(time.monotonic(), deadline, 'the board never read /api/v1/servers')
+        time.sleep(0.05)
+      chrome.wait_for("!!document.querySelector('#senate-status.has-consul')", timeout=20)
+      time.sleep(0.3)                     # the 403 has been answered: the tab must stay hidden
+      self.assertTrue(chrome.eval("document.getElementById('senate-tab-servers').hidden"))
+      self.assertFalse(chrome.eval("document.getElementById('senate-governance').hidden"))
+      self.assertTrue(chrome.eval("document.getElementById('senate-servers').hidden"))
+      self.assertEqual(chrome.eval("document.getElementById('senate-tab-governance').getAttribute('aria-selected')"), 'true')
+      statuses = [e['status'] for e in self.proxy.qa.log if e['path'] == '/api/v1/servers']
+      self.assertEqual(statuses[-1], 403)
+      sid = self.board.owner.call('GET', '/api/v1/servers')['servers'][0]['id']
+      self.board.owner.call('PATCH', f'/api/v1/servers/{sid}', {'notes': 'touched'})
+      chrome.wait_for("!document.getElementById('senate-tab-servers').hidden && !document.getElementById('senate-servers').hidden"
+                      " && document.querySelectorAll('.wmap-pin').length === 5", timeout=10)
+      expected = set(self.proxy.qa.expected)
+      self.assertEqual([p for p in chrome.console_problems() if not any(e in p for e in expected)], [])
+    finally:
+      chrome.close()
+
   def test_visual_qa_screenshots(self):
     keep = os.environ.get('LYRA_QA_SHOTS')
     out = keep or tempfile.mkdtemp(prefix='lyra-shots-', dir=os.environ.get('LYRA_TEST_TMP'))
@@ -257,12 +353,16 @@ class WiredBoardTests(unittest.TestCase):
     names = {Path(p).name for p in paths}
     for theme in ('light', 'dark'):
       for view in ('desktop-chats-live', 'desktop-needs-input', 'desktop-pools-queue', 'desktop-details', 'desktop-host-menu',
+                   'desktop-conv-groups', 'desktop-conv-menu', 'desktop-pools-quota',
                    'desktop-composer-attach', 'desktop-projects', 'desktop-senate', 'desktop-senate-pools', 'desktop-storage',
                    'desktop-sidebar-collapsed', 'mobile-chats-list', 'mobile-thread-live', 'mobile-agents', 'mobile-machines',
-                   'mobile-pools', 'mobile-project-detail', 'mobile-senate', 'mobile-senate-pools', 'mobile-storage'):
+                   'mobile-pools', 'mobile-project-detail', 'mobile-senate', 'mobile-senate-pools', 'mobile-storage',
+                   # Wave 2
+                   'desktop-typography', 'desktop-question-card', 'desktop-group-chat', 'desktop-agent-control',
+                   'desktop-servers', 'mobile-question-card', 'mobile-servers'):
         self.assertIn(f'{view}-{theme}.png', names)
     self.assertIn('favicon-sizes.png', names)
-    self.assertEqual(len(paths), 45)
+    self.assertEqual(len(paths), 65)
     for p in paths:
       data = Path(p).read_bytes()
       self.assertTrue(data.startswith(b'\x89PNG') and len(data) > 10_000, p)

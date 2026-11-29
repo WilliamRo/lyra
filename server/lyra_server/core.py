@@ -31,6 +31,8 @@ class Lyra(AccountsMixin, RegistryMixin, MessagingMixin, AttachmentMixin, Projec
     self.events = EventLog(self.db, clock)
     self.throttle = LoginThrottle(settings.login_max_failures, settings.login_window_sec, clock)
     self._init_messaging()
+    self._init_registry()
+    self._sync_servers_file()
     self._started_at = self.now()
     self._stop = threading.Event()
     self._sweeper = None
@@ -87,6 +89,7 @@ class Lyra(AccountsMixin, RegistryMixin, MessagingMixin, AttachmentMixin, Projec
       'pool': ({'id': pool['id'], 'provider': pool['provider'], 'label': pool['label'],
                 'is_reporter': pool['reporter_principal_id'] == p['id']} if pool else None),
       'presence': pres,
+      'control': self._agent_control_view(p['id']),
       'waiting': counts.get('waiting', 0), 'unconfirmed': counts.get('unconfirmed', 0),
     }
 

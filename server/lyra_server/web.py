@@ -276,7 +276,16 @@ def h_send(ctx):
   b = ctx.body()
   return ctx.app.send(ctx.principal, b.get('to'), b.get('body'), mode=b.get('mode'),
                       client_msg_id=b.get('client_msg_id'), attachment_ids=b.get('attachment_ids'),
-                      client_sent_at=b.get('client_sent_at'))
+                      client_sent_at=b.get('client_sent_at'),
+                      conversation_id=_int(b.get('conversation_id')))
+
+
+@route('POST', r'/api/v1/conversations/(\d+)/messages', EITHER)
+def h_conv_send(ctx, cid):
+  b = ctx.body()
+  return ctx.app.send(ctx.principal, None, b.get('body'), mode=b.get('mode'),
+                      client_msg_id=b.get('client_msg_id'), attachment_ids=b.get('attachment_ids'),
+                      client_sent_at=b.get('client_sent_at'), conversation_id=int(cid))
 
 
 @route('POST', r'/api/v1/messages/(\d+)/reply', EITHER)
@@ -331,7 +340,44 @@ def h_agent_me(ctx):
   p = ctx.principal
   return {'principal': {'id': p['id'], 'handle': p['handle'], 'display_name': p['display_name'],
                         'address': p['address'], 'role': p['role']},
-          'presence': ctx.app.presence_view(p['id'])}
+          'presence': ctx.app.presence_view(p['id']),
+          'control': ctx.app._agent_control_view(p['id'])}
+
+
+@route('PUT', r'/api/v1/me/control', AGENT)
+def h_agent_control(ctx):
+  return ctx.app.set_agent_control(ctx.principal, ctx.body())
+
+
+@route('GET', r'/api/v1/consul/agents/controls', EITHER)
+def h_consul_controls(ctx):
+  return ctx.app.consul_agent_controls(ctx.principal, ctx.is_admin)
+
+
+@route('POST', r'/api/v1/consul/agents/([^/]+)/wake', EITHER)
+def h_consul_wake(ctx, target):
+  return ctx.app.consul_wake_agent(ctx.principal, ctx.is_admin, unquote(target),
+                                   reason=ctx.body().get('reason'))
+
+
+@route('GET', r'/api/v1/servers', EITHER)
+def h_servers_list(ctx):
+  return ctx.app.list_servers(ctx.principal, ctx.is_admin)
+
+
+@route('POST', r'/api/v1/servers', EITHER)
+def h_servers_create(ctx):
+  return ctx.app.save_server(ctx.principal, ctx.is_admin, ctx.body())
+
+
+@route('PATCH', r'/api/v1/servers/(\d+)', EITHER)
+def h_servers_patch(ctx, sid):
+  return ctx.app.save_server(ctx.principal, ctx.is_admin, ctx.body(), sid=int(sid))
+
+
+@route('DELETE', r'/api/v1/servers/(\d+)', EITHER)
+def h_servers_delete(ctx, sid):
+  return ctx.app.delete_server(ctx.principal, ctx.is_admin, int(sid))
 
 
 @route('GET', r'/api/v1/consul/invites', AGENT)

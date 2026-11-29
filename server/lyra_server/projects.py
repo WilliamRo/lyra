@@ -45,25 +45,75 @@ def _principals(c, relation, key, rid):
 
 
 class ProjectsMixin:
+  def _ensure_group_conversation(self, c, kind, key, project_id, task_id, member_ids, now):
+    row = c.execute('SELECT * FROM conversations WHERE dm_pair_key=?', (key,)).fetchone()
+    if not row:
+      cid = c.execute(
+        'INSERT INTO conversations(kind, dm_pair_key, project_id, task_id, created_at) VALUES (?,?,?,?,?)',
+        (kind, key, project_id, task_id, now),
+      ).lastrowid
+    else:
+      cid = row['id']
+    owner = c.execute("SELECT id FROM principals WHERE kind='owner' AND status='admitted' LIMIT 1").fetchone()
+    wanted = set(member_ids)
+    if owner:
+      wanted.add(owner['id'])
+    existing = {r[0] for r in c.execute('SELECT principal_id FROM conversation_members WHERE conversation_id=?', (cid,))}
+    removed = existing - wanted
+    c.executemany('INSERT OR IGNORE INTO conversation_members(conversation_id, principal_id) VALUES (?, ?)',
+                  ((cid, pid) for pid in wanted - existing))
+    if removed:
+      c.executemany('DELETE FROM conversation_members WHERE conversation_id=? AND principal_id=?',
+                    ((cid, pid) for pid in removed))
+      marks = c.execute(
+        f'SELECT md.id, md.message_id FROM message_deliveries md JOIN messages m ON m.id=md.message_id '
+        f"WHERE m.conversation_id=? AND md.state='waiting' AND md.recipient_id IN ({','.join('?' * len(removed))})",
+        (cid, *removed),
+      ).fetchall()
+      for d in marks:
+        c.execute("UPDATE message_deliveries SET state='cancelled', state_reason='removed from chat', "
+                  'cancelled_at=?, lease_id=NULL, lease_until=NULL WHERE id=?', (now, d['id']))
+        self._sync_group_message_state(c, d['message_id'], now)
+    return cid
+
   def projects_view(self, project_id=None):
     with self.db.lock:
       c = self.db.conn
       query = 'SELECT * FROM projects'
       rows = c.execute(query + (' WHERE id=?' if project_id is not None else '') + ' ORDER BY id',
                        (project_id,) if project_id is not None else ())
+      proj_convs = {r['project_id']: r['id'] for r in c.execute(
+        "SELECT id, project_id FROM conversations WHERE kind='project' AND project_id IS NOT NULL")}
+      task_convs = {r['task_id']: r['id'] for r in c.execute(
+        "SELECT id, task_id FROM conversations WHERE kind='task' AND task_id IS NOT NULL")}
       result = []
       for project in rows:
         pid = project['id']
         members = _principals(c, 'project_members', 'project_id', pid)
         pm = next((p for p in members if p['id'] == project['pm_principal_id']), None)
-        tasks = [{**dict(t), 'assignees': _principals(c, 'task_assignees', 'task_id', t['id'])}
-                 for t in c.execute('SELECT * FROM tasks WHERE project_id=? ORDER BY id', (pid,))]
+        tasks = []
+        for t in c.execute('SELECT * FROM tasks WHERE project_id=? ORDER BY id', (pid,)):
+          assignees = _principals(c, 'task_assignees', 'task_id', t['id'])
+          leader = next((p for p in assignees if p['id'] == t['leader_principal_id']), None)
+          if not leader and t['leader_principal_id']:
+            lr = c.execute('SELECT id, handle, display_name, kind, role, avatar FROM principals WHERE id=?',
+                           (t['leader_principal_id'],)).fetchone()
+            leader = _person(lr) if lr else None
+          tasks.append({
+            **dict(t),
+            'assignees': assignees,
+            'leader': ({k: leader[k] for k in ('id', 'handle', 'display_name', 'avatar')} if leader else None),
+            'conversation_id': task_convs.get(t['id']),
+          })
         counts = {'total': len(tasks), **{s: 0 for s in TASK_STATES}}
         for t in tasks:
           if t['status'] in counts:
             counts[t['status']] += 1
-        result.append({**dict(project), 'members': members, 'tasks': tasks, 'task_counts': counts,
-                       'pm': {k: pm[k] for k in ('id', 'handle', 'display_name', 'avatar')} if pm else None})
+        result.append({
+          **dict(project), 'members': members, 'tasks': tasks, 'task_counts': counts,
+          'conversation_id': proj_convs.get(pid),
+          'pm': {k: pm[k] for k in ('id', 'handle', 'display_name', 'avatar')} if pm else None,
+        })
       return result
 
   def _project_access(self, c, actor, admin, project, action, task_id=None):
@@ -71,10 +121,6 @@ class ProjectsMixin:
                           (actor['id'],)).fetchone():
       return
     if project and project['pm_principal_id'] == actor['id']:
-      return
-    if action == 'create_task' and c.execute(
-        'SELECT 1 FROM project_members WHERE project_id=? AND principal_id=?',
-        (project['id'], actor['id'])).fetchone():
       return
     if action == 'edit_task' and c.execute(
         'SELECT 1 FROM task_assignees WHERE task_id=? AND principal_id=?', (task_id, actor['id'])).fetchone():
@@ -137,7 +183,18 @@ class ProjectsMixin:
         pid = c.execute('INSERT INTO projects(slug,name,description,status,pm_principal_id,created_at,updated_at) '
                         'VALUES (?,?,?,?,?,?,?)', (slug, name, description, status, pm, now, now)).lastrowid
       self._set_members(c, pid, pm, data.get('member_ids'), now)
+      proj_members = {r[0] for r in c.execute('SELECT principal_id FROM project_members WHERE project_id=?', (pid,))}
+      cid = self._ensure_group_conversation(c, 'project', f'project:{pid}', pid, None, proj_members, now)
+      for t in c.execute('SELECT id, leader_principal_id FROM tasks WHERE project_id=?', (pid,)).fetchall():
+        tid = t['id']
+        assignees = {r[0] for r in c.execute('SELECT principal_id FROM task_assignees WHERE task_id=?', (tid,))}
+        if assignees and t['leader_principal_id'] not in assignees:
+          c.execute('UPDATE tasks SET leader_principal_id=? WHERE id=?', (min(assignees), tid))
+        task_members = set(assignees) | ({pm} if pm is not None else set())
+        t_cid = self._ensure_group_conversation(c, 'task', f'task:{tid}', pid, tid, task_members, now)
+        self.events.append(c, 'conversation', id=t_cid, conversation_id=t_cid, project_id=pid, task_id=tid)
       self.events.append(c, 'project', id=pid, project_id=pid)
+      self.events.append(c, 'conversation', id=cid, conversation_id=cid, project_id=pid)
       project = self.projects_view(pid)[0]
     self.events.notify()
     return {'project': project}
@@ -180,6 +237,17 @@ class ProjectsMixin:
       members = {r[0] for r in c.execute('SELECT principal_id FROM project_members WHERE project_id=?', (pid,))}
       if not assignees or not assignees <= members:
         raise ApiError(422, 'bad_assignees', 'assign at least one current project member')
+      if 'leader_principal_id' in data:
+        leader_id = data['leader_principal_id']
+        if leader_id is not None:
+          _ids([leader_id], 'leader_principal_id')
+          if leader_id not in assignees:
+            raise ApiError(422, 'bad_leader', 'task leader must be one of the task assignees')
+        else:
+          leader_id = min(assignees)
+      else:
+        prev_leader = old['leader_principal_id'] if old else None
+        leader_id = prev_leader if prev_leader in assignees else min(assignees)
       if old:
         status_changed = old['status'] != status
         status_changed_at = now if status_changed else old['status_changed_at']
@@ -188,25 +256,31 @@ class ProjectsMixin:
           completed_at = old['completed_at'] or now
         else:
           completed_at = None
-        c.execute('UPDATE tasks SET title=?, description=?, status=?, priority=?, blocked_reason=?, '
-                  'status_changed_at=?, started_at=?, completed_at=?, version=version+1, updated_at=? WHERE id=?',
-                  (title, description, status, priority, blocked_reason,
+        c.execute('UPDATE tasks SET title=?, description=?, status=?, priority=?, leader_principal_id=?, '
+                  'blocked_reason=?, status_changed_at=?, started_at=?, completed_at=?, version=version+1, '
+                  'updated_at=? WHERE id=?',
+                  (title, description, status, priority, leader_id, blocked_reason,
                    status_changed_at, started_at, completed_at, now, tid))
       else:
         status_changed_at = now
         started_at = now if status == 'in_progress' else None
         completed_at = now if status in ('done', 'cancelled') else None
         tid = c.execute('INSERT INTO tasks(project_id,title,description,status,priority,created_by_principal_id,'
-                        'version,status_changed_at,started_at,completed_at,blocked_reason,created_at,updated_at) '
-                        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                        (pid, title, description, status, priority, actor['id'],
+                        'leader_principal_id,version,status_changed_at,started_at,completed_at,blocked_reason,'
+                        'created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                        (pid, title, description, status, priority, actor['id'], leader_id,
                          1, status_changed_at, started_at, completed_at, blocked_reason, now, now)).lastrowid
       c.executemany('DELETE FROM task_assignees WHERE task_id=? AND principal_id=?',
                     ((tid, p) for p in current - assignees))
       c.executemany('INSERT INTO task_assignees VALUES (?, ?, ?)', ((tid, p, now) for p in assignees - current))
       c.execute('UPDATE projects SET updated_at=? WHERE id=?', (now, pid))
+      task_members = set(assignees)
+      if project['pm_principal_id']:
+        task_members.add(project['pm_principal_id'])
+      cid = self._ensure_group_conversation(c, 'task', f'task:{tid}', pid, tid, task_members, now)
       self.events.append(c, 'project', id=pid, project_id=pid, task_id=tid)
-      task = {**dict(c.execute('SELECT * FROM tasks WHERE id=?', (tid,)).fetchone()),
-              'assignees': _principals(c, 'task_assignees', 'task_id', tid)}
+      self.events.append(c, 'conversation', id=cid, conversation_id=cid, project_id=pid, task_id=tid)
+      pv = self.projects_view(pid)[0]
+      task = next(t for t in pv['tasks'] if t['id'] == tid)
     self.events.notify()
     return {'task': task}

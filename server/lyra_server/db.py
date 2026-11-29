@@ -11,7 +11,7 @@ import sqlite3
 import threading
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 def _schema_sql():
@@ -116,6 +116,45 @@ class Database:
         self.conn.executescript(
           'BEGIN;' + ''.join(stmts) + _schema_sql() +
           "UPDATE meta SET value='5' WHERE key='schema_version'; COMMIT;"
+        )
+        v = 5
+      if v == 5:
+        v6_cols = (
+          ('tasks', 'leader_principal_id', 'INTEGER REFERENCES principals(id)'),
+          ('conversations', 'project_id', 'INTEGER REFERENCES projects(id)'),
+          ('conversations', 'task_id', 'INTEGER REFERENCES tasks(id)'),
+          ('messages', 'mentions', 'TEXT'),
+          ('delivery_attempts', 'recipient_id', 'INTEGER'),
+          ('delivery_attempts', 'delivery_id', 'INTEGER'),
+        )
+        stmts = []
+        cols_by_table = {}
+        for tbl, col, ddl in v6_cols:
+          if tbl not in cols_by_table:
+            cols_by_table[tbl] = {r[1] for r in self.conn.execute(f'PRAGMA table_info({tbl})')}
+          if col not in cols_by_table[tbl]:
+            stmts.append(f'ALTER TABLE {tbl} ADD COLUMN {col} {ddl};')
+        self.conn.executescript(
+          'BEGIN;' + ''.join(stmts) + _schema_sql() +
+          "UPDATE tasks SET leader_principal_id = COALESCE(leader_principal_id, "
+          "(SELECT principal_id FROM task_assignees WHERE task_id=tasks.id ORDER BY assigned_at, principal_id LIMIT 1));"
+          "INSERT OR IGNORE INTO conversations(kind, dm_pair_key, project_id, created_at) "
+          "SELECT 'project', 'project:' || id, id, created_at FROM projects;"
+          "INSERT OR IGNORE INTO conversations(kind, dm_pair_key, project_id, task_id, created_at) "
+          "SELECT 'task', 'task:' || id, project_id, id, created_at FROM tasks;"
+          "INSERT OR IGNORE INTO conversation_members(conversation_id, principal_id) "
+          "SELECT cv.id, pm.principal_id FROM conversations cv "
+          "JOIN project_members pm ON pm.project_id = cv.project_id WHERE cv.kind='project';"
+          "INSERT OR IGNORE INTO conversation_members(conversation_id, principal_id) "
+          "SELECT cv.id, p.id FROM conversations cv CROSS JOIN principals p "
+          "WHERE cv.kind IN ('project', 'task') AND p.kind='owner' AND p.status='admitted';"
+          "INSERT OR IGNORE INTO conversation_members(conversation_id, principal_id) "
+          "SELECT cv.id, ta.principal_id FROM conversations cv "
+          "JOIN task_assignees ta ON ta.task_id = cv.task_id WHERE cv.kind='task';"
+          "INSERT OR IGNORE INTO conversation_members(conversation_id, principal_id) "
+          "SELECT cv.id, p.pm_principal_id FROM conversations cv "
+          "JOIN projects p ON p.id = cv.project_id WHERE cv.kind='task' AND p.pm_principal_id IS NOT NULL;"
+          "UPDATE meta SET value='6' WHERE key='schema_version'; COMMIT;"
         )
       elif v > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {v} is newer than this server ({SCHEMA_VERSION})')

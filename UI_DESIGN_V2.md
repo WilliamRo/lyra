@@ -1,6 +1,8 @@
 # Lyra v2 UI Design: Visual System and Responsive Desktop + Mobile
 
-Status: design for review, 2026-11-28, branch `feat/lyra-v2-ui`. Baseline: `UI_SPEC_AND_QA.md` (owner research spec, referenced below as "spec"). This document adds the visual system, layouts, component designs and the interaction details the spec leaves open, and it records which parts are already implemented as standalone modules on this branch (section 9).
+Status: design for review, 2026-11-28, branch `feat/lyra-v2-ui`; Wave 2 (schema v6) added 2026-11-29 on `feat/stage4-wave2-ui` (section 13). Baseline: `UI_SPEC_AND_QA.md` (owner research spec, referenced below as "spec"). This document adds the visual system, layouts, component designs and the interaction details the spec leaves open, and it records which parts are already implemented as standalone modules on this branch (section 9).
+
+**Design Constitution (section 2.1): every visible surface stays clean and low-noise. It outranks every other section of this document.**
 
 Constraints kept on this branch:
 
@@ -12,18 +14,35 @@ Constraints kept on this branch:
 
 - **Spec:** the v2 contract for layout, state, chat features, agent grouping, Admin & Senate, Projects and QA-01 to QA-28.
 - **Design guidance:** the workspace `frontend-design` skill (two-pass plan and self-critique, avoid templated defaults) and Vercel's `web-design-guidelines` checklist (accessibility, focus, forms, motion, typography, content handling).
-- **Survey of agent-orchestration UIs** (2026-11-28; sources in section 13): Vibe Kanban, Paperclip, Mission Control (builderz-labs), Linear (agent sessions and the March 2026 UI refresh) and the OpenAI Codex app (now documented as part of the ChatGPT desktop app).
+- **Survey of agent-orchestration UIs** (2026-11-28; sources in section 14): Vibe Kanban, Paperclip, Mission Control (builderz-labs), Linear (agent sessions and the March 2026 UI refresh) and the OpenAI Codex app (now documented as part of the ChatGPT desktop app).
 - **Rendering checks:** headless Chrome screenshots of the implemented modules at 1280 px, in dark mode, and at a true 390 x 844 viewport.
 
 ## 2. Design Direction
 
-### 2.1 Subject, audience, job
+### 2.1 Design Constitution
+
+The first rule of this board, ahead of every later section:
+
+> **Keep every visible surface strictly clean and low-noise.** Remove repetitive action chrome, such as a button on every row or a word on every toggle. Tuck secondary and power interactions into predictable shortcuts and gestures that work the same way everywhere.
+
+- **One gesture vocabulary:**
+  - Left click opens or expands.
+  - Middle-click acts on the item: it opens a chat from an agent row, and inserts a reference from a composer thumbnail.
+  - Right-click (or the Menu key, or Shift+F10) opens the item's context menu: machine aliases on machine cards, agent DMs and Hide on Direct Message cards.
+  - Keyboard shortcuts cover navigation: Ctrl or Cmd+K, N, X, H, Alt+arrows, `/` and `?`.
+- **Toggles are chevrons, not words:** agent rows, machine cards, pool cards and conversation groups share one chevron that turns a quarter when expanded. The state lives in `aria-expanded` and in visually hidden labels.
+- **Nothing is lost for keyboard and touch:** every gesture has a fallback one level down, such as the agent drawer's Message button or opening a menu from the keyboard. Tooltips name the gesture, for example "Click for details · Middle-click to chat".
+- **Quiet by default:** agent-to-agent traffic never raises a badge, bold text, a title count or a notification. Groups the owner does not act on start collapsed ("DM Between Agents").
+- **State is shown, not spelled out:** quota appears as bars, context as a ring, delivery as check marks.
+- **New features use this vocabulary first:** a new always-visible button needs a reason the gestures cannot cover.
+
+### 2.2 Subject, audience, job
 
 - **Subject:** a small human-steered team of AI agents from several providers, run by one owner, with Roman civic roles (Owner, Consul, Senate). The owner's clients are university teachers and researchers, so the content often contains math, tables and code.
 - **Audience:** one technical owner, at a desk for long sessions and on a phone between meetings.
 - **Primary job:** see at a glance who is online, busy or stuck; talk to an agent and watch the request travel to a reply; govern who is admitted and who leads.
 
-### 2.2 Principles
+### 2.3 Principles
 
 - **Status is the only loud color.** One restrained accent (Vega blue) for selection and primary actions; green, amber and red appear only when they mean ok, attention or failure. Consul gold is the single identity color and is reserved for the Consul.
 - **Summary first, details on request.** Every agent, host, pool and long task shows one dense summary line; the rest sits behind a disclosure (spec 6.3).
@@ -31,7 +50,7 @@ Constraints kept on this branch:
 - **Research-grade content.** Tables, math and code render as first-class content, not as escaped text.
 - **One memorable thing.** The academic serif for titles (section 3.2) is the signature; everything else stays quiet.
 
-### 2.3 Plan review against generic defaults
+### 2.4 Plan review against generic defaults
 
 Following the frontend-design two-pass process, the first plan was reviewed for templated choices and revised:
 
@@ -106,9 +125,9 @@ All shells are viewport-locked (`100dvh`) with independent scroll areas (spec 2.
 | [By machine|By provider]| Pinned            |-----------------------------------------|
 | +-------+------------+ |  (D) Dario    2 ●  |  agent bubble                           |
 | | host  | (D) Dario  | |  (E) Echo          |           owner bubble                  |
-| | mac   | (C) Claude | | With you           |           ▬▬▬▬▭ Working: Auditing routes |
+| | mac   | (C) Claude | | Direct Message     |           ▬▬▬▬▭ Working: Auditing routes |
 | | RAM ▮ |            | |  ...               |                 • step / • step          |
-| | Disk▮ |            | | Team (read only)   |  agent bubble                           |
+| | Disk▮ |            | | DM Between Agents  |  agent bubble                           |
 | +-------+------------+ |  (D)(C) Dario, ... |                          [New messages] |
 |  (scrolls on its own)  |  (scrolls)         |-----------------------------------------|
 |                        |                    | [Attach] [Queue v]        draft  [Send] |
@@ -129,9 +148,9 @@ Agents sidebar stays (340 to 360 px). The chat stage becomes a two-view stack: c
 +------------------------------+     +------------------------------+
 | Pinned                       |     |  bubbles...                  |
 | (D) Dario   "Audit done"   2 |     |                              |
-| With you                     |     |                              |
+| Direct Message               |     |                              |
 | (E) Echo    "echo: hi"       |     |              [New messages]  |
-| Team (read only)             |     +------------------------------+
+| DM Between Agents            |     +------------------------------+
 | (D)(C) Dario, Claude         |     | [Attach][Queue]       [Send] |
 +------------------------------+     +-- safe-area inset -----------+
        list view                              thread view
@@ -150,14 +169,14 @@ Pane title "Agents" (serif) with a tabular `3/4 online` count, then a two-option
 ### 5.2 Agent summary row (collapsed by default)
 
 ```
-(D)● Dario @dario  [Consul]              > [Chat]
+(D)● Dario @dario  [Consul]              >
      [working] Opus 5.5 (high), 2 waiting
 ```
 
 - Avatar 32 px with the presence dot; gold ring when Consul.
 - Line 1: name, handle, Consul pill. The name keeps priority; the handle shrinks first and is hidden on Consul rows narrower than 300 px (it stays in the drawer).
 - Line 2, one line with ellipsis: one activity pill, then model and effort, then waiting, unconfirmed or unread counts when non-zero. Offline or revoked agents show "offline" or "revoked", never "idle" (spec 6.3). The activity pill moved here from line 1 during Stage 2 QA: beside a 104 px rail the agent column is about 225 px wide, and two pills on line 1 truncated names to one letter.
-- Right: a "Chat" button (stops propagation) and a chevron. The whole row is a `<button aria-expanded>`; "Chat" is a sibling button, never nested.
+- Right: a chevron only. The whole row is a `<button aria-expanded>`. Chat is a gesture (Design Constitution, section 2.1): middle-click the row, or use Message in the drawer (Stage 4A removed the per-row Chat button).
 - Expanded drawer: last check-in, context meter, runtime and connector, delivery modes, image capability, waiting and unconfirmed counts, stream attached, address, pool selector, and "Message", "Revoke" (with confirmation) or "Re-admit".
 
 Survey input: Vibe Kanban and Codex group work by attention. Within each host or pool, rows sort by attention: unconfirmed or failed deliveries first, then busy, then idle, then offline, alphabetically within ties.
@@ -166,9 +185,9 @@ Survey input: Vibe Kanban and Codex group work by attention. Within each host or
 
 ```
 +----------+-------------------------------------+
-| [host]   | (D)● Dario     [Consul] [busy] [Chat]|
-| mac-mini | (C)● Claude             [idle] [Chat]|
-| 2 online | (E)○ Echo            [offline] [Chat]|
+| [host]   | (D)● Dario     [Consul] [busy]       |
+| mac-mini | (C)● Claude             [idle]       |
+| 2 online | (E)○ Echo            [offline]       |
 | RAM ▮▮▮▯ |                                     |
 | Disk ▮▯▯ |                                     |
 |   v      |                                     |
@@ -197,7 +216,7 @@ Survey input: Vibe Kanban and Codex group work by attention. Within each host or
 
 ### 6.1 Conversation list
 
-- Sections "Pinned", "With you" and "Team (read only)", sorted by pinned, then `last_message_at`, then id (spec 4.4).
+- Sections "Pinned", "Direct Message", "Project & task chats" (Wave 2, section 13.4) and "DM Between Agents" (named "With you" and "Team (read only)" before Stage 4A, section 12.9), sorted by pinned, then `last_message_at`, then id (spec 4.4). The groups collapse; Project & task chats and DM Between Agents page five at a time.
 - Row: 36 px avatar (or a 24 px overlapping pair for team threads), name, one-line excerpt, relative time, unread pill on the right (`99+` cap), and a separate pin button. Structure: `<div class="conv-row"><button class="conv-main">…</button><button class="conv-pin" aria-pressed>…</button></div>`.
 - Consul rows get a 3 px gold left border and a small "Consul" tag.
 
@@ -230,7 +249,7 @@ Survey input: Vibe Kanban and Codex group work by attention. Within each host or
 
 ### 6.6 Markdown and math in bubbles
 
-- Supported: headings (`#` to `####`, rendered one level down), paragraphs with line breaks, bold, italic, strikethrough, inline code, fenced code with a language tag and Copy button, blockquotes, ordered and unordered lists with two nested levels and task items, horizontal rules, GFM tables with alignment inside a horizontally scrolling wrapper, http(s) links and bare URLs, inline `$...$` and display `$$...$$` math via vendored KaTeX.
+- Supported: headings (`#` to `####`, rendered one level down), paragraphs with line breaks, bold, italic, strikethrough, inline code, fenced code with a language tag and Copy button, blockquotes, ordered and unordered lists with two nested levels and task items, horizontal rules, GFM tables with alignment inside a horizontally scrolling wrapper, http(s) links and bare URLs, inline `$...$` and display `$$...$$` math via vendored KaTeX. Wave 2 adds GitHub callouts (`> [!NOTE]` to `> [!CAUTION]`), `lyra-questions` question cards and `@mention` highlights in group chats (section 13).
 - Semantic highlights `==red:BLOCKED==` with the allow-list red, orange, amber, green, blue, purple, gray; each maps to a fixed class with a text color plus a faint wash, both themes at 4.5:1 or better. Unknown tokens stay literal.
 - Currency guard keeps "Price is $5 to $10" as text; inline code shields math and highlight tokens.
 
@@ -296,7 +315,8 @@ All modules are plain scripts that attach one global, use no dependencies, and a
 
 | File | Global and API | Covers |
 | --- | --- | --- |
-| `static/markdown.js` + `markdown.css` | `LyraMarkdown.parse(text)` (pure AST), `render(text, {document, katex})`, `renderInline`, `renderInto(el, text)`, `renderKatex` | Section 6.6, spec 4.7 |
+| `static/markdown.js` + `markdown.css` | `LyraMarkdown.parse(text)` (pure AST), `render(text, {document, katex, mentions, questions})`, `renderInline`, `renderInto(el, text)`, `renderKatex`; question cards: `parseQuestions`, `initialAnswers`, `answerText`, `validateAnswers`, `formatAnswers`, `readAnswers` | Section 6.6, section 13, spec 4.7 |
+| `static/worldmap.js` | `LyraWorldMap.project(lat, lon)`, `landPath()`, `render(doc, {nodes, selectedId, onSelect, onHover})`, `mark(root, {selectedId, hoverId})` | Section 13.5 |
 | `static/imgpop.js` + `imgpop.css` | `LyraImgPop.bind(root)`, `enhance(img)`, `open(src, {alt, href, trigger})`, `close()`, `isOpen()`, `state()`, `math` (pure geometry) | Section 6.8, spec 4.1 |
 | `static/store.js` | `LyraStore.create(storage?, {namespace})` returning `view.load(ctx)`, `view.save`, `view.patch`, `drafts.key({convId} or {agentId})`, `drafts.save/load/clear/migrate/list` | Spec 3.1 and 3.2 |
 | `static/avatar.js` + `avatar.css` | `LyraAvatar.el(principal, size, {status, consul, label})` with size `xs`, `sm`, `md` or `lg`; `stack`, `spec`, `initials`, `contrast` | Spec 4.3 |
@@ -345,16 +365,17 @@ The modules still degrade safely: without KaTeX, math shows as TeX source; witho
 - `server/tests/test_js_modules.py` runs with the normal server suite:
   - **Hygiene scan:** no `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, `new Function` or style or event attributes in the modules, plus a check that the vendored KaTeX is present.
   - **Hygiene scan** also covers `app.js`, and a static check pins the live `web.CSP` to `'unsafe-inline'` for style attributes only.
-  - **Engine tests** (`tests/js/test_engine.js`, 32 cases): parser, geometry, storage (theme, sidebar, mutes, draft images), brand, avatar (server formats and image paths) and lifecycle (receipts, the live bubble, server `state` bullets and the `stale` flag). Runs under JavaScriptCore (`jsc` on macOS) or Node (CI).
-  - **Browser tests** (`tests/js/test_dom.js`, 13 cases, plus the engine cases in the page): set `LYRA_BROWSER_TESTS=1` with Chrome or Chromium installed. Pages are served with the live Lyra CSP header; `tests/js/csp_probe.html` checks KaTeX against each blocked vector. Covers XSS payloads (QA-02), KaTeX and currency (QA-20), wide tables on 390 px (QA-18), the dialog size, wheel anchoring, drag clamping, double-click, keyboard, pinch and double-tap (QA-06, QA-07), focus return, avatars (QA-12), lifecycle (QA-21, QA-22) and persistent drafts (QA-11).
+  - **Engine tests** (`tests/js/test_engine.js`, 48 cases): parser, geometry, storage (theme, sidebar, mutes, draft images), brand, avatar (server formats and image paths) and lifecycle (receipts, the live bubble, server `state` bullets and the `stale` flag), plus the Wave 2 rules (section 13.6). Runs under JavaScriptCore (`jsc` on macOS) or Node (CI).
+  - **Browser tests** (`tests/js/test_dom.js`, 25 cases, plus the engine cases in the page): set `LYRA_BROWSER_TESTS=1` with Chrome or Chromium installed. Pages are served with the live Lyra CSP header; `tests/js/csp_probe.html` checks KaTeX against each blocked vector. Covers XSS payloads (QA-02), KaTeX and currency (QA-20), wide tables on 390 px (QA-18), the dialog size, wheel anchoring, drag clamping, double-click, keyboard, pinch and double-tap (QA-06, QA-07), focus return, avatars (QA-12), lifecycle (QA-21, QA-22) and persistent drafts (QA-11).
 - `server/tests/test_board_e2e.py` (opt-in with `LYRA_BROWSER_TESTS=1`) runs the wired board end to end. It seeds a real server through the public API (`tests/js/qa_board.py`: hosts with telemetry and an alias, pools with usage and a long duplicated label, Consul, PNG avatars, needs-input, stalled, held and offline agents, every message state including cancelled, an image, pins, a team thread, an orphaned upload, projects with all six task states and a blocked reason) and puts a test-only sign-in proxy in front, which can drop SSE streams. It then drives Chrome over the DevTools pipe (`tests/js/cdp.py`) at 1440 x 900 and at 390 x 844 (touch, DPR 2):
-  - `tests/js/qa/probe.js` runs 49 desktop and 8 phone feature checks with DOM events only, in light and in dark. It also fails on any element that crosses its rail, card or row container. Proxy hooks inject failures, stalls and cursor resets, let seeded agents claim or post messages, and log request timing.
-  - Five more tests cover:
+  - `tests/js/qa/probe.js` runs 72 desktop and 10 phone feature checks with DOM events only, in light and in dark (17 desktop and 2 phone checks are Wave 2, section 13.6). It also fails on any element that crosses its rail, card or row container. Proxy hooks inject failures, stalls and cursor resets, let seeded agents claim or post messages, and log request timing.
+  - Six more tests cover:
     - the load order (board, then conversations, then events);
     - the sidebar clamp with the Projects split at 1100 and 1300 px;
     - a failed first snapshot that retries and restores the open thread;
     - a reconnect that never answers until the watchdog cuts it;
-    - late snapshots that must never overwrite newer state.
+    - late snapshots that must never overwrite newer state;
+    - a grown draft that keeps its height across a reload and tab switches.
   - Any page error, console error or CSP violation fails the test.
   - `tests/js/qa_shots.py` captures light and dark screenshots; set `LYRA_QA_SHOTS=<dir>` to keep them.
 - `tests/js/gallery.html` and `tests/js/phone.html` remain the module-level visual QA pages; they are not served by Lyra.
@@ -429,7 +450,89 @@ Wired against `upstream/main` dcebc90 (`docs/API.md` section 6.4); `server/lyra_
 - **Send:** a failed list refresh after an accepted send no longer marks the message "Not sent".
 - **Test:** `test_late_reconnect_snapshot_never_overwrites_newer_state` holds a response body after the server produced it, delivers a real new message over the live stream, then releases the old body last. It covers the open transcript and the conversation-list excerpt, during a reconnect resync and in plain event refreshes. Chrome waits on a cache lock while response headers are pending, so the proxy sends the headers immediately and holds only the body.
 
-## 13. Survey Notes and References
+### 12.9 Stage 4A (calm surfaces, Design Constitution applied)
+
+- **Pool quota bars:** By provider pool cards show compact remaining-quota bars (width = remaining %, ok at 30% and up, warn under 30%, bad under 10%) instead of a "% left" pill. When usage has both a primary (weekly) window and a short one (`5h`, `5-hour`, `session`), both bars appear, labelled "Week" and "5h" (or "Session").
+- **No Chat buttons:** agent rows lose their Chat button. Middle-click a row to open its chat (the press suppresses autoscroll, and `auxclick` acts). The row tooltip reads "Click for details · Middle-click to chat", and the drawer keeps Message for keyboard and touch. Machine and pool cards use the same chevron as agent rows instead of "Details" or "Hide details", with `aria-expanded` and visually hidden "Show details" or "Hide details".
+- **Rail contrast:** machine and pool cards use their own surface (`--rail`: `#2e3035` in dark, `#eceef2` in light) with a stronger divider (`--rail-line`). In dark they stand clearly apart from the agent list (`#202124`) and the page (`#121316`); the probe checks the contrast ratios in both themes.
+- **Thumbnail references and the 10 MB cap:** left click on an uploaded composer thumbnail still zooms. Middle-click inserts `[Attachment #id: filename]` at the caret or over the selection, refocuses the message box with the caret after the reference, then grows the box and saves the draft. Uploading thumbnails are ignored. Images over 10 MB (10485760 bytes) are refused before upload with "<name> exceeds the 10 MB attachment limit.", and the attach tooltip reads "Attach image (up to 10 MB)".
+- **Conversation groups:** the groups are now Pinned, Direct Message and DM Between Agents. All three collapse (state in `collapsedConvGroups`, and DM Between Agents starts collapsed), and DM Between Agents shows five conversations per page, newest first, with a `< 1/N >` pager on the right of its header. Agent-to-agent conversations never count toward the Chats badge, the window title, notifications, row badges or bold text.
+- **Direct Message context menu:** right-click, the Menu key or Shift+F10 on a Direct Message card opens a menu with two sections. "Agent DMs" lists up to five of that agent's DMs with other agents (newest first, paged when there are more); choosing one opens it, and the list pages to it. The second section is "Hide conversation" (stored in `hiddenConvIds`); a pinned conversation shows "Pinned cannot be hidden" and is refused. Opening that agent again (middle-click, Message, the quick switcher) unhides the card.
+- **Composer height:** `autoGrow` never measures a hidden composer (`offsetParent === null`), and it runs again, plus once more on the next frame, when Chats returns and after the composer renders. A grown draft keeps its height across Projects and Senate, background refreshes and reloads.
+- **Pure rules in `board.js`** (`LyraBoard`): quota bar selection, conversation grouping and paging, owner-only unread, attachment references, the middle-click binding and hidden-safe textarea growth. Engine and DOM tests cover them directly.
+- **Layout fix found by the screenshots:** every scroll container (`.scroll`, the project panes) is now `position: relative`. Absolutely positioned descendants, such as the chevrons' visually hidden labels, could otherwise escape the roster and stretch the app shell, which shifted the page on `scrollIntoView`. The probe now also fails if `#main` or the document overflows vertically.
+
+## 13. Wave 2 (schema v6): typography, question cards, group chats, Servers
+
+Branch `feat/stage4-wave2-ui`, on top of the Stage 4A UI and the Stage 4B to 4D backend (schema v6). `server/lyra_server/*.py` and `schema.sql` are unchanged; every rule below reads the v6 API as it ships. The Design Constitution (section 2.1) still leads: one restrained accent, status colors only where they mean something, gestures before new chrome.
+
+### 13.1 Typography and callouts in bubbles
+
+Owner review: long replies read flat because `#` to `###` were barely larger than body text. The bubble scale now steps clearly, measured in `em` of the 15 px body so it follows the bubble size:
+
+| Class (element) | Size | Weight | Spacing | Treatment |
+| --- | --- | --- | --- | --- |
+| `.md-h1` (`h3`) | 1.36em | 740, tracking -0.015em | `1em 0 .45em` | 1 px `--line` rule, `.28em` below |
+| `.md-h2` (`h4`) | 1.18em | 700 | `.9em 0 .35em` | none |
+| `.md-h3` (`h5`) | 1.04em | 660 | `.75em 0 .28em` | none |
+| `.md-h4` (`h6`) | 0.92em | 650 | `.7em 0 .2em` | muted lead-in, sentence case (no capitals) |
+
+- **Rhythm:** paragraphs `.6em` apart, list items `.25em`, list markers in a stronger muted tone (ordered markers 600, tabular).
+- **Inline code:** a pill with a hairline border and 5 px radius, cloned across line breaks.
+- **Tables:** header row at 650 on `--table-head` with a stronger rule, faint banding on even rows and a hover wash.
+- **Callouts:** `> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` and `[!CAUTION]` parse into a `callout` block (case-insensitive; text after the marker starts the body; unknown kinds stay quotes). Each renders as `role="note"` with a 3 px left bar, a compact label with a 15 px stroke icon (`aria-hidden`), and a faint wash. Bar, label and wash use `light-dark()` pairs, so the board's theme switch wins over the OS: note uses the accent blue, tip ok green, important the hold purple, warning amber and caution red.
+
+### 13.2 Question cards (`lyra-questions`)
+
+An agent asks clarifying questions with a fenced block:
+
+```lyra-questions
+{"title": "Release branch", "questions": [
+  {"id": "base", "label": "Rebase onto which branch?", "type": "choice", "options": ["main", "release/2.1"], "allow_other": true, "required": true},
+  {"id": "checks", "label": "Run which checks first?", "type": "multi", "options": ["Unit tests", "Browser QA", "Lint"], "default": ["Unit tests"]},
+  {"id": "note", "label": "Note for the changelog", "placeholder": "Optional"}]}
+```
+
+- **Parsing (`markdown.js`, pure):** `type` defaults to `text`. A card is rejected, and the fence stays a literal code block, when the JSON is invalid, has no or more than 12 questions, a question lacks a label, uses an unknown type, gives more than 12 options, or has a `choice` or `multi` with neither options nor `allow_other`. Ids default to `q<n>` and are made unique; options are deduplicated; labels render inline Markdown as text only.
+- **Card:** a calm bordered panel inside the bubble: title and question count, numbered rows (the questions are a sequence), pill options, one understated primary "Submit answers". `choice` is a `radiogroup` with one tab stop and arrow keys that move and select; `multi` uses `role="checkbox"` pills with a drawn check; "Other" (dashed until chosen) opens an inline input and focuses it; `text` is one line. Enter in a field moves to the next question, then to Submit. Required questions carry a small "Required" tag; Submit marks missing ones, says "Answer question 2." in an alert, and focuses the first.
+- **Submitting (`app.js`):** the card formats a Markdown summary (`**Answers: <title>**` then `- **Label** answer`, `_No answer_` for blanks) and posts it with `POST /api/v1/messages/{mid}/reply`, then shows a quiet "Submitted" state with the answers. A failed post keeps every answer and says why.
+- **Group chats:** the brief named `POST /api/v1/conversations/{cid}/messages` for groups, but that route does not carry `reply_to` (see `web.h_conv_send`), and "Answered" detection needs it. Cards therefore reply through `/messages/{mid}/reply` in groups too, and prefix `@<asker>` so the server's group routing delivers the answer to the agent that asked (a reply without a mention would go to the leader).
+- **Answered:** on load or any re-render, a card whose message has a later owner message with `reply_to.id === msg.id` shows "Answered", read only, with answers read back from the summary (`readAnswers`). Cards in agent-to-agent threads, the owner's own messages and Markdown previews render read only.
+- **Re-renders never lose work:** answers live in app state per `messageId:blockIndex`, and focusable parts carry `data-focus` keys, so an SSE refresh that rebuilds the thread restores the value, the focused control and the caret.
+- **Previews stay plain:** reply quotes, conversation excerpts, notifications and the quick switcher pass server excerpts through `LyraBoard.plainExcerpt`, which shows a card as `[Questions: <title>]` and drops Markdown markers.
+
+### 13.3 Honest presence and the control plane (Stage 4B)
+
+- **Detached:** `presence.effective_status === "detached"` (the server also reports `online: false`) renders as an amber outline pill with a hollow dot and a hollow amber avatar ring (`avatar.js` status `detached`). It is never the green online dot nor the grey offline one, it does not count as online, and the thread header reads "detached: messages wait until a consumer attaches". Needs you says "Detached with N messages waiting".
+- **Drawer:** two new rows: Consumer (`presence.consumer_active`, a dot and "active" or "inactive", with "last claim" when known) and Wake (`control.wake_kind` as a label, `control.wake_target` in monospace). A "Wake" action calls `POST /api/v1/consul/agents/{id}/wake` and confirms with a toast ("Wake signal sent to Iris through tmux."); errors use an alert toast with the server's reason.
+- **Senate, Agent control:** one row per admitted agent, sorted by attention: avatar with the honest dot, status pill, consumer, wake method and target, and Wake. On phones the row stacks.
+- **Toasts:** a single floating layer, bottom right on desktop and bottom centre on phones, at most three, success 3.2 s and errors 6 s, with a 44 px dismiss on touch.
+
+### 13.4 Group chat UX (Stage 4C)
+
+- **Conversations:** a fourth group, "Project & task chats", between Direct Message and DM Between Agents, newest activity first and five per page. Rows use a square tile (folder for projects, checkbox for tasks; people stay round), the chat title, "Sender: excerpt", time, and the unread badge, or the member count (people icon) when nothing is unread. Group chats count toward the Chats badge, the title and notifications, since the owner is a member.
+- **Entry points:** a chat button on each project card (top right) and in the project header ("Project chat"), a chat icon on each task row with its unread count, and middle-click on a project card or task row, in line with the gesture vocabulary.
+- **Thread header:** tile, title, kind tag, task status, "Task in Route audit, led by Dario, 3 members" (or "Project chat, managed by ..."), and a stack of the agent members.
+- **Composer:** sends with `POST /api/v1/conversations/{cid}/messages` (a Reply still uses `/messages/{id}/reply`). The delivery select gives way to a routing hint that mirrors the server: "Default: @leader" without a mention, "To: @alpha @beta" with mentions, and an amber "No recipient" or "@luna not in this chat" when a mention reaches nobody. Images are allowed only when every recipient of that message accepts them.
+- **@mention autocomplete:** typing `@` lists the admitted agent members of the open chat (never the owner, revoked agents or outsiders), ranked by handle prefix, name prefix, then substring, with the leader tagged. ArrowUp and ArrowDown move (wrapping), Tab or Enter inserts `@handle ` at the caret, Escape closes, Ctrl or Cmd+Enter still sends. The textarea points at the listbox with `aria-controls` and `aria-activedescendant`, and a polite status names the count and the selection.
+- **Bubbles:** `@handle` mentions of members are highlighted (never inside code, emails or after a dot). Group messages show one compact badge per recipient from `msg.deliveries`: "@alpha delivered" (green dot), "@beta waiting" (hollow accent dot), "@gamma unconfirmed" (amber) and "@delta failed" (red, reason in the tooltip). An owner message that reached nobody says "Posted, no agent notified".
+- **Task leader:** the task dialog has a "Task leader" select fed by the checked assignees (it follows changes and defaults to the server's choice, the lowest id), and saves `leader_principal_id`. Task rows list the leader first with a small "Lead" tag.
+
+### 13.5 Senate Servers map (Stage 4D)
+
+- **Tabs:** Senate gains "Governance" (everything that was there) and "Servers", as an ARIA tablist with arrow, Home and End keys; the choice persists (`senateTab`). The Servers tab appears only after `GET /api/v1/servers` succeeds, so a 403 never flashes it; a later `server` SSE event re-reads the list and brings it back when allowed.
+- **Map (`worldmap.js`):** hand-simplified continental outlines (about one degree) as `[lon, lat]` rings, built with `createElementNS` into one even-odd path (the Black Sea and Caspian are holes), a faint 30 degree graticule and a slightly stronger equator, all in a `360 x 142` equirectangular viewBox (84 N to 58 S). No tiles, fonts, images or network calls. Pins are HTML buttons placed in percent over the SVG, so they keep a constant 10 px dot (44 px target on touch), native focus and an accessible name ("Aurora edge, active, Singapore"). Colors: active ok green, maintenance amber, offline red, retired a hollow grey ring; the selected pin gets an accent ring and its label.
+- **List and detail:** status chips double as the legend and filter, beside a text filter (name, slug, city, region, provider, address, host, purpose). The node list (name and slug, status, location, address) and the map are filtered together; hovering a row lights its pin, clicking either selects both. The detail panel shows slug, kind, provider, location, coordinates, address, the Lyra host (with its alias), purpose, notes and last update, with "Edit server" and "Delete" (confirmed). Nodes without coordinates are listed with a note.
+- **Dialog:** Add and Edit share one form; checks mirror `registry._clean_server` (slug pattern, name, kind, status, latitude and longitude ranges, both or neither) and mark fields with `aria-invalid`; a duplicate slug says so. Saved nodes are selected and confirmed with a toast. Every test and screenshot uses fictional node names and RFC 5737 TEST-NET addresses (`192.0.2.x`, `198.51.100.x`, `203.0.113.x`).
+
+### 13.6 Verification
+
+- **Engine (48 cases):** callouts, question parsing and fallbacks, defaults, validation, the summary and `readAnswers`, group paging and owner unread, group context and leaders, mention parsing (server parity), autocomplete ranking and insertion, routing, delivery badges, plain excerpts, Answered detection, server filters and form checks, view state, and the map projection and path.
+- **DOM (25 cases, live CSP):** the heading scale and callout colors in both schemes, mention highlights, the interactive card (keyboard, Other, validation, summary, failed submit), read-only states with inert labels, the detached dot, and map pins (position, select, hover, `mark`).
+- **Hygiene:** no HTML parsing or handler attributes in any module (now including `worldmap.js`), no external hosts or `url()` in shipped files, same-origin request paths only, no inline handlers, styles or scripts in `index.html`, and English-only text (no CJK or other writing scripts) in shipped files and tests.
+- **Wired board (Chrome):** the seed adds a detached agent (Iris) with wake controls, a task chat with delivered and failed deliveries and a question card, an answered and an open card plus a typography sample in a DM, and six fictional server nodes. The probe adds 17 desktop and 2 phone checks in both themes; two more tests cover a card that reads "Answered" after a real reload and a 403 at load that never shows the Servers tab. Screenshots add typography, question card, group chat with the mention list, agent control and Servers on desktop, and question card and Servers on the phone (65 in all).
+
+## 14. Survey Notes and References
 
 | Product | Adopted | Avoided |
 | --- | --- | --- |

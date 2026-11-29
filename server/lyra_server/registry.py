@@ -2,13 +2,19 @@
 # registry.py: One-time invites, credentials, check-ins, presence, usage pools.
 # =============================================================================
 
+from pathlib import Path
+import json
+import logging
 import math
 import re
+import threading
 import unicodedata
 
 from . import security
 from .db import dumps, loads
 from .events import ApiError
+
+log = logging.getLogger(__name__)
 
 
 HANDLE_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}$')
@@ -113,7 +119,45 @@ def clean_usage(usage):
   return {'metrics': metrics} if metrics else None
 
 
+WAKE_KINDS = ('none', 'claim_wait', 'tmux', 'desktop_thread', 'command', 'webhook')
+SERVER_KINDS = ('server', 'pc', 'bastion', 'proxy')
+SERVER_STATUSES = ('active', 'offline', 'maintenance', 'retired')
+
+
 class RegistryMixin:
+
+  def _init_registry(self):
+    self._claim_lock = threading.Lock()
+    self._active_claimers = {}
+    self._last_claim_at = {}
+
+  def note_claim_enter(self, pid):
+    now = self.now()
+    with self._claim_lock:
+      self._active_claimers[pid] = self._active_claimers.get(pid, 0) + 1
+      self._last_claim_at[pid] = now
+
+  def note_claim_touch(self, pid):
+    now = self.now()
+    with self._claim_lock:
+      self._last_claim_at[pid] = now
+
+  def note_claim_exit(self, pid):
+    now = self.now()
+    with self._claim_lock:
+      self._active_claimers[pid] = max(0, self._active_claimers.get(pid, 0) - 1)
+      self._last_claim_at[pid] = now
+
+  def is_consumer_active(self, pid, now):
+    with self._claim_lock:
+      if self._active_claimers.get(pid, 0) > 0:
+        return True
+      last = self._last_claim_at.get(pid)
+    return last is not None and (now - last) <= self.settings.consumer_stale_sec
+
+  def _last_claim_ts(self, pid):
+    with self._claim_lock:
+      return self._last_claim_at.get(pid)
 
   # --- invites -------------------------------------------------------------
 
@@ -303,6 +347,8 @@ class RegistryMixin:
                 'WHERE id=?', (now, pid, ck, inv['id']))
       token = self._issue_credential(c, pid, inv['id'], now)
       self._upsert_presence(c, pid, data, now, online=False)
+      if isinstance(data.get('control'), dict):
+        self.upsert_agent_control(c, pid, data['control'], now)
       self.events.append(c, 'principal', id=pid, action='admitted')
       p = c.execute('SELECT * FROM principals WHERE id=?', (pid,)).fetchone()
     self.events.notify()
@@ -361,15 +407,24 @@ class RegistryMixin:
                 "AND status='active'", (now, pid))
       c.execute('UPDATE presence SET online=0 WHERE principal_id=?', (pid,))
       failed = c.execute(
-        "SELECT id FROM messages WHERE recipient_id=? AND state IN ('waiting', 'unconfirmed')",
+        "SELECT id FROM messages WHERE recipient_id=? AND state IN ('waiting', 'unconfirmed') "
+        'AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=messages.id)',
         (pid,),
       ).fetchall()
       for r in failed:
         self._set_state(c, r['id'], 'failed', 'recipient revoked', now)
+      failed_deliv = c.execute(
+        "SELECT id, message_id FROM message_deliveries WHERE recipient_id=? AND state IN ('waiting', 'unconfirmed')",
+        (pid,),
+      ).fetchall()
+      for d in failed_deliv:
+        c.execute("UPDATE message_deliveries SET state='failed', state_reason='recipient revoked', "
+                  'failed_at=?, lease_id=NULL, lease_until=NULL WHERE id=?', (now, d['id']))
+        self._sync_group_message_state(c, d['message_id'], now)
       self.events.append(c, 'principal', id=pid, action='revoked')
     self.events.notify()
     self.delivery_cv_notify()
-    return {'revoked': True, 'failed_messages': len(failed)}
+    return {'revoked': True, 'failed_messages': len(failed) + len(failed_deliv)}
 
   def update_principal(self, pid, data):
     with self.db.tx() as c:
@@ -439,18 +494,37 @@ class RegistryMixin:
 
   def _active_progress_row(self, c, pid):
     return c.execute("""
-      SELECT mp.phase, mp.updated_at FROM message_progress mp
-      JOIN messages m ON m.id = mp.message_id
-      WHERE m.recipient_id=? AND mp.phase != 'done'
-      ORDER BY mp.updated_at DESC LIMIT 1
-    """, (pid,)).fetchone()
+      SELECT phase, updated_at FROM (
+        SELECT mp.phase, mp.updated_at FROM message_progress mp
+        JOIN messages m ON m.id = mp.message_id
+        WHERE m.recipient_id=? AND mp.phase != 'done'
+          AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id = m.id)
+        UNION ALL
+        SELECT dp.phase, dp.updated_at FROM delivery_progress dp
+        WHERE dp.recipient_id=? AND dp.phase != 'done'
+      ) ORDER BY updated_at DESC LIMIT 1
+    """, (pid, pid)).fetchone()
 
-  def _derive_presence(self, r, now, active_row):
+  def _has_stale_waiting(self, c, pid, now):
+    cutoff = now - max(self.settings.consumer_stale_sec, 10)
+    if c.execute(
+      "SELECT 1 FROM messages WHERE recipient_id=? AND state='waiting' AND created_at < ? "
+      'AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=messages.id) LIMIT 1',
+      (pid, cutoff),
+    ).fetchone():
+      return True
+    return c.execute(
+      "SELECT 1 FROM message_deliveries WHERE recipient_id=? AND state='waiting' AND created_at < ? LIMIT 1",
+      (pid, cutoff),
+    ).fetchone() is not None
+
+  def _derive_presence(self, r, now, active_row, stale_waiting=False):
     last_at = r['last_checkin_at']
     ttl = self.settings.checkin_ttl_sec
     online = bool(r['online'] and last_at is not None and now - last_at <= ttl)
     if not online:
       return False, 'offline', (last_at + ttl) if last_at is not None else None
+    pid = r['principal_id']
     status = loads(r['status'], {})
     act_state = r['activity_state']
     act_since = r['activity_since']
@@ -459,11 +533,13 @@ class RegistryMixin:
     busy_flag = status.get('busy')
     prog_phase = active_row['phase'] if active_row else None
     prog_updated = active_row['updated_at'] if active_row else None
+    is_working = bool(prog_phase or busy_flag is True or act_state == 'busy')
     if status.get('attached') is False:
-      return True, 'detached', act_since or last_at
+      return False, 'detached', act_since or last_at
+    if stale_waiting and not is_working and not self.is_consumer_active(pid, now):
+      return False, 'detached', act_since or last_at
     if act_state == 'waiting_input' or prog_phase == 'input_required':
       return True, 'needs_input', act_since or prog_updated or last_at
-    is_working = bool(prog_phase or busy_flag is True or act_state == 'busy')
     refs = [x for x in (prog_updated, last_act, turn_started) if isinstance(x, (int, float))]
     act_ref = max(refs) if refs else None
     if is_working and isinstance(last_act, (int, float)) and (now - last_act) > self.settings.stall_sec:
@@ -493,19 +569,22 @@ class RegistryMixin:
       old_derived = prev['derived_status'] if prev else None
       was_online = bool(prev and prev['online'])
       self._upsert_presence(c, pid, data, now, online=True)
+      if isinstance(data.get('control'), dict):
+        self.upsert_agent_control(c, pid, data['control'], now)
       cur = c.execute('SELECT * FROM presence WHERE principal_id=?', (pid,)).fetchone()
       active = self._active_progress_row(c, pid)
-      _, eff, eff_since = self._derive_presence(cur, now, active)
+      stale_waiting = self._has_stale_waiting(c, pid, now)
+      online_eff, eff, eff_since = self._derive_presence(cur, now, active, stale_waiting=stale_waiting)
       c.execute('UPDATE presence SET derived_status=? WHERE principal_id=?', (eff, pid))
       if not was_online:
-        self.events.append(c, 'presence', id=pid, online=True, effective_status=eff, since=eff_since)
+        self.events.append(c, 'presence', id=pid, online=online_eff, effective_status=eff, since=eff_since)
       elif cur['host'] != prev['host'] or \
           _metrics_summary(loads(prev['host_metrics'], {})) != _metrics_summary(loads(cur['host_metrics'], {})) or \
           clean_capabilities(loads(prev['capabilities'])) != loads(cur['capabilities']) or \
           loads(cur['modes'], []) != old_modes or \
           loads(cur['status'], {}).get('busy') != old_status.get('busy') or \
           (old_derived is not None and eff != old_derived):
-        self.events.append(c, 'presence', id=pid, online=True, changed=True,
+        self.events.append(c, 'presence', id=pid, online=online_eff, changed=True,
                            effective_status=eff, since=eff_since)
       # i. Only the pool's designated reporter may write pool usage.
       usage = clean_usage(data.get('usage'))
@@ -538,29 +617,34 @@ class RegistryMixin:
     return len(rows)
 
   def sweep_derived_presence(self, c, now):
-    """Emit presence transitions when time passes into stale or stalled without a new check-in."""
+    """Emit presence transitions when time passes into stale, stalled, or detached without a new check-in."""
     rows = c.execute('SELECT * FROM presence WHERE online=1').fetchall()
     changed = 0
     for r in rows:
       active = self._active_progress_row(c, r['principal_id'])
-      online, eff, since = self._derive_presence(r, now, active)
-      if online and eff != r['derived_status']:
+      stale_waiting = self._has_stale_waiting(c, r['principal_id'], now)
+      online, eff, since = self._derive_presence(r, now, active, stale_waiting=stale_waiting)
+      if eff != r['derived_status']:
         c.execute('UPDATE presence SET derived_status=? WHERE principal_id=?',
                   (eff, r['principal_id']))
-        self.events.append(c, 'presence', id=r['principal_id'], online=True,
+        self.events.append(c, 'presence', id=r['principal_id'], online=online,
                            changed=True, effective_status=eff, since=since)
         changed += 1
     return changed
 
   def presence_view(self, pid):
+    now = self.now()
     with self.db.lock:
       r = self.db.conn.execute('SELECT * FROM presence WHERE principal_id=?', (pid,)).fetchone()
       if not r:
         return {'online': False, 'effective_status': 'offline', 'effective_since': None,
                 'last_checkin_at': None, 'modes': ['queue'], 'status': {},
-                'capabilities': clean_capabilities(None), 'host_metrics': {}}
+                'capabilities': clean_capabilities(None), 'host_metrics': {},
+                'consumer_active': self.is_consumer_active(pid, now),
+                'last_claim_at': self._last_claim_ts(pid)}
       active = self._active_progress_row(self.db.conn, pid)
-    online, eff, eff_since = self._derive_presence(r, self.now(), active)
+      stale_waiting = self._has_stale_waiting(self.db.conn, pid, now)
+    online, eff, eff_since = self._derive_presence(r, now, active, stale_waiting=stale_waiting)
     return {
       'online': online, 'effective_status': eff, 'effective_since': eff_since,
       'last_checkin_at': r['last_checkin_at'], 'instance_id': r['instance_id'],
@@ -568,6 +652,8 @@ class RegistryMixin:
       'connector': r['connector'], 'modes': loads(r['modes'], ['queue']),
       'status': loads(r['status'], {}), 'host_metrics': loads(r['host_metrics'], {}),
       'capabilities': clean_capabilities(loads(r['capabilities']) if online else None),
+      'consumer_active': self.is_consumer_active(pid, now),
+      'last_claim_at': self._last_claim_ts(pid),
     }
 
   def hold_principal(self, pid, hold, reason=None):
@@ -699,3 +785,258 @@ class RegistryMixin:
                     for m in members],
       })
     return [{'provider': k, 'pools': v} for k, v in providers.items()]
+
+  # --- agent control plane & Consul wake -----------------------------------
+
+  def _clean_control(self, ctrl):
+    if not isinstance(ctrl, dict):
+      raise ApiError(422, 'bad_control', 'control must be an object')
+    wake_kind = _clip(ctrl.get('wake_kind'), 32) or 'none'
+    if wake_kind not in WAKE_KINDS:
+      raise ApiError(422, 'bad_control', 'invalid wake_kind')
+    wake_target = _clip(ctrl.get('wake_target'), 400)
+    notes = _clip(ctrl.get('notes'), 500)
+    caps = ctrl.get('capabilities')
+    if caps is not None and not isinstance(caps, (dict, list)):
+      raise ApiError(422, 'bad_control', 'capabilities must be an object or list')
+    return wake_kind, wake_target, dumps(caps) if caps is not None else None, notes
+
+  def upsert_agent_control(self, c, pid, ctrl, now):
+    wake_kind, wake_target, caps_json, notes = self._clean_control(ctrl)
+    c.execute(
+      """INSERT INTO agent_controls(principal_id, wake_kind, wake_target, capabilities, notes, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(principal_id) DO UPDATE SET
+           wake_kind=excluded.wake_kind,
+           wake_target=excluded.wake_target,
+           capabilities=COALESCE(excluded.capabilities, agent_controls.capabilities),
+           notes=COALESCE(excluded.notes, agent_controls.notes),
+           updated_at=excluded.updated_at""",
+      (pid, wake_kind, wake_target, caps_json, notes, now),
+    )
+
+  def _agent_control_view(self, pid):
+    r = self.db.one('SELECT * FROM agent_controls WHERE principal_id=?', (pid,))
+    if not r:
+      return {'wake_kind': 'none', 'wake_target': None, 'capabilities': None, 'notes': None, 'updated_at': None}
+    return {
+      'wake_kind': r['wake_kind'],
+      'wake_target': r['wake_target'],
+      'capabilities': loads(r['capabilities'], None),
+      'notes': r['notes'],
+      'updated_at': r['updated_at'],
+    }
+
+  def set_agent_control(self, principal, data):
+    now = self.now()
+    with self.db.tx() as c:
+      self.upsert_agent_control(c, principal['id'], data, now)
+      self.events.append(c, 'principal', id=principal['id'], action='control_updated')
+    self.events.notify()
+    return {'control': self._agent_control_view(principal['id'])}
+
+  def consul_agent_controls(self, actor, is_admin):
+    self._require_consul_or_admin(actor, is_admin, 'only Owner or Consul may view agent controls')
+    rows = self.db.all("SELECT * FROM principals WHERE kind='agent' ORDER BY status, display_name")
+    agents = []
+    for p in rows:
+      counts = self.waiting_counts(p['id'])
+      agents.append({
+        'id': p['id'], 'handle': p['handle'], 'display_name': p['display_name'],
+        'role': p['role'], 'status': p['status'],
+        'hold': ({'reason': p['hold_reason'], 'since': p['hold_since']} if p['hold_since'] is not None else None),
+        'presence': self.presence_view(p['id']),
+        'waiting': counts.get('waiting', 0), 'unconfirmed': counts.get('unconfirmed', 0),
+        'control': self._agent_control_view(p['id']),
+      })
+    return {'agents': agents}
+
+  def consul_wake_agent(self, actor, is_admin, target_ident, reason=None):
+    self._require_consul_or_admin(actor, is_admin, 'only Owner or Consul may wake agents')
+    clean_reason = _clip(reason, 240)
+    ident = str(target_ident or '').strip()
+    if ident.isdigit():
+      target = self.db.one("SELECT * FROM principals WHERE id=? AND kind='agent'", (int(ident),))
+    else:
+      target = self.db.one(
+        "SELECT * FROM principals WHERE handle=? AND kind='agent' "
+        "ORDER BY (status='admitted') DESC, id DESC LIMIT 1",
+        (ident.lower(),),
+      )
+    if not target:
+      raise ApiError(404, 'no_principal', 'unknown agent')
+    if target['status'] != 'admitted':
+      raise ApiError(409, 'not_admitted', 'agent is not admitted')
+    now = self.now()
+    ctrl = self._agent_control_view(target['id'])
+    with self.db.tx() as c:
+      self.events.append(c, 'consul_wake', id=target['id'],
+                         by=(actor['id'] if actor else None),
+                         reason=clean_reason, wake_kind=ctrl['wake_kind'])
+    self.delivery_cv_notify()
+    self.events.notify()
+    return {
+      'ok': True,
+      'woken': True,
+      'principal': {'id': target['id'], 'handle': target['handle'], 'display_name': target['display_name']},
+      'control': ctrl,
+      'presence': self.presence_view(target['id']),
+      'triggered_at': now,
+    }
+
+  # --- Senate servers topology (Owner + Consul RBAC) -----------------------
+
+  def _require_consul_or_admin(self, actor, is_admin, msg='restricted to Owner or Consul'):
+    if not (is_admin or (actor and actor['role'] == 'consul' and actor['status'] == 'admitted')):
+      raise ApiError(403, 'forbidden', msg)
+
+  def _require_servers_access(self, actor, is_admin):
+    if not (is_admin or (actor and actor['role'] == 'consul' and actor['status'] == 'admitted')):
+      raise ApiError(403, 'servers_forbidden', 'only Owner or Consul may access server topology')
+
+  def _clean_server(self, data, slug_required=True):
+    if not isinstance(data, dict):
+      raise ApiError(422, 'bad_server', 'server payload must be an object')
+    slug = _clip(data.get('slug'), 64)
+    if slug is not None:
+      slug = slug.lower()
+      if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', slug):
+        raise ApiError(422, 'bad_server', 'invalid server slug')
+    elif slug_required:
+      raise ApiError(422, 'bad_server', 'slug is required')
+    name = _clip(data.get('name'), 120) if 'name' in data else None
+    kind = _clip(data.get('kind'), 32) or 'server'
+    if kind not in SERVER_KINDS:
+      raise ApiError(422, 'bad_server', 'invalid server kind')
+    status = _clip(data.get('status'), 32) or 'active'
+    if status not in SERVER_STATUSES:
+      raise ApiError(422, 'bad_server', 'invalid server status')
+    lat = data.get('lat')
+    lon = data.get('lon')
+    for label, v, lim in (('lat', lat, 90.0), ('lon', lon, 180.0)):
+      if v is not None:
+        if type(v) not in (int, float) or not math.isfinite(v) or abs(float(v)) > lim:
+          raise ApiError(422, 'bad_server', f'invalid {label}')
+    return {
+      'slug': slug, 'name': name, 'kind': kind, 'status': status,
+      'provider': _clip(data.get('provider'), 80),
+      'region': _clip(data.get('region'), 120),
+      'city': _clip(data.get('city'), 120),
+      'lat': float(lat) if lat is not None else None,
+      'lon': float(lon) if lon is not None else None,
+      'host_ref': _clip(data.get('host_ref'), 120),
+      'address': _clip(data.get('address'), 240),
+      'purpose': _clip(data.get('purpose'), 240),
+      'notes': _clip(data.get('notes'), 1000),
+    }
+
+  def _upsert_server_row(self, c, clean, now):
+    c.execute(
+      """INSERT INTO infra_nodes(slug, name, kind, provider, region, city, lat, lon,
+           host_ref, address, status, purpose, notes, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(slug) DO UPDATE SET
+           name=excluded.name, kind=excluded.kind, provider=excluded.provider,
+           region=excluded.region, city=excluded.city, lat=excluded.lat, lon=excluded.lon,
+           host_ref=excluded.host_ref, address=excluded.address, status=excluded.status,
+           purpose=excluded.purpose, notes=excluded.notes, updated_at=excluded.updated_at""",
+      (clean['slug'], clean['name'] or clean['slug'], clean['kind'], clean['provider'],
+       clean['region'], clean['city'], clean['lat'], clean['lon'], clean['host_ref'],
+       clean['address'], clean['status'], clean['purpose'], clean['notes'], now),
+    )
+
+  def _sync_servers_file(self):
+    sf = (self.settings.servers_file or '').strip()
+    if not sf:
+      return
+    p = Path(sf)
+    if not p.is_file():
+      return
+    try:
+      raw = json.loads(p.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+      return
+    items = raw.get('servers') if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+      return
+    now = self.now()
+    with self.db.tx() as c:
+      for entry in items:
+        if not isinstance(entry, dict) or not entry.get('slug'):
+          continue
+        try:
+          clean = self._clean_server(entry, slug_required=True)
+          self._upsert_server_row(c, clean, now)
+        except ApiError as exc:
+          log.warning('skipping invalid server entry %r from servers_file: %s', entry.get('slug'), exc.message)
+
+  def _server_view(self, r):
+    return {
+      'id': r['id'], 'slug': r['slug'], 'name': r['name'], 'kind': r['kind'],
+      'provider': r['provider'], 'region': r['region'], 'city': r['city'],
+      'lat': r['lat'], 'lon': r['lon'], 'host_ref': r['host_ref'],
+      'address': r['address'], 'status': r['status'],
+      'purpose': r['purpose'], 'notes': r['notes'], 'updated_at': r['updated_at'],
+    }
+
+  def list_servers(self, actor, is_admin):
+    self._require_servers_access(actor, is_admin)
+    rows = self.db.all('SELECT * FROM infra_nodes ORDER BY kind, name, id')
+    return {'servers': [self._server_view(r) for r in rows]}
+
+  def save_server(self, actor, is_admin, data, sid=None):
+    self._require_servers_access(actor, is_admin)
+    now = self.now()
+    with self.db.tx() as c:
+      if sid is not None:
+        existing = c.execute('SELECT * FROM infra_nodes WHERE id=?', (sid,)).fetchone()
+        if not existing:
+          raise ApiError(404, 'no_server', 'unknown server node')
+        merged = {k: existing[k] for k in existing.keys()}
+        merged.update(data or {})
+        clean = self._clean_server(merged, slug_required=True)
+        if not clean['name']:
+          raise ApiError(422, 'bad_server', 'name is required')
+        try:
+          c.execute(
+            """UPDATE infra_nodes SET slug=?, name=?, kind=?, provider=?, region=?, city=?,
+                 lat=?, lon=?, host_ref=?, address=?, status=?, purpose=?, notes=?, updated_at=?
+               WHERE id=?""",
+            (clean['slug'], clean['name'], clean['kind'], clean['provider'], clean['region'],
+             clean['city'], clean['lat'], clean['lon'], clean['host_ref'], clean['address'],
+             clean['status'], clean['purpose'], clean['notes'], now, sid),
+          )
+        except Exception as exc:  # noqa: BLE001 - unique slug
+          if 'UNIQUE' in str(exc):
+            raise ApiError(409, 'server_exists', 'a server with this slug already exists') from exc
+          raise
+        row_id = sid
+      else:
+        clean = self._clean_server(data, slug_required=True)
+        if not clean['name']:
+          raise ApiError(422, 'bad_server', 'name is required')
+        if c.execute('SELECT 1 FROM infra_nodes WHERE slug=?', (clean['slug'],)).fetchone():
+          raise ApiError(409, 'server_exists', 'a server with this slug already exists')
+        cur = c.execute(
+          """INSERT INTO infra_nodes(slug, name, kind, provider, region, city, lat, lon,
+               host_ref, address, status, purpose, notes, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+          (clean['slug'], clean['name'], clean['kind'], clean['provider'], clean['region'],
+           clean['city'], clean['lat'], clean['lon'], clean['host_ref'], clean['address'],
+           clean['status'], clean['purpose'], clean['notes'], now),
+        )
+        row_id = cur.lastrowid
+      self.events.append(c, 'server', id=row_id, action='saved')
+      row = c.execute('SELECT * FROM infra_nodes WHERE id=?', (row_id,)).fetchone()
+    self.events.notify()
+    return {'server': self._server_view(row)}
+
+  def delete_server(self, actor, is_admin, sid):
+    self._require_servers_access(actor, is_admin)
+    with self.db.tx() as c:
+      cur = c.execute('DELETE FROM infra_nodes WHERE id=?', (sid,))
+      if cur.rowcount == 0:
+        raise ApiError(404, 'no_server', 'unknown server node')
+      self.events.append(c, 'server', id=sid, action='deleted')
+    self.events.notify()
+    return {'deleted': True}

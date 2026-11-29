@@ -114,10 +114,12 @@ CREATE TABLE IF NOT EXISTS presence (
 
 CREATE TABLE IF NOT EXISTS conversations (
   id INTEGER PRIMARY KEY,
-  kind TEXT NOT NULL,              -- owner_agent | agent_agent
+  kind TEXT NOT NULL,              -- owner_agent | agent_agent | project | task
   dm_pair_key TEXT NOT NULL UNIQUE,
   pinned INTEGER NOT NULL DEFAULT 0,
   pinned_at REAL,
+  project_id INTEGER REFERENCES projects(id),
+  task_id INTEGER REFERENCES tasks(id),
   created_at REAL NOT NULL
 );
 
@@ -144,6 +146,7 @@ CREATE TABLE IF NOT EXISTS messages (
   lease_until REAL,
   client_msg_id TEXT,
   client_sent_at REAL,
+  mentions TEXT,
   created_at REAL NOT NULL,
   delivered_at REAL,
   failed_at REAL,
@@ -153,6 +156,26 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS ix_messages_queue ON messages(recipient_id, state, priority DESC, created_at);
 CREATE INDEX IF NOT EXISTS ix_messages_conv ON messages(conversation_id, id);
 
+CREATE TABLE IF NOT EXISTS message_deliveries (
+  id INTEGER PRIMARY KEY,
+  message_id INTEGER NOT NULL REFERENCES messages(id),
+  recipient_id INTEGER NOT NULL REFERENCES principals(id),
+  mode TEXT NOT NULL DEFAULT 'queue',
+  priority INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL DEFAULT 'waiting',
+  state_reason TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  retry INTEGER NOT NULL DEFAULT 0,
+  lease_id TEXT,
+  lease_until REAL,
+  created_at REAL NOT NULL,
+  delivered_at REAL,
+  failed_at REAL,
+  cancelled_at REAL,
+  UNIQUE (message_id, recipient_id)
+);
+CREATE INDEX IF NOT EXISTS ix_deliveries_queue ON message_deliveries(recipient_id, state, priority DESC, created_at, id);
+
 CREATE TABLE IF NOT EXISTS delivery_attempts (
   id INTEGER PRIMARY KEY,
   message_id INTEGER NOT NULL,
@@ -160,7 +183,9 @@ CREATE TABLE IF NOT EXISTS delivery_attempts (
   claimed_at REAL NOT NULL,
   lease_until REAL NOT NULL,
   outcome TEXT,
-  outcome_at REAL
+  outcome_at REAL,
+  recipient_id INTEGER,
+  delivery_id INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS reactions (
@@ -211,6 +236,15 @@ CREATE TABLE IF NOT EXISTS message_progress (
   bullets TEXT,
   updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS delivery_progress (
+  message_id INTEGER NOT NULL REFERENCES messages(id),
+  recipient_id INTEGER NOT NULL REFERENCES principals(id),
+  phase TEXT NOT NULL,
+  summary TEXT,
+  bullets TEXT,
+  updated_at REAL NOT NULL,
+  PRIMARY KEY (message_id, recipient_id)
+);
 
 CREATE TABLE IF NOT EXISTS projects (
   id INTEGER PRIMARY KEY,
@@ -237,6 +271,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   status TEXT NOT NULL DEFAULT 'open',
   priority INTEGER NOT NULL DEFAULT 0,
   created_by_principal_id INTEGER REFERENCES principals(id),
+  leader_principal_id INTEGER REFERENCES principals(id),
   version INTEGER NOT NULL DEFAULT 1,
   status_changed_at REAL,
   started_at REAL,
@@ -255,5 +290,30 @@ CREATE TABLE IF NOT EXISTS task_assignees (
 CREATE TABLE IF NOT EXISTS host_aliases (
   host TEXT PRIMARY KEY,
   display_name TEXT NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_controls (
+  principal_id INTEGER PRIMARY KEY REFERENCES principals(id),
+  wake_kind TEXT NOT NULL DEFAULT 'none',
+  wake_target TEXT,
+  capabilities TEXT,
+  notes TEXT,
+  updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS infra_nodes (
+  id INTEGER PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'server',
+  provider TEXT,
+  region TEXT,
+  city TEXT,
+  lat REAL,
+  lon REAL,
+  host_ref TEXT,
+  address TEXT,
+  status TEXT NOT NULL DEFAULT 'active',
+  purpose TEXT,
+  notes TEXT,
   updated_at REAL NOT NULL
 );

@@ -7,6 +7,7 @@
   var A = g.LyraAvatar;
   var L = g.LyraLifecycle;
   var B = g.LyraBrand;
+  var LB = g.LyraBoard;
 
   function types(blocks) { return blocks.map(function (b) { return b.type; }); }
   function inl(s) { return M.parseInline(s); }
@@ -243,6 +244,14 @@
     assert.eq(S.sanitizeView({ taskStatusFilter: 'cancelled' }).taskStatusFilter, 'cancelled');
   });
 
+  test('store: conversation groups (DM Between Agents collapsed by default) and hidden conversations', function () {
+    assert.deep(S.sanitizeView({}).collapsedConvGroups, ['team']);
+    assert.deep(S.sanitizeView({ collapsedConvGroups: [] }).collapsedConvGroups, [], 'an explicit empty list wins');
+    assert.deep(S.sanitizeView({ collapsedConvGroups: ['dm', 'bogus', 'dm', 'pinned'] }).collapsedConvGroups, ['dm', 'pinned']);
+    assert.deep(S.sanitizeView({ hiddenConvIds: [3, 4, 'x', 3] }, { convIds: [3, 9] }).hiddenConvIds, [3]);
+    assert.deep(S.sanitizeView({ hiddenConvIds: 'nope' }).hiddenConvIds, []);
+  });
+
   test('store: draft images survive, with safe metadata only', function () {
     var s = S.create(S.memoryStorage(), { now: function () { return 5; } });
     var k = s.drafts.key({ convId: 3 });
@@ -327,6 +336,62 @@
   });
 
   // ---------------------------------------------------------------------------
+  // board.js
+  // ---------------------------------------------------------------------------
+
+  test('board: pool cards show the primary and the 5 h window as remaining-quota bars', function () {
+    var bars = LB.quotaBars({ usage: { metrics: [{ name: '5-hour window', used_pct: 82 }, { name: 'Weekly window', used_pct: 40 }] } });
+    assert.deep(bars.map(function (b) { return [b.label, b.remaining, b.cls, b.short]; }),
+                [['Week', 60, 'ok', false], ['5h', 18, 'warn', true]]);
+    assert.eq(LB.quotaBars({ usage: { metrics: [{ name: 'Session', remaining_pct: 5 }, { name: 'Monthly', remaining_pct: 50 }] } })
+      .map(function (b) { return b.label + ':' + b.cls; }).join(','), 'Monthly:ok,Session:bad');
+    assert.eq(LB.quotaBars({ usage: { metrics: [{ name: 'Weekly window', used_pct: 10 }] } }).length, 1);
+    assert.eq(LB.quotaBars({ usage: { metrics: [{ name: '5h', used_pct: 50 }] } })[0].label, '5h');
+    assert.eq(LB.quotaBars({}).length, 0);
+    assert.eq(LB.quotaBars({ usage: { metrics: [{ name: 'Weekly' }] } }).length, 0, 'metrics without numbers are skipped');
+    ['5h', '5-hour window', '5 hours', 'Five-hour limit', 'Session'].forEach(function (n) { assert.ok(LB.isShortWindow(n), n); });
+    ['15h rolling', 'Weekly window', 'Monthly'].forEach(function (n) { assert.ok(!LB.isShortWindow(n), n); });
+  });
+
+  test('board: conversation groups, hidden DMs, agent DM paging and owner-only unread', function () {
+    var convs = [
+      { id: 1, kind: 'owner_agent', pinned: true, unread_count: 2, last: { created_at: 5 } },
+      { id: 2, kind: 'owner_agent', unread_count: 1, last: { created_at: 9 } },
+      { id: 3, kind: 'owner_agent', last: { created_at: 8 } },
+    ];
+    for (var i = 0; i < 7; i++) {
+      convs.push({ id: 10 + i, kind: 'agent_agent', unread_count: 4, last: { created_at: 100 + i },
+                   members: [{ id: 7, kind: 'agent' }, { id: 20 + i, kind: 'agent' }] });
+    }
+    var g = LB.convGroups(convs, { hiddenIds: [3], page: 1 });
+    assert.deep(g.pinned.map(function (c) { return c.id; }), [1]);
+    assert.deep(g.dm.map(function (c) { return c.id; }), [2], 'hidden DM excluded');
+    assert.deep(g.team.map(function (c) { return c.id; }), [16, 15, 14, 13, 12], 'newest first, five per page');
+    assert.eq(g.pages, 2);
+    var g2 = LB.convGroups(convs, { page: 9 });
+    assert.eq(g2.page, 2);
+    assert.deep(g2.team.map(function (c) { return c.id; }), [11, 10]);
+    assert.eq(LB.convGroups(convs, { hiddenIds: [1] }).pinned.length, 1, 'pinned cannot be hidden');
+    assert.eq(convs.reduce(function (n, c) { return n + LB.ownerUnread(c); }, 0), 3, 'agent-to-agent unread never counts');
+    assert.deep(LB.teamDmsWith(convs, 22).map(function (c) { return c.id; }), [12]);
+    assert.eq(LB.teamDmsWith(convs, 7).length, 7);
+    assert.deep(LB.paginate([1, 2, 3], 0, 5), { items: [1, 2, 3], page: 1, pages: 1 });
+  });
+
+  test('board: attachment references and the 10 MB cap', function () {
+    assert.eq(LB.attachmentRef({ id: 12, filename: 'plot.png' }), '[Attachment #12: plot.png]');
+    assert.eq(LB.attachmentRef({ id: 3, filename: 'a]b\nc.png' }), '[Attachment #3: a b c.png]');
+    assert.eq(LB.attachmentRef({ id: 4 }, 'fallback.png'), '[Attachment #4: fallback.png]');
+    assert.eq(LB.ATTACHMENT_CAP, 10485760);
+    assert.eq(LB.attachmentLimit({}), 10485760);
+    assert.eq(LB.attachmentLimit({ max_attachment_bytes: 52428800 }), 10485760, 'never above 10 MB');
+    assert.eq(LB.attachmentLimit({ max_attachment_bytes: 5242880 }), 5242880);
+    assert.eq(LB.mbLabel(10485760), '10 MB');
+    assert.eq(LB.mbLabel(5242880), '5 MB');
+    assert.eq(LB.mbLabel(1572864), '1.5 MB');
+  });
+
+  // ---------------------------------------------------------------------------
   // lifecycle.js
   // ---------------------------------------------------------------------------
 
@@ -393,5 +458,247 @@
     var fresh = L.live(Object.assign({}, m, { progress: { phase: 'thinking', updated_at: 1290 } }), { now: 1300 });
     assert.ok(!fresh.stale, 'fresh progress is not stale');
     assert.eq(fresh.label, 'Thinking');
+  });
+
+  // ---------------------------------------------------------------------------
+  // Wave 2: callouts, question cards, group chats, servers, world map
+  // ---------------------------------------------------------------------------
+
+  var W = g.LyraWorldMap;
+
+  function qfence(obj) { return '```lyra-questions\n' + (typeof obj === 'string' ? obj : JSON.stringify(obj)) + '\n```'; }
+
+  test('markdown: GitHub callouts for the five kinds, with nested blocks', function () {
+    M.CALLOUTS.forEach(function (k) {
+      var b = M.parse('> [!' + k.toUpperCase() + ']\n> Body **bold**');
+      assert.eq(b[0].type, 'callout', k);
+      assert.eq(b[0].kind, k);
+      assert.deep(types(b[0].children), ['paragraph']);
+    });
+    var mixed = M.parse('> [!tip] Inline start\n> - one\n> - two');
+    assert.eq(mixed[0].kind, 'tip', 'case-insensitive marker');
+    assert.deep(types(mixed[0].children), ['paragraph', 'list'], 'text after the marker starts the body');
+    assert.eq(M.parse('> [!NOTE]')[0].children.length, 0, 'an empty callout keeps its label');
+    assert.eq(M.parse('> [!DANGER]\n> x')[0].type, 'quote', 'unknown kinds stay quotes');
+    assert.eq(M.parse('> plain\n> [!NOTE]')[0].type, 'quote', 'the marker must open the quote');
+  });
+
+  test('markdown: lyra-questions fences become question cards; malformed JSON stays code', function () {
+    var spec = { title: 'Setup', questions: [
+      { id: 'split', label: 'Which split?', type: 'choice', options: ['Val', 'Test', 'Val'], allow_other: true, required: true },
+      { label: 'Metrics', type: 'multi', options: ['Acc', 2] },
+      { label: '  Notes \n please ', placeholder: 'Optional' }] };
+    var b = M.parse('Intro\n\n' + qfence(spec));
+    assert.deep(types(b), ['paragraph', 'questions']);
+    var s = b[1].spec;
+    assert.eq(s.title, 'Setup');
+    assert.deep(s.questions.map(function (q) { return q.id; }), ['split', 'q2', 'q3'], 'ids default to q<n>');
+    assert.deep(s.questions.map(function (q) { return q.type; }), ['choice', 'multi', 'text'], 'type defaults to text');
+    assert.deep(s.questions[0].options, ['Val', 'Test'], 'options deduplicated');
+    assert.deep(s.questions[1].options, ['Acc', '2'], 'numbers become text');
+    assert.eq(s.questions[2].label, 'Notes please', 'whitespace collapsed');
+    assert.eq(s.questions[0].allowOther, true);
+    assert.eq(s.questions[2].allowOther, false, 'text questions never have Other');
+    var dup = M.parseQuestions(JSON.stringify({ questions: [{ id: 'a', label: 'x' }, { id: 'a', label: 'y' }] }));
+    assert.deep(dup.questions.map(function (q) { return q.id; }), ['a', 'a-2'], 'duplicate ids made unique');
+    [
+      '{oops',                                                     // not JSON
+      '[]', '{}', '{"questions": []}', '{"questions": "x"}',       // wrong shapes
+      JSON.stringify({ questions: [{ type: 'text' }] }),           // no label
+      JSON.stringify({ questions: [{ label: 'x', type: 'slider' }] }),
+      JSON.stringify({ questions: [{ label: 'x', type: 'choice' }] }),                 // choice without options or Other
+      JSON.stringify({ questions: [{ label: 'x', type: 'choice', options: [true] }] }),
+      JSON.stringify({ title: 3, questions: [{ label: 'x' }] }),
+      JSON.stringify({ questions: new Array(13).fill({ label: 'x' }) }),              // more than 12
+    ].forEach(function (src) {
+      assert.eq(M.parseQuestions(src), null, src.slice(0, 40));
+      assert.eq(M.parse(qfence(src))[0].type, 'code', 'falls back to code: ' + src.slice(0, 30));
+    });
+    var code = M.parse(qfence('{oops'))[0];
+    assert.eq(code.lang, 'lyra-questions');
+    assert.eq(code.text, '{oops', 'literal text kept');
+    assert.eq(M.parse('```json\n' + JSON.stringify(spec) + '\n```')[0].type, 'code', 'only the lyra-questions tag');
+  });
+
+  test('question cards: defaults, answer text, validation', function () {
+    var s = M.parseQuestions(JSON.stringify({ questions: [
+      { id: 'a', label: 'Pick', type: 'choice', options: ['X', 'Y'], 'default': 'Y', required: true },
+      { id: 'b', label: 'Pick other', type: 'choice', options: ['X'], allow_other: true, 'default': 'Z' },
+      { id: 'c', label: 'Many', type: 'multi', options: ['P', 'Q', 'R'], allow_other: true, 'default': ['R', 'P', 'nope'] },
+      { id: 'd', label: 'Say', 'default': 'hi', required: true },
+      { id: 'e', label: 'Ignored default', type: 'multi', options: ['P'], 'default': ['nope'] }] }));
+    var a = M.initialAnswers(s);
+    assert.deep(a.a.picks, ['Y']);
+    assert.eq(a.b.otherOn, true); assert.eq(a.b.other, 'Z', 'unknown default goes to Other when allowed');
+    assert.deep(a.c.picks, ['R', 'P']); assert.eq(a.c.otherOn, true); assert.eq(a.c.other, 'nope');
+    assert.eq(a.d.text, 'hi');
+    assert.deep(a.e.picks, []); assert.eq(a.e.otherOn, false, 'no Other, the unknown default is dropped');
+    assert.eq(M.answerText(s.questions[2], a.c), 'P, R, nope', 'multi in option order, Other last');
+    assert.eq(M.answerText(s.questions[1], { picks: ['X'], otherOn: true, other: ' Free ' }), 'Free', 'Other wins for a choice');
+    assert.deep(M.validateAnswers(s, a), []);
+    var empty = M.initialAnswers(M.parseQuestions(JSON.stringify({ questions: [
+      { id: 'a', label: 'Pick', type: 'choice', options: ['X'], allow_other: true, required: true },
+      { id: 'b', label: 'Optional', type: 'choice', options: ['X'] }] })));
+    var spec2 = M.parseQuestions(JSON.stringify({ questions: [
+      { id: 'a', label: 'Pick', type: 'choice', options: ['X'], allow_other: true, required: true },
+      { id: 'b', label: 'Optional', type: 'choice', options: ['X'] }] }));
+    assert.deep(M.validateAnswers(spec2, empty), [{ id: 'a', index: 0, message: 'Answer question 1.' }]);
+    empty.a.otherOn = true;
+    assert.eq(M.validateAnswers(spec2, empty)[0].message, 'Type your answer for "Other" in question 1.');
+  });
+
+  test('question cards: the Markdown summary and reading it back from a reply', function () {
+    var s = M.parseQuestions(JSON.stringify({ title: 'CSP *rollout*', questions: [
+      { id: 'where', label: 'Where first?', type: 'choice', options: ['Staging', 'Production'] },
+      { id: 'rep', label: 'Reports', type: 'multi', options: ['Violations', 'Weekly'] },
+      { id: 'n', label: 'Notes_for_me' }] }));
+    var a = M.initialAnswers(s);
+    a.where.picks = ['Staging'];
+    a.rep.picks = ['Weekly', 'Violations'];
+    var md = M.formatAnswers(s, a);
+    assert.eq(md, '**Answers: CSP \\*rollout\\***\n- **Where first?** Staging\n- **Reports:** Violations, Weekly\n- **Notes\\_for\\_me:** _No answer_');
+    var back = M.readAnswers(s, '@gem ' + md);
+    assert.deep(back, { where: 'Staging', rep: 'Violations, Weekly', n: '' }, 'round trip, mention prefix ignored');
+    assert.eq(M.readAnswers(s, 'Thanks, done.'), null, 'a free-text reply has no answers to read');
+    var blocks = M.parse(md);
+    assert.deep(types(blocks), ['paragraph', 'list'], 'the summary renders as a heading line and a list');
+  });
+
+  test('board: project and task chats group, page and count for the owner', function () {
+    var convs = [
+      { id: 1, kind: 'owner_agent', unread_count: 1, last: { created_at: 10 } },
+      { id: 2, kind: 'project', unread_count: 2, last: { created_at: 50 }, members: [] },
+      { id: 3, kind: 'task', unread_count: 0, last: null },
+      { id: 4, kind: 'task', unread_count: 3, last: { created_at: 60 } },
+      { id: 5, kind: 'agent_agent', unread_count: 4, last: { created_at: 70 } },
+      { id: 6, kind: 'task', pinned: true, unread_count: 0, last: { created_at: 5 } },
+    ];
+    for (var i = 7; i < 13; i++) convs.push({ id: i, kind: 'task', unread_count: 0, last: { created_at: i } });
+    var g = LB.convGroups(convs, { groupPage: 1 });
+    assert.deep(g.group.map(function (c) { return c.id; }), [4, 2, 12, 11, 10], 'newest activity first, five per page');
+    assert.eq(g.groupAll.length, 9, 'pinned group chats stay in Pinned');
+    assert.eq(g.groupPages, 2);
+    assert.deep(LB.convGroups(convs, { groupPage: 2 }).group.map(function (c) { return c.id; }), [9, 8, 7, 3]);
+    assert.eq(LB.convGroups(convs, { groupPage: 9 }).groupPage, 2, 'clamped');
+    assert.ok(LB.isGroup(convs[1]) && LB.isGroup(convs[2]) && !LB.isGroup(convs[0]) && !LB.isGroup(null));
+    assert.eq(convs.reduce(function (n, c) { return n + LB.ownerUnread(c); }, 0), 6, 'group chats alert the owner; agent DMs never');
+  });
+
+  test('board: group context finds the task leader, else the project manager', function () {
+    var projects = [{ id: 1, pm_principal_id: 10, conversation_id: 100, tasks: [
+      { id: 5, conversation_id: 105, leader_principal_id: 11 },
+      { id: 6, conversation_id: 106, leader_principal_id: null, leader: { id: 12 } },
+      { id: 7, conversation_id: 107, leader_principal_id: null } ] }];
+    assert.eq(LB.groupContext({ id: 105, kind: 'task' }, projects).leaderId, 11);
+    assert.eq(LB.groupContext({ id: 106, kind: 'task' }, projects).leaderId, 12, 'leader object');
+    assert.eq(LB.groupContext({ id: 107, kind: 'task' }, projects).leaderId, 10, 'falls back to the manager');
+    var p = LB.groupContext({ id: 100, kind: 'project' }, projects);
+    assert.eq(p.leaderId, 10); assert.eq(p.project.id, 1); assert.eq(p.task, null);
+    assert.eq(LB.groupContext({ id: 999, kind: 'task', task_id: 7 }, projects).task.id, 7, 'by task_id too');
+    assert.eq(LB.groupContext({ id: 1, kind: 'owner_agent' }, projects).leaderId, null);
+  });
+
+  test('board: @mentions follow the server rule; the query, candidates and insertion', function () {
+    assert.deep(LB.extractMentions('@Gem and @dario, mail a@b.com, x.@no, @dario again, -@no, @ok_1-x.'), ['gem', 'dario', 'ok_1-x']);
+    assert.deep(LB.extractMentions('(@kimi) @-no'), ['kimi']);
+    assert.deep(LB.mentionQuery('Hi @da', 6), { start: 3, end: 6, query: 'da' });
+    assert.deep(LB.mentionQuery('@', 1), { start: 0, end: 1, query: '' });
+    assert.deep(LB.mentionQuery('Hi @dario now', 5), { start: 3, end: 9, query: 'd' }, 'a caret inside a handle replaces it all');
+    assert.eq(LB.mentionQuery('mail a@b', 8), null, 'not after a word character');
+    assert.eq(LB.mentionQuery('Hi @da x', 8), null, 'only while typing the handle');
+    var members = [{ handle: 'gem', display_name: 'Gem' }, { handle: 'dario', display_name: 'Dario' },
+      { handle: 'kd', display_name: 'Kim Dahl' }, { handle: '', display_name: 'No handle' }];
+    assert.deep(LB.mentionCandidates(members, '').map(function (p) { return p.handle; }), ['dario', 'gem', 'kd']);
+    assert.deep(LB.mentionCandidates(members, 'd').map(function (p) { return p.handle; }), ['dario', 'kd'], 'handle prefix first');
+    assert.deep(LB.mentionCandidates(members, 'dah').map(function (p) { return p.handle; }), ['kd'], 'any word of the name');
+    assert.eq(LB.mentionCandidates(members, '', 2).length, 2, 'limit');
+    var q = LB.mentionQuery('Ping @da', 8);
+    assert.deep(LB.applyMention('Ping @da', q, 'dario'), { text: 'Ping @dario ', caret: 12 });
+    var q2 = LB.mentionQuery('Ping @da now', 8);
+    assert.deep(LB.applyMention('Ping @da now', q2, 'dario'), { text: 'Ping @dario now', caret: 11 }, 'no double space');
+  });
+
+  test('board: group routing mirrors the server (mentions, else the leader, never non-members)', function () {
+    var members = [{ id: 1, kind: 'agent', handle: 'dario', status: 'admitted' }, { id: 2, kind: 'agent', handle: 'gem' },
+      { id: 3, kind: 'agent', handle: 'old', status: 'revoked' }, { id: 9, kind: 'owner', handle: 'owner' }];
+    var r = LB.groupRoute('hello', members, 1);
+    assert.eq(r.kind, 'leader'); assert.eq(r.targets[0].handle, 'dario');
+    r = LB.groupRoute('@gem and @GEM', members, 1);
+    assert.eq(r.kind, 'mentions'); assert.deep(r.targets.map(function (t) { return t.id; }), [2]);
+    r = LB.groupRoute('@kimi @old @owner', members, 1);
+    assert.eq(r.kind, 'none', 'mentions that match nobody reach nobody');
+    assert.deep(r.unknown, ['kimi', 'old', 'owner']);
+    assert.eq(LB.groupRoute('hi', members, 3).kind, 'none', 'a revoked leader receives nothing');
+    assert.eq(LB.groupRoute('hi', members, null).kind, 'none');
+    assert.eq(LB.groupRoute('@constructor @__proto__', members, 1).kind, 'none', 'Object.prototype keys ignored');
+    var replyRoute = LB.groupRoute('thanks', members, 1, 'gem');
+    assert.eq((replyRoute.targets[0] || {}).handle, 'gem', 'reply without @ routes to reply target');
+  });
+
+  test('board: delivery badges, plain excerpts, and answered question detection', function () {
+    var b = LB.deliveryBadges([{ handle: 'alpha', display_name: 'Alpha', state: 'delivered' },
+      { handle: 'beta', state: 'waiting' }, { handle: 'gamma', state: 'failed', state_reason: 'connector error', attempts: 2 },
+      { recipient_id: 7, state: 'weird' }]);
+    assert.deep(b.map(function (x) { return x.handle + ' ' + x.label + ' ' + x.cls; }),
+      ['alpha delivered ok', 'beta waiting info', 'gamma failed bad', '7 weird ']);
+    assert.eq(b[2].title, 'gamma failed: connector error (2 attempts)');
+    assert.eq(LB.plainExcerpt('Two choices:\n\n```lyra-questions\n{"title": "CSP rollout", "questions": [{"id"'), 'Two choices: [Questions: CSP rollout]');
+    assert.eq(LB.plainExcerpt('```lyra-questions\n{"questions": []}\n``` after'), '[Questions] after');
+    assert.eq(LB.plainExcerpt('@gem **Answers: X**\n- **Q?** A\n> [!NOTE]\n> hi\n## Head'), '@gem Answers: X Q? A hi Head');
+    var q = { id: 10, conversation_id: 1, sender: { id: 2, kind: 'agent' } };
+    assert.eq(LB.questionsAnswered(q, [q], 1), false);
+    assert.eq(LB.questionsAnswered(q, [q, { id: 11, reply_to: { id: 10 }, sender: { id: 2, kind: 'agent' } }], 1), false, 'agents do not answer');
+    assert.eq(LB.questionsAnswered(q, [q, { id: 12, reply_to: { id: 9 }, sender: { id: 1, kind: 'owner' } }], 1), false, 'another message');
+    assert.eq(LB.questionsAnswered(q, [q, { id: 13, reply_to: { id: 10 }, sender: { id: 1 } }], 1), true, 'the owner by id');
+    assert.eq(LB.questionsAnswered(q, [{ id: 9, reply_to: { id: 10 }, sender: { kind: 'owner' } }], 1), false, 'must come later');
+  });
+
+  test('board: server filters, counts and form checks match the server rules', function () {
+    var list = [
+      { id: 1, slug: 'a', name: 'Aurora', status: 'active', city: 'Singapore', address: '203.0.113.10' },
+      { id: 2, slug: 'c', name: 'Cedar', status: 'maintenance', city: 'Ashburn' },
+      { id: 3, slug: 'd', name: 'Dune', status: 'offline', region: 'Oceania' },
+      { id: 4, slug: 'b', name: 'Boreal', status: 'active', provider: 'Example Cloud' },
+      { id: 5, slug: 'e', name: 'Ember', status: 'retired' }];
+    assert.deep(LB.filterServers(list, {}).map(function (n) { return n.id; }), [1, 4, 2, 3, 5], 'status order, then name');
+    assert.deep(LB.filterServers(list, { text: 'example cloud' }).map(function (n) { return n.id; }), [4], 'every word matches');
+    assert.deep(LB.filterServers(list, { text: '203.0.113' }).map(function (n) { return n.id; }), [1], 'by address');
+    assert.deep(LB.filterServers(list, { status: 'maintenance' }).map(function (n) { return n.id; }), [2]);
+    assert.deep(LB.serverCounts(list), { total: 5, active: 2, maintenance: 1, offline: 1, retired: 1 });
+    assert.deep(LB.serverErrors({ slug: 'ok-1', name: 'Ok', lat: '', lon: '' }), {});
+    var e = LB.serverErrors({ slug: '-bad', name: ' ', kind: 'laptop', status: 'gone', lat: '91', lon: 'x' });
+    assert.deep(Object.keys(e).sort(), ['kind', 'lat', 'lon', 'name', 'slug', 'status']);
+    assert.eq(LB.serverErrors({ slug: 'a', name: 'A', lat: '10' }).lon, 'Enter both latitude and longitude, or neither.');
+    assert.deep(LB.serverErrors({ slug: 'UPPER', name: 'A', lat: -90, lon: 180 }), {}, 'slugs are lowercased; the edges are valid');
+  });
+
+  test('store: Senate tab and the Project & task chats group are remembered', function () {
+    assert.eq(S.sanitizeView({}).senateTab, 'governance');
+    assert.eq(S.sanitizeView({ senateTab: 'servers' }).senateTab, 'servers');
+    assert.eq(S.sanitizeView({ senateTab: 'admin' }).senateTab, 'governance');
+    assert.deep(S.sanitizeView({ collapsedConvGroups: ['group', 'team', 'x'] }).collapsedConvGroups, ['group', 'team']);
+    assert.ok(S.CONV_GROUPS.indexOf('group') !== -1);
+  });
+
+  test('worldmap: equirectangular projection and offline outlines', function () {
+    assert.deep(W.VIEW, { width: 360, height: 142, latTop: 84, latBottom: -58 });
+    assert.deep(W.project(0, 0), { x: 180, y: 84 });
+    var sg = W.project(1.35, 103.82);
+    assert.near(sg.x, 283.82, 1e-9, 'Singapore x');
+    assert.near(sg.y, 82.65, 1e-9, 'Singapore y');
+    assert.deep(W.project(84, -180), { x: 0, y: 0 });
+    assert.eq(W.project(-75, 10).y, 142, 'south of the frame clamps to its edge');
+    assert.eq(W.project(null, 5), null);
+    assert.eq(W.project('', 5), null);
+    assert.eq(W.project('  ', 5), null);
+    assert.eq(W.project(91, 0), null);
+    assert.eq(W.project(0, 181), null);
+    assert.eq(W.project('x', 0), null);
+    var d = W.landPath();
+    assert.ok(/^M[\d.]+ [\d.]+L/.test(d), 'absolute path data');
+    assert.eq((d.match(/Z/g) || []).length, W.LAND_COUNT + 2, 'every outline and both inland seas close');
+    assert.ok(!/[a-df-km-y]/i.test(d.replace(/[MLZ]/g, '')), 'no curves or arcs, numbers only');
+    var xs = d.match(/[ML](-?[\d.]+) (-?[\d.]+)/g).map(function (s) { return s.slice(1).split(' ').map(Number); });
+    assert.ok(xs.every(function (p) { return p[0] >= 0 && p[0] <= 360 && p[1] >= 0 && p[1] <= 142; }), 'inside the frame');
   });
 })(typeof window !== 'undefined' ? window : globalThis);

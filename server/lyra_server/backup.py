@@ -13,9 +13,10 @@ import sqlite3
 
 
 TABLES = ('users', 'principals', 'credentials', 'invites', 'pools', 'presence', 'conversations',
-          'conversation_members', 'messages', 'delivery_attempts', 'reactions', 'events',
-          'attachments', 'message_attachments', 'conversation_reads', 'message_progress',
-          'projects', 'project_members', 'tasks', 'task_assignees', 'host_aliases')
+          'conversation_members', 'messages', 'message_deliveries', 'delivery_attempts', 'reactions',
+          'events', 'attachments', 'message_attachments', 'conversation_reads', 'message_progress',
+          'delivery_progress', 'projects', 'project_members', 'tasks', 'task_assignees',
+          'host_aliases', 'agent_controls', 'infra_nodes')
 
 
 def row_counts(path):

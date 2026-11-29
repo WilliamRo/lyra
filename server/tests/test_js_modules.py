@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlsplit
 SERVER = Path(__file__).resolve().parents[1]
 STATIC = SERVER / 'lyra_server' / 'static'
 JS = SERVER / 'tests' / 'js'
-MODULES = ['brand.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js']
+MODULES = ['brand.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'board.js', 'worldmap.js']
 SCANNED = MODULES + ['app.js']
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
 CHROMES = [
@@ -92,6 +92,50 @@ class StaticHygieneTests(unittest.TestCase):
     for name in SCANNED:
       src = (STATIC / name).read_text(encoding='utf-8')
       self.assertIsNone(re.search(r"setAttribute\(\s*['\"]on", src), name)
+
+  # The board makes no request outside its own origin: no CDN, font, map tile or analytics URL in
+  # any shipped file (the SVG namespace is an identifier, not a request).
+  URL_RE = re.compile(r'(?:https?:|[\'"(\s])//([a-z0-9-]+(?:\.[a-z0-9-]+)+)', re.I)
+  ALLOWED_HOSTS = {'www.w3.org'}
+  WRITING_SCRIPTS = ('CJK', 'HIRAGANA', 'KATAKANA', 'HANGUL', 'BOPOMOFO', 'CYRILLIC', 'ARABIC', 'HEBREW', 'THAI',
+                     'DEVANAGARI', 'FULLWIDTH', 'IDEOGRAPHIC')
+
+  def shipped(self):
+    return [p for p in sorted(STATIC.iterdir()) if p.suffix in ('.js', '.css', '.html', '.svg')]
+
+  def test_static_files_make_no_external_requests(self):
+    for p in self.shipped():
+      src = p.read_text(encoding='utf-8')
+      hosts = {m.group(1).lower() for m in self.URL_RE.finditer(src)} - self.ALLOWED_HOSTS
+      with self.subTest(file=p.name):
+        self.assertEqual(hosts, set())
+        if p.suffix == '.css':
+          self.assertNotIn('url(', src)                 # no remote fonts or images outside vendored KaTeX
+          self.assertNotIn('@import', src)
+      for call in ('fetch(', 'EventSource(', 'XMLHttpRequest', 'WebSocket(', 'sendBeacon('):
+        for m in re.finditer(re.escape(call) + r"\s*['\"`]([^'\"`]*)", src):
+          with self.subTest(file=p.name, call=call):
+            self.assertTrue(m.group(1).startswith('/'), m.group(0))     # same-origin paths only
+
+  def test_index_has_no_inline_handlers_scripts_or_styles(self):
+    src = (STATIC / 'index.html').read_text(encoding='utf-8')
+    self.assertIsNone(re.search(r'\son[a-z]+\s*=', src, re.I))
+    self.assertIsNone(re.search(r'\sstyle\s*=', src, re.I))
+    self.assertNotIn('<style', src)
+    for m in re.finditer(r'<script\b([^>]*)>(.*?)</script>', src, re.S):
+      self.assertIn('src=', m.group(1))                  # every script is an external same-origin file
+      self.assertEqual(m.group(2).strip(), '')
+    self.assertEqual(re.findall(r'<script[^>]*src="([^"]+)"', src)[-2:], ['/static/worldmap.js', '/static/app.js'])
+
+  def test_ui_text_is_english(self):
+    import unicodedata
+    files = self.shipped() + sorted(JS.glob('*.js')) + sorted((JS / 'qa').glob('*.js'))
+    for p in files:
+      src = p.read_text(encoding='utf-8')
+      foreign = sorted({ch for ch in src if ord(ch) > 0x2FF
+                        and any(s in unicodedata.name(ch, '') for s in self.WRITING_SCRIPTS)})
+      with self.subTest(file=p.name):
+        self.assertEqual(foreign, [])
 
   def test_live_csp_allows_katex_style_attributes_only(self):
     d = csp_directives()

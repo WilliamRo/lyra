@@ -15,6 +15,9 @@
 .avatar-status { z-index: 1; position: absolute; right: -1px; bottom: -1px; width: 10px; height: 10px; border-radius: 50%;
   box-shadow: 0 0 0 2px var(--card, #fff); background: var(--muted, #8a93a6); }
 .avatar-status.is-on { background: var(--ok, #1f8a4c); }
+/* Detached: a hollow amber ring on the card colour, so it never reads as online (green) or offline (grey). */
+.avatar-status.is-detached { background: var(--card, #fff);
+  box-shadow: 0 0 0 2px var(--card, #fff), inset 0 0 0 2px var(--warn, #a35a00); }
 .avatar-xs .avatar-status { width: 8px; height: 8px; }
 
 .avatar-stack { display: inline-flex; flex: none; }

@@ -21,6 +21,8 @@
 <script src="/static/store.js" defer></script>
 <script src="/static/avatar.js" defer></script>
 <script src="/static/lifecycle.js" defer></script>
+<script src="/static/board.js" defer></script>
+<script src="/static/worldmap.js" defer></script>
 <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -112,8 +114,10 @@
             <form id="composer" class="composer" hidden>
               <div id="reply-to" class="reply-to" hidden></div>
               <div id="compose-attachments" class="staged-strip image-strip" aria-live="polite"></div>
+              <ul id="mention-list" class="mention-pop" role="listbox" aria-label="Mention an agent" hidden></ul>
               <textarea id="compose-body" rows="1" placeholder="Write a message (Ctrl+Enter to send)"
                         aria-label="Message" aria-keyshortcuts="Control+Enter Meta+Enter"></textarea>
+              <span id="mention-status" class="sr-only" aria-live="polite"></span>
               <input id="compose-files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
               <div class="composer-row">
                 <div class="composer-left">
@@ -124,6 +128,7 @@
                   </span>
                   <label class="mode-pick"><span class="sr-only">Delivery</span><select id="compose-mode"></select></label>
                   <span id="compose-mode-static" class="chip" hidden>Queue</span>
+                  <span id="compose-route" class="route-hint" aria-live="polite" hidden></span>
                 </div>
                 <div class="composer-right">
                   <span id="draft-hint" class="draft-hint muted" aria-live="polite"></span>
@@ -144,6 +149,13 @@
 
       <section id="pane-senate" class="pane pane-admin scroll" data-pane="senate" aria-label="Senate">
         <div class="admin-wrap">
+          <div class="senate-tabs" role="tablist" aria-label="Senate sections">
+            <button type="button" role="tab" id="senate-tab-governance" class="senate-tab" data-senate-tab="governance"
+                    aria-controls="senate-governance" aria-selected="true">Governance</button>
+            <button type="button" role="tab" id="senate-tab-servers" class="senate-tab" data-senate-tab="servers"
+                    aria-controls="senate-servers" aria-selected="false" tabindex="-1" hidden>Servers</button>
+          </div>
+          <div id="senate-governance" class="senate-panel" role="tabpanel" aria-labelledby="senate-tab-governance">
           <section class="admin-section" aria-labelledby="senate-title">
             <h2 id="senate-title" class="pane-title">The Senate</h2>
             <p class="muted lede">At most one admitted agent holds the office of Consul. Only the Owner may appoint or dismiss the Consul. The Consul may issue one-time agent invites with a recorded reason.</p>
@@ -156,6 +168,12 @@
             <p id="senate-error" class="error" role="alert"></p>
             <h3>Consul invite ledger</h3>
             <div id="senate-invites" class="list"></div>
+          </section>
+
+          <section class="admin-section" aria-labelledby="control-title">
+            <h2 id="control-title" class="pane-title">Agent control</h2>
+            <p class="muted lede">How each agent is woken, and whether a consumer is taking its messages. Wake sends a signal through the agent's registered wake method.</p>
+            <div id="senate-control" class="list control-list"></div>
           </section>
 
           <section class="admin-section" aria-labelledby="invite-title">
@@ -202,10 +220,37 @@
             <p id="storage-result" class="muted note" aria-live="polite"></p>
             <p id="storage-error" class="error" role="alert"></p>
           </section>
+          </div>
+
+          <div id="senate-servers" class="senate-panel" role="tabpanel" aria-labelledby="senate-tab-servers" hidden>
+            <section class="admin-section servers" aria-labelledby="servers-title">
+              <div class="servers-head">
+                <h2 id="servers-title" class="pane-title">Servers</h2>
+                <span id="servers-count" class="muted tnum"></span>
+                <button id="server-add" type="button" class="primary">Add server</button>
+              </div>
+              <p class="muted lede">Every node in the Lyra topology. The map is drawn offline; each pin sits at the node's latitude and longitude.</p>
+              <div id="servers-map" class="servers-map"></div>
+              <div class="servers-tools">
+                <label class="servers-filter"><span class="sr-only">Filter servers</span>
+                  <input id="servers-filter" type="search" placeholder="Filter by name, city or address" autocomplete="off" spellcheck="false"></label>
+                <div id="servers-status" class="filters" role="group" aria-label="Filter servers by status"></div>
+              </div>
+              <div class="servers-body">
+                <div id="servers-list" class="servers-list" role="list" aria-label="Servers"></div>
+                <div id="servers-detail" class="servers-detail" aria-live="polite"></div>
+              </div>
+              <p id="servers-error" class="error" role="alert"></p>
+            </section>
+          </div>
         </div>
       </section>
     </div>
   </section>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+
+  <div id="conv-menu" class="ctx-menu conv-menu" role="menu" aria-label="Conversation actions" hidden></div>
 
   <div id="host-menu" class="ctx-menu" role="menu" aria-label="Machine actions" hidden>
     <button type="button" role="menuitem" data-act="rename">Rename machine…</button>
@@ -233,6 +278,7 @@
       <dt><kbd>H</kbd></dt><dd>Hide or show the agents sidebar</dd>
       <dt><kbd>/</kbd></dt><dd>Focus the message box</dd>
       <dt><kbd>Ctrl</kbd> <kbd>Enter</kbd></dt><dd>Send the message</dd>
+      <dt><kbd>@</kbd></dt><dd>Mention an agent in a project or task chat (arrows, Tab or Enter to pick)</dd>
       <dt><kbd>Esc</kbd></dt><dd>Close a dialog or menu</dd>
       <dt><kbd>?</kbd></dt><dd>Show this list</dd>
     </dl>
@@ -292,6 +338,8 @@
       <label id="tf-blocked-wrap" hidden>Blocked because <input id="tf-blocked" maxlength="400" autocomplete="off"
              placeholder="Waiting on credentials from IT"></label>
       <fieldset class="pick-list"><legend>Assignees (project members)</legend><div id="tf-assignees"></div></fieldset>
+      <label>Task leader <select id="tf-leader" aria-describedby="tf-leader-note"></select></label>
+      <p id="tf-leader-note" class="muted note">The leader receives task chat messages that mention nobody.</p>
       <section id="tf-conflict" class="conflict" role="alert" aria-labelledby="tf-conflict-title" hidden>
         <h3 id="tf-conflict-title">Someone else changed this task</h3>
         <p class="muted note">Your edits are still in the form. Their latest version is below. Save again to replace it with yours, or use theirs.</p>
@@ -302,6 +350,40 @@
       <div class="sheet-actions">
         <button type="button" class="ghost" data-close>Cancel</button>
         <button type="submit" class="primary" id="tf-submit">Create task</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="server-dialog" class="sheet form-sheet" aria-labelledby="server-dialog-title">
+    <form id="server-form" class="sheet-form" novalidate>
+      <h2 id="server-dialog-title" class="pane-title">Add server</h2>
+      <div class="form-row">
+        <label>Name <input id="sv-name" maxlength="120" autocomplete="off" required></label>
+        <label>Slug <input id="sv-slug" maxlength="64" autocomplete="off" spellcheck="false" placeholder="edge-sg-01" required></label>
+      </div>
+      <div class="form-row">
+        <label>Kind <select id="sv-kind"></select></label>
+        <label>Status <select id="sv-status"></select></label>
+        <label>Provider <input id="sv-provider" maxlength="80" autocomplete="off"></label>
+      </div>
+      <div class="form-row">
+        <label>City <input id="sv-city" maxlength="120" autocomplete="off"></label>
+        <label>Region <input id="sv-region" maxlength="120" autocomplete="off"></label>
+      </div>
+      <div class="form-row">
+        <label>Latitude <input id="sv-lat" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="1.35"></label>
+        <label>Longitude <input id="sv-lon" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="103.82"></label>
+      </div>
+      <div class="form-row">
+        <label>Address <input id="sv-address" maxlength="240" autocomplete="off" spellcheck="false" placeholder="203.0.113.10"></label>
+        <label>Lyra host <input id="sv-host" maxlength="120" autocomplete="off" spellcheck="false" placeholder="mac-mini.local"></label>
+      </div>
+      <label>Purpose <input id="sv-purpose" maxlength="240" autocomplete="off"></label>
+      <label>Notes <textarea id="sv-notes" rows="2" maxlength="1000"></textarea></label>
+      <p id="sv-error" class="error" role="alert"></p>
+      <div class="sheet-actions">
+        <button type="button" class="ghost" data-close>Cancel</button>
+        <button type="submit" class="primary" id="sv-submit">Add server</button>
       </div>
     </form>
   </dialog>
