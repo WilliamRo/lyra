@@ -2375,8 +2375,8 @@ class StageFiveCAvatarTests(ServerCase):
       self.assertFalse((Path(d) / 'again' / 'lyra.sqlite').exists())
 
   @staticmethod
-  def make_wal_live(db):
-    """Turn `db` into a WAL database whose last committed row exists only in its -wal file."""
+  def make_wal_live(db, sql="INSERT INTO meta(key, value) VALUES ('qa_marker', 'committed in wal')"):
+    """Turn `db` into a WAL database whose last committed change exists only in its -wal file."""
     scratch = db.parent / 'scratch'
     scratch.mkdir()
     src = scratch / db.name
@@ -2385,7 +2385,7 @@ class StageFiveCAvatarTests(ServerCase):
     try:
       conn.execute('PRAGMA journal_mode=WAL')
       conn.execute('PRAGMA wal_autocheckpoint=0')
-      conn.execute("INSERT INTO meta(key, value) VALUES ('qa_marker', 'committed in wal')")
+      conn.execute(sql)
       conn.commit()
       for ext in ('', '-wal', '-shm'):        # copied while open, so nothing is checkpointed yet
         shutil.copy2(str(src) + ext, str(db) + ext)
@@ -2483,6 +2483,38 @@ class StageFiveCAvatarTests(ServerCase):
       assert_restored(db)
       self.assertEqual(sorted(p.name for p in db.parent.iterdir() if not p.name.startswith('lyra.replaced-')),
                        ['avatars', 'lyra.sqlite'])
+
+  def test_restoring_a_displaced_wal_database_keeps_its_committed_rows(self):
+    def owner_name(db):
+      conn = sqlite3.connect(str(db))
+      try:
+        return conn.execute("SELECT display_name FROM principals WHERE kind='owner' ORDER BY id LIMIT 1").fetchone()[0]
+      finally:
+        conn.close()
+    with tempfile.TemporaryDirectory(dir=os.environ.get('LYRA_TEST_TMP')) as d:
+      first = Path(d) / 'first.sqlite'
+      backup.backup(self.settings.db_path, first)
+      live = Path(d) / 'live' / 'lyra.sqlite'
+      backup.restore(first, live)
+      conn = sqlite3.connect(str(live))
+      conn.execute("UPDATE principals SET display_name='Earlier name' WHERE kind='owner'")
+      conn.commit()
+      conn.close()
+      older = Path(d) / 'older.sqlite'
+      backup.backup(live, older)
+      # i. The live database then commits a rename that is still only in its -wal file.
+      self.make_wal_live(live, "UPDATE principals SET display_name='Committed name' WHERE kind='owner'")
+      self.assertEqual(owner_name(older), 'Earlier name')
+      # ii. A forced restore of the older snapshot displaces it, -wal included.
+      backup.restore(older, live, force=True)
+      self.assertEqual(owner_name(live), 'Earlier name')
+      [displaced] = live.parent.glob('lyra.replaced-*[0-9]')
+      self.assertTrue(Path(str(displaced) + '-wal').stat().st_size > 0)
+      # iii. Restoring the displaced copy brings back the rename committed in its WAL.
+      fresh = Path(d) / 'fresh' / 'lyra.sqlite'
+      backup.restore(displaced, fresh)
+      self.assertEqual(owner_name(fresh), 'Committed name')
+      self.assertFalse(Path(str(fresh) + '-wal').exists())
 
   def test_image_paths_are_same_origin_safe_leaves(self):
     o = self.owner()

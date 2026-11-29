@@ -171,7 +171,17 @@ def restore(src, db_path, force=False):
   keep_work = False
   try:
     staged = Path(work) / 'restore.sqlite'
-    shutil.copy2(src, staged)
+    # i. Stage through SQLite's backup API, not a file copy: a source in WAL mode (for example a
+    #    displaced lyra.replaced-<stamp> with its -wal) keeps the rows committed in its WAL.
+    reader = sqlite3.connect(f'file:{src}?mode=ro', uri=True)
+    writer = sqlite3.connect(str(staged))
+    try:
+      reader.backup(writer)
+      writer.execute('PRAGMA journal_mode=DELETE')
+      writer.commit()
+    finally:
+      writer.close()
+      reader.close()
     staged_db = sqlite3.connect(str(staged))
     try:
       packed = staged_db.execute("SELECT 1 FROM sqlite_master WHERE name='backup_image_bytes'").fetchone()
