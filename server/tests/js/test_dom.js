@@ -100,8 +100,8 @@
   // imgpop.js in a real <dialog>
   // ---------------------------------------------------------------------------
 
-  // Same-origin fixture, so the live CSP (img-src 'self') applies unchanged: blue with a light
-  // centre block, the same picture the old canvas data URL drew.
+  // Same-origin fixture (blue with a light centre block, the picture the old canvas data URL
+  // drew), so this suite does not depend on img-src allowing data: URLs.
   function testImage(w, h) {
     return 'fixtures/imgpop-' + w + 'x' + h + '.png';
   }
