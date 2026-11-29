@@ -56,7 +56,7 @@ sys.path.insert(0, str(JS))
 
 from cdp import Chrome, find_chrome  # noqa: E402
 import qa_shots  # noqa: E402
-from qa_board import QAProxy, SeededBoard  # noqa: E402
+from qa_board import QAProxy, SeededBoard, png_bytes  # noqa: E402
 
 
 @unittest.skipUnless(os.environ.get('LYRA_BROWSER_TESTS') == '1' and find_chrome(),
@@ -96,20 +96,20 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['overflow'], [], 'elements crossing their containers')
 
   def test_desktop_board_light(self):
-    self.check(self.run_probe(1440, 900), 'desktop', 87)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A steps
+    self.check(self.run_probe(1440, 900), 'desktop', 89)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 2 Stage 5C
 
   def test_desktop_board_dark(self):
-    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 87, theme='dark')
+    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 89, theme='dark')
 
   def test_phone_board_light(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2)
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 13)
+    self.check(r, 'mobile', 14)
 
   def test_phone_board_dark(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2, theme='dark')
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 13, theme='dark')
+    self.check(r, 'mobile', 14, theme='dark')
 
   def test_initial_load_reads_board_then_conversations_then_events(self):
     # The SSE cursor comes from /board; /conversations must be read after it and the stream opened
@@ -593,6 +593,61 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_right_click_edit_avatar_uploads_a_real_file_and_updates_open_views_without_reload(self):
+    chrome = Chrome().open_page(1440, 900)
+    tmp = tempfile.mkdtemp(prefix='lyra-avatar-', dir=os.environ.get('LYRA_TEST_TMP'))
+    self.addCleanup(shutil.rmtree, tmp, True)
+    small, big = os.path.join(tmp, 'face.png'), os.path.join(tmp, 'huge.png')
+    with open(small, 'wb') as f:
+      f.write(png_bytes(96, 96))
+    with open(big, 'wb') as f:
+      f.write(png_bytes(96, 96) + b'\0' * (600 * 1024))
+    card = ("[...document.querySelectorAll('#roster .agent')].find((a) => a.querySelector('.agent-name').textContent === 'Claude')")
+    def center(expr):
+      return chrome.eval(f"(() => {{ const r = ({expr}).getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()")
+    def click(x, y, button='left'):
+      for t in ('mousePressed', 'mouseReleased'):
+        chrome.send('Input.dispatchMouseEvent', {'type': t, 'x': x, 'y': y, 'button': button, 'clickCount': 1})
+    def choose(path):
+      root = chrome.send('DOM.getDocument', {'depth': 0})['root']['nodeId']
+      node = chrome.send('DOM.querySelector', {'nodeId': root, 'selector': '#av-file'})['nodeId']
+      chrome.send('DOM.setFileInputFiles', {'files': [path], 'nodeId': node})
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                      timeout=20)
+      self.open_chat(chrome, 'Claude')
+      chrome.eval("window.__sameDocument = true")
+      # A real right-click on the agent card opens the menu; a real click opens the dialog.
+      x, y = center(f"{card}.querySelector('.agent-main')")
+      click(x, y, 'right')
+      chrome.wait_for("!document.getElementById('agent-menu').hidden", timeout=3)
+      x, y = center("document.querySelector('#agent-menu [data-act=\"edit-avatar\"]')")
+      click(x, y)
+      chrome.wait_for("document.getElementById('avatar-dialog').open", timeout=3)
+      # Too large: refused in the page, nothing sent.
+      sent = len(self.proxy.qa.uploads)
+      choose(big)
+      chrome.wait_for("document.getElementById('av-error').textContent.indexOf('The limit is 512 KB') !== -1", timeout=3)
+      self.assertEqual(len(self.proxy.qa.uploads), sent)
+      # A real PNG: uploaded once with its type, then the card and the messages already on screen show it.
+      choose(small)
+      chrome.wait_for("document.getElementById('av-image-note').textContent === 'Picture updated.'", timeout=5)
+      self.assertEqual(self.proxy.qa.uploads[-1]['type'], 'image/png')
+      self.assertEqual(self.proxy.qa.uploads[-1]['bytes'], os.path.getsize(small))
+      chrome.wait_for(f"!!{card}.querySelector('img.avatar-img')"
+                      " && [...document.querySelectorAll('#messages .msg:not(.mine):not(.live) > .avatar')]"
+                      ".every((a) => !!a.querySelector('img.avatar-img'))", timeout=5)
+      self.assertEqual(chrome.eval(f"{card}.querySelector('img.avatar-img').getAttribute('src')"), '/static/avatars/kimi.png')
+      self.assertTrue(chrome.eval("window.__sameDocument === true"), 'no reload')
+      self.assertFalse(chrome.eval("[...document.images].some((i) => (i.getAttribute('src') || '').startsWith('data:'))"))
+      # The server really changed: the next board read agrees.
+      board = self.board.owner.call('GET', '/api/v1/board')
+      self.assertEqual(next(a for a in board['agents'] if a['handle'] == 'claude')['avatar'], {'image': '/static/avatars/kimi.png'})
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_sending_from_an_older_window_returns_to_the_live_tail(self):
     chrome = Chrome().open_page(1440, 900)
     msgs = "document.querySelectorAll('#messages .msg:not(.live)')"
@@ -643,10 +698,12 @@ class WiredBoardTests(unittest.TestCase):
                    'desktop-quick-messages', 'mobile-jump-latest', 'mobile-thread-search',
                    # Stage 5A
                    'desktop-cold-open', 'desktop-project-tree', 'desktop-mode-toggle', 'desktop-task-dialog',
-                   'desktop-sign-in', 'phone360-chats-list', 'phone360-question-card', 'phone360-thread', 'phone360-sign-in'):
+                   'desktop-sign-in', 'phone360-chats-list', 'phone360-question-card', 'phone360-thread', 'phone360-sign-in',
+                   # Stage 5C
+                   'desktop-avatar-dialog', 'phone360-avatar-dialog'):
         self.assertIn(f'{view}-{theme}.png', names)
     self.assertIn('favicon-sizes.png', names)
-    self.assertEqual(len(paths), 97)
+    self.assertEqual(len(paths), 101)
     for p in paths:
       data = Path(p).read_bytes()
       self.assertTrue(data.startswith(b'\x89PNG') and len(data) > 10_000, p)

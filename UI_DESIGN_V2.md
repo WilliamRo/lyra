@@ -1,6 +1,6 @@
 # Lyra v2 UI Design: Visual System and Responsive Desktop + Mobile
 
-Status: design for review, 2026-11-28, branch `feat/lyra-v2-ui`; Wave 2 (schema v6) added 2026-11-29 on `feat/stage4-wave2-ui` (section 13); Stage 4F (windowed history, message search, jump links, no Tab cycling) added 2026-11-29 on `feat/stage4f-ux` (section 14); Stage 5A (delivery toggle, phone polish, transcript cache, project and task chat tree, self-host prompt) added 2026-11-29 on `feat/stage5a-ui` (section 15). Baseline: `UI_SPEC_AND_QA.md` (owner research spec, referenced below as "spec"). This document adds the visual system, layouts, component designs and the interaction details the spec leaves open, and it records which parts are already implemented as standalone modules on this branch (section 9).
+Status: design for review, 2026-11-28, branch `feat/lyra-v2-ui`; Wave 2 (schema v6) added 2026-11-29 on `feat/stage4-wave2-ui` (section 13); Stage 4F (windowed history, message search, jump links, no Tab cycling) added 2026-11-29 on `feat/stage4f-ux` (section 14); Stage 5A (delivery toggle, phone polish, transcript cache, project and task chat tree, self-host prompt) added 2026-11-29 on `feat/stage5a-ui` (section 15); Stage 5C UI (edit an agent's name and avatar, live everywhere) on `feat/stage5c-avatar-ui` (section 16). Baseline: `UI_SPEC_AND_QA.md` (owner research spec, referenced below as "spec"). This document adds the visual system, layouts, component designs and the interaction details the spec leaves open, and it records which parts are already implemented as standalone modules on this branch (section 9).
 
 **Design Constitution (section 2.1): every visible surface stays clean and low-noise. It outranks every other section of this document.**
 
@@ -14,7 +14,7 @@ Constraints kept on this branch:
 
 - **Spec:** the v2 contract for layout, state, chat features, agent grouping, Admin & Senate, Projects and QA-01 to QA-28.
 - **Design guidance:** the workspace `frontend-design` skill (two-pass plan and self-critique, avoid templated defaults) and Vercel's `web-design-guidelines` checklist (accessibility, focus, forms, motion, typography, content handling).
-- **Survey of agent-orchestration UIs** (2026-11-28; sources in section 16): Vibe Kanban, Paperclip, Mission Control (builderz-labs), Linear (agent sessions and the March 2026 UI refresh) and the OpenAI Codex app (now documented as part of the ChatGPT desktop app).
+- **Survey of agent-orchestration UIs** (2026-11-28; sources in section 17): Vibe Kanban, Paperclip, Mission Control (builderz-labs), Linear (agent sessions and the March 2026 UI refresh) and the OpenAI Codex app (now documented as part of the ChatGPT desktop app).
 - **Rendering checks:** headless Chrome screenshots of the implemented modules at 1280 px, in dark mode, and at a true 390 x 844 viewport.
 
 ## 2. Design Direction
@@ -367,10 +367,10 @@ The modules still degrade safely: without KaTeX, math shows as TeX source; witho
 - `server/tests/test_js_modules.py` runs with the normal server suite:
   - **Hygiene scan:** no `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, `new Function` or style or event attributes in the modules, plus a check that the vendored KaTeX is present.
   - **Hygiene scan** also covers `app.js`, and a static check pins the live `web.CSP` to `'unsafe-inline'` for style attributes only.
-  - **Engine tests** (`tests/js/test_engine.js`, 54 cases): parser, geometry, storage (theme, sidebar, mutes, draft images), brand, avatar (server formats and image paths) and lifecycle (receipts, the live bubble, server `state` bullets and the `stale` flag), plus the Wave 2 rules (section 13.6), the Stage 4F rules (section 14.6) and the Stage 5A rules (section 15.9). Runs under JavaScriptCore (`jsc` on macOS) or Node (CI).
+  - **Engine tests** (`tests/js/test_engine.js`, 56 cases): parser, geometry, storage (theme, sidebar, mutes, draft images), brand, avatar (server formats and image paths) and lifecycle (receipts, the live bubble, server `state` bullets and the `stale` flag), plus the Wave 2 rules (section 13.6), the Stage 4F rules (section 14.6) the Stage 5A rules (section 15.9) and the Stage 5C rules (section 16.4). Runs under JavaScriptCore (`jsc` on macOS) or Node (CI).
   - **Browser tests** (`tests/js/test_dom.js`, 29 cases, plus the engine cases in the page): set `LYRA_BROWSER_TESTS=1` with Chrome or Chromium installed. Pages are served with the live Lyra CSP header; `tests/js/csp_probe.html` checks KaTeX against each blocked vector. Covers XSS payloads (QA-02), KaTeX and currency (QA-20), wide tables on 390 px (QA-18), the dialog size, wheel anchoring, drag clamping, double-click, keyboard, pinch and double-tap (QA-06, QA-07), focus return, avatars (QA-12), lifecycle (QA-21, QA-22) and persistent drafts (QA-11).
 - `server/tests/test_board_e2e.py` (opt-in with `LYRA_BROWSER_TESTS=1`) runs the wired board end to end. It seeds a real server through the public API (`tests/js/qa_board.py`: hosts with telemetry and an alias, pools with usage and a long duplicated label, Consul, PNG avatars, needs-input, stalled, held and offline agents, every message state including cancelled, an image, pins, a team thread, an orphaned upload, projects with all six task states and a blocked reason) and puts a test-only sign-in proxy in front, which can drop SSE streams. It then drives Chrome over the DevTools pipe (`tests/js/cdp.py`) at 1440 x 900 and at 390 x 844 (touch, DPR 2):
-  - `tests/js/qa/probe.js` runs 86 desktop and 13 phone feature checks with DOM events only, in light and in dark (17 desktop and 2 phone checks are Wave 2, section 13.6; 9 desktop and 1 phone check are Stage 4F, section 14.6; 5 desktop and 2 phone checks are Stage 5A, section 15.9). It also fails on any element that crosses its rail, card or row container. Proxy hooks inject failures, stalls and cursor resets, let seeded agents claim or post messages, and log request timing.
+  - `tests/js/qa/probe.js` runs 89 desktop and 14 phone feature checks with DOM events only, in light and in dark (17 desktop and 2 phone checks are Wave 2, section 13.6; 9 desktop and 1 phone check are Stage 4F, section 14.6; 6 desktop and 2 phone checks are Stage 5A, section 15.9; 2 desktop and 1 phone check are Stage 5C, section 16.4). It also fails on any element that crosses its rail, card or row container. Proxy hooks inject failures, stalls and cursor resets, let seeded agents claim or post messages, and log request timing.
   - Six more tests cover:
     - the load order (board, then conversations, then events);
     - the sidebar clamp with the Projects split at 1100 and 1300 px;
@@ -638,7 +638,36 @@ An image in a posted message keeps click-to-zoom. Where the chat can be written 
 - **@mention:** an engine case lists nine members on a bare `@`; `test_bare_at_lists_every_group_member_and_a_new_member_joins_the_open_chat_live` opens a project chat with six agents in a 520 px tall window, sees all six, adds a seventh while the transcript read is stalled and sees all seven without reopening, then checks with real arrow keys that the list scrolls (not the page) and keeps the highlighted member in view. It fails without the live sync.
 - **Screenshots (97 in all):** cold-open skeleton, project tree, delivery toggle, task dialog selects and the sign-in card on desktop; chats list, question card, thread and sign-in card on a 360 px phone; each in light and dark.
 
-## 16. Survey Notes and References
+## 16. Stage 5C: edit an agent's name and avatar, live everywhere
+
+Branch `feat/stage5c-avatar-ui` off `stage5ab-base` (Project #1, Task #7, UI half). Frontend only; the backend half adds the upload route in parallel. Contract: `PATCH /api/v1/admin/principals/<id>` (`display_name`, `avatar: {icon, color, image}`) and `POST /api/v1/admin/principals/<id>/avatar` (raw PNG, JPEG or WebP body, at most 512 KB, answering `{ok, avatar, url}` with `url` = `/api/v1/avatars/<hash>.<ext>`), both emitting a `principal` event.
+
+### 16.1 Ways in
+
+- **Right-click** on an agent card (or ContextMenu / Shift+F10 on it) opens a small menu: "Edit name & avatar…" and "Message <name>" (arrow keys, Escape returns focus to the card).
+- **Touch:** the agent's drawer has an "Edit name & avatar" button (44 px on touch).
+
+### 16.2 The dialog
+
+- **Preview:** the real avatar renderer on the draft (initials, icon, color or picture) with the name and handle, updated as you type or pick.
+- **Name:** required, 64 characters at most.
+- **Icon and Color:** two radio groups of round swatches (34 px, 44 px on touch): Initials plus the ten preset icons, and Automatic plus the ten palette colors (contrast-checked hues). Arrow keys move the choice; the checked swatch has an accent ring. A picture dims the icon swatches, since it covers them.
+- **Picture:** "Upload image…" picks a file; `LyraBoard.avatarFileProblem` refuses anything but PNG, JPEG or WebP, empty files and files over 512 KB before a byte is sent, with the reason inline. A good file is sent at once as the raw body (`Content-Type` from the file); the answer's avatar (or `url`) becomes the draft picture and the agent's avatar everywhere. There is no local preview of the file: no `data:` or `blob:` URL ever, so `img-src 'self'` holds; the preview shows the server's URL. "Use icon instead" drops the picture from the draft.
+- **Save:** one `PATCH` with what changed: `display_name`, and `avatar` as the draft's `{icon, color, image}` (an avatar without `image` drops the picture; nothing left means the default). Errors stay inline; the dialog closes on success with a short toast.
+
+### 16.3 Live updates
+
+A `principal` event refreshes the board and the conversation list. `applyPrincipals` then copies each agent's current name and avatar into everything already loaded (`LyraBoard.refreshPeople`): message senders and recipients in the open thread, unsent messages, conversation members and the transcript cache. The sidebar card, conversation rows, the thread header, the composer and messages already on screen redraw at once, keeping the reader's scroll position, with no reload. A save or upload in this page applies the same way immediately, before the event arrives. Uploaded pictures are named by content hash, so a new picture is a new URL and never a stale cached image.
+
+### 16.4 Verification
+
+- **Engine (2 new, 56 cases):** the upload guard (types, empty, the 512 KB edge, no SVG) and `refreshPeople` on messages and member lists; `LyraAvatar.imagePath` accepts `/api/v1/avatars/<hash>.png|jpg|jpeg|webp` and shipped `/static/avatars/` pictures, never other hosts, `..` or `data:`.
+- **QA proxy:** until the backend route is on this branch, the test proxy answers the upload with the same contract (type and size checks, then a real `PATCH` with a shipped picture), so the real server emits the real `principal` event and every live path runs end to end.
+- **Probe (2 desktop and 1 phone checks, both themes):** right-click menu and focus, the dialog with live preview and arrow-key swatches, a save that renames the agent in the sidebar, the list, the header and every message on screen; the keyboard menu, the size and type guards sending nothing, one upload that shows on the card, the preview and messages with a server URL, and a full reset; on the phone, the drawer button and 44 px swatches in a dialog that fits.
+- **CDP:** `test_right_click_edit_avatar_uploads_a_real_file_and_updates_open_views_without_reload` uses a real right-click and real files through `DOM.setFileInputFiles`: a 600 KB file is refused without a request, a PNG uploads once with its type and size, the card and open messages show the picture without a reload, and the next board read agrees.
+- **Screenshots (101 in all):** the dialog on desktop and on a 360 px phone, light and dark.
+
+## 17. Survey Notes and References
 
 | Product | Adopted | Avoided |
 | --- | --- | --- |
