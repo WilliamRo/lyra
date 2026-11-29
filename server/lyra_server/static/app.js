@@ -73,7 +73,8 @@ const S = {
   // flight per emoji, coalesced), a sequence per single-message re-read so only the newest commits, the
   // newest re-read's list (latest: { at, reactions }, so an older transcript read never undoes it), and
   // the message whose actions a tap opened.
-  rx: { writes: new Map(), probe: new Map(), latest: new Map(), tapped: null },
+  // readAt: per message, when the newest read already shown started (single-message or transcript).
+  rx: { writes: new Map(), probe: new Map(), latest: new Map(), readAt: new Map(), tapped: null },
   msgMenu: null,
 };
 
@@ -321,7 +322,7 @@ function showLogin() {
   // The ended session's work stops: no resync retries, no requests still in flight.
   stopEvents();
   S.cache.clear();                            // transcripts never outlive the session
-  S.rx.writes.clear(); S.rx.probe.clear(); S.rx.latest.clear(); S.rx.tapped = null;
+  S.rx.writes.clear(); S.rx.probe.clear(); S.rx.latest.clear(); S.rx.readAt.clear(); S.rx.tapped = null;
   const r = S.resync;
   clearTimeout(r.timer);
   r.pending = false; r.inflight = false; r.again = false; r.attempt = 0; r.initial = false; r.dirty = null;
@@ -2225,7 +2226,7 @@ async function loadWindow(query, opts) {
     const again = S.win.reloadAfter;
     S.win = Object.assign(freshWindow(gen), { hasBefore: w.hasBefore, hasAfter: w.hasAfter, total: w.total,
       quietUntil: S.win.quietUntil });
-    S.msgs = freshReactions(r.messages || [], startedAt);
+    S.msgs = freshReactions(r.messages || [], startedAt, r.messages);
     S.msgsConvId = id;
     noteLoaded(S.msgs, id);
     if (o.jumpTo != null) markJump(o.jumpTo);
@@ -2296,7 +2297,7 @@ async function reloadConv(opts) {
     }
     applyConvMeta(r, id);
     const before = lastMsgId();
-    S.msgs = freshReactions(B.mergeMessages(S.msgs, r.messages || []), startedAt);
+    S.msgs = freshReactions(B.mergeMessages(S.msgs, r.messages || []), startedAt, r.messages);   // fresh copies win
     S.win.cached = false;                         // revalidated: read receipts may now go out
     if (typeof r.total_count === 'number') S.win.total = r.total_count;
     noteLoaded(r.messages || [], id);
@@ -2330,7 +2331,9 @@ async function loadEarlier() {
     const box = $('messages');
     const beforeTop = box.scrollTop;
     const beforeHeight = box.scrollHeight;
-    S.msgs = freshReactions(B.mergeMessages(r.messages || [], S.msgs), startedAt);     // copies already loaded are newer: they win
+    const had = new Set(S.msgs.map((x) => x && x.id));
+    S.msgs = freshReactions(B.mergeMessages(r.messages || [], S.msgs), startedAt,     // copies already loaded are newer: they win
+      (r.messages || []).filter((x) => x && !had.has(x.id)));
     w.hasBefore = !!r.has_more_before;
     w.earlierLoaded = true;
     w.loadingBefore = false;
@@ -2359,7 +2362,9 @@ async function loadLater() {
     const startedAt = performance.now();         // newer reaction re-reads win (section 16.3)
     const r = await api('GET', `/api/v1/conversations/${id}/messages?${B.laterQuery(newest)}`);
     if (gen !== S.win.gen || navigation !== S.navigation) return;
-    S.msgs = freshReactions(B.mergeMessages(r.messages || [], S.msgs), startedAt);
+    const had = new Set(S.msgs.map((x) => x && x.id));
+    S.msgs = freshReactions(B.mergeMessages(r.messages || [], S.msgs), startedAt,
+      (r.messages || []).filter((x) => x && !had.has(x.id)));
     w.hasAfter = !!r.has_more_after;
     w.loadingAfter = false;
     noteLoaded(r.messages || [], id);
@@ -2840,9 +2845,13 @@ async function runReactionWrite(convId, mid, emoji, add) {
 // An authoritative list for one message (from a re-read that started at `at`), written to the open
 // thread (if it shows it) and to the cache; settled wishes are now part of it and stop overlaying.
 function commitReactions(convId, mid, reactions, at) {
+  // A transcript or reconnect read of this message that started later has landed: this one is stale.
+  if (B.staleRead(S.rx.readAt, mid, at)) return false;
   const now = performance.now();
   S.rx.latest.forEach((l, id) => { if (now - l.at > 120000) S.rx.latest.delete(id); });
+  S.rx.readAt.forEach((t, id) => { if (now - t > 120000) S.rx.readAt.delete(id); });
   S.rx.latest.set(mid, { at, reactions: reactions.slice() });
+  B.noteRead(S.rx.readAt, [mid], at);
   const per = S.rx.writes.get(mid);
   if (per) {
     per.forEach((w, emoji) => { if (w.settled) per.delete(emoji); });
@@ -2852,10 +2861,16 @@ function commitReactions(convId, mid, reactions, at) {
   paintReactions(mid);
   const entry = S.cache.get(convId);                     // get, not lruGet: an update is not a visit
   if (entry) entry.msgs = B.patchReactions(entry.msgs, mid, reactions);
+  return true;
 }
 
-// A transcript read keeps any newer single-message re-read (B.keepNewerReactions).
-function freshReactions(msgs, startedAt) { return B.keepNewerReactions(msgs, S.rx.latest, startedAt); }
+// A transcript read keeps any newer single-message re-read (B.keepNewerReactions) and, for the messages
+// whose copies it shows (shown: those ids), becomes the newest read, so an older re-read still in
+// flight (say, from before a reconnect) can no longer commit over it.
+function freshReactions(msgs, startedAt, shown) {
+  B.noteRead(S.rx.readAt, (shown || []).map((m) => m && m.id), startedAt);
+  return B.keepNewerReactions(msgs, S.rx.latest, startedAt);
+}
 
 // SSE "reaction" names the message but carries no list: re-read that one message when it is on screen
 // or cached (a cold open reads it anyway).
@@ -2877,7 +2892,12 @@ async function probeReactions(cid, mid) {
     const r = await api('GET', `/api/v1/conversations/${cid}/messages?${B.reactionProbeQuery(mid)}`);
     if (S.rx.probe.get(mid) !== seq) return;             // a newer re-read of this message owns it
     const m = (r.messages || []).find((x) => x && x.id === mid);
-    if (m) commitReactions(cid, mid, m.reactions || [], at);
+    if (m && !commitReactions(cid, mid, m.reactions || [], at)) {
+      // Stale: what is shown came from a newer read. Settled wishes are part of that read too.
+      const per = S.rx.writes.get(mid);
+      if (per) { per.forEach((w, emoji) => { if (w.settled) per.delete(emoji); }); if (!per.size) S.rx.writes.delete(mid); }
+      paintReactions(mid);
+    }
   } catch (_e) {
     if (S.rx.probe.get(mid) !== seq) return;
     // No confirmation: stop overlaying settled wishes (the next event or revalidation re-reads it).
@@ -2955,20 +2975,30 @@ function onMsgKey(ev, m) {
 }
 
 // A thread re-render keeps the keyboard where it was: the same message, pill or quick action.
+// Any control is found again by what it is: a pill by its emoji, a quick action by its act, anything
+// else (Reply, a receipt, a quote, an #id chip) by its class and label, then by its place in the row.
 function rowFocusMark(box) {
   const ae = document.activeElement;
   const row = ae && box.contains(ae) ? ae.closest('.msg[data-msg-id]') : null;
   if (!row || !row.dataset.msgId || ae.closest('.md-q')) return null;
-  const sel = ae === row ? null : ae.dataset.emoji ? `.rx-pill[data-emoji="${CSS.escape(ae.dataset.emoji)}"]`
-    : ae.dataset.act ? `.msg-tools [data-act="${CSS.escape(ae.dataset.act)}"]` : null;
-  return { mid: row.dataset.msgId, sel };
+  if (ae === row) return { mid: row.dataset.msgId };
+  return { mid: row.dataset.msgId, emoji: ae.dataset.emoji || null, act: ae.dataset.act || null,
+    cls: ae.className, label: ae.textContent, index: rowControls(row).indexOf(ae) };
 }
 
 function rowFocusRestore(box, mark) {
   if (!mark || (document.activeElement && document.activeElement !== document.body)) return;
   const row = box.querySelector(`.msg[data-msg-id="${CSS.escape(mark.mid)}"]`);
   if (!row) return;
-  ((mark.sel && row.querySelector(mark.sel)) || row).focus({ preventScroll: true });
+  let el = null;
+  if (mark.emoji) el = row.querySelector(`.rx-pill[data-emoji="${CSS.escape(mark.emoji)}"]`);
+  else if (mark.act) el = row.querySelector(`.msg-tools [data-act="${CSS.escape(mark.act)}"]`);
+  else if (mark.cls !== undefined) {
+    const c = rowControls(row);
+    el = c.find((x) => x.className === mark.cls && x.textContent === mark.label)
+      || (mark.index >= 0 && c[mark.index] && c[mark.index].className === mark.cls ? c[mark.index] : null);
+  }
+  (el || row).focus({ preventScroll: true });
 }
 
 // --- message menu: right-click, the keyboard menu keys, or the "..." hover action ----------------

@@ -831,6 +831,84 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  # --- Stage 5E review round 2 ----------------------------------------------------------------------
+
+  def test_a_re_read_from_before_a_reconnect_never_overwrites_the_reconnect_read(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      cross, row, state = self.open_kimi(chrome)
+      cid = self.board.history['conv']
+      path = f'/api/v1/conversations/{cid}/messages'
+      probe = f'after={cross - 1}&limit=1'
+      # i. Kimi reacts: the SSE re-read of that message reads 1 reaction, and its answer is held.
+      release = self.proxy.qa.hold_next(path)
+      self.board.react('kimi', cross, self.THUMBS)
+      deadline = time.time() + 5
+      while not any(e['path'] == path and e['query'] == probe for e in self.proxy.qa.log) and time.time() < deadline:
+        time.sleep(0.05)
+      self.assertTrue(any(e['path'] == path and e['query'] == probe for e in self.proxy.qa.log), 'the re-read went out')
+      # ii. The stream drops and comes back with a reset (no replay); meanwhile the owner reacts from
+      #     another client, so the reconnect's transcript read shows 2.
+      self.proxy.qa.stall.append({'path': '/api/v1/events', 'ms': 1500, 'count': 1})
+      self.proxy.qa.expected.add('/api/v1/events')
+      self.proxy.qa.reset_next = True
+      chrome.eval("fetch('/__qa/drop-sse').then(() => true)")
+      self.board.react('owner', cross, self.THUMBS)
+      chrome.wait_for(f"{state} === 'true {self.THUMBS}2'", timeout=15)
+      chrome.wait_for("document.getElementById('live').classList.contains('on') && document.getElementById('conn-banner').hidden",
+                      timeout=10)
+      # iii. The old re-read's answer (1 reaction) lands last: it must not commit.
+      release.set()
+      deadline = time.time() + 5
+      while not all(e['end'] for e in self.proxy.qa.log if e['path'] == path and e['query'] == probe) and time.time() < deadline:
+        time.sleep(0.05)
+      time.sleep(1.0)
+      self.assertEqual(chrome.eval(state), f'true {self.THUMBS}2', 'the live thread keeps the reconnect read')
+      # iv. And the cache: leave, then reopen with the revalidation stalled; the warm paint shows 2.
+      self.open_chat(chrome, 'Claude')
+      self.proxy.qa.stall.append({'path': path, 'ms': 1500, 'count': 1})
+      chrome.eval("[...document.querySelectorAll('.conv-row')].find((r) => r.querySelector('.conv-title span').textContent === 'Kimi')"
+                  ".querySelector('.conv-main').click(), true")
+      self.assertEqual(chrome.eval(state), f'true {self.THUMBS}2', 'the warm reopen paints the reconnect read')
+      self.assertEqual(self.kimi_reactions(cross), ['Kimi', 'Owner'])
+    finally:
+      chrome.close()
+
+  def test_a_focused_reply_button_keeps_focus_when_a_new_message_rebuilds_the_thread(self):
+    focused = ("(() => { const a = document.activeElement; const r = a && a.closest('.msg[data-msg-id]');"
+               " return (r ? 'msg:' + r.dataset.msgId + ':' : '') + (a.matches('.msg[data-msg-id]') ? 'row'"
+               " : (a.id || a.dataset.act || a.dataset.emoji || a.textContent)); })()")
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      cross, row, state = self.open_kimi(chrome)
+      chrome.eval("document.activeElement && document.activeElement.blur(), true")
+      self.press(chrome, '/', 'Slash', 191, '/')
+      for _ in range(8):
+        if chrome.eval(focused) == f'msg:{cross}:row':
+          break
+        self.raw(chrome, 'ArrowUp', 'ArrowUp', 38)
+      self.assertEqual(chrome.eval(focused), f'msg:{cross}:row')
+      for _ in range(4):
+        if chrome.eval(focused) == f'msg:{cross}:Reply':
+          break
+        self.raw(chrome, 'ArrowRight', 'ArrowRight', 39)
+      self.assertEqual(chrome.eval(focused), f'msg:{cross}:Reply')
+      # A new message from Kimi rebuilds the thread: focus stays on the same Reply button.
+      before = chrome.eval(f"(window.__oldRow = {row}, true)")
+      self.board.agents['kimi'].call('POST', '/api/v1/messages', {'to': 'owner', 'body': 'Focus QA: a new message rebuilds the thread.'})
+      chrome.wait_for("[...document.querySelectorAll('#messages .msg-body')].some((b) => b.textContent.includes('Focus QA: a new message'))",
+                      timeout=6)
+      self.assertTrue(before and chrome.eval(f"{row} !== window.__oldRow"), 'the thread was rebuilt')
+      self.assertEqual(chrome.eval(focused), f'msg:{cross}:Reply')
+      # Enter now replies (it does not open the message menu).
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for("!document.getElementById('reply-to').hidden", timeout=2)
+      self.assertTrue(chrome.eval("document.getElementById('msg-menu').hidden"))
+      self.assertEqual(chrome.eval(focused), 'compose-body')
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_visual_qa_screenshots(self):
     keep = os.environ.get('LYRA_QA_SHOTS')
     out = keep or tempfile.mkdtemp(prefix='lyra-shots-', dir=os.environ.get('LYRA_TEST_TMP'))

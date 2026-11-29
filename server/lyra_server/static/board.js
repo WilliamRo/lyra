@@ -43,6 +43,8 @@
 //   LyraBoard.overlayReactions(reactions, pending, viewer) -> what to show while a toggle is in flight
 //   LyraBoard.rxWant(entry, desired) / rxDone(entry) -> one write in flight per (message, emoji), coalesced
 //   LyraBoard.keepNewerReactions(msgs, latest, startedAt) -> an older transcript read never undoes a newer re-read
+//   LyraBoard.staleRead(readAt, id, startedAt) / noteRead(readAt, ids, startedAt) -> a re-read older than the
+//     newest transcript or reconnect read of that message never commits
 //   LyraBoard.rowStep(count, index, key) / controlStep(count, index, key) -> the thread's keyboard route
 //   LyraBoard.patchReactions(msgs, messageId, reactions) -> a new list with that message's reactions replaced
 //   LyraBoard.canReact(conv, msg)        -> the viewer may add or remove reactions on this message
@@ -646,6 +648,25 @@
     return out;
   }
 
+  // Reads of one message are ordered by when they started, whichever kind they are (a single-message
+  // re-read or a transcript, reconnect or window read): readAt maps message id -> the start of the newest
+  // read already shown. A read that started earlier is stale for that message and never commits.
+  //   staleRead(readAt, id, startedAt) -> true when a newer read of that message already landed
+  //   noteRead(readAt, ids, startedAt)  -> records a committed read for those ids (keeps the newest)
+  function staleRead(readAt, id, startedAt) {
+    var seen = readAt ? readAt.get(id) : undefined;
+    return seen !== undefined && seen > startedAt;
+  }
+
+  function noteRead(readAt, ids, startedAt) {
+    (ids || []).forEach(function (id) {
+      if (id == null) return;
+      var seen = readAt.get(id);
+      if (seen === undefined || seen < startedAt) readAt.set(id, startedAt);
+    });
+    return readAt;
+  }
+
   // Keyboard route through a thread (no Tab, section 8): rows of messages, and the controls inside one.
   //   rowStep(count, index, key)     -> a row index, 'composer' (Down past the last row, Escape) or null
   //   controlStep(count, index, key) -> a control index, 'row' (Left past the first, Escape) or null
@@ -834,6 +855,8 @@
     rxWant: rxWant,
     rxDone: rxDone,
     keepNewerReactions: keepNewerReactions,
+    staleRead: staleRead,
+    noteRead: noteRead,
     rowStep: rowStep,
     controlStep: controlStep,
     patchReactions: patchReactions,

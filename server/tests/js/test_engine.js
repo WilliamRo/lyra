@@ -1050,4 +1050,19 @@
     assert.eq(LB.controlStep(3, 1, 'End'), 2);
     assert.eq(LB.controlStep(3, 1, 'Enter'), null, 'Enter and Space belong to the button');
   });
+
+  test('board: reads of one message are ordered by start, single-message or transcript alike', function () {
+    var readAt = new Map();
+    assert.ok(!LB.staleRead(readAt, 5, 10), 'nothing shown yet: any read may commit');
+    LB.noteRead(readAt, [5, 6, null], 30);          // a reconnect read that started at 30 landed
+    assert.ok(LB.staleRead(readAt, 5, 20), 'a re-read started at 20 is older: never commits');
+    assert.ok(!LB.staleRead(readAt, 5, 30) && !LB.staleRead(readAt, 5, 40), 'same or newer start may commit');
+    assert.ok(!LB.staleRead(readAt, 7, 1), 'other messages are unaffected');
+    LB.noteRead(readAt, [5], 25);                   // an older read noted late never moves the mark back
+    assert.eq(readAt.get(5), 30);
+    LB.noteRead(readAt, [5], 45);
+    assert.eq(readAt.get(5), 45);
+    assert.ok(!readAt.has(null), 'unsent rows (no id) are skipped');
+    assert.ok(!LB.staleRead(null, 5, 1));
+  });
 })(typeof window !== 'undefined' ? window : globalThis);
