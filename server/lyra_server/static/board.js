@@ -185,12 +185,12 @@
   }
 
   // Mirrors messaging._resolve_group_targets for an owner message: mentioned admitted agent
-  // members, else the leader. kind: 'mentions' | 'leader' | 'none'.
-  function groupRoute(body, members, leaderId) {
+  // members, else the sender of the replied-to message, else the leader. kind: 'mentions' | 'leader' | 'none'.
+  function groupRoute(body, members, leaderId, replyToHandle) {
     var agents = (members || []).filter(function (m) {
       return m.kind === 'agent' && (m.status == null || m.status === 'admitted');
     });
-    var byHandle = {};
+    var byHandle = Object.create(null);
     agents.forEach(function (a) { if (a.handle) byHandle[String(a.handle).toLowerCase()] = a; });
     var mentions = extractMentions(body);
     var targets = [];
@@ -202,6 +202,10 @@
     });
     var leader = agents.filter(function (a) { return a.id === leaderId; })[0] || null;
     if (mentions.length) return { kind: targets.length ? 'mentions' : 'none', targets: targets, unknown: unknown, leader: leader };
+    if (replyToHandle) {
+      var rt = byHandle[String(replyToHandle).toLowerCase()];
+      if (rt) return { kind: 'mentions', targets: [rt], unknown: [], leader: leader, viaReply: true };
+    }
     return { kind: leader ? 'leader' : 'none', targets: leader ? [leader] : [], unknown: [], leader: leader };
   }
 

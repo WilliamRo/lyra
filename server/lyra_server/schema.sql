@@ -236,6 +236,15 @@ CREATE TABLE IF NOT EXISTS message_progress (
   bullets TEXT,
   updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS delivery_progress (
+  message_id INTEGER NOT NULL REFERENCES messages(id),
+  recipient_id INTEGER NOT NULL REFERENCES principals(id),
+  phase TEXT NOT NULL,
+  summary TEXT,
+  bullets TEXT,
+  updated_at REAL NOT NULL,
+  PRIMARY KEY (message_id, recipient_id)
+);
 
 CREATE TABLE IF NOT EXISTS projects (
   id INTEGER PRIMARY KEY,

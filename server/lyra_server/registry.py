@@ -4,6 +4,7 @@
 
 from pathlib import Path
 import json
+import logging
 import math
 import re
 import threading
@@ -12,6 +13,8 @@ import unicodedata
 from . import security
 from .db import dumps, loads
 from .events import ApiError
+
+log = logging.getLogger(__name__)
 
 
 HANDLE_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}$')
@@ -491,11 +494,16 @@ class RegistryMixin:
 
   def _active_progress_row(self, c, pid):
     return c.execute("""
-      SELECT mp.phase, mp.updated_at FROM message_progress mp
-      JOIN messages m ON m.id = mp.message_id
-      WHERE m.recipient_id=? AND mp.phase != 'done'
-      ORDER BY mp.updated_at DESC LIMIT 1
-    """, (pid,)).fetchone()
+      SELECT phase, updated_at FROM (
+        SELECT mp.phase, mp.updated_at FROM message_progress mp
+        JOIN messages m ON m.id = mp.message_id
+        WHERE m.recipient_id=? AND mp.phase != 'done'
+          AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id = m.id)
+        UNION ALL
+        SELECT dp.phase, dp.updated_at FROM delivery_progress dp
+        WHERE dp.recipient_id=? AND dp.phase != 'done'
+      ) ORDER BY updated_at DESC LIMIT 1
+    """, (pid, pid)).fetchone()
 
   def _has_stale_waiting(self, c, pid, now):
     cutoff = now - max(self.settings.consumer_stale_sec, 10)
@@ -559,7 +567,7 @@ class RegistryMixin:
       old_modes = loads(prev['modes'], []) if prev else []
       old_status = loads(prev['status'], {}) if prev else {}
       old_derived = prev['derived_status'] if prev else None
-      was_online = bool(prev and prev['online'] and old_derived != 'detached')
+      was_online = bool(prev and prev['online'])
       self._upsert_presence(c, pid, data, now, online=True)
       if isinstance(data.get('control'), dict):
         self.upsert_agent_control(c, pid, data['control'], now)
@@ -850,7 +858,11 @@ class RegistryMixin:
     if ident.isdigit():
       target = self.db.one("SELECT * FROM principals WHERE id=? AND kind='agent'", (int(ident),))
     else:
-      target = self.db.one("SELECT * FROM principals WHERE handle=? AND kind='agent'", (ident.lower(),))
+      target = self.db.one(
+        "SELECT * FROM principals WHERE handle=? AND kind='agent' "
+        "ORDER BY (status='admitted') DESC, id DESC LIMIT 1",
+        (ident.lower(),),
+      )
     if not target:
       raise ApiError(404, 'no_principal', 'unknown agent')
     if target['status'] != 'admitted':
@@ -952,8 +964,11 @@ class RegistryMixin:
       for entry in items:
         if not isinstance(entry, dict) or not entry.get('slug'):
           continue
-        clean = self._clean_server(entry, slug_required=True)
-        self._upsert_server_row(c, clean, now)
+        try:
+          clean = self._clean_server(entry, slug_required=True)
+          self._upsert_server_row(c, clean, now)
+        except ApiError as exc:
+          log.warning('skipping invalid server entry %r from servers_file: %s', entry.get('slug'), exc.message)
 
   def _server_view(self, r):
     return {

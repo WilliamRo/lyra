@@ -43,7 +43,7 @@ const SERVER_STATUS_LABEL = { active: 'Active', maintenance: 'Maintenance', offl
 const SERVER_KIND_LABEL = { server: 'Server', pc: 'PC', bastion: 'Bastion', proxy: 'Proxy' };
 
 const S = {
-  me: null, board: null, convs: [], conv: null, msgs: [], replyTo: null, view: null,
+  me: null, board: null, convs: [], conv: null, msgs: [], msgsConvId: null, replyTo: null, view: null,
   es: null, lastEventId: null,
   conn: { up: false, attempt: 0, timer: null, tick: null, retryAt: 0, wasDown: false, lastBeat: 0 },
   sending: false, staged: [], navigation: 0, optimistic: [], readInFlight: {},
@@ -1833,6 +1833,7 @@ function leaveConv() {
   S.navigation++;
   S.staged = [];
   S.replyTo = null;
+  S.msgsConvId = null;
   S.receiptNodes.clear();
   $('compose-files').value = '';
   $('compose-error').textContent = '';
@@ -1894,6 +1895,7 @@ async function reloadConv(opts) {
     S.conv.task_id = r.task_id != null ? r.task_id : meta.task_id;
     const before = S.msgs.length ? S.msgs[S.msgs.length - 1].id : 0;
     S.msgs = r.messages || [];
+    S.msgsConvId = id;
     S.optimistic = S.optimistic.filter((o) => !S.msgs.some((m) => m.client_msg_id && m.client_msg_id === o.client_msg_id));
     for (const m of S.msgs) {
       if (m.state === 'failed' && m.recipient && m.recipient.kind === 'agent' && m.failed_at && now() - m.failed_at < FAILED_WINDOW
@@ -2036,10 +2038,16 @@ function isOwnerMsg(m) { return !!(m && m.sender && (m.sender.kind === 'owner' |
 
 // --- question cards (```lyra-questions) ------------------------------------------------
 
-// The owner's later reply to a question message, if any (reply_to.id === msg.id).
-function answerOf(m) {
+// A question card is answered once a later owner reply to this message matches that card's spec.
+function answerForSpec(m, spec) {
   if (!B.questionsAnswered(m, S.msgs, ownerId())) return null;
-  return S.msgs.find((x) => x.reply_to && x.reply_to.id === m.id && x.id > m.id && isOwnerMsg(x)) || null;
+  const replies = S.msgs.filter((x) => x && x.reply_to && x.reply_to.id === m.id
+    && (x.id == null || m.id == null || x.id > m.id) && isOwnerMsg(x));
+  for (const r of replies) {
+    const parsed = MOD.md.readAnswers(spec, r.body || '');
+    if (parsed) return { reply: r, shown: parsed };
+  }
+  return null;
 }
 
 function questionsFor(m) {
@@ -2049,12 +2057,12 @@ function questionsFor(m) {
     const key = `${m.id}:${index}`;
     let q = S.qcards.get(key);
     if (q && q.state === 'submitted') return { state: 'submitted', answers: q.answers, shown: q.shown };
-    const reply = mine ? null : answerOf(m);
-    if (reply) return { state: 'answered', shown: MOD.md.readAnswers(spec, reply.body || '') };
+    const matched = mine ? null : answerForSpec(m, spec);
+    if (matched) return { state: 'answered', shown: matched.shown };
     const writable = !mine && S.conv && !S.conv.read_only && S.conv.kind !== 'agent_agent';
     if (!writable) return { state: 'readonly' };
     if (!q) {
-      q = { state: 'active', answers: MOD.md.initialAnswers(spec), busy: false, error: '', shown: null };
+      q = { state: 'active', answers: MOD.md.initialAnswers(spec), busy: false, error: '', shown: null, clientMsgId: null };
       S.qcards.set(key, q);
     }
     return { state: 'active', answers: q.answers, busy: q.busy, error: q.error,
@@ -2066,16 +2074,18 @@ function questionsFor(m) {
 // Answers go back as a reply to the question message, so reply_to marks the card answered after a
 // reload. In a group chat the reply @mentions the asking agent: replies route by mention there.
 async function submitAnswers(m, spec, q, summary) {
+  const convId = S.conv ? S.conv.id : null;
   const group = B.isGroup(S.conv);
   const asker = m.sender && m.sender.kind === 'agent' && m.sender.handle ? m.sender.handle : null;
   const body = group && asker ? `@${asker} ${summary}` : summary;
   const agent = group ? null : recipientAgent();
   const modes = (agent && agent.presence && agent.presence.modes) || ['queue'];
+  q.clientMsgId = q.clientMsgId || clientId();
   q.busy = true;
   q.error = '';
   try {
     await api('POST', `/api/v1/messages/${m.id}/reply`, { body, mode: modes.includes('queue') ? 'queue' : modes[0],
-      client_msg_id: clientId(), client_sent_at: now() });
+      client_msg_id: q.clientMsgId, client_sent_at: now() });
   } catch (e) {
     q.busy = false;
     q.error = `Not sent: ${e.status ? e.message : 'network error'}. Your answers are kept.`;
@@ -2087,7 +2097,7 @@ async function submitAnswers(m, spec, q, summary) {
   q.shown = {};
   spec.questions.forEach((x) => { q.shown[x.id] = MOD.md.answerText(x, q.answers[x.id]); });
   try { if (await loadConvs()) renderConvList(); } catch (_e) { schedule({ convs: true }); }
-  await reloadConv({ toBottom: true });
+  if (S.conv && S.conv.id === convId) await reloadConv({ toBottom: true });
 }
 
 // --- group chats: per-recipient delivery ---------------------------------------------------
@@ -2128,8 +2138,17 @@ function messageNode(m, ctx) {
   const foot = h('div', { class: 'msg-foot' });
   if (group) {
     if (m.local) foot.append(localState(m));
-    else if ((m.deliveries || []).length) foot.append(deliveryRow(m));
-    else if (mine) foot.append(h('span', { class: 'msg-state', title: 'No @mention and no leader: no agent was notified',
+    else if ((m.deliveries || []).length) {
+      foot.append(deliveryRow(m));
+      if (mine) {
+        if (m.deliveries.some((d) => d.state === 'unconfirmed')) {
+          foot.append(h('button', { type: 'button', class: 'quiet', onclick: () => retryDelivery(m) }, 'Retry'));
+        }
+        if (m.deliveries.some((d) => d.state === 'waiting')) {
+          foot.append(h('button', { type: 'button', class: 'quiet', onclick: () => cancelMessage(m) }, 'Cancel'));
+        }
+      }
+    } else if (mine) foot.append(h('span', { class: 'msg-state', title: 'No @mention and no leader: no agent was notified',
       text: 'Posted, no agent notified' }));
   } else if (mine && m.recipient && m.recipient.kind === 'agent' && MOD.life) {
     const handlers = receiptHandlers(m);
@@ -2412,6 +2431,7 @@ function autoGrow() {
 
 function resolveReply() {
   if (S.replyTo && S.replyTo.pending) {
+    if (!S.conv || S.msgsConvId !== S.conv.id) return;
     const m = S.msgs.find((x) => x.id === S.replyTo.id);
     S.replyTo = m || null;
   }
@@ -2457,7 +2477,9 @@ function renderRoute() {
   const el = $('compose-route');
   if (!inGroup()) { el.hidden = true; clear(el); return; }
   const g = groupInfo();
-  const r = B.groupRoute($('compose-body').value, g.members, g.leaderId);
+  const replyHandle = S.replyTo && !S.replyTo.pending && S.replyTo.sender && S.replyTo.sender.kind === 'agent'
+    ? S.replyTo.sender.handle : null;
+  const r = B.groupRoute($('compose-body').value, g.members, g.leaderId, replyHandle);
   const role = S.conv.kind === 'task' ? 'task leader' : 'project manager';
   clear(el);
   el.hidden = false;
@@ -2585,7 +2607,9 @@ async function onDraftImageError(item, img) {
 function imagesAllowed() {
   if (!inGroup()) return supportsImages(recipientAgent());
   const g = groupInfo();
-  const r = B.groupRoute($('compose-body').value, g.members, g.leaderId);
+  const replyHandle = S.replyTo && !S.replyTo.pending && S.replyTo.sender && S.replyTo.sender.kind === 'agent'
+    ? S.replyTo.sender.handle : null;
+  const r = B.groupRoute($('compose-body').value, g.members, g.leaderId, replyHandle);
   return r.targets.length > 0 && r.targets.every((t) => supportsImages(agentById(t.id)));
 }
 
@@ -3671,7 +3695,14 @@ function renderServerDetail() {
 function selectServer(id, opts) {
   const sv = S.servers;
   sv.selectedId = sv.selectedId === id && !(opts && opts.fromMap) ? null : id;
-  renderServers();
+  const map = document.querySelector('#servers-map .wmap');
+  if (map && MOD.map) MOD.map.mark(map, { selectedId: sv.selectedId, hoverId: sv.hoverId });
+  document.querySelectorAll('.server-row').forEach((r) => {
+    const sel = sv.selectedId != null && r.dataset.id === String(sv.selectedId);
+    r.classList.toggle('is-selected', sel);
+    r.setAttribute('aria-pressed', String(sel));
+  });
+  renderServerDetail();
   const row = document.querySelector(`.server-row[data-id="${id}"]`);
   if (row && opts && opts.fromMap) row.scrollIntoView({ block: 'nearest' });
 }

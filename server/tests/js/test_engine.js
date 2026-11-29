@@ -630,6 +630,9 @@
     assert.deep(r.unknown, ['kimi', 'old', 'owner']);
     assert.eq(LB.groupRoute('hi', members, 3).kind, 'none', 'a revoked leader receives nothing');
     assert.eq(LB.groupRoute('hi', members, null).kind, 'none');
+    assert.eq(LB.groupRoute('@constructor @__proto__', members, 1).kind, 'none', 'Object.prototype keys ignored');
+    var replyRoute = LB.groupRoute('thanks', members, 1, 'gem');
+    assert.eq((replyRoute.targets[0] || {}).handle, 'gem', 'reply without @ routes to reply target');
   });
 
   test('board: delivery badges, plain excerpts, and answered question detection', function () {
@@ -686,6 +689,8 @@
     assert.deep(W.project(84, -180), { x: 0, y: 0 });
     assert.eq(W.project(-75, 10).y, 142, 'south of the frame clamps to its edge');
     assert.eq(W.project(null, 5), null);
+    assert.eq(W.project('', 5), null);
+    assert.eq(W.project('  ', 5), null);
     assert.eq(W.project(91, 0), null);
     assert.eq(W.project(0, 181), null);
     assert.eq(W.project('x', 0), null);

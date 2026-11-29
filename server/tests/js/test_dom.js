@@ -535,6 +535,7 @@
     assert.ok(none.querySelector('.md-q.is-readonly'), 'without a callback the card is a static preview');
     M.renderInto(none, '```lyra-questions\n{broken\n```');
     assert.ok(!none.querySelector('.md-q') && none.querySelector('.md-code-lang').textContent === 'lyra-questions', 'fallback');
+    assert.eq(M.readAnswers({ questions: [{ id: 'x', label: 'X' }] }, '- **constructor** bad'), null);
   });
 
   test('dom avatar: a detached agent gets a hollow amber ring, not the online dot', function () {

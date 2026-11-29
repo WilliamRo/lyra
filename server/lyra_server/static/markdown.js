@@ -527,7 +527,7 @@
     var list = data.questions;
     if (!Array.isArray(list) || !list.length || list.length > Q_MAX) return null;
     if (data.title != null && typeof data.title !== 'string') return null;
-    var seen = {};
+    var seen = Object.create(null);
     var questions = [];
     for (var i = 0; i < list.length; i++) {
       var q = list[i];
@@ -565,7 +565,7 @@
 
   // Defaults: a matching option is picked; anything else goes to "Other" when allowed.
   function initialAnswers(spec) {
-    var out = {};
+    var out = Object.create(null);
     ((spec && spec.questions) || []).forEach(function (q) {
       var a = emptyAnswer();
       var d = q['default'];
@@ -636,9 +636,9 @@
   // Inverse of formatAnswers for a reply already sent: { id: text } or null when nothing matches.
   function readAnswers(spec, body) {
     if (!spec || typeof body !== 'string') return null;
-    var byLabel = {};
+    var byLabel = Object.create(null);
     spec.questions.forEach(function (q) { byLabel[labelKey(q.label)] = q.id; });
-    var out = {};
+    var out = Object.create(null);
     var found = 0;
     body.split('\n').forEach(function (line) {
       var m = /^\s*-\s+\*\*(.+?)\*\*\s?(.*)$/.exec(line);

@@ -1403,8 +1403,8 @@ class SenateAndConsulTests(ServerCase):
       self.assertEqual(db.one('SELECT host FROM presence')[0], 'original')
       self.assertEqual(db.one('SELECT body FROM messages WHERE id=12')[0], 'original message')
       self.assertEqual(tuple(db.one('SELECT pinned,pinned_at FROM conversations')), (0, None))
-      for table in ('conversation_reads', 'message_progress', 'projects', 'project_members', 'tasks', 'task_assignees',
-                    'host_aliases', 'message_deliveries', 'agent_controls', 'infra_nodes'):
+      for table in ('conversation_reads', 'message_progress', 'delivery_progress', 'projects', 'project_members',
+                    'tasks', 'task_assignees', 'host_aliases', 'message_deliveries', 'agent_controls', 'infra_nodes'):
         self.assertEqual(db.all(f'SELECT * FROM {table}'), [])
       if version == 3:
         self.assertEqual(tuple(db.one('SELECT * FROM message_attachments')), (12, 9, 0))
@@ -1469,7 +1469,7 @@ class Stage4BackendTests(ServerCase):
 
   def test_consumer_liveness_marks_stale_waiter_detached_and_reactivates_on_claim(self):
     o = self.owner()
-    a = self.agent(o, 'dennis')
+    a = self.agent(o, 'worker')
     self.checkin(a, status={'busy': False, 'attached': True})
     self.assertTrue(self.app.presence_view(a.pid)['online'])
     self.assertEqual(self.app.presence_view(a.pid)['effective_status'], 'idle')
@@ -1481,6 +1481,11 @@ class Stage4BackendTests(ServerCase):
     self.assertFalse(pv['online'])
     self.assertEqual(pv['effective_status'], 'detached')
     self.assertFalse(pv['consumer_active'])
+    # Routine check-ins while still detached must not append duplicate presence events
+    ev_before = self.app.events.latest_id()
+    self.clock.advance(15)
+    self.checkin(a, status={'busy': False, 'attached': True})
+    self.assertEqual(self.app.events.latest_id(), ev_before)
     # Claiming records consumer activity and restores honest online working -> idle state after reply
     claimed = self.api(a, 'POST', 'deliveries/claim?wait=0')
     self.assertIsNotNone(claimed['lease_id'])
@@ -1496,9 +1501,9 @@ class Stage4BackendTests(ServerCase):
 
   def test_agent_control_consul_wake_and_servers_rbac(self):
     o = self.owner()
-    consul = self.agent(o, 'gem')
+    consul = self.agent(o, 'consul')
     self.api(o, 'POST', 'senate/consul', {'principal_id': consul.pid})
-    dev = self.agent(o, 'dario')
+    dev = self.agent(o, 'contractor')
     self.checkin(consul)
     self.checkin(dev)
     res = self.api(dev, 'PUT', 'me/control', {'wake_kind': 'tmux', 'wake_target': 'dev:0', 'notes': 'pane'})
@@ -1512,7 +1517,7 @@ class Stage4BackendTests(ServerCase):
     ctrls = self.api(consul, 'GET', 'consul/agents/controls')['agents']
     d_ctrl = next(x for x in ctrls if x['id'] == dev.pid)
     self.assertEqual(d_ctrl['control']['wake_kind'], 'tmux')
-    woke = self.api(consul, 'POST', 'consul/agents/dario/wake', {'reason': 'pick up task'})
+    woke = self.api(consul, 'POST', 'consul/agents/contractor/wake', {'reason': 'pick up task'})
     self.assertTrue(woke['woken'])
     self.assertEqual(woke['control']['wake_target'], 'dev:0')
 
@@ -1520,29 +1525,32 @@ class Stage4BackendTests(ServerCase):
     self.api(dev, 'GET', 'servers', None, 403)
     self.api(dev, 'POST', 'servers', {'slug': 'x', 'name': 'X'}, 403)
     created = self.api(o, 'POST', 'servers', {
-      'slug': 'home-mini', 'name': 'Home Mini', 'kind': 'pc', 'provider': 'local',
+      'slug': 'edge-controller', 'name': 'Edge Controller', 'kind': 'pc', 'provider': 'local',
       'region': 'cn-hz', 'city': 'Hangzhou', 'lat': 30.27, 'lon': 120.15,
-      'host_ref': 'HomeMini.local', 'address': '192.168.1.50', 'purpose': 'Controller',
+      'host_ref': 'edge-node-01.example.test', 'address': '198.51.100.50', 'purpose': 'Controller',
     })['server']
-    self.assertEqual(created['slug'], 'home-mini')
+    self.assertEqual(created['slug'], 'edge-controller')
     self.api(consul, 'PATCH', f"servers/{created['id']}", {'status': 'maintenance'})
     listed = self.api(consul, 'GET', 'servers')['servers']
-    self.assertEqual((len(listed), listed[0]['status'], listed[0]['address']), (1, 'maintenance', '192.168.1.50'))
+    self.assertEqual((len(listed), listed[0]['status'], listed[0]['address']), (1, 'maintenance', '198.51.100.50'))
     self.api(dev, 'PATCH', f"servers/{created['id']}", {'name': 'leak'}, 403)
     self.api(dev, 'DELETE', f"servers/{created['id']}", None, 403)
     self.api(o, 'DELETE', f"servers/{created['id']}")
     self.assertEqual(self.api(o, 'GET', 'servers')['servers'], [])
 
-    # Verify servers_file bootstrap loads infra_nodes on Lyra startup
+    # Verify servers_file bootstrap loads valid entries and skips invalid ones
     from lyra_server.config import Settings
     from lyra_server.core import Lyra
     sd = Path(tempfile.mkdtemp(prefix='lyra-servers-file-'))
     sf = sd / 'servers.json'
-    sf.write_text(json.dumps({'servers': [{'slug': 'edge-1', 'name': 'Edge 1', 'kind': 'server', 'address': '10.0.0.5'}]}))
+    sf.write_text(json.dumps({'servers': [
+      {'slug': 'edge-1', 'name': 'Edge 1', 'kind': 'server', 'address': '203.0.113.5'},
+      {'slug': 'bad slug!', 'name': 'Invalid'},
+    ]}))
     app2 = Lyra(Settings(data_dir=str(sd), servers_file=str(sf)))
     try:
       seeded = app2.list_servers(None, True)['servers']
-      self.assertEqual([(s['slug'], s['address']) for s in seeded], [('edge-1', '10.0.0.5')])
+      self.assertEqual([(s['slug'], s['address']) for s in seeded], [('edge-1', '203.0.113.5')])
     finally:
       app2.db.close()
       shutil.rmtree(sd, ignore_errors=True)
@@ -1580,8 +1588,10 @@ class Stage4BackendTests(ServerCase):
     self.assertEqual(c_a['message']['id'], m1['id'])
     self.api(alpha, 'POST', f"deliveries/{c_a['lease_id']}/delivered", {})
     self.assertEqual(self.app.message_view(m1['id'])['state'], 'delivered')
+    self.api(alpha, 'POST', f"messages/{m1['id']}/reply", {'body': 'On it'})
 
-    # Multi-@mention fans out independent deliveries to both alpha & beta
+    # Multi-@mention fans out independent deliveries, SSE events, per-recipient progress & partial retry
+    ev_before = self.app.events.latest_id()
     m2 = self.api(o, 'POST', f'conversations/{p_conv_id}/messages', {
       'body': 'Team check @alpha and @beta please review',
     })['message']
@@ -1590,9 +1600,32 @@ class Stage4BackendTests(ServerCase):
     ca2 = self.api(alpha, 'POST', 'deliveries/claim?wait=0')
     self.api(alpha, 'POST', f"deliveries/{ca2['lease_id']}/delivered", {})
     self.assertEqual(self.app.message_view(m2['id'])['state'], 'waiting')
+    # Both alpha & beta have isolated working progress in delivery_progress & presence
+    self.api(alpha, 'PUT', f"messages/{m2['id']}/progress", {'phase': 'working', 'summary': 'Alpha working'})
+    self.assertEqual(self.app.presence_view(alpha.pid)['effective_status'], 'working')
+    # Beta acks unconfirmed while alpha is delivered; message_state SSE event emits and owner can retry!
     cb2 = self.api(beta, 'POST', 'deliveries/claim?wait=0')
-    self.api(beta, 'POST', f"deliveries/{cb2['lease_id']}/delivered", {})
+    ev_mid = self.app.events.latest_id()
+    self.api(beta, 'POST', f"deliveries/{cb2['lease_id']}/unconfirmed", {'reason': 'partial ack'})
+    self.assertTrue(any(ev['type'] == 'message_state' and ev['payload'].get('id') == m2['id']
+                        for ev in self.app.events.since(ev_mid)))
+    self.api(o, 'POST', f"admin/messages/{m2['id']}/retry", {})
+    cb2_retry = self.api(beta, 'POST', 'deliveries/claim?wait=0')
+    self.api(beta, 'POST', f"deliveries/{cb2_retry['lease_id']}/delivered", {})
+    self.assertEqual(self.app.presence_view(beta.pid)['effective_status'], 'working')
+    # Alpha posting back clears only alpha's progress while beta stays working
+    self.api(alpha, 'POST', f"messages/{m2['id']}/reply", {'body': 'Alpha done'})
+    self.assertEqual(self.app.presence_view(alpha.pid)['effective_status'], 'idle')
+    self.assertEqual(self.app.presence_view(beta.pid)['effective_status'], 'working')
+    self.api(beta, 'POST', f"messages/{m2['id']}/reply", {'body': 'Beta done'})
     self.assertEqual(self.app.message_view(m2['id'])['state'], 'delivered')
+
+    # Replying to a non-leader agent's message in group chat without @ routes back to that agent (@beta)
+    beta_msg = self.api(beta, 'POST', f'conversations/{t_conv_id}/messages', {'body': 'Need clarification'})['message']
+    o_rep = self.api(o, 'POST', f"messages/{beta_msg['id']}/reply", {'body': 'Clarified'})['message']
+    self.assertEqual([d['handle'] for d in o_rep['deliveries']], ['beta'])
+    cr_b = self.api(beta, 'POST', 'deliveries/claim?wait=0')
+    self.api(beta, 'POST', f"deliveries/{cr_b['lease_id']}/delivered", {})
 
     # Agent post without @ delivers immediately with 0 targets (no bounce)
     m3 = self.api(alpha, 'POST', f'conversations/{t_conv_id}/messages', {'body': 'Done on my side'})['message']
@@ -1609,6 +1642,13 @@ class Stage4BackendTests(ServerCase):
     self.api(o, 'POST', f'conversations/{t_conv_id}/messages', {'body': 'Continue once @alpha'})
     m_ok = self.api(alpha, 'POST', f'conversations/{t_conv_id}/messages', {'body': 'Back on track'})['message']
     self.assertEqual(m_ok['state'], 'delivered')
+
+    # Removing an agent cancels its pending group deliveries cleanly and blocks further posts
+    m_rem = self.api(o, 'POST', f'conversations/{t_conv_id}/messages', {'body': '@beta still pending'})['message']
+    self.assertEqual([d['handle'] for d in m_rem['deliveries']], ['beta'])
+    self.api(pm, 'PATCH', f"tasks/{task['id']}", {'assignee_ids': [alpha.pid]})
+    self.assertEqual(self.app.message_view(m_rem['id'])['state'], 'cancelled')
+    self.api(beta, 'POST', f'conversations/{t_conv_id}/messages', {'body': 'after removal'}, 403)
 
   def test_v5_to_v6_migration_backfills_group_chats_and_task_leaders(self):
     d = Path(tempfile.mkdtemp(prefix='lyra-migrate-v5-'))

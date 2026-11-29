@@ -833,10 +833,10 @@ dialog.help { padding: 1.1rem 1.2rem; }
 /* Senate Servers: offline map, filters, the node list and the selected node. */
 .servers-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: .3rem .7rem; margin-bottom: .3rem; }
 .servers-head > button { margin-left: auto; align-self: center; }
-.servers-map { position: relative; overflow: hidden; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--map-sea);
+.servers-map { position: relative; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--map-sea);
   padding: .55rem; }
 .wmap { position: relative; width: 100%; aspect-ratio: 360 / 142; }
-.wmap-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.wmap-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; border-radius: calc(var(--r-card) - 3px); overflow: hidden; }
 .wmap-grid line { stroke: var(--map-grid); stroke-width: 1; vector-effect: non-scaling-stroke; }
 .wmap-equator { stroke: var(--map-grid); stroke-width: 1.4; vector-effect: non-scaling-stroke; }
 .wmap-land { fill: var(--map-land); stroke: var(--map-coast); stroke-width: .7; stroke-linejoin: round; vector-effect: non-scaling-stroke; }

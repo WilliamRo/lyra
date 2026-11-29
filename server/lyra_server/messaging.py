@@ -83,7 +83,7 @@ class MessagingMixin:
 
   # --- send and reply ------------------------------------------------------
 
-  def _resolve_group_targets(self, c, conv, sender, mentions):
+  def _resolve_group_targets(self, c, conv, sender, mentions, reply_to_id=None):
     rows = c.execute(
       'SELECT p.* FROM conversation_members cm JOIN principals p ON p.id=cm.principal_id '
       "WHERE cm.conversation_id=? AND p.kind='agent' AND p.status='admitted' AND p.id != ? "
@@ -96,8 +96,16 @@ class MessagingMixin:
       t = by_handle.get(h)
       if t and all(x['id'] != t['id'] for x in targets):
         targets.append(t)
-    if targets or sender['kind'] != 'owner' or mentions:
+    if targets or mentions:
       return targets
+    if reply_to_id is not None:
+      orig = c.execute('SELECT sender_id FROM messages WHERE id=?', (reply_to_id,)).fetchone()
+      if orig:
+        for r in rows:
+          if r['id'] == orig['sender_id']:
+            return [r]
+    if sender['kind'] != 'owner':
+      return []
     leader_id = None
     if conv['kind'] == 'task' and conv['task_id']:
       trow = c.execute('SELECT leader_principal_id, project_id FROM tasks WHERE id=?',
@@ -211,7 +219,7 @@ class MessagingMixin:
           raise ApiError(422, 'bad_mode', 'mode must be queue or jump')
         self._check_group_limits(c, conv, sender, now)
         mentions = _extract_mentions(body)
-        targets = self._resolve_group_targets(c, conv, sender, mentions)
+        targets = self._resolve_group_targets(c, conv, sender, mentions, reply_to_id=reply_to_id)
         for target in targets:
           if ids and not self.recipient_supports_images(target['id']):
             raise ApiError(422, 'recipient_no_images',
@@ -240,13 +248,21 @@ class MessagingMixin:
           )
         self.bind_attachments(c, ids, cur.lastrowid, sender['id'])
         if sender['kind'] == 'agent':
+          active_dp = c.execute(
+            """SELECT dp.message_id FROM delivery_progress dp JOIN messages m ON m.id=dp.message_id
+               WHERE m.conversation_id=? AND dp.recipient_id=? AND dp.phase!='done'""",
+            (conv['id'], sender['id']),
+          ).fetchall()
+          for row in active_dp:
+            c.execute("UPDATE delivery_progress SET phase='done', updated_at=? WHERE message_id=? AND recipient_id=?",
+                      (now, row[0], sender['id']))
+            self.events.append(c, 'message_progress', id=row[0], conversation_id=conv['id'],
+                               recipient_id=sender['id'], phase='done')
           active = c.execute(
-            """SELECT p.message_id FROM message_progress p JOIN messages m
-               ON m.id=p.message_id LEFT JOIN message_deliveries md
-               ON md.message_id=m.id AND md.recipient_id=?
-               WHERE m.conversation_id=? AND p.phase!='done'
-                 AND (m.recipient_id=? OR md.recipient_id=?)""",
-            (sender['id'], conv['id'], sender['id'], sender['id']),
+            """SELECT p.message_id FROM message_progress p JOIN messages m ON m.id=p.message_id
+               WHERE m.conversation_id=? AND m.recipient_id=? AND p.phase!='done'
+                 AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id)""",
+            (conv['id'], sender['id']),
           ).fetchall()
           for row in active:
             c.execute("UPDATE message_progress SET phase='done', updated_at=? WHERE message_id=?",
@@ -345,20 +361,35 @@ class MessagingMixin:
       m = c.execute('SELECT recipient_id, conversation_id FROM messages WHERE id=?', (mid,)).fetchone()
       if not m:
         raise ApiError(404, 'no_message', 'unknown message')
-      if m['recipient_id'] != actor['id']:
-        has_deliv = c.execute('SELECT 1 FROM message_deliveries WHERE message_id=? AND recipient_id=?',
-                              (mid, actor['id'])).fetchone()
-        if not has_deliv:
+      has_deliv_tbl = c.execute('SELECT 1 FROM message_deliveries WHERE message_id=? LIMIT 1', (mid,)).fetchone()
+      if has_deliv_tbl:
+        if not c.execute('SELECT 1 FROM message_deliveries WHERE message_id=? AND recipient_id=?',
+                         (mid, actor['id'])).fetchone():
           raise ApiError(403, 'not_recipient', 'only the recipient can update progress')
-      prev = c.execute('SELECT phase FROM message_progress WHERE message_id=?', (mid,)).fetchone()
-      c.execute("""INSERT INTO message_progress VALUES (?,?,?,?,?) ON CONFLICT(message_id) DO UPDATE SET
-          phase=excluded.phase, summary=excluded.summary, bullets=excluded.bullets, updated_at=excluded.updated_at""",
-                (mid, phase, summary, dumps(bullets) if bullets is not None else None, now))
-      last_emit = self._progress_emit_at.get(mid, 0.0)
-      if prev is None or prev['phase'] != phase or (now - last_emit) >= 2.0:
-        self.events.append(c, 'message_progress', id=mid, conversation_id=m['conversation_id'], phase=phase)
-        self._progress_emit_at[mid] = now
-        emit = True
+        prev = c.execute('SELECT phase FROM delivery_progress WHERE message_id=? AND recipient_id=?',
+                         (mid, actor['id'])).fetchone()
+        c.execute("""INSERT INTO delivery_progress VALUES (?,?,?,?,?,?) ON CONFLICT(message_id, recipient_id) DO UPDATE SET
+            phase=excluded.phase, summary=excluded.summary, bullets=excluded.bullets, updated_at=excluded.updated_at""",
+                  (mid, actor['id'], phase, summary, dumps(bullets) if bullets is not None else None, now))
+        throttle_key = (mid, actor['id'])
+        last_emit = self._progress_emit_at.get(throttle_key, 0.0)
+        if prev is None or prev['phase'] != phase or (now - last_emit) >= 2.0:
+          self.events.append(c, 'message_progress', id=mid, conversation_id=m['conversation_id'],
+                             recipient_id=actor['id'], phase=phase)
+          self._progress_emit_at[throttle_key] = now
+          emit = True
+      else:
+        if m['recipient_id'] != actor['id']:
+          raise ApiError(403, 'not_recipient', 'only the recipient can update progress')
+        prev = c.execute('SELECT phase FROM message_progress WHERE message_id=?', (mid,)).fetchone()
+        c.execute("""INSERT INTO message_progress VALUES (?,?,?,?,?) ON CONFLICT(message_id) DO UPDATE SET
+            phase=excluded.phase, summary=excluded.summary, bullets=excluded.bullets, updated_at=excluded.updated_at""",
+                  (mid, phase, summary, dumps(bullets) if bullets is not None else None, now))
+        last_emit = self._progress_emit_at.get(mid, 0.0)
+        if prev is None or prev['phase'] != phase or (now - last_emit) >= 2.0:
+          self.events.append(c, 'message_progress', id=mid, conversation_id=m['conversation_id'], phase=phase)
+          self._progress_emit_at[mid] = now
+          emit = True
     if emit:
       self.events.notify()
     return {'ok': True, 'progress': {'phase': phase, 'summary': summary, 'bullets': bullets,
@@ -490,6 +521,9 @@ class MessagingMixin:
   def _progress_view(self, mid):
     row = self.db.one("SELECT phase,summary,bullets,updated_at FROM message_progress WHERE message_id=? AND phase!='done'", (mid,))
     if not row:
+      row = self.db.one("SELECT phase,summary,bullets,updated_at FROM delivery_progress WHERE message_id=? AND phase!='done' "
+                        'ORDER BY updated_at DESC LIMIT 1', (mid,))
+    if not row:
       return None
     return {**dict(row), 'bullets': loads(row['bullets']),
             'stale': bool(self.now() - row['updated_at'] > self.settings.progress_stale_sec)}
@@ -606,20 +640,21 @@ class MessagingMixin:
       new_state, reason = 'delivered', None
     else:
       new_state, reason = 'failed', 'all deliveries failed'
-    cur = c.execute('SELECT state, conversation_id FROM messages WHERE id=?', (mid,)).fetchone()
-    if not cur or cur['state'] == new_state:
+    cur = c.execute('SELECT state, state_reason, conversation_id FROM messages WHERE id=?', (mid,)).fetchone()
+    if not cur:
       return
-    if new_state == 'delivered':
-      c.execute("UPDATE messages SET state='delivered', state_reason=NULL, delivered_at=COALESCE(delivered_at, ?) WHERE id=?",
-                (now, mid))
-    elif new_state == 'failed':
-      c.execute("UPDATE messages SET state='failed', state_reason=?, failed_at=COALESCE(failed_at, ?) WHERE id=?",
-                (reason, now, mid))
-    elif new_state == 'cancelled':
-      c.execute("UPDATE messages SET state='cancelled', state_reason=?, cancelled_at=COALESCE(cancelled_at, ?) WHERE id=?",
-                (reason, now, mid))
-    else:
-      c.execute('UPDATE messages SET state=?, state_reason=? WHERE id=?', (new_state, reason, mid))
+    if cur['state'] != new_state or cur['state_reason'] != reason:
+      if new_state == 'delivered':
+        c.execute("UPDATE messages SET state='delivered', state_reason=NULL, delivered_at=COALESCE(delivered_at, ?) WHERE id=?",
+                  (now, mid))
+      elif new_state == 'failed':
+        c.execute("UPDATE messages SET state='failed', state_reason=?, failed_at=COALESCE(failed_at, ?) WHERE id=?",
+                  (reason, now, mid))
+      elif new_state == 'cancelled':
+        c.execute("UPDATE messages SET state='cancelled', state_reason=?, cancelled_at=COALESCE(cancelled_at, ?) WHERE id=?",
+                  (reason, now, mid))
+      else:
+        c.execute('UPDATE messages SET state=?, state_reason=? WHERE id=?', (new_state, reason, mid))
     self.events.append(c, 'message_state', id=mid, state=new_state, reason=reason,
                        conversation_id=cur['conversation_id'])
 
@@ -735,15 +770,28 @@ class MessagingMixin:
         raise ApiError(404, 'no_message', 'unknown message')
       if not admin and not self._is_member(c, m['conversation_id'], viewer['id']):
         raise ApiError(403, 'not_member', 'you are not in this conversation')
-      attempts = c.execute('SELECT lease_id, claimed_at, lease_until, outcome, outcome_at '
+      attempts = c.execute('SELECT lease_id, claimed_at, lease_until, outcome, outcome_at, recipient_id '
                            'FROM delivery_attempts WHERE message_id=? ORDER BY id', (mid,)).fetchall()
-      prog = c.execute('SELECT phase, summary, bullets, updated_at FROM message_progress WHERE message_id=?',
-                       (mid,)).fetchone()
-      reply = c.execute(
-        'SELECT id, created_at, delivered_at FROM messages WHERE conversation_id=? AND id>? '
-        'AND (reply_to_id=? OR sender_id=?) ORDER BY id LIMIT 1',
-        (m['conversation_id'], mid, mid, m['recipient_id']),
-      ).fetchone()
+      has_delivs = c.execute('SELECT 1 FROM message_deliveries WHERE message_id=? LIMIT 1', (mid,)).fetchone()
+      if has_delivs:
+        prog = c.execute(
+          "SELECT phase, summary, bullets, updated_at FROM delivery_progress WHERE message_id=? "
+          "ORDER BY (phase != 'done') DESC, updated_at DESC LIMIT 1", (mid,),
+        ).fetchone()
+        reply = c.execute(
+          'SELECT id, created_at, delivered_at FROM messages WHERE conversation_id=? AND id>? '
+          'AND (reply_to_id=? OR sender_id IN (SELECT recipient_id FROM message_deliveries WHERE message_id=?)) '
+          'ORDER BY id LIMIT 1',
+          (m['conversation_id'], mid, mid, mid),
+        ).fetchone()
+      else:
+        prog = c.execute('SELECT phase, summary, bullets, updated_at FROM message_progress WHERE message_id=?',
+                         (mid,)).fetchone()
+        reply = c.execute(
+          'SELECT id, created_at, delivered_at FROM messages WHERE conversation_id=? AND id>? '
+          'AND (reply_to_id=? OR sender_id=?) ORDER BY id LIMIT 1',
+          (m['conversation_id'], mid, mid, m['recipient_id']),
+        ).fetchone()
     def _ms(start, end):
       if start is None or end is None:
         return None
@@ -807,9 +855,12 @@ class MessagingMixin:
           answered = c.execute("""SELECT 1 FROM messages WHERE conversation_id=? AND sender_id=? AND id>?
               AND (reply_to_id=? OR recipient_id IN (SELECT id FROM principals WHERE kind='owner')) LIMIT 1""",
                                (m['conversation_id'], agent['id'], m['id'], m['id'])).fetchone()
-          if not answered and c.execute("INSERT OR IGNORE INTO message_progress(message_id,phase,updated_at) "
-                                        "VALUES (?,'thinking',?)", (m['id'], now)).rowcount:
-            self.events.append(c, 'message_progress', id=m['id'], conversation_id=m['conversation_id'], phase='thinking')
+          if not answered and c.execute(
+            "INSERT OR IGNORE INTO delivery_progress(message_id, recipient_id, phase, updated_at) "
+            "VALUES (?, ?, 'thinking', ?)", (m['id'], agent['id'], now),
+          ).rowcount:
+            self.events.append(c, 'message_progress', id=m['id'], conversation_id=m['conversation_id'],
+                               recipient_id=agent['id'], phase='thinking')
         elif outcome == 'unconfirmed':
           c.execute("UPDATE message_deliveries SET state='unconfirmed', state_reason=?, lease_id=NULL, "
                     'lease_until=NULL WHERE id=?',
@@ -852,18 +903,34 @@ class MessagingMixin:
 
   def retry(self, mid):
     """Owner-initiated retry of an unconfirmed message; marked so agents can de-duplicate."""
+    now = self.now()
+    cap = max(0, int(self.settings.max_attempts) - 1)
     with self.db.tx() as c:
       m = c.execute('SELECT * FROM messages WHERE id=?', (mid,)).fetchone()
       if not m:
         raise ApiError(404, 'no_message', 'unknown message')
-      if m['state'] != 'unconfirmed':
+      has_unconfirmed_deliv = c.execute(
+        "SELECT 1 FROM message_deliveries WHERE message_id=? AND state='unconfirmed' LIMIT 1", (mid,),
+      ).fetchone() is not None
+      if m['state'] != 'unconfirmed' and not has_unconfirmed_deliv:
         raise ApiError(409, 'not_unconfirmed', 'only unconfirmed messages can be retried')
-      c.execute("UPDATE message_deliveries SET state='waiting', state_reason='owner retry', retry=1, "
-                "lease_id=NULL, lease_until=NULL WHERE message_id=? AND state='unconfirmed'", (mid,))
-      c.execute("UPDATE messages SET state='waiting', state_reason='owner retry', retry=1, "
-                'lease_id=NULL, lease_until=NULL, created_at=created_at WHERE id=?', (mid,))
-      self.events.append(c, 'message_state', id=mid, state='waiting', reason='owner retry',
-                         conversation_id=m['conversation_id'])
+      if has_unconfirmed_deliv:
+        c.execute(
+          "UPDATE message_deliveries SET state='waiting', state_reason='owner retry', retry=1, "
+          'attempts=MIN(attempts, ?), lease_id=NULL, lease_until=NULL WHERE message_id=? AND '
+          "state='unconfirmed'",
+          (cap, mid),
+        )
+        c.execute("UPDATE messages SET retry=1 WHERE id=?", (mid,))
+        self._sync_group_message_state(c, mid, now)
+      else:
+        c.execute(
+          "UPDATE messages SET state='waiting', state_reason='owner retry', retry=1, "
+          'attempts=MIN(attempts, ?), lease_id=NULL, lease_until=NULL, created_at=created_at WHERE id=?',
+          (cap, mid),
+        )
+        self.events.append(c, 'message_state', id=mid, state='waiting', reason='owner retry',
+                           conversation_id=m['conversation_id'])
     self.events.notify()
     self.delivery_cv_notify()
     return {'ok': True}
@@ -898,7 +965,7 @@ class MessagingMixin:
     return len(rows) + len(drows), lapsed
 
   def sweep_progress(self, c, now):
-    """Close active progress rows when all targeted recipients go offline or exceed progress_ttl_sec."""
+    """Close active progress rows when the target agent goes offline or exceeds progress_ttl_sec."""
     checkin_cutoff = now - self.settings.checkin_ttl_sec
     progress_cutoff = now - self.settings.progress_ttl_sec
     rows = c.execute("""
@@ -907,27 +974,32 @@ class MessagingMixin:
       JOIN messages m ON m.id = mp.message_id
       LEFT JOIN presence pr ON pr.principal_id = m.recipient_id
       WHERE mp.phase != 'done'
-        AND (
-          (mp.phase != 'input_required' AND mp.updated_at < ?)
-          OR (
-            NOT EXISTS (
-              SELECT 1 FROM message_deliveries md JOIN presence dpr ON dpr.principal_id = md.recipient_id
-              WHERE md.message_id = m.id AND dpr.online = 1 AND dpr.last_checkin_at >= ?
-            )
-            AND NOT EXISTS (
-              SELECT 1 FROM presence pr2
-              WHERE pr2.principal_id = m.recipient_id AND pr2.online = 1 AND pr2.last_checkin_at >= ?
-                AND NOT EXISTS (SELECT 1 FROM message_deliveries md2 WHERE md2.message_id = m.id)
-            )
-          )
-        )
-    """, (progress_cutoff, checkin_cutoff, checkin_cutoff)).fetchall()
+        AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id = m.id)
+        AND ((mp.phase != 'input_required' AND mp.updated_at < ?)
+             OR pr.principal_id IS NULL OR pr.online = 0
+             OR pr.last_checkin_at IS NULL OR pr.last_checkin_at < ?)
+    """, (progress_cutoff, checkin_cutoff)).fetchall()
     for r in rows:
       c.execute("UPDATE message_progress SET phase='done', updated_at=? WHERE message_id=?",
                 (now, r['message_id']))
       self.events.append(c, 'message_progress', id=r['message_id'],
                          conversation_id=r['conversation_id'], phase='done')
-    return len(rows)
+    drows = c.execute("""
+      SELECT dp.message_id, dp.recipient_id, m.conversation_id
+      FROM delivery_progress dp
+      JOIN messages m ON m.id = dp.message_id
+      LEFT JOIN presence pr ON pr.principal_id = dp.recipient_id
+      WHERE dp.phase != 'done'
+        AND ((dp.phase != 'input_required' AND dp.updated_at < ?)
+             OR pr.principal_id IS NULL OR pr.online = 0
+             OR pr.last_checkin_at IS NULL OR pr.last_checkin_at < ?)
+    """, (progress_cutoff, checkin_cutoff)).fetchall()
+    for r in drows:
+      c.execute("UPDATE delivery_progress SET phase='done', updated_at=? WHERE message_id=? AND recipient_id=?",
+                (now, r['message_id'], r['recipient_id']))
+      self.events.append(c, 'message_progress', id=r['message_id'],
+                         conversation_id=r['conversation_id'], recipient_id=r['recipient_id'], phase='done')
+    return len(rows) + len(drows)
 
   def waiting_counts(self, pid):
     counts = {'waiting': 0, 'unconfirmed': 0}

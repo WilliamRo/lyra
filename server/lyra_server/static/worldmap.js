@@ -253,9 +253,11 @@
   ];
 
   function project(lat, lon) {
+    if (lat === null || lon === null || lat === undefined || lon === undefined) return null;
+    if ((typeof lat === 'string' && !lat.trim()) || (typeof lon === 'string' && !lon.trim())) return null;
     var la = Number(lat);
     var lo = Number(lon);
-    if (lat === null || lon === null || lat === undefined || lon === undefined || !isFinite(la) || !isFinite(lo)) return null;
+    if (!isFinite(la) || !isFinite(lo)) return null;
     if (Math.abs(la) > 90 || Math.abs(lo) > 180) return null;
     var y = VIEW.latTop - la;
     return { x: lo + 180, y: Math.max(0, Math.min(VIEW.height, y)) };

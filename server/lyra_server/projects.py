@@ -59,10 +59,21 @@ class ProjectsMixin:
     if owner:
       wanted.add(owner['id'])
     existing = {r[0] for r in c.execute('SELECT principal_id FROM conversation_members WHERE conversation_id=?', (cid,))}
+    removed = existing - wanted
     c.executemany('INSERT OR IGNORE INTO conversation_members(conversation_id, principal_id) VALUES (?, ?)',
                   ((cid, pid) for pid in wanted - existing))
-    c.executemany('DELETE FROM conversation_members WHERE conversation_id=? AND principal_id=?',
-                  ((cid, pid) for pid in existing - wanted))
+    if removed:
+      c.executemany('DELETE FROM conversation_members WHERE conversation_id=? AND principal_id=?',
+                    ((cid, pid) for pid in removed))
+      marks = c.execute(
+        f'SELECT md.id, md.message_id FROM message_deliveries md JOIN messages m ON m.id=md.message_id '
+        f"WHERE m.conversation_id=? AND md.state='waiting' AND md.recipient_id IN ({','.join('?' * len(removed))})",
+        (cid, *removed),
+      ).fetchall()
+      for d in marks:
+        c.execute("UPDATE message_deliveries SET state='cancelled', state_reason='removed from chat', "
+                  'cancelled_at=?, lease_id=NULL, lease_until=NULL WHERE id=?', (now, d['id']))
+        self._sync_group_message_state(c, d['message_id'], now)
     return cid
 
   def projects_view(self, project_id=None):
