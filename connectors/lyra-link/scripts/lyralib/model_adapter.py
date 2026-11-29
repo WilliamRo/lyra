@@ -215,11 +215,14 @@ def _alive_hook(paths_or_claim, now=None, started=None, job_handle=None):
   return rec if rec is not None and _tree_alive(rec, job_handle) else None
 
 
-def kill_hook(paths_or_claim, started=None, then=None, job_handle=None):
+def kill_hook(paths_or_claim, started=None, then=None, job_handle=None, job_name=None):
   """Stop a recorded hook's whole tree (killpg on POSIX, TerminateJobObject on Windows) and wait
   until none of it is left. `then()` runs between the signal and the wait (stopping a still-running
-  runner lets the killed hook be reaped). True when nothing of the hook is left running."""
+  runner lets the killed hook be reaped). True when nothing of the hook is left running.
+  With the job this call holds (Windows), the job is checked even when no record was written."""
   rec = _alive_hook(paths_or_claim, started=started, job_handle=job_handle)
+  if rec is None and job_handle is not None and os.name == 'nt' and switch_runner.job_active(job_name, job_handle):
+    rec = {'pid': None, 'job': job_name}
   if rec is None:
     if then:
       then()
@@ -336,7 +339,7 @@ def _run_switch(spec, paths, job, gate, on_spawn, work, work_dir, desired_model,
   result = None if stalled else store.read_json(paths['result'])
   if isinstance(result, dict):
     # The runner waited for the whole tree; anything still left is stopped before settling.
-    if not kill_hook({'hook_pid': paths['hook_pid']}, job_handle=job_handle):
+    if not kill_hook({'hook_pid': paths['hook_pid']}, job_handle=job_handle, job_name=spec.get('job_name')):
       return {'ok': False, 'interrupted': True, 'unstopped': True, 'model': None, 'effort': None,
               'error': 'the switch hook left processes that could not be stopped'}
     finish(None)
@@ -345,7 +348,8 @@ def _run_switch(spec, paths, job, gate, on_spawn, work, work_dir, desired_model,
   #      record is kept until its whole tree is verified gone; then the caller reconciles what may
   #      already have taken effect (`interrupted`). If it cannot be stopped, nothing is cleared,
   #      so recovery and turn admission keep waiting for it (`unstopped`).
-  stopped = kill_hook({'hook_pid': paths['hook_pid']}, then=stop_runner if stalled else None, job_handle=job_handle)
+  stopped = kill_hook({'hook_pid': paths['hook_pid']}, then=stop_runner if stalled else None, job_handle=job_handle,
+                      job_name=spec.get('job_name'))
   why = 'switch runner stalled' if stalled else 'switch runner exited without a result'
   if not stopped:
     return {'ok': False, 'interrupted': True, 'unstopped': True, 'model': None, 'effort': None,

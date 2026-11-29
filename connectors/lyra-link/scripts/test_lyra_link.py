@@ -854,6 +854,73 @@ class ModelAdapterTests(Base):
       job.close()
     self.assertFalse(switch_runner.job_active(name), 'a closed job is gone')
 
+  def test_a_failed_hook_record_in_the_runner_never_starts_the_hook(self):
+    started_marker, release = Path(self.tmp) / 'hook-started', Path(self.tmp) / 'release-nospace'
+    runtime = Path(self.tmp) / 'runtime-nospace.txt'
+    runtime.write_text('model-a', encoding='utf-8')
+    hook = self.py('import os, sys, time\n'
+                   'open(sys.argv[1], "w").write("started")\n'
+                   'while not os.path.exists(sys.argv[2]):\n'
+                   '  time.sleep(0.02)\n'
+                   'open(sys.argv[3], "w").write(os.environ["LYRA_DESIRED_MODEL"])\n') + [
+      str(started_marker), str(release), str(runtime)]
+    # The real runner, with one ENOSPC when it writes the hook record right after starting the gate.
+    flaky = Path(self.tmp) / 'flaky_runner.py'
+    flaky.write_text(
+      'import errno, sys\n'
+      f'sys.path.insert(0, {str(Path(model_adapter.__file__).resolve().parent)!r})\n'
+      'import switch_runner\n'
+      'real, state = switch_runner.write_result, {"failed": False}\n'
+      'def write_result(path, value):\n'
+      '  if path.endswith(".hook_pid") and not state["failed"]:\n'
+      '    state["failed"] = True\n'
+      '    raise OSError(errno.ENOSPC, "No space left on device")\n'
+      '  return real(path, value)\n'
+      'switch_runner.write_result = write_result\n'
+      'sys.exit(switch_runner.main(sys.argv[1]))\n', encoding='utf-8')
+    rid = 'mc_nospace_runner'
+    def gates():
+      if os.name != 'posix':
+        return []
+      out = subprocess.run(['ps', '-axo', 'pid=,command='], capture_output=True, text=True).stdout
+      return [line for line in out.splitlines() if '--gate' in line and f'{rid}.spec' in line]
+    mc = model_adapter.ModelControl(
+      'worker', {'switch_cmd': hook}, discover=lambda cfg, **kw: dict(self.OFFERED),
+      turn_lock=lambda: activity.turn_lock(SELF),
+      current_status=lambda: {'model': runtime.read_text(encoding='utf-8').strip(), 'effort': 'high'})
+    c, at_ack = FakeModelClient(), {}
+    c.on_ack = lambda status: at_ack.setdefault(status, gates())
+    with patch.object(model_adapter, 'RUNNER', flaky):
+      mc.after_checkin(c, self.directive(rid), busy=False, sent_catalog=False)
+    self.assertEqual([a[1] for a in c.acks], ['applying', 'failed'])
+    self.assertIn('No space left on device', c.acks[-1][4])
+    self.assertEqual(at_ack['failed'], [], 'no gate or hook process is left when failed is reported')
+    self.assertFalse(started_marker.exists(), 'the hook never started')
+    # i. The next prompt is admitted at once; releasing the blocker changes nothing.
+    started = time.monotonic()
+    self.prompt_hook()
+    self.assertLess(time.monotonic() - started, 5)
+    release.write_text('go', encoding='utf-8')
+    time.sleep(0.5)
+    self.assertEqual(runtime.read_text(encoding='utf-8').strip(), 'model-a')
+    self.assertFalse(started_marker.exists())
+    self.prompt_hook('Stop')
+
+  def test_the_gate_never_runs_the_hook_without_go(self):
+    from lyralib import switch_runner
+    marker = Path(self.tmp) / 'gate-ran'
+    spec = Path(self.tmp) / 'gate.spec'
+    spec.write_text(json.dumps({'argv': self.py('import sys; open(sys.argv[1], "w").write("x")') + [str(marker)]}),
+                    encoding='utf-8')
+    for stdin in (b'', b'nope\n'):                 # a runner that died first (EOF), or anything but go
+      proc = subprocess.run([sys.executable, '-B', switch_runner.__file__, '--gate', str(spec)], input=stdin,
+                            capture_output=True)
+      self.assertEqual(proc.returncode, 125)
+      self.assertFalse(marker.exists())
+    proc = subprocess.run([sys.executable, '-B', switch_runner.__file__, '--gate', str(spec)], input=b'go\n',
+                          capture_output=True)
+    self.assertEqual((proc.returncode, marker.read_text(encoding='utf-8')), (0, 'x'))
+
   def test_daemon_reports_the_catalog_and_waits_for_turn_end(self):
     store.write_json(store.link_path('worker'), {'status': 'linked', 'claude_pid': SELF})
     path = self.write('catalog.json', self.OFFERED)

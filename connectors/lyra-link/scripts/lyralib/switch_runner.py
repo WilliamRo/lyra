@@ -6,11 +6,13 @@
 #   gone, so no new turn starts while a switch can still take effect.
 #   The hook starts only after the controller confirms it recorded this runner
 #   (confirm_path). Its whole process tree is tracked, not just its first pid:
-#   on POSIX the hook leads its own process group (recorded as pgid); on
-#   Windows it is born inside a named Job Object through a small gate process
-#   that joins the job before it runs the hook. The runner waits for the whole
-#   group or job to end (within the time limit) before it writes the result.
-#   Standard library only; it never imports lyralib.
+#   the runner starts a gate process (its own process group on POSIX; on
+#   Windows assigned to the controller's named Job Object), records it, and
+#   only then writes "go" on the gate's stdin. The gate then becomes the hook
+#   (exec on POSIX, so pid == pgid; a child inside the job on Windows). If
+#   anything fails before "go", the gate's tree is stopped and the hook never
+#   runs. The runner waits for the whole group or job to end (within the time
+#   limit) before it writes the result. Standard library only.
 # =============================================================================
 
 import json
@@ -192,35 +194,47 @@ def write_result(path, value):
       os.unlink(tmp)
 
 
-def _start_posix(spec, env):
-  proc = subprocess.Popen(spec['argv'], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, start_new_session=True)
-  write_result(spec['hook_pid_path'], {'pid': proc.pid, 'pgid': proc.pid, 'group': True})
-  return proc, None
-
-
-def _start_windows(spec, spec_path, env):
-  """Open the controller's job, then start a gate process, put it in the job, and only then let it
-  run the hook: every process of the hook is born inside the job."""
-  job = Job.open(spec['job_name'])
+def _start(spec, spec_path, env):
+  """Start the gate, register it (job membership on Windows, then the hook record), and only then
+  tell it to run the hook. Any failure before that stops the gate's whole tree and re-raises."""
+  job = Job.open(spec['job_name']) if os.name == 'nt' else None
   try:
-    job.kill_on_close()             # if the controller and this runner both die, the tree dies too
-    ready = spec['hook_pid_path'] + '.ready'
-    proc = subprocess.Popen([sys.executable, '-B', os.path.abspath(__file__), '--wait-job', ready, spec_path],
-                            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            creationflags=getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0))
-    try:
-      job.assign(proc)
-    except OSError:
-      proc.kill()
-      proc.wait()
-      raise
-    write_result(spec['hook_pid_path'], {'pid': proc.pid, 'job': spec['job_name']})
-    write_result(ready, 'ready')
-    return proc, job
+    if job is not None:
+      job.kill_on_close()           # if the controller and this runner both die, the tree dies too
+      group = {'creationflags': getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)}
+    else:
+      group = {'start_new_session': True}
+    proc = subprocess.Popen([sys.executable, '-B', os.path.abspath(__file__), '--gate', spec_path], env=env,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **group)
   except BaseException:
-    job.close()
+    if job is not None:
+      job.close()
     raise
+  try:
+    if job is not None:
+      job.assign(proc)
+      record = {'pid': proc.pid, 'job': spec['job_name']}
+    else:
+      record = {'pid': proc.pid, 'pgid': proc.pid, 'group': True}
+    write_result(spec['hook_pid_path'], record)
+    proc.stdin.write(b'go\n')       # registered: only now may the gate become the hook
+    proc.stdin.flush()
+    proc.stdin.close()
+    proc.stdin = None
+  except BaseException:
+    if proc.stdin is not None:
+      try:
+        proc.stdin.close()
+      except OSError:
+        pass
+      proc.stdin = None
+    _stop_tree(proc, job)
+    proc.wait()
+    _wait_until(lambda: not _tree_alive(proc, job), time.monotonic() + 2)
+    if job is not None:
+      job.close()
+    raise
+  return proc, job
 
 
 def _stop_tree(proc, job):
@@ -249,7 +263,7 @@ def run(spec, spec_path):
   env = {**os.environ, **spec.get('env', {})}
   deadline = time.monotonic() + spec['timeout']
   try:
-    proc, job = _start_windows(spec, spec_path, env) if os.name == 'nt' else _start_posix(spec, env)
+    proc, job = _start(spec, spec_path, env)
   except OSError as e:
     return {'started': False, 'error': f'switch hook did not run: {e}'}
   try:
@@ -274,14 +288,22 @@ def run(spec, spec_path):
       job.close()
 
 
-def gate(ready_path, spec_path):
-  """Windows gate process: runs the hook only once the runner has placed this process in the job."""
+def gate(spec_path):
+  """The gate process: becomes the hook only after the runner writes "go" on its stdin (an EOF,
+  from a runner that died first, or anything else means the hook never runs)."""
+  line = sys.stdin.readline().strip()
+  if line != 'go':
+    return 125
   with open(spec_path, encoding='utf-8') as fh:
     spec = json.load(fh)
-  if not wait_confirmed(ready_path, 10):
-    return 125
+  argv = spec['argv']
   try:
-    return subprocess.call(spec['argv'], stdin=subprocess.DEVNULL)
+    if os.name == 'posix':
+      null = os.open(os.devnull, os.O_RDONLY)
+      os.dup2(null, 0)
+      os.close(null)
+      os.execvpe(argv[0], argv, os.environ)   # same pid, so pid == pgid stays true for the hook
+    return subprocess.call(argv, stdin=subprocess.DEVNULL)
   except OSError as e:
     sys.stderr.write(f'switch hook did not run: {e}\n')
     return 127
@@ -299,6 +321,6 @@ def main(spec_path):
 
 
 if __name__ == '__main__':
-  if len(sys.argv) > 1 and sys.argv[1] == '--wait-job':
-    sys.exit(gate(sys.argv[2], sys.argv[3]))
+  if len(sys.argv) > 1 and sys.argv[1] == '--gate':
+    sys.exit(gate(sys.argv[2]))
   sys.exit(main(sys.argv[1]))
