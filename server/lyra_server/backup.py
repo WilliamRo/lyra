@@ -167,7 +167,9 @@ def restore(src, db_path, force=False):
   if src.resolve() == db_path.resolve():
     raise ValueError('restore target must differ from the snapshot')
   db_path.parent.mkdir(parents=True, exist_ok=True)
-  with tempfile.TemporaryDirectory(dir=db_path.parent) as work:
+  work = tempfile.mkdtemp(dir=db_path.parent)
+  keep_work = False
+  try:
     staged = Path(work) / 'restore.sqlite'
     shutil.copy2(src, staged)
     staged_db = sqlite3.connect(str(staged))
@@ -204,13 +206,33 @@ def restore(src, db_path, force=False):
         staged_db.execute('VACUUM')
     finally:
       staged_db.close()
-    _install_with_avatars(staged, db_path, staged_avatars, Path(work))
+    try:
+      _install_with_avatars(staged, db_path, staged_avatars, Path(work))
+    except RollbackIncomplete:
+      keep_work = True                   # it holds the only copies of the files not put back
+      raise
+  finally:
+    # Post-commit (or post-rollback) cleanup only: it never raises, so it can neither undo a
+    # committed restore nor report one as failed.
+    if not keep_work:
+      try:
+        shutil.rmtree(work, ignore_errors=True)
+      except OSError:
+        pass
   return {'restored': str(db_path), 'rows': row_counts(db_path)}
 
 
+class RollbackIncomplete(RuntimeError):
+  """A failed restore could not put every file back; the work directory keeps their copies."""
+
+
 def _install_with_avatars(staged, db_path, avatars, work):
-  """Install the restored avatar files, then the database. If anything fails, the avatar files
-  are put back as they were (operator-named files are mutable) and the error is raised."""
+  """Install the restored avatar files, then the database, as one step.
+
+  Until the database swap commits, any failure puts the avatar files back as they were
+  (operator-named files are mutable; the replaced copies wait in `work`) and re-raises.
+  Once it commits nothing here rolls back: the aside copies are left for the caller's cleanup.
+  """
   undo = []
   try:
     for i, (src, target) in enumerate(avatars):
@@ -222,36 +244,48 @@ def _install_with_avatars(staged, db_path, avatars, work):
       undo.append((target, aside))
       os.replace(src, target)
     _install_restored(staged, db_path)
-  except BaseException:
+  except BaseException as exc:
+    stuck = []
     for target, aside in reversed(undo):
-      if aside is not None:
-        os.replace(aside, target)
-      else:
-        target.unlink(missing_ok=True)
+      try:
+        if aside is not None:
+          os.replace(aside, target)
+        else:
+          target.unlink(missing_ok=True)
+      except OSError:
+        stuck.append(str(target))
+    if stuck:
+      raise RollbackIncomplete(f'restore failed and could not put back {", ".join(stuck)}; '
+                               f'their previous copies are kept in {work}') from exc
     raise
 
 
 def _install_restored(staged, db_path):
-  """Swap the staged database in; the current one moves aside, and back if the swap fails."""
-  aside = None
-  sides = []
-  if db_path.exists():
-    aside = db_path.with_suffix(f'.replaced-{datetime.now().strftime("%Y%m%d-%H%M%S")}')
-    shutil.move(str(db_path), str(aside))
-    for ext in ('-wal', '-shm'):
-      side = Path(str(db_path) + ext)
-      if side.exists():
-        held = Path(str(aside) + ext)
-        shutil.move(str(side), str(held))
-        sides.append((side, held))
+  """Swap the staged database in.
+
+  The current database and its -wal/-shm sidecars move aside together, so
+  `<name>.replaced-<stamp>` stays a complete recovery copy that opens with its committed WAL
+  data. Every move happens inside the rollback: until the swap commits, any failure (including a
+  sidecar move) moves them all back to their original paths and re-raises.
+  """
+  exts = ('', '-wal', '-shm')
+  moved = []
   try:
+    if any(Path(str(db_path) + ext).exists() for ext in exts):
+      stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+      aside, n = db_path.with_suffix(f'.replaced-{stamp}'), 1
+      while any(Path(str(aside) + ext).exists() for ext in exts):
+        n += 1
+        aside = db_path.with_suffix(f'.replaced-{stamp}-{n}')
+      for ext in exts:
+        src = Path(str(db_path) + ext)
+        if src.exists():
+          dst = Path(str(aside) + ext)
+          shutil.move(str(src), str(dst))
+          moved.append((src, dst))
     os.chmod(staged, 0o600)
     os.replace(staged, db_path)
   except BaseException:
-    if aside is not None:
-      shutil.move(str(aside), str(db_path))
-      for side, held in sides:
-        shutil.move(str(held), str(side))
+    for src, dst in reversed(moved):
+      shutil.move(str(dst), str(src))
     raise
-  for _side, held in sides:
-    held.unlink()

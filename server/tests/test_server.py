@@ -2374,6 +2374,34 @@ class StageFiveCAvatarTests(ServerCase):
         backup.restore(snapshot, Path(d) / 'again' / 'lyra.sqlite')
       self.assertFalse((Path(d) / 'again' / 'lyra.sqlite').exists())
 
+  @staticmethod
+  def make_wal_live(db):
+    """Turn `db` into a WAL database whose last committed row exists only in its -wal file."""
+    scratch = db.parent / 'scratch'
+    scratch.mkdir()
+    src = scratch / db.name
+    shutil.copy2(db, src)
+    conn = sqlite3.connect(str(src))
+    try:
+      conn.execute('PRAGMA journal_mode=WAL')
+      conn.execute('PRAGMA wal_autocheckpoint=0')
+      conn.execute("INSERT INTO meta(key, value) VALUES ('qa_marker', 'committed in wal')")
+      conn.commit()
+      for ext in ('', '-wal', '-shm'):        # copied while open, so nothing is checkpointed yet
+        shutil.copy2(str(src) + ext, str(db) + ext)
+    finally:
+      conn.close()
+    shutil.rmtree(scratch)
+
+  @staticmethod
+  def marker(db):
+    conn = sqlite3.connect(str(db))
+    try:
+      row = conn.execute("SELECT value FROM meta WHERE key='qa_marker'").fetchone()
+    finally:
+      conn.close()
+    return row[0] if row else None
+
   def test_failed_restore_keeps_the_current_database_and_avatar_files(self):
     o = self.owner()
     a = self.agent(o, 'picf')
@@ -2385,34 +2413,76 @@ class StageFiveCAvatarTests(ServerCase):
     self.api(o, 'PATCH', f'admin/principals/{a.pid}', {'avatar': {'image': '/api/v1/avatars/team.png'}})
     hashed = self.api(o, 'POST', f'admin/principals/{self.agent(o, "picg").pid}/avatar', self.png(15))['url']
     hashed = hashed.rsplit('/', 1)[1]
+    sides = ('', '-wal', '-shm')
     with tempfile.TemporaryDirectory(dir=os.environ.get('LYRA_TEST_TMP')) as d:
-      snapshot, target = Path(d) / 'archive.sqlite', Path(d) / 'data' / 'lyra.sqlite'
+      snapshot = Path(d) / 'archive.sqlite'
       backup.backup(self.settings.db_path, snapshot)
-      backup.restore(snapshot, target)
-      avatars = target.parent / 'avatars'
-      # i. The live data directory has its own team.png and no copy of the hashed upload yet.
-      (avatars / 'team.png').write_bytes(old)
-      (avatars / hashed).unlink()
-      db_bytes = target.read_bytes()
-      files = {p.name: p.read_bytes() for p in avatars.iterdir()}
-      self.assertNotIn(hashed, files)
-      real_replace = os.replace
+
+      def live(name):
+        """A data directory with a WAL database (one committed row only in -wal), its own
+        team.png, and no copy of the hashed upload yet. Returns (db, state before restore)."""
+        db = Path(d) / name / 'lyra.sqlite'
+        backup.restore(snapshot, db)
+        avatars = db.parent / 'avatars'
+        (avatars / 'team.png').write_bytes(old)
+        (avatars / hashed).unlink()
+        self.make_wal_live(db)
+        files = {p.name: p.read_bytes() for p in avatars.iterdir()}
+        self.assertNotIn(hashed, files)
+        return db, {ext: Path(str(db) + ext).read_bytes() for ext in sides}, files
+
+      def assert_untouched(db, db_files, files):
+        self.assertEqual({ext: Path(str(db) + ext).read_bytes() for ext in sides}, db_files)
+        self.assertEqual({p.name: p.read_bytes() for p in (db.parent / 'avatars').iterdir()}, files)
+        self.assertEqual(sorted(p.name for p in db.parent.iterdir()),
+                         ['avatars', 'lyra.sqlite', 'lyra.sqlite-shm', 'lyra.sqlite-wal'])
+        self.assertEqual(self.marker(db), 'committed in wal')
+
+      def assert_restored(db):
+        avatars = db.parent / 'avatars'
+        self.assertEqual((avatars / 'team.png').read_bytes(), new)
+        self.assertEqual((avatars / hashed).read_bytes(), self.png(15))
+        self.assertIsNone(self.marker(db))
+        # i. The displaced database keeps its sidecars, so it opens with the committed WAL row.
+        [copy] = db.parent.glob('lyra.replaced-*[0-9]')
+        self.assertTrue(Path(str(copy) + '-wal').exists())
+        self.assertEqual(self.marker(copy), 'committed in wal')
+
+      real_move, real_replace, real_rmtree = shutil.move, os.replace, shutil.rmtree
+      # ii. A sidecar move fails after the database and -wal moved aside: all three go back.
+      db, db_files, files = live('shm-move')
+      def failing_shm_move(src, dst, *args, **kwargs):
+        if str(src).endswith('-shm'):
+          raise OSError('injected -shm move failure')
+        return real_move(src, dst, *args, **kwargs)
+      with mock.patch.object(backup.shutil, 'move', failing_shm_move):
+        with self.assertRaisesRegex(OSError, 'injected -shm move failure'):
+          backup.restore(snapshot, db, force=True)
+      assert_untouched(db, db_files, files)
+      # iii. The database swap itself fails: database, sidecars and avatar files all survive.
+      db, db_files, files = live('swap')
       def failing_swap(src, dst, *args, **kwargs):
-        if Path(dst) == target:
+        if Path(dst) == db:
           raise OSError('injected database swap failure')
         return real_replace(src, dst, *args, **kwargs)
       with mock.patch.object(backup.os, 'replace', failing_swap):
         with self.assertRaisesRegex(OSError, 'injected database swap failure'):
-          backup.restore(snapshot, target, force=True)
-      self.assertEqual(target.read_bytes(), db_bytes)
-      self.assertEqual((avatars / 'team.png').read_bytes(), old)
-      self.assertEqual({p.name: p.read_bytes() for p in avatars.iterdir()}, files)
-      self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ['avatars', 'lyra.sqlite'])
-      # ii. Without the failure the same restore installs both.
-      backup.restore(snapshot, target, force=True)
-      self.assertEqual((avatars / 'team.png').read_bytes(), new)
-      self.assertEqual((avatars / hashed).read_bytes(), self.png(15))
-      self.assertEqual(len(list(target.parent.glob('lyra.replaced-*'))), 1)
+          backup.restore(snapshot, db, force=True)
+      assert_untouched(db, db_files, files)
+      # iv. Cleanup fails after the swap committed: the restore still succeeds, nothing rolls back.
+      db, _db_files, _files = live('cleanup')
+      def failing_cleanup(path, *args, **kwargs):
+        raise OSError('injected cleanup failure')
+      with mock.patch.object(backup.shutil, 'rmtree', failing_cleanup):
+        backup.restore(snapshot, db, force=True)
+      assert_restored(db)
+      real_rmtree(next(p for p in db.parent.iterdir() if p.name.startswith('tmp')))
+      # v. A normal restore over a WAL database installs both and leaves a usable recovery copy.
+      db, _db_files, _files = live('normal')
+      backup.restore(snapshot, db, force=True)
+      assert_restored(db)
+      self.assertEqual(sorted(p.name for p in db.parent.iterdir() if not p.name.startswith('lyra.replaced-')),
+                       ['avatars', 'lyra.sqlite'])
 
   def test_image_paths_are_same_origin_safe_leaves(self):
     o = self.owner()
