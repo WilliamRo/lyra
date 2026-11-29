@@ -153,9 +153,10 @@
     } else {
       paint();
     }
-    if (o.status === 'on' || o.status === 'off') {
+    // 'detached': checking in, but no consumer takes its messages (a hollow amber ring, never green).
+    if (o.status === 'on' || o.status === 'off' || o.status === 'detached') {
       var dot = doc.createElement('span');
-      dot.className = 'avatar-status ' + (o.status === 'on' ? 'is-on' : 'is-off');
+      dot.className = 'avatar-status is-' + o.status;
       n.appendChild(dot);
     }
     if (o.label) {

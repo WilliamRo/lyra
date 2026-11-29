@@ -1,7 +1,10 @@
 # =============================================================================
 # qa_board.py: End-to-end QA harness for the wired v2 board (tests only).
-#   SeededBoard  - a real lyra-server on loopback with realistic v4 data, seeded
-#                  only through the public HTTP API (owner cookie, agent tokens)
+#   SeededBoard  - a real lyra-server on loopback with realistic v6 data, seeded
+#                  only through the public HTTP API (owner cookie, agent tokens);
+#                  Wave 2 adds a detached agent, wake controls, a task group chat
+#                  with per-recipient deliveries, question cards and server nodes
+#                  (fictional names, RFC 5737 TEST-NET addresses only)
 #   QAProxy      - a test-only reverse proxy in front of it that signs the
 #                  browser in (cookie + Origin), injects /__qa/probe.js into "/"
 #                  when ?qa=probe, logs request timing, and offers hooks:
@@ -13,6 +16,7 @@
 #                    /__qa/claim?handle&ack    let a seeded agent claim (and ack) a message
 #                    /__qa/expect?path         mark a deliberate error response as expected
 #                    /__qa/say?handle&text     a seeded agent posts a message to the owner
+#                    /__qa/group-say?handle&conv&text  a seeded agent posts into a project or task chat
 #                    /__qa/log                 the request log as JSON
 # Nothing here ships: it lives under server/tests and the server is unchanged.
 # =============================================================================
@@ -209,6 +213,12 @@ class SeededBoard:
     self.join('kimi', 'Kimi', 'build-box', 'moonshot', pool=pk, metrics=box,
               status={'model': 'Kimi K3', 'effort': 'high', 'context_pct': 86, 'busy': False})
     self.join('codex', 'Codex', 'build-box', 'openai', pool=pc, checkin=False)
+    # Stage 4B: Iris checks in, but its session stream is detached, so no consumer takes its messages.
+    self.join('iris', 'Iris', 'build-box', 'openai', metrics=box,
+              status={'model': 'GPT-5.5', 'effort': 'medium', 'context_pct': 22, 'busy': False, 'attached': False})
+    self.agents['iris'].call('PUT', '/api/v1/me/control', {'wake_kind': 'tmux', 'wake_target': 'lyra:iris.0'})
+    self.agents['dario'].call('PUT', '/api/v1/me/control', {'wake_kind': 'claim_wait'})
+    self.agents['gem'].call('PUT', '/api/v1/me/control', {'wake_kind': 'desktop_thread', 'wake_target': 'Gem desktop thread'})
     o.call('PATCH', f"/api/v1/admin/principals/{self.ids['gem']}", {'avatar': {'image': '/static/avatars/gem.png', 'icon': 'gem'}})
     o.call('PATCH', f"/api/v1/admin/principals/{self.ids['kimi']}", {'avatar': {'image': '/static/avatars/kimi.png'}})
     o.call('PUT', '/api/v1/admin/hosts/mac-mini.local', {'display_name': 'Malaysia Mac mini'})
@@ -304,6 +314,7 @@ class SeededBoard:
     self.project_id = proj['id']
     o.call('POST', '/api/v1/projects', {'name': 'Lecture notes v2', 'description': 'Course materials refresh.',
                                         'pm_principal_id': self.ids['gem'], 'member_ids': [self.ids['gem']]})
+    self.seed_wave2()
     # More agent-to-agent DMs, sent last so they queue behind the owner's messages (and never to Echo or
     # Codex, whose queues other tests claim from): ten in all, so "DM Between Agents" pages (five per
     # page) and Gem's context menu pages too (six DMs).
@@ -317,6 +328,76 @@ class SeededBoard:
                              ('codex', 'gem', 'Release branch is ready for review.')]:
       self.agents[sender].call('POST', '/api/v1/messages', {'to': to, 'body': text})
     return self
+
+  def seed_wave2(self):
+    """Wave 2 data: a task group chat with per-recipient deliveries and a question card, a DM with an
+    answered and an open question card plus a typography sample, and server nodes. Every node name is
+    fictional and every address is an RFC 5737 TEST-NET address."""
+    o = self.owner
+    board = o.call('GET', '/api/v1/board')
+    route = next(p for p in board['projects'] if p['id'] == self.project_id)
+    csp = next(t for t in route['tasks'] if t['title'] == 'CSP style-src-attr')
+    self.project_conv = route['conversation_id']
+    self.task_conv = csp['conversation_id']
+    # i. The owner mentions both members: Gem takes it, Dario's connector fails the handoff.
+    o.call('POST', f'/api/v1/conversations/{self.task_conv}/messages', {
+      'body': '@gem please confirm the header list before Friday. @dario keep the KaTeX style rule as is.'})
+    self.deliver('gem')
+    d = self.agents['dario']
+    got = d.call('POST', '/api/v1/deliveries/claim?wait=0')
+    d.call('POST', f"/api/v1/deliveries/{got['lease_id']}/failed", {'reason': 'connector restarted during handoff'})
+    # ii. Gem answers in the chat (no mention: it reaches the owner only), then asks two questions.
+    g = self.agents['gem']
+    g.call('POST', f'/api/v1/conversations/{self.task_conv}/messages', {'body': '\n'.join([
+      '## Header review', 'Confirmed for **v2**; the KaTeX sizing rule stays.', '',
+      '> [!NOTE]', '> `style-src-attr` keeps `unsafe-inline` for KaTeX sizing attributes only.', '',
+      '- `script-src` stays `self`', '- `style-src-elem` stays `self`'])})
+    g.call('POST', f'/api/v1/conversations/{self.task_conv}/messages', {'body': 'Two choices before I lock the policy:\n\n'
+           '```lyra-questions\n' + json.dumps({'title': 'CSP rollout', 'questions': [
+             {'id': 'scope', 'label': 'Where should the new policy apply first?', 'type': 'choice',
+              'options': ['Staging', 'Production', 'Both'], 'required': True},
+             {'id': 'reports', 'label': 'Which reports do you want?', 'type': 'multi',
+              'options': ['Violations', 'Weekly summary'], 'allow_other': True},
+             {'id': 'notes', 'label': 'Anything else?', 'placeholder': 'Optional'}]}) + '\n```'})
+    # iii. Codex (offline) in its DM: an answered question card, a typography sample, an open card.
+    c = self.agents['codex']
+    q1 = c.call('POST', '/api/v1/messages', {'to': 'owner', 'body': '```lyra-questions\n' + json.dumps({
+      'title': 'Merge window', 'questions': [{'id': 'when', 'label': 'When should I merge?', 'type': 'choice',
+                                              'options': ['Tonight', 'Tomorrow morning'], 'required': True}]}) + '\n```'})['message']
+    o.call('POST', f"/api/v1/messages/{q1['id']}/reply",
+           {'body': '**Answers: Merge window**\n- **When should I merge?** Tomorrow morning'})
+    c.call('POST', '/api/v1/messages', {'to': 'owner', 'body': '\n'.join([
+      '# Release 2.1 rebase plan', 'The branch is **14 commits** behind `main`; three touch the board.', '',
+      '## Conflicts', '### Static routes', 'Both sides changed `web.py`; I keep the segment-wise checks.', '',
+      '#### Order of work', '1. Rebase and resolve `web.py`', '2. Run the unit suite', '3. Run browser QA', '',
+      '> [!TIP]', '> Review commit by commit; each one builds on its own.', '',
+      '> [!WARNING]', '> `schema.sql` changed upstream: back up the data directory first.', '',
+      '> [!CAUTION]', '> Do not force-push `main`.', '',
+      '| Step | Owner | Minutes |', '| --- | --- | ---: |', '| Rebase | Codex | 20 |', '| Unit suite | Codex | 4 |',
+      '| Browser QA | Dario | 9 |'])})
+    c.call('POST', '/api/v1/messages', {'to': 'owner', 'body': 'Before I start the rebase:\n\n```lyra-questions\n' + json.dumps({
+      'title': 'Release branch', 'questions': [
+        {'id': 'base', 'label': 'Rebase onto which branch?', 'type': 'choice', 'options': ['main', 'release/2.1'],
+         'allow_other': True, 'required': True},
+        {'id': 'checks', 'label': 'Run which checks first?', 'type': 'multi',
+         'options': ['Unit tests', 'Browser QA', 'Lint'], 'default': ['Unit tests']},
+        {'id': 'note', 'label': 'Note for the changelog', 'placeholder': 'Optional'}]}) + '\n```'})
+    # iv. Server topology: fictional nodes on TEST-NET addresses, one without coordinates.
+    for s in [
+        {'slug': 'aurora-sg-01', 'name': 'Aurora edge', 'kind': 'server', 'status': 'active', 'provider': 'Example Cloud',
+         'city': 'Singapore', 'region': 'Asia Pacific', 'lat': 1.35, 'lon': 103.82, 'address': '203.0.113.10',
+         'purpose': 'Edge relay for the APAC agents'},
+        {'slug': 'boreal-fra-01', 'name': 'Boreal relay', 'kind': 'proxy', 'status': 'active', 'city': 'Frankfurt',
+         'region': 'Europe', 'lat': 50.11, 'lon': 8.68, 'address': '198.51.100.21'},
+        {'slug': 'cedar-iad-01', 'name': 'Cedar build', 'kind': 'server', 'status': 'maintenance', 'city': 'Ashburn',
+         'region': 'North America', 'lat': 39.04, 'lon': -77.49, 'address': '192.0.2.30', 'notes': 'Disk swap on Friday'},
+        {'slug': 'dune-syd-01', 'name': 'Dune archive', 'kind': 'server', 'status': 'offline', 'city': 'Sydney',
+         'region': 'Oceania', 'lat': -33.87, 'lon': 151.21, 'address': '203.0.113.44'},
+        {'slug': 'ember-gru-01', 'name': 'Ember lab', 'kind': 'pc', 'status': 'retired', 'city': 'Sao Paulo',
+         'region': 'South America', 'lat': -23.55, 'lon': -46.63, 'address': '198.51.100.77'},
+        {'slug': 'fjord-bastion', 'name': 'Fjord bastion', 'kind': 'bastion', 'status': 'active', 'address': '192.0.2.9',
+         'host_ref': 'mac-mini.local', 'purpose': 'SSH entry point'}]:
+      o.call('POST', '/api/v1/servers', s)
 
 
 # =============================================================================
@@ -420,6 +501,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     if name == 'say':                          # a seeded agent posts a message to the owner
       self.board.agents[one('handle')].call('POST', '/api/v1/messages', {'to': 'owner', 'body': one('text', 'hello')})
       return self._json(200, {'said': True})
+    if name == 'group-say':                    # a seeded agent posts into a project or task chat
+      self.board.agents[one('handle')].call('POST', f"/api/v1/conversations/{int(one('conv'))}/messages",
+                                            {'body': one('text', 'hello')})
+      return self._json(200, {'said': True})
     if name == 'log':
       with qa.lock:
         return self._json(200, {'log': list(qa.log), 'expected': sorted(qa.expected)})
@@ -430,7 +515,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     if u.path.startswith('/__qa/'):
       name = u.path[len('/__qa/'):]
       if self._hook(name, parse_qs(u.query)) is not None or name in ('fail', 'stall', 'expect', 'reset-next', 'claim',
-                                                                       'say', 'log'):
+                                                                       'say', 'group-say', 'log'):
         return
       if name == 'drop-sse':
         with self.sse_lock:

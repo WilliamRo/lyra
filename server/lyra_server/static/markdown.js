@@ -7,6 +7,14 @@
 // Math goes through the vendored KaTeX (window.katex) when it is loaded; otherwise the
 // TeX source is shown as text. Semantic colour tokens (==red:text==) map to fixed CSS
 // classes from an allow-list, never to user-supplied styles.
+//
+// Wave 2 additions:
+//   - GitHub-style callouts: "> [!NOTE]" ... "> [!CAUTION]" become a "callout" block.
+//   - Question cards: a ```lyra-questions fence with valid JSON becomes a "questions" block
+//     (malformed JSON stays a literal code block). parseQuestions, initialAnswers,
+//     answerText, validateAnswers, formatAnswers and readAnswers are pure; the card itself
+//     is DOM-built and reports through render(text, { questions: fn(spec, index) }).
+//   - render(text, { mentions: ['dario', ...] }) highlights those @handles in text runs.
 (function (root) {
   'use strict';
 
@@ -16,6 +24,15 @@
   var MAX_INLINE_DEPTH = 4;   // emphasis inside emphasis
   var MAX_TEX = 4000;         // longer formulas are shown as source, not rendered
   var ESCAPABLE = '\\`*_~$=|[]()#>-+.!{}';
+  var CALLOUTS = ['note', 'tip', 'important', 'warning', 'caution'];
+  var CALLOUT_LABEL = { note: 'Note', tip: 'Tip', important: 'Important', warning: 'Warning', caution: 'Caution' };
+  var CALLOUT_RE = /^\s*\[!(note|tip|important|warning|caution)\]\s*(.*)$/i;
+  var QUESTIONS_LANG = 'lyra-questions';
+  var Q_TYPES = ['choice', 'multi', 'text'];
+  var Q_MAX = 12;             // questions per card
+  var OPT_MAX = 12;           // options per question
+  // Same rule as the server (messaging.MENTION_RE): not preceded by a word, dot or dash character.
+  var MENTION_RE = /(^|[^A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_-]{0,31})/g;
 
   // ===========================================================================
   // Stage 1: blocks
@@ -99,7 +116,13 @@
         i += 1;
         while (i < lines.length && !closeRe.test(lines[i])) { body.push(lines[i]); i += 1; }
         i += 1;
-        out.push({ type: 'code', lang: (m[2] || '').slice(0, 32), text: body.join('\n') });
+        var lang = (m[2] || '').slice(0, 32);
+        var code = body.join('\n');
+        if (lang.toLowerCase() === QUESTIONS_LANG) {
+          var spec = parseQuestions(code);          // malformed JSON stays a literal code block
+          if (spec) { out.push({ type: 'questions', spec: spec }); continue; }
+        }
+        out.push({ type: 'code', lang: lang, text: code });
         continue;
       }
 
@@ -149,6 +172,18 @@
       if (QUOTE_RE.test(line)) {
         var inner = [];
         while (i < lines.length && (m = QUOTE_RE.exec(lines[i]))) { inner.push(m[1]); i += 1; }
+        // GitHub callout: the first quoted line is "[!NOTE]" (text after the marker starts the body).
+        var cm = CALLOUT_RE.exec(inner[0] || '');
+        if (cm) {
+          var rest = inner.slice(1);
+          if (cm[2].trim()) rest.unshift(cm[2].trim());
+          out.push({
+            type: 'callout', kind: cm[1].toLowerCase(),
+            children: depth < MAX_NEST ? parseBlocks(rest, depth + 1)
+              : [{ type: 'paragraph', children: parseInline(rest.join('\n')) }],
+          });
+          continue;
+        }
         out.push({
           type: 'quote',
           children: depth < MAX_NEST ? parseBlocks(inner, depth + 1)
@@ -462,6 +497,161 @@
   }
 
   // ===========================================================================
+  // Question cards: pure spec and answer rules (no DOM)
+  // ===========================================================================
+  //
+  // ```lyra-questions
+  // {"title": "Ablation setup", "questions": [
+  //   {"id": "split", "label": "Which split?", "type": "choice", "options": ["Validation", "Test"],
+  //    "allow_other": true, "required": true},
+  //   {"id": "metrics", "label": "Metrics", "type": "multi", "options": ["Accuracy", "F1"]},
+  //   {"id": "notes", "label": "Anything else?", "placeholder": "Optional"}]}
+  // ```
+  // An answer is { picks: [option...], other: '', otherOn: false, text: '' } for every type.
+
+  function clipText(v, n) {
+    if (typeof v !== 'string') return '';
+    return v.replace(/\s+/g, ' ').trim().slice(0, n);
+  }
+
+  function optionText(v) {
+    if (typeof v === 'number' && isFinite(v)) return String(v);
+    return typeof v === 'string' ? clipText(v, 120) : null;
+  }
+
+  // Returns a normalized spec, or null when the JSON is malformed (the fence then stays code).
+  function parseQuestions(text) {
+    var data;
+    try { data = JSON.parse(String(text == null ? '' : text)); } catch (_e) { return null; }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+    var list = data.questions;
+    if (!Array.isArray(list) || !list.length || list.length > Q_MAX) return null;
+    if (data.title != null && typeof data.title !== 'string') return null;
+    var seen = {};
+    var questions = [];
+    for (var i = 0; i < list.length; i++) {
+      var q = list[i];
+      if (!q || typeof q !== 'object' || Array.isArray(q)) return null;
+      var label = clipText(q.label, 300);
+      if (!label) return null;
+      var type = q.type == null ? 'text' : q.type;
+      if (Q_TYPES.indexOf(type) === -1) return null;
+      var id = typeof q.id === 'string' && /^[A-Za-z0-9_.-]{1,40}$/.test(q.id) ? q.id : 'q' + (i + 1);
+      while (seen[id]) id = id + '-' + (i + 1);
+      seen[id] = true;
+      var options = [];
+      if (q.options != null) {
+        if (!Array.isArray(q.options) || q.options.length > OPT_MAX) return null;
+        for (var j = 0; j < q.options.length; j++) {
+          var o = optionText(q.options[j]);
+          if (o === null) return null;
+          if (o && options.indexOf(o) === -1) options.push(o);
+        }
+      }
+      var allowOther = type !== 'text' && q.allow_other === true;
+      if (type !== 'text' && !options.length && !allowOther) return null;
+      var dflt = q['default'];
+      if (dflt != null && typeof dflt !== 'string' && typeof dflt !== 'number' && !Array.isArray(dflt)) return null;
+      questions.push({
+        id: id, label: label, type: type, options: type === 'text' ? [] : options, allowOther: allowOther,
+        placeholder: clipText(q.placeholder, 120), required: q.required === true,
+        'default': Array.isArray(dflt) ? dflt.map(optionText).filter(Boolean) : (dflt == null ? '' : String(dflt)),
+      });
+    }
+    return { title: clipText(data.title || '', 160), questions: questions };
+  }
+
+  function emptyAnswer() { return { picks: [], other: '', otherOn: false, text: '' }; }
+
+  // Defaults: a matching option is picked; anything else goes to "Other" when allowed.
+  function initialAnswers(spec) {
+    var out = {};
+    ((spec && spec.questions) || []).forEach(function (q) {
+      var a = emptyAnswer();
+      var d = q['default'];
+      if (q.type === 'text') {
+        a.text = typeof d === 'string' ? d.slice(0, 500) : '';
+      } else {
+        var vals = Array.isArray(d) ? d : (d ? [d] : []);
+        vals.forEach(function (raw) {
+          var v = clipText(String(raw), 120);
+          if (!v) return;
+          if (q.options.indexOf(v) !== -1) {
+            if ((q.type === 'multi' || (!a.picks.length && !a.otherOn)) && a.picks.indexOf(v) === -1) a.picks.push(v);
+          } else if (q.allowOther && !a.otherOn && (q.type === 'multi' || !a.picks.length)) {
+            a.otherOn = true;
+            a.other = v;
+          }
+        });
+      }
+      out[q.id] = a;
+    });
+    return out;
+  }
+
+  // The answer as one line of text ('' when unanswered).
+  function answerText(q, ans) {
+    var a = ans || emptyAnswer();
+    if (q.type === 'text') return clipText(a.text, 500);
+    var other = a.otherOn ? clipText(a.other, 200) : '';
+    var picks = (a.picks || []).filter(function (p) { return q.options.indexOf(p) !== -1; });
+    if (q.type === 'choice') return other || picks[0] || '';
+    return q.options.filter(function (o) { return picks.indexOf(o) !== -1; }).concat(other ? [other] : []).join(', ');
+  }
+
+  // [{ id, index, message }] for required questions without an answer.
+  function validateAnswers(spec, answers) {
+    var errors = [];
+    ((spec && spec.questions) || []).forEach(function (q, i) {
+      if (!q.required || answerText(q, answers && answers[q.id])) return;
+      var a = (answers && answers[q.id]) || emptyAnswer();
+      var msg = a.otherOn && !clipText(a.other, 200) ? 'Type your answer for "Other" in question ' + (i + 1) + '.'
+        : 'Answer question ' + (i + 1) + '.';
+      errors.push({ id: q.id, index: i, message: msg });
+    });
+    return errors;
+  }
+
+  function mdLabel(label) { return String(label).replace(/([\\*_`])/g, '\\$1'); }
+
+  // "**Which split?** Test" or "**Metrics:** Accuracy, F1": the label carries its own colon
+  // unless it already ends in punctuation.
+  function answerLine(q, text) {
+    var lab = mdLabel(q.label);
+    var head = /[?:.!]$/.test(q.label) ? '**' + lab + '**' : '**' + lab + ':**';
+    return '- ' + head + ' ' + (text || '_No answer_');
+  }
+
+  function formatAnswers(spec, answers) {
+    var title = spec && spec.title ? 'Answers: ' + mdLabel(spec.title) : 'Answers';
+    var lines = ['**' + title + '**'];
+    ((spec && spec.questions) || []).forEach(function (q) { lines.push(answerLine(q, answerText(q, answers && answers[q.id]))); });
+    return lines.join('\n');
+  }
+
+  function labelKey(s) {
+    return String(s || '').replace(/\\(.)/g, '$1').replace(/:$/, '').replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  // Inverse of formatAnswers for a reply already sent: { id: text } or null when nothing matches.
+  function readAnswers(spec, body) {
+    if (!spec || typeof body !== 'string') return null;
+    var byLabel = {};
+    spec.questions.forEach(function (q) { byLabel[labelKey(q.label)] = q.id; });
+    var out = {};
+    var found = 0;
+    body.split('\n').forEach(function (line) {
+      var m = /^\s*-\s+\*\*(.+?)\*\*\s?(.*)$/.exec(line);
+      if (!m) return;
+      var id = byLabel[labelKey(m[1])];
+      if (!id || Object.prototype.hasOwnProperty.call(out, id)) return;
+      out[id] = m[2].trim() === '_No answer_' ? '' : m[2].trim();
+      found += 1;
+    });
+    return found ? out : null;
+  }
+
+  // ===========================================================================
   // Stage 3: DOM construction (no HTML parsing anywhere)
   // ===========================================================================
 
@@ -510,13 +700,34 @@
     done('Copy failed');
   }
 
+  // Text runs, with known @handles wrapped in a quiet highlight (only when ctx.mentions is given).
+  function appendText(parent, text, ctx) {
+    var doc = ctx.doc;
+    if (!ctx.mentions || text.indexOf('@') === -1) { parent.appendChild(doc.createTextNode(text)); return; }
+    var last = 0;
+    var m;
+    MENTION_RE.lastIndex = 0;
+    while ((m = MENTION_RE.exec(text)) !== null) {
+      var handle = m[2].toLowerCase();
+      var at = m.index + m[1].length;
+      if (ctx.mentions.indexOf(handle) === -1) continue;
+      if (at > last) parent.appendChild(doc.createTextNode(text.slice(last, at)));
+      var span = el(doc, 'span', 'md-mention');
+      span.setAttribute('data-handle', handle);
+      span.textContent = '@' + m[2];
+      parent.appendChild(span);
+      last = at + 1 + m[2].length;
+    }
+    if (last < text.length) parent.appendChild(doc.createTextNode(text.slice(last)));
+  }
+
   function renderInlineInto(tokens, parent, ctx) {
     var doc = ctx.doc;
     for (var i = 0; i < tokens.length; i++) {
       var tok = tokens[i];
       var n;
       switch (tok.t) {
-        case 'text': parent.appendChild(doc.createTextNode(tok.v)); break;
+        case 'text': appendText(parent, tok.v, ctx); break;
         case 'br': parent.appendChild(doc.createElement('br')); break;
         case 'code':
           n = el(doc, 'code', 'md-code');
@@ -573,11 +784,301 @@
     return list;
   }
 
+  var SVG_NS = 'http://www.w3.org/2000/svg';
+  var CALLOUT_ICON = {
+    note: 'M12 21a9 9 0 100-18 9 9 0 000 18zM12 11v5M12 7.6v.4',
+    tip: 'M9.5 18h5M10.5 21h3M12 3a6 6 0 00-3.6 10.8c.7.6 1.1 1.3 1.1 2.2h5c0-.9.4-1.6 1.1-2.2A6 6 0 0012 3z',
+    important: 'M4 4.5h16v11.5H9.5L4 20.5zM12 7.5v4.5M12 14.2v.3',
+    warning: 'M12 3.6L2.6 20h18.8zM12 9.6v4.6M12 16.8v.3',
+    caution: 'M8.3 3h7.4L21 8.3v7.4L15.7 21H8.3L3 15.7V8.3zM12 7.8v5M12 15.9v.3',
+  };
+
+  function svgIcon(doc, d, size) {
+    var svg = doc.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    var p = doc.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', d);
+    p.setAttribute('fill', 'none');
+    p.setAttribute('stroke', 'currentColor');
+    p.setAttribute('stroke-width', '2');
+    p.setAttribute('stroke-linecap', 'round');
+    p.setAttribute('stroke-linejoin', 'round');
+    svg.appendChild(p);
+    return svg;
+  }
+
+  function renderCallout(b, ctx) {
+    var doc = ctx.doc;
+    var n = el(doc, 'div', 'md-callout md-callout-' + b.kind);
+    n.setAttribute('role', 'note');
+    var t = el(doc, 'p', 'md-callout-title');
+    if (doc.createElementNS) t.appendChild(svgIcon(doc, CALLOUT_ICON[b.kind], 15));
+    t.appendChild(doc.createTextNode(CALLOUT_LABEL[b.kind]));
+    n.appendChild(t);
+    renderBlocksInto(b.children, n, ctx);
+    return n;
+  }
+
+  // --- question card -----------------------------------------------------------
+  //
+  // ctx.questions(spec, index) returns the card's configuration, or null for a static preview:
+  //   { state: 'active' | 'submitted' | 'answered' | 'readonly',
+  //     answers,            // mutable answer state kept by the caller across re-renders
+  //     shown,              // { id: text } shown in the read-only states
+  //     busy, error,        // a submission in flight, or the last one's error
+  //     onChange(answers), onSubmit(answers, markdownSummary) -> Promise }
+  // Focusable parts carry data-focus keys so a caller can restore focus after a re-render.
+
+  var qSeq = 0;
+
+  function renderQuestions(b, ctx) {
+    var doc = ctx.doc;
+    var spec = b.spec;
+    var index = ctx.qIndex++;
+    var cfg = (ctx.questions && ctx.questions(spec, index)) || null;
+    var state = cfg && cfg.state ? cfg.state : 'readonly';
+    var active = state === 'active';
+    var answers = (cfg && cfg.answers) || initialAnswers(spec);
+    var shown = cfg && cfg.shown ? cfg.shown : null;
+    var seq = ++qSeq;
+    var card = el(doc, 'section', 'md-q is-' + state);
+    card.setAttribute('data-q-index', String(index));
+    card.setAttribute('aria-labelledby', 'mdq-' + seq + '-title');
+    var head = el(doc, 'div', 'md-q-head');
+    var title = el(doc, 'span', 'md-q-title');
+    title.id = 'mdq-' + seq + '-title';
+    title.textContent = spec.title || 'Questions';
+    var count = spec.questions.length;
+    var meta = el(doc, 'span', state === 'submitted' || state === 'answered' ? 'md-q-state' : 'md-q-meta');
+    meta.textContent = state === 'submitted' ? 'Submitted' : state === 'answered' ? 'Answered'
+      : count + (count === 1 ? ' question' : ' questions');
+    head.appendChild(title);
+    head.appendChild(meta);
+    card.appendChild(head);
+
+    var list = el(doc, 'ol', 'md-q-list');
+    var rows = [];
+    var err = el(doc, 'p', 'md-q-error');
+    var submit = null;
+
+    function changed(row) {
+      if (row && row.classList.contains('is-invalid')) {
+        row.classList.remove('is-invalid');
+        if (!list.querySelector('.is-invalid')) err.textContent = '';
+      }
+      if (cfg && cfg.onChange) cfg.onChange(answers);
+    }
+
+    function firstControl(row) {
+      return row.querySelector('.md-q-opt[tabindex="0"], .md-q-opt, .md-q-input');
+    }
+
+    function focusNext(qi) {
+      var next = rows[qi + 1];
+      var target = next ? firstControl(next.row) : submit;
+      if (target) target.focus();
+    }
+
+    spec.questions.forEach(function (q, qi) {
+      var row = el(doc, 'li', 'md-q-row');
+      row.setAttribute('data-qid', q.id);
+      var num = el(doc, 'span', 'md-q-num');
+      num.setAttribute('aria-hidden', 'true');
+      num.textContent = String(qi + 1);
+      var main = el(doc, 'div', 'md-q-main');
+      var labelId = 'mdq-' + seq + '-' + qi;
+      var lab = el(doc, 'div', 'md-q-label');
+      lab.id = labelId;
+      renderInlineInto(parseInline(q.label), lab, ctx);
+      if (q.required) {
+        var req = el(doc, 'span', 'md-q-req');
+        req.textContent = 'Required';
+        lab.appendChild(doc.createTextNode(' '));
+        lab.appendChild(req);
+      }
+      main.appendChild(lab);
+      row.appendChild(num);
+      row.appendChild(main);
+      list.appendChild(row);
+      rows.push({ q: q, row: row });
+
+      if (!active) {
+        var text = shown && Object.prototype.hasOwnProperty.call(shown, q.id) ? shown[q.id]
+          : state === 'submitted' ? answerText(q, answers[q.id]) : null;
+        if (text != null) {
+          var ans = el(doc, 'div', 'md-q-answer' + (text ? '' : ' is-empty'));
+          ans.textContent = text || 'No answer';
+          main.appendChild(ans);
+        } else if (q.type !== 'text') {
+          var chips = el(doc, 'div', 'md-q-opts is-static');
+          q.options.concat(q.allowOther ? ['Other'] : []).forEach(function (o) {
+            var c = el(doc, 'span', 'md-q-chip');
+            c.textContent = o;
+            chips.appendChild(c);
+          });
+          main.appendChild(chips);
+        } else {
+          var hint = el(doc, 'div', 'md-q-answer is-empty');
+          hint.textContent = 'Free text';
+          main.appendChild(hint);
+        }
+        return;
+      }
+
+      var a = answers[q.id] || (answers[q.id] = emptyAnswer());
+      if (q.type === 'text') {
+        var input = el(doc, 'input', 'md-q-input');
+        input.setAttribute('type', 'text');
+        input.setAttribute('aria-labelledby', labelId);
+        input.setAttribute('maxlength', '500');
+        input.setAttribute('autocomplete', 'off');
+        input.setAttribute('data-focus', q.id + ':text');
+        if (q.placeholder) input.setAttribute('placeholder', q.placeholder);
+        if (q.required) input.setAttribute('aria-required', 'true');
+        input.value = a.text;
+        input.addEventListener('input', function () { a.text = input.value; changed(row); });
+        input.addEventListener('keydown', function (ev) {
+          if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); focusNext(qi); }
+        });
+        main.appendChild(input);
+        return;
+      }
+
+      var single = q.type === 'choice';
+      var group = el(doc, 'div', 'md-q-opts');
+      group.setAttribute('role', single ? 'radiogroup' : 'group');
+      group.setAttribute('aria-labelledby', labelId);
+      if (q.required && single) group.setAttribute('aria-required', 'true');
+      var buttons = [];
+      var makeOpt = function (label, key) {
+        var btn = el(doc, 'button', 'md-q-opt');
+        btn.setAttribute('type', 'button');
+        btn.setAttribute('role', single ? 'radio' : 'checkbox');
+        btn.setAttribute('data-focus', q.id + ':' + key);
+        btn.textContent = label;
+        group.appendChild(btn);
+        buttons.push(btn);
+        return btn;
+      };
+      var otherBtn = null;
+      var otherInput = null;
+      q.options.forEach(function (opt, oi) {
+        var btn = makeOpt(opt, 'o' + oi);
+        btn.setAttribute('data-value', opt);
+        btn.addEventListener('click', function () {
+          if (single) { a.picks = [opt]; a.otherOn = false; }
+          else if (a.picks.indexOf(opt) === -1) a.picks.push(opt);
+          else a.picks.splice(a.picks.indexOf(opt), 1);
+          paint();
+          changed(row);
+        });
+      });
+      if (q.allowOther) {
+        otherBtn = makeOpt('Other', 'other');
+        otherBtn.classList.add('is-other');
+        otherInput = el(doc, 'input', 'md-q-input md-q-other');
+        otherInput.setAttribute('type', 'text');
+        otherInput.setAttribute('maxlength', '200');
+        otherInput.setAttribute('autocomplete', 'off');
+        otherInput.setAttribute('aria-label', 'Other answer for question ' + (qi + 1));
+        otherInput.setAttribute('placeholder', q.placeholder || 'Type your answer');
+        otherInput.setAttribute('data-focus', q.id + ':other-text');
+        otherInput.value = a.other;
+        otherBtn.addEventListener('click', function () {
+          if (single) { a.otherOn = true; a.picks = []; } else a.otherOn = !a.otherOn;
+          paint();
+          changed(row);
+          if (a.otherOn) otherInput.focus();
+        });
+        otherInput.addEventListener('input', function () { a.other = otherInput.value; changed(row); });
+        otherInput.addEventListener('keydown', function (ev) {
+          if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); focusNext(qi); }
+        });
+      }
+      // Radio groups: arrows move and select (one tab stop); checkbox groups: arrows only move.
+      group.addEventListener('keydown', function (ev) {
+        var keys = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
+        if (!keys[ev.key]) return;
+        var at = buttons.indexOf(doc.activeElement);
+        if (at === -1) return;
+        ev.preventDefault();
+        var next = buttons[(at + keys[ev.key] + buttons.length) % buttons.length];
+        next.focus();
+        if (single) next.click();
+      });
+      function paint() {
+        buttons.forEach(function (btn) {
+          var on = btn === otherBtn ? a.otherOn : a.picks.indexOf(btn.getAttribute('data-value')) !== -1;
+          btn.setAttribute('aria-checked', String(on));
+        });
+        if (single) {
+          var current = buttons.filter(function (btn) { return btn.getAttribute('aria-checked') === 'true'; })[0] || buttons[0];
+          buttons.forEach(function (btn) { btn.tabIndex = btn === current ? 0 : -1; });
+        }
+        if (otherInput) otherInput.hidden = !a.otherOn;
+      }
+      paint();
+      main.appendChild(group);
+      if (otherInput) main.appendChild(otherInput);
+    });
+    card.appendChild(list);
+
+    if (active) {
+      var foot = el(doc, 'div', 'md-q-foot');
+      err.setAttribute('role', 'alert');
+      submit = el(doc, 'button', 'md-q-submit');
+      submit.setAttribute('type', 'button');
+      submit.setAttribute('data-focus', 'submit');
+      var busy = !!(cfg && cfg.busy);
+      submit.textContent = busy ? 'Submitting…' : 'Submit answers';
+      submit.disabled = busy || !(cfg && cfg.onSubmit);
+      if (cfg && cfg.error) err.textContent = cfg.error;
+      submit.addEventListener('click', function () {
+        var errors = validateAnswers(spec, answers);
+        rows.forEach(function (r) {
+          r.row.classList.toggle('is-invalid', errors.some(function (e) { return e.id === r.q.id; }));
+        });
+        if (errors.length) {
+          err.textContent = errors.map(function (e) { return e.message; }).join(' ');
+          var bad = rows[errors[0].index];
+          var target = bad && firstControl(bad.row);
+          if (target) target.focus();
+          return;
+        }
+        err.textContent = '';
+        submit.disabled = true;
+        submit.textContent = 'Submitting…';
+        card.setAttribute('aria-busy', 'true');
+        Promise.resolve().then(function () { return cfg.onSubmit(answers, formatAnswers(spec, answers)); })
+          .then(null, function (e) {
+            submit.disabled = false;
+            submit.textContent = 'Submit answers';
+            card.removeAttribute('aria-busy');
+            err.textContent = 'Not sent: ' + ((e && e.message) || 'network error') + '. Your answers are kept.';
+          });
+      });
+      foot.appendChild(err);
+      foot.appendChild(submit);
+      card.appendChild(foot);
+    }
+    return card;
+  }
+
   function renderBlocksInto(blocks, parent, ctx) {
     var doc = ctx.doc;
     blocks.forEach(function (b) {
       var n;
       switch (b.type) {
+        case 'callout':
+          n = renderCallout(b, ctx);
+          break;
+        case 'questions':
+          n = renderQuestions(b, ctx);
+          break;
         case 'paragraph':
           n = el(doc, 'p', 'md-p');
           renderInlineInto(b.children, n, ctx);
@@ -668,7 +1169,11 @@
     var o = opts || {};
     var doc = o.document || root.document;
     if (!doc) throw new Error('LyraMarkdown.render needs a document');
-    return { doc: doc, katex: o.katex || null };
+    return {
+      doc: doc, katex: o.katex || null, qIndex: 0,
+      questions: typeof o.questions === 'function' ? o.questions : null,
+      mentions: Array.isArray(o.mentions) ? o.mentions.map(function (x) { return String(x).toLowerCase(); }) : null,
+    };
   }
 
   function render(text, opts) {
@@ -692,13 +1197,21 @@
   }
 
   root.LyraMarkdown = {
-    version: '2.0.0',
+    version: '2.1.0',
     COLORS: COLORS.slice(),
+    CALLOUTS: CALLOUTS.slice(),
+    QUESTIONS_LANG: QUESTIONS_LANG,
     parse: parse,
     parseInline: parseInline,
     render: render,
     renderInline: renderInline,
     renderInto: renderInto,
     renderKatex: renderKatex,
+    parseQuestions: parseQuestions,
+    initialAnswers: initialAnswers,
+    answerText: answerText,
+    validateAnswers: validateAnswers,
+    formatAnswers: formatAnswers,
+    readAnswers: readAnswers,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -384,4 +384,199 @@
     b.drafts.clear(key);
     assert.eq(a.drafts.load(key), null);
   });
+
+  // ---------------------------------------------------------------------------
+  // Wave 2: typography, callouts, question cards, mentions, detached dot, world map
+  // ---------------------------------------------------------------------------
+
+  var WM = window.LyraWorldMap;
+  function key(target, k, extra) {
+    target.dispatchEvent(new KeyboardEvent('keydown', Object.assign({ key: k, bubbles: true, cancelable: true }, extra || {})));
+  }
+  function card(spec, cfg) {
+    var el = stage();
+    var calls = [];
+    M.renderInto(el, 'Before:\n\n```lyra-questions\n' + JSON.stringify(spec) + '\n```', {
+      questions: function (s, index) { calls.push(index); return cfg ? cfg(s, index) : null; } });
+    return { el: el, card: el.querySelector('.md-q'), calls: calls };
+  }
+
+  test('dom markdown: a clear heading scale with an h1 rule; callouts follow the color scheme', function () {
+    var el = stage();
+    el.style.fontSize = '20px';
+    M.renderInto(el, '# One\n\n## Two\n\n### Three\n\n#### Four\n\nBody text\n\n> [!WARNING]\n> Careful\n\n> [!TIP]\n> Nice');
+    var fs = function (s) { return parseFloat(getComputedStyle(el.querySelector(s)).fontSize); };
+    assert.near(fs('.md-h1') / 20, 1.36, 0.01, 'h1'); assert.near(fs('.md-h2') / 20, 1.18, 0.01, 'h2');
+    assert.near(fs('.md-h3') / 20, 1.04, 0.01, 'h3'); assert.near(fs('.md-h4') / 20, 0.92, 0.01, 'h4');
+    var h1 = getComputedStyle(el.querySelector('.md-h1'));
+    assert.eq(h1.borderBottomStyle, 'solid'); assert.eq(h1.borderBottomWidth, '1px'); assert.eq(h1.fontWeight, '740');
+    assert.ok(fs('.md-h1') > fs('.md-h2') && fs('.md-h2') > fs('.md-h3') && fs('.md-h3') > fs('.md-p'), 'descending sizes');
+    var warn = el.querySelector('.md-callout-warning');
+    var tip = el.querySelector('.md-callout-tip');
+    assert.eq(warn.getAttribute('role'), 'note');
+    assert.eq(warn.querySelector('.md-callout-title').textContent, 'Warning');
+    assert.ok(warn.querySelector('.md-callout-title svg[aria-hidden="true"]'), 'icon is decorative');
+    assert.eq(getComputedStyle(warn).borderLeftWidth, '3px');
+    assert.ok(getComputedStyle(warn).borderLeftColor !== getComputedStyle(tip).borderLeftColor, 'kinds differ');
+    el.style.colorScheme = 'light';
+    var light = getComputedStyle(warn).borderLeftColor;
+    el.style.colorScheme = 'dark';
+    assert.ok(getComputedStyle(warn).borderLeftColor !== light, 'light-dark() follows the scheme');
+  });
+
+  test('dom markdown: @mentions highlight only known handles, never inside code or emails', function () {
+    var el = stage();
+    M.renderInto(el, 'Hi @Gem and @kimi, mail a@gem.com, `@gem` and **@dario**', { mentions: ['gem', 'DARIO'] });
+    var m = Array.prototype.map.call(el.querySelectorAll('.md-mention'), function (s) { return s.textContent; });
+    assert.deep(m, ['@Gem', '@dario']);
+    assert.eq(el.querySelector('.md-mention').getAttribute('data-handle'), 'gem');
+    assert.eq(el.querySelector('code').textContent, '@gem');
+    M.renderInto(el, 'Hi @gem');
+    assert.eq(el.querySelectorAll('.md-mention').length, 0, 'off unless asked');
+  });
+
+  test('dom question card: pills, Other, text, keyboard, validation and the submitted summary', function () {
+    var sent = null;
+    var changes = 0;
+    var answers = null;
+    var spec = { title: 'Setup', questions: [
+      { id: 'split', label: 'Which split?', type: 'choice', options: ['Val', 'Test'], allow_other: true, required: true },
+      { id: 'm', label: 'Metrics', type: 'multi', options: ['Acc', 'F1'] },
+      { id: 'n', label: 'Notes', placeholder: 'Optional' }] };
+    var r = card(spec, function (s) {
+      answers = answers || M.initialAnswers(s);
+      return { state: 'active', answers: answers, onChange: function () { changes += 1; },
+        onSubmit: function (a, md) { sent = md; return Promise.resolve(); } };
+    });
+    var c = r.card;
+    assert.eq(c.querySelector('.md-q-title').textContent, 'Setup');
+    assert.eq(c.querySelectorAll('.md-q-row').length, 3);
+    var radios = c.querySelectorAll('[role="radio"]');
+    assert.eq(radios.length, 3, 'two options and Other');
+    assert.eq(c.querySelector('[role="radiogroup"]').getAttribute('aria-labelledby'), c.querySelector('.md-q-label').id);
+    assert.eq(radios[0].tabIndex, 0); assert.eq(radios[1].tabIndex, -1);
+    c.querySelector('.md-q-submit').click();
+    assert.ok(c.querySelector('.md-q-row').classList.contains('is-invalid'), 'required');
+    assert.eq(c.querySelector('.md-q-error').textContent, 'Answer question 1.');
+    assert.eq(document.activeElement, radios[0], 'focus on the first invalid question');
+    key(radios[0], 'ArrowRight');
+    assert.eq(radios[1].getAttribute('aria-checked'), 'true'); assert.eq(document.activeElement, radios[1]);
+    assert.ok(!c.querySelector('.is-invalid') && c.querySelector('.md-q-error').textContent === '', 'clears');
+    radios[2].click();
+    var other = c.querySelector('.md-q-other');
+    assert.ok(!other.hidden && document.activeElement === other, 'Other opens its input');
+    assert.eq(radios[1].getAttribute('aria-checked'), 'false', 'single choice');
+    other.value = 'Holdout'; other.dispatchEvent(new Event('input', { bubbles: true }));
+    var checks = c.querySelectorAll('[role="checkbox"]');
+    checks[1].click(); checks[0].click(); checks[1].click();
+    assert.deep([checks[0].getAttribute('aria-checked'), checks[1].getAttribute('aria-checked')], ['true', 'false'], 'toggles');
+    key(other, 'Enter');
+    assert.eq(document.activeElement, c.querySelector('.md-q-row:nth-child(2) [role="checkbox"]'), 'Enter moves to the next question');
+    var text = c.querySelector('.md-q-input[data-focus="n:text"]');
+    text.value = 'All good'; text.dispatchEvent(new Event('input', { bubbles: true }));
+    key(text, 'Enter');
+    assert.eq(document.activeElement, c.querySelector('.md-q-submit'), 'then to Submit');
+    assert.ok(changes >= 5, 'every change reported');
+    c.querySelector('.md-q-submit').click();
+    return wait(0).then(function () {
+      assert.eq(sent, '**Answers: Setup**\n- **Which split?** Holdout\n- **Metrics:** Acc\n- **Notes:** All good');
+      assert.eq(c.querySelector('.md-q-submit').textContent, 'Submitting…');
+      assert.eq(c.getAttribute('aria-busy'), 'true');
+    });
+  });
+
+  test('dom question card: a failed submit keeps the answers and says why', function () {
+    var spec = { questions: [{ id: 'a', label: 'Pick', type: 'choice', options: ['X', 'Y'] }] };
+    var r = card(spec, function (s) {
+      return { state: 'active', answers: M.initialAnswers(s), onSubmit: function () { return Promise.reject(new Error('offline')); } };
+    });
+    r.card.querySelector('[role="radio"]').click();
+    r.card.querySelector('.md-q-submit').click();
+    return wait(0).then(function () { return wait(0); }).then(function () {
+      var b = r.card.querySelector('.md-q-submit');
+      assert.ok(!b.disabled && b.textContent === 'Submit answers', 'button back');
+      assert.eq(r.card.querySelector('.md-q-error').textContent, 'Not sent: offline. Your answers are kept.');
+      assert.eq(r.card.querySelector('[role="radio"]').getAttribute('aria-checked'), 'true');
+    });
+  });
+
+  test('dom question card: read-only states, static preview and inert labels', function () {
+    var spec = { questions: [{ id: 'a', label: '<img src=x onerror=alert(1)> **Pick**', type: 'choice', options: ['X', '<b>Y</b>'] },
+      { id: 'b', label: 'Say', required: true }] };
+    var states = {
+      answered: { state: 'answered', shown: { a: 'X', b: '' } },
+      submitted: { state: 'submitted', answers: { a: { picks: ['<b>Y</b>'], other: '', otherOn: false, text: '' },
+        b: { picks: [], other: '', otherOn: false, text: 'ok' } } },
+      readonly: { state: 'readonly' },
+    };
+    Object.keys(states).forEach(function (k) {
+      var r = card(spec, function () { return states[k]; });
+      var c = r.card;
+      assert.ok(c.classList.contains('is-' + k), k);
+      assert.eq(c.querySelectorAll('button, input').length, 0, k + ' is read only');
+      assert.eq(c.querySelectorAll('img, b').length, 0, k + ': labels and options stay text');
+      assert.ok(c.querySelector('.md-q-label strong'), 'inline Markdown in labels');
+      if (k === 'answered') {
+        assert.eq(c.querySelector('.md-q-state').textContent, 'Answered');
+        assert.deep(Array.prototype.map.call(c.querySelectorAll('.md-q-answer'), function (x) { return x.textContent; }), ['X', 'No answer']);
+      } else if (k === 'submitted') {
+        assert.eq(c.querySelector('.md-q-state').textContent, 'Submitted');
+        assert.eq(c.querySelector('.md-q-answer').textContent, '<b>Y</b>');
+      } else {
+        assert.eq(c.querySelector('.md-q-meta').textContent, '2 questions');
+        assert.eq(c.querySelectorAll('.md-q-chip').length, 2, 'options shown as chips');
+      }
+      Array.prototype.forEach.call(c.querySelectorAll('*'), function (n) {
+        Array.prototype.forEach.call(n.attributes, function (a) { assert.ok(!/^on/i.test(a.name), 'handler attribute ' + a.name); });
+      });
+    });
+    var none = stage();
+    M.renderInto(none, '```lyra-questions\n' + JSON.stringify(spec) + '\n```');
+    assert.ok(none.querySelector('.md-q.is-readonly'), 'without a callback the card is a static preview');
+    M.renderInto(none, '```lyra-questions\n{broken\n```');
+    assert.ok(!none.querySelector('.md-q') && none.querySelector('.md-code-lang').textContent === 'lyra-questions', 'fallback');
+  });
+
+  test('dom avatar: a detached agent gets a hollow amber ring, not the online dot', function () {
+    var el = stage();
+    var av = A.el({ handle: 'iris', display_name: 'Iris' }, 'md', { status: 'detached' });
+    el.appendChild(av);
+    var dot = av.querySelector('.avatar-status');
+    assert.ok(dot.classList.contains('is-detached') && !dot.classList.contains('is-on'));
+    assert.ok(getComputedStyle(dot).boxShadow.indexOf('inset') !== -1, 'inset ring');
+    var on = A.el({ handle: 'x' }, 'md', { status: 'on' });
+    el.appendChild(on);
+    assert.ok(getComputedStyle(dot).backgroundColor !== getComputedStyle(on.querySelector('.avatar-status')).backgroundColor);
+  });
+
+  test('dom worldmap: offline SVG, pins as positioned buttons, select, hover and mark', function () {
+    var el = stage();
+    var picked = [];
+    var hovered = [];
+    var nodes = [{ id: 1, name: 'Aurora edge', slug: 'aurora-sg-01', status: 'active', lat: 1.35, lon: 103.82, city: 'Singapore' },
+      { id: 2, name: 'Dune archive', slug: 'dune', status: 'offline', lat: -33.87, lon: 151.21 },
+      { id: 3, name: 'Fjord bastion', slug: 'fjord', status: 'active', lat: null, lon: null }];
+    var map = WM.render(document, { nodes: nodes, selectedId: 2, label: 'Servers',
+      onSelect: function (n) { picked.push(n.id); }, onHover: function (n) { hovered.push(n ? n.id : null); } });
+    el.appendChild(map);
+    assert.eq(map.getAttribute('role'), 'group'); assert.eq(map.getAttribute('aria-label'), 'Servers');
+    assert.ok(map.querySelector('svg path.wmap-land[fill-rule="evenodd"]'), 'land outline');
+    assert.eq(map.querySelector('svg').getAttribute('aria-hidden'), 'true');
+    assert.eq(map.querySelectorAll('[href], [src], img, image, foreignObject').length, 0, 'nothing to fetch');
+    var pins = map.querySelectorAll('button.wmap-pin');
+    assert.eq(pins.length, 2, 'nodes without coordinates get no pin');
+    assert.eq(pins[0].style.left, (100 * 283.82 / 360).toFixed(3) + '%');
+    assert.eq(pins[0].style.top, (100 * 82.65 / 142).toFixed(3) + '%');
+    assert.eq(pins[0].getAttribute('aria-label'), 'Aurora edge, active, Singapore');
+    assert.ok(pins[1].classList.contains('is-offline') && pins[1].classList.contains('is-selected'));
+    assert.eq(pins[1].getAttribute('aria-pressed'), 'true');
+    pins[0].click();
+    pins[0].dispatchEvent(new PointerEvent('pointerenter'));
+    pins[0].dispatchEvent(new PointerEvent('pointerleave'));
+    assert.deep(picked, [1]); assert.deep(hovered, [1, null]);
+    WM.mark(map, { selectedId: 1, hoverId: 2 });
+    assert.ok(pins[0].classList.contains('is-selected') && !pins[1].classList.contains('is-selected'));
+    assert.ok(pins[1].classList.contains('is-hover'));
+    assert.eq(pins[0].getAttribute('aria-pressed'), 'true');
+  });
 })();

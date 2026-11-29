@@ -1,12 +1,13 @@
-// Lyra board, Stage 3 (UI_DESIGN_V2.md, schema v5). Every node is built with createElement /
+// Lyra board, Wave 2 (UI_DESIGN_V2.md, schema v6). Every node is built with createElement /
 // createTextNode; no HTML string is ever parsed. Modules loaded first: LyraBrand (head),
-// LyraMarkdown, LyraImgPop, LyraStore, LyraAvatar, LyraLifecycle.
+// LyraMarkdown, LyraImgPop, LyraStore, LyraAvatar, LyraLifecycle, LyraBoard, LyraWorldMap.
 'use strict';
 
 const $ = (id) => document.getElementById(id);
 const MOD = {
   md: window.LyraMarkdown || null, pop: window.LyraImgPop || null, store: window.LyraStore || null,
   av: window.LyraAvatar || null, life: window.LyraLifecycle || null, brand: window.LyraBrand || null,
+  map: window.LyraWorldMap || null,
 };
 const B = window.LyraBoard;          // pure board rules (board.js)
 const store = MOD.store ? MOD.store.create() : null;
@@ -27,12 +28,19 @@ const STATUS = {
   needs_input: { label: 'needs input', cls: 'info', rank: 0, title: 'Waiting for your input' },
   stalled: { label: 'stalled', cls: 'bad', rank: 1, title: 'Busy, but no activity for a long time' },
   stale: { label: 'no updates', cls: 'warn', rank: 2, title: 'Working, but progress updates stopped' },
-  detached: { label: 'detached', cls: 'warn', rank: 3, title: 'Online, but its session stream is not attached' },
+  detached: { label: 'detached', cls: 'detached', rank: 3,
+    title: 'Checking in, but no consumer is taking its messages (session stream detached)' },
   working: { label: 'working', cls: 'info', rank: 4 },
   unknown: { label: 'unknown', cls: '', rank: 5, title: 'Online, activity not reported' },
   idle: { label: 'idle', cls: 'ok', rank: 6 },
   offline: { label: 'offline', cls: '', rank: 7 },
 };
+
+// Stage 4B control plane: how an agent can be woken (agent_controls.wake_kind).
+const WAKE_KINDS = { none: 'None', claim_wait: 'Claim wait', tmux: 'tmux', desktop_thread: 'Desktop thread',
+  command: 'Command', webhook: 'Webhook' };
+const SERVER_STATUS_LABEL = { active: 'Active', maintenance: 'Maintenance', offline: 'Offline', retired: 'Retired' };
+const SERVER_KIND_LABEL = { server: 'Server', pc: 'PC', bastion: 'Bastion', proxy: 'Proxy' };
 
 const S = {
   me: null, board: null, convs: [], conv: null, msgs: [], replyTo: null, view: null,
@@ -46,6 +54,14 @@ const S = {
   // Snapshot versions: a read takes a number when it starts and commits only if no newer read of
   // the same resource has committed, so a late, older response can never overwrite newer state.
   snap: { board: { started: 0, committed: 0 }, convs: { started: 0, committed: 0 }, msgs: { started: 0, committed: 0 } },
+  // Question cards: per "messageId:blockIndex", the owner's answers and submit state survive re-renders.
+  qcards: new Map(),
+  // @mention autocomplete in group chats.
+  mention: { open: false, items: [], sel: 0, q: null },
+  groupPage: 1,
+  // Senate Servers tab (GET /api/v1/servers; hidden on 403).
+  servers: { list: [], loaded: false, forbidden: false, seq: 0, text: '', status: 'all', selectedId: null, hoverId: null,
+    error: '', timer: null },
 };
 
 // =============================================================================
@@ -76,6 +92,11 @@ const ICONS = {
   back: 'M15 6l-6 6 6 6',
   chevron: 'M9 6l6 6-6 6',
   bell: 'M6 16V11a6 6 0 0112 0v5l1.5 2h-15L6 16zM10 20.5a2.2 2.2 0 004 0',
+  chat: 'M5 5.5h14v10H10.5L5 19.5z',
+  people: 'M9 11a3 3 0 100-6 3 3 0 000 6zM3.5 19c.6-3 2.8-4.5 5.5-4.5s4.9 1.5 5.5 4.5M16 11a2.5 2.5 0 100-5M17.5 14.6c1.7.5 2.8 2 3 4.4',
+  project: 'M3.5 7h6.5l2 2h8.5v9.5h-17z',
+  task: 'M5 5h14v14H5zM8.5 12l2.5 2.5 4.5-5',
+  wake: 'M13 3L5 13.5h6L10 21l9-11h-6z',
 };
 function icon(name, size) {
   const svg = document.createElementNS(SVG_NS, 'svg');
@@ -179,8 +200,9 @@ function anyDialogOpen() { return !!document.querySelector('dialog[open]'); }
 
 // Body text: Markdown + KaTeX through markdown.js. If that module failed to load, fall back to
 // plain text with https links only, so a conversation is still readable.
-function renderBody(text) {
-  if (MOD.md) return MOD.md.render(text);
+// opts: { mentions: [handles] to highlight, questions: fn(spec, index) for lyra-questions cards }.
+function renderBody(text, opts) {
+  if (MOD.md) return MOD.md.render(text, opts || {});
   const frag = document.createDocumentFragment();
   const rx = /(https:\/\/[^\s<>"')\]]+)/g;
   let last = 0; let m;
@@ -198,6 +220,26 @@ function avatar(p, size, opts) {
   if (MOD.av) return MOD.av.el(p, size, opts || {});
   return h('span', { class: 'avatar avatar-' + (size || 'md'), 'aria-hidden': 'true' },
     (p && (p.display_name || p.handle) || '?').slice(0, 1).toUpperCase());
+}
+
+// Presence dot for an agent: detached (hollow amber) is never shown as online or offline.
+function presenceDot(a) {
+  if (!a || (a.status && a.status !== 'admitted')) return null;
+  const p = a.presence || {};
+  if (p.effective_status === 'detached') return 'detached';
+  return p.online ? 'on' : 'off';
+}
+
+// --- toasts: short confirmations and errors that float above everything else -------------
+function toast(text, kind) {
+  const box = $('toasts');
+  const t = h('div', { class: 'toast' + (kind ? ' is-' + kind : ''), role: kind === 'bad' ? 'alert' : null },
+    h('span', { class: 'toast-text', text }),
+    h('button', { type: 'button', class: 'toast-close', 'aria-label': 'Dismiss', onclick: () => t.remove() }, '×'));
+  box.append(t);
+  while (box.children.length > 3) box.firstChild.remove();
+  setTimeout(() => { t.classList.add('is-leaving'); setTimeout(() => t.remove(), 200); }, kind === 'bad' ? 6000 : 3200);
+  return t;
 }
 
 // =============================================================================
@@ -493,6 +535,7 @@ async function refreshAll(initial) {
   renderProjects();
   renderSenate();
   renderTitle();
+  loadServers().catch(() => {});          // the Servers tab; never blocks or fails the board load
   if (initial) {
     if (S.view.selectedConvId != null) await openConv(S.view.selectedConvId, { restore: true, propagate: true });
     else if (S.view.pendingAgentId != null) {
@@ -550,7 +593,7 @@ function invalidate(flags) {
 // --- SSE: cursor seeded from /board, reset reloads, tick watchdog, reconnect banner --------
 
 const EVENT_TYPES = ['presence', 'principal', 'invite', 'pool', 'host', 'project', 'message', 'message_state',
-  'message_progress', 'conversation', 'reset', 'tick'];
+  'message_progress', 'conversation', 'server', 'reset', 'tick'];
 
 function stopEvents() {
   if (S.es) { S.es.close(); S.es = null; }
@@ -681,6 +724,7 @@ function onEvent(type, ev) {
       break;
     case 'message_progress': invalidate({ conv: inConv, board: true }); break;
     case 'conversation': invalidate({ convs: true }); break;
+    case 'server': scheduleServers(); break;            // the topology only; the board is unchanged
     default: invalidate({ board: true });
   }
 }
@@ -802,10 +846,18 @@ function notifyNewMessages() {
   S.notifyConvs.clear();
   for (const id of ids) {
     const c = S.convs.find((x) => x.id === id);
-    if (!c || c.kind !== 'owner_agent' || !c.last || c.last.sender_id === ownerId()) continue;
+    if (!c || !c.last || c.last.sender_id === ownerId()) continue;
+    if (B.isGroup(c)) {                      // a project or task chat: name the chat, not one agent
+      const sender = convAgents(c).find((m) => m.id === c.last.sender_id);
+      if (sender && isMuted(sender.id)) continue;
+      notify(convTitle(c), `${sender ? sender.display_name + ': ' : ''}${B.plainExcerpt(c.last.excerpt)}`, `lyra-conv-${c.id}`,
+        () => openConv(c.id, { user: true }));
+      continue;
+    }
+    if (c.kind !== 'owner_agent') continue;
     const a = convAgents(c)[0];
     if (!a || isMuted(a.id)) continue;
-    notify(`${a.display_name}`, c.last.excerpt, `lyra-conv-${c.id}`, () => openConv(c.id, { user: true }));
+    notify(`${a.display_name}`, B.plainExcerpt(c.last.excerpt), `lyra-conv-${c.id}`, () => openConv(c.id, { user: true }));
   }
 }
 
@@ -919,14 +971,17 @@ function agentRow(a) {
   if (a.unconfirmed) extras.push(`${a.unconfirmed} unconfirmed`);
   if (conv && conv.unread_count) extras.push(`${conv.unread_count} unread`);
   if (isMuted(a.id)) extras.push('muted');
-  if (!extras.length) extras.push(p.online ? 'online' : `last seen ${ago(p.last_checkin_at)}`);
+  if (!extras.length) {
+    extras.push(p.effective_status === 'detached' ? 'not taking messages'
+      : p.online ? 'online' : `last seen ${ago(p.last_checkin_at)}`);
+  }
   const ctx = typeof st.context_pct === 'number' ? ctxRing(st.context_pct) : null;
 
   const admitted = a.status === 'admitted';
   const main = h('button', { type: 'button', class: 'agent-main', 'aria-expanded': String(expanded),
     'aria-controls': detailsId, title: admitted ? 'Click for details · Middle-click to chat' : 'Click for details',
     onclick: () => { toggleIn(S.view.expandedAgentIds, a.id); renderAgents(); } },
-    avatar(a, 'md', { status: a.status === 'admitted' ? (p.online ? 'on' : 'off') : null, consul }),
+    avatar(a, 'md', { status: presenceDot(a), consul }),
     h('span', { class: 'agent-text' },
       h('span', { class: 'agent-line1' },
         h('span', { class: 'agent-name', text: a.display_name }),
@@ -965,6 +1020,8 @@ function agentDetails(a, id) {
   add('Images', supportsImages(a) ? 'accepted' : 'text only');
   add('Queue', `${a.waiting || 0} waiting, ${a.unconfirmed || 0} unconfirmed`);
   add('Stream', st.attached === false ? 'not attached' : st.attached ? 'attached' : 'unknown');
+  add('Consumer', consumerNode(a));
+  add('Wake', wakeNode(a.control));
   if (a.hold) add('Hold', [`since ${fullTime(a.hold.since)}`, a.hold.reason ? `, ${a.hold.reason}` : '']);
   add('Handle', '@' + a.handle);
   add('Host', p.host ? hostName(p.host) : 'unknown');
@@ -981,6 +1038,7 @@ function agentDetails(a, id) {
   if (a.status === 'admitted') {
     actions.append(
       h('button', { type: 'button', class: 'primary', onclick: () => openWith(a) }, 'Message'),
+      wakeButton(a),
       a.hold ? h('button', { type: 'button', class: 'ghost', onclick: () => setHold(a, false) }, 'Resume delivery')
         : h('button', { type: 'button', class: 'ghost', title: 'Stop handing it new messages without revoking access',
           onclick: () => setHold(a, true) }, 'Hold delivery'),
@@ -995,6 +1053,53 @@ function agentDetails(a, id) {
     a.hold ? h('p', { class: 'hold-note', text: 'Delivery is held: messages wait on the server until you resume.' }) : null,
     h('label', {}, a.pool && a.pool.is_reporter ? 'Pool (usage reporter)' : 'Pool', poolSel),
     actions);
+}
+
+// --- Stage 4B control plane: consumer liveness and Consul wake ---------------------------
+
+function wakeLabel(ctrl) {
+  const k = (ctrl && ctrl.wake_kind) || 'none';
+  return WAKE_KINDS[k] || k;
+}
+
+// Is a connector currently claiming (or recently claimed) this agent's messages?
+function consumerNode(a) {
+  const p = (a && a.presence) || {};
+  const on = !!p.consumer_active;
+  return h('span', { class: 'consumer ' + (on ? 'is-on' : 'is-off'),
+    title: on ? 'A connector is taking this agent\'s messages' : 'No connector is taking this agent\'s messages right now' },
+  h('span', { class: 'consumer-dot', 'aria-hidden': 'true' }), h('span', { text: on ? 'active' : 'inactive' }),
+  !on && p.last_claim_at ? h('span', { class: 'consumer-sub muted' }, agoNode(p.last_claim_at, 'last claim ')) : null);
+}
+
+function wakeNode(ctrl) {
+  const c = ctrl || {};
+  return h('span', { class: 'wake-info' }, h('span', { class: 'wake-kind', text: wakeLabel(c) }),
+    c.wake_target ? h('code', { class: 'wake-target', title: c.wake_target, text: c.wake_target }) : null);
+}
+
+function wakeButton(a, cls) {
+  const ctrl = a.control || {};
+  const b = h('button', { type: 'button', class: (cls || 'ghost') + ' wake-btn', 'data-wake': a.id,
+    title: ctrl.wake_kind && ctrl.wake_kind !== 'none' ? `Wake ${a.display_name} through ${wakeLabel(ctrl)}`
+      : `Signal ${a.display_name}'s waiting connector (no wake method registered)`,
+    onclick: () => wakeAgent(a, b) }, icon('wake', 14), h('span', { text: 'Wake' }));
+  return b;
+}
+
+async function wakeAgent(a, btn) {
+  const label = btn ? btn.querySelector('span') : null;
+  if (btn) { btn.disabled = true; if (label) label.textContent = 'Waking…'; }
+  try {
+    const r = await api('POST', `/api/v1/consul/agents/${a.id}/wake`, { reason: 'woken by the owner from the board' });
+    const via = r.control && r.control.wake_kind && r.control.wake_kind !== 'none' ? ` through ${wakeLabel(r.control)}` : '';
+    toast(`Wake signal sent to ${a.display_name}${via}.`, 'ok');
+    schedule({ board: true });
+  } catch (e) {
+    if (e.name !== 'AbortError') toast(`Could not wake ${a.display_name}: ${e.message}`, 'bad');
+  } finally {
+    if (btn) { btn.disabled = false; if (label) label.textContent = 'Wake'; }
+  }
 }
 
 // Compact chevron for machine and pool cards, the same as agent rows (rotates when expanded).
@@ -1252,8 +1357,11 @@ function computeNeeds() {
     if (p.effective_status === 'needs_input') out.push({ agent: a, kind: 'input', rank: 0, why: 'Waiting for your input', since });
     else if (p.effective_status === 'stalled') out.push({ agent: a, kind: 'stalled', rank: 1, why: 'Stalled: busy with no activity', since });
     if (!p.online && (a.waiting || a.unconfirmed)) {
-      out.push({ agent: a, kind: 'offline', rank: 2, why: `Offline with ${a.waiting || a.unconfirmed} message${(a.waiting || a.unconfirmed) === 1 ? '' : 's'} waiting`,
-        since: p.last_checkin_at });
+      const n = a.waiting || a.unconfirmed;
+      const detached = p.effective_status === 'detached';
+      out.push({ agent: a, kind: detached ? 'detached' : 'offline', rank: 2,
+        why: `${detached ? 'Detached' : 'Offline'} with ${n} message${n === 1 ? '' : 's'} waiting`,
+        since: detached ? since : p.last_checkin_at });
     } else if (a.unconfirmed) {
       out.push({ agent: a, kind: 'unconfirmed', rank: 2, why: 'Delivery unconfirmed: check and retry', since });
     }
@@ -1450,9 +1558,20 @@ function ownerId() { return S.board && S.board.owner ? S.board.owner.id : (S.me 
 function convAgents(c) { return (c.members || []).filter((m) => m.kind === 'agent'); }
 
 function convTitle(c) {
+  if (B.isGroup(c)) return c.title || (c.kind === 'task' ? 'Task chat' : 'Project chat');
   const names = convAgents(c).map((m) => m.display_name);
   return c.kind === 'agent_agent' ? names.join(' and ') : (names[0] || 'Conversation');
 }
+
+// A square glyph tile for project and task chats (people get round avatars).
+function groupTile(kind, size) {
+  return h('span', { class: 'group-tile is-' + kind + (size ? ' is-' + size : ''), 'aria-hidden': 'true' },
+    icon(kind === 'task' ? 'task' : 'project', size === 'sm' ? 14 : 16));
+}
+
+function groupKindLabel(kind) { return kind === 'task' ? 'Task' : 'Project'; }
+
+function groupMembersCount(c) { return (c.members || []).length; }
 
 function renderTitle() {
   const unread = S.convs.reduce((n, c) => n + B.ownerUnread(c), 0);     // agent-to-agent never counts
@@ -1469,15 +1588,28 @@ function renderTitle() {
   document.title = total ? `(${total > 99 ? '99+' : total}) Lyra` : 'Lyra';
 }
 
+// Group rows: name the sender of the last message, since several agents talk there.
+function convExcerpt(c) {
+  if (!c.last) return 'No messages yet';
+  const text = B.plainExcerpt(c.last.excerpt);
+  if (c.last.sender_id === ownerId()) return 'You: ' + text;
+  if (B.isGroup(c)) {
+    const who = (c.members || []).find((m) => m.id === c.last.sender_id);
+    return (who ? who.display_name + ': ' : '') + text;
+  }
+  return text;
+}
+
 function convRow(c) {
   const agents = convAgents(c);
+  const group = B.isGroup(c);
   const consul = c.kind === 'owner_agent' && agents.some((m) => m.role === 'consul');
   const active = S.conv && S.conv.id === c.id;
   const unread = B.ownerUnread(c);
-  const mine = c.last && c.last.sender_id === ownerId();
-  const lead = c.kind === 'agent_agent' && MOD.av ? MOD.av.stack(agents, 'xs')
+  const lead = group ? groupTile(c.kind) : c.kind === 'agent_agent' && MOD.av ? MOD.av.stack(agents, 'xs')
     : avatar(agents[0] || {}, 'md', { status: null, consul });
   const dm = c.kind === 'owner_agent';
+  const members = groupMembersCount(c);
   const main = h('button', { type: 'button', class: 'conv-main', 'aria-current': active ? 'true' : null,
     'aria-haspopup': dm ? 'menu' : null,
     onclick: () => openConv(c.id, { user: true }),
@@ -1486,24 +1618,35 @@ function convRow(c) {
     lead,
     h('span', { class: 'conv-text' },
       h('span', { class: 'conv-title' }, h('span', { text: convTitle(c) }),
-        consul ? h('span', { class: 'tag-consul', text: 'Consul' }) : null),
-      h('span', { class: 'conv-excerpt', text: c.last ? (mine ? 'You: ' : '') + c.last.excerpt : 'No messages yet' })),
+        consul ? h('span', { class: 'tag-consul', text: 'Consul' }) : null,
+        group ? h('span', { class: 'sr-only', text: `, ${groupKindLabel(c.kind).toLowerCase()} chat` }) : null),
+      h('span', { class: 'conv-excerpt', text: convExcerpt(c) })),
     h('span', { class: 'conv-meta' },
       h('span', { text: c.last ? shortTime(c.last.created_at) : '' }),
+      group && !unread ? h('span', { class: 'conv-members', title: `${members} member${members === 1 ? '' : 's'}`,
+        'aria-label': `${members} member${members === 1 ? '' : 's'}` }, icon('people', 12), h('span', { class: 'tnum', text: String(members) })) : null,
       unread ? h('span', { class: 'count-badge', 'aria-label': `${unread} unread`, text: unread > 99 ? '99+' : String(unread) }) : null));
+  if (group) main.title = `${groupKindLabel(c.kind)} chat, ${members} member${members === 1 ? '' : 's'}`;
   const pin = h('button', { type: 'button', class: 'conv-pin quiet', 'aria-pressed': String(!!c.pinned),
     'aria-label': (c.pinned ? 'Unpin ' : 'Pin ') + convTitle(c), title: c.pinned ? 'Unpin conversation' : 'Pin conversation',
     onclick: (ev) => { ev.stopPropagation(); togglePin(c); } }, icon('pin', 16));
-  return h('div', { class: 'conv-row' + (active ? ' active' : '') + (unread ? ' unread' : '') + (consul ? ' is-consul' : ''),
-    'data-conv-id': c.id }, main, pin);
+  return h('div', { class: 'conv-row' + (active ? ' active' : '') + (unread ? ' unread' : '') + (consul ? ' is-consul' : '')
+    + (group ? ' is-group' : ''), 'data-conv-id': c.id, 'data-kind': c.kind }, main, pin);
+}
+
+function convGroupsNow(extra) {
+  return B.convGroups(S.convs, Object.assign({ hiddenIds: S.view.hiddenConvIds, page: S.teamPage || 1,
+    groupPage: S.groupPage || 1 }, extra || {}));
 }
 
 function orderedConvs() {
-  const g = B.convGroups(S.convs, { hiddenIds: S.view.hiddenConvIds, page: S.teamPage || 1 });
-  return { pinned: g.pinned, own: g.dm, team: g.teamAll, flat: g.pinned.concat(g.dm, g.teamAll) };
+  const g = convGroupsNow();
+  return { pinned: g.pinned, own: g.dm, groups: g.groupAll, team: g.teamAll,
+    flat: g.pinned.concat(g.dm, g.groupAll, g.teamAll) };
 }
 
-const CONV_GROUPS = [['pinned', 'Pinned'], ['dm', 'Direct Message'], ['team', 'DM Between Agents']];
+const CONV_GROUPS = [['pinned', 'Pinned'], ['dm', 'Direct Message'], ['group', 'Project & task chats'],
+  ['team', 'DM Between Agents']];
 
 function toggleConvGroup(id) {
   toggleIn(S.view.collapsedConvGroups, id);
@@ -1523,10 +1666,15 @@ function pager(page, pages, label, go) {
 
 function renderConvList() {
   const root = clear($('conv-list'));
-  const g = B.convGroups(S.convs, { hiddenIds: S.view.hiddenConvIds, page: S.teamPage || 1 });
+  const g = convGroupsNow();
   S.teamPage = g.page;
-  const lists = { pinned: g.pinned, dm: g.dm, team: g.team };
-  const totals = { pinned: g.pinned.length, dm: g.dm.length, team: g.teamAll.length };
+  S.groupPage = g.groupPage;
+  const lists = { pinned: g.pinned, dm: g.dm, group: g.group, team: g.team };
+  const totals = { pinned: g.pinned.length, dm: g.dm.length, group: g.groupAll.length, team: g.teamAll.length };
+  const paging = {
+    group: g.groupPages > 1 ? pager(g.groupPage, g.groupPages, 'Project and task chat pages', (p) => { S.groupPage = p; renderConvList(); }) : null,
+    team: g.pages > 1 ? pager(g.page, g.pages, 'DM Between Agents pages', (p) => { S.teamPage = p; renderConvList(); }) : null,
+  };
   for (const [id, title] of CONV_GROUPS) {
     if (!totals[id]) continue;
     const collapsed = S.view.collapsedConvGroups.includes(id);
@@ -1537,8 +1685,7 @@ function renderConvList() {
         h('span', { class: 'conv-group-chev', 'aria-hidden': 'true' }, icon('chevron', 12)),
         h('span', { class: 'conv-group-title', text: title }),
         h('span', { class: 'conv-group-count tnum', text: String(totals[id]) })),
-      id === 'team' && !collapsed && g.pages > 1
-        ? pager(g.page, g.pages, 'DM Between Agents pages', (p) => { S.teamPage = p; renderConvList(); }) : null);
+      !collapsed ? paging[id] || null : null);
     const body = h('div', { class: 'conv-group-body', id: bodyId, role: 'group', 'aria-label': title, hidden: collapsed },
       lists[id].map(convRow));
     root.append(h('section', { class: 'conv-group', 'data-group': id }, head, body));
@@ -1576,7 +1723,7 @@ function renderConvMenu(focusSel) {
       paged.pages > 1 ? pager(paged.page, paged.pages, 'Agent DM pages', (p) => {
         m.page = p; renderConvMenu(p > paged.page ? '.pager-btn:last-of-type' : '.pager-btn:first-of-type'); }) : null),
     paged.items.length ? paged.items.map((x) => h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-conv-id': x.id,
-      title: x.last ? x.last.excerpt : '', onclick: () => { closeConvMenu(false); openConv(x.id, { user: true }); } },
+      title: x.last ? B.plainExcerpt(x.last.excerpt) : '', onclick: () => { closeConvMenu(false); openConv(x.id, { user: true }); } },
       avatar(other(x), 'xs'), h('span', { class: 'clip ctx-label', text: other(x).display_name || convTitle(x) }),
       h('span', { class: 'ctx-time tnum', text: x.last ? shortTime(x.last.created_at) : '' })))
       : h('p', { class: 'ctx-empty', text: `${agent.display_name || 'This agent'} has no DMs with other agents yet.` })));
@@ -1696,17 +1843,20 @@ async function openConv(id, opts) {
   const o = opts || {};
   if (o.user) {
     unhideConv(id);
-    // An agent DM opened from elsewhere (menu, switcher, X): page the list to it.
-    const teamAll = B.convGroups(S.convs, {}).teamAll;
-    const at = teamAll.findIndex((c) => c.id === id);
+    // An agent DM or a group chat opened from elsewhere (menu, switcher, X, a task): page the list to it.
+    const all = B.convGroups(S.convs, {});
+    const at = all.teamAll.findIndex((c) => c.id === id);
     if (at !== -1) S.teamPage = Math.floor(at / B.TEAM_PAGE_SIZE) + 1;
+    const gat = all.groupAll.findIndex((c) => c.id === id);
+    if (gat !== -1) S.groupPage = Math.floor(gat / B.GROUP_PAGE_SIZE) + 1;
   }
   if (!S.conv || S.conv.id !== id) {
     leaveConv();
     const meta = S.convs.find((c) => c.id === id);
     if (!meta && !o.restore) return;
     S.conv = { id, kind: meta ? meta.kind : 'owner_agent', read_only: meta ? meta.read_only : false,
-      members: meta ? meta.members : [] };
+      members: meta ? meta.members : [], title: meta ? meta.title : null,
+      project_id: meta ? meta.project_id : null, task_id: meta ? meta.task_id : null };
     S.msgs = [];
     S.view.selectedConvId = id;
     S.view.pendingAgentId = null;
@@ -1739,6 +1889,9 @@ async function reloadConv(opts) {
     S.conv.kind = r.kind;
     S.conv.read_only = r.read_only;
     S.conv.members = meta.members || S.conv.members;
+    S.conv.title = r.title || meta.title || null;
+    S.conv.project_id = r.project_id != null ? r.project_id : meta.project_id;
+    S.conv.task_id = r.task_id != null ? r.task_id : meta.task_id;
     const before = S.msgs.length ? S.msgs[S.msgs.length - 1].id : 0;
     S.msgs = r.messages || [];
     S.optimistic = S.optimistic.filter((o) => !S.msgs.some((m) => m.client_msg_id && m.client_msg_id === o.client_msg_id));
@@ -1784,8 +1937,27 @@ function openWith(agent, opts) {
 function recipientAgent() {
   if (!S.conv || !S.board) return null;
   if (S.conv.pendingTo) return agentById(S.conv.pendingTo.id) || S.conv.pendingTo;
+  if (B.isGroup(S.conv)) return null;                   // groups route by @mention or to the leader
   const m = (S.conv.members || []).find((x) => x.kind === 'agent');
   return m ? agentById(m.id) : null;
+}
+
+function inGroup() { return !!(S.conv && S.conv.id != null && B.isGroup(S.conv)); }
+
+// The open group chat: admitted agent members (board data where known), its project or task,
+// and the leader that receives messages without an @mention.
+function groupInfo() {
+  const conv = S.conv;
+  const ctx = B.groupContext(conv, (S.board && S.board.projects) || []);
+  const members = convAgents(conv).map((m) => Object.assign({}, m, agentById(m.id) || {}, { kind: 'agent' }))
+    .filter((m) => !m.status || m.status === 'admitted');
+  return { members, project: ctx.project, task: ctx.task, leaderId: ctx.leaderId,
+    leader: members.find((m) => m.id === ctx.leaderId) || null };
+}
+
+function memberHandles() {
+  return (S.conv && S.conv.members ? S.conv.members : []).filter((m) => m.kind === 'agent' && m.handle)
+    .map((m) => String(m.handle).toLowerCase());
 }
 
 function goBackToList() {
@@ -1818,20 +1990,39 @@ function renderThreadHeader() {
         h('div', { class: 'who-sub', text: 'DM between agents, read only' })));
     return;
   }
+  if (B.isGroup(S.conv)) {
+    const g = groupInfo();
+    const kind = S.conv.kind;
+    const n = (S.conv.members || []).length;
+    const where = kind === 'task'
+      ? [g.project ? `Task in ${g.project.name}` : 'Task chat', g.leader ? `led by ${g.leader.display_name}` : 'no leader']
+      : ['Project chat', g.leader ? `managed by ${g.leader.display_name}` : 'no manager'];
+    head.classList.add('is-group');
+    head.append(groupTile(kind),
+      h('div', { class: 'conv-who' },
+        h('div', { class: 'who-name' }, h('span', { text: convTitle(S.conv) }),
+          h('span', { class: 'tag-group is-' + kind, text: groupKindLabel(kind) }),
+          g.task ? h('span', { class: 'pill ' + taskStatusCls(g.task.status), text: stateLabel(TASK_STATES, g.task.status) }) : null),
+        h('div', { class: 'who-sub', text: `${where.join(', ')}, ${n} member${n === 1 ? '' : 's'}` })),
+      MOD.av ? h('span', { class: 'group-stack', title: g.members.map((m) => m.display_name).join(', ') },
+        MOD.av.stack(g.members.slice(0, 5), 'sm')) : null);
+    return;
+  }
   const a = recipientAgent();
   if (!a) { head.append(h('span', { class: 'muted', text: 'Conversation' })); return; }
   const consul = a.role === 'consul';
   if (consul) head.classList.add('is-consul');
   const p = a.presence || {};
-  head.append(avatar(a, 'md', { status: a.status === 'admitted' ? (p.online ? 'on' : 'off') : null, consul }),
+  head.append(avatar(a, 'md', { status: presenceDot(a), consul }),
     h('div', { class: 'conv-who' },
       h('div', { class: 'who-name' }, h('span', { text: a.display_name }),
         consul ? h('span', { class: 'pill consul', text: 'Consul' }) : null,
         a.hold ? h('span', { class: 'pill hold', text: 'held' }) : null,
         statusPill(a)),
       h('div', { class: 'who-sub', text: [`@${a.handle}`, p.provider ? providerName(p.provider) : null,
-        p.online ? ((p.modes || []).includes('jump') ? 'queue and jump queue' : 'queue only')
-          : 'offline: messages wait until it reconnects'].filter(Boolean).join(', ') })));
+        p.effective_status === 'detached' ? 'detached: messages wait until a consumer attaches'
+          : p.online ? ((p.modes || []).includes('jump') ? 'queue and jump queue' : 'queue only')
+            : 'offline: messages wait until it reconnects'].filter(Boolean).join(', ') })));
 }
 
 function nearBottom(box) { return box.scrollHeight - box.scrollTop - box.clientHeight <= 48; }
@@ -1841,9 +2032,85 @@ function receiptHandlers(m) {
   return { onCancel: cancelMessage, onRetryDelivery: retryDelivery, onDetails: showDetails };
 }
 
+function isOwnerMsg(m) { return !!(m && m.sender && (m.sender.kind === 'owner' || m.sender.id === ownerId())); }
+
+// --- question cards (```lyra-questions) ------------------------------------------------
+
+// The owner's later reply to a question message, if any (reply_to.id === msg.id).
+function answerOf(m) {
+  if (!B.questionsAnswered(m, S.msgs, ownerId())) return null;
+  return S.msgs.find((x) => x.reply_to && x.reply_to.id === m.id && x.id > m.id && isOwnerMsg(x)) || null;
+}
+
+function questionsFor(m) {
+  if (!MOD.md || m.id == null || m.local) return null;
+  const mine = isOwnerMsg(m);
+  return (spec, index) => {
+    const key = `${m.id}:${index}`;
+    let q = S.qcards.get(key);
+    if (q && q.state === 'submitted') return { state: 'submitted', answers: q.answers, shown: q.shown };
+    const reply = mine ? null : answerOf(m);
+    if (reply) return { state: 'answered', shown: MOD.md.readAnswers(spec, reply.body || '') };
+    const writable = !mine && S.conv && !S.conv.read_only && S.conv.kind !== 'agent_agent';
+    if (!writable) return { state: 'readonly' };
+    if (!q) {
+      q = { state: 'active', answers: MOD.md.initialAnswers(spec), busy: false, error: '', shown: null };
+      S.qcards.set(key, q);
+    }
+    return { state: 'active', answers: q.answers, busy: q.busy, error: q.error,
+      onChange: () => { q.error = ''; },
+      onSubmit: (answers, summary) => submitAnswers(m, spec, q, summary) };
+  };
+}
+
+// Answers go back as a reply to the question message, so reply_to marks the card answered after a
+// reload. In a group chat the reply @mentions the asking agent: replies route by mention there.
+async function submitAnswers(m, spec, q, summary) {
+  const group = B.isGroup(S.conv);
+  const asker = m.sender && m.sender.kind === 'agent' && m.sender.handle ? m.sender.handle : null;
+  const body = group && asker ? `@${asker} ${summary}` : summary;
+  const agent = group ? null : recipientAgent();
+  const modes = (agent && agent.presence && agent.presence.modes) || ['queue'];
+  q.busy = true;
+  q.error = '';
+  try {
+    await api('POST', `/api/v1/messages/${m.id}/reply`, { body, mode: modes.includes('queue') ? 'queue' : modes[0],
+      client_msg_id: clientId(), client_sent_at: now() });
+  } catch (e) {
+    q.busy = false;
+    q.error = `Not sent: ${e.status ? e.message : 'network error'}. Your answers are kept.`;
+    renderMessages({});
+    throw e;
+  }
+  q.busy = false;
+  q.state = 'submitted';
+  q.shown = {};
+  spec.questions.forEach((x) => { q.shown[x.id] = MOD.md.answerText(x, q.answers[x.id]); });
+  try { if (await loadConvs()) renderConvList(); } catch (_e) { schedule({ convs: true }); }
+  await reloadConv({ toBottom: true });
+}
+
+// --- group chats: per-recipient delivery ---------------------------------------------------
+
+function deliveryRow(m) {
+  return h('span', { class: 'dlv-row', role: 'list', 'aria-label': 'Delivery to each agent' },
+    B.deliveryBadges(m.deliveries).map((b) => h('span', { class: 'dlv' + (b.cls ? ' is-' + b.cls : ''), role: 'listitem',
+      title: b.title, 'data-state': b.state, 'data-handle': b.handle },
+    h('span', { class: 'dlv-dot', 'aria-hidden': 'true' }), h('span', { class: 'dlv-who', text: '@' + b.handle }),
+    h('span', { class: 'dlv-state', text: b.label }))));
+}
+
+function localState(m) {
+  if (m.local === 'sending') return h('span', { class: 'msg-state', text: 'Sending…' });
+  return h('span', { class: 'msg-state failed' }, `Not sent: ${m.local_error || 'error'} `,
+    h('button', { type: 'button', class: 'quiet', onclick: () => retrySend(m) }, 'Retry'),
+    h('button', { type: 'button', class: 'quiet', onclick: () => discardSend(m) }, 'Discard'));
+}
+
 function messageNode(m, ctx) {
-  const mine = m.sender && (m.sender.kind === 'owner' || m.sender.id === ownerId());
+  const mine = isOwnerMsg(m);
   const team = S.conv.kind === 'agent_agent';
+  const group = B.isGroup(S.conv);
   const consul = m.sender && m.sender.role === 'consul';
   const head = h('div', { class: 'msg-head' },
     h('strong', { text: mine ? 'You' : m.sender.display_name }),
@@ -1854,11 +2121,17 @@ function messageNode(m, ctx) {
     m.mode === 'jump' ? h('span', { class: 'pill info', text: 'Jump queue' }) : null,
     m.retry ? h('span', { class: 'pill', text: 'retried' }) : null);
   const bubble = h('div', { class: 'bubble' }, head,
-    m.reply_to ? h('div', { class: 'quote', text: `${m.reply_to.sender_name}: ${m.reply_to.excerpt}` }) : null,
-    m.body ? h('div', { class: 'msg-body' }, renderBody(m.body)) : null,
+    m.reply_to ? h('div', { class: 'quote', text: `${m.reply_to.sender_name}: ${B.plainExcerpt(m.reply_to.excerpt)}` }) : null,
+    m.body ? h('div', { class: 'msg-body' }, renderBody(m.body, { mentions: group ? memberHandles() : null,
+      questions: questionsFor(m) })) : null,
     h('div', { class: 'image-strip' }, (m.attachments || []).map((img) => thumb(img))));
   const foot = h('div', { class: 'msg-foot' });
-  if (mine && m.recipient && m.recipient.kind === 'agent' && MOD.life) {
+  if (group) {
+    if (m.local) foot.append(localState(m));
+    else if ((m.deliveries || []).length) foot.append(deliveryRow(m));
+    else if (mine) foot.append(h('span', { class: 'msg-state', title: 'No @mention and no leader: no agent was notified',
+      text: 'Posted, no agent notified' }));
+  } else if (mine && m.recipient && m.recipient.kind === 'agent' && MOD.life) {
     const handlers = receiptHandlers(m);
     const rc = MOD.life.renderReceipt(m, { replied: MOD.life.replied(m, ctx.msgs) }, handlers);
     if (m.id != null) S.receiptNodes.set(m.id, { el: rc, handlers });
@@ -1904,11 +2177,32 @@ function thumb(image, opts) {
   return img;
 }
 
+// A re-render (any refresh) must not steal focus from a question card being answered.
+function focusMark(box) {
+  const ae = document.activeElement;
+  if (!ae || !box.contains(ae) || !ae.dataset || !ae.dataset.focus) return null;
+  const host = ae.closest('[data-msg-id]');
+  const card = ae.closest('.md-q');
+  if (!host || !card) return null;
+  return { mid: host.getAttribute('data-msg-id'), qi: card.getAttribute('data-q-index'), key: ae.dataset.focus,
+    start: typeof ae.selectionStart === 'number' ? ae.selectionStart : null, end: ae.selectionEnd };
+}
+
+function focusRestore(box, mark) {
+  if (!mark) return;
+  const el = box.querySelector(`[data-msg-id="${CSS.escape(mark.mid)}"] .md-q[data-q-index="${CSS.escape(String(mark.qi))}"]`
+    + ` [data-focus="${CSS.escape(mark.key)}"]`);
+  if (!el || el.disabled || el.hidden) return;
+  el.focus({ preventScroll: true });
+  if (mark.start != null && el.setSelectionRange) { try { el.setSelectionRange(mark.start, mark.end); } catch (_e) { /* ignore */ } }
+}
+
 function renderMessages(opts) {
   const box = $('messages');
   const o = opts || {};
   const wasNear = nearBottom(box);
   const top = box.scrollTop;
+  const mark = focusMark(box);
   clear(box);
   S.receiptNodes.clear();
   if (!S.conv) {
@@ -1941,6 +2235,7 @@ function renderMessages(opts) {
     box.scrollTop = top;
     if (o.grew) $('new-pill').hidden = false;
   }
+  focusRestore(box, mark);
   maybeMarkRead();
 }
 
@@ -2126,21 +2421,26 @@ function renderComposer() {
   const ro = !S.conv || S.conv.read_only || S.conv.kind === 'agent_agent';
   $('read-only').hidden = !(S.conv && ro);
   $('composer').hidden = ro;
-  if (ro) return;
+  if (ro) { closeMention(); return; }
   resolveReply();
+  const group = inGroup();
   const agent = recipientAgent();
-  const modes = (agent && agent.presence && agent.presence.modes) || ['queue'];
+  // Group chats send in the queue: several recipients may advertise different modes.
+  const modes = group ? ['queue'] : (agent && agent.presence && agent.presence.modes) || ['queue'];
   const prev = $('compose-mode').value;
   const sel = clear($('compose-mode'));
   const want = S.draftMode && modes.includes(S.draftMode) ? S.draftMode : (modes.includes(prev) ? prev : modes[0]);
   modes.forEach((m) => sel.append(h('option', { value: m, selected: m === want, text: m === 'jump' ? 'Jump queue' : 'Queue' })));
-  sel.parentElement.hidden = modes.length < 2;
-  $('compose-mode-static').hidden = modes.length >= 2;
+  sel.parentElement.hidden = group || modes.length < 2;
+  $('compose-mode-static').hidden = group || modes.length >= 2;
   $('compose-mode-static').textContent = modes[0] === 'jump' ? 'Jump queue' : 'Queue';
+  $('compose-body').placeholder = group ? 'Message the chat, @ to mention (Ctrl+Enter to send)' : 'Write a message (Ctrl+Enter to send)';
+  renderRoute();
+  if (!group) closeMention();
   const rt = clear($('reply-to'));
   rt.hidden = !S.replyTo;
   if (S.replyTo) {
-    const excerpt = S.replyTo.body ? S.replyTo.body.slice(0, 120) : ((S.replyTo.attachments || []).length ? '[Image]' : '');
+    const excerpt = S.replyTo.body ? B.plainExcerpt(S.replyTo.body).slice(0, 120) : ((S.replyTo.attachments || []).length ? '[Image]' : '');
     rt.append(h('span', { text: `Replying to ${S.replyTo.sender ? S.replyTo.sender.display_name : 'message'}: ${excerpt}` }),
       h('button', { type: 'button', class: 'quiet', 'aria-label': 'Cancel reply', onclick: () => {
         S.replyTo = null; saveDraft(); renderComposer(); } }, 'Cancel'));
@@ -2148,6 +2448,93 @@ function renderComposer() {
   renderImages();
   autoGrow();
   requestAnimationFrame(() => autoGrow());
+}
+
+// --- group chats: routing hint and @mention autocomplete ------------------------------------
+
+// "Default: @dario" (no mention: the leader gets it), "To: @alpha @beta", or no recipient at all.
+function renderRoute() {
+  const el = $('compose-route');
+  if (!inGroup()) { el.hidden = true; clear(el); return; }
+  const g = groupInfo();
+  const r = B.groupRoute($('compose-body').value, g.members, g.leaderId);
+  const role = S.conv.kind === 'task' ? 'task leader' : 'project manager';
+  clear(el);
+  el.hidden = false;
+  el.dataset.route = r.kind;
+  if (r.kind === 'mentions') {
+    el.append(h('span', { class: 'route-label', text: 'To:' }), ...r.targets.map((t) => h('span', { class: 'route-who', text: '@' + t.handle })));
+    el.title = `Only the mentioned agents receive this message (${r.targets.map((t) => t.display_name).join(', ')})`;
+  } else if (r.kind === 'leader') {
+    el.append(h('span', { class: 'route-label', text: 'Default:' }), h('span', { class: 'route-who', text: '@' + r.leader.handle }));
+    el.title = `Without an @mention, ${r.leader.display_name} (the ${role}) receives this message`;
+  } else {
+    el.append(h('span', { class: 'route-label', text: 'No recipient:' }), h('span', { text: '@mention an agent' }));
+    el.title = `No ${role} to fall back on: mention an agent, or the message is only posted`;
+  }
+  if (r.unknown.length) el.append(h('span', { class: 'route-unknown', text: r.unknown.map((x) => '@' + x).join(' ') + ' not in this chat' }));
+}
+
+function updateMention() {
+  const ta = $('compose-body');
+  if (!inGroup() || ta.selectionStart !== ta.selectionEnd) { closeMention(); return; }
+  const q = B.mentionQuery(ta.value, ta.selectionStart);
+  const items = q ? B.mentionCandidates(groupInfo().members, q.query, 6) : [];
+  if (!q || !items.length) { closeMention(); return; }
+  const prev = S.mention.open && S.mention.items[S.mention.sel] ? S.mention.items[S.mention.sel].handle : null;
+  S.mention = { open: true, items, q, sel: Math.max(0, items.findIndex((p) => p.handle === prev)) };
+  renderMention();
+}
+
+function renderMention() {
+  const list = clear($('mention-list'));
+  const ta = $('compose-body');
+  const m = S.mention;
+  list.hidden = !m.open;
+  if (!m.open) {
+    ta.removeAttribute('aria-activedescendant');
+    ta.removeAttribute('aria-controls');
+    $('mention-status').textContent = '';
+    return;
+  }
+  const g = groupInfo();
+  m.items.forEach((p, i) => {
+    list.append(h('li', { id: 'mention-opt-' + i, role: 'option', class: 'mention-item', 'aria-selected': String(i === m.sel),
+      'data-handle': p.handle,
+      onpointerdown: (ev) => { ev.preventDefault(); pickMention(i); },
+      onmousemove: () => { if (m.sel !== i) { m.sel = i; renderMention(); } } },
+    avatar(p, 'xs', { status: presenceDot(agentById(p.id) || p) }),
+    h('span', { class: 'mention-name', text: p.display_name }),
+    h('span', { class: 'mention-handle', text: '@' + p.handle }),
+    p.id === g.leaderId ? h('span', { class: 'mention-tag', text: S.conv.kind === 'task' ? 'leader' : 'manager' }) : null));
+  });
+  ta.setAttribute('aria-controls', 'mention-list');
+  ta.setAttribute('aria-activedescendant', 'mention-opt-' + m.sel);
+  const n = m.items.length;
+  const text = `${n} agent${n === 1 ? '' : 's'} to mention, ${m.items[m.sel].display_name} selected`;
+  if ($('mention-status').textContent !== text) $('mention-status').textContent = text;
+}
+
+function pickMention(i) {
+  const m = S.mention;
+  const p = m.items[i];
+  if (!p || !m.q) return;
+  const ta = $('compose-body');
+  const r = B.applyMention(ta.value, m.q, p.handle);
+  ta.value = r.text;
+  ta.focus();
+  ta.setSelectionRange(r.caret, r.caret);
+  closeMention();
+  saveDraft();
+  autoGrow();
+  renderImages();
+  renderRoute();
+}
+
+function closeMention() {
+  if (!S.mention.open && $('mention-list').hidden) return;
+  S.mention = { open: false, items: [], sel: 0, q: null };
+  renderMention();
 }
 
 // Middle-click on an uploaded thumbnail: "[Attachment #id: name]" at the caret, then keep typing.
@@ -2194,18 +2581,27 @@ async function onDraftImageError(item, img) {
   if (S.staged.includes(item)) renderImages();
 }
 
+// Images: the DM agent must accept them; in a group chat every recipient of this message must.
+function imagesAllowed() {
+  if (!inGroup()) return supportsImages(recipientAgent());
+  const g = groupInfo();
+  const r = B.groupRoute($('compose-body').value, g.members, g.leaderId);
+  return r.targets.length > 0 && r.targets.every((t) => supportsImages(agentById(t.id)));
+}
+
 function renderImages() {
-  const agent = recipientAgent();
-  const allowed = supportsImages(agent);
+  const allowed = imagesAllowed();
+  const group = inGroup();
   const note = $('compose-image-note');
   const attach = $('compose-attach');
   // aria-disabled keeps the control focusable, so keyboard and touch users still get the tooltip.
   attach.setAttribute('aria-disabled', String(!allowed || S.sending));
   setAttachTip(allowed ? `Attach image (up to ${B.mbLabel(B.attachmentLimit(S.board && S.board.settings))})`
-    : 'Text only: this agent does not accept images');
+    : group ? 'Text only: every recipient must accept images' : 'Text only: this agent does not accept images');
   // Staged or restored images stay in the draft; they just cannot be sent while images are off.
   note.hidden = !(S.conv && !allowed && S.staged.length);
-  note.textContent = 'This agent does not accept images right now. Remove them or send when it does.';
+  note.textContent = group ? 'A recipient of this message does not accept images. Remove them or change the @mentions.'
+    : 'This agent does not accept images right now. Remove them or send when it does.';
   const strip = clear($('compose-attachments'));
   for (const item of S.staged) {
     let tile;
@@ -2233,8 +2629,9 @@ function renderImages() {
 
 async function stageImages(files) {
   const error = $('compose-error');
-  if (!supportsImages(recipientAgent()) || !S.conv || S.conv.read_only) {
-    error.textContent = 'Image sending is disabled for this agent (text only).';
+  if (!S.conv || S.conv.read_only || !imagesAllowed()) {
+    error.textContent = inGroup() ? 'Image sending is off: a recipient of this message is text only.'
+      : 'Image sending is disabled for this agent (text only).';
     return;
   }
   if (S.sending) return;
@@ -2293,9 +2690,9 @@ $('compose-attach').addEventListener('click', () => {
   const attach = $('compose-attach');
   if (attach.getAttribute('aria-disabled') === 'true') {
     attach.focus();                       // shows the tooltip
-    if (!supportsImages(recipientAgent())) {
+    if (!imagesAllowed()) {
       const note = $('compose-image-note');   // touch screens have no hover: say it in the composer too
-      note.textContent = 'Text only: this agent does not accept images';
+      note.textContent = inGroup() ? 'Text only: every recipient must accept images' : 'Text only: this agent does not accept images';
       note.hidden = false;
     }
     return;
@@ -2312,13 +2709,33 @@ $('composer').addEventListener('drop', (ev) => {
   const files = Array.from(ev.dataTransfer.files);
   if (files.length) { ev.preventDefault(); stageImages(files); }
 });
-$('compose-body').addEventListener('input', () => { saveDraft(); autoGrow(); renderImages(); });
+$('compose-body').addEventListener('input', () => { saveDraft(); autoGrow(); renderImages(); renderRoute(); updateMention(); });
+$('compose-body').addEventListener('click', updateMention);
+$('compose-body').addEventListener('keyup', (ev) => {
+  if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(ev.key)) updateMention();
+});
+$('compose-body').addEventListener('blur', () => setTimeout(() => {
+  if (document.activeElement !== $('compose-body')) closeMention();
+}, 120));
 $('compose-mode').addEventListener('change', () => { S.draftMode = $('compose-mode').value; saveDraft(); });
 window.addEventListener('resize', autoGrow);
 
 $('compose-body').addEventListener('keydown', (ev) => {
   if (ev.isComposing || ev.keyCode === 229) return;
+  // @mention list: arrows move, Tab or Enter picks, Escape closes (Ctrl+Enter still sends).
+  if (S.mention.open && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+    const n = S.mention.items.length;
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      S.mention.sel = (S.mention.sel + (ev.key === 'ArrowDown' ? 1 : -1) + n) % n;
+      renderMention();
+      return;
+    }
+    if ((ev.key === 'Enter' || ev.key === 'Tab') && !ev.shiftKey) { ev.preventDefault(); pickMention(S.mention.sel); return; }
+    if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeMention(); return; }
+  }
   if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+    closeMention();
     ev.preventDefault();
     if (!$('compose-send').disabled) $('composer').requestSubmit();
   }
@@ -2331,26 +2748,34 @@ function clientId() {
 $('composer').addEventListener('submit', (ev) => {
   ev.preventDefault();
   if ($('compose-send').disabled || !S.conv || S.conv.read_only) return;
-  const agent = recipientAgent();
-  if (!agent) return;
+  closeMention();
+  const group = inGroup();
+  const agent = group ? null : recipientAgent();
+  if (!group && !agent) return;
   // Sending the same text again after a failure retries that message (same client id).
-  const failed = S.optimistic.find((x) => x.local === 'send_failed' && x.agent_id === agent.id
-    && x.body === $('compose-body').value && !S.staged.length);
+  const failed = S.optimistic.find((x) => x.local === 'send_failed' && x.body === $('compose-body').value && !S.staged.length
+    && (group ? x.group && x.conversation_id === S.conv.id : x.agent_id === agent.id));
   if (failed) { retrySend(failed); return; }
-  const entry = {
-    local: 'sending', id: null, client_msg_id: clientId(), client_sent_at: now(), body: $('compose-body').value,
-    attachment_ids: S.staged.map((item) => item.image.id),
-    attachments: S.staged.map((item) => item.image),
-    mode: $('compose-mode').value || 'queue', reply_to_id: S.replyTo ? S.replyTo.id : null,
-    reply_to: S.replyTo ? { id: S.replyTo.id, sender_name: S.replyTo.sender ? S.replyTo.sender.display_name : '',
-      excerpt: (S.replyTo.body || '').slice(0, 160) } : null,
-    created_at: now(), sender: { id: ownerId(), kind: 'owner', display_name: 'You' },
-    recipient: { id: agent.id, kind: 'agent', display_name: agent.display_name },
-    conversation_id: S.conv.id, agent_id: agent.id, draftKey: draftKey(),
-  };
+  // A group message is routed by the server (@mentions or the leader); a DM names its agent.
+  const entry = Object.assign(baseEntry(group ? 'queue' : $('compose-mode').value || 'queue'), group
+    ? { group: true, recipient: null, agent_id: null }
+    : { recipient: { id: agent.id, kind: 'agent', display_name: agent.display_name }, agent_id: agent.id });
   S.optimistic.push(entry);
   sendEntry(entry);
 });
+
+// The fields every optimistic send shares.
+function baseEntry(mode) {
+  return {
+    local: 'sending', id: null, client_msg_id: clientId(), client_sent_at: now(), body: $('compose-body').value,
+    attachment_ids: S.staged.map((item) => item.image.id), attachments: S.staged.map((item) => item.image),
+    mode, reply_to_id: S.replyTo ? S.replyTo.id : null,
+    reply_to: S.replyTo ? { id: S.replyTo.id, sender_name: S.replyTo.sender ? S.replyTo.sender.display_name : '',
+      excerpt: B.plainExcerpt(S.replyTo.body || '').slice(0, 160) } : null,
+    created_at: now(), sender: { id: ownerId(), kind: 'owner', display_name: 'You' },
+    conversation_id: S.conv.id, draftKey: draftKey(),
+  };
+}
 
 async function sendEntry(entry) {
   entry.local = 'sending';
@@ -2360,9 +2785,12 @@ async function sendEntry(entry) {
   const payload = { body: entry.body, mode: entry.mode, attachment_ids: entry.attachment_ids,
     client_msg_id: entry.client_msg_id, client_sent_at: entry.client_sent_at };
   try {
+    // Group chats post to the conversation (the server routes by @mention or to the leader);
+    // a reply keeps its reply_to in any conversation.
     const r = entry.reply_to_id
       ? await api('POST', `/api/v1/messages/${entry.reply_to_id}/reply`, payload)
-      : await api('POST', '/api/v1/messages', Object.assign({ to: entry.agent_id }, payload));
+      : entry.group ? await api('POST', `/api/v1/conversations/${entry.conversation_id}/messages`, payload)
+        : await api('POST', '/api/v1/messages', Object.assign({ to: entry.agent_id }, payload));
     S.optimistic.splice(S.optimistic.indexOf(entry), 1);
     // Clear the composer and the draft only after the server accepted the message.
     if (store && entry.draftKey) {
@@ -2435,6 +2863,39 @@ function projectPill(status) {
   return h('span', { class: 'pill ' + cls, text: stateLabel(PROJECT_STATES, status) });
 }
 
+function taskStatusCls(status) {
+  return { in_progress: 'info', in_review: 'info', blocked: 'bad', done: 'ok' }[status] || '';
+}
+
+// --- Stage 4C: project and task group chats --------------------------------------------------
+
+function openGroupChat(convId) {
+  if (convId == null || !S.convs.some((c) => c.id === convId)) {
+    toast('This chat is not ready yet. Try again in a moment.', 'bad');
+    schedule({ convs: true });
+    return;
+  }
+  openConv(convId, { user: true });
+}
+
+// A chat button for a project or task: the chat icon, an optional label and the unread count.
+function chatButton(convId, name, opts) {
+  const o = opts || {};
+  const c = convId != null ? S.convs.find((x) => x.id === convId) : null;
+  const unread = c ? B.ownerUnread(c) : 0;
+  const label = `Open the ${name} chat` + (unread ? `, ${unread} unread` : '');
+  return h('button', { type: 'button', class: (o.cls || 'ghost') + ' chat-btn' + (unread ? ' has-unread' : ''),
+    'aria-label': o.text ? null : label, title: o.title || label, disabled: convId == null, 'data-conv-id': convId,
+    onclick: (ev) => { ev.stopPropagation(); openGroupChat(convId); } },
+  icon('chat', 16), o.text ? h('span', { text: o.text }) : null,
+  unread ? h('span', { class: 'count-badge', 'aria-hidden': o.text ? null : 'true', text: unread > 99 ? '99+' : String(unread) }) : null);
+}
+
+function taskLeaderId(t) {
+  if (t.leader_principal_id != null) return t.leader_principal_id;
+  return t.leader ? t.leader.id : null;
+}
+
 function avatarRow(people, size) {
   return h('span', { class: 'avatar-row' }, (people || []).slice(0, 6).map((p) => avatar(p, size || 'xs',
     { label: p.display_name, consul: p.role === 'consul' })));
@@ -2475,15 +2936,23 @@ function renderProjects() {
   if (!shown.length) list.append(h('p', { class: 'list-empty', text: projects.length ? 'No projects with this status.' : 'No projects yet.' }));
   for (const p of shown) {
     const counts = taskCounts(p);
-    list.append(h('button', { type: 'button', class: 'proj-card' + (S.view.activeProjectId === p.id ? ' active' : ''),
+    const active = S.view.activeProjectId === p.id;
+    // The card opens the project (click, or Enter on its main button); the chat button and a
+    // middle-click open the project chat.
+    const card = h('div', { class: 'proj-card' + (active ? ' active' : ''), 'data-project-id': p.id,
+      title: p.conversation_id != null ? 'Click for tasks · Middle-click for the project chat' : null,
       onclick: () => { S.view.activeProjectId = p.id; S.view.projectView = 'detail'; saveView(); renderProjects(); renderTabs(); } },
-      h('span', { class: 'proj-card-top' }, h('span', { class: 'proj-card-name', text: p.name }), projectPill(p.status)),
-      countBar(counts),
-      h('span', { class: 'proj-card-foot' },
-        h('span', { class: 'person' }, p.pm ? avatar(p.pm, 'xs') : null, p.pm ? p.pm.display_name : 'No manager'),
-        avatarRow(p.members),
-        h('span', { class: 'tnum', text: `${counts.done || 0}/${counts.total - (counts.cancelled || 0)} done` +
-          (counts.blocked ? `, ${counts.blocked} blocked` : '') }))));
+      h('button', { type: 'button', class: 'proj-card-main', 'aria-current': active ? 'true' : null },
+        h('span', { class: 'proj-card-top' }, h('span', { class: 'proj-card-name', text: p.name }), projectPill(p.status)),
+        countBar(counts),
+        h('span', { class: 'proj-card-foot' },
+          h('span', { class: 'person' }, p.pm ? avatar(p.pm, 'xs') : null, p.pm ? p.pm.display_name : 'No manager'),
+          avatarRow(p.members),
+          h('span', { class: 'tnum', text: `${counts.done || 0}/${counts.total - (counts.cancelled || 0)} done` +
+            (counts.blocked ? `, ${counts.blocked} blocked` : '') }))),
+      chatButton(p.conversation_id, `${p.name} project`, { cls: 'icon-btn proj-chat' }));
+    if (p.conversation_id != null) B.bindMiddleClick(card, () => openGroupChat(p.conversation_id));
+    list.append(card);
   }
   const detail = h('div', { class: 'proj-detail' });
   const p = activeProject();
@@ -2507,6 +2976,7 @@ function projectDetail(p) {
       h('button', { type: 'button', class: 'proj-back conv-back quiet', 'aria-label': 'Back to projects',
         onclick: () => { S.view.projectView = 'list'; saveView(); renderTabs(); } }, icon('back', 18)),
       h('h2', { class: 'pane-title', text: p.name }), projectPill(p.status),
+      chatButton(p.conversation_id, `${p.name} project`, { cls: 'ghost', text: 'Project chat' }),
       h('button', { type: 'button', class: 'ghost', onclick: () => openProjectDialog(p) }, 'Edit project')),
     p.description ? h('div', { class: 'msg-body' }, renderBody(p.description)) : null,
     h('div', { class: 'people' },
@@ -2529,17 +2999,28 @@ function projectDetail(p) {
     const statusSel = h('select', { 'aria-label': `Status of ${t.title}`, onchange: (ev) => changeTaskStatus(p, t, ev.target) },
       TASK_STATES.map(([k, label]) => h('option', { value: k, selected: t.status === k, text: label })));
     const prio = Math.max(0, Math.min(3, t.priority));
-    list.append(h('div', { class: 'task is-' + t.status, 'data-task-id': t.id },
+    const leadId = taskLeaderId(t);
+    // The leader comes first and carries a "Lead" tag; the others follow in their order.
+    const people = t.assignees.slice().sort((x, y) => (y.id === leadId) - (x.id === leadId));
+    const row = h('div', { class: 'task is-' + t.status, 'data-task-id': t.id,
+      title: t.conversation_id != null ? 'Middle-click for the task chat' : null },
       h('span', { class: 'prio p' + prio, title: 'Priority', text: stateLabel(PRIORITIES, prio) }),
       h('span', { class: 'task-title', text: t.title }),
-      h('span', { class: 'task-side' }, statusSel,
+      h('span', { class: 'task-side' }, chatButton(t.conversation_id, `${t.title} task`, { cls: 'icon-btn task-chat' }), statusSel,
         h('button', { type: 'button', class: 'quiet', onclick: () => openTaskDialog(p, t) }, 'Edit')),
       t.description || (t.status === 'blocked' && t.blocked_reason) ? h('span', { class: 'task-desc' },
         t.status === 'blocked' && t.blocked_reason ? h('span', { class: 'task-blocked', text: `Blocked: ${t.blocked_reason}` }) : null,
         t.description ? h('span', { text: t.description.slice(0, 180) }) : null) : null,
-      h('span', { class: 'task-who' }, t.assignees.map((a) => h('button', { type: 'button', title: `Chat with ${a.display_name}`,
-        'aria-label': `Chat with ${a.display_name}`, onclick: () => { const ag = agentById(a.id); if (ag) openWith(ag); } },
-        avatar(a, 'xs'))))));
+      h('span', { class: 'task-who' }, people.map((a) => {
+        const lead = a.id === leadId;
+        const label = lead ? `${a.display_name} leads this task. Chat with ${a.display_name}` : `Chat with ${a.display_name}`;
+        return h('span', { class: 'task-person' + (lead ? ' is-lead' : '') },
+          h('button', { type: 'button', title: label, 'aria-label': label,
+            onclick: () => { const ag = agentById(a.id); if (ag) openWith(ag); } }, avatar(a, 'xs')),
+          lead ? h('span', { class: 'lead-tag', 'aria-hidden': 'true', text: 'Lead' }) : null);
+      })));
+    if (t.conversation_id != null) B.bindMiddleClick(row, () => openGroupChat(t.conversation_id));
+    list.append(row);
   }
   frag.append(list);
   return frag;
@@ -2657,8 +3138,9 @@ function openTaskDialog(p, t, preset) {
   PRIORITIES.forEach(([k, label]) => pr.append(h('option', { value: k, selected: (t ? t.priority : 1) === k, text: label })));
   $('tf-blocked').value = t && t.blocked_reason ? t.blocked_reason : '';
   syncBlockedField();
-  // Assignees come strictly from the project's members (spec 8.3).
+  // Assignees come strictly from the project's members (spec 8.3); the leader from the assignees.
   memberChecks($('tf-assignees'), p.members, t ? t.assignees.map((a) => a.id) : []);
+  syncLeaderOptions(t ? taskLeaderId(t) : null);
   $('tf-error').textContent = '';
   $('task-dialog').showModal();
   if (preset && preset.status === 'blocked') $('tf-blocked').focus(); else $('tf-title').focus();
@@ -2666,12 +3148,33 @@ function openTaskDialog(p, t, preset) {
 
 $('tf-status').addEventListener('change', syncBlockedField);
 
+// Task leader: one of the checked assignees. Without a choice the server picks the lowest id,
+// so the form shows that default instead of an empty option.
+function syncLeaderOptions(preferred) {
+  const sel = $('tf-leader');
+  const checked = Array.from($('tf-assignees').querySelectorAll('input:checked')).map((i) => Number(i.value));
+  const people = ((taskProject && taskProject.members) || []).filter((m) => checked.includes(m.id));
+  const keep = preferred != null ? preferred : (sel.value ? Number(sel.value) : null);
+  clear(sel);
+  if (!people.length) {
+    sel.append(h('option', { value: '', text: 'Choose assignees first' }));
+    sel.disabled = true;
+    return;
+  }
+  sel.disabled = false;
+  const want = people.some((m) => m.id === keep) ? keep : Math.min(...people.map((m) => m.id));
+  people.forEach((m) => sel.append(h('option', { value: m.id, selected: m.id === want,
+    text: m.display_name + (m.role === 'consul' ? ' (Consul)' : '') })));
+}
+$('tf-assignees').addEventListener('change', () => syncLeaderOptions(null));
+
 $('task-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const ids = Array.from($('tf-assignees').querySelectorAll('input:checked')).map((i) => Number(i.value));
   if (!ids.length) { $('tf-error').textContent = 'Select at least one project member.'; return; }
   const body = { title: $('tf-title').value.trim(), description: $('tf-desc').value.trim() || null,
-    status: $('tf-status').value, priority: Number($('tf-priority').value), assignee_ids: ids };
+    status: $('tf-status').value, priority: Number($('tf-priority').value), assignee_ids: ids,
+    leader_principal_id: $('tf-leader').value ? Number($('tf-leader').value) : null };
   if (!body.title) { $('tf-error').textContent = 'Enter a task title.'; return; }
   if (body.status === 'blocked') body.blocked_reason = $('tf-blocked').value.trim() || null;
   const seq = taskDialogSeq;
@@ -2714,6 +3217,8 @@ async function showTaskConflict(seq) {
   add('Status', stateLabel(TASK_STATES, latest.status) + (latest.status === 'blocked' && latest.blocked_reason ? `: ${latest.blocked_reason}` : ''));
   add('Priority', stateLabel(PRIORITIES, Math.max(0, Math.min(3, latest.priority))));
   add('Assignees', latest.assignees.map((a) => a.display_name).join(', '));
+  const lead = latest.assignees.find((a) => a.id === taskLeaderId(latest));
+  add('Leader', lead ? lead.display_name : '');
   add('Description', (latest.description || '').slice(0, 200));
   $('tf-conflict').hidden = false;
   $('tf-submit').textContent = 'Save my version';
@@ -2730,6 +3235,7 @@ $('tf-use-latest').addEventListener('click', () => {
   syncBlockedField();
   const ids = t.assignees.map((a) => a.id);
   $('tf-assignees').querySelectorAll('input[type="checkbox"]').forEach((i) => { i.checked = ids.includes(Number(i.value)); });
+  syncLeaderOptions(taskLeaderId(t));
   $('tf-conflict').hidden = true;
   $('tf-submit').textContent = 'Save task';
   conflictTask = null;
@@ -2745,9 +3251,83 @@ function listRow(...kids) { return h('div', { class: 'list-row' }, ...kids); }
 
 function renderSenate() {
   if (!S.board) return;
+  renderSenateTabs();
   renderConsul();
+  renderControl();
   renderAdmin();
   renderStorage(S.board.server_storage);
+}
+
+// --- Senate tabs: Governance and Servers (Servers hides when GET /servers answers 403) -----------
+
+// The Servers tab appears only once /servers has answered (a 403 never flashes it on screen).
+function serversAvailable() { return S.servers.loaded && !S.servers.forbidden; }
+
+function senateTab() { return serversAvailable() ? (S.view.senateTab || 'governance') : 'governance'; }
+
+// Board refreshes repaint the tabs only; the Servers view rebuilds when it opens or its data
+// changes (force), so presence traffic never moves focus out of the node list.
+function renderSenateTabs(force) {
+  const tab = senateTab();
+  const wasHidden = $('senate-servers').hidden;
+  $('senate-tab-servers').hidden = !serversAvailable();
+  document.querySelectorAll('.senate-tab').forEach((b) => {
+    const on = b.dataset.senateTab === tab;
+    b.setAttribute('aria-selected', String(on));
+    b.tabIndex = on ? 0 : -1;
+  });
+  $('senate-governance').hidden = tab !== 'governance';
+  $('senate-servers').hidden = tab !== 'servers';
+  if (tab === 'servers' && (wasHidden || force)) renderServers();
+}
+
+function setSenateTab(tab, focus) {
+  S.view.senateTab = tab;
+  saveView();
+  renderSenateTabs();
+  if (tab === 'servers' && !S.servers.loaded) loadServers().catch(() => {});
+  if (focus) document.querySelector(`.senate-tab[data-senate-tab="${tab}"]`).focus();
+}
+
+document.querySelectorAll('.senate-tab').forEach((b) => b.addEventListener('click', () => setSenateTab(b.dataset.senateTab)));
+document.querySelector('.senate-tabs').addEventListener('keydown', (ev) => {
+  const tabs = Array.from(document.querySelectorAll('.senate-tab:not([hidden])'));
+  const at = tabs.findIndex((t) => t.dataset.senateTab === senateTab());
+  const keys = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
+  let next = null;
+  if (keys[ev.key]) next = tabs[(at + keys[ev.key] + tabs.length) % tabs.length];
+  else if (ev.key === 'Home') next = tabs[0];
+  else if (ev.key === 'End') next = tabs[tabs.length - 1];
+  if (!next) return;
+  ev.preventDefault();
+  setSenateTab(next.dataset.senateTab, true);
+});
+
+// --- Agent control: wake method, consumer liveness and a Wake action per admitted agent ------
+
+function renderControl() {
+  // A refresh (Wake itself triggers one) keeps keyboard focus on the same agent's control.
+  const ae = document.activeElement;
+  const keep = ae && $('senate-control').contains(ae) && ae.closest('.control-row')
+    ? ae.closest('.control-row').dataset.agentId : null;
+  const box = clear($('senate-control'));
+  const agents = attentionSort((S.board.agents || []).filter((a) => a.status === 'admitted'));
+  if (!agents.length) { box.append(h('p', { class: 'list-empty', text: 'No admitted agents.' })); return; }
+  for (const a of agents) {
+    const ctrl = a.control || {};
+    box.append(h('div', { class: 'control-row', 'data-agent-id': a.id },
+      h('span', { class: 'control-who' }, avatar(a, 'sm', { status: presenceDot(a), consul: a.role === 'consul' }),
+        h('span', { class: 'control-name' }, h('strong', { class: 'clip', text: a.display_name }),
+          h('span', { class: 'muted clip', text: '@' + a.handle }))),
+      h('span', { class: 'control-status' }, statusPill(a)),
+      h('span', { class: 'control-consumer' }, consumerNode(a)),
+      h('span', { class: 'control-wake', title: ctrl.wake_target || wakeLabel(ctrl) }, wakeNode(ctrl)),
+      wakeButton(a, 'ghost')));
+  }
+  if (keep) {
+    const b = box.querySelector(`.control-row[data-agent-id="${CSS.escape(keep)}"] .wake-btn`);
+    if (b) b.focus({ preventScroll: true });
+  }
 }
 
 function renderConsul() {
@@ -2755,10 +3335,12 @@ function renderConsul() {
   const consul = S.board.consul;
   box.classList.toggle('has-consul', !!consul);
   if (consul) {
-    box.append(avatar(consul, 'lg', { consul: true, status: consul.presence && consul.presence.online ? 'on' : 'off' }),
+    const ca = agentById(consul.id) || consul;
+    const dot = presenceDot(Object.assign({ status: 'admitted' }, ca));
+    box.append(avatar(consul, 'lg', { consul: true, status: dot }),
       h('div', {},
         h('div', { class: 'consul-name', text: consul.display_name }),
-        h('div', { class: 'muted' }, `@${consul.handle}, `, consul.presence && consul.presence.online ? 'online' : 'offline'),
+        h('div', { class: 'muted' }, `@${consul.handle}, `, dot === 'detached' ? 'detached' : dot === 'on' ? 'online' : 'offline'),
         h('span', { class: 'pill consul', text: 'Consul' })));
   } else {
     box.append(h('p', { class: 'muted', text: 'No Consul currently appointed.' }));
@@ -2967,6 +3549,223 @@ document.querySelectorAll('[data-cleanup]').forEach((b) => b.addEventListener('c
   }
 }));
 
+// --- Senate Servers: offline world map, filterable node list, add, edit and delete ---------
+
+async function loadServers() {
+  const sv = S.servers;
+  const seq = ++sv.seq;
+  try {
+    const r = await api('GET', '/api/v1/servers');
+    if (seq !== sv.seq) return;
+    sv.list = r.servers || [];
+    sv.loaded = true;
+    sv.forbidden = false;
+    sv.error = '';
+    if (sv.selectedId != null && !sv.list.some((n) => n.id === sv.selectedId)) sv.selectedId = null;
+  } catch (e) {
+    if (seq !== sv.seq) return;
+    if (e.status === 403) { sv.forbidden = true; sv.loaded = true; sv.list = []; sv.error = ''; }
+    else if (e.status !== 401 && e.name !== 'AbortError') {
+      sv.loaded = true;                       // the tab shows, with the error, and the next event retries
+      sv.error = `Could not load the servers: ${e.message}`;
+    }
+  }
+  if (S.board) renderSenateTabs(true);
+}
+
+function scheduleServers() {
+  clearTimeout(S.servers.timer);
+  S.servers.timer = setTimeout(() => loadServers().catch(() => {}), 200);
+}
+
+function fmtCoord(lat, lon) {
+  if (lat == null || lon == null) return null;
+  const f = (v, pos, neg) => `${fmtNum(Math.abs(v), 2)}° ${v >= 0 ? pos : neg}`;
+  return `${f(lat, 'N', 'S')}, ${f(lon, 'E', 'W')}`;
+}
+
+function serverWhere(n) { return [n.city, n.region].filter(Boolean).join(', '); }
+
+function serverPill(status) {
+  const cls = { active: 'ok', maintenance: 'warn', offline: 'bad' }[status] || '';
+  return h('span', { class: 'pill ' + cls, text: SERVER_STATUS_LABEL[status] || status });
+}
+
+function renderServers() {
+  const sv = S.servers;
+  const counts = B.serverCounts(sv.list);
+  $('servers-count').textContent = !sv.loaded ? 'Loading…'
+    : `${counts.total} node${counts.total === 1 ? '' : 's'}, ${counts.active} active`;
+  $('servers-error').textContent = sv.error;
+  const chips = clear($('servers-status'));
+  [['all', 'All', counts.total]].concat(B.SERVER_STATUSES.map((s) => [s, SERVER_STATUS_LABEL[s], counts[s]])).forEach(([k, label, n]) =>
+    chips.append(h('button', { type: 'button', class: 'filter', 'aria-pressed': String(sv.status === k), 'data-status': k,
+      onclick: () => { sv.status = k; renderServers(); } },
+    k === 'all' ? null : h('span', { class: 'sv-dot is-' + k, 'aria-hidden': 'true' }), label,
+    h('span', { class: 'filter-n tnum', text: String(n) }))));
+  const shown = B.filterServers(sv.list, { text: sv.text, status: sv.status });
+  const unplaced = shown.filter((n) => !(MOD.map && MOD.map.project(n.lat, n.lon))).length;
+
+  const mapBox = clear($('servers-map'));
+  if (MOD.map) {
+    mapBox.append(MOD.map.render(document, { nodes: shown, selectedId: sv.selectedId, hoverId: sv.hoverId,
+      label: `Server locations, ${shown.length - unplaced} on the map`,
+      onSelect: (n) => selectServer(n.id, { fromMap: true }), onHover: (n) => hoverServer(n ? n.id : null) }));
+  }
+  if (unplaced) {
+    mapBox.append(h('p', { class: 'muted note servers-unplaced',
+      text: `${unplaced} node${unplaced === 1 ? ' has' : 's have'} no coordinates and ${unplaced === 1 ? 'is' : 'are'} listed only.` }));
+  }
+
+  const list = clear($('servers-list'));
+  if (!shown.length) {
+    list.append(h('p', { class: 'list-empty', text: !sv.loaded ? 'Loading servers…'
+      : sv.list.length ? 'No servers match this filter.' : 'No servers yet. Add the first one.' }));
+  }
+  for (const n of shown) {
+    const sel = n.id === sv.selectedId;
+    const row = h('button', { type: 'button', class: 'server-row' + (sel ? ' is-selected' : '') + (n.id === sv.hoverId ? ' is-hover' : ''),
+      'aria-pressed': String(sel), 'data-id': n.id,
+      onclick: () => selectServer(n.id, {}),
+      onpointerenter: () => hoverServer(n.id), onpointerleave: () => hoverServer(null) },
+    h('span', { class: 'sv-dot is-' + n.status, 'aria-hidden': 'true' }),
+    h('span', { class: 'sv-name' }, h('strong', { class: 'clip', text: n.name || n.slug }),
+      h('span', { class: 'muted clip sv-slug', text: n.slug })),
+    h('span', { class: 'sv-status', text: SERVER_STATUS_LABEL[n.status] || n.status }),
+    h('span', { class: 'sv-where clip', text: serverWhere(n) || 'No location' }),
+    h('span', { class: 'sv-addr clip', text: n.address || '' }));
+    list.append(h('div', { role: 'listitem', class: 'server-item' }, row));
+  }
+  renderServerDetail();
+}
+
+function renderServerDetail() {
+  const sv = S.servers;
+  const box = clear($('servers-detail'));
+  const n = sv.list.find((x) => x.id === sv.selectedId);
+  if (!n) {
+    box.append(h('p', { class: 'muted servers-hint', text: sv.list.length
+      ? 'Select a server on the map or in the list to see its details.' : 'Servers you add appear on the map and here.' }));
+    return;
+  }
+  const kv = h('dl', { class: 'kv' });
+  const add = (k, v) => { if (v != null && v !== '') kv.append(h('dt', { text: k }), h('dd', {}, v)); };
+  add('Slug', h('code', { class: 'sv-code', text: n.slug }));
+  add('Kind', SERVER_KIND_LABEL[n.kind] || n.kind);
+  add('Provider', n.provider);
+  add('Location', serverWhere(n));
+  add('Coordinates', fmtCoord(n.lat, n.lon) || 'not set');
+  add('Address', n.address ? h('code', { class: 'sv-code', text: n.address }) : null);
+  add('Lyra host', n.host_ref ? (hostRow(n.host_ref) ? `${hostName(n.host_ref)} (${n.host_ref})` : n.host_ref) : null);
+  add('Purpose', n.purpose);
+  add('Notes', n.notes);
+  add('Updated', n.updated_at ? agoNode(n.updated_at) : null);
+  box.append(h('div', { class: 'sv-detail-head' }, h('span', { class: 'sv-dot is-' + n.status, 'aria-hidden': 'true' }),
+    h('h3', { class: 'sv-detail-name', text: n.name || n.slug }), serverPill(n.status)),
+  kv,
+  h('div', { class: 'rail-actions' },
+    h('button', { type: 'button', class: 'ghost', onclick: () => openServerDialog(n) }, 'Edit server'),
+    h('button', { type: 'button', class: 'danger', onclick: () => deleteServer(n) }, 'Delete')));
+}
+
+function selectServer(id, opts) {
+  const sv = S.servers;
+  sv.selectedId = sv.selectedId === id && !(opts && opts.fromMap) ? null : id;
+  renderServers();
+  const row = document.querySelector(`.server-row[data-id="${id}"]`);
+  if (row && opts && opts.fromMap) row.scrollIntoView({ block: 'nearest' });
+}
+
+// Hover links a pin and its row without rebuilding either.
+function hoverServer(id) {
+  const sv = S.servers;
+  if (sv.hoverId === id) return;
+  sv.hoverId = id;
+  const map = document.querySelector('#servers-map .wmap');
+  if (map && MOD.map) MOD.map.mark(map, { selectedId: sv.selectedId, hoverId: id });
+  document.querySelectorAll('.server-row').forEach((r) => r.classList.toggle('is-hover', id != null && r.dataset.id === String(id)));
+}
+
+$('servers-filter').addEventListener('input', (ev) => { S.servers.text = ev.target.value; renderServers(); });
+$('server-add').addEventListener('click', () => openServerDialog(null));
+
+const SERVER_FIELDS = { name: 'sv-name', slug: 'sv-slug', kind: 'sv-kind', status: 'sv-status', provider: 'sv-provider',
+  city: 'sv-city', region: 'sv-region', lat: 'sv-lat', lon: 'sv-lon', address: 'sv-address', host_ref: 'sv-host',
+  purpose: 'sv-purpose', notes: 'sv-notes' };
+let editingServer = null;
+
+function openServerDialog(n) {
+  editingServer = n;
+  $('server-dialog-title').textContent = n ? 'Edit server' : 'Add server';
+  $('sv-submit').textContent = n ? 'Save server' : 'Add server';
+  const kind = clear($('sv-kind'));
+  B.SERVER_KINDS.forEach((k) => kind.append(h('option', { value: k, text: SERVER_KIND_LABEL[k] || k })));
+  const status = clear($('sv-status'));
+  B.SERVER_STATUSES.forEach((k) => status.append(h('option', { value: k, text: SERVER_STATUS_LABEL[k] || k })));
+  for (const [key, id] of Object.entries(SERVER_FIELDS)) {
+    const v = n ? n[key] : (key === 'kind' ? 'server' : key === 'status' ? 'active' : '');
+    $(id).value = v == null ? '' : String(v);
+    $(id).removeAttribute('aria-invalid');
+  }
+  $('sv-error').textContent = '';
+  $('server-dialog').showModal();
+  $('sv-name').focus();
+}
+
+function readServerForm() {
+  const out = {};
+  for (const [key, id] of Object.entries(SERVER_FIELDS)) out[key] = $(id).value.trim();
+  out.slug = out.slug.toLowerCase();
+  return out;
+}
+
+$('server-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const f = readServerForm();
+  const errs = B.serverErrors(f);
+  for (const [key, id] of Object.entries(SERVER_FIELDS)) {
+    if (errs[key]) $(id).setAttribute('aria-invalid', 'true'); else $(id).removeAttribute('aria-invalid');
+  }
+  const keys = Object.keys(SERVER_FIELDS).filter((k) => errs[k]);
+  if (keys.length) {
+    $('sv-error').textContent = keys.map((k) => errs[k]).join(' ');
+    $(SERVER_FIELDS[keys[0]]).focus();
+    return;
+  }
+  const opt = (v) => (v === '' ? null : v);
+  const body = { slug: f.slug, name: f.name, kind: f.kind || 'server', status: f.status || 'active',
+    provider: opt(f.provider), city: opt(f.city), region: opt(f.region), address: opt(f.address), host_ref: opt(f.host_ref),
+    purpose: opt(f.purpose), notes: opt(f.notes),
+    lat: f.lat === '' ? null : Number(f.lat), lon: f.lon === '' ? null : Number(f.lon) };
+  const was = editingServer;
+  $('sv-submit').disabled = true;
+  try {
+    const r = was ? await api('PATCH', `/api/v1/servers/${was.id}`, body) : await api('POST', '/api/v1/servers', body);
+    $('server-dialog').close();
+    S.servers.selectedId = r.server.id;
+    toast(`${was ? 'Saved' : 'Added'} ${r.server.name}.`, 'ok');
+    await loadServers();
+  } catch (e) {
+    $('sv-error').textContent = e.data && e.data.error === 'server_exists'
+      ? 'A server with this slug already exists. Choose another slug.' : e.message;
+    if (e.data && e.data.error === 'server_exists') { $('sv-slug').setAttribute('aria-invalid', 'true'); $('sv-slug').focus(); }
+  } finally {
+    $('sv-submit').disabled = false;
+  }
+});
+
+async function deleteServer(n) {
+  if (!window.confirm(`Delete ${n.name}? It leaves the map and the list.`)) return;
+  try {
+    await api('DELETE', `/api/v1/servers/${n.id}`);
+    if (S.servers.selectedId === n.id) S.servers.selectedId = null;
+    toast(`Deleted ${n.name}.`, 'ok');
+    await loadServers();
+  } catch (e) {
+    toast(`Could not delete ${n.name}: ${e.message}`, 'bad');
+  }
+}
+
 // =============================================================================
 // Power-user ergonomics: quick switcher, stepping, shortcuts
 // =============================================================================
@@ -2992,8 +3791,9 @@ function fuzzy(query, text) {
 function quickItems() {
   const items = [];
   for (const c of orderedConvs().flat) {
-    items.push({ kind: 'Conversation', label: convTitle(c), sub: c.last ? c.last.excerpt : '', avatar: convAgents(c)[0],
-      run: () => openConv(c.id, { user: true }) });
+    const group = B.isGroup(c);
+    items.push({ kind: group ? `${groupKindLabel(c.kind)} chat` : 'Conversation', label: convTitle(c),
+      sub: c.last ? B.plainExcerpt(c.last.excerpt) : '', avatar: group ? null : convAgents(c)[0], run: () => openConv(c.id, { user: true }) });
   }
   for (const a of (S.board.agents || []).filter((x) => x.status === 'admitted')) {
     items.push({ kind: 'Agent', label: `${a.display_name} @${a.handle}`, sub: activity(a).label, avatar: a,
@@ -3005,6 +3805,9 @@ function quickItems() {
   }
   [['chats', 'Chats'], ['projects', 'Projects'], ['senate', 'Senate'], ['agents', 'Agents']].forEach(([k, label]) =>
     items.push({ kind: 'Section', label, sub: '', run: () => setTab(k) }));
+  if (serversAvailable()) {
+    items.push({ kind: 'Section', label: 'Servers', sub: 'Senate', run: () => { setTab('senate'); setSenateTab('servers'); } });
+  }
   return items;
 }
 

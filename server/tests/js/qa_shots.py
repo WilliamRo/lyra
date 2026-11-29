@@ -136,6 +136,36 @@ def desktop(c, base, outdir, theme):
   c.eval("__qa.bottom()")
   shots.append(_shot(c, outdir, 'desktop-sidebar-collapsed' + sfx))
   c.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'h', bubbles: true }))")
+  # x. Wave 2: bubble typography, an open question card, a group chat with the @mention list, agent
+  #    control and the Servers map.
+  c.eval("__qa.tab('chats'); __qa.open('Codex')")
+  _ready(c, "document.querySelectorAll('#messages .md-q').length >= 2 && !!document.querySelector('#messages .md-h1')")
+  c.eval("document.querySelector('#messages .md-h1').scrollIntoView({ block: 'start' })")
+  shots.append(_shot(c, outdir, 'desktop-typography' + sfx))
+  c.eval("""(() => { const card = document.querySelector('#messages .md-q.is-active');
+    [...card.querySelectorAll('.md-q-opt')].find((b) => b.textContent === 'release/2.1').click();
+    [...card.querySelectorAll('.md-q-opt')].find((b) => b.textContent === 'Lint').click();
+    return __qa.bottom(); })()""")
+  shots.append(_shot(c, outdir, 'desktop-question-card' + sfx))
+  c.eval("__qa.open('CSP style-src-attr')")
+  _ready(c, "!!document.querySelector('#conv-header .tag-group') && !!document.querySelector('#messages .dlv')")
+  c.eval("""(() => { const b = document.getElementById('compose-body'); b.focus(); b.value = 'Thanks @';
+    b.setSelectionRange(8, 8); b.dispatchEvent(new Event('input', { bubbles: true })); return true; })()""")
+  _ready(c, "!document.getElementById('mention-list').hidden")
+  shots.append(_shot(c, outdir, 'desktop-group-chat' + sfx))
+  c.eval("""(() => { const b = document.getElementById('compose-body'); b.value = '';
+    b.dispatchEvent(new Event('input', { bubbles: true })); b.blur(); return true; })()""")
+  c.eval("__qa.tab('senate')")
+  _ready(c, "!document.getElementById('senate-tab-servers').hidden")
+  c.eval("document.getElementById('senate-tab-governance').click(); document.getElementById('control-title').scrollIntoView({ block: 'start' })")
+  _ready(c, "document.querySelectorAll('#senate-control .control-row').length >= 7")
+  shots.append(_shot(c, outdir, 'desktop-agent-control' + sfx))
+  c.eval("document.getElementById('senate-tab-servers').click()")
+  _ready(c, "document.querySelectorAll('.wmap-pin').length === 5")
+  c.eval("document.querySelector('.wmap-pin[aria-label^=\"Aurora edge\"]').click(); document.getElementById('pane-senate').scrollTop = 0")
+  _ready(c, "!!document.querySelector('.server-row.is-selected')")
+  shots.append(_shot(c, outdir, 'desktop-servers' + sfx))
+  c.eval("document.getElementById('senate-tab-governance').click(); __qa.tab('chats')")
   if light:
     c.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))")
     _ready(c, "document.getElementById('qs-dialog').open")
@@ -189,6 +219,18 @@ def mobile(c, base, outdir, theme):
   c.eval("document.getElementById('storage-title').scrollIntoView({ block: 'start' })")
   _ready(c, "true")
   shots.append(_shot(c, outdir, 'mobile-storage' + sfx))
+  # Wave 2 on the phone: an open question card, then the Servers map and list.
+  c.eval("__qa.tab('chats'); __qa.open('Codex')")
+  _ready(c, "document.querySelector('.chats').dataset.view === 'thread' && !!document.querySelector('#messages .md-q.is-active')")
+  c.eval("document.querySelector('#messages .md-q.is-active').scrollIntoView({ block: 'start' })")
+  shots.append(_shot(c, outdir, 'mobile-question-card' + sfx))
+  c.eval("__qa.tab('senate')")
+  _ready(c, "!document.getElementById('senate-tab-servers').hidden")
+  c.eval("document.getElementById('senate-tab-servers').click()")
+  _ready(c, "document.querySelectorAll('.wmap-pin').length === 5")
+  c.eval("document.getElementById('pane-senate').scrollTop = 0")
+  shots.append(_shot(c, outdir, 'mobile-servers' + sfx))
+  c.eval("document.getElementById('senate-tab-governance').click()")
   if theme == 'light':
     c.eval("__qa.tab('chats'); __qa.open('Dario')")
     _ready(c, "!!document.querySelector('#messages .image-strip img')")

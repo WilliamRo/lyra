@@ -100,7 +100,8 @@
   // Nothing may cross its container: every visible descendant of a rail card, row or card must stay
   // inside it horizontally, unless an ancestor in between clips it (overflow hidden, auto or scroll).
   const CONTAINERS = '.rail-card, .agent-row, .needs-item, .list-row, .proj-card, .conv-row, .stat, .task, .composer-row, ' +
-    '.topbar, .conv-header, .msg .bubble, .provider-head, .rail-details, .storage-head';
+    '.topbar, .conv-header, .msg .bubble, .provider-head, .rail-details, .storage-head, ' +
+    '.md-q-row, .md-callout, .control-row, .server-row, .servers-detail, .senate-tabs, .dlv-row';
   function overflowCheck(where) {
     const found = [];
     for (const c of qa(CONTAINERS)) {
@@ -135,6 +136,394 @@
     const main = q('#main');
     ok(main.scrollHeight <= main.clientHeight + 1 && document.documentElement.scrollHeight <= innerHeight + 1,
       `${where}: the app shell overflows (${main.scrollHeight} > ${main.clientHeight})`);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Wave 2: typography, question cards, honest presence and wake, group chats, Servers
+  // ---------------------------------------------------------------------------
+  const groupRow = (title) => qa('.conv-row', group('group')).find((r) => q('.conv-title span', r).textContent === title);
+  async function openGroup(title) {
+    q('[data-tab="chats"]').click();
+    const t = await until(() => q('.conv-group-toggle', group('group')), 3000, 'group section');
+    if (t.getAttribute('aria-expanded') === 'false') { t.click(); await wait(50); }
+    for (let i = 0; i < 4 && !groupRow(title); i++) {
+      const next = qa('.pager-btn', group('group'))[1];
+      if (!next || next.disabled) break;
+      next.click();
+      await wait(50);
+    }
+    const row = await until(() => groupRow(title), 4000, 'group row ' + title);
+    q('.conv-main', row).click();
+    await until(() => q('#conv-header .tag-group') && q('#conv-header .who-name span').textContent === title
+      && qa('#messages .msg').length > 0, 4000, 'group thread ' + title);
+    return row;
+  }
+  const board = async () => (await api('GET', '/api/v1/board')).data;
+  const agentId = async (handle) => (await board()).agents.find((a) => a.handle === handle).id;
+  const taskNamed = async (title) => (await api('GET', '/api/v1/projects')).data.projects
+    .find((p) => p.name === 'Route audit').tasks.find((t) => t.title === title);
+  const typeIn = (el, v, caret) => {
+    el.focus();
+    el.value = v;
+    const at = caret == null ? v.length : caret;
+    el.setSelectionRange(at, at);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const toastSays = (text, cls) => qa('#toasts .toast' + (cls ? '.' + cls : '')).some((t) => t.textContent.indexOf(text) === 0);
+
+  async function wave2Desktop() {
+    await step('typography: a clear heading scale, h1 rule, list rhythm, callouts, code pills, table rows', async () => {
+      q('[data-tab="chats"]').click();
+      await openConvByTitle('Codex');
+      const body = await until(() => qa('#messages .msg-body').find((b) => q('.md-h1', b)), 4000, 'release plan');
+      const fs = (el) => parseFloat(getComputedStyle(el).fontSize);
+      const base = fs(body);
+      const [h1, h2, h3, h4] = ['.md-h1', '.md-h2', '.md-h3', '.md-h4'].map((s) => q(s, body));
+      ok(h1.tagName === 'H3' && h2.tagName === 'H4' && h3.tagName === 'H5' && h4.tagName === 'H6', 'rendered one level down');
+      const ratio = (el) => Math.round(100 * fs(el) / base) / 100;
+      ok(ratio(h1) === 1.36 && ratio(h2) === 1.18 && ratio(h3) === 1.04 && ratio(h4) === 0.92,
+        `scale ${ratio(h1)} ${ratio(h2)} ${ratio(h3)} ${ratio(h4)}`);
+      ok(['740', '700', '660', '650'].join() === [h1, h2, h3, h4].map((e) => getComputedStyle(e).fontWeight).join(), 'weights');
+      ok(getComputedStyle(h1).borderBottomStyle === 'solid' && getComputedStyle(h1).borderBottomWidth === '1px', 'h1 hairline');
+      ok(getComputedStyle(h4).color === getComputedStyle(q('.conv-excerpt')).color, 'h4 is muted');
+      const li = q('.md-list li', body);
+      ok(Math.abs(parseFloat(getComputedStyle(li).marginTop) / fs(li) - 0.25) < 0.02, 'list item breathing room');
+      const p = q('.md-p', body);
+      ok(Math.abs(parseFloat(getComputedStyle(p).marginBottom) / fs(p) - 0.6) < 0.02, 'paragraph spacing');
+      const calls = qa('.md-callout', body);
+      ok(calls.length === 3 && calls.every((c) => c.getAttribute('role') === 'note' && q('.md-callout-title svg', c)), 'three callouts');
+      ok(calls.map((c) => q('.md-callout-title', c).textContent).join() === 'Tip,Warning,Caution', 'labels');
+      ok(new Set(calls.map((c) => getComputedStyle(c).borderLeftColor)).size === 3, 'each kind has its own accent');
+      ok(calls.every((c) => getComputedStyle(c).borderLeftWidth === '3px' && getComputedStyle(c).backgroundColor !== 'rgba(0, 0, 0, 0)'),
+        'bar and wash');
+      ok(getComputedStyle(q('.md-table th', body)).fontWeight === '650', 'table header weight');
+      const rows = qa('.md-table tbody tr', body);
+      ok(getComputedStyle(rows[1].cells[0]).backgroundColor !== getComputedStyle(rows[0].cells[0]).backgroundColor, 'row banding');
+      const code = q('.md-p .md-code', body);
+      ok(getComputedStyle(code).borderTopStyle === 'solid' && parseFloat(getComputedStyle(code).borderTopLeftRadius) >= 4, 'code pill');
+      await noCrossing('typography');
+    });
+    await step('question cards: an answered card loads read only; the open card validates and keeps focus through refreshes', async () => {
+      const cards = await until(() => qa('#messages .md-q').length >= 2 && qa('#messages .md-q'), 4000, 'cards');
+      const answered = cards.find((c) => c.classList.contains('is-answered'));
+      ok(answered && q('.md-q-state', answered).textContent === 'Answered', 'answered state');
+      ok(q('.md-q-answer', answered).textContent === 'Tomorrow morning', 'answer read back from the reply');
+      ok(!q('button', answered) && !q('input', answered), 'read only');
+      const card = cards.find((c) => c.classList.contains('is-active'));
+      ok(card && q('.md-q-title', card).textContent === 'Release branch' && q('.md-q-meta', card).textContent === '3 questions', 'open card');
+      ok(qa('.md-q-num', card).map((n) => n.textContent).join() === '1,2,3', 'numbered rows');
+      const checks = qa('.md-q-opt[role="checkbox"]', card);
+      ok(checks.find((b) => b.textContent === 'Unit tests').getAttribute('aria-checked') === 'true', 'default pick');
+      q('.md-q-submit', card).click();
+      ok(q('.md-q-row.is-invalid', card) && q('.md-q-error', card).textContent === 'Answer question 1.', 'required: ' + q('.md-q-error', card).textContent);
+      ok(document.activeElement.closest('.md-q-row') === q('.md-q-row', card), 'focus goes to the first invalid question');
+      const radios = qa('.md-q-opt[role="radio"]', card);
+      ok(radios.filter((r) => r.tabIndex === 0).length === 1, 'one tab stop per radio group');
+      radios[0].focus();
+      key(radios[0], 'ArrowRight');
+      ok(radios[1].getAttribute('aria-checked') === 'true' && document.activeElement === radios[1], 'arrows select');
+      ok(!q('.md-q-row.is-invalid', card) && q('.md-q-error', card).textContent === '', 'the error clears');
+      checks.find((b) => b.textContent === 'Lint').click();
+      const note = q('.md-q-input[data-focus="note:text"]', card);
+      typeIn(note, 'Rebase after the freeze', 6);
+      await hook('say?handle=codex&text=' + encodeURIComponent('Still here.'));
+      await until(() => q('#messages').textContent.indexOf('Still here.') !== -1, 5000, 'refresh');
+      const again = q('#messages .md-q.is-active');
+      ok(again !== card, 'the card was rebuilt');
+      const n2 = q('.md-q-input[data-focus="note:text"]', again);
+      ok(n2.value === 'Rebase after the freeze' && document.activeElement === n2 && n2.selectionStart === 6, 'value, focus and caret kept');
+      ok(qa('.md-q-opt[aria-checked="true"]', again).map((b) => b.textContent).join() === 'release/2.1,Unit tests,Lint', 'picks kept');
+    });
+    await step('question cards: Submit replies to the question with a Markdown summary; the card turns Submitted', async () => {
+      const card = q('#messages .md-q.is-active');
+      const qid = Number(card.closest('[data-msg-id]').dataset.msgId);
+      q('.md-q-submit', card).click();
+      const done = await until(() => q('#messages .md-q.is-submitted'), 5000, 'submitted');
+      ok(q('.md-q-state', done).textContent === 'Submitted', 'state');
+      ok(qa('.md-q-answer', done).map((a) => a.textContent).join('|') === 'release/2.1|Unit tests, Lint|Rebase after the freeze', 'summary');
+      const msgs = (await api('GET', `/api/v1/conversations/${convId('Codex')}/messages?limit=300`)).data.messages;
+      const reply = msgs.filter((m) => m.reply_to && m.reply_to.id === qid).pop();
+      ok(reply && reply.sender.kind === 'owner', 'reply_to the question');
+      ok(reply.body === '**Answers: Release branch**\n- **Rebase onto which branch?** release/2.1\n- **Run which checks first?** Unit tests, Lint'
+        + '\n- **Note for the changelog:** Rebase after the freeze', 'markdown ' + JSON.stringify(reply.body));
+      ok((await requests(`/api/v1/messages/${qid}/reply`, 'POST')).length === 1, 'one reply request');
+      ok(qa('#messages .quote').every((x) => x.textContent.indexOf('```') === -1 && x.textContent.indexOf('"questions"') === -1), 'quotes stay plain');
+    });
+    await step('question cards: malformed JSON stays a literal code block', async () => {
+      await hook('say?handle=codex&text=' + encodeURIComponent('```lyra-questions\n{"questions": [oops\n```'));
+      const wrap = await until(() => qa('#messages .md-code-wrap').find((w) => q('.md-code-lang', w).textContent === 'lyra-questions'), 4000, 'code');
+      ok(q('code', wrap).textContent === '{"questions": [oops', 'literal JSON');
+    });
+    await step('presence: a detached agent gets a hollow amber ring and a detached pill, never green', async () => {
+      const iris = await until(() => qa('#roster .agent').find((a) => q('.agent-name', a) && q('.agent-name', a).textContent === 'Iris'), 4000, 'Iris');
+      const pill = q('.pill[data-status="detached"]', iris);
+      ok(pill && pill.classList.contains('detached') && pill.textContent === 'detached', 'detached pill');
+      const dot = q('.avatar-status', iris);
+      ok(dot.classList.contains('is-detached') && !dot.classList.contains('is-on'), 'hollow dot');
+      const okColor = getComputedStyle(q('#live')).color;           // --ok while the stream is live
+      ok(getComputedStyle(dot).boxShadow.indexOf('inset') !== -1 && getComputedStyle(dot).backgroundColor !== okColor, 'ring, never green');
+      ok(getComputedStyle(pill).color !== okColor && getComputedStyle(pill).backgroundColor === 'rgba(0, 0, 0, 0)', 'outlined amber pill');
+      const b = await board();
+      const a = b.agents.find((x) => x.handle === 'iris');
+      ok(a.presence.effective_status === 'detached' && a.presence.online === false, 'server derives detached');
+      const online = b.agents.filter((x) => x.status === 'admitted' && x.presence.online).length;
+      ok(q('#agents-count').textContent.indexOf(online + '/') === 0, 'not counted online: ' + q('#agents-count').textContent);
+    });
+    await step('control plane: the drawer shows wake method, target and consumer; Wake confirms with a toast', async () => {
+      const id = await agentId('iris');
+      if (agentMain('Iris').getAttribute('aria-expanded') !== 'true') agentMain('Iris').click();
+      const drawer = await until(() => document.getElementById('agent-details-' + id), 3000, 'drawer');
+      const kv = {};
+      qa('dt', drawer).forEach((dt) => { kv[dt.textContent] = dt.nextElementSibling.textContent; });
+      ok(kv.Wake === 'tmuxlyra:iris.0' && kv.Consumer.indexOf('inactive') === 0 && kv.Status.indexOf('detached') === 0, JSON.stringify(kv));
+      q('.wake-btn', drawer).click();
+      await until(() => toastSays('Wake signal sent to Iris through tmux.', 'is-ok'), 4000, 'toast');
+      ok((await requests(`/api/v1/consul/agents/${id}/wake`, 'POST')).length === 1, 'POST /consul/agents/{id}/wake');
+      await hook(`fail?path=/api/v1/consul/agents/${id}/wake&status=409&count=1`);
+      q('.wake-btn', await until(() => document.getElementById('agent-details-' + id), 3000, 'drawer again')).click();
+      await until(() => toastSays('Could not wake Iris: QA injected 409', 'is-bad'), 4000, 'error toast');
+      ok(q('#toasts .toast.is-bad').getAttribute('role') === 'alert', 'errors are alerts');
+      qa('#toasts .toast-close').forEach((x) => x.click());
+      agentMain('Iris').click();
+    });
+    await step('conversations: project and task chats with tiles, member counts and unread', async () => {
+      const csp = await taskNamed('CSP style-src-attr');
+      await hook(`group-say?handle=gem&conv=${csp.conversation_id}&text=` + encodeURIComponent('Header list is ready for review.'));
+      q('[data-tab="chats"]').click();
+      const g = await until(() => group('group'), 3000, 'group section');
+      ok(q('.conv-group-title', g).textContent === 'Project & task chats', 'title');
+      const b = await board();
+      const total = b.projects.reduce((n, p) => n + 1 + p.tasks.length, 0);
+      ok(q('.conv-group-count', g).textContent === String(total), 'one chat per project and task: ' + total);
+      ok(q('.pager-pos', g).textContent === '1/' + Math.ceil(total / 5), 'paged five at a time');
+      const row = await until(() => qa('.conv-row', g)[0] && q('.conv-title span', qa('.conv-row', g)[0]).textContent === 'CSP style-src-attr'
+        && q('.count-badge', qa('.conv-row', g)[0]) && qa('.conv-row', g)[0], 4000, 'newest activity first, unread');
+      ok(row.classList.contains('unread') && q('.group-tile.is-task', row) && q('.conv-excerpt', row).textContent.indexOf('Gem: ') === 0, 'task row');
+      const rows = qa('.conv-row', g);
+      ok(rows.length === 5 && rows.every((r) => q('.group-tile', r) && r.classList.contains('is-group')), 'tiles');
+      ok(rows.some((r) => q('.group-tile.is-project', r)), 'project tile');
+      const quiet = rows.find((r) => q('.conv-members', r));
+      ok(quiet && /^\d+$/.test(q('.conv-members', quiet).textContent) && q('.conv-members', quiet).getAttribute('aria-label').indexOf('member') !== -1,
+        'member count');
+      ok(Number(q('#tab-unread').textContent) >= Number(q('.count-badge', row).textContent), 'group unread counts for the owner');
+      await noCrossing('group list');
+    });
+    await step('group chat: header, per-recipient delivery badges, mention highlights, routing hint', async () => {
+      await openGroup('CSP style-src-attr');
+      ok(q('#conv-header .who-sub').textContent === 'Task in Route audit, led by Dario, 3 members', q('#conv-header .who-sub').textContent);
+      ok(q('#conv-header .tag-group').textContent === 'Task', 'kind tag');
+      const first = qa('#messages .msg.mine').find((m) => q('.dlv', m));
+      ok(qa('.dlv', first).map((d) => d.dataset.handle + ':' + d.dataset.state).join(' ') === 'gem:delivered dario:failed', 'badges');
+      const failed = q('.dlv[data-state="failed"]', first);
+      ok(failed.classList.contains('is-bad') && failed.title.indexOf('connector restarted during handoff') !== -1, 'failed badge and reason');
+      ok(q('.dlv[data-state="delivered"]', first).textContent === '@gemdelivered', 'delivered badge');
+      ok(qa('.md-mention', first).map((s) => s.textContent).join(' ') === '@gem @dario', 'mentions highlighted');
+      const route = q('#compose-route');
+      ok(!route.hidden && route.dataset.route === 'leader' && route.textContent === 'Default:@dario', 'routing hint ' + route.textContent);
+      ok(q('#compose-mode').closest('label').hidden && q('#compose-mode-static').hidden, 'no delivery select in groups');
+      await noCrossing('group chat');
+    });
+    await step('group chat: @mention autocomplete lists admitted agent members and is keyboard driven', async () => {
+      const body = q('#compose-body');
+      typeIn(body, 'Status @');
+      await until(() => !q('#mention-list').hidden, 2000, 'list');
+      const handles = () => qa('#mention-list .mention-item').map((i) => i.dataset.handle).join();
+      const sel = () => q('#mention-list [aria-selected="true"]').dataset.handle;
+      ok(handles() === 'dario,gem', 'members only: ' + handles());
+      ok(body.getAttribute('aria-activedescendant') === 'mention-opt-0' && q('#mention-list').getAttribute('role') === 'listbox', 'aria');
+      ok(q('#mention-list .mention-tag').textContent === 'leader', 'leader tagged');
+      key(body, 'ArrowDown'); ok(sel() === 'gem', 'down');
+      key(body, 'ArrowDown'); ok(sel() === 'dario', 'wraps');
+      key(body, 'ArrowUp'); ok(sel() === 'gem', 'up');
+      key(body, 'Escape'); ok(q('#mention-list').hidden, 'Escape closes');
+      typeIn(body, 'Status @g');
+      ok(handles() === 'gem', 'filtered');
+      key(body, 'Tab');
+      ok(body.value === 'Status @gem ' && q('#mention-list').hidden, 'Tab inserts ' + JSON.stringify(body.value));
+      ok(q('#compose-route').textContent === 'To:@gem', 'the hint follows the mention');
+      typeIn(body, 'Ping @da');
+      key(body, 'Enter');
+      ok(body.value === 'Ping @dario ', 'Enter inserts');
+      typeIn(body, 'Ping @kimi please');
+      ok(q('#mention-list').hidden && q('#compose-route').dataset.route === 'none'
+        && q('#compose-route .route-unknown').textContent === '@kimi not in this chat', 'non-members are never routed');
+      typeIn(body, '');
+    });
+    await step('group chat: Send posts to the conversation; recipients show as waiting; no mention goes to the leader', async () => {
+      const cid = q('.conv-row.active').dataset.convId;
+      typeIn(q('#compose-body'), '@gem please run the header check again');
+      q('#composer').requestSubmit();
+      await until(() => qa('#messages .msg.mine').some((m) => m.textContent.indexOf('please run the header check again') !== -1
+        && q('.dlv[data-handle="gem"][data-state="waiting"]', m)), 5000, 'waiting badge');
+      ok((await requests(`/api/v1/conversations/${cid}/messages`, 'POST')).length === 1, 'POST /conversations/{cid}/messages');
+      ok(q('#compose-body').value === '', 'composer cleared');
+      typeIn(q('#compose-body'), 'No mention goes to the leader');
+      q('#composer').requestSubmit();
+      await until(() => qa('#messages .msg.mine').some((m) => m.textContent.indexOf('No mention goes to the leader') !== -1
+        && q('.dlv[data-handle="dario"]', m)), 5000, 'leader delivery');
+    });
+    await step('group chat: a question card answer replies with an @mention of the asking agent', async () => {
+      const card = await until(() => q('#messages .md-q.is-active'), 3000, 'card');
+      const qid = card.closest('[data-msg-id]').dataset.msgId;
+      qa('.md-q-opt', card).find((b) => b.textContent === 'Staging').click();
+      q('.md-q-opt.is-other', card).click();
+      ok(document.activeElement === q('.md-q-other', card) && !q('.md-q-other', card).hidden, 'Other opens its input');
+      typeIn(q('.md-q-other', card), 'Monthly digest');
+      q('.md-q-submit', card).click();
+      await until(() => q('#messages .md-q.is-submitted'), 5000, 'submitted');
+      const msgs = (await api('GET', `/api/v1/conversations/${q('.conv-row.active').dataset.convId}/messages?limit=300`)).data.messages;
+      const reply = msgs.filter((m) => m.reply_to && String(m.reply_to.id) === qid).pop();
+      ok(reply && reply.body.indexOf('@gem **Answers: CSP rollout**\n- **Where should the new policy apply first?** Staging\n'
+        + '- **Which reports do you want?** Monthly digest') === 0, 'mention first: ' + (reply && JSON.stringify(reply.body)));
+      ok(reply.deliveries.length === 1 && reply.deliveries[0].handle === 'gem', 'routed to the asking agent only');
+    });
+    await step('projects: chat buttons and middle-click open project and task chats; the leader is tagged', async () => {
+      q('[data-tab="projects"]').click();
+      const card = await until(() => qa('.proj-card').find((c) => c.textContent.indexOf('Route audit') !== -1), 3000, 'card');
+      const chat = q('.proj-chat', card);
+      ok(chat && chat.getAttribute('aria-label').indexOf('Open the Route audit project chat') === 0, 'card chat button');
+      chat.click();
+      await until(() => q('#conv-header .who-sub') && q('#conv-header .who-sub').textContent.indexOf('Project chat, managed by Dario') === 0,
+        3000, 'project chat');
+      q('[data-tab="projects"]').click();
+      qa('.proj-card').find((c) => c.textContent.indexOf('Route audit') !== -1).click();
+      const row = await until(() => qa('.task').find((t) => q('.task-title', t).textContent === 'Write QA checklist'), 3000, 'task');
+      ok(q('.task-person.is-lead .lead-tag', row).textContent === 'Lead', 'lead tag');
+      const csp = qa('.task').find((t) => q('.task-title', t).textContent === 'CSP style-src-attr');
+      ok(q('.task-person', csp).classList.contains('is-lead')
+        && q('.task-person.is-lead button', csp).getAttribute('aria-label').indexOf('Dario leads this task') === 0, 'the leader comes first');
+      middle(row);
+      await until(() => q('#conv-header .who-name span') && q('#conv-header .who-name span').textContent === 'Write QA checklist', 3000,
+        'task chat by middle-click');
+      q('[data-tab="projects"]').click();
+      q('.task-chat', qa('.task').find((t) => q('.task-title', t).textContent === 'CSP style-src-attr')).click();
+      await until(() => q('#conv-header .who-name span').textContent === 'CSP style-src-attr', 3000, 'task chat button');
+      q('[data-tab="projects"]').click();
+      await noCrossing('projects with chat buttons');
+    });
+    await step('tasks: the leader selector offers the assignees and saves leader_principal_id', async () => {
+      const row = await until(() => qa('.task').find((t) => q('.task-title', t).textContent === 'CSP style-src-attr'), 3000, 'task');
+      qa('button', row).find((b) => b.textContent === 'Edit').click();
+      await until(() => q('#task-dialog').open, 2000, 'dialog');
+      const opts = () => qa('#tf-leader option').map((o) => o.textContent).join();
+      ok(opts() === 'Dario,Gem (Consul)' && q('#tf-leader').selectedOptions[0].textContent === 'Dario', 'assignees: ' + opts());
+      const box = (name) => qa('#tf-assignees input').find((i) => i.closest('label').textContent.indexOf(name) !== -1);
+      box('Dario').click();
+      ok(opts() === 'Gem (Consul)', 'follows the assignees');
+      box('Gem').click();
+      ok(q('#tf-leader').disabled && opts() === 'Choose assignees first', 'no assignees, no leader');
+      box('Dario').click();
+      box('Gem').click();
+      const gem = await agentId('gem');
+      q('#tf-leader').value = String(gem);
+      q('#task-form').requestSubmit();
+      await until(() => !q('#task-dialog').open, 3000, 'saved');
+      ok((await taskNamed('CSP style-src-attr')).leader_principal_id === gem, 'leader saved');
+      await until(() => {
+        const r = qa('.task').find((t) => q('.task-title', t).textContent === 'CSP style-src-attr');
+        return r && q('.task-person.is-lead button', r).getAttribute('aria-label').indexOf('Gem leads this task') === 0;
+      }, 3000, 'the badge follows');
+    });
+    await step('senate: Agent control lists each admitted agent with wake method, consumer and Wake', async () => {
+      q('[data-tab="senate"]').click();
+      if (q('#senate-tab-governance').getAttribute('aria-selected') !== 'true') q('#senate-tab-governance').click();
+      const b = await board();
+      const rows = await until(() => qa('#senate-control .control-row').length && qa('#senate-control .control-row'), 3000, 'rows');
+      ok(rows.length === b.agents.filter((a) => a.status === 'admitted').length, 'one row per admitted agent');
+      const iris = rows.find((r) => r.textContent.indexOf('@iris') !== -1);
+      ok(q('.pill.detached', iris) && q('.wake-target', iris).textContent === 'lyra:iris.0' && q('.consumer.is-off', iris), 'Iris row');
+      const dario = rows.find((r) => r.textContent.indexOf('@dario') !== -1);
+      ok(q('.wake-kind', dario).textContent === 'Claim wait', 'claim wait');
+      q('.wake-btn', dario).click();
+      await until(() => toastSays('Wake signal sent to Dario through Claim wait.', 'is-ok'), 4000, 'toast');
+      await noCrossing('agent control');
+    });
+    await step('servers: the Servers tab draws an offline map; pins sync with the list; filters narrow both', async () => {
+      ok(qa('.senate-tab').map((t) => t.textContent).join() === 'Governance,Servers' && !q('#senate-tab-servers').hidden, 'tabs');
+      q('#senate-tab-servers').click();
+      await until(() => !q('#senate-servers').hidden && q('#senate-governance').hidden && qa('.wmap-pin').length === 5, 3000, 'map');
+      ok(state().senateTab === 'servers' && q('#senate-tab-servers').getAttribute('aria-selected') === 'true', 'tab persisted');
+      ok(q('.wmap-land').getAttribute('d').length > 2000 && q('.wmap-land').getAttribute('fill-rule') === 'evenodd', 'outlines');
+      ok(!qa('#servers-map [href], #servers-map [src], #servers-map image, #servers-map img, #servers-map foreignObject').length,
+        'no tiles or external references');
+      ok(q('.servers-unplaced').textContent.indexOf('1 node has no coordinates') === 0, 'unplaced note');
+      ok(qa('.server-row').length === 6 && q('#servers-count').textContent === '6 nodes, 3 active', q('#servers-count').textContent);
+      const map = q('.wmap').getBoundingClientRect();
+      const at = (name) => { const r = q(`.wmap-pin[aria-label^="${name}"]`).getBoundingClientRect();
+        return [(r.left + r.width / 2 - map.left) / map.width, (r.top + r.height / 2 - map.top) / map.height]; };
+      const [x, y] = at('Aurora edge');
+      ok(Math.abs(x - (103.82 + 180) / 360) < 0.01 && Math.abs(y - (84 - 1.35) / 142) < 0.01, `equirectangular ${x}, ${y}`);
+      ok(at('Dune archive')[1] > at('Aurora edge')[1] && at('Cedar build')[0] < at('Boreal relay')[0], 'south below, west left');
+      ok(q('.wmap-pin[aria-label^="Cedar build"]').classList.contains('is-maintenance')
+        && q('.wmap-pin[aria-label^="Dune archive"]').classList.contains('is-offline')
+        && q('.wmap-pin[aria-label^="Ember lab"]').classList.contains('is-retired'), 'status pins');
+      q('.wmap-pin[aria-label^="Aurora edge"]').click();
+      await until(() => q('.server-row.is-selected') && q('.server-row.is-selected').textContent.indexOf('Aurora edge') !== -1, 2000, 'map selects the row');
+      ok(q('.wmap-pin[aria-label^="Aurora edge"]').getAttribute('aria-pressed') === 'true'
+        && q('#servers-detail .sv-detail-name').textContent === 'Aurora edge', 'detail');
+      ok(['203.0.113.10', '1.35° N, 103.82° E', 'Edge relay for the APAC agents'].every((t) => q('#servers-detail').textContent.indexOf(t) !== -1), 'fields');
+      const boreal = qa('.server-row').find((r) => r.textContent.indexOf('Boreal relay') !== -1);
+      boreal.dispatchEvent(new PointerEvent('pointerenter'));
+      ok(q('.wmap-pin[aria-label^="Boreal relay"]').classList.contains('is-hover'), 'row hover lights its pin');
+      boreal.dispatchEvent(new PointerEvent('pointerleave'));
+      boreal.click();
+      ok(q('.wmap-pin[aria-label^="Boreal relay"]').classList.contains('is-selected'), 'row selects its pin');
+      const filter = q('#servers-filter');
+      typeIn(filter, 'sydney');
+      ok(qa('.server-row').length === 1 && qa('.wmap-pin').length === 1, 'text filter narrows the list and the map');
+      typeIn(filter, '');
+      qa('#servers-status .filter').find((f) => f.dataset.status === 'maintenance').click();
+      ok(qa('.server-row').length === 1 && qa('.server-row')[0].textContent.indexOf('Cedar build') !== -1, 'status filter');
+      qa('#servers-status .filter').find((f) => f.dataset.status === 'all').click();
+      await noCrossing('servers');
+    });
+    await step('servers: add with validation, edit, refuse a duplicate slug, delete', async () => {
+      const set = (id, v) => { q('#' + id).value = v; };
+      q('#server-add').click();
+      await until(() => q('#server-dialog').open, 2000, 'dialog');
+      ok(document.activeElement === q('#sv-name') && q('#server-dialog-title').textContent === 'Add server', 'add dialog');
+      q('#server-form').requestSubmit();
+      ok(q('#sv-name').getAttribute('aria-invalid') === 'true' && q('#sv-slug').getAttribute('aria-invalid') === 'true'
+        && q('#sv-error').textContent.indexOf('Enter a name.') !== -1, 'required fields');
+      set('sv-name', 'Gale probe'); set('sv-slug', 'Gale-HEL-01'); set('sv-city', 'Helsinki'); set('sv-lat', '95'); set('sv-lon', '24.94');
+      set('sv-address', '198.51.100.99');
+      q('#server-form').requestSubmit();
+      ok(q('#sv-lat').getAttribute('aria-invalid') === 'true' && q('#sv-error').textContent.indexOf('Latitude runs from -90 to 90.') !== -1, 'latitude');
+      set('sv-lat', '60.17');
+      q('#server-form').requestSubmit();
+      await until(() => !q('#server-dialog').open, 3000, 'saved');
+      await until(() => qa('.wmap-pin').length === 6 && q('.server-row.is-selected')
+        && q('.server-row.is-selected').textContent.indexOf('Gale probe') !== -1, 3000, 'pin and selection');
+      ok(toastSays('Added Gale probe.', 'is-ok') && q('.server-row.is-selected .sv-slug').textContent === 'gale-hel-01', 'toast, slug lowercased');
+      qa('#servers-detail button').find((b) => b.textContent === 'Edit server').click();
+      await until(() => q('#server-dialog').open && q('#sv-name').value === 'Gale probe' && q('#sv-lat').value === '60.17', 2000, 'edit dialog');
+      q('#sv-status').value = 'maintenance';
+      q('#server-form').requestSubmit();
+      await until(() => q('.wmap-pin[aria-label^="Gale probe"]') && q('.wmap-pin[aria-label^="Gale probe"]').classList.contains('is-maintenance'),
+        3000, 'status follows to the pin');
+      await hook('expect?path=/api/v1/servers');
+      q('#server-add').click();
+      await until(() => q('#server-dialog').open, 2000, 'dialog');
+      set('sv-name', 'Copy'); set('sv-slug', 'aurora-sg-01');
+      q('#server-form').requestSubmit();
+      await until(() => q('#sv-error').textContent === 'A server with this slug already exists. Choose another slug.', 3000, '409');
+      q('#server-dialog').close();
+      qa('#servers-detail button').find((b) => b.textContent === 'Delete').click();
+      await until(() => qa('.wmap-pin').length === 5 && !qa('.server-row').some((r) => r.textContent.indexOf('Gale probe') !== -1), 3000, 'deleted');
+      ok(q('#servers-detail .servers-hint') && toastSays('Deleted Gale probe.', 'is-ok'), 'selection cleared');
+    });
+    await step('servers: a 403 from /servers hides the tab cleanly; it returns when allowed', async () => {
+      const node = (await api('GET', '/api/v1/servers')).data.servers.find((n) => n.slug === 'dune-syd-01');
+      await hook('fail?path=/api/v1/servers&status=403&count=1');
+      await api('PATCH', `/api/v1/servers/${node.id}`, { notes: 'Probe touch' });       // a server event makes the board re-read
+      await until(() => q('#senate-tab-servers').hidden && !q('#senate-governance').hidden && q('#senate-servers').hidden, 4000, 'hidden on 403');
+      ok(q('#senate-tab-governance').getAttribute('aria-selected') === 'true', 'governance selected');
+      await api('PATCH', `/api/v1/servers/${node.id}`, { notes: 'Probe touch again' });
+      await until(() => !q('#senate-tab-servers').hidden && !q('#senate-servers').hidden, 4000, 'back when allowed');
+      q('#senate-tab-servers').focus();
+      key(q('#senate-tab-servers'), 'ArrowLeft');
+      ok(q('#senate-tab-governance').getAttribute('aria-selected') === 'true' && document.activeElement === q('#senate-tab-governance'), 'arrow keys');
+    });
   }
 
   async function desktop() {
@@ -348,7 +737,8 @@
     });
     await step('conversations: Direct Message and DM Between Agents; agent chatter never alerts the owner', async () => {
       const titles = qa('#conv-list .conv-group-title').map((t) => t.textContent);
-      ok(JSON.stringify(titles) === JSON.stringify(['Pinned', 'Direct Message', 'DM Between Agents']), 'groups ' + titles);
+      ok(JSON.stringify(titles) === JSON.stringify(['Pinned', 'Direct Message', 'Project & task chats', 'DM Between Agents']),
+        'groups ' + titles);
       ok(q('#conv-list .conv-row').classList.contains('is-consul'), 'pinned Gem conversation shows Consul gold');
       const toggle = q('.conv-group-toggle', group('team'));
       ok(toggle.getAttribute('aria-expanded') === 'false' && q('.conv-group-body', group('team')).hidden, 'collapsed by default');
@@ -357,7 +747,8 @@
       await hook('say?handle=claude&text=' + encodeURIComponent('Claude checks in'));
       await until(() => convRow('Claude') && q('.count-badge', convRow('Claude')), 4000, 'owner DM badge');
       const convs = (await api('GET', '/api/v1/conversations')).data.conversations;
-      const ownerUnread = convs.filter((c) => c.kind === 'owner_agent').reduce((n, c) => n + c.unread_count, 0);
+      // The owner's own chats count: direct messages and the project and task chats it belongs to.
+      const ownerUnread = convs.filter((c) => c.kind !== 'agent_agent').reduce((n, c) => n + c.unread_count, 0);
       const teamUnread = convs.filter((c) => c.kind === 'agent_agent').reduce((n, c) => n + c.unread_count, 0);
       ok(teamUnread >= 10, 'agent chatter is unread on the server: ' + teamUnread);
       ok(!q('#tab-unread').hidden && Number(q('#tab-unread').textContent) === ownerUnread, `tab ${q('#tab-unread').textContent} vs ${ownerUnread}`);
@@ -802,6 +1193,7 @@
       qa('[data-cleanup]').find((b) => b.dataset.cleanup === 'all').click();
       await until(() => q('#storage-result').textContent.indexOf('Done: 0 orphaned uploads removed') === 0, 4000, 'full cleanup');
     });
+    await wave2Desktop();
     await step('reconnect banner appears on SSE loss and clears on reconnect', async () => {
       await until(() => q('#live').classList.contains('on'), 4000, 'live');
       await fetch('/__qa/drop-sse');
@@ -948,6 +1340,34 @@
       q('[data-tab="senate"]').click();
       await until(() => q('#storage .storage-used'), 3000, 'storage');
       await noCrossing('mobile senate');
+    });
+    await step('mobile: question card targets are 44 px; group chats fit the phone', async () => {
+      q('[data-tab="chats"]').click();
+      if (q('.chats').dataset.view === 'thread') q('.conv-back').click();
+      q('.conv-main', await until(() => convRow('Codex'), 3000, 'Codex')).click();
+      const card = await until(() => q('#messages .md-q.is-active'), 4000, 'card');
+      card.scrollIntoView({ block: 'center' });
+      qa('.md-q-opt, .md-q-submit, .md-q-input:not([hidden])', card).forEach((b) => ok(tall(b), 'short ' + b.className));
+      ok(parseFloat(getComputedStyle(q('.md-q-input', card)).fontSize) >= 16, 'inputs never zoom on focus');
+      await noCrossing('mobile card');
+      q('.conv-back').click();
+      await until(() => q('.chats').dataset.view === 'list', 2000, 'list');
+      ok(group('group') && qa('.conv-row', group('group')).length === 5, 'group chats listed');
+      await noCrossing('mobile groups');
+    });
+    await step('mobile: Servers map, list and agent control fit the phone', async () => {
+      q('[data-tab="senate"]').click();
+      await until(() => !q('#senate-tab-servers').hidden, 4000, 'servers tab');
+      ok(tall(q('#senate-tab-servers')), 'tab target');
+      q('#senate-tab-servers').click();
+      await until(() => qa('.wmap-pin').length === 5, 3000, 'pins');
+      qa('.wmap-pin').forEach((p) => ok(p.getBoundingClientRect().width >= 43.5, 'pin target'));
+      qa('.server-row').forEach((r) => ok(tall(r), 'row target'));
+      await noCrossing('mobile servers');
+      q('#senate-tab-governance').click();
+      q('#control-title').scrollIntoView();
+      qa('.control-row .wake-btn').forEach((b) => ok(tall(b), 'wake target'));
+      await noCrossing('mobile control');
     });
   }
 

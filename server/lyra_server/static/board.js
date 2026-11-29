@@ -10,11 +10,34 @@
 //   LyraBoard.bindMiddleClick(el, fn)    -> middle-click gesture without the browser's autoscroll
 //   LyraBoard.growTextarea(el, maxPx)    -> auto-grow that never collapses a hidden textarea
 //   LyraBoard.attachmentLimit(settings), mbLabel(bytes), ATTACHMENT_CAP (10 MB)
+//
+// Wave 2 (schema v6):
+//   LyraBoard.isGroup(conv)              -> project or task group chat
+//   LyraBoard.groupContext(conv, projects) -> { project, task, leaderId } behind a group chat
+//   LyraBoard.extractMentions(body)      -> lowercase @handles, same rule as the server
+//   LyraBoard.mentionQuery(text, caret)  -> { start, end, query } while typing "@par", else null
+//   LyraBoard.mentionCandidates(members, query, limit) / applyMention(text, q, handle)
+//   LyraBoard.groupRoute(body, members, leaderId) -> who a group message reaches
+//   LyraBoard.deliveryBadges(deliveries) -> [{ handle, state, label, cls, title }]
+//   LyraBoard.questionsAnswered(msg, msgs, ownerId) -> a later owner reply to that message exists
+//   LyraBoard.filterServers(list, { text, status }), serverCounts(list), serverErrors(form)
 (function (root) {
   'use strict';
 
   var ATTACHMENT_CAP = 10485760;          // 10 MB, the board's hard cap for one image
   var TEAM_PAGE_SIZE = 5;
+  var GROUP_PAGE_SIZE = 5;
+  var GROUP_KINDS = ['project', 'task'];
+  var MENTION_RE = /(^|[^A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_-]{0,31})/g;
+  var SERVER_STATUSES = ['active', 'maintenance', 'offline', 'retired'];
+  var SERVER_KINDS = ['server', 'pc', 'bastion', 'proxy'];
+  var DELIVERY = {
+    waiting: { label: 'waiting', cls: 'info' },
+    unconfirmed: { label: 'unconfirmed', cls: 'warn' },
+    delivered: { label: 'delivered', cls: 'ok' },
+    failed: { label: 'failed', cls: 'bad' },
+    cancelled: { label: 'cancelled', cls: '' },
+  };
   var SHORT_RE = /(^|[^0-9])5\s*-?\s*h(?:ou)?r?s?\b|\bfive[\s-]*hours?\b|\bsession\b/i;
   var WEEK_RE = /week|7\s*-?\s*d(?:ay)?s?\b/i;
 
@@ -68,7 +91,10 @@
     return { items: list.slice((p - 1) * per, p * per), page: p, pages: pages };
   }
 
-  // Pinned first; then Direct Message (owner DMs not hidden); then DM Between Agents, newest first, one page.
+  function isGroup(c) { return !!c && GROUP_KINDS.indexOf(c.kind) !== -1; }
+
+  // Pinned first; then Direct Message (owner DMs not hidden); then project and task chats (newest
+  // activity first, paged); then DM Between Agents, newest first, one page.
   function convGroups(convs, opts) {
     var o = opts || {};
     var hidden = (o.hiddenIds || []).map(String);
@@ -77,9 +103,192 @@
     var dm = list.filter(function (c) {
       return !c.pinned && c.kind === 'owner_agent' && hidden.indexOf(String(c.id)) === -1;
     });
+    var groupAll = list.filter(function (c) { return !c.pinned && isGroup(c); }).slice().sort(byActivity);
+    var groupPaged = paginate(groupAll, o.groupPage, o.groupPageSize || GROUP_PAGE_SIZE);
     var teamAll = list.filter(function (c) { return !c.pinned && c.kind === 'agent_agent'; }).slice().sort(byActivity);
     var paged = paginate(teamAll, o.page, o.pageSize || TEAM_PAGE_SIZE);
-    return { pinned: pinned, dm: dm, team: paged.items, teamAll: teamAll, page: paged.page, pages: paged.pages };
+    return { pinned: pinned, dm: dm, group: groupPaged.items, groupAll: groupAll, groupPage: groupPaged.page,
+             groupPages: groupPaged.pages, team: paged.items, teamAll: teamAll, page: paged.page, pages: paged.pages };
+  }
+
+  // The project and task behind a group chat, and who receives a message without an @mention:
+  // the task leader (else the project manager) for task chats, the project manager for project chats.
+  function groupContext(conv, projects) {
+    var out = { project: null, task: null, leaderId: null };
+    if (!isGroup(conv)) return out;
+    (projects || []).some(function (p) {
+      if (conv.kind === 'project' && (p.conversation_id === conv.id || (conv.project_id != null && p.id === conv.project_id))) {
+        out.project = p;
+        return true;
+      }
+      var t = (p.tasks || []).filter(function (x) {
+        return x.conversation_id === conv.id || (conv.task_id != null && x.id === conv.task_id);
+      })[0];
+      if (conv.kind === 'task' && t) { out.project = p; out.task = t; return true; }
+      return false;
+    });
+    if (out.task) {
+      out.leaderId = out.task.leader_principal_id != null ? out.task.leader_principal_id
+        : (out.task.leader ? out.task.leader.id : null);
+    }
+    if (out.leaderId == null && out.project) out.leaderId = out.project.pm_principal_id != null ? out.project.pm_principal_id : null;
+    return out;
+  }
+
+  // --- @mentions -------------------------------------------------------------
+
+  function extractMentions(body) {
+    var seen = [];
+    var s = String(body || '');
+    var m;
+    MENTION_RE.lastIndex = 0;
+    while ((m = MENTION_RE.exec(s)) !== null) {
+      var handle = m[2].toLowerCase();
+      if (seen.indexOf(handle) === -1) seen.push(handle);
+    }
+    return seen;
+  }
+
+  // While the caret sits right after "@" plus a partial handle: the range to replace and the query.
+  function mentionQuery(text, caret) {
+    var s = String(text || '');
+    var end = typeof caret === 'number' ? caret : s.length;
+    var before = s.slice(0, end);
+    var m = /(^|[^A-Za-z0-9_.-])@([A-Za-z0-9_-]{0,32})$/.exec(before);
+    if (!m) return null;
+    var start = before.length - m[2].length - 1;
+    var tail = /^[A-Za-z0-9_-]*/.exec(s.slice(end))[0];      // a caret inside a handle replaces all of it
+    return { start: start, end: end + tail.length, query: m[2].toLowerCase() };
+  }
+
+  function mentionCandidates(members, query, limit) {
+    var q = String(query || '').toLowerCase();
+    var scored = [];
+    (members || []).forEach(function (p, i) {
+      var handle = String(p.handle || '').toLowerCase();
+      var name = String(p.display_name || '').toLowerCase();
+      if (!handle) return;
+      var score = !q ? 1 : handle.indexOf(q) === 0 ? 4 : name.indexOf(q) === 0 ? 3
+        : name.split(/\s+/).some(function (w) { return w.indexOf(q) === 0; }) ? 2 : handle.indexOf(q) !== -1 ? 1 : 0;
+      if (score) scored.push({ p: p, s: score, i: i });
+    });
+    scored.sort(function (a, b) { return b.s - a.s || String(a.p.handle).localeCompare(String(b.p.handle)) || a.i - b.i; });
+    return scored.slice(0, limit || 6).map(function (x) { return x.p; });
+  }
+
+  // Replaces the typed "@par" with "@parsa " and puts the caret after the space.
+  function applyMention(text, q, handle) {
+    var s = String(text || '');
+    var next = s.slice(q.end);
+    var insert = '@' + handle + (/^\s/.test(next) ? '' : ' ');
+    return { text: s.slice(0, q.start) + insert + next, caret: q.start + insert.length };
+  }
+
+  // Mirrors messaging._resolve_group_targets for an owner message: mentioned admitted agent
+  // members, else the leader. kind: 'mentions' | 'leader' | 'none'.
+  function groupRoute(body, members, leaderId) {
+    var agents = (members || []).filter(function (m) {
+      return m.kind === 'agent' && (m.status == null || m.status === 'admitted');
+    });
+    var byHandle = {};
+    agents.forEach(function (a) { if (a.handle) byHandle[String(a.handle).toLowerCase()] = a; });
+    var mentions = extractMentions(body);
+    var targets = [];
+    var unknown = [];
+    mentions.forEach(function (h) {
+      var a = byHandle[h];
+      if (a && targets.indexOf(a) === -1) targets.push(a);
+      else if (!a) unknown.push(h);
+    });
+    var leader = agents.filter(function (a) { return a.id === leaderId; })[0] || null;
+    if (mentions.length) return { kind: targets.length ? 'mentions' : 'none', targets: targets, unknown: unknown, leader: leader };
+    return { kind: leader ? 'leader' : 'none', targets: leader ? [leader] : [], unknown: [], leader: leader };
+  }
+
+  function deliveryBadges(deliveries) {
+    return (deliveries || []).map(function (d) {
+      var meta = DELIVERY[d.state] || { label: String(d.state || 'unknown'), cls: '' };
+      var who = d.display_name || d.handle || 'agent';
+      var why = d.state_reason ? ': ' + d.state_reason : '';
+      return { handle: d.handle || String(d.recipient_id), state: d.state, label: meta.label, cls: meta.cls,
+               title: who + ' ' + meta.label + why + (d.attempts > 1 ? ' (' + d.attempts + ' attempts)' : '') };
+    });
+  }
+
+  // Server excerpts are raw Markdown: a question card's JSON or "**" would leak into one-line
+  // previews (reply quotes, conversation rows, notifications). "Questions: <title>" stands in for a card.
+  function plainExcerpt(text) {
+    var s = String(text == null ? '' : text);
+    s = s.replace(/```lyra-questions[\s\S]*?(?:```|$)/g, function (block) {
+      var m = /"title"\s*:\s*"((?:[^"\\]|\\.){1,80})"/.exec(block);
+      return ' [Questions' + (m ? ': ' + m[1].replace(/\\(.)/g, '$1') : '') + '] ';
+    });
+    s = s.replace(/\*\*|__|~~/g, '').replace(/^\s*#{1,6}\s+/gm, '').replace(/^\s*>\s?(\[![a-z]+\]\s*)?/gim, '')
+      .replace(/^\s*(?:[-*+]|\d{1,3}[.)])\s+/gm, '');
+    return s.replace(/\s+/g, ' ').trim();
+  }
+
+  // A question card is answered once a later owner message replies to it.
+  function questionsAnswered(msg, msgs, ownerId) {
+    if (!msg || msg.id == null) return false;
+    return (msgs || []).some(function (x) {
+      if (!x || !x.reply_to || x.reply_to.id !== msg.id) return false;
+      if (x.id != null && x.id <= msg.id) return false;
+      var s = x.sender || {};
+      return s.kind === 'owner' || (ownerId != null && s.id === ownerId);
+    });
+  }
+
+  // --- Senate servers ----------------------------------------------------------
+
+  function serverHay(n) {
+    return [n.name, n.slug, n.city, n.region, n.provider, n.address, n.host_ref, n.purpose, n.kind]
+      .filter(Boolean).join(' ').toLowerCase();
+  }
+
+  function filterServers(list, opts) {
+    var o = opts || {};
+    var words = String(o.text || '').toLowerCase().split(/\s+/).filter(Boolean);
+    var status = o.status && o.status !== 'all' ? o.status : null;
+    return (list || []).filter(function (n) {
+      if (status && n.status !== status) return false;
+      var hay = serverHay(n);
+      return words.every(function (w) { return hay.indexOf(w) !== -1; });
+    }).slice().sort(function (a, b) {
+      return SERVER_STATUSES.indexOf(a.status) - SERVER_STATUSES.indexOf(b.status)
+        || String(a.name || a.slug).localeCompare(String(b.name || b.slug)) || a.id - b.id;
+    });
+  }
+
+  function serverCounts(list) {
+    var c = { total: 0 };
+    SERVER_STATUSES.forEach(function (s) { c[s] = 0; });
+    (list || []).forEach(function (n) { c.total += 1; if (c[n.status] != null) c[n.status] += 1; });
+    return c;
+  }
+
+  function numberOrNull(v) {
+    if (v === '' || v == null) return null;
+    var n = Number(v);
+    return isFinite(n) ? n : NaN;
+  }
+
+  // Client-side checks that match registry._clean_server: { field: message }.
+  function serverErrors(form) {
+    var f = form || {};
+    var e = {};
+    var slug = String(f.slug || '').trim().toLowerCase();
+    if (!slug) e.slug = 'Enter a slug.';
+    else if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(slug)) e.slug = 'Use lowercase letters, digits, - or _ (start with a letter or digit).';
+    if (!String(f.name || '').trim()) e.name = 'Enter a name.';
+    if (f.kind && SERVER_KINDS.indexOf(f.kind) === -1) e.kind = 'Choose a kind.';
+    if (f.status && SERVER_STATUSES.indexOf(f.status) === -1) e.status = 'Choose a status.';
+    var lat = numberOrNull(f.lat);
+    var lon = numberOrNull(f.lon);
+    if (lat !== null && (isNaN(lat) || Math.abs(lat) > 90)) e.lat = 'Latitude runs from -90 to 90.';
+    if (lon !== null && (isNaN(lon) || Math.abs(lon) > 180)) e.lon = 'Longitude runs from -180 to 180.';
+    if ((lat === null) !== (lon === null) && !e.lat && !e.lon) e[lat === null ? 'lat' : 'lon'] = 'Enter both latitude and longitude, or neither.';
+    return e;
   }
 
   function teamDmsWith(convs, agentId) {
@@ -139,9 +348,25 @@
   }
 
   root.LyraBoard = {
-    version: '1.0.0',
+    version: '1.1.0',
     ATTACHMENT_CAP: ATTACHMENT_CAP,
     TEAM_PAGE_SIZE: TEAM_PAGE_SIZE,
+    GROUP_PAGE_SIZE: GROUP_PAGE_SIZE,
+    SERVER_STATUSES: SERVER_STATUSES.slice(),
+    SERVER_KINDS: SERVER_KINDS.slice(),
+    isGroup: isGroup,
+    groupContext: groupContext,
+    extractMentions: extractMentions,
+    mentionQuery: mentionQuery,
+    mentionCandidates: mentionCandidates,
+    applyMention: applyMention,
+    groupRoute: groupRoute,
+    deliveryBadges: deliveryBadges,
+    plainExcerpt: plainExcerpt,
+    questionsAnswered: questionsAnswered,
+    filterServers: filterServers,
+    serverCounts: serverCounts,
+    serverErrors: serverErrors,
     isShortWindow: isShortWindow,
     remainingOf: remainingOf,
     remClass: remClass,
