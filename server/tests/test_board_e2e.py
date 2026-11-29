@@ -41,6 +41,7 @@
 #   - visual QA screenshots in light and dark (kept when LYRA_QA_SHOTS=<dir>)
 # =============================================================================
 
+import hashlib
 import json
 import os
 import re
@@ -96,10 +97,10 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['overflow'], [], 'elements crossing their containers')
 
   def test_desktop_board_light(self):
-    self.check(self.run_probe(1440, 900), 'desktop', 89)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 2 Stage 5C
+    self.check(self.run_probe(1440, 900), 'desktop', 90)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 3 Stage 5C
 
   def test_desktop_board_dark(self):
-    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 89, theme='dark')
+    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 90, theme='dark')
 
   def test_phone_board_light(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2)
@@ -625,25 +626,32 @@ class WiredBoardTests(unittest.TestCase):
       x, y = center("document.querySelector('#agent-menu [data-act=\"edit-avatar\"]')")
       click(x, y)
       chrome.wait_for("document.getElementById('avatar-dialog').open", timeout=3)
+      uploads = lambda: [e for e in self.proxy.qa.log if e['method'] == 'POST' and e['path'].endswith('/avatar')]
       # Too large: refused in the page, nothing sent.
-      sent = len(self.proxy.qa.uploads)
+      sent = len(uploads())
       choose(big)
       chrome.wait_for("document.getElementById('av-error').textContent.indexOf('The limit is 512 KB') !== -1", timeout=3)
-      self.assertEqual(len(self.proxy.qa.uploads), sent)
-      # A real PNG: uploaded once with its type, then the card and the messages already on screen show it.
+      self.assertEqual(len(uploads()), sent)
+      # A real PNG: one upload to the real route, stored under its content hash, decoded at its size,
+      # and shown on the card and in the messages already on screen.
       choose(small)
-      chrome.wait_for("document.getElementById('av-image-note').textContent === 'Picture updated.'", timeout=5)
-      self.assertEqual(self.proxy.qa.uploads[-1]['type'], 'image/png')
-      self.assertEqual(self.proxy.qa.uploads[-1]['bytes'], os.path.getsize(small))
-      chrome.wait_for(f"!!{card}.querySelector('img.avatar-img')"
+      chrome.wait_for("document.getElementById('av-image-note').textContent === 'Picture updated.'", timeout=8)
+      done = uploads()
+      self.assertEqual(len(done), sent + 1)
+      self.assertEqual(done[-1]['status'], 200)
+      with open(small, 'rb') as fh:
+        url = '/api/v1/avatars/' + hashlib.sha256(fh.read()).hexdigest()[:16] + '.png'
+      img = f"{card}.querySelector('img.avatar-img')"
+      chrome.wait_for(f"!!{img} && {img}.complete && {img}.naturalWidth > 0"
                       " && [...document.querySelectorAll('#messages .msg:not(.mine):not(.live) > .avatar')]"
-                      ".every((a) => !!a.querySelector('img.avatar-img'))", timeout=5)
-      self.assertEqual(chrome.eval(f"{card}.querySelector('img.avatar-img').getAttribute('src')"), '/static/avatars/kimi.png')
+                      ".every((a) => !!a.querySelector('img.avatar-img'))", timeout=8)
+      self.assertEqual(chrome.eval(f"{img}.getAttribute('src')"), url)
+      self.assertEqual(chrome.eval(f"[{img}.naturalWidth, {img}.naturalHeight]"), [96, 96], 'the PNG decodes at its size')
       self.assertTrue(chrome.eval("window.__sameDocument === true"), 'no reload')
       self.assertFalse(chrome.eval("[...document.images].some((i) => (i.getAttribute('src') || '').startsWith('data:'))"))
       # The server really changed: the next board read agrees.
       board = self.board.owner.call('GET', '/api/v1/board')
-      self.assertEqual(next(a for a in board['agents'] if a['handle'] == 'claude')['avatar'], {'image': '/static/avatars/kimi.png'})
+      self.assertEqual(next(a for a in board['agents'] if a['handle'] == 'claude')['avatar'], {'image': url})
       self.assertEqual(chrome.console_problems(), [])
     finally:
       chrome.close()

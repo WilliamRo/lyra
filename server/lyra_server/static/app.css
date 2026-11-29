@@ -1053,6 +1053,7 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
 .av-swatch:hover { border-color: var(--accent); }
 .av-swatch[aria-checked="true"] { box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--accent); border-color: transparent; }
 .av-icon span { line-height: 1; }
+.av-swatch.is-custom { outline: 1px dashed var(--muted); outline-offset: 2px; }   /* a value outside the presets */
 .av-color { border-color: transparent; }
 .av-color.is-auto { background: conic-gradient(#3f37c9, #0f6e66, #b4233c, #08704f, #1d4fd8, #7b2cbf, #3f37c9);
   opacity: .85; }

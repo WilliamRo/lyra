@@ -27,7 +27,6 @@ import base64
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import re
 import os
 from pathlib import Path
 import shutil
@@ -472,8 +471,6 @@ class QAState:
     self.reset_next = False
     self.log = []           # [{'method', 'path', 'start', 'end', 'status'}]
     self.expected = set()   # paths with injected failures or stalls (their console noise is expected)
-    self.uploads = []       # avatar uploads the proxy answered (Stage 5C)
-    self.real_avatar_upload = False   # True once the backend serves the upload route itself
 
   def hold_next(self, path, timeout=30):
     """Hold the next response body for `path` after the server produced it; set the event to release."""
@@ -566,27 +563,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         return self._json(200, {'log': list(qa.log), 'expected': sorted(qa.expected)})
     return None
 
-  # Stage 5C: until the backend's POST /api/v1/admin/principals/<id>/avatar lands on this branch, the proxy
-  # answers it with the same contract (PNG, JPEG or WebP up to 512 KB -> {ok, avatar, url}) and applies
-  # the picture through the real PATCH with a shipped avatar file, so the real server emits the real
-  # `principal` event and every live update path is exercised end to end.
-  AVATAR_TYPES = ('image/png', 'image/jpeg', 'image/webp')
-
-  def _fake_avatar_upload(self, pid, body, entry):
-    ctype = (self.headers.get('Content-Type') or '').split(';')[0].strip().lower()
-    with self.qa.lock:
-      self.qa.uploads.append({'principal_id': pid, 'type': ctype, 'bytes': len(body or b'')})
-    if ctype not in self.AVATAR_TYPES:
-      status, out = 415, {'error': 'bad_type', 'message': 'expected a PNG, JPEG or WebP image'}
-    elif not body or len(body) > 512 * 1024:
-      status, out = 413, {'error': 'too_large', 'message': 'avatar images are limited to 512 KB'}
-    else:
-      image = '/static/avatars/kimi.png'
-      self.board.owner.call('PATCH', f'/api/v1/admin/principals/{pid}', {'avatar': {'image': image}})
-      status, out = 200, {'ok': True, 'avatar': {'image': image}, 'url': image}
-    self._json(status, out)
-    entry['end'], entry['status'] = time.monotonic(), status
-
   def _forward(self):
     u = urlsplit(self.path)
     if u.path.startswith('/__qa/'):
@@ -624,9 +600,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     stalling = self.qa.take(self.qa.stall, u.path)
     if stalling:
       time.sleep(stalling['ms'] / 1000)
-    m = re.fullmatch(r'/api/v1/admin/principals/(\d+)/avatar', u.path)
-    if m and self.command == 'POST' and not self.qa.real_avatar_upload:
-      return self._fake_avatar_upload(int(m.group(1)), body, entry)
     query = u.query
     if u.path == '/api/v1/events' and self.qa.reset_next:
       self.qa.reset_next = False
