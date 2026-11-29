@@ -807,9 +807,10 @@ class StageOneTests(ServerCase):
     self.api(consul, 'PATCH', path, {'status': 'active'})
     self.api(a, 'PATCH', path, {'name': 'no'}, 403)
     self.api(outside, 'POST', tasks, {'title': 'no', 'assignee_ids': [a.pid]}, 403)
+    self.api(a, 'POST', tasks, {'title': 'no', 'assignee_ids': [b.pid]}, 403)
     for ids in ([], [outside.pid], ['2']):
       self.assertEqual(self.api(pm, 'POST', tasks, {'title': 'bad', 'assignee_ids': ids}, 422)['error'], 'bad_assignees')
-    t = self.api(a, 'POST', tasks, {'title': 'Write', 'assignee_ids': [b.pid], 'priority': 2})['task']
+    t = self.api(pm, 'POST', tasks, {'title': 'Write', 'assignee_ids': [b.pid], 'priority': 2})['task']
     task = f"tasks/{t['id']}"
     self.api(a, 'PATCH', task, {'title': 'no'}, 403)
     self.api(outside, 'PATCH', task, {'status': 'done'}, 403)
@@ -1000,11 +1001,14 @@ class StageOneTests(ServerCase):
     self.api(a, 'POST', f"conversations/{m['conversation_id']}/read")
     self.api(a, 'PUT', f"messages/{m['id']}/progress", {'phase': 'working', 'summary': 'saved'})
     proj = self.api(o, 'POST', 'projects', {'name': 'Snapshot', 'member_ids': [a.pid]})['project']
-    self.api(a, 'POST', f"projects/{proj['id']}/tasks", {'title': 'back up', 'assignee_ids': [a.pid]})
+    self.api(o, 'POST', f"projects/{proj['id']}/tasks", {'title': 'back up', 'assignee_ids': [a.pid]})
     with tempfile.TemporaryDirectory() as d:
       snap, restored = Path(d) / 'backup.sqlite', Path(d) / 'restore' / 'lyra.sqlite'
       rows = backup.backup(self.settings.db_path, out=snap)['rows']
       self.assertEqual(backup.restore(snap, restored)['rows'], rows)
+      for table in ('conversation_reads', 'message_progress', 'projects', 'project_members', 'tasks', 'task_assignees',
+                    'message_deliveries', 'agent_controls', 'infra_nodes'):
+        self.assertIn(table, rows)
       for table in ('conversation_reads', 'message_progress', 'projects', 'project_members', 'tasks', 'task_assignees'):
         self.assertGreater(rows[table], 0, table)
       conn = sqlite3.connect(str(restored))
@@ -1388,15 +1392,19 @@ class SenateAndConsulTests(ServerCase):
     db = Database(db_path)
     try:
       ver = db.one("SELECT value FROM meta WHERE key='schema_version'")[0]
-      self.assertEqual(int(ver), 5)
-      self.assertEqual(SCHEMA_VERSION, 5)
+      self.assertEqual(int(ver), 6)
+      self.assertEqual(SCHEMA_VERSION, 6)
       self.assertIn('capabilities', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
       self.assertIn('derived_status', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
       self.assertIn('hold_reason', [r['name'] for r in db.all('PRAGMA table_info(principals)')])
+      self.assertIn('leader_principal_id', [r['name'] for r in db.all('PRAGMA table_info(tasks)')])
+      self.assertIn('mentions', [r['name'] for r in db.all('PRAGMA table_info(messages)')])
+      self.assertIn('project_id', [r['name'] for r in db.all('PRAGMA table_info(conversations)')])
       self.assertEqual(db.one('SELECT host FROM presence')[0], 'original')
       self.assertEqual(db.one('SELECT body FROM messages WHERE id=12')[0], 'original message')
       self.assertEqual(tuple(db.one('SELECT pinned,pinned_at FROM conversations')), (0, None))
-      for table in ('conversation_reads', 'message_progress', 'projects', 'project_members', 'tasks', 'task_assignees', 'host_aliases'):
+      for table in ('conversation_reads', 'message_progress', 'projects', 'project_members', 'tasks', 'task_assignees',
+                    'host_aliases', 'message_deliveries', 'agent_controls', 'infra_nodes'):
         self.assertEqual(db.all(f'SELECT * FROM {table}'), [])
       if version == 3:
         self.assertEqual(tuple(db.one('SELECT * FROM message_attachments')), (12, 9, 0))
@@ -1450,6 +1458,204 @@ class SenateAndConsulTests(ServerCase):
                         f'stale board paired with post-mutation cursor {b["last_event_id"]}')
     finally:
       app.db.close()
+      shutil.rmtree(d, ignore_errors=True)
+
+
+class Stage4BackendTests(ServerCase):
+  def api(self, client, method, path, body=None, expected=200):
+    status, result = client.call(method, '/api/v1/' + path, body)
+    self.assertEqual(status, expected, (method, path, result))
+    return result
+
+  def test_consumer_liveness_marks_stale_waiter_detached_and_reactivates_on_claim(self):
+    o = self.owner()
+    a = self.agent(o, 'dennis')
+    self.checkin(a, status={'busy': False, 'attached': True})
+    self.assertTrue(self.app.presence_view(a.pid)['online'])
+    self.assertEqual(self.app.presence_view(a.pid)['effective_status'], 'idle')
+    # Queue a message with no active /deliveries/claim consumer; once consumer_stale_sec elapses, agent becomes detached/offline
+    m = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': 'waiting too long'})['message']
+    self.clock.advance(self.settings.consumer_stale_sec + 5)
+    self.checkin(a, status={'busy': False, 'attached': True})
+    pv = self.app.presence_view(a.pid)
+    self.assertFalse(pv['online'])
+    self.assertEqual(pv['effective_status'], 'detached')
+    self.assertFalse(pv['consumer_active'])
+    # Claiming records consumer activity and restores honest online working -> idle state after reply
+    claimed = self.api(a, 'POST', 'deliveries/claim?wait=0')
+    self.assertIsNotNone(claimed['lease_id'])
+    self.api(a, 'POST', f"deliveries/{claimed['lease_id']}/delivered", {})
+    self.checkin(a, status={'busy': False, 'attached': True})
+    pv2 = self.app.presence_view(a.pid)
+    self.assertTrue(pv2['online'])
+    self.assertTrue(pv2['consumer_active'])
+    self.assertEqual(pv2['effective_status'], 'working')
+    self.api(a, 'POST', f"messages/{m['id']}/reply", {'body': 'handled'})
+    self.checkin(a, status={'busy': False, 'attached': True})
+    self.assertEqual(self.app.presence_view(a.pid)['effective_status'], 'idle')
+
+  def test_agent_control_consul_wake_and_servers_rbac(self):
+    o = self.owner()
+    consul = self.agent(o, 'gem')
+    self.api(o, 'POST', 'senate/consul', {'principal_id': consul.pid})
+    dev = self.agent(o, 'dario')
+    self.checkin(consul)
+    self.checkin(dev)
+    res = self.api(dev, 'PUT', 'me/control', {'wake_kind': 'tmux', 'wake_target': 'dev:0', 'notes': 'pane'})
+    self.assertEqual(res['control']['wake_kind'], 'tmux')
+    self.assertEqual(res['control']['wake_target'], 'dev:0')
+
+    # Dev contractor cannot view Consul controls or wake other agents
+    self.api(dev, 'GET', 'consul/agents/controls', None, 403)
+    self.api(dev, 'POST', f'consul/agents/{consul.pid}/wake', {'reason': 'no'}, 403)
+    # Consul & Owner can list controls and trigger wake
+    ctrls = self.api(consul, 'GET', 'consul/agents/controls')['agents']
+    d_ctrl = next(x for x in ctrls if x['id'] == dev.pid)
+    self.assertEqual(d_ctrl['control']['wake_kind'], 'tmux')
+    woke = self.api(consul, 'POST', 'consul/agents/dario/wake', {'reason': 'pick up task'})
+    self.assertTrue(woke['woken'])
+    self.assertEqual(woke['control']['wake_target'], 'dev:0')
+
+    # Servers topology is strictly Owner + Consul RBAC
+    self.api(dev, 'GET', 'servers', None, 403)
+    self.api(dev, 'POST', 'servers', {'slug': 'x', 'name': 'X'}, 403)
+    created = self.api(o, 'POST', 'servers', {
+      'slug': 'home-mini', 'name': 'Home Mini', 'kind': 'pc', 'provider': 'local',
+      'region': 'cn-hz', 'city': 'Hangzhou', 'lat': 30.27, 'lon': 120.15,
+      'host_ref': 'HomeMini.local', 'address': '192.168.1.50', 'purpose': 'Controller',
+    })['server']
+    self.assertEqual(created['slug'], 'home-mini')
+    self.api(consul, 'PATCH', f"servers/{created['id']}", {'status': 'maintenance'})
+    listed = self.api(consul, 'GET', 'servers')['servers']
+    self.assertEqual((len(listed), listed[0]['status'], listed[0]['address']), (1, 'maintenance', '192.168.1.50'))
+    self.api(dev, 'PATCH', f"servers/{created['id']}", {'name': 'leak'}, 403)
+    self.api(dev, 'DELETE', f"servers/{created['id']}", None, 403)
+    self.api(o, 'DELETE', f"servers/{created['id']}")
+    self.assertEqual(self.api(o, 'GET', 'servers')['servers'], [])
+
+    # Verify servers_file bootstrap loads infra_nodes on Lyra startup
+    from lyra_server.config import Settings
+    from lyra_server.core import Lyra
+    sd = Path(tempfile.mkdtemp(prefix='lyra-servers-file-'))
+    sf = sd / 'servers.json'
+    sf.write_text(json.dumps({'servers': [{'slug': 'edge-1', 'name': 'Edge 1', 'kind': 'server', 'address': '10.0.0.5'}]}))
+    app2 = Lyra(Settings(data_dir=str(sd), servers_file=str(sf)))
+    try:
+      seeded = app2.list_servers(None, True)['servers']
+      self.assertEqual([(s['slug'], s['address']) for s in seeded], [('edge-1', '10.0.0.5')])
+    finally:
+      app2.db.close()
+      shutil.rmtree(sd, ignore_errors=True)
+
+  def test_project_and_task_group_chats_routing_and_loop_guard(self):
+    o = self.owner()
+    pm = self.agent(o, 'pm')
+    alpha = self.agent(o, 'alpha')
+    beta = self.agent(o, 'beta')
+    outside = self.agent(o, 'outsider')
+    for ag in (pm, alpha, beta, outside):
+      self.checkin(ag, status={'busy': False, 'attached': True})
+
+    proj = self.api(o, 'POST', 'projects', {
+      'name': 'GroupChat', 'pm_principal_id': pm.pid, 'member_ids': [alpha.pid, beta.pid],
+    })['project']
+    p_conv_id = proj['conversation_id']
+    self.assertIsNotNone(p_conv_id)
+    task = self.api(pm, 'POST', f"projects/{proj['id']}/tasks", {
+      'title': 'Coordinate', 'leader_principal_id': alpha.pid, 'assignee_ids': [alpha.pid, beta.pid],
+    })['task']
+    t_conv_id = task['conversation_id']
+    self.assertIsNotNone(t_conv_id)
+    self.assertEqual(task['leader']['id'], alpha.pid)
+
+    # Outsider cannot post to group chat
+    self.api(outside, 'POST', f'conversations/{t_conv_id}/messages', {'body': 'hi'}, 403)
+
+    # Owner message without @ routes exclusively to task leader (@alpha)
+    m1 = self.api(o, 'POST', f'conversations/{t_conv_id}/messages', {'body': 'Status update please'})['message']
+    self.assertEqual(m1['state'], 'waiting')
+    self.assertEqual([d['handle'] for d in m1['deliveries']], ['alpha'])
+    self.assertEqual(self.api(beta, 'POST', 'deliveries/claim?wait=0')['reason'], 'empty')
+    c_a = self.api(alpha, 'POST', 'deliveries/claim?wait=0')
+    self.assertEqual(c_a['message']['id'], m1['id'])
+    self.api(alpha, 'POST', f"deliveries/{c_a['lease_id']}/delivered", {})
+    self.assertEqual(self.app.message_view(m1['id'])['state'], 'delivered')
+
+    # Multi-@mention fans out independent deliveries to both alpha & beta
+    m2 = self.api(o, 'POST', f'conversations/{p_conv_id}/messages', {
+      'body': 'Team check @alpha and @beta please review',
+    })['message']
+    self.assertEqual(m2['mentions'], ['alpha', 'beta'])
+    self.assertEqual({d['handle'] for d in m2['deliveries']}, {'alpha', 'beta'})
+    ca2 = self.api(alpha, 'POST', 'deliveries/claim?wait=0')
+    self.api(alpha, 'POST', f"deliveries/{ca2['lease_id']}/delivered", {})
+    self.assertEqual(self.app.message_view(m2['id'])['state'], 'waiting')
+    cb2 = self.api(beta, 'POST', 'deliveries/claim?wait=0')
+    self.api(beta, 'POST', f"deliveries/{cb2['lease_id']}/delivered", {})
+    self.assertEqual(self.app.message_view(m2['id'])['state'], 'delivered')
+
+    # Agent post without @ delivers immediately with 0 targets (no bounce)
+    m3 = self.api(alpha, 'POST', f'conversations/{t_conv_id}/messages', {'body': 'Done on my side'})['message']
+    self.assertEqual(m3['state'], 'delivered')
+    self.assertEqual(m3['deliveries'], [])
+
+    # Consecutive agent hop limit stops runaway group loops until owner posts
+    self.app.settings.group_loop_max_hops = 3
+    self.api(alpha, 'POST', f'conversations/{t_conv_id}/messages', {'body': 'hop 2 @beta'})
+    self.api(beta, 'POST', f'conversations/{t_conv_id}/messages', {'body': 'hop 3 @alpha'})
+    err = self.api(alpha, 'POST', f'conversations/{t_conv_id}/messages', {'body': 'hop 4 @beta'}, 429)
+    self.assertEqual(err['error'], 'group_loop_limited')
+    # Owner message resets consecutive agent hop window
+    self.api(o, 'POST', f'conversations/{t_conv_id}/messages', {'body': 'Continue once @alpha'})
+    m_ok = self.api(alpha, 'POST', f'conversations/{t_conv_id}/messages', {'body': 'Back on track'})['message']
+    self.assertEqual(m_ok['state'], 'delivered')
+
+  def test_v5_to_v6_migration_backfills_group_chats_and_task_leaders(self):
+    d = Path(tempfile.mkdtemp(prefix='lyra-migrate-v5-'))
+    db_path = d / 'lyra.sqlite'
+    try:
+      conn = sqlite3.connect(str(db_path))
+      conn.executescript("""
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO meta VALUES ('schema_version', '5');
+        CREATE TABLE principals (
+          id INTEGER PRIMARY KEY, kind TEXT NOT NULL, handle TEXT UNIQUE,
+          display_name TEXT NOT NULL, avatar TEXT, address TEXT, status TEXT NOT NULL,
+          pool_id INTEGER, hold_reason TEXT, hold_since REAL, role TEXT,
+          created_at REAL NOT NULL, admitted_at REAL, revoked_at REAL);
+        INSERT INTO principals(id, kind, handle, display_name, status, created_at, admitted_at)
+          VALUES (1, 'owner', 'owner', 'Owner', 'admitted', 1, 1);
+        INSERT INTO principals(id, kind, handle, display_name, status, created_at, admitted_at)
+          VALUES (2, 'agent', 'alpha', 'Alpha', 'admitted', 1, 1);
+        CREATE TABLE conversations (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, dm_pair_key TEXT UNIQUE, pinned INTEGER NOT NULL DEFAULT 0, pinned_at REAL, created_at REAL NOT NULL);
+        CREATE TABLE conversation_members (conversation_id INTEGER NOT NULL, principal_id INTEGER NOT NULL, PRIMARY KEY (conversation_id, principal_id));
+        CREATE TABLE messages (id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL, sender_id INTEGER NOT NULL, recipient_id INTEGER NOT NULL, body TEXT NOT NULL, reply_to_id INTEGER, mode TEXT NOT NULL DEFAULT 'queue', priority INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'waiting', state_reason TEXT, attempts INTEGER NOT NULL DEFAULT 0, retry INTEGER NOT NULL DEFAULT 0, lease_id TEXT, lease_until REAL, client_msg_id TEXT, client_sent_at REAL, created_at REAL NOT NULL, delivered_at REAL, failed_at REAL, cancelled_at REAL);
+        CREATE TABLE delivery_attempts (id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL, lease_id TEXT NOT NULL UNIQUE, claimed_at REAL NOT NULL, lease_until REAL NOT NULL, outcome TEXT, outcome_at REAL);
+        CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, description TEXT, status TEXT NOT NULL DEFAULT 'active', pm_principal_id INTEGER, created_at REAL NOT NULL, updated_at REAL NOT NULL);
+        CREATE TABLE project_members (project_id INTEGER NOT NULL, principal_id INTEGER NOT NULL, role TEXT NOT NULL DEFAULT 'member', joined_at REAL NOT NULL, PRIMARY KEY (project_id, principal_id));
+        CREATE TABLE tasks (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, title TEXT NOT NULL, description TEXT, status TEXT NOT NULL DEFAULT 'open', priority INTEGER NOT NULL DEFAULT 0, created_by_principal_id INTEGER, version INTEGER NOT NULL DEFAULT 1, status_changed_at REAL, started_at REAL, completed_at REAL, blocked_reason TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL);
+        CREATE TABLE task_assignees (task_id INTEGER NOT NULL, principal_id INTEGER NOT NULL, assigned_at REAL NOT NULL, PRIMARY KEY (task_id, principal_id));
+        INSERT INTO projects VALUES (1, 'p1', 'Proj One', NULL, 'active', 2, 1, 1);
+        INSERT INTO project_members VALUES (1, 2, 'pm', 1);
+        INSERT INTO tasks VALUES (10, 1, 'Task Ten', NULL, 'open', 0, 1, 1, 1, NULL, NULL, NULL, 1, 1);
+        INSERT INTO task_assignees VALUES (10, 2, 1);
+      """)
+      conn.commit()
+      conn.close()
+      from lyra_server.db import Database
+      db = Database(db_path)
+      try:
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 6)
+        self.assertEqual(db.one('SELECT leader_principal_id FROM tasks WHERE id=10')[0], 2)
+        p_conv = db.one("SELECT * FROM conversations WHERE kind='project' AND project_id=1")
+        t_conv = db.one("SELECT * FROM conversations WHERE kind='task' AND task_id=10")
+        self.assertIsNotNone(p_conv)
+        self.assertIsNotNone(t_conv)
+        p_members = {r['principal_id'] for r in db.all('SELECT principal_id FROM conversation_members WHERE conversation_id=?', (p_conv['id'],))}
+        self.assertEqual(p_members, {1, 2})
+      finally:
+        db.close()
+    finally:
       shutil.rmtree(d, ignore_errors=True)
 
 

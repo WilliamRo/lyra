@@ -110,6 +110,9 @@ class Settings:
   max_message_chars: int = 16000
   event_retention_days: int = 30
   agent_rate_per_hour: int = 20
+  consumer_stale_sec: int = 60
+  group_loop_max_hops: int = 12
+  servers_file: str = ''
   backup_keep: int = 14
   login_max_failures: int = 5
   login_window_sec: int = 900
