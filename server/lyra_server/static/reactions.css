@@ -1,0 +1,46 @@
+/* =============================================================================
+   reactions.css: message reaction pills and the bubble's quick actions (Stage 5E).
+   Pills exist only where reactions exist; the quick actions show on hover, on
+   keyboard focus inside the message, or after a tap on touch screens (.is-tools).
+   ============================================================================= */
+.rx-row { display: flex; flex-wrap: wrap; gap: .3rem; margin-top: .35rem; }
+.msg.mine .rx-row { justify-content: flex-end; }
+.rx-pill { display: inline-flex; align-items: center; gap: .3rem; min-height: 26px; padding: 0 .55rem; border-radius: var(--r-pill);
+  border: 1px solid var(--line-strong); background: var(--card); color: var(--muted); font-size: .78rem; font-weight: 600;
+  line-height: 1; box-shadow: none; }
+.rx-pill:hover:not([aria-disabled="true"]) { background: var(--hover); color: var(--text); }
+.rx-pill[aria-pressed="true"] { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: var(--info-wash);
+  color: var(--accent); }
+.rx-pill[aria-pressed="true"]:hover:not([aria-disabled="true"]) { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.rx-pill[aria-disabled="true"] { cursor: default; }
+.rx-emoji { font-size: .95rem; line-height: 1; }
+/* The actions sit on the bubble's top edge, over the head row's empty right end, never over the text. */
+.msg-tools { position: absolute; top: -12px; right: .5rem; z-index: 1; display: flex; gap: 2px; padding: 2px; border-radius: 8px;
+  background: var(--raised); border: 1px solid var(--line); box-shadow: var(--shadow-1); opacity: 0; pointer-events: none;
+  transition: opacity .12s ease-out; }
+.msg:hover > .bubble > .msg-tools, .msg:focus-within > .bubble > .msg-tools, .msg.is-tools > .bubble > .msg-tools {
+  opacity: 1; pointer-events: auto; }
+.msg-tool { display: inline-grid; place-items: center; width: 28px; height: 28px; min-height: 0; padding: 0; border: 0;
+  border-radius: 6px; background: transparent; color: var(--muted); font-size: .95rem; line-height: 1; box-shadow: none; }
+.msg-tool:hover { background: var(--hover); color: var(--text); }
+.msg-tool[aria-pressed="true"] { background: var(--info-wash); color: var(--accent); }
+.msg-tool[aria-expanded="true"] { background: var(--hover); color: var(--text); }
+.ctx-emoji { width: 1.2rem; text-align: center; }
+
+/* Touch and narrow screens: the same 44 px targets as every other control. A pill keeps a calm 32 px
+   look and gets its 44 px through an invisible hit area; the wider row gap keeps those areas apart. */
+@media (pointer: coarse), (max-width: 959px) {
+  .rx-row { gap: .75rem .45rem; margin: .5rem 0 .45rem; }    /* clear of the footer's buttons below */
+  .rx-pill { position: relative; min-height: 32px; padding: 0 .65rem; }
+  .rx-pill::after { content: ""; position: absolute; inset: -7px -4px; }   /* padding box + 1 px border: 6 px out */
+  .msg-tool { width: 44px; height: 44px; }
+}
+
+/* Touch screens: a tap opens the actions as a row at the foot of that bubble (nothing floats over the
+   text, and nothing takes room until the tap). */
+@media (hover: none), (pointer: coarse) {
+  .msg-tools { position: static; display: none; width: max-content; margin: .35rem 0 0 auto; padding: 2px;
+    opacity: 1; pointer-events: auto; box-shadow: none; transition: none; }
+  .msg:not(.mine) > .bubble > .msg-tools { margin-left: 0; }
+  .msg.is-tools > .bubble > .msg-tools, .msg:focus-within > .bubble > .msg-tools { display: flex; }
+}

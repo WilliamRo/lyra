@@ -1032,4 +1032,155 @@
     assert.eq(LB.tabAction({ mentionOpen: false, inComposer: true }), 'block');
     assert.eq(LB.tabAction({}), 'block');
   });
+
+  test('board: reaction pills group by emoji, mark the viewer and toggle optimistically', function () {
+    var UP = LB.QUICK_EMOJI, PARTY = '🎉', EYES = '👀';
+    assert.eq(UP, '👍', 'the quick reaction is a thumbs up');
+    var rx = [{ emoji: UP, by: 2, by_name: 'Kimi' }, { emoji: PARTY, by: 1, by_name: 'Owner' },
+      { emoji: UP, by: 1, by_name: 'Owner' }, { emoji: UP, by: 2, by_name: 'Kimi' }];
+    var pills = LB.reactionPills(rx, 1);
+    assert.deep(pills.map(function (p) { return p.emoji + p.count + (p.mine ? '*' : ''); }), [UP + '2*', PARTY + '1*'],
+      'first-used order, one vote per person, the viewer marks both');
+    assert.deep(pills[0].names, ['Kimi', 'You'], 'the viewer is "You" in the tooltip');
+    assert.eq(pills[0].title, UP + ' Kimi, You');
+    assert.eq(pills[0].label, UP + ' 2 reactions, from Kimi, You. Press to remove yours');
+    assert.eq(LB.reactionPills(rx, 2)[1].label, PARTY + ' 1 reaction, from Owner. Press to add yours');
+    assert.eq(LB.reactionPills(rx, '1')[0].mine, true, 'ids compare as strings');
+    assert.deep(LB.reactionPills([], 1), [], 'no reactions: no pills (and no empty bar)');
+    assert.deep(LB.reactionPills(null, 1), []);
+    assert.deep(LB.reactionPills([{ emoji: '', by: 1 }, null, { emoji: EYES, by: 3 }], 1).map(function (p) { return p.names[0]; }),
+      ['Someone'], 'blank rows are skipped and a missing name reads "Someone"');
+    assert.ok(LB.hasReacted(rx, 1, PARTY) && !LB.hasReacted(rx, 2, PARTY) && !LB.hasReacted(null, 1, UP));
+    // Optimistic toggles: add appends one row, remove drops only the viewer's row for that emoji.
+    var me = { id: 1, display_name: 'Owner' };
+    var off = LB.toggledReactions(rx, me, UP, false);
+    assert.deep(LB.reactionPills(off, 1).map(function (p) { return p.emoji + p.count + (p.mine ? '*' : ''); }), [UP + '1', PARTY + '1*']);
+    var on = LB.toggledReactions(off, me, EYES, true);
+    assert.deep(on[on.length - 1], { emoji: EYES, by: 1, by_name: 'Owner' });
+    assert.eq(LB.toggledReactions(on, me, EYES, true).filter(function (r) { return r.emoji === EYES; }).length, 1, 'adding twice is idempotent');
+    assert.eq(rx.length, 4, 'the input list is never mutated');
+    // In flight: the pending map overlays the server's list; an empty map leaves it as it is.
+    assert.deep(LB.overlayReactions(rx, null, me), rx);
+    var shown = LB.overlayReactions(rx, { '👍': false, '👀': true }, me);
+    assert.deep(LB.reactionPills(shown, 1).map(function (p) { return p.emoji + p.count; }), [UP + '1', PARTY + '1', EYES + '1']);
+  });
+
+  test('board: reaction patches, permissions and request paths', function () {
+    var msgs = [{ id: 7, body: 'a', reactions: [] }, { id: 8, body: 'b' }];
+    var next = LB.patchReactions(msgs, 8, [{ emoji: 'x', by: 1 }]);
+    assert.ok(next !== msgs && next[0] === msgs[0] && next[1] !== msgs[1], 'only the patched message is copied');
+    assert.deep(next[1], { id: 8, body: 'b', reactions: [{ emoji: 'x', by: 1 }] });
+    assert.ok(!msgs[1].reactions, 'the old copy is untouched (the cache may still hold it)');
+    assert.ok(LB.patchReactions(msgs, 99, []) === msgs, 'an unknown id returns the same list');
+    assert.ok(LB.patchReactions(msgs, '7', [])[0] !== msgs[0], 'string ids match');
+    var dm = { kind: 'owner_agent', read_only: false };
+    assert.ok(LB.canReact(dm, { id: 1 }));
+    assert.ok(LB.canReact({ kind: 'project' }, { id: 1 }), 'group chats too');
+    assert.ok(!LB.canReact({ kind: 'agent_agent', read_only: true }, { id: 1 }), 'the owner only reads agent-to-agent threads');
+    assert.ok(!LB.canReact({ kind: 'agent_agent' }, { id: 1 }), 'agent_agent is refused even without read_only');
+    assert.ok(!LB.canReact({ kind: 'owner_agent', read_only: true }, { id: 1 }));
+    assert.ok(!LB.canReact(dm, { id: null }) && !LB.canReact(dm, { id: 3, local: 'sending' }), 'unsent messages cannot be reacted to');
+    assert.ok(!LB.canReact(null, { id: 1 }) && !LB.canReact(dm, null));
+    assert.eq(LB.reactionPath(42, '👍'), '/api/v1/messages/42/reactions/%F0%9F%91%8D');
+    assert.eq(LB.reactionPath(42, 'a/b'), '/api/v1/messages/42/reactions/a%2Fb', 'the emoji is one path segment');
+    assert.eq(LB.reactionProbeQuery(42), 'after=41&limit=1', 're-reads exactly that message');
+    assert.eq(LB.reactionProbeQuery('10'), 'after=9&limit=1');
+  });
+
+  test('board: reaction grouping is safe for emoji such as "__proto__" and "constructor"', function () {
+    var odd = [{ emoji: '__proto__', by: 'toString', by_name: 'A' }, { emoji: 'constructor', by: 2, by_name: 'B' },
+      { emoji: 'hasOwnProperty', by: 'hasOwnProperty', by_name: 'C' }, { emoji: '__proto__', by: 'valueOf', by_name: 'D' },
+      { emoji: '__proto__', by: 'toString', by_name: 'A' }];
+    var pills = LB.reactionPills(odd, 'valueOf');
+    assert.deep(pills.map(function (p) { return p.emoji + ':' + p.count + (p.mine ? '*' : ''); }),
+      ['__proto__:2*', 'constructor:1', 'hasOwnProperty:1']);
+    assert.eq(({}).polluted, undefined, 'Object.prototype untouched');
+    var shown = LB.overlayReactions([], new Map([['__proto__', true]]), { id: 1 });
+    assert.deep(shown, [{ emoji: '__proto__', by: 1, by_name: 'You' }], 'a Map of wishes overlays too');
+  });
+
+  test('board: reaction writes are serialized per emoji and coalesced to the latest wish', function () {
+    // add, then remove while the PUT is in flight: no DELETE until the PUT settles, then exactly one.
+    var a = LB.rxWant(null, true);
+    assert.eq(a.send, true, 'first wish goes out at once');
+    var b = LB.rxWant(a.entry, false);
+    assert.eq(b.send, null, 'nothing new in flight while the PUT is out');
+    assert.deep(b.entry, { desired: false, sent: true });
+    var c = LB.rxDone(b.entry);
+    assert.eq(c.send, false, 'the PUT settled: one DELETE follows');
+    var d = LB.rxDone(c.entry);
+    assert.eq(d.send, null, 'the DELETE settled with the wish met');
+    assert.eq(d.entry.sent, null);
+    // add, remove, add while the PUT is out: the wish matches what was sent, so no follow-up at all.
+    var e = LB.rxWant(LB.rxWant(LB.rxWant(null, true).entry, false).entry, true);
+    assert.eq(e.send, null);
+    assert.eq(LB.rxDone(e.entry).send, null, 'coalesced: one PUT in all');
+    // a settled key starts a new request on the next wish; inputs are never mutated.
+    var f = LB.rxWant(d.entry, true);
+    assert.eq(f.send, true);
+    assert.eq(d.entry.sent, null, 'rxWant copies its entry');
+    var g = { desired: false, sent: true };
+    LB.rxDone(g);
+    assert.deep(g, { desired: false, sent: true }, 'rxDone copies its entry');
+  });
+
+  test('board: a read reconciles only the rows it installs against newer shown records', function () {
+    var shown = new Map([[8, { at: 50, reactions: [{ emoji: 'x', by: 2 }] }], [9, { at: 10, reactions: [] }]]);
+    var rows = [{ id: 8, reactions: [] }, { id: 9, reactions: [{ emoji: 'y', by: 1 }] }, { id: 10 }];
+    var out = LB.reconcileReactions(rows, shown, 20);
+    assert.deep(out[0].reactions, [{ emoji: 'x', by: 2 }], 'shown from a read at 50: the read at 20 keeps that list');
+    assert.ok(out[1] === rows[1] && out[2] === rows[2], 'older records give way (copy on write)');
+    assert.deep(shown.get(9), { at: 20, reactions: [{ emoji: 'y', by: 1 }] }, 'and the newer read becomes the record');
+    assert.deep(shown.get(10), { at: 20, reactions: [] }, 'a row without reactions is recorded as empty');
+    assert.eq(shown.get(8).at, 50, 'a newer record is never moved back');
+    assert.ok(rows[0].reactions.length === 0, 'inputs untouched');
+    // A cached paint takes newer records but records nothing itself.
+    var cached = LB.reconcileReactions([{ id: 8, reactions: [] }, { id: 11, reactions: [] }], shown, -Infinity, { record: false });
+    assert.deep(cached[0].reactions, [{ emoji: 'x', by: 2 }]);
+    assert.ok(!shown.has(11));
+    assert.ok(LB.reconcileReactions(rows, new Map(), 0) === rows, 'nothing newer: the same list');
+  });
+
+  test('board: the keyboard route through a thread (rows, then the controls inside one)', function () {
+    assert.eq(LB.rowStep(5, 4, 'ArrowUp'), 3);
+    assert.eq(LB.rowStep(5, 0, 'ArrowUp'), 0, 'the top stays put (scrolling there loads older history)');
+    assert.eq(LB.rowStep(5, 3, 'ArrowDown'), 4);
+    assert.eq(LB.rowStep(5, 4, 'ArrowDown'), 'composer', 'past the newest message: back to the composer');
+    assert.eq(LB.rowStep(5, 2, 'Home'), 0);
+    assert.eq(LB.rowStep(5, 2, 'End'), 4);
+    assert.eq(LB.rowStep(5, 2, 'Escape'), 'composer');
+    assert.eq(LB.rowStep(5, 2, 'a'), null, 'other keys are not ours (N, X, F, / stay global)');
+    assert.eq(LB.rowStep(0, -1, 'ArrowUp'), null);
+    assert.eq(LB.controlStep(3, 0, 'ArrowRight'), 1);
+    assert.eq(LB.controlStep(3, 2, 'ArrowRight'), 2, 'the last control stays put');
+    assert.eq(LB.controlStep(3, 1, 'ArrowLeft'), 0);
+    assert.eq(LB.controlStep(3, 0, 'ArrowLeft'), 'row', 'left of the first control: back to the message');
+    assert.eq(LB.controlStep(3, 1, 'Escape'), 'row');
+    assert.eq(LB.controlStep(3, 1, 'End'), 2);
+    assert.eq(LB.controlStep(3, 1, 'Enter'), null, 'Enter and Space belong to the button');
+  });
+
+  test('board: reads of one message are ordered by start, and records outlive any older read', function () {
+    var shown = new Map();
+    assert.ok(!LB.staleRead(shown, 5, 10), 'nothing shown yet: any read may commit');
+    LB.reconcileReactions([{ id: 5, reactions: [] }, { id: 6 }], shown, 30);   // a reconnect read that started at 30
+    assert.ok(LB.staleRead(shown, 5, 20), 'a re-read started at 20 is older: never commits');
+    assert.ok(!LB.staleRead(shown, 5, 30) && !LB.staleRead(shown, 5, 40), 'same or newer start may commit');
+    assert.ok(!LB.staleRead(shown, 7, 1), 'other messages are unaffected');
+    assert.ok(!LB.staleRead(null, 5, 1));
+    // Pruning: only records older than keepMs, and never while a read that started before them is out.
+    var inflight = new Map([[20, 1]]);
+    LB.pruneShown(shown, inflight, 1000, 100);
+    assert.ok(shown.has(5) && shown.has(6), 'the read from 20 is still out: records from 30 stay');
+    inflight.delete(20);
+    LB.pruneShown(shown, inflight, 100, 100);
+    assert.ok(shown.has(5), 'not old enough yet (70 ms)');
+    inflight.set(500, 1);
+    LB.pruneShown(shown, inflight, 1000, 100);
+    assert.ok(!shown.has(5) && !shown.has(6), 'old, and every read still out started after them: forgotten');
+    var keep = new Map([[1, { at: 900, reactions: [] }], [2, { at: 990, reactions: [] }]]);
+    LB.pruneShown(keep, new Map([[800, 0]]), 1000, 50);
+    assert.ok(!keep.has(1), 'a zero count is not a read in flight: the old record goes');
+    assert.ok(keep.has(2), 'a young record (10 ms) stays');
+  });
 })(typeof window !== 'undefined' ? window : globalThis);

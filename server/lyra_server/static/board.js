@@ -37,6 +37,20 @@
 //   LyraBoard.jumpPlan(id, loadedIds, convId, knownConvId) -> 'scroll' | 'around' | 'open' | 'locate'
 //   LyraBoard.searchPath(q, { convId, limit }) / searchable(q, min) / highlightParts(text, q)
 //   LyraBoard.tabAction({ mentionOpen, inComposer, shift }) -> 'mention' (Tab picks) or 'block'
+//
+// Stage 5E (message reactions):
+//   LyraBoard.QUICK_EMOJI                -> the one quick reaction, a thumbs up
+//   LyraBoard.reactionPills(reactions, viewerId) -> [{ emoji, count, mine, names, title, label }] in first-reacted order
+//   LyraBoard.hasReacted(reactions, viewerId, emoji) / toggledReactions(reactions, viewer, emoji, add)
+//   LyraBoard.overlayReactions(reactions, pending, viewer) -> what to show while a toggle is in flight
+//   LyraBoard.rxWant(entry, desired) / rxDone(entry) -> one write in flight per (message, emoji), coalesced
+//   LyraBoard.staleRead(shown, id, startedAt) / reconcileReactions(rows, shown, startedAt, opts) -> every read
+//     of a message (single-message, tail, window, page, reconnect) is ordered by its start; older ones lose
+//   LyraBoard.pruneShown(shown, inflight, now, keepMs) -> forget old records, never one an older read still needs
+//   LyraBoard.rowStep(count, index, key) / controlStep(count, index, key) -> the thread's keyboard route
+//   LyraBoard.patchReactions(msgs, messageId, reactions) -> a new list with that message's reactions replaced
+//   LyraBoard.canReact(conv, msg)        -> the viewer may add or remove reactions on this message
+//   LyraBoard.reactionPath(messageId, emoji) / reactionProbeQuery(messageId)
 (function (root) {
   'use strict';
 
@@ -698,6 +712,172 @@
     return o.mentionOpen && o.inComposer && !o.shift ? 'mention' : 'block';
   }
 
+  // --- reactions (Stage 5E) ------------------------------------------------------
+
+  var QUICK_EMOJI = '👍';       // thumbs up
+
+  function sameId(a, b) { return a != null && b != null && String(a) === String(b); }
+
+  // One pill per emoji, in the order the emoji was first used; the viewer's own reaction marks the pill.
+  // The server sends one row per (reactor, emoji): { emoji, by, by_name }.
+  function reactionPills(reactions, viewerId) {
+    var order = [];
+    var by = new Map();                   // never a plain object: an "emoji" may be "__proto__" or "constructor"
+    (reactions || []).forEach(function (r) {
+      if (!r || !r.emoji) return;
+      var p = by.get(r.emoji);
+      if (!p) { p = { emoji: r.emoji, count: 0, mine: false, names: [], ids: new Map() }; by.set(r.emoji, p); order.push(p); }
+      var key = String(r.by);
+      if (p.ids.has(key)) return;         // one vote per person
+      p.ids.set(key, true);
+      p.count += 1;
+      if (sameId(r.by, viewerId)) p.mine = true;
+      p.names.push(sameId(r.by, viewerId) ? 'You' : (r.by_name || 'Someone'));
+    });
+    return order.map(function (p) {
+      var who = p.names.join(', ');
+      return { emoji: p.emoji, count: p.count, mine: p.mine, names: p.names.slice(),
+        title: p.emoji + ' ' + who,
+        label: p.emoji + ' ' + p.count + (p.count === 1 ? ' reaction' : ' reactions') + ', from ' + who +
+          (p.mine ? '. Press to remove yours' : '. Press to add yours') };
+    });
+  }
+
+  function hasReacted(reactions, viewerId, emoji) {
+    return (reactions || []).some(function (r) { return r && r.emoji === emoji && sameId(r.by, viewerId); });
+  }
+
+  // The optimistic list after the viewer adds or removes one emoji; viewer is { id, display_name }.
+  function toggledReactions(reactions, viewer, emoji, add) {
+    var vid = viewer && viewer.id;
+    var rest = (reactions || []).filter(function (r) { return !(r && r.emoji === emoji && sameId(r.by, vid)); });
+    if (add) rest.push({ emoji: emoji, by: vid, by_name: (viewer && viewer.display_name) || 'You' });
+    return rest;
+  }
+
+  // pending is a Map (or a plain object) of emoji -> true (adding) or false (removing) for toggles that
+  // are not yet confirmed by an authoritative read.
+  function overlayReactions(reactions, pending, viewer) {
+    var out = (reactions || []).slice();
+    if (!pending) return out;
+    if (typeof pending.forEach === 'function' && typeof pending.get === 'function') {
+      pending.forEach(function (want, e) { out = toggledReactions(out, viewer, e, !!want); });
+    } else {
+      Object.keys(pending).forEach(function (e) { out = toggledReactions(out, viewer, e, !!pending[e]); });
+    }
+    return out;
+  }
+
+  // Writes for one (message, emoji): at most one request in flight, coalesced to the latest wish.
+  //   rxWant(entry, desired) -> { entry, send }: send is the boolean to PUT (true) or DELETE (false) now,
+  //     or null when a request is already in flight (its follow-up is decided by rxDone)
+  //   rxDone(entry)          -> { entry, send }: after the in-flight request settles (answered or failed),
+  //     one follow-up when the wish changed meanwhile, else send null (the key is settled)
+  function rxWant(entry, desired) {
+    var e = entry ? { desired: entry.desired, sent: entry.sent } : { desired: desired, sent: null };
+    e.desired = !!desired;
+    if (e.sent === null) { e.sent = e.desired; return { entry: e, send: e.desired }; }
+    return { entry: e, send: null };
+  }
+
+  function rxDone(entry) {
+    var e = { desired: !!entry.desired, sent: entry.sent };
+    if (e.sent !== null && e.desired !== e.sent) { e.sent = e.desired; return { entry: e, send: e.desired }; }
+    e.sent = null;
+    return { entry: e, send: null };
+  }
+
+  // Reads of one message are ordered by when they started, whichever kind they are (a single-message
+  // re-read, or a tail, window, page or reconnect read). shown maps message id -> { at, reactions }: the
+  // start and the list of the newest read already shown for it.
+  //   staleRead(shown, id, startedAt) -> true when a newer read of that message already landed
+  //   reconcileReactions(rows, shown, startedAt, opts) -> the rows a read installs: a row whose message was
+  //     shown from a newer read keeps that list; every other row becomes the record (unless opts.record is
+  //     false: a cached paint only takes newer records). Copy on write; rows the read did not install
+  //     must never be passed (an older page must not roll back rows it did not return).
+  function staleRead(shown, id, startedAt) {
+    var seen = shown ? shown.get(id) : undefined;
+    return !!seen && seen.at > startedAt;
+  }
+
+  function reconcileReactions(rows, shown, startedAt, opts) {
+    var record = !(opts && opts.record === false);
+    var out = rows;
+    (rows || []).forEach(function (m, i) {
+      if (!m || m.id == null) return;
+      var seen = shown.get(m.id);
+      if (seen && seen.at > startedAt) {
+        if (out === rows) out = rows.slice();
+        var copy = {};
+        Object.keys(m).forEach(function (k) { copy[k] = m[k]; });
+        copy.reactions = seen.reactions.slice();
+        out[i] = copy;
+      } else if (record) {
+        shown.set(m.id, { at: startedAt, reactions: (m.reactions || []).slice() });
+      }
+    });
+    return out;
+  }
+
+  // Records may be forgotten after keepMs, but never while a read that started before them is still
+  // out (inflight: Map start -> count): that read is ordered against them when it lands.
+  function pruneShown(shown, inflight, now, keepMs) {
+    var oldest = Infinity;
+    if (inflight) inflight.forEach(function (n, at) { if (n > 0 && at < oldest) oldest = at; });
+    shown.forEach(function (rec, id) {
+      if (now - rec.at > keepMs && rec.at < oldest) shown.delete(id);
+    });
+    return shown;
+  }
+
+  // Keyboard route through a thread (no Tab, section 8): rows of messages, and the controls inside one.
+  //   rowStep(count, index, key)     -> a row index, 'composer' (Down past the last row, Escape) or null
+  //   controlStep(count, index, key) -> a control index, 'row' (Left past the first, Escape) or null
+  function rowStep(count, index, key) {
+    if (!count) return key === 'Escape' ? 'composer' : null;
+    if (key === 'ArrowUp') return Math.max(0, index - 1);
+    if (key === 'ArrowDown') return index + 1 < count ? index + 1 : 'composer';
+    if (key === 'Home') return 0;
+    if (key === 'End') return count - 1;
+    if (key === 'Escape') return 'composer';
+    return null;
+  }
+
+  function controlStep(count, index, key) {
+    if (key === 'Escape') return 'row';
+    if (!count) return null;
+    if (key === 'ArrowRight') return Math.min(count - 1, index + 1);
+    if (key === 'ArrowLeft') return index > 0 ? index - 1 : 'row';
+    if (key === 'Home') return 0;
+    if (key === 'End') return count - 1;
+    return null;
+  }
+
+  function patchReactions(msgs, messageId, reactions) {
+    var hit = false;
+    var out = (msgs || []).map(function (m) {
+      if (!m || !sameId(m.id, messageId)) return m;
+      hit = true;
+      var copy = {};
+      Object.keys(m).forEach(function (k) { copy[k] = m[k]; });
+      copy.reactions = (reactions || []).slice();
+      return copy;
+    });
+    return hit ? out : msgs;
+  }
+
+  // The owner reads agent-to-agent threads but is not a member, so the server refuses (403 read_only).
+  function canReact(conv, msg) {
+    return !!(conv && msg && !conv.read_only && conv.kind !== 'agent_agent' && msg.id != null && !msg.local);
+  }
+
+  function reactionPath(messageId, emoji) {
+    return '/api/v1/messages/' + encodeURIComponent(String(messageId)) + '/reactions/' + encodeURIComponent(emoji);
+  }
+
+  // Re-reads exactly one message (the SSE "reaction" event names it but carries no list).
+  function reactionProbeQuery(messageId) { return 'after=' + (Number(messageId) - 1) + '&limit=1'; }
+
   // --- Senate servers ----------------------------------------------------------
 
   function serverHay(n) {
@@ -841,6 +1021,22 @@
     searchPath: searchPath,
     highlightParts: highlightParts,
     tabAction: tabAction,
+    QUICK_EMOJI: QUICK_EMOJI,
+    reactionPills: reactionPills,
+    hasReacted: hasReacted,
+    toggledReactions: toggledReactions,
+    overlayReactions: overlayReactions,
+    rxWant: rxWant,
+    rxDone: rxDone,
+    staleRead: staleRead,
+    reconcileReactions: reconcileReactions,
+    pruneShown: pruneShown,
+    rowStep: rowStep,
+    controlStep: controlStep,
+    patchReactions: patchReactions,
+    canReact: canReact,
+    reactionPath: reactionPath,
+    reactionProbeQuery: reactionProbeQuery,
     TEAM_PAGE_SIZE: TEAM_PAGE_SIZE,
     GROUP_PAGE_SIZE: GROUP_PAGE_SIZE,
     SERVER_STATUSES: SERVER_STATUSES.slice(),

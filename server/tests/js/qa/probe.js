@@ -707,6 +707,235 @@
     });
   }
 
+  // ---------------------------------------------------------------------------
+  // Stage 5E: reaction pills, quick actions, the message menu, live and cached reactions
+  // ---------------------------------------------------------------------------
+  const UP = '👍', PARTY = '🎉';
+  const msgByText = (text) => plain().find((m) => q('.msg-body', m) && q('.msg-body', m).textContent.indexOf(text) !== -1);
+  const pillOf = (m, e) => m && q(`.rx-pill[data-emoji="${e}"]`, m);
+  const rxPath = (id, e) => `/api/v1/messages/${id}/reactions/${encodeURIComponent(e)}`;
+  const rxHook = (handle, id, e, remove) => hook(`react?handle=${handle}&message=${id}&emoji=${encodeURIComponent(e)}${remove ? '&remove=1' : ''}`);
+  const kimiConv = () => convId('Kimi');
+  async function serverReactions(id) {
+    const r = await api('GET', `/api/v1/conversations/${kimiConv()}/messages?after=${id - 1}&limit=1`);
+    const m = (r.data.messages || []).find((x) => x.id === id);
+    return m ? m.reactions : null;
+  }
+  const mineOn = (list, e) => (list || []).some((r) => r.emoji === e && r.by_name === 'Owner');
+  async function openKimiTail() {
+    q('[data-tab="chats"]').click();
+    if (q('.chats') && q('.chats').dataset.view === 'thread' && !mqWideNow()) q('.conv-back').click();
+    q('.conv-main', await until(() => convRow('Kimi'), 3000, 'Kimi')).click();
+    await until(() => msgByText('Cross-check: the CSP checklist') && msgByText('Run 17 reproduces'), 6000, 'Kimi tail');
+  }
+  const mqWideNow = () => matchMedia('(min-width: 1200px)').matches;
+
+  async function stage5eDesktop() {
+    await step('reactions: only existing pills render, the shared one pressed, names in the tooltip', async () => {
+      await openKimiTail();
+      const refs = msgByText('Run 17 reproduces');
+      const reply = msgByText('Re the sweep: use 3e-4');
+      const up = pillOf(refs, UP);
+      ok(up && up.getAttribute('aria-pressed') === 'true' && up.textContent === UP + '2', 'shared thumbs up: ' + (up && up.textContent));
+      ok(up.title === UP + ' You, Kimi', 'tooltip ' + up.title);
+      ok(up.getAttribute('aria-label').indexOf('Press to remove yours') !== -1, 'label says what a press does');
+      const party = pillOf(reply, PARTY);
+      ok(reply.classList.contains('mine') && party && party.getAttribute('aria-pressed') === 'false' && party.title === PARTY + ' Kimi',
+        'a reaction on an owner bubble');
+      const rr = q('.rx-row', reply).getBoundingClientRect(), pr = party.getBoundingClientRect();
+      ok(Math.abs(rr.right - pr.right) < 1 && pr.left > rr.left + 4, 'owner bubbles keep pills on their (right) side');
+      const rows = qa('#messages .rx-row');
+      ok(rows.length === 2, 'no empty reaction bars: ' + rows.length + ' rows');
+      ok(rows.every((r) => r.children.length > 0), 'rows always hold pills');
+      ok(!qa('#messages .msg:not(.live)').some((m) => !q('.rx-pill', m) && q('.rx-row', m)), 'no row without pills');
+      const a = getComputedStyle(up), b = getComputedStyle(party);
+      ok(a.borderTopColor !== b.borderTopColor && a.color !== b.color, 'pressed pill is visibly marked');
+      for (const pill of [up, party]) {
+        const r = pill.getBoundingClientRect(), bub = pill.closest('.bubble').getBoundingClientRect();
+        ok(r.height >= 24 && r.left >= bub.left && r.right <= bub.right + 0.5, 'pill fits its bubble');
+      }
+      await noCrossing('reaction pills');
+    });
+    await step('reactions: hover actions show on focus; quick thumbs up toggles at once and the server agrees', async () => {
+      const cross = msgByText('Cross-check: the CSP checklist');
+      const id = Number(cross.dataset.msgId);
+      const tools = q('.msg-tools', cross);
+      ok(tools && getComputedStyle(tools).pointerEvents === 'none', 'quiet until hover or focus');
+      ok(!q('.rx-row', cross), 'no reactions yet');
+      const quick = q('.rx-quick', tools);
+      quick.focus();
+      ok(getComputedStyle(tools).pointerEvents === 'auto', 'focus shows the actions');
+      ok(quick.getAttribute('aria-label') === 'React with ' + UP && quick.getAttribute('aria-pressed') === 'false', 'quick label');
+      await hook(`stall?path=${encodeURIComponent(rxPath(id, UP))}&ms=900&count=1`);
+      quick.click();
+      const pill = pillOf(cross, UP);           // optimistic: drawn before the PUT answers
+      ok(pill && pill.textContent === UP + '1' && pill.getAttribute('aria-pressed') === 'true', 'optimistic pill');
+      const q2 = q('.rx-quick', cross);
+      ok(q2.getAttribute('aria-pressed') === 'true' && q2.getAttribute('aria-label') === 'Remove your ' + UP, 'quick state follows');
+      ok(document.activeElement === q2, 'focus stays on the quick action');
+      ok(!mineOn(await serverReactions(id), UP), 'the PUT is still stalled');
+      await untilAsync(async () => mineOn(await serverReactions(id), UP), 4000, 'server has the reaction');
+      await until(() => !q('#msg-menu') || q('#msg-menu').hidden, 1000);
+      pillOf(cross, UP).click();
+      ok(!q('.rx-row', msgByText('Cross-check: the CSP checklist')), 'removing the last reaction removes the row at once');
+      await untilAsync(async () => { const l = await serverReactions(id); return l && !mineOn(l, UP); }, 4000, 'server removed it');
+      const puts = (await requests(rxPath(id, UP), 'PUT')).length, dels = (await requests(rxPath(id, UP), 'DELETE')).length;
+      ok(puts === 1 && dels === 1, `one PUT and one DELETE (${puts}, ${dels})`);
+    });
+    await step('reactions: a refused toggle reverts and says why', async () => {
+      const cross = msgByText('Cross-check: the CSP checklist');
+      const id = Number(cross.dataset.msgId);
+      await hook(`fail?path=${encodeURIComponent(rxPath(id, UP))}&status=503&count=1`);
+      q('.rx-quick', cross).click();
+      await until(() => toastSays('Reaction not saved', 'is-bad'), 4000, 'error toast');
+      ok(!q('.rx-row', msgByText('Cross-check: the CSP checklist')), 'reverted to the server list');
+      ok(q('.rx-quick', msgByText('Cross-check: the CSP checklist')).getAttribute('aria-pressed') === 'false', 'quick reverted');
+      qa('#toasts .toast').forEach((t) => t.remove());
+    });
+    await step('reactions: right-click and Shift+F10 open the message menu; Escape returns focus', async () => {
+      const cross = msgByText('Cross-check: the CSP checklist');
+      const bub = q('.bubble', cross).getBoundingClientRect();
+      const ctx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: bub.left + 30, clientY: bub.top + 30 });
+      q('.msg-body', cross).dispatchEvent(ctx);
+      ok(ctx.defaultPrevented && !q('#msg-menu').hidden, 'menu opened');
+      const items = qa('#msg-menu [role="menuitem"]');
+      ok(items.map((i) => i.dataset.act).join() === 'react,reply', 'items ' + items.map((i) => i.dataset.act).join());
+      ok(items[0].textContent.indexOf('React with ' + UP) !== -1 && document.activeElement === items[0], 'first item focused');
+      ok(q('.msg-more', cross).getAttribute('aria-expanded') === 'true', 'the actions button reports the open menu');
+      key(items[0], 'ArrowDown');
+      ok(document.activeElement === items[1], 'arrows move');
+      key(items[1], 'Escape');
+      ok(q('#msg-menu').hidden && document.activeElement === q('.msg-more', cross), 'Escape closes and focuses Message actions');
+      ok(q('.msg-more', cross).getAttribute('aria-expanded') === 'false', 'collapsed again');
+      key(q('.rx-quick', cross), 'F10', { shiftKey: true });
+      ok(!q('#msg-menu').hidden, 'Shift+F10 opens it from the keyboard');
+      q('#msg-menu [data-act="react"]').click();
+      ok(q('#msg-menu').hidden && pillOf(msgByText('Cross-check: the CSP checklist'), UP), 'menu item reacts');
+      const id = Number(cross.dataset.msgId);
+      await untilAsync(async () => mineOn(await serverReactions(id), UP), 4000, 'menu reaction saved');
+      q('.msg-more', msgByText('Cross-check: the CSP checklist')).click();
+      ok(q('#msg-menu [data-act="react"]').textContent.indexOf('Remove your ' + UP) !== -1, 'the menu offers removal now');
+      q('#msg-menu [data-act="react"]').click();
+      await untilAsync(async () => { const l = await serverReactions(id); return l && !mineOn(l, UP); }, 4000, 'menu removal saved');
+      // A selection (or a link) keeps the browser's own menu for copying.
+      const body = q('.msg-body', msgByText('Cross-check: the CSP checklist'));
+      getSelection().selectAllChildren(body);
+      const native = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: bub.left + 30, clientY: bub.top + 30 });
+      body.dispatchEvent(native);
+      ok(!native.defaultPrevented && q('#msg-menu').hidden, 'selected text keeps the native menu');
+      getSelection().removeAllRanges();
+    });
+    await step('reactions: an SSE reaction from Kimi updates the open chat through one single-message read', async () => {
+      const cross = msgByText('Cross-check: the CSP checklist');
+      const id = Number(cross.dataset.msgId);
+      const path = `/api/v1/conversations/${kimiConv()}/messages`;
+      await wait(400);                          // re-reads after our own toggles have landed
+      const before = (await requests(path)).length;
+      await rxHook('kimi', id, PARTY);
+      await until(() => pillOf(msgByText('Cross-check: the CSP checklist'), PARTY), 4000, 'live pill');
+      const pill = pillOf(msgByText('Cross-check: the CSP checklist'), PARTY);
+      ok(pill.getAttribute('aria-pressed') === 'false' && pill.title === PARTY + ' Kimi', 'live pill is Kimi\'s');
+      const reads = (await requests(path)).slice(before).map((e) => e.query);
+      const probe = `after=${id - 1}&limit=1`;
+      ok(reads.length >= 1 && reads.every((x) => x === probe), 'only single-message re-reads, no window reload: ' + reads.join(' | '));
+      await rxHook('kimi', id, PARTY, true);
+      const left = () => { const r = q('.rx-row', msgByText('Cross-check: the CSP checklist')); return r ? r.textContent : 'none'; };
+      try { await until(() => left() === 'none', 6000, 'live removal'); } catch (e) {
+        throw new Error(`live removal: pills left "${left()}", server ${JSON.stringify(await serverReactions(id))}`);
+      }
+    });
+    await step('reactions: a reaction made while the chat was away paints from the cache on return', async () => {
+      const id = Number(msgByText('Cross-check: the CSP checklist').dataset.msgId);
+      const path = `/api/v1/conversations/${kimiConv()}/messages`;
+      await openConvByTitle('Claude');
+      const before = (await requests(path)).length;
+      await rxHook('kimi', id, PARTY);
+      await untilAsync(async () => (await requests(path)).slice(before).some((e) => e.query === `after=${id - 1}&limit=1` && e.end),
+        4000, 'the cached entry was re-read');
+      await hook(`stall?path=${encodeURIComponent(path)}&ms=1500&count=1`);
+      const t0 = Date.now();
+      q('.conv-main', convRow('Kimi')).click();
+      const warm = await until(() => msgByText('Cross-check: the CSP checklist'), 1000, 'warm paint');
+      ok(Date.now() - t0 < 1400, 'painted from the cache while the read is stalled');
+      ok(pillOf(warm, PARTY) && pillOf(warm, PARTY).textContent === PARTY + '1', 'the warm paint already shows it');
+      ok(pillOf(msgByText('Run 17 reproduces'), UP).getAttribute('aria-pressed') === 'true', 'and keeps the shared pill');
+      await wait(1700);
+      ok(pillOf(msgByText('Cross-check: the CSP checklist'), PARTY), 'unchanged by the revalidation');
+      await rxHook('kimi', id, PARTY, true);
+      await until(() => !q('.rx-row', msgByText('Cross-check: the CSP checklist')), 4000, 'cleanup');
+    });
+    await step('reactions: a read-only agent DM shows pills without actions or a menu', async () => {
+      let row = null;
+      const t = q('.conv-group-toggle', group('team'));
+      if (t.getAttribute('aria-expanded') === 'false') { t.click(); await wait(50); }
+      for (let i = 0; i < 6; i++) {               // back to the first page: earlier steps may have paged on
+        const prev = qa('.pager-btn', group('team'))[0];
+        if (!prev || prev.disabled) break;
+        prev.click();
+        await wait(50);
+      }
+      row = await teamRow('Dario and Echo');
+      q('.conv-main', row).click();
+      const m = await until(() => plain().find((x) => q('.rx-pill', x)), 4000, 'pill in the agent DM');
+      const pill = q('.rx-pill', m);
+      ok(pill.getAttribute('aria-disabled') === 'true' && pill.title === UP + ' Dario', 'read-only pill ' + pill.title);
+      ok(!q('#messages .msg-tools'), 'no quick actions anywhere');
+      const ctx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 });
+      q('.bubble', m).dispatchEvent(ctx);
+      ok(!ctx.defaultPrevented && q('#msg-menu').hidden, 'no message menu');
+      pill.click();
+      await wait(300);
+      ok(!(await requests(rxPath(Number(m.dataset.msgId), UP))).length, 'a click sends nothing');
+      await openConvByTitle('Dario');
+    });
+  }
+
+  async function stage5eMobile() {
+    await step('mobile: reaction pills and quick actions are 44 px; a tap on a bubble shows them', async () => {
+      await openKimiTail();
+      await until(() => q('.chats').dataset.view === 'thread', 3000, 'thread view');
+      const up = pillOf(msgByText('Run 17 reproduces'), UP);
+      const ur = up.getBoundingClientRect(), cx = ur.left + ur.width / 2;
+      ok(ur.height >= 30 && ur.height < 40, 'a calm 32 px pill: ' + ur.height);
+      // ...with a 44 px hit area: 6 px above and below the pill still land on it.
+      const hit = (y) => { const e = document.elementFromPoint(cx, y); return e && e.closest('.rx-pill') === up; };
+      const at = (y) => { const e = document.elementFromPoint(cx, y); return e ? (e.className || e.tagName) : 'none'; };
+      ok(hit(ur.top - 5.5) && hit(ur.bottom + 5.5) && hit(ur.top + ur.height / 2),
+        `pill hit area is 44 px tall (above: ${at(ur.top - 5.5)}, below: ${at(ur.bottom + 5.5)})`);
+      const cross = msgByText('Cross-check: the CSP checklist');
+      const tools = q('.msg-tools', cross);
+      const shown = (t) => getComputedStyle(t).display !== 'none' && getComputedStyle(t).pointerEvents !== 'none';
+      const h0 = q('.bubble', cross).getBoundingClientRect().height;
+      ok(!shown(tools), 'hidden (and taking no room) before the tap');
+      q('.msg-body', cross).click();
+      ok(cross.classList.contains('is-tools') && shown(tools), 'a tap shows the actions');
+      ok(getComputedStyle(tools).position === 'static', 'as a row in the bubble, not over its text');
+      const body = q('.msg-body', cross).getBoundingClientRect();
+      ok(tools.getBoundingClientRect().top >= body.bottom, 'below the text');
+      ok(q('.bubble', cross).getBoundingClientRect().height > h0, 'the bubble makes room for them');
+      await hook('say?handle=kimi&text=' + encodeURIComponent('Reaction QA: a new message re-renders the thread.'));
+      await until(() => msgByText('Reaction QA: a new message'), 4000, 'new message');
+      const again = msgByText('Cross-check: the CSP checklist');
+      ok(again !== cross, 'the thread was rebuilt');
+      ok(again.classList.contains('is-tools') && shown(q('.msg-tools', again)), 'a thread re-render keeps the tapped actions open');
+      const tools2 = q('.msg-tools', again);
+      ok(qa('.msg-tool', tools2).every(tall), 'quick actions are 44 px');
+      const tr = tools2.getBoundingClientRect(), br = q('.bubble', again).getBoundingClientRect();
+      ok(tr.right <= br.right + 0.5 && tr.left >= br.left - 0.5 && tr.right <= innerWidth, 'actions stay inside the bubble');
+      q('.rx-quick', msgByText('Cross-check: the CSP checklist')).click();
+      const id = Number(cross.dataset.msgId);
+      ok(pillOf(msgByText('Cross-check: the CSP checklist'), UP), 'tap reacts');
+      await untilAsync(async () => mineOn(await serverReactions(id), UP), 4000, 'saved');
+      pillOf(msgByText('Cross-check: the CSP checklist'), UP).click();
+      await untilAsync(async () => { const l = await serverReactions(id); return l && !mineOn(l, UP); }, 4000, 'removed');
+      q('.msg-body', msgByText('Run 17 reproduces')).click();
+      ok(!msgByText('Cross-check: the CSP checklist').classList.contains('is-tools'), 'a tap elsewhere hides them');
+      ok(!shown(q('.msg-tools', msgByText('Cross-check: the CSP checklist'))), 'hidden again');
+      q('.msg-body', msgByText('Run 17 reproduces')).click();
+      await noCrossing('mobile reactions');
+    });
+  }
+
   async function stage4fDesktop() {
     let cid = null; let firstId = null;
     await step('history: a long thread opens on the newest 25 with a calm Load earlier on top', async () => {
@@ -1639,7 +1868,11 @@
       const kinds = qa('.msg.mine .receipt', box).map((r) => r.dataset.kind);
       ok(kinds.includes('replied') && kinds.includes('read'), 'receipts ' + kinds);
       ok(q('.msg.mine .receipt .rc-label', box).textContent === 'Agent read', 'double-check label');
-      ok(box.textContent.indexOf('👍') === -1 && !q('.reaction', box), 'reaction UI removed');
+      // Spec 4.6 still holds (Stage 5E): no always-on emoji bar, only pills where someone reacted, and
+      // the quick actions stay out of sight until hover, focus or a tap.
+      ok(!q('.reaction', box) && !q('.rx-row', box), 'no reaction bar where nobody reacted');
+      ok(qa('.msg-tools', box).every((t) => getComputedStyle(t).opacity === '0' || t.closest('.msg:hover, .msg:focus-within')),
+        'quick reactions stay hidden until hover or focus');
     });
     await step('details: lifecycle modal with milestones and stage latency', async () => {
       qa('#messages .msg.mine .rc-btn').find((b) => b.textContent === 'Details').click();
@@ -2013,6 +2246,7 @@
     await stage4fDesktop();
     await stage5aDesktop();
     await stage5cDesktop();
+    await stage5eDesktop();
     await stage5dDesktop();
     await step('reconnect banner appears on SSE loss and clears on reconnect', async () => {
       await until(() => q('#live').classList.contains('on'), 4000, 'live');
@@ -2230,7 +2464,7 @@
     R.viewport = [window.innerWidth, window.innerHeight];
     R.theme = document.getElementById('themeToggle').getAttribute('aria-checked') === 'true' ? 'dark' : 'light';
     try { localStorage.clear(); } catch (_e) { /* ignore */ }
-    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); await stage5dMobile(); } else await desktop();
+    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); await stage5eMobile(); await stage5dMobile(); } else await desktop();
     const out = document.createElement('pre');
     out.id = 'lyra-qa';
     out.textContent = JSON.stringify(R);

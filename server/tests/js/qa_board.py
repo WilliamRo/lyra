@@ -6,7 +6,10 @@
 #                  with per-recipient deliveries, question cards and server nodes
 #                  (fictional names, RFC 5737 TEST-NET addresses only);
 #                  Stage 4F adds a 40-message research thread with Kimi (lazy
-#                  history, search, #id references and a reply quote)
+#                  history, search, #id references and a reply quote);
+#                  Stage 5E seeds reactions there (one the owner shares, one on
+#                  an owner bubble, one in older history) and one in a read-only
+#                  agent-to-agent DM
 #   QAProxy      - a test-only reverse proxy in front of it that signs the
 #                  browser in (cookie + Origin), injects /__qa/probe.js into "/"
 #                  when ?qa=probe, logs request timing, and offers hooks:
@@ -19,6 +22,7 @@
 #                    /__qa/expect?path         mark a deliberate error response as expected
 #                    /__qa/say?handle&text     a seeded agent posts a message to the owner
 #                    /__qa/group-say?handle&conv&text  a seeded agent posts into a project or task chat
+#                    /__qa/react?handle&message&emoji&remove=1  a seeded agent (or owner) adds or removes a reaction
 #                    /__qa/log                 the request log as JSON
 # Nothing here ships: it lives under server/tests and the server is unchanged.
 # =============================================================================
@@ -37,7 +41,7 @@ import time
 import urllib.error
 import urllib.request
 import zlib
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 HERE = Path(__file__).resolve().parent
 SERVER = HERE.parents[1]
@@ -48,6 +52,8 @@ from lyra_server.core import Lyra  # noqa: E402
 from lyra_server.web import LyraHTTPServer  # noqa: E402
 
 PASSWORD = 'correct horse battery'
+THUMBS = '\U0001F44D'
+PARTY = '\U0001F389'
 NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -334,8 +340,17 @@ class SeededBoard:
                              ('echo', 'dario', 'Echo test ping between agents.'),
                              ('echo', 'gem', 'Echo test ping, second pair.'),
                              ('codex', 'gem', 'Release branch is ready for review.')]:
-      self.agents[sender].call('POST', '/api/v1/messages', {'to': to, 'body': text})
+      sent = self.agents[sender].call('POST', '/api/v1/messages', {'to': to, 'body': text})['message']
+      if sender == 'echo' and to == 'dario':
+        # Stage 5E: a reaction the owner can read but not change (agent-to-agent threads are read-only).
+        self.react('dario', sent['id'], THUMBS)
+        self.team_reaction = {'conv': sent['conversation_id'], 'message': sent['id']}
     return self
+
+  def react(self, who, message_id, emoji, remove=False):
+    """who is an agent handle or 'owner'."""
+    client = self.owner if who == 'owner' else self.agents[who]
+    return client.call('DELETE' if remove else 'PUT', f'/api/v1/messages/{int(message_id)}/reactions/{quote(emoji, safe="")}')
 
   HISTORY_TOPICS = [
     'removed the reranker; recall@10 drops to 0.571.',
@@ -382,6 +397,11 @@ class SeededBoard:
     self.deliver('kimi')
     refs = me(f"Run 17 reproduces the baseline from #{first['id']} within 0.002; the full table is in #{table['id']}.")
     cross = me(f'Cross-check: the CSP checklist from #{dario_ask_id} applies to the eval server too.')
+    # Stage 5E: reactions in the open tail (a pill the owner shares, one on an owner bubble) and in older history.
+    self.react('owner', refs['id'], THUMBS)
+    self.react('kimi', refs['id'], THUMBS)
+    self.react('kimi', reply['id'], PARTY)
+    self.react('owner', table['id'], THUMBS)
     o.call('POST', f"/api/v1/conversations/{first['conversation_id']}/read", {'last_read_message_id': cross['id']})
     self.history = {'conv': first['conversation_id'], 'first': first['id'], 'sweep': sweep['id'], 'table': table['id'],
                     'reply': reply['id'], 'refs': refs['id'], 'cross': cross['id'], 'dario_ask': dario_ask_id}
@@ -563,6 +583,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
       self.board.agents[one('handle')].call('POST', f"/api/v1/conversations/{int(one('conv'))}/messages",
                                             {'body': one('text', 'hello')})
       return self._json(200, {'said': True})
+    if name == 'react':                        # Stage 5E: a seeded agent adds or removes a reaction
+      got = self.board.react(one('handle'), int(one('message')), one('emoji', THUMBS), remove=one('remove') == '1')
+      return self._json(200, {'reactions': got.get('reactions')})
     # Stage 5D: the seeded agent itself reports its catalog and acknowledges requests through the real
     # agent routes (PUT /me/model-catalog, POST /me/model-config/ack); the server emits the events.
     if name == 'model':                    # /__qa/model?handle=h&catalog=<json|none>
