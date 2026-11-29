@@ -939,8 +939,11 @@
     assert.eq(A.imagePath('/api/v1/avatars/3f9a0c1d.jpeg'), '/api/v1/avatars/3f9a0c1d.jpeg');
     assert.eq(A.imagePath('/api/v1/avatars/3f9a0c1d.webp'), '/api/v1/avatars/3f9a0c1d.webp');
     assert.eq(A.imagePath('/static/avatars/gem.png'), '/static/avatars/gem.png', 'shipped pictures still work');
-    assert.eq(A.imagePath('/api/v1/avatars/x.svg'), null, 'no SVG');
+    assert.eq(A.imagePath('/api/v1/avatars/0123456789abcdef.jpg'), '/api/v1/avatars/0123456789abcdef.jpg', 'the server names: sha256[:16].ext');
     assert.eq(A.imagePath('/api/v1/avatars/../secret.png'), null);
+    assert.eq(A.imagePath('/api/v1/avatars/.hidden'), null, 'no leading dot');
+    assert.eq(A.imagePath('/api/v1/avatars/' + new Array(70).join('a') + '.png'), null, '64 characters at most');
+    assert.eq(A.imagePath('/api/v2/avatars/a.png'), null, 'only the two places');
     assert.eq(A.imagePath('https://example.com/a.png'), null, 'never off-site');
     assert.eq(A.imagePath('data:image/png;base64,AAAA'), null, 'never data: URLs');
     assert.eq(A.spec({ handle: 'kimi', avatar: { image: '/api/v1/avatars/ab12.webp', icon: 'star' } }).image, '/api/v1/avatars/ab12.webp');

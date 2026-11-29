@@ -29,13 +29,13 @@
                 gem: '◆', orbit: '◎', leaf: '❦', wave: '∿', key: '⚷' };
   var SIZES = { xs: 'avatar-xs', sm: 'avatar-sm', md: 'avatar-md', lg: 'avatar-lg' };
   var HEX_RE = /^#[0-9a-fA-F]{6}$/;
-  var IMAGE_RE = /^\/static\/avatars\/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$/;   // same rule as the server
-  // Stage 5C: uploaded pictures live at /api/v1/avatars/<content hash>.<ext>; the name changes with the
-  // picture, so a new upload is a new URL and never a stale cached image.
-  var UPLOAD_RE = /^\/api\/v1\/avatars\/[A-Za-z0-9_-]{1,96}\.(?:png|jpe?g|webp)$/;
+  // The same rule as the server (registry.AVATAR_IMAGE_RE): shipped pictures under /static/avatars/ and
+  // Stage 5C uploads under /api/v1/avatars/<content hash>.<ext>, whose name changes with the picture,
+  // so a new upload is a new URL and never a stale cached image.
+  var IMAGE_RE = /^\/(?:static|api\/v1)\/avatars\/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$/;
 
   function imagePath(v) {
-    return typeof v === 'string' && (IMAGE_RE.test(v) || UPLOAD_RE.test(v)) && v.indexOf('..') === -1 ? v : null;
+    return typeof v === 'string' && IMAGE_RE.test(v) && v.indexOf('..') === -1 ? v : null;
   }
   var NAMED = { red: '#b4233c', orange: '#a23d05', amber: '#8a4b08', yellow: '#ffd60a', gold: '#c98a12',
                 green: '#08704f', blue: '#1d4fd8', navy: '#1e2f6b', purple: '#7b2cbf', pink: '#be185d',

@@ -196,7 +196,7 @@ class SeededBoard:
     pk = o.call('POST', '/api/v1/admin/pools', {'provider': 'moonshot', 'label': 'Kimi Coding', 'account_label': 'Moonshot console',
                                                'subscription': 'Allegretto'})['id']
     t0 = time.time()
-    mac = {'os': 'macOS 26.2', 'arch': 'arm64', 'ip': '192.168.0.108', 'cpu_count': 10, 'mem_total_gb': 32,
+    mac = {'os': 'macOS 26.2', 'arch': 'arm64', 'ip': '192.0.2.108', 'cpu_count': 10, 'mem_total_gb': 32,
            'mem_used_gb': 18.4, 'mem_used_pct': 57.5, 'disk_total_gb': 1800, 'disk_free_gb': 412, 'disk_used_pct': 77.1,
            'uptime_sec': 432100}
     lin = {'os': 'Ubuntu 24.04', 'arch': 'x86_64', 'ip': '10.0.0.21', 'cpu_count': 32, 'mem_total_gb': 128,

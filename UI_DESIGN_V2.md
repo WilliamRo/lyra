@@ -195,7 +195,7 @@ Survey input: Vibe Kanban and Codex group work by attention. Within each host or
 +----------+-------------------------------------+
 | RAM 18.4 / 32 GB  [==========-----]  58%       |  expanded drawer, full width
 | Disk 412 GB free of 1.8 TB [===----]  77% used |
-| macOS 26.4 arm64, 10-core, 192.168.0.108, up 5 d, reported 12 s ago |
+| macOS 26.4 arm64, 10-core, 192.0.2.108, up 5 d, reported 12 s ago |
 +------------------------------------------------+
 ```
 
@@ -661,7 +661,7 @@ A `principal` event refreshes the board and the conversation list. `applyPrincip
 
 ### 16.4 Verification
 
-- **Engine (2 new, 56 cases):** the upload guard (types, empty, the 512 KB edge, no SVG) and `refreshPeople` on messages and member lists; `LyraAvatar.imagePath` accepts `/api/v1/avatars/<hash>.png|jpg|jpeg|webp` and shipped `/static/avatars/` pictures, never other hosts, `..` or `data:`.
+- **Engine (2 new, 56 cases):** the upload guard (types, empty, the 512 KB edge, no SVG) and `refreshPeople` on messages and member lists; `LyraAvatar.imagePath` follows the server rule exactly (`^/(?:static|api/v1)/avatars/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$`, no `..`): shipped pictures and uploads such as `/api/v1/avatars/<sha256[:16]>.png`, never other hosts, other paths or `data:`.
 - **QA proxy:** until the backend route is on this branch, the test proxy answers the upload with the same contract (type and size checks, then a real `PATCH` with a shipped picture), so the real server emits the real `principal` event and every live path runs end to end.
 - **Probe (2 desktop and 1 phone checks, both themes):** right-click menu and focus, the dialog with live preview and arrow-key swatches, a save that renames the agent in the sidebar, the list, the header and every message on screen; the keyboard menu, the size and type guards sending nothing, one upload that shows on the card, the preview and messages with a server URL, and a full reset; on the phone, the drawer button and 44 px swatches in a dialog that fits.
 - **CDP:** `test_right_click_edit_avatar_uploads_a_real_file_and_updates_open_views_without_reload` uses a real right-click and real files through `DOM.setFileInputFiles`: a 600 KB file is refused without a request, a PNG uploads once with its type and size, the card and open messages show the picture without a reload, and the next board read agrees.
