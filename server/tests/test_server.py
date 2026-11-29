@@ -2832,5 +2832,30 @@ class StageFiveFTaskHistoryTests(ServerCase):
                      '\U0001F680' * 240)
 
 
+  def test_review_round_2_roster_changes_bump_versions_and_emit_task_events(self):
+    o, pm, dev, qa, _out, proj = self.setup_project('qa2')
+    pid = proj['id']
+    moved = self.api(o, 'POST', f'projects/{pid}/tasks', {'title': 'Lead moves', 'assignee_ids': [dev.pid, qa.pid],
+                                                         'leader_principal_id': qa.pid})['task']
+    still = self.api(o, 'POST', f'projects/{pid}/tasks', {'title': 'Untouched', 'assignee_ids': [dev.pid]})['task']
+    last_event = self.app.db.one('SELECT MAX(id) FROM events')[0]
+    self.clock.advance(7)
+    self.api(o, 'PATCH', f'projects/{pid}', {'member_ids': [pm.pid, dev.pid]})
+    p2 = next(x for x in self.api(o, 'GET', 'projects')['projects'] if x['id'] == pid)
+    m2 = next(t for t in p2['tasks'] if t['id'] == moved['id'])
+    s2 = next(t for t in p2['tasks'] if t['id'] == still['id'])
+    self.assertEqual((m2['version'], m2['leader']['id']), (moved['version'] + 1, dev.pid), 'a new version for the new lead')
+    self.assertEqual(m2['updated_at'], moved['updated_at'] + 7)
+    self.assertEqual((s2['version'], s2['updated_at'], s2['history_count']), (still['version'], still['updated_at'], 1))
+    events = [json.loads(r['payload']) for r in self.app.db.all(
+      "SELECT payload FROM events WHERE type='project' AND id>?", (last_event,))]
+    per_task = [e for e in events if e.get('task_id') == moved['id']]
+    self.assertEqual([(e['action'], e['project_id']) for e in per_task], [('task_history', pid)])
+    self.assertFalse([e for e in events if e.get('task_id') == still['id']], 'no event for a task the change left alone')
+    # A late answer for an older view can no longer tie: the PATCH for the old version is refused.
+    st, r = o.call('PATCH', f"/api/v1/tasks/{moved['id']}", {'title': 'x', 'expected_version': moved['version']})
+    self.assertEqual((st, r['error']), (409, 'version_conflict'))
+
+
 if __name__ == '__main__':
   unittest.main()

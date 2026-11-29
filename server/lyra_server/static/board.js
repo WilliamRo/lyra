@@ -56,8 +56,9 @@
 //   LyraBoard.milestoneProblem(summary, detail) -> '' or why the Add form cannot send
 //   LyraBoard.historyButton(count, title) -> { count, label } for a task card's History button
 //   LyraBoard.currentWork(task)          -> { summary, at, kind } from task.current_work, or null
-//   LyraBoard.reconcileTask(old, incoming) -> never rolls a task back: fields follow the higher version,
-//     current_work the higher row id and history_count the larger count (rows are never deleted)
+//   LyraBoard.reconcileTask(old, incoming, opts) -> never rolls a task back: fields follow the higher version,
+//     current_work the higher row id and history_count the larger count (rows are never deleted); with
+//     opts.timeline (a timeline line's answer) only those two and updated_at are taken
 //   LyraBoard.textLength(s)              -> length in code points, as the server counts it
 //   LyraBoard.patchReactions(msgs, messageId, reactions) -> a new list with that message's reactions replaced
 //   LyraBoard.canReact(conv, msg)        -> the viewer may add or remove reactions on this message
@@ -811,11 +812,12 @@
     return '';
   }
 
-  function reconcileTask(old, incoming) {
+  function reconcileTask(old, incoming, opts) {
     if (!old) return incoming || null;
     if (!incoming) return old;
     var out = {};
-    var newer = (Number(incoming.version) || 0) >= (Number(old.version) || 0);
+    var timelineOnly = !!(opts && opts.timeline);
+    var newer = !timelineOnly && (Number(incoming.version) || 0) >= (Number(old.version) || 0);
     [old, newer ? incoming : null].forEach(function (src) {
       if (src) Object.keys(src).forEach(function (k) { out[k] = src[k]; });
     });
@@ -823,6 +825,7 @@
     var ic = incoming.current_work;
     out.current_work = !oc ? (ic || null) : !ic ? oc : ((Number(ic.id) || 0) >= (Number(oc.id) || 0) ? ic : oc);
     out.history_count = Math.max(Number(old.history_count) || 0, Number(incoming.history_count) || 0);
+    if (timelineOnly && (Number(incoming.updated_at) || 0) > (Number(old.updated_at) || 0)) out.updated_at = incoming.updated_at;
     return out;
   }
 

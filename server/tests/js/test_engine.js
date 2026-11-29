@@ -1182,4 +1182,20 @@
     assert.eq(LB.milestoneProblem('ok', new Array(2001).join(rocket)), '', '2000 emoji of detail is fine');
     assert.eq(LB.milestoneProblem('ok', new Array(2002).join(rocket)), 'The detail is 2001 characters; 2000 at most.');
   });
+
+  test('board: a timeline answer merges only the timeline fields, even on a version tie', function () {
+    var card = { id: 3, version: 1, updated_at: 50, leader: { id: 2, display_name: 'Claude' }, assignees: [{ id: 2 }],
+      current_work: { id: 20, summary: 'Assignees: Claude (lead)' }, history_count: 3 };
+    var lateMilestone = { id: 3, version: 1, updated_at: 40, leader: { id: 9, display_name: 'Kimi' }, assignees: [{ id: 2 }, { id: 9 }],
+      current_work: { id: 19, summary: 'Hold me' }, history_count: 2 };
+    var got = LB.reconcileTask(card, lateMilestone, { timeline: true });
+    assert.deep([got.leader.display_name, got.assignees.length, got.current_work.summary, got.history_count, got.updated_at],
+      ['Claude', 1, 'Assignees: Claude (lead)', 3, 50], 'structure never comes from a timeline answer');
+    var fresh = Object.assign({}, card, { current_work: { id: 21, summary: 'QA sign-off' }, history_count: 4, updated_at: 60,
+      leader: { id: 9, display_name: 'Kimi' } });
+    got = LB.reconcileTask(card, fresh, { timeline: true });
+    assert.deep([got.current_work.summary, got.history_count, got.updated_at, got.leader.display_name], ['QA sign-off', 4, 60, 'Claude']);
+    got = LB.reconcileTask(card, lateMilestone);
+    assert.eq(got.leader.display_name, 'Kimi', 'without the option a version tie still takes fields (the server now bumps versions)');
+  });
 })(typeof window !== 'undefined' ? window : globalThis);

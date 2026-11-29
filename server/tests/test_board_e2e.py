@@ -904,7 +904,7 @@ class WiredBoardTests(unittest.TestCase):
       path = f'/api/v1/conversations/{cid}/messages'
       probe = f'after={cross - 1}&limit=1'
       # i. Kimi reacts: the SSE re-read of that message reads 1 reaction, and its answer is held.
-      release = self.proxy.qa.hold_next(path)
+      release = self.proxy.qa.hold_next(path, query_re=re.escape(probe))
       self.board.react('kimi', cross, self.THUMBS)
       deadline = time.time() + 5
       while not any(e['path'] == path and e['query'] == probe for e in self.proxy.qa.log) and time.time() < deadline:
@@ -1010,7 +1010,7 @@ class WiredBoardTests(unittest.TestCase):
       cid = self.board.history['conv']
       path = f'/api/v1/conversations/{cid}/messages'
       # i. "Load earlier" goes out first and its answer is held.
-      release = self.proxy.qa.hold_next(path)
+      release = self.proxy.qa.hold_next(path, query_re=r'before=\d+&limit=30')   # that page, not a background refresh
       chrome.eval("document.querySelector('#messages .load-earlier').click(), true")
       self.wait_log(path, lambda q: q.startswith('before='))
       # ii. Kimi reacts: the single-message re-read (newer than the page) shows 1.
@@ -1042,7 +1042,7 @@ class WiredBoardTests(unittest.TestCase):
       chrome.eval(f"jumpToMessage({sweep}), true")
       chrome.wait_for(f"!!{row} && !document.getElementById('latest-pill').hidden", timeout=6)
       time.sleep(0.4)
-      release = self.proxy.qa.hold_next(path)
+      release = self.proxy.qa.hold_next(path, query_re=r'after=\d+&limit=30')    # that page, not a background refresh
       chrome.eval("loadLater(), true")
       self.wait_log(path, lambda q: q.startswith('after=') and q.endswith('&limit=30'))
       self.board.react('kimi', sweep, self.THUMBS)
@@ -1065,7 +1065,7 @@ class WiredBoardTests(unittest.TestCase):
       path = f'/api/v1/conversations/{cid}/messages'
       probe = f'after={cross - 1}&limit=1'
       # i. Kimi's single-message re-read (1 reaction) is held.
-      release = self.proxy.qa.hold_next(path)
+      release = self.proxy.qa.hold_next(path, query_re=re.escape(probe))
       self.board.react('kimi', cross, self.THUMBS)
       self.wait_log(path, lambda q: q == probe)
       # ii. Reconnect after the owner reacted elsewhere: 2. Then leave for Claude's chat.
@@ -1276,7 +1276,7 @@ class WiredBoardTests(unittest.TestCase):
     chrome = Chrome().open_page(1440, 900)
     try:
       story, card = self.open_story_history(chrome)
-      release = self.proxy.qa.hold_next(f'/api/v1/tasks/{story}/history')   # the owner's POST: applied, answer held
+      release = self.proxy.qa.hold_next(f'/api/v1/tasks/{story}/history', method='POST')   # the owner's POST: applied, answer held
       self.type_text(chrome, 'Line A')
       self.press(chrome, 'Enter', 'Enter', 13, '\r')
       deadline = time.time() + 5
@@ -1332,7 +1332,7 @@ class WiredBoardTests(unittest.TestCase):
     try:
       story, card = self.open_story_history(chrome)
       path = f'/api/v1/tasks/{story}/history'
-      release = self.proxy.qa.hold_next(path)
+      release = self.proxy.qa.hold_next(path, method='POST')
       self.type_text(chrome, 'Same text')
       self.press(chrome, 'Enter', 'Enter', 13, '\r')
       self.assertTrue(chrome.eval("document.getElementById('th-add').disabled"), 'posting')
@@ -1374,6 +1374,81 @@ class WiredBoardTests(unittest.TestCase):
       self.press(chrome, 'Enter', 'Enter', 13, '\r')
       self.assertEqual(chrome.eval("document.getElementById('th-error').textContent"), 'The summary is 241 characters; 240 at most.')
       self.assertEqual(len([e for e in self.proxy.qa.log if e['method'] == 'POST']), sent)
+    finally:
+      chrome.close()
+
+  # --- Stage 5F review round 2: roster changes while the History dialog is open ----------------------
+
+  def roster_setup(self, chrome):
+    """A fresh project (Dario PM; Claude and Kimi on one task, Kimi leading), open in the board, with that
+    task's History dialog open."""
+    o, ids = self.board.owner, self.board.ids
+    proj = o.call('POST', '/api/v1/projects', {'name': 'Roster QA', 'pm_principal_id': ids['dario'],
+                                               'member_ids': [ids['dario'], ids['claude'], ids['kimi']]})['project']
+    task = o.call('POST', f"/api/v1/projects/{proj['id']}/tasks", {'title': 'Roster task', 'leader_principal_id': ids['kimi'],
+                                                                  'assignee_ids': [ids['claude'], ids['kimi']]})['task']
+    chrome.navigate(self.proxy.base + '/')
+    chrome.wait_for("!document.getElementById('main').hidden && document.getElementById('live').classList.contains('on')"
+                    " && document.querySelectorAll('.conv-row').length >= 5", timeout=20)
+    chrome.eval("document.querySelector('[data-tab=\"projects\"]').click(), true")
+    chrome.wait_for("[...document.querySelectorAll('.proj-card')].some((x) => x.textContent.includes('Roster QA'))", timeout=5)
+    chrome.eval("[...document.querySelectorAll('.proj-card')].find((x) => x.textContent.includes('Roster QA')).click(), true")
+    tid = task['id']
+    row = f"document.querySelector('.task[data-task-id=\"{tid}\"]')"
+    chrome.wait_for(f"!!{row}", timeout=5)
+    chrome.eval(f"{row}.querySelector('[data-act=\"history\"]').click(), true")
+    chrome.wait_for("document.querySelectorAll('#th-list .th-item').length === 1", timeout=5)
+    lead = f"(() => {{ const b = {row} && {row}.querySelector('.task-person.is-lead button'); return b ? b.getAttribute('aria-label') : null; }})()"
+    remove_kimi = lambda: o.call('PATCH', f"/api/v1/projects/{proj['id']}", {'member_ids': [ids['dario'], ids['claude']]})
+    return tid, row, lead, remove_kimi
+
+  def test_a_roster_change_refreshes_an_open_history_dialog(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      tid, _row, lead, remove_kimi = self.roster_setup(chrome)
+      self.assertTrue(chrome.eval(lead).startswith('Kimi leads'))
+      self.type_text(chrome, 'Draft stays')
+      remove_kimi()                                        # another client edits the project roster
+      chrome.wait_for("document.querySelector('#th-list .is-current .th-summary').textContent === 'Assignees: Claude (lead)'",
+                      timeout=6)
+      self.assertEqual(chrome.eval("document.querySelectorAll('#th-list .th-item').length"), 2)
+      self.assertEqual(chrome.eval("document.querySelector('#th-list .is-current .th-detail').textContent"),
+                       'After a project membership change.')
+      self.assertEqual(chrome.eval("(() => { const s = document.getElementById('th-summary');"
+                                   " return [s.value, document.activeElement === s, s.selectionStart]; })()"),
+                       ['Draft stays', True, len('Draft stays')])
+      chrome.wait_for(f"({lead} || '').startsWith('Claude leads')", timeout=6)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_a_late_milestone_answer_never_restores_a_removed_lead(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      tid, _row, lead, remove_kimi = self.roster_setup(chrome)
+      path = f'/api/v1/tasks/{tid}/history'
+      release = self.proxy.qa.hold_next(path, method='POST')   # the milestone is applied; its answer (Kimi leading) waits
+      self.type_text(chrome, 'Hold me')
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      deadline = time.time() + 5
+      while not any(r['summary'] == 'Hold me' for r in self.board.owner.call('GET', path)['history']):
+        self.assertLess(time.time(), deadline)
+        time.sleep(0.05)
+      remove_kimi()
+      chrome.wait_for(f"({lead} || '').startsWith('Claude leads')", timeout=6)
+      chrome.eval(f"(() => {{ window.__leads = []; window.__lobs = new MutationObserver(() => __leads.push({lead}));"
+                  " __lobs.observe(document.getElementById('projects'), { childList: true, subtree: true, attributes: true });"
+                  " return true; })()")
+      release.set()
+      deadline = time.time() + 5
+      while not all(e['end'] for e in self.proxy.qa.log if e['method'] == 'POST' and e['path'] == path):
+        self.assertLess(time.time(), deadline)
+        time.sleep(0.05)
+      time.sleep(0.8)
+      self.assertTrue(chrome.eval(lead).startswith('Claude leads'), chrome.eval(lead))
+      self.assertFalse([x for x in chrome.eval('window.__leads') if x and x.startswith('Kimi')], 'the removed lead never came back')
+      self.assertEqual(chrome.eval(f"document.querySelectorAll('.task[data-task-id=\"{tid}\"] .task-person').length"), 1)
+      self.assertEqual(chrome.eval("document.querySelector('#th-list .is-current .th-summary').textContent"), 'Assignees: Claude (lead)')
     finally:
       chrome.close()
 

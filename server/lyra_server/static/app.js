@@ -4342,6 +4342,7 @@ function renderProjects() {
   root.append(list, detail);
   root.dataset.view = S.view.projectView === 'detail' && p ? 'detail' : 'list';
   projectsFocusRestore(root, mark);
+  syncOpenHistory();
 }
 
 function projectDetail(p) {
@@ -4661,6 +4662,7 @@ async function loadTaskHistory() {
   TH.loading = false;
   TH.abort = null;
   renderTaskHistory();
+  if (!TH.error) syncOpenHistory();                     // the board moved on while this read was out
 }
 
 // Only the timeline list is redrawn; the Add form keeps its text, kind and focus.
@@ -4714,6 +4716,21 @@ $('th-kind').addEventListener('click', (ev) => {
   if (b) setHistoryKind(b.dataset.kind);
 });
 
+// The board shows a newer row (or more rows) for the open task than the dialog has, from any path (an
+// event without a task id, a resync, a POST answer): re-read the timeline. It converges: a read brings
+// the dialog level with the board, and a stale board never asks for one.
+function historyBehind() {
+  const t = historyTask();
+  if (!t) return false;
+  const top = TH.entries.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0);
+  return (!!t.current_work && (Number(t.current_work.id) || 0) > top) || (Number(t.history_count) || 0) > TH.entries.length;
+}
+
+function syncOpenHistory() {
+  if (TH.taskId == null || TH.loading || !$('task-history-dialog').open) return;
+  if (historyBehind()) loadTaskHistory();
+}
+
 // A task change for the open timeline (SSE "project" with its task_id): re-read it, a little later.
 function historyEvent(d) {
   if (TH.taskId == null || !$('task-history-dialog').open || d.task_id !== TH.taskId) return;
@@ -4738,7 +4755,7 @@ $('th-form').addEventListener('submit', async (ev) => {
   try {
     const r = await api('POST', `/api/v1/tasks/${tid}/history`,
       { summary: summary.trim(), detail: detail.trim() || null, kind: TH.kind });
-    applyTaskView(r.task);                               // the card, whatever the dialog does now
+    applyTaskView(r.task, { timeline: true });          // the card's timeline fields, whatever the dialog does now
     if (opening !== TH.opening) return;
     // Clear only what was sent: anything typed meanwhile stays.
     if ($('th-summary').value === summary) $('th-summary').value = '';
@@ -4755,13 +4772,13 @@ $('th-form').addEventListener('submit', async (ev) => {
 
 // The task from a POST answer goes straight into the board, so its card line updates at once (the
 // SSE refresh confirms it).
-function applyTaskView(task) {
+function applyTaskView(task, opts) {
   const p = task && ((S.board && S.board.projects) || []).find((x) => x.id === task.project_id);
   if (!p) return;
   const i = p.tasks.findIndex((t) => t.id === task.id);
   if (i === -1) return;
   // A late answer (another writer's line or edit already landed) never rolls the card back.
-  p.tasks[i] = B.reconcileTask(p.tasks[i], task);
+  p.tasks[i] = B.reconcileTask(p.tasks[i], task, opts);
   renderProjects();
 }
 

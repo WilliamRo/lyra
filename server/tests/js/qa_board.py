@@ -34,6 +34,7 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -521,19 +522,29 @@ class QAState:
     self.log = []           # [{'method', 'path', 'start', 'end', 'status'}]
     self.expected = set()   # paths with injected failures or stalls (their console noise is expected)
 
-  def hold_next(self, path, timeout=30):
-    """Hold the next response body for `path` after the server produced it; set the event to release."""
+  def hold_next(self, path, timeout=30, query_re=None, method=None):
+    """Hold the next response body for `path` after the server produced it; set the event to release.
+
+    query_re (a full-match regular expression for the query) and method narrow it to one request, so a
+    background refresh of the same path (a board-driven transcript reload, a dialog re-read) is not
+    the one held by accident."""
     ev = threading.Event()
     with self.lock:
-      self.hold.append({'path': path, 'count': 1, 'event': ev, 'timeout': timeout})
+      self.hold.append({'path': path, 'count': 1, 'event': ev, 'timeout': timeout,
+                        'query_re': re.compile(query_re) if query_re else None, 'method': method})
     return ev
 
-  def take(self, rules, path):
+  def take(self, rules, path, query='', method=''):
     with self.lock:
       for r in rules:
-        if r['path'] == path and r['count'] > 0:
-          r['count'] -= 1
-          return r
+        if r['path'] != path or r['count'] <= 0:
+          continue
+        if r.get('method') and r['method'] != method:
+          continue
+        if r.get('query_re') is not None and not r['query_re'].fullmatch(query or ''):
+          continue
+        r['count'] -= 1
+        return r
     return None
 
 
@@ -695,7 +706,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     entry['status'] = resp.status
     is_sse = (resp.getheader('Content-Type') or '').startswith('text/event-stream')
     payload = None if is_sse else resp.read()
-    holding = None if is_sse else self.qa.take(self.qa.hold, u.path)
+    holding = None if is_sse else self.qa.take(self.qa.hold, u.path, u.query or '', self.command)
     if u.path == '/' and 'qa=probe' in (u.query or '') and payload:
       payload = payload.replace(b'</head>', b'<script src="/__qa/probe.js" defer></script>\n</head>')
     self.send_response(resp.status)

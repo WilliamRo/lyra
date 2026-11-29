@@ -270,8 +270,12 @@ class ProjectsMixin:
           c.execute('UPDATE tasks SET leader_principal_id=? WHERE id=?', (leader, tid))
         was = before.get(tid)
         if was and assignees and (assignees != was[0] or leader != was[1]):
+          # A structural change like any edit: a new version (so an older task view never wins a tie), a
+          # timeline row, and a task-level event so an open History dialog for it refreshes.
+          c.execute('UPDATE tasks SET version=version+1, updated_at=? WHERE id=?', (now, tid))
           _record(c, tid, 'assignees', _assignee_summary(c, assignees, leader), 'After a project membership change.',
                   was[2], actor['id'], now)
+          self.events.append(c, 'project', id=pid, project_id=pid, task_id=tid, action='task_history')
         task_members = set(assignees) | ({pm} if pm is not None else set())
         t_cid = self._ensure_group_conversation(c, 'task', f'task:{tid}', pid, tid, task_members, now)
         self.events.append(c, 'conversation', id=t_cid, conversation_id=t_cid, project_id=pid, task_id=tid)
