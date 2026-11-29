@@ -898,6 +898,16 @@
     assert.eq(aged.note, 'Last update 5 min ago', 'the note follows the progress age, not the server flag');
     assert.eq(L.live(unflagged, { now: 1300, agentStatus: 'working', staleSec: 600 }).note, '', 'the server threshold applies');
     assert.eq(L.live(unflagged, { now: 1300, agentStatus: 'working', staleSec: 240 }).note, 'Last update 5 min ago');
+    // An agent that reports idle has stopped: leftover progress is not live work; a pending question stays.
+    assert.eq(L.live(base, { now: 1300, agentStatus: 'idle' }), null, 'idle: no Working bubble');
+    var asking = Object.assign({}, base, { progress: Object.assign({}, base.progress, { phase: 'input_required' }) });
+    assert.ok(L.live(asking, { now: 1300, agentStatus: 'idle' }), 'idle with a question: still shown');
+    assert.ok(L.live(base, { now: 1300 }), 'no presence: unchanged');
+    // The timer's note: empty until the progress record is older than staleSec, then counting minutes.
+    assert.eq(L.quietNote(1000, 1100, 120), '');
+    assert.eq(L.quietNote(1000, 1130, 120), 'Last update 2 min ago');
+    assert.eq(L.quietNote(1000, 1400), 'Last update 7 min ago', '120 s by default');
+    assert.eq(L.quietNote(null, 1400, 120), '');
   });
 
   test('board: message search paths, snippet marks and the Tab rule', function () {

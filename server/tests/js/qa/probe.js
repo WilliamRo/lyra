@@ -218,6 +218,23 @@
   // ---------------------------------------------------------------------------
   const composeChecked = () => { const b = q('#compose-mode [aria-checked="true"]'); return b ? b.dataset.mode : null; };
   async function stage5aDesktop() {
+    await step('live bubble: the one-second timer fills in "Last update N min ago" while the chat stays open', async () => {
+      q('[data-tab="chats"]').click();
+      await openConvByTitle('Dario');
+      const bubble = await until(() => q('#messages .msg.live .live-status'), 3000, 'Dario is working');
+      const note = q('.live-note[data-updated]', bubble);
+      ok(note || bubble.classList.contains('is-stale'), 'a calm bubble carries a note slot (an amber one shows its own label)');
+      if (note) {
+        // As if the progress went quiet 400 s ago (re-applied if a refresh repaints the bubble meanwhile).
+        const fake = String(Date.now() / 1000 - 400);
+        await until(() => {
+          const n = q('#messages .msg.live .live-note[data-updated]');
+          if (!n) return false;
+          if (n.getAttribute('data-updated') !== fake) { n.setAttribute('data-updated', fake); return false; }
+          return !n.hidden && n.textContent === 'Last update 7 min ago';
+        }, 5000, 'the timer fills the note');
+      }
+    });
     await step('composer: a two-way delivery toggle replaces the select, keyboard driven, kept in the draft', async () => {
       q('[data-tab="chats"]').click();
       await openConvByTitle('Dario');
@@ -751,9 +768,13 @@
       await until(() => row(), 3000, 'restored under its project');
       ok(!state().hiddenConvIds.includes(qaTask.conversation_id), 'no longer hidden');
       ok(row().classList.contains('active') && row().closest('.conv-kids'), 'listed and current, under its project');
+      // Pin one task chat first: a pinned child stays in Pinned when its project is hidden.
+      const pinned = qaTask.conversation_id;
+      q('.conv-pin', row()).click();
+      await until(() => q(`.conv-group[data-group="pinned"] .conv-row[data-conv-id="${pinned}"]`), 2000, 'task chat pinned');
       // Hiding the project hides its task chats with it: no stray row for the open one, and x never reaches them.
       const route = b.projects.find((p) => p.name === 'Route audit');
-      const kidIds = route.tasks.map((t) => String(t.conversation_id));
+      const kidIds = route.tasks.map((t) => String(t.conversation_id)).filter((id) => id !== String(pinned));
       const projMain = q('.conv-main', q('.conv-row[data-kind="project"]', group('group')));
       projMain.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 200 }));
       await until(() => !q('#conv-menu').hidden, 2000, 'project menu');
@@ -767,6 +788,15 @@
         ok(!cur || !kidIds.includes(cur.dataset.convId), 'x skips task chats of the hidden project');
       }
       ok(state().hiddenConvIds.includes(route.conversation_id), 'x never unhides the project');
+      // Opening the pinned child from Pinned leaves the project hidden.
+      const pinRow = q(`.conv-group[data-group="pinned"] .conv-row[data-conv-id="${pinned}"]`);
+      ok(pinRow, 'the pinned child stays in Pinned');
+      q('.conv-main', pinRow).click();
+      await until(() => q('#conv-header .who-name span') && q('#conv-header .who-name span').textContent === 'Write QA checklist', 3000, 'pinned child open');
+      await wait(150);
+      ok(state().hiddenConvIds.includes(route.conversation_id), 'opening a pinned child does not unhide its project');
+      q('.conv-pin', q(`.conv-group[data-group="pinned"] .conv-row[data-conv-id="${pinned}"]`)).click();
+      await until(() => !q(`.conv-row[data-conv-id="${pinned}"]`), 2000, 'unpinned: hidden with its project again');
       // Opening the project chat explicitly (here from Projects) brings it and its tasks back.
       q('[data-tab="projects"]').click();
       const pc = await until(() => qa('#projects .chat-btn').find((x) => (x.getAttribute('aria-label') || '').indexOf('Route audit project') !== -1),

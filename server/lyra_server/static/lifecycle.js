@@ -6,7 +6,7 @@
 //   LyraLifecycle.updateReceipt(el, msg, ctx, handlers) re-renders in place
 //   LyraLifecycle.live(msg, ctx)                    -> null, or { phase, label, stale, note, bullets, since }
 //   LyraLifecycle.renderLive(msg, ctx) / updateLive(el, msg, ctx)
-//   LyraLifecycle.replied(msg, msgs), cleanProgress(p), clock(seconds)
+//   LyraLifecycle.replied(msg, msgs), cleanProgress(p), clock(seconds), quietNote(updatedAt, now, staleSec)
 // ctx: { now, replied, agentStatus, staleSec, document }. msg.local is 'sending' or 'send_failed' for
 // optimistic entries. handlers: { onCancel, onRetryDelivery, onRetrySend, onDiscard, onDetails }.
 (function (root) {
@@ -170,6 +170,9 @@
     if (m.local || m.state !== 'delivered' || c.replied) return null;
     var prog = cleanProgress(m.progress);
     if (!prog) return null;
+    // An agent that reports idle has stopped: leftover progress on an older message is not live work.
+    // A pending question stays (presence says needs_input while it waits, but never hide one).
+    if (c.agentStatus === 'idle' && prog.phase !== 'input_required') return null;
     var now = typeof c.now === 'number' ? c.now : Date.now() / 1000;
     var since = typeof m.delivered_at === 'number' ? m.delivered_at : (prog.updated_at || now);
     var stalled = c.agentStatus === 'stalled';
@@ -181,7 +184,6 @@
     // The calm note keys off the progress record's own age, not the server's stale flag (which may stay
     // false while other activity is fresh). staleSec is the server's progress_stale_sec (120 s by default).
     var staleSec = typeof c.staleSec === 'number' && c.staleSec > 0 ? c.staleSec : 120;
-    var calmQuiet = !stale && prog.updated_at != null && now - prog.updated_at > staleSec;
     var label;
     if (prog.phase === 'input_required') label = 'Needs your input' + (prog.summary ? ': ' + prog.summary : '');
     else if (prog.phase === 'working') label = prog.summary || 'Working';
@@ -191,8 +193,17 @@
       label = (stalled ? 'Stalled, no activity' : 'No update') + quiet + ': ' + label;
     }
     return { phase: prog.phase, label: label, stale: stale, stalled: stalled, bullets: prog.bullets,
-             since: since, elapsed: Math.max(0, now - since),
-             note: calmQuiet && prog.phase !== 'input_required' ? 'Last update ' + minutes(now - prog.updated_at) + ' ago' : '' };
+             since: since, elapsed: Math.max(0, now - since), updatedAt: prog.updated_at, staleSec: staleSec,
+             note: !stale && prog.phase !== 'input_required' ? quietNote(prog.updated_at, now, staleSec) : '' };
+  }
+
+  // "Last update 6 min ago" once the progress record is older than staleSec, else ''. Also used by the
+  // board's one-second timer, so an open chat shows the note as soon as the work goes quiet.
+  function quietNote(updatedAt, now, staleSec) {
+    if (typeof updatedAt !== 'number' || !isFinite(updatedAt)) return '';
+    var limit = typeof staleSec === 'number' && staleSec > 0 ? staleSec : 120;
+    var t = typeof now === 'number' ? now : Date.now() / 1000;
+    return t - updatedAt > limit ? 'Last update ' + minutes(t - updatedAt) + ' ago' : '';
   }
 
   function visibleWindow(bullets) {
@@ -227,7 +238,14 @@
     timer.setAttribute('title', 'Time since the agent picked this up');
     head.appendChild(timer);
     el.appendChild(head);
-    if (info.note) el.appendChild(node(doc, 'div', 'live-note', info.note));
+    // Calm work keeps a (possibly empty) note that the timer fills in when the progress goes quiet.
+    if (!info.stale && info.phase !== 'input_required' && typeof info.updatedAt === 'number') {
+      var note = node(doc, 'div', 'live-note', info.note);
+      note.setAttribute('data-updated', String(info.updatedAt));
+      note.setAttribute('data-stale-sec', String(info.staleSec));
+      note.hidden = !info.note;
+      el.appendChild(note);
+    }
     if (info.bullets.length && info.phase !== 'thinking') {
       var card = node(doc, 'div', 'work-card');
       var win = visibleWindow(info.bullets);
@@ -257,7 +275,7 @@
   }
 
   root.LyraLifecycle = {
-    version: '3.1.0',
+    version: '3.2.0',
     receipt: receipt,
     renderReceipt: renderReceipt,
     updateReceipt: updateReceipt,
@@ -267,5 +285,6 @@
     replied: replied,
     cleanProgress: cleanProgress,
     clock: clock,
+    quietNote: quietNote,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

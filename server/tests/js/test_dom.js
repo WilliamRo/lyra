@@ -518,6 +518,10 @@
     assert.ok(!calm.classList.contains('is-stale') && calm.querySelector('.thinking-dots'), 'calm');
     assert.eq(calm.querySelector('.live-label').textContent, 'Auditing');
     assert.eq(calm.querySelector('.live-note').textContent, 'Last update 5 min ago');
+    var early = L.renderLive(msg, { now: 1060, agentStatus: 'working' });
+    var slot = early.querySelector('.live-note');
+    assert.ok(slot && slot.hidden && slot.getAttribute('data-updated') === '1000' && slot.getAttribute('data-stale-sec') === '120',
+      'before it goes quiet: an empty note the timer can fill');
     var amber = L.renderLive(msg, { now: 1300, agentStatus: 'stale' });
     assert.ok(amber.classList.contains('is-stale') && !amber.querySelector('.live-note') && !amber.querySelector('.thinking-dots'), 'amber');
   });

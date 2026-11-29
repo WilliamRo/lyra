@@ -2078,7 +2078,10 @@ async function openConv(id, opts) {
     // A task chat comes back with its project, and its project opens to show it.
     const projects = (S.board && S.board.projects) || null;
     const parent = B.projectOfTaskConv(id, projects);
-    if (parent) {
+    const self = S.convs.find((c) => c.id === id);
+    // A pinned task chat opened from Pinned, x or the switcher leaves a hidden project hidden; opening it
+    // from Projects (reveal), or an unpinned one, brings the project back and opens it to the task.
+    if (parent && (o.reveal || !(self && self.pinned))) {
       if (parent.conversation_id != null) unhideConv(parent.conversation_id);
       if (!S.view.expandedProjectIds.includes(parent.id)) { S.view.expandedProjectIds.push(parent.id); saveView(); }
     }
@@ -2887,6 +2890,12 @@ function refreshLiveTimers() {
   document.querySelectorAll('.live-timer[data-since]').forEach((el) => {
     el.textContent = MOD.life.clock(t - Number(el.getAttribute('data-since')));
   });
+  // The calm note appears (and counts up) while the chat stays open, without waiting for a repaint.
+  document.querySelectorAll('.live-note[data-updated]').forEach((el) => {
+    const text = MOD.life.quietNote(Number(el.getAttribute('data-updated')), t, Number(el.getAttribute('data-stale-sec')));
+    if (el.textContent !== text) el.textContent = text;
+    el.hidden = !text;
+  });
 }
 
 async function retryDelivery(m) {
@@ -3575,7 +3584,7 @@ function openGroupChat(convId) {
     schedule({ convs: true });
     return;
   }
-  openConv(convId, { user: true });
+  openConv(convId, { user: true, reveal: true });     // explicit, from Projects: a hidden project comes back
 }
 
 // A chat button for a project or task: the chat icon, an optional label and the unread count.
