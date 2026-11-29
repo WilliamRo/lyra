@@ -49,7 +49,12 @@ AVATAR_HASHED_RE = re.compile(r'([0-9a-f]{16})\.(?:png|jpg|webp)')
 
 
 def _avatar_names(conn):
-  """Leaf names of the <data_dir>/avatars/ files that principals point at."""
+  """Leaf names of the <data_dir>/avatars/ files that principals point at.
+
+  Schemas before v5 have no principals.avatar column, so they have no avatar files.
+  """
+  if 'avatar' not in {r[1] for r in conn.execute('PRAGMA table_info(principals)')}:
+    return []
   names = set()
   for (raw,) in conn.execute("SELECT avatar FROM principals WHERE avatar LIKE ?", (f'%{AVATAR_PREFIX}%',)):
     try:
@@ -181,14 +186,16 @@ def restore(src, db_path, force=False):
           image.write(row[0])
         os.replace(image.name, target)
       avatars = staged_db.execute("SELECT 1 FROM sqlite_master WHERE name='backup_avatar_bytes'").fetchone()
+      staged_avatars = []
       if avatars:
+        # i. Stage and check every avatar first; nothing in <data_dir>/avatars/ changes until the
+        #    database swap below, which rolls these files back if it fails.
         root = db_path.parent / 'avatars'
         for name, content in staged_db.execute('SELECT name, content FROM backup_avatar_bytes'):
           _check_avatar(name, content)
-          root.mkdir(mode=0o700, exist_ok=True)
           with tempfile.NamedTemporaryFile(dir=work, delete=False) as image:
             image.write(content)
-          os.replace(image.name, root / name)
+          staged_avatars.append((Path(image.name), root / name))
       if packed or avatars:
         for table, present in (('backup_image_bytes', packed), ('backup_avatar_bytes', avatars)):
           if present:
@@ -197,17 +204,54 @@ def restore(src, db_path, force=False):
         staged_db.execute('VACUUM')
     finally:
       staged_db.close()
-    _install_restored(staged, db_path)
+    _install_with_avatars(staged, db_path, staged_avatars, Path(work))
   return {'restored': str(db_path), 'rows': row_counts(db_path)}
 
 
+def _install_with_avatars(staged, db_path, avatars, work):
+  """Install the restored avatar files, then the database. If anything fails, the avatar files
+  are put back as they were (operator-named files are mutable) and the error is raised."""
+  undo = []
+  try:
+    for i, (src, target) in enumerate(avatars):
+      target.parent.mkdir(mode=0o700, exist_ok=True)
+      aside = None
+      if target.exists():
+        aside = work / f'avatar-aside-{i}'
+        os.replace(target, aside)
+      undo.append((target, aside))
+      os.replace(src, target)
+    _install_restored(staged, db_path)
+  except BaseException:
+    for target, aside in reversed(undo):
+      if aside is not None:
+        os.replace(aside, target)
+      else:
+        target.unlink(missing_ok=True)
+    raise
+
+
 def _install_restored(staged, db_path):
+  """Swap the staged database in; the current one moves aside, and back if the swap fails."""
+  aside = None
+  sides = []
   if db_path.exists():
     aside = db_path.with_suffix(f'.replaced-{datetime.now().strftime("%Y%m%d-%H%M%S")}')
     shutil.move(str(db_path), str(aside))
     for ext in ('-wal', '-shm'):
       side = Path(str(db_path) + ext)
       if side.exists():
-        side.unlink()
-  os.chmod(staged, 0o600)
-  os.replace(staged, db_path)
+        held = Path(str(aside) + ext)
+        shutil.move(str(side), str(held))
+        sides.append((side, held))
+  try:
+    os.chmod(staged, 0o600)
+    os.replace(staged, db_path)
+  except BaseException:
+    if aside is not None:
+      shutil.move(str(aside), str(db_path))
+      for side, held in sides:
+        shutil.move(str(held), str(side))
+    raise
+  for _side, held in sides:
+    held.unlink()

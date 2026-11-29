@@ -1414,6 +1414,14 @@ class SenateAndConsulTests(ServerCase):
     conn.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(version),))
     conn.commit()
     conn.close()
+    if version < 3:
+      # i. A pre-upgrade backup and restore work on schemas without principals.avatar (before v5).
+      snap = Path(d) / f'v{version}-pre-upgrade.sqlite'
+      info = backup.backup(db_path, snap)
+      self.assertEqual((info['integrity'], info['rows']['principals']), ('ok', 2))
+      restored = Path(d) / 'restored' / 'lyra.sqlite'
+      self.assertEqual(backup.restore(snap, restored)['rows'], info['rows'])
+      self.assertFalse((restored.parent / 'avatars').exists())
 
     db = Database(db_path)
     try:
@@ -2280,9 +2288,11 @@ class StageFiveCAvatarTests(ServerCase):
       h = client.last_headers
       self.assertEqual(h['Content-Type'], 'image/png')
       self.assertEqual(h['X-Content-Type-Options'], 'nosniff')
-      self.assertEqual(h['Cache-Control'], 'public, max-age=31536000, immutable')
+      self.assertEqual(h['Cache-Control'], 'private, max-age=31536000, immutable')
       self.assertIn("img-src 'self';", h['Content-Security-Policy'])
-    self.assertEqual(Client(self.base, origin=None).call('GET', url)[0], 401)
+    anon = Client(self.base, origin=None)
+    self.assertEqual(anon.call('GET', url)[0], 401)
+    self.assertEqual(anon.last_headers['Cache-Control'], 'no-store')
     # ii. The same bytes for another principal reuse the file; a preset string becomes the icon.
     b = self.agent(o, 'pic2')
     self.api(o, 'PATCH', f'admin/principals/{b.pid}', {'avatar': 'gem'})
@@ -2364,6 +2374,46 @@ class StageFiveCAvatarTests(ServerCase):
         backup.restore(snapshot, Path(d) / 'again' / 'lyra.sqlite')
       self.assertFalse((Path(d) / 'again' / 'lyra.sqlite').exists())
 
+  def test_failed_restore_keeps_the_current_database_and_avatar_files(self):
+    o = self.owner()
+    a = self.agent(o, 'picf')
+    root = Path(self.settings.avatars_path)
+    root.mkdir(parents=True, exist_ok=True)
+    new, old = self.png(13), self.png(14)
+    (root / 'team.png').write_bytes(new)
+    self.addCleanup((root / 'team.png').unlink, True)
+    self.api(o, 'PATCH', f'admin/principals/{a.pid}', {'avatar': {'image': '/api/v1/avatars/team.png'}})
+    hashed = self.api(o, 'POST', f'admin/principals/{self.agent(o, "picg").pid}/avatar', self.png(15))['url']
+    hashed = hashed.rsplit('/', 1)[1]
+    with tempfile.TemporaryDirectory(dir=os.environ.get('LYRA_TEST_TMP')) as d:
+      snapshot, target = Path(d) / 'archive.sqlite', Path(d) / 'data' / 'lyra.sqlite'
+      backup.backup(self.settings.db_path, snapshot)
+      backup.restore(snapshot, target)
+      avatars = target.parent / 'avatars'
+      # i. The live data directory has its own team.png and no copy of the hashed upload yet.
+      (avatars / 'team.png').write_bytes(old)
+      (avatars / hashed).unlink()
+      db_bytes = target.read_bytes()
+      files = {p.name: p.read_bytes() for p in avatars.iterdir()}
+      self.assertNotIn(hashed, files)
+      real_replace = os.replace
+      def failing_swap(src, dst, *args, **kwargs):
+        if Path(dst) == target:
+          raise OSError('injected database swap failure')
+        return real_replace(src, dst, *args, **kwargs)
+      with mock.patch.object(backup.os, 'replace', failing_swap):
+        with self.assertRaisesRegex(OSError, 'injected database swap failure'):
+          backup.restore(snapshot, target, force=True)
+      self.assertEqual(target.read_bytes(), db_bytes)
+      self.assertEqual((avatars / 'team.png').read_bytes(), old)
+      self.assertEqual({p.name: p.read_bytes() for p in avatars.iterdir()}, files)
+      self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ['avatars', 'lyra.sqlite'])
+      # ii. Without the failure the same restore installs both.
+      backup.restore(snapshot, target, force=True)
+      self.assertEqual((avatars / 'team.png').read_bytes(), new)
+      self.assertEqual((avatars / hashed).read_bytes(), self.png(15))
+      self.assertEqual(len(list(target.parent.glob('lyra.replaced-*'))), 1)
+
   def test_image_paths_are_same_origin_safe_leaves(self):
     o = self.owner()
     a = self.agent(o, 'pick')
@@ -2390,7 +2440,7 @@ class StageFiveCAvatarTests(ServerCase):
       self.addCleanup((root / name).unlink, True)
     # i. An operator-placed file is served, with a day of caching since its name is not a hash.
     self.assertEqual(o.call('GET', '/api/v1/avatars/team-lead.png'), (200, placed['team-lead.png']))
-    self.assertEqual(o.last_headers['Cache-Control'], 'public, max-age=86400')
+    self.assertEqual(o.last_headers['Cache-Control'], 'private, max-age=86400')
     for name in ('page.png', 'anim.gif', '.upload-tmp', 'missing.png', '..%2Flyra.sqlite', '%2E%2E', 'a..b',
                  'x%00.png'):
       st, body = o.call('GET', '/api/v1/avatars/' + name)

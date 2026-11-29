@@ -173,9 +173,10 @@ def h_principal_avatar(ctx, pid):
 def h_avatar(ctx, name):
   name = unquote(name)
   mime, raw = ctx.app.read_avatar(name)
-  # i. Uploads are content-hashed, so their URL never changes meaning; operator-placed names may.
-  cache = ('public, max-age=31536000, immutable' if AVATAR_HASHED_RE.fullmatch(name)
-           else 'public, max-age=86400')
+  # i. Signed-in reads only, so private: shared caches must not hand them to other sessions.
+  #    Uploads are content-hashed, so their URL never changes meaning; operator-placed names may.
+  cache = ('private, max-age=31536000, immutable' if AVATAR_HASHED_RE.fullmatch(name)
+           else 'private, max-age=86400')
   ctx.h._headers(200, mime, len(raw), cache=cache)
   ctx.h.wfile.write(raw)
 
