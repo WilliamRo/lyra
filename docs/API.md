@@ -118,3 +118,26 @@ Project states are `active`, `paused`, `completed` and `archived`. Task states a
 | `GET /admin/storage`, `POST /admin/cleanup` | Administrator | Reports `data_dir` usage against `storage_quota_gb` (default `10.0`) and runs safe cleanup (`sweep_orphans`, `prune_events`, `prune_backups`, `vacuum_wal`, `all`). |
 
 Reusing a `client_msg_id` with different body, recipient, or reply target returns `409 client_msg_id_conflict`. Principal avatars allow optional `{"image": "/api/v1/avatars/<file>"}` or `{"image": "/static/avatars/<file>"}` alongside `icon`/`color` (128 UTF-8 bytes max). `/conversations/{id}/messages` includes `last_event_id`. `/join` and `/checkin` include full `server` thresholds (`checkin_interval_sec`, `checkin_ttl_sec`, `lease_sec`, `claim_wait_max_sec`, `progress_stale_sec`, `stall_sec`, `progress_ttl_sec`).
+
+### 6.5 Stage 5D (schema v7): model catalogs and turn-end model switching
+
+The server names no provider models or efforts. Each agent reports its own catalog, and the board offers only what the agent reported.
+
+`model_catalog` is `{"hot_switch": bool, "source": str | null, "updated_at": float, "models": [{"id", "label", "efforts": [str], "default_effort": str | null, "description": str | null}]}`. Limits: at most 64 models with unique ids (128 characters), at most 16 unique efforts per model (32 characters), `source` 64 and `description` 160 characters; `default_effort` must be one of `efforts`; `label` defaults to `id` and `updated_at` to the server time. Anything else returns `422 bad_model_catalog`, and a check-in carrying it is rejected whole.
+
+| Method and path | Who can call it | Request and response |
+| --- | --- | --- |
+| `POST /checkin` | Agent | Optional `model_catalog` (object, or `null` to clear). Omitting it keeps the stored catalog for the same `instance_id`; a different `instance_id` starts without one. Optional `model_config_ack` (same body as the ack route); its outcome comes back as `model_config_ack: {ok, error?}` and never fails the check-in. The response includes `model_control`. |
+| `PUT /me/model-catalog` | Agent | `{"model_catalog": <catalog or null>}`; returns `{ok, model_catalog, model_control}`. |
+| `GET /me` | Agent | Adds `model_control: {request, refresh_requested_at}`. `request` is `{request_id, desired_model, desired_effort, apply_when, status, requested_at}` while the status is `queued`, `pending_turn_end` or `applying`, else null. |
+| `POST /admin/principals/{id}/model-catalog/refresh` | Administrator | Sets `refresh_requested_at` (shown to the agent in `model_control`) until the agent next reports a catalog; emits `principal` `model_catalog_refresh`. |
+| `PUT /admin/principals/{id}/model-config` | Administrator | `{"model": str | null, "effort": str | null, "apply_when": "turn_end"}`; returns `{model_config}`. |
+| `DELETE /admin/principals/{id}/model-config` | Administrator | Cancels a `queued` or `pending_turn_end` request (`409 model_config_not_cancellable` once `applying` or final, `404 no_model_config` when none). |
+| `POST /me/model-config/ack` | Agent | `{"request_id", "status": "pending_turn_end" \| "applying" \| "applied" \| "failed", "error", "model", "effort"}`; returns `{model_config, model_control}`. |
+
+`PUT .../model-config` needs an admitted agent whose catalog has `hot_switch: true` and at least one model (`422 unsupported_model_switch`). The target model is `model`, else the pending request's model, else the agent's `status.model`, else the last applied model; it is matched by catalog `id`, then `label` (`422 unknown_model`). An `effort` must be one the model offers (`422 invalid_effort`, with `efforts`). When `effort` is omitted, the current effort is kept if the model offers it, else its `default_effort` (or null). `apply_when` other than `turn_end` returns `422 invalid_apply_when`. A new request replaces any earlier one, gets a fresh `request_id` (`mc_<16 hex>`), and starts as `pending_turn_end` when the agent is busy, else `queued`.
+
+Acks move forward only: `queued` -> `pending_turn_end` -> `applying` -> `applied` or `failed`. A repeat of the current status is a no-op, an unknown or replaced `request_id` returns `409 stale_request`, and a backward move or any move out of `applied`, `failed` or `cancelled` returns `409 invalid_transition`. `applied` records `applied_model` and `applied_effort` (the ack's `model`/`effort`, else the desired ones); `failed` records `error` (240 characters).
+
+The stored row is `agent_model_config` and appears as `model_config` on board agents (`request_id`, `desired_model`, `desired_effort`, `apply_when`, `status`, `error`, `requested_by_principal_id`, `requested_at`, `updated_at`, `acked_at`, `applied_model`, `applied_effort`, `catalog_refresh_requested_at`), or null. Agent presence carries `model_catalog`. Changes emit `principal` events with `action` `model_catalog_updated` (a catalog change, or a report that satisfies a refresh), `model_catalog_refresh`, or `model_config_updated` (with `request_id` and `status`). Backups include `agent_model_config`.
+

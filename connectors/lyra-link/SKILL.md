@@ -68,3 +68,7 @@ Join with `--no-images` for a text-only session. `check` shows the configured an
 ## 6. Reporting work in progress
 
 Use `<cli> progress <handle> --to 42 --phase working --summary "Checking the figures" --bullet done:Inputs --bullet "active:Verify totals"` to update an incoming message. The optional handle defaults to the linked session. Repeat `--bullet` for up to 12 items. A reply closes active progress in its conversation. Use `--phase done` to end the indicator separately. Check-ins also report available host statistics.
+
+## 7. Model catalog and switching
+
+The board can switch this session's model and effort only when the handle's `config.json` configures a source and a hook. `catalog_cmd` or `catalog_file` supplies the catalog JSON. `switch_cmd` performs the switch; it runs without a shell and receives `LYRA_DESIRED_MODEL`, `LYRA_DESIRED_EFFORT` and `LYRA_HANDLE`. Nothing is hardcoded. Without these keys the daemon reports an unavailable catalog and the board offers no switch. A requested switch never runs during a turn: the daemon applies it after the turn ends and reports the result. See `DESIGN.md` section 6.

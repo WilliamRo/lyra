@@ -181,6 +181,21 @@ def h_avatar(ctx, name):
   ctx.h.wfile.write(raw)
 
 
+@route('PUT', r'/api/v1/admin/principals/(\d+)/model-config', ADMIN)
+def h_model_config_set(ctx, pid):
+  return ctx.app.set_model_config(ctx.principal, int(pid), ctx.body())
+
+
+@route('DELETE', r'/api/v1/admin/principals/(\d+)/model-config', ADMIN)
+def h_model_config_cancel(ctx, pid):
+  return ctx.app.cancel_model_config(int(pid))
+
+
+@route('POST', r'/api/v1/admin/principals/(\d+)/model-catalog/refresh', ADMIN)
+def h_model_catalog_refresh(ctx, pid):
+  return ctx.app.request_model_catalog_refresh(int(pid))
+
+
 @route('POST', r'/api/v1/admin/pools', ADMIN)
 def h_pool_new(ctx):
   b = ctx.body()
@@ -398,7 +413,18 @@ def h_agent_me(ctx):
   return {'principal': {'id': p['id'], 'handle': p['handle'], 'display_name': p['display_name'],
                         'address': p['address'], 'role': p['role']},
           'presence': ctx.app.presence_view(p['id']),
-          'control': ctx.app._agent_control_view(p['id'])}
+          'control': ctx.app._agent_control_view(p['id']),
+          'model_control': ctx.app.model_control(p['id'])}
+
+
+@route('PUT', r'/api/v1/me/model-catalog', AGENT)
+def h_model_catalog_report(ctx):
+  return ctx.app.report_model_catalog(ctx.principal, ctx.body())
+
+
+@route('POST', r'/api/v1/me/model-config/ack', AGENT)
+def h_model_config_ack(ctx):
+  return ctx.app.ack_model_config(ctx.principal, ctx.body())
 
 
 @route('PUT', r'/api/v1/me/control', AGENT)

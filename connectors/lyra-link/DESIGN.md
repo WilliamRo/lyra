@@ -15,7 +15,8 @@ Stdlib connector that hot-connects a running Claude Code session to a [Lyra serv
 - `lyralib/procwatch.py` - nearest `claude*` ancestor PID, liveness
 - `lyralib/activity.py` - hook entry (`UserPromptSubmit` busy, `Stop` idle, `Notification` `idle_prompt` idle), gate summary, mode advertising, and the check-in `status.activity` (hook state plus the session transcript's modification time; a busy turn goes stale only when neither has moved for 20 minutes)
 - `lyralib/status.py` - statusline-shaped status file to status fields and provider-neutral usage metrics
-- `lyralib/daemon.py` - check-in loop with pause flag, revocation exit, spawn and stop
+- `lyralib/daemon.py` - check-in loop with pause flag, revocation exit, spawn and stop; runs model control after each check-in
+- `lyralib/model_adapter.py` - model catalog discovery and turn-end model switching (`ModelControl`), see section 6
 - `lyralib/stream.py` - `Streamer`: reconcile ledger, gate claims on idle when Jump queue is advertised, hand off, acknowledge
 - `lyralib/link.py` - `join` (refuses before redeeming if this session holds another handle), `link`, `unlink`, `check`
 - `lyralib/echo.py` - scripted queue-only teammate for tests
@@ -38,3 +39,16 @@ Before handoff, the stream downloads each attachment into the handle’s `attach
 ## 5. Telemetry and message progress
 
 The daemon samples CPU count, memory, disk and uptime on check-in. Linux uses procfs, Windows uses system memory and uptime APIs, and macOS uses sysctl and vm_stat. Unavailable measurements are omitted. The `progress` command sends recipient-authenticated updates for a message independently of the stream's delivery ledger.
+
+## 6. Model catalog and switching
+
+The adapter names no models. Discovery and switching come from optional `config.json` keys of the handle:
+
+- `catalog_cmd` (argv list, or a string split into argv): prints the catalog JSON on stdout; tried first.
+- `catalog_file`: a catalog JSON file; used when the command is missing or fails.
+- `switch_cmd` (argv list or string): performs a switch. It runs with `shell=False` and receives `LYRA_DESIRED_MODEL`, `LYRA_DESIRED_EFFORT` (empty when none) and `LYRA_HANDLE`. Exit status 0 means applied, and a JSON object on stdout may report the `model`/`effort` actually applied. Anything else is `failed` with the stderr tail.
+
+The catalog is checked locally against the server's limits. A missing, failing, slow (20 s) or invalid source reports `{"hot_switch": false, "models": [], "source": "unavailable"}`, and `hot_switch` is forced off without a `switch_cmd`. The daemon sends the catalog with its first check-in, when a rediscovery every 10 minutes finds a change, and through `PUT /me/model-catalog` when the server's `refresh_requested_at` advances. A `422 bad_model_catalog` makes it report the unavailable catalog instead.
+
+Busy-turn invariant: while the session is busy (or its turn state is unknown) a directive is acknowledged once as `pending_turn_end` and `switch_cmd` never runs. Once the check-in reports `busy: false`, the daemon acks `applying`; only if the server accepts that ack does it run `switch_cmd`, then it acks `applied` or `failed`. A `409` (cancelled or replaced) drops the request for good. Results are kept in `model_control.json` (last 50) so a restart or lost response re-sends the result instead of switching again. Model control errors never stop check-ins.
+

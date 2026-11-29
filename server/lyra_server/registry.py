@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import tempfile
 import threading
 import unicodedata
@@ -149,6 +150,97 @@ def clean_usage(usage):
 WAKE_KINDS = ('none', 'claim_wait', 'tmux', 'desktop_thread', 'command', 'webhook')
 SERVER_KINDS = ('server', 'pc', 'bastion', 'proxy')
 SERVER_STATUSES = ('active', 'offline', 'maintenance', 'retired')
+
+
+# --- model catalog and desired model (schema v7) -----------------------------
+# Nothing here names a provider's models or efforts: agents report their own catalog and the
+# server only bounds, normalizes and checks requests against it.
+
+MODEL_CONFIG_ACTIVE = ('queued', 'pending_turn_end', 'applying')
+MODEL_CONFIG_RANK = {'queued': 0, 'pending_turn_end': 1, 'applying': 2, 'applied': 3, 'failed': 3, 'cancelled': 3}
+MODEL_ACK_STATUSES = ('pending_turn_end', 'applying', 'applied', 'failed')
+MODEL_CONFIG_FIELDS = ('request_id', 'desired_model', 'desired_effort', 'apply_when', 'status', 'error',
+                       'requested_by_principal_id', 'requested_at', 'updated_at', 'acked_at',
+                       'applied_model', 'applied_effort', 'catalog_refresh_requested_at')
+
+
+def _catalog_text(value, field, limit, required=False):
+  if value is None or (not required and isinstance(value, str) and not value.strip()):
+    if required:
+      raise ApiError(422, 'bad_model_catalog', f'{field} is required')
+    return None
+  if not isinstance(value, str) or not value.strip():
+    raise ApiError(422, 'bad_model_catalog', f'{field} must be a non-empty string')
+  value = value.strip()
+  if len(value) > limit:
+    raise ApiError(422, 'bad_model_catalog', f'{field} exceeds {limit} characters')
+  if any(unicodedata.category(ch)[0] == 'C' for ch in value):
+    raise ApiError(422, 'bad_model_catalog', f'{field} contains control characters')
+  return value
+
+
+def clean_model_catalog(value, now):
+  """An agent-reported catalog, bounded and normalized, or 422 bad_model_catalog.
+
+  {"hot_switch": bool, "source": str | null, "updated_at": float,
+   "models": [{"id", "label", "efforts": [str], "default_effort", "description"}]}
+  """
+  if not isinstance(value, dict):
+    raise ApiError(422, 'bad_model_catalog', 'model_catalog must be an object or null')
+  hot = value.get('hot_switch', False)
+  if not isinstance(hot, bool):
+    raise ApiError(422, 'bad_model_catalog', 'hot_switch must be true or false')
+  source = _catalog_text(value.get('source'), 'source', 64)
+  updated = value.get('updated_at')
+  if updated is None:
+    updated = now
+  elif type(updated) not in (int, float) or not math.isfinite(updated) or updated <= 0:
+    raise ApiError(422, 'bad_model_catalog', 'updated_at must be epoch seconds')
+  raw_models = value.get('models', [])
+  if not isinstance(raw_models, list):
+    raise ApiError(422, 'bad_model_catalog', 'models must be a list')
+  if len(raw_models) > 64:
+    raise ApiError(422, 'bad_model_catalog', 'at most 64 models')
+  models, seen = [], set()
+  for m in raw_models:
+    if not isinstance(m, dict):
+      raise ApiError(422, 'bad_model_catalog', 'each model must be an object')
+    mid = _catalog_text(m.get('id'), 'model id', 128, required=True)
+    if mid in seen:
+      raise ApiError(422, 'bad_model_catalog', f'duplicate model id {mid}')
+    seen.add(mid)
+    raw_efforts = m.get('efforts') if m.get('efforts') is not None else []
+    if not isinstance(raw_efforts, list):
+      raise ApiError(422, 'bad_model_catalog', f'efforts of {mid} must be a list')
+    if len(raw_efforts) > 16:
+      raise ApiError(422, 'bad_model_catalog', f'at most 16 efforts for {mid}')
+    efforts = []
+    for e in raw_efforts:
+      e = _catalog_text(e, 'effort', 32, required=True)
+      if e in efforts:
+        raise ApiError(422, 'bad_model_catalog', f'duplicate effort {e} for {mid}')
+      efforts.append(e)
+    default = _catalog_text(m.get('default_effort'), 'default_effort', 32)
+    if default is not None and default not in efforts:
+      raise ApiError(422, 'bad_model_catalog', f'default_effort of {mid} must be one of its efforts')
+    models.append({'id': mid, 'label': _catalog_text(m.get('label'), 'model label', 128) or mid,
+                   'efforts': efforts, 'default_effort': default,
+                   'description': _catalog_text(m.get('description'), 'description', 160)})
+  return {'hot_switch': hot, 'source': source, 'updated_at': float(updated), 'models': models}
+
+
+def _catalog_content(text):
+  """A stored catalog without its timestamp, to tell real changes from re-reports."""
+  cat = loads(text)
+  return {k: v for k, v in cat.items() if k != 'updated_at'} if isinstance(cat, dict) else cat
+
+
+def _find_model(catalog, ident):
+  models = (catalog.get('models') or []) if isinstance(catalog, dict) else []
+  if not ident:
+    return None
+  return (next((m for m in models if m.get('id') == ident), None) or
+          next((m for m in models if m.get('label') == ident), None))
 
 
 class RegistryMixin:
@@ -703,6 +795,11 @@ class RegistryMixin:
     ttl = self.settings.checkin_ttl_sec
     instance = _clip(data.get('instance_id'), 120)
     accepted_usage = False
+    # i. Validate the optional model catalog before anything is written.
+    catalog_reported = 'model_catalog' in data
+    catalog = (clean_model_catalog(data['model_catalog'], now)
+               if catalog_reported and data['model_catalog'] is not None else None)
+    ack_result = None
     with self.db.tx() as c:
       prev = c.execute('SELECT * FROM presence WHERE principal_id=?', (pid,)).fetchone()
       if prev and prev['instance_id'] and instance and prev['instance_id'] != instance \
@@ -716,6 +813,24 @@ class RegistryMixin:
       self._upsert_presence(c, pid, data, now, online=True)
       if isinstance(data.get('control'), dict):
         self.upsert_agent_control(c, pid, data['control'], now)
+      # ii. Omitting model_catalog keeps the stored one for the same instance; a new instance
+      #     starts without one until it reports; an explicit null clears it.
+      old_catalog = prev['model_catalog'] if prev else None
+      if catalog_reported:
+        new_catalog = dumps(catalog) if catalog is not None else None
+      elif prev is not None and prev['instance_id'] is not None and prev['instance_id'] != instance:
+        new_catalog = None
+      else:
+        new_catalog = old_catalog
+      self._store_model_catalog(c, pid, old_catalog, new_catalog, catalog_reported, now)
+      # iii. An ack riding on a check-in never fails the check-in; its outcome is reported back.
+      if data.get('model_config_ack') is not None:
+        try:
+          self._ack_model_config(c, pid, data['model_config_ack'], now)
+          ack_result = {'ok': True}
+        except ApiError as exc:
+          ack_result = {'ok': False, 'error': exc.code, 'message': exc.message}
+      model_control = self._model_control(c, pid)
       cur = c.execute('SELECT * FROM presence WHERE principal_id=?', (pid,)).fetchone()
       stop_at = self._explicit_stop_boundary(prev, cur, now)
       if stop_at is not None:
@@ -752,6 +867,8 @@ class RegistryMixin:
       'server': self._server_policy(),
       'hold': ({'reason': principal['hold_reason'], 'since': principal['hold_since']}
                if principal['hold_since'] is not None else None),
+      'model_control': model_control,
+      **({'model_config_ack': ack_result} if ack_result is not None else {}),
     }
 
   def sweep_presence(self, c, now):
@@ -789,7 +906,7 @@ class RegistryMixin:
                 'last_checkin_at': None, 'modes': ['queue'], 'status': {},
                 'capabilities': clean_capabilities(None), 'host_metrics': {},
                 'consumer_active': self.is_consumer_active(pid, now),
-                'last_claim_at': self._last_claim_ts(pid)}
+                'last_claim_at': self._last_claim_ts(pid), 'model_catalog': None}
       active = self._active_progress_row(self.db.conn, pid)
       stale_waiting = self._has_stale_waiting(self.db.conn, pid, now)
     online, eff, eff_since = self._derive_presence(r, now, active, stale_waiting=stale_waiting)
@@ -802,7 +919,196 @@ class RegistryMixin:
       'capabilities': clean_capabilities(loads(r['capabilities']) if online else None),
       'consumer_active': self.is_consumer_active(pid, now),
       'last_claim_at': self._last_claim_ts(pid),
+      'model_catalog': loads(r['model_catalog']),
     }
+
+  # --- model catalog and desired model (schema v7) --------------------------
+
+  def _store_model_catalog(self, c, pid, old, new, reported, now):
+    """Write presence.model_catalog; any report also satisfies a pending refresh request."""
+    if new != old:
+      c.execute('UPDATE presence SET model_catalog=? WHERE principal_id=?', (new, pid))
+    cleared = reported and c.execute(
+      'UPDATE agent_model_config SET catalog_refresh_requested_at=NULL, updated_at=? '
+      'WHERE principal_id=? AND catalog_refresh_requested_at IS NOT NULL', (now, pid)).rowcount > 0
+    if cleared or _catalog_content(old) != _catalog_content(new):
+      self.events.append(c, 'principal', id=pid, action='model_catalog_updated')
+
+  def report_model_catalog(self, principal, data):
+    """PUT /me/model-catalog with {"model_catalog": <catalog | null>}."""
+    now = self.now()
+    pid = principal['id']
+    if not isinstance(data, dict) or 'model_catalog' not in data:
+      raise ApiError(422, 'bad_model_catalog', 'expected {"model_catalog": <catalog or null>}')
+    catalog = clean_model_catalog(data['model_catalog'], now) if data['model_catalog'] is not None else None
+    with self.db.tx() as c:
+      row = c.execute('SELECT model_catalog FROM presence WHERE principal_id=?', (pid,)).fetchone()
+      if row is None:
+        c.execute('INSERT INTO presence(principal_id) VALUES (?)', (pid,))
+      self._store_model_catalog(c, pid, row['model_catalog'] if row else None,
+                                dumps(catalog) if catalog is not None else None, True, now)
+      control = self._model_control(c, pid)
+    self.events.notify()
+    return {'ok': True, 'model_catalog': catalog, 'model_control': control}
+
+  @staticmethod
+  def _model_config_view(row):
+    return {k: row[k] for k in MODEL_CONFIG_FIELDS} if row is not None else None
+
+  def model_config_view(self, pid):
+    with self.db.lock:
+      row = self.db.conn.execute('SELECT * FROM agent_model_config WHERE principal_id=?', (pid,)).fetchone()
+    return self._model_config_view(row)
+
+  def _model_control(self, c, pid):
+    """What the connector must do: the active directive (if any) and a pending catalog refresh."""
+    row = c.execute('SELECT * FROM agent_model_config WHERE principal_id=?', (pid,)).fetchone()
+    active = row is not None and row['status'] in MODEL_CONFIG_ACTIVE
+    return {
+      'request': ({k: row[k] for k in ('request_id', 'desired_model', 'desired_effort', 'apply_when',
+                                       'status', 'requested_at')} if active else None),
+      'refresh_requested_at': row['catalog_refresh_requested_at'] if row is not None else None,
+    }
+
+  def model_control(self, pid):
+    with self.db.lock:
+      return self._model_control(self.db.conn, pid)
+
+  def set_model_config(self, actor, pid, data):
+    """PUT /admin/principals/{id}/model-config: queue a model/effort change for turn end."""
+    now = self.now()
+    if not isinstance(data, dict):
+      raise ApiError(422, 'bad_model_config', 'expected an object')
+    apply_when = data.get('apply_when', 'turn_end')
+    if apply_when != 'turn_end':
+      raise ApiError(422, 'invalid_apply_when', 'apply_when must be "turn_end"')
+    wanted = {}
+    for name, limit in (('model', 128), ('effort', 32)):
+      val = data.get(name)
+      if val is not None and (not isinstance(val, str) or not val.strip() or len(val.strip()) > limit):
+        raise ApiError(422, 'bad_model_config', f'{name} must be a string of at most {limit} characters, or null')
+      wanted[name] = val.strip() if isinstance(val, str) else None
+    if wanted['model'] is None and wanted['effort'] is None:
+      raise ApiError(422, 'bad_model_config', 'set a model, an effort, or both')
+    pres = self.presence_view(pid)
+    busy = pres['effective_status'] in ('thinking', 'working', 'busy') or pres['status'].get('busy') is True
+    with self.db.tx() as c:
+      p = c.execute('SELECT kind, status FROM principals WHERE id=?', (pid,)).fetchone()
+      if not p or p['kind'] != 'agent':
+        raise ApiError(404, 'no_principal', 'unknown agent')
+      row = c.execute('SELECT status, model_catalog FROM presence WHERE principal_id=?', (pid,)).fetchone()
+      catalog = loads(row['model_catalog']) if row is not None else None
+      if p['status'] != 'admitted' or not isinstance(catalog, dict) or catalog.get('hot_switch') is not True \
+          or not catalog.get('models'):
+        raise ApiError(422, 'unsupported_model_switch',
+                       'this agent does not report a hot-switchable model catalog')
+      reported = loads(row['status'], {}) if row is not None else {}
+      cur = c.execute('SELECT * FROM agent_model_config WHERE principal_id=?', (pid,)).fetchone()
+      pending = cur if cur is not None and cur['status'] in MODEL_CONFIG_ACTIVE else None
+      # The current model: a pending request, else what the agent reports, else what was last applied.
+      last = cur if cur is not None and cur['status'] == 'applied' else None
+      current_model = ((pending['desired_model'] if pending else None) or reported.get('model')
+                       or (last['applied_model'] if last else None))
+      current_effort = ((pending['desired_effort'] if pending else None) or reported.get('effort')
+                        or (last['applied_effort'] if last else None))
+      target = _find_model(catalog, wanted['model'] or current_model)
+      if target is None:
+        raise ApiError(422, 'unknown_model', "the model is not in this agent's reported catalog",
+                       model=wanted['model'] or current_model)
+      if wanted['effort'] is not None:
+        if wanted['effort'] not in target['efforts']:
+          raise ApiError(422, 'invalid_effort', f"{target['id']} does not offer that effort",
+                         efforts=target['efforts'])
+        effort = wanted['effort']
+      else:
+        # A model switch keeps the current effort when the new model offers it.
+        effort = current_effort if current_effort in target['efforts'] else target.get('default_effort')
+      status = 'pending_turn_end' if busy else 'queued'
+      rid = 'mc_' + secrets.token_hex(8)
+      c.execute(
+        'INSERT INTO agent_model_config(principal_id, request_id, desired_model, desired_effort, apply_when, '
+        'status, error, requested_by_principal_id, requested_at, updated_at, acked_at, applied_model, '
+        'applied_effort) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, NULL, NULL) '
+        'ON CONFLICT(principal_id) DO UPDATE SET request_id=excluded.request_id, '
+        'desired_model=excluded.desired_model, desired_effort=excluded.desired_effort, '
+        'apply_when=excluded.apply_when, status=excluded.status, error=NULL, '
+        'requested_by_principal_id=excluded.requested_by_principal_id, requested_at=excluded.requested_at, '
+        'updated_at=excluded.updated_at, acked_at=NULL, applied_model=NULL, applied_effort=NULL',
+        (pid, rid, target['id'], effort, apply_when, status, actor['id'] if actor else None, now, now))
+      self.events.append(c, 'principal', id=pid, action='model_config_updated', request_id=rid, status=status)
+      view = self._model_config_view(
+        c.execute('SELECT * FROM agent_model_config WHERE principal_id=?', (pid,)).fetchone())
+    self.events.notify()
+    return {'model_config': view}
+
+  def cancel_model_config(self, pid):
+    now = self.now()
+    with self.db.tx() as c:
+      row = c.execute('SELECT * FROM agent_model_config WHERE principal_id=?', (pid,)).fetchone()
+      if row is None or row['request_id'] is None:
+        raise ApiError(404, 'no_model_config', 'no model change was requested for this agent')
+      if row['status'] not in ('queued', 'pending_turn_end'):
+        raise ApiError(409, 'model_config_not_cancellable', f"the request is already {row['status']}",
+                       current_status=row['status'])
+      c.execute("UPDATE agent_model_config SET status='cancelled', updated_at=? WHERE principal_id=?", (now, pid))
+      self.events.append(c, 'principal', id=pid, action='model_config_updated',
+                         request_id=row['request_id'], status='cancelled')
+      view = self._model_config_view(
+        c.execute('SELECT * FROM agent_model_config WHERE principal_id=?', (pid,)).fetchone())
+    self.events.notify()
+    return {'model_config': view}
+
+  def request_model_catalog_refresh(self, pid):
+    now = self.now()
+    with self.db.tx() as c:
+      p = c.execute('SELECT kind FROM principals WHERE id=?', (pid,)).fetchone()
+      if not p or p['kind'] != 'agent':
+        raise ApiError(404, 'no_principal', 'unknown agent')
+      c.execute('INSERT INTO agent_model_config(principal_id, updated_at, catalog_refresh_requested_at) '
+                'VALUES (?, ?, ?) ON CONFLICT(principal_id) DO UPDATE SET '
+                'catalog_refresh_requested_at=excluded.catalog_refresh_requested_at, updated_at=excluded.updated_at',
+                (pid, now, now))
+      self.events.append(c, 'principal', id=pid, action='model_catalog_refresh', requested_at=now)
+    self.events.notify()
+    return {'ok': True, 'refresh_requested_at': now}
+
+  def _ack_model_config(self, c, pid, ack, now):
+    if not isinstance(ack, dict) or not isinstance(ack.get('request_id'), str) or not ack['request_id'] \
+        or ack.get('status') not in MODEL_ACK_STATUSES:
+      raise ApiError(422, 'bad_model_ack',
+                     'expected request_id and a status of pending_turn_end, applying, applied or failed')
+    rid, st = ack['request_id'], ack['status']
+    vals = {}
+    for name, limit in (('model', 128), ('effort', 32), ('error', 240)):
+      if ack.get(name) is not None and not isinstance(ack[name], str):
+        raise ApiError(422, 'bad_model_ack', f'{name} must be a string or null')
+      vals[name] = _clip(ack.get(name), limit)
+    row = c.execute('SELECT * FROM agent_model_config WHERE principal_id=?', (pid,)).fetchone()
+    if row is None or row['request_id'] != rid:
+      raise ApiError(409, 'stale_request', 'this request was replaced or never existed',
+                     current=row['request_id'] if row is not None else None)
+    cur = row['status']
+    if cur == st:
+      return self._model_config_view(row)            # a repeated ack (lost response) changes nothing
+    if cur in ('applied', 'failed', 'cancelled') or MODEL_CONFIG_RANK[st] < MODEL_CONFIG_RANK.get(cur, 0):
+      raise ApiError(409, 'invalid_transition', f'a {cur} request cannot move to {st}', current_status=cur)
+    applied = st == 'applied'
+    c.execute('UPDATE agent_model_config SET status=?, error=?, acked_at=?, updated_at=?, applied_model=?, '
+              'applied_effort=? WHERE principal_id=?',
+              (st, vals['error'] if st == 'failed' else None, now, now,
+               (vals['model'] or row['desired_model']) if applied else None,
+               (vals['effort'] or row['desired_effort']) if applied else None, pid))
+    self.events.append(c, 'principal', id=pid, action='model_config_updated', request_id=rid, status=st)
+    return self._model_config_view(
+      c.execute('SELECT * FROM agent_model_config WHERE principal_id=?', (pid,)).fetchone())
+
+  def ack_model_config(self, principal, data):
+    now = self.now()
+    with self.db.tx() as c:
+      view = self._ack_model_config(c, principal['id'], data, now)
+      control = self._model_control(c, principal['id'])
+    self.events.notify()
+    return {'model_config': view, 'model_control': control}
 
   def hold_principal(self, pid, hold, reason=None):
     now = self.now()

@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 
-from . import activity, procwatch, status, store
+from . import activity, model_adapter, procwatch, status, store
 from .client import Client, LyraError
 from .telemetry import host_metrics
 
@@ -61,6 +61,7 @@ def run(handle, once=False):
   store.write_json(store.daemon_pid_path(handle), {'pid': os.getpid(), 'claude_pid': pid,
                                                    'started_at': time.time()})
   _log(handle, f'daemon start pid={os.getpid()} claude_pid={pid}')
+  models = model_adapter.ModelControl(handle, cfg, log=lambda msg: _log(handle, msg))
   stop = {'flag': False}
   signal.signal(signal.SIGTERM, lambda *_a: stop.update(flag=True))
   while not stop['flag']:
@@ -74,14 +75,23 @@ def run(handle, once=False):
     if store.revoked_path(handle).exists():
       break
     if not store.paused_path(handle).exists():
+      payload = models.decorate(checkin_payload(handle, cfg, pid))
+      resp = None
       try:
-        client.checkin(checkin_payload(handle, cfg, pid))
+        resp = client.checkin(payload)
       except LyraError as e:
         if e.status in (401, 403):
           store.touch(store.revoked_path(handle))
           _log(handle, f'credential rejected ({e.code}); exiting')
           break
+        if e.code == 'bad_model_catalog':
+          models.catalog_rejected()
         _log(handle, f'check-in failed: {e}')
+      if resp is not None:
+        try:
+          models.after_checkin(client, resp, payload['status'].get('busy'), 'model_catalog' in payload)
+        except Exception as e:  # noqa: BLE001  model control must never stop presence
+          _log(handle, f'model control error: {e!r}')
     if once:
       break
     for _ in range(interval * 2):
