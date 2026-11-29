@@ -738,18 +738,27 @@ mark.hit { color: inherit; background: light-dark(rgba(250, 204, 21, .4), rgba(2
 .avatar-row .avatar + .avatar { margin-left: -6px; }
 .avatar-row .avatar { box-shadow: 0 0 0 2px var(--card); }
 .task { display: grid; grid-template-columns: 4.2rem minmax(0, 1fr) auto; align-items: center; gap: .3rem .7rem;
-  grid-template-areas: "prio title side" ". desc desc" ". who who"; padding: .55rem .2rem; border-bottom: 1px solid var(--line); }
+  grid-template-areas: "prio title side" ". now now" ". desc desc" ". who who"; padding: .55rem .2rem; border-bottom: 1px solid var(--line); }
 .task .prio { grid-area: prio; justify-self: start; }
 .task-title { grid-area: title; font-weight: 600; font-size: .92rem; overflow-wrap: anywhere; }
 .task-side { grid-area: side; display: flex; align-items: center; gap: .5rem; }
 .task-desc { grid-area: desc; font-size: .8rem; color: var(--muted); display: grid; gap: .15rem; }
 .task-blocked { color: var(--bad); font-weight: 600; }
 .task-who { grid-area: who; display: flex; gap: .2rem; flex-wrap: wrap; }
+/* Stage 5F: the current-work line (the task's newest timeline row) and the History button. */
+.task-now { grid-area: now; display: flex; align-items: baseline; gap: .45rem; min-width: 0; font-size: .8rem; }
+.task-now-label { flex: none; font-size: .74rem; font-weight: 600; color: var(--muted); }
+.task-now-label::after { content: ":"; }
+.task-now-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.task-now-when { flex: none; color: var(--muted); font-size: .74rem; font-variant-numeric: tabular-nums; }
+.task-history { display: inline-flex; align-items: center; gap: .3rem; }
+.count-badge.is-muted { background: var(--code); color: var(--muted); }
 .task.is-cancelled .task-title { text-decoration: line-through; color: var(--muted); }
 .task.is-done .task-title { color: var(--muted); }
 .proj-toolbar > button, .proj-head-top > button { flex: none; white-space: nowrap; }
 @media (max-width: 640px) {
-  .task { grid-template-columns: 3.8rem minmax(0, 1fr) auto; grid-template-areas: "prio title title" ". desc desc" ". who side"; }
+  .task { grid-template-columns: 3.8rem minmax(0, 1fr) auto; grid-template-areas: "prio title title" ". now now" ". desc desc" ". who side"; }
+  .task-side { flex-wrap: wrap; justify-content: flex-end; }
 }
 .task:last-child { border-bottom: 0; }
 .task-side select { width: auto; min-height: 32px; padding: .2rem 1.6rem .2rem .5rem; font-size: .82rem;
@@ -1044,6 +1053,40 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
 
 /* Stage 5C: Edit name & avatar. A live preview, icon and color swatches (radio groups), a picture. */
 .avatar-sheet { width: min(460px, calc(100vw - 2rem)); }
+/* Stage 5F: the task history dialog, a timeline (oldest first, the newest marked Current) and an Add form. */
+.history-sheet { width: min(620px, calc(100vw - 2rem)); }
+.history-sheet .sheet-form { max-height: min(86vh, 820px); grid-template-rows: auto minmax(0, 1fr) auto auto; }
+.th-head { display: grid; gap: .15rem; }
+.th-head .pane-title { margin: 0; }
+.th-head p { margin: 0; font-size: .84rem; overflow-wrap: anywhere; }
+.th-list { list-style: none; margin: 0; padding: .2rem .2rem .2rem 0; display: grid; gap: 0; align-content: start; min-height: 6rem;
+  max-height: 46vh; overflow-y: auto; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.th-list:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.th-item { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: .6rem; padding: .6rem 0; position: relative; }
+.th-item + .th-item { border-top: 1px dashed var(--line); }
+.th-item::before { content: ""; position: absolute; left: 8px; top: 0; bottom: 0; width: 2px; background: var(--line); }
+.th-item:first-child::before { top: 1.05rem; }
+.th-item:last-child::before { bottom: calc(100% - 1.05rem); }
+.th-dot { position: relative; z-index: 1; width: 12px; height: 12px; margin: .3rem 0 0 3px; border-radius: 50%;
+  background: var(--raised); border: 2px solid var(--line-strong); }
+.th-item.is-milestone .th-dot { border-color: var(--accent); }
+.th-item.is-blocked .th-dot { border-color: var(--bad); }
+.th-item.is-current .th-dot { background: var(--accent); border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+.th-item.is-current .th-body { background: var(--info-wash); border-radius: 10px; padding: .45rem .6rem; margin-right: .2rem; }
+.th-body { display: grid; gap: .2rem; min-width: 0; }
+.th-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .45rem; font-size: .74rem; color: var(--muted); }
+.th-meta time { font-variant-numeric: tabular-nums; }
+.th-status { font-weight: 600; }
+.th-summary { margin: 0; font-size: .9rem; font-weight: 600; overflow-wrap: anywhere; }
+.th-detail { margin: 0; font-size: .82rem; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.th-actor { font-size: .76rem; color: var(--muted); }
+.th-empty { padding: 1rem .2rem; color: var(--muted); font-size: .86rem; }
+.th-form { display: grid; gap: .55rem; }
+.th-form h3 { margin: .2rem 0 0; }
+.th-form textarea { resize: vertical; min-height: 3.2rem; }
+.th-kind-row { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; font-size: .82rem; }
+.mode-seg.th-kind { grid-template-columns: repeat(3, auto); }
 .av-preview { display: flex; align-items: center; gap: .8rem; padding: .6rem .7rem; border: 1px solid var(--line);
   border-radius: 12px; background: var(--bg); }
 .av-preview-face { display: inline-grid; place-items: center; flex: none; }

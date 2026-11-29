@@ -1118,4 +1118,44 @@
     assert.ok(!keep.has(1), 'a zero count is not a read in flight: the old record goes');
     assert.ok(keep.has(2), 'a young record (10 ms) stays');
   });
+
+  test('board: task timeline order, current entry, merges and kind labels', function () {
+    var e = function (id, kind, summary) { return { id: id, kind: kind, summary: summary, created_at: 100 + id }; };
+    var rows = LB.timeline([e(3, 'milestone', 'QA sign-off'), e(1, 'created', 'Initial build'), null, { id: null },
+      e(2, 'note', 'Requested fixes')]);
+    assert.deep(rows.map(function (r) { return r.entry.summary + (r.current ? '*' : ''); }),
+      ['Initial build', 'Requested fixes', 'QA sign-off*'], 'oldest first, the newest is current, blanks dropped');
+    assert.deep(LB.timeline([]), []);
+    assert.deep(LB.timeline(null), []);
+    var list = [e(1, 'created', 'a'), e(2, 'note', 'b')];
+    var merged = LB.mergeHistory(list, e(4, 'milestone', 'Deployed live'));
+    assert.deep(merged.map(function (x) { return x.id; }), [1, 2, 4]);
+    assert.eq(list.length, 2, 'the input is not mutated');
+    var replaced = LB.mergeHistory(merged, { id: '2', kind: 'note', summary: 'b2' });
+    assert.deep(replaced.map(function (x) { return x.summary; }), ['a', 'b2', 'Deployed live'], 'same id (string or number) replaces');
+    assert.deep(LB.mergeHistory(null, e(1, 'created', 'x')).length, 1);
+    assert.eq(LB.historyKindLabel('milestone'), 'Milestone');
+    assert.eq(LB.historyKindLabel('assignees'), 'Assignees');
+    assert.eq(LB.historyKindLabel('__proto__'), 'Update', 'unknown kinds (even prototype keys) read "Update"');
+    assert.eq(LB.historyKindLabel('constructor'), 'Update');
+  });
+
+  test('board: milestone form limits, History button label and the current-work line', function () {
+    assert.deep(LB.HISTORY_LIMITS, { summary: 240, detail: 2000 });
+    assert.eq(LB.milestoneProblem('  ', ''), 'Write a short summary first.');
+    assert.eq(LB.milestoneProblem(null), 'Write a short summary first.');
+    assert.eq(LB.milestoneProblem(' QA sign-off ', ''), '');
+    assert.eq(LB.milestoneProblem('x'.repeat(240), 'y'.repeat(2000)), '', 'both limits are inclusive');
+    assert.eq(LB.milestoneProblem('x'.repeat(241)), 'The summary is 241 characters; 240 at most.');
+    assert.eq(LB.milestoneProblem('ok', 'y'.repeat(2001)), 'The detail is 2001 characters; 2000 at most.');
+    assert.deep(LB.historyButton(0, 'Ship it'), { count: null, label: 'History of Ship it: 0 entries' });
+    assert.deep(LB.historyButton(1, 'Ship it'), { count: 1, label: 'History of Ship it: 1 entry' });
+    assert.deep(LB.historyButton('5', ''), { count: 5, label: 'History of this task: 5 entries' });
+    assert.deep(LB.historyButton(undefined, 'T'), { count: null, label: 'History of T: 0 entries' });
+    assert.eq(LB.currentWork({}), null, 'a legacy task has no line');
+    assert.eq(LB.currentWork({ current_work: null }), null);
+    assert.eq(LB.currentWork({ current_work: { summary: '   ' } }), null);
+    assert.deep(LB.currentWork({ current_work: { summary: ' Deployed live ', created_at: 42, kind: 'status' } }),
+      { summary: 'Deployed live', at: 42, kind: 'status' });
+  });
 })(typeof window !== 'undefined' ? window : globalThis);

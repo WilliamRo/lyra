@@ -11,7 +11,7 @@ import sqlite3
 import threading
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 def _schema_sql():
@@ -155,6 +155,12 @@ class Database:
           "SELECT cv.id, p.pm_principal_id FROM conversations cv "
           "JOIN projects p ON p.id = cv.project_id WHERE cv.kind='task' AND p.pm_principal_id IS NOT NULL;"
           "UPDATE meta SET value='6' WHERE key='schema_version'; COMMIT;"
+        )
+        v = 6
+      if v == 6:
+        # v7 is additive: the task_history table and its index (CREATE ... IF NOT EXISTS in schema.sql).
+        self.conn.executescript(
+          'BEGIN;' + _schema_sql() + "UPDATE meta SET value='7' WHERE key='schema_version'; COMMIT;"
         )
       elif v > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {v} is newer than this server ({SCHEMA_VERSION})')

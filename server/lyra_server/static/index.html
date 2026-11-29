@@ -400,6 +400,35 @@
     </form>
   </dialog>
 
+  <dialog id="task-history-dialog" class="sheet history-sheet" aria-labelledby="th-title" aria-describedby="th-task">
+    <div class="sheet-form">
+      <div class="th-head">
+        <h2 id="th-title" class="pane-title">Task history</h2>
+        <p id="th-task" class="muted"></p>
+      </div>
+      <ol id="th-list" class="th-list" tabindex="0" aria-label="Timeline, oldest first" aria-busy="false"></ol>
+      <p id="th-status" class="muted note" role="status" aria-live="polite"></p>
+      <form id="th-form" class="th-form" aria-labelledby="th-add-title" novalidate>
+        <h3 id="th-add-title">Add to the timeline</h3>
+        <label>Summary <input id="th-summary" maxlength="240" autocomplete="off" placeholder="QA sign-off"></label>
+        <label>Detail (optional) <textarea id="th-detail" rows="2" maxlength="2000" placeholder="What changed, links, numbers"></textarea></label>
+        <div class="th-kind-row">
+          <span id="th-kind-label" class="muted">Kind</span>
+          <div id="th-kind" class="mode-seg th-kind" role="radiogroup" aria-labelledby="th-kind-label">
+            <button type="button" class="seg-btn" role="radio" data-kind="milestone" aria-checked="true" tabindex="0">Milestone</button>
+            <button type="button" class="seg-btn" role="radio" data-kind="status" aria-checked="false" tabindex="-1">Status</button>
+            <button type="button" class="seg-btn" role="radio" data-kind="note" aria-checked="false" tabindex="-1">Note</button>
+          </div>
+        </div>
+        <p id="th-error" class="error" role="alert"></p>
+        <div class="sheet-actions">
+          <button type="button" class="ghost" data-close>Close</button>
+          <button type="submit" class="primary" id="th-add">Add</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
   <dialog id="avatar-dialog" class="sheet form-sheet avatar-sheet" aria-labelledby="avatar-dialog-title">
     <form id="avatar-form" class="sheet-form" novalidate>
       <h2 id="avatar-dialog-title" class="pane-title">Edit name &amp; avatar</h2>

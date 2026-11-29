@@ -1092,6 +1092,156 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  # --- Stage 5F: task timeline -----------------------------------------------------------------
+
+  TIMELINE = ['Initial build', 'Independent QA review', 'Requested fixes', 'QA sign-off', 'Deployed live']
+
+  def task_ids(self):
+    tasks = self.board.owner.call('GET', '/api/v1/projects')['projects']
+    route = next(p for p in tasks if p['name'] == 'Route audit')
+    by_title = {t['title']: t['id'] for t in route['tasks']}
+    return by_title['Segment-wise static path checks'], by_title['Write QA checklist']
+
+  def open_route_audit(self, chrome):
+    chrome.navigate(self.proxy.base + '/')
+    chrome.wait_for("!document.getElementById('main').hidden && document.getElementById('live').classList.contains('on')"
+                    " && document.querySelectorAll('.conv-row').length >= 5", timeout=20)
+    chrome.eval("document.querySelector('[data-tab=\"projects\"]').click(), true")
+    chrome.wait_for("document.querySelectorAll('.proj-card').length >= 2", timeout=5)
+    chrome.eval("[...document.querySelectorAll('.proj-card')].find((x) => x.textContent.includes('Route audit')).click(), true")
+    chrome.eval("(() => { const f = [...document.querySelectorAll('.proj-toolbar .filter')].find((x) => x.textContent.startsWith('All'));"
+                " if (f && f.getAttribute('aria-pressed') !== 'true') f.click(); return true; })()")
+    chrome.wait_for("document.querySelectorAll('.task').length >= 6", timeout=5)
+
+  def type_text(self, chrome, text):
+    chrome.send('Input.insertText', {'text': text})
+
+  def history_rows(self, chrome):
+    return chrome.eval("[...document.querySelectorAll('#th-list .th-item')].map((li) => li.querySelector('.th-summary').textContent"
+                       " + (li.classList.contains('is-current') ? '*' : ''))")
+
+  def test_task_history_card_line_modal_milestones_live_updates_and_races(self):
+    timeline_task, legacy = self.task_ids()
+    with self.board.app.db.tx() as c:                     # a task from before v7: no timeline rows at all
+      c.execute('DELETE FROM task_history WHERE task_id=?', (legacy,))
+    card = lambda tid, sel: f"document.querySelector('.task[data-task-id=\"{tid}\"] {sel}')"
+    focused = "(() => { const a = document.activeElement; return a ? (a.id || a.dataset.act || a.dataset.kind || a.tagName) : null; })()"
+    for theme in ('light', 'dark'):
+      with self.subTest(theme=theme):
+        with self.board.app.db.tx() as c:                 # each theme starts from the seeded story
+          c.execute("DELETE FROM task_history WHERE task_id=? AND summary IN ('Post-deploy check', 'Rollback drill')",
+                    (timeline_task,))
+        chrome = Chrome().open_page(1440, 900)
+        try:
+          chrome.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
+          self.open_route_audit(chrome)
+          # i. Cards: the current-work line and the History count; a legacy task shows neither.
+          self.assertEqual(chrome.eval(card(timeline_task, '.task-now-text') + '.textContent'), self.TIMELINE[-1])
+          self.assertEqual(chrome.eval(card(timeline_task, '.task-now-label') + '.textContent'), 'Current work')
+          self.assertEqual(chrome.eval(card(timeline_task, '[data-act="history"]') + ".getAttribute('aria-label')"),
+                           'History of Segment-wise static path checks: 5 entries')
+          self.assertEqual(chrome.eval(card(timeline_task, '[data-act="history"] .count-badge') + '.textContent'), '5')
+          self.assertIsNone(chrome.eval(card(legacy, '.task-now')))
+          self.assertIsNone(chrome.eval(card(legacy, '[data-act="history"] .count-badge')))
+          # ii. The dialog: oldest first, the newest marked Current, focus in Summary, scrolled to the newest.
+          chrome.eval(card(timeline_task, '[data-act="history"]') + '.click(), true')
+          chrome.wait_for("document.querySelectorAll('#th-list .th-item').length === 5", timeout=5)
+          self.assertEqual(self.history_rows(chrome), self.TIMELINE[:-1] + [self.TIMELINE[-1] + '*'])
+          self.assertEqual(chrome.eval("document.querySelector('#th-list .is-current .th-current').textContent"), 'Current')
+          self.assertEqual(chrome.eval("[...document.querySelectorAll('#th-list .th-actor-name')].map((a) => a.textContent)"),
+                           ['Owner', 'Owner', 'Owner', 'Dario', 'Owner'])
+          self.assertEqual(chrome.eval(focused), 'th-summary')
+          self.assertTrue(chrome.eval("(() => { const l = document.getElementById('th-list'); return l.scrollHeight - l.scrollTop - l.clientHeight < 2; })()"))
+          # iii. An empty summary is refused without a request.
+          posts = lambda: [e for e in self.proxy.qa.log if e['method'] == 'POST' and e['path'] == f'/api/v1/tasks/{timeline_task}/history']
+          sent = len(posts())
+          self.press(chrome, 'Enter', 'Enter', 13, '\r')
+          self.assertEqual(chrome.eval("document.getElementById('th-error').textContent"), 'Write a short summary first.')
+          self.assertEqual(len(posts()), sent)
+          # iv. Keyboard only: Summary, Down to Detail, Down to Kind, Right to Status, Down to Close, Right to Add, Enter.
+          self.type_text(chrome, 'Post-deploy check')
+          self.raw(chrome, 'ArrowDown', 'ArrowDown', 40)
+          self.assertEqual(chrome.eval(focused), 'th-detail')
+          self.type_text(chrome, 'Latency back to baseline.')
+          self.raw(chrome, 'ArrowDown', 'ArrowDown', 40)
+          self.assertEqual(chrome.eval(focused), 'milestone')
+          self.raw(chrome, 'ArrowRight', 'ArrowRight', 39)
+          self.assertEqual(chrome.eval(focused), 'status')
+          self.assertEqual(chrome.eval("document.getElementById('th-add').textContent"), 'Add status')
+          self.raw(chrome, 'ArrowDown', 'ArrowDown', 40)
+          self.raw(chrome, 'ArrowRight', 'ArrowRight', 39)
+          self.assertEqual(chrome.eval(focused), 'th-add')
+          self.press(chrome, 'Enter', 'Enter', 13, '\r')
+          chrome.wait_for("document.querySelectorAll('#th-list .th-item').length === 6", timeout=5)
+          self.assertEqual(self.history_rows(chrome)[-1], 'Post-deploy check*')
+          self.assertEqual(chrome.eval("[document.getElementById('th-summary').value, document.getElementById('th-detail').value]"), ['', ''])
+          self.assertEqual(chrome.eval(focused), 'th-summary', 'ready for the next line')
+          last = self.board.owner.call('GET', f'/api/v1/tasks/{timeline_task}/history')['history'][-1]
+          self.assertEqual((last['kind'], last['summary'], last['detail']), ('status', 'Post-deploy check', 'Latency back to baseline.'))
+          self.assertEqual(len(posts()), sent + 1)
+          chrome.wait_for(card(timeline_task, '.task-now-text') + ".textContent === 'Post-deploy check'", timeout=5)
+          # v. Live: Dario adds a line while the owner is typing; the list updates, the text, focus and caret stay.
+          self.type_text(chrome, 'Unsaved draft')
+          self.board.agents['dario'].call('POST', f'/api/v1/tasks/{timeline_task}/history', {'summary': 'Rollback drill'})
+          chrome.wait_for("document.querySelectorAll('#th-list .th-item').length === 7", timeout=6)
+          self.assertEqual(self.history_rows(chrome)[-1], 'Rollback drill*')
+          self.assertEqual(chrome.eval("(() => { const s = document.getElementById('th-summary');"
+                                       " return [s.value, document.activeElement === s, s.selectionStart]; })()"),
+                           ['Unsaved draft', True, len('Unsaved draft')])
+          chrome.wait_for(card(timeline_task, '.task-now-text') + ".textContent === 'Rollback drill'", timeout=6)
+          self.assertEqual(chrome.eval(card(timeline_task, '[data-act="history"] .count-badge') + '.textContent'), '7')
+          # vi. Escape closes and returns to the card's History button.
+          self.raw(chrome, 'Escape', 'Escape', 27)
+          back = ("(() => { const a = document.activeElement; const t = a && a.closest('.task');"
+                  " return t ? t.dataset.taskId + ':' + a.dataset.act : null; })()")
+          chrome.wait_for(f"!document.getElementById('task-history-dialog').open && {back} === '{timeline_task}:history'", timeout=3)
+          # vii. Race: a slow read for one task never lands in the dialog opened for another.
+          path = f'/api/v1/tasks/{timeline_task}/history'
+          self.proxy.qa.stall.append({'path': path, 'ms': 1500, 'count': 1})
+          chrome.eval(card(timeline_task, '[data-act="history"]') + '.click(), true')
+          self.raw(chrome, 'Escape', 'Escape', 27)
+          chrome.eval(card(legacy, '[data-act="history"]') + '.click(), true')
+          chrome.wait_for("document.querySelector('#th-list .th-empty') && document.querySelector('#th-list .th-empty').textContent.startsWith('No history yet')",
+                          timeout=5)
+          time.sleep(1.8)
+          self.assertEqual(chrome.eval("document.querySelectorAll('#th-list .th-item').length"), 0, 'the stale answer was dropped')
+          self.assertTrue(chrome.eval("document.getElementById('th-task').textContent.startsWith('Write QA checklist')"))
+          self.raw(chrome, 'Escape', 'Escape', 27)
+          chrome.wait_for(f"{back} === '{legacy}:history'", timeout=3)
+          self.assertEqual(chrome.console_problems(), [])
+        finally:
+          chrome.close()
+
+  def test_task_history_on_a_360_px_phone(self):
+    timeline_task, _legacy = self.task_ids()
+    chrome = Chrome().open_page(360, 780, mobile=True, dpr=2)
+    try:
+      chrome.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': 'dark'}]})
+      self.open_route_audit(chrome)
+      btn = f"document.querySelector('.task[data-task-id=\"{timeline_task}\"] [data-act=\"history\"]')"
+      self.assertGreaterEqual(chrome.eval(f"{btn}.getBoundingClientRect().height"), 43.5)
+      self.assertTrue(chrome.eval("document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1"))
+      chrome.eval(f"{btn}.scrollIntoView({{ block: 'center' }}), {btn}.click(), true")
+      chrome.wait_for("document.querySelectorAll('#th-list .th-item').length === 5", timeout=5)
+      box = chrome.eval("(() => { const r = document.getElementById('task-history-dialog').getBoundingClientRect();"
+                        " return [r.left, r.right, r.top, r.bottom, innerWidth, innerHeight]; })()")
+      self.assertTrue(box[0] >= 0 and box[1] <= box[4] and box[2] >= 0 and box[3] <= box[5], box)
+      for sel in ('#th-add', '#th-form [data-close]', '#th-kind [data-kind="note"]', '#th-summary'):
+        self.assertGreaterEqual(chrome.eval(f"document.querySelector('{sel}').getBoundingClientRect().height"), 43.5, sel)
+      self.assertTrue(chrome.eval("[...document.querySelectorAll('#task-history-dialog *')].every((el) => {"
+                                  " const r = el.getBoundingClientRect(), d = document.getElementById('task-history-dialog').getBoundingClientRect();"
+                                  " return r.width === 0 || (r.left >= d.left - 1 && r.right <= d.right + 1); })"), 'nothing crosses the dialog')
+      self.type_text(chrome, 'Phone check')
+      chrome.eval("document.querySelector('#th-kind [data-kind=\"note\"]').click(), document.getElementById('th-add').click(), true")
+      chrome.wait_for("document.querySelectorAll('#th-list .th-item').length === 6", timeout=5)
+      self.assertEqual(self.history_rows(chrome)[-1], 'Phone check*')
+      self.assertEqual(chrome.eval("document.querySelector('#th-list .is-current .th-kind-pill').textContent"), 'Note')
+      chrome.eval("document.querySelector('#task-history-dialog [data-close]').click(), true")
+      chrome.wait_for(f"!document.getElementById('task-history-dialog').open && document.activeElement === {btn}", timeout=3)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_visual_qa_screenshots(self):
     keep = os.environ.get('LYRA_QA_SHOTS')
     out = keep or tempfile.mkdtemp(prefix='lyra-shots-', dir=os.environ.get('LYRA_TEST_TMP'))
@@ -1118,10 +1268,12 @@ class WiredBoardTests(unittest.TestCase):
                    # Stage 5C
                    'desktop-avatar-dialog', 'phone360-avatar-dialog',
                    # Stage 5E
-                   'desktop-reactions', 'desktop-msg-menu', 'mobile-reactions'):
+                   'desktop-reactions', 'desktop-msg-menu', 'mobile-reactions',
+                   # Stage 5F
+                   'desktop-task-current-work', 'desktop-task-history', 'phone360-task-history'):
         self.assertIn(f'{view}-{theme}.png', names)
     self.assertIn('favicon-sizes.png', names)
-    self.assertEqual(len(paths), 107)
+    self.assertEqual(len(paths), 113)
     for p in paths:
       data = Path(p).read_bytes()
       self.assertTrue(data.startswith(b'\x89PNG') and len(data) > 10_000, p)

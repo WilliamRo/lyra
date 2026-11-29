@@ -287,6 +287,19 @@ CREATE TABLE IF NOT EXISTS task_assignees (
   assigned_at REAL NOT NULL,
   PRIMARY KEY (task_id, principal_id)
 );
+-- v7: a task's timeline (created, status, blocked, assignees, milestone, note); the newest row is its
+-- current work.
+CREATE TABLE IF NOT EXISTS task_history (
+  id INTEGER PRIMARY KEY,
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  kind TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  detail TEXT,
+  status TEXT,
+  actor_principal_id INTEGER REFERENCES principals(id),
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_task_history_task ON task_history(task_id, id);
 CREATE TABLE IF NOT EXISTS host_aliases (
   host TEXT PRIMARY KEY,
   display_name TEXT NOT NULL,
