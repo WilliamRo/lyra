@@ -1944,6 +1944,69 @@ class StageFiveBackendTests(ServerCase):
     self.assertEqual(by_peer[peers[1].pid]['last']['excerpt'], '[Image]')
     self.assertEqual([m['kind'] for m in by_peer[peers[2].pid]['members']], ['owner', 'agent'])
 
+  def test_new_job_does_not_revive_stopped_work(self):
+    o = self.owner()
+    a = self.agent(o, 'jobber')
+    def deliver(body):
+      m = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': body})['message']
+      lease = self.claim(a)['lease_id']
+      self.api(a, 'POST', f'deliveries/{lease}/delivered')
+      return m['id']
+    def progress(mid):
+      return self.app.message_view(mid)['progress']
+    first = deliver('job A')
+    self.api(a, 'PUT', f'messages/{first}/progress', {'phase': 'working', 'summary': 'on A'})
+    self.clock.advance(1)
+    stop = self.clock()
+    self.checkin(a, status={'busy': False, 'activity': {'state': 'idle', 'since': stop, 'idle_source': 'stop'}})
+    self.assertIsNone(progress(first))
+    self.clock.advance(5)
+    second = deliver('job B')
+    start = self.clock()
+    self.checkin(a, status={'busy': True, 'activity': {'state': 'busy', 'since': start, 'turn_started_at': start}})
+    # i. Starting B must not revive the stopped work on A.
+    self.assertIsNone(progress(first))
+    self.assertEqual(progress(second)['phase'], 'thinking')
+    page = self.api(o, 'GET', f"conversations/{self.app.message_view(first)['conversation_id']}/messages")
+    self.assertEqual([x['progress'] and x['progress']['phase'] for x in page['messages']
+                      if x['id'] in (first, second)], [None, 'thinking'])
+    # ii. An explicit update can still reactivate A.
+    self.api(a, 'PUT', f'messages/{first}/progress', {'phase': 'working', 'summary': 'back on A'})
+    self.assertEqual(progress(first)['phase'], 'working')
+    for mid in (first, second):
+      self.api(a, 'PUT', f'messages/{mid}/progress', {'phase': 'done'})
+
+  def test_stopped_group_recipient_keeps_the_other_question_visible(self):
+    o = self.owner()
+    alpha, beta = self.agent(o, 'qalpha'), self.agent(o, 'qbeta')
+    project = self.api(o, 'POST', 'projects', {'name': 'Stage5B QA', 'member_ids': [alpha.pid, beta.pid]})['project']
+    m = self.api(o, 'POST', f"conversations/{project['conversation_id']}/messages",
+                 {'body': 'Review this @qalpha and @qbeta'})['message']
+    self.assertEqual({d['handle'] for d in m['deliveries']}, {'qalpha', 'qbeta'})
+    for agent in (alpha, beta):
+      got = self.claim(agent)
+      self.assertEqual(got['message']['id'], m['id'])
+      self.api(agent, 'POST', f"deliveries/{got['lease_id']}/delivered")
+    path = f"messages/{m['id']}/progress"
+    self.api(alpha, 'PUT', path, {'phase': 'input_required', 'summary': 'which branch?'})
+    self.clock.advance(2)
+    self.api(beta, 'PUT', path, {'phase': 'working', 'summary': 'reviewing'})
+    self.assertEqual(self.app.message_view(m['id'])['progress']['phase'], 'working')
+    self.clock.advance(1)
+    stop = self.clock()
+    self.checkin(beta, status={'busy': False, 'activity': {'state': 'idle', 'since': stop, 'idle_source': 'stop'}})
+    # i. Beta's stopped update drops out; Alpha's pending question is what the message shows.
+    self.assertEqual(self.app.message_view(m['id'])['progress']['phase'], 'input_required')
+    self.assertEqual(self.app.presence_view(alpha.pid)['effective_status'], 'needs_input')
+    page = self.api(o, 'GET', f"conversations/{project['conversation_id']}/messages")
+    self.assertEqual(next(x for x in page['messages'] if x['id'] == m['id'])['progress']['phase'], 'input_required')
+    # ii. Same answer when only the time rule applies (stop not yet closed in the table).
+    self.app.db.conn.execute("UPDATE delivery_progress SET phase='working', updated_at=? WHERE message_id=? "
+                             'AND recipient_id=?', (stop - 1, m['id'], beta.pid))
+    self.assertEqual(self.app.message_view(m['id'])['progress']['phase'], 'input_required')
+    self.api(alpha, 'PUT', path, {'phase': 'done'})
+    self.api(beta, 'PUT', path, {'phase': 'done'})
+
   def test_manual_cleanup_keeps_unsent_uploads(self):
     o = self.owner()
     self.upload(o, 'unsent.png')

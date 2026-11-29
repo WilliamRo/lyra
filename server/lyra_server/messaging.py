@@ -607,6 +607,35 @@ class MessagingMixin:
       [m['id'] for m in msgs], head=recipients, c=c)
     return {r['id']: int(r['pos']) for r in rows}
 
+  def close_stopped_progress(self, c, pid, before, now):
+    """Close this agent's thinking/working progress from a turn that ended before `before`.
+
+    Called when a check-in reports an explicit stop, so a later job cannot revive
+    work the agent already stopped. input_required rows stay open (a question the
+    agent waits on), and any later explicit progress update reopens a row.
+    """
+    rows = c.execute("""
+      SELECT mp.message_id, m.conversation_id FROM message_progress mp
+      JOIN messages m ON m.id = mp.message_id
+      WHERE m.recipient_id=? AND mp.phase IN ('thinking', 'working') AND mp.updated_at < ?
+        AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id = m.id)
+    """, (pid, before)).fetchall()
+    for r in rows:
+      c.execute("UPDATE message_progress SET phase='done', updated_at=? WHERE message_id=?", (now, r['message_id']))
+      self.events.append(c, 'message_progress', id=r['message_id'],
+                         conversation_id=r['conversation_id'], phase='done')
+    drows = c.execute("""
+      SELECT dp.message_id, m.conversation_id FROM delivery_progress dp
+      JOIN messages m ON m.id = dp.message_id
+      WHERE dp.recipient_id=? AND dp.phase IN ('thinking', 'working') AND dp.updated_at < ?
+    """, (pid, before)).fetchall()
+    for r in drows:
+      c.execute("UPDATE delivery_progress SET phase='done', updated_at=? WHERE message_id=? AND recipient_id=?",
+                (now, r['message_id'], pid))
+      self.events.append(c, 'message_progress', id=r['message_id'],
+                         conversation_id=r['conversation_id'], recipient_id=pid, phase='done')
+    return len(rows) + len(drows)
+
   def _progress_views(self, ids, rows, batched):
     """Active progress per message: the message row, else the freshest delivery row.
 
@@ -614,31 +643,40 @@ class MessagingMixin:
     is older than progress_stale_sec, so an agent that keeps working without
     re-posting progress (tool calls, transcript writes) does not read as stale.
     """
-    picked = {}
+    # i. Gather every active candidate (the message row, or each recipient's delivery row),
+    #    drop rows left over from a turn the owner has since ended, then pick per message:
+    #    the message row, else the newest remaining delivery row.
+    candidates = {}
     for r in batched("SELECT message_id, phase, summary, bullets, updated_at FROM message_progress "
                      "WHERE message_id IN ({marks}) AND phase!='done'", ids):
-      picked[r['message_id']] = (r, rows[r['message_id']]['recipient_id'])
-    rest = [i for i in ids if i not in picked]
+      candidates.setdefault(r['message_id'], []).append((0, r, rows[r['message_id']]['recipient_id']))
+    rest = [i for i in ids if i not in candidates]
     if rest:
       for r in batched("SELECT message_id, recipient_id, phase, summary, bullets, updated_at FROM delivery_progress "
-                       "WHERE message_id IN ({marks}) AND phase!='done' "
-                       'ORDER BY message_id, updated_at DESC, recipient_id', rest):
-        picked.setdefault(r['message_id'], (r, r['recipient_id']))
-    if not picked:
+                       "WHERE message_id IN ({marks}) AND phase!='done'", rest):
+        candidates.setdefault(r['message_id'], []).append((1, r, r['recipient_id']))
+    if not candidates:
       return {}
-    owners = list({owner for _r, owner in picked.values()})
+    owners = list({owner for cands in candidates.values() for _k, _r, owner in cands})
     presence = {r['principal_id']: r for r in batched(
       'SELECT principal_id, status, activity_state, activity_since, last_activity_at FROM presence '
       'WHERE principal_id IN ({marks})', owners)}
     now = self.now()
     stale_sec = self.settings.progress_stale_sec
-    out = {}
-    for mid, (r, owner) in picked.items():
+
+    def eligible(r, owner):
       pr = presence.get(owner)
-      # i. Progress left over from a turn the agent has since ended is not shown (same rule as presence).
-      if pr is not None and progress_left_over(r['phase'], r['updated_at'], loads(pr['status'], {}).get('busy'),
-                                               pr['activity_state'], pr['activity_since'], now, stale_sec):
+      return pr is None or not progress_left_over(
+        r['phase'], r['updated_at'], loads(pr['status'], {}).get('busy'),
+        pr['activity_state'], pr['activity_since'], now, stale_sec)
+
+    out = {}
+    for mid, cands in candidates.items():
+      keep = [(kind, r, owner) for kind, r, owner in cands if eligible(r, owner)]
+      if not keep:
         continue
+      _kind, r, owner = min(keep, key=lambda k: (k[0], -k[1]['updated_at'], k[2]))
+      pr = presence.get(owner)
       ref = r['updated_at']
       act = pr['last_activity_at'] if pr is not None else None
       if isinstance(act, (int, float)) and act > ref:

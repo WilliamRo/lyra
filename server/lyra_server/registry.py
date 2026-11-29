@@ -576,6 +576,20 @@ class RegistryMixin:
       return True, 'unknown', act_since or last_at
     return True, 'idle', act_since or last_at
 
+  def _explicit_stop_boundary(self, prev, cur, now):
+    """When a check-in reports an explicit stop, the time before which work belongs to the ended turn.
+
+    activity idle with `since` gives the exact stop; a bare busy=false after a busy
+    check-in falls back to that earlier check-in, which keeps any progress posted
+    since then (for example a fresh handoff). None means no stop was reported.
+    """
+    if cur['activity_state'] == 'idle' and isinstance(cur['activity_since'], (int, float)):
+      return min(cur['activity_since'], now)
+    if prev is None or loads(cur['status'], {}).get('busy') is not False:
+      return None
+    was_busy = loads(prev['status'], {}).get('busy') is True or prev['activity_state'] == 'busy'
+    return prev['last_checkin_at'] if was_busy and prev['last_checkin_at'] else None
+
   def checkin(self, principal, data):
     now = self.now()
     pid = principal['id']
@@ -596,6 +610,9 @@ class RegistryMixin:
       if isinstance(data.get('control'), dict):
         self.upsert_agent_control(c, pid, data['control'], now)
       cur = c.execute('SELECT * FROM presence WHERE principal_id=?', (pid,)).fetchone()
+      stop_at = self._explicit_stop_boundary(prev, cur, now)
+      if stop_at is not None:
+        self.close_stopped_progress(c, pid, stop_at, now)
       active = self._active_progress_row(c, pid)
       stale_waiting = self._has_stale_waiting(c, pid, now)
       online_eff, eff, eff_since = self._derive_presence(cur, now, active, stale_waiting=stale_waiting)
