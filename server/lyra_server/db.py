@@ -170,14 +170,15 @@ class Database:
         # Pre-release v7 databases may lack the confirmed model columns.
         cols = {r[1] for r in self.conn.execute('PRAGMA table_info(agent_model_config)')}
         missing = [c for c in ('confirmed_model', 'confirmed_effort') if c not in cols]
-        if missing:
-          # Their applied rows predate the columns: the applied model/effort was the confirmed one.
-          self.conn.executescript('BEGIN;' + ''.join(
-            f'ALTER TABLE agent_model_config ADD COLUMN {c} TEXT;' for c in missing) +
-            "UPDATE agent_model_config SET confirmed_model=applied_model, confirmed_effort=applied_effort "
-            "WHERE status='applied' AND confirmed_model IS NULL AND confirmed_effort IS NULL "
-            "AND (applied_model IS NOT NULL OR applied_effort IS NOT NULL);"
-            'COMMIT;')
+        # Applied rows from before the columns were filled (any earlier v7 build) carry their
+        # confirmed model/effort in applied_*; idempotent, so it runs on every start.
+        self.conn.executescript('BEGIN;' + ''.join(
+          f'ALTER TABLE agent_model_config ADD COLUMN {c} TEXT;' for c in missing) +
+          "UPDATE agent_model_config SET confirmed_model=COALESCE(confirmed_model, applied_model), "
+          "confirmed_effort=COALESCE(confirmed_effort, applied_effort) WHERE status='applied' "
+          "AND (confirmed_model IS NULL OR confirmed_effort IS NULL) "
+          "AND (applied_model IS NOT NULL OR applied_effort IS NOT NULL);"
+          'COMMIT;')
       if v > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {v} is newer than this server ({SCHEMA_VERSION})')
 

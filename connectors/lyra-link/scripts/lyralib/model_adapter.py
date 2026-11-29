@@ -20,6 +20,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -32,10 +33,13 @@ from .client import LyraError
 
 CATALOG_TIMEOUT_SEC = 20
 # Under the turn lock a prompt waits for these (activity.TURN_LOCK_WAIT_SEC = 40 s, the
-# UserPromptSubmit hook timeout in SKILL.md is 45 s): catalog recheck + hook + runner grace.
+# UserPromptSubmit hook timeout in SKILL.md is 45 s): catalog recheck 5 + hook 25 + runner
+# grace 3 + watchdog kill 2 = 35 s at most.
 CATALOG_RECHECK_SEC = 5
 SWITCH_TIMEOUT_SEC = 25
-RUNNER_GRACE_SEC = 5
+RUNNER_GRACE_SEC = 3
+KILL_WAIT_SEC = 2
+CONFIRM_SEC = 5                     # an unconfirmed runner gives up (without the hook) after this
 APPLYING_ACK_TIMEOUT_SEC = 5
 REDISCOVER_SEC = 600
 LEDGER_KEEP = 50
@@ -173,14 +177,63 @@ def result_record(result, desired_model, desired_effort):
   return {'ok': True, 'error': None, **applied}
 
 
+def switch_paths(work_dir, request_id):
+  """The files of one switch, fixed before the runner starts so a claim can name them."""
+  work = Path(work_dir)
+  name = re.sub(r'[^A-Za-z0-9_-]', '_', request_id or '') or secrets.token_hex(6)
+  return {k: str(work / f'{name}.{k}') for k in ('spec', 'result', 'confirm', 'hook_pid')}
+
+
+def _claim_limit():
+  return CONFIRM_SEC + SWITCH_TIMEOUT_SEC + RUNNER_GRACE_SEC + KILL_WAIT_SEC + 5
+
+
+def _alive_hook(paths_or_claim, now=None, started=None):
+  """The recorded hook pid while that hook may still be running, else None."""
+  path = paths_or_claim.get('hook_pid_path') or paths_or_claim.get('hook_pid')
+  rec = store.read_json(path) if path else None
+  pid = rec.get('pid') if isinstance(rec, dict) else None
+  if not pid:
+    return None
+  if started is not None and (now or time.time()) - started >= _claim_limit():
+    return None                       # far past any switch: the pid may belong to someone else now
+  return pid if procwatch.is_alive(pid) else None
+
+
+def kill_hook(paths_or_claim, started=None):
+  """Stop a recorded hook's process tree (its own session/process group) and wait for it."""
+  pid = _alive_hook(paths_or_claim, started=started)
+  if not pid:
+    return
+  try:
+    if os.name == 'posix':
+      os.killpg(pid, signal.SIGKILL)
+    else:
+      subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+  except OSError:
+    pass
+  deadline = time.monotonic() + KILL_WAIT_SEC
+  while procwatch.is_alive(pid) and time.monotonic() < deadline:
+    time.sleep(0.05)
+
+
+def _clear(paths, *keys):
+  for key in keys:
+    if paths.get(key):
+      Path(paths[key]).unlink(missing_ok=True)
+
+
 def apply_config(cfg, desired_model, desired_effort, request_id=None, gate=None, on_spawn=None, work_dir=None):
   """Run the configured switch hook through switch_runner.py and return {ok, error, model, effort}.
 
   The hook runs with shell=False and gets LYRA_DESIRED_MODEL, LYRA_DESIRED_EFFORT, LYRA_HANDLE
   and LYRA_REQUEST_ID (so it can be idempotent per request); its output is decoded as UTF-8
-  with replacement. The runner is started in its own session/process group and, on POSIX,
-  inherits the held turn lock (`gate.fd`). `on_spawn(runner_pid, result_path)` lets the caller
-  record the claim before waiting. With `work_dir` the result file is left for the caller.
+  with replacement. The runner starts in its own session/process group and, on POSIX, inherits
+  the held turn lock (`gate.fd`). It starts the hook only after `on_spawn(runner_pid)` has
+  recorded it: if that fails, the runner is stopped before the hook ever runs. A runner that
+  stalls past its limit is stopped together with the hook's process tree. With `work_dir` the
+  result file is left for the caller (see switch_paths).
   """
   argv = _argv(cfg.get('switch_cmd'))
   if not argv:
@@ -189,48 +242,83 @@ def apply_config(cfg, desired_model, desired_effort, request_id=None, gate=None,
          'LYRA_HANDLE': cfg.get('handle') or '', 'LYRA_REQUEST_ID': request_id or ''}
   work = Path(work_dir) if work_dir else Path(tempfile.mkdtemp(prefix='lyra-switch-'))
   work.mkdir(parents=True, exist_ok=True)
-  name = re.sub(r'[^A-Za-z0-9_-]', '_', request_id or '') or secrets.token_hex(6)
-  spec_path, result_path = work / f'{name}.spec.json', work / f'{name}.result.json'
-  result_path.unlink(missing_ok=True)
-  store.atomic_write(spec_path, json.dumps({'argv': argv, 'env': env, 'timeout': SWITCH_TIMEOUT_SEC,
-                                            'result_path': str(result_path)}))
+  paths = switch_paths(work, request_id)
+  _clear(paths, 'result', 'confirm', 'hook_pid')
+  store.atomic_write(paths['spec'], json.dumps({
+    'argv': argv, 'env': env, 'timeout': SWITCH_TIMEOUT_SEC, 'result_path': paths['result'],
+    'confirm_path': paths['confirm'], 'confirm_timeout': CONFIRM_SEC, 'hook_pid_path': paths['hook_pid']}))
+  inherit = os.name == 'posix' and gate is not None and gate.fd is not None
   if os.name == 'posix':
-    extra = {'start_new_session': True,
-             'pass_fds': (gate.fd,) if gate is not None and gate.fd is not None else ()}
+    extra = {'start_new_session': True, 'pass_fds': (gate.fd,) if inherit else ()}
   else:
     extra = {'creationflags': getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)}
+
+  def finish(record):
+    _clear(paths, 'spec', 'confirm', 'hook_pid')
+    if not work_dir:
+      shutil.rmtree(work, ignore_errors=True)
+    return record
+
   try:
-    proc = subprocess.Popen([sys.executable, '-B', str(RUNNER), str(spec_path)], stdin=subprocess.DEVNULL,
+    proc = subprocess.Popen([sys.executable, '-B', str(RUNNER), paths['spec']], stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **extra)
   except OSError as e:
-    return {'ok': False, 'error': f'switch runner did not start: {e}'[:240], 'model': None, 'effort': None}
-  if on_spawn:
-    on_spawn(proc.pid, str(result_path))
+    return finish({'ok': False, 'error': f'switch runner did not start: {e}'[:240], 'model': None,
+                   'effort': None})
+
+  def stop_runner():
+    proc.kill()
+    proc.wait()
+
+  # i. Handshake: record the runner first, only then let it start the hook.
+  try:
+    if on_spawn:
+      on_spawn(proc.pid)
+    store.atomic_write(paths['confirm'], 'confirmed')
+  except Exception as e:  # noqa: BLE001  not recorded, so it must not run
+    stop_runner()
+    return finish({'ok': False, 'error': f'switch not started: {e}'[:240], 'model': None, 'effort': None})
+  except BaseException:
+    stop_runner()
+    raise
+  if inherit:
+    gate.transfer()                     # the runner holds the lock now; never unlock it from here
+  # ii. Watchdog: a runner past its own limit is stopped together with the hook's whole tree.
   try:
     proc.wait(timeout=SWITCH_TIMEOUT_SEC + RUNNER_GRACE_SEC)
   except subprocess.TimeoutExpired:
-    proc.kill()
-    proc.wait()
-  result = store.read_json(result_path)
-  spec_path.unlink(missing_ok=True)
-  if not work_dir:
-    shutil.rmtree(work, ignore_errors=True)
+    kill_hook({'hook_pid': paths['hook_pid']})
+    stop_runner()
+    return finish({'ok': False, 'error': 'switch runner stalled; it and its hook were stopped', 'model': None,
+                   'effort': None})
+  result = store.read_json(paths['result'])
+  finish(None)
   if not isinstance(result, dict):
     return {'ok': False, 'error': 'switch runner left no result', 'model': None, 'effort': None}
   return result_record(result, desired_model, desired_effort)
 
 
 def runner_alive(claim, now=None):
-  """True while a recorded switch runner may still take effect: alive and within its time limit."""
+  """True while a recorded switch may still take effect: its runner (or, before it was recorded, a
+  runner that may still be waiting for confirmation) or its hook is alive, within the time limit."""
+  if not isinstance(claim, dict) or not isinstance(claim.get('started_at'), (int, float)):
+    return False
   now = time.time() if now is None else now
-  pid = claim.get('runner_pid') if isinstance(claim, dict) else None
-  started = claim.get('started_at') if isinstance(claim, dict) else None
-  limit = SWITCH_TIMEOUT_SEC + RUNNER_GRACE_SEC + 5
-  return bool(pid) and isinstance(started, (int, float)) and now - started < limit and procwatch.is_alive(pid)
+  age = now - claim['started_at']
+  if age >= _claim_limit():
+    return False
+  if claim.get('result_path') and Path(claim['result_path']).exists():
+    return _alive_hook(claim, now, claim['started_at']) is not None
+  pid = claim.get('runner_pid')
+  if pid and procwatch.is_alive(pid):
+    return True
+  if not pid and age < CONFIRM_SEC + RUNNER_GRACE_SEC:
+    return True
+  return _alive_hook(claim, now, claim['started_at']) is not None
 
 
 def switch_running(handle, now=None):
-  """True while any request of this handle has a live switch runner (used by turn admission)."""
+  """True while any request of this handle has a live switch (used by turn admission)."""
   ledger = (store.read_json(ledger_path(handle)) or {}) if handle else {}
   return any(rec.get('status') == 'applying' and runner_alive(rec, now) for rec in ledger.values()
              if isinstance(rec, dict))
@@ -334,9 +422,25 @@ class ModelControl:
 
   @staticmethod
   def _drop_result(claim):
-    path = claim.get('result_path') if isinstance(claim, dict) else None
-    if path:
-      Path(path).unlink(missing_ok=True)
+    for key in ('result_path', 'confirm_path', 'hook_pid_path'):
+      path = claim.get(key) if isinstance(claim, dict) else None
+      if path:
+        Path(path).unlink(missing_ok=True)
+
+  @staticmethod
+  def _others_applying(ledger, rid):
+    return [other for other, rec in ledger.items()
+            if other != rid and isinstance(rec, dict) and rec.get('status') == 'applying']
+
+  def _settle_earlier(self, client, rid, reported):
+    """Switches run one at a time per handle, across request ids and restarts: an earlier claim
+    still at applying is settled (or waited for) before any other request may start. True while
+    one is still unsettled."""
+    for other in self._others_applying(self.ledger(), rid):
+      claim = self.ledger().get(other) or {}
+      self._recover(client, other, {'desired_model': claim.get('model'), 'desired_effort': claim.get('effort')},
+                    reported)
+    return bool(self._others_applying(self.ledger(), rid))
 
   # --- directives ----------------------------------------------------------
 
@@ -367,7 +471,14 @@ class ModelControl:
       if not gate:
         return
       claim = self.ledger().get(rid) or {}
-      if claim.get('status') != 'applying' or runner_alive(claim, self._clock()):
+      if claim.get('status') != 'applying':
+        return
+      runner = claim.get('runner_pid')
+      runner_gone = (not procwatch.is_alive(runner)) if runner else (
+        self._clock() - (claim.get('started_at') or 0) >= CONFIRM_SEC + RUNNER_GRACE_SEC)
+      if runner_gone:
+        kill_hook(claim, started=claim.get('started_at'))   # its runner died, so the hook is unwatched
+      if runner_alive(claim, self._clock()):
         return
       model, effort = req.get('desired_model'), req.get('desired_effort')
       result = store.read_json(claim['result_path']) if claim.get('result_path') else None
@@ -411,6 +522,8 @@ class ModelControl:
           self.waiting.add(rid)
       return
     model, effort = req.get('desired_model'), req.get('desired_effort')
+    if self._settle_earlier(client, rid, reported):
+      return                                    # an earlier switch is still running here
     # i. The network ack comes first and outside the turn lock, so it never holds back a prompt.
     try:
       client.model_config_ack(rid, 'applying', timeout=APPLYING_ACK_TIMEOUT_SEC)
@@ -422,8 +535,9 @@ class ModelControl:
     with self._turn_lock() as gate:
       if not gate:
         return                                  # a prompt is being admitted: next check-in
-      if self.ledger().get(rid):
-        return                                  # another controller claimed it meanwhile
+      ledger = self.ledger()
+      if ledger.get(rid) or self._others_applying(ledger, rid):
+        return                                  # claimed meanwhile, or another switch came first
       if self._is_busy():
         return                                  # a turn started meanwhile: retry at the next idle
       # ii. The catalog as it is now, right before the side effect.
@@ -436,15 +550,19 @@ class ModelControl:
         record = {'status': 'failed', 'error': problem, 'model': None, 'effort': None}
         self._remember(rid, record)
       else:
-        # iii. Claimed before the side effect, so a crash during it is settled, never replayed.
+        # iii. Claimed, with the files the runner will use, before anything starts: a crash at
+        #      any point after this is settled from them, never replayed.
+        work = store.hdir(self.handle) / 'switch'
+        paths = switch_paths(work, rid)
         claim = {'status': 'applying', 'model': model, 'effort': effort, 'started_at': self._clock(),
-                 'owner_pid': os.getpid()}
+                 'owner_pid': os.getpid(), 'result_path': paths['result'], 'confirm_path': paths['confirm'],
+                 'hook_pid_path': paths['hook_pid']}
         self._remember(rid, claim)
-        def spawned(runner_pid, result_path):
-          claim.update(runner_pid=runner_pid, result_path=result_path)
-          self._remember(rid, claim)
+        def spawned(runner_pid):
+          claim['runner_pid'] = runner_pid
+          self._remember(rid, claim)           # only once this is on disk may the hook start
         result = self._apply(self.cfg, model, effort, request_id=rid, gate=gate, on_spawn=spawned,
-                             work_dir=str(store.hdir(self.handle) / 'switch'))
+                             work_dir=str(work))
         record = {'status': 'applied' if result.get('ok') else 'failed', 'error': result.get('error'),
                   'model': result.get('model'), 'effort': result.get('effort')}
         self._remember(rid, record)

@@ -2917,6 +2917,12 @@ class StageFiveDModelTests(ServerCase):
     st, got = o.call('POST', '/api/v1/messages', {'to': a.pid, 'body': 'x' * 66000})
     self.assertEqual((st, got['error']), (413, 'body_too_large'))
 
+  drop_confirmed_columns = True
+
+  def test_a_53eaed2_v7_database_backfills_its_empty_confirmed_columns(self):
+    self.drop_confirmed_columns = False
+    self.test_a_pre_release_v7_database_backfills_the_confirmed_model()
+
   def test_a_pre_release_v7_database_backfills_the_confirmed_model(self):
     from lyra_server.db import Database
     d = Path(tmpdir())
@@ -2938,10 +2944,15 @@ class StageFiveDModelTests(ServerCase):
                   (pid, now, now, now))
     finally:
       db.close()
-    # i. The same database as an earlier v7 build left it: no confirmed columns yet.
+    # i. The same database as an earlier v7 build left it: no confirmed columns yet, or (53eaed2)
+    #    the columns added but never filled.
     conn = sqlite3.connect(str(d / 'lyra.sqlite'))
-    conn.executescript('ALTER TABLE agent_model_config DROP COLUMN confirmed_model; '
-                       'ALTER TABLE agent_model_config DROP COLUMN confirmed_effort;')
+    if self.drop_confirmed_columns:
+      conn.executescript('ALTER TABLE agent_model_config DROP COLUMN confirmed_model; '
+                         'ALTER TABLE agent_model_config DROP COLUMN confirmed_effort;')
+    else:
+      conn.execute('UPDATE agent_model_config SET confirmed_model=NULL, confirmed_effort=NULL')
+      conn.commit()
     conn.close()
     app = Lyra(config.validate(config.load(env={'LYRA_DATA_DIR': str(d), 'LYRA_PORT': '0'})))
     try:

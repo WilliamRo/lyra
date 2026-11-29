@@ -69,10 +69,16 @@ class Gate:
   (locking unavailable). `fd` is the locked descriptor; a switch runner inherits it on POSIX."""
 
   def __init__(self, held, fd=None):
-    self.held, self.fd = held, fd
+    self.held, self.fd, self.transferred = held, fd, False
 
   def __bool__(self):
     return self.held is True
+
+  def transfer(self):
+    """A runner now shares the locked file description: from here this side only closes its
+    descriptor. Unlocking it would release the lock for the runner too (flock is per open file
+    description), so the lock ends when the last holder exits."""
+    self.transferred = True
 
 
 @contextlib.contextmanager
@@ -106,9 +112,10 @@ def turn_lock(pid, wait=0.0):
         if time.monotonic() >= deadline:
           break
         time.sleep(0.05)
-    yield Gate(held, fd if held else None)
+    gate = Gate(held, fd if held else None)
+    yield gate
   finally:
-    if held:
+    if held and not gate.transferred:
       try:
         _unlock(fd)
       except OSError:

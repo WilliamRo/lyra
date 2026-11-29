@@ -4,7 +4,9 @@
 #   model_adapter.apply_config in its own session/process group, so it outlives
 #   a killed daemon; on POSIX it keeps the inherited turn lock until the hook is
 #   gone, so no new turn starts while a switch can still take effect.
-#   Standard library only; it never imports lyralib.
+#   The hook starts only after the controller confirms it recorded this runner
+#   (confirm_path); it records the hook's pid (hook_pid_path) so a watchdog or
+#   recovery can stop the hook's process tree. Standard library only.
 # =============================================================================
 
 import json
@@ -13,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def _kill_tree(proc):
@@ -30,7 +33,18 @@ def _kill_tree(proc):
     pass
 
 
+def wait_confirmed(path, timeout):
+  deadline = time.monotonic() + timeout
+  while not os.path.exists(path):
+    if time.monotonic() >= deadline:
+      return False
+    time.sleep(0.02)
+  return True
+
+
 def run(spec):
+  if not wait_confirmed(spec['confirm_path'], spec.get('confirm_timeout', 5)):
+    return {'started': False, 'error': 'the controller never confirmed this switch; the hook was not started'}
   if os.name == 'posix':
     group = {'start_new_session': True}
   else:
@@ -40,6 +54,10 @@ def run(spec):
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, **group)
   except OSError as e:
     return {'started': False, 'error': f'switch hook did not run: {e}'}
+  try:
+    write_result(spec['hook_pid_path'], {'pid': proc.pid, 'group': os.name == 'posix'})
+  except OSError:
+    pass
   timed_out = False
   try:
     out, err = proc.communicate(timeout=spec['timeout'])

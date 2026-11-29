@@ -237,13 +237,21 @@ class ModelAdapterTests(Base):
     def discover(cfg, **_kw):
       self.discovered += 1
       return {**self.offered, 'updated_at': float(self.discovered)}
-    def apply(cfg, model, effort, **_kw):
+    def apply(cfg, model, effort, **opts):
       self.applied.append((cfg['handle'], model, effort))
+      if opts.get('on_spawn'):
+        opts['on_spawn'](self.gone_pid())       # a runner that has since exited
       if kw.get('during_apply'):
         kw['during_apply']()
       return result or {'ok': True, 'error': None, 'model': model, 'effort': effort}
     return model_adapter.ModelControl('worker', {}, discover=discover, apply=apply,
                                       is_busy=kw.get('is_busy'), turn_lock=kw.get('turn_lock'))
+
+  @staticmethod
+  def gone_pid():
+    proc = subprocess.Popen([sys.executable, '-c', 'pass'])
+    proc.wait()
+    return proc.pid
 
   @staticmethod
   def directive(rid='mc_1', status='queued'):
@@ -365,23 +373,20 @@ class ModelAdapterTests(Base):
   def test_a_started_switch_is_never_repeated(self):
     def killed():
       raise KeyboardInterrupt('daemon killed during the switch')
-    # i. A crash between the side effect and saving its result leaves the ledger at applying.
-    for rid in ('mc_r1', 'mc_r2'):
+    # i. A crash between the side effect and saving its result leaves the ledger at applying;
+    #    after a restart it is settled from what the session reports, and never run again.
+    for rid, reported, status in (('mc_r1', {'model': 'Model B', 'effort': 'high'}, 'applied'),
+                                  ('mc_r2', {'model': 'Model A', 'effort': None}, 'failed')):
       mc, c = self.control(during_apply=killed), FakeModelClient()
       with self.assertRaises(KeyboardInterrupt):
         mc.after_checkin(c, self.directive(rid), busy=False, sent_catalog=False)
       self.assertEqual(len(self.applied), 1)
       self.assertEqual(store.read_json(model_adapter.ledger_path('worker'))[rid]['status'], 'applying')
-    # ii. After a restart it is settled from what the session reports, and never run again.
-    mc, c = self.control(), FakeModelClient()
-    mc.after_checkin(c, self.directive('mc_r1', status='applying'), busy=False, sent_catalog=False,
-                     reported={'model': 'Model B', 'effort': 'high'})
-    mc.after_checkin(c, self.directive('mc_r2', status='applying'), busy=False, sent_catalog=False,
-                     reported={'model': 'Model A', 'effort': None})
-    self.assertEqual(self.applied, [])
-    self.assertEqual(c.acks[0], ('mc_r1', 'applied', 'model-b', 'high', None))
-    self.assertEqual(c.acks[1][:2], ('mc_r2', 'failed'))
-    self.assertTrue(c.acks[1][4].startswith('interrupted: '))
+      mc, c = self.control(), FakeModelClient()
+      mc.after_checkin(c, self.directive(rid, status='applying'), busy=False, sent_catalog=False, reported=reported)
+      self.assertEqual(self.applied, [])
+      self.assertEqual(c.acks[0][:2], (rid, status))
+    self.assertEqual(c.acks[0][4][:13], 'interrupted: ')
     # iii. The hook learns its request id, and output in any encoding never raises.
     out = Path(self.tmp) / 'rid.txt'
     hook = self.py('import os, sys; open(sys.argv[1], "w").write(os.environ["LYRA_REQUEST_ID"])') + [str(out)]
@@ -555,6 +560,139 @@ class ModelAdapterTests(Base):
     store.write_json(model_adapter.ledger_path('worker'), {'mc_old': {
       'status': 'applying', 'runner_pid': os.getpid(), 'started_at': time.time() - 3600}})
     self.assertFalse(model_adapter.switch_running('worker'))
+
+  def slow_switch(self, marker, seconds=1.5):
+    return self.py(f'import sys, time; time.sleep({seconds}); open(sys.argv[1], "a").write("x")') + [str(marker)]
+
+  @unittest.skipUnless(os.name == 'posix', 'kills the controller with os._exit right after the runner starts')
+  def test_a_controller_lost_before_recording_its_runner_never_starts_the_hook(self):
+    marker = Path(self.tmp) / 'switched.txt'
+    cfg = {'catalog_file': self.write('catalog.json', self.OFFERED), 'switch_cmd': self.slow_switch(marker, 0.2)}
+    script = Path(self.tmp) / 'controller.py'
+    script.write_text(
+      'import os, sys\n'
+      f'sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n'
+      'from lyralib import activity, model_adapter\n'
+      'model_adapter.CONFIRM_SEC = 1.0\n'
+      'real = model_adapter.apply_config\n'
+      'def dying(*args, **kwargs):\n'
+      '  kwargs["on_spawn"] = lambda pid: os._exit(9)   # stopped right after Popen\n'
+      '  return real(*args, **kwargs)\n'
+      'class Client:\n'
+      '  def model_config_ack(self, *args, **kwargs):\n'
+      '    return {}\n'
+      f'mc = model_adapter.ModelControl("worker", {cfg!r}, apply=dying, turn_lock=lambda: activity.turn_lock({SELF}))\n'
+      f'mc.after_checkin(Client(), {self.directive("mc_lost")!r}, busy=False, sent_catalog=False)\n',
+      encoding='utf-8')
+    proc = subprocess.Popen([sys.executable, '-B', str(script)], env=dict(os.environ))
+    self.assertEqual(proc.wait(30), 9)
+    claim = model_adapter.ModelControl('worker', {}, discover=lambda cfg, **kw: model_adapter.unavailable()) \
+      .ledger()['mc_lost']
+    self.assertEqual(claim['status'], 'applying')
+    self.assertNotIn('runner_pid', claim)
+    self.assertTrue(claim['result_path'], 'the claim names its result file before the runner starts')
+    # i. The unconfirmed runner gives up without the hook; a prompt waits for it on the way.
+    self.prompt_hook()
+    time.sleep(0.5)
+    self.assertFalse(marker.exists())
+    self.assertFalse(store.read_json(claim['result_path'])['started'])
+    # ii. Recovery settles it from that exact result, without running the hook.
+    mc, c = self.control(turn_lock=lambda: activity.turn_lock(SELF)), FakeModelClient()
+    mc.after_checkin(c, self.directive('mc_lost', 'applying'), busy=False, sent_catalog=False)
+    self.assertEqual(c.acks[0][:2], ('mc_lost', 'failed'))
+    self.assertIn('never confirmed', c.acks[0][4])
+    self.assertFalse(marker.exists())
+
+  def test_a_failed_runner_record_stops_the_switch_before_the_hook(self):
+    marker = Path(self.tmp) / 'switched.txt'
+    cfg = {'switch_cmd': self.slow_switch(marker, 0.2)}
+    mc = model_adapter.ModelControl('worker', cfg, discover=lambda cfg, **kw: dict(self.OFFERED),
+                                    turn_lock=lambda: activity.turn_lock(SELF))
+    real = mc._remember
+    def flaky(rid, record):
+      if record.get('runner_pid'):
+        raise OSError(28, 'No space left on device')
+      return real(rid, record)
+    mc._remember = flaky
+    c = FakeModelClient()
+    mc.after_checkin(c, self.directive('mc_nospace'), busy=False, sent_catalog=False)
+    self.assertEqual([a[1] for a in c.acks], ['applying', 'failed'])
+    self.assertIn('switch not started', c.acks[-1][4])
+    started = time.monotonic()
+    self.prompt_hook()                        # nothing holds the turn gate any more
+    self.assertLess(time.monotonic() - started, 2)
+    time.sleep(0.6)
+    self.assertFalse(marker.exists(), 'the hook never ran, not even during the next turn')
+
+  @unittest.skipUnless(os.name == 'posix', 'the runner inherits the lock only on POSIX')
+  def test_unwinding_after_the_handoff_keeps_the_runner_lock(self):
+    marker = Path(self.tmp) / 'switched.txt'
+    cfg = {'switch_cmd': self.slow_switch(marker)}
+    mc = model_adapter.ModelControl('worker', cfg, discover=lambda cfg, **kw: dict(self.OFFERED),
+                                    turn_lock=lambda: activity.turn_lock(SELF))
+    real_wait = subprocess.Popen.wait
+    def interrupted(proc, timeout=None):
+      if timeout == model_adapter.SWITCH_TIMEOUT_SEC + model_adapter.RUNNER_GRACE_SEC:
+        raise KeyboardInterrupt('controller stopped while the hook runs')
+      return real_wait(proc, timeout)
+    with patch.object(subprocess.Popen, 'wait', interrupted):
+      with self.assertRaises(KeyboardInterrupt):
+        mc.after_checkin(FakeModelClient(), self.directive('mc_unwind'), busy=False, sent_catalog=False)
+    self.assertFalse(marker.exists())
+    # i. The parent only closed its descriptor: the runner still holds the gate, so a prompt waits.
+    self.prompt_hook()
+    self.assertEqual(marker.read_text(encoding='utf-8'), 'x')
+
+  def test_a_replacement_request_never_overtakes_a_running_switch(self):
+    result = Path(self.tmp) / 'mc_A.result'
+    runner = subprocess.Popen(self.py(
+      'import json, sys, time; time.sleep(1.0); '
+      'json.dump({"started": True, "timed_out": False, "returncode": 0, "stdout": "", "stderr": ""}, '
+      'open(sys.argv[1], "w"))') + [str(result)])
+    reaper = threading.Thread(target=runner.wait, daemon=True)
+    reaper.start()
+    store.write_json(model_adapter.ledger_path('worker'), {'mc_A': {
+      'status': 'applying', 'model': 'model-b', 'effort': 'low', 'started_at': time.time(), 'at': time.time(),
+      'runner_pid': runner.pid, 'result_path': str(result)}})
+    mc, c = self.control(turn_lock=lambda: activity.turn_lock(SELF)), FakeModelClient()
+    mc.after_checkin(c, self.directive('mc_B'), busy=False, sent_catalog=False)
+    self.assertEqual((self.applied, c.acks), ([], []), 'B waits while A is still switching')
+    reaper.join(10)
+    finished_a = result.stat().st_mtime
+    mc.after_checkin(c, self.directive('mc_B'), busy=False, sent_catalog=False)
+    self.assertEqual([a[:2] for a in c.acks], [('mc_A', 'applied'), ('mc_B', 'applying'), ('mc_B', 'applied')])
+    self.assertEqual(self.applied, [('worker', 'model-b', 'high')])
+    self.assertGreaterEqual(mc.ledger()['mc_B']['at'], finished_a)
+
+  @unittest.skipUnless(os.name == 'posix', 'the stalled fake runner uses a POSIX session')
+  def test_the_watchdog_stops_a_stalled_runner_and_its_hook(self):
+    fake = Path(self.tmp) / 'stalled_runner.py'
+    fake.write_text(
+      'import json, os, subprocess, sys, time\n'
+      'spec = json.load(open(sys.argv[1]))\n'
+      'while not os.path.exists(spec["confirm_path"]):\n'
+      '  time.sleep(0.02)\n'
+      'hook = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)\n'
+      'json.dump({"pid": hook.pid, "group": True}, open(spec["hook_pid_path"], "w"))\n'
+      'time.sleep(60)                     # stalls: never enforces its own time limit\n', encoding='utf-8')
+    seen = {}
+    real_kill = model_adapter.kill_hook
+    def spy(claim, started=None):
+      seen['pid'] = (store.read_json(claim.get('hook_pid')) or {}).get('pid')
+      return real_kill(claim, started)
+    with patch.object(model_adapter, 'RUNNER', fake), patch.object(model_adapter, 'SWITCH_TIMEOUT_SEC', 1), \
+        patch.object(model_adapter, 'RUNNER_GRACE_SEC', 0.5), patch.object(model_adapter, 'kill_hook', spy):
+      started = time.monotonic()
+      with activity.turn_lock(SELF) as gate:
+        got = model_adapter.apply_config({'switch_cmd': self.py('pass')}, 'model-a', None, request_id='mc_stall',
+                                         gate=gate)
+      self.assertLess(time.monotonic() - started, 10)
+    self.assertEqual((got['ok'], got['error']), (False, 'switch runner stalled; it and its hook were stopped'))
+    self.assertTrue(seen.get('pid'))
+    deadline = time.time() + 5
+    while procwatch.is_alive(seen['pid']) and time.time() < deadline:
+      time.sleep(0.05)
+    self.assertFalse(procwatch.is_alive(seen['pid']), 'the hook tree is gone before the gate is released')
 
   def test_daemon_reports_the_catalog_and_waits_for_turn_end(self):
     store.write_json(store.link_path('worker'), {'status': 'linked', 'claude_pid': SELF})
