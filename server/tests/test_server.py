@@ -909,13 +909,15 @@ class StageOneTests(ServerCase):
     self.assertEqual(self.app.presence_view(a.pid)['effective_status'], 'offline')
     self.assertEqual([e['payload']['phase'] for e in self.app.events.since(before_off)
                       if e['type'] == 'message_progress'], ['done'])
-    # Online agent progress exceeding progress_ttl_sec is also reaped cleanly (except input_required)
-    self.checkin(a, status={'busy': False})
+    # Online agent progress exceeding progress_ttl_sec is also reaped cleanly (except input_required).
+    # The check-ins report no busy state: an explicit busy=false would already close aged-out work at
+    # check-in time (test_busy_false_without_activity_closes_aged_progress), leaving the sweeper nothing.
+    self.checkin(a, status={})
     m2 = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': 'ttl check'})['message']
     self.api(a, 'PUT', f"messages/{m2['id']}/progress", {'phase': 'working'})
     for _ in range(int(self.settings.progress_ttl_sec / 30) + 1):
       self.clock.advance(30)
-      self.checkin(a, status={'busy': False})
+      self.checkin(a, status={})
     before_ttl = self.app.events.latest_id()
     res_ttl = self.app.sweep_once()
     self.assertEqual(res_ttl['reaped_progress'], 1)
@@ -1971,6 +1973,41 @@ class StageFiveBackendTests(ServerCase):
     self.assertEqual([x['progress'] and x['progress']['phase'] for x in page['messages']
                       if x['id'] in (first, second)], [None, 'thinking'])
     # ii. An explicit update can still reactivate A.
+    self.api(a, 'PUT', f'messages/{first}/progress', {'phase': 'working', 'summary': 'back on A'})
+    self.assertEqual(progress(first)['phase'], 'working')
+    for mid in (first, second):
+      self.api(a, 'PUT', f'messages/{mid}/progress', {'phase': 'done'})
+
+  def test_busy_false_without_activity_closes_aged_progress(self):
+    o = self.owner()
+    a = self.agent(o, 'legacy')
+    def deliver(body):
+      m = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': body})['message']
+      lease = self.claim(a)['lease_id']
+      self.api(a, 'POST', f'deliveries/{lease}/delivered')
+      return m['id']
+    def progress(mid):
+      return self.app.message_view(mid)['progress']
+    # i. busy=true, then A is delivered and worked on three seconds later.
+    self.checkin(a, status={'busy': True})
+    self.clock.advance(3)
+    first = deliver('job A')
+    self.api(a, 'PUT', f'messages/{first}/progress', {'phase': 'working', 'summary': 'on A'})
+    # ii. The first ambiguous busy=false keeps A; sustained idle polls past progress_stale_sec close it.
+    self.clock.advance(2)
+    self.checkin(a, status={'busy': False})
+    self.assertEqual(progress(first)['phase'], 'working')
+    for _ in range(21):
+      self.clock.advance(15)
+      self.checkin(a, status={'busy': False})
+    self.assertIsNone(progress(first))
+    self.assertEqual(self.app.presence_view(a.pid)['effective_status'], 'idle')
+    # iii. Starting unrelated B does not revive A; an explicit update still can.
+    self.clock.advance(5)
+    second = deliver('job B')
+    self.checkin(a, status={'busy': True})
+    self.assertIsNone(progress(first))
+    self.assertEqual(progress(second)['phase'], 'thinking')
     self.api(a, 'PUT', f'messages/{first}/progress', {'phase': 'working', 'summary': 'back on A'})
     self.assertEqual(progress(first)['phase'], 'working')
     for mid in (first, second):

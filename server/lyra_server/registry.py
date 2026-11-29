@@ -577,18 +577,28 @@ class RegistryMixin:
     return True, 'idle', act_since or last_at
 
   def _explicit_stop_boundary(self, prev, cur, now):
-    """When a check-in reports an explicit stop, the time before which work belongs to the ended turn.
+    """When a check-in reports an explicit stop, the time before which work belongs to an ended turn.
 
-    activity idle with `since` gives the exact stop; a bare busy=false after a busy
-    check-in falls back to that earlier check-in, which keeps any progress posted
-    since then (for example a fresh handoff). None means no stop was reported.
+    Candidates, of which the latest wins:
+    - activity idle with `since`: the exact stop;
+    - busy=false right after a busy check-in: that earlier check-in, which keeps any
+      progress posted since then (for example a fresh handoff);
+    - any explicit idle report: now - progress_stale_sec, so connectors that report only
+      busy=false (activity is optional) still close aged-out work during sustained idle,
+      matching progress_left_over.
+    None means the check-in reported no stop.
     """
-    if cur['activity_state'] == 'idle' and isinstance(cur['activity_since'], (int, float)):
-      return min(cur['activity_since'], now)
-    if prev is None or loads(cur['status'], {}).get('busy') is not False:
+    status = loads(cur['status'], {})
+    act_idle = cur['activity_state'] == 'idle'
+    if not act_idle and status.get('busy') is not False:
       return None
-    was_busy = loads(prev['status'], {}).get('busy') is True or prev['activity_state'] == 'busy'
-    return prev['last_checkin_at'] if was_busy and prev['last_checkin_at'] else None
+    cutoffs = [now - self.settings.progress_stale_sec]
+    if act_idle and isinstance(cur['activity_since'], (int, float)):
+      cutoffs.append(min(cur['activity_since'], now))
+    if prev is not None and status.get('busy') is False and prev['last_checkin_at']:
+      if loads(prev['status'], {}).get('busy') is True or prev['activity_state'] == 'busy':
+        cutoffs.append(prev['last_checkin_at'])
+    return max(cutoffs)
 
   def checkin(self, principal, data):
     now = self.now()
