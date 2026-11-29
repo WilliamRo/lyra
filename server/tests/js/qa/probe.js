@@ -56,6 +56,28 @@
     throw new Error('timed out waiting for ' + label);
   }
   const calm = () => until(() => q('#live').classList.contains('on') && q('#conn-banner').hidden, 12000, 'calm connection');
+  const group = (id) => q(`.conv-group[data-group="${id}"]`);
+  const poolCard = (label) => qa('.rail-card[data-pool-id]').find((c) => q('.rail-name', c).textContent === label);
+  const agentMain = (name) => qa('#roster .agent').map((a) => q('.agent-main', a)).find((m) => q('.agent-name', m).textContent === name);
+  const middle = (el) => {
+    const down = new MouseEvent('mousedown', { button: 1, bubbles: true, cancelable: true });
+    el.dispatchEvent(down);
+    el.dispatchEvent(new MouseEvent('auxclick', { button: 1, bubbles: true, cancelable: true }));
+    return down.defaultPrevented;
+  };
+  async function teamRow(title) {          // DM Between Agents is collapsed and paged: open it and page through
+    const t = q('.conv-group-toggle', group('team'));
+    if (t.getAttribute('aria-expanded') === 'false') { t.click(); await wait(50); }
+    for (let i = 0; i < 6; i++) {
+      const r = convRow(title);
+      if (r) return r;
+      const next = qa('.pager-btn', group('team'))[1];
+      if (!next || next.disabled) break;
+      next.click();
+      await wait(50);
+    }
+    throw new Error('no agent DM ' + title);
+  }
   const state = () => JSON.parse(localStorage.getItem('lyra.ui.v2.state'));
   function rgb(c) { const m = c.match(/[\d.]+/g).map(Number); return { r: m[0], g: m[1], b: m[2], a: m[3] == null ? 1 : m[3] }; }
   function over(top, base) { return { r: top.r * top.a + base.r * (1 - top.a), g: top.g * top.a + base.g * (1 - top.a), b: top.b * top.a + base.b * (1 - top.a), a: 1 }; }
@@ -110,6 +132,9 @@
     const f = overflowCheck(where);
     ok(!f.length, f.slice(0, 3).join(' | '));
     ok(noOverflow(), where + ': the page scrolls sideways');
+    const main = q('#main');
+    ok(main.scrollHeight <= main.clientHeight + 1 && document.documentElement.scrollHeight <= innerHeight + 1,
+      `${where}: the app shell overflows (${main.scrollHeight} > ${main.clientHeight})`);
   }
 
   async function desktop() {
@@ -205,6 +230,29 @@
       ok(state().activeTab === before, 'tab changed to ' + state().activeTab);
       q('.seg-btn[data-group="machine"]').click();
     });
+    await step('agents: no Chat buttons; middle-click a row opens its chat; the row says so', async () => {
+      ok(!q('.agent-chat') && !qa('#roster button').some((b) => b.textContent.trim() === 'Chat'), 'Chat buttons are gone');
+      const gem = agentMain('Gem');
+      ok(gem.title === 'Click for details · Middle-click to chat', 'hint: ' + gem.title);
+      ok(middle(gem), 'mousedown default (autoscroll) prevented');
+      await until(() => q('#conv-header .who-name') && q('#conv-header .who-name').textContent.indexOf('Gem') === 0, 3000, 'Gem chat opened');
+      ok(gem.getAttribute('aria-expanded') === 'false', 'middle-click does not toggle the drawer');
+      const revoked = agentMain('Old helper');
+      ok(revoked.title === 'Click for details', 'no chat gesture for a revoked agent');
+    });
+    await step('agents: machine and pool cards stand apart from the agent list and the page', async () => {
+      const card = q('.rail-card[data-host]');
+      const bgCard = rgb(getComputedStyle(card).backgroundColor);
+      const bgList = rgb(getComputedStyle(card.parentElement).backgroundColor);
+      const page = rgb(getComputedStyle(document.body).backgroundColor);
+      const line = rgb(getComputedStyle(card).borderRightColor);
+      const dark = getComputedStyle(document.documentElement).colorScheme.indexOf('dark') !== -1 ||
+        document.documentElement.getAttribute('data-theme') === 'dark';
+      const cl = contrast(bgCard, bgList), cp = contrast(bgCard, page), cb = contrast(line, bgCard);
+      ok(cl >= (dark ? 1.15 : 1.08), `card vs list ${cl.toFixed(2)}`);
+      ok(cp >= (dark ? 1.3 : 1.03), `card vs page ${cp.toFixed(2)}`);
+      ok(cb >= 1.2, `divider ${cb.toFixed(2)}`);
+    });
     await step('machines: alias, nowrap host names, explicit GB on bars that fill', async () => {
       q('.seg-btn[data-group="machine"]').click();
       await until(() => qa('.rail-group').length >= 3, 3000, 'host groups');
@@ -253,11 +301,25 @@
       ok(qa('.provider-head .prov svg').length >= 4, 'provider marks');
       const card = q('.rail-card[data-pool-id]') && qa('.rail-card[data-pool-id]').find((c) => c.textContent.indexOf('Google AI Ultra') !== -1);
       ok(card, 'long pool card');
+      const bars = (c) => qa('.qbar', c).map((b) => [b.dataset.window, q('.qbar-val', b).textContent,
+        q('.fill', b).classList[1], q('.fill', b).style.width, q('.fill', b).getBoundingClientRect().width > 0]);
+      ok(JSON.stringify(bars(poolCard('Claude Max'))) === JSON.stringify([['Week', '60%', 'ok', '60%', true], ['5h', '18%', 'warn', '18%', true]]),
+        'Claude Max ' + JSON.stringify(bars(poolCard('Claude Max'))));
+      ok(JSON.stringify(bars(poolCard('Claude Pro'))) === JSON.stringify([['Week', '29%', 'warn', '29%', true], ['5h', '5%', 'bad', '5%', true]]),
+        'Claude Pro ' + JSON.stringify(bars(poolCard('Claude Pro'))));
+      ok(!qa('.rail-card[data-pool-id] .pill').some((p) => /% left/.test(p.textContent)), 'no "% left" pills');
+      ok(q('.rail-sub', poolCard('Kimi Coding')) && poolCard('Kimi Coding').textContent.indexOf('quota unknown') !== -1, 'unknown quota');
       const repeats = (card.textContent.match(/Google AI Ultra \(MiniMAC\)/g) || []).length;
       ok(repeats === 1, 'label repeated ' + repeats + ' times');
       ok(!q('#quota-alert').hidden && q('#quota-alert').textContent.indexOf('Claude Pro') !== -1, 'quota alert');
       card.click();
       await until(() => q('.rail-details .kv'), 3000, 'pool details');
+      const open = poolCard('Google AI Ultra (MiniMAC)');
+      ok(open.getAttribute('aria-expanded') === 'true' && getComputedStyle(q('.rail-chev svg', open)).transform !== 'none', 'chevron turned');
+      ok(getComputedStyle(q('.rail-chev svg', poolCard('Claude Max'))).transform === 'none', 'closed chevron');
+      ok(qa('.rail-card').every((c) => q('.rail-chev svg', c) || !c.matches('button')), 'every card toggle is a chevron');
+      ok(!qa('.rail-card').some((c) => /Details/.test(Array.from(c.childNodes).filter((n) => !n.classList || !n.classList.contains('rail-title')).map((n) => n.textContent).join(''))), 'no Details text');
+      ok(q('.rail-chev .sr-only', open).textContent === 'Hide details' && q('.rail-chev .sr-only', poolCard('Claude Max')).textContent === 'Show details', 'accessible labels');
       await noCrossing('by provider');
       q('.seg-btn[data-group="machine"]').click();
     });
@@ -284,11 +346,80 @@
       r.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
       await until(() => getComputedStyle(q('#pane-agents')).width === '360px', 2000, 'reset');
     });
-    await step('conversations: pinned Consul first, unread badges', async () => {
-      const titles = qa('#conv-list .group-title').map((t) => t.textContent);
-      ok(titles[0] === 'Pinned', 'sections ' + titles.join(','));
+    await step('conversations: Direct Message and DM Between Agents; agent chatter never alerts the owner', async () => {
+      const titles = qa('#conv-list .conv-group-title').map((t) => t.textContent);
+      ok(JSON.stringify(titles) === JSON.stringify(['Pinned', 'Direct Message', 'DM Between Agents']), 'groups ' + titles);
       ok(q('#conv-list .conv-row').classList.contains('is-consul'), 'pinned Gem conversation shows Consul gold');
-      ok(qa('#conv-list .count-badge').length >= 1, 'unread badges');
+      const toggle = q('.conv-group-toggle', group('team'));
+      ok(toggle.getAttribute('aria-expanded') === 'false' && q('.conv-group-body', group('team')).hidden, 'collapsed by default');
+      ok(q('.conv-group-count', group('team')).textContent === '10', 'ten agent DMs');
+      // (Not Kimi: a new message from an agent closes its pending input request on the server.)
+      await hook('say?handle=claude&text=' + encodeURIComponent('Claude checks in'));
+      await until(() => convRow('Claude') && q('.count-badge', convRow('Claude')), 4000, 'owner DM badge');
+      const convs = (await api('GET', '/api/v1/conversations')).data.conversations;
+      const ownerUnread = convs.filter((c) => c.kind === 'owner_agent').reduce((n, c) => n + c.unread_count, 0);
+      const teamUnread = convs.filter((c) => c.kind === 'agent_agent').reduce((n, c) => n + c.unread_count, 0);
+      ok(teamUnread >= 10, 'agent chatter is unread on the server: ' + teamUnread);
+      ok(!q('#tab-unread').hidden && Number(q('#tab-unread').textContent) === ownerUnread, `tab ${q('#tab-unread').textContent} vs ${ownerUnread}`);
+      const n = Number((document.title.match(/^\((\d+)\) Lyra$/) || [0, 0])[1]);
+      ok(n === ownerUnread + qa('#needs .needs-item').length, 'title ' + document.title);
+      toggle.click();
+      await until(() => q('.conv-group-toggle', group('team')).getAttribute('aria-expanded') === 'true', 2000, 'expanded');
+      ok(!state().collapsedConvGroups.includes('team'), 'expansion persisted');
+      const rows = qa('.conv-row', group('team'));
+      ok(rows.length === 5, 'five per page: ' + rows.length);
+      rows.forEach((r) => ok(!r.classList.contains('unread') && !q('.count-badge', r), 'agent DM row alerts'));
+      ok(getComputedStyle(q('.conv-title', rows[0])).fontWeight === '500', 'agent DMs never bold');
+      const pg = q('.conv-group-head .pager', group('team'));
+      ok(pg && q('.pager-pos', pg).textContent === '1/2', 'pager 1/2');
+      ok(pg.getBoundingClientRect().left >= q('.conv-group-toggle', group('team')).getBoundingClientRect().right - 1, 'pager on the right');
+      const firstPage = rows.map((r) => r.dataset.convId);
+      qa('.pager-btn', group('team'))[1].click();
+      await until(() => q('.pager-pos', group('team')).textContent === '2/2', 2000, 'page 2');
+      ok(qa('.conv-row', group('team')).every((r) => !firstPage.includes(r.dataset.convId)), 'different conversations on page 2');
+      qa('.pager-btn', group('team'))[0].click();
+      q('.conv-group-toggle', group('dm')).click();
+      await until(() => q('.conv-group-body', group('dm')).hidden, 2000, 'Direct Message collapses');
+      ok(state().collapsedConvGroups.includes('dm'), 'collapse persisted');
+      q('.conv-group-toggle', group('dm')).click();
+      await until(() => !q('.conv-group-body', group('dm')).hidden, 2000, 'Direct Message expands');
+      await noCrossing('conversation groups');
+    });
+    await step('Direct Message menu: agent DMs with paging, opens threads, pinned cannot be hidden', async () => {
+      const gem = q('.conv-main', convRow('Gem'));
+      gem.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 420, clientY: 160 }));
+      await until(() => !q('#conv-menu').hidden, 2000, 'menu');
+      ok(q('#conv-menu .ctx-head').textContent.indexOf('Agent DMs') === 0, 'section 1');
+      ok(qa('#conv-menu .ctx-item[data-conv-id]').length === 5 && q('#conv-menu .pager-pos').textContent === '1/2', 'Gem has six agent DMs: 5 + 1');
+      ok(document.activeElement && document.activeElement.closest('#conv-menu'), 'focus in the menu');
+      qa('#conv-menu .pager-btn')[1].click();
+      await until(() => q('#conv-menu .pager-pos').textContent === '2/2' && qa('#conv-menu .ctx-item[data-conv-id]').length === 1, 2000, 'page 2');
+      ok(!q('#conv-menu').hidden, 'paging keeps the menu open');
+      const hide = q('#conv-menu [data-act="hide"]');
+      ok(hide.getAttribute('aria-disabled') === 'true' && hide.textContent.indexOf('Pinned cannot be hidden') !== -1, 'pinned note');
+      hide.click();
+      ok(!state().hiddenConvIds.length && convRow('Gem'), 'pinned stays');
+      const item = q('#conv-menu .ctx-item[data-conv-id]');
+      const target = item.dataset.convId;
+      item.click();
+      await until(() => q('#conv-menu').hidden && q('#conv-header .who-sub') && q('#conv-header .who-sub').textContent === 'DM between agents, read only'
+        && q('.conv-row.active') && q('.conv-row.active').dataset.convId === target, 3000, 'agent DM opened and paged into view');
+      ok(q('#composer').hidden && !q('#read-only').hidden, 'agent DMs are read only');
+    });
+    await step('Direct Message menu: Shift+F10, hide a card, middle-click on the agent brings it back', async () => {
+      const dario = q('.conv-main', convRow('Dario'));
+      dario.focus();
+      key(dario, 'F10', { shiftKey: true });
+      await until(() => !q('#conv-menu').hidden, 2000, 'menu from the keyboard');
+      ok(qa('#conv-menu .ctx-item[data-conv-id]').length === 4 && !q('#conv-menu .pager'), 'Dario has four agent DMs, no pager');
+      const hide = q('#conv-menu [data-act="hide"]');
+      ok(hide.getAttribute('aria-disabled') === 'false' && hide.textContent === 'Hide conversation', 'hide offered');
+      hide.click();
+      await until(() => !convRow('Dario') && q('#conv-menu').hidden, 2000, 'hidden');
+      ok(state().hiddenConvIds.length === 1, 'hidden persisted');
+      middle(agentMain('Dario'));
+      await until(() => convRow('Dario') && q('#conv-header .who-name').textContent.indexOf('Dario') === 0, 3000, 'restored and opened');
+      ok(state().hiddenConvIds.length === 0, 'unhidden');
     });
     await step('thread: live agent bubble with steps and timer; receipts under owner messages', async () => {
       await openConvByTitle('Dario');
@@ -358,8 +489,8 @@
     });
     await step('composer: paperclip control; A -> B -> A keeps a pending upload and Send waits for it', async () => {
       const attach = q('#compose-attach');
-      ok(attach.getAttribute('aria-label') === 'Attach image' && attach.getAttribute('aria-disabled') === 'false', 'enabled for an image agent');
-      ok(q('#compose-attach-tip').getAttribute('data-tip') === 'Attach image', 'tooltip');
+      ok(attach.getAttribute('aria-label') === 'Attach image (up to 10 MB)' && attach.getAttribute('aria-disabled') === 'false', 'enabled, cap labelled');
+      ok(q('#compose-attach-tip').getAttribute('data-tip') === 'Attach image (up to 10 MB)', 'tooltip');
       ok(q('#compose-attach svg'), 'icon');
       await hook('stall?path=/api/v1/attachments&ms=2500&count=1');
       const dt = new DataTransfer();
@@ -416,7 +547,64 @@
       ok(!left || JSON.parse(left).attachments.length === 0, 'removed from the draft');
       ok(!q('#compose-attachments .staged-image'), 'no tile');
     });
+    await step('composer: middle-click an uploaded thumbnail inserts a reference; left click still zooms; 10 MB cap', async () => {
+      await openConvByTitle('Dario');
+      const box = q('#compose-body');
+      box.value = 'Compare  with last week';
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+      await hook('stall?path=/api/v1/attachments&ms=1200&count=1');
+      const dt = new DataTransfer();
+      dt.items.add(await pngFile('chart.png'));
+      q('#composer').dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      const uploading = await until(() => q('#compose-attachments .staged-uploading'), 2000, 'uploading');
+      box.setSelectionRange(8, 8);
+      middle(uploading);
+      ok(box.value === 'Compare  with last week', 'an uploading tile inserts nothing');
+      const img = await until(() => q('#compose-attachments .staged-image img'), 5000, 'uploaded');
+      const id = img.closest('.staged-image').dataset.attachmentId;
+      ok(img.title.indexOf('Middle-click to insert') !== -1, 'thumbnail hint');
+      box.blur();
+      box.setSelectionRange(8, 8);
+      ok(middle(q('#compose-attachments .staged-image img')), 'autoscroll prevented');
+      const ref = `[Attachment #${id}: chart.png]`;
+      ok(box.value === `Compare ${ref} with last week`, box.value);
+      ok(document.activeElement === box && box.selectionStart === 8 + ref.length && box.selectionEnd === 8 + ref.length, 'caret after the reference');
+      ok(JSON.parse(localStorage.getItem('lyra.ui.v2.draft.conv:' + convId('Dario'))).text.indexOf(ref) !== -1, 'draft saved');
+      q('#compose-attachments .staged-image img').click();
+      await until(() => q('#imgpop-dialog') && q('#imgpop-dialog').open, 3000, 'left click zooms');
+      q('.lyra-imgpop-close').click();
+      const before = (await requests('/api/v1/attachments', 'POST')).length;
+      const big = new DataTransfer();
+      big.items.add(new File([new Uint8Array(10485761)], 'huge.png', { type: 'image/png' }));
+      q('#composer').dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: big }));
+      await until(() => q('#compose-error').textContent === 'huge.png exceeds the 10 MB attachment limit.', 2000, 'cap message: ' + q('#compose-error').textContent);
+      await wait(300);
+      ok((await requests('/api/v1/attachments', 'POST')).length === before, 'nothing uploaded');
+      q('#compose-attachments .remove').click();
+      box.value = '';
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await step('composer: a grown draft keeps its height across tab switches and background refreshes', async () => {
+      await openConvByTitle('Claude');
+      const box = q('#compose-body');
+      box.value = 'line 1\nline 2\nline 3\nline 4\nline 5\nline 6';
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+      const h1 = box.getBoundingClientRect().height;
+      ok(h1 > 100, 'grew to ' + h1);
+      q('[data-tab="projects"]').click();
+      await hook('say?handle=claude&text=' + encodeURIComponent('A refresh while you are away'));   // re-renders the hidden composer
+      await wait(900);
+      q('[data-tab="senate"]').click();
+      await wait(100);
+      q('[data-tab="chats"]').click();
+      await wait(120);
+      const h2 = q('#compose-body').getBoundingClientRect().height;
+      ok(Math.abs(h2 - h1) < 1, `height ${h1} -> ${h2}`);
+      box.value = '';
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+    });
     await step('cancel: a message claimed first answers 409 and says it is too late', async () => {
+      await openConvByTitle('Codex');
       await until(() => q('#messages .receipt[data-kind="server"] .rc-btn'), 3000, 'Cancel on the waiting message');
       const waitingId = q('#messages .receipt[data-kind="server"]').closest('.msg').dataset.msgId;
       await hook(`expect?path=/api/v1/messages/${waitingId}/cancel`);
@@ -474,13 +662,15 @@
     });
     await step('x jumps to the next unread conversation', async () => {
       document.activeElement && document.activeElement.blur && document.activeElement.blur();
+      await hook('say?handle=claude&text=' + encodeURIComponent('Another one from Claude'));
+      await until(() => qa('.conv-row.unread').length >= 1, 4000, 'an unread owner DM');
       const unread = qa('.conv-row.unread').map((r) => r.dataset.convId);
-      ok(unread.length >= 1, 'unread rows');
       key(document.body, 'X', { shiftKey: true });
       await until(() => q('.conv-row.active') && unread.includes(q('.conv-row.active').dataset.convId), 3000, 'X opened an unread conversation');
     });
-    await step('team conversation is read only', async () => {
-      await openConvByTitle('Claude and Dario');
+    await step('agent DM is read only', async () => {
+      q('.conv-main', await teamRow('Claude and Dario')).click();
+      await until(() => q('#conv-header').textContent.indexOf('Claude and Dario') !== -1, 3000, 'agent DM');
       ok(q('#composer').hidden && !q('#read-only').hidden, 'composer hidden');
     });
     await step('quick switcher: Ctrl+K, fuzzy search, Enter opens', async () => {
@@ -695,7 +885,8 @@
     await step('mobile: agents tab with Needs you; pools without overflow', async () => {
       q('[data-tab="agents"]').click();
       await until(() => getComputedStyle(q('#pane-agents')).display !== 'none' && !q('#needs').hidden, 2000, 'agents pane');
-      qa('.agent-chat').forEach((b) => ok(tall(b), 'short Chat button'));
+      ok(!q('.agent-chat'), 'no Chat buttons on phones either');
+      qa('.rail-card').forEach((c) => ok(tall(c), 'short card'));
       await noCrossing('mobile machines');
       q('.seg-btn[data-group="provider"]').click();
       await until(() => qa('.provider-section').length >= 4, 3000, 'providers');
@@ -706,6 +897,11 @@
       q('[data-tab="chats"]').click();
       const row = await until(() => convRow('Dario'), 4000, 'row');
       qa('.conv-pin').forEach((b) => ok(tall(b), 'short pin button'));
+      qa('.conv-group-toggle').forEach((b) => ok(tall(b) && b.getBoundingClientRect().height > 0, 'short group toggle'));
+      q('.conv-group-toggle', group('team')).click();
+      await until(() => q('.pager-btn', group('team')), 2000, 'pager');
+      qa('.pager-btn', group('team')).forEach((b) => ok(b.getBoundingClientRect().width >= 43.5, 'small pager button'));
+      q('.conv-group-toggle', group('team')).click();
       q('.conv-main', row).click();
       await until(() => q('.chats').dataset.view === 'thread' && q('#messages .msg.live'), 3000, 'thread view');
       ok(getComputedStyle(q('.conv-list-wrap')).display === 'none', 'list should hide');

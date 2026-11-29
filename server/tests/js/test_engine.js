@@ -7,6 +7,7 @@
   var A = g.LyraAvatar;
   var L = g.LyraLifecycle;
   var B = g.LyraBrand;
+  var LB = g.LyraBoard;
 
   function types(blocks) { return blocks.map(function (b) { return b.type; }); }
   function inl(s) { return M.parseInline(s); }
@@ -243,6 +244,14 @@
     assert.eq(S.sanitizeView({ taskStatusFilter: 'cancelled' }).taskStatusFilter, 'cancelled');
   });
 
+  test('store: conversation groups (DM Between Agents collapsed by default) and hidden conversations', function () {
+    assert.deep(S.sanitizeView({}).collapsedConvGroups, ['team']);
+    assert.deep(S.sanitizeView({ collapsedConvGroups: [] }).collapsedConvGroups, [], 'an explicit empty list wins');
+    assert.deep(S.sanitizeView({ collapsedConvGroups: ['dm', 'bogus', 'dm', 'pinned'] }).collapsedConvGroups, ['dm', 'pinned']);
+    assert.deep(S.sanitizeView({ hiddenConvIds: [3, 4, 'x', 3] }, { convIds: [3, 9] }).hiddenConvIds, [3]);
+    assert.deep(S.sanitizeView({ hiddenConvIds: 'nope' }).hiddenConvIds, []);
+  });
+
   test('store: draft images survive, with safe metadata only', function () {
     var s = S.create(S.memoryStorage(), { now: function () { return 5; } });
     var k = s.drafts.key({ convId: 3 });
@@ -324,6 +333,62 @@
     assert.eq(A.spec({ handle: 'g', avatar: { icon: '\ud83e\udd16' } }).text, '\ud83e\udd16');
     assert.eq(A.spec({ handle: 'g', avatar: { icon: 'toolongtext' } }).text, 'G', 'unknown long text falls back');
     assert.eq(A.spec({ handle: 'g', avatar: { color: 'url(x)' } }).custom, false);
+  });
+
+  // ---------------------------------------------------------------------------
+  // board.js
+  // ---------------------------------------------------------------------------
+
+  test('board: pool cards show the primary and the 5 h window as remaining-quota bars', function () {
+    var bars = LB.quotaBars({ usage: { metrics: [{ name: '5-hour window', used_pct: 82 }, { name: 'Weekly window', used_pct: 40 }] } });
+    assert.deep(bars.map(function (b) { return [b.label, b.remaining, b.cls, b.short]; }),
+                [['Week', 60, 'ok', false], ['5h', 18, 'warn', true]]);
+    assert.eq(LB.quotaBars({ usage: { metrics: [{ name: 'Session', remaining_pct: 5 }, { name: 'Monthly', remaining_pct: 50 }] } })
+      .map(function (b) { return b.label + ':' + b.cls; }).join(','), 'Monthly:ok,Session:bad');
+    assert.eq(LB.quotaBars({ usage: { metrics: [{ name: 'Weekly window', used_pct: 10 }] } }).length, 1);
+    assert.eq(LB.quotaBars({ usage: { metrics: [{ name: '5h', used_pct: 50 }] } })[0].label, '5h');
+    assert.eq(LB.quotaBars({}).length, 0);
+    assert.eq(LB.quotaBars({ usage: { metrics: [{ name: 'Weekly' }] } }).length, 0, 'metrics without numbers are skipped');
+    ['5h', '5-hour window', '5 hours', 'Five-hour limit', 'Session'].forEach(function (n) { assert.ok(LB.isShortWindow(n), n); });
+    ['15h rolling', 'Weekly window', 'Monthly'].forEach(function (n) { assert.ok(!LB.isShortWindow(n), n); });
+  });
+
+  test('board: conversation groups, hidden DMs, agent DM paging and owner-only unread', function () {
+    var convs = [
+      { id: 1, kind: 'owner_agent', pinned: true, unread_count: 2, last: { created_at: 5 } },
+      { id: 2, kind: 'owner_agent', unread_count: 1, last: { created_at: 9 } },
+      { id: 3, kind: 'owner_agent', last: { created_at: 8 } },
+    ];
+    for (var i = 0; i < 7; i++) {
+      convs.push({ id: 10 + i, kind: 'agent_agent', unread_count: 4, last: { created_at: 100 + i },
+                   members: [{ id: 7, kind: 'agent' }, { id: 20 + i, kind: 'agent' }] });
+    }
+    var g = LB.convGroups(convs, { hiddenIds: [3], page: 1 });
+    assert.deep(g.pinned.map(function (c) { return c.id; }), [1]);
+    assert.deep(g.dm.map(function (c) { return c.id; }), [2], 'hidden DM excluded');
+    assert.deep(g.team.map(function (c) { return c.id; }), [16, 15, 14, 13, 12], 'newest first, five per page');
+    assert.eq(g.pages, 2);
+    var g2 = LB.convGroups(convs, { page: 9 });
+    assert.eq(g2.page, 2);
+    assert.deep(g2.team.map(function (c) { return c.id; }), [11, 10]);
+    assert.eq(LB.convGroups(convs, { hiddenIds: [1] }).pinned.length, 1, 'pinned cannot be hidden');
+    assert.eq(convs.reduce(function (n, c) { return n + LB.ownerUnread(c); }, 0), 3, 'agent-to-agent unread never counts');
+    assert.deep(LB.teamDmsWith(convs, 22).map(function (c) { return c.id; }), [12]);
+    assert.eq(LB.teamDmsWith(convs, 7).length, 7);
+    assert.deep(LB.paginate([1, 2, 3], 0, 5), { items: [1, 2, 3], page: 1, pages: 1 });
+  });
+
+  test('board: attachment references and the 10 MB cap', function () {
+    assert.eq(LB.attachmentRef({ id: 12, filename: 'plot.png' }), '[Attachment #12: plot.png]');
+    assert.eq(LB.attachmentRef({ id: 3, filename: 'a]b\nc.png' }), '[Attachment #3: a b c.png]');
+    assert.eq(LB.attachmentRef({ id: 4 }, 'fallback.png'), '[Attachment #4: fallback.png]');
+    assert.eq(LB.ATTACHMENT_CAP, 10485760);
+    assert.eq(LB.attachmentLimit({}), 10485760);
+    assert.eq(LB.attachmentLimit({ max_attachment_bytes: 52428800 }), 10485760, 'never above 10 MB');
+    assert.eq(LB.attachmentLimit({ max_attachment_bytes: 5242880 }), 5242880);
+    assert.eq(LB.mbLabel(10485760), '10 MB');
+    assert.eq(LB.mbLabel(5242880), '5 MB');
+    assert.eq(LB.mbLabel(1572864), '1.5 MB');
   });
 
   // ---------------------------------------------------------------------------

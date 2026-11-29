@@ -16,6 +16,8 @@
   var LEGACY_TABS = { board: 'chats', usage: 'chats', admin: 'senate', 'admin-senate': 'senate' };
   var GROUPS = ['machine', 'provider'];
   var THEMES = ['dark', 'light'];
+  var CONV_GROUPS = ['pinned', 'dm', 'team'];      // Pinned, Direct Message, DM Between Agents
+  var DEFAULT_COLLAPSED = ['team'];
   var PROJECT_FILTERS = ['all', 'active', 'paused', 'completed', 'archived'];
   var TASK_FILTERS = ['all', 'open', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'];
   var SIDEBAR = { min: 280, max: 560, initial: 360 };
@@ -98,7 +100,7 @@
       expandedAgentIds: [], expandedMachineIds: [], expandedProviderIds: [], expandedPoolIds: [],
       activeProjectId: null, projectStatusFilter: 'all', taskStatusFilter: 'all', mobileChatView: 'list',
       projectView: 'list', theme: null, sidebarCollapsed: false, sidebarWidth: SIDEBAR.initial,
-      notify: false, mutedAgentIds: [],
+      notify: false, mutedAgentIds: [], collapsedConvGroups: DEFAULT_COLLAPSED.slice(), hiddenConvIds: [],
     };
   }
 
@@ -141,6 +143,13 @@
     if (r.sidebarWidth != null) out.sidebarWidth = clampWidth(r.sidebarWidth);
     out.notify = r.notify === true;
     out.mutedAgentIds = idList(r.mutedAgentIds, has(c.agentIds));
+    // Collapsed conversation groups: an explicit list (even empty) wins; absent means the default.
+    if (Array.isArray(r.collapsedConvGroups)) {
+      out.collapsedConvGroups = r.collapsedConvGroups.filter(function (g, i, a) {
+        return CONV_GROUPS.indexOf(g) !== -1 && a.indexOf(g) === i;
+      });
+    }
+    out.hiddenConvIds = idList(r.hiddenConvIds, has(c.convIds));
     return out;
   }
 
@@ -225,6 +234,7 @@
     version: '3.0.0',
     VIEW_KEY: VIEW_KEY,
     SIDEBAR: Object.assign({}, SIDEBAR),
+    CONV_GROUPS: CONV_GROUPS.slice(),
     clampWidth: clampWidth,
     DRAFT_PREFIX: DRAFT_PREFIX,
     create: create,
