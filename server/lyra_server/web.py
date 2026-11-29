@@ -247,10 +247,26 @@ def h_convs(ctx):
 def h_conv_msgs(ctx, cid):
   q = ctx.query()
   out = ctx.app.conversation_messages(ctx.principal, int(cid), after=_int(q.get('after')) or 0,
+                                        before=_int(q.get('before')),
+                                        around=_int(q.get('around')),
                                         limit=_int(q.get('limit')) or 200,
                                         include_all=ctx.is_admin)
   out['last_event_id'] = ctx.app.events.latest_id()
   return out
+
+
+@route('GET', r'/api/v1/messages/search', EITHER)
+def h_msg_search(ctx):
+  q = ctx.query()
+  return ctx.app.search_messages(ctx.principal, q.get('q'),
+                                 conversation_id=_int(q.get('conversation_id')),
+                                 limit=_int(q.get('limit')) or 30,
+                                 include_all=ctx.is_admin)
+
+
+@route('GET', r'/api/v1/messages/(\d+)/location', EITHER)
+def h_msg_loc(ctx, mid):
+  return ctx.app.message_location(ctx.principal, int(mid), include_all=ctx.is_admin)
 
 
 @route('POST', r'/api/v1/attachments', EITHER)

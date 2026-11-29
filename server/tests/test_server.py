@@ -1698,6 +1698,57 @@ class Stage4BackendTests(ServerCase):
     finally:
       shutil.rmtree(d, ignore_errors=True)
 
+  def test_windowed_history_pagination_search_and_jump_location(self):
+    o = self.owner()
+    a = self.agent(o, 'hist_reader')
+    b = self.agent(o, 'hist_bystander')
+    ids = []
+    cid = None
+    for i in range(1, 26):
+      kw = 'checkpoint_alpha' if i == 8 else ('中文关键词' if i == 14 else 'regular')
+      m = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': f'msg {i:02d} {kw}'})['message']
+      ids.append(m['id'])
+      cid = m['conversation_id']
+    # Private msg between b and owner to verify search/location isolation
+    m_other = self.api(o, 'POST', 'messages', {'to': b.pid, 'body': 'secret_beta_only'})['message']
+
+    # Initial load with limit=10 returns latest 10 ascending with has_more_before=True
+    p1 = self.api(o, 'GET', f'conversations/{cid}/messages?limit=10')
+    self.assertEqual([m['id'] for m in p1['messages']], ids[-10:])
+    self.assertEqual((p1['has_more_before'], p1['has_more_after'], p1['total_count']), (True, False, 25))
+
+    # Paginate backward with ?before=oldest_id
+    p2 = self.api(o, 'GET', f"conversations/{cid}/messages?before={p1['oldest_id']}&limit=10")
+    self.assertEqual([m['id'] for m in p2['messages']], ids[-20:-10])
+    self.assertEqual((p2['has_more_before'], p2['has_more_after']), (True, True))
+
+    p3 = self.api(o, 'GET', f"conversations/{cid}/messages?before={p2['oldest_id']}&limit=10")
+    self.assertEqual([m['id'] for m in p3['messages']], ids[:5])
+    self.assertEqual((p3['has_more_before'], p3['has_more_after']), (False, True))
+
+    # Jump to middle message with ?around=
+    mid = ids[11]
+    pa = self.api(o, 'GET', f'conversations/{cid}/messages?around={mid}&limit=7')
+    self.assertEqual([m['id'] for m in pa['messages']], ids[8:15])
+    self.assertEqual((pa['has_more_before'], pa['has_more_after']), (True, True))
+    self.api(o, 'GET', f'conversations/{cid}/messages?around=999999&limit=5', None, 404)
+
+    # Full-text & CJK & #id search with strict membership isolation
+    s_en = self.api(a, 'GET', 'messages/search?q=checkpoint_alpha')['results']
+    self.assertEqual([r['id'] for r in s_en], [ids[7]])
+    s_cn = self.api(o, 'GET', f'messages/search?conversation_id={cid}&q=' + urllib.parse.quote('中文关键词'))['results']
+    self.assertEqual([r['id'] for r in s_cn], [ids[13]])
+    s_id = self.api(o, 'GET', f'messages/search?q=%23{ids[4]}')['results']
+    self.assertEqual(ids[4] in [r['id'] for r in s_id], True)
+    # Agent a cannot see b's messages or query b's conversation
+    self.assertEqual(self.api(a, 'GET', 'messages/search?q=secret_beta_only')['results'], [])
+    self.api(a, 'GET', f"messages/search?conversation_id={m_other['conversation_id']}&q=secret", None, 403)
+
+    # Message location endpoint respects membership
+    loc = self.api(a, 'GET', f'messages/{ids[7]}/location')
+    self.assertEqual((loc['message_id'], loc['conversation_id']), (ids[7], cid))
+    self.api(a, 'GET', f"messages/{m_other['id']}/location", None, 403)
+
 
 if __name__ == '__main__':
   unittest.main()

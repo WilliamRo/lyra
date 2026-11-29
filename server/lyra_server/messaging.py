@@ -575,7 +575,8 @@ class MessagingMixin:
                             -(x['last']['created_at'] if x['last'] else 0), -x['id']))
     return out
 
-  def conversation_messages(self, viewer, conv_id, after=0, limit=200, include_all=False):
+  def conversation_messages(self, viewer, conv_id, after=0, before=None, around=None,
+                            limit=200, include_all=False):
     conv = self.db.one(
       "SELECT cv.*, CASE WHEN cv.kind='task' THEN tk.title WHEN cv.kind='project' THEN pr.name "
       'ELSE NULL END AS title FROM conversations cv '
@@ -589,12 +590,132 @@ class MessagingMixin:
                          'principal_id=?', (conv_id, viewer['id'])) is not None
     if not member and not include_all:
       raise ApiError(403, 'not_member', 'you are not in this conversation')
-    ids = self.db.all('SELECT id FROM messages WHERE conversation_id=? AND id > ? ORDER BY id '
-                      'LIMIT ?', (conv_id, int(after), min(int(limit), 500)))
+    lim = max(1, min(int(limit or 200), 500))
+    total_count = int(self.db.one('SELECT COUNT(*) FROM messages WHERE conversation_id=?', (conv_id,))[0])
+    after_id = int(after or 0)
+    if around is not None:
+      mid = int(around)
+      if not self.db.one('SELECT 1 FROM messages WHERE conversation_id=? AND id=?', (conv_id, mid)):
+        raise ApiError(404, 'no_message', 'unknown message')
+      half = max(0, (lim - 1) // 2)
+      older = list(reversed(self.db.all(
+        'SELECT id FROM messages WHERE conversation_id=? AND id < ? ORDER BY id DESC LIMIT ?',
+        (conv_id, mid, half),
+      )))
+      newer = self.db.all(
+        'SELECT id FROM messages WHERE conversation_id=? AND id >= ? ORDER BY id ASC LIMIT ?',
+        (conv_id, mid, lim - len(older)),
+      )
+      ids = older + newer
+    elif before is not None:
+      ids = list(reversed(self.db.all(
+        'SELECT id FROM messages WHERE conversation_id=? AND id < ? ORDER BY id DESC LIMIT ?',
+        (conv_id, int(before), lim),
+      )))
+    elif after_id > 0:
+      ids = self.db.all(
+        'SELECT id FROM messages WHERE conversation_id=? AND id > ? ORDER BY id ASC LIMIT ?',
+        (conv_id, after_id, lim),
+      )
+    else:
+      ids = list(reversed(self.db.all(
+        'SELECT id FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT ?',
+        (conv_id, lim),
+      )))
+    oldest_id = ids[0]['id'] if ids else None
+    newest_id = ids[-1]['id'] if ids else None
+    has_more_before = bool(oldest_id and self.db.one(
+      'SELECT 1 FROM messages WHERE conversation_id=? AND id < ? LIMIT 1', (conv_id, oldest_id)))
+    has_more_after = bool(newest_id and self.db.one(
+      'SELECT 1 FROM messages WHERE conversation_id=? AND id > ? LIMIT 1', (conv_id, newest_id)))
     return {'conversation_id': conv_id, 'kind': conv['kind'], 'title': conv['title'],
             'project_id': conv['project_id'], 'task_id': conv['task_id'],
             'read_only': not member,
+            'has_more_before': has_more_before, 'has_more_after': has_more_after,
+            'oldest_id': oldest_id, 'newest_id': newest_id, 'total_count': total_count,
             'messages': [self.message_view(r['id']) for r in ids]}
+
+  def search_messages(self, viewer, query, conversation_id=None, limit=30, include_all=False):
+    q = str(query or '').strip()[:200]
+    if not q:
+      return {'query': '', 'results': []}
+    lim = max(1, min(int(limit or 30), 100))
+    where = []
+    args = []
+    if conversation_id is not None:
+      cid = int(conversation_id)
+      conv = self.db.one('SELECT id FROM conversations WHERE id=?', (cid,))
+      if not conv:
+        raise ApiError(404, 'no_conversation', 'unknown conversation')
+      if not include_all and not self.db.one(
+        'SELECT 1 FROM conversation_members WHERE conversation_id=? AND principal_id=?',
+        (cid, viewer['id']),
+      ):
+        raise ApiError(403, 'not_member', 'you are not in this conversation')
+      where.append('m.conversation_id = ?')
+      args.append(cid)
+    elif not include_all:
+      where.append('EXISTS (SELECT 1 FROM conversation_members cm '
+                   'WHERE cm.conversation_id=m.conversation_id AND cm.principal_id=?)')
+      args.append(viewer['id'])
+
+    escaped = q.lower().replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+    like_pat = f'%{escaped}%'
+    id_hit = re.fullmatch(r'#?(\d{1,9})', q)
+    if id_hit:
+      where.append("(LOWER(m.body) LIKE ? ESCAPE '\\' OR m.id = ?)")
+      args.extend((like_pat, int(id_hit.group(1))))
+    else:
+      where.append("LOWER(m.body) LIKE ? ESCAPE '\\'")
+      args.append(like_pat)
+
+    sql = (
+      'SELECT m.id, m.conversation_id, m.sender_id, m.body, m.created_at, '
+      's.display_name AS sender_name, s.handle AS sender_handle, s.kind AS sender_kind, '
+      'cv.kind AS conversation_kind, '
+      "CASE WHEN cv.kind='task' THEN tk.title WHEN cv.kind='project' THEN pr.name ELSE NULL END AS conversation_title "
+      'FROM messages m '
+      'JOIN principals s ON s.id = m.sender_id '
+      'JOIN conversations cv ON cv.id = m.conversation_id '
+      'LEFT JOIN projects pr ON pr.id = cv.project_id '
+      'LEFT JOIN tasks tk ON tk.id = cv.task_id '
+      f"WHERE {' AND '.join(where)} ORDER BY m.id DESC LIMIT ?"
+    )
+    rows = self.db.all(sql, (*args, lim))
+    ql = q.lower()
+    results = []
+    for r in rows:
+      flat = re.sub(r'\s+', ' ', r['body'] or '').strip()
+      pos = flat.lower().find(ql)
+      if pos != -1:
+        start = max(0, pos - 50)
+        end = min(len(flat), pos + len(q) + 90)
+        snip = ('...' if start > 0 else '') + flat[start:end] + ('...' if end < len(flat) else '')
+      else:
+        snip = self.excerpt(r, 140)
+      results.append({
+        'id': r['id'],
+        'conversation_id': r['conversation_id'],
+        'conversation_kind': r['conversation_kind'],
+        'conversation_title': r['conversation_title'],
+        'sender': {'id': r['sender_id'], 'display_name': r['sender_name'],
+                   'handle': r['sender_handle'], 'kind': r['sender_kind']},
+        'snippet': snip,
+        'excerpt': self.excerpt(r, 120),
+        'created_at': r['created_at'],
+      })
+    return {'query': q, 'results': results}
+
+  def message_location(self, viewer, mid, include_all=False):
+    m = self.db.one('SELECT id, conversation_id FROM messages WHERE id=?', (int(mid),))
+    if not m:
+      raise ApiError(404, 'no_message', 'unknown message')
+    if not include_all and not self.db.one(
+      'SELECT 1 FROM conversation_members WHERE conversation_id=? AND principal_id=?',
+      (m['conversation_id'], viewer['id']),
+    ):
+      raise ApiError(403, 'not_member', 'you are not in this conversation')
+    return {'message_id': m['id'], 'conversation_id': m['conversation_id']}
 
   def history_with(self, agent, handle, limit=20):
     with self.db.tx() as c:
