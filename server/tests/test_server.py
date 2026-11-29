@@ -2917,6 +2917,43 @@ class StageFiveDModelTests(ServerCase):
     st, got = o.call('POST', '/api/v1/messages', {'to': a.pid, 'body': 'x' * 66000})
     self.assertEqual((st, got['error']), (413, 'body_too_large'))
 
+  def test_a_pre_release_v7_database_backfills_the_confirmed_model(self):
+    from lyra_server.db import Database
+    d = Path(tmpdir())
+    self.addCleanup(shutil.rmtree, d, True)
+    db = Database(d / 'lyra.sqlite')
+    now = time.time()
+    try:
+      with db.tx() as c:
+        pid = c.execute("INSERT INTO principals(kind, handle, display_name, status, created_at, admitted_at) "
+                        "VALUES ('agent', 'old7', 'Old7', 'admitted', ?, ?)", (now, now)).lastrowid
+        c.execute("INSERT INTO presence(principal_id, status, model_catalog) VALUES (?, ?, ?)",
+                  (pid, json.dumps({'busy': False}),
+                   json.dumps({'hot_switch': True, 'source': 't', 'updated_at': now, 'models': [
+                     {'id': 'model-a', 'label': 'Model A', 'efforts': ['low', 'high'], 'default_effort': 'low',
+                      'description': None}]})))
+        c.execute("INSERT INTO agent_model_config(principal_id, request_id, desired_model, desired_effort, "
+                  "apply_when, status, requested_at, updated_at, acked_at, applied_model, applied_effort) "
+                  "VALUES (?, 'mc_old', 'model-a', 'low', 'turn_end', 'applied', ?, ?, ?, 'model-a', 'low')",
+                  (pid, now, now, now))
+    finally:
+      db.close()
+    # i. The same database as an earlier v7 build left it: no confirmed columns yet.
+    conn = sqlite3.connect(str(d / 'lyra.sqlite'))
+    conn.executescript('ALTER TABLE agent_model_config DROP COLUMN confirmed_model; '
+                       'ALTER TABLE agent_model_config DROP COLUMN confirmed_effort;')
+    conn.close()
+    app = Lyra(config.validate(config.load(env={'LYRA_DATA_DIR': str(d), 'LYRA_PORT': '0'})))
+    try:
+      view = app.model_config_view(pid)
+      self.assertEqual((view['confirmed_model'], view['confirmed_effort']), ('model-a', 'low'))
+      # ii. Without model telemetry, an effort-only change resolves to the confirmed model.
+      got = app.set_model_config(None, pid, {'effort': 'high'})['model_config']
+      self.assertEqual((got['desired_model'], got['desired_effort']), ('model-a', 'high'))
+    finally:
+      app.stop()
+      app.db.close()
+
   def test_backup_restore_and_v6_upgrade_keep_model_state(self):
     o = self.owner()
     a = self.switchable(o, 'mcbak')

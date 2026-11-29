@@ -52,15 +52,15 @@ The catalog is checked locally against the server's limits. A missing, failing, 
 
 Busy-turn invariant: while the session is busy (or its turn state is unknown) a directive is acknowledged once as `pending_turn_end` and `switch_cmd` never runs. Once the check-in reports `busy: false`:
 
-- the daemon reads the current catalog, then takes `activity.turn_lock(pid)` without waiting (a prompt being admitted means "next check-in");
-- inside the lock it re-reads the live turn state (`activity.turn_running`) and stops if a turn started after the idle sample;
-- it acks `applying` (5 s timeout, no retry); a `409` (cancelled or replaced) drops the request for good;
-- if the current catalog no longer offers hot switching, the model or the effort, it acks `failed` (`withdrawn: ...`) and never runs the hook;
-- otherwise it records `applying` in `model_control.json`, runs `switch_cmd`, records the result, releases the lock and acks `applied` or `failed`.
+- the daemon acks `applying` first (5 s timeout, no retry), outside any lock; a `409` (cancelled or replaced) drops the request for good;
+- it takes `activity.turn_lock(pid)` without waiting (a prompt being admitted means "next check-in"), re-reads `model_control.json` (another controller may have claimed the request) and the live turn state (`activity.turn_running`), and stops if either changed;
+- still inside the lock it re-reads the catalog (`CATALOG_RECHECK_SEC` = 5 s); if hot switching, the model or the effort is gone it records and acks `failed` (`withdrawn: ...`) without running the hook, and reports the new catalog;
+- otherwise it records the `applying` claim, then starts `switch_runner.py` in its own session (POSIX) or process group (Windows). On POSIX the runner inherits the locked descriptor, so the lock stays held until the runner exits even if the daemon dies. The runner runs `switch_cmd` with a hard `SWITCH_TIMEOUT_SEC` (25 s), kills its process tree on timeout, and writes the exact result next to the request. The claim records the runner's pid and result path;
+- the daemon records the result, releases the lock and acks `applied` or `failed`.
 
-`UserPromptSubmit` takes the same lock before recording the turn, waiting at most `TURN_LOCK_WAIT_SEC` (75 s) and then proceeding anyway, so turn admission and a switch never overlap and neither can deadlock the other. Without `fcntl` (Windows) both fail open.
+The lock is `flock` on POSIX and an `msvcrt` byte-range lock on Windows. Without either, the catalog never offers hot switching. `UserPromptSubmit` takes the same lock and also waits while a recorded runner is alive within its time limit (on Windows a runner cannot inherit the lock), together at most `TURN_LOCK_WAIT_SEC` (40 s). It then records the turn, always within the hook's 45 s timeout. A switch holds the lock for at most 5 s + 25 s + 5 s, so a prompt always waits for it to end and never starts beside it.
 
-At most once per `request_id`: a ledger entry still at `applying` after a restart is never run again. It counts as `applied` when the session's reported `status.model` (id or label) and effort match the request, and `failed` (`interrupted: ...`) otherwise. A final result whose ack was lost is re-sent, not re-applied. The ledger keeps the last 50 requests.
+At most once per `request_id`: every decision re-reads the on-disk ledger, and a claim is written under the turn lock before the side effect. A claim still at `applying` is never run again. Recovery takes the turn lock and waits while its runner is alive. It then settles from the runner's result file, or, without one, from the session's reported `status.model` (id or label) and effort: `applied` when they match, otherwise `failed` (`interrupted: ...`). A final result whose ack was lost is re-sent, not re-applied, by any controller of the handle. On `SIGTERM` the daemon lets a running switch finish (it is time-limited) and records its result. The ledger keeps the last 50 requests.
 
 A check-in carrying a catalog that fails (413, 422 `bad_model_catalog`, or a dropped connection) is retried at once as a plain heartbeat; when that succeeds the next check-in reports the unavailable catalog. Model control errors never stop check-ins.
 

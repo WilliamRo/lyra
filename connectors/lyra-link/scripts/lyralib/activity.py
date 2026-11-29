@@ -13,16 +13,21 @@ import time
 
 try:
   import fcntl
-except ImportError:  # Windows: no advisory locks; turn admission and switching fail open
+except ImportError:  # Windows
   fcntl = None
+try:
+  import msvcrt
+except ImportError:  # POSIX
+  msvcrt = None
 
 from . import procwatch, store
 
 
 STALE_BUSY_SEC = 1200.0
-# A prompt waits at most this long for a running model switch (one short ack plus the
-# switch hook's own timeout), then proceeds anyway: a hook must never stall the session.
-TURN_LOCK_WAIT_SEC = 75.0
+# A prompt waits at most this long for a running model switch, then records its turn anyway.
+# It must stay below the UserPromptSubmit hook timeout in SKILL.md (45 s) and above what a
+# switch holds the lock for (model_adapter: catalog recheck 5 s + switch hook 25 s + 5 s grace).
+TURN_LOCK_WAIT_SEC = 40.0
 IDLE_SOURCES = {'Stop': 'stop', 'StopFailure': 'stop_failure', 'Notification': 'idle_prompt'}
 
 
@@ -38,16 +43,48 @@ def turn_lock_path(pid):
   return store.state_root() / 'activity' / f'claude-{int(pid)}.turn.lock'
 
 
+def locking_supported():
+  """flock on POSIX, msvcrt byte-range locks on Windows. Without either nothing switches."""
+  return fcntl is not None or msvcrt is not None
+
+
+def _lock_nb(fd):
+  if fcntl is not None:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+  else:
+    os.lseek(fd, 0, os.SEEK_SET)
+    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+
+def _unlock(fd):
+  if fcntl is not None:
+    fcntl.flock(fd, fcntl.LOCK_UN)
+  else:
+    os.lseek(fd, 0, os.SEEK_SET)
+    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
+class Gate:
+  """The outcome of turn_lock: `held` is True (held), False (another holder kept it) or None
+  (locking unavailable). `fd` is the locked descriptor; a switch runner inherits it on POSIX."""
+
+  def __init__(self, held, fd=None):
+    self.held, self.fd = held, fd
+
+  def __bool__(self):
+    return self.held is True
+
+
 @contextlib.contextmanager
 def turn_lock(pid, wait=0.0):
   """Exclusive gate between turn admission (UserPromptSubmit) and a model switch for one owner.
 
-  Yields True while held, False when another holder kept it for `wait` seconds, and None
-  when locking is unavailable (no fcntl, or the lock file cannot be opened). Callers fail
-  open: a prompt always proceeds; a switch proceeds on True or None and waits on False.
+  A prompt proceeds whatever the outcome (after at most `wait` seconds); a switch runs only
+  while the gate is held. On POSIX the lock follows the open file description, so a switch
+  runner that inherited it keeps it until the runner exits, even if the daemon dies.
   """
   fd = None
-  if fcntl is not None:
+  if locking_supported():
     try:
       path = turn_lock_path(pid)
       path.parent.mkdir(parents=True, exist_ok=True)
@@ -55,28 +92,38 @@ def turn_lock(pid, wait=0.0):
     except OSError:
       fd = None
   if fd is None:
-    yield None
+    yield Gate(None)
     return
   held = False
   try:
     deadline = time.monotonic() + max(0.0, wait)
     while True:
       try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _lock_nb(fd)
         held = True
         break
       except OSError:
         if time.monotonic() >= deadline:
           break
         time.sleep(0.05)
-    yield held
+    yield Gate(held, fd if held else None)
   finally:
     if held:
       try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        _unlock(fd)
       except OSError:
         pass
     os.close(fd)
+
+
+def _wait_for_switch(pid, deadline):
+  """Wait (until `deadline`) while a switch runner recorded for this owner is still alive. On
+  POSIX holding the turn lock already implies none is; this covers Windows, where a runner
+  cannot inherit the lock from a daemon that died."""
+  from . import model_adapter  # lazy: hooks stay light when nothing is switching
+  handle = store.linked_handle_for_pid(pid)
+  while handle and model_adapter.switch_running(handle) and time.monotonic() < deadline:
+    time.sleep(0.1)
 
 
 def handle_hook(raw, now=None, pid=None):
@@ -92,8 +139,11 @@ def handle_hook(raw, now=None, pid=None):
     if not pid or event not in ('UserPromptSubmit', 'Stop', 'StopFailure', 'Notification'):
       return None
     if event == 'UserPromptSubmit':
-      # Admit the turn only once no model switch is running (or the wait ran out).
+      # Admit the turn only once no model switch is running (or the wait ran out): the turn is
+      # always recorded before this hook's own timeout.
+      deadline = time.monotonic() + TURN_LOCK_WAIT_SEC
       with turn_lock(pid, wait=TURN_LOCK_WAIT_SEC):
+        _wait_for_switch(pid, deadline)
         return _record(pid, event, data, now)
     return _record(pid, event, data, now)
   except Exception:  # noqa: BLE001 - fail open

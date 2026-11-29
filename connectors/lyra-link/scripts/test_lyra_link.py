@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -200,15 +201,17 @@ class ModelAdapterTests(Base):
     out = Path(self.tmp) / 'env.json'
     dump = ('import json, os, sys; keys = ("LYRA_DESIRED_MODEL", "LYRA_DESIRED_EFFORT", "LYRA_HANDLE"); '
             'json.dump({k: os.environ.get(k) for k in keys}, open(sys.argv[1], "w"))')
-    real, seen = model_adapter.subprocess.run, {}
-    def spy(*args, **kwargs):
-      seen.update(kwargs)
-      return real(*args, **kwargs)
-    with patch.object(model_adapter.subprocess, 'run', spy):
+    real, seen = model_adapter.subprocess.Popen, []
+    def spy(argv, **kwargs):
+      seen.append((argv, kwargs))
+      return real(argv, **kwargs)
+    with patch.object(model_adapter.subprocess, 'Popen', spy):
       got = model_adapter.apply_config({'switch_cmd': self.py(dump) + [str(out)], 'handle': 'worker'},
                                        'model-a', 'high')
     self.assertEqual(got, {'ok': True, 'error': None, 'model': 'model-a', 'effort': 'high'})
-    self.assertIs(seen['shell'], False)
+    [(argv, kwargs)] = seen                     # the runner, which runs the hook without a shell
+    self.assertEqual(argv[:2], [sys.executable, '-B'])
+    self.assertFalse(kwargs.get('shell', False))
     self.assertEqual(json.loads(out.read_text(encoding='utf-8')),
                      {'LYRA_DESIRED_MODEL': 'model-a', 'LYRA_DESIRED_EFFORT': 'high', 'LYRA_HANDLE': 'worker'})
     # i. The hook may report what it actually applied; a failure carries its message.
@@ -231,10 +234,10 @@ class ModelAdapterTests(Base):
   def control(self, result=None, catalog=None, **kw):
     self.discovered, self.applied = 0, []
     self.offered = catalog or self.OFFERED
-    def discover(cfg):
+    def discover(cfg, **_kw):
       self.discovered += 1
       return {**self.offered, 'updated_at': float(self.discovered)}
-    def apply(cfg, model, effort, request_id=None):
+    def apply(cfg, model, effort, **_kw):
       self.applied.append((cfg['handle'], model, effort))
       if kw.get('during_apply'):
         kw['during_apply']()
@@ -312,12 +315,12 @@ class ModelAdapterTests(Base):
       self.assertTrue(held)
       mc, c = self.control(turn_lock=lock, is_busy=lambda: False), FakeModelClient()
       mc.after_checkin(c, self.directive('mc_t1'), busy=False, sent_catalog=False)
-      self.assertEqual((self.applied, c.acks), ([], []))
-    # ii. A turn that started after the idle sample aborts the switch before 'applying'.
+      self.assertEqual((self.applied, [a[1] for a in c.acks]), ([], ['applying']))
+    # ii. A turn that started after the idle sample stops the switch before the hook runs.
     self.prompt_hook()
     mc, c = self.control(turn_lock=lock, is_busy=lambda: activity.turn_running(SELF)), FakeModelClient()
     mc.after_checkin(c, self.directive('mc_t2'), busy=False, sent_catalog=False)
-    self.assertEqual((self.applied, c.acks), ([], []))
+    self.assertEqual((self.applied, [a[1] for a in c.acks]), ([], ['applying']))
     # iii. A prompt submitted while the switch runs waits for it to finish, then starts its turn.
     self.prompt_hook('Stop')
     order, threads = [], []
@@ -425,6 +428,133 @@ class ModelAdapterTests(Base):
     with self.assertRaises(LyraError):
       daemon.checkin_once(c, mc.decorate({}), mc, lambda msg: None)
     self.assertEqual(len(c.checkins), 1)
+
+  def test_the_turn_gate_locks_on_windows_too(self):
+    class FakeMsvcrt:
+      """msvcrt.locking semantics: one exclusive byte-range lock per file, any handle."""
+      LK_NBLCK, LK_UNLCK = 2, 0
+      def __init__(self):
+        self.locked = {}
+      def locking(self, fd, mode, nbytes):
+        key = os.fstat(fd).st_ino
+        if mode == self.LK_NBLCK:
+          if self.locked.get(key) not in (None, fd):
+            raise OSError(13, 'Permission denied')
+          self.locked[key] = fd
+        elif self.locked.get(key) == fd:
+          del self.locked[key]
+    with patch.object(activity, 'fcntl', None), patch.object(activity, 'msvcrt', FakeMsvcrt()):
+      self.assertTrue(activity.locking_supported())
+      with activity.turn_lock(SELF) as first:
+        with activity.turn_lock(SELF) as second:
+          self.assertEqual((first.held, second.held), (True, False))
+      with activity.turn_lock(SELF) as again:
+        self.assertTrue(again)
+      # i. A prompt arriving while the 'applying' ack is in flight stops the switch.
+      mc, c = self.control(turn_lock=lambda: activity.turn_lock(SELF),
+                           is_busy=lambda: activity.turn_running(SELF)), FakeModelClient()
+      self.prompt_hook('Stop')
+      c.on_ack = lambda status: status == 'applying' and self.prompt_hook()
+      mc.after_checkin(c, self.directive('mc_win'), busy=False, sent_catalog=False)
+      self.assertEqual((self.applied, [a[1] for a in c.acks]), ([], ['applying']))
+    # ii. With no locking at all the session never offers hot switching.
+    with patch.object(activity, 'fcntl', None), patch.object(activity, 'msvcrt', None):
+      self.assertFalse(activity.locking_supported())
+      with activity.turn_lock(SELF) as none:
+        self.assertIsNone(none.held)
+      path = self.write('catalog.json', self.OFFERED)
+      self.assertFalse(model_adapter.discover_catalog({'catalog_file': path, 'switch_cmd': self.py('pass')})
+                       ['hot_switch'])
+
+  def test_a_withdrawal_after_applying_still_runs_nothing(self):
+    mc, c = self.control(turn_lock=lambda: activity.turn_lock(SELF)), FakeModelClient()
+    mc.after_checkin(c, {}, busy=False, sent_catalog=True)
+    def withdraw(status):
+      if status == 'applying':                # accepted, and only then the session withdraws it
+        self.offered = {**self.OFFERED, 'hot_switch': False}
+    c.on_ack = withdraw
+    mc.after_checkin(c, self.directive('mc_late'), busy=False, sent_catalog=False)
+    self.assertEqual(self.applied, [])
+    self.assertEqual([a[1] for a in c.acks], ['applying', 'failed'])
+    self.assertEqual(mc.ledger()['mc_late']['status'], 'failed')
+    self.assertFalse(mc.decorate({})['model_catalog']['hot_switch'], 'the withdrawal is reported too')
+
+  def test_two_controllers_of_one_handle_never_switch_twice(self):
+    lock = lambda: activity.turn_lock(SELF)
+    first, second = self.control(turn_lock=lock), None
+    second = model_adapter.ModelControl('worker', {}, discover=first._discover, apply=first._apply, turn_lock=lock)
+    c1 = FakeModelClient(refuse={'applied': LyraError(0, 'unreachable', 'lost')})
+    c2 = FakeModelClient()
+    # i. While the first one switches (holding the lock), the second one gets the same request.
+    first._apply = (lambda real: lambda *a, **kw: (second.after_checkin(c2, self.directive('mc_two', 'applying'),
+                                                                        busy=False, sent_catalog=False),
+                                                  real(*a, **kw))[1])(first._apply)
+    first.after_checkin(c1, self.directive('mc_two'), busy=False, sent_catalog=False)
+    self.assertEqual(len(self.applied), 1)
+    # ii. The first one's final ack was lost; the second one only re-sends the recorded result.
+    second.after_checkin(c2, self.directive('mc_two', 'applying'), busy=False, sent_catalog=False)
+    self.assertEqual(len(self.applied), 1)
+    self.assertEqual(c2.acks[-1][:2], ('mc_two', 'applied'))
+
+  @unittest.skipUnless(os.name == 'posix', 'kills the daemon with SIGKILL')
+  def test_a_killed_daemon_leaves_no_untracked_switch(self):
+    import signal
+    marker = Path(self.tmp) / 'switched.txt'
+    slow = self.py('import sys, time; time.sleep(1.5); open(sys.argv[1], "a").write("x")') + [str(marker)]
+    cfg = {'catalog_file': self.write('catalog.json', self.OFFERED), 'switch_cmd': slow}
+    script = Path(self.tmp) / 'controller.py'
+    script.write_text(
+      'import json, os, sys\n'
+      f'sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n'
+      'from lyralib import activity, model_adapter\n'
+      'class Client:\n'
+      '  def model_config_ack(self, *args, **kwargs):\n'
+      '    return {}\n'
+      f'mc = model_adapter.ModelControl("worker", {cfg!r}, turn_lock=lambda: activity.turn_lock({SELF}))\n'
+      f'mc.after_checkin(Client(), {self.directive("mc_kill")!r}, busy=False, sent_catalog=False)\n',
+      encoding='utf-8')
+    proc = subprocess.Popen([sys.executable, '-B', str(script)], env=dict(os.environ))
+    ledger = model_adapter.ledger_path('worker')
+    deadline = time.time() + 15
+    while not (store.read_json(ledger) or {}).get('mc_kill', {}).get('runner_pid') and time.time() < deadline:
+      time.sleep(0.02)
+    claim = store.read_json(ledger)['mc_kill']
+    os.kill(proc.pid, signal.SIGKILL)         # the daemon dies mid-switch; its runner survives
+    proc.wait()
+    self.assertFalse(marker.exists())
+    # i. A new prompt waits for the surviving switch instead of starting beside it.
+    store.write_json(store.link_path('worker'), {'status': 'linked', 'claude_pid': SELF})
+    self.prompt_hook()
+    self.assertEqual(marker.read_text(encoding='utf-8'), 'x')
+    self.assertFalse(model_adapter.runner_alive(claim))
+    # ii. Recovery reads the runner's exact result; the hook never runs again.
+    mc, c = self.control(turn_lock=lambda: activity.turn_lock(SELF)), FakeModelClient()
+    mc.after_checkin(c, self.directive('mc_kill', 'applying'), busy=False, sent_catalog=False)
+    self.assertEqual(c.acks, [('mc_kill', 'applied', 'model-b', 'high', None)])
+    self.assertEqual((self.applied, marker.read_text(encoding='utf-8')), ([], 'x'))
+    self.assertFalse(Path(claim['result_path']).exists())
+
+  def test_turn_admission_waits_for_a_recorded_live_runner(self):
+    # Windows cannot hand the lock to a runner, so the claim's live runner is waited for.
+    runner = subprocess.Popen(self.py('import time; time.sleep(1.0)'))
+    reaper = threading.Thread(target=runner.wait, daemon=True)   # as a daemon or init would
+    reaper.start()
+    store.write_json(store.creds_path('worker'), {'token': 'test'})      # a joined handle
+    store.write_json(store.link_path('worker'), {'status': 'linked', 'claude_pid': SELF})
+    store.write_json(model_adapter.ledger_path('worker'), {'mc_live': {
+      'status': 'applying', 'runner_pid': runner.pid, 'started_at': time.time(), 'at': time.time()}})
+    self.assertTrue(model_adapter.switch_running('worker'))
+    started = time.monotonic()
+    self.prompt_hook()
+    waited = time.monotonic() - started
+    reaper.join(5)
+    self.assertGreater(waited, 0.5)
+    self.assertLess(waited, 10)
+    self.assertEqual(activity.gate(SELF)['state'], 'busy')
+    # i. A stale claim (past the runner's time limit) is never waited for.
+    store.write_json(model_adapter.ledger_path('worker'), {'mc_old': {
+      'status': 'applying', 'runner_pid': os.getpid(), 'started_at': time.time() - 3600}})
+    self.assertFalse(model_adapter.switch_running('worker'))
 
   def test_daemon_reports_the_catalog_and_waits_for_turn_end(self):
     store.write_json(store.link_path('worker'), {'status': 'linked', 'claude_pid': SELF})
