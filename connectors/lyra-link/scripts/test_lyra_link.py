@@ -673,13 +673,13 @@ class ModelAdapterTests(Base):
       'while not os.path.exists(spec["confirm_path"]):\n'
       '  time.sleep(0.02)\n'
       'hook = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)\n'
-      'json.dump({"pid": hook.pid, "group": True}, open(spec["hook_pid_path"], "w"))\n'
+      'json.dump({"pid": hook.pid, "pgid": hook.pid, "group": True}, open(spec["hook_pid_path"], "w"))\n'
       'time.sleep(60)                     # stalls: never enforces its own time limit\n', encoding='utf-8')
     seen = {}
     real_kill = model_adapter.kill_hook
-    def spy(claim, started=None, then=None):
+    def spy(claim, started=None, then=None, **kw):
       seen['pid'] = (store.read_json(claim.get('hook_pid')) or {}).get('pid')
-      return real_kill(claim, started, then)
+      return real_kill(claim, started, then, **kw)
     with patch.object(model_adapter, 'RUNNER', fake), patch.object(model_adapter, 'SWITCH_TIMEOUT_SEC', 1), \
         patch.object(model_adapter, 'RUNNER_GRACE_SEC', 0.5), patch.object(model_adapter, 'kill_hook', spy):
       started = time.monotonic()
@@ -745,6 +745,114 @@ class ModelAdapterTests(Base):
       time.sleep(0.5)
       self.assertEqual(runtime.read_text(encoding='utf-8').strip(), final)
       self.prompt_hook('Stop')
+
+  def test_a_worker_left_by_the_switch_command_is_stopped_with_its_runner(self):
+    import signal
+    kill = getattr(signal, 'SIGKILL', signal.SIGTERM)          # TerminateProcess on Windows
+    worker = Path(self.tmp) / 'worker.py'
+    worker.write_text(
+      'import os, sys, time\n'
+      'runtime, release, early, pidfile = sys.argv[1:5]\n'
+      'open(pidfile, "w").write(str(os.getpid()))\n'
+      'def switch():\n'
+      '  open(runtime, "w").write(os.environ["LYRA_DESIRED_MODEL"])\n'
+      'if early == "1":\n'
+      '  switch()\n'
+      'while not os.path.exists(release):\n'
+      '  time.sleep(0.02)\n'
+      'if early != "1":\n'
+      '  switch()\n', encoding='utf-8')
+    launcher = Path(self.tmp) / 'launcher.py'
+    launcher.write_text(
+      'import os, subprocess, sys\n'
+      'subprocess.Popen([sys.executable, sys.argv[1]] + sys.argv[2:6], stdin=subprocess.DEVNULL,\n'
+      '                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n'
+      'open(sys.argv[6], "w").write(str(os.getpid()))\n'
+      'sys.exit(0)                         # the launcher is done; its worker is not\n', encoding='utf-8')
+    def pid_in(path):
+      try:
+        return int(path.read_text(encoding='utf-8'))
+      except (OSError, ValueError):
+        return None
+    # i. Worker still blocked: failed, the worker is gone before the ack, and model-a stays.
+    # ii. Worker already switched to model-b before the runner died: applied.
+    for early, expected, final in ((False, 'failed', 'model-a'), (True, 'applied', 'model-b')):
+      tag = int(early)
+      runtime, release = Path(self.tmp) / f'runtime-{tag}.txt', Path(self.tmp) / f'release-{tag}'
+      worker_pid, launcher_pid = Path(self.tmp) / f'worker-{tag}.pid', Path(self.tmp) / f'launcher-{tag}.pid'
+      runtime.write_text('model-a', encoding='utf-8')
+      hook = [sys.executable, str(launcher), str(worker), str(runtime), str(release), str(tag),
+              str(worker_pid), str(launcher_pid)]
+      mc = model_adapter.ModelControl(
+        'worker', {'switch_cmd': hook}, discover=lambda cfg, **kw: dict(self.OFFERED),
+        turn_lock=lambda: activity.turn_lock(SELF),
+        current_status=lambda: {'model': runtime.read_text(encoding='utf-8').strip(), 'effort': 'high'})
+      c, rid = FakeModelClient(), f'mc_worker_{tag}'
+      at_ack = {}
+      c.on_ack = lambda status: at_ack.setdefault(status, pid_in(worker_pid) and procwatch.is_alive(pid_in(worker_pid)))
+      thread = threading.Thread(target=mc.after_checkin, args=(c, self.directive(rid)),
+                                kwargs={'busy': False, 'sent_catalog': False})
+      thread.start()
+      claim, deadline = {}, time.time() + 20
+      while time.time() < deadline:
+        claim = mc.ledger().get(rid) or {}
+        w, l = pid_in(worker_pid), pid_in(launcher_pid)
+        if (claim.get('runner_pid') and w and l and procwatch.is_alive(w) and not procwatch.is_alive(l)
+            and (runtime.read_text(encoding='utf-8').strip() == 'model-b') == early):
+          break
+        time.sleep(0.02)
+      w = pid_in(worker_pid)
+      self.assertTrue(claim.get('runner_pid') and w and procwatch.is_alive(w), claim)
+      self.assertFalse(procwatch.is_alive(pid_in(launcher_pid)), 'the launcher already exited')
+      os.kill(claim['runner_pid'], kill)                       # only the runner dies; the controller lives
+      thread.join(20)
+      self.assertFalse(thread.is_alive())
+      self.assertEqual([a[1] for a in c.acks], ['applying', expected])
+      if not early:
+        self.assertEqual(c.acks[-1][4], 'interrupted: switch runner exited without a result; it and its hook were stopped')
+      self.assertFalse(at_ack[expected], 'the worker was gone before the terminal ack')
+      self.assertFalse(procwatch.is_alive(w))
+      # iii. The next prompt is admitted, then the blocker is released: nothing switches late.
+      started = time.monotonic()
+      self.prompt_hook()
+      self.assertLess(time.monotonic() - started, 5)
+      release.write_text('go', encoding='utf-8')
+      time.sleep(0.5)
+      self.assertEqual(runtime.read_text(encoding='utf-8').strip(), final)
+      self.prompt_hook('Stop')
+
+  def test_the_runner_waits_for_workers_its_hook_leaves_behind(self):
+    marker = Path(self.tmp) / 'late.txt'
+    late = self.py('import subprocess, sys; subprocess.Popen([sys.executable, "-c", '
+                   '"import sys, time; time.sleep(0.8); open(sys.argv[1], \\"w\\").write(\\"x\\")", sys.argv[1]], '
+                   'stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)') + [str(marker)]
+    got = model_adapter.apply_config({'switch_cmd': late}, 'model-b', 'high', request_id='mc_late_worker')
+    # The hook exited at once, but its worker is part of the switch: the result waits for it.
+    self.assertTrue(got['ok'], got)
+    self.assertEqual(marker.read_text(encoding='utf-8'), 'x')
+
+  @unittest.skipUnless(os.name == 'nt', 'Windows job objects')
+  def test_windows_job_objects_hold_and_stop_a_whole_tree(self):
+    from lyralib import switch_runner
+    name = f'Local\\lyra-test-{os.getpid()}-{int(time.time() * 1000)}'
+    job = switch_runner.Job.create(name)
+    try:
+      self.assertFalse(switch_runner.job_active(name, job.handle))
+      proc = subprocess.Popen(self.py('import subprocess, sys, time; '
+                                      'subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]); '
+                                      'time.sleep(30)'))
+      job.assign(proc)
+      time.sleep(0.5)
+      self.assertTrue(switch_runner.job_active(name))           # by name, from another handle
+      switch_runner.job_terminate(name)
+      deadline = time.time() + 5
+      while switch_runner.job_active(name, job.handle) and time.time() < deadline:
+        time.sleep(0.05)
+      self.assertFalse(switch_runner.job_active(name, job.handle))
+      proc.wait(5)
+    finally:
+      job.close()
+    self.assertFalse(switch_runner.job_active(name), 'a closed job is gone')
 
   def test_daemon_reports_the_catalog_and_waits_for_turn_end(self):
     store.write_json(store.link_path('worker'), {'status': 'linked', 'claude_pid': SELF})

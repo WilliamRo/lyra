@@ -27,7 +27,7 @@ import tempfile
 import time
 import unicodedata
 
-from . import activity, procwatch, store
+from . import activity, procwatch, store, switch_runner
 from .client import LyraError
 
 
@@ -188,41 +188,60 @@ def _claim_limit():
   return CONFIRM_SEC + SWITCH_TIMEOUT_SEC + RUNNER_GRACE_SEC + KILL_WAIT_SEC + 5
 
 
-def _alive_hook(paths_or_claim, now=None, started=None):
-  """The recorded hook pid while that hook may still be running, else None."""
+def _hook_record(paths_or_claim, now=None, started=None):
+  """The recorded hook tree ({pid, pgid} on POSIX, {pid, job} on Windows), unless far too old."""
   path = paths_or_claim.get('hook_pid_path') or paths_or_claim.get('hook_pid')
   rec = store.read_json(path) if path else None
-  pid = rec.get('pid') if isinstance(rec, dict) else None
-  if not pid:
+  if not isinstance(rec, dict) or not rec.get('pid'):
     return None
   if started is not None and (now or time.time()) - started >= _claim_limit():
-    return None                       # far past any switch: the pid may belong to someone else now
-  return pid if procwatch.is_alive(pid) else None
+    return None                       # far past any switch: the ids may belong to someone else now
+  return rec
 
 
-def kill_hook(paths_or_claim, started=None, then=None):
-  """Stop a recorded hook's process tree (its own session/process group) and wait for it.
-  `then()` runs between the signal and the wait (stopping a still-running runner lets the killed
-  hook be reaped). True when no recorded hook is left running."""
-  pid = _alive_hook(paths_or_claim, started=started)
-  if not pid:
+def _tree_alive(rec, job_handle=None):
+  """True while any process of the hook's tree is left: its process group on POSIX, its job on
+  Windows, not just the first pid (which may exit while a worker it started keeps running)."""
+  if rec.get('job') and os.name == 'nt':
+    return switch_runner.job_active(rec['job'], job_handle)
+  if rec.get('pgid') and os.name == 'posix':
+    return switch_runner.group_alive(rec['pgid'])
+  return procwatch.is_alive(rec['pid'])
+
+
+def _alive_hook(paths_or_claim, now=None, started=None, job_handle=None):
+  """The recorded hook while any process of its tree may still be running, else None."""
+  rec = _hook_record(paths_or_claim, now, started)
+  return rec if rec is not None and _tree_alive(rec, job_handle) else None
+
+
+def kill_hook(paths_or_claim, started=None, then=None, job_handle=None):
+  """Stop a recorded hook's whole tree (killpg on POSIX, TerminateJobObject on Windows) and wait
+  until none of it is left. `then()` runs between the signal and the wait (stopping a still-running
+  runner lets the killed hook be reaped). True when nothing of the hook is left running."""
+  rec = _alive_hook(paths_or_claim, started=started, job_handle=job_handle)
+  if rec is None:
     if then:
       then()
     return True
   try:
-    if os.name == 'posix':
-      os.killpg(pid, signal.SIGKILL)
+    if rec.get('job') and os.name == 'nt':
+      switch_runner.job_terminate(rec['job'], job_handle)
+    elif rec.get('pgid') and os.name == 'posix':
+      os.killpg(rec['pgid'], signal.SIGKILL)
+    elif os.name == 'posix':
+      os.killpg(rec['pid'], signal.SIGKILL)
     else:
-      subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)], stdin=subprocess.DEVNULL,
+      subprocess.run(['taskkill', '/F', '/T', '/PID', str(rec['pid'])], stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
   except OSError:
     pass
   if then:
     then()
   deadline = time.monotonic() + KILL_WAIT_SEC
-  while procwatch.is_alive(pid) and time.monotonic() < deadline:
+  while _tree_alive(rec, job_handle) and time.monotonic() < deadline:
     time.sleep(0.05)
-  return not procwatch.is_alive(pid)
+  return not _tree_alive(rec, job_handle)
 
 
 def _clear(paths, *keys):
@@ -251,9 +270,27 @@ def apply_config(cfg, desired_model, desired_effort, request_id=None, gate=None,
   work.mkdir(parents=True, exist_ok=True)
   paths = switch_paths(work, request_id)
   _clear(paths, 'result', 'confirm', 'hook_pid')
-  store.atomic_write(paths['spec'], json.dumps({
-    'argv': argv, 'env': env, 'timeout': SWITCH_TIMEOUT_SEC, 'result_path': paths['result'],
-    'confirm_path': paths['confirm'], 'confirm_timeout': CONFIRM_SEC, 'hook_pid_path': paths['hook_pid']}))
+  spec = {'argv': argv, 'env': env, 'timeout': SWITCH_TIMEOUT_SEC, 'result_path': paths['result'],
+          'confirm_path': paths['confirm'], 'confirm_timeout': CONFIRM_SEC, 'hook_pid_path': paths['hook_pid']}
+  job = None
+  if os.name == 'nt':
+    # The hook's tree lives in a named job this call holds open until the switch is settled; the
+    # runner stays outside it, joins it only after the confirmation, and sets kill-on-close.
+    spec['job_name'] = f"Local\\lyra-switch-{Path(paths['spec']).stem}-{secrets.token_hex(4)}"
+    try:
+      job = switch_runner.Job.create(spec['job_name'])
+    except OSError as e:
+      return {'ok': False, 'error': f'switch job not created: {e}'[:240], 'model': None, 'effort': None}
+  try:
+    return _run_switch(spec, paths, job, gate, on_spawn, work, work_dir, desired_model, desired_effort)
+  finally:
+    if job is not None:
+      job.close()
+
+
+def _run_switch(spec, paths, job, gate, on_spawn, work, work_dir, desired_model, desired_effort):
+  store.atomic_write(paths['spec'], json.dumps(spec))
+  job_handle = job.handle if job is not None else None
   inherit = os.name == 'posix' and gate is not None and gate.fd is not None
   if os.name == 'posix':
     extra = {'start_new_session': True, 'pass_fds': (gate.fd,) if inherit else ()}
@@ -298,13 +335,17 @@ def apply_config(cfg, desired_model, desired_effort, request_id=None, gate=None,
     stalled = True
   result = None if stalled else store.read_json(paths['result'])
   if isinstance(result, dict):
+    # The runner waited for the whole tree; anything still left is stopped before settling.
+    if not kill_hook({'hook_pid': paths['hook_pid']}, job_handle=job_handle):
+      return {'ok': False, 'interrupted': True, 'unstopped': True, 'model': None, 'effort': None,
+              'error': 'the switch hook left processes that could not be stopped'}
     finish(None)
     return result_record(result, desired_model, desired_effort)
   # iii. No result: the runner stalled or died, and its hook may still be running. The hook's pid
   #      record is kept until its whole tree is verified gone; then the caller reconciles what may
   #      already have taken effect (`interrupted`). If it cannot be stopped, nothing is cleared,
   #      so recovery and turn admission keep waiting for it (`unstopped`).
-  stopped = kill_hook({'hook_pid': paths['hook_pid']}, then=stop_runner if stalled else None)
+  stopped = kill_hook({'hook_pid': paths['hook_pid']}, then=stop_runner if stalled else None, job_handle=job_handle)
   why = 'switch runner stalled' if stalled else 'switch runner exited without a result'
   if not stopped:
     return {'ok': False, 'interrupted': True, 'unstopped': True, 'model': None, 'effort': None,
