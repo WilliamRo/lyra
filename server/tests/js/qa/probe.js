@@ -573,9 +573,9 @@
       const row = () => q(`.agent[data-agent-id="${id}"] .model-pending`);
       q('[data-act="model-apply"]', ctl(id)).click();
       await until(() => badge(id) && badge(id).dataset.status === 'queued', 3000, 'queued');
-      const calls = (await hook('model-calls')).calls;
-      const put = calls.filter((c) => c.method === 'PUT').pop();
-      ok(put && put.body.model === 'model-a' && put.body.effort === 'high' && put.body.apply_when === 'turn_end', 'PUT body ' + JSON.stringify(put && put.body));
+      const cfg = (await board()).agents.find((x) => String(x.id) === String(id)).model_config;
+      ok(cfg && cfg.desired_model === 'model-a' && cfg.desired_effort === 'high' && cfg.apply_when === 'turn_end'
+        && /^mc_[0-9a-f]{16}$/.test(cfg.request_id), 'the server stored the request ' + JSON.stringify(cfg));
       ok(badge(id).textContent === 'Queued: Model A (high)' && row(), 'Queued, with the row dot');
       await modelStatus('claude', 'pending_turn_end');
       await until(() => badge(id).dataset.status === 'pending_turn_end', 3000, 'pending');
@@ -591,6 +591,11 @@
       await modelStatus('claude', 'applied');
       await until(() => badge(id).dataset.status === 'applied' && !row(), 3000, 'applied');
       ok(/^Confirmed: Model A \((low|medium|high)\)$/.test(badge(id).textContent) && badge(id).classList.contains('ok'), 'confirmed: ' + badge(id).textContent);
+      // Acks only move forward: a fresh request to show a failure.
+      q('[data-act="model-apply"]', ctl(id)).click();
+      await until(() => badge(id).dataset.status === 'queued', 3000, 'queued for the failure case');
+      await modelStatus('claude', 'applying');
+      await until(() => badge(id).dataset.status === 'applying', 3000, 'applying again');
       await modelStatus('claude', 'failed', 'model not available on this plan');
       await until(() => q('.model-ctl-error', ctl(id)), 3000, 'failed');
       ok(q('.model-ctl-error', ctl(id)).textContent === 'model not available on this plan' && badge(id).classList.contains('bad'), 'clear inline error');
@@ -619,7 +624,7 @@
       refresh.click();
       await until(() => q('.model-ctl-msg', ctl(dario)), 3000, 'refresh requested');
       ok(/^Refresh requested/.test(q('.model-ctl-msg', ctl(dario)).textContent), 'refresh note');
-      ok((await hook('model-calls')).calls.some((c) => c.method === 'POST' && c.path.endsWith('/model-catalog/refresh')), 'POST refresh sent');
+      ok((await hook('log')).log.some((e) => e.method === 'POST' && e.path.endsWith('/model-catalog/refresh') && e.status < 300), 'POST refresh accepted');
     });
     await step('agents: a live update keeps the unsaved choice and the focused control', async () => {
       const id = agentIdOf('Claude');
@@ -709,7 +714,9 @@
       const since = await openFresh('Kimi');
       cid = convId('Kimi');
       await until(() => plain().length === 25 && q('#messages .msg.live'), 4000, '25 and the live bubble');
-      const r = await reads(cid, since);
+      // A warm open paints from the cache at once; its revalidation read may still be on its way.
+      let r = await reads(cid, since);
+      for (let i = 0; i < 20 && !r.length; i++) { await wait(100); r = await reads(cid, since); }
       // A cold open reads the newest 25; a warm one (visited before) paints the cached 25 and re-reads them.
       ok(r.length >= 1 && (r[0].query === 'limit=25' || /^after=\d+&limit=200$/.test(r[0].query)),
         'first read ' + JSON.stringify(r.map((e) => e.query)));

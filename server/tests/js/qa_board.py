@@ -27,7 +27,6 @@ import base64
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import re
 import os
 from pathlib import Path
 import shutil
@@ -476,10 +475,7 @@ class QAState:
     self.reset_next = False
     self.log = []           # [{'method', 'path', 'start', 'end', 'status'}]
     self.expected = set()   # paths with injected failures or stalls (their console noise is expected)
-    # Stage 5D, until the backend lands: per-principal model_catalog / model_config the proxy adds to
-    # /api/v1/board and the model endpoints it answers (each change pokes a real principal event).
-    self.models = {}        # principal id -> {'catalog': dict | None, 'config': dict | None}
-    self.model_calls = []   # (method, path, body) of model endpoint calls the proxy answered
+
 
   def hold_next(self, path, timeout=30):
     """Hold the next response body for `path` after the server produced it; set the event to release."""
@@ -567,71 +563,26 @@ class _ProxyHandler(BaseHTTPRequestHandler):
       self.board.agents[one('handle')].call('POST', f"/api/v1/conversations/{int(one('conv'))}/messages",
                                             {'body': one('text', 'hello')})
       return self._json(200, {'said': True})
+    # Stage 5D: the seeded agent itself reports its catalog and acknowledges requests through the real
+    # agent routes (PUT /me/model-catalog, POST /me/model-config/ack); the server emits the events.
     if name == 'model':                    # /__qa/model?handle=h&catalog=<json|none>
-      pid = self.board.ids[one('handle')]
       raw = one('catalog', 'none')
-      with qa.lock:
-        slot = qa.models.setdefault(pid, {'catalog': None, 'config': None})
-        slot['catalog'] = None if raw == 'none' else json.loads(raw)
-      self._poke(pid)
-      return self._json(200, {'ok': True})
-    if name == 'model-calls':
-      with qa.lock:
-        return self._json(200, {'calls': [{'method': m, 'path': pth, 'body': b} for m, pth, b in qa.model_calls]})
+      agent = self.board.agents[one('handle')]
+      out = agent.call('PUT', '/api/v1/me/model-catalog', {'model_catalog': None if raw == 'none' else json.loads(raw)})
+      return self._json(200, out)
     if name == 'model-status':             # /__qa/model-status?handle=h&status=s[&error=e]
-      pid = self.board.ids[one('handle')]
-      status = one('status')
-      with qa.lock:
-        cfg = dict(qa.models.setdefault(pid, {'catalog': None, 'config': None})['config'] or {})
-        cfg.update({'status': status, 'updated_at': time.time(), 'error': one('error')})
-        if status == 'applied':
-          cfg.update({'applied_model': cfg.get('desired_model'), 'applied_effort': cfg.get('desired_effort'), 'acked_at': time.time()})
-        qa.models[pid]['config'] = cfg
-      self._poke(pid)
-      return self._json(200, {'ok': True, 'model_config': cfg})
+      agent = self.board.agents[one('handle')]
+      req = (agent.call('GET', '/api/v1/me').get('model_control') or {}).get('request')
+      if not req:
+        return self._json(409, {'error': 'no_active_request'})
+      body = {'request_id': req['request_id'], 'status': one('status'), 'error': one('error')}
+      if one('status') == 'applied':
+        body.update({'model': req.get('desired_model'), 'effort': req.get('desired_effort')})
+      return self._json(200, agent.call('POST', '/api/v1/me/model-config/ack', body))
     if name == 'log':
       with qa.lock:
         return self._json(200, {'log': list(qa.log), 'expected': sorted(qa.expected)})
     return None
-
-  def _poke(self, pid):
-    """A real principal event for pid (an empty PATCH), so the board refreshes as it will for real."""
-    self.board.owner.call('PATCH', f'/api/v1/admin/principals/{pid}', {})
-
-  def _fake_model(self, u, body, entry):
-    """Answer the Stage 5D model endpoints for principals the test stubs (see QAState.models)."""
-    m = re.fullmatch(r'/api/v1/admin/principals/(\d+)/(model-config|model-catalog/refresh)', u.path)
-    if not m or int(m.group(1)) not in self.qa.models:
-      return False
-    pid, what = int(m.group(1)), m.group(2)
-    data = json.loads(body or b'{}') if body else {}
-    with self.qa.lock:
-      self.qa.model_calls.append((self.command, u.path, data))
-      slot = self.qa.models[pid]
-      now = time.time()
-      if what == 'model-config' and self.command == 'PUT':
-        slot['config'] = {'request_id': f'qa-{len(self.qa.model_calls)}', 'desired_model': data.get('model'),
-                          'desired_effort': data.get('effort'), 'apply_when': data.get('apply_when', 'turn_end'),
-                          'status': 'queued', 'error': None, 'requested_at': now, 'updated_at': now, 'acked_at': None,
-                          'applied_model': None, 'applied_effort': None}
-        status, out = 200, {'model_config': slot['config']}
-      elif what == 'model-config' and self.command == 'DELETE':
-        cfg = slot['config']
-        if not cfg or cfg.get('status') not in ('queued', 'pending_turn_end'):
-          status, out = 409, {'error': 'not_cancellable', 'message': 'nothing to cancel'}
-        else:
-          cfg = dict(cfg, status='cancelled', updated_at=now)
-          slot['config'] = cfg
-          status, out = 200, {'model_config': cfg}
-      elif what == 'model-catalog/refresh' and self.command == 'POST':
-        status, out = 202, {'ok': True, 'requested': True}
-      else:
-        status, out = 405, {'error': 'method_not_allowed'}
-    self._json(status, out)
-    entry['end'], entry['status'] = time.monotonic(), status
-    if status < 300:
-      self._poke(pid)
-    return True
 
   def _forward(self):
     u = urlsplit(self.path)
@@ -681,8 +632,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     stalling = self.qa.take(self.qa.stall, u.path)
     if stalling:
       time.sleep(stalling['ms'] / 1000)
-    if self.qa.models and '/model-c' in u.path and self._fake_model(u, body, entry):
-      return
     query = u.query
     if u.path == '/api/v1/events' and self.qa.reset_next:
       self.qa.reset_next = False
@@ -716,15 +665,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     is_sse = (resp.getheader('Content-Type') or '').startswith('text/event-stream')
     payload = None if is_sse else resp.read()
     holding = None if is_sse else self.qa.take(self.qa.hold, u.path)
-    if u.path == '/api/v1/board' and resp.status == 200 and payload and self.qa.models:
-      board = json.loads(payload)
-      with self.qa.lock:
-        for a in board.get('agents', []):
-          slot = self.qa.models.get(a.get('id'))
-          if slot is not None:
-            (a.setdefault('presence', {}) or {})['model_catalog'] = slot['catalog']
-            a['model_config'] = slot['config']
-      payload = json.dumps(board).encode()
     if u.path == '/' and 'qa=probe' in (u.query or '') and payload:
       payload = payload.replace(b'</head>', b'<script src="/__qa/probe.js" defer></script>\n</head>')
     self.send_response(resp.status)
