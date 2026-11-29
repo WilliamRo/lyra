@@ -521,7 +521,7 @@ class AttachmentTests(ServerCase):
         self.assertEqual(o.call('GET', image['url']), (200, data))
         self.assertEqual(o.last_headers['Content-Type'], image['mime_type'])
         self.assertEqual(o.last_headers['X-Content-Type-Options'], 'nosniff')
-        self.assertIn("img-src 'self';", o.last_headers['Content-Security-Policy'])
+        self.assertIn("img-src 'self' data:", o.last_headers['Content-Security-Policy'])
         self.assertTrue(o.last_headers['Content-Disposition'].startswith('inline; filename="'))
         self.assertEqual(o.last_headers['Cache-Control'], 'private, max-age=86400')
     for data, status, code in [(b'', 422, 'empty_attachment'), (self.png * 2, 413, 'attachment_too_large'),
