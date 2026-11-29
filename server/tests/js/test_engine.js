@@ -1183,4 +1183,84 @@
     assert.ok(!keep.has(1), 'a zero count is not a read in flight: the old record goes');
     assert.ok(keep.has(2), 'a young record (10 ms) stays');
   });
+
+  test('board: task timeline order, current entry, merges and kind labels', function () {
+    var e = function (id, kind, summary) { return { id: id, kind: kind, summary: summary, created_at: 100 + id }; };
+    var rows = LB.timeline([e(3, 'milestone', 'QA sign-off'), e(1, 'created', 'Initial build'), null, { id: null },
+      e(2, 'note', 'Requested fixes')]);
+    assert.deep(rows.map(function (r) { return r.entry.summary + (r.current ? '*' : ''); }),
+      ['Initial build', 'Requested fixes', 'QA sign-off*'], 'oldest first, the newest is current, blanks dropped');
+    assert.deep(LB.timeline([]), []);
+    assert.deep(LB.timeline(null), []);
+    var list = [e(1, 'created', 'a'), e(2, 'note', 'b')];
+    var merged = LB.mergeHistory(list, e(4, 'milestone', 'Deployed live'));
+    assert.deep(merged.map(function (x) { return x.id; }), [1, 2, 4]);
+    assert.eq(list.length, 2, 'the input is not mutated');
+    var replaced = LB.mergeHistory(merged, { id: '2', kind: 'note', summary: 'b2' });
+    assert.deep(replaced.map(function (x) { return x.summary; }), ['a', 'b2', 'Deployed live'], 'same id (string or number) replaces');
+    assert.deep(LB.mergeHistory(null, e(1, 'created', 'x')).length, 1);
+    assert.eq(LB.historyKindLabel('milestone'), 'Milestone');
+    assert.eq(LB.historyKindLabel('assignees'), 'Assignees');
+    assert.eq(LB.historyKindLabel('__proto__'), 'Update', 'unknown kinds (even prototype keys) read "Update"');
+    assert.eq(LB.historyKindLabel('constructor'), 'Update');
+  });
+
+  test('board: milestone form limits, History button label and the current-work line', function () {
+    assert.deep(LB.HISTORY_LIMITS, { summary: 240, detail: 2000 });
+    assert.eq(LB.milestoneProblem('  ', ''), 'Write a short summary first.');
+    assert.eq(LB.milestoneProblem(null), 'Write a short summary first.');
+    assert.eq(LB.milestoneProblem(' QA sign-off ', ''), '');
+    assert.eq(LB.milestoneProblem('x'.repeat(240), 'y'.repeat(2000)), '', 'both limits are inclusive');
+    assert.eq(LB.milestoneProblem('x'.repeat(241)), 'The summary is 241 characters; 240 at most.');
+    assert.eq(LB.milestoneProblem('ok', 'y'.repeat(2001)), 'The detail is 2001 characters; 2000 at most.');
+    assert.deep(LB.historyButton(0, 'Ship it'), { count: null, label: 'History of Ship it: 0 entries' });
+    assert.deep(LB.historyButton(1, 'Ship it'), { count: 1, label: 'History of Ship it: 1 entry' });
+    assert.deep(LB.historyButton('5', ''), { count: 5, label: 'History of this task: 5 entries' });
+    assert.deep(LB.historyButton(undefined, 'T'), { count: null, label: 'History of T: 0 entries' });
+    assert.eq(LB.currentWork({}), null, 'a legacy task has no line');
+    assert.eq(LB.currentWork({ current_work: null }), null);
+    assert.eq(LB.currentWork({ current_work: { summary: '   ' } }), null);
+    assert.deep(LB.currentWork({ current_work: { summary: ' Deployed live ', created_at: 42, kind: 'status' } }),
+      { summary: 'Deployed live', at: 42, kind: 'status' });
+  });
+
+  test('board: a task view never rolls back; limits count code points like the server', function () {
+    var A = { id: 7, summary: 'A' }, Bv = { id: 9, summary: 'B' };
+    var board = { id: 1, title: 'T', version: 3, status: 'in_review', current_work: Bv, history_count: 7 };
+    var lateA = { id: 1, title: 'T', version: 3, status: 'in_review', current_work: A, history_count: 6 };
+    var got = LB.reconcileTask(board, lateA);
+    assert.deep([got.current_work.summary, got.history_count, got.version], ['B', 7, 3], 'a late answer for line A keeps B');
+    var edited = { id: 1, title: 'T2', version: 4, status: 'done', current_work: { id: 10, summary: 'Status' }, history_count: 8 };
+    got = LB.reconcileTask(board, edited);
+    assert.deep([got.title, got.status, got.current_work.summary, got.history_count], ['T2', 'done', 'Status', 8]);
+    got = LB.reconcileTask(edited, Object.assign({}, board, { title: 'old' }));
+    assert.deep([got.title, got.version, got.current_work.id], ['T2', 4, 10], 'an older version never replaces fields');
+    got = LB.reconcileTask({ id: 1, version: 2, current_work: null, history_count: 0 }, { id: 1, version: 2, current_work: A, history_count: 1 });
+    assert.deep([got.current_work.summary, got.history_count], ['A', 1]);
+    assert.ok(LB.reconcileTask(null, lateA) === lateA && LB.reconcileTask(board, null) === board);
+    assert.eq(board.current_work.summary, 'B', 'inputs untouched');
+    var rocket = '🚀';
+    assert.eq(LB.textLength(rocket + 'ab'), 3, 'an emoji is one character');
+    assert.eq(LB.textLength(null), 0);
+    assert.eq(LB.milestoneProblem(new Array(122).join(rocket)), '', '121 emoji (242 UTF-16 units) is fine');
+    assert.eq(LB.milestoneProblem(new Array(242).join(rocket)), 'The summary is 241 characters; 240 at most.');
+    assert.eq(LB.milestoneProblem('ok', new Array(2001).join(rocket)), '', '2000 emoji of detail is fine');
+    assert.eq(LB.milestoneProblem('ok', new Array(2002).join(rocket)), 'The detail is 2001 characters; 2000 at most.');
+  });
+
+  test('board: a timeline answer merges only the timeline fields, even on a version tie', function () {
+    var card = { id: 3, version: 1, updated_at: 50, leader: { id: 2, display_name: 'Claude' }, assignees: [{ id: 2 }],
+      current_work: { id: 20, summary: 'Assignees: Claude (lead)' }, history_count: 3 };
+    var lateMilestone = { id: 3, version: 1, updated_at: 40, leader: { id: 9, display_name: 'Kimi' }, assignees: [{ id: 2 }, { id: 9 }],
+      current_work: { id: 19, summary: 'Hold me' }, history_count: 2 };
+    var got = LB.reconcileTask(card, lateMilestone, { timeline: true });
+    assert.deep([got.leader.display_name, got.assignees.length, got.current_work.summary, got.history_count, got.updated_at],
+      ['Claude', 1, 'Assignees: Claude (lead)', 3, 50], 'structure never comes from a timeline answer');
+    var fresh = Object.assign({}, card, { current_work: { id: 21, summary: 'QA sign-off' }, history_count: 4, updated_at: 60,
+      leader: { id: 9, display_name: 'Kimi' } });
+    got = LB.reconcileTask(card, fresh, { timeline: true });
+    assert.deep([got.current_work.summary, got.history_count, got.updated_at, got.leader.display_name], ['QA sign-off', 4, 60, 'Claude']);
+    got = LB.reconcileTask(card, lateMilestone);
+    assert.eq(got.leader.display_name, 'Kimi', 'without the option a version tie still takes fields (the server now bumps versions)');
+  });
 })(typeof window !== 'undefined' ? window : globalThis);

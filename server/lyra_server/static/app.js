@@ -333,6 +333,7 @@ function showLogin() {
   S.pending.board = S.pending.convs = S.pending.conv = false;
   S.session.abort();
   S.session = new AbortController();
+  endTaskHistory();                           // never left open over the sign-in card (it sits in the top layer)
   $('main').hidden = true;
   $('login').hidden = false;
   setTimeout(() => $('login-user').focus(), 0);
@@ -615,6 +616,9 @@ async function refreshAll(initial) {
   } else {
     renderThread();
   }
+  // After a reconnect or reset, lines may have been added while no event could arrive: re-read an open
+  // timeline too (only its list is redrawn; the draft, kind, focus and caret stay).
+  if (!initial && TH.taskId != null && $('task-history-dialog').open) loadTaskHistory();
 }
 
 function schedule(flags) {
@@ -812,6 +816,7 @@ function onEvent(type, ev) {
       break;
     case 'message_progress': invalidate({ conv: inConv, board: true }); break;
     case 'reaction': onReactionEvent(d); break;           // one message's pills; the board is unchanged
+    case 'project': invalidate({ board: true }); historyEvent(d); break;   // cards, and an open task timeline
     case 'conversation': invalidate({ convs: true }); break;
     case 'principal': invalidate({ board: true, convs: true }); break;   // names and avatars show everywhere
     case 'server': scheduleServers(); break;            // the topology only; the board is unchanged
@@ -4369,8 +4374,32 @@ function countBar(counts) {
   return bar;
 }
 
+// A refresh (an SSE board reload, a saved task) rebuilds the pane: the keyboard stays on the same control of
+// the same task (its History, Edit or status select) or the same project card.
+function projectsFocusMark(root) {
+  const ae = document.activeElement;
+  if (!ae || ae === document.body || !root.contains(ae)) return null;
+  const task = ae.closest('.task[data-task-id]');
+  const card = ae.closest('.proj-card[data-project-id]');
+  return { task: task ? task.dataset.taskId : null, card: card ? card.dataset.projectId : null,
+    act: ae.dataset.act || null, tag: ae.tagName, cls: ae.className, label: ae.textContent };
+}
+
+function projectsFocusRestore(root, mark) {
+  if (!mark || (document.activeElement && document.activeElement !== document.body)) return;
+  const host = mark.task ? root.querySelector(`.task[data-task-id="${CSS.escape(mark.task)}"]`)
+    : mark.card ? root.querySelector(`.proj-card[data-project-id="${CSS.escape(mark.card)}"]`) : null;
+  if (!host) return;
+  const all = Array.from(host.querySelectorAll('button, select, a[href]'));
+  const el = (mark.act && host.querySelector(`[data-act="${CSS.escape(mark.act)}"]`))
+    || all.find((x) => x.tagName === mark.tag && x.className === mark.cls && x.textContent === mark.label)
+    || all.find((x) => x.tagName === mark.tag && x.className === mark.cls);
+  if (el) el.focus({ preventScroll: true });
+}
+
 function renderProjects() {
   if (!S.board) return;
+  const mark = projectsFocusMark($('projects'));
   const root = clear($('projects'));
   const projects = S.board.projects || [];
   const filter = S.view.projectStatusFilter;
@@ -4413,6 +4442,8 @@ function renderProjects() {
   }
   root.append(list, detail);
   root.dataset.view = S.view.projectView === 'detail' && p ? 'detail' : 'list';
+  projectsFocusRestore(root, mark);
+  syncOpenHistory();
 }
 
 function projectDetail(p) {
@@ -4455,7 +4486,9 @@ function projectDetail(p) {
       h('span', { class: 'prio p' + prio, title: 'Priority', text: stateLabel(PRIORITIES, prio) }),
       h('span', { class: 'task-title', text: t.title }),
       h('span', { class: 'task-side' }, chatButton(t.conversation_id, `${t.title} task`, { cls: 'icon-btn task-chat' }), statusSel,
+        historyButton(p, t),
         h('button', { type: 'button', class: 'quiet', onclick: () => openTaskDialog(p, t) }, 'Edit')),
+      currentWorkLine(t),
       t.description || (t.status === 'blocked' && t.blocked_reason) ? h('span', { class: 'task-desc' },
         t.status === 'blocked' && t.blocked_reason ? h('span', { class: 'task-blocked', text: `Blocked: ${t.blocked_reason}` }) : null,
         t.description ? h('span', { text: t.description.slice(0, 180) }) : null) : null,
@@ -4643,6 +4676,268 @@ $('task-form').addEventListener('submit', async (ev) => {
   }
 });
 $('task-dialog').addEventListener('close', () => { taskDialogSeq += 1; });
+
+// --- Stage 5F: task timeline ---------------------------------------------------------------
+// A task card shows its current work (the newest timeline row) and a History button; the History
+// dialog reads the whole timeline (GET /tasks/<id>/history), keeps it live through SSE "project"
+// events for that task, and adds milestones (POST) without touching what is being typed.
+
+// opening: bumped on every open and close, so a POST answer only touches the opening that sent it.
+const TH = { taskId: null, projectId: null, title: '', entries: [], load: 0, opening: 0, abort: null, loading: false,
+  error: '', posting: false, kind: 'milestone', timer: null, loadedOnce: false };
+
+// The session ended: drop every trace of the open timeline and close it without returning focus to the card.
+function endTaskHistory() {
+  if (TH.abort) TH.abort.abort();
+  clearTimeout(TH.timer);
+  TH.load += 1;
+  TH.opening += 1;
+  Object.assign(TH, { taskId: null, projectId: null, title: '', entries: [], abort: null, loading: false, error: '',
+    posting: false, loadedOnce: false });
+  clear($('th-list'));
+  $('th-task').textContent = '';
+  $('th-status').textContent = '';
+  $('th-error').textContent = '';
+  $('th-summary').value = '';
+  $('th-detail').value = '';
+  if ($('task-history-dialog').open) $('task-history-dialog').close();
+}
+
+function historyButton(p, t) {
+  const b = B.historyButton(t.history_count, t.title);
+  return h('button', { type: 'button', class: 'quiet task-history', 'data-act': 'history', 'aria-label': b.label,
+    title: b.label, onclick: () => openTaskHistory(p, t) },
+  h('span', { text: 'History' }), b.count ? h('span', { class: 'count-badge is-muted tnum', 'aria-hidden': 'true', text: String(b.count) }) : null);
+}
+
+function currentWorkLine(t) {
+  const cw = B.currentWork(t);
+  if (!cw) return null;                                   // legacy tasks: no line at all
+  return h('span', { class: 'task-now', title: `Current work: ${cw.summary}` },
+    h('span', { class: 'task-now-label', text: 'Current work' }),
+    h('span', { class: 'task-now-text', text: cw.summary }),
+    cw.at ? h('span', { class: 'task-now-when', title: fullTime(cw.at) }, agoNode(cw.at)) : null);
+}
+
+function historyTask() {
+  const p = ((S.board && S.board.projects) || []).find((x) => x.id === TH.projectId);
+  return p ? (p.tasks || []).find((t) => t.id === TH.taskId) || null : null;
+}
+
+function openTaskHistory(p, t) {
+  if (TH.abort) TH.abort.abort();
+  TH.load += 1;
+  TH.opening += 1;
+  Object.assign(TH, { taskId: t.id, projectId: p.id, title: t.title, entries: [], loading: true, error: '', posting: false,
+    abort: null, loadedOnce: false });
+  $('th-task').textContent = `${t.title} · ${p.name}`;
+  $('th-summary').value = '';
+  $('th-detail').value = '';
+  $('th-error').textContent = '';
+  setHistoryKind('milestone');
+  renderTaskHistory();
+  $('task-history-dialog').showModal();
+  $('th-summary').focus();
+  loadTaskHistory();
+}
+
+// Opening, closing or switching tasks bumps TH.load and aborts the read: a late answer never lands.
+async function loadTaskHistory() {
+  const tid = TH.taskId;
+  if (tid == null) return;
+  if (TH.abort) TH.abort.abort();
+  const seq = ++TH.load;
+  const ctl = new AbortController();
+  TH.abort = ctl;
+  TH.loading = true;
+  renderTaskHistory();
+  try {
+    const r = await api('GET', `/api/v1/tasks/${tid}/history`, undefined, {}, { signal: ctl.signal });
+    if (seq !== TH.load || tid !== TH.taskId || !$('task-history-dialog').open) return;
+    TH.entries = r.history || [];
+    TH.error = '';
+  } catch (e) {
+    if (e.name === 'AbortError' || seq !== TH.load || tid !== TH.taskId) return;
+    TH.error = e.status === 404 ? 'This task no longer exists.' : `Could not load the history: ${e.message || 'network error'}`;
+  }
+  TH.loading = false;
+  TH.abort = null;
+  renderTaskHistory();
+  if (!TH.error) syncOpenHistory();                     // the board moved on while this read was out
+}
+
+// Only the timeline list is redrawn; the Add form keeps its text, kind and focus.
+function renderTaskHistory() {
+  const box = $('th-list');
+  const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
+  const keep = box.contains(document.activeElement) ? box.scrollTop : null;
+  clear(box);
+  const items = B.timeline(TH.entries);
+  box.setAttribute('aria-busy', TH.loading && !items.length ? 'true' : 'false');
+  if (!items.length) {
+    box.append(h('li', { class: 'th-empty', text: TH.loading ? 'Loading the timeline…' : TH.error ? ''
+      : 'No history yet. This task predates the timeline; changes and milestones from now on appear here.' }));
+  }
+  for (const { entry: e, current } of items) {
+    const who = e.actor ? (agentById(e.actor.id) || e.actor) : null;
+    box.append(h('li', { class: 'th-item is-' + e.kind + (current ? ' is-current' : ''), 'data-history-id': e.id,
+      'aria-current': current ? 'step' : null },
+    h('span', { class: 'th-dot', 'aria-hidden': 'true' }),
+    h('div', { class: 'th-body' },
+      h('div', { class: 'th-meta' },
+        current ? h('span', { class: 'pill info th-current', text: 'Current' }) : null,
+        h('span', { class: 'pill th-kind-pill', text: B.historyKindLabel(e.kind) }),
+        e.status ? h('span', { class: 'th-status', text: stateLabel(TASK_STATES, e.status) }) : null,
+        h('time', { datetime: new Date((e.created_at || 0) * 1000).toISOString(), title: fullTime(e.created_at),
+          text: fullTime(e.created_at) })),
+      h('p', { class: 'th-summary', text: e.summary }),
+      e.detail ? h('p', { class: 'th-detail', text: e.detail }) : null,
+      who ? h('span', { class: 'th-actor person' }, avatar(who, 'xs'),
+        h('span', { class: 'th-actor-name', text: who.display_name || who.handle || '' })) : null)));
+  }
+  $('th-status').textContent = TH.error || (TH.loading && items.length ? 'Refreshing…' : '');
+  if (keep !== null) box.scrollTop = keep;                 // the reader is scrolling the list: leave it there
+  else if (atEnd || !TH.loadedOnce) box.scrollTop = box.scrollHeight;   // otherwise show the newest
+  if (items.length) TH.loadedOnce = true;
+  $('th-add').disabled = TH.posting;
+}
+
+function setHistoryKind(kind) {
+  TH.kind = kind;
+  for (const b of $('th-kind').querySelectorAll('[role="radio"]')) {
+    const on = b.dataset.kind === kind;
+    b.setAttribute('aria-checked', String(on));
+    b.tabIndex = on ? 0 : -1;
+  }
+  $('th-add').textContent = kind === 'milestone' ? 'Add milestone' : kind === 'status' ? 'Add status' : 'Add note';
+}
+
+$('th-kind').addEventListener('click', (ev) => {
+  const b = ev.target.closest('[role="radio"]');
+  if (b) setHistoryKind(b.dataset.kind);
+});
+
+// The board shows a newer row (or more rows) for the open task than the dialog has, from any path (an
+// event without a task id, a resync, a POST answer): re-read the timeline. It converges: a read brings
+// the dialog level with the board, and a stale board never asks for one.
+function historyBehind() {
+  const t = historyTask();
+  if (!t) return false;
+  const top = TH.entries.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0);
+  return (!!t.current_work && (Number(t.current_work.id) || 0) > top) || (Number(t.history_count) || 0) > TH.entries.length;
+}
+
+function syncOpenHistory() {
+  if (TH.taskId == null || TH.loading || !$('task-history-dialog').open) return;
+  if (historyBehind()) loadTaskHistory();
+}
+
+// A task change for the open timeline (SSE "project" with its task_id): re-read it, a little later.
+function historyEvent(d) {
+  if (TH.taskId == null || !$('task-history-dialog').open || d.task_id !== TH.taskId) return;
+  clearTimeout(TH.timer);
+  TH.timer = setTimeout(loadTaskHistory, 120);
+}
+
+$('th-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  if (TH.posting || TH.taskId == null) return;
+  const summary = $('th-summary').value;
+  const detail = $('th-detail').value;
+  const problem = B.milestoneProblem(summary, detail);
+  $('th-error').textContent = problem;
+  $('th-summary').setAttribute('aria-invalid', String(!!problem && !summary.trim()));
+  if (problem) { $('th-summary').focus(); return; }
+  const tid = TH.taskId;
+  const seq = TH.load;
+  const opening = TH.opening;                           // this dialog opening, not a later one for the same task
+  TH.posting = true;
+  renderTaskHistory();
+  try {
+    const r = await api('POST', `/api/v1/tasks/${tid}/history`,
+      { summary: summary.trim(), detail: detail.trim() || null, kind: TH.kind });
+    applyTaskView(r.task, { timeline: true });          // the card's timeline fields, whatever the dialog does now
+    if (opening !== TH.opening) return;
+    // Clear only what was sent: anything typed meanwhile stays.
+    if ($('th-summary').value === summary) $('th-summary').value = '';
+    if ($('th-detail').value === detail) $('th-detail').value = '';
+    TH.entries = B.mergeHistory(TH.entries, r.entry);
+    if (seq === TH.load) TH.loadedOnce = false;          // scroll to the new entry
+    if (document.activeElement === $('th-add') || !$('task-history-dialog').contains(document.activeElement)) $('th-summary').focus();
+  } catch (e) {
+    if (opening === TH.opening) $('th-error').textContent = `Not added: ${e.status ? e.message : 'network error'}. Your text is kept.`;
+  } finally {
+    if (opening === TH.opening) { TH.posting = false; renderTaskHistory(); }
+  }
+});
+
+// The task from a POST answer goes straight into the board, so its card line updates at once (the
+// SSE refresh confirms it).
+function applyTaskView(task, opts) {
+  const p = task && ((S.board && S.board.projects) || []).find((x) => x.id === task.project_id);
+  if (!p) return;
+  const i = p.tasks.findIndex((t) => t.id === task.id);
+  if (i === -1) return;
+  // A late answer (another writer's line or edit already landed) never rolls the card back.
+  p.tasks[i] = B.reconcileTask(p.tasks[i], task, opts);
+  renderProjects();
+}
+
+$('task-history-dialog').addEventListener('close', () => {
+  // The close event is queued: when the dialog was already reopened (another task's History right after
+  // Escape), this event belongs to the previous opening and must not touch the new one.
+  if ($('task-history-dialog').open) return;
+  const tid = TH.taskId;
+  if (TH.abort) TH.abort.abort();
+  TH.load += 1;
+  TH.opening += 1;
+  clearTimeout(TH.timer);
+  Object.assign(TH, { taskId: null, projectId: null, abort: null, loading: false, posting: false, loadedOnce: false });
+  // Back to the card's History button (the card may have been redrawn while the dialog was open).
+  const back = tid != null ? document.querySelector(`.task[data-task-id="${tid}"] [data-act="history"]`) : null;
+  if (back) back.focus();
+});
+
+// Keyboard route (Tab never moves focus on this board): Up and Down step through the timeline, Summary,
+// Detail (from its first or last line), Kind, Close and Add; Left and Right pick the kind or move between
+// Close and Add; PageUp and PageDown scroll the timeline; Escape closes and returns to the card.
+function historyFields() {
+  return [$('th-list'), $('th-summary'), $('th-detail'), $('th-kind'), $('th-form').querySelector('[data-close]'), $('th-add')]
+    .filter((el) => !el.hidden && !el.disabled);
+}
+
+$('task-history-dialog').addEventListener('keydown', (ev) => {
+  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing) {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter' && ev.target === $('th-detail')) { ev.preventDefault(); $('th-form').requestSubmit(); }
+    return;
+  }
+  const fields = historyFields();
+  const group = ev.target.closest('[role="radiogroup"]');
+  const here = group || ev.target;
+  const at = fields.indexOf(here);
+  if (at === -1) return;
+  if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+    const t = ev.target;
+    if (t === $('th-detail')) {                           // inside the text, arrows move the caret
+      const edge = ev.key === 'ArrowUp' ? t.selectionStart === 0 && t.selectionEnd === 0
+        : t.selectionStart === t.value.length && t.selectionEnd === t.value.length;
+      if (!edge) return;
+    }
+    const next = fields[at + (ev.key === 'ArrowDown' ? 1 : -1)];
+    ev.preventDefault();
+    if (next) (next === $('th-kind') ? next.querySelector('[tabindex="0"]') : next).focus();
+  } else if (group && (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft')) {
+    ev.preventDefault();
+    const items = Array.from(group.querySelectorAll('[role="radio"]'));
+    const i = Math.max(0, items.indexOf(ev.target));
+    const to = items[(i + (ev.key === 'ArrowRight' ? 1 : -1) + items.length) % items.length];
+    setHistoryKind(to.dataset.kind);
+    to.focus();
+  } else if (!group && ev.target.tagName === 'BUTTON' && (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft')) {
+    const next = fields[at + (ev.key === 'ArrowRight' ? 1 : -1)];
+    if (next && next.tagName === 'BUTTON') { ev.preventDefault(); next.focus(); }
+  }
+});
 
 // Someone else saved first: show their version next to the owner's unsaved edits. Saving again
 // is then a deliberate overwrite of exactly that version.

@@ -48,6 +48,19 @@
 //     of a message (single-message, tail, window, page, reconnect) is ordered by its start; older ones lose
 //   LyraBoard.pruneShown(shown, inflight, now, keepMs) -> forget old records, never one an older read still needs
 //   LyraBoard.rowStep(count, index, key) / controlStep(count, index, key) -> the thread's keyboard route
+//
+// Stage 5F (task timeline):
+//   LyraBoard.HISTORY_LIMITS             -> { summary: 240, detail: 2000 }, the server's limits
+//   LyraBoard.historyKindLabel(kind)     -> "Milestone", "Status", ... (never a prototype key)
+//   LyraBoard.timeline(entries)          -> [{ entry, current }] oldest first; the newest is current
+//   LyraBoard.mergeHistory(list, entry)  -> a new list with that entry added or replaced, ordered by id
+//   LyraBoard.milestoneProblem(summary, detail) -> '' or why the Add form cannot send
+//   LyraBoard.historyButton(count, title) -> { count, label } for a task card's History button
+//   LyraBoard.currentWork(task)          -> { summary, at, kind } from task.current_work, or null
+//   LyraBoard.reconcileTask(old, incoming, opts) -> never rolls a task back: fields follow the higher version,
+//     current_work the higher row id and history_count the larger count (rows are never deleted); with
+//     opts.timeline (a timeline line's answer) only those two and updated_at are taken
+//   LyraBoard.textLength(s)              -> length in code points, as the server counts it
 //   LyraBoard.patchReactions(msgs, messageId, reactions) -> a new list with that message's reactions replaced
 //   LyraBoard.canReact(conv, msg)        -> the viewer may add or remove reactions on this message
 //   LyraBoard.reactionPath(messageId, emoji) / reactionProbeQuery(messageId)
@@ -878,6 +891,70 @@
   // Re-reads exactly one message (the SSE "reaction" event names it but carries no list).
   function reactionProbeQuery(messageId) { return 'after=' + (Number(messageId) - 1) + '&limit=1'; }
 
+  // --- task timeline (Stage 5F) ------------------------------------------------------
+
+  var HISTORY_LIMITS = { summary: 240, detail: 2000 };
+  var HISTORY_KIND_LABELS = new Map([['created', 'Created'], ['status', 'Status'], ['blocked', 'Blocked'],
+    ['assignees', 'Assignees'], ['milestone', 'Milestone'], ['note', 'Note']]);
+
+  function historyKindLabel(kind) { return HISTORY_KIND_LABELS.get(kind) || 'Update'; }
+
+  function byId(a, b) { return (Number(a.id) || 0) - (Number(b.id) || 0); }
+
+  function timeline(entries) {
+    var list = (entries || []).filter(function (e) { return e && e.id != null; }).slice().sort(byId);
+    return list.map(function (e, i) { return { entry: e, current: i === list.length - 1 }; });
+  }
+
+  function mergeHistory(list, entry) {
+    var out = (list || []).filter(function (e) { return e && (!entry || String(e.id) !== String(entry.id)); });
+    if (entry && entry.id != null) out.push(entry);
+    return out.sort(byId);
+  }
+
+  // Code points, like Python's len(): an emoji counts once, not as two UTF-16 units.
+  function textLength(s) { return Array.from(String(s == null ? '' : s)).length; }
+
+  function milestoneProblem(summary, detail) {
+    var s = String(summary == null ? '' : summary).trim();
+    var d = String(detail == null ? '' : detail).trim();
+    var sl = textLength(s);
+    var dl = textLength(d);
+    if (!s) return 'Write a short summary first.';
+    if (sl > HISTORY_LIMITS.summary) return 'The summary is ' + sl + ' characters; ' + HISTORY_LIMITS.summary + ' at most.';
+    if (dl > HISTORY_LIMITS.detail) return 'The detail is ' + dl + ' characters; ' + HISTORY_LIMITS.detail + ' at most.';
+    return '';
+  }
+
+  function reconcileTask(old, incoming, opts) {
+    if (!old) return incoming || null;
+    if (!incoming) return old;
+    var out = {};
+    var timelineOnly = !!(opts && opts.timeline);
+    var newer = !timelineOnly && (Number(incoming.version) || 0) >= (Number(old.version) || 0);
+    [old, newer ? incoming : null].forEach(function (src) {
+      if (src) Object.keys(src).forEach(function (k) { out[k] = src[k]; });
+    });
+    var oc = old.current_work;
+    var ic = incoming.current_work;
+    out.current_work = !oc ? (ic || null) : !ic ? oc : ((Number(ic.id) || 0) >= (Number(oc.id) || 0) ? ic : oc);
+    out.history_count = Math.max(Number(old.history_count) || 0, Number(incoming.history_count) || 0);
+    if (timelineOnly && (Number(incoming.updated_at) || 0) > (Number(old.updated_at) || 0)) out.updated_at = incoming.updated_at;
+    return out;
+  }
+
+  function historyButton(count, title) {
+    var n = Math.max(0, Number(count) || 0);
+    return { count: n > 0 ? n : null,
+      label: 'History of ' + (title || 'this task') + ': ' + (n === 1 ? '1 entry' : n + ' entries') };
+  }
+
+  function currentWork(task) {
+    var cw = task && task.current_work;
+    if (!cw || typeof cw.summary !== 'string' || !cw.summary.trim()) return null;
+    return { summary: cw.summary.trim(), at: cw.created_at || null, kind: cw.kind || null };
+  }
+
   // --- Senate servers ----------------------------------------------------------
 
   function serverHay(n) {
@@ -1022,6 +1099,15 @@
     highlightParts: highlightParts,
     tabAction: tabAction,
     QUICK_EMOJI: QUICK_EMOJI,
+    HISTORY_LIMITS: { summary: HISTORY_LIMITS.summary, detail: HISTORY_LIMITS.detail },
+    historyKindLabel: historyKindLabel,
+    timeline: timeline,
+    mergeHistory: mergeHistory,
+    milestoneProblem: milestoneProblem,
+    historyButton: historyButton,
+    currentWork: currentWork,
+    reconcileTask: reconcileTask,
+    textLength: textLength,
     reactionPills: reactionPills,
     hasReacted: hasReacted,
     toggledReactions: toggledReactions,

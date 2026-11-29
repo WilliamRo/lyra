@@ -11,7 +11,7 @@ import sqlite3
 import threading
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 def _schema_sql():
@@ -158,20 +158,28 @@ class Database:
         )
         v = 6
       if v == 6:
-        # v7: agent-reported model catalogs and the owner's desired model/effort per agent.
+        # v7 (Stage 5F) is additive: the task_history table and its index (CREATE ... IF NOT EXISTS in schema.sql).
+        self.conn.executescript(
+          'BEGIN;' + _schema_sql() + "UPDATE meta SET value='7' WHERE key='schema_version'; COMMIT;"
+        )
+        v = 7
+      if v == 7:
+        # v8 (Stage 5D): agent-reported model catalogs and the owner's desired model/effort per agent.
+        # A v7 database is either production Stage 5F (task_history, no model tables) or a pre-release
+        # Stage 5D build (model tables, no task_history): the column check and _schema_sql() (CREATE
+        # ... IF NOT EXISTS) bring either one to v8.
         presence_cols = {r[1] for r in self.conn.execute('PRAGMA table_info(presence)')}
         add_catalog = '' if 'model_catalog' in presence_cols else 'ALTER TABLE presence ADD COLUMN model_catalog TEXT;'
         self.conn.executescript(
           'BEGIN;' + add_catalog + _schema_sql() +
-          "UPDATE meta SET value='7' WHERE key='schema_version'; COMMIT;"
+          "UPDATE meta SET value='8' WHERE key='schema_version'; COMMIT;"
         )
-        v = 7
-      if v == 7:
-        # Pre-release v7 databases may lack the confirmed model columns.
+        v = 8
+      if v == 8:
+        # Pre-release Stage 5D databases may lack the confirmed model columns, or have them unfilled:
+        # applied rows carry their confirmed model/effort in applied_*. Idempotent, so it runs on every start.
         cols = {r[1] for r in self.conn.execute('PRAGMA table_info(agent_model_config)')}
         missing = [c for c in ('confirmed_model', 'confirmed_effort') if c not in cols]
-        # Applied rows from before the columns were filled (any earlier v7 build) carry their
-        # confirmed model/effort in applied_*; idempotent, so it runs on every start.
         self.conn.executescript('BEGIN;' + ''.join(
           f'ALTER TABLE agent_model_config ADD COLUMN {c} TEXT;' for c in missing) +
           "UPDATE agent_model_config SET confirmed_model=COALESCE(confirmed_model, applied_model), "

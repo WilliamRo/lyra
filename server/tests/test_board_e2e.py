@@ -904,7 +904,7 @@ class WiredBoardTests(unittest.TestCase):
       path = f'/api/v1/conversations/{cid}/messages'
       probe = f'after={cross - 1}&limit=1'
       # i. Kimi reacts: the SSE re-read of that message reads 1 reaction, and its answer is held.
-      release = self.proxy.qa.hold_next(path)
+      release = self.proxy.qa.hold_next(path, query_re=re.escape(probe))
       self.board.react('kimi', cross, self.THUMBS)
       deadline = time.time() + 5
       while not any(e['path'] == path and e['query'] == probe for e in self.proxy.qa.log) and time.time() < deadline:
@@ -1010,7 +1010,7 @@ class WiredBoardTests(unittest.TestCase):
       cid = self.board.history['conv']
       path = f'/api/v1/conversations/{cid}/messages'
       # i. "Load earlier" goes out first and its answer is held.
-      release = self.proxy.qa.hold_next(path)
+      release = self.proxy.qa.hold_next(path, query_re=r'before=\d+&limit=30')   # that page, not a background refresh
       chrome.eval("document.querySelector('#messages .load-earlier').click(), true")
       self.wait_log(path, lambda q: q.startswith('before='))
       # ii. Kimi reacts: the single-message re-read (newer than the page) shows 1.
@@ -1042,7 +1042,7 @@ class WiredBoardTests(unittest.TestCase):
       chrome.eval(f"jumpToMessage({sweep}), true")
       chrome.wait_for(f"!!{row} && !document.getElementById('latest-pill').hidden", timeout=6)
       time.sleep(0.4)
-      release = self.proxy.qa.hold_next(path)
+      release = self.proxy.qa.hold_next(path, query_re=r'after=\d+&limit=30')    # that page, not a background refresh
       chrome.eval("loadLater(), true")
       self.wait_log(path, lambda q: q.startswith('after=') and q.endswith('&limit=30'))
       self.board.react('kimi', sweep, self.THUMBS)
@@ -1065,7 +1065,7 @@ class WiredBoardTests(unittest.TestCase):
       path = f'/api/v1/conversations/{cid}/messages'
       probe = f'after={cross - 1}&limit=1'
       # i. Kimi's single-message re-read (1 reaction) is held.
-      release = self.proxy.qa.hold_next(path)
+      release = self.proxy.qa.hold_next(path, query_re=re.escape(probe))
       self.board.react('kimi', cross, self.THUMBS)
       self.wait_log(path, lambda q: q == probe)
       # ii. Reconnect after the owner reacted elsewhere: 2. Then leave for Claude's chat.
@@ -1089,6 +1089,366 @@ class WiredBoardTests(unittest.TestCase):
                   ".querySelector('.conv-main').click(), true")
       self.assertEqual(chrome.eval(state), f'true {self.THUMBS}2', 'the warm reopen from the cache')
       self.assertEqual(self.kimi_reactions(cross), ['Kimi', 'Owner'])
+    finally:
+      chrome.close()
+
+  # --- Stage 5F: task timeline -----------------------------------------------------------------
+
+  TIMELINE = ['Initial build', 'Independent QA review', 'Requested fixes', 'QA sign-off', 'Deployed live']
+
+  def task_ids(self):
+    tasks = self.board.owner.call('GET', '/api/v1/projects')['projects']
+    route = next(p for p in tasks if p['name'] == 'Route audit')
+    by_title = {t['title']: t['id'] for t in route['tasks']}
+    return by_title['Segment-wise static path checks'], by_title['Write QA checklist']
+
+  def open_route_audit(self, chrome):
+    chrome.navigate(self.proxy.base + '/')
+    chrome.wait_for("!document.getElementById('main').hidden && document.getElementById('live').classList.contains('on')"
+                    " && document.querySelectorAll('.conv-row').length >= 5", timeout=20)
+    chrome.eval("document.querySelector('[data-tab=\"projects\"]').click(), true")
+    chrome.wait_for("document.querySelectorAll('.proj-card').length >= 2", timeout=5)
+    chrome.eval("[...document.querySelectorAll('.proj-card')].find((x) => x.textContent.includes('Route audit')).click(), true")
+    chrome.eval("(() => { const f = [...document.querySelectorAll('.proj-toolbar .filter')].find((x) => x.textContent.startsWith('All'));"
+                " if (f && f.getAttribute('aria-pressed') !== 'true') f.click(); return true; })()")
+    chrome.wait_for("document.querySelectorAll('.task').length >= 6", timeout=5)
+
+  def type_text(self, chrome, text):
+    chrome.send('Input.insertText', {'text': text})
+
+  def history_rows(self, chrome):
+    return chrome.eval("[...document.querySelectorAll('#th-list .th-item')].map((li) => li.querySelector('.th-summary').textContent"
+                       " + (li.classList.contains('is-current') ? '*' : ''))")
+
+  def test_task_history_card_line_modal_milestones_live_updates_and_races(self):
+    timeline_task, legacy = self.task_ids()
+    with self.board.app.db.tx() as c:                     # a task from before v7: no timeline rows at all
+      c.execute('DELETE FROM task_history WHERE task_id=?', (legacy,))
+    card = lambda tid, sel: f"document.querySelector('.task[data-task-id=\"{tid}\"] {sel}')"
+    focused = "(() => { const a = document.activeElement; return a ? (a.id || a.dataset.act || a.dataset.kind || a.tagName) : null; })()"
+    for theme in ('light', 'dark'):
+      with self.subTest(theme=theme):
+        with self.board.app.db.tx() as c:                 # each theme starts from the seeded story
+          c.execute("DELETE FROM task_history WHERE task_id=? AND summary IN ('Post-deploy check', 'Rollback drill')",
+                    (timeline_task,))
+        chrome = Chrome().open_page(1440, 900)
+        try:
+          chrome.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
+          self.open_route_audit(chrome)
+          # i. Cards: the current-work line and the History count; a legacy task shows neither.
+          self.assertEqual(chrome.eval(card(timeline_task, '.task-now-text') + '.textContent'), self.TIMELINE[-1])
+          self.assertEqual(chrome.eval(card(timeline_task, '.task-now-label') + '.textContent'), 'Current work')
+          self.assertEqual(chrome.eval(card(timeline_task, '[data-act="history"]') + ".getAttribute('aria-label')"),
+                           'History of Segment-wise static path checks: 5 entries')
+          self.assertEqual(chrome.eval(card(timeline_task, '[data-act="history"] .count-badge') + '.textContent'), '5')
+          self.assertIsNone(chrome.eval(card(legacy, '.task-now')))
+          self.assertIsNone(chrome.eval(card(legacy, '[data-act="history"] .count-badge')))
+          # ii. The dialog: oldest first, the newest marked Current, focus in Summary, scrolled to the newest.
+          chrome.eval(card(timeline_task, '[data-act="history"]') + '.click(), true')
+          chrome.wait_for("document.querySelectorAll('#th-list .th-item').length === 5", timeout=5)
+          self.assertEqual(self.history_rows(chrome), self.TIMELINE[:-1] + [self.TIMELINE[-1] + '*'])
+          self.assertEqual(chrome.eval("document.querySelector('#th-list .is-current .th-current').textContent"), 'Current')
+          self.assertEqual(chrome.eval("[...document.querySelectorAll('#th-list .th-actor-name')].map((a) => a.textContent)"),
+                           ['Owner', 'Owner', 'Owner', 'Dario', 'Owner'])
+          self.assertEqual(chrome.eval(focused), 'th-summary')
+          self.assertTrue(chrome.eval("(() => { const l = document.getElementById('th-list'); return l.scrollHeight - l.scrollTop - l.clientHeight < 2; })()"))
+          # iii. An empty summary is refused without a request.
+          posts = lambda: [e for e in self.proxy.qa.log if e['method'] == 'POST' and e['path'] == f'/api/v1/tasks/{timeline_task}/history']
+          sent = len(posts())
+          self.press(chrome, 'Enter', 'Enter', 13, '\r')
+          self.assertEqual(chrome.eval("document.getElementById('th-error').textContent"), 'Write a short summary first.')
+          self.assertEqual(len(posts()), sent)
+          # iv. Keyboard only: Summary, Down to Detail, Down to Kind, Right to Status, Down to Close, Right to Add, Enter.
+          self.type_text(chrome, 'Post-deploy check')
+          self.raw(chrome, 'ArrowDown', 'ArrowDown', 40)
+          self.assertEqual(chrome.eval(focused), 'th-detail')
+          self.type_text(chrome, 'Latency back to baseline.')
+          self.raw(chrome, 'ArrowDown', 'ArrowDown', 40)
+          self.assertEqual(chrome.eval(focused), 'milestone')
+          self.raw(chrome, 'ArrowRight', 'ArrowRight', 39)
+          self.assertEqual(chrome.eval(focused), 'status')
+          self.assertEqual(chrome.eval("document.getElementById('th-add').textContent"), 'Add status')
+          self.raw(chrome, 'ArrowDown', 'ArrowDown', 40)
+          self.raw(chrome, 'ArrowRight', 'ArrowRight', 39)
+          self.assertEqual(chrome.eval(focused), 'th-add')
+          self.press(chrome, 'Enter', 'Enter', 13, '\r')
+          chrome.wait_for("document.querySelectorAll('#th-list .th-item').length === 6", timeout=5)
+          self.assertEqual(self.history_rows(chrome)[-1], 'Post-deploy check*')
+          self.assertEqual(chrome.eval("[document.getElementById('th-summary').value, document.getElementById('th-detail').value]"), ['', ''])
+          self.assertEqual(chrome.eval(focused), 'th-summary', 'ready for the next line')
+          last = self.board.owner.call('GET', f'/api/v1/tasks/{timeline_task}/history')['history'][-1]
+          self.assertEqual((last['kind'], last['summary'], last['detail']), ('status', 'Post-deploy check', 'Latency back to baseline.'))
+          self.assertEqual(len(posts()), sent + 1)
+          chrome.wait_for(card(timeline_task, '.task-now-text') + ".textContent === 'Post-deploy check'", timeout=5)
+          # v. Live: Dario adds a line while the owner is typing; the list updates, the text, focus and caret stay.
+          self.type_text(chrome, 'Unsaved draft')
+          self.board.agents['dario'].call('POST', f'/api/v1/tasks/{timeline_task}/history', {'summary': 'Rollback drill'})
+          chrome.wait_for("document.querySelectorAll('#th-list .th-item').length === 7", timeout=6)
+          self.assertEqual(self.history_rows(chrome)[-1], 'Rollback drill*')
+          self.assertEqual(chrome.eval("(() => { const s = document.getElementById('th-summary');"
+                                       " return [s.value, document.activeElement === s, s.selectionStart]; })()"),
+                           ['Unsaved draft', True, len('Unsaved draft')])
+          chrome.wait_for(card(timeline_task, '.task-now-text') + ".textContent === 'Rollback drill'", timeout=6)
+          self.assertEqual(chrome.eval(card(timeline_task, '[data-act="history"] .count-badge') + '.textContent'), '7')
+          # vi. Escape closes and returns to the card's History button.
+          self.raw(chrome, 'Escape', 'Escape', 27)
+          back = ("(() => { const a = document.activeElement; const t = a && a.closest('.task');"
+                  " return t ? t.dataset.taskId + ':' + a.dataset.act : null; })()")
+          chrome.wait_for(f"!document.getElementById('task-history-dialog').open && {back} === '{timeline_task}:history'", timeout=3)
+          # vii. Race: a slow read for one task never lands in the dialog opened for another.
+          path = f'/api/v1/tasks/{timeline_task}/history'
+          self.proxy.qa.stall.append({'path': path, 'ms': 1500, 'count': 1})
+          chrome.eval(card(timeline_task, '[data-act="history"]') + '.click(), true')
+          self.raw(chrome, 'Escape', 'Escape', 27)
+          chrome.eval(card(legacy, '[data-act="history"]') + '.click(), true')
+          chrome.wait_for("document.querySelector('#th-list .th-empty') && document.querySelector('#th-list .th-empty').textContent.startsWith('No history yet')",
+                          timeout=5)
+          time.sleep(1.8)
+          self.assertEqual(chrome.eval("document.querySelectorAll('#th-list .th-item').length"), 0, 'the stale answer was dropped')
+          self.assertTrue(chrome.eval("document.getElementById('th-task').textContent.startsWith('Write QA checklist')"))
+          self.raw(chrome, 'Escape', 'Escape', 27)
+          chrome.wait_for(f"{back} === '{legacy}:history'", timeout=3)
+          self.assertEqual(chrome.console_problems(), [])
+        finally:
+          chrome.close()
+
+  def test_task_history_on_a_360_px_phone(self):
+    timeline_task, _legacy = self.task_ids()
+    chrome = Chrome().open_page(360, 780, mobile=True, dpr=2)
+    try:
+      chrome.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': 'dark'}]})
+      self.open_route_audit(chrome)
+      btn = f"document.querySelector('.task[data-task-id=\"{timeline_task}\"] [data-act=\"history\"]')"
+      self.assertGreaterEqual(chrome.eval(f"{btn}.getBoundingClientRect().height"), 43.5)
+      self.assertTrue(chrome.eval("document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1"))
+      chrome.eval(f"{btn}.scrollIntoView({{ block: 'center' }}), {btn}.click(), true")
+      chrome.wait_for("document.querySelectorAll('#th-list .th-item').length === 5", timeout=5)
+      box = chrome.eval("(() => { const r = document.getElementById('task-history-dialog').getBoundingClientRect();"
+                        " return [r.left, r.right, r.top, r.bottom, innerWidth, innerHeight]; })()")
+      self.assertTrue(box[0] >= 0 and box[1] <= box[4] and box[2] >= 0 and box[3] <= box[5], box)
+      for sel in ('#th-add', '#th-form [data-close]', '#th-kind [data-kind="note"]', '#th-summary'):
+        self.assertGreaterEqual(chrome.eval(f"document.querySelector('{sel}').getBoundingClientRect().height"), 43.5, sel)
+      self.assertTrue(chrome.eval("[...document.querySelectorAll('#task-history-dialog *')].every((el) => {"
+                                  " const r = el.getBoundingClientRect(), d = document.getElementById('task-history-dialog').getBoundingClientRect();"
+                                  " return r.width === 0 || (r.left >= d.left - 1 && r.right <= d.right + 1); })"), 'nothing crosses the dialog')
+      self.type_text(chrome, 'Phone check')
+      chrome.eval("document.querySelector('#th-kind [data-kind=\"note\"]').click(), document.getElementById('th-add').click(), true")
+      chrome.wait_for("document.querySelectorAll('#th-list .th-item').length === 6", timeout=5)
+      self.assertEqual(self.history_rows(chrome)[-1], 'Phone check*')
+      self.assertEqual(chrome.eval("document.querySelector('#th-list .is-current .th-kind-pill').textContent"), 'Note')
+      chrome.eval("document.querySelector('#task-history-dialog [data-close]').click(), true")
+      chrome.wait_for(f"!document.getElementById('task-history-dialog').open && document.activeElement === {btn}", timeout=3)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  # --- Stage 5F review round 1 ---------------------------------------------------------------------
+
+  def open_story_history(self, chrome):
+    """The Route audit project, then the History dialog of the seeded five-step task."""
+    story, _legacy = self.task_ids()
+    self.open_route_audit(chrome)
+    chrome.eval(f"document.querySelector('.task[data-task-id=\"{story}\"] [data-act=\"history\"]').click(), true")
+    chrome.wait_for("document.querySelectorAll('#th-list .th-item').length === 5", timeout=5)
+    card = f"document.querySelector('.task[data-task-id=\"{story}\"] .task-now-text').textContent"
+    return story, card
+
+  def test_task_history_closes_and_clears_when_the_session_ends(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      story, _card = self.open_story_history(chrome)
+      self.type_text(chrome, 'Typed before the session ended')
+      self.arm('fail', f'/api/v1/tasks/{story}/history', status=401, count=1)
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for("!document.getElementById('login').hidden && document.activeElement && document.activeElement.id === 'login-user'",
+                      timeout=5)
+      self.assertFalse(chrome.eval("document.getElementById('task-history-dialog').open"))
+      self.assertEqual(chrome.eval("[document.querySelectorAll('#th-list li').length, document.getElementById('th-summary').value,"
+                                   " document.getElementById('th-error').textContent, document.getElementById('th-task').textContent]"),
+                       [0, '', '', ''])
+      self.assertEqual(chrome.eval("document.querySelectorAll('dialog[open]').length"), 0)
+      problems = [x for x in chrome.console_problems() if '401' not in x]
+      self.assertEqual(problems, [])
+    finally:
+      chrome.close()
+
+  def test_a_late_milestone_answer_never_rolls_the_card_back(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      story, card = self.open_story_history(chrome)
+      release = self.proxy.qa.hold_next(f'/api/v1/tasks/{story}/history', method='POST')   # the owner's POST: applied, answer held
+      self.type_text(chrome, 'Line A')
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      deadline = time.time() + 5
+      while not any(r['summary'] == 'Line A' for r in self.board.owner.call('GET', f'/api/v1/tasks/{story}/history')['history']):
+        self.assertLess(time.time(), deadline)
+        time.sleep(0.05)
+      # Another writer adds B afterwards: the board and the dialog show B.
+      self.board.agents['dario'].call('POST', f'/api/v1/tasks/{story}/history', {'summary': 'Line B'})
+      chrome.wait_for(f"{card} === 'Line B'", timeout=6)
+      chrome.wait_for("document.querySelector('#th-list .is-current .th-summary').textContent === 'Line B'", timeout=6)
+      # Record every card text from now on: a periodic board reload must not hide a brief rollback.
+      chrome.eval(f"(() => {{ window.__cards = []; window.__obs = new MutationObserver(() => {{ const e = document.querySelector("
+                  f"'.task[data-task-id=\"{story}\"] .task-now-text'); __cards.push(e ? e.textContent : null); }});"
+                  " __obs.observe(document.getElementById('projects'), { childList: true, subtree: true, characterData: true });"
+                  " return true; })()")
+      release.set()                                   # A's answer (current work A, one row fewer) lands last
+      deadline = time.time() + 5
+      while not all(e['end'] for e in self.proxy.qa.log if e['method'] == 'POST' and e['path'] == f'/api/v1/tasks/{story}/history'):
+        self.assertLess(time.time(), deadline)
+        time.sleep(0.05)
+      time.sleep(0.8)
+      self.assertEqual(chrome.eval(card), 'Line B')
+      self.assertNotIn('Line A', chrome.eval('window.__cards'), 'the card never showed the late answer')
+      self.assertEqual(chrome.eval(f"document.querySelector('.task[data-task-id=\"{story}\"] [data-act=\"history\"] .count-badge').textContent"), '7')
+      self.assertEqual(chrome.eval("document.querySelector('#th-list .is-current .th-summary').textContent"), 'Line B')
+      self.assertEqual(chrome.eval("document.querySelectorAll('#th-list .th-item').length"), 7)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_a_reconnect_refreshes_an_open_timeline_and_keeps_the_draft(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      story, card = self.open_story_history(chrome)
+      self.type_text(chrome, 'Draft kept')
+      # The stream drops and comes back with a reset (no replay); Dario adds a line meanwhile.
+      self.proxy.qa.stall.append({'path': '/api/v1/events', 'ms': 1500, 'count': 1})
+      self.proxy.qa.expected.add('/api/v1/events')
+      self.proxy.qa.reset_next = True
+      chrome.eval("fetch('/__qa/drop-sse').then(() => true)")
+      self.board.agents['dario'].call('POST', f'/api/v1/tasks/{story}/history', {'summary': 'Missed while offline'})
+      chrome.wait_for(f"{card} === 'Missed while offline'", timeout=15)
+      chrome.wait_for("document.querySelector('#th-list .is-current .th-summary').textContent === 'Missed while offline'", timeout=6)
+      self.assertEqual(chrome.eval("(() => { const s = document.getElementById('th-summary');"
+                                   " return [s.value, document.activeElement === s, s.selectionStart]; })()"),
+                       ['Draft kept', True, len('Draft kept')])
+      self.assertEqual(chrome.eval("document.querySelectorAll('#th-list .th-item').length"), 6)
+    finally:
+      chrome.close()
+
+  def test_reopening_the_same_task_isolates_a_pending_post(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      story, card = self.open_story_history(chrome)
+      path = f'/api/v1/tasks/{story}/history'
+      release = self.proxy.qa.hold_next(path, method='POST')
+      self.type_text(chrome, 'Same text')
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      self.assertTrue(chrome.eval("document.getElementById('th-add').disabled"), 'posting')
+      # Close and reopen the same task; type the same words again before the first answer arrives.
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      chrome.wait_for("!document.getElementById('task-history-dialog').open", timeout=3)
+      chrome.eval(f"document.querySelector('.task[data-task-id=\"{story}\"] [data-act=\"history\"]').click(), true")
+      chrome.wait_for("document.getElementById('task-history-dialog').open && document.querySelectorAll('#th-list .th-item').length >= 5",
+                      timeout=5)
+      self.assertFalse(chrome.eval("document.getElementById('th-add').disabled"), 'a new opening is not posting')
+      self.type_text(chrome, 'Same text')
+      release.set()
+      deadline = time.time() + 5
+      while not all(e['end'] for e in self.proxy.qa.log if e['method'] == 'POST' and e['path'] == path):
+        self.assertLess(time.time(), deadline)
+        time.sleep(0.05)
+      chrome.wait_for(f"{card} === 'Same text'", timeout=5)      # the card still takes the line
+      time.sleep(0.5)
+      self.assertEqual(chrome.eval("document.getElementById('th-summary').value"), 'Same text', 'the new draft is untouched')
+      self.assertFalse(chrome.eval("document.getElementById('th-add').disabled"))
+      self.assertEqual(chrome.eval("document.getElementById('th-error').textContent"), '')
+    finally:
+      chrome.close()
+
+  def test_a_121_emoji_summary_is_sent_whole(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      story, card = self.open_story_history(chrome)
+      rocket = '\U0001F680'
+      self.type_text(chrome, rocket * 121)
+      self.assertEqual(chrome.eval("Array.from(document.getElementById('th-summary').value).length"), 121, 'no UTF-16 maxlength cut')
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for("document.querySelectorAll('#th-list .th-item').length === 6", timeout=5)
+      last = self.board.owner.call('GET', f'/api/v1/tasks/{story}/history')['history'][-1]
+      self.assertEqual(last['summary'], rocket * 121)
+      # 241 code points: refused by the form, no request.
+      sent = len([e for e in self.proxy.qa.log if e['method'] == 'POST'])
+      self.type_text(chrome, rocket * 241)
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      self.assertEqual(chrome.eval("document.getElementById('th-error').textContent"), 'The summary is 241 characters; 240 at most.')
+      self.assertEqual(len([e for e in self.proxy.qa.log if e['method'] == 'POST']), sent)
+    finally:
+      chrome.close()
+
+  # --- Stage 5F review round 2: roster changes while the History dialog is open ----------------------
+
+  def roster_setup(self, chrome):
+    """A fresh project (Dario PM; Claude and Kimi on one task, Kimi leading), open in the board, with that
+    task's History dialog open."""
+    o, ids = self.board.owner, self.board.ids
+    proj = o.call('POST', '/api/v1/projects', {'name': 'Roster QA', 'pm_principal_id': ids['dario'],
+                                               'member_ids': [ids['dario'], ids['claude'], ids['kimi']]})['project']
+    task = o.call('POST', f"/api/v1/projects/{proj['id']}/tasks", {'title': 'Roster task', 'leader_principal_id': ids['kimi'],
+                                                                  'assignee_ids': [ids['claude'], ids['kimi']]})['task']
+    chrome.navigate(self.proxy.base + '/')
+    chrome.wait_for("!document.getElementById('main').hidden && document.getElementById('live').classList.contains('on')"
+                    " && document.querySelectorAll('.conv-row').length >= 5", timeout=20)
+    chrome.eval("document.querySelector('[data-tab=\"projects\"]').click(), true")
+    chrome.wait_for("[...document.querySelectorAll('.proj-card')].some((x) => x.textContent.includes('Roster QA'))", timeout=5)
+    chrome.eval("[...document.querySelectorAll('.proj-card')].find((x) => x.textContent.includes('Roster QA')).click(), true")
+    tid = task['id']
+    row = f"document.querySelector('.task[data-task-id=\"{tid}\"]')"
+    chrome.wait_for(f"!!{row}", timeout=5)
+    chrome.eval(f"{row}.querySelector('[data-act=\"history\"]').click(), true")
+    chrome.wait_for("document.querySelectorAll('#th-list .th-item').length === 1", timeout=5)
+    lead = f"(() => {{ const b = {row} && {row}.querySelector('.task-person.is-lead button'); return b ? b.getAttribute('aria-label') : null; }})()"
+    remove_kimi = lambda: o.call('PATCH', f"/api/v1/projects/{proj['id']}", {'member_ids': [ids['dario'], ids['claude']]})
+    return tid, row, lead, remove_kimi
+
+  def test_a_roster_change_refreshes_an_open_history_dialog(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      tid, _row, lead, remove_kimi = self.roster_setup(chrome)
+      self.assertTrue(chrome.eval(lead).startswith('Kimi leads'))
+      self.type_text(chrome, 'Draft stays')
+      remove_kimi()                                        # another client edits the project roster
+      chrome.wait_for("document.querySelector('#th-list .is-current .th-summary').textContent === 'Assignees: Claude (lead)'",
+                      timeout=6)
+      self.assertEqual(chrome.eval("document.querySelectorAll('#th-list .th-item').length"), 2)
+      self.assertEqual(chrome.eval("document.querySelector('#th-list .is-current .th-detail').textContent"),
+                       'After a project membership change.')
+      self.assertEqual(chrome.eval("(() => { const s = document.getElementById('th-summary');"
+                                   " return [s.value, document.activeElement === s, s.selectionStart]; })()"),
+                       ['Draft stays', True, len('Draft stays')])
+      chrome.wait_for(f"({lead} || '').startsWith('Claude leads')", timeout=6)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_a_late_milestone_answer_never_restores_a_removed_lead(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      tid, _row, lead, remove_kimi = self.roster_setup(chrome)
+      path = f'/api/v1/tasks/{tid}/history'
+      release = self.proxy.qa.hold_next(path, method='POST')   # the milestone is applied; its answer (Kimi leading) waits
+      self.type_text(chrome, 'Hold me')
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      deadline = time.time() + 5
+      while not any(r['summary'] == 'Hold me' for r in self.board.owner.call('GET', path)['history']):
+        self.assertLess(time.time(), deadline)
+        time.sleep(0.05)
+      remove_kimi()
+      chrome.wait_for(f"({lead} || '').startsWith('Claude leads')", timeout=6)
+      chrome.eval(f"(() => {{ window.__leads = []; window.__lobs = new MutationObserver(() => __leads.push({lead}));"
+                  " __lobs.observe(document.getElementById('projects'), { childList: true, subtree: true, attributes: true });"
+                  " return true; })()")
+      release.set()
+      deadline = time.time() + 5
+      while not all(e['end'] for e in self.proxy.qa.log if e['method'] == 'POST' and e['path'] == path):
+        self.assertLess(time.time(), deadline)
+        time.sleep(0.05)
+      time.sleep(0.8)
+      self.assertTrue(chrome.eval(lead).startswith('Claude leads'), chrome.eval(lead))
+      self.assertFalse([x for x in chrome.eval('window.__leads') if x and x.startswith('Kimi')], 'the removed lead never came back')
+      self.assertEqual(chrome.eval(f"document.querySelectorAll('.task[data-task-id=\"{tid}\"] .task-person').length"), 1)
+      self.assertEqual(chrome.eval("document.querySelector('#th-list .is-current .th-summary').textContent"), 'Assignees: Claude (lead)')
     finally:
       chrome.close()
 
@@ -1120,10 +1480,12 @@ class WiredBoardTests(unittest.TestCase):
                    # Stage 5E
                    'desktop-reactions', 'desktop-msg-menu', 'mobile-reactions',
                    # Stage 5D
-                   'desktop-model-controls', 'phone360-model-controls'):
+                   'desktop-model-controls', 'phone360-model-controls',
+                   # Stage 5F
+                   'desktop-task-current-work', 'desktop-task-history', 'phone360-task-history'):
         self.assertIn(f'{view}-{theme}.png', names)
     self.assertIn('favicon-sizes.png', names)
-    self.assertEqual(len(paths), 111)
+    self.assertEqual(len(paths), 117)
     for p in paths:
       data = Path(p).read_bytes()
       self.assertTrue(data.startswith(b'\x89PNG') and len(data) > 10_000, p)

@@ -190,6 +190,7 @@ def desktop(c, base, outdir, theme):
   shots += stage4f_desktop(c, outdir, sfx)
   shots += stage5a_desktop(c, outdir, sfx)
   shots += stage5e_desktop(c, outdir, sfx)
+  shots += stage5f_desktop(c, outdir, sfx)
   if light:
     c.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))")
     _ready(c, "document.getElementById('qs-dialog').open")
@@ -358,6 +359,31 @@ def _model_controls(c):
   c.eval(f"({box}).scrollIntoView({{ block: 'center' }}), true")
 
 
+STORY = "__qa.qa('.task').find((x) => x.textContent.includes('Segment-wise static path checks'))"
+
+
+def _task_history(c):
+  """The Route audit project with the five-step story task in view, then its History dialog."""
+  c.eval("__qa.tab('projects')")
+  _ready(c, "document.querySelectorAll('.proj-card').length === 2")
+  c.eval("__qa.qa('.proj-card').find((x) => x.textContent.includes('Route audit')).click()")
+  _ready(c, f"document.querySelectorAll('.task').length === 6 && !!{STORY}.querySelector('.task-now')")
+  c.eval(f"{STORY}.scrollIntoView({{ block: 'center' }}), true")
+
+
+def stage5f_desktop(c, outdir, sfx):
+  """A task card's Current work line, then the open History dialog (Initial build ... Deployed live)."""
+  shots = []
+  _task_history(c)
+  shots.append(_shot(c, outdir, 'desktop-task-current-work' + sfx))
+  c.eval(f"{STORY}.querySelector('[data-act=\"history\"]').click(), true")
+  _ready(c, "document.getElementById('task-history-dialog').open && document.querySelectorAll('#th-list .th-item').length === 5")
+  time.sleep(0.2)
+  shots.append(_shot(c, outdir, 'desktop-task-history' + sfx))
+  c.eval("__qa.closeDialogs(); __qa.tab('chats')")
+  return shots
+
+
 def login_page(c, base, outdir, name):
   """The sign-in page with the self-host panel (straight to the server: no proxy cookie)."""
   c.navigate(base + '/')
@@ -389,6 +415,13 @@ def narrow(c, base, outdir, theme):
   _model_controls(c)
   shots.append(_shot(c, outdir, 'phone360-model-controls' + sfx))
   c.eval("__qa.tab('chats')")
+  # Stage 5F: the History dialog on a 360 px phone.
+  _task_history(c)
+  c.eval(f"{STORY}.querySelector('[data-act=\"history\"]').click(), true")
+  _ready(c, "document.getElementById('task-history-dialog').open && document.querySelectorAll('#th-list .th-item').length === 5")
+  time.sleep(0.2)
+  shots.append(_shot(c, outdir, 'phone360-task-history' + sfx))
+  c.eval("__qa.closeDialogs(); __qa.tab('chats')")
   return shots
 
 

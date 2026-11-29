@@ -1426,10 +1426,11 @@ class SenateAndConsulTests(ServerCase):
     db = Database(db_path)
     try:
       ver = db.one("SELECT value FROM meta WHERE key='schema_version'")[0]
-      self.assertEqual(int(ver), 7)
-      self.assertEqual(SCHEMA_VERSION, 7)
+      self.assertEqual(int(ver), 8)
+      self.assertEqual(SCHEMA_VERSION, 8)
       self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
       self.assertEqual(db.all('SELECT * FROM agent_model_config'), [])
+      self.assertEqual(db.all('SELECT * FROM task_history'), [])
       self.assertIn('capabilities', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
       self.assertIn('derived_status', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
       self.assertIn('hold_reason', [r['name'] for r in db.all('PRAGMA table_info(principals)')])
@@ -1440,7 +1441,8 @@ class SenateAndConsulTests(ServerCase):
       self.assertEqual(db.one('SELECT body FROM messages WHERE id=12')[0], 'original message')
       self.assertEqual(tuple(db.one('SELECT pinned,pinned_at FROM conversations')), (0, None))
       for table in ('conversation_reads', 'message_progress', 'delivery_progress', 'projects', 'project_members',
-                    'tasks', 'task_assignees', 'host_aliases', 'message_deliveries', 'agent_controls', 'infra_nodes'):
+                    'tasks', 'task_assignees', 'host_aliases', 'message_deliveries', 'agent_controls', 'infra_nodes',
+                    'task_history'):
         self.assertEqual(db.all(f'SELECT * FROM {table}'), [])
       if version == 3:
         self.assertEqual(tuple(db.one('SELECT * FROM message_attachments')), (12, 9, 0))
@@ -1721,7 +1723,8 @@ class Stage4BackendTests(ServerCase):
       from lyra_server.db import Database
       db = Database(db_path)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 7)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 8)   # v5 -> v6 -> v7 -> v8
+        self.assertEqual(db.all('SELECT * FROM task_history'), [], 'legacy tasks start with an empty timeline')
         self.assertEqual(db.one('SELECT leader_principal_id FROM tasks WHERE id=10')[0], 2)
         p_conv = db.one("SELECT * FROM conversations WHERE kind='project' AND project_id=1")
         t_conv = db.one("SELECT * FROM conversations WHERE kind='task' AND task_id=10")
@@ -2952,10 +2955,14 @@ class StageFiveDModelTests(ServerCase):
                          'ALTER TABLE agent_model_config DROP COLUMN confirmed_effort;')
     else:
       conn.execute('UPDATE agent_model_config SET confirmed_model=NULL, confirmed_effort=NULL')
-      conn.commit()
+    # A pre-release Stage 5D build called its schema v7 and had no task_history (Stage 5F).
+    conn.executescript("DROP INDEX ix_task_history_task; DROP TABLE task_history; "
+                       "UPDATE meta SET value='7' WHERE key='schema_version';")
     conn.close()
     app = Lyra(config.validate(config.load(env={'LYRA_DATA_DIR': str(d), 'LYRA_PORT': '0'})))
     try:
+      self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '8')
+      self.assertEqual(app.db.all('SELECT * FROM task_history'), [], 'Stage 5F tables are added too')
       view = app.model_config_view(pid)
       self.assertEqual((view['confirmed_model'], view['confirmed_effort']), ('model-a', 'low'))
       # ii. Without model telemetry, an effort-only change resolves to the confirmed model.
@@ -2964,6 +2971,33 @@ class StageFiveDModelTests(ServerCase):
     finally:
       app.stop()
       app.db.close()
+
+  def test_a_production_v7_database_upgrades_to_v8(self):
+    from lyra_server.db import Database
+    d = Path(tmpdir())
+    self.addCleanup(shutil.rmtree, d, True)
+    db = Database(d / 'lyra.sqlite')
+    db.close()
+    # i. What stage5-live (Stage 5F) runs: task_history, but no model catalog or model config yet.
+    conn = sqlite3.connect(str(d / 'lyra.sqlite'))
+    conn.executescript(
+      "INSERT INTO principals(id, kind, handle, display_name, status, created_at, admitted_at) "
+      "VALUES (5, 'agent', 'live7', 'Live7', 'admitted', 1, 1);"
+      "INSERT INTO presence(principal_id, status) VALUES (5, '{\"busy\":false}');"
+      "INSERT INTO task_history(task_id, kind, summary, created_at) VALUES (77, 'created', 'Initial build', 1);"
+      "ALTER TABLE presence DROP COLUMN model_catalog; DROP TABLE agent_model_config;"
+      "UPDATE meta SET value='7' WHERE key='schema_version';")
+    conn.close()
+    db = Database(d / 'lyra.sqlite')
+    try:
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '8')
+      self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
+      self.assertIn('confirmed_model', [r['name'] for r in db.all('PRAGMA table_info(agent_model_config)')])
+      self.assertEqual(db.all('SELECT * FROM agent_model_config'), [])
+      self.assertEqual(db.one('SELECT summary FROM task_history WHERE task_id=77')[0], 'Initial build')
+      self.assertEqual(db.one('SELECT status FROM presence WHERE principal_id=5')[0], '{"busy":false}')
+    finally:
+      db.close()
 
   def test_backup_restore_and_v6_upgrade_keep_model_state(self):
     o = self.owner()
@@ -2993,7 +3027,7 @@ class StageFiveDModelTests(ServerCase):
       backup.backup(target, v6)                       # a pre-upgrade backup of the v6 file works
       db = Database(target)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '7')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '8')
         self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
         self.assertEqual(db.all('SELECT * FROM agent_model_config'), [])
         self.assertEqual(db.one('SELECT COUNT(*) FROM presence WHERE principal_id=?', (a.pid,))[0], 1)
@@ -3045,6 +3079,265 @@ class ConversationListScaleTests(ServerCase):
       plan = ' | '.join(row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + q).fetchall())
       self.assertIn('ix_messages_conv', plan, plan)
       self.assertNotRegex(plan, r'(^|\| )SCAN (m|x|messages)( |$)', plan)
+
+
+
+# =============================================================================
+# Stage 5F: task timeline (schema v7)
+# =============================================================================
+
+class StageFiveFTaskHistoryTests(ServerCase):
+
+  def api(self, client, method, path, body=None, expected=200):
+    status, result = client.call(method, '/api/v1/' + path, body)
+    self.assertEqual(status, expected, (method, path, result))
+    return result
+
+  def setup_project(self, tag):
+    o = self.owner()
+    pm = self.agent(o, f'{tag}_pm')
+    dev = self.agent(o, f'{tag}_dev')
+    qa = self.agent(o, f'{tag}_qa')
+    outsider = self.agent(o, f'{tag}_out')
+    proj = self.api(o, 'POST', 'projects', {'name': f'History {tag}', 'pm_principal_id': pm.pid,
+                                           'member_ids': [pm.pid, dev.pid, qa.pid]})['project']
+    return o, pm, dev, qa, outsider, proj
+
+  def history(self, client, tid):
+    return self.api(client, 'GET', f'tasks/{tid}/history')['history']
+
+  def task_view(self, client, pid, tid):
+    proj = next(p for p in self.api(client, 'GET', 'projects')['projects'] if p['id'] == pid)
+    return next(t for t in proj['tasks'] if t['id'] == tid)
+
+  def test_creation_records_one_row_and_tasks_carry_current_work_not_the_list(self):
+    o, pm, dev, qa, _out, proj = self.setup_project('create')
+    t1 = self.api(o, 'POST', f"projects/{proj['id']}/tasks", {'title': 'Plain', 'assignee_ids': [dev.pid]})['task']
+    self.assertEqual(t1['history_count'], 1)
+    cw = t1['current_work']
+    self.assertEqual((cw['kind'], cw['summary'], cw['detail'], cw['status'], cw['task_id']),
+                     ('created', 'Task created', None, 'open', t1['id']))
+    self.assertEqual(set(cw), {'id', 'task_id', 'kind', 'summary', 'detail', 'status', 'actor', 'created_at'})
+    self.assertEqual((cw['actor']['handle'], set(cw['actor'])), ('owner', {'id', 'handle', 'display_name', 'avatar'}))
+    t2 = self.api(o, 'POST', f"projects/{proj['id']}/tasks", {'title': 'Noted', 'assignee_ids': [dev.pid],
+                                                             'history_note': '  Initial build  ',
+                                                             'history_detail': 'Scaffold\nand wiring'})['task']
+    self.assertEqual((t2['current_work']['summary'], t2['current_work']['detail']), ('Initial build', 'Scaffold\nand wiring'))
+    t3 = self.api(pm, 'POST', f"projects/{proj['id']}/tasks", {'title': 'Alias', 'assignee_ids': [qa.pid],
+                                                              'current_work': 'Drafting the plan'})['task']
+    self.assertEqual((t3['current_work']['summary'], t3['current_work']['actor']['handle']), ('Drafting the plan', 'create_pm'))
+    # /projects and /board never embed the full timeline.
+    for t in next(p for p in self.api(o, 'GET', 'projects')['projects'] if p['id'] == proj['id'])['tasks']:
+      self.assertNotIn('history', t)
+      self.assertEqual(t['history_count'], 1)
+    board = json.dumps(self.api(o, 'GET', 'board'))
+    self.assertNotIn('"history":', board)
+
+  def test_edits_record_at_most_one_row_and_only_when_meaningful(self):
+    o, pm, dev, qa, _out, proj = self.setup_project('edit')
+    tid = self.api(o, 'POST', f"projects/{proj['id']}/tasks", {'title': 'Build', 'assignee_ids': [dev.pid]})['task']['id']
+    def patch(body, expected=200):
+      return self.api(o, 'PATCH', f'tasks/{tid}', body, expected)
+    patch({'title': 'Build the timeline', 'description': 'All of it', 'priority': 3})
+    self.assertEqual(len(self.history(o, tid)), 1, 'title, description and priority alone add nothing')
+    t = patch({'status': 'in_progress'})['task']
+    self.assertEqual((t['current_work']['kind'], t['current_work']['summary'], t['current_work']['status']),
+                     ('status', 'Status: Open → In progress', 'in_progress'))
+    t = patch({'status': 'blocked', 'blocked_reason': 'Waiting for the GPU box'})['task']
+    self.assertEqual((t['current_work']['kind'], t['current_work']['summary'], t['current_work']['detail']),
+                     ('blocked', 'Status: In progress → Blocked; Blocked: Waiting for the GPU box', 'Waiting for the GPU box'))
+    t = patch({'blocked_reason': 'Waiting for QA data'})['task']
+    self.assertEqual((t['current_work']['kind'], t['current_work']['summary']), ('blocked', 'Blocked: Waiting for QA data'))
+    patch({'blocked_reason': 'Waiting for QA data'})
+    self.assertEqual(len(self.history(o, tid)), 4, 'the same reason again adds nothing')
+    t = patch({'status': 'in_progress', 'assignee_ids': [dev.pid, qa.pid], 'leader_principal_id': qa.pid})['task']
+    self.assertEqual((t['current_work']['kind'], t['current_work']['summary']),
+                     ('status', 'Status: Blocked → In progress; Assignees: Edit_qa (lead), Edit_dev'))
+    t = patch({'leader_principal_id': dev.pid})['task']
+    self.assertEqual((t['current_work']['kind'], t['current_work']['summary']), ('assignees', 'Assignees: Edit_dev (lead), Edit_qa'))
+    # An explicit note is the one row for its save, whatever else changed.
+    before = len(self.history(o, tid))
+    t = patch({'status': 'in_review', 'history_note': 'Independent QA review', 'history_detail': 'Round 1'})['task']
+    rows = self.history(o, tid)
+    self.assertEqual(len(rows), before + 1)
+    self.assertEqual((rows[-1]['kind'], rows[-1]['summary'], rows[-1]['detail'], rows[-1]['status']),
+                     ('status', 'Independent QA review', 'Round 1', 'in_review'))
+    t = patch({'title': 'Build the task timeline', 'current_work': 'Requested fixes'})['task']
+    self.assertEqual((t['current_work']['kind'], t['current_work']['summary']), ('note', 'Requested fixes'))
+    patch({'history_note': '   '})
+    self.assertEqual(t['history_count'], len(self.history(o, tid)), 'a blank note is no note')
+    # Bad notes are refused and nothing in the save is applied.
+    version = self.task_view(o, proj['id'], tid)['version']
+    for body, code in (({'status': 'done', 'history_note': 'x' * 241}, 'bad_history_note'),
+                       ({'status': 'done', 'current_work': 7}, 'bad_current_work'),
+                       ({'status': 'done', 'history_note': 'ok', 'history_detail': 'y' * 2001}, 'bad_history_detail')):
+      self.assertEqual(patch(body, 422)['error'], code)
+    self.assertEqual(self.task_view(o, proj['id'], tid)['version'], version)
+    self.assertEqual(self.task_view(o, proj['id'], tid)['status'], 'in_review')
+    self.assertEqual(len(self.history(o, tid)), t['history_count'])
+    long = patch({'history_note': 'z' * 240})['task']
+    self.assertEqual(len(long['current_work']['summary']), 240, 'exactly 240 is allowed')
+
+  def test_history_route_is_chronological_and_readable_like_projects(self):
+    o, pm, dev, qa, outsider, proj = self.setup_project('read')
+    tid = self.api(o, 'POST', f"projects/{proj['id']}/tasks",
+                   {'title': 'Ship', 'assignee_ids': [dev.pid], 'history_note': 'Initial build'})['task']['id']
+    for summary in ('Independent QA review', 'Requested fixes', 'QA sign-off'):
+      self.clock.advance(5)
+      self.api(o, 'POST', f'tasks/{tid}/history', {'summary': summary})
+    rows = self.api(outsider, 'GET', f'tasks/{tid}/history')
+    self.assertEqual(rows['task_id'], tid)
+    self.assertEqual([r['summary'] for r in rows['history']],
+                     ['Initial build', 'Independent QA review', 'Requested fixes', 'QA sign-off'])
+    self.assertEqual([r['id'] for r in rows['history']], sorted(r['id'] for r in rows['history']))
+    self.assertEqual(rows['history'][1]['created_at'] - rows['history'][0]['created_at'], 5)
+    self.assertEqual(self.api(o, 'GET', 'tasks/999999/history', expected=404)['error'], 'no_task')
+    self.assertEqual(self.api(o, 'POST', 'tasks/999999/history', {'summary': 'x'}, expected=404)['error'], 'no_task')
+
+  def test_posting_milestones_follows_task_edit_rights_and_validates(self):
+    o, pm, dev, qa, outsider, proj = self.setup_project('post')
+    task = self.api(o, 'POST', f"projects/{proj['id']}/tasks",
+                    {'title': 'Release', 'assignee_ids': [dev.pid], 'status': 'in_progress'})['task']
+    tid, version = task['id'], task['version']
+    self.clock.advance(3)
+    r = self.api(o, 'POST', f'tasks/{tid}/history', {'summary': 'Deployed live', 'detail': 'v1.2 on lyra.fans'})
+    e = r['entry']
+    self.assertEqual((e['kind'], e['summary'], e['detail'], e['status'], e['actor']['handle']),
+                     ('milestone', 'Deployed live', 'v1.2 on lyra.fans', 'in_progress', 'owner'))
+    self.assertEqual(r['task']['current_work'], e)
+    self.assertEqual(r['task']['history_count'], 2)
+    self.assertEqual(r['task']['version'], version, 'a timeline line never bumps the edit version')
+    self.assertEqual(r['task']['updated_at'], e['created_at'])
+    p = next(x for x in self.api(o, 'GET', 'projects')['projects'] if x['id'] == proj['id'])
+    self.assertEqual(p['updated_at'], e['created_at'])
+    ev = self.app.db.one("SELECT payload FROM events WHERE type='project' ORDER BY id DESC LIMIT 1")
+    self.assertEqual({k: json.loads(ev[0]).get(k) for k in ('id', 'project_id', 'task_id', 'action')},
+                     {'id': proj['id'], 'project_id': proj['id'], 'task_id': tid, 'action': 'task_history'})
+    # Who may post: owner (above), the project manager, assignees; not other agents, even project members.
+    self.assertEqual(self.api(pm, 'POST', f'tasks/{tid}/history', {'summary': 'PM note', 'kind': 'note'})['entry']['kind'], 'note')
+    self.assertEqual(self.api(dev, 'POST', f'tasks/{tid}/history', {'summary': 'Dev status', 'kind': 'status'})['entry']['kind'], 'status')
+    for who in (outsider, qa):
+      self.assertEqual(self.api(who, 'POST', f'tasks/{tid}/history', {'summary': 'nope'}, expected=403)['error'], 'project_forbidden')
+    # Validation.
+    for body, code in (({}, 'bad_summary'), ({'summary': '   '}, 'bad_summary'), ({'summary': 'x' * 241}, 'bad_summary'),
+                       ({'summary': 3}, 'bad_summary'), ({'summary': 'ok', 'detail': 'd' * 2001}, 'bad_detail'),
+                       ({'summary': 'ok', 'kind': 'created'}, 'bad_kind'), ({'summary': 'ok', 'kind': 'assignees'}, 'bad_kind')):
+      self.assertEqual(self.api(o, 'POST', f'tasks/{tid}/history', body, expected=422)['error'], code, body)
+    self.assertEqual(self.api(o, 'POST', f'tasks/{tid}/history', {'summary': 'Multi\n  line\tsummary', 'kind': None})['entry']
+                     ['summary'], 'Multi line summary', 'one line; a null kind is a milestone')
+    self.assertEqual(len(self.history(o, tid)), 5)
+
+  def test_v6_to_v7_migration_keeps_data_and_backup_round_trips_the_timeline(self):
+    from lyra_server.db import Database
+    o, pm, dev, qa, _out, proj = self.setup_project('backup')
+    tid = self.api(o, 'POST', f"projects/{proj['id']}/tasks", {'title': 'Keep', 'assignee_ids': [dev.pid],
+                                                              'history_note': 'Initial build'})['task']['id']
+    self.api(dev, 'POST', f'tasks/{tid}/history', {'summary': 'QA sign-off', 'detail': 'All green'})
+    with tempfile.TemporaryDirectory() as d:
+      snap, restored = Path(d) / 'backup.sqlite', Path(d) / 'restore' / 'lyra.sqlite'
+      rows = backup.backup(self.settings.db_path, out=snap)['rows']
+      self.assertGreaterEqual(rows['task_history'], 2)
+      self.assertEqual(backup.restore(snap, restored)['rows'], rows)
+      conn = sqlite3.connect(str(restored))
+      try:
+        got = conn.execute('SELECT kind, summary, detail FROM task_history WHERE task_id=? ORDER BY id', (tid,)).fetchall()
+      finally:
+        conn.close()
+      self.assertEqual(got, [('created', 'Initial build', None), ('milestone', 'QA sign-off', 'All green')])
+      # A v6 database (no task_history) upgrades in place (through v7 to v8) and keeps its tasks.
+      v6 = Path(d) / 'v6' / 'lyra.sqlite'
+      backup.restore(snap, v6)
+      conn = sqlite3.connect(str(v6))
+      conn.executescript("DROP INDEX ix_task_history_task; DROP TABLE task_history;"
+                         "UPDATE meta SET value='6' WHERE key='schema_version';")
+      conn.close()
+      db = Database(v6)
+      try:
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 8)
+        self.assertEqual(db.all('SELECT * FROM task_history'), [])
+        self.assertEqual(db.one('SELECT title FROM tasks WHERE id=?', (tid,))[0], 'Keep')
+        self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_task_history_task'"))
+      finally:
+        db.close()
+      # And a v6 backup restores into a v8 server.
+      v6_snap = Path(d) / 'v6-backup.sqlite'
+      conn = sqlite3.connect(str(v6))
+      conn.executescript("DROP INDEX ix_task_history_task; DROP TABLE task_history;"
+                         "UPDATE meta SET value='6' WHERE key='schema_version';")
+      conn.close()
+      info = backup.backup(v6, v6_snap)
+      self.assertNotIn('task_history', info['rows'])
+      again = Path(d) / 'again' / 'lyra.sqlite'
+      backup.restore(v6_snap, again)
+      db = Database(again)
+      try:
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 8)
+        self.assertEqual(db.all('SELECT * FROM task_history'), [])
+      finally:
+        db.close()
+
+
+  def test_review_round_1_cleared_reasons_roster_leads_strict_kinds_and_code_points(self):
+    o, pm, dev, qa, _out, proj = self.setup_project('qa1')
+    pid = proj['id']
+    tid = self.api(o, 'POST', f'projects/{pid}/tasks', {'title': 'Blocked one', 'assignee_ids': [dev.pid],
+                                                       'status': 'blocked', 'blocked_reason': 'Waiting for keys'})['task']['id']
+    # i. Still blocked, reason removed: a "blocked" row says so (the old reason is no longer current).
+    t = self.api(o, 'PATCH', f'tasks/{tid}', {'blocked_reason': ''})['task']
+    self.assertEqual((t['status'], t['blocked_reason']), ('blocked', None))
+    self.assertEqual((t['current_work']['kind'], t['current_work']['summary']), ('blocked', 'Blocked reason cleared'))
+    n = t['history_count']
+    self.api(o, 'PATCH', f'tasks/{tid}', {'blocked_reason': None})
+    self.assertEqual(len(self.history(o, tid)), n, 'clearing an empty reason again adds nothing')
+    # ii. A member leaves the project: their tasks lose them, the lead moves, and the timeline records it.
+    shared = self.api(o, 'POST', f'projects/{pid}/tasks', {'title': 'Shared', 'assignee_ids': [dev.pid, qa.pid],
+                                                          'leader_principal_id': qa.pid})['task']
+    done = self.api(o, 'POST', f'projects/{pid}/tasks', {'title': 'Finished', 'assignee_ids': [dev.pid, qa.pid],
+                                                        'status': 'done'})['task']
+    self.api(o, 'PATCH', f'projects/{pid}', {'member_ids': [pm.pid, dev.pid]})
+    rows = self.history(o, shared['id'])
+    self.assertEqual((rows[-1]['kind'], rows[-1]['summary'], rows[-1]['detail'], rows[-1]['actor']['handle']),
+                     ('assignees', 'Assignees: Qa1_dev (lead)', 'After a project membership change.', 'owner'))
+    self.assertEqual(len(self.history(o, done['id'])), 1, 'finished tasks keep their people and their timeline')
+    self.api(o, 'PATCH', f'projects/{pid}', {'name': 'History qa1 renamed'})
+    self.assertEqual(len(self.history(o, shared['id'])), len(rows), 'a project edit without roster changes adds nothing')
+    # iii. kind: omitted or null is a milestone; any other non-kind value (falsy ones too) is refused.
+    for bad in (False, 0, [], {}, '', 'created', 1):
+      st, r = o.call('POST', f'/api/v1/tasks/{tid}/history', {'summary': 'x', 'kind': bad})
+      self.assertEqual((st, r.get('error')), (422, 'bad_kind'), bad)
+    self.assertEqual(self.api(o, 'POST', f'tasks/{tid}/history', {'summary': 'null kind', 'kind': None})['entry']['kind'], 'milestone')
+    # iv. Limits count code points: 121 emoji (242 UTF-16 units) is fine, 241 code points is not.
+    emoji = '\U0001F680' * 121
+    e = self.api(o, 'POST', f'tasks/{tid}/history', {'summary': emoji, 'detail': '\U0001F4A1' * 2000})['entry']
+    self.assertEqual((len(e['summary']), len(e['detail'])), (121, 2000))
+    self.assertEqual(self.api(o, 'POST', f'tasks/{tid}/history', {'summary': '\U0001F680' * 241}, expected=422)['error'], 'bad_summary')
+    self.assertEqual(self.api(o, 'PATCH', f'tasks/{tid}', {'history_note': '\U0001F680' * 240})['task']['current_work']['summary'],
+                     '\U0001F680' * 240)
+
+
+  def test_review_round_2_roster_changes_bump_versions_and_emit_task_events(self):
+    o, pm, dev, qa, _out, proj = self.setup_project('qa2')
+    pid = proj['id']
+    moved = self.api(o, 'POST', f'projects/{pid}/tasks', {'title': 'Lead moves', 'assignee_ids': [dev.pid, qa.pid],
+                                                         'leader_principal_id': qa.pid})['task']
+    still = self.api(o, 'POST', f'projects/{pid}/tasks', {'title': 'Untouched', 'assignee_ids': [dev.pid]})['task']
+    last_event = self.app.db.one('SELECT MAX(id) FROM events')[0]
+    self.clock.advance(7)
+    self.api(o, 'PATCH', f'projects/{pid}', {'member_ids': [pm.pid, dev.pid]})
+    p2 = next(x for x in self.api(o, 'GET', 'projects')['projects'] if x['id'] == pid)
+    m2 = next(t for t in p2['tasks'] if t['id'] == moved['id'])
+    s2 = next(t for t in p2['tasks'] if t['id'] == still['id'])
+    self.assertEqual((m2['version'], m2['leader']['id']), (moved['version'] + 1, dev.pid), 'a new version for the new lead')
+    self.assertEqual(m2['updated_at'], moved['updated_at'] + 7)
+    self.assertEqual((s2['version'], s2['updated_at'], s2['history_count']), (still['version'], still['updated_at'], 1))
+    events = [json.loads(r['payload']) for r in self.app.db.all(
+      "SELECT payload FROM events WHERE type='project' AND id>?", (last_event,))]
+    per_task = [e for e in events if e.get('task_id') == moved['id']]
+    self.assertEqual([(e['action'], e['project_id']) for e in per_task], [('task_history', pid)])
+    self.assertFalse([e for e in events if e.get('task_id') == still['id']], 'no event for a task the change left alone')
+    # A late answer for an older view can no longer tie: the PATCH for the old version is refused.
+    st, r = o.call('PATCH', f"/api/v1/tasks/{moved['id']}", {'title': 'x', 'expected_version': moved['version']})
+    self.assertEqual((st, r['error']), (409, 'version_conflict'))
 
 
 if __name__ == '__main__':

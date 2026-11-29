@@ -9,7 +9,9 @@
 #                  history, search, #id references and a reply quote);
 #                  Stage 5E seeds reactions there (one the owner shares, one on
 #                  an owner bubble, one in older history) and one in a read-only
-#                  agent-to-agent DM
+#                  agent-to-agent DM;
+#                  Stage 5F gives "Segment-wise static path checks" a five-step
+#                  timeline (Initial build ... Deployed live)
 #   QAProxy      - a test-only reverse proxy in front of it that signs the
 #                  browser in (cookie + Origin), injects /__qa/probe.js into "/"
 #                  when ?qa=probe, logs request timing, and offers hooks:
@@ -32,6 +34,7 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -324,7 +327,12 @@ class SeededBoard:
       body = {'title': title, 'status': status, 'priority': prio, 'assignee_ids': [self.ids[x] for x in who]}
       if status == 'blocked':
         body['blocked_reason'] = 'Waiting for the GPU node to come back online'
-      o.call('POST', f"/api/v1/projects/{proj['id']}/tasks", body)
+      if title == 'Segment-wise static path checks':       # Stage 5F: a task with a real timeline
+        body.update(status='in_progress', history_note='Initial build',
+                    history_detail='Static paths are checked one segment at a time.')
+      task = o.call('POST', f"/api/v1/projects/{proj['id']}/tasks", body)['task']
+      if title == 'Segment-wise static path checks':
+        self.seed_timeline(task)
     self.project_id = proj['id']
     o.call('POST', '/api/v1/projects', {'name': 'Lecture notes v2', 'description': 'Course materials refresh.',
                                         'pm_principal_id': self.ids['gem'], 'member_ids': [self.ids['gem']]})
@@ -351,6 +359,24 @@ class SeededBoard:
     """who is an agent handle or 'owner'."""
     client = self.owner if who == 'owner' else self.agents[who]
     return client.call('DELETE' if remove else 'PUT', f'/api/v1/messages/{int(message_id)}/reactions/{quote(emoji, safe="")}')
+
+  TIMELINE = ['Initial build', 'Independent QA review', 'Requested fixes', 'QA sign-off', 'Deployed live']
+
+  def seed_timeline(self, task):
+    """Stage 5F: the release story of one task, through the public API (status edits with a note, and
+    posted lines), ending done with "Deployed live" as its current work."""
+    o, d = self.owner, self.agents['dario']
+    tid = task['id']
+    t = o.call('PATCH', f'/api/v1/tasks/{tid}', {'status': 'in_review', 'history_note': 'Independent QA review',
+                                                 'history_detail': 'Round 1 with the path fuzzer.',
+                                                 'expected_version': task['version']})['task']
+    o.call('POST', f'/api/v1/tasks/{tid}/history', {'summary': 'Requested fixes', 'kind': 'note',
+                                                     'detail': 'Also reject encoded dot segments (%2e%2e).'})
+    d.call('POST', f'/api/v1/tasks/{tid}/history', {'summary': 'QA sign-off', 'detail': 'Fuzzer: 0 escapes in 10,000 paths.'})
+    o.call('PATCH', f'/api/v1/tasks/{tid}', {'status': 'done', 'history_note': 'Deployed live',
+                                             'history_detail': 'Serving from the hardened path since this morning.',
+                                             'expected_version': t['version']})
+    self.timeline_task = tid
 
   HISTORY_TOPICS = [
     'removed the reranker; recall@10 drops to 0.571.',
@@ -497,19 +523,29 @@ class QAState:
     self.expected = set()   # paths with injected failures or stalls (their console noise is expected)
 
 
-  def hold_next(self, path, timeout=30):
-    """Hold the next response body for `path` after the server produced it; set the event to release."""
+  def hold_next(self, path, timeout=30, query_re=None, method=None):
+    """Hold the next response body for `path` after the server produced it; set the event to release.
+
+    query_re (a full-match regular expression for the query) and method narrow it to one request, so a
+    background refresh of the same path (a board-driven transcript reload, a dialog re-read) is not
+    the one held by accident."""
     ev = threading.Event()
     with self.lock:
-      self.hold.append({'path': path, 'count': 1, 'event': ev, 'timeout': timeout})
+      self.hold.append({'path': path, 'count': 1, 'event': ev, 'timeout': timeout,
+                        'query_re': re.compile(query_re) if query_re else None, 'method': method})
     return ev
 
-  def take(self, rules, path):
+  def take(self, rules, path, query='', method=''):
     with self.lock:
       for r in rules:
-        if r['path'] == path and r['count'] > 0:
-          r['count'] -= 1
-          return r
+        if r['path'] != path or r['count'] <= 0:
+          continue
+        if r.get('method') and r['method'] != method:
+          continue
+        if r.get('query_re') is not None and not r['query_re'].fullmatch(query or ''):
+          continue
+        r['count'] -= 1
+        return r
     return None
 
 
@@ -687,7 +723,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     entry['status'] = resp.status
     is_sse = (resp.getheader('Content-Type') or '').startswith('text/event-stream')
     payload = None if is_sse else resp.read()
-    holding = None if is_sse else self.qa.take(self.qa.hold, u.path)
+    holding = None if is_sse else self.qa.take(self.qa.hold, u.path, u.query or '', self.command)
     if u.path == '/' and 'qa=probe' in (u.query or '') and payload:
       payload = payload.replace(b'</head>', b'<script src="/__qa/probe.js" defer></script>\n</head>')
     self.send_response(resp.status)

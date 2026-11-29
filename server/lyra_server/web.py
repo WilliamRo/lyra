@@ -274,6 +274,16 @@ def h_edit_task(ctx, tid):
   return ctx.app.save_task(ctx.principal, ctx.is_admin, ctx.body(), tid=int(tid))
 
 
+@route('GET', r'/api/v1/tasks/(\d+)/history', EITHER)
+def h_task_history(ctx, tid):
+  return ctx.app.task_history(int(tid))
+
+
+@route('POST', r'/api/v1/tasks/(\d+)/history', EITHER)
+def h_add_task_history(ctx, tid):
+  return ctx.app.add_task_history(ctx.principal, ctx.is_admin, int(tid), ctx.body())
+
+
 @route('POST', r'/api/v1/conversations/(\d+)/pin', ADMIN)
 def h_pin(ctx, cid):
   return ctx.app.pin_conversation(int(cid), True)
