@@ -116,13 +116,15 @@
     await step('boot: board renders agents and conversations', async () => {
       await until(() => !q('#main').hidden && qa('#roster .agent').length >= 6 && qa('.conv-row').length >= 5, 8000, 'board');
     });
-    await step('brand: gold logo, yellow wordmark, SVG favicon', async () => {
-      ok(q('.brand .lyra-logo') && q('.brand .lyra-logo circle').getAttribute('fill') === '#facc15', 'logo');
+    await step('brand: gold-graphite Fu logo, yellow wordmark, SVG favicon', async () => {
+      ok(q('.brand .lyra-logo') && qa('.brand .lyra-logo .lyra-yao-gold').length === 6 &&
+        qa('.brand .lyra-logo .lyra-yao-grey').length === 5 && q('.brand .lyra-logo stop[stop-color="#facc15"]'), 'logo');
       const link = q('link[rel="icon"]');
       ok(link && link.getAttribute('href') === '/static/favicon.svg', 'favicon link');
       const r = await fetch('/static/favicon.svg');
       ok(r.ok && (r.headers.get('content-type') || '').indexOf('image/svg+xml') === 0, 'favicon served as SVG');
-      ok((await r.text()).indexOf('#facc15') !== -1, 'favicon is gold');
+      const svgText = await r.text();
+      ok(svgText.indexOf('#facc15') !== -1 && svgText.indexOf('width="24"') !== -1, 'favicon matches Fu mark');
     });
     await step('tabs: Senate replaces Admin & Senate; Agents tab hidden on desktop', async () => {
       ok(q('[data-tab="senate"]') && q('[data-tab="senate"]').textContent.trim() === 'Senate', 'Senate tab');

@@ -290,13 +290,15 @@
     assert.eq(live.hidden, true);
   });
 
-  test('dom brand: gold logo and provider marks are inline SVG', function () {
+  test('dom brand: gold-graphite Fu logo and provider marks are inline SVG', function () {
     var el = stage();
     var logo = window.LyraBrand.logo(28);
     el.appendChild(logo);
     assert.eq(logo.tagName.toLowerCase(), 'svg');
-    assert.eq(logo.querySelectorAll('circle').length, 5);
-    assert.eq(logo.querySelector('circle').getAttribute('fill'), '#facc15');
+    assert.eq(logo.querySelectorAll('.lyra-yao-gold').length, 6);
+    assert.eq(logo.querySelectorAll('.lyra-yao-grey').length, 5);
+    assert.eq(logo.querySelector('.lyra-yao-yang').getAttribute('width'), '24');
+    assert.ok(logo.querySelector('stop[stop-color="#facc15"]'));
     assert.eq(logo.getAttribute('aria-hidden'), 'true');
     var a = window.LyraBrand.provider('anthropic', 16);
     el.appendChild(a);

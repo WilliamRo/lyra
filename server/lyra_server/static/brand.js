@@ -1,4 +1,4 @@
-// Lyra brand.js: the Lyra constellation mark, provider marks and theme bootstrapping.
+// Lyra brand.js: the Fu hexagram mark, provider marks and theme bootstrapping.
 // Loaded without defer in <head> so a stored theme applies before first paint.
 //
 //   LyraBrand.logo(size, {document, title})        -> <svg class="lyra-logo">
@@ -14,6 +14,7 @@
   var SVG_NS = 'http://www.w3.org/2000/svg';
   var GOLD = '#facc15';
   var VIEW_KEY = 'lyra.ui.v2.state';
+  var logoSeq = 0;
 
   var MARKS = {
     anthropic: { name: 'Anthropic', color: '#d97757', d: "M17.3041 3.541h-3.6718l6.696 16.918H24Zm-10.6082 0L0 20.459h3.7442l1.3693-3.5527h7.0052l1.3693 3.5528h3.7442L10.5363 3.5409Zm-.3712 10.2232 2.2914-5.9456 2.2914 5.9456Z" },
@@ -85,29 +86,54 @@
     return wrap;
   }
 
-  // The Lyra constellation: Vega as a four-point star, then zeta, delta, gamma and beta.
+  function setAttrs(el, attrs) {
+    for (var k in attrs) if (Object.prototype.hasOwnProperty.call(attrs, k)) el.setAttribute(k, attrs[k]);
+    return el;
+  }
+
+  function grad(doc, id, coords, stops) {
+    var lg = setAttrs(doc.createElementNS(SVG_NS, 'linearGradient'), Object.assign({ id: id }, coords));
+    stops.forEach(function (s) {
+      lg.appendChild(setAttrs(doc.createElementNS(SVG_NS, 'stop'), { offset: s[0], 'stop-color': s[1] }));
+    });
+    return lg;
+  }
+
+  function rect(doc, attrs) {
+    return setAttrs(doc.createElementNS(SVG_NS, 'rect'), attrs);
+  }
+
+  // The Fu hexagram (five split yin lines with ~40% yellow left and graphite right segments, above one solid yellow yang line).
   function logo(size, options) {
     var o = options || {};
     var doc = o.document || root.document;
     var el = svg(doc, '0 0 32 32', size || 28);
     el.setAttribute('class', 'lyra-logo');
-    var tile = doc.createElementNS(SVG_NS, 'rect');
-    tile.setAttribute('x', '.5'); tile.setAttribute('y', '.5');
-    tile.setAttribute('width', '31'); tile.setAttribute('height', '31'); tile.setAttribute('rx', '7.5');
-    tile.setAttribute('fill', '#121316');
-    tile.setAttribute('stroke', 'rgba(250, 204, 21, .28)');   // a faint gold rim separates it from dark bars
-    tile.setAttribute('stroke-width', '1');
-    el.appendChild(tile);
-    var stroke = { fill: 'none', stroke: GOLD, 'stroke-width': '1.4', 'stroke-linecap': 'round',
-                   'stroke-linejoin': 'round', 'stroke-opacity': '.7' };
-    el.appendChild(path(doc, 'M10.5 9.5L14.6 13.4M13.6 8.2L14.6 13.4M14.6 13.4L22.4 11.8L24.6 23.6L17.2 25.4Z', stroke));
-    el.appendChild(path(doc, 'M9.2 2.8Q9.2 7.6 14 7.6Q9.2 7.6 9.2 12.4Q9.2 7.6 4.4 7.6Q9.2 7.6 9.2 2.8Z', { fill: GOLD }));
-    [[13.6, 8.2, 1.25], [14.6, 13.4, 1.7], [22.4, 11.8, 1.7], [24.6, 23.6, 1.95], [17.2, 25.4, 1.95]].forEach(function (s) {
-      var c = doc.createElementNS(SVG_NS, 'circle');
-      c.setAttribute('cx', String(s[0])); c.setAttribute('cy', String(s[1])); c.setAttribute('r', String(s[2]));
-      c.setAttribute('fill', GOLD);
-      el.appendChild(c);
+    var prefix = 'lyra-fu-' + (++logoSeq) + '-';
+    var bgId = prefix + 'bg', auId = prefix + 'au', grId = prefix + 'gr';
+    var defs = doc.createElementNS(SVG_NS, 'defs');
+    defs.appendChild(grad(doc, bgId, { x1: '0', y1: '0', x2: '1', y2: '1' }, [['0%', '#262120'], ['100%', '#141213']]));
+    defs.appendChild(grad(doc, auId, { x1: '0', y1: '0', x2: '0', y2: '1' }, [['0%', GOLD], ['55%', '#f4a507'], ['100%', '#de8d04']]));
+    defs.appendChild(grad(doc, grId, { x1: '0', y1: '0', x2: '0', y2: '1' }, [['0%', '#8a8480'], ['55%', '#706a66'], ['100%', '#5b5653']]));
+    el.appendChild(defs);
+    el.appendChild(rect(doc, {
+      'class': 'lyra-tile', x: '.5', y: '.5', width: '31', height: '31', rx: '7.5',
+      fill: 'url(#' + bgId + ')', stroke: 'rgba(250, 204, 21, .28)', 'stroke-width': '1',
+    }));
+    ['4.4', '8.4', '12.4', '16.4', '20.4'].forEach(function (y) {
+      el.appendChild(rect(doc, {
+        'class': 'lyra-yao lyra-yao-gold', x: '4', y: y, width: '9.4', height: '2.4', rx: '0.55',
+        fill: 'url(#' + auId + ')',
+      }));
+      el.appendChild(rect(doc, {
+        'class': 'lyra-yao lyra-yao-grey', x: '15.6', y: y, width: '12.4', height: '2.4', rx: '0.55',
+        fill: 'url(#' + grId + ')',
+      }));
     });
+    el.appendChild(rect(doc, {
+      'class': 'lyra-yao lyra-yao-gold lyra-yao-yang', x: '4', y: '24.4', width: '24', height: '2.8', rx: '0.6',
+      fill: 'url(#' + auId + ')',
+    }));
     return label(el, o.title === undefined ? null : o.title);
   }
 
