@@ -106,10 +106,11 @@ class AttachmentMixin:
                        'ON ma.attachment_id=a.id WHERE ma.message_id=? ORDER BY ma.position', (mid,))
     return [attachment_view(row) for row in rows]
 
-  def excerpt(self, row, limit):
+  def excerpt(self, row, limit, count=None):
     if row['body'].strip():
       return row['body'][:limit]
-    count = self.db.one('SELECT COUNT(*) FROM message_attachments WHERE message_id=?', (row['id'],))[0]
+    if count is None:
+      count = self.db.one('SELECT COUNT(*) FROM message_attachments WHERE message_id=?', (row['id'],))[0]
     return '[Image]' if count == 1 else f'[Image x{count}]' if count else ''
 
   def sweep_orphan_attachments(self, c, now):

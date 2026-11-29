@@ -92,7 +92,7 @@ class Settings:
   allow_plaintext_bind: bool = False
   checkin_interval_sec: int = 15
   checkin_ttl_sec: int = 45
-  progress_stale_sec: int = 120
+  progress_stale_sec: int = 300
   stall_sec: int = 600
   progress_ttl_sec: int = 1800
   storage_quota_gb: float = 10.0

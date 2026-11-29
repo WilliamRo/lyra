@@ -70,6 +70,52 @@ class ActivityTests(Base):
   def test_dead_pid_is_unknown(self):
     self.assertEqual(activity.gate(999999)['state'], 'unknown')
 
+  def transcript(self, mtime):
+    path = Path(self.tmp) / 'session.jsonl'
+    path.write_text('{}\n', encoding='utf-8')
+    os.utime(path, (mtime, mtime))
+    return str(path)
+
+  def test_activity_status_reports_hook_state_and_transcript(self):
+    t0 = time.time() - 60
+    transcript = self.transcript(t0)
+    activity.handle_hook(json.dumps({'hook_event_name': 'UserPromptSubmit', 'session_id': 's1',
+                                     'transcript_path': transcript}), now=t0, pid=SELF)
+    os.utime(transcript, (t0 + 30, t0 + 30))
+    st = activity.activity_status(SELF, now=t0 + 40)
+    self.assertEqual((st['state'], st['since'], st['turn_started_at']), ('busy', t0, t0))
+    self.assertAlmostEqual(st['last_activity_at'], t0 + 30, places=3)
+    self.assertNotIn('idle_source', st)
+    self.hook('Stop', t0 + 45)
+    st = activity.activity_status(SELF, now=t0 + 46)
+    self.assertEqual((st['state'], st['idle_source'], st['since']), ('idle', 'stop', t0 + 45))
+    self.assertNotIn('turn_started_at', st)
+    # i. A repeated idle event refines the source but keeps the idle start time.
+    self.hook('Notification', t0 + 48)
+    st = activity.activity_status(SELF, now=t0 + 49)
+    self.assertEqual((st['state'], st['idle_source'], st['since']), ('idle', 'idle_prompt', t0 + 45))
+
+  def test_transcript_writes_keep_a_long_turn_busy(self):
+    t = time.time()
+    transcript = self.transcript(t - 3000)
+    activity.handle_hook(json.dumps({'hook_event_name': 'UserPromptSubmit', 'transcript_path': transcript}),
+                         now=t - 3000, pid=SELF)
+    os.utime(transcript, (t - 10, t - 10))
+    g = activity.gate(SELF, now=t)
+    self.assertEqual((g['state'], g['stale']), ('busy', False))
+    os.utime(transcript, (t - 2000, t - 2000))
+    self.assertTrue(activity.gate(SELF, now=t)['stale'])
+    self.assertEqual(activity.activity_status(SELF, now=t)['state'], 'unknown')
+
+  def test_activity_for_dead_owner_is_unknown(self):
+    self.assertEqual(activity.activity_status(999999), {'state': 'unknown'})
+
+  def test_checkin_payload_carries_activity(self):
+    self.hook('UserPromptSubmit', time.time() - 5)
+    act = daemon.checkin_payload('worker', {}, SELF)['status']['activity']
+    self.assertEqual(act['state'], 'busy')
+    self.assertTrue({'since', 'last_activity_at', 'turn_started_at'} <= set(act))
+
 
 class StatusTests(unittest.TestCase):
 

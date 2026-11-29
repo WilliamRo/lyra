@@ -43,6 +43,7 @@ def checkin_payload(handle, cfg, pid):
   st['busy'] = {'busy': True, 'idle': False}.get(g['state'])
   st['gate'] = ('stale' if g['stale'] else 'verified' if g['verified'] else 'unverified') \
     if cfg.get('modes', 'auto') != 'queue' else 'off'
+  st['activity'] = activity.activity_status(pid)
   store.write_json(store.advertised_path(handle), {'modes': modes, 'gate': g, 'ts': time.time()})
   return {
     'instance_id': f'{socket.gethostname()}:{pid}', 'host': socket.gethostname(),

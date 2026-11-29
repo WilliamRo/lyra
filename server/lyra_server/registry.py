@@ -23,6 +23,23 @@ MODES = ('queue', 'jump')
 STATUS_KEYS = ('model', 'effort', 'context_pct', 'busy', 'attached', 'version', 'gate', 'activity')
 ACTIVITY_STATES = ('busy', 'idle', 'waiting_input', 'unknown')
 IDLE_SOURCES = ('stop', 'stop_failure', 'idle_prompt')
+def progress_left_over(phase, updated_at, busy, act_state, act_since, now, stale_sec):
+  """True for active progress left over from an earlier turn.
+
+  The agent explicitly reports idle (busy false or activity idle) and the progress
+  is older than that idle transition or older than stale_sec. input_required is
+  never left over: it marks a question the agent is waiting on. Presence and
+  message views share this rule so they never disagree.
+  """
+  if not phase or phase == 'input_required' or updated_at is None:
+    return False
+  if busy is not False and act_state != 'idle':
+    return False
+  if act_state == 'idle' and isinstance(act_since, (int, float)) and updated_at < act_since:
+    return True
+  return now - updated_at > stale_sec
+
+
 AVATAR_IMAGE_RE = re.compile(r'^/static/avatars/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$')
 
 
@@ -533,8 +550,14 @@ class RegistryMixin:
     busy_flag = status.get('busy')
     prog_phase = active_row['phase'] if active_row else None
     prog_updated = active_row['updated_at'] if active_row else None
-    is_working = bool(prog_phase or busy_flag is True or act_state == 'busy')
-    if status.get('attached') is False:
+    # i. An explicit idle report outranks progress left over from an earlier turn
+    #    (progress_left_over); progress posted after the agent went idle still counts.
+    left_over = progress_left_over(prog_phase, prog_updated, busy_flag, act_state, act_since,
+                                   now, self.settings.progress_stale_sec)
+    is_working = bool(busy_flag is True or act_state == 'busy' or (prog_phase and not left_over))
+    # ii. A fresh check-in that reports work outranks a missing Monitor stream: the
+    #     stream is re-armed between turns, so a working agent never reads as detached.
+    if status.get('attached') is False and not is_working:
       return False, 'detached', act_since or last_at
     if stale_waiting and not is_working and not self.is_consumer_active(pid, now):
       return False, 'detached', act_since or last_at
@@ -544,13 +567,47 @@ class RegistryMixin:
     act_ref = max(refs) if refs else None
     if is_working and isinstance(last_act, (int, float)) and (now - last_act) > self.settings.stall_sec:
       return True, 'stalled', last_act + self.settings.stall_sec
-    if prog_phase and (now - (act_ref if act_ref is not None else prog_updated)) > self.settings.progress_stale_sec:
+    if is_working and prog_phase and \
+        (now - (act_ref if act_ref is not None else prog_updated)) > self.settings.progress_stale_sec:
       return True, 'stale', (act_ref if act_ref is not None else prog_updated) + self.settings.progress_stale_sec
     if is_working:
       return True, 'working', turn_started or prog_updated or act_since or last_at
     if busy_flag is None and act_state not in ('idle', 'busy', 'waiting_input'):
       return True, 'unknown', act_since or last_at
     return True, 'idle', act_since or last_at
+
+  def _idle_cutoff(self, row, now):
+    """Expiry cutoff while `row` reports an explicit idle (activity idle or busy=false), else None.
+
+    The latest of now - progress_stale_sec and, when activity idle reports `since`,
+    the exact stop time.
+    """
+    status = loads(row['status'], {})
+    act_idle = row['activity_state'] == 'idle'
+    if not act_idle and status.get('busy') is not False:
+      return None
+    cutoffs = [now - self.settings.progress_stale_sec]
+    if act_idle and isinstance(row['activity_since'], (int, float)):
+      cutoffs.append(min(row['activity_since'], now))
+    return max(cutoffs)
+
+  def _explicit_stop_boundary(self, prev, cur, now):
+    """Time before which this agent's thinking/working progress belongs to an ended turn, or None.
+
+    Candidates, of which the latest wins:
+    - the new check-in reports idle: _idle_cutoff(cur);
+    - the previous check-in was idle: that idle period ends now, so work that aged out
+      during it closes even when this check-in already reports a new busy turn
+      (no intervening idle heartbeat needed);
+    - busy=false right after a busy check-in: that earlier check-in, which keeps any
+      progress posted since then (for example a fresh handoff).
+    """
+    cutoffs = [c for c in (self._idle_cutoff(cur, now),
+                           self._idle_cutoff(prev, now) if prev is not None else None) if c is not None]
+    if prev is not None and loads(cur['status'], {}).get('busy') is False and prev['last_checkin_at']:
+      if loads(prev['status'], {}).get('busy') is True or prev['activity_state'] == 'busy':
+        cutoffs.append(prev['last_checkin_at'])
+    return max(cutoffs) if cutoffs else None
 
   def checkin(self, principal, data):
     now = self.now()
@@ -572,6 +629,9 @@ class RegistryMixin:
       if isinstance(data.get('control'), dict):
         self.upsert_agent_control(c, pid, data['control'], now)
       cur = c.execute('SELECT * FROM presence WHERE principal_id=?', (pid,)).fetchone()
+      stop_at = self._explicit_stop_boundary(prev, cur, now)
+      if stop_at is not None:
+        self.close_stopped_progress(c, pid, stop_at, now)
       active = self._active_progress_row(c, pid)
       stale_waiting = self._has_stale_waiting(c, pid, now)
       online_eff, eff, eff_since = self._derive_presence(cur, now, active, stale_waiting=stale_waiting)

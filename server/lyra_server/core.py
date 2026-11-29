@@ -141,12 +141,16 @@ class Lyra(AccountsMixin, RegistryMixin, MessagingMixin, AttachmentMixin, Projec
       'uptime_sec': round(max(0.0, self.now() - self._started_at), 1),
     }
 
-  def cleanup_storage(self, action='all', keep_backups=5, event_days=7, orphan_grace_sec=300):
+  def cleanup_storage(self, action='all', keep_backups=5, event_days=7, orphan_grace_sec=None):
     if action not in ('all', 'sweep_orphans', 'prune_events', 'prune_backups', 'vacuum_wal'):
       raise ApiError(422, 'bad_cleanup_action', 'unknown cleanup action')
     now = self.now()
     cleaned = {'orphans_removed': 0, 'events_deleted': 0, 'backups_removed': 0, 'wal_checkpointed': False}
     if action in ('all', 'sweep_orphans'):
+      # i. Same grace as the background sweeper, so a manual cleanup never deletes an
+      #    image that a user uploaded but has not sent yet.
+      if orphan_grace_sec is None:
+        orphan_grace_sec = self.settings.orphan_attachment_ttl_sec
       cutoff = now - max(0, int(orphan_grace_sec))
       with self.db.tx() as c:
         rows = c.execute(

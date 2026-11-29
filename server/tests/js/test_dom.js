@@ -100,13 +100,10 @@
   // imgpop.js in a real <dialog>
   // ---------------------------------------------------------------------------
 
+  // Same-origin fixture (blue with a light centre block, the picture the old canvas data URL
+  // drew), so this suite does not depend on img-src allowing data: URLs.
   function testImage(w, h) {
-    var c = document.createElement('canvas');
-    c.width = w; c.height = h;
-    var g = c.getContext('2d');
-    g.fillStyle = '#2d5bd2'; g.fillRect(0, 0, w, h);
-    g.fillStyle = '#f4f6fa'; g.fillRect(w / 4, h / 4, w / 2, h / 2);
-    return c.toDataURL('image/png');
+    return 'fixtures/imgpop-' + w + 'x' + h + '.png';
   }
 
   function centre(el) {

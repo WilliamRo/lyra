@@ -521,7 +521,7 @@ class AttachmentTests(ServerCase):
         self.assertEqual(o.call('GET', image['url']), (200, data))
         self.assertEqual(o.last_headers['Content-Type'], image['mime_type'])
         self.assertEqual(o.last_headers['X-Content-Type-Options'], 'nosniff')
-        self.assertIn("img-src 'self' data:", o.last_headers['Content-Security-Policy'])
+        self.assertIn("img-src 'self';", o.last_headers['Content-Security-Policy'])
         self.assertTrue(o.last_headers['Content-Disposition'].startswith('inline; filename="'))
         self.assertEqual(o.last_headers['Cache-Control'], 'private, max-age=86400')
     for data, status, code in [(b'', 422, 'empty_attachment'), (self.png * 2, 413, 'attachment_too_large'),
@@ -888,6 +888,9 @@ class StageOneTests(ServerCase):
     p1 = self.app.message_view(m1['id'])['progress']
     self.assertFalse(p1['stale'])
     self.assertEqual(self.app.presence_view(a.pid)['effective_status'], 'working')
+    # The turn's own heartbeat reports busy; skipping it would leave the idle report as the last
+    # word, and work that ages out during an idle period is closed when that period ends.
+    self.checkin(a, status={'busy': True})
     self.clock.advance(self.settings.progress_stale_sec + 1)
     # Active activity prevents false stale; without newer activity it turns stale, then stalled at stall_sec.
     self.checkin(a, status={'busy': True, 'activity': {'state': 'busy', 'last_activity_at': self.clock()}})
@@ -909,13 +912,15 @@ class StageOneTests(ServerCase):
     self.assertEqual(self.app.presence_view(a.pid)['effective_status'], 'offline')
     self.assertEqual([e['payload']['phase'] for e in self.app.events.since(before_off)
                       if e['type'] == 'message_progress'], ['done'])
-    # Online agent progress exceeding progress_ttl_sec is also reaped cleanly (except input_required)
-    self.checkin(a, status={'busy': False})
+    # Online agent progress exceeding progress_ttl_sec is also reaped cleanly (except input_required).
+    # The check-ins report no busy state: an explicit busy=false would already close aged-out work at
+    # check-in time (test_busy_false_without_activity_closes_aged_progress), leaving the sweeper nothing.
+    self.checkin(a, status={})
     m2 = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': 'ttl check'})['message']
     self.api(a, 'PUT', f"messages/{m2['id']}/progress", {'phase': 'working'})
     for _ in range(int(self.settings.progress_ttl_sec / 30) + 1):
       self.clock.advance(30)
-      self.checkin(a, status={'busy': False})
+      self.checkin(a, status={})
     before_ttl = self.app.events.latest_id()
     res_ttl = self.app.sweep_once()
     self.assertEqual(res_ttl['reaped_progress'], 1)
@@ -1748,6 +1753,440 @@ class Stage4BackendTests(ServerCase):
     loc = self.api(a, 'GET', f'messages/{ids[7]}/location')
     self.assertEqual((loc['message_id'], loc['conversation_id']), (ids[7], cid))
     self.api(a, 'GET', f"messages/{m_other['id']}/location", None, 403)
+
+
+
+# =============================================================================
+# Stage 5B backend: working-state presence, progress liveness, page speed, cleanup
+# =============================================================================
+
+class StageFiveBackendTests(ServerCase):
+  png = b'\x89PNG\r\n\x1a\n' + bytes(64)
+
+  def api(self, client, method, path, body=None, expected=200):
+    status, result = client.call(method, '/api/v1/' + path, body)
+    self.assertEqual(status, expected, (method, path, result))
+    return result
+
+  def upload(self, client, name='draft.png'):
+    status, result = client.call('POST', '/api/v1/attachments', self.png, {'X-Filename': name})
+    self.assertEqual(status, 200, result)
+    return result['attachment']
+
+  def test_working_agent_is_never_detached(self):
+    o = self.owner()
+    a = self.agent(o, 'worker')
+    def eff():
+      return self.app.presence_view(a.pid)['effective_status']
+    self.checkin(a, status={'busy': False, 'attached': False})
+    self.assertEqual(eff(), 'detached')
+    # i. A live check-in that reports a turn in progress outranks a missing Monitor stream.
+    self.checkin(a, status={'busy': True, 'attached': False})
+    self.assertEqual(eff(), 'working')
+    now = self.clock()
+    self.checkin(a, status={'attached': False, 'activity': {'state': 'busy', 'since': now, 'last_activity_at': now,
+                                                             'turn_started_at': now}})
+    self.assertEqual(eff(), 'working')
+    m = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': 'which file?'})['message']
+    self.api(a, 'PUT', f"messages/{m['id']}/progress", {'phase': 'input_required', 'summary': 'asking'})
+    self.checkin(a, status={'busy': True, 'attached': False})
+    self.assertEqual(eff(), 'needs_input')
+    self.api(a, 'PUT', f"messages/{m['id']}/progress", {'phase': 'done'})
+    self.checkin(a, status={'busy': False, 'attached': False})
+    self.assertEqual(eff(), 'detached')
+
+  def test_progress_staleness_follows_recipient_activity(self):
+    self.assertEqual(config.Settings.__dataclass_fields__['progress_stale_sec'].default, 300)
+    self.assertEqual(config.Settings.__dataclass_fields__['stall_sec'].default, 600)
+    o = self.owner()
+    a = self.agent(o, 'steady')
+    m = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': 'long job'})['message']
+    self.api(a, 'PUT', f"messages/{m['id']}/progress", {'phase': 'working', 'summary': 'step 1'})
+    self.assertFalse(self.app.message_view(m['id'])['progress']['stale'])
+    self.clock.advance(self.settings.progress_stale_sec + 5)
+    # i. Work without new progress posts (tool calls, transcript writes) keeps the view fresh.
+    self.checkin(a, status={'busy': True, 'activity': {'state': 'busy', 'last_activity_at': self.clock()}})
+    self.assertFalse(self.app.message_view(m['id'])['progress']['stale'])
+    self.clock.advance(self.settings.progress_stale_sec + 5)
+    self.assertTrue(self.app.message_view(m['id'])['progress']['stale'])
+    page = self.api(o, 'GET', f"conversations/{m['conversation_id']}/messages")
+    listed = next(x for x in page['messages'] if x['id'] == m['id'])
+    self.assertEqual(listed['progress'], self.app.message_view(m['id'])['progress'])
+    self.api(a, 'PUT', f"messages/{m['id']}/progress", {'phase': 'done'})
+
+  def test_conversation_page_uses_batched_queries(self):
+    o = self.owner()
+    a = self.agent(o, 'chatty')
+    self.checkin(a, capabilities={'images': True})
+    first = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': 'start'})['message']
+    cid = first['conversation_id']
+    image = self.upload(o)
+    pic = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': '', 'attachment_ids': [image['id']]})['message']
+    quoted = self.api(o, 'POST', f"messages/{pic['id']}/reply", {'body': 'see the picture'})['message']
+    self.assertEqual(quoted['reply_to']['excerpt'], '[Image]')
+    for i in range(40):
+      sent = self.api(o, 'POST', f"messages/{first['id']}/reply", {'body': f'note {i}'})['message']
+      if i % 5 == 0:
+        self.api(o, 'PUT', f"messages/{sent['id']}/reactions/%F0%9F%91%8D")
+    statements = []
+    self.app.db.conn.set_trace_callback(statements.append)
+    try:
+      page = self.api(o, 'GET', f'conversations/{cid}/messages?limit=200')
+    finally:
+      self.app.db.conn.set_trace_callback(None)
+    self.assertEqual(len(page['messages']), 43)
+    selects = [q for q in statements if q.lstrip().upper().startswith('SELECT')]
+    # i. Before batching this page cost about six queries per message (over 250).
+    self.assertLess(len(selects), 40, selects)
+    by_id = {x['id']: x for x in page['messages']}
+    self.assertEqual(by_id[pic['id']]['attachments'][0]['id'], image['id'])
+    self.assertEqual(by_id[quoted['id']]['reply_to']['excerpt'], '[Image]')
+    self.assertEqual(sum(1 for x in page['messages'] if x['reactions']), 8)
+    # ii. Nothing was claimed, so every message is still queued in send order.
+    self.assertEqual([x['queue_position'] for x in page['messages']], list(range(1, 44)))
+    self.assertEqual(page['messages'], [self.app.message_view(x['id']) for x in page['messages']])
+
+  def test_static_assets_revalidate_with_etag(self):
+    with urllib.request.urlopen(self.base + '/static/app.js') as response:
+      etag = response.headers['ETag']
+      self.assertEqual(response.headers.get('Cache-Control'), 'no-cache')
+      body = response.read()
+    self.assertRegex(etag, r'^"[0-9a-f]{32}"$')
+    self.assertEqual(body, (ROOT / 'lyra_server/static/app.js').read_bytes())
+    for tag in (etag, 'W/' + etag, '"other", ' + etag, '*'):
+      with self.subTest(tag=tag):
+        req = urllib.request.Request(self.base + '/static/app.js', headers={'If-None-Match': tag})
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+          urllib.request.urlopen(req)
+        self.assertEqual(caught.exception.code, 304)
+        self.assertEqual(caught.exception.headers['ETag'], etag)
+        self.assertEqual(caught.exception.read(), b'')
+    req = urllib.request.Request(self.base + '/static/app.js', headers={'If-None-Match': '"stale"'})
+    with urllib.request.urlopen(req) as response:
+      self.assertEqual(response.status, 200)
+      self.assertEqual(response.read(), body)
+    with urllib.request.urlopen(self.base + '/static/vendor/katex/katex.min.css') as response:
+      self.assertIsNone(response.headers.get('ETag'))
+      self.assertEqual(response.headers.get('Cache-Control'), 'public, max-age=604800')
+
+  def selects_during(self, fn):
+    statements = []
+    self.app.db.conn.set_trace_callback(statements.append)
+    try:
+      result = fn()
+    finally:
+      self.app.db.conn.set_trace_callback(None)
+    return result, [q for q in statements if q.lstrip().upper().startswith('SELECT')]
+
+  def test_explicit_idle_outranks_leftover_progress(self):
+    o = self.owner()
+    a = self.agent(o, 'idler')
+    def eff():
+      return self.app.presence_view(a.pid)['effective_status']
+    m = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': 'earlier turn'})['message']
+    lease = self.claim(a)['lease_id']
+    self.api(a, 'POST', f'deliveries/{lease}/delivered')
+    self.api(a, 'PUT', f"messages/{m['id']}/progress", {'phase': 'working', 'summary': 'half done'})
+    self.checkin(a, status={'busy': True})
+    self.assertEqual(eff(), 'working')
+    self.clock.advance(self.settings.progress_stale_sec + 5)
+    now = self.clock()
+    idle = {'state': 'idle', 'since': now, 'last_activity_at': now, 'idle_source': 'stop'}
+    self.checkin(a, status={'busy': False, 'attached': False, 'activity': idle})
+    self.assertEqual(eff(), 'detached')
+    self.checkin(a, status={'busy': False, 'attached': True, 'activity': idle})
+    self.assertEqual(eff(), 'idle')
+    # i. Message views follow the same rule: the earlier turn's progress is not shown.
+    self.assertIsNone(self.app.message_view(m['id'])['progress'])
+    page = self.api(o, 'GET', f"conversations/{m['conversation_id']}/messages")
+    self.assertIsNone(next(x for x in page['messages'] if x['id'] == m['id'])['progress'])
+    # ii. Progress posted after the idle transition (a fresh turn) counts as work again.
+    self.clock.advance(5)
+    self.api(a, 'PUT', f"messages/{m['id']}/progress", {'phase': 'thinking'})
+    self.assertEqual(eff(), 'working')
+    self.assertEqual(self.app.message_view(m['id'])['progress']['phase'], 'thinking')
+    # iii. A question the agent is waiting on is never left over, even after it goes idle.
+    self.api(a, 'PUT', f"messages/{m['id']}/progress", {'phase': 'input_required', 'summary': 'which file?'})
+    self.clock.advance(self.settings.progress_stale_sec + 5)
+    later = self.clock()
+    self.checkin(a, status={'busy': False, 'attached': True, 'activity': {'state': 'idle', 'since': later}})
+    self.assertEqual(eff(), 'needs_input')
+    self.assertEqual(self.app.message_view(m['id'])['progress']['phase'], 'input_required')
+    self.api(a, 'PUT', f"messages/{m['id']}/progress", {'phase': 'done'})
+
+  def test_single_message_queue_position_uses_indexed_count(self):
+    o = self.owner()
+    a = self.agent(o, 'backlog')
+    sent = [self.api(o, 'POST', 'messages', {'to': a.pid, 'body': f'job {i}'})['message'] for i in range(6)]
+    view, selects = self.selects_during(lambda: self.app.message_view(sent[3]['id']))
+    self.assertEqual(view['queue_position'], 4)
+    self.assertTrue(any(q.startswith('SELECT COUNT(*) FROM messages WHERE recipient_id') for q in selects), selects)
+    self.assertFalse(any('ROW_NUMBER' in q for q in selects), selects)
+    page, selects = self.selects_during(
+      lambda: self.api(o, 'GET', f"conversations/{sent[0]['conversation_id']}/messages?limit=3"))
+    self.assertEqual([x['queue_position'] for x in page['messages']], [4, 5, 6])
+    self.assertEqual(sum('ROW_NUMBER' in q for q in selects), 1, selects)
+    self.assertFalse(any(q.startswith('SELECT COUNT(*) FROM messages WHERE recipient_id') for q in selects), selects)
+
+  def test_conversation_list_query_count_is_constant(self):
+    o = self.owner()
+    peers = [self.agent(o, f'peer{i}') for i in range(4)]
+    for i, a in enumerate(peers):
+      self.api(o, 'POST', 'messages', {'to': a.pid, 'body': f'hello {i}'})
+      self.api(a, 'POST', 'messages', {'to': 'owner', 'body': f'reply {i}'})
+    self.checkin(peers[1], capabilities={'images': True})
+    image = self.upload(o, 'list.png')
+    self.api(o, 'POST', 'messages', {'to': peers[1].pid, 'body': '', 'attachment_ids': [image['id']]})
+    before, selects_before = self.selects_during(lambda: self.api(o, 'GET', 'conversations')['conversations'])
+    for i in range(6):
+      self.api(o, 'POST', 'messages', {'to': self.agent(o, f'late{i}').pid, 'body': 'ping'})
+    after, selects_after = self.selects_during(lambda: self.api(o, 'GET', 'conversations')['conversations'])
+    self.assertEqual(len(after), len(before) + 6)
+    # i. Six more conversations used to cost 24 more queries; the batched list costs none.
+    self.assertLessEqual(len(selects_after), len(selects_before) + 1, selects_after)
+    by_peer = {next(m['id'] for m in c['members'] if m['kind'] == 'agent'): c for c in after if c['kind'] == 'owner_agent'}
+    self.assertEqual((by_peer[peers[0].pid]['unread_count'], by_peer[peers[0].pid]['last']['excerpt']), (1, 'reply 0'))
+    self.assertEqual(by_peer[peers[1].pid]['last']['excerpt'], '[Image]')
+    self.assertEqual([m['kind'] for m in by_peer[peers[2].pid]['members']], ['owner', 'agent'])
+
+  def test_new_job_does_not_revive_stopped_work(self):
+    o = self.owner()
+    a = self.agent(o, 'jobber')
+    def deliver(body):
+      m = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': body})['message']
+      lease = self.claim(a)['lease_id']
+      self.api(a, 'POST', f'deliveries/{lease}/delivered')
+      return m['id']
+    def progress(mid):
+      return self.app.message_view(mid)['progress']
+    first = deliver('job A')
+    self.api(a, 'PUT', f'messages/{first}/progress', {'phase': 'working', 'summary': 'on A'})
+    self.clock.advance(1)
+    stop = self.clock()
+    self.checkin(a, status={'busy': False, 'activity': {'state': 'idle', 'since': stop, 'idle_source': 'stop'}})
+    self.assertIsNone(progress(first))
+    self.clock.advance(5)
+    second = deliver('job B')
+    start = self.clock()
+    self.checkin(a, status={'busy': True, 'activity': {'state': 'busy', 'since': start, 'turn_started_at': start}})
+    # i. Starting B must not revive the stopped work on A.
+    self.assertIsNone(progress(first))
+    self.assertEqual(progress(second)['phase'], 'thinking')
+    page = self.api(o, 'GET', f"conversations/{self.app.message_view(first)['conversation_id']}/messages")
+    self.assertEqual([x['progress'] and x['progress']['phase'] for x in page['messages']
+                      if x['id'] in (first, second)], [None, 'thinking'])
+    # ii. An explicit update can still reactivate A.
+    self.api(a, 'PUT', f'messages/{first}/progress', {'phase': 'working', 'summary': 'back on A'})
+    self.assertEqual(progress(first)['phase'], 'working')
+    for mid in (first, second):
+      self.api(a, 'PUT', f'messages/{mid}/progress', {'phase': 'done'})
+
+  def test_busy_false_without_activity_closes_aged_progress(self):
+    o = self.owner()
+    a = self.agent(o, 'legacy')
+    def deliver(body):
+      m = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': body})['message']
+      lease = self.claim(a)['lease_id']
+      self.api(a, 'POST', f'deliveries/{lease}/delivered')
+      return m['id']
+    def progress(mid):
+      return self.app.message_view(mid)['progress']
+    # i. busy=true, then A is delivered and worked on three seconds later.
+    self.checkin(a, status={'busy': True})
+    self.clock.advance(3)
+    first = deliver('job A')
+    self.api(a, 'PUT', f'messages/{first}/progress', {'phase': 'working', 'summary': 'on A'})
+    # ii. The first ambiguous busy=false keeps A; sustained idle polls past progress_stale_sec close it.
+    self.clock.advance(2)
+    self.checkin(a, status={'busy': False})
+    self.assertEqual(progress(first)['phase'], 'working')
+    for _ in range(21):
+      self.clock.advance(15)
+      self.checkin(a, status={'busy': False})
+    self.assertIsNone(progress(first))
+    self.assertEqual(self.app.presence_view(a.pid)['effective_status'], 'idle')
+    # iii. Starting unrelated B does not revive A; an explicit update still can.
+    self.clock.advance(5)
+    second = deliver('job B')
+    self.checkin(a, status={'busy': True})
+    self.assertIsNone(progress(first))
+    self.assertEqual(progress(second)['phase'], 'thinking')
+    self.api(a, 'PUT', f'messages/{first}/progress', {'phase': 'working', 'summary': 'back on A'})
+    self.assertEqual(progress(first)['phase'], 'working')
+    for mid in (first, second):
+      self.api(a, 'PUT', f'messages/{mid}/progress', {'phase': 'done'})
+
+  def idle_polls(self, agents, until):
+    """Idle (busy=false) heartbeats every 15 s up to and including `until`, keeping agents online."""
+    while self.clock() < until:
+      self.clock.advance(min(15, until - self.clock()))
+      for agent in agents:
+        self.checkin(agent, status={'busy': False})
+
+  def test_work_aging_out_between_heartbeats_stays_closed_for_a_new_job(self):
+    o = self.owner()
+    a = self.agent(o, 'gapper')
+    stale = self.settings.progress_stale_sec
+    def deliver(body):
+      m = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': body})['message']
+      lease = self.claim(a)['lease_id']
+      self.api(a, 'POST', f'deliveries/{lease}/delivered')
+      return m['id']
+    def progress(mid):
+      return self.app.message_view(mid)['progress']
+    self.checkin(a, status={'busy': True})
+    self.clock.advance(3)
+    first = deliver('job A')
+    self.api(a, 'PUT', f'messages/{first}/progress', {'phase': 'working', 'summary': 'on A'})
+    t_a = self.clock()
+    self.clock.advance(2)
+    self.checkin(a, status={'busy': False})
+    # i. The last idle heartbeat before A ages out keeps it.
+    self.idle_polls([a], t_a + stale - 3)
+    self.assertEqual(progress(first)['phase'], 'working')
+    # ii. Inside the gap, a read already hides A (time rule).
+    self.clock.advance(4)
+    self.assertIsNone(progress(first))
+    # iii. B starts with no idle heartbeat in between: A stays closed.
+    self.clock.advance(14)
+    second = deliver('job B')
+    self.checkin(a, status={'busy': True})
+    self.assertIsNone(progress(first))
+    self.assertEqual(progress(second)['phase'], 'thinking')
+    page = self.api(o, 'GET', f"conversations/{self.app.message_view(first)['conversation_id']}/messages")
+    self.assertEqual([x['progress'] and x['progress']['phase'] for x in page['messages']
+                      if x['id'] in (first, second)], [None, 'thinking'])
+    for mid in (first, second):
+      self.api(a, 'PUT', f'messages/{mid}/progress', {'phase': 'done'})
+
+  def test_group_question_survives_a_peer_starting_a_new_job_after_a_gap(self):
+    o = self.owner()
+    alpha, beta = self.agent(o, 'galpha'), self.agent(o, 'gbeta')
+    stale = self.settings.progress_stale_sec
+    project = self.api(o, 'POST', 'projects', {'name': 'Stage5B gap', 'member_ids': [alpha.pid, beta.pid]})['project']
+    conv = project['conversation_id']
+    m = self.api(o, 'POST', f'conversations/{conv}/messages', {'body': 'Check this @galpha and @gbeta'})['message']
+    for agent in (alpha, beta):
+      got = self.claim(agent)
+      self.api(agent, 'POST', f"deliveries/{got['lease_id']}/delivered")
+    path = f"messages/{m['id']}/progress"
+    def shown():
+      return self.app.message_view(m['id'])['progress']['phase']
+    self.api(alpha, 'PUT', path, {'phase': 'input_required', 'summary': 'which branch?'})
+    self.checkin(beta, status={'busy': True})
+    self.clock.advance(3)
+    self.api(beta, 'PUT', path, {'phase': 'working', 'summary': 'reviewing'})
+    t_b = self.clock()
+    self.clock.advance(2)
+    self.checkin(beta, status={'busy': False})
+    # i. Up to the last idle heartbeat before Beta's update ages out, Beta's newer row is shown.
+    self.idle_polls([alpha, beta], t_b + stale - 3)
+    self.assertEqual(shown(), 'working')
+    # ii. Inside the gap, history already shows Alpha's question.
+    self.clock.advance(4)
+    page = self.api(o, 'GET', f'conversations/{conv}/messages')
+    self.assertEqual(next(x for x in page['messages'] if x['id'] == m['id'])['progress']['phase'], 'input_required')
+    # iii. Beta starts unrelated B with no idle heartbeat in between: Alpha's question stays.
+    self.clock.advance(14)
+    self.checkin(alpha, status={'busy': False})
+    b = self.api(o, 'POST', 'messages', {'to': beta.pid, 'body': 'job B'})['message']
+    got = self.claim(beta)
+    self.assertEqual(got['message']['id'], b['id'])
+    self.api(beta, 'POST', f"deliveries/{got['lease_id']}/delivered")
+    self.checkin(beta, status={'busy': True})
+    self.assertEqual(shown(), 'input_required')
+    page = self.api(o, 'GET', f'conversations/{conv}/messages')
+    self.assertEqual(next(x for x in page['messages'] if x['id'] == m['id'])['progress']['phase'], 'input_required')
+    self.api(alpha, 'PUT', path, {'phase': 'done'})
+    self.api(beta, 'PUT', f"messages/{b['id']}/progress", {'phase': 'done'})
+
+  def test_stopped_group_recipient_keeps_the_other_question_visible(self):
+    o = self.owner()
+    alpha, beta = self.agent(o, 'qalpha'), self.agent(o, 'qbeta')
+    project = self.api(o, 'POST', 'projects', {'name': 'Stage5B QA', 'member_ids': [alpha.pid, beta.pid]})['project']
+    m = self.api(o, 'POST', f"conversations/{project['conversation_id']}/messages",
+                 {'body': 'Review this @qalpha and @qbeta'})['message']
+    self.assertEqual({d['handle'] for d in m['deliveries']}, {'qalpha', 'qbeta'})
+    for agent in (alpha, beta):
+      got = self.claim(agent)
+      self.assertEqual(got['message']['id'], m['id'])
+      self.api(agent, 'POST', f"deliveries/{got['lease_id']}/delivered")
+    path = f"messages/{m['id']}/progress"
+    self.api(alpha, 'PUT', path, {'phase': 'input_required', 'summary': 'which branch?'})
+    self.clock.advance(2)
+    self.api(beta, 'PUT', path, {'phase': 'working', 'summary': 'reviewing'})
+    self.assertEqual(self.app.message_view(m['id'])['progress']['phase'], 'working')
+    self.clock.advance(1)
+    stop = self.clock()
+    self.checkin(beta, status={'busy': False, 'activity': {'state': 'idle', 'since': stop, 'idle_source': 'stop'}})
+    # i. Beta's stopped update drops out; Alpha's pending question is what the message shows.
+    self.assertEqual(self.app.message_view(m['id'])['progress']['phase'], 'input_required')
+    self.assertEqual(self.app.presence_view(alpha.pid)['effective_status'], 'needs_input')
+    page = self.api(o, 'GET', f"conversations/{project['conversation_id']}/messages")
+    self.assertEqual(next(x for x in page['messages'] if x['id'] == m['id'])['progress']['phase'], 'input_required')
+    # ii. Same answer when only the time rule applies (stop not yet closed in the table).
+    self.app.db.conn.execute("UPDATE delivery_progress SET phase='working', updated_at=? WHERE message_id=? "
+                             'AND recipient_id=?', (stop - 1, m['id'], beta.pid))
+    self.assertEqual(self.app.message_view(m['id'])['progress']['phase'], 'input_required')
+    self.api(alpha, 'PUT', path, {'phase': 'done'})
+    self.api(beta, 'PUT', path, {'phase': 'done'})
+
+  def test_manual_cleanup_keeps_unsent_uploads(self):
+    o = self.owner()
+    self.upload(o, 'unsent.png')
+    self.clock.advance(400)
+    kept = self.app.cleanup_storage(action='sweep_orphans')
+    self.assertEqual(kept['cleaned']['orphans_removed'], 0)
+    self.clock.advance(self.settings.orphan_attachment_ttl_sec)
+    removed = self.app.cleanup_storage(action='sweep_orphans')
+    self.assertGreaterEqual(removed['cleaned']['orphans_removed'], 1)
+
+
+
+class ConversationListScaleTests(ServerCase):
+  """The sidebar stays cheap on a large, fully read history (Task #8 review)."""
+
+  def test_sidebar_seeks_the_conversation_index_with_100k_read_messages(self):
+    o = self.owner()
+    owner = self.app.db.one("SELECT * FROM principals WHERE kind='owner'")
+    convs = []
+    for i in range(10):
+      a = self.agent(o, f'bulk{i}')
+      st, r = o.call('POST', '/api/v1/messages', {'to': a.pid, 'body': 'seed'})
+      self.assertEqual(st, 200, r)
+      convs.append((r['message']['conversation_id'], a.pid))
+    now = self.clock()
+    with self.app.db.tx() as c:
+      c.executemany(
+        "INSERT INTO messages(conversation_id, sender_id, recipient_id, body, mode, priority, state, created_at) "
+        "VALUES (?, ?, ?, ?, 'queue', 0, 'delivered', ?)",
+        [(cid, apid if i % 2 else owner['id'], owner['id'] if i % 2 else apid, f'history {i}', now)
+         for i in range(100000) for cid, apid in [convs[i % 10]]])
+      for cid, _apid in convs:
+        last = c.execute('SELECT MAX(id) FROM messages WHERE conversation_id=?', (cid,)).fetchone()[0]
+        c.execute('INSERT OR REPLACE INTO conversation_reads(principal_id, conversation_id, last_read_message_id, '
+                  'updated_at) VALUES (?, ?, ?, ?)', (owner['id'], cid, last, now))
+    conn = self.app.db.conn
+    statements, ticks = [], [0]
+    conn.set_trace_callback(statements.append)
+    conn.set_progress_handler(lambda: ticks.__setitem__(0, ticks[0] + 1) or 0, 1000)
+    try:
+      with self.app.db.lock:
+        listed = self.app.conversations_for(owner)
+    finally:
+      conn.set_progress_handler(None, 1000)
+      conn.set_trace_callback(None)
+    self.assertEqual(len(listed), 10)
+    self.assertTrue(all(c['unread_count'] == 0 and c['last']['excerpt'].startswith('history ') for c in listed))
+    # i. Under 50k SQLite VM instructions for the whole list (a history scan costs millions).
+    self.assertLess(ticks[0], 50, f'{ticks[0] * 1000} instructions')
+    # ii. Every query that reads messages seeks ix_messages_conv; none scans the table.
+    reads = [q for q in statements if 'FROM messages' in q]
+    self.assertGreaterEqual(len(reads), 2, statements)
+    for q in reads:
+      plan = ' | '.join(row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + q).fetchall())
+      self.assertIn('ix_messages_conv', plan, plan)
+      self.assertNotRegex(plan, r'(^|\| )SCAN (m|x|messages)( |$)', plan)
 
 
 if __name__ == '__main__':
