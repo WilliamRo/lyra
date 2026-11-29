@@ -19,7 +19,17 @@ window.__qa = window.__qa || {
   row(title) {
     return this.qa('.conv-row').find((r) => { const t = r.querySelector('.conv-title span'); return t && t.textContent === title; });
   },
-  open(title) { const r = this.row(title); if (r) r.querySelector('.conv-main').click(); return !!r; },
+  open(title) {
+    let r = this.row(title);
+    for (let i = 0; !r && i < 6; i++) {              // task chats sit under their (collapsed) project
+      const b = document.querySelector('.conv-expand[aria-expanded="false"]');
+      if (!b) break;
+      b.click();
+      r = this.row(title);
+    }
+    if (r) r.querySelector('.conv-main').click();
+    return !!r;
+  },
   tab(name) { this.q(`[data-tab="${name}"]`).click(); return true; },
   group(mode) { this.q(`.seg-btn[data-group="${mode}"]`).click(); return true; },
   closeDialogs() { this.qa('dialog[open]').forEach((d) => d.close()); return true; },
@@ -178,6 +188,7 @@ def desktop(c, base, outdir, theme):
   # xi. Stage 4F: Kimi's 40-message thread opens on the newest 25 (#id chips, a reply quote), then the
   #     start of the history, a jump with Back to latest, Search chat, and messages in the switcher.
   shots += stage4f_desktop(c, outdir, sfx)
+  shots += stage5a_desktop(c, outdir, sfx)
   if light:
     c.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))")
     _ready(c, "document.getElementById('qs-dialog').open")
@@ -197,6 +208,13 @@ def desktop(c, base, outdir, theme):
 
 
 def _fresh_kimi(c):
+  # Leave Kimi at its live tail, scrolled to the end, so the warm reopen shows the newest 25 there.
+  if c.eval("document.getElementById('conv-header').textContent.includes('Kimi')"):
+    if not c.eval("document.getElementById('latest-pill').hidden"):
+      c.eval("document.getElementById('latest-pill').click()")
+      _ready(c, "document.getElementById('latest-pill').hidden && __qa.plain().length >= 5")
+    c.eval("__qa.bottom()")
+    time.sleep(0.15)
   c.eval("__qa.open('Claude')")
   _ready(c, "document.getElementById('conv-header').textContent.includes('Claude')")
   c.eval("__qa.open('Kimi')")
@@ -227,6 +245,72 @@ def stage4f_desktop(c, outdir, sfx):
   _ready(c, "document.querySelectorAll('#qs-list .qs-item.is-message').length >= 4")
   shots.append(_shot(c, outdir, 'desktop-quick-messages' + sfx))
   c.eval("__qa.closeDialogs()")
+  return shots
+
+
+def _expand_projects(c):
+  c.eval("(() => { for (let i = 0; i < 6; i++) { const b = document.querySelector('.conv-expand[aria-expanded=\"false\"]');"
+         " if (!b) break; b.click(); } return true; })()")
+  _ready(c, "document.querySelectorAll('.conv-row.is-child').length >= 1")
+
+
+def stage5a_desktop(c, outdir, sfx):
+  shots = []
+  # i. A cold open on a slow link: the skeleton (a fresh browser has no cached transcripts).
+  gem = c.eval("__qa.row('Gem').dataset.convId")
+  c.eval(f"fetch('/__qa/stall?path=' + encodeURIComponent('/api/v1/conversations/{gem}/messages') + '&ms=2500&count=1').then(() => true)")
+  c.eval("__qa.open('Gem')")
+  _ready(c, "!!document.querySelector('#messages .thread-skeleton')"
+            " && getComputedStyle(document.querySelector('#messages .thread-skeleton')).opacity === '1'", timeout=3)
+  shots.append(_shot(c, outdir, 'desktop-cold-open' + sfx))
+  _ready(c, "__qa.plain().length > 0", timeout=10)
+  # ii. Project & task chats: Route audit open to its active task chats.
+  _expand_projects(c)
+  c.eval("__qa.q('.conv-row[data-kind=\"project\"]').scrollIntoView({ block: 'center' })")
+  shots.append(_shot(c, outdir, 'desktop-project-tree' + sfx))
+  # iii. The delivery toggle on Jump queue.
+  c.eval("__qa.open('Dario')")
+  _ready(c, "!document.getElementById('compose-mode').hidden")
+  c.eval("document.querySelector('#compose-mode [data-mode=\"jump\"]').click(); __qa.bottom()")
+  _ready(c, "document.querySelector('#compose-mode [data-mode=\"jump\"]').getAttribute('aria-checked') === 'true'")
+  shots.append(_shot(c, outdir, 'desktop-mode-toggle' + sfx))
+  c.eval("document.querySelector('#compose-mode [data-mode=\"queue\"]').click()")
+  # iv. A form with selects: the task dialog.
+  c.eval("__qa.tab('projects')")
+  _ready(c, "document.querySelectorAll('.task').length === 6 || document.querySelectorAll('.proj-card').length === 2")
+  c.eval("(() => { const card = __qa.qa('.proj-card').find((x) => x.textContent.includes('Route audit')); if (card) card.click(); return true; })()")
+  _ready(c, "document.querySelectorAll('.task').length === 6")
+  c.eval("__qa.qa('.task button.quiet').find((b) => b.textContent === 'Edit').click()")
+  _ready(c, "document.getElementById('task-dialog').open")
+  shots.append(_shot(c, outdir, 'desktop-task-dialog' + sfx))
+  c.eval("__qa.closeDialogs(); __qa.tab('chats')")
+  return shots
+
+
+def login_page(c, base, outdir, name):
+  """The sign-in page with the self-host panel (straight to the server: no proxy cookie)."""
+  c.navigate(base + '/')
+  _ready(c, "!document.getElementById('login').hidden")
+  return _shot(c, outdir, name)
+
+
+def narrow(c, base, outdir, theme):
+  """A 360 px phone: inline avatars, question options that wrap, the top bar, project chats, the toggle."""
+  shots = []
+  sfx = '-' + theme
+  _start(c, base)
+  _expand_projects(c)
+  shots.append(_shot(c, outdir, 'phone360-chats-list' + sfx))
+  c.eval("__qa.open('Codex')")
+  _ready(c, "document.querySelector('.chats').dataset.view === 'thread' && !!document.querySelector('#messages .md-q.is-active')")
+  c.eval("__qa.q('#messages .md-q.is-active').scrollIntoView({ block: 'center' })")
+  shots.append(_shot(c, outdir, 'phone360-question-card' + sfx))
+  c.eval("__qa.q('.conv-back').click()")
+  _ready(c, "document.querySelector('.chats').dataset.view === 'list'")
+  c.eval("__qa.open('Dario')")
+  _ready(c, "document.querySelector('.chats').dataset.view === 'thread' && !document.getElementById('compose-mode').hidden")
+  c.eval("__qa.bottom()")
+  shots.append(_shot(c, outdir, 'phone360-thread' + sfx))
   return shots
 
 
@@ -305,19 +389,27 @@ def favicon_sheet(c, base, outdir):
   return _shot(c, outdir, 'favicon-sizes')
 
 
-def capture_all(chrome_factory, base, outdir):
-  """Runs every layout and theme in a fresh browser each; returns (paths, console problems)."""
+def capture_all(chrome_factory, base, outdir, server_base=None):
+  """Runs every layout and theme in a fresh browser each; returns (paths, console problems).
+  server_base (the board without the proxy) adds the signed-out sign-in page."""
   os.makedirs(outdir, exist_ok=True)
   paths, problems = [], []
   plans = [(desktop, (1440, 900, False, 1), 'light'), (desktop, (1440, 900, False, 1), 'dark'),
-           (mobile, (390, 844, True, 2), 'light'), (mobile, (390, 844, True, 2), 'dark')]
+           (mobile, (390, 844, True, 2), 'light'), (mobile, (390, 844, True, 2), 'dark'),
+           (narrow, (360, 780, True, 2), 'light'), (narrow, (360, 780, True, 2), 'dark')]
+  if server_base:
+    for (w, h, mob, dpr), tag in (((1440, 900, False, 1), 'desktop'), ((360, 780, True, 2), 'phone360')):
+      for theme in ('light', 'dark'):
+        plans.append((lambda c, _b, o, t, tag=tag: [login_page(c, server_base, o, f'{tag}-sign-in-{t}')], (w, h, mob, dpr), theme))
+  signed_out = {p[0] for p in plans[6:]}
   for fn, (w, h, mob, dpr), theme in plans:
     c = chrome_factory()
     try:
       c.open_page(w, h, mobile=mob, dpr=dpr)
       c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
       paths += fn(c, base, outdir, theme)
-      problems += c.console_problems()
+      # Signed out, the session check answers 401 by design; anything else still counts.
+      problems += [p for p in c.console_problems() if not (fn in signed_out and '401' in p)]
     finally:
       c.close()
   c = chrome_factory()

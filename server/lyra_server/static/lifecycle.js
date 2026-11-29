@@ -4,10 +4,10 @@
 //   LyraLifecycle.receipt(msg, ctx)                 -> { kind, checks, label, tone, actions[] }
 //   LyraLifecycle.renderReceipt(msg, ctx, handlers) -> <div class="receipt"> (DOM)
 //   LyraLifecycle.updateReceipt(el, msg, ctx, handlers) re-renders in place
-//   LyraLifecycle.live(msg, ctx)                    -> null, or { phase, label, stale, bullets, since }
+//   LyraLifecycle.live(msg, ctx)                    -> null, or { phase, label, stale, note, bullets, since }
 //   LyraLifecycle.renderLive(msg, ctx) / updateLive(el, msg, ctx)
 //   LyraLifecycle.replied(msg, msgs), cleanProgress(p), clock(seconds)
-// ctx: { now, replied, agentStatus, document }. msg.local is 'sending' or 'send_failed' for
+// ctx: { now, replied, agentStatus, staleSec, document }. msg.local is 'sending' or 'send_failed' for
 // optimistic entries. handlers: { onCancel, onRetryDelivery, onRetrySend, onDiscard, onDetails }.
 (function (root) {
   'use strict';
@@ -15,6 +15,7 @@
   var PHASES = ['thinking', 'working', 'input_required'];
   var BULLET_STATES = ['done', 'active', 'pending'];
   var MAX_VISIBLE = 6;
+  var FRESH = ['working', 'needs_input'];     // presence states backed by live activity telemetry
   var SVG_NS = 'http://www.w3.org/2000/svg';
 
   function cleanProgress(p) {
@@ -172,7 +173,15 @@
     var now = typeof c.now === 'number' ? c.now : Date.now() / 1000;
     var since = typeof m.delivered_at === 'number' ? m.delivered_at : (prog.updated_at || now);
     var stalled = c.agentStatus === 'stalled';
-    var stale = prog.stale || stalled || c.agentStatus === 'stale';
+    // Presence folds in the session's own activity telemetry (hooks, turn start), while the per-message
+    // progress flag only knows when the agent last called progress. When presence says the agent is
+    // working, quiet progress is not a warning: the bubble stays calm and notes the last update instead.
+    var fresh = FRESH.indexOf(c.agentStatus) !== -1;
+    var stale = stalled || c.agentStatus === 'stale' || (prog.stale && !fresh);
+    // The calm note keys off the progress record's own age, not the server's stale flag (which may stay
+    // false while other activity is fresh). staleSec is the server's progress_stale_sec (120 s by default).
+    var staleSec = typeof c.staleSec === 'number' && c.staleSec > 0 ? c.staleSec : 120;
+    var calmQuiet = !stale && prog.updated_at != null && now - prog.updated_at > staleSec;
     var label;
     if (prog.phase === 'input_required') label = 'Needs your input' + (prog.summary ? ': ' + prog.summary : '');
     else if (prog.phase === 'working') label = prog.summary || 'Working';
@@ -182,7 +191,8 @@
       label = (stalled ? 'Stalled, no activity' : 'No update') + quiet + ': ' + label;
     }
     return { phase: prog.phase, label: label, stale: stale, stalled: stalled, bullets: prog.bullets,
-             since: since, elapsed: Math.max(0, now - since) };
+             since: since, elapsed: Math.max(0, now - since),
+             note: calmQuiet && prog.phase !== 'input_required' ? 'Last update ' + minutes(now - prog.updated_at) + ' ago' : '' };
   }
 
   function visibleWindow(bullets) {
@@ -217,6 +227,7 @@
     timer.setAttribute('title', 'Time since the agent picked this up');
     head.appendChild(timer);
     el.appendChild(head);
+    if (info.note) el.appendChild(node(doc, 'div', 'live-note', info.note));
     if (info.bullets.length && info.phase !== 'thinking') {
       var card = node(doc, 'div', 'work-card');
       var win = visibleWindow(info.bullets);
@@ -246,7 +257,7 @@
   }
 
   root.LyraLifecycle = {
-    version: '3.0.0',
+    version: '3.1.0',
     receipt: receipt,
     renderReceipt: renderReceipt,
     updateReceipt: updateReceipt,

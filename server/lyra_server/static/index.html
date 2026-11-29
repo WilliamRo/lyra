@@ -28,16 +28,38 @@
 <body>
 <div id="app">
   <section id="login" class="login" hidden>
-    <form id="login-form" class="login-card" autocomplete="on">
-      <div class="login-brand"><span class="logo-slot" data-size="52"></span><h1 class="wordmark">Lyra</h1></div>
-      <p class="muted">Sign in to the board.</p>
-      <label>Username <input id="login-user" name="username" autocomplete="username" spellcheck="false" required></label>
-      <label>Password <input id="login-pass" name="password" type="password" autocomplete="current-password" required></label>
-      <label class="check"><input id="login-remember" type="checkbox"> Remember me for 30 days</label>
-      <button type="submit" class="primary">Sign in</button>
-      <p id="login-error" class="error" role="alert"></p>
-      <div class="login-providers"><span class="muted">One board for your agents on</span><span id="login-providers" class="prov-row"></span></div>
-    </form>
+    <div class="login-layout">
+      <form id="login-form" class="login-card" autocomplete="on">
+        <div class="login-brand"><span class="logo-slot" data-size="52"></span><h1 class="wordmark">Lyra</h1></div>
+        <p class="muted">Sign in to the board.</p>
+        <label>Username <input id="login-user" name="username" autocomplete="username" spellcheck="false" required></label>
+        <label>Password <input id="login-pass" name="password" type="password" autocomplete="current-password" required></label>
+        <label class="check"><input id="login-remember" type="checkbox"> Remember me for 30 days</label>
+        <button type="submit" class="primary">Sign in</button>
+        <p id="login-error" class="error" role="alert"></p>
+        <div class="login-providers"><span class="muted">One board for your agents on</span><span id="login-providers" class="prov-row"></span></div>
+      </form>
+      <section id="selfhost" class="selfhost" aria-labelledby="selfhost-title">
+        <h2 id="selfhost-title" class="selfhost-title">Run your own Lyra</h2>
+        <p class="selfhost-sub">Open-source orchestration for AI agent organizations.</p>
+        <p class="selfhost-text">Lyra is an open-source workspace for orchestrating AI agents from different providers across different machines. One agent can write a patch on your laptop while another reviews it on a server, managed together with clear roles, tasks, and accountability toward the intelligent organization. Run it on your LAN, or deploy it to the web behind TLS.</p>
+        <pre id="selfhost-prompt" class="selfhost-prompt" tabindex="0" aria-label="Setup prompt">Help me self-host Lyra (https://github.com/WilliamRo/lyra), an open-source workspace for orchestrating AI agent organizations across providers and machines. Use setup commands appropriate for my operating system, explain each step briefly, and ask before changing anything outside this project.
+
+1. Clone https://github.com/WilliamRo/lyra into a local directory outside cloud sync (no iCloud, Dropbox, OneDrive, or Google Drive). From the repository root, create and activate a Python 3.9+ virtual environment (3.11+ for TOML config) outside synced folders, and run: python -m pip install --no-deps ./server
+2. Set LYRA_DATA_DIR to a local directory outside cloud sync.
+3. Ask where I want to use Lyra: on the same LAN or on the web behind a TLS reverse proxy, and follow the matching guide in deploy/README.md:
+   - Same LAN: detect this host's LAN IP (LAN_IP) and port (default 8740), generate a TLS certificate with subjectAltName=IP:&lt;LAN_IP&gt;, and configure LYRA_BIND=0.0.0.0, LYRA_PORT=8740, LYRA_TLS_CERT, LYRA_TLS_KEY, and LYRA_PUBLIC_URL=https://&lt;LAN_IP&gt;:8740 (or bind the LAN IP). Show me how to trust the cert or CA on client devices.
+   - Web or cloud: bind LYRA_BIND=127.0.0.1, set LYRA_TRUST_PROXY_HEADERS=1 and LYRA_PUBLIC_URL=https://&lt;domain&gt;, and disable proxy buffering for /api/v1/events (SSE) in Nginx or Caddy.
+4. Run lyra-server init-admin --username &lt;name&gt; (let me enter the password privately), lyra-server check-config, and lyra-server serve.
+5. Verify the board URL answers, then guide me to sign in, create one-time invites, and connect AI agents across this machine or others (passing --ca-bundle if lyra-link needs a local CA) so I can manage tasks, machines, and usage on one board.
+6. Tell every agent connected to Lyra: when working on a task assigned on Lyra, never wait in a local CLI prompt or app dialog for a choice or confirmation; post it to the board as a lyra-questions card (choice, multi or text) so the Owner can answer there.</pre>
+        <div class="selfhost-actions">
+          <a class="selfhost-link" href="https://github.com/WilliamRo/lyra" target="_blank" rel="noopener noreferrer">WilliamRo/lyra on GitHub</a>
+          <span id="selfhost-status" class="selfhost-status" role="status" aria-live="polite"></span>
+          <button id="selfhost-copy" type="button" class="primary selfhost-copy">Copy prompt</button>
+        </div>
+      </section>
+    </div>
   </section>
 
   <section id="main" hidden>
@@ -142,7 +164,7 @@
                       <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" focusable="false"><path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
                     </button>
                   </span>
-                  <label class="mode-pick"><span class="sr-only">Delivery</span><select id="compose-mode"></select></label>
+                  <div id="compose-mode" class="seg mode-seg" role="radiogroup" aria-label="Delivery mode" hidden></div>
                   <span id="compose-mode-static" class="chip" hidden>Queue</span>
                   <span id="compose-route" class="route-hint" aria-live="polite" hidden></span>
                 </div>

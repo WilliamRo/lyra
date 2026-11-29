@@ -612,6 +612,13 @@
     assert.deep(LB.mentionCandidates(members, 'd').map(function (p) { return p.handle; }), ['dario', 'kd'], 'handle prefix first');
     assert.deep(LB.mentionCandidates(members, 'dah').map(function (p) { return p.handle; }), ['kd'], 'any word of the name');
     assert.eq(LB.mentionCandidates(members, '', 2).length, 2, 'limit');
+    // A bare "@" in a big chat lists every member (no cap at six), alphabetically.
+    var crowd = ['zed', 'gem', 'iris', 'kimi', 'echo', 'codex', 'claude', 'dario', 'boris'].map(function (h, i) {
+      return { id: i + 1, handle: h, display_name: h.charAt(0).toUpperCase() + h.slice(1) };
+    });
+    assert.deep(LB.mentionCandidates(crowd, '').map(function (p) { return p.handle; }),
+      ['boris', 'claude', 'codex', 'dario', 'echo', 'gem', 'iris', 'kimi', 'zed'], 'all nine, sorted');
+    assert.eq(LB.mentionCandidates(crowd, 'z')[0].handle, 'zed', 'the last member is reachable by typing too');
     var q = LB.mentionQuery('Ping @da', 8);
     assert.deep(LB.applyMention('Ping @da', q, 'dario'), { text: 'Ping @dario ', caret: 12 });
     var q2 = LB.mentionQuery('Ping @da now', 8);
@@ -772,6 +779,125 @@
     assert.eq(LB.jumpPlan(1, [3, 5, 7], 2, null), 'locate');
     assert.eq(LB.jumpPlan(1, [], null, 4), 'open', 'no chat open yet');
     assert.eq(LB.jumpPlan(1, [], null, null), 'locate');
+  });
+
+  test('board: transcript cache keeps the newest 25 of a live tail in an LRU of 8', function () {
+    var msgs = [];
+    for (var i = 1; i <= 40; i++) msgs.push({ id: i, body: 'm' + i });
+    msgs.push({ id: null, local: 'sending', body: 'unsent' });
+    var e = LB.cacheEntry(msgs, { hasBefore: false, hasAfter: false, total: 40 });
+    assert.eq(e.msgs.length, 25, 'the newest 25');
+    assert.eq(e.msgs[0].id, 16);
+    assert.eq(e.msgs[24].id, 40, 'unsent entries are not cached');
+    assert.ok(e.hasBefore, 'older messages remain on the server');
+    assert.eq(e.total, 40);
+    assert.ok(!LB.cacheEntry(msgs.slice(0, 10), { hasBefore: false }).hasBefore, 'a short thread is complete');
+    assert.eq(LB.cacheEntry(msgs, { hasAfter: true }), null, 'an older window is never cached');
+    assert.eq(LB.cacheEntry([], {}), null, 'nothing to cache');
+    var map = new Map();
+    for (var k = 1; k <= 9; k++) LB.lruPut(map, k, { k: k });
+    assert.eq(map.size, 8, 'eight conversations');
+    assert.ok(!map.has(1) && map.has(9), 'the least recently used goes first');
+    assert.eq(LB.lruGet(map, 2).k, 2);
+    LB.lruPut(map, 10, { k: 10 });
+    assert.ok(map.has(2) && !map.has(3), 'reading an entry makes it the newest');
+    LB.lruPut(map, 2, null);
+    assert.ok(!map.has(2), 'putting nothing removes the entry');
+    assert.eq(LB.lruGet(map, 99), null);
+    // A cached tail re-reads all it shows.
+    assert.eq(LB.tailQuery(e.msgs, { keep: e.msgs.length }), 'after=15&limit=200');
+    // The reader's place: at the bottom, the newest 25; scrolled up, the window around the anchor.
+    var bottom = LB.cacheEntry(msgs, { hasBefore: true }, { atBottom: true, anchorId: 30, offset: 4 });
+    assert.ok(bottom.atBottom && bottom.msgs.length === 25 && bottom.anchorId === null, 'at the bottom: the newest 25');
+    var near = LB.cacheEntry(msgs, { hasBefore: true }, { atBottom: false, anchorId: 30, offset: -12 });
+    assert.ok(!near.atBottom && near.anchorId === 30 && near.offset === -12, 'scrolled up: the anchor and its offset');
+    assert.eq(near.msgs[0].id, 16, 'an anchor among the newest 25 keeps the newest 25');
+    assert.ok(!near.hasAfter && near.hasBefore, 'still the live tail');
+    var up = LB.cacheEntry(msgs, { hasBefore: false }, { atBottom: false, anchorId: 3, offset: 0 });
+    assert.eq(up.msgs[0].id, 1, 'from 10 before the anchor');
+    assert.eq(up.msgs.length, 40, 'up to the end of what was loaded');
+    var long = [];
+    for (var n = 1; n <= 300; n++) long.push({ id: n });
+    var far = LB.cacheEntry(long, { hasBefore: false }, { atBottom: false, anchorId: 50, offset: 8 });
+    assert.ok(far.msgs.length === 100 && far.msgs[0].id === 40 && far.hasAfter && far.hasBefore, 'far from the tail: an older window of 100');
+    var older = LB.cacheEntry(msgs.slice(0, 30), { hasAfter: true }, { atBottom: false, anchorId: 12 });
+    assert.ok(older.hasAfter && older.anchorId === 12 && older.msgs[0].id === 2, 'an older window is kept around its anchor');
+    assert.eq(LB.cacheEntry(msgs.slice(0, 30), { hasAfter: true }, { atBottom: false, anchorId: 999 }), null, 'no anchor in an older window: nothing');
+    assert.ok(LB.cacheEntry(msgs, {}, { atBottom: false, anchorId: 999 }).atBottom, 'a lost anchor at the tail: the bottom');
+  });
+
+  test('board: project and task chats form a two-level tree of active work', function () {
+    function conv(id, kind, at, extra) { return Object.assign({ id: id, kind: kind, unread_count: 0, last: at ? { created_at: at } : null }, extra || {}); }
+    var convs = [conv(1, 'project', 10), conv(2, 'task', 50, { unread_count: 2 }), conv(3, 'task', 20), conv(4, 'task', 90),
+      conv(5, 'project', 30), conv(6, 'task', 5), conv(7, 'project', 99), conv(8, 'task', 98), conv(9, 'owner_agent', 1)];
+    for (var i = 20; i < 27; i++) convs.push(conv(i, 'task', i));
+    var projects = [
+      { id: 100, status: 'active', conversation_id: 1, tasks: [
+        { id: 1, status: 'in_progress', conversation_id: 2 }, { id: 2, status: 'blocked', conversation_id: 3 },
+        { id: 3, status: 'done', conversation_id: 4 }] },
+      { id: 101, status: 'active', conversation_id: 5, tasks: [{ id: 4, status: 'cancelled', conversation_id: 6 }].concat(
+        [20, 21, 22, 23, 24, 25, 26].map(function (c, j) { return { id: 10 + j, status: j % 2 ? 'open' : 'in_review', conversation_id: c }; })) },
+      { id: 102, status: 'paused', conversation_id: 7, tasks: [{ id: 5, status: 'open', conversation_id: 8 }] }];
+    var t = LB.projectTree(convs, projects, {});
+    assert.deep(t.nodes.map(function (n) { return n.conv.id; }), [1, 5], 'active projects only, busiest first (by their tasks too)');
+    var p1 = t.nodes[0];
+    assert.deep(p1.tasks.map(function (c) { return c.id; }), [2, 3], 'active tasks only, busiest first');
+    assert.eq(p1.total, 2);
+    assert.eq(p1.unread, 2, 'unread inside the project');
+    var p2 = t.nodes[1];
+    assert.deep(p2.tasks.map(function (c) { return c.id; }), [26, 25, 24, 23, 22], 'at most five');
+    assert.eq(p2.more, 2, 'two more active tasks');
+    assert.eq(t.elsewhere, 4, 'a done task, a cancelled task, a paused project and its task');
+    var open = LB.projectTree(convs, projects, { activeId: 20 });
+    assert.deep(open.nodes[1].tasks.map(function (c) { return c.id; }), [26, 25, 24, 23, 22, 20], 'the open chat is always listed');
+    var stray = LB.projectTree(convs, projects, { activeId: 8 });
+    assert.ok(stray.nodes.some(function (n) { return n.conv.id === 8 && n.stray; }), 'an open chat of a paused project stays visible');
+    var gone = LB.projectTree(convs, projects, { hiddenIds: [1], activeId: 2 });
+    assert.ok(!gone.nodes.some(function (n) { return n.conv.id === 2 || n.tasks.some(function (t) { return t.id === 2; }); }),
+      'an open task chat of a hidden project is not a stray row');
+    assert.deep(gone.suppressed.sort(), ['2', '3', '4'], 'its task chats are suppressed with it');
+    assert.deep(LB.convGroups(convs, { projects: projects, hiddenIds: [1] }).suppressedIds.sort(), ['2', '3', '4'],
+      'and convGroups reports them, so x and the switcher skip them');
+    var hid = LB.projectTree(convs, projects, { hiddenIds: [1, 23] });
+    assert.deep(hid.nodes.map(function (n) { return n.conv.id; }), [5], 'hiding a project hides its task chats');
+    assert.ok(hid.nodes[0].tasks.every(function (c) { return c.id !== 23; }) && hid.nodes[0].total === 6, 'a hidden task chat leaves');
+    var pinned = convs.map(function (c) { return c.id === 1 ? Object.assign({}, c, { pinned: true }) : c; });
+    var pt = LB.projectTree(pinned, projects, {});
+    assert.ok(pt.pinned[1] && pt.pinned[1].tasks.length === 2 && !pt.nodes.some(function (n) { return n.conv.id === 1; }),
+      'a pinned project keeps its task chats under the pinned row');
+    var flat = LB.projectTree(convs, null, {});
+    assert.eq(flat.nodes.length, 15, 'before the board loads, every group chat is a top-level row');
+    var g = LB.convGroups(convs, { projects: projects, hiddenIds: [] });
+    assert.deep(g.group.map(function (c) { return c.id; }), [1, 5], 'rows are conversations');
+    assert.eq(g.groupNodes.length, 2);
+    assert.eq(g.elsewhere, 4);
+    assert.ok(LB.convGroups(convs, { projects: projects, hiddenIds: [5] }).group.every(function (c) { return c.id !== 5; }), 'hidden project chats leave the list');
+    assert.eq(LB.projectOfTaskConv(3, projects).id, 100);
+    assert.eq(LB.projectOfTaskConv(1, projects), null, 'a project chat has no parent');
+    var v = S.sanitizeView({ expandedProjectIds: [100, 999, 'x'] }, { projectIds: [100, 101] });
+    assert.deep(v.expandedProjectIds, [100], 'expanded projects are validated against the board');
+  });
+
+  test('lifecycle: quiet progress stays calm while presence says the agent is working', function () {
+    var base = { id: 1, state: 'delivered', delivered_at: 1000,
+      progress: { phase: 'working', summary: 'Auditing', updated_at: 1000, stale: true, bullets: [] } };
+    var calm = L.live(base, { now: 1300, agentStatus: 'working' });
+    assert.ok(!calm.stale && calm.label === 'Auditing', 'calm: ' + calm.label);
+    assert.eq(calm.note, 'Last update 5 min ago');
+    var stale = L.live(base, { now: 1300, agentStatus: 'stale' });
+    assert.ok(stale.stale && stale.label.indexOf('No update for 5 min') === 0 && !stale.stalled, 'presence agrees: amber');
+    assert.eq(stale.note, '', 'an amber bubble carries no calm note');
+    var unknown = L.live(base, { now: 1300 });
+    assert.ok(unknown.stale, 'no telemetry: the progress flag decides, as before');
+    var stalled = L.live(base, { now: 1300, agentStatus: 'stalled' });
+    assert.ok(stalled.stale && stalled.stalled && stalled.label.indexOf('Stalled') === 0, 'stalled stays red');
+    var unflagged = Object.assign({}, base, { progress: Object.assign({}, base.progress, { stale: false }) });
+    var fresh = L.live(unflagged, { now: 1030, agentStatus: 'working' });
+    assert.ok(!fresh.stale && fresh.note === '', 'recent progress: no note');
+    var aged = L.live(unflagged, { now: 1300, agentStatus: 'working' });
+    assert.eq(aged.note, 'Last update 5 min ago', 'the note follows the progress age, not the server flag');
+    assert.eq(L.live(unflagged, { now: 1300, agentStatus: 'working', staleSec: 600 }).note, '', 'the server threshold applies');
+    assert.eq(L.live(unflagged, { now: 1300, agentStatus: 'working', staleSec: 240 }).note, 'Last update 5 min ago');
   });
 
   test('board: message search paths, snippet marks and the Tab rule', function () {

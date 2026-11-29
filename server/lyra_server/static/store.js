@@ -103,7 +103,7 @@
       activeProjectId: null, projectStatusFilter: 'all', taskStatusFilter: 'all', mobileChatView: 'list',
       projectView: 'list', theme: null, sidebarCollapsed: false, sidebarWidth: SIDEBAR.initial,
       notify: false, mutedAgentIds: [], collapsedConvGroups: DEFAULT_COLLAPSED.slice(), hiddenConvIds: [],
-      senateTab: 'governance',
+      expandedProjectIds: [], senateTab: 'governance',
     };
   }
 
@@ -153,6 +153,7 @@
       });
     }
     out.hiddenConvIds = idList(r.hiddenConvIds, has(c.convIds));
+    out.expandedProjectIds = idList(r.expandedProjectIds, has(c.projectIds));   // projects showing their task chats
     if (SENATE_TABS.indexOf(r.senateTab) !== -1) out.senateTab = r.senateTab;
     return out;
   }
@@ -235,7 +236,7 @@
   }
 
   root.LyraStore = {
-    version: '3.1.0',
+    version: '3.2.0',
     VIEW_KEY: VIEW_KEY,
     SIDEBAR: Object.assign({}, SIDEBAR),
     CONV_GROUPS: CONV_GROUPS.slice(),

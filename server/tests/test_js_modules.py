@@ -103,10 +103,23 @@ class StaticHygieneTests(unittest.TestCase):
   def shipped(self):
     return [p for p in sorted(STATIC.iterdir()) if p.suffix in ('.js', '.css', '.html', '.svg')]
 
+  # The sign-in page names the open-source repository: a link and prompt text, never a request.
+  REPO_URL = 'https://github.com/WilliamRo/lyra'
+
   def test_static_files_make_no_external_requests(self):
     for p in self.shipped():
       src = p.read_text(encoding='utf-8')
-      hosts = {m.group(1).lower() for m in self.URL_RE.finditer(src)} - self.ALLOWED_HOSTS
+      allowed = set(self.ALLOWED_HOSTS)
+      if p.name == 'index.html':
+        allowed.add('github.com')
+        with self.subTest(file=p.name, check='repo link'):
+          for m in re.finditer(r'https://github\.com[^\s"<),]*', src):
+            self.assertEqual(m.group(0), self.REPO_URL)
+          for m in re.finditer(r'<a\b[^>]*href="https?://[^"]*"[^>]*>', src):
+            self.assertIn('rel="noopener noreferrer"', m.group(0))
+            self.assertIn('target="_blank"', m.group(0))
+          self.assertNotRegex(src, r'(?:src|srcset|action|poster|data)="https?://')   # links only
+      hosts = {m.group(1).lower() for m in self.URL_RE.finditer(src)} - allowed
       with self.subTest(file=p.name):
         self.assertEqual(hosts, set())
         if p.suffix == '.css':

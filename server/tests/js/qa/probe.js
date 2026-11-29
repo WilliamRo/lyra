@@ -146,7 +146,9 @@
     q('[data-tab="chats"]').click();
     const t = await until(() => q('.conv-group-toggle', group('group')), 3000, 'group section');
     if (t.getAttribute('aria-expanded') === 'false') { t.click(); await wait(50); }
-    for (let i = 0; i < 4 && !groupRow(title); i++) {
+    for (let i = 0; i < 6 && !groupRow(title); i++) {      // task chats sit under their (collapsed) project
+      const closed = q('.conv-expand[aria-expanded="false"]', group('group'));
+      if (closed) { closed.click(); await wait(50); continue; }
       const next = qa('.pager-btn', group('group'))[1];
       if (!next || next.disabled) break;
       next.click();
@@ -186,17 +188,204 @@
     el.dispatchEvent(ev);
     return ev.defaultPrevented;
   }
-  async function openFresh(title) {          // via another chat, so the thread opens on a new window
+  // Reopen a chat on its newest 25 at the bottom: leave it at its live tail, scrolled to the end, first
+  // (a warm open puts the reader back where they left).
+  async function openFresh(title) {
     const other = title === 'Claude' ? 'Echo' : 'Claude';
-    if (q('.conv-row.active') && q('.conv-row.active') === convRow(title)) {
-      q('.conv-main', convRow(other)).click();
-      await until(() => q('#conv-header .who-name') && q('#conv-header .who-name').textContent.indexOf(other) !== -1, 4000, other);
+    const named = (t) => q('#conv-header .who-name') && q('#conv-header .who-name').textContent.indexOf(t) !== -1;
+    if (!(q('.conv-row.active') && q('.conv-row.active') === convRow(title))) {
+      q('.conv-main', convRow(title)).click();
+      await until(() => named(title) && plain().length >= 5, 5000, 'thread ' + title);
     }
+    if (!q('#latest-pill').hidden) {
+      q('#latest-pill').click();
+      await until(() => q('#latest-pill').hidden && plain().length >= 5, 5000, 'back to the tail');
+    }
+    const box = q('#messages');
+    box.scrollTop = box.scrollHeight;
+    await wait(60);
+    q('.conv-main', convRow(other)).click();
+    await until(() => named(other), 4000, other);
     const since = await logLength();
     q('.conv-main', convRow(title)).click();
     await until(() => q('#conv-header .who-name') && q('#conv-header .who-name').textContent.indexOf(title) !== -1
       && plain().length >= 5, 5000, 'thread ' + title);
     return since;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Stage 5A: delivery toggle, select styling, question options, transcript cache
+  // ---------------------------------------------------------------------------
+  const composeChecked = () => { const b = q('#compose-mode [aria-checked="true"]'); return b ? b.dataset.mode : null; };
+  async function stage5aDesktop() {
+    await step('composer: a two-way delivery toggle replaces the select, keyboard driven, kept in the draft', async () => {
+      q('[data-tab="chats"]').click();
+      await openConvByTitle('Dario');
+      const seg = await until(() => !q('#compose-mode').hidden && q('#compose-mode'), 3000, 'toggle');
+      await wait(300);                                   // board refreshes have re-rendered the sidebar by now
+      ok(q('#compose-mode [aria-checked="true"]'), 'exactly one choice is selected after the sidebar re-renders');
+      ok(seg.getAttribute('role') === 'radiogroup' && !q('#composer select'), 'a radio group; no select in the composer');
+      const btns = qa('.seg-btn', seg);
+      ok(btns.map((b) => b.textContent).join('|') === 'Queue|Jump queue' && btns.every((b) => b.getAttribute('role') === 'radio'), 'labels');
+      ok(q('#compose-mode-static').hidden, 'no static chip next to the toggle');
+      const body = q('#compose-body');
+      typeIn(body, 'mode check');
+      q('#compose-mode [data-mode="jump"]').click();
+      await until(() => q('#compose-mode [data-mode="jump"]').getAttribute('aria-checked') === 'true', 1000, 'Jump queue on');
+      ok(q('#compose-mode [data-mode="queue"]').getAttribute('aria-checked') === 'false', 'one choice at a time');
+      const draftKey = 'lyra.ui.v2.draft.conv:' + convId('Dario');
+      ok(JSON.parse(localStorage.getItem(draftKey)).mode === 'jump', 'the choice is kept in the draft');
+      const jumpBtn = q('#compose-mode [data-mode="jump"]');
+      ok(getComputedStyle(jumpBtn).color !== getComputedStyle(q('#compose-mode [data-mode="queue"]')).color, 'Jump queue has the info tone');
+      key(jumpBtn, 'ArrowLeft');
+      const queueBtn = q('#compose-mode [data-mode="queue"]');
+      ok(queueBtn.getAttribute('aria-checked') === 'true' && document.activeElement === queueBtn, 'arrows move the choice and focus');
+      ok(queueBtn.tabIndex === 0 && q('#compose-mode [data-mode="jump"]').tabIndex === -1, 'roving tabindex');
+      // A click and a re-render keep focus on the radio, so arrow keys go on working.
+      const jumpRadio = q('#compose-mode [data-mode="jump"]');
+      jumpRadio.focus();
+      jumpRadio.click();
+      ok(jumpRadio.isConnected && document.activeElement === jumpRadio && jumpRadio.getAttribute('aria-checked') === 'true',
+        'a click updates the radios in place; focus stays');
+      const before = plain().length;
+      await hook('say?handle=dario&text=' + encodeURIComponent('Ping while you choose a mode.'));
+      await until(() => plain().length > before, 4000, 'a new message re-renders the composer');
+      ok(document.activeElement === jumpRadio && jumpRadio.isConnected, 'a re-render keeps focus on the radio');
+      key(document.activeElement, 'ArrowLeft');
+      ok(document.activeElement === q('#compose-mode [data-mode="queue"]') && composeChecked() === 'queue', 'arrows still work');
+      // Other segmented controls (the agents' grouping) never reset the delivery choice.
+      q('#compose-mode [data-mode="jump"]').click();
+      q('.seg-btn[data-group="provider"]').click();
+      q('.seg-btn[data-group="machine"]').click();
+      ok(q('#compose-mode [data-mode="jump"]').getAttribute('aria-checked') === 'true'
+        && q('.seg-btn[data-group="machine"]').getAttribute('aria-checked') === 'true', 'each control keeps its own state');
+      q('#compose-mode [data-mode="queue"]').click();
+      typeIn(body, '');
+      await noCrossing('delivery toggle');
+    });
+    await step('posted images: a middle-click puts an attachment reference at the composer caret', async () => {
+      q('[data-tab="chats"]').click();
+      await openConvByTitle('Dario');
+      const img = await until(() => q('#messages .image-strip img'), 3000, 'an image in a posted message');
+      ok(img.title === 'Click to zoom · Middle-click to insert a reference', 'title: ' + img.title);
+      const body = q('#compose-body');
+      typeIn(body, 'See ');
+      body.setSelectionRange(4, 4);
+      img.dispatchEvent(new MouseEvent('mousedown', { button: 1, bubbles: true, cancelable: true }));
+      img.dispatchEvent(new MouseEvent('auxclick', { button: 1, bubbles: true, cancelable: true }));
+      const id = img.src.split('/').pop();
+      ok(body.value === `See [Attachment #${id}: latency.png]`, 'reference at the caret: ' + body.value);
+      ok(document.activeElement === body, 'the composer has focus');
+      ok(!q('#imgpop-dialog[open]'), 'a middle-click never opens the zoom');
+      typeIn(body, '');
+    });
+    await step('switching chats: a warm open puts the reader back on the same message at the same offset', async () => {
+      q('[data-tab="chats"]').click();
+      await openFresh('Kimi');
+      const cid = convId('Kimi');
+      const box = q('#messages');
+      await until(() => plain().length >= 25, 4000, 'Kimi');
+      // Scroll up to a message in the middle of the window, then leave.
+      const target = plain()[8];
+      box.scrollTop += target.getBoundingClientRect().top - box.getBoundingClientRect().top - 37;
+      await wait(120);
+      const anchor = plain().find((n) => n.getBoundingClientRect().bottom > box.getBoundingClientRect().top + 1);
+      const id = anchor.dataset.msgId;
+      const off = anchor.getBoundingClientRect().top - box.getBoundingClientRect().top;
+      q('.conv-main', convRow('Claude')).click();
+      await until(() => q('#conv-header .who-name').textContent.indexOf('Claude') !== -1, 4000, 'Claude');
+      const since = await logLength();
+      q('.conv-main', convRow('Kimi')).click();
+      const back = q(`#messages .msg[data-msg-id="${id}"]`);
+      ok(back, 'the cached window paints at once');
+      const now = back.getBoundingClientRect().top - box.getBoundingClientRect().top;
+      ok(Math.abs(now - off) <= 2, `same message, same offset: ${Math.round(now)} vs ${Math.round(off)}`);
+      await wait(600);
+      const later = q(`#messages .msg[data-msg-id="${id}"]`).getBoundingClientRect().top - box.getBoundingClientRect().top;
+      ok(Math.abs(later - off) <= 2, 'the revalidation does not move it: ' + Math.round(later));
+      const r = await reads(cid, since);
+      ok(r.length === 1 && /^after=\d+&limit=200$/.test(r[0].query), 'one revalidation read: ' + JSON.stringify(r.map((e) => e.query)));
+      ok(!atEnd(box) && q('#latest-pill').hidden, 'still the live tail, not at the bottom');
+      // At the bottom when leaving: back at the bottom.
+      box.scrollTop = box.scrollHeight;
+      await wait(120);
+      q('.conv-main', convRow('Claude')).click();
+      await until(() => q('#conv-header .who-name').textContent.indexOf('Claude') !== -1, 4000, 'Claude again');
+      q('.conv-main', convRow('Kimi')).click();
+      ok(atEnd(q('#messages')), 'at the bottom when it was left at the bottom');
+      await noCrossing('scroll restore');
+    });
+    await step('selects: native pickers with a theme-drawn chevron; question options are calm rounded boxes', async () => {
+      const sels = qa('select');
+      ok(sels.length >= 8, 'selects in the page: ' + sels.length);
+      sels.forEach((el) => {
+        const cs = getComputedStyle(el);
+        ok(cs.appearance === 'none' && cs.backgroundImage.indexOf('linear-gradient') !== -1, `${el.id || el.className || 'select'} chevron`);
+        ok(parseFloat(cs.paddingRight) >= 24, `${el.id || 'select'} leaves room for the chevron`);
+      });
+      // The seeded cards are answered by now: measure a stand-in option with the board's own styles.
+      const row = document.createElement('div');
+      row.className = 'md-q-opts';
+      const opt = document.createElement('button');
+      opt.type = 'button';
+      opt.className = 'md-q-opt';
+      opt.textContent = 'Option';
+      row.append(opt);
+      document.body.append(row);
+      const cs = getComputedStyle(opt);
+      ok(cs.borderTopLeftRadius === '14px' && /flex$/.test(cs.display), `fixed radius, flex layout: ${cs.borderTopLeftRadius} ${cs.display}`);
+      row.remove();
+    });
+  }
+
+  async function stage5aMobile() {
+    await step('mobile: back to the list and into another chat, then back: the same message at the same offset', async () => {
+      q('[data-tab="chats"]').click();
+      if (q('.chats').dataset.view === 'thread') q('.conv-back').click();
+      q('.conv-main', await until(() => convRow('Kimi'), 3000, 'Kimi')).click();
+      await until(() => q('.chats').dataset.view === 'thread' && plain().length >= 20, 4000, 'Kimi thread');
+      const box = q('#messages');
+      const target = plain()[10];
+      box.scrollTop += target.getBoundingClientRect().top - box.getBoundingClientRect().top - 21;
+      await wait(150);
+      const anchor = plain().find((n) => n.getBoundingClientRect().bottom > box.getBoundingClientRect().top + 1);
+      const id = anchor.dataset.msgId;
+      const off = anchor.getBoundingClientRect().top - box.getBoundingClientRect().top;
+      q('.conv-back').click();                          // the thread is hidden from here on
+      await until(() => q('.chats').dataset.view === 'list', 2000, 'list');
+      q('.conv-main', convRow('Claude')).click();
+      await until(() => q('.chats').dataset.view === 'thread' && q('#conv-header .who-name').textContent.indexOf('Claude') !== -1, 4000, 'Claude');
+      q('.conv-back').click();
+      await until(() => q('.chats').dataset.view === 'list', 2000, 'list again');
+      q('.conv-main', convRow('Kimi')).click();
+      await until(() => q('.chats').dataset.view === 'thread' && q(`#messages .msg[data-msg-id="${id}"]`), 3000, 'Kimi again');
+      const now = q(`#messages .msg[data-msg-id="${id}"]`).getBoundingClientRect().top - box.getBoundingClientRect().top;
+      ok(Math.abs(now - off) <= 2, `same message, same offset on the phone: ${Math.round(now)} vs ${Math.round(off)}`);
+      box.scrollTop = box.scrollHeight;
+      q('.conv-back').click();
+    });
+    await step('mobile: avatars move into the bubble head, bubbles take the row; the search icon never collapses', async () => {
+      q('[data-tab="chats"]').click();
+      if (q('.chats').dataset.view === 'thread') q('.conv-back').click();
+      q('.conv-main', await until(() => convRow('Codex'), 3000, 'Codex')).click();
+      await until(() => q('.chats').dataset.view === 'thread' && q('#messages .msg:not(.mine) > .avatar')
+        && q('#conv-header .who-name').textContent.indexOf('Codex') !== -1, 4000, 'thread');
+      const m = q('#messages .msg:not(.mine):not(.live)');
+      const av = q(':scope > .avatar', m);
+      const bubble = q(':scope > .bubble', m);
+      ok(getComputedStyle(av).position === 'absolute' && av.getBoundingClientRect().width <= 20.5, 'a 20 px avatar in the head');
+      ok(Math.abs(bubble.getBoundingClientRect().left - m.getBoundingClientRect().left) <= 1, 'no avatar gutter');
+      const a = av.getBoundingClientRect(); const b = bubble.getBoundingClientRect();
+      ok(a.left > b.left && a.top > b.top && a.bottom < b.bottom, 'the avatar sits inside the bubble');
+      const name = q('.msg-head strong', m).getBoundingClientRect();
+      ok(name.left >= a.right, 'the name follows the avatar');
+      const opt = q('#messages .md-q-opt');
+      if (opt) ok(getComputedStyle(opt).borderTopLeftRadius === '14px', 'question options keep a fixed radius on phones');
+      q('.conv-back').click();
+      const icon = q('#qs-open svg').getBoundingClientRect();
+      ok(icon.width >= 15.5 && icon.height >= 15.5, `search icon ${Math.round(icon.width)}x${Math.round(icon.height)}`);
+      await noCrossing('mobile messages');
+    });
   }
 
   async function stage4fDesktop() {
@@ -207,7 +396,9 @@
       cid = convId('Kimi');
       await until(() => plain().length === 25 && q('#messages .msg.live'), 4000, '25 and the live bubble');
       const r = await reads(cid, since);
-      ok(r.length >= 1 && r[0].query === 'limit=25', 'first read ' + JSON.stringify(r.map((e) => e.query)));
+      // A cold open reads the newest 25; a warm one (visited before) paints the cached 25 and re-reads them.
+      ok(r.length >= 1 && (r[0].query === 'limit=25' || /^after=\d+&limit=200$/.test(r[0].query)),
+        'first read ' + JSON.stringify(r.map((e) => e.query)));
       const edge = q('#messages > .history-edge .load-earlier');
       ok(edge && edge.textContent === 'Load earlier' && q('#messages').firstElementChild === edge.parentElement, 'Load earlier on top');
       ok(q('#latest-pill').hidden && atEnd(q('#messages')), 'at the live tail, at the bottom');
@@ -479,27 +670,111 @@
       qa('#toasts .toast-close').forEach((x) => x.click());
       agentMain('Iris').click();
     });
-    await step('conversations: project and task chats with tiles, member counts and unread', async () => {
+    await step('conversations: project chats over their active task chats, with tiles, member counts and unread', async () => {
       const csp = await taskNamed('CSP style-src-attr');
       await hook(`group-say?handle=gem&conv=${csp.conversation_id}&text=` + encodeURIComponent('Header list is ready for review.'));
       q('[data-tab="chats"]').click();
-      const g = await until(() => group('group'), 3000, 'group section');
-      ok(q('.conv-group-title', g).textContent === 'Project & task chats', 'title');
+      await until(() => group('group'), 3000, 'group section');
+      ok(q('.conv-group-title', group('group')).textContent === 'Project & task chats', 'title');
       const b = await board();
-      const total = b.projects.reduce((n, p) => n + 1 + p.tasks.length, 0);
-      ok(q('.conv-group-count', g).textContent === String(total), 'one chat per project and task: ' + total);
-      ok(q('.pager-pos', g).textContent === '1/' + Math.ceil(total / 5), 'paged five at a time');
-      const row = await until(() => qa('.conv-row', g)[0] && q('.conv-title span', qa('.conv-row', g)[0]).textContent === 'CSP style-src-attr'
-        && q('.count-badge', qa('.conv-row', g)[0]) && qa('.conv-row', g)[0], 4000, 'newest activity first, unread');
-      ok(row.classList.contains('unread') && q('.group-tile.is-task', row) && q('.conv-excerpt', row).textContent.indexOf('Gem: ') === 0, 'task row');
-      const rows = qa('.conv-row', g);
-      ok(rows.length === 5 && rows.every((r) => q('.group-tile', r) && r.classList.contains('is-group')), 'tiles');
+      const route = b.projects.find((p) => p.name === 'Route audit');
+      const active = route.tasks.filter((t) => ['open', 'in_progress', 'in_review', 'blocked'].includes(t.status));
+      const liveProjects = b.projects.filter((p) => p.status === 'active');
+      ok(q('.conv-group-count', group('group')).textContent === String(liveProjects.length), 'one top-level row per active project');
+      ok(!q('.pager', group('group')), 'two projects fit one page');
+      // Level 1: the project whose task just spoke comes first, collapsed, with an unread dot on its toggle.
+      const proj = await until(() => qa('.conv-row', group('group'))[0] && q('.conv-title span', qa('.conv-row', group('group'))[0]).textContent === 'Route audit'
+        && qa('.conv-row', group('group'))[0], 4000, 'busiest project first');
+      const exp = q('.conv-expand', proj);
+      if (exp.getAttribute('aria-expanded') === 'true') { exp.click(); await wait(50); }
+      const toggle = q('.conv-row[data-kind="project"] .conv-expand', group('group'));
+      ok(toggle.getAttribute('aria-expanded') === 'false' && q('.conv-expand-n', toggle).textContent === String(active.length),
+        `collapsed (${toggle.getAttribute('aria-expanded')}), with the active task count (${q('.conv-expand-n', toggle).textContent} of ${active.length})`);
+      ok(toggle.classList.contains('has-unread') && toggle.getAttribute('aria-label').indexOf('unread') !== -1, 'unread inside a collapsed project');
+      ok(!qa('.conv-row.is-child', group('group')).length, 'task chats hidden while collapsed');
+      // Level 2 by the chevron: the active task chats only (done and cancelled leave the list), busiest first.
+      toggle.click();
+      const kids = await until(() => qa('.conv-kids .conv-row', group('group')).length && qa('.conv-kids .conv-row', group('group')), 2000, 'expanded');
+      ok(kids.length === active.length && kids.every((r) => r.classList.contains('is-child') && q('.group-tile.is-task', r)), 'active tasks under it');
+      const top = kids[0];
+      ok(q('.conv-title span', top).textContent === 'CSP style-src-attr' && top.classList.contains('unread')
+        && q('.conv-excerpt', top).textContent.indexOf('Gem: ') === 0, 'busiest task first, unread');
+      ok(!kids.some((r) => ['Segment-wise static path checks', 'Port the legacy migration script'].includes(q('.conv-title span', r).textContent)),
+        'finished tasks are not listed');
+      const note = q('.conv-elsewhere', group('group'));
+      ok(note && note.textContent === '2 chats of paused or finished work in Projects', 'note: ' + (note && note.textContent));
+      ok(state().expandedProjectIds.includes(route.id), 'expanded state is kept in the view');
+      // Middle-click on the project row collapses it again, without opening the chat.
+      const main = q('.conv-main', q('.conv-row[data-kind="project"]', group('group')));
+      const opened = q('#conv-header .who-name') ? q('#conv-header .who-name').textContent : '';
+      main.dispatchEvent(new MouseEvent('mousedown', { button: 1, bubbles: true, cancelable: true }));
+      main.dispatchEvent(new MouseEvent('auxclick', { button: 1, bubbles: true, cancelable: true }));
+      await until(() => !qa('.conv-row.is-child', group('group')).length, 2000, 'middle-click collapses');
+      ok((q('#conv-header .who-name') ? q('#conv-header .who-name').textContent : '') === opened, 'middle-click did not open the chat');
+      // Arrow keys work like a tree: right opens, left closes.
+      key(q('.conv-main', q('.conv-row[data-kind="project"]', group('group'))), 'ArrowRight');
+      await until(() => qa('.conv-row.is-child', group('group')).length === active.length, 2000, 'ArrowRight expands');
+      const rows = qa('.conv-row', group('group'));
+      ok(rows.every((r) => q('.group-tile', r) && r.classList.contains('is-group')), 'tiles');
       ok(rows.some((r) => q('.group-tile.is-project', r)), 'project tile');
       const quiet = rows.find((r) => q('.conv-members', r));
       ok(quiet && /^\d+$/.test(q('.conv-members', quiet).textContent) && q('.conv-members', quiet).getAttribute('aria-label').indexOf('member') !== -1,
         'member count');
-      ok(Number(q('#tab-unread').textContent) >= Number(q('.count-badge', row).textContent), 'group unread counts for the owner');
+      ok(Number(q('#tab-unread').textContent) >= Number(q('.count-badge', top).textContent), 'group unread counts for the owner');
       await noCrossing('group list');
+    });
+    await step('conversations: right-click hides a task or project chat; opening it from Projects brings it back', async () => {
+      const row = () => qa('.conv-row', group('group')).find((r) => q('.conv-title span', r).textContent === 'Write QA checklist');
+      const target = await until(row, 2000, 'task row');
+      const main = q('.conv-main', target);
+      ok(main.getAttribute('aria-haspopup') === 'menu', 'task rows have a menu');
+      main.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 200 }));
+      const menu = await until(() => !q('#conv-menu').hidden && q('#conv-menu'), 2000, 'menu');
+      ok(!q('.ctx-head', menu) && q('[data-act="project"]', menu), 'no agent DM section; a way to the project');
+      q('[data-act="hide"]', menu).click();
+      await until(() => !row() && q('#conv-menu').hidden, 2000, 'hidden');
+      const b = await board();
+      const qaTask = b.projects.find((p) => p.name === 'Route audit').tasks.find((t) => t.title === 'Write QA checklist');
+      ok(state().hiddenConvIds.includes(qaTask.conversation_id), 'hidden ids persist');
+      // Project rows: the menu offers the task chats too, and hiding the project hides its tasks.
+      const proj = q('.conv-row[data-kind="project"]', group('group'));
+      key(q('.conv-main', proj), 'F10', { shiftKey: true });
+      const m2 = await until(() => !q('#conv-menu').hidden && q('#conv-menu [data-act="expand"]'), 2000, 'project menu');
+      ok(m2.textContent.indexOf('task chats') !== -1, 'expand item: ' + m2.textContent);
+      // "Open in Projects" goes to the project; its task chat button restores the hidden chat.
+      q('#conv-menu [data-act="project"]').click();
+      const task = await until(() => q('[data-tab="projects"]').classList.contains('active')
+        && qa('.task').find((t) => q('.task-title', t).textContent === 'Write QA checklist'), 3000, 'project detail');
+      q('.task-chat', task).click();
+      await until(() => q('#conv-header .who-name span') && q('#conv-header .who-name span').textContent === 'Write QA checklist', 3000, 'task chat');
+      q('[data-tab="chats"]').click();
+      await until(() => row(), 3000, 'restored under its project');
+      ok(!state().hiddenConvIds.includes(qaTask.conversation_id), 'no longer hidden');
+      ok(row().classList.contains('active') && row().closest('.conv-kids'), 'listed and current, under its project');
+      // Hiding the project hides its task chats with it: no stray row for the open one, and x never reaches them.
+      const route = b.projects.find((p) => p.name === 'Route audit');
+      const kidIds = route.tasks.map((t) => String(t.conversation_id));
+      const projMain = q('.conv-main', q('.conv-row[data-kind="project"]', group('group')));
+      projMain.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 200 }));
+      await until(() => !q('#conv-menu').hidden, 2000, 'project menu');
+      q('#conv-menu [data-act="hide"]').click();
+      await until(() => state().hiddenConvIds.includes(route.conversation_id), 2000, 'project hidden');
+      ok(!qa('.conv-row', group('group')).some((r) => kidIds.includes(r.dataset.convId)), 'no task chat of the hidden project is listed');
+      for (let i = 0; i < 3; i++) {
+        key(document.body, 'X', { shiftKey: true });
+        await wait(250);
+        const cur = q('.conv-row.active');
+        ok(!cur || !kidIds.includes(cur.dataset.convId), 'x skips task chats of the hidden project');
+      }
+      ok(state().hiddenConvIds.includes(route.conversation_id), 'x never unhides the project');
+      // Opening the project chat explicitly (here from Projects) brings it and its tasks back.
+      q('[data-tab="projects"]').click();
+      const pc = await until(() => qa('#projects .chat-btn').find((x) => (x.getAttribute('aria-label') || '').indexOf('Route audit project') !== -1),
+        3000, 'the Route audit project chat button');
+      pc.click();
+      await until(() => !state().hiddenConvIds.includes(route.conversation_id), 3000, 'project restored');
+      q('[data-tab="chats"]').click();
+      await noCrossing('hide and restore');
     });
     await step('group chat: header, per-recipient delivery badges, mention highlights, routing hint', async () => {
       await openGroup('CSP style-src-attr');
@@ -513,7 +788,7 @@
       ok(qa('.md-mention', first).map((s) => s.textContent).join(' ') === '@gem @dario', 'mentions highlighted');
       const route = q('#compose-route');
       ok(!route.hidden && route.dataset.route === 'leader' && route.textContent === 'Default:@dario', 'routing hint ' + route.textContent);
-      ok(q('#compose-mode').closest('label').hidden && q('#compose-mode-static').hidden, 'no delivery select in groups');
+      ok(q('#compose-mode').hidden && q('#compose-mode-static').hidden, 'no delivery control in groups');
       await noCrossing('group chat');
     });
     await step('group chat: @mention autocomplete lists admitted agent members and is keyboard driven', async () => {
@@ -1248,6 +1523,8 @@
       document.activeElement && document.activeElement.blur && document.activeElement.blur();
       await hook('say?handle=claude&text=' + encodeURIComponent('Another one from Claude'));
       await until(() => qa('.conv-row.unread').length >= 1, 4000, 'an unread owner DM');
+      // x also reaches unread task chats inside collapsed projects: list them all first.
+      for (let i = 0; i < 6; i++) { const b = q('.conv-expand[aria-expanded="false"]'); if (!b) break; b.click(); await wait(30); }
       const unread = qa('.conv-row.unread').map((r) => r.dataset.convId);
       key(document.body, 'X', { shiftKey: true });
       await until(() => q('.conv-row.active') && unread.includes(q('.conv-row.active').dataset.convId), 3000, 'X opened an unread conversation');
@@ -1388,6 +1665,7 @@
     });
     await wave2Desktop();
     await stage4fDesktop();
+    await stage5aDesktop();
     await step('reconnect banner appears on SSE loss and clears on reconnect', async () => {
       await until(() => q('#live').classList.contains('on'), 4000, 'live');
       await fetch('/__qa/drop-sse');
@@ -1504,7 +1782,8 @@
       await until(() => q('.chats').dataset.view === 'thread' && q('#messages .rc-btn') && q('#messages .md-code-copy'), 4000, 'thread');
       qa('#messages .rc-btn').forEach((b) => big(b, 'receipt button'));
       qa('#messages .md-code-copy').forEach((b) => big(b, 'copy button'));
-      big(q('#compose-mode'), 'delivery select');
+      ok(!q('#compose-mode').hidden, 'delivery toggle for a two-mode agent');
+      qa('#compose-mode .seg-btn').forEach((b) => big(b, 'delivery toggle'));
       big(q('#compose-attach'), 'attach');
       ok(q('#live .live-text').textContent === 'live' && q('#live .live-text').getBoundingClientRect().width <= 1, 'visually hidden live text');
       q('.conv-back').click();
@@ -1546,7 +1825,12 @@
       await noCrossing('mobile card');
       q('.conv-back').click();
       await until(() => q('.chats').dataset.view === 'list', 2000, 'list');
-      ok(group('group') && qa('.conv-row', group('group')).length === 5, 'group chats listed');
+      ok(group('group') && qa('.conv-row', group('group')).length >= 2, 'project chats listed');
+      const exp = q('.conv-expand', group('group'));
+      ok(exp && tall(exp), 'the task chat toggle is a 44 px target');
+      exp.click();
+      await until(() => qa('.conv-row.is-child', group('group')).length >= 1, 2000, 'task chats under the project');
+      qa('.conv-row.is-child .conv-main', group('group')).forEach((b) => ok(tall(b), 'short task row'));
       await noCrossing('mobile groups');
     });
     await step('mobile: Servers map, list and agent control fit the phone', async () => {
@@ -1598,7 +1882,7 @@
     R.viewport = [window.innerWidth, window.innerHeight];
     R.theme = document.getElementById('themeToggle').getAttribute('aria-checked') === 'true' ? 'dark' : 'light';
     try { localStorage.clear(); } catch (_e) { /* ignore */ }
-    if (mob) { await mobile(); await stage4fMobile(); } else await desktop();
+    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); } else await desktop();
     const out = document.createElement('pre');
     out.id = 'lyra-qa';
     out.textContent = JSON.stringify(R);

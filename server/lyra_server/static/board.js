@@ -1,7 +1,8 @@
 // Lyra board.js: pure board rules shared by app.js and the tests (no rendering, no network).
 //
 //   LyraBoard.quotaBars(pool)            -> up to two remaining-quota bars: primary (weekly) and short (5 h / session)
-//   LyraBoard.convGroups(convs, opts)    -> { pinned, dm, team, page, pages } for the conversation list
+//   LyraBoard.convGroups(convs, opts)    -> { pinned, dm, group (project nodes), team, page, pages } for the list
+//   LyraBoard.projectTree(convs, projects, opts) -> { nodes, pinned, elsewhere, suppressed }: project chats over task chats
 //   LyraBoard.ownerUnread(conv)          -> unread count that may alert the owner (0 for agent-to-agent)
 //   LyraBoard.teamDmsWith(convs, agentId)-> agent-to-agent DMs involving one agent, newest first
 //   LyraBoard.paginate(list, page, size) -> { items, page, pages }
@@ -27,6 +28,7 @@
 //   LyraBoard.windowFrom(response)       -> { hasBefore, hasAfter, oldestId, newestId, total }
 //   LyraBoard.mergeMessages(a, b)        -> one ascending list by id; b's copy wins for the same id
 //   LyraBoard.tailQuery(msgs) / windowQuery(msgs) -> the query that refreshes the live tail / an older window
+//   LyraBoard.cacheEntry(msgs, win, view), lruGet(map, key), lruPut(map, key, value, size) -> transcript cache rules
 //   LyraBoard.earlierQuery(oldestId), laterQuery(newestId), aroundQuery(id), latestQuery()
 //   LyraBoard.prependScrollTop(beforeTop, beforeHeight, afterHeight) -> keeps the reader's place
 //   LyraBoard.atTop(box, edge) / atBottom(box, edge) -> scroll edges for lazy loading (80 px)
@@ -105,8 +107,10 @@
 
   function isGroup(c) { return !!c && GROUP_KINDS.indexOf(c.kind) !== -1; }
 
-  // Pinned first; then Direct Message (owner DMs not hidden); then project and task chats (newest
-  // activity first, paged); then DM Between Agents, newest first, one page.
+  // Pinned first; then Direct Message (owner DMs not hidden); then project and task chats (a tree of
+  // project nodes, busiest first, paged by project); then DM Between Agents, newest first, one page.
+  // group / groupAll are the top-level rows; groupNodes / groupTree the same rows as tree nodes
+  // { conv, project, tasks[], total, more, unread }, and pinnedTasks the nodes behind pinned project chats.
   function convGroups(convs, opts) {
     var o = opts || {};
     var hidden = (o.hiddenIds || []).map(String);
@@ -115,12 +119,113 @@
     var dm = list.filter(function (c) {
       return !c.pinned && c.kind === 'owner_agent' && hidden.indexOf(String(c.id)) === -1;
     });
-    var groupAll = list.filter(function (c) { return !c.pinned && isGroup(c); }).slice().sort(byActivity);
-    var groupPaged = paginate(groupAll, o.groupPage, o.groupPageSize || GROUP_PAGE_SIZE);
+    var tree = projectTree(list, o.projects, { hiddenIds: o.hiddenIds, activeId: o.activeId });
+    var nodesPaged = paginate(tree.nodes, o.groupPage, o.groupPageSize || GROUP_PAGE_SIZE);
+    var conv = function (n) { return n.conv; };
+    var groupAll = tree.nodes.map(conv);
+    var groupPaged = { items: nodesPaged.items.map(conv), page: nodesPaged.page, pages: nodesPaged.pages };
     var teamAll = list.filter(function (c) { return !c.pinned && c.kind === 'agent_agent'; }).slice().sort(byActivity);
     var paged = paginate(teamAll, o.page, o.pageSize || TEAM_PAGE_SIZE);
     return { pinned: pinned, dm: dm, group: groupPaged.items, groupAll: groupAll, groupPage: groupPaged.page,
+             groupNodes: nodesPaged.items, groupTree: tree.nodes, pinnedTasks: tree.pinned, elsewhere: tree.elsewhere,
+             suppressedIds: tree.suppressed,
              groupPages: groupPaged.pages, team: paged.items, teamAll: teamAll, page: paged.page, pages: paged.pages };
+  }
+
+  // --- Project & task chats as a two-level tree ---------------------------------------------------
+  // Level 1: chats of active projects (hidden ones left out), busiest first, where a project's activity
+  // is its own chat or its busiest active task chat. Level 2: up to 5 active task chats under each
+  // project (open, in progress, in review, blocked), busiest first; the open chat is always listed.
+  // Chats of paused, completed or archived projects and of finished tasks leave the list (counted as
+  // `elsewhere`; the Projects tab opens them). A group chat the project list does not place yet stays
+  // a top-level row, so nothing disappears before the board has loaded.
+  var ACTIVE_TASK = ['open', 'in_progress', 'in_review', 'blocked'];
+  var TASKS_SHOWN = 5;
+
+  function projectTree(convs, projects, opts) {
+    var o = opts || {};
+    var hidden = (o.hiddenIds || []).map(String);
+    var isHidden = function (c) { return hidden.indexOf(String(c.id)) !== -1; };
+    var activeId = o.activeId == null ? null : String(o.activeId);
+    var max = o.tasksShown || TASKS_SHOWN;
+    var group = (convs || []).filter(isGroup);
+    var byId = {};
+    group.forEach(function (c) { byId[String(c.id)] = c; });
+    var placed = {};
+    var nodes = [];
+    var pinned = {};
+    var elsewhere = 0;
+    var suppressed = {};      // task chats hidden with their project: never a row, never reached by x or the switcher
+    var free = function (c) { return c && !c.pinned && !isHidden(c); };
+    (projects || []).forEach(function (p) {
+      var pc = p.conversation_id != null ? byId[String(p.conversation_id)] : null;
+      if (pc) placed[pc.id] = true;
+      var kids = (p.tasks || []).map(function (t) {
+        var c = t.conversation_id != null ? byId[String(t.conversation_id)] : null;
+        if (c) placed[c.id] = true;
+        return c ? { task: t, conv: c } : null;
+      }).filter(Boolean);
+      var live = p.status === 'active';
+      if (pc && isHidden(pc)) {                       // hiding a project hides its task chats with it
+        kids.forEach(function (k) { if (!k.conv.pinned) suppressed[String(k.conv.id)] = true; });
+        return;
+      }
+      if (!live || !pc) {
+        // A paused or finished project, or one without a chat: its chats are reached from Projects
+        // (a project without its own chat keeps its active task chats as top-level rows).
+        if (!live) { if (free(pc)) elsewhere++; }
+        kids.forEach(function (k) {
+          if (!free(k.conv)) return;
+          if (live && ACTIVE_TASK.indexOf(k.task.status) !== -1) {
+            nodes.push({ conv: k.conv, project: p, tasks: [], total: 0, more: 0, unread: 0, at: lastAt(k.conv) });
+          } else elsewhere++;
+        });
+        return;
+      }
+      var active = [];
+      kids.forEach(function (k) {
+        if (!free(k.conv)) return;
+        if (ACTIVE_TASK.indexOf(k.task.status) !== -1) active.push(k.conv); else elsewhere++;
+      });
+      active.sort(byActivity);
+      var shown = active.slice(0, max);
+      if (activeId != null && !shown.some(function (c) { return String(c.id) === activeId; })) {
+        var cur = active.filter(function (c) { return String(c.id) === activeId; })[0];
+        if (cur) shown.push(cur);
+      }
+      var unread = active.reduce(function (n, c) { return n + ownerUnread(c); }, 0);
+      var node = { conv: pc, project: p, tasks: shown, total: active.length, more: active.length - shown.length,
+                   unread: unread, at: Math.max(lastAt(pc), active.length ? lastAt(active[0]) : 0) };
+      if (pc.pinned) pinned[pc.id] = node; else nodes.push(node);
+    });
+    group.forEach(function (c) {
+      if (placed[c.id] || !free(c)) return;
+      nodes.push({ conv: c, project: null, tasks: [], total: 0, more: 0, unread: 0, at: lastAt(c) });
+    });
+    // The open chat stays visible even when its project is paused or its task is done.
+    var open = activeId != null ? byId[activeId] : null;
+    var listed = function (id) {
+      return nodes.some(function (n) { return String(n.conv.id) === id || n.tasks.some(function (t) { return String(t.id) === id; }); })
+        || Object.keys(pinned).some(function (k) { return pinned[k].tasks.some(function (t) { return String(t.id) === id; }); });
+    };
+    if (open && free(open) && !suppressed[activeId] && !listed(activeId)) {
+      nodes.push({ conv: open, project: null, tasks: [], total: 0, more: 0, unread: 0, at: lastAt(open), stray: true });
+      elsewhere = Math.max(0, elsewhere - 1);
+    }
+    nodes.sort(function (a, b) { return b.at - a.at || b.conv.id - a.conv.id; });
+    return { nodes: nodes, pinned: pinned, elsewhere: elsewhere, suppressed: Object.keys(suppressed) };
+  }
+
+  // The project behind a task chat (for expanding it and restoring it with its task).
+  function projectOfTaskConv(convId, projects) {
+    var out = null;
+    (projects || []).some(function (p) {
+      return (p.tasks || []).some(function (t) {
+        if (t.conversation_id != null && String(t.conversation_id) === String(convId)) { out = p; return true; }
+        return false;
+      });
+    });
+    return out;
   }
 
   // The project and task behind a group chat, and who receives a message without an @mention:
@@ -173,6 +278,8 @@
     return { start: start, end: end + tail.length, query: m[2].toLowerCase() };
   }
 
+  var MENTION_MAX = 50;
+
   function mentionCandidates(members, query, limit) {
     var q = String(query || '').toLowerCase();
     var scored = [];
@@ -185,7 +292,8 @@
       if (score) scored.push({ p: p, s: score, i: i });
     });
     scored.sort(function (a, b) { return b.s - a.s || String(a.p.handle).localeCompare(String(b.p.handle)) || a.i - b.i; });
-    return scored.slice(0, limit || 6).map(function (x) { return x.p; });
+    // Every member is reachable: a bare "@" lists them all (the list scrolls); 50 is only a safety cap.
+    return scored.slice(0, limit || MENTION_MAX).map(function (x) { return x.p; });
   }
 
   // Replaces the typed "@par" with "@parsa " and puts the caret after the space.
@@ -307,6 +415,59 @@
     var i = Math.max(0, ids.length - keep);
     var anchor = i > 0 ? ids[i - 1] : ids[0] - 1;
     return 'after=' + anchor + '&limit=' + (o.limit || WINDOW.tail);
+  }
+
+  // --- transcript cache: the live tails of recently open conversations (memory only) --------------
+  // A warm open puts the reader back where they left: at the bottom of the newest 25, or, when they had
+  // scrolled up, on the same message at the same offset (the loaded window around it is kept).
+  var CACHE = { size: 8, keep: WINDOW.initial, margin: 10, max: 100 };
+
+  // What a conversation leaves behind when it is closed. view: { anchorId, offset, atBottom } from the
+  // thread (the top visible message and its offset from the top of the scroller).
+  //   at the bottom of the live tail -> the newest 25, atBottom
+  //   scrolled up -> from 10 before the anchor (at least the newest 25 when the anchor is among them),
+  //                  up to 100 messages; an older window when the anchor is far from the tail
+  // An older window without a usable anchor, and unsent entries, are never cached.
+  function cacheEntry(msgs, win, view) {
+    var w = win || {};
+    var v = view || {};
+    var list = (msgs || []).filter(function (m) { return m && m.id != null && !m.local; });
+    if (!list.length) return null;
+    var total = typeof w.total === 'number' ? w.total : null;
+    var at = -1;
+    if (v.anchorId != null) {
+      for (var i = 0; i < list.length; i++) { if (String(list[i].id) === String(v.anchorId)) { at = i; break; } }
+    }
+    if (!w.hasAfter && (v.atBottom !== false || at === -1)) {
+      var tail = list.slice(-CACHE.keep);
+      return { msgs: tail, hasBefore: !!w.hasBefore || tail.length < list.length, hasAfter: false, total: total,
+               atBottom: true, anchorId: null, offset: 0 };
+    }
+    if (at === -1) return null;
+    var start = Math.max(0, at - CACHE.margin);
+    if (!w.hasAfter) start = Math.min(start, Math.max(0, list.length - CACHE.keep));
+    var end = Math.min(list.length, start + CACHE.max);
+    return { msgs: list.slice(start, end), hasBefore: !!w.hasBefore || start > 0, hasAfter: !!w.hasAfter || end < list.length,
+             total: total, atBottom: false, anchorId: list[at].id, offset: typeof v.offset === 'number' ? v.offset : 0 };
+  }
+
+  // A Map used as an LRU: reading an entry makes it the newest; putting past the size drops the oldest.
+  function lruGet(map, key) {
+    if (!map || !map.has(key)) return null;
+    var v = map.get(key);
+    map.delete(key);
+    map.set(key, v);
+    return v;
+  }
+
+  function lruPut(map, key, value, size) {
+    if (!map) return map;
+    map.delete(key);
+    if (value == null) return map;
+    map.set(key, value);
+    var max = size || CACHE.size;
+    while (map.size > max) map.delete(map.keys().next().value);
+    return map;
   }
 
   // Viewing an older window: refresh exactly the loaded ids (before = newest + 1).
@@ -489,12 +650,16 @@
   }
 
   root.LyraBoard = {
-    version: '1.2.0',
+    version: '1.3.0',
     ATTACHMENT_CAP: ATTACHMENT_CAP,
     WINDOW: WINDOW,
     windowFrom: windowFrom,
     mergeMessages: mergeMessages,
     tailQuery: tailQuery,
+    CACHE: CACHE,
+    cacheEntry: cacheEntry,
+    lruGet: lruGet,
+    lruPut: lruPut,
     windowQuery: windowQuery,
     latestQuery: latestQuery,
     earlierQuery: earlierQuery,
@@ -532,6 +697,10 @@
     ownerUnread: ownerUnread,
     paginate: paginate,
     convGroups: convGroups,
+    projectTree: projectTree,
+    projectOfTaskConv: projectOfTaskConv,
+    ACTIVE_TASK: ACTIVE_TASK,
+    TASKS_SHOWN: TASKS_SHOWN,
     teamDmsWith: teamDmsWith,
     attachmentRef: attachmentRef,
     insertAtSelection: insertAtSelection,

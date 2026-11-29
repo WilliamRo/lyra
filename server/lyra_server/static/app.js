@@ -46,7 +46,8 @@ const S = {
   me: null, board: null, convs: [], conv: null, msgs: [], msgsConvId: null, replyTo: null, view: null,
   es: null, lastEventId: null,
   conn: { up: false, attempt: 0, timer: null, tick: null, retryAt: 0, wasDown: false, lastBeat: 0 },
-  sending: false, staged: [], navigation: 0, optimistic: [], readInFlight: {},
+  sending: false, staged: [], navigation: 0, optimistic: [], readInFlight: {}, composeMode: 'queue', composeModes: ['queue'],
+  cache: new Map(),
   pending: { board: false, convs: false, conv: false, timer: null }, receiptNodes: new Map(),
   qs: { items: [], all: [], sel: 0 }, needs: [], needsKeys: null, failed: new Map(), notifyConvs: new Set(),
   audio: null, menuHost: null, seenEventId: null, session: new AbortController(), pendingUploads: new Map(),
@@ -77,7 +78,8 @@ const S = {
 // reading the old window and committing first.
 function freshWindow(gen) {
   return { gen: gen || 0, hasBefore: false, hasAfter: false, total: null, loadingBefore: false, loadingAfter: false,
-    earlierLoaded: false, error: '', quietUntil: 0, replacing: false, reloadAfter: false };
+    earlierLoaded: false, error: '', quietUntil: 0, replacing: false, reloadAfter: false, cached: false, loadError: false,
+    view: null };            // { anchorId, offset, atBottom }: where the reader is, kept for the cache
 }
 S.win = freshWindow(0);
 const JUMP_MS = 1800;                 // the highlight pulse on a message reached by a jump
@@ -311,6 +313,7 @@ function showLogin() {
   // Drafts and view state stay in localStorage, so the same thread returns after sign-in.
   // The ended session's work stops: no resync retries, no requests still in flight.
   stopEvents();
+  S.cache.clear();                            // transcripts never outlive the session
   const r = S.resync;
   clearTimeout(r.timer);
   r.pending = false; r.inflight = false; r.again = false; r.attempt = 0; r.initial = false; r.dirty = null;
@@ -339,6 +342,39 @@ async function boot() {
   }
   connectEvents();
 }
+
+// --- sign-in page: the open-source self-host prompt -----------------------------------------------
+
+// Copy to the clipboard; without the async Clipboard API (plain HTTP on a LAN), a hidden textarea.
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; }
+  } catch (_e) { /* fall back below */ }
+  const ta = h('textarea', { class: 'copy-buffer', readonly: true, 'aria-hidden': 'true' });
+  ta.value = text;
+  document.body.append(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (_e) { ok = false; }
+  ta.remove();
+  return ok;
+}
+
+$('selfhost-copy').addEventListener('click', async () => {
+  const status = $('selfhost-status');
+  clearTimeout(S.copyTimer);
+  const ok = await copyText($('selfhost-prompt').textContent);
+  status.textContent = ok ? 'Copied' : 'Select the prompt and copy it';
+  status.classList.toggle('is-ok', ok);
+  if (!ok) {
+    const range = document.createRange();
+    range.selectNodeContents($('selfhost-prompt'));
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+  S.copyTimer = setTimeout(() => { status.textContent = ''; status.classList.remove('is-ok'); }, 2400);
+});
 
 $('login-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
@@ -587,10 +623,28 @@ async function runRefresh() {
 
 // Refresh what events invalidated. Both snapshots commit before any view repaints (agent rows read
 // conversation unread counts). propagate: rethrow failures (a resync retries them).
+// The open conversation follows the refreshed list: members joining or leaving a project or task chat
+// (and its title) show at once in the header, the routing hint and @mention, without reopening it.
+function syncOpenConv() {
+  if (!S.conv || S.conv.id == null) return false;
+  const meta = S.convs.find((c) => c.id === S.conv.id);
+  if (!meta) return false;
+  const key = (c) => JSON.stringify([(c.members || []).map((m) => [m.id, m.handle, m.display_name, m.kind]), c.title || null]);
+  const before = key(S.conv);
+  if (meta.members) S.conv.members = meta.members;
+  if (meta.title) S.conv.title = meta.title;
+  return key(S.conv) !== before;
+}
+
 async function refreshWanted(want, propagate) {
   const [gotBoard, gotConvs] = await Promise.all([want.board ? loadBoard() : false, want.convs ? loadConvs() : false]);
   if (gotBoard) { renderProjects(); renderSenate(); }
   if (gotConvs) { renderConvList(); notifyNewMessages(); }
+  if (gotConvs && syncOpenConv()) {
+    renderThreadHeader();
+    renderComposer();
+    if (S.mention.open) updateMention();
+  }
   if (S.board && (gotBoard || gotConvs)) renderAgents();
   if (gotBoard || gotConvs) renderTitle();
   if ((want.conv || want.board) && S.conv && S.conv.id) await reloadConv({ propagate });
@@ -663,6 +717,7 @@ async function startResync(latest, opts) {
   if (latest != null) r.latest = String(latest);
   if (o.initial) r.initial = true;          // the first snapshot never loaded: restore the view on success
   r.pending = true;
+  S.cache.clear();                          // events may have been missed: no cached tail is trusted
   setConn(S.conn.up);
   if (o.failedOnce) { retryResync(); return; }
   if (r.inflight) { r.again = true; return; }
@@ -1422,7 +1477,7 @@ function renderAgents() {
   const agents = S.board.agents || [];
   const admitted = agents.filter((a) => a.status === 'admitted');
   $('agents-count').textContent = `${admitted.filter((a) => a.presence.online).length}/${admitted.length} online`;
-  document.querySelectorAll('.seg-btn').forEach((b) => {
+  document.querySelectorAll('.seg-btn[data-group]').forEach((b) => {     // the grouping control only
     const on = b.dataset.group === S.view.agentGroupMode;
     b.setAttribute('aria-checked', String(on));
     b.tabIndex = on ? 0 : -1;                       // roving tabindex: one stop for the group
@@ -1448,12 +1503,12 @@ function renderAgents() {
   roster.scrollTop = keepScroll;
 }
 
-document.querySelectorAll('.seg-btn').forEach((b) => b.addEventListener('click', () => {
+document.querySelectorAll('.seg-btn[data-group]').forEach((b) => b.addEventListener('click', () => {
   S.view.agentGroupMode = b.dataset.group;
   saveView();
   renderAgents();
 }));
-document.querySelector('.seg').addEventListener('keydown', (ev) => {
+document.querySelector('.seg-btn[data-group]').parentElement.addEventListener('keydown', (ev) => {
   if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(ev.key)) return;
   ev.preventDefault();
   S.view.agentGroupMode = S.view.agentGroupMode === 'machine' ? 'provider' : 'machine';
@@ -1620,21 +1675,33 @@ function convExcerpt(c) {
   return text;
 }
 
-function convRow(c) {
+// opts.node: a project row's tree node (adds the expand toggle); opts.child: a task chat under its project.
+function convRow(c, opts) {
+  const o = opts || {};
+  const node = o.node && o.node.project && o.node.total ? o.node : null;
   const agents = convAgents(c);
   const group = B.isGroup(c);
   const consul = c.kind === 'owner_agent' && agents.some((m) => m.role === 'consul');
   const active = S.conv && S.conv.id === c.id;
   const unread = B.ownerUnread(c);
-  const lead = group ? groupTile(c.kind) : c.kind === 'agent_agent' && MOD.av ? MOD.av.stack(agents, 'xs')
+  const lead = group ? groupTile(c.kind, o.child ? 'sm' : null) : c.kind === 'agent_agent' && MOD.av ? MOD.av.stack(agents, 'xs')
     : avatar(agents[0] || {}, 'md', { status: null, consul });
   const dm = c.kind === 'owner_agent';
+  const menu = dm || group;                    // DMs, project and task chats: right-click to hide
   const members = groupMembersCount(c);
   const main = h('button', { type: 'button', class: 'conv-main', 'aria-current': active ? 'true' : null,
-    'aria-haspopup': dm ? 'menu' : null,
+    'aria-haspopup': menu ? 'menu' : null,
     onclick: () => openConv(c.id, { user: true }),
-    oncontextmenu: dm ? (ev) => openConvMenu(ev, c) : null,
-    onkeydown: dm ? (ev) => { if (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10')) openConvMenu(ev, c); } : null },
+    oncontextmenu: menu ? (ev) => openConvMenu(ev, c) : null,
+    onkeydown: (ev) => {
+      if (menu && (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10'))) openConvMenu(ev, c);
+      else if (node && (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft')) {   // tree keys open and close a project
+        ev.preventDefault();
+        toggleProject(node.project.id, ev.key === 'ArrowRight');
+        const back = document.querySelector(`.conv-row[data-conv-id="${c.id}"] .conv-main`);
+        if (back) back.focus();
+      }
+    } },
     lead,
     h('span', { class: 'conv-text' },
       h('span', { class: 'conv-title' }, h('span', { text: convTitle(c) }),
@@ -1650,19 +1717,90 @@ function convRow(c) {
   const pin = h('button', { type: 'button', class: 'conv-pin quiet', 'aria-pressed': String(!!c.pinned),
     'aria-label': (c.pinned ? 'Unpin ' : 'Pin ') + convTitle(c), title: c.pinned ? 'Unpin conversation' : 'Pin conversation',
     onclick: (ev) => { ev.stopPropagation(); togglePin(c); } }, icon('pin', 16));
+  if (node) B.bindMiddleClick(main, () => toggleProject(node.project.id));
   return h('div', { class: 'conv-row' + (active ? ' active' : '') + (unread ? ' unread' : '') + (consul ? ' is-consul' : '')
-    + (group ? ' is-group' : ''), 'data-conv-id': c.id, 'data-kind': c.kind }, main, pin);
+    + (group ? ' is-group' : '') + (o.child ? ' is-child' : '') + (node ? ' has-kids' : ''),
+    'data-conv-id': c.id, 'data-kind': c.kind }, main, node ? expandToggle(node) : null, pin);
 }
 
 function convGroupsNow(extra) {
   return B.convGroups(S.convs, Object.assign({ hiddenIds: S.view.hiddenConvIds, page: S.teamPage || 1,
-    groupPage: S.groupPage || 1 }, extra || {}));
+    groupPage: S.groupPage || 1, projects: (S.board && S.board.projects) || null,
+    activeId: S.conv ? S.conv.id : null }, extra || {}));
 }
 
+function projectExpanded(node) {
+  return !!(node && node.project && node.total && S.view.expandedProjectIds.includes(node.project.id));
+}
+
+// A row and, when its project is expanded, its task chats: the order the list shows them in.
+function withTasks(c, node) { return projectExpanded(node) ? [c].concat(node.tasks) : [c]; }
+
+// flat: the rows on screen, in order (j / k step through these). all: flat plus every other chat the
+// list can reach (collapsed task chats, chats of paused projects and finished tasks) for the switcher
+// and for x (next unread), so nothing unread is out of reach.
 function orderedConvs() {
   const g = convGroupsNow();
-  return { pinned: g.pinned, own: g.dm, groups: g.groupAll, team: g.teamAll,
-    flat: g.pinned.concat(g.dm, g.groupAll, g.teamAll) };
+  const pinned = [].concat(...g.pinned.map((c) => withTasks(c, g.pinnedTasks[c.id])));
+  const groups = [].concat(...g.groupTree.map((n) => withTasks(n.conv, n)));
+  const flat = pinned.concat(g.dm, groups, g.teamAll);
+  const seen = new Set(flat.map((c) => c.id));
+  const hidden = new Set(S.view.hiddenConvIds.map(String));
+  const gone = new Set((g.suppressedIds || []).map(String));      // task chats of a hidden project
+  const rest = S.convs.filter((c) => B.isGroup(c) && !seen.has(c.id) && !hidden.has(String(c.id))
+    && !gone.has(String(c.id))).sort((a, b) =>
+    ((b.last && b.last.created_at) || 0) - ((a.last && a.last.created_at) || 0) || b.id - a.id);
+  return { pinned: g.pinned, own: g.dm, groups: g.groupAll, team: g.teamAll, flat, all: flat.concat(rest) };
+}
+
+function toggleProject(projectId, open) {
+  const on = S.view.expandedProjectIds.includes(projectId);
+  const want = open == null ? !on : !!open;
+  if (want === on) return;
+  toggleIn(S.view.expandedProjectIds, projectId);
+  saveView();
+  renderConvList();
+}
+
+function expandToggle(node) {
+  const open = projectExpanded(node);
+  const name = convTitle(node.conv);
+  const n = node.total;
+  const unread = !open && node.unread;
+  return h('button', { type: 'button', class: 'conv-expand quiet' + (unread ? ' has-unread' : ''),
+    'aria-expanded': String(open), 'aria-controls': `conv-kids-${node.conv.id}`,
+    'aria-label': `${open ? 'Hide' : 'Show'} ${n} task chat${n === 1 ? '' : 's'} in ${name}` + (unread ? `, ${node.unread} unread` : ''),
+    title: open ? 'Hide task chats (middle-click the project)' : 'Show task chats (middle-click the project)',
+    onclick: (ev) => { ev.stopPropagation(); toggleProject(node.project.id); focusExpand(node.conv.id); } },
+    h('span', { class: 'conv-expand-chev', 'aria-hidden': 'true' }, icon('chevron', 12)),
+    h('span', { class: 'conv-expand-n tnum', 'aria-hidden': 'true', text: String(n) }));
+}
+
+function focusExpand(convId) {
+  const b = document.querySelector(`.conv-row[data-conv-id="${convId}"] .conv-expand`);
+  if (b) b.focus();
+}
+
+// A project row with its task chats under it (up to five, then a note that opens the project).
+function projectBranch(node) {
+  const row = convRow(node.conv, { node });
+  if (!projectExpanded(node)) return [row];
+  const kids = h('div', { class: 'conv-kids', id: `conv-kids-${node.conv.id}`, role: 'group',
+    'aria-label': `Task chats in ${convTitle(node.conv)}` }, node.tasks.map((t) => convRow(t, { child: true })));
+  if (node.more > 0) {
+    kids.append(h('button', { type: 'button', class: 'conv-more quiet', onclick: () => openProjectTab(node.project) },
+      `${node.more} more active task${node.more === 1 ? '' : 's'} in Projects`));
+  }
+  return [row, kids];
+}
+
+function openProjectTab(p) {
+  if (!p) { setTab('projects'); return; }
+  S.view.activeProjectId = p.id;
+  S.view.projectView = 'detail';
+  saveView();
+  setTab('projects');
+  renderProjects();
 }
 
 const CONV_GROUPS = [['pinned', 'Pinned'], ['dm', 'Direct Message'], ['group', 'Project & task chats'],
@@ -1696,7 +1834,7 @@ function renderConvList() {
     team: g.pages > 1 ? pager(g.page, g.pages, 'DM Between Agents pages', (p) => { S.teamPage = p; renderConvList(); }) : null,
   };
   for (const [id, title] of CONV_GROUPS) {
-    if (!totals[id]) continue;
+    if (!totals[id] && !(id === 'group' && g.elsewhere)) continue;   // a section with only Projects chats keeps its note
     const collapsed = S.view.collapsedConvGroups.includes(id);
     const bodyId = 'conv-group-' + id;
     const head = h('div', { class: 'conv-group-head' },
@@ -1706,8 +1844,14 @@ function renderConvList() {
         h('span', { class: 'conv-group-title', text: title }),
         h('span', { class: 'conv-group-count tnum', text: String(totals[id]) })),
       !collapsed ? paging[id] || null : null);
-    const body = h('div', { class: 'conv-group-body', id: bodyId, role: 'group', 'aria-label': title, hidden: collapsed },
-      lists[id].map(convRow));
+      const rows = id === 'group' ? [].concat(...g.groupNodes.map(projectBranch))
+      : id === 'pinned' ? [].concat(...lists.pinned.map((c) => g.pinnedTasks[c.id] ? projectBranch(g.pinnedTasks[c.id]) : [convRow(c)]))
+      : lists[id].map((c) => convRow(c));
+    if (id === 'group' && g.elsewhere && g.groupPage >= g.groupPages) {
+      rows.push(h('button', { type: 'button', class: 'conv-more conv-elsewhere quiet', onclick: () => openProjectTab(null) },
+        `${g.elsewhere} chat${g.elsewhere === 1 ? '' : 's'} of paused or finished work in Projects`));
+    }
+    const body = h('div', { class: 'conv-group-body', id: bodyId, role: 'group', 'aria-label': title, hidden: collapsed }, rows);
     root.append(h('section', { class: 'conv-group', 'data-group': id }, head, body));
   }
   if (!S.convs.length) {
@@ -1732,24 +1876,12 @@ function renderConvMenu(focusSel) {
   if (!m) return;
   const c = S.convs.find((x) => x.id === m.conv.id) || m.conv;
   m.conv = c;
-  const agent = convAgents(c)[0] || {};
-  const all = B.teamDmsWith(S.convs, agent.id);
-  const paged = B.paginate(all, m.page, B.TEAM_PAGE_SIZE);
-  m.page = paged.page;
   const menu = clear($('conv-menu'));
-  const other = (x) => convAgents(x).find((a) => a.id !== agent.id) || convAgents(x)[0] || {};
-  menu.append(h('div', { class: 'ctx-section', role: 'group', 'aria-label': `Agent DMs with ${agent.display_name || 'this agent'}` },
-    h('div', { class: 'ctx-head' }, h('span', { text: 'Agent DMs' }),
-      paged.pages > 1 ? pager(paged.page, paged.pages, 'Agent DM pages', (p) => {
-        m.page = p; renderConvMenu(p > paged.page ? '.pager-btn:last-of-type' : '.pager-btn:first-of-type'); }) : null),
-    paged.items.length ? paged.items.map((x) => h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-conv-id': x.id,
-      title: x.last ? B.plainExcerpt(x.last.excerpt) : '', onclick: () => { closeConvMenu(false); openConv(x.id, { user: true }); } },
-      avatar(other(x), 'xs'), h('span', { class: 'clip ctx-label', text: other(x).display_name || convTitle(x) }),
-      h('span', { class: 'ctx-time tnum', text: x.last ? shortTime(x.last.created_at) : '' })))
-      : h('p', { class: 'ctx-empty', text: `${agent.display_name || 'This agent'} has no DMs with other agents yet.` })));
+  if (c.kind === 'owner_agent') renderAgentDmSection(menu, m, c);
+  else renderGroupSection(menu, c);
   const pinned = !!c.pinned;
-  menu.append(h('div', { class: 'ctx-sep', role: 'separator' }),
-    h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'hide', 'aria-disabled': String(pinned),
+  if (menu.firstChild) menu.append(h('div', { class: 'ctx-sep', role: 'separator' }));
+  menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'hide', 'aria-disabled': String(pinned),
       title: pinned ? 'Pinned cannot be hidden' : null, onclick: () => hideConv(c) },
       h('span', { class: 'ctx-label', text: 'Hide conversation' }),
       pinned ? h('span', { class: 'ctx-note', text: 'Pinned cannot be hidden' }) : null));
@@ -1761,6 +1893,45 @@ function renderConvMenu(focusSel) {
     const f = menu.querySelector(focusSel + ':not([disabled])') || menu.querySelector('[role="menuitem"]');
     if (f) f.focus();
   }
+}
+
+// Project and task rows: what the chat belongs to, and a way to the project (expand for projects).
+function renderGroupSection(menu, c) {
+  const projects = (S.board && S.board.projects) || [];
+  const ctx = B.groupContext(c, projects);
+  const p = ctx.project;
+  const g = c.kind === 'project' ? convGroupsNow() : null;
+  const node = g ? g.groupTree.concat(Object.values(g.pinnedTasks)).find((n) => n.conv.id === c.id && n.project && n.total) : null;
+  const items = [];
+  if (node) {
+    const open = projectExpanded(node);
+    items.push(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'expand',
+      onclick: () => { closeConvMenu(false); toggleProject(node.project.id); focusExpand(c.id); } },
+      h('span', { class: 'ctx-label', text: open ? 'Hide task chats' : `Show task chats (${node.total})` })));
+  }
+  if (p) {
+    items.push(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'project',
+      onclick: () => { closeConvMenu(false); openProjectTab(p); } },
+      h('span', { class: 'ctx-label', text: 'Open in Projects' })));
+  }
+  if (items.length) menu.append(h('div', { class: 'ctx-section', role: 'group', 'aria-label': convTitle(c) }, items));
+}
+
+function renderAgentDmSection(menu, m, c) {
+  const agent = convAgents(c)[0] || {};
+  const all = B.teamDmsWith(S.convs, agent.id);
+  const paged = B.paginate(all, m.page, B.TEAM_PAGE_SIZE);
+  m.page = paged.page;
+  const other = (x) => convAgents(x).find((a) => a.id !== agent.id) || convAgents(x)[0] || {};
+  menu.append(h('div', { class: 'ctx-section', role: 'group', 'aria-label': `Agent DMs with ${agent.display_name || 'this agent'}` },
+    h('div', { class: 'ctx-head' }, h('span', { text: 'Agent DMs' }),
+      paged.pages > 1 ? pager(paged.page, paged.pages, 'Agent DM pages', (p) => {
+        m.page = p; renderConvMenu(p > paged.page ? '.pager-btn:last-of-type' : '.pager-btn:first-of-type'); }) : null),
+    paged.items.length ? paged.items.map((x) => h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-conv-id': x.id,
+      title: x.last ? B.plainExcerpt(x.last.excerpt) : '', onclick: () => { closeConvMenu(false); openConv(x.id, { user: true }); } },
+      avatar(other(x), 'xs'), h('span', { class: 'clip ctx-label', text: other(x).display_name || convTitle(x) }),
+      h('span', { class: 'ctx-time tnum', text: x.last ? shortTime(x.last.created_at) : '' })))
+      : h('p', { class: 'ctx-empty', text: `${agent.display_name || 'This agent'} has no DMs with other agents yet.` })));
 }
 
 function closeConvMenu(restoreFocus) {
@@ -1823,6 +1994,7 @@ function maybeMarkRead() {
   const c = S.conv && S.conv.id != null ? S.convs.find((x) => x.id === S.conv.id) : null;
   if (!c || !threadVisible() || document.visibilityState !== 'visible' || !document.hasFocus()) return;
   if (S.win.hasAfter || S.msgsConvId !== c.id) return;      // an older window: the newest messages are not on screen
+  if (S.win.cached) return;                                 // a cached tail: wait for the fresh read
   const box = $('messages');
   if (box.scrollHeight - box.scrollTop - box.clientHeight > 48) return;
   const latest = S.msgs.length ? S.msgs[S.msgs.length - 1].id : 0;
@@ -1850,8 +2022,41 @@ function draftKey() {
   return null;
 }
 
+// The live tail of the conversation being left goes to the transcript cache, so opening it again
+// paints at once and then revalidates.
+function cacheTail() {
+  if (!S.conv || S.conv.id == null || S.msgsConvId !== S.conv.id) return;
+  noteView();
+  B.lruPut(S.cache, S.conv.id, B.cacheEntry(S.msgs, S.win, S.win.view), B.CACHE.size);
+}
+
+// Where the reader is: the top visible message, its offset from the top of the thread, and whether
+// they are at the bottom. Read only while the thread is on screen (a phone's list view hides it), so
+// the last reading survives until the conversation is left.
+function noteView() {
+  const box = $('messages');
+  if (!S.conv || S.msgsConvId !== S.conv.id || !box.clientHeight) return;
+  const top = box.getBoundingClientRect().top;
+  const node = Array.from(box.querySelectorAll('.msg[data-msg-id]'))
+    .find((n) => n.dataset.msgId && n.getBoundingClientRect().bottom > top + 1);
+  S.win.view = { atBottom: !S.win.hasAfter && nearBottom(box), anchorId: node ? Number(node.dataset.msgId) : null,
+    offset: node ? Math.round(node.getBoundingClientRect().top - top) : 0 };
+}
+
+// Back where the reader left: the anchor message at the same offset (a warm open that was scrolled up).
+function restoreAnchor(r) {
+  const box = $('messages');
+  const node = r && msgNode(r.id);
+  if (!node || !box.clientHeight) return;
+  S.win.quietUntil = Math.max(S.win.quietUntil, Date.now() + 300);     // our own scrolling: no page loads
+  box.scrollTop += node.getBoundingClientRect().top - box.getBoundingClientRect().top - r.offset;
+  noteView();
+}
+
 function leaveConv() {
+  cacheTail();
   S.navigation++;
+  S.composeMode = 'queue';                  // Jump queue is chosen per conversation, never carried over
   S.staged = [];
   S.replyTo = null;
   S.msgsConvId = null;
@@ -1870,14 +2075,22 @@ async function openConv(id, opts) {
   const o = opts || {};
   if (o.user) {
     unhideConv(id);
+    // A task chat comes back with its project, and its project opens to show it.
+    const projects = (S.board && S.board.projects) || null;
+    const parent = B.projectOfTaskConv(id, projects);
+    if (parent) {
+      if (parent.conversation_id != null) unhideConv(parent.conversation_id);
+      if (!S.view.expandedProjectIds.includes(parent.id)) { S.view.expandedProjectIds.push(parent.id); saveView(); }
+    }
     // An agent DM or a group chat opened from elsewhere (menu, switcher, X, a task): page the list to it.
-    const all = B.convGroups(S.convs, {});
+    const all = B.convGroups(S.convs, { hiddenIds: S.view.hiddenConvIds, projects, activeId: id });
     const at = all.teamAll.findIndex((c) => c.id === id);
     if (at !== -1) S.teamPage = Math.floor(at / B.TEAM_PAGE_SIZE) + 1;
-    const gat = all.groupAll.findIndex((c) => c.id === id);
+    const gat = all.groupTree.findIndex((n) => n.conv.id === id || n.tasks.some((t) => t.id === id));
     if (gat !== -1) S.groupPage = Math.floor(gat / B.GROUP_PAGE_SIZE) + 1;
   }
   const same = !!(S.conv && S.conv.id === id);
+  let restore = null;
   if (!same) {
     leaveConv();
     const meta = S.convs.find((c) => c.id === id);
@@ -1886,6 +2099,13 @@ async function openConv(id, opts) {
       members: meta ? meta.members : [], title: meta ? meta.title : null,
       project_id: meta ? meta.project_id : null, task_id: meta ? meta.task_id : null };
     S.msgs = [];
+    const hit = o.around == null ? B.lruGet(S.cache, id) : null;   // a jump opens on its own window
+    if (hit) {                                  // warm open: the cached window now, revalidated below
+      S.msgs = hit.msgs.slice();
+      S.msgsConvId = id;
+      Object.assign(S.win, { hasBefore: hit.hasBefore, hasAfter: hit.hasAfter, total: hit.total, cached: true });
+      restore = hit.atBottom ? null : { id: hit.anchorId, offset: hit.offset };
+    }
     S.view.selectedConvId = id;
     S.view.pendingAgentId = null;
     if (o.user || !mqWide.matches) S.view.mobileChatView = o.restore ? S.view.mobileChatView : 'thread';
@@ -1898,7 +2118,9 @@ async function openConv(id, opts) {
   renderTabs();
   renderConvList();
   renderThread();
+  if (restore) restoreAnchor(restore);
   if (o.around != null) await loadWindow(B.aroundQuery(o.around), { jumpTo: o.around, propagate: !!o.propagate });
+  else if (!same && S.win.cached) await reloadConv({ propagate: !!o.propagate });   // stays put if the reader scrolled
   else if (!same) await loadWindow(B.latestQuery(), { toBottom: true, propagate: !!o.propagate });
   else if (o.user && S.win.hasAfter) await showLatest();           // opening it again returns to the live tail
   else await reloadConv({ toBottom: true, propagate: !!o.propagate });
@@ -1966,10 +2188,15 @@ async function loadWindow(query, opts) {
     return true;
   } catch (e) {
     if (navigation !== S.navigation) return false;
+    if (e.status === 404 || e.status === 403) S.cache.delete(id);
     if (gen === S.win.gen) {
       S.win.loadingBefore = S.win.loadingAfter = false;
       renderHistoryEdge();
       renderLatestPill();
+      if (S.msgsConvId !== id && e.status !== 404 && e.status !== 403) {   // a cold open failed: say so
+        S.win.loadError = true;
+        renderMessages();
+      }
     }
     if (o.jumpTo != null && e.status === 404) { toast(`Message #${o.jumpTo} is no longer in this conversation.`, 'bad'); return false; }
     if (transcriptGone(e)) return false;
@@ -2006,7 +2233,9 @@ async function reloadConv(opts) {
   const seq = ++v.started;
   const gen = S.win.gen;
   const tail = !S.win.hasAfter;
-  const query = tail ? B.tailQuery(S.msgs) : B.windowQuery(S.msgs);
+  // A cached tail re-reads everything it shows (states, reactions, progress may have moved on).
+  const query = !tail ? B.windowQuery(S.msgs) : S.win.cached ? B.tailQuery(S.msgs, { keep: S.msgs.length })
+    : B.tailQuery(S.msgs);
   try {
     const r = await api('GET', `/api/v1/conversations/${id}/messages?${query}`);
     // Another conversation or window is open now, or a newer read of this transcript already committed.
@@ -2019,6 +2248,7 @@ async function reloadConv(opts) {
     applyConvMeta(r, id);
     const before = lastMsgId();
     S.msgs = B.mergeMessages(S.msgs, r.messages || []);
+    S.win.cached = false;                         // revalidated: read receipts may now go out
     if (typeof r.total_count === 'number') S.win.total = r.total_count;
     noteLoaded(r.messages || [], id);
     renderThreadHeader();
@@ -2026,6 +2256,7 @@ async function reloadConv(opts) {
     renderComposer();
   } catch (e) {
     if (navigation !== S.navigation) return;
+    if (e.status === 404 || e.status === 403) S.cache.delete(id);
     if (!transcriptGone(e) && o.propagate) throw e;
   }
 }
@@ -2244,10 +2475,12 @@ function goBackToList() {
   renderTabs();
 }
 
+// The composer first: its height (draft, reply bar, mode toggle) decides where the bottom of the
+// messages is, so a thread painted at once (from the cache) lands at its end.
 function renderThread() {
   renderThreadHeader();
-  renderMessages({ toBottom: true });
   renderComposer();
+  renderMessages({ toBottom: true });
 }
 
 // The thread header's one extra control: Search chat (also F). Kept out of the way on the right.
@@ -2422,7 +2655,7 @@ function messageNode(m, ctx) {
       onclick: () => jumpToMessage(m.reply_to.id) }, h('span', { class: 'quote-text', text: quoted })) : null,
     m.body ? h('div', { class: 'msg-body' }, renderBody(m.body, { mentions: group ? memberHandles() : null,
       questions: questionsFor(m), onJumpMessage: (id) => jumpToMessage(id) })) : null,
-    h('div', { class: 'image-strip' }, (m.attachments || []).map((img) => thumb(img))));
+    h('div', { class: 'image-strip' }, (m.attachments || []).map((img) => postedThumb(img))));
   const foot = h('div', { class: 'msg-foot' });
   if (group) {
     if (m.local) foot.append(localState(m));
@@ -2463,7 +2696,8 @@ function messageNode(m, ctx) {
 function liveNode(m, ctx) {
   if (!MOD.life) return null;
   const agent = agentById(m.recipient.id) || m.recipient;
-  const lctx = { replied: MOD.life.replied(m, ctx.msgs), agentStatus: agent.presence && agent.presence.effective_status };
+  const lctx = { replied: MOD.life.replied(m, ctx.msgs), agentStatus: agent.presence && agent.presence.effective_status,
+    staleSec: S.board && S.board.settings ? S.board.settings.progress_stale_sec : undefined };
   const info = MOD.life.live(m, lctx);
   if (!info) return null;
   const body = MOD.life.renderLive(m, lctx);
@@ -2474,6 +2708,20 @@ function liveNode(m, ctx) {
       h('div', { class: 'msg-head' }, h('strong', { text: agent.display_name }),
         h('span', { class: 'live-tag', text: info.phase === 'input_required' ? 'waiting for you' : 'live' })),
       body));
+}
+
+// An image in a posted message: click zooms; where this chat can be written to, a middle-click puts
+// "[Attachment #id: name]" at the composer's caret, like a staged thumbnail.
+function postedThumb(image) {
+  const img = thumb(image);
+  if (S.conv && !S.conv.read_only && S.conv.kind !== 'agent_agent') {
+    img.title = 'Click to zoom · Middle-click to insert a reference';
+    B.bindMiddleClick(img, () => {
+      insertAttachmentRef({ image, name: image.filename || 'Image' });
+      $('compose-body').focus();
+    });
+  }
+  return img;
 }
 
 function thumb(image, opts) {
@@ -2544,6 +2792,16 @@ function renderLatestPill() {
 
 // opts: toBottom; grew (new messages arrived); keepTop {beforeTop, beforeHeight} after a prepend;
 // keep (exact scrollTop, content added below); jumpTo (centre that message).
+// Placeholder rows while a conversation's first page loads (shapes only, no text).
+function skeleton() {
+  const row = (mine, a, b) => h('div', { class: 'msg-skel' + (mine ? ' mine' : '') },
+    mine ? null : h('span', { class: 'skel-avatar' }),
+    h('span', { class: 'skel-bubble' }, h('span', { class: 'skel-bar ' + a }), b ? h('span', { class: 'skel-bar ' + b }) : null));
+  return h('div', { class: 'thread-skeleton', role: 'status' },
+    h('span', { class: 'sr-only', text: 'Loading messages…' }),
+    row(false, 'w-70', 'w-45'), row(true, 'w-55', null), row(false, 'w-85', 'w-60'), row(false, 'w-40', null));
+}
+
 function renderMessages(opts) {
   const box = $('messages');
   const o = opts || {};
@@ -2564,7 +2822,18 @@ function renderMessages(opts) {
   const local = tail ? S.optimistic.filter((x) => (S.conv.id != null ? x.conversation_id === S.conv.id
     : S.conv.pendingTo && x.agent_id === S.conv.pendingTo.id)) : [];
   const all = S.msgs.concat(local);
-  if (!all.length) {
+  // Cold open: the transcript is not here yet. A skeleton (after a short grace, in CSS), or the error;
+  // "No messages yet." is only ever said about a thread that loaded empty.
+  const loading = S.conv.id != null && S.msgsConvId !== S.conv.id;
+  if (loading) box.setAttribute('aria-busy', 'true'); else box.removeAttribute('aria-busy');
+  if (!all.length && loading && S.win.loadError) {
+    box.append(h('div', { class: 'conv-empty-state thread-error', role: 'alert' }, h('div', {},
+      h('p', { text: 'Could not load messages.' }),
+      h('button', { type: 'button', class: 'quiet', onclick: () => { S.win.loadError = false; renderMessages(); showLatest(); } },
+        'Retry'))));
+  } else if (!all.length && loading) {
+    box.append(skeleton());
+  } else if (!all.length) {
     box.append(h('div', { class: 'conv-empty-state' }, h('p', { text: S.conv.pendingTo
       ? `Start the conversation with ${S.conv.pendingTo.display_name}.` : 'No messages yet.' })));
   }
@@ -2598,6 +2867,7 @@ function renderMessages(opts) {
 }
 
 $('messages').addEventListener('scroll', () => {
+  if (!S.viewFrame) S.viewFrame = requestAnimationFrame(() => { S.viewFrame = 0; noteView(); });
   if (nearBottom($('messages'))) { $('new-pill').hidden = true; maybeMarkRead(); }
   scheduleEdgeCheck();
 }, { passive: true });
@@ -2759,7 +3029,7 @@ function saveDraft() {
   if (!key || !store) return;
   const attachments = S.staged.filter((i) => i.image).map((i) => attachmentMeta(i.image, i.name));
   store.drafts.save(key, { text: $('compose-body').value, replyToId: S.replyTo ? S.replyTo.id : null,
-    mode: $('compose-mode').value || 'queue', attachments });
+    mode: composeMode(), attachments });
   $('draft-hint').textContent = $('compose-body').value || attachments.length ? 'Draft saved' : '';
 }
 
@@ -2782,6 +3052,49 @@ function resolveReply() {
   }
 }
 
+function modeLabel(m) { return m === 'jump' ? 'Jump queue' : 'Queue'; }
+
+// The delivery mode is a two-way toggle (a radio group) when the agent advertises both modes.
+function renderModeToggle() {
+  const seg = $('compose-mode');
+  const modes = S.composeModes || ['queue'];
+  const show = !inGroup() && modes.length >= 2;
+  seg.hidden = !show;
+  if (!show) { clear(seg); return; }
+  // Same modes: update the radios in place, so a focused radio keeps focus (and arrow keys keep working).
+  const now = Array.from(seg.children).map((b) => b.dataset.mode);
+  if (now.join() === modes.join()) {
+    for (const b of seg.children) {
+      const on = b.dataset.mode === S.composeMode;
+      b.setAttribute('aria-checked', String(on));
+      b.tabIndex = on ? 0 : -1;
+    }
+    return;
+  }
+  const hadFocus = seg.contains(document.activeElement);
+  clear(seg);
+  for (const m of modes) {
+    const on = m === S.composeMode;
+    seg.append(h('button', { type: 'button', role: 'radio', class: 'seg-btn' + (m === 'jump' ? ' is-jump' : ''),
+      'data-mode': m, 'aria-checked': String(on), tabindex: on ? '0' : '-1',
+      title: m === 'jump' ? 'Deliver ahead of queued messages, once the agent is idle' : 'Deliver in order after earlier messages',
+      onclick: () => pickMode(m, false) }, modeLabel(m)));
+  }
+  if (hadFocus) { const b = seg.querySelector('[aria-checked="true"]'); if (b) b.focus(); }
+}
+
+function pickMode(m, focus) {
+  if (!(S.composeModes || []).includes(m) || inGroup()) return;
+  S.composeMode = m;
+  S.draftMode = m;
+  saveDraft();
+  renderModeToggle();
+  if (focus) { const b = $('compose-mode').querySelector(`[data-mode="${m}"]`); if (b) b.focus(); }
+}
+
+// The mode a send from this composer uses: group chats always queue.
+function composeMode() { return inGroup() ? 'queue' : S.composeMode || 'queue'; }
+
 function renderComposer() {
   const ro = !S.conv || S.conv.read_only || S.conv.kind === 'agent_agent';
   $('read-only').hidden = !(S.conv && ro);
@@ -2792,13 +3105,14 @@ function renderComposer() {
   const agent = recipientAgent();
   // Group chats send in the queue: several recipients may advertise different modes.
   const modes = group ? ['queue'] : (agent && agent.presence && agent.presence.modes) || ['queue'];
-  const prev = $('compose-mode').value;
-  const sel = clear($('compose-mode'));
-  const want = S.draftMode && modes.includes(S.draftMode) ? S.draftMode : (modes.includes(prev) ? prev : modes[0]);
-  modes.forEach((m) => sel.append(h('option', { value: m, selected: m === want, text: m === 'jump' ? 'Jump queue' : 'Queue' })));
-  sel.parentElement.hidden = group || modes.length < 2;
+  const prev = S.composeMode;
+  S.composeModes = modes;
+  S.composeMode = group ? 'queue'
+    : S.draftMode && modes.includes(S.draftMode) ? S.draftMode : (modes.includes(prev) ? prev : modes[0]);
+  renderModeToggle();
+  // Group chats always queue and show no control; a DM with one mode shows it as a quiet chip.
   $('compose-mode-static').hidden = group || modes.length >= 2;
-  $('compose-mode-static').textContent = modes[0] === 'jump' ? 'Jump queue' : 'Queue';
+  $('compose-mode-static').textContent = modeLabel(modes[0]);
   $('compose-body').placeholder = group ? 'Message the chat, @ to mention (Ctrl+Enter to send)' : 'Write a message (Ctrl+Enter to send)';
   renderRoute();
   if (!group) closeMention();
@@ -2847,7 +3161,7 @@ function updateMention() {
   const ta = $('compose-body');
   if (!inGroup() || ta.selectionStart !== ta.selectionEnd) { closeMention(); return; }
   const q = B.mentionQuery(ta.value, ta.selectionStart);
-  const items = q ? B.mentionCandidates(groupInfo().members, q.query, 6) : [];
+  const items = q ? B.mentionCandidates(groupInfo().members, q.query) : [];   // all members; the list scrolls
   if (!q || !items.length) { closeMention(); return; }
   const prev = S.mention.open && S.mention.items[S.mention.sel] ? S.mention.items[S.mention.sel].handle : null;
   S.mention = { open: true, items, q, sel: Math.max(0, items.findIndex((p) => p.handle === prev)) };
@@ -2855,6 +3169,7 @@ function updateMention() {
 }
 
 function renderMention() {
+  const top = $('mention-list').scrollTop;                // a rebuild keeps the list where it was
   const list = clear($('mention-list'));
   const ta = $('compose-body');
   const m = S.mention;
@@ -2878,6 +3193,13 @@ function renderMention() {
   });
   ta.setAttribute('aria-controls', 'mention-list');
   ta.setAttribute('aria-activedescendant', 'mention-opt-' + m.sel);
+  list.scrollTop = top;
+  // Keep the highlighted member in view (arrow keys wrap through a long list); only the list scrolls.
+  const opt = list.children[m.sel];
+  if (opt && opt.offsetTop < list.scrollTop) list.scrollTop = opt.offsetTop - 4;
+  else if (opt && opt.offsetTop + opt.offsetHeight > list.scrollTop + list.clientHeight) {
+    list.scrollTop = opt.offsetTop + opt.offsetHeight - list.clientHeight + 4;
+  }
   const n = m.items.length;
   const text = `${n} agent${n === 1 ? '' : 's'} to mention, ${m.items[m.sel].display_name} selected`;
   if ($('mention-status').textContent !== text) $('mention-status').textContent = text;
@@ -3087,7 +3409,14 @@ $('compose-body').addEventListener('keyup', (ev) => {
 $('compose-body').addEventListener('blur', () => setTimeout(() => {
   if (document.activeElement !== $('compose-body')) closeMention();
 }, 120));
-$('compose-mode').addEventListener('change', () => { S.draftMode = $('compose-mode').value; saveDraft(); });
+$('compose-mode').addEventListener('keydown', (ev) => {
+  const modes = S.composeModes || [];
+  if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(ev.key) || modes.length < 2) return;
+  ev.preventDefault();
+  const i = modes.indexOf(S.composeMode);
+  const step = ev.key === 'ArrowLeft' || ev.key === 'ArrowUp' ? -1 : 1;
+  pickMode(modes[(i + step + modes.length) % modes.length], true);
+});
 window.addEventListener('resize', autoGrow);
 
 $('compose-body').addEventListener('keydown', (ev) => {
@@ -3127,7 +3456,7 @@ $('composer').addEventListener('submit', (ev) => {
     && (group ? x.group && x.conversation_id === S.conv.id : x.agent_id === agent.id));
   if (failed) { retrySend(failed); return; }
   // A group message is routed by the server (@mentions or the leader); a DM names its agent.
-  const entry = Object.assign(baseEntry(group ? 'queue' : $('compose-mode').value || 'queue'), group
+  const entry = Object.assign(baseEntry(composeMode()), group
     ? { group: true, recipient: null, agent_id: null }
     : { recipient: { id: agent.id, kind: 'agent', display_name: agent.display_name }, agent_id: agent.id });
   S.optimistic.push(entry);
@@ -4369,7 +4698,7 @@ function fuzzy(query, text) {
 
 function quickItems() {
   const items = [];
-  for (const c of orderedConvs().flat) {
+  for (const c of orderedConvs().all) {
     const group = B.isGroup(c);
     items.push({ kind: group ? `${groupKindLabel(c.kind)} chat` : 'Conversation', label: convTitle(c),
       sub: c.last ? B.plainExcerpt(c.last.excerpt) : '', avatar: group ? null : convAgents(c)[0], run: () => openConv(c.id, { user: true }) });
@@ -4466,7 +4795,7 @@ function stepNeeds(dir) {
 
 // x: next unread conversation after the current one (wraps).
 function nextUnread() {
-  const flat = orderedConvs().flat;
+  const flat = orderedConvs().all;
   const at = S.conv && S.conv.id != null ? flat.findIndex((c) => c.id === S.conv.id) : -1;
   for (let i = 1; i <= flat.length; i++) {
     const c = flat[(at + i + flat.length) % flat.length];

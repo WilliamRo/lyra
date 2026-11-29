@@ -485,6 +485,43 @@
     });
   });
 
+  test('dom question card: a wrapped option on a phone is a rounded box; every line clears the check', function () {
+    var spec = { questions: [{ id: 'm', label: 'Pick', type: 'multi',
+      options: ['Ship the static path checks first, then the KaTeX font MIME types, then the CSP rollout', 'B'] }] };
+    var r = card(spec, function (sp) { return { state: 'active', answers: M.initialAnswers(sp), onChange: function () {}, onSubmit: function () { return Promise.resolve(); } }; });
+    r.el.style.width = '240px';
+    var opt = r.card.querySelector('.md-q-opt');
+    opt.click();
+    assert.eq(opt.getAttribute('aria-checked'), 'true');
+    var cs = getComputedStyle(opt);
+    assert.eq(cs.borderTopLeftRadius, '14px', 'a fixed radius, not a pill');
+    assert.ok(/flex$/.test(cs.display), 'a flex box (blockified inside the options row): ' + cs.display);
+    var before = getComputedStyle(opt, '::before');
+    assert.ok(before.content !== 'none' && before.display === 'block' && before.flexShrink === '0', 'the check is its own item');
+    var text = Array.prototype.filter.call(opt.childNodes, function (n) { return n.nodeType === 3; })[0];
+    var range = document.createRange();
+    range.selectNodeContents(text);
+    var lines = Array.prototype.filter.call(range.getClientRects(), function (x) { return x.width > 1; });
+    assert.ok(lines.length >= 2, 'the option wraps: ' + lines.length + ' lines');
+    var o = opt.getBoundingClientRect();
+    var pad = parseFloat(cs.paddingLeft);
+    lines.forEach(function (ln) {
+      assert.ok(ln.left >= o.left + pad + 6, 'every line starts after the check');
+      assert.ok(Math.abs(ln.left - lines[0].left) <= 1, 'lines share one left edge');
+    });
+  });
+
+  test('dom lifecycle: a working agent with quiet progress gets calm dots and a muted note', function () {
+    var msg = { id: 9, state: 'delivered', delivered_at: 1000,
+      progress: { phase: 'working', summary: 'Auditing', updated_at: 1000, stale: true, bullets: [] } };
+    var calm = L.renderLive(msg, { now: 1300, agentStatus: 'working' });
+    assert.ok(!calm.classList.contains('is-stale') && calm.querySelector('.thinking-dots'), 'calm');
+    assert.eq(calm.querySelector('.live-label').textContent, 'Auditing');
+    assert.eq(calm.querySelector('.live-note').textContent, 'Last update 5 min ago');
+    var amber = L.renderLive(msg, { now: 1300, agentStatus: 'stale' });
+    assert.ok(amber.classList.contains('is-stale') && !amber.querySelector('.live-note') && !amber.querySelector('.thinking-dots'), 'amber');
+  });
+
   test('dom question card: a failed submit keeps the answers and says why', function () {
     var spec = { questions: [{ id: 'a', label: 'Pick', type: 'choice', options: ['X', 'Y'] }] };
     var r = card(spec, function (s) {

@@ -43,6 +43,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -87,6 +88,7 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['layout'], layout)
     self.assertEqual(result['theme'], theme)
     failed = [f"{r['name']}: {r.get('error')}" for r in result['results'] if not r['ok']]
+    self.maxDiff = None
     self.assertEqual(failed, [])
     self.assertGreaterEqual(len(result['results']), min_steps)
     self.assertEqual(result['errors'], [], 'uncaught page errors')
@@ -94,20 +96,20 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['overflow'], [], 'elements crossing their containers')
 
   def test_desktop_board_light(self):
-    self.check(self.run_probe(1440, 900), 'desktop', 81)        # 55 board + 17 Wave 2 + 9 Stage 4F steps
+    self.check(self.run_probe(1440, 900), 'desktop', 86)        # 56 board + 17 Wave 2 + 9 Stage 4F + 4 Stage 5A steps
 
   def test_desktop_board_dark(self):
-    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 81, theme='dark')
+    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 86, theme='dark')
 
   def test_phone_board_light(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2)
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 11)
+    self.check(r, 'mobile', 13)
 
   def test_phone_board_dark(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2, theme='dark')
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 11, theme='dark')
+    self.check(r, 'mobile', 13, theme='dark')
 
   def test_initial_load_reads_board_then_conversations_then_events(self):
     # The SSE cursor comes from /board; /conversations must be read after it and the stream opened
@@ -357,6 +359,9 @@ class WiredBoardTests(unittest.TestCase):
     chrome.send('Input.dispatchKeyEvent', dict(key, type='keyUp'))
 
   def open_chat(self, chrome, title, ready="document.querySelectorAll('#messages .msg').length > 0"):
+    # Task chats sit under their project: open every collapsed project first.
+    chrome.eval("(() => { for (let i = 0; i < 6; i++) { const b = document.querySelector('.conv-expand[aria-expanded=\"false\"]');"
+                " if (!b) break; b.click(); } return true; })()")
     chrome.eval(f"[...document.querySelectorAll('.conv-row')].find((r) => r.querySelector('.conv-title span').textContent"
                 f" === {json.dumps(title)}).querySelector('.conv-main').click()")
     chrome.wait_for(f"document.getElementById('conv-header').textContent.includes({json.dumps(title)}) && {ready}", timeout=10)
@@ -445,6 +450,149 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_cold_open_shows_a_skeleton_and_a_warm_reopen_paints_from_the_cache(self):
+    chrome = Chrome().open_page(1440, 900)
+    msgs = "document.querySelectorAll('#messages .msg:not(.live)')"
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                      timeout=20)
+      cid = self.board.history['conv']
+      path = f'/api/v1/conversations/{cid}/messages'
+      # i. Cold open on a slow link: a skeleton (after its short grace), never "No messages yet.".
+      self.proxy.qa.stall.append({'path': path, 'ms': 1500, 'count': 1})
+      self.proxy.qa.expected.add(path)
+      chrome.eval("(() => { window.__sawEmpty = false; const box = document.getElementById('messages');"
+                  " new MutationObserver(() => { if (box.textContent.includes('No messages yet.')) window.__sawEmpty = true; })"
+                  ".observe(box, { childList: true, subtree: true, characterData: true }); return true; })()")
+      chrome.eval("[...document.querySelectorAll('.conv-row')].find((r) => r.querySelector('.conv-title span').textContent === 'Kimi')"
+                  ".querySelector('.conv-main').click(), true")
+      chrome.wait_for("!!document.querySelector('#messages .thread-skeleton')"
+                      " && getComputedStyle(document.querySelector('#messages .thread-skeleton')).opacity === '1'", timeout=3)
+      self.assertEqual(chrome.eval("document.getElementById('messages').getAttribute('aria-busy')"), 'true')
+      self.assertEqual(chrome.eval("document.querySelector('#messages .thread-skeleton').getAttribute('role')"), 'status')
+      chrome.wait_for(f"{msgs}.length === 25", timeout=10)
+      self.assertFalse(chrome.eval("window.__sawEmpty"))
+      self.assertIsNone(chrome.eval("document.getElementById('messages').getAttribute('aria-busy')"))
+      ids = chrome.eval(f"[...{msgs}].map((m) => m.dataset.msgId).join(',')")
+      # ii. Leave and come back: the cached 25 paint before any read returns, then one after= read revalidates.
+      self.open_chat(chrome, 'Claude')
+      start = len(self.proxy.qa.log)
+      self.proxy.qa.stall.append({'path': path, 'ms': 1500, 'count': 1})
+      chrome.eval("[...document.querySelectorAll('.conv-row')].find((r) => r.querySelector('.conv-title span').textContent === 'Kimi')"
+                  ".querySelector('.conv-main').click(), true")
+      painted = chrome.eval(f"[...{msgs}].map((m) => m.dataset.msgId).join(',')")
+      self.assertEqual(painted, ids, 'the cached tail paints synchronously')
+      self.assertFalse(chrome.eval("!!document.querySelector('#messages .thread-skeleton')"))
+      time.sleep(2.2)
+      reads = [e['query'] for e in self.proxy.qa.log[start:] if e['path'] == path]
+      first = int(ids.split(',')[0])
+      self.assertEqual(reads, [f'after={first - 1}&limit=200'], reads)
+      self.assertEqual(chrome.eval(f"[...{msgs}].map((m) => m.dataset.msgId).join(',')"), ids)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_sign_in_page_offers_the_self_host_prompt_with_a_working_copy_button(self):
+    for width, height, mobile in ((1440, 900, False), (360, 780, True)):
+      chrome = Chrome().open_page(width, height, mobile=mobile)
+      try:
+        base = self.board.base                 # straight to the server: no proxy cookie, so the sign-in page
+        chrome.grant(base, ['clipboardReadWrite', 'clipboardSanitizedWrite'])
+        chrome.navigate(base + '/')
+        chrome.wait_for("!document.getElementById('login').hidden", timeout=10)
+        prompt = chrome.eval("document.getElementById('selfhost-prompt').textContent")
+        for part in ('https://github.com/WilliamRo/lyra', 'LYRA_DATA_DIR', 'subjectAltName=IP:<LAN_IP>', 'LYRA_BIND=0.0.0.0',
+                     'LYRA_PORT=8740', 'LYRA_TLS_CERT', 'LYRA_TLS_KEY', 'LYRA_PUBLIC_URL=https://<LAN_IP>:8740',
+                     'LYRA_BIND=127.0.0.1', 'LYRA_TRUST_PROXY_HEADERS=1', 'LYRA_PUBLIC_URL=https://<domain>', '/api/v1/events',
+                     'deploy/README.md', 'lyra-server init-admin', 'lyra-server check-config', 'lyra-server serve', '--ca-bundle',
+                     'lyra-questions'):
+          self.assertIn(part, prompt)
+        # No instance, host or path of anyone's own: the repository is the only URL, LAN_IP the only address.
+        urls = {u.rstrip('.,)') for u in re.findall(r'https?://[^\s"]+', prompt)}
+        self.assertEqual(urls, {'https://github.com/WilliamRo/lyra', 'https://<LAN_IP>:8740', 'https://<domain>'})
+        ips = set(re.findall(r'\b\d{1,3}(?:\.\d{1,3}){3}\b', prompt))
+        self.assertEqual(ips, {'0.0.0.0', '127.0.0.1'}, 'only the bind-all and loopback addresses')
+        self.assertNotRegex(prompt, r'/Users/|/home/', 'no home paths')
+        # Desktop: the panel on the left of the sign-in card, same top, same height. Phone: stacked under it, one width.
+        box = chrome.eval("(() => { const r = (s) => { const b = document.querySelector(s).getBoundingClientRect();"
+                          " return [b.left, b.top, b.right, b.bottom, b.width, b.height]; }; return [r('#selfhost'), r('.login-card')]; })()")
+        panel, card = box
+        if mobile:
+          self.assertGreaterEqual(panel[1], card[3])
+          self.assertLess(abs(panel[4] - card[4]), 1.5)
+        else:
+          self.assertLessEqual(panel[2], card[0])
+          self.assertLess(abs(panel[1] - card[1]), 1.5)
+          self.assertLess(abs(panel[5] - card[5]), 1.5)
+          self.assertLess(panel[5], 900)
+        self.assertEqual(chrome.eval("document.querySelector('#login .login-layout').firstElementChild.id"), 'login-form',
+                         'the sign-in card comes first for keyboards and screen readers')
+        link = chrome.eval("(() => { const a = document.querySelector('.selfhost-link'); return [a.href, a.target, a.rel]; })()")
+        self.assertEqual(link, ['https://github.com/WilliamRo/lyra', '_blank', 'noopener noreferrer'])
+        self.assertTrue(chrome.eval("document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1"))
+        btn = chrome.eval("(() => { const b = document.getElementById('selfhost-copy'); b.scrollIntoView({ block: 'center' });"
+                          " const r = b.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2, r.height]; })()")
+        if mobile:
+          self.assertGreaterEqual(btn[2], 43.5)
+        for t in ('mousePressed', 'mouseReleased'):
+          chrome.send('Input.dispatchMouseEvent', {'type': t, 'x': btn[0], 'y': btn[1], 'button': 'left', 'clickCount': 1})
+        chrome.wait_for("document.getElementById('selfhost-status').textContent === 'Copied'", timeout=5)
+        self.assertEqual(chrome.eval("navigator.clipboard.readText()"), prompt)
+        problems = [p for p in chrome.console_problems() if '401' not in p]
+        self.assertEqual(problems, [])
+      finally:
+        chrome.close()
+
+  def test_bare_at_lists_every_group_member_and_a_new_member_joins_the_open_chat_live(self):
+    o = self.board.owner
+    agents = sorted((a for a in o.call('GET', '/api/v1/board')['agents'] if a['status'] == 'admitted'), key=lambda a: a['handle'])
+    self.assertGreaterEqual(len(agents), 7)
+    first = agents[:-1]
+    proj = o.call('POST', '/api/v1/projects', {'name': 'Mention crowd', 'pm_principal_id': first[0]['id'],
+                                               'member_ids': [a['id'] for a in first]})['project']
+    chrome = Chrome().open_page(1440, 520)            # a short window: the list must scroll
+    at = ("(() => { const b = document.getElementById('compose-body'); b.focus(); b.value = '@'; b.setSelectionRange(1, 1);"
+          " b.dispatchEvent(new Event('input', { bubbles: true })); return true; })()")
+    items = "[...document.querySelectorAll('#mention-list .mention-item')].map((x) => x.dataset.handle).join(',')"
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                      timeout=20)
+      chrome.wait_for("[...document.querySelectorAll('.conv-row')].some((r) => r.querySelector('.conv-title span').textContent === 'Mention crowd')",
+                      timeout=10)
+      self.open_chat(chrome, 'Mention crowd', "!document.getElementById('composer').hidden")
+      chrome.eval(at)
+      chrome.wait_for("!document.getElementById('mention-list').hidden")
+      self.assertEqual(chrome.eval(items), ','.join(a['handle'] for a in first), 'a bare @ lists every member')
+      # A member added while the chat is open shows up without reopening it (and the list stays complete).
+      # The transcript read is stalled, so only the refreshed conversation list can bring the new member.
+      cid = next(p['conversation_id'] for p in o.call('GET', '/api/v1/board')['projects'] if p['id'] == proj['id'])
+      path = f'/api/v1/conversations/{cid}/messages'
+      self.proxy.qa.stall.append({'path': path, 'ms': 9000, 'count': 3})
+      self.proxy.qa.expected.add(path)
+      o.call('PATCH', f"/api/v1/projects/{proj['id']}", {'member_ids': [a['id'] for a in agents]})
+      want = ','.join(a['handle'] for a in agents)
+      chrome.wait_for(f"({at}) && {items} === {json.dumps(want)}", timeout=4)
+      self.assertGreater(len(agents), 6)
+      self.assertTrue(chrome.eval("(() => { const l = document.getElementById('mention-list'); return l.scrollHeight > l.clientHeight + 4; })()"),
+                      'the list scrolls instead of growing past the window')
+      inside = ("(() => { const l = document.getElementById('mention-list').getBoundingClientRect();"
+                " const o = document.querySelector('#mention-list [aria-selected=\"true\"]').getBoundingClientRect();"
+                " return o.top >= l.top - 1 && o.bottom <= l.bottom + 1; })()")
+      chrome.send('Input.dispatchKeyEvent', {'type': 'rawKeyDown', 'key': 'ArrowUp', 'code': 'ArrowUp', 'windowsVirtualKeyCode': 38})
+      chrome.send('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'ArrowUp', 'code': 'ArrowUp', 'windowsVirtualKeyCode': 38})
+      self.assertEqual(chrome.eval("document.querySelector('#mention-list [aria-selected=\"true\"]').dataset.handle"), agents[-1]['handle'])
+      self.assertTrue(chrome.eval(inside), 'ArrowUp wraps to the last member and scrolls it into view')
+      chrome.send('Input.dispatchKeyEvent', {'type': 'rawKeyDown', 'key': 'ArrowDown', 'code': 'ArrowDown', 'windowsVirtualKeyCode': 40})
+      chrome.send('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'ArrowDown', 'code': 'ArrowDown', 'windowsVirtualKeyCode': 40})
+      self.assertEqual(chrome.eval("document.querySelector('#mention-list [aria-selected=\"true\"]').dataset.handle"), agents[0]['handle'])
+      self.assertTrue(chrome.eval(inside), 'ArrowDown wraps to the first member and scrolls back')
+      self.assertEqual(chrome.eval("document.scrollingElement.scrollTop"), 0, 'only the list scrolls')
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_sending_from_an_older_window_returns_to_the_live_tail(self):
     chrome = Chrome().open_page(1440, 900)
     msgs = "document.querySelectorAll('#messages .msg:not(.live)')"
@@ -478,7 +626,7 @@ class WiredBoardTests(unittest.TestCase):
     out = keep or tempfile.mkdtemp(prefix='lyra-shots-', dir=os.environ.get('LYRA_TEST_TMP'))
     if not keep:
       self.addCleanup(shutil.rmtree, out, True)
-    paths, problems = qa_shots.capture_all(Chrome, self.proxy.base, out)
+    paths, problems = qa_shots.capture_all(Chrome, self.proxy.base, out, server_base=self.board.base)
     self.assertEqual(problems, [])
     names = {Path(p).name for p in paths}
     for theme in ('light', 'dark'):
@@ -492,15 +640,21 @@ class WiredBoardTests(unittest.TestCase):
                    'desktop-servers', 'mobile-question-card', 'mobile-servers',
                    # Stage 4F
                    'desktop-long-thread', 'desktop-history-start', 'desktop-jump-latest', 'desktop-thread-search',
-                   'desktop-quick-messages', 'mobile-jump-latest', 'mobile-thread-search'):
+                   'desktop-quick-messages', 'mobile-jump-latest', 'mobile-thread-search',
+                   # Stage 5A
+                   'desktop-cold-open', 'desktop-project-tree', 'desktop-mode-toggle', 'desktop-task-dialog',
+                   'desktop-sign-in', 'phone360-chats-list', 'phone360-question-card', 'phone360-thread', 'phone360-sign-in'):
         self.assertIn(f'{view}-{theme}.png', names)
     self.assertIn('favicon-sizes.png', names)
-    self.assertEqual(len(paths), 79)
+    self.assertEqual(len(paths), 97)
     for p in paths:
       data = Path(p).read_bytes()
       self.assertTrue(data.startswith(b'\x89PNG') and len(data) > 10_000, p)
+      size = (int.from_bytes(data[16:20], 'big'), int.from_bytes(data[20:24], 'big'))
       if 'mobile' in Path(p).name:   # 390x844 CSS px at DPR 2
-        self.assertEqual((int.from_bytes(data[16:20], 'big'), int.from_bytes(data[20:24], 'big')), (780, 1688), p)
+        self.assertEqual(size, (780, 1688), p)
+      if 'phone360' in Path(p).name:  # 360x780 CSS px at DPR 2
+        self.assertEqual(size, (720, 1560), p)
 
 
 if __name__ == '__main__':

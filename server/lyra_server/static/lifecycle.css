@@ -27,6 +27,7 @@
 .live-timer { flex: none; font-variant-numeric: tabular-nums; font-size: .74rem; color: var(--muted, #5f6368);
   padding: 0 .4rem; border-radius: 999px; background: var(--code, #f1f3f4); }
 .live-status.is-input_required .live-label { color: var(--accent, #1a73e8); font-weight: 600; }
+.live-note { margin: -.25rem 0 0 calc(24px + .5rem); font-size: .74rem; color: var(--muted, #5f6368); }
 .live-status.is-stale .live-label { color: var(--warn, #a35a00); font-weight: 600; }
 .live-status.is-stalled .live-label { color: var(--bad, #c5221f); }
 
