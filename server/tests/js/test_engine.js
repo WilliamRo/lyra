@@ -599,7 +599,7 @@
   });
 
   test('board: @mentions follow the server rule; the query, candidates and insertion', function () {
-    assert.deep(LB.extractMentions('@Gem and @dario, mail a@b.com, x.@no, @dario again, -@no, @ok_1-x.'), ['gem', 'dario', 'ok_1-x']);
+    assert.deep(LB.extractMentions('@Gem and @dario, mail a@b.example, x.@no, @dario again, -@no, @ok_1-x.'), ['gem', 'dario', 'ok_1-x']);
     assert.deep(LB.extractMentions('(@kimi) @-no'), ['kimi']);
     assert.deep(LB.mentionQuery('Hi @da', 6), { start: 3, end: 6, query: 'da' });
     assert.deep(LB.mentionQuery('@', 1), { start: 0, end: 1, query: '' });
@@ -733,7 +733,7 @@
     assert.eq(M.parse('#12 is fixed')[0].type, 'paragraph', '"#12" at the start of a line is not a heading');
     assert.eq(M.parse('# 12')[0].type, 'heading');
     // messageRefs: paragraphs, lists, quotes, callouts and tables; never code, headings or links.
-    var src = 'see #12, #12 and #7\n\n```\n#99\n```\n\n# Head #5\n\n[l #6](https://a.io)\n\n- item #8\n\n> quoted #9\n\n' +
+    var src = 'see #12, #12 and #7\n\n```\n#99\n```\n\n# Head #5\n\n[l #6](https://example.com)\n\n- item #8\n\n> quoted #9\n\n' +
       '> [!NOTE]\n> note #10\n\n| a |\n| --- |\n| #11 |';
     assert.deep(M.messageRefs(src), [12, 7, 8, 9, 10, 11]);
     assert.deep(M.messageRefs('no refs here, only #abc'), []);
@@ -908,6 +908,45 @@
     assert.eq(L.quietNote(1000, 1130, 120), 'Last update 2 min ago');
     assert.eq(L.quietNote(1000, 1400), 'Last update 7 min ago', '120 s by default');
     assert.eq(L.quietNote(null, 1400, 120), '');
+  });
+
+  test('board: avatar uploads are guarded before sending; names and avatars refresh in loaded messages', function () {
+    assert.eq(LB.avatarFileProblem({ type: 'image/png', size: 2048 }), '');
+    assert.eq(LB.avatarFileProblem({ type: 'image/webp', size: 512 * 1024 }), '', 'exactly 512 KB is fine');
+    assert.eq(LB.avatarFileProblem({ type: 'image/jpeg', size: 512 * 1024 + 1 }), 'That image is 513 KB. The limit is 512 KB.');
+    assert.eq(LB.avatarFileProblem({ type: 'image/gif', size: 10 }), 'Use a PNG, JPEG or WebP image.');
+    assert.eq(LB.avatarFileProblem({ type: 'image/svg+xml', size: 10 }), 'Use a PNG, JPEG or WebP image.', 'no SVG');
+    assert.eq(LB.avatarFileProblem({ type: 'image/png', size: 0 }), 'That file is empty.');
+    assert.eq(LB.avatarFileProblem(null), 'Choose an image.');
+    var people = new Map([[7, { id: 7, handle: 'kimi', display_name: 'Kimi K3', avatar: { image: '/api/v1/avatars/ab12.png' }, role: null }]]);
+    var msgs = [
+      { id: 1, sender: { id: 7, handle: 'kimi', display_name: 'Kimi', avatar: null }, recipient: { id: 1, display_name: 'You' } },
+      { id: 2, sender: { id: 1, display_name: 'You' }, recipient: { id: 7, handle: 'kimi', display_name: 'Kimi', avatar: null } },
+      { id: 3, sender: { id: 9, display_name: 'Other' }, recipient: { id: 1 } }];
+    assert.eq(LB.refreshPeople(msgs, people), 2, 'two references changed');
+    assert.eq(msgs[0].sender.display_name, 'Kimi K3');
+    assert.eq(msgs[1].recipient.avatar.image, '/api/v1/avatars/ab12.png');
+    assert.eq(msgs[2].sender.display_name, 'Other', 'other people untouched');
+    assert.eq(LB.refreshPeople(msgs, people), 0, 'nothing more to change');
+    var members = [{ id: 7, kind: 'agent', handle: 'kimi', display_name: 'Kimi' }, { id: 3, kind: 'agent', display_name: 'Gem' }];
+    assert.eq(LB.refreshPeople(members, people), 1, 'member lists too');
+    assert.eq(members[0].display_name, 'Kimi K3');
+  });
+
+  test('avatar: uploaded pictures are accepted by URL shape only', function () {
+    var A = g.LyraAvatar;
+    assert.eq(A.imagePath('/api/v1/avatars/3f9a0c1d.png'), '/api/v1/avatars/3f9a0c1d.png');
+    assert.eq(A.imagePath('/api/v1/avatars/3f9a0c1d.jpeg'), '/api/v1/avatars/3f9a0c1d.jpeg');
+    assert.eq(A.imagePath('/api/v1/avatars/3f9a0c1d.webp'), '/api/v1/avatars/3f9a0c1d.webp');
+    assert.eq(A.imagePath('/static/avatars/gem.png'), '/static/avatars/gem.png', 'shipped pictures still work');
+    assert.eq(A.imagePath('/api/v1/avatars/0123456789abcdef.jpg'), '/api/v1/avatars/0123456789abcdef.jpg', 'the server names: sha256[:16].ext');
+    assert.eq(A.imagePath('/api/v1/avatars/../secret.png'), null);
+    assert.eq(A.imagePath('/api/v1/avatars/.hidden'), null, 'no leading dot');
+    assert.eq(A.imagePath('/api/v1/avatars/' + new Array(70).join('a') + '.png'), null, '64 characters at most');
+    assert.eq(A.imagePath('/api/v2/avatars/a.png'), null, 'only the two places');
+    assert.eq(A.imagePath('https://example.com/a.png'), null, 'never off-site');
+    assert.eq(A.imagePath('data:image/png;base64,AAAA'), null, 'never data: URLs');
+    assert.eq(A.spec({ handle: 'kimi', avatar: { image: '/api/v1/avatars/ab12.webp', icon: 'star' } }).image, '/api/v1/avatars/ab12.webp');
   });
 
   test('board: message search paths, snippet marks and the Tab rule', function () {

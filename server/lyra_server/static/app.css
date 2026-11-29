@@ -1042,6 +1042,30 @@ dialog.help { padding: 1.1rem 1.2rem; }
   overflow-wrap: anywhere; }
 dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-color: var(--bad); }
 
+/* Stage 5C: Edit name & avatar. A live preview, icon and color swatches (radio groups), a picture. */
+.avatar-sheet { width: min(460px, calc(100vw - 2rem)); }
+.av-preview { display: flex; align-items: center; gap: .8rem; padding: .6rem .7rem; border: 1px solid var(--line);
+  border-radius: 12px; background: var(--bg); }
+.av-preview-face { display: inline-grid; place-items: center; flex: none; }
+.av-preview-text { display: grid; min-width: 0; }
+.av-preview-text strong { font-size: 1rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.av-preview-text .muted { font-size: .8rem; }
+.av-field { border: 0; margin: 0; padding: 0; display: grid; gap: .35rem; min-width: 0; }
+.av-field legend { font-size: .82rem; color: var(--muted); padding: 0; margin-bottom: .3rem; }
+.av-swatches { display: flex; flex-wrap: wrap; gap: .35rem; }
+.av-swatches.is-muted { opacity: .55; }                       /* a picture covers the icon */
+.av-swatch { width: 34px; height: 34px; min-height: 0; padding: 0; display: inline-grid; place-items: center;
+  border-radius: 50%; border: 1px solid var(--line-strong); background: var(--card); color: var(--text); font-size: .95rem; }
+.av-swatch:hover { border-color: var(--accent); }
+.av-swatch[aria-checked="true"] { box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--accent); border-color: transparent; }
+.av-icon span { line-height: 1; }
+.av-swatch.is-custom { outline: 1px dashed var(--muted); outline-offset: 2px; }   /* a value outside the presets */
+.av-color { border-color: transparent; }
+.av-color.is-auto { background: conic-gradient(#3f37c9, #0f6e66, #b4233c, #08704f, #1d4fd8, #7b2cbf, #3f37c9);
+  opacity: .85; }
+.av-image-row { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .6rem; }
+.av-image-row .note { flex-basis: 100%; }
+
 /* ============================================================================
    10. Small screens, touch, motion
    ============================================================================ */
@@ -1076,6 +1100,7 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
     background: rgba(15, 17, 20, .72); }
   .icon-btn, .conv-pin { width: 44px; height: 44px; }
   .conv-expand { height: 44px; min-width: 44px; justify-content: center; }
+  .av-swatch { width: 44px; height: 44px; }
   .conv-more { min-height: 44px; }
   .load-earlier, .latest-pill { min-height: 44px; }
   .quote { display: flex; align-items: center; min-height: 36px; }

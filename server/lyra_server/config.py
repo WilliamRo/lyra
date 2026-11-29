@@ -105,6 +105,7 @@ class Settings:
   session_idle_hours: int = 12
   max_body_bytes: int = 65536
   max_attachment_bytes: int = 10 * 1024 * 1024
+  max_avatar_bytes: int = 512 * 1024
   max_attachments_per_message: int = 4
   orphan_attachment_ttl_sec: int = 3600
   max_message_chars: int = 16000
@@ -131,6 +132,10 @@ class Settings:
   @property
   def attachments_path(self):
     return self.data_path / 'attachments'
+
+  @property
+  def avatars_path(self):
+    return self.data_path / 'avatars'
 
   @property
   def tls(self):

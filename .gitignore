@@ -13,3 +13,7 @@ venv/
 *.db
 *.db-*
 .DS_Store
+
+# Avatar images are operator data: upload them (POST /api/v1/admin/principals/<id>/avatar,
+# stored in <data_dir>/avatars/) or keep local files here; none are tracked.
+server/lyra_server/static/avatars/*.png

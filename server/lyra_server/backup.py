@@ -4,6 +4,7 @@
 
 from datetime import datetime
 import hashlib
+import json
 import os
 import re
 import tempfile
@@ -40,6 +41,38 @@ def _asset_path(root, rel):
   path = (root / rel).resolve()
   path.relative_to(root.resolve())
   return path
+
+
+AVATAR_PREFIX = '/api/v1/avatars/'
+AVATAR_NAME_RE = re.compile(r'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}')
+AVATAR_HASHED_RE = re.compile(r'([0-9a-f]{16})\.(?:png|jpg|webp)')
+
+
+def _avatar_names(conn):
+  """Leaf names of the <data_dir>/avatars/ files that principals point at.
+
+  Schemas before v5 have no principals.avatar column, so they have no avatar files.
+  """
+  if 'avatar' not in {r[1] for r in conn.execute('PRAGMA table_info(principals)')}:
+    return []
+  names = set()
+  for (raw,) in conn.execute("SELECT avatar FROM principals WHERE avatar LIKE ?", (f'%{AVATAR_PREFIX}%',)):
+    try:
+      image = json.loads(raw).get('image')
+    except (ValueError, AttributeError):
+      continue
+    name = image[len(AVATAR_PREFIX):] if isinstance(image, str) and image.startswith(AVATAR_PREFIX) else ''
+    if AVATAR_NAME_RE.fullmatch(name) and '..' not in name:
+      names.add(name)
+  return sorted(names)
+
+
+def _check_avatar(name, data):
+  if not AVATAR_NAME_RE.fullmatch(name) or '..' in name:
+    raise ValueError('invalid avatar name in backup')
+  hashed = AVATAR_HASHED_RE.fullmatch(name)
+  if hashed and hashlib.sha256(data).hexdigest()[:16] != hashed.group(1):
+    raise ValueError('avatar backup checksum mismatch')
 
 
 def _verify(data, digest):
@@ -90,6 +123,15 @@ def backup(db_path, out=None, keep=14):
     for asset in assets:
       if asset[0] in bound:
         pack(*asset)
+    # Uploaded avatars live next to the database; keep the ones principals use (missing files
+    # already 404 and are skipped).
+    dst.execute('CREATE TABLE backup_avatar_bytes (name TEXT PRIMARY KEY, content BLOB NOT NULL)')
+    for name in _avatar_names(dst):
+      path = db_path.parent / 'avatars' / name
+      if path.is_file():
+        data = path.read_bytes()
+        _check_avatar(name, data)
+        dst.execute('INSERT INTO backup_avatar_bytes VALUES (?, ?)', (name, data))
     dst.commit()
     ok = dst.execute('PRAGMA integrity_check').fetchone()[0]
     if ok != 'ok':
@@ -125,9 +167,21 @@ def restore(src, db_path, force=False):
   if src.resolve() == db_path.resolve():
     raise ValueError('restore target must differ from the snapshot')
   db_path.parent.mkdir(parents=True, exist_ok=True)
-  with tempfile.TemporaryDirectory(dir=db_path.parent) as work:
+  work = tempfile.mkdtemp(dir=db_path.parent)
+  keep_work = False
+  try:
     staged = Path(work) / 'restore.sqlite'
-    shutil.copy2(src, staged)
+    # i. Stage through SQLite's backup API, not a file copy: a source in WAL mode (for example a
+    #    displaced lyra.replaced-<stamp> with its -wal) keeps the rows committed in its WAL.
+    reader = sqlite3.connect(f'file:{src}?mode=ro', uri=True)
+    writer = sqlite3.connect(str(staged))
+    try:
+      reader.backup(writer)
+      writer.execute('PRAGMA journal_mode=DELETE')
+      writer.commit()
+    finally:
+      writer.close()
+      reader.close()
     staged_db = sqlite3.connect(str(staged))
     try:
       packed = staged_db.execute("SELECT 1 FROM sqlite_master WHERE name='backup_image_bytes'").fetchone()
@@ -143,23 +197,105 @@ def restore(src, db_path, force=False):
         with tempfile.NamedTemporaryFile(dir=work, delete=False) as image:
           image.write(row[0])
         os.replace(image.name, target)
-      if packed:
-        staged_db.execute('DROP TABLE backup_image_bytes')
+      avatars = staged_db.execute("SELECT 1 FROM sqlite_master WHERE name='backup_avatar_bytes'").fetchone()
+      staged_avatars = []
+      if avatars:
+        # i. Stage and check every avatar first; nothing in <data_dir>/avatars/ changes until the
+        #    database swap below, which rolls these files back if it fails.
+        root = db_path.parent / 'avatars'
+        for name, content in staged_db.execute('SELECT name, content FROM backup_avatar_bytes'):
+          _check_avatar(name, content)
+          with tempfile.NamedTemporaryFile(dir=work, delete=False) as image:
+            image.write(content)
+          staged_avatars.append((Path(image.name), root / name))
+      if packed or avatars:
+        for table, present in (('backup_image_bytes', packed), ('backup_avatar_bytes', avatars)):
+          if present:
+            staged_db.execute(f'DROP TABLE {table}')
         staged_db.commit()
         staged_db.execute('VACUUM')
     finally:
       staged_db.close()
-    _install_restored(staged, db_path)
+    try:
+      _install_with_avatars(staged, db_path, staged_avatars, Path(work))
+    except RollbackIncomplete:
+      keep_work = True                   # it holds the only copies of the files not put back
+      raise
+  finally:
+    # Post-commit (or post-rollback) cleanup only: it never raises, so it can neither undo a
+    # committed restore nor report one as failed.
+    if not keep_work:
+      try:
+        shutil.rmtree(work, ignore_errors=True)
+      except OSError:
+        pass
   return {'restored': str(db_path), 'rows': row_counts(db_path)}
 
 
+class RollbackIncomplete(RuntimeError):
+  """A failed restore could not put every file back; the work directory keeps their copies."""
+
+
+def _install_with_avatars(staged, db_path, avatars, work):
+  """Install the restored avatar files, then the database, as one step.
+
+  Until the database swap commits, any failure puts the avatar files back as they were
+  (operator-named files are mutable; the replaced copies wait in `work`) and re-raises.
+  Once it commits nothing here rolls back: the aside copies are left for the caller's cleanup.
+  """
+  undo = []
+  try:
+    for i, (src, target) in enumerate(avatars):
+      target.parent.mkdir(mode=0o700, exist_ok=True)
+      aside = None
+      if target.exists():
+        aside = work / f'avatar-aside-{i}'
+        os.replace(target, aside)
+      undo.append((target, aside))
+      os.replace(src, target)
+    _install_restored(staged, db_path)
+  except BaseException as exc:
+    stuck = []
+    for target, aside in reversed(undo):
+      try:
+        if aside is not None:
+          os.replace(aside, target)
+        else:
+          target.unlink(missing_ok=True)
+      except OSError:
+        stuck.append(str(target))
+    if stuck:
+      raise RollbackIncomplete(f'restore failed and could not put back {", ".join(stuck)}; '
+                               f'their previous copies are kept in {work}') from exc
+    raise
+
+
 def _install_restored(staged, db_path):
-  if db_path.exists():
-    aside = db_path.with_suffix(f'.replaced-{datetime.now().strftime("%Y%m%d-%H%M%S")}')
-    shutil.move(str(db_path), str(aside))
-    for ext in ('-wal', '-shm'):
-      side = Path(str(db_path) + ext)
-      if side.exists():
-        side.unlink()
-  os.chmod(staged, 0o600)
-  os.replace(staged, db_path)
+  """Swap the staged database in.
+
+  The current database and its -wal/-shm sidecars move aside together, so
+  `<name>.replaced-<stamp>` stays a complete recovery copy that opens with its committed WAL
+  data. Every move happens inside the rollback: until the swap commits, any failure (including a
+  sidecar move) moves them all back to their original paths and re-raises.
+  """
+  exts = ('', '-wal', '-shm')
+  moved = []
+  try:
+    if any(Path(str(db_path) + ext).exists() for ext in exts):
+      stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+      aside, n = db_path.with_suffix(f'.replaced-{stamp}'), 1
+      while any(Path(str(aside) + ext).exists() for ext in exts):
+        n += 1
+        aside = db_path.with_suffix(f'.replaced-{stamp}-{n}')
+      for ext in exts:
+        src = Path(str(db_path) + ext)
+        if src.exists():
+          dst = Path(str(aside) + ext)
+          shutil.move(str(src), str(dst))
+          moved.append((src, dst))
+    os.chmod(staged, 0o600)
+    os.replace(staged, db_path)
+  except BaseException:
+    for src, dst in reversed(moved):
+      shutil.move(str(dst), str(src))
+    raise

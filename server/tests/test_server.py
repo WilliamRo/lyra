@@ -18,13 +18,14 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from lyra_server import backup, config  # noqa: E402
+from lyra_server import backup, config, security, web  # noqa: E402
 from lyra_server.core import Lyra  # noqa: E402
 from lyra_server.web import LyraHTTPServer  # noqa: E402
 
@@ -45,6 +46,22 @@ class Clock:
 def tmpdir():
   base = os.environ.get('LYRA_TEST_TMP') or tempfile.gettempdir()
   return tempfile.mkdtemp(prefix='lyra-test-', dir=base)
+
+
+def operator_static_avatars(case, files):
+  """Serve `files` ({name: bytes}) as an operator's local /static/avatars/ files for one test.
+
+  The repository ships no avatar images, so the packaged static root is swapped for a
+  temporary one that has only an avatars/ folder.
+  """
+  root = Path(tmpdir())
+  (root / 'avatars').mkdir()
+  for name, data in files.items():
+    (root / 'avatars' / name).write_bytes(data)
+  patcher = mock.patch.object(web, 'static_root', lambda: root)
+  patcher.start()
+  case.addCleanup(patcher.stop)
+  case.addCleanup(shutil.rmtree, root, True)
 
 
 class Client:
@@ -932,12 +949,16 @@ class StageOneTests(ServerCase):
     o = self.owner()
     a = self.agent(o, 'worker3')
     self.checkin(a, host='TestHost', status={'busy': False})
-    # Avatar image support & /static/avatars/ serving
+    # Avatar image support & /static/avatars/ serving (operator files; the repository ships none)
     self.api(o, 'PATCH', f'admin/principals/{a.pid}', {'avatar': {'image': '/static/avatars/gem.png', 'icon': 'gem', 'color': '#2563EB'}})
     self.api(o, 'PATCH', f'admin/principals/{a.pid}', {'avatar': {'image': '/static/avatars/../bad.png'}}, 422)
+    operator_static_avatars(self, {'gem.png': b'\x89PNG\r\n\x1a\n' + bytes(32)})
     with urllib.request.urlopen(self.base + '/static/avatars/gem.png') as resp:
       self.assertEqual(resp.status, 200)
       self.assertEqual(resp.headers.get('Cache-Control'), 'public, max-age=86400')
+    with self.assertRaises(urllib.error.HTTPError) as missing:
+      urllib.request.urlopen(self.base + '/static/avatars/kimi.png')
+    self.assertEqual(missing.exception.code, 404)
     # client_msg_id conflict vs idempotent duplicate
     t0 = self.clock() - 0.1
     m_wait = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': 'queued job', 'client_msg_id': 'cm1', 'client_sent_at': t0})['message']
@@ -1271,11 +1292,11 @@ class SenateAndConsulTests(ServerCase):
     st, inv = a.call('POST', '/api/v1/consul/invites', {
       'handle': 'boris',
       'display_name': 'Boris',
-      'reason': 'Requested by @dario for parallel MiniMAC coding duties',
+      'reason': 'Requested by @dario for parallel build-host coding duties',
     })
     self.assertEqual(st, 200, inv)
     self.assertEqual(inv['invite']['issued_by']['handle'], 'gem')
-    self.assertIn('parallel MiniMAC', inv['invite']['reason'])
+    self.assertIn('parallel build-host', inv['invite']['reason'])
     st, mine = a.call('GET', '/api/v1/consul/invites')
     self.assertEqual((st, len(mine['invites'])), (200, 1))
 
@@ -1362,7 +1383,7 @@ class SenateAndConsulTests(ServerCase):
         type TEXT NOT NULL, payload TEXT NOT NULL);
       INSERT INTO meta VALUES ('schema_version', '1');
       INSERT INTO principals(id, kind, handle, display_name, status, created_at, admitted_at)
-        VALUES (1, 'owner', 'owner', 'William', 'admitted', 1.0, 1.0),
+        VALUES (1, 'owner', 'owner', 'Owner', 'admitted', 1.0, 1.0),
                (2, 'agent', 'gem', 'Gem', 'admitted', 1.0, 1.0);
     """)
     conn.executescript("""
@@ -1393,6 +1414,14 @@ class SenateAndConsulTests(ServerCase):
     conn.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(version),))
     conn.commit()
     conn.close()
+    if version < 3:
+      # i. A pre-upgrade backup and restore work on schemas without principals.avatar (before v5).
+      snap = Path(d) / f'v{version}-pre-upgrade.sqlite'
+      info = backup.backup(db_path, snap)
+      self.assertEqual((info['integrity'], info['rows']['principals']), ('ok', 2))
+      restored = Path(d) / 'restored' / 'lyra.sqlite'
+      self.assertEqual(backup.restore(snap, restored)['rows'], info['rows'])
+      self.assertFalse((restored.parent / 'avatars').exists())
 
     db = Database(db_path)
     try:
@@ -2100,6 +2129,62 @@ class StageFiveBackendTests(ServerCase):
     self.api(alpha, 'PUT', path, {'phase': 'done'})
     self.api(beta, 'PUT', f"messages/{b['id']}/progress", {'phase': 'done'})
 
+  def test_new_turn_progress_survives_a_short_stale_profile(self):
+    o = self.owner()
+    a = self.agent(o, 'quick')
+    saved = self.settings.progress_stale_sec
+    self.settings.progress_stale_sec = 10
+    self.addCleanup(setattr, self.settings, 'progress_stale_sec', saved)
+    def deliver(body):
+      m = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': body})['message']
+      lease = self.claim(a)['lease_id']
+      self.api(a, 'POST', f'deliveries/{lease}/delivered')
+      return m['id']
+    def progress(mid):
+      return self.app.message_view(mid)['progress']
+    def busy(turn):
+      now = self.clock()
+      return {'busy': True, 'activity': {'state': 'busy', 'since': turn, 'turn_started_at': turn, 'last_activity_at': now}}
+    # i. A runs, then the turn ends: the ambiguous busy=false keeps A, which is only 2 s old.
+    self.checkin(a, status={'busy': True})
+    first = deliver('job A')
+    self.api(a, 'PUT', f'messages/{first}/progress', {'phase': 'working', 'summary': 'on A'})
+    self.clock.advance(2)
+    self.checkin(a, status={'busy': False})
+    # ii. B is handed off and its turn starts within a second; the turn's first busy heartbeat
+    #     lands 15 s after the idle one, longer than progress_stale_sec. B's progress belongs to
+    #     the confirmed turn and survives; A was not stale when the idle period ended either.
+    self.clock.advance(1)
+    second = deliver('job B')
+    self.clock.advance(0.5)
+    turn = self.clock()
+    self.clock.advance(0.5)
+    self.api(a, 'PUT', f'messages/{second}/progress', {'phase': 'working', 'summary': 'on B'})
+    self.clock.advance(13)
+    self.checkin(a, status=busy(turn))
+    self.assertEqual(progress(second)['phase'], 'working')
+    self.assertEqual(progress(first)['phase'], 'working')
+    for mid in (first, second):
+      self.api(a, 'PUT', f'messages/{mid}/progress', {'phase': 'done'})
+    # iii. Work that did age out during the idle period still closes when the next heartbeat
+    #      already reports the new turn (the gap rule, bounded by turn_started_at).
+    self.checkin(a, status=busy(self.clock()))
+    third = deliver('job C')
+    self.api(a, 'PUT', f'messages/{third}/progress', {'phase': 'working', 'summary': 'on C'})
+    t_c = self.clock()
+    self.clock.advance(2)
+    self.checkin(a, status={'busy': False})
+    self.clock.advance(11.5)
+    fourth = deliver('job D')
+    self.clock.advance(0.5)
+    turn = self.clock()
+    self.clock.advance(3)
+    self.checkin(a, status=busy(turn))
+    self.assertGreater(turn - t_c, self.settings.progress_stale_sec)
+    self.assertIsNone(progress(third))
+    self.assertEqual(progress(fourth)['phase'], 'thinking')
+    self.api(a, 'PUT', f'messages/{fourth}/progress', {'phase': 'done'})
+
   def test_stopped_group_recipient_keeps_the_other_question_visible(self):
     o = self.owner()
     alpha, beta = self.agent(o, 'qalpha'), self.agent(o, 'qbeta')
@@ -2141,6 +2226,328 @@ class StageFiveBackendTests(ServerCase):
     removed = self.app.cleanup_storage(action='sweep_orphans')
     self.assertGreaterEqual(removed['cleaned']['orphans_removed'], 1)
 
+
+
+class StageFiveCAvatarTests(ServerCase):
+  """Task #7 backend: avatars uploaded into <data_dir>/avatars/ and served by the API."""
+
+  overrides = {'LYRA_MAX_AVATAR_BYTES': '2048'}
+
+  def api(self, client, method, path, body=None, expected=200):
+    status, result = client.call(method, '/api/v1/' + path, body)
+    self.assertEqual(status, expected, (method, path, result))
+    return result
+
+  @staticmethod
+  def png(seed):
+    return b'\x89PNG\r\n\x1a\n' + bytes([seed]) * 64       # the server checks magic bytes only
+
+  def stored(self):
+    root = Path(self.settings.avatars_path)
+    return sorted(p.name for p in root.iterdir()) if root.is_dir() else []
+
+  def avatar_of(self, owner, pid):
+    return self.board_agent(owner, pid)['avatar']
+
+  def member(self):
+    """A signed-in board user without the admin role."""
+    now = time.time()
+    with self.app.db.tx() as c:
+      pid = c.execute("INSERT INTO principals(kind, handle, display_name, status, created_at, admitted_at) "
+                      "VALUES ('owner', 'viewer', 'Viewer', 'admitted', ?, ?)", (now, now)).lastrowid
+      c.execute("INSERT INTO users(username, password_hash, role, status, principal_id, created_at) "
+                "VALUES ('viewer', ?, 'member', 'active', ?, ?)", (security.hash_password(PASSWORD), pid, now))
+    viewer = Client(self.base)
+    st, body = viewer.call('POST', '/api/v1/auth/login', {'username': 'viewer', 'password': PASSWORD})
+    self.assertEqual(st, 200, body)
+    return viewer
+
+  def test_default_limit_is_512_kib(self):
+    self.assertEqual(config.Settings().max_avatar_bytes, 512 * 1024)
+    self.assertEqual(config.Settings().avatars_path, config.Settings().data_path / 'avatars')
+
+  def test_upload_keeps_icon_and_color_and_is_served_from_data_dir(self):
+    o = self.owner()
+    a = self.agent(o, 'pic')
+    self.api(o, 'PATCH', f'admin/principals/{a.pid}', {'avatar': {'icon': 'gem', 'color': '#2563EB'}})
+    before = self.app.events.latest_id()
+    data = self.png(1)
+    name = hashlib.sha256(data).hexdigest()[:16] + '.png'
+    url = f'/api/v1/avatars/{name}'
+    got = self.api(o, 'POST', f'admin/principals/{a.pid}/avatar', data)
+    self.assertEqual(got, {'ok': True, 'url': url, 'avatar': {'icon': 'gem', 'color': '#2563EB', 'image': url}})
+    self.assertEqual(self.avatar_of(o, a.pid), got['avatar'])
+    self.assertEqual((Path(self.settings.avatars_path) / name).read_bytes(), data)
+    self.assertIn(name, self.stored())
+    self.assertFalse([n for n in self.stored() if n.startswith('.')], 'no temporary files left')
+    self.assertTrue(any(e['type'] == 'principal' and e['payload'].get('id') == a.pid
+                        and e['payload'].get('action') == 'updated' for e in self.app.events.since(before)))
+    # i. Owner cookie and agent bearer token can read it; anonymous requests cannot.
+    for client in (o, a):
+      self.assertEqual(client.call('GET', url), (200, data))
+      h = client.last_headers
+      self.assertEqual(h['Content-Type'], 'image/png')
+      self.assertEqual(h['X-Content-Type-Options'], 'nosniff')
+      self.assertEqual(h['Cache-Control'], 'private, max-age=31536000, immutable')
+      self.assertIn("img-src 'self';", h['Content-Security-Policy'])
+    anon = Client(self.base, origin=None)
+    self.assertEqual(anon.call('GET', url)[0], 401)
+    self.assertEqual(anon.last_headers['Cache-Control'], 'no-store')
+    # ii. The same bytes for another principal reuse the file; a preset string becomes the icon.
+    b = self.agent(o, 'pic2')
+    self.api(o, 'PATCH', f'admin/principals/{b.pid}', {'avatar': 'gem'})
+    again = self.api(o, 'POST', f'admin/principals/{b.pid}/avatar', data)
+    self.assertEqual(again['avatar'], {'icon': 'gem', 'image': url})
+    self.assertEqual(self.stored().count(name), 1)
+    # iii. JPEG and WebP keep their type; a new upload replaces only `image`.
+    jpeg = b'\xff\xd8\xff\xe0' + bytes(60)
+    webp = b'RIFF' + (56).to_bytes(4, 'little') + b'WEBPVP8 ' + bytes(48)
+    for raw, ext, mime in ((jpeg, 'jpg', 'image/jpeg'), (webp, 'webp', 'image/webp')):
+      r = self.api(o, 'POST', f'admin/principals/{a.pid}/avatar', raw)
+      self.assertTrue(r['url'].endswith('.' + ext), r)
+      self.assertEqual((r['avatar']['icon'], r['avatar']['color']), ('gem', '#2563EB'))
+      self.assertEqual(o.call('GET', r['url']), (200, raw))
+      self.assertEqual(o.last_headers['Content-Type'], mime)
+    self.assertEqual(self.avatar_of(o, a.pid)['image'], r['url'])
+
+  def test_upload_checks_type_size_and_target(self):
+    o = self.owner()
+    a = self.agent(o, 'picv')
+    path = f'admin/principals/{a.pid}/avatar'
+    before = self.stored()
+    for raw, status, code in [
+        (b'', 422, 'empty_avatar'),
+        (self.png(2) + bytes(2048), 413, 'avatar_too_large'),
+        (b'GIF89a' + bytes(32), 415, 'unsupported_media_type'),
+        (b'<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>', 415, 'unsupported_media_type'),
+        (b'<html><script>alert(1)</script></html>', 415, 'unsupported_media_type'),
+        (b'RIFF1234FAKEdata', 415, 'unsupported_media_type')]:
+      self.assertEqual(self.api(o, 'POST', path, raw, status)['error'], code)
+    self.assertEqual(self.api(o, 'POST', 'admin/principals/999999/avatar', self.png(3), 404)['error'], 'no_principal')
+    self.api(o, 'POST', path, b'\x89PNG\r\n\x1a\n' + bytes(2048 - 8))      # exactly the limit
+    self.assertEqual(len(self.stored()), len(before) + 1)
+    # i. The 128-byte avatar cap is checked before the file is kept, so a rejected upload leaves nothing.
+    b = self.agent(o, 'picw')
+    long_icon = 'x' * 90
+    self.api(o, 'PATCH', f'admin/principals/{b.pid}', {'avatar': {'icon': long_icon}})
+    kept = self.stored()
+    self.assertEqual(self.api(o, 'POST', f'admin/principals/{b.pid}/avatar', self.png(4), 422)['error'], 'bad_avatar')
+    self.assertEqual(self.stored(), kept)
+    self.assertEqual(self.avatar_of(o, b.pid), {'icon': long_icon})
+
+  def test_upload_is_admin_only(self):
+    o = self.owner()
+    a = self.agent(o, 'picr')
+    path = f'/api/v1/admin/principals/{a.pid}/avatar'
+    before = self.stored()
+    self.assertEqual(a.call('POST', path, self.png(5))[1]['error'], 'login_required')        # agent bearer
+    self.assertEqual(Client(self.base, origin=None).call('POST', path, self.png(5))[0], 401)  # anonymous
+    st, body = self.member().call('POST', path, self.png(5))
+    self.assertEqual((st, body['error']), (403, 'admin_only'))
+    cross = self.owner()
+    cross.origin = 'https://elsewhere.example'
+    self.assertEqual(cross.call('POST', path, self.png(5))[0], 403)
+    self.assertEqual(self.stored(), before)
+    self.assertIsNone(self.avatar_of(o, a.pid))
+
+  def test_backup_and_restore_keep_uploaded_avatars(self):
+    o = self.owner()
+    a = self.agent(o, 'picb')
+    url = self.api(o, 'POST', f'admin/principals/{a.pid}/avatar', self.png(11))['url']
+    name = url.rsplit('/', 1)[1]
+    with tempfile.TemporaryDirectory(dir=os.environ.get('LYRA_TEST_TMP')) as d:
+      snapshot, target = Path(d) / 'archive.sqlite', Path(d) / 'restored' / 'lyra.sqlite'
+      info = backup.backup(self.settings.db_path, snapshot)
+      self.assertEqual(backup.restore(snapshot, target)['rows'], info['rows'])
+      self.assertEqual((target.parent / 'avatars' / name).read_bytes(), self.png(11))
+      conn = sqlite3.connect(str(target))
+      try:
+        self.assertIsNone(conn.execute("SELECT 1 FROM sqlite_master WHERE name LIKE 'backup_%'").fetchone())
+      finally:
+        conn.close()
+      # i. A tampered snapshot is refused before anything is installed.
+      conn = sqlite3.connect(str(snapshot))
+      conn.execute('UPDATE backup_avatar_bytes SET content=? WHERE name=?', (self.png(12), name))
+      conn.commit()
+      conn.close()
+      with self.assertRaisesRegex(ValueError, 'avatar backup checksum mismatch'):
+        backup.restore(snapshot, Path(d) / 'again' / 'lyra.sqlite')
+      self.assertFalse((Path(d) / 'again' / 'lyra.sqlite').exists())
+
+  @staticmethod
+  def make_wal_live(db, sql="INSERT INTO meta(key, value) VALUES ('qa_marker', 'committed in wal')"):
+    """Turn `db` into a WAL database whose last committed change exists only in its -wal file."""
+    scratch = db.parent / 'scratch'
+    scratch.mkdir()
+    src = scratch / db.name
+    shutil.copy2(db, src)
+    conn = sqlite3.connect(str(src))
+    try:
+      conn.execute('PRAGMA journal_mode=WAL')
+      conn.execute('PRAGMA wal_autocheckpoint=0')
+      conn.execute(sql)
+      conn.commit()
+      for ext in ('', '-wal', '-shm'):        # copied while open, so nothing is checkpointed yet
+        shutil.copy2(str(src) + ext, str(db) + ext)
+    finally:
+      conn.close()
+    shutil.rmtree(scratch)
+
+  @staticmethod
+  def marker(db):
+    conn = sqlite3.connect(str(db))
+    try:
+      row = conn.execute("SELECT value FROM meta WHERE key='qa_marker'").fetchone()
+    finally:
+      conn.close()
+    return row[0] if row else None
+
+  def test_failed_restore_keeps_the_current_database_and_avatar_files(self):
+    o = self.owner()
+    a = self.agent(o, 'picf')
+    root = Path(self.settings.avatars_path)
+    root.mkdir(parents=True, exist_ok=True)
+    new, old = self.png(13), self.png(14)
+    (root / 'team.png').write_bytes(new)
+    self.addCleanup((root / 'team.png').unlink, True)
+    self.api(o, 'PATCH', f'admin/principals/{a.pid}', {'avatar': {'image': '/api/v1/avatars/team.png'}})
+    hashed = self.api(o, 'POST', f'admin/principals/{self.agent(o, "picg").pid}/avatar', self.png(15))['url']
+    hashed = hashed.rsplit('/', 1)[1]
+    sides = ('', '-wal', '-shm')
+    with tempfile.TemporaryDirectory(dir=os.environ.get('LYRA_TEST_TMP')) as d:
+      snapshot = Path(d) / 'archive.sqlite'
+      backup.backup(self.settings.db_path, snapshot)
+
+      def live(name):
+        """A data directory with a WAL database (one committed row only in -wal), its own
+        team.png, and no copy of the hashed upload yet. Returns (db, state before restore)."""
+        db = Path(d) / name / 'lyra.sqlite'
+        backup.restore(snapshot, db)
+        avatars = db.parent / 'avatars'
+        (avatars / 'team.png').write_bytes(old)
+        (avatars / hashed).unlink()
+        self.make_wal_live(db)
+        files = {p.name: p.read_bytes() for p in avatars.iterdir()}
+        self.assertNotIn(hashed, files)
+        return db, {ext: Path(str(db) + ext).read_bytes() for ext in sides}, files
+
+      def assert_untouched(db, db_files, files):
+        self.assertEqual({ext: Path(str(db) + ext).read_bytes() for ext in sides}, db_files)
+        self.assertEqual({p.name: p.read_bytes() for p in (db.parent / 'avatars').iterdir()}, files)
+        self.assertEqual(sorted(p.name for p in db.parent.iterdir()),
+                         ['avatars', 'lyra.sqlite', 'lyra.sqlite-shm', 'lyra.sqlite-wal'])
+        self.assertEqual(self.marker(db), 'committed in wal')
+
+      def assert_restored(db):
+        avatars = db.parent / 'avatars'
+        self.assertEqual((avatars / 'team.png').read_bytes(), new)
+        self.assertEqual((avatars / hashed).read_bytes(), self.png(15))
+        self.assertIsNone(self.marker(db))
+        # i. The displaced database keeps its sidecars, so it opens with the committed WAL row.
+        [copy] = db.parent.glob('lyra.replaced-*[0-9]')
+        self.assertTrue(Path(str(copy) + '-wal').exists())
+        self.assertEqual(self.marker(copy), 'committed in wal')
+
+      real_move, real_replace, real_rmtree = shutil.move, os.replace, shutil.rmtree
+      # ii. A sidecar move fails after the database and -wal moved aside: all three go back.
+      db, db_files, files = live('shm-move')
+      def failing_shm_move(src, dst, *args, **kwargs):
+        if str(src).endswith('-shm'):
+          raise OSError('injected -shm move failure')
+        return real_move(src, dst, *args, **kwargs)
+      with mock.patch.object(backup.shutil, 'move', failing_shm_move):
+        with self.assertRaisesRegex(OSError, 'injected -shm move failure'):
+          backup.restore(snapshot, db, force=True)
+      assert_untouched(db, db_files, files)
+      # iii. The database swap itself fails: database, sidecars and avatar files all survive.
+      db, db_files, files = live('swap')
+      def failing_swap(src, dst, *args, **kwargs):
+        if Path(dst) == db:
+          raise OSError('injected database swap failure')
+        return real_replace(src, dst, *args, **kwargs)
+      with mock.patch.object(backup.os, 'replace', failing_swap):
+        with self.assertRaisesRegex(OSError, 'injected database swap failure'):
+          backup.restore(snapshot, db, force=True)
+      assert_untouched(db, db_files, files)
+      # iv. Cleanup fails after the swap committed: the restore still succeeds, nothing rolls back.
+      db, _db_files, _files = live('cleanup')
+      def failing_cleanup(path, *args, **kwargs):
+        raise OSError('injected cleanup failure')
+      with mock.patch.object(backup.shutil, 'rmtree', failing_cleanup):
+        backup.restore(snapshot, db, force=True)
+      assert_restored(db)
+      real_rmtree(next(p for p in db.parent.iterdir() if p.name.startswith('tmp')))
+      # v. A normal restore over a WAL database installs both and leaves a usable recovery copy.
+      db, _db_files, _files = live('normal')
+      backup.restore(snapshot, db, force=True)
+      assert_restored(db)
+      self.assertEqual(sorted(p.name for p in db.parent.iterdir() if not p.name.startswith('lyra.replaced-')),
+                       ['avatars', 'lyra.sqlite'])
+
+  def test_restoring_a_displaced_wal_database_keeps_its_committed_rows(self):
+    def owner_name(db):
+      conn = sqlite3.connect(str(db))
+      try:
+        return conn.execute("SELECT display_name FROM principals WHERE kind='owner' ORDER BY id LIMIT 1").fetchone()[0]
+      finally:
+        conn.close()
+    with tempfile.TemporaryDirectory(dir=os.environ.get('LYRA_TEST_TMP')) as d:
+      first = Path(d) / 'first.sqlite'
+      backup.backup(self.settings.db_path, first)
+      live = Path(d) / 'live' / 'lyra.sqlite'
+      backup.restore(first, live)
+      conn = sqlite3.connect(str(live))
+      conn.execute("UPDATE principals SET display_name='Earlier name' WHERE kind='owner'")
+      conn.commit()
+      conn.close()
+      older = Path(d) / 'older.sqlite'
+      backup.backup(live, older)
+      # i. The live database then commits a rename that is still only in its -wal file.
+      self.make_wal_live(live, "UPDATE principals SET display_name='Committed name' WHERE kind='owner'")
+      self.assertEqual(owner_name(older), 'Earlier name')
+      # ii. A forced restore of the older snapshot displaces it, -wal included.
+      backup.restore(older, live, force=True)
+      self.assertEqual(owner_name(live), 'Earlier name')
+      [displaced] = live.parent.glob('lyra.replaced-*[0-9]')
+      self.assertTrue(Path(str(displaced) + '-wal').stat().st_size > 0)
+      # iii. Restoring the displaced copy brings back the rename committed in its WAL.
+      fresh = Path(d) / 'fresh' / 'lyra.sqlite'
+      backup.restore(displaced, fresh)
+      self.assertEqual(owner_name(fresh), 'Committed name')
+      self.assertFalse(Path(str(fresh) + '-wal').exists())
+
+  def test_image_paths_are_same_origin_safe_leaves(self):
+    o = self.owner()
+    a = self.agent(o, 'pick')
+    path = f'admin/principals/{a.pid}'
+    for good in ('/api/v1/avatars/0123456789abcdef.png', '/api/v1/avatars/team-lead.webp', '/static/avatars/gem.png'):
+      self.api(o, 'PATCH', path, {'avatar': {'image': good, 'icon': 'gem'}})
+      self.assertEqual(self.avatar_of(o, a.pid)['image'], good)
+    for bad in ('/api/v1/avatars/../lyra.sqlite', '/api/v1/avatars/a..b.png', '/api/v1/avatars/sub/x.png',
+                '/api/v1/avatars/.upload-x', '/api/v1/avatars/', '/api/v1/avatars/x%2Fy.png',
+                '/api/v1/avatars/x.png?v=1', '/API/v1/avatars/x.png', '/static/avatars/../app.js',
+                '/api/v1/attachments/1', 'data:image/png;base64,iVBORw0KGgo=', 'javascript:alert(1)',
+                'https://cdn.example/x.png', '//cdn.example/x.png', '/static/app.js'):
+      self.assertEqual(self.api(o, 'PATCH', path, {'avatar': {'image': bad}}, 422)['error'], 'bad_avatar', bad)
+    self.assertEqual(self.avatar_of(o, a.pid)['image'], '/static/avatars/gem.png')
+
+  def test_avatar_route_serves_only_real_images_under_safe_names(self):
+    o = self.owner()
+    root = Path(self.settings.avatars_path)
+    root.mkdir(parents=True, exist_ok=True)
+    placed = {'team-lead.png': self.png(7), 'page.png': b'<html><script>alert(1)</script></html>',
+              'anim.gif': b'GIF89a' + bytes(16), '.upload-tmp': self.png(8)}
+    for name, raw in placed.items():
+      (root / name).write_bytes(raw)
+      self.addCleanup((root / name).unlink, True)
+    # i. An operator-placed file is served, with a day of caching since its name is not a hash.
+    self.assertEqual(o.call('GET', '/api/v1/avatars/team-lead.png'), (200, placed['team-lead.png']))
+    self.assertEqual(o.last_headers['Cache-Control'], 'private, max-age=86400')
+    for name in ('page.png', 'anim.gif', '.upload-tmp', 'missing.png', '..%2Flyra.sqlite', '%2E%2E', 'a..b',
+                 'x%00.png'):
+      st, body = o.call('GET', '/api/v1/avatars/' + name)
+      self.assertEqual((st, body.get('error')), (404, 'no_avatar'), name)
+    self.assertEqual(o.call('GET', '/api/v1/avatars/../lyra.sqlite')[0], 404)
 
 
 class ConversationListScaleTests(ServerCase):

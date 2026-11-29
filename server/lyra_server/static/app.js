@@ -649,6 +649,7 @@ async function refreshWanted(want, propagate) {
   const [gotBoard, gotConvs] = await Promise.all([want.board ? loadBoard() : false, want.convs ? loadConvs() : false]);
   if (gotBoard) { renderProjects(); renderSenate(); }
   if (gotConvs) { renderConvList(); notifyNewMessages(); }
+  if (gotBoard || gotConvs) applyPrincipals();
   if (gotConvs && syncOpenConv()) {
     renderThreadHeader();
     renderComposer();
@@ -809,6 +810,7 @@ function onEvent(type, ev) {
     case 'message_progress': invalidate({ conv: inConv, board: true }); break;
     case 'reaction': onReactionEvent(d); break;           // one message's pills; the board is unchanged
     case 'conversation': invalidate({ convs: true }); break;
+    case 'principal': invalidate({ board: true, convs: true }); break;   // names and avatars show everywhere
     case 'server': scheduleServers(); break;            // the topology only; the board is unchanged
     default: invalidate({ board: true });
   }
@@ -1068,7 +1070,9 @@ function agentRow(a) {
   const admitted = a.status === 'admitted';
   const main = h('button', { type: 'button', class: 'agent-main', 'aria-expanded': String(expanded),
     'aria-controls': detailsId, title: admitted ? 'Click for details · Middle-click to chat' : 'Click for details',
-    onclick: () => { toggleIn(S.view.expandedAgentIds, a.id); renderAgents(); } },
+    onclick: () => { toggleIn(S.view.expandedAgentIds, a.id); renderAgents(); },
+    oncontextmenu: admitted ? (ev) => openAgentMenu(ev, a) : null,
+    onkeydown: admitted ? (ev) => { if (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10')) openAgentMenu(ev, a); } : null },
     avatar(a, 'md', { status: presenceDot(a), consul }),
     h('span', { class: 'agent-text' },
       h('span', { class: 'agent-line1' },
@@ -1126,6 +1130,7 @@ function agentDetails(a, id) {
   if (a.status === 'admitted') {
     actions.append(
       h('button', { type: 'button', class: 'primary', onclick: () => openWith(a) }, 'Message'),
+      h('button', { type: 'button', class: 'ghost', 'data-act': 'edit-avatar', onclick: () => openAvatarDialog(a) }, 'Edit name & avatar'),
       wakeButton(a),
       a.hold ? h('button', { type: 'button', class: 'ghost', onclick: () => setHold(a, false) }, 'Resume delivery')
         : h('button', { type: 'button', class: 'ghost', title: 'Stop handing it new messages without revoking access',
@@ -1560,6 +1565,258 @@ async function setHold(a, hold) {
 }
 
 // --- machine aliases: right-click menu and rename dialog -------------------------
+
+// --- Stage 5C: edit an agent's name and avatar --------------------------------------------------
+
+function openAgentMenu(ev, a) {
+  ev.preventDefault();
+  closeHostMenu(false);
+  const r = ev.currentTarget.getBoundingClientRect();
+  const fromKeys = ev.type === 'keydown' || !ev.clientX;
+  const menu = clear($('agent-menu'));
+  menu.append(
+    h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'edit-avatar',
+      onclick: () => { closeAgentMenu(false); openAvatarDialog(a); } }, h('span', { class: 'ctx-label', text: 'Edit name & avatar…' })),
+    h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'message',
+      onclick: () => { closeAgentMenu(false); openWith(a); } }, h('span', { class: 'ctx-label', text: `Message ${a.display_name}` })));
+  S.agentMenu = { agent: a };
+  menu.hidden = false;
+  const x = fromKeys ? r.left + 24 : ev.clientX;
+  const y = fromKeys ? r.top + 24 : ev.clientY;
+  menu.style.left = Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8)) + 'px';
+  menu.style.top = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8)) + 'px';
+  menu.querySelector('[role="menuitem"]').focus();
+}
+
+function closeAgentMenu(restoreFocus) {
+  const menu = $('agent-menu');
+  if (menu.hidden) return;
+  menu.hidden = true;
+  const a = S.agentMenu && S.agentMenu.agent;
+  S.agentMenu = null;
+  if (restoreFocus && a) {
+    const row = Array.from(document.querySelectorAll('.agent-main')).find((b) => b.closest('[data-agent-id]')
+      && b.closest('[data-agent-id]').dataset.agentId === String(a.id));
+    if (row) row.focus();
+  }
+}
+
+$('agent-menu').addEventListener('keydown', (ev) => {
+  const items = Array.from($('agent-menu').querySelectorAll('[role="menuitem"]'));
+  const i = items.indexOf(document.activeElement);
+  if (ev.key === 'Escape') { ev.preventDefault(); closeAgentMenu(true); }
+  else if (ev.key === 'ArrowDown') { ev.preventDefault(); items[(i + 1) % items.length].focus(); }
+  else if (ev.key === 'ArrowUp') { ev.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
+});
+document.addEventListener('pointerdown', (ev) => { if (!ev.target.closest('#agent-menu')) closeAgentMenu(false); });
+
+// The dialog edits a draft; the preview is the real avatar renderer on the draft. Pictures upload at
+// once (the server stores them and answers with their URL; no local data: or blob: preview, so the
+// page keeps img-src 'self'), while the name, icon and color are saved together with Save.
+// session: bumped on every open, so a late Save or upload from an earlier opening never touches the
+// dialog of a later one (it still updates the agent it was for).
+const AV = { agent: null, draft: null, saving: false, session: 0 };
+
+function avatarParts(av) {
+  const a = typeof av === 'string' ? { icon: av } : av && typeof av === 'object' ? av : {};
+  return { icon: a.icon || 'initials', color: a.color || null, image: a.image || null };
+}
+
+function draftAvatar(d) {
+  const out = {};
+  if (d.icon && d.icon !== 'initials') out.icon = d.icon;
+  if (d.color) out.color = d.color;
+  if (d.image) out.image = d.image;
+  return Object.keys(out).length ? out : null;
+}
+
+function openAvatarDialog(a) {
+  const fresh = agentById(a.id) || a;
+  AV.session += 1;
+  AV.agent = fresh;
+  AV.draft = Object.assign({ name: fresh.display_name }, avatarParts(fresh.avatar));
+  AV.saving = false;
+  AV.custom = { icon: AV.draft.icon, color: AV.draft.color };     // a current value outside the presets
+  $('av-upload').disabled = false;
+  $('av-image-note').textContent = 'PNG, JPEG or WebP, up to 512 KB. Applies right away.';
+  $('av-name').value = fresh.display_name || '';
+  $('av-preview-handle').textContent = '@' + fresh.handle;
+  $('av-error').textContent = '';
+  $('av-file').value = '';
+  renderAvatarDialog();
+  $('avatar-dialog').showModal();
+  $('av-name').focus();
+  $('av-name').select();
+}
+
+function renderAvatarDialog() {
+  const a = AV.agent;
+  const d = AV.draft;
+  if (!a || !d) return;
+  const draft = { id: a.id, handle: a.handle, display_name: d.name || a.display_name, avatar: draftAvatar(d) };
+  clear($('av-preview-face')).append(avatar(draft, 'lg'));
+  $('av-preview-name').textContent = draft.display_name;
+  const L = MOD.av;
+  const icons = clear($('av-icons'));
+  const presetIcons = ['initials'].concat(Object.keys((L && L.ICONS) || {}));
+  // A current icon or color outside the presets stays a choice of its own ("Custom"), so it is never
+  // lost on Save and each group always has one checked, focusable swatch.
+  const customIcon = AV.custom && AV.custom.icon && !presetIcons.includes(AV.custom.icon) ? AV.custom.icon : null;
+  presetIcons.concat(customIcon ? [customIcon] : []).forEach((k) => {
+    const on = d.icon === k;
+    const custom = k === customIcon;
+    const face = k === 'initials' ? ((L && L.initials(draft.display_name, a.handle)) || '?')
+      : custom ? (L.spec({ handle: a.handle, avatar: { icon: k } }).text || '?') : L.ICONS[k];
+    const label = k === 'initials' ? 'Initials' : custom ? 'Custom icon' : k;
+    icons.append(h('button', { type: 'button', role: 'radio', class: 'av-swatch av-icon' + (custom ? ' is-custom' : ''), 'data-icon': k,
+      'aria-checked': String(on), tabindex: on ? '0' : '-1', title: label, 'aria-label': label,
+      onclick: () => { d.icon = k; renderAvatarDialog(); } },
+    h('span', { 'aria-hidden': 'true', text: face })));
+  });
+  const colors = clear($('av-colors'));
+  const palette = (L && L.PALETTE) || [];
+  const customColor = AV.custom && AV.custom.color && !palette.some((c) => c.name === AV.custom.color)
+    ? { name: AV.custom.color, bg: L.color(AV.custom.color), custom: true } : null;
+  [{ name: 'auto', bg: null }].concat(palette, customColor && customColor.bg ? [customColor] : []).forEach((c) => {
+    const on = (d.color || 'auto') === c.name;
+    const label = c.custom ? `Custom color ${c.name}` : c.bg ? c.name : 'Automatic';
+    const b = h('button', { type: 'button', role: 'radio', class: 'av-swatch av-color' + (c.bg ? '' : ' is-auto') + (c.custom ? ' is-custom' : ''),
+      'data-color': c.custom ? 'custom' : c.name, 'aria-checked': String(on), tabindex: on ? '0' : '-1',
+      title: label, 'aria-label': label,
+      onclick: () => { d.color = c.bg ? c.name : null; renderAvatarDialog(); } });
+    if (c.bg) b.style.backgroundColor = c.bg;          // CSSOM, never a style attribute in markup
+    colors.append(b);
+  });
+  // Whatever the value, each group keeps exactly one swatch in the keyboard route.
+  for (const g of [icons, colors]) {
+    if (!g.querySelector('[tabindex="0"]') && g.firstElementChild) g.firstElementChild.tabIndex = 0;
+  }
+  $('av-remove').hidden = !d.image;
+  $('av-icons').classList.toggle('is-muted', !!d.image);
+  $('av-save').disabled = AV.saving;
+}
+
+// Keyboard route (Tab never moves focus on this board): Up and Down step through the dialog's fields
+// (Name, Icon, Color, the picture buttons, Cancel and Save); Left and Right change the choice inside a
+// swatch group (the choice follows focus) or move between Cancel and Save.
+function avatarFields() {
+  return [$('av-name'), $('av-icons'), $('av-colors'), $('av-upload'), $('av-remove'),
+    $('avatar-form').querySelector('[data-close]'), $('av-save')].filter((el) => !el.hidden && !el.disabled);
+}
+
+function focusAvatarField(el) {
+  const target = el.getAttribute('role') === 'radiogroup' ? el.querySelector('[tabindex="0"]') : el;
+  if (target) target.focus();
+}
+
+$('avatar-form').addEventListener('keydown', (ev) => {
+  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing) return;
+  const fields = avatarFields();
+  const group = ev.target.closest('[role="radiogroup"]');
+  const here = group || ev.target;
+  const at = fields.indexOf(here);
+  if (at === -1) return;
+  if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+    const next = fields[at + (ev.key === 'ArrowDown' ? 1 : -1)];
+    ev.preventDefault();
+    if (next) focusAvatarField(next);
+  } else if (group && (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft')) {
+    ev.preventDefault();
+    const items = Array.from(group.querySelectorAll('[role="radio"]'));
+    const i = Math.max(0, items.indexOf(ev.target));
+    items[(i + (ev.key === 'ArrowRight' ? 1 : -1) + items.length) % items.length].click();
+    const now = group.querySelector('[aria-checked="true"]');
+    if (now) now.focus();
+  } else if (!group && ev.target.tagName === 'BUTTON' && (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft')) {
+    const next = fields[at + (ev.key === 'ArrowRight' ? 1 : -1)];
+    if (next && next.tagName === 'BUTTON') { ev.preventDefault(); next.focus(); }
+  }
+});
+
+$('av-name').addEventListener('input', () => { if (AV.draft) { AV.draft.name = $('av-name').value; renderAvatarDialog(); } });
+$('av-upload').addEventListener('click', () => $('av-file').click());
+$('av-remove').addEventListener('click', () => { if (AV.draft) { AV.draft.image = null; renderAvatarDialog(); } });
+
+$('av-file').addEventListener('change', async () => {
+  const file = $('av-file').files && $('av-file').files[0];
+  $('av-file').value = '';
+  if (!file || !AV.agent) return;
+  const problem = B.avatarFileProblem(file);
+  $('av-error').textContent = problem;
+  if (problem) return;                                  // nothing is sent
+  const a = AV.agent;
+  const session = AV.session;
+  const mine = () => session === AV.session;            // still the dialog this upload started from
+  $('av-upload').disabled = true;
+  $('av-image-note').textContent = 'Uploading…';
+  try {
+    const r = await api('POST', `/api/v1/admin/principals/${a.id}/avatar`, file, { 'Content-Type': file.type });
+    const av = r.avatar && typeof r.avatar === 'object' ? r.avatar : Object.assign({}, draftAvatar(AV.draft) || {}, { image: r.url });
+    applyPersonUpdate(a.id, { avatar: av });            // live now; the principal event confirms it
+    if (mine()) {
+      AV.draft.image = avatarParts(av).image;
+      $('av-image-note').textContent = 'Picture updated.';
+    }
+  } catch (e) {
+    if (mine()) {
+      $('av-error').textContent = e.status === 413 ? 'That image is too large for the server.' : `Upload failed: ${e.message}`;
+      $('av-image-note').textContent = 'PNG, JPEG or WebP, up to 512 KB. Applies right away.';
+    }
+  } finally {
+    if (mine()) { $('av-upload').disabled = false; renderAvatarDialog(); }
+  }
+});
+
+$('avatar-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const a = AV.agent;
+  const d = AV.draft;
+  if (!a || !d || AV.saving) return;
+  const name = (d.name || '').trim();
+  if (!name) { $('av-error').textContent = 'Give the agent a name.'; $('av-name').focus(); return; }
+  const body = {};
+  if (name !== a.display_name) body.display_name = name;
+  const next = draftAvatar(d);
+  if (JSON.stringify(next) !== JSON.stringify(draftAvatar(avatarParts(a.avatar)))) body.avatar = next;
+  if (!Object.keys(body).length) { $('avatar-dialog').close(); return; }
+  const session = AV.session;
+  const mine = () => session === AV.session;            // a later opening (another agent) is left alone
+  AV.saving = true;
+  renderAvatarDialog();
+  try {
+    await api('PATCH', `/api/v1/admin/principals/${a.id}`, body);
+    applyPersonUpdate(a.id, Object.assign({}, body.display_name ? { display_name: name } : {}, 'avatar' in body ? { avatar: next } : {}));
+    toast(`Saved ${name}.`);
+    if (mine()) $('avatar-dialog').close();
+  } catch (e) {
+    if (mine()) $('av-error').textContent = `Could not save: ${e.message}`;
+    else toast(`Could not save ${name}: ${e.message}`, 'bad');
+  } finally {
+    if (mine()) { AV.saving = false; renderAvatarDialog(); }
+  }
+});
+
+// One person changed (a save here, or a principal event): every place that shows them follows at once:
+// the sidebar card, conversation rows, the open thread's header, and messages already on screen.
+function applyPersonUpdate(id, fields) {
+  const a = agentById(id);
+  if (a) Object.assign(a, fields);
+  applyPrincipals(true);
+}
+
+// all: also redraw the sidebar and the list (a refresh has just drawn them itself).
+function applyPrincipals(all) {
+  const people = new Map(((S.board && S.board.agents) || []).map((a) => [a.id, a]));
+  let n = B.refreshPeople(S.msgs, people) + B.refreshPeople(S.optimistic, people);
+  for (const c of S.convs) n += B.refreshPeople(c.members, people);
+  if (S.conv) n += B.refreshPeople(S.conv.members, people);
+  for (const entry of S.cache.values()) B.refreshPeople(entry.msgs, people);
+  if (all) { renderAgents(); renderConvList(); }
+  else if (n) renderConvList();
+  if (S.conv && (all || n)) { renderThreadHeader(); renderComposer(); }
+  if (n && S.conv && S.msgsConvId === S.conv.id) renderMessages({ keep: true });
+  return n;
+}
 
 function openHostMenu(ev, host) {
   ev.preventDefault();
@@ -5203,6 +5460,7 @@ document.addEventListener('keydown', (ev) => {
     return;
   }
   if (key === 'Escape' && !$('host-menu').hidden) { closeHostMenu(true); return; }
+  if (key === 'Escape' && !$('agent-menu').hidden) { closeAgentMenu(true); return; }
   if (anyDialogOpen()) return;
   if (ev.altKey && (key === 'ArrowUp' || key === 'ArrowDown')) {
     ev.preventDefault();

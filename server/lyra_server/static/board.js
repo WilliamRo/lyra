@@ -29,6 +29,7 @@
 //   LyraBoard.mergeMessages(a, b)        -> one ascending list by id; b's copy wins for the same id
 //   LyraBoard.tailQuery(msgs) / windowQuery(msgs) -> the query that refreshes the live tail / an older window
 //   LyraBoard.cacheEntry(msgs, win, view), lruGet(map, key), lruPut(map, key, value, size) -> transcript cache rules
+//   LyraBoard.avatarFileProblem(file), refreshPeople(list, people) -> avatar upload guard, live name/avatar refresh
 //   LyraBoard.earlierQuery(oldestId), laterQuery(newestId), aroundQuery(id), latestQuery()
 //   LyraBoard.prependScrollTop(beforeTop, beforeHeight, afterHeight) -> keeps the reader's place
 //   LyraBoard.atTop(box, edge) / atBottom(box, edge) -> scroll edges for lazy loading (80 px)
@@ -465,6 +466,48 @@
              total: total, atBottom: false, anchorId: list[at].id, offset: typeof v.offset === 'number' ? v.offset : 0 };
   }
 
+  // --- Stage 5C: names and avatars ----------------------------------------------------------------
+  var AVATAR_UPLOAD = { types: ['image/png', 'image/jpeg', 'image/webp'], maxBytes: 512 * 1024 };
+
+  // Why a picked file cannot be an avatar ('' when it can): checked before anything is sent.
+  function avatarFileProblem(file) {
+    if (!file) return 'Choose an image.';
+    if (AVATAR_UPLOAD.types.indexOf(String(file.type || '').toLowerCase()) === -1) return 'Use a PNG, JPEG or WebP image.';
+    if (!(file.size > 0)) return 'That file is empty.';
+    if (file.size > AVATAR_UPLOAD.maxBytes) {
+      return 'That image is ' + Math.ceil(file.size / 1024) + ' KB. The limit is 512 KB.';
+    }
+    return '';
+  }
+
+  // The latest name and avatar of each person (a Map id -> principal) copied into references that were
+  // loaded earlier: message senders and recipients, member lists. Returns how many references changed.
+  var PERSON_FIELDS = ['display_name', 'avatar', 'handle', 'role'];
+  function refreshPerson(ref, people) {
+    if (!ref || ref.id == null || !people || !people.has(ref.id)) return 0;
+    var p = people.get(ref.id);
+    var changed = 0;
+    PERSON_FIELDS.forEach(function (k) {
+      if (!(k in p)) return;
+      if (JSON.stringify(ref[k] == null ? null : ref[k]) !== JSON.stringify(p[k] == null ? null : p[k])) {
+        ref[k] = p[k];
+        changed = 1;
+      }
+    });
+    return changed;
+  }
+
+  function refreshPeople(list, people) {
+    var n = 0;
+    (list || []).forEach(function (item) {
+      if (!item) return;
+      if (item.sender || item.recipient) {                        // a message
+        n += refreshPerson(item.sender, people) + refreshPerson(item.recipient, people);
+      } else n += refreshPerson(item, people);                    // a member
+    });
+    return n;
+  }
+
   // A Map used as an LRU: reading an entry makes it the newest; putting past the size drops the oldest.
   function lruGet(map, key) {
     if (!map || !map.has(key)) return null;
@@ -824,13 +867,16 @@
   }
 
   root.LyraBoard = {
-    version: '1.3.0',
+    version: '1.4.0',
     ATTACHMENT_CAP: ATTACHMENT_CAP,
     WINDOW: WINDOW,
     windowFrom: windowFrom,
     mergeMessages: mergeMessages,
     tailQuery: tailQuery,
     CACHE: CACHE,
+    AVATAR_UPLOAD: AVATAR_UPLOAD,
+    avatarFileProblem: avatarFileProblem,
+    refreshPeople: refreshPeople,
     cacheEntry: cacheEntry,
     lruGet: lruGet,
     lruPut: lruPut,

@@ -122,6 +122,7 @@ class SeededBoard:
     self.agents = {}
     self.ids = {}
     self.live = {}
+    self.avatar_files = {}
     self._stop = threading.Event()
     threading.Thread(target=self._keepalive, daemon=True).start()
 
@@ -195,16 +196,16 @@ class SeededBoard:
                                                'subscription': 'Pro'})['id']
     pc = o.call('POST', '/api/v1/admin/pools', {'provider': 'openai', 'label': 'Codex team', 'subscription': 'Team'})['id']
     # A long label repeated as account and plan (owner screenshot #131): shown once, never overflowing.
-    pg = o.call('POST', '/api/v1/admin/pools', {'provider': 'google', 'label': 'Google AI Ultra (MiniMAC)',
-                                               'account_label': 'Google AI Ultra (MiniMAC)',
-                                               'subscription': 'Google AI Ultra (MiniMAC)'})['id']
+    pg = o.call('POST', '/api/v1/admin/pools', {'provider': 'google', 'label': 'Google AI Ultra (Studio Mac)',
+                                               'account_label': 'Google AI Ultra (Studio Mac)',
+                                               'subscription': 'Google AI Ultra (Studio Mac)'})['id']
     pk = o.call('POST', '/api/v1/admin/pools', {'provider': 'moonshot', 'label': 'Kimi Coding', 'account_label': 'Moonshot console',
                                                'subscription': 'Allegretto'})['id']
     t0 = time.time()
-    mac = {'os': 'macOS 26.2', 'arch': 'arm64', 'ip': '192.168.0.108', 'cpu_count': 10, 'mem_total_gb': 32,
+    mac = {'os': 'macOS 26.2', 'arch': 'arm64', 'ip': '192.0.2.108', 'cpu_count': 10, 'mem_total_gb': 32,
            'mem_used_gb': 18.4, 'mem_used_pct': 57.5, 'disk_total_gb': 1800, 'disk_free_gb': 412, 'disk_used_pct': 77.1,
            'uptime_sec': 432100}
-    lin = {'os': 'Ubuntu 24.04', 'arch': 'x86_64', 'ip': '10.0.0.21', 'cpu_count': 32, 'mem_total_gb': 128,
+    lin = {'os': 'Ubuntu 24.04', 'arch': 'x86_64', 'ip': '192.0.2.21', 'cpu_count': 32, 'mem_total_gb': 128,
            'mem_used_gb': 117, 'mem_used_pct': 91.4, 'disk_total_gb': 3700, 'disk_free_gb': 2900, 'disk_used_pct': 21.6,
            'uptime_sec': 86400 * 9}
     self.join('dario', 'Dario', 'mac-mini.local', 'anthropic', pool=pa, images=True, metrics=mac,
@@ -216,7 +217,7 @@ class SeededBoard:
     # Echo is busy but its last activity is 15 minutes old: the server derives "stalled".
     self.join('echo', 'Echo', 'studio-linux', 'google', metrics=lin, status={'model': 'echo', 'busy': True, 'activity': {
               'state': 'busy', 'since': t0 - 1500, 'last_activity_at': t0 - 900, 'turn_started_at': t0 - 1500}})
-    box = {'os': 'Debian 13', 'arch': 'x86_64', 'ip': '10.0.0.40', 'cpu_count': 16, 'mem_total_gb': 64, 'mem_used_gb': 22.5,
+    box = {'os': 'Debian 13', 'arch': 'x86_64', 'ip': '192.0.2.40', 'cpu_count': 16, 'mem_total_gb': 64, 'mem_used_gb': 22.5,
            'mem_used_pct': 35.2, 'disk_total_gb': 1858, 'disk_free_gb': 1366, 'disk_used_pct': 26.5, 'uptime_sec': 86400 * 2}
     self.join('kimi', 'Kimi', 'build-box', 'moonshot', pool=pk, metrics=box,
               status={'model': 'Kimi K3', 'effort': 'high', 'context_pct': 86, 'busy': False})
@@ -227,8 +228,11 @@ class SeededBoard:
     self.agents['iris'].call('PUT', '/api/v1/me/control', {'wake_kind': 'tmux', 'wake_target': 'lyra:iris.0'})
     self.agents['dario'].call('PUT', '/api/v1/me/control', {'wake_kind': 'claim_wait'})
     self.agents['gem'].call('PUT', '/api/v1/me/control', {'wake_kind': 'desktop_thread', 'wake_target': 'Gem desktop thread'})
-    o.call('PATCH', f"/api/v1/admin/principals/{self.ids['gem']}", {'avatar': {'image': '/static/avatars/gem.png', 'icon': 'gem'}})
-    o.call('PATCH', f"/api/v1/admin/principals/{self.ids['kimi']}", {'avatar': {'image': '/static/avatars/kimi.png'}})
+    # The repository ships no avatar images: QAProxy serves these generated ones the way an
+    # operator's local /static/avatars/ files would be served.
+    self.avatar_files = {'qa-gem.png': png_bytes(96, 96), 'qa-kimi.png': png_bytes(96, 96)}
+    o.call('PATCH', f"/api/v1/admin/principals/{self.ids['gem']}", {'avatar': {'image': '/static/avatars/qa-gem.png', 'icon': 'gem'}})
+    o.call('PATCH', f"/api/v1/admin/principals/{self.ids['kimi']}", {'avatar': {'image': '/static/avatars/qa-kimi.png'}})
     o.call('PUT', '/api/v1/admin/hosts/mac-mini.local', {'display_name': 'Malaysia Mac mini'})
     old = self.join('old', 'Old helper', 'mac-mini.local', 'anthropic', checkin=False)
     old.call('POST', '/api/v1/messages', {'to': 'gem', 'body': 'Handing over before I go: the old notes are in /archive.'})
@@ -588,6 +592,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
   def _forward(self):
     u = urlsplit(self.path)
+    if self.command == 'GET' and u.path.startswith('/static/avatars/'):
+      data = self.board.avatar_files.get(u.path[len('/static/avatars/'):])
+      if data is not None:
+        self.send_response(200)
+        self.send_header('Content-Type', 'image/png')
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'public, max-age=86400')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.end_headers()
+        self.wfile.write(data)
+        return
     if u.path.startswith('/__qa/'):
       name = u.path[len('/__qa/'):]
       if self._hook(name, parse_qs(u.query)) is not None or name in ('fail', 'stall', 'expect', 'reset-next', 'claim',

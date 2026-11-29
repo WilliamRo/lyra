@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from .accounts import COOKIE_NAME
 from .config import is_loopback
 from .events import ApiError
+from .registry import AVATAR_HASHED_RE
 
 
 log = logging.getLogger('lyra.web')
@@ -29,6 +30,12 @@ STATIC_TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; ch
                 '.json': 'application/json', '.woff2': 'font/woff2', '.woff': 'font/woff',
                 '.ttf': 'font/ttf', '.png': 'image/png'}
 ADMIN, AGENT, EITHER, PUBLIC = 'admin', 'agent', 'either', 'public'
+
+
+def static_root():
+  """The packaged board assets. /static/avatars/ there is the operator fallback for avatar files
+  (the repository ships none); uploads live in <data_dir>/avatars/ instead."""
+  return resources.files('lyra_server').joinpath('static')
 
 
 def static_etag(data):
@@ -154,6 +161,24 @@ def h_principal_patch(ctx, pid):
   if b.get('display_name'):
     data['display_name'] = b['display_name']
   return ctx.app.update_principal(int(pid), data)
+
+
+@route('POST', r'/api/v1/admin/principals/(\d+)/avatar', ADMIN)
+def h_principal_avatar(ctx, pid):
+  raw = ctx.read_bytes(ctx.settings.max_avatar_bytes, 'avatar_too_large')
+  return ctx.app.upload_avatar(int(pid), raw)
+
+
+@route('GET', r'/api/v1/avatars/([^/]+)', EITHER)
+def h_avatar(ctx, name):
+  name = unquote(name)
+  mime, raw = ctx.app.read_avatar(name)
+  # i. Signed-in reads only, so private: shared caches must not hand them to other sessions.
+  #    Uploads are content-hashed, so their URL never changes meaning; operator-placed names may.
+  cache = ('private, max-age=31536000, immutable' if AVATAR_HASHED_RE.fullmatch(name)
+           else 'private, max-age=86400')
+  ctx.h._headers(200, mime, len(raw), cache=cache)
+  ctx.h.wfile.write(raw)
 
 
 @route('POST', r'/api/v1/admin/pools', ADMIN)
@@ -631,7 +656,7 @@ class Handler(BaseHTTPRequestHandler):
     if any(not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*', part) for part in parts):
       return self._json(404, {'error': 'not_found'})
     path = PurePosixPath(name)
-    res = resources.files('lyra_server').joinpath('static')
+    res = static_root()
     for part in path.parts:
       res = res.joinpath(part)
     if not res.is_file():

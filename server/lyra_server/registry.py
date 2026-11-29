@@ -3,14 +3,18 @@
 # =============================================================================
 
 from pathlib import Path
+import hashlib
 import json
 import logging
 import math
+import os
 import re
+import tempfile
 import threading
 import unicodedata
 
 from . import security
+from .attachments import image_type
 from .db import dumps, loads
 from .events import ApiError
 
@@ -40,7 +44,13 @@ def progress_left_over(phase, updated_at, busy, act_state, act_since, now, stale
   return now - updated_at > stale_sec
 
 
-AVATAR_IMAGE_RE = re.compile(r'^/static/avatars/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$')
+# Avatar images are same-origin paths only: packaged or operator files under /static/avatars/,
+# or files in <data_dir>/avatars/ served by GET /api/v1/avatars/<file> (uploads are named
+# <sha256_16>.<ext>). One safe leaf name, no "..", so no traversal, schemes or data: URLs.
+AVATAR_FILE_RE = re.compile(r'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}')
+AVATAR_HASHED_RE = re.compile(r'[0-9a-f]{16}\.(?:png|jpg|webp)')
+AVATAR_IMAGE_RE = re.compile(r'^/(?:static|api/v1)/avatars/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$')
+AVATAR_TYPES = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp'}
 
 
 def _clip(value, limit):
@@ -465,6 +475,71 @@ class RegistryMixin:
     self.events.notify()
     return {'updated': True}
 
+  def upload_avatar(self, pid, data):
+    """Store an avatar under <data_dir>/avatars/<sha256_16>.<ext> and point the principal at it.
+
+    PNG, JPEG or WebP by magic bytes, at most max_avatar_bytes. The principal keeps its
+    icon and color (a preset string becomes the icon); only `image` changes.
+    """
+    if not data:
+      raise ApiError(422, 'empty_avatar', 'image is empty')
+    if len(data) > self.settings.max_avatar_bytes:
+      raise ApiError(413, 'avatar_too_large', 'avatar exceeds the upload limit')
+    try:
+      mime = image_type(data)[0]
+    except ApiError:
+      mime = None
+    ext = AVATAR_TYPES.get(mime)
+    if ext is None:
+      raise ApiError(415, 'unsupported_media_type', 'expected a PNG, JPEG, or WebP image')
+    name = f'{hashlib.sha256(data).hexdigest()[:16]}.{ext}'
+    url = f'/api/v1/avatars/{name}'
+    root = self.settings.avatars_path
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = root / name
+    tmp = None
+    try:
+      if not path.is_file():
+        fd, tmp = tempfile.mkstemp(dir=root, prefix='.upload-')
+        with os.fdopen(fd, 'wb') as out:
+          out.write(data)
+          out.flush()
+          os.fsync(out.fileno())
+      with self.db.tx() as c:
+        p = c.execute('SELECT avatar FROM principals WHERE id=?', (pid,)).fetchone()
+        if not p:
+          raise ApiError(404, 'no_principal', 'unknown principal')
+        old = loads(p['avatar'])
+        avatar = dict(old) if isinstance(old, dict) else ({'icon': old} if isinstance(old, str) and old else {})
+        avatar['image'] = url
+        encoded = clean_avatar(avatar)
+        if tmp:
+          os.replace(tmp, path)
+          tmp = None
+        c.execute('UPDATE principals SET avatar=? WHERE id=?', (encoded, pid))
+        self.events.append(c, 'principal', id=pid, action='updated')
+    finally:
+      if tmp:
+        Path(tmp).unlink(missing_ok=True)
+    self.events.notify()
+    return {'ok': True, 'avatar': loads(encoded), 'url': url}
+
+  def read_avatar(self, name):
+    """(mime, bytes) of <data_dir>/avatars/<name>; only safe names and real PNG/JPEG/WebP files."""
+    if not AVATAR_FILE_RE.fullmatch(name or '') or '..' in name:
+      raise ApiError(404, 'no_avatar', 'unknown avatar')
+    path = self.settings.avatars_path / name
+    if not path.is_file():
+      raise ApiError(404, 'no_avatar', 'unknown avatar')
+    data = path.read_bytes()
+    try:
+      mime = image_type(data)[0]
+    except ApiError:
+      mime = None
+    if mime not in AVATAR_TYPES:
+      raise ApiError(404, 'no_avatar', 'unknown avatar')
+    return mime, data
+
   # --- check-ins and presence ----------------------------------------------
 
   def _upsert_presence(self, c, pid, data, now, online):
@@ -591,19 +666,32 @@ class RegistryMixin:
       cutoffs.append(min(row['activity_since'], now))
     return max(cutoffs)
 
+  @staticmethod
+  def _idle_end(prev, cur, now):
+    """When the idle period `prev` reported ended: now, or earlier when `cur` confirms a busy turn
+    with turn_started_at. The turn start is the agent's clock, so it is kept within
+    [prev.last_checkin_at, now]: the idle report itself proves the idle period lasted that long."""
+    turn = cur['turn_started_at']
+    busy = loads(cur['status'], {}).get('busy') is True or cur['activity_state'] == 'busy'
+    if not busy or not isinstance(turn, (int, float)):
+      return now
+    return min(now, max(turn, prev['last_checkin_at'] or turn))
+
   def _explicit_stop_boundary(self, prev, cur, now):
     """Time before which this agent's thinking/working progress belongs to an ended turn, or None.
 
     Candidates, of which the latest wins:
     - the new check-in reports idle: _idle_cutoff(cur);
-    - the previous check-in was idle: that idle period ends now, so work that aged out
-      during it closes even when this check-in already reports a new busy turn
-      (no intervening idle heartbeat needed);
+    - the previous check-in was idle: that idle period ends now (or at the new turn's
+      turn_started_at, see _idle_end), so work that aged out during it closes even when this
+      check-in already reports a new busy turn (no intervening idle heartbeat needed), while
+      progress of the newly confirmed turn survives short progress_stale_sec profiles;
     - busy=false right after a busy check-in: that earlier check-in, which keeps any
       progress posted since then (for example a fresh handoff).
     """
     cutoffs = [c for c in (self._idle_cutoff(cur, now),
-                           self._idle_cutoff(prev, now) if prev is not None else None) if c is not None]
+                           self._idle_cutoff(prev, self._idle_end(prev, cur, now)) if prev is not None else None)
+               if c is not None]
     if prev is not None and loads(cur['status'], {}).get('busy') is False and prev['last_checkin_at']:
       if loads(prev['status'], {}).get('busy') is True or prev['activity_state'] == 'busy':
         cutoffs.append(prev['last_checkin_at'])
