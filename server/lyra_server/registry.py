@@ -576,29 +576,38 @@ class RegistryMixin:
       return True, 'unknown', act_since or last_at
     return True, 'idle', act_since or last_at
 
-  def _explicit_stop_boundary(self, prev, cur, now):
-    """When a check-in reports an explicit stop, the time before which work belongs to an ended turn.
+  def _idle_cutoff(self, row, now):
+    """Expiry cutoff while `row` reports an explicit idle (activity idle or busy=false), else None.
 
-    Candidates, of which the latest wins:
-    - activity idle with `since`: the exact stop;
-    - busy=false right after a busy check-in: that earlier check-in, which keeps any
-      progress posted since then (for example a fresh handoff);
-    - any explicit idle report: now - progress_stale_sec, so connectors that report only
-      busy=false (activity is optional) still close aged-out work during sustained idle,
-      matching progress_left_over.
-    None means the check-in reported no stop.
+    The latest of now - progress_stale_sec and, when activity idle reports `since`,
+    the exact stop time.
     """
-    status = loads(cur['status'], {})
-    act_idle = cur['activity_state'] == 'idle'
+    status = loads(row['status'], {})
+    act_idle = row['activity_state'] == 'idle'
     if not act_idle and status.get('busy') is not False:
       return None
     cutoffs = [now - self.settings.progress_stale_sec]
-    if act_idle and isinstance(cur['activity_since'], (int, float)):
-      cutoffs.append(min(cur['activity_since'], now))
-    if prev is not None and status.get('busy') is False and prev['last_checkin_at']:
+    if act_idle and isinstance(row['activity_since'], (int, float)):
+      cutoffs.append(min(row['activity_since'], now))
+    return max(cutoffs)
+
+  def _explicit_stop_boundary(self, prev, cur, now):
+    """Time before which this agent's thinking/working progress belongs to an ended turn, or None.
+
+    Candidates, of which the latest wins:
+    - the new check-in reports idle: _idle_cutoff(cur);
+    - the previous check-in was idle: that idle period ends now, so work that aged out
+      during it closes even when this check-in already reports a new busy turn
+      (no intervening idle heartbeat needed);
+    - busy=false right after a busy check-in: that earlier check-in, which keeps any
+      progress posted since then (for example a fresh handoff).
+    """
+    cutoffs = [c for c in (self._idle_cutoff(cur, now),
+                           self._idle_cutoff(prev, now) if prev is not None else None) if c is not None]
+    if prev is not None and loads(cur['status'], {}).get('busy') is False and prev['last_checkin_at']:
       if loads(prev['status'], {}).get('busy') is True or prev['activity_state'] == 'busy':
         cutoffs.append(prev['last_checkin_at'])
-    return max(cutoffs)
+    return max(cutoffs) if cutoffs else None
 
   def checkin(self, principal, data):
     now = self.now()

@@ -888,6 +888,9 @@ class StageOneTests(ServerCase):
     p1 = self.app.message_view(m1['id'])['progress']
     self.assertFalse(p1['stale'])
     self.assertEqual(self.app.presence_view(a.pid)['effective_status'], 'working')
+    # The turn's own heartbeat reports busy; skipping it would leave the idle report as the last
+    # word, and work that ages out during an idle period is closed when that period ends.
+    self.checkin(a, status={'busy': True})
     self.clock.advance(self.settings.progress_stale_sec + 1)
     # Active activity prevents false stale; without newer activity it turns stale, then stalled at stall_sec.
     self.checkin(a, status={'busy': True, 'activity': {'state': 'busy', 'last_activity_at': self.clock()}})
@@ -2012,6 +2015,90 @@ class StageFiveBackendTests(ServerCase):
     self.assertEqual(progress(first)['phase'], 'working')
     for mid in (first, second):
       self.api(a, 'PUT', f'messages/{mid}/progress', {'phase': 'done'})
+
+  def idle_polls(self, agents, until):
+    """Idle (busy=false) heartbeats every 15 s up to and including `until`, keeping agents online."""
+    while self.clock() < until:
+      self.clock.advance(min(15, until - self.clock()))
+      for agent in agents:
+        self.checkin(agent, status={'busy': False})
+
+  def test_work_aging_out_between_heartbeats_stays_closed_for_a_new_job(self):
+    o = self.owner()
+    a = self.agent(o, 'gapper')
+    stale = self.settings.progress_stale_sec
+    def deliver(body):
+      m = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': body})['message']
+      lease = self.claim(a)['lease_id']
+      self.api(a, 'POST', f'deliveries/{lease}/delivered')
+      return m['id']
+    def progress(mid):
+      return self.app.message_view(mid)['progress']
+    self.checkin(a, status={'busy': True})
+    self.clock.advance(3)
+    first = deliver('job A')
+    self.api(a, 'PUT', f'messages/{first}/progress', {'phase': 'working', 'summary': 'on A'})
+    t_a = self.clock()
+    self.clock.advance(2)
+    self.checkin(a, status={'busy': False})
+    # i. The last idle heartbeat before A ages out keeps it.
+    self.idle_polls([a], t_a + stale - 3)
+    self.assertEqual(progress(first)['phase'], 'working')
+    # ii. Inside the gap, a read already hides A (time rule).
+    self.clock.advance(4)
+    self.assertIsNone(progress(first))
+    # iii. B starts with no idle heartbeat in between: A stays closed.
+    self.clock.advance(14)
+    second = deliver('job B')
+    self.checkin(a, status={'busy': True})
+    self.assertIsNone(progress(first))
+    self.assertEqual(progress(second)['phase'], 'thinking')
+    page = self.api(o, 'GET', f"conversations/{self.app.message_view(first)['conversation_id']}/messages")
+    self.assertEqual([x['progress'] and x['progress']['phase'] for x in page['messages']
+                      if x['id'] in (first, second)], [None, 'thinking'])
+    for mid in (first, second):
+      self.api(a, 'PUT', f'messages/{mid}/progress', {'phase': 'done'})
+
+  def test_group_question_survives_a_peer_starting_a_new_job_after_a_gap(self):
+    o = self.owner()
+    alpha, beta = self.agent(o, 'galpha'), self.agent(o, 'gbeta')
+    stale = self.settings.progress_stale_sec
+    project = self.api(o, 'POST', 'projects', {'name': 'Stage5B gap', 'member_ids': [alpha.pid, beta.pid]})['project']
+    conv = project['conversation_id']
+    m = self.api(o, 'POST', f'conversations/{conv}/messages', {'body': 'Check this @galpha and @gbeta'})['message']
+    for agent in (alpha, beta):
+      got = self.claim(agent)
+      self.api(agent, 'POST', f"deliveries/{got['lease_id']}/delivered")
+    path = f"messages/{m['id']}/progress"
+    def shown():
+      return self.app.message_view(m['id'])['progress']['phase']
+    self.api(alpha, 'PUT', path, {'phase': 'input_required', 'summary': 'which branch?'})
+    self.checkin(beta, status={'busy': True})
+    self.clock.advance(3)
+    self.api(beta, 'PUT', path, {'phase': 'working', 'summary': 'reviewing'})
+    t_b = self.clock()
+    self.clock.advance(2)
+    self.checkin(beta, status={'busy': False})
+    # i. Up to the last idle heartbeat before Beta's update ages out, Beta's newer row is shown.
+    self.idle_polls([alpha, beta], t_b + stale - 3)
+    self.assertEqual(shown(), 'working')
+    # ii. Inside the gap, history already shows Alpha's question.
+    self.clock.advance(4)
+    page = self.api(o, 'GET', f'conversations/{conv}/messages')
+    self.assertEqual(next(x for x in page['messages'] if x['id'] == m['id'])['progress']['phase'], 'input_required')
+    # iii. Beta starts unrelated B with no idle heartbeat in between: Alpha's question stays.
+    self.clock.advance(14)
+    self.checkin(alpha, status={'busy': False})
+    b = self.api(o, 'POST', 'messages', {'to': beta.pid, 'body': 'job B'})['message']
+    got = self.claim(beta)
+    self.assertEqual(got['message']['id'], b['id'])
+    self.api(beta, 'POST', f"deliveries/{got['lease_id']}/delivered")
+    self.checkin(beta, status={'busy': True})
+    self.assertEqual(shown(), 'input_required')
+    page = self.api(o, 'GET', f'conversations/{conv}/messages')
+    self.assertEqual(next(x for x in page['messages'] if x['id'] == m['id'])['progress']['phase'], 'input_required')
+    self.api(alpha, 'PUT', path, {'phase': 'done'})
+    self.api(beta, 'PUT', f"messages/{b['id']}/progress", {'phase': 'done'})
 
   def test_stopped_group_recipient_keeps_the_other_question_visible(self):
     o = self.owner()
