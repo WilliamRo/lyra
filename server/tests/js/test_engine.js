@@ -928,4 +928,58 @@
     assert.eq(LB.tabAction({ mentionOpen: false, inComposer: true }), 'block');
     assert.eq(LB.tabAction({}), 'block');
   });
+
+  test('board: reaction pills group by emoji, mark the viewer and toggle optimistically', function () {
+    var UP = LB.QUICK_EMOJI, PARTY = '🎉', EYES = '👀';
+    assert.eq(UP, '👍', 'the quick reaction is a thumbs up');
+    var rx = [{ emoji: UP, by: 2, by_name: 'Kimi' }, { emoji: PARTY, by: 1, by_name: 'Owner' },
+      { emoji: UP, by: 1, by_name: 'Owner' }, { emoji: UP, by: 2, by_name: 'Kimi' }];
+    var pills = LB.reactionPills(rx, 1);
+    assert.deep(pills.map(function (p) { return p.emoji + p.count + (p.mine ? '*' : ''); }), [UP + '2*', PARTY + '1*'],
+      'first-used order, one vote per person, the viewer marks both');
+    assert.deep(pills[0].names, ['Kimi', 'You'], 'the viewer is "You" in the tooltip');
+    assert.eq(pills[0].title, UP + ' Kimi, You');
+    assert.eq(pills[0].label, UP + ' 2 reactions, from Kimi, You. Press to remove yours');
+    assert.eq(LB.reactionPills(rx, 2)[1].label, PARTY + ' 1 reaction, from Owner. Press to add yours');
+    assert.eq(LB.reactionPills(rx, '1')[0].mine, true, 'ids compare as strings');
+    assert.deep(LB.reactionPills([], 1), [], 'no reactions: no pills (and no empty bar)');
+    assert.deep(LB.reactionPills(null, 1), []);
+    assert.deep(LB.reactionPills([{ emoji: '', by: 1 }, null, { emoji: EYES, by: 3 }], 1).map(function (p) { return p.names[0]; }),
+      ['Someone'], 'blank rows are skipped and a missing name reads "Someone"');
+    assert.ok(LB.hasReacted(rx, 1, PARTY) && !LB.hasReacted(rx, 2, PARTY) && !LB.hasReacted(null, 1, UP));
+    // Optimistic toggles: add appends one row, remove drops only the viewer's row for that emoji.
+    var me = { id: 1, display_name: 'Owner' };
+    var off = LB.toggledReactions(rx, me, UP, false);
+    assert.deep(LB.reactionPills(off, 1).map(function (p) { return p.emoji + p.count + (p.mine ? '*' : ''); }), [UP + '1', PARTY + '1*']);
+    var on = LB.toggledReactions(off, me, EYES, true);
+    assert.deep(on[on.length - 1], { emoji: EYES, by: 1, by_name: 'Owner' });
+    assert.eq(LB.toggledReactions(on, me, EYES, true).filter(function (r) { return r.emoji === EYES; }).length, 1, 'adding twice is idempotent');
+    assert.eq(rx.length, 4, 'the input list is never mutated');
+    // In flight: the pending map overlays the server's list; an empty map leaves it as it is.
+    assert.deep(LB.overlayReactions(rx, null, me), rx);
+    var shown = LB.overlayReactions(rx, { '👍': false, '👀': true }, me);
+    assert.deep(LB.reactionPills(shown, 1).map(function (p) { return p.emoji + p.count; }), [UP + '1', PARTY + '1', EYES + '1']);
+  });
+
+  test('board: reaction patches, permissions and request paths', function () {
+    var msgs = [{ id: 7, body: 'a', reactions: [] }, { id: 8, body: 'b' }];
+    var next = LB.patchReactions(msgs, 8, [{ emoji: 'x', by: 1 }]);
+    assert.ok(next !== msgs && next[0] === msgs[0] && next[1] !== msgs[1], 'only the patched message is copied');
+    assert.deep(next[1], { id: 8, body: 'b', reactions: [{ emoji: 'x', by: 1 }] });
+    assert.ok(!msgs[1].reactions, 'the old copy is untouched (the cache may still hold it)');
+    assert.ok(LB.patchReactions(msgs, 99, []) === msgs, 'an unknown id returns the same list');
+    assert.ok(LB.patchReactions(msgs, '7', [])[0] !== msgs[0], 'string ids match');
+    var dm = { kind: 'owner_agent', read_only: false };
+    assert.ok(LB.canReact(dm, { id: 1 }));
+    assert.ok(LB.canReact({ kind: 'project' }, { id: 1 }), 'group chats too');
+    assert.ok(!LB.canReact({ kind: 'agent_agent', read_only: true }, { id: 1 }), 'the owner only reads agent-to-agent threads');
+    assert.ok(!LB.canReact({ kind: 'agent_agent' }, { id: 1 }), 'agent_agent is refused even without read_only');
+    assert.ok(!LB.canReact({ kind: 'owner_agent', read_only: true }, { id: 1 }));
+    assert.ok(!LB.canReact(dm, { id: null }) && !LB.canReact(dm, { id: 3, local: 'sending' }), 'unsent messages cannot be reacted to');
+    assert.ok(!LB.canReact(null, { id: 1 }) && !LB.canReact(dm, null));
+    assert.eq(LB.reactionPath(42, '👍'), '/api/v1/messages/42/reactions/%F0%9F%91%8D');
+    assert.eq(LB.reactionPath(42, 'a/b'), '/api/v1/messages/42/reactions/a%2Fb', 'the emoji is one path segment');
+    assert.eq(LB.reactionProbeQuery(42), 'after=41&limit=1', 're-reads exactly that message');
+    assert.eq(LB.reactionProbeQuery('10'), 'after=9&limit=1');
+  });
 })(typeof window !== 'undefined' ? window : globalThis);

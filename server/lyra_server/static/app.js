@@ -7,7 +7,7 @@ const $ = (id) => document.getElementById(id);
 const MOD = {
   md: window.LyraMarkdown || null, pop: window.LyraImgPop || null, store: window.LyraStore || null,
   av: window.LyraAvatar || null, life: window.LyraLifecycle || null, brand: window.LyraBrand || null,
-  map: window.LyraWorldMap || null,
+  map: window.LyraWorldMap || null, rx: window.LyraReactions || null,
 };
 const B = window.LyraBoard;          // pure board rules (board.js)
 const store = MOD.store ? MOD.store.create() : null;
@@ -69,6 +69,10 @@ const S = {
   jump: { id: null, at: 0, seq: 0 },
   // In-thread search ("Search chat").
   ts: { open: false, q: '', results: [], sel: 0, seq: 0, timer: null, loading: false, error: '', shown: false, abort: null },
+  // Stage 5E reactions: per message id, toggles in flight ({ emoji: add }), a sequence per toggle and per
+  // re-read so only the newest answer commits, and the open message menu.
+  rx: { pending: new Map(), seq: new Map(), probe: new Map(), tapped: null },
+  msgMenu: null,
 };
 
 // gen changes whenever the window is replaced (another chat, a jump, Back to latest): page loads and
@@ -119,6 +123,7 @@ const ICONS = {
   wake: 'M13 3L5 13.5h6L10 21l9-11h-6z',
   search: 'M11 18a7 7 0 100-14 7 7 0 000 14zM20 20l-4.2-4.2',
   up: 'M12 19V5M6 11l6-6 6 6',
+  more: 'M6 12h.01M12 12h.01M18 12h.01',
 };
 function icon(name, size) {
   const svg = document.createElementNS(SVG_NS, 'svg');
@@ -314,6 +319,7 @@ function showLogin() {
   // The ended session's work stops: no resync retries, no requests still in flight.
   stopEvents();
   S.cache.clear();                            // transcripts never outlive the session
+  S.rx.pending.clear(); S.rx.seq.clear(); S.rx.probe.clear(); S.rx.tapped = null;
   const r = S.resync;
   clearTimeout(r.timer);
   r.pending = false; r.inflight = false; r.again = false; r.attempt = 0; r.initial = false; r.dirty = null;
@@ -667,7 +673,7 @@ function invalidate(flags) {
 // --- SSE: cursor seeded from /board, reset reloads, tick watchdog, reconnect banner --------
 
 const EVENT_TYPES = ['presence', 'principal', 'invite', 'pool', 'host', 'project', 'message', 'message_state',
-  'message_progress', 'conversation', 'server', 'reset', 'tick'];
+  'message_progress', 'reaction', 'conversation', 'server', 'reset', 'tick'];
 
 function stopEvents() {
   if (S.es) { S.es.close(); S.es = null; }
@@ -798,6 +804,7 @@ function onEvent(type, ev) {
       invalidate({ conv: inConv, board: true });
       break;
     case 'message_progress': invalidate({ conv: inConv, board: true }); break;
+    case 'reaction': onReactionEvent(d); break;           // one message's pills; the board is unchanged
     case 'conversation': invalidate({ convs: true }); break;
     case 'server': scheduleServers(); break;            // the topology only; the board is unchanged
     default: invalidate({ board: true });
@@ -1978,6 +1985,37 @@ document.addEventListener('pointerdown', (ev) => { if (!ev.target.closest('#conv
 window.addEventListener('resize', () => closeConvMenu(false));
 document.querySelector('.conv-list-wrap').addEventListener('scroll', () => closeConvMenu(false), { passive: true });
 
+// Message menu keys, and the ways it closes.
+$('msg-menu').addEventListener('keydown', (ev) => {
+  const items = Array.from($('msg-menu').querySelectorAll('button:not([disabled])'));
+  const i = items.indexOf(document.activeElement);
+  if (ev.key === 'Escape') { ev.preventDefault(); closeMsgMenu(true); }
+  else if (ev.key === 'ArrowDown') { ev.preventDefault(); items[(i + 1) % items.length].focus(); }
+  else if (ev.key === 'ArrowUp') { ev.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
+  else if (ev.key === 'Tab') closeMsgMenu(false);
+});
+document.addEventListener('pointerdown', (ev) => {
+  if (!ev.target.closest('#msg-menu') && !ev.target.closest('.msg-more')) closeMsgMenu(false);
+});
+window.addEventListener('resize', () => closeMsgMenu(false));
+$('messages').addEventListener('scroll', () => closeMsgMenu(false), { passive: true });
+
+// Touch screens have no hover: a tap on a bubble (not on a link, button or field) shows its actions,
+// and a tap elsewhere hides them again.
+const mqNoHover = window.matchMedia('(hover: none), (pointer: coarse)');
+$('messages').addEventListener('click', (ev) => {
+  if (!mqNoHover.matches) return;
+  const node = ev.target.closest('.msg[data-msg-id]');
+  const interactive = ev.target.closest('a, button, input, textarea, select, summary, img, [role="button"]');
+  for (const open of $('messages').querySelectorAll('.msg.is-tools')) if (open !== node) open.classList.remove('is-tools');
+  S.rx.tapped = node && node.classList.contains('is-tools') ? node.dataset.msgId : null;
+  if (!node || interactive || !node.querySelector('.msg-tools')) return;
+  const sel = window.getSelection && window.getSelection();
+  if (sel && !sel.isCollapsed) return;
+  // Kept in S.rx.tapped so a thread re-render (a new message, a refresh) leaves the actions open.
+  S.rx.tapped = node.classList.toggle('is-tools') ? node.dataset.msgId : null;
+});
+
 async function togglePin(c) {
   const was = !!c.pinned;
   c.pinned = !was;                    // optimistic
@@ -2687,16 +2725,187 @@ function messageNode(m, ctx) {
     foot.append(h('span', { class: 'msg-state ' + m.state, text: m.state === 'waiting' ? 'waiting' : m.state === 'failed'
       ? `failed: ${m.state_reason || 'delivery failed'}` : m.state }));
   }
-  if (!mine && !S.conv.read_only && !team && m.id != null && !m.local) {
-    foot.append(h('button', { type: 'button', class: 'quiet', onclick: () => { S.replyTo = m; saveDraft(); renderComposer();
-      $('compose-body').focus(); } }, 'Reply'));
+  if (canReply(m)) {
+    foot.append(h('button', { type: 'button', class: 'quiet', onclick: () => startReply(m) }, 'Reply'));
   }
+  const rx = reactionRow(m);
+  if (rx) bubble.append(rx);
   bubble.append(foot);
-  const node = h('div', { class: 'msg' + (mine ? ' mine' : '') + (m.local ? ' local' : ''), 'data-msg-id': m.id || '' });
+  const tools = msgTools(m);
+  if (tools) bubble.append(tools);
+  const tapped = tools && m.id != null && S.rx.tapped === String(m.id);
+  const node = h('div', { class: 'msg' + (mine ? ' mine' : '') + (m.local ? ' local' : '') + (tapped ? ' is-tools' : ''),
+    'data-msg-id': m.id || '',
+    oncontextmenu: (ev) => onMsgContextMenu(ev, m),
+    onkeydown: (ev) => { if (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10')) onMsgContextMenu(ev, m); } });
   if (!mine) node.append(avatar(m.sender, 'sm', { consul }));
   node.append(bubble);
   applyJumpMark(node, m);
   return node;
+}
+
+function canReply(m) {
+  return !isOwnerMsg(m) && !!S.conv && !S.conv.read_only && S.conv.kind !== 'agent_agent' && m.id != null && !m.local;
+}
+
+function startReply(m) {
+  S.replyTo = m; saveDraft(); renderComposer();
+  $('compose-body').focus();
+}
+
+// --- Stage 5E: reactions -------------------------------------------------------------------
+// Only reactions that exist are drawn (no empty emoji bar). The viewer's own toggles show at once
+// (S.rx.pending over m.reactions) and the server's answer, or a re-read after an SSE "reaction"
+// event, replaces m.reactions in the open thread and in the transcript cache alike.
+
+function viewer() {
+  const owner = S.board && S.board.owner;
+  const id = (S.me && S.me.principal_id) || ownerId();
+  return { id, display_name: owner && owner.id === id ? owner.display_name : 'You' };
+}
+
+function shownReactions(m) {
+  return B.overlayReactions(m.reactions, m.id != null ? S.rx.pending.get(m.id) : null, viewer());
+}
+
+function reactionRow(m) {
+  if (!MOD.rx) return null;
+  return MOD.rx.row(shownReactions(m), { viewerId: viewer().id, canReact: B.canReact(S.conv, m),
+    onToggle: (emoji) => toggleReaction(m, emoji) });
+}
+
+// Hover (and focus) actions: the quick thumbs up and the message menu. Absent where reacting is refused.
+function msgTools(m) {
+  if (!MOD.rx) return null;
+  return MOD.rx.tools({ canReact: B.canReact(S.conv, m), emoji: B.QUICK_EMOJI,
+    mine: B.hasReacted(shownReactions(m), viewer().id, B.QUICK_EMOJI),
+    onQuick: () => toggleReaction(m, B.QUICK_EMOJI), onMore: (ev) => openMsgMenu(ev, m), moreIcon: icon('more', 16) });
+}
+
+function currentMsg(id) { return S.msgs.find((x) => x && x.id === id) || null; }
+
+async function toggleReaction(m0, emoji) {
+  if (!S.conv || !B.canReact(S.conv, m0)) return;
+  const convId = S.conv.id;
+  const mid = m0.id;
+  const m = currentMsg(mid) || m0;
+  const add = !B.hasReacted(shownReactions(m), viewer().id, emoji);
+  S.rx.pending.set(mid, Object.assign({}, S.rx.pending.get(mid), { [emoji]: add }));
+  const seq = (S.rx.seq.get(mid) || 0) + 1;
+  S.rx.seq.set(mid, seq);
+  paintReactions(mid);
+  try {
+    const r = await api(add ? 'PUT' : 'DELETE', B.reactionPath(mid, emoji));
+    if (S.rx.seq.get(mid) !== seq) return;               // a newer toggle on this message owns the pills now
+    S.rx.pending.delete(mid);
+    commitReactions(convId, mid, r.reactions || []);
+  } catch (e) {
+    if (S.rx.seq.get(mid) !== seq) return;
+    S.rx.pending.delete(mid);
+    paintReactions(mid);                                 // back to what the server last said
+    if (e.name !== 'AbortError') toast(`Reaction not saved: ${e.status ? e.message : 'network error'}`, 'bad');
+  }
+}
+
+// The server's list for one message, written to the open thread (if it shows it) and to the cache.
+function commitReactions(convId, mid, reactions) {
+  if (S.conv && S.conv.id === convId && S.msgsConvId === convId) {
+    S.msgs = B.patchReactions(S.msgs, mid, reactions);
+    paintReactions(mid);
+  }
+  const entry = S.cache.get(convId);                     // get, not lruGet: an update is not a visit
+  if (entry) entry.msgs = B.patchReactions(entry.msgs, mid, reactions);
+}
+
+// SSE "reaction" names the message but carries no list: re-read that one message when it is on screen
+// or cached (a cold open reads it anyway).
+function onReactionEvent(d) {
+  const cid = d.conversation_id;
+  const mid = d.message_id;
+  if (cid == null || mid == null) return;
+  const open = S.conv && S.conv.id === cid && S.msgsConvId === cid && !!currentMsg(mid);
+  const entry = S.cache.get(cid);
+  const cached = !!(entry && entry.msgs.some((x) => x && x.id === mid));
+  if (open || cached) probeReactions(cid, mid);
+}
+
+async function probeReactions(cid, mid) {
+  const seq = (S.rx.probe.get(mid) || 0) + 1;
+  S.rx.probe.set(mid, seq);
+  try {
+    const r = await api('GET', `/api/v1/conversations/${cid}/messages?${B.reactionProbeQuery(mid)}`);
+    if (S.rx.probe.get(mid) !== seq) return;
+    const m = (r.messages || []).find((x) => x && x.id === mid);
+    if (m) commitReactions(cid, mid, m.reactions || []);
+  } catch (_e) { /* the next revalidation re-reads it */ }
+}
+
+// Redraw one message's pills and quick button in place: no full re-render, focus and scroll kept.
+function paintReactions(mid) {
+  const m = currentMsg(mid);
+  const node = m && MOD.rx && document.querySelector(`#messages .msg[data-msg-id="${CSS.escape(String(mid))}"]`);
+  if (!node) return;
+  const box = $('messages');
+  const stick = B.atBottom(box, 4);
+  MOD.rx.paint(node.querySelector(':scope > .bubble'), reactionRow(m), msgTools(m));
+  if (stick) box.scrollTop = box.scrollHeight;
+}
+
+// --- message menu: right-click, the keyboard menu keys, or the "..." hover action ----------------
+
+function onMsgContextMenu(ev, m) {
+  // A selection, a link or an image keeps the browser's own menu (copy, open link, save image).
+  const sel = window.getSelection && window.getSelection();
+  if (ev.type === 'contextmenu' && ((sel && !sel.isCollapsed) || (ev.target.closest && ev.target.closest('a, img')))) return;
+  if (!B.canReact(S.conv, m) && !canReply(m)) return;
+  openMsgMenu(ev, m);
+}
+
+function openMsgMenu(ev, m) {
+  ev.preventDefault();
+  ev.stopPropagation();
+  closeMsgMenu(false);
+  const anchor = ev.currentTarget && ev.currentTarget.getBoundingClientRect ? ev.currentTarget : ev.target;
+  const r = anchor.getBoundingClientRect();
+  const fromKeys = ev.type === 'keydown' || ev.type === 'click' || !ev.clientX;
+  const menu = clear($('msg-menu'));
+  const cur = currentMsg(m.id) || m;
+  if (B.canReact(S.conv, cur)) {
+    const mine = B.hasReacted(shownReactions(cur), viewer().id, B.QUICK_EMOJI);
+    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'react',
+      onclick: () => { closeMsgMenu(true); toggleReaction(cur, B.QUICK_EMOJI); } },
+    h('span', { class: 'ctx-emoji', 'aria-hidden': 'true', text: B.QUICK_EMOJI }),
+    h('span', { class: 'ctx-label', text: mine ? `Remove your ${B.QUICK_EMOJI}` : `React with ${B.QUICK_EMOJI}` })));
+  }
+  if (canReply(cur)) {
+    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'reply',
+      onclick: () => { closeMsgMenu(false); startReply(cur); } }, h('span', { class: 'ctx-label', text: 'Reply' })));
+  }
+  if (!menu.firstChild) return;
+  const more = document.querySelector(`#messages .msg[data-msg-id="${CSS.escape(String(m.id))}"] .msg-more`);
+  if (more) more.setAttribute('aria-expanded', 'true');
+  S.msgMenu = { id: m.id };
+  menu.hidden = false;
+  const x = fromKeys ? (ev.type === 'click' ? r.right - menu.offsetWidth : r.left + 24) : ev.clientX;
+  const y = fromKeys ? (ev.type === 'click' ? r.bottom + 4 : r.top + 24) : ev.clientY;
+  menu.style.left = Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8)) + 'px';
+  menu.style.top = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8)) + 'px';
+  menu.querySelector('[role="menuitem"]').focus();
+}
+
+function closeMsgMenu(restoreFocus) {
+  const menu = $('msg-menu');
+  if (!menu || menu.hidden) return;
+  menu.hidden = true;
+  const id = S.msgMenu && S.msgMenu.id;
+  S.msgMenu = null;
+  const node = id != null ? document.querySelector(`#messages .msg[data-msg-id="${CSS.escape(String(id))}"]`) : null;
+  const more = node && node.querySelector('.msg-more');
+  if (more) more.setAttribute('aria-expanded', 'false');
+  if (restoreFocus && node) {
+    const back = more || node.querySelector('.rx-pill, .msg-foot button');
+    if (back) back.focus({ preventScroll: true });
+  }
 }
 
 // Placeholder response from the agent: avatar, animated status, steps and elapsed time.

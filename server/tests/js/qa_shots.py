@@ -189,6 +189,7 @@ def desktop(c, base, outdir, theme):
   #     start of the history, a jump with Back to latest, Search chat, and messages in the switcher.
   shots += stage4f_desktop(c, outdir, sfx)
   shots += stage5a_desktop(c, outdir, sfx)
+  shots += stage5e_desktop(c, outdir, sfx)
   if light:
     c.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))")
     _ready(c, "document.getElementById('qs-dialog').open")
@@ -287,6 +288,25 @@ def stage5a_desktop(c, outdir, sfx):
   return shots
 
 
+CROSS = "__qa.plain().find((x) => x.textContent.includes('Cross-check: the CSP checklist'))"
+
+
+def stage5e_desktop(c, outdir, sfx):
+  """Kimi's tail with its reaction pills, one message's quick actions (keyboard focus) and its menu."""
+  shots = []
+  _fresh_kimi(c)
+  c.eval("__qa.bottom()")
+  c.eval(f"{CROSS}.querySelector('.rx-quick').focus({{ preventScroll: true }}), true")
+  _ready(c, "getComputedStyle(document.activeElement.closest('.msg-tools')).opacity === '1'")
+  shots.append(_shot(c, outdir, 'desktop-reactions' + sfx))
+  c.eval(f"{CROSS}.querySelector('.msg-more').click(), true")
+  _ready(c, "!document.getElementById('msg-menu').hidden")
+  shots.append(_shot(c, outdir, 'desktop-msg-menu' + sfx))
+  c.eval("document.getElementById('msg-menu').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true")
+  _ready(c, "document.getElementById('msg-menu').hidden")
+  return shots
+
+
 def login_page(c, base, outdir, name):
   """The sign-in page with the self-host panel (straight to the server: no proxy cookie)."""
   c.navigate(base + '/')
@@ -373,6 +393,14 @@ def mobile(c, base, outdir, theme):
   _ready(c, "document.querySelectorAll('#ts-results .ts-item').length === 2")
   shots.append(_shot(c, outdir, 'mobile-thread-search' + sfx))
   c.eval("document.getElementById('ts-close').click()")
+  # Stage 5E on the phone: the pills, and the quick actions a tap on a bubble shows.
+  _ready(c, "!!" + CROSS)
+  c.eval("__qa.bottom()")
+  c.eval(f"{CROSS}.querySelector('.msg-body').click(), true")
+  _ready(c, "!!document.querySelector('#messages .msg.is-tools')")
+  time.sleep(0.2)                               # the fade-in
+  shots.append(_shot(c, outdir, 'mobile-reactions' + sfx))
+  c.eval(f"{CROSS}.querySelector('.msg-body').click(), true")
   if theme == 'light':
     c.eval("__qa.tab('chats'); __qa.open('Dario')")
     _ready(c, "!!document.querySelector('#messages .image-strip img')")

@@ -96,20 +96,20 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['overflow'], [], 'elements crossing their containers')
 
   def test_desktop_board_light(self):
-    self.check(self.run_probe(1440, 900), 'desktop', 87)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A steps
+    self.check(self.run_probe(1440, 900), 'desktop', 94)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 7 Stage 5E
 
   def test_desktop_board_dark(self):
-    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 87, theme='dark')
+    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 94, theme='dark')
 
   def test_phone_board_light(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2)
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 13)
+    self.check(r, 'mobile', 14)
 
   def test_phone_board_dark(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2, theme='dark')
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 13, theme='dark')
+    self.check(r, 'mobile', 14, theme='dark')
 
   def test_initial_load_reads_board_then_conversations_then_events(self):
     # The SSE cursor comes from /board; /conversations must be read after it and the stream opened
@@ -621,6 +621,58 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  @staticmethod
+  def press(chrome, key, code, vk, text):
+    # keyDown with text: the browser's own activation (Enter clicks on keydown, Space on keyup).
+    chrome.send('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': key, 'code': code, 'windowsVirtualKeyCode': vk,
+                                           'text': text, 'unmodifiedText': text})
+    chrome.send('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': key, 'code': code, 'windowsVirtualKeyCode': vk})
+
+  def test_reaction_pills_toggle_with_trusted_enter_and_space_and_match_the_server_after_a_reload(self):
+    thumbs = '\U0001F44D'
+    cid, refs = self.board.history['conv'], self.board.history['refs']
+    pill = f"document.querySelector('#messages .msg[data-msg-id=\"{refs}\"] .rx-pill')"
+    state = f"(() => {{ const p = {pill}; return p ? p.getAttribute('aria-pressed') + ' ' + p.textContent : null; }})()"
+
+    def server():
+      r = self.board.owner.call('GET', f'/api/v1/conversations/{cid}/messages?after={refs - 1}&limit=1')
+      return sorted(x['by_name'] for x in r['messages'][0]['reactions'] if x['emoji'] == thumbs)
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                      timeout=20)
+      self.open_chat(chrome, 'Kimi', ready=f"!!{pill}")
+      self.assertEqual(chrome.eval(state), f'true {thumbs}2')
+      # i. Enter on the focused pill removes the owner's reaction; focus stays on the same pill.
+      chrome.eval(f"{pill}.focus(), true")
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for(f"{state} === 'false {thumbs}1'", timeout=3)
+      self.assertEqual(chrome.eval(f"document.activeElement === {pill}"), True)
+      deadline = time.time() + 4
+      while server() != ['Kimi'] and time.time() < deadline:
+        time.sleep(0.1)
+      self.assertEqual(server(), ['Kimi'])
+      # ii. Space adds it back.
+      self.press(chrome, ' ', 'Space', 32, ' ')
+      chrome.wait_for(f"{state} === 'true {thumbs}2'", timeout=3)
+      deadline = time.time() + 4
+      while server() != ['Kimi', 'Owner'] and time.time() < deadline:
+        time.sleep(0.1)
+      self.assertEqual(server(), ['Kimi', 'Owner'])
+      puts = [e for e in self.proxy.qa.log if e['method'] in ('PUT', 'DELETE') and '/reactions/' in e['path']]
+      self.assertEqual([e['method'] for e in puts], ['DELETE', 'PUT'], 'one request per key press')
+      # iii. Kimi removes theirs while the page is closed; a fresh load shows exactly what the server has.
+      self.board.react('kimi', refs, thumbs, remove=True)
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5", timeout=20)
+      self.open_chat(chrome, 'Kimi', ready=f"!!{pill}")
+      self.assertEqual(chrome.eval(state), f'true {thumbs}1')
+      self.assertEqual(chrome.eval(f"{pill}.title"), f'{thumbs} You')
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_visual_qa_screenshots(self):
     keep = os.environ.get('LYRA_QA_SHOTS')
     out = keep or tempfile.mkdtemp(prefix='lyra-shots-', dir=os.environ.get('LYRA_TEST_TMP'))
@@ -643,10 +695,12 @@ class WiredBoardTests(unittest.TestCase):
                    'desktop-quick-messages', 'mobile-jump-latest', 'mobile-thread-search',
                    # Stage 5A
                    'desktop-cold-open', 'desktop-project-tree', 'desktop-mode-toggle', 'desktop-task-dialog',
-                   'desktop-sign-in', 'phone360-chats-list', 'phone360-question-card', 'phone360-thread', 'phone360-sign-in'):
+                   'desktop-sign-in', 'phone360-chats-list', 'phone360-question-card', 'phone360-thread', 'phone360-sign-in',
+                   # Stage 5E
+                   'desktop-reactions', 'desktop-msg-menu', 'mobile-reactions'):
         self.assertIn(f'{view}-{theme}.png', names)
     self.assertIn('favicon-sizes.png', names)
-    self.assertEqual(len(paths), 97)
+    self.assertEqual(len(paths), 103)
     for p in paths:
       data = Path(p).read_bytes()
       self.assertTrue(data.startswith(b'\x89PNG') and len(data) > 10_000, p)

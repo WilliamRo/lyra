@@ -573,6 +573,9 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .msg:not(.mine) .msg-foot { justify-content: flex-start; }
 .msg-foot .quiet { font-size: .76rem; min-height: 26px; padding: .1rem .35rem; }
 .msg-foot .receipt { margin-top: 0; }
+/* Stage 5E: the bubble anchors its hover actions (reactions.css). */
+.bubble { position: relative; }
+.msg-menu { width: min(220px, calc(100vw - 16px)); }
 .msg-state { font-size: .74rem; color: var(--muted); }
 .msg-state.failed { color: var(--bad); }
 .msg-state.unconfirmed { color: var(--warn); }

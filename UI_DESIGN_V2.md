@@ -1,6 +1,6 @@
 # Lyra v2 UI Design: Visual System and Responsive Desktop + Mobile
 
-Status: design for review, 2026-11-28, branch `feat/lyra-v2-ui`; Wave 2 (schema v6) added 2026-11-29 on `feat/stage4-wave2-ui` (section 13); Stage 4F (windowed history, message search, jump links, no Tab cycling) added 2026-11-29 on `feat/stage4f-ux` (section 14); Stage 5A (delivery toggle, phone polish, transcript cache, project and task chat tree, self-host prompt) added 2026-11-29 on `feat/stage5a-ui` (section 15). Baseline: `UI_SPEC_AND_QA.md` (owner research spec, referenced below as "spec"). This document adds the visual system, layouts, component designs and the interaction details the spec leaves open, and it records which parts are already implemented as standalone modules on this branch (section 9).
+Status: design for review, 2026-11-28, branch `feat/lyra-v2-ui`; Wave 2 (schema v6) added 2026-11-29 on `feat/stage4-wave2-ui` (section 13); Stage 4F (windowed history, message search, jump links, no Tab cycling) added 2026-11-29 on `feat/stage4f-ux` (section 14); Stage 5A (delivery toggle, phone polish, transcript cache, project and task chat tree, self-host prompt) added 2026-11-29 on `feat/stage5a-ui` (section 15); Stage 5E (message reactions) added 2026-11-30 on `feat/stage5e-reactions` (section 16). Baseline: `UI_SPEC_AND_QA.md` (owner research spec, referenced below as "spec"). This document adds the visual system, layouts, component designs and the interaction details the spec leaves open, and it records which parts are already implemented as standalone modules on this branch (section 9).
 
 **Design Constitution (section 2.1): every visible surface stays clean and low-noise. It outranks every other section of this document.**
 
@@ -14,7 +14,7 @@ Constraints kept on this branch:
 
 - **Spec:** the v2 contract for layout, state, chat features, agent grouping, Admin & Senate, Projects and QA-01 to QA-28.
 - **Design guidance:** the workspace `frontend-design` skill (two-pass plan and self-critique, avoid templated defaults) and Vercel's `web-design-guidelines` checklist (accessibility, focus, forms, motion, typography, content handling).
-- **Survey of agent-orchestration UIs** (2026-11-28; sources in section 16): Vibe Kanban, Paperclip, Mission Control (builderz-labs), Linear (agent sessions and the March 2026 UI refresh) and the OpenAI Codex app (now documented as part of the ChatGPT desktop app).
+- **Survey of agent-orchestration UIs** (2026-11-28; sources in section 17): Vibe Kanban, Paperclip, Mission Control (builderz-labs), Linear (agent sessions and the March 2026 UI refresh) and the OpenAI Codex app (now documented as part of the ChatGPT desktop app).
 - **Rendering checks:** headless Chrome screenshots of the implemented modules at 1280 px, in dark mode, and at a true 390 x 844 viewport.
 
 ## 2. Design Direction
@@ -230,10 +230,13 @@ Survey input: Vibe Kanban and Codex group work by attention. Within each host or
 
 `.conv-view` is a column flex: header (fixed), `#messages` (`flex: 1; min-height: 0; overflow-y: auto`), composer (fixed). The header shows avatar, name, Consul badge, presence and the read-only note for team threads. A floating "New messages" pill appears above the composer when an update arrives while the reader is more than 48 px from the bottom. Since Stage 4F the thread holds a window of its history rather than the whole transcript, and the header carries one quiet "Search chat" control (section 14).
 
-### 6.4 Bubbles and reaction removal
+### 6.4 Bubbles and reactions
 
 - Agent bubbles: 28 px avatar in the gutter, name, time, body. Owner bubbles: right-aligned, `--bubble-me`, no avatar.
-- The reaction bar and quick-emoji buttons are removed (spec 4.6). The footer keeps only the lifecycle (owner messages), "Reply" for writable threads, and "Retry delivery" when needed.
+- No always-on reaction bar or row of quick emoji (spec 4.6 still holds). Since Stage 5E (section 16) a bubble shows **only the reactions that exist**, as pills under the body and above the footer (`👍 2`): one pill per emoji in the order it was first used, the viewer's own reaction marked with `aria-pressed="true"` and an accent outline and wash, a `title` naming who reacted ("You" for the viewer). A bubble nobody reacted to has no reaction row at all. Owner bubbles keep their pills on the right.
+- A pill is a toggle button: click, Enter or Space adds or removes the viewer's reaction. In threads the viewer cannot write to (agent-to-agent DMs, read-only threads) pills are `aria-disabled` and only inform.
+- Reacting without clutter: a small floating pair of actions (quick 👍 and "Message actions") sits on the bubble's top edge and appears on hover or keyboard focus inside the message; on touch screens a tap on the bubble shows the same pair as a row at the foot of that bubble (section 16.2). Right-click, the ContextMenu key or Shift+F10 opens the message menu ("React with 👍" or "Remove your 👍", "Reply").
+- The footer keeps only the lifecycle (owner messages), "Reply" for writable threads, and "Retry delivery" when needed.
 - Attachments render as an image strip of 120 x 72 px thumbnails (object-fit cover) that open the zoom viewer.
 
 ### 6.5 Composer
@@ -323,6 +326,7 @@ All modules are plain scripts that attach one global, use no dependencies, and a
 | `static/store.js` | `LyraStore.create(storage?, {namespace})` returning `view.load(ctx)`, `view.save`, `view.patch`, `drafts.key({convId} or {agentId})`, `drafts.save/load/clear/migrate/list` | Spec 3.1 and 3.2 |
 | `static/avatar.js` + `avatar.css` | `LyraAvatar.el(principal, size, {status, consul, label})` with size `xs`, `sm`, `md` or `lg`; `stack`, `spec`, `initials`, `contrast` | Spec 4.3 |
 | `static/lifecycle.js` + `lifecycle.css` | `LyraLifecycle.phase(msg, {replied, now})`, `replied(msg, msgs)`, `render(msg, ctx, handlers)`, `update(el, msg, ctx, handlers)` | Section 6.7, spec 5 |
+| `static/reactions.js` + `reactions.css` | `LyraReactions.row(reactions, {viewerId, canReact, onToggle})` (null without reactions), `tools({canReact, mine, emoji, onQuick, onMore, moreIcon})`, `paint(bubble, row, tools)` (in-place swap that keeps focus) | Section 6.4, section 16 |
 
 ### 9.1 Wiring for v4 (`app.js`, `index.html`, `app.css`), done in Stage 2
 
@@ -367,10 +371,10 @@ The modules still degrade safely: without KaTeX, math shows as TeX source; witho
 - `server/tests/test_js_modules.py` runs with the normal server suite:
   - **Hygiene scan:** no `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, `new Function` or style or event attributes in the modules, plus a check that the vendored KaTeX is present.
   - **Hygiene scan** also covers `app.js`, and a static check pins the live `web.CSP` to `'unsafe-inline'` for style attributes only.
-  - **Engine tests** (`tests/js/test_engine.js`, 54 cases): parser, geometry, storage (theme, sidebar, mutes, draft images), brand, avatar (server formats and image paths) and lifecycle (receipts, the live bubble, server `state` bullets and the `stale` flag), plus the Wave 2 rules (section 13.6), the Stage 4F rules (section 14.6) and the Stage 5A rules (section 15.9). Runs under JavaScriptCore (`jsc` on macOS) or Node (CI).
+  - **Engine tests** (`tests/js/test_engine.js`, 54 cases): parser, geometry, storage (theme, sidebar, mutes, draft images), brand, avatar (server formats and image paths) and lifecycle (receipts, the live bubble, server `state` bullets and the `stale` flag), plus the Wave 2 rules (section 13.6), the Stage 4F rules (section 14.6) the Stage 5A rules (section 15.9) and the Stage 5E rules (section 16.5). Runs under JavaScriptCore (`jsc` on macOS) or Node (CI).
   - **Browser tests** (`tests/js/test_dom.js`, 29 cases, plus the engine cases in the page): set `LYRA_BROWSER_TESTS=1` with Chrome or Chromium installed. Pages are served with the live Lyra CSP header; `tests/js/csp_probe.html` checks KaTeX against each blocked vector. Covers XSS payloads (QA-02), KaTeX and currency (QA-20), wide tables on 390 px (QA-18), the dialog size, wheel anchoring, drag clamping, double-click, keyboard, pinch and double-tap (QA-06, QA-07), focus return, avatars (QA-12), lifecycle (QA-21, QA-22) and persistent drafts (QA-11).
 - `server/tests/test_board_e2e.py` (opt-in with `LYRA_BROWSER_TESTS=1`) runs the wired board end to end. It seeds a real server through the public API (`tests/js/qa_board.py`: hosts with telemetry and an alias, pools with usage and a long duplicated label, Consul, PNG avatars, needs-input, stalled, held and offline agents, every message state including cancelled, an image, pins, a team thread, an orphaned upload, projects with all six task states and a blocked reason) and puts a test-only sign-in proxy in front, which can drop SSE streams. It then drives Chrome over the DevTools pipe (`tests/js/cdp.py`) at 1440 x 900 and at 390 x 844 (touch, DPR 2):
-  - `tests/js/qa/probe.js` runs 86 desktop and 13 phone feature checks with DOM events only, in light and in dark (17 desktop and 2 phone checks are Wave 2, section 13.6; 9 desktop and 1 phone check are Stage 4F, section 14.6; 5 desktop and 2 phone checks are Stage 5A, section 15.9). It also fails on any element that crosses its rail, card or row container. Proxy hooks inject failures, stalls and cursor resets, let seeded agents claim or post messages, and log request timing.
+  - `tests/js/qa/probe.js` runs 93 desktop and 14 phone feature checks with DOM events only, in light and in dark (17 desktop and 2 phone checks are Wave 2, section 13.6; 9 desktop and 1 phone check are Stage 4F, section 14.6; 5 desktop and 2 phone checks are Stage 5A, section 15.9; 7 desktop and 1 phone check are Stage 5E, section 16.5). It also fails on any element that crosses its rail, card or row container. Proxy hooks inject failures, stalls and cursor resets, let seeded agents claim or post messages, and log request timing.
   - Six more tests cover:
     - the load order (board, then conversations, then events);
     - the sidebar clamp with the Projects split at 1100 and 1300 px;
@@ -638,7 +642,42 @@ An image in a posted message keeps click-to-zoom. Where the chat can be written 
 - **@mention:** an engine case lists nine members on a bare `@`; `test_bare_at_lists_every_group_member_and_a_new_member_joins_the_open_chat_live` opens a project chat with six agents in a 520 px tall window, sees all six, adds a seventh while the transcript read is stalled and sees all seven without reopening, then checks with real arrow keys that the list scrolls (not the page) and keeps the highlighted member in view. It fails without the live sync.
 - **Screenshots (97 in all):** cold-open skeleton, project tree, delivery toggle, task dialog selects and the sign-in card on desktop; chats list, question card, thread and sign-in card on a 360 px phone; each in light and dark.
 
-## 16. Survey Notes and References
+## 16. Stage 5E: message reactions
+
+Branch `feat/stage5e-reactions` off `stage5ab-base` (`84f26d54`, Project #1, Task #10). Frontend, docs and tests only: the server's reaction API (`PUT` and `DELETE /api/v1/messages/{id}/reactions/{emoji}`, both answering `{ok, reactions}`), the `reactions` list on every message view (`[{emoji, by, by_name}]`, one row per person and emoji) and the SSE `reaction` event (`{message_id, conversation_id}`, no list) already existed; `server/lyra_server/*.py` and `schema.sql` are unchanged.
+
+### 16.1 Pills
+
+- Drawn by `LyraReactions.row` from `LyraBoard.reactionPills(reactions, viewerId)`: grouped by emoji in first-used order, one vote per person, `mine` for the viewer, a `title` such as "👍 Kimi, You" and an `aria-label` that says what a press does ("👍 2 reactions, from Kimi, You. Press to remove yours").
+- `.rx-row` is a wrapping flex row between the body (and image strip) and the footer; it exists only when there is at least one pill, so spec 4.6's "no reaction bar" still holds for every bubble nobody reacted to.
+- Unpressed pills use the card surface and `--line-strong`; the viewer's pill uses the accent outline and `--info-wash`, in both themes. On touch and narrow screens a pill keeps a 32 px look and gets a 44 px hit area from an invisible `::after` (wider row gap and a bottom margin keep hit areas apart from each other and from the footer's buttons).
+
+### 16.2 Quick actions and the message menu
+
+- `LyraReactions.tools` renders the quick 👍 (`aria-pressed`, "React with 👍" or "Remove your 👍") and "Message actions" (`aria-haspopup="menu"`, `aria-expanded`). They are omitted wherever reacting is refused (`LyraBoard.canReact`: no agent-to-agent threads, no read-only threads, no unsent messages), so read-only threads show pills and nothing else.
+- With a mouse the pair floats on the bubble's top edge over the head row's empty right end (never over the text), hidden until `:hover` or `:focus-within`. On touch screens (`hover: none` or `pointer: coarse`) a tap on a bubble (not on a link, button, image or a selection) toggles `.is-tools`, which shows the pair as a 44 px row at the foot of that bubble (remembered in `S.rx.tapped`, so a thread re-render keeps it open); a tap elsewhere hides it.
+- `#msg-menu` (the same `.ctx-menu` as the conversation menu) opens on right-click, the ContextMenu key, Shift+F10 inside a message, or "Message actions". Items: the 👍 toggle and Reply where Reply is offered. Arrow keys move, Escape closes and returns focus to "Message actions", Tab, a click outside, scrolling the thread or a resize close it. Right-click on selected text, a link or an image keeps the browser's own menu.
+
+### 16.3 Toggles, live events and the transcript cache
+
+- **Optimistic toggle:** a press records `{emoji: add}` in `S.rx.pending` for that message and repaints just its pills and quick action (`LyraReactions.paint`: no thread re-render, focus kept on the same pill or moved to the quick action when the pill goes away, the bottom kept when the reader was there). The display is `LyraBoard.overlayReactions(m.reactions, pending)`, so a transcript refresh landing mid-flight never flickers the pill. A per-message sequence lets only the newest toggle commit.
+- **Confirmed:** the `PUT` or `DELETE` answer's `reactions` replaces the message's list in the open thread and in that conversation's `S.cache` entry (`LyraBoard.patchReactions`, read with `Map.get` so an update is not a visit). **Refused:** the pending entry is dropped (back to the server's list) and a toast says "Reaction not saved: ...".
+- **Live:** `reaction` is now in the SSE subscription. The event names a message but carries no list, so when that message is on screen or in a cached window the board re-reads exactly that message (`after=<id - 1>&limit=1`, `LyraBoard.reactionProbeQuery`) and patches the open thread and the cache; other reactions are read with the conversation when it is opened. The board snapshot is not reloaded for reactions.
+- **Switching chats:** because cached entries are patched too, a warm open (section 15.3) paints the exact current reactions before its revalidation read returns. A resync, reconnect or sign-out still clears the cache, and sign-out clears the reaction state.
+
+### 16.4 Pure rules (`board.js`)
+
+`QUICK_EMOJI`, `reactionPills`, `hasReacted`, `toggledReactions`, `overlayReactions`, `patchReactions` (copies only the patched message and returns the same list for an unknown id), `canReact`, `reactionPath` (the emoji is one encoded path segment) and `reactionProbeQuery`.
+
+### 16.5 Verification
+
+- **Engine (2 new, 56 cases):** pills (order, one vote per person, the viewer as "You", labels, blank rows), optimistic toggles and the in-flight overlay without mutating the input; patches (copy-on-write, unknown ids, string ids), `canReact` for DMs, group chats, agent-to-agent, read-only and unsent messages, the encoded request path and the single-message re-read query.
+- **DOM (4 new, 33 cases, live CSP):** no row without reactions; row placement above the footer, pressed state, tooltip, labels and click toggles; read-only pills that cannot toggle and no quick actions; quick-action labels and states, hidden at rest and shown by `.is-tools` or focus (floating with a mouse, an in-bubble row on touch); repaints that keep focus on the same pill and fall back to the quick action.
+- **Probe (7 desktop and 1 phone checks new, both themes, plus one updated check):** seeded pills (shared and pressed, on an owner bubble, no empty rows, visibly marked, inside the bubble); the quick 👍 on focus with an optimistic pill before a stalled `PUT` answers, then one `PUT` and one `DELETE` agreed by the server; a refused toggle that reverts with a toast; the menu by right-click and Shift+F10 (items, focus, arrows, Escape back to "Message actions", react and remove) and the native menu over selected text; a live SSE reaction from Kimi through single-message re-reads only; a reaction made while the chat was away painted by the warm open while its read is stalled; a read-only agent DM with disabled pills, no actions, no menu and no request on click. On the phone: 32 px pills with a 44 px hit area, a tap that shows 44 px actions as a row below the text (kept open when a new message rebuilds the thread), react and unreact by tap, and a tap elsewhere that hides them. The Stage 2 check "reaction UI removed" now asserts no reaction row where nobody reacted and hidden quick actions.
+- **CDP test:** `test_reaction_pills_toggle_with_trusted_enter_and_space_and_match_the_server_after_a_reload` presses real Enter and Space on a focused pill (focus stays, one `DELETE` then one `PUT`, the server agrees), then a reaction removed by Kimi while the page is closed is shown exactly after a fresh load.
+- **Screenshots (103 in all):** `desktop-reactions` (pills and the focused quick actions), `desktop-msg-menu` and `mobile-reactions` (the tapped row), each in light and dark.
+
+## 17. Survey Notes and References
 
 | Product | Adopted | Avoided |
 | --- | --- | --- |

@@ -35,6 +35,15 @@
 //   LyraBoard.jumpPlan(id, loadedIds, convId, knownConvId) -> 'scroll' | 'around' | 'open' | 'locate'
 //   LyraBoard.searchPath(q, { convId, limit }) / searchable(q, min) / highlightParts(text, q)
 //   LyraBoard.tabAction({ mentionOpen, inComposer, shift }) -> 'mention' (Tab picks) or 'block'
+//
+// Stage 5E (message reactions):
+//   LyraBoard.QUICK_EMOJI                -> the one quick reaction, a thumbs up
+//   LyraBoard.reactionPills(reactions, viewerId) -> [{ emoji, count, mine, names, title, label }] in first-reacted order
+//   LyraBoard.hasReacted(reactions, viewerId, emoji) / toggledReactions(reactions, viewer, emoji, add)
+//   LyraBoard.overlayReactions(reactions, pending, viewer) -> what to show while a toggle is in flight
+//   LyraBoard.patchReactions(msgs, messageId, reactions) -> a new list with that message's reactions replaced
+//   LyraBoard.canReact(conv, msg)        -> the viewer may add or remove reactions on this message
+//   LyraBoard.reactionPath(messageId, emoji) / reactionProbeQuery(messageId)
 (function (root) {
   'use strict';
 
@@ -541,6 +550,82 @@
     return o.mentionOpen && o.inComposer && !o.shift ? 'mention' : 'block';
   }
 
+  // --- reactions (Stage 5E) ------------------------------------------------------
+
+  var QUICK_EMOJI = '👍';       // thumbs up
+
+  function sameId(a, b) { return a != null && b != null && String(a) === String(b); }
+
+  // One pill per emoji, in the order the emoji was first used; the viewer's own reaction marks the pill.
+  // The server sends one row per (reactor, emoji): { emoji, by, by_name }.
+  function reactionPills(reactions, viewerId) {
+    var order = [];
+    var by = {};
+    (reactions || []).forEach(function (r) {
+      if (!r || !r.emoji) return;
+      var p = by[r.emoji];
+      if (!p) { p = by[r.emoji] = { emoji: r.emoji, count: 0, mine: false, names: [], ids: {} }; order.push(p); }
+      var key = String(r.by);
+      if (Object.prototype.hasOwnProperty.call(p.ids, key)) return;   // one vote per person
+      p.ids[key] = true;
+      p.count += 1;
+      if (sameId(r.by, viewerId)) p.mine = true;
+      p.names.push(sameId(r.by, viewerId) ? 'You' : (r.by_name || 'Someone'));
+    });
+    return order.map(function (p) {
+      var who = p.names.join(', ');
+      return { emoji: p.emoji, count: p.count, mine: p.mine, names: p.names.slice(),
+        title: p.emoji + ' ' + who,
+        label: p.emoji + ' ' + p.count + (p.count === 1 ? ' reaction' : ' reactions') + ', from ' + who +
+          (p.mine ? '. Press to remove yours' : '. Press to add yours') };
+    });
+  }
+
+  function hasReacted(reactions, viewerId, emoji) {
+    return (reactions || []).some(function (r) { return r && r.emoji === emoji && sameId(r.by, viewerId); });
+  }
+
+  // The optimistic list after the viewer adds or removes one emoji; viewer is { id, display_name }.
+  function toggledReactions(reactions, viewer, emoji, add) {
+    var vid = viewer && viewer.id;
+    var rest = (reactions || []).filter(function (r) { return !(r && r.emoji === emoji && sameId(r.by, vid)); });
+    if (add) rest.push({ emoji: emoji, by: vid, by_name: (viewer && viewer.display_name) || 'You' });
+    return rest;
+  }
+
+  // pending maps emoji -> true (adding) or false (removing) for toggles still in flight.
+  function overlayReactions(reactions, pending, viewer) {
+    var out = (reactions || []).slice();
+    if (!pending) return out;
+    Object.keys(pending).forEach(function (e) { out = toggledReactions(out, viewer, e, !!pending[e]); });
+    return out;
+  }
+
+  function patchReactions(msgs, messageId, reactions) {
+    var hit = false;
+    var out = (msgs || []).map(function (m) {
+      if (!m || !sameId(m.id, messageId)) return m;
+      hit = true;
+      var copy = {};
+      Object.keys(m).forEach(function (k) { copy[k] = m[k]; });
+      copy.reactions = (reactions || []).slice();
+      return copy;
+    });
+    return hit ? out : msgs;
+  }
+
+  // The owner reads agent-to-agent threads but is not a member, so the server refuses (403 read_only).
+  function canReact(conv, msg) {
+    return !!(conv && msg && !conv.read_only && conv.kind !== 'agent_agent' && msg.id != null && !msg.local);
+  }
+
+  function reactionPath(messageId, emoji) {
+    return '/api/v1/messages/' + encodeURIComponent(String(messageId)) + '/reactions/' + encodeURIComponent(emoji);
+  }
+
+  // Re-reads exactly one message (the SSE "reaction" event names it but carries no list).
+  function reactionProbeQuery(messageId) { return 'after=' + (Number(messageId) - 1) + '&limit=1'; }
+
   // --- Senate servers ----------------------------------------------------------
 
   function serverHay(n) {
@@ -673,6 +758,15 @@
     searchPath: searchPath,
     highlightParts: highlightParts,
     tabAction: tabAction,
+    QUICK_EMOJI: QUICK_EMOJI,
+    reactionPills: reactionPills,
+    hasReacted: hasReacted,
+    toggledReactions: toggledReactions,
+    overlayReactions: overlayReactions,
+    patchReactions: patchReactions,
+    canReact: canReact,
+    reactionPath: reactionPath,
+    reactionProbeQuery: reactionProbeQuery,
     TEAM_PAGE_SIZE: TEAM_PAGE_SIZE,
     GROUP_PAGE_SIZE: GROUP_PAGE_SIZE,
     SERVER_STATUSES: SERVER_STATUSES.slice(),
