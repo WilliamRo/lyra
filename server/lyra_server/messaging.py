@@ -467,6 +467,20 @@ class MessagingMixin:
     rows = (c.execute(q, (message_id,)).fetchall() if c else self.db.all(q, (message_id,)))
     return [{'emoji': r['emoji'], 'by': r['reactor_id'], 'by_name': r['display_name']} for r in rows]
 
+  def _batched(self, q, keys, head=(), tail=(), c=None):
+    """Run q, which holds one {marks} IN-list placeholder, over keys in chunks.
+
+    head and tail are parameters bound before and after the IN list.
+    """
+    keys = list(dict.fromkeys(keys))
+    out = []
+    for i in range(0, len(keys), VIEW_BATCH):
+      chunk = keys[i:i + VIEW_BATCH]
+      sql = q.format(marks=','.join('?' * len(chunk)))
+      args = (*head, *chunk, *tail)
+      out.extend(c.execute(sql, args).fetchall() if c else self.db.all(sql, args))
+    return out
+
   def message_view(self, mid, c=None):
     views = self.message_views([mid], c=c)
     return views[0] if views else None
@@ -482,16 +496,8 @@ class MessagingMixin:
     if not ids:
       return []
 
-    def run(q, args):
-      return c.execute(q, args).fetchall() if c else self.db.all(q, args)
-
     def batched(q, keys):
-      keys = list(dict.fromkeys(keys))
-      out = []
-      for i in range(0, len(keys), VIEW_BATCH):
-        chunk = keys[i:i + VIEW_BATCH]
-        out.extend(run(q.format(marks=','.join('?' * len(chunk))), chunk))
-      return out
+      return self._batched(q, keys, c=c)
 
     rows = {r['id']: r for r in batched(
       'SELECT m.*, s.display_name AS sender_name, s.handle AS sender_handle, '
@@ -539,7 +545,7 @@ class MessagingMixin:
       'GROUP BY message_id', empty)} if empty else {}
     progress = self._progress_views(found, rows, batched)
     positions = self._queue_positions(
-      [rows[mid] for mid in found if rows[mid]['state'] == 'waiting' and not delivs.get(mid)], batched)
+      [rows[mid] for mid in found if rows[mid]['state'] == 'waiting' and not delivs.get(mid)], c=c)
     out = []
     for mid in found:
       m = rows[mid]
@@ -576,23 +582,29 @@ class MessagingMixin:
       })
     return out
 
-  def _queue_positions(self, msgs, batched):
-    """1-based queue position of waiting messages, one query per page.
+  def _queue_positions(self, msgs, c=None):
+    """1-based queue position of waiting messages, in claim order (priority, age, id).
 
-    Same order as the claim queue and _queue_position: priority first, then age, then id.
+    One message uses the indexed COUNT; a page ranks each recipient's queue in
+    SQL and returns only the requested rows, so no backlog is read into Python.
     """
     if not msgs:
       return {}
-    queues = {}
-    for r in batched("SELECT id, recipient_id, priority, created_at FROM messages "
-                     "WHERE recipient_id IN ({marks}) AND state='waiting'",
-                     [m['recipient_id'] for m in msgs]):
-      queues.setdefault(r['recipient_id'], []).append((-r['priority'], r['created_at'], r['id']))
-    rank = {}
-    for items in queues.values():
-      for pos, (_prio, _created, mid) in enumerate(sorted(items), 1):
-        rank[mid] = pos
-    return {m['id']: rank.get(m['id']) for m in msgs}
+    if len(msgs) == 1:
+      m = msgs[0]
+      q = ("SELECT COUNT(*) FROM messages WHERE recipient_id=? AND state='waiting' AND "
+           '(priority > ? OR (priority = ? AND (created_at < ? OR (created_at = ? AND id < ?))))')
+      args = (m['recipient_id'], m['priority'], m['priority'], m['created_at'], m['created_at'], m['id'])
+      row = c.execute(q, args).fetchone() if c else self.db.one(q, args)
+      return {m['id']: int(row[0]) + 1}
+    recipients = sorted({m['recipient_id'] for m in msgs})
+    marks = ','.join('?' * len(recipients))
+    rows = self._batched(
+      'SELECT id, pos FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY recipient_id '
+      'ORDER BY priority DESC, created_at, id) AS pos FROM messages '
+      f"WHERE recipient_id IN ({marks}) AND state='waiting') WHERE id IN ({{marks}})",
+      [m['id'] for m in msgs], head=recipients, c=c)
+    return {r['id']: int(r['pos']) for r in rows}
 
   def _progress_views(self, ids, rows, batched):
     """Active progress per message: the message row, else the freshest delivery row.
@@ -640,28 +652,48 @@ class MessagingMixin:
         'JOIN conversation_members cm ON cm.conversation_id = cv.id WHERE cm.principal_id=? ORDER BY cv.id',
         (viewer['id'],),
       )
+    conv_ids = [cv['id'] for cv in rows]
+    members = {}
+    for m in self._batched(
+        'SELECT cm.conversation_id, p.id, p.display_name, p.handle, p.kind, p.status, p.role, p.avatar FROM '
+        'conversation_members cm JOIN principals p ON p.id = cm.principal_id '
+        'WHERE cm.conversation_id IN ({marks}) ORDER BY cm.conversation_id, p.kind DESC, p.display_name, p.id',
+        conv_ids):
+      members.setdefault(m['conversation_id'], []).append(m)
+    lasts = {r['conversation_id']: r for r in self._batched(
+      'SELECT m.conversation_id, m.id, m.body, m.created_at, m.sender_id FROM messages m '
+      'JOIN (SELECT conversation_id, MAX(id) AS last_id FROM messages WHERE conversation_id IN ({marks}) '
+      'GROUP BY conversation_id) t ON t.last_id = m.id', conv_ids)}
+    empty = [r['id'] for r in lasts.values() if not r['body'].strip()]
+    image_counts = {r['message_id']: r['n'] for r in self._batched(
+      'SELECT message_id, COUNT(*) AS n FROM message_attachments WHERE message_id IN ({marks}) '
+      'GROUP BY message_id', empty)} if empty else {}
+    cursors = {r['conversation_id']: r['last_read_message_id'] for r in self._batched(
+      'SELECT conversation_id, last_read_message_id FROM conversation_reads '
+      'WHERE principal_id=? AND conversation_id IN ({marks})', conv_ids, head=(viewer['id'],))}
+    unread = {r['conversation_id']: r['n'] for r in self._batched(
+      'SELECT m.conversation_id, COUNT(*) AS n FROM messages m LEFT JOIN conversation_reads r '
+      'ON r.conversation_id = m.conversation_id AND r.principal_id = ? '
+      'WHERE m.conversation_id IN ({marks}) AND m.id > COALESCE(r.last_read_message_id, 0) '
+      'AND m.sender_id != ? GROUP BY m.conversation_id', conv_ids,
+      head=(viewer['id'],), tail=(viewer['id'],))}
     out = []
     for cv in rows:
-      members = self.db.all('SELECT p.id, p.display_name, p.handle, p.kind, p.status, p.role, p.avatar FROM '
-                            'conversation_members cm JOIN principals p ON p.id = cm.principal_id '
-                            'WHERE cm.conversation_id=? ORDER BY p.kind DESC, p.display_name',
-                            (cv['id'],))
-      last = self.db.one('SELECT id, body, created_at, sender_id FROM messages WHERE '
-                         'conversation_id=? ORDER BY id DESC LIMIT 1', (cv['id'],))
-      member_ids = [m['id'] for m in members]
-      cursor = self.db.one('SELECT last_read_message_id FROM conversation_reads WHERE principal_id=? AND conversation_id=?',
-                           (viewer['id'], cv['id']))
-      mid = cursor[0] if cursor else 0
-      unread = self.db.one('SELECT COUNT(*) FROM messages WHERE conversation_id=? AND id>? AND sender_id!=?',
-                           (cv['id'], mid, viewer['id']))[0]
+      mem = members.get(cv['id'], [])
+      last = lasts.get(cv['id'])
+      member_ids = [m['id'] for m in mem]
+      mid = cursors.get(cv['id'], 0)
       out.append({
         'id': cv['id'], 'kind': cv['kind'], 'title': cv['title'],
         'project_id': cv['project_id'], 'task_id': cv['task_id'],
-        'pinned': bool(cv['pinned']), 'pinned_at': cv['pinned_at'], 'unread_count': unread, 'last_read_message_id': mid,
-        'members': [{**dict(m), 'avatar': loads(m['avatar'])} for m in members],
+        'pinned': bool(cv['pinned']), 'pinned_at': cv['pinned_at'],
+        'unread_count': unread.get(cv['id'], 0), 'last_read_message_id': mid,
+        'members': [{'id': m['id'], 'display_name': m['display_name'], 'handle': m['handle'],
+                     'kind': m['kind'], 'status': m['status'], 'role': m['role'],
+                     'avatar': loads(m['avatar'])} for m in mem],
         'read_only': viewer['kind'] == 'owner' and viewer['id'] not in member_ids,
-        'last': ({'id': last['id'], 'excerpt': self.excerpt(last, 120), 'created_at': last['created_at'],
-                  'sender_id': last['sender_id']} if last else None),
+        'last': ({'id': last['id'], 'excerpt': self.excerpt(last, 120, count=image_counts.get(last['id'], 0)),
+                  'created_at': last['created_at'], 'sender_id': last['sender_id']} if last else None),
       })
     out.sort(key=lambda x: (not x['pinned'], -(x['pinned_at'] or 0) if x['pinned'] else
                             -(x['last']['created_at'] if x['last'] else 0), -x['id']))

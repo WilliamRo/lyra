@@ -533,9 +533,16 @@ class RegistryMixin:
     busy_flag = status.get('busy')
     prog_phase = active_row['phase'] if active_row else None
     prog_updated = active_row['updated_at'] if active_row else None
-    is_working = bool(prog_phase or busy_flag is True or act_state == 'busy')
-    # i. A fresh check-in that reports work outranks a missing Monitor stream: the
-    #    stream is re-armed between turns, so a working agent never reads as detached.
+    # i. An explicit idle report outranks progress left over from an earlier turn: progress
+    #    older than the idle transition, or older than progress_stale_sec. Progress posted
+    #    after the agent went idle (for example a fresh handoff's thinking) still counts.
+    explicit_idle = busy_flag is False or act_state == 'idle'
+    left_over = bool(prog_phase and explicit_idle and prog_updated is not None and (
+      (act_state == 'idle' and isinstance(act_since, (int, float)) and prog_updated < act_since)
+      or now - prog_updated > self.settings.progress_stale_sec))
+    is_working = bool(busy_flag is True or act_state == 'busy' or (prog_phase and not left_over))
+    # ii. A fresh check-in that reports work outranks a missing Monitor stream: the
+    #     stream is re-armed between turns, so a working agent never reads as detached.
     if status.get('attached') is False and not is_working:
       return False, 'detached', act_since or last_at
     if stale_waiting and not is_working and not self.is_consumer_active(pid, now):
@@ -546,7 +553,8 @@ class RegistryMixin:
     act_ref = max(refs) if refs else None
     if is_working and isinstance(last_act, (int, float)) and (now - last_act) > self.settings.stall_sec:
       return True, 'stalled', last_act + self.settings.stall_sec
-    if prog_phase and (now - (act_ref if act_ref is not None else prog_updated)) > self.settings.progress_stale_sec:
+    if is_working and prog_phase and \
+        (now - (act_ref if act_ref is not None else prog_updated)) > self.settings.progress_stale_sec:
       return True, 'stale', (act_ref if act_ref is not None else prog_updated) + self.settings.progress_stale_sec
     if is_working:
       return True, 'working', turn_started or prog_updated or act_since or last_at

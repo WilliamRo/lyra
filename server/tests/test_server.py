@@ -521,7 +521,7 @@ class AttachmentTests(ServerCase):
         self.assertEqual(o.call('GET', image['url']), (200, data))
         self.assertEqual(o.last_headers['Content-Type'], image['mime_type'])
         self.assertEqual(o.last_headers['X-Content-Type-Options'], 'nosniff')
-        self.assertIn("img-src 'self' data:", o.last_headers['Content-Security-Policy'])
+        self.assertIn("img-src 'self';", o.last_headers['Content-Security-Policy'])
         self.assertTrue(o.last_headers['Content-Disposition'].startswith('inline; filename="'))
         self.assertEqual(o.last_headers['Cache-Control'], 'private, max-age=86400')
     for data, status, code in [(b'', 422, 'empty_attachment'), (self.png * 2, 413, 'attachment_too_large'),
@@ -1863,6 +1863,74 @@ class StageFiveBackendTests(ServerCase):
     with urllib.request.urlopen(self.base + '/static/vendor/katex/katex.min.css') as response:
       self.assertIsNone(response.headers.get('ETag'))
       self.assertEqual(response.headers.get('Cache-Control'), 'public, max-age=604800')
+
+  def selects_during(self, fn):
+    statements = []
+    self.app.db.conn.set_trace_callback(statements.append)
+    try:
+      result = fn()
+    finally:
+      self.app.db.conn.set_trace_callback(None)
+    return result, [q for q in statements if q.lstrip().upper().startswith('SELECT')]
+
+  def test_explicit_idle_outranks_leftover_progress(self):
+    o = self.owner()
+    a = self.agent(o, 'idler')
+    def eff():
+      return self.app.presence_view(a.pid)['effective_status']
+    m = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': 'earlier turn'})['message']
+    lease = self.claim(a)['lease_id']
+    self.api(a, 'POST', f'deliveries/{lease}/delivered')
+    self.api(a, 'PUT', f"messages/{m['id']}/progress", {'phase': 'working', 'summary': 'half done'})
+    self.checkin(a, status={'busy': True})
+    self.assertEqual(eff(), 'working')
+    self.clock.advance(self.settings.progress_stale_sec + 5)
+    now = self.clock()
+    idle = {'state': 'idle', 'since': now, 'last_activity_at': now, 'idle_source': 'stop'}
+    self.checkin(a, status={'busy': False, 'attached': False, 'activity': idle})
+    self.assertEqual(eff(), 'detached')
+    self.checkin(a, status={'busy': False, 'attached': True, 'activity': idle})
+    self.assertEqual(eff(), 'idle')
+    # i. Progress posted after the idle transition (a fresh turn) counts as work again.
+    self.clock.advance(5)
+    self.api(a, 'PUT', f"messages/{m['id']}/progress", {'phase': 'thinking'})
+    self.assertEqual(eff(), 'working')
+    self.api(a, 'PUT', f"messages/{m['id']}/progress", {'phase': 'done'})
+
+  def test_single_message_queue_position_uses_indexed_count(self):
+    o = self.owner()
+    a = self.agent(o, 'backlog')
+    sent = [self.api(o, 'POST', 'messages', {'to': a.pid, 'body': f'job {i}'})['message'] for i in range(6)]
+    view, selects = self.selects_during(lambda: self.app.message_view(sent[3]['id']))
+    self.assertEqual(view['queue_position'], 4)
+    self.assertTrue(any(q.startswith('SELECT COUNT(*) FROM messages WHERE recipient_id') for q in selects), selects)
+    self.assertFalse(any('ROW_NUMBER' in q for q in selects), selects)
+    page, selects = self.selects_during(
+      lambda: self.api(o, 'GET', f"conversations/{sent[0]['conversation_id']}/messages?limit=3"))
+    self.assertEqual([x['queue_position'] for x in page['messages']], [4, 5, 6])
+    self.assertEqual(sum('ROW_NUMBER' in q for q in selects), 1, selects)
+    self.assertFalse(any(q.startswith('SELECT COUNT(*) FROM messages WHERE recipient_id') for q in selects), selects)
+
+  def test_conversation_list_query_count_is_constant(self):
+    o = self.owner()
+    peers = [self.agent(o, f'peer{i}') for i in range(4)]
+    for i, a in enumerate(peers):
+      self.api(o, 'POST', 'messages', {'to': a.pid, 'body': f'hello {i}'})
+      self.api(a, 'POST', 'messages', {'to': 'owner', 'body': f'reply {i}'})
+    self.checkin(peers[1], capabilities={'images': True})
+    image = self.upload(o, 'list.png')
+    self.api(o, 'POST', 'messages', {'to': peers[1].pid, 'body': '', 'attachment_ids': [image['id']]})
+    before, selects_before = self.selects_during(lambda: self.api(o, 'GET', 'conversations')['conversations'])
+    for i in range(6):
+      self.api(o, 'POST', 'messages', {'to': self.agent(o, f'late{i}').pid, 'body': 'ping'})
+    after, selects_after = self.selects_during(lambda: self.api(o, 'GET', 'conversations')['conversations'])
+    self.assertEqual(len(after), len(before) + 6)
+    # i. Six more conversations used to cost 24 more queries; the batched list costs none.
+    self.assertLessEqual(len(selects_after), len(selects_before) + 1, selects_after)
+    by_peer = {next(m['id'] for m in c['members'] if m['kind'] == 'agent'): c for c in after if c['kind'] == 'owner_agent'}
+    self.assertEqual((by_peer[peers[0].pid]['unread_count'], by_peer[peers[0].pid]['last']['excerpt']), (1, 'reply 0'))
+    self.assertEqual(by_peer[peers[1].pid]['last']['excerpt'], '[Image]')
+    self.assertEqual([m['kind'] for m in by_peer[peers[2].pid]['members']], ['owner', 'agent'])
 
   def test_manual_cleanup_keeps_unsent_uploads(self):
     o = self.owner()
