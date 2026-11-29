@@ -69,6 +69,9 @@ def desktop(c, base, outdir, theme):
   # iii. Pools by provider with the long duplicated label, and the held Claude queue.
   c.eval("__qa.group('provider')")
   _ready(c, "document.querySelectorAll('.provider-section').length >= 4")
+  c.eval("document.getElementById('roster').scrollTop = 0")
+  _ready(c, "document.querySelectorAll('.qbar').length >= 4")
+  shots.append(_shot(c, outdir, 'desktop-pools-quota' + sfx))
   c.eval("__qa.qa('.rail-card[data-pool-id]').find((x) => x.textContent.includes('Google AI Ultra')).click()")
   _ready(c, "!!document.querySelector('.rail-details .kv')")
   c.eval("""(() => { const g = __qa.qa('.provider-section').find((s) => s.dataset.provider === 'google');
@@ -94,6 +97,17 @@ def desktop(c, base, outdir, theme):
   _ready(c, "!document.getElementById('host-menu').hidden")
   shots.append(_shot(c, outdir, 'desktop-host-menu' + sfx))
   c.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+  # v b. Conversation groups: DM Between Agents expanded with its pager; the Direct Message menu.
+  c.eval("__qa.q('.conv-group[data-group=\"team\"] .conv-group-toggle').click()")
+  _ready(c, "!!document.querySelector('.conv-group[data-group=\"team\"] .pager')")
+  shots.append(_shot(c, outdir, 'desktop-conv-groups' + sfx))
+  c.eval("""(() => { const r = __qa.row('Gem').querySelector('.conv-main'); const b = r.getBoundingClientRect();
+    r.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: b.left + 120, clientY: b.top + 20 }));
+    return true; })()""")
+  _ready(c, "!document.getElementById('conv-menu').hidden")
+  shots.append(_shot(c, outdir, 'desktop-conv-menu' + sfx))
+  c.eval("document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));"     # outside press closes it
+         " __qa.q('.conv-group[data-group=\"team\"] .conv-group-toggle').click()")
   # vi. Composer: hover the paperclip so its tooltip shows.
   c.eval("__qa.bottom()")
   _hover(c, '#compose-attach')

@@ -160,6 +160,14 @@ class SeededBoard:
     self.live[handle] = {'metrics': metrics, 'status': status, 'usage': usage, 'images': images, 'host': host}
     return a.call('POST', '/api/v1/checkin', body)
 
+  def deliver_until(self, handle, message_id, limit=10):
+    """Claim and deliver an agent's queue up to and including one message."""
+    for _ in range(limit):
+      got = self.deliver(handle)
+      if not got or got['id'] == message_id:
+        return got
+    raise AssertionError(f'{handle} never received message {message_id}')
+
   def deliver(self, handle):
     a = self.agents[handle]
     got = a.call('POST', '/api/v1/deliveries/claim?wait=0')
@@ -205,6 +213,7 @@ class SeededBoard:
     o.call('PATCH', f"/api/v1/admin/principals/{self.ids['kimi']}", {'avatar': {'image': '/static/avatars/kimi.png'}})
     o.call('PUT', '/api/v1/admin/hosts/mac-mini.local', {'display_name': 'Malaysia Mac mini'})
     old = self.join('old', 'Old helper', 'mac-mini.local', 'anthropic', checkin=False)
+    old.call('POST', '/api/v1/messages', {'to': 'gem', 'body': 'Handing over before I go: the old notes are in /archive.'})
     o.call('POST', f'/api/v1/admin/principals/{old.pid}/revoke', {})
     o.call('PATCH', f'/api/v1/admin/pools/{pa}', {'reporter_principal_id': self.ids['dario']})
     o.call('PATCH', f'/api/v1/admin/pools/{pb}', {'reporter_principal_id': self.ids['claude']})
@@ -263,7 +272,7 @@ class SeededBoard:
     o.call('POST', '/api/v1/attachments', raw=png_bytes(64, 40), headers={'X-Filename': 'orphan.png'})
     # Owner and Gem (Consul): thinking.
     g = o.call('POST', '/api/v1/messages', {'to': self.ids['gem'], 'body': 'As Consul, please review the invite ledger.'})['message']
-    self.deliver('gem')
+    self.deliver_until('gem', g['id'])          # the old helper's note to Gem is queued ahead of it
     self.agents['gem'].call('PUT', f"/api/v1/messages/{g['id']}/progress", {'phase': 'thinking'})
     # Owner and Echo: unconfirmed handoff.
     o.call('POST', '/api/v1/messages', {'to': self.ids['echo'], 'body': 'Echo this back, please.'})
@@ -295,6 +304,18 @@ class SeededBoard:
     self.project_id = proj['id']
     o.call('POST', '/api/v1/projects', {'name': 'Lecture notes v2', 'description': 'Course materials refresh.',
                                         'pm_principal_id': self.ids['gem'], 'member_ids': [self.ids['gem']]})
+    # More agent-to-agent DMs, sent last so they queue behind the owner's messages (and never to Echo or
+    # Codex, whose queues other tests claim from): ten in all, so "DM Between Agents" pages (five per
+    # page) and Gem's context menu pages too (six DMs).
+    for sender, to, text in [('claude', 'gem', 'Can you double-check the KaTeX font MIME list?'),
+                             ('claude', 'kimi', 'Sharing the benchmark seeds for the ablation.'),
+                             ('dario', 'gem', 'CSP header draft attached in the project thread.'),
+                             ('dario', 'kimi', 'Need your GPU numbers for the route audit.'),
+                             ('gem', 'kimi', 'Consul note: please log the dataset split you pick.'),
+                             ('echo', 'dario', 'Echo test ping between agents.'),
+                             ('echo', 'gem', 'Echo test ping, second pair.'),
+                             ('codex', 'gem', 'Release branch is ready for review.')]:
+      self.agents[sender].call('POST', '/api/v1/messages', {'to': to, 'body': text})
     return self
 
 

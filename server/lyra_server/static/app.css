@@ -8,6 +8,11 @@
   color-scheme: light dark;
   --bg: light-dark(#f6f7f9, #121316);
   --bg-2: light-dark(#eef0f3, #18191c);
+  /* Machine and pool cards: their own tone and border, clearly apart from the agent list (#202124)
+     and the page (#121316) in dark, and from white cards in light. */
+  --rail: light-dark(#eceef2, #2e3035);
+  --rail-hover: light-dark(#e4e7ec, #34373c);
+  --rail-line: light-dark(#d3d7dd, #4a4d53);
   --card: light-dark(#ffffff, #202124);
   --raised: light-dark(#ffffff, #282a2e);
   --text: light-dark(#1f2328, #e8eaed);
@@ -132,7 +137,9 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
   border-radius: var(--r-pill); background: var(--accent); color: var(--accent-text); font-size: .7rem; font-weight: 700;
   font-variant-numeric: tabular-nums; }
 .count-badge.is-needs { background: var(--warn); color: light-dark(#ffffff, #202124); }
-.scroll { overflow-y: auto; overscroll-behavior: contain; min-height: 0; }
+/* Scroll containers are also containing blocks: an absolutely positioned descendant (a visually
+   hidden label, a tooltip) is clipped with the content instead of stretching the app shell. */
+.scroll { overflow-y: auto; overscroll-behavior: contain; min-height: 0; position: relative; }
 .prov { display: inline-grid; place-items: center; flex: none; line-height: 0; }
 .prov-row { display: inline-flex; align-items: center; gap: .55rem; color: var(--muted); }
 
@@ -282,21 +289,34 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .ctx-ring .ring-track { opacity: .22; }
 
 /* Rail group: tall host or pool card on the left, agents on the right. */
-.rail-group { display: grid; grid-template-columns: clamp(108px, 34%, 180px) minmax(0, 1fr); border: 1px solid var(--line);
+.rail-group { display: grid; grid-template-columns: clamp(108px, 34%, 180px) minmax(0, 1fr); border: 1px solid var(--rail-line);
   border-radius: var(--r-card); overflow: hidden; background: var(--card); }
 .rail-group.is-offline .rail-card { opacity: .78; }
 .rail-group.single { grid-template-columns: minmax(0, 1fr); }
 .rail-card { display: flex; flex-direction: column; align-items: stretch; gap: .35rem; text-align: left; border-radius: 0;
-  border: 0; border-right: 1px solid var(--line); background: var(--bg-2); padding: .55rem .5rem; min-height: 100%;
-  min-width: 0; font-weight: 400; }
-.rail-card:hover { background: color-mix(in srgb, var(--hover) 100%, var(--bg-2)); }
+  border: 0; border-right: 1px solid var(--rail-line); background: var(--rail); padding: .55rem .5rem; min-height: 100%;
+  min-width: 0; font-weight: 400; box-shadow: inset 0 1px 0 light-dark(rgba(255, 255, 255, .6), rgba(255, 255, 255, .04)); }
+.rail-card:hover { background: var(--rail-hover); }
+.rail-details { background: var(--card); }
 .rail-name { font-weight: 650; font-size: .86rem; line-height: 1.25; min-width: 0;
   overflow-wrap: normal; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rail-title { display: flex; align-items: center; gap: .35rem; min-width: 0; }
 .rail-sub { font-size: .74rem; color: var(--muted); line-height: 1.3; overflow-wrap: normal; }
 .rail-gb { font-size: .68rem; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
-.rail-chev { margin-top: auto; font-size: .74rem; color: var(--accent); }
+/* Same chevron as agent rows: rotates a quarter turn when the card is expanded. */
+.rail-chev { margin-left: auto; flex: none; display: inline-grid; place-items: center; color: var(--muted); }
+.rail-chev svg { transition: transform .12s ease-out; }
+.rail-card[aria-expanded="true"] .rail-chev svg { transform: rotate(90deg); }
+.rail-card:hover .rail-chev { color: var(--text); }
+
+/* Remaining quota on pool cards: the primary window and the 5 h or session window. */
+.quota-bars { display: grid; gap: 4px; width: 100%; min-width: 0; }
+.qbar { display: grid; grid-template-columns: 2.7em minmax(0, 1fr) 2.5em; align-items: center; gap: .3rem; min-width: 0;
+  font-size: .66rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.qbar .track { height: 5px; border-radius: 3px; background: color-mix(in srgb, var(--line-strong) 70%, transparent); }
+.qbar-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.qbar-val { text-align: right; white-space: nowrap; }
 .rail-agents { min-width: 0; display: grid; align-content: start; container-type: inline-size; }
 @container (max-width: 300px) {
   .agent-handle { display: none; }   /* names and pills need the room; the handle is in the drawer and tooltip */
@@ -349,8 +369,6 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .agent-extra { flex: 1 1 0; min-width: min(7ch, 100%); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .agent-chev { color: var(--muted); font-size: .8rem; flex: none; transition: transform .12s ease-out; }
 .agent-main[aria-expanded="true"] .agent-chev { transform: rotate(90deg); }
-.agent-chat { flex: none; min-height: 32px; padding: .2rem .6rem; font-size: .8rem; color: var(--accent);
-  border-color: var(--line-strong); background: var(--card); }
 .agent-details { padding: .2rem .8rem .75rem 2.95rem; display: grid; gap: .6rem; }
 .rail-agents .agent-details { padding-left: .6rem; }
 .rail-agents .kv { grid-template-columns: 6.4rem minmax(0, 1fr); }
@@ -358,11 +376,29 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .agent-actions button { min-height: 32px; padding: .25rem .65rem; font-size: .82rem; }
 .hold-note { font-size: .78rem; color: var(--hold); }
 
-/* Floating context menu (machine aliases). */
+/* Floating context menus (machine aliases, Direct Message cards). */
 .ctx-menu { position: fixed; z-index: 60; min-width: 200px; padding: .3rem; display: grid; gap: 1px; background: var(--raised);
   border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow-float); }
 .ctx-menu button { text-align: left; min-height: 34px; padding: .35rem .65rem; border-radius: 7px; font-size: .86rem; font-weight: 500; }
 .ctx-menu button:hover, .ctx-menu button:focus-visible { background: var(--hover); outline: none; }
+.conv-menu { width: min(280px, calc(100vw - 16px)); }
+.ctx-section { display: grid; gap: 1px; min-width: 0; }
+.ctx-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .25rem .4rem .25rem .65rem;
+  font-size: .74rem; font-weight: 600; color: var(--muted); }
+.ctx-item { display: flex; align-items: center; gap: .5rem; min-width: 0; width: 100%; }
+.ctx-label { flex: 1; min-width: 0; }
+.ctx-time, .ctx-note { flex: none; font-size: .72rem; color: var(--muted); font-weight: 400; }
+.ctx-item[aria-disabled="true"] { opacity: .6; cursor: not-allowed; }
+.ctx-item[aria-disabled="true"]:hover { background: transparent; }
+.ctx-sep { height: 1px; background: var(--line); margin: .25rem .3rem; }
+.ctx-empty { font-size: .8rem; color: var(--muted); padding: .2rem .65rem .4rem; }
+
+/* Compact pager: "< 1/N >". */
+.pager { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+.pager-btn { display: inline-grid; place-items: center; width: 26px; height: 26px; min-height: 0; padding: 0; border-radius: 6px;
+  color: var(--muted); }
+.pager-btn:hover:not(:disabled) { color: var(--text); background: var(--hover); }
+.pager-pos { font-size: .72rem; color: var(--muted); min-width: 2.4em; text-align: center; }
 
 /* ============================================================================
    6. Conversations and thread
@@ -380,7 +416,22 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
   .chats[data-view] .conv-list-wrap { display: block; }
   .conv-back { display: none !important; }
 }
-.conv-list { display: grid; gap: 2px; }
+.conv-list { display: grid; gap: .35rem; }
+/* Groups: Pinned, Direct Message, DM Between Agents (collapsible, the last one paged). */
+.conv-group { display: grid; gap: 2px; }
+.conv-group-head { display: flex; align-items: center; justify-content: space-between; gap: .4rem; min-width: 0;
+  padding: 0 .15rem 0 0; }
+.conv-group-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: .4rem; min-height: 30px; padding: .2rem .35rem;
+  font-size: .8rem; font-weight: 600; color: var(--muted); border-radius: 8px; text-align: left; }
+.conv-group-toggle:hover { color: var(--text); background: var(--hover); }
+.conv-group-chev { display: inline-grid; place-items: center; flex: none; }
+.conv-group-chev svg { transition: transform .12s ease-out; }
+.conv-group-toggle[aria-expanded="true"] .conv-group-chev svg { transform: rotate(90deg); }
+.conv-group-title { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conv-group-count { flex: none; font-size: .68rem; font-weight: 600; padding: 0 .4rem; border-radius: var(--r-pill);
+  background: var(--code); color: var(--muted); }
+.conv-group-body { display: grid; gap: 2px; }
+.conv-group[data-group="team"] .conv-row .conv-title { font-weight: 500; }   /* agent chatter stays quiet */
 .conv-row { position: relative; display: flex; align-items: center; border-radius: 10px; }
 .conv-row:hover { background: var(--hover); }
 .conv-row.active { background: var(--selected); }
@@ -504,7 +555,7 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .pane-projects { min-height: 0; }
 .projects { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: .8rem; }
 .proj-list, .proj-detail { background: var(--card); border: 1px solid var(--line); border-radius: var(--r-card);
-  min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: .8rem; }
+  min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: .8rem; position: relative; }
 .projects[data-view="list"] .proj-detail, .projects[data-view="detail"] .proj-list { display: none; }
 @media (min-width: 1200px) {          /* same breakpoint as the Chats split */
   .projects { grid-template-columns: 300px minmax(0, 1fr); }
@@ -671,8 +722,9 @@ dialog.help { padding: 1.1rem 1.2rem; }
 }
 @media (pointer: coarse), (max-width: 959px) {
   button, button.quiet, .tab, .seg-btn, .filter, .conv-pin, select, input:not([type="checkbox"]) { min-height: 44px; }
-  .agent-chat, .agent-actions button, .msg-foot .quiet, .conn-banner button, .task-side select, .rail-actions button,
-  .ctx-menu button, .quota-alert button, .mode-pick select, .pick { min-height: 44px; }
+  .agent-actions button, .msg-foot .quiet, .conn-banner button, .task-side select, .rail-actions button,
+  .ctx-menu button, .quota-alert button, .mode-pick select, .pick, .conv-group-toggle { min-height: 44px; }
+  .pager-btn { width: 44px; height: 44px; }
   .task-who button { min-width: 44px; min-height: 44px; display: inline-grid; place-items: center; }
   /* 44 px hit area around the 24 px visible remove dot */
   .staged-image .remove { width: 44px; height: 44px; top: -8px; right: -8px; background: transparent; isolation: isolate; }

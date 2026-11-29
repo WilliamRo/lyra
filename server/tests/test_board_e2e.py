@@ -20,6 +20,11 @@
 #     retries, a hung reconnect (watchdog), task dialog generations, 401 sign-out
 #   - Round 3: a late reconnect snapshot released after a newer message never
 #     overwrites the transcript or the conversation list
+#   - Stage 4A: pool quota bars (primary and 5 h), no Chat buttons (middle-click
+#     to chat), chevron cards, rail contrast in both themes, thumbnail reference
+#     insert and the 10 MB cap, Direct Message / DM Between Agents groups (owner-
+#     only unread, collapsible, paged), the DM context menu with hide and unhide,
+#     and composer height across tab switches, refreshes and reloads
 #   - zero page errors, console errors or CSP violations (except failures the
 #     probe injected on purpose), and no element that crosses its container
 #   - visual QA screenshots in light and dark (kept when LYRA_QA_SHOTS=<dir>)
@@ -78,10 +83,10 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['overflow'], [], 'elements crossing their containers')
 
   def test_desktop_board_light(self):
-    self.check(self.run_probe(1440, 900), 'desktop', 49)
+    self.check(self.run_probe(1440, 900), 'desktop', 55)
 
   def test_desktop_board_dark(self):
-    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 49, theme='dark')
+    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 55, theme='dark')
 
   def test_phone_board_light(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2)
@@ -217,6 +222,31 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_composer_height_survives_reload_and_tab_switches(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5", timeout=20)
+      row = "[...document.querySelectorAll('.conv-row')].find((r) => r.querySelector('.conv-title span').textContent === 'Claude')"
+      chrome.eval(f"{row}.querySelector('.conv-main').click()")
+      chrome.wait_for("document.getElementById('conv-header').textContent.includes('Claude') && !document.getElementById('composer').hidden")
+      chrome.eval("(() => { const b = document.getElementById('compose-body'); b.value = 'one\\ntwo\\nthree\\nfour\\nfive\\nsix';"
+                  " b.dispatchEvent(new Event('input', { bubbles: true })); return true; })()")
+      height = lambda: chrome.eval("document.getElementById('compose-body').getBoundingClientRect().height")
+      grown = height()
+      self.assertGreater(grown, 100)
+      chrome.navigate(self.proxy.base + '/')                  # reload: the draft comes back at its height
+      chrome.wait_for("document.getElementById('conv-header').textContent.includes('Claude')"
+                      " && document.getElementById('compose-body').value.split('\\n').length === 6", timeout=20)
+      chrome.wait_for(f"Math.abs(document.getElementById('compose-body').getBoundingClientRect().height - {grown}) < 1", timeout=5)
+      for tab in ('projects', 'senate', 'chats'):
+        chrome.eval(f"document.querySelector('[data-tab=\"{tab}\"]').click()")
+        time.sleep(0.15)
+      self.assertAlmostEqual(height(), grown, delta=1)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_sidebar_clamp_and_projects_split(self):
     chrome = Chrome().open_page(1100, 900)
     try:
@@ -257,12 +287,13 @@ class WiredBoardTests(unittest.TestCase):
     names = {Path(p).name for p in paths}
     for theme in ('light', 'dark'):
       for view in ('desktop-chats-live', 'desktop-needs-input', 'desktop-pools-queue', 'desktop-details', 'desktop-host-menu',
+                   'desktop-conv-groups', 'desktop-conv-menu', 'desktop-pools-quota',
                    'desktop-composer-attach', 'desktop-projects', 'desktop-senate', 'desktop-senate-pools', 'desktop-storage',
                    'desktop-sidebar-collapsed', 'mobile-chats-list', 'mobile-thread-live', 'mobile-agents', 'mobile-machines',
                    'mobile-pools', 'mobile-project-detail', 'mobile-senate', 'mobile-senate-pools', 'mobile-storage'):
         self.assertIn(f'{view}-{theme}.png', names)
     self.assertIn('favicon-sizes.png', names)
-    self.assertEqual(len(paths), 45)
+    self.assertEqual(len(paths), 51)
     for p in paths:
       data = Path(p).read_bytes()
       self.assertTrue(data.startswith(b'\x89PNG') and len(data) > 10_000, p)

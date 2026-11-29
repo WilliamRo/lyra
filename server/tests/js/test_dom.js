@@ -323,6 +323,58 @@
     assert.ok(av.style.backgroundColor !== '');
   });
 
+  test('dom board: middle-click acts on auxclick and suppresses autoscroll; left click does not', function () {
+    var el = stage();
+    var btn = document.createElement('button');
+    el.appendChild(btn);
+    var hits = 0;
+    window.LyraBoard.bindMiddleClick(btn, function () { hits += 1; });
+    var down = new MouseEvent('mousedown', { button: 1, bubbles: true, cancelable: true });
+    btn.dispatchEvent(down);
+    assert.ok(down.defaultPrevented, 'autoscroll suppressed');
+    var left = new MouseEvent('mousedown', { button: 0, bubbles: true, cancelable: true });
+    btn.dispatchEvent(left);
+    assert.ok(!left.defaultPrevented, 'left press untouched');
+    btn.dispatchEvent(new MouseEvent('auxclick', { button: 2, bubbles: true, cancelable: true }));
+    assert.eq(hits, 0, 'right button ignored');
+    var aux = new MouseEvent('auxclick', { button: 1, bubbles: true, cancelable: true });
+    btn.dispatchEvent(aux);
+    assert.eq(hits, 1);
+    assert.ok(aux.defaultPrevented);
+  });
+
+  test('dom board: a reference lands at the caret or over the selection, caret after it', function () {
+    var el = stage();
+    var ta = document.createElement('textarea');
+    el.appendChild(ta);
+    ta.value = 'See  for details';
+    ta.setSelectionRange(4, 4);
+    var caret = window.LyraBoard.insertAtSelection(ta, '[Attachment #7: plot.png]');
+    assert.eq(ta.value, 'See [Attachment #7: plot.png] for details');
+    assert.eq(caret, 29);
+    assert.eq(ta.selectionStart, 29);
+    assert.eq(document.activeElement, ta);
+    ta.setSelectionRange(0, 3);
+    window.LyraBoard.insertAtSelection(ta, 'Check');
+    assert.eq(ta.value.indexOf('Check [Attachment #7'), 0, 'selection replaced');
+  });
+
+  test('dom board: textarea growth never collapses a hidden draft', function () {
+    var el = stage();
+    var ta = document.createElement('textarea');
+    ta.style.width = '200px';
+    ta.style.boxSizing = 'border-box';
+    el.appendChild(ta);
+    ta.value = 'one\ntwo\nthree\nfour\nfive\nsix';
+    assert.ok(window.LyraBoard.growTextarea(ta, 400, 40));
+    var grown = ta.style.height;
+    assert.ok(parseFloat(grown) > 60, 'grew to ' + grown);
+    el.style.display = 'none';
+    assert.eq(window.LyraBoard.growTextarea(ta, 400, 40), false, 'hidden: no measurement');
+    assert.eq(ta.style.height, grown, 'height kept while hidden');
+    el.style.display = '';
+  });
+
   test('dom store: drafts persist in real localStorage across instances', function () {
     var a = S.create(undefined, { namespace: 'test' });
     var key = a.drafts.key({ convId: 77 });
