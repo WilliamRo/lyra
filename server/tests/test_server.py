@@ -2794,5 +2794,43 @@ class StageFiveFTaskHistoryTests(ServerCase):
         db.close()
 
 
+  def test_review_round_1_cleared_reasons_roster_leads_strict_kinds_and_code_points(self):
+    o, pm, dev, qa, _out, proj = self.setup_project('qa1')
+    pid = proj['id']
+    tid = self.api(o, 'POST', f'projects/{pid}/tasks', {'title': 'Blocked one', 'assignee_ids': [dev.pid],
+                                                       'status': 'blocked', 'blocked_reason': 'Waiting for keys'})['task']['id']
+    # i. Still blocked, reason removed: a "blocked" row says so (the old reason is no longer current).
+    t = self.api(o, 'PATCH', f'tasks/{tid}', {'blocked_reason': ''})['task']
+    self.assertEqual((t['status'], t['blocked_reason']), ('blocked', None))
+    self.assertEqual((t['current_work']['kind'], t['current_work']['summary']), ('blocked', 'Blocked reason cleared'))
+    n = t['history_count']
+    self.api(o, 'PATCH', f'tasks/{tid}', {'blocked_reason': None})
+    self.assertEqual(len(self.history(o, tid)), n, 'clearing an empty reason again adds nothing')
+    # ii. A member leaves the project: their tasks lose them, the lead moves, and the timeline records it.
+    shared = self.api(o, 'POST', f'projects/{pid}/tasks', {'title': 'Shared', 'assignee_ids': [dev.pid, qa.pid],
+                                                          'leader_principal_id': qa.pid})['task']
+    done = self.api(o, 'POST', f'projects/{pid}/tasks', {'title': 'Finished', 'assignee_ids': [dev.pid, qa.pid],
+                                                        'status': 'done'})['task']
+    self.api(o, 'PATCH', f'projects/{pid}', {'member_ids': [pm.pid, dev.pid]})
+    rows = self.history(o, shared['id'])
+    self.assertEqual((rows[-1]['kind'], rows[-1]['summary'], rows[-1]['detail'], rows[-1]['actor']['handle']),
+                     ('assignees', 'Assignees: Qa1_dev (lead)', 'After a project membership change.', 'owner'))
+    self.assertEqual(len(self.history(o, done['id'])), 1, 'finished tasks keep their people and their timeline')
+    self.api(o, 'PATCH', f'projects/{pid}', {'name': 'History qa1 renamed'})
+    self.assertEqual(len(self.history(o, shared['id'])), len(rows), 'a project edit without roster changes adds nothing')
+    # iii. kind: omitted or null is a milestone; any other non-kind value (falsy ones too) is refused.
+    for bad in (False, 0, [], {}, '', 'created', 1):
+      st, r = o.call('POST', f'/api/v1/tasks/{tid}/history', {'summary': 'x', 'kind': bad})
+      self.assertEqual((st, r.get('error')), (422, 'bad_kind'), bad)
+    self.assertEqual(self.api(o, 'POST', f'tasks/{tid}/history', {'summary': 'null kind', 'kind': None})['entry']['kind'], 'milestone')
+    # iv. Limits count code points: 121 emoji (242 UTF-16 units) is fine, 241 code points is not.
+    emoji = '\U0001F680' * 121
+    e = self.api(o, 'POST', f'tasks/{tid}/history', {'summary': emoji, 'detail': '\U0001F4A1' * 2000})['entry']
+    self.assertEqual((len(e['summary']), len(e['detail'])), (121, 2000))
+    self.assertEqual(self.api(o, 'POST', f'tasks/{tid}/history', {'summary': '\U0001F680' * 241}, expected=422)['error'], 'bad_summary')
+    self.assertEqual(self.api(o, 'PATCH', f'tasks/{tid}', {'history_note': '\U0001F680' * 240})['task']['current_work']['summary'],
+                     '\U0001F680' * 240)
+
+
 if __name__ == '__main__':
   unittest.main()

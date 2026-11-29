@@ -332,6 +332,7 @@ function showLogin() {
   S.pending.board = S.pending.convs = S.pending.conv = false;
   S.session.abort();
   S.session = new AbortController();
+  endTaskHistory();                           // never left open over the sign-in card (it sits in the top layer)
   $('main').hidden = true;
   $('login').hidden = false;
   setTimeout(() => $('login-user').focus(), 0);
@@ -614,6 +615,9 @@ async function refreshAll(initial) {
   } else {
     renderThread();
   }
+  // After a reconnect or reset, lines may have been added while no event could arrive: re-read an open
+  // timeline too (only its list is redrawn; the draft, kind, focus and caret stay).
+  if (!initial && TH.taskId != null && $('task-history-dialog').open) loadTaskHistory();
 }
 
 function schedule(flags) {
@@ -4576,8 +4580,26 @@ $('task-dialog').addEventListener('close', () => { taskDialogSeq += 1; });
 // dialog reads the whole timeline (GET /tasks/<id>/history), keeps it live through SSE "project"
 // events for that task, and adds milestones (POST) without touching what is being typed.
 
-const TH = { taskId: null, projectId: null, title: '', entries: [], load: 0, abort: null, loading: false, error: '',
-  posting: false, kind: 'milestone', timer: null, loadedOnce: false };
+// opening: bumped on every open and close, so a POST answer only touches the opening that sent it.
+const TH = { taskId: null, projectId: null, title: '', entries: [], load: 0, opening: 0, abort: null, loading: false,
+  error: '', posting: false, kind: 'milestone', timer: null, loadedOnce: false };
+
+// The session ended: drop every trace of the open timeline and close it without returning focus to the card.
+function endTaskHistory() {
+  if (TH.abort) TH.abort.abort();
+  clearTimeout(TH.timer);
+  TH.load += 1;
+  TH.opening += 1;
+  Object.assign(TH, { taskId: null, projectId: null, title: '', entries: [], abort: null, loading: false, error: '',
+    posting: false, loadedOnce: false });
+  clear($('th-list'));
+  $('th-task').textContent = '';
+  $('th-status').textContent = '';
+  $('th-error').textContent = '';
+  $('th-summary').value = '';
+  $('th-detail').value = '';
+  if ($('task-history-dialog').open) $('task-history-dialog').close();
+}
 
 function historyButton(p, t) {
   const b = B.historyButton(t.history_count, t.title);
@@ -4603,6 +4625,7 @@ function historyTask() {
 function openTaskHistory(p, t) {
   if (TH.abort) TH.abort.abort();
   TH.load += 1;
+  TH.opening += 1;
   Object.assign(TH, { taskId: t.id, projectId: p.id, title: t.title, entries: [], loading: true, error: '', posting: false,
     abort: null, loadedOnce: false });
   $('th-task').textContent = `${t.title} · ${p.name}`;
@@ -4709,23 +4732,24 @@ $('th-form').addEventListener('submit', async (ev) => {
   if (problem) { $('th-summary').focus(); return; }
   const tid = TH.taskId;
   const seq = TH.load;
+  const opening = TH.opening;                           // this dialog opening, not a later one for the same task
   TH.posting = true;
   renderTaskHistory();
   try {
     const r = await api('POST', `/api/v1/tasks/${tid}/history`,
       { summary: summary.trim(), detail: detail.trim() || null, kind: TH.kind });
-    if (tid !== TH.taskId) return;
+    applyTaskView(r.task);                               // the card, whatever the dialog does now
+    if (opening !== TH.opening) return;
     // Clear only what was sent: anything typed meanwhile stays.
     if ($('th-summary').value === summary) $('th-summary').value = '';
     if ($('th-detail').value === detail) $('th-detail').value = '';
     TH.entries = B.mergeHistory(TH.entries, r.entry);
     if (seq === TH.load) TH.loadedOnce = false;          // scroll to the new entry
-    applyTaskView(r.task);
     if (document.activeElement === $('th-add') || !$('task-history-dialog').contains(document.activeElement)) $('th-summary').focus();
   } catch (e) {
-    if (tid === TH.taskId) $('th-error').textContent = `Not added: ${e.status ? e.message : 'network error'}. Your text is kept.`;
+    if (opening === TH.opening) $('th-error').textContent = `Not added: ${e.status ? e.message : 'network error'}. Your text is kept.`;
   } finally {
-    if (tid === TH.taskId) { TH.posting = false; renderTaskHistory(); }
+    if (opening === TH.opening) { TH.posting = false; renderTaskHistory(); }
   }
 });
 
@@ -4736,7 +4760,8 @@ function applyTaskView(task) {
   if (!p) return;
   const i = p.tasks.findIndex((t) => t.id === task.id);
   if (i === -1) return;
-  p.tasks[i] = Object.assign({}, p.tasks[i], task);
+  // A late answer (another writer's line or edit already landed) never rolls the card back.
+  p.tasks[i] = B.reconcileTask(p.tasks[i], task);
   renderProjects();
 }
 
@@ -4747,6 +4772,7 @@ $('task-history-dialog').addEventListener('close', () => {
   const tid = TH.taskId;
   if (TH.abort) TH.abort.abort();
   TH.load += 1;
+  TH.opening += 1;
   clearTimeout(TH.timer);
   Object.assign(TH, { taskId: null, projectId: null, abort: null, loading: false, posting: false, loadedOnce: false });
   // Back to the card's History button (the card may have been redrawn while the dialog was open).

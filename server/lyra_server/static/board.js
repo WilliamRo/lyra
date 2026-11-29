@@ -56,6 +56,9 @@
 //   LyraBoard.milestoneProblem(summary, detail) -> '' or why the Add form cannot send
 //   LyraBoard.historyButton(count, title) -> { count, label } for a task card's History button
 //   LyraBoard.currentWork(task)          -> { summary, at, kind } from task.current_work, or null
+//   LyraBoard.reconcileTask(old, incoming) -> never rolls a task back: fields follow the higher version,
+//     current_work the higher row id and history_count the larger count (rows are never deleted)
+//   LyraBoard.textLength(s)              -> length in code points, as the server counts it
 //   LyraBoard.patchReactions(msgs, messageId, reactions) -> a new list with that message's reactions replaced
 //   LyraBoard.canReact(conv, msg)        -> the viewer may add or remove reactions on this message
 //   LyraBoard.reactionPath(messageId, emoji) / reactionProbeQuery(messageId)
@@ -794,13 +797,33 @@
     return out.sort(byId);
   }
 
+  // Code points, like Python's len(): an emoji counts once, not as two UTF-16 units.
+  function textLength(s) { return Array.from(String(s == null ? '' : s)).length; }
+
   function milestoneProblem(summary, detail) {
     var s = String(summary == null ? '' : summary).trim();
     var d = String(detail == null ? '' : detail).trim();
+    var sl = textLength(s);
+    var dl = textLength(d);
     if (!s) return 'Write a short summary first.';
-    if (s.length > HISTORY_LIMITS.summary) return 'The summary is ' + s.length + ' characters; ' + HISTORY_LIMITS.summary + ' at most.';
-    if (d.length > HISTORY_LIMITS.detail) return 'The detail is ' + d.length + ' characters; ' + HISTORY_LIMITS.detail + ' at most.';
+    if (sl > HISTORY_LIMITS.summary) return 'The summary is ' + sl + ' characters; ' + HISTORY_LIMITS.summary + ' at most.';
+    if (dl > HISTORY_LIMITS.detail) return 'The detail is ' + dl + ' characters; ' + HISTORY_LIMITS.detail + ' at most.';
     return '';
+  }
+
+  function reconcileTask(old, incoming) {
+    if (!old) return incoming || null;
+    if (!incoming) return old;
+    var out = {};
+    var newer = (Number(incoming.version) || 0) >= (Number(old.version) || 0);
+    [old, newer ? incoming : null].forEach(function (src) {
+      if (src) Object.keys(src).forEach(function (k) { out[k] = src[k]; });
+    });
+    var oc = old.current_work;
+    var ic = incoming.current_work;
+    out.current_work = !oc ? (ic || null) : !ic ? oc : ((Number(ic.id) || 0) >= (Number(oc.id) || 0) ? ic : oc);
+    out.history_count = Math.max(Number(old.history_count) || 0, Number(incoming.history_count) || 0);
+    return out;
   }
 
   function historyButton(count, title) {
@@ -958,6 +981,8 @@
     milestoneProblem: milestoneProblem,
     historyButton: historyButton,
     currentWork: currentWork,
+    reconcileTask: reconcileTask,
+    textLength: textLength,
     reactionPills: reactionPills,
     hasReacted: hasReacted,
     toggledReactions: toggledReactions,

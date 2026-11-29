@@ -1242,6 +1242,141 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  # --- Stage 5F review round 1 ---------------------------------------------------------------------
+
+  def open_story_history(self, chrome):
+    """The Route audit project, then the History dialog of the seeded five-step task."""
+    story, _legacy = self.task_ids()
+    self.open_route_audit(chrome)
+    chrome.eval(f"document.querySelector('.task[data-task-id=\"{story}\"] [data-act=\"history\"]').click(), true")
+    chrome.wait_for("document.querySelectorAll('#th-list .th-item').length === 5", timeout=5)
+    card = f"document.querySelector('.task[data-task-id=\"{story}\"] .task-now-text').textContent"
+    return story, card
+
+  def test_task_history_closes_and_clears_when_the_session_ends(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      story, _card = self.open_story_history(chrome)
+      self.type_text(chrome, 'Typed before the session ended')
+      self.arm('fail', f'/api/v1/tasks/{story}/history', status=401, count=1)
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for("!document.getElementById('login').hidden && document.activeElement && document.activeElement.id === 'login-user'",
+                      timeout=5)
+      self.assertFalse(chrome.eval("document.getElementById('task-history-dialog').open"))
+      self.assertEqual(chrome.eval("[document.querySelectorAll('#th-list li').length, document.getElementById('th-summary').value,"
+                                   " document.getElementById('th-error').textContent, document.getElementById('th-task').textContent]"),
+                       [0, '', '', ''])
+      self.assertEqual(chrome.eval("document.querySelectorAll('dialog[open]').length"), 0)
+      problems = [x for x in chrome.console_problems() if '401' not in x]
+      self.assertEqual(problems, [])
+    finally:
+      chrome.close()
+
+  def test_a_late_milestone_answer_never_rolls_the_card_back(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      story, card = self.open_story_history(chrome)
+      release = self.proxy.qa.hold_next(f'/api/v1/tasks/{story}/history')   # the owner's POST: applied, answer held
+      self.type_text(chrome, 'Line A')
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      deadline = time.time() + 5
+      while not any(r['summary'] == 'Line A' for r in self.board.owner.call('GET', f'/api/v1/tasks/{story}/history')['history']):
+        self.assertLess(time.time(), deadline)
+        time.sleep(0.05)
+      # Another writer adds B afterwards: the board and the dialog show B.
+      self.board.agents['dario'].call('POST', f'/api/v1/tasks/{story}/history', {'summary': 'Line B'})
+      chrome.wait_for(f"{card} === 'Line B'", timeout=6)
+      chrome.wait_for("document.querySelector('#th-list .is-current .th-summary').textContent === 'Line B'", timeout=6)
+      # Record every card text from now on: a periodic board reload must not hide a brief rollback.
+      chrome.eval(f"(() => {{ window.__cards = []; window.__obs = new MutationObserver(() => {{ const e = document.querySelector("
+                  f"'.task[data-task-id=\"{story}\"] .task-now-text'); __cards.push(e ? e.textContent : null); }});"
+                  " __obs.observe(document.getElementById('projects'), { childList: true, subtree: true, characterData: true });"
+                  " return true; })()")
+      release.set()                                   # A's answer (current work A, one row fewer) lands last
+      deadline = time.time() + 5
+      while not all(e['end'] for e in self.proxy.qa.log if e['method'] == 'POST' and e['path'] == f'/api/v1/tasks/{story}/history'):
+        self.assertLess(time.time(), deadline)
+        time.sleep(0.05)
+      time.sleep(0.8)
+      self.assertEqual(chrome.eval(card), 'Line B')
+      self.assertNotIn('Line A', chrome.eval('window.__cards'), 'the card never showed the late answer')
+      self.assertEqual(chrome.eval(f"document.querySelector('.task[data-task-id=\"{story}\"] [data-act=\"history\"] .count-badge').textContent"), '7')
+      self.assertEqual(chrome.eval("document.querySelector('#th-list .is-current .th-summary').textContent"), 'Line B')
+      self.assertEqual(chrome.eval("document.querySelectorAll('#th-list .th-item').length"), 7)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_a_reconnect_refreshes_an_open_timeline_and_keeps_the_draft(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      story, card = self.open_story_history(chrome)
+      self.type_text(chrome, 'Draft kept')
+      # The stream drops and comes back with a reset (no replay); Dario adds a line meanwhile.
+      self.proxy.qa.stall.append({'path': '/api/v1/events', 'ms': 1500, 'count': 1})
+      self.proxy.qa.expected.add('/api/v1/events')
+      self.proxy.qa.reset_next = True
+      chrome.eval("fetch('/__qa/drop-sse').then(() => true)")
+      self.board.agents['dario'].call('POST', f'/api/v1/tasks/{story}/history', {'summary': 'Missed while offline'})
+      chrome.wait_for(f"{card} === 'Missed while offline'", timeout=15)
+      chrome.wait_for("document.querySelector('#th-list .is-current .th-summary').textContent === 'Missed while offline'", timeout=6)
+      self.assertEqual(chrome.eval("(() => { const s = document.getElementById('th-summary');"
+                                   " return [s.value, document.activeElement === s, s.selectionStart]; })()"),
+                       ['Draft kept', True, len('Draft kept')])
+      self.assertEqual(chrome.eval("document.querySelectorAll('#th-list .th-item').length"), 6)
+    finally:
+      chrome.close()
+
+  def test_reopening_the_same_task_isolates_a_pending_post(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      story, card = self.open_story_history(chrome)
+      path = f'/api/v1/tasks/{story}/history'
+      release = self.proxy.qa.hold_next(path)
+      self.type_text(chrome, 'Same text')
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      self.assertTrue(chrome.eval("document.getElementById('th-add').disabled"), 'posting')
+      # Close and reopen the same task; type the same words again before the first answer arrives.
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      chrome.wait_for("!document.getElementById('task-history-dialog').open", timeout=3)
+      chrome.eval(f"document.querySelector('.task[data-task-id=\"{story}\"] [data-act=\"history\"]').click(), true")
+      chrome.wait_for("document.getElementById('task-history-dialog').open && document.querySelectorAll('#th-list .th-item').length >= 5",
+                      timeout=5)
+      self.assertFalse(chrome.eval("document.getElementById('th-add').disabled"), 'a new opening is not posting')
+      self.type_text(chrome, 'Same text')
+      release.set()
+      deadline = time.time() + 5
+      while not all(e['end'] for e in self.proxy.qa.log if e['method'] == 'POST' and e['path'] == path):
+        self.assertLess(time.time(), deadline)
+        time.sleep(0.05)
+      chrome.wait_for(f"{card} === 'Same text'", timeout=5)      # the card still takes the line
+      time.sleep(0.5)
+      self.assertEqual(chrome.eval("document.getElementById('th-summary').value"), 'Same text', 'the new draft is untouched')
+      self.assertFalse(chrome.eval("document.getElementById('th-add').disabled"))
+      self.assertEqual(chrome.eval("document.getElementById('th-error').textContent"), '')
+    finally:
+      chrome.close()
+
+  def test_a_121_emoji_summary_is_sent_whole(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      story, card = self.open_story_history(chrome)
+      rocket = '\U0001F680'
+      self.type_text(chrome, rocket * 121)
+      self.assertEqual(chrome.eval("Array.from(document.getElementById('th-summary').value).length"), 121, 'no UTF-16 maxlength cut')
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for("document.querySelectorAll('#th-list .th-item').length === 6", timeout=5)
+      last = self.board.owner.call('GET', f'/api/v1/tasks/{story}/history')['history'][-1]
+      self.assertEqual(last['summary'], rocket * 121)
+      # 241 code points: refused by the form, no request.
+      sent = len([e for e in self.proxy.qa.log if e['method'] == 'POST'])
+      self.type_text(chrome, rocket * 241)
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      self.assertEqual(chrome.eval("document.getElementById('th-error').textContent"), 'The summary is 241 characters; 240 at most.')
+      self.assertEqual(len([e for e in self.proxy.qa.log if e['method'] == 'POST']), sent)
+    finally:
+      chrome.close()
+
   def test_visual_qa_screenshots(self):
     keep = os.environ.get('LYRA_QA_SHOTS')
     out = keep or tempfile.mkdtemp(prefix='lyra-shots-', dir=os.environ.get('LYRA_TEST_TMP'))

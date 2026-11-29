@@ -80,6 +80,15 @@ def _entry(row):
           'detail': row['detail'], 'status': row['status'], 'actor': actor, 'created_at': row['created_at']}
 
 
+def _assignee_summary(c, assignees, leader_id):
+  """"Assignees: Dario (lead), Kimi": the leader first, then by name."""
+  ids = tuple(assignees)
+  names = {r['id']: r['display_name'] for r in c.execute(
+    f"SELECT id, display_name FROM principals WHERE id IN ({','.join('?' * len(ids))})", ids)} if ids else {}
+  order = sorted(ids, key=lambda i: (i != leader_id, (names.get(i) or '').casefold(), i))
+  return 'Assignees: ' + ', '.join(names.get(i, f'#{i}') + (' (lead)' if i == leader_id else '') for i in order)
+
+
 def _record(c, task_id, kind, summary, detail, status, actor_id, now):
   return c.execute(
     'INSERT INTO task_history(task_id, kind, summary, detail, status, actor_principal_id, created_at) '
@@ -244,14 +253,25 @@ class ProjectsMixin:
           raise ApiError(409, 'slug_exists', 'project slug already exists')
         pid = c.execute('INSERT INTO projects(slug,name,description,status,pm_principal_id,created_at,updated_at) '
                         'VALUES (?,?,?,?,?,?,?)', (slug, name, description, status, pm, now, now)).lastrowid
+      # Removing members drops them from unfinished tasks and may promote another lead: keep a before
+      # picture, so each task whose assignees or lead changed gets an "assignees" timeline row.
+      before = {t['id']: ({r[0] for r in c.execute('SELECT principal_id FROM task_assignees WHERE task_id=?', (t['id'],))},
+                          t['leader_principal_id'], t['status'])
+                for t in c.execute('SELECT id, leader_principal_id, status FROM tasks WHERE project_id=?', (pid,)).fetchall()}
       self._set_members(c, pid, pm, data.get('member_ids'), now)
       proj_members = {r[0] for r in c.execute('SELECT principal_id FROM project_members WHERE project_id=?', (pid,))}
       cid = self._ensure_group_conversation(c, 'project', f'project:{pid}', pid, None, proj_members, now)
       for t in c.execute('SELECT id, leader_principal_id FROM tasks WHERE project_id=?', (pid,)).fetchall():
         tid = t['id']
         assignees = {r[0] for r in c.execute('SELECT principal_id FROM task_assignees WHERE task_id=?', (tid,))}
-        if assignees and t['leader_principal_id'] not in assignees:
-          c.execute('UPDATE tasks SET leader_principal_id=? WHERE id=?', (min(assignees), tid))
+        leader = t['leader_principal_id']
+        if assignees and leader not in assignees:
+          leader = min(assignees)
+          c.execute('UPDATE tasks SET leader_principal_id=? WHERE id=?', (leader, tid))
+        was = before.get(tid)
+        if was and assignees and (assignees != was[0] or leader != was[1]):
+          _record(c, tid, 'assignees', _assignee_summary(c, assignees, leader), 'After a project membership change.',
+                  was[2], actor['id'], now)
         task_members = set(assignees) | ({pm} if pm is not None else set())
         t_cid = self._ensure_group_conversation(c, 'task', f'task:{tid}', pid, tid, task_members, now)
         self.events.append(c, 'conversation', id=t_cid, conversation_id=t_cid, project_id=pid, task_id=tid)
@@ -270,21 +290,22 @@ class ProjectsMixin:
       _record(c, tid, 'created', note or 'Task created', detail, status, actor['id'], now)
       return
     kinds, parts = [], []
-    reason_changed = status == 'blocked' and bool(blocked_reason) and blocked_reason != (
-      old['blocked_reason'] if old['status'] == 'blocked' else None)
+    was_reason = old['blocked_reason'] if old['status'] == 'blocked' else None
+    reason_changed = status == 'blocked' and bool(blocked_reason) and blocked_reason != was_reason
+    # Still blocked, but the reason was removed: the old reason must not stay the current work.
+    reason_cleared = status == 'blocked' and old['status'] == 'blocked' and bool(was_reason) and not blocked_reason
     if old['status'] != status:
       kinds.append('status')
       parts.append(f"Status: {STATUS_LABELS.get(old['status'], old['status'])} \u2192 {STATUS_LABELS.get(status, status)}")
     if reason_changed:
       kinds.insert(0, 'blocked')
       parts.append('Blocked: ' + blocked_reason)
+    elif reason_cleared:
+      kinds.insert(0, 'blocked')
+      parts.append('Blocked reason cleared')
     if assignees != current or leader_id != old['leader_principal_id']:
       kinds.append('assignees')
-      names = {r['id']: r['display_name'] for r in c.execute(
-        f"SELECT id, display_name FROM principals WHERE id IN ({','.join('?' * len(assignees))})", tuple(assignees))}
-      order = sorted(assignees, key=lambda i: (i != leader_id, (names.get(i) or '').casefold(), i))
-      parts.append('Assignees: ' + ', '.join(names.get(i, f'#{i}') + (' (lead)' if i == leader_id else '')
-                                             for i in order))
+      parts.append(_assignee_summary(c, assignees, leader_id))
     if note:
       _record(c, tid, kinds[0] if kinds else 'note', note, detail, status, actor['id'], now)
     elif kinds:
@@ -314,8 +335,11 @@ class ProjectsMixin:
         raise ApiError(422, 'bad_body', 'expected a JSON object')
       summary = _history_text(data.get('summary'), 'summary', SUMMARY_MAX, required=True)
       detail = _history_text(data.get('detail'), 'detail', DETAIL_MAX)
-      kind = data.get('kind') or 'milestone'
-      if kind not in POSTED_KINDS:
+      # Omitted or null means a milestone; anything else (false, 0, [], {} included) must name a kind.
+      kind = data.get('kind')
+      if kind is None:
+        kind = 'milestone'
+      elif not isinstance(kind, str) or kind not in POSTED_KINDS:
         raise ApiError(422, 'bad_kind', 'kind must be milestone, status or note')
       hid = _record(c, tid, kind, summary, detail, task['status'], actor['id'], now)
       c.execute('UPDATE tasks SET updated_at=? WHERE id=?', (now, tid))

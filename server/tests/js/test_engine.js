@@ -1158,4 +1158,28 @@
     assert.deep(LB.currentWork({ current_work: { summary: ' Deployed live ', created_at: 42, kind: 'status' } }),
       { summary: 'Deployed live', at: 42, kind: 'status' });
   });
+
+  test('board: a task view never rolls back; limits count code points like the server', function () {
+    var A = { id: 7, summary: 'A' }, Bv = { id: 9, summary: 'B' };
+    var board = { id: 1, title: 'T', version: 3, status: 'in_review', current_work: Bv, history_count: 7 };
+    var lateA = { id: 1, title: 'T', version: 3, status: 'in_review', current_work: A, history_count: 6 };
+    var got = LB.reconcileTask(board, lateA);
+    assert.deep([got.current_work.summary, got.history_count, got.version], ['B', 7, 3], 'a late answer for line A keeps B');
+    var edited = { id: 1, title: 'T2', version: 4, status: 'done', current_work: { id: 10, summary: 'Status' }, history_count: 8 };
+    got = LB.reconcileTask(board, edited);
+    assert.deep([got.title, got.status, got.current_work.summary, got.history_count], ['T2', 'done', 'Status', 8]);
+    got = LB.reconcileTask(edited, Object.assign({}, board, { title: 'old' }));
+    assert.deep([got.title, got.version, got.current_work.id], ['T2', 4, 10], 'an older version never replaces fields');
+    got = LB.reconcileTask({ id: 1, version: 2, current_work: null, history_count: 0 }, { id: 1, version: 2, current_work: A, history_count: 1 });
+    assert.deep([got.current_work.summary, got.history_count], ['A', 1]);
+    assert.ok(LB.reconcileTask(null, lateA) === lateA && LB.reconcileTask(board, null) === board);
+    assert.eq(board.current_work.summary, 'B', 'inputs untouched');
+    var rocket = '🚀';
+    assert.eq(LB.textLength(rocket + 'ab'), 3, 'an emoji is one character');
+    assert.eq(LB.textLength(null), 0);
+    assert.eq(LB.milestoneProblem(new Array(122).join(rocket)), '', '121 emoji (242 UTF-16 units) is fine');
+    assert.eq(LB.milestoneProblem(new Array(242).join(rocket)), 'The summary is 241 characters; 240 at most.');
+    assert.eq(LB.milestoneProblem('ok', new Array(2001).join(rocket)), '', '2000 emoji of detail is fine');
+    assert.eq(LB.milestoneProblem('ok', new Array(2002).join(rocket)), 'The detail is 2001 characters; 2000 at most.');
+  });
 })(typeof window !== 'undefined' ? window : globalThis);
