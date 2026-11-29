@@ -701,4 +701,95 @@
     var xs = d.match(/[ML](-?[\d.]+) (-?[\d.]+)/g).map(function (s) { return s.slice(1).split(' ').map(Number); });
     assert.ok(xs.every(function (p) { return p[0] >= 0 && p[0] <= 360 && p[1] >= 0 && p[1] <= 142; }), 'inside the frame');
   });
+
+  // ---------------------------------------------------------------------------
+  // Stage 4F: message references, windowed transcripts, search, Tab
+  // ---------------------------------------------------------------------------
+
+  test('markdown: "#123" message references, never hex colours, fragments, entities or code', function () {
+    assert.eq(flat(inl('see #12 and (#3456).')), 'see <ref>#12</ref> and (<ref>#3456</ref>).');
+    var ref = inl('#7')[0];
+    assert.eq(ref.t, 'ref');
+    assert.eq(ref.id, 7);
+    assert.eq(ref.v, '#7');
+    assert.eq(flat(inl('**#9** done')), '<strong><ref>#9</ref></strong> done', 'inside emphasis');
+    assert.eq(flat(inl('#123456 and #1234567')), '<ref>#123456</ref> and #1234567', 'six digits at most');
+    [
+      'colour #2563eb', 'colour #ABC', 'hex #2563EB;', '#0 and #012', '#1st place', 'issue#12', 'a_#12', 'x/#12',
+      '&#123;', '##12', 'C#', '\\#12', '#12_b', '#12a',
+    ].forEach(function (src) {
+      assert.ok(inl(src).every(function (t) { return t.t !== 'ref'; }), 'no reference in ' + JSON.stringify(src));
+    });
+    assert.eq(flat(inl('`#12` and #13')), '<code>#12</code> and <ref>#13</ref>', 'inline code stays literal');
+    assert.eq(flat(inl('[see #12](https://lyra.example/a#12)')), '<link https://lyra.example/a#12>see #12</link>', 'link label');
+    assert.eq(flat(inl('https://lyra.example/x#12 then #4')), '<link https://lyra.example/x#12>https://lyra.example/x#12</link> then <ref>#4</ref>');
+    assert.eq(M.parse('#12 is fixed')[0].type, 'paragraph', '"#12" at the start of a line is not a heading');
+    assert.eq(M.parse('# 12')[0].type, 'heading');
+    // messageRefs: paragraphs, lists, quotes, callouts and tables; never code, headings or links.
+    var src = 'see #12, #12 and #7\n\n```\n#99\n```\n\n# Head #5\n\n[l #6](https://a.io)\n\n- item #8\n\n> quoted #9\n\n' +
+      '> [!NOTE]\n> note #10\n\n| a |\n| --- |\n| #11 |';
+    assert.deep(M.messageRefs(src), [12, 7, 8, 9, 10, 11]);
+    assert.deep(M.messageRefs('no refs here, only #abc'), []);
+  });
+
+  test('board: windowed transcripts merge, page and keep the reader in place', function () {
+    var W = LB.WINDOW;
+    assert.deep([W.initial, W.page, W.around, W.edge], [25, 30, 30, 80]);
+    var w = LB.windowFrom({ has_more_before: true, has_more_after: false, oldest_id: 4, newest_id: 9, total_count: 40,
+      messages: [{ id: 4 }, { id: 9 }] });
+    assert.deep(w, { hasBefore: true, hasAfter: false, oldestId: 4, newestId: 9, total: 40 });
+    assert.deep(LB.windowFrom({ messages: [{ id: 2 }, { id: 5 }] }), { hasBefore: false, hasAfter: false, oldestId: 2, newestId: 5, total: null });
+    // merge: ascending, unique, the second list's copy wins; local entries without an id are dropped
+    var merged = LB.mergeMessages([{ id: 5, s: 'old' }, { id: 7 }, { id: null }], [{ id: 3 }, { id: 5, s: 'new' }, { id: 9 }]);
+    assert.deep(merged.map(function (m) { return m.id; }), [3, 5, 7, 9]);
+    assert.eq(merged[1].s, 'new');
+    assert.deep(LB.mergeMessages(null, undefined), []);
+    // queries
+    var msgs = []; for (var i = 1; i <= 40; i++) msgs.push({ id: i * 2 });
+    assert.eq(LB.latestQuery(), 'limit=25');
+    assert.eq(LB.earlierQuery(17), 'before=17&limit=30');
+    assert.eq(LB.laterQuery(80), 'after=80&limit=30');
+    assert.eq(LB.aroundQuery(33), 'around=33&limit=30');
+    assert.eq(LB.tailQuery([]), 'limit=25', 'nothing loaded: the newest 25');
+    assert.eq(LB.tailQuery(msgs), 'after=30&limit=200', 're-read the last 25 loaded (ids 32..80) and anything newer');
+    assert.eq(LB.tailQuery(msgs.slice(0, 10)), 'after=1&limit=200', 'a short window re-reads all of it');
+    assert.eq(LB.tailQuery(msgs, { keep: 5, limit: 50 }), 'after=70&limit=50');
+    assert.eq(LB.windowQuery(msgs.slice(5, 15)), 'before=31&limit=10', 'an older window refreshes exactly its ids');
+    assert.eq(LB.windowQuery([]), 'limit=25');
+    // scroll anchoring after a prepend: the reader keeps the same message under the eye
+    assert.eq(LB.prependScrollTop(0, 2000, 3500), 1500);
+    assert.eq(LB.prependScrollTop(40, 2000, 3500), 1540);
+    assert.eq(LB.prependScrollTop(0, 2000, 1900), 0, 'never negative');
+    assert.ok(LB.atTop({ scrollTop: 80 }) && !LB.atTop({ scrollTop: 81 }) && LB.atTop({ scrollTop: 100 }, 120));
+    assert.ok(!LB.atTop(null));
+    assert.ok(LB.atBottom({ scrollTop: 920, scrollHeight: 2000, clientHeight: 1000 }), '80 px from the end');
+    assert.ok(!LB.atBottom({ scrollTop: 900, scrollHeight: 2000, clientHeight: 1000 }));
+    // jumps: scroll when loaded, a window in this chat, open another chat, or ask where it is
+    assert.eq(LB.jumpPlan(5, [3, 5, 7], 2, null), 'scroll');
+    assert.eq(LB.jumpPlan(5, [3, 5, 7], 2, 2), 'scroll');
+    assert.eq(LB.jumpPlan(1, [3, 5, 7], 2, 2), 'around');
+    assert.eq(LB.jumpPlan(1, [3, 5, 7], 2, 9), 'open');
+    assert.eq(LB.jumpPlan(1, [3, 5, 7], 2, null), 'locate');
+    assert.eq(LB.jumpPlan(1, [], null, 4), 'open', 'no chat open yet');
+    assert.eq(LB.jumpPlan(1, [], null, null), 'locate');
+  });
+
+  test('board: message search paths, snippet marks and the Tab rule', function () {
+    assert.ok(!LB.searchable('') && !LB.searchable('   ') && LB.searchable('a') && !LB.searchable('a', 2) && LB.searchable(' ab ', 2));
+    assert.eq(LB.searchPath(' seed 4417 ', { convId: 5 }), '/api/v1/messages/search?q=seed%204417&conversation_id=5&limit=30');
+    assert.eq(LB.searchPath('#12', { limit: 8 }), '/api/v1/messages/search?q=%2312&limit=8');
+    assert.eq(LB.searchPath('a&b=c'), '/api/v1/messages/search?q=a%26b%3Dc&limit=30', 'the query is one encoded parameter');
+    function marks(parts) { return parts.map(function (p) { return p.hit ? '[' + p.text + ']' : p.text; }).join(''); }
+    assert.eq(marks(LB.highlightParts('Seed 4417 and seed 4417.', 'seed 4417')), '[Seed 4417] and [seed 4417].');
+    assert.eq(marks(LB.highlightParts('...with seed 4417.', 'missing')), '...with seed 4417.');
+    assert.eq(marks(LB.highlightParts('run 12 of 40', '#12')), 'run [12] of 40', '"#12" also marks the bare number');
+    assert.eq(marks(LB.highlightParts('see #12', '#12')), 'see [#12]');
+    assert.eq(marks(LB.highlightParts('abc', '')), 'abc');
+    assert.deep(LB.highlightParts('', 'x'), []);
+    assert.eq(LB.tabAction({ mentionOpen: true, inComposer: true }), 'mention');
+    assert.eq(LB.tabAction({ mentionOpen: true, inComposer: true, shift: true }), 'block', 'Shift+Tab never leaves the box');
+    assert.eq(LB.tabAction({ mentionOpen: true, inComposer: false }), 'block');
+    assert.eq(LB.tabAction({ mentionOpen: false, inComposer: true }), 'block');
+    assert.eq(LB.tabAction({}), 'block');
+  });
 })(typeof window !== 'undefined' ? window : globalThis);

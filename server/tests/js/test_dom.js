@@ -580,4 +580,55 @@
     assert.ok(pins[1].classList.contains('is-hover'));
     assert.eq(pins[0].getAttribute('aria-pressed'), 'true');
   });
+
+  // ---------------------------------------------------------------------------
+  // Stage 4F: message reference chips
+  // ---------------------------------------------------------------------------
+
+  test('dom markdown: "#id" chips are buttons that report the id; never in code, links, headings or labels', function () {
+    var el = stage();
+    var got = [];
+    var src = '## Heading #5\n\nRun 17 matches #11; table in #15 (colour #2563eb).\n\n`#99` and [l #6](https://lyra.example/#6)\n\n' +
+      '- item #8\n\n```lyra-questions\n{"title": "T", "questions": [{"id": "a", "label": "Like #4?", "type": "text"}]}\n```';
+    M.renderInto(el, src, { onJumpMessage: function (id, ev) { got.push([id, ev.type]); } });
+    var chips = Array.prototype.slice.call(el.querySelectorAll('.md-msg-ref'));
+    assert.deep(chips.map(function (c) { return c.getAttribute('data-msg-id'); }), ['11', '15', '8']);
+    chips.forEach(function (c) {
+      assert.eq(c.tagName, 'BUTTON');
+      assert.eq(c.getAttribute('type'), 'button');
+      assert.eq(c.querySelector('.md-msg-ref-id').textContent, '#' + c.getAttribute('data-msg-id'));
+      assert.ok(c.querySelector('svg.md-msg-ref-arrow[aria-hidden="true"]'), 'a decorative arrow');
+      assert.eq(c.getAttribute('aria-label'), 'Jump to message #' + c.getAttribute('data-msg-id'));
+    });
+    assert.ok(el.querySelector('.md-h2').textContent === 'Heading #5' && !el.querySelector('.md-h2 .md-msg-ref'), 'heading text');
+    assert.ok(el.textContent.indexOf('colour #2563eb') !== -1, 'hex colour stays text');
+    assert.eq(el.querySelector('code.md-code').textContent, '#99');
+    assert.ok(!el.querySelector('a .md-msg-ref') && !el.querySelector('.md-q .md-msg-ref'), 'no chips in links or question labels');
+    var outer = 0;
+    el.addEventListener('click', function () { outer += 1; });
+    chips[1].click();
+    assert.deep(got, [[15, 'click']]);
+    assert.eq(outer, 0, 'the click stays on the chip');
+    // Inline flow: chips never make their line taller than the same text without them.
+    var line = 'Run 17 matches #11; table in #15.';
+    var withChips = stage();
+    M.renderInto(withChips, line, { onJumpMessage: function () {} });
+    var h1 = withChips.querySelector('p').getBoundingClientRect().height;
+    var plainText = stage();
+    M.renderInto(plainText, line);
+    var h2 = plainText.querySelector('p').getBoundingClientRect().height;
+    assert.ok(h1 <= h2 + 1, 'line height with chips ' + h1 + ' vs ' + h2);
+  });
+
+  test('dom markdown: without onJumpMessage, "#id" stays plain text (previews, excerpts)', function () {
+    var el = stage();
+    M.renderInto(el, 'see #11 and @dario', { mentions: ['dario'] });
+    assert.eq(el.querySelectorAll('button').length, 0);
+    assert.eq(el.textContent, 'see #11 and @dario');
+    assert.ok(el.querySelector('.md-mention'), 'mentions still highlight');
+    var frag = M.renderInline('ref #3', { document: document, onJumpMessage: function () {} });
+    var host = stage();
+    host.appendChild(frag);
+    assert.eq(host.querySelectorAll('.md-msg-ref').length, 1, 'renderInline supports chips too');
+  });
 })();

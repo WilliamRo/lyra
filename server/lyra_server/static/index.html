@@ -55,7 +55,7 @@
         <button type="button" data-tab="senate" class="tab">Senate</button>
       </nav>
       <button id="qs-open" type="button" class="search-trigger" aria-keyshortcuts="Control+K Meta+K"
-              aria-label="Search agents and conversations">
+              aria-label="Search agents, conversations and messages">
         <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path d="M10.5 4a6.5 6.5 0 104.1 11.55L20 21M10.5 4a6.5 6.5 0 010 13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         <span class="search-label">Search</span><kbd id="qs-kbd">Ctrl K</kbd>
       </button>
@@ -109,8 +109,24 @@
           </div>
           <div class="conv-view">
             <div id="conv-header" class="conv-header"></div>
+            <div id="thread-search" class="thread-search" role="search" aria-label="Search this chat" hidden>
+              <div class="ts-bar">
+                <svg class="ts-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path d="M11 18a7 7 0 100-14 7 7 0 000 14zM20 20l-4.2-4.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                <input id="ts-input" type="search" placeholder="Search this chat" autocomplete="off" spellcheck="false"
+                       role="combobox" aria-expanded="false" aria-autocomplete="list" aria-controls="ts-results" aria-label="Search this chat">
+                <span id="ts-count" class="ts-count tnum" aria-live="polite"></span>
+                <button id="ts-close" type="button" class="icon-btn ts-close" aria-label="Close search" title="Close search (Esc)">
+                  <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                </button>
+              </div>
+              <ul id="ts-results" class="ts-results" role="listbox" aria-label="Matching messages" hidden></ul>
+            </div>
             <div id="messages" class="messages scroll" aria-live="polite"></div>
             <button id="new-pill" type="button" class="new-pill" hidden>New messages</button>
+            <button id="latest-pill" type="button" class="new-pill latest-pill" title="Jump to the newest messages" hidden>
+              <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path d="M12 5v14M6 13l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>Back to latest</span>
+            </button>
             <form id="composer" class="composer" hidden>
               <div id="reply-to" class="reply-to" hidden></div>
               <div id="compose-attachments" class="staged-strip image-strip" aria-live="polite"></div>
@@ -260,9 +276,9 @@
 
   <dialog id="qs-dialog" class="sheet qs" aria-label="Quick switcher">
     <form method="dialog" class="qs-form">
-      <input id="qs-input" type="search" placeholder="Jump to an agent, conversation or section…" autocomplete="off"
+      <input id="qs-input" type="search" placeholder="Jump to an agent, chat, section or message…" autocomplete="off"
              spellcheck="false" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-haspopup="listbox"
-             aria-controls="qs-list" aria-label="Search">
+             aria-controls="qs-list" aria-label="Search agents, conversations, sections and messages">
     </form>
     <ul id="qs-list" class="qs-list" role="listbox" aria-label="Results"></ul>
     <p class="qs-hint muted">Enter to open, arrows to move, Esc to close</p>
@@ -271,7 +287,8 @@
   <dialog id="help-dialog" class="sheet help" aria-labelledby="help-title">
     <h2 id="help-title" class="pane-title">Keyboard shortcuts</h2>
     <dl class="keys">
-      <dt><kbd>Ctrl</kbd> <kbd>K</kbd></dt><dd>Search agents, conversations and sections</dd>
+      <dt><kbd>Ctrl</kbd> <kbd>K</kbd></dt><dd>Search agents, conversations, sections and messages</dd>
+      <dt><kbd>F</kbd></dt><dd>Search the open chat</dd>
       <dt><kbd>Alt</kbd> <kbd>↑</kbd> / <kbd>↓</kbd></dt><dd>Previous or next conversation</dd>
       <dt><kbd>N</kbd> / <kbd>Shift</kbd> <kbd>N</kbd></dt><dd>Next or previous agent that needs you</dd>
       <dt><kbd>X</kbd></dt><dd>Next unread conversation</dd>
@@ -279,6 +296,7 @@
       <dt><kbd>/</kbd></dt><dd>Focus the message box</dd>
       <dt><kbd>Ctrl</kbd> <kbd>Enter</kbd></dt><dd>Send the message</dd>
       <dt><kbd>@</kbd></dt><dd>Mention an agent in a project or task chat (arrows, Tab or Enter to pick)</dd>
+      <dt><kbd>Tab</kbd></dt><dd>Never moves focus on the board; it only picks an @mention</dd>
       <dt><kbd>Esc</kbd></dt><dd>Close a dialog or menu</dd>
       <dt><kbd>?</kbd></dt><dd>Show this list</dd>
     </dl>

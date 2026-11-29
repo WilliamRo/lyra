@@ -62,7 +62,25 @@ const S = {
   // Senate Servers tab (GET /api/v1/servers; hidden on 403).
   servers: { list: [], loaded: false, forbidden: false, seq: 0, text: '', status: 'all', selectedId: null, hoverId: null,
     error: '', timer: null },
+  // Stage 4F: the open thread holds one contiguous window of its history (see freshWindow).
+  win: null,
+  // The message a jump landed on: highlighted briefly, even across a re-render.
+  jump: { id: null, at: 0, seq: 0 },
+  // In-thread search ("Search chat").
+  ts: { open: false, q: '', results: [], sel: 0, seq: 0, timer: null, loading: false, error: '', shown: false, abort: null },
 };
+
+// gen changes whenever the window is replaced (another chat, a jump, Back to latest): page loads and
+// refreshes that started for an older window are dropped. quietUntil ignores the scroll events our
+// own scrolling causes, so only the reader's scrolling loads more history.
+// replacing: a window read is in flight; event refreshes wait for it (reloadAfter) instead of
+// reading the old window and committing first.
+function freshWindow(gen) {
+  return { gen: gen || 0, hasBefore: false, hasAfter: false, total: null, loadingBefore: false, loadingAfter: false,
+    earlierLoaded: false, error: '', quietUntil: 0, replacing: false, reloadAfter: false };
+}
+S.win = freshWindow(0);
+const JUMP_MS = 1800;                 // the highlight pulse on a message reached by a jump
 
 // =============================================================================
 // DOM helpers
@@ -97,6 +115,8 @@ const ICONS = {
   project: 'M3.5 7h6.5l2 2h8.5v9.5h-17z',
   task: 'M5 5h14v14H5zM8.5 12l2.5 2.5 4.5-5',
   wake: 'M13 3L5 13.5h6L10 21l9-11h-6z',
+  search: 'M11 18a7 7 0 100-14 7 7 0 000 14zM20 20l-4.2-4.2',
+  up: 'M12 19V5M6 11l6-6 6 6',
 };
 function icon(name, size) {
   const svg = document.createElementNS(SVG_NS, 'svg');
@@ -1802,6 +1822,7 @@ function threadVisible() {
 function maybeMarkRead() {
   const c = S.conv && S.conv.id != null ? S.convs.find((x) => x.id === S.conv.id) : null;
   if (!c || !threadVisible() || document.visibilityState !== 'visible' || !document.hasFocus()) return;
+  if (S.win.hasAfter || S.msgsConvId !== c.id) return;      // an older window: the newest messages are not on screen
   const box = $('messages');
   if (box.scrollHeight - box.scrollTop - box.clientHeight > 48) return;
   const latest = S.msgs.length ? S.msgs[S.msgs.length - 1].id : 0;
@@ -1834,12 +1855,17 @@ function leaveConv() {
   S.staged = [];
   S.replyTo = null;
   S.msgsConvId = null;
+  S.win = freshWindow(S.win.gen + 1);
+  S.jump.id = null;
   S.receiptNodes.clear();
   $('compose-files').value = '';
   $('compose-error').textContent = '';
   $('new-pill').hidden = true;
+  $('latest-pill').hidden = true;
+  closeThreadSearch(false, true);
 }
 
+// opts.around: open the conversation on a window centred on that message (a jump), not the newest 25.
 async function openConv(id, opts) {
   const o = opts || {};
   if (o.user) {
@@ -1851,7 +1877,8 @@ async function openConv(id, opts) {
     const gat = all.groupAll.findIndex((c) => c.id === id);
     if (gat !== -1) S.groupPage = Math.floor(gat / B.GROUP_PAGE_SIZE) + 1;
   }
-  if (!S.conv || S.conv.id !== id) {
+  const same = !!(S.conv && S.conv.id === id);
+  if (!same) {
     leaveConv();
     const meta = S.convs.find((c) => c.id === id);
     if (!meta && !o.restore) return;
@@ -1871,46 +1898,295 @@ async function openConv(id, opts) {
   renderTabs();
   renderConvList();
   renderThread();
-  await reloadConv({ toBottom: true, propagate: !!o.propagate });
+  if (o.around != null) await loadWindow(B.aroundQuery(o.around), { jumpTo: o.around, propagate: !!o.propagate });
+  else if (!same) await loadWindow(B.latestQuery(), { toBottom: true, propagate: !!o.propagate });
+  else if (o.user && S.win.hasAfter) await showLatest();           // opening it again returns to the live tail
+  else await reloadConv({ toBottom: true, propagate: !!o.propagate });
 }
 
-// opts.propagate: rethrow failures other than 404/403 (resync callers retry); others swallow them.
-async function reloadConv(opts) {
-  if (!S.conv || S.conv.id == null) return;
+// Conversation facts from a transcript read; the list keeps the member roster.
+function applyConvMeta(r, id) {
+  const meta = S.convs.find((c) => c.id === id) || {};
+  S.conv.kind = r.kind;
+  S.conv.read_only = r.read_only;
+  S.conv.members = meta.members || S.conv.members;
+  S.conv.title = r.title || meta.title || null;
+  S.conv.project_id = r.project_id != null ? r.project_id : meta.project_id;
+  S.conv.task_id = r.task_id != null ? r.task_id : meta.task_id;
+}
+
+function noteLoaded(list, id) {
+  S.optimistic = S.optimistic.filter((o) => !list.some((m) => m.client_msg_id && m.client_msg_id === o.client_msg_id));
+  for (const m of list) {
+    if (m.state === 'failed' && m.recipient && m.recipient.kind === 'agent' && m.failed_at && now() - m.failed_at < FAILED_WINDOW
+      && !S.failed.has(m.recipient.id)) S.failed.set(m.recipient.id, { at: m.failed_at, convId: id });
+  }
+}
+
+function lastMsgId() { return S.msgs.length ? S.msgs[S.msgs.length - 1].id : 0; }
+
+// A 404 or 403 on the transcript itself means the conversation is gone for us: close it.
+function transcriptGone(e) {
+  if (e.status !== 404 && e.status !== 403) return false;
+  S.conv = null; S.view.selectedConvId = null; saveView(); renderThread();
+  return true;
+}
+
+// Replace the window: the newest 25 (open, Back to latest) or 30 around one message (a jump).
+// Versioned like every transcript read, and it starts a new window generation.
+async function loadWindow(query, opts) {
+  if (!S.conv || S.conv.id == null) return false;
+  const o = opts || {};
   const navigation = S.navigation;
   const id = S.conv.id;
   const v = S.snap.msgs;
   const seq = ++v.started;
+  const gen = S.win.gen + 1;
+  S.win.gen = gen;                       // page loads and refreshes for the old window are dropped
+  S.win.replacing = true;
+  let committed = false;
   try {
-    const r = await api('GET', `/api/v1/conversations/${id}/messages?limit=300`);
-    // Another conversation is open now, or a newer read of this transcript already committed.
-    if (navigation !== S.navigation || seq <= v.committed) return;
+    const r = await api('GET', `/api/v1/conversations/${id}/messages?${query}`);
+    if (navigation !== S.navigation || seq <= v.committed || gen !== S.win.gen) return false;
     v.committed = seq;
-    const meta = S.convs.find((c) => c.id === id) || {};
-    S.conv.kind = r.kind;
-    S.conv.read_only = r.read_only;
-    S.conv.members = meta.members || S.conv.members;
-    S.conv.title = r.title || meta.title || null;
-    S.conv.project_id = r.project_id != null ? r.project_id : meta.project_id;
-    S.conv.task_id = r.task_id != null ? r.task_id : meta.task_id;
-    const before = S.msgs.length ? S.msgs[S.msgs.length - 1].id : 0;
+    committed = true;
+    applyConvMeta(r, id);
+    const w = B.windowFrom(r);
+    const again = S.win.reloadAfter;
+    S.win = Object.assign(freshWindow(gen), { hasBefore: w.hasBefore, hasAfter: w.hasAfter, total: w.total,
+      quietUntil: S.win.quietUntil });
     S.msgs = r.messages || [];
     S.msgsConvId = id;
-    S.optimistic = S.optimistic.filter((o) => !S.msgs.some((m) => m.client_msg_id && m.client_msg_id === o.client_msg_id));
-    for (const m of S.msgs) {
-      if (m.state === 'failed' && m.recipient && m.recipient.kind === 'agent' && m.failed_at && now() - m.failed_at < FAILED_WINDOW
-        && !S.failed.has(m.recipient.id)) S.failed.set(m.recipient.id, { at: m.failed_at, convId: id });
-    }
-    const after = S.msgs.length ? S.msgs[S.msgs.length - 1].id : 0;
+    noteLoaded(S.msgs, id);
+    if (o.jumpTo != null) markJump(o.jumpTo);
     renderThreadHeader();
-    renderMessages({ toBottom: opts && opts.toBottom, grew: after > before });
+    renderMessages(o.jumpTo != null ? { jumpTo: o.jumpTo } : { toBottom: !!o.toBottom });
+    renderComposer();
+    if (again) reloadConv();               // events arrived while the window was loading
+    return true;
+  } catch (e) {
+    if (navigation !== S.navigation) return false;
+    if (gen === S.win.gen) {
+      S.win.loadingBefore = S.win.loadingAfter = false;
+      renderHistoryEdge();
+      renderLatestPill();
+    }
+    if (o.jumpTo != null && e.status === 404) { toast(`Message #${o.jumpTo} is no longer in this conversation.`, 'bad'); return false; }
+    if (transcriptGone(e)) return false;
+    if (o.propagate) throw e;
+    return false;
+  } finally {
+    if (!committed && gen === S.win.gen && navigation === S.navigation) {
+      S.win.replacing = false;
+      if (S.win.reloadAfter) { S.win.reloadAfter = false; reloadConv(); }
+    }
+  }
+}
+
+function showLatest(opts) {
+  return loadWindow(B.latestQuery(), { toBottom: true, propagate: !!(opts && opts.propagate) });
+}
+
+// Refresh after events, sends and resyncs. At the live tail it re-reads the newest loaded messages
+// and anything newer, then merges, so pages the reader scrolled back through are kept. In an older
+// window it refreshes exactly the loaded messages.
+// opts.propagate: rethrow failures other than 404/403 (resync callers retry); others swallow them.
+// opts.latest: an older window returns to the live tail first (after a send).
+async function reloadConv(opts) {
+  if (!S.conv || S.conv.id == null) return;
+  const o = opts || {};
+  if (S.win.replacing) { S.win.reloadAfter = true; return; }   // the window read in flight covers it
+  if (S.msgsConvId !== S.conv.id || (o.latest && S.win.hasAfter)) {
+    await loadWindow(B.latestQuery(), { toBottom: true, propagate: !!o.propagate });
+    return;
+  }
+  const navigation = S.navigation;
+  const id = S.conv.id;
+  const v = S.snap.msgs;
+  const seq = ++v.started;
+  const gen = S.win.gen;
+  const tail = !S.win.hasAfter;
+  const query = tail ? B.tailQuery(S.msgs) : B.windowQuery(S.msgs);
+  try {
+    const r = await api('GET', `/api/v1/conversations/${id}/messages?${query}`);
+    // Another conversation or window is open now, or a newer read of this transcript already committed.
+    if (navigation !== S.navigation || seq <= v.committed || gen !== S.win.gen) return;
+    v.committed = seq;
+    if (tail && r.has_more_after) {               // far more new messages than one read: start from the newest
+      await loadWindow(B.latestQuery(), { toBottom: true, propagate: !!o.propagate });
+      return;
+    }
+    applyConvMeta(r, id);
+    const before = lastMsgId();
+    S.msgs = B.mergeMessages(S.msgs, r.messages || []);
+    if (typeof r.total_count === 'number') S.win.total = r.total_count;
+    noteLoaded(r.messages || [], id);
+    renderThreadHeader();
+    renderMessages({ toBottom: o.toBottom, grew: lastMsgId() > before });
     renderComposer();
   } catch (e) {
-    if (e.status === 404 || e.status === 403) {
-      S.conv = null; S.view.selectedConvId = null; saveView(); renderThread();
-    } else if (opts && opts.propagate) {
-      throw e;
+    if (navigation !== S.navigation) return;
+    if (!transcriptGone(e) && o.propagate) throw e;
+  }
+}
+
+// --- lazy history: older pages near the top, newer pages near the bottom of an older window --------
+
+async function loadEarlier() {
+  const w = S.win;
+  if (!S.conv || S.conv.id == null || S.msgsConvId !== S.conv.id || !w.hasBefore || w.loadingBefore) return;
+  const first = S.msgs.find((m) => m.id != null);
+  if (!first) return;
+  const gen = w.gen;
+  const navigation = S.navigation;
+  const id = S.conv.id;
+  w.loadingBefore = true;
+  w.error = '';
+  renderHistoryEdge();
+  try {
+    const r = await api('GET', `/api/v1/conversations/${id}/messages?${B.earlierQuery(first.id)}`);
+    if (gen !== S.win.gen || navigation !== S.navigation) return;
+    const box = $('messages');
+    const beforeTop = box.scrollTop;
+    const beforeHeight = box.scrollHeight;
+    S.msgs = B.mergeMessages(r.messages || [], S.msgs);     // copies already loaded are newer: they win
+    w.hasBefore = !!r.has_more_before;
+    w.earlierLoaded = true;
+    w.loadingBefore = false;
+    noteLoaded(r.messages || [], id);
+    renderMessages({ keepTop: { beforeTop, beforeHeight } });
+    setTimeout(checkEdges, 260);                // still at the top (short page): keep filling
+  } catch (e) {
+    if (gen !== S.win.gen || navigation !== S.navigation) return;
+    w.loadingBefore = false;
+    w.error = e.name === 'AbortError' ? '' : 'Could not load earlier messages.';
+    renderHistoryEdge();
+  }
+}
+
+async function loadLater() {
+  const w = S.win;
+  if (!S.conv || S.conv.id == null || S.msgsConvId !== S.conv.id || !w.hasAfter || w.loadingAfter) return;
+  const newest = lastMsgId();
+  if (!newest) return;
+  const gen = w.gen;
+  const navigation = S.navigation;
+  const id = S.conv.id;
+  w.loadingAfter = true;
+  renderLatestPill();
+  try {
+    const r = await api('GET', `/api/v1/conversations/${id}/messages?${B.laterQuery(newest)}`);
+    if (gen !== S.win.gen || navigation !== S.navigation) return;
+    S.msgs = B.mergeMessages(r.messages || [], S.msgs);
+    w.hasAfter = !!r.has_more_after;
+    w.loadingAfter = false;
+    noteLoaded(r.messages || [], id);
+    renderMessages({ keep: true });             // content grows below the reader; nothing moves
+    setTimeout(checkEdges, 260);
+  } catch (_e) {
+    if (gen === S.win.gen) { w.loadingAfter = false; renderLatestPill(); }
+  }
+}
+
+// One check per frame while scrolling; each direction is single-flight (loadingBefore/After).
+let edgeFrame = 0;
+function scheduleEdgeCheck() {
+  if (edgeFrame) return;
+  edgeFrame = requestAnimationFrame(() => { edgeFrame = 0; checkEdges(); });
+}
+
+// A check that falls inside our own scrolling (quietUntil) runs again once it is over, so a reader
+// who stops at the top right after a background refresh still gets the older page.
+let edgeRetry = 0;
+function checkEdges() {
+  const box = $('messages');
+  if (!S.conv || S.conv.id == null || S.msgsConvId !== S.conv.id) return;
+  const wait = S.win.quietUntil - Date.now();
+  if (wait > 0) {
+    clearTimeout(edgeRetry);
+    edgeRetry = setTimeout(checkEdges, wait + 20);
+    return;
+  }
+  if (!box.offsetParent) return;                // hidden (another tab, or the list view on a phone)
+  if (S.win.hasBefore && B.atTop(box)) loadEarlier();
+  else if (S.win.hasAfter && B.atBottom(box)) loadLater();
+}
+
+// --- jumps: #id chips, reply quotes, search results ------------------------------------------
+
+function reducedMotion() { return window.matchMedia('(prefers-reduced-motion: reduce)').matches; }
+
+function msgNode(id) {
+  return $('messages').querySelector(`.msg[data-msg-id="${CSS.escape(String(id))}"]`);
+}
+
+function markJump(id) {
+  S.jump.id = Number(id);
+  S.jump.at = Date.now();
+}
+
+// The pulse survives a re-render: a rebuilt node continues the same animation (negative delay).
+function applyJumpMark(node, m) {
+  if (S.jump.id == null || m.id !== S.jump.id) return;
+  const elapsed = Date.now() - S.jump.at;
+  if (elapsed >= JUMP_MS) { S.jump.id = null; return; }
+  node.classList.add('is-jump-target');
+  node.style.setProperty('--jump-delay', `-${elapsed}ms`);
+  setTimeout(() => {
+    node.classList.remove('is-jump-target');
+    node.style.removeProperty('--jump-delay');
+  }, JUMP_MS - elapsed);
+}
+
+// Centre a loaded message in the thread (top-aligned when it is taller than the view). Our own
+// scrolling never triggers history loads (quietUntil).
+function scrollToMessage(id, opts) {
+  const box = $('messages');
+  const node = msgNode(id);
+  if (!node) return false;
+  const smooth = !!(opts && opts.smooth) && !reducedMotion();
+  const offset = node.getBoundingClientRect().top - box.getBoundingClientRect().top;
+  const top = box.scrollTop + offset - Math.max(12, (box.clientHeight - node.offsetHeight) / 2);
+  S.win.quietUntil = Date.now() + (smooth ? 900 : 250);
+  box.scrollTo({ top: Math.max(0, top), behavior: smooth ? 'smooth' : 'auto' });
+  return true;
+}
+
+// targetId: a message id. opts.convId: where it lives when known (search results); otherwise a
+// message that is not loaded is located first (GET /messages/{id}/location).
+async function jumpToMessage(targetId, opts) {
+  const id = Number(targetId);
+  if (!Number.isInteger(id) || id <= 0) return;
+  const o = opts || {};
+  const seq = ++S.jump.seq;
+  const here = () => (S.conv && S.conv.id != null && S.msgsConvId === S.conv.id ? S.conv.id : null);
+  const ids = () => (here() != null ? S.msgs.map((m) => m.id) : []);
+  let known = o.convId != null ? Number(o.convId) : null;
+  let plan = B.jumpPlan(id, ids(), here(), known);
+  if (plan === 'locate') {
+    try {
+      known = (await api('GET', `/api/v1/messages/${id}/location`)).conversation_id;
+    } catch (e) {
+      if (seq === S.jump.seq && e.name !== 'AbortError') {
+        toast(e.status === 403 ? `Message #${id} is in a conversation you are not part of.`
+          : e.status === 404 ? `Message #${id} does not exist.` : `Could not find message #${id}.`, 'bad');
+      }
+      return;
     }
+    if (seq !== S.jump.seq) return;
+    plan = B.jumpPlan(id, ids(), here(), known);
+  }
+  if (plan === 'scroll') {
+    markJump(id);
+    const node = msgNode(id);
+    if (node) applyJumpMark(node, { id });
+    scrollToMessage(id, { smooth: true });
+  } else if (plan === 'around') {
+    await loadWindow(B.aroundQuery(id), { jumpTo: id });
+  } else if (S.convs.some((c) => c.id === known)) {
+    await openConv(known, { user: true, around: id });
+  } else {
+    toast(`Message #${id} is in a conversation that is not on your list.`, 'bad');
   }
 }
 
@@ -1974,6 +2250,14 @@ function renderThread() {
   renderComposer();
 }
 
+// The thread header's one extra control: Search chat (also F). Kept out of the way on the right.
+function searchToggle() {
+  if (!S.conv || S.conv.id == null) return null;
+  return h('button', { type: 'button', class: 'icon-btn conv-search-btn', 'aria-label': 'Search chat', title: 'Search chat (F)',
+    'aria-controls': 'thread-search', 'aria-expanded': String(S.ts.open), 'aria-keyshortcuts': 'F',
+    onclick: () => (S.ts.open ? closeThreadSearch(true) : openThreadSearch()) }, icon('search', 17));
+}
+
 function renderThreadHeader() {
   const head = clear($('conv-header'));
   head.className = 'conv-header';
@@ -1989,7 +2273,7 @@ function renderThreadHeader() {
     head.append(MOD.av ? MOD.av.stack(agents, 'sm') : null,
       h('div', { class: 'conv-who' },
         h('div', { class: 'who-name' }, h('span', { text: agents.map((a) => a.display_name).join(' and ') })),
-        h('div', { class: 'who-sub', text: 'DM between agents, read only' })));
+        h('div', { class: 'who-sub', text: 'DM between agents, read only' })), searchToggle());
     return;
   }
   if (B.isGroup(S.conv)) {
@@ -2007,11 +2291,11 @@ function renderThreadHeader() {
           g.task ? h('span', { class: 'pill ' + taskStatusCls(g.task.status), text: stateLabel(TASK_STATES, g.task.status) }) : null),
         h('div', { class: 'who-sub', text: `${where.join(', ')}, ${n} member${n === 1 ? '' : 's'}` })),
       MOD.av ? h('span', { class: 'group-stack', title: g.members.map((m) => m.display_name).join(', ') },
-        MOD.av.stack(g.members.slice(0, 5), 'sm')) : null);
+        MOD.av.stack(g.members.slice(0, 5), 'sm')) : null, searchToggle());
     return;
   }
   const a = recipientAgent();
-  if (!a) { head.append(h('span', { class: 'muted', text: 'Conversation' })); return; }
+  if (!a) { head.append(h('span', { class: 'muted conv-who', text: 'Conversation' }), searchToggle()); return; }
   const consul = a.role === 'consul';
   if (consul) head.classList.add('is-consul');
   const p = a.presence || {};
@@ -2024,7 +2308,7 @@ function renderThreadHeader() {
       h('div', { class: 'who-sub', text: [`@${a.handle}`, p.provider ? providerName(p.provider) : null,
         p.effective_status === 'detached' ? 'detached: messages wait until a consumer attaches'
           : p.online ? ((p.modes || []).includes('jump') ? 'queue and jump queue' : 'queue only')
-            : 'offline: messages wait until it reconnects'].filter(Boolean).join(', ') })));
+            : 'offline: messages wait until it reconnects'].filter(Boolean).join(', ') })), searchToggle());
 }
 
 function nearBottom(box) { return box.scrollHeight - box.scrollTop - box.clientHeight <= 48; }
@@ -2059,7 +2343,8 @@ function questionsFor(m) {
     if (q && q.state === 'submitted') return { state: 'submitted', answers: q.answers, shown: q.shown };
     const matched = mine ? null : answerForSpec(m, spec);
     if (matched) return { state: 'answered', shown: matched.shown };
-    const writable = !mine && S.conv && !S.conv.read_only && S.conv.kind !== 'agent_agent';
+    // In an older window a later answer may not be loaded yet: never offer a second submission there.
+    const writable = !mine && S.conv && !S.conv.read_only && S.conv.kind !== 'agent_agent' && !S.win.hasAfter;
     if (!writable) return { state: 'readonly' };
     if (!q) {
       q = { state: 'active', answers: MOD.md.initialAnswers(spec), busy: false, error: '', shown: null, clientMsgId: null };
@@ -2097,7 +2382,7 @@ async function submitAnswers(m, spec, q, summary) {
   q.shown = {};
   spec.questions.forEach((x) => { q.shown[x.id] = MOD.md.answerText(x, q.answers[x.id]); });
   try { if (await loadConvs()) renderConvList(); } catch (_e) { schedule({ convs: true }); }
-  if (S.conv && S.conv.id === convId) await reloadConv({ toBottom: true });
+  if (S.conv && S.conv.id === convId) await reloadConv({ toBottom: true, latest: true });
 }
 
 // --- group chats: per-recipient delivery ---------------------------------------------------
@@ -2130,10 +2415,13 @@ function messageNode(m, ctx) {
       text: shortTime(m.created_at) }),
     m.mode === 'jump' ? h('span', { class: 'pill info', text: 'Jump queue' }) : null,
     m.retry ? h('span', { class: 'pill', text: 'retried' }) : null);
+  const quoted = m.reply_to ? `${m.reply_to.sender_name}: ${B.plainExcerpt(m.reply_to.excerpt)}` : '';
   const bubble = h('div', { class: 'bubble' }, head,
-    m.reply_to ? h('div', { class: 'quote', text: `${m.reply_to.sender_name}: ${B.plainExcerpt(m.reply_to.excerpt)}` }) : null,
+    m.reply_to ? h('button', { type: 'button', class: 'quote', 'data-reply-to': m.reply_to.id,
+      title: 'Jump to the message this replies to', 'aria-label': `Jump to the replied message. ${quoted}`,
+      onclick: () => jumpToMessage(m.reply_to.id) }, h('span', { class: 'quote-text', text: quoted })) : null,
     m.body ? h('div', { class: 'msg-body' }, renderBody(m.body, { mentions: group ? memberHandles() : null,
-      questions: questionsFor(m) })) : null,
+      questions: questionsFor(m), onJumpMessage: (id) => jumpToMessage(id) })) : null,
     h('div', { class: 'image-strip' }, (m.attachments || []).map((img) => thumb(img))));
   const foot = h('div', { class: 'msg-foot' });
   if (group) {
@@ -2167,6 +2455,7 @@ function messageNode(m, ctx) {
   const node = h('div', { class: 'msg' + (mine ? ' mine' : '') + (m.local ? ' local' : ''), 'data-msg-id': m.id || '' });
   if (!mine) node.append(avatar(m.sender, 'sm', { consul }));
   node.append(bubble);
+  applyJumpMark(node, m);
   return node;
 }
 
@@ -2200,7 +2489,7 @@ function thumb(image, opts) {
 function focusMark(box) {
   const ae = document.activeElement;
   if (!ae || !box.contains(ae) || !ae.dataset || !ae.dataset.focus) return null;
-  const host = ae.closest('[data-msg-id]');
+  const host = ae.closest('.msg[data-msg-id]');
   const card = ae.closest('.md-q');
   if (!host || !card) return null;
   return { mid: host.getAttribute('data-msg-id'), qi: card.getAttribute('data-q-index'), key: ae.dataset.focus,
@@ -2209,13 +2498,52 @@ function focusMark(box) {
 
 function focusRestore(box, mark) {
   if (!mark) return;
-  const el = box.querySelector(`[data-msg-id="${CSS.escape(mark.mid)}"] .md-q[data-q-index="${CSS.escape(String(mark.qi))}"]`
+  const el = box.querySelector(`.msg[data-msg-id="${CSS.escape(mark.mid)}"] .md-q[data-q-index="${CSS.escape(String(mark.qi))}"]`
     + ` [data-focus="${CSS.escape(mark.key)}"]`);
   if (!el || el.disabled || el.hidden) return;
   el.focus({ preventScroll: true });
   if (mark.start != null && el.setSelectionRange) { try { el.setSelectionRange(mark.start, mark.end); } catch (_e) { /* ignore */ } }
 }
 
+// The top of the window: "Load earlier" while older history exists (scrolling near the top loads it
+// too), "Start of conversation" once a long thread's window reaches its very first message.
+function historyEdge() {
+  const w = S.win;
+  if (!S.conv || S.conv.id == null || S.msgsConvId !== S.conv.id) return null;
+  if (w.hasBefore) {
+    const busy = w.loadingBefore;
+    return h('div', { class: 'history-edge' },
+      h('button', { type: 'button', class: 'load-earlier', disabled: busy, 'aria-busy': busy ? 'true' : null,
+        onclick: () => loadEarlier() }, icon('up', 14), busy ? 'Loading earlier…' : w.error ? 'Retry loading earlier' : 'Load earlier'),
+      w.error ? h('span', { class: 'history-error', role: 'status', text: w.error }) : null);
+  }
+  // Short threads (one window or less) need no marker; a long one says where it begins.
+  if (w.earlierLoaded || (w.total || 0) > B.WINDOW.initial) {
+    return h('div', { class: 'history-edge' }, h('span', { class: 'history-start', text: 'Start of conversation' }));
+  }
+  return null;
+}
+
+// Update the edge in place (no full re-render while a page is loading).
+function renderHistoryEdge() {
+  const box = $('messages');
+  const old = box.querySelector(':scope > .history-edge');
+  const next = historyEdge();
+  if (old && next) old.replaceWith(next);
+  else if (old) old.remove();
+  else if (next && S.msgs.length) box.prepend(next);
+}
+
+// "Back to latest" floats where "New messages" does, whenever the window is not the live tail.
+function renderLatestPill() {
+  const pill = $('latest-pill');
+  const show = !!(S.conv && S.conv.id != null && S.msgsConvId === S.conv.id && S.win.hasAfter);
+  pill.hidden = !show;
+  if (show) $('new-pill').hidden = true;
+}
+
+// opts: toBottom; grew (new messages arrived); keepTop {beforeTop, beforeHeight} after a prepend;
+// keep (exact scrollTop, content added below); jumpTo (centre that message).
 function renderMessages(opts) {
   const box = $('messages');
   const o = opts || {};
@@ -2228,18 +2556,23 @@ function renderMessages(opts) {
     box.append(h('div', { class: 'conv-empty-state' }, h('div', {},
       h('h2', { class: 'pane-title', text: 'No conversation selected' }),
       h('p', { text: 'Pick a conversation, or choose Chat next to an agent.' }))));
+    renderLatestPill();
     return;
   }
-  const local = S.optimistic.filter((x) => (S.conv.id != null ? x.conversation_id === S.conv.id
-    : S.conv.pendingTo && x.agent_id === S.conv.pendingTo.id));
+  const tail = !S.win.hasAfter;
+  // Unsent messages belong at the live tail, never inside an older window.
+  const local = tail ? S.optimistic.filter((x) => (S.conv.id != null ? x.conversation_id === S.conv.id
+    : S.conv.pendingTo && x.agent_id === S.conv.pendingTo.id)) : [];
   const all = S.msgs.concat(local);
   if (!all.length) {
     box.append(h('div', { class: 'conv-empty-state' }, h('p', { text: S.conv.pendingTo
       ? `Start the conversation with ${S.conv.pendingTo.display_name}.` : 'No messages yet.' })));
   }
+  const edge = all.length ? historyEdge() : null;
+  if (edge) box.append(edge);
   const ctx = { msgs: S.msgs };
   for (const m of all) box.append(messageNode(m, ctx));
-  if (S.conv.kind === 'owner_agent') {
+  if (S.conv.kind === 'owner_agent' && tail) {
     for (const m of S.msgs) {
       if (m.recipient && m.recipient.kind === 'agent' && m.progress) {
         const n = liveNode(m, ctx);
@@ -2247,26 +2580,36 @@ function renderMessages(opts) {
       }
     }
   }
-  if (o.toBottom || wasNear) {
+  S.win.quietUntil = Math.max(S.win.quietUntil, Date.now() + 200);     // our own scrolling below
+  if (o.keepTop) {
+    box.scrollTop = B.prependScrollTop(o.keepTop.beforeTop, o.keepTop.beforeHeight, box.scrollHeight);
+  } else if (o.jumpTo != null && msgNode(o.jumpTo)) {
+    scrollToMessage(o.jumpTo, { smooth: false });
+  } else if (tail && !o.keep && (o.toBottom || wasNear)) {
     box.scrollTop = box.scrollHeight;
     $('new-pill').hidden = true;
   } else {
     box.scrollTop = top;
-    if (o.grew) $('new-pill').hidden = false;
+    if (o.grew && tail) $('new-pill').hidden = false;
   }
+  renderLatestPill();
   focusRestore(box, mark);
   maybeMarkRead();
 }
 
 $('messages').addEventListener('scroll', () => {
   if (nearBottom($('messages'))) { $('new-pill').hidden = true; maybeMarkRead(); }
+  scheduleEdgeCheck();
 }, { passive: true });
+// A wheel at the very top (or bottom) of a short window scrolls nothing, so it fires no scroll event.
+$('messages').addEventListener('wheel', (ev) => { if (ev.deltaY) scheduleEdgeCheck(); }, { passive: true });
 $('new-pill').addEventListener('click', () => {
   const box = $('messages');
-  box.scrollTo({ top: box.scrollHeight, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  box.scrollTo({ top: box.scrollHeight, behavior: reducedMotion() ? 'auto' : 'smooth' });
   $('new-pill').hidden = true;
   setTimeout(maybeMarkRead, 300);
 });
+$('latest-pill').addEventListener('click', () => { showLatest(); });
 
 function refreshLiveTimers() {
   if (!MOD.life) return;
@@ -2429,11 +2772,13 @@ function autoGrow() {
   $('pane-chats').style.setProperty('--composer-h', comp.offsetHeight + 'px');
 }
 
+// A draft's reply target may be older than the loaded window: it stays pending (and is still sent
+// as reply_to) until it is loaded; it is dropped only when the whole history is loaded without it.
 function resolveReply() {
   if (S.replyTo && S.replyTo.pending) {
     if (!S.conv || S.msgsConvId !== S.conv.id) return;
     const m = S.msgs.find((x) => x.id === S.replyTo.id);
-    S.replyTo = m || null;
+    S.replyTo = m || (S.win.hasBefore || S.win.hasAfter ? S.replyTo : null);
   }
 }
 
@@ -2461,7 +2806,8 @@ function renderComposer() {
   rt.hidden = !S.replyTo;
   if (S.replyTo) {
     const excerpt = S.replyTo.body ? B.plainExcerpt(S.replyTo.body).slice(0, 120) : ((S.replyTo.attachments || []).length ? '[Image]' : '');
-    rt.append(h('span', { text: `Replying to ${S.replyTo.sender ? S.replyTo.sender.display_name : 'message'}: ${excerpt}` }),
+    rt.append(h('span', { text: S.replyTo.pending ? `Replying to message #${S.replyTo.id}`
+      : `Replying to ${S.replyTo.sender ? S.replyTo.sender.display_name : 'message'}: ${excerpt}` }),
       h('button', { type: 'button', class: 'quiet', 'aria-label': 'Cancel reply', onclick: () => {
         S.replyTo = null; saveDraft(); renderComposer(); } }, 'Cancel'));
   }
@@ -2785,6 +3131,7 @@ $('composer').addEventListener('submit', (ev) => {
     ? { group: true, recipient: null, agent_id: null }
     : { recipient: { id: agent.id, kind: 'agent', display_name: agent.display_name }, agent_id: agent.id });
   S.optimistic.push(entry);
+  if (S.win.hasAfter) showLatest();          // reading an older window: the sent message belongs at the tail
   sendEntry(entry);
 });
 
@@ -2839,7 +3186,7 @@ async function sendEntry(entry) {
       S.view.pendingAgentId = null;
       saveView();
     }
-    if (sameConv) await reloadConv({ toBottom: true });
+    if (sameConv) await reloadConv({ toBottom: true, latest: true });
   } catch (e) {
     entry.local = 'send_failed';
     entry.local_error = e.status ? e.message : 'network error';
@@ -3798,6 +4145,207 @@ async function deleteServer(n) {
 }
 
 // =============================================================================
+// Message search: "Search chat" in the thread header, and messages in the quick switcher
+// =============================================================================
+
+// Snippet text with the query marked (built from text nodes and <mark>, never HTML). Callers pass
+// server snippets through plainExcerpt first, so card JSON and Markdown markers never show.
+function snippetNode(text, query, cls) {
+  return h('span', { class: cls }, B.highlightParts(text, query).map((part) => (part.hit
+    ? h('mark', { class: 'hit', text: part.text }) : part.text)));
+}
+
+function senderLabel(sender) {
+  if (!sender) return 'Unknown';
+  return sender.kind === 'owner' || sender.id === ownerId() ? 'You' : (sender.display_name || sender.handle || 'Agent');
+}
+
+function openThreadSearch() {
+  if (!S.conv || S.conv.id == null) return;
+  const t = S.ts;
+  t.open = true;
+  $('thread-search').hidden = false;
+  renderThreadHeader();
+  const input = $('ts-input');
+  input.focus();
+  input.select();
+  t.shown = !!t.q;
+  renderThreadSearch();
+}
+
+// forget (leaving the conversation) also clears the query, the results and any request in flight.
+function closeThreadSearch(restoreFocus, forget) {
+  const t = S.ts;
+  const was = t.open;
+  clearTimeout(t.timer);
+  if (forget) {
+    t.seq++;
+    if (t.abort) { t.abort.abort(); t.abort = null; }
+    t.q = ''; t.results = []; t.sel = 0; t.loading = false; t.error = '';
+    $('ts-input').value = '';
+  }
+  t.open = false;
+  t.shown = false;
+  $('thread-search').hidden = true;
+  renderThreadSearch();
+  if (was && S.conv) renderThreadHeader();
+  if (restoreFocus) { const b = $('conv-header').querySelector('.conv-search-btn'); if (b) b.focus(); }
+}
+
+function scheduleThreadSearch() {
+  const t = S.ts;
+  clearTimeout(t.timer);
+  t.timer = setTimeout(runThreadSearch, 180);
+}
+
+async function runThreadSearch() {
+  const t = S.ts;
+  const q = $('ts-input').value.trim();
+  const seq = ++t.seq;
+  if (t.abort) { t.abort.abort(); t.abort = null; }
+  if (!S.conv || S.conv.id == null || !B.searchable(q)) {
+    t.q = ''; t.results = []; t.loading = false; t.error = ''; t.shown = false;
+    renderThreadSearch();
+    return;
+  }
+  const convId = S.conv.id;
+  const ac = new AbortController();
+  t.abort = ac;
+  t.loading = true;
+  t.shown = true;
+  renderThreadSearch();
+  try {
+    const r = await api('GET', B.searchPath(q, { convId, limit: 30 }), undefined, {}, { signal: ac.signal });
+    if (seq !== t.seq || !S.conv || S.conv.id !== convId) return;
+    t.q = q; t.results = r.results || []; t.sel = 0; t.error = '';
+  } catch (e) {
+    if (seq !== t.seq || e.name === 'AbortError') return;
+    t.q = q; t.results = []; t.error = e.status ? `Search failed: ${e.message}` : 'Search failed: network error';
+  }
+  if (t.abort === ac) t.abort = null;
+  t.loading = false;
+  renderThreadSearch();
+}
+
+function renderThreadSearch() {
+  const t = S.ts;
+  const list = clear($('ts-results'));
+  const input = $('ts-input');
+  const count = $('ts-count');
+  const typed = input.value.trim();
+  count.textContent = !t.open || !typed ? '' : t.loading ? 'Searching…' : t.error ? ''
+    : `${t.results.length}${t.results.length === 30 ? '+' : ''} match${t.results.length === 1 ? '' : 'es'}`;
+  const show = t.open && t.shown && !!typed && !t.loading;
+  list.hidden = !show;
+  input.setAttribute('aria-expanded', String(show));
+  if (!show) { input.removeAttribute('aria-activedescendant'); return; }
+  if (t.error) { list.append(h('li', { class: 'ts-empty', role: 'presentation', text: t.error })); return; }
+  if (!t.results.length) { list.append(h('li', { class: 'ts-empty', role: 'presentation', text: 'No messages match.' })); return; }
+  t.results.forEach((r, i) => {
+    list.append(h('li', { id: 'ts-opt-' + i, role: 'option', class: 'ts-item', 'aria-selected': String(i === t.sel),
+      'data-msg-id': r.id,
+      onpointerdown: (ev) => ev.preventDefault(),        // keep focus in the field
+      onclick: () => pickThreadResult(i),
+      onmousemove: () => { if (t.sel !== i) { t.sel = i; renderThreadSearch(); } } },
+    h('span', { class: 'ts-meta' }, h('strong', { text: senderLabel(r.sender) }),
+      h('time', { datetime: new Date(r.created_at * 1000).toISOString(), title: fullTime(r.created_at), text: shortTime(r.created_at) }),
+      h('span', { class: 'ts-id', text: '#' + r.id })),
+    snippetNode(B.plainExcerpt(r.snippet || r.excerpt || ''), t.q, 'ts-snippet')));
+  });
+  input.setAttribute('aria-activedescendant', 'ts-opt-' + t.sel);
+  const active = $('ts-opt-' + t.sel);
+  if (active) active.scrollIntoView({ block: 'nearest' });
+}
+
+function pickThreadResult(i) {
+  const r = S.ts.results[i];
+  if (!r) return;
+  S.ts.sel = i;
+  S.ts.shown = false;                       // the list closes so the message is visible; typing reopens it
+  renderThreadSearch();
+  jumpToMessage(r.id, { convId: r.conversation_id });
+}
+
+$('ts-input').addEventListener('input', () => { S.ts.shown = true; scheduleThreadSearch(); renderThreadSearch(); });
+$('ts-input').addEventListener('focus', () => { if (S.ts.q && !S.ts.shown) { S.ts.shown = true; renderThreadSearch(); } });
+$('ts-input').addEventListener('keydown', (ev) => {
+  const t = S.ts;
+  const n = t.results.length;
+  if (ev.key === 'Escape') {
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (t.shown && n) { t.shown = false; renderThreadSearch(); } else closeThreadSearch(true);
+  } else if ((ev.key === 'ArrowDown' || ev.key === 'ArrowUp') && n) {
+    ev.preventDefault();
+    if (!t.shown) t.shown = true;
+    else t.sel = (t.sel + (ev.key === 'ArrowDown' ? 1 : -1) + n) % n;
+    renderThreadSearch();
+  } else if (ev.key === 'Enter') {
+    ev.preventDefault();
+    clearTimeout(t.timer);
+    if (n && t.q === $('ts-input').value.trim()) pickThreadResult(t.sel);
+    else runThreadSearch();
+  }
+});
+$('ts-close').addEventListener('click', () => closeThreadSearch(true));
+document.addEventListener('pointerdown', (ev) => {
+  if (S.ts.shown && !ev.target.closest('#thread-search')) { S.ts.shown = false; renderThreadSearch(); }
+});
+
+// Quick switcher: queries of two characters or more also search message text (newest first).
+function quickConvLabel(r) {
+  const c = S.convs.find((x) => x.id === r.conversation_id);
+  if (c) return convTitle(c);
+  return r.conversation_title || 'Conversation';
+}
+
+function scheduleQuickMessages() {
+  const qs = S.qs;
+  clearTimeout(qs.msgTimer);
+  const q = $('qs-input').value.trim();
+  if (!B.searchable(q, 2)) {
+    qs.msgSeq = (qs.msgSeq || 0) + 1;
+    if (qs.msgAbort) { qs.msgAbort.abort(); qs.msgAbort = null; }
+    qs.msgs = []; qs.msgQ = '';
+    return;
+  }
+  qs.msgTimer = setTimeout(() => runQuickMessages(q), 180);
+}
+
+async function runQuickMessages(q) {
+  const qs = S.qs;
+  const seq = qs.msgSeq = (qs.msgSeq || 0) + 1;
+  if (qs.msgAbort) qs.msgAbort.abort();
+  const ac = new AbortController();
+  qs.msgAbort = ac;
+  try {
+    const r = await api('GET', B.searchPath(q, { limit: 8 }), undefined, {}, { signal: ac.signal });
+    if (seq !== qs.msgSeq || !$('qs-dialog').open) return;
+    qs.msgs = r.results || [];
+    qs.msgQ = q;
+  } catch (_e) {
+    if (seq !== qs.msgSeq) return;
+    qs.msgs = []; qs.msgQ = q;
+  }
+  if (qs.msgAbort === ac) qs.msgAbort = null;
+  if ($('qs-input').value.trim() === q) renderQuick();
+}
+
+function quickMessageItems() {
+  const qs = S.qs;
+  const q = $('qs-input').value.trim();
+  if (!qs.msgs || !qs.msgs.length || qs.msgQ !== q) return [];
+  return qs.msgs.map((r) => {
+    const who = senderLabel(r.sender);
+    const where = quickConvLabel(r);
+    return { kind: shortTime(r.created_at), message: r, query: q,
+      label: who === where ? who : `${who} in ${where}`, sub: B.plainExcerpt(r.snippet || r.excerpt || ''),
+      avatar: r.sender && r.sender.kind === 'agent' ? (agentById(r.sender.id) || r.sender) : null,
+      run: () => jumpToMessage(r.id, { convId: r.conversation_id }) };
+  });
+}
+
+// =============================================================================
 // Power-user ergonomics: quick switcher, stepping, shortcuts
 // =============================================================================
 
@@ -3846,15 +4394,22 @@ function renderQuick() {
   const q = $('qs-input').value.trim();
   const scored = S.qs.all.map((it, i) => ({ it, s: fuzzy(q, it.label), i })).filter((x) => x.s > 0)
     .sort((a, b) => b.s - a.s || a.i - b.i).slice(0, 30);
-  S.qs.items = scored.map((x) => x.it);
+  const local = scored.map((x) => x.it);
+  const found = quickMessageItems();
+  S.qs.items = local.concat(found);
   S.qs.sel = Math.min(S.qs.sel, Math.max(0, S.qs.items.length - 1));
   const list = clear($('qs-list'));
   S.qs.items.forEach((it, i) => {
-    const li = h('li', { class: 'qs-item', role: 'option', id: 'qs-opt-' + i, 'aria-selected': String(i === S.qs.sel),
+    if (it.message && i === local.length) {
+      list.append(h('li', { class: 'qs-section', role: 'presentation', id: 'qs-messages', text: 'Messages' }));
+    }
+    const li = h('li', { class: 'qs-item' + (it.message ? ' is-message' : ''), role: 'option', id: 'qs-opt-' + i,
+      'aria-selected': String(i === S.qs.sel), 'data-msg-id': it.message ? it.message.id : null,
       onclick: () => runQuick(i), onmousemove: () => { if (S.qs.sel !== i) { S.qs.sel = i; renderQuick(); } } },
-      it.avatar ? avatar(it.avatar, 'sm') : h('span', { class: 'qs-icon', 'aria-hidden': 'true', text: it.kind[0] }),
+      it.avatar ? avatar(it.avatar, 'sm') : h('span', { class: 'qs-icon', 'aria-hidden': 'true',
+        text: it.message ? '#' : it.kind[0] }),
       h('span', { class: 'conv-text' }, h('span', { class: 'conv-title', text: it.label }),
-        it.sub ? h('span', { class: 'conv-excerpt', text: it.sub }) : null),
+        it.sub ? (it.message ? snippetNode(it.sub, it.query, 'conv-excerpt') : h('span', { class: 'conv-excerpt', text: it.sub })) : null),
       h('span', { class: 'qs-kind', text: it.kind }));
     list.append(li);
   });
@@ -3870,6 +4425,7 @@ function openQuick() {
   S.qs.all = quickItems();
   S.qs.sel = 0;
   $('qs-input').value = '';
+  scheduleQuickMessages();
   renderQuick();
   if (!d.open) d.showModal();
   $('qs-input').focus();
@@ -3882,7 +4438,7 @@ function runQuick(i) {
 }
 
 $('qs-open').addEventListener('click', openQuick);
-$('qs-input').addEventListener('input', () => { S.qs.sel = 0; renderQuick(); });
+$('qs-input').addEventListener('input', () => { S.qs.sel = 0; scheduleQuickMessages(); renderQuick(); });
 $('qs-input').addEventListener('keydown', (ev) => {
   if (ev.key === 'ArrowDown') { ev.preventDefault(); S.qs.sel = Math.min(S.qs.items.length - 1, S.qs.sel + 1); renderQuick(); }
   else if (ev.key === 'ArrowUp') { ev.preventDefault(); S.qs.sel = Math.max(0, S.qs.sel - 1); renderQuick(); }
@@ -3918,6 +4474,15 @@ function nextUnread() {
   }
 }
 
+// Owner rule (Stage 4F, Design Constitution): Tab never moves focus between the board's controls,
+// tabs, buttons, cards or fields. The open @mention list keeps Tab (the composer's own handler
+// picks the handle); in a text field focus simply stays put. Capture phase, so it runs first.
+document.addEventListener('keydown', (ev) => {
+  if (ev.key !== 'Tab' || ev.isComposing) return;
+  const action = B.tabAction({ mentionOpen: S.mention.open, inComposer: ev.target === $('compose-body'), shift: ev.shiftKey });
+  if (action === 'block') ev.preventDefault();
+}, true);
+
 document.addEventListener('keydown', (ev) => {
   if ($('main').hidden) return;
   const key = ev.key;
@@ -3948,6 +4513,11 @@ document.addEventListener('keydown', (ev) => {
   } else if (key.toLowerCase() === 'h') {
     ev.preventDefault();
     toggleSidebar();
+  } else if (key.toLowerCase() === 'f' && S.conv && S.conv.id != null) {
+    ev.preventDefault();
+    setTab('chats');
+    if (!mqWide.matches && S.view.mobileChatView !== 'thread') { S.view.mobileChatView = 'thread'; saveView(); renderTabs(); }
+    openThreadSearch();
   }
 });
 

@@ -171,6 +171,199 @@
   };
   const toastSays = (text, cls) => qa('#toasts .toast' + (cls ? '.' + cls : '')).some((t) => t.textContent.indexOf(text) === 0);
 
+  // ---- Stage 4F: windowed history, jumps, message search, no Tab cycling --------------------------
+  // Kimi's DM holds 40 seeded messages: the newest 25 load first, "#id" chips and a reply quote point
+  // at early messages outside that window, and one chip points into Dario's DM.
+  const plain = () => qa('#messages .msg:not(.live)');
+  const shownIds = () => plain().map((m) => Number(m.dataset.msgId)).filter(Boolean);
+  const jumped = () => q('#messages .msg.is-jump-target');
+  const logSince = async (n) => (await hook('log')).log.slice(n || 0);
+  const logLength = async () => (await hook('log')).log.length;
+  const reads = async (cid, since) => (await logSince(since)).filter((e) => e.method === 'GET' && e.path === `/api/v1/conversations/${cid}/messages`);
+  const atEnd = (box) => box.scrollHeight - box.scrollTop - box.clientHeight < 2;
+  function tabKey(el, shift) {
+    const ev = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: !!shift, bubbles: true, cancelable: true });
+    el.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  }
+  async function openFresh(title) {          // via another chat, so the thread opens on a new window
+    const other = title === 'Claude' ? 'Echo' : 'Claude';
+    if (q('.conv-row.active') && q('.conv-row.active') === convRow(title)) {
+      q('.conv-main', convRow(other)).click();
+      await until(() => q('#conv-header .who-name') && q('#conv-header .who-name').textContent.indexOf(other) !== -1, 4000, other);
+    }
+    const since = await logLength();
+    q('.conv-main', convRow(title)).click();
+    await until(() => q('#conv-header .who-name') && q('#conv-header .who-name').textContent.indexOf(title) !== -1
+      && plain().length >= 5, 5000, 'thread ' + title);
+    return since;
+  }
+
+  async function stage4fDesktop() {
+    let cid = null; let firstId = null;
+    await step('history: a long thread opens on the newest 25 with a calm Load earlier on top', async () => {
+      q('[data-tab="chats"]').click();
+      const since = await openFresh('Kimi');
+      cid = convId('Kimi');
+      await until(() => plain().length === 25 && q('#messages .msg.live'), 4000, '25 and the live bubble');
+      const r = await reads(cid, since);
+      ok(r.length >= 1 && r[0].query === 'limit=25', 'first read ' + JSON.stringify(r.map((e) => e.query)));
+      const edge = q('#messages > .history-edge .load-earlier');
+      ok(edge && edge.textContent === 'Load earlier' && q('#messages').firstElementChild === edge.parentElement, 'Load earlier on top');
+      ok(q('#latest-pill').hidden && atEnd(q('#messages')), 'at the live tail, at the bottom');
+      await noCrossing('long thread');
+    });
+    await step('jump: a #id chip outside the window loads a window around it, highlighted, with Back to latest', async () => {
+      const refs = plain().find((m) => m.textContent.indexOf('Run 17 reproduces') !== -1);
+      const chips = qa('.md-msg-ref', refs);
+      ok(chips.length === 2 && chips.every((c) => c.tagName === 'BUTTON' && c.type === 'button'
+        && /^#\d+$/.test(q('.md-msg-ref-id', c).textContent) && c.getAttribute('aria-label').indexOf('Jump to message #') === 0), 'chips');
+      firstId = Number(chips[0].dataset.msgId);
+      ok(!shownIds().includes(firstId), 'the reference is outside the newest 25');
+      const since = await logLength();
+      chips[0].click();
+      await until(() => jumped() && Number(jumped().dataset.msgId) === firstId, 5000, 'jumped to #' + firstId);
+      const log = await logSince(since);
+      const at = (path, query) => log.findIndex((e) => e.path === path && (query == null || e.query === query));
+      const loc = at(`/api/v1/messages/${firstId}/location`);
+      const win = at(`/api/v1/conversations/${cid}/messages`, `around=${firstId}&limit=30`);
+      ok(loc !== -1 && win > loc, 'location, then the window around it');
+      ok(!q('#latest-pill').hidden && q('#latest-pill').textContent.trim() === 'Back to latest', 'Back to latest');
+      ok(!q('#messages .msg.live') && q('#new-pill').hidden, 'no live bubble or New messages in an older window');
+      ok(q('#messages .history-start') && !q('#messages .load-earlier'), 'the window starts at the first message');
+      const box = q('#messages').getBoundingClientRect();
+      const r = jumped().getBoundingClientRect();
+      ok(r.top >= box.top - 1 && r.bottom <= box.bottom + 1, 'the target is on screen');
+      ok(qa('#messages .md-q.is-active').length === 0, 'no open question cards in an older window');
+      await noCrossing('jump window');
+    });
+    await step('jump: Back to latest returns to the live tail in one click', async () => {
+      const since = await logLength();
+      q('#latest-pill').click();
+      await until(() => q('#latest-pill').hidden && plain().length === 25 && q('#messages .msg.live'), 4000, 'live tail');
+      ok((await reads(cid, since)).some((e) => e.query === 'limit=25'), 'newest 25 again');
+      ok(atEnd(q('#messages')), 'scrolled to the bottom');
+    });
+    await step('jump: the reply quote jumps to the quoted message; scrolling down pages back to the tail', async () => {
+      const quote = qa('#messages button.quote').find((b) => b.textContent.indexOf('learning-rate sweep') !== -1);
+      ok(quote && quote.type === 'button' && quote.dataset.replyTo, 'the quote is a button');
+      const sweep = Number(quote.dataset.replyTo);
+      ok(!shownIds().includes(sweep), 'outside the window');
+      const since = await logLength();
+      quote.click();
+      await until(() => jumped() && Number(jumped().dataset.msgId) === sweep, 5000, 'jumped to the quote');
+      ok(!q('#latest-pill').hidden, 'older window');
+      const box = q('#messages');
+      for (let i = 0; i < 12 && !q('#latest-pill').hidden; i++) {
+        box.scrollTop = box.scrollHeight;
+        box.dispatchEvent(new Event('scroll'));
+        await wait(250);
+      }
+      await until(() => q('#latest-pill').hidden && q('#messages .msg.live'), 5000, 'reached the tail');
+      const later = (await reads(cid, since)).filter((e) => e.query.indexOf('after=') === 0 && /&limit=30$/.test(e.query));
+      ok(later.length >= 1, 'newer pages: ' + JSON.stringify((await reads(cid, since)).map((e) => e.query)));
+      ok(shownIds().includes(firstId) && shownIds().length >= 38, 'one contiguous window: ' + shownIds().length);
+    });
+    await step('search: Search chat marks matches, and a result jumps to its message', async () => {
+      const btn = q('#conv-header .conv-search-btn');
+      ok(btn && btn.getAttribute('aria-expanded') === 'false' && btn.getAttribute('aria-label') === 'Search chat', 'toggle');
+      btn.click();
+      await until(() => !q('#thread-search').hidden && document.activeElement === q('#ts-input'), 2000, 'search bar');
+      ok(q('#conv-header .conv-search-btn').getAttribute('aria-expanded') === 'true', 'expanded');
+      const since = await logLength();
+      typeIn(q('#ts-input'), 'seed 4417');
+      await until(() => qa('#ts-results .ts-item').length === 2, 4000, 'two matches');
+      const calls = (await logSince(since)).filter((e) => e.path === '/api/v1/messages/search');
+      ok(calls.length === 1 && calls[0].query.indexOf(`conversation_id=${cid}`) !== -1
+        && calls[0].query.indexOf('q=seed%204417') !== -1, 'one debounced search ' + JSON.stringify(calls.map((c) => c.query)));
+      const items = qa('#ts-results .ts-item');
+      ok(items.every((i) => q('mark.hit', i) && q('mark.hit', i).textContent.toLowerCase() === 'seed 4417'), 'marked');
+      ok(q('#ts-count').textContent === '2 matches' && q('#ts-input').getAttribute('aria-expanded') === 'true', 'count');
+      ok(items.every((i) => q('.ts-meta strong', i) && q('.ts-meta time', i)), 'sender and time');
+      await noCrossing('thread search');
+      items[1].click();                         // the oldest match: Kimi's first log
+      await until(() => jumped() && Number(jumped().dataset.msgId) === firstId, 4000, 'jumped from the result');
+      ok(q('#ts-results').hidden && !q('#thread-search').hidden, 'the list closes; the bar stays');
+      key(q('#ts-input'), 'Escape');
+      ok(q('#thread-search').hidden && q('#conv-header .conv-search-btn').getAttribute('aria-expanded') === 'false', 'Esc closes');
+    });
+    await step('history: scrolling to the top loads 30 earlier messages once and keeps the reader in place', async () => {
+      const since = await openFresh('Kimi');
+      await until(() => plain().length === 25 && q('#messages .msg.live'), 4000, 'fresh window');
+      const box = q('#messages');
+      const anchor = plain()[0].dataset.msgId;
+      box.scrollTop = 0;
+      const pos = () => q(`#messages .msg[data-msg-id="${anchor}"]`).getBoundingClientRect().top - box.getBoundingClientRect().top;
+      const before = pos();
+      for (let i = 0; i < 6; i++) box.dispatchEvent(new Event('scroll'));
+      await until(() => plain().length === 40, 4000, 'older page prepended');
+      await wait(400);
+      ok(Math.abs(pos() - before) <= 1, `the reader stays in place (${before} -> ${pos()})`);
+      const pages = (await reads(cid, since)).filter((e) => e.query.indexOf('before=') === 0);
+      ok(pages.length === 1 && pages[0].query === `before=${anchor}&limit=30`, 'one older page ' + JSON.stringify(pages.map((e) => e.query)));
+      ok(q('#messages .history-start') && !q('#messages .load-earlier'), 'Start of conversation');
+    });
+    await step('jump: a #id from another conversation opens that chat at the message', async () => {
+      const cross = plain().find((m) => m.textContent.indexOf('Cross-check') !== -1);
+      const chip = q('.md-msg-ref', cross);
+      const askId = Number(chip.dataset.msgId);
+      const since = await logLength();
+      chip.click();
+      await until(() => q('#conv-header .who-name').textContent.indexOf('Dario') !== -1 && jumped()
+        && Number(jumped().dataset.msgId) === askId, 5000, 'Dario at #' + askId);
+      ok(q('.conv-row.active') === convRow('Dario'), 'the list follows');
+      const log = await logSince(since);
+      ok(log.some((e) => e.path === `/api/v1/messages/${askId}/location`)
+        && log.some((e) => e.path === `/api/v1/conversations/${convId('Dario')}/messages` && e.query === `around=${askId}&limit=30`), 'located and opened around it');
+      ok(q('#latest-pill').hidden && q('#messages .msg.live'), 'a short thread is the live tail');
+    });
+    await step('quick switcher: two or more characters also search messages; Enter jumps to one', async () => {
+      key(document.body, 'k', { ctrlKey: true });
+      await until(() => q('#qs-dialog').open, 2000, 'switcher');
+      const input = q('#qs-input');
+      const since = await logLength();
+      input.value = '4';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await wait(350);
+      ok(!(await logSince(since)).some((e) => e.path === '/api/v1/messages/search'), 'one character never searches messages');
+      input.value = '4417';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await until(() => q('#qs-list .qs-section') && qa('#qs-list .qs-item.is-message').length === 2, 4000, 'Messages section');
+      ok(q('#qs-list .qs-section').textContent === 'Messages' && q('#qs-list .qs-section').getAttribute('role') === 'presentation', 'section');
+      const items = qa('#qs-list .qs-item.is-message');
+      ok(items.every((i) => q('mark.hit', i)), 'marked');
+      ok(items.map((i) => q('.conv-title', i).textContent).sort().join('|') === 'Kimi|You in Kimi', 'names the chat once');
+      const all = qa('#qs-list .qs-item');
+      for (let i = 0; i < all.indexOf(items[1]); i++) key(input, 'ArrowDown');
+      ok(Number(q('#qs-list .qs-item[aria-selected="true"]').dataset.msgId) === firstId, 'selected the oldest');
+      key(input, 'Enter');
+      await until(() => !q('#qs-dialog').open && q('#conv-header .who-name').textContent.indexOf('Kimi') !== -1
+        && jumped() && Number(jumped().dataset.msgId) === firstId, 5000, 'jumped from the switcher');
+    });
+    await step('keyboard: Tab never moves focus between controls or out of fields; F opens Search chat', async () => {
+      const tab = q('.tab[data-tab="chats"]');
+      tab.focus();
+      ok(tabKey(tab) && tabKey(tab, true) && document.activeElement === tab, 'toolbar tab');
+      const seg = q('.seg-btn');
+      seg.focus();
+      ok(tabKey(seg) && document.activeElement === seg, 'sidebar control');
+      const action = q('#messages .msg-foot button');
+      action.focus();
+      ok(tabKey(action) && document.activeElement === action, 'message action button');
+      const body = q('#compose-body');
+      typeIn(body, 'draft');
+      ok(tabKey(body) && document.activeElement === body && body.value === 'draft', 'the message box keeps focus, no tab character');
+      typeIn(body, '');
+      body.blur();
+      key(document.body, 'f');
+      await until(() => !q('#thread-search').hidden && document.activeElement === q('#ts-input'), 2000, 'F opens Search chat');
+      ok(tabKey(q('#ts-input')) && document.activeElement === q('#ts-input'), 'search field keeps focus');
+      key(q('#ts-input'), 'Escape');
+      ok(q('#thread-search').hidden, 'closed');
+      ok(q('#help-dialog').textContent.indexOf('Search the open chat') !== -1, 'help lists F');
+    });
+  }
+
   async function wave2Desktop() {
     await step('typography: a clear heading scale, h1 rule, list rhythm, callouts, code pills, table rows', async () => {
       q('[data-tab="chats"]').click();
@@ -1194,6 +1387,7 @@
       await until(() => q('#storage-result').textContent.indexOf('Done: 0 orphaned uploads removed') === 0, 4000, 'full cleanup');
     });
     await wave2Desktop();
+    await stage4fDesktop();
     await step('reconnect banner appears on SSE loss and clears on reconnect', async () => {
       await until(() => q('#live').classList.contains('on'), 4000, 'live');
       await fetch('/__qa/drop-sse');
@@ -1371,13 +1565,40 @@
     });
   }
 
+  async function stage4fMobile() {
+    await step('mobile: a long thread, a jump with Back to latest, and Search chat fit the phone', async () => {
+      q('[data-tab="chats"]').click();
+      if (q('.chats').dataset.view === 'thread') { q('.conv-back').click(); await wait(50); }
+      const row = await until(() => convRow('Kimi'), 4000, 'Kimi row');
+      q('.conv-main', row).click();
+      await until(() => q('.chats').dataset.view === 'thread' && plain().length === 25, 4000, 'thread');
+      ok(tall(q('#messages .load-earlier')), 'Load earlier target');
+      ok(tall(q('#conv-header .conv-search-btn')), 'search target');
+      const chip = qa('#messages .md-msg-ref')[0];
+      chip.click();
+      await until(() => jumped() && !q('#latest-pill').hidden, 5000, 'jump');
+      ok(tall(q('#latest-pill')), 'Back to latest target');
+      await noCrossing('mobile jump');
+      q('#latest-pill').click();
+      await until(() => q('#latest-pill').hidden && plain().length === 25, 4000, 'latest');
+      q('#conv-header .conv-search-btn').click();
+      typeIn(q('#ts-input'), 'seed 4417');
+      await until(() => qa('#ts-results .ts-item').length === 2, 4000, 'results');
+      qa('#ts-results .ts-item').forEach((i) => ok(tall(i), 'result target'));
+      ok(tall(q('#ts-close')), 'close target');
+      await noCrossing('mobile search');
+      q('#ts-close').click();
+      ok(q('#thread-search').hidden, 'closed');
+    });
+  }
+
   window.addEventListener('load', async () => {
     const mob = window.innerWidth < 960;
     R.layout = mob ? 'mobile' : 'desktop';
     R.viewport = [window.innerWidth, window.innerHeight];
     R.theme = document.getElementById('themeToggle').getAttribute('aria-checked') === 'true' ? 'dark' : 'light';
     try { localStorage.clear(); } catch (_e) { /* ignore */ }
-    if (mob) await mobile(); else await desktop();
+    if (mob) { await mobile(); await stage4fMobile(); } else await desktop();
     const out = document.createElement('pre');
     out.id = 'lyra-qa';
     out.textContent = JSON.stringify(R);

@@ -24,6 +24,15 @@ window.__qa = window.__qa || {
   group(mode) { this.q(`.seg-btn[data-group="${mode}"]`).click(); return true; },
   closeDialogs() { this.qa('dialog[open]').forEach((d) => d.close()); return true; },
   bottom() { const m = document.getElementById('messages'); m.scrollTop = m.scrollHeight; return true; },
+  plain() { return this.qa('#messages .msg:not(.live)'); },
+  search(text) {
+    const i = document.getElementById('ts-input'); i.value = text;
+    i.dispatchEvent(new Event('input', { bubbles: true })); return true;
+  },
+  quick(text) {
+    const i = document.getElementById('qs-input'); i.value = text;
+    i.dispatchEvent(new Event('input', { bubbles: true })); return true;
+  },
 };
 true;
 """
@@ -166,6 +175,9 @@ def desktop(c, base, outdir, theme):
   _ready(c, "!!document.querySelector('.server-row.is-selected')")
   shots.append(_shot(c, outdir, 'desktop-servers' + sfx))
   c.eval("document.getElementById('senate-tab-governance').click(); __qa.tab('chats')")
+  # xi. Stage 4F: Kimi's 40-message thread opens on the newest 25 (#id chips, a reply quote), then the
+  #     start of the history, a jump with Back to latest, Search chat, and messages in the switcher.
+  shots += stage4f_desktop(c, outdir, sfx)
   if light:
     c.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))")
     _ready(c, "document.getElementById('qs-dialog').open")
@@ -181,6 +193,40 @@ def desktop(c, base, outdir, theme):
     c.eval("__qa.closeDialogs(); fetch('/__qa/drop-sse')")
     _ready(c, "!document.getElementById('conn-banner').hidden && document.getElementById('conn-text').textContent.includes('Reconnecting')")
     shots.append(_shot(c, outdir, 'desktop-reconnect-banner' + sfx))
+  return shots
+
+
+def _fresh_kimi(c):
+  c.eval("__qa.open('Claude')")
+  _ready(c, "document.getElementById('conv-header').textContent.includes('Claude')")
+  c.eval("__qa.open('Kimi')")
+  _ready(c, "__qa.plain().length === 25 && !!document.querySelector('#messages .md-msg-ref')")
+
+
+def stage4f_desktop(c, outdir, sfx):
+  shots = []
+  _fresh_kimi(c)
+  c.eval("__qa.bottom()")
+  shots.append(_shot(c, outdir, 'desktop-long-thread' + sfx))
+  c.eval("(() => { const m = document.getElementById('messages'); m.scrollTop = 0; m.dispatchEvent(new Event('scroll')); return true; })()")
+  _ready(c, "__qa.plain().length === 40 && !!document.querySelector('#messages .history-start')")
+  c.eval("document.getElementById('messages').scrollTop = 0")
+  shots.append(_shot(c, outdir, 'desktop-history-start' + sfx))
+  _fresh_kimi(c)
+  c.eval("__qa.qa('#messages button.quote').find((b) => b.textContent.includes('learning-rate sweep')).click()")
+  _ready(c, "!!document.querySelector('#messages .msg.is-jump-target') && !document.getElementById('latest-pill').hidden")
+  shots.append(_shot(c, outdir, 'desktop-jump-latest' + sfx))
+  c.eval("document.querySelector('#conv-header .conv-search-btn').click(); __qa.search('seed 4417')")
+  _ready(c, "document.querySelectorAll('#ts-results .ts-item').length === 2")
+  shots.append(_shot(c, outdir, 'desktop-thread-search' + sfx))
+  c.eval("document.getElementById('ts-close').click(); document.getElementById('latest-pill').click()")
+  _ready(c, "document.getElementById('latest-pill').hidden && document.getElementById('thread-search').hidden")
+  c.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))")
+  _ready(c, "document.getElementById('qs-dialog').open")
+  c.eval("__qa.quick('recall@10')")
+  _ready(c, "document.querySelectorAll('#qs-list .qs-item.is-message').length >= 4")
+  shots.append(_shot(c, outdir, 'desktop-quick-messages' + sfx))
+  c.eval("__qa.closeDialogs()")
   return shots
 
 
@@ -231,6 +277,18 @@ def mobile(c, base, outdir, theme):
   c.eval("document.getElementById('pane-senate').scrollTop = 0")
   shots.append(_shot(c, outdir, 'mobile-servers' + sfx))
   c.eval("document.getElementById('senate-tab-governance').click()")
+  # Stage 4F on the phone: a jump into Kimi's history with Back to latest, then Search chat.
+  c.eval("__qa.tab('chats'); __qa.open('Kimi')")
+  _ready(c, "document.querySelector('.chats').dataset.view === 'thread' && __qa.plain().length === 25")
+  c.eval("__qa.qa('#messages .md-msg-ref')[0].click()")
+  _ready(c, "!!document.querySelector('#messages .msg.is-jump-target') && !document.getElementById('latest-pill').hidden")
+  shots.append(_shot(c, outdir, 'mobile-jump-latest' + sfx))
+  c.eval("document.getElementById('latest-pill').click()")
+  _ready(c, "document.getElementById('latest-pill').hidden && __qa.plain().length === 25")
+  c.eval("document.querySelector('#conv-header .conv-search-btn').click(); __qa.search('seed 4417')")
+  _ready(c, "document.querySelectorAll('#ts-results .ts-item').length === 2")
+  shots.append(_shot(c, outdir, 'mobile-thread-search' + sfx))
+  c.eval("document.getElementById('ts-close').click()")
   if theme == 'light':
     c.eval("__qa.tab('chats'); __qa.open('Dario')")
     _ready(c, "!!document.querySelector('#messages .image-strip img')")

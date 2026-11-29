@@ -21,6 +21,18 @@
 //   LyraBoard.deliveryBadges(deliveries) -> [{ handle, state, label, cls, title }]
 //   LyraBoard.questionsAnswered(msg, msgs, ownerId) -> a later owner reply to that message exists
 //   LyraBoard.filterServers(list, { text, status }), serverCounts(list), serverErrors(form)
+//
+// Stage 4F (windowed transcripts, message search, jumps, no Tab cycling):
+//   LyraBoard.WINDOW                     -> { initial: 25, page: 30, around: 30, edge: 80, keep: 25, tail: 200 }
+//   LyraBoard.windowFrom(response)       -> { hasBefore, hasAfter, oldestId, newestId, total }
+//   LyraBoard.mergeMessages(a, b)        -> one ascending list by id; b's copy wins for the same id
+//   LyraBoard.tailQuery(msgs) / windowQuery(msgs) -> the query that refreshes the live tail / an older window
+//   LyraBoard.earlierQuery(oldestId), laterQuery(newestId), aroundQuery(id), latestQuery()
+//   LyraBoard.prependScrollTop(beforeTop, beforeHeight, afterHeight) -> keeps the reader's place
+//   LyraBoard.atTop(box, edge) / atBottom(box, edge) -> scroll edges for lazy loading (80 px)
+//   LyraBoard.jumpPlan(id, loadedIds, convId, knownConvId) -> 'scroll' | 'around' | 'open' | 'locate'
+//   LyraBoard.searchPath(q, { convId, limit }) / searchable(q, min) / highlightParts(text, q)
+//   LyraBoard.tabAction({ mentionOpen, inComposer, shift }) -> 'mention' (Tab picks) or 'block'
 (function (root) {
   'use strict';
 
@@ -243,6 +255,131 @@
     });
   }
 
+  // --- Stage 4F: windowed transcripts ---------------------------------------------
+  //
+  // A thread holds one contiguous window of its history. It opens on the newest 25 messages, grows
+  // upward 30 at a time near the top, can be replaced by a window around one message (a jump), and
+  // grows downward near the bottom until it reaches the live tail again.
+
+  var WINDOW = { initial: 25, page: 30, around: 30, edge: 80, keep: 25, tail: 200 };
+
+  function idOf(m) { return m && m.id != null ? m.id : null; }
+
+  function windowFrom(r) {
+    var o = r || {};
+    var msgs = o.messages || [];
+    var first = msgs.length ? idOf(msgs[0]) : null;
+    var last = msgs.length ? idOf(msgs[msgs.length - 1]) : null;
+    return {
+      hasBefore: !!o.has_more_before, hasAfter: !!o.has_more_after,
+      oldestId: o.oldest_id != null ? o.oldest_id : first,
+      newestId: o.newest_id != null ? o.newest_id : last,
+      total: typeof o.total_count === 'number' ? o.total_count : null,
+    };
+  }
+
+  function mergeMessages(current, incoming) {
+    var byId = {};
+    var keys = [];
+    [current || [], incoming || []].forEach(function (list) {
+      list.forEach(function (m) {
+        var id = idOf(m);
+        if (id == null) return;
+        if (!Object.prototype.hasOwnProperty.call(byId, id)) keys.push(id);
+        byId[id] = m;
+      });
+    });
+    keys.sort(function (a, b) { return a - b; });
+    return keys.map(function (id) { return byId[id]; });
+  }
+
+  function loadedIds(msgs) {
+    return (msgs || []).map(idOf).filter(function (id) { return id != null; });
+  }
+
+  // At the live tail: re-read the last `keep` loaded messages (receipts, progress and deliveries
+  // change there) plus everything newer, without touching older pages the reader loaded.
+  function tailQuery(msgs, opts) {
+    var o = opts || {};
+    var keep = o.keep || WINDOW.keep;
+    var ids = loadedIds(msgs);
+    if (!ids.length) return latestQuery();
+    var i = Math.max(0, ids.length - keep);
+    var anchor = i > 0 ? ids[i - 1] : ids[0] - 1;
+    return 'after=' + anchor + '&limit=' + (o.limit || WINDOW.tail);
+  }
+
+  // Viewing an older window: refresh exactly the loaded ids (before = newest + 1).
+  function windowQuery(msgs) {
+    var ids = loadedIds(msgs);
+    if (!ids.length) return latestQuery();
+    return 'before=' + (ids[ids.length - 1] + 1) + '&limit=' + Math.min(500, ids.length);
+  }
+
+  function latestQuery() { return 'limit=' + WINDOW.initial; }
+  function earlierQuery(oldestId) { return 'before=' + oldestId + '&limit=' + WINDOW.page; }
+  function laterQuery(newestId) { return 'after=' + newestId + '&limit=' + WINDOW.page; }
+  function aroundQuery(id) { return 'around=' + id + '&limit=' + WINDOW.around; }
+
+  // After older messages are prepended, the same message stays under the reader.
+  function prependScrollTop(beforeTop, beforeHeight, afterHeight) {
+    return Math.max(0, beforeTop + (afterHeight - beforeHeight));
+  }
+
+  function atTop(box, edge) { return !!box && box.scrollTop <= (edge == null ? WINDOW.edge : edge); }
+  function atBottom(box, edge) {
+    return !!box && box.scrollHeight - box.scrollTop - box.clientHeight <= (edge == null ? WINDOW.edge : edge);
+  }
+
+  // How to reach a message: scroll to it when it is loaded, load a window around it in this
+  // conversation, open the conversation it lives in, or ask the server where it is first.
+  function jumpPlan(id, ids, convId, knownConvId) {
+    if (knownConvId != null && convId != null && knownConvId !== convId) return 'open';
+    if ((ids || []).indexOf(id) !== -1) return 'scroll';
+    if (knownConvId != null) return convId != null && knownConvId === convId ? 'around' : 'open';
+    return 'locate';
+  }
+
+  // --- Stage 4F: message search ---------------------------------------------------
+
+  function searchable(q, min) { return String(q == null ? '' : q).trim().length >= (min || 1); }
+
+  function searchPath(q, opts) {
+    var o = opts || {};
+    var text = String(q == null ? '' : q).trim().slice(0, 200);
+    return '/api/v1/messages/search?q=' + encodeURIComponent(text)
+      + (o.convId != null ? '&conversation_id=' + Number(o.convId) : '') + '&limit=' + (o.limit || 30);
+  }
+
+  // Snippet runs with case-insensitive matches marked. "#123" also matches the bare "123".
+  function highlightParts(text, query) {
+    var s = String(text == null ? '' : text);
+    var q = String(query == null ? '' : query).trim();
+    if (/^#\d+$/.test(q) && s.toLowerCase().indexOf(q.toLowerCase()) === -1) q = q.slice(1);
+    if (!q) return s ? [{ text: s, hit: false }] : [];
+    var low = s.toLowerCase();
+    var ql = q.toLowerCase();
+    var out = [];
+    var at = 0;
+    var i;
+    while (out.length < 60 && (i = low.indexOf(ql, at)) !== -1) {
+      if (i > at) out.push({ text: s.slice(at, i), hit: false });
+      out.push({ text: s.slice(i, i + ql.length), hit: true });
+      at = i + ql.length;
+    }
+    if (at < s.length) out.push({ text: s.slice(at), hit: false });
+    return out;
+  }
+
+  // --- Stage 4F: keyboard -----------------------------------------------------------
+
+  // Tab never moves focus on the board (owner rule). The one exception is the open @mention
+  // list in the composer, where Tab picks the highlighted handle.
+  function tabAction(opts) {
+    var o = opts || {};
+    return o.mentionOpen && o.inComposer && !o.shift ? 'mention' : 'block';
+  }
+
   // --- Senate servers ----------------------------------------------------------
 
   function serverHay(n) {
@@ -352,8 +489,25 @@
   }
 
   root.LyraBoard = {
-    version: '1.1.0',
+    version: '1.2.0',
     ATTACHMENT_CAP: ATTACHMENT_CAP,
+    WINDOW: WINDOW,
+    windowFrom: windowFrom,
+    mergeMessages: mergeMessages,
+    tailQuery: tailQuery,
+    windowQuery: windowQuery,
+    latestQuery: latestQuery,
+    earlierQuery: earlierQuery,
+    laterQuery: laterQuery,
+    aroundQuery: aroundQuery,
+    prependScrollTop: prependScrollTop,
+    atTop: atTop,
+    atBottom: atBottom,
+    jumpPlan: jumpPlan,
+    searchable: searchable,
+    searchPath: searchPath,
+    highlightParts: highlightParts,
+    tabAction: tabAction,
     TEAM_PAGE_SIZE: TEAM_PAGE_SIZE,
     GROUP_PAGE_SIZE: GROUP_PAGE_SIZE,
     SERVER_STATUSES: SERVER_STATUSES.slice(),

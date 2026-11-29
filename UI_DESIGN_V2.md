@@ -1,6 +1,6 @@
 # Lyra v2 UI Design: Visual System and Responsive Desktop + Mobile
 
-Status: design for review, 2026-11-28, branch `feat/lyra-v2-ui`; Wave 2 (schema v6) added 2026-11-29 on `feat/stage4-wave2-ui` (section 13). Baseline: `UI_SPEC_AND_QA.md` (owner research spec, referenced below as "spec"). This document adds the visual system, layouts, component designs and the interaction details the spec leaves open, and it records which parts are already implemented as standalone modules on this branch (section 9).
+Status: design for review, 2026-11-28, branch `feat/lyra-v2-ui`; Wave 2 (schema v6) added 2026-11-29 on `feat/stage4-wave2-ui` (section 13); Stage 4F (windowed history, message search, jump links, no Tab cycling) added 2026-11-29 on `feat/stage4f-ux` (section 14). Baseline: `UI_SPEC_AND_QA.md` (owner research spec, referenced below as "spec"). This document adds the visual system, layouts, component designs and the interaction details the spec leaves open, and it records which parts are already implemented as standalone modules on this branch (section 9).
 
 **Design Constitution (section 2.1): every visible surface stays clean and low-noise. It outranks every other section of this document.**
 
@@ -14,7 +14,7 @@ Constraints kept on this branch:
 
 - **Spec:** the v2 contract for layout, state, chat features, agent grouping, Admin & Senate, Projects and QA-01 to QA-28.
 - **Design guidance:** the workspace `frontend-design` skill (two-pass plan and self-critique, avoid templated defaults) and Vercel's `web-design-guidelines` checklist (accessibility, focus, forms, motion, typography, content handling).
-- **Survey of agent-orchestration UIs** (2026-11-28; sources in section 14): Vibe Kanban, Paperclip, Mission Control (builderz-labs), Linear (agent sessions and the March 2026 UI refresh) and the OpenAI Codex app (now documented as part of the ChatGPT desktop app).
+- **Survey of agent-orchestration UIs** (2026-11-28; sources in section 15): Vibe Kanban, Paperclip, Mission Control (builderz-labs), Linear (agent sessions and the March 2026 UI refresh) and the OpenAI Codex app (now documented as part of the ChatGPT desktop app).
 - **Rendering checks:** headless Chrome screenshots of the implemented modules at 1280 px, in dark mode, and at a true 390 x 844 viewport.
 
 ## 2. Design Direction
@@ -35,6 +35,7 @@ The first rule of this board, ahead of every later section:
 - **Quiet by default:** agent-to-agent traffic never raises a badge, bold text, a title count or a notification. Groups the owner does not act on start collapsed ("DM Between Agents").
 - **State is shown, not spelled out:** quota appears as bars, context as a ring, delivery as check marks.
 - **New features use this vocabulary first:** a new always-visible button needs a reason the gestures cannot cover.
+- **Tab never moves focus (owner rule, Stage 4F):** pressing `Tab` or `Shift+Tab` never cycles focus across toolbar tabs, sidebar buttons, cards, filters, message actions or form fields. One capture-phase `keydown` guard on `document` cancels it everywhere. The only intentional use left is the open `@mention` list in the composer, where `Tab` picks the highlighted handle. Inside a text field, focus simply stays in the field and no tab character is typed. Navigation runs through the shortcuts below and through pointer and touch.
 
 ### 2.2 Subject, audience, job
 
@@ -227,7 +228,7 @@ Survey input: Vibe Kanban and Codex group work by attention. Within each host or
 
 ### 6.3 Thread layout
 
-`.conv-view` is a column flex: header (fixed), `#messages` (`flex: 1; min-height: 0; overflow-y: auto`), composer (fixed). The header shows avatar, name, Consul badge, presence and the read-only note for team threads. A floating "New messages" pill appears above the composer when an update arrives while the reader is more than 48 px from the bottom.
+`.conv-view` is a column flex: header (fixed), `#messages` (`flex: 1; min-height: 0; overflow-y: auto`), composer (fixed). The header shows avatar, name, Consul badge, presence and the read-only note for team threads. A floating "New messages" pill appears above the composer when an update arrives while the reader is more than 48 px from the bottom. Since Stage 4F the thread holds a window of its history rather than the whole transcript, and the header carries one quiet "Search chat" control (section 14).
 
 ### 6.4 Bubbles and reaction removal
 
@@ -306,6 +307,7 @@ Destructive actions (revoke, dismiss Consul, cancel invite) always confirm; surv
 | Reconnect banner | When the SSE stream drops: a slim amber bar under the top bar, "Reconnecting… (retry in 4 s)" with a "Retry now" button; reconnect uses exponential backoff with jitter (1 s to 30 s); on success the bar turns green for 2 s ("Back online, 3 updates") then hides, and a full refresh runs | Mission Control (jittered reconnect); none of the surveyed apps document a banner |
 | Session expiry | A 401 keeps drafts and view state, shows the sign-in card, and restores the same conversation afterwards | Spec 3.2 |
 | Shortcut help | `?` opens a small list of the shortcuts above | Linear |
+| Message search (Stage 4F) | Ctrl+K or Cmd+K also searches message text from two characters on, in a "Messages" section; `F` (outside fields) opens "Search chat" for the open thread | Slack, Linear |
 
 Stage 3 adds three single-letter keys (section 12): `N` / `Shift+N` (next or previous agent that needs you), `X` (next unread conversation) and `H` (hide or show the agents sidebar). They act only when focus is outside every text field, select and dialog, so typing in a thread can never trigger them.
 
@@ -315,7 +317,7 @@ All modules are plain scripts that attach one global, use no dependencies, and a
 
 | File | Global and API | Covers |
 | --- | --- | --- |
-| `static/markdown.js` + `markdown.css` | `LyraMarkdown.parse(text)` (pure AST), `render(text, {document, katex, mentions, questions})`, `renderInline`, `renderInto(el, text)`, `renderKatex`; question cards: `parseQuestions`, `initialAnswers`, `answerText`, `validateAnswers`, `formatAnswers`, `readAnswers` | Section 6.6, section 13, spec 4.7 |
+| `static/markdown.js` + `markdown.css` | `LyraMarkdown.parse(text)` (pure AST), `render(text, {document, katex, mentions, questions, onJumpMessage})`, `renderInline`, `renderInto(el, text)`, `renderKatex`, `messageRefs(text)`; question cards: `parseQuestions`, `initialAnswers`, `answerText`, `validateAnswers`, `formatAnswers`, `readAnswers` | Section 6.6, section 13, section 14, spec 4.7 |
 | `static/worldmap.js` | `LyraWorldMap.project(lat, lon)`, `landPath()`, `render(doc, {nodes, selectedId, onSelect, onHover})`, `mark(root, {selectedId, hoverId})` | Section 13.5 |
 | `static/imgpop.js` + `imgpop.css` | `LyraImgPop.bind(root)`, `enhance(img)`, `open(src, {alt, href, trigger})`, `close()`, `isOpen()`, `state()`, `math` (pure geometry) | Section 6.8, spec 4.1 |
 | `static/store.js` | `LyraStore.create(storage?, {namespace})` returning `view.load(ctx)`, `view.save`, `view.patch`, `drafts.key({convId} or {agentId})`, `drafts.save/load/clear/migrate/list` | Spec 3.1 and 3.2 |
@@ -365,10 +367,10 @@ The modules still degrade safely: without KaTeX, math shows as TeX source; witho
 - `server/tests/test_js_modules.py` runs with the normal server suite:
   - **Hygiene scan:** no `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, `new Function` or style or event attributes in the modules, plus a check that the vendored KaTeX is present.
   - **Hygiene scan** also covers `app.js`, and a static check pins the live `web.CSP` to `'unsafe-inline'` for style attributes only.
-  - **Engine tests** (`tests/js/test_engine.js`, 48 cases): parser, geometry, storage (theme, sidebar, mutes, draft images), brand, avatar (server formats and image paths) and lifecycle (receipts, the live bubble, server `state` bullets and the `stale` flag), plus the Wave 2 rules (section 13.6). Runs under JavaScriptCore (`jsc` on macOS) or Node (CI).
-  - **Browser tests** (`tests/js/test_dom.js`, 25 cases, plus the engine cases in the page): set `LYRA_BROWSER_TESTS=1` with Chrome or Chromium installed. Pages are served with the live Lyra CSP header; `tests/js/csp_probe.html` checks KaTeX against each blocked vector. Covers XSS payloads (QA-02), KaTeX and currency (QA-20), wide tables on 390 px (QA-18), the dialog size, wheel anchoring, drag clamping, double-click, keyboard, pinch and double-tap (QA-06, QA-07), focus return, avatars (QA-12), lifecycle (QA-21, QA-22) and persistent drafts (QA-11).
+  - **Engine tests** (`tests/js/test_engine.js`, 51 cases): parser, geometry, storage (theme, sidebar, mutes, draft images), brand, avatar (server formats and image paths) and lifecycle (receipts, the live bubble, server `state` bullets and the `stale` flag), plus the Wave 2 rules (section 13.6) and the Stage 4F rules (section 14.6). Runs under JavaScriptCore (`jsc` on macOS) or Node (CI).
+  - **Browser tests** (`tests/js/test_dom.js`, 27 cases, plus the engine cases in the page): set `LYRA_BROWSER_TESTS=1` with Chrome or Chromium installed. Pages are served with the live Lyra CSP header; `tests/js/csp_probe.html` checks KaTeX against each blocked vector. Covers XSS payloads (QA-02), KaTeX and currency (QA-20), wide tables on 390 px (QA-18), the dialog size, wheel anchoring, drag clamping, double-click, keyboard, pinch and double-tap (QA-06, QA-07), focus return, avatars (QA-12), lifecycle (QA-21, QA-22) and persistent drafts (QA-11).
 - `server/tests/test_board_e2e.py` (opt-in with `LYRA_BROWSER_TESTS=1`) runs the wired board end to end. It seeds a real server through the public API (`tests/js/qa_board.py`: hosts with telemetry and an alias, pools with usage and a long duplicated label, Consul, PNG avatars, needs-input, stalled, held and offline agents, every message state including cancelled, an image, pins, a team thread, an orphaned upload, projects with all six task states and a blocked reason) and puts a test-only sign-in proxy in front, which can drop SSE streams. It then drives Chrome over the DevTools pipe (`tests/js/cdp.py`) at 1440 x 900 and at 390 x 844 (touch, DPR 2):
-  - `tests/js/qa/probe.js` runs 72 desktop and 10 phone feature checks with DOM events only, in light and in dark (17 desktop and 2 phone checks are Wave 2, section 13.6). It also fails on any element that crosses its rail, card or row container. Proxy hooks inject failures, stalls and cursor resets, let seeded agents claim or post messages, and log request timing.
+  - `tests/js/qa/probe.js` runs 81 desktop and 11 phone feature checks with DOM events only, in light and in dark (17 desktop and 2 phone checks are Wave 2, section 13.6; 9 desktop and 1 phone check are Stage 4F, section 14.6). It also fails on any element that crosses its rail, card or row container. Proxy hooks inject failures, stalls and cursor resets, let seeded agents claim or post messages, and log request timing.
   - Six more tests cover:
     - the load order (board, then conversations, then events);
     - the sidebar clamp with the Projects split at 1100 and 1300 px;
@@ -532,7 +534,51 @@ An agent asks clarifying questions with a fenced block:
 - **Hygiene:** no HTML parsing or handler attributes in any module (now including `worldmap.js`), no external hosts or `url()` in shipped files, same-origin request paths only, no inline handlers, styles or scripts in `index.html`, and English-only text (no CJK or other writing scripts) in shipped files and tests.
 - **Wired board (Chrome):** the seed adds a detached agent (Iris) with wake controls, a task chat with delivered and failed deliveries and a question card, an answered and an open card plus a typography sample in a DM, and six fictional server nodes. The probe adds 17 desktop and 2 phone checks in both themes; two more tests cover a card that reads "Answered" after a real reload and a 403 at load that never shows the Servers tab. Screenshots add typography, question card, group chat with the mention list, agent control and Servers on desktop, and question card and Servers on the phone (65 in all).
 
-## 14. Survey Notes and References
+## 14. Stage 4F: windowed history, message search, jump links, no Tab cycling
+
+Branch `feat/stage4f-ux`, on top of the Stage 4F backend (`GET /conversations/{cid}/messages` with `limit`, `before`, `after` and `around`; `GET /messages/search`; `GET /messages/{mid}/location`). `server/lyra_server/*.py` and `schema.sql` are unchanged by the UI work. Owner feedback: opening a conversation must not render hundreds of messages at once, history should load as the reader scrolls up, messages must be searchable, and every `#id` citation or reply quote should jump to its message.
+
+### 14.1 One window per thread
+
+- **Open:** a conversation opens on its newest 25 messages (`?limit=25`) and scrolls to the bottom. The response's `has_more_before`, `has_more_after` and `total_count` describe the window; `S.win` keeps them with a generation number.
+- **Older pages:** while older history exists, a small "Load earlier" pill sits at the top of `#messages`. Scrolling to within 80 px of the top (or pressing the pill) loads `?before=<oldest>&limit=30` and prepends it. The scroll position is restored with `newScrollTop = beforeTop + (scrollHeight after - scrollHeight before)`, so the message under the reader does not move. Checks run once per animation frame and each direction is single-flight, so duplicate requests never fire. Scrolling that the board itself causes (renders, jumps) is ignored for 200 ms (900 ms after a smooth jump), and a check skipped in that period runs once it ends.
+- **Start of conversation:** in a thread longer than one window, a hairline "Start of conversation" marker replaces the pill once the window reaches the first message. Short threads show no marker.
+- **Live tail:** event refreshes re-read the newest 25 loaded messages plus anything newer (`?after=<anchor>&limit=200`) and merge them by id (`LyraBoard.mergeMessages`), so pages the reader scrolled back through are kept and receipts, progress and deliveries still update. If more than one read's worth arrived, the window restarts from the newest 25. Read receipts are only sent at the live tail.
+- **Ordering:** every transcript read keeps the Round 3 snapshot version (section 12.8). A window replacement also bumps the generation, so page loads and refreshes started for the old window are dropped, and event refreshes that arrive while a window read is in flight wait for it instead of committing first.
+
+### 14.2 Jumps and Back to latest
+
+- **Targets:** `jumpToMessage(id, {convId})` scrolls smoothly to a loaded message (`.msg[data-msg-id]`, centred, or top-aligned when taller than the view). Otherwise it loads `?around=<id>&limit=30` in the same conversation, or, when the conversation is unknown, asks `GET /messages/{id}/location` first and opens that conversation directly on the window around the message. A 403 or 404 ends in a short toast ("Message #12 is in a conversation you are not part of.").
+- **Highlight:** the target's bubble gets `.is-jump-target`, one 1.8 s accent ring that fades. A re-render during the pulse continues the same animation through a negative `--jump-delay`. With reduced motion, the ring is static for the same time.
+- **Older windows:** when `has_more_after` is true, scrolling to within 80 px of the bottom loads `?after=<newest>&limit=30` until the tail is reached. A quiet "Back to latest" pill (card surface, accent text, down arrow) floats where "New messages" does and reloads the newest 25 in one click. Live agent bubbles, unsent messages and read receipts belong to the tail and are not shown in an older window. Question cards stay read only there, because a later answer may not be loaded yet. Sending from an older window returns to the tail first. Opening the same conversation again from the list also returns to the tail.
+- **Drafts:** a draft's reply target older than the window stays pending ("Replying to message #12") and is still sent as `reply_to`.
+
+### 14.3 Message references and reply quotes
+
+- **`#id` chips:** `markdown.js` parses `#` plus a positive id of 1 to 6 digits into a `ref` token. It is not preceded by a word character, `/`, `&` or `#` (URL fragments, HTML entities, `##`), and not followed by a word character, so `#2563eb` and `#1st` stay text. The check is written by hand, without regex lookbehind, so it runs in every engine. Code spans, fenced code, links, headings and question-card labels never carry chips, and an escaped `\#12` stays literal.
+- **Rendering:** with `render(text, {onJumpMessage})` a reference becomes `<button type="button" class="md-msg-ref" data-msg-id="12">` with the text `#12` and a 10 px arrow (`aria-hidden`), labelled "Jump to message #12". The chip is an understated inline pill on the info wash that never makes its line taller, with a 10 px invisible touch margin on coarse pointers. Without the option, references stay plain text (previews, excerpts, notifications). `messageRefs(text)` lists the ids a text cites.
+- **Reply quotes:** the `.quote` above a reply is now a full-width button (one line, ellipsis) that jumps to `reply_to.id`; hover turns its left bar to the accent.
+
+### 14.4 Search chat and the quick switcher
+
+- **Search chat:** one icon button (search glass) on the right of every thread header, also `F` outside fields. It opens a compact pill-shaped field under the header ("Search this chat", match count, close). Typing searches `GET /messages/search?conversation_id=<cid>&q=...`, debounced 180 ms, with earlier requests aborted. Results float over the thread: sender, short time, `#id`, and a two-line snippet with the query marked in a soft gold wash (`mark.hit`, built from text nodes). Arrow keys move, Enter or a click jumps. The list then closes so the message is visible, and focus or typing reopens it. Esc closes the list, then the bar.
+- **Quick switcher:** queries of two characters or more also search all accessible messages (`GET /messages/search?q=...&limit=8`, debounced 180 ms). Hits appear under a quiet "Messages" heading after agents, chats and sections: sender (plus "in <chat>" when that differs), the marked snippet and a short time. Enter or a click jumps straight to the message in its conversation. `#123` searches both the text and the message id.
+- **Snippets:** server snippets pass through `LyraBoard.plainExcerpt` first, so card JSON and Markdown markers never show.
+
+### 14.5 Pure rules (`board.js`)
+
+`WINDOW` (25, 30, 30, 80 px), `windowFrom`, `mergeMessages`, `tailQuery`, `windowQuery`, `latestQuery`, `earlierQuery`, `laterQuery`, `aroundQuery`, `prependScrollTop`, `atTop`, `atBottom`, `jumpPlan` (`scroll`, `around`, `open` or `locate`), `searchable`, `searchPath`, `highlightParts` and `tabAction`. Each is covered directly by the engine tests.
+
+### 14.6 Verification
+
+- **Engine (3 new, 51 cases):** reference parsing (hex colours, fragments, entities, escapes, code, links, headings, six digits at most) and `messageRefs`; window merge, queries, scroll restoration, edges and jump plans; search paths, snippet marks and the Tab rule.
+- **DOM (2 new, 27 cases, live CSP):** chips are typed buttons with the arrow and label, report the id and stop the click, never appear in headings, code, links or question labels, and never make their line taller; without `onJumpMessage` the text stays plain.
+- **Seed:** a 40-message research thread with Kimi (already read), with `#id` references to early messages and to a message in Dario's DM, and a reply quote to an early message.
+- **Probe (9 desktop and 1 phone checks, both themes):** the first read is `limit=25` with "Load earlier"; a chip loads `location` then `around` with the highlight and "Back to latest"; Back to latest; the reply quote jumps, and scrolling down pages back to the tail; Search chat makes one debounced request, marks and jumps; scrolling to the top makes exactly one `before=` request and keeps the reader within 1 px; a cross-chat chip opens Dario at the message; the switcher's Messages section (no search under two characters); and Tab, which never moves focus while `F` opens search. On the phone: 44 px targets for Load earlier, search, Back to latest and results, with nothing crossing its container.
+- **Trusted input (CDP):** `test_tab_never_moves_focus_except_to_pick_a_mention` first proves on a plain page that the DevTools Tab key moves focus. It then shows that on the board Tab and Shift+Tab keep focus on toolbar tabs, sidebar controls, the search trigger, message actions and the message box (no tab character), and that Tab still inserts `@gem ` from the open mention list. `test_wheel_to_the_top_loads_older_history_once_and_keeps_the_reader_in_place` uses a real mouse wheel. `test_sending_from_an_older_window_returns_to_the_live_tail` checks that a new agent message never lands inside an older window and that a send returns to the tail.
+- **Screenshots (79 in all):** long thread with chips and a reply quote, start of history, jump with Back to latest, Search chat and quick-switcher messages on desktop; jump and Search chat on the phone; each in light and dark.
+
+## 15. Survey Notes and References
 
 | Product | Adopted | Avoided |
 | --- | --- | --- |

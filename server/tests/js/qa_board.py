@@ -4,7 +4,9 @@
 #                  only through the public HTTP API (owner cookie, agent tokens);
 #                  Wave 2 adds a detached agent, wake controls, a task group chat
 #                  with per-recipient deliveries, question cards and server nodes
-#                  (fictional names, RFC 5737 TEST-NET addresses only)
+#                  (fictional names, RFC 5737 TEST-NET addresses only);
+#                  Stage 4F adds a 40-message research thread with Kimi (lazy
+#                  history, search, #id references and a reply quote)
 #   QAProxy      - a test-only reverse proxy in front of it that signs the
 #                  browser in (cookie + Origin), injects /__qa/probe.js into "/"
 #                  when ?qa=probe, logs request timing, and offers hooks:
@@ -271,6 +273,8 @@ class SeededBoard:
     o.call('POST', f"/api/v1/messages/{dropped['id']}/cancel", {'reason': 'changed my mind'})
     # Claude's delivery is held: messages wait on the server until the owner resumes it.
     o.call('POST', f"/api/v1/admin/principals/{self.ids['claude']}/hold", {'reason': 'quota nearly used up'})
+    # Stage 4F: a long, already read research thread with Kimi, before Kimi's input request.
+    self.seed_history(ask['id'])
     # Kimi needs the owner's input; Codex is offline with mail waiting.
     k = o.call('POST', '/api/v1/messages', {'to': self.ids['kimi'], 'body': 'Run the ablation on the new dataset.',
                                             'client_sent_at': time.time() - 0.03})['message']
@@ -328,6 +332,55 @@ class SeededBoard:
                              ('codex', 'gem', 'Release branch is ready for review.')]:
       self.agents[sender].call('POST', '/api/v1/messages', {'to': to, 'body': text})
     return self
+
+  HISTORY_TOPICS = [
+    'removed the reranker; recall@10 drops to 0.571.',
+    'doubled the context window; latency up 38 percent, recall flat.',
+    'swapped the tokenizer; no measurable change.',
+    'checkpoint-17 saved; training loss 1.84.',
+    'hard negatives from split B; recall@10 0.627.',
+    'temperature 0.05 instead of 0.07; within noise.',
+    'mixed precision off; same numbers, twice the time.',
+    'query expansion on; recall@10 0.633, precision drops.',
+    'smaller embedding (384); recall@10 0.589.',
+    'curriculum on easy pairs first; converges two epochs sooner.',
+    'dropout 0.2; slightly worse on split A.',
+    'warmup 2000 steps; the loss spike at step 900 is gone.',
+    'batch 512 with gradient accumulation; recall@10 0.641.',
+    'evaluated on the held-out split; recall@10 0.618.',
+    'error analysis: most misses are dates and unit conversions.',
+  ]
+
+  def seed_history(self, dario_ask_id):
+    """Stage 4F: 40 messages between the owner and Kimi (more than one 25-message window), all
+    delivered and read. Late messages reference early ones (#id, a reply quote) and a message in
+    Dario's DM, so the board must load older history lazily and jump across windows and chats."""
+    o = self.owner
+    k = self.agents['kimi']
+    me = lambda body: k.call('POST', '/api/v1/messages', {'to': 'owner', 'body': body})['message']
+
+    def owner(body):
+      m = o.call('POST', '/api/v1/messages', {'to': self.ids['kimi'], 'body': body})['message']
+      self.deliver('kimi')
+      return m
+    first = me('Ablation log 1: baseline retrieval on split A finished. recall@10 = 0.612 with seed 4417.')
+    owner('Good. Keep split A and seed 4417 fixed for every later run.')
+    sweep = me('Ablation log 2: learning-rate sweep queued for 1e-4, 3e-4 and 1e-3.')
+    owner('Fine. Report the validation loss curves, not only the final numbers.')
+    table = me('\n'.join(['Ablation log 3: results so far', '', '| Run | LR | recall@10 |', '| --- | ---: | ---: |',
+                          '| base | 3e-4 | 0.612 |', '| lr-low | 1e-4 | 0.598 |', '| lr-high | 1e-3 | 0.604 |']))
+    owner('Thanks, the table helps. Keep going down the list.')
+    for n, topic in enumerate(self.HISTORY_TOPICS, start=4):
+      me(f'Ablation log {n}: {topic}')
+      owner('Noted.' if n % 3 else f'Noted. Log {n} goes into the weekly summary.')
+    reply = o.call('POST', f"/api/v1/messages/{sweep['id']}/reply",
+                   {'body': 'Re the sweep: use 3e-4 for the final run.'})['message']
+    self.deliver('kimi')
+    refs = me(f"Run 17 reproduces the baseline from #{first['id']} within 0.002; the full table is in #{table['id']}.")
+    cross = me(f'Cross-check: the CSP checklist from #{dario_ask_id} applies to the eval server too.')
+    o.call('POST', f"/api/v1/conversations/{first['conversation_id']}/read", {'last_read_message_id': cross['id']})
+    self.history = {'conv': first['conversation_id'], 'first': first['id'], 'sweep': sweep['id'], 'table': table['id'],
+                    'reply': reply['id'], 'refs': refs['id'], 'cross': cross['id'], 'dario_ask': dario_ask_id}
 
   def seed_wave2(self):
     """Wave 2 data: a task group chat with per-recipient deliveries and a question card, a DM with an

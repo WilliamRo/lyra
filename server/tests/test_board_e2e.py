@@ -31,6 +31,11 @@
 #     project and task group chats (badges, routing hint, @mention autocomplete,
 #     per-recipient delivery, leader selector), and the Senate Servers tab (offline
 #     map, synced list, filters, add/edit/delete, hidden on 403)
+#   - Stage 4F: a 40-message thread opens on the newest 25, loads older pages
+#     when scrolled to the top (one request, the reader stays in place), "#id"
+#     chips and reply quotes jump to a window around the target (or into another
+#     chat), "Back to latest", Search chat and messages in the quick switcher, and
+#     trusted Tab keys (CDP) that never move focus except to pick an @mention
 #   - zero page errors, console errors or CSP violations (except failures the
 #     probe injected on purpose), and no element that crosses its container
 #   - visual QA screenshots in light and dark (kept when LYRA_QA_SHOTS=<dir>)
@@ -89,20 +94,20 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['overflow'], [], 'elements crossing their containers')
 
   def test_desktop_board_light(self):
-    self.check(self.run_probe(1440, 900), 'desktop', 72)        # 55 board + 17 Wave 2 steps
+    self.check(self.run_probe(1440, 900), 'desktop', 81)        # 55 board + 17 Wave 2 + 9 Stage 4F steps
 
   def test_desktop_board_dark(self):
-    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 72, theme='dark')
+    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 81, theme='dark')
 
   def test_phone_board_light(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2)
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 10)
+    self.check(r, 'mobile', 11)
 
   def test_phone_board_dark(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2, theme='dark')
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 10, theme='dark')
+    self.check(r, 'mobile', 11, theme='dark')
 
   def test_initial_load_reads_board_then_conversations_then_events(self):
     # The SSE cursor comes from /board; /conversations must be read after it and the stream opened
@@ -343,6 +348,131 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  # --- Stage 4F: trusted input through the DevTools Input domain ------------------------------------
+
+  @staticmethod
+  def press_tab(chrome, shift=False):
+    key = {'key': 'Tab', 'code': 'Tab', 'windowsVirtualKeyCode': 9, 'nativeVirtualKeyCode': 9, 'modifiers': 8 if shift else 0}
+    chrome.send('Input.dispatchKeyEvent', dict(key, type='rawKeyDown'))
+    chrome.send('Input.dispatchKeyEvent', dict(key, type='keyUp'))
+
+  def open_chat(self, chrome, title, ready="document.querySelectorAll('#messages .msg').length > 0"):
+    chrome.eval(f"[...document.querySelectorAll('.conv-row')].find((r) => r.querySelector('.conv-title span').textContent"
+                f" === {json.dumps(title)}).querySelector('.conv-main').click()")
+    chrome.wait_for(f"document.getElementById('conv-header').textContent.includes({json.dumps(title)}) && {ready}", timeout=10)
+
+  def test_tab_never_moves_focus_except_to_pick_a_mention(self):
+    chrome = Chrome().open_page(1440, 900)
+    active = "(() => { const a = document.activeElement; return a ? (a.id || a.className || a.tagName) : null; })()"
+    try:
+      # Control: on a page without the board, the same trusted Tab does move focus.
+      chrome.navigate(self.proxy.base + '/__qa/favicon.html')
+      chrome.eval("(() => { for (const id of ['one', 'two']) { const b = document.createElement('button'); b.id = id;"
+                  " b.textContent = id; document.body.append(b); } document.getElementById('one').focus(); return true; })()")
+      self.press_tab(chrome)
+      self.assertEqual(chrome.eval(active), 'two', 'the DevTools Tab key must move focus on a plain page')
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                      timeout=20)
+      chrome.events.clear()                   # the control page's favicon.ico 404 is not the board's
+      chrome.eval("window.__tabs = []; document.addEventListener('keydown', (e) => { if (e.key === 'Tab') __tabs.push(e.isTrusted); }); true")
+      # i. Toolbar tabs, sidebar controls, the search trigger and message actions keep focus.
+      self.open_chat(chrome, 'Claude')
+      for sel in ('.tab[data-tab="chats"]', '.seg-btn[data-group="provider"]', '#qs-open', '#messages .msg-foot button',
+                  '#conv-header .conv-search-btn'):
+        with self.subTest(control=sel):
+          chrome.eval(f"document.querySelector({json.dumps(sel)}).focus(), true")
+          want = chrome.eval(active)
+          for shift in (False, True, False):
+            self.press_tab(chrome, shift)
+            self.assertEqual(chrome.eval(active), want)
+      # ii. In text fields focus stays put and no tab character is typed.
+      chrome.eval("(() => { const b = document.getElementById('compose-body'); b.focus(); b.value = 'draft';"
+                  " b.setSelectionRange(5, 5); return true; })()")
+      self.press_tab(chrome)
+      self.press_tab(chrome, True)
+      self.assertEqual(chrome.eval(active), 'compose-body')
+      self.assertEqual(chrome.eval("document.getElementById('compose-body').value"), 'draft')
+      chrome.eval("(() => { const b = document.getElementById('compose-body'); b.value = ''; b.dispatchEvent(new Event('input')); return true; })()")
+      # iii. The open @mention list still takes Tab: it inserts the highlighted handle.
+      chrome.eval("(() => { const t = [...document.querySelectorAll('.conv-group-toggle')].find((x) => x.textContent.includes('Project & task'));"
+                  " if (t.getAttribute('aria-expanded') === 'false') t.click(); return true; })()")
+      self.open_chat(chrome, 'CSP style-src-attr', "!document.getElementById('composer').hidden")
+      chrome.eval("document.getElementById('compose-body').focus(), true")
+      chrome.send('Input.insertText', {'text': 'Ping @g'})
+      chrome.wait_for("!document.getElementById('mention-list').hidden", timeout=3)
+      self.press_tab(chrome)
+      self.assertEqual(chrome.eval("document.getElementById('compose-body').value"), 'Ping @gem ')
+      self.assertTrue(chrome.eval("document.getElementById('mention-list').hidden"))
+      self.assertEqual(chrome.eval(active), 'compose-body')
+      self.press_tab(chrome)                  # the list is closed again: Tab is inert
+      self.assertEqual(chrome.eval("document.getElementById('compose-body').value"), 'Ping @gem ')
+      self.assertEqual(chrome.eval(active), 'compose-body')
+      self.assertTrue(chrome.eval("__tabs.length >= 14 && __tabs.every(Boolean)"), 'the keys were real, trusted events')
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_wheel_to_the_top_loads_older_history_once_and_keeps_the_reader_in_place(self):
+    chrome = Chrome().open_page(1440, 900)
+    msgs = "document.querySelectorAll('#messages .msg:not(.live)')"
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                      timeout=20)
+      start = len(self.proxy.qa.log)
+      self.open_chat(chrome, 'Kimi', f"{msgs}.length === 25 && !!document.querySelector('#messages .msg.live')")
+      cid = self.board.history['conv']
+      anchor = chrome.eval(f"{msgs}[0].dataset.msgId")
+      box = chrome.eval("(() => { const r = document.getElementById('messages').getBoundingClientRect();"
+                        " return [r.left + r.width / 2, r.top + r.height / 2]; })()")
+      # One real wheel gesture, far past the top. (Further wheel input would legitimately keep scrolling
+      # up through the page that was just prepended.)
+      chrome.send('Input.dispatchMouseEvent', {'type': 'mouseWheel', 'x': box[0], 'y': box[1], 'deltaX': 0, 'deltaY': -20000})
+      chrome.wait_for(f"{msgs}.length === 40 && !!document.querySelector('#messages .history-start')", timeout=10)
+      time.sleep(0.8)
+      reads = [e['query'] for e in self.proxy.qa.log[start:] if e['path'] == f'/api/v1/conversations/{cid}/messages']
+      self.assertEqual(reads[0], 'limit=25')
+      self.assertEqual([q for q in reads if q.startswith('before=')], [f'before={anchor}&limit=30'])
+      # The message that was on top before the older page arrived is still near the top, not pushed
+      # down by the 15 prepended messages.
+      top = chrome.eval(f"(() => {{ const b = document.getElementById('messages'); const m = b.querySelector('.msg[data-msg-id=\"{anchor}\"]');"
+                        " return m.getBoundingClientRect().top - b.getBoundingClientRect().top; })()")
+      self.assertGreaterEqual(top, -5)
+      self.assertLess(top, 260)
+      self.assertGreater(chrome.eval("document.getElementById('messages').scrollTop"), 600)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_sending_from_an_older_window_returns_to_the_live_tail(self):
+    chrome = Chrome().open_page(1440, 900)
+    msgs = "document.querySelectorAll('#messages .msg:not(.live)')"
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                      timeout=20)
+      self.open_chat(chrome, 'Kimi', f"{msgs}.length === 25")
+      first = self.board.history['first']
+      chrome.eval(f"document.querySelector('#messages .md-msg-ref[data-msg-id=\"{first}\"]').click(), true")
+      chrome.wait_for(f"!document.getElementById('latest-pill').hidden && !!document.querySelector('#messages .msg.is-jump-target[data-msg-id=\"{first}\"]')",
+                      timeout=10)
+      # A new agent message meanwhile never lands inside the older window.
+      self.board.agents['kimi'].call('POST', '/api/v1/messages', {'to': 'owner', 'body': 'Late result while you read history'})
+      time.sleep(1.2)
+      self.assertFalse(chrome.eval("document.getElementById('messages').textContent.includes('Late result while you read history')"))
+      self.assertFalse(chrome.eval("document.getElementById('latest-pill').hidden"))
+      chrome.eval("(() => { const b = document.getElementById('compose-body'); b.value = 'Sent from an older window';"
+                  " b.dispatchEvent(new Event('input', { bubbles: true })); document.getElementById('composer').requestSubmit(); return true; })()")
+      chrome.wait_for("document.getElementById('latest-pill').hidden"
+                      " && [...document.querySelectorAll('#messages .msg.mine')].pop().textContent.includes('Sent from an older window')"
+                      " && document.getElementById('messages').textContent.includes('Late result while you read history')", timeout=10)
+      at_end = chrome.eval("(() => { const b = document.getElementById('messages'); return b.scrollHeight - b.scrollTop - b.clientHeight; })()")
+      self.assertLess(at_end, 2)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_visual_qa_screenshots(self):
     keep = os.environ.get('LYRA_QA_SHOTS')
     out = keep or tempfile.mkdtemp(prefix='lyra-shots-', dir=os.environ.get('LYRA_TEST_TMP'))
@@ -359,10 +489,13 @@ class WiredBoardTests(unittest.TestCase):
                    'mobile-pools', 'mobile-project-detail', 'mobile-senate', 'mobile-senate-pools', 'mobile-storage',
                    # Wave 2
                    'desktop-typography', 'desktop-question-card', 'desktop-group-chat', 'desktop-agent-control',
-                   'desktop-servers', 'mobile-question-card', 'mobile-servers'):
+                   'desktop-servers', 'mobile-question-card', 'mobile-servers',
+                   # Stage 4F
+                   'desktop-long-thread', 'desktop-history-start', 'desktop-jump-latest', 'desktop-thread-search',
+                   'desktop-quick-messages', 'mobile-jump-latest', 'mobile-thread-search'):
         self.assertIn(f'{view}-{theme}.png', names)
     self.assertIn('favicon-sizes.png', names)
-    self.assertEqual(len(paths), 65)
+    self.assertEqual(len(paths), 79)
     for p in paths:
       data = Path(p).read_bytes()
       self.assertTrue(data.startswith(b'\x89PNG') and len(data) > 10_000, p)

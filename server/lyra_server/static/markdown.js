@@ -15,6 +15,12 @@
 //     answerText, validateAnswers, formatAnswers and readAnswers are pure; the card itself
 //     is DOM-built and reports through render(text, { questions: fn(spec, index) }).
 //   - render(text, { mentions: ['dario', ...] }) highlights those @handles in text runs.
+//
+// Stage 4F:
+//   - "#123" message references (1 to 6 digits) parse into { t: 'ref', id } tokens. With
+//     render(text, { onJumpMessage: fn(id, event) }) they become quiet jump chips
+//     (<button class="md-msg-ref" data-msg-id>); without it they stay plain text. Code, links,
+//     headings and question-card labels never carry chips. messageRefs(text) lists the ids.
 (function (root) {
   'use strict';
 
@@ -33,6 +39,11 @@
   var OPT_MAX = 12;           // options per question
   // Same rule as the server (messaging.MENTION_RE): not preceded by a word, dot or dash character.
   var MENTION_RE = /(^|[^A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_-]{0,31})/g;
+  // Message references: "#" plus a positive id of 1 to 6 digits, not followed by a word character
+  // (so "#2563eb" and "#1st" stay text), and not preceded by a word character, "/", "&" or "#"
+  // (URL fragments, HTML entities, "##"). Checked by hand, so no regex lookbehind is needed.
+  var MSG_REF_RE = /^#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/;
+  var MSG_REF_BEFORE = /[A-Za-z0-9_\/&#]/;
 
   // ===========================================================================
   // Stage 1: blocks
@@ -462,11 +473,45 @@
         }
       }
 
+      // vi. Message references "#123" (see MSG_REF_RE). An escaped "\#" never gets here.
+      if (ch === '#' && !(i > 0 && MSG_REF_BEFORE.test(s[i - 1]))) {
+        var rm = MSG_REF_RE.exec(s.slice(i, i + 8));
+        if (rm) { push({ t: 'ref', id: Number(rm[1]), v: rm[0] }); i += rm[0].length; continue; }
+      }
+
       buf += ch;
       i += 1;
     }
     flush();
     return out;
+  }
+
+  // Message ids referenced as "#123" in the rendered places of a text (not in code, links,
+  // headings or question cards), unique and in order of appearance.
+  function messageRefs(text) {
+    var ids = [];
+    function walkInline(tokens) {
+      (tokens || []).forEach(function (t) {
+        if (t.t === 'ref' && ids.indexOf(t.id) === -1) ids.push(t.id);
+        else if (t.children) walkInline(t.children);
+      });
+    }
+    function walkList(list) {
+      list.items.forEach(function (it) { walkInline(it.children); if (it.sub) walkList(it.sub); });
+    }
+    function walk(blocks) {
+      blocks.forEach(function (b) {
+        if (b.type === 'paragraph') walkInline(b.children);
+        else if (b.type === 'quote' || b.type === 'callout') walk(b.children);
+        else if (b.type === 'list') walkList(b);
+        else if (b.type === 'table') {
+          b.head.forEach(walkInline);
+          b.rows.forEach(function (r) { r.forEach(walkInline); });
+        }
+      });
+    }
+    walk(parse(text));
+    return ids;
   }
 
   function matchEmphasis(s, i, noClose) {
@@ -721,6 +766,40 @@
     if (last < text.length) parent.appendChild(doc.createTextNode(text.slice(last)));
   }
 
+  var REF_ARROW = 'M7 17L17 7M9 7h8v8';
+
+  // An understated inline chip: "#123" plus a tiny arrow. The click goes to ctx.onJumpMessage.
+  function refChip(tok, ctx) {
+    var doc = ctx.doc;
+    var btn = el(doc, 'button', 'md-msg-ref');
+    btn.setAttribute('type', 'button');
+    btn.setAttribute('data-msg-id', String(tok.id));
+    btn.setAttribute('aria-label', 'Jump to message ' + tok.v);
+    btn.setAttribute('title', 'Jump to message ' + tok.v);
+    var id = el(doc, 'span', 'md-msg-ref-id');
+    id.textContent = tok.v;
+    btn.appendChild(id);
+    if (doc.createElementNS) {
+      var arrow = svgIcon(doc, REF_ARROW, 10);
+      arrow.setAttribute('class', 'md-msg-ref-arrow');
+      btn.appendChild(arrow);
+    }
+    var jump = ctx.onJumpMessage;
+    btn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      jump(tok.id, ev);
+    });
+    return btn;
+  }
+
+  // Headings and question-card labels show references as plain text.
+  function withoutRefs(ctx, fn) {
+    var was = ctx.noRefs;
+    ctx.noRefs = true;
+    try { fn(); } finally { ctx.noRefs = was; }
+  }
+
   function renderInlineInto(tokens, parent, ctx) {
     var doc = ctx.doc;
     for (var i = 0; i < tokens.length; i++) {
@@ -748,6 +827,10 @@
           n = doc.createElement(tok.t);
           renderInlineInto(tok.children, n, ctx);
           parent.appendChild(n);
+          break;
+        case 'ref':
+          if (ctx.onJumpMessage && !ctx.noRefs) parent.appendChild(refChip(tok, ctx));
+          else appendText(parent, tok.v, ctx);
           break;
         case 'link':
           n = el(doc, 'a', 'md-link');
@@ -893,7 +976,7 @@
       var labelId = 'mdq-' + seq + '-' + qi;
       var lab = el(doc, 'div', 'md-q-label');
       lab.id = labelId;
-      renderInlineInto(parseInline(q.label), lab, ctx);
+      withoutRefs(ctx, function () { renderInlineInto(parseInline(q.label), lab, ctx); });
       if (q.required) {
         var req = el(doc, 'span', 'md-q-req');
         req.textContent = 'Required';
@@ -1085,7 +1168,7 @@
           break;
         case 'heading':
           n = el(doc, 'h' + (b.level + 2), 'md-h md-h' + b.level);
-          renderInlineInto(b.children, n, ctx);
+          withoutRefs(ctx, function () { renderInlineInto(b.children, n, ctx); });
           break;
         case 'hr':
           n = el(doc, 'hr', 'md-hr');
@@ -1173,6 +1256,7 @@
       doc: doc, katex: o.katex || null, qIndex: 0,
       questions: typeof o.questions === 'function' ? o.questions : null,
       mentions: Array.isArray(o.mentions) ? o.mentions.map(function (x) { return String(x).toLowerCase(); }) : null,
+      onJumpMessage: typeof o.onJumpMessage === 'function' ? o.onJumpMessage : null, noRefs: false,
     };
   }
 
@@ -1197,12 +1281,13 @@
   }
 
   root.LyraMarkdown = {
-    version: '2.1.0',
+    version: '2.2.0',
     COLORS: COLORS.slice(),
     CALLOUTS: CALLOUTS.slice(),
     QUESTIONS_LANG: QUESTIONS_LANG,
     parse: parse,
     parseInline: parseInline,
+    messageRefs: messageRefs,
     render: render,
     renderInline: renderInline,
     renderInto: renderInto,
