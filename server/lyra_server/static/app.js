@@ -1681,10 +1681,34 @@ function quotaBars(pool) {
   }));
 }
 
+const RUNTIME_LABELS = {
+  antigravity: 'Antigravity CLI',
+  codex: 'Codex CLI',
+  'claude-code': 'Claude Code',
+  claude: 'Claude Code',
+  grok: 'Grok CLI',
+  kimi: 'Kimi CLI',
+};
+
+function runtimeLabel(rt) {
+  const k = String(rt || '').trim().toLowerCase();
+  if (!k) return null;
+  return RUNTIME_LABELS[k] || String(rt).trim();
+}
+
+function poolRuntimeSummary(agents) {
+  const out = [];
+  for (const a of (agents || [])) {
+    const label = runtimeLabel(a && a.presence && a.presence.runtime);
+    if (label && !out.includes(label)) out.push(label);
+  }
+  return out.join(', ');
+}
+
 function poolGroup(pool, agents) {
   const expanded = S.view.expandedPoolIds.includes(pool.id);
   const detailsId = 'pool-details-' + pool.id;
-  // Show each distinct piece of metadata once: account and subscription often repeat the label.
+  // Show CLI/runtime instead of raw account_label (which may hold email addresses) in the sidebar.
   const seen = [norm(pool.label)];
   const phrase = (hay, needle) => (' ' + hay + ' ').includes(' ' + needle + ' ');
   const distinct = (v) => {
@@ -1693,15 +1717,16 @@ function poolGroup(pool, agents) {
     seen.push(k);
     return v;
   };
-  const account = distinct(pool.account_label);
+  const runtimeSummary = poolRuntimeSummary(agents);
+  const runtimeSub = distinct(runtimeSummary);
   const plan = distinct(pool.subscription);
   const card = h('button', { type: 'button', class: 'rail-card pool-card', 'aria-expanded': String(expanded), 'aria-controls': detailsId,
-    'data-pool-id': pool.id, title: [pool.label, pool.account_label, pool.subscription].filter(Boolean)
+    'data-pool-id': pool.id, title: [pool.label, runtimeSummary, pool.subscription].filter(Boolean)
       .filter((v, i, arr) => arr.findIndex((x) => norm(x) === norm(v)) === i).join(', '),
     onclick: () => { toggleIn(S.view.expandedPoolIds, pool.id); renderAgents(); } },
     h('span', { class: 'rail-title' }, prov(pool.provider, 13), h('span', { class: 'rail-name', text: pool.label }),
       railChev(expanded)),
-    account ? h('span', { class: 'rail-sub', text: account }) : null,
+    runtimeSub ? h('span', { class: 'rail-sub', text: runtimeSub }) : null,
     plan ? h('span', { class: 'pill info', text: plan }) : null,
     quotaBars(pool));
   let details = null;
@@ -1721,7 +1746,7 @@ function poolGroup(pool, agents) {
     const kv = h('dl', { class: 'kv' });
     const add = (k, v) => { if (v) kv.append(h('dt', { text: k }), h('dd', {}, v)); };
     add('Provider', [prov(pool.provider, 14), ' ', providerName(pool.provider)]);
-    add('Account', pool.account_label);
+    add('Runtime', runtimeSummary);
     add('Subscription', pool.subscription);
     add('Reporter', pool.reporter ? pool.reporter.display_name : 'none assigned');
     add('Reported', pool.reported_at ? agoNode(pool.reported_at) : 'never');
