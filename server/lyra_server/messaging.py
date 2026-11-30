@@ -78,7 +78,7 @@ class MessagingMixin:
     else:
       row = c.execute("SELECT * FROM principals WHERE handle=? AND status='admitted'",
                       (str(to or '').strip().lower(),)).fetchone()
-    if not row:
+    if not row or row['kind'] not in ('owner', 'agent'):
       raise ApiError(404, 'no_recipient', 'unknown recipient')
     if row['status'] != 'admitted':
       raise ApiError(409, 'recipient_not_admitted', 'recipient is revoked')

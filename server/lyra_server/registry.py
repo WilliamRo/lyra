@@ -1433,7 +1433,7 @@ class RegistryMixin:
     return self.presence_view(pid)['modes']
 
   def teammates(self, principal):
-    rows = self.db.all("SELECT * FROM principals WHERE status='admitted' AND id != ? "
+    rows = self.db.all("SELECT * FROM principals WHERE status='admitted' AND kind IN ('owner','agent') AND id != ? "
                        'ORDER BY kind DESC, display_name', (principal['id'],))
     out = []
     for p in rows:

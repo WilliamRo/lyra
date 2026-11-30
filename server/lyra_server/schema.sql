@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS pools (
 -- Durable identities; conversations attach here, never to credentials.
 CREATE TABLE IF NOT EXISTS principals (
   id INTEGER PRIMARY KEY,
-  kind TEXT NOT NULL,              -- owner | agent
+  kind TEXT NOT NULL,              -- owner | agent | guest
   handle TEXT,
   display_name TEXT NOT NULL,
   avatar TEXT,
@@ -60,6 +60,33 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_principal_active_address
   ON principals(address) WHERE status = 'admitted' AND address IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_principal_active_handle
   ON principals(handle) WHERE status = 'admitted' AND handle IS NOT NULL;
+
+-- Project/task grants are attached to the invitation before signup. Redemption
+-- binds that same grant set to a guest; editing it does not require new credentials.
+CREATE TABLE IF NOT EXISTS guest_invites (
+  id INTEGER PRIMARY KEY,
+  code_hash TEXT NOT NULL UNIQUE,
+  label TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  expires_at REAL NOT NULL,
+  redeemed_at REAL,
+  guest_id INTEGER UNIQUE REFERENCES principals(id)
+);
+CREATE TABLE IF NOT EXISTS guest_projects (
+  invite_id INTEGER NOT NULL REFERENCES guest_invites(id) ON DELETE CASCADE,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  PRIMARY KEY (invite_id, project_id)
+);
+CREATE TABLE IF NOT EXISTS guest_tasks (
+  invite_id INTEGER NOT NULL REFERENCES guest_invites(id) ON DELETE CASCADE,
+  task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  PRIMARY KEY (invite_id, task_id)
+);
+CREATE TABLE IF NOT EXISTS guest_reset_codes (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  code_hash TEXT NOT NULL UNIQUE,
+  expires_at REAL NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS role_badges (
   role TEXT PRIMARY KEY CHECK (role IN ('consul','senator')),

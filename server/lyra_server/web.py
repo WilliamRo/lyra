@@ -30,6 +30,7 @@ STATIC_TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; ch
                 '.json': 'application/json', '.woff2': 'font/woff2', '.woff': 'font/woff',
                 '.ttf': 'font/ttf', '.png': 'image/png'}
 ADMIN, AGENT, EITHER, PUBLIC = 'admin', 'agent', 'either', 'public'
+BROWSER = 'browser'    # session identity only; Owner and guest cookie sessions
 # Owner management API distinguishes a valid but insufficient agent token (403) from no login (401).
 ADMIN_API = 'admin_api'
 
@@ -93,7 +94,57 @@ def h_logout(ctx):
   return {'ok': True}
 
 
-@route('GET', r'/api/v1/auth/me', ADMIN)
+@route('POST', r'/api/v1/auth/guest/login', PUBLIC)
+def h_guest_login(ctx):
+  ctx.check_origin()
+  b = ctx.body()
+  token, max_age, user = ctx.app.login(b.get('username'), b.get('password'), bool(b.get('remember')),
+                                       ctx.client_ip(), guest=True)
+  ctx.set_cookie(token, max_age)
+  return {'user': user, 'remember': bool(b.get('remember'))}
+
+
+@route('POST', r'/api/v1/auth/guest/signup', PUBLIC)
+def h_guest_signup(ctx):
+  ctx.check_origin()
+  b = ctx.body()
+  token, max_age, user = ctx.app.redeem_guest_code(b, ctx.client_ip())
+  ctx.set_cookie(token, max_age)
+  return {'user': user, 'remember': bool(b.get('remember'))}
+
+
+@route('POST', r'/api/v1/auth/guest/reset', PUBLIC)
+def h_guest_reset(ctx):
+  ctx.check_origin()
+  return ctx.app.redeem_guest_code(ctx.body(), ctx.client_ip(), reset=True)
+
+
+@route('GET', r'/api/v1/admin/guests', ADMIN_API)
+def h_guest_list(ctx):
+  return ctx.app.guest_accounts()
+
+
+@route('POST', r'/api/v1/admin/guests/invites', ADMIN_API)
+def h_guest_invite(ctx):
+  return ctx.app.new_guest_invite(ctx.body())
+
+
+@route('PATCH', r'/api/v1/admin/guests/(\d+)', ADMIN_API)
+def h_guest_assignments(ctx, guest_id):
+  return ctx.app.change_guest_assignments(int(guest_id), ctx.body())
+
+
+@route('POST', r'/api/v1/admin/guests/(\d+)/reset', ADMIN_API)
+def h_guest_issue_reset(ctx, guest_id):
+  return ctx.app.new_guest_reset(int(guest_id), ctx.body())
+
+
+@route('DELETE', r'/api/v1/admin/guests/(\d+)', ADMIN_API)
+def h_guest_disable(ctx, guest_id):
+  return ctx.app.disable_guest(int(guest_id))
+
+
+@route('GET', r'/api/v1/auth/me', BROWSER)
 def h_me(ctx):
   return {'user': ctx.app._user_view(ctx.user)}
 
@@ -714,7 +765,10 @@ class Ctx:
       self.check_origin()
     self.user = user
     self.is_admin = user['role'] == 'admin'
-    if mode in (ADMIN, ADMIN_API) and not self.is_admin:
+    if user['role'] == 'guest':
+      if mode != BROWSER:
+        raise ApiError(403, 'forbidden', 'this endpoint is unavailable to this account')
+    elif mode in (ADMIN, ADMIN_API, BROWSER) and not self.is_admin:
       raise ApiError(403, 'admin_only', 'administrator access required')
     self.principal = self.app.db.one('SELECT * FROM principals WHERE id=?', (user['principal_id'],))
 

@@ -11,7 +11,7 @@ import sqlite3
 import threading
 
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 
 def _schema_sql():
@@ -236,6 +236,10 @@ class Database:
         self.conn.executescript(
           'BEGIN;' + _schema_sql() + "UPDATE meta SET value='13' WHERE key='schema_version'; COMMIT;")
         v = 13
+      if v == 13:
+        self.conn.executescript(
+          'BEGIN;' + _schema_sql() + "UPDATE meta SET value='14' WHERE key='schema_version'; COMMIT;")
+        v = 14
       if v > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {v} is newer than this server ({SCHEMA_VERSION})')
 

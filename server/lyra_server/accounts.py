@@ -1,5 +1,5 @@
 # =============================================================================
-# accounts.py: The single administrator account and browser sessions.
+# accounts.py: Browser accounts, password verification and session cookies.
 # =============================================================================
 
 import secrets
@@ -14,7 +14,7 @@ PASSWORD_MIN = 10
 
 
 class AccountsMixin:
-  """Version 1 has exactly one human administrator (guest access is deferred)."""
+  """The Owner and guests share session machinery and have separate sign-in routes."""
 
   # --- provisioning --------------------------------------------------------
 
@@ -58,31 +58,45 @@ class AccountsMixin:
 
   # --- sign-in -------------------------------------------------------------
 
-  def login(self, username, password, remember, client_ip):
-    username = (username or '').strip()[:USERNAME_MAX]
-    keys = [f'u:{username.lower()}', f'ip:{client_ip}']
+  def login(self, username, password, remember, client_ip, guest=False):
+    username = username.strip()[:USERNAME_MAX] if isinstance(username, str) else ''
+    prefix = ''
+    if guest:
+      username = username.lower()
+      prefix = 'guest-'
+    keys = [f'{prefix}u:{username.lower()}', f'{prefix}ip:{client_ip}']
     wait = self.throttle.retry_after(keys)
     if wait:
       raise ApiError(429, 'too_many_attempts', 'too many failed sign-ins; try again later',
                      retry_after=wait)
     row = self.db.one("SELECT * FROM users WHERE username=? AND status='active'", (username,))
+    if row and (row['role'] == 'guest') != guest:
+      row = None
     stored = row['password_hash'] if row else security.hash_password(secrets.token_hex(8))
-    if not security.verify_password(password or '', stored) or not row:
+    if not security.verify_password(password if isinstance(password, str) else '', stored) or not row:
       self.throttle.fail(keys)
       raise ApiError(401, 'bad_credentials', 'wrong username or password')
+    with self.db.tx() as c:
+      # A password reset or disable may have committed during password verification.
+      if not c.execute("SELECT 1 FROM users WHERE id=? AND password_hash=? AND status='active'",
+                       (row['id'], stored)).fetchone():
+        raise ApiError(401, 'bad_credentials', 'wrong username or password')
+      result = self._issue_session(c, row, remember)
     self.throttle.clear(keys[0])
+    return result
+
+  def _issue_session(self, c, row, remember):
     now = self.now()
     token = security.new_token('lyra_ws')
     if remember:
       expires = now + self.settings.remember_me_days * 86400
     else:
       expires = now + self.settings.session_idle_hours * 3600
-    with self.db.tx() as c:
-      c.execute(
-        'INSERT INTO web_sessions(id_hash, user_id, persistent, created_at, last_seen_at, '
-        'expires_at) VALUES (?, ?, ?, ?, ?, ?)',
-        (security.token_hash(token), row['id'], 1 if remember else 0, now, now, expires),
-      )
+    c.execute(
+      'INSERT INTO web_sessions(id_hash, user_id, persistent, created_at, last_seen_at, '
+      'expires_at) VALUES (?, ?, ?, ?, ?, ?)',
+      (security.token_hash(token), row['id'], 1 if remember else 0, now, now, expires),
+    )
     max_age = self.settings.remember_me_days * 86400 if remember else None
     return token, max_age, self._user_view(row)
 
@@ -92,7 +106,7 @@ class AccountsMixin:
         c.execute('DELETE FROM web_sessions WHERE id_hash=?', (security.token_hash(token),))
 
   def user_for_cookie(self, token):
-    """Return the admin user row for a live browser session, sliding idle expiry."""
+    """Return the active user for a live browser session, sliding idle expiry."""
     if not token:
       return None
     h = security.token_hash(token)
@@ -111,11 +125,11 @@ class AccountsMixin:
     return row
 
   def _user_view(self, row):
-    owner = self.db.one('SELECT display_name FROM principals WHERE id=?', (row['principal_id'],))
+    principal = self.db.one('SELECT display_name FROM principals WHERE id=?', (row['principal_id'],))
     return {
       'username': row['username'], 'role': row['role'],
       'principal_id': row['principal_id'],
-      'display_name': owner['display_name'] if owner else row['username'],
+      'display_name': principal['display_name'] if principal else row['username'],
     }
 
   def prune_sessions(self, conn, now):
