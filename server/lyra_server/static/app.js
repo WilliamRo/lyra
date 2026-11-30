@@ -288,7 +288,8 @@ function projectAvatar(p, size, opts) {
 }
 
 // A task's latest activity: its own last change (status, fields), its newest timeline line, or the newest message in
-// its task chat, whichever is latest. The board has all three, so no server change is needed (Task #33).
+// its task chat, whichever is latest. The board has all three, so no server change is needed (Task #33). A new
+// message's SSE event refreshes the board and the conversations together, so Projects re-sorts on its own.
 function taskActivity(t) {
   const c = t.conversation_id != null ? (S.convs || []).find((x) => x.id === t.conversation_id) : null;
   return Math.max(t.updated_at || 0, (t.current_work && t.current_work.created_at) || 0,
@@ -296,11 +297,6 @@ function taskActivity(t) {
 }
 
 function byTaskActivity(a, b) { return taskActivity(b) - taskActivity(a) || b.id - a.id; }
-
-// Every project's task order: a chats-only refresh (a new task-chat message) repaints Projects when it changes.
-function taskOrderKey() {
-  return ((S.board && S.board.projects) || []).map((p) => (p.tasks || []).slice().sort(byTaskActivity).map((t) => t.id).join(',')).join('|');
-}
 
 function projectById(id) {
   return ((S.board && S.board.projects) || []).find((p) => p.id === id) || null;
@@ -727,10 +723,8 @@ function projectFacesKey() {
 
 async function refreshWanted(want, propagate) {
   const faces = projectFacesKey();
-  const order = taskOrderKey();
   const [gotBoard, gotConvs] = await Promise.all([want.board ? loadBoard() : false, want.convs ? loadConvs() : false]);
   if (gotBoard) { renderProjects(); renderSenate(); paintProjectAvatarRow(); }
-  else if (gotConvs && taskOrderKey() !== order) renderProjects();   // Task #33: a task chat moved a task up
   // Project chat rows show the project's avatar and name from the board: a board-only reload repaints them.
   if (gotConvs || (gotBoard && projectFacesKey() !== faces)) renderConvList();
   if (gotConvs) notifyNewMessages();
