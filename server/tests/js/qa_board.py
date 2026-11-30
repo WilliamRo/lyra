@@ -11,7 +11,8 @@
 #                  an owner bubble, one in older history) and one in a read-only
 #                  agent-to-agent DM;
 #                  Stage 5F gives "Segment-wise static path checks" a five-step
-#                  timeline (Initial build ... Deployed live)
+#                  timeline (Initial build ... Deployed live); Task #21 puts Gem on
+#                  "CSP style-src-attr" now and posts a Dario + Gem line there
 #   QAProxy      - a test-only reverse proxy in front of it that signs the
 #                  browser in (cookie + Origin), injects /__qa/probe.js into "/"
 #                  when ?qa=probe, logs request timing, and offers hooks:
@@ -331,12 +332,18 @@ class SeededBoard:
       body = {'title': title, 'status': status, 'priority': prio, 'assignee_ids': [self.ids[x] for x in who]}
       if status == 'blocked':
         body['blocked_reason'] = 'Waiting for the GPU node to come back online'
+      if title == 'CSP style-src-attr':                   # Task #21: Gem is on it right now
+        body['active_worker_id'] = self.ids['gem']
       if title == 'Segment-wise static path checks':       # Stage 5F: a task with a real timeline
         body.update(status='in_progress', history_note='Initial build',
                     history_detail='Static paths are checked one segment at a time.')
       task = o.call('POST', f"/api/v1/projects/{proj['id']}/tasks", body)['task']
       if title == 'Segment-wise static path checks':
         self.seed_timeline(task)
+      if title == 'CSP style-src-attr':                   # Task #21: two workers, posted by the owner
+        o.call('POST', f"/api/v1/tasks/{task['id']}/history", {'summary': 'Pair review of the nonce rollout',
+                                                               'worker_ids': [self.ids['dario'], self.ids['gem']]})
+        self.csp_task = task['id']
     self.project_id = proj['id']
     o.call('POST', '/api/v1/projects', {'name': 'Lecture notes v2', 'description': 'Course materials refresh.',
                                         'pm_principal_id': self.ids['gem'], 'member_ids': [self.ids['gem']]})

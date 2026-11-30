@@ -863,7 +863,11 @@
       await wait(1700);
       ok(pillOf(msgByText('Cross-check: the CSP checklist'), PARTY), 'unchanged by the revalidation');
       await rxHook('kimi', id, PARTY, true);
-      await until(() => !q('.rx-row', msgByText('Cross-check: the CSP checklist')), 4000, 'cleanup');
+      // Same budget and diagnostics as the live-removal wait above (a busy machine can take over 4 s).
+      const leftover = () => { const r = q('.rx-row', msgByText('Cross-check: the CSP checklist')); return r ? r.textContent : 'none'; };
+      try { await until(() => leftover() === 'none', 6000, 'cleanup'); } catch (e) {
+        throw new Error(`cleanup: pills left "${leftover()}", server ${JSON.stringify(await serverReactions(id))}`);
+      }
     });
     await step('reactions: a read-only agent DM shows pills without reacting; its menu only copies the ID', async () => {
       let row = null;
@@ -893,6 +897,61 @@
       await wait(300);
       ok(!(await requests(rxPath(Number(m.dataset.msgId), UP))).length, 'a click sends nothing');
       await openConvByTitle('Dario');
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Task #21: who did the work (timeline avatars, Posted by) and who is on a task now (card)
+  // ---------------------------------------------------------------------------
+  async function openRouteAudit() {
+    q('[data-tab="projects"]').click();
+    await until(() => qa('.proj-card').length >= 2, 4000, 'project cards');
+    qa('.proj-card').find((x) => x.textContent.includes('Route audit')).click();
+    await until(() => qa('.task').length >= 6, 4000, 'Route audit tasks');
+    const all = qa('.proj-toolbar .filter').find((x) => x.textContent.startsWith('All'));
+    if (all && all.getAttribute('aria-pressed') !== 'true') all.click();
+  }
+  const taskRow = (title) => qa('.task').find((t) => q('.task-title', t) && q('.task-title', t).textContent === title);
+  async function task21Checks(phone) {
+    await openRouteAudit();
+    const csp = await until(() => taskRow('CSP style-src-attr'), 4000, 'CSP task');
+    const who = q('.task-now .task-now-who .avatar', csp);
+    ok(who && who.getAttribute('aria-label') === 'Working now: Gem', 'card: the active worker leads the line');
+    ok(q('.task-now-text', csp) && q('.task-now-label', csp).textContent === 'Current work', 'card: the current work follows');
+    ok(!q('.task-now-who', taskRow('Segment-wise static path checks')), 'nobody on the finished task');
+    const wr = who.getBoundingClientRect();
+    ok(wr.height >= 18 && wr.height <= 24, 'a small avatar: ' + wr.height);
+    // The timeline: two workers on the rail, named in the byline, posted by the owner on the right.
+    q('[data-act="history"]', csp).scrollIntoView({ block: 'center' });
+    q('[data-act="history"]', csp).click();
+    await until(() => qa('#th-list .th-item').length >= 2, 4000, 'CSP timeline');
+    // Earlier steps may have edited the task since: find the pair's line by its summary.
+    const cur = qa('#th-list .th-item').find((li) => q('.th-summary', li).textContent === 'Pair review of the nonce rollout');
+    ok(cur, 'the pair review line');
+    ok(qa('.th-who .avatar', cur).length === 2 && q('.th-who', cur).classList.contains('is-many'), 'two worker avatars');
+    ok(q('.th-workers', cur).textContent === 'Dario and Gem', 'byline: ' + q('.th-workers', cur).textContent);
+    ok(q('.th-poster-name', cur).textContent === 'Owner' && q('.th-posted .avatar', cur), 'Posted by Owner');
+    const by = q('.th-byline', cur).getBoundingClientRect(), posted = q('.th-posted', cur).getBoundingClientRect();
+    ok(posted.right <= by.right + 1 && posted.right >= by.right - 2, 'Posted by sits at the right');
+    const first = q('#th-list .th-item');
+    ok(qa('.th-who .avatar', first).length === 1 && !q('.th-posted', first) && q('.th-workers', first).textContent === 'Owner',
+      'the creator alone: one avatar, no Posted by');
+    if (phone) {
+      const d = q('#task-history-dialog').getBoundingClientRect();
+      ok(qa('#task-history-dialog .th-byline *').every((el) => { const r = el.getBoundingClientRect(); return r.width === 0 || (r.left >= d.left - 1 && r.right <= d.right + 1); }),
+        'byline fits the phone dialog');
+    }
+    await noCrossing('task timeline workers');
+    q('#task-history-dialog [data-close]').click();
+    await until(() => !q('#task-history-dialog').open, 2000, 'closed');
+  }
+  async function task21Desktop() {
+    await step('task #21: card shows who is on it now; timeline shows workers and Posted by', async () => { await task21Checks(false); });
+  }
+  async function task21Mobile() {
+    await step('mobile: task #21 worker avatars and Posted by fit the phone', async () => {
+      await task21Checks(true);
+      q('[data-tab="chats"]').click();
     });
   }
 
@@ -2286,6 +2345,7 @@
     await stage5aDesktop();
     await stage5cDesktop();
     await stage5eDesktop();
+    await task21Desktop();
     await stage5dDesktop();
     await step('reconnect banner appears on SSE loss and clears on reconnect', async () => {
       await until(() => q('#live').classList.contains('on'), 4000, 'live');
@@ -2503,7 +2563,7 @@
     R.viewport = [window.innerWidth, window.innerHeight];
     R.theme = document.getElementById('themeToggle').getAttribute('aria-checked') === 'true' ? 'dark' : 'light';
     try { localStorage.clear(); } catch (_e) { /* ignore */ }
-    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); await stage5eMobile(); await stage5dMobile(); } else await desktop();
+    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); await stage5eMobile(); await stage5dMobile(); await task21Mobile(); } else await desktop();
     const out = document.createElement('pre');
     out.id = 'lyra-qa';
     out.textContent = JSON.stringify(R);

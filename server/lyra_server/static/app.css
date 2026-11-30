@@ -764,6 +764,7 @@ mark.hit { color: inherit; background: light-dark(rgba(250, 204, 21, .4), rgba(2
 .task-who { grid-area: who; display: flex; gap: .2rem; flex-wrap: wrap; }
 /* Stage 5F: the current-work line (the task's newest timeline row) and the History button. */
 .task-now { grid-area: now; display: flex; align-items: baseline; gap: .45rem; min-width: 0; font-size: .8rem; }
+.task-now-who { flex: none; display: inline-flex; align-self: center; }
 .task-now-label { flex: none; font-size: .74rem; font-weight: 600; color: var(--muted); }
 .task-now-label::after { content: ":"; }
 .task-now-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
@@ -1079,11 +1080,20 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
 .th-list { list-style: none; margin: 0; padding: .2rem .2rem .2rem 0; display: grid; gap: 0; align-content: start; min-height: 6rem;
   max-height: min(64vh, 680px); overflow-y: auto; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
 .th-list:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.th-item { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: .6rem; padding: .6rem 0; position: relative; }
+.th-item { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: .65rem; padding: .6rem 0; position: relative; }
 .th-item + .th-item { border-top: 1px dashed var(--line); }
-.th-item::before { content: ""; position: absolute; left: 8px; top: 0; bottom: 0; width: 2px; background: var(--line); }
+.th-item::before { content: ""; position: absolute; left: 13px; top: 0; bottom: 0; width: 2px; background: var(--line); }
 .th-item:first-child::before { top: 1.05rem; }
 .th-item:last-child::before { bottom: calc(100% - 1.05rem); }
+/* Task #21: who did the work sits on the rail (their avatars); a row without anyone keeps the plain dot. */
+.th-who { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; padding-top: .1rem; }
+.th-who .avatar { box-shadow: 0 0 0 2px var(--raised); }
+.th-who.is-many .avatar + .avatar { margin-top: -5px; }
+.th-item.is-current .th-who .avatar { box-shadow: 0 0 0 2px var(--raised), 0 0 0 4px var(--accent); }
+.th-byline { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .2rem .8rem;
+  font-size: .76rem; color: var(--muted); }
+.th-workers { font-weight: 600; color: var(--text); }
+.th-posted { display: inline-flex; align-items: center; gap: .3rem; margin-left: auto; }
 .th-dot { position: relative; z-index: 1; width: 12px; height: 12px; margin: .3rem 0 0 3px; border-radius: 50%;
   background: var(--raised); border: 2px solid var(--line-strong); }
 .th-item.is-milestone .th-dot { border-color: var(--accent); }
@@ -1097,7 +1107,7 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
 .th-status { font-weight: 600; }
 .th-summary { margin: 0; font-size: .9rem; font-weight: 600; overflow-wrap: anywhere; }
 .th-detail { margin: 0; font-size: .82rem; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
-.th-actor { font-size: .76rem; color: var(--muted); }
+.th-who .th-dot { margin: .4rem 0 0; }
 .th-empty { padding: 1rem .2rem; color: var(--muted); font-size: .86rem; }
 .av-preview { display: flex; align-items: center; gap: .8rem; padding: .6rem .7rem; border: 1px solid var(--line);
   border-radius: 12px; background: var(--bg); }

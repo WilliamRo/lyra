@@ -4775,10 +4775,22 @@ function historyButton(p, t) {
   h('span', { text: 'History' }), b.count ? h('span', { class: 'count-badge is-muted tnum', 'aria-hidden': 'true', text: String(b.count) }) : null);
 }
 
+// The card's "now" line: who is working on the task right now (Task #21), then its current work. A task with
+// neither (from before the timeline, nobody on it) has no line at all.
 function currentWorkLine(t) {
   const cw = B.currentWork(t);
-  if (!cw) return null;                                   // legacy tasks: no line at all
-  return h('span', { class: 'task-now', title: `Current work: ${cw.summary}` },
+  const aw = B.activeWorker(t);
+  const who = aw ? (agentById(aw.id) || aw) : null;
+  if (!cw && !who) return null;
+  const name = who ? (who.display_name || who.handle || '') : '';
+  const face = who ? h('span', { class: 'task-now-who', title: `Working now: ${name}` },
+    avatar(who, 'xs', { label: `Working now: ${name}` })) : null;
+  if (!cw) {
+    return h('span', { class: 'task-now', title: `Working now: ${name}` }, face,
+      h('span', { class: 'task-now-label', text: 'Working now' }), h('span', { class: 'task-now-text', text: name }));
+  }
+  return h('span', { class: 'task-now', title: `Current work: ${cw.summary}` + (who ? ` · ${name} is working on it` : '') },
+    face,
     h('span', { class: 'task-now-label', text: 'Current work' }),
     h('span', { class: 'task-now-text', text: cw.summary }),
     cw.at ? h('span', { class: 'task-now-when', title: fullTime(cw.at) }, agoNode(cw.at)) : null);
@@ -4840,10 +4852,16 @@ function renderTaskHistory() {
       : 'No history yet. This task predates the timeline; changes and milestones from now on appear here.' }));
   }
   for (const { entry: e, current } of items) {
-    const who = e.actor ? (agentById(e.actor.id) || e.actor) : null;
+    // Task #21: who did the work, as avatars on the rail (named in the byline); who posted it, on the right
+    // of the byline, only when that is not simply the one worker.
+    const ppl = B.entryPeople(e);
+    const fresh = (p) => agentById(p.id) || p;
+    const workers = ppl.workers.map(fresh);
+    const poster = ppl.poster ? fresh(ppl.poster) : null;
     box.append(h('li', { class: 'th-item is-' + e.kind + (current ? ' is-current' : ''), 'data-history-id': e.id,
       'aria-current': current ? 'step' : null },
-    h('span', { class: 'th-dot', 'aria-hidden': 'true' }),
+    h('span', { class: 'th-who' + (workers.length > 1 ? ' is-many' : ''), 'aria-hidden': 'true' },
+      workers.length ? workers.slice(0, 3).map((w) => avatar(w, 'sm')) : h('span', { class: 'th-dot' })),
     h('div', { class: 'th-body' },
       h('div', { class: 'th-meta' },
         current ? h('span', { class: 'pill info th-current', text: 'Current' }) : null,
@@ -4853,8 +4871,11 @@ function renderTaskHistory() {
           text: fullTime(e.created_at) })),
       h('p', { class: 'th-summary', text: e.summary }),
       e.detail ? h('p', { class: 'th-detail', text: e.detail }) : null,
-      who ? h('span', { class: 'th-actor person' }, avatar(who, 'xs'),
-        h('span', { class: 'th-actor-name', text: who.display_name || who.handle || '' })) : null)));
+      workers.length || (ppl.showPoster && poster) ? h('div', { class: 'th-byline' },
+        workers.length ? h('span', { class: 'th-workers', text: B.peopleNames(workers) }) : null,
+        ppl.showPoster && poster ? h('span', { class: 'th-posted' }, h('span', { class: 'th-posted-label', text: 'Posted by' }),
+          avatar(poster, 'xs'), h('span', { class: 'th-poster-name', text: poster.display_name || poster.handle || '' })) : null)
+        : null)));
   }
   $('th-status').textContent = TH.error || (TH.loading && items.length ? 'Refreshing…' : '');
   box.scrollTop = !TH.loadedOnce || atEnd ? box.scrollHeight : top;

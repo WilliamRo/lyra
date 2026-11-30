@@ -278,6 +278,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   started_at REAL,
   completed_at REAL,
   blocked_reason TEXT,
+  active_worker_principal_id INTEGER REFERENCES principals(id),   -- v9: who is working on it right now
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL
 );
@@ -298,7 +299,8 @@ CREATE TABLE IF NOT EXISTS task_history (
   detail TEXT,
   status TEXT,
   actor_principal_id INTEGER REFERENCES principals(id),
-  created_at REAL NOT NULL
+  created_at REAL NOT NULL,
+  worker_ids TEXT                -- v9: JSON list of who did the work; NULL (older rows) means the poster
 );
 CREATE INDEX IF NOT EXISTS ix_task_history_task ON task_history(task_id, id);
 CREATE TABLE IF NOT EXISTS host_aliases (

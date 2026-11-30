@@ -11,7 +11,7 @@ import sqlite3
 import threading
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 def _schema_sql():
@@ -187,6 +187,18 @@ class Database:
           "AND (confirmed_model IS NULL OR confirmed_effort IS NULL) "
           "AND (applied_model IS NOT NULL OR applied_effort IS NOT NULL);"
           'COMMIT;')
+      if v == 8:
+        # v9 (Task #21), additive: who did the work on a timeline row (task_history.worker_ids, NULL for
+        # older rows: the poster) and who is working on a task right now (tasks.active_worker_principal_id).
+        th_cols = {r[1] for r in self.conn.execute('PRAGMA table_info(task_history)')}
+        t_cols = {r[1] for r in self.conn.execute('PRAGMA table_info(tasks)')}
+        adds = ('' if 'worker_ids' in th_cols else 'ALTER TABLE task_history ADD COLUMN worker_ids TEXT;') + (
+          '' if 'active_worker_principal_id' in t_cols
+          else 'ALTER TABLE tasks ADD COLUMN active_worker_principal_id INTEGER REFERENCES principals(id);')
+        self.conn.executescript(
+          'BEGIN;' + adds + _schema_sql() + "UPDATE meta SET value='9' WHERE key='schema_version'; COMMIT;"
+        )
+        v = 9
       if v > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {v} is newer than this server ({SCHEMA_VERSION})')
 

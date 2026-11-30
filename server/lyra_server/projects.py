@@ -1,5 +1,6 @@
 """Projects, membership and task assignments share one transaction per mutation."""
 
+import json
 import re
 import unicodedata
 
@@ -12,12 +13,13 @@ TASK_STATES = ('open', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled
 STATUS_LABELS = {'open': 'Open', 'in_progress': 'In progress', 'in_review': 'In review', 'blocked': 'Blocked',
                  'done': 'Done', 'cancelled': 'Cancelled'}
 # v7 task timeline: every row is one event in a task's life; the newest one is its current work.
-HISTORY_KINDS = ('created', 'status', 'blocked', 'assignees', 'milestone', 'note')
+HISTORY_KINDS = ('created', 'status', 'blocked', 'assignees', 'handoff', 'milestone', 'note')
 POSTED_KINDS = ('milestone', 'status', 'note')
 SUMMARY_MAX = 240
 DETAIL_MAX = 2000
+WORKERS_MAX = 8
 HISTORY_SELECT = (
-  'SELECT h.id, h.task_id, h.kind, h.summary, h.detail, h.status, h.actor_principal_id, h.created_at, '
+  'SELECT h.id, h.task_id, h.kind, h.summary, h.detail, h.status, h.actor_principal_id, h.created_at, h.worker_ids, '
   'p.id AS actor_id, p.handle AS actor_handle, p.display_name AS actor_name, p.avatar AS actor_avatar '
   'FROM task_history h LEFT JOIN principals p ON p.id = h.actor_principal_id')
 
@@ -71,13 +73,44 @@ def _history_text(value, field, limit, required=False):
   return value or None
 
 
-def _entry(row):
+def _people(c, ids):
+  """{id: {id, handle, display_name, avatar}} for those principals, in one query."""
+  ids = tuple(dict.fromkeys(i for i in ids if i is not None))
+  if not ids:
+    return {}
+  rows = c.execute(f"SELECT id, handle, display_name, avatar FROM principals WHERE id IN ({','.join('?' * len(ids))})", ids)
+  return {r['id']: {'id': r['id'], 'handle': r['handle'], 'display_name': r['display_name'], 'avatar': loads(r['avatar'])}
+          for r in rows}
+
+
+def _worker_ids(row):
+  """The ids stored on a timeline row (v9), or None for an older row (its poster did the work)."""
+  try:
+    ids = json.loads(row['worker_ids']) if row['worker_ids'] else None
+  except ValueError:
+    ids = None
+  return [i for i in ids if type(i) is int] if isinstance(ids, list) else None
+
+
+def _entry(row, people=None):
   actor = None
   if row['actor_id'] is not None:
     actor = {'id': row['actor_id'], 'handle': row['actor_handle'], 'display_name': row['actor_name'],
              'avatar': loads(row['actor_avatar'])}
+  ids = _worker_ids(row)
+  workers = [people[i] for i in ids if i in people] if ids and people else []
+  if not workers and actor:
+    workers = [actor]                     # older rows, or workers since removed: the poster did the work
   return {'id': row['id'], 'task_id': row['task_id'], 'kind': row['kind'], 'summary': row['summary'],
-          'detail': row['detail'], 'status': row['status'], 'actor': actor, 'created_at': row['created_at']}
+          'detail': row['detail'], 'status': row['status'], 'actor': actor, 'workers': workers,
+          'created_at': row['created_at']}
+
+
+def _entries(c, rows):
+  """Timeline rows to entries, with every worker resolved in one query."""
+  rows = list(rows)
+  people = _people(c, [i for r in rows for i in (_worker_ids(r) or [])])
+  return [_entry(r, people) for r in rows]
 
 
 def _assignee_summary(c, assignees, leader_id):
@@ -89,12 +122,33 @@ def _assignee_summary(c, assignees, leader_id):
   return 'Assignees: ' + ', '.join(names.get(i, f'#{i}') + (' (lead)' if i == leader_id else '') for i in order)
 
 
-def _record(c, task_id, kind, summary, detail, status, actor_id, now):
+def _record(c, task_id, kind, summary, detail, status, actor_id, now, worker_ids=None):
+  """A timeline row; who did the work defaults to its poster."""
+  workers = list(dict.fromkeys(worker_ids)) if worker_ids else ([actor_id] if actor_id is not None else [])
   return c.execute(
-    'INSERT INTO task_history(task_id, kind, summary, detail, status, actor_principal_id, created_at) '
-    'VALUES (?,?,?,?,?,?,?)',
-    (task_id, kind, _clip(summary, SUMMARY_MAX), detail[:DETAIL_MAX] if detail else None, status, actor_id, now),
+    'INSERT INTO task_history(task_id, kind, summary, detail, status, actor_principal_id, created_at, worker_ids) '
+    'VALUES (?,?,?,?,?,?,?,?)',
+    (task_id, kind, _clip(summary, SUMMARY_MAX), detail[:DETAIL_MAX] if detail else None, status, actor_id, now,
+     json.dumps(workers) if workers else None),
   ).lastrowid
+
+
+def _handoff_summary(c, before, after):
+  """"Handoff: Claude → Sama" ("nobody" on either side) for a change of the task's active worker."""
+  names = {r['id']: r['display_name'] for r in c.execute(
+    'SELECT id, display_name FROM principals WHERE id IN (?, ?)', (before, after))}
+  who = lambda i: names.get(i, f'#{i}') if i is not None else 'nobody'
+  return f'Handoff: {who(before)} → {who(after)}'
+
+
+def _worker_list(value, allowed):
+  """worker_ids on a posted line: 1 to 8 distinct principal ids, each one of `allowed`."""
+  if not isinstance(value, list) or not 0 < len(value) <= WORKERS_MAX or any(
+      type(v) is not int or not 0 < v < 2**63 for v in value) or len(set(value)) != len(value):
+    raise ApiError(422, 'bad_worker_ids', f'worker_ids must be 1 to {WORKERS_MAX} distinct principal IDs')
+  if not set(value) <= allowed:
+    raise ApiError(422, 'bad_worker_ids', 'workers must be current assignees of the task (or the poster)')
+  return value
 
 
 def _principals(c, relation, key, rid):
@@ -154,14 +208,16 @@ class ProjectsMixin:
         members = _principals(c, 'project_members', 'project_id', pid)
         pm = next((p for p in members if p['id'] == project['pm_principal_id']), None)
         # The newest timeline row of each task (its current work) and the row count; never the full list.
-        latest = {r['task_id']: _entry(r) for r in c.execute(
+        latest = {e['task_id']: e for e in _entries(c, c.execute(
           HISTORY_SELECT + ' WHERE h.id IN (SELECT MAX(id) FROM task_history WHERE task_id IN '
-          '(SELECT id FROM tasks WHERE project_id=?) GROUP BY task_id)', (pid,))}
+          '(SELECT id FROM tasks WHERE project_id=?) GROUP BY task_id)', (pid,)).fetchall())}
+        task_rows = c.execute('SELECT * FROM tasks WHERE project_id=? ORDER BY id', (pid,)).fetchall()
+        active = _people(c, [t['active_worker_principal_id'] for t in task_rows])
         history_counts = {r[0]: r[1] for r in c.execute(
           'SELECT task_id, COUNT(*) FROM task_history WHERE task_id IN (SELECT id FROM tasks WHERE project_id=?) '
           'GROUP BY task_id', (pid,))}
         tasks = []
-        for t in c.execute('SELECT * FROM tasks WHERE project_id=? ORDER BY id', (pid,)):
+        for t in task_rows:
           assignees = _principals(c, 'task_assignees', 'task_id', t['id'])
           leader = next((p for p in assignees if p['id'] == t['leader_principal_id']), None)
           if not leader and t['leader_principal_id']:
@@ -175,6 +231,7 @@ class ProjectsMixin:
             'conversation_id': task_convs.get(t['id']),
             'current_work': latest.get(t['id']),
             'history_count': history_counts.get(t['id'], 0),
+            'active_worker': active.get(t['active_worker_principal_id']),
           })
         counts = {'total': len(tasks), **{s: 0 for s in TASK_STATES}}
         for t in tasks:
@@ -271,10 +328,16 @@ class ProjectsMixin:
         was = before.get(tid)
         if was and assignees and (assignees != was[0] or leader != was[1]):
           # A structural change like any edit: a new version (so an older task view never wins a tie), a
-          # timeline row, and a task-level event so an open History dialog for it refreshes.
-          c.execute('UPDATE tasks SET version=version+1, updated_at=? WHERE id=?', (now, tid))
-          _record(c, tid, 'assignees', _assignee_summary(c, assignees, leader), 'After a project membership change.',
-                  was[2], actor['id'], now)
+          # timeline row, and a task-level event so an open History dialog for it refreshes. Someone who
+          # left the task is no longer working on it.
+          was_active = c.execute('SELECT active_worker_principal_id FROM tasks WHERE id=?', (tid,)).fetchone()[0]
+          c.execute('UPDATE tasks SET version=version+1, updated_at=?, active_worker_principal_id=CASE WHEN '
+                    f"active_worker_principal_id IN ({','.join('?' * len(assignees))}) THEN active_worker_principal_id "
+                    'ELSE NULL END WHERE id=?', (now, *assignees, tid))
+          summary = _assignee_summary(c, assignees, leader)
+          if was_active is not None and was_active not in assignees:
+            summary += '; ' + _handoff_summary(c, was_active, None)
+          _record(c, tid, 'assignees', summary, 'After a project membership change.', was[2], actor['id'], now)
           self.events.append(c, 'project', id=pid, project_id=pid, task_id=tid, action='task_history')
         task_members = set(assignees) | ({pm} if pm is not None else set())
         t_cid = self._ensure_group_conversation(c, 'task', f'task:{tid}', pid, tid, task_members, now)
@@ -286,12 +349,16 @@ class ProjectsMixin:
     return {'project': project}
 
   def _record_task_save(self, c, tid, old, status, blocked_reason, assignees, current, leader_id, note, detail,
-                        actor, now):
+                        actor, now, active_id=None):
     """One timeline row per save at most: creation always; an edit only with an explicit note or when the
-    status, the blocked reason (while blocked) or the assignees and leader change. Title, description and
-    priority edits alone add nothing."""
+    status, the blocked reason (while blocked), the assignees and leader, or the active worker change (a
+    handoff, Task #21, the owner's choice: a row each time). Title, description and priority edits alone
+    add nothing."""
     if not old:
-      _record(c, tid, 'created', note or 'Task created', detail, status, actor['id'], now)
+      summary = note or 'Task created'
+      if active_id is not None and not note:
+        summary += '; ' + _handoff_summary(c, None, active_id)
+      _record(c, tid, 'created', summary, detail, status, actor['id'], now)
       return
     kinds, parts = [], []
     was_reason = old['blocked_reason'] if old['status'] == 'blocked' else None
@@ -310,6 +377,9 @@ class ProjectsMixin:
     if assignees != current or leader_id != old['leader_principal_id']:
       kinds.append('assignees')
       parts.append(_assignee_summary(c, assignees, leader_id))
+    if active_id != old['active_worker_principal_id']:
+      kinds.append('handoff')
+      parts.append(_handoff_summary(c, old['active_worker_principal_id'], active_id))
     if note:
       _record(c, tid, kinds[0] if kinds else 'note', note, detail, status, actor['id'], now)
     elif kinds:
@@ -323,7 +393,7 @@ class ProjectsMixin:
       if not c.execute('SELECT 1 FROM tasks WHERE id=?', (tid,)).fetchone():
         raise ApiError(404, 'no_task', 'unknown task')
       rows = c.execute(HISTORY_SELECT + ' WHERE h.task_id=? ORDER BY h.id', (tid,)).fetchall()
-      return {'task_id': tid, 'history': [_entry(r) for r in rows]}
+      return {'task_id': tid, 'history': _entries(c, rows)}
 
   def add_task_history(self, actor, admin, tid, data):
     """A milestone (or status or note) line posted by someone who may edit the task."""
@@ -345,11 +415,15 @@ class ProjectsMixin:
         kind = 'milestone'
       elif not isinstance(kind, str) or kind not in POSTED_KINDS:
         raise ApiError(422, 'bad_kind', 'kind must be milestone, status or note')
-      hid = _record(c, tid, kind, summary, detail, task['status'], actor['id'], now)
+      workers = None
+      if data.get('worker_ids') is not None:
+        allowed = {r[0] for r in c.execute('SELECT principal_id FROM task_assignees WHERE task_id=?', (tid,))}
+        workers = _worker_list(data['worker_ids'], allowed | {actor['id']})
+      hid = _record(c, tid, kind, summary, detail, task['status'], actor['id'], now, workers)
       c.execute('UPDATE tasks SET updated_at=? WHERE id=?', (now, tid))
       c.execute('UPDATE projects SET updated_at=? WHERE id=?', (now, pid))
       self.events.append(c, 'project', id=pid, project_id=pid, task_id=tid, action='task_history')
-      entry = _entry(c.execute(HISTORY_SELECT + ' WHERE h.id=?', (hid,)).fetchone())
+      entry = _entries(c, [c.execute(HISTORY_SELECT + ' WHERE h.id=?', (hid,)).fetchone()])[0]
       view = next(t for t in self.projects_view(pid)[0]['tasks'] if t['id'] == tid)
     self.events.notify()
     return {'entry': entry, 'task': view}
@@ -407,6 +481,17 @@ class ProjectsMixin:
       else:
         prev_leader = old['leader_principal_id'] if old else None
         leader_id = prev_leader if prev_leader in assignees else min(assignees)
+      # Who is working on it right now (set at each handoff; null clears). Only a current assignee can be,
+      # and someone taken off the task stops being it.
+      if 'active_worker_id' in data:
+        active_id = data['active_worker_id']
+        if active_id is not None:
+          _ids([active_id], 'active_worker_id')
+          if active_id not in assignees:
+            raise ApiError(422, 'bad_active_worker', 'the active worker must be one of the task assignees')
+      else:
+        prev_active = old['active_worker_principal_id'] if old else None
+        active_id = prev_active if prev_active in assignees else None
       if old:
         status_changed = old['status'] != status
         status_changed_at = now if status_changed else old['status_changed_at']
@@ -416,24 +501,24 @@ class ProjectsMixin:
         else:
           completed_at = None
         c.execute('UPDATE tasks SET title=?, description=?, status=?, priority=?, leader_principal_id=?, '
-                  'blocked_reason=?, status_changed_at=?, started_at=?, completed_at=?, version=version+1, '
-                  'updated_at=? WHERE id=?',
+                  'blocked_reason=?, status_changed_at=?, started_at=?, completed_at=?, active_worker_principal_id=?, '
+                  'version=version+1, updated_at=? WHERE id=?',
                   (title, description, status, priority, leader_id, blocked_reason,
-                   status_changed_at, started_at, completed_at, now, tid))
+                   status_changed_at, started_at, completed_at, active_id, now, tid))
       else:
         status_changed_at = now
         started_at = now if status == 'in_progress' else None
         completed_at = now if status in ('done', 'cancelled') else None
         tid = c.execute('INSERT INTO tasks(project_id,title,description,status,priority,created_by_principal_id,'
                         'leader_principal_id,version,status_changed_at,started_at,completed_at,blocked_reason,'
-                        'created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                        'active_worker_principal_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                         (pid, title, description, status, priority, actor['id'], leader_id,
-                         1, status_changed_at, started_at, completed_at, blocked_reason, now, now)).lastrowid
+                         1, status_changed_at, started_at, completed_at, blocked_reason, active_id, now, now)).lastrowid
       c.executemany('DELETE FROM task_assignees WHERE task_id=? AND principal_id=?',
                     ((tid, p) for p in current - assignees))
       c.executemany('INSERT INTO task_assignees VALUES (?, ?, ?)', ((tid, p, now) for p in assignees - current))
       self._record_task_save(c, tid, old, status, blocked_reason, assignees, current, leader_id, note, note_detail,
-                             actor, now)
+                             actor, now, active_id)
       c.execute('UPDATE projects SET updated_at=? WHERE id=?', (now, pid))
       task_members = set(assignees)
       if project['pm_principal_id']:

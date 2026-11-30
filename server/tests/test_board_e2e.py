@@ -97,20 +97,20 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['overflow'], [], 'elements crossing their containers')
 
   def test_desktop_board_light(self):
-    self.check(self.run_probe(1440, 900), 'desktop', 102)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 3 Stage 5C + 7 Stage 5E + 4 Stage 5D + 1 reset countdown
+    self.check(self.run_probe(1440, 900), 'desktop', 103)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 3 Stage 5C + 7 Stage 5E + 4 Stage 5D + 1 reset countdown + 1 Task #21
 
   def test_desktop_board_dark(self):
-    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 102, theme='dark')
+    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 103, theme='dark')
 
   def test_phone_board_light(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2)
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 16)
+    self.check(r, 'mobile', 17)
 
   def test_phone_board_dark(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2, theme='dark')
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 16, theme='dark')
+    self.check(r, 'mobile', 17, theme='dark')
 
   def test_initial_load_reads_board_then_conversations_then_events(self):
     # The SSE cursor comes from /board; /conversations must be read after it and the stream opened
@@ -1158,7 +1158,7 @@ class WiredBoardTests(unittest.TestCase):
           chrome.wait_for("document.querySelectorAll('#th-list .th-item').length === 5", timeout=5)
           self.assertEqual(self.history_rows(chrome), self.TIMELINE[:-1] + [self.TIMELINE[-1] + '*'])
           self.assertEqual(chrome.eval("document.querySelector('#th-list .is-current .th-current').textContent"), 'Current')
-          self.assertEqual(chrome.eval("[...document.querySelectorAll('#th-list .th-actor-name')].map((a) => a.textContent)"),
+          self.assertEqual(chrome.eval("[...document.querySelectorAll('#th-list .th-workers')].map((a) => a.textContent)"),
                            ['Owner', 'Owner', 'Owner', 'Dario', 'Owner'])
           self.assertEqual(chrome.eval(self.READ_ONLY), [0, ['Close']])
           self.assertEqual(chrome.eval("document.activeElement.id"), 'th-list')
@@ -1454,6 +1454,49 @@ class WiredBoardTests(unittest.TestCase):
       self.raw(chrome, 'Escape', 'Escape', 27)
       self.assertTrue(chrome.eval("document.getElementById('msg-menu').hidden"))
       self.assertEqual(chrome.eval("document.activeElement.dataset.msgId"), str(h['cross']), 'back to the message')
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  # --- Task #21: workers on the timeline, the active worker on the card --------------------------------
+
+  def test_handoffs_move_the_card_avatar_live_and_the_timeline_names_workers_and_poster(self):
+    o, ids = self.board.owner, self.board.ids
+    csp = self.board.csp_task
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      self.open_route_audit(chrome)
+      row = f"document.querySelector('.task[data-task-id=\"{csp}\"]')"
+      who = f"(() => {{ const a = {row}.querySelector('.task-now-who .avatar'); return a ? a.getAttribute('aria-label') : null; }})()"
+      self.assertEqual(chrome.eval(who), 'Working now: Gem')
+      # A handoff (PATCH from another client) moves the avatar without a reload; clearing removes it.
+      task = next(t for p2 in o.call('GET', '/api/v1/projects')['projects'] for t in p2['tasks'] if t['id'] == csp)
+      self.board.agents['dario'].call('PATCH', f'/api/v1/tasks/{csp}', {'active_worker_id': ids['dario'],
+                                                                         'expected_version': task['version']})
+      chrome.wait_for(f"{who} === 'Working now: Dario'", timeout=6)
+      o.call('PATCH', f'/api/v1/tasks/{csp}', {'active_worker_id': None})
+      chrome.wait_for(f"{who} === null", timeout=6)
+      self.assertTrue(chrome.eval(f"!!{row}.querySelector('.task-now-text')"), 'the current-work line stays')
+      # The owner chose a timeline row for every handoff: the card's current work says so.
+      chrome.wait_for(f"{row}.querySelector('.task-now-text').textContent === 'Handoff: Dario \u2192 nobody'", timeout=6)
+      # The timeline: a line Dario did, posted by Gem; an older line (no worker_ids) reads as its poster's.
+      self.board.agents['gem'].call('POST', f'/api/v1/tasks/{csp}/history', {'summary': 'Nonce rotation fixed',
+                                                                            'worker_ids': [ids['dario']]})
+      with self.board.app.db.tx() as c:
+        c.execute("UPDATE task_history SET worker_ids=NULL WHERE task_id=? AND kind='created'", (csp,))
+      chrome.eval(f"{row}.querySelector('[data-act=\"history\"]').click(), true")
+      chrome.wait_for("[...document.querySelectorAll('#th-list .th-summary')].some((x) => x.textContent === 'Nonce rotation fixed')",
+                      timeout=6)
+      line = ("(() => { const li = [...document.querySelectorAll('#th-list .th-item')].find((x) =>"
+              " x.querySelector('.th-summary').textContent.startsWith(%s)); return li ? [li.querySelectorAll('.th-who .avatar').length,"
+              " li.querySelector('.th-workers') && li.querySelector('.th-workers').textContent,"
+              " li.querySelector('.th-poster-name') ? li.querySelector('.th-poster-name').textContent : null] : null; })()")
+      self.assertEqual(chrome.eval(line % "'Nonce rotation fixed'"), [1, 'Dario', 'Gem'])
+      self.assertEqual(chrome.eval(line % "'Pair review of the nonce rollout'"), [2, 'Dario and Gem', 'Owner'])
+      self.assertEqual(chrome.eval(line % "'Task created'"), [1, 'Owner', None], 'older line: the poster, once')
+      self.assertEqual(chrome.eval(line % "'Handoff: Gem'"), [1, 'Dario', None], 'the handoff row: Dario made it')
+      self.assertEqual(chrome.eval("[...document.querySelectorAll('#th-list .th-item')].filter((li) =>"
+                                   " li.querySelector('.th-kind-pill').textContent === 'Handoff').length"), 2)
       self.assertEqual(chrome.console_problems(), [])
     finally:
       chrome.close()

@@ -1222,4 +1222,32 @@
     assert.eq(LB.messageRef({ id: 'x1' }), null);
     assert.eq(LB.messageRef({ id: 2.5 }), null);
   });
+
+  test('board: who did a timeline line, who posted it, and who is on a task now (Task #21)', function () {
+    var owner = { id: 1, display_name: 'Owner' }, dario = { id: 4, display_name: 'Dario' }, gem = { id: 6, display_name: 'Gem' };
+    var p = LB.entryPeople({ actor: owner, workers: [dario, gem] });
+    assert.deep([p.workers.map(function (w) { return w.display_name; }), p.poster.display_name, p.showPoster],
+      [['Dario', 'Gem'], 'Owner', true], 'posted for others: Posted by shows');
+    p = LB.entryPeople({ actor: dario, workers: [{ id: '4', display_name: 'Dario' }] });
+    assert.deep([p.workers.length, p.showPoster], [1, false], 'the poster alone did it: one avatar (ids compare as strings)');
+    p = LB.entryPeople({ actor: dario, workers: [dario, gem] });
+    assert.eq(p.showPoster, true, 'the poster among several workers is still named as poster');
+    p = LB.entryPeople({ actor: owner });
+    assert.deep([p.workers.map(function (w) { return w.id; }), p.showPoster], [[1], false], 'an older line: its poster did it');
+    p = LB.entryPeople({ actor: owner, workers: [null, { id: null }] });
+    assert.deep([p.workers.map(function (w) { return w.id; }), p.showPoster], [[1], false], 'blank workers fall back to the poster');
+    p = LB.entryPeople({ actor: null, workers: [] });
+    assert.deep([p.workers, p.poster, p.showPoster], [[], null, false], 'a line without anyone');
+    assert.eq(LB.peopleNames([dario]), 'Dario');
+    assert.eq(LB.peopleNames([dario, gem]), 'Dario and Gem');
+    assert.eq(LB.peopleNames([owner, dario, gem]), 'Owner, Dario and Gem');
+    assert.eq(LB.peopleNames([{ handle: 'kimi' }, {}]), 'kimi and Someone');
+    assert.eq(LB.peopleNames([]), '');
+    assert.eq(LB.historyKindLabel('handoff'), 'Handoff');
+    assert.deep(LB.activeWorker({ active_worker: gem }), gem);
+    assert.eq(LB.activeWorker({ active_worker: null }), null);
+    assert.eq(LB.activeWorker({}), null);
+    assert.eq(LB.activeWorker({ active_worker: {} }), null);
+    assert.eq(LB.activeWorker(null), null);
+  });
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -54,6 +54,10 @@
 //   LyraBoard.timeline(entries)          -> [{ entry, current }] oldest first; the newest is current
 //   LyraBoard.historyButton(count, title) -> { count, label } for a task card's History button
 //   LyraBoard.currentWork(task)          -> { summary, at, kind } from task.current_work, or null
+//   LyraBoard.entryPeople(entry)         -> { workers, poster, showPoster }: who did the work (older rows: the
+//     poster) and whether "Posted by" is needed (not when the poster alone did it) (Task #21)
+//   LyraBoard.peopleNames(people)        -> "Dario", "Dario and Kimi", "Dario, Kimi and Gem"
+//   LyraBoard.activeWorker(task)         -> the person working on the task right now, or null
 //   LyraBoard.patchReactions(msgs, messageId, reactions) -> a new list with that message's reactions replaced
 //   LyraBoard.canReact(conv, msg)        -> the viewer may add or remove reactions on this message
 //   LyraBoard.messageRef(msg)            -> "#1033" for a message the server has stored, else null (Task #17)
@@ -896,7 +900,7 @@
   // --- task timeline (Stage 5F) ------------------------------------------------------
 
   var HISTORY_KIND_LABELS = new Map([['created', 'Created'], ['status', 'Status'], ['blocked', 'Blocked'],
-    ['assignees', 'Assignees'], ['milestone', 'Milestone'], ['note', 'Note']]);
+    ['assignees', 'Assignees'], ['handoff', 'Handoff'], ['milestone', 'Milestone'], ['note', 'Note']]);
 
   function historyKindLabel(kind) { return HISTORY_KIND_LABELS.get(kind) || 'Update'; }
 
@@ -911,6 +915,25 @@
     var n = Math.max(0, Number(count) || 0);
     return { count: n > 0 ? n : null,
       label: 'History of ' + (title || 'this task') + ': ' + (n === 1 ? '1 entry' : n + ' entries') };
+  }
+
+  function entryPeople(entry) {
+    var poster = (entry && entry.actor) || null;
+    var listed = entry && Array.isArray(entry.workers) ? entry.workers.filter(function (w) { return w && w.id != null; }) : [];
+    var workers = listed.length ? listed : (poster ? [poster] : []);
+    var alone = !!poster && workers.length === 1 && sameId(workers[0].id, poster.id);
+    return { workers: workers, poster: poster, showPoster: !!poster && !alone };
+  }
+
+  function peopleNames(people) {
+    var names = (people || []).map(function (p) { return (p && (p.display_name || p.handle)) || 'Someone'; });
+    if (names.length <= 1) return names.join('');
+    return names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1];
+  }
+
+  function activeWorker(task) {
+    var w = task && task.active_worker;
+    return w && w.id != null ? w : null;
   }
 
   function currentWork(task) {
@@ -1067,6 +1090,9 @@
     timeline: timeline,
     historyButton: historyButton,
     currentWork: currentWork,
+    entryPeople: entryPeople,
+    peopleNames: peopleNames,
+    activeWorker: activeWorker,
     reactionPills: reactionPills,
     hasReacted: hasReacted,
     toggledReactions: toggledReactions,
