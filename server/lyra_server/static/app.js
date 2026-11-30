@@ -4687,27 +4687,22 @@ $('task-dialog').addEventListener('close', () => { taskDialogSeq += 1; });
 
 // --- Stage 5F: task timeline ---------------------------------------------------------------
 // A task card shows its current work (the newest timeline row) and a History button; the History
-// dialog reads the whole timeline (GET /tasks/<id>/history), keeps it live through SSE "project"
-// events for that task, and adds milestones (POST) without touching what is being typed.
+// dialog reads the whole timeline (GET /tasks/<id>/history) and keeps it live through SSE "project"
+// events for that task. It only reads: agents write the timeline (POST /tasks/<id>/history).
 
-// opening: bumped on every open and close, so a POST answer only touches the opening that sent it.
-const TH = { taskId: null, projectId: null, title: '', entries: [], load: 0, opening: 0, abort: null, loading: false,
-  error: '', posting: false, kind: 'milestone', timer: null, loadedOnce: false };
+const TH = { taskId: null, projectId: null, title: '', entries: [], load: 0, abort: null, loading: false, error: '',
+  timer: null, loadedOnce: false };
 
 // The session ended: drop every trace of the open timeline and close it without returning focus to the card.
 function endTaskHistory() {
   if (TH.abort) TH.abort.abort();
   clearTimeout(TH.timer);
   TH.load += 1;
-  TH.opening += 1;
   Object.assign(TH, { taskId: null, projectId: null, title: '', entries: [], abort: null, loading: false, error: '',
-    posting: false, loadedOnce: false });
+    loadedOnce: false });
   clear($('th-list'));
   $('th-task').textContent = '';
   $('th-status').textContent = '';
-  $('th-error').textContent = '';
-  $('th-summary').value = '';
-  $('th-detail').value = '';
   if ($('task-history-dialog').open) $('task-history-dialog').close();
 }
 
@@ -4735,17 +4730,12 @@ function historyTask() {
 function openTaskHistory(p, t) {
   if (TH.abort) TH.abort.abort();
   TH.load += 1;
-  TH.opening += 1;
-  Object.assign(TH, { taskId: t.id, projectId: p.id, title: t.title, entries: [], loading: true, error: '', posting: false,
-    abort: null, loadedOnce: false });
+  Object.assign(TH, { taskId: t.id, projectId: p.id, title: t.title, entries: [], loading: true, error: '', abort: null,
+    loadedOnce: false });
   $('th-task').textContent = `${t.title} · ${p.name}`;
-  $('th-summary').value = '';
-  $('th-detail').value = '';
-  $('th-error').textContent = '';
-  setHistoryKind('milestone');
   renderTaskHistory();
   $('task-history-dialog').showModal();
-  $('th-summary').focus();
+  $('th-list').focus();                                  // the timeline itself: arrows and Page keys scroll it
   loadTaskHistory();
 }
 
@@ -4774,11 +4764,12 @@ async function loadTaskHistory() {
   if (!TH.error) syncOpenHistory();                     // the board moved on while this read was out
 }
 
-// Only the timeline list is redrawn; the Add form keeps its text, kind and focus.
+// Only the timeline list is redrawn. On the first load, or when the reader is at the newest entry, it
+// shows the newest entry; a reader who scrolled up keeps their place.
 function renderTaskHistory() {
   const box = $('th-list');
   const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
-  const keep = box.contains(document.activeElement) ? box.scrollTop : null;
+  const top = box.scrollTop;
   clear(box);
   const items = B.timeline(TH.entries);
   box.setAttribute('aria-busy', TH.loading && !items.length ? 'true' : 'false');
@@ -4804,26 +4795,9 @@ function renderTaskHistory() {
         h('span', { class: 'th-actor-name', text: who.display_name || who.handle || '' })) : null)));
   }
   $('th-status').textContent = TH.error || (TH.loading && items.length ? 'Refreshing…' : '');
-  if (keep !== null) box.scrollTop = keep;                 // the reader is scrolling the list: leave it there
-  else if (atEnd || !TH.loadedOnce) box.scrollTop = box.scrollHeight;   // otherwise show the newest
+  box.scrollTop = !TH.loadedOnce || atEnd ? box.scrollHeight : top;
   if (items.length) TH.loadedOnce = true;
-  $('th-add').disabled = TH.posting;
 }
-
-function setHistoryKind(kind) {
-  TH.kind = kind;
-  for (const b of $('th-kind').querySelectorAll('[role="radio"]')) {
-    const on = b.dataset.kind === kind;
-    b.setAttribute('aria-checked', String(on));
-    b.tabIndex = on ? 0 : -1;
-  }
-  $('th-add').textContent = kind === 'milestone' ? 'Add milestone' : kind === 'status' ? 'Add status' : 'Add note';
-}
-
-$('th-kind').addEventListener('click', (ev) => {
-  const b = ev.target.closest('[role="radio"]');
-  if (b) setHistoryKind(b.dataset.kind);
-});
 
 // The board shows a newer row (or more rows) for the open task than the dialog has, from any path (an
 // event without a task id, a resync, a POST answer): re-read the timeline. It converges: a read brings
@@ -4847,50 +4821,6 @@ function historyEvent(d) {
   TH.timer = setTimeout(loadTaskHistory, 120);
 }
 
-$('th-form').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  if (TH.posting || TH.taskId == null) return;
-  const summary = $('th-summary').value;
-  const detail = $('th-detail').value;
-  const problem = B.milestoneProblem(summary, detail);
-  $('th-error').textContent = problem;
-  $('th-summary').setAttribute('aria-invalid', String(!!problem && !summary.trim()));
-  if (problem) { $('th-summary').focus(); return; }
-  const tid = TH.taskId;
-  const seq = TH.load;
-  const opening = TH.opening;                           // this dialog opening, not a later one for the same task
-  TH.posting = true;
-  renderTaskHistory();
-  try {
-    const r = await api('POST', `/api/v1/tasks/${tid}/history`,
-      { summary: summary.trim(), detail: detail.trim() || null, kind: TH.kind });
-    applyTaskView(r.task, { timeline: true });          // the card's timeline fields, whatever the dialog does now
-    if (opening !== TH.opening) return;
-    // Clear only what was sent: anything typed meanwhile stays.
-    if ($('th-summary').value === summary) $('th-summary').value = '';
-    if ($('th-detail').value === detail) $('th-detail').value = '';
-    TH.entries = B.mergeHistory(TH.entries, r.entry);
-    if (seq === TH.load) TH.loadedOnce = false;          // scroll to the new entry
-    if (document.activeElement === $('th-add') || !$('task-history-dialog').contains(document.activeElement)) $('th-summary').focus();
-  } catch (e) {
-    if (opening === TH.opening) $('th-error').textContent = `Not added: ${e.status ? e.message : 'network error'}. Your text is kept.`;
-  } finally {
-    if (opening === TH.opening) { TH.posting = false; renderTaskHistory(); }
-  }
-});
-
-// The task from a POST answer goes straight into the board, so its card line updates at once (the
-// SSE refresh confirms it).
-function applyTaskView(task, opts) {
-  const p = task && ((S.board && S.board.projects) || []).find((x) => x.id === task.project_id);
-  if (!p) return;
-  const i = p.tasks.findIndex((t) => t.id === task.id);
-  if (i === -1) return;
-  // A late answer (another writer's line or edit already landed) never rolls the card back.
-  p.tasks[i] = B.reconcileTask(p.tasks[i], task, opts);
-  renderProjects();
-}
-
 $('task-history-dialog').addEventListener('close', () => {
   // The close event is queued: when the dialog was already reopened (another task's History right after
   // Escape), this event belongs to the previous opening and must not touch the new one.
@@ -4898,52 +4828,26 @@ $('task-history-dialog').addEventListener('close', () => {
   const tid = TH.taskId;
   if (TH.abort) TH.abort.abort();
   TH.load += 1;
-  TH.opening += 1;
   clearTimeout(TH.timer);
-  Object.assign(TH, { taskId: null, projectId: null, abort: null, loading: false, posting: false, loadedOnce: false });
+  Object.assign(TH, { taskId: null, projectId: null, abort: null, loading: false, loadedOnce: false });
   // Back to the card's History button (the card may have been redrawn while the dialog was open).
   const back = tid != null ? document.querySelector(`.task[data-task-id="${tid}"] [data-act="history"]`) : null;
   if (back) back.focus();
 });
 
-// Keyboard route (Tab never moves focus on this board): Up and Down step through the timeline, Summary,
-// Detail (from its first or last line), Kind, Close and Add; Left and Right pick the kind or move between
-// Close and Add; PageUp and PageDown scroll the timeline; Escape closes and returns to the card.
-function historyFields() {
-  return [$('th-list'), $('th-summary'), $('th-detail'), $('th-kind'), $('th-form').querySelector('[data-close]'), $('th-add')]
-    .filter((el) => !el.hidden && !el.disabled);
-}
-
+// Keyboard route (Tab never moves focus on this board): the dialog opens on the timeline, where Up, Down,
+// PageUp, PageDown, Home and End scroll it; Down at its end (or from anywhere below) reaches Close, Up from
+// Close returns to the timeline; Escape closes and returns to the card's History button.
 $('task-history-dialog').addEventListener('keydown', (ev) => {
-  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing) {
-    if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter' && ev.target === $('th-detail')) { ev.preventDefault(); $('th-form').requestSubmit(); }
-    return;
-  }
-  const fields = historyFields();
-  const group = ev.target.closest('[role="radiogroup"]');
-  const here = group || ev.target;
-  const at = fields.indexOf(here);
-  if (at === -1) return;
-  if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
-    const t = ev.target;
-    if (t === $('th-detail')) {                           // inside the text, arrows move the caret
-      const edge = ev.key === 'ArrowUp' ? t.selectionStart === 0 && t.selectionEnd === 0
-        : t.selectionStart === t.value.length && t.selectionEnd === t.value.length;
-      if (!edge) return;
-    }
-    const next = fields[at + (ev.key === 'ArrowDown' ? 1 : -1)];
+  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing || (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp')) return;
+  const list = $('th-list');
+  const close = $('task-history-dialog').querySelector('[data-close]');
+  if (ev.target === list && ev.key === 'ArrowDown' && list.scrollHeight - list.scrollTop - list.clientHeight < 2) {
     ev.preventDefault();
-    if (next) (next === $('th-kind') ? next.querySelector('[tabindex="0"]') : next).focus();
-  } else if (group && (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft')) {
+    close.focus();
+  } else if (ev.target === close && ev.key === 'ArrowUp') {
     ev.preventDefault();
-    const items = Array.from(group.querySelectorAll('[role="radio"]'));
-    const i = Math.max(0, items.indexOf(ev.target));
-    const to = items[(i + (ev.key === 'ArrowRight' ? 1 : -1) + items.length) % items.length];
-    setHistoryKind(to.dataset.kind);
-    to.focus();
-  } else if (!group && ev.target.tagName === 'BUTTON' && (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft')) {
-    const next = fields[at + (ev.key === 'ArrowRight' ? 1 : -1)];
-    if (next && next.tagName === 'BUTTON') { ev.preventDefault(); next.focus(); }
+    list.focus();
   }
 });
 
