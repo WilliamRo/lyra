@@ -561,7 +561,7 @@ def landscape(c, base, outdir, theme):
 
 
 def senate5h(c, base, outdir, theme):
-  """Stage 5H: Senate, Governance with Senators and the role charter editor. Needs the v9 server
+  """Stage 5H: Senate, Governance with Senators and the role charter editor. Needs the v11 server
   (senators and role_policies on /board); on an older one it takes nothing."""
   _start(c, base)
   if not c.eval("Array.isArray(S.board && S.board.senators)"):

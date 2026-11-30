@@ -5829,7 +5829,7 @@ const SENATE_ERRORS = {
 function senateError(e) { return (e && e.data && SENATE_ERRORS[e.data.error]) || (e && e.message) || 'Something went wrong.'; }
 
 function renderSenators() {
-  const supported = Array.isArray(S.board.senators);          // a server before schema v9 has no Senators
+  const supported = Array.isArray(S.board.senators);          // a server before schema v11 has no Senators
   $('senators').closest('section').hidden = !supported;
   if (!supported) return;
   const box = clear($('senators'));

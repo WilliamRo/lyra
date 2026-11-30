@@ -1550,7 +1550,7 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
-  # --- Stage 5H: Senators and role charters (need the schema v9 server) ------------------------------
+  # --- Stage 5H: Senators and role charters (need the schema v11 server) -----------------------------
 
   def has_senate(self):
     b = self.board.owner.call('GET', '/api/v1/board')
@@ -2686,7 +2686,7 @@ class WiredBoardTests(unittest.TestCase):
     out = keep or tempfile.mkdtemp(prefix='lyra-shots-', dir=os.environ.get('LYRA_TEST_TMP'))
     if not keep:
       self.addCleanup(shutil.rmtree, out, True)
-    v9 = self.has_senate()
+    v11 = self.has_senate()
     paths, problems = qa_shots.capture_all(Chrome, self.proxy.base, out, server_base=self.board.base)
     self.assertEqual(problems, [])
     names = {Path(p).name for p in paths}
@@ -2717,11 +2717,11 @@ class WiredBoardTests(unittest.TestCase):
                    'mobile-composer', 'mobile-composer-keyboard', 'phone430-composer', 'phone430-composer-keyboard',
                    'landscape-composer-keyboard'):
         self.assertIn(f'{view}-{theme}.png', names)
-      if v9:                                            # Stage 5H, with the schema v9 server only
+      if v11:                                           # Stage 5H, with the schema v11 server only
         for view in ('desktop-senate-senators', 'desktop-senate-roles', 'mobile-senate-senators', 'mobile-senate-roles'):
           self.assertIn(f'{view}-{theme}.png', names)
     self.assertIn('favicon-sizes.png', names)
-    self.assertEqual(len(paths), 127 + (8 if v9 else 0))
+    self.assertEqual(len(paths), 127 + (8 if v11 else 0))
     for p in paths:
       data = Path(p).read_bytes()
       self.assertTrue(data.startswith(b'\x89PNG') and len(data) > 10_000, p)
