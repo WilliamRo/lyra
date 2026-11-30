@@ -255,16 +255,19 @@ function renderBody(text, opts) {
 }
 
 // An agent's avatar anywhere on the board opens its agent menu on right-click (William's request, Task #32).
-// Project people carry no kind, so tag every non-owner avatar; the right-click resolves it against admitted agents.
+// Project people carry no kind, so tag every non-owner principal (an integer id); the right-click resolves it
+// against admitted agents. Project faces ('project-<id>', square) are never tagged: their rows keep their own menu.
 function tagAgentAvatar(el, p) {
-  if (p && p.kind !== 'owner' && p.id != null && el && el.setAttribute) el.setAttribute('data-agent-avatar-id', String(p.id));
+  if (p && p.kind !== 'owner' && Number.isInteger(p.id) && el && el.setAttribute) el.setAttribute('data-agent-avatar-id', String(p.id));
   return el;
 }
 
 function avatar(p, size, opts) {
-  return tagAgentAvatar(MOD.av ? MOD.av.el(p, size, opts || {})
-    : h('span', { class: 'avatar avatar-' + (size || 'md') + (opts && opts.shape === 'square' ? ' is-square' : ''),
-      'aria-hidden': 'true' }, (p && (p.display_name || p.handle) || '?').slice(0, 1).toUpperCase()), p);
+  const square = !!(opts && opts.shape === 'square');
+  const el = MOD.av ? MOD.av.el(p, size, opts || {})
+    : h('span', { class: 'avatar avatar-' + (size || 'md') + (square ? ' is-square' : ''),
+      'aria-hidden': 'true' }, (p && (p.display_name || p.handle) || '?').slice(0, 1).toUpperCase());
+  return square ? el : tagAgentAvatar(el, p);
 }
 
 // LyraAvatar.stack() draws the first two people in order; tag each, so either one opens its own agent menu.

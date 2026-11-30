@@ -1900,6 +1900,23 @@ class WiredBoardTests(unittest.TestCase):
       n = chrome.eval(f"{stacked}.length")
       self.assertGreaterEqual(n, 1)
       self.assertEqual(len({menu_for(f"{stacked}[{i}]") for i in range(n)}), n, 'each stacked member opens its own menu')
+      # vi. Sama's regression: a project chat's square avatar in the Chats list is not an agent avatar; it opens the
+      # same conversation menu as the row's title.
+      row = ("[...document.querySelectorAll('.conv-row')].find((r) => r.querySelector('.conv-title span').textContent"
+             " === 'Route audit')")
+      self.assertTrue(chrome.eval(f"!{row}.querySelector('[data-agent-avatar-id]')"), 'a project face carries no agent tag')
+      def conv_menu_from(sel):
+        x, y = chrome.eval(f"(() => {{ const e = {sel}; e.scrollIntoView({{ block: 'center' }}); const r = e.getBoundingClientRect();"
+                           " return [r.left + r.width / 2, r.top + r.height / 2]; })()")
+        click(x, y, 'right')
+        chrome.wait_for("!document.getElementById('conv-menu').hidden", timeout=3)
+        self.assertTrue(chrome.eval("document.getElementById('agent-menu').hidden"))
+        items = chrome.eval("[...document.querySelectorAll('#conv-menu [role=\"menuitem\"]')].map((i) => i.textContent).join('|')")
+        escape()
+        chrome.wait_for("document.getElementById('conv-menu').hidden", timeout=3)
+        return items
+      by_icon = conv_menu_from(f"{row}.querySelector('.avatar')")
+      self.assertEqual(by_icon, conv_menu_from(f"{row}.querySelector('.conv-title span')"))
       # iv. Inside the project form's member list (a modal dialog) the avatar keeps the browser's menu too.
       self.open_edit_project(chrome, self.board.project_id)
       member = "document.querySelector('#pf-members [data-agent-avatar-id]')"
