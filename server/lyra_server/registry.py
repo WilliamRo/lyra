@@ -919,13 +919,20 @@ class RegistryMixin:
     # is doing) or a message handed over (a newer handoff outranks progress left on an older message).
     hit = c.execute(
       'SELECT mid, at FROM ('
+      # Open progress counts until the agent posts in that conversation after it: the automatic 'thinking'
+      # row stays open on a plain (unquoted) agent DM answer, but the work is done. A newer update counts.
       ' SELECT mp.message_id AS mid, mp.updated_at AS at FROM message_progress mp'
       '  JOIN messages m ON m.id = mp.message_id'
       "  WHERE m.recipient_id=? AND mp.phase != 'done' AND mp.updated_at >= ?"
       '   AND NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.message_id = m.id)'
+      '   AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.conversation_id = m.conversation_id'
+      '                   AND r.sender_id = m.recipient_id AND r.id > m.id AND r.created_at >= mp.updated_at)'
       ' UNION ALL'
       ' SELECT dp.message_id AS mid, dp.updated_at AS at FROM delivery_progress dp'
+      '  JOIN messages m ON m.id = dp.message_id'
       "  WHERE dp.recipient_id=? AND dp.phase != 'done' AND dp.updated_at >= ?"
+      '   AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.conversation_id = m.conversation_id'
+      '                   AND r.sender_id = dp.recipient_id AND r.id > m.id AND r.created_at >= dp.updated_at)'
       ' UNION ALL'
       # A handoff already finished does not count: its progress was closed (a reply or an explicit stop
       # marks it done) or the agent has posted in that conversation since it was handed over.

@@ -3164,6 +3164,20 @@ class CurrentWorkTests(ServerCase):
     self.clock.advance(2)
     turn(b, True)
     self.assertEqual(work(b.pid)['message_id'], dm3['id'])
+    # xi. Peter's case: an agent-to-agent DM answered with a plain send (no quote) is finished as well,
+    #     although the automatic 'thinking' progress stays open; a genuinely newer progress update counts again.
+    x, y = self.agent(o, 'peerx'), self.agent(o, 'peery')
+    self.clock.advance(5)
+    ask = self.api(x, 'POST', 'messages', {'to': y.pid, 'body': 'can you confirm?'})['message']
+    take(y)
+    turn(y, True)
+    self.assertEqual((work(y.pid)['kind'], work(y.pid)['message_id'], work(y.pid)['from']['handle']), ('reply', ask['id'], 'peerx'))
+    self.clock.advance(3)
+    self.api(y, 'POST', 'messages', {'to': x.pid, 'body': 'confirmed'})
+    self.assertIsNone(work(y.pid))
+    self.clock.advance(3)
+    self.api(y, 'PUT', f"messages/{ask['id']}/progress", {'phase': 'working', 'summary': 'one more check'})
+    self.assertEqual(work(y.pid)['message_id'], ask['id'])
     # vii. Owner board only: what agents see of each other carries no current_work.
     for path in ('teammates', 'me'):
       self.assertNotIn('current_work', json.dumps(self.api(a, 'GET', path)), path)
