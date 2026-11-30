@@ -11,7 +11,7 @@ import sqlite3
 import threading
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 def _schema_sql():
@@ -177,7 +177,7 @@ class Database:
         v = 8
       if v == 8:
         # Pre-release Stage 5D databases may lack the confirmed model columns, or have them unfilled:
-        # applied rows carry their confirmed model/effort in applied_*. Idempotent, so it runs on every start.
+        # applied rows carry their confirmed model/effort in applied_*.
         cols = {r[1] for r in self.conn.execute('PRAGMA table_info(agent_model_config)')}
         missing = [c for c in ('confirmed_model', 'confirmed_effort') if c not in cols]
         self.conn.executescript('BEGIN;' + ''.join(
@@ -185,8 +185,8 @@ class Database:
           "UPDATE agent_model_config SET confirmed_model=COALESCE(confirmed_model, applied_model), "
           "confirmed_effort=COALESCE(confirmed_effort, applied_effort) WHERE status='applied' "
           "AND (confirmed_model IS NULL OR confirmed_effort IS NULL) "
-          "AND (applied_model IS NOT NULL OR applied_effort IS NOT NULL);"
-          'COMMIT;')
+          "AND (applied_model IS NOT NULL OR applied_effort IS NOT NULL);" +
+          _schema_sql() + "UPDATE meta SET value='9' WHERE key='schema_version'; COMMIT;")
       if v > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {v} is newer than this server ({SCHEMA_VERSION})')
 

@@ -188,7 +188,7 @@ class ProjectsMixin:
       return result
 
   def _project_access(self, c, actor, admin, project, action, task_id=None):
-    if admin or c.execute("SELECT 1 FROM principals WHERE id=? AND role='consul' AND status='admitted'",
+    if admin or c.execute("SELECT 1 FROM principals WHERE id=? AND role IN ('senator','consul') AND status='admitted'",
                           (actor['id'],)).fetchone():
       return
     if project and project['pm_principal_id'] == actor['id']:

@@ -24,6 +24,18 @@ log = logging.getLogger(__name__)
 
 HANDLE_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}$')
 RESERVED_HANDLES = {'owner', 'admin', 'lyra', 'system'}
+ROLE_TIERS = ('member', 'senator', 'consul', 'owner')
+POLICY_TEXT_LIMIT = 32768
+
+
+def is_senator(actor):
+  return bool(actor and actor['status'] == 'admitted' and actor['role'] in ('senator', 'consul'))
+
+
+def can_read_all(actor, is_admin):
+  return is_admin or is_senator(actor)
+
+
 MODES = ('queue', 'jump')
 STATUS_KEYS = ('model', 'effort', 'context_pct', 'busy', 'attached', 'version', 'gate', 'activity')
 ACTIVITY_STATES = ('busy', 'idle', 'waiting_input', 'unknown')
@@ -360,6 +372,83 @@ class RegistryMixin:
 
   # --- senate & consul -----------------------------------------------------
 
+  def senators_view(self):
+    return [self.agent_view(p) for p in self.db.all(
+      "SELECT * FROM principals WHERE kind='agent' AND status='admitted' AND role IN ('senator','consul') "
+      "ORDER BY display_name COLLATE NOCASE, id")]
+
+  def set_senator(self, pid, appoint):
+    with self.db.tx() as c:
+      agent = c.execute("SELECT role, status FROM principals WHERE id=? AND kind='agent'", (pid,)).fetchone()
+      if not agent:
+        raise ApiError(404, 'no_principal', 'unknown agent')
+      if agent['status'] != 'admitted':
+        raise ApiError(409, 'not_admitted', 'agent must be admitted')
+      if not appoint and agent['role'] == 'consul':
+        raise ApiError(409, 'consul_active', 'dismiss or replace the acting Consul first')
+      role = 'senator' if appoint else None
+      if agent['role'] != 'consul' and agent['role'] != role:
+        c.execute('UPDATE principals SET role=? WHERE id=?', (role, pid))
+        self.events.append(c, 'principal', id=pid, action='senator_appointed' if appoint else 'senator_removed')
+      result = self.senators_view()
+    self.events.notify()
+    return {'senators': result}
+
+  def role_policies(self, tiers):
+    marks = ','.join('?' for _ in tiers)
+    rows = self.db.all('SELECT rp.*, p.handle, p.display_name FROM role_policies rp '
+                       'LEFT JOIN principals p ON p.id=rp.updated_by_principal_id '
+                       f'WHERE rp.role IN ({marks})', tiers)
+    policies = {}
+    for row in rows:
+      policy = dict(row)
+      editor = {'handle': policy.pop('handle'), 'display_name': policy.pop('display_name')}
+      policy['updated_by'] = editor if policy['updated_by_principal_id'] is not None else None
+      policies[policy['role']] = policy
+    return [policies[role] for role in tiers]
+
+  def my_roles(self, actor, is_admin):
+    with self.db.lock:
+      tier = 'member'
+      if is_admin:
+        tier = 'owner'
+      else:
+        row = self.db.one('SELECT role, status FROM principals WHERE id=?', (actor['id'],))
+        if not row or row['status'] != 'admitted':
+          raise ApiError(401, 'bad_token', 'agent is no longer admitted')
+        if is_senator(row):
+          tier = row['role']
+      tiers = ROLE_TIERS[:ROLE_TIERS.index(tier) + 1]
+      return {'effective_roles': list(tiers), 'role_policies': self.role_policies(tiers)}
+
+  def save_role_policy(self, actor, role, data):
+    if role not in ROLE_TIERS:
+      raise ApiError(422, 'bad_role', 'unknown role tier')
+    for field in ('info', 'charter'):
+      value = data.get(field)
+      if not isinstance(value, str) or len(value) > POLICY_TEXT_LIMIT:
+        raise ApiError(422, 'bad_role_policy', f'{field} must be text of up to {POLICY_TEXT_LIMIT} characters')
+      try:
+        value.encode('utf-8')
+      except UnicodeEncodeError:
+        raise ApiError(422, 'bad_role_policy', f'{field} must be valid Unicode') from None
+    expected = data.get('expected_updated_at')
+    if 'expected_updated_at' in data and (type(expected) not in (int, float) or not 0 <= expected < 1e20):
+      raise ApiError(422, 'bad_role_policy', 'expected_updated_at must be a finite timestamp')
+    with self.db.tx() as c:
+      old = c.execute('SELECT info, charter, updated_at FROM role_policies WHERE role=?', (role,)).fetchone()
+      if (data['info'], data['charter']) == (old['info'], old['charter']):
+        return {'role_policy': self.role_policies((role,))[0]}
+      if expected is not None and expected != old['updated_at']:
+        raise ApiError(409, 'role_policy_conflict', 'this role policy has changed', updated_at=old['updated_at'])
+      updated_at = max(self.now(), math.nextafter(old['updated_at'], math.inf))
+      c.execute('UPDATE role_policies SET info=?, charter=?, updated_at=?, updated_by_principal_id=? WHERE role=?',
+                (data['info'], data['charter'], updated_at, actor['id'], role))
+      self.events.append(c, 'role_policy', role=role, action='updated')
+      policy = self.role_policies((role,))[0]
+    self.events.notify()
+    return {'role_policy': policy}
+
   def consul_view(self):
     row = self.db.one(
       "SELECT * FROM principals WHERE kind='agent' AND status='admitted' AND role='consul' LIMIT 1"
@@ -369,7 +458,7 @@ class RegistryMixin:
   def appoint_consul(self, principal_id):
     with self.db.tx() as c:
       if principal_id is None:
-        c.execute("UPDATE principals SET role=NULL WHERE role='consul'")
+        c.execute("UPDATE principals SET role='senator' WHERE role='consul'")
         self.events.append(c, 'principal', id=None, action='consul_dismissed')
         row = None
       else:
@@ -379,7 +468,7 @@ class RegistryMixin:
           raise ApiError(404, 'no_principal', 'unknown agent')
         if p['status'] != 'admitted':
           raise ApiError(409, 'not_admitted', 'only an admitted agent may serve as Consul')
-        c.execute("UPDATE principals SET role=NULL WHERE role='consul'")
+        c.execute("UPDATE principals SET role='senator' WHERE role='consul' AND id!=?", (principal_id,))
         c.execute("UPDATE principals SET role='consul' WHERE id=?", (principal_id,))
         self.events.append(c, 'principal', id=principal_id, action='consul_appointed')
         row = c.execute('SELECT * FROM principals WHERE id=?', (principal_id,)).fetchone()
@@ -1316,7 +1405,7 @@ class RegistryMixin:
     return {'control': self._agent_control_view(principal['id'])}
 
   def consul_agent_controls(self, actor, is_admin):
-    self._require_consul_or_admin(actor, is_admin, 'only Owner or Consul may view agent controls')
+    self._require_senator_or_admin(actor, is_admin, 'Senate access required to view agent controls')
     rows = self.db.all("SELECT * FROM principals WHERE kind='agent' ORDER BY status, display_name")
     agents = []
     for p in rows:
@@ -1332,7 +1421,7 @@ class RegistryMixin:
     return {'agents': agents}
 
   def consul_wake_agent(self, actor, is_admin, target_ident, reason=None):
-    self._require_consul_or_admin(actor, is_admin, 'only Owner or Consul may wake agents')
+    self._require_senator_or_admin(actor, is_admin, 'Senate access required to wake agents')
     clean_reason = _clip(reason, 240)
     ident = str(target_ident or '').strip()
     if ident.isdigit():
@@ -1364,15 +1453,15 @@ class RegistryMixin:
       'triggered_at': now,
     }
 
-  # --- Senate servers topology (Owner + Consul RBAC) -----------------------
+  # --- Senate server topology ---------------------------------------------
 
-  def _require_consul_or_admin(self, actor, is_admin, msg='restricted to Owner or Consul'):
-    if not (is_admin or (actor and actor['role'] == 'consul' and actor['status'] == 'admitted')):
+  def _require_senator_or_admin(self, actor, is_admin, msg):
+    if not (is_admin or is_senator(actor)):
       raise ApiError(403, 'forbidden', msg)
 
   def _require_servers_access(self, actor, is_admin):
-    if not (is_admin or (actor and actor['role'] == 'consul' and actor['status'] == 'admitted')):
-      raise ApiError(403, 'servers_forbidden', 'only Owner or Consul may access server topology')
+    if not (is_admin or is_senator(actor)):
+      raise ApiError(403, 'servers_forbidden', 'Senate access required for server topology')
 
   def _clean_server(self, data, slug_required=True):
     if not isinstance(data, dict):

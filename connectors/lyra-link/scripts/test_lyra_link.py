@@ -968,6 +968,19 @@ class StatusTests(unittest.TestCase):
 
 class ClientTests(unittest.TestCase):
 
+  def test_role_and_conversation_read_helpers(self):
+    api = client.Client('http://127.0.0.1:8740', token='fixture')
+    with patch.object(api, 'request') as request:
+      for call, path in [
+          (api.my_roles, '/me/roles'), (api.conversations, '/conversations'),
+          (lambda: api.conversation_messages(8), '/conversations/8/messages'),
+          (lambda: api.conversation_messages(8, around=3, limit=12), '/conversations/8/messages?around=3&limit=12'),
+          (lambda: api.search_messages('a & b', conversation_id=8, limit=2), '/messages/search?q=a+%26+b&conversation_id=8&limit=2'),
+          (lambda: api.message_location(34), '/messages/34/location')]:
+        with self.subTest(path=path):
+          self.assertIs(call(), request.return_value)
+          request.assert_called_with('GET', '/api/v1' + path)
+
   def test_plain_http_only_to_loopback(self):
     self.assertEqual(client.check_url('http://127.0.0.1:8740/'), 'http://127.0.0.1:8740')
     client.check_url('https://lyra.example')

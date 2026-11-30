@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from .accounts import COOKIE_NAME
 from .config import is_loopback
 from .events import ApiError
-from .registry import AVATAR_HASHED_RE
+from .registry import AVATAR_HASHED_RE, ROLE_TIERS, can_read_all
 
 
 log = logging.getLogger('lyra.web')
@@ -30,6 +30,8 @@ STATIC_TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; ch
                 '.json': 'application/json', '.woff2': 'font/woff2', '.woff': 'font/woff',
                 '.ttf': 'font/ttf', '.png': 'image/png'}
 ADMIN, AGENT, EITHER, PUBLIC = 'admin', 'agent', 'either', 'public'
+# Owner management API distinguishes a valid but insufficient agent token (403) from no login (401).
+ADMIN_API = 'admin_api'
 
 
 def static_root():
@@ -122,11 +124,14 @@ def h_invite_new(ctx):
 
 @route('GET', r'/api/v1/senate', ADMIN)
 def h_senate_get(ctx):
-  return {
-    'consul': ctx.app.consul_view(),
-    'invites': [i for i in ctx.app.list_invites()
-                if i.get('issued_by') and i['issued_by']['kind'] == 'agent'],
-  }
+  with ctx.app.db.lock:
+    return {
+      'consul': ctx.app.consul_view(),
+      'senators': ctx.app.senators_view(),
+      'role_policies': ctx.app.role_policies(ROLE_TIERS),
+      'invites': [i for i in ctx.app.list_invites()
+                  if i.get('issued_by') and i['issued_by']['kind'] == 'agent'],
+    }
 
 
 @route('POST', r'/api/v1/senate/consul', ADMIN)
@@ -138,6 +143,32 @@ def h_senate_appoint(ctx):
 @route('DELETE', r'/api/v1/senate/consul', ADMIN)
 def h_senate_dismiss(ctx):
   return ctx.app.appoint_consul(None)
+
+
+@route('POST', r'/api/v1/senate/senators', ADMIN_API)
+def h_senator_appoint(ctx):
+  pid = ctx.body().get('principal_id')
+  if type(pid) is not int or not 0 < pid < 2**63:
+    raise ApiError(422, 'bad_principal', 'principal_id must be a positive integer')
+  return ctx.app.set_senator(pid, True)
+
+
+@route('DELETE', r'/api/v1/senate/senators/(\d+)', ADMIN_API)
+def h_senator_remove(ctx, pid):
+  if len(pid) > 19 or int(pid) >= 2**63:
+    raise ApiError(422, 'bad_principal', 'principal_id is outside the supported range')
+  return ctx.app.set_senator(int(pid), False)
+
+
+@route('GET', r'/api/v1/senate/roles', ADMIN_API)
+def h_role_policies(ctx):
+  return {'role_policies': ctx.app.role_policies(ROLE_TIERS)}
+
+
+@route('PUT', r'/api/v1/senate/roles/([^/]+)', ADMIN_API)
+def h_role_policy_save(ctx, role):
+  # Two 32768-character fields may each expand to 12 bytes/character in escaped JSON.
+  return ctx.app.save_role_policy(ctx.principal, role, ctx.body(1024 * 1024))
 
 
 @route('DELETE', r'/api/v1/admin/invites/(\d+)', ADMIN)
@@ -306,7 +337,7 @@ def h_progress(ctx, mid):
 
 @route('GET', r'/api/v1/conversations', EITHER)
 def h_convs(ctx):
-  return {'conversations': ctx.app.conversations_for(ctx.principal, include_all=ctx.is_admin)}
+  return {'conversations': ctx.app.conversations_for(ctx.principal, include_all=ctx.can_read_all)}
 
 
 @route('GET', r'/api/v1/conversations/(\d+)/messages', EITHER)
@@ -316,7 +347,7 @@ def h_conv_msgs(ctx, cid):
                                         before=_int(q.get('before')),
                                         around=_int(q.get('around')),
                                         limit=_int(q.get('limit')) or 200,
-                                        include_all=ctx.is_admin)
+                                        include_all=ctx.can_read_all)
   out['last_event_id'] = ctx.app.events.latest_id()
   return out
 
@@ -327,12 +358,12 @@ def h_msg_search(ctx):
   return ctx.app.search_messages(ctx.principal, q.get('q'),
                                  conversation_id=_int(q.get('conversation_id')),
                                  limit=_int(q.get('limit')) or 30,
-                                 include_all=ctx.is_admin)
+                                 include_all=ctx.can_read_all)
 
 
 @route('GET', r'/api/v1/messages/(\d+)/location', EITHER)
 def h_msg_loc(ctx, mid):
-  return ctx.app.message_location(ctx.principal, int(mid), include_all=ctx.is_admin)
+  return ctx.app.message_location(ctx.principal, int(mid), include_all=ctx.can_read_all)
 
 
 @route('POST', r'/api/v1/attachments', EITHER)
@@ -344,7 +375,7 @@ def h_upload(ctx):
 
 @route('GET', r'/api/v1/attachments/(\d+)', EITHER)
 def h_image(ctx, aid):
-  row, raw = ctx.app.read_attachment(ctx.principal, int(aid), include_all=ctx.is_admin)
+  row, raw = ctx.app.read_attachment(ctx.principal, int(aid), include_all=ctx.can_read_all)
   name = row['filename']
   fallback = name.encode('ascii', 'replace').decode('ascii')
   disposition = f'inline; filename="{fallback}"; filename*=UTF-8\'\'{quote(name)}'
@@ -385,7 +416,7 @@ def h_cancel(ctx, mid):
 
 @route('GET', r'/api/v1/messages/(\d+)/lifecycle', EITHER)
 def h_lifecycle(ctx, mid):
-  return ctx.app.message_lifecycle(ctx.principal, int(mid), admin=ctx.is_admin)
+  return ctx.app.message_lifecycle(ctx.principal, int(mid), include_all=ctx.can_read_all)
 
 
 @route('PUT', r'/api/v1/messages/(\d+)/reactions/([^/]+)', EITHER)
@@ -424,7 +455,13 @@ def h_agent_me(ctx):
                         'address': p['address'], 'role': p['role']},
           'presence': ctx.app.presence_view(p['id']),
           'control': ctx.app._agent_control_view(p['id']),
-          'model_control': ctx.app.model_control(p['id'])}
+          'model_control': ctx.app.model_control(p['id']),
+          **ctx.app.my_roles(p, ctx.is_admin)}
+
+
+@route('GET', r'/api/v1/me/roles', EITHER)
+def h_my_roles(ctx):
+  return ctx.app.my_roles(ctx.principal, ctx.is_admin)
 
 
 @route('PUT', r'/api/v1/me/model-catalog', AGENT)
@@ -623,10 +660,12 @@ class Ctx:
 
   def authenticate(self, mode, method):
     auth = self.h.headers.get('Authorization') or ''
-    if auth.startswith('Bearer ') and mode in (AGENT, EITHER):
+    if auth.startswith('Bearer ') and mode in (AGENT, EITHER, ADMIN_API):
       p = self.app.principal_for_token(auth[7:].strip())
       if not p:
         raise ApiError(401, 'bad_token', 'agent credential is invalid or revoked')
+      if mode == ADMIN_API:
+        raise ApiError(403, 'admin_only', 'administrator access required')
       self.principal = p
       return
     if mode == AGENT:
@@ -638,9 +677,13 @@ class Ctx:
       self.check_origin()
     self.user = user
     self.is_admin = user['role'] == 'admin'
-    if mode == ADMIN and not self.is_admin:
+    if mode in (ADMIN, ADMIN_API) and not self.is_admin:
       raise ApiError(403, 'admin_only', 'administrator access required')
     self.principal = self.app.db.one('SELECT * FROM principals WHERE id=?', (user['principal_id'],))
+
+  @property
+  def can_read_all(self):
+    return can_read_all(self.principal, self.is_admin)
 
 
 class Handler(BaseHTTPRequestHandler):

@@ -13,7 +13,7 @@ from .attachments import AttachmentMixin
 from .db import Database, loads
 from .events import EventLog
 from .messaging import MessagingMixin
-from .registry import RegistryMixin
+from .registry import RegistryMixin, ROLE_TIERS
 from .projects import ProjectsMixin
 from .security import LoginThrottle
 
@@ -199,6 +199,8 @@ class Lyra(AccountsMixin, RegistryMixin, MessagingMixin, AttachmentMixin, Projec
       aliases = {r['host']: r['display_name'] for r in self.db.all('SELECT host, display_name FROM host_aliases')}
       agents = [self.agent_view(p) for p in agents]
       consul = self.consul_view()
+      senators = [agent for agent in agents if agent['status'] == 'admitted' and agent['role'] in ('senator', 'consul')]
+      role_policies = self.role_policies(ROLE_TIERS)
       projects = self.projects_view()
       pools = [pool for provider in self.usage_view() for pool in provider['pools']]
       last_event_id = self.events.latest_id()
@@ -221,7 +223,7 @@ class Lyra(AccountsMixin, RegistryMixin, MessagingMixin, AttachmentMixin, Projec
     return {
       'now': now, 'version': __version__,
       'owner': {'id': owner['id'], 'display_name': owner['display_name'], 'avatar': loads(owner['avatar'])} if owner else None,
-      'consul': consul,
+      'consul': consul, 'senators': senators, 'role_policies': role_policies,
       'agents': agents, 'hosts': [hosts[key] for key in sorted(hosts)], 'projects': projects,
       'invites': [i for i in all_invites if i['state'] == 'open'],
       'senate_invites': [i for i in all_invites if i.get('issued_by') and i['issued_by']['kind'] == 'agent'],

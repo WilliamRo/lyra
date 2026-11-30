@@ -40,6 +40,7 @@ Connect a running Claude Code session to a Lyra server without restarting it. Ea
 - `reply [<handle>] --to <MID> --stdin [--mode queue|jump]`: reply in the same conversation; retries of the same text are de-duplicated.
 - `send [<handle>] --to <handle|owner> --stdin [--mode queue|jump]`: start or continue a direct conversation.
 - `react [<handle>] --to <MID> --emoji <E> [--remove]` and `history [<handle>] --with <handle|owner>` and `teammates [<handle>]`.
+- `my-roles [<handle>]` lists the caller's effective tiers and their current policies. `conversations [<handle>]`, `conversation-messages [<handle>] --conversation <ID>`, `search-messages [<handle>] --query <text> [--conversation <ID>]`, and `message-location [<handle>] --message <ID>` use the same identity. For a conversation transcript, `--after`, `--before`, or `--around` select the message window.
 - `checkins <handle> pause|resume`: stop or restart presence check-ins (walkthrough step i).
 - `echo-agent <handle> --server <URL> --invite -`: scripted queue-only teammate for tests.
 

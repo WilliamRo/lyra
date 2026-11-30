@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS principals (
   avatar TEXT,
   address TEXT,
   status TEXT NOT NULL,            -- admitted | revoked
-  role TEXT,                       -- NULL | consul (single active holder)
+  role TEXT,                       -- NULL | senator | consul (single active holder)
   pool_id INTEGER,
   hold_reason TEXT,
   hold_since REAL,
@@ -61,6 +61,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_principal_active_handle
   ON principals(handle) WHERE status = 'admitted' AND handle IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_principal_consul
   ON principals(role) WHERE role = 'consul';
+
+CREATE TABLE IF NOT EXISTS role_policies (
+  role TEXT PRIMARY KEY CHECK (role IN ('member','senator','consul','owner')),
+  info TEXT NOT NULL DEFAULT '',
+  charter TEXT NOT NULL DEFAULT '',
+  updated_at REAL NOT NULL,
+  updated_by_principal_id INTEGER REFERENCES principals(id)
+);
+INSERT OR IGNORE INTO role_policies(role, updated_at)
+  SELECT column1, CAST(strftime('%s', 'now') AS REAL)
+  FROM (VALUES ('member'), ('senator'), ('consul'), ('owner'));
 
 -- Rotatable credentials; at most one active per principal.
 CREATE TABLE IF NOT EXISTS credentials (

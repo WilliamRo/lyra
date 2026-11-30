@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Stage 5H governance (schema v9).** The Owner can appoint multiple Senators and edit each tier's info and charter. Consuls retain Senator standing when replaced or dismissed. Senators and Consuls can read conversations across the instance and manage servers, wake agents and manage projects. Conversation membership still governs posting and reactions. Role-policy reads follow the caller's tier.
+
 - Schema v4 adds pinned conversations, per-reader unread counts, live message progress, avatars, host telemetry, pool subscription details and project/task APIs. The connector now reports host statistics and supports the `progress` command. The server serves the bundled KaTeX assets from nested paths.
 
 - **Skill export:** `scripts/export_claude_skill.py` rewrites Markdown links that leave `connectors/lyra-link/` (for example `../../docs/DESIGN.md`) to GitHub URLs, so the exported copy has no broken links; `--ref` selects the branch or tag. Covered by new tests in `scripts/` (`python3 -B -m unittest discover -s scripts -p "test_*.py"`).
