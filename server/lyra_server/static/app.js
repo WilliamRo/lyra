@@ -2405,7 +2405,8 @@ $('msg-menu').addEventListener('keydown', (ev) => {
   if (ev.key === 'Escape') { ev.preventDefault(); closeMsgMenu(true); }
   else if (ev.key === 'ArrowDown') { ev.preventDefault(); items[(i + 1) % items.length].focus(); }
   else if (ev.key === 'ArrowUp') { ev.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
-  else if (ev.key === 'Tab') closeMsgMenu(false);
+  // Tab never moves focus on this board (it is blocked before this runs), so it leaves the menu open too:
+  // closing it would strand focus on a hidden item.
 });
 document.addEventListener('pointerdown', (ev) => {
   if (!ev.target.closest('#msg-menu') && !ev.target.closest('.msg-more')) closeMsgMenu(false);
@@ -3205,7 +3206,7 @@ function reactionRow(m) {
 // Hover (and focus) actions: the quick thumbs up and the message menu. Absent where reacting is refused.
 function msgTools(m) {
   if (!MOD.rx) return null;
-  return MOD.rx.tools({ canReact: B.canReact(S.conv, m), emoji: B.QUICK_EMOJI,
+  return MOD.rx.tools({ canReact: B.canReact(S.conv, m), menu: !!B.messageRef(m), emoji: B.QUICK_EMOJI,
     mine: B.hasReacted(shownReactions(m), viewer().id, B.QUICK_EMOJI),
     onQuick: () => toggleReaction(m, B.QUICK_EMOJI), onMore: (ev) => openMsgMenu(ev, m), moreIcon: icon('more', 16) });
 }
@@ -3366,7 +3367,7 @@ function onMsgKey(ev, m) {
   if (ev.target === row) {
     if (ev.key === 'Enter' || ev.key === ' ') {
       ev.preventDefault();
-      if (B.canReact(S.conv, m) || canReply(m)) openMsgMenu(ev, m);
+      if (B.messageRef(m)) openMsgMenu(ev, m);         // every stored message has a menu (at least its ID)
       return;
     }
     if (ev.key === 'ArrowRight') {
@@ -3423,7 +3424,7 @@ function onMsgContextMenu(ev, m) {
   // A selection, a link or an image keeps the browser's own menu (copy, open link, save image).
   const sel = window.getSelection && window.getSelection();
   if (ev.type === 'contextmenu' && ((sel && !sel.isCollapsed) || (ev.target.closest && ev.target.closest('a, img')))) return;
-  if (!B.canReact(S.conv, m) && !canReply(m)) return;
+  if (!B.messageRef(m)) return;                        // a message still sending has no menu yet
   openMsgMenu(ev, m);
 }
 
@@ -3447,6 +3448,16 @@ function openMsgMenu(ev, m) {
     menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'reply',
       onclick: () => { closeMsgMenu(false); startReply(cur); } }, h('span', { class: 'ctx-label', text: 'Reply' })));
   }
+  // Task #17: every stored message shows its ID ("#1033", tabular) as the last item; activating it copies
+  // the ID and the item says "Copied" for a moment (the menu stays open; Escape or a click outside closes it).
+  const ref = B.messageRef(cur);
+  if (ref) {
+    if (menu.firstChild) menu.append(h('div', { class: 'ctx-sep', role: 'separator' }));
+    const label = h('span', { class: 'ctx-label', text: 'Copy ID' });
+    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'copy-id',
+      title: `Copy ${ref}`, onclick: () => copyMessageRef(ref, label) },
+    label, h('span', { class: 'ctx-id tnum', text: ref })));
+  }
   if (!menu.firstChild) return;
   const more = document.querySelector(`#messages .msg[data-msg-id="${CSS.escape(String(m.id))}"] .msg-more`);
   if (more) more.setAttribute('aria-expanded', 'true');
@@ -3458,6 +3469,14 @@ function openMsgMenu(ev, m) {
   menu.style.left = Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8)) + 'px';
   menu.style.top = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8)) + 'px';
   menu.querySelector('[role="menuitem"]').focus();
+}
+
+async function copyMessageRef(ref, label) {
+  clearTimeout(S.copyIdTimer);
+  const ok = await copyText(ref);
+  label.textContent = ok ? 'Copied' : 'Copy failed';
+  $('msg-menu-status').textContent = ok ? `Copied ${ref}` : `Could not copy ${ref}`;
+  S.copyIdTimer = setTimeout(() => { label.textContent = 'Copy ID'; $('msg-menu-status').textContent = ''; }, 1600);
 }
 
 function closeMsgMenu(restoreFocus) {

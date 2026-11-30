@@ -799,7 +799,8 @@
       q('.msg-body', cross).dispatchEvent(ctx);
       ok(ctx.defaultPrevented && !q('#msg-menu').hidden, 'menu opened');
       const items = qa('#msg-menu [role="menuitem"]');
-      ok(items.map((i) => i.dataset.act).join() === 'react,reply', 'items ' + items.map((i) => i.dataset.act).join());
+      ok(items.map((i) => i.dataset.act).join() === 'react,reply,copy-id', 'items ' + items.map((i) => i.dataset.act).join());
+      ok(q('#msg-menu .ctx-id').textContent === '#' + cross.dataset.msgId, 'Task #17: the ID trails Copy ID');
       ok(items[0].textContent.indexOf('React with ' + UP) !== -1 && document.activeElement === items[0], 'first item focused');
       ok(q('.msg-more', cross).getAttribute('aria-expanded') === 'true', 'the actions button reports the open menu');
       key(items[0], 'ArrowDown');
@@ -864,7 +865,7 @@
       await rxHook('kimi', id, PARTY, true);
       await until(() => !q('.rx-row', msgByText('Cross-check: the CSP checklist')), 4000, 'cleanup');
     });
-    await step('reactions: a read-only agent DM shows pills without actions or a menu', async () => {
+    await step('reactions: a read-only agent DM shows pills without reacting; its menu only copies the ID', async () => {
       let row = null;
       const t = q('.conv-group-toggle', group('team'));
       if (t.getAttribute('aria-expanded') === 'false') { t.click(); await wait(50); }
@@ -879,10 +880,15 @@
       const m = await until(() => plain().find((x) => q('.rx-pill', x)), 4000, 'pill in the agent DM');
       const pill = q('.rx-pill', m);
       ok(pill.getAttribute('aria-disabled') === 'true' && pill.title === UP + ' Dario', 'read-only pill ' + pill.title);
-      ok(!q('#messages .msg-tools'), 'no quick actions anywhere');
+      ok(!q('#messages .rx-quick'), 'no quick reaction anywhere');
+      ok(qa('.msg-tool', m).map((b) => b.dataset.act).join() === 'more', 'only Message actions (Task #17: the ID)');
       const ctx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 });
       q('.bubble', m).dispatchEvent(ctx);
-      ok(!ctx.defaultPrevented && q('#msg-menu').hidden, 'no message menu');
+      ok(ctx.defaultPrevented && !q('#msg-menu').hidden, 'the message menu opens');
+      ok(qa('#msg-menu [role="menuitem"]').map((i) => i.dataset.act).join() === 'copy-id', 'with the ID only, no react or reply');
+      ok(q('#msg-menu .ctx-id').textContent === '#' + m.dataset.msgId, 'the ID ' + q('#msg-menu .ctx-id').textContent);
+      key(q('#msg-menu [role="menuitem"]'), 'Escape');
+      ok(q('#msg-menu').hidden, 'Escape closes it');
       pill.click();
       await wait(300);
       ok(!(await requests(rxPath(Number(m.dataset.msgId), UP))).length, 'a click sends nothing');

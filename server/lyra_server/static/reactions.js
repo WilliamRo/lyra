@@ -5,7 +5,9 @@
 //       opts: { viewerId, canReact, onToggle(emoji) }; a pill is a toggle button (aria-pressed for the
 //       viewer's own reaction, title listing who reacted); read-only threads get aria-disabled pills
 //   LyraReactions.tools(opts)            -> <div.msg-tools> (quick emoji and "Message actions"), or null
-//       opts: { canReact, mine, emoji, onQuick(), onMore(event), moreIcon: Node }
+//       opts: { canReact, menu, mine, emoji, onQuick(), onMore(event), moreIcon: Node }; where reacting is
+//       refused but the message has a menu (menu: true, e.g. its ID in a read-only thread), only
+//       "Message actions" is drawn
 //   LyraReactions.paint(bubble, row, tools) -> swaps the row and tools in place (row before .msg-foot) and
 //       keeps keyboard focus on the same pill or action
 (function (root) {
@@ -48,18 +50,21 @@
 
   function tools(opts) {
     var o = opts || {};
-    if (!o.canReact) return null;
-    var emoji = o.emoji || LB.QUICK_EMOJI;
-    var say = o.mine ? 'Remove your ' + emoji : 'React with ' + emoji;
-    var quick = el('button', { type: 'button', class: 'msg-tool rx-quick', 'data-act': 'react',
-      'aria-pressed': String(!!o.mine), 'aria-label': say, title: say },
-    [el('span', { 'aria-hidden': 'true', text: emoji })]);
-    if (o.onQuick) quick.addEventListener('click', function () { o.onQuick(); });
+    if (!o.canReact && !o.menu) return null;
+    var quick = null;
+    if (o.canReact) {
+      var emoji = o.emoji || LB.QUICK_EMOJI;
+      var say = o.mine ? 'Remove your ' + emoji : 'React with ' + emoji;
+      quick = el('button', { type: 'button', class: 'msg-tool rx-quick', 'data-act': 'react',
+        'aria-pressed': String(!!o.mine), 'aria-label': say, title: say },
+      [el('span', { 'aria-hidden': 'true', text: emoji })]);
+      if (o.onQuick) quick.addEventListener('click', function () { o.onQuick(); });
+    }
     var more = el('button', { type: 'button', class: 'msg-tool msg-more', 'data-act': 'more', 'aria-label': 'Message actions',
       title: 'Message actions', 'aria-haspopup': 'menu', 'aria-expanded': 'false' },
     [o.moreIcon || el('span', { 'aria-hidden': 'true', text: '…' })]);
     if (o.onMore) more.addEventListener('click', function (ev) { o.onMore(ev); });
-    return el('div', { class: 'msg-tools' }, [quick, more]);
+    return el('div', { class: 'msg-tools' }, quick ? [quick, more] : [more]);
   }
 
   function direct(parent, cls) {

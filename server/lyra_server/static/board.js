@@ -56,6 +56,7 @@
 //   LyraBoard.currentWork(task)          -> { summary, at, kind } from task.current_work, or null
 //   LyraBoard.patchReactions(msgs, messageId, reactions) -> a new list with that message's reactions replaced
 //   LyraBoard.canReact(conv, msg)        -> the viewer may add or remove reactions on this message
+//   LyraBoard.messageRef(msg)            -> "#1033" for a message the server has stored, else null (Task #17)
 //   LyraBoard.reactionPath(messageId, emoji) / reactionProbeQuery(messageId)
 (function (root) {
   'use strict';
@@ -877,6 +878,14 @@
     return !!(conv && msg && !conv.read_only && conv.kind !== 'agent_agent' && msg.id != null && !msg.local);
   }
 
+  // The id a message is referred to by ("#1033", the same form as #id chips in bodies). A message that is
+  // still sending, failed to send or was never stored has no id to show.
+  function messageRef(msg) {
+    if (!msg || msg.local || msg.id == null) return null;
+    var n = Number(msg.id);
+    return Number.isInteger(n) && n > 0 ? '#' + n : null;
+  }
+
   function reactionPath(messageId, emoji) {
     return '/api/v1/messages/' + encodeURIComponent(String(messageId)) + '/reactions/' + encodeURIComponent(emoji);
   }
@@ -1071,6 +1080,7 @@
     controlStep: controlStep,
     patchReactions: patchReactions,
     canReact: canReact,
+    messageRef: messageRef,
     reactionPath: reactionPath,
     reactionProbeQuery: reactionProbeQuery,
     TEAM_PAGE_SIZE: TEAM_PAGE_SIZE,

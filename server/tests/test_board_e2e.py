@@ -1322,6 +1322,106 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  # --- Task #17: the message's ID in the message menu ---------------------------------------------
+
+  def test_message_menu_shows_and_copies_the_message_id(self):
+    h = self.board.history
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      chrome.grant(self.proxy.base, ['clipboardReadWrite', 'clipboardSanitizedWrite'])
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                      timeout=20)
+      acts = "[...document.querySelectorAll('#msg-menu [role=\"menuitem\"]')].map((i) => i.dataset.act).join()"
+      ref = "document.querySelector('#msg-menu .ctx-id').textContent"
+      label = "document.querySelector('#msg-menu [data-act=\"copy-id\"] .ctx-label').textContent"
+
+      def open_menu(mid):
+        # Scroll first (scrolling the thread closes the menu, as a reader's scroll would), then right-click.
+        bubble = f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .bubble')"
+        chrome.eval(f"{bubble}.scrollIntoView({{ block: 'center' }}), true")
+        time.sleep(0.25)
+        chrome.eval(f"(() => {{ const b = {bubble}; const r = b.getBoundingClientRect();"
+                    " b.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true,"
+                    " clientX: r.left + 20, clientY: r.top + 20 })); return true; })()")
+        chrome.wait_for("!document.getElementById('msg-menu').hidden", timeout=2)
+
+      def clipboard():
+        # The OS clipboard stores line breaks its own way (CRLF on Windows), as in the self-host test.
+        return chrome.eval("navigator.clipboard.readText()").replace('\r\n', '\n')
+
+      # i. Kimi's DM. Kimi's message: React, Reply, then the ID. The owner's own message: no Reply, the ID still.
+      self.open_chat(chrome, 'Kimi', ready=f"!!document.querySelector('#messages .msg[data-msg-id=\"{h['cross']}\"]')")
+      open_menu(h['cross'])
+      self.assertEqual(chrome.eval(acts), 'react,reply,copy-id')
+      self.assertEqual(chrome.eval(ref), f"#{h['cross']}")
+      self.assertEqual(chrome.eval("getComputedStyle(document.querySelector('#msg-menu .ctx-id')).fontVariantNumeric"), 'tabular-nums')
+      self.assertTrue(chrome.eval("!!document.querySelector('#msg-menu [data-act=\"reply\"] + .ctx-sep + [data-act=\"copy-id\"]')"),
+                      'one quiet separator, then the ID')
+      # Keyboard only: arrows reach Copy ID, Tab never moves focus, Enter copies.
+      self.raw(chrome, 'ArrowDown', 'ArrowDown', 40)
+      self.raw(chrome, 'ArrowDown', 'ArrowDown', 40)
+      self.assertEqual(chrome.eval("document.activeElement.dataset.act"), 'copy-id')
+      self.press_tab(chrome)
+      self.assertEqual(chrome.eval("document.activeElement.dataset.act"), 'copy-id', 'Tab stays put')
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for(f"{label} === 'Copied'", timeout=3)
+      self.assertEqual(clipboard(), f"#{h['cross']}")
+      self.assertEqual(chrome.eval("document.getElementById('msg-menu-status').textContent"), f"Copied #{h['cross']}")
+      self.assertFalse(chrome.eval("document.getElementById('msg-menu').hidden"), 'the menu stays for the confirmation')
+      chrome.wait_for(f"{label} === 'Copy ID'", timeout=3)
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      self.assertTrue(chrome.eval("document.getElementById('msg-menu').hidden"))
+      open_menu(h['reply'])                                   # the owner's own message
+      self.assertEqual(chrome.eval(acts), 'react,copy-id')
+      self.assertEqual(chrome.eval(ref), f"#{h['reply']}")
+      chrome.eval("document.querySelector('#msg-menu [data-act=\"copy-id\"]').click(), true")
+      chrome.wait_for(f"{label} === 'Copied'", timeout=3)
+      self.assertEqual(clipboard(), f"#{h['reply']}")
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      # ii. A read-only agent-to-agent DM: no reacting or replying, but the ID, also from "Message actions".
+      team = self.board.team_reaction
+      chrome.eval(f"openConv({team['conv']}, {{ user: true }}), true")
+      chrome.wait_for(f"S.msgsConvId === {team['conv']} && !!document.querySelector('#messages .msg[data-msg-id=\"{team['message']}\"]')",
+                      timeout=6)
+      row = f"document.querySelector('#messages .msg[data-msg-id=\"{team['message']}\"]')"
+      self.assertEqual(chrome.eval(f"[...{row}.querySelectorAll('.msg-tool')].map((b) => b.dataset.act).join()"), 'more')
+      open_menu(team['message'])
+      self.assertEqual(chrome.eval(acts), 'copy-id')
+      self.assertEqual(chrome.eval(ref), f"#{team['message']}")
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      chrome.eval(f"{row}.querySelector('.msg-more').click(), true")
+      chrome.wait_for("!document.getElementById('msg-menu').hidden", timeout=2)
+      chrome.eval("document.querySelector('#msg-menu [data-act=\"copy-id\"]').click(), true")
+      chrome.wait_for(f"{label} === 'Copied'", timeout=3)
+      self.assertEqual(clipboard(), f"#{team['message']}")
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      # iii. A group (task) chat: every message has its ID last.
+      chrome.eval(f"openConv({self.board.task_conv}, {{ user: true }}), true")
+      chrome.wait_for(f"S.msgsConvId === {self.board.task_conv} && document.querySelectorAll('#messages .msg[data-msg-id]:not(.live)').length >= 2",
+                      timeout=6)
+      ids = chrome.eval("[...document.querySelectorAll('#messages .msg[data-msg-id]:not(.live)')].map((m) => m.dataset.msgId).filter(Boolean)")
+      for mid in (ids[0], ids[-1]):
+        open_menu(mid)
+        self.assertEqual(chrome.eval(acts).split(',')[-1], 'copy-id')
+        self.assertEqual(chrome.eval(ref), f'#{mid}')
+        self.raw(chrome, 'Escape', 'Escape', 27)
+      # iv. A message that is still sending has no ID and no menu.
+      self.open_chat(chrome, 'Kimi', ready="!document.getElementById('composer').hidden")
+      self.proxy.qa.stall.append({'path': '/api/v1/messages', 'ms': 2500, 'count': 1})
+      chrome.eval("document.getElementById('compose-body').focus(), true")
+      chrome.send('Input.insertText', {'text': 'Still sending'})
+      chrome.eval("document.getElementById('composer').requestSubmit(), true")
+      chrome.wait_for("!!document.querySelector('#messages .msg.local')", timeout=3)
+      pending = chrome.eval("(() => { const b = document.querySelector('#messages .msg.local .bubble'); const r = b.getBoundingClientRect();"
+                            " const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 10, clientY: r.top + 10 });"
+                            " b.dispatchEvent(ev); return [ev.defaultPrevented, document.getElementById('msg-menu').hidden,"
+                            " !!document.querySelector('#messages .msg.local .msg-tools')]; })()")
+      self.assertEqual(pending, [False, True, False], 'the browser keeps its own menu; no tools, no ID')
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_visual_qa_screenshots(self):
     keep = os.environ.get('LYRA_QA_SHOTS')
     out = keep or tempfile.mkdtemp(prefix='lyra-shots-', dir=os.environ.get('LYRA_TEST_TMP'))

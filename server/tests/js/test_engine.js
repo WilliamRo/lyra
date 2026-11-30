@@ -1211,4 +1211,15 @@
       { summary: 'Deployed live', at: 42, kind: 'status' });
   });
 
+  test('board: a message is referred to by "#id" only once the server stored it (Task #17)', function () {
+    assert.eq(LB.messageRef({ id: 1033 }), '#1033');
+    assert.eq(LB.messageRef({ id: '7' }), '#7', 'string ids too');
+    assert.eq(LB.messageRef({ id: null, local: 'sending' }), null, 'still sending');
+    assert.eq(LB.messageRef({ id: 12, local: 'send_failed' }), null, 'a failed send has no stored id');
+    assert.eq(LB.messageRef({}), null);
+    assert.eq(LB.messageRef(null), null);
+    assert.eq(LB.messageRef({ id: 0 }), null);
+    assert.eq(LB.messageRef({ id: 'x1' }), null);
+    assert.eq(LB.messageRef({ id: 2.5 }), null);
+  });
 })(typeof window !== 'undefined' ? window : globalThis);

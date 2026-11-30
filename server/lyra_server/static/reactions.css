@@ -26,6 +26,8 @@
 .msg-tool[aria-pressed="true"] { background: var(--info-wash); color: var(--accent); }
 .msg-tool[aria-expanded="true"] { background: var(--hover); color: var(--text); }
 .ctx-emoji { width: 1.2rem; text-align: center; }
+/* Task #17: the message's ID, trailing its "Copy ID" item in the message menu. */
+.ctx-id { flex: none; color: var(--muted); font-size: .8rem; font-variant-numeric: tabular-nums; }
 
 /* Touch and narrow screens: the same 44 px targets as every other control. A pill keeps a calm 32 px
    look and gets its 44 px through an invisible hit area; the wider row gap keeps those areas apart. */

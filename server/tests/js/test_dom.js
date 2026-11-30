@@ -795,4 +795,16 @@
     assert.deep(kids(f.bubble), ['msg-body', 'rx-row', 'msg-foot', 'msg-tools']);
     got.blur();
   });
+
+  test('dom reactions: a read-only message with a menu gets only "Message actions" (Task #17)', function () {
+    assert.eq(R.tools({ canReact: false }), null, 'no menu and no reacting: nothing');
+    var opened = null;
+    var only = R.tools({ canReact: false, menu: true, onMore: function (ev) { opened = ev.type; } });
+    assert.deep(Array.prototype.map.call(only.querySelectorAll('button'), function (b) { return b.getAttribute('data-act'); }), ['more']);
+    assert.eq(only.querySelector('.msg-more').getAttribute('aria-haspopup'), 'menu');
+    only.querySelector('.msg-more').click();
+    assert.eq(opened, 'click');
+    var both = R.tools({ canReact: true, menu: true, emoji: UP });
+    assert.deep(Array.prototype.map.call(both.querySelectorAll('button'), function (b) { return b.getAttribute('data-act'); }), ['react', 'more']);
+  });
 })();
