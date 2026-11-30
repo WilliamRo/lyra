@@ -2567,6 +2567,29 @@ class WiredBoardTests(unittest.TestCase):
         finally:
           chrome.close()
 
+  def test_task_list_puts_the_most_recently_active_task_first(self):
+    # Task #33 (William): the Projects task list is ordered by latest activity (a change, a timeline line or a
+    # task-chat message), newest first, whatever the status. A task-chat message re-sorts it live.
+    o = self.board.owner
+    route = next(p for p in o.call('GET', '/api/v1/projects')['projects'] if p['name'] == 'Route audit')
+    by_title = {x['title']: x for x in route['tasks']}
+    chatty, noted = by_title['Load test on studio-linux'], by_title['Write QA checklist']
+    ids = "[...document.querySelectorAll('.tasks .task')].map((x) => Number(x.dataset.taskId))"
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      self.open_route_audit(chrome)
+      chrome.wait_for("document.querySelectorAll('.tasks .task').length >= 6", timeout=5)
+      self.assertNotEqual(chrome.eval(f"{ids}[0]"), chatty['id'])
+      # i. A message in a task's chat moves that task to the top (a chats-only refresh).
+      o.call('POST', f"/api/v1/conversations/{chatty['conversation_id']}/messages", {'body': 'Picking the load test back up'})
+      chrome.wait_for(f"{ids}[0] === {chatty['id']}", timeout=8)
+      # ii. A new timeline line on another task puts that one first, the chatty one second.
+      self.post_line('owner', noted['id'], 'Checklist draft started')
+      chrome.wait_for(f"{ids}[0] === {noted['id']} && {ids}[1] === {chatty['id']}", timeout=8)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_task_history_on_a_360_px_phone(self):
     timeline_task, _legacy = self.task_ids()
     chrome = Chrome().open_page(360, 780, mobile=True, dpr=2)

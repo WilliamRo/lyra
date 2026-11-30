@@ -287,6 +287,21 @@ function projectAvatar(p, size, opts) {
   return avatar(projectFace(p), size, Object.assign({}, opts || {}, { shape: 'square' }));
 }
 
+// A task's latest activity: its own last change (status, fields), its newest timeline line, or the newest message in
+// its task chat, whichever is latest. The board has all three, so no server change is needed (Task #33).
+function taskActivity(t) {
+  const c = t.conversation_id != null ? (S.convs || []).find((x) => x.id === t.conversation_id) : null;
+  return Math.max(t.updated_at || 0, (t.current_work && t.current_work.created_at) || 0,
+    (c && c.last && c.last.created_at) || 0, t.created_at || 0);
+}
+
+function byTaskActivity(a, b) { return taskActivity(b) - taskActivity(a) || b.id - a.id; }
+
+// Every project's task order: a chats-only refresh (a new task-chat message) repaints Projects when it changes.
+function taskOrderKey() {
+  return ((S.board && S.board.projects) || []).map((p) => (p.tasks || []).slice().sort(byTaskActivity).map((t) => t.id).join(',')).join('|');
+}
+
 function projectById(id) {
   return ((S.board && S.board.projects) || []).find((p) => p.id === id) || null;
 }
@@ -712,8 +727,10 @@ function projectFacesKey() {
 
 async function refreshWanted(want, propagate) {
   const faces = projectFacesKey();
+  const order = taskOrderKey();
   const [gotBoard, gotConvs] = await Promise.all([want.board ? loadBoard() : false, want.convs ? loadConvs() : false]);
   if (gotBoard) { renderProjects(); renderSenate(); paintProjectAvatarRow(); }
+  else if (gotConvs && taskOrderKey() !== order) renderProjects();   // Task #33: a task chat moved a task up
   // Project chat rows show the project's avatar and name from the board: a board-only reload repaints them.
   if (gotConvs || (gotBoard && projectFacesKey() !== faces)) renderConvList();
   if (gotConvs) notifyNewMessages();
@@ -5258,9 +5275,9 @@ function projectDetail(p) {
         label + (k === 'all' ? '' : ` ${counts[k] || 0}`)))),
     addButton('New task', () => openTaskDialog(p, null),
       p.members.length ? null : 'Add members before creating tasks')));
-  const closed = (s) => (s === 'done' || s === 'cancelled' ? 1 : 0);
+  // Task #33 (William): the most recently active task first, whatever its status (the filter chips narrow it).
   const tasks = p.tasks.filter((t) => tf === 'all' || t.status === tf)
-    .sort((a, b) => closed(a.status) - closed(b.status) || b.priority - a.priority || a.id - b.id);
+    .sort(byTaskActivity);
   const list = h('div', { class: 'tasks' });
   if (!tasks.length) list.append(h('p', { class: 'list-empty', text: p.tasks.length ? 'No tasks with this status.' : 'No tasks yet.' }));
   for (const t of tasks) {

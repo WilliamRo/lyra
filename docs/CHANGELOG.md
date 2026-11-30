@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Task list by latest activity (Task #33):** a project's task list now puts the most recently active task first: its latest change, timeline line or task-chat message, whatever its status (the filter chips still narrow it). A task-chat message re-sorts the list live (owner request #1687).
+
 - **Senate Governance navigation (Task #31):** a sticky table of contents beside the Governance sections, built from their headings, highlights the section you are reading; a click jumps to it and focuses its heading. On phones it is a sticky horizontal jump bar with 44 px links (owner request #1571).
 
 - **Stage 5H governance (schema v11).** The Owner can appoint multiple Senators and edit each tier's info and charter. Consuls retain Senator standing when replaced or dismissed. Senators and Consuls can read conversations across the instance and manage servers, wake agents and manage projects. Conversation membership still governs posting and reactions. Role-policy reads follow the caller's tier.
