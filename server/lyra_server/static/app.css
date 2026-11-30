@@ -384,6 +384,13 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .meter .track { height: 7px; border-radius: 4px; }
 .meter.no-label { grid-template-columns: minmax(0, 1fr) auto; }
 .meter .val { font-variant-numeric: tabular-nums; color: var(--muted); font-size: .78rem; text-align: right; white-space: nowrap; }
+/* Pool quota windows: the text ("18% left, resets 13:03 (in 1 h 34 min)") sits under a full-width bar, so a
+   long reset countdown never squeezes the bar in a narrow sidebar. */
+.meter.stacked { grid-template-columns: 5.2rem minmax(0, 1fr); row-gap: .25rem; }
+.meter.stacked > .muted { grid-row: span 2; align-self: start; }
+.meter.stacked .val { grid-column: 2; text-align: left; white-space: normal; }
+.meter.stacked.no-label { grid-template-columns: minmax(0, 1fr); }
+.meter.stacked.no-label .val { grid-column: 1; }
 .kv { display: grid; grid-template-columns: 7rem minmax(0, 1fr); gap: .2rem .6rem; font-size: .8rem; margin: 0; }
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; min-width: 0; overflow-wrap: break-word; }

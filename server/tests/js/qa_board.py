@@ -244,8 +244,12 @@ class SeededBoard:
     o.call('PATCH', f'/api/v1/admin/pools/{pb}', {'reporter_principal_id': self.ids['claude']})
     self.checkin('dario', metrics=mac, images=True,
                  status={'model': 'Opus 5.5', 'effort': 'high', 'context_pct': 41, 'busy': False},
-                 usage={'metrics': [{'name': '5-hour window', 'used_pct': 82, 'resets_at': '2026-11-28T18:00:00Z'},
-                                    {'name': 'Weekly window', 'used_pct': 40}]})
+                 # Reset times relative to now, so the countdowns read "in 1 h 34 min" and "in 1 d 20 h"
+                 # (an ISO date and a connector-style epoch string). The extra 30 s keeps the minute stable.
+                 usage={'metrics': [{'name': '5-hour window', 'used_pct': 82, 'resets_at': time.strftime(
+                                       '%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + 94 * 60 + 30))},
+                                    {'name': 'Weekly window', 'used_pct': 40,
+                                     'resets_at': str(int(time.time() + 44 * 3600 + 30))}]})
     self.checkin('claude', metrics=mac, status={'model': 'Opus 5.5', 'effort': 'medium', 'context_pct': 12, 'busy': False},
                  usage={'metrics': [{'name': '5-hour window', 'used_pct': 95}, {'name': 'Weekly window', 'used_pct': 71}]})
     o.call('POST', '/api/v1/senate/consul', {'principal_id': self.ids['gem']})

@@ -1043,9 +1043,10 @@ function meter(label, used, valueText, opts) {
   fill.style.width = pct(used) + '%';
   const name = label || (opts && opts.name) || '';
   const aria = (opts && opts.ariaLabel) || `${name} ${Math.round(pct(used))}%`.trim();
-  return h('div', { class: 'meter' + (label ? '' : ' no-label') }, label ? h('span', { class: 'muted', text: label }) : null,
+  return h('div', { class: 'meter' + (label ? '' : ' no-label') + (opts && opts.stacked ? ' stacked' : '') },
+    label ? h('span', { class: 'muted', text: label }) : null,
     h('span', { class: 'track', role: 'img', 'aria-label': aria }, fill),
-    h('span', { class: 'val', text: valueText }));
+    h('span', Object.assign({ class: 'val', text: valueText }, opts && opts.valAttrs)));
 }
 
 function miniMeter(label, used, gb) {
@@ -1408,11 +1409,44 @@ function poolRemaining(pool) {
 
 function remClass(rem) { return rem == null ? '' : rem < 10 ? 'bad' : rem < 30 ? 'warn' : 'ok'; }
 
-function resetText(v) {
-  if (v == null || v === '') return '';
+// A reported reset time (epoch seconds, as a number or a string, or an ISO date) in epoch seconds, else null.
+function resetAt(v) {
+  if (v == null || v === '') return null;
   const n = Number(v);
   const ts = Number.isFinite(n) ? n : Date.parse(v) / 1000;
-  return Number.isFinite(ts) ? `resets ${shortTime(ts)}` : '';
+  return Number.isFinite(ts) && ts > 0 ? ts : null;
+}
+
+// "resets 12:50 (in 1 h 34 min)": the reset time and how long until it. A time already passed (a stale
+// report) keeps the time alone. The 15-second tick repaints elements marked with data-reset-at.
+function resetText(v) {
+  const ts = resetAt(v);
+  if (ts == null) return '';
+  const sec = Math.floor(ts - now());
+  return `resets ${shortTime(ts)}${sec > 0 ? ` (in ${uptime(sec)})` : ''}`;
+}
+
+function quotaText(prefix, resetsAt) {
+  const when = resetText(resetsAt);
+  return prefix + (when ? ', ' + when : '');
+}
+
+function resetAttrs(prefix, resetsAt) {
+  const ts = resetAt(resetsAt);
+  return ts == null ? {} : { 'data-reset-at': ts, 'data-reset-prefix': prefix };
+}
+
+function paintResetCountdowns() {
+  document.querySelectorAll('[data-reset-at]').forEach((el) => {
+    const text = quotaText(el.getAttribute('data-reset-prefix') || '', Number(el.getAttribute('data-reset-at')));
+    if (el.classList.contains('qbar')) {
+      el.title = text;
+      const track = el.querySelector('.track');
+      if (track) track.setAttribute('aria-label', text);
+    } else {
+      el.textContent = text;
+    }
+  });
 }
 
 function renderByProvider(root, admitted) {
@@ -1458,9 +1492,10 @@ function quotaBars(pool) {
   return h('span', { class: 'quota-bars' }, bars.map((b) => {
     const fill = h('span', { class: 'fill ' + b.cls });
     fill.style.width = pct(b.remaining) + '%';
-    const when = resetText(b.resets_at);
-    const text = `${b.name}: ${Math.round(b.remaining)}% left${when ? ', ' + when : ''}`;
-    return h('span', { class: 'qbar' + (b.short ? ' is-short' : ''), title: text, 'data-window': b.label },
+    const prefix = `${b.name}: ${Math.round(b.remaining)}% left`;
+    const text = quotaText(prefix, b.resets_at);
+    return h('span', Object.assign({ class: 'qbar' + (b.short ? ' is-short' : ''), title: text, 'data-window': b.label },
+      resetAttrs(prefix, b.resets_at)),
       h('span', { class: 'qbar-label', text: b.label }),
       h('span', { class: 'track', role: 'img', 'aria-label': text }, fill),
       h('span', { class: 'qbar-val tnum', text: `${Math.round(b.remaining)}%` }));
@@ -1498,8 +1533,10 @@ function poolGroup(pool, agents) {
       const remain = typeof m.remaining_pct === 'number' ? m.remaining_pct : typeof m.used_pct === 'number' ? 100 - m.used_pct : null;
       if (remain == null) continue;
       // Quota windows show what remains, like the collapsed card's bars and the "N% left" text.
-      details.append(meter(m.name, remain, `${Math.round(remain)}% left${resetText(m.resets_at) ? ', ' + resetText(m.resets_at) : ''}`,
-        { cls: remClass(remain), ariaLabel: `${m.name} ${Math.round(pct(remain))}% left` }));
+      const left = `${Math.round(remain)}% left`;
+      details.append(meter(m.name, remain, quotaText(left, m.resets_at),
+        { cls: remClass(remain), ariaLabel: `${m.name} ${Math.round(pct(remain))}% left`, valAttrs: resetAttrs(left, m.resets_at),
+          stacked: true }));
     }
     if (!metrics.length) details.append(h('p', { class: 'muted', text: 'No usage reported yet.' }));
     const kv = h('dl', { class: 'kv' });
@@ -5816,6 +5853,7 @@ setInterval(() => {
     const ts = Number(el.getAttribute('data-ago')) || 0;
     el.textContent = (el.getAttribute('data-prefix') || '') + ago(ts);
   });
+  paintResetCountdowns();
 }, 15000);
 setInterval(() => { if (!$('main').hidden && !document.hidden) refreshLiveTimers(); }, 1000);
 

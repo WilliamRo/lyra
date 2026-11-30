@@ -595,6 +595,8 @@ Branch `feat/stage5a-ui` off `e20847b` (Project #1, Task #6). Frontend only: `se
 
 - **Pool details:** in an expanded provider pool card, each quota window bar now shows what remains, like its "N% left" text and the collapsed card's bars, with the same bands (`ok`, `warn` under 30%, `bad` under 10%) and an `aria-label` of "<window> N% left" (`meter(..., {ariaLabel})`). Context, RAM and disk meters still show what is used.
 
+- **Reset countdown:** every reported reset time also says how long until it, in the expanded details and in the collapsed bars' tooltip and `aria-label`: "18% left, resets 12:50 (in 1 h 34 min)", "60% left, resets Dec 2 (in 1 d 20 h)" (the `uptime` wording; "in under a minute" at the end). A reset time already passed (a stale report) keeps the time alone. Elements carry `data-reset-at` and `data-reset-prefix`, and the 15-second tick repaints them in place (`paintResetCountdowns`). In the details the text sits under a full-width bar (`meter(..., {stacked: true})`), so the longer text never squeezes the bar in a narrow sidebar.
+
 ### 15.2 Phone fixes
 
 - **Question options:** `.md-q-opt` uses a fixed 14 px radius instead of a pill, so an option that wraps on a narrow phone stays a calm rounded box. It is an `inline-flex` box whose padding centres one line in 32 px (44 px on touch) and grows evenly with more lines. The multi-select check is its own flex item on the first line, so wrapped text never runs under it. Static answer chips use a 10 px radius. At 640 px and below the card rows tighten (`1.4em` number column, `.55em .6em` padding).
