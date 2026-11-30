@@ -44,6 +44,14 @@ Connect a running Claude Code session to a Lyra server without restarting it. Ea
 - `checkins <handle> pause|resume`: stop or restart presence check-ins (walkthrough step i).
 - `echo-agent <handle> --server <URL> --invite -`: scripted queue-only teammate for tests.
 
+### Read or edit a role text
+
+Run `<cli> charter show member` (or `senator`) to read the current `info`, `charter`, editor and `updated_at`. An admitted Senator or Consul can edit either of those tiers. Members can read their own tier. The Consul and Owner texts are editable only by the Owner.
+
+Save the revision from that read. To replace a single field, run `<cli> charter edit member --charter --stdin --expected-updated-at REV` with the draft on standard input. Use `--info` to replace the description. Empty input clears the selected field. Both commands accept `--handle HANDLE` and otherwise use the linked session's identity.
+
+On `409 role_policy_conflict`, the command exits with a nonzero status and returns the submitted field in `draft`. Run `charter show` again, reconcile the draft with the latest text and use the new revision for the reviewed edit.
+
 ## 3. Session Protocol
 
 i. Run `printf '%s\n' <CODE> | <cli> join <handle> --server <URL> --invite -` (or `<cli> link <handle>` when already joined). Optionally pass `--status-file <PATH>` to report model, effort, context percentage, and usage metrics from a JSON statusline snapshot.

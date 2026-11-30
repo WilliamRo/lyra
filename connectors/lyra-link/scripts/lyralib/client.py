@@ -116,6 +116,16 @@ class Client:
   def my_roles(self):
     return self.request('GET', '/api/v1/me/roles')
 
+  def role_policy(self, tier):
+    for policy in self.my_roles()['role_policies']:
+      if policy['role'] == tier:
+        return policy
+    raise LyraError(403, 'role_policy_forbidden', 'you cannot read this role tier')
+
+  def save_role_policy(self, tier, info, charter, expected_updated_at):
+    return self.request('PUT', '/api/v1/senate/roles/' + quote(tier, safe=''), {
+      'info': info, 'charter': charter, 'expected_updated_at': expected_updated_at})
+
   def conversations(self):
     return self.request('GET', '/api/v1/conversations')
 

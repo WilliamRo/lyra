@@ -968,6 +968,44 @@ class StatusTests(unittest.TestCase):
 
 class ClientTests(unittest.TestCase):
 
+  def test_charter_commands_show_and_edit_one_field(self):
+    api = client.Client('http://127.0.0.1', token='fixture')
+    policy = {'role': 'member', 'info': 'old info', 'charter': 'other field', 'updated_at': 3.25}
+    mine = {'role_policies': [policy]}
+    with patch.object(lyra_link, '_client', return_value=api), patch.object(lyra_link, 'out') as emit:
+      with patch.object(api, 'request', return_value=mine) as request:
+        self.assertEqual(lyra_link.main(['charter', 'show', 'member', '--handle', 'editor']), 0)
+        emit.assert_called_with(policy)
+        self.assertEqual(lyra_link.main(['charter', 'show', 'owner', '--handle', 'editor']), 1)
+        self.assertEqual(emit.call_args.args[0]['status'], 403)
+        request.assert_called_with('GET', '/api/v1/me/roles')
+      for field, value in [('info', '共同编辑\n'), ('charter', '')]:
+        saved = dict(policy, **{field: value})
+        with patch.object(api, 'request', side_effect=[mine, {'role_policy': saved}]) as request, \
+             patch('sys.stdin', io.StringIO(value)):
+          rc = lyra_link.main(['charter', 'edit', 'member', '--handle', 'editor', '--' + field,
+                               '--expected-updated-at', '3.25', '--stdin'])
+          self.assertEqual(rc, 0)
+          request.assert_called_with('PUT', '/api/v1/senate/roles/member',
+                                     {'info': saved['info'], 'charter': saved['charter'], 'expected_updated_at': 3.25})
+          emit.assert_called_with(saved)
+
+  def test_charter_conflict_preserves_the_draft_and_uses_the_revision_the_editor_read(self):
+    api = client.Client('http://127.0.0.1', token='fixture')
+    latest = {'role': 'senator', 'info': 'latest info', 'charter': 'first editor', 'updated_at': 4}
+    conflict = LyraError(409, 'role_policy_conflict', 'changed', {'updated_at': 4})
+    with patch.object(lyra_link, '_client', return_value=api), patch.object(lyra_link, 'out') as emit, \
+         patch.object(api, 'request', side_effect=[{'role_policies': [latest]}, conflict]) as request, \
+         patch('sys.stdin', io.StringIO('my draft\n')):
+      self.assertEqual(lyra_link.main(['charter', 'edit', 'senator', '--handle', 'editor', '--charter',
+                                       '--stdin', '--expected-updated-at', '3.25']), 1)
+      request.assert_called_with('PUT', '/api/v1/senate/roles/senator',
+                                 {'info': 'latest info', 'charter': 'my draft\n', 'expected_updated_at': 3.25})
+      self.assertEqual(request.call_count, 2)
+      result = emit.call_args.args[0]
+      self.assertEqual((result['error'], result['status'], result['draft']),
+                       ('role_policy_conflict', 409, {'charter': 'my draft\n'}))
+
   def test_role_and_conversation_read_helpers(self):
     api = client.Client('http://127.0.0.1:8740', token='fixture')
     with patch.object(api, 'request') as request:

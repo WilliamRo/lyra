@@ -425,21 +425,26 @@ class RegistryMixin:
       tiers = ROLE_TIERS[:ROLE_TIERS.index(tier) + 1]
       return {'effective_roles': list(tiers), 'role_policies': self.role_policies(tiers)}
 
-  def save_role_policy(self, actor, role, data):
-    if role not in ROLE_TIERS:
-      raise ApiError(422, 'bad_role', 'unknown role tier')
-    for field in ('info', 'charter'):
-      value = data.get(field)
-      if not isinstance(value, str) or len(value) > POLICY_TEXT_LIMIT:
-        raise ApiError(422, 'bad_role_policy', f'{field} must be text of up to {POLICY_TEXT_LIMIT} characters')
-      try:
-        value.encode('utf-8')
-      except UnicodeEncodeError:
-        raise ApiError(422, 'bad_role_policy', f'{field} must be valid Unicode') from None
-    expected = data.get('expected_updated_at')
-    if 'expected_updated_at' in data and (type(expected) not in (int, float) or not 0 <= expected < 1e20):
-      raise ApiError(422, 'bad_role_policy', 'expected_updated_at must be a finite timestamp')
+  def save_role_policy(self, actor, is_admin, role, data):
     with self.db.tx() as c:
+      if not is_admin:
+        # Read the current appointment in the write transaction, including for idempotent retries.
+        editor = c.execute("SELECT role, status FROM principals WHERE id=? AND kind='agent'", (actor['id'],)).fetchone()
+        if not is_senator(editor) or role not in ('member', 'senator'):
+          raise ApiError(403, 'role_policy_forbidden', 'you cannot edit this role tier')
+      if role not in ROLE_TIERS:
+        raise ApiError(422, 'bad_role', 'unknown role tier')
+      for field in ('info', 'charter'):
+        value = data.get(field)
+        if not isinstance(value, str) or len(value) > POLICY_TEXT_LIMIT:
+          raise ApiError(422, 'bad_role_policy', f'{field} must be text of up to {POLICY_TEXT_LIMIT} characters')
+        try:
+          value.encode('utf-8')
+        except UnicodeEncodeError:
+          raise ApiError(422, 'bad_role_policy', f'{field} must be valid Unicode') from None
+      expected = data.get('expected_updated_at')
+      if 'expected_updated_at' in data and (type(expected) not in (int, float) or not 0 <= expected < 1e20):
+        raise ApiError(422, 'bad_role_policy', 'expected_updated_at must be a finite timestamp')
       old = c.execute('SELECT info, charter, updated_at FROM role_policies WHERE role=?', (role,)).fetchone()
       if (data['info'], data['charter']) == (old['info'], old['charter']):
         return {'role_policy': self.role_policies((role,))[0]}
