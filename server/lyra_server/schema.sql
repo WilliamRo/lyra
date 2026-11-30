@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS principals (
   avatar TEXT,
   address TEXT,
   status TEXT NOT NULL,            -- admitted | revoked
-  role TEXT,                       -- NULL | senator | consul (single active holder)
+  role TEXT,                       -- NULL | senator | consul (at most two active Consuls: Task #36)
+  consul_since REAL,               -- when the current Consul term began (orders Co-Consuls); NULL otherwise
   pool_id INTEGER,
   hold_reason TEXT,
   hold_since REAL,
@@ -59,8 +60,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_principal_active_address
   ON principals(address) WHERE status = 'admitted' AND address IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_principal_active_handle
   ON principals(handle) WHERE status = 'admitted' AND handle IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_principal_consul
-  ON principals(role) WHERE role = 'consul';
 
 CREATE TABLE IF NOT EXISTS role_policies (
   role TEXT PRIMARY KEY CHECK (role IN ('member','senator','consul','owner')),

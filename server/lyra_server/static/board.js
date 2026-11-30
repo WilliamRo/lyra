@@ -760,9 +760,14 @@
   }
 
   // The Consul first (it holds Senator standing), then the Senators by name.
-  function senatorRoster(senators) {
+  // Consuls first (Task #36: in seat order, the longest-serving first, when consulOrder lists their ids), then by name.
+  function senatorRoster(senators, consulOrder) {
+    var seat = function (s) { var i = (consulOrder || []).indexOf(s.id); return i < 0 ? 99 : i; };
     return (senators || []).filter(function (s) { return s && (s.role === 'senator' || s.role === 'consul'); })
-      .slice().sort(function (a, b) { return (a.role === 'consul' ? 0 : 1) - (b.role === 'consul' ? 0 : 1) || byName(a, b); });
+      .slice().sort(function (a, b) {
+        return (a.role === 'consul' ? 0 : 1) - (b.role === 'consul' ? 0 : 1)
+          || (a.role === 'consul' ? seat(a) - seat(b) : 0) || byName(a, b);
+      });
   }
 
   // Who may be appointed Senator: admitted agents that hold no role yet, by name.

@@ -901,8 +901,14 @@ html[data-kb-fit] #compose-error { margin-top: 0; white-space: nowrap; overflow:
 .lede { font-size: .88rem; margin-bottom: .7rem; max-width: 70ch; }
 .form-row { display: grid; gap: .6rem; align-items: end; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); margin: .5rem 0; }
 .form-row button { white-space: nowrap; }
-.consul-card { display: flex; align-items: center; gap: .8rem; padding: .8rem; border-radius: var(--r-card);
+.consul-card { display: grid; gap: .7rem; padding: .8rem; border-radius: var(--r-card);
   border: 1px solid var(--line); margin-bottom: .4rem; }
+/* Task #36: one row per Co-Consul seat; a seat's own Dismiss sits at its end. */
+.consul-seat { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem .8rem; min-width: 0; }
+.consul-seat + .consul-seat { padding-top: .7rem; border-top: 1px solid var(--consul-gold); }
+.consul-who { min-width: 0; flex: 1 1 10rem; }
+.consul-seat .consul-dismiss { margin-left: auto; }
+.senate-seats { font-size: .84rem; margin: 0 0 .4rem; }
 .consul-card.has-consul { border-color: var(--consul-gold); background: var(--consul-wash); box-shadow: inset 3px 0 0 var(--consul-gold); }
 .consul-name { font-family: var(--font-display); font-size: 1.25rem; }
 .list { display: grid; }

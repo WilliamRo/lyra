@@ -5941,27 +5941,43 @@ function renderControl() {
   }
 }
 
+// Task #36: up to two Co-Consuls, the longest-serving first. A server before schema v12 sends one `consul` and no
+// `consuls`: then it is one seat, and appointing replaces the holder as it always did there.
+const CONSUL_SEATS = 2;
+function boardConsuls() {
+  if (Array.isArray(S.board.consuls)) return S.board.consuls;
+  return S.board.consul ? [S.board.consul] : [];
+}
+
 function renderConsul() {
   const box = clear($('senate-status'));
-  const consul = S.board.consul;
-  box.classList.toggle('has-consul', !!consul);
-  if (consul) {
+  const consuls = boardConsuls();
+  const multi = Array.isArray(S.board.consuls);
+  box.classList.toggle('has-consul', consuls.length > 0);
+  if (!consuls.length) box.append(h('p', { class: 'muted', text: 'No Consul currently appointed.' }));
+  for (const consul of consuls) {
     const ca = agentById(consul.id) || consul;
     const dot = presenceDot(Object.assign({ status: 'admitted' }, ca));
-    box.append(avatar(consul, 'lg', { role: 'consul', status: dot }),
-      h('div', {},
+    box.append(h('div', { class: 'consul-seat', 'data-consul-id': consul.id },
+      avatar(consul, 'lg', { role: 'consul', status: dot }),
+      h('div', { class: 'consul-who' },
         h('div', { class: 'consul-name', text: consul.display_name }),
         h('div', { class: 'muted' }, `@${consul.handle}, `, dot === 'detached' ? 'detached' : dot === 'on' ? 'online' : 'offline'),
-        h('span', { class: 'pill consul', text: 'Consul' })));
-  } else {
-    box.append(h('p', { class: 'muted', text: 'No Consul currently appointed.' }));
+        h('span', { class: 'pill consul', text: 'Consul' })),
+      h('button', { type: 'button', class: 'danger consul-dismiss', 'aria-label': `Dismiss ${consul.display_name} as Consul`,
+        onclick: () => dismissConsul(consul, multi) }, 'Dismiss')));
   }
+  const full = multi && consuls.length >= CONSUL_SEATS;
+  const seated = new Set(consuls.map((c) => c.id));
   const sel = clear($('senate-agent'));
-  const admitted = (S.board.agents || []).filter((a) => a.status === 'admitted');
-  if (!admitted.length) sel.append(h('option', { value: '', text: 'No admitted agents available' }));
-  admitted.forEach((a) => sel.append(h('option', { value: a.id, selected: !!(consul && consul.id === a.id),
-    text: `${a.display_name} (@${a.handle})` })));
-  $('senate-dismiss').disabled = !consul;
+  const admitted = (S.board.agents || []).filter((a) => a.status === 'admitted' && !seated.has(a.id));
+  if (!admitted.length) sel.append(h('option', { value: '', text: 'No other admitted agents' }));
+  admitted.forEach((a) => sel.append(h('option', { value: a.id, text: `${a.display_name} (@${a.handle})` })));
+  sel.disabled = full || !admitted.length;
+  $('senate-form').querySelector('button[type="submit"]').disabled = full || !admitted.length;
+  $('senate-seats').textContent = !multi ? ''
+    : full ? 'Both Consul seats are taken. Dismiss a Consul to appoint another.'
+      : `${consuls.length} of ${CONSUL_SEATS} Consul seats filled.`;
   const list = clear($('senate-invites'));
   const items = S.board.senate_invites || [];
   if (!items.length) list.append(h('p', { class: 'list-empty', text: 'No Consul-issued invites yet.' }));
@@ -5980,22 +5996,27 @@ $('senate-form').addEventListener('submit', async (ev) => {
   $('senate-error').textContent = '';
   const pid = $('senate-agent').value;
   if (!pid) { $('senate-error').textContent = 'Select an admitted agent to appoint.'; return; }
-  try { await api('POST', '/api/v1/senate/consul', { principal_id: Number(pid) }); schedule({ board: true, convs: true }); }
-  catch (e) { $('senate-error').textContent = e.message; }
+  const path = Array.isArray(S.board.consuls) ? '/api/v1/senate/consuls' : '/api/v1/senate/consul';
+  try { await api('POST', path, { principal_id: Number(pid) }); schedule({ board: true, convs: true }); }
+  catch (e) { $('senate-error').textContent = senateError(e); }
 });
 
-$('senate-dismiss').addEventListener('click', async () => {
+async function dismissConsul(c, multi) {
   $('senate-error').textContent = '';
-  const c = S.board.consul;
-  if (!c || !window.confirm(`Dismiss ${c.display_name} as Consul?`)) return;
-  try { await api('DELETE', '/api/v1/senate/consul'); schedule({ board: true, convs: true }); }
-  catch (e) { $('senate-error').textContent = e.message; }
-});
+  if (!window.confirm(`Dismiss ${c.display_name} as Consul? They keep Senator standing.`)) return;
+  try {
+    await api('DELETE', multi ? `/api/v1/senate/consuls/${c.id}` : '/api/v1/senate/consul');
+    schedule({ board: true, convs: true });
+  } catch (e) { $('senate-error').textContent = senateError(e); }
+}
 
 // --- Stage 5H: Senators ------------------------------------------------------------------------
 
 const SENATE_ERRORS = {
-  consul_active: 'The Consul holds Senator standing. Dismiss or replace the Consul first.',
+  consul_active: 'A Consul holds Senator standing. Dismiss them as Consul first.',
+  consul_limit_reached: 'Both Consul seats are taken. Dismiss a Consul to appoint another.',
+  consul_ambiguous: 'Two Consuls are seated. Dismiss one from its own row.',
+  not_consul: 'That agent is no longer a Consul.',
   not_admitted: 'Only an admitted agent can hold Senator standing.',
   no_principal: 'That agent no longer exists.',
 };
@@ -6006,7 +6027,7 @@ function renderSenators() {
   $('senators').closest('section').hidden = !supported;
   if (!supported) return;
   const box = clear($('senators'));
-  const roster = B.senatorRoster(S.board.senators);
+  const roster = B.senatorRoster(S.board.senators, boardConsuls().map((c) => c.id));
   if (!roster.length) box.append(h('p', { class: 'list-empty', text: 'No Senators appointed.' }));
   for (const sen of roster) {
     const a = agentById(sen.id) || sen;

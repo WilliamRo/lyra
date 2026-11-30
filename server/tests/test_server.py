@@ -1317,20 +1317,44 @@ class SenateAndConsulTests(ServerCase):
     self.assertEqual(len(board['senate_invites']), 1)
     self.assertEqual(board['senate_invites'][0]['state'], 'redeemed')
 
-    # 5. Appointing B atomically replaces A as sole Consul.
+    # 5. Task #36, Co-Consuls: appointing B seats a second Consul beside A; nobody is demoted by surprise.
+    #    `consul` stays the longest-serving holder for older clients; `consuls` lists both, A first.
     st, ap2 = o.call('POST', '/api/v1/senate/consul', {'principal_id': b.pid})
-    self.assertEqual((st, ap2['consul']['handle']), (200, 'dario'))
-    st, r = a.call('POST', '/api/v1/consul/invites', {'handle': 'kimi', 'reason': 'late request'})
-    self.assertEqual((st, r['error']), (403, 'consul_required'))
-    st, b_ok = b.call('POST', '/api/v1/consul/invites', {'handle': 'kimi', 'reason': 'valid need'})
+    self.assertEqual((st, ap2['consul']['handle'], [x['handle'] for x in ap2['consuls']]), (200, 'gem', ['gem', 'dario']))
+    st, a_ok = a.call('POST', '/api/v1/consul/invites', {'handle': 'kimi', 'reason': 'still a Consul'})
+    self.assertEqual(st, 200, a_ok)
+    st, b_ok = b.call('POST', '/api/v1/consul/invites', {'handle': 'kimi2', 'reason': 'valid need'})
     self.assertEqual(st, 200, b_ok)
+    st, board = o.call('GET', '/api/v1/board')
+    self.assertEqual([x['handle'] for x in board['consuls']], ['gem', 'dario'])
+    #    A third is refused until one is dismissed (both routes), and re-appointing a sitting Consul is a no-op.
+    k = self.agent(o, 'kimi3')
+    for path in ('/api/v1/senate/consul', '/api/v1/senate/consuls'):
+      st, r = o.call('POST', path, {'principal_id': k.pid})
+      self.assertEqual((st, r['error']), (409, 'consul_limit_reached'))
+    self.assertEqual(k.call('GET', '/api/v1/me')[1]['principal']['role'], None)
+    self.assertEqual([x['handle'] for x in o.call('POST', '/api/v1/senate/consuls', {'principal_id': a.pid})[1]['consuls']],
+                     ['gem', 'dario'])
+    #    The bare DELETE must name one when two sit; DELETE /senate/consuls/{id} dismisses only that one.
+    st, r = o.call('DELETE', '/api/v1/senate/consul')
+    self.assertEqual((st, r['error']), (409, 'consul_ambiguous'))
+    st, r = o.call('DELETE', f'/api/v1/senate/consuls/{k.pid}')
+    self.assertEqual((st, r['error']), (404, 'not_consul'))
+    st, dis = o.call('DELETE', f'/api/v1/senate/consuls/{a.pid}')
+    self.assertEqual((st, dis['consul']['handle'], [x['handle'] for x in dis['consuls']]), (200, 'dario', ['dario']))
+    self.assertEqual(a.call('GET', '/api/v1/me')[1]['principal']['role'], 'senator', 'a dismissed Consul keeps Senator standing')
+    st, r = a.call('POST', '/api/v1/consul/invites', {'handle': 'kimi4', 'reason': 'late request'})
+    self.assertEqual((st, r['error']), (403, 'consul_required'))
+    self.assertEqual(o.call('POST', '/api/v1/senate/consuls', {'principal_id': k.pid})[0], 200, 'a freed seat takes a new Consul')
 
-    # 6. Revoking Consul clears role; appointing dismissed works cleanly.
+    # 6. Revoking a Consul clears the role and frees the seat; the bare DELETE dismisses a single Consul.
     self.assertEqual(o.call('POST', f'/api/v1/admin/principals/{b.pid}/revoke', {})[0], 200)
+    self.assertEqual([x['handle'] for x in o.call('GET', '/api/v1/senate')[1]['consuls']], ['kimi3'])
+    self.assertEqual(o.call('DELETE', f'/api/v1/senate/consuls/{k.pid}')[0], 200)
     self.assertIsNone(o.call('GET', '/api/v1/senate')[1]['consul'])
     self.assertEqual(o.call('POST', '/api/v1/senate/consul', {'principal_id': a.pid})[0], 200)
     st, dis = o.call('DELETE', '/api/v1/senate/consul')
-    self.assertEqual((st, dis['consul']), (200, None))
+    self.assertEqual((st, dis['consul'], dis['consuls']), (200, None, []))
     self.assertEqual(a.call('POST', '/api/v1/consul/invites',
                             {'handle': 'x1', 'reason': 'after dismissal'})[0], 403)
 
@@ -1436,7 +1460,7 @@ class SenateAndConsulTests(ServerCase):
       self.assertEqual(int(ver), SCHEMA_VERSION)
       self.assertIn('worker_ids', [r['name'] for r in db.all('PRAGMA table_info(task_history)')])
       self.assertIn('active_worker_principal_id', [r['name'] for r in db.all('PRAGMA table_info(tasks)')])
-      self.assertEqual(SCHEMA_VERSION, 11)
+      self.assertEqual(SCHEMA_VERSION, 12)
       self.assertIn('avatar', [r['name'] for r in db.all('PRAGMA table_info(projects)')])
       self.assertEqual(db.one('SELECT COUNT(*) FROM role_policies')[0], 4)
       self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
@@ -1466,9 +1490,9 @@ class SenateAndConsulTests(ServerCase):
         c.execute("UPDATE principals SET role='consul' WHERE id=2")
         c.execute("INSERT INTO invites(code_hash, handle, created_at, expires_at, issued_by_principal_id, reason) "
                   "VALUES ('h1', 'boris', 1.0, 99.0, 2, 'migrated test')")
-      with self.assertRaises(sqlite3.IntegrityError):
-        with db.tx() as c:
-          c.execute("UPDATE principals SET role='consul' WHERE id=1")
+      # v12 (Task #36): the single-holder index is gone (the server caps Consuls at two); consul_since exists.
+      self.assertIsNone(db.one("SELECT 1 FROM sqlite_master WHERE name='uq_principal_consul'"))
+      self.assertIn('consul_since', {r[1] for r in db.conn.execute('PRAGMA table_info(principals)')})
     finally:
       db.close()
       shutil.rmtree(d, ignore_errors=True)
@@ -1763,7 +1787,7 @@ class Stage4BackendTests(ServerCase):
       from lyra_server.db import Database
       db = Database(db_path)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 11)   # v5 -> v6 -> v7 -> v8 -> v9 -> v10 -> v11
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 12)   # v5 -> v6 -> v7 -> v8 -> v9 -> v10 -> v11 -> v12
         self.assertEqual(db.all('SELECT * FROM task_history'), [], 'legacy tasks start with an empty timeline')
         self.assertEqual(db.one('SELECT leader_principal_id FROM tasks WHERE id=10')[0], 2)
         self.assertIsNone(db.one('SELECT avatar FROM projects WHERE id=1')[0], 'v10 adds projects.avatar, empty')
@@ -3002,7 +3026,7 @@ class StageFiveDModelTests(ServerCase):
     conn.close()
     app = Lyra(config.validate(config.load(env={'LYRA_DATA_DIR': str(d), 'LYRA_PORT': '0'})))
     try:
-      self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '11')
+      self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '12')
       self.assertEqual(app.db.all('SELECT * FROM task_history'), [], 'Stage 5F tables are added too')
       view = app.model_config_view(pid)
       self.assertEqual((view['confirmed_model'], view['confirmed_effort']), ('model-a', 'low'))
@@ -3031,7 +3055,7 @@ class StageFiveDModelTests(ServerCase):
     conn.close()
     db = Database(d / 'lyra.sqlite')
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '11')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '12')
       self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
       self.assertIn('confirmed_model', [r['name'] for r in db.all('PRAGMA table_info(agent_model_config)')])
       self.assertEqual(db.all('SELECT * FROM agent_model_config'), [])
@@ -3068,7 +3092,7 @@ class StageFiveDModelTests(ServerCase):
       backup.backup(target, v6)                       # a pre-upgrade backup of the v6 file works
       db = Database(target)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '11')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '12')
         self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
         self.assertEqual(db.all('SELECT * FROM agent_model_config'), [])
         self.assertEqual(db.one('SELECT COUNT(*) FROM presence WHERE principal_id=?', (a.pid,))[0], 1)
@@ -3438,7 +3462,7 @@ class StageFiveFTaskHistoryTests(ServerCase):
       conn.close()
       db = Database(v6)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 11)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 12)
         self.assertEqual(db.all('SELECT * FROM task_history'), [])
         self.assertEqual(db.one('SELECT title FROM tasks WHERE id=?', (tid,))[0], 'Keep')
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_task_history_task'"))
@@ -3456,7 +3480,7 @@ class StageFiveFTaskHistoryTests(ServerCase):
       backup.restore(v6_snap, again)
       db = Database(again)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 11)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 12)
         self.assertEqual(db.all('SELECT * FROM task_history'), [])
       finally:
         db.close()
@@ -3682,7 +3706,7 @@ class TaskWorkersTests(ServerCase):
         conn.close()
       db = Database(restored)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 11)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 12)
         self.assertIsNone(db.one('SELECT worker_ids FROM task_history WHERE task_id=? ORDER BY id DESC', (tid,))[0])
         self.assertIsNone(db.one('SELECT active_worker_principal_id FROM tasks WHERE id=?', (tid,))[0])
         self.assertEqual(db.one('SELECT title FROM tasks WHERE id=?', (tid,))[0], 'Keep')
@@ -3861,8 +3885,8 @@ class ProjectAvatarTests(ServerCase):
       self.assertEqual(v9['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 11)
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 11)
+        self.assertEqual(SCHEMA_VERSION, 12)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 12)
         self.assertIn('avatar', [r['name'] for r in db.all('PRAGMA table_info(projects)')])
         row = db.one('SELECT name, avatar FROM projects WHERE id=?', (proj['id'],))
         self.assertEqual((row['name'], row['avatar']), ('Avatar v10', None))
@@ -3870,7 +3894,7 @@ class ProjectAvatarTests(ServerCase):
         db.close()
       db = Database(restored)                                      # an upgraded database opens again unchanged
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 11)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 12)
       finally:
         db.close()
 
@@ -3882,11 +3906,19 @@ class StageFiveHSenateTests(ServerCase):
     self.assertEqual(actual, status, (method, path, body))
     return body
 
+  def seat_consul(self, o, pid):
+    # Task #36: appointing no longer replaces a sitting Consul. These tests share one server and want a sole
+    # Consul, so they dismiss whoever sits first, explicitly.
+    for c in self.api(o, 'GET', 'senate')['consuls']:
+      if c['id'] != pid:
+        self.api(o, 'DELETE', f"senate/consuls/{c['id']}")
+    return self.api(o, 'POST', 'senate/consuls', {'principal_id': pid})
+
   def test_senate_policy_writes_follow_current_appointments_and_tier(self):
     owner = self.owner()
     senator, consul, member = [self.agent(owner, h) for h in ('policy-s', 'policy-c', 'policy-m')]
     self.api(owner, 'POST', 'senate/senators', {'principal_id': senator.pid})
-    self.api(owner, 'POST', 'senate/consul', {'principal_id': consul.pid})
+    self.seat_consul(owner, consul.pid)
     for editor in (senator, consul):
       visible = {p['role']: p for p in self.api(editor, 'GET', 'me/roles')['role_policies']}
       for tier in ('member', 'senator'):
@@ -3930,12 +3962,14 @@ class StageFiveHSenateTests(ServerCase):
     start = self.app.events.latest_id()
     for agent in (a, a, b):
       self.api(o, 'POST', 'senate/senators', {'principal_id': agent.pid})
-    self.api(o, 'POST', 'senate/consul', {'principal_id': a.pid})
+    self.seat_consul(o, a.pid)
     roster = self.api(o, 'POST', 'senate/senators', {'principal_id': a.pid})['senators']
     self.assertEqual({r['id']: r['role'] for r in roster if r['id'] in (a.pid, b.pid)},
                      {a.pid: 'consul', b.pid: 'senator'})
     self.assertEqual(self.api(o, 'DELETE', f'senate/senators/{a.pid}', status=409)['error'], 'consul_active')
-    self.api(o, 'POST', 'senate/consul', {'principal_id': b.pid})
+    self.api(o, 'POST', 'senate/consuls', {'principal_id': b.pid})          # Task #36: B joins A as Co-Consul
+    self.assertEqual(self.api(a, 'GET', 'me')['principal']['role'], 'consul', 'nobody is demoted by surprise')
+    self.api(o, 'DELETE', f'senate/consuls/{a.pid}')
     self.assertEqual(self.api(a, 'GET', 'me')['principal']['role'], 'senator')
     self.api(o, 'DELETE', 'senate/consul')
     self.assertEqual(self.api(b, 'GET', 'me/roles')['effective_roles'], ['member', 'senator'])
@@ -3957,7 +3991,7 @@ class StageFiveHSenateTests(ServerCase):
     o = self.owner()
     m, s, c = [self.agent(o, handle) for handle in ('pol-m', 'pol-s', 'pol-c')]
     self.api(o, 'POST', 'senate/senators', {'principal_id': s.pid})
-    self.api(o, 'POST', 'senate/consul', {'principal_id': c.pid})
+    self.seat_consul(o, c.pid)
     roles = ['member', 'senator', 'consul', 'owner']
     start = self.app.events.latest_id()
     for role in roles:
@@ -4007,7 +4041,7 @@ class StageFiveHSenateTests(ServerCase):
     o = self.owner()
     a, b, m, s, c = [self.agent(o, 'read-' + h) for h in ('a', 'b', 'm', 's', 'c')]
     self.api(o, 'POST', 'senate/senators', {'principal_id': s.pid})
-    self.api(o, 'POST', 'senate/consul', {'principal_id': c.pid})
+    self.seat_consul(o, c.pid)
     self.checkin(b, capabilities={'images': True})
     png = b'\x89PNG\r\n\x1a\n' + bytes(32)
     aid, draft = [self.api(a, 'POST', 'attachments', png)['attachment']['id'] for _ in range(2)]
@@ -4059,7 +4093,7 @@ class StageFiveHSenateTests(ServerCase):
     o = self.owner()
     m, s, c = [self.agent(o, 'ops-' + h) for h in ('m', 's', 'c')]
     self.api(o, 'POST', 'senate/senators', {'principal_id': s.pid})
-    self.api(o, 'POST', 'senate/consul', {'principal_id': c.pid})
+    self.seat_consul(o, c.pid)
     pm = self.agent(o, 'ops-pm')
     project = self.api(o, 'POST', 'projects', {'name': 'Common project', 'pm_principal_id': pm.pid})['project']
     pid = project['id']
@@ -4090,6 +4124,50 @@ class StageFiveHSenateTests(ServerCase):
   def test_v10_upgrade_and_fresh_policy_rows(self):
     self.check_policy_upgrade('10')      # the Stage 5H step (v10 -> v11) on its own
 
+  def test_a_populated_v11_database_upgrades_to_co_consuls(self):
+    """Task #36: a v11 database (single-holder index, a sitting Consul, data in role_policies) upgrades to v12:
+    the index is dropped, the Consul's term start is backfilled, the policies survive, and a second Consul
+    can then be seated but not a third."""
+    from lyra_server.db import Database
+    from lyra_server.registry import MAX_CONSULS
+    with tempfile.TemporaryDirectory() as td:
+      path = Path(td) / 'state.sqlite'
+      db = Database(path)
+      try:   # turn the fresh v12 file into a v11 one
+        db.conn.executescript(
+          "ALTER TABLE principals DROP COLUMN consul_since;"
+          "CREATE UNIQUE INDEX uq_principal_consul ON principals(role) WHERE role = 'consul';"
+          "INSERT INTO principals(kind,handle,display_name,status,role,created_at,admitted_at) "
+          "VALUES('agent','sitting','Sitting','admitted','consul',5,7),('agent','second','Second','admitted',NULL,5,8),"
+          "('agent','third','Third','admitted',NULL,5,9);"
+          "UPDATE role_policies SET charter='kept across the upgrade' WHERE role='consul';"
+          "UPDATE meta SET value='11' WHERE key='schema_version';")
+        with self.assertRaises(sqlite3.IntegrityError):    # the v11 rule really holds before the upgrade
+          db.conn.execute("UPDATE principals SET role='consul' WHERE handle='second'")
+      finally:
+        db.close()
+      db = Database(path)
+      try:
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '12')
+        self.assertIsNone(db.one("SELECT 1 FROM sqlite_master WHERE name='uq_principal_consul'"))
+        self.assertEqual(db.one("SELECT consul_since FROM principals WHERE handle='sitting'")[0], 7)
+        self.assertEqual(db.one("SELECT charter FROM role_policies WHERE role='consul'")[0], 'kept across the upgrade')
+      finally:
+        db.close()
+    self.assertEqual(MAX_CONSULS, 2)
+    o = self.owner()
+    first, second, third = (self.agent(o, h) for h in ('v12-first', 'v12-second', 'v12-third'))
+    for c in self.api(o, 'GET', 'senate')['consuls']:
+      self.api(o, 'DELETE', f"senate/consuls/{c['id']}")
+    self.api(o, 'POST', 'senate/consuls', {'principal_id': first.pid})
+    both = self.api(o, 'POST', 'senate/consuls', {'principal_id': second.pid})['consuls']
+    self.assertEqual([c['id'] for c in both], [first.pid, second.pid], 'the longest-serving first')
+    self.assertEqual(self.api(o, 'POST', 'senate/consuls', {'principal_id': third.pid}, status=409)['error'],
+                     'consul_limit_reached')
+    for c in (first, second):            # leave the shared server as found: no Consul, no extra Senators
+      self.api(o, 'DELETE', f'senate/consuls/{c.pid}')
+      self.api(o, 'DELETE', f'senate/senators/{c.pid}')
+
   def check_policy_upgrade(self, start):
     from lyra_server.db import Database
     with tempfile.TemporaryDirectory() as td:
@@ -4106,10 +4184,12 @@ class StageFiveHSenateTests(ServerCase):
         db.close()
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '11')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '12')
         self.assertEqual(db.one("SELECT role FROM principals WHERE handle='existing'")[0], 'consul')
         self.assertEqual(db.one("SELECT COUNT(*) FROM role_policies WHERE info='' AND charter=''")[0], 4)
-        self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE name='uq_principal_consul'"))
+        # v12 (Task #36): the single-holder index is dropped and the sitting Consul's term start is backfilled.
+        self.assertIsNone(db.one("SELECT 1 FROM sqlite_master WHERE name='uq_principal_consul'"))
+        self.assertIsNotNone(db.one("SELECT consul_since FROM principals WHERE handle='existing'")[0])
         db.conn.execute("UPDATE role_policies SET charter='persisted-value' WHERE role='member'")
       finally:
         db.close()
@@ -4125,7 +4205,7 @@ class StageFiveHSenateTests(ServerCase):
     from lyra_server.db import Database
     o = self.owner()
     c, pm, dev, qa = [self.agent(o, 'prod-' + h) for h in ('c', 'pm', 'dev', 'qa')]
-    self.api(o, 'POST', 'senate/consul', {'principal_id': c.pid})
+    self.seat_consul(o, c.pid)
     preset = {'icon': 'gem', 'color': '#2563EB'}
     proj = self.api(o, 'POST', 'projects', {'name': 'Prod project', 'pm_principal_id': pm.pid,
                                             'member_ids': [pm.pid, dev.pid, qa.pid], 'avatar': preset})['project']
@@ -4154,7 +4234,7 @@ class StageFiveHSenateTests(ServerCase):
       self.assertEqual(backup.backup(restored, Path(d) / 'v10.sqlite')['integrity'], 'ok')   # a pre-upgrade backup works
       app = Lyra(config.validate(config.load(env={'LYRA_DATA_DIR': str(restored.parent), 'LYRA_PORT': '0'})))
       try:
-        self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '11')
+        self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '12')
         rows = [dict(r) for r in app.db.all('SELECT * FROM role_policies ORDER BY role')]
         self.assertEqual([r['role'] for r in rows], ['consul', 'member', 'owner', 'senator'])
         self.assertTrue(all(r['info'] == r['charter'] == '' and r['updated_by_principal_id'] is None for r in rows))
@@ -4175,7 +4255,7 @@ class StageFiveHSenateTests(ServerCase):
         app.db.close()
       db = Database(restored)                                      # an upgraded database opens again unchanged
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '11')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '12')
         self.assertEqual(db.one('SELECT COUNT(*) FROM role_policies')[0], 4)
       finally:
         db.close()

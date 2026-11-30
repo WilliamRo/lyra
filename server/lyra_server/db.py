@@ -11,7 +11,7 @@ import sqlite3
 import threading
 
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 
 def _schema_sql():
@@ -218,6 +218,19 @@ class Database:
           'BEGIN;' + _schema_sql() + "UPDATE meta SET value='11' WHERE key='schema_version'; COMMIT;"
         )
         v = 11
+      if v == 11:
+        # v12 (Task #36, Co-Consuls): up to two Consuls. The single-holder index goes (the cap of two is enforced
+        # in the appointing transaction); consul_since orders the holders, backfilled for a sitting Consul.
+        # An older chain may already have rebuilt principals from the current schema, column included.
+        cols = {r[1] for r in self.conn.execute('PRAGMA table_info(principals)')}
+        add = '' if 'consul_since' in cols else 'ALTER TABLE principals ADD COLUMN consul_since REAL;'
+        self.conn.executescript(
+          'BEGIN;'
+          'DROP INDEX IF EXISTS uq_principal_consul;' + add +
+          "UPDATE principals SET consul_since=COALESCE(admitted_at, created_at) "
+          "WHERE role='consul' AND consul_since IS NULL;"
+          "UPDATE meta SET value='12' WHERE key='schema_version'; COMMIT;")
+        v = 12
       if v > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {v} is newer than this server ({SCHEMA_VERSION})')
 

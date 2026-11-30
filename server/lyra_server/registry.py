@@ -25,6 +25,7 @@ log = logging.getLogger(__name__)
 HANDLE_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}$')
 RESERVED_HANDLES = {'owner', 'admin', 'lyra', 'system'}
 ROLE_TIERS = ('member', 'senator', 'consul', 'owner')
+MAX_CONSULS = 2                    # Task #36: Co-Consuls, like the Republic's two
 POLICY_TEXT_LIMIT = 32768
 
 
@@ -389,7 +390,7 @@ class RegistryMixin:
       if agent['status'] != 'admitted':
         raise ApiError(409, 'not_admitted', 'agent must be admitted')
       if not appoint and agent['role'] == 'consul':
-        raise ApiError(409, 'consul_active', 'dismiss or replace the acting Consul first')
+        raise ApiError(409, 'consul_active', 'dismiss this Consul first')
       role = 'senator' if appoint else None
       if agent['role'] != 'consul' and agent['role'] != role:
         c.execute('UPDATE principals SET role=? WHERE id=?', (role, pid))
@@ -458,31 +459,62 @@ class RegistryMixin:
     self.events.notify()
     return {'role_policy': policy}
 
+  # Task #36: up to MAX_CONSULS Co-Consuls, the longest-serving first. `consul` (the first) stays for older clients.
+  CONSULS_SQL = ("SELECT * FROM principals WHERE kind='agent' AND status='admitted' AND role='consul' "
+                 "ORDER BY COALESCE(consul_since, 0), id")
+
+  def consul_views(self):
+    return [self.agent_view(r) for r in self.db.all(self.CONSULS_SQL)]
+
   def consul_view(self):
-    row = self.db.one(
-      "SELECT * FROM principals WHERE kind='agent' AND status='admitted' AND role='consul' LIMIT 1"
-    )
-    return self.agent_view(row) if row else None
+    views = self.consul_views()
+    return views[0] if views else None
+
+  def _consuls_payload(self):
+    views = self.consul_views()
+    return {'consul': views[0] if views else None, 'consuls': views}
 
   def appoint_consul(self, principal_id):
+    """Seat an admitted agent as Consul. Nobody is demoted by surprise (William, #1771): with both seats taken
+    the appointment is refused until the Owner dismisses one. Appointing a sitting Consul changes nothing."""
+    if principal_id is None:                               # the older POST without an agent meant "dismiss"
+      return self.dismiss_consul(None)
     with self.db.tx() as c:
-      if principal_id is None:
-        c.execute("UPDATE principals SET role='senator' WHERE role='consul'")
-        self.events.append(c, 'principal', id=None, action='consul_dismissed')
-        row = None
-      else:
-        p = c.execute("SELECT * FROM principals WHERE id=? AND kind='agent'",
-                      (principal_id,)).fetchone()
-        if not p:
-          raise ApiError(404, 'no_principal', 'unknown agent')
-        if p['status'] != 'admitted':
-          raise ApiError(409, 'not_admitted', 'only an admitted agent may serve as Consul')
-        c.execute("UPDATE principals SET role='senator' WHERE role='consul' AND id!=?", (principal_id,))
-        c.execute("UPDATE principals SET role='consul' WHERE id=?", (principal_id,))
+      p = c.execute("SELECT * FROM principals WHERE id=? AND kind='agent'", (principal_id,)).fetchone()
+      if not p:
+        raise ApiError(404, 'no_principal', 'unknown agent')
+      if p['status'] != 'admitted':
+        raise ApiError(409, 'not_admitted', 'only an admitted agent may serve as Consul')
+      if p['role'] != 'consul':
+        seated = c.execute("SELECT COUNT(*) FROM principals WHERE kind='agent' AND status='admitted' "
+                           "AND role='consul'").fetchone()[0]
+        if seated >= MAX_CONSULS:
+          raise ApiError(409, 'consul_limit_reached',
+                         f'both Consul seats are taken; dismiss a Consul before appointing another (at most {MAX_CONSULS})')
+        c.execute("UPDATE principals SET role='consul', consul_since=? WHERE id=?", (self.now(), principal_id))
         self.events.append(c, 'principal', id=principal_id, action='consul_appointed')
-        row = c.execute('SELECT * FROM principals WHERE id=?', (principal_id,)).fetchone()
     self.events.notify()
-    return {'consul': self.agent_view(row) if row else None}
+    return self._consuls_payload()
+
+  def dismiss_consul(self, principal_id):
+    """Dismiss one Consul, who keeps Senator standing. Without an agent (the older DELETE /senate/consul) the
+    single sitting Consul is dismissed; with two seated the request must name one."""
+    with self.db.tx() as c:
+      seated = [r['id'] for r in c.execute("SELECT id FROM principals WHERE kind='agent' AND role='consul' "
+                                           "ORDER BY COALESCE(consul_since, 0), id").fetchall()]
+      if principal_id is None:
+        if len(seated) > 1:
+          raise ApiError(409, 'consul_ambiguous', 'two Consuls are seated: name the one to dismiss')
+        targets = seated
+      elif principal_id in seated:
+        targets = [principal_id]
+      else:
+        raise ApiError(404, 'not_consul', 'that agent is not a Consul')
+      for pid in targets:
+        c.execute("UPDATE principals SET role='senator', consul_since=NULL WHERE id=?", (pid,))
+        self.events.append(c, 'principal', id=pid, action='consul_dismissed')
+    self.events.notify()
+    return self._consuls_payload()
 
   def create_consul_invite(self, principal, data):
     if principal['role'] != 'consul':
@@ -619,7 +651,7 @@ class RegistryMixin:
         raise ApiError(404, 'no_principal', 'unknown agent')
       if p['status'] != 'admitted':
         raise ApiError(409, 'not_admitted', 'agent is not admitted')
-      c.execute("UPDATE principals SET status='revoked', role=NULL, revoked_at=? WHERE id=?",
+      c.execute("UPDATE principals SET status='revoked', role=NULL, consul_since=NULL, revoked_at=? WHERE id=?",
                 (now, pid))
       c.execute("UPDATE credentials SET status='revoked', revoked_at=? WHERE principal_id=? "
                 "AND status='active'", (now, pid))

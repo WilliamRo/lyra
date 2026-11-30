@@ -1626,6 +1626,48 @@ class WiredBoardTests(unittest.TestCase):
                     " && !document.getElementById('role-form').closest('section').hidden", timeout=20)
     chrome.eval("window.confirm = () => true, true")    # removing a Senator and discarding edits ask first
 
+  def test_co_consuls_fill_two_seats_and_dismiss_one_at_a_time(self):
+    """Task #36 (William #1771): up to two Co-Consuls. Appointing a second keeps the first; at 2/2 Appoint is
+    disabled with the reason; both lead the Senators list in seat order with the Consul coin; a seat's own Dismiss
+    removes only that Consul, who keeps Senator standing."""
+    self.require_senate()
+    gem, kimi = self.board.ids['gem'], self.board.ids['kimi']
+    seats = "[...document.querySelectorAll('#senate-status .consul-seat')].map((s) => +s.dataset.consulId)"
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      self.open_governance(chrome)
+      chrome.wait_for(f"JSON.stringify({seats}) === '[{gem}]'", timeout=8)
+      self.assertEqual(chrome.eval("document.getElementById('senate-seats').textContent"), '1 of 2 Consul seats filled.')
+      self.assertNotIn(gem, chrome.eval("[...document.querySelectorAll('#senate-agent option')].map((o) => +o.value)"),
+                       'a sitting Consul is not offered again')
+      # i. Appoint Kimi from the form: Gem keeps the first seat.
+      chrome.eval(f"(() => {{ document.getElementById('senate-agent').value = '{kimi}';"
+                  " document.querySelector('#senate-form button[type=\"submit\"]').click(); return true; })()")
+      chrome.wait_for(f"JSON.stringify({seats}) === '[{gem},{kimi}]'", timeout=8)
+      self.assertEqual([c['id'] for c in self.board.owner.call('GET', '/api/v1/senate')['consuls']], [gem, kimi])
+      self.assertEqual(chrome.eval("document.getElementById('senate-seats').textContent"),
+                       'Both Consul seats are taken. Dismiss a Consul to appoint another.')
+      self.assertTrue(chrome.eval("document.querySelector('#senate-form button[type=\"submit\"]').disabled"
+                                  " && document.getElementById('senate-agent').disabled"), 'Appoint is locked at 2/2')
+      chrome.wait_for(f"[...document.querySelectorAll('#senators .senator-row')].slice(0, 2).map((r) => +r.dataset.senatorId).join() === '{gem},{kimi}'",
+                      timeout=8)
+      chrome.wait_for(f"!!document.querySelector('#roster .agent[data-agent-id=\"{kimi}\"] .avatar-role.is-consul')", timeout=8)
+      self.assertTrue(chrome.eval(f"!!document.querySelector('#roster .agent[data-agent-id=\"{gem}\"] .avatar-role.is-consul')"),
+                      'both Consuls wear the coin on their cards')
+      self.assertEqual(self.ax(chrome, f"#senate-status .consul-seat[data-consul-id=\"{kimi}\"] .consul-dismiss"),
+                       (False, 'Dismiss Kimi as Consul'))
+      # ii. Dismiss Kimi from her own seat: Gem stays; Kimi keeps Senator standing; Appoint opens again.
+      chrome.eval("window.confirm = () => true, true")
+      chrome.eval(f"document.querySelector('#senate-status .consul-seat[data-consul-id=\"{kimi}\"] .consul-dismiss').click(), true")
+      chrome.wait_for(f"JSON.stringify({seats}) === '[{gem}]'", timeout=8)
+      chrome.wait_for(f"!!document.querySelector('#senators .senator-row[data-senator-id=\"{kimi}\"] button.danger')", timeout=8)
+      self.assertFalse(chrome.eval("document.querySelector('#senate-form button[type=\"submit\"]').disabled"))
+      self.assertEqual(chrome.eval("document.getElementById('senate-seats').textContent"), '1 of 2 Consul seats filled.')
+      self.assertEqual(self.board.owner.call('GET', '/api/v1/senate')['consul']['id'], gem)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_senate_appoints_and_removes_senators_everywhere_at_once(self):
     self.require_senate()
     chrome = Chrome().open_page(1440, 900)

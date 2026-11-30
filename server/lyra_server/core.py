@@ -200,7 +200,7 @@ class Lyra(AccountsMixin, RegistryMixin, MessagingMixin, AttachmentMixin, Projec
       agents = [self.agent_view(p) for p in agents]
       for agent in agents:      # owner board only: which task, project chat or message each working agent is on
         agent['current_work'] = self.current_work(self.db.conn, agent['id'], agent['presence'], now)
-      consul = self.consul_view()
+      consuls = self.consul_views()        # Task #36: up to two, the longest-serving first
       senators = [agent for agent in agents if agent['status'] == 'admitted' and agent['role'] in ('senator', 'consul')]
       role_policies = self.role_policies(ROLE_TIERS)
       projects = self.projects_view()
@@ -225,7 +225,7 @@ class Lyra(AccountsMixin, RegistryMixin, MessagingMixin, AttachmentMixin, Projec
     return {
       'now': now, 'version': __version__,
       'owner': {'id': owner['id'], 'display_name': owner['display_name'], 'avatar': loads(owner['avatar'])} if owner else None,
-      'consul': consul, 'senators': senators, 'role_policies': role_policies,
+      'consul': consuls[0] if consuls else None, 'consuls': consuls, 'senators': senators, 'role_policies': role_policies,
       'agents': agents, 'hosts': [hosts[key] for key in sorted(hosts)], 'projects': projects,
       'invites': [i for i in all_invites if i['state'] == 'open'],
       'senate_invites': [i for i in all_invites if i.get('issued_by') and i['issued_by']['kind'] == 'agent'],

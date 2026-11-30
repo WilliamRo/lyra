@@ -1145,7 +1145,7 @@
       roleBadgeAt(q('.control-who > .avatar', ctl), 'consul', 'Senate agent control');
       ok(!q('.pill.consul, .tag-consul', ctl), 'agent control: no inline pill');
       q('#senate-status').scrollIntoView({ block: 'center' });
-      roleBadgeAt(q('#senate-status > .avatar'), 'consul', 'Senate Consul card');
+      roleBadgeAt(q('#senate-status .consul-seat > .avatar'), 'consul', 'Senate Consul card');
       ok(q('#senate-status .consul-name').textContent === 'Gem' && q('#senate-status .pill.consul').textContent === 'Consul',
         'the Senate card names the Consul in text');
       await openRouteAudit();

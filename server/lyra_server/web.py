@@ -126,7 +126,7 @@ def h_invite_new(ctx):
 def h_senate_get(ctx):
   with ctx.app.db.lock:
     return {
-      'consul': ctx.app.consul_view(),
+      **ctx.app._consuls_payload(),
       'senators': ctx.app.senators_view(),
       'role_policies': ctx.app.role_policies(ROLE_TIERS),
       'invites': [i for i in ctx.app.list_invites()
@@ -142,7 +142,22 @@ def h_senate_appoint(ctx):
 
 @route('DELETE', r'/api/v1/senate/consul', ADMIN)
 def h_senate_dismiss(ctx):
-  return ctx.app.appoint_consul(None)
+  return ctx.app.dismiss_consul(None)
+
+
+# Task #36: Co-Consuls, one at a time by agent. POST seats one (409 consul_limit_reached at two); DELETE dismisses
+# that one, who keeps Senator standing.
+@route('POST', r'/api/v1/senate/consuls', ADMIN)
+def h_senate_consul_add(ctx):
+  pid = ctx.body().get('principal_id')
+  if type(pid) is not int or not 0 < pid < 2**63:
+    raise ApiError(422, 'bad_principal', 'principal_id must be a positive integer')
+  return ctx.app.appoint_consul(pid)
+
+
+@route('DELETE', r'/api/v1/senate/consuls/(\d+)', ADMIN)
+def h_senate_consul_remove(ctx, pid):
+  return ctx.app.dismiss_consul(int(pid))
 
 
 @route('POST', r'/api/v1/senate/senators', ADMIN_API)

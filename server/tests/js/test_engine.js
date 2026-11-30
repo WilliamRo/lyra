@@ -1336,6 +1336,10 @@
     var roster = LB.senatorRoster([{ id: 4, role: 'senator', display_name: 'Zed' }, { id: 2, role: 'senator', display_name: 'amy' },
       { id: 9, role: 'consul', display_name: 'Boris' }, { id: 5, role: null, display_name: 'Not one' }]);
     assert.deep(roster.map(function (s) { return s.id; }), [9, 2, 4], 'the Consul first, then by name; a non-Senator never listed');
+    // Task #36: Co-Consuls lead in seat order (the longest-serving first), whatever their names.
+    var two = LB.senatorRoster([{ id: 4, role: 'senator', display_name: 'Amy' }, { id: 7, role: 'consul', display_name: 'Abe' },
+      { id: 9, role: 'consul', display_name: 'Zed' }], [9, 7]);
+    assert.deep(two.map(function (s) { return s.id; }), [9, 7, 4], 'seat order, not names, among Consuls');
     var agents = [{ id: 1, status: 'admitted', role: null, display_name: 'Peter' }, { id: 2, status: 'admitted', role: 'senator', display_name: 'Amy' },
       { id: 3, status: 'revoked', role: null, display_name: 'Gone' }, { id: 9, status: 'admitted', role: 'consul', display_name: 'Boris' },
       { id: 6, status: 'admitted', display_name: 'dennis' }];

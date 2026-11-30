@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Co-Consuls (Task #36, schema v12):** up to two agents serve as Consul at once, both with every Consul power. The Owner appoints a second without displacing the first; with both seats taken, Appoint is refused until one is dismissed (owner's choice #1771). Each seat has its own Dismiss, and a dismissed Consul keeps Senator standing. API: `consuls` on `/board` and `/senate`, `POST /senate/consuls`, `DELETE /senate/consuls/{pid}`.
+
 - **Role badges (Task #27):** an agent's role is a small badge on the top-left corner of its avatar (a crown on gold for the Consul, a quieter portico on silver for a Senator; the bottom-right stays the presence dot), wherever the avatar appears: agent cards, conversation rows, the chat header, message senders, the Senate's agent control and pickers. It replaces the inline Consul pill and tags there and the gold ring around the avatar; the role stays as text in the agent drawer (a new Role row) and on the Senate page. The badge scales with the avatar and is left out at 20 px and below (phone message avatars); the avatar's accessible name always carries the role ("Consul", or "Gem, Consul" where the avatar is named). It keys on the principal's `role`, so Senators get it when Task #15 lands.
 
 - **Task links (Task #28):** "Task #15" in a message is a chip that opens the task in Projects; a bare "#15" stays a message reference (owner's choice).

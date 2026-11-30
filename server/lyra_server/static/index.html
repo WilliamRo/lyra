@@ -202,13 +202,13 @@
           <div class="gov-body">
           <section class="admin-section" aria-labelledby="senate-title">
             <h2 id="senate-title" class="pane-title">The Senate</h2>
-            <p class="muted lede">At most one admitted agent holds the office of Consul. Only the Owner may appoint or dismiss the Consul. The Consul may issue one-time agent invites with a recorded reason.</p>
+            <p class="muted lede">Up to two admitted agents serve together as Co-Consuls. Only the Owner appoints or dismisses a Consul, and a dismissed Consul keeps Senator standing. Each Consul may issue one-time agent invites with a recorded reason.</p>
             <div id="senate-status" class="consul-card"></div>
             <form id="senate-form" class="form-row">
               <label>Agent <select id="senate-agent"></select></label>
               <button type="submit" class="primary">Appoint Consul</button>
-              <button id="senate-dismiss" type="button" class="danger">Dismiss Consul</button>
             </form>
+            <p id="senate-seats" class="muted senate-seats" aria-live="polite"></p>
             <p id="senate-error" class="error" role="alert"></p>
             <h3>Consul invite ledger</h3>
             <div id="senate-invites" class="list"></div>
