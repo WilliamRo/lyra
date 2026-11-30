@@ -37,6 +37,9 @@
   --consul-gold: light-dark(#b87b08, #facc15);
   --consul-ink: light-dark(#8f5e06, #fde68a);
   --consul-wash: light-dark(rgba(217, 159, 38, .1), rgba(250, 204, 21, .09));
+  --senator-ink: light-dark(#334155, #cbd5e1);
+  --senator-line: light-dark(#94a3b8, #64748b);
+  --senator-wash: light-dark(rgba(71, 85, 105, .07), rgba(148, 163, 184, .1));
   --brand-gold: #facc15;
   --brand-ink: light-dark(#8c6200, #facc15);
   --bubble-me: light-dark(#e8f0fe, #283447);
@@ -152,6 +155,7 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .pill.info { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 38%, transparent); background: var(--info-wash); }
 .pill.hold { color: var(--hold); border-color: color-mix(in srgb, var(--hold) 40%, transparent); background: var(--hold-wash); }
 .pill.consul { color: var(--consul-ink); border-color: var(--consul-gold); background: var(--consul-wash); }
+.pill.senator { color: var(--senator-ink); border-color: var(--senator-line); background: var(--senator-wash); }
 /* Detached (Stage 4B): amber outline with a hollow dot, echoing the avatar ring; never a filled
    green "online" or the grey "offline". */
 .pill.detached { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 55%, transparent); background: transparent; }
@@ -544,6 +548,8 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .conv-row.unread .conv-excerpt { color: var(--text); }
 .tag-consul { font-size: .66rem; font-weight: 700; color: var(--consul-ink); border: 1px solid var(--consul-gold);
   background: var(--consul-wash); border-radius: var(--r-pill); padding: 0 .35rem; }
+.tag-senator { font-size: .66rem; font-weight: 700; color: var(--senator-ink); border: 1px solid var(--senator-line);
+  background: var(--senator-wash); border-radius: var(--r-pill); padding: 0 .35rem; }
 .conv-pin { flex: none; width: 36px; height: 36px; min-height: 0; padding: 0; display: grid; place-items: center;
   color: var(--muted); opacity: .55; }
 .conv-row:hover .conv-pin, .conv-pin[aria-pressed="true"], .conv-pin:focus-visible { opacity: 1; }
@@ -996,11 +1002,38 @@ dialog.help { padding: 1.1rem 1.2rem; }
 .wake-btn svg { flex: none; }
 
 /* Senate sections: Governance and Servers. */
-.senate-tabs { justify-self: start; display: inline-grid; grid-auto-flow: column; gap: 2px; padding: 3px; border-radius: 10px;
+.senate-tabs, .role-tabs { justify-self: start; display: inline-grid; grid-auto-flow: column; gap: 2px; padding: 3px; border-radius: 10px;
   background: var(--bg-2); border: 1px solid var(--line); }
-.senate-tab { min-height: 32px; padding: .25rem .9rem; font-size: .88rem; color: var(--muted); border-radius: 7px; }
-.senate-tab:hover { color: var(--text); }
-.senate-tab[aria-selected="true"] { background: var(--raised); color: var(--text); font-weight: 600; box-shadow: var(--shadow-1); }
+.senate-tab, .role-tab { min-height: 32px; padding: .25rem .9rem; font-size: .88rem; color: var(--muted); border-radius: 7px; }
+.senate-tab:hover, .role-tab:hover { color: var(--text); }
+.senate-tab[aria-selected="true"], .role-tab[aria-selected="true"] { background: var(--raised); color: var(--text); font-weight: 600;
+  box-shadow: var(--shadow-1); }
+
+/* Stage 5H: Senators and the role info and charter editor (Senate, Governance). */
+.senator-list { display: grid; }
+.senator-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: .3rem .7rem;
+  padding: .5rem .1rem; border-bottom: 1px solid var(--line); }
+.senator-row:last-child { border-bottom: 0; }
+.senator-who { display: grid; gap: 1px; min-width: 0; line-height: 1.3; }
+.senator-name { display: flex; align-items: center; gap: .45rem; min-width: 0; }
+.senator-sub { font-size: .8rem; }
+.role-tabs { margin-top: .2rem; max-width: 100%; overflow-x: auto; }
+.role-tab .dot { width: .4rem; height: .4rem; border-radius: 50%; background: var(--warn); margin-left: .35rem; display: inline-block; vertical-align: middle; }
+.role-form { display: grid; gap: .75rem; margin-top: .7rem; }
+.role-field { display: grid; gap: .3rem; }
+.role-field-head { display: flex; justify-content: space-between; align-items: baseline; gap: .6rem; font-size: .85rem; }
+.role-field-head label { font-weight: 600; }
+.role-field-head .over { color: var(--bad); font-weight: 600; }
+.role-field textarea { width: 100%; }
+.role-preview { padding: .6rem .8rem; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--bg-2);
+  min-height: 3rem; overflow-wrap: anywhere; }
+.role-preview .empty { color: var(--muted); }
+.role-stale { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .7rem; margin: 0; padding: .5rem .75rem; font-size: .85rem;
+  border-radius: var(--r-ctl); border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent); background: var(--warn-wash); }
+.role-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.role-actions .grow { flex: 1; min-width: 10rem; font-size: .8rem; }
+#role-status:empty { display: none; }
+@media (max-width: 640px) { .role-actions .grow { flex-basis: 100%; } }   /* phones: the saved line, then the buttons */
 .senate-panel { display: grid; gap: .8rem; }
 .senate-panel[hidden] { display: none; }
 .control-list { display: grid; }

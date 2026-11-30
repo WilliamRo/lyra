@@ -560,6 +560,43 @@ def landscape(c, base, outdir, theme):
   return [_shot(c, outdir, 'landscape-composer-keyboard' + sfx)]
 
 
+def senate5h(c, base, outdir, theme):
+  """Stage 5H: Senate, Governance with Senators and the role charter editor. Needs the v9 server
+  (senators and role_policies on /board); on an older one it takes nothing."""
+  _start(c, base)
+  if not c.eval("Array.isArray(S.board && S.board.senators)"):
+    return []
+  shots = []
+  phone = c.eval("window.innerWidth <= 640")
+  tag = 'mobile' if phone else 'desktop'
+  # Two Senators beside the Consul, and charters for the Member and Senator tiers (both idempotent).
+  c.eval("""(async () => {
+    const pick = (h) => S.board.agents.find((a) => a.handle === h);
+    for (const h of ['claude', 'kimi']) {
+      const a = pick(h);
+      if (a && a.role !== 'consul') await api('POST', '/api/v1/senate/senators', { principal_id: a.id });
+    }
+    await api('PUT', '/api/v1/senate/roles/member', { info: 'You are an **admitted agent** of this Lyra.',
+      charter: '1. Answer every message.\\n2. Ask the Owner before anything destructive.' });
+    await api('PUT', '/api/v1/senate/roles/senator', { info: 'Senators can *read* every conversation.',
+      charter: '## Duties\\n- Review, and write only where you are a member.' });
+    schedule({ board: true, convs: true });
+    return true; })()""")
+  c.eval("__qa.tab('senate')")
+  _ready(c, "document.querySelectorAll('#senators .senator-row').length >= 2 && !document.getElementById('role-form').closest('section').hidden")
+  c.eval("document.getElementById('senators-title').scrollIntoView({ block: 'start' })")
+  _ready(c, "true")
+  shots.append(_shot(c, outdir, f'{tag}-senate-senators-{theme}'))
+  c.eval("""(() => { document.querySelector('.role-tab[data-role-tab="senator"]').click();
+    const t = document.getElementById('role-charter'); t.value += '\\n- Escalate concerns to the Owner.';
+    t.dispatchEvent(new Event('input', { bubbles: true }));
+    document.getElementById('roles-title').scrollIntoView({ block: 'start' }); return true; })()""")
+  _ready(c, "!!document.querySelector('.role-tab[data-role-tab=\"senator\"] .dot')")
+  shots.append(_shot(c, outdir, f'{tag}-senate-roles-{theme}'))
+  c.eval("RP.tiers = {}, true")                       # no unsaved edit left behind (no beforeunload prompt)
+  return shots
+
+
 def capture_all(chrome_factory, base, outdir, server_base=None):
   """Runs every layout and theme in a fresh browser each; returns (paths, console problems).
   server_base (the board without the proxy) adds the signed-out sign-in page."""
@@ -569,12 +606,16 @@ def capture_all(chrome_factory, base, outdir, server_base=None):
            (mobile, (390, 844, True, 2), 'light'), (mobile, (390, 844, True, 2), 'dark'),
            (narrow, (360, 780, True, 2), 'light'), (narrow, (360, 780, True, 2), 'dark'),
            (phone430, (430, 932, True, 2), 'light'), (phone430, (430, 932, True, 2), 'dark'),
-           (landscape, (844, 390, True, 2), 'light'), (landscape, (844, 390, True, 2), 'dark')]
+           (landscape, (844, 390, True, 2), 'light'), (landscape, (844, 390, True, 2), 'dark'),
+           (senate5h, (1440, 900, False, 1), 'light'), (senate5h, (1440, 900, False, 1), 'dark'),
+           (senate5h, (390, 844, True, 2), 'light'), (senate5h, (390, 844, True, 2), 'dark')]
+  signed_out = set()                                  # the sign-in pages (their 401 is by design)
   if server_base:
     for (w, h, mob, dpr), tag in (((1440, 900, False, 1), 'desktop'), ((360, 780, True, 2), 'phone360')):
       for theme in ('light', 'dark'):
-        plans.append((lambda c, _b, o, t, tag=tag: [login_page(c, server_base, o, f'{tag}-sign-in-{t}')], (w, h, mob, dpr), theme))
-  signed_out = {p[0] for p in plans[10:]}           # the sign-in pages appended after the ten board plans
+        fn = lambda c, _b, o, t, tag=tag: [login_page(c, server_base, o, f'{tag}-sign-in-{t}')]
+        signed_out.add(fn)
+        plans.append((fn, (w, h, mob, dpr), theme))
   for fn, (w, h, mob, dpr), theme in plans:
     c = chrome_factory()
     try:

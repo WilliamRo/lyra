@@ -69,6 +69,16 @@
 //   LyraBoard.canReact(conv, msg)        -> the viewer may add or remove reactions on this message
 //   LyraBoard.messageRef(msg)            -> "#1033" for a message the server has stored, else null (Task #17)
 //   LyraBoard.reactionPath(messageId, emoji) / reactionProbeQuery(messageId)
+//
+// Stage 5H (Senators and role charters):
+//   LyraBoard.ROLE_TIERS / POLICY_MAX    -> ['member', 'senator', 'consul', 'owner'] / 32768 characters
+//   LyraBoard.roleTag(role)              -> { cls, text } for the Consul (gold) or a Senator (neutral), else null
+//   LyraBoard.tierLabel(role)            -> "Member", "Senator", ... ('' for anything else)
+//   LyraBoard.rolePolicies(raw)          -> one entry per tier in ladder order, empty text when missing
+//   LyraBoard.policyProblem(info, charter) -> '' or why Save cannot send
+//   LyraBoard.policyDirty(draft, saved) / policySync(draft, base, incoming) -> an edit survives live updates
+//   LyraBoard.senatorRoster(senators) / senatorCandidates(agents) -> the Senators block's lists
+//   LyraBoard.readOnlyNote(conv)         -> why the composer is closed, or ''
 (function (root) {
   'use strict';
 
@@ -680,6 +690,89 @@
     return appH < KB_MINIMAL ? 'minimal' : appH < KB_COMPACT ? 'compact' : 'full';
   }
 
+  // --- Stage 5H: Senators and role charters --------------------------------------------------------
+  var ROLE_TIERS = ['member', 'senator', 'consul', 'owner'];
+  var ROLE_LABELS = { member: 'Member', senator: 'Senator', consul: 'Consul', owner: 'Owner' };
+  var POLICY_MAX = 32768;
+
+  function isTier(role) { return typeof role === 'string' && Object.prototype.hasOwnProperty.call(ROLE_LABELS, role); }
+  function tierLabel(role) { return isTier(role) ? ROLE_LABELS[role] : ''; }
+
+  // The civic pill beside an agent's name. The Consul keeps its gold and shows only "Consul" (it also
+  // holds Senator standing, which the Senators block says); a Senator gets the neutral pill.
+  function roleTag(role) {
+    if (role === 'consul') return { cls: 'consul', text: 'Consul' };
+    if (role === 'senator') return { cls: 'senator', text: 'Senator' };
+    return null;
+  }
+
+  // role_policies as a list or a map keyed by tier -> one entry per tier, in ladder order, with empty
+  // text for a tier the Owner has not written yet (nothing is ever filled in for them).
+  function rolePolicies(raw) {
+    var byRole = {};
+    var list = Array.isArray(raw) ? raw
+      : raw && typeof raw === 'object' ? Object.keys(raw).map(function (k) { return Object.assign({ role: k }, raw[k]); }) : [];
+    list.forEach(function (p) { if (p && isTier(p.role)) byRole[p.role] = p; });
+    return ROLE_TIERS.map(function (role) {
+      var p = byRole[role] || {};
+      return { role: role, label: ROLE_LABELS[role],
+               info: typeof p.info === 'string' ? p.info : '', charter: typeof p.charter === 'string' ? p.charter : '',
+               updated_at: p.updated_at || null,
+               updated_by: p.updated_by && typeof p.updated_by === 'object' ? p.updated_by : null,
+               updated_by_principal_id: p.updated_by_principal_id != null ? p.updated_by_principal_id
+                 : p.updated_by && p.updated_by.id != null ? p.updated_by.id : null };
+    });
+  }
+
+  function policyProblem(info, charter) {
+    var parts = [['Info', info], ['Charter', charter]];
+    for (var i = 0; i < parts.length; i++) {
+      var n = textLength(parts[i][1] || '');
+      if (n > POLICY_MAX) return parts[i][0] + ' is too long (' + n + ' of ' + POLICY_MAX + ' characters).';
+    }
+    return '';
+  }
+
+  function policyDirty(draft, saved) {
+    var d = draft || {}; var s = saved || {};
+    return (d.info || '') !== (s.info || '') || (d.charter || '') !== (s.charter || '');
+  }
+
+  // A live update while the Owner edits one tier: an untouched draft follows the new text; an edited
+  // one is kept, and stale says the saved text changed elsewhere since the edit began.
+  function policySync(draft, base, incoming) {
+    var inc = incoming || {};
+    if (!policyDirty(draft, base)) {
+      return { draft: { info: inc.info || '', charter: inc.charter || '' }, base: inc, stale: false };
+    }
+    var moved = (inc.updated_at || null) !== ((base || {}).updated_at || null) || !!policyDirty(inc, base);
+    return { draft: draft, base: base, stale: moved };
+  }
+
+  function byName(a, b) {
+    var x = String(a.display_name || a.handle || '').toLowerCase();
+    var y = String(b.display_name || b.handle || '').toLowerCase();
+    return x < y ? -1 : x > y ? 1 : (a.id || 0) - (b.id || 0);
+  }
+
+  // The Consul first (it holds Senator standing), then the Senators by name.
+  function senatorRoster(senators) {
+    return (senators || []).filter(function (s) { return s && (s.role === 'senator' || s.role === 'consul'); })
+      .slice().sort(function (a, b) { return (a.role === 'consul' ? 0 : 1) - (b.role === 'consul' ? 0 : 1) || byName(a, b); });
+  }
+
+  // Who may be appointed Senator: admitted agents that hold no role yet, by name.
+  function senatorCandidates(agents) {
+    return (agents || []).filter(function (a) { return a && a.status === 'admitted' && !a.role; }).slice().sort(byName);
+  }
+
+  function readOnlyNote(conv) {
+    if (!conv) return '';
+    if (conv.kind === 'agent_agent') return 'Agent-to-agent conversation: read-only for the owner.';
+    if (conv.read_only) return 'Read only: you are not a member of this conversation.';
+    return '';
+  }
+
   // A Map used as an LRU: reading an entry makes it the newest; putting past the size drops the oldest.
   function lruGet(map, key) {
     if (!map || !map.has(key)) return null;
@@ -1137,6 +1230,17 @@
     keyboardOpen: keyboardOpen,
     viewportState: viewportState,
     keyboardFit: keyboardFit,
+    ROLE_TIERS: ROLE_TIERS,
+    POLICY_MAX: POLICY_MAX,
+    roleTag: roleTag,
+    tierLabel: tierLabel,
+    rolePolicies: rolePolicies,
+    policyProblem: policyProblem,
+    policyDirty: policyDirty,
+    policySync: policySync,
+    senatorRoster: senatorRoster,
+    senatorCandidates: senatorCandidates,
+    readOnlyNote: readOnlyNote,
     MODEL_PENDING: MODEL_PENDING,
     modelCatalog: modelCatalog,
     modelControl: modelControl,

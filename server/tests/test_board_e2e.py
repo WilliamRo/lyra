@@ -1550,6 +1550,121 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  # --- Stage 5H: Senators and role charters (need the schema v9 server) ------------------------------
+
+  def has_senate(self):
+    b = self.board.owner.call('GET', '/api/v1/board')
+    return isinstance(b.get('senators'), list) and 'role_policies' in b
+
+  def require_senate(self):
+    if not self.has_senate():
+      self.skipTest('needs the Stage 5H server (senators and role_policies on /board)')
+
+  def open_governance(self, chrome):
+    chrome.navigate(self.proxy.base + '/')
+    chrome.wait_for("document.querySelectorAll('#roster .agent').length >= 6", timeout=20)
+    chrome.eval("(() => { const s = JSON.parse(localStorage.getItem('lyra.ui.v2.state') || '{}'); s.activeTab = 'senate';"
+                " s.senateTab = 'governance'; localStorage.setItem('lyra.ui.v2.state', JSON.stringify(s)); return true; })()")
+    chrome.navigate(self.proxy.base + '/')
+    chrome.wait_for("document.querySelectorAll('#senators .senator-row').length >= 1"
+                    " && !document.getElementById('role-form').closest('section').hidden", timeout=20)
+    chrome.eval("window.confirm = () => true, true")    # removing a Senator and discarding edits ask first
+
+  def test_senate_appoints_and_removes_senators_everywhere_at_once(self):
+    self.require_senate()
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      self.open_governance(chrome)
+      gem, kimi = self.board.ids['gem'], self.board.ids['kimi']
+      rows = chrome.eval("[...document.querySelectorAll('#senators .senator-row')].map((r) => ({ id: +r.dataset.senatorId,"
+                         " text: r.textContent, remove: !!r.querySelector('button.danger') }))")
+      self.assertEqual(rows[0]['id'], gem, 'the Consul leads the Senators')
+      self.assertIn('holds Senator standing as Consul', rows[0]['text'])
+      self.assertFalse(rows[0]['remove'], 'the Consul is not removed here')
+      self.assertNotIn(gem, chrome.eval("[...document.querySelectorAll('#senator-agent option')].map((o) => +o.value)"))
+      # Appoint Kimi from the form: the block, the roster and the server agree.
+      chrome.eval(f"(() => {{ document.getElementById('senator-agent').value = '{kimi}';"
+                  " document.querySelector('#senator-form button[type=\"submit\"]').click(); return true; })()")
+      chrome.wait_for(f"!!document.querySelector('#senators .senator-row[data-senator-id=\"{kimi}\"] .pill.senator')", timeout=5)
+      chrome.wait_for(f"!!document.querySelector('#roster .agent[data-agent-id=\"{kimi}\"] .pill.senator')", timeout=5)
+      self.assertNotIn(kimi, chrome.eval("[...document.querySelectorAll('#senator-agent option')].map((o) => +o.value)"))
+      senate = self.board.owner.call('GET', '/api/v1/senate')
+      self.assertIn((kimi, 'senator'), [(x['id'], x['role']) for x in senate['senators']])
+      self.assertEqual(chrome.eval("document.querySelectorAll('#roster .pill.consul').length"), 1, 'gold stays the Consul\'s')
+      # Remove Kimi (after the confirmation): gone from the block and the roster.
+      chrome.eval(f"document.querySelector('#senators .senator-row[data-senator-id=\"{kimi}\"] button.danger').click(), true")
+      chrome.wait_for(f"!document.querySelector('#senators .senator-row[data-senator-id=\"{kimi}\"]')"
+                      f" && !document.querySelector('#roster .agent[data-agent-id=\"{kimi}\"] .pill.senator')", timeout=5)
+      self.assertNotIn(kimi, [x['id'] for x in self.board.owner.call('GET', '/api/v1/senate')['senators']])
+      # Dismissed elsewhere, the Consul steps down to Senator: the board follows live.
+      self.board.owner.call('DELETE', '/api/v1/senate/consul')
+      chrome.wait_for(f"!!document.querySelector('#senators .senator-row[data-senator-id=\"{gem}\"] button.danger')"
+                      f" && !!document.querySelector('#roster .agent[data-agent-id=\"{gem}\"] .pill.senator')"
+                      " && !document.querySelector('#roster .pill.consul')", timeout=8)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_role_charters_save_follow_live_updates_and_never_overwrite_silently(self):
+    self.require_senate()
+    chrome = Chrome().open_page(1440, 900)
+    val = lambda f: chrome.eval(f"document.getElementById('role-{f}').value")
+    def typed(field, text):
+      chrome.eval(f"(() => {{ const t = document.getElementById('role-{field}'); t.value = {json.dumps(text)};"
+                  " t.dispatchEvent(new Event('input', { bubbles: true })); return true; })()")
+    try:
+      self.open_governance(chrome)
+      chrome.eval("document.querySelector('.role-tab[data-role-tab=\"senator\"]').click(), true")
+      self.assertEqual((val('info'), val('charter')), ('', ''), 'every tier starts empty: nothing is prefilled')
+      self.assertIn('Not written yet', chrome.eval("document.getElementById('role-meta').textContent"))
+      self.assertTrue(chrome.eval("document.getElementById('role-save').disabled"), 'nothing to save yet')
+      # Write and save.
+      typed('info', 'Senators **read** every conversation.')
+      typed('charter', 'Duties: review.')
+      self.assertTrue(chrome.eval("!!document.querySelector('.role-tab[data-role-tab=\"senator\"] .dot')"), 'unsaved mark')
+      chrome.eval("document.getElementById('role-preview-toggle').click(), true")
+      self.assertEqual(chrome.eval("document.querySelector('#role-info-preview strong').textContent"), 'read', 'Markdown preview')
+      chrome.eval("document.getElementById('role-preview-toggle').click(), true")
+      chrome.eval("document.getElementById('role-save').click(), true")
+      chrome.wait_for("document.getElementById('role-status').textContent === 'Senator saved.'", timeout=5)
+      chrome.wait_for("document.getElementById('role-meta').textContent.endsWith('by you')", timeout=5)
+      roles = {p['role']: p for p in self.board.owner.call('GET', '/api/v1/senate/roles')['role_policies']}
+      self.assertEqual((roles['senator']['info'], roles['senator']['charter']), ('Senators **read** every conversation.', 'Duties: review.'))
+      self.assertEqual((roles['member']['info'], roles['consul']['charter']), ('', ''), 'other tiers untouched')
+      # Saved elsewhere while the tier is untouched: the editor follows (role_policy event).
+      self.board.owner.call('PUT', '/api/v1/senate/roles/senator', {'info': 'From elsewhere', 'charter': 'C2'})
+      chrome.wait_for("document.getElementById('role-info').value === 'From elsewhere'", timeout=8)
+      # Saved elsewhere during an edit: the edit is kept, flagged, and Save waits for a choice.
+      typed('charter', 'C2 plus mine')
+      self.board.owner.call('PUT', '/api/v1/senate/roles/senator', {'info': 'Third', 'charter': 'C3'})
+      chrome.wait_for("!document.getElementById('role-stale').hidden", timeout=8)
+      self.assertEqual(val('charter'), 'C2 plus mine')
+      self.assertTrue(chrome.eval("document.getElementById('role-save').disabled"))
+      chrome.eval("document.getElementById('role-keep').click(), true")
+      chrome.eval("document.getElementById('role-save').click(), true")
+      chrome.wait_for("document.getElementById('role-status').textContent === 'Senator saved.'", timeout=5)
+      roles = {p['role']: p for p in self.board.owner.call('GET', '/api/v1/senate/roles')['role_policies']}
+      self.assertEqual((roles['senator']['info'], roles['senator']['charter']), ('From elsewhere', 'C2 plus mine'),
+                       'the whole edit, kept knowingly, then saved')
+      # A save that loses the race is refused (409 role_policy_conflict) and nothing is overwritten.
+      typed('info', 'Racing edit')
+      chrome.eval("RP.tiers.senator.base = Object.assign({}, RP.tiers.senator.base, { updated_at: 1 }), true")
+      chrome.eval("document.getElementById('role-save').click(), true")
+      chrome.wait_for("document.getElementById('role-error').textContent.startsWith('Not saved')", timeout=5)
+      self.assertFalse(chrome.eval("document.getElementById('role-stale').hidden"))
+      roles = {p['role']: p for p in self.board.owner.call('GET', '/api/v1/senate/roles')['role_policies']}
+      self.assertEqual(roles['senator']['info'], 'From elsewhere', 'the refused save changed nothing')
+      # Load latest replaces the edit with what is saved.
+      chrome.eval("document.getElementById('role-load').click(), true")
+      chrome.wait_for("document.getElementById('role-info').value === 'From elsewhere' && document.getElementById('role-stale').hidden",
+                      timeout=5)
+      self.assertEqual(chrome.eval("document.getElementById('role-error').textContent"), '')
+      problems = [p for p in chrome.console_problems() if not ('409' in p and '/senate/roles/' in p)]
+      self.assertEqual(problems, [], 'only the deliberate 409 is logged')
+    finally:
+      chrome.eval("typeof RP === 'object' && (RP.tiers = {}), true")
+      chrome.close()
+
   def test_desktop_never_enters_the_keyboard_state(self):
     chrome = Chrome().open_page(1440, 900)
     try:
@@ -2495,6 +2610,7 @@ class WiredBoardTests(unittest.TestCase):
     out = keep or tempfile.mkdtemp(prefix='lyra-shots-', dir=os.environ.get('LYRA_TEST_TMP'))
     if not keep:
       self.addCleanup(shutil.rmtree, out, True)
+    v9 = self.has_senate()
     paths, problems = qa_shots.capture_all(Chrome, self.proxy.base, out, server_base=self.board.base)
     self.assertEqual(problems, [])
     names = {Path(p).name for p in paths}
@@ -2525,8 +2641,11 @@ class WiredBoardTests(unittest.TestCase):
                    'mobile-composer', 'mobile-composer-keyboard', 'phone430-composer', 'phone430-composer-keyboard',
                    'landscape-composer-keyboard'):
         self.assertIn(f'{view}-{theme}.png', names)
+      if v9:                                            # Stage 5H, with the schema v9 server only
+        for view in ('desktop-senate-senators', 'desktop-senate-roles', 'mobile-senate-senators', 'mobile-senate-roles'):
+          self.assertIn(f'{view}-{theme}.png', names)
     self.assertIn('favicon-sizes.png', names)
-    self.assertEqual(len(paths), 127)
+    self.assertEqual(len(paths), 127 + (8 if v9 else 0))
     for p in paths:
       data = Path(p).read_bytes()
       self.assertTrue(data.startswith(b'\x89PNG') and len(data) > 10_000, p)

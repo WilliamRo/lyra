@@ -728,7 +728,7 @@ function invalidate(flags) {
 // --- SSE: cursor seeded from /board, reset reloads, tick watchdog, reconnect banner --------
 
 const EVENT_TYPES = ['presence', 'principal', 'invite', 'pool', 'host', 'project', 'message', 'message_state',
-  'message_progress', 'reaction', 'conversation', 'server', 'reset', 'tick'];
+  'message_progress', 'reaction', 'conversation', 'server', 'role_policy', 'reset', 'tick'];
 
 function stopEvents() {
   if (S.es) { S.es.close(); S.es = null; }
@@ -1163,6 +1163,13 @@ function miniMeter(label, used, gb) {
     gb ? h('span', { class: 'rail-gb', text: gb }) : null);
 }
 
+// Stage 5H: the civic pill beside a name. The Consul keeps its gold (and shows only "Consul"); a
+// Senator gets the neutral one. tag: the compact form used inside message heads, rows and pickers.
+function roleBadge(role, tag) {
+  const t = B.roleTag(role);
+  return t ? h('span', { class: tag ? `tag-${t.cls}` : `pill ${t.cls}`, text: t.text }) : null;
+}
+
 function agentRow(a) {
   const p = a.presence || {};
   const st = p.status || {};
@@ -1209,7 +1216,7 @@ function agentRow(a) {
         p.provider ? prov(p.provider, 13, null) : null,
         ctx,
         model ? h('span', { class: 'agent-model', title: model, text: model }) : null,
-        consul ? h('span', { class: 'pill consul', text: 'Consul' }) : null,
+        roleBadge(a.role),
         B.modelPending(a) ? h('span', { class: 'model-pending', title: 'Model change pending',
           'aria-label': 'Model change pending' }, h('span', { class: 'model-pending-dot', 'aria-hidden': 'true' })) : null),
       h('span', { class: 'agent-line2' },
@@ -2418,7 +2425,7 @@ function convRow(c, opts) {
     lead,
     h('span', { class: 'conv-text' },
       h('span', { class: 'conv-title' }, h('span', { text: convTitle(c) }),
-        consul ? h('span', { class: 'tag-consul', text: 'Consul' }) : null,
+        c.kind === 'owner_agent' && agents[0] ? roleBadge(agents[0].role, true) : null,
         group ? h('span', { class: 'sr-only', text: `, ${groupKindLabel(c.kind).toLowerCase()} chat` }) : null),
       h('span', { class: 'conv-excerpt', text: convExcerpt(c) })),
     h('span', { class: 'conv-meta' },
@@ -3523,7 +3530,7 @@ function renderThreadHeader() {
   head.append(avatar(a, 'md', { status: presenceDot(a), consul }),
     h('div', { class: 'conv-who' },
       h('div', { class: 'who-name' }, h('span', { text: a.display_name }),
-        consul ? h('span', { class: 'pill consul', text: 'Consul' }) : null,
+        roleBadge(a.role),
         a.hold ? h('span', { class: 'pill hold', text: 'held' }) : null,
         statusPill(a)),
       h('div', { class: 'who-sub', text: [`@${a.handle}`, p.provider ? providerName(p.provider) : null,
@@ -3630,7 +3637,7 @@ function messageNode(m, ctx) {
   const consul = m.sender && m.sender.role === 'consul';
   const head = h('div', { class: 'msg-head' },
     h('strong', { text: mine ? 'You' : m.sender.display_name }),
-    consul ? h('span', { class: 'tag-consul', text: 'Consul' }) : null,
+    m.sender ? roleBadge(m.sender.role, true) : null,
     team ? h('span', { text: `to ${m.recipient.display_name}` }) : null,
     h('time', { datetime: new Date((m.created_at || now()) * 1000).toISOString(), title: fullTime(m.created_at),
       text: shortTime(m.created_at) }),
@@ -4548,6 +4555,7 @@ function composeMode() { return inGroup() ? 'queue' : S.composeMode || 'queue'; 
 function renderComposer() {
   const ro = !S.conv || S.conv.read_only || S.conv.kind === 'agent_agent';
   $('read-only').hidden = !(S.conv && ro);
+  $('read-only').textContent = B.readOnlyNote(S.conv);
   $('composer').hidden = ro;
   if (ro) { closeMention(); return; }
   resolveReply();
@@ -5260,7 +5268,7 @@ function memberChecks(root, people, selected, locked) {
     const id = `${root.id}-${p.id}`;
     root.append(h('label', { class: 'pick', for: id },
       h('input', { type: 'checkbox', id, value: p.id, checked: selected.includes(p.id), disabled: locked === p.id }),
-      avatar(p, 'xs'), p.display_name, p.role === 'consul' ? h('span', { class: 'tag-consul', text: 'Consul' }) : null));
+      avatar(p, 'xs'), p.display_name, roleBadge(p.role, true)));
   }
 }
 
@@ -5403,7 +5411,7 @@ function syncLeaderOptions(preferred) {
   sel.disabled = false;
   const want = people.some((m) => m.id === keep) ? keep : Math.min(...people.map((m) => m.id));
   people.forEach((m) => sel.append(h('option', { value: m.id, selected: m.id === want,
-    text: m.display_name + (m.role === 'consul' ? ' (Consul)' : '') })));
+    text: m.display_name + (B.roleTag(m.role) ? ` (${B.roleTag(m.role).text})` : '') })));
 }
 $('tf-assignees').addEventListener('change', () => syncLeaderOptions(null));
 
@@ -5681,6 +5689,8 @@ function renderSenate() {
   if (!S.board) return;
   renderSenateTabs();
   renderConsul();
+  renderSenators();
+  renderRoles();
   renderControl();
   renderAdmin();
   renderStorage(S.board.server_storage);
@@ -5745,7 +5755,7 @@ function renderControl() {
     const ctrl = a.control || {};
     box.append(h('div', { class: 'control-row', 'data-agent-id': a.id },
       h('span', { class: 'control-who' }, avatar(a, 'sm', { status: presenceDot(a), consul: a.role === 'consul' }),
-        h('span', { class: 'control-name' }, h('strong', { class: 'clip', text: a.display_name }),
+        h('span', { class: 'control-name' }, h('span', { class: 'clip' }, h('strong', { text: a.display_name }), ' ', roleBadge(a.role, true)),
           h('span', { class: 'muted clip', text: '@' + a.handle }))),
       h('span', { class: 'control-status' }, statusPill(a)),
       h('span', { class: 'control-consumer' }, consumerNode(a)),
@@ -5807,6 +5817,269 @@ $('senate-dismiss').addEventListener('click', async () => {
   if (!c || !window.confirm(`Dismiss ${c.display_name} as Consul?`)) return;
   try { await api('DELETE', '/api/v1/senate/consul'); schedule({ board: true, convs: true }); }
   catch (e) { $('senate-error').textContent = e.message; }
+});
+
+// --- Stage 5H: Senators ------------------------------------------------------------------------
+
+const SENATE_ERRORS = {
+  consul_active: 'The Consul holds Senator standing. Dismiss or replace the Consul first.',
+  not_admitted: 'Only an admitted agent can hold Senator standing.',
+  no_principal: 'That agent no longer exists.',
+};
+function senateError(e) { return (e && e.data && SENATE_ERRORS[e.data.error]) || (e && e.message) || 'Something went wrong.'; }
+
+function renderSenators() {
+  const supported = Array.isArray(S.board.senators);          // a server before schema v9 has no Senators
+  $('senators').closest('section').hidden = !supported;
+  if (!supported) return;
+  const box = clear($('senators'));
+  const roster = B.senatorRoster(S.board.senators);
+  if (!roster.length) box.append(h('p', { class: 'list-empty', text: 'No Senators appointed.' }));
+  for (const sen of roster) {
+    const a = agentById(sen.id) || sen;
+    const consul = sen.role === 'consul';
+    box.append(h('div', { class: 'senator-row', 'data-senator-id': sen.id },
+      avatar(a, 'sm', { status: presenceDot(Object.assign({ status: 'admitted' }, a)), consul }),
+      h('span', { class: 'senator-who' },
+        h('span', { class: 'senator-name' }, h('strong', { class: 'clip', text: a.display_name }), roleBadge(sen.role)),
+        h('span', { class: 'muted senator-sub', text: '@' + a.handle + (consul ? ', holds Senator standing as Consul' : '') })),
+      consul ? null : h('button', { type: 'button', class: 'danger', onclick: () => removeSenator(a) }, 'Remove')));
+  }
+  const keep = $('senator-agent').value;
+  const sel = clear($('senator-agent'));
+  const candidates = B.senatorCandidates(S.board.agents);
+  if (!candidates.length) sel.append(h('option', { value: '', text: 'No admitted agents without a role' }));
+  candidates.forEach((a) => sel.append(h('option', { value: a.id, selected: String(a.id) === keep, text: `${a.display_name} (@${a.handle})` })));
+  sel.disabled = !candidates.length;
+  $('senator-form').querySelector('button[type="submit"]').disabled = !candidates.length;
+}
+
+$('senator-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  $('senator-error').textContent = '';
+  const pid = $('senator-agent').value;
+  if (!pid) { $('senator-error').textContent = 'Select an admitted agent to appoint.'; return; }
+  try { applySenators(await api('POST', '/api/v1/senate/senators', { principal_id: Number(pid) })); }
+  catch (e) { $('senator-error').textContent = senateError(e); }
+});
+
+async function removeSenator(a) {
+  $('senator-error').textContent = '';
+  if (!window.confirm(`Remove Senator standing from ${a.display_name}? They keep their conversations but lose read access to the others.`)) return;
+  try { applySenators(await api('DELETE', `/api/v1/senate/senators/${a.id}`)); }
+  catch (e) { $('senator-error').textContent = senateError(e); }
+}
+
+// POST and DELETE answer {senators}: the block updates at once; the board reload that follows
+// brings every badge (roster, chats, message heads) in line.
+function applySenators(r) {
+  if (S.board && r && Array.isArray(r.senators)) {
+    S.board.senators = r.senators;
+    const roles = new Map(r.senators.map((x) => [x.id, x.role]));
+    (S.board.agents || []).forEach((a) => { if (a.role !== 'consul') a.role = roles.get(a.id) || null; });
+    renderSenators();
+  }
+  schedule({ board: true, convs: true });
+}
+
+// --- Stage 5H: role info and charters (the Owner writes them; nothing is prefilled) -------------
+// One draft per tier survives board refreshes and live updates (B.policySync); a tier edited
+// elsewhere meanwhile says so instead of silently replacing either version.
+
+const RP = { tier: 'member', tiers: {}, preview: false, saving: false, error: '' };
+
+function savedPolicy(role) {
+  return B.rolePolicies(S.board && S.board.role_policies).find((p) => p.role === role);
+}
+
+function rpEntry(role) {
+  if (!RP.tiers[role]) {
+    const saved = savedPolicy(role);
+    RP.tiers[role] = { draft: { info: saved.info, charter: saved.charter }, base: saved, stale: false };
+  }
+  return RP.tiers[role];
+}
+
+function savedBy(p) {
+  const pid = p.updated_by_principal_id;
+  if (pid == null) return '';
+  if (pid === ownerId() || (p.updated_by && p.updated_by.kind === 'owner')) return ' by you';
+  const a = agentById(pid) || p.updated_by;
+  return a && a.display_name ? ` by ${a.display_name}` : '';
+}
+
+function rpDirty(role) { const e = RP.tiers[role]; return !!e && B.policyDirty(e.draft, e.base); }
+
+function renderRoles() {
+  const supported = !!(S.board && S.board.role_policies);
+  $('role-form').closest('section').hidden = !supported;
+  if (!supported) return;
+  for (const role of Object.keys(RP.tiers)) {                  // follow live updates without losing an edit
+    const e = RP.tiers[role];
+    const next = B.policySync(e.draft, e.base, savedPolicy(role));
+    e.draft = next.draft; e.base = next.base;
+    // Stale while the saved version differs from the edit's base, or a refused save (409) named a newer one.
+    const refused = e.conflictAt != null && e.conflictAt !== ((e.base && e.base.updated_at) || null);
+    e.stale = rpDirty(role) && (next.stale || refused);
+  }
+  const e = rpEntry(RP.tier);
+  if ($('role-info').value !== e.draft.info) $('role-info').value = e.draft.info;
+  if ($('role-charter').value !== e.draft.charter) $('role-charter').value = e.draft.charter;
+  renderRoleChrome();
+}
+
+// Everything around the two fields; typing calls only this, so the textareas are never rewritten.
+function renderRoleChrome() {
+  const role = RP.tier;
+  const e = rpEntry(role);
+  document.querySelectorAll('.role-tab').forEach((b) => {
+    const on = b.dataset.roleTab === role;
+    b.setAttribute('aria-selected', String(on));
+    b.tabIndex = on ? 0 : -1;
+    const dirty = rpDirty(b.dataset.roleTab);
+    const dot = b.querySelector('.dot');
+    if (dirty && !dot) b.append(h('span', { class: 'dot', 'aria-hidden': 'true' }));
+    if (!dirty && dot) dot.remove();
+    b.setAttribute('aria-label', B.tierLabel(b.dataset.roleTab) + (dirty ? ', unsaved changes' : ''));
+  });
+  $('role-form').setAttribute('aria-labelledby', 'role-tab-' + role);
+  for (const f of ['info', 'charter']) {
+    const n = B.textLength(e.draft[f]);
+    const count = $(`role-${f}-count`);
+    count.textContent = `${n.toLocaleString()} / ${B.POLICY_MAX.toLocaleString()}`;
+    count.classList.toggle('over', n > B.POLICY_MAX);
+    $(`role-${f}`).hidden = RP.preview;
+    const pv = $(`role-${f}-preview`);
+    pv.hidden = !RP.preview;
+    if (RP.preview) {
+      clear(pv);
+      if (e.draft[f].trim()) pv.append(renderBody(e.draft[f]));
+      else pv.append(h('p', { class: 'empty', text: 'Nothing written yet.' }));
+    }
+  }
+  const tag = $('role-preview-toggle');
+  tag.textContent = RP.preview ? 'Edit' : 'Preview';
+  tag.setAttribute('aria-pressed', String(RP.preview));
+  const saved = savedPolicy(role) || e.base || {};          // the latest save, even while an edit is stale
+  const meta = $('role-meta');
+  // Every tier exists from the start (empty, with the migration's timestamp): empty text is "not written".
+  const written = !!((saved.info || '').trim() || (saved.charter || '').trim());
+  meta.textContent = written && saved.updated_at ? `Saved ${ago(saved.updated_at)}${savedBy(saved)}`
+    : written ? 'Saved' : `Not written yet: ${B.tierLabel(role)} agents see nothing for this tier.`;
+  meta.title = written && saved.updated_at ? fullTime(saved.updated_at) : '';
+  $('role-stale').hidden = !e.stale;
+  const dirty = rpDirty(role);
+  const problem = B.policyProblem(e.draft.info, e.draft.charter);
+  $('role-discard').disabled = !dirty || RP.saving;
+  $('role-save').disabled = !dirty || !!problem || RP.saving || e.stale;
+  $('role-save').textContent = RP.saving ? 'Saving...' : 'Save';
+  $('role-error').textContent = problem || RP.error;
+}
+
+function setRoleTier(role, focus) {
+  RP.tier = role;
+  RP.error = '';
+  $('role-status').textContent = '';
+  renderRoles();
+  if (focus) document.querySelector(`.role-tab[data-role-tab="${role}"]`).focus();
+}
+
+document.querySelectorAll('.role-tab').forEach((b) => b.addEventListener('click', () => setRoleTier(b.dataset.roleTab)));
+document.querySelector('.role-tabs').addEventListener('keydown', (ev) => {
+  const tiers = B.ROLE_TIERS;
+  const at = tiers.indexOf(RP.tier);
+  const keys = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
+  let next = null;
+  if (keys[ev.key]) next = tiers[(at + keys[ev.key] + tiers.length) % tiers.length];
+  else if (ev.key === 'Home') next = tiers[0];
+  else if (ev.key === 'End') next = tiers[tiers.length - 1];
+  if (!next) return;
+  ev.preventDefault();
+  setRoleTier(next, true);
+});
+
+for (const f of ['info', 'charter']) {
+  $(`role-${f}`).addEventListener('input', () => {
+    rpEntry(RP.tier).draft[f] = $(`role-${f}`).value;
+    RP.error = '';
+    $('role-status').textContent = '';
+    renderRoleChrome();
+  });
+}
+
+$('role-preview-toggle').addEventListener('click', () => { RP.preview = !RP.preview; renderRoleChrome(); });
+
+$('role-discard').addEventListener('click', () => {
+  if (!rpDirty(RP.tier)) return;
+  if (!window.confirm(`Discard your changes to the ${B.tierLabel(RP.tier)} tier?`)) return;
+  delete RP.tiers[RP.tier];
+  $('role-status').textContent = 'Changes discarded.';
+  renderRoles();
+});
+
+$('role-load').addEventListener('click', () => {
+  if (!window.confirm(`Replace your edit with the latest saved ${B.tierLabel(RP.tier)} text?`)) return;
+  delete RP.tiers[RP.tier];
+  RP.error = '';
+  renderRoles();
+});
+
+// Keep the edit and take the latest save as its base: the next Save replaces that version knowingly.
+$('role-keep').addEventListener('click', () => {
+  const e = rpEntry(RP.tier);
+  const latest = savedPolicy(RP.tier);
+  e.base = Object.assign({}, latest, { updated_at: Math.max(latest.updated_at || 0, e.conflictAt || 0) || null });
+  e.stale = false;
+  e.conflictAt = null;
+  RP.error = '';
+  $('role-status').textContent = 'Your edit is kept. Save to replace the other version.';
+  renderRoleChrome();
+});
+
+$('role-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const role = RP.tier;
+  const e = rpEntry(role);
+  if (RP.saving || !rpDirty(role) || B.policyProblem(e.draft.info, e.draft.charter)) return;
+  RP.saving = true;
+  RP.error = '';
+  $('role-status').textContent = '';
+  renderRoleChrome();
+  const sent = { info: e.draft.info, charter: e.draft.charter };
+  const body = Object.assign({}, sent, e.base && e.base.updated_at ? { expected_updated_at: e.base.updated_at } : {});
+  try {
+    const r = await api('PUT', `/api/v1/senate/roles/${role}`, body);
+    const raw = (r && r.role_policy) || Object.assign({ role, updated_at: now() }, sent);
+    const saved = B.rolePolicies([Object.assign({ role }, raw)]).find((p) => p.role === role);
+    if (S.board) {
+      const list = B.rolePolicies(S.board.role_policies).map((p) => (p.role === role ? saved : p));
+      S.board.role_policies = list;
+    }
+    // Text typed while the save was in flight stays a draft on top of what was saved.
+    RP.tiers[role] = { draft: { info: e.draft.info, charter: e.draft.charter }, base: saved, stale: false };
+    if (RP.tier === role) $('role-status').textContent = `${B.tierLabel(role)} saved.`;
+    schedule({ board: true });
+  } catch (err) {
+    if (err.status === 409 && err.data && err.data.error === 'role_policy_conflict') {
+      const cur = RP.tiers[role];
+      if (cur) {
+        cur.stale = true;
+        const at = err.data.updated_at || err.data.current_updated_at;
+        cur.conflictAt = typeof at === 'number' ? at : -1;      // -1: newer, time unknown
+      }
+      RP.error = 'Not saved: someone else saved this tier first. Load the latest, or keep your edit and save again.';
+      schedule({ board: true });
+    } else {
+      RP.error = err.status === 404 ? 'This server does not support role charters yet.' : err.message;
+    }
+  } finally {
+    RP.saving = false;
+    if (S.board) renderRoles();
+  }
+});
+
+window.addEventListener('beforeunload', (ev) => {
+  if (Object.keys(RP.tiers).some(rpDirty)) { ev.preventDefault(); ev.returnValue = ''; }
 });
 
 function poolLabel(p) { return `${providerName(p.provider)}: ${p.label}`; }

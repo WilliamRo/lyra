@@ -1319,4 +1319,57 @@
     assert.eq(LB.activeWorker({ active_worker: {} }), null);
     assert.eq(LB.activeWorker(null), null);
   });
+
+  test('board: Stage 5H civic badges, the Senators lists and the read-only note', function () {
+    assert.deep(LB.roleTag('consul'), { cls: 'consul', text: 'Consul' }, 'the Consul keeps its gold and only its own pill');
+    assert.deep(LB.roleTag('senator'), { cls: 'senator', text: 'Senator' });
+    assert.ok(LB.roleTag(null) === null && LB.roleTag('member') === null && LB.roleTag('owner') === null && LB.roleTag('__proto__') === null);
+    assert.deep(LB.ROLE_TIERS, ['member', 'senator', 'consul', 'owner']);
+    assert.deep(LB.ROLE_TIERS.map(LB.tierLabel), ['Member', 'Senator', 'Consul', 'Owner']);
+    assert.eq(LB.tierLabel('constructor'), '', 'never a prototype key');
+    var roster = LB.senatorRoster([{ id: 4, role: 'senator', display_name: 'Zed' }, { id: 2, role: 'senator', display_name: 'amy' },
+      { id: 9, role: 'consul', display_name: 'Boris' }, { id: 5, role: null, display_name: 'Not one' }]);
+    assert.deep(roster.map(function (s) { return s.id; }), [9, 2, 4], 'the Consul first, then by name; a non-Senator never listed');
+    var agents = [{ id: 1, status: 'admitted', role: null, display_name: 'Peter' }, { id: 2, status: 'admitted', role: 'senator', display_name: 'Amy' },
+      { id: 3, status: 'revoked', role: null, display_name: 'Gone' }, { id: 9, status: 'admitted', role: 'consul', display_name: 'Boris' },
+      { id: 6, status: 'admitted', display_name: 'dennis' }];
+    assert.deep(LB.senatorCandidates(agents).map(function (a) { return a.id; }), [6, 1], 'admitted agents without a role, by name');
+    assert.deep(LB.senatorRoster(null), []);
+    assert.deep(LB.senatorCandidates(undefined), []);
+    assert.eq(LB.readOnlyNote({ kind: 'agent_agent', read_only: true }), 'Agent-to-agent conversation: read-only for the owner.');
+    assert.eq(LB.readOnlyNote({ kind: 'project', read_only: true }), 'Read only: you are not a member of this conversation.');
+    assert.eq(LB.readOnlyNote({ kind: 'owner_agent', read_only: false }), '');
+    assert.eq(LB.readOnlyNote(null), '');
+  });
+
+  test('board: Stage 5H role policies, limits and an edit that survives live updates', function () {
+    var all = LB.rolePolicies([{ role: 'senator', info: 'S', charter: 'Sc', updated_at: 10, updated_by_principal_id: 1 },
+      { role: 'bogus', info: 'x' }, { role: '__proto__', info: 'y' }]);
+    assert.deep(all.map(function (p) { return p.role; }), ['member', 'senator', 'consul', 'owner'], 'every tier, in ladder order');
+    assert.deep([all[0].info, all[0].charter, all[0].updated_at], ['', '', null], 'an unwritten tier is empty, never prefilled');
+    assert.deep([all[1].info, all[1].charter, all[1].updated_at, all[1].updated_by_principal_id, all[1].label], ['S', 'Sc', 10, 1, 'Senator']);
+    assert.eq(all[0].updated_by_principal_id, null);
+    var by = LB.rolePolicies([{ role: 'owner', info: 'O', updated_at: 5, updated_by: { id: 1, kind: 'owner', display_name: 'Owner' } }])[3];
+    assert.deep([by.updated_by.display_name, by.updated_by_principal_id], ['Owner', 1], 'updated_by also gives the id');
+    assert.eq(LB.rolePolicies([{ role: 'owner', updated_by: 'x' }])[3].updated_by, null, 'a non-object updated_by is ignored');
+    var keyed = LB.rolePolicies({ consul: { info: 'C', charter: '' }, owner: { info: 7 } });
+    assert.deep([keyed[2].info, keyed[3].info], ['C', ''], 'a keyed map works too; a non-string is ignored');
+    assert.eq(LB.rolePolicies(null).length, 4);
+    var rocket = '🚀';
+    assert.eq(LB.POLICY_MAX, 32768);
+    assert.eq(LB.policyProblem(new Array(32769).join(rocket), ''), '', '32768 emoji (65536 UTF-16 units) fit');
+    assert.eq(LB.policyProblem('', new Array(32770).join('a')), 'Charter is too long (32769 of 32768 characters).');
+    assert.eq(LB.policyProblem(new Array(32770).join('a'), 'ok'), 'Info is too long (32769 of 32768 characters).');
+    assert.ok(!LB.policyDirty({ info: '', charter: '' }, { info: '', charter: '' }));
+    assert.ok(LB.policyDirty({ info: 'a', charter: '' }, { info: '', charter: '' }));
+    assert.ok(!LB.policyDirty({}, null), 'missing text counts as empty');
+    var base = { info: 'v1', charter: 'c1', updated_at: 10 };
+    var other = { info: 'v2', charter: 'c1', updated_at: 20 };
+    var got = LB.policySync({ info: 'v1', charter: 'c1' }, base, other);
+    assert.deep([got.draft.info, got.base.updated_at, got.stale], ['v2', 20, false], 'an untouched draft follows the new text');
+    got = LB.policySync({ info: 'mine', charter: 'c1' }, base, other);
+    assert.deep([got.draft.info, got.base.updated_at, got.stale], ['mine', 10, true], 'an edit is kept and flagged');
+    got = LB.policySync({ info: 'mine', charter: 'c1' }, base, Object.assign({}, base));
+    assert.deep([got.draft.info, got.stale], ['mine', false], 'an unrelated refresh is not a conflict');
+  });
 })(typeof window !== 'undefined' ? window : globalThis);
