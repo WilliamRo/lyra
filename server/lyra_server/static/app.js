@@ -1153,6 +1153,14 @@ function agentRow(a) {
     oncontextmenu: admitted ? (ev) => openAgentMenu(ev, a) : null,
     onkeydown: admitted ? (ev) => { if (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10')) openAgentMenu(ev, a); } : null },
     h('span', { class: 'agent-chev', 'aria-hidden': 'true' }, icon('chevron', 14)));
+  // The work label opens the work; its secondary gestures match the row's: the context menu (right-click,
+  // Shift+F10, the menu key) and middle-click to chat (Sama's review).
+  const workBtn = work ? h('button', { type: 'button', class: 'agent-work', title: `${work}: ${workHint(a.current_work)}`,
+    onclick: () => goToWork(a.current_work),
+    oncontextmenu: admitted ? (ev) => openAgentMenu(ev, a) : null,
+    onkeydown: admitted ? (ev) => { if (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10')) openAgentMenu(ev, a); } : null },
+  work) : null;
+  if (workBtn && admitted) B.bindMiddleClick(workBtn, () => openWith(a));
   const face = h('div', { class: 'agent-face' },
     avatar(a, 'md', { status: presenceDot(a), consul }),
     h('span', { class: 'agent-text' },
@@ -1167,8 +1175,7 @@ function agentRow(a) {
       h('span', { class: 'agent-line2' },
         a.hold ? h('span', { class: 'pill hold', title: `Held${a.hold.reason ? ': ' + a.hold.reason : ''}`, text: 'held' }) : null,
         statusPill(a),
-        work ? h('button', { type: 'button', class: 'agent-work', title: `${work}: ${workHint(a.current_work)}`,
-          onclick: () => goToWork(a.current_work) }, work) : null,
+        workBtn,
         extras.length ? h('span', { class: 'agent-extra', title: extras.join(', '), text: extras.join(', ') }) : null)));
 
   // Chat is a gesture, not chrome: middle-click the row (the drawer keeps "Message" for keyboard and touch).

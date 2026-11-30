@@ -1748,6 +1748,19 @@
       ok(middle(gem), 'mousedown default (autoscroll) prevented');
       await until(() => q('#conv-header .who-name') && q('#conv-header .who-name').textContent.indexOf('Gem') === 0, 3000, 'Gem chat opened');
       ok(gem.getAttribute('aria-expanded') === 'false', 'middle-click does not toggle the drawer');
+      // The work label on top of the row keeps the row's secondary gestures (Task #22 review).
+      ok(middle(agentMain('Kimi')), 'Kimi middle-click');
+      await until(() => q('#conv-header .who-name') && q('#conv-header .who-name').textContent.indexOf('Kimi') === 0, 3000, 'Kimi chat opened');
+      const label = q('.agent-work', agentMain('Gem').closest('.agent'));
+      ok(label && middle(label), 'middle-click on the work label');
+      await until(() => q('#conv-header .who-name') && q('#conv-header .who-name').textContent.indexOf('Gem') === 0, 3000, 'Gem chat from the label');
+      ok(agentMain('Gem').getAttribute('aria-expanded') === 'false', 'the label middle-click does not toggle the drawer');
+      const ctx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 160, clientY: 300 });
+      q('.agent-work', agentMain('Gem').closest('.agent')).dispatchEvent(ctx);
+      await until(() => !q('#agent-menu').hidden, 2000, 'agent menu from the work label');
+      ok(ctx.defaultPrevented, 'the browser menu is replaced');
+      q('#agent-menu').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      await until(() => q('#agent-menu').hidden, 2000, 'agent menu closed');
       const revoked = agentMain('Old helper');
       ok(revoked.title === 'Click for details', 'no chat gesture for a revoked agent');
     });
