@@ -13,11 +13,10 @@
 
   function bubble(who, body, mine, extra) {
     var wrap = el('div', 'g-msg' + (mine ? ' mine' : ''));
-    if (!mine) wrap.appendChild(A.el(who, 'sm', { consul: who.consul }));
+    if (!mine) wrap.appendChild(A.el(who, 'sm'));        // who.role draws the role badge (Task #27)
     var b = el('div', 'g-bubble');
     var head = el('div', 'g-head');
     head.appendChild(el('strong', null, who.display_name));
-    if (who.consul) head.appendChild(el('span', 'g-consul', 'Consul'));
     head.appendChild(el('span', null, mine ? 'to Dario, 14:02' : '14:05'));
     b.appendChild(head);
     var md = el('div', 'msg-body');
@@ -58,7 +57,7 @@
                  { text: 'Draft CSP and KaTeX rules', status: 'active' },
                  { text: 'Write acceptance QA checks', status: 'pending' }] } }, { now: 2 }, {}));
   thread.appendChild(ask);
-  var answer = bubble(Object.assign({ consul: true }, dario), reply, false);
+  var answer = bubble(Object.assign({ role: 'consul' }, dario), reply, false);
   var strip = el('div', 'image-strip');
   var c = document.createElement('canvas');
   c.width = 1600; c.height = 900;
@@ -99,7 +98,7 @@
   var avatars = $('avatars');
   ['dario', 'claude', 'echo', 'gem', 'kimi', 'atlas', 'nova', 'orion'].forEach(function (h, idx) {
     avatars.appendChild(A.el({ handle: h, display_name: h[0].toUpperCase() + h.slice(1) }, 'md',
-      { status: idx % 3 ? 'on' : 'off', consul: h === 'dario' }));
+      { status: idx % 3 ? 'on' : 'off', role: h === 'dario' ? 'consul' : h === 'kimi' ? 'senator' : null }));
   });
   avatars.appendChild(A.el({ handle: 'custom', display_name: 'Custom', avatar: { bg: '#ffd60a', icon: 'star' } }, 'lg'));
   avatars.appendChild(A.stack([dario, { handle: 'claude', display_name: 'Claude' }], 'xs'));

@@ -3,6 +3,7 @@
 //   LyraAvatar.spec(principal)                -> { bg, fg, text, custom }
 //   LyraAvatar.el(principal, size, options)   -> <span class="avatar avatar-md"> (DOM); options.shape
 //                                                'square' draws a rounded square (projects, Task #24)
+//   LyraAvatar.roleLabel('consul')            -> 'Consul' ('Senator' for 'senator', '' for anything else)
 //   LyraAvatar.contrast('#ffffff', '#3730a3') -> WCAG contrast ratio
 // principal.avatar follows the server (schema v4): a preset string (an icon token such as
 // "star", a short emoji, or initials) or an object { icon, color } where color is a hex value
@@ -12,6 +13,9 @@
 // the picture is cropped to the circle and falls back to the icon or initials if it fails to load.
 // Anything with a name and a stable key renders the same way: a project passes { id: 'project-<id>',
 // display_name: <name>, avatar } with shape 'square' and gets its initials and a stable colour.
+// Task #27: principal.role ('consul' or 'senator'; options.role overrides it) adds the role mark, a small
+// coin on the top-left corner (the presence dot keeps the bottom-right), and puts the role in the
+// avatar's accessible name: "Consul" beside a visible name, or "<options.label>, Consul".
 (function (root) {
   'use strict';
 
@@ -31,6 +35,13 @@
   var ICONS = { spark: '✦', star: '★', moon: '☾', sun: '☀', bolt: 'ϟ',
                 gem: '◆', orbit: '◎', leaf: '❦', wave: '∿', key: '⚷' };
   var SIZES = { xs: 'avatar-xs', sm: 'avatar-sm', md: 'avatar-md', lg: 'avatar-lg' };
+  // Task #27: the roles with a mark, each glyph drawn in a 12 x 12 box: a crown for the Consul, a portico
+  // (the Senate's columns) for a Senator. Colours live in avatar.css.
+  var ROLES = {
+    consul: { label: 'Consul', path: 'M1.2 3.4 4 5.9 6 2.1l2 3.8 2.8-2.5-.8 6.5H2z' },
+    senator: { label: 'Senator', path: 'M6 1.3 11 4.3H1zM2.2 5.2h1.7v3.5H2.2zm2.95 0h1.7v3.5h-1.7zm2.95 0h1.7v3.5H8.1zM1.3 9.4h9.4v1.5H1.3z' },
+  };
+  var SVG_NS = 'http://www.w3.org/2000/svg';
   var HEX_RE = /^#[0-9a-fA-F]{6}$/;
   // The same rule as the server (registry.AVATAR_IMAGE_RE): shipped pictures under /static/avatars/ and
   // Stage 5C uploads under /api/v1/avatars/<content hash>.<ext>, whose name changes with the picture,
@@ -108,6 +119,34 @@
     return null;
   }
 
+  function roleKey(principal, options) {
+    var o = options || {};
+    var r = Object.prototype.hasOwnProperty.call(o, 'role') ? o.role
+      : o.consul ? 'consul' : principal && principal.role;      // the older { consul: true } still works
+    return typeof r === 'string' && Object.prototype.hasOwnProperty.call(ROLES, r) ? r : null;
+  }
+
+  function roleLabel(role) {
+    return typeof role === 'string' && Object.prototype.hasOwnProperty.call(ROLES, role) ? ROLES[role].label : '';
+  }
+
+  // The coin: decorative inside the avatar (the avatar's own name carries the role), with a tooltip.
+  function roleMark(doc, role) {
+    var mark = doc.createElement('span');
+    mark.className = 'avatar-role is-' + role;
+    mark.title = ROLES[role].label;
+    var svg = doc.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 12 12');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    var path = doc.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', ROLES[role].path);
+    path.setAttribute('fill', 'currentColor');
+    svg.appendChild(path);
+    mark.appendChild(svg);
+    return mark;
+  }
+
   function spec(principal) {
     var p = principal || {};
     var base = pick(p);
@@ -138,7 +177,7 @@
     var n = doc.createElement('span');
     n.className = 'avatar ' + (SIZES[size] || SIZES.md);
     if (o.shape === 'square') n.classList.add('is-square');
-    if (o.consul) n.classList.add('is-consul');
+    var role = roleKey(principal, o);
     var paint = function () { n.style.backgroundColor = s.bg; n.style.color = s.fg; };
     var label = doc.createElement('span');
     label.className = 'avatar-text';
@@ -167,9 +206,14 @@
       dot.className = 'avatar-status is-' + o.status;
       n.appendChild(dot);
     }
-    if (o.label) {
+    if (role) {
+      n.setAttribute('data-role', role);
+      n.appendChild(roleMark(doc, role));
+    }
+    var name = role ? (o.label ? o.label + ', ' : '') + ROLES[role].label : o.label;
+    if (name) {
       n.setAttribute('role', 'img');
-      n.setAttribute('aria-label', o.label);
+      n.setAttribute('aria-label', name);
     } else {
       n.setAttribute('aria-hidden', 'true');
     }
@@ -188,7 +232,7 @@
   }
 
   root.LyraAvatar = {
-    version: '3.2.0',
+    version: '3.3.0',
     PALETTE: PALETTE.map(function (p) { return Object.assign({}, p); }),
     ICONS: Object.assign({}, ICONS),
     spec: spec,
@@ -199,5 +243,6 @@
     color: color,
     hash: fnv1a,
     imagePath: imagePath,
+    roleLabel: roleLabel,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

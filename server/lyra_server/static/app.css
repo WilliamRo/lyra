@@ -40,6 +40,14 @@
   --senator-ink: light-dark(#334155, #cbd5e1);
   --senator-line: light-dark(#94a3b8, #64748b);
   --senator-wash: light-dark(rgba(71, 85, 105, .07), rgba(148, 163, 184, .1));
+  /* Task #27: the role coins on avatars (avatar.css). Glyph on face 7:1 or more; the edge on the card 3:1
+     or more (the rim in light, the face itself in dark). */
+  --consul-coin: light-dark(#f0b429, #facc15);
+  --consul-coin-rim: light-dark(#9a6700, #a16207);
+  --consul-coin-ink: #3d2800;
+  --senator-coin: light-dark(#e2e8f0, #aab3c0);
+  --senator-coin-rim: light-dark(#7b8595, #6b7584);
+  --senator-coin-ink: light-dark(#334155, #1e2733);
   --brand-gold: #facc15;
   --brand-ink: light-dark(#8c6200, #facc15);
   --bubble-me: light-dark(#e8f0fe, #283447);
@@ -546,10 +554,6 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .conv-meta { display: grid; justify-items: end; gap: 3px; font-size: .72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .conv-row.unread .conv-title { font-weight: 700; }
 .conv-row.unread .conv-excerpt { color: var(--text); }
-.tag-consul { font-size: .66rem; font-weight: 700; color: var(--consul-ink); border: 1px solid var(--consul-gold);
-  background: var(--consul-wash); border-radius: var(--r-pill); padding: 0 .35rem; }
-.tag-senator { font-size: .66rem; font-weight: 700; color: var(--senator-ink); border: 1px solid var(--senator-line);
-  background: var(--senator-wash); border-radius: var(--r-pill); padding: 0 .35rem; }
 .conv-pin { flex: none; width: 36px; height: 36px; min-height: 0; padding: 0; display: grid; place-items: center;
   color: var(--muted); opacity: .55; }
 .conv-row:hover .conv-pin, .conv-pin[aria-pressed="true"], .conv-pin:focus-visible { opacity: 1; }

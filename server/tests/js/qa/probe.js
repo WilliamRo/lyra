@@ -916,7 +916,7 @@
     await openRouteAudit();
     const csp = await until(() => taskRow('CSP style-src-attr'), 4000, 'CSP task');
     const who = q('.task-now .task-now-who .avatar', csp);
-    ok(who && who.getAttribute('aria-label') === 'Working now: Gem', 'card: the active worker leads the line');
+    ok(who && who.getAttribute('aria-label') === 'Working now: Gem, Consul', 'card: the active worker leads the line (and its role, Task #27)');
     ok(q('.task-now-text', csp) && q('.task-now-label', csp).textContent === 'Current work', 'card: the current work follows');
     ok(!q('.task-now-who', taskRow('Segment-wise static path checks')), 'nobody on the finished task');
     const wr = who.getBoundingClientRect();
@@ -1076,6 +1076,110 @@
       const row = await openProjectRows();
       ok(squared(q('.conv-main > .avatar', row)) && tall(q('.conv-main', row)), 'the project row: its avatar, a 44 px row');
       await noCrossing('mobile project rows');
+    });
+  }
+  // ---------------------------------------------------------------------------
+  // Task #27: an agent's role is one badge on its avatar's top-left corner (the dot keeps the bottom-right)
+  // ---------------------------------------------------------------------------
+  function roleBadgeAt(av, role, where) {
+    ok(av, where + ': no avatar');
+    const mark = q(':scope > .avatar-role.is-' + role, av);
+    ok(mark && av.dataset.role === role, `${where}: no ${role} badge`);
+    const a = av.getBoundingClientRect(), m = mark.getBoundingClientRect();
+    ok(m.width >= 9.5 && m.width <= a.width / 2 + 0.5, `${where}: a ${m.width} px badge on a ${a.width} px avatar`);
+    ok(m.left < a.left + a.width / 4 && m.top < a.top + a.height / 4 && m.right < a.left + a.width * 0.6
+      && m.bottom < a.top + a.height * 0.6, `${where}: the badge is not on the top-left corner`);
+    const dot = q(':scope > .avatar-status', av);
+    if (dot) {
+      const d = dot.getBoundingClientRect();
+      ok(d.left > a.left + a.width / 2 && d.top > a.top + a.height / 2, where + ': the presence dot left the bottom-right');
+    }
+    ok(getComputedStyle(av).boxShadow === 'none', where + ': a ring around the avatar: ' + getComputedStyle(av).boxShadow);
+    const label = role === 'consul' ? 'Consul' : 'Senator';
+    ok(av.getAttribute('role') === 'img' && /(^|, )(Consul|Senator)$/.test(av.getAttribute('aria-label') || '')
+      && av.getAttribute('aria-label').endsWith(label), `${where}: the avatar's name is "${av.getAttribute('aria-label')}"`);
+  }
+  const gemCard = () => agentMain('Gem') && agentMain('Gem').closest('.agent');
+  async function task27Desktop() {
+    await step('task #27: Gem\'s role is one badge on the avatar\'s top-left: card, pinned row, chat header, messages', async () => {
+      q('[data-tab="chats"]').click();
+      const card = await until(gemCard, 3000, 'Gem card');
+      roleBadgeAt(q('.agent-face > .avatar', card), 'consul', 'card');
+      ok(!q('.pill.consul, .tag-consul', card), 'card: no inline Consul pill on the first row');
+      ok(card.classList.contains('is-consul'), 'card: the row accent stays');
+      ok(q('.agent-main', card).getAttribute('aria-label') === 'Gem, Consul, details', 'card: ' + q('.agent-main', card).getAttribute('aria-label'));
+      const dario = agentMain('Dario').closest('.agent');
+      ok(!q('.avatar-role', dario) && q('.agent-face > .avatar', dario).getAttribute('aria-hidden') === 'true', 'no role, no badge');
+      // The pinned Gem row: the badge on its avatar, the row's gold bar, no tag beside the name.
+      const row = await until(() => qa('.conv-row', group('pinned')).find((r) => q('.conv-title span', r).textContent === 'Gem'), 3000, 'pinned Gem');
+      roleBadgeAt(q('.conv-main > .avatar', row), 'consul', 'pinned row');
+      ok(!q('.pill.consul, .tag-consul', row) && row.classList.contains('is-consul'), 'pinned row: no inline tag, the bar stays');
+      ok(q('.conv-title', row).textContent === 'Gem', 'nothing beside the name: ' + q('.conv-title', row).textContent);
+      // Gem's chat header.
+      q('.conv-main', row).click();
+      await until(() => q('#conv-header .who-name span') && q('#conv-header .who-name span').textContent === 'Gem', 4000, 'Gem chat');
+      roleBadgeAt(q('#conv-header > .avatar'), 'consul', 'chat header');
+      ok(!q('#conv-header .pill.consul, #conv-header .tag-consul') && q('#conv-header').classList.contains('is-consul'),
+        'chat header: no inline pill, the gold underline stays');
+      // Gem's messages in the task chat: the badge on each sender avatar, no tag in the heads.
+      await openGroup('CSP style-src-attr');
+      const fromGem = qa('#messages .msg:not(.mine)').filter((m) => q('.msg-head strong', m) && q('.msg-head strong', m).textContent === 'Gem');
+      ok(fromGem.length >= 2, 'messages from Gem: ' + fromGem.length);
+      fromGem.forEach((m, i) => roleBadgeAt(q(':scope > .avatar', m), 'consul', 'message ' + (i + 1)));
+      ok(!q('#messages .tag-consul, #messages .pill.consul'), 'no inline Consul tag in the message heads');
+      const other = qa('#messages .msg:not(.mine)').find((m) => q('.msg-head strong', m) && q('.msg-head strong', m).textContent === 'Dario');
+      ok(!other || !q('.avatar-role', other), 'Dario has no badge');
+      await noCrossing('role badges in a chat');
+    });
+    await step('task #27: the drawer and the Senate still name the role; the Senate list and avatar rows carry it', async () => {
+      const id = await openDrawer('Gem');
+      const dt = qa('.agent-details .kv dt', gemCard()).find((d) => d.textContent === 'Role');
+      ok(dt && dt.nextElementSibling.textContent === 'Consul', 'the drawer names the role');
+      ok(!qa('.agent-details .kv dt', gemCard()).some((d) => d !== dt && d.textContent === 'Role'), 'once');
+      agentMain('Gem').click();
+      await until(() => !q('.agent-details', gemCard()), 2000, 'drawer closed');
+      q('[data-tab="senate"]').click();
+      if (q('#senate-tab-governance') && !q('#senate-tab-governance').hidden) q('#senate-tab-governance').click();
+      const ctl = await until(() => q(`.control-row[data-agent-id="${id}"]`), 4000, 'agent control');
+      ctl.scrollIntoView({ block: 'center' });
+      roleBadgeAt(q('.control-who > .avatar', ctl), 'consul', 'Senate agent control');
+      ok(!q('.pill.consul, .tag-consul', ctl), 'agent control: no inline pill');
+      q('#senate-status').scrollIntoView({ block: 'center' });
+      roleBadgeAt(q('#senate-status > .avatar'), 'consul', 'Senate Consul card');
+      ok(q('#senate-status .consul-name').textContent === 'Gem' && q('#senate-status .pill.consul').textContent === 'Consul',
+        'the Senate card names the Consul in text');
+      await openRouteAudit();
+      ok(qa('.proj-head .avatar-row .avatar').some((a) => a.getAttribute('aria-label') === 'Gem, Consul'), 'member avatars name the role');
+      q('[data-tab="chats"]').click();
+    });
+  }
+  async function task27Mobile() {
+    await step('mobile: Gem\'s badge on the card, row and header; 20 px message avatars leave it out but keep the role in their name', async () => {
+      q('[data-tab="agents"]').click();
+      const card = await until(() => gemCard() && gemCard().offsetParent && gemCard(), 3000, 'Gem card');
+      card.scrollIntoView({ block: 'center' });
+      roleBadgeAt(q('.agent-face > .avatar', card), 'consul', 'phone card');
+      ok(!q('.pill.consul, .tag-consul', card), 'no inline pill');
+      q('[data-tab="chats"]').click();
+      if (q('.chats').dataset.view === 'thread') { q('.conv-back').click(); await wait(50); }
+      const row = await until(() => qa('.conv-row', group('pinned')).find((r) => q('.conv-title span', r).textContent === 'Gem'), 3000, 'pinned Gem');
+      roleBadgeAt(q('.conv-main > .avatar', row), 'consul', 'phone row');
+      q('.conv-main', row).click();
+      await until(() => q('.chats').dataset.view === 'thread' && q('#conv-header .who-name span')
+        && q('#conv-header .who-name span').textContent === 'Gem', 3000, 'Gem thread');
+      roleBadgeAt(q('#conv-header > .avatar'), 'consul', 'phone header');
+      await noCrossing('mobile role header');
+      q('.conv-back').click();
+      await until(() => q('.chats').dataset.view === 'list', 2000, 'list');
+      await openGroup('CSP style-src-attr');
+      const av = qa('#messages .msg:not(.mine) > .avatar').find((a) => a.dataset.role === 'consul');
+      ok(av && Math.round(av.getBoundingClientRect().width) === 20, 'a 20 px sender avatar');
+      ok(getComputedStyle(q('.avatar-role', av)).display === 'none', 'no badge at 20 px');
+      ok(av.getAttribute('aria-label') === 'Consul' && av.getAttribute('role') === 'img', 'the role stays in its name');
+      ok(!q('#messages .tag-consul, #messages .pill.consul'), 'no inline tag');
+      await noCrossing('mobile role messages');
+      q('.conv-back').click();
+      await until(() => q('.chats').dataset.view === 'list', 2000, 'back to the list');
     });
   }
   async function task21Mobile() {
@@ -2317,7 +2421,8 @@
       const titles = qa('#conv-list .conv-group-title').map((t) => t.textContent);
       ok(JSON.stringify(titles) === JSON.stringify(['Pinned', 'Direct Message', 'Project & task chats', 'DM Between Agents']),
         'groups ' + titles);
-      ok(q('#conv-list .conv-row').classList.contains('is-consul'), 'pinned Gem conversation shows Consul gold');
+      ok(q('#conv-list .conv-row').classList.contains('is-consul') && q('#conv-list .conv-row .conv-main > .avatar > .avatar-role.is-consul')
+        && !q('#conv-list .conv-row .tag-consul'), 'pinned Gem conversation: the gold bar and the badge on its avatar, no inline tag');
       const toggle = q('.conv-group-toggle', group('team'));
       ok(toggle.getAttribute('aria-expanded') === 'false' && q('.conv-group-body', group('team')).hidden, 'collapsed by default');
       ok(q('.conv-group-count', group('team')).textContent === '10', 'ten agent DMs');
@@ -2791,6 +2896,7 @@
     await stage5eDesktop();
     await task21Desktop();
     await task24Desktop();
+    await task27Desktop();
     await stage5dDesktop();
     await task26Desktop();
     await task31Desktop();
@@ -3059,7 +3165,7 @@
     R.viewport = [window.innerWidth, window.innerHeight];
     R.theme = document.getElementById('themeToggle').getAttribute('aria-checked') === 'true' ? 'dark' : 'light';
     try { localStorage.clear(); } catch (_e) { /* ignore */ }
-    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); await stage5eMobile(); await stage5dMobile(); await task21Mobile(); await task24Mobile(); await task26Mobile(); await task31Mobile(); } else await desktop();
+    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); await stage5eMobile(); await stage5dMobile(); await task21Mobile(); await task24Mobile(); await task26Mobile(); await task31Mobile(); await task27Mobile(); } else await desktop();
     const out = document.createElement('pre');
     out.id = 'lyra-qa';
     out.textContent = JSON.stringify(R);
