@@ -3347,6 +3347,48 @@ class StageFiveHSenateTests(ServerCase):
     self.assertEqual(actual, status, (method, path, body))
     return body
 
+  def test_senate_policy_writes_follow_current_appointments_and_tier(self):
+    owner = self.owner()
+    senator, consul, member = [self.agent(owner, h) for h in ('policy-s', 'policy-c', 'policy-m')]
+    self.api(owner, 'POST', 'senate/senators', {'principal_id': senator.pid})
+    self.api(owner, 'POST', 'senate/consul', {'principal_id': consul.pid})
+    for editor in (senator, consul):
+      visible = {p['role']: p for p in self.api(editor, 'GET', 'me/roles')['role_policies']}
+      for tier in ('member', 'senator'):
+        with self.subTest(editor=editor.pid, tier=tier):
+          draft = {'info': f'Info by {editor.pid}', 'charter': f'Charter for {tier}',
+                   'expected_updated_at': visible[tier]['updated_at']}
+          saved = self.api(editor, 'PUT', f'senate/roles/{tier}', draft)['role_policy']
+          self.assertEqual((saved['info'], saved['charter']), (draft['info'], draft['charter']))
+          self.assertEqual((saved['updated_by_principal_id'], saved['updated_by']['handle']),
+                           (editor.pid, 'policy-s' if editor is senator else 'policy-c'))
+      for tier in ('consul', 'owner'):
+        self.api(editor, 'PUT', f'senate/roles/{tier}', {'info': '', 'charter': ''}, 403)
+    for tier in ('member', 'senator', 'consul', 'owner'):
+      self.api(member, 'PUT', f'senate/roles/{tier}', {'info': '', 'charter': ''}, 403)
+    # Removal takes effect even if the agent already read a revision and just echoes its current text.
+    current = self.api(senator, 'GET', 'me/roles')['role_policies'][0]
+    self.api(owner, 'DELETE', f'senate/senators/{senator.pid}')
+    self.api(senator, 'PUT', 'senate/roles/member', {'info': current['info'], 'charter': current['charter'],
+                                                     'expected_updated_at': current['updated_at']}, 403)
+
+  def test_two_senators_edit_the_same_revision(self):
+    owner = self.owner()
+    first, second = [self.agent(owner, h) for h in ('charter-a', 'charter-b')]
+    drafts = []
+    for agent in (first, second):
+      self.api(owner, 'POST', 'senate/senators', {'principal_id': agent.pid})
+      policy = self.api(agent, 'GET', 'me/roles')['role_policies'][1]
+      drafts.append({'info': policy['info'], 'charter': f'Draft by {agent.pid}', 'expected_updated_at': policy['updated_at']})
+    path = 'senate/roles/senator'
+    saved = self.api(first, 'PUT', path, drafts[0])['role_policy']
+    conflict = self.api(second, 'PUT', path, drafts[1], 409)
+    self.assertEqual((conflict['error'], conflict['updated_at']), ('role_policy_conflict', saved['updated_at']))
+    self.assertEqual(self.api(second, 'GET', 'me/roles')['role_policies'][1], saved)
+    drafts[1]['expected_updated_at'] = saved['updated_at']
+    retry = self.api(second, 'PUT', path, drafts[1])['role_policy']
+    self.assertEqual((retry['charter'], retry['updated_by']['handle']), (drafts[1]['charter'], 'charter-b'))
+
   def test_roster_transitions_events_and_revocation(self):
     o = self.owner()
     a, b = self.agent(o, 'civic-a'), self.agent(o, 'civic-b')

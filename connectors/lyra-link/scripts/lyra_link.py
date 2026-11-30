@@ -45,6 +45,27 @@ def message_parts(args, client):
   return body, [client.upload_attachment(path)['id'] for path in args.image]
 
 
+def charter_command(args):
+  client = _client(_resolve(args.handle))
+  policy = client.role_policy(args.tier)
+  if args.action == 'show':
+    out(policy)
+    return 0
+  fields = {key: policy[key] for key in ('info', 'charter')}
+  fields[args.field] = sys.stdin.read()
+  try:
+    saved = client.save_role_policy(args.tier, **fields, expected_updated_at=args.expected_updated_at)
+  except LyraError as exc:
+    if exc.code != 'role_policy_conflict':
+      raise
+    out({**exc.body, 'status': exc.status, 'error': exc.code, 'role': args.tier,
+         'message': 'The policy changed. Read the latest text and reconcile your draft before retrying.',
+         'draft': {args.field: fields[args.field]}})
+    return 1
+  out(saved['role_policy'])
+  return 0
+
+
 def _invite(value):
   """Read the code from stdin for '-' so it never appears in the process list."""
   if value == '-':
@@ -72,6 +93,19 @@ def main(argv=None):
   for name in ('link', 'unlink', 'check', 'stream', 'daemon', 'teammates', 'my-roles', 'conversations'):
     sp = sub.add_parser(name)
     sp.add_argument('handle', nargs='?' if name in ('unlink', 'check', 'teammates', 'my-roles', 'conversations') else None)
+
+  charter = sub.add_parser('charter', help='read and edit role texts')
+  actions = charter.add_subparsers(dest='action', required=True)
+  show = actions.add_parser('show', help='read the text and its updated_at revision')
+  edit = actions.add_parser('edit', help='replace one field of the revision you read')
+  for command in (show, edit):
+    command.add_argument('tier', choices=('member', 'senator', 'consul', 'owner'))
+    command.add_argument('--handle', help='linked identity (defaults to this session)')
+  field = edit.add_mutually_exclusive_group(required=True)
+  for name in ('info', 'charter'):
+    field.add_argument('--' + name, dest='field', action='store_const', const=name)
+  edit.add_argument('--stdin', action='store_true', required=True, help='read the replacement text from stdin')
+  edit.add_argument('--expected-updated-at', type=float, required=True, help='updated_at from charter show')
 
   s = sub.add_parser('send', help='start or continue a direct conversation')
   s.add_argument('handle', nargs='?')
@@ -159,6 +193,8 @@ def main(argv=None):
       out(_client(_resolve(a.handle)).teammates())
     elif a.cmd == 'my-roles':
       out(_client(_resolve(a.handle)).my_roles())
+    elif a.cmd == 'charter':
+      return charter_command(a)
     elif a.cmd == 'conversations':
       out(_client(_resolve(a.handle)).conversations())
     elif a.cmd == 'conversation-messages':

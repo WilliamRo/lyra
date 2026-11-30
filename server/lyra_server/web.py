@@ -165,10 +165,10 @@ def h_role_policies(ctx):
   return {'role_policies': ctx.app.role_policies(ROLE_TIERS)}
 
 
-@route('PUT', r'/api/v1/senate/roles/([^/]+)', ADMIN_API)
+@route('PUT', r'/api/v1/senate/roles/([^/]+)', EITHER)
 def h_role_policy_save(ctx, role):
   # Two 32768-character fields may each expand to 12 bytes/character in escaped JSON.
-  return ctx.app.save_role_policy(ctx.principal, role, ctx.body(1024 * 1024))
+  return ctx.app.save_role_policy(ctx.principal, ctx.is_admin, role, ctx.body(1024 * 1024))
 
 
 @route('DELETE', r'/api/v1/admin/invites/(\d+)', ADMIN)
