@@ -948,6 +948,43 @@
   async function task21Desktop() {
     await step('task #21: card shows who is on it now; timeline shows workers and Posted by', async () => { await task21Checks(false); });
   }
+  async function task46Checks(phone) {
+    await openRouteAudit();
+    const row = await until(() => taskRow('Port the legacy migration script'), 4000, 'Task #46 migration task');
+    q('[data-act="history"]', row).scrollIntoView({ block: 'center' });
+    q('[data-act="history"]', row).click();
+    await until(() => qa('#th-list .th-item').length >= 2, 4000, 'Task #46 timeline');
+    const item = qa('#th-list .th-item').find((li) => q('.th-summary', li).textContent === 'Pair @gem and Old helper on QA review');
+    ok(item, 'Task #46 summary keeps clean textContent');
+    const sumChips = qa('.th-summary .th-inline-person', item);
+    ok(sumChips.length === 2, 'two inline chips in summary, got ' + sumChips.length);
+    ok(!sumChips[0].classList.contains('is-retired') && q('.avatar img.avatar-img', sumChips[0]),
+      'active @gem renders live image chip');
+    const oldChip = sumChips[1], oldAv = q('.avatar', oldChip);
+    ok(oldChip.classList.contains('is-retired') && oldAv.classList.contains('is-retired'), 'retired chip marked gray');
+    ok(oldAv.getAttribute('data-retired') === 'true' && getComputedStyle(oldAv).filter.indexOf('grayscale') !== -1,
+      'retired inline avatar has grayscale filter');
+    ok(!q('.avatar-status', oldAv), 'retired inline avatar has no status dot');
+    ok(oldAv.title === 'Old helper (Retired)' && (oldAv.getAttribute('aria-label') || '').indexOf('Retired') !== -1,
+      'retired inline avatar has accessible Retired label');
+    const det = q('.th-detail', item);
+    ok(det && det.textContent === 'Inspect server/lyra_server/projects.py, `Claude` in claude.md, boris/task46-history-avatars, 1d982a2e, and coordinate with Dario/Gem.',
+      'detail preserves protected paths, inline code, branches, commits');
+    const detChips = qa('.th-detail .th-inline-person', item);
+    ok(detChips.length === 2 && detChips[0].textContent === 'Dario' && detChips[1].textContent === 'Gem',
+      'detail matches Dario/Gem without corrupting paths or backticks, got ' + detChips.map((c) => c.textContent));
+    if (phone) {
+      const d = q('#task-history-dialog').getBoundingClientRect();
+      ok(detChips.concat(sumChips).every((el) => { const r = el.getBoundingClientRect(); return r.width === 0 || (r.left >= d.left - 1 && r.right <= d.right + 1); }),
+        'inline chips fit phone dialog');
+    }
+    await noCrossing('task #46 inline avatars');
+    q('#task-history-dialog [data-close]').click();
+    await until(() => !q('#task-history-dialog').open, 2000, 'Task #46 dialog closed');
+  }
+  async function task46Desktop() {
+    await step('task #46: inline worker avatars render cleanly, keep code tokens intact, and gray retired agents', async () => { await task46Checks(false); });
+  }
   // ---------------------------------------------------------------------------
   // Task #24: project avatars, edited like agent avatars, shown as rounded squares
   // ---------------------------------------------------------------------------
@@ -1185,6 +1222,12 @@
   async function task21Mobile() {
     await step('mobile: task #21 worker avatars and Posted by fit the phone', async () => {
       await task21Checks(true);
+      q('[data-tab="chats"]').click();
+    });
+  }
+  async function task46Mobile() {
+    await step('mobile: task #46 inline and retired history avatars fit the phone', async () => {
+      await task46Checks(true);
       q('[data-tab="chats"]').click();
     });
   }
@@ -2895,6 +2938,7 @@
     await stage5cDesktop();
     await stage5eDesktop();
     await task21Desktop();
+    await task46Desktop();
     await task24Desktop();
     await task27Desktop();
     await stage5dDesktop();
@@ -3178,7 +3222,7 @@
     R.viewport = [window.innerWidth, window.innerHeight];
     R.theme = document.getElementById('themeToggle').getAttribute('aria-checked') === 'true' ? 'dark' : 'light';
     try { localStorage.clear(); } catch (_e) { /* ignore */ }
-    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); await stage5eMobile(); await stage5dMobile(); await task21Mobile(); await task24Mobile(); await task26Mobile(); await task31Mobile(); await task27Mobile(); } else await desktop();
+    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); await stage5eMobile(); await stage5dMobile(); await task21Mobile(); await task46Mobile(); await task24Mobile(); await task26Mobile(); await task31Mobile(); await task27Mobile(); } else await desktop();
     const out = document.createElement('pre');
     out.id = 'lyra-qa';
     out.textContent = JSON.stringify(R);

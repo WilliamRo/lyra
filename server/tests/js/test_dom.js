@@ -425,6 +425,30 @@
     assert.eq(getComputedStyle(pic.querySelector('img.avatar-img')).borderRadius, '28%', 'the picture crops to the square');
   });
 
+  test('dom avatar: 2xs inline glyph avoids textContent noise and retired omits presence dot (Task #46)', function () {
+    var el = stage();
+    var p = document.createElement('p');
+    el.appendChild(p);
+    var active = { id: 6, handle: 'gem', display_name: 'Gem', role: 'consul', status: 'admitted',
+      avatar: { icon: 'gem', color: 'indigo' } };
+    var av = A.el(active, '2xs', { inline: true, status: 'on' });
+    p.appendChild(av);
+    p.appendChild(document.createTextNode('Gem'));
+    assert.ok(av.classList.contains('avatar-2xs') && av.classList.contains('is-inline'));
+    assert.eq(av.querySelector('.avatar-text').getAttribute('data-glyph'), '\u25c6');
+    assert.eq(p.textContent, 'Gem', 'inline glyph keeps DOM textContent clean');
+    assert.eq(av.getAttribute('aria-hidden'), 'true', 'active inline glyph leaves reading to adjacent text');
+
+    var retired = { id: 8, handle: 'old', display_name: 'Old helper', status: 'revoked',
+      avatar: { icon: 'leaf', color: 'emerald' } };
+    var rav = A.el(retired, '2xs', { inline: true, status: 'on' });
+    el.appendChild(rav);
+    assert.ok(rav.classList.contains('is-retired') && rav.getAttribute('data-retired') === 'true');
+    assert.eq(rav.querySelector('.avatar-status'), null, 'retired agent never shows a live status dot');
+    assert.eq(rav.title, 'Old helper (Retired)');
+    assert.eq(rav.getAttribute('aria-label'), 'Old helper, Retired');
+  });
+
   test('dom board: middle-click acts on auxclick and suppresses autoscroll; left click does not', function () {
     var el = stage();
     var btn = document.createElement('button');

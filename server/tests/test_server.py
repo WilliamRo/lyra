@@ -3394,7 +3394,7 @@ class StageFiveFTaskHistoryTests(ServerCase):
     self.assertEqual((cw['kind'], cw['summary'], cw['detail'], cw['status'], cw['task_id']),
                      ('created', 'Task created', None, 'open', t1['id']))
     self.assertEqual(set(cw), {'id', 'task_id', 'kind', 'summary', 'detail', 'status', 'actor', 'workers', 'handoff', 'created_at'})
-    self.assertEqual((cw['actor']['handle'], set(cw['actor'])), ('owner', {'id', 'handle', 'display_name', 'avatar'}))
+    self.assertEqual((cw['actor']['handle'], set(cw['actor'])), ('owner', {'id', 'handle', 'display_name', 'avatar', 'role', 'status'}))
     t2 = self.api(o, 'POST', f"projects/{proj['id']}/tasks", {'title': 'Noted', 'assignee_ids': [dev.pid],
                                                              'history_note': '  Initial build  ',
                                                              'history_detail': 'Scaffold\nand wiring'})['task']
@@ -3633,7 +3633,7 @@ class TaskWorkersTests(ServerCase):
     tid = self.api(o, 'POST', f"projects/{proj['id']}/tasks", {'title': 'Build', 'assignee_ids': [dev.pid, qa.pid]})['task']['id']
     created = self.history(o, tid)[0]
     self.assertEqual([w['handle'] for w in created['workers']], ['owner'], 'the creator did it')
-    self.assertEqual(set(created['workers'][0]), {'id', 'handle', 'display_name', 'avatar'})
+    self.assertEqual(set(created['workers'][0]), {'id', 'handle', 'display_name', 'avatar', 'role', 'status'})
     # Default: the poster. Explicit: assignees (and the poster), in the given order, shown with their names.
     e = self.api(dev, 'POST', f'tasks/{tid}/history', {'summary': 'Initial build'})['entry']
     self.assertEqual(([w['handle'] for w in e['workers']], e['actor']['handle']), (['wk_dev'], 'wk_dev'))
@@ -3663,7 +3663,8 @@ class TaskWorkersTests(ServerCase):
     t = self.api(o, 'POST', f'projects/{pid}/tasks', {'title': 'Ship', 'assignee_ids': [dev.pid, qa.pid],
                                                      'active_worker_id': dev.pid})['task']
     tid = t['id']
-    self.assertEqual((t['active_worker']['handle'], set(t['active_worker'])), ('aw_dev', {'id', 'handle', 'display_name', 'avatar'}))
+    self.assertEqual((t['active_worker']['handle'], set(t['active_worker'])),
+                     ('aw_dev', {'id', 'handle', 'display_name', 'avatar', 'role', 'status'}))
     self.assertEqual(t['current_work']['summary'], 'Task created')
     self.assertEqual(self.handoff(t['current_work']), (None, 'aw_dev'), 'the creation row records the first handoff as data')
     rows = len(self.history(o, tid))
@@ -3676,7 +3677,7 @@ class TaskWorkersTests(ServerCase):
     self.assertEqual((hist[-1]['kind'], hist[-1]['summary'], hist[-1]['actor']['handle'], [w['handle'] for w in hist[-1]['workers']]),
                      ('handoff', 'Handoff: Aw_dev \u2192 Aw_qa', 'aw_pm', ['aw_pm']))
     self.assertEqual(self.handoff(hist[-1]), ('aw_dev', 'aw_qa'))
-    self.assertEqual(set(hist[-1]['handoff']['to']), {'id', 'handle', 'display_name', 'avatar'})
+    self.assertEqual(set(hist[-1]['handoff']['to']), {'id', 'handle', 'display_name', 'avatar', 'role', 'status'})
     self.api(pm, 'PATCH', f'tasks/{tid}', {'active_worker_id': qa.pid})
     self.assertEqual(len(self.history(o, tid)), rows + 1, 'the same worker again is no handoff')
     ev = [json.loads(r['payload']) for r in self.app.db.all("SELECT payload FROM events WHERE type='project' AND id>?", (last_event,))]
@@ -3711,6 +3712,55 @@ class TaskWorkersTests(ServerCase):
     board = self.api(o, 'GET', 'board')
     btask = next(x for p2 in board['projects'] if p2['id'] == pid for x in p2['tasks'] if x['id'] == plain['id'])
     self.assertIn('active_worker', btask)
+
+  def test_task_history_includes_all_people_latest_avatars_and_retired_status(self):
+    o, _pm, dev, qa, _out, proj = self.setup_project('hist46')
+    pid = proj['id']
+    self.api(o, 'PATCH', f'admin/principals/{dev.pid}', {'avatar': {'icon': 'star', 'color': 'indigo'}})
+    self.api(o, 'PATCH', f'admin/principals/{qa.pid}', {'avatar': {'icon': 'leaf', 'color': 'emerald'}})
+    t = self.api(o, 'POST', f'projects/{pid}/tasks', {
+      'title': 'Avatar check',
+      'assignee_ids': [dev.pid, qa.pid],
+      'active_worker_id': qa.pid,
+      'history_note': 'Initial work with @hist46_dev',
+    })['task']
+    tid = t['id']
+    self.api(qa, 'PATCH', f'tasks/{tid}', {
+      'active_worker_id': dev.pid,
+      'history_note': 'Handing to @hist46_dev before leaving',
+      'expected_version': t['version'],
+    })
+    # Update avatars and retire qa after the history rows were created.
+    new_dev_av = {'icon': 'bolt', 'color': 'teal'}
+    new_qa_av = {'icon': 'moon', 'color': 'slate'}
+    self.api(o, 'PATCH', f'admin/principals/{dev.pid}', {'avatar': new_dev_av})
+    self.api(o, 'PATCH', f'admin/principals/{qa.pid}', {'avatar': new_qa_av})
+    self.api(o, 'POST', f'admin/principals/{qa.pid}/revoke', {})
+
+    data = self.api(o, 'GET', f'tasks/{tid}/history')
+    by_id = {p['id']: p for p in data['people']}
+    self.assertEqual(by_id[dev.pid]['avatar'], new_dev_av)
+    self.assertEqual(by_id[dev.pid]['status'], 'admitted')
+    self.assertEqual(by_id[qa.pid]['avatar'], new_qa_av)
+    self.assertEqual(by_id[qa.pid]['status'], 'revoked')
+    # Active principals precede revoked ones in people lookup.
+    statuses = [p['status'] for p in data['people']]
+    self.assertEqual(statuses, sorted(statuses, key=lambda s: 0 if s == 'admitted' else 1))
+
+    ho_row = data['history'][-1]
+    self.assertEqual(ho_row['actor']['avatar'], new_qa_av)
+    self.assertEqual(ho_row['actor']['status'], 'revoked')
+    self.assertEqual(ho_row['workers'][0]['status'], 'revoked')
+    self.assertEqual(ho_row['handoff']['from']['avatar'], new_qa_av)
+    self.assertEqual(ho_row['handoff']['from']['status'], 'revoked')
+    self.assertEqual(ho_row['handoff']['to']['avatar'], new_dev_av)
+    self.assertEqual(ho_row['handoff']['to']['status'], 'admitted')
+
+    # A handoff referencing a vanished principal id falls back with status='revoked'.
+    with self.app.db.tx() as c:
+      c.execute("UPDATE task_history SET handoff=? WHERE id=?", ('{"from": 999999, "to": null}', ho_row['id']))
+    fallback = self.api(o, 'GET', f'tasks/{tid}/history')['history'][-1]['handoff']['from']
+    self.assertEqual((fallback['id'], fallback['status']), (999999, 'revoked'))
 
   @staticmethod
   def handoff(entry):

@@ -1382,4 +1382,55 @@
     got = LB.policySync({ info: 'mine', charter: 'c1' }, base, Object.assign({}, base));
     assert.deep([got.draft.info, got.stale], ['mine', false], 'an unrelated refresh is not a conflict');
   });
+
+  test('board: Task #46 merges latest history people and matches inline mentions safely', function () {
+    var gemOld = { id: 2, handle: 'gem', display_name: 'Gem', avatar: { icon: 'gem', color: 'indigo' }, status: 'admitted' };
+    var gemNew = { id: 2, handle: 'gem', display_name: 'Gem', avatar: { icon: 'star', color: 'teal' }, status: 'admitted' };
+    var oldRev = { id: 9, handle: 'old', display_name: 'Old helper', avatar: { icon: 'leaf', color: 'slate' }, status: 'revoked' };
+    var owner = { id: 1, kind: 'owner', handle: 'owner', display_name: 'Owner', status: 'admitted' };
+    var merged = LB.mergeHistoryPeople([gemNew], owner, [oldRev, gemOld], [gemOld]);
+    assert.eq(merged.byId.get('2').avatar.icon, 'star', 'board agent overrides older snapshot');
+    assert.eq(merged.byId.get('9').status, 'revoked', 'revoked principal from history people is kept');
+    assert.deep(merged.list.map(function (x) { return x.id; }), [1, 2, 9], 'active first then retired');
+
+    var dario = { id: 4, handle: 'dario', display_name: 'Dario', status: 'admitted' };
+    var claude = { id: 3, handle: 'claude', display_name: 'Claude', status: 'admitted' };
+    var cjk = { id: 10, handle: 'ming', display_name: '\u5c0f\u674e', status: 'admitted' };
+    var people = [owner, gemNew, claude, dario, oldRev, cjk];
+
+    var parts = LB.historyTextParts('Assign @gem and Dario with Old helper, while \u5c0f\u674e checks.', people);
+    assert.deep(parts.map(function (p) { return p.type + ':' + p.text + (p.person ? '#' + p.person.id : ''); }), [
+      'text:Assign ',
+      'person:@gem#2',
+      'text: and ',
+      'person:Dario#4',
+      'text: with ',
+      'person:Old helper#9',
+      'text:, while ',
+      'person:\u5c0f\u674e#10',
+      'text: checks.'
+    ]);
+
+    var prot = LB.historyTextParts(
+      'See `Claude` in claude.md, boris/gem-branch, https://example.com/@gem and a@claude.io; notify @GEM and Owner.',
+      people);
+    var matched = prot.filter(function (p) { return p.type === 'person'; }).map(function (p) { return p.text + '#' + p.person.id; });
+    assert.deep(matched, ['@GEM#2', 'Owner#1'], 'backticks, paths, URLs, emails, and branches are skipped while @GEM matches');
+
+    var lower = LB.historyTextParts(
+      'The repo owner checked old notes, echo output, background jobs, and claude code.',
+      people.concat([
+        { id: 11, handle: 'echo', display_name: 'Echo', status: 'admitted' },
+        { id: 12, handle: 'jobs', display_name: 'Jobs', status: 'admitted' }
+      ]));
+    assert.ok(lower.every(function (p) { return p.type === 'text'; }),
+      'ordinary lowercase words (owner, old, echo, jobs, claude) never match');
+
+    var slashPair = LB.historyTextParts('Dario/Gem. @gem/@claude pair on review.', people);
+    assert.deep(slashPair.filter(function (p) { return p.type === 'person'; }).map(function (p) { return p.text + '#' + p.person.id; }),
+      ['Dario#4', 'Gem#2', '@gem#2', '@claude#3'], 'slash-separated names and @handles match both sides even before period');
+
+    var paths = LB.historyTextParts('Commit 1d982a2e on boris/task46-history-avatars in server/lyra_server/projects.py and feat/Gem', people);
+    assert.ok(paths.every(function (p) { return p.type === 'text'; }), 'commit hashes, branches, and paths stay uncorrupted');
+  });
 })(typeof window !== 'undefined' ? window : globalThis);

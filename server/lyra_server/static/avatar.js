@@ -34,7 +34,7 @@
   ];
   var ICONS = { spark: '✦', star: '★', moon: '☾', sun: '☀', bolt: 'ϟ',
                 gem: '◆', orbit: '◎', leaf: '❦', wave: '∿', key: '⚷' };
-  var SIZES = { xs: 'avatar-xs', sm: 'avatar-sm', md: 'avatar-md', lg: 'avatar-lg' };
+  var SIZES = { '2xs': 'avatar-2xs', xs: 'avatar-xs', sm: 'avatar-sm', md: 'avatar-md', lg: 'avatar-lg' };
   // Task #27: the roles with a mark, each glyph drawn in a 12 x 12 box: a crown for the Consul, a portico
   // (the Senate's columns) for a Senator. Colours live in avatar.css.
   var ROLES = {
@@ -199,18 +199,31 @@
              image: a ? imagePath(a.image) : null };
   }
 
+  function isRetired(principal, options) {
+    var o = options || {};
+    if (Object.prototype.hasOwnProperty.call(o, 'retired')) return !!o.retired;
+    return !!(principal && principal.status === 'revoked');
+  }
+
   function el(principal, size, options) {
     var o = options || {};
     var doc = o.document || root.document;
     var s = spec(principal);
+    var retired = isRetired(principal, o);
     var n = doc.createElement('span');
     n.className = 'avatar ' + (SIZES[size] || SIZES.md);
     if (o.shape === 'square') n.classList.add('is-square');
+    if (o.inline) n.classList.add('is-inline');
+    if (retired) {
+      n.classList.add('is-retired');
+      n.setAttribute('data-retired', 'true');
+    }
     var role = roleKey(principal, o);
     var paint = function () { n.style.backgroundColor = s.bg; n.style.color = s.fg; };
     var label = doc.createElement('span');
     label.className = 'avatar-text';
-    label.textContent = s.text;
+    if (o.inline) label.setAttribute('data-glyph', s.text);
+    else label.textContent = s.text;
     n.appendChild(label);
     if (s.image) {
       var img = doc.createElement('img');
@@ -229,8 +242,9 @@
     } else {
       paint();
     }
+    // Retired agents never render a live presence dot.
     // 'detached': checking in, but no consumer takes its messages (a hollow amber ring, never green).
-    if (o.status === 'on' || o.status === 'off' || o.status === 'detached') {
+    if (!retired && (o.status === 'on' || o.status === 'off' || o.status === 'detached')) {
       var dot = doc.createElement('span');
       dot.className = 'avatar-status is-' + o.status;
       n.appendChild(dot);
@@ -239,7 +253,11 @@
       n.setAttribute('data-role', role);
       n.appendChild(roleMark(doc, role, o.badgePreview));
     }
-    var name = role ? (o.label ? o.label + ', ' : '') + ROLES[role].label : o.label;
+    var who = String((principal && (principal.display_name || principal.handle)) || '').trim();
+    if (retired) n.title = o.title || (who ? who + ' (Retired)' : 'Retired');
+    else if (o.title) n.title = o.title;
+    var name = (o.inline && !o.label) ? '' : (role ? (o.label ? o.label + ', ' : '') + ROLES[role].label : o.label);
+    if (retired) name = name ? name + ', Retired' : (who ? who + ', Retired' : 'Retired');
     if (name) {
       n.setAttribute('role', 'img');
       n.setAttribute('aria-label', name);
@@ -292,5 +310,6 @@
     roleLabel: roleLabel,
     setRoleBadges: setRoleBadges,
     badgeGlyphs: Object.keys(BADGE_PATHS),
+    isRetired: isRetired,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

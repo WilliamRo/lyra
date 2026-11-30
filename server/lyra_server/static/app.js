@@ -900,7 +900,13 @@ function onEvent(type, ev) {
     case 'reaction': onReactionEvent(d); break;           // one message's pills; the board is unchanged
     case 'project': invalidate({ board: true }); historyEvent(d); break;   // cards, and an open task timeline
     case 'conversation': invalidate({ convs: true }); break;
-    case 'principal': invalidate({ board: true, convs: true }); break;   // names and avatars show everywhere
+    case 'principal':
+      invalidate({ board: true, convs: true });   // names and avatars show everywhere
+      if (TH.taskId != null && $('task-history-dialog').open) {
+        clearTimeout(TH.timer);
+        TH.timer = setTimeout(loadTaskHistory, 120);
+      }
+      break;
     case 'server': scheduleServers(); break;            // the topology only; the board is unchanged
     default: invalidate({ board: true });
   }
@@ -5555,7 +5561,7 @@ $('task-dialog').addEventListener('close', () => { taskDialogSeq += 1; });
 // dialog reads the whole timeline (GET /tasks/<id>/history) and keeps it live through SSE "project"
 // events for that task. It only reads: agents write the timeline (POST /tasks/<id>/history).
 
-const TH = { taskId: null, projectId: null, title: '', entries: [], load: 0, abort: null, loading: false, error: '',
+const TH = { taskId: null, projectId: null, title: '', entries: [], people: [], load: 0, abort: null, loading: false, error: '',
   timer: null, loadedOnce: false };
 
 // The session ended: drop every trace of the open timeline and close it without returning focus to the card.
@@ -5563,7 +5569,7 @@ function endTaskHistory() {
   if (TH.abort) TH.abort.abort();
   clearTimeout(TH.timer);
   TH.load += 1;
-  Object.assign(TH, { taskId: null, projectId: null, title: '', entries: [], abort: null, loading: false, error: '',
+  Object.assign(TH, { taskId: null, projectId: null, title: '', entries: [], people: [], abort: null, loading: false, error: '',
     loadedOnce: false });
   clear($('th-list'));
   $('th-task').textContent = '';
@@ -5607,7 +5613,7 @@ function historyTask() {
 function openTaskHistory(p, t) {
   if (TH.abort) TH.abort.abort();
   TH.load += 1;
-  Object.assign(TH, { taskId: t.id, projectId: p.id, title: t.title, entries: [], loading: true, error: '', abort: null,
+  Object.assign(TH, { taskId: t.id, projectId: p.id, title: t.title, entries: [], people: [], loading: true, error: '', abort: null,
     loadedOnce: false });
   $('th-task').textContent = `${t.title} · ${p.name}`;
   renderTaskHistory();
@@ -5630,6 +5636,7 @@ async function loadTaskHistory() {
     const r = await api('GET', `/api/v1/tasks/${tid}/history`, undefined, {}, { signal: ctl.signal });
     if (seq !== TH.load || tid !== TH.taskId || !$('task-history-dialog').open) return;
     TH.entries = r.history || [];
+    TH.people = r.people || [];
     TH.error = '';
   } catch (e) {
     if (e.name === 'AbortError' || seq !== TH.load || tid !== TH.taskId) return;
@@ -5638,7 +5645,59 @@ async function loadTaskHistory() {
   TH.loading = false;
   TH.abort = null;
   renderTaskHistory();
-  if (!TH.error) syncOpenHistory();                     // the board moved on while this read was out
+  if (!TH.error) syncOpenHistory(false);                // the board moved on while this read was out
+}
+
+function personRetired(p) { return MOD.av ? MOD.av.isRetired(p) : !!(p && p.status === 'revoked'); }
+
+function personLabel(p) { return (p && (p.display_name || p.handle)) || ''; }
+
+function historyPeopleState() {
+  const entryList = [];
+  for (const e of TH.entries) {
+    const ppl = B.entryPeople(e);
+    entryList.push(...ppl.workers);
+    if (ppl.poster) entryList.push(ppl.poster);
+    if (e.handoff && e.handoff.from) entryList.push(e.handoff.from);
+    if (e.handoff && e.handoff.to) entryList.push(e.handoff.to);
+  }
+  return B.mergeHistoryPeople((S.board && S.board.agents) || [], S.board && S.board.owner, TH.people, entryList);
+}
+
+function inlinePersonChip(p, text) {
+  const retired = personRetired(p);
+  const who = personLabel(p) || text;
+  return h('span', { class: 'th-inline-person' + (retired ? ' is-retired' : ''),
+    title: retired ? `${who} (Retired)` : null },
+  avatar(p, '2xs', { inline: true, retired }),
+  h('span', { class: 'th-inline-name', text }));
+}
+
+function renderHistoryText(text, peopleList) {
+  const parts = B.historyTextParts(text, peopleList);
+  if (!parts.length) return [String(text || '')];
+  return parts.map((part) => (part.type === 'person' ? inlinePersonChip(part.person, part.text) : part.text));
+}
+
+function renderHandoffNodes(ho, fresh) {
+  const end = (p) => {
+    if (!p) return 'nobody';
+    const cur = fresh(p);
+    return inlinePersonChip(cur, personLabel(cur) || 'Someone');
+  };
+  return ['Handoff: ', end(ho.from), ' \u2192 ', end(ho.to)];
+}
+
+function renderWorkerNames(workers) {
+  const names = workers.map((w) => ({ text: personLabel(w), retired: personRetired(w) })).filter((x) => x.text);
+  const out = [];
+  names.forEach((n, i) => {
+    if (i > 0) out.push(i === names.length - 1 ? ' and ' : ', ');
+    out.push(n.retired
+      ? h('span', { class: 'is-retired', title: `${n.text} (Retired)`, 'aria-label': `${n.text}, Retired`, text: n.text })
+      : n.text);
+  });
+  return out;
 }
 
 // Only the timeline list is redrawn. On the first load, or when the reader is at the newest entry, it
@@ -5649,6 +5708,8 @@ function renderTaskHistory() {
   const top = box.scrollTop;
   clear(box);
   const items = B.timeline(TH.entries);
+  const merged = historyPeopleState();
+  const fresh = (p) => (p && p.id != null && merged.byId.get(String(p.id))) || agentById(p && p.id) || p;
   box.setAttribute('aria-busy', TH.loading && !items.length ? 'true' : 'false');
   if (!items.length) {
     box.append(h('li', { class: 'th-empty', text: TH.loading ? 'Loading the timeline…' : TH.error ? ''
@@ -5656,15 +5717,15 @@ function renderTaskHistory() {
   }
   for (const { entry: e, current } of items) {
     // Task #21: who did the work, as avatars on the rail (named in the byline); who posted it, on the right
-    // of the byline, only when that is not simply the one worker.
+    // of the byline, only when that is not simply the one worker. Task #46 resolves latest avatars + retired state.
     const ppl = B.entryPeople(e);
-    const fresh = (p) => agentById(p.id) || p;
     const workers = ppl.workers.map(fresh);
     const poster = ppl.poster ? fresh(ppl.poster) : null;
+    const posterRetired = poster ? personRetired(poster) : false;
     box.append(h('li', { class: 'th-item is-' + e.kind + (current ? ' is-current' : ''), 'data-history-id': e.id,
       'aria-current': current ? 'step' : null },
     h('span', { class: 'th-who' + (workers.length > 1 ? ' is-many' : ''), 'aria-hidden': 'true' },
-      workers.length ? workers.slice(0, 3).map((w) => avatar(w, 'sm')) : h('span', { class: 'th-dot' })),
+      workers.length ? workers.slice(0, 3).map((w) => avatar(w, 'sm', { retired: personRetired(w) })) : h('span', { class: 'th-dot' })),
     h('div', { class: 'th-body' },
       h('div', { class: 'th-meta' },
         current ? h('span', { class: 'pill info th-current', text: 'Current' }) : null,
@@ -5672,14 +5733,17 @@ function renderTaskHistory() {
         e.status ? h('span', { class: 'th-status', text: stateLabel(TASK_STATES, e.status) }) : null,
         h('time', { datetime: new Date((e.created_at || 0) * 1000).toISOString(), title: fullTime(e.created_at),
           text: fullTime(e.created_at) })),
-      h('p', { class: 'th-summary', text: e.summary }),
+      h('p', { class: 'th-summary' }, ...renderHistoryText(e.summary, merged.list)),
       // A handoff saved with a note or other changes is its own line, from the row's data (Task #21 QA).
-      B.handoffLine(e) ? h('p', { class: 'th-handoff', text: B.handoffLine(e) }) : null,
-      e.detail ? h('p', { class: 'th-detail', text: e.detail }) : null,
+      B.handoffLine(e) ? h('p', { class: 'th-handoff' }, ...renderHandoffNodes(e.handoff, fresh)) : null,
+      e.detail ? h('p', { class: 'th-detail' }, ...renderHistoryText(e.detail, merged.list)) : null,
       workers.length || (ppl.showPoster && poster) ? h('div', { class: 'th-byline' },
-        workers.length ? h('span', { class: 'th-workers', text: B.peopleNames(workers) }) : null,
-        ppl.showPoster && poster ? h('span', { class: 'th-posted' }, h('span', { class: 'th-posted-label', text: 'Posted by' }),
-          avatar(poster, 'xs'), h('span', { class: 'th-poster-name', text: poster.display_name || poster.handle || '' })) : null)
+        workers.length ? h('span', { class: 'th-workers' }, ...renderWorkerNames(workers)) : null,
+        ppl.showPoster && poster ? h('span', { class: 'th-posted' + (posterRetired ? ' is-retired' : ''),
+          title: posterRetired ? `${personLabel(poster)} (Retired)` : null },
+        h('span', { class: 'th-posted-label', text: 'Posted by' }),
+        avatar(poster, 'xs', { retired: posterRetired }),
+        h('span', { class: 'th-poster-name', text: personLabel(poster) })) : null)
         : null)));
   }
   $('th-status').textContent = TH.error || (TH.loading && items.length ? 'Refreshing…' : '');
@@ -5697,9 +5761,10 @@ function historyBehind() {
   return (!!t.current_work && (Number(t.current_work.id) || 0) > top) || (Number(t.history_count) || 0) > TH.entries.length;
 }
 
-function syncOpenHistory() {
+function syncOpenHistory(rerender = true) {
   if (TH.taskId == null || TH.loading || !$('task-history-dialog').open) return;
   if (historyBehind()) loadTaskHistory();
+  else if (rerender) renderTaskHistory();
 }
 
 // A task change for the open timeline (SSE "project" with its task_id): re-read it, a little later.

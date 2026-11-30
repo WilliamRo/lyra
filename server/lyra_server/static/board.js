@@ -1120,6 +1120,157 @@
     return { summary: cw.summary.trim(), at: cw.created_at || null, kind: cw.kind || null };
   }
 
+  // Task #46: resolve fresh person faces (preferring live admitted board agents, then fresh
+  // backend history people including retired principals, then snapshot fallback on each row).
+  function mergeHistoryPeople(boardAgents, boardOwner, historyPeople, entryPeopleList) {
+    var byId = new Map();
+    function absorb(p, overwrite) {
+      if (!p || p.id == null) return;
+      var key = String(p.id);
+      if (overwrite || !byId.has(key)) byId.set(key, p);
+    }
+    (entryPeopleList || []).forEach(function (p) { absorb(p, false); });
+    (historyPeople || []).forEach(function (p) { absorb(p, true); });
+    (boardAgents || []).forEach(function (p) { absorb(p, true); });
+    if (boardOwner && boardOwner.id != null) absorb(boardOwner, true);
+
+    var list = [];
+    byId.forEach(function (p) { list.push(p); });
+    list.sort(function (a, b) {
+      var ar = a && a.status === 'revoked' ? 1 : 0;
+      var br = b && b.status === 'revoked' ? 1 : 0;
+      if (ar !== br) return ar - br;
+      var aid = Number(a && a.id) || 0;
+      var bid = Number(b && b.id) || 0;
+      return ar ? (bid - aid) : (aid - bid);
+    });
+    return { byId: byId, list: list };
+  }
+
+  var PROTECTED_SPAN_RX = /`[^`\n]+`|https?:\/\/[^\s<>()]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|[A-Za-z]:\\[^\s,;()[\]{}]+|(?:~|\.\.?|\/)?[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]*[A-Za-z0-9_~-])+(?=\b|[^A-Za-z0-9_~-])|[A-Za-z0-9_-]+\.(?:py|js|mjs|cjs|ts|tsx|css|html|json|md|sql|sh|yml|yaml|toml|txt|png|jpg|jpeg|svg|webp|pdf|bundle|zip|log|db|sqlite)(?![A-Za-z0-9_])/g;
+  var ASCII_IDENT_RX = /[A-Za-z0-9_-]/;
+
+  function isProtectedSpan(tok) {
+    if (/^[A-Z][A-Za-z0-9]*\/[A-Za-z0-9]+$/.test(tok)) return false;
+    return true;
+  }
+
+  function historyCandidates(people) {
+    var out = [];
+    var seen = new Set();
+    (people || []).forEach(function (p, idx) {
+      if (!p || p.id == null) return;
+      var h = typeof p.handle === 'string' ? p.handle.trim() : '';
+      var d = typeof p.display_name === 'string' ? p.display_name.trim() : '';
+      if (h) {
+        var atTok = '@' + h;
+        var atKey = 'at:' + h.toLowerCase();
+        if (!seen.has(atKey)) {
+          seen.add(atKey);
+          out.push({ token: atTok, lower: atTok.toLowerCase(), isAt: true, len: atTok.length, rank: idx, person: p });
+        }
+      }
+      if (d && d.length >= 2 && d !== 'You' && d !== 'Someone') {
+        var dKey = 'name:' + d;
+        if (!seen.has(dKey)) {
+          seen.add(dKey);
+          out.push({ token: d, lower: d, isAt: false, len: d.length, rank: idx, person: p });
+        }
+      }
+      if (!d && h && h.length >= 2 && h !== 'owner' && p.kind !== 'owner') {
+        var hKey = 'name:' + h;
+        if (!seen.has(hKey)) {
+          seen.add(hKey);
+          out.push({ token: h, lower: h, isAt: false, len: h.length, rank: idx, person: p });
+        }
+      }
+    });
+    out.sort(function (a, b) {
+      if (a.len !== b.len) return b.len - a.len;
+      if (a.isAt !== b.isAt) return a.isAt ? -1 : 1;
+      return a.rank - b.rank;
+    });
+    return out;
+  }
+
+  function validBoundary(src, start, end, isAt) {
+    var prev = start > 0 ? src[start - 1] : '';
+    var next = end < src.length ? src[end] : '';
+    if (prev) {
+      if (ASCII_IDENT_RX.test(prev)) return false;
+      if (!isAt && prev === '@') return false;
+      if (prev === '.' && start >= 2 && /[A-Za-z0-9_]/.test(src[start - 2])) return false;
+    }
+    if (next) {
+      if (ASCII_IDENT_RX.test(next)) return false;
+      if (next === '.' && end + 1 < src.length && /[A-Za-z0-9_]/.test(src[end + 1])) return false;
+    }
+    return true;
+  }
+
+  function pushText(parts, chunk) {
+    if (!chunk) return;
+    if (parts.length && parts[parts.length - 1].type === 'text') {
+      parts[parts.length - 1].text += chunk;
+    } else {
+      parts.push({ type: 'text', text: chunk });
+    }
+  }
+
+  function scanHistorySegment(seg, lowerSeg, candidates, parts) {
+    var pos = 0;
+    while (pos < seg.length) {
+      var hit = null;
+      for (var i = 0; i < candidates.length; i++) {
+        var c = candidates[i];
+        var hay = c.isAt ? lowerSeg : seg;
+        var at = hay.indexOf(c.lower, pos);
+        while (at !== -1) {
+          if (validBoundary(seg, at, at + c.len, c.isAt)) {
+            if (!hit || at < hit.at || (at === hit.at && c.len > hit.cand.len)) {
+              hit = { at: at, cand: c };
+            }
+            break;
+          }
+          at = hay.indexOf(c.lower, at + 1);
+        }
+      }
+      if (!hit) {
+        pushText(parts, seg.slice(pos));
+        break;
+      }
+      if (hit.at > pos) pushText(parts, seg.slice(pos, hit.at));
+      var matched = seg.slice(hit.at, hit.at + hit.cand.len);
+      parts.push({ type: 'person', text: matched, person: hit.cand.person });
+      pos = hit.at + hit.cand.len;
+    }
+  }
+
+  function historyTextParts(text, people) {
+    var src = String(text || '');
+    if (!src) return [];
+    var candidates = historyCandidates(people);
+    if (!candidates.length) return [{ type: 'text', text: src }];
+    var parts = [];
+    var cursor = 0;
+    PROTECTED_SPAN_RX.lastIndex = 0;
+    var m;
+    while ((m = PROTECTED_SPAN_RX.exec(src)) !== null) {
+      if (!isProtectedSpan(m[0])) continue;
+      if (m.index > cursor) {
+        var plain = src.slice(cursor, m.index);
+        scanHistorySegment(plain, plain.toLowerCase(), candidates, parts);
+      }
+      pushText(parts, m[0]);
+      cursor = PROTECTED_SPAN_RX.lastIndex;
+    }
+    if (cursor < src.length) {
+      var tail = src.slice(cursor);
+      scanHistorySegment(tail, tail.toLowerCase(), candidates, parts);
+    }
+    return parts;
+  }
+
   // --- Senate servers ----------------------------------------------------------
 
   function serverHay(n) {
@@ -1289,6 +1440,8 @@
     peopleNames: peopleNames,
     activeWorker: activeWorker,
     handoffLine: handoffLine,
+    mergeHistoryPeople: mergeHistoryPeople,
+    historyTextParts: historyTextParts,
     reactionPills: reactionPills,
     hasReacted: hasReacted,
     toggledReactions: toggledReactions,

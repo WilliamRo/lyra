@@ -97,20 +97,20 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['overflow'], [], 'elements crossing their containers')
 
   def test_desktop_board_light(self):
-    self.check(self.run_probe(1440, 900), 'desktop', 112)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 3 Stage 5C + 7 Stage 5E + 4 Stage 5D + 1 reset countdown + 1 Task #21 + 2 agent work + 2 Task #24 + 1 Task #26 + 1 Task #31 + 1 task chips + 2 Task #27
+    self.check(self.run_probe(1440, 900), 'desktop', 113)        # +1 Task #46 inline history avatars
 
   def test_desktop_board_dark(self):
-    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 112, theme='dark')
+    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 113, theme='dark')
 
   def test_phone_board_light(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2)
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 21)                                   # 17 + 1 Task #24 + 1 Task #26 + 1 Task #31 + 1 Task #27
+    self.check(r, 'mobile', 22)                                   # +1 Task #46 inline history avatars
 
   def test_phone_board_dark(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2, theme='dark')
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 21, theme='dark')
+    self.check(r, 'mobile', 22, theme='dark')
 
   def test_initial_load_reads_board_then_conversations_then_events(self):
     # The SSE cursor comes from /board; /conversations must be read after it and the stream opened
@@ -3230,6 +3230,72 @@ class WiredBoardTests(unittest.TestCase):
         self.assertEqual(size, (860, 1864), p)
       if 'landscape' in Path(p).name:  # 844x390 CSS px at DPR 2
         self.assertEqual(size, (1688, 780), p)
+
+  def test_z_task46_inline_avatars_live_update_and_retired_gray(self):
+    o = self.board.owner
+    retiree = self.board.join('retiree', 'Retiree', 'mac-mini.local', 'anthropic', checkin=False)
+    dev_id = self.board.ids['dario']
+    o.call('PATCH', f'/api/v1/admin/principals/{dev_id}', {'avatar': {'icon': 'star', 'color': 'indigo'}})
+    o.call('PATCH', f'/api/v1/admin/principals/{retiree.pid}', {'avatar': {'icon': 'leaf', 'color': 'emerald'}})
+    proj = o.call('POST', '/api/v1/projects', {'name': 'Task46 Live', 'pm_principal_id': dev_id,
+                                               'member_ids': [dev_id, retiree.pid]})['project']
+    task = o.call('POST', f"/api/v1/projects/{proj['id']}/tasks", {
+      'title': 'Live avatar check',
+      'assignee_ids': [dev_id, retiree.pid],
+      'active_worker_id': retiree.pid,
+      'history_note': 'Task created',
+    })['task']
+    retiree.call('POST', f"/api/v1/tasks/{task['id']}/history", {
+      'summary': 'Review @retiree and Dario',
+      'detail': 'Check server/lyra_server/projects.py and Dario/Retiree handoff',
+      'worker_ids': [retiree.pid],
+    })
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("!document.getElementById('main').hidden && document.getElementById('live').classList.contains('on')"
+                      " && document.querySelectorAll('.conv-row').length >= 5", timeout=20)
+      chrome.eval("document.querySelector('[data-tab=\"projects\"]').click(), true")
+      chrome.wait_for("[...document.querySelectorAll('.proj-card-name')].some((x) => x.textContent === 'Task46 Live')", timeout=5)
+      chrome.eval("[...document.querySelectorAll('.proj-card')].find((c) =>"
+                  " c.querySelector('.proj-card-name').textContent === 'Task46 Live').click(), true")
+      chrome.wait_for(f"!!document.querySelector('.task[data-task-id=\"{task['id']}\"]')", timeout=5)
+      chrome.eval(f"document.querySelector('.task[data-task-id=\"{task['id']}\"] [data-act=\"history\"]').click(), true")
+      chrome.wait_for("document.querySelectorAll('#th-list .th-item').length === 2", timeout=5)
+
+      # Initial inline chips match @retiree and Dario in .is-current, plus Retiree in first row's .th-handoff.
+      self.assertEqual(chrome.eval("[...document.querySelectorAll('#th-list .th-item.is-current .th-inline-person .th-inline-name')]"
+                                   ".map((el) => el.textContent)"),
+                       ['@retiree', 'Dario', 'Dario', 'Retiree'])
+      self.assertEqual(chrome.eval("document.querySelector('#th-list .th-item:first-child .th-handoff .th-inline-person .th-inline-name').textContent"),
+                       'Retiree')
+
+      # Live avatar update reflects immediately inside the open History dialog without reopening.
+      o.call('PATCH', f'/api/v1/admin/principals/{dev_id}', {'avatar': {'icon': 'bolt', 'color': 'teal'}})
+      chrome.wait_for("[...document.querySelectorAll('#th-list .th-item.is-current .th-inline-person')].some((el) =>"
+                      " el.querySelector('.th-inline-name').textContent === 'Dario'"
+                      " && el.querySelector('.avatar-text').getAttribute('data-glyph') === '\\u03df')", timeout=6)
+
+      # Retiring retiree grays both rail and inline avatars, strips active dot, and exposes Retired metadata.
+      o.call('POST', f'/api/v1/admin/principals/{retiree.pid}/revoke', {})
+      chrome.wait_for("[...document.querySelectorAll('#th-list .th-item.is-current .th-inline-person')].some((el) =>"
+                      " el.querySelector('.th-inline-name').textContent === '@retiree'"
+                      " && el.classList.contains('is-retired')"
+                      " && el.querySelector('.avatar').getAttribute('data-retired') === 'true')", timeout=6)
+      rail_retired = chrome.eval("(() => { const av = document.querySelector('#th-list .th-item.is-current .th-who .avatar');"
+                                 " return [av.classList.contains('is-retired'), av.getAttribute('data-retired'),"
+                                 " getComputedStyle(av).filter.indexOf('grayscale') !== -1,"
+                                 " !!av.querySelector('.avatar-status'), av.title]; })()")
+      self.assertEqual(rail_retired, [True, 'true', True, False, 'Retiree (Retired)'])
+      inline_retired = chrome.eval("(() => { const av = document.querySelector('#th-list .th-item.is-current .th-inline-person.is-retired .avatar');"
+                                   " return [getComputedStyle(av).filter.indexOf('grayscale') !== -1,"
+                                   " !!av.querySelector('.avatar-status'), av.title,"
+                                   " document.querySelector('#th-list .th-item.is-current .th-workers .is-retired').textContent,"
+                                   " document.querySelector('#th-list .th-item:first-child .th-handoff .th-inline-person').classList.contains('is-retired')]; })()")
+      self.assertEqual(inline_retired, [True, False, 'Retiree (Retired)', 'Retiree', True])
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
 
 
 if __name__ == '__main__':

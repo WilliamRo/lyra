@@ -21,7 +21,8 @@ DETAIL_MAX = 2000
 WORKERS_MAX = 8
 HISTORY_SELECT = (
   'SELECT h.id, h.task_id, h.kind, h.summary, h.detail, h.status, h.actor_principal_id, h.created_at, h.worker_ids, h.handoff, '
-  'p.id AS actor_id, p.handle AS actor_handle, p.display_name AS actor_name, p.avatar AS actor_avatar '
+  'p.id AS actor_id, p.handle AS actor_handle, p.display_name AS actor_name, p.avatar AS actor_avatar, '
+  'p.role AS actor_role, p.status AS actor_status '
   'FROM task_history h LEFT JOIN principals p ON p.id = h.actor_principal_id')
 
 
@@ -75,13 +76,26 @@ def _history_text(value, field, limit, required=False):
 
 
 def _people(c, ids):
-  """{id: {id, handle, display_name, avatar}} for those principals, in one query."""
+  """{id: {id, handle, display_name, avatar, role, status}} for those principals, in one query."""
   ids = tuple(dict.fromkeys(i for i in ids if i is not None))
   if not ids:
     return {}
-  rows = c.execute(f"SELECT id, handle, display_name, avatar FROM principals WHERE id IN ({','.join('?' * len(ids))})", ids)
-  return {r['id']: {'id': r['id'], 'handle': r['handle'], 'display_name': r['display_name'], 'avatar': loads(r['avatar'])}
+  rows = c.execute(f"SELECT id, handle, display_name, avatar, role, status FROM principals WHERE id IN ({','.join('?' * len(ids))})", ids)
+  return {r['id']: {'id': r['id'], 'handle': r['handle'], 'display_name': r['display_name'],
+                    'avatar': loads(r['avatar']), 'role': r['role'], 'status': r['status']}
           for r in rows}
+
+
+def _all_people(c):
+  """All principals (admitted and revoked) with latest avatar and status for timeline lookups."""
+  rows = c.execute(
+    "SELECT id, kind, handle, display_name, avatar, role, status FROM principals "
+    "ORDER BY CASE WHEN status='admitted' THEN 0 ELSE 1 END, "
+    "CASE WHEN status='admitted' THEN id ELSE -id END"
+  ).fetchall()
+  return [{'id': r['id'], 'kind': r['kind'], 'handle': r['handle'], 'display_name': r['display_name'],
+           'avatar': loads(r['avatar']), 'role': r['role'], 'status': r['status']}
+          for r in rows]
 
 
 def _worker_ids(row):
@@ -109,7 +123,7 @@ def _entry(row, people=None):
   actor = None
   if row['actor_id'] is not None:
     actor = {'id': row['actor_id'], 'handle': row['actor_handle'], 'display_name': row['actor_name'],
-             'avatar': loads(row['actor_avatar'])}
+             'avatar': loads(row['actor_avatar']), 'role': row['actor_role'], 'status': row['actor_status']}
   ids = _worker_ids(row)
   workers = [people[i] for i in ids if i in people] if ids and people else []
   if not workers and actor:
@@ -118,7 +132,7 @@ def _entry(row, people=None):
   pair = _handoff_ids(row)
   if pair:
     person = lambda i: None if i is None else ((people or {}).get(i) or {'id': i, 'handle': None, 'display_name': f'#{i}',
-                                                                        'avatar': None})
+                                                                        'avatar': None, 'role': None, 'status': 'revoked'})
     handoff = {'from': person(pair[0]), 'to': person(pair[1])}
   return {'id': row['id'], 'task_id': row['task_id'], 'kind': row['kind'], 'summary': row['summary'],
           'detail': row['detail'], 'status': row['status'], 'actor': actor, 'workers': workers,
@@ -436,7 +450,7 @@ class ProjectsMixin:
       if not c.execute('SELECT 1 FROM tasks WHERE id=?', (tid,)).fetchone():
         raise ApiError(404, 'no_task', 'unknown task')
       rows = c.execute(HISTORY_SELECT + ' WHERE h.task_id=? ORDER BY h.id', (tid,)).fetchall()
-      return {'task_id': tid, 'history': _entries(c, rows)}
+      return {'task_id': tid, 'history': _entries(c, rows), 'people': _all_people(c)}
 
   def add_task_history(self, actor, admin, tid, data):
     """A milestone (or status or note) line posted by someone who may edit the task."""

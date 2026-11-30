@@ -1289,6 +1289,12 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
 .th-status { font-weight: 600; }
 .th-summary { margin: 0; font-size: .9rem; font-weight: 600; overflow-wrap: anywhere; }
 .th-detail { margin: 0; font-size: .82rem; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.th-inline-person { display: inline-flex; align-items: baseline; gap: .25em; vertical-align: baseline; max-width: 100%; }
+.th-inline-person .avatar { align-self: center; flex: none; vertical-align: text-bottom; }
+.th-inline-name { overflow-wrap: anywhere; }
+.th-inline-person.is-retired .th-inline-name,
+.th-workers .is-retired,
+.th-posted.is-retired .th-poster-name { color: var(--muted); }
 .th-who .th-dot { margin: .4rem 0 0; }
 .th-empty { padding: 1rem .2rem; color: var(--muted); font-size: .86rem; }
 .av-preview { display: flex; align-items: center; gap: .8rem; padding: .6rem .7rem; border: 1px solid var(--line);
