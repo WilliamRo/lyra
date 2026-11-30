@@ -130,6 +130,7 @@ const ICONS = {
   search: 'M11 18a7 7 0 100-14 7 7 0 000 14zM20 20l-4.2-4.2',
   up: 'M12 19V5M6 11l6-6 6 6',
   more: 'M6 12h.01M12 12h.01M18 12h.01',
+  archive: 'M4 5.5h16v4H4zM5.5 9.5V19h13V9.5M10 13h4',
 };
 function icon(name, size) {
   const svg = document.createElementNS(SVG_NS, 'svg');
@@ -2227,8 +2228,15 @@ function renderConvList() {
       : id === 'pinned' ? [].concat(...lists.pinned.map((c) => g.pinnedTasks[c.id] ? projectBranch(g.pinnedTasks[c.id]) : [convRow(c)]))
       : lists[id].map((c) => convRow(c));
     if (id === 'group' && g.elsewhere && g.groupPage >= g.groupPages) {
-      rows.push(h('button', { type: 'button', class: 'conv-more conv-elsewhere quiet', onclick: () => openProjectTab(null) },
-        `${g.elsewhere} chat${g.elsewhere === 1 ? '' : 's'} of paused or finished work in Projects`));
+      // One quiet row at the end of the group, aligned with the chat rows: it opens Projects, where the
+      // chats of paused or finished work live. The full sentence is its accessible name and tooltip.
+      const what = `${g.elsewhere} chat${g.elsewhere === 1 ? '' : 's'} of paused or finished work`;
+      rows.push(h('button', { type: 'button', class: 'conv-elsewhere', title: `${what}. Open Projects`,
+        'aria-label': `${what}. Open Projects`, onclick: () => openProjectTab(null) },
+        h('span', { class: 'conv-elsewhere-icon', 'aria-hidden': 'true' }, icon('archive', 16)),
+        h('span', { class: 'conv-elsewhere-label', text: 'Paused or finished work' }),
+        h('span', { class: 'conv-elsewhere-n tnum', 'aria-hidden': 'true', text: String(g.elsewhere) }),
+        h('span', { class: 'conv-elsewhere-go', 'aria-hidden': 'true' }, icon('chevron', 12))));
     }
     const body = h('div', { class: 'conv-group-body', id: bodyId, role: 'group', 'aria-label': title, hidden: collapsed }, rows);
     root.append(h('section', { class: 'conv-group', 'data-group': id }, head, body));

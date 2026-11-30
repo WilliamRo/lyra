@@ -1252,7 +1252,12 @@
       ok(!kids.some((r) => ['Segment-wise static path checks', 'Port the legacy migration script'].includes(q('.conv-title span', r).textContent)),
         'finished tasks are not listed');
       const note = q('.conv-elsewhere', group('group'));
-      ok(note && note.textContent === '2 chats of paused or finished work in Projects', 'note: ' + (note && note.textContent));
+      ok(note && q('.conv-elsewhere-label', note).textContent === 'Paused or finished work' && q('.conv-elsewhere-n', note).textContent === '2'
+        && note.getAttribute('aria-label') === '2 chats of paused or finished work. Open Projects', 'note: ' + (note && note.textContent));
+      const box = note.getBoundingClientRect();
+      ok(box.height < 48 && Math.abs(q('.conv-elsewhere-label', note).getBoundingClientRect().left
+        - q('.conv-title', q('.conv-row[data-kind="project"]', group('group'))).getBoundingClientRect().left) < 1.5,
+        'one line, its label aligned with the chat titles above');
       ok(state().expandedProjectIds.includes(route.id), 'expanded state is kept in the view');
       // Middle-click on the project row collapses it again, without opening the chat.
       const main = q('.conv-main', q('.conv-row[data-kind="project"]', group('group')));

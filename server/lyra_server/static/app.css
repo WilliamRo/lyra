@@ -512,7 +512,17 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .conv-row.is-child .conv-title { font-size: .86rem; }
 .conv-more { justify-self: start; min-height: 28px; padding: .15rem .5rem; font-size: .76rem; color: var(--muted); }
 .conv-more:hover { color: var(--text); }
-.conv-elsewhere { margin-top: .2rem; }
+/* The end of "Project & task chats": one quiet row into the paused and finished work kept in Projects.
+   Same grid as a chat row (icon in the 32 px tile column, label where titles start), the count styled
+   like a group count, a chevron because it goes somewhere. One line at every sidebar width. */
+.conv-elsewhere { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto auto; align-items: center; gap: .6rem;
+  width: 100%; min-height: 38px; margin-top: .15rem; padding: .2rem .5rem; border: 0; border-radius: 10px;
+  background: none; color: var(--muted); font-size: .82rem; font-weight: 500; text-align: left; }
+.conv-elsewhere:hover { color: var(--text); background: var(--hover); }
+.conv-elsewhere-icon, .conv-elsewhere-go { display: grid; place-items: center; }
+.conv-elsewhere-label { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conv-elsewhere-n { font-size: .68rem; font-weight: 600; padding: 0 .4rem; border-radius: var(--r-pill); background: var(--code); }
+.conv-elsewhere-go { margin-left: -.3rem; opacity: .75; }
 .conv-empty { padding: .8rem .5rem; color: var(--muted); font-size: .88rem; }
 
 .conv-view { position: relative; display: flex; flex-direction: column; overflow: hidden; }
