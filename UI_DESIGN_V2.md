@@ -14,7 +14,7 @@ Constraints kept on this branch:
 
 - **Spec:** the v2 contract for layout, state, chat features, agent grouping, Admin & Senate, Projects and QA-01 to QA-28.
 - **Design guidance:** the workspace `frontend-design` skill (two-pass plan and self-critique, avoid templated defaults) and Vercel's `web-design-guidelines` checklist (accessibility, focus, forms, motion, typography, content handling).
-- **Survey of agent-orchestration UIs** (2026-11-28; sources in section 19): Vibe Kanban, Paperclip, Mission Control (builderz-labs), Linear (agent sessions and the March 2026 UI refresh) and the OpenAI Codex app (now documented as part of the ChatGPT desktop app).
+- **Survey of agent-orchestration UIs** (2026-11-28; sources in section 20): Vibe Kanban, Paperclip, Mission Control (builderz-labs), Linear (agent sessions and the March 2026 UI refresh) and the OpenAI Codex app (now documented as part of the ChatGPT desktop app).
 - **Rendering checks:** headless Chrome screenshots of the implemented modules at 1280 px, in dark mode, and at a true 390 x 844 viewport.
 
 ## 2. Design Direction
@@ -783,7 +783,7 @@ Catalog and request changes arrive as `principal` events and refresh the board. 
 - **Probe (4 desktop and 1 phone checks, both themes):** the options are exactly the catalog's, effort follows the model (default, first, none); Apply stores `{model, effort, apply_when: "turn_end"}` on the server (an `mc_` request id) and the badge, Cancel and the row dot follow queued, pending, cancelled, applying, applied and failed; Gem (hot-switch off), Iris (detached, no catalog), Codex (offline) and Dario (no catalog, Refresh) are read only with their reasons; a live refresh keeps the unsaved choice and focus; on the phone the selectors stack with 44 px targets.
 - **Screenshots (117 in all with Stage 5E and 5F):** the drawer with a change pending after the current turn, on desktop and on a 360 px phone, light and dark.
 
-## 19. Survey Notes and References
+## 20. Survey Notes and References
 
 | Product | Adopted | Avoided |
 | --- | --- | --- |
