@@ -1825,24 +1825,52 @@ class WiredBoardTests(unittest.TestCase):
 
   def test_right_click_on_an_agent_avatar_in_a_thread_offers_its_dm(self):
     # William's request: an agent's avatar anywhere (here a sender's avatar in a task chat) opens the agent menu on
-    # right-click, and "Message <name>" opens the DM. The message menu stays closed.
+    # right-click, and "Message <name>" opens the DM. The message menu stays closed. Sama's review cases follow.
     chrome = Chrome().open_page(1440, 900)
     def click(x, y, button='left'):
       for t in ('mousePressed', 'mouseReleased'):
         chrome.send('Input.dispatchMouseEvent', {'type': t, 'x': x, 'y': y, 'button': button, 'clickCount': 1})
+    def escape():
+      for t in ('keyDown', 'keyUp'):
+        chrome.send('Input.dispatchKeyEvent', {'type': t, 'key': 'Escape', 'code': 'Escape', 'windowsVirtualKeyCode': 27})
+    # A synthetic right-click: true when nothing cancelled it, so the browser's own menu would show.
+    synthetic = ("(() => {{ const el = {0}; const r = el.getBoundingClientRect();"
+                 " return el.dispatchEvent(new MouseEvent('contextmenu', {{ bubbles: true, cancelable: true, button: 2,"
+                 " clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }})); }})()")
+    menus_closed = "document.getElementById('agent-menu').hidden && document.getElementById('msg-menu').hidden"
+    sender = "[...document.querySelectorAll('#messages .msg [data-agent-avatar-id]')].pop()"
     try:
       chrome.navigate(self.proxy.base + '/')
       chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
                       timeout=20)
       self.open_chat(chrome, 'CSP style-src-attr', "!!document.querySelector('#messages .msg [data-agent-avatar-id]')")
-      x, y = chrome.eval("(() => { const els = [...document.querySelectorAll('#messages .msg [data-agent-avatar-id]')];"
-                         " const a = els[els.length - 1]; a.scrollIntoView({ block: 'center' }); const r = a.getBoundingClientRect();"
-                         " return [r.left + r.width / 2, r.top + r.height / 2]; })()")
+      where = (f"(() => {{ const a = {sender}; a.scrollIntoView({{ block: 'center' }}); const r = a.getBoundingClientRect();"
+               " return [r.left + r.width / 2, r.top + r.height / 2]; })()")
+      x, y = chrome.eval(where)
+      mid = chrome.eval(f"{sender}.closest('.msg').dataset.msgId")
       self.assertTrue(chrome.eval(f"!!document.elementFromPoint({x}, {y}).closest('[data-agent-avatar-id]')"),
                       'the avatar is what the pointer hits')
+      # i. Escape returns focus to the message the avatar belongs to, not to the agent's sidebar card.
       click(x, y, 'right')
       chrome.wait_for("!document.getElementById('agent-menu').hidden", timeout=3)
       self.assertTrue(chrome.eval("document.getElementById('msg-menu').hidden"), 'the message menu stays closed')
+      escape()
+      chrome.wait_for(f"document.getElementById('agent-menu').hidden && document.activeElement.matches('.msg[data-msg-id=\"{mid}\"]')",
+                      timeout=3)
+      # iii. A revoked sender's avatar keeps the browser's menu, whatever its format: neither Lyra menu opens. Revoked
+      # agents' chats are hidden, so an avatar in this thread stands in for one (the board knows Old helper as revoked).
+      # The event targets the avatar element, not an <img> (which the row's menu skips anyway), so the row's own
+      # message menu would take it unless the avatar handler keeps it out.
+      initials = "[...document.querySelectorAll('#messages .msg [data-agent-avatar-id]')].find((a) => a.tagName !== 'IMG')"
+      chrome.wait_for(f"!!{initials}", timeout=5)
+      chrome.eval(f"{initials}.setAttribute('data-agent-avatar-id', '{self.board.ids['old']}'), true")
+      revoked = f"document.querySelector('#messages .msg [data-agent-avatar-id=\"{self.board.ids['old']}\"]')"
+      self.assertTrue(chrome.eval(synthetic.format(revoked)), "the browser's menu is not cancelled")
+      self.assertTrue(chrome.eval(menus_closed), 'neither the agent menu nor the message menu opens')
+      # ii. Message <name> opens the DM.
+      x, y = chrome.eval(where)
+      click(x, y, 'right')
+      chrome.wait_for("!document.getElementById('agent-menu').hidden", timeout=3)
       label = chrome.eval("document.querySelector('#agent-menu [data-act=\"message\"]').textContent")
       self.assertTrue(label.startswith('Message '), label)
       name = label[len('Message '):]
@@ -1850,6 +1878,14 @@ class WiredBoardTests(unittest.TestCase):
                          " return [r.left + r.width / 2, r.top + r.height / 2]; })()"))
       chrome.wait_for(f"document.getElementById('agent-menu').hidden && !document.getElementById('conv-header').textContent.includes('CSP style-src-attr')"
                       f" && document.getElementById('conv-header').textContent.includes({json.dumps(name)})", timeout=6)
+      # iv. Inside the project form's member list (a modal dialog) the avatar keeps the browser's menu too.
+      self.open_edit_project(chrome, self.board.project_id)
+      member = "document.querySelector('#pf-members [data-agent-avatar-id]')"
+      chrome.wait_for(f"!!{member}", timeout=5)
+      self.assertTrue(chrome.eval(synthetic.format(member)), "the browser's menu is not cancelled")
+      self.assertTrue(chrome.eval(menus_closed), 'no menu opens behind the modal')
+      chrome.eval("document.getElementById('project-dialog').close(), true")
+      self.assertTrue(chrome.eval(menus_closed), 'no stale menu after the dialog closes')
       self.assertEqual(chrome.console_problems(), [])
     finally:
       chrome.close()

@@ -1861,7 +1861,9 @@ function openAgentMenu(ev, a, anchor) {
       onclick: () => { closeAgentMenu(false); openAvatarDialog(a); } }, h('span', { class: 'ctx-label', text: 'Edit name & avatar…' })),
     h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'message',
       onclick: () => { closeAgentMenu(false); openWith(a); } }, h('span', { class: 'ctx-label', text: `Message ${a.display_name}` })));
-  S.agentMenu = { agent: a };
+  // Escape returns focus to what opened the menu (a message row, a project card), else to the agent's card.
+  const back = anchor && anchor.closest('button, a[href], input, select, textarea, [tabindex]');
+  S.agentMenu = { agent: a, back: back || null };
   menu.hidden = false;
   const x = fromKeys ? r.left + 24 : ev.clientX;
   const y = fromKeys ? r.top + 24 : ev.clientY;
@@ -1875,7 +1877,9 @@ function closeAgentMenu(restoreFocus) {
   if (menu.hidden) return;
   menu.hidden = true;
   const a = S.agentMenu && S.agentMenu.agent;
+  const back = S.agentMenu && S.agentMenu.back;
   S.agentMenu = null;
+  if (restoreFocus && back && back.isConnected) { back.focus({ preventScroll: true }); return; }
   if (restoreFocus && a) {
     const row = Array.from(document.querySelectorAll('.agent-main')).find((b) => b.closest('[data-agent-id]')
       && b.closest('[data-agent-id]').dataset.agentId === String(a.id));
@@ -1893,13 +1897,15 @@ $('agent-menu').addEventListener('keydown', (ev) => {
 document.addEventListener('pointerdown', (ev) => { if (!ev.target.closest('#agent-menu')) closeAgentMenu(false); });
 // Right-click (or a long press) on an agent's avatar anywhere opens the same agent menu as its card: "Message <name>"
 // opens the DM. Capture phase, so a sender's avatar in a thread opens the agent menu, not the message menu. The card
-// itself keeps its own handler, and a revoked or unknown agent gets the browser's menu.
+// keeps its own handler. Inside an open dialog (the project form's member list, the avatar editor) the avatar keeps
+// the browser's menu: the menu can't sit above a modal, and leaving for a DM would drop the form's unsaved edits.
+// A revoked or unknown agent's avatar also keeps the browser's menu, and the message row's own menu stays out of it.
 document.addEventListener('contextmenu', (ev) => {
   const el = ev.target.closest && ev.target.closest('[data-agent-avatar-id]');
-  if (!el || el.closest('.agent-row')) return;
+  if (!el || el.closest('.agent-row') || el.closest('dialog')) return;
+  ev.stopPropagation();
   const a = (S.board && S.board.agents || []).find((x) => String(x.id) === el.getAttribute('data-agent-avatar-id'));
   if (!a || a.status !== 'admitted') return;
-  ev.stopPropagation();
   closeMsgMenu(false);
   openAgentMenu(ev, a, el);
 }, true);
