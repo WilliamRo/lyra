@@ -492,6 +492,23 @@ def mobile(c, base, outdir, theme):
   time.sleep(0.2)                               # the fade-in
   shots.append(_shot(c, outdir, 'mobile-reactions' + sfx))
   c.eval(f"{CROSS}.querySelector('.msg-body').click(), true")
+  # Stage 5G: the phone composer on one row, then with a soft keyboard as iOS Safari reports it (the
+  # visual viewport shrinks to 360 px, the layout does not): header on screen, composer on the keyboard.
+  c.eval("__qa.q('.conv-back') && __qa.q('.conv-back').click(); __qa.open('Dario')")
+  _ready(c, "document.querySelector('.chats').dataset.view === 'thread' && !document.getElementById('compose-mode').hidden")
+  c.eval("(() => { const b = document.getElementById('compose-body'); b.value = 'Shipping the composer fix'; "
+         "b.dispatchEvent(new Event('input', { bubbles: true })); __qa.bottom(); return true; })()")
+  shots.append(_shot(c, outdir, 'mobile-composer' + sfx))
+  c.eval("""(() => { const vv = window.visualViewport;
+    Object.defineProperty(vv, 'height', { configurable: true, get: () => 360 });
+    Object.defineProperty(vv, 'offsetTop', { configurable: true, get: () => 0 });
+    vv.dispatchEvent(new Event('resize')); return true; })()""")
+  _ready(c, "document.documentElement.dataset.kb === '1'")
+  shots.append(_shot(c, outdir, 'mobile-composer-keyboard' + sfx))
+  c.eval("""(() => { const vv = window.visualViewport; delete vv.height; delete vv.offsetTop;
+    vv.dispatchEvent(new Event('resize')); const b = document.getElementById('compose-body'); b.value = '';
+    b.dispatchEvent(new Event('input', { bubbles: true })); return true; })()""")
+  _ready(c, "!document.documentElement.dataset.kb")
   if theme == 'light':
     c.eval("__qa.tab('chats'); __qa.open('Dario')")
     _ready(c, "!!document.querySelector('#messages .image-strip img')")
@@ -508,6 +525,25 @@ def favicon_sheet(c, base, outdir):
   return _shot(c, outdir, 'favicon-sizes')
 
 
+def phone430(c, base, outdir, theme):
+  """Stage 5G at the widest phone (430 px): the composer on one row, then with a soft keyboard."""
+  shots = []
+  sfx = '-' + theme
+  _start(c, base)
+  c.eval("__qa.open('Dario')")
+  _ready(c, "document.querySelector('.chats').dataset.view === 'thread' && !document.getElementById('compose-mode').hidden")
+  c.eval("(() => { const b = document.getElementById('compose-body'); b.value = 'Shipping the composer fix'; "
+         "b.dispatchEvent(new Event('input', { bubbles: true })); __qa.bottom(); return true; })()")
+  shots.append(_shot(c, outdir, 'phone430-composer' + sfx))
+  c.eval("""(() => { const vv = window.visualViewport;
+    Object.defineProperty(vv, 'height', { configurable: true, get: () => 400 });
+    Object.defineProperty(vv, 'offsetTop', { configurable: true, get: () => 0 });
+    vv.dispatchEvent(new Event('resize')); return true; })()""")
+  _ready(c, "document.documentElement.dataset.kb === '1'")
+  shots.append(_shot(c, outdir, 'phone430-composer-keyboard' + sfx))
+  return shots
+
+
 def capture_all(chrome_factory, base, outdir, server_base=None):
   """Runs every layout and theme in a fresh browser each; returns (paths, console problems).
   server_base (the board without the proxy) adds the signed-out sign-in page."""
@@ -515,12 +551,13 @@ def capture_all(chrome_factory, base, outdir, server_base=None):
   paths, problems = [], []
   plans = [(desktop, (1440, 900, False, 1), 'light'), (desktop, (1440, 900, False, 1), 'dark'),
            (mobile, (390, 844, True, 2), 'light'), (mobile, (390, 844, True, 2), 'dark'),
-           (narrow, (360, 780, True, 2), 'light'), (narrow, (360, 780, True, 2), 'dark')]
+           (narrow, (360, 780, True, 2), 'light'), (narrow, (360, 780, True, 2), 'dark'),
+           (phone430, (430, 932, True, 2), 'light'), (phone430, (430, 932, True, 2), 'dark')]
   if server_base:
     for (w, h, mob, dpr), tag in (((1440, 900, False, 1), 'desktop'), ((360, 780, True, 2), 'phone360')):
       for theme in ('light', 'dark'):
         plans.append((lambda c, _b, o, t, tag=tag: [login_page(c, server_base, o, f'{tag}-sign-in-{t}')], (w, h, mob, dpr), theme))
-  signed_out = {p[0] for p in plans[6:]}
+  signed_out = {p[0] for p in plans[8:]}            # the sign-in pages appended after the eight board plans
   for fn, (w, h, mob, dpr), theme in plans:
     c = chrome_factory()
     try:

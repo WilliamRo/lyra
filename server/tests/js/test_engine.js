@@ -1014,6 +1014,32 @@
     assert.ok(LB.modelPending({ model_config: { status: 'applying' } }) && !LB.modelPending({ model_config: { status: 'applied' } }) && !LB.modelPending({}));
   });
 
+  test('board: the soft keyboard is detected only where the layout does not shrink (iOS Safari)', function () {
+    var ios = { coarse: true, scale: 1, innerHeight: 844, vvHeight: 400 };
+    assert.ok(LB.keyboardOpen(ios), 'iOS: the visual viewport is far below the layout height');
+    assert.ok(!LB.keyboardOpen(Object.assign({}, ios, { vvHeight: 844 })), 'keyboard closed');
+    assert.ok(!LB.keyboardOpen(Object.assign({}, ios, { vvHeight: 760 })), 'small changes (the URL bar) are not a keyboard');
+    assert.ok(!LB.keyboardOpen(Object.assign({}, ios, { innerHeight: 400, vvHeight: 400 })), 'Android resizes both: no special state');
+    assert.ok(!LB.keyboardOpen(Object.assign({}, ios, { scale: 2 })), 'a pinch zoom is not a keyboard');
+    assert.ok(!LB.keyboardOpen(Object.assign({}, ios, { coarse: false })), 'desktops never');
+    assert.ok(!LB.keyboardOpen({}) && !LB.keyboardOpen(null), 'no visual viewport API: never');
+    // The whole state, against a stable reference height (review: toolbar, zoom, rotation).
+    var vs = LB.viewportState;
+    assert.deep(vs({ touch: true, scale: 1, innerH: 844, baseH: 844, vvH: 400, vvTop: 12 }), { kb: true, appH: 400, appTop: 12 });
+    assert.ok(!vs({ touch: true, scale: 1, innerH: 760, baseH: 844, vvH: 760 }).kb, 'the toolbar collapsing is not a keyboard');
+    assert.ok(vs({ touch: true, scale: 1, innerH: 400, baseH: 844, vvH: 400 }).kb, 'a shrunken innerHeight still counts against the stable base');
+    assert.ok(!vs({ touch: true, scale: 1.5, innerH: 844, baseH: 844, vvH: 400 }).kb, 'zoomed: not a keyboard');
+    assert.ok(vs({ touch: true, scale: 1, innerH: 390, baseH: 390, vvH: 200 }).kb, 'landscape after rotation, with a fresh base');
+    assert.ok(!vs({ touch: false, scale: 1, innerH: 900, baseH: 900, vvH: 300 }).kb, 'desktop');
+    assert.eq(vs({ touch: true, scale: 1, innerH: 844, baseH: 844, vvH: 400, vvTop: -5 }).appTop, 0, 'never above the page');
+    assert.deep(vs({}), { kb: false, appH: null, appTop: null });
+    // A hardware keyboard (iPad, Bluetooth) shows only its shortcut bar: it counts while a field has focus.
+    assert.ok(vs({ touch: true, scale: 1, innerH: 844, baseH: 844, vvH: 844 - 55, focused: true }).kb, 'the shortcut bar while typing');
+    assert.ok(!vs({ touch: true, scale: 1, innerH: 844, baseH: 844, vvH: 844 - 55 }).kb, 'the same shortfall without focus is not a keyboard');
+    assert.ok(!vs({ touch: true, scale: 1, innerH: 844, baseH: 844, vvH: 844 - 20, focused: true }).kb, 'small changes still do not count');
+    assert.ok(!vs({ touch: false, scale: 1, innerH: 900, baseH: 900, vvH: 820, focused: true }).kb, 'never on a desktop');
+  });
+
   test('board: message search paths, snippet marks and the Tab rule', function () {
     assert.ok(!LB.searchable('') && !LB.searchable('   ') && LB.searchable('a') && !LB.searchable('a', 2) && LB.searchable(' ab ', 2));
     assert.eq(LB.searchPath(' seed 4417 ', { convId: 5 }), '/api/v1/messages/search?q=seed%204417&conversation_id=5&limit=30');

@@ -708,7 +708,7 @@ mark.hit { color: inherit; background: light-dark(rgba(250, 204, 21, .4), rgba(2
 .mode-seg .seg-btn:hover:not([aria-checked="true"]) { color: var(--text); background: var(--hover); }
 .mode-seg .seg-btn.is-jump[aria-checked="true"] { color: var(--accent); background: var(--info-wash);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent); }
-.draft-hint { font-size: .75rem; }
+.draft-hint { font-size: .75rem; white-space: nowrap; }   /* one quiet word pair, never two lines */
 .reply-to { display: flex; align-items: center; gap: .5rem; font-size: .8rem; color: var(--muted); background: var(--bg);
   border-radius: 8px; padding: .2rem .25rem .2rem .55rem; min-width: 0; }
 .reply-to span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -738,6 +738,33 @@ mark.hit { color: inherit; background: light-dark(rgba(250, 204, 21, .4), rgba(2
 .attach-btn[aria-disabled="true"]:hover { color: var(--muted); background: transparent; }
 .composer-row { min-height: 36px; }
 #compose-send { border-radius: var(--r-pill); padding-left: 1.1rem; padding-right: 1.1rem; }
+
+/* Stage 5G: the phone composer. One toolbar row (paperclip, delivery toggle or routing hint, Send) down
+   to 360 px; "Draft saved" leaves the row on phones (the draft is still saved). */
+@media (max-width: 640px) {
+  .composer { padding: .45rem .55rem; padding-bottom: max(.45rem, env(safe-area-inset-bottom)); gap: .35rem; }
+  .composer-row { flex-wrap: nowrap; gap: .4rem; }
+  .composer-left { flex: 1 1 auto; flex-wrap: nowrap; align-items: center; gap: .35rem; min-width: 0; }
+  .composer-right { flex: none; gap: .4rem; }
+  .composer-left .tip { flex: none; }
+  .mode-seg .seg-btn { padding: .2rem .55rem; font-size: .78rem; }
+  .route-hint { flex: 1 1 auto; min-width: 0; text-overflow: ellipsis; }
+  .draft-hint { display: none; }
+  #compose-send { padding-left: .95rem; padding-right: .95rem; }
+}
+
+/* Stage 5G: iOS Safari keeps the layout viewport (and 100dvh) at full height while the soft keyboard is
+   open, so the app follows the visual viewport instead (app.js sets --app-h / --app-top and data-kb on
+   <html>, only on touch devices whose visual viewport shrinks well below the layout height). The header
+   stays on screen, the thread scrolls, and the composer sits flush on the keyboard with no safe-area pad. */
+html[data-kb="1"], html[data-kb="1"] body { overflow: hidden; overscroll-behavior: none; }
+html[data-kb="1"] #app { position: fixed; left: 0; right: 0; top: var(--app-top, 0px); height: var(--app-h, 100dvh); }
+html[data-kb="1"] #main:not([hidden]) { height: 100%; }
+html[data-kb="1"] .topbar { display: none; }               /* typing: the chat header (with Back) leads */
+html[data-kb="1"] .layout { padding-top: .35rem; padding-bottom: 0; }
+html[data-kb="1"] .conv-view { border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom-width: 0; }
+html[data-kb="1"] .composer { padding-bottom: .45rem; }
+html[data-kb="1"] .composer textarea { max-height: min(120px, calc(var(--app-h, 100dvh) * .28)); }
 
 /* ============================================================================
    7. Projects

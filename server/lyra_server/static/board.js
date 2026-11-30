@@ -636,6 +636,35 @@
     return { model: (selection && selection.model) || null, effort: (selection && selection.effort) || null, apply_when: 'turn_end' };
   }
 
+  // --- Stage 5G: is the soft keyboard covering the page (iOS Safari)? ------------------------------
+  // True only on a coarse-pointer device, at 1x zoom, when the visual viewport is well below the layout
+  // height: iOS keeps the layout viewport at full height while the keyboard is open. Android Chrome
+  // (resizes-content) shrinks both together, and pinch zoom shrinks the visual viewport at scale > 1.
+  // With a field focused, a hardware keyboard (iPad, Bluetooth) shows only the 45 to 70 px shortcut bar:
+  // a shortfall of 40 px or more counts then, too (review: Claude, Task #13).
+  var KEYBOARD_RATIO = 0.85;
+  var KEYBOARD_BAR = 40;
+  function keyboardOpen(v) {
+    var o = v || {};
+    if (!o.coarse || !(o.vvHeight > 0) || !(o.innerHeight > 0)) return false;
+    if (Math.abs((o.scale || 1) - 1) >= 0.01) return false;
+    if (o.focused && o.innerHeight - o.vvHeight >= KEYBOARD_BAR) return true;
+    return o.vvHeight < o.innerHeight * KEYBOARD_RATIO;
+  }
+
+  // The whole keyboard layout in one pure step (review: toolbar collapse, zoom, rotation; focused: a text
+  // field has focus, so a hardware keyboard's shortcut bar counts). innerH is
+  // the live window height, baseH the stable layout height seen while no field had focus (Safari's
+  // toolbar moves innerHeight by 50 to 80 px, so the larger of the two is the reference), vvH and vvTop
+  // the visual viewport. Returns { kb, appH, appTop }: the app's height and top while kb is true.
+  function viewportState(v) {
+    var o = v || {};
+    var base = Math.max(o.innerH || 0, o.baseH || 0);
+    var kb = keyboardOpen({ coarse: !!o.touch, scale: o.scale, vvHeight: o.vvH, innerHeight: base, focused: !!o.focused });
+    return kb ? { kb: true, appH: Math.round(o.vvH), appTop: Math.max(0, Math.round(o.vvTop || 0)) }
+              : { kb: false, appH: null, appTop: null };
+  }
+
   // A Map used as an LRU: reading an entry makes it the newest; putting past the size drops the oldest.
   function lruGet(map, key) {
     if (!map || !map.has(key)) return null;
@@ -1073,6 +1102,8 @@
     mergeMessages: mergeMessages,
     tailQuery: tailQuery,
     CACHE: CACHE,
+    keyboardOpen: keyboardOpen,
+    viewportState: viewportState,
     MODEL_PENDING: MODEL_PENDING,
     modelCatalog: modelCatalog,
     modelControl: modelControl,

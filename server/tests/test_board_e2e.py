@@ -770,6 +770,152 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_phone_composer_is_one_row_and_docks_above_a_soft_keyboard(self):
+    # Stage 5G: paperclip, the delivery toggle and Send share one row down to 360 px; "Draft saved"
+    # never wraps (and leaves the phone row); a soft keyboard that shrinks only the visual viewport
+    # (iOS Safari) keeps the header on screen and the composer flush on the keyboard.
+    for width, height in ((430, 932), (390, 844), (360, 780)):
+      with self.subTest(width=width):
+        chrome = Chrome().open_page(width, height, mobile=True, dpr=2)
+        try:
+          chrome.navigate(self.proxy.base + '/')
+          chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                          timeout=20)
+          chrome.eval("[...document.querySelectorAll('.conv-row')].find((r) => r.querySelector('.conv-title span').textContent"
+                      " === 'Dario').querySelector('.conv-main').click(), true")
+          chrome.wait_for("document.querySelector('.chats').dataset.view === 'thread' && !document.getElementById('compose-mode').hidden"
+                          " && document.querySelectorAll('#messages .msg').length > 0", timeout=10)
+          row = chrome.eval("""(() => {
+            const r = (el) => { const b = el.getBoundingClientRect(); return { top: b.top, bottom: b.bottom, left: b.left, right: b.right, h: b.height }; };
+            const items = [document.getElementById('compose-attach'), ...document.querySelectorAll('#compose-mode .seg-btn'),
+                           document.getElementById('compose-send')].map(r);
+            const comp = document.getElementById('composer');
+            return { items, labels: [...document.querySelectorAll('#compose-mode .seg-btn')].map((b) => b.textContent).join('|'),
+                     compOverflow: comp.scrollWidth - comp.clientWidth, docOverflow: document.documentElement.scrollWidth - innerWidth,
+                     compRight: comp.getBoundingClientRect().right };
+          })()""")
+          self.assertEqual(row['labels'], 'Queue|Jump queue')
+          centers = [(i['top'] + i['bottom']) / 2 for i in row['items']]
+          self.assertLess(max(centers) - min(centers), 4, f'one row at {width} px: {centers}')
+          self.assertTrue(all(i['h'] >= 43.5 for i in row['items']), [i['h'] for i in row['items']])
+          self.assertTrue(all(i['right'] <= row['compRight'] + 0.5 for i in row['items']), 'nothing clipped at the right')
+          self.assertLessEqual(row['compOverflow'], 1)
+          self.assertLessEqual(row['docOverflow'], 1)
+          # "Draft saved" is written but stays out of the phone row, and never wraps anywhere.
+          chrome.eval("document.getElementById('compose-body').focus(), true")
+          chrome.send('Input.insertText', {'text': 'hi'})
+          chrome.wait_for("document.getElementById('draft-hint').textContent === 'Draft saved'", timeout=3)
+          self.assertEqual(chrome.eval("getComputedStyle(document.getElementById('draft-hint')).display"), 'none')
+          self.assertEqual(chrome.eval("getComputedStyle(document.getElementById('draft-hint')).whiteSpace"), 'nowrap')
+          # A soft keyboard as iOS Safari reports it: the visual viewport shrinks, the layout does not.
+          kb = 360
+          chrome.eval(f"""(() => {{ const vv = window.visualViewport;
+            Object.defineProperty(vv, 'height', {{ configurable: true, get: () => {kb} }});
+            Object.defineProperty(vv, 'offsetTop', {{ configurable: true, get: () => 0 }});
+            vv.dispatchEvent(new Event('resize')); return true; }})()""")
+          chrome.wait_for("document.documentElement.dataset.kb === '1'", timeout=3)
+          time.sleep(0.2)
+          geo = chrome.eval("""(() => {
+            const r = (el) => el.getBoundingClientRect();
+            const box = document.getElementById('messages');
+            const ta = document.getElementById('compose-body');
+            return { app: r(document.getElementById('app')).height, headTop: r(document.getElementById('conv-header')).top,
+                     headBottom: r(document.getElementById('conv-header')).bottom, compBottom: r(document.getElementById('composer')).bottom,
+                     msgs: box.clientHeight, scrollable: box.scrollHeight > box.clientHeight,
+                     atEnd: box.scrollHeight - box.scrollTop - box.clientHeight < 50,
+                     taMax: parseFloat(getComputedStyle(ta).maxHeight), pad: parseFloat(getComputedStyle(document.getElementById('composer')).paddingBottom),
+                     scrollY: window.scrollY };
+          })()""")
+          self.assertAlmostEqual(geo['app'], kb, delta=1)
+          self.assertGreaterEqual(geo['headTop'], 0, 'the chat header stays on screen')
+          self.assertLessEqual(geo['headBottom'], kb)
+          self.assertAlmostEqual(geo['compBottom'], kb, delta=1, msg='the composer sits flush on the keyboard: no gap')
+          self.assertGreater(geo['msgs'], 40)
+          self.assertTrue(geo['scrollable'] and geo['atEnd'], 'the thread scrolls and stays at its end')
+          self.assertLessEqual(geo['taMax'], min(120, kb * 0.28) + 0.5)
+          self.assertLessEqual(geo['pad'], 8, 'no safe-area padding while the keyboard is open')
+          self.assertEqual(geo['scrollY'], 0)
+          # Keyboard closed again: the normal layout returns.
+          chrome.eval("""(() => { const vv = window.visualViewport; delete vv.height; delete vv.offsetTop;
+            vv.dispatchEvent(new Event('resize')); return true; })()""")
+          chrome.wait_for("!document.documentElement.dataset.kb", timeout=3)
+          self.assertAlmostEqual(chrome.eval("document.getElementById('app').getBoundingClientRect().height"), height, delta=1)
+          self.assertEqual(chrome.console_problems(), [])
+        finally:
+          chrome.close()
+
+  def test_phone_keyboard_after_a_focus_scroll_on_exit_and_across_sends(self):
+    # Review (Task #13): iOS reports a panned visual viewport (offsetTop) after its focus scroll; the app
+    # resets the page scroll first, then follows the viewport. Closing clears everything and the page
+    # scroll iOS leaves behind. Send keeps the message box focused, so the keyboard stays up.
+    chrome = Chrome().open_page(390, 844, mobile=True, dpr=2)
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                      timeout=20)
+      chrome.eval("[...document.querySelectorAll('.conv-row')].find((r) => r.querySelector('.conv-title span').textContent"
+                  " === 'Dario').querySelector('.conv-main').click(), true")
+      chrome.wait_for("document.querySelector('.chats').dataset.view === 'thread' && !document.getElementById('composer').hidden", timeout=10)
+      chrome.eval("document.getElementById('compose-body').focus(), true")
+      # Fake the focus scroll: the page is scrolled by 120 px until the app scrolls it back.
+      chrome.eval("""(() => {
+        window.__scroll = 120; window.__resets = 0;
+        const se = document.scrollingElement;
+        Object.defineProperty(se, 'scrollTop', { configurable: true, get: () => window.__scroll, set: (v) => { window.__scroll = v; } });
+        Object.defineProperty(window, 'scrollY', { configurable: true, get: () => window.__scroll });
+        window.__realScrollTo = window.scrollTo;
+        window.scrollTo = (x, y) => { window.__resets += 1; window.__scroll = 0; };
+        const vv = window.visualViewport;
+        Object.defineProperty(vv, 'height', { configurable: true, get: () => 360 });
+        Object.defineProperty(vv, 'offsetTop', { configurable: true, get: () => 120 });
+        vv.dispatchEvent(new Event('resize')); return true; })()""")
+      chrome.wait_for("document.documentElement.dataset.kb === '1'", timeout=3)
+      time.sleep(0.2)
+      geo = chrome.eval("""(() => { const r = (id) => document.getElementById(id).getBoundingClientRect();
+        return { appTop: r('app').top, appH: r('app').height, head: r('conv-header').top, comp: r('composer').bottom,
+                 resets: window.__resets, scroll: window.__scroll }; })()""")
+      self.assertGreaterEqual(geo['resets'], 1, 'the page scroll was reset')
+      self.assertEqual(geo['scroll'], 0)
+      self.assertAlmostEqual(geo['appTop'], 120, delta=1, msg='the app follows the visual viewport offset')
+      self.assertAlmostEqual(geo['appH'], 360, delta=1)
+      self.assertTrue(120 <= geo['head'] <= 480, 'the header is inside the visible area')
+      self.assertAlmostEqual(geo['comp'], 480, delta=1, msg='flush on the keyboard')
+      # Send keeps the message box focused (the keyboard would stay open).
+      chrome.send('Input.insertText', {'text': 'next one'})
+      btn = chrome.eval("(() => { const b = document.getElementById('compose-send').getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()")
+      chrome.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': btn[0], 'y': btn[1]}]})
+      chrome.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+      chrome.wait_for("document.getElementById('compose-body').value === ''", timeout=5)
+      self.assertEqual(chrome.eval("document.activeElement && document.activeElement.id"), 'compose-body', 'still focused after Send')
+      # Closing: everything cleared, and the scroll iOS leaves behind reset once more.
+      chrome.eval("""(() => { window.__scroll = 80; const vv = window.visualViewport; delete vv.height; delete vv.offsetTop;
+        vv.dispatchEvent(new Event('resize')); return true; })()""")
+      chrome.wait_for("!document.documentElement.dataset.kb", timeout=3)
+      out = chrome.eval("""(() => { const st = document.documentElement.style;
+        return { h: st.getPropertyValue('--app-h'), t: st.getPropertyValue('--app-top'), scroll: window.__scroll,
+                 app: document.getElementById('app').getBoundingClientRect().height }; })()""")
+      self.assertEqual((out['h'], out['t']), ('', ''), 'both properties cleared')
+      self.assertEqual(out['scroll'], 0, 'the leftover scroll is reset on exit')
+      self.assertAlmostEqual(out['app'], 844, delta=1)
+      chrome.eval("window.scrollTo = window.__realScrollTo; delete window.scrollY; delete document.scrollingElement.scrollTop; true")
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_desktop_never_enters_the_keyboard_state(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5", timeout=20)
+      chrome.eval("""(() => { const vv = window.visualViewport;
+        Object.defineProperty(vv, 'height', { configurable: true, get: () => 300 });
+        vv.dispatchEvent(new Event('resize')); return true; })()""")
+      time.sleep(0.4)
+      self.assertIsNone(chrome.eval("document.documentElement.dataset.kb || null"), 'a fine pointer never takes the keyboard path')
+      self.assertAlmostEqual(chrome.eval("document.getElementById('app').getBoundingClientRect().height"), 900, delta=1)
+    finally:
+      chrome.close()
+
   def test_sending_from_an_older_window_returns_to_the_live_tail(self):
     chrome = Chrome().open_page(1440, 900)
     msgs = "document.querySelectorAll('#messages .msg:not(.live)')"
@@ -1658,10 +1804,12 @@ class WiredBoardTests(unittest.TestCase):
                    # Stage 5D
                    'desktop-model-controls', 'phone360-model-controls',
                    # Stage 5F
-                   'desktop-task-current-work', 'desktop-task-history', 'phone360-task-history'):
+                   'desktop-task-current-work', 'desktop-task-history', 'phone360-task-history',
+                   # Stage 5G
+                   'mobile-composer', 'mobile-composer-keyboard', 'phone430-composer', 'phone430-composer-keyboard'):
         self.assertIn(f'{view}-{theme}.png', names)
     self.assertIn('favicon-sizes.png', names)
-    self.assertEqual(len(paths), 117)
+    self.assertEqual(len(paths), 125)
     for p in paths:
       data = Path(p).read_bytes()
       self.assertTrue(data.startswith(b'\x89PNG') and len(data) > 10_000, p)
@@ -1670,6 +1818,8 @@ class WiredBoardTests(unittest.TestCase):
         self.assertEqual(size, (780, 1688), p)
       if 'phone360' in Path(p).name:  # 360x780 CSS px at DPR 2
         self.assertEqual(size, (720, 1560), p)
+      if 'phone430' in Path(p).name:  # 430x932 CSS px at DPR 2
+        self.assertEqual(size, (860, 1864), p)
 
 
 if __name__ == '__main__':
