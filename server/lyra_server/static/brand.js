@@ -6,8 +6,8 @@
 //   LyraBrand.providerName(key)                    -> "Anthropic", "OpenAI", ...
 //   LyraBrand.applyTheme('dark' | 'light' | null)  -> effective theme; null follows the system
 // Provider marks are the brands' own single-path glyphs, inlined as SVG data (no external URLs):
-// Anthropic, Google, Google Gemini and Moonshot AI from Simple Icons (CC0-1.0), OpenAI from
-// LobeHub lobe-icons (MIT). They identify the provider an account belongs to.
+// Anthropic, Google, Google Gemini and Moonshot AI from Simple Icons (CC0-1.0), OpenAI and xAI
+// from LobeHub lobe-icons (MIT). They identify the provider an account belongs to.
 (function (root) {
   'use strict';
 
@@ -22,10 +22,11 @@
     google: { name: 'Google', color: '#4285f4', d: "M12.48 10.92v3.28h7.84c-.24 1.84-.853 3.187-1.787 4.133-1.147 1.147-2.933 2.4-6.053 2.4-4.827 0-8.6-3.893-8.6-8.72s3.773-8.72 8.6-8.72c2.6 0 4.507 1.027 5.907 2.347l2.307-2.307C18.747 1.44 16.133 0 12.48 0 5.867 0 .307 5.387.307 12s5.56 12 12.173 12c3.573 0 6.267-1.173 8.373-3.36 2.16-2.16 2.84-5.213 2.84-7.667 0-.76-.053-1.467-.173-2.053H12.48z" },
     gemini: { name: 'Google Gemini', color: '#4285f4', d: "M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 2.19.93 3.81 2.55t2.55 3.81" },
     moonshot: { name: 'Moonshot AI', color: null, d: "m1.053 16.91 9.538 2.55a21 20.981 0 0 0 .06 2.031l5.956 1.592a12 11.99 0 0 1-15.554-6.172m-1.02-5.79 11.352 3.035a21 20.981 0 0 0-.469 2.01l10.817 2.89a12 11.99 0 0 1-1.845 2.004L.658 15.918a12 11.99 0 0 1-.625-4.796m1.593-5.146L13.573 9.17a21 20.981 0 0 0-1.01 1.874l11.297 3.02a21 20.981 0 0 1-.67 2.362l-11.55-3.087L.125 10.26a12 11.99 0 0 1 1.499-4.285ZM6.067 1.58l11.285 3.016a21 20.981 0 0 0-1.688 1.719l7.824 2.091a21 20.981 0 0 1 .513 2.664L2.107 5.218a12 11.99 0 0 1 3.96-3.638M21.68 4.866 7.222 1.003A12 11.99 0 0 1 21.68 4.866" },
+    xai: { name: 'xAI', color: null, evenodd: true, d: "M9.27 15.29l7.978-5.897c.391-.29.95-.177 1.137.272.98 2.369.542 5.215-1.41 7.169-1.951 1.954-4.667 2.382-7.149 1.406l-2.711 1.257c3.889 2.661 8.611 2.003 11.562-.953 2.341-2.344 3.066-5.539 2.388-8.42l.006.007c-.983-4.232.242-5.924 2.75-9.383.06-.082.12-.164.179-.248l-3.301 3.305v-.01L9.267 15.292M7.623 16.723c-2.792-2.67-2.31-6.801.071-9.184 1.761-1.763 4.647-2.483 7.166-1.425l2.705-1.25a7.808 7.808 0 00-1.829-1A8.975 8.975 0 005.984 5.83c-2.533 2.536-3.33 6.436-1.962 9.764 1.022 2.487-.653 4.246-2.34 6.022-.599.63-1.199 1.259-1.682 1.925l7.62-6.815" },
   };
   var ALIASES = { claude: 'anthropic', 'openai-codex': 'openai', codex: 'openai', chatgpt: 'openai',
-                  'google-gemini': 'gemini', kimi: 'moonshot', moonshotai: 'moonshot' };
-  var NAMES = { deepseek: 'DeepSeek', xai: 'xAI', mistral: 'Mistral', lyra: 'Lyra', other: 'Other' };
+                  'google-gemini': 'gemini', kimi: 'moonshot', moonshotai: 'moonshot', grok: 'xai' };
+  var NAMES = { deepseek: 'DeepSeek', mistral: 'Mistral', lyra: 'Lyra', other: 'Other' };
   // Fallback for providers without a mark: a neutral hexagon with a core.
   var FALLBACK = 'M12 2.5l8.25 4.75v9.5L12 21.5l-8.25-4.75v-9.5L12 2.5zm0 6.25a3.25 3.25 0 100 6.5 3.25 3.25 0 000-6.5z';
 
