@@ -359,11 +359,13 @@ async function boot() {
 
 // --- sign-in page: the open-source self-host prompt -----------------------------------------------
 
-// Copy to the clipboard; without the async Clipboard API (plain HTTP on a LAN), a hidden textarea.
+// Copy to the clipboard; without the async Clipboard API (plain HTTP on a LAN), a hidden textarea. The
+// textarea takes focus to be selected, so focus goes back to where it was (a menu item, a button) after.
 async function copyText(text) {
   try {
     if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; }
   } catch (_e) { /* fall back below */ }
+  const back = document.activeElement;
   const ta = h('textarea', { class: 'copy-buffer', readonly: true, 'aria-hidden': 'true' });
   ta.value = text;
   document.body.append(ta);
@@ -371,6 +373,7 @@ async function copyText(text) {
   let ok = false;
   try { ok = document.execCommand('copy'); } catch (_e) { ok = false; }
   ta.remove();
+  if (back && back !== document.body && back.isConnected && typeof back.focus === 'function') back.focus({ preventScroll: true });
   return ok;
 }
 
@@ -3474,6 +3477,9 @@ function openMsgMenu(ev, m) {
 async function copyMessageRef(ref, label) {
   clearTimeout(S.copyIdTimer);
   const ok = await copyText(ref);
+  // Keyboard users stay in the menu: arrows and Escape keep working after the copy (Task #17 QA).
+  const item = label.closest('[role="menuitem"]');
+  if (item && item.isConnected && !$('msg-menu').hidden && document.activeElement !== item) item.focus({ preventScroll: true });
   label.textContent = ok ? 'Copied' : 'Copy failed';
   $('msg-menu-status').textContent = ok ? `Copied ${ref}` : `Could not copy ${ref}`;
   S.copyIdTimer = setTimeout(() => { label.textContent = 'Copy ID'; $('msg-menu-status').textContent = ''; }, 1600);

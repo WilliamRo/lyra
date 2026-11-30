@@ -1422,6 +1422,42 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_copy_id_without_the_clipboard_api_keeps_the_keyboard_in_the_menu(self):
+    """Task #17 QA: on a plain-HTTP board copyText falls back to a textarea, which takes focus to be
+    selected; focus must come back so arrows and Escape still drive the open menu."""
+    h = self.board.history
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      chrome.grant(self.proxy.base, ['clipboardReadWrite', 'clipboardSanitizedWrite'])
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                      timeout=20)
+      self.open_chat(chrome, 'Kimi', ready=f"!!document.querySelector('#messages .msg[data-msg-id=\"{h['cross']}\"]')")
+      # As on plain HTTP: no async Clipboard API, so the textarea fallback runs.
+      chrome.eval("Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true }), true")
+      chrome.eval(f"document.querySelector('#messages .msg[data-msg-id=\"{h['cross']}\"] .bubble').scrollIntoView({{ block: 'center' }}), true")
+      time.sleep(0.25)
+      # From the keyboard: the message row, Enter for the menu, arrows to Copy ID, Enter to copy.
+      chrome.eval(f"document.querySelector('#messages .msg[data-msg-id=\"{h['cross']}\"]').focus(), true")
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for("!document.getElementById('msg-menu').hidden", timeout=2)
+      self.raw(chrome, 'ArrowUp', 'ArrowUp', 38)                    # wraps from the first item to the last
+      self.assertEqual(chrome.eval("document.activeElement.dataset.act"), 'copy-id')
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for("document.querySelector('#msg-menu [data-act=\"copy-id\"] .ctx-label').textContent === 'Copied'", timeout=3)
+      self.assertFalse(chrome.eval("!!document.querySelector('textarea.copy-buffer')"), 'the fallback textarea is gone')
+      self.assertEqual(chrome.eval("document.activeElement.dataset.act"), 'copy-id', 'focus is back on Copy ID')
+      self.assertEqual(chrome.eval("navigator.clipboard === undefined"), True)
+      # Arrows still move through the open menu, and Escape still closes it (back to the message).
+      self.raw(chrome, 'ArrowUp', 'ArrowUp', 38)
+      self.assertEqual(chrome.eval("document.activeElement.dataset.act"), 'reply')
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      self.assertTrue(chrome.eval("document.getElementById('msg-menu').hidden"))
+      self.assertEqual(chrome.eval("document.activeElement.dataset.msgId"), str(h['cross']), 'back to the message')
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_visual_qa_screenshots(self):
     keep = os.environ.get('LYRA_QA_SHOTS')
     out = keep or tempfile.mkdtemp(prefix='lyra-shots-', dir=os.environ.get('LYRA_TEST_TMP'))
