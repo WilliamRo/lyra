@@ -1678,6 +1678,18 @@
       ok(q('#roster .avatar.has-image img.avatar-img'), 'Feishu image avatar');
       await until(() => q('#roster .avatar-img').complete && q('#roster .avatar-img').naturalWidth > 0, 4000, 'avatar image loaded');
     });
+    await step('agents: row 1 has the context ring and model; row 2 says what each working agent is on', async () => {
+      const agentRow = (name) => qa('#roster .agent').find((a) => q('.agent-name', a) && q('.agent-name', a).textContent === name);
+      ok(!q('#roster .agent-handle'), 'no @handle in the rows');
+      const gem = agentRow('Gem');
+      ok(q('.agent-line1 .ctx-ring', gem) && q('.agent-line1 .agent-model', gem) && !q('.agent-line2 .ctx-ring', gem), 'ring and model on row 1');
+      ok(q('.agent-line2 .pill[data-status="working"]', gem).textContent === 'working', 'Gem working');
+      ok(q('.agent-work', gem).textContent === '#3 CSP style-src-attr', 'Gem on: ' + (q('.agent-work', gem) || {}).textContent);
+      const dario = agentRow('Dario');
+      ok(q('.agent-line2 .pill', dario).textContent === 'replying' && q('.agent-work', dario).textContent === 'to Claude', 'Dario replying');
+      ok(q('.pill[data-status="needs_input"]', agentRow('Kimi')) && q('.agent-work', agentRow('Kimi')).textContent === 'to Owner', 'Kimi');
+      ok(!q('.agent-work', agentRow('Echo')), 'a stalled agent with no handoff this turn names nothing');
+    });
     await step('agents: rows follow conversation events (unread sync)', async () => {
       const row = () => qa('#roster .agent').find((a) => a.querySelector('.agent-name') && a.querySelector('.agent-name').textContent === 'Claude');
       await until(() => row().querySelector('.agent-extra').textContent.indexOf('1 unread') !== -1, 3000, 'unread shown');
@@ -1776,14 +1788,15 @@
       ok(!q('#host-dialog').open, 'dialog closed');
     });
     await step('agents: drawer offers Hold/Resume, Mute and status since', async () => {
-      const row = qa('#roster .agent').find((a) => a.textContent.indexOf('@claude') !== -1);
+      const byName = (n) => qa('#roster .agent').find((a) => q('.agent-name', a) && q('.agent-name', a).textContent === n);
+      const row = byName('Claude');
       q('.agent-main', row).click();
       await until(() => q('#roster .agent-details'), 3000, 'drawer');
       const labels = qa('#roster .agent-details button').map((b) => b.textContent);
       ok(labels.includes('Resume delivery') && labels.includes('Mute notifications'), 'buttons ' + labels);
       q('#roster .agent-details [aria-pressed]').click();
       await until(() => JSON.parse(localStorage.getItem('lyra.ui.v2.state')).mutedAgentIds.length === 1, 2000, 'mute persisted');
-      q('.agent-main', qa('#roster .agent').find((a) => a.textContent.indexOf('@claude') !== -1)).click();
+      q('.agent-main', byName('Claude')).click();
     });
     await step('pools: provider logos, metadata shown once, nothing crosses the rail divider', async () => {
       q('.seg-btn[data-group="provider"]').click();
@@ -2411,6 +2424,31 @@
       await until(() => !q('#conn-banner').hidden && q('#conn-text').textContent.indexOf('Reconnecting') !== -1, 2000, 'banner');
       ok(Date.now() - t0 < 1500, 'banner after ' + (Date.now() - t0) + ' ms');
       await until(() => q('#live').classList.contains('on'), 6000, 'reconnected while /auth/me stalls');
+    });
+    // Last on desktop: these jumps open Projects and an agent DM, which later steps must not inherit.
+    await step('agents: the drawer links to the task in Projects and to the message being answered', async () => {
+      const agentRow = (name) => qa('#roster .agent').find((a) => q('.agent-name', a) && q('.agent-name', a).textContent === name);
+      q('[data-tab="chats"]').click();
+      await until(() => agentRow('Gem'), 3000, 'roster');
+      if (q('.seg-btn[data-group="machine"]')) q('.seg-btn[data-group="machine"]').click();
+      const gem = agentRow('Gem');
+      // Gem's details: the task link opens Projects with the task in view and focused.
+      if (!q('.agent-details', gem)) q('.agent-main', gem).click();
+      const link = await until(() => q('.agent-details .work-link', agentRow('Gem')), 3000, 'Gem work link');
+      ok(link.textContent === 'Route audit › #3 CSP style-src-attr', 'task link: ' + link.textContent);
+      link.click();
+      await until(() => document.activeElement && document.activeElement.matches('.task[data-task-id="3"]'), 3000, 'task in view');
+      ok(q('.task[data-task-id="3"]').classList.contains('is-jump-target'), 'task pulse');
+      q('[data-tab="chats"]').click();
+      await until(() => agentRow('Gem') && q('.agent-details', agentRow('Gem')), 3000, 'back to chats');
+      q('.agent-main', agentRow('Gem')).click();
+      // Dario's details: the reply link opens the conversation at the message being answered.
+      if (!q('.agent-details', agentRow('Dario'))) q('.agent-main', agentRow('Dario')).click();
+      const reply = await until(() => q('.agent-details .work-link', agentRow('Dario')), 3000, 'Dario reply link');
+      ok(/^Replying to Claude #\d+$/.test(reply.textContent), 'reply link: ' + reply.textContent);
+      reply.click();
+      await until(() => q('.msg.is-jump-target'), 4000, 'message jump');
+      q('.agent-main', agentRow('Dario')).click();
     });
     await step('layout: no horizontal page overflow', async () => { ok(noOverflow(), 'page overflows'); });
   }

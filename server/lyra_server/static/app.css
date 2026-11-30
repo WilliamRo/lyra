@@ -365,7 +365,7 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .qbar-val { text-align: right; white-space: nowrap; }
 .rail-agents { min-width: 0; display: grid; align-content: start; container-type: inline-size; }
 @container (max-width: 300px) {
-  .agent-handle { display: none; }   /* names and pills need the room; the handle is in the drawer and tooltip */
+  .agent-model { display: none; }    /* names and pills need the room; the model is in the drawer */
 }
 .rail-details { grid-column: 1 / -1; border-top: 1px solid var(--line); padding: .6rem .7rem .7rem; display: grid; gap: .5rem;
   font-size: .82rem; }
@@ -412,14 +412,25 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .agent-line1 { display: flex; align-items: center; gap: .35rem; min-width: 0; }
 .agent-name { flex: 0 1 auto; min-width: 2.5em; font-weight: 650; font-size: .9rem; white-space: nowrap; overflow: hidden;
   text-overflow: ellipsis; }
-.agent-handle { flex: 0 100 auto; min-width: 0; color: var(--muted); font-size: .78rem; white-space: nowrap; overflow: hidden;
+/* Row 1: name, provider, context ring, model (effort); the model text gives way first. */
+.agent-model { flex: 0 100 auto; min-width: 0; color: var(--muted); font-size: .78rem; white-space: nowrap; overflow: hidden;
   text-overflow: ellipsis; }
-.agent-line1 .pill, .agent-line1 .prov { flex: none; }
+.agent-line1 .pill, .agent-line1 .prov, .agent-line1 .ctx-ring { flex: none; }
 .agent-line2 { display: flex; flex-wrap: wrap; align-items: center; gap: 2px .35rem; min-width: 0; font-size: .76rem;
   color: var(--muted); }
 .agent-line2 .pill { flex: none; }
 /* At least a few characters, or the details move to their own line instead of clipping to one letter. */
 .agent-extra { flex: 1 1 0; min-width: min(7ch, 100%); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Row 2: what the agent is on ("#19 Pool quota...", "to William"), in the text color so it reads before the extras. */
+.agent-work { flex: 1 1 0; min-width: min(9ch, 100%); color: var(--text); white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; }
+.agent-work ~ .agent-extra { flex-basis: 100%; }   /* the counts take their own line under the work */
+.work-link { display: inline; padding: 0; min-height: 0; border: 0; background: none; color: var(--accent); font: inherit;
+  text-align: left; cursor: pointer; text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  text-underline-offset: 2px; overflow-wrap: break-word; }
+.work-link:hover { text-decoration-color: currentColor; }
+@media (pointer: coarse) { .work-link { display: inline-block; min-height: 44px; padding: .55rem 0; } }
+.task.is-jump-target { animation: lyra-jump-pulse 1.8s ease-out both; }
 .agent-chev { color: var(--muted); font-size: .8rem; flex: none; transition: transform .12s ease-out; }
 .agent-main[aria-expanded="true"] .agent-chev { transform: rotate(90deg); }
 .agent-details { padding: .2rem .8rem .75rem 2.95rem; display: grid; gap: .6rem; }
@@ -1233,4 +1244,5 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
   .skel-bar { animation: none; }
   .model-pending-dot { animation: none; opacity: 1; }
   .msg.is-jump-target > .bubble { animation: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent); }
+  .task.is-jump-target { animation: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent); }
 }

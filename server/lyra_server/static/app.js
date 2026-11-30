@@ -27,7 +27,7 @@ const FAILED_WINDOW = 86400;        // "recent" failed deliveries for Needs you
 const STATUS = {
   needs_input: { label: 'needs input', cls: 'info', rank: 0, title: 'Waiting for your input' },
   stalled: { label: 'stalled', cls: 'bad', rank: 1, title: 'Busy, but no activity for a long time' },
-  stale: { label: 'no updates', cls: 'warn', rank: 2, title: 'Working, but progress updates stopped' },
+  stale: { label: 'working', cls: 'info', rank: 2, title: 'Working, no progress update for a while' },
   detached: { label: 'detached', cls: 'detached', rank: 3,
     title: 'Checking in, but no consumer is taking its messages (session stream detached)' },
   working: { label: 'working', cls: 'info', rank: 4 },
@@ -984,8 +984,61 @@ function activity(a) {
   const key = STATUS[p.effective_status] ? p.effective_status : (p.online ? 'unknown' : 'offline');
   const meta = STATUS[key];
   const since = p.effective_since ? ` for ${span(p.effective_since)}` : '';
-  return { key, label: meta.label, cls: meta.cls, rank: meta.rank,
-    title: (meta.title ? meta.title + ', ' : '') + (p.effective_since ? `${meta.label}${since}` : meta.label) };
+  // A turn spent answering a direct message reads "replying" (Task #22); task and project work reads "working".
+  const replying = (key === 'working' || key === 'stale') && a.current_work && a.current_work.kind === 'reply';
+  const label = replying ? 'replying' : meta.label;
+  return { key, label, cls: meta.cls, rank: meta.rank,
+    title: (meta.title ? meta.title + ', ' : '') + (p.effective_since ? `${label}${since}` : label) };
+}
+
+// Task #22: what a working agent is on, from the owner board's current_work. Short text for the row,
+// a link for the details: the task (in Projects), the project chat, or the message being answered.
+function workText(a) {
+  const w = a.current_work;
+  if (!w) return '';
+  if (w.kind === 'task' && w.task) return `#${w.task.id} ${w.task.title}`;
+  if (w.kind === 'project') return `in ${w.project ? w.project.name : 'the project'} chat`;
+  return w.from ? `to ${w.from.display_name}` : '';
+}
+
+function workLink(a) {
+  const w = a.current_work;
+  if (!w) return null;
+  if (w.kind === 'task' && w.task) {
+    return h('button', { type: 'button', class: 'work-link', title: 'Open this task in Projects',
+      onclick: () => jumpToTask(w.project && w.project.id, w.task.id) },
+    w.project ? h('span', { class: 'muted', text: w.project.name + ' › ' }) : null,
+    h('span', { text: `#${w.task.id} ${w.task.title}` }));
+  }
+  if (w.kind === 'project') {
+    return h('button', { type: 'button', class: 'work-link', title: 'Open the project chat',
+      onclick: () => openGroupChat(w.conversation_id) }, `${w.project ? w.project.name : 'Project'} chat`);
+  }
+  return h('button', { type: 'button', class: 'work-link', title: `Open message #${w.message_id}`,
+    onclick: () => jumpToMessage(w.message_id, { convId: w.conversation_id }) },
+  `Replying to ${w.from ? w.from.display_name : 'a message'}`, h('span', { class: 'muted tnum', text: ` #${w.message_id}` }));
+}
+
+// Projects, with the task in view: clears a status filter that would hide it, then a calm pulse.
+function jumpToTask(projectId, taskId) {
+  const p = (S.board && S.board.projects || []).find((x) => x.id === projectId);
+  if (!p) { toast('This project is no longer on the board.', 'bad'); return; }
+  const t = (p.tasks || []).find((x) => x.id === taskId);
+  if (t && S.view.taskStatusFilter && S.view.taskStatusFilter !== 'all' && S.view.taskStatusFilter !== t.status) {
+    S.view.taskStatusFilter = 'all';
+  }
+  openProjectTab(p);
+  requestAnimationFrame(() => {
+    const row = document.querySelector(`.task[data-task-id="${taskId}"]`);
+    if (!row) { toast(`Task #${taskId} is not in this project any more.`, 'bad'); return; }
+    row.scrollIntoView({ block: 'center' });
+    row.setAttribute('tabindex', '-1');
+    row.focus({ preventScroll: true });
+    row.classList.remove('is-jump-target');
+    void row.offsetWidth;            // restart the pulse on a repeated jump
+    row.classList.add('is-jump-target');
+    setTimeout(() => row.classList.remove('is-jump-target'), 2000);
+  });
 }
 
 function statusPill(a) {
@@ -1069,12 +1122,13 @@ function agentRow(a) {
   const detailsId = 'agent-details-' + a.id;
   const conv = convWithAgent(a.id);
   const extras = [];
-  if (st.model) extras.push(st.model + (st.effort ? ` (${st.effort})` : ''));
+  const work = workText(a);
+  const model = st.model ? st.model + (st.effort ? ` (${st.effort})` : '') : '';
   if (a.waiting) extras.push(`${a.waiting} waiting`);
   if (a.unconfirmed) extras.push(`${a.unconfirmed} unconfirmed`);
   if (conv && conv.unread_count) extras.push(`${conv.unread_count} unread`);
   if (isMuted(a.id)) extras.push('muted');
-  if (!extras.length) {
+  if (!extras.length && !work) {
     extras.push(p.effective_status === 'detached' ? 'not taking messages'
       : p.online ? 'online' : `last seen ${ago(p.last_checkin_at)}`);
   }
@@ -1091,15 +1145,16 @@ function agentRow(a) {
       h('span', { class: 'agent-line1' },
         h('span', { class: 'agent-name', text: a.display_name }),
         p.provider ? prov(p.provider, 13, null) : null,
-        h('span', { class: 'agent-handle', text: '@' + a.handle }),
+        ctx,
+        model ? h('span', { class: 'agent-model', title: model, text: model }) : null,
         consul ? h('span', { class: 'pill consul', text: 'Consul' }) : null,
         B.modelPending(a) ? h('span', { class: 'model-pending', title: 'Model change pending',
           'aria-label': 'Model change pending' }, h('span', { class: 'model-pending-dot', 'aria-hidden': 'true' })) : null),
       h('span', { class: 'agent-line2' },
         a.hold ? h('span', { class: 'pill hold', title: `Held${a.hold.reason ? ': ' + a.hold.reason : ''}`, text: 'held' }) : null,
         statusPill(a),
-        ctx,
-        h('span', { class: 'agent-extra', title: extras.join(', '), text: extras.join(', ') }))),
+        work ? h('span', { class: 'agent-work', title: work, text: work }) : null,
+        extras.length ? h('span', { class: 'agent-extra', title: extras.join(', '), text: extras.join(', ') }) : null)),
     h('span', { class: 'agent-chev', 'aria-hidden': 'true' }, icon('chevron', 14)));
 
   // Chat is a gesture, not chrome: middle-click the row (the drawer keeps "Message" for keyboard and touch).
@@ -1118,6 +1173,12 @@ function agentDetails(a, id) {
   const kv = h('dl', { class: 'kv' });
   const add = (k, v) => kv.append(h('dt', { text: k }), h('dd', {}, v));
   add('Status', [statusPill(a), p.effective_since ? h('span', { class: 'muted' }, ' since ', agoNode(p.effective_since)) : null]);
+  const link = workLink(a);
+  if (link) add(a.current_work.kind === 'reply' ? 'Replying' : 'Working on', link);
+  if (p.effective_status === 'stale') {
+    const quiet = p.effective_since && S.board && S.board.settings ? p.effective_since - S.board.settings.progress_stale_sec : null;
+    add('Progress', h('span', { class: 'muted' }, quiet ? ['no progress update since ', agoNode(quiet)] : 'no recent progress update'));
+  }
   add('Last check-in', agoNode(p.last_checkin_at));
   add('Context', typeof st.context_pct === 'number'
     ? meter('', st.context_pct, Math.round(st.context_pct) + '%', { name: 'Context used', cls: ctxBand(st.context_pct) }) : 'unknown');

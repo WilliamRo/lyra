@@ -27,6 +27,10 @@ RESERVED_HANDLES = {'owner', 'admin', 'lyra', 'system'}
 MODES = ('queue', 'jump')
 STATUS_KEYS = ('model', 'effort', 'context_pct', 'busy', 'attached', 'version', 'gate', 'activity')
 ACTIVITY_STATES = ('busy', 'idle', 'waiting_input', 'unknown')
+# Effective statuses that mean "in a turn", for current_work.
+WORKING_STATUSES = ('working', 'stale', 'stalled', 'needs_input')
+# A message is handed over a moment before the turn it starts: look back this far from the turn start.
+HANDOFF_SLACK_SEC = 120
 IDLE_SOURCES = ('stop', 'stop_failure', 'idle_prompt')
 def progress_left_over(phase, updated_at, busy, act_state, act_since, now, stale_sec):
   """True for active progress left over from an earlier turn.
@@ -897,6 +901,61 @@ class RegistryMixin:
                            changed=True, effective_status=eff, since=since)
         changed += 1
     return changed
+
+  def current_work(self, c, pid, pres, now):
+    """What a working agent is on, for the owner's board: the latest message handed to it since its turn
+    began (a task or project chat, or a direct message it is replying to). None when idle, offline or
+    when nothing was handed over in this turn (work the agent's own user started)."""
+    if (pres or {}).get('effective_status') not in WORKING_STATUSES:
+      return None
+    row = c.execute('SELECT turn_started_at FROM presence WHERE principal_id=?', (pid,)).fetchone()
+    start = row['turn_started_at'] if row else None
+    if not isinstance(start, (int, float)):
+      start = pres.get('effective_since')
+    if not isinstance(start, (int, float)):
+      return None
+    since = min(start, now) - HANDOFF_SLACK_SEC
+    # The newest signal since the turn began wins: a progress update on a message (the agent says what it
+    # is doing) or a message handed over (a newer handoff outranks progress left on an older message).
+    hit = c.execute(
+      'SELECT mid, at FROM ('
+      ' SELECT mp.message_id AS mid, mp.updated_at AS at FROM message_progress mp'
+      '  JOIN messages m ON m.id = mp.message_id'
+      "  WHERE m.recipient_id=? AND mp.phase != 'done' AND mp.updated_at >= ?"
+      '   AND NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.message_id = m.id)'
+      ' UNION ALL'
+      ' SELECT dp.message_id AS mid, dp.updated_at AS at FROM delivery_progress dp'
+      "  WHERE dp.recipient_id=? AND dp.phase != 'done' AND dp.updated_at >= ?"
+      ' UNION ALL'
+      ' SELECT md.message_id AS mid, md.delivered_at AS at FROM message_deliveries md'
+      '  WHERE md.recipient_id=? AND md.delivered_at >= ?'
+      ' UNION ALL'
+      ' SELECT m.id AS mid, m.delivered_at AS at FROM messages m'
+      '  WHERE m.recipient_id=? AND m.delivered_at >= ?'
+      '   AND NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.message_id = m.id)'
+      ') ORDER BY at DESC, mid DESC LIMIT 1', (pid, since) * 4).fetchone()
+    if not hit:
+      return None
+    m = c.execute('SELECT m.id, m.conversation_id, m.sender_id, cv.kind, cv.project_id, cv.task_id '
+                  'FROM messages m JOIN conversations cv ON cv.id = m.conversation_id WHERE m.id=?',
+                  (hit['mid'],)).fetchone()
+    if not m:
+      return None
+    sender = c.execute('SELECT id, kind, handle, display_name FROM principals WHERE id=?', (m['sender_id'],)).fetchone()
+    work = {'message_id': m['id'], 'conversation_id': m['conversation_id'], 'since': hit['at'], 'kind': 'reply',
+            'from': ({'id': sender['id'], 'kind': sender['kind'], 'handle': sender['handle'],
+                      'display_name': sender['display_name']} if sender else None),
+            'project': None, 'task': None}
+    if m['kind'] in ('task', 'project'):
+      task = (c.execute('SELECT id, title, project_id FROM tasks WHERE id=?', (m['task_id'],)).fetchone()
+              if m['task_id'] is not None else None)
+      project_id = m['project_id'] if m['project_id'] is not None else (task['project_id'] if task else None)
+      project = (c.execute('SELECT id, name FROM projects WHERE id=?', (project_id,)).fetchone()
+                 if project_id is not None else None)
+      work['kind'] = 'task' if task else 'project'
+      work['project'] = {'id': project['id'], 'name': project['name']} if project else None
+      work['task'] = {'id': task['id'], 'title': task['title']} if task else None
+    return work
 
   def presence_view(self, pid):
     now = self.now()

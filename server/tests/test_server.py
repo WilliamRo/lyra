@@ -3072,6 +3072,70 @@ class GroupChatGuardTests(ServerCase):
     self.assertEqual(a.call('POST', path2, {'body': 'three'})[0], 200)
 
 
+class CurrentWorkTests(ServerCase):
+  """Task #22: the owner board says what each working agent is on (a task, a project chat or a message)."""
+
+  def api(self, client, method, path, body=None, expected=200):
+    status, result = client.call(method, '/api/v1/' + path, body)
+    self.assertEqual(status, expected, (method, path, result))
+    return result
+
+  def test_board_names_the_task_project_chat_or_message_a_working_agent_is_on(self):
+    o = self.owner()
+    a, b = self.agent(o, 'worka'), self.agent(o, 'workb')
+    work = lambda pid: self.board_agent(o, pid).get('current_work')
+    def take(agent):
+      lease = self.claim(agent)['lease_id']
+      self.api(agent, 'POST', f'deliveries/{lease}/delivered')
+    def turn(agent, busy):
+      t = self.clock()
+      activity = {'state': 'busy', 'since': t, 'turn_started_at': t} if busy else {'state': 'idle', 'since': t, 'idle_source': 'stop'}
+      self.checkin(agent, status={'busy': busy, 'activity': activity})
+    # i. Idle: nothing to show.
+    self.assertIsNone(work(a.pid))
+    project = self.api(o, 'POST', 'projects', {'name': 'Work map', 'member_ids': [a.pid, b.pid]})['project']
+    task = self.api(o, 'POST', f"projects/{project['id']}/tasks", {'title': 'Draw the map', 'assignee_ids': [a.pid]})['task']
+    # ii. A task chat message handed over starts the turn: the task and its project.
+    m1 = self.api(o, 'POST', f"conversations/{task['conversation_id']}/messages", {'body': '@worka please start'})['message']
+    take(a)
+    turn(a, True)
+    w = work(a.pid)
+    self.assertEqual((w['kind'], w['message_id'], w['conversation_id'], w['task'], w['project']),
+                     ('task', m1['id'], task['conversation_id'], {'id': task['id'], 'title': 'Draw the map'},
+                      {'id': project['id'], 'name': 'Work map'}))
+    self.assertEqual(w['from']['kind'], 'owner')
+    # iii. A newer direct message from the owner, handed over mid-turn: replying, with the message to open.
+    self.clock.advance(5)
+    m2 = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': 'quick question'})['message']
+    take(a)
+    w = work(a.pid)
+    self.assertEqual((w['kind'], w['message_id'], w['conversation_id'], w['task'], w['project']),
+                     ('reply', m2['id'], m2['conversation_id'], None, None))
+    # iv. A newer progress update on the task message says the agent is back on the task.
+    self.clock.advance(5)
+    self.api(a, 'PUT', f"messages/{m1['id']}/progress", {'phase': 'working', 'summary': 'mapping'})
+    self.assertEqual((work(a.pid)['kind'], work(a.pid)['message_id']), ('task', m1['id']))
+    # v. A project chat message: the project chat.
+    self.clock.advance(5)
+    m3 = self.api(o, 'POST', f"conversations/{project['conversation_id']}/messages", {'body': '@workb status?'})['message']
+    take(b)
+    turn(b, True)
+    w = work(b.pid)
+    self.assertEqual((w['kind'], w['message_id'], w['project'], w['task']),
+                     ('project', m3['id'], {'id': project['id'], 'name': 'Work map'}, None))
+    # vi. Idle again: nothing. A later turn the agent's own user started, with no handoff: nothing either.
+    self.clock.advance(1)
+    turn(b, False)
+    self.assertIsNone(work(b.pid))
+    self.clock.advance(600)
+    turn(b, True)
+    self.assertEqual(self.board_agent(o, b.pid)['presence']['effective_status'], 'working')
+    self.assertIsNone(work(b.pid))
+    # vii. Owner board only: what agents see of each other carries no current_work.
+    for path in ('teammates', 'me'):
+      self.assertNotIn('current_work', json.dumps(self.api(a, 'GET', path)), path)
+
+
 class ConversationListScaleTests(ServerCase):
   """The sidebar stays cheap on a large, fully read history (Task #8 review)."""
 

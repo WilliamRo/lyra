@@ -198,6 +198,8 @@ class Lyra(AccountsMixin, RegistryMixin, MessagingMixin, AttachmentMixin, Projec
       all_invites = self.list_invites()
       aliases = {r['host']: r['display_name'] for r in self.db.all('SELECT host, display_name FROM host_aliases')}
       agents = [self.agent_view(p) for p in agents]
+      for agent in agents:      # owner board only: which task, project chat or message each working agent is on
+        agent['current_work'] = self.current_work(self.db.conn, agent['id'], agent['presence'], now)
       consul = self.consul_view()
       projects = self.projects_view()
       pools = [pool for provider in self.usage_view() for pool in provider['pools']]

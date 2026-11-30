@@ -8,6 +8,8 @@
 
 - **Pool quota:** each reset time on the board now says how long until it, for example "resets 12:50 (in 1 h 34 min)", and the countdown ticks every 15 seconds.
 
+- **Agent cards (Task #22):** a working agent's row says what it is on ("#19 Pool quota...", "in Lyra chat", or "replying" "to William"), and the drawer links to the task in Projects or to the message being answered (`GET /board` adds `current_work`). The stale state reads "working" with the quiet-progress note in the drawer. Row 1 now shows the context ring and model (effort) after the provider mark; the @handle moved to the drawer.
+
 - Schema v4 adds pinned conversations, per-reader unread counts, live message progress, avatars, host telemetry, pool subscription details and project/task APIs. The connector now reports host statistics and supports the `progress` command. The server serves the bundled KaTeX assets from nested paths.
 
 - **Skill export:** `scripts/export_claude_skill.py` rewrites Markdown links that leave `connectors/lyra-link/` (for example `../../docs/DESIGN.md`) to GitHub URLs, so the exported copy has no broken links; `--ref` selects the branch or tag. Covered by new tests in `scripts/` (`python3 -B -m unittest discover -s scripts -p "test_*.py"`).
