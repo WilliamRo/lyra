@@ -1048,10 +1048,19 @@ dialog.help { padding: 1.1rem 1.2rem; }
 .gov-link:hover { color: var(--text); background: var(--hover); }
 .gov-link[aria-current="location"] { color: var(--accent); border-left-color: var(--accent); background: var(--info-wash); font-weight: 600; }
 .gov-body > .admin-section > h2:focus { outline: none; }
+/* Task #31 review: no child of a Senate section may widen its column on a phone (the pane scrolled sideways
+   by 8 px at 360 px before #31): the tracks shrink, the data directory path wraps, the role tabs slim down. */
+.admin-wrap, .gov-body, .storage { grid-template-columns: minmax(0, 1fr); }
+.storage .note { overflow-wrap: anywhere; }
+.role-tabs { max-width: 100%; }
+@media (max-width: 400px) { .role-tab { padding-inline: .6rem; } }
+@media (max-width: 340px) { .role-tab { padding-inline: .42rem; } }
+/* The role tabs were left out of the touch rule (Task #15); like the Senate tabs, 44 px on touch. */
+@media (pointer: coarse), (max-width: 959px) { .role-tab { min-height: 44px; } }
 .gov-body > .admin-section > h2:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; border-radius: 4px; }
 @media (max-width: 959px) {
   #senate-governance { grid-template-columns: minmax(0, 1fr); }
-  .gov-nav { top: 0; margin: 0 -.2rem; padding: .3rem .2rem; background: var(--bg); }
+  .gov-nav { top: 0; padding: .3rem 0; background: var(--bg); }        /* no negative margin: it widened the pane (review) */
   .gov-nav-list { display: flex; gap: .35rem; overflow-x: auto; border-left: 0; scrollbar-width: none; overscroll-behavior-x: contain; }
   .gov-nav-list::-webkit-scrollbar { display: none; }
   .gov-nav-list > li { flex: none; }

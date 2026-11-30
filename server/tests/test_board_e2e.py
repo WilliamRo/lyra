@@ -720,6 +720,15 @@ class WiredBoardTests(unittest.TestCase):
       self.assertTrue(fit['scrolls'], 'the bar scrolls sideways')
       self.assertTrue(all(hh >= 43.5 for hh in fit['heights']), fit['heights'])
       self.assertTrue(fit['page'], 'no page overflow')
+      # Review: the pane itself must not scroll sideways (3 px from the bar at 390, 8 px from Storage at 360).
+      for width in (360, 390):
+        chrome.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': 780, 'deviceScaleFactor': 2, 'mobile': True})
+        time.sleep(0.3)
+        pane = json.loads(chrome.eval("JSON.stringify((() => { const p = document.getElementById('pane-senate');"
+                                      " return [p.scrollWidth, p.clientWidth]; })())"))
+        self.assertLessEqual(pane[0], pane[1] + 1, f'{width} px: the Senate pane scrolls sideways {pane}')
+      chrome.send('Emulation.setDeviceMetricsOverride', {'width': 360, 'height': 780, 'deviceScaleFactor': 2, 'mobile': True})
+      time.sleep(0.3)
       # Bring "Lyra Server Storage" into view on the bar, then tap it.
       # The first mark (when the pane shows) brings "The Senate" into view; swipe only after it.
       chrome.wait_for("!!document.querySelector('#gov-nav [aria-current=\"location\"]')", timeout=3)

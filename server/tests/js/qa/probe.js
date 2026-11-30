@@ -1325,6 +1325,8 @@
       const lr = bar.getBoundingClientRect(); const cr = current().getBoundingClientRect();
       ok(cr.left >= lr.left - 1 && cr.right <= lr.right + 1, 'the current link is in view on the bar');
       ok(noOverflow(), 'page overflows');
+      ok(pane.scrollWidth <= pane.clientWidth + 1, 'the Senate pane does not scroll sideways: ' + pane.scrollWidth + ' > ' + pane.clientWidth);
+      qa('.role-tab').forEach((t) => ok(tall(t), 'short role tab ' + t.textContent));
       await noCrossing('mobile governance navigation');
     } else {
       ok(q('#gov-nav').getBoundingClientRect().right <= q('.gov-body').getBoundingClientRect().left, 'beside the sections');
