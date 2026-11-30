@@ -296,12 +296,15 @@
     assert.eq(B.key('Anthropic'), 'anthropic');
     assert.eq(B.key('kimi'), 'moonshot');
     assert.eq(B.key('codex'), 'openai');
+    assert.eq(B.key('grok'), 'xai');
     assert.eq(B.key(''), 'other');
     assert.eq(B.providerName('openai'), 'OpenAI');
     assert.eq(B.providerName('google'), 'Google');
     assert.eq(B.providerName('deepseek'), 'DeepSeek');
+    assert.eq(B.providerName('xai'), 'xAI');
+    assert.eq(B.providerName('grok'), 'xAI');
     assert.eq(B.providerName('acme'), 'Acme');
-    assert.deep(B.PROVIDERS, ['anthropic', 'openai', 'google', 'gemini', 'moonshot']);
+    assert.deep(B.PROVIDERS, ['anthropic', 'openai', 'google', 'gemini', 'moonshot', 'xai']);
   });
 
   test('avatar: Feishu image avatars use safe paths only', function () {
