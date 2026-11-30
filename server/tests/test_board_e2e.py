@@ -2151,6 +2151,38 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_pool_cards_show_the_runtime_never_the_account_label(self):
+    """Task #37 (William #1808, Jeff's live hotfix folded in): a pool's account label can hold an email address.
+    The sidebar pool card, its hover title and its details show the pool agents' CLI or runtime instead; the
+    Owner's Senate -> Account pools list still shows the label for editing."""
+    o = self.board.owner
+    pool = next(p for p in o.call('GET', '/api/v1/board')['pools'] if p['label'] == 'Kimi Coding')
+    email = 'kimi.owner@example.com'
+    o.call('PATCH', f"/api/v1/admin/pools/{pool['id']}", {'account_label': email})
+    card = f".pool-card[data-pool-id=\"{pool['id']}\"]"
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("!document.getElementById('main').hidden && document.querySelectorAll('#roster .agent').length >= 5", timeout=20)
+      chrome.eval("document.querySelector('.seg-btn[data-group=\"provider\"]').click(), true")
+      chrome.wait_for(f"!!document.querySelector('{card}')", timeout=5)
+      self.assertEqual(chrome.eval(f"document.querySelector('{card} .rail-sub').textContent"), 'Claude Code')
+      self.assertNotIn(email, chrome.eval(f"document.querySelector('{card}').textContent + ' ' + document.querySelector('{card}').title"))
+      chrome.eval(f"document.querySelector('{card}').click(), true")
+      details = f"#pool-details-{pool['id']}"
+      chrome.wait_for(f"!!document.querySelector('{details} .kv')", timeout=5)
+      kv = chrome.eval(f"[...document.querySelectorAll('{details} .kv dt')].map((d) => [d.textContent, d.nextElementSibling.textContent])")
+      self.assertIn(['Runtime', 'Claude Code'], kv)
+      self.assertNotIn('Account', [k for k, _ in kv])
+      self.assertNotIn(email, chrome.eval("document.getElementById('roster').textContent"), 'no email anywhere in the sidebar')
+      # The Owner still sees and edits the label in Senate -> Account pools.
+      chrome.eval("document.querySelector('[data-tab=\"senate\"]').click(), true")
+      chrome.wait_for(f"[...document.querySelectorAll('#pools input[data-key=\"account_label\"]')].some((i) => i.value === {json.dumps(email)})",
+                      timeout=8)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_sending_from_an_older_window_returns_to_the_live_tail(self):
     chrome = Chrome().open_page(1440, 900)
     msgs = "document.querySelectorAll('#messages .msg:not(.live)')"
