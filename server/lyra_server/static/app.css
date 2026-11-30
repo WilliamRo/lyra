@@ -872,8 +872,10 @@ html[data-kb-fit] #compose-error { margin-top: 0; white-space: nowrap; overflow:
 .task.is-done .task-title { color: var(--muted); }
 .proj-toolbar > button, .proj-head-top > button { flex: none; white-space: nowrap; }
 @media (max-width: 640px) {
-  .task { grid-template-columns: 3.8rem minmax(0, 1fr) auto; grid-template-areas: "prio title title" ". now now" ". desc desc" ". who side"; }
-  .task-side { flex-wrap: wrap; justify-content: flex-end; }
+  .task { grid-template-columns: auto minmax(0, 1fr); row-gap: .5rem;
+    grid-template-areas: "prio title" "now now" "desc desc" "who who" "side side"; }
+  .task .prio { align-self: start; margin-top: .15rem; }
+  .task-side { flex-wrap: wrap; justify-content: flex-start; }
 }
 .task:last-child { border-bottom: 0; }
 .task-side select { width: auto; min-height: 32px; padding: .2rem 1.6rem .2rem .5rem; font-size: .82rem;
