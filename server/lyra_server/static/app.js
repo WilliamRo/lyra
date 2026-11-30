@@ -1869,24 +1869,37 @@ function openAgentMenu(ev, a, anchor) {
   const r = (anchor || ev.currentTarget).getBoundingClientRect();
   const fromKeys = ev.type === 'keydown' || !ev.clientX;
   const menu = clear($('agent-menu'));
+  // From inside a read-only dialog (Task history, the quick switcher) the menu joins that dialog's top layer, and
+  // either action closes the dialog first. Form dialogs never get here (see the contextmenu handler below).
+  const host = anchor && anchor.closest('dialog[open]');
+  if (host) { host.append(menu); host.addEventListener('close', () => closeAgentMenu(false), { once: true }); }
+  const leave = () => { closeAgentMenu(false); if (host && host.open) host.close(); };
   menu.append(
     h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'edit-avatar',
-      onclick: () => { closeAgentMenu(false); openAvatarDialog(a); } }, h('span', { class: 'ctx-label', text: 'Edit name & avatar…' })),
+      onclick: () => { leave(); openAvatarDialog(a); } }, h('span', { class: 'ctx-label', text: 'Edit name & avatar…' })),
     h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'message',
-      onclick: () => { closeAgentMenu(false); openWith(a); } }, h('span', { class: 'ctx-label', text: `Message ${a.display_name}` })));
+      onclick: () => { leave(); openWith(a); } }, h('span', { class: 'ctx-label', text: `Message ${a.display_name}` })));
   // Escape returns focus to what opened the menu: its nearest focusable (a message row, a project card), else its
   // header region (a chat or project header, focusable by script only). The agent's card is the last fallback.
   let back = anchor && anchor.closest('button, a[href], input, select, textarea, [tabindex]');
   if (anchor && !back) {
-    back = anchor.closest('#conv-header, .proj-head');
+    back = anchor.closest('#conv-header, .proj-head, dialog');
     if (back && !back.hasAttribute('tabindex')) back.setAttribute('tabindex', '-1');
   }
   S.agentMenu = { agent: a, back: back || null };
   menu.hidden = false;
   const x = fromKeys ? r.left + 24 : ev.clientX;
   const y = fromKeys ? r.top + 24 : ev.clientY;
-  menu.style.left = Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8)) + 'px';
-  menu.style.top = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8)) + 'px';
+  const left = Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8));
+  const top = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8));
+  menu.style.left = left + 'px';
+  menu.style.top = top + 'px';
+  // Inside a dialog, position: fixed may resolve against the dialog box: correct by what actually landed.
+  const got = menu.getBoundingClientRect();
+  if (Math.abs(got.left - left) > 0.5 || Math.abs(got.top - top) > 0.5) {
+    menu.style.left = (2 * left - got.left) + 'px';
+    menu.style.top = (2 * top - got.top) + 'px';
+  }
   menu.querySelector('[role="menuitem"]').focus();
 }
 
@@ -1894,6 +1907,7 @@ function closeAgentMenu(restoreFocus) {
   const menu = $('agent-menu');
   if (menu.hidden) return;
   menu.hidden = true;
+  if (menu.parentElement !== document.body) document.body.append(menu);   // back from a dialog's top layer
   const a = S.agentMenu && S.agentMenu.agent;
   const back = S.agentMenu && S.agentMenu.back;
   S.agentMenu = null;
@@ -1908,22 +1922,24 @@ function closeAgentMenu(restoreFocus) {
 $('agent-menu').addEventListener('keydown', (ev) => {
   const items = Array.from($('agent-menu').querySelectorAll('[role="menuitem"]'));
   const i = items.indexOf(document.activeElement);
-  if (ev.key === 'Escape') { ev.preventDefault(); closeAgentMenu(true); }
+  if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeAgentMenu(true); }   // not the dialog too
   else if (ev.key === 'ArrowDown') { ev.preventDefault(); items[(i + 1) % items.length].focus(); }
   else if (ev.key === 'ArrowUp') { ev.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
 });
 document.addEventListener('pointerdown', (ev) => { if (!ev.target.closest('#agent-menu')) closeAgentMenu(false); });
 // Right-click (or a long press) on an agent's avatar anywhere opens the same agent menu as its card: "Message <name>"
 // opens the DM. Capture phase, so a sender's avatar in a thread opens the agent menu, not the message menu. The card
-// keeps its own handler. Inside an open dialog (the project form's member list, the avatar editor) the avatar keeps
-// the browser's menu: the menu can't sit above a modal, and leaving for a DM would drop the form's unsaved edits.
-// A revoked or unknown agent's avatar also keeps the browser's menu, and the message row's own menu stays out of it.
+// keeps its own handler. Inside a form dialog (.form-sheet: the project and task forms, the avatar editor, host and
+// server forms) the avatar keeps the browser's menu, since leaving for a DM would drop the form's unsaved edits.
+// Read-only dialogs (Task history, the quick switcher) get the menu. A revoked or unknown agent's avatar also keeps
+// the browser's menu, and the message row's own menu stays out of it. An avatar that isn't an agent's is ignored.
 document.addEventListener('contextmenu', (ev) => {
   const el = ev.target.closest && ev.target.closest('[data-agent-avatar-id]');
-  if (!el || el.closest('.agent-row') || el.closest('dialog')) return;
-  ev.stopPropagation();
+  if (!el || el.closest('.agent-row') || el.closest('dialog.form-sheet')) return;
   const a = (S.board && S.board.agents || []).find((x) => String(x.id) === el.getAttribute('data-agent-avatar-id'));
-  if (!a || a.status !== 'admitted') return;
+  if (!a) return;                                      // not an agent (the owner, say): the row's own handlers apply
+  ev.stopPropagation();
+  if (a.status !== 'admitted') return;                 // revoked: the browser's menu, never the row's message menu
   closeMsgMenu(false);
   openAgentMenu(ev, a, el);
 }, true);

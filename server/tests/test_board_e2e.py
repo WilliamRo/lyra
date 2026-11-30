@@ -1917,7 +1917,7 @@ class WiredBoardTests(unittest.TestCase):
         return items
       by_icon = conv_menu_from(f"{row}.querySelector('.avatar')")
       self.assertEqual(by_icon, conv_menu_from(f"{row}.querySelector('.conv-title span')"))
-      # iv. Inside the project form's member list (a modal dialog) the avatar keeps the browser's menu too.
+      # iv. Inside the project form's member list (a form dialog) the avatar keeps the browser's menu: no draft at risk.
       self.open_edit_project(chrome, self.board.project_id)
       member = "document.querySelector('#pf-members [data-agent-avatar-id]')"
       chrome.wait_for(f"!!{member}", timeout=5)
@@ -1925,6 +1925,38 @@ class WiredBoardTests(unittest.TestCase):
       self.assertTrue(chrome.eval(menus_closed), 'no menu opens behind the modal')
       chrome.eval("document.getElementById('project-dialog').close(), true")
       self.assertTrue(chrome.eval(menus_closed), 'no stale menu after the dialog closes')
+      # vii. A read-only dialog (Task history, Sama's recheck): the menu opens inside the dialog's top layer and is
+      # what the pointer hits; Escape closes only the menu; Message closes the dialog and opens the DM.
+      timeline_task, _legacy = self.task_ids()
+      self.open_route_audit(chrome)
+      btn = f"document.querySelector('.task[data-task-id=\"{timeline_task}\"] [data-act=\"history\"]')"
+      chrome.eval(f"{btn}.scrollIntoView({{ block: 'center' }}), {btn}.click(), true")
+      admitted = [str(a['id']) for a in self.board.owner.call('GET', '/api/v1/board')['agents'] if a['status'] == 'admitted']
+      # History people carry no kind, so the owner's avatar is tagged too; it resolves to no agent and is ignored.
+      worker = ("[...document.querySelectorAll('#task-history-dialog [data-agent-avatar-id]')]"
+                f".find((a) => {json.dumps(admitted)}.includes(a.dataset.agentAvatarId))")
+      chrome.wait_for(f"document.getElementById('task-history-dialog').open && !!{worker}", timeout=5)
+      item = "document.querySelector('#agent-menu [data-act=\"message\"]')"
+      def open_in_history():
+        x, y = chrome.eval(f"(() => {{ const r = {worker}.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()")
+        click(x, y, 'right')
+        chrome.wait_for("!document.getElementById('agent-menu').hidden", timeout=3)
+        self.assertEqual(chrome.eval("document.getElementById('agent-menu').parentElement.id"), 'task-history-dialog')
+        ix, iy = chrome.eval(f"(() => {{ const r = {item}.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()")
+        self.assertTrue(abs(ix - x) < 260 and abs(iy - y) < 120, 'the menu opens at the pointer')
+        self.assertTrue(chrome.eval(f"document.elementFromPoint({ix}, {iy}).closest('[data-act=\"message\"]') === {item}"),
+                        'the menu sits above the modal')
+        return ix, iy
+      open_in_history()
+      escape()
+      chrome.wait_for("document.getElementById('agent-menu').hidden && document.getElementById('task-history-dialog').open"
+                      " && !!document.activeElement.closest('#task-history-dialog')", timeout=3)
+      ix, iy = open_in_history()
+      name = chrome.eval(f"{item}.textContent").replace('Message ', '', 1)
+      click(ix, iy)
+      chrome.wait_for(f"!document.getElementById('task-history-dialog').open && document.getElementById('agent-menu').hidden"
+                      f" && document.getElementById('conv-header').textContent.includes({json.dumps(name)})", timeout=6)
+      self.assertEqual(chrome.eval("document.getElementById('agent-menu').parentElement === document.body"), True)
       self.assertEqual(chrome.console_problems(), [])
     finally:
       chrome.close()
