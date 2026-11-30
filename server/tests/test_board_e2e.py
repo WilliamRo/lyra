@@ -2152,7 +2152,7 @@ class WiredBoardTests(unittest.TestCase):
       chrome.close()
 
   def test_pool_cards_show_the_runtime_never_the_account_label(self):
-    """Task #37 (William #1808, Jeff's live hotfix folded in): a pool's account label can hold an email address.
+    """Task #45 (William #1808, Jeff's live hotfix folded in): a pool's account label can hold an email address.
     The sidebar pool card, its hover title and its details show the pool agents' CLI or runtime instead; the
     Owner's Senate -> Account pools list still shows the label for editing."""
     o = self.board.owner

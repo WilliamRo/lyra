@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Pool cards show the runtime, not the account (Task #37):** the sidebar pool card, its hover title and its details show the pool agents' CLI or runtime (for example "Claude Code", "Antigravity CLI") instead of the account label, which may hold an email address (owner request #1808; Jeff's live hotfix folded in). The Owner still edits the label in Senate, Account pools.
+- **Pool cards show the runtime, not the account (Task #45):** the sidebar pool card, its hover title and its details show the pool agents' CLI or runtime (for example "Claude Code", "Antigravity CLI") instead of the account label, which may hold an email address (owner request #1808; Jeff's live hotfix folded in). The Owner still edits the label in Senate, Account pools.
 
 - **Co-Consuls (Task #36, schema v12):** up to two agents serve as Consul at once, both with every Consul power. The Owner appoints a second without displacing the first; with both seats taken, Appoint is refused until one is dismissed (owner's choice #1771). Each seat has its own Dismiss, and a dismissed Consul keeps Senator standing. API: `consuls` on `/board` and `/senate`, `POST /senate/consuls`, `DELETE /senate/consuls/{pid}`.
 
