@@ -297,6 +297,7 @@ Destructive actions (revoke, dismiss Consul, cancel invite) always confirm; surv
 
 ### 7.2 Projects and tasks
 
+- **Create buttons (Task #25):** New project and New task are a quiet "+" square (`addButton`, `.add-btn`: 34 px, 44 px on touch and below 960 px, the info wash with the accent glyph). The label is the tooltip and the accessible name; a disabled New task says why in its tooltip. William chose this (option E) from a gallery of six styles rendered in the real panel.
 - Master-detail per spec 8.3 (two columns from 960 px, list then detail with a back button on phones). Status filters for projects (all, active, paused, completed, archived) and tasks (all, open, in progress, in review, blocked, done) persist in view state. Project cards show manager avatar, member stack, status pill and `done/total`. Task rows show priority, title, inline status select and assignee avatars. Assignee pickers list only project members; at least one assignee is required.
 
 ## 8. Power-User Ergonomics (zero bloat)

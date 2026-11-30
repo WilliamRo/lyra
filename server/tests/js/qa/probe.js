@@ -2348,7 +2348,14 @@
       ok(fresh.description === 'Edited in dialog A', 'A saved');
     });
     await step('task dialog lists only project members and requires one', async () => {
-      qa('button').find((b) => b.textContent === 'New task').click();
+      // The header create buttons are "+" squares named by their label (William's choice E).
+      const addTask = q('.proj-detail button.add-btn[aria-label="New task"]') || q('button.add-btn[aria-label="New task"]');
+      const addProject = q('button.add-btn[aria-label="New project"]');
+      ok(addTask && addProject && addTask.title === 'New task' && addProject.title === 'New project' && !addTask.textContent.trim()
+        && q('svg', addTask), 'icon-only create buttons');
+      const r = addProject.getBoundingClientRect();
+      ok(Math.abs(r.width - r.height) < 1 && r.width >= 33 && r.width <= 45, 'square: ' + r.width + 'x' + r.height);
+      addTask.click();
       await until(() => q('#task-dialog').open, 2000, 'task dialog');
       const names = qa('#tf-assignees .pick').map((p) => p.textContent);
       ok(names.length === 3 && !names.some((n) => n.indexOf('Echo') !== -1), 'assignees ' + names.join(','));
@@ -2569,6 +2576,9 @@
       qa('.proj-card').find((c) => c.textContent.indexOf('Route audit') !== -1).click();
       await until(() => qa('.task').length === 6, 3000, 'tasks');
       qa('.task-who button').forEach((b) => ok(tall(b) && b.getBoundingClientRect().width >= 43.5, 'short assignee button'));
+      qa('button.add-btn').filter((b) => b.getBoundingClientRect().width > 0)       // the list pane is hidden in the detail view
+        .forEach((b) => ok(tall(b) && b.getBoundingClientRect().width >= 43.5, 'short create button ' + b.getAttribute('aria-label')));
+      ok(qa('button.add-btn').some((b) => b.getBoundingClientRect().width >= 43.5), 'a visible 44 px create button');
       await noCrossing('mobile tasks');
     });
     await step('mobile: senate and storage fit the phone', async () => {

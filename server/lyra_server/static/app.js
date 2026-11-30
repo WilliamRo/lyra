@@ -118,6 +118,7 @@ function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); return
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICONS = {
+  plus: 'M12 5.5v13M5.5 12h13',
   pin: 'M9 4h6l-1 5 3 3H7l3-3-1-5zM12 15v5',
   back: 'M15 6l-6 6 6 6',
   chevron: 'M9 6l6 6-6 6',
@@ -4638,6 +4639,13 @@ function projectsFocusRestore(root, mark) {
   if (el) el.focus({ preventScroll: true });
 }
 
+// Header create buttons (William's choice E): a "+" square, the label in the tooltip and the accessible name.
+// A disabled one says why in its tooltip.
+function addButton(label, onclick, disabledWhy) {
+  return h('button', { type: 'button', class: 'add-btn', 'aria-label': label, title: disabledWhy || label,
+    disabled: !!disabledWhy, onclick }, icon('plus', 18));
+}
+
 function renderProjects() {
   if (!S.board) return;
   const mark = projectsFocusMark($('projects'));
@@ -4646,7 +4654,7 @@ function renderProjects() {
   const filter = S.view.projectStatusFilter;
   const list = h('div', { class: 'proj-list' },
     h('div', { class: 'proj-toolbar' }, h('h2', { class: 'pane-title', text: 'Projects' }),
-      h('button', { type: 'button', class: 'primary', onclick: () => openProjectDialog(null) }, 'New project')),
+      addButton('New project', () => openProjectDialog(null))),
     h('div', { class: 'filters', role: 'group', 'aria-label': 'Filter projects by status' },
       [['all', 'All']].concat(PROJECT_STATES).map(([k, label]) => h('button', { type: 'button', class: 'filter',
         'aria-pressed': String(filter === k), onclick: () => { S.view.projectStatusFilter = k; saveView(); renderProjects(); } }, label))));
@@ -4708,8 +4716,8 @@ function projectDetail(p) {
       [['all', 'All']].concat(TASK_STATES).map(([k, label]) => h('button', { type: 'button', class: 'filter',
         'aria-pressed': String(tf === k), onclick: () => { S.view.taskStatusFilter = k; saveView(); renderProjects(); } },
         label + (k === 'all' ? '' : ` ${counts[k] || 0}`)))),
-    h('button', { type: 'button', class: 'primary', disabled: !p.members.length,
-      title: p.members.length ? null : 'Add members before creating tasks', onclick: () => openTaskDialog(p, null) }, 'New task')));
+    addButton('New task', () => openTaskDialog(p, null),
+      p.members.length ? null : 'Add members before creating tasks')));
   const closed = (s) => (s === 'done' || s === 'cancelled' ? 1 : 0);
   const tasks = p.tasks.filter((t) => tf === 'all' || t.status === tf)
     .sort((a, b) => closed(a.status) - closed(b.status) || b.priority - a.priority || a.id - b.id);
