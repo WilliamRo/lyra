@@ -11,7 +11,7 @@ import sqlite3
 import threading
 
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 
 def _schema_sql():
@@ -211,6 +211,13 @@ class Database:
           'BEGIN;' + add_avatar + _schema_sql() + "UPDATE meta SET value='10' WHERE key='schema_version'; COMMIT;"
         )
         v = 10
+      if v == 10:
+        # v11 (Task #15, Stage 5H), additive: the role_policies table (info and charter per role tier) and its
+        # four empty seed rows, both from schema.sql (CREATE ... IF NOT EXISTS, INSERT OR IGNORE). Roles are kept.
+        self.conn.executescript(
+          'BEGIN;' + _schema_sql() + "UPDATE meta SET value='11' WHERE key='schema_version'; COMMIT;"
+        )
+        v = 11
       if v > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {v} is newer than this server ({SCHEMA_VERSION})')
 
