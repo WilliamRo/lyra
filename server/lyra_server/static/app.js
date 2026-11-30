@@ -1001,21 +1001,30 @@ function workText(a) {
   return w.from ? `to ${w.from.display_name}` : '';
 }
 
+function goToWork(w) {
+  if (w.kind === 'task' && w.task) jumpToTask(w.project && w.project.id, w.task.id);
+  else if (w.kind === 'project') openGroupChat(w.conversation_id);
+  else jumpToMessage(w.message_id, { convId: w.conversation_id });
+}
+
+function workHint(w) {
+  return w.kind === 'task' && w.task ? 'Open this task in Projects' : w.kind === 'project' ? 'Open the project chat'
+    : `Open message #${w.message_id}`;
+}
+
 function workLink(a) {
   const w = a.current_work;
   if (!w) return null;
   if (w.kind === 'task' && w.task) {
-    return h('button', { type: 'button', class: 'work-link', title: 'Open this task in Projects',
-      onclick: () => jumpToTask(w.project && w.project.id, w.task.id) },
+    return h('button', { type: 'button', class: 'work-link', title: workHint(w), onclick: () => goToWork(w) },
     w.project ? h('span', { class: 'muted', text: w.project.name + ' › ' }) : null,
     h('span', { text: `#${w.task.id} ${w.task.title}` }));
   }
   if (w.kind === 'project') {
-    return h('button', { type: 'button', class: 'work-link', title: 'Open the project chat',
-      onclick: () => openGroupChat(w.conversation_id) }, `${w.project ? w.project.name : 'Project'} chat`);
+    return h('button', { type: 'button', class: 'work-link', title: workHint(w), onclick: () => goToWork(w) },
+      `${w.project ? w.project.name : 'Project'} chat`);
   }
-  return h('button', { type: 'button', class: 'work-link', title: `Open message #${w.message_id}`,
-    onclick: () => jumpToMessage(w.message_id, { convId: w.conversation_id }) },
+  return h('button', { type: 'button', class: 'work-link', title: workHint(w), onclick: () => goToWork(w) },
   `Replying to ${w.from ? w.from.display_name : 'a message'}`, h('span', { class: 'muted tnum', text: ` #${w.message_id}` }));
 }
 
@@ -1135,11 +1144,16 @@ function agentRow(a) {
   const ctx = typeof st.context_pct === 'number' ? ctxRing(st.context_pct) : null;
 
   const admitted = a.status === 'admitted';
+  // Task #22: the expand button lies under the row (it takes every click, middle-click and context menu);
+  // the visible face sits on top and lets clicks through, except the work label, which is its own link.
   const main = h('button', { type: 'button', class: 'agent-main', 'aria-expanded': String(expanded),
-    'aria-controls': detailsId, title: admitted ? 'Click for details · Middle-click to chat' : 'Click for details',
+    'aria-controls': detailsId, 'aria-label': `${a.display_name}, details`,
+    title: admitted ? 'Click for details · Middle-click to chat' : 'Click for details',
     onclick: () => { toggleIn(S.view.expandedAgentIds, a.id); renderAgents(); },
     oncontextmenu: admitted ? (ev) => openAgentMenu(ev, a) : null,
     onkeydown: admitted ? (ev) => { if (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10')) openAgentMenu(ev, a); } : null },
+    h('span', { class: 'agent-chev', 'aria-hidden': 'true' }, icon('chevron', 14)));
+  const face = h('div', { class: 'agent-face' },
     avatar(a, 'md', { status: presenceDot(a), consul }),
     h('span', { class: 'agent-text' },
       h('span', { class: 'agent-line1' },
@@ -1153,13 +1167,13 @@ function agentRow(a) {
       h('span', { class: 'agent-line2' },
         a.hold ? h('span', { class: 'pill hold', title: `Held${a.hold.reason ? ': ' + a.hold.reason : ''}`, text: 'held' }) : null,
         statusPill(a),
-        work ? h('span', { class: 'agent-work', title: work, text: work }) : null,
-        extras.length ? h('span', { class: 'agent-extra', title: extras.join(', '), text: extras.join(', ') }) : null)),
-    h('span', { class: 'agent-chev', 'aria-hidden': 'true' }, icon('chevron', 14)));
+        work ? h('button', { type: 'button', class: 'agent-work', title: `${work}: ${workHint(a.current_work)}`,
+          onclick: () => goToWork(a.current_work) }, work) : null,
+        extras.length ? h('span', { class: 'agent-extra', title: extras.join(', '), text: extras.join(', ') }) : null)));
 
   // Chat is a gesture, not chrome: middle-click the row (the drawer keeps "Message" for keyboard and touch).
   if (admitted) B.bindMiddleClick(main, () => openWith(a));
-  const row = h('div', { class: 'agent-row' }, main);
+  const row = h('div', { class: 'agent-row' + (expanded ? ' is-open' : '') }, main, face);
   const wrap = h('div', { class: 'agent' + (consul ? ' is-consul' : '') + (a.hold ? ' is-held' : ''), 'data-agent-id': a.id }, row);
   if (expanded) wrap.append(agentDetails(a, detailsId));
   return wrap;

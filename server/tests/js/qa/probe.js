@@ -58,7 +58,7 @@
   const calm = () => until(() => q('#live').classList.contains('on') && q('#conn-banner').hidden, 12000, 'calm connection');
   const group = (id) => q(`.conv-group[data-group="${id}"]`);
   const poolCard = (label) => qa('.rail-card[data-pool-id]').find((c) => q('.rail-name', c).textContent === label);
-  const agentMain = (name) => qa('#roster .agent').map((a) => q('.agent-main', a)).find((m) => q('.agent-name', m).textContent === name);
+  const agentMain = (name) => { const a = qa('#roster .agent').find((x) => q('.agent-name', x) && q('.agent-name', x).textContent === name); return a && q('.agent-main', a); };
   const middle = (el) => {
     const down = new MouseEvent('mousedown', { button: 1, bubbles: true, cancelable: true });
     el.dispatchEvent(down);
@@ -1683,12 +1683,21 @@
       ok(!q('#roster .agent-handle'), 'no @handle in the rows');
       const gem = agentRow('Gem');
       ok(q('.agent-line1 .ctx-ring', gem) && q('.agent-line1 .agent-model', gem) && !q('.agent-line2 .ctx-ring', gem), 'ring and model on row 1');
-      ok(q('.agent-line2 .pill[data-status="working"]', gem).textContent === 'working', 'Gem working');
-      ok(q('.agent-work', gem).textContent === '#3 CSP style-src-attr', 'Gem on: ' + (q('.agent-work', gem) || {}).textContent);
+      // Gem answered its task chat message (finished), so its open work is the owner's direct message.
+      ok(q('.agent-line2 .pill[data-status="working"]', gem).textContent === 'replying', 'Gem replying');
+      ok(q('.agent-work', gem).textContent === 'to Owner', 'Gem on: ' + (q('.agent-work', gem) || {}).textContent);
       const dario = agentRow('Dario');
       ok(q('.agent-line2 .pill', dario).textContent === 'replying' && q('.agent-work', dario).textContent === 'to Claude', 'Dario replying');
       ok(q('.pill[data-status="needs_input"]', agentRow('Kimi')) && q('.agent-work', agentRow('Kimi')).textContent === 'to Owner', 'Kimi');
       ok(!q('.agent-work', agentRow('Echo')), 'a stalled agent with no handoff this turn names nothing');
+      // The work label is a control on top of the expand button: a real click on the label hits the label,
+      // and a click on the name falls through to the button underneath.
+      const at = (el) => { const r = el.getBoundingClientRect(); return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); };
+      gem.scrollIntoView({ block: 'center' });
+      await wait(60);
+      ok(q('.agent-work', gem).tagName === 'BUTTON' && at(q('.agent-work', gem)) === q('.agent-work', gem),
+        'the label takes its own clicks: ' + (at(q('.agent-work', gem)) || {}).className);
+      ok(at(q('.agent-name', gem)) === q('.agent-main', gem), 'the name lets clicks through to the expand button');
     });
     await step('agents: rows follow conversation events (unread sync)', async () => {
       const row = () => qa('#roster .agent').find((a) => a.querySelector('.agent-name') && a.querySelector('.agent-name').textContent === 'Claude');
@@ -2431,7 +2440,28 @@
       q('[data-tab="chats"]').click();
       await until(() => agentRow('Gem'), 3000, 'roster');
       if (q('.seg-btn[data-group="machine"]')) q('.seg-btn[data-group="machine"]').click();
-      const gem = agentRow('Gem');
+      // A fresh, unanswered handoff in task #3's chat: the owner asks Gem, and Gem claims until it gets it.
+      const board = await (await fetch('/api/v1/board', { credentials: 'same-origin' })).json();
+      const route = board.projects.find((x) => x.name === 'Route audit');
+      const cid = route.tasks.find((t) => t.id === 3).conversation_id;
+      const sent = await (await fetch(`/api/v1/conversations/${cid}/messages`, { method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ body: '@gem one more header to check' }) })).json();
+      for (let i = 0; i < 10; i++) {
+        const got = await (await fetch('/__qa/claim?handle=gem')).json();
+        if (got.message_id === sent.message.id || !got.message_id) break;
+      }
+      await until(() => agentRow('Gem') && q('.agent-work', agentRow('Gem')) &&
+        q('.agent-work', agentRow('Gem')).textContent === '#3 CSP style-src-attr', 6000, 'Gem on task #3');
+      let gem = agentRow('Gem');
+      // The row's own work label is a control on top of the expand button: a real click on the label hits the
+      // label, a click on the name falls through to the button, and the label opens the task without expanding.
+      const wasOpen = q('.agent-main', gem).getAttribute('aria-expanded');
+      q('.agent-work', gem).click();
+      await until(() => document.activeElement && document.activeElement.matches('.task[data-task-id="3"]'), 3000, 'task from the row label');
+      q('[data-tab="chats"]').click();
+      await until(() => agentRow('Gem'), 3000, 'back to chats');
+      ok(q('.agent-main', agentRow('Gem')).getAttribute('aria-expanded') === wasOpen, 'the row label does not expand the row');
+      gem = agentRow('Gem');
       // Gem's details: the task link opens Projects with the task in view and focused.
       if (!q('.agent-details', gem)) q('.agent-main', gem).click();
       const link = await until(() => q('.agent-details .work-link', agentRow('Gem')), 3000, 'Gem work link');

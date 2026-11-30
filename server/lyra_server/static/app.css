@@ -404,10 +404,15 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .agent:last-child { border-bottom: 0; }
 .agent.is-consul { box-shadow: inset 3px 0 0 var(--consul-gold); background: linear-gradient(90deg, var(--consul-wash), transparent 70%); }
 .agent.is-held .agent-name { color: var(--muted); }
-.agent-row { display: flex; align-items: center; gap: .3rem; padding: .4rem .45rem .4rem .5rem; min-height: 52px; }
-.agent-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: .55rem; text-align: left; padding: .2rem;
-  border: 0; min-height: 44px; font-weight: 400; }
+.agent-row { position: relative; display: flex; align-items: center; gap: .3rem; padding: .4rem .45rem .4rem .5rem; min-height: 52px; }
+/* Task #22: the expand button covers the row from underneath; the face on top lets clicks through to it,
+   except the work label, which opens the task, chat or message itself. */
+.agent-main { position: absolute; inset: 0; z-index: 0; display: flex; align-items: center; justify-content: flex-end;
+  padding: 0 .65rem 0 0; border: 0; border-radius: 0; min-height: 0; font-weight: 400; }
 .agent-main:hover { background: var(--hover); }
+.agent-main:focus-visible { outline-offset: -2px; }
+.agent-face { position: relative; z-index: 1; flex: 1; min-width: 0; display: flex; align-items: center; gap: .55rem;
+  padding: .2rem 1.5rem .2rem .2rem; min-height: 44px; pointer-events: none; }
 .agent-text { min-width: 0; display: grid; gap: 1px; flex: 1; }
 .agent-line1 { display: flex; align-items: center; gap: .35rem; min-width: 0; }
 .agent-name { flex: 0 1 auto; min-width: 2.5em; font-weight: 650; font-size: .9rem; white-space: nowrap; overflow: hidden;
@@ -423,7 +428,9 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .agent-extra { flex: 1 1 0; min-width: min(7ch, 100%); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* Row 2: what the agent is on ("#19 Pool quota...", "to William"), in the text color so it reads before the extras. */
 .agent-work { flex: 1 1 0; min-width: min(9ch, 100%); color: var(--text); white-space: nowrap; overflow: hidden;
-  text-overflow: ellipsis; }
+  text-overflow: ellipsis; pointer-events: auto; border: 0; background: none; padding: 0; min-height: 0; font: inherit;
+  text-align: left; border-radius: 3px; text-decoration: underline; text-decoration-color: transparent; text-underline-offset: 2px; }
+.agent-work:hover { color: var(--link); text-decoration-color: currentColor; }
 .agent-work ~ .agent-extra { flex-basis: 100%; }   /* the counts take their own line under the work */
 .work-link { display: inline; padding: 0; min-height: 0; border: 0; background: none; color: var(--accent); font: inherit;
   text-align: left; cursor: pointer; text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent);

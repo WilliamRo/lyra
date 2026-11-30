@@ -3131,6 +3131,39 @@ class CurrentWorkTests(ServerCase):
     turn(b, True)
     self.assertEqual(self.board_agent(o, b.pid)['presence']['effective_status'], 'working')
     self.assertIsNone(work(b.pid))
+    # viii. Sama's case: the agent answers a DM, stops, and starts an unrelated turn 20 s later. The answered
+    #       DM is inside the 120 s look-back, but it is finished work: the new turn names nothing.
+    self.clock.advance(5)
+    dm = self.api(o, 'POST', 'messages', {'to': b.pid, 'body': 'one quick thing'})['message']
+    take(b)
+    turn(b, True)
+    self.assertEqual(work(b.pid)['message_id'], dm['id'])
+    self.clock.advance(3)
+    self.api(b, 'POST', f"messages/{dm['id']}/reply", {'body': 'done'})
+    self.clock.advance(1)
+    turn(b, False)
+    self.clock.advance(20)
+    turn(b, True)
+    self.assertIsNone(work(b.pid))
+    # ix. The same without a reply: an explicit stop closes the work, so it is not named again either.
+    self.clock.advance(5)
+    dm2 = self.api(o, 'POST', 'messages', {'to': b.pid, 'body': 'another'})['message']
+    take(b)
+    self.clock.advance(1)
+    turn(b, True)
+    self.assertEqual(work(b.pid)['message_id'], dm2['id'])
+    self.clock.advance(2)
+    turn(b, False)
+    self.clock.advance(20)
+    turn(b, True)
+    self.assertIsNone(work(b.pid))
+    # x. A fresh handoff just before the next busy check-in still names the new message.
+    self.clock.advance(5)
+    dm3 = self.api(o, 'POST', 'messages', {'to': b.pid, 'body': 'new job'})['message']
+    take(b)
+    self.clock.advance(2)
+    turn(b, True)
+    self.assertEqual(work(b.pid)['message_id'], dm3['id'])
     # vii. Owner board only: what agents see of each other carries no current_work.
     for path in ('teammates', 'me'):
       self.assertNotIn('current_work', json.dumps(self.api(a, 'GET', path)), path)

@@ -927,12 +927,22 @@ class RegistryMixin:
       ' SELECT dp.message_id AS mid, dp.updated_at AS at FROM delivery_progress dp'
       "  WHERE dp.recipient_id=? AND dp.phase != 'done' AND dp.updated_at >= ?"
       ' UNION ALL'
+      # A handoff already finished does not count: its progress was closed (a reply or an explicit stop
+      # marks it done) or the agent has posted in that conversation since it was handed over.
       ' SELECT md.message_id AS mid, md.delivered_at AS at FROM message_deliveries md'
+      '  JOIN messages m ON m.id = md.message_id'
       '  WHERE md.recipient_id=? AND md.delivered_at >= ?'
+      "   AND NOT EXISTS (SELECT 1 FROM delivery_progress d2 WHERE d2.message_id = md.message_id"
+      "                   AND d2.recipient_id = md.recipient_id AND d2.phase = 'done')"
+      '   AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.conversation_id = m.conversation_id'
+      '                   AND r.sender_id = md.recipient_id AND r.id > m.id AND r.created_at >= md.delivered_at)'
       ' UNION ALL'
       ' SELECT m.id AS mid, m.delivered_at AS at FROM messages m'
       '  WHERE m.recipient_id=? AND m.delivered_at >= ?'
       '   AND NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.message_id = m.id)'
+      "   AND NOT EXISTS (SELECT 1 FROM message_progress p2 WHERE p2.message_id = m.id AND p2.phase = 'done')"
+      '   AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.conversation_id = m.conversation_id'
+      '                   AND r.sender_id = m.recipient_id AND r.id > m.id AND r.created_at >= m.delivered_at)'
       ') ORDER BY at DESC, mid DESC LIMIT 1', (pid, since) * 4).fetchone()
     if not hit:
       return None
