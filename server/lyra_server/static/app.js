@@ -2559,11 +2559,11 @@ function renderUnreadMenu(opts) {
     menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item um-row' + (mentions ? ' has-mention' : ''),
       'data-conv-id': c.id, 'aria-label': B.unreadRowLabel(title, unread, mentions), title: excerpt,
       onclick: () => openFromUnreadMenu(c.id) },
-    unreadLead(c),
+    h('span', { class: 'um-lead' }, unreadLead(c)),
     h('span', { class: 'um-text' }, h('span', { class: 'um-title clip', text: title }), h('span', { class: 'um-excerpt clip', text: excerpt })),
-    h('span', { class: 'um-counts', 'aria-hidden': 'true' },
-      mentions ? setMentionBadge(h('span', { class: 'count-badge mention-badge' }), mentions) : null,
-      h('span', { class: 'count-badge tnum', text: unread > 99 ? '99+' : String(unread) }))));
+    h('span', { class: 'um-counts', 'aria-hidden': 'true' },                // the list's order: count, then "@"
+      h('span', { class: 'count-badge tnum', text: unread > 99 ? '99+' : String(unread) }),
+      mentions ? setMentionBadge(h('span', { class: 'count-badge mention-badge' }), mentions) : null)));
   }
   menu.hidden = false;
   const tab = chatsTab();

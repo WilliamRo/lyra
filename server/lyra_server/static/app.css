@@ -471,6 +471,7 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
   font-size: .74rem; font-weight: 600; color: var(--muted); }
 .um-hint { font-weight: 400; font-size: .7rem; }
 .unread-menu .um-row { gap: .6rem; min-height: 44px; padding: .4rem .55rem; }
+.um-lead { flex: none; width: 2rem; display: grid; place-items: center; }   /* tiles and avatars share one column */
 .um-text { display: grid; flex: 1; min-width: 0; gap: 1px; }
 .um-title { font-weight: 600; font-size: .86rem; color: var(--text); }
 .um-excerpt { font-size: .78rem; font-weight: 400; color: var(--muted); }
