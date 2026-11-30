@@ -44,5 +44,7 @@
   .msg-tools { position: static; display: none; width: max-content; margin: .35rem 0 0 auto; padding: 2px;
     opacity: 1; pointer-events: auto; box-shadow: none; transition: none; }
   .msg:not(.mine) > .bubble > .msg-tools { margin-left: 0; }
-  .msg.is-tools > .bubble > .msg-tools, .msg:focus-within > .bubble > .msg-tools { display: flex; }
+  /* Task #34: keyboard focus only. A tap focuses the link or chip under the finger; showing this in-flow row on
+     that focus grew the bubble between touchstart and click, so the click landed on the bubble instead. */
+  .msg.is-tools > .bubble > .msg-tools, .msg:has(:focus-visible) > .bubble > .msg-tools { display: flex; }
 }
