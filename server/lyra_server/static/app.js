@@ -1875,7 +1875,11 @@ document.addEventListener('pointerdown', (ev) => { if (!ev.target.closest('#agen
 // Task #24: the same editor serves projects (kind 'project', opened from Edit project): no name field
 // (the project dialog has one), a rounded-square preview and swatches, uploads to the project route, and
 // Save patches the project's avatar only.
-const AV = { kind: 'agent', target: null, draft: null, saving: false, session: 0 };
+// uploading: the session whose picture upload is still in flight (0: none). The server sets the picture
+// before it answers, so a Save sent meanwhile (its draft has no picture yet) would drop it: Save, Enter,
+// Upload and "Use icon instead" wait until the upload settles; the draft then carries the picture
+// (Sama's review). Save also blocks Upload, so the two writes never cross.
+const AV = { kind: 'agent', target: null, draft: null, saving: false, uploading: 0, session: 0 };
 const AV_NOTE = 'PNG, JPEG or WebP, up to 512 KB. Applies right away.';
 
 function avatarParts(av) {
@@ -1910,7 +1914,6 @@ function startAvatarDialog(kind, target) {
   $('avatar-dialog-title').textContent = project ? 'Project avatar' : 'Edit name & avatar';
   $('avatar-dialog').classList.toggle('is-project', project);
   $('av-name-field').hidden = project;
-  $('av-upload').disabled = false;
   $('av-image-note').textContent = AV_NOTE;
   $('av-name').value = project ? '' : (target.display_name || '');
   $('av-preview-handle').textContent = project ? 'Project' : '@' + target.handle;
@@ -1931,6 +1934,26 @@ function avatarDraftFace() {
     : { id: t.id, handle: t.handle, display_name: d.name || t.display_name, avatar: draftAvatar(d) };
 }
 
+// The swatches stay in the page while the draft changes: only their checked state, tab stop and face
+// update, so Space, Enter or a click on one keeps the keyboard on it (a rebuild dropped focus to the page,
+// Sama's review). They are rebuilt only when the choices themselves change (a custom value of another
+// opening), and then the keyboard moves to the checked one. Handlers read AV.draft when they run, so a
+// swatch kept from an earlier opening edits the current draft.
+function syncSwatches(group, choices, build, update) {
+  const had = group.contains(document.activeElement);
+  const keys = choices.map((c) => c.key).join('\n');
+  const rebuilt = Array.from(group.children).map((el) => el.dataset.key).join('\n') !== keys;
+  if (rebuilt) clear(group).append(...choices.map(build));
+  Array.from(group.children).forEach((el, i) => {
+    const on = update(el, choices[i]);
+    el.setAttribute('aria-checked', String(on));
+    el.tabIndex = on ? 0 : -1;
+  });
+  // Whatever the value, each group keeps exactly one swatch in the keyboard route.
+  if (!group.querySelector('[tabindex="0"]') && group.firstElementChild) group.firstElementChild.tabIndex = 0;
+  if (rebuilt && had) focusAvatarField(group);
+}
+
 function renderAvatarDialog() {
   const a = AV.target;
   const d = AV.draft;
@@ -1940,43 +1963,42 @@ function renderAvatarDialog() {
   clear($('av-preview-face')).append(avatar(draft, 'lg', shape));
   $('av-preview-name').textContent = draft.display_name;
   const L = MOD.av;
-  const icons = clear($('av-icons'));
   const presetIcons = ['initials'].concat(Object.keys((L && L.ICONS) || {}));
   // A current icon or color outside the presets stays a choice of its own ("Custom"), so it is never
   // lost on Save and each group always has one checked, focusable swatch.
   const customIcon = AV.custom && AV.custom.icon && !presetIcons.includes(AV.custom.icon) ? AV.custom.icon : null;
-  presetIcons.concat(customIcon ? [customIcon] : []).forEach((k) => {
-    const on = d.icon === k;
-    const custom = k === customIcon;
-    const face = k === 'initials' ? ((L && L.initials(draft.display_name, draft.handle)) || '?')
-      : custom ? (L.spec(Object.assign({}, draft, { avatar: { icon: k } })).text || '?') : L.ICONS[k];
-    const label = k === 'initials' ? 'Initials' : custom ? 'Custom icon' : k;
-    icons.append(h('button', { type: 'button', role: 'radio', class: 'av-swatch av-icon' + (custom ? ' is-custom' : ''), 'data-icon': k,
-      'aria-checked': String(on), tabindex: on ? '0' : '-1', title: label, 'aria-label': label,
-      onclick: () => { d.icon = k; renderAvatarDialog(); } },
-    h('span', { 'aria-hidden': 'true', text: face })));
-  });
-  const colors = clear($('av-colors'));
+  const icons = presetIcons.concat(customIcon ? [customIcon] : []).map((k) => ({ key: k, custom: k === customIcon,
+    label: k === 'initials' ? 'Initials' : k === customIcon ? 'Custom icon' : k }));
+  syncSwatches($('av-icons'), icons,
+    (c) => h('button', { type: 'button', role: 'radio', class: 'av-swatch av-icon' + (c.custom ? ' is-custom' : ''),
+      'data-key': c.key, 'data-icon': c.key, title: c.label, 'aria-label': c.label,
+      onclick: () => { if (AV.draft) { AV.draft.icon = c.key; renderAvatarDialog(); } } }, h('span', { 'aria-hidden': 'true' })),
+    (el, c) => {
+      el.firstElementChild.textContent = c.key === 'initials' ? ((L && L.initials(draft.display_name, draft.handle)) || '?')
+        : c.custom ? (L.spec(Object.assign({}, draft, { avatar: { icon: c.key } })).text || '?') : L.ICONS[c.key];
+      return d.icon === c.key;
+    });
   const palette = (L && L.PALETTE) || [];
   const customColor = AV.custom && AV.custom.color && !palette.some((c) => c.name === AV.custom.color)
     ? { name: AV.custom.color, bg: L.color(AV.custom.color), custom: true } : null;
-  [{ name: 'auto', bg: null }].concat(palette, customColor && customColor.bg ? [customColor] : []).forEach((c) => {
-    const on = (d.color || 'auto') === c.name;
-    const label = c.custom ? `Custom color ${c.name}` : c.bg ? c.name : 'Automatic';
-    const b = h('button', { type: 'button', role: 'radio', class: 'av-swatch av-color' + (c.bg ? '' : ' is-auto') + (c.custom ? ' is-custom' : ''),
-      'data-color': c.custom ? 'custom' : c.name, 'aria-checked': String(on), tabindex: on ? '0' : '-1',
-      title: label, 'aria-label': label,
-      onclick: () => { d.color = c.bg ? c.name : null; renderAvatarDialog(); } });
-    if (c.bg) b.style.backgroundColor = c.bg;          // CSSOM, never a style attribute in markup
-    colors.append(b);
-  });
-  // Whatever the value, each group keeps exactly one swatch in the keyboard route.
-  for (const g of [icons, colors]) {
-    if (!g.querySelector('[tabindex="0"]') && g.firstElementChild) g.firstElementChild.tabIndex = 0;
-  }
+  const colors = [{ name: 'auto', bg: null }].concat(palette, customColor && customColor.bg ? [customColor] : [])
+    .map((c) => Object.assign({ key: (c.custom ? 'custom:' : '') + c.name,
+      label: c.custom ? `Custom color ${c.name}` : c.bg ? c.name : 'Automatic' }, c));
+  syncSwatches($('av-colors'), colors,
+    (c) => {
+      const b = h('button', { type: 'button', role: 'radio', class: 'av-swatch av-color' + (c.bg ? '' : ' is-auto') + (c.custom ? ' is-custom' : ''),
+        'data-key': c.key, 'data-color': c.custom ? 'custom' : c.name, title: c.label, 'aria-label': c.label,
+        onclick: () => { if (AV.draft) { AV.draft.color = c.bg ? c.name : null; renderAvatarDialog(); } } });
+      if (c.bg) b.style.backgroundColor = c.bg;          // CSSOM, never a style attribute in markup
+      return b;
+    },
+    (el, c) => (d.color || 'auto') === c.name);
+  const uploading = AV.uploading === AV.session;
   $('av-remove').hidden = !d.image;
+  $('av-remove').disabled = uploading;
   $('av-icons').classList.toggle('is-muted', !!d.image);
-  $('av-save').disabled = AV.saving;
+  $('av-upload').disabled = uploading || AV.saving;
+  $('av-save').disabled = uploading || AV.saving;
 }
 
 // Keyboard route (Tab never moves focus on this board): Up and Down step through the dialog's fields
@@ -2023,7 +2045,7 @@ $('av-remove').addEventListener('click', () => { if (AV.draft) { AV.draft.image 
 $('av-file').addEventListener('change', async () => {
   const file = $('av-file').files && $('av-file').files[0];
   $('av-file').value = '';
-  if (!file || !AV.target) return;
+  if (!file || !AV.target || AV.uploading === AV.session || AV.saving) return;
   const problem = B.avatarFileProblem(file);
   $('av-error').textContent = problem;
   if (problem) return;                                  // nothing is sent
@@ -2031,8 +2053,12 @@ $('av-file').addEventListener('change', async () => {
   const project = AV.kind === 'project';
   const session = AV.session;
   const mine = () => session === AV.session;            // still the dialog this upload started from
-  $('av-upload').disabled = true;
+  // The keyboard came from Upload image (the file chooser hands focus back to it); it is disabled until
+  // the upload settles, which drops focus to the page, so it gets it back then.
+  const back = document.activeElement === $('av-upload');
+  AV.uploading = session;                               // Save waits for it (see AV)
   $('av-image-note').textContent = 'Uploading…';
+  renderAvatarDialog();
   try {
     const r = await api('POST', `/api/v1/admin/${project ? 'projects' : 'principals'}/${a.id}/avatar`, file,
       { 'Content-Type': file.type });
@@ -2050,7 +2076,12 @@ $('av-file').addEventListener('change', async () => {
       $('av-image-note').textContent = AV_NOTE;
     }
   } finally {
-    if (mine()) { $('av-upload').disabled = false; renderAvatarDialog(); }
+    if (AV.uploading === session) AV.uploading = 0;
+    if (mine()) {
+      renderAvatarDialog();
+      const ae = document.activeElement;
+      if (back && (!ae || ae === document.body || ae === $('avatar-dialog'))) $('av-upload').focus();
+    }
   }
 });
 
@@ -2059,7 +2090,8 @@ $('avatar-form').addEventListener('submit', async (ev) => {
   const a = AV.target;
   const d = AV.draft;
   const project = AV.kind === 'project';
-  if (!a || !d || AV.saving) return;
+  // Enter in the name field submits too: never while a picture is still uploading (its draft lacks it).
+  if (!a || !d || AV.saving || AV.uploading === AV.session) return;
   const name = project ? a.name : (d.name || '').trim();
   if (!name) { $('av-error').textContent = 'Give the agent a name.'; $('av-name').focus(); return; }
   const body = {};

@@ -770,6 +770,185 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  # --- Task #24 review (Sama): the avatar editor's Save and keyboard -----------------------------------
+
+  def avatar_editor_page(self, chrome):
+    """The board signed in and live; returns center(expr), click(x, y, button) and choose(path) helpers."""
+    def center(expr):
+      return chrome.eval(f"(() => {{ const r = ({expr}).getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()")
+    def click(x, y, button='left'):
+      for t in ('mousePressed', 'mouseReleased'):
+        chrome.send('Input.dispatchMouseEvent', {'type': t, 'x': x, 'y': y, 'button': button, 'clickCount': 1})
+    def choose(path):
+      root = chrome.send('DOM.getDocument', {'depth': 0})['root']['nodeId']
+      node = chrome.send('DOM.querySelector', {'nodeId': root, 'selector': '#av-file'})['nodeId']
+      chrome.send('DOM.setFileInputFiles', {'files': [path], 'nodeId': node})
+    chrome.navigate(self.proxy.base + '/')
+    chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                    timeout=20)
+    return center, click, choose
+
+  @staticmethod
+  def open_edit_project(chrome, pid):
+    chrome.eval("document.querySelector('[data-tab=\"projects\"]').click(), true")
+    chrome.wait_for(f"!!document.querySelector('.proj-card[data-project-id=\"{pid}\"] .proj-card-main')", timeout=5)
+    chrome.eval(f"document.querySelector('.proj-card[data-project-id=\"{pid}\"] .proj-card-main').click(), true")
+    chrome.wait_for("[...document.querySelectorAll('.proj-head-top button')].some((b) => b.textContent === 'Edit project')", timeout=5)
+    chrome.eval("[...document.querySelectorAll('.proj-head-top button')].find((b) => b.textContent === 'Edit project').click(), true")
+    chrome.wait_for("document.getElementById('project-dialog').open && !document.getElementById('pf-avatar-row').hidden", timeout=5)
+
+  def server_avatar(self, kind, rid):
+    if kind == 'project':
+      return next(p for p in self.board.owner.call('GET', '/api/v1/projects')['projects'] if p['id'] == rid)['avatar']
+    return next(a for a in self.board.owner.call('GET', '/api/v1/board')['agents'] if a['id'] == rid)['avatar']
+
+  def test_avatar_save_waits_for_an_upload_in_flight_and_keeps_the_picture(self):
+    # Sama: Save stayed enabled while a picture uploaded; the server had already stored it, so a Save sent
+    # meanwhile (its draft without the picture) dropped it. Save, Enter and the form now wait for it.
+    chrome = Chrome().open_page(1440, 900)
+    tmp = tempfile.mkdtemp(prefix='lyra-avatar-', dir=os.environ.get('LYRA_TEST_TMP'))
+    self.addCleanup(shutil.rmtree, tmp, True)
+    first, second = os.path.join(tmp, 'project.png'), os.path.join(tmp, 'agent.png')
+    urls = {}
+    for path, size in ((first, 96), (second, 64)):
+      data = png_bytes(size, size)
+      with open(path, 'wb') as f:
+        f.write(data)
+      urls[path] = '/api/v1/avatars/' + hashlib.sha256(data).hexdigest()[:16] + '.png'
+    url_of = urls.get
+    saving = "document.getElementById('av-save').disabled"
+    try:
+      center, click, choose = self.avatar_editor_page(chrome)
+      # i. Project editor. The server stores the picture, then its answer is held: Star was picked before.
+      pid = self.board.project_id
+      patches = lambda: [e for e in self.proxy.qa.log if e['method'] == 'PATCH' and e['path'] == f'/api/v1/projects/{pid}']
+      self.open_edit_project(chrome, pid)
+      chrome.eval("document.getElementById('pf-avatar').click(), true")
+      chrome.wait_for("document.getElementById('avatar-dialog').open", timeout=3)
+      chrome.eval("document.querySelector('#av-icons [data-icon=\"star\"]').click(), true")
+      release = self.proxy.qa.hold_next(f'/api/v1/admin/projects/{pid}/avatar', method='POST')
+      choose(first)
+      chrome.wait_for("document.getElementById('av-image-note').textContent === 'Uploading\u2026'", timeout=3)
+      deadline = time.time() + 5
+      while (self.server_avatar('project', pid) or {}).get('image') != url_of(first) and time.time() < deadline:
+        time.sleep(0.1)
+      self.assertEqual(self.server_avatar('project', pid), {'image': url_of(first)}, 'stored, its answer held')
+      self.assertTrue(chrome.eval(saving), 'Save waits for the upload')
+      self.assertTrue(chrome.eval("document.getElementById('av-upload').disabled"))
+      click(*center("document.getElementById('av-save')"))                       # a real click on Save
+      chrome.eval("document.getElementById('avatar-form').requestSubmit(), true")  # and a form submission
+      time.sleep(0.6)
+      self.assertEqual(patches(), [], 'nothing saved while the picture uploads')
+      self.assertTrue(chrome.eval("document.getElementById('avatar-dialog').open"))
+      release.set()
+      chrome.wait_for(f"document.getElementById('av-image-note').textContent === 'Picture updated.' && !{saving}", timeout=5)
+      click(*center("document.getElementById('av-save')"))
+      chrome.wait_for("!document.getElementById('avatar-dialog').open", timeout=5)
+      self.assertEqual(len(patches()), 1)
+      self.assertEqual(self.server_avatar('project', pid), {'icon': 'star', 'image': url_of(first)}, 'the picture and the star')
+      chrome.wait_for(f"(() => {{ const i = document.querySelector('.proj-card[data-project-id=\"{pid}\"] .proj-card-top img.avatar-img');"
+                      " return !!i && i.complete && i.naturalWidth > 0; })()", timeout=5)
+      chrome.eval("document.getElementById('project-dialog').close(), true")
+      # ii. Agent editor, the same code path. The request itself is delayed (the stall hook) this time; Enter
+      #     in the name field and a click on Save both wait, then Enter saves the picture with the star.
+      cid = self.board.ids['claude']
+      agent_patches = lambda: [e for e in self.proxy.qa.log if e['method'] == 'PATCH' and e['path'] == f'/api/v1/admin/principals/{cid}']
+      chrome.eval("document.querySelector('[data-tab=\"chats\"]').click(), true")
+      card = ("[...document.querySelectorAll('#roster .agent')].find((a) => a.querySelector('.agent-name').textContent === 'Claude')"
+              ".querySelector('.agent-main')")
+      click(*center(card), 'right')
+      chrome.wait_for("!document.getElementById('agent-menu').hidden", timeout=3)
+      click(*center("document.querySelector('#agent-menu [data-act=\"edit-avatar\"]')"))
+      chrome.wait_for("document.getElementById('avatar-dialog').open && document.activeElement.id === 'av-name'", timeout=3)
+      chrome.eval("document.querySelector('#av-icons [data-icon=\"star\"]').click(), true")
+      path = f'/api/v1/admin/principals/{cid}/avatar'
+      self.assertTrue(chrome.eval(f"fetch('/__qa/stall?path={path}&ms=2500&count=1').then((r) => r.ok)"))
+      choose(second)
+      chrome.wait_for("document.getElementById('av-image-note').textContent === 'Uploading\u2026'", timeout=3)
+      self.assertTrue(chrome.eval(saving))
+      chrome.eval("document.getElementById('av-name').focus(), true")
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      click(*center("document.getElementById('av-save')"))
+      time.sleep(0.5)
+      self.assertEqual(agent_patches(), [], 'Enter and Save wait for the upload')
+      chrome.wait_for(f"document.getElementById('av-image-note').textContent === 'Picture updated.' && !{saving}", timeout=8)
+      chrome.eval("document.getElementById('av-name').focus(), true")
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for("!document.getElementById('avatar-dialog').open", timeout=5)
+      self.assertEqual(len(agent_patches()), 1)
+      self.assertEqual(self.server_avatar('agent', cid), {'icon': 'star', 'image': url_of(second)})
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_space_and_enter_on_avatar_swatches_keep_the_keyboard_on_them(self):
+    # Sama: Space on a focused color swatch rebuilt the swatches and dropped focus to the page, so the next
+    # Down did nothing. Trusted keys only (Input.dispatchKeyEvent), icon and color groups, both editors.
+    focused = ("(() => { const a = document.activeElement; if (!a) return 'none'; const on = a.getAttribute('aria-checked');"
+               " return a.dataset.icon ? 'icon:' + a.dataset.icon + ':' + on : a.dataset.color ? 'color:' + a.dataset.color + ':' + on"
+               " : a.id || a.tagName; })()")
+    space = lambda: self.press(chrome, ' ', 'Space', 32, ' ')
+    enter = lambda: self.press(chrome, 'Enter', 'Enter', 13, '\r')
+    down = lambda: self.raw(chrome, 'ArrowDown', 'ArrowDown', 40)
+    up = lambda: self.raw(chrome, 'ArrowUp', 'ArrowUp', 38)
+    right = lambda: self.raw(chrome, 'ArrowRight', 'ArrowRight', 39)
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      center, click, _choose = self.avatar_editor_page(chrome)
+
+      def swatch_route(start):
+        """From the checked icon: pick, Space, Enter; the same on the colors; on to Upload and back."""
+        self.assertEqual(chrome.eval(focused), start)
+        right()
+        self.assertEqual(chrome.eval(focused), 'icon:spark:true', 'Right picks the next icon')
+        space()
+        self.assertEqual(chrome.eval(focused), 'icon:spark:true', 'Space keeps the keyboard on the icon')
+        enter()
+        self.assertEqual(chrome.eval(focused), 'icon:spark:true', 'so does Enter')
+        down()
+        self.assertEqual(chrome.eval(focused), 'color:auto:true')
+        right()
+        self.assertEqual(chrome.eval(focused), 'color:indigo:true')
+        space()
+        self.assertEqual(chrome.eval(focused), 'color:indigo:true', 'Space keeps the keyboard on the color')
+        enter()
+        self.assertEqual(chrome.eval(focused), 'color:indigo:true', 'so does Enter')
+        down()
+        self.assertEqual(chrome.eval(focused), 'av-upload', 'the next Down still moves on')
+        up()
+        up()
+        self.assertEqual(chrome.eval(focused), 'icon:spark:true')
+        # A click on another swatch keeps it focused too, and the preview follows every choice.
+        click(*center("document.querySelector('#av-colors [data-color=\"teal\"]')"))
+        self.assertEqual(chrome.eval(focused), 'color:teal:true')
+        self.assertEqual(chrome.eval("document.querySelector('#av-preview-face .avatar').textContent"), '\u2726')
+        self.raw(chrome, 'Escape', 'Escape', 27)
+        chrome.wait_for("!document.getElementById('avatar-dialog').open", timeout=3)
+
+      # i. Project editor, reached by keyboard from Edit project: Down to Change avatar, Enter.
+      self.open_edit_project(chrome, self.board.project_id)
+      self.assertEqual(chrome.eval(focused), 'pf-name')
+      down()
+      self.assertEqual(chrome.eval(focused), 'pf-avatar')
+      enter()
+      chrome.wait_for("document.getElementById('avatar-dialog').open", timeout=3)
+      swatch_route('icon:initials:true')
+      chrome.wait_for("document.activeElement && document.activeElement.id === 'pf-avatar'", timeout=3)
+      chrome.eval("document.getElementById('project-dialog').close(), true")
+      # ii. Agent editor: the card's menu by right-click, Enter on Edit name & avatar, Down from the name.
+      chrome.eval("document.querySelector('[data-tab=\"chats\"]').click(), true")
+      card = ("[...document.querySelectorAll('#roster .agent')].find((a) => a.querySelector('.agent-name').textContent === 'Echo')"
+              ".querySelector('.agent-main')")
+      click(*center(card), 'right')
+      chrome.wait_for("!document.getElementById('agent-menu').hidden && document.activeElement.dataset.act === 'edit-avatar'", timeout=3)
+      enter()
+      chrome.wait_for("document.getElementById('avatar-dialog').open && document.activeElement.id === 'av-name'", timeout=3)
+      down()
+      swatch_route('icon:initials:true')
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_sending_from_an_older_window_returns_to_the_live_tail(self):
     chrome = Chrome().open_page(1440, 900)
     msgs = "document.querySelectorAll('#messages .msg:not(.live)')"
