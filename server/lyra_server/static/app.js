@@ -2842,7 +2842,9 @@ document.addEventListener('pointerdown', (ev) => {
 // gesture lasts: after its pointerup, the click (or, without one, a short wait for touch's mouse events)
 // settles it; a pointercancel (a scroll) sends no mouse events and settles at once. Then focus left on <body>
 // or on the hidden row goes back to the opener; a field, button or message the gesture focused keeps it.
-// Only the latest outside click counts: a new one, or the list opening again, cancels the one still waiting.
+// There is no time limit while the finger is down, however long the press (QA round 3, Dennis #1425: a 15 s
+// cap used to settle mid-press). Only the latest outside click counts: a new one, the next click anywhere, or
+// the list opening again ends the one still waiting, so nothing lingers.
 function cancelOutsideRefocus() {
   if (S.unreadRefocus) S.unreadRefocus.cancel();
   S.unreadRefocus = null;
@@ -2859,7 +2861,6 @@ function refocusAfterOutsideClick(back, pointerId) {
     done = true;
     heard.forEach(([type, fn]) => document.removeEventListener(type, fn, true));
     clearTimeout(after);
-    clearTimeout(cap);
     if (S.unreadRefocus === entry) S.unreadRefocus = null;
   };
   const settle = () => {
@@ -2875,7 +2876,6 @@ function refocusAfterOutsideClick(back, pointerId) {
   listen('pointercancel', (e) => { if (mine(e)) later(0); });
   const entry = { cancel: () => { if (!done) stop(); } };
   S.unreadRefocus = entry;
-  const cap = setTimeout(settle, 15000);                             // a lost pointerup never leaves listeners behind
 }
 document.addEventListener('click', (ev) => {
   if (S.unreadMenu && !ev.target.closest('#unread-menu') && !ev.target.closest('.tab[data-tab="chats"]')) closeUnreadMenu(false);

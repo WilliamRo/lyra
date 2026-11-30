@@ -662,9 +662,14 @@ class WiredBoardTests(unittest.TestCase):
       chrome.wait_for("document.querySelector('.tab[data-tab=\"chats\"]').getAttribute('aria-current') === 'page'", timeout=3)
       self.open_chat(chrome, 'Echo')                   # a short chat: the pane has blank space of its own
       time.sleep(0.5)
-      def touch(pt, hold):
+      def touch(pt, hold, while_down=None):
         chrome.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': pt['x'], 'y': pt['y']}]})
-        time.sleep(hold)
+        if while_down:
+          time.sleep(hold - 0.3)
+          while_down()
+          time.sleep(0.3)
+        else:
+          time.sleep(hold)
         chrome.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
       tab = chrome.eval("(() => { const r = document.querySelector('.tab[data-tab=\"chats\"]').getBoundingClientRect();"
                         " return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()")
@@ -675,14 +680,18 @@ class WiredBoardTests(unittest.TestCase):
           if (document.elementFromPoint(x, y) === box) return { x, y };
         }
         return null; })()"""
-      for hold in (0.08, 1.1):                         # a short tap, then a long press past the old 700 ms timer
+      # A short tap, a long press past the old 700 ms timer, and (QA round 3, Dennis #1425) a press past the old
+      # 15 s cap: nothing settles while the finger is down, however long.
+      def still_down():
+        self.assertFalse(chrome.eval(on_tab), 'focus stays off Chats while the finger is down')
+      for hold in (0.08, 1.1, 15.6):
         with self.subTest(hold=hold):
           touch(tab, 0.05)                             # the active Chats tab opens the list
           chrome.wait_for(menu_open, timeout=3)
           chrome.wait_for("document.getElementById('unread-menu').contains(document.activeElement)", timeout=2)
           blank = chrome.eval(blank_js)
           self.assertIsNotNone(blank, 'a blank point in the message pane')
-          touch(blank, hold)
+          touch(blank, hold, still_down if hold > 1 else None)
           chrome.wait_for(on_tab, timeout=3)
           time.sleep(0.8)                              # whatever the release sends, focus stays on the tab
           self.assertTrue(chrome.eval(on_tab), 'focus is back on Chats after the finger lifts')
