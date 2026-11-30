@@ -803,7 +803,7 @@ Catalog and request changes arrive as `principal` events and refresh the board. 
 
 ## 20. Stage 5G: the phone composer and the iOS Safari keyboard
 
-Branch `feat/stage5g-mobile-composer` off `stage5-live` (`af51151`, Project #1, Task #13). Frontend, tests and this document only; `SCHEMA_VERSION` stays 8. Reviewed for iOS specifics by Claude (Task #13 co-assignee). Owner screenshot: with the soft keyboard open on iOS Safari the top bar and the chat header were pushed off the top, a dark gap opened between the composer and the keyboard, the paperclip sat alone on a row above the delivery toggle, and "Draft saved" broke over two lines.
+Branch `feat/stage5g-mobile-composer` off `stage5-live` (`af51151`, Project #1, Task #13). Frontend, tests and this document only; no schema change (merged onto `stage5-live` `f911096`, schema v9). Reviewed for iOS specifics by Claude (Task #13 co-assignee). Owner screenshot: with the soft keyboard open on iOS Safari the top bar and the chat header were pushed off the top, a dark gap opened between the composer and the keyboard, the paperclip sat alone on a row above the delivery toggle, and "Draft saved" broke over two lines.
 
 ### 20.1 One toolbar row on phones
 
