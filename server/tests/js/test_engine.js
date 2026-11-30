@@ -1014,6 +1014,27 @@
     assert.ok(LB.modelPending({ model_config: { status: 'applying' } }) && !LB.modelPending({ model_config: { status: 'applied' } }) && !LB.modelPending({}));
   });
 
+  test('board: the Unread quick list (Task #26): badge rule, mentions first, newest first, row labels', function () {
+    var convs = [
+      { id: 1, kind: 'owner_agent', unread_count: 2, last: { created_at: 100 } },
+      { id: 2, kind: 'agent_agent', unread_count: 9, last: { created_at: 900 } },          // agent-to-agent never counts
+      { id: 3, kind: 'project', unread_count: 1, unread_mention_count: 1, last: { created_at: 50 } },
+      { id: 4, kind: 'task', unread_count: 0, last: { created_at: 999 } },                 // read
+      { id: 5, kind: 'owner_agent', unread_count: 4, last: { created_at: 300 } },
+      { id: 6, kind: 'task', unread_count: 3, unread_mention_count: 2, last: { created_at: 200 } },
+      { id: 7, kind: 'owner_agent', unread_count: 1 },                                     // no last message yet
+    ];
+    var before = convs.map(function (c) { return c.id; }).join();
+    assert.eq(LB.unreadQuickList(convs).map(function (c) { return c.id; }).join(), '6,3,5,1,7');
+    assert.eq(convs.map(function (c) { return c.id; }).join(), before, 'the input keeps its order');
+    assert.eq(LB.unreadQuickList([]).length, 0);
+    assert.eq(LB.unreadQuickList(null).length, 0);
+    assert.eq(LB.unreadQuickList([{ id: 1, kind: 'agent_agent', unread_count: 3 }]).length, 0, 'nothing for the owner');
+    assert.eq(LB.unreadRowLabel('Route audit', 3, 1), 'Route audit, 3 unread, 1 mention of you');
+    assert.eq(LB.unreadRowLabel('Route audit', 3, 2), 'Route audit, 3 unread, 2 mentions of you');
+    assert.eq(LB.unreadRowLabel('Claude', 1, 0), 'Claude, 1 unread');
+  });
+
   test('board: message search paths, snippet marks and the Tab rule', function () {
     assert.ok(!LB.searchable('') && !LB.searchable('   ') && LB.searchable('a') && !LB.searchable('a', 2) && LB.searchable(' ab ', 2));
     assert.eq(LB.searchPath(' seed 4417 ', { convId: 5 }), '/api/v1/messages/search?q=seed%204417&conversation_id=5&limit=30');
@@ -1028,9 +1049,16 @@
     assert.deep(LB.highlightParts('', 'x'), []);
     assert.eq(LB.tabAction({ mentionOpen: true, inComposer: true }), 'mention');
     assert.eq(LB.tabAction({ mentionOpen: true, inComposer: true, shift: true }), 'block', 'Shift+Tab never leaves the box');
-    assert.eq(LB.tabAction({ mentionOpen: true, inComposer: false }), 'block');
-    assert.eq(LB.tabAction({ mentionOpen: false, inComposer: true }), 'block');
-    assert.eq(LB.tabAction({}), 'block');
+    assert.eq(LB.tabAction({ mentionOpen: false, inComposer: true, typing: true }), 'block');
+    // Task #26: a plain Tab outside text fields, menus and dialogs opens the Unread quick list.
+    assert.eq(LB.tabAction({}), 'unread');
+    assert.eq(LB.tabAction({ mentionOpen: true, inComposer: false }), 'unread', 'the @ list belongs to the composer');
+    assert.eq(LB.tabAction({ shift: true }), 'block', 'Shift+Tab stays inert');
+    assert.eq(LB.tabAction({ typing: true }), 'block', 'inert in inputs and selects');
+    assert.eq(LB.tabAction({ inComposer: true }), 'block', 'inert in the composer');
+    assert.eq(LB.tabAction({ inMenu: true }), 'block', 'inert inside a menu');
+    assert.eq(LB.tabAction({ dialogOpen: true }), 'block', 'inert with a dialog open');
+    assert.eq(LB.tabAction({ modifier: true }), 'block');
   });
 
   test('board: reaction pills group by emoji, mark the viewer and toggle optimistically', function () {

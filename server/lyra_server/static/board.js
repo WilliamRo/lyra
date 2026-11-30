@@ -36,7 +36,12 @@
 //   LyraBoard.atTop(box, edge) / atBottom(box, edge) -> scroll edges for lazy loading (80 px)
 //   LyraBoard.jumpPlan(id, loadedIds, convId, knownConvId) -> 'scroll' | 'around' | 'open' | 'locate'
 //   LyraBoard.searchPath(q, { convId, limit }) / searchable(q, min) / highlightParts(text, q)
-//   LyraBoard.tabAction({ mentionOpen, inComposer, shift }) -> 'mention' (Tab picks) or 'block'
+//   LyraBoard.tabAction({ mentionOpen, inComposer, shift, typing, inMenu, dialogOpen, modifier })
+//     -> 'mention' (Tab picks the @handle), 'unread' (Tab opens the Unread quick list, Task #26: plain Tab
+//     outside text fields, menus and dialogs) or 'block'; Tab never moves focus
+//   LyraBoard.unreadQuickList(convs)     -> the chats for the Unread quick list (Task #26): ownerUnread > 0 (the
+//     badge rule), those with unread mentions of the owner first, then the newest message first
+//   LyraBoard.unreadRowLabel(title, unread, mentions) -> "Route audit, 3 unread, 1 mention of you"
 //
 // Stage 5E (message reactions):
 //   LyraBoard.QUICK_EMOJI                -> the one quick reaction, a thumbs up
@@ -723,7 +728,24 @@
   // list in the composer, where Tab picks the highlighted handle.
   function tabAction(opts) {
     var o = opts || {};
-    return o.mentionOpen && o.inComposer && !o.shift ? 'mention' : 'block';
+    if (o.mentionOpen && o.inComposer && !o.shift) return 'mention';
+    if (!o.shift && !o.typing && !o.inComposer && !o.inMenu && !o.dialogOpen && !o.modifier) return 'unread';
+    return 'block';
+  }
+
+  // --- Unread quick list (Task #26) ----------------------------------------------
+
+  function unreadQuickList(convs) {
+    return (convs || []).filter(function (c) { return ownerUnread(c) > 0; }).sort(function (a, b) {
+      var ma = (a.unread_mention_count || 0) > 0 ? 1 : 0;
+      var mb = (b.unread_mention_count || 0) > 0 ? 1 : 0;
+      return (mb - ma) || byActivity(a, b);           // mentions of the owner first, then the newest message
+    });
+  }
+
+  function unreadRowLabel(title, unread, mentions) {
+    var s = title + ', ' + unread + ' unread';
+    return mentions ? s + ', ' + mentions + ' mention' + (mentions === 1 ? '' : 's') + ' of you' : s;
   }
 
   // --- reactions (Stage 5E) ------------------------------------------------------
@@ -1100,6 +1122,8 @@
     searchPath: searchPath,
     highlightParts: highlightParts,
     tabAction: tabAction,
+    unreadQuickList: unreadQuickList,
+    unreadRowLabel: unreadRowLabel,
     QUICK_EMOJI: QUICK_EMOJI,
     historyKindLabel: historyKindLabel,
     timeline: timeline,

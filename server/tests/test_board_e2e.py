@@ -97,20 +97,20 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['overflow'], [], 'elements crossing their containers')
 
   def test_desktop_board_light(self):
-    self.check(self.run_probe(1440, 900), 'desktop', 105)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 3 Stage 5C + 7 Stage 5E + 4 Stage 5D + 1 reset countdown + 1 Task #21 + 2 agent work
+    self.check(self.run_probe(1440, 900), 'desktop', 106)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 3 Stage 5C + 7 Stage 5E + 4 Stage 5D + 1 reset countdown + 1 Task #21 + 2 agent work + 1 Task #26
 
   def test_desktop_board_dark(self):
-    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 105, theme='dark')
+    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 106, theme='dark')
 
   def test_phone_board_light(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2)
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 17)
+    self.check(r, 'mobile', 18)
 
   def test_phone_board_dark(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2, theme='dark')
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 17, theme='dark')
+    self.check(r, 'mobile', 18, theme='dark')
 
   def test_initial_load_reads_board_then_conversations_then_events(self):
     # The SSE cursor comes from /board; /conversations must be read after it and the stream opened
@@ -494,16 +494,26 @@ class WiredBoardTests(unittest.TestCase):
                       timeout=20)
       chrome.events.clear()                   # the control page's favicon.ico 404 is not the board's
       chrome.eval("window.__tabs = []; document.addEventListener('keydown', (e) => { if (e.key === 'Tab') __tabs.push(e.isTrusted); }); true")
-      # i. Toolbar tabs, sidebar controls, the search trigger and message actions keep focus.
+      # i. Toolbar tabs, sidebar controls, the search trigger and message actions: Shift+Tab keeps focus; Tab
+      #    opens the Unread quick list (Task #26), where it is inert, and Escape gives focus back to the control.
       self.open_chat(chrome, 'Claude')
+      menu_open = "!document.getElementById('unread-menu').hidden"
+      in_menu = "document.getElementById('unread-menu').contains(document.activeElement)"
       for sel in ('.tab[data-tab="chats"]', '.seg-btn[data-group="provider"]', '#qs-open', '#messages .msg-foot button',
                   '#conv-header .conv-search-btn'):
         with self.subTest(control=sel):
           chrome.eval(f"document.querySelector({json.dumps(sel)}).focus(), true")
           want = chrome.eval(active)
-          for shift in (False, True, False):
-            self.press_tab(chrome, shift)
-            self.assertEqual(chrome.eval(active), want)
+          self.press_tab(chrome, True)
+          self.assertEqual(chrome.eval(active), want)
+          self.press_tab(chrome)
+          self.assertTrue(chrome.eval(menu_open), 'the seeded board has unread chats')
+          self.assertTrue(chrome.eval(in_menu))
+          self.press_tab(chrome)
+          self.assertTrue(chrome.eval(in_menu), 'Tab is inert inside the list')
+          self.raw(chrome, 'Escape', 'Escape', 27)
+          self.assertFalse(chrome.eval(menu_open))
+          self.assertEqual(chrome.eval(active), want)
       # ii. In text fields focus stays put and no tab character is typed.
       chrome.eval("(() => { const b = document.getElementById('compose-body'); b.focus(); b.value = 'draft';"
                   " b.setSelectionRange(5, 5); return true; })()")
@@ -527,6 +537,82 @@ class WiredBoardTests(unittest.TestCase):
       self.assertEqual(chrome.eval("document.getElementById('compose-body').value"), 'Ping @gem ')
       self.assertEqual(chrome.eval(active), 'compose-body')
       self.assertTrue(chrome.eval("__tabs.length >= 14 && __tabs.every(Boolean)"), 'the keys were real, trusted events')
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_tab_opens_the_unread_list_and_enter_opens_the_first_unread_mention(self):
+    """Task #26 with trusted keys: Tab (not typing) opens the Unread quick list, mentions of the owner first and
+    then the newest message; arrows move and Tab stays inert inside; Escape gives focus back; Enter on the
+    active Chats tab opens it too; Enter on the mention row opens the chat at the first unread mention (#20);
+    with nothing unread, Tab shows a brief "No unread chats" note and focus stays put."""
+    b, o = self.board, self.board.owner
+    def chats():
+      got = o.call('GET', '/api/v1/conversations')
+      return got['conversations'] if isinstance(got, dict) else got
+    def read_all():
+      for c in chats():
+        if c['kind'] != 'agent_agent' and c['unread_count']:
+          o.call('POST', f"/api/v1/conversations/{c['id']}/read", {})
+    def dm(handle):
+      return next(c['id'] for c in chats() if c['kind'] == 'owner_agent' and any(m['handle'] == handle for m in c['members']))
+    read_all()
+    menu_open = "!document.getElementById('unread-menu').hidden"
+    ids = "[...document.querySelectorAll('#unread-menu [role=\"menuitem\"]')].map((x) => Number(x.dataset.convId))"
+    focus_conv = "Number(document.activeElement.dataset.convId)"
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                      timeout=20)
+      self.open_chat(chrome, 'Codex')                     # none of the three below is open, so they stay unread
+      b.agents['claude'].call('POST', '/api/v1/messages', {'to': 'owner', 'body': 'Unread one from Claude'})
+      time.sleep(0.05)
+      mid = b.agents['dario'].call('POST', f'/api/v1/conversations/{b.project_conv}/messages',
+                                   {'body': '@owner please review the nonce rollout'})['message']['id']
+      time.sleep(0.05)
+      b.agents['kimi'].call('POST', '/api/v1/messages', {'to': 'owner', 'body': 'Unread one from Kimi'})
+      chrome.wait_for("document.getElementById('tab-unread').textContent === '3'", timeout=6)
+      want = [b.project_conv, dm('kimi'), dm('claude')]
+      # i. Tab from the page: the list, in order, the first row focused and named for screen readers.
+      chrome.eval("document.activeElement && document.activeElement.blur(), true")
+      self.press_tab(chrome)
+      chrome.wait_for(menu_open, timeout=3)
+      self.assertEqual(chrome.eval(ids), want)
+      self.assertEqual(chrome.eval("document.activeElement.getAttribute('aria-label')"), 'Route audit, 1 unread, 1 mention of you')
+      self.raw(chrome, 'ArrowDown', 'ArrowDown', 40)
+      self.assertEqual(chrome.eval(focus_conv), want[1])
+      self.raw(chrome, 'End', 'End', 35)
+      self.assertEqual(chrome.eval(focus_conv), want[2])
+      self.raw(chrome, 'ArrowDown', 'ArrowDown', 40)                  # wraps
+      self.assertEqual(chrome.eval(focus_conv), want[0])
+      self.press_tab(chrome)
+      self.assertEqual(chrome.eval(focus_conv), want[0], 'Tab is inert inside the list')
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      self.assertFalse(chrome.eval(menu_open))
+      self.assertEqual(chrome.eval("document.activeElement.dataset.tab"), 'chats', 'from the page, focus lands on the Chats tab')
+      # ii. Enter on the active Chats tab opens it; Enter on the mention row opens Route audit at the mention.
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for(menu_open, timeout=3)
+      self.assertEqual(chrome.eval("document.querySelector('.tab[data-tab=\"chats\"]').getAttribute('aria-expanded')"), 'true')
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for(f"document.activeElement.dataset.msgId === '{mid}'", timeout=6)
+      self.assertFalse(chrome.eval(menu_open))
+      self.assertIn('Route audit', chrome.eval("document.getElementById('conv-header').textContent"))
+      # iii. From the focused message, Tab opens it again and Escape returns to that message.
+      self.press_tab(chrome)
+      chrome.wait_for(menu_open, timeout=3)
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      self.assertEqual(chrome.eval("document.activeElement.dataset.msgId"), str(mid))
+      # iv. Nothing unread: the note in a polite status region, gone on its own; the menu stays shut.
+      read_all()
+      chrome.wait_for("document.getElementById('tab-unread').hidden", timeout=6)
+      self.press_tab(chrome)
+      chrome.wait_for("document.getElementById('unread-note').textContent === 'No unread chats'", timeout=2)
+      self.assertFalse(chrome.eval(menu_open))
+      self.assertEqual(chrome.eval("document.activeElement.dataset.msgId"), str(mid), 'focus stays put')
+      self.assertEqual(chrome.eval("document.getElementById('unread-note').getAttribute('aria-live')"), 'polite')
+      chrome.wait_for("document.getElementById('unread-note').textContent === ''", timeout=5)
       self.assertEqual(chrome.console_problems(), [])
     finally:
       chrome.close()

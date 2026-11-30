@@ -79,6 +79,8 @@ const S = {
   // keepMs: how long records are kept otherwise (tests shorten it).
   rx: { writes: new Map(), probe: new Map(), shown: new Map(), inflight: new Map(), keepMs: 120000, tapped: null },
   msgMenu: null,
+  unreadMenu: null,       // Task #26: { back } while the Unread quick list is open
+  unreadNoteTimer: null,
 };
 
 // gen changes whenever the window is replaced (another chat, a jump, Back to latest): page loads and
@@ -489,13 +491,27 @@ function renderTabs() {
     const on = b.dataset.tab === tab;
     b.classList.toggle('active', on);
     if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+    if (b.dataset.tab === 'chats') {               // on Chats, the tab opens the Unread quick list (Task #26)
+      if (on) { b.setAttribute('aria-haspopup', 'menu'); b.setAttribute('aria-expanded', String(!!S.unreadMenu)); }
+      else { b.removeAttribute('aria-haspopup'); b.removeAttribute('aria-expanded'); }
+      b.title = on ? 'Chats. Click again, or press Tab, for unread chats' : '';
+    }
   });
   document.querySelectorAll('.pane').forEach((p) => p.classList.toggle('active', p.dataset.pane === tab));
   $('pane-chats').querySelector('.chats').dataset.view = S.view.mobileChatView === 'thread' && S.conv ? 'thread' : 'list';
   $('projects').dataset.view = S.view.projectView === 'detail' && activeProject() ? 'detail' : 'list';
 }
 
-document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.tab)));
+// Task #26: a click (or tap, or Enter) on the Chats tab while already on Chats opens the Unread quick list;
+// from another tab it still just switches to Chats.
+document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () => {
+  if (b.dataset.tab === 'chats' && currentTab() === 'chats') {
+    if (S.unreadMenu) closeUnreadMenu(true);
+    else openUnreadMenu({ back: b });
+    return;
+  }
+  setTab(b.dataset.tab);
+}));
 mqDesktop.addEventListener('change', () => { renderTabs(); autoGrow(); });
 mqWide.addEventListener('change', () => { renderTabs(); maybeMarkRead(); });
 
@@ -2382,6 +2398,7 @@ function renderConvList() {
   if (!S.convs.length) {
     root.append(h('p', { class: 'conv-empty', text: 'No conversations yet. Middle-click an agent, or open it and choose Message.' }));
   }
+  if (S.unreadMenu) renderUnreadMenu();             // the open Unread quick list follows new and read messages
 }
 
 // --- right-click menu on Direct Message rows ----------------------------------------------
@@ -2496,6 +2513,132 @@ $('conv-menu').addEventListener('keydown', (ev) => {
   else if (ev.key === 'Tab') closeConvMenu(false);
 });
 document.addEventListener('pointerdown', (ev) => { if (!ev.target.closest('#conv-menu')) closeConvMenu(false); });
+
+// --- Unread quick list (Task #26) -----------------------------------------------------------
+// William (#1248, #1251): Tab (not typing, no dialog), or a click on the Chats tab while on Chats, opens a
+// menu under the Chats tab with every chat that has unread messages for the owner (the badge rule, so
+// agent-to-agent chatter never counts): mentions of the owner first, then the newest message. A row opens
+// the chat like a list click, at the first unread mention (#20). Escape, or a click outside, closes it and
+// gives focus back. With nothing unread, a brief "No unread chats" note in a polite live region.
+
+function chatsTab() { return document.querySelector('.tab[data-tab="chats"]'); }
+
+function unreadLead(c) {
+  if (B.isGroup(c)) return groupTile(c.kind, null);
+  const agents = convAgents(c);
+  return avatar(agents[0] || {}, 'sm', { status: null, consul: agents.some((m) => m.role === 'consul') });
+}
+
+function openUnreadMenu(opts) {
+  const o = opts || {};
+  closeConvMenu(false);
+  closeMsgMenu(false);
+  if (!B.unreadQuickList(S.convs).length) { closeUnreadMenu(false); showUnreadNote(); return; }
+  const back = o.back && o.back !== document.body && !o.back.closest('#unread-menu') ? o.back : null;
+  S.unreadMenu = { back };
+  renderUnreadMenu({ focusFirst: true });
+}
+
+function renderUnreadMenu(opts) {
+  const o = opts || {};
+  const m = S.unreadMenu;
+  if (!m) return;
+  const menu = $('unread-menu');
+  const list = B.unreadQuickList(S.convs);
+  if (!list.length) { closeUnreadMenu(true); showUnreadNote(); return; }   // everything was read meanwhile
+  const ae = document.activeElement;
+  const keep = !o.focusFirst && ae && menu.contains(ae) ? ae.dataset.convId : null;
+  clear(menu);
+  menu.append(h('div', { class: 'um-head', 'aria-hidden': 'true' }, h('span', { text: 'Unread' }),
+    h('span', { class: 'um-hint', text: 'Enter opens · Esc closes' })));
+  for (const c of list) {
+    const unread = B.ownerUnread(c);
+    const mentions = c.unread_mention_count || 0;
+    const title = convTitle(c);
+    const excerpt = convExcerpt(c);
+    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item um-row' + (mentions ? ' has-mention' : ''),
+      'data-conv-id': c.id, 'aria-label': B.unreadRowLabel(title, unread, mentions), title: excerpt,
+      onclick: () => openFromUnreadMenu(c.id) },
+    unreadLead(c),
+    h('span', { class: 'um-text' }, h('span', { class: 'um-title clip', text: title }), h('span', { class: 'um-excerpt clip', text: excerpt })),
+    h('span', { class: 'um-counts', 'aria-hidden': 'true' },
+      mentions ? setMentionBadge(h('span', { class: 'count-badge mention-badge' }), mentions) : null,
+      h('span', { class: 'count-badge tnum', text: unread > 99 ? '99+' : String(unread) }))));
+  }
+  menu.hidden = false;
+  const tab = chatsTab();
+  tab.setAttribute('aria-expanded', 'true');
+  const r = tab.getBoundingClientRect();
+  menu.style.left = Math.max(8, Math.min(r.left, window.innerWidth - menu.offsetWidth - 8)) + 'px';
+  menu.style.top = Math.max(8, Math.min(r.bottom + 6, window.innerHeight - menu.offsetHeight - 8)) + 'px';
+  const rows = Array.from(menu.querySelectorAll('[role="menuitem"]'));
+  // Opening focuses the first row; a live re-render keeps keyboard focus on the same chat (or the first row
+  // when that one was read), and never takes focus from elsewhere.
+  const target = o.focusFirst ? rows[0] : keep ? rows.find((b) => b.dataset.convId === keep) || rows[0] : null;
+  if (target) target.focus({ preventScroll: true });
+}
+
+function closeUnreadMenu(restoreFocus) {
+  const menu = $('unread-menu');
+  const m = S.unreadMenu;
+  S.unreadMenu = null;
+  const tab = chatsTab();
+  if (tab.hasAttribute('aria-expanded')) tab.setAttribute('aria-expanded', 'false');
+  if (menu.hidden) return;
+  const hadFocus = menu.contains(document.activeElement);
+  menu.hidden = true;
+  if (!restoreFocus) return;
+  const back = m && m.back && m.back.isConnected && m.back.getClientRects().length ? m.back : tab;
+  if (hadFocus || document.activeElement === document.body) back.focus({ preventScroll: true });
+}
+
+function openFromUnreadMenu(id) {
+  const menu = $('unread-menu');
+  const inMenu = menu.contains(document.activeElement);
+  closeUnreadMenu(false);
+  // Focus must not stay on a hidden row: from the body, the chat's jump (#20) focuses the first unread mention.
+  if (inMenu && document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  openConv(id, { user: true });
+}
+
+function showUnreadNote() {
+  const note = $('unread-note');
+  clearTimeout(S.unreadNoteTimer);
+  note.classList.remove('is-shown');
+  note.textContent = '';
+  const r = chatsTab().getBoundingClientRect();
+  note.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 200)) + 'px';
+  note.style.top = (r.bottom + 6) + 'px';
+  // A fresh text in the live region each time, so it is announced again.
+  requestAnimationFrame(() => {
+    note.textContent = 'No unread chats';
+    note.classList.add('is-shown');
+    S.unreadNoteTimer = setTimeout(() => {
+      note.classList.remove('is-shown');
+      S.unreadNoteTimer = setTimeout(() => { note.textContent = ''; }, 400);
+    }, 1800);
+  });
+}
+
+$('unread-menu').addEventListener('keydown', (ev) => {
+  const items = Array.from($('unread-menu').querySelectorAll('[role="menuitem"]'));
+  if (!items.length) return;
+  const i = items.indexOf(document.activeElement);
+  if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeUnreadMenu(true); }
+  else if (ev.key === 'ArrowDown') { ev.preventDefault(); items[(i + 1) % items.length].focus(); }
+  else if (ev.key === 'ArrowUp') { ev.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
+  else if (ev.key === 'Home') { ev.preventDefault(); items[0].focus(); }
+  else if (ev.key === 'End') { ev.preventDefault(); items[items.length - 1].focus(); }
+  // Enter and Space activate the row (a button); Tab is inert here, like in the other menus.
+});
+// A click outside closes it (the Chats tab toggles it itself); programmatic clicks count too.
+document.addEventListener('pointerdown', (ev) => {
+  if (S.unreadMenu && !ev.target.closest('#unread-menu') && !ev.target.closest('.tab[data-tab="chats"]')) closeUnreadMenu(false);
+});
+document.addEventListener('click', (ev) => {
+  if (S.unreadMenu && !ev.target.closest('#unread-menu') && !ev.target.closest('.tab[data-tab="chats"]')) closeUnreadMenu(false);
+}, true);
+window.addEventListener('resize', () => { if (S.unreadMenu) closeUnreadMenu(false); });
 window.addEventListener('resize', () => closeConvMenu(false));
 document.querySelector('.conv-list-wrap').addEventListener('scroll', () => closeConvMenu(false), { passive: true });
 
@@ -6016,11 +6159,17 @@ function nextUnread() {
 
 // Owner rule (Stage 4F, Design Constitution): Tab never moves focus between the board's controls,
 // tabs, buttons, cards or fields. The open @mention list keeps Tab (the composer's own handler
-// picks the handle); in a text field focus simply stays put. Capture phase, so it runs first.
+// picks the handle); in a text field focus simply stays put. Task #26: anywhere else (not typing, no
+// menu or dialog open, no modifier) a plain Tab opens the Unread quick list. Capture phase, so it runs first.
 document.addEventListener('keydown', (ev) => {
   if (ev.key !== 'Tab' || ev.isComposing) return;
-  const action = B.tabAction({ mentionOpen: S.mention.open, inComposer: ev.target === $('compose-body'), shift: ev.shiftKey });
-  if (action === 'block') ev.preventDefault();
+  const t = ev.target && ev.target.closest ? ev.target : null;
+  const action = B.tabAction({ mentionOpen: S.mention.open, inComposer: ev.target === $('compose-body'), shift: ev.shiftKey,
+    typing: isTyping(ev.target), inMenu: !!(t && t.closest('[role="menu"], [role="listbox"]')), dialogOpen: anyDialogOpen(),
+    modifier: ev.ctrlKey || ev.metaKey || ev.altKey });
+  if (action === 'mention') return;
+  ev.preventDefault();
+  if (action === 'unread' && !$('main').hidden && !ev.repeat) openUnreadMenu({ back: document.activeElement });
 }, true);
 
 document.addEventListener('keydown', (ev) => {

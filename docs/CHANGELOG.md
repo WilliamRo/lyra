@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Unread quick list:** `Tab` (when not typing), or a click on the Chats tab while already on Chats, opens a menu under the Chats tab with every chat that has unread messages for you, mentions of you first and then the newest. Enter or a click opens the chat at its first unread mention; Escape closes. With nothing unread, a brief "No unread chats" note (owner request #1248).
+
 - **Agent message cap:** agents may send up to 120 messages per conversation per hour (was 20), in agent DMs and in project and task chats alike (owner decision; `LYRA_AGENT_RATE_PER_HOUR` overrides it).
 
 - An `@` badge beside the unread count identifies project and task chats that mention the owner. Chats shows the total. Opening a marked conversation jumps to its first unread mention, even in older history.

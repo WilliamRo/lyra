@@ -955,6 +955,135 @@
     });
   }
 
+  // --- Task #26: the Unread quick list (Tab, or a click on the active Chats tab) ---------------------
+  const unreadMenu = () => q('#unread-menu');
+  const menuIds = () => qa('#unread-menu [role="menuitem"]').map((b) => Number(b.dataset.convId));
+  async function chatList() {
+    const r = await api('GET', '/api/v1/conversations');
+    return Array.isArray(r.data) ? r.data : (r.data.conversations || []);
+  }
+  async function readAllChats() {
+    for (const c of await chatList()) {
+      if (c.kind !== 'agent_agent' && c.unread_count) await api('POST', `/api/v1/conversations/${c.id}/read`, {});
+    }
+    await until(() => q('#tab-unread').hidden && q('#tab-mentions').hidden, 6000, 'every chat read');
+  }
+  // Three unread chats, oldest first: a DM from Claude, then a mention of the owner in Route audit, then a DM
+  // from Kimi. The list must read Route audit (the mention), Kimi (newest), Claude.
+  async function unreadThree() {
+    const list = await chatList();
+    const route = list.find((c) => c.kind === 'project' && c.title === 'Route audit');
+    const dm = (handle) => list.find((c) => c.kind === 'owner_agent' && (c.members || []).some((m) => m.handle === handle));
+    await hook('say?handle=claude&text=' + encodeURIComponent('Unread one from Claude'));
+    await wait(30);
+    await hook(`group-say?handle=dario&conv=${route.id}&text=` + encodeURIComponent('@owner can you check the nonce rollout?'));
+    await wait(30);
+    await hook('say?handle=kimi&text=' + encodeURIComponent('Unread one from Kimi'));
+    const want = [route.id, dm('kimi').id, dm('claude').id];
+    await until(() => !q('#tab-unread').hidden && q('#tab-unread').textContent === '3', 6000, 'three unread chats');
+    return want;
+  }
+  async function task26Checks(mobile) {
+    // A chat that is not one of the three stays open, so none of them is read on arrival.
+    q('[data-tab="chats"]').click();
+    await openConvByTitle('Codex');
+    if (unreadMenu() && !unreadMenu().hidden) key(document.activeElement, 'Escape');
+    await readAllChats();
+    const want = await unreadThree();
+    const tab = q('.tab[data-tab="chats"]');
+    if (mobile) {
+      if (q('.conv-back') && q('.conv-back').getClientRects().length) q('.conv-back').click();   // back to the list on a phone
+      // A tap on Chats while on Chats opens the list.
+      tab.click();
+      await until(() => !unreadMenu().hidden, 2000, 'the tab opens the list');
+      const box = unreadMenu().getBoundingClientRect();
+      ok(box.left >= 7 && box.right <= innerWidth - 7, 'fits the phone: ' + Math.round(box.left) + '..' + Math.round(box.right));
+      ok(box.top >= tab.getBoundingClientRect().bottom, 'under the Chats tab');
+      qa('#unread-menu [role="menuitem"]').forEach((b) => ok(tall(b), 'short row ' + b.getAttribute('aria-label')));
+      ok(menuIds().join() === want.join(), 'order ' + menuIds().join() + ' want ' + want.join());
+      ok(noOverflow(), 'page overflows');
+      await noCrossing('mobile unread list');
+      qa('#unread-menu [role="menuitem"]')[1].click();                      // Kimi
+      await until(() => unreadMenu().hidden && q('#conv-header .who-name') && q('#conv-header .who-name').textContent.indexOf('Kimi') !== -1,
+        4000, 'Kimi opens');
+      ok(q('.chats').dataset.view === 'thread', 'the thread view on a phone');
+      return;
+    }
+    // i. Tab from the page opens the list under the Chats tab: mentions first, then newest; the first row focused.
+    document.activeElement && document.activeElement.blur && document.activeElement.blur();
+    ok(tabKey(document.body), 'Tab is taken');
+    await until(() => !unreadMenu().hidden, 2000, 'Tab opens the list');
+    ok(menuIds().join() === want.join(), 'order ' + menuIds().join() + ' want ' + want.join());
+    const rows = qa('#unread-menu [role="menuitem"]');
+    ok(unreadMenu().getAttribute('role') === 'menu' && unreadMenu().getAttribute('aria-label') === 'Unread chats', 'a named menu');
+    ok(rows[0].getAttribute('aria-label') === 'Route audit, 1 unread, 1 mention of you', rows[0].getAttribute('aria-label'));
+    ok(/^Kimi, 1 unread$/.test(rows[1].getAttribute('aria-label')), rows[1].getAttribute('aria-label'));
+    ok(q('.group-tile', rows[0]) && q('.avatar', rows[1]) && q('.mention-badge', rows[0]) && !q('.mention-badge', rows[1]), 'tile, avatar, @ badge');
+    ok(q('.um-excerpt', rows[1]).textContent === 'Unread one from Kimi', 'one-line excerpt');
+    ok(q('.um-excerpt', rows[0]).textContent.indexOf('Dario: ') === 0, 'group excerpt names the sender');
+    ok(document.activeElement === rows[0], 'the first row has focus');
+    ok(tab.getAttribute('aria-expanded') === 'true' && tab.getAttribute('aria-haspopup') === 'menu', 'the Chats tab says it is open');
+    const mr = unreadMenu().getBoundingClientRect(); const tr = tab.getBoundingClientRect();
+    ok(mr.top >= tr.bottom && mr.top - tr.bottom < 12 && Math.abs(mr.left - tr.left) < 2, 'anchored under the Chats tab');
+    // ii. Arrows wrap, Home and End; Escape closes and gives focus back (here: to the Chats tab).
+    key(rows[0], 'ArrowDown'); ok(document.activeElement === rows[1], 'down');
+    key(rows[1], 'ArrowUp'); key(rows[0], 'ArrowUp'); ok(document.activeElement === rows[2], 'up wraps');
+    key(rows[2], 'Home'); ok(document.activeElement === rows[0], 'Home');
+    key(rows[0], 'End'); ok(document.activeElement === rows[2], 'End');
+    key(rows[2], 'Escape');
+    ok(unreadMenu().hidden && document.activeElement === tab && tab.getAttribute('aria-expanded') === 'false', 'Escape returns focus');
+    // iii. A click on the active Chats tab opens it; a second click, or a click outside, closes it.
+    tab.click();
+    await until(() => !unreadMenu().hidden, 2000, 'the tab opens the list');
+    tab.click();
+    ok(unreadMenu().hidden, 'a second click closes it');
+    tab.click();
+    await until(() => !unreadMenu().hidden, 2000, 'open again');
+    q('#messages').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    ok(unreadMenu().hidden, 'a click outside closes it');
+    // iv. Live: a new unread DM joins the open list in its place.
+    tab.click();
+    await until(() => !unreadMenu().hidden, 2000, 'open again');
+    await hook('say?handle=echo&text=' + encodeURIComponent('Unread one from Echo'));
+    await until(() => menuIds().length === 4, 6000, 'the list follows new messages');
+    ok(menuIds()[0] === want[0] && menuIds().slice(2).join() === want.slice(1).join(), 'Echo is the newest non-mention: ' + menuIds().join());
+    ok(unreadMenu().contains(document.activeElement), 'focus stays in the list');
+    // v. Opening the mention row: the chat opens at the first unread mention (#20), and the menu closes.
+    q('#unread-menu [role="menuitem"]').click();
+    await until(() => unreadMenu().hidden && jumped() && jumped().textContent.indexOf('can you check the nonce rollout') !== -1,
+      6000, 'Route audit opens at the mention');
+    ok(q('#conv-header').textContent.indexOf('Route audit') !== -1, 'Route audit is open');
+    // vi. Tab is inert in the composer and in a dialog.
+    const body = await until(() => !q('#composer').hidden && q('#compose-body'), 4000, 'composer');
+    body.focus();
+    ok(tabKey(body) && unreadMenu().hidden && document.activeElement === body, 'inert in the composer');
+    body.blur();
+    q('#help-dialog').showModal();
+    ok(tabKey(q('#help-dialog')) && unreadMenu().hidden, 'inert with a dialog open');
+    ok(q('#help-dialog').textContent.indexOf('Unread chats') !== -1, 'help lists Tab');
+    q('#help-dialog').close();
+    // vii. Nothing unread: a brief "No unread chats" note in a polite live region, which fades on its own.
+    await readAllChats();
+    document.activeElement && document.activeElement.blur && document.activeElement.blur();
+    ok(tabKey(document.body), 'Tab is taken');
+    const note = q('#unread-note');
+    await until(() => note.textContent === 'No unread chats' && note.classList.contains('is-shown'), 2000, 'the note');
+    ok(unreadMenu().hidden && note.getAttribute('role') === 'status' && note.getAttribute('aria-live') === 'polite', 'a polite status');
+    tab.click();
+    ok(unreadMenu().hidden, 'the tab shows the note too');
+    await until(() => !note.classList.contains('is-shown') && note.textContent === '', 4000, 'the note fades');
+  }
+  async function task26Desktop() {
+    await step('task #26: Tab or the active Chats tab opens the Unread list: order, keys, live rows, mention jump, empty note', async () => {
+      await task26Checks(false);
+    });
+  }
+  async function task26Mobile() {
+    await step('mobile: task #26 a tap on the active Chats tab opens the Unread list, 44 px rows, a row opens the thread', async () => {
+      await task26Checks(true);
+    });
+  }
+
   async function stage5eMobile() {
     await step('mobile: reaction pills and quick actions are 44 px; a tap on a bubble shows them', async () => {
       await openKimiTail();
@@ -1147,15 +1276,22 @@
         && jumped() && Number(jumped().dataset.msgId) === firstId, 5000, 'jumped from the switcher');
     });
     await step('keyboard: Tab never moves focus between controls or out of fields; F opens Search chat', async () => {
-      const tab = q('.tab[data-tab="chats"]');
-      tab.focus();
-      ok(tabKey(tab) && tabKey(tab, true) && document.activeElement === tab, 'toolbar tab');
-      const seg = q('.seg-btn');
-      seg.focus();
-      ok(tabKey(seg) && document.activeElement === seg, 'sidebar control');
-      const action = q('#messages .msg-foot button');
-      action.focus();
-      ok(tabKey(action) && document.activeElement === action, 'message action button');
+      // Shift+Tab stays put; Tab opens the Unread quick list (Task #26) or its note, and Escape comes back.
+      const stays = (el, label) => {
+        el.focus();
+        ok(tabKey(el, true) && document.activeElement === el, label + ': Shift+Tab');
+        ok(tabKey(el), label + ': Tab is taken');
+        const menu = q('#unread-menu');
+        if (!menu.hidden) {
+          ok(menu.contains(document.activeElement), label + ': Tab opens the Unread list, never the next control');
+          ok(tabKey(document.activeElement) && menu.contains(document.activeElement), label + ': Tab is inert inside it');
+          key(document.activeElement, 'Escape');
+        }
+        ok(menu.hidden && document.activeElement === el, label + ': focus is back');
+      };
+      stays(q('.tab[data-tab="chats"]'), 'toolbar tab');
+      stays(q('.seg-btn'), 'sidebar control');
+      stays(q('#messages .msg-foot button'), 'message action button');
       const body = q('#compose-body');
       typeIn(body, 'draft');
       ok(tabKey(body) && document.activeElement === body && body.value === 'draft', 'the message box keeps focus, no tab character');
@@ -2382,6 +2518,7 @@
     await stage5eDesktop();
     await task21Desktop();
     await stage5dDesktop();
+    await task26Desktop();
     await step('reconnect banner appears on SSE loss and clears on reconnect', async () => {
       await until(() => q('#live').classList.contains('on'), 4000, 'live');
       await fetch('/__qa/drop-sse');
@@ -2644,7 +2781,7 @@
     R.viewport = [window.innerWidth, window.innerHeight];
     R.theme = document.getElementById('themeToggle').getAttribute('aria-checked') === 'true' ? 'dark' : 'light';
     try { localStorage.clear(); } catch (_e) { /* ignore */ }
-    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); await stage5eMobile(); await stage5dMobile(); await task21Mobile(); } else await desktop();
+    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); await stage5eMobile(); await stage5dMobile(); await task21Mobile(); await task26Mobile(); } else await desktop();
     const out = document.createElement('pre');
     out.id = 'lyra-qa';
     out.textContent = JSON.stringify(R);

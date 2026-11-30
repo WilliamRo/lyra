@@ -465,6 +465,22 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .ctx-item[aria-disabled="true"]:hover { background: transparent; }
 .ctx-sep { height: 1px; background: var(--line); margin: .25rem .3rem; }
 .ctx-empty { font-size: .8rem; color: var(--muted); padding: .2rem .65rem .4rem; }
+/* Task #26: the Unread quick list under the Chats tab, and its "No unread chats" note. */
+.unread-menu { width: min(22rem, calc(100vw - 16px)); max-height: min(70vh, 30rem); overflow-y: auto; overscroll-behavior: contain; }
+.um-head { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; padding: .25rem .65rem .3rem;
+  font-size: .74rem; font-weight: 600; color: var(--muted); }
+.um-hint { font-weight: 400; font-size: .7rem; }
+.unread-menu .um-row { gap: .6rem; min-height: 44px; padding: .4rem .55rem; }
+.um-text { display: grid; flex: 1; min-width: 0; gap: 1px; }
+.um-title { font-weight: 600; font-size: .86rem; color: var(--text); }
+.um-excerpt { font-size: .78rem; font-weight: 400; color: var(--muted); }
+.um-counts { display: inline-flex; align-items: center; gap: .25rem; flex: none; }
+.unread-note { position: fixed; z-index: 61; margin: 0; padding: .4rem .75rem; font-size: .84rem; color: var(--text);
+  background: var(--raised); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow-float);
+  opacity: 0; pointer-events: none; transition: opacity .25s ease-out; }
+.unread-note:empty { padding: 0; border: 0; box-shadow: none; }
+.unread-note.is-shown { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .unread-note { transition: none; } }
 
 /* Compact pager: "< 1/N >". */
 .pager { display: inline-flex; align-items: center; gap: 2px; flex: none; }
