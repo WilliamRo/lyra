@@ -2550,24 +2550,40 @@ function threadVisible() {
 function maybeMarkRead() {
   const c = S.conv && S.conv.id != null ? S.convs.find((x) => x.id === S.conv.id) : null;
   if (!c || !threadVisible() || document.visibilityState !== 'visible' || !document.hasFocus()) return;
-  if (S.win.hasAfter || S.msgsConvId !== c.id) return;      // an older window: the newest messages are not on screen
-  if (S.win.cached || S.win.replacing) return;              // the visible tail must belong to the committed window
+  if (S.msgsConvId !== c.id || S.win.cached || S.win.replacing) return;
   const box = $('messages');
-  if (box.scrollHeight - box.scrollTop - box.clientHeight > 48) return;
-  const latest = S.msgs.length ? S.msgs[S.msgs.length - 1].id : 0;
-  if (!latest || latest <= (c.last_read_message_id || 0)) return;
-  if (S.readInFlight[c.id] === latest) return;
-  S.readInFlight[c.id] = latest;
+  // A mention jump reads through its target, even if the entire thread fits on screen.
+  const limit = S.conv.mentionReadLimit;
+  const through = limit ?? lastMsgId();
+  if (!through || through <= (c.last_read_message_id || 0) || S.readInFlight[c.id] === through) return;
+  if (limit != null) {
+    const node = msgNode(limit);
+    if (!node) return;
+    const target = node.getBoundingClientRect(), view = box.getBoundingClientRect();
+    if (target.bottom <= view.top || target.top >= view.bottom) return;
+  } else if (S.win.hasAfter || box.scrollHeight - box.scrollTop - box.clientHeight > 48) return;
+  S.readInFlight[c.id] = through;
   // The list can already know about a message newer than this transcript snapshot.
-  if (!c.last || c.last.id <= latest) {
+  if (!c.last || c.last.id <= through) {
     c.unread_count = 0;
     c.unread_mention_count = 0;
     c.first_unread_mention_id = null;
   }
-  c.last_read_message_id = latest;
+  c.last_read_message_id = through;
   renderConvList(); renderTitle(); renderAgents();
-  api('POST', `/api/v1/conversations/${c.id}/read`, { last_read_message_id: latest })
-    .catch(() => { delete S.readInFlight[c.id]; schedule({ convs: true }); });
+  api('POST', `/api/v1/conversations/${c.id}/read`, { last_read_message_id: through })
+    .then(() => { if (limit != null) schedule({ convs: true }); })
+    .catch(() => {
+      if (S.readInFlight[c.id] === through) delete S.readInFlight[c.id];
+      schedule({ convs: true });
+    });
+}
+
+function resumeThreadReads() {
+  if (S.conv && S.conv.mentionReadLimit != null && !S.win.replacing) {
+    S.conv.mentionReadLimit = null;
+    maybeMarkRead();
+  }
 }
 
 document.addEventListener('visibilitychange', maybeMarkRead);
@@ -2681,6 +2697,7 @@ async function openConv(id, opts) {
   // Tapping the same conversation again after going back must reopen it on phones.
   if (o.user && !mqWide.matches && S.view.mobileChatView !== 'thread') { S.view.mobileChatView = 'thread'; saveView(); }
   // Start the jump before showing the tab: a cached or previously visible tail cannot clear the mention.
+  if (o.user) S.conv.mentionReadLimit = mention;
   const jump = around != null ? loadWindow(B.aroundQuery(around), { jumpTo: around, propagate: !!o.propagate }) : null;
   if (o.user) setTab('chats');
   renderTabs();
@@ -2693,12 +2710,6 @@ async function openConv(id, opts) {
       const node = msgNode(mention);
       if (node && (document.activeElement === document.body || document.activeElement.closest('.conv-main'))) {
         node.focus({ preventScroll: true });   // the bubble is already a programmatic focus target
-      }
-      if (node && mention > (meta.last_read_message_id || 0)) {
-        // Reading an older mention advances only through that message. Later mentions stay unread.
-        try { await api('POST', `/api/v1/conversations/${id}/read`, { last_read_message_id: mention }); }
-        catch (e) { if (e.name !== 'AbortError') toast('Could not mark the mention as read.', 'bad'); }
-        schedule({ convs: true });
       }
     }
   }
@@ -2794,6 +2805,13 @@ async function loadWindow(query, opts) {
 
 function showLatest(opts) {
   return loadWindow(B.latestQuery(), { toBottom: true, propagate: !!(opts && opts.propagate) });
+}
+
+function refreshAfterSend(thread, readLimit) {
+  // While the send was in flight the owner may have opened another chat or the next mention.
+  if (!thread || S.conv !== thread || thread.mentionReadLimit !== readLimit) return;
+  thread.mentionReadLimit = null;
+  return reloadConv({ toBottom: true, latest: true });
 }
 
 // Refresh after events, sends and resyncs. At the live tail it re-reads the newest loaded messages
@@ -3177,7 +3195,7 @@ function questionsFor(m) {
 // Answers go back as a reply to the question message, so reply_to marks the card answered after a
 // reload. In a group chat the reply @mentions the asking agent: replies route by mention there.
 async function submitAnswers(m, spec, q, summary) {
-  const convId = S.conv ? S.conv.id : null;
+  const thread = S.conv, readLimit = thread?.mentionReadLimit;
   const group = B.isGroup(S.conv);
   const asker = m.sender && m.sender.kind === 'agent' && m.sender.handle ? m.sender.handle : null;
   const body = group && asker ? `@${asker} ${summary}` : summary;
@@ -3200,7 +3218,7 @@ async function submitAnswers(m, spec, q, summary) {
   q.shown = {};
   spec.questions.forEach((x) => { q.shown[x.id] = MOD.md.answerText(x, q.answers[x.id]); });
   try { if (await loadConvs()) renderConvList(); } catch (_e) { schedule({ convs: true }); }
-  if (S.conv && S.conv.id === convId) await reloadConv({ toBottom: true, latest: true });
+  await refreshAfterSend(thread, readLimit);
 }
 
 // --- group chats: per-recipient delivery ---------------------------------------------------
@@ -3477,6 +3495,7 @@ function focusRow(row) {
   if (!row) return;
   row.focus({ preventScroll: true });
   row.scrollIntoView({ block: 'nearest' });
+  if (S.conv?.mentionReadLimit != null && Number(row.dataset.msgId) > S.conv.mentionReadLimit) resumeThreadReads();
 }
 
 function focusComposer() {
@@ -3784,7 +3803,7 @@ function renderMessages(opts) {
     box.scrollTop = B.prependScrollTop(o.keepTop.beforeTop, o.keepTop.beforeHeight, box.scrollHeight);
   } else if (o.jumpTo != null && msgNode(o.jumpTo)) {
     scrollToMessage(o.jumpTo, { smooth: false });
-  } else if (tail && !o.keep && (o.toBottom || wasNear)) {
+  } else if (tail && !o.keep && (o.toBottom || (wasNear && S.conv.mentionReadLimit == null))) {
     box.scrollTop = box.scrollHeight;
     $('new-pill').hidden = true;
   } else {
@@ -3794,23 +3813,54 @@ function renderMessages(opts) {
   renderLatestPill();
   focusRestore(box, mark);
   rowFocusRestore(box, rowMark);
+  if (S.conv.scrollbarReadTop != null) S.conv.scrollbarReadTop = box.scrollTop;   // ignore this render's scroll
   maybeMarkRead();
 }
 
 $('messages').addEventListener('scroll', () => {
+  const top = $('messages').scrollTop;
+  if (S.conv?.scrollbarReadTop != null) {
+    if (top > S.conv.scrollbarReadTop) resumeThreadReads();
+    S.conv.scrollbarReadTop = S.conv.mentionReadLimit == null ? null : top;
+  }
   if (!S.viewFrame) S.viewFrame = requestAnimationFrame(() => { S.viewFrame = 0; noteView(); });
   if (nearBottom($('messages'))) { $('new-pill').hidden = true; maybeMarkRead(); }
   scheduleEdgeCheck();
 }, { passive: true });
 // A wheel at the very top (or bottom) of a short window scrolls nothing, so it fires no scroll event.
-$('messages').addEventListener('wheel', (ev) => { if (ev.deltaY) scheduleEdgeCheck(); }, { passive: true });
+$('messages').addEventListener('wheel', (ev) => {
+  if (ev.deltaY > 0 && !ev.ctrlKey) resumeThreadReads();
+  if (ev.deltaY) scheduleEdgeCheck();
+}, { passive: true });
+// A native scroll event also fires after rendering or focusing a message. Release the
+// mention limit only on a reader's forward gesture, including one on a non-scrolling thread.
+let touchStartY = null;
+$('messages').addEventListener('touchstart', (ev) => {
+  touchStartY = ev.touches.length === 1 ? ev.touches[0].clientY : null;
+}, { passive: true });
+$('messages').addEventListener('touchmove', (ev) => {
+  if (touchStartY != null && ev.touches.length === 1 && touchStartY - ev.touches[0].clientY > 8) resumeThreadReads();
+}, { passive: true });
+$('messages').addEventListener('keydown', (ev) => {
+  if (ev.defaultPrevented || isTyping(ev.target)) return;
+  if (['ArrowDown', 'PageDown', 'End'].includes(ev.key) || (ev.key === ' ' && !ev.shiftKey && ev.target === $('messages'))) {
+    resumeThreadReads();
+  }
+});
+// Native scrollbar clicks can start moving after pointerup. Wait for downward movement.
+$('messages').addEventListener('pointerdown', (ev) => {
+  const box = $('messages');
+  if (S.conv?.mentionReadLimit != null && ev.pointerType === 'mouse' && ev.button === 0
+    && ev.target === box && ev.offsetX >= box.clientWidth) S.conv.scrollbarReadTop = box.scrollTop;
+});
 $('new-pill').addEventListener('click', () => {
+  resumeThreadReads();
   const box = $('messages');
   box.scrollTo({ top: box.scrollHeight, behavior: reducedMotion() ? 'auto' : 'smooth' });
   $('new-pill').hidden = true;
   setTimeout(maybeMarkRead, 300);
 });
-$('latest-pill').addEventListener('click', () => { showLatest(); });
+$('latest-pill').addEventListener('click', () => { resumeThreadReads(); showLatest(); });
 
 function refreshLiveTimers() {
   if (!MOD.life) return;
@@ -4421,6 +4471,7 @@ function baseEntry(mode) {
 }
 
 async function sendEntry(entry) {
+  const thread = S.conv, readLimit = thread?.mentionReadLimit;
   entry.local = 'sending';
   S.sending = true;
   renderMessages({ toBottom: true });
@@ -4451,14 +4502,14 @@ async function sendEntry(entry) {
     S.sending = false;
     // The message is accepted; a failed list refresh must not turn it into "Not sent".
     try { if (await loadConvs()) renderConvList(); } catch (_e) { schedule({ convs: true }); }
-    if (sameConv && S.conv.id == null) {
+    if (sameConv && S.conv === thread && S.conv.id == null) {
       S.conv.id = r.message.conversation_id;
       S.conv.pendingTo = null;
       S.view.selectedConvId = S.conv.id;
       S.view.pendingAgentId = null;
       saveView();
     }
-    if (sameConv) await reloadConv({ toBottom: true, latest: true });
+    if (sameConv) await refreshAfterSend(thread, readLimit);
   } catch (e) {
     entry.local = 'send_failed';
     entry.local_error = e.status ? e.message : 'network error';

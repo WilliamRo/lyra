@@ -427,6 +427,58 @@ class WiredBoardTests(unittest.TestCase):
         finally:
           chrome.close()
 
+  def test_adjacent_mentions_in_a_short_chat_stop_at_the_first_until_user_action(self):
+    owner, agent = self.board.owner, self.board.agents['dario']
+    cid = self.board.project_conv
+    path = f'/api/v1/conversations/{cid}'
+    row = f'.conv-row[data-conv-id="{cid}"]'
+    button = f"document.querySelector('{row} .conv-main')"
+    badge = f"document.querySelector('{row} .mention-badge')"
+
+    for action in ('wheel', 'reply', 'next mention'):
+      with self.subTest(action=action):
+        owner.call('POST', path + '/read', {})
+        first, second = [agent.call('POST', path + '/messages', {'body': f'@owner {body}'})['message']['id']
+                         for body in ('first', 'second')]
+        chrome = Chrome().open_page(1440, 1400)
+        try:
+          qa_shots._start(chrome, self.proxy.base)
+          chrome.eval("__qa.tab('chats')")
+          chrome.wait_for(f"{badge} && {badge}.textContent === '@2'")
+          chrome.eval(f"{button}.focus(), true")
+          self.press(chrome, 'Enter', 'Enter', 13, '\r')
+          chrome.wait_for(f"document.activeElement.dataset.msgId === '{first}'", timeout=5)
+          chrome.wait_for(f"{badge} && {badge}.getAttribute('aria-label') === '1 unread mention of you'", timeout=5)
+
+          # Force a live transcript refresh while its tail fits on screen.
+          tail = agent.call('POST', path + '/messages', {'body': 'Ordinary follow-up'})['message']['id']
+          chrome.wait_for(f"""!!document.querySelector('#messages [data-msg-id="{tail}"]')""")
+          self.assertTrue(chrome.eval("(() => { const b=document.getElementById('messages');"
+                                      " return b.scrollHeight - b.scrollTop - b.clientHeight < 48; })()"))
+          next_unread = next(c for c in owner.call('GET', '/api/v1/conversations')['conversations'] if c['id'] == cid)
+          self.assertEqual((next_unread['last_read_message_id'], next_unread['first_unread_mention_id'],
+                            next_unread['unread_mention_count']), (first, second, 1))
+          self.assertEqual(chrome.eval(f'{badge}.textContent'), '@')
+
+          if action == 'wheel':
+            x, y = chrome.eval("(() => { const r=document.getElementById('messages').getBoundingClientRect();"
+                               " return [r.left+r.width/2,r.top+r.height/2]; })()")
+            chrome.send('Input.dispatchMouseEvent', {'type': 'mouseWheel', 'x': x, 'y': y, 'deltaX': 0, 'deltaY': 200})
+          elif action == 'reply':
+            chrome.eval("document.getElementById('compose-body').focus(), true")
+            chrome.send('Input.insertText', {'text': 'Read both, thanks.'})
+            chrome.eval("document.getElementById('compose-send').click(), true")
+          else:
+            chrome.eval(f"{button}.focus(), true")
+            self.press(chrome, 'Enter', 'Enter', 13, '\r')
+            chrome.wait_for(f"document.activeElement.dataset.msgId === '{second}'")
+          chrome.wait_for(f"!{badge}", timeout=5)
+          comparison = f'=== {second}' if action == 'next mention' else f'>= {tail}'
+          chrome.wait_for(f"""fetch('/api/v1/conversations').then(r => r.json()).then(r =>
+            r.conversations.find(c => c.id === {cid}).last_read_message_id {comparison})""", timeout=5)
+        finally:
+          chrome.close()
+
   def test_tab_never_moves_focus_except_to_pick_a_mention(self):
     chrome = Chrome().open_page(1440, 900)
     active = "(() => { const a = document.activeElement; return a ? (a.id || a.className || a.tagName) : null; })()"
