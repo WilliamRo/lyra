@@ -2191,6 +2191,15 @@ class WiredBoardTests(unittest.TestCase):
       # A tap on a bubble itself still shows its actions.
       tap(*chrome.eval(point.format("[...document.querySelectorAll('#messages .msg .msg-body')].find((x) => /Filler between/.test(x.textContent))")))
       chrome.wait_for(f"{shown} === 1", timeout=3)
+      # Keyboard on the touch layout (Sama's review): ArrowUp from the empty composer focuses the newest row, and
+      # that row's actions show with real geometry (the row itself is focused, not a descendant).
+      chrome.eval("document.querySelectorAll('#messages .msg.is-tools').forEach((m) => m.classList.remove('is-tools')), true")
+      chrome.eval("(() => { const b = document.getElementById('compose-body'); b.value = ''; b.focus(); return true; })()")
+      self.raw(chrome, 'ArrowUp', 'ArrowUp', 38)
+      chrome.wait_for("document.activeElement && document.activeElement.matches('#messages .msg[data-msg-id]')", timeout=3)
+      box = chrome.eval("(() => { const t = document.activeElement.querySelector(':scope > .bubble > .msg-tools');"
+                        " const r = t && t.getBoundingClientRect(); return t ? [getComputedStyle(t).display, r.width, r.height] : null; })()")
+      self.assertTrue(box and box[0] != 'none' and box[1] > 0 and box[2] > 0, f'the focused row shows its actions: {box}')
       self.assertEqual(chrome.console_problems(), [])
     finally:
       chrome.close()
