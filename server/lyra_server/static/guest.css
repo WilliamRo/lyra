@@ -10,6 +10,8 @@
 .guest-box fieldset {border:1px solid var(--line);border-radius:.5rem;margin:.8rem 0;padding:.6rem}
 .guest-box button,.guest-page button {margin:.18rem .25rem .18rem 0;min-height:2.75rem}
 .guest-box summary {cursor:pointer;padding:.5rem}.guest-box .grant-group {padding:.25rem .5rem}.grant-group label:not(:first-child) {margin-left:1rem}
+.grant-group label.check {display:flex;min-height:44px;margin-block:0;cursor:pointer;overflow-wrap:anywhere}
+.grant-group label.check input {flex:none;margin:0}
 .guest-box a {color:var(--link)}.guest-page #auth a {margin-left:.6rem}
 .guest-grid {display:grid;grid-template-columns:minmax(13rem,1fr) minmax(0,2.5fr);gap:1rem;align-items:start}
 .guest-tabs [aria-current=page],.guest-page #threads [aria-current=true] {color:var(--accent);border-color:var(--accent)}

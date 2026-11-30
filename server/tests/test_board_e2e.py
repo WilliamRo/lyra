@@ -92,8 +92,16 @@ class WiredBoardTests(unittest.TestCase):
               chrome.eval("[...document.querySelectorAll('#guest-admin-content button')].find(b=>b.textContent==='Cancel invitation').click()")
               chrome.wait_for("document.getElementById('guest-admin-status').textContent.includes('Invitation cancelled')")
               self.assertTrue(chrome.eval("document.getElementById('guest-admin-content').textContent.includes('Expired')"))
-            chrome.eval("[...document.querySelectorAll('#guest-admin-content form label')].find("
-                        f"l=>l.textContent.trim()==={json.dumps(task['title'])}).querySelector('input').click()")
+            self.assertTrue(chrome.eval("""[...document.querySelectorAll('#guest-admin-content form .grant-group label')].every(label => {
+              const box = label.control.getBoundingClientRect();
+              const text = label.querySelector('span').getBoundingClientRect();
+              return box.right <= text.left && text.left - box.right <= 12 &&
+                box.top < text.bottom && box.bottom > text.top && label.offsetHeight >= 44;
+            })"""))
+            grant_label = ("[...document.querySelectorAll('#guest-admin-content form .grant-group label')].find("
+                           f"l=>l.textContent.trim()==={json.dumps(task['title'])})")
+            chrome.eval(grant_label + ".querySelector('span').click()")
+            self.assertTrue(chrome.eval(grant_label + ".control.checked"))
             chrome.eval("document.querySelector('#guest-admin-content form button').click()")
             chrome.wait_for("document.querySelector('#guest-admin-status input')?.value")
             code = chrome.eval("document.querySelector('#guest-admin-status input').value")

@@ -17,7 +17,9 @@ window.LyraGuestAdmin = (() => {
     function choice(key, id, name) {
       const box = el('input'); box.type = 'checkbox';
       box.checked = (current[key] || []).includes(id); boxes.push({ box, key, id });
-      return label(name, box);
+      const row = el('label'); row.className = 'check';
+      row.append(box, el('span', name));
+      return row;
     }
     for (const p of projects) {
       const group = el('div'); group.className = 'grant-group';
