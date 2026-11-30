@@ -539,7 +539,9 @@ class WiredBoardTests(unittest.TestCase):
         for t in ('mousePressed', 'mouseReleased'):
           chrome.send('Input.dispatchMouseEvent', {'type': t, 'x': btn[0], 'y': btn[1], 'button': 'left', 'clickCount': 1})
         chrome.wait_for("document.getElementById('selfhost-status').textContent === 'Copied'", timeout=5)
-        self.assertEqual(chrome.eval("navigator.clipboard.readText()"), prompt)
+        # The OS clipboard stores line breaks its own way (CRLF on Windows); the copied text is the same.
+        copied = chrome.eval("navigator.clipboard.readText()")
+        self.assertEqual(copied.replace('\r\n', '\n'), prompt)
         problems = [p for p in chrome.console_problems() if '401' not in p]
         self.assertEqual(problems, [])
       finally:
