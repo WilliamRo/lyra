@@ -1264,7 +1264,8 @@ class SenateAndConsulTests(ServerCase):
     self.assertGreater(invites, pane)
     self.assertGreater(storage, pane)
     self.assertIn('Appoint Consul', html)
-    self.assertIn('Dismiss Consul', html)
+    self.assertIn('id="senate-seats"', html)            # Task #36: each seat has its own Dismiss, rendered per Consul
+    self.assertIn('id="senate-lede"', html)
 
   def test_single_consul_lifecycle_and_invite_authority(self):
     o = self.owner()
@@ -4159,9 +4160,13 @@ class StageFiveHSenateTests(ServerCase):
     first, second, third = (self.agent(o, h) for h in ('v12-first', 'v12-second', 'v12-third'))
     for c in self.api(o, 'GET', 'senate')['consuls']:
       self.api(o, 'DELETE', f"senate/consuls/{c['id']}")
-    self.api(o, 'POST', 'senate/consuls', {'principal_id': first.pid})
-    both = self.api(o, 'POST', 'senate/consuls', {'principal_id': second.pid})['consuls']
-    self.assertEqual([c['id'] for c in both], [first.pid, second.pid], 'the longest-serving first')
+    # Seat order is appointment order, even when the later appointee has the lower id and the clock has not
+    # moved (Sama's review): `consul` stays the first holder.
+    self.api(o, 'POST', 'senate/consuls', {'principal_id': second.pid})
+    r = self.api(o, 'POST', 'senate/consuls', {'principal_id': first.pid})
+    self.assertEqual(([c['id'] for c in r['consuls']], r['consul']['id']), ([second.pid, first.pid], second.pid),
+                     'the longest-serving first')
+    first, second = second, first
     self.assertEqual(self.api(o, 'POST', 'senate/consuls', {'principal_id': third.pid}, status=409)['error'],
                      'consul_limit_reached')
     for c in (first, second):            # leave the shared server as found: no Consul, no extra Senators

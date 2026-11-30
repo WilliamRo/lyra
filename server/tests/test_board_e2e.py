@@ -1640,6 +1640,29 @@ class WiredBoardTests(unittest.TestCase):
       self.assertEqual(chrome.eval("document.getElementById('senate-seats').textContent"), '1 of 2 Consul seats filled.')
       self.assertNotIn(gem, chrome.eval("[...document.querySelectorAll('#senate-agent option')].map((o) => +o.value)"),
                        'a sitting Consul is not offered again')
+      # 0. The Owner's choice survives an ordinary board refresh (Sama's review); a choice that becomes
+      #    ineligible clears to "Choose an agent" instead of jumping to someone else.
+      chrome.eval("(() => { window.__rc = 0; const o = window.renderConsul;"
+                  " window.renderConsul = function () { window.__rc++; return o.apply(this, arguments); }; return true; })()")
+      rerendered = lambda: chrome.eval("window.__rc")
+      chrome.eval(f"document.getElementById('senate-agent').value = '{kimi}', true")
+      n = rerendered()
+      self.board.agents['dario'].call('POST', f'/api/v1/conversations/{self.board.project_conv}/messages', {'body': 'an unrelated refresh'})
+      chrome.wait_for(f"window.__rc > {n}", timeout=8)
+      self.assertEqual(chrome.eval("document.getElementById('senate-agent').value"), str(kimi), 'the choice is kept')
+      dario = self.board.ids['dario']
+      chrome.eval(f"document.getElementById('senate-agent').value = '{dario}', true")
+      n = rerendered()
+      self.board.owner.call('POST', '/api/v1/senate/consuls', {'principal_id': dario})      # seated elsewhere
+      chrome.wait_for(f"window.__rc > {n} && JSON.stringify({seats}) === '[{gem},{dario}]'", timeout=8)
+      self.assertEqual(chrome.eval("document.getElementById('senate-agent').value"), '', 'an ineligible choice clears')
+      n = rerendered()
+      self.board.owner.call('DELETE', f'/api/v1/senate/consuls/{dario}')
+      self.board.owner.call('DELETE', f'/api/v1/senate/senators/{dario}')
+      chrome.wait_for(f"window.__rc > {n} && JSON.stringify({seats}) === '[{gem}]'", timeout=8)
+      self.assertEqual(chrome.eval("document.getElementById('senate-agent').value"), '')
+      chrome.eval("document.querySelector('#senate-form button[type=\"submit\"]').click(), true")
+      chrome.wait_for("document.getElementById('senate-error').textContent === 'Select an admitted agent to appoint.'", timeout=3)
       # i. Appoint Kimi from the form: Gem keeps the first seat.
       chrome.eval(f"(() => {{ document.getElementById('senate-agent').value = '{kimi}';"
                   " document.querySelector('#senate-form button[type=\"submit\"]').click(); return true; })()")
@@ -1664,6 +1687,13 @@ class WiredBoardTests(unittest.TestCase):
       self.assertFalse(chrome.eval("document.querySelector('#senate-form button[type=\"submit\"]').disabled"))
       self.assertEqual(chrome.eval("document.getElementById('senate-seats').textContent"), '1 of 2 Consul seats filled.')
       self.assertEqual(self.board.owner.call('GET', '/api/v1/senate')['consul']['id'], gem)
+      # iii. Against a server before schema v12 (no `consuls`): one seat, said plainly; with it taken, Appoint
+      #      waits for an explicit dismissal instead of silently replacing the Consul (Sama's review).
+      chrome.eval("(() => { delete S.board.consuls; renderConsul(); return true; })()")
+      self.assertTrue(chrome.eval("document.getElementById('senate-lede').textContent.startsWith('One admitted agent serves as Consul.')"))
+      self.assertTrue(chrome.eval("document.querySelector('#senate-form button[type=\"submit\"]').disabled"))
+      self.assertEqual(chrome.eval("document.getElementById('senate-seats').textContent"),
+                       'The Consul seat is taken. Dismiss the Consul to appoint another.')
       self.assertEqual(chrome.console_problems(), [])
     finally:
       chrome.close()

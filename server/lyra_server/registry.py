@@ -491,7 +491,11 @@ class RegistryMixin:
         if seated >= MAX_CONSULS:
           raise ApiError(409, 'consul_limit_reached',
                          f'both Consul seats are taken; dismiss a Consul before appointing another (at most {MAX_CONSULS})')
-        c.execute("UPDATE principals SET role='consul', consul_since=? WHERE id=?", (self.now(), principal_id))
+        # A new term starts strictly after every sitting one, so an equal or backward clock never reorders
+        # the holders (the first stays `consul` for older clients).
+        latest = c.execute("SELECT MAX(consul_since) FROM principals WHERE role='consul'").fetchone()[0]
+        since = self.now() if latest is None else max(self.now(), latest + 0.001)
+        c.execute("UPDATE principals SET role='consul', consul_since=? WHERE id=?", (since, principal_id))
         self.events.append(c, 'principal', id=principal_id, action='consul_appointed')
     self.events.notify()
     return self._consuls_payload()

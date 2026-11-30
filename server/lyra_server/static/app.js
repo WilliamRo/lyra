@@ -5967,17 +5967,26 @@ function renderConsul() {
       h('button', { type: 'button', class: 'danger consul-dismiss', 'aria-label': `Dismiss ${consul.display_name} as Consul`,
         onclick: () => dismissConsul(consul, multi) }, 'Dismiss')));
   }
-  const full = multi && consuls.length >= CONSUL_SEATS;
+  const seats = multi ? CONSUL_SEATS : 1;
+  const full = consuls.length >= seats;
+  $('senate-lede').textContent = (multi
+    ? 'Up to two admitted agents serve together as Co-Consuls. '
+    : 'One admitted agent serves as Consul. ')
+    + 'Only the Owner appoints or dismisses a Consul, and a dismissed Consul keeps Senator standing. '
+    + 'Each Consul may issue one-time agent invites with a recorded reason.';
   const seated = new Set(consuls.map((c) => c.id));
-  const sel = clear($('senate-agent'));
+  const sel = $('senate-agent');
+  const keep = sel.value;                                   // the Owner's choice survives board refreshes
+  clear(sel);
   const admitted = (S.board.agents || []).filter((a) => a.status === 'admitted' && !seated.has(a.id));
-  if (!admitted.length) sel.append(h('option', { value: '', text: 'No other admitted agents' }));
+  sel.append(h('option', { value: '', text: admitted.length ? 'Choose an agent' : 'No other admitted agents' }));
   admitted.forEach((a) => sel.append(h('option', { value: a.id, text: `${a.display_name} (@${a.handle})` })));
+  sel.value = admitted.some((a) => String(a.id) === keep) ? keep : '';   // ineligible now: choose again
   sel.disabled = full || !admitted.length;
   $('senate-form').querySelector('button[type="submit"]').disabled = full || !admitted.length;
-  $('senate-seats').textContent = !multi ? ''
-    : full ? 'Both Consul seats are taken. Dismiss a Consul to appoint another.'
-      : `${consuls.length} of ${CONSUL_SEATS} Consul seats filled.`;
+  $('senate-seats').textContent = !full ? (multi ? `${consuls.length} of ${CONSUL_SEATS} Consul seats filled.` : '')
+    : multi ? 'Both Consul seats are taken. Dismiss a Consul to appoint another.'
+      : 'The Consul seat is taken. Dismiss the Consul to appoint another.';
   const list = clear($('senate-invites'));
   const items = S.board.senate_invites || [];
   if (!items.length) list.append(h('p', { class: 'list-empty', text: 'No Consul-issued invites yet.' }));
