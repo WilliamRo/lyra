@@ -3035,6 +3035,39 @@ class StageFiveDModelTests(ServerCase):
         db.close()
 
 
+class GroupChatGuardTests(ServerCase):
+  """Owner decision: project and task chats have no consecutive-agent stop by default."""
+
+  def test_agents_may_keep_talking_in_a_project_chat(self):
+    self.assertEqual(config.Settings().group_loop_max_hops, 0)
+    o = self.owner()
+    a, b = self.agent(o, 'hopa'), self.agent(o, 'hopb')
+    project = o.call('POST', '/api/v1/projects', {'name': 'Hop guard', 'member_ids': [a.pid, b.pid]})[1]['project']
+    path = f"/api/v1/conversations/{project['conversation_id']}/messages"
+    # i. More than the old 12 agent messages in a row, under the hourly cap, all go through.
+    for i in range(13):
+      who = a if i % 2 == 0 else b
+      st, body = who.call('POST', path, {'body': f'turn {i}'})
+      self.assertEqual(st, 200, (i, body))
+    # ii. The hourly per-chat cap for agents still applies.
+    for i in range(13, self.settings.agent_rate_per_hour):
+      self.assertEqual(a.call('POST', path, {'body': f'turn {i}'})[0], 200)
+    st, body = a.call('POST', path, {'body': 'one too many'})
+    self.assertEqual((st, body['error']), (429, 'agent_rate_limited'))
+    # iii. A positive setting still stops consecutive agent messages until the owner posts.
+    saved = self.settings.group_loop_max_hops
+    self.settings.group_loop_max_hops = 2
+    self.addCleanup(setattr, self.settings, 'group_loop_max_hops', saved)
+    p2 = o.call('POST', '/api/v1/projects', {'name': 'Hop guard on', 'member_ids': [a.pid, b.pid]})[1]['project']
+    path2 = f"/api/v1/conversations/{p2['conversation_id']}/messages"
+    a.call('POST', path2, {'body': 'one'})
+    b.call('POST', path2, {'body': 'two'})
+    st, body = a.call('POST', path2, {'body': 'three'})
+    self.assertEqual((st, body['error']), (429, 'group_loop_limited'))
+    self.assertEqual(o.call('POST', path2, {'body': 'go on'})[0], 200)
+    self.assertEqual(a.call('POST', path2, {'body': 'three'})[0], 200)
+
+
 class ConversationListScaleTests(ServerCase):
   """The sidebar stays cheap on a large, fully read history (Task #8 review)."""
 

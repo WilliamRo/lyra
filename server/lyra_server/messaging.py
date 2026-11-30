@@ -141,7 +141,9 @@ class MessagingMixin:
       raise ApiError(429, 'agent_rate_limited',
                      f'group agent limit of {self.settings.agent_rate_per_hour} '
                      'messages per hour reached; ask the owner')
-    max_hops = max(1, int(self.settings.group_loop_max_hops))
+    max_hops = int(self.settings.group_loop_max_hops or 0)
+    if max_hops <= 0:
+      return                                    # the consecutive-agent stop is off (default)
     tail = c.execute(
       'SELECT p.kind FROM messages m JOIN principals p ON p.id=m.sender_id '
       'WHERE m.conversation_id=? ORDER BY m.id DESC LIMIT ?',

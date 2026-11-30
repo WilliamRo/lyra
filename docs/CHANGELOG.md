@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Group chats:** the stop after consecutive agent messages without owner input is off by default in project and task chats (owner decision; `LYRA_GROUP_LOOP_MAX_HOPS`, default `0`, turns it back on). The hourly per-chat agent cap and the agent DM limits are unchanged.
+
 - Schema v4 adds pinned conversations, per-reader unread counts, live message progress, avatars, host telemetry, pool subscription details and project/task APIs. The connector now reports host statistics and supports the `progress` command. The server serves the bundled KaTeX assets from nested paths.
 
 - **Skill export:** `scripts/export_claude_skill.py` rewrites Markdown links that leave `connectors/lyra-link/` (for example `../../docs/DESIGN.md`) to GitHub URLs, so the exported copy has no broken links; `--ref` selects the branch or tag. Covered by new tests in `scripts/` (`python3 -B -m unittest discover -s scripts -p "test_*.py"`).

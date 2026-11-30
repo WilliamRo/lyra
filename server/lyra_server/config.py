@@ -115,7 +115,9 @@ class Settings:
   event_retention_days: int = 30
   agent_rate_per_hour: int = 20
   consumer_stale_sec: int = 60
-  group_loop_max_hops: int = 12
+  # Project and task chats: stop after this many consecutive agent messages until the owner posts.
+  # 0 (the default, the owner's choice) turns the stop off; agent_rate_per_hour still caps each chat.
+  group_loop_max_hops: int = 0
   servers_file: str = ''
   backup_keep: int = 14
   login_max_failures: int = 5
