@@ -255,9 +255,13 @@ function renderBody(text, opts) {
 }
 
 function avatar(p, size, opts) {
-  if (MOD.av) return MOD.av.el(p, size, opts || {});
-  return h('span', { class: 'avatar avatar-' + (size || 'md') + (opts && opts.shape === 'square' ? ' is-square' : ''),
-    'aria-hidden': 'true' }, (p && (p.display_name || p.handle) || '?').slice(0, 1).toUpperCase());
+  const el = MOD.av ? MOD.av.el(p, size, opts || {})
+    : h('span', { class: 'avatar avatar-' + (size || 'md') + (opts && opts.shape === 'square' ? ' is-square' : ''),
+      'aria-hidden': 'true' }, (p && (p.display_name || p.handle) || '?').slice(0, 1).toUpperCase());
+  // An agent's avatar anywhere on the board opens its agent menu on right-click (William's request).
+  // Project people carry no kind, so tag every non-owner avatar; the right-click resolves it against admitted agents.
+  if (p && p.kind !== 'owner' && p.id != null && el && el.setAttribute) el.setAttribute('data-agent-avatar-id', String(p.id));
+  return el;
 }
 
 // Task #24: a project's avatar is a rounded square (people stay round). Until the owner picks one it shows
@@ -1846,10 +1850,10 @@ async function setHold(a, hold) {
 
 // --- Stage 5C: edit an agent's name and avatar --------------------------------------------------
 
-function openAgentMenu(ev, a) {
+function openAgentMenu(ev, a, anchor) {
   ev.preventDefault();
   closeHostMenu(false);
-  const r = ev.currentTarget.getBoundingClientRect();
+  const r = (anchor || ev.currentTarget).getBoundingClientRect();
   const fromKeys = ev.type === 'keydown' || !ev.clientX;
   const menu = clear($('agent-menu'));
   menu.append(
@@ -1887,6 +1891,18 @@ $('agent-menu').addEventListener('keydown', (ev) => {
   else if (ev.key === 'ArrowUp') { ev.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
 });
 document.addEventListener('pointerdown', (ev) => { if (!ev.target.closest('#agent-menu')) closeAgentMenu(false); });
+// Right-click (or a long press) on an agent's avatar anywhere opens the same agent menu as its card: "Message <name>"
+// opens the DM. Capture phase, so a sender's avatar in a thread opens the agent menu, not the message menu. The card
+// itself keeps its own handler, and a revoked or unknown agent gets the browser's menu.
+document.addEventListener('contextmenu', (ev) => {
+  const el = ev.target.closest && ev.target.closest('[data-agent-avatar-id]');
+  if (!el || el.closest('.agent-row')) return;
+  const a = (S.board && S.board.agents || []).find((x) => String(x.id) === el.getAttribute('data-agent-avatar-id'));
+  if (!a || a.status !== 'admitted') return;
+  ev.stopPropagation();
+  closeMsgMenu(false);
+  openAgentMenu(ev, a, el);
+}, true);
 
 // The dialog edits a draft; the preview is the real avatar renderer on the draft. Pictures upload at
 // once (the server stores them and answers with their URL; no local data: or blob: preview, so the

@@ -1823,6 +1823,37 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_right_click_on_an_agent_avatar_in_a_thread_offers_its_dm(self):
+    # William's request: an agent's avatar anywhere (here a sender's avatar in a task chat) opens the agent menu on
+    # right-click, and "Message <name>" opens the DM. The message menu stays closed.
+    chrome = Chrome().open_page(1440, 900)
+    def click(x, y, button='left'):
+      for t in ('mousePressed', 'mouseReleased'):
+        chrome.send('Input.dispatchMouseEvent', {'type': t, 'x': x, 'y': y, 'button': button, 'clickCount': 1})
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                      timeout=20)
+      self.open_chat(chrome, 'CSP style-src-attr', "!!document.querySelector('#messages .msg [data-agent-avatar-id]')")
+      x, y = chrome.eval("(() => { const els = [...document.querySelectorAll('#messages .msg [data-agent-avatar-id]')];"
+                         " const a = els[els.length - 1]; a.scrollIntoView({ block: 'center' }); const r = a.getBoundingClientRect();"
+                         " return [r.left + r.width / 2, r.top + r.height / 2]; })()")
+      self.assertTrue(chrome.eval(f"!!document.elementFromPoint({x}, {y}).closest('[data-agent-avatar-id]')"),
+                      'the avatar is what the pointer hits')
+      click(x, y, 'right')
+      chrome.wait_for("!document.getElementById('agent-menu').hidden", timeout=3)
+      self.assertTrue(chrome.eval("document.getElementById('msg-menu').hidden"), 'the message menu stays closed')
+      label = chrome.eval("document.querySelector('#agent-menu [data-act=\"message\"]').textContent")
+      self.assertTrue(label.startswith('Message '), label)
+      name = label[len('Message '):]
+      click(*chrome.eval("(() => { const r = document.querySelector('#agent-menu [data-act=\"message\"]').getBoundingClientRect();"
+                         " return [r.left + r.width / 2, r.top + r.height / 2]; })()"))
+      chrome.wait_for(f"document.getElementById('agent-menu').hidden && !document.getElementById('conv-header').textContent.includes('CSP style-src-attr')"
+                      f" && document.getElementById('conv-header').textContent.includes({json.dumps(name)})", timeout=6)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_sending_from_an_older_window_returns_to_the_live_tail(self):
     chrome = Chrome().open_page(1440, 900)
     msgs = "document.querySelectorAll('#messages .msg:not(.live)')"
