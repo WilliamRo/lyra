@@ -129,6 +129,7 @@ def h_senate_get(ctx):
       **ctx.app._consuls_payload(),
       'senators': ctx.app.senators_view(),
       'role_policies': ctx.app.role_policies(ROLE_TIERS),
+      'role_badges': ctx.app.role_badges(),
       'invites': [i for i in ctx.app.list_invites()
                   if i.get('issued_by') and i['issued_by']['kind'] == 'agent'],
     }
@@ -173,6 +174,21 @@ def h_senator_remove(ctx, pid):
   if len(pid) > 19 or int(pid) >= 2**63:
     raise ApiError(422, 'bad_principal', 'principal_id is outside the supported range')
   return ctx.app.set_senator(int(pid), False)
+
+
+@route('GET', r'/api/v1/senate/role-badges', ADMIN_API)
+def h_role_badges(ctx):
+  return {'role_badges': ctx.app.role_badges()}
+
+
+@route('PUT', r'/api/v1/senate/role-badges/([^/]+)', ADMIN_API)
+def h_role_badge_save(ctx, role):
+  return ctx.app.save_role_badge(role, ctx.body())
+
+
+@route('DELETE', r'/api/v1/senate/role-badges/([^/]+)', ADMIN_API)
+def h_role_badge_reset(ctx, role):
+  return ctx.app.save_role_badge(role)
 
 
 @route('GET', r'/api/v1/senate/roles', ADMIN_API)

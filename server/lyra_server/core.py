@@ -203,6 +203,7 @@ class Lyra(AccountsMixin, RegistryMixin, MessagingMixin, AttachmentMixin, Projec
       consuls = self.consul_views()        # Task #36: up to two, the longest-serving first
       senators = [agent for agent in agents if agent['status'] == 'admitted' and agent['role'] in ('senator', 'consul')]
       role_policies = self.role_policies(ROLE_TIERS)
+      role_badges = self.role_badges()
       projects = self.projects_view()
       pools = [pool for provider in self.usage_view() for pool in provider['pools']]
       last_event_id = self.events.latest_id()
@@ -226,6 +227,7 @@ class Lyra(AccountsMixin, RegistryMixin, MessagingMixin, AttachmentMixin, Projec
       'now': now, 'version': __version__,
       'owner': {'id': owner['id'], 'display_name': owner['display_name'], 'avatar': loads(owner['avatar'])} if owner else None,
       'consul': consuls[0] if consuls else None, 'consuls': consuls, 'senators': senators, 'role_policies': role_policies,
+      'role_badges': role_badges,
       'agents': agents, 'hosts': [hosts[key] for key in sorted(hosts)], 'projects': projects,
       'invites': [i for i in all_invites if i['state'] == 'open'],
       'senate_invites': [i for i in all_invites if i.get('issued_by') and i['issued_by']['kind'] == 'agent'],

@@ -38,9 +38,16 @@
   // Task #27: the roles with a mark, each glyph drawn in a 12 x 12 box: a crown for the Consul, a portico
   // (the Senate's columns) for a Senator. Colours live in avatar.css.
   var ROLES = {
-    consul: { label: 'Consul', path: 'M1.2 3.4 4 5.9 6 2.1l2 3.8 2.8-2.5-.8 6.5H2z' },
-    senator: { label: 'Senator', path: 'M6 1.3 11 4.3H1zM2.2 5.2h1.7v3.5H2.2zm2.95 0h1.7v3.5h-1.7zm2.95 0h1.7v3.5H8.1zM1.3 9.4h9.4v1.5H1.3z' },
+    consul: { label: 'Consul', glyph: 'crown' },
+    senator: { label: 'Senator', glyph: 'portico' },
   };
+  var BADGE_PATHS = {
+    crown: 'M1.2 3.4 4 5.9 6 2.1l2 3.8 2.8-2.5-.8 6.5H2z',
+    portico: 'M6 1.3 11 4.3H1zM2.2 5.2h1.7v3.5H2.2zm2.95 0h1.7v3.5h-1.7zm2.95 0h1.7v3.5H8.1zM1.3 9.4h9.4v1.5H1.3z',
+    star: 'M6 .7 7.6 4l3.6.5-2.6 2.6.6 3.6L6 9l-3.2 1.7.6-3.6L.8 4.5 4.4 4z',
+    shield: 'M6 .8 10.5 2.4v3.1c0 2.8-2.1 4.7-4.5 5.8-2.4-1.1-4.5-3-4.5-5.8V2.4z',
+  };
+  var roleBadges = {};
   var SVG_NS = 'http://www.w3.org/2000/svg';
   var HEX_RE = /^#[0-9a-fA-F]{6}$/;
   // The same rule as the server (registry.AVATAR_IMAGE_RE): shipped pictures under /static/avatars/ and
@@ -131,7 +138,28 @@
   }
 
   // The coin: decorative inside the avatar (the avatar's own name carries the role), with a tooltip.
-  function roleMark(doc, role) {
+  function paintBadge(mark, role, badge) {
+    var cfg = badge || {};
+    var glyph = Object.prototype.hasOwnProperty.call(BADGE_PATHS, cfg.glyph) ? cfg.glyph : ROLES[role].glyph;
+    mark.querySelector('path').setAttribute('d', BADGE_PATHS[glyph]);
+    ['face', 'ink', 'rim'].forEach(function (key) {
+      var prop = '--role-' + key;
+      if (typeof cfg[key] === 'string' && HEX_RE.test(cfg[key])) mark.style.setProperty(prop, cfg[key]);
+      else mark.style.removeProperty(prop);
+    });
+  }
+
+  function setRoleBadges(badges, doc) {
+    badges = badges || {};
+    if (JSON.stringify(badges) === JSON.stringify(roleBadges)) return;
+    roleBadges = badges;
+    (doc || root.document).querySelectorAll('[data-role-badge]').forEach(function (mark) {
+      var role = mark.getAttribute('data-role-badge');
+      paintBadge(mark, role, roleBadges[role]);
+    });
+  }
+
+  function roleMark(doc, role, preview) {
     var mark = doc.createElement('span');
     mark.className = 'avatar-role is-' + role;
     mark.title = ROLES[role].label;
@@ -140,10 +168,11 @@
     svg.setAttribute('aria-hidden', 'true');
     svg.setAttribute('focusable', 'false');
     var path = doc.createElementNS(SVG_NS, 'path');
-    path.setAttribute('d', ROLES[role].path);
     path.setAttribute('fill', 'currentColor');
     svg.appendChild(path);
     mark.appendChild(svg);
+    if (!preview) mark.setAttribute('data-role-badge', role);
+    paintBadge(mark, role, preview || roleBadges[role]);
     return mark;
   }
 
@@ -208,7 +237,7 @@
     }
     if (role) {
       n.setAttribute('data-role', role);
-      n.appendChild(roleMark(doc, role));
+      n.appendChild(roleMark(doc, role, o.badgePreview));
     }
     var name = role ? (o.label ? o.label + ', ' : '') + ROLES[role].label : o.label;
     if (name) {
@@ -261,5 +290,7 @@
     hash: fnv1a,
     imagePath: imagePath,
     roleLabel: roleLabel,
+    setRoleBadges: setRoleBadges,
+    badgeGlyphs: Object.keys(BADGE_PATHS),
   };
 })(typeof window !== 'undefined' ? window : globalThis);

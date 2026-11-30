@@ -1414,3 +1414,9 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
   .msg.is-jump-target > .bubble { animation: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent); }
   .task.is-jump-target { animation: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent); }
 }
+
+
+#role-badge-form { display: grid; gap: .75rem; }
+#role-badge-form .form-row { flex-wrap: wrap; }
+#badge-colors input[type="color"] { width: 3rem; height: 2.25rem; padding: .2rem; cursor: pointer; }
+#badge-preview { display: inline-flex; padding: .25rem; align-self: center; }

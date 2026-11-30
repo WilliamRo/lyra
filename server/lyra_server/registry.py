@@ -27,6 +27,9 @@ RESERVED_HANDLES = {'owner', 'admin', 'lyra', 'system'}
 ROLE_TIERS = ('member', 'senator', 'consul', 'owner')
 MAX_CONSULS = 2                    # Task #36: Co-Consuls, like the Republic's two
 POLICY_TEXT_LIMIT = 32768
+BADGE_DEFAULTS = {'consul': 'crown', 'senator': 'portico'}
+BADGE_GLYPHS = ('crown', 'portico', 'star', 'shield')
+BADGE_COLORS = ('face', 'ink', 'rim')
 
 
 def is_senator(actor):
@@ -376,6 +379,37 @@ class RegistryMixin:
     return [self.invite_view(r) for r in rows]
 
   # --- senate & consul -----------------------------------------------------
+
+  def role_badges(self):
+    badges = {r: {'glyph': g, **dict.fromkeys(BADGE_COLORS)} for r, g in BADGE_DEFAULTS.items()}
+    for row in self.db.all('SELECT role, glyph, face, ink, rim FROM role_badges'):
+      badges[row['role']] = {k: row[k] for k in ('glyph', *BADGE_COLORS)}
+    return badges
+
+  def save_role_badge(self, role, data=None):
+    if role not in BADGE_DEFAULTS:
+      raise ApiError(422, 'bad_badge_role', 'only Consul and Senator have role badges')
+    colors = {}
+    if data is not None:
+      if not isinstance(data, dict) or set(data) != {'glyph', *BADGE_COLORS} or data['glyph'] not in BADGE_GLYPHS:
+        raise ApiError(422, 'bad_role_badge', 'choose a supported glyph and provide face, ink and rim')
+      for key in BADGE_COLORS:
+        value = data[key]
+        if value is not None and (not isinstance(value, str) or not re.fullmatch(r'#[0-9a-fA-F]{6}', value)):
+          raise ApiError(422, 'bad_role_badge', f'{key} must be a six-digit hex color or null for the theme')
+        colors[key] = value.lower() if value is not None else None
+    with self.db.tx() as c:
+      if data is None:
+        c.execute('DELETE FROM role_badges WHERE role=?', (role,))
+      else:
+        c.execute('INSERT INTO role_badges(role,glyph,face,ink,rim) VALUES(?,?,?,?,?) '
+                  'ON CONFLICT(role) DO UPDATE SET glyph=excluded.glyph, face=excluded.face, '
+                  'ink=excluded.ink, rim=excluded.rim', (role, data['glyph'], *colors.values()))
+      self.events.append(c, 'role_badge', role=role)
+      result = self.role_badges()
+    self.events.notify()
+    return {'role_badges': result}
+
 
   def senators_view(self):
     return [self.agent_view(p) for p in self.db.all(

@@ -11,7 +11,7 @@ import sqlite3
 import threading
 
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 
 def _schema_sql():
@@ -231,6 +231,11 @@ class Database:
           "WHERE role='consul' AND consul_since IS NULL;"
           "UPDATE meta SET value='12' WHERE key='schema_version'; COMMIT;")
         v = 12
+      if v == 12:
+        # Role badge overrides are additive. No row means use the original theme colors and glyph.
+        self.conn.executescript(
+          'BEGIN;' + _schema_sql() + "UPDATE meta SET value='13' WHERE key='schema_version'; COMMIT;")
+        v = 13
       if v > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {v} is newer than this server ({SCHEMA_VERSION})')
 

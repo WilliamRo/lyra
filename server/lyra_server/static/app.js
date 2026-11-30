@@ -515,6 +515,7 @@ function applyTheme() {
   t.setAttribute('aria-checked', String(dark));
   t.title = dark ? 'Dark theme (switch to light)' : 'Light theme (switch to dark)';
   t.querySelector('.sr-only').textContent = 'Dark theme';
+  if (S.board) renderRoleBadges();
 }
 
 $('themeToggle').addEventListener('click', () => {
@@ -651,6 +652,7 @@ async function loadBoard() {
   if (seq <= v.committed) return false;
   v.committed = seq;
   S.board = board;
+  if (MOD.av && MOD.av.setRoleBadges) MOD.av.setRoleBadges(board.role_badges);
   if (S.lastEventId == null && board.last_event_id != null) S.lastEventId = String(board.last_event_id);
   return true;
 }
@@ -764,7 +766,7 @@ function invalidate(flags) {
 // --- SSE: cursor seeded from /board, reset reloads, tick watchdog, reconnect banner --------
 
 const EVENT_TYPES = ['presence', 'principal', 'invite', 'pool', 'host', 'project', 'message', 'message_state',
-  'message_progress', 'reaction', 'conversation', 'server', 'role_policy', 'reset', 'tick'];
+  'message_progress', 'reaction', 'conversation', 'server', 'role_policy', 'role_badge', 'reset', 'tick'];
 
 function stopEvents() {
   if (S.es) { S.es.close(); S.es = null; }
@@ -5793,6 +5795,7 @@ function listRow(...kids) { return h('div', { class: 'list-row' }, ...kids); }
 function renderSenate() {
   if (!S.board) return;
   renderSenateTabs();
+  renderRoleBadges();
   syncGovNav();
   renderConsul();
   renderSenators();
@@ -5801,6 +5804,87 @@ function renderSenate() {
   renderAdmin();
   renderStorage(S.board.server_storage);
 }
+
+// Role badge edits stay in the preview until the owner saves them.
+const BADGE_FIELDS = { face: 'Face color', ink: 'Glyph color', rim: 'Edge color' };
+const badgeDrafts = new Map();
+let badgeFormKey = '';
+let savingBadge = false;
+
+function renderRoleBadges() {
+  const badges = S.board && S.board.role_badges;
+  $('role-badge-section').hidden = !badges || !MOD.av || !MOD.av.setRoleBadges;
+  if ($('role-badge-section').hidden) return;
+  const role = $('badge-role').value;
+  const draft = badgeDrafts.get(role) || badges[role];
+  const key = JSON.stringify([role, draft, badges[role], savingBadge, effectiveTheme()]);
+  if (key === badgeFormKey) return;
+  badgeFormKey = key;
+  const glyph = $('badge-glyph');
+  if (!glyph.options.length) {
+    for (const value of MOD.av.badgeGlyphs) glyph.append(h('option', { value, text: value[0].toUpperCase() + value.slice(1) }));
+    for (const [name, label] of Object.entries(BADGE_FIELDS)) {
+      const input = h('input', { id: 'badge-' + name, type: 'color', 'data-color': name });
+      $('badge-colors').append(h('label', {}, label, input));
+    }
+  }
+  glyph.value = draft.glyph;
+  const preview = MOD.av.el({ display_name: MOD.av.roleLabel(role), role }, 'lg',
+    { label: 'Badge preview', badgePreview: draft });
+  $('badge-preview').replaceChildren(preview);
+  const mark = preview.querySelector('.avatar-role');
+  // Resolve the actual light/dark CSS defaults for colors the owner has not overridden.
+  const sample = h('span', { 'aria-hidden': true });
+  mark.append(sample);
+  const ctx = document.createElement('canvas').getContext('2d');
+  for (const name of Object.keys(BADGE_FIELDS)) {
+    sample.style.color = 'var(--role-' + name + ')';
+    ctx.fillStyle = getComputedStyle(sample).color;
+    $('badge-' + name).value = draft[name] || ctx.fillStyle;
+  }
+  sample.remove();
+  for (const field of $('role-badge-form').elements) field.disabled = savingBadge;
+  $('badge-save').disabled = savingBadge || !badgeDrafts.has(role);
+}
+
+$('badge-role').addEventListener('change', () => {
+  $('badge-feedback').textContent = '';
+  renderRoleBadges();
+});
+$('role-badge-form').addEventListener('input', (ev) => {
+  const field = ev.target;
+  const name = field.id === 'badge-glyph' ? 'glyph' : field.dataset.color;
+  if (!name || savingBadge) return;
+  const role = $('badge-role').value;
+  const saved = S.board.role_badges[role];
+  const draft = { ...(badgeDrafts.get(role) || saved), [name]: field.value };
+  if (Object.keys(saved).every((k) => saved[k] === draft[k])) badgeDrafts.delete(role);
+  else badgeDrafts.set(role, draft);
+  $('badge-feedback').textContent = '';
+  renderRoleBadges();
+});
+
+async function saveRoleBadge(reset) {
+  const role = $('badge-role').value;
+  if (savingBadge || (!reset && !badgeDrafts.has(role))) return;
+  savingBadge = true;
+  renderRoleBadges();
+  try {
+    const path = '/api/v1/senate/role-badges/' + role;
+    if (reset) await api('DELETE', path);
+    else await api('PUT', path, badgeDrafts.get(role));
+    badgeDrafts.delete(role);
+    await loadBoard();
+    $('badge-feedback').textContent = reset ? 'Default badge restored.' : 'Badge saved.';
+  } catch (err) {
+    $('badge-feedback').textContent = err.message || 'Could not save the badge.';
+  } finally {
+    savingBadge = false;
+    renderRoleBadges();
+  }
+}
+$('role-badge-form').addEventListener('submit', (ev) => { ev.preventDefault(); saveRoleBadge(false); });
+$('badge-reset').addEventListener('click', () => saveRoleBadge(true));
 
 // --- Senate tabs: Governance and Servers (Servers hides when GET /servers answers 403) -----------
 

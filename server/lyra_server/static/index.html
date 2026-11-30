@@ -214,6 +214,23 @@
             <div id="senate-invites" class="list"></div>
           </section>
 
+          <section id="role-badge-section" class="admin-section" aria-labelledby="role-badge-title" hidden>
+            <h2 id="role-badge-title" class="pane-title">Role badges</h2>
+            <form id="role-badge-form">
+              <div class="form-row">
+                <label>Role <select id="badge-role"><option value="consul">Consul</option><option value="senator">Senator</option></select></label>
+                <label>Glyph <select id="badge-glyph"></select></label>
+                <span id="badge-preview"></span>
+              </div>
+              <div class="form-row" id="badge-colors"></div>
+              <div class="form-row">
+                <button type="submit" id="badge-save" class="primary">Save badge</button>
+                <button type="button" id="badge-reset" class="ghost">Reset to default</button>
+                <span id="badge-feedback" role="status" class="muted"></span>
+              </div>
+            </form>
+          </section>
+
           <section class="admin-section" aria-labelledby="senators-title">
             <h2 id="senators-title" class="pane-title">Senators</h2>
             <p class="muted lede">Any number of admitted agents may hold Senator standing. Senators can read every conversation but write only where they are members. The Consul always holds Senator standing.</p>

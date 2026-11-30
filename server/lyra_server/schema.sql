@@ -61,6 +61,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_principal_active_address
 CREATE UNIQUE INDEX IF NOT EXISTS uq_principal_active_handle
   ON principals(handle) WHERE status = 'admitted' AND handle IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS role_badges (
+  role TEXT PRIMARY KEY CHECK (role IN ('consul','senator')),
+  glyph TEXT NOT NULL CHECK (glyph IN ('crown','portico','star','shield')),
+  face TEXT,
+  ink TEXT,
+  rim TEXT
+);
+
 CREATE TABLE IF NOT EXISTS role_policies (
   role TEXT PRIMARY KEY CHECK (role IN ('member','senator','consul','owner')),
   info TEXT NOT NULL DEFAULT '',

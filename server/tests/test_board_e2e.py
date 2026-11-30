@@ -700,6 +700,48 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_role_badge_preview_save_theme_phone_reload_and_reset(self):
+    chrome = Chrome().open_page(1150, 820)
+    mark = "document.querySelector('#roster .avatar-role.is-consul')"
+    preview = "document.querySelector('#badge-preview .avatar-role')"
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("!!" + mark, timeout=20)
+      chrome.eval("document.querySelector('[data-tab=senate]').click(), true")
+      chrome.wait_for("document.getElementById('badge-glyph').options.length === 4", timeout=8)
+      default = chrome.eval(mark + ".querySelector('path').getAttribute('d')")
+      chrome.eval("""(() => {
+        for (const [id, value] of [['badge-glyph','shield'],['badge-face','#123456'],['badge-ink','#eeeeee']]) {
+          const el = document.getElementById(id); el.value = value; el.dispatchEvent(new Event('input', {bubbles:true}));
+        }
+        return true;
+      })()""")
+      self.assertNotEqual(chrome.eval(preview + ".querySelector('path').getAttribute('d')"), default)
+      self.assertEqual(chrome.eval(mark + ".querySelector('path').getAttribute('d')"), default)
+      chrome.eval("document.getElementById('badge-save').click(), true")
+      chrome.wait_for("document.getElementById('badge-feedback').textContent === 'Badge saved.'", timeout=8)
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for(mark + " && getComputedStyle(" + mark + ").backgroundColor === 'rgb(18, 52, 86)'", timeout=20)
+      for width in (1150, 360):
+        chrome.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': 820, 'deviceScaleFactor': 1,
+                                                          'mobile': width == 360})
+        for theme in ('dark', 'light'):
+          toggle = "document.getElementById('themeToggle')"
+          if chrome.eval(toggle + ".getAttribute('aria-checked')") != str(theme == 'dark').lower():
+            chrome.eval(toggle + ".click(), true")
+          chrome.eval("document.querySelector('[data-tab=senate]').click(), true")
+          self.assertEqual(chrome.eval("getComputedStyle(" + preview + ").color"), 'rgb(238, 238, 238)')
+          self.assertIn('Consul', chrome.eval(preview + ".parentNode.getAttribute('aria-label')"))
+          self.assertTrue(chrome.eval("document.getElementById('role-badge-form').scrollWidth <= "
+                                      "document.getElementById('role-badge-form').clientWidth + 1"))
+      chrome.eval("document.getElementById('badge-reset').click(), true")
+      chrome.wait_for("document.getElementById('badge-feedback').textContent === 'Default badge restored.'", timeout=8)
+      self.assertEqual(chrome.eval(mark + ".querySelector('path').getAttribute('d')"), default)
+      self.assertEqual(chrome.eval(mark + ".style.getPropertyValue('--role-face')"), '')
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_governance_jump_bar_fits_a_360_px_phone_and_jumps_without_motion_when_reduced(self):
     """Task #31 on a 360 px phone with reduced motion and real taps: the Governance jump bar fits with 44 px
     links and scrolls sideways; a tap jumps at once (no smooth scrolling) to the section, focuses its heading,
