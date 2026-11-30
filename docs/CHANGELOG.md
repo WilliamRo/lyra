@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Task links (Task #28):** "Task #15" in a message is a chip that opens the task in Projects; a bare "#15" stays a message reference (owner's choice).
+
 - **Task list by latest activity (Task #33):** a project's task list now puts the most recently active task first: its latest change, timeline line or task-chat message, whatever its status (the filter chips still narrow it). A new task-chat message moves its task up live (owner request #1687).
 
 - **Senate Governance navigation (Task #31):** a sticky table of contents beside the Governance sections, built from their headings, highlights the section you are reading; a click jumps to it and focuses its heading. On phones it is a sticky horizontal jump bar with 44 px links (owner request #1571).

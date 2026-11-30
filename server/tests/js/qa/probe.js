@@ -2905,6 +2905,19 @@
       await until(() => q('.msg.is-jump-target'), 4000, 'message jump');
       q('.agent-main', agentRow('Dario')).click();
     });
+    await step('messages: "Task #3" opens the task in Projects; a bare "#id" stays a message chip (Task #28)', async () => {
+      q('[data-tab="chats"]').click();
+      const sent = await (await fetch('/api/v1/messages', { method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ to: 'kimi', body: 'Please look at Task #3 next.' }) })).json();
+      ok(sent.message && sent.message.id, 'owner message sent');
+      ok(middle(agentMain('Kimi')), 'open Kimi');
+      const chip = await until(() => q(`#messages .msg[data-msg-id="${sent.message.id}"] .md-task-ref[data-task-id="3"]`), 4000, 'task chip');
+      ok(chip.textContent.indexOf('Task #3') === 0 && chip.getAttribute('aria-label') === 'Open task #3', 'chip text and name');
+      ok(!q(`#messages .msg[data-msg-id="${sent.message.id}"] .md-msg-ref:not(.md-task-ref)`), 'no message chip for "Task #3"');
+      chip.click();
+      await until(() => document.activeElement && document.activeElement.matches('.task[data-task-id="3"]'), 3000, 'task in view');
+      q('[data-tab="chats"]').click();
+    });
     await step('layout: no horizontal page overflow', async () => { ok(noOverflow(), 'page overflows'); });
   }
 

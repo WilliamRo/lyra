@@ -21,6 +21,11 @@
 //     render(text, { onJumpMessage: fn(id, event) }) they become quiet jump chips
 //     (<button class="md-msg-ref" data-msg-id>); without it they stay plain text. Code, links,
 //     headings and question-card labels never carry chips. messageRefs(text) lists the ids.
+//
+// Task #28:
+//   - "Task #15" (any case, a whole word) is a task reference, never a message one: with
+//     render(text, { onJumpTask: fn(id, event) }) it becomes a chip that opens the task
+//     (<button class="md-msg-ref md-task-ref" data-task-id>); without it, plain text.
 (function (root) {
   'use strict';
 
@@ -44,6 +49,11 @@
   // (URL fragments, HTML entities, "##"). Checked by hand, so no regex lookbehind is needed.
   var MSG_REF_RE = /^#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/;
   var MSG_REF_BEFORE = /[A-Za-z0-9_\/&#]/;
+  // Task references: the word "task" (any case) and a "#" id, so "#15" alone stays a message reference.
+  // Never inside an @handle or a dotted or hyphenated word: "@task #3" and "@qa-task #3" keep the whole
+  // mention, and their "#3" stays a message reference (the same boundary as MENTION_RE, plus "@").
+  var TASK_REF_RE = /^task #([1-9][0-9]{0,5})(?![0-9A-Za-z_])/i;
+  var TASK_REF_BEFORE = /[A-Za-z0-9_.@-]/;
 
   // ===========================================================================
   // Stage 1: blocks
@@ -473,7 +483,13 @@
         }
       }
 
-      // vi. Message references "#123" (see MSG_REF_RE). An escaped "\#" never gets here.
+      // vi. Task references "Task #12" (see TASK_REF_RE): taken whole, so their "#12" never reads as a message.
+      if ((ch === 'T' || ch === 't') && !(i > 0 && TASK_REF_BEFORE.test(s[i - 1]))) {
+        var rt = TASK_REF_RE.exec(s.slice(i, i + 13));
+        if (rt) { push({ t: 'taskref', id: Number(rt[1]), v: rt[0] }); i += rt[0].length; continue; }
+      }
+
+      // vii. Message references "#123" (see MSG_REF_RE). An escaped "\#" never gets here.
       if (ch === '#' && !(i > 0 && MSG_REF_BEFORE.test(s[i - 1]))) {
         var rm = MSG_REF_RE.exec(s.slice(i, i + 8));
         if (rm) { push({ t: 'ref', id: Number(rm[1]), v: rm[0] }); i += rm[0].length; continue; }
@@ -793,6 +809,31 @@
     return btn;
   }
 
+  // A task reference: the same quiet chip, "Task #12" plus the arrow. The click goes to ctx.onJumpTask.
+  function taskChip(tok, ctx) {
+    var doc = ctx.doc;
+    var btn = el(doc, 'button', 'md-msg-ref md-task-ref');
+    btn.setAttribute('type', 'button');
+    btn.setAttribute('data-task-id', String(tok.id));
+    btn.setAttribute('aria-label', 'Open task #' + tok.id);
+    btn.setAttribute('title', 'Open task #' + tok.id);
+    var id = el(doc, 'span', 'md-msg-ref-id');
+    id.textContent = tok.v;
+    btn.appendChild(id);
+    if (doc.createElementNS) {
+      var arrow = svgIcon(doc, REF_ARROW, 10);
+      arrow.setAttribute('class', 'md-msg-ref-arrow');
+      btn.appendChild(arrow);
+    }
+    var open = ctx.onJumpTask;
+    btn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      open(tok.id, ev);
+    });
+    return btn;
+  }
+
   // Headings and question-card labels show references as plain text.
   function withoutRefs(ctx, fn) {
     var was = ctx.noRefs;
@@ -830,6 +871,10 @@
           break;
         case 'ref':
           if (ctx.onJumpMessage && !ctx.noRefs) parent.appendChild(refChip(tok, ctx));
+          else appendText(parent, tok.v, ctx);
+          break;
+        case 'taskref':
+          if (ctx.onJumpTask && !ctx.noRefs) parent.appendChild(taskChip(tok, ctx));
           else appendText(parent, tok.v, ctx);
           break;
         case 'link':
@@ -1256,7 +1301,8 @@
       doc: doc, katex: o.katex || null, qIndex: 0,
       questions: typeof o.questions === 'function' ? o.questions : null,
       mentions: Array.isArray(o.mentions) ? o.mentions.map(function (x) { return String(x).toLowerCase(); }) : null,
-      onJumpMessage: typeof o.onJumpMessage === 'function' ? o.onJumpMessage : null, noRefs: false,
+      onJumpMessage: typeof o.onJumpMessage === 'function' ? o.onJumpMessage : null,
+      onJumpTask: typeof o.onJumpTask === 'function' ? o.onJumpTask : null, noRefs: false,
     };
   }
 
