@@ -98,6 +98,7 @@ def h_login(ctx):
 @route('POST', r'/api/v1/auth/logout', PUBLIC)
 def h_logout(ctx):
   ctx.check_origin()
+  ctx.body()  # Older browser clients send an empty JSON object.
   ctx.app.logout(ctx.cookie())
   ctx.set_cookie('', 0)
   return {'ok': True}
@@ -138,6 +139,11 @@ def h_guest_list(ctx):
 @route('POST', r'/api/v1/admin/guests/invites', ADMIN_API)
 def h_guest_invite(ctx):
   return ctx.app.new_guest_invite(ctx.body())
+
+
+@route('DELETE', r'/api/v1/admin/guests/invites/(\d+)', ADMIN_API)
+def h_guest_cancel_invite(ctx, invite_id):
+  return ctx.app.cancel_guest_invite(int(invite_id))
 
 
 @route('PATCH', r'/api/v1/admin/guests/(\d+)', ADMIN_API)
@@ -441,7 +447,7 @@ def h_convs(ctx):
   groups = ctx.app.conversations_for(ctx.principal, include_all=ctx.can_read_all)
   if ctx.is_guest:
     for group in groups:
-      group['members'] = [guest_person(p) for p in group['members']]
+      group['members'] = [guest_person(p) for p in group['members'] if p['status'] == 'admitted']
   return {'conversations': groups}
 
 
@@ -530,11 +536,13 @@ def h_lifecycle(ctx, mid):
 
 @route('PUT', r'/api/v1/messages/(\d+)/reactions/([^/]+)', SHARED)
 def h_react_add(ctx, mid, emoji):
+  ctx.body()
   return ctx.app.react(ctx.principal, int(mid), unquote(emoji), add=True)
 
 
 @route('DELETE', r'/api/v1/messages/(\d+)/reactions/([^/]+)', SHARED)
 def h_react_del(ctx, mid, emoji):
+  ctx.body()
   return ctx.app.react(ctx.principal, int(mid), unquote(emoji), add=False)
 
 
@@ -767,7 +775,7 @@ class Ctx:
     if origin not in allowed:
       raise ApiError(403, 'bad_origin', 'request origin is not allowed')
 
-  def authenticate(self, mode, method):
+  def authenticate(self, mode, method, *, touch=True):
     auth = self.h.headers.get('Authorization') or ''
     if auth.startswith('Bearer ') and mode in (AGENT, EITHER, SHARED, ADMIN_API):
       p = self.app.principal_for_token(auth[7:].strip())
@@ -778,11 +786,11 @@ class Ctx:
       self.principal = p
       return
     if mode == AGENT:
-      browser_user = self.app.user_for_cookie(self.cookie())
+      browser_user = self.app.user_for_cookie(self.cookie(), touch=False)
       if browser_user and browser_user['role'] == 'guest':
         raise ApiError(403, 'forbidden', 'agent access required')
       raise ApiError(401, 'agent_auth_required', 'agent bearer token required')
-    user = self.app.user_for_cookie(self.cookie())
+    user = self.app.user_for_cookie(self.cookie(), touch=touch)
     if not user:
       raise ApiError(401, 'login_required', 'please sign in')
     if method not in ('GET', 'HEAD'):
@@ -898,7 +906,8 @@ class Handler(BaseHTTPRequestHandler):
         if not hit:
           continue
         if auth != PUBLIC:
-          ctx.authenticate(auth, method)
+          passive = method == 'GET' and ctx.query().get('passive') == '1'
+          ctx.authenticate(auth, method, touch=not passive)
         # Keep the grant check and the JSON read in one snapshot. Image reads lock inside read_attachment.
         guard = ctx.app.db.lock if ctx.is_guest and method == 'GET' and fn != h_image else nullcontext()
         with guard:
@@ -921,6 +930,7 @@ class Handler(BaseHTTPRequestHandler):
   def _guest_sse(self, ctx):
     """Send invalidations only. Browsers refetch content through the scoped REST routes."""
     app = ctx.app
+    token = ctx.cookie()
     last = app.events.latest_id()
     self.close_connection = True
     self._headers(200, 'text/event-stream; charset=utf-8', None,
@@ -930,12 +940,14 @@ class Handler(BaseHTTPRequestHandler):
       self.wfile.flush()
       while not self.server.stopping:
         with app.db.lock:
-          if not app.user_for_cookie(ctx.cookie()):
-            self.wfile.write(b'event: signed-out\ndata: {}\n\n')
-            self.wfile.flush()
-            return
-          batch = app.events.since(last)
-          visible = any(app.guest_event_visible(ctx.principal, event) for event in batch)
+          active = app.user_for_cookie(token, touch=False)
+          if active:
+            batch = app.events.since(last)
+            visible = any(app.guest_event_visible(ctx.principal, event) for event in batch)
+        if not active:
+          self.wfile.write(b'event: signed-out\ndata: {}\n\n')
+          self.wfile.flush()
+          return
         if batch:
           last = batch[-1]['id']
           if visible:
@@ -950,7 +962,7 @@ class Handler(BaseHTTPRequestHandler):
   def _sse(self):
     ctx = Ctx(self)
     try:
-      ctx.authenticate(BROWSER, 'GET')
+      ctx.authenticate(BROWSER, 'GET', touch=False)
     except ApiError as exc:
       return self._json(exc.status, exc.body())
     app = self.server.app

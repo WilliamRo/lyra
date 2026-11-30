@@ -102,6 +102,15 @@ class GuestsMixin:
       self._guest_assignments(c, iid, data)
     return {'invite_id': iid, 'code': code, 'expires_at': expires}
 
+  def cancel_guest_invite(self, invite_id):
+    with self.db.tx() as c:
+      updated = c.execute('UPDATE guest_invites SET expires_at=min(expires_at,?) '
+                          'WHERE id=? AND guest_id IS NULL AND redeemed_at IS NULL',
+                          (self.now(), invite_id))
+      if not updated.rowcount:
+        raise ApiError(404, 'no_unused_invite', 'unused invitation not found')
+    return {'cancelled': True}
+
   def guest_accounts(self):
     with self.db.lock:
       rows = self.db.all(
@@ -159,7 +168,7 @@ class GuestsMixin:
     code = data.get('code')
     digest = security.token_hash(code) if isinstance(code, str) else ''
     if reset:
-      query = ("SELECT u.id,u.principal_id FROM guest_reset_codes r JOIN users u ON u.id=r.user_id "
+      query = ("SELECT u.id,u.principal_id,u.username FROM guest_reset_codes r JOIN users u ON u.id=r.user_id "
                "WHERE r.code_hash=? AND r.expires_at>? AND u.role='guest' AND u.status='active'")
     else:
       query = 'SELECT id FROM guest_invites WHERE code_hash=? AND expires_at>? AND redeemed_at IS NULL'
@@ -189,6 +198,7 @@ class GuestsMixin:
         c.execute('DELETE FROM guest_reset_codes WHERE user_id=?', (row['id'],))
         c.execute('DELETE FROM web_sessions WHERE user_id=?', (row['id'],))
         self.events.append(c, 'guest_scope', guest_id=row['principal_id'])
+        self.throttle.clear('guest-u:' + row['username'].lower())
         return {'reset': True}
       if (c.execute('SELECT 1 FROM users WHERE username=? COLLATE NOCASE', (username,)).fetchone()
           or c.execute('SELECT 1 FROM principals WHERE handle=? COLLATE NOCASE', (username,)).fetchone()):

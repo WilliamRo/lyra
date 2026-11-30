@@ -450,6 +450,10 @@ class GuestAccountTests(ServerCase):
     self.assertEqual(fetch('/projects')['projects'], [])
     for img in (aid, staged):
       self.assertEqual(guest.call('GET', base + f'/attachments/{img}')[0], 403)
+    self.assertEqual(owner.call('PATCH', self.admin + f'/{guest_id}', {'project_ids': [p['id']]})[0], 200)
+    self.assertEqual(owner.call('POST', base + f'/admin/principals/{agent.pid}/revoke', {})[0], 200)
+    for chat in fetch('/conversations')['conversations']:
+      self.assertNotIn(agent.pid, [member['id'] for member in chat['members']])
 
   def test_guest_event_stream_filters_and_closes_on_disable(self):
     owner = self.owner()
@@ -475,6 +479,101 @@ class GuestAccountTests(ServerCase):
       owner.call('POST',f"/api/v1/conversations/{p['conversation_id']}/messages", {'body':'no longer assigned'})
       owner.call('DELETE', self.admin + f'/{gid}')
       self.assertEqual(event(), b'event: signed-out\ndata: {}\n')
+
+  def test_background_reads_and_stream_events_preserve_guest_idle_deadline(self):
+    owner = self.owner(remember=True)
+    project = owner.call('POST', '/api/v1/projects', {'name': 'Idle session'})[1]['project']
+    guest = Client(self.base)
+    st, data = guest.call('POST', self.auth + '/signup', {
+      'code': self.invite(owner, project_ids=[project['id']]), 'username': 'idle-guest', 'password': PASSWORD})
+    self.assertEqual(st, 200, data)
+    gid = data['user']['principal_id']
+
+    def session_times():
+      return tuple(self.app.db.one('SELECT s.last_seen_at,s.expires_at FROM web_sessions s '
+                                   'JOIN users u ON u.id=s.user_id WHERE u.principal_id=?', (gid,)))
+
+    issued = session_times()
+    self.clock.advance(5)
+    self.assertEqual(guest.call('GET', '/api/v1/auth/me')[0], 200)
+    active = session_times()
+    self.assertGreater(active[1], issued[1])
+    self.clock.advance(5)
+    self.assertEqual(guest.call('GET', '/api/v1/me')[0], 403)
+    self.assertEqual(guest.call('GET', '/api/v1/board?passive=1')[0], 200)
+    with guest.opener.open(self.base + '/api/v1/events', timeout=5) as stream:
+      def event():
+        lines = []
+        for line in stream:
+          if line == b'\n':
+            break
+          lines.append(line)
+        return b''.join(lines)
+
+      self.assertIn(b'event: workspace', event())
+      grant_path = self.admin + f'/{gid}'
+      self.assertEqual(owner.call('PATCH', grant_path, {'project_ids': []})[0], 200)
+      self.assertIn(b'event: workspace', event())
+      self.assertEqual(session_times(), active)
+      self.clock.advance(active[1] - self.clock() + 1)
+      self.assertEqual(owner.call('PATCH', grant_path, {'project_ids': [project['id']]})[0], 200)
+      self.assertIn(b'event: signed-out', event())
+    self.assertEqual(guest.call('GET', '/api/v1/auth/me?passive=1')[0], 401)
+
+  def test_project_members_and_managers_exclude_guests(self):
+    owner = self.owner()
+    agent = self.agent(owner, 'eligible-manager')
+    guest = Client(self.base)
+    _, data = self.signup(guest, self.invite(owner), 'project-reader')
+    gid = data['user']['principal_id']
+    path = '/api/v1/projects'
+    project = owner.call('POST', path, {'name': 'Membership validation', 'pm_principal_id': agent.pid})[1]['project']
+    for field in ({'member_ids': [agent.pid, gid]}, {'pm_principal_id': gid}):
+      for method, target in [('POST', path), ('PATCH', path + '/' + str(project['id']))]:
+        with self.subTest(method=method, field=field):
+          status, error = owner.call(method, target, {'name': 'Invalid membership', **field})
+          self.assertEqual((status, error.get('error')), (422, 'bad_members'))
+    self.assertIsNone(self.app.db.one('SELECT id FROM projects WHERE name=?', ('Invalid membership',)))
+    self.assertEqual(self.app.db.one('SELECT pm_principal_id FROM projects WHERE id=?', (project['id'],))[0], agent.pid)
+    for table in ('project_members', 'conversation_members'):
+      self.assertIsNone(self.app.db.one(f'SELECT 1 FROM {table} WHERE principal_id=?', (gid,)))
+
+  def test_signed_out_stream_writes_after_releasing_database_lock(self):
+    ctx, handler = mock.Mock(), mock.Mock()
+    lock = ctx.app.db.lock = threading.Lock()
+    ctx.app.user_for_cookie.return_value = None
+    handler.server.stopping = False
+    def require_unlocked(*args):
+      self.assertFalse(lock.locked())
+    handler.wfile.write.side_effect = require_unlocked
+    handler.wfile.flush.side_effect = require_unlocked
+    web.Handler._guest_sse(handler, ctx)
+    handler.wfile.write.assert_called_with(b'event: signed-out\ndata: {}\n\n')
+    ctx.app.user_for_cookie.assert_called_once_with(ctx.cookie(), touch=False)
+
+  def test_unused_invite_cancellation_and_account_reset_throttle(self):
+    owner = self.owner()
+    create = self.admin + '/invites'
+    invite = owner.call('POST', create, {'label': 'Unused'})[1]
+    cancel = create + '/' + str(invite['invite_id'])
+    self.assertEqual(owner.call('DELETE', cancel)[0], 200)
+    client = Client(self.base)
+    self.assertEqual(self.signup(client, invite['code'], 'cancelled-invite')[0], 400)
+    used = owner.call('POST', create, {'label': 'Redeemed'})[1]
+    username = 'reset-throttle'
+    st, data = self.signup(client, used['code'], username)
+    self.assertEqual(st, 200, data)
+    self.assertEqual(owner.call('DELETE', create + '/' + str(used['invite_id']))[0], 404)
+    self.assertEqual(client.call('DELETE', cancel)[0], 403)
+    gid = data['user']['principal_id']
+    for _ in range(self.app.throttle.max_failures):
+      self.app.throttle.fail(['guest-u:' + username, 'guest-ip:unrelated'])
+    login = {'username': username, 'password': PASSWORD + ' changed'}
+    self.assertEqual(client.call('POST', self.auth + '/login', login)[0], 429)
+    code = owner.call('POST', f'{self.admin}/{gid}/reset', {})[1]['code']
+    self.assertEqual(client.call('POST', self.auth + '/reset', {'code': code, 'password': login['password']})[0], 200)
+    self.assertEqual(client.call('POST', self.auth + '/login', login)[0], 200)
+    self.assertGreater(self.app.throttle.retry_after(['guest-ip:unrelated']), 0)
 
   def test_password_reset_during_login(self):
     from concurrent.futures import ThreadPoolExecutor

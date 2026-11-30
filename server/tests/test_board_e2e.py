@@ -86,6 +86,12 @@ class WiredBoardTests(unittest.TestCase):
             chrome.eval("document.querySelector('[data-tab=guests]').click()")
             chrome.wait_for("!!document.querySelector('#guest-admin-content form')")
             self.assertTrue(chrome.eval("document.querySelector('#pane-guests').classList.contains('active')"))
+            if width == 1440 and theme == 'light':
+              chrome.eval("document.querySelector('#guest-admin-content form button').click()")
+              chrome.wait_for("!!document.querySelector('#guest-admin-status input')")
+              chrome.eval("[...document.querySelectorAll('#guest-admin-content button')].find(b=>b.textContent==='Cancel invitation').click()")
+              chrome.wait_for("document.getElementById('guest-admin-status').textContent.includes('Invitation cancelled')")
+              self.assertTrue(chrome.eval("document.getElementById('guest-admin-content').textContent.includes('Expired')"))
             chrome.eval("[...document.querySelectorAll('#guest-admin-content form label')].find("
                         f"l=>l.textContent.trim()==={json.dumps(task['title'])}).querySelector('input').click()")
             chrome.eval("document.querySelector('#guest-admin-content form button').click()")
@@ -105,8 +111,20 @@ class WiredBoardTests(unittest.TestCase):
             chrome.wait_for("!!document.querySelector('#cards ol li')")
             chrome.eval("[...document.querySelectorAll('#cards button')].find(b=>b.textContent==='Task chat').click()")
             chrome.wait_for("!document.getElementById('thread-content').hidden")
-            chrome.eval("document.getElementById('body').value='Guest browser check';compose.requestSubmit()")
-            chrome.wait_for("document.getElementById('messages').textContent.includes('Guest browser check')")
+            message = json.dumps(f'Guest browser check {width} {theme}')
+            posted = json.dumps(f'Posted from guest history {width} {theme}')
+            chrome.eval(f"document.getElementById('body').value={message};compose.requestSubmit()")
+            chrome.wait_for(f"!document.getElementById('send').disabled && document.getElementById('messages').textContent.includes({message})")
+            chrome.eval(f"document.getElementById('query').value={message};"
+                        "document.getElementById('search-form').requestSubmit()")
+            chrome.wait_for("!!document.querySelector('#results button')")
+            chrome.eval("document.querySelector('#results button').click()")
+            chrome.wait_for("!document.getElementById('latest').hidden")
+            article = f"[...document.querySelectorAll('#messages article')].find(a=>a.querySelector('p')?.textContent==={message})"
+            chrome.eval(article + ".querySelector('button[aria-pressed=false]').click()")
+            chrome.wait_for("!!" + article + "?.querySelector('button[aria-pressed=true]') && !document.getElementById('latest').hidden")
+            chrome.eval(f"document.getElementById('body').value={posted};compose.requestSubmit()")
+            chrome.wait_for(f"document.getElementById('latest').hidden && document.getElementById('messages').lastElementChild.textContent.includes({posted})")
             self.assertTrue(chrome.eval("document.documentElement.scrollWidth <= innerWidth + 1"))
             guest = next(g for g in owner.call('GET', '/api/v1/admin/guests')['guests']
                          if g['username'] == f'reader-{width}-{theme}')

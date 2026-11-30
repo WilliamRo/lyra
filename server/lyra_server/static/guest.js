@@ -23,13 +23,16 @@
       options.headers = {'Content-Type':'application/json'}; options.body = JSON.stringify(body);
     }
     const response = await fetch(base + path, options);
-    const data = await response.json();
     if (!response.ok) {
       if (response.status === 401 && user) signedOut();
-      throw Error(data.message || data.error);
+      const detail = await response.json().catch(() => null);
+      throw Error(detail?.message || detail?.error || ('Request failed (HTTP ' + response.status + ').'));
     }
-    return data;
+    return response.json();
   }
+  const read = path => api('GET', path);
+  const passiveUrl = path => path + (path.includes('?') ? '&' : '?') + 'passive=1';
+  const backgroundRead = path => read(passiveUrl(path));
   function clearThread() {
     selected = null; reply = null; oldest = null; readingEarlier = false; transcript++;
     $('latest').hidden = true;
@@ -66,7 +69,7 @@
     stream = new EventSource(base + '/events');
     stream.addEventListener('workspace', () => refresh().catch(e => notice(e.message)));
     stream.addEventListener('signed-out', signedOut);
-    stream.onerror = () => { if (user) api('GET','/auth/me').catch(e => notice(e.message)); };
+    stream.onerror = () => { if (user) backgroundRead('/auth/me').catch(e => notice(e.message)); };
     await refresh();
   }
   $('mode').onchange = authMode;
@@ -80,7 +83,7 @@
       else await enter(data.user);
     } catch (err) { notice(err.message); } finally { $('auth-go').disabled = false; }
   };
-  $('out').onclick = async () => { try { await api('POST','/auth/logout',{}); signedOut(); } catch (e) { notice(e.message); } };
+  $('out').onclick = async () => { try { await api('POST','/auth/logout'); signedOut(); } catch (e) { notice(e.message); } };
   $('theme').onclick = () => {
     const root = document.documentElement;
     const dark = root.dataset.theme ? root.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme:dark)').matches;
@@ -119,13 +122,13 @@
   async function refresh() {
     if (!user) return;
     const rev = ++version;
-    const [board, groups] = await Promise.all([api('GET','/board'),api('GET','/conversations')]);
+    const [board, groups] = await Promise.all([backgroundRead('/board'),backgroundRead('/conversations')]);
     if (rev !== version || !user) return;
     projects = board.projects; chats = groups.conversations;
     if (!chats.some(c => c.id === selected)) clearThread();
     renderProjects(); renderThreads();
-    if ($('query').value.trim()) await search(); else { searchVersion++; $('results').replaceChildren(); }
-    if (selected && !readingEarlier) await loadMessages();
+    if ($('query').value.trim()) await search(backgroundRead); else { searchVersion++; $('results').replaceChildren(); }
+    if (selected && !readingEarlier) await loadMessages({readPage: backgroundRead});
   }
   async function openChat(id, around) {
     if (!chats.some(c => c.id === id)) return;
@@ -140,7 +143,7 @@
     if (m.body) article.append(el('p',m.body));
     for (const a of m.attachments) {
       const link = el('a'); link.href = a.url; link.target = '_blank'; link.rel = 'noopener';
-      const img = el('img'); img.src = a.url; img.alt = a.filename; img.loading = 'lazy'; link.append(img); article.append(link);
+      const img = el('img'); img.src = passiveUrl(a.url); img.alt = a.filename; img.loading = 'lazy'; link.append(img); article.append(link);
     }
     article.append(button('Reply',() => {
       reply = m.id; $('quote').hidden = false; $('quote').replaceChildren('Reply to ' + m.sender.display_name + ' ',
@@ -151,19 +154,19 @@
     for (const emoji of new Set(['👍','❤️',...groups.keys()])) {
       const mine = m.reactions.some(r => r.emoji === emoji && r.by === user.principal_id);
       const b = button(emoji + (groups.has(emoji) ? ' ' + groups.get(emoji) : ''),async () => {
-        await api(mine?'DELETE':'PUT','/messages/'+m.id+'/reactions/'+encodeURIComponent(emoji),{});
-        await loadMessages();
+        await api(mine?'DELETE':'PUT','/messages/'+m.id+'/reactions/'+encodeURIComponent(emoji));
+        if (selected === m.conversation_id) await loadMessages(readingEarlier ? {around: m.id} : {});
       }); b.setAttribute('aria-pressed',String(mine)); b.setAttribute('aria-label',(mine?'Remove ':'Add ')+emoji+' reaction');
       article.append(b);
     }
     return article;
   }
-  async function loadMessages({before,around}={}) {
+  async function loadMessages({before,around,readPage=read}={}) {
     const cid = selected, c = chats.find(x => x.id === cid); if (!c) return;
     if (before || around) readingEarlier = true;
     const seq = ++transcript; const q = new URLSearchParams({limit:'50'});
     if (before) q.set('before',before); if (around) q.set('around',around);
-    const page = await api('GET','/conversations/'+cid+'/messages?'+q);
+    const page = await readPage('/conversations/'+cid+'/messages?'+q);
     if (seq !== transcript || cid !== selected || !user) return;
     $('thread-content').hidden=false; $('title').textContent=c.title;
     $('mentions').textContent=c.members.filter(p=>p.kind==='agent').map(p=>'@'+p.handle).join('  ');
@@ -189,13 +192,17 @@
       if (!body.trim() && !file) { notice('Write a message or choose an image.'); return; }
       if (file) ids.push((await api('POST','/attachments?conversation_id='+cid,file)).attachment.id);
       await api('POST',mid?'/messages/'+mid+'/reply':'/conversations/'+cid+'/messages',{body,attachment_ids:ids});
-      if (cid===selected) { $('compose').reset(); reply=null; $('quote').hidden=true; notice(''); await loadMessages(); }
+      if (cid===selected) {
+        $('compose').reset(); reply=null; $('quote').hidden=true; readingEarlier=false; notice('');
+        await loadMessages();
+        if (cid===selected) $('messages').scrollTop=$('messages').scrollHeight;
+      }
     } catch (err) { notice(err.message); } finally { $('send').disabled=false; }
   };
-  async function search() {
+  async function search(readPage=read) {
     const seq=++searchVersion, q=$('query').value.trim(); const list=$('results'); list.replaceChildren();
     if (!q) return;
-    const data=await api('GET','/messages/search?q='+encodeURIComponent(q));
+    const data=await readPage('/messages/search?q='+encodeURIComponent(q));
     if (seq!==searchVersion || !user || q!==$('query').value.trim()) return;
     for (const m of data.results) list.append(button(m.conversation_title+' · '+m.snippet,()=>openChat(m.conversation_id,m.id)));
     if (!data.results.length) list.append(el('p','No matching messages.'));

@@ -105,8 +105,8 @@ class AccountsMixin:
       with self.db.tx() as c:
         c.execute('DELETE FROM web_sessions WHERE id_hash=?', (security.token_hash(token),))
 
-  def user_for_cookie(self, token):
-    """Return the active user for a live browser session, sliding idle expiry."""
+  def user_for_cookie(self, token, *, touch=True):
+    """Validate a session. Passive callers leave the idle deadline unchanged."""
     if not token:
       return None
     h = security.token_hash(token)
@@ -118,7 +118,7 @@ class AccountsMixin:
     )
     if not row or row['expires_at'] < now:
       return None
-    if not row['persistent']:
+    if touch and not row['persistent']:
       with self.db.tx() as c:
         c.execute('UPDATE web_sessions SET last_seen_at=?, expires_at=? WHERE id_hash=?',
                   (now, now + self.settings.session_idle_hours * 3600, h))

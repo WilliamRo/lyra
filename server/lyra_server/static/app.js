@@ -7094,7 +7094,7 @@ function quickItems() {
     items.push({ kind: 'Project', label: p.name, sub: stateLabel(PROJECT_STATES, p.status), run: () => {
       S.view.activeProjectId = p.id; S.view.projectView = 'detail'; saveView(); setTab('projects'); renderProjects(); } });
   }
-  [['chats', 'Chats'], ['projects', 'Projects'], ['senate', 'Senate'], ['agents', 'Agents']].forEach(([k, label]) =>
+  [['chats', 'Chats'], ['projects', 'Projects'], ['senate', 'Senate'], ['guests', 'Guests'], ['agents', 'Agents']].forEach(([k, label]) =>
     items.push({ kind: 'Section', label, sub: '', run: () => setTab(k) }));
   if (serversAvailable()) {
     items.push({ kind: 'Section', label: 'Servers', sub: 'Senate', run: () => { setTab('senate'); setSenateTab('servers'); } });

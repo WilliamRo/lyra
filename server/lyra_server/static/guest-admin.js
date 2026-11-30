@@ -70,7 +70,17 @@ window.LyraGuestAdmin = (() => {
       apply(submit, 'POST', '/invites', body, 'Copy this invitation code now. ');
     };
     root().append(create, el('h3', 'Invitations'));
-    for (const i of data.invites) root().append(el('p', (i.label || 'Invitation') + ' · Expires ' + new Date(i.expires_at * 1000).toLocaleString()));
+    for (const i of data.invites) {
+      const deadline = new Date(i.expires_at * 1000);
+      const expired = deadline.getTime() <= Date.now();
+      const row = el('p', (i.label || 'Invitation') + (expired ? ' · Expired ' : ' · Expires ') + deadline.toLocaleString());
+      if (!expired) {
+        const cancel = el('button', 'Cancel invitation'); cancel.type = 'button';
+        cancel.onclick = () => apply(cancel, 'DELETE', '/invites/' + i.invite_id, undefined, 'Invitation cancelled.');
+        row.append(' ', cancel);
+      }
+      root().append(row);
+    }
     if (!data.invites.length) root().append(el('p', 'No unused invitations.'));
     root().append(el('h3','Guest accounts'));
     if (!data.guests.length) root().append(el('p','No guest accounts yet.'));

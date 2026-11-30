@@ -296,8 +296,9 @@ class ProjectsMixin:
     if pm is not None:
       wanted.update(_ids([pm], 'members'))
     for person in wanted - existing:
-      if not c.execute("SELECT 1 FROM principals WHERE id=? AND status='admitted'", (person,)).fetchone():
-        raise ApiError(422, 'bad_members', 'members must be admitted principals')
+      if not c.execute("SELECT 1 FROM principals WHERE id=? AND status='admitted' "
+                       "AND kind IN ('owner','agent')", (person,)).fetchone():
+        raise ApiError(422, 'bad_members', 'members must be the Owner or admitted agents')
       c.execute('INSERT INTO project_members(project_id, principal_id, joined_at) VALUES (?, ?, ?)',
                 (pid, person, now))
     removed = existing - wanted
@@ -349,8 +350,9 @@ class ProjectsMixin:
       pm = fields.get('pm_principal_id')
       if pm is not None:
         _ids([pm], 'members')
-        if not c.execute("SELECT 1 FROM principals WHERE id=? AND status='admitted'", (pm,)).fetchone():
-          raise ApiError(422, 'bad_members', 'the project manager must be an admitted principal')
+        if not c.execute("SELECT 1 FROM principals WHERE id=? AND status='admitted' "
+                         "AND kind IN ('owner','agent')", (pm,)).fetchone():
+          raise ApiError(422, 'bad_members', 'the project manager must be the Owner or an admitted agent')
       if 'member_ids' in data and data['member_ids'] is None:
         raise ApiError(422, 'bad_members', 'expected a list of principal IDs')
       avatar = self._project_avatar(admin, old, data)
