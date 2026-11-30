@@ -2646,26 +2646,32 @@ document.addEventListener('pointerdown', (ev) => {
   const m = S.unreadMenu;
   const hadFocus = $('unread-menu').contains(document.activeElement);
   closeUnreadMenu(false);
-  if (hadFocus) refocusAfterOutsideClick(m.back || chatsTab());
+  if (hadFocus) refocusAfterOutsideClick(m.back || chatsTab(), ev.pointerId);
 });
 
-// QA (Dennis #1356): the click's own focus change (mousedown, or the touch's compatibility events) runs after
-// this pointerdown. Once it has settled, focus left on <body> (a blank surface was clicked) goes back to the
-// opener; a field, button or message the click focused keeps it. A drag or long press never clicks: the
-// timer settles it then. Only the latest outside click counts: a new one, or the list opening again, cancels
-// the one still waiting.
+// QA (Dennis #1356, #1401): the click's own focus change comes after this pointerdown, and on touch only
+// after the finger lifts (the compatibility mousedown, however long the press). So nothing settles while the
+// gesture lasts: after its pointerup, the click (or, without one, a short wait for touch's mouse events)
+// settles it; a pointercancel (a scroll) sends no mouse events and settles at once. Then focus left on <body>
+// or on the hidden row goes back to the opener; a field, button or message the gesture focused keeps it.
+// Only the latest outside click counts: a new one, or the list opening again, cancels the one still waiting.
 function cancelOutsideRefocus() {
   if (S.unreadRefocus) S.unreadRefocus.cancel();
   S.unreadRefocus = null;
 }
 
-function refocusAfterOutsideClick(back) {
+function refocusAfterOutsideClick(back, pointerId) {
   cancelOutsideRefocus();
   let done = false;
+  let after = null;
+  const heard = [];
+  const listen = (type, fn) => { document.addEventListener(type, fn, true); heard.push([type, fn]); };
+  const mine = (e) => pointerId == null || e.pointerId === pointerId;
   const stop = () => {
     done = true;
-    document.removeEventListener('click', onClick, true);
-    clearTimeout(timer);
+    heard.forEach(([type, fn]) => document.removeEventListener(type, fn, true));
+    clearTimeout(after);
+    clearTimeout(cap);
     if (S.unreadRefocus === entry) S.unreadRefocus = null;
   };
   const settle = () => {
@@ -2675,11 +2681,13 @@ function refocusAfterOutsideClick(back) {
     const lost = !ae || ae === document.body || $('unread-menu').contains(ae);    // still on the hidden row, or nowhere
     if (lost && back && back.isConnected && back.getClientRects().length) back.focus({ preventScroll: true });
   };
-  const onClick = () => setTimeout(settle, 0);
+  const later = (ms) => { clearTimeout(after); after = setTimeout(settle, ms); };
+  listen('click', () => later(0));                                   // after the click's own focus change
+  listen('pointerup', (e) => { if (mine(e)) later(400); });          // touch: its mouse events and click follow
+  listen('pointercancel', (e) => { if (mine(e)) later(0); });
   const entry = { cancel: () => { if (!done) stop(); } };
   S.unreadRefocus = entry;
-  document.addEventListener('click', onClick, true);
-  const timer = setTimeout(settle, 700);
+  const cap = setTimeout(settle, 15000);                             // a lost pointerup never leaves listeners behind
 }
 document.addEventListener('click', (ev) => {
   if (S.unreadMenu && !ev.target.closest('#unread-menu') && !ev.target.closest('.tab[data-tab="chats"]')) closeUnreadMenu(false);

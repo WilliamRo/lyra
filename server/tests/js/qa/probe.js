@@ -1061,6 +1061,34 @@
     await wait(60);
     ok(unreadMenu().hidden && document.activeElement === field, 'a clicked field keeps focus');
     field.blur();
+    // QA round 2 (Dennis #1401): nothing settles while a press lasts; its release does (touch sends its mousedown
+    // only then), a cancelled gesture at once, and a control the release focuses keeps focus.
+    const pane = q('#messages');
+    const press = (type, id) => pane.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: id, pointerType: 'touch' }));
+    const reopen = async () => {
+      qs.focus();
+      ok(tabKey(qs), 'Tab again');
+      await until(() => !unreadMenu().hidden && unreadMenu().contains(document.activeElement), 2000, 'open again');
+    };
+    await reopen();
+    press('pointerdown', 7);
+    await wait(900);                                                   // a long press, past the old 700 ms timer
+    ok(unreadMenu().hidden && document.activeElement !== qs, 'nothing settles while the finger is down');
+    press('pointerup', 7);
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();   // the release's mousedown
+    pane.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await until(() => document.activeElement === qs, 2000, 'focus back on Search after the long press ends');
+    await reopen();
+    press('pointerdown', 8);
+    press('pointercancel', 8);
+    await until(() => document.activeElement === qs, 2000, 'focus back after a cancelled gesture');
+    await reopen();
+    press('pointerdown', 9);
+    press('pointerup', 9);
+    field.focus();                                                     // the release landed on the message box
+    await wait(550);                                                   // past the wait for a touch click
+    ok(document.activeElement === field, 'a control the release focused keeps focus');
+    field.blur();
     // QA (Dennis #1356): only the current Chats tab carries aria-haspopup and aria-expanded.
     q('[data-tab="projects"]').click();
     const bare = () => !tab.hasAttribute('aria-expanded') && !tab.hasAttribute('aria-haspopup');

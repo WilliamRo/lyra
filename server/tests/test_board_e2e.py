@@ -647,6 +647,50 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_a_long_press_outside_the_unread_list_gives_focus_back_after_release(self):
+    """Task #26 QA round 2 (Dennis #1401), real touch on a phone: the list opened from the active Chats tab,
+    then a press of about a second on blank space in the message pane. Focus must come back to the Chats tab
+    after the finger lifts (Chrome sends the touch's mousedown only then), not before it and lost again."""
+    chrome = Chrome().open_page(390, 844, mobile=True, dpr=2)
+    menu_open = "!document.getElementById('unread-menu').hidden"
+    on_tab = "document.activeElement === document.querySelector('.tab[data-tab=\"chats\"]')"
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("!document.getElementById('main').hidden && document.querySelectorAll('.conv-row').length >= 5", timeout=20)
+      chrome.eval("(() => { const t = document.querySelector('.tab[data-tab=\"chats\"]');"
+                  " if (t.getAttribute('aria-current') !== 'page') t.click(); return true; })()")
+      chrome.wait_for("document.querySelector('.tab[data-tab=\"chats\"]').getAttribute('aria-current') === 'page'", timeout=3)
+      self.open_chat(chrome, 'Echo')                   # a short chat: the pane has blank space of its own
+      time.sleep(0.5)
+      def touch(pt, hold):
+        chrome.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': pt['x'], 'y': pt['y']}]})
+        time.sleep(hold)
+        chrome.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+      tab = chrome.eval("(() => { const r = document.querySelector('.tab[data-tab=\"chats\"]').getBoundingClientRect();"
+                        " return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()")
+      # The message pane itself (no message, field or button under the finger), found with the list open.
+      blank_js = """(() => {
+        const box = document.getElementById('messages'); const r = box.getBoundingClientRect();
+        for (let y = r.top + 10; y < r.bottom - 10; y += 8) for (const x of [r.left + r.width / 2, r.left + 6, r.right - 8]) {
+          if (document.elementFromPoint(x, y) === box) return { x, y };
+        }
+        return null; })()"""
+      for hold in (0.08, 1.1):                         # a short tap, then a long press past the old 700 ms timer
+        with self.subTest(hold=hold):
+          touch(tab, 0.05)                             # the active Chats tab opens the list
+          chrome.wait_for(menu_open, timeout=3)
+          chrome.wait_for("document.getElementById('unread-menu').contains(document.activeElement)", timeout=2)
+          blank = chrome.eval(blank_js)
+          self.assertIsNotNone(blank, 'a blank point in the message pane')
+          touch(blank, hold)
+          chrome.wait_for(on_tab, timeout=3)
+          time.sleep(0.8)                              # whatever the release sends, focus stays on the tab
+          self.assertTrue(chrome.eval(on_tab), 'focus is back on Chats after the finger lifts')
+          self.assertFalse(chrome.eval(menu_open))
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_wheel_to_the_top_loads_older_history_once_and_keeps_the_reader_in_place(self):
     chrome = Chrome().open_page(1440, 900)
     msgs = "document.querySelectorAll('#messages .msg:not(.live)')"
