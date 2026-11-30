@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Task links (Task #28):** "Task #15" in a message is a chip that opens the task in Projects; a bare "#15" stays a message reference (owner's choice).
+
 - **Agent message cap:** agents may send up to 120 messages per conversation per hour (was 20), in agent DMs and in project and task chats alike (owner decision; `LYRA_AGENT_RATE_PER_HOUR` overrides it).
 
 - An `@` badge beside the unread count identifies project and task chats that mention the owner. Chats shows the total. Opening a marked conversation jumps to its first unread mention, even in older history.

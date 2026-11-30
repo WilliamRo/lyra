@@ -97,10 +97,10 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['overflow'], [], 'elements crossing their containers')
 
   def test_desktop_board_light(self):
-    self.check(self.run_probe(1440, 900), 'desktop', 105)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 3 Stage 5C + 7 Stage 5E + 4 Stage 5D + 1 reset countdown + 1 Task #21 + 2 agent work
+    self.check(self.run_probe(1440, 900), 'desktop', 106)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 3 Stage 5C + 7 Stage 5E + 4 Stage 5D + 1 reset countdown + 1 Task #21 + 2 agent work + 1 task chips
 
   def test_desktop_board_dark(self):
-    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 105, theme='dark')
+    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 106, theme='dark')
 
   def test_phone_board_light(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2)

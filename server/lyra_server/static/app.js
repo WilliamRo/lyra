@@ -1028,6 +1028,13 @@ function workLink(a) {
   `Replying to ${w.from ? w.from.display_name : 'a message'}`, h('span', { class: 'muted tnum', text: ` #${w.message_id}` }));
 }
 
+// "Task #12" in a message (Task #28): the task in Projects, whichever project holds it.
+function jumpToTaskId(taskId) {
+  const p = (S.board && S.board.projects || []).find((x) => (x.tasks || []).some((t) => t.id === taskId));
+  if (!p) { toast(`Task #${taskId} is not on the board.`, 'bad'); return; }
+  jumpToTask(p.id, taskId);
+}
+
 // Projects, with the task in view: clears a status filter that would hide it, then a calm pulse.
 function jumpToTask(projectId, taskId) {
   const p = (S.board && S.board.projects || []).find((x) => x.id === projectId);
@@ -3257,7 +3264,7 @@ function messageNode(m, ctx) {
       title: 'Jump to the message this replies to', 'aria-label': `Jump to the replied message. ${quoted}`,
       onclick: () => jumpToMessage(m.reply_to.id) }, h('span', { class: 'quote-text', text: quoted })) : null,
     m.body ? h('div', { class: 'msg-body' }, renderBody(m.body, { mentions: group ? memberHandles() : null,
-      questions: questionsFor(m), onJumpMessage: (id) => jumpToMessage(id) })) : null,
+      questions: questionsFor(m), onJumpMessage: (id) => jumpToMessage(id), onJumpTask: (id) => jumpToTaskId(id) })) : null,
     h('div', { class: 'image-strip' }, (m.attachments || []).map((img) => postedThumb(img))));
   const foot = h('div', { class: 'msg-foot' });
   if (group) {

@@ -737,6 +737,8 @@
       '> [!NOTE]\n> note #10\n\n| a |\n| --- |\n| #11 |';
     assert.deep(M.messageRefs(src), [12, 7, 8, 9, 10, 11]);
     assert.deep(M.messageRefs('no refs here, only #abc'), []);
+    // Task #28: "Task #15" is a task reference, never a message one; a bare "#20" still is.
+    assert.deep(M.messageRefs('Task #15 is done, see #20; task #7 and subtask #3'), [20, 3]);
   });
 
   test('board: windowed transcripts merge, page and keep the reader in place', function () {
