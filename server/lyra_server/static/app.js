@@ -4196,6 +4196,18 @@ function renderComposer() {
   requestAnimationFrame(() => autoGrow());
 }
 
+// Above a short keyboard (data-kb-fit) the reply preview and the image strip give way to this one line
+// (QA on Task #13: a staged image or a quote pushed Send under the keyboard). They return when it closes.
+function renderFitChip() {
+  const n = S.staged.length;
+  const reply = S.replyTo ? (S.replyTo.pending ? `Replying to message #${S.replyTo.id}`
+    : `Replying to ${S.replyTo.sender ? S.replyTo.sender.display_name : 'a message'}`) : '';
+  const text = [reply, n ? `${n} image${n === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · ');
+  const chip = $('compose-fit');
+  chip.textContent = text;
+  chip.hidden = !text;
+}
+
 // --- group chats: routing hint and @mention autocomplete ------------------------------------
 
 // "Default: @dario" (no mention: the leader gets it), "To: @alpha @beta", or no recipient at all.
@@ -4383,6 +4395,7 @@ function renderImages() {
   }
   $('compose-send').disabled = S.sending || S.staged.some((item) => !item.image) || (!allowed && S.staged.length > 0)
     || !($('compose-body').value.trim() || S.staged.length);
+  renderFitChip();
 }
 
 async function stageImages(files) {

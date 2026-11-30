@@ -776,6 +776,12 @@ html[data-kb-fit="compact"] .conv-header .who-sub { display: none; }
 html[data-kb-fit="compact"] .conv-header .avatar-md { width: 26px; height: 26px; font-size: 11px; }
 html[data-kb-fit="compact"] .conv-back { min-height: 40px; }
 html[data-kb-fit="minimal"] .conv-header { display: none; }
+/* The reply preview and the image strip become one line; a long error stays on one line too. */
+.compose-fit { display: none; margin: 0; font-size: .78rem; color: var(--muted); background: var(--bg); border-radius: 8px;
+  padding: .1rem .55rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+html[data-kb-fit] .compose-fit { display: block; }
+html[data-kb-fit] #reply-to, html[data-kb-fit] #compose-attachments, html[data-kb-fit] #compose-image-note { display: none; }
+html[data-kb-fit] #compose-error { margin-top: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* ============================================================================
    7. Projects

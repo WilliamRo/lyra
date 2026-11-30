@@ -915,42 +915,85 @@ class WiredBoardTests(unittest.TestCase):
 
   def test_phone_landscape_short_keyboard_keeps_send_whole(self):
     # QA on Task #13: rotated to 844 x 390 with the keyboard open, only 230, 175 or 155 px stay visible.
-    # The header gives way (compact under 260 px, gone under 190 px); the composer and its Send always fit.
+    # The header gives way (compact under 260 px, gone under 190 px); a staged image and a quoted reply
+    # shrink to one line; the composer and its Send always fit.
     chrome = Chrome().open_page(844, 390, mobile=True, dpr=2)
-    try:
-      self._open_dario_focused(chrome)
-      for vh, fit in ((230, 'compact'), (175, 'minimal'), (155, 'minimal')):
-        with self.subTest(visible=vh):
-          chrome.eval(f"""(() => {{ const vv = window.visualViewport;
-            Object.defineProperty(vv, 'height', {{ configurable: true, get: () => {vh} }});
-            Object.defineProperty(vv, 'offsetTop', {{ configurable: true, get: () => 0 }});
-            vv.dispatchEvent(new Event('resize')); return true; }})()""")
-          chrome.wait_for(f"document.documentElement.dataset.kbFit === '{fit}' && "
-                          f"Math.abs(document.getElementById('app').getBoundingClientRect().height - {vh}) < 1", timeout=3)
-          time.sleep(0.2)
-          geo = chrome.eval("""(() => { const r = (el) => el.getBoundingClientRect();
-            const send = document.getElementById('compose-send'), s = r(send), head = document.getElementById('conv-header');
-            const hit = document.elementFromPoint(s.left + s.width / 2, s.top + s.height / 2);
-            return { appH: r(document.getElementById('app')).height, comp: r(document.getElementById('composer')).bottom,
-                     sTop: s.top, sBottom: s.bottom, sH: s.height, hit: !!hit && (hit === send || send.contains(hit)),
-                     headShown: head.offsetParent !== null && r(head).height > 0, headH: r(head).height,
-                     ta: r(document.getElementById('compose-body')).height,
-                     msgs: r(document.getElementById('messages')).height }; })()""")
-          self.assertLessEqual(geo['comp'], geo['appH'] + 1, 'the composer ends inside the visible area')
-          self.assertGreaterEqual(geo['sTop'], 0)
-          self.assertLessEqual(geo['sBottom'], geo['appH'] + 1, 'Send is wholly visible')
-          self.assertGreaterEqual(geo['sH'], 44, 'Send keeps its touch size')
-          self.assertTrue(geo['hit'], "a tap at Send's centre reaches Send")
-          self.assertLessEqual(geo['ta'], 41, 'one line of text while the keyboard is short')
-          self.assertGreaterEqual(geo['msgs'], 0)
-          if fit == 'compact':
-            self.assertTrue(geo['headShown'], 'the compact header stays (with Back)')
-            self.assertLessEqual(geo['headH'], 48, 'one line, no subtitle')
-          else:
-            self.assertFalse(geo['headShown'], 'under 190 px the chat header gives way')
+    tmp = tempfile.mkdtemp(prefix='lyra-landscape-', dir=os.environ.get('LYRA_TEST_TMP'))
+    self.addCleanup(shutil.rmtree, tmp, True)
+    png = os.path.join(tmp, 'plot.png')
+    with open(png, 'wb') as f:
+      f.write(png_bytes(320, 180))
+
+    def keyboard(vh):
+      chrome.eval(f"""(() => {{ const vv = window.visualViewport;
+        Object.defineProperty(vv, 'height', {{ configurable: true, get: () => {vh} }});
+        Object.defineProperty(vv, 'offsetTop', {{ configurable: true, get: () => 0 }});
+        vv.dispatchEvent(new Event('resize')); return true; }})()""")
+
+    def closed():
       chrome.eval("""(() => { const vv = window.visualViewport; delete vv.height; delete vv.offsetTop;
         vv.dispatchEvent(new Event('resize')); return true; })()""")
       chrome.wait_for("!document.documentElement.dataset.kb && !document.documentElement.dataset.kbFit", timeout=3)
+
+    try:
+      self._open_dario_focused(chrome)
+      for state in ('plain', 'image', 'quote+image'):
+        if state == 'image':
+          closed()
+          root = chrome.send('DOM.getDocument', {'depth': 0})['root']['nodeId']
+          node = chrome.send('DOM.querySelector', {'nodeId': root, 'selector': '#compose-files'})['nodeId']
+          chrome.send('DOM.setFileInputFiles', {'files': [png], 'nodeId': node})
+          chrome.wait_for("document.querySelectorAll('#compose-attachments .staged-image img').length === 1"
+                          " && !document.getElementById('compose-send').disabled", timeout=10)
+        if state == 'quote+image':
+          closed()
+          chrome.eval("[...document.querySelectorAll('#messages .msg:not(.mine) button')].reverse()"
+                      ".find((b) => b.textContent === 'Reply').click(), true")
+          chrome.wait_for("!document.getElementById('reply-to').hidden", timeout=3)
+          chrome.eval("document.getElementById('compose-body').focus(), true")
+        for vh, fit in ((230, 'compact'), (175, 'minimal'), (155, 'minimal')):
+          with self.subTest(state=state, visible=vh):
+            keyboard(vh)
+            chrome.wait_for(f"document.documentElement.dataset.kbFit === '{fit}' && "
+                            f"Math.abs(document.getElementById('app').getBoundingClientRect().height - {vh}) < 1", timeout=3)
+            time.sleep(0.2)
+            geo = chrome.eval("""(() => { const r = (el) => el.getBoundingClientRect();
+              const send = document.getElementById('compose-send'), s = r(send), head = document.getElementById('conv-header');
+              const hit = document.elementFromPoint(s.left + s.width / 2, s.top + s.height / 2);
+              const chip = document.getElementById('compose-fit');
+              return { appH: r(document.getElementById('app')).height, comp: r(document.getElementById('composer')).bottom,
+                       sTop: s.top, sBottom: s.bottom, sH: s.height, hit: !!hit && (hit === send || send.contains(hit)),
+                       headShown: head.offsetParent !== null && r(head).height > 0, headH: r(head).height,
+                       ta: r(document.getElementById('compose-body')).height,
+                       msgs: r(document.getElementById('messages')).height,
+                       chip: chip && chip.offsetParent !== null ? chip.textContent : null, chipH: chip ? r(chip).height : 0,
+                       strip: document.getElementById('compose-attachments').offsetParent !== null,
+                       quote: document.getElementById('reply-to').offsetParent !== null }; })()""")
+            self.assertLessEqual(geo['comp'], geo['appH'] + 1, 'the composer ends inside the visible area')
+            self.assertGreaterEqual(geo['sTop'], 0)
+            self.assertLessEqual(geo['sBottom'], geo['appH'] + 1, 'Send is wholly visible')
+            self.assertGreaterEqual(geo['sH'], 44, 'Send keeps its touch size')
+            self.assertTrue(geo['hit'], "a tap at Send's centre reaches Send")
+            self.assertLessEqual(geo['ta'], 41, 'one line of text while the keyboard is short')
+            self.assertGreaterEqual(geo['msgs'], 0)
+            self.assertFalse(geo['strip'] or geo['quote'], 'the strip and the quote give way to the one-line chip')
+            if state == 'plain':
+              self.assertIsNone(geo['chip'], 'no chip without an image or a quote')
+            else:
+              self.assertIn('1 image', geo['chip'])
+              self.assertLessEqual(geo['chipH'], 24, 'one line')
+              if state == 'quote+image':
+                self.assertTrue(geo['chip'].startswith('Replying to '), geo['chip'])
+            if fit == 'compact':
+              self.assertTrue(geo['headShown'], 'the compact header stays (with Back)')
+              self.assertLessEqual(geo['headH'], 48, 'one line, no subtitle')
+            else:
+              self.assertFalse(geo['headShown'], 'under 190 px the chat header gives way')
+      closed()
+      self.assertTrue(chrome.eval("document.getElementById('compose-attachments').offsetParent !== null"
+                                  " && document.getElementById('reply-to').offsetParent !== null"
+                                  " && document.getElementById('compose-fit').offsetParent === null"),
+                      'with the keyboard closed the strip and the quote are back')
       self.assertEqual(chrome.console_problems(), [])
     finally:
       chrome.close()
