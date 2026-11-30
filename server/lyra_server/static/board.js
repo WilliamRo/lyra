@@ -58,6 +58,8 @@
 //     poster) and whether "Posted by" is needed (not when the poster alone did it) (Task #21)
 //   LyraBoard.peopleNames(people)        -> "Dario", "Dario and Kimi", "Dario, Kimi and Gem"
 //   LyraBoard.activeWorker(task)         -> the person working on the task right now, or null
+//   LyraBoard.handoffLine(entry)         -> "Handoff: Dev → QA" from the row's handoff data ("nobody" on an empty
+//     side), or null when the row records none or its summary already says exactly that
 //   LyraBoard.patchReactions(msgs, messageId, reactions) -> a new list with that message's reactions replaced
 //   LyraBoard.canReact(conv, msg)        -> the viewer may add or remove reactions on this message
 //   LyraBoard.messageRef(msg)            -> "#1033" for a message the server has stored, else null (Task #17)
@@ -931,6 +933,18 @@
     return names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1];
   }
 
+  function handoffText(handoff) {
+    var who = function (p) { return p ? (p.display_name || p.handle || ('#' + p.id)) : 'nobody'; };
+    return 'Handoff: ' + who(handoff.from) + ' \u2192 ' + who(handoff.to);
+  }
+
+  function handoffLine(entry) {
+    var h = entry && entry.handoff;
+    if (!h || typeof h !== 'object') return null;
+    var text = handoffText(h);
+    return entry.summary === text ? null : text;
+  }
+
   function activeWorker(task) {
     var w = task && task.active_worker;
     return w && w.id != null ? w : null;
@@ -1093,6 +1107,7 @@
     entryPeople: entryPeople,
     peopleNames: peopleNames,
     activeWorker: activeWorker,
+    handoffLine: handoffLine,
     reactionPills: reactionPills,
     hasReacted: hasReacted,
     toggledReactions: toggledReactions,

@@ -1090,6 +1090,7 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
 .th-who .avatar { box-shadow: 0 0 0 2px var(--raised); }
 .th-who.is-many .avatar + .avatar { margin-top: -5px; }
 .th-item.is-current .th-who .avatar { box-shadow: 0 0 0 2px var(--raised), 0 0 0 4px var(--accent); }
+.th-handoff { margin: 0; font-size: .8rem; font-weight: 600; color: var(--accent); overflow-wrap: anywhere; }
 .th-byline { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .2rem .8rem;
   font-size: .76rem; color: var(--muted); }
 .th-workers { font-weight: 600; color: var(--text); }

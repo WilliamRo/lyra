@@ -189,10 +189,12 @@ class Database:
           'COMMIT;')
       if v == 8:
         # v9 (Task #21), additive: who did the work on a timeline row (task_history.worker_ids, NULL for
-        # older rows: the poster) and who is working on a task right now (tasks.active_worker_principal_id).
+        # older rows: the poster), a row's handoff (task_history.handoff) and who is working on a task right
+        # now (tasks.active_worker_principal_id).
         th_cols = {r[1] for r in self.conn.execute('PRAGMA table_info(task_history)')}
         t_cols = {r[1] for r in self.conn.execute('PRAGMA table_info(tasks)')}
         adds = ('' if 'worker_ids' in th_cols else 'ALTER TABLE task_history ADD COLUMN worker_ids TEXT;') + (
+          '' if 'handoff' in th_cols else 'ALTER TABLE task_history ADD COLUMN handoff TEXT;') + (
           '' if 'active_worker_principal_id' in t_cols
           else 'ALTER TABLE tasks ADD COLUMN active_worker_principal_id INTEGER REFERENCES principals(id);')
         self.conn.executescript(

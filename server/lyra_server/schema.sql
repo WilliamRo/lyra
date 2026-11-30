@@ -300,7 +300,8 @@ CREATE TABLE IF NOT EXISTS task_history (
   status TEXT,
   actor_principal_id INTEGER REFERENCES principals(id),
   created_at REAL NOT NULL,
-  worker_ids TEXT                -- v9: JSON list of who did the work; NULL (older rows) means the poster
+  worker_ids TEXT,               -- v9: JSON list of who did the work; NULL (older rows) means the poster
+  handoff TEXT                   -- v9: JSON {"from": id|null, "to": id|null} when the save changed the active worker
 );
 CREATE INDEX IF NOT EXISTS ix_task_history_task ON task_history(task_id, id);
 CREATE TABLE IF NOT EXISTS host_aliases (

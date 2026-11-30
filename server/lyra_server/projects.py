@@ -19,7 +19,7 @@ SUMMARY_MAX = 240
 DETAIL_MAX = 2000
 WORKERS_MAX = 8
 HISTORY_SELECT = (
-  'SELECT h.id, h.task_id, h.kind, h.summary, h.detail, h.status, h.actor_principal_id, h.created_at, h.worker_ids, '
+  'SELECT h.id, h.task_id, h.kind, h.summary, h.detail, h.status, h.actor_principal_id, h.created_at, h.worker_ids, h.handoff, '
   'p.id AS actor_id, p.handle AS actor_handle, p.display_name AS actor_name, p.avatar AS actor_avatar '
   'FROM task_history h LEFT JOIN principals p ON p.id = h.actor_principal_id')
 
@@ -92,6 +92,18 @@ def _worker_ids(row):
   return [i for i in ids if type(i) is int] if isinstance(ids, list) else None
 
 
+def _handoff_ids(row):
+  """(from, to) of the active-worker change a row records (v9), or None."""
+  try:
+    raw = json.loads(row['handoff']) if row['handoff'] else None
+  except ValueError:
+    raw = None
+  if not isinstance(raw, dict):
+    return None
+  ids = [raw.get('from'), raw.get('to')]
+  return tuple(i if type(i) is int else None for i in ids)
+
+
 def _entry(row, people=None):
   actor = None
   if row['actor_id'] is not None:
@@ -101,15 +113,21 @@ def _entry(row, people=None):
   workers = [people[i] for i in ids if i in people] if ids and people else []
   if not workers and actor:
     workers = [actor]                     # older rows, or workers since removed: the poster did the work
+  handoff = None
+  pair = _handoff_ids(row)
+  if pair:
+    person = lambda i: None if i is None else ((people or {}).get(i) or {'id': i, 'handle': None, 'display_name': f'#{i}',
+                                                                        'avatar': None})
+    handoff = {'from': person(pair[0]), 'to': person(pair[1])}
   return {'id': row['id'], 'task_id': row['task_id'], 'kind': row['kind'], 'summary': row['summary'],
           'detail': row['detail'], 'status': row['status'], 'actor': actor, 'workers': workers,
-          'created_at': row['created_at']}
+          'handoff': handoff, 'created_at': row['created_at']}
 
 
 def _entries(c, rows):
   """Timeline rows to entries, with every worker resolved in one query."""
   rows = list(rows)
-  people = _people(c, [i for r in rows for i in (_worker_ids(r) or [])])
+  people = _people(c, [i for r in rows for i in (_worker_ids(r) or [])] + [i for r in rows for i in (_handoff_ids(r) or ())])
   return [_entry(r, people) for r in rows]
 
 
@@ -122,14 +140,16 @@ def _assignee_summary(c, assignees, leader_id):
   return 'Assignees: ' + ', '.join(names.get(i, f'#{i}') + (' (lead)' if i == leader_id else '') for i in order)
 
 
-def _record(c, task_id, kind, summary, detail, status, actor_id, now, worker_ids=None):
-  """A timeline row; who did the work defaults to its poster."""
+def _record(c, task_id, kind, summary, detail, status, actor_id, now, worker_ids=None, handoff=None):
+  """A timeline row; who did the work defaults to its poster. handoff=(from, to) records an active-worker
+  change as data of its own, so neither a note nor a long summary can drop or cut it."""
   workers = list(dict.fromkeys(worker_ids)) if worker_ids else ([actor_id] if actor_id is not None else [])
   return c.execute(
-    'INSERT INTO task_history(task_id, kind, summary, detail, status, actor_principal_id, created_at, worker_ids) '
-    'VALUES (?,?,?,?,?,?,?,?)',
+    'INSERT INTO task_history(task_id, kind, summary, detail, status, actor_principal_id, created_at, worker_ids, handoff) '
+    'VALUES (?,?,?,?,?,?,?,?,?)',
     (task_id, kind, _clip(summary, SUMMARY_MAX), detail[:DETAIL_MAX] if detail else None, status, actor_id, now,
-     json.dumps(workers) if workers else None),
+     json.dumps(workers) if workers else None,
+     json.dumps({'from': handoff[0], 'to': handoff[1]}) if handoff else None),
   ).lastrowid
 
 
@@ -334,10 +354,9 @@ class ProjectsMixin:
           c.execute('UPDATE tasks SET version=version+1, updated_at=?, active_worker_principal_id=CASE WHEN '
                     f"active_worker_principal_id IN ({','.join('?' * len(assignees))}) THEN active_worker_principal_id "
                     'ELSE NULL END WHERE id=?', (now, *assignees, tid))
-          summary = _assignee_summary(c, assignees, leader)
-          if was_active is not None and was_active not in assignees:
-            summary += '; ' + _handoff_summary(c, was_active, None)
-          _record(c, tid, 'assignees', summary, 'After a project membership change.', was[2], actor['id'], now)
+          gone = was_active is not None and was_active not in assignees
+          _record(c, tid, 'assignees', _assignee_summary(c, assignees, leader), 'After a project membership change.',
+                  was[2], actor['id'], now, handoff=(was_active, None) if gone else None)
           self.events.append(c, 'project', id=pid, project_id=pid, task_id=tid, action='task_history')
         task_members = set(assignees) | ({pm} if pm is not None else set())
         t_cid = self._ensure_group_conversation(c, 'task', f'task:{tid}', pid, tid, task_members, now)
@@ -355,10 +374,8 @@ class ProjectsMixin:
     handoff, Task #21, the owner's choice: a row each time). Title, description and priority edits alone
     add nothing."""
     if not old:
-      summary = note or 'Task created'
-      if active_id is not None and not note:
-        summary += '; ' + _handoff_summary(c, None, active_id)
-      _record(c, tid, 'created', summary, detail, status, actor['id'], now)
+      _record(c, tid, 'created', note or 'Task created', detail, status, actor['id'], now,
+              handoff=(None, active_id) if active_id is not None else None)
       return
     kinds, parts = [], []
     was_reason = old['blocked_reason'] if old['status'] == 'blocked' else None
@@ -377,14 +394,17 @@ class ProjectsMixin:
     if assignees != current or leader_id != old['leader_principal_id']:
       kinds.append('assignees')
       parts.append(_assignee_summary(c, assignees, leader_id))
+    handoff = None
     if active_id != old['active_worker_principal_id']:
+      handoff = (old['active_worker_principal_id'], active_id)
       kinds.append('handoff')
-      parts.append(_handoff_summary(c, old['active_worker_principal_id'], active_id))
+      if not parts:                     # a handoff alone: its own words are the summary (and the card's line)
+        parts.append(_handoff_summary(c, *handoff))
     if note:
-      _record(c, tid, kinds[0] if kinds else 'note', note, detail, status, actor['id'], now)
+      _record(c, tid, kinds[0] if kinds else 'note', note, detail, status, actor['id'], now, handoff=handoff)
     elif kinds:
       _record(c, tid, kinds[0], '; '.join(parts), detail or (blocked_reason if reason_changed else None), status,
-              actor['id'], now)
+              actor['id'], now, handoff=handoff)
 
   def task_history(self, tid):
     """The full timeline of one task, oldest first."""

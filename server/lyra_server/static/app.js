@@ -4870,6 +4870,8 @@ function renderTaskHistory() {
         h('time', { datetime: new Date((e.created_at || 0) * 1000).toISOString(), title: fullTime(e.created_at),
           text: fullTime(e.created_at) })),
       h('p', { class: 'th-summary', text: e.summary }),
+      // A handoff saved with a note or other changes is its own line, from the row's data (Task #21 QA).
+      B.handoffLine(e) ? h('p', { class: 'th-handoff', text: B.handoffLine(e) }) : null,
       e.detail ? h('p', { class: 'th-detail', text: e.detail }) : null,
       workers.length || (ppl.showPoster && poster) ? h('div', { class: 'th-byline' },
         workers.length ? h('span', { class: 'th-workers', text: B.peopleNames(workers) }) : null,

@@ -3154,7 +3154,7 @@ class StageFiveFTaskHistoryTests(ServerCase):
     cw = t1['current_work']
     self.assertEqual((cw['kind'], cw['summary'], cw['detail'], cw['status'], cw['task_id']),
                      ('created', 'Task created', None, 'open', t1['id']))
-    self.assertEqual(set(cw), {'id', 'task_id', 'kind', 'summary', 'detail', 'status', 'actor', 'workers', 'created_at'})
+    self.assertEqual(set(cw), {'id', 'task_id', 'kind', 'summary', 'detail', 'status', 'actor', 'workers', 'handoff', 'created_at'})
     self.assertEqual((cw['actor']['handle'], set(cw['actor'])), ('owner', {'id', 'handle', 'display_name', 'avatar'}))
     t2 = self.api(o, 'POST', f"projects/{proj['id']}/tasks", {'title': 'Noted', 'assignee_ids': [dev.pid],
                                                              'history_note': '  Initial build  ',
@@ -3425,7 +3425,8 @@ class TaskWorkersTests(ServerCase):
                                                      'active_worker_id': dev.pid})['task']
     tid = t['id']
     self.assertEqual((t['active_worker']['handle'], set(t['active_worker'])), ('aw_dev', {'id', 'handle', 'display_name', 'avatar'}))
-    self.assertEqual(t['current_work']['summary'], 'Task created; Handoff: nobody \u2192 Aw_dev')
+    self.assertEqual(t['current_work']['summary'], 'Task created')
+    self.assertEqual(self.handoff(t['current_work']), (None, 'aw_dev'), 'the creation row records the first handoff as data')
     rows = len(self.history(o, tid))
     # A handoff is a PATCH: a new version, an event, and (the owner's choice) a timeline row each time.
     last_event = self.app.db.one('SELECT MAX(id) FROM events')[0]
@@ -3435,6 +3436,8 @@ class TaskWorkersTests(ServerCase):
     self.assertEqual(len(hist), rows + 1)
     self.assertEqual((hist[-1]['kind'], hist[-1]['summary'], hist[-1]['actor']['handle'], [w['handle'] for w in hist[-1]['workers']]),
                      ('handoff', 'Handoff: Aw_dev \u2192 Aw_qa', 'aw_pm', ['aw_pm']))
+    self.assertEqual(self.handoff(hist[-1]), ('aw_dev', 'aw_qa'))
+    self.assertEqual(set(hist[-1]['handoff']['to']), {'id', 'handle', 'display_name', 'avatar'})
     self.api(pm, 'PATCH', f'tasks/{tid}', {'active_worker_id': qa.pid})
     self.assertEqual(len(self.history(o, tid)), rows + 1, 'the same worker again is no handoff')
     ev = [json.loads(r['payload']) for r in self.app.db.all("SELECT payload FROM events WHERE type='project' AND id>?", (last_event,))]
@@ -3448,25 +3451,65 @@ class TaskWorkersTests(ServerCase):
     cleared = self.api(o, 'PATCH', f'tasks/{tid}', {'active_worker_id': None})['task']
     self.assertIsNone(cleared['active_worker'])
     self.assertEqual(cleared['current_work']['summary'], 'Handoff: Aw_qa \u2192 nobody')
+    self.assertEqual(self.handoff(cleared['current_work']), ('aw_qa', None))
     # Taken off the task, or out of the project: no longer the active worker.
     self.api(o, 'PATCH', f'tasks/{tid}', {'active_worker_id': qa.pid})
     dropped = self.api(o, 'PATCH', f'tasks/{tid}', {'assignee_ids': [dev.pid]})['task']
     self.assertIsNone(dropped['active_worker'])
-    self.assertEqual((dropped['current_work']['kind'], dropped['current_work']['summary']),
-                     ('assignees', 'Assignees: Aw_dev (lead); Handoff: Aw_qa \u2192 nobody'), 'one row for the save')
+    self.assertEqual((dropped['current_work']['kind'], dropped['current_work']['summary'], self.handoff(dropped['current_work'])),
+                     ('assignees', 'Assignees: Aw_dev (lead)', ('aw_qa', None)), 'one row for the save, the handoff as data')
     self.api(o, 'PATCH', f'tasks/{tid}', {'assignee_ids': [dev.pid, qa.pid], 'active_worker_id': qa.pid})
     before = self.task_view(o, pid, tid)['version']
     self.api(o, 'PATCH', f'projects/{pid}', {'member_ids': [pm.pid, dev.pid]})
     after = self.task_view(o, pid, tid)
     self.assertIsNone(after['active_worker'])
     self.assertEqual(after['version'], before + 1)
-    self.assertEqual(after['current_work']['summary'], 'Assignees: Aw_dev (lead); Handoff: Aw_qa \u2192 nobody')
+    self.assertEqual((after['current_work']['summary'], self.handoff(after['current_work'])),
+                     ('Assignees: Aw_dev (lead)', ('aw_qa', None)))
     # A task nobody is on, and the board payload, carry null.
     plain = self.api(o, 'POST', f'projects/{pid}/tasks', {'title': 'Idle', 'assignee_ids': [dev.pid]})['task']
     self.assertIsNone(plain['active_worker'])
     board = self.api(o, 'GET', 'board')
     btask = next(x for p2 in board['projects'] if p2['id'] == pid for x in p2['tasks'] if x['id'] == plain['id'])
     self.assertIn('active_worker', btask)
+
+  @staticmethod
+  def handoff(entry):
+    h = entry.get('handoff')
+    return None if h is None else tuple(p['handle'] if p else None for p in (h['from'], h['to']))
+
+  def test_a_handoff_is_never_lost_in_a_combined_save(self):
+    """QA (Sama, #1134): a handoff saved together with a note, a status change or a long blocked reason
+    keeps its before and after workers on the row, and the note and detail stay as entered."""
+    o, pm, dev, qa, _out, proj = self.setup_project('hx')
+    pid = proj['id']
+    # i. Create with an active worker and a note: the note is the summary, the handoff is data.
+    t = self.api(o, 'POST', f'projects/{pid}/tasks', {'title': 'Review', 'assignee_ids': [dev.pid, qa.pid],
+                                                     'active_worker_id': dev.pid, 'history_note': 'Start the review'})['task']
+    row = self.history(o, t['id'])[-1]
+    self.assertEqual((row['kind'], row['summary'], self.handoff(row)), ('created', 'Start the review', (None, 'hx_dev')))
+    # ii. Worker, status and a note with detail in one save: one row, note and detail kept, the handoff named.
+    n = len(self.history(o, t['id']))
+    self.api(o, 'PATCH', f"tasks/{t['id']}", {'active_worker_id': qa.pid, 'status': 'in_progress',
+                                             'history_note': 'Ready for QA', 'history_detail': 'Build 42 on staging'})
+    rows = self.history(o, t['id'])
+    self.assertEqual(len(rows), n + 1, 'still one row per save')
+    self.assertEqual((rows[-1]['kind'], rows[-1]['summary'], rows[-1]['detail'], self.handoff(rows[-1])),
+                     ('status', 'Ready for QA', 'Build 42 on staging', ('hx_dev', 'hx_qa')))
+    # iii. Worker plus a long blocked reason, no note: the summary may be cut, the handoff is not.
+    reason = 'Waiting for the staging database to be restored from last night\'s snapshot. ' * 6
+    self.api(o, 'PATCH', f"tasks/{t['id']}", {'active_worker_id': dev.pid, 'status': 'blocked', 'blocked_reason': reason})
+    last = self.history(o, t['id'])[-1]
+    self.assertEqual(last['kind'], 'blocked')
+    self.assertLessEqual(len(last['summary']), 240)
+    self.assertTrue(last['summary'].endswith('\u2026'), 'the generated summary was clipped')
+    self.assertEqual(self.handoff(last), ('hx_qa', 'hx_dev'), 'the handoff survives the clipped summary')
+    # iv. A handoff alone still reads as one in its summary (the card's line), and other rows carry none.
+    self.api(o, 'PATCH', f"tasks/{t['id']}", {'active_worker_id': qa.pid})
+    alone = self.history(o, t['id'])[-1]
+    self.assertEqual((alone['kind'], alone['summary'], self.handoff(alone)), ('handoff', 'Handoff: Hx_dev \u2192 Hx_qa', ('hx_dev', 'hx_qa')))
+    self.api(o, 'POST', f"tasks/{t['id']}/history", {'summary': 'Milestone without a handoff'})
+    self.assertIsNone(self.history(o, t['id'])[-1]['handoff'])
 
   def test_v8_to_v9_upgrade_and_backup_keep_workers(self):
     from lyra_server.db import Database
@@ -3484,7 +3527,7 @@ class TaskWorkersTests(ServerCase):
         self.assertEqual(json.loads(conn.execute("SELECT worker_ids FROM task_history WHERE task_id=? AND summary='QA sign-off'",
                                                  (tid,)).fetchone()[0]), [qa.pid])
         # The same data as a v8 database: no worker_ids, no active worker column.
-        conn.executescript("ALTER TABLE task_history DROP COLUMN worker_ids;"
+        conn.executescript("ALTER TABLE task_history DROP COLUMN worker_ids; ALTER TABLE task_history DROP COLUMN handoff;"
                            "ALTER TABLE tasks DROP COLUMN active_worker_principal_id;"
                            "UPDATE meta SET value='8' WHERE key='schema_version';")
       finally:

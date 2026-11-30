@@ -1497,6 +1497,21 @@ class WiredBoardTests(unittest.TestCase):
       self.assertEqual(chrome.eval(line % "'Handoff: Gem'"), [1, 'Dario', None], 'the handoff row: Dario made it')
       self.assertEqual(chrome.eval("[...document.querySelectorAll('#th-list .th-item')].filter((li) =>"
                                    " li.querySelector('.th-kind-pill').textContent === 'Handoff').length"), 2)
+      # A handoff saved with a status change and a note: the note stays the summary, the handoff its own line.
+      chrome.eval("document.getElementById('task-history-dialog').close(), true")
+      task = next(t for p2 in o.call('GET', '/api/v1/projects')['projects'] for t in p2['tasks'] if t['id'] == csp)
+      o.call('PATCH', f'/api/v1/tasks/{csp}', {'active_worker_id': ids['gem'], 'status': 'in_review',
+                                             'history_note': 'Ready for QA', 'expected_version': task['version']})
+      chrome.wait_for(f"{who} === 'Working now: Gem'", timeout=6)
+      chrome.eval(f"{row}.querySelector('[data-act=\"history\"]').click(), true")
+      chrome.wait_for("[...document.querySelectorAll('#th-list .th-summary')].some((x) => x.textContent === 'Ready for QA')", timeout=6)
+      ready = ("(() => { const li = [...document.querySelectorAll('#th-list .th-item')].find((x) =>"
+               " x.querySelector('.th-summary').textContent === 'Ready for QA'); const hl = li.querySelector('.th-handoff');"
+               " return [li.querySelector('.th-kind-pill').textContent, hl ? hl.textContent : null]; })()")
+      self.assertEqual(chrome.eval(ready), ['Status', 'Handoff: nobody \u2192 Gem'])
+      self.assertFalse(chrome.eval("[...document.querySelectorAll('#th-list .th-item')].some((li) =>"
+                                   " li.querySelector('.th-summary').textContent.startsWith('Handoff:') && li.querySelector('.th-handoff'))"),
+                       'a handoff alone is not said twice')
       self.assertEqual(chrome.console_problems(), [])
     finally:
       chrome.close()

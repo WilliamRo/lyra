@@ -1244,6 +1244,15 @@
     assert.eq(LB.peopleNames([{ handle: 'kimi' }, {}]), 'kimi and Someone');
     assert.eq(LB.peopleNames([]), '');
     assert.eq(LB.historyKindLabel('handoff'), 'Handoff');
+    var dev = { id: 2, display_name: 'Dev' }, qaP = { id: 3, display_name: 'QA' };
+    assert.eq(LB.handoffLine({ summary: 'Ready for QA', handoff: { from: dev, to: qaP } }), 'Handoff: Dev → QA',
+      'a note keeps its words; the handoff gets its own line');
+    assert.eq(LB.handoffLine({ summary: 'Start the review', handoff: { from: null, to: dev } }), 'Handoff: nobody → Dev');
+    assert.eq(LB.handoffLine({ summary: 'x', handoff: { from: qaP, to: null } }), 'Handoff: QA → nobody');
+    assert.eq(LB.handoffLine({ summary: 'Handoff: Dev → QA', handoff: { from: dev, to: qaP } }), null, 'no repeat of the summary');
+    assert.eq(LB.handoffLine({ summary: 'x', handoff: { from: { id: 9 }, to: dev } }), 'Handoff: #9 → Dev', 'an unknown person');
+    assert.eq(LB.handoffLine({ summary: 'x', handoff: null }), null);
+    assert.eq(LB.handoffLine({ summary: 'x' }), null);
     assert.deep(LB.activeWorker({ active_worker: gem }), gem);
     assert.eq(LB.activeWorker({ active_worker: null }), null);
     assert.eq(LB.activeWorker({}), null);
