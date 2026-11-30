@@ -526,7 +526,7 @@ class QAState:
 
   def __init__(self):
     self.lock = threading.Lock()
-    self.fail = []          # [{'path', 'status', 'count'}]
+    self.fail = []          # [{'path', 'status', 'count'}], fail_held adds 'event', 'timeout', 'method'
     self.stall = []         # [{'path', 'ms', 'count'}]
     self.hold = []          # [{'path', 'count', 'event'}]: forward now, send headers, deliver the body on release
     self.reset_next = False
@@ -544,6 +544,15 @@ class QAState:
     with self.lock:
       self.hold.append({'path': path, 'count': 1, 'event': ev, 'timeout': timeout,
                         'query_re': re.compile(query_re) if query_re else None, 'method': method})
+    return ev
+
+  def fail_held(self, path, status=503, method=None, timeout=30):
+    """Fail the next `path` request with `status` without forwarding it, once the event is set: a write
+    that never reaches the server and fails late (the board shows its waiting state meanwhile)."""
+    ev = threading.Event()
+    with self.lock:
+      self.fail.append({'path': path, 'count': 1, 'status': status, 'event': ev, 'timeout': timeout, 'method': method})
+      self.expected.add(path)
     return ev
 
   def take(self, rules, path, query='', method=''):
@@ -694,8 +703,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
              'status': None}
     with self.qa.lock:
       self.qa.log.append(entry)
-    failing = self.qa.take(self.qa.fail, u.path)
+    failing = self.qa.take(self.qa.fail, u.path, u.query or '', self.command)
     if failing:
+      if failing.get('event'):
+        failing['event'].wait(failing['timeout'])
       self._json(failing['status'], {'error': 'qa_injected', 'message': f"QA injected {failing['status']}"})
       entry['end'], entry['status'] = time.monotonic(), failing['status']
       return

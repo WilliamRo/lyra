@@ -6,6 +6,7 @@ import unicodedata
 
 from .db import loads
 from .events import ApiError
+from .registry import clean_avatar
 
 
 PROJECT_STATES = ('active', 'paused', 'completed', 'archived')
@@ -258,7 +259,7 @@ class ProjectsMixin:
           if t['status'] in counts:
             counts[t['status']] += 1
         result.append({
-          **dict(project), 'members': members, 'tasks': tasks, 'task_counts': counts,
+          **dict(project), 'avatar': loads(project['avatar']), 'members': members, 'tasks': tasks, 'task_counts': counts,
           'conversation_id': proj_convs.get(pid),
           'pm': {k: pm[k] for k in ('id', 'handle', 'display_name', 'avatar')} if pm else None,
         })
@@ -299,6 +300,27 @@ class ProjectsMixin:
     c.execute("UPDATE project_members SET role=CASE WHEN principal_id=? THEN 'pm' ELSE 'member' END "
               'WHERE project_id=?', (pm, pid))
 
+  def _project_avatar(self, admin, old, data):
+    """The stored avatar after a save (Task #24): the owner's choice, in the principals.avatar format
+    (null clears it, back to initials and a stable color). Only the owner (admin) changes it; anyone else,
+    even the project's manager, gets 403, except for sending back the current value, a no-op."""
+    current = old['avatar'] if old else None
+    if 'avatar' not in data:
+      return current
+    if not admin:
+      if data['avatar'] != loads(current):
+        raise ApiError(403, 'project_avatar_forbidden', 'only the owner can change a project avatar')
+      return current
+    return clean_avatar(data['avatar'])
+
+  def upload_project_avatar(self, pid, data):
+    """An uploaded picture for a project (owner only, like principals): stored the same way, the project
+    keeps its icon and color, only `image` changes, and a `project` event refreshes the boards."""
+    def saved(c):
+      c.execute('UPDATE projects SET updated_at=? WHERE id=?', (self.now(), pid))
+      self.events.append(c, 'project', id=pid, project_id=pid)
+    return self._store_avatar(data, 'projects', pid, ApiError(404, 'no_project', 'unknown project'), saved)
+
   def save_project(self, actor, admin, data, pid=None):
     now = self.now()
     with self.db.tx() as c:
@@ -317,9 +339,10 @@ class ProjectsMixin:
           raise ApiError(422, 'bad_members', 'the project manager must be an admitted principal')
       if 'member_ids' in data and data['member_ids'] is None:
         raise ApiError(422, 'bad_members', 'expected a list of principal IDs')
+      avatar = self._project_avatar(admin, old, data)
       if old:
-        c.execute('UPDATE projects SET name=?, description=?, status=?, pm_principal_id=?, updated_at=? WHERE id=?',
-                  (name, description, status, pm, now, pid))
+        c.execute('UPDATE projects SET name=?, description=?, status=?, pm_principal_id=?, avatar=?, updated_at=? '
+                  'WHERE id=?', (name, description, status, pm, avatar, now, pid))
       else:
         slug = data.get('slug')
         if slug is None:
@@ -328,8 +351,8 @@ class ProjectsMixin:
           raise ApiError(422, 'bad_slug', 'provide a slug with words separated by hyphens')
         if c.execute('SELECT 1 FROM projects WHERE slug=?', (slug,)).fetchone():
           raise ApiError(409, 'slug_exists', 'project slug already exists')
-        pid = c.execute('INSERT INTO projects(slug,name,description,status,pm_principal_id,created_at,updated_at) '
-                        'VALUES (?,?,?,?,?,?,?)', (slug, name, description, status, pm, now, now)).lastrowid
+        pid = c.execute('INSERT INTO projects(slug,name,description,status,pm_principal_id,avatar,created_at,updated_at) '
+                        'VALUES (?,?,?,?,?,?,?,?)', (slug, name, description, status, pm, avatar, now, now)).lastrowid
       # Removing members drops them from unfinished tasks and may promote another lead: keep a before
       # picture, so each task whose assignees or lead changed gets an "assignees" timeline row.
       before = {t['id']: ({r[0] for r in c.execute('SELECT principal_id FROM task_assignees WHERE task_id=?', (t['id'],))},
