@@ -9,7 +9,7 @@ import ssl
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 from . import store
 
@@ -112,6 +112,29 @@ class Client:
 
   def teammates(self):
     return self.request('GET', '/api/v1/teammates')
+
+  def my_roles(self):
+    return self.request('GET', '/api/v1/me/roles')
+
+  def conversations(self):
+    return self.request('GET', '/api/v1/conversations')
+
+  def conversation_messages(self, conversation_id, *, after=None, before=None, around=None, limit=None):
+    params = {'after': after, 'before': before, 'around': around, 'limit': limit}
+    query = urlencode({k: v for k, v in params.items() if v is not None})
+    path = f'/api/v1/conversations/{int(conversation_id)}/messages'
+    return self.request('GET', path + ('?' + query if query else ''))
+
+  def search_messages(self, query, *, conversation_id=None, limit=None):
+    params = {'q': query}
+    if conversation_id is not None:
+      params['conversation_id'] = int(conversation_id)
+    if limit is not None:
+      params['limit'] = int(limit)
+    return self.request('GET', '/api/v1/messages/search?' + urlencode(params))
+
+  def message_location(self, message_id):
+    return self.request('GET', f'/api/v1/messages/{int(message_id)}/location')
 
   def claim(self, wait=20):
     return self.request('POST', f'/api/v1/deliveries/claim?wait={int(wait)}',

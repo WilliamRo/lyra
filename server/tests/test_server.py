@@ -3868,5 +3868,202 @@ class ProjectAvatarTests(ServerCase):
         db.close()
 
 
+class StageFiveHSenateTests(ServerCase):
+
+  def api(self, who, method, path, data=None, status=200):
+    actual, body = who.call(method, '/api/v1/' + path, data)
+    self.assertEqual(actual, status, (method, path, body))
+    return body
+
+  def test_roster_transitions_events_and_revocation(self):
+    o = self.owner()
+    a, b = self.agent(o, 'civic-a'), self.agent(o, 'civic-b')
+    start = self.app.events.latest_id()
+    for agent in (a, a, b):
+      self.api(o, 'POST', 'senate/senators', {'principal_id': agent.pid})
+    self.api(o, 'POST', 'senate/consul', {'principal_id': a.pid})
+    roster = self.api(o, 'POST', 'senate/senators', {'principal_id': a.pid})['senators']
+    self.assertEqual({r['id']: r['role'] for r in roster if r['id'] in (a.pid, b.pid)},
+                     {a.pid: 'consul', b.pid: 'senator'})
+    self.assertEqual(self.api(o, 'DELETE', f'senate/senators/{a.pid}', status=409)['error'], 'consul_active')
+    self.api(o, 'POST', 'senate/consul', {'principal_id': b.pid})
+    self.assertEqual(self.api(a, 'GET', 'me')['principal']['role'], 'senator')
+    self.api(o, 'DELETE', 'senate/consul')
+    self.assertEqual(self.api(b, 'GET', 'me/roles')['effective_roles'], ['member', 'senator'])
+    for _ in range(2):
+      self.api(o, 'DELETE', f'senate/senators/{b.pid}')
+    self.assertEqual(self.api(b, 'GET', 'me/roles')['effective_roles'], ['member'])
+    changes = [e['payload'] for e in self.app.events.since(start) if e['type'] == 'principal']
+    self.assertEqual([p['id'] for p in changes if p['action'] == 'senator_appointed'], [a.pid, b.pid])
+    self.assertEqual([p['id'] for p in changes if p['action'] == 'senator_removed'], [b.pid])
+    self.api(o, 'POST', f'admin/principals/{a.pid}/revoke', {})
+    self.assertIsNone(self.app.db.one('SELECT role FROM principals WHERE id=?', (a.pid,))[0])
+    self.api(a, 'GET', 'me/roles', status=401)
+    self.assertNotIn(a.pid, [r['id'] for r in self.api(o, 'GET', 'senate')['senators']])
+    self.api(o, 'POST', 'senate/senators', {'principal_id': a.pid}, 409)
+    self.api(o, 'POST', 'senate/senators', {'principal_id': True}, 422)
+    self.api(o, 'DELETE', 'senate/senators/199999', status=404)
+
+  def test_policy_visibility_and_owner_edits(self):
+    o = self.owner()
+    m, s, c = [self.agent(o, handle) for handle in ('pol-m', 'pol-s', 'pol-c')]
+    self.api(o, 'POST', 'senate/senators', {'principal_id': s.pid})
+    self.api(o, 'POST', 'senate/consul', {'principal_id': c.pid})
+    roles = ['member', 'senator', 'consul', 'owner']
+    start = self.app.events.latest_id()
+    for role in roles:
+      policy = self.api(o, 'PUT', 'senate/roles/' + role, {'info': 'i-' + role, 'charter': 'c-' + role})['role_policy']
+      self.assertEqual(policy['updated_by_principal_id'], self.app.owner_principal()['id'])
+      self.assertEqual(policy['updated_by']['handle'], 'owner')
+      self.assertEqual(policy['updated_at'], self.app.now())
+    events = [e['payload'] for e in self.app.events.since(start) if e['type'] == 'role_policy']
+    self.assertEqual(events, [{'role': role, 'action': 'updated'} for role in roles])
+    for n, who in enumerate((m, s, c, o), 1):
+      with self.subTest(tier=roles[n-1]):
+        mine = self.api(who, 'GET', 'me/roles')
+        self.assertEqual(mine['effective_roles'], roles[:n])
+        self.assertEqual([(p['role'], p['info'], p['charter']) for p in mine['role_policies']],
+                         [(r, 'i-' + r, 'c-' + r) for r in roles[:n]])
+        if who is o:
+          for path in ('board', 'senate', 'senate/roles'):
+            self.assertEqual(self.api(o, 'GET', path)['role_policies'], mine['role_policies'])
+        else:
+          me = self.api(who, 'GET', 'me')
+          self.assertEqual(me['role_policies'], mine['role_policies'])
+          self.assertEqual(me['effective_roles'], mine['effective_roles'])
+          visible = json.dumps([me, self.api(who, 'GET', 'teammates')])
+          for r in roles[n:]:
+            self.assertNotIn('i-' + r, visible)
+            self.assertNotIn('c-' + r, visible)
+          for method, path, data in [('GET', 'senate/roles', None), ('PUT', 'senate/roles/owner', {}),
+                                     ('POST', 'senate/senators', {'principal_id': m.pid}),
+                                     ('DELETE', f'senate/senators/{s.pid}', None)]:
+            self.api(who, method, path, data, 403)
+    for body in ({}, {'info': [], 'charter': ''}, {'info': '', 'charter': 'x' * 32769}):
+      self.api(o, 'PUT', 'senate/roles/member', body, 422)
+    stamp = self.api(o, 'GET', 'senate/roles')['role_policies'][0]['updated_at']
+    edit = {'info': 'first edit', 'charter': 'first charter', 'expected_updated_at': stamp}
+    changed = self.api(o, 'PUT', 'senate/roles/member', edit)['role_policy']
+    self.assertGreater(changed['updated_at'], stamp)
+    self.assertEqual(self.api(o, 'PUT', 'senate/roles/member', edit)['role_policy'], changed)
+    edit['charter'] = 'second charter'
+    self.assertEqual(self.api(o, 'PUT', 'senate/roles/member', edit, 409)['error'], 'role_policy_conflict')
+    self.assertEqual(self.api(m, 'GET', 'me/roles')['role_policies'][0], changed)
+    self.api(o, 'PUT', 'senate/roles/absent', {'info': '', 'charter': ''}, 422)
+    body = {'charter': '界' * 32768, 'info': '界' * 32768}
+    self.assertEqual(self.api(o, 'PUT', 'senate/roles/owner', body)['role_policy']['charter'], body['charter'])
+    self.assertEqual(self.api(o, 'PUT', 'senate/roles/owner', {'info': '', 'charter': ''})['role_policy']['info'], '')
+
+  def test_global_reads_and_membership_writes(self):
+    o = self.owner()
+    a, b, m, s, c = [self.agent(o, 'read-' + h) for h in ('a', 'b', 'm', 's', 'c')]
+    self.api(o, 'POST', 'senate/senators', {'principal_id': s.pid})
+    self.api(o, 'POST', 'senate/consul', {'principal_id': c.pid})
+    self.checkin(b, capabilities={'images': True})
+    png = b'\x89PNG\r\n\x1a\n' + bytes(32)
+    aid, draft = [self.api(a, 'POST', 'attachments', png)['attachment']['id'] for _ in range(2)]
+    msg = self.api(a, 'POST', 'messages', {'to': b.pid, 'body': 'civicsample',
+                                            'attachment_ids': [aid]})['message']
+    mid, cid = msg['id'], msg['conversation_id']
+    for who in (a, m, s, c, o):
+      with self.subTest(viewer=getattr(who, 'handle', 'owner')):
+        readable = who is not m
+        convs = self.api(who, 'GET', 'conversations')['conversations']
+        matches = [row for row in convs if row['id'] == cid]
+        self.assertEqual(len(matches), int(readable))
+        search = self.api(who, 'GET', 'messages/search?q=civicsample')
+        self.assertEqual([r['id'] for r in search['results']], [mid] if readable else [])
+        st = 200 if readable else 403
+        history = self.api(who, 'GET', f'conversations/{cid}/messages', status=st)
+        for path in (f'messages/{mid}/location', f'messages/{mid}/lifecycle',
+                     f'messages/search?q=civicsample&conversation_id={cid}'):
+          self.api(who, 'GET', path, status=st)
+        blob = self.api(who, 'GET', f'attachments/{aid}', status=st)
+        if readable:
+          self.assertEqual(blob, png)
+          self.assertEqual([r['id'] for r in history['messages']], [mid])
+          self.assertEqual((matches[0]['read_only'], history['read_only']), (who is not a, who is not a))
+        self.api(who, 'GET', f'attachments/{draft}', status=200 if who is a else 403)
+        if who in (m, s, c):
+          for method, path, data in [
+              ('POST', 'messages', {'conversation_id': cid, 'body': 'note'}),
+              ('POST', f'conversations/{cid}/messages', {'body': 'note'}),
+              ('POST', f'messages/{mid}/reply', {'body': 'reply'}),
+              ('PUT', f'messages/{mid}/reactions/ok', {}),
+              ('DELETE', f'messages/{mid}/reactions/ok', None),
+              ('POST', f'conversations/{cid}/read', {'last_read_message_id': mid}),
+              ('PUT', f'messages/{mid}/progress', {'phase': 'working'}),
+              ('POST', f'messages/{mid}/cancel', {})]:
+            self.assertEqual(self.api(who, method, path, data, 403)['error'], 'not_member', path)
+    self.assertEqual(self.api(b, 'POST', f'messages/{mid}/cancel', {}, 403)['error'], 'not_sender')
+    self.api(o, 'POST', f'messages/{mid}/cancel', {})
+    own = self.api(s, 'POST', 'messages', {'to': a.pid, 'body': 'member message'})['message']
+    transcript = self.api(s, 'GET', f"conversations/{own['conversation_id']}/messages")
+    self.assertFalse(transcript['read_only'])
+    self.assertEqual(transcript['messages'][0]['sender']['role'], 'senator')
+    self.api(s, 'PUT', f"messages/{own['id']}/reactions/ok", {})
+    self.api(o, 'DELETE', f'senate/senators/{s.pid}')
+    self.api(s, 'GET', f'conversations/{cid}/messages', status=403)
+    self.assertEqual(self.api(s, 'GET', 'messages/search?q=civicsample')['results'], [])
+
+  def test_shared_operations_and_consul_only_invites(self):
+    o = self.owner()
+    m, s, c = [self.agent(o, 'ops-' + h) for h in ('m', 's', 'c')]
+    self.api(o, 'POST', 'senate/senators', {'principal_id': s.pid})
+    self.api(o, 'POST', 'senate/consul', {'principal_id': c.pid})
+    pm = self.agent(o, 'ops-pm')
+    project = self.api(o, 'POST', 'projects', {'name': 'Common project', 'pm_principal_id': pm.pid})['project']
+    pid = project['id']
+    tid = self.api(pm, 'POST', f'projects/{pid}/tasks', {'title': 'Common task', 'assignee_ids': [pm.pid]})['task']['id']
+    for who, role in ((m, 'member'), (s, 'senator'), (c, 'consul'), (o, 'owner')):
+      with self.subTest(role=role):
+        st = 403 if who is m else 200
+        self.api(who, 'GET', 'servers', status=st)
+        self.api(who, 'GET', 'consul/agents/controls', status=st)
+        self.api(who, 'POST', f'consul/agents/{m.pid}/wake', {'reason': 'test'}, st)
+        self.api(who, 'POST', 'projects', {'name': 'Civic ' + role}, st)
+        self.api(who, 'PATCH', f'projects/{pid}', {'description': role}, st)
+        self.api(who, 'POST', f'projects/{pid}/tasks', {'title': role, 'assignee_ids': [pm.pid]}, st)
+        self.api(who, 'PATCH', f'tasks/{tid}', {'priority': 1}, st)
+        self.api(who, 'POST', f'tasks/{tid}/history', {'summary': role}, st)
+        server = self.api(who, 'POST', 'servers', {'slug': 'civic-' + role, 'name': role}, st)
+        sid = server['server']['id'] if st == 200 else 1
+        self.api(who, 'PATCH', f'servers/{sid}', {'name': 'test'}, st)
+        self.api(who, 'DELETE', f'servers/{sid}', status=st)
+        if who is not o:
+          ist = 200 if who is c else 403
+          self.api(who, 'GET', 'consul/invites', status=ist)
+          self.api(who, 'POST', 'consul/invites', {'handle': 'invite-' + role, 'reason': 'test'}, ist)
+
+  def test_v8_upgrade_and_fresh_policy_rows(self):
+    from lyra_server.db import Database
+    with tempfile.TemporaryDirectory() as td:
+      path = Path(td) / 'state.sqlite'
+      db = Database(path)
+      try:
+        rows = [dict(r) for r in db.all('SELECT * FROM role_policies ORDER BY role')]
+        self.assertEqual([r['role'] for r in rows], ['consul', 'member', 'owner', 'senator'])
+        self.assertTrue(all(r['info'] == r['charter'] == '' and r['updated_by_principal_id'] is None for r in rows))
+        db.conn.executescript("DROP TABLE role_policies; UPDATE meta SET value='8' WHERE key='schema_version';"
+                              "INSERT INTO principals(kind,handle,display_name,status,role,created_at) "
+                              "VALUES('agent','existing','Existing','admitted','consul',1);")
+      finally:
+        db.close()
+      db = Database(path)
+      try:
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '9')
+        self.assertEqual(db.one("SELECT role FROM principals WHERE handle='existing'")[0], 'consul')
+        self.assertEqual(db.one("SELECT COUNT(*) FROM role_policies WHERE info='' AND charter=''")[0], 4)
+        self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE name='uq_principal_consul'"))
+        db.conn.execute("UPDATE role_policies SET charter='persisted-value' WHERE role='member'")
+      finally:
+        db.close()
+      db = Database(path)
+      try:
+        self.assertEqual(db.one("SELECT charter FROM role_policies WHERE role='member'")[0], 'persisted-value')
+      finally:
+        db.close()
+
+
 if __name__ == '__main__':
   unittest.main()

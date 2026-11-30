@@ -69,9 +69,9 @@ def main(argv=None):
   j.add_argument('--ca-bundle')
   j.add_argument('--modes', choices=('auto', 'queue'), default='auto')
 
-  for name in ('link', 'unlink', 'check', 'stream', 'daemon', 'teammates'):
+  for name in ('link', 'unlink', 'check', 'stream', 'daemon', 'teammates', 'my-roles', 'conversations'):
     sp = sub.add_parser(name)
-    sp.add_argument('handle', nargs='?' if name in ('unlink', 'check', 'teammates') else None)
+    sp.add_argument('handle', nargs='?' if name in ('unlink', 'check', 'teammates', 'my-roles', 'conversations') else None)
 
   s = sub.add_parser('send', help='start or continue a direct conversation')
   s.add_argument('handle', nargs='?')
@@ -104,6 +104,24 @@ def main(argv=None):
   hs.add_argument('handle', nargs='?')
   hs.add_argument('--with', dest='with_', default='owner')
   hs.add_argument('--limit', type=int, default=20)
+
+  msgs = sub.add_parser('conversation-messages', help='read a conversation by ID')
+  msgs.add_argument('handle', nargs='?')
+  msgs.add_argument('--conversation', required=True, type=int)
+  window = msgs.add_mutually_exclusive_group()
+  for cursor in ('after', 'before', 'around'):
+    window.add_argument('--' + cursor, type=int)
+  msgs.add_argument('--limit', type=int)
+
+  search = sub.add_parser('search-messages', help='search conversations visible to this identity')
+  search.add_argument('handle', nargs='?')
+  search.add_argument('--query', required=True)
+  search.add_argument('--conversation', type=int)
+  search.add_argument('--limit', type=int)
+
+  loc = sub.add_parser('message-location', help='locate a visible message by ID')
+  loc.add_argument('handle', nargs='?')
+  loc.add_argument('--message', required=True, type=int)
 
   ck = sub.add_parser('checkins', help='pause or resume check-ins (presence tests)')
   ck.add_argument('handle')
@@ -139,6 +157,17 @@ def main(argv=None):
       return daemon.run(a.handle)
     elif a.cmd == 'teammates':
       out(_client(_resolve(a.handle)).teammates())
+    elif a.cmd == 'my-roles':
+      out(_client(_resolve(a.handle)).my_roles())
+    elif a.cmd == 'conversations':
+      out(_client(_resolve(a.handle)).conversations())
+    elif a.cmd == 'conversation-messages':
+      out(_client(_resolve(a.handle)).conversation_messages(a.conversation, after=a.after, before=a.before,
+                                                            around=a.around, limit=a.limit))
+    elif a.cmd == 'search-messages':
+      out(_client(_resolve(a.handle)).search_messages(a.query, conversation_id=a.conversation, limit=a.limit))
+    elif a.cmd == 'message-location':
+      out(_client(_resolve(a.handle)).message_location(a.message))
     elif a.cmd in ('send', 'reply'):
       h = _resolve(a.handle)
       client = _client(h)

@@ -177,7 +177,7 @@ class Database:
         v = 8
       if v == 8:
         # Pre-release Stage 5D databases may lack the confirmed model columns, or have them unfilled:
-        # applied rows carry their confirmed model/effort in applied_*. Idempotent, so it runs on every start.
+        # applied rows carry their confirmed model/effort in applied_*.
         cols = {r[1] for r in self.conn.execute('PRAGMA table_info(agent_model_config)')}
         missing = [c for c in ('confirmed_model', 'confirmed_effort') if c not in cols]
         self.conn.executescript('BEGIN;' + ''.join(

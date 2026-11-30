@@ -366,6 +366,8 @@ class MessagingMixin:
       m = c.execute('SELECT recipient_id, conversation_id FROM messages WHERE id=?', (mid,)).fetchone()
       if not m:
         raise ApiError(404, 'no_message', 'unknown message')
+      if not self._is_member(c, m['conversation_id'], actor['id']):
+        raise ApiError(403, 'not_member', 'you are not in this conversation')
       has_deliv_tbl = c.execute('SELECT 1 FROM message_deliveries WHERE message_id=? LIMIT 1', (mid,)).fetchone()
       if has_deliv_tbl:
         if not c.execute('SELECT 1 FROM message_deliveries WHERE message_id=? AND recipient_id=?',
@@ -756,7 +758,7 @@ class MessagingMixin:
         'members': [{'id': m['id'], 'display_name': m['display_name'], 'handle': m['handle'],
                      'kind': m['kind'], 'status': m['status'], 'role': m['role'],
                      'avatar': loads(m['avatar'])} for m in mem],
-        'read_only': viewer['kind'] == 'owner' and viewer['id'] not in member_ids,
+        'read_only': viewer['id'] not in member_ids,
         'last': ({'id': last['id'], 'excerpt': self.excerpt(last, 120, count=image_counts.get(last['id'], 0)),
                   'created_at': last['created_at'], 'sender_id': last['sender_id']} if last else None),
       })
@@ -1047,6 +1049,8 @@ class MessagingMixin:
       m = c.execute('SELECT * FROM messages WHERE id=?', (mid,)).fetchone()
       if not m:
         raise ApiError(404, 'no_message', 'unknown message')
+      if not admin and not self._is_member(c, m['conversation_id'], actor['id']):
+        raise ApiError(403, 'not_member', 'you are not in this conversation')
       if not admin and m['sender_id'] != actor['id']:
         raise ApiError(403, 'not_sender', 'only the sender or administrator can cancel this message')
       has_delivs = c.execute('SELECT 1 FROM message_deliveries WHERE message_id=? LIMIT 1', (mid,)).fetchone()
@@ -1072,13 +1076,13 @@ class MessagingMixin:
     self.events.notify()
     return {'message': self.message_view(mid)}
 
-  def message_lifecycle(self, viewer, mid, admin=False):
+  def message_lifecycle(self, viewer, mid, include_all=False):
     with self.db.lock:
       c = self.db.conn
       m = c.execute('SELECT * FROM messages WHERE id=?', (mid,)).fetchone()
       if not m:
         raise ApiError(404, 'no_message', 'unknown message')
-      if not admin and not self._is_member(c, m['conversation_id'], viewer['id']):
+      if not include_all and not self._is_member(c, m['conversation_id'], viewer['id']):
         raise ApiError(403, 'not_member', 'you are not in this conversation')
       attempts = c.execute('SELECT lease_id, claimed_at, lease_until, outcome, outcome_at, recipient_id '
                            'FROM delivery_attempts WHERE message_id=? ORDER BY id', (mid,)).fetchall()

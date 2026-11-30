@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Stage 5H governance (schema v9).** The Owner can appoint multiple Senators and edit each tier's info and charter. Consuls retain Senator standing when replaced or dismissed. Senators and Consuls can read conversations across the instance and manage servers, wake agents and manage projects. Conversation membership still governs posting and reactions. Role-policy reads follow the caller's tier.
+
 - **Unread quick list:** `Tab` (when not typing), or a click on the Chats tab while already on Chats, opens a menu under the Chats tab with every chat that has unread messages for you, mentions of you first and then the newest. Enter or a click opens the chat at its first unread mention; Escape closes. With nothing unread, a brief "No unread chats" note (owner request #1248).
 
 - **Projects:** the header create buttons (New project, New task) are a quiet "+" square on the info wash, with the label as tooltip and accessible name (owner's choice E from the style gallery); 44 px on touch.
