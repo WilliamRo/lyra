@@ -2150,6 +2150,16 @@ function groupKindLabel(kind) { return kind === 'task' ? 'Task' : 'Project'; }
 
 function groupMembersCount(c) { return (c.members || []).length; }
 
+function mentionLabel(count) { return `${count} unread mention${count === 1 ? '' : 's'} of you`; }
+
+function setMentionBadge(el, count) {
+  el.hidden = !count;
+  el.textContent = count === 1 ? '@' : '@' + (count > 99 ? '99+' : count);
+  el.title = mentionLabel(count);
+  el.setAttribute('aria-label', el.title);
+  return el;
+}
+
 function renderTitle() {
   const unread = S.convs.reduce((n, c) => n + B.ownerUnread(c), 0);     // agent-to-agent never counts
   const needs = S.needs.length;
@@ -2157,6 +2167,7 @@ function renderTitle() {
   badge.hidden = !unread;
   badge.textContent = unread > 99 ? '99+' : String(unread);
   badge.setAttribute('aria-label', `${unread} unread`);
+  setMentionBadge($('tab-mentions'), S.convs.reduce((n, c) => n + (c.unread_mention_count || 0), 0));
   const nb = $('tab-needs');
   nb.hidden = !needs;
   nb.textContent = String(needs);
@@ -2214,7 +2225,9 @@ function convRow(c, opts) {
       h('span', { text: c.last ? shortTime(c.last.created_at) : '' }),
       group && !unread ? h('span', { class: 'conv-members', title: `${members} member${members === 1 ? '' : 's'}`,
         'aria-label': `${members} member${members === 1 ? '' : 's'}` }, icon('people', 12), h('span', { class: 'tnum', text: String(members) })) : null,
-      unread ? h('span', { class: 'count-badge', 'aria-label': `${unread} unread`, text: unread > 99 ? '99+' : String(unread) }) : null));
+      unread ? h('span', { class: 'conv-counts' },
+        h('span', { class: 'count-badge', 'aria-label': `${unread} unread`, text: unread > 99 ? '99+' : String(unread) }),
+        c.unread_mention_count ? setMentionBadge(h('span', { class: 'count-badge mention-badge', role: 'img' }), c.unread_mention_count) : null) : null));
   if (group) main.title = `${groupKindLabel(c.kind)} chat, ${members} member${members === 1 ? '' : 's'}`;
   const pin = h('button', { type: 'button', class: 'conv-pin quiet', 'aria-pressed': String(!!c.pinned),
     'aria-label': (c.pinned ? 'Unpin ' : 'Pin ') + convTitle(c), title: c.pinned ? 'Unpin conversation' : 'Pin conversation',
@@ -2269,13 +2282,16 @@ function expandToggle(node) {
   const name = convTitle(node.conv);
   const n = node.total;
   const unread = !open && node.unread;
+  const mentions = !open && node.mentions;
   return h('button', { type: 'button', class: 'conv-expand quiet' + (unread ? ' has-unread' : ''),
     'aria-expanded': String(open), 'aria-controls': `conv-kids-${node.conv.id}`,
-    'aria-label': `${open ? 'Hide' : 'Show'} ${n} task chat${n === 1 ? '' : 's'} in ${name}` + (unread ? `, ${node.unread} unread` : ''),
+    'aria-label': `${open ? 'Hide' : 'Show'} ${n} task chat${n === 1 ? '' : 's'} in ${name}` + (unread ? `, ${node.unread} unread` : '')
+      + (mentions ? ', ' + mentionLabel(mentions) : ''),
     title: open ? 'Hide task chats (middle-click the project)' : 'Show task chats (middle-click the project)',
     onclick: (ev) => { ev.stopPropagation(); toggleProject(node.project.id); focusExpand(node.conv.id); } },
     h('span', { class: 'conv-expand-chev', 'aria-hidden': 'true' }, icon('chevron', 12)),
-    h('span', { class: 'conv-expand-n tnum', 'aria-hidden': 'true', text: String(n) }));
+    h('span', { class: 'conv-expand-n tnum', 'aria-hidden': 'true', text: String(n) }),
+    mentions ? h('span', { 'aria-hidden': 'true', text: '@' }) : null);
 }
 
 function focusExpand(convId) {
@@ -2535,18 +2551,23 @@ function maybeMarkRead() {
   const c = S.conv && S.conv.id != null ? S.convs.find((x) => x.id === S.conv.id) : null;
   if (!c || !threadVisible() || document.visibilityState !== 'visible' || !document.hasFocus()) return;
   if (S.win.hasAfter || S.msgsConvId !== c.id) return;      // an older window: the newest messages are not on screen
-  if (S.win.cached) return;                                 // a cached tail: wait for the fresh read
+  if (S.win.cached || S.win.replacing) return;              // the visible tail must belong to the committed window
   const box = $('messages');
   if (box.scrollHeight - box.scrollTop - box.clientHeight > 48) return;
   const latest = S.msgs.length ? S.msgs[S.msgs.length - 1].id : 0;
-  if (!latest || (!c.unread_count && latest <= (c.last_read_message_id || 0))) return;
+  if (!latest || latest <= (c.last_read_message_id || 0)) return;
   if (S.readInFlight[c.id] === latest) return;
   S.readInFlight[c.id] = latest;
-  c.unread_count = 0;
+  // The list can already know about a message newer than this transcript snapshot.
+  if (!c.last || c.last.id <= latest) {
+    c.unread_count = 0;
+    c.unread_mention_count = 0;
+    c.first_unread_mention_id = null;
+  }
   c.last_read_message_id = latest;
   renderConvList(); renderTitle(); renderAgents();
   api('POST', `/api/v1/conversations/${c.id}/read`, { last_read_message_id: latest })
-    .catch(() => { delete S.readInFlight[c.id]; });
+    .catch(() => { delete S.readInFlight[c.id]; schedule({ convs: true }); });
 }
 
 document.addEventListener('visibilitychange', maybeMarkRead);
@@ -2614,15 +2635,17 @@ function leaveConv() {
 // opts.around: open the conversation on a window centred on that message (a jump), not the newest 25.
 async function openConv(id, opts) {
   const o = opts || {};
+  const meta = S.convs.find((c) => c.id === id);
+  const mention = o.user && o.around == null && meta ? meta.first_unread_mention_id : null;
+  const around = o.around != null ? o.around : mention;
   if (o.user) {
     unhideConv(id);
     // A task chat comes back with its project, and its project opens to show it.
     const projects = (S.board && S.board.projects) || null;
     const parent = B.projectOfTaskConv(id, projects);
-    const self = S.convs.find((c) => c.id === id);
     // A pinned task chat opened from Pinned, x or the switcher leaves a hidden project hidden; opening it
     // from Projects (reveal), or an unpinned one, brings the project back and opens it to the task.
-    if (parent && (o.reveal || !(self && self.pinned))) {
+    if (parent && (o.reveal || !(meta && meta.pinned))) {
       if (parent.conversation_id != null) unhideConv(parent.conversation_id);
       if (!S.view.expandedProjectIds.includes(parent.id)) { S.view.expandedProjectIds.push(parent.id); saveView(); }
     }
@@ -2637,13 +2660,12 @@ async function openConv(id, opts) {
   let restore = null;
   if (!same) {
     leaveConv();
-    const meta = S.convs.find((c) => c.id === id);
     if (!meta && !o.restore) return;
     S.conv = { id, kind: meta ? meta.kind : 'owner_agent', read_only: meta ? meta.read_only : false,
       members: meta ? meta.members : [], title: meta ? meta.title : null,
       project_id: meta ? meta.project_id : null, task_id: meta ? meta.task_id : null };
     S.msgs = [];
-    const hit = o.around == null ? B.lruGet(S.cache, id) : null;   // a jump opens on its own window
+    const hit = around == null ? B.lruGet(S.cache, id) : null;   // a jump opens on its own window
     if (hit) {                                  // warm open: the cached window now, revalidated below
       S.msgs = B.reconcileReactions(hit.msgs.slice(), S.rx.shown, -Infinity, { record: false });   // newest records win
       S.msgsConvId = id;
@@ -2658,12 +2680,28 @@ async function openConv(id, opts) {
   }
   // Tapping the same conversation again after going back must reopen it on phones.
   if (o.user && !mqWide.matches && S.view.mobileChatView !== 'thread') { S.view.mobileChatView = 'thread'; saveView(); }
+  // Start the jump before showing the tab: a cached or previously visible tail cannot clear the mention.
+  const jump = around != null ? loadWindow(B.aroundQuery(around), { jumpTo: around, propagate: !!o.propagate }) : null;
   if (o.user) setTab('chats');
   renderTabs();
   renderConvList();
   renderThread();
   if (restore) restoreAnchor(restore);
-  if (o.around != null) await loadWindow(B.aroundQuery(o.around), { jumpTo: o.around, propagate: !!o.propagate });
+  if (jump) {
+    if (await jump && mention != null && S.conv && S.conv.id === id && threadVisible()
+      && document.visibilityState === 'visible' && document.hasFocus()) {
+      const node = msgNode(mention);
+      if (node && (document.activeElement === document.body || document.activeElement.closest('.conv-main'))) {
+        node.focus({ preventScroll: true });   // the bubble is already a programmatic focus target
+      }
+      if (node && mention > (meta.last_read_message_id || 0)) {
+        // Reading an older mention advances only through that message. Later mentions stay unread.
+        try { await api('POST', `/api/v1/conversations/${id}/read`, { last_read_message_id: mention }); }
+        catch (e) { if (e.name !== 'AbortError') toast('Could not mark the mention as read.', 'bad'); }
+        schedule({ convs: true });
+      }
+    }
+  }
   else if (!same && S.win.cached) await reloadConv({ propagate: !!o.propagate });   // stays put if the reader scrolled
   else if (!same) await loadWindow(B.latestQuery(), { toBottom: true, propagate: !!o.propagate });
   else if (o.user && S.win.hasAfter) await showLatest();           // opening it again returns to the live tail

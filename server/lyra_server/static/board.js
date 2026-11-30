@@ -223,8 +223,9 @@
         if (cur) shown.push(cur);
       }
       var unread = active.reduce(function (n, c) { return n + ownerUnread(c); }, 0);
+      var mentions = active.reduce(function (n, c) { return n + (c.unread_mention_count || 0); }, 0);
       var node = { conv: pc, project: p, tasks: shown, total: active.length, more: active.length - shown.length,
-                   unread: unread, at: Math.max(lastAt(pc), active.length ? lastAt(active[0]) : 0) };
+                   unread: unread, mentions: mentions, at: Math.max(lastAt(pc), active.length ? lastAt(active[0]) : 0) };
       if (pc.pinned) pinned[pc.id] = node; else nodes.push(node);
     });
     group.forEach(function (c) {

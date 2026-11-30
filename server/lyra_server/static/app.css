@@ -157,6 +157,8 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
   border-radius: var(--r-pill); background: var(--accent); color: var(--accent-text); font-size: .7rem; font-weight: 700;
   font-variant-numeric: tabular-nums; }
 .count-badge.is-needs { background: var(--warn); color: light-dark(#ffffff, #202124); }
+.count-badge.mention-badge { background: var(--card); color: var(--text); border: 1px solid var(--accent); white-space: nowrap; }
+.conv-counts { display: inline-flex; align-items: center; gap: .25rem; }
 /* Scroll containers are also containing blocks: an absolutely positioned descendant (a visually
    hidden label, a tooltip) is clipped with the content instead of stretching the app shell. */
 .scroll { overflow-y: auto; overscroll-behavior: contain; min-height: 0; position: relative; }

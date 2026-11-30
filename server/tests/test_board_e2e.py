@@ -367,6 +367,66 @@ class WiredBoardTests(unittest.TestCase):
                 f" === {json.dumps(title)}).querySelector('.conv-main').click()")
     chrome.wait_for(f"document.getElementById('conv-header').textContent.includes({json.dumps(title)}) && {ready}", timeout=10)
 
+  def test_unread_owner_mentions_jump_to_the_first_unread_message(self):
+    owner, agent = self.board.owner, self.board.agents['dario']
+    targets = []
+    for cid in (self.board.project_conv, self.board.task_conv):
+      path = f'/api/v1/conversations/{cid}'
+      owner.call('POST', path + '/read', {})
+      first = agent.call('POST', path + '/messages', {'body': '@owner please review'})['message']['id']
+      for n in range(32):
+        owner.call('POST', path + '/messages', {'body': f'Follow-up {n}'})
+      second = agent.call('POST', path + '/messages', {'body': 'One more for @owner'})['message']['id']
+      for n in range(32):
+        owner.call('POST', path + '/messages', {'body': f'Later update {n}'})
+      targets.append((cid, first, second))
+
+    for mobile, (cid, first, second) in zip((False, True), targets):
+      with self.subTest(mobile=mobile):
+        chrome = Chrome().open_page(360 if mobile else 1440, 800, mobile=mobile)
+        try:
+          if mobile:
+            chrome.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': 'dark'}]})
+          qa_shots._start(chrome, self.proxy.base)
+          chrome.eval("__qa.tab('chats')")
+          row = f'.conv-row[data-conv-id="{cid}"]'
+          badge = f"document.querySelector('{row} .mention-badge')"
+          if mobile:
+            toggle = f'.conv-row[data-conv-id="{self.board.project_conv}"] .conv-expand'
+            chrome.eval(f"(() => {{ const t=document.querySelector('{toggle}'); if (t.getAttribute('aria-expanded') === 'false') t.click(); return true; }})()")
+          chrome.wait_for(f"{badge} && {badge}.getAttribute('aria-label') === '2 unread mentions of you'")
+          tab = "document.getElementById('tab-mentions')"
+          self.assertEqual(chrome.eval(f"{tab}.textContent"), '@2' if mobile else '@4')
+          self.assertIsNotNone(chrome.eval(f"document.querySelector('{row} .count-badge:not(.mention-badge)').textContent"))
+          for mid in (first, second):
+            button = f"document.querySelector('{row} .conv-main')"
+            if mobile:
+              point = chrome.eval(f"""(() => {{
+                const b={button}; b.scrollIntoView({{block:'nearest'}});
+                const r=b.getBoundingClientRect(); return {{x:r.left+r.width/2, y:r.top+r.height/2}};
+              }})()""")
+              chrome.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [point]})
+              chrome.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+              chrome.wait_for(f"!!document.querySelector('#messages .is-jump-target[data-msg-id=\"{mid}\"]')")
+            else:
+              chrome.eval(f"{button}.focus(), true")
+              self.press(chrome, 'Enter', 'Enter', 13, '\r')
+              chrome.wait_for(f"document.activeElement.dataset.msgId === '{mid}'")
+            self.assertTrue(chrome.eval(f"""(() => {{
+              const m=document.querySelector('#messages [data-msg-id="{mid}"]').getBoundingClientRect();
+              const v=document.getElementById('messages').getBoundingClientRect();
+              return m.top < v.bottom && m.bottom > v.top;
+            }})()"""))
+            if mid == first:
+              chrome.wait_for(f"{badge} && {badge}.getAttribute('aria-label') === '1 unread mention of you'")
+              if mobile:
+                chrome.eval("document.querySelector('#conv-header .conv-back').click(), true")
+            else:
+              chrome.wait_for(f"!{badge}")
+          self.assertEqual(chrome.eval(f'{tab}.hidden'), mobile)
+        finally:
+          chrome.close()
+
   def test_tab_never_moves_focus_except_to_pick_a_mention(self):
     chrome = Chrome().open_page(1440, 900)
     active = "(() => { const a = document.activeElement; return a ? (a.id || a.className || a.tagName) : null; })()"

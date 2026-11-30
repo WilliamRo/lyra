@@ -718,25 +718,41 @@ class MessagingMixin:
     image_counts = {r['message_id']: r['n'] for r in self._batched(
       'SELECT message_id, COUNT(*) AS n FROM message_attachments WHERE message_id IN ({marks}) '
       'GROUP BY message_id', empty)} if empty else {}
-    reads = {r['conversation_id']: r for r in self._batched(
-      'SELECT cv.id AS conversation_id, COALESCE(r.last_read_message_id, 0) AS cursor, '
-      '(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = cv.id '
-      'AND m.id > COALESCE(r.last_read_message_id, 0) AND m.sender_id != ?) AS unread '
-      'FROM conversations cv LEFT JOIN conversation_reads r '
-      'ON r.conversation_id = cv.id AND r.principal_id = ? WHERE cv.id IN ({marks})',
-      conv_ids, head=(viewer['id'], viewer['id']))}
+    # Keep both badges on the same read cursor if another client reads or posts concurrently.
+    with self.db.lock:
+      reads = {r['conversation_id']: r for r in self._batched(
+        'SELECT cv.id AS conversation_id, COALESCE(r.last_read_message_id, 0) AS cursor, '
+        '(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = cv.id '
+        'AND m.id > COALESCE(r.last_read_message_id, 0) AND m.sender_id != ?) AS unread '
+        'FROM conversations cv LEFT JOIN conversation_reads r '
+        'ON r.conversation_id = cv.id AND r.principal_id = ? WHERE cv.id IN ({marks})',
+        conv_ids, head=(viewer['id'], viewer['id']))}
+      mentions = {}
+      if viewer['kind'] == 'owner':
+        group_ids = [cv['id'] for cv in rows if cv['kind'] in ('project', 'task')]
+        # The normalized handle alphabet excludes quotes. Match a whole stored JSON entry.
+        mentions = {r['conversation_id']: r for r in self._batched(
+          'SELECT cv.id AS conversation_id, COUNT(*) AS n, MIN(m.id) AS first_id FROM conversations cv '
+          'LEFT JOIN conversation_reads r ON r.conversation_id=cv.id AND r.principal_id=? '
+          'JOIN messages m ON m.conversation_id=cv.id AND m.id>COALESCE(r.last_read_message_id, 0) '
+          "JOIN principals p ON p.id=m.sender_id AND p.kind='agent' WHERE cv.id IN ({marks}) "
+          'AND instr(m.mentions, ?) > 0 GROUP BY cv.id',
+          group_ids, head=(viewer['id'],), tail=(dumps('owner'),))}
     out = []
     for cv in rows:
       mem = members.get(cv['id'], [])
       last = lasts.get(cv['id'])
       member_ids = [m['id'] for m in mem]
       rd = reads.get(cv['id'])
+      mention = mentions.get(cv['id'])
       mid = rd['cursor'] if rd else 0
       out.append({
         'id': cv['id'], 'kind': cv['kind'], 'title': cv['title'],
         'project_id': cv['project_id'], 'task_id': cv['task_id'],
         'pinned': bool(cv['pinned']), 'pinned_at': cv['pinned_at'],
         'unread_count': rd['unread'] if rd else 0, 'last_read_message_id': mid,
+        'unread_mention_count': mention['n'] if mention else 0,
+        'first_unread_mention_id': mention['first_id'] if mention else None,
         'members': [{'id': m['id'], 'display_name': m['display_name'], 'handle': m['handle'],
                      'kind': m['kind'], 'status': m['status'], 'role': m['role'],
                      'avatar': loads(m['avatar'])} for m in mem],

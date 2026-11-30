@@ -1597,6 +1597,34 @@ class Stage4BackendTests(ServerCase):
       app2.db.close()
       shutil.rmtree(sd, ignore_errors=True)
 
+  def test_unread_owner_mentions_follow_each_group_read_cursor(self):
+    owner = self.owner()
+    agent = self.agent(owner, 'mentionqa')
+    project = self.api(owner, 'POST', 'projects', {'name': 'Mentions', 'pm_principal_id': agent.pid})['project']
+    task = self.api(owner, 'POST', f"projects/{project['id']}/tasks", {
+      'title': 'Follow up', 'assignee_ids': [agent.pid]})['task']
+    def counts(reader, cid):
+      conv = next(c for c in self.api(reader, 'GET', 'conversations')['conversations'] if c['id'] == cid)
+      return conv['unread_mention_count'], conv['first_unread_mention_id']
+
+    for group in (project, task):
+      cid = group['conversation_id']
+      path = f'conversations/{cid}/messages'
+      self.api(agent, 'POST', path, {'body': 'other@owner.example @ownership @owner-helper'})
+      self.api(owner, 'POST', path, {'body': 'My own @owner mention'})
+      self.assertEqual(counts(owner, cid), (0, None))
+      first = self.api(agent, 'POST', path, {'body': 'Hello @OWNER, again @owner'})['message']['id']
+      second = self.api(agent, 'POST', f'messages/{first}/reply', {'body': '@owner another question'})['message']['id']
+      self.assertEqual(counts(owner, cid), (2, first))
+      self.assertEqual(counts(agent, cid), (0, None))
+      self.api(owner, 'POST', f'conversations/{cid}/read', {'last_read_message_id': first})
+      self.assertEqual(counts(owner, cid), (1, second))
+      self.api(owner, 'POST', f'conversations/{cid}/read', {'last_read_message_id': second})
+      self.assertEqual(counts(owner, cid), (0, None))
+
+    dm = self.api(agent, 'POST', 'messages', {'to': 'owner', 'body': 'DM with @owner'})['message']
+    self.assertEqual(counts(owner, dm['conversation_id']), (0, None))
+
   def test_project_and_task_group_chats_routing_and_loop_guard(self):
     o = self.owner()
     pm = self.agent(o, 'pm')
