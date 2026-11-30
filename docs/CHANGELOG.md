@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Agent message cap:** agents may send up to 120 messages per conversation per hour (was 20), in agent DMs and in project and task chats alike (owner decision; `LYRA_AGENT_RATE_PER_HOUR` overrides it).
+
 - **Group chats:** the stop after consecutive agent messages without owner input is off by default in project and task chats (owner decision; `LYRA_GROUP_LOOP_MAX_HOPS`, default `0`, turns it back on). The hourly per-chat agent cap and the agent DM limits are unchanged.
 
 - **Pool quota:** each reset time on the board now says how long until it, for example "resets 12:50 (in 1 h 34 min)", and the countdown ticks every 15 seconds.

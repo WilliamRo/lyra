@@ -113,7 +113,9 @@ class Settings:
   orphan_attachment_ttl_sec: int = 3600
   max_message_chars: int = 16000
   event_retention_days: int = 30
-  agent_rate_per_hour: int = 20
+  # Agent messages per conversation per hour, in agent DMs and in project and task chats alike: the brake on
+  # runaway agent loops. 120 is the owner's choice (William, #1094); LYRA_AGENT_RATE_PER_HOUR overrides it.
+  agent_rate_per_hour: int = 120
   consumer_stale_sec: int = 60
   # Project and task chats: stop after this many consecutive agent messages until the owner posts.
   # 0 (the default, the owner's choice) turns the stop off; agent_rate_per_hour still caps each chat.

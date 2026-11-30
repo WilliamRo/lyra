@@ -493,9 +493,11 @@ class MessagingTests(ServerCase):
     o = self.owner()
     a = self.agent(o, 'loopa')
     self.agent(o, 'loopb')
-    codes = [a.call('POST', '/api/v1/messages', {'to': 'loopb', 'body': f'n{i}'})[0] for i in range(21)]
-    self.assertEqual(codes[:20], [200] * 20)
-    self.assertEqual(codes[20], 429)
+    self.assertEqual(config.Settings().agent_rate_per_hour, 120)     # owner decision, #1094
+    cap = self.settings.agent_rate_per_hour
+    codes = [a.call('POST', '/api/v1/messages', {'to': 'loopb', 'body': f'n{i}'})[0] for i in range(cap + 1)]
+    self.assertEqual(codes[:cap], [200] * cap)
+    self.assertEqual(codes[cap], 429)
 
   def test_xss_payload_is_stored_verbatim_as_data(self):
     o = self.owner()
