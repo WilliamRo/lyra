@@ -1041,6 +1041,40 @@
     await until(() => !unreadMenu().hidden, 2000, 'open again');
     q('#messages').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
     ok(unreadMenu().hidden, 'a click outside closes it');
+    // QA (Dennis #1356): a click on a blank surface gives focus back to the opener; a field the click focuses
+    // keeps it (the real mousedown focuses it before the click settles).
+    const qs = q('#qs-open');
+    qs.focus();
+    ok(tabKey(qs), 'Tab from Search is taken');
+    await until(() => !unreadMenu().hidden, 2000, 'Tab from Search opens the list');
+    q('#messages').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    ok(unreadMenu().hidden, 'closed by the outside click');
+    q('#messages').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await until(() => document.activeElement === qs, 2000, 'focus back on Search after a blank click');
+    ok(tabKey(qs), 'Tab again');
+    await until(() => !unreadMenu().hidden, 2000, 'open again');
+    const field = q('#compose-body');
+    ok(field && field.getClientRects().length, 'the message box is shown');
+    field.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    field.focus();
+    field.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await wait(60);
+    ok(unreadMenu().hidden && document.activeElement === field, 'a clicked field keeps focus');
+    field.blur();
+    // QA (Dennis #1356): only the current Chats tab carries aria-haspopup and aria-expanded.
+    q('[data-tab="projects"]').click();
+    const bare = () => !tab.hasAttribute('aria-expanded') && !tab.hasAttribute('aria-haspopup');
+    ok(bare(), 'inactive Chats: no popup attributes');
+    const projTab = q('.tab[data-tab="projects"]');
+    projTab.focus();
+    ok(tabKey(projTab), 'Tab on Projects is taken');
+    await until(() => !unreadMenu().hidden, 2000, 'Tab on Projects opens the list');
+    ok(bare(), 'inactive Chats while the list is open: still none');
+    key(document.activeElement, 'Escape');
+    ok(unreadMenu().hidden && document.activeElement === projTab && bare(), 'Escape: back on Projects, Chats still bare');
+    tab.click();
+    await until(() => tab.getAttribute('aria-current') === 'page', 2000, 'back on Chats');
+    ok(tab.getAttribute('aria-haspopup') === 'menu' && tab.getAttribute('aria-expanded') === 'false', 'current Chats: haspopup, collapsed');
     // iv. Live: a new unread DM joins the open list in its place.
     tab.click();
     await until(() => !unreadMenu().hidden, 2000, 'open again');

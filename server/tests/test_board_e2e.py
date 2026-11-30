@@ -591,6 +591,36 @@ class WiredBoardTests(unittest.TestCase):
       self.raw(chrome, 'Escape', 'Escape', 27)
       self.assertFalse(chrome.eval(menu_open))
       self.assertEqual(chrome.eval("document.activeElement.dataset.tab"), 'chats', 'from the page, focus lands on the Chats tab')
+      # i-b. QA (Dennis #1356), a real mouse: a click on blank space in the message pane gives focus back to
+      #      the opener (Search); a click in the message box keeps focus there.
+      def mouse_click(pt):
+        for t in ('mouseMoved', 'mousePressed', 'mouseReleased'):
+          chrome.send('Input.dispatchMouseEvent', {'type': t, 'x': pt['x'], 'y': pt['y'], 'button': 'left' if t != 'mouseMoved' else 'none',
+                                                   'clickCount': 1 if t != 'mouseMoved' else 0})
+      blank = chrome.eval("""(() => {
+        const box = document.getElementById('messages'); const r = box.getBoundingClientRect();
+        const focusable = 'button, a[href], input, textarea, select, [tabindex], [contenteditable="true"], label, summary';
+        for (let y = r.bottom - 8; y > r.top + 8; y -= 6) for (const x of [r.left + 6, r.right - 14, r.left + r.width / 2]) {
+          const el = document.elementFromPoint(x, y);
+          if (el && box.contains(el) && !el.closest(focusable)) return { x, y };
+        }
+        return null; })()""")
+      self.assertIsNotNone(blank, 'a blank point in the message pane')
+      chrome.eval("document.getElementById('qs-open').focus(), true")
+      self.press_tab(chrome)
+      chrome.wait_for(menu_open, timeout=3)
+      mouse_click(blank)
+      chrome.wait_for("document.activeElement && document.activeElement.id === 'qs-open'", timeout=3)
+      self.assertFalse(chrome.eval(menu_open))
+      self.press_tab(chrome)
+      chrome.wait_for(menu_open, timeout=3)
+      mouse_click(chrome.eval("(() => { const r = document.getElementById('compose-body').getBoundingClientRect();"
+                              " return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()"))
+      time.sleep(0.9)                                               # past the settle timer
+      self.assertFalse(chrome.eval(menu_open))
+      self.assertEqual(chrome.eval("document.activeElement.id"), 'compose-body', 'a clicked field keeps focus')
+      chrome.eval("document.activeElement.blur(), true")
+      chrome.eval("document.querySelector('.tab[data-tab=\"chats\"]').focus(), true")
       # ii. Enter on the active Chats tab opens it; Enter on the mention row opens Route audit at the mention.
       self.press(chrome, 'Enter', 'Enter', 13, '\r')
       chrome.wait_for(menu_open, timeout=3)

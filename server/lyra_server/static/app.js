@@ -81,6 +81,7 @@ const S = {
   msgMenu: null,
   unreadMenu: null,       // Task #26: { back } while the Unread quick list is open
   unreadNoteTimer: null,
+  unreadRefocus: null,    // the outside click still waiting to give focus back ({ cancel })
 };
 
 // gen changes whenever the window is replaced (another chat, a jump, Back to latest): page loads and
@@ -491,12 +492,8 @@ function renderTabs() {
     const on = b.dataset.tab === tab;
     b.classList.toggle('active', on);
     if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
-    if (b.dataset.tab === 'chats') {               // on Chats, the tab opens the Unread quick list (Task #26)
-      if (on) { b.setAttribute('aria-haspopup', 'menu'); b.setAttribute('aria-expanded', String(!!S.unreadMenu)); }
-      else { b.removeAttribute('aria-haspopup'); b.removeAttribute('aria-expanded'); }
-      b.title = on ? 'Chats. Click again, or press Tab, for unread chats' : '';
-    }
   });
+  syncChatsTabPopup();
   document.querySelectorAll('.pane').forEach((p) => p.classList.toggle('active', p.dataset.pane === tab));
   $('pane-chats').querySelector('.chats').dataset.view = S.view.mobileChatView === 'thread' && S.conv ? 'thread' : 'list';
   $('projects').dataset.view = S.view.projectView === 'detail' && activeProject() ? 'detail' : 'list';
@@ -2523,6 +2520,17 @@ document.addEventListener('pointerdown', (ev) => { if (!ev.target.closest('#conv
 
 function chatsTab() { return document.querySelector('.tab[data-tab="chats"]'); }
 
+// Only the current Chats tab opens the list, so only it says so (aria-haspopup, aria-expanded); from another
+// tab, Tab still opens the list under Chats, but the inactive tab gets neither attribute (QA, Dennis #1356).
+function syncChatsTabPopup() {
+  const tab = chatsTab();
+  if (!tab) return;
+  const on = currentTab() === 'chats';
+  if (on) { tab.setAttribute('aria-haspopup', 'menu'); tab.setAttribute('aria-expanded', String(!!S.unreadMenu)); }
+  else { tab.removeAttribute('aria-haspopup'); tab.removeAttribute('aria-expanded'); }
+  tab.title = on ? 'Chats. Click again, or press Tab, for unread chats' : '';
+}
+
 function unreadLead(c) {
   if (B.isGroup(c)) return groupTile(c.kind, null);
   const agents = convAgents(c);
@@ -2531,6 +2539,7 @@ function unreadLead(c) {
 
 function openUnreadMenu(opts) {
   const o = opts || {};
+  cancelOutsideRefocus();
   closeConvMenu(false);
   closeMsgMenu(false);
   if (!B.unreadQuickList(S.convs).length) { closeUnreadMenu(false); showUnreadNote(); return; }
@@ -2550,7 +2559,7 @@ function renderUnreadMenu(opts) {
   const keep = !o.focusFirst && ae && menu.contains(ae) ? ae.dataset.convId : null;
   clear(menu);
   menu.append(h('div', { class: 'um-head', 'aria-hidden': 'true' }, h('span', { text: 'Unread' }),
-    h('span', { class: 'um-hint', text: 'Enter opens · Esc closes' })));
+    h('span', { class: 'um-hint', text: 'Enter to open, Esc to close' })));
   for (const c of list) {
     const unread = B.ownerUnread(c);
     const mentions = c.unread_mention_count || 0;
@@ -2566,8 +2575,8 @@ function renderUnreadMenu(opts) {
       mentions ? setMentionBadge(h('span', { class: 'count-badge mention-badge' }), mentions) : null)));
   }
   menu.hidden = false;
+  syncChatsTabPopup();
   const tab = chatsTab();
-  tab.setAttribute('aria-expanded', 'true');
   const r = tab.getBoundingClientRect();
   menu.style.left = Math.max(8, Math.min(r.left, window.innerWidth - menu.offsetWidth - 8)) + 'px';
   menu.style.top = Math.max(8, Math.min(r.bottom + 6, window.innerHeight - menu.offsetHeight - 8)) + 'px';
@@ -2583,7 +2592,7 @@ function closeUnreadMenu(restoreFocus) {
   const m = S.unreadMenu;
   S.unreadMenu = null;
   const tab = chatsTab();
-  if (tab.hasAttribute('aria-expanded')) tab.setAttribute('aria-expanded', 'false');
+  syncChatsTabPopup();
   if (menu.hidden) return;
   const hadFocus = menu.contains(document.activeElement);
   menu.hidden = true;
@@ -2633,8 +2642,45 @@ $('unread-menu').addEventListener('keydown', (ev) => {
 });
 // A click outside closes it (the Chats tab toggles it itself); programmatic clicks count too.
 document.addEventListener('pointerdown', (ev) => {
-  if (S.unreadMenu && !ev.target.closest('#unread-menu') && !ev.target.closest('.tab[data-tab="chats"]')) closeUnreadMenu(false);
+  if (!S.unreadMenu || ev.target.closest('#unread-menu') || ev.target.closest('.tab[data-tab="chats"]')) return;
+  const m = S.unreadMenu;
+  const hadFocus = $('unread-menu').contains(document.activeElement);
+  closeUnreadMenu(false);
+  if (hadFocus) refocusAfterOutsideClick(m.back || chatsTab());
 });
+
+// QA (Dennis #1356): the click's own focus change (mousedown, or the touch's compatibility events) runs after
+// this pointerdown. Once it has settled, focus left on <body> (a blank surface was clicked) goes back to the
+// opener; a field, button or message the click focused keeps it. A drag or long press never clicks: the
+// timer settles it then. Only the latest outside click counts: a new one, or the list opening again, cancels
+// the one still waiting.
+function cancelOutsideRefocus() {
+  if (S.unreadRefocus) S.unreadRefocus.cancel();
+  S.unreadRefocus = null;
+}
+
+function refocusAfterOutsideClick(back) {
+  cancelOutsideRefocus();
+  let done = false;
+  const stop = () => {
+    done = true;
+    document.removeEventListener('click', onClick, true);
+    clearTimeout(timer);
+    if (S.unreadRefocus === entry) S.unreadRefocus = null;
+  };
+  const settle = () => {
+    if (done) return;
+    stop();
+    const ae = document.activeElement;
+    const lost = !ae || ae === document.body || $('unread-menu').contains(ae);    // still on the hidden row, or nowhere
+    if (lost && back && back.isConnected && back.getClientRects().length) back.focus({ preventScroll: true });
+  };
+  const onClick = () => setTimeout(settle, 0);
+  const entry = { cancel: () => { if (!done) stop(); } };
+  S.unreadRefocus = entry;
+  document.addEventListener('click', onClick, true);
+  const timer = setTimeout(settle, 700);
+}
 document.addEventListener('click', (ev) => {
   if (S.unreadMenu && !ev.target.closest('#unread-menu') && !ev.target.closest('.tab[data-tab="chats"]')) closeUnreadMenu(false);
 }, true);
