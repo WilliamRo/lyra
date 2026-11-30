@@ -1886,6 +1886,16 @@ document.addEventListener('pointerdown', (ev) => { if (!ev.target.closest('#agen
 // Either keeps Save, Enter, Upload and "Use icon instead" waiting, so two writes never cross.
 const AV = { kind: 'agent', target: null, draft: null, session: 0 };
 const AV_PENDING = new Map();
+// AV_CONFIRMED: per target, the avatar (and agent name) the server last confirmed to this editor: read from
+// the board when an editor opens, then moved by every upload or Save that succeeds, whichever opening sent
+// it. Save compares the draft with it, never with the object captured at open time: a board refresh (any
+// incoming message) replaces that object, so an upload's picture never reached it and "Use icon instead"
+// after an upload looked like no change, and nothing was sent (Dennis's QA).
+const AV_CONFIRMED = new Map();
+
+function avatarConfirmed(key, fallback) { return AV_CONFIRMED.get(key) || fallback; }
+
+function confirmAvatar(key, fields) { AV_CONFIRMED.set(key, Object.assign({}, AV_CONFIRMED.get(key), fields)); }
 const AV_NOTE = 'PNG, JPEG or WebP, up to 512 KB. Applies right away.';
 
 function avatarKey(kind, id) { return kind + ':' + id; }
@@ -1935,10 +1945,13 @@ function openProjectAvatarDialog(p) {
 
 function startAvatarDialog(kind, target) {
   const project = kind === 'project';
-  const pending = avatarPending(avatarKey(kind, target.id));
+  const key = avatarKey(kind, target.id);
+  const pending = avatarPending(key);
   AV.session += 1;
   AV.kind = kind;
   AV.target = target;
+  // The board's object is the freshest copy now; writes from here on move the baseline themselves.
+  AV_CONFIRMED.set(key, { name: project ? target.name : target.display_name, avatar: target.avatar });
   // A Save of this target still in flight: start from what it saves, not from the avatar before it.
   const from = pending && pending.save ? pending.save
     : { name: project ? target.name : target.display_name, avatar: target.avatar };
@@ -2099,8 +2112,9 @@ $('av-file').addEventListener('change', async () => {
     const r = await api('POST', `/api/v1/admin/${project ? 'projects' : 'principals'}/${a.id}/avatar`, file,
       { 'Content-Type': file.type });
     const av = r.avatar && typeof r.avatar === 'object' ? r.avatar
-      : Object.assign({}, draftAvatar(avatarParts(a.avatar)) || {}, { image: r.url });
+      : Object.assign({}, draftAvatar(avatarParts(avatarConfirmed(key, a).avatar)) || {}, { image: r.url });
     setAvatarPending(key, 'upload', false);
+    confirmAvatar(key, { avatar: av });                 // the server set the picture: the new baseline
     // Live now; the principal or project event confirms it.
     if (project) applyProjectUpdate(a.id, { avatar: av });
     else applyPersonUpdate(a.id, { avatar: av });
@@ -2133,17 +2147,18 @@ $('avatar-form').addEventListener('submit', async (ev) => {
   if (!a || !d || avatarPending()) return;
   const name = project ? a.name : (d.name || '').trim();
   if (!name) { $('av-error').textContent = 'Give the agent a name.'; $('av-name').focus(); return; }
-  const body = {};
-  if (!project && name !== a.display_name) body.display_name = name;
-  const next = draftAvatar(d);
-  if (JSON.stringify(next) !== JSON.stringify(draftAvatar(avatarParts(a.avatar)))) body.avatar = next;
-  if (!Object.keys(body).length) { $('avatar-dialog').close(); return; }
   const key = avatarKey(AV.kind, a.id);
+  // Compared with what the server last confirmed (AV_CONFIRMED), not with the object captured at open time.
+  const base = avatarConfirmed(key, { name: project ? a.name : a.display_name, avatar: a.avatar });
+  const body = {};
+  if (!project && name !== base.name) body.display_name = name;
+  const next = draftAvatar(d);
+  if (JSON.stringify(next) !== JSON.stringify(draftAvatar(avatarParts(base.avatar)))) body.avatar = next;
+  if (!Object.keys(body).length) { $('avatar-dialog').close(); return; }
   const session = AV.session;
   const mine = () => session === AV.session;            // a later opening (another agent) is left alone
   const later = () => !mine() && !!AV.target && avatarKey(AV.kind, AV.target.id) === key;   // reopened meanwhile
-  const fresh = () => (project ? projectById(a.id) : agentById(a.id)) || a;
-  const saving = { name, avatar: 'avatar' in body ? next : fresh().avatar };
+  const saving = { name, avatar: 'avatar' in body ? next : base.avatar };
   setAvatarPending(key, 'save', saving);
   $('av-image-note').textContent = 'Saving…';
   renderAvatarDialog();
@@ -2153,11 +2168,13 @@ $('avatar-form').addEventListener('submit', async (ev) => {
       const r = await api('PATCH', `/api/v1/projects/${a.id}`, body);    // the avatar only: owner-only on the server
       if (r && r.project) saved = r.project.avatar;
       setAvatarPending(key, 'save', null);
+      confirmAvatar(key, { avatar: saved });
       applyProjectUpdate(a.id, { avatar: saved });
       toast(`Saved the ${name} avatar.`);
     } else {
       await api('PATCH', `/api/v1/admin/principals/${a.id}`, body);
       setAvatarPending(key, 'save', null);
+      confirmAvatar(key, { name, avatar: saved });
       applyPersonUpdate(a.id, Object.assign({}, body.display_name ? { display_name: name } : {}, 'avatar' in body ? { avatar: next } : {}));
       toast(`Saved ${name}.`);
     }
@@ -2169,8 +2186,8 @@ $('avatar-form').addEventListener('submit', async (ev) => {
   } catch (e) {
     setAvatarPending(key, 'save', null);
     if (later()) {                                      // it never saved: back to the avatar before it
-      const f = fresh();
-      setAvatarDraft(project ? f.name : f.display_name, f.avatar);
+      const was = avatarConfirmed(key, base);
+      setAvatarDraft(was.name, was.avatar);
     }
     if ((mine() || later()) && $('avatar-dialog').open) {
       $('av-error').textContent = `Could not save: ${e.message}`;

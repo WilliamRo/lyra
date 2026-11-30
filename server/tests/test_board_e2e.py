@@ -1049,6 +1049,86 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_use_icon_instead_after_an_upload_saves_even_after_a_board_refresh(self):
+    # Dennis's QA: a board refresh (any incoming message) while the editor is open left the object it
+    # compared with behind, so after an upload "Use icon instead" looked like no change and Save sent
+    # nothing: the picture stayed and came back on reload. Save now compares with what the server last
+    # confirmed (the upload's answer), in both editors.
+    chrome = Chrome().open_page(1440, 900)
+    tmp = tempfile.mkdtemp(prefix='lyra-avatar-', dir=os.environ.get('LYRA_TEST_TMP'))
+    self.addCleanup(shutil.rmtree, tmp, True)
+    png = os.path.join(tmp, 'face.png')
+    with open(png, 'wb') as f:
+      f.write(png_bytes(72, 72))
+    cid, pid = self.board.ids['claude'], self.board.project_id
+    # Avatars without a picture to start from: an icon for Claude, an icon and a color for Route audit.
+    self.board.owner.call('PATCH', f'/api/v1/admin/principals/{cid}', {'avatar': {'icon': 'gem'}})
+    self.board.owner.call('PATCH', f'/api/v1/projects/{pid}', {'avatar': {'icon': 'leaf', 'color': 'teal'}})
+    boards = lambda: [e for e in self.proxy.qa.log if e['method'] == 'GET' and e['path'] == '/api/v1/board']
+    def refreshed_by_a_message(text):
+      seen = len(boards())
+      self.assertTrue(chrome.eval(f"fetch('/__qa/say?handle=kimi&text=' + encodeURIComponent({json.dumps(text)})).then((r) => r.ok)"))
+      deadline = time.time() + 6
+      while time.time() < deadline and not any(e['status'] == 200 and e['end'] for e in boards()[seen:]):
+        time.sleep(0.05)
+      self.assertTrue(any(e['status'] == 200 and e['end'] for e in boards()[seen:]), 'the message reloaded the board')
+      time.sleep(0.3)                                   # the reload has been applied to the page
+    def upload_then_use_icon(choose, click, center):
+      choose(png)
+      chrome.wait_for("document.getElementById('av-image-note').textContent === 'Picture updated.'"
+                      " && !!document.querySelector('#av-preview-face img.avatar-img') && !document.getElementById('av-save').disabled",
+                      timeout=6)
+      click(*center("document.getElementById('av-remove')"))
+      chrome.wait_for("!document.querySelector('#av-preview-face img.avatar-img')", timeout=3)
+      click(*center("document.getElementById('av-save')"))
+      chrome.wait_for("!document.getElementById('avatar-dialog').open", timeout=5)
+    try:
+      center, click, choose = self.avatar_editor_page(chrome)
+      # i. Agent editor: open, a message refreshes the board, upload, Use icon instead, Save.
+      agent_patches = lambda: [e for e in self.proxy.qa.log if e['method'] == 'PATCH' and e['path'] == f'/api/v1/admin/principals/{cid}']
+      card = ("[...document.querySelectorAll('#roster .agent')].find((a) => a.querySelector('.agent-name').textContent === 'Claude')"
+              ".querySelector('.agent-main')")
+      click(*center(card), 'right')
+      chrome.wait_for("!document.getElementById('agent-menu').hidden", timeout=3)
+      click(*center("document.querySelector('#agent-menu [data-act=\"edit-avatar\"]')"))
+      chrome.wait_for("document.getElementById('avatar-dialog').open", timeout=3)
+      refreshed_by_a_message('Board refresh while the agent editor is open')
+      upload_then_use_icon(choose, click, center)
+      deadline = time.time() + 5
+      while len(agent_patches()) < 1 and time.time() < deadline:
+        time.sleep(0.05)
+      time.sleep(0.3)
+      self.assertEqual(len(agent_patches()), 1, 'exactly one PATCH')
+      self.assertEqual(self.server_avatar('agent', cid), {'icon': 'gem'}, 'no picture on the server')
+      # ii. Project editor: a message while in Edit project, another while the avatar editor is open.
+      project_patches = lambda: [e for e in self.proxy.qa.log if e['method'] == 'PATCH' and e['path'] == f'/api/v1/projects/{pid}']
+      self.open_edit_project(chrome, pid)
+      refreshed_by_a_message('Board refresh while Edit project is open')
+      chrome.eval("document.getElementById('pf-avatar').click(), true")
+      chrome.wait_for("document.getElementById('avatar-dialog').open", timeout=3)
+      refreshed_by_a_message('Board refresh while the project avatar editor is open')
+      upload_then_use_icon(choose, click, center)
+      deadline = time.time() + 5
+      while len(project_patches()) < 1 and time.time() < deadline:
+        time.sleep(0.05)
+      time.sleep(0.3)
+      self.assertEqual(len(project_patches()), 1, 'exactly one PATCH')
+      self.assertEqual(self.server_avatar('project', pid), {'icon': 'leaf', 'color': 'teal'}, 'no picture on the server')
+      # iii. After a reload both show their icon without the picture.
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.querySelectorAll('#roster .agent').length >= 6",
+                      timeout=20)
+      agent_av = ("[...document.querySelectorAll('#roster .agent')].find((a) => a.querySelector('.agent-name').textContent === 'Claude')"
+                  ".querySelector('.avatar')")
+      self.assertEqual(chrome.eval(f"[!!{agent_av}.querySelector('img'), {agent_av}.textContent]"), [False, '\u25c6'])
+      chrome.eval("document.querySelector('[data-tab=\"projects\"]').click(), true")
+      project_av = f"document.querySelector('.proj-card[data-project-id=\"{pid}\"] .proj-card-top .avatar')"
+      chrome.wait_for(f"!!{project_av}", timeout=5)
+      self.assertEqual(chrome.eval(f"[!!{project_av}.querySelector('img'), {project_av}.textContent]"), [False, '\u2766'])
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_space_and_enter_on_avatar_swatches_keep_the_keyboard_on_them(self):
     # Sama: Space on a focused color swatch rebuilt the swatches and dropped focus to the page, so the next
     # Down did nothing. Trusted keys only (Input.dispatchKeyEvent), icon and color groups, both editors.
