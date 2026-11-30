@@ -2151,6 +2151,59 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_a_tap_on_a_message_link_on_a_phone_follows_it_every_time(self):
+    """Task #34 (Dennis's find in Task #28 QA): on touch screens the actions row used to open whenever anything in
+    a message had focus. After a tap on link A its chip kept focus, so A's row stayed open; a tap on link B below
+    moved focus between touchstart and click, A's row closed, B slid up and the click landed on B's bubble (its
+    actions opened, the link was not followed). Now the row opens on a tap of the bubble or keyboard focus only."""
+    kimi = self.board.agents['kimi']
+    conv = self.board.history['conv']
+    target = kimi.call('POST', f'/api/v1/conversations/{conv}/messages', {'body': 'Target: the numbers we keep pointing at.'})['message']['id']
+    for body in ('A: see #%d for the numbers.' % target, 'Filler between the two pointers.',
+                 'More filler so the pointers sit apart.', 'B: and again, #%d.' % target):
+      kimi.call('POST', f'/api/v1/conversations/{conv}/messages', {'body': body})
+    chrome = Chrome().open_page(390, 844, mobile=True, dpr=2)
+    def tap(x, y):
+      chrome.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y}]})
+      chrome.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+    links = f"[...document.querySelectorAll('#messages .md-msg-ref[data-msg-id=\"{target}\"]')]"
+    center = "(() => {{ const e = {0}; e.scrollIntoView({{ block: 'center' }}); return true; }})()"
+    point = "(() => {{ const r = {0}.getBoundingClientRect(); return [r.left + Math.min(24, r.width / 2), r.top + r.height / 2]; }})()"
+    shown = ("[...document.querySelectorAll('#messages .msg-tools')].filter((t) => getComputedStyle(t).display !== 'none'"
+             " && t.getBoundingClientRect().height > 0).length")
+    jumped = f"!!document.querySelector('#messages .msg.is-jump-target[data-msg-id=\"{target}\"]')"
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("!document.getElementById('main').hidden && document.querySelectorAll('.conv-row').length >= 5", timeout=20)
+      self.open_chat(chrome, 'Kimi', f"{links}.length === 2")
+      chrome.eval("window.__clicks = []; document.addEventListener('click', (e) => window.__clicks.push("
+                  "e.target.closest('.md-msg-ref') ? 'link' : (e.target.closest('.msg') ? 'bubble' : 'other')), true); true")
+      for n in range(2):
+        for which in (0, 1):                  # link A, then (scrolling back down) link B
+          chrome.eval(center.format(f"{links}[{which}]"))
+          time.sleep(0.5)
+          chrome.eval("window.__clicks.length = 0, document.querySelectorAll('#messages .is-jump-target').forEach((m) => m.classList.remove('is-jump-target')), true")
+          tap(*chrome.eval(point.format(f"{links}[{which}]")))
+          chrome.wait_for(jumped, timeout=8)
+          self.assertEqual(chrome.eval("window.__clicks.slice()"), ['link'], f'round {n + 1}, link {"AB"[which]} was followed')
+          self.assertEqual(chrome.eval(shown), 0, 'a link tap opens no actions row')
+          time.sleep(0.8)
+      # A tap on a bubble itself still shows its actions.
+      tap(*chrome.eval(point.format("[...document.querySelectorAll('#messages .msg .msg-body')].find((x) => /Filler between/.test(x.textContent))")))
+      chrome.wait_for(f"{shown} === 1", timeout=3)
+      # Keyboard on the touch layout (Sama's review): ArrowUp from the empty composer focuses the newest row, and
+      # that row's actions show with real geometry (the row itself is focused, not a descendant).
+      chrome.eval("document.querySelectorAll('#messages .msg.is-tools').forEach((m) => m.classList.remove('is-tools')), true")
+      chrome.eval("(() => { const b = document.getElementById('compose-body'); b.value = ''; b.focus(); return true; })()")
+      self.raw(chrome, 'ArrowUp', 'ArrowUp', 38)
+      chrome.wait_for("document.activeElement && document.activeElement.matches('#messages .msg[data-msg-id]')", timeout=3)
+      box = chrome.eval("(() => { const t = document.activeElement.querySelector(':scope > .bubble > .msg-tools');"
+                        " const r = t && t.getBoundingClientRect(); return t ? [getComputedStyle(t).display, r.width, r.height] : null; })()")
+      self.assertTrue(box and box[0] != 'none' and box[1] > 0 and box[2] > 0, f'the focused row shows its actions: {box}')
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_sending_from_an_older_window_returns_to_the_live_tail(self):
     chrome = Chrome().open_page(1440, 900)
     msgs = "document.querySelectorAll('#messages .msg:not(.live)')"
