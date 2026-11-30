@@ -1432,5 +1432,33 @@
 
     var paths = LB.historyTextParts('Commit 1d982a2e on boris/task46-history-avatars in server/lyra_server/projects.py and feat/Gem', people);
     assert.ok(paths.every(function (p) { return p.type === 'text'; }), 'commit hashes, branches, and paths stay uncorrupted');
+
+    // Task #46 review (#2122): real GET /api/v1/board owner shape lacks handle/kind/status.
+    var liveOwner = { id: 1, display_name: 'William', avatar: { icon: 'crown' } };
+    var histOwner = { id: 1, kind: 'owner', handle: 'owner', display_name: 'Owner', avatar: null, status: 'admitted' };
+    var liveMerged = LB.mergeHistoryPeople([gemNew], liveOwner, [histOwner, dario], [histOwner]);
+    var resolvedOwner = liveMerged.byId.get('1');
+    assert.deep([resolvedOwner.kind, resolvedOwner.handle, resolvedOwner.display_name, resolvedOwner.status, resolvedOwner.avatar.icon],
+      ['owner', 'owner', 'William', 'admitted', 'crown'], 'board.owner preserves kind/handle/status while updating name & avatar');
+    var ownerParts = LB.historyTextParts('Approved by @owner and William', liveMerged.list);
+    assert.deep(ownerParts.filter(function (p) { return p.type === 'person'; }).map(function (p) { return p.text + '#' + p.person.id; }),
+      ['@owner#1', 'William#1'], '@owner and display_name both match');
+    var clearedMerged = LB.mergeHistoryPeople([], { id: 1, display_name: 'William', avatar: null }, [histOwner], []);
+    assert.deep([clearedMerged.byId.get('1').kind, clearedMerged.byId.get('1').avatar], ['owner', null],
+      'explicit null avatar clears old avatar while keeping kind');
+
+    // Task #46 review (#2122): fenced code blocks, 3-worker slash lists, capitalized paths, and @handle/Name.
+    var boris = { id: 13, handle: 'boris', display_name: 'Boris', status: 'admitted' };
+    var fencePeople = people.concat([boris]);
+    var fenced = LB.historyTextParts(
+      'Check ```bash\npython3 agent.py --to @gem\n# Claude reviews\n``` then ping @gem',
+      fencePeople);
+    assert.deep(fenced.filter(function (p) { return p.type === 'person'; }).map(function (p) { return p.text + '#' + p.person.id; }),
+      ['@gem#2'], 'multi-line fenced code blocks stay protected while outside @gem matches');
+    var threeSlash = LB.historyTextParts('Reviewers: Boris/Dario/Gem and @gem/Dario.', fencePeople);
+    assert.deep(threeSlash.filter(function (p) { return p.type === 'person'; }).map(function (p) { return p.text + '#' + p.person.id; }),
+      ['Boris#13', 'Dario#4', 'Gem#2', '@gem#2', 'Dario#4'], 'all-known-name slash lists and @handle/Name match cleanly');
+    var capPaths = LB.historyTextParts('Branches Claude/task46, Gem/lyra, and @scope/pkg stay plain text.', fencePeople);
+    assert.ok(capPaths.every(function (p) { return p.type === 'text'; }), 'capitalized repo/branch names and @scope/pkg stay protected');
   });
 })(typeof window !== 'undefined' ? window : globalThis);

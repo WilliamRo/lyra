@@ -904,7 +904,7 @@ function onEvent(type, ev) {
       invalidate({ board: true, convs: true });   // names and avatars show everywhere
       if (TH.taskId != null && $('task-history-dialog').open) {
         clearTimeout(TH.timer);
-        TH.timer = setTimeout(loadTaskHistory, 120);
+        TH.timer = setTimeout(loadTaskHistory, 260);
       }
       break;
     case 'server': scheduleServers(); break;            // the topology only; the board is unchanged
@@ -2356,6 +2356,8 @@ function applyProjectUpdate(id, fields) {
 function applyPersonUpdate(id, fields) {
   const a = agentById(id);
   if (a) Object.assign(a, fields);
+  const hp = TH.people.find((p) => p && p.id === id);
+  if (hp) Object.assign(hp, fields);
   applyPrincipals(true);
 }
 
@@ -2366,7 +2368,7 @@ function applyPrincipals(all) {
   for (const c of S.convs) n += B.refreshPeople(c.members, people);
   if (S.conv) n += B.refreshPeople(S.conv.members, people);
   for (const entry of S.cache.values()) B.refreshPeople(entry.msgs, people);
-  if (all) { renderAgents(); renderConvList(); }
+  if (all) { renderAgents(); renderConvList(); syncOpenHistory(); }
   else if (n) renderConvList();
   if (S.conv && (all || n)) { renderThreadHeader(); renderComposer(); }
   if (n && S.conv && S.msgsConvId === S.conv.id) renderMessages({ keep: true });

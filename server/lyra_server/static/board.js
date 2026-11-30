@@ -1127,12 +1127,23 @@
     function absorb(p, overwrite) {
       if (!p || p.id == null) return;
       var key = String(p.id);
-      if (overwrite || !byId.has(key)) byId.set(key, p);
+      var prev = byId.get(key);
+      if (!prev) {
+        byId.set(key, Object.assign({}, p));
+        return;
+      }
+      Object.keys(p).forEach(function (k) {
+        if (p[k] === undefined) return;
+        if (overwrite || prev[k] === undefined) prev[k] = p[k];
+      });
     }
     (entryPeopleList || []).forEach(function (p) { absorb(p, false); });
     (historyPeople || []).forEach(function (p) { absorb(p, true); });
     (boardAgents || []).forEach(function (p) { absorb(p, true); });
-    if (boardOwner && boardOwner.id != null) absorb(boardOwner, true);
+    if (boardOwner && boardOwner.id != null) {
+      absorb({ id: boardOwner.id, kind: 'owner', handle: 'owner', status: 'admitted' }, false);
+      absorb(boardOwner, true);
+    }
 
     var list = [];
     byId.forEach(function (p) { list.push(p); });
@@ -1147,12 +1158,19 @@
     return { byId: byId, list: list };
   }
 
-  var PROTECTED_SPAN_RX = /`[^`\n]+`|https?:\/\/[^\s<>()]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|[A-Za-z]:\\[^\s,;()[\]{}]+|(?:~|\.\.?|\/)?[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]*[A-Za-z0-9_~-])+(?=\b|[^A-Za-z0-9_~-])|[A-Za-z0-9_-]+\.(?:py|js|mjs|cjs|ts|tsx|css|html|json|md|sql|sh|yml|yaml|toml|txt|png|jpg|jpeg|svg|webp|pdf|bundle|zip|log|db|sqlite)(?![A-Za-z0-9_])/g;
+  var PROTECTED_SPAN_RX = /```[\s\S]*?```|`[^`\n]+`|https?:\/\/[^\s<>()]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|[A-Za-z]:\\[^\s,;()[\]{}]+|(?:~|\.\.?|\/)?[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]*[A-Za-z0-9_~-])+(?=\b|[^A-Za-z0-9_~-])|[A-Za-z0-9_-]+\.(?:py|js|mjs|cjs|ts|tsx|css|html|json|md|sql|sh|yml|yaml|toml|txt|png|jpg|jpeg|svg|webp|pdf|bundle|zip|log|db|sqlite)(?![A-Za-z0-9_])/g;
   var ASCII_IDENT_RX = /[A-Za-z0-9_-]/;
 
-  function isProtectedSpan(tok) {
-    if (/^[A-Z][A-Za-z0-9]*\/[A-Za-z0-9]+$/.test(tok)) return false;
-    return true;
+  function isProtectedSpan(tok, src, index, nameSet, handleSet) {
+    if (!tok || tok.indexOf('/') === -1) return true;
+    var c0 = tok[0];
+    if (c0 === '`' || c0 === '~' || c0 === '.' || c0 === '/') return true;
+    if (/^https?:\/\//i.test(tok) || tok.indexOf('\\') !== -1 || tok.indexOf('@') !== -1) return true;
+    var segs = tok.split('/');
+    if (index > 0 && src[index - 1] === '@') {
+      return !handleSet.has(segs[0].toLowerCase()) || !segs.slice(1).every(function (s) { return nameSet.has(s); });
+    }
+    return !segs.every(function (s) { return nameSet.has(s); });
   }
 
   function historyCandidates(people) {
@@ -1251,12 +1269,18 @@
     if (!src) return [];
     var candidates = historyCandidates(people);
     if (!candidates.length) return [{ type: 'text', text: src }];
+    var nameSet = new Set();
+    var handleSet = new Set();
+    candidates.forEach(function (c) {
+      if (c.isAt) handleSet.add(c.lower.slice(1));
+      else nameSet.add(c.token);
+    });
     var parts = [];
     var cursor = 0;
     PROTECTED_SPAN_RX.lastIndex = 0;
     var m;
     while ((m = PROTECTED_SPAN_RX.exec(src)) !== null) {
-      if (!isProtectedSpan(m[0])) continue;
+      if (!isProtectedSpan(m[0], src, m.index, nameSet, handleSet)) continue;
       if (m.index > cursor) {
         var plain = src.slice(cursor, m.index);
         scanHistorySegment(plain, plain.toLowerCase(), candidates, parts);

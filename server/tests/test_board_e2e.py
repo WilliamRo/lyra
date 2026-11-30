@@ -3246,7 +3246,7 @@ class WiredBoardTests(unittest.TestCase):
       'history_note': 'Task created',
     })['task']
     retiree.call('POST', f"/api/v1/tasks/{task['id']}/history", {
-      'summary': 'Review @retiree and Dario',
+      'summary': 'Review @retiree, @owner and Dario',
       'detail': 'Check server/lyra_server/projects.py and Dario/Retiree handoff',
       'worker_ids': [retiree.pid],
     })
@@ -3263,10 +3263,11 @@ class WiredBoardTests(unittest.TestCase):
       chrome.eval(f"document.querySelector('.task[data-task-id=\"{task['id']}\"] [data-act=\"history\"]').click(), true")
       chrome.wait_for("document.querySelectorAll('#th-list .th-item').length === 2", timeout=5)
 
-      # Initial inline chips match @retiree and Dario in .is-current, plus Retiree in first row's .th-handoff.
+      # Initial inline chips match @retiree, @owner, Dario in .is-current, plus Retiree in first row's .th-handoff; @owner stays untagged as owner.
       self.assertEqual(chrome.eval("[...document.querySelectorAll('#th-list .th-item.is-current .th-inline-person .th-inline-name')]"
                                    ".map((el) => el.textContent)"),
-                       ['@retiree', 'Dario', 'Dario', 'Retiree'])
+                       ['@retiree', '@owner', 'Dario', 'Dario', 'Retiree'])
+      self.assertFalse(chrome.eval("document.querySelectorAll('#th-list .th-item.is-current .th-inline-person .avatar')[1].hasAttribute('data-agent-avatar-id')"))
       self.assertEqual(chrome.eval("document.querySelector('#th-list .th-item:first-child .th-handoff .th-inline-person .th-inline-name').textContent"),
                        'Retiree')
 
