@@ -881,6 +881,103 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_reopening_the_editor_during_an_upload_waits_and_keeps_the_picture(self):
+    # Sama's recheck: Escape while a picture uploads, reopen the editor for the same project and pick Star.
+    # The wait follows the target, not the opening: the reopened editor says "Uploading…" and its Save
+    # waits; the picture lands in its draft beside the star, so Save keeps both.
+    chrome = Chrome().open_page(1440, 900)
+    tmp = tempfile.mkdtemp(prefix='lyra-avatar-', dir=os.environ.get('LYRA_TEST_TMP'))
+    self.addCleanup(shutil.rmtree, tmp, True)
+    files, urls = {}, {}
+    for name, size in (('project', 96), ('agent', 64), ('failing', 48)):
+      data = png_bytes(size, size)
+      files[name] = os.path.join(tmp, name + '.png')
+      with open(files[name], 'wb') as f:
+        f.write(data)
+      urls[name] = '/api/v1/avatars/' + hashlib.sha256(data).hexdigest()[:16] + '.png'
+    waiting = ("document.getElementById('av-image-note').textContent === 'Uploading\u2026'"
+               " && document.getElementById('av-save').disabled && document.getElementById('av-upload').disabled")
+    settled = ("document.getElementById('av-image-note').textContent === 'Picture updated.'"
+               " && !document.getElementById('av-save').disabled && !!document.querySelector('#av-preview-face img.avatar-img')")
+    try:
+      center, click, choose = self.avatar_editor_page(chrome)
+      # i. Project editor: the answer is held after the server stored the picture.
+      pid = self.board.project_id
+      patches = lambda: [e for e in self.proxy.qa.log if e['method'] == 'PATCH' and e['path'] == f'/api/v1/projects/{pid}']
+      self.open_edit_project(chrome, pid)
+      chrome.eval("document.getElementById('pf-avatar').click(), true")
+      chrome.wait_for("document.getElementById('avatar-dialog').open", timeout=3)
+      release = self.proxy.qa.hold_next(f'/api/v1/admin/projects/{pid}/avatar', method='POST')
+      choose(files['project'])
+      chrome.wait_for(waiting, timeout=3)
+      deadline = time.time() + 5
+      while (self.server_avatar('project', pid) or {}).get('image') != urls['project'] and time.time() < deadline:
+        time.sleep(0.1)
+      self.assertEqual(self.server_avatar('project', pid), {'image': urls['project']}, 'stored, its answer held')
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      chrome.wait_for("!document.getElementById('avatar-dialog').open && document.activeElement.id === 'pf-avatar'", timeout=3)
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')                                   # reopen: same project
+      chrome.wait_for("document.getElementById('avatar-dialog').open", timeout=3)
+      self.assertTrue(chrome.eval(waiting), 'the reopened editor waits for the upload too')
+      click(*center("document.querySelector('#av-icons [data-icon=\"star\"]')"))
+      self.assertTrue(chrome.eval(waiting), 'still waiting after picking Star')
+      click(*center("document.getElementById('av-save')"))
+      chrome.eval("document.getElementById('avatar-form').requestSubmit(), true")
+      time.sleep(0.5)
+      self.assertEqual(patches(), [], 'no Save while the picture uploads')
+      release.set()
+      chrome.wait_for(settled, timeout=5)
+      self.assertEqual(chrome.eval("document.querySelector('#av-icons [aria-checked=\"true\"]').dataset.icon"), 'star',
+                       'the star chosen meanwhile stays')
+      click(*center("document.getElementById('av-save')"))
+      chrome.wait_for("!document.getElementById('avatar-dialog').open", timeout=5)
+      self.assertEqual(len(patches()), 1)
+      self.assertEqual(self.server_avatar('project', pid), {'icon': 'star', 'image': urls['project']}, 'the star and the picture')
+      chrome.eval("document.getElementById('project-dialog').close(), true")
+      # ii. Agent editor, the same code: Escape, reopen from the card's menu, Star and Teal, then Enter.
+      eid = self.board.ids['echo']
+      agent_patches = lambda: [e for e in self.proxy.qa.log if e['method'] == 'PATCH' and e['path'] == f'/api/v1/admin/principals/{eid}']
+      chrome.eval("document.querySelector('[data-tab=\"chats\"]').click(), true")
+      card = ("[...document.querySelectorAll('#roster .agent')].find((a) => a.querySelector('.agent-name').textContent === 'Echo')"
+              ".querySelector('.agent-main')")
+      def open_echo():
+        click(*center(card), 'right')
+        chrome.wait_for("!document.getElementById('agent-menu').hidden", timeout=3)
+        click(*center("document.querySelector('#agent-menu [data-act=\"edit-avatar\"]')"))
+        chrome.wait_for("document.getElementById('avatar-dialog').open && document.activeElement.id === 'av-name'", timeout=3)
+      open_echo()
+      release = self.proxy.qa.hold_next(f'/api/v1/admin/principals/{eid}/avatar', method='POST')
+      choose(files['agent'])
+      chrome.wait_for(waiting, timeout=3)
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      chrome.wait_for("!document.getElementById('avatar-dialog').open", timeout=3)
+      open_echo()
+      self.assertTrue(chrome.eval(waiting))
+      chrome.eval("document.querySelector('#av-icons [data-icon=\"star\"]').click(),"
+                  " document.querySelector('#av-colors [data-color=\"teal\"]').click(), document.getElementById('av-name').focus(), true")
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      time.sleep(0.4)
+      self.assertEqual(agent_patches(), [], 'Enter waits for the upload')
+      release.set()
+      chrome.wait_for(settled, timeout=5)
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for("!document.getElementById('avatar-dialog').open", timeout=5)
+      self.assertEqual(len(agent_patches()), 1)
+      self.assertEqual(self.server_avatar('agent', eid), {'icon': 'star', 'color': 'teal', 'image': urls['agent']})
+      # iii. A failed upload only clears the wait: Save and Upload come back, the picture stays as it was.
+      open_echo()
+      path = f'/api/v1/admin/principals/{eid}/avatar'
+      self.assertTrue(chrome.eval(f"fetch('/__qa/fail?path={path}&status=503&count=1').then((r) => r.ok)"))
+      choose(files['failing'])
+      chrome.wait_for("document.getElementById('av-error').textContent.indexOf('Upload failed') === 0"
+                      " && !document.getElementById('av-save').disabled && !document.getElementById('av-upload').disabled", timeout=5)
+      self.assertEqual(chrome.eval("document.getElementById('av-image-note').textContent"),
+                       'PNG, JPEG or WebP, up to 512 KB. Applies right away.')
+      self.assertEqual(self.server_avatar('agent', eid)['image'], urls['agent'])
+      self.assertEqual([c for c in chrome.console_problems() if path not in c], [])
+    finally:
+      chrome.close()
+
   def test_space_and_enter_on_avatar_swatches_keep_the_keyboard_on_them(self):
     # Sama: Space on a focused color swatch rebuilt the swatches and dropped focus to the page, so the next
     # Down did nothing. Trusted keys only (Input.dispatchKeyEvent), icon and color groups, both editors.

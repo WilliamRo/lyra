@@ -1875,12 +1875,19 @@ document.addEventListener('pointerdown', (ev) => { if (!ev.target.closest('#agen
 // Task #24: the same editor serves projects (kind 'project', opened from Edit project): no name field
 // (the project dialog has one), a rounded-square preview and swatches, uploads to the project route, and
 // Save patches the project's avatar only.
-// uploading: the session whose picture upload is still in flight (0: none). The server sets the picture
-// before it answers, so a Save sent meanwhile (its draft has no picture yet) would drop it: Save, Enter,
-// Upload and "Use icon instead" wait until the upload settles; the draft then carries the picture
-// (Sama's review). Save also blocks Upload, so the two writes never cross.
-const AV = { kind: 'agent', target: null, draft: null, saving: false, uploading: 0, session: 0 };
+// AV_UPLOADS: picture uploads still in flight, per target ('agent:7', 'project:3'), not per opening. The
+// server sets the picture before it answers, so a Save sent meanwhile (its draft has no picture yet) would
+// drop it: while one is in flight for the agent or project the editor is open for, Save, Enter, Upload and
+// "Use icon instead" wait, also after Escape and reopening it, and the picture lands in whichever draft is
+// open for that target then, beside the icon and color chosen meanwhile (Sama's review and recheck). A
+// failed upload only clears its entry. Save also blocks Upload, so the two writes never cross.
+const AV = { kind: 'agent', target: null, draft: null, saving: false, session: 0 };
+const AV_UPLOADS = new Set();
 const AV_NOTE = 'PNG, JPEG or WebP, up to 512 KB. Applies right away.';
+
+function avatarKey(kind, id) { return kind + ':' + id; }
+
+function avatarUploading() { return !!AV.target && AV_UPLOADS.has(avatarKey(AV.kind, AV.target.id)); }
 
 function avatarParts(av) {
   const a = typeof av === 'string' ? { icon: av } : av && typeof av === 'object' ? av : {};
@@ -1914,7 +1921,7 @@ function startAvatarDialog(kind, target) {
   $('avatar-dialog-title').textContent = project ? 'Project avatar' : 'Edit name & avatar';
   $('avatar-dialog').classList.toggle('is-project', project);
   $('av-name-field').hidden = project;
-  $('av-image-note').textContent = AV_NOTE;
+  $('av-image-note').textContent = AV_UPLOADS.has(avatarKey(kind, target.id)) ? 'Uploading…' : AV_NOTE;
   $('av-name').value = project ? '' : (target.display_name || '');
   $('av-preview-handle').textContent = project ? 'Project' : '@' + target.handle;
   $('av-error').textContent = '';
@@ -1993,7 +2000,7 @@ function renderAvatarDialog() {
       return b;
     },
     (el, c) => (d.color || 'auto') === c.name);
-  const uploading = AV.uploading === AV.session;
+  const uploading = avatarUploading();
   $('av-remove').hidden = !d.image;
   $('av-remove').disabled = uploading;
   $('av-icons').classList.toggle('is-muted', !!d.image);
@@ -2045,43 +2052,46 @@ $('av-remove').addEventListener('click', () => { if (AV.draft) { AV.draft.image 
 $('av-file').addEventListener('change', async () => {
   const file = $('av-file').files && $('av-file').files[0];
   $('av-file').value = '';
-  if (!file || !AV.target || AV.uploading === AV.session || AV.saving) return;
+  if (!file || !AV.target || avatarUploading() || AV.saving) return;
   const problem = B.avatarFileProblem(file);
   $('av-error').textContent = problem;
   if (problem) return;                                  // nothing is sent
   const a = AV.target;
   const project = AV.kind === 'project';
+  const key = avatarKey(AV.kind, a.id);
   const session = AV.session;
-  const mine = () => session === AV.session;            // still the dialog this upload started from
+  const mine = () => session === AV.session;            // still the opening this upload started from
+  const here = () => !!AV.target && avatarKey(AV.kind, AV.target.id) === key;   // this opening or a later one for the same target
   // The keyboard came from Upload image (the file chooser hands focus back to it); it is disabled until
   // the upload settles, which drops focus to the page, so it gets it back then.
   const back = document.activeElement === $('av-upload');
-  AV.uploading = session;                               // Save waits for it (see AV)
+  AV_UPLOADS.add(key);                                  // Save waits for it (see AV_UPLOADS)
   $('av-image-note').textContent = 'Uploading…';
   renderAvatarDialog();
   try {
     const r = await api('POST', `/api/v1/admin/${project ? 'projects' : 'principals'}/${a.id}/avatar`, file,
       { 'Content-Type': file.type });
-    const av = r.avatar && typeof r.avatar === 'object' ? r.avatar : Object.assign({}, draftAvatar(AV.draft) || {}, { image: r.url });
+    const av = r.avatar && typeof r.avatar === 'object' ? r.avatar
+      : Object.assign({}, draftAvatar(avatarParts(a.avatar)) || {}, { image: r.url });
+    AV_UPLOADS.delete(key);
     // Live now; the principal or project event confirms it.
     if (project) applyProjectUpdate(a.id, { avatar: av });
     else applyPersonUpdate(a.id, { avatar: av });
-    if (mine()) {
+    if (here() && AV.draft) {                           // only the picture: the icon and color stay the draft's
       AV.draft.image = avatarParts(av).image;
       $('av-image-note').textContent = 'Picture updated.';
     }
   } catch (e) {
-    if (mine()) {
+    AV_UPLOADS.delete(key);
+    if (here()) {
       $('av-error').textContent = e.status === 413 ? 'That image is too large for the server.' : `Upload failed: ${e.message}`;
       $('av-image-note').textContent = AV_NOTE;
     }
   } finally {
-    if (AV.uploading === session) AV.uploading = 0;
-    if (mine()) {
-      renderAvatarDialog();
-      const ae = document.activeElement;
-      if (back && (!ae || ae === document.body || ae === $('avatar-dialog'))) $('av-upload').focus();
-    }
+    AV_UPLOADS.delete(key);
+    if (here()) renderAvatarDialog();
+    const ae = document.activeElement;
+    if (mine() && back && (!ae || ae === document.body || ae === $('avatar-dialog'))) $('av-upload').focus();
   }
 });
 
@@ -2091,7 +2101,7 @@ $('avatar-form').addEventListener('submit', async (ev) => {
   const d = AV.draft;
   const project = AV.kind === 'project';
   // Enter in the name field submits too: never while a picture is still uploading (its draft lacks it).
-  if (!a || !d || AV.saving || AV.uploading === AV.session) return;
+  if (!a || !d || AV.saving || avatarUploading()) return;
   const name = project ? a.name : (d.name || '').trim();
   if (!name) { $('av-error').textContent = 'Give the agent a name.'; $('av-name').focus(); return; }
   const body = {};
