@@ -105,13 +105,13 @@ button.primary { background: var(--accent); color: var(--accent-text); font-weig
 button.primary:hover:not(:disabled) { filter: brightness(1.07); }
 button.primary:active:not(:disabled) { filter: brightness(.96); }
 button.ghost { color: var(--accent); border-color: var(--line-strong); background: var(--card); }
+button.ghost:hover:not(:disabled) { background: var(--hover); border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong)); }
 /* Header create buttons (New project, New task; William's choice E): a quiet "+" square on the info wash.
    The label is the tooltip and the accessible name; 44 px on touch. */
 button.add-btn { display: inline-grid; place-items: center; width: 34px; height: 34px; min-height: 34px; padding: 0;
-  background: var(--info-wash); color: var(--accent); }
+  background: var(--info-wash); color: var(--accent); align-self: flex-start; }   /* beside the first row of wrapped filters */
 button.add-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 18%, transparent); }
 @media (pointer: coarse), (max-width: 959px) { button.add-btn { width: 44px; height: 44px; min-height: 44px; } }
-button.ghost:hover:not(:disabled) { background: var(--hover); border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong)); }
 button.danger { color: var(--bad); border-color: var(--line-strong); background: var(--card); }
 button.danger:hover:not(:disabled) { background: var(--bad-wash); border-color: color-mix(in srgb, var(--bad) 45%, var(--line-strong)); }
 button.quiet { color: var(--muted); padding: .3rem .55rem; min-height: 32px; }
