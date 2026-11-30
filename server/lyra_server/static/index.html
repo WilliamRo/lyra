@@ -358,6 +358,12 @@
     <form id="project-form" class="sheet-form">
       <h2 id="project-dialog-title" class="pane-title">New project</h2>
       <label>Name <input id="pf-name" required maxlength="120" autocomplete="off"></label>
+      <div id="pf-avatar-row" class="pf-avatar" hidden>
+        <span id="pf-avatar-face" class="pf-avatar-face" aria-hidden="true"></span>
+        <span class="pf-avatar-text"><span class="pf-avatar-label">Avatar</span>
+          <span id="pf-avatar-note" class="muted note">Saved on its own, apart from this form.</span></span>
+        <button id="pf-avatar" type="button" class="ghost" aria-describedby="pf-avatar-note">Change avatar…</button>
+      </div>
       <label>Description <textarea id="pf-desc" rows="3"></textarea></label>
       <div class="form-row">
         <label>Status <select id="pf-status"></select></label>
@@ -420,7 +426,7 @@
         <span id="av-preview-face" class="av-preview-face"></span>
         <span class="av-preview-text"><strong id="av-preview-name"></strong><span id="av-preview-handle" class="muted"></span></span>
       </div>
-      <label>Name <input id="av-name" required maxlength="64" autocomplete="off" spellcheck="false"></label>
+      <label id="av-name-field">Name <input id="av-name" required maxlength="64" autocomplete="off" spellcheck="false"></label>
       <fieldset class="av-field"><legend>Icon</legend><div id="av-icons" class="av-swatches" role="radiogroup" aria-label="Icon"></div></fieldset>
       <fieldset class="av-field"><legend>Color</legend><div id="av-colors" class="av-swatches" role="radiogroup" aria-label="Color"></div></fieldset>
       <fieldset class="av-field"><legend>Picture</legend>

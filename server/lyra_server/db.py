@@ -11,7 +11,7 @@ import sqlite3
 import threading
 
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 def _schema_sql():
@@ -201,6 +201,16 @@ class Database:
           'BEGIN;' + adds + _schema_sql() + "UPDATE meta SET value='9' WHERE key='schema_version'; COMMIT;"
         )
         v = 9
+      if v == 9:
+        # v10 (Task #24), additive: a project's avatar (projects.avatar, JSON in the principals.avatar format;
+        # NULL means initials and a stable color). A database first created at v2 to v9 already has the column
+        # when schema.sql created its projects table; the column check covers both.
+        p_cols = {r[1] for r in self.conn.execute('PRAGMA table_info(projects)')}
+        add_avatar = '' if 'avatar' in p_cols else 'ALTER TABLE projects ADD COLUMN avatar TEXT;'
+        self.conn.executescript(
+          'BEGIN;' + add_avatar + _schema_sql() + "UPDATE meta SET value='10' WHERE key='schema_version'; COMMIT;"
+        )
+        v = 10
       if v > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {v} is newer than this server ({SCHEMA_VERSION})')
 

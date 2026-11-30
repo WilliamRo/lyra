@@ -49,21 +49,23 @@ AVATAR_HASHED_RE = re.compile(r'([0-9a-f]{16})\.(?:png|jpg|webp)')
 
 
 def _avatar_names(conn):
-  """Leaf names of the <data_dir>/avatars/ files that principals point at.
+  """Leaf names of the <data_dir>/avatars/ files that principals and projects point at.
 
-  Schemas before v5 have no principals.avatar column, so they have no avatar files.
+  Schemas before v5 have no principals.avatar column and schemas before v10 no projects.avatar
+  column (Task #24); a table without one points at no avatar files.
   """
-  if 'avatar' not in {r[1] for r in conn.execute('PRAGMA table_info(principals)')}:
-    return []
   names = set()
-  for (raw,) in conn.execute("SELECT avatar FROM principals WHERE avatar LIKE ?", (f'%{AVATAR_PREFIX}%',)):
-    try:
-      image = json.loads(raw).get('image')
-    except (ValueError, AttributeError):
+  for table in ('principals', 'projects'):
+    if 'avatar' not in {r[1] for r in conn.execute(f'PRAGMA table_info({table})')}:
       continue
-    name = image[len(AVATAR_PREFIX):] if isinstance(image, str) and image.startswith(AVATAR_PREFIX) else ''
-    if AVATAR_NAME_RE.fullmatch(name) and '..' not in name:
-      names.add(name)
+    for (raw,) in conn.execute(f'SELECT avatar FROM {table} WHERE avatar LIKE ?', (f'%{AVATAR_PREFIX}%',)):
+      try:
+        image = json.loads(raw).get('image')
+      except (ValueError, AttributeError):
+        continue
+      name = image[len(AVATAR_PREFIX):] if isinstance(image, str) and image.startswith(AVATAR_PREFIX) else ''
+      if AVATAR_NAME_RE.fullmatch(name) and '..' not in name:
+        names.add(name)
   return sorted(names)
 
 
@@ -123,7 +125,7 @@ def backup(db_path, out=None, keep=14):
     for asset in assets:
       if asset[0] in bound:
         pack(*asset)
-    # Uploaded avatars live next to the database; keep the ones principals use (missing files
+    # Uploaded avatars live next to the database; keep the ones principals and projects use (missing files
     # already 404 and are skipped).
     dst.execute('CREATE TABLE backup_avatar_bytes (name TEXT PRIMARY KEY, content BLOB NOT NULL)')
     for name in _avatar_names(dst):

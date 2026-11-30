@@ -97,20 +97,20 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['overflow'], [], 'elements crossing their containers')
 
   def test_desktop_board_light(self):
-    self.check(self.run_probe(1440, 900), 'desktop', 105)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 3 Stage 5C + 7 Stage 5E + 4 Stage 5D + 1 reset countdown + 1 Task #21 + 2 agent work
+    self.check(self.run_probe(1440, 900), 'desktop', 107)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 3 Stage 5C + 7 Stage 5E + 4 Stage 5D + 1 reset countdown + 1 Task #21 + 2 agent work + 2 Task #24
 
   def test_desktop_board_dark(self):
-    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 105, theme='dark')
+    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 107, theme='dark')
 
   def test_phone_board_light(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2)
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 17)
+    self.check(r, 'mobile', 18)                                   # 17 + 1 Task #24
 
   def test_phone_board_dark(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2, theme='dark')
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 17, theme='dark')
+    self.check(r, 'mobile', 18, theme='dark')
 
   def test_initial_load_reads_board_then_conversations_then_events(self):
     # The SSE cursor comes from /board; /conversations must be read after it and the stream opened

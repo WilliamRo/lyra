@@ -578,6 +578,17 @@ class RegistryMixin:
     PNG, JPEG or WebP by magic bytes, at most max_avatar_bytes. The principal keeps its
     icon and color (a preset string becomes the icon); only `image` changes.
     """
+    return self._store_avatar(data, 'principals', pid, ApiError(404, 'no_principal', 'unknown principal'),
+                              lambda c: self.events.append(c, 'principal', id=pid, action='updated'))
+
+  def _store_avatar(self, data, table, row_id, missing, saved):
+    """The shared upload path for principal and project avatars (Task #24): check the image, store it
+    once per content and set `image` on row `row_id` of `table` ('principals' or 'projects'), keeping
+    its icon and color. The file lands atomically inside the transaction that updates the row, so an
+    unknown row (`missing` is raised) or an avatar over 128 bytes keeps no file. saved(c) records the
+    change event in that transaction."""
+    if table not in ('principals', 'projects'):
+      raise ValueError('avatars belong to principals or projects')
     if not data:
       raise ApiError(422, 'empty_avatar', 'image is empty')
     if len(data) > self.settings.max_avatar_bytes:
@@ -603,18 +614,19 @@ class RegistryMixin:
           out.flush()
           os.fsync(out.fileno())
       with self.db.tx() as c:
-        p = c.execute('SELECT avatar FROM principals WHERE id=?', (pid,)).fetchone()
-        if not p:
-          raise ApiError(404, 'no_principal', 'unknown principal')
-        old = loads(p['avatar'])
+        # The table name is one of the two above, never caller input.
+        row = c.execute(f'SELECT avatar FROM {table} WHERE id=?', (row_id,)).fetchone()
+        if not row:
+          raise missing
+        old = loads(row['avatar'])
         avatar = dict(old) if isinstance(old, dict) else ({'icon': old} if isinstance(old, str) and old else {})
         avatar['image'] = url
         encoded = clean_avatar(avatar)
         if tmp:
           os.replace(tmp, path)
           tmp = None
-        c.execute('UPDATE principals SET avatar=? WHERE id=?', (encoded, pid))
-        self.events.append(c, 'principal', id=pid, action='updated')
+        c.execute(f'UPDATE {table} SET avatar=? WHERE id=?', (encoded, row_id))
+        saved(c)
     finally:
       if tmp:
         Path(tmp).unlink(missing_ok=True)

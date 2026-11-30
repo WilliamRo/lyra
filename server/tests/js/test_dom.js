@@ -320,6 +320,26 @@
     assert.ok(av.style.backgroundColor !== '');
   });
 
+  test('dom avatar: a project is a rounded square with its initials and a stable color (Task #24)', function () {
+    var el = stage();
+    var face = { id: 'project-7', display_name: 'Route audit', avatar: null };
+    var av = A.el(face, 'md', { shape: 'square' });
+    el.appendChild(av);
+    assert.ok(av.classList.contains('is-square') && av.classList.contains('avatar-md'));
+    assert.eq(getComputedStyle(av).borderRadius, '28%');
+    assert.eq(av.querySelector('.avatar-text').textContent, 'RA');
+    assert.eq(av.getAttribute('aria-hidden'), 'true');
+    assert.eq(A.spec(face).bg, A.spec({ id: 'project-7', display_name: 'Renamed' }).bg, 'renaming keeps the color');
+    var round = A.el({ handle: 'gem', display_name: 'Gem' }, 'md');
+    el.appendChild(round);
+    assert.ok(!round.classList.contains('is-square'));
+    assert.eq(getComputedStyle(round).borderRadius, '50%', 'people stay round');
+    var pic = A.el({ id: 'project-7', display_name: 'Route audit', avatar: { image: '/static/avatars/route.png', icon: 'gem' } },
+      'lg', { shape: 'square' });
+    el.appendChild(pic);
+    assert.eq(getComputedStyle(pic.querySelector('img.avatar-img')).borderRadius, '28%', 'the picture crops to the square');
+  });
+
   test('dom board: middle-click acts on auxclick and suppresses autoscroll; left click does not', function () {
     var el = stage();
     var btn = document.createElement('button');

@@ -952,7 +952,8 @@ dialog.help { padding: 1.1rem 1.2rem; }
   .control-consumer { grid-area: consumer; } .control-wake { grid-area: wake; }
 }
 
-/* Project and task chats in Conversations: a square tile (people stay round), a kind tag, members. */
+/* Project and task chats in Conversations: the project's rounded-square avatar or the task's square tile (people
+   stay round), a kind tag, members. */
 .group-tile { flex: none; width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; color: var(--muted);
   background: var(--code); border: 1px solid var(--line); }
 .group-tile.is-sm { width: 28px; height: 28px; border-radius: 8px; }
@@ -1091,6 +1092,17 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
 
 /* Stage 5C: Edit name & avatar. A live preview, icon and color swatches (radio groups), a picture. */
 .avatar-sheet { width: min(460px, calc(100vw - 2rem)); }
+/* Task #24: project avatars are rounded squares (avatar.css) on Projects cards and headers and in project chat
+   rows and headers. Edit project shows the avatar with Change avatar, which opens the same editor; for a
+   project the editor has no name field and draws its swatches square too. */
+.proj-card-top .proj-card-name { flex: 1; }
+.pf-avatar { display: flex; align-items: center; gap: .7rem; padding: .55rem .65rem; border: 1px solid var(--line);
+  border-radius: 12px; background: var(--bg); }
+.pf-avatar-face { display: inline-grid; place-items: center; flex: none; }
+.pf-avatar-text { display: grid; gap: .1rem; flex: 1; min-width: 0; }
+.pf-avatar-label { font-size: .82rem; color: var(--muted); }
+.pf-avatar > button { flex: none; white-space: nowrap; }
+.avatar-sheet.is-project .av-swatch { border-radius: 28%; }
 /* Stage 5F: the task history dialog, a timeline (oldest first, the newest marked Current) and an Add form. */
 .history-sheet { width: min(620px, calc(100vw - 2rem)); }
 .history-sheet .sheet-form { max-height: min(86vh, 820px); grid-template-rows: auto minmax(0, 1fr) auto auto; }

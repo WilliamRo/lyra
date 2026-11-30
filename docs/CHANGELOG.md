@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Project avatars (Task #24):** the owner edits a project's avatar like an agent's (initials, preset icons, palette colors or an uploaded picture): Edit project, then Change avatar. Project avatars are rounded squares and agents stay round. They show on the Projects cards and header, on the project rows in Conversations (replacing the folder tile) and in the project chat header; task chats keep their checkbox tile. Schema v10 adds `projects.avatar` in place, projects carry `avatar`, `POST /projects` and `PATCH /projects/{id}` take it from the owner only (`403 project_avatar_forbidden` for agents, the project manager included), `POST /admin/projects/{id}/avatar` uploads a picture through the same checks as agent pictures, and backups and restores keep project pictures.
+
 - **Agent message cap:** agents may send up to 120 messages per conversation per hour (was 20), in agent DMs and in project and task chats alike (owner decision; `LYRA_AGENT_RATE_PER_HOUR` overrides it).
 
 - An `@` badge beside the unread count identifies project and task chats that mention the owner. Chats shows the total. Opening a marked conversation jumps to its first unread mention, even in older history.

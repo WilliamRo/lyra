@@ -252,8 +252,27 @@ function renderBody(text, opts) {
 
 function avatar(p, size, opts) {
   if (MOD.av) return MOD.av.el(p, size, opts || {});
-  return h('span', { class: 'avatar avatar-' + (size || 'md'), 'aria-hidden': 'true' },
-    (p && (p.display_name || p.handle) || '?').slice(0, 1).toUpperCase());
+  return h('span', { class: 'avatar avatar-' + (size || 'md') + (opts && opts.shape === 'square' ? ' is-square' : ''),
+    'aria-hidden': 'true' }, (p && (p.display_name || p.handle) || '?').slice(0, 1).toUpperCase());
+}
+
+// Task #24: a project's avatar is a rounded square (people stay round). Until the owner picks one it shows
+// the project's initials on a color keyed to its id, so renaming never changes the color.
+function projectFace(p) {
+  return { id: 'project-' + (p && p.id), display_name: (p && p.name) || 'Project', avatar: (p && p.avatar) || null };
+}
+
+function projectAvatar(p, size, opts) {
+  return avatar(projectFace(p), size, Object.assign({}, opts || {}, { shape: 'square' }));
+}
+
+function projectById(id) {
+  return ((S.board && S.board.projects) || []).find((p) => p.id === id) || null;
+}
+
+// The project a project chat belongs to (board data; before the board loads, the chat's own title).
+function convProject(c) {
+  return projectById(c.project_id) || { id: c.project_id, name: c.title || 'Project', avatar: null };
 }
 
 // Presence dot for an agent: detached (hollow amber) is never shown as online or offline.
@@ -656,10 +675,17 @@ function syncOpenConv() {
   return key(S.conv) !== before;
 }
 
+function projectFacesKey() {
+  return JSON.stringify(((S.board && S.board.projects) || []).map((p) => [p.id, p.name, p.avatar || null]));
+}
+
 async function refreshWanted(want, propagate) {
+  const faces = projectFacesKey();
   const [gotBoard, gotConvs] = await Promise.all([want.board ? loadBoard() : false, want.convs ? loadConvs() : false]);
-  if (gotBoard) { renderProjects(); renderSenate(); }
-  if (gotConvs) { renderConvList(); notifyNewMessages(); }
+  if (gotBoard) { renderProjects(); renderSenate(); paintProjectAvatarRow(); }
+  // Project chat rows show the project's avatar and name from the board: a board-only reload repaints them.
+  if (gotConvs || (gotBoard && projectFacesKey() !== faces)) renderConvList();
+  if (gotConvs) notifyNewMessages();
   if (gotBoard || gotConvs) applyPrincipals();
   if (gotConvs && syncOpenConv()) {
     renderThreadHeader();
@@ -1846,7 +1872,11 @@ document.addEventListener('pointerdown', (ev) => { if (!ev.target.closest('#agen
 // page keeps img-src 'self'), while the name, icon and color are saved together with Save.
 // session: bumped on every open, so a late Save or upload from an earlier opening never touches the
 // dialog of a later one (it still updates the agent it was for).
-const AV = { agent: null, draft: null, saving: false, session: 0 };
+// Task #24: the same editor serves projects (kind 'project', opened from Edit project): no name field
+// (the project dialog has one), a rounded-square preview and swatches, uploads to the project route, and
+// Save patches the project's avatar only.
+const AV = { kind: 'agent', target: null, draft: null, saving: false, session: 0 };
+const AV_NOTE = 'PNG, JPEG or WebP, up to 512 KB. Applies right away.';
 
 function avatarParts(av) {
   const a = typeof av === 'string' ? { icon: av } : av && typeof av === 'object' ? av : {};
@@ -1862,30 +1892,52 @@ function draftAvatar(d) {
 }
 
 function openAvatarDialog(a) {
-  const fresh = agentById(a.id) || a;
+  startAvatarDialog('agent', agentById(a.id) || a);
+}
+
+function openProjectAvatarDialog(p) {
+  startAvatarDialog('project', projectById(p.id) || p);
+}
+
+function startAvatarDialog(kind, target) {
+  const project = kind === 'project';
   AV.session += 1;
-  AV.agent = fresh;
-  AV.draft = Object.assign({ name: fresh.display_name }, avatarParts(fresh.avatar));
+  AV.kind = kind;
+  AV.target = target;
+  AV.draft = Object.assign({ name: project ? target.name : target.display_name }, avatarParts(target.avatar));
   AV.saving = false;
   AV.custom = { icon: AV.draft.icon, color: AV.draft.color };     // a current value outside the presets
+  $('avatar-dialog-title').textContent = project ? 'Project avatar' : 'Edit name & avatar';
+  $('avatar-dialog').classList.toggle('is-project', project);
+  $('av-name-field').hidden = project;
   $('av-upload').disabled = false;
-  $('av-image-note').textContent = 'PNG, JPEG or WebP, up to 512 KB. Applies right away.';
-  $('av-name').value = fresh.display_name || '';
-  $('av-preview-handle').textContent = '@' + fresh.handle;
+  $('av-image-note').textContent = AV_NOTE;
+  $('av-name').value = project ? '' : (target.display_name || '');
+  $('av-preview-handle').textContent = project ? 'Project' : '@' + target.handle;
   $('av-error').textContent = '';
   $('av-file').value = '';
   renderAvatarDialog();
   $('avatar-dialog').showModal();
-  $('av-name').focus();
-  $('av-name').select();
+  if (project) focusAvatarField($('av-icons'));
+  else { $('av-name').focus(); $('av-name').select(); }
+}
+
+// The face the dialog previews: the agent with the draft name, or the project (its name is edited in
+// Edit project), both with the draft avatar.
+function avatarDraftFace() {
+  const t = AV.target;
+  const d = AV.draft;
+  return AV.kind === 'project' ? projectFace({ id: t.id, name: t.name, avatar: draftAvatar(d) })
+    : { id: t.id, handle: t.handle, display_name: d.name || t.display_name, avatar: draftAvatar(d) };
 }
 
 function renderAvatarDialog() {
-  const a = AV.agent;
+  const a = AV.target;
   const d = AV.draft;
   if (!a || !d) return;
-  const draft = { id: a.id, handle: a.handle, display_name: d.name || a.display_name, avatar: draftAvatar(d) };
-  clear($('av-preview-face')).append(avatar(draft, 'lg'));
+  const draft = avatarDraftFace();
+  const shape = AV.kind === 'project' ? { shape: 'square' } : {};
+  clear($('av-preview-face')).append(avatar(draft, 'lg', shape));
   $('av-preview-name').textContent = draft.display_name;
   const L = MOD.av;
   const icons = clear($('av-icons'));
@@ -1896,8 +1948,8 @@ function renderAvatarDialog() {
   presetIcons.concat(customIcon ? [customIcon] : []).forEach((k) => {
     const on = d.icon === k;
     const custom = k === customIcon;
-    const face = k === 'initials' ? ((L && L.initials(draft.display_name, a.handle)) || '?')
-      : custom ? (L.spec({ handle: a.handle, avatar: { icon: k } }).text || '?') : L.ICONS[k];
+    const face = k === 'initials' ? ((L && L.initials(draft.display_name, draft.handle)) || '?')
+      : custom ? (L.spec(Object.assign({}, draft, { avatar: { icon: k } })).text || '?') : L.ICONS[k];
     const label = k === 'initials' ? 'Initials' : custom ? 'Custom icon' : k;
     icons.append(h('button', { type: 'button', role: 'radio', class: 'av-swatch av-icon' + (custom ? ' is-custom' : ''), 'data-icon': k,
       'aria-checked': String(on), tabindex: on ? '0' : '-1', title: label, 'aria-label': label,
@@ -1932,7 +1984,7 @@ function renderAvatarDialog() {
 // swatch group (the choice follows focus) or move between Cancel and Save.
 function avatarFields() {
   return [$('av-name'), $('av-icons'), $('av-colors'), $('av-upload'), $('av-remove'),
-    $('avatar-form').querySelector('[data-close]'), $('av-save')].filter((el) => !el.hidden && !el.disabled);
+    $('avatar-form').querySelector('[data-close]'), $('av-save')].filter((el) => !el.closest('[hidden]') && !el.disabled);
 }
 
 function focusAvatarField(el) {
@@ -1971,19 +2023,23 @@ $('av-remove').addEventListener('click', () => { if (AV.draft) { AV.draft.image 
 $('av-file').addEventListener('change', async () => {
   const file = $('av-file').files && $('av-file').files[0];
   $('av-file').value = '';
-  if (!file || !AV.agent) return;
+  if (!file || !AV.target) return;
   const problem = B.avatarFileProblem(file);
   $('av-error').textContent = problem;
   if (problem) return;                                  // nothing is sent
-  const a = AV.agent;
+  const a = AV.target;
+  const project = AV.kind === 'project';
   const session = AV.session;
   const mine = () => session === AV.session;            // still the dialog this upload started from
   $('av-upload').disabled = true;
   $('av-image-note').textContent = 'Uploading…';
   try {
-    const r = await api('POST', `/api/v1/admin/principals/${a.id}/avatar`, file, { 'Content-Type': file.type });
+    const r = await api('POST', `/api/v1/admin/${project ? 'projects' : 'principals'}/${a.id}/avatar`, file,
+      { 'Content-Type': file.type });
     const av = r.avatar && typeof r.avatar === 'object' ? r.avatar : Object.assign({}, draftAvatar(AV.draft) || {}, { image: r.url });
-    applyPersonUpdate(a.id, { avatar: av });            // live now; the principal event confirms it
+    // Live now; the principal or project event confirms it.
+    if (project) applyProjectUpdate(a.id, { avatar: av });
+    else applyPersonUpdate(a.id, { avatar: av });
     if (mine()) {
       AV.draft.image = avatarParts(av).image;
       $('av-image-note').textContent = 'Picture updated.';
@@ -1991,7 +2047,7 @@ $('av-file').addEventListener('change', async () => {
   } catch (e) {
     if (mine()) {
       $('av-error').textContent = e.status === 413 ? 'That image is too large for the server.' : `Upload failed: ${e.message}`;
-      $('av-image-note').textContent = 'PNG, JPEG or WebP, up to 512 KB. Applies right away.';
+      $('av-image-note').textContent = AV_NOTE;
     }
   } finally {
     if (mine()) { $('av-upload').disabled = false; renderAvatarDialog(); }
@@ -2000,13 +2056,14 @@ $('av-file').addEventListener('change', async () => {
 
 $('avatar-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
-  const a = AV.agent;
+  const a = AV.target;
   const d = AV.draft;
+  const project = AV.kind === 'project';
   if (!a || !d || AV.saving) return;
-  const name = (d.name || '').trim();
+  const name = project ? a.name : (d.name || '').trim();
   if (!name) { $('av-error').textContent = 'Give the agent a name.'; $('av-name').focus(); return; }
   const body = {};
-  if (name !== a.display_name) body.display_name = name;
+  if (!project && name !== a.display_name) body.display_name = name;
   const next = draftAvatar(d);
   if (JSON.stringify(next) !== JSON.stringify(draftAvatar(avatarParts(a.avatar)))) body.avatar = next;
   if (!Object.keys(body).length) { $('avatar-dialog').close(); return; }
@@ -2015,9 +2072,15 @@ $('avatar-form').addEventListener('submit', async (ev) => {
   AV.saving = true;
   renderAvatarDialog();
   try {
-    await api('PATCH', `/api/v1/admin/principals/${a.id}`, body);
-    applyPersonUpdate(a.id, Object.assign({}, body.display_name ? { display_name: name } : {}, 'avatar' in body ? { avatar: next } : {}));
-    toast(`Saved ${name}.`);
+    if (project) {
+      const r = await api('PATCH', `/api/v1/projects/${a.id}`, body);    // the avatar only: owner-only on the server
+      applyProjectUpdate(a.id, { avatar: r && r.project ? r.project.avatar : next });
+      toast(`Saved the ${name} avatar.`);
+    } else {
+      await api('PATCH', `/api/v1/admin/principals/${a.id}`, body);
+      applyPersonUpdate(a.id, Object.assign({}, body.display_name ? { display_name: name } : {}, 'avatar' in body ? { avatar: next } : {}));
+      toast(`Saved ${name}.`);
+    }
     if (mine()) $('avatar-dialog').close();
   } catch (e) {
     if (mine()) $('av-error').textContent = `Could not save: ${e.message}`;
@@ -2026,6 +2089,18 @@ $('avatar-form').addEventListener('submit', async (ev) => {
     if (mine()) { AV.saving = false; renderAvatarDialog(); }
   }
 });
+
+// A project's avatar changed here (Task #24): Projects, the Conversations list, an open project chat's header
+// and an open Edit project dialog follow at once; the project event's board reload confirms it.
+function applyProjectUpdate(id, fields) {
+  const p = projectById(id);
+  if (p) Object.assign(p, fields);
+  if (editingProject && editingProject.id === id && editingProject !== p) Object.assign(editingProject, fields);
+  renderProjects();
+  renderConvList();
+  if (S.conv && B.isGroup(S.conv)) renderThreadHeader();
+  paintProjectAvatarRow();
+}
 
 // One person changed (a save here, or a principal event): every place that shows them follows at once:
 // the sidebar card, conversation rows, the open thread's header, and messages already on screen.
@@ -2140,7 +2215,8 @@ function convTitle(c) {
   return c.kind === 'agent_agent' ? names.join(' and ') : (names[0] || 'Conversation');
 }
 
-// A square glyph tile for project and task chats (people get round avatars).
+// A square glyph tile for task chats (a checkbox; project chats show their project's avatar, Task #24, and
+// people get round avatars).
 function groupTile(kind, size) {
   return h('span', { class: 'group-tile is-' + kind + (size ? ' is-' + size : ''), 'aria-hidden': 'true' },
     icon(kind === 'task' ? 'task' : 'project', size === 'sm' ? 14 : 16));
@@ -2197,8 +2273,9 @@ function convRow(c, opts) {
   const consul = c.kind === 'owner_agent' && agents.some((m) => m.role === 'consul');
   const active = S.conv && S.conv.id === c.id;
   const unread = B.ownerUnread(c);
-  const lead = group ? groupTile(c.kind, o.child ? 'sm' : null) : c.kind === 'agent_agent' && MOD.av ? MOD.av.stack(agents, 'xs')
-    : avatar(agents[0] || {}, 'md', { status: null, consul });
+  const lead = c.kind === 'project' ? projectAvatar(convProject(c), 'md')
+    : group ? groupTile(c.kind, o.child ? 'sm' : null) : c.kind === 'agent_agent' && MOD.av ? MOD.av.stack(agents, 'xs')
+      : avatar(agents[0] || {}, 'md', { status: null, consul });
   const dm = c.kind === 'owner_agent';
   const menu = dm || group;                    // DMs, project and task chats: right-click to hide
   const members = groupMembersCount(c);
@@ -3120,7 +3197,7 @@ function renderThreadHeader() {
       ? [g.project ? `Task in ${g.project.name}` : 'Task chat', g.leader ? `led by ${g.leader.display_name}` : 'no leader']
       : ['Project chat', g.leader ? `managed by ${g.leader.display_name}` : 'no manager'];
     head.classList.add('is-group');
-    head.append(groupTile(kind),
+    head.append(kind === 'project' ? projectAvatar(g.project || convProject(S.conv), 'md') : groupTile(kind),
       h('div', { class: 'conv-who' },
         h('div', { class: 'who-name' }, h('span', { text: convTitle(S.conv) }),
           h('span', { class: 'tag-group is-' + kind, text: groupKindLabel(kind) }),
@@ -4661,7 +4738,8 @@ function renderProjects() {
       title: p.conversation_id != null ? 'Click for tasks · Middle-click for the project chat' : null,
       onclick: () => { S.view.activeProjectId = p.id; S.view.projectView = 'detail'; saveView(); renderProjects(); renderTabs(); } },
       h('button', { type: 'button', class: 'proj-card-main', 'aria-current': active ? 'true' : null },
-        h('span', { class: 'proj-card-top' }, h('span', { class: 'proj-card-name', text: p.name }), projectPill(p.status)),
+        h('span', { class: 'proj-card-top' }, projectAvatar(p, 'sm'), h('span', { class: 'proj-card-name', text: p.name }),
+          projectPill(p.status)),
         countBar(counts),
         h('span', { class: 'proj-card-foot' },
           h('span', { class: 'person' }, p.pm ? avatar(p.pm, 'xs') : null, p.pm ? p.pm.display_name : 'No manager'),
@@ -4695,7 +4773,7 @@ function projectDetail(p) {
     h('div', { class: 'proj-head-top' },
       h('button', { type: 'button', class: 'proj-back conv-back quiet', 'aria-label': 'Back to projects',
         onclick: () => { S.view.projectView = 'list'; saveView(); renderTabs(); } }, icon('back', 18)),
-      h('h2', { class: 'pane-title', text: p.name }), projectPill(p.status),
+      projectAvatar(p, 'md'), h('h2', { class: 'pane-title', text: p.name }), projectPill(p.status),
       chatButton(p.conversation_id, `${p.name} project`, { cls: 'ghost', text: 'Project chat' }),
       h('button', { type: 'button', class: 'ghost', onclick: () => openProjectDialog(p) }, 'Edit project')),
     p.description ? h('div', { class: 'msg-body' }, renderBody(p.description)) : null,
@@ -4808,10 +4886,43 @@ function openProjectDialog(p) {
     paint();
   };
   paint();
+  paintProjectAvatarRow();
   $('pf-error').textContent = '';
   $('project-dialog').showModal();
   $('pf-name').focus();
 }
+
+// Task #24: Edit project shows the project's avatar and opens the shared avatar editor for it (saved on
+// its own, owner only). A new project gets initials and a stable color; its avatar can be changed once
+// it exists. Keyboard (Tab never moves focus): Down from Name reaches Change avatar, Up goes back, Down
+// goes on to the description.
+function paintProjectAvatarRow() {
+  const row = $('pf-avatar-row');
+  const p = editingProject ? (projectById(editingProject.id) || editingProject) : null;
+  row.hidden = !p;
+  if (!p) return;
+  clear($('pf-avatar-face')).append(projectAvatar(p, 'lg'));
+  $('pf-avatar').setAttribute('aria-label', `Change the avatar of ${p.name}`);
+}
+
+$('pf-avatar').addEventListener('click', () => {
+  if (editingProject) openProjectAvatarDialog(projectById(editingProject.id) || editingProject);
+});
+
+$('project-form').addEventListener('keydown', (ev) => {
+  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.isComposing || $('pf-avatar-row').hidden) return;
+  const id = ev.target.id;
+  const next = ev.key === 'ArrowDown' ? (id === 'pf-name' ? $('pf-avatar') : id === 'pf-avatar' ? $('pf-desc') : null)
+    : ev.key === 'ArrowUp' && id === 'pf-avatar' ? $('pf-name') : null;
+  if (next) { ev.preventDefault(); next.focus(); }
+});
+
+// Back from the avatar editor to Edit project: its preview shows the saved avatar, focus on the button.
+$('avatar-dialog').addEventListener('close', () => {
+  if (AV.kind !== 'project' || $('avatar-dialog').open || !$('project-dialog').open) return;
+  paintProjectAvatarRow();
+  $('pf-avatar').focus();
+});
 
 $('project-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();

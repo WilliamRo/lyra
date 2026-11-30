@@ -1428,10 +1428,11 @@ class SenateAndConsulTests(ServerCase):
     db = Database(db_path)
     try:
       ver = db.one("SELECT value FROM meta WHERE key='schema_version'")[0]
-      self.assertEqual(int(ver), 9)
+      self.assertEqual(int(ver), 10)
       self.assertIn('worker_ids', [r['name'] for r in db.all('PRAGMA table_info(task_history)')])
       self.assertIn('active_worker_principal_id', [r['name'] for r in db.all('PRAGMA table_info(tasks)')])
-      self.assertEqual(SCHEMA_VERSION, 9)
+      self.assertEqual(SCHEMA_VERSION, 10)
+      self.assertIn('avatar', [r['name'] for r in db.all('PRAGMA table_info(projects)')])
       self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
       self.assertEqual(db.all('SELECT * FROM agent_model_config'), [])
       self.assertEqual(db.all('SELECT * FROM task_history'), [])
@@ -1755,9 +1756,10 @@ class Stage4BackendTests(ServerCase):
       from lyra_server.db import Database
       db = Database(db_path)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 9)   # v5 -> v6 -> v7 -> v8 -> v9
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 10)   # v5 -> v6 -> v7 -> v8 -> v9 -> v10
         self.assertEqual(db.all('SELECT * FROM task_history'), [], 'legacy tasks start with an empty timeline')
         self.assertEqual(db.one('SELECT leader_principal_id FROM tasks WHERE id=10')[0], 2)
+        self.assertIsNone(db.one('SELECT avatar FROM projects WHERE id=1')[0], 'v10 adds projects.avatar, empty')
         p_conv = db.one("SELECT * FROM conversations WHERE kind='project' AND project_id=1")
         t_conv = db.one("SELECT * FROM conversations WHERE kind='task' AND task_id=10")
         self.assertIsNotNone(p_conv)
@@ -2993,7 +2995,7 @@ class StageFiveDModelTests(ServerCase):
     conn.close()
     app = Lyra(config.validate(config.load(env={'LYRA_DATA_DIR': str(d), 'LYRA_PORT': '0'})))
     try:
-      self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '9')
+      self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '10')
       self.assertEqual(app.db.all('SELECT * FROM task_history'), [], 'Stage 5F tables are added too')
       view = app.model_config_view(pid)
       self.assertEqual((view['confirmed_model'], view['confirmed_effort']), ('model-a', 'low'))
@@ -3022,7 +3024,7 @@ class StageFiveDModelTests(ServerCase):
     conn.close()
     db = Database(d / 'lyra.sqlite')
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '9')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '10')
       self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
       self.assertIn('confirmed_model', [r['name'] for r in db.all('PRAGMA table_info(agent_model_config)')])
       self.assertEqual(db.all('SELECT * FROM agent_model_config'), [])
@@ -3059,7 +3061,7 @@ class StageFiveDModelTests(ServerCase):
       backup.backup(target, v6)                       # a pre-upgrade backup of the v6 file works
       db = Database(target)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '9')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '10')
         self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
         self.assertEqual(db.all('SELECT * FROM agent_model_config'), [])
         self.assertEqual(db.one('SELECT COUNT(*) FROM presence WHERE principal_id=?', (a.pid,))[0], 1)
@@ -3429,7 +3431,7 @@ class StageFiveFTaskHistoryTests(ServerCase):
       conn.close()
       db = Database(v6)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 9)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 10)
         self.assertEqual(db.all('SELECT * FROM task_history'), [])
         self.assertEqual(db.one('SELECT title FROM tasks WHERE id=?', (tid,))[0], 'Keep')
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_task_history_task'"))
@@ -3447,7 +3449,7 @@ class StageFiveFTaskHistoryTests(ServerCase):
       backup.restore(v6_snap, again)
       db = Database(again)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 9)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 10)
         self.assertEqual(db.all('SELECT * FROM task_history'), [])
       finally:
         db.close()
@@ -3673,10 +3675,195 @@ class TaskWorkersTests(ServerCase):
         conn.close()
       db = Database(restored)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 9)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 10)
         self.assertIsNone(db.one('SELECT worker_ids FROM task_history WHERE task_id=? ORDER BY id DESC', (tid,))[0])
         self.assertIsNone(db.one('SELECT active_worker_principal_id FROM tasks WHERE id=?', (tid,))[0])
         self.assertEqual(db.one('SELECT title FROM tasks WHERE id=?', (tid,))[0], 'Keep')
+      finally:
+        db.close()
+
+
+
+class ProjectAvatarTests(ServerCase):
+  """Task #24: the owner gives a project an avatar like an agent's (preset, color or uploaded picture)."""
+
+  overrides = {'LYRA_MAX_AVATAR_BYTES': '2048'}
+  # The Stage 5C helpers, shared (not inherited, so its tests do not run twice).
+  api = StageFiveCAvatarTests.api
+  png = staticmethod(StageFiveCAvatarTests.png)
+  stored = StageFiveCAvatarTests.stored
+  member = StageFiveCAvatarTests.member
+
+  def setup_project(self, tag):
+    o = self.owner()
+    pm = self.agent(o, f'{tag}_pm')
+    proj = self.api(o, 'POST', 'projects', {'name': f'Avatar {tag}', 'pm_principal_id': pm.pid,
+                                           'member_ids': [pm.pid]})['project']
+    return o, pm, proj
+
+  def project_avatar(self, client, pid, source='projects'):
+    projects = self.api(client, 'GET', source)['projects']
+    return next(p for p in projects if p['id'] == pid)['avatar']
+
+  def stored_avatar(self, pid):
+    return self.app.db.one('SELECT avatar FROM projects WHERE id=?', (pid,))[0]
+
+  def test_owner_sets_and_clears_the_avatar_and_every_view_carries_it(self):
+    o, pm, proj = self.setup_project('set')
+    self.assertIn('avatar', [r['name'] for r in self.app.db.all('PRAGMA table_info(projects)')], 'a fresh database has it')
+    self.assertIsNone(proj['avatar'], 'none until the owner picks one: initials and a stable color')
+    before = self.app.events.latest_id()
+    chosen = {'icon': 'gem', 'color': '#2563EB'}
+    got = self.api(o, 'PATCH', f"projects/{proj['id']}", {'avatar': chosen})['project']
+    self.assertEqual(got['avatar'], chosen)
+    self.assertTrue(any(e['type'] == 'project' and e['payload'].get('project_id') == proj['id']
+                        for e in self.app.events.since(before)), 'the usual project event')
+    # i. GET /projects (owner and agents) and the board's projects carry it decoded.
+    self.assertEqual(self.project_avatar(o, proj['id']), chosen)
+    self.assertEqual(self.project_avatar(pm, proj['id']), chosen)
+    st, board = o.call('GET', '/api/v1/board')
+    self.assertEqual((st, next(p for p in board['projects'] if p['id'] == proj['id'])['avatar']), (200, chosen))
+    # ii. Other edits keep it; a preset string, a palette name and a creation-time avatar work like an agent's.
+    self.assertEqual(self.api(o, 'PATCH', f"projects/{proj['id']}", {'description': 'Kept'})['project']['avatar'], chosen)
+    self.assertEqual(self.api(o, 'PATCH', f"projects/{proj['id']}", {'avatar': 'sun'})['project']['avatar'], 'sun')
+    born = self.api(o, 'POST', 'projects', {'name': 'Born styled', 'avatar': {'icon': 'star', 'color': 'teal'}})['project']
+    self.assertEqual(born['avatar'], {'icon': 'star', 'color': 'teal'})
+    # iii. null clears it.
+    self.assertIsNone(self.api(o, 'PATCH', f"projects/{proj['id']}", {'avatar': None})['project']['avatar'])
+    self.assertIsNone(self.stored_avatar(proj['id']))
+
+  def test_a_bad_avatar_is_refused_and_nothing_changes(self):
+    o, _pm, proj = self.setup_project('bad')
+    self.api(o, 'PATCH', f"projects/{proj['id']}", {'avatar': {'icon': 'leaf'}})
+    for bad in ({'image': 'https://evil.example/x.png'}, {'image': '/api/v1/avatars/../lyra.sqlite'}, {'icon': '<b>'},
+                {'shape': 'square'}, {}, {'color': 'red;background:url(x)'}, {'icon': 'x' * 200}, 42, [], ''):
+      st, r = o.call('PATCH', f"/api/v1/projects/{proj['id']}", {'avatar': bad, 'name': 'Renamed'})
+      self.assertEqual((st, r.get('error')), (422, 'bad_avatar'), bad)
+    st, r = o.call('POST', '/api/v1/projects', {'name': 'Never made', 'avatar': {'icon': '<b>'}})
+    self.assertEqual((st, r.get('error')), (422, 'bad_avatar'))
+    self.assertNotIn('Never made', [p['name'] for p in self.api(o, 'GET', 'projects')['projects']])
+    after = next(p for p in self.api(o, 'GET', 'projects')['projects'] if p['id'] == proj['id'])
+    self.assertEqual((after['avatar'], after['name']), ({'icon': 'leaf'}, 'Avatar bad'), 'the whole save was refused')
+
+  def test_only_the_owner_changes_it_not_even_the_project_manager(self):
+    o, pm, proj = self.setup_project('own')
+    path = f"/api/v1/projects/{proj['id']}"
+    self.api(o, 'PATCH', f"projects/{proj['id']}", {'avatar': {'icon': 'moon', 'color': 'plum'}})
+    # i. The manager may edit the project otherwise, but never its avatar (set, change or clear).
+    self.assertEqual(self.api(pm, 'PATCH', f"projects/{proj['id']}", {'description': 'PM notes'})['project']['description'],
+                     'PM notes')
+    for change in ({'icon': 'sun'}, 'sun', None):
+      st, r = pm.call('PATCH', path, {'avatar': change, 'description': 'sneaky'})
+      self.assertEqual((st, r.get('error')), (403, 'project_avatar_forbidden'), change)
+    # ii. Sending back the current value (a project read and saved whole) is not a change.
+    same = self.api(pm, 'PATCH', f"projects/{proj['id']}", {'avatar': {'color': 'plum', 'icon': 'moon'},
+                                                            'description': 'Round trip'})['project']
+    self.assertEqual((same['avatar'], same['description']), ({'icon': 'moon', 'color': 'plum'}, 'Round trip'))
+    # iii. The consul (who may edit any project) is an agent too; another agent is refused as before.
+    consul = self.agent(o, 'own_consul')
+    self.api(o, 'POST', 'senate/consul', {'principal_id': consul.pid})
+    st, r = consul.call('PATCH', path, {'avatar': {'icon': 'sun'}})
+    self.assertEqual((st, r.get('error')), (403, 'project_avatar_forbidden'))
+    st, r = consul.call('POST', '/api/v1/projects', {'name': 'Consul styled', 'avatar': {'icon': 'sun'}})
+    self.assertEqual((st, r.get('error')), (403, 'project_avatar_forbidden'))
+    self.api(o, 'DELETE', 'senate/consul')
+    outsider = self.agent(o, 'own_out')
+    self.assertEqual(outsider.call('PATCH', path, {'avatar': {'icon': 'sun'}})[1].get('error'), 'project_forbidden')
+    # iv. The upload route is for the owner's session only.
+    up = f"/api/v1/admin/projects/{proj['id']}/avatar"
+    kept = self.stored()
+    self.assertEqual(pm.call('POST', up, self.png(41))[1]['error'], 'login_required')          # agent bearer
+    self.assertEqual(Client(self.base, origin=None).call('POST', up, self.png(41))[0], 401)    # anonymous
+    st, body = self.member().call('POST', up, self.png(41))
+    self.assertEqual((st, body['error']), (403, 'admin_only'))
+    self.assertEqual(self.stored(), kept)
+    self.assertEqual(self.project_avatar(o, proj['id']), {'icon': 'moon', 'color': 'plum'})
+
+  def test_upload_keeps_icon_and_color_and_checks_like_agent_uploads(self):
+    o, pm, proj = self.setup_project('up')
+    self.api(o, 'PATCH', f"projects/{proj['id']}", {'avatar': {'icon': 'gem', 'color': '#2563EB'}})
+    data = self.png(21)
+    name = hashlib.sha256(data).hexdigest()[:16] + '.png'
+    url = f'/api/v1/avatars/{name}'
+    before = self.app.events.latest_id()
+    got = self.api(o, 'POST', f"admin/projects/{proj['id']}/avatar", data)
+    self.assertEqual(got, {'ok': True, 'url': url, 'avatar': {'icon': 'gem', 'color': '#2563EB', 'image': url}})
+    self.assertEqual((Path(self.settings.avatars_path) / name).read_bytes(), data)
+    self.assertFalse([n for n in self.stored() if n.startswith('.')], 'no temporary files left')
+    self.assertTrue(any(e['type'] == 'project' and e['payload'].get('project_id') == proj['id']
+                        for e in self.app.events.since(before)), 'a project event refreshes the boards')
+    self.assertEqual(self.project_avatar(o, proj['id']), got['avatar'])
+    self.assertEqual(self.project_avatar(pm, proj['id']), got['avatar'])
+    self.assertEqual(o.call('GET', url), (200, data))
+    self.assertEqual(pm.call('GET', url), (200, data), 'agents read project pictures like agent ones')
+    # i. The same picture for an agent reuses the file; a preset string becomes the icon.
+    self.api(o, 'PATCH', f"projects/{proj['id']}", {'avatar': 'leaf'})
+    self.assertEqual(self.api(o, 'POST', f"admin/projects/{proj['id']}/avatar", data)['avatar'], {'icon': 'leaf', 'image': url})
+    self.assertEqual(self.api(o, 'POST', f'admin/principals/{pm.pid}/avatar', data)['url'], url)
+    self.assertEqual(self.stored().count(name), 1)
+    # ii. "Use icon instead" is a PATCH without the image.
+    self.assertEqual(self.api(o, 'PATCH', f"projects/{proj['id']}", {'avatar': {'icon': 'leaf'}})['project']['avatar'], {'icon': 'leaf'})
+    # iii. The same checks as agent uploads; a refused upload keeps no file and no change.
+    path = f"admin/projects/{proj['id']}/avatar"
+    kept = self.stored()
+    for raw, status, code in [(b'', 422, 'empty_avatar'), (self.png(22) + bytes(2048), 413, 'avatar_too_large'),
+                              (b'GIF89a' + bytes(32), 415, 'unsupported_media_type'),
+                              (b'<svg xmlns="http://www.w3.org/2000/svg"/>', 415, 'unsupported_media_type')]:
+      self.assertEqual(self.api(o, 'POST', path, raw, status)['error'], code)
+    self.assertEqual(self.api(o, 'POST', 'admin/projects/999999/avatar', self.png(23), 404)['error'], 'no_project')
+    self.api(o, 'PATCH', f"projects/{proj['id']}", {'avatar': {'icon': 'x' * 90}})
+    self.assertEqual(self.api(o, 'POST', path, self.png(24), 422)['error'], 'bad_avatar')
+    self.assertEqual(self.stored(), kept)
+    self.assertEqual(self.project_avatar(o, proj['id']), {'icon': 'x' * 90})
+
+  def test_backup_and_restore_keep_project_pictures(self):
+    o, _pm, proj = self.setup_project('bak')
+    url = self.api(o, 'POST', f"admin/projects/{proj['id']}/avatar", self.png(31))['url']
+    name = url.rsplit('/', 1)[1]
+    with tempfile.TemporaryDirectory(dir=os.environ.get('LYRA_TEST_TMP')) as d:
+      snapshot, target = Path(d) / 'archive.sqlite', Path(d) / 'restored' / 'lyra.sqlite'
+      info = backup.backup(self.settings.db_path, snapshot)
+      conn = sqlite3.connect(str(snapshot))
+      try:
+        self.assertIsNotNone(conn.execute('SELECT 1 FROM backup_avatar_bytes WHERE name=?', (name,)).fetchone(),
+                             'the snapshot carries the project picture')
+      finally:
+        conn.close()
+      self.assertEqual(backup.restore(snapshot, target)['rows'], info['rows'])
+      self.assertEqual((target.parent / 'avatars' / name).read_bytes(), self.png(31))
+      conn = sqlite3.connect(str(target))
+      try:
+        self.assertEqual(json.loads(conn.execute('SELECT avatar FROM projects WHERE id=?', (proj['id'],)).fetchone()[0])['image'], url)
+      finally:
+        conn.close()
+
+  def test_v9_to_v10_upgrade_adds_the_column_and_keeps_projects(self):
+    from lyra_server.db import Database, SCHEMA_VERSION
+    o, _pm, proj = self.setup_project('v10')
+    with tempfile.TemporaryDirectory(dir=os.environ.get('LYRA_TEST_TMP')) as d:
+      snap, restored = Path(d) / 'backup.sqlite', Path(d) / 'restore' / 'lyra.sqlite'
+      backup.backup(self.settings.db_path, out=snap)
+      backup.restore(snap, restored)
+      # The same data as a v9 database: no projects.avatar column.
+      conn = sqlite3.connect(str(restored))
+      try:
+        conn.executescript("ALTER TABLE projects DROP COLUMN avatar; UPDATE meta SET value='9' WHERE key='schema_version';")
+      finally:
+        conn.close()
+      v9 = backup.backup(restored, Path(d) / 'v9.sqlite')          # a pre-upgrade backup of the v9 file works
+      self.assertEqual(v9['integrity'], 'ok')
+      db = Database(restored)
+      try:
+        self.assertEqual(SCHEMA_VERSION, 10)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 10)
+        self.assertIn('avatar', [r['name'] for r in db.all('PRAGMA table_info(projects)')])
+        row = db.one('SELECT name, avatar FROM projects WHERE id=?', (proj['id'],))
+        self.assertEqual((row['name'], row['avatar']), ('Avatar v10', None))
+      finally:
+        db.close()
+      db = Database(restored)                                      # an upgraded database opens again unchanged
+      try:
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 10)
       finally:
         db.close()
 

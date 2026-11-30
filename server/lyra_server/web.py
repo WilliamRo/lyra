@@ -169,6 +169,12 @@ def h_principal_avatar(ctx, pid):
   return ctx.app.upload_avatar(int(pid), raw)
 
 
+@route('POST', r'/api/v1/admin/projects/(\d+)/avatar', ADMIN)
+def h_project_avatar(ctx, pid):
+  raw = ctx.read_bytes(ctx.settings.max_avatar_bytes, 'avatar_too_large')
+  return ctx.app.upload_project_avatar(int(pid), raw)
+
+
 @route('GET', r'/api/v1/avatars/([^/]+)', EITHER)
 def h_avatar(ctx, name):
   name = unquote(name)

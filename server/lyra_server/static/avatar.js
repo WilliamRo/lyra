@@ -1,7 +1,8 @@
 // Lyra avatar.js: deterministic, contrast-checked agent avatars (zero dependencies).
 //
 //   LyraAvatar.spec(principal)                -> { bg, fg, text, custom }
-//   LyraAvatar.el(principal, size, options)   -> <span class="avatar avatar-md"> (DOM)
+//   LyraAvatar.el(principal, size, options)   -> <span class="avatar avatar-md"> (DOM); options.shape
+//                                                'square' draws a rounded square (projects, Task #24)
 //   LyraAvatar.contrast('#ffffff', '#3730a3') -> WCAG contrast ratio
 // principal.avatar follows the server (schema v4): a preset string (an icon token such as
 // "star", a short emoji, or initials) or an object { icon, color } where color is a hex value
@@ -9,6 +10,8 @@
 // applied through the CSSOM, never as markup. Schema v5 adds { image: "/static/avatars/<file>" } (and
 // Stage 5C uploads, "/api/v1/avatars/<hash>.<ext>"):
 // the picture is cropped to the circle and falls back to the icon or initials if it fails to load.
+// Anything with a name and a stable key renders the same way: a project passes { id: 'project-<id>',
+// display_name: <name>, avatar } with shape 'square' and gets its initials and a stable colour.
 (function (root) {
   'use strict';
 
@@ -134,6 +137,7 @@
     var s = spec(principal);
     var n = doc.createElement('span');
     n.className = 'avatar ' + (SIZES[size] || SIZES.md);
+    if (o.shape === 'square') n.classList.add('is-square');
     if (o.consul) n.classList.add('is-consul');
     var paint = function () { n.style.backgroundColor = s.bg; n.style.color = s.fg; };
     var label = doc.createElement('span');
@@ -184,7 +188,7 @@
   }
 
   root.LyraAvatar = {
-    version: '3.1.0',
+    version: '3.2.0',
     PALETTE: PALETTE.map(function (p) { return Object.assign({}, p); }),
     ICONS: Object.assign({}, ICONS),
     spec: spec,

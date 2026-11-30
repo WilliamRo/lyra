@@ -254,6 +254,7 @@ CREATE TABLE IF NOT EXISTS projects (
   description TEXT,
   status TEXT NOT NULL DEFAULT 'active',
   pm_principal_id INTEGER REFERENCES principals(id),
+  avatar TEXT,                     -- v10: JSON like principals.avatar; NULL: initials and a stable color
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL
 );
