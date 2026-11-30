@@ -247,13 +247,86 @@
 
   test('dom avatar: colours via CSSOM, status dot, hidden from assistive tech', function () {
     var el = stage();
-    var av = A.el({ handle: 'dario', display_name: 'Dario' }, 'md', { status: 'on', consul: true });
+    var av = A.el({ handle: 'dario', display_name: 'Dario' }, 'md', { status: 'on' });
     el.appendChild(av);
-    assert.ok(av.classList.contains('avatar-md') && av.classList.contains('is-consul'));
+    assert.ok(av.classList.contains('avatar-md'));
     assert.ok(getComputedStyle(av).backgroundColor.indexOf('rgb') === 0);
     assert.eq(av.getAttribute('aria-hidden'), 'true');
     assert.ok(av.querySelector('.avatar-status.is-on'));
+    assert.eq(av.querySelector('.avatar-role'), null, 'no role, no badge');
     assert.eq(av.getBoundingClientRect().width, 32);
+  });
+
+  // 'rgb(240, 180, 41)' -> '#f0b429'
+  function hex(rgb) {
+    return '#' + rgb.match(/\d+/g).slice(0, 3).map(function (n) { return ('0' + Number(n).toString(16)).slice(-2); }).join('');
+  }
+
+  test('dom avatar: the role badge sits on the top-left, scales, leaves at 20 px and names the role (Task #27)', function () {
+    var el = stage();
+    var gem = A.el({ handle: 'gem', display_name: 'Gem', role: 'consul' }, 'md', { status: 'on' });
+    var kimi = A.el({ handle: 'kimi', display_name: 'Kimi', role: 'senator' }, 'lg', { label: 'Kimi' });
+    var echo = A.el({ handle: 'echo', display_name: 'Echo', role: 'senator' }, 'xs', { label: 'Working now: Echo' });
+    var dario = A.el({ handle: 'dario', display_name: 'Dario', role: null }, 'md', { status: 'on' });
+    var other = A.el({ handle: 'x', display_name: 'X', role: 'admin' }, 'md');
+    var tiny = A.el({ handle: 'gem', display_name: 'Gem', role: 'consul' }, 'sm');
+    var pic = A.el({ handle: 'gem', display_name: 'Gem', role: 'consul', avatar: { image: '/static/avatars/gem.png' } }, 'md');
+    tiny.style.width = '20px';          // the phone's message avatar is drawn at 20 px
+    tiny.style.height = '20px';
+    [gem, kimi, echo, dario, other, tiny, pic].forEach(function (a) { el.appendChild(a); });
+    // Consul: a gold coin with a crown on the top-left quarter; the presence dot keeps the bottom-right.
+    var mark = gem.querySelector('.avatar-role');
+    assert.ok(mark && mark.classList.contains('is-consul') && mark.querySelector('svg path'), 'consul coin');
+    assert.eq(gem.getAttribute('data-role'), 'consul');
+    var r = gem.getBoundingClientRect(), m = mark.getBoundingClientRect();
+    var d = gem.querySelector('.avatar-status').getBoundingClientRect();
+    assert.ok(m.left < r.left + r.width / 4 && m.top < r.top + r.height / 4, 'top-left');
+    assert.ok(m.right < r.left + r.width * 0.6 && m.bottom < r.top + r.height * 0.6, 'inside the top-left corner');
+    assert.ok(d.left > r.left + r.width / 2 && d.top > r.top + r.height / 2, 'the dot stays bottom-right');
+    assert.eq(getComputedStyle(gem).boxShadow, 'none', 'no ring: the badge is the one role mark');
+    assert.eq(gem.textContent, 'G', 'the badge adds no text');
+    assert.eq(mark.title, 'Consul', 'tooltip');
+    // The name: the role alone beside a visible name, "<label>, <role>" when the caller names the avatar.
+    assert.eq(gem.getAttribute('role'), 'img');
+    assert.eq(gem.getAttribute('aria-label'), 'Consul');
+    assert.eq(gem.getAttribute('aria-hidden'), null);
+    assert.eq(kimi.getAttribute('aria-label'), 'Kimi, Senator');
+    assert.eq(echo.getAttribute('aria-label'), 'Working now: Echo, Senator');
+    // Senator: the quieter silver coin with its own glyph.
+    var sm = kimi.querySelector('.avatar-role');
+    assert.ok(sm.classList.contains('is-senator') && !sm.classList.contains('is-consul'), 'senator coin');
+    assert.ok(sm.querySelector('path').getAttribute('d') !== mark.querySelector('path').getAttribute('d'), 'its own glyph');
+    // Glyph on coin: 7:1 or better for both roles.
+    [mark, sm].forEach(function (c) {
+      var cs = getComputedStyle(c);
+      assert.ok(A.contrast(hex(cs.color), hex(cs.backgroundColor)) >= 7, 'glyph contrast ' + cs.color + ' on ' + cs.backgroundColor);
+    });
+    // No role (or an unknown one): no badge, still decorative.
+    [dario, other].forEach(function (a) {
+      assert.eq(a.querySelector('.avatar-role'), null);
+      assert.eq(a.getAttribute('aria-hidden'), 'true');
+      assert.eq(a.getAttribute('data-role'), null);
+    });
+    // Scales with the avatar: about 40%, at least 10 px, at most 18 px.
+    assert.near(m.width, 13.1, 0.6, 'md badge ' + m.width);
+    assert.near(sm.getBoundingClientRect().width, 18, 0.6, 'lg badge');
+    assert.near(echo.querySelector('.avatar-role').getBoundingClientRect().width, 10, 0.6, 'xs badge');
+    // 20 px and below: the badge is left out, the role stays in the name.
+    assert.eq(getComputedStyle(tiny.querySelector('.avatar-role')).display, 'none', 'no badge at 20 px');
+    assert.eq(tiny.getAttribute('aria-label'), 'Consul');
+    tiny.style.width = '21px';
+    assert.ok(getComputedStyle(tiny.querySelector('.avatar-role')).display !== 'none', 'back above 20 px');
+    // A picture never covers the badge.
+    var pm = pic.querySelector('.avatar-role').getBoundingClientRect();
+    var hit = document.elementFromPoint(pm.left + pm.width / 2, pm.top + pm.height / 2);
+    assert.ok(hit && pic.querySelector('.avatar-role').contains(hit), 'the badge is on top of the picture: ' + (hit && hit.tagName));
+    // options.role overrides the principal; the older { consul: true } still works.
+    assert.eq(A.el({ handle: 'gem', role: 'consul' }, 'md', { role: null }).querySelector('.avatar-role'), null);
+    assert.ok(A.el({ handle: 'dario' }, 'md', { consul: true }).querySelector('.avatar-role.is-consul'));
+    assert.eq(A.roleLabel('consul'), 'Consul');
+    assert.eq(A.roleLabel('senator'), 'Senator');
+    assert.eq(A.roleLabel('constructor'), '');
+    assert.eq(A.roleLabel(null), '');
   });
 
   test('dom lifecycle: receipts with checks and actions; live bubble caps bullets', function () {

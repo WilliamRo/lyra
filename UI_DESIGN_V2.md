@@ -81,6 +81,7 @@ Light theme by default with an automatic dark theme (`prefers-color-scheme`) and
 | `--warn` | `#8a5300` | `#e8b04e` | Busy, queued long, unconfirmed, quota 10 to 29% |
 | `--bad` | `#c2352b` | `#f07b70` | Failed, revoked, quota below 10% |
 | `--consul-gold` / `--consul-ink` / `--consul-wash` | `#c98a12` / `#8f5e06` / gold at 12% | `#eab308` / `#f2c94c` / gold at 16% | Consul border, badge text, badge fill |
+| `--consul-coin` / `-rim` / `-ink`, `--senator-coin` / `-rim` / `-ink` | `#f0b429` / `#9a6700` / `#3d2800`, `#e2e8f0` / `#7b8595` / `#334155` | `#facc15` / `#a16207` / `#3d2800`, `#aab3c0` / `#6b7584` / `#1e2733` | Role badge on avatars (Task #27): coin face, rim, glyph |
 | `--bubble-me` / `--bubble-them` | `#e8eefc` / `#ffffff` | `#1e2b4a` / `#172238` | Owner and agent bubbles |
 | `--code` | `#eef1f5` | `#1b2539` | Code, table header, image stage |
 
@@ -174,11 +175,20 @@ Pane title "Agents" (serif) with a tabular `3/4 online` count, then a two-option
      [working] Opus 5.5 (high), 2 waiting
 ```
 
-- Avatar 32 px with the presence dot; gold ring when Consul.
-- Line 1: name, handle, Consul pill. The name keeps priority; the handle shrinks first and is hidden on Consul rows narrower than 300 px (it stays in the drawer).
+- Avatar 32 px with the presence dot on the bottom-right and, for the Consul or a Senator, the role badge on the top-left (section 5.2.1). No gold ring.
+- Line 1: name, provider mark, context ring and model (Task #22). No Consul pill since Task #27: the role is the badge, and the row keeps its gold left accent.
 - Line 2, one line with ellipsis: one activity pill, then model and effort, then waiting, unconfirmed or unread counts when non-zero. Offline or revoked agents show "offline" or "revoked", never "idle" (spec 6.3). The activity pill moved here from line 1 during Stage 2 QA: beside a 104 px rail the agent column is about 225 px wide, and two pills on line 1 truncated names to one letter.
 - Right: a chevron only. The whole row is a `<button aria-expanded>`. Chat is a gesture (Design Constitution, section 2.1): middle-click the row, or use Message in the drawer (Stage 4A removed the per-row Chat button).
-- Expanded drawer: last check-in, context meter, runtime and connector, delivery modes, image capability, waiting and unconfirmed counts, stream attached, address, pool selector, and "Message", "Revoke" (with confirmation) or "Re-admit".
+- Expanded drawer: the role as text ("Role: Consul", only for an agent with a role), last check-in, context meter, runtime and connector, delivery modes, image capability, waiting and unconfirmed counts, stream attached, address, pool selector, and "Message", "Revoke" (with confirmation) or "Re-admit".
+
+#### 5.2.1 Role badge on avatars (Task #27)
+
+An agent's role is one mark on its avatar, wherever the avatar appears: agent cards, Needs you, conversation rows (pinned and DM), the chat header, message sender heads and the live bubble, the Senate's agent control and Consul card, member pickers, avatar rows and the quick switcher. It replaces the inline Consul pill and tag in those places and the gold ring around the avatar; the role stays as text in the agent drawer, on the Senate page's Consul card and in the task leader select ("Gem (Consul)", which has no avatar).
+
+- **Mark:** a coin on the top-left corner (`.avatar-role`, 2 px outside the circle, a 1.5 px card ring like the presence dot's), the bottom-right staying the presence dot. Consul: a crown on gold (`--consul-coin`). Senator: a portico (the Senate's columns) on silver (`--senator-coin`), quieter. The glyph is an inline SVG path; it keeps 7:1 or more on its coin and the coin's edge 3:1 on the card in both themes (the rim in light, the face in dark).
+- **Data:** keyed on `principal.role` (`consul`, `senator`), so a Senator gets the badge as soon as the server sends the role (Task #15); `LyraAvatar.el(p, size, {role})` overrides it and `LyraAvatar.roleLabel(role)` names it.
+- **Size:** about 41% of the drawn avatar (a container query unit on `.avatar`), clamped to 10 to 18 px: 10 px on 24 px avatars, 13 px on 32 px, 18 px on 44 px. At 20 px and below (the phone's message avatars) the badge is left out by a container query.
+- **Name:** an avatar with a role is `role="img"` and its name says the role: "Consul" beside a visible name, "<label>, Consul" when the caller names it ("Gem, Consul" in avatar rows, "Working now: Gem, Consul" on a task card). The agent card's button reads "Gem, Consul, details". The coin's tooltip is the role. A small avatar without the coin keeps the role in its name.
 
 Survey input: Vibe Kanban and Codex group work by attention. Within each host or pool, rows sort by attention: unconfirmed or failed deliveries first, then busy, then idle, then offline, alphabetically within ties.
 
@@ -219,7 +229,7 @@ Survey input: Vibe Kanban and Codex group work by attention. Within each host or
 
 - Sections "Pinned", "Direct Message", "Project & task chats" (Wave 2, section 13.4) and "DM Between Agents" (named "With you" and "Team (read only)" before Stage 4A, section 12.9), sorted by pinned, then `last_message_at`, then id (spec 4.4). The groups collapse; Project & task chats (a tree of project chats over their active task chats since Stage 5A, section 15.4) and DM Between Agents page five at a time.
 - Row: 36 px avatar (or a 24 px overlapping pair for team threads), name, one-line excerpt, relative time, unread pill on the right (`99+` cap), and a separate pin button. Structure: `<div class="conv-row"><button class="conv-main">…</button><button class="conv-pin" aria-pressed>…</button></div>`.
-- Consul rows get a 3 px gold left border and a small "Consul" tag.
+- Consul rows get a 3 px gold left border; the role is the badge on the row's avatar (section 5.2.1), no tag beside the name.
 
 ### 6.2 Unread badges and read receipts
 
@@ -228,11 +238,11 @@ Survey input: Vibe Kanban and Codex group work by attention. Within each host or
 
 ### 6.3 Thread layout
 
-`.conv-view` is a column flex: header (fixed), `#messages` (`flex: 1; min-height: 0; overflow-y: auto`), composer (fixed). The header shows avatar, name, Consul badge, presence and the read-only note for team threads. A floating "New messages" pill appears above the composer when an update arrives while the reader is more than 48 px from the bottom. Since Stage 4F the thread holds a window of its history rather than the whole transcript, and the header carries one quiet "Search chat" control (section 14).
+`.conv-view` is a column flex: header (fixed), `#messages` (`flex: 1; min-height: 0; overflow-y: auto`), composer (fixed). The header shows the avatar (with the role badge, section 5.2.1), name, presence and the read-only note for team threads; a Consul chat keeps its gold underline. A floating "New messages" pill appears above the composer when an update arrives while the reader is more than 48 px from the bottom. Since Stage 4F the thread holds a window of its history rather than the whole transcript, and the header carries one quiet "Search chat" control (section 14).
 
 ### 6.4 Bubbles and reactions
 
-- Agent bubbles: 28 px avatar in the gutter, name, time, body. Owner bubbles: right-aligned, `--bubble-me`, no avatar.
+- Agent bubbles: 28 px avatar in the gutter (with the role badge, no tag in the head), name, time, body. Owner bubbles: right-aligned, `--bubble-me`, no avatar.
 - No always-on reaction bar or row of quick emoji (spec 4.6 still holds). Since Stage 5E (section 17) a bubble shows **only the reactions that exist**, as pills under the body and above the footer (`👍 2`): one pill per emoji in the order it was first used, the viewer's own reaction marked with `aria-pressed="true"` and an accent outline and wash, a `title` naming who reacted ("You" for the viewer). A bubble nobody reacted to has no reaction row at all. Owner bubbles keep their pills on the right.
 - A pill is a toggle button: click, Enter or Space adds or removes the viewer's reaction. In threads the viewer cannot write to (agent-to-agent DMs, read-only threads) pills are `aria-disabled` and only inform.
 - Reacting without clutter: a small floating pair of actions (quick 👍 and "Message actions") sits on the bubble's top edge and appears on hover or keyboard focus inside the message; on touch screens a tap on the bubble shows the same pair as a row at the foot of that bubble (section 17.2). Right-click, the ContextMenu key or Shift+F10 opens the message menu ("React with 👍" or "Remove your 👍", "Reply", and for every stored message "Copy ID #1033", Task #17). From the keyboard, Up in an empty message box reaches the messages (section 17.5).
@@ -328,7 +338,7 @@ All modules are plain scripts that attach one global, use no dependencies, and a
 | `static/worldmap.js` | `LyraWorldMap.project(lat, lon)`, `landPath()`, `render(doc, {nodes, selectedId, onSelect, onHover})`, `mark(root, {selectedId, hoverId})` | Section 13.5 |
 | `static/imgpop.js` + `imgpop.css` | `LyraImgPop.bind(root)`, `enhance(img)`, `open(src, {alt, href, trigger})`, `close()`, `isOpen()`, `state()`, `math` (pure geometry) | Section 6.8, spec 4.1 |
 | `static/store.js` | `LyraStore.create(storage?, {namespace})` returning `view.load(ctx)`, `view.save`, `view.patch`, `drafts.key({convId} or {agentId})`, `drafts.save/load/clear/migrate/list` | Spec 3.1 and 3.2 |
-| `static/avatar.js` + `avatar.css` | `LyraAvatar.el(principal, size, {status, consul, label, shape})` with size `xs`, `sm`, `md` or `lg` and `shape: 'square'` for projects (section 7.2); `stack`, `spec`, `initials`, `contrast` | Spec 4.3 |
+| `static/avatar.js` + `avatar.css` | `LyraAvatar.el(principal, size, {status, role, label, shape})` with size `xs`, `sm`, `md` or `lg`, `shape: 'square'` for projects (section 7.2) and the role badge from `principal.role` (section 5.2.1; `consul: true` still works); `stack`, `spec`, `initials`, `contrast`, `roleLabel` | Spec 4.3 |
 | `static/lifecycle.js` + `lifecycle.css` | `LyraLifecycle.phase(msg, {replied, now})`, `replied(msg, msgs)`, `render(msg, ctx, handlers)`, `update(el, msg, ctx, handlers)` | Section 6.7, spec 5 |
 | `static/reactions.js` + `reactions.css` | `LyraReactions.row(reactions, {viewerId, canReact, onToggle})` (null without reactions), `tools({canReact, mine, emoji, onQuick, onMore, moreIcon})`, `paint(bubble, row, tools)` (in-place swap that keeps focus) | Section 6.4, section 17 |
 

@@ -97,20 +97,20 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['overflow'], [], 'elements crossing their containers')
 
   def test_desktop_board_light(self):
-    self.check(self.run_probe(1440, 900), 'desktop', 107)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 3 Stage 5C + 7 Stage 5E + 4 Stage 5D + 1 reset countdown + 1 Task #21 + 2 agent work + 2 Task #24
+    self.check(self.run_probe(1440, 900), 'desktop', 109)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 3 Stage 5C + 7 Stage 5E + 4 Stage 5D + 1 reset countdown + 1 Task #21 + 2 agent work + 2 Task #24 + 2 Task #27
 
   def test_desktop_board_dark(self):
-    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 107, theme='dark')
+    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 109, theme='dark')
 
   def test_phone_board_light(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2)
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 18)                                   # 17 + 1 Task #24
+    self.check(r, 'mobile', 19)                                   # 17 + 1 Task #24 + 1 Task #27
 
   def test_phone_board_dark(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2, theme='dark')
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 18, theme='dark')
+    self.check(r, 'mobile', 19, theme='dark')
 
   def test_initial_load_reads_board_then_conversations_then_events(self):
     # The SSE cursor comes from /board; /conversations must be read after it and the stream opened
@@ -2273,7 +2273,7 @@ class WiredBoardTests(unittest.TestCase):
       self.open_route_audit(chrome)
       row = f"document.querySelector('.task[data-task-id=\"{csp}\"]')"
       who = f"(() => {{ const a = {row}.querySelector('.task-now-who .avatar'); return a ? a.getAttribute('aria-label') : null; }})()"
-      self.assertEqual(chrome.eval(who), 'Working now: Gem')
+      self.assertEqual(chrome.eval(who), 'Working now: Gem, Consul')     # the avatar's name carries the role (Task #27)
       # A handoff (PATCH from another client) moves the avatar without a reload; clearing removes it.
       task = next(t for p2 in o.call('GET', '/api/v1/projects')['projects'] for t in p2['tasks'] if t['id'] == csp)
       self.board.agents['dario'].call('PATCH', f'/api/v1/tasks/{csp}', {'active_worker_id': ids['dario'],
@@ -2307,7 +2307,7 @@ class WiredBoardTests(unittest.TestCase):
       task = next(t for p2 in o.call('GET', '/api/v1/projects')['projects'] for t in p2['tasks'] if t['id'] == csp)
       o.call('PATCH', f'/api/v1/tasks/{csp}', {'active_worker_id': ids['gem'], 'status': 'in_review',
                                              'history_note': 'Ready for QA', 'expected_version': task['version']})
-      chrome.wait_for(f"{who} === 'Working now: Gem'", timeout=6)
+      chrome.wait_for(f"{who} === 'Working now: Gem, Consul'", timeout=6)
       chrome.eval(f"{row}.querySelector('[data-act=\"history\"]').click(), true")
       chrome.wait_for("[...document.querySelectorAll('#th-list .th-summary')].some((x) => x.textContent === 'Ready for QA')", timeout=6)
       ready = ("(() => { const li = [...document.querySelectorAll('#th-list .th-item')].find((x) =>"

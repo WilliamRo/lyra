@@ -257,6 +257,10 @@ function avatar(p, size, opts) {
     'aria-hidden': 'true' }, (p && (p.display_name || p.handle) || '?').slice(0, 1).toUpperCase());
 }
 
+// Task #27: an agent's role ("Consul", later "Senator") is the mark on its avatar wherever the avatar shows
+// (avatar.js reads principal.role); as text it stays in the agent's drawer and on the Senate page.
+function roleName(p) { return MOD.av ? MOD.av.roleLabel(p && p.role) : (p && p.role === 'consul' ? 'Consul' : ''); }
+
 // Task #24: a project's avatar is a rounded square (people stay round). Until the owner picks one it shows
 // the project's initials on a color keyed to its id, so renaming never changes the color.
 function projectFace(p) {
@@ -1173,8 +1177,9 @@ function agentRow(a) {
   const admitted = a.status === 'admitted';
   // Task #22: the expand button lies under the row (it takes every click, middle-click and context menu);
   // the visible face sits on top and lets clicks through, except the work label, which is its own link.
+  const role = roleName(a);
   const main = h('button', { type: 'button', class: 'agent-main', 'aria-expanded': String(expanded),
-    'aria-controls': detailsId, 'aria-label': `${a.display_name}, details`,
+    'aria-controls': detailsId, 'aria-label': `${a.display_name}${role ? ', ' + role : ''}, details`,
     title: admitted ? 'Click for details · Middle-click to chat' : 'Click for details',
     onclick: () => { toggleIn(S.view.expandedAgentIds, a.id); renderAgents(); },
     oncontextmenu: admitted ? (ev) => openAgentMenu(ev, a) : null,
@@ -1189,14 +1194,13 @@ function agentRow(a) {
   work) : null;
   if (workBtn && admitted) B.bindMiddleClick(workBtn, () => openWith(a));
   const face = h('div', { class: 'agent-face' },
-    avatar(a, 'md', { status: presenceDot(a), consul }),
+    avatar(a, 'md', { status: presenceDot(a) }),
     h('span', { class: 'agent-text' },
       h('span', { class: 'agent-line1' },
         h('span', { class: 'agent-name', text: a.display_name }),
         p.provider ? prov(p.provider, 13, null) : null,
         ctx,
         model ? h('span', { class: 'agent-model', title: model, text: model }) : null,
-        consul ? h('span', { class: 'pill consul', text: 'Consul' }) : null,
         B.modelPending(a) ? h('span', { class: 'model-pending', title: 'Model change pending',
           'aria-label': 'Model change pending' }, h('span', { class: 'model-pending-dot', 'aria-hidden': 'true' })) : null),
       h('span', { class: 'agent-line2' },
@@ -1220,6 +1224,8 @@ function agentDetails(a, id) {
   const modes = (p.modes || ['queue']).map((m) => (m === 'jump' ? 'Jump queue' : 'Queue')).join(', ');
   const kv = h('dl', { class: 'kv' });
   const add = (k, v) => kv.append(h('dt', { text: k }), h('dd', {}, v));
+  const role = roleName(a);
+  if (role) add('Role', role);
   add('Status', [statusPill(a), p.effective_since ? h('span', { class: 'muted' }, ' since ', agoNode(p.effective_since)) : null]);
   const link = workLink(a);
   if (link) add(a.current_work.kind === 'reply' ? 'Replying' : 'Working on', link);
@@ -1735,7 +1741,7 @@ function renderNeeds() {
     box.append(h('button', { type: 'button', class: 'needs-item', 'data-agent-id': n.agent.id, 'data-kind': n.kind,
       'data-kinds': n.kinds.join(' '), title: `${n.agent.display_name}: ${n.why}`,
       onclick: () => openWith(n.agent) },
-      avatar(n.agent, 'sm', { consul: n.agent.role === 'consul' }),
+      avatar(n.agent, 'sm'),
       h('span', { class: 'needs-text' }, h('span', { class: 'needs-name', text: n.agent.display_name }),
         h('span', { class: 'needs-why', text: n.why })),
       n.since ? agoNode(n.since) : null));
@@ -2385,7 +2391,7 @@ function convRow(c, opts) {
   const unread = B.ownerUnread(c);
   const lead = c.kind === 'project' ? projectAvatar(convProject(c), 'md')
     : group ? groupTile(c.kind, o.child ? 'sm' : null) : c.kind === 'agent_agent' && MOD.av ? MOD.av.stack(agents, 'xs')
-      : avatar(agents[0] || {}, 'md', { status: null, consul });
+      : avatar(agents[0] || {}, 'md', { status: null });
   const dm = c.kind === 'owner_agent';
   const menu = dm || group;                    // DMs, project and task chats: right-click to hide
   const members = groupMembersCount(c);
@@ -2405,7 +2411,6 @@ function convRow(c, opts) {
     lead,
     h('span', { class: 'conv-text' },
       h('span', { class: 'conv-title' }, h('span', { text: convTitle(c) }),
-        consul ? h('span', { class: 'tag-consul', text: 'Consul' }) : null,
         group ? h('span', { class: 'sr-only', text: `, ${groupKindLabel(c.kind).toLowerCase()} chat` }) : null),
       h('span', { class: 'conv-excerpt', text: convExcerpt(c) })),
     h('span', { class: 'conv-meta' },
@@ -3319,13 +3324,11 @@ function renderThreadHeader() {
   }
   const a = recipientAgent();
   if (!a) { head.append(h('span', { class: 'muted conv-who', text: 'Conversation' }), searchToggle()); return; }
-  const consul = a.role === 'consul';
-  if (consul) head.classList.add('is-consul');
+  if (a.role === 'consul') head.classList.add('is-consul');
   const p = a.presence || {};
-  head.append(avatar(a, 'md', { status: presenceDot(a), consul }),
+  head.append(avatar(a, 'md', { status: presenceDot(a) }),
     h('div', { class: 'conv-who' },
       h('div', { class: 'who-name' }, h('span', { text: a.display_name }),
-        consul ? h('span', { class: 'pill consul', text: 'Consul' }) : null,
         a.hold ? h('span', { class: 'pill hold', text: 'held' }) : null,
         statusPill(a)),
       h('div', { class: 'who-sub', text: [`@${a.handle}`, p.provider ? providerName(p.provider) : null,
@@ -3429,10 +3432,8 @@ function messageNode(m, ctx) {
   const mine = isOwnerMsg(m);
   const team = S.conv.kind === 'agent_agent';
   const group = B.isGroup(S.conv);
-  const consul = m.sender && m.sender.role === 'consul';
   const head = h('div', { class: 'msg-head' },
     h('strong', { text: mine ? 'You' : m.sender.display_name }),
-    consul ? h('span', { class: 'tag-consul', text: 'Consul' }) : null,
     team ? h('span', { text: `to ${m.recipient.display_name}` }) : null,
     h('time', { datetime: new Date((m.created_at || now()) * 1000).toISOString(), title: fullTime(m.created_at),
       text: shortTime(m.created_at) }),
@@ -3485,7 +3486,7 @@ function messageNode(m, ctx) {
     tabindex: m.id != null && !m.local ? '-1' : null,
     oncontextmenu: (ev) => onMsgContextMenu(ev, m),
     onkeydown: (ev) => onMsgKey(ev, m) });
-  if (!mine) node.append(avatar(m.sender, 'sm', { consul }));
+  if (!mine) node.append(avatar(m.sender, 'sm'));
   node.append(bubble);
   applyJumpMark(node, m);
   return node;
@@ -3836,9 +3837,8 @@ function liveNode(m, ctx) {
   const info = MOD.life.live(m, lctx);
   if (!info) return null;
   const body = MOD.life.renderLive(m, lctx);
-  const consul = agent.role === 'consul';
   return h('div', { class: `msg live is-${info.phase}${info.stale ? ' is-stale' : ''}`, 'data-live-for': m.id },
-    avatar(agent, 'sm', { consul }),
+    avatar(agent, 'sm'),
     h('div', { class: 'bubble', 'aria-label': `${agent.display_name} is responding` },
       h('div', { class: 'msg-head' }, h('strong', { text: agent.display_name }),
         h('span', { class: 'live-tag', text: info.phase === 'input_required' ? 'waiting for you' : 'live' })),
@@ -4870,7 +4870,7 @@ function taskLeaderId(t) {
 
 function avatarRow(people, size) {
   return h('span', { class: 'avatar-row' }, (people || []).slice(0, 6).map((p) => avatar(p, size || 'xs',
-    { label: p.display_name, consul: p.role === 'consul' })));
+    { label: p.display_name })));
 }
 
 function taskCounts(p) {
@@ -5062,7 +5062,7 @@ function memberChecks(root, people, selected, locked) {
     const id = `${root.id}-${p.id}`;
     root.append(h('label', { class: 'pick', for: id },
       h('input', { type: 'checkbox', id, value: p.id, checked: selected.includes(p.id), disabled: locked === p.id }),
-      avatar(p, 'xs'), p.display_name, p.role === 'consul' ? h('span', { class: 'tag-consul', text: 'Consul' }) : null));
+      avatar(p, 'xs'), p.display_name));
   }
 }
 
@@ -5546,7 +5546,7 @@ function renderControl() {
   for (const a of agents) {
     const ctrl = a.control || {};
     box.append(h('div', { class: 'control-row', 'data-agent-id': a.id },
-      h('span', { class: 'control-who' }, avatar(a, 'sm', { status: presenceDot(a), consul: a.role === 'consul' }),
+      h('span', { class: 'control-who' }, avatar(a, 'sm', { status: presenceDot(a) }),
         h('span', { class: 'control-name' }, h('strong', { class: 'clip', text: a.display_name }),
           h('span', { class: 'muted clip', text: '@' + a.handle }))),
       h('span', { class: 'control-status' }, statusPill(a)),
@@ -5567,7 +5567,7 @@ function renderConsul() {
   if (consul) {
     const ca = agentById(consul.id) || consul;
     const dot = presenceDot(Object.assign({ status: 'admitted' }, ca));
-    box.append(avatar(consul, 'lg', { consul: true, status: dot }),
+    box.append(avatar(consul, 'lg', { role: 'consul', status: dot }),
       h('div', {},
         h('div', { class: 'consul-name', text: consul.display_name }),
         h('div', { class: 'muted' }, `@${consul.handle}, `, dot === 'detached' ? 'detached' : dot === 'on' ? 'online' : 'offline'),

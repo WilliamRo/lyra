@@ -1,7 +1,8 @@
 /* Lyra avatar.css: circles (people) and rounded squares (projects) for avatar.js. */
 
 .avatar { position: relative; flex: none; display: inline-grid; place-items: center; border-radius: 50%;
-  font-weight: 700; line-height: 1; user-select: none; -webkit-user-select: none; letter-spacing: .01em; }
+  font-weight: 700; line-height: 1; user-select: none; -webkit-user-select: none; letter-spacing: .01em;
+  container: lyra-avatar / inline-size; }       /* the role mark scales with the avatar's drawn size */
 .avatar-xs { width: 24px; height: 24px; font-size: 10px; }
 .avatar-sm { width: 28px; height: 28px; font-size: 11px; }
 .avatar-md { width: 32px; height: 32px; font-size: 12.5px; }
@@ -14,7 +15,6 @@
 .avatar.is-square { border-radius: 28%; }
 .avatar.is-square .avatar-img { border-radius: inherit; }
 .avatar.is-square.has-image { box-shadow: 0 0 0 1px var(--line, rgba(15, 22, 38, .12)); }   /* a white logo keeps its edge */
-.avatar.is-consul { box-shadow: 0 0 0 2px var(--card, #fff), 0 0 0 4px var(--consul-gold, #c98a12); }
 
 .avatar-status { z-index: 1; position: absolute; right: -1px; bottom: -1px; width: 10px; height: 10px; border-radius: 50%;
   box-shadow: 0 0 0 2px var(--card, #fff); background: var(--muted, #8a93a6); }
@@ -23,6 +23,21 @@
 .avatar-status.is-detached { background: var(--card, #fff);
   box-shadow: 0 0 0 2px var(--card, #fff), inset 0 0 0 2px var(--warn, #a35a00); }
 .avatar-xs .avatar-status { width: 8px; height: 8px; }
+
+/* Task #27: the role mark, a small coin on the top-left corner (the presence dot keeps the bottom-right):
+   a gold crown for the Consul, a quieter silver portico for a Senator. It is the one role mark (no ring),
+   about 40% of the avatar, and left out at 20 px and below, where the avatar's name still says the role.
+   The glyph keeps 7:1 on its coin and the coin's edge 3:1 on the card, in both themes (app.css tokens). */
+.avatar-role { z-index: 1; position: absolute; left: -2px; top: -2px; width: clamp(10px, 41cqw, 18px);
+  height: clamp(10px, 41cqw, 18px); border-radius: 50%; display: grid; place-items: center;
+  color: var(--role-ink); background: var(--role-face);
+  box-shadow: 0 0 0 1.5px var(--card, #fff), inset 0 0 0 1px var(--role-rim); }
+.avatar-role svg { display: block; width: 74%; height: 74%; }
+.avatar-role.is-consul { --role-face: var(--consul-coin, #f0b429); --role-rim: var(--consul-coin-rim, #9a6700);
+  --role-ink: var(--consul-coin-ink, #3d2800); }
+.avatar-role.is-senator { --role-face: var(--senator-coin, #e2e8f0); --role-rim: var(--senator-coin-rim, #7b8595);
+  --role-ink: var(--senator-coin-ink, #334155); }
+@container lyra-avatar (max-width: 20px) { .avatar-role { display: none; } }
 
 .avatar-stack { display: inline-flex; flex: none; }
 .avatar-stack .avatar { box-shadow: 0 0 0 2px var(--card, #fff); }
