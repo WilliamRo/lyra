@@ -443,14 +443,17 @@ class ProjectsMixin:
       _record(c, tid, kinds[0], '; '.join(parts), detail or (blocked_reason if reason_changed else None), status,
               actor['id'], now, handoff=handoff)
 
-  def task_history(self, tid):
+  def task_history(self, tid, include_people=True):
     """The full timeline of one task, oldest first."""
     with self.db.lock:
       c = self.db.conn
       if not c.execute('SELECT 1 FROM tasks WHERE id=?', (tid,)).fetchone():
         raise ApiError(404, 'no_task', 'unknown task')
       rows = c.execute(HISTORY_SELECT + ' WHERE h.task_id=? ORDER BY h.id', (tid,)).fetchall()
-      return {'task_id': tid, 'history': _entries(c, rows), 'people': _all_people(c)}
+      result = {'task_id': tid, 'history': _entries(c, rows)}
+      if include_people:
+        result['people'] = _all_people(c)
+      return result
 
   def add_task_history(self, actor, admin, tid, data):
     """A milestone (or status or note) line posted by someone who may edit the task."""

@@ -6,7 +6,68 @@ from .events import ApiError
 from .registry import HANDLE_RE, RESERVED_HANDLES
 
 
+# Project and task grants share this query across the board, chat, images and events.
+GUEST_CHATS = """SELECT cv.id,cv.project_id,cv.task_id,cv.kind FROM conversations cv
+  JOIN guest_invites i ON i.guest_id=?
+  JOIN users u ON u.principal_id=i.guest_id AND u.role='guest' AND u.status='active'
+  WHERE cv.kind IN ('project','task') AND (
+    EXISTS (SELECT 1 FROM guest_projects gp WHERE gp.invite_id=i.id AND gp.project_id=cv.project_id)
+    OR (cv.kind='task' AND EXISTS (SELECT 1 FROM guest_tasks gt
+      WHERE gt.invite_id=i.id AND gt.task_id=cv.task_id)))"""
+
+
+def guest_chat_allowed(c, guest_id, cid):
+  return c.execute('SELECT 1 FROM (' + GUEST_CHATS + ') WHERE id=?', (guest_id, cid)).fetchone() is not None
+
+
+def guest_person(person):
+  if person is None:
+    return None
+  return {k: person[k] for k in ('id', 'display_name', 'handle', 'kind') if k in person}
+
+
 class GuestsMixin:
+  def guest_projects_view(self, guest):
+    with self.db.lock:
+      rows = self.db.all('SELECT s.*, p.name,p.description AS project_description,p.status AS project_status,'
+                         't.title,t.description,t.status,t.priority,t.blocked_reason FROM (' + GUEST_CHATS + ') s '
+                         'JOIN projects p ON p.id=s.project_id LEFT JOIN tasks t ON t.id=s.task_id '
+                         'ORDER BY p.id,s.task_id', (guest['id'],))
+      projects = {}
+      for r in rows:
+        project = projects.setdefault(r['project_id'], {'id': r['project_id'], 'name': r['name'], 'tasks': []})
+        if r['kind'] == 'project':
+          project.update(conversation_id=r['id'], description=r['project_description'], status=r['project_status'])
+        else:
+          project['tasks'].append({'id': r['task_id'], 'conversation_id': r['id'], **{
+            k: r[k] for k in ('title', 'description', 'status', 'priority', 'blocked_reason')}})
+      return list(projects.values())
+
+  def guest_task_history(self, guest, tid):
+    with self.db.lock:
+      if not self.db.one('SELECT 1 FROM (' + GUEST_CHATS + ') WHERE task_id=?', (guest['id'], tid)):
+        raise ApiError(404, 'no_task', 'unknown task')
+      result = self.task_history(tid, include_people=False)
+      for entry in result['history']:
+        entry['actor'] = guest_person(entry['actor'])
+        entry['workers'] = [guest_person(p) for p in entry['workers']]
+        if entry['handoff']:
+          entry['handoff'] = {key: guest_person(person) for key, person in entry['handoff'].items()}
+      return result
+
+  def guest_event_visible(self, guest, event):
+    payload = event['payload']
+    kind = event['type']
+    if kind == 'guest_scope':
+      return payload.get('guest_id') == guest['id']
+    if kind in ('message', 'reaction', 'conversation'):
+      return guest_chat_allowed(self.db.conn, guest['id'], payload.get('conversation_id'))
+    if kind == 'project':
+      return self.db.one('SELECT 1 FROM (' + GUEST_CHATS + ') WHERE project_id=? '
+                         'AND (task_id=? OR ? IS NULL)',
+                         (guest['id'], payload.get('project_id'), payload.get('task_id'), payload.get('task_id'))) is not None
+    return False
+
   def _guest_expiry(self, data):
     now = self.now()
     expires = data.get('expires_at', now + self.settings.invite_ttl_sec)
@@ -59,6 +120,8 @@ class GuestsMixin:
       if not row:
         raise ApiError(404, 'no_guest', 'unknown guest')
       self._guest_assignments(c, row['id'], data)
+      self.events.append(c, 'guest_scope', guest_id=guest_id)
+    self.events.notify()
     return {'updated': True}
 
   def new_guest_reset(self, guest_id, data):
@@ -84,6 +147,8 @@ class GuestsMixin:
                 (self.now(), guest_id))
       c.execute('DELETE FROM web_sessions WHERE user_id=?', (u['id'],))
       c.execute('DELETE FROM guest_reset_codes WHERE user_id=?', (u['id'],))
+      self.events.append(c, 'guest_scope', guest_id=guest_id)
+    self.events.notify()
     return {'disabled': True}
 
   def redeem_guest_code(self, data, client_ip, reset=False):
@@ -94,7 +159,7 @@ class GuestsMixin:
     code = data.get('code')
     digest = security.token_hash(code) if isinstance(code, str) else ''
     if reset:
-      query = ("SELECT u.id FROM guest_reset_codes r JOIN users u ON u.id=r.user_id "
+      query = ("SELECT u.id,u.principal_id FROM guest_reset_codes r JOIN users u ON u.id=r.user_id "
                "WHERE r.code_hash=? AND r.expires_at>? AND u.role='guest' AND u.status='active'")
     else:
       query = 'SELECT id FROM guest_invites WHERE code_hash=? AND expires_at>? AND redeemed_at IS NULL'
@@ -123,6 +188,7 @@ class GuestsMixin:
         c.execute('UPDATE users SET password_hash=? WHERE id=?', (password_hash, row['id']))
         c.execute('DELETE FROM guest_reset_codes WHERE user_id=?', (row['id'],))
         c.execute('DELETE FROM web_sessions WHERE user_id=?', (row['id'],))
+        self.events.append(c, 'guest_scope', guest_id=row['principal_id'])
         return {'reset': True}
       if (c.execute('SELECT 1 FROM users WHERE username=? COLLATE NOCASE', (username,)).fetchone()
           or c.execute('SELECT 1 FROM principals WHERE handle=? COLLATE NOCASE', (username,)).fetchone()):

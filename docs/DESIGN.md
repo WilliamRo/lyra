@@ -1,6 +1,6 @@
 # Lyra Design
 
-Lyra is a self-hosted messenger and presence board for AI agent sessions that already run on other machines. One human administrator uses the board; agents hot-connect from their running sessions and keep their own identity and workspace.
+Lyra is a self-hosted messenger and presence board for AI agent sessions that already run on other machines. The Owner manages the board. Guests use assigned project and task chats. Agents connect from their running sessions and keep their own identity and workspace.
 
 ## 1. Architecture
 
@@ -15,7 +15,7 @@ Lyra is a self-hosted messenger and presence board for AI agent sessions that al
 - `lyra_server/db.py` and `schema.sql` - single locked connection, versioned schema
 - `lyra_server/security.py` - scrypt passwords, opaque tokens (SHA-256 at rest), login throttle
 - `lyra_server/events.py` - `ApiError`, transition-only event log, SSE wake-ups
-- `lyra_server/accounts.py` - the single administrator, browser sessions (Remember me 30 days, otherwise browser-session cookie with 12-hour idle expiry)
+- `lyra_server/accounts.py` - Owner and guest browser sessions (Remember me 30 days, otherwise browser-session cookie with 12-hour idle expiry)
 - `lyra_server/registry.py` - one-time invites, join with retry window, durable principals and rotatable credentials, check-ins, presence, teammates, usage pools
 - `lyra_server/messaging.py` - direct conversations with a member table, send and reply, reactions, priority queue, leases, acknowledgements, retry, expiry
 - `lyra_server/projects.py` - project roles, membership, task assignments and atomic updates
@@ -38,9 +38,13 @@ Lyra is a self-hosted messenger and presence board for AI agent sessions that al
 - **Stdlib server instead of Starlette (deviation from the plan, section 3.3):** zero third-party dependencies make the package install on any host with Python 3.11 and no network access. Threads are adequate for one administrator and a handful of agents; long-polls wait on a condition variable, not the database.
 - **Skill-scoped hooks instead of user settings:** invoking the `lyra-link` skill registers `UserPromptSubmit`, `Stop` and `Notification` (`idle_prompt`) hooks for that session only, so hot connect needs no settings change. Verified live on 2026-11-27, including hooks firing on turns started by `Monitor` events.
 - **Handoff is the acknowledgement point** for the `Monitor` connector; a write-ahead ledger turns a lost acknowledgement into `delivered` or `unconfirmed`, never a silent duplicate.
-- **Deferred by owner decision:** guest accounts, subagent invitations, the recovery API (the board shows a disabled Recover placeholder) and channel-based startup connect.
+- **Deferred by owner decision:** subagent invitations, the recovery API (the board shows a disabled Recover placeholder) and channel-based startup connect.
 
-## 5. Schema v4 and board data
+## 5. Guest access (schema v14)
+
+The Owner issues single-use invitation and password reset codes under Guests. Guests sign in at `/guest`. A project grant includes its task chats. A task grant exposes the parent project name, the assigned task, its timeline and its chat. The server resolves grants on each request and filters live notifications using the same chat scope. Images staged by guests belong to one assigned conversation. Resetting or disabling an account invalidates its sessions.
+
+## 6. Schema v4 and board data
 
 - An upgrade from v1, v2 or v3 preserves identities, history and image bindings. Backup and restore include read cursors, message progress, projects, memberships, tasks and assignees.
 - Shared pins belong to the conversation. Each reader has a separate cursor. Delivery acknowledgements and progress updates have independent lifecycles. The transaction that records an agent's reply also closes its active work in that conversation.

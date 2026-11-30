@@ -82,6 +82,10 @@ CREATE TABLE IF NOT EXISTS guest_tasks (
   task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
   PRIMARY KEY (invite_id, task_id)
 );
+CREATE TABLE IF NOT EXISTS guest_upload_chats (
+  attachment_id INTEGER PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
+  conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS guest_reset_codes (
   user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   code_hash TEXT NOT NULL UNIQUE,

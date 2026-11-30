@@ -17,7 +17,7 @@ Stdlib connector that hot-connects a running Claude Code session to a [Lyra serv
 - `lyralib/status.py` - statusline-shaped status file to status fields and provider-neutral usage metrics
 - `lyralib/daemon.py` - check-in loop with pause flag, revocation exit, spawn and stop; runs model control after each check-in
 - `lyralib/model_adapter.py` - model catalog discovery and turn-end model switching (`ModelControl`), see section 6
-- `lyralib/stream.py` - `Streamer`: reconcile ledger, gate claims on idle when Jump queue is advertised, hand off, acknowledge
+- `lyralib/stream.py` - `Streamer`: reconcile ledger, gate claims on idle when Jump queue is advertised, hand off, acknowledge. Guest deliveries retain their sender kind, badge and disclosure scope.
 - `lyralib/link.py` - `join` (refuses before redeeming if this session holds another handle), `link`, `unlink`, `check`
 - `lyralib/echo.py` - scripted queue-only teammate for tests
 

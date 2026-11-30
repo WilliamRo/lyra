@@ -2,6 +2,7 @@
 # web.py: Stdlib HTTP(S) front end: routing, auth, static files, SSE.
 # =============================================================================
 
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 from importlib import resources
@@ -16,6 +17,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from .accounts import COOKIE_NAME
 from .config import is_loopback
 from .events import ApiError
+from .guests import guest_person
 from .registry import AVATAR_HASHED_RE, ROLE_TIERS, can_read_all
 
 
@@ -30,9 +32,16 @@ STATIC_TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; ch
                 '.json': 'application/json', '.woff2': 'font/woff2', '.woff': 'font/woff',
                 '.ttf': 'font/ttf', '.png': 'image/png'}
 ADMIN, AGENT, EITHER, PUBLIC = 'admin', 'agent', 'either', 'public'
+SHARED = 'shared'      # guest, agent or existing board principal, with resource-level checks
 BROWSER = 'browser'    # session identity only; Owner and guest cookie sessions
 # Owner management API distinguishes a valid but insufficient agent token (403) from no login (401).
 ADMIN_API = 'admin_api'
+
+
+def guest_message(message):
+  # Delivery diagnostics and progress can contain operational details.
+  fields = ('id', 'conversation_id', 'body', 'created_at', 'reply_to', 'attachments', 'mentions', 'reactions')
+  return {**{k: message[k] for k in fields}, 'sender': guest_person(message['sender'])}
 
 
 def static_root():
@@ -116,7 +125,9 @@ def h_guest_signup(ctx):
 @route('POST', r'/api/v1/auth/guest/reset', PUBLIC)
 def h_guest_reset(ctx):
   ctx.check_origin()
-  return ctx.app.redeem_guest_code(ctx.body(), ctx.client_ip(), reset=True)
+  result = ctx.app.redeem_guest_code(ctx.body(), ctx.client_ip(), reset=True)
+  ctx.app.events.notify()
+  return result
 
 
 @route('GET', r'/api/v1/admin/guests', ADMIN_API)
@@ -149,8 +160,10 @@ def h_me(ctx):
   return {'user': ctx.app._user_view(ctx.user)}
 
 
-@route('GET', r'/api/v1/board', ADMIN)
+@route('GET', r'/api/v1/board', BROWSER)
 def h_board(ctx):
+  if ctx.is_guest:
+    return {'projects': ctx.app.guest_projects_view(ctx.principal)}
   return ctx.app.board()
 
 
@@ -368,9 +381,9 @@ def h_cleanup(ctx):
   )
 
 
-@route('GET', r'/api/v1/projects', EITHER)
+@route('GET', r'/api/v1/projects', SHARED)
 def h_projects(ctx):
-  return {'projects': ctx.app.projects_view()}
+  return {'projects': ctx.app.guest_projects_view(ctx.principal) if ctx.is_guest else ctx.app.projects_view()}
 
 
 @route('POST', r'/api/v1/projects', EITHER)
@@ -393,9 +406,9 @@ def h_edit_task(ctx, tid):
   return ctx.app.save_task(ctx.principal, ctx.is_admin, ctx.body(), tid=int(tid))
 
 
-@route('GET', r'/api/v1/tasks/(\d+)/history', EITHER)
+@route('GET', r'/api/v1/tasks/(\d+)/history', SHARED)
 def h_task_history(ctx, tid):
-  return ctx.app.task_history(int(tid))
+  return ctx.app.guest_task_history(ctx.principal, int(tid)) if ctx.is_guest else ctx.app.task_history(int(tid))
 
 
 @route('POST', r'/api/v1/tasks/(\d+)/history', EITHER)
@@ -413,7 +426,7 @@ def h_unpin(ctx, cid):
   return ctx.app.pin_conversation(int(cid), False)
 
 
-@route('POST', r'/api/v1/conversations/(\d+)/read', EITHER)
+@route('POST', r'/api/v1/conversations/(\d+)/read', SHARED)
 def h_read(ctx, cid):
   return ctx.app.mark_read(ctx.principal, int(cid), ctx.body().get('last_read_message_id'), ctx.is_admin)
 
@@ -423,12 +436,16 @@ def h_progress(ctx, mid):
   return ctx.app.set_progress(ctx.principal, int(mid), ctx.body())
 
 
-@route('GET', r'/api/v1/conversations', EITHER)
+@route('GET', r'/api/v1/conversations', SHARED)
 def h_convs(ctx):
-  return {'conversations': ctx.app.conversations_for(ctx.principal, include_all=ctx.can_read_all)}
+  groups = ctx.app.conversations_for(ctx.principal, include_all=ctx.can_read_all)
+  if ctx.is_guest:
+    for group in groups:
+      group['members'] = [guest_person(p) for p in group['members']]
+  return {'conversations': groups}
 
 
-@route('GET', r'/api/v1/conversations/(\d+)/messages', EITHER)
+@route('GET', r'/api/v1/conversations/(\d+)/messages', SHARED)
 def h_conv_msgs(ctx, cid):
   q = ctx.query()
   out = ctx.app.conversation_messages(ctx.principal, int(cid), after=_int(q.get('after')) or 0,
@@ -436,11 +453,14 @@ def h_conv_msgs(ctx, cid):
                                         around=_int(q.get('around')),
                                         limit=_int(q.get('limit')) or 200,
                                         include_all=ctx.can_read_all)
-  out['last_event_id'] = ctx.app.events.latest_id()
+  if ctx.is_guest:
+    out['messages'] = [guest_message(m) for m in out['messages']]
+  else:
+    out['last_event_id'] = ctx.app.events.latest_id()
   return out
 
 
-@route('GET', r'/api/v1/messages/search', EITHER)
+@route('GET', r'/api/v1/messages/search', SHARED)
 def h_msg_search(ctx):
   q = ctx.query()
   return ctx.app.search_messages(ctx.principal, q.get('q'),
@@ -449,30 +469,31 @@ def h_msg_search(ctx):
                                  include_all=ctx.can_read_all)
 
 
-@route('GET', r'/api/v1/messages/(\d+)/location', EITHER)
+@route('GET', r'/api/v1/messages/(\d+)/location', SHARED)
 def h_msg_loc(ctx, mid):
   return ctx.app.message_location(ctx.principal, int(mid), include_all=ctx.can_read_all)
 
 
-@route('POST', r'/api/v1/attachments', EITHER)
+@route('POST', r'/api/v1/attachments', SHARED)
 def h_upload(ctx):
   raw = ctx.read_bytes(ctx.settings.max_attachment_bytes, 'attachment_too_large')
   name = unquote(ctx.h.headers.get('X-Filename', ''))
-  return {'attachment': ctx.app.upload_attachment(ctx.principal, raw, name)}
+  cid = _int(ctx.query().get('conversation_id'))
+  return {'attachment': ctx.app.upload_attachment(ctx.principal, raw, name, cid)}
 
 
-@route('GET', r'/api/v1/attachments/(\d+)', EITHER)
+@route('GET', r'/api/v1/attachments/(\d+)', SHARED)
 def h_image(ctx, aid):
   row, raw = ctx.app.read_attachment(ctx.principal, int(aid), include_all=ctx.can_read_all)
   name = row['filename']
   fallback = name.encode('ascii', 'replace').decode('ascii')
   disposition = f'inline; filename="{fallback}"; filename*=UTF-8\'\'{quote(name)}'
-  ctx.h._headers(200, row['mime_type'], len(raw), {'Content-Disposition': disposition},
-                 cache='private, max-age=86400')
+  ctx.h._headers(200, row['mime_type'], len(raw), {'Content-Disposition': disposition, 'Vary': 'Cookie, Authorization'},
+                 cache='private, no-store' if ctx.is_guest else 'private, max-age=86400')
   ctx.h.wfile.write(raw)
 
 
-@route('POST', r'/api/v1/messages', EITHER)
+@route('POST', r'/api/v1/messages', SHARED)
 def h_send(ctx):
   b = ctx.body()
   return ctx.app.send(ctx.principal, b.get('to'), b.get('body'), mode=b.get('mode'),
@@ -481,7 +502,7 @@ def h_send(ctx):
                       conversation_id=_int(b.get('conversation_id')))
 
 
-@route('POST', r'/api/v1/conversations/(\d+)/messages', EITHER)
+@route('POST', r'/api/v1/conversations/(\d+)/messages', SHARED)
 def h_conv_send(ctx, cid):
   b = ctx.body()
   return ctx.app.send(ctx.principal, None, b.get('body'), mode=b.get('mode'),
@@ -489,7 +510,7 @@ def h_conv_send(ctx, cid):
                       client_sent_at=b.get('client_sent_at'), conversation_id=int(cid))
 
 
-@route('POST', r'/api/v1/messages/(\d+)/reply', EITHER)
+@route('POST', r'/api/v1/messages/(\d+)/reply', SHARED)
 def h_reply(ctx, mid):
   b = ctx.body()
   return ctx.app.reply(ctx.principal, int(mid), b.get('body'), mode=b.get('mode'),
@@ -507,12 +528,12 @@ def h_lifecycle(ctx, mid):
   return ctx.app.message_lifecycle(ctx.principal, int(mid), include_all=ctx.can_read_all)
 
 
-@route('PUT', r'/api/v1/messages/(\d+)/reactions/([^/]+)', EITHER)
+@route('PUT', r'/api/v1/messages/(\d+)/reactions/([^/]+)', SHARED)
 def h_react_add(ctx, mid, emoji):
   return ctx.app.react(ctx.principal, int(mid), unquote(emoji), add=True)
 
 
-@route('DELETE', r'/api/v1/messages/(\d+)/reactions/([^/]+)', EITHER)
+@route('DELETE', r'/api/v1/messages/(\d+)/reactions/([^/]+)', SHARED)
 def h_react_del(ctx, mid, emoji):
   return ctx.app.react(ctx.principal, int(mid), unquote(emoji), add=False)
 
@@ -748,7 +769,7 @@ class Ctx:
 
   def authenticate(self, mode, method):
     auth = self.h.headers.get('Authorization') or ''
-    if auth.startswith('Bearer ') and mode in (AGENT, EITHER, ADMIN_API):
+    if auth.startswith('Bearer ') and mode in (AGENT, EITHER, SHARED, ADMIN_API):
       p = self.app.principal_for_token(auth[7:].strip())
       if not p:
         raise ApiError(401, 'bad_token', 'agent credential is invalid or revoked')
@@ -757,6 +778,9 @@ class Ctx:
       self.principal = p
       return
     if mode == AGENT:
+      browser_user = self.app.user_for_cookie(self.cookie())
+      if browser_user and browser_user['role'] == 'guest':
+        raise ApiError(403, 'forbidden', 'agent access required')
       raise ApiError(401, 'agent_auth_required', 'agent bearer token required')
     user = self.app.user_for_cookie(self.cookie())
     if not user:
@@ -766,11 +790,15 @@ class Ctx:
     self.user = user
     self.is_admin = user['role'] == 'admin'
     if user['role'] == 'guest':
-      if mode != BROWSER:
+      if mode not in (BROWSER, SHARED):
         raise ApiError(403, 'forbidden', 'this endpoint is unavailable to this account')
     elif mode in (ADMIN, ADMIN_API, BROWSER) and not self.is_admin:
       raise ApiError(403, 'admin_only', 'administrator access required')
     self.principal = self.app.db.one('SELECT * FROM principals WHERE id=?', (user['principal_id'],))
+
+  @property
+  def is_guest(self):
+    return self.user is not None and self.user['role'] == 'guest'
 
   @property
   def can_read_all(self):
@@ -857,6 +885,8 @@ class Handler(BaseHTTPRequestHandler):
       return self._static('index.html')
     if method == 'GET' and path.startswith('/static/'):
       return self._static(path[len('/static/'):])
+    if method == 'GET' and path == '/guest':
+      return self._static('guest.html')
     if method == 'GET' and path == '/api/v1/events':
       return self._sse()
     ctx = Ctx(self)
@@ -869,7 +899,12 @@ class Handler(BaseHTTPRequestHandler):
           continue
         if auth != PUBLIC:
           ctx.authenticate(auth, method)
-        out = fn(ctx, *hit.groups())
+        # Keep the grant check and the JSON read in one snapshot. Image reads lock inside read_attachment.
+        guard = ctx.app.db.lock if ctx.is_guest and method == 'GET' and fn != h_image else nullcontext()
+        with guard:
+          out = fn(ctx, *hit.groups())
+          if ctx.is_guest and isinstance(out, dict) and 'message' in out:
+            out['message'] = guest_message(out['message'])
         if out is not None:
           self._json(200, out, ctx.cookie_out)
         return
@@ -883,13 +918,44 @@ class Handler(BaseHTTPRequestHandler):
       log.exception('unhandled error on %s %s', method, path)
       return self._json(500, {'error': 'internal', 'message': 'internal server error'})
 
+  def _guest_sse(self, ctx):
+    """Send invalidations only. Browsers refetch content through the scoped REST routes."""
+    app = ctx.app
+    last = app.events.latest_id()
+    self.close_connection = True
+    self._headers(200, 'text/event-stream; charset=utf-8', None,
+                  {'X-Accel-Buffering': 'no', 'Connection': 'close'}, cache='no-store')
+    try:
+      self.wfile.write(b'retry: 3000\nevent: workspace\ndata: {}\n\n')
+      self.wfile.flush()
+      while not self.server.stopping:
+        with app.db.lock:
+          if not app.user_for_cookie(ctx.cookie()):
+            self.wfile.write(b'event: signed-out\ndata: {}\n\n')
+            self.wfile.flush()
+            return
+          batch = app.events.since(last)
+          visible = any(app.guest_event_visible(ctx.principal, event) for event in batch)
+        if batch:
+          last = batch[-1]['id']
+          if visible:
+            self.wfile.write(b'event: workspace\ndata: {}\n\n')
+            self.wfile.flush()
+        elif not app.events.wait(last, 10):
+          self.wfile.write(b': keepalive\n\n')
+          self.wfile.flush()
+    except (BrokenPipeError, ConnectionResetError, OSError):
+      pass
+
   def _sse(self):
     ctx = Ctx(self)
     try:
-      ctx.authenticate(ADMIN, 'GET')
+      ctx.authenticate(BROWSER, 'GET')
     except ApiError as exc:
       return self._json(exc.status, exc.body())
     app = self.server.app
+    if ctx.is_guest:
+      return self._guest_sse(ctx)
     q = ctx.query()
     raw_last = self.headers.get('Last-Event-ID') or q.get('last')
     latest = app.events.latest_id()

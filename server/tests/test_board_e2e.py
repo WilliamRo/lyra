@@ -70,6 +70,53 @@ class WiredBoardTests(unittest.TestCase):
     self.addCleanup(self.board.close)
     self.addCleanup(self.proxy.close)
 
+  def test_guest_workspace_phone_desktop_both_themes(self):
+    # The guest browser uses its own cookie on the actual server, outside the Owner QA proxy.
+    owner = self.board.owner
+    project = owner.call('GET', '/api/v1/projects')['projects'][0]
+    task = project['tasks'][0]
+    for width, height in ((1440, 900), (390, 844)):
+      for theme in ('light', 'dark'):
+        with self.subTest(width=width, theme=theme):
+          chrome = Chrome().open_page(width, height, mobile=width < 600)
+          try:
+            chrome.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
+            chrome.navigate(self.proxy.base + '/')
+            chrome.wait_for("!document.getElementById('main').hidden && !!document.querySelector('#roster .agent')")
+            chrome.eval("document.querySelector('[data-tab=guests]').click()")
+            chrome.wait_for("!!document.querySelector('#guest-admin-content form')")
+            self.assertTrue(chrome.eval("document.querySelector('#pane-guests').classList.contains('active')"))
+            chrome.eval("[...document.querySelectorAll('#guest-admin-content form label')].find("
+                        f"l=>l.textContent.trim()==={json.dumps(task['title'])}).querySelector('input').click()")
+            chrome.eval("document.querySelector('#guest-admin-content form button').click()")
+            chrome.wait_for("document.querySelector('#guest-admin-status input')?.value")
+            code = chrome.eval("document.querySelector('#guest-admin-status input').value")
+            chrome.navigate(self.board.base + '/guest')
+            chrome.eval("mode.value='signup'; mode.dispatchEvent(new Event('change'));"
+                        f"code.value={json.dumps(code)};username.value='reader-{width}-{theme}';"
+                        "password.value='board test password';document.getElementById('auth').requestSubmit()")
+            chrome.wait_for("!workspace.hidden && !!document.querySelector('#threads button')")
+            self.assertEqual(chrome.eval("document.querySelectorAll('#threads button').length"), 1)
+            self.assertEqual(chrome.eval("matchMedia('(prefers-color-scheme: dark)').matches"), theme == 'dark')
+            self.assertFalse(chrome.eval("!!document.querySelector('#pane-agents,#sidebar-toggle,[data-tab=senate]')"))
+            chrome.eval("document.getElementById('projects-tab').click()")
+            self.assertEqual(chrome.eval("document.querySelectorAll('#cards h4').length"), 1)
+            chrome.eval("[...document.querySelectorAll('#cards button')].find(b=>b.textContent==='Task history').click()")
+            chrome.wait_for("!!document.querySelector('#cards ol li')")
+            chrome.eval("[...document.querySelectorAll('#cards button')].find(b=>b.textContent==='Task chat').click()")
+            chrome.wait_for("!document.getElementById('thread-content').hidden")
+            chrome.eval("document.getElementById('body').value='Guest browser check';compose.requestSubmit()")
+            chrome.wait_for("document.getElementById('messages').textContent.includes('Guest browser check')")
+            self.assertTrue(chrome.eval("document.documentElement.scrollWidth <= innerWidth + 1"))
+            guest = next(g for g in owner.call('GET', '/api/v1/admin/guests')['guests']
+                         if g['username'] == f'reader-{width}-{theme}')
+            owner.call('PATCH', f"/api/v1/admin/guests/{guest['guest_id']}", {'task_ids': []})
+            chrome.wait_for("!document.querySelector('#threads button') && !document.getElementById('messages').textContent")
+            owner.call('DELETE', f"/api/v1/admin/guests/{guest['guest_id']}")
+            chrome.wait_for("document.getElementById('workspace').hidden")
+          finally:
+            chrome.close()
+
   def run_probe(self, width, height, mobile=False, dpr=1, theme='light'):
     chrome = Chrome().open_page(width, height, mobile=mobile, dpr=dpr)
     try:

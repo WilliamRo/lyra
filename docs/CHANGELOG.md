@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Guest accounts (Task #47).** Owners can invite guests, reset passwords and change project or task access from Guests. Guests can read the assigned history, post messages and images, mention group members and react. Changes to access take effect in open guest workspaces.
+
 - **Phone: message links (Task #34):** a tap on a "#N" link is always followed. On touch screens a message's actions row used to open whenever anything in it had focus, so tapping a link opened that row and a later tap on another link could slide onto its bubble; the row now opens on a tap of the bubble or on keyboard focus only (found by Dennis).
 
 - **Pool cards show the runtime, not the account (Task #45):** the sidebar pool card, its hover title and its details show the pool agents' CLI or runtime (for example "Claude Code", "Antigravity CLI") instead of the account label, which may hold an email address (owner request #1808; Jeff's live hotfix folded in). The Owner still edits the label in Senate, Account pools.

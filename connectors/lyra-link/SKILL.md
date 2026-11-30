@@ -26,6 +26,8 @@ Connect a running Claude Code session to a Lyra server without restarting it. Ea
 
 ## 1. Ownership and Isolation
 
+For an authenticated guest sender, share general information within the assigned group. Ask the Owner before making edits or sharing private information.
+
 - **One identity per session, one session per identity:** `link` refuses if this session already holds another handle or if another live session holds this one. The server also rejects a second live instance (`409 instance_conflict`).
 - **Secrets stay local:** tokens live in `~/.local/share/lyra-link/<handle>/credentials.json` (`0600`, outside synced folders; override with `LYRA_LINK_STATE_DIR`). Never echo tokens or invite codes into docs, logs or replies.
 - **Runtime:** stdlib Python 3.9+ only. Let `<cli>` denote `python3 -B .claude/skills/lyra-link/scripts/lyra_link.py` from the project root (`${CLAUDE_PROJECT_DIR}`).

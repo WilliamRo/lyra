@@ -1,0 +1,20 @@
+/* Use the board's color tokens in both themes. */
+.guest-page {overflow:auto; min-height:100dvh; height:auto; background:var(--bg); color:var(--text)}
+.guest-header,.guest-tabs {display:flex; align-items:center; gap:.75rem; flex-wrap:wrap}
+.guest-header {padding:.85rem clamp(1rem,4vw,3rem); border-bottom:1px solid var(--line); background:var(--card)}
+.guest-header strong {font-size:1.25rem}.guest-header #identity {margin-right:auto;color:var(--muted)}
+.guest-wrap {max-width:76rem; margin:auto; padding:1rem}.guest-tabs {margin-bottom:1rem}
+.guest-box {min-width:0;background:var(--card);border:1px solid var(--line);border-radius:.8rem;padding:1rem;margin-bottom:1rem}
+.guest-box h1,.guest-box h2,.guest-box h3 {margin:0 0 .8rem}.guest-page #auth {max-width:28rem;margin:5vh auto}
+.guest-box label,.guest-page label {display:block;margin:.7rem 0}.guest-box label :is(input:not([type=checkbox]),select,textarea) {display:block;width:100%;margin-top:.3rem}
+.guest-box fieldset {border:1px solid var(--line);border-radius:.5rem;margin:.8rem 0;padding:.6rem}
+.guest-box button,.guest-page button {margin:.18rem .25rem .18rem 0;min-height:2.75rem}
+.guest-box summary {cursor:pointer;padding:.5rem}.guest-box .grant-group {padding:.25rem .5rem}.grant-group label:not(:first-child) {margin-left:1rem}
+.guest-box a {color:var(--link)}.guest-page #auth a {margin-left:.6rem}
+.guest-grid {display:grid;grid-template-columns:minmax(13rem,1fr) minmax(0,2.5fr);gap:1rem;align-items:start}
+.guest-tabs [aria-current=page],.guest-page #threads [aria-current=true] {color:var(--accent);border-color:var(--accent)}
+.guest-page #threads button,.guest-page #results button {display:block;width:100%;text-align:left;overflow-wrap:anywhere}
+.guest-page .guest-message {border-bottom:1px solid var(--line);padding:.7rem 0;overflow-wrap:anywhere}
+.guest-message p {white-space:pre-wrap}.guest-message img {display:block;max-width:min(100%,20rem);max-height:18rem;object-fit:contain}
+.guest-page #messages {max-height:55dvh;overflow-y:auto}.guest-page #notice {color:var(--text);overflow-wrap:anywhere}
+@media(max-width:650px){.guest-grid{grid-template-columns:1fr}.guest-header{gap:.4rem}.guest-page #messages{max-height:55dvh}.guest-wrap{padding:.75rem}}

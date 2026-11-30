@@ -36,6 +36,7 @@ def event_for(handle, got):
     'conversation_kind': m['conversation_kind'],
     'from': {'handle': m['sender']['handle'], 'display_name': m['sender']['display_name'],
              'kind': m['sender']['kind']},
+    **{k: m[k] for k in ('sender_badge', 'guest_scope') if m['sender']['kind'] == 'guest' and k in m},
     'attachments': m.get('attachments', []),
     'text': m['body'], 'mode': m['mode'], 'attempt': got.get('attempt'), 'retry': m['retry'],
     'reply_to': m['reply_to'], 'created_at': m['created_at'],

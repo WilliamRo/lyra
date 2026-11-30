@@ -240,6 +240,9 @@ class Database:
         self.conn.executescript(
           'BEGIN;' + _schema_sql() + "UPDATE meta SET value='14' WHERE key='schema_version'; COMMIT;")
         v = 14
+      # The first v14 development milestone predated chat-bound staged images.
+      if v == 14 and not self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='guest_upload_chats'").fetchone():
+        self.conn.executescript('BEGIN;' + _schema_sql() + 'COMMIT;')
       if v > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {v} is newer than this server ({SCHEMA_VERSION})')
 

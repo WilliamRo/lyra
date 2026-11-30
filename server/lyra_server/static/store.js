@@ -12,7 +12,7 @@
 
   var VIEW_KEY = 'lyra.ui.v2.state';
   var DRAFT_PREFIX = 'lyra.ui.v2.draft.';
-  var TABS = ['chats', 'projects', 'senate', 'agents'];
+  var TABS = ['chats', 'projects', 'senate', 'guests', 'agents'];
   var LEGACY_TABS = { board: 'chats', usage: 'chats', admin: 'senate', 'admin-senate': 'senate' };
   var GROUPS = ['machine', 'provider'];
   var THEMES = ['dark', 'light'];

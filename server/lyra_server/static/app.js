@@ -384,6 +384,7 @@ function showLogin() {
   // Drafts and view state stay in localStorage, so the same thread returns after sign-in.
   // The ended session's work stops: no resync retries, no requests still in flight.
   stopEvents();
+  window.LyraGuestAdmin.clear();
   S.cache.clear();                            // transcripts never outlive the session
   S.rx.writes.clear(); S.rx.probe.clear(); S.rx.shown.clear(); S.rx.inflight.clear(); S.rx.tapped = null;
   const r = S.resync;
@@ -403,11 +404,13 @@ async function boot() {
   try {
     const r = await api('GET', '/api/v1/auth/me');
     S.me = r.user;
+    if (S.me.role === 'guest') { window.location.replace('/guest'); return; }
   } catch (_e) { showLogin(); return; }
   $('login').hidden = true;
   $('main').hidden = false;
   try {
     await refreshAll(true);
+    if (currentTab() === 'guests') window.LyraGuestAdmin.open(api, S.board.projects);
   } catch (e) {
     if (e.status === 401 || e.name === 'AbortError') return;      // the sign-in card is showing
     // No snapshot yet: retry with backoff, and restore the open conversation once it loads.
@@ -536,6 +539,7 @@ function setTab(tab) {
   S.view.activeTab = tab;
   saveView();
   renderTabs();
+  if (tab === 'guests') window.LyraGuestAdmin.open(api, S.board?.projects || []);
   if (tab === 'chats') {
     maybeMarkRead();
     autoGrow();                                    // the pane is visible again: measure the draft
@@ -3754,6 +3758,7 @@ function messageNode(m, ctx) {
   const group = B.isGroup(S.conv);
   const head = h('div', { class: 'msg-head' },
     h('strong', { text: mine ? 'You' : m.sender.display_name }),
+    m.sender.kind === 'guest' ? h('span', { class: 'pill', text: 'Guest' }) : null,
     team ? h('span', { text: `to ${m.recipient.display_name}` }) : null,
     h('time', { datetime: new Date((m.created_at || now()) * 1000).toISOString(), title: fullTime(m.created_at),
       text: shortTime(m.created_at) }),

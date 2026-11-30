@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><title>Guest workspace · Lyra</title>
+<link rel="icon" href="/static/favicon.svg"><link rel="stylesheet" href="/static/app.css"><link rel="stylesheet" href="/static/guest.css">
+<script src="/static/guest.js" defer></script></head><body class="guest-page">
+<header class="guest-header"><img src="/static/favicon.svg" width="32" height="32" alt=""><strong>Lyra</strong>
+<span id="identity">Guest workspace</span><button id="theme" type="button">Change theme</button><button id="out" hidden>Sign out</button></header>
+<main class="guest-wrap">
+<form id="auth" class="guest-box" hidden><h1>Guest access</h1><label>Account access<select id="mode">
+<option value="login">Sign in</option><option value="signup">Use an invitation</option><option value="reset">Reset password</option></select></label>
+<label id="code-label" hidden>One-time code<input id="code" autocomplete="one-time-code"></label>
+<label id="name-label">Username<input id="username" autocomplete="username" spellcheck="false" required></label>
+<label>Password<input id="password" type="password" autocomplete="current-password" required></label>
+<label id="remember-label"><input type="checkbox" id="remember"> Remember me</label>
+<button class="primary" id="auth-go">Sign in</button><a href="/">Owner sign-in</a></form>
+<section id="workspace" hidden><nav class="guest-tabs" aria-label="Workspace"><button id="chats-tab">Chats</button><button id="projects-tab">Projects</button></nav>
+<section id="chats"><div class="guest-grid"><aside class="guest-box"><h2>Chats</h2>
+<form id="search-form"><label>Search messages<input id="query" type="search" autocomplete="off"></label><button>Search</button></form>
+<div id="results"></div><div id="threads"></div></aside>
+<section class="guest-box" id="thread"><h2 id="title">Select a chat</h2><div id="thread-content" hidden>
+<button id="older" hidden>Earlier messages</button><button id="latest" hidden>Back to latest</button><div id="messages"></div>
+<form id="compose"><label>Message<textarea id="body" rows="3"></textarea></label><p id="mentions" class="muted"></p>
+<p id="quote" hidden></p><label>Attach image<input id="image" type="file" accept="image/png,image/jpeg,image/webp,image/gif"></label>
+<button class="primary" id="send">Send</button></form></div></section></div></section>
+<section id="projects" hidden><h2>Projects</h2><div id="cards"></div></section></section>
+<p id="notice" role="status" aria-live="polite"></p></main></body></html>

@@ -34,7 +34,7 @@ def attachment_view(row):
 
 
 class AttachmentMixin:
-  def upload_attachment(self, uploader, data, filename=None):
+  def upload_attachment(self, uploader, data, filename=None, conversation_id=None):
     if not data:
       raise ApiError(422, 'empty_attachment', 'image is empty')
     if len(data) > self.settings.max_attachment_bytes:
@@ -55,10 +55,14 @@ class AttachmentMixin:
         out.flush()
         os.fsync(out.fileno())
       with self.db.tx() as c:
+        if uploader['kind'] == 'guest' and not self._can_chat(c, conversation_id, uploader):
+          raise ApiError(403, 'attachment_forbidden', 'choose an assigned chat for this image')
         os.replace(tmp, path)
         cur = c.execute('INSERT INTO attachments(uploader_id, sha256, mime_type, filename, '
                         'size_bytes, storage_relpath, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
                         (uploader['id'], digest, mime, filename, len(data), rel, self.now()))
+        if uploader['kind'] == 'guest':
+          c.execute('INSERT INTO guest_upload_chats VALUES (?,?)', (cur.lastrowid, conversation_id))
         row = c.execute('SELECT * FROM attachments WHERE id=?', (cur.lastrowid,)).fetchone()
     except BaseException:
       path.unlink(missing_ok=True)
@@ -77,7 +81,10 @@ class AttachmentMixin:
         raise ApiError(404, 'no_attachment', 'unknown attachment')
       cid = row['conversation_id']
       allowed = row['uploader_id'] == viewer['id'] if cid is None else (
-        include_all or self._is_member(self.db.conn, cid, viewer['id']))
+        include_all or self._can_chat(self.db.conn, cid, viewer))
+      if cid is None and allowed and viewer['kind'] == 'guest':
+        staged = self.db.one('SELECT conversation_id FROM guest_upload_chats WHERE attachment_id=?', (aid,))
+        allowed = staged and self._can_chat(self.db.conn, staged[0], viewer)
       if not allowed:
         raise ApiError(403, 'attachment_forbidden', 'attachment is private')
       return row, (self.settings.attachments_path / row['storage_relpath']).read_bytes()
@@ -97,6 +104,9 @@ class AttachmentMixin:
         raise ApiError(404, 'no_attachment', 'unknown attachment')
       if row['uploader_id'] != sender_id:
         raise ApiError(403, 'attachment_forbidden', 'only the uploader can send this image')
+      staged = c.execute('SELECT conversation_id FROM guest_upload_chats WHERE attachment_id=?', (aid,)).fetchone()
+      if staged and not c.execute('SELECT 1 FROM messages WHERE id=? AND conversation_id=?', (mid, staged[0])).fetchone():
+        raise ApiError(403, 'attachment_forbidden', 'image belongs to another chat')
       if c.execute('SELECT 1 FROM message_attachments WHERE attachment_id=?', (aid,)).fetchone():
         raise ApiError(409, 'attachment_in_use', 'image already belongs to a message')
       c.execute('INSERT INTO message_attachments VALUES (?, ?, ?)', (mid, aid, position))

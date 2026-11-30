@@ -375,6 +375,107 @@ class GuestAccountTests(ServerCase):
       results = list(executor.map(lambda u: self.signup(Client(self.base), code, u)[0], ['racer-one', 'racer-two']))
     self.assertEqual(sorted(results), [200, 400])
 
+  def test_project_and_task_scope_across_board_chat_history_and_images(self):
+    owner = self.owner()
+    agent = self.agent(owner, 'assigned-agent', modes=('queue','jump'))
+    bystander = self.agent(owner, 'outside-directory')
+    base = '/api/v1'
+    def post(client, path, body):
+      st, data = client.call('POST', base + path, body)
+      self.assertEqual(st, 200, data)
+      return data
+    def project(name, member):
+      return post(owner, '/projects', {'name': name, 'member_ids': [member.pid]})['project']
+    def task(pid, name, member):
+      return post(owner, f'/projects/{pid}/tasks', {'title': name, 'assignee_ids': [member.pid]})['task']
+    p = project('Assigned project', agent)
+    private = project('Other project', bystander)
+    one = task(p['id'], 'Visible task', agent)
+    two = task(p['id'], 'Sibling task', agent)
+    a, b, group = one['conversation_id'], two['conversation_id'], p['conversation_id']
+    refs = []
+    for cid, body in ((a, 'needle visible'), (b, 'needle sibling'), (group, 'needle project'),
+                      (private['conversation_id'], 'needle outside')):
+      refs.append(post(owner, f'/conversations/{cid}/messages', {'body': body})['message']['id'])
+    dm = post(owner, '/messages', {'to': bystander.pid, 'body': 'needle private DM'})['message']
+    guest = Client(self.base)
+    st, ident = self.signup(guest, self.invite(owner, task_ids=[one['id']]), 'task-reader')
+    self.assertEqual(st, 200, ident)
+    guest_id = ident['user']['principal_id']
+    def fetch(path):
+      st, data = guest.call('GET', base + path)
+      self.assertEqual(st, 200, data)
+      return data
+    card, = fetch('/board')['projects']
+    self.assertEqual(set(card), {'id', 'name', 'tasks'})
+    self.assertEqual([t['id'] for t in card['tasks']], [one['id']])
+    conversations = fetch('/conversations')['conversations']
+    self.assertEqual([c['id'] for c in conversations], [a])
+    self.assertTrue(all('role' not in person and 'status' not in person for person in conversations[0]['members']))
+    self.assertNotIn('outside-directory', json.dumps(fetch(f"/tasks/{one['id']}/history")))
+    self.assertEqual([r['id'] for r in fetch('/messages/search?q=needle')['results']], refs[:1])
+    self.assertEqual(fetch(f'/messages/{refs[0]}/location')['conversation_id'], a)
+    self.assertEqual(fetch(f'/conversations/{a}/messages')['messages'][0]['body'], 'needle visible')
+    for method,path in [('GET', f'/conversations/{b}/messages'), ('GET', f"/tasks/{two['id']}/history"),
+                        ('GET', f"/messages/{dm['id']}/location"), ('GET', f'/messages/{refs[1]}/lifecycle'),
+                        ('POST', f'/messages/{refs[1]}/reply'), ('PUT', f'/messages/{refs[1]}/reactions/x'),
+                        ('POST', f'/conversations/{group}/read'), ('POST', f'/conversations/{b}/messages'),
+                        ('POST', '/messages'), ('GET','/usage'), ('GET','/servers'), ('GET','/teammates')]:
+      with self.subTest(path=path):
+        self.assertIn(guest.call(method, base + path, {'body': 'test', 'to': bystander.pid})[0], (403,404))
+    png = b'\x89PNG\r\n\x1a\n' + b'0'*64
+    upload = '/attachments?conversation_id='
+    self.assertEqual(guest.call('POST', base + upload + str(b), png)[0], 403)
+    aid = post(guest, upload + str(a), png)['attachment']['id']
+    path = f'/conversations/{a}/messages'
+    message = post(guest, path, {'body': 'image', 'attachment_ids': [aid]})['message']
+    self.assertEqual(message['sender']['kind'], 'guest')
+    self.assertNotIn('deliveries', message)
+    self.assertNotIn('role', message['sender'])
+    self.assertEqual(fetch(f'/attachments/{aid}'), png)
+    self.assertIn('no-store',guest.last_headers['Cache-Control'])
+    post(guest, f"/messages/{refs[0]}/reply", {'body': '@assigned-agent project question', 'mode': 'jump'})
+    got = self.claim(agent)['message']
+    self.assertEqual(got['sender']['kind'], 'guest')
+    self.assertEqual(got['sender_badge'], 'Guest')
+    self.assertIn('Ask the Owner', got['guest_scope'])
+    self.assertEqual(guest.call('PUT', base + f'/messages/{refs[0]}/reactions/x', {})[0], 200)
+    self.assertEqual(owner.call('PATCH', self.admin + f'/{guest_id}', {'project_ids': [p['id']], 'task_ids': []})[0], 200)
+    self.assertEqual({c['id'] for c in fetch('/conversations')['conversations']}, {a,b,group})
+    self.assertEqual(len(fetch('/messages/search?q=needle')['results']), 3)
+    self.assertEqual(guest.call('PATCH', base + f"/tasks/{one['id']}", {'title':'edit'})[0], 403)
+    staged = post(guest, upload + str(a), png)['attachment']['id']
+    self.assertEqual(guest.call('POST', base + f'/conversations/{b}/messages', {'attachment_ids':[staged]})[0],403)
+    self.assertEqual(owner.call('PATCH', self.admin + f'/{guest_id}', {'project_ids': []})[0], 200)
+    self.assertEqual(fetch('/projects')['projects'], [])
+    for img in (aid, staged):
+      self.assertEqual(guest.call('GET', base + f'/attachments/{img}')[0], 403)
+
+  def test_guest_event_stream_filters_and_closes_on_disable(self):
+    owner = self.owner()
+    agent = self.agent(owner, 'event-agent')
+    p = owner.call('POST','/api/v1/projects',{'name':'Scoped event','member_ids':[agent.pid]})[1]['project']
+    guest = Client(self.base)
+    _, data = self.signup(guest, self.invite(owner, project_ids=[p['id']]), 'event-reader')
+    gid = data['user']['principal_id']
+    with guest.opener.open(self.base + '/api/v1/events', timeout=8) as stream:
+      def event():
+        lines = []
+        while True:
+          line = stream.readline()
+          if not line or line == b'\n':
+            return b''.join(lines)
+          lines.append(line)
+      self.assertIn(b'event: workspace', event())
+      owner.call('POST','/api/v1/messages', {'to':agent.pid,'body':'private data'})
+      owner.call('POST',f"/api/v1/conversations/{p['conversation_id']}/messages", {'body':'public to guest'})
+      self.assertEqual(event(), b'event: workspace\ndata: {}\n')
+      owner.call('PATCH', self.admin + f'/{gid}', {'project_ids': []})
+      self.assertEqual(event(), b'event: workspace\ndata: {}\n')
+      owner.call('POST',f"/api/v1/conversations/{p['conversation_id']}/messages", {'body':'no longer assigned'})
+      owner.call('DELETE', self.admin + f'/{gid}')
+      self.assertEqual(event(), b'event: signed-out\ndata: {}\n')
+
   def test_password_reset_during_login(self):
     from concurrent.futures import ThreadPoolExecutor
     owner = self.owner()
@@ -437,7 +538,7 @@ class GuestAccountTests(ServerCase):
       path = Path(tmp) / 'v13.db'
       with self.app.db.lock, sqlite3.connect(path) as snap:
         self.app.db.conn.backup(snap)
-        for table in ('guest_reset_codes', 'guest_tasks', 'guest_projects', 'guest_invites'):
+        for table in ('guest_upload_chats', 'guest_reset_codes', 'guest_tasks', 'guest_projects', 'guest_invites'):
           snap.execute(f'DROP TABLE {table}')
         snap.execute("UPDATE meta SET value='13' WHERE key='schema_version'")
         snap.execute("INSERT OR REPLACE INTO role_badges(role,glyph) VALUES ('senator','shield')")
