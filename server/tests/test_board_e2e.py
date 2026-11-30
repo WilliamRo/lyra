@@ -1878,6 +1878,28 @@ class WiredBoardTests(unittest.TestCase):
                          " return [r.left + r.width / 2, r.top + r.height / 2]; })()"))
       chrome.wait_for(f"document.getElementById('agent-menu').hidden && !document.getElementById('conv-header').textContent.includes('CSP style-src-attr')"
                       f" && document.getElementById('conv-header').textContent.includes({json.dumps(name)})", timeout=6)
+      # v. Header avatars (Dennis's QA): the owner-agent DM header, each person of an agent-to-agent DM header on its
+      # own, and the group header's member stack. Escape from a header avatar returns focus to the header.
+      def menu_for(sel):
+        x, y = chrome.eval(f"(() => {{ const a = {sel}; a.scrollIntoView({{ block: 'center' }}); const r = a.getBoundingClientRect();"
+                           " return [r.left + r.width / 2, r.top + r.height / 2]; })()")
+        self.assertTrue(chrome.eval(f"document.elementFromPoint({x}, {y}).closest('[data-agent-avatar-id]') === {sel}"), sel)
+        click(x, y, 'right')
+        chrome.wait_for("!document.getElementById('agent-menu').hidden", timeout=3)
+        label = chrome.eval("document.querySelector('#agent-menu [data-act=\"message\"]').textContent")
+        escape()
+        chrome.wait_for("document.getElementById('agent-menu').hidden && document.activeElement.id === 'conv-header'", timeout=3)
+        return label
+      self.assertEqual(menu_for("document.querySelector('#conv-header [data-agent-avatar-id]')"), label)
+      self.open_chat(chrome, 'Codex and Gem')
+      pair = "document.querySelectorAll('#conv-header .avatar-stack [data-agent-avatar-id]')"
+      self.assertEqual(chrome.eval(f"{pair}.length"), 2)
+      self.assertEqual(sorted(menu_for(f"{pair}[{i}]") for i in (0, 1)), ['Message Codex', 'Message Gem'])
+      self.open_chat(chrome, 'CSP style-src-attr')
+      stacked = "document.querySelectorAll('#conv-header .group-stack [data-agent-avatar-id]')"
+      n = chrome.eval(f"{stacked}.length")
+      self.assertGreaterEqual(n, 1)
+      self.assertEqual(len({menu_for(f"{stacked}[{i}]") for i in range(n)}), n, 'each stacked member opens its own menu')
       # iv. Inside the project form's member list (a modal dialog) the avatar keeps the browser's menu too.
       self.open_edit_project(chrome, self.board.project_id)
       member = "document.querySelector('#pf-members [data-agent-avatar-id]')"

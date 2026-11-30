@@ -254,14 +254,24 @@ function renderBody(text, opts) {
   return frag;
 }
 
-function avatar(p, size, opts) {
-  const el = MOD.av ? MOD.av.el(p, size, opts || {})
-    : h('span', { class: 'avatar avatar-' + (size || 'md') + (opts && opts.shape === 'square' ? ' is-square' : ''),
-      'aria-hidden': 'true' }, (p && (p.display_name || p.handle) || '?').slice(0, 1).toUpperCase());
-  // An agent's avatar anywhere on the board opens its agent menu on right-click (William's request).
-  // Project people carry no kind, so tag every non-owner avatar; the right-click resolves it against admitted agents.
+// An agent's avatar anywhere on the board opens its agent menu on right-click (William's request, Task #32).
+// Project people carry no kind, so tag every non-owner avatar; the right-click resolves it against admitted agents.
+function tagAgentAvatar(el, p) {
   if (p && p.kind !== 'owner' && p.id != null && el && el.setAttribute) el.setAttribute('data-agent-avatar-id', String(p.id));
   return el;
+}
+
+function avatar(p, size, opts) {
+  return tagAgentAvatar(MOD.av ? MOD.av.el(p, size, opts || {})
+    : h('span', { class: 'avatar avatar-' + (size || 'md') + (opts && opts.shape === 'square' ? ' is-square' : ''),
+      'aria-hidden': 'true' }, (p && (p.display_name || p.handle) || '?').slice(0, 1).toUpperCase()), p);
+}
+
+// LyraAvatar.stack() draws the first two people in order; tag each, so either one opens its own agent menu.
+function avatarStack(people, size) {
+  const wrap = MOD.av.stack(people, size);
+  Array.from(wrap.children).forEach((c, i) => tagAgentAvatar(c, (people || [])[i]));
+  return wrap;
 }
 
 // Task #24: a project's avatar is a rounded square (people stay round). Until the owner picks one it shows
@@ -1861,8 +1871,13 @@ function openAgentMenu(ev, a, anchor) {
       onclick: () => { closeAgentMenu(false); openAvatarDialog(a); } }, h('span', { class: 'ctx-label', text: 'Edit name & avatar…' })),
     h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'message',
       onclick: () => { closeAgentMenu(false); openWith(a); } }, h('span', { class: 'ctx-label', text: `Message ${a.display_name}` })));
-  // Escape returns focus to what opened the menu (a message row, a project card), else to the agent's card.
-  const back = anchor && anchor.closest('button, a[href], input, select, textarea, [tabindex]');
+  // Escape returns focus to what opened the menu: its nearest focusable (a message row, a project card), else its
+  // header region (a chat or project header, focusable by script only). The agent's card is the last fallback.
+  let back = anchor && anchor.closest('button, a[href], input, select, textarea, [tabindex]');
+  if (anchor && !back) {
+    back = anchor.closest('#conv-header, .proj-head');
+    if (back && !back.hasAttribute('tabindex')) back.setAttribute('tabindex', '-1');
+  }
   S.agentMenu = { agent: a, back: back || null };
   menu.hidden = false;
   const x = fromKeys ? r.left + 24 : ev.clientX;
@@ -2426,7 +2441,7 @@ function convRow(c, opts) {
   const active = S.conv && S.conv.id === c.id;
   const unread = B.ownerUnread(c);
   const lead = c.kind === 'project' ? projectAvatar(convProject(c), 'md')
-    : group ? groupTile(c.kind, o.child ? 'sm' : null) : c.kind === 'agent_agent' && MOD.av ? MOD.av.stack(agents, 'xs')
+    : group ? groupTile(c.kind, o.child ? 'sm' : null) : c.kind === 'agent_agent' && MOD.av ? avatarStack(agents, 'xs')
       : avatar(agents[0] || {}, 'md', { status: null, consul });
   const dm = c.kind === 'owner_agent';
   const menu = dm || group;                    // DMs, project and task chats: right-click to hide
@@ -3520,7 +3535,7 @@ function renderThreadHeader() {
   head.append(back);
   if (S.conv.kind === 'agent_agent') {
     const agents = convAgents(S.conv);
-    head.append(MOD.av ? MOD.av.stack(agents, 'sm') : null,
+    head.append(MOD.av ? avatarStack(agents, 'sm') : null,
       h('div', { class: 'conv-who' },
         h('div', { class: 'who-name' }, h('span', { text: agents.map((a) => a.display_name).join(' and ') })),
         h('div', { class: 'who-sub', text: 'DM between agents, read only' })), searchToggle());
@@ -3541,7 +3556,7 @@ function renderThreadHeader() {
           g.task ? h('span', { class: 'pill ' + taskStatusCls(g.task.status), text: stateLabel(TASK_STATES, g.task.status) }) : null),
         h('div', { class: 'who-sub', text: `${where.join(', ')}, ${n} member${n === 1 ? '' : 's'}` })),
       MOD.av ? h('span', { class: 'group-stack', title: g.members.map((m) => m.display_name).join(', ') },
-        MOD.av.stack(g.members.slice(0, 5), 'sm')) : null, searchToggle());
+        avatarStack(g.members.slice(0, 5), 'sm')) : null, searchToggle());
     return;
   }
   const a = recipientAgent();
