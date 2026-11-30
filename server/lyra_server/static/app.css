@@ -765,6 +765,17 @@ html[data-kb="1"] .layout { padding-top: .35rem; padding-bottom: 0; }
 html[data-kb="1"] .conv-view { border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom-width: 0; }
 html[data-kb="1"] .composer { padding-bottom: .45rem; }
 html[data-kb="1"] .composer textarea { max-height: min(120px, calc(var(--app-h, 100dvh) * .28)); }
+/* A short keyboard (a phone in landscape): the header gives way so the composer and its Send always fit.
+   Compact (under 260 px): a one-line header and a one-line textarea. Minimal (under 190 px): no chat header. */
+html[data-kb-fit] .layout { padding-top: 0; }
+html[data-kb-fit] .composer { padding-top: .3rem; padding-bottom: .3rem; gap: .25rem; }
+html[data-kb-fit] .composer textarea { max-height: 40px; }
+html[data-kb-fit] .draft-hint { display: none; }
+html[data-kb-fit="compact"] .conv-header { min-height: 0; padding-top: .1rem; padding-bottom: .1rem; gap: .45rem; }
+html[data-kb-fit="compact"] .conv-header .who-sub { display: none; }
+html[data-kb-fit="compact"] .conv-header .avatar-md { width: 26px; height: 26px; font-size: 11px; }
+html[data-kb-fit="compact"] .conv-back { min-height: 40px; }
+html[data-kb-fit="minimal"] .conv-header { display: none; }
 
 /* ============================================================================
    7. Projects

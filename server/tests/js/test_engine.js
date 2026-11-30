@@ -1038,6 +1038,12 @@
     assert.ok(!vs({ touch: true, scale: 1, innerH: 844, baseH: 844, vvH: 844 - 55 }).kb, 'the same shortfall without focus is not a keyboard');
     assert.ok(!vs({ touch: true, scale: 1, innerH: 844, baseH: 844, vvH: 844 - 20, focused: true }).kb, 'small changes still do not count');
     assert.ok(!vs({ touch: false, scale: 1, innerH: 900, baseH: 900, vvH: 820, focused: true }).kb, 'never on a desktop');
+    // QA (Task #13): an Android-style resize shrinks the layout too; measured against it, never a keyboard.
+    assert.ok(!vs({ touch: true, scale: 1, innerH: 510, baseH: 510, vvH: 510, focused: true }).kb, 'both viewports at 510');
+    // A short keyboard (landscape): the header gives way before the composer does.
+    assert.deep([360, 260, 259, 230, 190, 189, 175, 155].map(LB.keyboardFit),
+      ['full', 'full', 'compact', 'compact', 'compact', 'minimal', 'minimal', 'minimal']);
+    assert.ok(LB.keyboardFit(0) === 'full' && LB.keyboardFit(null) === 'full' && LB.keyboardFit(NaN) === 'full');
   });
 
   test('board: message search paths, snippet marks and the Tab rule', function () {

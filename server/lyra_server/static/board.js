@@ -652,17 +652,27 @@
     return o.vvHeight < o.innerHeight * KEYBOARD_RATIO;
   }
 
-  // The whole keyboard layout in one pure step (review: toolbar collapse, zoom, rotation; focused: a text
-  // field has focus, so a hardware keyboard's shortcut bar counts). innerH is
-  // the live window height, baseH the stable layout height seen while no field had focus (Safari's
-  // toolbar moves innerHeight by 50 to 80 px, so the larger of the two is the reference), vvH and vvTop
-  // the visual viewport. Returns { kb, appH, appTop }: the app's height and top while kb is true.
+  // The whole keyboard layout in one pure step (zoom, rotation; focused: a text field has focus, so a
+  // hardware keyboard's shortcut bar counts). innerH is the live window height and baseH the current
+  // layout height (documentElement.clientHeight); the larger of the two is the reference. Safari's
+  // toolbar moves innerHeight and the visual viewport together, and Android resizes both, so neither
+  // ever reads as a keyboard. vvH and vvTop are the visual viewport. Returns { kb, appH, appTop }.
   function viewportState(v) {
     var o = v || {};
     var base = Math.max(o.innerH || 0, o.baseH || 0);
     var kb = keyboardOpen({ coarse: !!o.touch, scale: o.scale, vvHeight: o.vvH, innerHeight: base, focused: !!o.focused });
     return kb ? { kb: true, appH: Math.round(o.vvH), appTop: Math.max(0, Math.round(o.vvTop || 0)) }
               : { kb: false, appH: null, appTop: null };
+  }
+
+  // How much of a chat fits above a short keyboard (a phone in landscape, QA on Task #13): 'full' keeps
+  // the header; 'compact' (under 260 px) a one-line header and a one-line textarea; 'minimal' (under
+  // 190 px) drops the chat header so the composer, and its Send, always fit.
+  var KB_COMPACT = 260;
+  var KB_MINIMAL = 190;
+  function keyboardFit(appH) {
+    if (!(appH > 0)) return 'full';
+    return appH < KB_MINIMAL ? 'minimal' : appH < KB_COMPACT ? 'compact' : 'full';
   }
 
   // A Map used as an LRU: reading an entry makes it the newest; putting past the size drops the oldest.
@@ -1104,6 +1114,7 @@
     CACHE: CACHE,
     keyboardOpen: keyboardOpen,
     viewportState: viewportState,
+    keyboardFit: keyboardFit,
     MODEL_PENDING: MODEL_PENDING,
     modelCatalog: modelCatalog,
     modelControl: modelControl,

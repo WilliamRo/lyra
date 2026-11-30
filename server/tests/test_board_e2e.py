@@ -902,6 +902,83 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def _open_dario_focused(self, chrome):
+    chrome.navigate(self.proxy.base + '/')
+    chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                    timeout=20)
+    chrome.eval("[...document.querySelectorAll('.conv-row')].find((r) => r.querySelector('.conv-title span').textContent"
+                " === 'Dario').querySelector('.conv-main').click(), true")
+    chrome.wait_for("!document.getElementById('composer').hidden && document.getElementById('compose-body').offsetParent !== null",
+                    timeout=10)
+    chrome.eval("document.getElementById('compose-body').focus(), true")
+    chrome.send('Input.insertText', {'text': 'draft'})
+
+  def test_phone_landscape_short_keyboard_keeps_send_whole(self):
+    # QA on Task #13: rotated to 844 x 390 with the keyboard open, only 230, 175 or 155 px stay visible.
+    # The header gives way (compact under 260 px, gone under 190 px); the composer and its Send always fit.
+    chrome = Chrome().open_page(844, 390, mobile=True, dpr=2)
+    try:
+      self._open_dario_focused(chrome)
+      for vh, fit in ((230, 'compact'), (175, 'minimal'), (155, 'minimal')):
+        with self.subTest(visible=vh):
+          chrome.eval(f"""(() => {{ const vv = window.visualViewport;
+            Object.defineProperty(vv, 'height', {{ configurable: true, get: () => {vh} }});
+            Object.defineProperty(vv, 'offsetTop', {{ configurable: true, get: () => 0 }});
+            vv.dispatchEvent(new Event('resize')); return true; }})()""")
+          chrome.wait_for(f"document.documentElement.dataset.kbFit === '{fit}' && "
+                          f"Math.abs(document.getElementById('app').getBoundingClientRect().height - {vh}) < 1", timeout=3)
+          time.sleep(0.2)
+          geo = chrome.eval("""(() => { const r = (el) => el.getBoundingClientRect();
+            const send = document.getElementById('compose-send'), s = r(send), head = document.getElementById('conv-header');
+            const hit = document.elementFromPoint(s.left + s.width / 2, s.top + s.height / 2);
+            return { appH: r(document.getElementById('app')).height, comp: r(document.getElementById('composer')).bottom,
+                     sTop: s.top, sBottom: s.bottom, sH: s.height, hit: !!hit && (hit === send || send.contains(hit)),
+                     headShown: head.offsetParent !== null && r(head).height > 0, headH: r(head).height,
+                     ta: r(document.getElementById('compose-body')).height,
+                     msgs: r(document.getElementById('messages')).height }; })()""")
+          self.assertLessEqual(geo['comp'], geo['appH'] + 1, 'the composer ends inside the visible area')
+          self.assertGreaterEqual(geo['sTop'], 0)
+          self.assertLessEqual(geo['sBottom'], geo['appH'] + 1, 'Send is wholly visible')
+          self.assertGreaterEqual(geo['sH'], 44, 'Send keeps its touch size')
+          self.assertTrue(geo['hit'], "a tap at Send's centre reaches Send")
+          self.assertLessEqual(geo['ta'], 41, 'one line of text while the keyboard is short')
+          self.assertGreaterEqual(geo['msgs'], 0)
+          if fit == 'compact':
+            self.assertTrue(geo['headShown'], 'the compact header stays (with Back)')
+            self.assertLessEqual(geo['headH'], 48, 'one line, no subtitle')
+          else:
+            self.assertFalse(geo['headShown'], 'under 190 px the chat header gives way')
+      chrome.eval("""(() => { const vv = window.visualViewport; delete vv.height; delete vv.offsetTop;
+        vv.dispatchEvent(new Event('resize')); return true; })()""")
+      chrome.wait_for("!document.documentElement.dataset.kb && !document.documentElement.dataset.kbFit", timeout=3)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_android_style_resize_never_enters_the_keyboard_state(self):
+    # QA on Task #13: Android (interactive-widget=resizes-content) shrinks the layout and the visual
+    # viewport together. Typing at 390 x 844, then resized to 390 x 510: no keyboard state, and the
+    # top bar stays; the same once it is back at 844.
+    chrome = Chrome().open_page(390, 844, mobile=True, dpr=2)
+    try:
+      self._open_dario_focused(chrome)
+      for height in (510, 844):
+        with self.subTest(height=height):
+          chrome.send('Emulation.setDeviceMetricsOverride', {'width': 390, 'height': height, 'deviceScaleFactor': 2, 'mobile': True})
+          chrome.wait_for(f"window.innerHeight === {height} && Math.round(window.visualViewport.height) === {height}", timeout=5)
+          time.sleep(0.5)                       # past the focus re-check (320 ms)
+          out = chrome.eval("""(() => ({ kb: document.documentElement.dataset.kb || null,
+            focused: document.activeElement && document.activeElement.id,
+            top: (() => { const t = document.querySelector('.topbar'); return t.offsetParent !== null && t.getBoundingClientRect().height > 0; })(),
+            comp: document.getElementById('composer').getBoundingClientRect().bottom }))()""")
+          self.assertIsNone(out['kb'], 'both viewports resized together: not a keyboard')
+          self.assertEqual(out['focused'], 'compose-body')
+          self.assertTrue(out['top'], 'global navigation stays')
+          self.assertLessEqual(out['comp'], height + 1)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
   def test_desktop_never_enters_the_keyboard_state(self):
     chrome = Chrome().open_page(1440, 900)
     try:
@@ -1806,10 +1883,11 @@ class WiredBoardTests(unittest.TestCase):
                    # Stage 5F
                    'desktop-task-current-work', 'desktop-task-history', 'phone360-task-history',
                    # Stage 5G
-                   'mobile-composer', 'mobile-composer-keyboard', 'phone430-composer', 'phone430-composer-keyboard'):
+                   'mobile-composer', 'mobile-composer-keyboard', 'phone430-composer', 'phone430-composer-keyboard',
+                   'landscape-composer-keyboard'):
         self.assertIn(f'{view}-{theme}.png', names)
     self.assertIn('favicon-sizes.png', names)
-    self.assertEqual(len(paths), 125)
+    self.assertEqual(len(paths), 127)
     for p in paths:
       data = Path(p).read_bytes()
       self.assertTrue(data.startswith(b'\x89PNG') and len(data) > 10_000, p)
@@ -1820,6 +1898,8 @@ class WiredBoardTests(unittest.TestCase):
         self.assertEqual(size, (720, 1560), p)
       if 'phone430' in Path(p).name:  # 430x932 CSS px at DPR 2
         self.assertEqual(size, (860, 1864), p)
+      if 'landscape' in Path(p).name:  # 844x390 CSS px at DPR 2
+        self.assertEqual(size, (1688, 780), p)
 
 
 if __name__ == '__main__':

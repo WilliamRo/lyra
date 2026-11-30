@@ -4023,7 +4023,7 @@ function saveDraft() {
 
 // Never measures a hidden composer: a hidden textarea reads 0 and would collapse a grown draft.
 // Stage 5G keyboard state (see syncKeyboard below).
-const KB = { open: false, frame: 0, base: 0, coarse: window.matchMedia('(pointer: coarse)') };
+const KB = { open: false, frame: 0, coarse: window.matchMedia('(pointer: coarse)') };
 
 function autoGrow() {
   const comp = $('composer');
@@ -4031,7 +4031,8 @@ function autoGrow() {
   const el = $('compose-body');
   const vv = window.visualViewport;
   // With the soft keyboard open (Stage 5G) the textarea stays small, so the thread keeps its room.
-  const cap = KB.open && vv ? Math.min(120, vv.height * 0.28) : Math.min(220, window.innerHeight * 0.32);
+  const short = KB.open && document.documentElement.dataset.kbFit;    // a short keyboard: one line, then scroll
+  const cap = short ? 40 : KB.open && vv ? Math.min(120, vv.height * 0.28) : Math.min(220, window.innerHeight * 0.32);
   if (!B.growTextarea(el, cap, 40)) return;
   $('pane-chats').style.setProperty('--composer-h', comp.offsetHeight + 'px');
 }
@@ -4057,14 +4058,13 @@ function syncKeyboard() {
   const box = $('messages');
   const ae = document.activeElement;
   const typing = !!(ae && ae.matches && ae.matches('input, textarea, [contenteditable="true"]'));
+  // The current layout height is the reference (QA on Task #13): with an Android-style resize the layout
+  // and the visual viewport shrink together, so that is never a keyboard. iOS keeps the layout tall.
   const layoutH = Math.max(window.innerHeight, root.clientHeight);
-  // The reference height: fresh while nothing is focused (it follows rotation and the toolbar), and
-  // never lower while typing (iOS may report a shorter innerHeight once the keyboard is up).
-  KB.base = typing ? Math.max(KB.base || 0, layoutH) : layoutH;
   const stick = box.clientHeight > 0 && nearBottom(box);      // keep the reader at the end if they were there
   const scrolled = (document.scrollingElement || root).scrollTop > 0;
   const read = () => B.viewportState({ touch: KB.coarse.matches, scale: vv && vv.scale, innerH: window.innerHeight,
-    baseH: KB.base, vvH: vv && vv.height, vvTop: vv && vv.offsetTop, focused: typing });
+    baseH: layoutH, vvH: vv && vv.height, vvTop: vv && vv.offsetTop, focused: typing });
   let state = vv ? read() : { kb: false };
   if (state.kb && scrolled) {                                 // undo the page scroll iOS adds on focus first,
     window.scrollTo(0, 0);                                    // then read the viewport again (no double offset)
@@ -4074,8 +4074,12 @@ function syncKeyboard() {
     root.style.setProperty('--app-h', state.appH + 'px');
     root.style.setProperty('--app-top', state.appTop + 'px');
     if (root.dataset.kb !== '1') root.dataset.kb = '1';
+    const fit = B.keyboardFit(state.appH);
+    if (fit === 'full') delete root.dataset.kbFit;
+    else if (root.dataset.kbFit !== fit) root.dataset.kbFit = fit;
   } else if (KB.open) {
     delete root.dataset.kb;
+    delete root.dataset.kbFit;
     root.style.removeProperty('--app-h');
     root.style.removeProperty('--app-top');
     if (scrolled) window.scrollTo(0, 0);                      // iOS can leave the page scrolled after closing
@@ -4094,7 +4098,7 @@ if (window.visualViewport) {
   window.visualViewport.addEventListener('resize', scheduleKeyboard);
   window.visualViewport.addEventListener('scroll', scheduleKeyboard);
 }
-window.addEventListener('orientationchange', () => { KB.base = 0; scheduleKeyboard(); setTimeout(scheduleKeyboard, 320); });
+window.addEventListener('orientationchange', () => { scheduleKeyboard(); setTimeout(scheduleKeyboard, 320); });
 // The keyboard animates in after focus and out after blur: check now and once it has settled.
 for (const type of ['focusin', 'focusout']) {
   document.addEventListener(type, (ev) => {
