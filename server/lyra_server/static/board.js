@@ -75,6 +75,7 @@
 //   LyraBoard.roleTag(role)              -> { cls, text } for the Consul (gold) or a Senator (neutral), else null
 //   LyraBoard.tierLabel(role)            -> "Member", "Senator", ... ('' for anything else)
 //   LyraBoard.rolePolicies(raw)          -> one entry per tier in ladder order, empty text when missing
+//   LyraBoard.textLength(s)              -> length in code points, as the server counts it
 //   LyraBoard.policyProblem(info, charter) -> '' or why Save cannot send
 //   LyraBoard.policyDirty(draft, saved) / policySync(draft, base, incoming) -> an edit survives live updates
 //   LyraBoard.senatorRoster(senators) / senatorCandidates(agents) -> the Senators block's lists
@@ -724,6 +725,9 @@
     });
   }
 
+  // Code points, like Python's len(): an emoji counts once, not as two UTF-16 units.
+  function textLength(s) { return Array.from(String(s == null ? '' : s)).length; }
+
   function policyProblem(info, charter) {
     var parts = [['Info', info], ['Charter', charter]];
     for (var i = 0; i < parts.length; i++) {
@@ -1232,6 +1236,7 @@
     keyboardFit: keyboardFit,
     ROLE_TIERS: ROLE_TIERS,
     POLICY_MAX: POLICY_MAX,
+    textLength: textLength,
     roleTag: roleTag,
     tierLabel: tierLabel,
     rolePolicies: rolePolicies,
