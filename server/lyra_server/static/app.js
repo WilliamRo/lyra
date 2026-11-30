@@ -5744,6 +5744,7 @@ function listRow(...kids) { return h('div', { class: 'list-row' }, ...kids); }
 function renderSenate() {
   if (!S.board) return;
   renderSenateTabs();
+  syncGovNav();
   renderConsul();
   renderSenators();
   renderRoles();
@@ -5784,6 +5785,98 @@ function setSenateTab(tab, focus) {
 }
 
 document.querySelectorAll('.senate-tab').forEach((b) => b.addEventListener('click', () => setSenateTab(b.dataset.senateTab)));
+
+// --- Governance navigation (Task #31) ----------------------------------------------------------
+// William (#1571): a quiet table of contents beside the Governance sections (a sticky jump bar below 960 px),
+// built from the sections' h2s, so a new section joins on its own. The section at the reading line (a
+// third down the pane, at most 160 px) is current, with aria-current="location"; at the very bottom the last
+// one is. A click scrolls to the section (no smooth scrolling under reduced motion) and moves focus to its
+// heading; a section picked that way stays current even when it is too short to reach the reading line,
+// until the reader scrolls by themselves.
+const GOV = { links: [], key: '', io: null, pinned: null, current: null };
+const mqReduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+function govSections() {
+  return Array.from(document.querySelectorAll('#senate-governance > .gov-body > section.admin-section'))
+    .filter((sec) => !sec.hidden && sec.querySelector(':scope > h2'));
+}
+
+function syncGovNav() {
+  const secs = govSections();
+  const key = secs.map((sec) => sec.querySelector(':scope > h2').id + '=' + sec.querySelector(':scope > h2').textContent.trim()).join('|');
+  if (key === GOV.key) { markGovCurrent(); return; }
+  GOV.key = key;
+  GOV.current = null;
+  const list = clear($('gov-nav-list'));
+  GOV.links = secs.map((sec, i) => {
+    const h2 = sec.querySelector(':scope > h2');
+    if (!h2.id) h2.id = 'gov-section-' + (i + 1);
+    h2.setAttribute('tabindex', '-1');                    // the link's focus target
+    const a = h('a', { class: 'gov-link', href: '#' + h2.id, 'data-section': h2.id, text: h2.textContent.trim(),
+      onclick: (ev) => { ev.preventDefault(); goToGovSection(entry); } });
+    const entry = { sec, h2, a };
+    list.append(h('li', {}, a));
+    return entry;
+  });
+  if (GOV.io) GOV.io.disconnect();
+  if ('IntersectionObserver' in window) {
+    GOV.io = new IntersectionObserver(() => markGovCurrent(), { root: $('pane-senate'), threshold: [0, 0.25, 0.5, 0.75, 1] });
+    GOV.links.forEach((l) => GOV.io.observe(l.sec));
+  }
+  markGovCurrent();
+}
+
+function markGovCurrent() {
+  const pane = $('pane-senate');
+  if (!GOV.links.length || $('senate-governance').hidden || !pane.getClientRects().length) return;
+  const box = pane.getBoundingClientRect();
+  const line = box.top + Math.min(160, pane.clientHeight / 3);
+  let cur = GOV.links[0];
+  for (const l of GOV.links) if (l.sec.getBoundingClientRect().top <= line) cur = l;
+  if (pane.scrollTop > 0 && pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 2) cur = GOV.links[GOV.links.length - 1];
+  const pin = GOV.pinned;
+  if (pin) {
+    const r = pin.sec.getBoundingClientRect();
+    if (r.bottom > box.top && r.top < box.bottom) cur = pin;          // the picked section is on screen
+    else GOV.pinned = null;
+  }
+  for (const l of GOV.links) {
+    if (l === cur) l.a.setAttribute('aria-current', 'location');
+    else l.a.removeAttribute('aria-current');
+  }
+  // On the phone bar, a newly current link scrolls into view. Only on a change: a board refresh re-marks the
+  // same section and must not pull back a bar the reader is swiping through.
+  const changed = GOV.current !== cur.h2.id;
+  GOV.current = cur.h2.id;
+  const list = $('gov-nav-list');
+  if (changed && list.scrollWidth > list.clientWidth + 1) {
+    const lr = list.getBoundingClientRect(); const ar = cur.a.getBoundingClientRect();
+    if (ar.left < lr.left) list.scrollLeft -= lr.left - ar.left + 12;
+    else if (ar.right > lr.right) list.scrollLeft += ar.right - lr.right + 12;
+  }
+}
+
+function goToGovSection(entry) {
+  GOV.pinned = entry;
+  entry.sec.scrollIntoView({ block: 'start', behavior: mqReduceMotion.matches ? 'auto' : 'smooth' });
+  entry.h2.focus({ preventScroll: true });
+  markGovCurrent();
+}
+
+// The reader scrolling by themselves releases a picked section.
+['wheel', 'touchstart', 'keydown'].forEach((type) => $('pane-senate').addEventListener(type, (ev) => {
+  if (type === 'keydown' && !['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(ev.key)) return;
+  GOV.pinned = null;
+}, { passive: true }));
+// The observer catches sections entering and leaving (and the pane being shown); scrolling within a tall
+// section crosses no threshold, so a scroll also re-marks it, once per frame.
+let govFrame = 0;
+$('pane-senate').addEventListener('scroll', () => {
+  if (govFrame) return;
+  govFrame = requestAnimationFrame(() => { govFrame = 0; markGovCurrent(); });
+}, { passive: true });
+window.addEventListener('resize', () => markGovCurrent());
+syncGovNav();
 document.querySelector('.senate-tabs').addEventListener('keydown', (ev) => {
   const tabs = Array.from(document.querySelectorAll('.senate-tab:not([hidden])'));
   const at = tabs.findIndex((t) => t.dataset.senateTab === senateTab());

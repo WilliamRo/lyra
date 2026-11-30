@@ -97,20 +97,20 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['overflow'], [], 'elements crossing their containers')
 
   def test_desktop_board_light(self):
-    self.check(self.run_probe(1440, 900), 'desktop', 108)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 3 Stage 5C + 7 Stage 5E + 4 Stage 5D + 1 reset countdown + 1 Task #21 + 2 agent work + 2 Task #24 + 1 Task #26
+    self.check(self.run_probe(1440, 900), 'desktop', 109)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 3 Stage 5C + 7 Stage 5E + 4 Stage 5D + 1 reset countdown + 1 Task #21 + 2 agent work + 2 Task #24 + 1 Task #26 + 1 Task #31
 
   def test_desktop_board_dark(self):
-    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 108, theme='dark')
+    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 109, theme='dark')
 
   def test_phone_board_light(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2)
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 19)                                   # 17 + 1 Task #24 + 1 Task #26
+    self.check(r, 'mobile', 20)                                   # 17 + 1 Task #24 + 1 Task #26 + 1 Task #31
 
   def test_phone_board_dark(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2, theme='dark')
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 19, theme='dark')
+    self.check(r, 'mobile', 20, theme='dark')
 
   def test_initial_load_reads_board_then_conversations_then_events(self):
     # The SSE cursor comes from /board; /conversations must be read after it and the stream opened
@@ -696,6 +696,62 @@ class WiredBoardTests(unittest.TestCase):
           time.sleep(0.8)                              # whatever the release sends, focus stays on the tab
           self.assertTrue(chrome.eval(on_tab), 'focus is back on Chats after the finger lifts')
           self.assertFalse(chrome.eval(menu_open))
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_governance_jump_bar_fits_a_360_px_phone_and_jumps_without_motion_when_reduced(self):
+    """Task #31 on a 360 px phone with reduced motion and real taps: the Governance jump bar fits with 44 px
+    links and scrolls sideways; a tap jumps at once (no smooth scrolling) to the section, focuses its heading,
+    marks the link current and keeps it in view on the bar."""
+    chrome = Chrome().open_page(360, 780, mobile=True, dpr=2)
+    try:
+      chrome.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-reduced-motion', 'value': 'reduce'}]})
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("!document.getElementById('main').hidden && document.querySelectorAll('.conv-row').length >= 5", timeout=20)
+      chrome.eval("document.querySelector('[data-tab=\"senate\"]').click(), true")
+      chrome.wait_for("document.querySelectorAll('#gov-nav .gov-link').length >= 7", timeout=5)
+      fit = json.loads(chrome.eval("""JSON.stringify((() => {
+        const bar = document.getElementById('gov-nav-list'); const nav = document.getElementById('gov-nav').getBoundingClientRect();
+        return { left: nav.left, right: nav.right, scrolls: bar.scrollWidth > bar.clientWidth,
+                 heights: [...bar.querySelectorAll('.gov-link')].map((a) => a.getBoundingClientRect().height),
+                 page: document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1 }; })())"""))
+      self.assertTrue(fit['left'] >= 0 and fit['right'] <= 360, fit)
+      self.assertTrue(fit['scrolls'], 'the bar scrolls sideways')
+      self.assertTrue(all(hh >= 43.5 for hh in fit['heights']), fit['heights'])
+      self.assertTrue(fit['page'], 'no page overflow')
+      # Review: the pane itself must not scroll sideways (3 px from the bar at 390, 8 px from Storage at 360).
+      for width in (360, 390):
+        chrome.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': 780, 'deviceScaleFactor': 2, 'mobile': True})
+        time.sleep(0.3)
+        pane = json.loads(chrome.eval("JSON.stringify((() => { const p = document.getElementById('pane-senate');"
+                                      " return [p.scrollWidth, p.clientWidth]; })())"))
+        self.assertLessEqual(pane[0], pane[1] + 1, f'{width} px: the Senate pane scrolls sideways {pane}')
+      chrome.send('Emulation.setDeviceMetricsOverride', {'width': 360, 'height': 780, 'deviceScaleFactor': 2, 'mobile': True})
+      time.sleep(0.3)
+      # Bring "Lyra Server Storage" into view on the bar, then tap it.
+      # The first mark (when the pane shows) brings "The Senate" into view; swipe only after it.
+      chrome.wait_for("!!document.querySelector('#gov-nav [aria-current=\"location\"]')", timeout=3)
+      time.sleep(0.3)
+      chrome.eval("document.getElementById('gov-nav-list').scrollLeft = 1e6, true")
+      # A board refresh while the reader swipes must not pull the bar back to the current link.
+      chrome.eval("typeof renderSenate === 'function' && renderSenate(), true")   # a classic script: a global function
+      time.sleep(0.6)
+      self.assertGreater(chrome.eval("document.getElementById('gov-nav-list').scrollLeft"), 0, 'the swiped bar stays put')
+      pt = chrome.eval("""(() => { const a = document.querySelector('#gov-nav .gov-link[data-section="storage-title"]');
+        const r = a.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()""")
+      chrome.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [pt]})
+      chrome.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+      chrome.wait_for("document.activeElement && document.activeElement.id === 'storage-title'", timeout=3)
+      # Reduced motion: the jump is immediate, so the heading is already near the top of the pane.
+      top = chrome.eval("Math.round(document.getElementById('storage-title').getBoundingClientRect().top"
+                        " - document.getElementById('pane-senate').getBoundingClientRect().top)")
+      at_bottom = chrome.eval("(() => { const p = document.getElementById('pane-senate'); return p.scrollTop + p.clientHeight >= p.scrollHeight - 2; })()")
+      self.assertTrue(top < 140 or at_bottom, f'the heading is at the top (or the pane at its end): {top}')
+      self.assertEqual(chrome.eval("document.querySelector('#gov-nav [aria-current=\"location\"]').dataset.section"), 'storage-title')
+      self.assertTrue(chrome.eval("""(() => { const bar = document.getElementById('gov-nav-list').getBoundingClientRect();
+        const a = document.querySelector('#gov-nav [aria-current]').getBoundingClientRect();
+        return a.left >= bar.left - 1 && a.right <= bar.right + 1; })()"""), 'the current link is in view')
       self.assertEqual(chrome.console_problems(), [])
     finally:
       chrome.close()

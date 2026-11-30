@@ -197,6 +197,9 @@
                     aria-controls="senate-servers" aria-selected="false" tabindex="-1" hidden>Servers</button>
           </div>
           <div id="senate-governance" class="senate-panel" role="tabpanel" aria-labelledby="senate-tab-governance">
+          <!-- Task #31: a table of contents built from the sections' h2s (a sticky jump bar on phones). -->
+          <nav id="gov-nav" class="gov-nav" aria-label="Governance sections"><ul id="gov-nav-list" class="gov-nav-list"></ul></nav>
+          <div class="gov-body">
           <section class="admin-section" aria-labelledby="senate-title">
             <h2 id="senate-title" class="pane-title">The Senate</h2>
             <p class="muted lede">At most one admitted agent holds the office of Consul. Only the Owner may appoint or dismiss the Consul. The Consul may issue one-time agent invites with a recorded reason.</p>
@@ -308,6 +311,7 @@
             <p id="storage-result" class="muted note" aria-live="polite"></p>
             <p id="storage-error" class="error" role="alert"></p>
           </section>
+          </div>
           </div>
 
           <div id="senate-servers" class="senate-panel" role="tabpanel" aria-labelledby="senate-tab-servers" hidden>
