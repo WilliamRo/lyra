@@ -2162,6 +2162,11 @@ class WiredBoardTests(unittest.TestCase):
     for body in ('A: see #%d for the numbers.' % target, 'Filler between the two pointers.',
                  'More filler so the pointers sit apart.', 'B: and again, #%d.' % target):
       kimi.call('POST', f'/api/v1/conversations/{conv}/messages', {'body': body})
+    # Sama's review: a question card's text field (a finger-focused input counts as :focus-visible), then a link
+    # in the next bubble.
+    card = {'title': 'Quick check', 'questions': [{'id': 'note', 'label': 'Anything to add?', 'type': 'text'}]}
+    kimi.call('POST', f'/api/v1/conversations/{conv}/messages', {'body': '```lyra-questions\n' + json.dumps(card) + '\n```'})
+    kimi.call('POST', f'/api/v1/conversations/{conv}/messages', {'body': 'C: right after the card, #%d.' % target})
     chrome = Chrome().open_page(390, 844, mobile=True, dpr=2)
     def tap(x, y):
       chrome.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y}]})
@@ -2175,7 +2180,7 @@ class WiredBoardTests(unittest.TestCase):
     try:
       chrome.navigate(self.proxy.base + '/')
       chrome.wait_for("!document.getElementById('main').hidden && document.querySelectorAll('.conv-row').length >= 5", timeout=20)
-      self.open_chat(chrome, 'Kimi', f"{links}.length === 2")
+      self.open_chat(chrome, 'Kimi', f"{links}.length === 3")
       chrome.eval("window.__clicks = []; document.addEventListener('click', (e) => window.__clicks.push("
                   "e.target.closest('.md-msg-ref') ? 'link' : (e.target.closest('.msg') ? 'bubble' : 'other')), true); true")
       for n in range(2):
@@ -2188,6 +2193,18 @@ class WiredBoardTests(unittest.TestCase):
           self.assertEqual(chrome.eval("window.__clicks.slice()"), ['link'], f'round {n + 1}, link {"AB"[which]} was followed')
           self.assertEqual(chrome.eval(shown), 0, 'a link tap opens no actions row')
           time.sleep(0.8)
+      # Input, then link (Sama's review): tap the question card's text field, then link C in the next bubble.
+      field = "document.querySelector('#messages .md-q-input')"
+      chrome.eval(center.format(field))
+      time.sleep(0.5)
+      tap(*chrome.eval(point.format(field)))
+      chrome.wait_for("document.activeElement && document.activeElement.matches('#messages .md-q-input')", timeout=3)
+      self.assertEqual(chrome.eval(shown), 0, 'a finger-focused text field opens no actions row')
+      chrome.eval("window.__clicks.length = 0, document.querySelectorAll('#messages .is-jump-target').forEach((m) => m.classList.remove('is-jump-target')), true")
+      tap(*chrome.eval(point.format(f"{links}[2]")))
+      chrome.wait_for(jumped, timeout=8)
+      self.assertEqual(chrome.eval("window.__clicks.slice()"), ['link'], 'input, then link C was followed')
+      time.sleep(0.6)
       # A tap on a bubble itself still shows its actions.
       tap(*chrome.eval(point.format("[...document.querySelectorAll('#messages .msg .msg-body')].find((x) => /Filler between/.test(x.textContent))")))
       chrome.wait_for(f"{shown} === 1", timeout=3)
