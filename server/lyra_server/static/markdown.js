@@ -50,8 +50,10 @@
   var MSG_REF_RE = /^#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/;
   var MSG_REF_BEFORE = /[A-Za-z0-9_\/&#]/;
   // Task references: the word "task" (any case) and a "#" id, so "#15" alone stays a message reference.
+  // Never inside an @handle or a dotted or hyphenated word: "@task #3" and "@qa-task #3" keep the whole
+  // mention, and their "#3" stays a message reference (the same boundary as MENTION_RE, plus "@").
   var TASK_REF_RE = /^task #([1-9][0-9]{0,5})(?![0-9A-Za-z_])/i;
-  var TASK_REF_BEFORE = /[A-Za-z0-9_]/;
+  var TASK_REF_BEFORE = /[A-Za-z0-9_.@-]/;
 
   // ===========================================================================
   // Stage 1: blocks

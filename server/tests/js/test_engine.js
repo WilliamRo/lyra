@@ -739,6 +739,10 @@
     assert.deep(M.messageRefs('no refs here, only #abc'), []);
     // Task #28: "Task #15" is a task reference, never a message one; a bare "#20" still is.
     assert.deep(M.messageRefs('Task #15 is done, see #20; task #7 and subtask #3'), [20, 3]);
+    // ...but never inside an @handle: "@task #3" and "@qa-task #3" keep "#3" as a message reference (Peter's review).
+    assert.deep(M.messageRefs('@task #3'), [3]);
+    assert.deep(M.messageRefs('@qa-task #3'), [3]);
+    assert.deep(M.messageRefs('ping @dario Task #4 and @task #5'), [5]);
   });
 
   test('board: windowed transcripts merge, page and keep the reader in place', function () {

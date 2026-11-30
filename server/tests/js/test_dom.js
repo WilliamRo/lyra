@@ -677,6 +677,15 @@
     assert.eq(el.querySelector('code.md-code').textContent, 'Task #5');
     tchips[0].click();
     assert.deep([tasks, msgs], [[15], []]);
+    // An @handle that ends in "task" stays a whole mention, and its "#3" stays a message chip (Peter's review).
+    ['@task #3', '@qa-task #3'].forEach(function (line) {
+      var m = stage();
+      var handle = line.split(' ')[0];
+      M.renderInto(m, line, { mentions: ['task', 'qa-task'], onJumpMessage: function () {}, onJumpTask: function () {} });
+      assert.eq(m.querySelector('.md-mention') && m.querySelector('.md-mention').textContent, handle, line + ': whole mention');
+      assert.ok(!m.querySelector('.md-task-ref'), line + ': no task chip');
+      assert.eq(m.querySelector('.md-msg-ref') && m.querySelector('.md-msg-ref').getAttribute('data-msg-id'), '3', line + ': message chip');
+    });
     // Without onJumpTask (previews, excerpts): plain text, and its "#15" is not a message chip either.
     var plain = stage();
     M.renderInto(plain, 'Task #15', { onJumpMessage: function () {} });
