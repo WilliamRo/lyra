@@ -1665,6 +1665,82 @@ class WiredBoardTests(unittest.TestCase):
       chrome.eval("typeof RP === 'object' && (RP.tiers = {}), true")
       chrome.close()
 
+  def test_role_charter_edits_made_while_saving_survive_and_errors_stay_with_their_tier(self):
+    # QA on Task #15 (Dennis): 1. type X, Save, then Backspace while the answer is delayed: the live update
+    # of that save must not bring X back, and the deletion stays to be saved. 2. a conflict whose answer
+    # lands after switching to another tier shows only on the tier that saved.
+    self.require_senate()
+    chrome = Chrome().open_page(1440, 900)
+    path = '/api/v1/senate/roles/senator'
+    charter = "document.getElementById('role-charter').value"
+    def held(p, start):
+      deadline = time.monotonic() + 10
+      while not any(e.get('held') and e['path'] == p for e in self.proxy.qa.log[start:]):
+        self.assertLess(time.monotonic(), deadline, 'never held ' + p)
+        time.sleep(0.05)
+    def server_charter():
+      return {x['role']: x for x in self.board.owner.call('GET', '/api/v1/senate/roles')['role_policies']}['senator']['charter']
+    try:
+      self.open_governance(chrome)
+      chrome.eval("document.querySelector('.role-tab[data-role-tab=\"senator\"]').click(), true")
+      chrome.eval("document.getElementById('role-charter').focus(), true")
+      chrome.send('Input.insertText', {'text': 'X'})
+      chrome.wait_for("!document.getElementById('role-save').disabled", timeout=3)
+      start = len(self.proxy.qa.log)
+      release = self.proxy.qa.hold_next(path, method='PUT')     # applied by the server; the answer waits
+      chrome.eval("document.getElementById('role-save').click(), true")
+      held(path, start)
+      self.assertEqual(server_charter(), 'X')
+      self.assertEqual(chrome.eval("document.getElementById('role-save').textContent"), 'Saving...')
+      chrome.eval("document.getElementById('role-charter').focus(), true")
+      for t in ('rawKeyDown', 'keyUp'):
+        chrome.send('Input.dispatchKeyEvent', {'type': t, 'key': 'Backspace', 'code': 'Backspace', 'windowsVirtualKeyCode': 8,
+                                               'nativeVirtualKeyCode': 8, 'commands': ['deleteBackward'] if t == 'rawKeyDown' else []})
+      chrome.wait_for(f"{charter} === ''", timeout=3)
+      # The live update of that save reaches the board; the field keeps the deletion.
+      chrome.wait_for("B.rolePolicies(S.board.role_policies)[1].charter === 'X'", timeout=8)
+      time.sleep(0.3)
+      self.assertEqual(chrome.eval(charter), '', 'the live update did not take back the Backspace')
+      release.set()
+      chrome.wait_for("document.getElementById('role-status').textContent === 'Senator saved.'", timeout=5)
+      time.sleep(0.3)
+      self.assertEqual(chrome.eval(charter), '', 'nor did the save answer')
+      self.assertFalse(chrome.eval("document.getElementById('role-save').disabled"), 'the deletion is still to be saved')
+      self.assertTrue(chrome.eval("!!document.querySelector('.role-tab[data-role-tab=\"senator\"] .dot')"))
+      chrome.eval("document.getElementById('role-save').click(), true")
+      chrome.wait_for("document.getElementById('role-save').disabled && document.getElementById('role-save').textContent === 'Save'",
+                      timeout=5)
+      self.assertEqual(server_charter(), '')
+      # 2. Another session saves Senator; our older draft is submitted before the board hears of it, and
+      # the refusal lands while Owner is showing.
+      chrome.eval("(() => { const t = document.getElementById('role-charter'); t.value = 'Mine';"
+                  " t.dispatchEvent(new Event('input', { bubbles: true })); return true; })()")
+      start = len(self.proxy.qa.log)
+      board_release = self.proxy.qa.hold_next('/api/v1/board', method='GET')
+      self.board.owner.call('PUT', path, {'info': '', 'charter': 'Theirs'})
+      held('/api/v1/board', start)
+      start = len(self.proxy.qa.log)
+      put_release = self.proxy.qa.hold_next(path, method='PUT')
+      chrome.eval("document.getElementById('role-save').click(), true")
+      held(path, start)
+      chrome.eval("document.querySelector('.role-tab[data-role-tab=\"owner\"]').click(), true")
+      put_release.set()
+      chrome.wait_for("!!RP.tiers.senator && RP.tiers.senator.stale && !RP.tiers.senator.pending", timeout=5)
+      time.sleep(0.2)
+      self.assertEqual(chrome.eval("document.getElementById('role-error').textContent"), '', 'Owner shows no Senator error')
+      self.assertTrue(chrome.eval("document.getElementById('role-stale').hidden"))
+      board_release.set()
+      chrome.eval("document.querySelector('.role-tab[data-role-tab=\"senator\"]').click(), true")
+      self.assertTrue(chrome.eval("document.getElementById('role-error').textContent.startsWith('Not saved')"))
+      self.assertFalse(chrome.eval("document.getElementById('role-stale').hidden"))
+      self.assertEqual(chrome.eval(charter), 'Mine')
+      self.assertEqual(server_charter(), 'Theirs', 'nothing overwritten')
+      problems = [p for p in chrome.console_problems() if not ('409' in p and '/senate/roles/' in p)]
+      self.assertEqual(problems, [])
+    finally:
+      chrome.eval("typeof RP === 'object' && (RP.tiers = {}), true")
+      chrome.close()
+
   def test_desktop_never_enters_the_keyboard_state(self):
     chrome = Chrome().open_page(1440, 900)
     try:

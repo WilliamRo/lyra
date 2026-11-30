@@ -5884,9 +5884,11 @@ function applySenators(r) {
 
 // --- Stage 5H: role info and charters (the Owner writes them; nothing is prefilled) -------------
 // One draft per tier survives board refreshes and live updates (B.policySync); a tier edited
-// elsewhere meanwhile says so instead of silently replacing either version.
+// elsewhere meanwhile says so instead of silently replacing either version. While a tier's save is
+// in flight its draft is left alone: the live update of that very save must not take back what the
+// Owner typed after pressing Save (QA, Task #15). Errors belong to the tier whose save raised them.
 
-const RP = { tier: 'member', tiers: {}, preview: false, saving: false, error: '' };
+const RP = { tier: 'member', tiers: {}, preview: false, saving: false };
 
 function savedPolicy(role) {
   return B.rolePolicies(S.board && S.board.role_policies).find((p) => p.role === role);
@@ -5916,6 +5918,7 @@ function renderRoles() {
   if (!supported) return;
   for (const role of Object.keys(RP.tiers)) {                  // follow live updates without losing an edit
     const e = RP.tiers[role];
+    if (e.pending) continue;                                    // its save answer sets the new base
     const next = B.policySync(e.draft, e.base, savedPolicy(role));
     e.draft = next.draft; e.base = next.base;
     // Stale while the saved version differs from the edit's base, or a refused save (409) named a newer one.
@@ -5970,15 +5973,14 @@ function renderRoleChrome() {
   $('role-stale').hidden = !e.stale;
   const dirty = rpDirty(role);
   const problem = B.policyProblem(e.draft.info, e.draft.charter);
-  $('role-discard').disabled = !dirty || RP.saving;
-  $('role-save').disabled = !dirty || !!problem || RP.saving || e.stale;
-  $('role-save').textContent = RP.saving ? 'Saving...' : 'Save';
-  $('role-error').textContent = problem || RP.error;
+  $('role-discard').disabled = !dirty || !!e.pending;
+  $('role-save').disabled = !dirty || !!problem || !!e.pending || e.stale;
+  $('role-save').textContent = e.pending ? 'Saving...' : 'Save';
+  $('role-error').textContent = problem || e.error || '';
 }
 
 function setRoleTier(role, focus) {
   RP.tier = role;
-  RP.error = '';
   $('role-status').textContent = '';
   renderRoles();
   if (focus) document.querySelector(`.role-tab[data-role-tab="${role}"]`).focus();
@@ -6000,8 +6002,9 @@ document.querySelector('.role-tabs').addEventListener('keydown', (ev) => {
 
 for (const f of ['info', 'charter']) {
   $(`role-${f}`).addEventListener('input', () => {
-    rpEntry(RP.tier).draft[f] = $(`role-${f}`).value;
-    RP.error = '';
+    const e = rpEntry(RP.tier);
+    e.draft[f] = $(`role-${f}`).value;
+    if (!e.stale) e.error = '';
     $('role-status').textContent = '';
     renderRoleChrome();
   });
@@ -6020,7 +6023,6 @@ $('role-discard').addEventListener('click', () => {
 $('role-load').addEventListener('click', () => {
   if (!window.confirm(`Replace your edit with the latest saved ${B.tierLabel(RP.tier)} text?`)) return;
   delete RP.tiers[RP.tier];
-  RP.error = '';
   renderRoles();
 });
 
@@ -6031,7 +6033,7 @@ $('role-keep').addEventListener('click', () => {
   e.base = Object.assign({}, latest, { updated_at: Math.max(latest.updated_at || 0, e.conflictAt || 0) || null });
   e.stale = false;
   e.conflictAt = null;
-  RP.error = '';
+  e.error = '';
   $('role-status').textContent = 'Your edit is kept. Save to replace the other version.';
   renderRoleChrome();
 });
@@ -6040,40 +6042,36 @@ $('role-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const role = RP.tier;
   const e = rpEntry(role);
-  if (RP.saving || !rpDirty(role) || B.policyProblem(e.draft.info, e.draft.charter)) return;
-  RP.saving = true;
-  RP.error = '';
+  if (e.pending || !rpDirty(role) || B.policyProblem(e.draft.info, e.draft.charter)) return;
+  const sent = { info: e.draft.info, charter: e.draft.charter };
+  e.pending = sent;
+  e.error = '';
   $('role-status').textContent = '';
   renderRoleChrome();
-  const sent = { info: e.draft.info, charter: e.draft.charter };
   const body = Object.assign({}, sent, e.base && e.base.updated_at ? { expected_updated_at: e.base.updated_at } : {});
   try {
     const r = await api('PUT', `/api/v1/senate/roles/${role}`, body);
     const raw = (r && r.role_policy) || Object.assign({ role, updated_at: now() }, sent);
     const saved = B.rolePolicies([Object.assign({ role }, raw)]).find((p) => p.role === role);
-    if (S.board) {
-      const list = B.rolePolicies(S.board.role_policies).map((p) => (p.role === role ? saved : p));
-      S.board.role_policies = list;
-    }
-    // Text typed while the save was in flight stays a draft on top of what was saved.
-    RP.tiers[role] = { draft: { info: e.draft.info, charter: e.draft.charter }, base: saved, stale: false };
+    if (S.board) S.board.role_policies = B.rolePolicies(S.board.role_policies).map((p) => (p.role === role ? saved : p));
+    // Whatever was typed after Save stays a draft on top of what was saved (the tier still shows its dot).
+    const cur = RP.tiers[role] || e;
+    RP.tiers[role] = { draft: { info: cur.draft.info, charter: cur.draft.charter }, base: saved, stale: false };
     if (RP.tier === role) $('role-status').textContent = `${B.tierLabel(role)} saved.`;
     schedule({ board: true });
   } catch (err) {
+    const cur = RP.tiers[role] || e;
     if (err.status === 409 && err.data && err.data.error === 'role_policy_conflict') {
-      const cur = RP.tiers[role];
-      if (cur) {
-        cur.stale = true;
-        const at = err.data.updated_at || err.data.current_updated_at;
-        cur.conflictAt = typeof at === 'number' ? at : -1;      // -1: newer, time unknown
-      }
-      RP.error = 'Not saved: someone else saved this tier first. Load the latest, or keep your edit and save again.';
+      cur.stale = true;
+      const at = err.data.updated_at || err.data.current_updated_at;
+      cur.conflictAt = typeof at === 'number' ? at : -1;      // -1: newer, time unknown
+      cur.error = 'Not saved: someone else saved this tier first. Load the latest, or keep your edit and save again.';
       schedule({ board: true });
     } else {
-      RP.error = err.status === 404 ? 'This server does not support role charters yet.' : err.message;
+      cur.error = err.status === 404 ? 'This server does not support role charters yet.' : err.message;
     }
+    delete cur.pending;
   } finally {
-    RP.saving = false;
     if (S.board) renderRoles();
   }
 });
