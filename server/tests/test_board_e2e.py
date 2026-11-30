@@ -1662,6 +1662,67 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  @staticmethod
+  def ax(chrome, selector):
+    """Chrome's computed accessibility node for the first match: (ignored, accessible name)."""
+    root = chrome.send('DOM.getDocument', {'depth': 0})['root']['nodeId']
+    node = chrome.send('DOM.querySelector', {'nodeId': root, 'selector': selector})['nodeId']
+    n = chrome.send('Accessibility.getPartialAXTree', {'nodeId': node, 'fetchRelatives': False})['nodes'][0]
+    return bool(n.get('ignored')), (n.get('name') or {}).get('value')
+
+  def test_role_coins_follow_the_person_and_reach_screen_readers(self):
+    """Task #27 with #15 (Sama's review): a Senator manager wears the same coin on the project card, the
+    detail page and in Members; a stacked header names its role holder for screen readers (computed tree);
+    the avatar editor previews the coin; without avatar.js the role still reads in the card and drawer."""
+    self.require_senate()
+    o = self.board.owner
+    dario, kimi = self.board.ids['dario'], self.board.ids['kimi']
+    o.call('POST', '/api/v1/senate/senators', {'principal_id': dario})
+    o.call('POST', '/api/v1/senate/senators', {'principal_id': kimi})
+    pid = self.board.project_id
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      # i. Route audit's manager, Dario, now a Senator: every Dario avatar in Projects carries the senator coin.
+      self.open_route_audit(chrome)
+      card = f".proj-card[data-project-id=\"{pid}\"] .person [data-agent-avatar-id=\"{dario}\"]"
+      head = f".proj-head .person [data-agent-avatar-id=\"{dario}\"]"
+      chrome.wait_for(f"!!document.querySelector('{card}') && !!document.querySelector('{head}')", timeout=8)
+      faces = chrome.eval(f"[...document.querySelectorAll('#pane-projects [data-agent-avatar-id=\"{dario}\"]')]"
+                          ".map((a) => a.dataset.role || '')")
+      self.assertGreaterEqual(len(faces), 3, 'card manager, detail manager and Members')
+      self.assertEqual(set(faces), {'senator'}, faces)
+      # ii. The agent-to-agent header stack: Chrome's tree names Gem with the Consul role (not an ignored subtree).
+      chrome.eval("document.querySelector('[data-tab=\"chats\"]').click(), true")
+      self.open_chat(chrome, 'Codex and Gem')
+      self.assertEqual(self.ax(chrome, '#conv-header .avatar-stack'), (False, 'Gem, Consul'))
+      # iii. The avatar editor previews Kimi with the senator coin, like the saved avatar.
+      chrome.eval(f"document.querySelector('#roster .agent[data-agent-id=\"{kimi}\"] .agent-main')"
+                  ".dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 300, clientY: 300 })), true")
+      chrome.wait_for("!document.getElementById('agent-menu').hidden", timeout=3)
+      chrome.eval("document.querySelector('#agent-menu [data-act=\"edit-avatar\"]').click(), true")
+      chrome.wait_for("document.getElementById('avatar-dialog').open", timeout=3)
+      self.assertTrue(chrome.eval("!!document.querySelector('#av-preview-face .avatar-role.is-senator')"), 'the preview shows the coin')
+      chrome.eval("document.getElementById('avatar-dialog').close(), true")
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+    # iv. With avatar.js blocked, the board falls back to plain initials, yet the role still reads.
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      chrome.send('Network.enable', {})
+      chrome.send('Network.setBlockedURLs', {'urls': ['*/static/avatar.js*']})
+      chrome.navigate(self.proxy.base + '/')
+      main = f"#roster .agent[data-agent-id=\"{kimi}\"] .agent-main"
+      chrome.wait_for(f"!!document.querySelector('{main}') && !window.LyraAvatar", timeout=20)
+      self.assertEqual(self.ax(chrome, main), (False, 'Kimi, Senator, details'))
+      chrome.eval(f"document.querySelector('{main}').click(), true")
+      chrome.wait_for(f"!!document.querySelector('#agent-details-{kimi} .kv')", timeout=5)
+      kv = chrome.eval(f"(() => {{ const dts = [...document.querySelectorAll('#agent-details-{kimi} .kv dt')];"
+                       " const r = dts.find((d) => d.textContent === 'Role'); return r ? r.nextElementSibling.textContent : null; })()")
+      self.assertEqual(kv, 'Senator')
+    finally:
+      chrome.close()
+
   def test_role_charters_save_follow_live_updates_and_never_overwrite_silently(self):
     self.require_senate()
     chrome = Chrome().open_page(1440, 900)

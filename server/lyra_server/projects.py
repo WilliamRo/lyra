@@ -248,7 +248,7 @@ class ProjectsMixin:
           tasks.append({
             **dict(t),
             'assignees': assignees,
-            'leader': ({k: leader[k] for k in ('id', 'handle', 'display_name', 'avatar')} if leader else None),
+            'leader': ({k: leader[k] for k in ('id', 'handle', 'display_name', 'role', 'avatar')} if leader else None),
             'conversation_id': task_convs.get(t['id']),
             'current_work': latest.get(t['id']),
             'history_count': history_counts.get(t['id'], 0),
@@ -261,7 +261,7 @@ class ProjectsMixin:
         result.append({
           **dict(project), 'avatar': loads(project['avatar']), 'members': members, 'tasks': tasks, 'task_counts': counts,
           'conversation_id': proj_convs.get(pid),
-          'pm': {k: pm[k] for k in ('id', 'handle', 'display_name', 'avatar')} if pm else None,
+          'pm': {k: pm[k] for k in ('id', 'handle', 'display_name', 'role', 'avatar')} if pm else None,
         })
       return result
 

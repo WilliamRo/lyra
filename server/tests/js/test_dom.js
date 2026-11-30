@@ -327,6 +327,18 @@
     assert.eq(A.roleLabel('senator'), 'Senator');
     assert.eq(A.roleLabel('constructor'), '');
     assert.eq(A.roleLabel(null), '');
+    // A stack names its role holders once (the chat title names the people); each face inside is hidden.
+    var pair = A.stack([{ handle: 'codex', display_name: 'Codex' }, { handle: 'gem', display_name: 'Gem', role: 'consul' }], 'xs');
+    assert.eq(pair.getAttribute('role'), 'img');
+    assert.eq(pair.getAttribute('aria-label'), 'Gem, Consul');
+    assert.eq(pair.getAttribute('aria-hidden'), null);
+    assert.ok(Array.prototype.every.call(pair.children, function (f) { return f.getAttribute('aria-hidden') === 'true' && !f.getAttribute('aria-label'); }));
+    assert.ok(pair.querySelector('.avatar-role.is-consul'), 'the coin still shows');
+    var both = A.stack([{ display_name: 'Kimi', role: 'senator' }, { display_name: 'Gem', role: 'consul' }], 'xs');
+    assert.eq(both.getAttribute('aria-label'), 'Kimi, Senator; Gem, Consul');
+    var plain = A.stack([{ display_name: 'Codex' }, { display_name: 'Echo' }], 'xs');
+    assert.eq(plain.getAttribute('aria-hidden'), 'true');
+    assert.eq(plain.getAttribute('role'), null);
   });
 
   test('dom lifecycle: receipts with checks and actions; live bubble caps bullets', function () {

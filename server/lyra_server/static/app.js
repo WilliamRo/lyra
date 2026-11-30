@@ -279,7 +279,11 @@ function avatarStack(people, size) {
 
 // Task #27: an agent's role ("Consul", later "Senator") is the mark on its avatar wherever the avatar shows
 // (avatar.js reads principal.role); as text it stays in the agent's drawer and on the Senate page.
-function roleName(p) { return MOD.av ? MOD.av.roleLabel(p && p.role) : (p && p.role === 'consul' ? 'Consul' : ''); }
+function roleName(p) {
+  if (MOD.av) return MOD.av.roleLabel(p && p.role);
+  const t = B.roleTag(p && p.role);
+  return t ? t.text : '';
+}
 
 // Task #24: a project's avatar is a rounded square (people stay round). Until the owner picks one it shows
 // the project's initials on a color keyed to its id, so renaming never changes the color.
@@ -2071,7 +2075,7 @@ function avatarDraftFace() {
   const t = AV.target;
   const d = AV.draft;
   return AV.kind === 'project' ? projectFace({ id: t.id, name: t.name, avatar: draftAvatar(d) })
-    : { id: t.id, handle: t.handle, display_name: d.name || t.display_name, avatar: draftAvatar(d) };
+    : { id: t.id, handle: t.handle, role: t.role, display_name: d.name || t.display_name, avatar: draftAvatar(d) };
 }
 
 // The swatches stay in the page while the draft changes: only their checked state, tab stop and face

@@ -819,6 +819,11 @@ class StageOneTests(ServerCase):
     tasks = path + '/tasks'
     self.assertEqual((project['pm']['id'], project['slug']), (pm.pid, 'stage-one'))
     self.assertEqual(next(m for m in project['members'] if m['id'] == pm.pid)['project_role'], 'pm')
+    # Task #27: the manager keeps the civic role, which the avatar's coin reads (Sama's review).
+    self.assertIsNone(project['pm']['role'])
+    self.api(o, 'POST', 'senate/senators', {'principal_id': pm.pid})
+    self.assertEqual(next(p for p in self.api(o, 'GET', 'projects')['projects'] if p['id'] == pid)['pm']['role'], 'senator')
+    self.api(o, 'DELETE', f'senate/senators/{pm.pid}')
     self.api(o, 'POST', 'projects', payload, 409)
     self.api(outside, 'PATCH', path, {'name': 'no'}, 403)
     self.api(pm, 'PATCH', path, {'status': 'invalid'}, 422)
@@ -1647,6 +1652,7 @@ class Stage4BackendTests(ServerCase):
     t_conv_id = task['conversation_id']
     self.assertIsNotNone(t_conv_id)
     self.assertEqual(task['leader']['id'], alpha.pid)
+    self.assertIn('role', task['leader'])
 
     # Outsider cannot post to group chat
     self.api(outside, 'POST', f'conversations/{t_conv_id}/messages', {'body': 'hi'}, 403)

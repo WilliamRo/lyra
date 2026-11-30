@@ -226,8 +226,25 @@
     var doc = o.document || root.document;
     var wrap = doc.createElement('span');
     wrap.className = 'avatar-stack';
-    wrap.setAttribute('aria-hidden', 'true');
-    (principals || []).slice(0, 2).forEach(function (p) { wrap.appendChild(el(p, size || 'xs', { document: doc })); });
+    var shown = (principals || []).slice(0, 2);
+    var roles = [];
+    shown.forEach(function (p) {
+      var face = el(p, size || 'xs', { document: doc });
+      face.setAttribute('aria-hidden', 'true');               // named once on the stack, below
+      face.removeAttribute('role');
+      face.removeAttribute('aria-label');
+      wrap.appendChild(face);
+      var r = roleKey(p, {});
+      if (r) roles.push(((p && (p.display_name || p.handle)) || '') + ', ' + ROLES[r].label);
+    });
+    // Task #27: the people are named beside the stack (the chat title); a role is only on the coin, so the
+    // stack carries it for screen readers ("Gem, Consul"). Without a role the stack stays decorative.
+    if (roles.length) {
+      wrap.setAttribute('role', 'img');
+      wrap.setAttribute('aria-label', roles.join('; '));
+    } else {
+      wrap.setAttribute('aria-hidden', 'true');
+    }
     return wrap;
   }
 
