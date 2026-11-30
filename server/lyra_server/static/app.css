@@ -1102,7 +1102,10 @@ dialog.help { padding: 1.1rem 1.2rem; }
 /* Projects: the card opens the project, its chat button opens the project chat. */
 /* Desktop: the chat button sits in the card's top-right corner, so the footer keeps the full width. */
 .proj-card { position: relative; display: block; padding: 0; cursor: pointer; }
-.proj-card-main { display: grid; gap: .35rem; padding: .6rem .65rem; text-align: left; border: 0; border-radius: 10px;
+/* The button spans the card and its one column may shrink, so a long name ellipsizes instead of pushing the
+   status pill and the chat button out of the card. */
+.proj-card-main { width: 100%; min-width: 0; grid-template-columns: minmax(0, 1fr);
+  display: grid; gap: .35rem; padding: .6rem .65rem; text-align: left; border: 0; border-radius: 10px;
   background: transparent; font-weight: 400; min-width: 0; width: 100%; min-height: 0; }
 .proj-card-main:hover { background: transparent; }
 .proj-card-main:focus-visible { outline-offset: -2px; }
