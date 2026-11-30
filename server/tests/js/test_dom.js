@@ -763,6 +763,41 @@
     assert.ok(h1 <= h2 + 1, 'line height with chips ' + h1 + ' vs ' + h2);
   });
 
+  test('dom markdown: "Task #12" is a task chip; a bare "#12" stays a message chip (Task #28)', function () {
+    var el = stage();
+    var tasks = [], msgs = [];
+    var src = 'Done in Task #15, see #1033. Also task #7; subtask #3 and Tasks #9 stay as they are.\n\n## Task #4 heading\n\n`Task #5`';
+    M.renderInto(el, src, { onJumpMessage: function (id) { msgs.push(id); }, onJumpTask: function (id) { tasks.push(id); } });
+    var tchips = Array.prototype.slice.call(el.querySelectorAll('.md-task-ref'));
+    assert.deep(tchips.map(function (c) { return c.getAttribute('data-task-id'); }), ['15', '7']);
+    assert.deep(tchips.map(function (c) { return c.querySelector('.md-msg-ref-id').textContent; }), ['Task #15', 'task #7']);
+    tchips.forEach(function (c) {
+      assert.eq(c.tagName, 'BUTTON');
+      assert.eq(c.getAttribute('aria-label'), 'Open task #' + c.getAttribute('data-task-id'));
+      assert.ok(!c.hasAttribute('data-msg-id'), 'a task chip is not a message chip');
+    });
+    var mchips = Array.prototype.slice.call(el.querySelectorAll('.md-msg-ref:not(.md-task-ref)'));
+    assert.deep(mchips.map(function (c) { return c.getAttribute('data-msg-id'); }), ['1033', '3', '9']);
+    assert.ok(el.querySelector('.md-h2').textContent === 'Task #4 heading' && !el.querySelector('.md-h2 button'), 'heading text');
+    assert.eq(el.querySelector('code.md-code').textContent, 'Task #5');
+    tchips[0].click();
+    assert.deep([tasks, msgs], [[15], []]);
+    // An @handle that ends in "task" stays a whole mention, and its "#3" stays a message chip (Peter's review).
+    ['@task #3', '@qa-task #3'].forEach(function (line) {
+      var m = stage();
+      var handle = line.split(' ')[0];
+      M.renderInto(m, line, { mentions: ['task', 'qa-task'], onJumpMessage: function () {}, onJumpTask: function () {} });
+      assert.eq(m.querySelector('.md-mention') && m.querySelector('.md-mention').textContent, handle, line + ': whole mention');
+      assert.ok(!m.querySelector('.md-task-ref'), line + ': no task chip');
+      assert.eq(m.querySelector('.md-msg-ref') && m.querySelector('.md-msg-ref').getAttribute('data-msg-id'), '3', line + ': message chip');
+    });
+    // Without onJumpTask (previews, excerpts): plain text, and its "#15" is not a message chip either.
+    var plain = stage();
+    M.renderInto(plain, 'Task #15', { onJumpMessage: function () {} });
+    assert.eq(plain.querySelectorAll('button').length, 0);
+    assert.eq(plain.textContent, 'Task #15');
+  });
+
   test('dom markdown: without onJumpMessage, "#id" stays plain text (previews, excerpts)', function () {
     var el = stage();
     M.renderInto(el, 'see #11 and @dario', { mentions: ['dario'] });

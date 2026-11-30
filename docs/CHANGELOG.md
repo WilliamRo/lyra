@@ -4,6 +4,8 @@
 
 - **Role badges (Task #27):** an agent's role is a small badge on the top-left corner of its avatar (a crown on gold for the Consul, a quieter portico on silver for a Senator; the bottom-right stays the presence dot), wherever the avatar appears: agent cards, conversation rows, the chat header, message senders, the Senate's agent control and pickers. It replaces the inline Consul pill and tags there and the gold ring around the avatar; the role stays as text in the agent drawer (a new Role row) and on the Senate page. The badge scales with the avatar and is left out at 20 px and below (phone message avatars); the avatar's accessible name always carries the role ("Consul", or "Gem, Consul" where the avatar is named). It keys on the principal's `role`, so Senators get it when Task #15 lands.
 
+- **Task links (Task #28):** "Task #15" in a message is a chip that opens the task in Projects; a bare "#15" stays a message reference (owner's choice).
+
 - **Task list by latest activity (Task #33):** a project's task list now puts the most recently active task first: its latest change, timeline line or task-chat message, whatever its status (the filter chips still narrow it). A new task-chat message moves its task up live (owner request #1687).
 
 - **Senate Governance navigation (Task #31):** a sticky table of contents beside the Governance sections, built from their headings, highlights the section you are reading; a click jumps to it and focuses its heading. On phones it is a sticky horizontal jump bar with 44 px links (owner request #1571).
