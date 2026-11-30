@@ -4071,6 +4071,67 @@ class StageFiveHSenateTests(ServerCase):
       finally:
         db.close()
 
+  def test_a_production_v10_database_upgrades_to_v11(self):
+    # What stage5-live runs before Stage 5H: a Consul, projects with avatars (preset and picture), a task
+    # timeline with workers and a handoff, and messages, but no role_policies.
+    from lyra_server.db import Database
+    o = self.owner()
+    c, pm, dev, qa = [self.agent(o, 'prod-' + h) for h in ('c', 'pm', 'dev', 'qa')]
+    self.api(o, 'POST', 'senate/consul', {'principal_id': c.pid})
+    preset = {'icon': 'gem', 'color': '#2563EB'}
+    proj = self.api(o, 'POST', 'projects', {'name': 'Prod project', 'pm_principal_id': pm.pid,
+                                            'member_ids': [pm.pid, dev.pid, qa.pid], 'avatar': preset})['project']
+    pic = self.api(o, 'POST', 'projects', {'name': 'Prod picture', 'pm_principal_id': pm.pid})['project']
+    picture = self.api(o, 'POST', f"admin/projects/{pic['id']}/avatar", b'\x89PNG\r\n\x1a\n' + bytes([7]) * 64)['avatar']
+    tid = self.api(pm, 'POST', f"projects/{proj['id']}/tasks",
+                   {'title': 'Ship', 'assignee_ids': [dev.pid, qa.pid]})['task']['id']
+    self.api(dev, 'POST', f'tasks/{tid}/history', {'summary': 'Built', 'worker_ids': [dev.pid, qa.pid]})
+    self.api(pm, 'PATCH', f'tasks/{tid}', {'active_worker_id': qa.pid})
+    self.api(dev, 'POST', 'messages', {'to': qa.pid, 'body': 'over to you'})
+    with tempfile.TemporaryDirectory(dir=os.environ.get('LYRA_TEST_TMP')) as d:
+      snap, restored = Path(d) / 'backup.sqlite', Path(d) / 'restore' / 'lyra.sqlite'
+      backup.backup(self.settings.db_path, out=snap)
+      backup.restore(snap, restored)
+      tables_sql = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('meta', 'role_policies') ORDER BY name"
+
+      def dump(conn):
+        return {t: sorted((tuple(r) for r in conn.execute(f'SELECT * FROM "{t}"')), key=repr)
+                for t in [r[0] for r in conn.execute(tables_sql)]}
+      conn = sqlite3.connect(str(restored))
+      try:
+        conn.executescript("DROP TABLE role_policies; UPDATE meta SET value='10' WHERE key='schema_version';")
+        before = dump(conn)
+      finally:
+        conn.close()
+      self.assertEqual(backup.backup(restored, Path(d) / 'v10.sqlite')['integrity'], 'ok')   # a pre-upgrade backup works
+      app = Lyra(config.validate(config.load(env={'LYRA_DATA_DIR': str(restored.parent), 'LYRA_PORT': '0'})))
+      try:
+        self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '11')
+        rows = [dict(r) for r in app.db.all('SELECT * FROM role_policies ORDER BY role')]
+        self.assertEqual([r['role'] for r in rows], ['consul', 'member', 'owner', 'senator'])
+        self.assertTrue(all(r['info'] == r['charter'] == '' and r['updated_by_principal_id'] is None for r in rows))
+        self.assertEqual(dump(app.db.conn), before, 'every existing row is kept as it was')
+        self.assertEqual(app.consul_view()['id'], c.pid)
+        self.assertEqual([a['id'] for a in app.senators_view()], [c.pid])
+        self.assertEqual(app.my_roles({'id': c.pid}, False)['effective_roles'], ['member', 'senator', 'consul'])
+        projects = {p['id']: p for p in app.projects_view()}
+        self.assertEqual((projects[proj['id']]['avatar'], projects[pic['id']]['avatar']), (preset, picture))
+        task = next(t for t in projects[proj['id']]['tasks'] if t['id'] == tid)
+        self.assertEqual(task['active_worker']['id'], qa.pid)
+        timeline = app.db.all('SELECT summary, worker_ids, handoff FROM task_history WHERE task_id=? ORDER BY id', (tid,))
+        built = next(r for r in timeline if r['summary'] == 'Built')
+        self.assertEqual(json.loads(built['worker_ids']), [dev.pid, qa.pid])
+        self.assertEqual(json.loads(timeline[-1]['handoff']), {'from': None, 'to': qa.pid})
+      finally:
+        app.stop()
+        app.db.close()
+      db = Database(restored)                                      # an upgraded database opens again unchanged
+      try:
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '11')
+        self.assertEqual(db.one('SELECT COUNT(*) FROM role_policies')[0], 4)
+      finally:
+        db.close()
+
 
 if __name__ == '__main__':
   unittest.main()
