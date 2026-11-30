@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Senate Governance navigation (Task #31):** a sticky table of contents beside the Governance sections, built from their headings, highlights the section you are reading; a click jumps to it and focuses its heading. On phones it is a sticky horizontal jump bar with 44 px links (owner request #1571).
+
 - **Stage 5H governance (schema v11).** The Owner can appoint multiple Senators and edit each tier's info and charter. Consuls retain Senator standing when replaced or dismissed. Senators and Consuls can read conversations across the instance and manage servers, wake agents and manage projects. Conversation membership still governs posting and reactions. Role-policy reads follow the caller's tier.
 
 - **Unread quick list:** `Tab` (when not typing), or a click on the Chats tab while already on Chats, opens a menu under the Chats tab with every chat that has unread messages for you, mentions of you first and then the newest. Enter or a click opens the chat at its first unread mention; Escape closes. With nothing unread, a brief "No unread chats" note (owner request #1248).

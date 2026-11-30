@@ -1280,6 +1280,73 @@
     });
   }
 
+  // --- Task #31: Senate -> Governance navigation (a sticky table of contents; a jump bar on phones) -------
+  async function task31Checks(mobile) {
+    q('[data-tab="senate"]').click();
+    if (q('#senate-tab-governance').getAttribute('aria-selected') !== 'true') q('#senate-tab-governance').click();
+    const pane = q('#pane-senate');
+    await until(() => !q('#senate-governance').hidden && qa('#gov-nav .gov-link').length >= 7, 4000, 'the Governance navigation');
+    const heads = qa('#senate-governance > .gov-body > section.admin-section > h2');
+    const links = qa('#gov-nav .gov-link');
+    ok(links.map((a) => a.textContent).join('|') === heads.map((x) => x.textContent.trim()).join('|'),
+      'the links are the h2s: ' + links.map((a) => a.textContent).join('|'));
+    ok(links.every((a, i) => a.getAttribute('href') === '#' + heads[i].id), 'each link points at its heading');
+    ok(q('#gov-nav').tagName === 'NAV' && q('#gov-nav').getAttribute('aria-label') === 'Governance sections', 'a named navigation');
+    const current = () => q('#gov-nav [aria-current="location"]');
+    const release = () => pane.dispatchEvent(new WheelEvent('wheel', { bubbles: true }));   // the reader scrolls
+    release();
+    pane.scrollTop = 0;
+    await until(() => current() === links[0], 2000, 'the first section is current at the top');
+    ok(qa('#gov-nav [aria-current]').length === 1, 'one current link');
+    // A click lands on the heading, moves focus there and marks it current; the navigation stays in view.
+    const target = links.find((a) => a.dataset.section === 'pools-title');
+    target.click();
+    await until(() => document.activeElement === q('#pools-title'), 2000, 'focus on the Account pools heading');
+    const pr = pane.getBoundingClientRect();
+    await until(() => { const r = q('#pools-title').getBoundingClientRect(); return r.top >= pr.top - 1 && r.top < pr.top + (mobile ? 140 : 80); },
+      3000, 'the heading at the top');
+    ok(current() === target, 'the picked section is current');
+    const nr = q('#gov-nav').getBoundingClientRect();
+    ok(nr.top >= pr.top - 1 && nr.top <= pr.top + 16, 'sticky: ' + Math.round(nr.top - pr.top));
+    // Scrolling by the reader moves aria-current: the top, a middle section, the bottom.
+    release();
+    pane.scrollTop = 0;
+    await until(() => current() === links[0], 2000, 'back at the top: the first section');
+    pane.scrollTop += heads[3].closest('section').getBoundingClientRect().top - pr.top - 4;
+    await until(() => current() === links[3], 2000, 'scrolled to Agent control: ' + (current() && current().textContent));
+    pane.scrollTop = pane.scrollHeight;
+    await until(() => current() === links[links.length - 1], 2000, 'the bottom: the last section');
+    if (mobile) {
+      const bar = q('#gov-nav-list');
+      ok(getComputedStyle(bar).display === 'flex' && getComputedStyle(bar).overflowX === 'auto', 'a horizontal bar');
+      links.forEach((a) => ok(tall(a), 'short link ' + a.textContent));
+      const br = q('#gov-nav').getBoundingClientRect();
+      ok(br.left >= 0 && br.right <= innerWidth, 'the bar fits: ' + Math.round(br.left) + '..' + Math.round(br.right));
+      const lr = bar.getBoundingClientRect(); const cr = current().getBoundingClientRect();
+      ok(cr.left >= lr.left - 1 && cr.right <= lr.right + 1, 'the current link is in view on the bar');
+      ok(noOverflow(), 'page overflows');
+      await noCrossing('mobile governance navigation');
+    } else {
+      ok(q('#gov-nav').getBoundingClientRect().right <= q('.gov-body').getBoundingClientRect().left, 'beside the sections');
+      ok(getComputedStyle(q('#gov-nav-list')).display === 'grid', 'a vertical list');
+      ok(getComputedStyle(current()).borderLeftColor === getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()
+        || getComputedStyle(current()).color === getComputedStyle(current()).borderLeftColor, 'the current link uses the accent');
+    }
+    release();
+    pane.scrollTop = 0;
+  }
+  async function task31Desktop() {
+    await step('task #31: Governance navigation lists the h2s, a click lands on the heading, scrolling moves aria-current', async () => {
+      await task31Checks(false);
+    });
+  }
+  async function task31Mobile() {
+    await step('mobile: task #31 the Governance jump bar fits with 44 px links and follows the scroll', async () => {
+      await task31Checks(true);
+      q('[data-tab="chats"]').click();
+    });
+  }
+
   async function stage5eMobile() {
     await step('mobile: reaction pills and quick actions are 44 px; a tap on a bubble shows them', async () => {
       await openKimiTail();
@@ -2724,6 +2791,7 @@
     await task24Desktop();
     await stage5dDesktop();
     await task26Desktop();
+    await task31Desktop();
     await step('reconnect banner appears on SSE loss and clears on reconnect', async () => {
       await until(() => q('#live').classList.contains('on'), 4000, 'live');
       await fetch('/__qa/drop-sse');
@@ -2989,7 +3057,7 @@
     R.viewport = [window.innerWidth, window.innerHeight];
     R.theme = document.getElementById('themeToggle').getAttribute('aria-checked') === 'true' ? 'dark' : 'light';
     try { localStorage.clear(); } catch (_e) { /* ignore */ }
-    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); await stage5eMobile(); await stage5dMobile(); await task21Mobile(); await task24Mobile(); await task26Mobile(); } else await desktop();
+    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); await stage5eMobile(); await stage5dMobile(); await task21Mobile(); await task24Mobile(); await task26Mobile(); await task31Mobile(); } else await desktop();
     const out = document.createElement('pre');
     out.id = 'lyra-qa';
     out.textContent = JSON.stringify(R);

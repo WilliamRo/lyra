@@ -1036,6 +1036,30 @@ dialog.help { padding: 1.1rem 1.2rem; }
 @media (max-width: 640px) { .role-actions .grow { flex-basis: 100%; } }   /* phones: the saved line, then the buttons */
 .senate-panel { display: grid; gap: .8rem; }
 .senate-panel[hidden] { display: none; }
+/* Task #31: Governance navigation. Desktop: a sticky table of contents beside the sections, built from their
+   h2s; the current section carries aria-current="location". Phones: the same links as a sticky jump bar. */
+#senate-governance { grid-template-columns: 12.5rem minmax(0, 1fr); column-gap: 1.1rem; align-items: start; }
+.gov-body { display: grid; gap: .8rem; min-width: 0; }
+.gov-body > .admin-section { scroll-margin-top: .75rem; }
+.gov-nav { position: sticky; top: .75rem; z-index: 2; min-width: 0; }
+.gov-nav-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 1px; border-left: 1px solid var(--line); }
+.gov-link { display: block; margin-left: -1px; padding: .38rem .7rem; border-left: 2px solid transparent; border-radius: 0 7px 7px 0;
+  color: var(--muted); font-size: .86rem; font-weight: 500; line-height: 1.3; text-decoration: none; }
+.gov-link:hover { color: var(--text); background: var(--hover); }
+.gov-link[aria-current="location"] { color: var(--accent); border-left-color: var(--accent); background: var(--info-wash); font-weight: 600; }
+.gov-body > .admin-section > h2:focus { outline: none; }
+.gov-body > .admin-section > h2:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; border-radius: 4px; }
+@media (max-width: 959px) {
+  #senate-governance { grid-template-columns: minmax(0, 1fr); }
+  .gov-nav { top: 0; margin: 0 -.2rem; padding: .3rem .2rem; background: var(--bg); }
+  .gov-nav-list { display: flex; gap: .35rem; overflow-x: auto; border-left: 0; scrollbar-width: none; overscroll-behavior-x: contain; }
+  .gov-nav-list::-webkit-scrollbar { display: none; }
+  .gov-nav-list > li { flex: none; }
+  .gov-link { display: inline-flex; align-items: center; min-height: 44px; margin: 0; padding: 0 .85rem; white-space: nowrap;
+    border: 1px solid var(--line); border-radius: var(--r-pill); background: var(--card); }
+  .gov-link[aria-current="location"] { border-color: var(--accent); }
+  .gov-body > .admin-section { scroll-margin-top: 3.6rem; }
+}
 .control-list { display: grid; }
 .control-row { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 7rem) minmax(0, 8.5rem) minmax(0, 1.3fr) auto;
   align-items: center; gap: .4rem .8rem; padding: .5rem .1rem; border-bottom: 1px solid var(--line); font-size: .86rem; }
