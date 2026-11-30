@@ -948,6 +948,136 @@
   async function task21Desktop() {
     await step('task #21: card shows who is on it now; timeline shows workers and Posted by', async () => { await task21Checks(false); });
   }
+  // ---------------------------------------------------------------------------
+  // Task #24: project avatars, edited like agent avatars, shown as rounded squares
+  // ---------------------------------------------------------------------------
+  const projCard = (name) => qa('.proj-card').find((x) => q('.proj-card-name', x) && q('.proj-card-name', x).textContent === name);
+  const squared = (av) => !!av && av.classList.contains('is-square') && getComputedStyle(av).borderRadius === '28%';
+  const projectRow = (name) => qa('.conv-row[data-kind="project"]', group('group'))
+    .find((r) => q('.conv-title span', r).textContent === name);
+  async function openProjectRows() {
+    q('[data-tab="chats"]').click();
+    if (q('.chats').dataset.view === 'thread' && q('.conv-back').offsetParent) q('.conv-back').click();
+    const t = await until(() => q('.conv-group-toggle', group('group')), 3000, 'group section');
+    if (t.getAttribute('aria-expanded') === 'false') { t.click(); await wait(50); }
+    return until(() => projectRow('Route audit'), 3000, 'the Route audit row');
+  }
+  const PLUM = 'rgb(123, 44, 191)';
+  async function task24Desktop() {
+    await step('task #24: Edit project changes the avatar; rounded squares on the card, header, chat row and chat header', async () => {
+      await openRouteAudit();
+      const pid = Number(projCard('Route audit').dataset.projectId);
+      const cardAv = () => q('.proj-card-top .avatar', projCard('Route audit'));
+      const headAv = () => q('.proj-head-top > .avatar');
+      ok(squared(cardAv()) && squared(headAv()), 'rounded squares before any choice');
+      ok(cardAv().textContent === 'RA' && headAv().textContent === 'RA', 'the initials of Route audit');
+      ok(cardAv().getAttribute('aria-hidden') === 'true', 'decorative beside the name');
+      const auto = getComputedStyle(cardAv()).backgroundColor;
+      ok(getComputedStyle(q('.proj-head .people .avatar')).borderRadius === '50%', 'people stay round');
+      // Edit project: the avatar row; Down from Name reaches Change avatar, Up goes back.
+      qa('.proj-head-top button').find((b) => b.textContent === 'Edit project').click();
+      await until(() => q('#project-dialog').open && !q('#pf-avatar-row').hidden, 2000, 'Edit project');
+      ok(squared(q('#pf-avatar-face .avatar')) && q('#pf-avatar').getAttribute('aria-label') === 'Change the avatar of Route audit',
+        'the avatar row, its button named for the project');
+      key(q('#pf-name'), 'ArrowDown');
+      ok(document.activeElement === q('#pf-avatar'), 'Down: Change avatar');
+      key(q('#pf-avatar'), 'ArrowUp');
+      ok(document.activeElement === q('#pf-name'), 'Up: Name');
+      key(q('#pf-name'), 'ArrowDown');
+      q('#pf-avatar').click();
+      await until(() => q('#avatar-dialog').open, 2000, 'the avatar editor');
+      ok(q('#avatar-dialog-title').textContent === 'Project avatar' && q('#av-name-field').hidden, 'no name field for a project');
+      ok(squared(q('#av-preview-face .avatar')) && q('#av-preview-name').textContent === 'Route audit', 'a square preview');
+      ok(document.activeElement.closest('#av-icons') && getComputedStyle(q('#av-icons .av-swatch')).borderRadius !== '50%',
+        'focus on the square icon swatches');
+      key(document.activeElement, 'ArrowDown');
+      ok(document.activeElement.closest('#av-colors'), 'the keyboard route skips the hidden name field');
+      q('#av-icons [data-icon="star"]').click();
+      q('#av-colors [data-color="plum"]').click();
+      ok(q('#av-preview-face .avatar').textContent === '\u2605', 'the preview follows');
+      const since = await logLength();
+      q('#av-save').click();
+      await until(() => !q('#avatar-dialog').open, 3000, 'saved');
+      await until(() => document.activeElement === q('#pf-avatar'), 2000, 'back on Change avatar');
+      ok(q('#project-dialog').open && q('#pf-avatar-face .avatar').textContent === '\u2605', 'Edit project shows the new avatar');
+      const sent = (await logSince(since)).filter((e) => e.method === 'PATCH' && e.path === `/api/v1/projects/${pid}`);
+      ok(sent.length === 1, 'one PATCH of the project');
+      const server = (await api('GET', '/api/v1/projects')).data.projects.find((x) => x.id === pid);
+      ok(JSON.stringify(server.avatar) === JSON.stringify({ icon: 'star', color: 'plum' }), 'saved ' + JSON.stringify(server.avatar));
+      q('#project-dialog [data-close]').click();       // Cancel: the avatar was saved on its own
+      await until(() => !q('#project-dialog').open, 2000, 'Edit project closed');
+      // Projects: the card and the header.
+      await until(() => cardAv() && cardAv().textContent === '\u2605' && headAv().textContent === '\u2605', 3000, 'card and header');
+      ok(squared(cardAv()) && getComputedStyle(cardAv()).backgroundColor === PLUM && getComputedStyle(headAv()).backgroundColor === PLUM
+        && auto !== PLUM, 'plum squares on the card and the header');
+      await noCrossing('project avatars in Projects');
+      // Conversations: the project row (no folder tile); its task rows keep their checkbox tiles; the chat header.
+      const row = await openProjectRows();
+      const rowAv = q('.conv-main > .avatar', row);
+      ok(squared(rowAv) && rowAv.textContent === '\u2605' && getComputedStyle(rowAv).backgroundColor === PLUM && !q('.group-tile', row),
+        'the project row leads with the avatar');
+      if (q('.conv-expand', row).getAttribute('aria-expanded') === 'false') q('.conv-expand', row).click();
+      const kids = await until(() => qa('.conv-kids .conv-row', group('group')).length && qa('.conv-kids .conv-row', group('group')), 2000, 'task rows');
+      ok(kids.every((r) => q('.group-tile.is-task', r) && !q('.avatar.is-square', r)), 'task rows keep their checkbox tile');
+      q('.conv-main', projectRow('Route audit')).click();
+      await until(() => q('#conv-header .tag-group') && q('#conv-header .who-name span').textContent === 'Route audit', 3000, 'project chat');
+      ok(squared(q('#conv-header > .avatar')) && q('#conv-header > .avatar').textContent === '\u2605', 'the project chat header');
+      await noCrossing('project avatars in Conversations');
+    });
+    await step('task #24: a picture set elsewhere shows live everywhere; clearing it brings the initials back', async () => {
+      const pid = (await api('GET', '/api/v1/projects')).data.projects.find((x) => x.name === 'Route audit').id;
+      // Another client (the API here, not the board's own dialog): only a project event reaches this board.
+      const up = await fetch(`/api/v1/admin/projects/${pid}/avatar`, { method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'image/png' }, body: await pngFile('project.png') });
+      ok(up.status === 200, 'upload ' + up.status);
+      const url = (await up.json()).url;
+      const pic = (el) => el && q('img.avatar-img', el);
+      await until(() => pic(q('.conv-main > .avatar', projectRow('Route audit'))) && pic(q('#conv-header > .avatar')), 5000, 'row and header');
+      const img = pic(q('.conv-main > .avatar', projectRow('Route audit')));
+      ok(img.getAttribute('src') === url && /^\/api\/v1\/avatars\/[0-9a-f]{16}\.png$/.test(url), 'the server URL ' + url);
+      await until(() => img.complete && img.naturalWidth > 0, 4000, 'the picture decodes');
+      ok(getComputedStyle(img).borderRadius === '28%', 'cropped to the rounded square: ' + getComputedStyle(img).borderRadius);
+      q('[data-tab="projects"]').click();
+      await until(() => pic(q('.proj-card-top .avatar', projCard('Route audit'))) && pic(q('.proj-head-top > .avatar')), 3000, 'card and header');
+      const cleared = await api('PATCH', `/api/v1/projects/${pid}`, { avatar: null });
+      ok(cleared.status === 200 && cleared.data.project.avatar === null, 'cleared');
+      await until(() => q('.proj-card-top .avatar', projCard('Route audit')).textContent === 'RA'
+        && !pic(q('.proj-card-top .avatar', projCard('Route audit'))), 4000, 'initials on the card again');
+      q('[data-tab="chats"]').click();
+      await until(() => q('.conv-main > .avatar', projectRow('Route audit')).textContent === 'RA'
+        && !pic(q('#conv-header > .avatar')), 4000, 'initials in Conversations again');
+    });
+  }
+  async function task24Mobile() {
+    await step('mobile: project avatars fit the phone; Change avatar and the square swatches are 44 px', async () => {
+      await openRouteAudit();
+      await until(() => q('#projects').dataset.view === 'detail', 3000, 'project detail');
+      ok(squared(q('.proj-head-top > .avatar')), 'the header avatar');
+      await noCrossing('mobile project header');
+      qa('.proj-head-top button').find((b) => b.textContent === 'Edit project').click();
+      await until(() => q('#project-dialog').open && !q('#pf-avatar-row').hidden, 2000, 'Edit project');
+      ok(tall(q('#pf-avatar')), 'Change avatar is a 44 px target');
+      const d = q('#project-dialog').getBoundingClientRect(), r = q('#pf-avatar-row').getBoundingClientRect();
+      ok(r.left >= d.left && r.right <= d.right + 0.5 && d.right <= innerWidth + 0.5, 'the avatar row fits the dialog');
+      q('#pf-avatar').click();
+      await until(() => q('#avatar-dialog').open, 2000, 'the avatar editor');
+      qa('#av-icons .av-swatch, #av-colors .av-swatch').forEach((b) => ok(tall(b) && b.getBoundingClientRect().width >= 43.5, 'swatch size'));
+      ok(tall(q('#av-upload')) && tall(q('#av-save')), 'picture and Save buttons');
+      const a = q('#avatar-dialog').getBoundingClientRect();
+      ok(a.left >= 0 && a.right <= innerWidth + 0.5, 'the editor fits the phone');
+      q('#avatar-dialog [data-close]').click();
+      await until(() => !q('#avatar-dialog').open && document.activeElement === q('#pf-avatar'), 2000, 'back to Edit project');
+      q('#project-dialog [data-close]').click();
+      await until(() => !q('#project-dialog').open, 2000, 'closed');
+      q('.proj-back').click();
+      await until(() => q('#projects').dataset.view === 'list', 2000, 'project list');
+      ok(squared(q('.proj-card-top .avatar', projCard('Route audit'))), 'the card avatar');
+      await noCrossing('mobile project cards');
+      const row = await openProjectRows();
+      ok(squared(q('.conv-main > .avatar', row)) && tall(q('.conv-main', row)), 'the project row: its avatar, a 44 px row');
+      await noCrossing('mobile project rows');
+    });
+  }
   async function task21Mobile() {
     await step('mobile: task #21 worker avatars and Posted by fit the phone', async () => {
       await task21Checks(true);
@@ -1018,7 +1148,11 @@
     ok(unreadMenu().getAttribute('role') === 'menu' && unreadMenu().getAttribute('aria-label') === 'Unread chats', 'a named menu');
     ok(rows[0].getAttribute('aria-label') === 'Route audit, 1 unread, 1 mention of you', rows[0].getAttribute('aria-label'));
     ok(/^Kimi, 1 unread$/.test(rows[1].getAttribute('aria-label')), rows[1].getAttribute('aria-label'));
-    ok(q('.group-tile', rows[0]) && q('.avatar', rows[1]) && q('.mention-badge', rows[0]) && !q('.mention-badge', rows[1]), 'tile, avatar, @ badge');
+    ok(q('.avatar.is-square', rows[0]) && !q('.group-tile', rows[0]), 'the project row leads with its avatar (Task #24)');
+    ok(q('.avatar', rows[1]) && !q('.avatar.is-square', rows[1]) && q('.mention-badge', rows[0]) && !q('.mention-badge', rows[1]),
+      'a round agent avatar; the @ badge on the mention row');
+    const convAv = q(`.conv-row[data-conv-id="${want[0]}"] .conv-main .avatar.is-square`);
+    ok(!convAv || q('.avatar.is-square', rows[0]).textContent === convAv.textContent, 'the same project face as its Conversations row');
     ok(q('.um-excerpt', rows[1]).textContent === 'Unread one from Kimi', 'one-line excerpt');
     ok(q('.um-excerpt', rows[0]).textContent.indexOf('Dario: ') === 0, 'group excerpt names the sender');
     ok(document.activeElement === rows[0], 'the first row has focus');
@@ -1533,8 +1667,9 @@
       key(q('.conv-main', q('.conv-row[data-kind="project"]', group('group'))), 'ArrowRight');
       await until(() => qa('.conv-row.is-child', group('group')).length === active.length, 2000, 'ArrowRight expands');
       const rows = qa('.conv-row', group('group'));
-      ok(rows.every((r) => q('.group-tile', r) && r.classList.contains('is-group')), 'tiles');
-      ok(rows.some((r) => q('.group-tile.is-project', r)), 'project tile');
+      ok(rows.every((r) => r.classList.contains('is-group') && (r.dataset.kind === 'project'
+        ? q('.conv-main > .avatar.is-square', r) && !q('.group-tile', r) : q('.group-tile.is-task', r))), 'tiles');
+      ok(rows.some((r) => r.dataset.kind === 'project'), 'project rows (their avatar, Task #24)');
       const quiet = rows.find((r) => q('.conv-members', r));
       ok(quiet && /^\d+$/.test(q('.conv-members', quiet).textContent) && q('.conv-members', quiet).getAttribute('aria-label').indexOf('member') !== -1,
         'member count');
@@ -2546,7 +2681,14 @@
       ok(fresh.description === 'Edited in dialog A', 'A saved');
     });
     await step('task dialog lists only project members and requires one', async () => {
-      qa('button').find((b) => b.textContent === 'New task').click();
+      // The header create buttons are "+" squares named by their label (William's choice E).
+      const addTask = q('.proj-detail button.add-btn[aria-label="New task"]') || q('button.add-btn[aria-label="New task"]');
+      const addProject = q('button.add-btn[aria-label="New project"]');
+      ok(addTask && addProject && addTask.title === 'New task' && addProject.title === 'New project' && !addTask.textContent.trim()
+        && q('svg', addTask), 'icon-only create buttons');
+      const r = addProject.getBoundingClientRect();
+      ok(Math.abs(r.width - r.height) < 1 && r.width >= 33 && r.width <= 45, 'square: ' + r.width + 'x' + r.height);
+      addTask.click();
       await until(() => q('#task-dialog').open, 2000, 'task dialog');
       const names = qa('#tf-assignees .pick').map((p) => p.textContent);
       ok(names.length === 3 && !names.some((n) => n.indexOf('Echo') !== -1), 'assignees ' + names.join(','));
@@ -2579,6 +2721,7 @@
     await stage5cDesktop();
     await stage5eDesktop();
     await task21Desktop();
+    await task24Desktop();
     await stage5dDesktop();
     await task26Desktop();
     await step('reconnect banner appears on SSE loss and clears on reconnect', async () => {
@@ -2768,6 +2911,9 @@
       qa('.proj-card').find((c) => c.textContent.indexOf('Route audit') !== -1).click();
       await until(() => qa('.task').length === 6, 3000, 'tasks');
       qa('.task-who button').forEach((b) => ok(tall(b) && b.getBoundingClientRect().width >= 43.5, 'short assignee button'));
+      qa('button.add-btn').filter((b) => b.getBoundingClientRect().width > 0)       // the list pane is hidden in the detail view
+        .forEach((b) => ok(tall(b) && b.getBoundingClientRect().width >= 43.5, 'short create button ' + b.getAttribute('aria-label')));
+      ok(qa('button.add-btn').some((b) => b.getBoundingClientRect().width >= 43.5), 'a visible 44 px create button');
       await noCrossing('mobile tasks');
     });
     await step('mobile: senate and storage fit the phone', async () => {
@@ -2843,7 +2989,7 @@
     R.viewport = [window.innerWidth, window.innerHeight];
     R.theme = document.getElementById('themeToggle').getAttribute('aria-checked') === 'true' ? 'dark' : 'light';
     try { localStorage.clear(); } catch (_e) { /* ignore */ }
-    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); await stage5eMobile(); await stage5dMobile(); await task21Mobile(); await task26Mobile(); } else await desktop();
+    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); await stage5eMobile(); await stage5dMobile(); await task21Mobile(); await task24Mobile(); await task26Mobile(); } else await desktop();
     const out = document.createElement('pre');
     out.id = 'lyra-qa';
     out.textContent = JSON.stringify(R);

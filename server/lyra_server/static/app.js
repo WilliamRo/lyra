@@ -121,6 +121,7 @@ function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); return
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICONS = {
+  plus: 'M12 5.5v13M5.5 12h13',
   pin: 'M9 4h6l-1 5 3 3H7l3-3-1-5zM12 15v5',
   back: 'M15 6l-6 6 6 6',
   chevron: 'M9 6l6 6-6 6',
@@ -255,8 +256,27 @@ function renderBody(text, opts) {
 
 function avatar(p, size, opts) {
   if (MOD.av) return MOD.av.el(p, size, opts || {});
-  return h('span', { class: 'avatar avatar-' + (size || 'md'), 'aria-hidden': 'true' },
-    (p && (p.display_name || p.handle) || '?').slice(0, 1).toUpperCase());
+  return h('span', { class: 'avatar avatar-' + (size || 'md') + (opts && opts.shape === 'square' ? ' is-square' : ''),
+    'aria-hidden': 'true' }, (p && (p.display_name || p.handle) || '?').slice(0, 1).toUpperCase());
+}
+
+// Task #24: a project's avatar is a rounded square (people stay round). Until the owner picks one it shows
+// the project's initials on a color keyed to its id, so renaming never changes the color.
+function projectFace(p) {
+  return { id: 'project-' + (p && p.id), display_name: (p && p.name) || 'Project', avatar: (p && p.avatar) || null };
+}
+
+function projectAvatar(p, size, opts) {
+  return avatar(projectFace(p), size, Object.assign({}, opts || {}, { shape: 'square' }));
+}
+
+function projectById(id) {
+  return ((S.board && S.board.projects) || []).find((p) => p.id === id) || null;
+}
+
+// The project a project chat belongs to (board data; before the board loads, the chat's own title).
+function convProject(c) {
+  return projectById(c.project_id) || { id: c.project_id, name: c.title || 'Project', avatar: null };
 }
 
 // Presence dot for an agent: detached (hollow amber) is never shown as online or offline.
@@ -669,10 +689,17 @@ function syncOpenConv() {
   return key(S.conv) !== before;
 }
 
+function projectFacesKey() {
+  return JSON.stringify(((S.board && S.board.projects) || []).map((p) => [p.id, p.name, p.avatar || null]));
+}
+
 async function refreshWanted(want, propagate) {
+  const faces = projectFacesKey();
   const [gotBoard, gotConvs] = await Promise.all([want.board ? loadBoard() : false, want.convs ? loadConvs() : false]);
-  if (gotBoard) { renderProjects(); renderSenate(); }
-  if (gotConvs) { renderConvList(); notifyNewMessages(); }
+  if (gotBoard) { renderProjects(); renderSenate(); paintProjectAvatarRow(); }
+  // Project chat rows show the project's avatar and name from the board: a board-only reload repaints them.
+  if (gotConvs || (gotBoard && projectFacesKey() !== faces)) renderConvList();
+  if (gotConvs) notifyNewMessages();
   if (gotBoard || gotConvs) applyPrincipals();
   if (gotConvs && syncOpenConv()) {
     renderThreadHeader();
@@ -1859,7 +1886,55 @@ document.addEventListener('pointerdown', (ev) => { if (!ev.target.closest('#agen
 // page keeps img-src 'self'), while the name, icon and color are saved together with Save.
 // session: bumped on every open, so a late Save or upload from an earlier opening never touches the
 // dialog of a later one (it still updates the agent it was for).
-const AV = { agent: null, draft: null, saving: false, session: 0 };
+// Task #24: the same editor serves projects (kind 'project', opened from Edit project): no name field
+// (the project dialog has one), a rounded-square preview and swatches, uploads to the project route, and
+// Save patches the project's avatar only.
+// AV_PENDING: the writes still in flight per target ('agent:7', 'project:3'), not per opening, so Escape
+// and reopening the same agent or project still sees them (Sama's review and rechecks):
+// - upload (true while a picture uploads): the server sets the picture before it answers, so a Save sent
+//   meanwhile (its draft has no picture yet) would drop it. When it settles, the picture lands in whichever
+//   draft is open for that target, beside the icon and color chosen meanwhile; a failure only clears it.
+// - save ({name, avatar} while a Save is in flight): an opening meanwhile starts from that value, reads
+//   "Saving…" and takes no changes; once the Save settles it starts again from the saved avatar, or from
+//   the previous one with the error.
+// Either keeps Save, Enter, Upload and "Use icon instead" waiting, so two writes never cross.
+const AV = { kind: 'agent', target: null, draft: null, session: 0 };
+const AV_PENDING = new Map();
+// AV_CONFIRMED: per target, the avatar (and agent name) the server last confirmed to this editor: read from
+// the board when an editor opens, then moved by every upload or Save that succeeds, whichever opening sent
+// it. Save compares the draft with it, never with the object captured at open time: a board refresh (any
+// incoming message) replaces that object, so an upload's picture never reached it and "Use icon instead"
+// after an upload looked like no change, and nothing was sent (Dennis's QA).
+const AV_CONFIRMED = new Map();
+
+function avatarConfirmed(key, fallback) { return AV_CONFIRMED.get(key) || fallback; }
+
+function confirmAvatar(key, fields) { AV_CONFIRMED.set(key, Object.assign({}, AV_CONFIRMED.get(key), fields)); }
+const AV_NOTE = 'PNG, JPEG or WebP, up to 512 KB. Applies right away.';
+
+function avatarKey(kind, id) { return kind + ':' + id; }
+
+// The writes in flight for `key`, or for the target the editor is open for.
+function avatarPending(key) {
+  return AV_PENDING.get(key || (AV.target ? avatarKey(AV.kind, AV.target.id) : '')) || null;
+}
+
+function avatarSaving() { const p = avatarPending(); return !!(p && p.save); }
+
+function setAvatarPending(key, field, value) {
+  const p = Object.assign({ upload: false, save: null }, AV_PENDING.get(key), { [field]: value });
+  if (p.upload || p.save) AV_PENDING.set(key, p);
+  else AV_PENDING.delete(key);
+}
+
+function avatarNote(p) { return p && p.save ? 'Saving…' : p && p.upload ? 'Uploading…' : AV_NOTE; }
+
+// The draft an opening starts from, or starts again from once a Save of the same target settles.
+function setAvatarDraft(name, av) {
+  AV.draft = Object.assign({ name }, avatarParts(av));
+  AV.custom = { icon: AV.draft.icon, color: AV.draft.color };     // a current value outside the presets
+  $('av-name').value = AV.kind === 'project' ? '' : (name || '');
+}
 
 function avatarParts(av) {
   const a = typeof av === 'string' ? { icon: av } : av && typeof av === 'object' ? av : {};
@@ -1875,69 +1950,116 @@ function draftAvatar(d) {
 }
 
 function openAvatarDialog(a) {
-  const fresh = agentById(a.id) || a;
+  startAvatarDialog('agent', agentById(a.id) || a);
+}
+
+function openProjectAvatarDialog(p) {
+  startAvatarDialog('project', projectById(p.id) || p);
+}
+
+function startAvatarDialog(kind, target) {
+  const project = kind === 'project';
+  const key = avatarKey(kind, target.id);
+  const pending = avatarPending(key);
   AV.session += 1;
-  AV.agent = fresh;
-  AV.draft = Object.assign({ name: fresh.display_name }, avatarParts(fresh.avatar));
-  AV.saving = false;
-  AV.custom = { icon: AV.draft.icon, color: AV.draft.color };     // a current value outside the presets
-  $('av-upload').disabled = false;
-  $('av-image-note').textContent = 'PNG, JPEG or WebP, up to 512 KB. Applies right away.';
-  $('av-name').value = fresh.display_name || '';
-  $('av-preview-handle').textContent = '@' + fresh.handle;
+  AV.kind = kind;
+  AV.target = target;
+  // The board's object is the freshest copy now; writes from here on move the baseline themselves.
+  AV_CONFIRMED.set(key, { name: project ? target.name : target.display_name, avatar: target.avatar });
+  // A Save of this target still in flight: start from what it saves, not from the avatar before it.
+  const from = pending && pending.save ? pending.save
+    : { name: project ? target.name : target.display_name, avatar: target.avatar };
+  setAvatarDraft(from.name, from.avatar);
+  $('avatar-dialog-title').textContent = project ? 'Project avatar' : 'Edit name & avatar';
+  $('avatar-dialog').classList.toggle('is-project', project);
+  $('av-name-field').hidden = project;
+  $('av-image-note').textContent = avatarNote(pending);
+  $('av-preview-handle').textContent = project ? 'Project' : '@' + target.handle;
   $('av-error').textContent = '';
   $('av-file').value = '';
   renderAvatarDialog();
   $('avatar-dialog').showModal();
-  $('av-name').focus();
-  $('av-name').select();
+  if (project) focusAvatarField($('av-icons'));
+  else { $('av-name').focus(); $('av-name').select(); }
+}
+
+// The face the dialog previews: the agent with the draft name, or the project (its name is edited in
+// Edit project), both with the draft avatar.
+function avatarDraftFace() {
+  const t = AV.target;
+  const d = AV.draft;
+  return AV.kind === 'project' ? projectFace({ id: t.id, name: t.name, avatar: draftAvatar(d) })
+    : { id: t.id, handle: t.handle, display_name: d.name || t.display_name, avatar: draftAvatar(d) };
+}
+
+// The swatches stay in the page while the draft changes: only their checked state, tab stop and face
+// update, so Space, Enter or a click on one keeps the keyboard on it (a rebuild dropped focus to the page,
+// Sama's review). They are rebuilt only when the choices themselves change (a custom value of another
+// opening), and then the keyboard moves to the checked one. Handlers read AV.draft when they run, so a
+// swatch kept from an earlier opening edits the current draft.
+function syncSwatches(group, choices, build, update) {
+  const had = group.contains(document.activeElement);
+  const keys = choices.map((c) => c.key).join('\n');
+  const rebuilt = Array.from(group.children).map((el) => el.dataset.key).join('\n') !== keys;
+  if (rebuilt) clear(group).append(...choices.map(build));
+  Array.from(group.children).forEach((el, i) => {
+    const on = update(el, choices[i]);
+    el.setAttribute('aria-checked', String(on));
+    el.tabIndex = on ? 0 : -1;
+  });
+  // Whatever the value, each group keeps exactly one swatch in the keyboard route.
+  if (!group.querySelector('[tabindex="0"]') && group.firstElementChild) group.firstElementChild.tabIndex = 0;
+  if (rebuilt && had) focusAvatarField(group);
 }
 
 function renderAvatarDialog() {
-  const a = AV.agent;
+  const a = AV.target;
   const d = AV.draft;
   if (!a || !d) return;
-  const draft = { id: a.id, handle: a.handle, display_name: d.name || a.display_name, avatar: draftAvatar(d) };
-  clear($('av-preview-face')).append(avatar(draft, 'lg'));
+  const draft = avatarDraftFace();
+  const shape = AV.kind === 'project' ? { shape: 'square' } : {};
+  clear($('av-preview-face')).append(avatar(draft, 'lg', shape));
   $('av-preview-name').textContent = draft.display_name;
   const L = MOD.av;
-  const icons = clear($('av-icons'));
   const presetIcons = ['initials'].concat(Object.keys((L && L.ICONS) || {}));
   // A current icon or color outside the presets stays a choice of its own ("Custom"), so it is never
   // lost on Save and each group always has one checked, focusable swatch.
   const customIcon = AV.custom && AV.custom.icon && !presetIcons.includes(AV.custom.icon) ? AV.custom.icon : null;
-  presetIcons.concat(customIcon ? [customIcon] : []).forEach((k) => {
-    const on = d.icon === k;
-    const custom = k === customIcon;
-    const face = k === 'initials' ? ((L && L.initials(draft.display_name, a.handle)) || '?')
-      : custom ? (L.spec({ handle: a.handle, avatar: { icon: k } }).text || '?') : L.ICONS[k];
-    const label = k === 'initials' ? 'Initials' : custom ? 'Custom icon' : k;
-    icons.append(h('button', { type: 'button', role: 'radio', class: 'av-swatch av-icon' + (custom ? ' is-custom' : ''), 'data-icon': k,
-      'aria-checked': String(on), tabindex: on ? '0' : '-1', title: label, 'aria-label': label,
-      onclick: () => { d.icon = k; renderAvatarDialog(); } },
-    h('span', { 'aria-hidden': 'true', text: face })));
-  });
-  const colors = clear($('av-colors'));
+  const icons = presetIcons.concat(customIcon ? [customIcon] : []).map((k) => ({ key: k, custom: k === customIcon,
+    label: k === 'initials' ? 'Initials' : k === customIcon ? 'Custom icon' : k }));
+  syncSwatches($('av-icons'), icons,
+    (c) => h('button', { type: 'button', role: 'radio', class: 'av-swatch av-icon' + (c.custom ? ' is-custom' : ''),
+      'data-key': c.key, 'data-icon': c.key, title: c.label, 'aria-label': c.label,
+      onclick: () => { if (AV.draft && !avatarSaving()) { AV.draft.icon = c.key; renderAvatarDialog(); } } }, h('span', { 'aria-hidden': 'true' })),
+    (el, c) => {
+      el.firstElementChild.textContent = c.key === 'initials' ? ((L && L.initials(draft.display_name, draft.handle)) || '?')
+        : c.custom ? (L.spec(Object.assign({}, draft, { avatar: { icon: c.key } })).text || '?') : L.ICONS[c.key];
+      return d.icon === c.key;
+    });
   const palette = (L && L.PALETTE) || [];
   const customColor = AV.custom && AV.custom.color && !palette.some((c) => c.name === AV.custom.color)
     ? { name: AV.custom.color, bg: L.color(AV.custom.color), custom: true } : null;
-  [{ name: 'auto', bg: null }].concat(palette, customColor && customColor.bg ? [customColor] : []).forEach((c) => {
-    const on = (d.color || 'auto') === c.name;
-    const label = c.custom ? `Custom color ${c.name}` : c.bg ? c.name : 'Automatic';
-    const b = h('button', { type: 'button', role: 'radio', class: 'av-swatch av-color' + (c.bg ? '' : ' is-auto') + (c.custom ? ' is-custom' : ''),
-      'data-color': c.custom ? 'custom' : c.name, 'aria-checked': String(on), tabindex: on ? '0' : '-1',
-      title: label, 'aria-label': label,
-      onclick: () => { d.color = c.bg ? c.name : null; renderAvatarDialog(); } });
-    if (c.bg) b.style.backgroundColor = c.bg;          // CSSOM, never a style attribute in markup
-    colors.append(b);
-  });
-  // Whatever the value, each group keeps exactly one swatch in the keyboard route.
-  for (const g of [icons, colors]) {
-    if (!g.querySelector('[tabindex="0"]') && g.firstElementChild) g.firstElementChild.tabIndex = 0;
-  }
+  const colors = [{ name: 'auto', bg: null }].concat(palette, customColor && customColor.bg ? [customColor] : [])
+    .map((c) => Object.assign({ key: (c.custom ? 'custom:' : '') + c.name,
+      label: c.custom ? `Custom color ${c.name}` : c.bg ? c.name : 'Automatic' }, c));
+  syncSwatches($('av-colors'), colors,
+    (c) => {
+      const b = h('button', { type: 'button', role: 'radio', class: 'av-swatch av-color' + (c.bg ? '' : ' is-auto') + (c.custom ? ' is-custom' : ''),
+        'data-key': c.key, 'data-color': c.custom ? 'custom' : c.name, title: c.label, 'aria-label': c.label,
+        onclick: () => { if (AV.draft && !avatarSaving()) { AV.draft.color = c.bg ? c.name : null; renderAvatarDialog(); } } });
+      if (c.bg) b.style.backgroundColor = c.bg;          // CSSOM, never a style attribute in markup
+      return b;
+    },
+    (el, c) => (d.color || 'auto') === c.name);
+  const pending = !!avatarPending();
+  const saving = avatarSaving();                        // read only until the Save settles
   $('av-remove').hidden = !d.image;
+  $('av-remove').disabled = pending;
   $('av-icons').classList.toggle('is-muted', !!d.image);
-  $('av-save').disabled = AV.saving;
+  for (const g of [$('av-icons'), $('av-colors')]) g.setAttribute('aria-disabled', String(saving));
+  $('av-name').readOnly = saving;
+  $('av-upload').disabled = pending;
+  $('av-save').disabled = pending;
 }
 
 // Keyboard route (Tab never moves focus on this board): Up and Down step through the dialog's fields
@@ -1945,7 +2067,7 @@ function renderAvatarDialog() {
 // swatch group (the choice follows focus) or move between Cancel and Save.
 function avatarFields() {
   return [$('av-name'), $('av-icons'), $('av-colors'), $('av-upload'), $('av-remove'),
-    $('avatar-form').querySelector('[data-close]'), $('av-save')].filter((el) => !el.hidden && !el.disabled);
+    $('avatar-form').querySelector('[data-close]'), $('av-save')].filter((el) => !el.closest('[hidden]') && !el.disabled);
 }
 
 function focusAvatarField(el) {
@@ -1984,61 +2106,124 @@ $('av-remove').addEventListener('click', () => { if (AV.draft) { AV.draft.image 
 $('av-file').addEventListener('change', async () => {
   const file = $('av-file').files && $('av-file').files[0];
   $('av-file').value = '';
-  if (!file || !AV.agent) return;
+  if (!file || !AV.target || avatarPending()) return;
   const problem = B.avatarFileProblem(file);
   $('av-error').textContent = problem;
   if (problem) return;                                  // nothing is sent
-  const a = AV.agent;
+  const a = AV.target;
+  const project = AV.kind === 'project';
+  const key = avatarKey(AV.kind, a.id);
   const session = AV.session;
-  const mine = () => session === AV.session;            // still the dialog this upload started from
-  $('av-upload').disabled = true;
+  const mine = () => session === AV.session;            // still the opening this upload started from
+  const here = () => !!AV.target && avatarKey(AV.kind, AV.target.id) === key;   // this opening or a later one for the same target
+  // The keyboard came from Upload image (the file chooser hands focus back to it); it is disabled until
+  // the upload settles, which drops focus to the page, so it gets it back then.
+  const back = document.activeElement === $('av-upload');
+  setAvatarPending(key, 'upload', true);                // Save waits for it (see AV_PENDING)
   $('av-image-note').textContent = 'Uploading…';
+  renderAvatarDialog();
   try {
-    const r = await api('POST', `/api/v1/admin/principals/${a.id}/avatar`, file, { 'Content-Type': file.type });
-    const av = r.avatar && typeof r.avatar === 'object' ? r.avatar : Object.assign({}, draftAvatar(AV.draft) || {}, { image: r.url });
-    applyPersonUpdate(a.id, { avatar: av });            // live now; the principal event confirms it
-    if (mine()) {
+    const r = await api('POST', `/api/v1/admin/${project ? 'projects' : 'principals'}/${a.id}/avatar`, file,
+      { 'Content-Type': file.type });
+    const av = r.avatar && typeof r.avatar === 'object' ? r.avatar
+      : Object.assign({}, draftAvatar(avatarParts(avatarConfirmed(key, a).avatar)) || {}, { image: r.url });
+    setAvatarPending(key, 'upload', false);
+    confirmAvatar(key, { avatar: av });                 // the server set the picture: the new baseline
+    // Live now; the principal or project event confirms it.
+    if (project) applyProjectUpdate(a.id, { avatar: av });
+    else applyPersonUpdate(a.id, { avatar: av });
+    if (here() && AV.draft) {                           // only the picture: the icon and color stay the draft's
       AV.draft.image = avatarParts(av).image;
       $('av-image-note').textContent = 'Picture updated.';
     }
   } catch (e) {
-    if (mine()) {
-      $('av-error').textContent = e.status === 413 ? 'That image is too large for the server.' : `Upload failed: ${e.message}`;
-      $('av-image-note').textContent = 'PNG, JPEG or WebP, up to 512 KB. Applies right away.';
-    }
+    setAvatarPending(key, 'upload', false);
+    const why = e.status === 413 ? 'That image is too large for the server.' : `Upload failed: ${e.message}`;
+    if (here() && $('avatar-dialog').open) {
+      $('av-error').textContent = why;
+      $('av-image-note').textContent = AV_NOTE;
+    } else toast(why, 'bad');                            // closed meanwhile: still said
   } finally {
-    if (mine()) { $('av-upload').disabled = false; renderAvatarDialog(); }
+    setAvatarPending(key, 'upload', false);
+    if (here()) renderAvatarDialog();
+    const ae = document.activeElement;
+    if (mine() && back && (!ae || ae === document.body || ae === $('avatar-dialog'))) $('av-upload').focus();
   }
 });
 
 $('avatar-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
-  const a = AV.agent;
+  const a = AV.target;
   const d = AV.draft;
-  if (!a || !d || AV.saving) return;
-  const name = (d.name || '').trim();
+  const project = AV.kind === 'project';
+  // Enter in the name field submits too: never while a picture uploads (its draft lacks it) or a Save of
+  // the same target is still in flight (see AV_PENDING).
+  if (!a || !d || avatarPending()) return;
+  const name = project ? a.name : (d.name || '').trim();
   if (!name) { $('av-error').textContent = 'Give the agent a name.'; $('av-name').focus(); return; }
+  const key = avatarKey(AV.kind, a.id);
+  // Compared with what the server last confirmed (AV_CONFIRMED), not with the object captured at open time.
+  const base = avatarConfirmed(key, { name: project ? a.name : a.display_name, avatar: a.avatar });
   const body = {};
-  if (name !== a.display_name) body.display_name = name;
+  if (!project && name !== base.name) body.display_name = name;
   const next = draftAvatar(d);
-  if (JSON.stringify(next) !== JSON.stringify(draftAvatar(avatarParts(a.avatar)))) body.avatar = next;
+  if (JSON.stringify(next) !== JSON.stringify(draftAvatar(avatarParts(base.avatar)))) body.avatar = next;
   if (!Object.keys(body).length) { $('avatar-dialog').close(); return; }
   const session = AV.session;
   const mine = () => session === AV.session;            // a later opening (another agent) is left alone
-  AV.saving = true;
+  const later = () => !mine() && !!AV.target && avatarKey(AV.kind, AV.target.id) === key;   // reopened meanwhile
+  const saving = { name, avatar: 'avatar' in body ? next : base.avatar };
+  setAvatarPending(key, 'save', saving);
+  $('av-image-note').textContent = 'Saving…';
   renderAvatarDialog();
   try {
-    await api('PATCH', `/api/v1/admin/principals/${a.id}`, body);
-    applyPersonUpdate(a.id, Object.assign({}, body.display_name ? { display_name: name } : {}, 'avatar' in body ? { avatar: next } : {}));
-    toast(`Saved ${name}.`);
+    let saved = saving.avatar;
+    if (project) {
+      const r = await api('PATCH', `/api/v1/projects/${a.id}`, body);    // the avatar only: owner-only on the server
+      if (r && r.project) saved = r.project.avatar;
+      setAvatarPending(key, 'save', null);
+      confirmAvatar(key, { avatar: saved });
+      applyProjectUpdate(a.id, { avatar: saved });
+      toast(`Saved the ${name} avatar.`);
+    } else {
+      await api('PATCH', `/api/v1/admin/principals/${a.id}`, body);
+      setAvatarPending(key, 'save', null);
+      confirmAvatar(key, { name, avatar: saved });
+      applyPersonUpdate(a.id, Object.assign({}, body.display_name ? { display_name: name } : {}, 'avatar' in body ? { avatar: next } : {}));
+      toast(`Saved ${name}.`);
+    }
     if (mine()) $('avatar-dialog').close();
+    else if (later()) {                                 // the reopened editor starts from what was saved
+      setAvatarDraft(name, saved);
+      $('av-image-note').textContent = AV_NOTE;
+    }
   } catch (e) {
-    if (mine()) $('av-error').textContent = `Could not save: ${e.message}`;
-    else toast(`Could not save ${name}: ${e.message}`, 'bad');
+    setAvatarPending(key, 'save', null);
+    if (later()) {                                      // it never saved: back to the avatar before it
+      const was = avatarConfirmed(key, base);
+      setAvatarDraft(was.name, was.avatar);
+    }
+    if ((mine() || later()) && $('avatar-dialog').open) {
+      $('av-error').textContent = `Could not save: ${e.message}`;
+      $('av-image-note').textContent = AV_NOTE;
+    } else toast(`Could not save ${name}: ${e.message}`, 'bad');      // closed meanwhile: still said
   } finally {
-    if (mine()) { AV.saving = false; renderAvatarDialog(); }
+    setAvatarPending(key, 'save', null);
+    if (mine() || later()) renderAvatarDialog();
   }
 });
+
+// A project's avatar changed here (Task #24): Projects, the Conversations list, an open project chat's header
+// and an open Edit project dialog follow at once; the project event's board reload confirms it.
+function applyProjectUpdate(id, fields) {
+  const p = projectById(id);
+  if (p) Object.assign(p, fields);
+  if (editingProject && editingProject.id === id && editingProject !== p) Object.assign(editingProject, fields);
+  renderProjects();
+  renderConvList();
+  if (S.conv && B.isGroup(S.conv)) renderThreadHeader();
+  paintProjectAvatarRow();
+}
 
 // One person changed (a save here, or a principal event): every place that shows them follows at once:
 // the sidebar card, conversation rows, the open thread's header, and messages already on screen.
@@ -2153,7 +2338,8 @@ function convTitle(c) {
   return c.kind === 'agent_agent' ? names.join(' and ') : (names[0] || 'Conversation');
 }
 
-// A square glyph tile for project and task chats (people get round avatars).
+// A square glyph tile for task chats (a checkbox; project chats show their project's avatar, Task #24, and
+// people get round avatars).
 function groupTile(kind, size) {
   return h('span', { class: 'group-tile is-' + kind + (size ? ' is-' + size : ''), 'aria-hidden': 'true' },
     icon(kind === 'task' ? 'task' : 'project', size === 'sm' ? 14 : 16));
@@ -2210,8 +2396,9 @@ function convRow(c, opts) {
   const consul = c.kind === 'owner_agent' && agents.some((m) => m.role === 'consul');
   const active = S.conv && S.conv.id === c.id;
   const unread = B.ownerUnread(c);
-  const lead = group ? groupTile(c.kind, o.child ? 'sm' : null) : c.kind === 'agent_agent' && MOD.av ? MOD.av.stack(agents, 'xs')
-    : avatar(agents[0] || {}, 'md', { status: null, consul });
+  const lead = c.kind === 'project' ? projectAvatar(convProject(c), 'md')
+    : group ? groupTile(c.kind, o.child ? 'sm' : null) : c.kind === 'agent_agent' && MOD.av ? MOD.av.stack(agents, 'xs')
+      : avatar(agents[0] || {}, 'md', { status: null, consul });
   const dm = c.kind === 'owner_agent';
   const menu = dm || group;                    // DMs, project and task chats: right-click to hide
   const members = groupMembersCount(c);
@@ -2532,6 +2719,7 @@ function syncChatsTabPopup() {
 }
 
 function unreadLead(c) {
+  if (c.kind === 'project') return projectAvatar(convProject(c), 'sm');     // Task #24: a rounded square, like its row
   if (B.isGroup(c)) return groupTile(c.kind, null);
   const agents = convAgents(c);
   return avatar(agents[0] || {}, 'sm', { status: null, consul: agents.some((m) => m.role === 'consul') });
@@ -3317,7 +3505,7 @@ function renderThreadHeader() {
       ? [g.project ? `Task in ${g.project.name}` : 'Task chat', g.leader ? `led by ${g.leader.display_name}` : 'no leader']
       : ['Project chat', g.leader ? `managed by ${g.leader.display_name}` : 'no manager'];
     head.classList.add('is-group');
-    head.append(groupTile(kind),
+    head.append(kind === 'project' ? projectAvatar(g.project || convProject(S.conv), 'md') : groupTile(kind),
       h('div', { class: 'conv-who' },
         h('div', { class: 'who-name' }, h('span', { text: convTitle(S.conv) }),
           h('span', { class: 'tag-group is-' + kind, text: groupKindLabel(kind) }),
@@ -4218,12 +4406,90 @@ function saveDraft() {
 }
 
 // Never measures a hidden composer: a hidden textarea reads 0 and would collapse a grown draft.
+// Stage 5G keyboard state (see syncKeyboard below).
+const KB = { open: false, frame: 0, coarse: window.matchMedia('(pointer: coarse)') };
+
 function autoGrow() {
   const comp = $('composer');
   if (comp.hidden || comp.offsetParent === null || $('pane-chats').offsetParent === null) return;
   const el = $('compose-body');
-  if (!B.growTextarea(el, Math.min(220, window.innerHeight * 0.32), 40)) return;
+  const vv = window.visualViewport;
+  // With the soft keyboard open (Stage 5G) the textarea stays small, so the thread keeps its room.
+  const short = KB.open && document.documentElement.dataset.kbFit;    // a short keyboard: one line, then scroll
+  const cap = short ? 40 : KB.open && vv ? Math.min(120, vv.height * 0.28) : Math.min(220, window.innerHeight * 0.32);
+  if (!B.growTextarea(el, cap, 40)) return;
   $('pane-chats').style.setProperty('--composer-h', comp.offsetHeight + 'px');
+}
+
+// Send keeps the message box focused, so on a phone the keyboard stays open between messages (no
+// close-and-reopen relayout on every send); the click itself still submits.
+$('compose-send').addEventListener('pointerdown', (ev) => {
+  if (document.activeElement === $('compose-body')) ev.preventDefault();
+});
+
+// --- Stage 5G: the soft keyboard on iOS Safari --------------------------------------------------
+// iOS keeps the layout viewport (and 100dvh) at full height when the keyboard opens and scrolls the page
+// instead, so the header slides off the top and a dark gap opens under the composer. On touch devices
+// whose visual viewport becomes much shorter than the layout viewport (not a pinch zoom), the app follows
+// the visual viewport: --app-h and --app-top on <html> (CSSOM, never a style attribute) and data-kb="1",
+// which the stylesheet turns into a fixed, keyboard-tall shell. Android Chrome resizes the layout itself
+// (interactive-widget=resizes-content) and desktops never shrink, so neither ever enters this state.
+
+function syncKeyboard() {
+  KB.frame = 0;
+  const vv = window.visualViewport;
+  const root = document.documentElement;
+  const box = $('messages');
+  const ae = document.activeElement;
+  const typing = !!(ae && ae.matches && ae.matches('input, textarea, [contenteditable="true"]'));
+  // The current layout height is the reference (QA on Task #13): with an Android-style resize the layout
+  // and the visual viewport shrink together, so that is never a keyboard. iOS keeps the layout tall.
+  const layoutH = Math.max(window.innerHeight, root.clientHeight);
+  const stick = box.clientHeight > 0 && nearBottom(box);      // keep the reader at the end if they were there
+  const scrolled = (document.scrollingElement || root).scrollTop > 0;
+  const read = () => B.viewportState({ touch: KB.coarse.matches, scale: vv && vv.scale, innerH: window.innerHeight,
+    baseH: layoutH, vvH: vv && vv.height, vvTop: vv && vv.offsetTop, focused: typing });
+  let state = vv ? read() : { kb: false };
+  if (state.kb && scrolled) {                                 // undo the page scroll iOS adds on focus first,
+    window.scrollTo(0, 0);                                    // then read the viewport again (no double offset)
+    state = read();
+  }
+  if (state.kb) {
+    root.style.setProperty('--app-h', state.appH + 'px');
+    root.style.setProperty('--app-top', state.appTop + 'px');
+    if (root.dataset.kb !== '1') root.dataset.kb = '1';
+    const fit = B.keyboardFit(state.appH);
+    if (fit === 'full') delete root.dataset.kbFit;
+    else if (root.dataset.kbFit !== fit) root.dataset.kbFit = fit;
+  } else if (KB.open) {
+    delete root.dataset.kb;
+    delete root.dataset.kbFit;
+    root.style.removeProperty('--app-h');
+    root.style.removeProperty('--app-top');
+    if (scrolled) window.scrollTo(0, 0);                      // iOS can leave the page scrolled after closing
+  }
+  const changed = state.kb !== KB.open;
+  KB.open = state.kb;
+  if (changed || state.kb) {
+    autoGrow();
+    if (stick) box.scrollTop = box.scrollHeight;
+  }
+}
+
+function scheduleKeyboard() { if (!KB.frame) KB.frame = requestAnimationFrame(syncKeyboard); }
+
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', scheduleKeyboard);
+  window.visualViewport.addEventListener('scroll', scheduleKeyboard);
+}
+window.addEventListener('orientationchange', () => { scheduleKeyboard(); setTimeout(scheduleKeyboard, 320); });
+// The keyboard animates in after focus and out after blur: check now and once it has settled.
+for (const type of ['focusin', 'focusout']) {
+  document.addEventListener(type, (ev) => {
+    if (!ev.target.matches || !ev.target.matches('input, textarea, [contenteditable="true"]')) return;
+    scheduleKeyboard();
+    setTimeout(scheduleKeyboard, 320);
+  });
 }
 
 // A draft's reply target may be older than the loaded window: it stays pending (and is still sent
@@ -4312,6 +4578,18 @@ function renderComposer() {
   renderImages();
   autoGrow();
   requestAnimationFrame(() => autoGrow());
+}
+
+// Above a short keyboard (data-kb-fit) the reply preview and the image strip give way to this one line
+// (QA on Task #13: a staged image or a quote pushed Send under the keyboard). They return when it closes.
+function renderFitChip() {
+  const n = S.staged.length;
+  const reply = S.replyTo ? (S.replyTo.pending ? `Replying to message #${S.replyTo.id}`
+    : `Replying to ${S.replyTo.sender ? S.replyTo.sender.display_name : 'a message'}`) : '';
+  const text = [reply, n ? `${n} image${n === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · ');
+  const chip = $('compose-fit');
+  chip.textContent = text;
+  chip.hidden = !text;
 }
 
 // --- group chats: routing hint and @mention autocomplete ------------------------------------
@@ -4501,6 +4779,7 @@ function renderImages() {
   }
   $('compose-send').disabled = S.sending || S.staged.some((item) => !item.image) || (!allowed && S.staged.length > 0)
     || !($('compose-body').value.trim() || S.staged.length);
+  renderFitChip();
 }
 
 async function stageImages(files) {
@@ -4835,6 +5114,13 @@ function projectsFocusRestore(root, mark) {
   if (el) el.focus({ preventScroll: true });
 }
 
+// Header create buttons (William's choice E): a "+" square, the label in the tooltip and the accessible name.
+// A disabled one says why in its tooltip.
+function addButton(label, onclick, disabledWhy) {
+  return h('button', { type: 'button', class: 'add-btn', 'aria-label': label, title: disabledWhy || label,
+    disabled: !!disabledWhy, onclick }, icon('plus', 18));
+}
+
 function renderProjects() {
   if (!S.board) return;
   const mark = projectsFocusMark($('projects'));
@@ -4843,7 +5129,7 @@ function renderProjects() {
   const filter = S.view.projectStatusFilter;
   const list = h('div', { class: 'proj-list' },
     h('div', { class: 'proj-toolbar' }, h('h2', { class: 'pane-title', text: 'Projects' }),
-      h('button', { type: 'button', class: 'primary', onclick: () => openProjectDialog(null) }, 'New project')),
+      addButton('New project', () => openProjectDialog(null))),
     h('div', { class: 'filters', role: 'group', 'aria-label': 'Filter projects by status' },
       [['all', 'All']].concat(PROJECT_STATES).map(([k, label]) => h('button', { type: 'button', class: 'filter',
         'aria-pressed': String(filter === k), onclick: () => { S.view.projectStatusFilter = k; saveView(); renderProjects(); } }, label))));
@@ -4858,7 +5144,8 @@ function renderProjects() {
       title: p.conversation_id != null ? 'Click for tasks · Middle-click for the project chat' : null,
       onclick: () => { S.view.activeProjectId = p.id; S.view.projectView = 'detail'; saveView(); renderProjects(); renderTabs(); } },
       h('button', { type: 'button', class: 'proj-card-main', 'aria-current': active ? 'true' : null },
-        h('span', { class: 'proj-card-top' }, h('span', { class: 'proj-card-name', text: p.name }), projectPill(p.status)),
+        h('span', { class: 'proj-card-top' }, projectAvatar(p, 'sm'), h('span', { class: 'proj-card-name', text: p.name }),
+          projectPill(p.status)),
         countBar(counts),
         h('span', { class: 'proj-card-foot' },
           h('span', { class: 'person' }, p.pm ? avatar(p.pm, 'xs') : null, p.pm ? p.pm.display_name : 'No manager'),
@@ -4892,7 +5179,7 @@ function projectDetail(p) {
     h('div', { class: 'proj-head-top' },
       h('button', { type: 'button', class: 'proj-back conv-back quiet', 'aria-label': 'Back to projects',
         onclick: () => { S.view.projectView = 'list'; saveView(); renderTabs(); } }, icon('back', 18)),
-      h('h2', { class: 'pane-title', text: p.name }), projectPill(p.status),
+      projectAvatar(p, 'md'), h('h2', { class: 'pane-title', text: p.name }), projectPill(p.status),
       chatButton(p.conversation_id, `${p.name} project`, { cls: 'ghost', text: 'Project chat' }),
       h('button', { type: 'button', class: 'ghost', onclick: () => openProjectDialog(p) }, 'Edit project')),
     p.description ? h('div', { class: 'msg-body' }, renderBody(p.description)) : null,
@@ -4905,8 +5192,8 @@ function projectDetail(p) {
       [['all', 'All']].concat(TASK_STATES).map(([k, label]) => h('button', { type: 'button', class: 'filter',
         'aria-pressed': String(tf === k), onclick: () => { S.view.taskStatusFilter = k; saveView(); renderProjects(); } },
         label + (k === 'all' ? '' : ` ${counts[k] || 0}`)))),
-    h('button', { type: 'button', class: 'primary', disabled: !p.members.length,
-      title: p.members.length ? null : 'Add members before creating tasks', onclick: () => openTaskDialog(p, null) }, 'New task')));
+    addButton('New task', () => openTaskDialog(p, null),
+      p.members.length ? null : 'Add members before creating tasks')));
   const closed = (s) => (s === 'done' || s === 'cancelled' ? 1 : 0);
   const tasks = p.tasks.filter((t) => tf === 'all' || t.status === tf)
     .sort((a, b) => closed(a.status) - closed(b.status) || b.priority - a.priority || a.id - b.id);
@@ -5005,10 +5292,43 @@ function openProjectDialog(p) {
     paint();
   };
   paint();
+  paintProjectAvatarRow();
   $('pf-error').textContent = '';
   $('project-dialog').showModal();
   $('pf-name').focus();
 }
+
+// Task #24: Edit project shows the project's avatar and opens the shared avatar editor for it (saved on
+// its own, owner only). A new project gets initials and a stable color; its avatar can be changed once
+// it exists. Keyboard (Tab never moves focus): Down from Name reaches Change avatar, Up goes back, Down
+// goes on to the description.
+function paintProjectAvatarRow() {
+  const row = $('pf-avatar-row');
+  const p = editingProject ? (projectById(editingProject.id) || editingProject) : null;
+  row.hidden = !p;
+  if (!p) return;
+  clear($('pf-avatar-face')).append(projectAvatar(p, 'lg'));
+  $('pf-avatar').setAttribute('aria-label', `Change the avatar of ${p.name}`);
+}
+
+$('pf-avatar').addEventListener('click', () => {
+  if (editingProject) openProjectAvatarDialog(projectById(editingProject.id) || editingProject);
+});
+
+$('project-form').addEventListener('keydown', (ev) => {
+  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.isComposing || $('pf-avatar-row').hidden) return;
+  const id = ev.target.id;
+  const next = ev.key === 'ArrowDown' ? (id === 'pf-name' ? $('pf-avatar') : id === 'pf-avatar' ? $('pf-desc') : null)
+    : ev.key === 'ArrowUp' && id === 'pf-avatar' ? $('pf-name') : null;
+  if (next) { ev.preventDefault(); next.focus(); }
+});
+
+// Back from the avatar editor to Edit project: its preview shows the saved avatar, focus on the button.
+$('avatar-dialog').addEventListener('close', () => {
+  if (AV.kind !== 'project' || $('avatar-dialog').open || !$('project-dialog').open) return;
+  paintProjectAvatarRow();
+  $('pf-avatar').focus();
+});
 
 $('project-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();

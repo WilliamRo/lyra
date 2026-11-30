@@ -106,6 +106,12 @@ button.primary:hover:not(:disabled) { filter: brightness(1.07); }
 button.primary:active:not(:disabled) { filter: brightness(.96); }
 button.ghost { color: var(--accent); border-color: var(--line-strong); background: var(--card); }
 button.ghost:hover:not(:disabled) { background: var(--hover); border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong)); }
+/* Header create buttons (New project, New task; William's choice E): a quiet "+" square on the info wash.
+   The label is the tooltip and the accessible name; 44 px on touch. */
+button.add-btn { display: inline-grid; place-items: center; width: 34px; height: 34px; min-height: 34px; padding: 0;
+  background: var(--info-wash); color: var(--accent); align-self: flex-start; }   /* beside the first row of wrapped filters */
+button.add-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+@media (pointer: coarse), (max-width: 959px) { button.add-btn { width: 44px; height: 44px; min-height: 44px; } }
 button.danger { color: var(--bad); border-color: var(--line-strong); background: var(--card); }
 button.danger:hover:not(:disabled) { background: var(--bad-wash); border-color: color-mix(in srgb, var(--bad) 45%, var(--line-strong)); }
 button.quiet { color: var(--muted); padding: .3rem .55rem; min-height: 32px; }
@@ -719,7 +725,7 @@ mark.hit { color: inherit; background: light-dark(rgba(250, 204, 21, .4), rgba(2
 .mode-seg .seg-btn:hover:not([aria-checked="true"]) { color: var(--text); background: var(--hover); }
 .mode-seg .seg-btn.is-jump[aria-checked="true"] { color: var(--accent); background: var(--info-wash);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent); }
-.draft-hint { font-size: .75rem; }
+.draft-hint { font-size: .75rem; white-space: nowrap; }   /* one quiet word pair, never two lines */
 .reply-to { display: flex; align-items: center; gap: .5rem; font-size: .8rem; color: var(--muted); background: var(--bg);
   border-radius: 8px; padding: .2rem .25rem .2rem .55rem; min-width: 0; }
 .reply-to span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -749,6 +755,50 @@ mark.hit { color: inherit; background: light-dark(rgba(250, 204, 21, .4), rgba(2
 .attach-btn[aria-disabled="true"]:hover { color: var(--muted); background: transparent; }
 .composer-row { min-height: 36px; }
 #compose-send { border-radius: var(--r-pill); padding-left: 1.1rem; padding-right: 1.1rem; }
+
+/* Stage 5G: the phone composer. One toolbar row (paperclip, delivery toggle or routing hint, Send) down
+   to 360 px; "Draft saved" leaves the row on phones (the draft is still saved). */
+@media (max-width: 640px) {
+  .composer { padding: .45rem .55rem; padding-bottom: max(.45rem, env(safe-area-inset-bottom)); gap: .35rem; }
+  .composer-row { flex-wrap: nowrap; gap: .4rem; }
+  .composer-left { flex: 1 1 auto; flex-wrap: nowrap; align-items: center; gap: .35rem; min-width: 0; }
+  .composer-right { flex: none; gap: .4rem; }
+  .composer-left .tip { flex: none; }
+  .mode-seg .seg-btn { padding: .2rem .55rem; font-size: .78rem; }
+  .route-hint { flex: 1 1 auto; min-width: 0; text-overflow: ellipsis; }
+  .draft-hint { display: none; }
+  #compose-send { padding-left: .95rem; padding-right: .95rem; }
+}
+
+/* Stage 5G: iOS Safari keeps the layout viewport (and 100dvh) at full height while the soft keyboard is
+   open, so the app follows the visual viewport instead (app.js sets --app-h / --app-top and data-kb on
+   <html>, only on touch devices whose visual viewport shrinks well below the layout height). The header
+   stays on screen, the thread scrolls, and the composer sits flush on the keyboard with no safe-area pad. */
+html[data-kb="1"], html[data-kb="1"] body { overflow: hidden; overscroll-behavior: none; }
+html[data-kb="1"] #app { position: fixed; left: 0; right: 0; top: var(--app-top, 0px); height: var(--app-h, 100dvh); }
+html[data-kb="1"] #main:not([hidden]) { height: 100%; }
+html[data-kb="1"] .topbar { display: none; }               /* typing: the chat header (with Back) leads */
+html[data-kb="1"] .layout { padding-top: .35rem; padding-bottom: 0; }
+html[data-kb="1"] .conv-view { border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom-width: 0; }
+html[data-kb="1"] .composer { padding-bottom: .45rem; }
+html[data-kb="1"] .composer textarea { max-height: min(120px, calc(var(--app-h, 100dvh) * .28)); }
+/* A short keyboard (a phone in landscape): the header gives way so the composer and its Send always fit.
+   Compact (under 260 px): a one-line header and a one-line textarea. Minimal (under 190 px): no chat header. */
+html[data-kb-fit] .layout { padding-top: 0; }
+html[data-kb-fit] .composer { padding-top: .3rem; padding-bottom: .3rem; gap: .25rem; }
+html[data-kb-fit] .composer textarea { max-height: 40px; }
+html[data-kb-fit] .draft-hint { display: none; }
+html[data-kb-fit="compact"] .conv-header { min-height: 0; padding-top: .1rem; padding-bottom: .1rem; gap: .45rem; }
+html[data-kb-fit="compact"] .conv-header .who-sub { display: none; }
+html[data-kb-fit="compact"] .conv-header .avatar-md { width: 26px; height: 26px; font-size: 11px; }
+html[data-kb-fit="compact"] .conv-back { min-height: 40px; }
+html[data-kb-fit="minimal"] .conv-header { display: none; }
+/* The reply preview and the image strip become one line; a long error stays on one line too. */
+.compose-fit { display: none; margin: 0; font-size: .78rem; color: var(--muted); background: var(--bg); border-radius: 8px;
+  padding: .1rem .55rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+html[data-kb-fit] .compose-fit { display: block; }
+html[data-kb-fit] #reply-to, html[data-kb-fit] #compose-attachments, html[data-kb-fit] #compose-image-note { display: none; }
+html[data-kb-fit] #compose-error { margin-top: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* ============================================================================
    7. Projects
@@ -969,7 +1019,8 @@ dialog.help { padding: 1.1rem 1.2rem; }
   .control-consumer { grid-area: consumer; } .control-wake { grid-area: wake; }
 }
 
-/* Project and task chats in Conversations: a square tile (people stay round), a kind tag, members. */
+/* Project and task chats in Conversations: the project's rounded-square avatar or the task's square tile (people
+   stay round), a kind tag, members. */
 .group-tile { flex: none; width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; color: var(--muted);
   background: var(--code); border: 1px solid var(--line); }
 .group-tile.is-sm { width: 28px; height: 28px; border-radius: 8px; }
@@ -1108,6 +1159,18 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
 
 /* Stage 5C: Edit name & avatar. A live preview, icon and color swatches (radio groups), a picture. */
 .avatar-sheet { width: min(460px, calc(100vw - 2rem)); }
+/* Task #24: project avatars are rounded squares (avatar.css) on Projects cards and headers and in project chat
+   rows and headers. Edit project shows the avatar with Change avatar, which opens the same editor; for a
+   project the editor has no name field and draws its swatches square too. */
+.proj-card-top .proj-card-name { flex: 1; }
+.pf-avatar { display: flex; align-items: center; gap: .7rem; padding: .55rem .65rem; border: 1px solid var(--line);
+  border-radius: 12px; background: var(--bg); }
+.pf-avatar-face { display: inline-grid; place-items: center; flex: none; }
+.pf-avatar-text { display: grid; gap: .1rem; flex: 1; min-width: 0; }
+.pf-avatar-label { font-size: .82rem; color: var(--muted); }
+.pf-avatar > button { flex: none; white-space: nowrap; }
+.avatar-sheet.is-project .av-swatch { border-radius: 28%; }
+.av-swatches[aria-disabled="true"] { opacity: .55; }        /* read only while a Save settles */
 /* Stage 5F: the task history dialog, a timeline (oldest first, the newest marked Current) and an Add form. */
 .history-sheet { width: min(620px, calc(100vw - 2rem)); }
 .history-sheet .sheet-form { max-height: min(86vh, 820px); grid-template-rows: auto minmax(0, 1fr) auto auto; }

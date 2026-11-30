@@ -97,20 +97,20 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['overflow'], [], 'elements crossing their containers')
 
   def test_desktop_board_light(self):
-    self.check(self.run_probe(1440, 900), 'desktop', 106)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 3 Stage 5C + 7 Stage 5E + 4 Stage 5D + 1 reset countdown + 1 Task #21 + 2 agent work + 1 Task #26
+    self.check(self.run_probe(1440, 900), 'desktop', 108)        # 56 board + 17 Wave 2 + 9 Stage 4F + 5 Stage 5A + 3 Stage 5C + 7 Stage 5E + 4 Stage 5D + 1 reset countdown + 1 Task #21 + 2 agent work + 2 Task #24 + 1 Task #26
 
   def test_desktop_board_dark(self):
-    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 106, theme='dark')
+    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 108, theme='dark')
 
   def test_phone_board_light(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2)
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 18)
+    self.check(r, 'mobile', 19)                                   # 17 + 1 Task #24 + 1 Task #26
 
   def test_phone_board_dark(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2, theme='dark')
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 18, theme='dark')
+    self.check(r, 'mobile', 19, theme='dark')
 
   def test_initial_load_reads_board_then_conversations_then_events(self):
     # The SSE cursor comes from /board; /conversations must be read after it and the stream opened
@@ -926,6 +926,699 @@ class WiredBoardTests(unittest.TestCase):
       # The server really changed: the next board read agrees.
       board = self.board.owner.call('GET', '/api/v1/board')
       self.assertEqual(next(a for a in board['agents'] if a['handle'] == 'claude')['avatar'], {'image': url})
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_phone_composer_is_one_row_and_docks_above_a_soft_keyboard(self):
+    # Stage 5G: paperclip, the delivery toggle and Send share one row down to 360 px; "Draft saved"
+    # never wraps (and leaves the phone row); a soft keyboard that shrinks only the visual viewport
+    # (iOS Safari) keeps the header on screen and the composer flush on the keyboard.
+    for width, height in ((430, 932), (390, 844), (360, 780)):
+      with self.subTest(width=width):
+        chrome = Chrome().open_page(width, height, mobile=True, dpr=2)
+        try:
+          chrome.navigate(self.proxy.base + '/')
+          chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                          timeout=20)
+          chrome.eval("[...document.querySelectorAll('.conv-row')].find((r) => r.querySelector('.conv-title span').textContent"
+                      " === 'Dario').querySelector('.conv-main').click(), true")
+          chrome.wait_for("document.querySelector('.chats').dataset.view === 'thread' && !document.getElementById('compose-mode').hidden"
+                          " && document.querySelectorAll('#messages .msg').length > 0", timeout=10)
+          row = chrome.eval("""(() => {
+            const r = (el) => { const b = el.getBoundingClientRect(); return { top: b.top, bottom: b.bottom, left: b.left, right: b.right, h: b.height }; };
+            const items = [document.getElementById('compose-attach'), ...document.querySelectorAll('#compose-mode .seg-btn'),
+                           document.getElementById('compose-send')].map(r);
+            const comp = document.getElementById('composer');
+            return { items, labels: [...document.querySelectorAll('#compose-mode .seg-btn')].map((b) => b.textContent).join('|'),
+                     compOverflow: comp.scrollWidth - comp.clientWidth, docOverflow: document.documentElement.scrollWidth - innerWidth,
+                     compRight: comp.getBoundingClientRect().right };
+          })()""")
+          self.assertEqual(row['labels'], 'Queue|Jump queue')
+          centers = [(i['top'] + i['bottom']) / 2 for i in row['items']]
+          self.assertLess(max(centers) - min(centers), 4, f'one row at {width} px: {centers}')
+          self.assertTrue(all(i['h'] >= 43.5 for i in row['items']), [i['h'] for i in row['items']])
+          self.assertTrue(all(i['right'] <= row['compRight'] + 0.5 for i in row['items']), 'nothing clipped at the right')
+          self.assertLessEqual(row['compOverflow'], 1)
+          self.assertLessEqual(row['docOverflow'], 1)
+          # "Draft saved" is written but stays out of the phone row, and never wraps anywhere.
+          chrome.eval("document.getElementById('compose-body').focus(), true")
+          chrome.send('Input.insertText', {'text': 'hi'})
+          chrome.wait_for("document.getElementById('draft-hint').textContent === 'Draft saved'", timeout=3)
+          self.assertEqual(chrome.eval("getComputedStyle(document.getElementById('draft-hint')).display"), 'none')
+          self.assertEqual(chrome.eval("getComputedStyle(document.getElementById('draft-hint')).whiteSpace"), 'nowrap')
+          # A soft keyboard as iOS Safari reports it: the visual viewport shrinks, the layout does not.
+          kb = 360
+          chrome.eval(f"""(() => {{ const vv = window.visualViewport;
+            Object.defineProperty(vv, 'height', {{ configurable: true, get: () => {kb} }});
+            Object.defineProperty(vv, 'offsetTop', {{ configurable: true, get: () => 0 }});
+            vv.dispatchEvent(new Event('resize')); return true; }})()""")
+          chrome.wait_for("document.documentElement.dataset.kb === '1'", timeout=3)
+          time.sleep(0.2)
+          geo = chrome.eval("""(() => {
+            const r = (el) => el.getBoundingClientRect();
+            const box = document.getElementById('messages');
+            const ta = document.getElementById('compose-body');
+            return { app: r(document.getElementById('app')).height, headTop: r(document.getElementById('conv-header')).top,
+                     headBottom: r(document.getElementById('conv-header')).bottom, compBottom: r(document.getElementById('composer')).bottom,
+                     msgs: box.clientHeight, scrollable: box.scrollHeight > box.clientHeight,
+                     atEnd: box.scrollHeight - box.scrollTop - box.clientHeight < 50,
+                     taMax: parseFloat(getComputedStyle(ta).maxHeight), pad: parseFloat(getComputedStyle(document.getElementById('composer')).paddingBottom),
+                     scrollY: window.scrollY };
+          })()""")
+          self.assertAlmostEqual(geo['app'], kb, delta=1)
+          self.assertGreaterEqual(geo['headTop'], 0, 'the chat header stays on screen')
+          self.assertLessEqual(geo['headBottom'], kb)
+          self.assertAlmostEqual(geo['compBottom'], kb, delta=1, msg='the composer sits flush on the keyboard: no gap')
+          self.assertGreater(geo['msgs'], 40)
+          self.assertTrue(geo['scrollable'] and geo['atEnd'], 'the thread scrolls and stays at its end')
+          self.assertLessEqual(geo['taMax'], min(120, kb * 0.28) + 0.5)
+          self.assertLessEqual(geo['pad'], 8, 'no safe-area padding while the keyboard is open')
+          self.assertEqual(geo['scrollY'], 0)
+          # Keyboard closed again: the normal layout returns.
+          chrome.eval("""(() => { const vv = window.visualViewport; delete vv.height; delete vv.offsetTop;
+            vv.dispatchEvent(new Event('resize')); return true; })()""")
+          chrome.wait_for("!document.documentElement.dataset.kb", timeout=3)
+          self.assertAlmostEqual(chrome.eval("document.getElementById('app').getBoundingClientRect().height"), height, delta=1)
+          self.assertEqual(chrome.console_problems(), [])
+        finally:
+          chrome.close()
+
+  def test_phone_keyboard_after_a_focus_scroll_on_exit_and_across_sends(self):
+    # Review (Task #13): iOS reports a panned visual viewport (offsetTop) after its focus scroll; the app
+    # resets the page scroll first, then follows the viewport. Closing clears everything and the page
+    # scroll iOS leaves behind. Send keeps the message box focused, so the keyboard stays up.
+    chrome = Chrome().open_page(390, 844, mobile=True, dpr=2)
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                      timeout=20)
+      chrome.eval("[...document.querySelectorAll('.conv-row')].find((r) => r.querySelector('.conv-title span').textContent"
+                  " === 'Dario').querySelector('.conv-main').click(), true")
+      chrome.wait_for("document.querySelector('.chats').dataset.view === 'thread' && !document.getElementById('composer').hidden", timeout=10)
+      chrome.eval("document.getElementById('compose-body').focus(), true")
+      # Fake the focus scroll: the page is scrolled by 120 px until the app scrolls it back.
+      chrome.eval("""(() => {
+        window.__scroll = 120; window.__resets = 0;
+        const se = document.scrollingElement;
+        Object.defineProperty(se, 'scrollTop', { configurable: true, get: () => window.__scroll, set: (v) => { window.__scroll = v; } });
+        Object.defineProperty(window, 'scrollY', { configurable: true, get: () => window.__scroll });
+        window.__realScrollTo = window.scrollTo;
+        window.scrollTo = (x, y) => { window.__resets += 1; window.__scroll = 0; };
+        const vv = window.visualViewport;
+        Object.defineProperty(vv, 'height', { configurable: true, get: () => 360 });
+        Object.defineProperty(vv, 'offsetTop', { configurable: true, get: () => 120 });
+        vv.dispatchEvent(new Event('resize')); return true; })()""")
+      chrome.wait_for("document.documentElement.dataset.kb === '1'", timeout=3)
+      time.sleep(0.2)
+      geo = chrome.eval("""(() => { const r = (id) => document.getElementById(id).getBoundingClientRect();
+        return { appTop: r('app').top, appH: r('app').height, head: r('conv-header').top, comp: r('composer').bottom,
+                 resets: window.__resets, scroll: window.__scroll }; })()""")
+      self.assertGreaterEqual(geo['resets'], 1, 'the page scroll was reset')
+      self.assertEqual(geo['scroll'], 0)
+      self.assertAlmostEqual(geo['appTop'], 120, delta=1, msg='the app follows the visual viewport offset')
+      self.assertAlmostEqual(geo['appH'], 360, delta=1)
+      self.assertTrue(120 <= geo['head'] <= 480, 'the header is inside the visible area')
+      self.assertAlmostEqual(geo['comp'], 480, delta=1, msg='flush on the keyboard')
+      # Send keeps the message box focused (the keyboard would stay open).
+      chrome.send('Input.insertText', {'text': 'next one'})
+      btn = chrome.eval("(() => { const b = document.getElementById('compose-send').getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()")
+      chrome.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': btn[0], 'y': btn[1]}]})
+      chrome.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+      chrome.wait_for("document.getElementById('compose-body').value === ''", timeout=5)
+      self.assertEqual(chrome.eval("document.activeElement && document.activeElement.id"), 'compose-body', 'still focused after Send')
+      # Closing: everything cleared, and the scroll iOS leaves behind reset once more.
+      chrome.eval("""(() => { window.__scroll = 80; const vv = window.visualViewport; delete vv.height; delete vv.offsetTop;
+        vv.dispatchEvent(new Event('resize')); return true; })()""")
+      chrome.wait_for("!document.documentElement.dataset.kb", timeout=3)
+      out = chrome.eval("""(() => { const st = document.documentElement.style;
+        return { h: st.getPropertyValue('--app-h'), t: st.getPropertyValue('--app-top'), scroll: window.__scroll,
+                 app: document.getElementById('app').getBoundingClientRect().height }; })()""")
+      self.assertEqual((out['h'], out['t']), ('', ''), 'both properties cleared')
+      self.assertEqual(out['scroll'], 0, 'the leftover scroll is reset on exit')
+      self.assertAlmostEqual(out['app'], 844, delta=1)
+      chrome.eval("window.scrollTo = window.__realScrollTo; delete window.scrollY; delete document.scrollingElement.scrollTop; true")
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def _open_dario_focused(self, chrome):
+    chrome.navigate(self.proxy.base + '/')
+    chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                    timeout=20)
+    chrome.eval("[...document.querySelectorAll('.conv-row')].find((r) => r.querySelector('.conv-title span').textContent"
+                " === 'Dario').querySelector('.conv-main').click(), true")
+    chrome.wait_for("!document.getElementById('composer').hidden && document.getElementById('compose-body').offsetParent !== null",
+                    timeout=10)
+    chrome.eval("document.getElementById('compose-body').focus(), true")
+    chrome.send('Input.insertText', {'text': 'draft'})
+
+  def test_phone_landscape_short_keyboard_keeps_send_whole(self):
+    # QA on Task #13: rotated to 844 x 390 with the keyboard open, only 230, 175 or 155 px stay visible.
+    # The header gives way (compact under 260 px, gone under 190 px); a staged image and a quoted reply
+    # shrink to one line; the composer and its Send always fit.
+    chrome = Chrome().open_page(844, 390, mobile=True, dpr=2)
+    tmp = tempfile.mkdtemp(prefix='lyra-landscape-', dir=os.environ.get('LYRA_TEST_TMP'))
+    self.addCleanup(shutil.rmtree, tmp, True)
+    png = os.path.join(tmp, 'plot.png')
+    with open(png, 'wb') as f:
+      f.write(png_bytes(320, 180))
+
+    def keyboard(vh):
+      chrome.eval(f"""(() => {{ const vv = window.visualViewport;
+        Object.defineProperty(vv, 'height', {{ configurable: true, get: () => {vh} }});
+        Object.defineProperty(vv, 'offsetTop', {{ configurable: true, get: () => 0 }});
+        vv.dispatchEvent(new Event('resize')); return true; }})()""")
+
+    def closed():
+      chrome.eval("""(() => { const vv = window.visualViewport; delete vv.height; delete vv.offsetTop;
+        vv.dispatchEvent(new Event('resize')); return true; })()""")
+      chrome.wait_for("!document.documentElement.dataset.kb && !document.documentElement.dataset.kbFit", timeout=3)
+
+    try:
+      self._open_dario_focused(chrome)
+      for state in ('plain', 'image', 'quote+image'):
+        if state == 'image':
+          closed()
+          root = chrome.send('DOM.getDocument', {'depth': 0})['root']['nodeId']
+          node = chrome.send('DOM.querySelector', {'nodeId': root, 'selector': '#compose-files'})['nodeId']
+          chrome.send('DOM.setFileInputFiles', {'files': [png], 'nodeId': node})
+          chrome.wait_for("document.querySelectorAll('#compose-attachments .staged-image img').length === 1"
+                          " && !document.getElementById('compose-send').disabled", timeout=10)
+        if state == 'quote+image':
+          closed()
+          chrome.eval("[...document.querySelectorAll('#messages .msg:not(.mine) button')].reverse()"
+                      ".find((b) => b.textContent === 'Reply').click(), true")
+          chrome.wait_for("!document.getElementById('reply-to').hidden", timeout=3)
+          chrome.eval("document.getElementById('compose-body').focus(), true")
+        for vh, fit in ((230, 'compact'), (175, 'minimal'), (155, 'minimal')):
+          with self.subTest(state=state, visible=vh):
+            keyboard(vh)
+            chrome.wait_for(f"document.documentElement.dataset.kbFit === '{fit}' && "
+                            f"Math.abs(document.getElementById('app').getBoundingClientRect().height - {vh}) < 1", timeout=3)
+            time.sleep(0.2)
+            geo = chrome.eval("""(() => { const r = (el) => el.getBoundingClientRect();
+              const send = document.getElementById('compose-send'), s = r(send), head = document.getElementById('conv-header');
+              const hit = document.elementFromPoint(s.left + s.width / 2, s.top + s.height / 2);
+              const chip = document.getElementById('compose-fit');
+              return { appH: r(document.getElementById('app')).height, comp: r(document.getElementById('composer')).bottom,
+                       sTop: s.top, sBottom: s.bottom, sH: s.height, hit: !!hit && (hit === send || send.contains(hit)),
+                       headShown: head.offsetParent !== null && r(head).height > 0, headH: r(head).height,
+                       ta: r(document.getElementById('compose-body')).height,
+                       msgs: r(document.getElementById('messages')).height,
+                       chip: chip && chip.offsetParent !== null ? chip.textContent : null, chipH: chip ? r(chip).height : 0,
+                       strip: document.getElementById('compose-attachments').offsetParent !== null,
+                       quote: document.getElementById('reply-to').offsetParent !== null }; })()""")
+            self.assertLessEqual(geo['comp'], geo['appH'] + 1, 'the composer ends inside the visible area')
+            self.assertGreaterEqual(geo['sTop'], 0)
+            self.assertLessEqual(geo['sBottom'], geo['appH'] + 1, 'Send is wholly visible')
+            self.assertGreaterEqual(geo['sH'], 44, 'Send keeps its touch size')
+            self.assertTrue(geo['hit'], "a tap at Send's centre reaches Send")
+            self.assertLessEqual(geo['ta'], 41, 'one line of text while the keyboard is short')
+            self.assertGreaterEqual(geo['msgs'], 0)
+            self.assertFalse(geo['strip'] or geo['quote'], 'the strip and the quote give way to the one-line chip')
+            if state == 'plain':
+              self.assertIsNone(geo['chip'], 'no chip without an image or a quote')
+            else:
+              self.assertIn('1 image', geo['chip'])
+              self.assertLessEqual(geo['chipH'], 24, 'one line')
+              if state == 'quote+image':
+                self.assertTrue(geo['chip'].startswith('Replying to '), geo['chip'])
+            if fit == 'compact':
+              self.assertTrue(geo['headShown'], 'the compact header stays (with Back)')
+              self.assertLessEqual(geo['headH'], 48, 'one line, no subtitle')
+            else:
+              self.assertFalse(geo['headShown'], 'under 190 px the chat header gives way')
+      closed()
+      self.assertTrue(chrome.eval("document.getElementById('compose-attachments').offsetParent !== null"
+                                  " && document.getElementById('reply-to').offsetParent !== null"
+                                  " && document.getElementById('compose-fit').offsetParent === null"),
+                      'with the keyboard closed the strip and the quote are back')
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  # --- Task #24 review (Sama): the avatar editor's Save and keyboard -----------------------------------
+
+  def avatar_editor_page(self, chrome):
+    """The board signed in and live; returns center(expr), click(x, y, button) and choose(path) helpers."""
+    def center(expr):
+      return chrome.eval(f"(() => {{ const r = ({expr}).getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()")
+    def click(x, y, button='left'):
+      for t in ('mousePressed', 'mouseReleased'):
+        chrome.send('Input.dispatchMouseEvent', {'type': t, 'x': x, 'y': y, 'button': button, 'clickCount': 1})
+    def choose(path):
+      root = chrome.send('DOM.getDocument', {'depth': 0})['root']['nodeId']
+      node = chrome.send('DOM.querySelector', {'nodeId': root, 'selector': '#av-file'})['nodeId']
+      chrome.send('DOM.setFileInputFiles', {'files': [path], 'nodeId': node})
+    chrome.navigate(self.proxy.base + '/')
+    chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
+                    timeout=20)
+    return center, click, choose
+
+  @staticmethod
+  def open_edit_project(chrome, pid):
+    chrome.eval("document.querySelector('[data-tab=\"projects\"]').click(), true")
+    chrome.wait_for(f"!!document.querySelector('.proj-card[data-project-id=\"{pid}\"] .proj-card-main')", timeout=5)
+    chrome.eval(f"document.querySelector('.proj-card[data-project-id=\"{pid}\"] .proj-card-main').click(), true")
+    chrome.wait_for("[...document.querySelectorAll('.proj-head-top button')].some((b) => b.textContent === 'Edit project')", timeout=5)
+    chrome.eval("[...document.querySelectorAll('.proj-head-top button')].find((b) => b.textContent === 'Edit project').click(), true")
+    chrome.wait_for("document.getElementById('project-dialog').open && !document.getElementById('pf-avatar-row').hidden", timeout=5)
+
+  def server_avatar(self, kind, rid):
+    if kind == 'project':
+      return next(p for p in self.board.owner.call('GET', '/api/v1/projects')['projects'] if p['id'] == rid)['avatar']
+    return next(a for a in self.board.owner.call('GET', '/api/v1/board')['agents'] if a['id'] == rid)['avatar']
+
+  def test_avatar_save_waits_for_an_upload_in_flight_and_keeps_the_picture(self):
+    # Sama: Save stayed enabled while a picture uploaded; the server had already stored it, so a Save sent
+    # meanwhile (its draft without the picture) dropped it. Save, Enter and the form now wait for it.
+    chrome = Chrome().open_page(1440, 900)
+    tmp = tempfile.mkdtemp(prefix='lyra-avatar-', dir=os.environ.get('LYRA_TEST_TMP'))
+    self.addCleanup(shutil.rmtree, tmp, True)
+    first, second = os.path.join(tmp, 'project.png'), os.path.join(tmp, 'agent.png')
+    urls = {}
+    for path, size in ((first, 96), (second, 64)):
+      data = png_bytes(size, size)
+      with open(path, 'wb') as f:
+        f.write(data)
+      urls[path] = '/api/v1/avatars/' + hashlib.sha256(data).hexdigest()[:16] + '.png'
+    url_of = urls.get
+    saving = "document.getElementById('av-save').disabled"
+    try:
+      center, click, choose = self.avatar_editor_page(chrome)
+      # i. Project editor. The server stores the picture, then its answer is held: Star was picked before.
+      pid = self.board.project_id
+      patches = lambda: [e for e in self.proxy.qa.log if e['method'] == 'PATCH' and e['path'] == f'/api/v1/projects/{pid}']
+      self.open_edit_project(chrome, pid)
+      chrome.eval("document.getElementById('pf-avatar').click(), true")
+      chrome.wait_for("document.getElementById('avatar-dialog').open", timeout=3)
+      chrome.eval("document.querySelector('#av-icons [data-icon=\"star\"]').click(), true")
+      release = self.proxy.qa.hold_next(f'/api/v1/admin/projects/{pid}/avatar', method='POST')
+      choose(first)
+      chrome.wait_for("document.getElementById('av-image-note').textContent === 'Uploading\u2026'", timeout=3)
+      deadline = time.time() + 5
+      while (self.server_avatar('project', pid) or {}).get('image') != url_of(first) and time.time() < deadline:
+        time.sleep(0.1)
+      self.assertEqual(self.server_avatar('project', pid), {'image': url_of(first)}, 'stored, its answer held')
+      self.assertTrue(chrome.eval(saving), 'Save waits for the upload')
+      self.assertTrue(chrome.eval("document.getElementById('av-upload').disabled"))
+      click(*center("document.getElementById('av-save')"))                       # a real click on Save
+      chrome.eval("document.getElementById('avatar-form').requestSubmit(), true")  # and a form submission
+      time.sleep(0.6)
+      self.assertEqual(patches(), [], 'nothing saved while the picture uploads')
+      self.assertTrue(chrome.eval("document.getElementById('avatar-dialog').open"))
+      release.set()
+      chrome.wait_for(f"document.getElementById('av-image-note').textContent === 'Picture updated.' && !{saving}", timeout=5)
+      click(*center("document.getElementById('av-save')"))
+      chrome.wait_for("!document.getElementById('avatar-dialog').open", timeout=5)
+      self.assertEqual(len(patches()), 1)
+      self.assertEqual(self.server_avatar('project', pid), {'icon': 'star', 'image': url_of(first)}, 'the picture and the star')
+      chrome.wait_for(f"(() => {{ const i = document.querySelector('.proj-card[data-project-id=\"{pid}\"] .proj-card-top img.avatar-img');"
+                      " return !!i && i.complete && i.naturalWidth > 0; })()", timeout=5)
+      chrome.eval("document.getElementById('project-dialog').close(), true")
+      # ii. Agent editor, the same code path. The request itself is delayed (the stall hook) this time; Enter
+      #     in the name field and a click on Save both wait, then Enter saves the picture with the star.
+      cid = self.board.ids['claude']
+      agent_patches = lambda: [e for e in self.proxy.qa.log if e['method'] == 'PATCH' and e['path'] == f'/api/v1/admin/principals/{cid}']
+      chrome.eval("document.querySelector('[data-tab=\"chats\"]').click(), true")
+      card = ("[...document.querySelectorAll('#roster .agent')].find((a) => a.querySelector('.agent-name').textContent === 'Claude')"
+              ".querySelector('.agent-main')")
+      click(*center(card), 'right')
+      chrome.wait_for("!document.getElementById('agent-menu').hidden", timeout=3)
+      click(*center("document.querySelector('#agent-menu [data-act=\"edit-avatar\"]')"))
+      chrome.wait_for("document.getElementById('avatar-dialog').open && document.activeElement.id === 'av-name'", timeout=3)
+      chrome.eval("document.querySelector('#av-icons [data-icon=\"star\"]').click(), true")
+      path = f'/api/v1/admin/principals/{cid}/avatar'
+      self.assertTrue(chrome.eval(f"fetch('/__qa/stall?path={path}&ms=2500&count=1').then((r) => r.ok)"))
+      choose(second)
+      chrome.wait_for("document.getElementById('av-image-note').textContent === 'Uploading\u2026'", timeout=3)
+      self.assertTrue(chrome.eval(saving))
+      chrome.eval("document.getElementById('av-name').focus(), true")
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      click(*center("document.getElementById('av-save')"))
+      time.sleep(0.5)
+      self.assertEqual(agent_patches(), [], 'Enter and Save wait for the upload')
+      chrome.wait_for(f"document.getElementById('av-image-note').textContent === 'Picture updated.' && !{saving}", timeout=8)
+      chrome.eval("document.getElementById('av-name').focus(), true")
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for("!document.getElementById('avatar-dialog').open", timeout=5)
+      self.assertEqual(len(agent_patches()), 1)
+      self.assertEqual(self.server_avatar('agent', cid), {'icon': 'star', 'image': url_of(second)})
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_reopening_the_editor_during_an_upload_or_a_save_waits_and_keeps_both(self):
+    # Sama's rechecks: Escape while a picture uploads (or a Save is in flight), reopen the editor for the
+    # same agent or project. The wait follows the target, not the opening: the reopened editor says
+    # "Uploading…" (or "Saving…") and its Save waits; the picture lands in its draft beside the icon and
+    # color chosen meanwhile, and after a Save it starts from the saved avatar (or the previous one).
+    chrome = Chrome().open_page(1440, 900)
+    tmp = tempfile.mkdtemp(prefix='lyra-avatar-', dir=os.environ.get('LYRA_TEST_TMP'))
+    self.addCleanup(shutil.rmtree, tmp, True)
+    files, urls = {}, {}
+    for name, size in (('project', 96), ('agent', 64), ('failing', 48), ('later', 80)):
+      data = png_bytes(size, size)
+      files[name] = os.path.join(tmp, name + '.png')
+      with open(files[name], 'wb') as f:
+        f.write(data)
+      urls[name] = '/api/v1/avatars/' + hashlib.sha256(data).hexdigest()[:16] + '.png'
+    waiting = ("document.getElementById('av-image-note').textContent === 'Uploading\u2026'"
+               " && document.getElementById('av-save').disabled && document.getElementById('av-upload').disabled")
+    settled = ("document.getElementById('av-image-note').textContent === 'Picture updated.'"
+               " && !document.getElementById('av-save').disabled && !!document.querySelector('#av-preview-face img.avatar-img')")
+    try:
+      center, click, choose = self.avatar_editor_page(chrome)
+      # i. Project editor: the answer is held after the server stored the picture.
+      pid = self.board.project_id
+      patches = lambda: [e for e in self.proxy.qa.log if e['method'] == 'PATCH' and e['path'] == f'/api/v1/projects/{pid}']
+      self.open_edit_project(chrome, pid)
+      chrome.eval("document.getElementById('pf-avatar').click(), true")
+      chrome.wait_for("document.getElementById('avatar-dialog').open", timeout=3)
+      release = self.proxy.qa.hold_next(f'/api/v1/admin/projects/{pid}/avatar', method='POST')
+      choose(files['project'])
+      chrome.wait_for(waiting, timeout=3)
+      deadline = time.time() + 5
+      while (self.server_avatar('project', pid) or {}).get('image') != urls['project'] and time.time() < deadline:
+        time.sleep(0.1)
+      self.assertEqual(self.server_avatar('project', pid), {'image': urls['project']}, 'stored, its answer held')
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      chrome.wait_for("!document.getElementById('avatar-dialog').open && document.activeElement.id === 'pf-avatar'", timeout=3)
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')                                   # reopen: same project
+      chrome.wait_for("document.getElementById('avatar-dialog').open", timeout=3)
+      self.assertTrue(chrome.eval(waiting), 'the reopened editor waits for the upload too')
+      click(*center("document.querySelector('#av-icons [data-icon=\"star\"]')"))
+      self.assertTrue(chrome.eval(waiting), 'still waiting after picking Star')
+      click(*center("document.getElementById('av-save')"))
+      chrome.eval("document.getElementById('avatar-form').requestSubmit(), true")
+      time.sleep(0.5)
+      self.assertEqual(patches(), [], 'no Save while the picture uploads')
+      release.set()
+      chrome.wait_for(settled, timeout=5)
+      self.assertEqual(chrome.eval("document.querySelector('#av-icons [aria-checked=\"true\"]').dataset.icon"), 'star',
+                       'the star chosen meanwhile stays')
+      click(*center("document.getElementById('av-save')"))
+      chrome.wait_for("!document.getElementById('avatar-dialog').open", timeout=5)
+      self.assertEqual(len(patches()), 1)
+      self.assertEqual(self.server_avatar('project', pid), {'icon': 'star', 'image': urls['project']}, 'the star and the picture')
+      chrome.eval("document.getElementById('project-dialog').close(), true")
+      # ii. Agent editor, the same code: Escape, reopen from the card's menu, Star and Teal, then Enter.
+      eid = self.board.ids['echo']
+      agent_patches = lambda: [e for e in self.proxy.qa.log if e['method'] == 'PATCH' and e['path'] == f'/api/v1/admin/principals/{eid}']
+      chrome.eval("document.querySelector('[data-tab=\"chats\"]').click(), true")
+      card = ("[...document.querySelectorAll('#roster .agent')].find((a) => a.querySelector('.agent-name').textContent === 'Echo')"
+              ".querySelector('.agent-main')")
+      def open_echo():
+        click(*center(card), 'right')
+        chrome.wait_for("!document.getElementById('agent-menu').hidden", timeout=3)
+        click(*center("document.querySelector('#agent-menu [data-act=\"edit-avatar\"]')"))
+        chrome.wait_for("document.getElementById('avatar-dialog').open && document.activeElement.id === 'av-name'", timeout=3)
+      open_echo()
+      release = self.proxy.qa.hold_next(f'/api/v1/admin/principals/{eid}/avatar', method='POST')
+      choose(files['agent'])
+      chrome.wait_for(waiting, timeout=3)
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      chrome.wait_for("!document.getElementById('avatar-dialog').open", timeout=3)
+      open_echo()
+      self.assertTrue(chrome.eval(waiting))
+      chrome.eval("document.querySelector('#av-icons [data-icon=\"star\"]').click(),"
+                  " document.querySelector('#av-colors [data-color=\"teal\"]').click(), document.getElementById('av-name').focus(), true")
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      time.sleep(0.4)
+      self.assertEqual(agent_patches(), [], 'Enter waits for the upload')
+      release.set()
+      chrome.wait_for(settled, timeout=5)
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for("!document.getElementById('avatar-dialog').open", timeout=5)
+      self.assertEqual(len(agent_patches()), 1)
+      self.assertEqual(self.server_avatar('agent', eid), {'icon': 'star', 'color': 'teal', 'image': urls['agent']})
+      # iii. A failed upload only clears the wait: Save and Upload come back, the picture stays as it was.
+      open_echo()
+      path = f'/api/v1/admin/principals/{eid}/avatar'
+      self.assertTrue(chrome.eval(f"fetch('/__qa/fail?path={path}&status=503&count=1').then((r) => r.ok)"))
+      choose(files['failing'])
+      chrome.wait_for("document.getElementById('av-error').textContent.indexOf('Upload failed') === 0"
+                      " && !document.getElementById('av-save').disabled && !document.getElementById('av-upload').disabled", timeout=5)
+      self.assertEqual(chrome.eval("document.getElementById('av-image-note').textContent"),
+                       'PNG, JPEG or WebP, up to 512 KB. Applies right away.')
+      self.assertEqual(self.server_avatar('agent', eid)['image'], urls['agent'])
+      chrome.eval("document.getElementById('avatar-dialog').close(), true")
+      # iv. A Save in flight (the server applied it, its answer is held), Escape, reopen: the editor reads
+      #     "Saving…", starts from what is being saved, takes no changes and waits; after the answer it shows
+      #     the saved icon, color and picture, and a further upload keeps them.
+      checked = ("[...document.querySelectorAll('#av-icons [aria-checked=\"true\"], #av-colors [aria-checked=\"true\"]')]"
+                 ".map((b) => b.dataset.icon || b.dataset.color).join(' ')")
+      saving = ("document.getElementById('av-image-note').textContent === 'Saving\u2026' && document.getElementById('av-save').disabled"
+                " && document.getElementById('av-upload').disabled && document.getElementById('av-remove').disabled"
+                " && document.getElementById('av-icons').getAttribute('aria-disabled') === 'true'")
+      self.open_edit_project(chrome, pid)
+      chrome.eval("document.getElementById('pf-avatar').click(), true")
+      chrome.wait_for("document.getElementById('avatar-dialog').open", timeout=3)
+      chrome.eval("document.querySelector('#av-icons [data-icon=\"moon\"]').click(),"
+                  " document.querySelector('#av-colors [data-color=\"plum\"]').click(), true")
+      release = self.proxy.qa.hold_next(f'/api/v1/projects/{pid}', method='PATCH')
+      click(*center("document.getElementById('av-save')"))
+      chrome.wait_for(saving, timeout=3)
+      moon = {'icon': 'moon', 'color': 'plum', 'image': urls['project']}
+      deadline = time.time() + 5
+      while self.server_avatar('project', pid) != moon and time.time() < deadline:
+        time.sleep(0.1)
+      self.assertEqual(self.server_avatar('project', pid), moon, 'applied, its answer held')
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      chrome.wait_for("!document.getElementById('avatar-dialog').open && document.activeElement.id === 'pf-avatar'", timeout=3)
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for("document.getElementById('avatar-dialog').open", timeout=3)
+      self.assertTrue(chrome.eval(saving), 'the reopened editor waits for the Save')
+      self.assertEqual(chrome.eval(checked), 'moon plum', 'it starts from what is being saved, not the avatar before it')
+      click(*center("document.querySelector('#av-icons [data-icon=\"sun\"]')"))
+      self.assertEqual(chrome.eval(checked), 'moon plum', 'no changes while the Save settles')
+      chrome.eval("document.getElementById('avatar-form').requestSubmit(), true")
+      time.sleep(0.4)
+      self.assertEqual(len(patches()), 2, 'no second Save meanwhile')
+      release.set()
+      chrome.wait_for("document.getElementById('av-image-note').textContent === 'PNG, JPEG or WebP, up to 512 KB. Applies right away.'"
+                      " && !document.getElementById('av-save').disabled && !document.getElementById('av-upload').disabled", timeout=5)
+      self.assertEqual(chrome.eval(checked), 'moon plum')
+      self.assertEqual(chrome.eval("document.querySelector('#av-preview-face img.avatar-img').getAttribute('src')"), urls['project'])
+      self.assertEqual(chrome.eval("document.getElementById('av-icons').getAttribute('aria-disabled')"), 'false')
+      choose(files['later'])
+      chrome.wait_for(settled, timeout=5)
+      self.assertEqual(chrome.eval(checked), 'moon plum', 'the upload keeps the saved icon and color')
+      self.assertEqual(self.server_avatar('project', pid), {'icon': 'moon', 'color': 'plum', 'image': urls['later']},
+                       'the upload landed on the saved avatar')
+      click(*center("document.getElementById('av-save')"))      # nothing left to save: it just closes
+      chrome.wait_for("!document.getElementById('avatar-dialog').open", timeout=5)
+      self.assertEqual(len(patches()), 2)
+      self.assertEqual(self.server_avatar('project', pid), {'icon': 'moon', 'color': 'plum', 'image': urls['later']})
+      chrome.eval("document.getElementById('project-dialog').close(), true")
+      # v. A Save that fails late (it never reached the server), Escape, reopen: "Saving…" with the pending
+      #    choice, then back to the avatar before it, with the error.
+      chrome.eval("document.querySelector('[data-tab=\"chats\"]').click(), true")
+      open_echo()
+      chrome.eval("document.querySelector('#av-icons [data-icon=\"moon\"]').click(), document.getElementById('av-name').focus(), true")
+      echo_path = f'/api/v1/admin/principals/{eid}'
+      fail = self.proxy.qa.fail_held(echo_path, status=503, method='PATCH')
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for(saving, timeout=3)
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      chrome.wait_for("!document.getElementById('avatar-dialog').open", timeout=3)
+      open_echo()
+      self.assertTrue(chrome.eval(saving))
+      self.assertEqual(chrome.eval(checked), 'moon teal')
+      self.assertTrue(chrome.eval("document.getElementById('av-name').readOnly"))
+      fail.set()
+      chrome.wait_for("document.getElementById('av-error').textContent.indexOf('Could not save') === 0"
+                      " && !document.getElementById('av-save').disabled", timeout=5)
+      self.assertEqual(chrome.eval(checked), 'star teal', 'back to the avatar before the failed Save')
+      self.assertFalse(chrome.eval("document.getElementById('av-name').readOnly"))
+      self.assertEqual(self.server_avatar('agent', eid), {'icon': 'star', 'color': 'teal', 'image': urls['agent']})
+      self.assertEqual([c for c in chrome.console_problems() if path not in c and echo_path not in c], [])
+    finally:
+      chrome.close()
+
+  def test_use_icon_instead_after_an_upload_saves_even_after_a_board_refresh(self):
+    # Dennis's QA: a board refresh (any incoming message) while the editor is open left the object it
+    # compared with behind, so after an upload "Use icon instead" looked like no change and Save sent
+    # nothing: the picture stayed and came back on reload. Save now compares with what the server last
+    # confirmed (the upload's answer), in both editors.
+    chrome = Chrome().open_page(1440, 900)
+    tmp = tempfile.mkdtemp(prefix='lyra-avatar-', dir=os.environ.get('LYRA_TEST_TMP'))
+    self.addCleanup(shutil.rmtree, tmp, True)
+    png = os.path.join(tmp, 'face.png')
+    with open(png, 'wb') as f:
+      f.write(png_bytes(72, 72))
+    cid, pid = self.board.ids['claude'], self.board.project_id
+    # Avatars without a picture to start from: an icon for Claude, an icon and a color for Route audit.
+    self.board.owner.call('PATCH', f'/api/v1/admin/principals/{cid}', {'avatar': {'icon': 'gem'}})
+    self.board.owner.call('PATCH', f'/api/v1/projects/{pid}', {'avatar': {'icon': 'leaf', 'color': 'teal'}})
+    boards = lambda: [e for e in self.proxy.qa.log if e['method'] == 'GET' and e['path'] == '/api/v1/board']
+    def refreshed_by_a_message(text):
+      seen = len(boards())
+      self.assertTrue(chrome.eval(f"fetch('/__qa/say?handle=kimi&text=' + encodeURIComponent({json.dumps(text)})).then((r) => r.ok)"))
+      deadline = time.time() + 6
+      while time.time() < deadline and not any(e['status'] == 200 and e['end'] for e in boards()[seen:]):
+        time.sleep(0.05)
+      self.assertTrue(any(e['status'] == 200 and e['end'] for e in boards()[seen:]), 'the message reloaded the board')
+      time.sleep(0.3)                                   # the reload has been applied to the page
+    def upload_then_use_icon(choose, click, center):
+      choose(png)
+      chrome.wait_for("document.getElementById('av-image-note').textContent === 'Picture updated.'"
+                      " && !!document.querySelector('#av-preview-face img.avatar-img') && !document.getElementById('av-save').disabled",
+                      timeout=6)
+      click(*center("document.getElementById('av-remove')"))
+      chrome.wait_for("!document.querySelector('#av-preview-face img.avatar-img')", timeout=3)
+      click(*center("document.getElementById('av-save')"))
+      chrome.wait_for("!document.getElementById('avatar-dialog').open", timeout=5)
+    try:
+      center, click, choose = self.avatar_editor_page(chrome)
+      # i. Agent editor: open, a message refreshes the board, upload, Use icon instead, Save.
+      agent_patches = lambda: [e for e in self.proxy.qa.log if e['method'] == 'PATCH' and e['path'] == f'/api/v1/admin/principals/{cid}']
+      card = ("[...document.querySelectorAll('#roster .agent')].find((a) => a.querySelector('.agent-name').textContent === 'Claude')"
+              ".querySelector('.agent-main')")
+      click(*center(card), 'right')
+      chrome.wait_for("!document.getElementById('agent-menu').hidden", timeout=3)
+      click(*center("document.querySelector('#agent-menu [data-act=\"edit-avatar\"]')"))
+      chrome.wait_for("document.getElementById('avatar-dialog').open", timeout=3)
+      refreshed_by_a_message('Board refresh while the agent editor is open')
+      upload_then_use_icon(choose, click, center)
+      deadline = time.time() + 5
+      while len(agent_patches()) < 1 and time.time() < deadline:
+        time.sleep(0.05)
+      time.sleep(0.3)
+      self.assertEqual(len(agent_patches()), 1, 'exactly one PATCH')
+      self.assertEqual(self.server_avatar('agent', cid), {'icon': 'gem'}, 'no picture on the server')
+      # ii. Project editor: a message while in Edit project, another while the avatar editor is open.
+      project_patches = lambda: [e for e in self.proxy.qa.log if e['method'] == 'PATCH' and e['path'] == f'/api/v1/projects/{pid}']
+      self.open_edit_project(chrome, pid)
+      refreshed_by_a_message('Board refresh while Edit project is open')
+      chrome.eval("document.getElementById('pf-avatar').click(), true")
+      chrome.wait_for("document.getElementById('avatar-dialog').open", timeout=3)
+      refreshed_by_a_message('Board refresh while the project avatar editor is open')
+      upload_then_use_icon(choose, click, center)
+      deadline = time.time() + 5
+      while len(project_patches()) < 1 and time.time() < deadline:
+        time.sleep(0.05)
+      time.sleep(0.3)
+      self.assertEqual(len(project_patches()), 1, 'exactly one PATCH')
+      self.assertEqual(self.server_avatar('project', pid), {'icon': 'leaf', 'color': 'teal'}, 'no picture on the server')
+      # iii. After a reload both show their icon without the picture.
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.querySelectorAll('#roster .agent').length >= 6",
+                      timeout=20)
+      agent_av = ("[...document.querySelectorAll('#roster .agent')].find((a) => a.querySelector('.agent-name').textContent === 'Claude')"
+                  ".querySelector('.avatar')")
+      self.assertEqual(chrome.eval(f"[!!{agent_av}.querySelector('img'), {agent_av}.textContent]"), [False, '\u25c6'])
+      chrome.eval("document.querySelector('[data-tab=\"projects\"]').click(), true")
+      project_av = f"document.querySelector('.proj-card[data-project-id=\"{pid}\"] .proj-card-top .avatar')"
+      chrome.wait_for(f"!!{project_av}", timeout=5)
+      self.assertEqual(chrome.eval(f"[!!{project_av}.querySelector('img'), {project_av}.textContent]"), [False, '\u2766'])
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_android_style_resize_never_enters_the_keyboard_state(self):
+    # QA on Task #13: Android (interactive-widget=resizes-content) shrinks the layout and the visual
+    # viewport together. Typing at 390 x 844, then resized to 390 x 510: no keyboard state, and the
+    # top bar stays; the same once it is back at 844.
+    chrome = Chrome().open_page(390, 844, mobile=True, dpr=2)
+    try:
+      self._open_dario_focused(chrome)
+      for height in (510, 844):
+        with self.subTest(height=height):
+          chrome.send('Emulation.setDeviceMetricsOverride', {'width': 390, 'height': height, 'deviceScaleFactor': 2, 'mobile': True})
+          chrome.wait_for(f"window.innerHeight === {height} && Math.round(window.visualViewport.height) === {height}", timeout=5)
+          time.sleep(0.5)                       # past the focus re-check (320 ms)
+          out = chrome.eval("""(() => ({ kb: document.documentElement.dataset.kb || null,
+            focused: document.activeElement && document.activeElement.id,
+            top: (() => { const t = document.querySelector('.topbar'); return t.offsetParent !== null && t.getBoundingClientRect().height > 0; })(),
+            comp: document.getElementById('composer').getBoundingClientRect().bottom }))()""")
+          self.assertIsNone(out['kb'], 'both viewports resized together: not a keyboard')
+          self.assertEqual(out['focused'], 'compose-body')
+          self.assertTrue(out['top'], 'global navigation stays')
+          self.assertLessEqual(out['comp'], height + 1)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_desktop_never_enters_the_keyboard_state(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      chrome.navigate(self.proxy.base + '/')
+      chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5", timeout=20)
+      chrome.eval("""(() => { const vv = window.visualViewport;
+        Object.defineProperty(vv, 'height', { configurable: true, get: () => 300 });
+        vv.dispatchEvent(new Event('resize')); return true; })()""")
+      time.sleep(0.4)
+      self.assertIsNone(chrome.eval("document.documentElement.dataset.kb || null"), 'a fine pointer never takes the keyboard path')
+      self.assertAlmostEqual(chrome.eval("document.getElementById('app').getBoundingClientRect().height"), 900, delta=1)
+    finally:
+      chrome.close()
+
+  def test_space_and_enter_on_avatar_swatches_keep_the_keyboard_on_them(self):
+    # Sama: Space on a focused color swatch rebuilt the swatches and dropped focus to the page, so the next
+    # Down did nothing. Trusted keys only (Input.dispatchKeyEvent), icon and color groups, both editors.
+    focused = ("(() => { const a = document.activeElement; if (!a) return 'none'; const on = a.getAttribute('aria-checked');"
+               " return a.dataset.icon ? 'icon:' + a.dataset.icon + ':' + on : a.dataset.color ? 'color:' + a.dataset.color + ':' + on"
+               " : a.id || a.tagName; })()")
+    space = lambda: self.press(chrome, ' ', 'Space', 32, ' ')
+    enter = lambda: self.press(chrome, 'Enter', 'Enter', 13, '\r')
+    down = lambda: self.raw(chrome, 'ArrowDown', 'ArrowDown', 40)
+    up = lambda: self.raw(chrome, 'ArrowUp', 'ArrowUp', 38)
+    right = lambda: self.raw(chrome, 'ArrowRight', 'ArrowRight', 39)
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      center, click, _choose = self.avatar_editor_page(chrome)
+
+      def swatch_route(start):
+        """From the checked icon: pick, Space, Enter; the same on the colors; on to Upload and back."""
+        self.assertEqual(chrome.eval(focused), start)
+        right()
+        self.assertEqual(chrome.eval(focused), 'icon:spark:true', 'Right picks the next icon')
+        space()
+        self.assertEqual(chrome.eval(focused), 'icon:spark:true', 'Space keeps the keyboard on the icon')
+        enter()
+        self.assertEqual(chrome.eval(focused), 'icon:spark:true', 'so does Enter')
+        down()
+        self.assertEqual(chrome.eval(focused), 'color:auto:true')
+        right()
+        self.assertEqual(chrome.eval(focused), 'color:indigo:true')
+        space()
+        self.assertEqual(chrome.eval(focused), 'color:indigo:true', 'Space keeps the keyboard on the color')
+        enter()
+        self.assertEqual(chrome.eval(focused), 'color:indigo:true', 'so does Enter')
+        down()
+        self.assertEqual(chrome.eval(focused), 'av-upload', 'the next Down still moves on')
+        up()
+        up()
+        self.assertEqual(chrome.eval(focused), 'icon:spark:true')
+        # A click on another swatch keeps it focused too, and the preview follows every choice.
+        click(*center("document.querySelector('#av-colors [data-color=\"teal\"]')"))
+        self.assertEqual(chrome.eval(focused), 'color:teal:true')
+        self.assertEqual(chrome.eval("document.querySelector('#av-preview-face .avatar').textContent"), '\u2726')
+        self.raw(chrome, 'Escape', 'Escape', 27)
+        chrome.wait_for("!document.getElementById('avatar-dialog').open", timeout=3)
+
+      # i. Project editor, reached by keyboard from Edit project: Down to Change avatar, Enter.
+      self.open_edit_project(chrome, self.board.project_id)
+      self.assertEqual(chrome.eval(focused), 'pf-name')
+      down()
+      self.assertEqual(chrome.eval(focused), 'pf-avatar')
+      enter()
+      chrome.wait_for("document.getElementById('avatar-dialog').open", timeout=3)
+      swatch_route('icon:initials:true')
+      chrome.wait_for("document.activeElement && document.activeElement.id === 'pf-avatar'", timeout=3)
+      chrome.eval("document.getElementById('project-dialog').close(), true")
+      # ii. Agent editor: the card's menu by right-click, Enter on Edit name & avatar, Down from the name.
+      chrome.eval("document.querySelector('[data-tab=\"chats\"]').click(), true")
+      card = ("[...document.querySelectorAll('#roster .agent')].find((a) => a.querySelector('.agent-name').textContent === 'Echo')"
+              ".querySelector('.agent-main')")
+      click(*center(card), 'right')
+      chrome.wait_for("!document.getElementById('agent-menu').hidden && document.activeElement.dataset.act === 'edit-avatar'", timeout=3)
+      enter()
+      chrome.wait_for("document.getElementById('avatar-dialog').open && document.activeElement.id === 'av-name'", timeout=3)
+      down()
+      swatch_route('icon:initials:true')
       self.assertEqual(chrome.console_problems(), [])
     finally:
       chrome.close()
@@ -1818,10 +2511,13 @@ class WiredBoardTests(unittest.TestCase):
                    # Stage 5D
                    'desktop-model-controls', 'phone360-model-controls',
                    # Stage 5F
-                   'desktop-task-current-work', 'desktop-task-history', 'phone360-task-history'):
+                   'desktop-task-current-work', 'desktop-task-history', 'phone360-task-history',
+                   # Stage 5G
+                   'mobile-composer', 'mobile-composer-keyboard', 'phone430-composer', 'phone430-composer-keyboard',
+                   'landscape-composer-keyboard'):
         self.assertIn(f'{view}-{theme}.png', names)
     self.assertIn('favicon-sizes.png', names)
-    self.assertEqual(len(paths), 117)
+    self.assertEqual(len(paths), 127)
     for p in paths:
       data = Path(p).read_bytes()
       self.assertTrue(data.startswith(b'\x89PNG') and len(data) > 10_000, p)
@@ -1830,6 +2526,10 @@ class WiredBoardTests(unittest.TestCase):
         self.assertEqual(size, (780, 1688), p)
       if 'phone360' in Path(p).name:  # 360x780 CSS px at DPR 2
         self.assertEqual(size, (720, 1560), p)
+      if 'phone430' in Path(p).name:  # 430x932 CSS px at DPR 2
+        self.assertEqual(size, (860, 1864), p)
+      if 'landscape' in Path(p).name:  # 844x390 CSS px at DPR 2
+        self.assertEqual(size, (1688, 780), p)
 
 
 if __name__ == '__main__':
