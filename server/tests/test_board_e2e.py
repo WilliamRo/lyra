@@ -881,15 +881,16 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
-  def test_reopening_the_editor_during_an_upload_waits_and_keeps_the_picture(self):
-    # Sama's recheck: Escape while a picture uploads, reopen the editor for the same project and pick Star.
-    # The wait follows the target, not the opening: the reopened editor says "Uploading…" and its Save
-    # waits; the picture lands in its draft beside the star, so Save keeps both.
+  def test_reopening_the_editor_during_an_upload_or_a_save_waits_and_keeps_both(self):
+    # Sama's rechecks: Escape while a picture uploads (or a Save is in flight), reopen the editor for the
+    # same agent or project. The wait follows the target, not the opening: the reopened editor says
+    # "Uploading…" (or "Saving…") and its Save waits; the picture lands in its draft beside the icon and
+    # color chosen meanwhile, and after a Save it starts from the saved avatar (or the previous one).
     chrome = Chrome().open_page(1440, 900)
     tmp = tempfile.mkdtemp(prefix='lyra-avatar-', dir=os.environ.get('LYRA_TEST_TMP'))
     self.addCleanup(shutil.rmtree, tmp, True)
     files, urls = {}, {}
-    for name, size in (('project', 96), ('agent', 64), ('failing', 48)):
+    for name, size in (('project', 96), ('agent', 64), ('failing', 48), ('later', 80)):
       data = png_bytes(size, size)
       files[name] = os.path.join(tmp, name + '.png')
       with open(files[name], 'wb') as f:
@@ -974,7 +975,77 @@ class WiredBoardTests(unittest.TestCase):
       self.assertEqual(chrome.eval("document.getElementById('av-image-note').textContent"),
                        'PNG, JPEG or WebP, up to 512 KB. Applies right away.')
       self.assertEqual(self.server_avatar('agent', eid)['image'], urls['agent'])
-      self.assertEqual([c for c in chrome.console_problems() if path not in c], [])
+      chrome.eval("document.getElementById('avatar-dialog').close(), true")
+      # iv. A Save in flight (the server applied it, its answer is held), Escape, reopen: the editor reads
+      #     "Saving…", starts from what is being saved, takes no changes and waits; after the answer it shows
+      #     the saved icon, color and picture, and a further upload keeps them.
+      checked = ("[...document.querySelectorAll('#av-icons [aria-checked=\"true\"], #av-colors [aria-checked=\"true\"]')]"
+                 ".map((b) => b.dataset.icon || b.dataset.color).join(' ')")
+      saving = ("document.getElementById('av-image-note').textContent === 'Saving\u2026' && document.getElementById('av-save').disabled"
+                " && document.getElementById('av-upload').disabled && document.getElementById('av-remove').disabled"
+                " && document.getElementById('av-icons').getAttribute('aria-disabled') === 'true'")
+      self.open_edit_project(chrome, pid)
+      chrome.eval("document.getElementById('pf-avatar').click(), true")
+      chrome.wait_for("document.getElementById('avatar-dialog').open", timeout=3)
+      chrome.eval("document.querySelector('#av-icons [data-icon=\"moon\"]').click(),"
+                  " document.querySelector('#av-colors [data-color=\"plum\"]').click(), true")
+      release = self.proxy.qa.hold_next(f'/api/v1/projects/{pid}', method='PATCH')
+      click(*center("document.getElementById('av-save')"))
+      chrome.wait_for(saving, timeout=3)
+      moon = {'icon': 'moon', 'color': 'plum', 'image': urls['project']}
+      deadline = time.time() + 5
+      while self.server_avatar('project', pid) != moon and time.time() < deadline:
+        time.sleep(0.1)
+      self.assertEqual(self.server_avatar('project', pid), moon, 'applied, its answer held')
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      chrome.wait_for("!document.getElementById('avatar-dialog').open && document.activeElement.id === 'pf-avatar'", timeout=3)
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for("document.getElementById('avatar-dialog').open", timeout=3)
+      self.assertTrue(chrome.eval(saving), 'the reopened editor waits for the Save')
+      self.assertEqual(chrome.eval(checked), 'moon plum', 'it starts from what is being saved, not the avatar before it')
+      click(*center("document.querySelector('#av-icons [data-icon=\"sun\"]')"))
+      self.assertEqual(chrome.eval(checked), 'moon plum', 'no changes while the Save settles')
+      chrome.eval("document.getElementById('avatar-form').requestSubmit(), true")
+      time.sleep(0.4)
+      self.assertEqual(len(patches()), 2, 'no second Save meanwhile')
+      release.set()
+      chrome.wait_for("document.getElementById('av-image-note').textContent === 'PNG, JPEG or WebP, up to 512 KB. Applies right away.'"
+                      " && !document.getElementById('av-save').disabled && !document.getElementById('av-upload').disabled", timeout=5)
+      self.assertEqual(chrome.eval(checked), 'moon plum')
+      self.assertEqual(chrome.eval("document.querySelector('#av-preview-face img.avatar-img').getAttribute('src')"), urls['project'])
+      self.assertEqual(chrome.eval("document.getElementById('av-icons').getAttribute('aria-disabled')"), 'false')
+      choose(files['later'])
+      chrome.wait_for(settled, timeout=5)
+      self.assertEqual(chrome.eval(checked), 'moon plum', 'the upload keeps the saved icon and color')
+      self.assertEqual(self.server_avatar('project', pid), {'icon': 'moon', 'color': 'plum', 'image': urls['later']},
+                       'the upload landed on the saved avatar')
+      click(*center("document.getElementById('av-save')"))      # nothing left to save: it just closes
+      chrome.wait_for("!document.getElementById('avatar-dialog').open", timeout=5)
+      self.assertEqual(len(patches()), 2)
+      self.assertEqual(self.server_avatar('project', pid), {'icon': 'moon', 'color': 'plum', 'image': urls['later']})
+      chrome.eval("document.getElementById('project-dialog').close(), true")
+      # v. A Save that fails late (it never reached the server), Escape, reopen: "Saving…" with the pending
+      #    choice, then back to the avatar before it, with the error.
+      chrome.eval("document.querySelector('[data-tab=\"chats\"]').click(), true")
+      open_echo()
+      chrome.eval("document.querySelector('#av-icons [data-icon=\"moon\"]').click(), document.getElementById('av-name').focus(), true")
+      echo_path = f'/api/v1/admin/principals/{eid}'
+      fail = self.proxy.qa.fail_held(echo_path, status=503, method='PATCH')
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for(saving, timeout=3)
+      self.raw(chrome, 'Escape', 'Escape', 27)
+      chrome.wait_for("!document.getElementById('avatar-dialog').open", timeout=3)
+      open_echo()
+      self.assertTrue(chrome.eval(saving))
+      self.assertEqual(chrome.eval(checked), 'moon teal')
+      self.assertTrue(chrome.eval("document.getElementById('av-name').readOnly"))
+      fail.set()
+      chrome.wait_for("document.getElementById('av-error').textContent.indexOf('Could not save') === 0"
+                      " && !document.getElementById('av-save').disabled", timeout=5)
+      self.assertEqual(chrome.eval(checked), 'star teal', 'back to the avatar before the failed Save')
+      self.assertFalse(chrome.eval("document.getElementById('av-name').readOnly"))
+      self.assertEqual(self.server_avatar('agent', eid), {'icon': 'star', 'color': 'teal', 'image': urls['agent']})
+      self.assertEqual([c for c in chrome.console_problems() if path not in c and echo_path not in c], [])
     finally:
       chrome.close()
 

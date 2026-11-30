@@ -1875,19 +1875,42 @@ document.addEventListener('pointerdown', (ev) => { if (!ev.target.closest('#agen
 // Task #24: the same editor serves projects (kind 'project', opened from Edit project): no name field
 // (the project dialog has one), a rounded-square preview and swatches, uploads to the project route, and
 // Save patches the project's avatar only.
-// AV_UPLOADS: picture uploads still in flight, per target ('agent:7', 'project:3'), not per opening. The
-// server sets the picture before it answers, so a Save sent meanwhile (its draft has no picture yet) would
-// drop it: while one is in flight for the agent or project the editor is open for, Save, Enter, Upload and
-// "Use icon instead" wait, also after Escape and reopening it, and the picture lands in whichever draft is
-// open for that target then, beside the icon and color chosen meanwhile (Sama's review and recheck). A
-// failed upload only clears its entry. Save also blocks Upload, so the two writes never cross.
-const AV = { kind: 'agent', target: null, draft: null, saving: false, session: 0 };
-const AV_UPLOADS = new Set();
+// AV_PENDING: the writes still in flight per target ('agent:7', 'project:3'), not per opening, so Escape
+// and reopening the same agent or project still sees them (Sama's review and rechecks):
+// - upload (true while a picture uploads): the server sets the picture before it answers, so a Save sent
+//   meanwhile (its draft has no picture yet) would drop it. When it settles, the picture lands in whichever
+//   draft is open for that target, beside the icon and color chosen meanwhile; a failure only clears it.
+// - save ({name, avatar} while a Save is in flight): an opening meanwhile starts from that value, reads
+//   "Saving…" and takes no changes; once the Save settles it starts again from the saved avatar, or from
+//   the previous one with the error.
+// Either keeps Save, Enter, Upload and "Use icon instead" waiting, so two writes never cross.
+const AV = { kind: 'agent', target: null, draft: null, session: 0 };
+const AV_PENDING = new Map();
 const AV_NOTE = 'PNG, JPEG or WebP, up to 512 KB. Applies right away.';
 
 function avatarKey(kind, id) { return kind + ':' + id; }
 
-function avatarUploading() { return !!AV.target && AV_UPLOADS.has(avatarKey(AV.kind, AV.target.id)); }
+// The writes in flight for `key`, or for the target the editor is open for.
+function avatarPending(key) {
+  return AV_PENDING.get(key || (AV.target ? avatarKey(AV.kind, AV.target.id) : '')) || null;
+}
+
+function avatarSaving() { const p = avatarPending(); return !!(p && p.save); }
+
+function setAvatarPending(key, field, value) {
+  const p = Object.assign({ upload: false, save: null }, AV_PENDING.get(key), { [field]: value });
+  if (p.upload || p.save) AV_PENDING.set(key, p);
+  else AV_PENDING.delete(key);
+}
+
+function avatarNote(p) { return p && p.save ? 'Saving…' : p && p.upload ? 'Uploading…' : AV_NOTE; }
+
+// The draft an opening starts from, or starts again from once a Save of the same target settles.
+function setAvatarDraft(name, av) {
+  AV.draft = Object.assign({ name }, avatarParts(av));
+  AV.custom = { icon: AV.draft.icon, color: AV.draft.color };     // a current value outside the presets
+  $('av-name').value = AV.kind === 'project' ? '' : (name || '');
+}
 
 function avatarParts(av) {
   const a = typeof av === 'string' ? { icon: av } : av && typeof av === 'object' ? av : {};
@@ -1912,17 +1935,18 @@ function openProjectAvatarDialog(p) {
 
 function startAvatarDialog(kind, target) {
   const project = kind === 'project';
+  const pending = avatarPending(avatarKey(kind, target.id));
   AV.session += 1;
   AV.kind = kind;
   AV.target = target;
-  AV.draft = Object.assign({ name: project ? target.name : target.display_name }, avatarParts(target.avatar));
-  AV.saving = false;
-  AV.custom = { icon: AV.draft.icon, color: AV.draft.color };     // a current value outside the presets
+  // A Save of this target still in flight: start from what it saves, not from the avatar before it.
+  const from = pending && pending.save ? pending.save
+    : { name: project ? target.name : target.display_name, avatar: target.avatar };
+  setAvatarDraft(from.name, from.avatar);
   $('avatar-dialog-title').textContent = project ? 'Project avatar' : 'Edit name & avatar';
   $('avatar-dialog').classList.toggle('is-project', project);
   $('av-name-field').hidden = project;
-  $('av-image-note').textContent = AV_UPLOADS.has(avatarKey(kind, target.id)) ? 'Uploading…' : AV_NOTE;
-  $('av-name').value = project ? '' : (target.display_name || '');
+  $('av-image-note').textContent = avatarNote(pending);
   $('av-preview-handle').textContent = project ? 'Project' : '@' + target.handle;
   $('av-error').textContent = '';
   $('av-file').value = '';
@@ -1979,7 +2003,7 @@ function renderAvatarDialog() {
   syncSwatches($('av-icons'), icons,
     (c) => h('button', { type: 'button', role: 'radio', class: 'av-swatch av-icon' + (c.custom ? ' is-custom' : ''),
       'data-key': c.key, 'data-icon': c.key, title: c.label, 'aria-label': c.label,
-      onclick: () => { if (AV.draft) { AV.draft.icon = c.key; renderAvatarDialog(); } } }, h('span', { 'aria-hidden': 'true' })),
+      onclick: () => { if (AV.draft && !avatarSaving()) { AV.draft.icon = c.key; renderAvatarDialog(); } } }, h('span', { 'aria-hidden': 'true' })),
     (el, c) => {
       el.firstElementChild.textContent = c.key === 'initials' ? ((L && L.initials(draft.display_name, draft.handle)) || '?')
         : c.custom ? (L.spec(Object.assign({}, draft, { avatar: { icon: c.key } })).text || '?') : L.ICONS[c.key];
@@ -1995,17 +2019,20 @@ function renderAvatarDialog() {
     (c) => {
       const b = h('button', { type: 'button', role: 'radio', class: 'av-swatch av-color' + (c.bg ? '' : ' is-auto') + (c.custom ? ' is-custom' : ''),
         'data-key': c.key, 'data-color': c.custom ? 'custom' : c.name, title: c.label, 'aria-label': c.label,
-        onclick: () => { if (AV.draft) { AV.draft.color = c.bg ? c.name : null; renderAvatarDialog(); } } });
+        onclick: () => { if (AV.draft && !avatarSaving()) { AV.draft.color = c.bg ? c.name : null; renderAvatarDialog(); } } });
       if (c.bg) b.style.backgroundColor = c.bg;          // CSSOM, never a style attribute in markup
       return b;
     },
     (el, c) => (d.color || 'auto') === c.name);
-  const uploading = avatarUploading();
+  const pending = !!avatarPending();
+  const saving = avatarSaving();                        // read only until the Save settles
   $('av-remove').hidden = !d.image;
-  $('av-remove').disabled = uploading;
+  $('av-remove').disabled = pending;
   $('av-icons').classList.toggle('is-muted', !!d.image);
-  $('av-upload').disabled = uploading || AV.saving;
-  $('av-save').disabled = uploading || AV.saving;
+  for (const g of [$('av-icons'), $('av-colors')]) g.setAttribute('aria-disabled', String(saving));
+  $('av-name').readOnly = saving;
+  $('av-upload').disabled = pending;
+  $('av-save').disabled = pending;
 }
 
 // Keyboard route (Tab never moves focus on this board): Up and Down step through the dialog's fields
@@ -2052,7 +2079,7 @@ $('av-remove').addEventListener('click', () => { if (AV.draft) { AV.draft.image 
 $('av-file').addEventListener('change', async () => {
   const file = $('av-file').files && $('av-file').files[0];
   $('av-file').value = '';
-  if (!file || !AV.target || avatarUploading() || AV.saving) return;
+  if (!file || !AV.target || avatarPending()) return;
   const problem = B.avatarFileProblem(file);
   $('av-error').textContent = problem;
   if (problem) return;                                  // nothing is sent
@@ -2065,7 +2092,7 @@ $('av-file').addEventListener('change', async () => {
   // The keyboard came from Upload image (the file chooser hands focus back to it); it is disabled until
   // the upload settles, which drops focus to the page, so it gets it back then.
   const back = document.activeElement === $('av-upload');
-  AV_UPLOADS.add(key);                                  // Save waits for it (see AV_UPLOADS)
+  setAvatarPending(key, 'upload', true);                // Save waits for it (see AV_PENDING)
   $('av-image-note').textContent = 'Uploading…';
   renderAvatarDialog();
   try {
@@ -2073,7 +2100,7 @@ $('av-file').addEventListener('change', async () => {
       { 'Content-Type': file.type });
     const av = r.avatar && typeof r.avatar === 'object' ? r.avatar
       : Object.assign({}, draftAvatar(avatarParts(a.avatar)) || {}, { image: r.url });
-    AV_UPLOADS.delete(key);
+    setAvatarPending(key, 'upload', false);
     // Live now; the principal or project event confirms it.
     if (project) applyProjectUpdate(a.id, { avatar: av });
     else applyPersonUpdate(a.id, { avatar: av });
@@ -2082,13 +2109,14 @@ $('av-file').addEventListener('change', async () => {
       $('av-image-note').textContent = 'Picture updated.';
     }
   } catch (e) {
-    AV_UPLOADS.delete(key);
-    if (here()) {
-      $('av-error').textContent = e.status === 413 ? 'That image is too large for the server.' : `Upload failed: ${e.message}`;
+    setAvatarPending(key, 'upload', false);
+    const why = e.status === 413 ? 'That image is too large for the server.' : `Upload failed: ${e.message}`;
+    if (here() && $('avatar-dialog').open) {
+      $('av-error').textContent = why;
       $('av-image-note').textContent = AV_NOTE;
-    }
+    } else toast(why, 'bad');                            // closed meanwhile: still said
   } finally {
-    AV_UPLOADS.delete(key);
+    setAvatarPending(key, 'upload', false);
     if (here()) renderAvatarDialog();
     const ae = document.activeElement;
     if (mine() && back && (!ae || ae === document.body || ae === $('avatar-dialog'))) $('av-upload').focus();
@@ -2100,8 +2128,9 @@ $('avatar-form').addEventListener('submit', async (ev) => {
   const a = AV.target;
   const d = AV.draft;
   const project = AV.kind === 'project';
-  // Enter in the name field submits too: never while a picture is still uploading (its draft lacks it).
-  if (!a || !d || AV.saving || avatarUploading()) return;
+  // Enter in the name field submits too: never while a picture uploads (its draft lacks it) or a Save of
+  // the same target is still in flight (see AV_PENDING).
+  if (!a || !d || avatarPending()) return;
   const name = project ? a.name : (d.name || '').trim();
   if (!name) { $('av-error').textContent = 'Give the agent a name.'; $('av-name').focus(); return; }
   const body = {};
@@ -2109,26 +2138,47 @@ $('avatar-form').addEventListener('submit', async (ev) => {
   const next = draftAvatar(d);
   if (JSON.stringify(next) !== JSON.stringify(draftAvatar(avatarParts(a.avatar)))) body.avatar = next;
   if (!Object.keys(body).length) { $('avatar-dialog').close(); return; }
+  const key = avatarKey(AV.kind, a.id);
   const session = AV.session;
   const mine = () => session === AV.session;            // a later opening (another agent) is left alone
-  AV.saving = true;
+  const later = () => !mine() && !!AV.target && avatarKey(AV.kind, AV.target.id) === key;   // reopened meanwhile
+  const fresh = () => (project ? projectById(a.id) : agentById(a.id)) || a;
+  const saving = { name, avatar: 'avatar' in body ? next : fresh().avatar };
+  setAvatarPending(key, 'save', saving);
+  $('av-image-note').textContent = 'Saving…';
   renderAvatarDialog();
   try {
+    let saved = saving.avatar;
     if (project) {
       const r = await api('PATCH', `/api/v1/projects/${a.id}`, body);    // the avatar only: owner-only on the server
-      applyProjectUpdate(a.id, { avatar: r && r.project ? r.project.avatar : next });
+      if (r && r.project) saved = r.project.avatar;
+      setAvatarPending(key, 'save', null);
+      applyProjectUpdate(a.id, { avatar: saved });
       toast(`Saved the ${name} avatar.`);
     } else {
       await api('PATCH', `/api/v1/admin/principals/${a.id}`, body);
+      setAvatarPending(key, 'save', null);
       applyPersonUpdate(a.id, Object.assign({}, body.display_name ? { display_name: name } : {}, 'avatar' in body ? { avatar: next } : {}));
       toast(`Saved ${name}.`);
     }
     if (mine()) $('avatar-dialog').close();
+    else if (later()) {                                 // the reopened editor starts from what was saved
+      setAvatarDraft(name, saved);
+      $('av-image-note').textContent = AV_NOTE;
+    }
   } catch (e) {
-    if (mine()) $('av-error').textContent = `Could not save: ${e.message}`;
-    else toast(`Could not save ${name}: ${e.message}`, 'bad');
+    setAvatarPending(key, 'save', null);
+    if (later()) {                                      // it never saved: back to the avatar before it
+      const f = fresh();
+      setAvatarDraft(project ? f.name : f.display_name, f.avatar);
+    }
+    if ((mine() || later()) && $('avatar-dialog').open) {
+      $('av-error').textContent = `Could not save: ${e.message}`;
+      $('av-image-note').textContent = AV_NOTE;
+    } else toast(`Could not save ${name}: ${e.message}`, 'bad');      // closed meanwhile: still said
   } finally {
-    if (mine()) { AV.saving = false; renderAvatarDialog(); }
+    setAvatarPending(key, 'save', null);
+    if (mine() || later()) renderAvatarDialog();
   }
 });
 

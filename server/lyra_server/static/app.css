@@ -1103,6 +1103,7 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
 .pf-avatar-label { font-size: .82rem; color: var(--muted); }
 .pf-avatar > button { flex: none; white-space: nowrap; }
 .avatar-sheet.is-project .av-swatch { border-radius: 28%; }
+.av-swatches[aria-disabled="true"] { opacity: .55; }        /* read only while a Save settles */
 /* Stage 5F: the task history dialog, a timeline (oldest first, the newest marked Current) and an Add form. */
 .history-sheet { width: min(620px, calc(100vw - 2rem)); }
 .history-sheet .sheet-form { max-height: min(86vh, 820px); grid-template-rows: auto minmax(0, 1fr) auto auto; }
