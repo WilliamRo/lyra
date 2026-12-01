@@ -6,7 +6,7 @@ import unicodedata
 
 from .db import loads
 from .events import ApiError
-from .registry import clean_avatar
+from .registry import clean_avatar, clean_usage, pool_usage_stale
 
 
 PROJECT_STATES = ('active', 'paused', 'completed', 'archived')
@@ -24,6 +24,14 @@ HISTORY_SELECT = (
   'p.id AS actor_id, p.handle AS actor_handle, p.display_name AS actor_name, p.avatar AS actor_avatar, '
   'p.role AS actor_role, p.status AS actor_status '
   'FROM task_history h LEFT JOIN principals p ON p.id = h.actor_principal_id')
+
+
+def _scoped_usage(usage):
+  report = clean_usage(usage)
+  if report is None:
+    return None
+  fields = ('name', 'used_pct', 'remaining_pct', 'resets_at', 'unit')
+  return {'metrics': [{k: metric[k] for k in fields if k in metric} for metric in report['metrics']]}
 
 
 def _text(value, field, required=False):
@@ -278,6 +286,66 @@ class ProjectsMixin:
           'pm': {k: pm[k] for k in ('id', 'handle', 'display_name', 'role', 'avatar')} if pm else None,
         })
       return result
+
+  def scoped_quotas(self, actor, admin, kind, scope_id):
+    """Read leadership, membership and pool data under the same database lock."""
+    with self.db.lock:
+      c = self.db.conn
+      # A role, assignment or admission may have changed since HTTP authentication.
+      caller = c.execute("SELECT kind, role FROM principals WHERE id=? AND status='admitted'",
+                         (actor['id'],)).fetchone()
+      if actor['status'] != 'admitted' or not caller or caller['kind'] not in ('agent', 'owner'):
+        raise ApiError(403, 'quota_forbidden', 'quota access requires an admitted leader')
+      if kind == 'project':
+        scope = c.execute('SELECT id, name AS title, pm_principal_id, NULL AS leader_principal_id '
+                          'FROM projects WHERE id=?', (scope_id,)).fetchone()
+        roster = 'SELECT principal_id FROM project_members WHERE project_id=? UNION SELECT ?'
+      else:
+        scope = c.execute('SELECT t.id, t.title, p.pm_principal_id, t.leader_principal_id, t.active_worker_principal_id '
+                          'FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?', (scope_id,)).fetchone()
+        roster = 'SELECT principal_id FROM task_assignees WHERE task_id=? UNION SELECT ? UNION SELECT ?'
+      if not scope:
+        raise ApiError(404, 'no_' + kind, 'unknown ' + kind)
+      scope_id = scope['id']
+      owner = admin and caller['kind'] == 'owner'
+      consul = caller['kind'] == 'agent' and caller['role'] == 'consul'
+      if not (owner or consul or actor['id'] in (scope['pm_principal_id'], scope['leader_principal_id'])):
+        raise ApiError(403, 'quota_forbidden', 'quota access requires leadership of this scope')
+      ids = ((scope_id, scope['pm_principal_id']) if kind == 'project' else
+             (scope_id, scope['leader_principal_id'], scope['active_worker_principal_id']))
+      members, pools = self._quota_roster(c, roster, ids)
+      return {'scope': {'kind': kind, 'id': scope_id, 'title': scope['title']}, 'members': members, 'pools': pools}
+
+  def _quota_roster(self, c, roster, params):
+    rows = c.execute(
+      'SELECT a.id, a.handle, a.display_name, p.id AS pool_id, p.provider, p.label AS pool_label, '
+      'p.subscription, p.usage, p.reported_at, p.reporter_principal_id FROM principals a '
+      'LEFT JOIN pools p ON p.id=a.pool_id '
+      f"WHERE a.kind='agent' AND a.status='admitted' AND a.id IN ({roster}) ORDER BY a.id", params)
+    members, pools = [], {}
+    now = self.now()
+    for row in rows:
+      pid, pool_id = row['id'], row['pool_id']
+      presence = self.presence_view(pid)
+      if pool_id is not None and pool_id not in pools:
+        reporter = row['reporter_principal_id']
+        online = self.presence_view(reporter)['online'] if reporter is not None else False
+        pools[pool_id] = {
+          'id': pool_id, 'provider': row['provider'], 'label': row['pool_label'], 'subscription': row['subscription'],
+          'usage': _scoped_usage(loads(row['usage'], None)), 'reported_at': row['reported_at'],
+          'stale': pool_usage_stale(online, row['reported_at'], now), 'member_ids': [],
+        }
+      pool = pools.get(pool_id)
+      if pool is not None:
+        pool['member_ids'].append(pid)
+      members.append({
+        'principal_id': pid, 'handle': row['handle'], 'display_name': row['display_name'],
+        'online': presence['online'], 'effective_status': presence['effective_status'],
+        'pool_id': pool_id, 'provider': row['provider'], 'pool_label': row['pool_label'],
+        'subscription': row['subscription'], 'usage': pool['usage'] if pool else None,
+        'reported_at': row['reported_at'], 'stale': pool['stale'] if pool else None,
+      })
+    return members, list(pools.values())
 
   def _project_access(self, c, actor, admin, project, action, task_id=None):
     if admin or c.execute("SELECT 1 FROM principals WHERE id=? AND role IN ('senator','consul') AND status='admitted'",

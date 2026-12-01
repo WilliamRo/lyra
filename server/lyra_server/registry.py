@@ -147,6 +147,10 @@ def clean_modes(modes):
   return out if 'queue' in out else ['queue'] + [m for m in out if m != 'queue']
 
 
+def pool_usage_stale(reporter_online, reported_at, now):
+  return not reporter_online or not reported_at or now - reported_at > 600
+
+
 def clean_usage(usage):
   """Provider-neutral metrics: [{name, group, used_pct, remaining_pct, resets_at, unit, note}]."""
   if not isinstance(usage, dict):
@@ -1510,7 +1514,7 @@ class RegistryMixin:
         reporter = {'id': pool['reporter_principal_id'],
                     'display_name': rp['display_name'] if rp else None,
                     'online': pres['online']}
-        stale = not pres['online'] or not pool['reported_at'] or now - pool['reported_at'] > 600
+        stale = pool_usage_stale(pres['online'], pool['reported_at'], now)
       providers.setdefault(pool['provider'], []).append({
         'id': pool['id'], 'provider': pool['provider'], 'label': pool['label'],
         'account_label': pool['account_label'], 'subscription': pool['subscription'], 'notes': pool['notes'],

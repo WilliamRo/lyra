@@ -411,6 +411,16 @@ def h_projects(ctx):
   return {'projects': ctx.app.guest_projects_view(ctx.principal) if ctx.is_guest else ctx.app.projects_view()}
 
 
+@route('GET', r'/api/v1/projects/(\d+)/quotas', EITHER)
+def h_project_quotas(ctx, pid):
+  return ctx.app.scoped_quotas(ctx.principal, ctx.is_admin, 'project', pid)
+
+
+@route('GET', r'/api/v1/tasks/(\d+)/quotas', EITHER)
+def h_task_quotas(ctx, tid):
+  return ctx.app.scoped_quotas(ctx.principal, ctx.is_admin, 'task', tid)
+
+
 @route('POST', r'/api/v1/projects', EITHER)
 def h_new_project(ctx):
   return ctx.app.save_project(ctx.principal, ctx.is_admin, ctx.body())

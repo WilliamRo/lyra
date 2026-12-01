@@ -1624,6 +1624,125 @@ class DeliveryTests(ServerCase):
 # Usage pools (D7)
 # =============================================================================
 
+class ScopedQuotaTests(ServerCase):
+
+  def call(self, who, method, path, data=None, status=200):
+    code, result = who.call(method, '/api/v1/' + path, data)
+    self.assertEqual(code, status, (path, result))
+    return result
+
+  def test_scope_permissions_and_revocation(self):
+    owner = self.owner()
+    pm, lead, worker, outsider, senator, consul, co_consul = [
+      self.agent(owner, 'access-' + who) for who in ('pm', 'lead', 'worker', 'other', 'senator', 'consul', 'second')]
+    project = self.call(owner, 'POST', 'projects', {
+      'name': 'Quota access', 'pm_principal_id': pm.pid, 'member_ids': [lead.pid, worker.pid, senator.pid]})['project']
+    proj = f"projects/{project['id']}"
+    task = self.call(owner, 'POST', proj + '/tasks', {'title': 'First', 'assignee_ids': [lead.pid, worker.pid],
+      'leader_principal_id': lead.pid, 'active_worker_id': worker.pid})['task']
+    child = f"tasks/{task['id']}"
+    self.call(owner, 'POST', 'senate/senators', {'principal_id': senator.pid})
+    for c in (consul, co_consul):
+      self.call(owner, 'POST', 'senate/consuls', {'principal_id': c.pid})
+    guest = Client(self.base)
+    code = self.call(owner, 'POST', 'admin/guests/invites', {'project_ids': [project['id']]})['code']
+    self.call(guest, 'POST', 'auth/guest/signup', {'code': code, 'username': 'quota-guest', 'password': PASSWORD})
+    unauth = Client(self.base)
+    invalid = Client(self.base)
+    invalid.token = 'unknown-credential'
+    for resource in (proj, child):
+      path = resource + '/quotas'
+      for who in (owner, pm, consul, co_consul):
+        self.call(who, 'GET', path)
+      for who in (worker, outsider, senator, guest):
+        self.call(who, 'GET', path, status=403)
+      self.call(unauth, 'GET', path, status=401)
+      self.assertEqual(self.call(invalid, 'GET', path, status=401)['error'], 'bad_token')
+    self.call(lead, 'GET', child + '/quotas')
+    self.call(lead, 'GET', proj + '/quotas', status=403)
+    sibling = self.call(owner, 'POST', proj + '/tasks', {
+      'title': 'Sibling', 'assignee_ids': [worker.pid]})['task']
+    self.call(lead, 'GET', f"tasks/{sibling['id']}/quotas", status=403)
+    for resource, error in [('projects', 'no_project'), ('tasks', 'no_task')]:
+      for unknown in ('999999', str(2**64)):
+        self.assertEqual(self.call(pm, 'GET', f'{resource}/{unknown}/quotas', status=404)['error'], error)
+
+    old_pm = self.app.principal_for_token(pm.token)
+    self.call(owner, 'POST', f'admin/principals/{pm.pid}/revoke', {})
+    for path in (proj, child):
+      self.assertEqual(self.call(pm, 'GET', path + '/quotas', status=401)['error'], 'bad_token')
+    with self.assertRaises(web.ApiError) as exc:
+      self.app.scoped_quotas(old_pm, False, 'project', project['id'])
+    self.assertEqual(exc.exception.status, 403)
+
+  def test_scoped_rosters_pool_privacy_and_freshness(self):
+    owner = self.owner()
+    shared = self.call(owner, 'POST', 'admin/pools', {'provider': 'test', 'label': 'Shared', 'subscription': 'Team',
+      'account_label': 'private-account', 'notes': 'private-pool-note'})['id']
+    retired_pool = self.call(owner, 'POST', 'admin/pools', {'provider': 'test', 'label': 'Retired only'})['id']
+    pm = self.agent(owner, 'quota-pm', pool_id=shared)
+    lead = self.agent(owner, 'quota-lead', pool_id=shared)
+    worker = self.agent(owner, 'quota-worker')
+    retired = self.agent(owner, 'quota-retired', pool_id=retired_pool)
+    reporter = self.agent(owner, 'other-reporter', pool_id=shared)
+    self.call(owner, 'PATCH', f'admin/pools/{shared}', {'reporter_principal_id': reporter.pid})
+    metric = {'name': 'Weekly', 'remaining_pct': 67, 'used_pct': 33, 'resets_at': '2030-02-01', 'unit': '%'}
+    report = {**metric, 'group': 'Google 3p', 'note': 'private-metric-note'}
+    self.assertTrue(self.checkin(reporter, usage={'metrics': [report]})['accepted_usage'])
+    owner_id = self.app.db.one("SELECT id FROM principals WHERE kind='owner'")['id']
+    proj = self.call(owner, 'POST', 'projects', {'name': 'Quota roster', 'pm_principal_id': pm.pid,
+      'member_ids': [owner_id, lead.pid, worker.pid, retired.pid]})['project']['id']
+    task = self.call(owner, 'POST', f'projects/{proj}/tasks', {'title': 'Scoped task',
+      'assignee_ids': [owner_id, lead.pid, worker.pid, retired.pid], 'leader_principal_id': lead.pid,
+      'active_worker_id': worker.pid})['task']['id']
+    self.call(owner, 'POST', f'admin/principals/{retired.pid}/revoke', {})
+
+    invitation = self.call(owner, 'POST', 'admin/guests/invites', {'project_ids': [proj]})
+    guest_id = self.call(Client(self.base), 'POST', 'auth/guest/signup', {
+      'code': invitation['code'], 'username': 'roster-guest', 'password': PASSWORD})['user']['principal_id']
+    # Exercise old or inconsistent stored rosters without weakening the normal membership APIs.
+    with self.app.db.tx() as c:
+      c.execute("INSERT INTO project_members(project_id,principal_id,role,joined_at) VALUES (?,?,'member',?)",
+                (proj, guest_id, self.clock()))
+      c.execute('INSERT INTO task_assignees(task_id,principal_id,assigned_at) VALUES (?,?,?)',
+                (task, guest_id, self.clock()))
+      c.execute('DELETE FROM project_members WHERE project_id=? AND principal_id=?', (proj, pm.pid))
+      c.execute('DELETE FROM task_assignees WHERE task_id=? AND principal_id IN (?,?)', (task, lead.pid, worker.pid))
+    for kind, rid, title, visible in [('project', proj, 'Quota roster', [pm.pid, lead.pid, worker.pid]),
+                                      ('task', task, 'Scoped task', [lead.pid, worker.pid])]:
+      view = self.call(pm, 'GET', f'{kind}s/{rid}/quotas')
+      self.assertEqual(view['scope'], {'kind': kind, 'id': rid, 'title': title})
+      self.assertEqual([m['principal_id'] for m in view['members']], visible)
+      by_id = {m['principal_id']: m for m in view['members']}
+      self.assertEqual([p['id'] for p in view['pools']], [shared])
+      pool = view['pools'][0]
+      self.assertEqual(set(pool), {'id', 'label', 'provider', 'subscription', 'usage', 'reported_at', 'stale', 'member_ids'})
+      self.assertEqual(pool['member_ids'], [i for i in visible if i != worker.pid])
+      self.assertFalse(pool['stale'])
+      self.assertEqual(pool['usage'], {'metrics': [metric]})
+      member = by_id[lead.pid]
+      self.assertEqual(set(member), {'principal_id', 'handle', 'display_name', 'online', 'effective_status', 'pool_id',
+        'provider', 'pool_label', 'subscription', 'usage', 'reported_at', 'stale'})
+      self.assertEqual((member['pool_id'], member['provider'], member['pool_label'], member['subscription']),
+                       (shared, 'test', 'Shared', 'Team'))
+      self.assertEqual((member['usage'], member['reported_at'], member['stale']),
+                       (pool['usage'], pool['reported_at'], pool['stale']))
+      self.assertEqual(member['effective_status'], self.app.presence_view(lead.pid)['effective_status'])
+      self.assertTrue(member['online'])
+      for key in ('pool_id', 'provider', 'pool_label', 'subscription', 'usage', 'reported_at', 'stale'):
+        self.assertIsNone(by_id[worker.pid][key], key)
+      payload = json.dumps(view)
+      for excluded in ('account_label', 'notes', 'private-account', 'private-pool-note', 'private-metric-note',
+                       reporter.handle, retired.handle, 'Retired only'):
+        self.assertNotIn(excluded, payload)
+
+    self.clock.advance(601)
+    self.checkin(reporter)  # online with an old report
+    stale = self.call(lead, 'GET', f'tasks/{task}/quotas')
+    self.assertTrue(stale['pools'][0]['stale'])
+    self.assertTrue(next(m for m in stale['members'] if m['principal_id'] == lead.pid)['stale'])
+
+
 class PoolTests(ServerCase):
 
   def test_one_entry_per_pool_and_single_reporter(self):
