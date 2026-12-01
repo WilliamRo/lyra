@@ -244,6 +244,18 @@
     assert.eq(S.sanitizeView({ taskStatusFilter: 'cancelled' }).taskStatusFilter, 'cancelled');
   });
 
+  test('store: group unread modes survive reload and ignore stale or invalid overrides', function () {
+    var mem = S.memoryStorage();
+    var view = S.create(mem).view;
+    assert.eq(view.load().groupMentionsOnly, true);
+    assert.deep(view.load().groupNotificationOverrides, {});
+    view.save({ groupMentionsOnly: false, groupNotificationOverrides: { 3: 'mentions', 4: 'all', 5: 'inherit', 6: 'all', x: 'all' } });
+    var back = S.create(mem).view.load({ convIds: [3, 4, 5] });
+    assert.eq(back.groupMentionsOnly, false);
+    assert.deep(back.groupNotificationOverrides, { 3: 'mentions', 4: 'all' });
+    assert.deep(S.sanitizeView({ groupNotificationOverrides: ['all'] }).groupNotificationOverrides, {});
+  });
+
   test('store: conversation groups (DM Between Agents collapsed by default) and hidden conversations', function () {
     assert.deep(S.sanitizeView({}).collapsedConvGroups, ['team']);
     assert.deep(S.sanitizeView({ collapsedConvGroups: [] }).collapsedConvGroups, [], 'an explicit empty list wins');
@@ -627,7 +639,8 @@
     assert.deep(LB.convGroups(convs, { groupPage: 2 }).group.map(function (c) { return c.id; }), [9, 8, 7, 3]);
     assert.eq(LB.convGroups(convs, { groupPage: 9 }).groupPage, 2, 'clamped');
     assert.ok(LB.isGroup(convs[1]) && LB.isGroup(convs[2]) && !LB.isGroup(convs[0]) && !LB.isGroup(null));
-    assert.eq(convs.reduce(function (n, c) { return n + LB.ownerUnread(c); }, 0), 6, 'group chats alert the owner; agent DMs never');
+    assert.eq(convs.reduce(function (n, c) { return n + LB.ownerUnread(c); }, 0), 1, 'only the owner DM counts by default');
+    assert.eq(convs.reduce(function (n, c) { return n + LB.ownerUnread(c, { groupMentionsOnly: false }); }, 0), 6);
   });
 
   test('board: group context finds the task leader, else the project manager', function () {
@@ -922,7 +935,8 @@
     var p1 = t.nodes[0];
     assert.deep(p1.tasks.map(function (c) { return c.id; }), [2, 3], 'active tasks only, busiest first');
     assert.eq(p1.total, 2);
-    assert.eq(p1.unread, 2, 'unread inside the project');
+    assert.eq(p1.unread, 0, 'ordinary task messages follow the global mentions-only default');
+    assert.eq(LB.projectTree(convs, projects, { view: { groupNotificationOverrides: { 2: 'all' } } }).nodes[0].unread, 2);
     var p2 = t.nodes[1];
     assert.deep(p2.tasks.map(function (c) { return c.id; }), [26, 25, 24, 23, 22], 'at most five');
     assert.eq(p2.more, 2, 'two more active tasks');
@@ -1145,6 +1159,19 @@
     var before = convs.map(function (c) { return c.id; }).join();
     assert.eq(LB.unreadQuickList(convs).map(function (c) { return c.id; }).join(), '6,3,5,1,7');
     assert.eq(convs.map(function (c) { return c.id; }).join(), before, 'the input keeps its order');
+    var group = { id: 8, kind: 'project', unread_count: 7, unread_mention_count: 0 };
+    var chats = convs.concat(group);
+    assert.eq(LB.ownerUnread(convs[5]), 2);
+    var view = { groupMentionsOnly: true, groupNotificationOverrides: { 8: 'all' } };
+    assert.ok(!LB.unreadQuickList(chats).includes(group));
+    assert.ok(LB.unreadQuickList(chats, view).includes(group));
+    assert.eq(LB.ownerUnread(group, view), 7);
+    view.groupMentionsOnly = false;
+    view.groupNotificationOverrides[8] = 'mentions';
+    assert.eq(LB.ownerUnread(group, view), 0);
+    assert.eq(LB.ownerUnread(convs[5], view), 3);
+    assert.eq(LB.ownerUnread(convs[0], view), 2);
+    assert.eq(LB.ownerUnread(convs[1], view), 0);
     assert.eq(LB.unreadQuickList([]).length, 0);
     assert.eq(LB.unreadQuickList(null).length, 0);
     assert.eq(LB.unreadQuickList([{ id: 1, kind: 'agent_agent', unread_count: 3 }]).length, 0, 'nothing for the owner');

@@ -53,7 +53,8 @@ const S = {
   cache: new Map(),
   modelDraft: {}, modelNote: {}, modelBusy: {},
   pending: { board: false, convs: false, conv: false, timer: null }, receiptNodes: new Map(),
-  qs: { items: [], all: [], sel: 0 }, needs: [], needsKeys: null, failed: new Map(), notifyConvs: new Set(),
+  qs: { items: [], all: [], sel: 0 }, needs: [], needsKeys: null, failed: new Map(), notifyConvs: new Map(),
+  noticeWatermarks: new Map(), noticeEpoch: 0, noticeSeeded: false, noticeDrain: Promise.resolve(),
   audio: null, menuHost: null, seenEventId: null, session: new AbortController(), pendingUploads: new Map(),
   resync: { pending: false, inflight: false, again: false, attempt: 0, timer: null, latest: null, dirty: null },
   // Snapshot versions: a read takes a number when it starts and commits only if no newer read of
@@ -388,12 +389,13 @@ function showLogin(ended = false) {
   S.role = null; S.me = null; delete document.body.dataset.role;
   S.lastEventId = S.seenEventId = null; S.board = S.conv = S.msgsConvId = S.replyTo = null;
   S.msgs = []; S.convs = []; S.staged = []; S.optimistic = []; S.needs = []; S.needsKeys = null;
-  S.navigation++; S.win = freshWindow(S.win.gen + 1); S.qcards.clear(); S.notifyConvs.clear();
+  S.navigation++; S.win = freshWindow(S.win.gen + 1); S.qcards.clear(); resetNoticeStream(); S.noticeWatermarks.clear();
   for (const id of ['messages','conv-list','projects','roster-groups','conv-header','guest-identity']) clear($(id));
   $('compose-body').value = '';
   // Drafts and view state stay in localStorage, so the same thread returns after sign-in.
   // The ended session's work stops: no resync retries, no requests still in flight.
   stopEvents();
+  closeNotifyMenu(false);
   if (document.getElementById('guest-admin-content')) window.LyraGuestAdmin.clear();
   favorites.reset();
   S.cache.clear();                            // transcripts never outlive the session
@@ -432,7 +434,7 @@ async function boot() {
     }
     if (isGuest()) {
       const selectors = ['.tab-agents', '.tab[data-tab=senate]', '.tab[data-tab=guests]', '#pane-agents',
-        '#pane-senate', '#pane-guests', '#sidebar-toggle', '#notifyToggle', '#conv-menu', '#agent-menu',
+        '#pane-senate', '#pane-guests', '#sidebar-toggle', '#notifyToggle', '#notify-menu', '#notify-status', '#conv-menu', '#agent-menu',
         '#host-menu', '#compose-mode', '#compose-mode-static'];
       for (const node of document.querySelectorAll(selectors.join(','))) ownerControls.append(node);
     }
@@ -617,10 +619,14 @@ function loadView() {
     expandedProviderIds: [], expandedPoolIds: [], selectedConvId: null, pendingAgentId: null,
     activeProjectId: null, projectStatusFilter: 'all', taskStatusFilter: 'all', mobileChatView: 'list',
     projectView: 'list', theme: null, sidebarCollapsed: false, sidebarWidth: SIDEBAR.initial, notify: false,
-    mutedAgentIds: [] };
+    mutedAgentIds: [], groupMentionsOnly: true, groupNotificationOverrides: {} };
 }
 
-function saveView() { if (store && S.view) store.view.save(S.view); }
+function saveView() {
+  if (!store || !S.view) return;
+  const { groupMentionsOnly, groupNotificationOverrides, ...changes } = S.view;
+  store.view.patch(changes);
+}
 
 function toggleIn(list, id) {
   const i = list.indexOf(id);
@@ -810,13 +816,16 @@ async function loadConvs(passive = false) {
 async function refreshAll(initial) {
   // Board first: its last_event_id is the SSE cursor, so everything after it replays on connect.
   // Conversations are read after that cursor, never before it, so no message can slip between them.
+  const epoch = S.noticeEpoch;
   await loadBoard(!initial);
   await loadConvs(!initial);
+  const cutoff = S.convs.map(c => [c.id, c.last?.id || 0]);
   if (initial || !S.view) {
     loadView();
     if (isGuest() && initial) {
       S.view.activeTab = 'chats'; S.view.mobileChatView = 'list'; S.view.selectedConvId = S.view.pendingAgentId = null;
     }
+    if (isGuest()) { S.view.groupMentionsOnly = false; S.view.groupNotificationOverrides = {}; }
     applyTheme(); applySidebar(); renderNotifyToggle();
   }
   renderTabs();
@@ -847,6 +856,10 @@ async function refreshAll(initial) {
   // After a reconnect or reset, lines may have been added while no event could arrive: re-read an open
   // timeline too (only its list is redrawn; the draft, kind, focus and caret stay).
   if (!initial && TH.taskId != null && $('task-history-dialog').open) loadTaskHistory(true);
+  if (!S.noticeSeeded && S.noticeEpoch === epoch) {
+    for (const [id, last] of cutoff) S.noticeWatermarks.set(id, Math.max(last, S.noticeWatermarks.get(id) || 0));
+    S.noticeSeeded = true;
+  }
 }
 
 function schedule(flags) {
@@ -887,10 +900,11 @@ function projectFacesKey() {
 async function refreshWanted(want, propagate) {
   const faces = projectFacesKey();
   const [gotBoard, gotConvs] = await Promise.all([want.board ? loadBoard(true) : false, want.convs ? loadConvs(true) : false]);
-  if (gotBoard) { renderProjects(); renderSenate(); paintProjectAvatarRow(); }
+  if (gotBoard || gotConvs) renderProjects();
+  if (gotBoard) { renderSenate(); paintProjectAvatarRow(); }
   // Project chat rows show the project's avatar and name from the board: a board-only reload repaints them.
   if (gotConvs || (gotBoard && projectFacesKey() !== faces)) renderConvList();
-  if (gotConvs) notifyNewMessages();
+  if (want.convs && !S.resync.pending) await notifyNewMessages();
   if (gotBoard || gotConvs) applyPrincipals();
   if (gotConvs && syncOpenConv()) {
     renderThreadHeader();
@@ -952,12 +966,13 @@ function connectEvents() {
     es.addEventListener('workspace', () => { if (es === S.es) invalidate({board:true, convs:true, conv:true}); });
     es.addEventListener('task_history', ev => { if (es === S.es) onEvent('project', ev); });
   }
-  for (const t of EVENT_TYPES) es.addEventListener(t, (ev) => onEvent(t, ev));
+  for (const t of EVENT_TYPES) es.addEventListener(t, (ev) => { if (es === S.es) onEvent(t, ev); });
 }
 
 function dropConnection(es) {
   if (es) es.close();
   if (!es || S.es === es) S.es = null;
+  resetNoticeStream();
   S.conn.wasDown = true;
   setConn(false);
   planReconnect();          // the banner shows now and the retry is scheduled no matter what follows
@@ -1000,6 +1015,7 @@ async function startResync(latest, opts) {
     r.inflight = false;
     if (r.again) { r.again = false; startResync(null); return; }
     r.pending = false;
+    if (S.conn.up) await notifyNewMessages();
     r.attempt = 0;
     S.lastEventId = S.seenEventId || r.latest || S.lastEventId;
     setConn(S.conn.up);
@@ -1043,13 +1059,14 @@ function onEvent(type, ev) {
   let d = {};
   try { d = JSON.parse(ev.data); } catch (_e) { d = {}; }
   if (type === 'reset') {           // our cursor is outside the server's window: reload everything
+    resetNoticeStream();
     startResync(d.latest_id);
     return;
   }
   const inConv = S.conv && S.conv.id != null && d.conversation_id === S.conv.id;
   switch (type) {
     case 'message':
-      if (d.state === 'delivered') S.notifyConvs.add(d.conversation_id);   // a message to the owner
+      queueMessageNotice(d);
       invalidate({ convs: true, conv: inConv, board: true });
       break;
     case 'message_state':
@@ -1119,29 +1136,121 @@ $('conn-retry').addEventListener('click', () => {
 
 function notifySupported() { return 'Notification' in window; }
 
-function renderNotifyToggle() {
-  const b = $('notifyToggle');
-  const perm = notifySupported() ? Notification.permission : 'unsupported';
-  const on = !!S.view.notify && perm === 'granted';
-  b.setAttribute('aria-pressed', String(on));
-  b.title = perm === 'unsupported' ? 'Desktop notifications are not supported in this browser'
-    : perm === 'denied' ? 'Desktop notifications are blocked in the browser settings'
-      : on ? 'Desktop notifications are on (when this tab is hidden)' : 'Desktop notifications are off';
+function groupChoices() {
+  return [['inherit', S.view.groupMentionsOnly ? 'Default (@owner only)' : 'Default (all messages)'],
+    ['mentions', '@owner only'], ['all', 'All messages']];
 }
 
-$('notifyToggle').addEventListener('click', async () => {
-  if (!notifySupported()) { renderNotifyToggle(); return; }
-  primeAudio();
-  if (S.view.notify) {
-    S.view.notify = false;
-  } else {
-    let perm = Notification.permission;
-    if (perm === 'default') {
-      try { perm = await Notification.requestPermission(); } catch (_e) { perm = 'denied'; }
-    }
-    S.view.notify = perm === 'granted';
-    if (S.view.notify) chime();
+function repaintGroupSettings() {
+  renderNotifyToggle();
+  if (!S.board) return;
+  renderConvList();
+  renderProjects();
+  renderTitle();
+  if (B.isGroup(S.conv)) renderThreadHeader();
+  if (S.convMenu) renderConvMenu();
+}
+
+function updateGroupSetting(c, value) {
+  const saved = store ? store.view.load() : S.view;
+  const overrides = { ...saved.groupNotificationOverrides };
+  let mentions = saved.groupMentionsOnly;
+  if (c) {
+    if (value === 'inherit') delete overrides[c.id];
+    else overrides[c.id] = value;
+  } else mentions = !mentions;
+  const prefs = { groupNotificationOverrides: overrides, groupMentionsOnly: mentions };
+  Object.assign(S.view, prefs);
+  if (store) store.view.patch(prefs);
+  repaintGroupSettings();
+  $('notify-status').textContent = c ? convTitle(c) + ': ' + groupChoices().find(([v]) => v === value)[1] + '.'
+    : 'Group chats: @owner only, ' + (mentions ? 'on.' : 'off.');
+}
+
+window.addEventListener('storage', ev => {
+  if (!store || !S.view || isGuest() || (ev.key !== store.view.key && ev.key !== null)) return;
+  const next = store.view.load();
+  if (next.groupMentionsOnly === S.view.groupMentionsOnly &&
+      JSON.stringify(next.groupNotificationOverrides) === JSON.stringify(S.view.groupNotificationOverrides)) return;
+  S.view.groupMentionsOnly = next.groupMentionsOnly;
+  S.view.groupNotificationOverrides = next.groupNotificationOverrides;
+  repaintGroupSettings();
+});
+
+function notificationSelect(c) {
+  const selected = S.view.groupNotificationOverrides[c.id] || 'inherit';
+  const options = groupChoices();
+  const label = options.find(([v]) => v === selected)[1];
+  const name = 'Notifications for this chat' + (mqGroupIcon.matches ? ': ' + label : '');
+  const sel = h('select', { id: 'groupUnreadMode', 'aria-label': name, 'data-size': 'compact',
+    onchange: ev => updateGroupSetting(c, ev.target.value) }, options.map(([value, text]) => h('option', { value, text })));
+  sel.value = selected;
+  return h('span', { class: 'group-notification-select' }, sel,
+    h('span', { class: 'group-mode-icon', 'aria-hidden': 'true' }, B.groupMentionsOnly(c, S.view) ? '@' : icon('bell', 16)));
+}
+
+const mqGroupIcon = matchMedia('(max-width: 959px)');
+mqGroupIcon.addEventListener('change', () => { if (S.view && B.isGroup(S.conv)) renderThreadHeader(); });
+
+function renderNotifyToggle() {
+  const b = $('notifyToggle'), desktop = $('desktopNotify');
+  const perm = notifySupported() ? Notification.permission : 'unsupported';
+  const on = S.view.notify && perm === 'granted';
+  b.dataset.on = String(on);
+  b.title = 'Notifications: desktop ' + (on ? 'on' : 'off') + ', group chats ' + (S.view.groupMentionsOnly ? '@owner only' : 'all messages');
+  b.setAttribute('aria-label', b.title);
+  desktop.setAttribute('aria-disabled', String(perm === 'denied' || perm === 'unsupported'));
+  desktop.setAttribute('aria-checked', String(on));
+  desktop.querySelector('small').textContent = perm === 'denied' ? "Blocked in this browser's site settings."
+    : perm === 'unsupported' ? 'Unavailable in this browser.' : 'Alerts and a sound while Lyra is in the background.';
+  $('groupMentionToggle').setAttribute('aria-checked', String(S.view.groupMentionsOnly));
+}
+
+function closeNotifyMenu(restore) {
+  const menu = $('notify-menu');
+  if (menu.hidden) return;
+  menu.hidden = true;
+  $('notifyToggle').setAttribute('aria-expanded', 'false');
+  if (restore) $('notifyToggle').focus({ preventScroll: true });
+}
+
+function positionNotifyMenu() {
+  const menu = $('notify-menu');
+  if (menu.hidden) return;
+  const r = $('notifyToggle').getBoundingClientRect();
+  menu.style.left = Math.max(8, Math.min(r.right, innerWidth - 8) - menu.offsetWidth) + 'px';
+  menu.style.top = Math.max(8, Math.min(r.bottom + 5, innerHeight - menu.offsetHeight - 8)) + 'px';
+}
+
+$('notifyToggle').addEventListener('click', () => {
+  if (!$('notify-menu').hidden) { closeNotifyMenu(true); return; }
+  closeConvMenu(false); closeMsgMenu(false); closeUnreadMenu(false); closeAgentMenu(false); closeHostMenu(false);
+  renderNotifyToggle();
+  $('notify-menu').hidden = false;
+  $('notifyToggle').setAttribute('aria-expanded', 'true');
+  positionNotifyMenu();
+  $('desktopNotify').focus();
+});
+window.addEventListener('resize', positionNotifyMenu);
+document.addEventListener('pointerdown', ev => {
+  if (!ev.target.closest('#notify-menu,#notifyToggle')) closeNotifyMenu(true);
+});
+$('notify-menu').addEventListener('keydown', ev => {
+  if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeNotifyMenu(true); }
+  if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+    ev.preventDefault(); ev.stopPropagation();
+    (ev.target === $('desktopNotify') ? $('groupMentionToggle') : $('desktopNotify')).focus();
   }
+});
+$('groupMentionToggle').addEventListener('click', () => updateGroupSetting(null));
+$('desktopNotify').addEventListener('click', async () => {
+  if ($('desktopNotify').getAttribute('aria-disabled') === 'true') return;
+  primeAudio();
+  let perm = Notification.permission;
+  if (!S.view.notify && perm === 'default') {
+    try { perm = await Notification.requestPermission(); } catch (_e) { perm = 'denied'; }
+  }
+  S.view.notify = !S.view.notify && perm === 'granted';
   saveView();
   renderNotifyToggle();
 });
@@ -1185,30 +1294,81 @@ function notify(title, body, tag, onOpen) {
   return true;
 }
 
-function notifyNewMessages() {
-  if (isGuest()) { S.notifyConvs.clear(); return; }
-  const ids = Array.from(S.notifyConvs);
+function resetNoticeStream() {
+  S.noticeEpoch++;
+  S.noticeSeeded = false;
   S.notifyConvs.clear();
-  for (const id of ids) {
-    const c = S.convs.find((x) => x.id === id);
-    if (!c || !c.last || c.last.sender_id === ownerId()) continue;
-    if (B.isGroup(c)) {                      // a project or task chat: name the chat, not one agent
-      const sender = convAgents(c).find((m) => m.id === c.last.sender_id);
-      if (sender && isMuted(sender.id)) continue;
-      notify(convTitle(c), `${sender ? sender.display_name + ': ' : ''}${B.plainExcerpt(c.last.excerpt)}`, `lyra-conv-${c.id}`,
-        () => openConv(c.id, { user: true }));
-      continue;
-    }
-    if (c.kind !== 'owner_agent') continue;
-    const a = convAgents(c)[0];
-    if (!a || isMuted(a.id)) continue;
-    notify(`${a.display_name}`, B.plainExcerpt(c.last.excerpt), `lyra-conv-${c.id}`, () => openConv(c.id, { user: true }));
+}
+
+function queueMessageNotice(event) {
+  if (isGuest() || !Number.isSafeInteger(event.id) || !Number.isSafeInteger(event.conversation_id)) return;
+  if (!S.notifyConvs.has(event.conversation_id)) S.notifyConvs.set(event.conversation_id, new Map());
+  S.notifyConvs.get(event.conversation_id).set(event.id, event);
+}
+
+async function noticeMessage(c, event) {
+  const last = c.last?.id === event.id ? c.last : null;
+  const group = B.isGroup(c);
+  let sender = event.sender_id ?? last?.sender_id;
+  let mention = event.mentions_owner ?? last?.mentions_owner;
+  let preview = last?.excerpt;
+  if (sender == null || (group && typeof mention !== 'boolean')) {
+    try {
+      const res = await api('GET', passiveRead('/api/v1/conversations/' + c.id + '/messages?' + B.aroundQuery(event.id)));
+      const exact = res.messages.find(m => m.id === event.id && m.conversation_id === c.id);
+      if (!exact) return null;
+      sender = exact.sender?.id;
+      mention = (exact.mentions || []).includes('owner');
+      preview = exact.body;
+    } catch (_error) { return null; }
   }
+  if (sender == null || sender === ownerId() || isMuted(sender)) return null;
+  if (!group && (c.kind !== 'owner_agent' || event.state !== 'delivered')) return null;
+  return { id: event.id, sender, mention, preview: preview && B.plainExcerpt(preview) };
+}
+
+async function notifyBurst(c, events, epoch) {
+  const floor = S.noticeWatermarks.get(c.id) || 0;
+  let high = floor;
+  const candidates = [];
+  for (const event of events.values()) {
+    if (event.id <= Math.max(floor, c.last_read_message_id || 0)) continue;
+    high = Math.max(high, event.id);
+    const candidate = await noticeMessage(c, event);
+    if (epoch !== S.noticeEpoch) return;
+    if (candidate) candidates.push(candidate);
+  }
+  S.noticeWatermarks.set(c.id, high);
+  const current = S.convs.find(x => x.id === c.id);
+  if (!current) return;
+  const only = B.groupMentionsOnly(current, S.view);
+  const target = candidates.filter(x => x.id > (current.last_read_message_id || 0) &&
+    !isMuted(x.sender) && (!only || x.mention)).sort((a, b) => b.id - a.id)[0];
+  if (!target) return;
+  const sender = c.members?.find(m => m.id === target.sender);
+  const text = target.preview || (target.mention ? 'You were mentioned' : 'New message');
+  const body = B.isGroup(c) && sender && target.preview ? sender.display_name + ': ' + text : text;
+  notify(convTitle(current), body, 'lyra-conv-' + c.id, () => openConv(c.id,
+    target.mention ? { user: true, around: target.id, mentionId: target.id } : { user: true }));
+}
+
+function notifyNewMessages() {
+  const burst = S.notifyConvs, epoch = S.noticeEpoch;
+  S.notifyConvs = new Map();
+  const drain = async () => {
+    if (epoch !== S.noticeEpoch || isGuest()) return;
+    await Promise.all(Array.from(burst, ([id, events]) => {
+      const c = S.convs.find(x => x.id === id);
+      if (c && (B.isGroup(c) || c.kind === 'owner_agent')) return notifyBurst(c, events, epoch);
+    }));
+  };
+  S.noticeDrain = S.noticeDrain.then(drain, drain);
+  return S.noticeDrain;
 }
 
 function notifyNeeds(items) {
   const keys = new Set(items.flatMap((n) => n.kinds.map((k) => `${n.agent.id}:${k}`)));
-  if (S.needsKeys) {
+  if (S.needsKeys && !S.resync.pending) {
     for (const n of items) {
       const k = `${n.agent.id}:${n.kind}`;
       if (n.kinds.every((x) => S.needsKeys.has(`${n.agent.id}:${x}`)) || isMuted(n.agent.id)) continue;
@@ -1397,7 +1557,8 @@ function agentRow(a) {
   const model = st.model ? st.model + (st.effort ? ` (${st.effort})` : '') : '';
   if (a.waiting) extras.push(`${a.waiting} waiting`);
   if (a.unconfirmed) extras.push(`${a.unconfirmed} unconfirmed`);
-  if (conv && conv.unread_count) extras.push(`${conv.unread_count} unread`);
+  const unread = B.ownerUnread(conv, S.view);
+  if (unread) extras.push(`${unread} unread`);
   if (isMuted(a.id)) extras.push('muted');
   if (!extras.length && !work) {
     extras.push(p.effective_status === 'detached' ? 'not taking messages'
@@ -2678,7 +2839,7 @@ function setMentionBadge(el, count) {
 }
 
 function renderTitle() {
-  const unread = S.convs.reduce((n, c) => n + B.ownerUnread(c), 0);     // agent-to-agent never counts
+  const unread = S.convs.reduce((n, c) => n + B.ownerUnread(c, S.view), 0);     // agent-to-agent never counts
   const needs = S.needs.length;
   const badge = $('tab-unread');
   badge.hidden = !unread;
@@ -2713,10 +2874,14 @@ function convRow(c, opts) {
   const group = B.isGroup(c);
   const consul = c.kind === 'owner_agent' && agents.some((m) => m.role === 'consul');
   const active = S.conv && S.conv.id === c.id;
-  const unread = B.ownerUnread(c);
+  const unread = B.ownerUnread(c, S.view);
   const lead = c.kind === 'project' ? projectAvatar(convProject(c), 'md')
     : group ? groupTile(c.kind, o.child ? 'sm' : null) : c.kind === 'agent_agent' && MOD.av ? avatarStack(agents, 'xs')
       : avatar(agents[0] || {}, 'md', { status: null });
+  const mode = !isGuest() && group && S.view.groupNotificationOverrides[c.id];
+  const modeLabel = mode && 'Notifications: ' + (mode === 'all' ? 'all messages' : '@owner only') + ' (set for this chat)';
+  const quiet = !isGuest() && group && c.unread_count > 0 && !unread;
+  const quietLabel = quiet && c.unread_count + (c.unread_count === 1 ? ' new message' : ' new messages') + ', none mention you';
   const dm = c.kind === 'owner_agent';
   const menu = !isGuest() && (dm || group);                    // DMs, project and task chats: right-click to hide
   const members = groupMembersCount(c);
@@ -2736,11 +2901,14 @@ function convRow(c, opts) {
     lead,
     h('span', { class: 'conv-text' },
       h('span', { class: 'conv-title' }, h('span', { text: convTitle(c) }),
+        mode ? h('span', { class: 'group-override', role: 'img', title: modeLabel, 'aria-label': modeLabel },
+          mode === 'mentions' ? '@' : icon('bell', 12)) : null,
         group ? h('span', { class: 'sr-only', text: `, ${groupKindLabel(c.kind).toLowerCase()} chat` }) : null),
       h('span', { class: 'conv-excerpt', text: convExcerpt(c) })),
     h('span', { class: 'conv-meta' },
       h('span', { text: c.last ? shortTime(c.last.created_at) : '' }),
-      group && !unread ? h('span', { class: 'conv-members', title: `${members} member${members === 1 ? '' : 's'}`,
+      quiet ? h('span', { class: 'quiet-unread-dot', role: 'img', title: quietLabel, 'aria-label': quietLabel }) : null,
+      group && !unread && !quiet ? h('span', { class: 'conv-members', title: `${members} member${members === 1 ? '' : 's'}`,
         'aria-label': `${members} member${members === 1 ? '' : 's'}` }, icon('people', 12), h('span', { class: 'tnum', text: String(members) })) : null,
       unread ? h('span', { class: 'conv-counts' },
         h('span', { class: 'count-badge', 'aria-label': `${unread} unread`, text: unread > 99 ? '99+' : String(unread) }),
@@ -2751,12 +2919,12 @@ function convRow(c, opts) {
     onclick: (ev) => { ev.stopPropagation(); togglePin(c); } }, icon('pin', 16));
   if (node) B.bindMiddleClick(main, () => toggleProject(node.project.id));
   return h('div', { class: 'conv-row' + (active ? ' active' : '') + (unread ? ' unread' : '') + (consul ? ' is-consul' : '')
-    + (group ? ' is-group' : '') + (o.child ? ' is-child' : '') + (node ? ' has-kids' : ''),
+    + (group ? ' is-group' : '') + (quiet ? ' quiet-unread' : '') + (o.child ? ' is-child' : '') + (node ? ' has-kids' : ''),
     'data-conv-id': c.id, 'data-kind': c.kind }, main, node ? expandToggle(node) : null, pin);
 }
 
 function convGroupsNow(extra) {
-  return B.convGroups(S.convs, Object.assign({ hiddenIds: S.view.hiddenConvIds, page: S.teamPage || 1,
+  return B.convGroups(S.convs, Object.assign({ hiddenIds: S.view.hiddenConvIds, view: S.view, page: S.teamPage || 1,
     groupPage: S.groupPage || 1, projects: (S.board && S.board.projects) || null,
     activeId: S.conv ? S.conv.id : null }, extra || {}));
 }
@@ -2918,6 +3086,7 @@ function renderConvList() {
 // --- right-click menu on Direct Message rows ----------------------------------------------
 
 function openConvMenu(ev, c) {
+  closeNotifyMenu(false);
   ev.preventDefault();
   const r = ev.currentTarget.getBoundingClientRect();
   const fromKeys = ev.type === 'keydown' || !ev.clientX;
@@ -2971,6 +3140,13 @@ function renderGroupSection(menu, c) {
       h('span', { class: 'ctx-label', text: 'Open in Projects' })));
   }
   if (items.length) menu.append(h('div', { class: 'ctx-section', role: 'group', 'aria-label': convTitle(c) }, items));
+  const selected = S.view.groupNotificationOverrides[c.id] || 'inherit';
+  menu.append(h('div', { class: 'ctx-section', role: 'group', 'aria-label': 'Notifications' },
+    h('div', { class: 'ctx-head', text: 'Notifications' }), groupChoices().map(([value, text]) =>
+      h('button', { type: 'button', role: 'menuitemradio', class: 'ctx-item', 'data-mode': value,
+        'aria-checked': String(value === selected), onclick: () => {
+          updateGroupSetting(c, value); closeConvMenu(true);
+        } }, text, h('span', { 'aria-hidden': 'true', text: value === selected ? '✓' : '' })))));
 }
 
 function renderAgentDmSection(menu, m, c) {
@@ -3056,11 +3232,12 @@ function unreadLead(c) {
 }
 
 function openUnreadMenu(opts) {
+  closeNotifyMenu(false);
   const o = opts || {};
   cancelOutsideRefocus();
   closeConvMenu(false);
   closeMsgMenu(false);
-  if (!B.unreadQuickList(S.convs).length) { closeUnreadMenu(false); showUnreadNote(); return; }
+  if (!B.unreadQuickList(S.convs, S.view).length) { closeUnreadMenu(false); showUnreadNote(); return; }
   const back = o.back && o.back !== document.body && !o.back.closest('#unread-menu') ? o.back : null;
   S.unreadMenu = { back };
   renderUnreadMenu({ focusFirst: true });
@@ -3071,7 +3248,7 @@ function renderUnreadMenu(opts) {
   const m = S.unreadMenu;
   if (!m) return;
   const menu = $('unread-menu');
-  const list = B.unreadQuickList(S.convs);
+  const list = B.unreadQuickList(S.convs, S.view);
   if (!list.length) { closeUnreadMenu(true); showUnreadNote(); return; }   // everything was read meanwhile
   const ae = document.activeElement;
   const keep = !o.focusFirst && ae && menu.contains(ae) ? ae.dataset.convId : null;
@@ -3079,7 +3256,7 @@ function renderUnreadMenu(opts) {
   menu.append(h('div', { class: 'um-head', 'aria-hidden': 'true' }, h('span', { text: 'Unread' }),
     h('span', { class: 'um-hint', text: 'Enter to open, Esc to close' })));
   for (const c of list) {
-    const unread = B.ownerUnread(c);
+    const unread = B.ownerUnread(c, S.view);
     const mentions = c.unread_mention_count || 0;
     const title = convTitle(c);
     const excerpt = convExcerpt(c);
@@ -3376,7 +3553,7 @@ function leaveConv() {
 async function openConv(id, opts) {
   const o = opts || {};
   const meta = S.convs.find((c) => c.id === id);
-  const mention = o.user && o.around == null && meta ? meta.first_unread_mention_id : null;
+  const mention = o.mentionId ?? (o.user && o.around == null && meta ? meta.first_unread_mention_id : null);
   const around = o.around != null ? o.around : mention;
   if (o.user) {
     unhideConv(id);
@@ -3390,7 +3567,7 @@ async function openConv(id, opts) {
       if (!S.view.expandedProjectIds.includes(parent.id)) { S.view.expandedProjectIds.push(parent.id); saveView(); }
     }
     // An agent DM or a group chat opened from elsewhere (menu, switcher, X, a task): page the list to it.
-    const all = B.convGroups(S.convs, { hiddenIds: S.view.hiddenConvIds, projects, activeId: id });
+    const all = B.convGroups(S.convs, { hiddenIds: S.view.hiddenConvIds, projects, activeId: id, view: S.view });
     const at = all.teamAll.findIndex((c) => c.id === id);
     if (at !== -1) S.teamPage = Math.floor(at / B.TEAM_PAGE_SIZE) + 1;
     const gat = all.groupTree.findIndex((n) => n.conv.id === id || n.tasks.some((t) => t.id === id));
@@ -3862,6 +4039,7 @@ function renderThreadHeader() {
           h('span', { class: 'tag-group is-' + kind, text: groupKindLabel(kind) }),
           g.task ? h('span', { class: 'pill ' + taskStatusCls(g.task.status), text: stateLabel(TASK_STATES, g.task.status) }) : null),
         h('div', { class: 'who-sub', text: `${where.join(', ')}, ${n} member${n === 1 ? '' : 's'}` })),
+      !isGuest() ? notificationSelect(S.conv) : null,
       MOD.av ? h('span', { class: 'group-stack', title: g.members.map((m) => m.display_name).join(', ') },
         avatarStack(g.members.slice(0, 5), 'sm')) : null, searchToggle());
     return;
@@ -5423,7 +5601,7 @@ function chatButton(convId, name, opts) {
   if (isGuest() && !S.convs.some(c => c.id === convId)) return null;
   const o = opts || {};
   const c = convId != null ? S.convs.find((x) => x.id === convId) : null;
-  const unread = c ? B.ownerUnread(c) : 0;
+  const unread = c ? B.ownerUnread(c, S.view) : 0;
   const label = `Open the ${name} chat` + (unread ? `, ${unread} unread` : '');
   return h('button', { type: 'button', class: (o.cls || 'ghost') + ' chat-btn' + (unread ? ' has-unread' : ''),
     'aria-label': o.text ? null : label, title: o.title || label, disabled: convId == null, 'data-conv-id': convId,
@@ -7440,7 +7618,7 @@ function nextUnread() {
   const at = S.conv && S.conv.id != null ? flat.findIndex((c) => c.id === S.conv.id) : -1;
   for (let i = 1; i <= flat.length; i++) {
     const c = flat[(at + i + flat.length) % flat.length];
-    if (B.ownerUnread(c)) { openConv(c.id, { user: true }); return; }
+    if (B.ownerUnread(c, S.view)) { openConv(c.id, { user: true }); return; }
   }
 }
 

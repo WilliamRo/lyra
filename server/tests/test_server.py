@@ -2517,8 +2517,15 @@ class Stage4BackendTests(ServerCase):
     project = self.api(owner, 'POST', 'projects', {'name': 'Mentions', 'pm_principal_id': agent.pid})['project']
     task = self.api(owner, 'POST', f"projects/{project['id']}/tasks", {
       'title': 'Follow up', 'assignee_ids': [agent.pid]})['task']
+    guest = Client(self.base)
+    code = self.api(owner, 'POST', 'admin/guests/invites', {'project_ids': [project['id']]})['code']
+    self.api(guest, 'POST', 'auth/guest/signup', {'code': code, 'username': 'mention-guest', 'password': PASSWORD})
+
+    def summary(reader, cid):
+      return next(c for c in self.api(reader, 'GET', 'conversations')['conversations'] if c['id'] == cid)
+
     def counts(reader, cid):
-      conv = next(c for c in self.api(reader, 'GET', 'conversations')['conversations'] if c['id'] == cid)
+      conv = summary(reader, cid)
       return conv['unread_mention_count'], conv['first_unread_mention_id']
 
     for group in (project, task):
@@ -2529,6 +2536,7 @@ class Stage4BackendTests(ServerCase):
       self.assertEqual(counts(owner, cid), (0, None))
       first = self.api(agent, 'POST', path, {'body': 'Hello @OWNER, again @owner'})['message']['id']
       second = self.api(agent, 'POST', f'messages/{first}/reply', {'body': '@owner another question'})['message']['id']
+      self.assertIs(summary(owner, cid)['last']['mentions_owner'], True)
       self.assertEqual(counts(owner, cid), (2, first))
       self.assertEqual(counts(agent, cid), (0, None))
       self.api(owner, 'POST', f'conversations/{cid}/read', {'last_read_message_id': first})
@@ -2536,8 +2544,20 @@ class Stage4BackendTests(ServerCase):
       self.api(owner, 'POST', f'conversations/{cid}/read', {'last_read_message_id': second})
       self.assertEqual(counts(owner, cid), (0, None))
 
+      mid = self.api(guest, 'POST', path, {'body': 'Question for @Owner'})['message']['id']
+      self.assertIs(summary(owner, cid)['last']['mentions_owner'], True)
+      self.api(guest, 'POST', path, {'body': 'cc @ownership and owner@example.com'})
+      self.assertIs(summary(owner, cid)['last']['mentions_owner'], False)
+      self.assertEqual(counts(owner, cid), (1, mid))
+      self.api(owner, 'POST', f'conversations/{cid}/read', {})
+      self.assertEqual(counts(owner, cid), (0, None))
+
+    before = self.app.events.latest_id()
     dm = self.api(agent, 'POST', 'messages', {'to': 'owner', 'body': 'DM with @owner'})['message']
     self.assertEqual(counts(owner, dm['conversation_id']), (0, None))
+    created = next(e['payload'] for e in self.app.events.since(before) if e['type'] == 'message')
+    self.assertEqual((created['id'], created['sender_id']), (dm['id'], agent.pid))
+    self.assertNotIn('mentions_owner', created)
 
   def test_project_and_task_group_chats_routing_and_loop_guard(self):
     o = self.owner()

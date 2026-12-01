@@ -102,7 +102,8 @@
       expandedAgentIds: [], expandedMachineIds: [], expandedProviderIds: [], expandedPoolIds: [],
       activeProjectId: null, projectStatusFilter: 'all', taskStatusFilter: 'all', mobileChatView: 'list',
       projectView: 'list', theme: null, sidebarCollapsed: false, sidebarWidth: SIDEBAR.initial,
-      notify: false, mutedAgentIds: [], collapsedConvGroups: DEFAULT_COLLAPSED.slice(), hiddenConvIds: [],
+      notify: false, mutedAgentIds: [], groupMentionsOnly: true, groupNotificationOverrides: {},
+      collapsedConvGroups: DEFAULT_COLLAPSED.slice(), hiddenConvIds: [],
       expandedProjectIds: [], senateTab: 'governance',
     };
   }
@@ -145,6 +146,15 @@
     out.sidebarCollapsed = r.sidebarCollapsed === true;
     if (r.sidebarWidth != null) out.sidebarWidth = clampWidth(r.sidebarWidth);
     out.notify = r.notify === true;
+    out.groupMentionsOnly = r.groupMentionsOnly !== false;
+    var overrides = r.groupNotificationOverrides;
+    if (overrides && typeof overrides === 'object' && !Array.isArray(overrides)) {
+      Object.keys(overrides).forEach(function (id) {
+        if (/^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id)) && (!convOk || convOk(id)) && ['mentions', 'all'].includes(overrides[id])) {
+          out.groupNotificationOverrides[id] = overrides[id];
+        }
+      });
+    }
     out.mutedAgentIds = idList(r.mutedAgentIds, has(c.agentIds));
     // Collapsed conversation groups: an explicit list (even empty) wins; absent means the default.
     if (Array.isArray(r.collapsedConvGroups)) {

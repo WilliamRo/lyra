@@ -948,6 +948,246 @@ class WiredBoardTests(unittest.TestCase):
                 f" === {json.dumps(title)}).querySelector('.conv-main').click()")
     chrome.wait_for(f"document.getElementById('conv-header').textContent.includes({json.dumps(title)}) && {ready}", timeout=10)
 
+  def test_group_unread_preferences_and_notifications(self):
+    owner, agent = self.board.owner, self.board.agents['dario']
+    cid, dm = self.board.project_conv, self.board.conv['gem']
+    path = f'/api/v1/conversations/{cid}'
+    row = f'.conv-row[data-conv-id="{cid}"]'
+    dm_row = f'.conv-row[data-conv-id="{dm}"]'
+    for width, height in ((1440, 900), (390, 844)):
+      for theme in ('light', 'dark'):
+        with self.subTest(width=width, theme=theme):
+          for conv in owner.call('GET', '/api/v1/conversations')['conversations']:
+            if conv['kind'] in ('project', 'task') or conv['id'] == dm:
+              owner.call('POST', f"/api/v1/conversations/{conv['id']}/read", {})
+          chrome = Chrome().open_page(width, height, mobile=width < 600)
+          try:
+            chrome.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
+            chrome.send('Page.addScriptToEvaluateOnNewDocument', {'source': """
+              window.notices = []; window.tones = 0;
+              window.Notification = class {
+                static get permission() { return 'granted'; }
+                constructor(title, options) { notices.push(options); }
+              };
+              const oscillator = AudioContext.prototype.createOscillator;
+              AudioContext.prototype.createOscillator = function () { tones++; return oscillator.call(this); };
+              Object.defineProperty(document, 'hidden', {get: () => true});
+              Object.defineProperty(document, 'visibilityState', {get: () => 'hidden'});
+            """})
+            qa_shots._start(chrome, self.proxy.base)
+            chrome.wait_for("document.querySelector('#live.on') !== null")
+            self.assertEqual(chrome.eval("groupMentionToggle.getAttribute('aria-checked')"), 'true')
+            chrome.eval("notifyToggle.click()")
+            chrome.eval("desktopNotify.click()")
+            chrome.wait_for("desktopNotify.getAttribute('aria-checked') === 'true'")
+            chrome.eval("notifyToggle.click()")
+
+            def shot(kind):
+              dest = os.getenv('LYRA_TASK50_SHOTS')
+              if dest:
+                Path(dest).mkdir(parents=True, exist_ok=True)
+                chrome.screenshot(Path(dest) / f'{kind}-{width}-{theme}.png')
+
+            tag = f'lyra-conv-{cid}'
+            group_notices = f"notices.filter(n => n.tag === '{tag}')"
+            qrow = f"document.querySelector('{row}')"
+            tab = "Number(document.getElementById('tab-unread').textContent)"
+            initial = chrome.eval(tab)
+            tones = chrome.eval("tones")
+            agent.call('POST', path + '/messages', {'body': 'ordinary @ownership update'})
+            chrome.wait_for(f"{qrow}.textContent.includes('ordinary @ownership update')")
+            self.assertFalse(chrome.eval(f"{qrow}.classList.contains('unread')"))
+            self.assertEqual(chrome.eval(tab), initial)
+            self.assertEqual(chrome.eval(group_notices + '.length'), 0)
+            self.assertEqual(chrome.eval("tones"), tones)
+            self.assertEqual(chrome.eval(f"{qrow}.querySelector('.quiet-unread-dot').title"), '1 new message, none mention you')
+            chrome.eval("notifyToggle.click()")
+            chrome.wait_for("notifyToggle.getAttribute('aria-expanded') === 'true'")
+            self.assertTrue(chrome.eval("""(() => { const r = document.querySelector('#notify-menu').getBoundingClientRect();
+              return r.left >= 0 && r.right <= innerWidth && groupMentionToggle.offsetHeight >= (innerWidth < 600 ? 44 : 40); })()"""))
+            shot('bell')
+            chrome.eval("groupMentionToggle.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
+            self.assertTrue(chrome.eval("document.activeElement === notifyToggle"))
+
+            agent.call('POST', path + '/messages', {'body': '@owner please review'})
+            chrome.wait_for(f"document.querySelector('{row} .mention-badge') && {group_notices}.length === 1")
+            self.assertEqual(chrome.eval(tab), initial + 1)
+            self.assertEqual(chrome.eval("tones"), tones + 2)
+            self.board.agents['gem'].call('POST', '/api/v1/messages', {'to': 'owner', 'body': 'Direct notice'})
+            chrome.wait_for(f"document.querySelector('{dm_row}.unread') && notices.some(n => n.tag === 'lyra-conv-{dm}')")
+            self.assertEqual(chrome.eval(tab), initial + 2)
+
+            chrome.eval("notifyToggle.click(); groupMentionToggle.click(); notifyToggle.click()")
+            self.assertEqual(chrome.eval(tab), initial + 3)
+            chrome.eval(f"document.querySelector('{row} .conv-main').click()")
+            chrome.wait_for("document.querySelector('#conv-header #groupUnreadMode')?.value === 'inherit'")
+            self.assertIn('all messages', chrome.eval('groupUnreadMode.selectedOptions[0].textContent'))
+            choose = "groupUnreadMode.value = '%s'; groupUnreadMode.dispatchEvent(new Event('change', {bubbles:true}))"
+            chrome.eval(choose % 'mentions')
+            qa_shots._start(chrome, self.proxy.base)
+            chrome.wait_for("groupUnreadMode.value === 'mentions' && !!document.querySelector('#live.on')")
+            self.assertEqual(chrome.eval("groupMentionToggle.getAttribute('aria-checked')"), 'false')
+            chrome.wait_for("groupUnreadMode.closest('.lyra-select') !== null")
+            self.assertTrue(chrome.eval("""(() => {
+              const b=groupUnreadMode.closest('.lyra-select').getBoundingClientRect();
+              return b.width > 0 && b.left >= 0 && b.right <= innerWidth;
+            })()"""))
+            if width >= 960:
+              chrome.eval("groupUnreadMode.closest('.lyra-select').querySelector('button').click()")
+              chrome.wait_for("!!document.querySelector('.select-menu')")
+            shot('header')
+            if width >= 960:
+              chrome.eval("document.querySelector('.select-menu').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
+            agent.call('POST', path + '/messages', {'body': 'quiet override'})
+            chrome.wait_for(f"{qrow}.textContent.includes('quiet override')")
+            self.assertEqual(chrome.eval(group_notices + '.length'), 0)
+            chrome.eval("notifyToggle.click(); groupMentionToggle.click(); notifyToggle.click()")
+            chrome.eval(choose % 'all')
+            agent.call('POST', path + '/messages', {'body': 'ordinary under all'})
+            chrome.wait_for(f"{group_notices}.some(n => n.body.includes('ordinary under all'))")
+            chrome.eval(choose % 'inherit')
+            self.assertIn('@owner only', chrome.eval('groupUnreadMode.selectedOptions[0].textContent'))
+            agent.call('POST', path + '/messages', {'body': 'ordinary after inherit'})
+            chrome.wait_for(f"{qrow}.textContent.includes('ordinary after inherit')")
+            self.assertEqual(chrome.eval(group_notices + '.length'), 1)
+          finally:
+            chrome.close()
+
+  def test_reconnect_mentions_waiting_guest_and_read_limit(self):
+    owner = self.board.owner
+    guest = self.board.seed_guests()['people']['alice'][0]
+    muted = self.board.agents['dario']
+    for cid, later_mentions in ((self.board.project_conv, False), (self.board.task_conv, True)):
+      with self.subTest(later_mentions=later_mentions):
+        path = f'/api/v1/conversations/{cid}'
+        owner.call('POST', path + '/read', {})
+        def send(client, body):
+          before = self.board.app.events.latest_id()
+          mid = client.call('POST', path + '/messages', {'body': body})['message']['id']
+          return next(e['payload'] for e in self.board.app.events.since(before)
+                      if e['type'] == 'message' and e['payload']['id'] == mid)
+        replay = send(guest, '@owner earlier')
+        send(muted, 'Before reconnect')
+        chrome = Chrome().open_page(1440, 900)
+        try:
+          # Hold the snapshot after the server computed its cutoff. Drive the creation frames
+          # independently of their delivery order, using real persisted IDs and real scoped reads.
+          chrome.send('Page.addScriptToEvaluateOnNewDocument', {'source': """
+            window.notices = []; window.background = true;
+            Object.defineProperty(document,'hidden',{get:()=>background});
+            Object.defineProperty(document,'visibilityState',{get:()=>background?'hidden':'visible'});
+            window.Notification = class {
+              static get permission() { return 'granted'; }
+              constructor(title, options) { Object.assign(this,options); notices.push(this); }
+              close() {}
+            };
+            window.EventSource = class extends EventTarget {
+              constructor() { super(); window.stream = this; setTimeout(()=>this.onopen?.(), 0); }
+              close() {}
+            };
+            window.frame = (type, data) => stream.dispatchEvent(new MessageEvent(type,
+              {data: JSON.stringify(data), lastEventId: 'unrelated-event-cursor'}));
+            const request = window.fetch;
+            window.fetch = async (...args) => {
+              const response = await request(...args);
+              if (window.holdSnapshot && new URL(response.url).pathname === '/api/v1/conversations') {
+                window.holdSnapshot=false;
+                await new Promise(resolve => { window.releaseSnapshot=resolve; });
+              }
+              return response;
+            };
+          """})
+          qa_shots._start(chrome, self.proxy.base)
+          chrome.wait_for("!!document.querySelector('#live.on')")
+          chrome.eval(f"S.view.mutedAgentIds=[{self.board.ids['dario']}]; notifyToggle.click(); desktopNotify.click(); notifyToggle.click()")
+          chrome.eval("window.holdSnapshot=true; frame('reset',{latest_id:300})")
+          chrome.wait_for("typeof releaseSnapshot === 'function'", timeout=6)
+          target = send(guest, '@owner @owner @gem please review')
+          self.assertEqual(target['state'], 'waiting')
+          later = send(muted, '@owner other question' if later_mentions else 'Unrelated later chatter')
+          def frame(message, legacy=False):
+            event = {'id': message['id'], 'conversation_id': cid, 'state': message['state']}
+            if not legacy:
+              event.update(sender_id=message['sender_id'], mentions_owner=message['mentions_owner'])
+            chrome.eval(f"frame('message',{json.dumps(event)})")
+          frame(replay)
+          frame(target, legacy=not later_mentions)
+          frame(later)
+          chrome.eval("releaseSnapshot()")
+          chrome.wait_for("notices.filter(n=>n.tag.startsWith('lyra-conv-')).length===1", timeout=8)
+          self.assertNotIn('later', chrome.eval("notices.find(n=>n.tag.startsWith('lyra-conv-')).body"))
+          frame(target)
+          chrome.eval(f"frame('message_progress',{{conversation_id:{cid},id:{target['id']},phase:'done'}})")
+          chrome.eval("window.background=false; notices.find(n=>n.tag.startsWith('lyra-conv-')).onclick()")
+          chrome.wait_for(f"S.conv?.mentionReadLimit === {target['id']} && S.convs.find(c=>c.id==={cid}).last_read_message_id === {target['id']}", timeout=8)
+          current = next(c for c in owner.call('GET','/api/v1/conversations')['conversations'] if c['id'] == cid)
+          self.assertEqual((current['last_read_message_id'],current['unread_count'],current['unread_mention_count']),
+                           (target['id'],1,int(later_mentions)))
+          self.assertEqual(chrome.eval("notices.filter(n=>n.tag.startsWith('lyra-conv-')).length"), 1)
+        finally:
+          chrome.close()
+
+  def test_blocked_desktop_two_chats_and_preference_sync(self):
+    owner, agent = self.board.owner, self.board.agents['dario']
+    a, b = self.board.project_conv, self.board.task_conv
+    for cid in (a, b):
+      path = f'/api/v1/conversations/{cid}'
+      owner.call('POST', path + '/read', {})
+      for _ in range(3):
+        agent.call('POST', path + '/messages', {'body': 'New results for tomorrow'})
+    def cursors():
+      return {c['id']: c['last_read_message_id'] for c in owner.call('GET', '/api/v1/conversations')['conversations']
+              if c['id'] in (a, b)}
+    before = cursors()
+    chrome = Chrome()
+    try:
+      def page(width):
+        chrome.open_page(width, 850, mobile=width < 600)
+        chrome.send('Page.addScriptToEvaluateOnNewDocument', {'source': """
+          window.Notification = class { static get permission() { return 'denied'; } };
+          window.prefWrites = 0;
+          const write = Storage.prototype.setItem;
+          Storage.prototype.setItem = function(k,v) {
+            if (k === 'lyra.ui.v2.state') window.prefWrites++;
+            return write.apply(this, arguments);
+          };
+        """})
+        qa_shots._start(chrome, self.proxy.base)
+        chrome.wait_for("!!document.querySelector('#live.on')")
+        return chrome.session
+
+      one, two = page(320), page(360)
+      row = lambda cid: f"document.querySelector('.conv-row[data-conv-id=\"{cid}\"]')"
+      expand = row(a) + ".querySelector('.conv-expand')"
+      chrome.eval(f"if ({expand}.getAttribute('aria-expanded') === 'false') {expand}.click()")
+      chrome.eval(row(b) + ".querySelector('.conv-main').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true}))")
+      chrome.eval("document.querySelector('#conv-menu [data-mode=mentions]').click()")
+      chrome.wait_for(f"!!{row(b)}.querySelector('.group-override')")
+      chrome.eval("notifyToggle.click()")
+      self.assertEqual(chrome.eval("desktopNotify.getAttribute('aria-disabled')"), 'true')
+      self.assertIn("Blocked", chrome.eval("desktopNotify.textContent"))
+      self.assertTrue(chrome.eval("document.documentElement.scrollWidth <= innerWidth"))
+      chrome.eval("groupMentionToggle.click()")
+      chrome.wait_for(f"!!{row(a)}.querySelector('.count-badge') && !!{row(b)}.querySelector('.quiet-unread-dot')")
+      chrome.session = one
+      chrome.wait_for("groupMentionToggle.getAttribute('aria-checked') === 'false'")
+      self.assertFalse(chrome.eval(f"!!{row(a)}.querySelector('.group-override')"))
+      self.assertEqual(chrome.eval(f"{row(a)}.querySelector('.count-badge').textContent"), '3')
+      # Neither an incoming preference update nor the resulting repaint may persist it back.
+      writes = chrome.eval('prefWrites')
+      chrome.session = two
+      chrome.eval("groupMentionToggle.click()")
+      chrome.session = one
+      chrome.wait_for(f"!!{row(a)}.querySelector('.quiet-unread-dot')")
+      self.assertEqual(chrome.eval('prefWrites'), writes)
+      self.assertEqual(chrome.eval(f"{row(a)}.querySelector('.quiet-unread-dot').title"), '3 new messages, none mention you')
+      chrome.eval("notifyToggle.click()")
+      self.assertTrue(chrome.eval("document.querySelector('#notify-menu').getBoundingClientRect().right <= innerWidth"))
+      self.assertTrue(chrome.eval("document.documentElement.scrollWidth <= innerWidth"))
+      self.assertEqual(cursors(), before)
+    finally:
+      chrome.close()
+
   def test_unread_owner_mentions_jump_to_the_first_unread_message(self):
     owner, agent = self.board.owner, self.board.agents['dario']
     targets = []

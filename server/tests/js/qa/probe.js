@@ -1871,7 +1871,7 @@
     });
     await step('conversations: project chats over their active task chats, with tiles, member counts and unread', async () => {
       const csp = await taskNamed('CSP style-src-attr');
-      await hook(`group-say?handle=gem&conv=${csp.conversation_id}&text=` + encodeURIComponent('Header list is ready for review.'));
+      await hook(`group-say?handle=gem&conv=${csp.conversation_id}&text=` + encodeURIComponent('@owner Header list is ready for review.'));
       q('[data-tab="chats"]').click();
       await until(() => group('group'), 3000, 'group section');
       ok(q('.conv-group-title', group('group')).textContent === 'Project & task chats', 'title');
@@ -1886,7 +1886,8 @@
         && qa('.conv-row', group('group'))[0], 4000, 'busiest project first');
       const exp = q('.conv-expand', proj);
       if (exp.getAttribute('aria-expanded') === 'true') { exp.click(); await wait(50); }
-      const toggle = q('.conv-row[data-kind="project"] .conv-expand', group('group'));
+      const toggle = await until(() => q('.conv-row[data-conv-id="' + route.conversation_id + '"] .conv-expand.has-unread', group('group')),
+        4000, 'mention reflected in the collapsed project');
       ok(toggle.getAttribute('aria-expanded') === 'false' && q('.conv-expand-n', toggle).textContent === String(active.length),
         `collapsed (${toggle.getAttribute('aria-expanded')}), with the active task count (${q('.conv-expand-n', toggle).textContent} of ${active.length})`);
       ok(toggle.classList.contains('has-unread') && toggle.getAttribute('aria-label').indexOf('unread') !== -1, 'unread inside a collapsed project');
@@ -1935,7 +1936,8 @@
       ok(main.getAttribute('aria-haspopup') === 'menu', 'task rows have a menu');
       main.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 200 }));
       const menu = await until(() => !q('#conv-menu').hidden && q('#conv-menu'), 2000, 'menu');
-      ok(!q('.ctx-head', menu) && q('[data-act="project"]', menu), 'no agent DM section; a way to the project');
+      ok(!q('.ctx-section[aria-label^="Agent DMs"]', menu) && q('[data-act="project"]', menu) &&
+        qa('[role="menuitemradio"]', menu).length === 3, 'group notification choices and a way to the project');
       q('[data-act="hide"]', menu).click();
       await until(() => !row() && q('#conv-menu').hidden, 2000, 'hidden');
       const b = await board();
@@ -2510,7 +2512,7 @@
       await until(() => convRow('Claude') && q('.count-badge', convRow('Claude')), 4000, 'owner DM badge');
       const convs = (await api('GET', '/api/v1/conversations')).data.conversations;
       // The owner's own chats count: direct messages and the project and task chats it belongs to.
-      const ownerUnread = convs.filter((c) => c.kind !== 'agent_agent').reduce((n, c) => n + c.unread_count, 0);
+      const ownerUnread = convs.reduce((n, c) => n + (c.kind === 'owner_agent' ? c.unread_count : c.unread_mention_count || 0), 0);
       const teamUnread = convs.filter((c) => c.kind === 'agent_agent').reduce((n, c) => n + c.unread_count, 0);
       ok(teamUnread >= 10, 'agent chatter is unread on the server: ' + teamUnread);
       ok(!q('#tab-unread').hidden && Number(q('#tab-unread').textContent) === ownerUnread, `tab ${q('#tab-unread').textContent} vs ${ownerUnread}`);
@@ -2856,9 +2858,13 @@
     });
     await step('notifications: explicit toggle turns on once permission is granted', async () => {
       const b = q('#notifyToggle');
-      ok(b.getAttribute('aria-pressed') === 'false', 'off by default');
       b.click();
-      await until(() => b.getAttribute('aria-pressed') === 'true', 3000, 'on (permission ' + Notification.permission + ')');
+      const desktop = q('#desktopNotify');
+      ok(desktop.getAttribute('aria-checked') === 'false', 'off by default');
+      desktop.click();
+      await until(() => desktop.getAttribute('aria-checked') === 'true', 3000, 'on (permission ' + Notification.permission + ')');
+      key(desktop, 'Escape');
+      ok(document.activeElement === b, 'Escape restores bell focus');
       ok(JSON.parse(localStorage.getItem('lyra.ui.v2.state')).notify === true, 'persisted');
     });
     await step('projects: counts bar, six task states, blocked reason, cancelled', async () => {

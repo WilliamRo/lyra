@@ -180,7 +180,17 @@
   function byActivity(a, b) { return lastAt(b) - lastAt(a) || b.id - a.id; }
 
   // Agent-to-agent chatter never alerts the owner: no badge, no bold, no title count, no notice.
-  function ownerUnread(c) { return !c || c.kind === 'agent_agent' ? 0 : (c.unread_count || 0); }
+  function groupMentionsOnly(c, view) {
+    if (!isGroup(c)) return false;
+    var override = view && view.groupNotificationOverrides && view.groupNotificationOverrides[c.id];
+    if (override === 'all' || override === 'mentions') return override === 'mentions';
+    return !view || view.groupMentionsOnly !== false;
+  }
+
+  function ownerUnread(c, view) {
+    if (!c || c.kind === 'agent_agent') return 0;
+    return (groupMentionsOnly(c, view) ? c.unread_mention_count : c.unread_count) || 0;
+  }
 
   function paginate(list, page, size) {
     var n = list.length;
@@ -204,7 +214,7 @@
     var dm = list.filter(function (c) {
       return !c.pinned && c.kind === 'owner_agent' && hidden.indexOf(String(c.id)) === -1;
     });
-    var tree = projectTree(list, o.projects, { hiddenIds: o.hiddenIds, activeId: o.activeId });
+    var tree = projectTree(list, o.projects, { hiddenIds: o.hiddenIds, activeId: o.activeId, view: o.view });
     var nodesPaged = paginate(tree.nodes, o.groupPage, o.groupPageSize || GROUP_PAGE_SIZE);
     var conv = function (n) { return n.conv; };
     var groupAll = tree.nodes.map(conv);
@@ -284,7 +294,7 @@
         var cur = active.filter(function (c) { return String(c.id) === activeId; })[0];
         if (cur) shown.push(cur);
       }
-      var unread = active.reduce(function (n, c) { return n + ownerUnread(c); }, 0);
+      var unread = active.reduce(function (n, c) { return n + ownerUnread(c, o.view); }, 0);
       var mentions = active.reduce(function (n, c) { return n + (c.unread_mention_count || 0); }, 0);
       var node = { conv: pc, project: p, tasks: shown, total: active.length, more: active.length - shown.length,
                    unread: unread, mentions: mentions, at: Math.max(lastAt(pc), active.length ? lastAt(active[0]) : 0) };
@@ -948,8 +958,8 @@
 
   // --- Unread quick list (Task #26) ----------------------------------------------
 
-  function unreadQuickList(convs) {
-    return (convs || []).filter(function (c) { return ownerUnread(c) > 0; }).sort(function (a, b) {
+  function unreadQuickList(convs, view) {
+    return (convs || []).filter(function (c) { return ownerUnread(c, view) > 0; }).sort(function (a, b) {
       var ma = (a.unread_mention_count || 0) > 0 ? 1 : 0;
       var mb = (b.unread_mention_count || 0) > 0 ? 1 : 0;
       return (mb - ma) || byActivity(a, b);           // mentions of the owner first, then the newest message
@@ -1599,6 +1609,7 @@
     quotaBars: quotaBars,
     quotaLowInfo: quotaLowInfo,
     ownerUnread: ownerUnread,
+    groupMentionsOnly: groupMentionsOnly,
     paginate: paginate,
     convGroups: convGroups,
     projectTree: projectTree,

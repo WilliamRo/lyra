@@ -101,7 +101,7 @@
       </button>
       <span id="live" class="live" role="status" title="Live connection"><span class="live-text">connecting…</span></span>
       <button type="button" class="icon-btn" id="fav-open" aria-label="Favorites" aria-haspopup="dialog" title="Favorites"></button>
-      <button id="notifyToggle" type="button" class="icon-btn" aria-pressed="false" title="Desktop notifications are off">
+      <button id="notifyToggle" type="button" class="icon-btn" aria-haspopup="menu" aria-controls="notify-menu" aria-expanded="false" title="Desktop notifications are off">
         <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><path d="M6 16V11a6 6 0 0112 0v5l1.5 2h-15L6 16zM10 20.5a2.2 2.2 0 004 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/><path class="bell-off" d="M4 4l16 16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         <span class="sr-only">Desktop notifications</span>
       </button>
@@ -150,7 +150,7 @@
             <div id="conv-list" class="conv-list"></div>
           </div>
           <div class="conv-view">
-            <div id="conv-header" class="conv-header"></div>
+            <header id="conv-header" class="conv-header"></header>
             <div id="thread-search" class="thread-search" role="search" aria-label="Search this chat" hidden>
               <div class="ts-bar">
                 <svg class="ts-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path d="M11 18a7 7 0 100-14 7 7 0 000 14zM20 20l-4.2-4.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
@@ -381,6 +381,12 @@
 
   <div id="toasts" class="toasts" aria-live="polite"></div>
 
+  <div id="notify-menu" class="ctx-menu" role="menu" aria-label="Notifications" hidden>
+    <button type="button" class="ctx-item notify-item" role="menuitemcheckbox" id="desktopNotify" aria-checked="false"><span>Desktop notifications<small></small></span><span class="notify-switch" aria-hidden="true"></span></button>
+    <button type="button" class="ctx-item notify-item" role="menuitemcheckbox" id="groupMentionToggle" aria-checked="true"><span>Group chats: @owner only<small>Unread counts and alerts on this browser.</small></span><span class="notify-switch" aria-hidden="true"></span></button>
+    <div class="notify-footer">Change one chat from its header.</div>
+  </div>
+  <span class="sr-only" role="status" id="notify-status"></span>
   <div id="conv-menu" class="ctx-menu conv-menu" role="menu" aria-label="Conversation actions" hidden></div>
   <div id="agent-menu" class="ctx-menu" role="menu" aria-label="Agent actions" hidden></div>
   <div id="msg-menu" class="ctx-menu msg-menu" role="menu" aria-label="Message actions" hidden></div>

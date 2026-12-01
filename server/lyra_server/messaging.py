@@ -357,7 +357,8 @@ class MessagingMixin:
                       (now, row[0]))
             self.events.append(c, 'message_progress', id=row[0], conversation_id=conv['id'], phase='done')
         self.events.append(c, 'message', id=cur.lastrowid, conversation_id=conv['id'],
-                           state='waiting' if has_targets else 'delivered')
+                           state='waiting' if has_targets else 'delivered', sender_id=sender['id'],
+                           mentions_owner='owner' in mentions)
         view = self.message_view(cur.lastrowid, c=c)
         to_owner = not has_targets
       else:
@@ -411,7 +412,7 @@ class MessagingMixin:
             c.execute("UPDATE message_progress SET phase='done', updated_at=? WHERE message_id=?", (now, row[0]))
             self.events.append(c, 'message_progress', id=row[0], conversation_id=conv['id'], phase='done')
         self.events.append(c, 'message', id=cur.lastrowid, conversation_id=conv['id'],
-                           state='delivered' if to_owner else 'waiting')
+                           state='delivered' if to_owner else 'waiting', sender_id=sender['id'])
         view = self.message_view(cur.lastrowid, c=c)
     self.events.notify()
     if not to_owner:
@@ -798,16 +799,16 @@ class MessagingMixin:
       members.setdefault(m['conversation_id'], []).append(m)
     # i. Both lookups start from the requested conversations and seek ix_messages_conv
     #    (conversation_id, id) per conversation, so read history is never scanned.
-    lasts = {r['conversation_id']: r for r in self._batched(
-      'SELECT m.conversation_id, m.id, m.body, m.created_at, m.sender_id FROM messages m WHERE m.id IN ('
-      'SELECT (SELECT x.id FROM messages x WHERE x.conversation_id = cv.id ORDER BY x.id DESC LIMIT 1) '
-      'FROM conversations cv WHERE cv.id IN ({marks}))', conv_ids)}
-    empty = [r['id'] for r in lasts.values() if not r['body'].strip()]
-    image_counts = {r['message_id']: r['n'] for r in self._batched(
-      'SELECT message_id, COUNT(*) AS n FROM message_attachments WHERE message_id IN ({marks}) '
-      'GROUP BY message_id', empty)} if empty else {}
-    # Keep both badges on the same read cursor if another client reads or posts concurrently.
     with self.db.lock:
+      lasts = {r['conversation_id']: r for r in self._batched(
+        'SELECT m.conversation_id, m.id, m.body, m.created_at, m.sender_id, m.mentions FROM messages m WHERE m.id IN ('
+        'SELECT (SELECT x.id FROM messages x WHERE x.conversation_id = cv.id ORDER BY x.id DESC LIMIT 1) '
+        'FROM conversations cv WHERE cv.id IN ({marks}))', conv_ids)}
+      empty = [r['id'] for r in lasts.values() if not r['body'].strip()]
+      image_counts = {r['message_id']: r['n'] for r in self._batched(
+        'SELECT message_id, COUNT(*) AS n FROM message_attachments WHERE message_id IN ({marks}) '
+        'GROUP BY message_id', empty)} if empty else {}
+      # Keep both badges on the same read cursor if another client reads or posts concurrently.
       reads = {r['conversation_id']: r for r in self._batched(
         'SELECT cv.id AS conversation_id, COALESCE(r.last_read_message_id, 0) AS cursor, '
         '(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = cv.id '
@@ -823,7 +824,7 @@ class MessagingMixin:
           'SELECT cv.id AS conversation_id, COUNT(*) AS n, MIN(m.id) AS first_id FROM conversations cv '
           'LEFT JOIN conversation_reads r ON r.conversation_id=cv.id AND r.principal_id=? '
           'JOIN messages m ON m.conversation_id=cv.id AND m.id>COALESCE(r.last_read_message_id, 0) '
-          "JOIN principals p ON p.id=m.sender_id AND p.kind='agent' WHERE cv.id IN ({marks}) "
+          "JOIN principals p ON p.id=m.sender_id AND p.kind IN ('agent','guest') WHERE cv.id IN ({marks}) "
           'AND instr(m.mentions, ?) > 0 GROUP BY cv.id',
           group_ids, head=(viewer['id'],), tail=(dumps('owner'),))}
     out = []
@@ -846,7 +847,8 @@ class MessagingMixin:
                      'avatar': loads(m['avatar'])} for m in mem],
         'read_only': viewer['kind'] != 'guest' and viewer['id'] not in member_ids,
         'last': ({'id': last['id'], 'excerpt': self.excerpt(last, 120, count=image_counts.get(last['id'], 0)),
-                  'created_at': last['created_at'], 'sender_id': last['sender_id']} if last else None),
+                  'created_at': last['created_at'], 'sender_id': last['sender_id'],
+                  'mentions_owner': 'owner' in loads(last['mentions'], [])} if last else None),
       })
     out.sort(key=lambda x: (not x['pinned'], -(x['pinned_at'] or 0) if x['pinned'] else
                             -(x['last']['created_at'] if x['last'] else 0), -x['id']))
