@@ -146,13 +146,20 @@ class Client:
   def message_location(self, message_id):
     return self.request('GET', f'/api/v1/messages/{int(message_id)}/location')
 
-  def claim(self, wait=20):
-    return self.request('POST', f'/api/v1/deliveries/claim?wait={int(wait)}',
-                        timeout=wait + 15, retries=0)
+  def claim(self, wait=20, limit=1, coalesce_conv=False):
+    path = f'/api/v1/deliveries/claim?wait={int(wait)}'
+    if limit != 1:
+      path += f'&limit={int(limit)}'
+    if coalesce_conv:
+      path += '&coalesce_conv=1'
+    return self.request('POST', path, timeout=wait + 15, retries=0)
 
   def ack(self, lease_id, outcome, reason=None):
     return self.request('POST', f'/api/v1/deliveries/{lease_id}/{outcome}',
                         {'reason': reason} if reason else {})
+
+  def ack_batch(self, leases):
+    return self.request('POST', '/api/v1/deliveries/ack-batch', {'leases': leases})
 
   def upload_attachment(self, path):
     path = Path(path)

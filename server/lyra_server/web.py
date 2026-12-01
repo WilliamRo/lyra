@@ -713,7 +713,14 @@ def h_history(ctx):
 def h_claim(ctx):
   q = ctx.query()
   wait = float(q.get('wait') or 25)
-  return ctx.app.claim(ctx.principal, wait=wait)
+  limit = _int(q.get('limit'))
+  coalesce = str(q.get('coalesce_conv') or '').strip().lower() in ('1', 'true', 'yes')
+  return ctx.app.claim(ctx.principal, wait=wait, limit=1 if limit is None else limit, coalesce_conv=coalesce)
+
+
+@route('POST', r'/api/v1/deliveries/ack-batch', AGENT)
+def h_ack_batch(ctx):
+  return ctx.app.ack_batch(ctx.principal, ctx.body().get('leases'))
 
 
 @route('POST', r'/api/v1/deliveries/([A-Za-z0-9_\-]+)/(delivered|unconfirmed|failed)', AGENT)

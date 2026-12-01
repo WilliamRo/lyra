@@ -17,7 +17,8 @@
 //   LyraBoard.groupContext(conv, projects) -> { project, task, leaderId } behind a group chat
 //   LyraBoard.extractMentions(body)      -> lowercase @handles, same rule as the server
 //   LyraBoard.mentionQuery(text, caret)  -> { start, end, query } while typing "@par", else null
-//   LyraBoard.mentionCandidates(members, query, limit) / applyMention(text, q, handle)
+//   LyraBoard.mentionCandidates(members, query, limit, opts) / applyMention(text, q, handle)
+//   LyraBoard.agentLoad(agent) / compareAgentLoad(a, b) / sortByLoad(people, resolveAgent)
 //   LyraBoard.groupRoute(body, members, leaderId) -> who a group message reaches
 //   LyraBoard.deliveryBadges(deliveries) -> [{ handle, state, label, cls, title }]
 //   LyraBoard.questionsAnswered(msg, msgs, ownerId) -> a later owner reply to that message exists
@@ -455,9 +456,53 @@
   }
 
   var MENTION_MAX = 50;
+  var NEUTRAL_LOAD = { rank: 0, waiting: 0, activeTasks: 0 };
 
-  function mentionCandidates(members, query, limit) {
+  function agentLoad(agent) {
+    if (!agent || agent.kind === 'owner' || agent.kind === 'guest' || (agent.kind && agent.kind !== 'agent')) return null;
+    var p = agent.presence || {};
+    if (!agent.presence && typeof agent.online !== 'boolean' &&
+        typeof agent.waiting !== 'number' && typeof agent.active_tasks !== 'number') return null;
+    var online = typeof agent.online === 'boolean' ? agent.online : Boolean(p.online);
+    var held = Boolean(agent.hold);
+    var eff = agent.effective_status || p.effective_status || (online ? 'idle' : 'offline');
+    var waiting = Number(agent.waiting) || 0;
+    var activeTasks = Number(agent.active_tasks) || 0;
+    var idle = online && !held && eff === 'idle';
+    var rank = idle ? 0 : (online && !held ? 1 : 2);
+    var status = held ? 'held' : (online ? eff : (eff === 'detached' ? 'detached' : 'offline'));
+    return {
+      online: online,
+      held: held,
+      status: status,
+      waiting: waiting,
+      activeTasks: activeTasks,
+      hot: waiting >= 3 || activeTasks >= 3,
+      rank: rank,
+    };
+  }
+
+  function compareAgentLoad(a, b) {
+    var la = agentLoad(a) || NEUTRAL_LOAD;
+    var lb = agentLoad(b) || NEUTRAL_LOAD;
+    return la.rank - lb.rank || la.waiting - lb.waiting || la.activeTasks - lb.activeTasks;
+  }
+
+  function sortByLoad(people, resolveAgent) {
+    var fn = typeof resolveAgent === 'function' ? resolveAgent : function (x) { return x; };
+    return (people || []).map(function (p, i) {
+      var info = fn(p) || p;
+      var name = String((p && (p.display_name || p.handle)) || '').toLowerCase();
+      return { p: p, info: info, name: name, i: i };
+    }).sort(function (a, b) {
+      return compareAgentLoad(a.info, b.info) || a.name.localeCompare(b.name) || a.i - b.i;
+    }).map(function (x) { return x.p; });
+  }
+
+  function mentionCandidates(members, query, limit, opts) {
     var q = String(query || '').toLowerCase();
+    var byId = opts && typeof opts.agentById === 'function' ? opts.agentById : null;
+    var resolve = byId ? function (p) { return (p.kind && p.kind !== 'agent') ? p : (byId(p.id) || p); } : null;
     var scored = [];
     (members || []).forEach(function (p, i) {
       var handle = String(p.handle || '').toLowerCase();
@@ -467,7 +512,15 @@
         : name.split(/\s+/).some(function (w) { return w.indexOf(q) === 0; }) ? 2 : handle.indexOf(q) !== -1 ? 1 : 0;
       if (score) scored.push({ p: p, s: score, i: i });
     });
-    scored.sort(function (a, b) { return b.s - a.s || String(a.p.handle).localeCompare(String(b.p.handle)) || a.i - b.i; });
+    scored.sort(function (a, b) {
+      var diff = b.s - a.s;
+      if (diff) return diff;
+      if (resolve) {
+        var loadDiff = compareAgentLoad(resolve(a.p), resolve(b.p));
+        if (loadDiff) return loadDiff;
+      }
+      return String(a.p.handle).localeCompare(String(b.p.handle)) || a.i - b.i;
+    });
     // Every member is reachable: a bare "@" lists them all (the list scrolls); 50 is only a safety cap.
     return scored.slice(0, limit || MENTION_MAX).map(function (x) { return x.p; });
   }
@@ -1670,6 +1723,9 @@
     extractMentions: extractMentions,
     mentionQuery: mentionQuery,
     mentionCandidates: mentionCandidates,
+    agentLoad: agentLoad,
+    compareAgentLoad: compareAgentLoad,
+    sortByLoad: sortByLoad,
     applyMention: applyMention,
     groupRoute: groupRoute,
     deliveryBadges: deliveryBadges,

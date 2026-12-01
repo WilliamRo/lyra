@@ -5571,5 +5571,146 @@ class PendingQuestionTests(ServerCase):
     self.assertEqual({k[0] for k in self.keys(owner)} & {private['id'], again['id']}, set())
 
 
+class LoadBalancingPhaseOneTests(ServerCase):
+
+  def _send(self, actor, body, to=None, conversation_id=None, mode=None):
+    if conversation_id is not None:
+      payload = {'body': body}
+      if mode:
+        payload['mode'] = mode
+      st, data = actor.call('POST', f'/api/v1/conversations/{conversation_id}/messages', payload)
+    else:
+      payload = {'to': to, 'body': body}
+      if mode:
+        payload['mode'] = mode
+      st, data = actor.call('POST', '/api/v1/messages', payload)
+    self.assertEqual(st, 200, data)
+    return data['message']
+
+  def test_board_and_teammates_expose_load_fields(self):
+    owner = self.owner()
+    st, pool_res = owner.call('POST', '/api/v1/usage/pools', {'provider': 'openai', 'label': 'GPT Pro'})
+    pool_id = pool_res['pool']['id'] if st == 200 else self.app.create_pool('openai', 'GPT Pro')['id']
+    alice = self.agent(owner, 'lb_alice', pool_id=pool_id, checkin=False)
+    bob = self.agent(owner, 'lb_bob', pool_id=pool_id, checkin=False)
+    self.checkin(alice, modes=('queue', 'jump'), status={'model': 'GPT-6.2', 'busy': True})
+    self.checkin(bob, modes=('queue', 'jump'), status={'model': 'GPT-6.2', 'busy': False})
+
+    st, pr = owner.call('POST', '/api/v1/projects', {
+      'name': 'Load Balance Proj', 'member_ids': [alice.pid, bob.pid], 'pm_principal_id': alice.pid})
+    self.assertEqual(st, 200, pr)
+    pid = pr['project']['id']
+    for status in ('open', 'in_progress', 'done'):
+      st, tr = owner.call('POST', f'/api/v1/projects/{pid}/tasks', {
+        'title': f'Task {status}', 'status': status, 'assignee_ids': [alice.pid]})
+      self.assertEqual(st, 200, tr)
+    self._send(owner, 'msg 1', to='lb_alice')
+    self._send(owner, 'msg 2', to='lb_alice')
+
+    alice_board = self.board_agent(owner, alice.pid)
+    bob_board = self.board_agent(owner, bob.pid)
+    self.assertEqual((alice_board['active_tasks'], alice_board['waiting']), (2, 2))
+    self.assertEqual((bob_board['active_tasks'], bob_board['waiting']), (0, 0))
+
+    st, tm = alice.call('GET', '/api/v1/teammates')
+    self.assertEqual(st, 200, tm)
+    by_handle = {x['handle']: x for x in tm['teammates']}
+    self.assertEqual(by_handle['lb_bob']['effective_status'], 'idle')
+    self.assertEqual(by_handle['lb_bob']['waiting'], 0)
+    self.assertEqual(by_handle['lb_bob']['active_tasks'], 0)
+    self.assertFalse(by_handle['lb_bob']['hold'])
+    self.assertEqual(by_handle['lb_bob']['provider'], 'openai')
+    self.assertEqual(by_handle['lb_bob']['model'], 'GPT-6.2')
+    self.assertEqual(by_handle['lb_bob']['pool']['id'], pool_id)
+
+    # Open tasks inside completed or archived projects do not inflate active_tasks.
+    for proj_status in ('archived', 'completed'):
+      st, _ = owner.call('PATCH', f'/api/v1/projects/{pid}', {'status': proj_status})
+      self.assertEqual(st, 200)
+      self.assertEqual(self.board_agent(owner, alice.pid)['active_tasks'], 0)
+      st, tm2 = bob.call('GET', '/api/v1/teammates')
+      self.assertEqual(st, 200)
+      a2 = next(x for x in tm2['teammates'] if x['handle'] == 'lb_alice')
+      self.assertEqual(a2['active_tasks'], 0)
+    owner.call('PATCH', f'/api/v1/projects/{pid}', {'status': 'active'})
+    self.assertEqual(self.board_agent(owner, alice.pid)['active_tasks'], 2)
+
+  def test_batch_claim_coalesce_conv_and_ack_batch(self):
+    owner = self.owner()
+    alice = self.agent(owner, 'lb_carol', modes=('queue', 'jump'))
+    st, pr = owner.call('POST', '/api/v1/projects', {
+      'name': 'Batch Proj', 'member_ids': [alice.pid], 'pm_principal_id': alice.pid})
+    self.assertEqual(st, 200, pr)
+    pid = pr['project']['id']
+    t1 = owner.call('POST', f'/api/v1/projects/{pid}/tasks', {'title': 'T1', 'assignee_ids': [alice.pid]})[1]['task']
+    t2 = owner.call('POST', f'/api/v1/projects/{pid}/tasks', {'title': 'T2', 'assignee_ids': [alice.pid]})[1]['task']
+    c1, c2 = t1['conversation_id'], t2['conversation_id']
+
+    for bad in ('0', '11'):
+      st, err = alice.call('POST', f'/api/v1/deliveries/claim?wait=0&limit={bad}')
+      self.assertEqual((st, err.get('error')), (422, 'bad_limit'))
+
+    m1 = self._send(owner, '@lb_carol conv1-a', conversation_id=c1)
+    m2 = self._send(owner, '@lb_carol conv2-a', conversation_id=c2)
+    m3 = self._send(owner, '@lb_carol conv1-b', conversation_id=c1)
+    mj = self._send(owner, 'urgent jump', to='lb_carol', mode='jump')
+
+    # limit=1 preserves the exact single-item payload and prioritizes jump mode first.
+    single = self.claim(alice, wait=0)
+    self.assertEqual(single['message']['id'], mj['id'])
+    st, ack_res = alice.call('POST', f"/api/v1/deliveries/{single['lease_id']}/delivered", {})
+    self.assertEqual(st, 200, ack_res)
+
+    # limit=2&coalesce_conv=1 groups m1 and m3 from c1 ahead of m2 in c2.
+    st, batch = alice.call('POST', '/api/v1/deliveries/claim?wait=0&limit=2&coalesce_conv=1')
+    self.assertEqual(st, 200, batch)
+    self.assertEqual([it['message']['id'] for it in batch['items']], [m1['id'], m3['id']])
+    self.assertEqual(batch['remaining_waiting'], 1)
+
+    st, ab = alice.call('POST', '/api/v1/deliveries/ack-batch', {'leases': [
+      {'lease_id': batch['items'][0]['lease_id'], 'outcome': 'delivered'},
+      {'lease_id': batch['items'][1]['lease_id'], 'outcome': 'unconfirmed', 'reason': 'busy'},
+      {'lease_id': 'ls_missing', 'outcome': 'delivered'},
+    ]})
+    self.assertEqual(st, 200, ab)
+    self.assertFalse(ab['ok'])
+    self.assertEqual([r['ok'] for r in ab['results']], [True, True, False])
+    self.assertEqual(ab['results'][2]['status'], 404)
+
+    st, batch2 = alice.call('POST', '/api/v1/deliveries/claim?wait=0&limit=5')
+    self.assertEqual(st, 200, batch2)
+    self.assertEqual([it['message']['id'] for it in batch2['items']], [m2['id']])
+    self.assertEqual(batch2['remaining_waiting'], 0)
+    alice.call('POST', f"/api/v1/deliveries/{batch2['items'][0]['lease_id']}/delivered", {})
+
+    # P1: malformed entry anywhere in ack-batch rejects cleanly with 422 and commits zero earlier items.
+    mx = self._send(owner, 'atomic precheck', to='lb_carol')
+    c_mx = self.claim(alice, wait=0)
+    st, bad_batch = alice.call('POST', '/api/v1/deliveries/ack-batch', {'leases': [
+      {'lease_id': c_mx['lease_id'], 'outcome': 'delivered'},
+      {'lease_id': 'x', 'outcome': 'bogus'},
+    ]})
+    self.assertEqual((st, bad_batch.get('error')), (422, 'bad_outcome'))
+    self.assertEqual(self.app.message_view(mx['id'])['state'], 'waiting')
+    st, ok_mx = alice.call('POST', f"/api/v1/deliveries/{c_mx['lease_id']}/delivered", {})
+    self.assertEqual((st, ok_mx.get('state')), (200, 'delivered'))
+
+    # P3: remaining_waiting excludes messages already at max_attempts awaiting sweep.
+    ex = self._send(owner, 'exhausted row', to='lb_carol')
+    w1 = self._send(owner, 'deliverable 1', to='lb_carol')
+    w2 = self._send(owner, 'deliverable 2', to='lb_carol')
+    with self.app.db.tx() as c:
+      c.execute('UPDATE messages SET attempts=? WHERE id=?', (self.app.settings.max_attempts, ex['id']))
+    st, b_rem = alice.call('POST', '/api/v1/deliveries/claim?wait=0&limit=2&coalesce_conv=0')
+    self.assertEqual(st, 200, b_rem)
+    # Wait: only 1 of [w1, w2] was left un-claimed if ex consumed a loop step and w1,w2 were claimed, or limit=2 claims both w1 & w2 so remaining_waiting == 0 (never 1 for exhausted ex).
+    self.assertEqual([it['message']['id'] for it in b_rem['items']], [w1['id'], w2['id']])
+    self.assertEqual(b_rem['remaining_waiting'], 0)
+
+    owner.call('POST', f'/api/v1/admin/principals/{alice.pid}/hold', {'reason': 'pause'})
+    st, held = alice.call('POST', '/api/v1/deliveries/claim?wait=0&limit=3')
+    self.assertEqual((st, held['items'], held['reason']), (200, [], 'held'))
+
+
 if __name__ == '__main__':
   unittest.main()

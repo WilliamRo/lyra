@@ -4932,6 +4932,61 @@ class WiredBoardTests(unittest.TestCase):
     self.assertFalse(chrome.eval("!!document.getElementById('tab-questions') || !!document.getElementById('needs')"))
     self.assertFalse(chrome.eval(f"gNotices.some(n => n.tag === 'lyra-q-{owner_only['id']}-0')"))
 
+  def test_task_picker_and_mentions_sort_by_load_with_hot_warning(self):
+    owner = self.board.owner
+    gem_id = self.board.ids['gem']
+    luna = self.board.join('luna', 'Luna', 'mac-mini.local', 'openai',
+                           status={'model': 'GPT-6.2', 'busy': False})
+    luna_id = luna.pid
+    # Make gem clearly hot (busy + >=3 waiting messages) while luna is idle with 0 tasks/waiting.
+    for i in range(4):
+      owner.call('POST', '/api/v1/messages', {'to': 'gem', 'body': f'backlog item {i}'})
+    proj = owner.call('POST', '/api/v1/projects', {
+      'name': 'Load Balance UI QA',
+      'member_ids': [gem_id, luna_id],
+      'pm_principal_id': luna_id,
+    })['project']
+    proj_cid = proj['conversation_id']
+
+    chrome = Chrome().open_page(1440, 900)
+    self.addCleanup(chrome.close)
+    qa_shots._start(chrome, self.proxy.base)
+    chrome.wait_for("!!document.querySelector('#live.on')", timeout=8)
+    chrome.eval(f"openConv({proj_cid})")
+    chrome.wait_for(f"S.msgsConvId === {proj_cid}", timeout=8)
+
+    # Opening New Task dialog sorts idle least-loaded assignee ahead of hot gem and shows Hot queue badge.
+    chrome.eval(f"openTaskDialog(projectById({proj['id']}), null)")
+    chrome.wait_for("document.querySelectorAll('#tf-assignees .pick').length === 2", timeout=8)
+    picks = chrome.eval("""[...document.querySelectorAll('#tf-assignees .pick')].map((el) => ({
+      id: Number(el.dataset.agentId),
+      hot: el.dataset.loadHot,
+      text: el.textContent,
+    }))""")
+    self.assertEqual([p['id'] for p in picks], [luna_id, gem_id])
+    self.assertEqual((picks[0]['hot'], picks[1]['hot']), ('0', '1'))
+    self.assertIn('idle', picks[0]['text'])
+    self.assertIn('Hot queue', picks[1]['text'])
+    chrome.eval("document.getElementById('task-dialog').close()")
+
+    # Typing '@' in group composer sorts idle luna ahead of hot gem and renders live load pills.
+    chrome.eval("""(() => {
+      const ta = document.getElementById('compose-body');
+      ta.focus();
+      ta.value = '@';
+      ta.setSelectionRange(1, 1);
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    })()""")
+    chrome.wait_for("!document.getElementById('mention-list').hidden && document.querySelectorAll('#mention-list .mention-item').length >= 2", timeout=8)
+    mentions = chrome.eval("""[...document.querySelectorAll('#mention-list .mention-item')].map((el) => ({
+      handle: el.dataset.handle,
+      text: el.textContent,
+    }))""")
+    self.assertEqual([m['handle'] for m in mentions], ['luna', 'gem'])
+    self.assertIn('idle', mentions[0]['text'])
+    self.assertIn('Hot queue', mentions[1]['text'])
+    self.assertEqual(chrome.console_problems(), [])
+
 
 if __name__ == '__main__':
   unittest.main()

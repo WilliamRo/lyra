@@ -81,11 +81,34 @@ class Lyra(FavoritesMixin, QuestionsMixin, AccountsMixin, GuestsMixin, RegistryM
   def owner_principal(self):
     return self.db.one("SELECT * FROM principals WHERE kind='owner' LIMIT 1")
 
-  def agent_view(self, p):
+  def active_task_counts(self, pid=None):
+    if pid is not None:
+      row = self.db.one(
+        'SELECT COUNT(*) AS n FROM task_assignees ta '
+        'JOIN tasks t ON t.id=ta.task_id '
+        'JOIN projects p ON p.id=t.project_id '
+        "WHERE ta.principal_id=? AND t.status NOT IN ('done', 'cancelled') "
+        "AND p.status NOT IN ('completed', 'archived')",
+        (pid,),
+      )
+      return int(row['n']) if row else 0
+    rows = self.db.all(
+      'SELECT ta.principal_id, COUNT(*) AS n FROM task_assignees ta '
+      'JOIN tasks t ON t.id=ta.task_id '
+      'JOIN projects p ON p.id=t.project_id '
+      "WHERE t.status NOT IN ('done', 'cancelled') "
+      "AND p.status NOT IN ('completed', 'archived') "
+      'GROUP BY ta.principal_id'
+    )
+    return {r['principal_id']: int(r['n']) for r in rows}
+
+  def agent_view(self, p, active_tasks_map=None, waiting_map=None):
     pres = self.presence_view(p['id'])
     pool = self.db.one('SELECT id, provider, label, reporter_principal_id FROM pools WHERE id=?',
                        (p['pool_id'],)) if p['pool_id'] else None
-    counts = self.waiting_counts(p['id'])
+    counts = (waiting_map.get(p['id'], {'waiting': 0, 'unconfirmed': 0})
+              if waiting_map is not None else self.waiting_counts(p['id']))
+    active_tasks = active_tasks_map.get(p['id'], 0) if active_tasks_map is not None else self.active_task_counts(p['id'])
     return {
       'id': p['id'], 'kind': p['kind'], 'handle': p['handle'], 'role': p['role'],
       'display_name': p['display_name'], 'avatar': loads(p['avatar']), 'address': p['address'], 'status': p['status'],
@@ -97,6 +120,7 @@ class Lyra(FavoritesMixin, QuestionsMixin, AccountsMixin, GuestsMixin, RegistryM
       'control': self._agent_control_view(p['id']),
       'model_config': self.model_config_view(p['id']),
       'waiting': counts.get('waiting', 0), 'unconfirmed': counts.get('unconfirmed', 0),
+      'active_tasks': active_tasks,
     }
 
   def storage_view(self):
@@ -203,7 +227,9 @@ class Lyra(FavoritesMixin, QuestionsMixin, AccountsMixin, GuestsMixin, RegistryM
       guest_faces = self.guest_faces()
       all_invites = self.list_invites()
       aliases = {r['host']: r['display_name'] for r in self.db.all('SELECT host, display_name FROM host_aliases')}
-      agents = [self.agent_view(p) for p in agents]
+      active_map = self.active_task_counts()
+      waiting_map = self.waiting_counts_map()
+      agents = [self.agent_view(p, active_tasks_map=active_map, waiting_map=waiting_map) for p in agents]
       for agent in agents:      # owner board only: which task, project chat or message each working agent is on
         agent['current_work'] = self.current_work(self.db.conn, agent['id'], agent['presence'], now)
       consuls = self.consul_views()        # Task #36: up to two, the longest-serving first

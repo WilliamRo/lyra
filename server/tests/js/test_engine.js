@@ -695,6 +695,23 @@
     assert.deep(LB.applyMention('Ping @da', q, 'dario'), { text: 'Ping @dario ', caret: 12 });
     var q2 = LB.mentionQuery('Ping @da now', 8);
     assert.deep(LB.applyMention('Ping @da now', q2, 'dario'), { text: 'Ping @dario now', caret: 11 }, 'no double space');
+
+    var loadMembers = [
+      { id: 1, kind: 'agent', handle: 'alpha', display_name: 'Alpha', online: true, hold: null, presence: { online: true, effective_status: 'working' }, waiting: 4, active_tasks: 2 },
+      { id: 2, kind: 'agent', handle: 'beta', display_name: 'Beta', online: true, hold: null, presence: { online: true, effective_status: 'idle' }, waiting: 0, active_tasks: 1 },
+      { id: 3, kind: 'agent', handle: 'gamma', display_name: 'Gamma', online: true, hold: null, presence: { online: true, effective_status: 'idle' }, waiting: 0, active_tasks: 0 },
+      { id: 4, kind: 'agent', handle: 'delta', display_name: 'Delta', online: false, hold: null, presence: { online: false, effective_status: 'offline' }, waiting: 0, active_tasks: 0 },
+    ];
+    assert.eq(LB.agentLoad(loadMembers[0]).hot, true, 'hot queue flagged when waiting >= 3');
+    assert.eq(LB.agentLoad({ id: 9, kind: 'owner', handle: 'owner', display_name: 'Owner' }), null, 'non-agents return null load');
+    assert.eq(LB.agentLoad({ id: 10, kind: 'agent', online: false, presence: { online: false, effective_status: 'detached' } }).status,
+      'detached', 'detached label preserved when offline');
+    assert.deep(LB.sortByLoad(loadMembers).map(function (p) { return p.handle; }),
+      ['gamma', 'beta', 'alpha', 'delta'], 'sortByLoad puts idle lowest-load first');
+    var loadMap = { 1: loadMembers[0], 2: loadMembers[1], 3: loadMembers[2], 4: loadMembers[3] };
+    var ownerMember = { id: 9, kind: 'owner', handle: 'owner', display_name: 'Owner' };
+    assert.deep(LB.mentionCandidates(loadMembers.concat([ownerMember]), '', null, { agentById: function (id) { return loadMap[id]; } }).map(function (p) { return p.handle; }),
+      ['gamma', 'owner', 'beta', 'alpha', 'delta'], 'mentionCandidates keeps non-agents neutral rather than sinking behind busy agents');
   });
 
   test('board: group routing mirrors the server (mentions, else the leader, never non-members)', function () {

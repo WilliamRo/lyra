@@ -47,7 +47,8 @@ def event_for(handle, got):
 class Streamer:
   """One poll step at a time so tests can drive it without a Monitor."""
 
-  def __init__(self, handle, client=None, owner_pid=None, out=None, clock=time.time):
+  def __init__(self, handle, client=None, owner_pid=None, out=None, clock=time.time,
+               batch_size=1, coalesce_conv=False):
     self.handle = handle
     self.out = out
     self.clock = clock
@@ -57,6 +58,8 @@ class Streamer:
       self.cfg = store.read_json(store.config_path(handle)) or {}
     self.client = client
     self.owner_pid = owner_pid
+    self.batch_size = max(1, min(10, int(batch_size or 1)))
+    self.coalesce_conv = bool(coalesce_conv)
     self.handoff_at = None
     self.unreachable_since = None
     self.unreachable_said = 0.0
@@ -119,7 +122,11 @@ class Streamer:
       time.sleep(min(1.0, wait)) if self.out is None else None
       return
     try:
-      got = self.client.claim(wait=5 if self.gated() else wait)
+      poll_wait = 5 if self.gated() else wait
+      if self.batch_size > 1 or self.coalesce_conv:
+        got = self.client.claim(wait=poll_wait, limit=self.batch_size, coalesce_conv=self.coalesce_conv)
+      else:
+        got = self.client.claim(wait=poll_wait)
       self.unreachable_since = None
     except LyraError as e:
       if e.status in (401, 403):
@@ -129,22 +136,14 @@ class Streamer:
         return
       self._unreachable()
       return
+    if got.get('items'):
+      self.deliver_batch(got['items'], remaining_waiting=got.get('remaining_waiting', 0))
+      return
     if not got.get('message'):
       return
     self.deliver(got)
 
-  def deliver(self, got):
-    m = got['message']
-    mid = m['id']
-    prior = store.ledger_get(self.handle, mid)
-    if prior and not m.get('retry'):
-      # ii. Never hand the same message id over twice on our own.
-      outcome = 'delivered' if prior.get('state') in ('handed', 'acked') else 'unconfirmed'
-      try:
-        self.client.ack(got['lease_id'], outcome, None if outcome == 'delivered' else 'duplicate claim')
-      except LyraError:
-        pass
-      return
+  def _download_item_attachments(self, m):
     for attachment in m.get('attachments', []):
       try:
         ext = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif',
@@ -157,6 +156,27 @@ class Streamer:
         attachment['local_path'] = str(path.resolve())
       except (OSError, LyraError, ValueError, TypeError, KeyError) as exc:
         attachment['download_error'] = str(exc)
+
+  def _ack_duplicate_if_seen(self, got):
+    m = got['message']
+    mid = m['id']
+    prior = store.ledger_get(self.handle, mid)
+    if prior and not m.get('retry'):
+      # ii. Never hand the same message id over twice on our own.
+      outcome = 'delivered' if prior.get('state') in ('handed', 'acked') else 'unconfirmed'
+      try:
+        self.client.ack(got['lease_id'], outcome, None if outcome == 'delivered' else 'duplicate claim')
+      except LyraError:
+        pass
+      return True
+    return False
+
+  def deliver(self, got):
+    if self._ack_duplicate_if_seen(got):
+      return
+    m = got['message']
+    mid = m['id']
+    self._download_item_attachments(m)
     store.ledger_set(self.handle, mid, state='handing', lease_id=got['lease_id'])
     emit(event_for(self.handle, got), self.out)
     store.ledger_set(self.handle, mid, state='handed', lease_id=got['lease_id'])
@@ -166,6 +186,44 @@ class Streamer:
       store.ledger_set(self.handle, mid, state='acked')
     except LyraError:
       pass  # reconcile() retries on the next step
+
+  def deliver_batch(self, items, remaining_waiting=0):
+    fresh = [it for it in items if not self._ack_duplicate_if_seen(it)]
+    if not fresh:
+      return
+    for it in fresh:
+      self._download_item_attachments(it['message'])
+    for it in fresh:
+      store.ledger_set(self.handle, it['message']['id'], state='handing', lease_id=it['lease_id'])
+    if len(fresh) == 1:
+      emit(event_for(self.handle, fresh[0]), self.out)
+    else:
+      emit({
+        'event': 'message_batch', 'source': 'lyra', 'handle': self.handle,
+        'count': len(fresh), 'remaining_waiting': int(remaining_waiting),
+        'messages': [event_for(self.handle, it) for it in fresh],
+      }, self.out)
+    for it in fresh:
+      store.ledger_set(self.handle, it['message']['id'], state='handed', lease_id=it['lease_id'])
+    self.handoff_at = self.clock()
+    ack_leases = [{'lease_id': it['lease_id'], 'outcome': 'delivered'} for it in fresh]
+    id_by_lease = {it['lease_id']: it['message']['id'] for it in fresh}
+    try:
+      res = self.client.ack_batch(ack_leases)
+      for r in (res.get('results') or []):
+        lid = r.get('lease_id')
+        mid = id_by_lease.get(lid)
+        if mid is not None and (r.get('ok') or r.get('status') in (404, 409)):
+          store.ledger_set(self.handle, mid, state='acked')
+    except LyraError as exc:
+      if exc.status == 404:
+        for it in fresh:
+          try:
+            self.client.ack(it['lease_id'], 'delivered')
+            store.ledger_set(self.handle, it['message']['id'], state='acked')
+          except LyraError:
+            pass
+      # Transient failures stay 'handed' so reconcile() retries on the next step.
 
   def _unreachable(self):
     now = self.clock()
@@ -178,7 +236,7 @@ class Streamer:
       time.sleep(2.0)
 
 
-def run(handle):
+def run(handle, batch_size=1, coalesce_conv=False):
   link = store.read_json(store.link_path(handle)) or {}
   owner = procwatch.find_owner()
   if link.get('status') != 'linked' or not owner or int(link.get('claude_pid') or 0) != owner:
@@ -192,7 +250,7 @@ def run(handle):
     emit({'event': 'stream_conflict', 'source': 'lyra', 'handle': handle, 'pid': other})
     return 1
   store.write_json(store.stream_owner_path(handle), {'pid': os.getpid(), 'claude_pid': owner})
-  s = Streamer(handle, owner_pid=owner)
+  s = Streamer(handle, owner_pid=owner, batch_size=batch_size, coalesce_conv=coalesce_conv)
   stop = threading.Event()
 
   def beat():

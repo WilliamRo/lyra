@@ -66,6 +66,28 @@ def charter_command(args):
   return 0
 
 
+def sort_and_filter_roster(teammates, *, idle_only=False, provider=None, include_owner=False):
+  want_provider = provider.strip().lower() if provider else None
+  ranked = []
+  for item in (teammates or []):
+    if not include_owner and item.get('kind') != 'agent':
+      continue
+    p_prov = (item.get('provider') or (item.get('pool') or {}).get('provider') or '').lower()
+    if want_provider and p_prov != want_provider:
+      continue
+    online = bool(item.get('online'))
+    held = bool(item.get('hold'))
+    eff = item.get('effective_status') or ('idle' if (online and not item.get('busy')) else 'working')
+    is_idle = (item.get('kind') == 'agent') and online and not held and eff == 'idle'
+    if idle_only and not is_idle:
+      continue
+    tier = 0 if is_idle else (1 if (online and not held) else 2)
+    ranked.append((tier, int(item.get('waiting') or 0), int(item.get('active_tasks') or 0),
+                   str(item.get('handle') or ''), item))
+  ranked.sort(key=lambda row: row[:4])
+  return [row[4] for row in ranked]
+
+
 def _invite(value):
   """Read the code from stdin for '-' so it never appears in the process list."""
   if value == '-':
@@ -90,9 +112,20 @@ def main(argv=None):
   j.add_argument('--ca-bundle')
   j.add_argument('--modes', choices=('auto', 'queue'), default='auto')
 
-  for name in ('link', 'unlink', 'check', 'stream', 'daemon', 'teammates', 'my-roles', 'conversations'):
+  for name in ('link', 'unlink', 'check', 'daemon', 'teammates', 'my-roles', 'conversations'):
     sp = sub.add_parser(name)
     sp.add_argument('handle', nargs='?' if name in ('unlink', 'check', 'teammates', 'my-roles', 'conversations') else None)
+
+  st = sub.add_parser('stream', help='stream incoming Lyra deliveries to stdout')
+  st.add_argument('handle')
+  st.add_argument('--batch-size', type=int, default=1, help='claim up to N messages per turn (1-10)')
+  st.add_argument('--coalesce-conv', action='store_true', help='group same-conversation messages in batch claims')
+
+  rs = sub.add_parser('roster', help='list teammates sorted idle and least-loaded first')
+  rs.add_argument('handle', nargs='?')
+  rs.add_argument('--idle', action='store_true', help='show only online, unheld idle agents')
+  rs.add_argument('--provider', help='filter by pool/runtime provider (e.g. openai, anthropic, google)')
+  rs.add_argument('--include-owner', action='store_true', help='include the owner entry alongside agents')
 
   charter = sub.add_parser('charter', help='read and edit role texts')
   actions = charter.add_subparsers(dest='action', required=True)
@@ -186,11 +219,17 @@ def main(argv=None):
     elif a.cmd == 'check':
       out(link.check(a.handle))
     elif a.cmd == 'stream':
-      return stream.run(a.handle)
+      if not (1 <= a.batch_size <= 10):
+        raise ValueError('--batch-size must be between 1 and 10')
+      return stream.run(a.handle, batch_size=a.batch_size, coalesce_conv=a.coalesce_conv)
     elif a.cmd == 'daemon':
       return daemon.run(a.handle)
     elif a.cmd == 'teammates':
       out(_client(_resolve(a.handle)).teammates())
+    elif a.cmd == 'roster':
+      res = _client(_resolve(a.handle)).teammates()
+      out({'roster': sort_and_filter_roster(res.get('teammates'), idle_only=a.idle,
+                                            provider=a.provider, include_owner=a.include_owner)})
     elif a.cmd == 'my-roles':
       out(_client(_resolve(a.handle)).my_roles())
     elif a.cmd == 'charter':

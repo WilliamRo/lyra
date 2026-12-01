@@ -1248,6 +1248,70 @@ class StreamTests(Base):
     self.assertTrue(s.should_exit)
     self.assertEqual(s.out[0]['event'], 'revoked')
 
+  def test_batch_stream_and_roster_sorting(self):
+    class BatchFakeClient(FakeClient):
+      def __init__(self, responses, ack_batch_404=False, fail_ack_batch=False):
+        super().__init__(responses)
+        self.ack_batches = []
+        self.claim_calls = []
+        self.ack_batch_404 = ack_batch_404
+        self.fail_ack_batch = fail_ack_batch
+
+      def claim(self, wait=20, limit=1, coalesce_conv=False):
+        self.claim_calls.append((limit, coalesce_conv))
+        return self.queue.pop(0) if self.queue else {'items': [], 'remaining_waiting': 0}
+
+      def ack_batch(self, leases):
+        if self.fail_ack_batch:
+          raise LyraError(0, 'unreachable', 'down')
+        if self.ack_batch_404:
+          raise LyraError(404, 'not_found', 'missing')
+        self.ack_batches.append(leases)
+        return {'ok': True, 'results': [{'lease_id': l['lease_id'], 'ok': True} for l in leases]}
+
+    fake = BatchFakeClient([{'items': [got(11, 'L11'), got(12, 'L12')], 'remaining_waiting': 2}])
+    s = stream.Streamer('dario', client=fake, owner_pid=SELF, out=[], batch_size=3, coalesce_conv=True)
+    s.step()
+    self.assertEqual(fake.claim_calls, [(3, True)])
+    self.assertEqual(s.out[0]['event'], 'message_batch')
+    self.assertEqual([m['message_id'] for m in s.out[0]['messages']], [11, 12])
+    self.assertEqual(s.out[0]['remaining_waiting'], 2)
+    self.assertEqual(len(fake.ack_batches[0]), 2)
+    self.assertEqual(store.ledger_get('dario', 11)['state'], 'acked')
+    self.assertEqual(store.ledger_get('dario', 12)['state'], 'acked')
+
+    # Older server (404 on ack-batch) falls back to per-lease ack cleanly.
+    fake404 = BatchFakeClient([{'items': [got(13, 'L13'), got(14, 'L14')], 'remaining_waiting': 0}], ack_batch_404=True)
+    s404 = stream.Streamer('dario', client=fake404, owner_pid=SELF, out=[], batch_size=2)
+    s404.step()
+    self.assertEqual(fake404.acks, [('L13', 'delivered'), ('L14', 'delivered')])
+
+    # Transient ack-batch outage leaves leases handed and reconciles on restart without re-emitting.
+    fake_down = BatchFakeClient([{'items': [got(15, 'L15'), got(16, 'L16')], 'remaining_waiting': 0}], fail_ack_batch=True)
+    s_down = stream.Streamer('dario', client=fake_down, owner_pid=SELF, out=[], batch_size=2)
+    s_down.step()
+    self.assertEqual(store.ledger_get('dario', 15)['state'], 'handed')
+    fake_down.fail_ack_batch = False
+    s_up = stream.Streamer('dario', client=fake_down, owner_pid=SELF, out=[], batch_size=2)
+    s_up.step()
+    self.assertIn(('L15', 'delivered'), fake_down.acks)
+    self.assertIn(('L16', 'delivered'), fake_down.acks)
+    self.assertEqual(s_up.out, [])
+
+    # Roster helper puts online unheld idle lowest-load agents ahead of busy/held/offline ones.
+    roster_in = [
+      {'kind': 'owner', 'handle': 'owner'},
+      {'kind': 'agent', 'handle': 'dennis', 'online': True, 'hold': False, 'effective_status': 'working', 'waiting': 5, 'active_tasks': 4, 'provider': 'openai'},
+      {'kind': 'agent', 'handle': 'ralph', 'online': True, 'hold': True, 'effective_status': 'idle', 'waiting': 0, 'active_tasks': 0, 'provider': 'openai'},
+      {'kind': 'agent', 'handle': 'rick', 'online': True, 'hold': False, 'effective_status': 'idle', 'waiting': 0, 'active_tasks': 0, 'provider': 'openai'},
+      {'kind': 'agent', 'handle': 'jobs', 'online': True, 'hold': False, 'effective_status': 'idle', 'waiting': 1, 'active_tasks': 1, 'provider': 'openai'},
+      {'kind': 'agent', 'handle': 'chris', 'online': True, 'hold': False, 'effective_status': 'idle', 'waiting': 0, 'active_tasks': 0, 'provider': 'anthropic'},
+    ]
+    self.assertEqual([x['handle'] for x in lyra_link.sort_and_filter_roster(roster_in, provider='openai')],
+                     ['rick', 'jobs', 'dennis', 'ralph'])
+    self.assertEqual([x['handle'] for x in lyra_link.sort_and_filter_roster(roster_in, idle_only=True)],
+                     ['chris', 'rick', 'jobs'])
+
 
 if __name__ == '__main__':
   unittest.main()

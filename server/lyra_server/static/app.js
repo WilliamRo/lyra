@@ -5576,7 +5576,7 @@ function updateMention() {
   const ta = $('compose-body');
   if (!inGroup() || ta.selectionStart !== ta.selectionEnd) { closeMention(); return; }
   const q = B.mentionQuery(ta.value, ta.selectionStart);
-  const items = q ? B.mentionCandidates(groupInfo().members, q.query) : [];   // all members; the list scrolls
+  const items = q ? B.mentionCandidates(groupInfo().members, q.query, null, { agentById }) : [];   // all members sorted by load
   if (!q || !items.length) { closeMention(); return; }
   const prev = S.mention.open && S.mention.items[S.mention.sel] ? S.mention.items[S.mention.sel].handle : null;
   S.mention = { open: true, items, q, sel: Math.max(0, items.findIndex((p) => p.handle === prev)) };
@@ -5597,13 +5597,15 @@ function renderMention() {
   }
   const g = groupInfo();
   m.items.forEach((p, i) => {
+    const live = agentById(p.id) || p;
     list.append(h('li', { id: 'mention-opt-' + i, role: 'option', class: 'mention-item', 'aria-selected': String(i === m.sel),
       'data-handle': p.handle,
       onpointerdown: (ev) => { ev.preventDefault(); pickMention(i); },
       onmousemove: () => { if (m.sel !== i) { m.sel = i; renderMention(); } } },
-    avatar(p, 'xs', { status: presenceDot(agentById(p.id) || p) }),
+    avatar(p, 'xs', { status: presenceDot(live) }),
     h('span', { class: 'mention-name', text: p.display_name }),
     h('span', { class: 'mention-handle', text: '@' + p.handle }),
+    loadBadges(live),
     p.id === g.leaderId ? h('span', { class: 'mention-tag', text: S.conv.kind === 'task' ? 'leader' : 'manager' }) : null));
   });
   ta.setAttribute('aria-controls', 'mention-list');
@@ -6218,14 +6220,37 @@ async function patchTask(t, data) {
   schedule({ board: true });
 }
 
-function memberChecks(root, people, selected, locked) {
+function loadBadges(agent) {
+  const info = B.agentLoad(agent);
+  if (!info) return null;
+  const statusCls = info.status === 'idle' ? 'is-idle'
+    : (info.status === 'offline' || info.status === 'detached' || info.status === 'held' ? 'is-off' : 'is-busy');
+  const chips = [h('span', { class: 'load-pill ' + statusCls, text: info.status })];
+  if (info.waiting > 0) chips.push(h('span', { class: 'load-pill is-wait tnum', text: `${info.waiting} waiting` }));
+  if (info.activeTasks > 0) chips.push(h('span', { class: 'load-pill tnum', text: `${info.activeTasks} task${info.activeTasks === 1 ? '' : 's'}` }));
+  if (info.waiting >= 3) chips.push(h('span', { class: 'load-pill is-hot', text: 'Hot queue' }));
+  else if (info.activeTasks >= 3) chips.push(h('span', { class: 'load-pill is-hot', text: 'Heavy load' }));
+  return h('span', { class: 'load-badges' }, ...chips);
+}
+
+function memberChecks(root, people, selected, locked, opts) {
   clear(root);
-  if (!people.length) root.append(h('p', { class: 'list-empty', text: 'No eligible agents.' }));
-  for (const p of people) {
+  const o = opts || {};
+  const items = o.showLoad ? B.sortByLoad(people, (p) => agentById(p.id) || p) : people;
+  if (!items.length) root.append(h('p', { class: 'list-empty', text: 'No eligible agents.' }));
+  for (const p of items) {
     const id = `${root.id}-${p.id}`;
-    root.append(h('label', { class: 'pick', for: id },
-      h('input', { type: 'checkbox', id, value: p.id, checked: selected.includes(p.id), disabled: locked === p.id }),
-      avatar(p, 'xs'), p.display_name));
+    const agent = o.showLoad ? (agentById(p.id) || p) : null;
+    const info = agent ? B.agentLoad(agent) : null;
+    root.append(h('label', {
+      class: 'pick', for: id,
+      'data-agent-id': String(p.id),
+      'data-load-hot': info && info.hot ? '1' : '0',
+    },
+    h('input', { type: 'checkbox', id, value: p.id, checked: selected.includes(p.id), disabled: locked === p.id }),
+    avatar(p, 'xs'),
+    h('span', { class: 'pick-name', text: p.display_name }),
+    agent ? loadBadges(agent) : null));
   }
 }
 
@@ -6343,7 +6368,7 @@ function openTaskDialog(p, t, preset) {
   $('tf-blocked').value = t && t.blocked_reason ? t.blocked_reason : '';
   syncBlockedField();
   // Assignees come strictly from the project's members (spec 8.3); the leader from the assignees.
-  memberChecks($('tf-assignees'), p.members, t ? t.assignees.map((a) => a.id) : []);
+  memberChecks($('tf-assignees'), p.members, t ? t.assignees.map((a) => a.id) : [], null, { showLoad: true });
   syncLeaderOptions(t ? taskLeaderId(t) : null);
   $('tf-error').textContent = '';
   $('task-dialog').showModal();

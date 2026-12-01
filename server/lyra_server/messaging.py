@@ -1065,26 +1065,36 @@ class MessagingMixin:
     if new_state == 'cancelled':
       self._questions_touch(c, message_id=mid)
 
-  def _try_claim(self, agent):
+  def _try_claim_batch(self, agent, limit=1, coalesce_conv=False):
     now = self.now()
     s = self.settings
+    items = []
+    head_conv_id = None
     with self.db.tx() as c:
-      while True:
+      while len(items) < limit:
+        order = ('priority DESC, (CASE WHEN conversation_id=? THEN 0 ELSE 1 END), created_at, msg_id'
+                 if (coalesce_conv and head_conv_id is not None) else 'priority DESC, created_at, msg_id')
+        params = [agent['id'], now, agent['id'], now]
+        if coalesce_conv and head_conv_id is not None:
+          params.append(head_conv_id)
         cand = c.execute(
-          """SELECT is_deliv, msg_id, deliv_id, priority, created_at, attempts FROM (
-               SELECT 0 AS is_deliv, m.id AS msg_id, NULL AS deliv_id, m.priority, m.created_at, m.attempts
-               FROM messages m
-               WHERE m.recipient_id=? AND m.state='waiting' AND (m.lease_until IS NULL OR m.lease_until < ?)
-                 AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id)
-               UNION ALL
-               SELECT 1 AS is_deliv, md.message_id AS msg_id, md.id AS deliv_id, md.priority, md.created_at, md.attempts
-               FROM message_deliveries md
-               WHERE md.recipient_id=? AND md.state='waiting' AND (md.lease_until IS NULL OR md.lease_until < ?)
-             ) ORDER BY priority DESC, created_at, msg_id LIMIT 1""",
-          (agent['id'], now, agent['id'], now),
+          f"""SELECT is_deliv, msg_id, deliv_id, conversation_id, priority, created_at, attempts FROM (
+                SELECT 0 AS is_deliv, m.id AS msg_id, NULL AS deliv_id, m.conversation_id,
+                       m.priority, m.created_at, m.attempts
+                FROM messages m
+                WHERE m.recipient_id=? AND m.state='waiting' AND (m.lease_until IS NULL OR m.lease_until < ?)
+                  AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id)
+                UNION ALL
+                SELECT 1 AS is_deliv, md.message_id AS msg_id, md.id AS deliv_id, m.conversation_id,
+                       md.priority, md.created_at, md.attempts
+                FROM message_deliveries md
+                JOIN messages m ON m.id=md.message_id
+                WHERE md.recipient_id=? AND md.state='waiting' AND (md.lease_until IS NULL OR md.lease_until < ?)
+              ) ORDER BY {order} LIMIT 1""",
+          tuple(params),
         ).fetchone()
         if not cand:
-          return None
+          break
         if cand['attempts'] >= s.max_attempts:
           if cand['is_deliv']:
             c.execute("UPDATE message_deliveries SET state='failed', state_reason='delivery attempts exhausted', "
@@ -1093,6 +1103,8 @@ class MessagingMixin:
           else:
             self._set_state(c, cand['msg_id'], 'failed', 'delivery attempts exhausted', now)
           continue
+        if head_conv_id is None:
+          head_conv_id = cand['conversation_id']
         lease_id = 'ls_' + secrets.token_urlsafe(18)
         until = now + s.lease_sec
         if cand['is_deliv']:
@@ -1111,11 +1123,31 @@ class MessagingMixin:
           view['sender_badge'] = 'Guest'
           view['guest_scope'] = ('Share general information for this group only. '
                                  'Ask the Owner before edits or sharing private information.')
-        return {'lease_id': lease_id, 'lease_until': until, 'attempt': cand['attempts'] + 1,
-                'message': view}
+        items.append({'lease_id': lease_id, 'lease_until': until, 'attempt': cand['attempts'] + 1,
+                      'message': view})
+      rem = 0
+      if items and limit > 1:
+        rem = c.execute(
+          """SELECT
+               (SELECT COUNT(*) FROM messages m
+                WHERE m.recipient_id=? AND m.state='waiting' AND (m.lease_until IS NULL OR m.lease_until < ?)
+                  AND m.attempts < ?
+                  AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id)) +
+               (SELECT COUNT(*) FROM message_deliveries md
+                WHERE md.recipient_id=? AND md.state='waiting' AND (md.lease_until IS NULL OR md.lease_until < ?)
+                  AND md.attempts < ?)""",
+          (agent['id'], now, s.max_attempts, agent['id'], now, s.max_attempts),
+        ).fetchone()[0]
+    return items, int(rem)
 
-  def claim(self, agent, wait=25.0):
-    """Long-poll for the next deliverable message; returns reason empty/held on miss."""
+  def _try_claim(self, agent):
+    items, _ = self._try_claim_batch(agent, limit=1)
+    return items[0] if items else None
+
+  def claim(self, agent, wait=25.0, limit=1, coalesce_conv=False):
+    """Long-poll for deliverable message(s); limit=1 preserves the single-item response shape."""
+    if type(limit) is not int or not (1 <= limit <= 10):
+      raise ApiError(422, 'bad_limit', 'limit must be an integer between 1 and 10')
     deadline = time.monotonic() + max(0.0, min(float(wait), 55.0))
     self.note_claim_enter(agent['id'])
     try:
@@ -1125,13 +1157,19 @@ class MessagingMixin:
         if not p:
           raise ApiError(401, 'revoked', 'credential is no longer valid')
         if p['hold_since'] is not None:
+          if limit > 1:
+            return {'items': [], 'remaining_waiting': 0, 'reason': 'held', 'retry_after_ms': 5000}
           return {'lease_id': None, 'message': None, 'reason': 'held', 'retry_after_ms': 5000}
-        got = self._try_claim(agent)
-        if got:
+        items, rem = self._try_claim_batch(agent, limit=limit, coalesce_conv=bool(coalesce_conv))
+        if items:
           self.events.notify()
-          return got
+          if limit > 1:
+            return {'items': items, 'remaining_waiting': rem}
+          return items[0]
         left = deadline - time.monotonic()
         if left <= 0:
+          if limit > 1:
+            return {'items': [], 'remaining_waiting': 0, 'reason': 'empty'}
           return {'lease_id': None, 'message': None, 'reason': 'empty'}
         with self.delivery_cv:
           self.delivery_cv.wait(min(left, 5.0))
@@ -1315,6 +1353,31 @@ class MessagingMixin:
     self.events.notify()
     return {'ok': True, 'state': outcome}
 
+  def ack_batch(self, agent, leases):
+    """Record outcomes for up to 50 claimed leases without one stale item aborting the rest."""
+    if not isinstance(leases, list) or not (1 <= len(leases) <= 50):
+      raise ApiError(422, 'bad_leases', 'leases must be a non-empty list of up to 50 items')
+    parsed = []
+    for item in leases:
+      if not isinstance(item, dict) or not isinstance(item.get('lease_id'), str) or not item['lease_id'].strip():
+        raise ApiError(422, 'bad_leases', 'each lease entry must include a non-empty lease_id')
+      outcome = item.get('outcome')
+      if outcome not in ('delivered', 'unconfirmed', 'failed'):
+        raise ApiError(422, 'bad_outcome', 'outcome must be delivered, unconfirmed or failed')
+      reason = item.get('reason')
+      if reason is not None and not isinstance(reason, str):
+        raise ApiError(422, 'bad_reason', 'reason must be a string or null')
+      parsed.append((item['lease_id'].strip(), outcome, reason))
+    results = []
+    for lease_id, outcome, reason in parsed:
+      try:
+        res = self.ack(agent, lease_id, outcome, reason=reason)
+        results.append({'lease_id': lease_id, **res})
+      except ApiError as exc:
+        results.append({'lease_id': lease_id, 'ok': False, 'status': exc.status,
+                        'error': exc.code, 'message': exc.message, **exc.extra})
+    return {'ok': all(r.get('ok') for r in results), 'results': results}
+
   def retry(self, mid):
     """Owner-initiated retry of an unconfirmed message; marked so agents can de-duplicate."""
     now = self.now()
@@ -1434,6 +1497,25 @@ class MessagingMixin:
     for r in delivs:
       counts[r['state']] += r['n']
     return counts
+
+  def waiting_counts_map(self):
+    out = {}
+    for rows in (
+      self.db.all(
+        'SELECT m.recipient_id, m.state, COUNT(*) AS n FROM messages m '
+        "WHERE m.state IN ('waiting', 'unconfirmed') "
+        'AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id) '
+        'GROUP BY m.recipient_id, m.state'
+      ),
+      self.db.all(
+        'SELECT recipient_id, state, COUNT(*) AS n FROM message_deliveries '
+        "WHERE state IN ('waiting', 'unconfirmed') GROUP BY recipient_id, state"
+      ),
+    ):
+      for r in rows:
+        entry = out.setdefault(r['recipient_id'], {'waiting': 0, 'unconfirmed': 0})
+        entry[r['state']] += int(r['n'])
+    return out
 
 
 def _clip_reason(reason):
