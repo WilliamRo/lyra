@@ -66,6 +66,27 @@ def charter_command(args):
   return 0
 
 
+def memory_command(args):
+  handle = store.memory_handle(_resolve(args.handle))
+  if args.action == 'snapshot':
+    print(link.memory_snapshot(handle))
+    return
+  if args.action in ('show', 'add'):
+    if (args.scope == 'project') != (args.project is not None):
+      raise ValueError('--project N is required only for project scope')
+  client = _client(handle)
+  if args.action == 'show':
+    out(client.memory_show(args.scope, args.project))
+  elif args.action == 'add':
+    out(client.memory_add(args.scope, sys.stdin.read(), args.project))
+  elif args.action == 'patch':
+    out(client.memory_patch(args.id, sys.stdin.read(), args.expected_version))
+  elif args.action == 'remove':
+    out(client.memory_remove(args.id, args.expected_version))
+  else:
+    out(client.memory_decide(args.id, args.action))
+
+
 def sort_and_filter_roster(teammates, *, idle_only=False, provider=None, include_owner=False):
   want_provider = provider.strip().lower() if provider else None
   ranked = []
@@ -126,6 +147,21 @@ def main(argv=None):
   rs.add_argument('--idle', action='store_true', help='show only online, unheld idle agents')
   rs.add_argument('--provider', help='filter by pool/runtime provider (e.g. openai, anthropic, google)')
   rs.add_argument('--include-owner', action='store_true', help='include the owner entry alongside agents')
+
+  memory = sub.add_parser('memory', help='read, propose or curate shared notes')
+  notes = memory.add_subparsers(dest='action', required=True)
+  for name in ('show', 'add', 'patch', 'remove', 'approve', 'reject', 'snapshot'):
+    note = notes.add_parser(name)
+    note.add_argument('handle', nargs='?')
+    if name in ('show', 'add'):
+      note.add_argument('--scope', choices=('org', 'project'), default='org', required=name == 'add')
+      note.add_argument('--project', type=int)
+    if name in ('patch', 'remove', 'approve', 'reject'):
+      note.add_argument('--id', type=int, required=True)
+    if name in ('patch', 'remove'):
+      note.add_argument('--expected-version', type=int, required=True)
+    if name in ('add', 'patch'):
+      note.add_argument('--stdin', action='store_true', required=True, help='read note text from stdin')
 
   charter = sub.add_parser('charter', help='read and edit role texts')
   actions = charter.add_subparsers(dest='action', required=True)
@@ -215,6 +251,8 @@ def main(argv=None):
                     supports_images=not a.no_images))
     elif a.cmd == 'link':
       out(link.link(a.handle, SCRIPT))
+    elif a.cmd == 'memory':
+      memory_command(a)
     elif a.cmd == 'unlink':
       out(link.unlink(a.handle))
     elif a.cmd == 'check':

@@ -148,6 +148,34 @@ class Client:
   def message_location(self, message_id):
     return self.request('GET', f'/api/v1/messages/{int(message_id)}/location')
 
+  def memory_show(self, scope='org', project=None):
+    params = {'scope': scope}
+    if project is not None:
+      params['id'] = int(project)
+    return self.request('GET', '/api/v1/memory?' + urlencode(params))
+
+  def memory_add(self, scope, body, project=None):
+    payload = {'scope': scope, 'body': body}
+    if project is not None:
+      payload['project_id'] = int(project)
+    return self.request('POST', '/api/v1/memory', payload, retries=0)
+
+  def memory_patch(self, entry_id, body, expected_version):
+    return self.request('PATCH', f'/api/v1/memory/{int(entry_id)}',
+                        {'body': body, 'expected_version': expected_version}, retries=0)
+
+  def memory_remove(self, entry_id, expected_version):
+    return self.request('DELETE', f'/api/v1/memory/{int(entry_id)}?expected_version={int(expected_version)}',
+                        retries=0)
+
+  def memory_decide(self, entry_id, verdict):
+    if verdict not in ('approve', 'reject'):
+      raise ValueError('expected approve or reject')
+    return self.request('POST', f'/api/v1/memory/{int(entry_id)}/{verdict}', retries=0)
+
+  def memory_snapshot(self):
+    return self.request('GET', '/api/v1/memory/snapshot', timeout=3, retries=0)
+
   def claim(self, wait=20, limit=1, coalesce_conv=False):
     path = f'/api/v1/deliveries/claim?wait={int(wait)}'
     if limit != 1:

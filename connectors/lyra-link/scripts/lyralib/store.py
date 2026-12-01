@@ -5,6 +5,8 @@
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
 import tempfile
 import time
 
@@ -43,12 +45,24 @@ def attachments_dir(handle):
   return p
 
 
-def atomic_write_bytes(path, data, mode=0o600):
+def _private_windows_file(path):
+  flags = {'creationflags': subprocess.CREATE_NO_WINDOW, 'timeout': 5, 'check': True}
+  identity = subprocess.run(['whoami', '/user', '/fo', 'csv', '/nh'], capture_output=True, **flags)
+  sid = re.search(rb'"(S-1-[0-9-]+)"\s*$', identity.stdout)
+  if not sid:
+    raise OSError('cannot determine the snapshot owner')
+  subprocess.run(['icacls', path, '/inheritance:r', '/grant:r', '*' + sid[1].decode('ascii') + ':F'],
+                 capture_output=True, **flags)
+
+
+def atomic_write_bytes(path, data, mode=0o600, *, private_acl=False):
   path = Path(path)
   path.parent.mkdir(parents=True, exist_ok=True)
   fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix='.tmp-')
   try:
     with os.fdopen(fd, 'wb') as fh:
+      if private_acl and os.name == 'nt':
+        _private_windows_file(tmp)
       fh.write(data)
       fh.flush()
       os.fsync(fh.fileno())
@@ -88,6 +102,25 @@ def stream_owner_path(h): return hdir(h) / 'stream.json'
 def revoked_path(h): return hdir(h) / 'revoked'
 def advertised_path(h): return hdir(h) / 'advertised.json'
 def pending_join_path(h): return hdir(h) / 'pending_join.json'
+
+
+def memory_handle(handle):
+  if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,31}', handle):
+    raise ValueError('invalid memory handle')
+  return handle
+
+
+def memory_path(handle):
+  root = state_root().resolve()
+  directory = root / memory_handle(handle)
+  sync_roots = (Path(value).resolve() for key in ('OneDrive', 'OneDriveCommercial', 'OneDriveConsumer')
+                if (value := os.environ.get(key)))
+  if directory.resolve() != directory or any(directory.is_relative_to(sync) for sync in sync_roots) or any(
+      'dropbox' in part.casefold() or part.casefold().startswith(('onedrive', 'googledrive'))
+      or part.casefold() in ('google drive', 'icloud drive', 'iclouddrive', 'mobile documents', 'cloudstorage')
+      for part in directory.parts):
+    raise ValueError('memory snapshot requires a local, non-synced handle directory')
+  return directory / 'memory.md'
 
 
 def handles():

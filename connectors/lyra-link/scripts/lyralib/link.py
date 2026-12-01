@@ -5,6 +5,7 @@
 import hashlib
 import secrets
 import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -22,6 +23,26 @@ def _owner_or_raise():
 
 def monitor_command(handle, script):
   return f'"{sys.executable}" -B "{Path(script).resolve()}" stream {handle}'
+
+
+def memory_snapshot(handle):
+  path = store.memory_path(handle)
+  client, _, _ = daemon.client_for(handle)
+  snapshot = client.memory_snapshot()
+  if not isinstance(snapshot, dict) or not isinstance(snapshot.get('text'), str):
+    raise ValueError('invalid memory snapshot response')
+  try:
+    store.atomic_write_bytes(path, snapshot['text'].encode('utf-8'), private_acl=True)
+  except subprocess.SubprocessError as exc:
+    raise OSError('could not secure the memory snapshot') from exc
+  return str(path)
+
+
+def _session_memory(handle):
+  try:
+    return {'memory_path': memory_snapshot(handle)}
+  except Exception:
+    return {'memory_path': None}
 
 
 def join(handle, server, invite, script, display_name=None, status_file=None, ca_bundle=None,
@@ -69,6 +90,8 @@ def join(handle, server, invite, script, display_name=None, status_file=None, ca
     out['note'] = f'the invite fixed the handle to {got!r}'
   if link_session:
     out.update(link(got, script, owner=owner))
+  else:
+    out.update(_session_memory(got))
   return out
 
 
@@ -87,7 +110,8 @@ def link(handle, script, owner=None):
                                              'linked_at': time.time(), 'host': socket.gethostname()})
   d = daemon.spawn(handle, script)
   return {'linked': True, 'claude_pid': owner, 'daemon': d,
-          'monitor_command': monitor_command(handle, script), 'timeout_ms': 600000}
+          'monitor_command': monitor_command(handle, script), 'timeout_ms': 600000,
+          **_session_memory(handle)}
 
 
 def unlink(handle=None):

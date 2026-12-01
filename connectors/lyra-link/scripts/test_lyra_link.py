@@ -1027,6 +1027,78 @@ class ClientTests(unittest.TestCase):
       client.check_url('http://lyra.example')
 
 
+class MemoryTests(Base):
+  def test_cli_routes_and_payloads(self):
+    api = client.Client('http://127.0.0.1')
+    cases = [
+      (['show'], ('GET', '/api/v1/memory?scope=org'), {}),
+      (['show', '--scope', 'project', '--project', '3'], ('GET', '/api/v1/memory?scope=project&id=3'), {}),
+      (['add', '--scope', 'org', '--stdin'], ('POST', '/api/v1/memory', {'scope': 'org', 'body': '笔记'}), {'retries': 0}),
+      (['add', '--scope', 'project', '--project', '3', '--stdin'],
+       ('POST', '/api/v1/memory', {'scope': 'project', 'project_id': 3, 'body': '笔记'}), {'retries': 0}),
+      (['patch', '--id', '8', '--expected-version', '2', '--stdin'],
+       ('PATCH', '/api/v1/memory/8', {'body': '笔记', 'expected_version': 2}), {'retries': 0}),
+      (['remove', '--id', '8', '--expected-version', '2'],
+       ('DELETE', '/api/v1/memory/8?expected_version=2'), {'retries': 0}),
+      (['approve', '--id', '8'], ('POST', '/api/v1/memory/8/approve'), {'retries': 0}),
+      (['reject', '--id', '8'], ('POST', '/api/v1/memory/8/reject'), {'retries': 0}),
+    ]
+    with patch.object(lyra_link, '_client', return_value=api), patch.object(lyra_link, 'out') as output:
+      for args, positional, keywords in cases:
+        with self.subTest(args=args), patch.object(api, 'request') as request, patch('sys.stdin', io.StringIO('笔记')):
+          self.assertEqual(lyra_link.main(['memory', args[0], 'sample', *args[1:]]), 0)
+          request.assert_called_once_with(*positional, **keywords)
+          output.assert_called_with(request.return_value)
+      with patch.object(api, 'request', side_effect=LyraError(409, 'version_conflict', body={'current_version': 4})) as request:
+        self.assertEqual(lyra_link.main(['memory', 'remove', 'sample', '--id', '8', '--expected-version', '2']), 1)
+        request.assert_called_once()
+        self.assertEqual(output.call_args.args[0]['current_version'], 4)
+      with patch.object(api, 'request') as request:
+        for args in (['--scope', 'project'], ['--scope', 'org', '--project', '3']):
+          self.assertEqual(lyra_link.main(['memory', 'show', 'sample', *args]), 1)
+        request.assert_not_called()
+
+  def test_snapshot_file_and_refresh(self):
+    api = client.Client('http://127.0.0.1')
+    path = Path(self.tmp).resolve() / 'sample' / 'memory.md'
+    with patch.object(daemon, 'client_for', return_value=(api, {}, {})), patch.object(api, 'request') as request:
+      request.return_value = {'text': '私有笔记\n'}
+      with patch.object(lyra_link, '_resolve', return_value='sample'), patch('sys.stdout', new_callable=io.StringIO) as stdout:
+        self.assertEqual(lyra_link.main(['memory', 'snapshot']), 0)
+        self.assertEqual(stdout.getvalue().strip(), str(path))
+      request.assert_called_once_with('GET', '/api/v1/memory/snapshot', timeout=3, retries=0)
+      self.assertEqual(path.read_bytes(), '私有笔记\n'.encode())
+      if os.name != 'nt':
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+      request.return_value = {'text': ''}
+      self.assertEqual(link.memory_snapshot('sample'), str(path))
+      self.assertEqual(path.read_bytes(), b'')
+      request.return_value = {}
+      with self.assertRaises(ValueError):
+        link.memory_snapshot('sample')
+      self.assertEqual(path.read_bytes(), b'')
+      with patch.dict(os.environ, {'LYRA_LINK_STATE_DIR': str(Path(self.tmp) / 'OneDrive')}):
+        with self.assertRaises(ValueError):
+          link.memory_snapshot('sample')
+      with self.assertRaises(ValueError):
+        link.memory_snapshot('../other')
+
+  def test_join_and_link_survive_snapshot_failure(self):
+    with patch.object(link, 'Client') as factory, patch.object(link, '_owner_or_raise', return_value=SELF), \
+         patch.object(daemon, 'spawn', return_value={'running': True}), \
+         patch.object(daemon, 'client_for', side_effect=LyraError(404, 'not_found')) as api:
+      remote = factory.return_value
+      remote.base = 'http://localhost'
+      remote.join.return_value = {'token': 'test', 'principal': {'handle': 'fixed'},
+                                  'server': {'checkin_interval_sec': 15}, 'rotated': False}
+      joined = link.join('requested', remote.base, 'invite', 'script')
+      self.assertTrue(joined['joined'] and joined['linked'])
+      self.assertIsNone(joined['memory_path'])
+      api.assert_called_once_with('fixed')
+      self.assertTrue(link.link('fixed', 'script', owner=SELF)['linked'])
+      self.assertEqual(api.call_count, 2)
+
+
 class ImageConnectorTests(Base):
   def test_join_and_checkin_capabilities(self):
     for handle, enabled in [('vision', True), ('plain', False)]:
@@ -1035,7 +1107,10 @@ class ImageConnectorTests(Base):
         remote.base = 'http://localhost'
         remote.join.return_value = {'token': 'test', 'principal': {'handle': handle},
                                     'server': {'checkin_interval_sec': 15}, 'rotated': False}
-        link.join(handle, remote.base, 'invite', 'script', link_session=False, supports_images=enabled)
+        remote.memory_snapshot.return_value = {'text': 'session notes'}
+        with patch.object(daemon, 'client_for', return_value=(remote, {}, {})):
+          joined = link.join(handle, remote.base, 'invite', 'script', link_session=False, supports_images=enabled)
+        self.assertEqual(Path(joined['memory_path']).read_text(), 'session notes')
         self.assertEqual(remote.join.call_args.args[0]['capabilities'], {'images': enabled})
         cfg = store.read_json(store.config_path(handle))
         self.assertEqual(cfg['supports_images'], enabled)
