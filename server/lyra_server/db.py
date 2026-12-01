@@ -11,7 +11,7 @@ import sqlite3
 import threading
 
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 
 def _schema_sql():
@@ -261,6 +261,11 @@ COMMIT;""")
         with self.conn:
           self.conn.execute("UPDATE meta SET value='16' WHERE key='schema_version'")
         v = 16
+      if v == 16:
+        # v17 (Task #72) is additive: the memories table and its index (CREATE ... IF NOT EXISTS in schema.sql).
+        self.conn.executescript(
+          'BEGIN;' + _schema_sql() + "UPDATE meta SET value='17' WHERE key='schema_version'; COMMIT;")
+        v = 17
       if v > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {v} is newer than this server ({SCHEMA_VERSION})')
 

@@ -18,13 +18,14 @@ from .messaging import MessagingMixin
 from .registry import RegistryMixin, ROLE_TIERS
 from .projects import ProjectsMixin
 from .questions import QuestionsMixin
+from .memory import MemoryMixin
 from .security import LoginThrottle
 
 
 log = logging.getLogger('lyra')
 
 
-class Lyra(FavoritesMixin, QuestionsMixin, AccountsMixin, GuestsMixin, RegistryMixin, MessagingMixin, AttachmentMixin,
+class Lyra(FavoritesMixin, QuestionsMixin, MemoryMixin, AccountsMixin, GuestsMixin, RegistryMixin, MessagingMixin, AttachmentMixin,
            ProjectsMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 

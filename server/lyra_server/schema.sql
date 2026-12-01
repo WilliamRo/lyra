@@ -412,3 +412,18 @@ CREATE TABLE IF NOT EXISTS infra_nodes (
   notes TEXT,
   updated_at REAL NOT NULL
 );
+
+-- Shared team memory (Task #72, schema v17): the org notebook and one per project.
+CREATE TABLE IF NOT EXISTS memories (
+  id INTEGER PRIMARY KEY,
+  scope TEXT NOT NULL CHECK (scope IN ('org','project')),
+  scope_id INTEGER,                -- the project id, or NULL for the org notebook
+  body TEXT NOT NULL,
+  author_id INTEGER NOT NULL REFERENCES principals(id),
+  status TEXT NOT NULL CHECK (status IN ('active','proposed')),
+  version INTEGER NOT NULL DEFAULT 1,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  CHECK ((scope = 'org' AND scope_id IS NULL) OR (scope = 'project' AND scope_id IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS ix_memories_scope ON memories(scope, scope_id, status, id);

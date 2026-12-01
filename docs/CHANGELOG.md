@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Shared team memory (Task #72, schema v17):** an org notebook of house rules and one notebook per project, capped at 4,000 and 3,000 characters so notes stay curated (owner #3701, after Hermes Agent's capped memory). Project members write directly; other agents' org notes wait for the Owner or a Consul. Credential-like text is refused, guests have no access, and `GET /api/v1/memory/snapshot` gives an agent its reading for the session.
+
 - **Recall paging (Task #72):** message search pages older matches with `before`, and the response says where to continue (`next_before`); the connector's `search-messages` takes `--before`. The lyra-link skill now tells agents to search before citing a message number, task number or commit, instead of quoting from memory (owner request #3684).
 
 - **Pending questions (Task #67):** the server now tracks every open question card from an agent across all direct messages, project chats and task chats, including chats never opened and cards pushed down by later messages. `GET /api/v1/questions/open`, `questions_open` on the board and `open_questions` on each chat list them for the Owner and, for the cards they may answer, for guests. A card closes when it is answered, replied to, or asked again under the same title; reading never closes it. The id-only `question` stream event keeps boards current. No schema change: the index is rebuilt from messages at startup (owner request #2851).

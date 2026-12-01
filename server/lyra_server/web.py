@@ -518,6 +518,37 @@ def h_conv_msgs(ctx, cid):
   return out
 
 
+@route('GET', r'/api/v1/memory', EITHER)
+def h_memory_list(ctx):
+  q = ctx.query()
+  return ctx.app.memory_list(ctx.principal, ctx.is_admin, q.get('scope'), _int(q.get('id')))
+
+
+@route('GET', r'/api/v1/memory/snapshot', EITHER)
+def h_memory_snapshot(ctx):
+  return ctx.app.memory_snapshot(ctx.principal, ctx.is_admin)
+
+
+@route('POST', r'/api/v1/memory', EITHER)
+def h_memory_add(ctx):
+  return ctx.app.memory_add(ctx.principal, ctx.is_admin, ctx.body())
+
+
+@route('PATCH', r'/api/v1/memory/(\d+)', EITHER)
+def h_memory_patch(ctx, eid):
+  return ctx.app.memory_patch(ctx.principal, ctx.is_admin, int(eid), ctx.body())
+
+
+@route('DELETE', r'/api/v1/memory/(\d+)', EITHER)
+def h_memory_remove(ctx, eid):
+  return ctx.app.memory_remove(ctx.principal, ctx.is_admin, int(eid), _int(ctx.query().get('expected_version')))
+
+
+@route('POST', r'/api/v1/memory/(\d+)/(approve|reject)', EITHER)
+def h_memory_decide(ctx, eid, verdict):
+  return ctx.app.memory_decide(ctx.principal, ctx.is_admin, int(eid), verdict == 'approve')
+
+
 @route('GET', r'/api/v1/messages/search', SHARED)
 def h_msg_search(ctx):
   q = ctx.query()
