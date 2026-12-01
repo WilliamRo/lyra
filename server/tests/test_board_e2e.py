@@ -4388,7 +4388,7 @@ class WiredBoardTests(unittest.TestCase):
         document.querySelector('.msg[data-msg-id="{live_q['id']}"] .md-q-submit').click();""")
       chrome.wait_for(f"!document.querySelector('#needs [data-message-id=\"{live_q['id']}\"]') && document.querySelector('#tab-questions')?.textContent === '?4'", timeout=8)
       chrome.eval(f"document.querySelector('#needs [data-message-id=\"{dario_msg['id']}\"][data-card-index=\"0\"]').focus()")
-      owner.call('POST', f"/api/v1/messages/{dario_msg['id']}/reply", {'body': '**Answers: Muted ask 1**\n\n- **A?** ok'})
+      owner.call('POST', f"/api/v1/messages/{dario_msg['id']}/reply", {'body': '**Answers: Muted ask 1**\n- **A?** ok'})
       chrome.wait_for(f"!document.querySelector('#needs [data-message-id=\"{dario_msg['id']}\"][data-card-index=\"0\"]') && document.querySelector('#tab-questions')?.textContent === '?3'", timeout=8)
       self.assertEqual(chrome.eval("document.activeElement?.querySelector('.needs-name')?.textContent"), 'Muted ask 2')
       # The last visited card was submitted. Backward traversal starts again at the oldest open card.
