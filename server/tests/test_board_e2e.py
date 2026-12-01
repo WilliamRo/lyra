@@ -510,6 +510,12 @@ class WiredBoardTests(unittest.TestCase):
         self.assertTrue(chrome.eval("getComputedStyle(document.querySelector('.shared-project-title')).fontSize === "
                                     "getComputedStyle(document.querySelector('.conv-row:not(.is-child) .conv-title')).fontSize"))
         self.board_click(chrome, '[data-tab=projects]')
+        # A task-only guest has neither project action. The title gets both empty columns back.
+        selector = f'.proj-card[data-project-id="{partial}"]'
+        chrome.eval("var partialCard = document.querySelector(" + json.dumps(selector) + ")")
+        self.assertFalse(chrome.eval("!!partialCard.querySelector('.fav-btn, .proj-chat')"))
+        self.assertTrue(chrome.eval("Math.abs(partialCard.querySelector('.proj-card-top').offsetWidth - "
+                                    "partialCard.querySelector('.count-bar').offsetWidth) <= 1"))
         self.board_click(chrome, f'.proj-card[data-project-id="{partial}"] .proj-card-main')
         chrome.wait_for("document.querySelector('.proj-detail').textContent.includes('Only the tasks shared with you')", timeout=5)
         self.assertFalse(chrome.eval("!!document.querySelector('.proj-detail select,.proj-detail .task-edit,.proj-detail .proj-chat')"))
@@ -1183,6 +1189,93 @@ class WiredBoardTests(unittest.TestCase):
       self.assertEqual(chrome.console_problems(), [])
     finally:
       chrome.close()
+
+  def test_project_card_layout_with_long_names_and_many_members(self):
+    owner = self.board.owner
+    team = [self.board.join(name.lower().split()[0], name, 'mac-mini.local', 'openai', checkin=False).pid
+            for name in ['Bartholomew Montgomery', 'Ada', 'Amelia', 'Evan', 'Jules', 'Marta', 'Nadia',
+                         'Nico', 'Robin', 'Sam', 'Theo']]
+    team += [self.board.ids[name] for name in ('gem', 'claude', 'dario', 'kimi', 'iris', 'echo')]
+    for pid in team[:2]:
+      owner.call('POST', '/api/v1/senate/senators', {'principal_id': pid})
+    projects = []
+    for name, size in [('Observatory commissioning and instrument calibration', 17), ('Field survey', 6),
+                       ('Data release', 3), ('Shift handover', 1), ('Archive intake', 0)]:
+      ids = team[:size]
+      pm = ids[0] if size == 17 else ids[-1] if size else None
+      projects.append(owner.call('POST', '/api/v1/projects', {'name': name, 'member_ids': ids,
+                           'pm_principal_id': pm, 'status': 'paused'})['project'])
+    main = projects[0]
+    for i in range(58):
+      status = 'done' if i < 53 else 'blocked' if i < 55 else 'open'
+      owner.call('POST', f"/api/v1/projects/{main['id']}/tasks", {
+          'title': ['Alignment', 'Thermal drift', 'Tracking', 'Focus', 'Readout', 'Timing'][i % 6]
+                   + ' verification, series ' + str(1 + i // 6),
+          'status': status, 'blocked_reason': 'Awaiting the observing run' if status == 'blocked' else None,
+          'assignee_ids': [team[1]]})
+    self.board.agents['gem'].call('POST', f"/api/v1/conversations/{main['conversation_id']}/messages",
+                                  {'body': '@owner The calibration results are ready for review.'})
+    for width, theme in [(1440, 'light'), (1440, 'dark'), (390, 'light'), (390, 'dark'), (360, 'light')]:
+      with self.subTest(width=width, theme=theme):
+        c = Chrome().open_page(width, 900 if width > 960 else 844, mobile=width < 960)
+        try:
+          c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
+          qa_shots._start(c, self.proxy.base)
+          c.eval("document.querySelector('[data-tab=projects]').click();"
+                 "[...document.querySelectorAll('.proj-list .filter')].find(b=>b.textContent==='Paused').click()")
+          card = f'.proj-card[data-project-id="{main["id"]}"]'
+          c.wait_for(f"!!document.querySelector('{card} .count-badge')", timeout=6)
+          c.eval("var card = document.querySelector(" + json.dumps(card) + ")")
+          five = f'.proj-card[data-project-id="{projects[1]["id"]}"] .avatar-row'
+          self.assertEqual(c.eval("document.querySelector(" + json.dumps(five) + ").children.length"), 5)
+          self.assertFalse(c.eval("!!document.querySelector(" + json.dumps(five + ' .members-more') + ")"))
+          self.assertEqual(c.eval("card.querySelector('.members-more').textContent"), '+12')
+          self.assertTrue(c.eval("card.querySelector('.person .avatar-role').getClientRects().length > 0"))
+          self.assertEqual(c.eval("card.querySelector('.members-more').dataset.tip.split(', ').length"), 12)
+          self.assertEqual(c.eval("card.querySelector('.avatar-row .avatar-role').getClientRects().length"), 0)
+          self.assertEqual(c.eval("card.querySelector('.project-counts .tnum').textContent"), '53/58 done')
+          self.assertEqual(c.eval("card.querySelector('.project-counts .pill').textContent"), '2 blocked')
+          self.assertEqual(c.eval("[...document.querySelectorAll('.proj-card')].length"), 5)
+          geometry = c.eval("""[...document.querySelectorAll('.proj-card')].every(card => {
+            const rect = node => node.getBoundingClientRect();
+            const foot = card.querySelector('.proj-card-foot'), parts = [...foot.children].map(rect);
+            const bar = rect(card.querySelector('.count-bar')), f = rect(foot);
+            const top = rect(card.querySelector('.proj-card-top'));
+            return parts.every((r, i) => r.left >= f.left - 1 && r.right <= f.right + 1 &&
+              (!i || r.left >= parts[i-1].right - 1)) && Math.abs(f.width - bar.width) < 1 &&
+              [...card.querySelectorAll(':scope > button:not(.proj-card-main)')].every(b => rect(b).left >= top.right - 1) &&
+              [...card.querySelectorAll('.avatar-row .avatar-role')].every(el=>!el.getClientRects().length);
+          })""")
+          self.assertTrue(geometry)
+          def capture(view):
+            folder = os.environ.get('LYRA_PROJECT_SHOTS')
+            if folder:
+              Path(folder).mkdir(parents=True, exist_ok=True)
+              c.screenshot(Path(folder) / f'{width}-{theme}-{view}.png')
+          if width < 960:
+            capture('list')
+          self.board_click(c, card + ' .proj-card-main')
+          c.wait_for("!!document.querySelector('.proj-head .members-more')", timeout=5)
+          self.assertEqual(c.eval("document.querySelector('.proj-head .members-more').textContent"), '+10')
+          self.assertTrue(c.eval("""document.querySelector('.proj-head .people').scrollWidth <=
+                                    document.querySelector('.proj-head .people').clientWidth + 1"""))
+          capture('detail' if width < 960 else 'projects')
+          if width < 960:
+            long_name = 'AlexandriaMontgomeryBartholomewConstantinopoulos'
+            profile_url = f'/api/v1/admin/principals/{team[0]}'
+            owner.call('PATCH', profile_url, {'display_name': long_name})
+            try:
+              c.wait_for("document.querySelector('.proj-head .person-name')?.textContent === " + json.dumps(long_name))
+              scroll, client = c.eval("(() => {const panel = document.querySelector('.proj-detail'); "
+                                      "return [panel.scrollWidth, panel.clientWidth]})()")
+              self.assertLessEqual(scroll, client, f'{width}px panel scrolls horizontally')
+              self.assertTrue(c.eval("document.querySelector('.proj-head .person-name').scrollWidth > "
+                                     "document.querySelector('.proj-head .person-name').clientWidth"))
+              capture('long-manager')
+            finally:
+              owner.call('PATCH', profile_url, {'display_name': 'Bartholomew Montgomery'})
+        finally:
+          c.close()
 
   def test_sidebar_clamp_and_projects_split(self):
     chrome = Chrome().open_page(1100, 900)
@@ -2960,7 +3053,7 @@ class WiredBoardTests(unittest.TestCase):
 
   def test_role_coins_follow_the_person_and_reach_screen_readers(self):
     """Task #27 with #15 (Sama's review): a Senator manager wears the same coin on the project card, the
-    detail page and in Members; a stacked header names its role holder for screen readers (computed tree);
+    detail page; a stacked header names its role holder for screen readers (computed tree);
     the avatar editor previews the coin; without avatar.js the role still reads in the card and drawer."""
     self.require_senate()
     o = self.board.owner
@@ -2977,7 +3070,11 @@ class WiredBoardTests(unittest.TestCase):
       chrome.wait_for(f"!!document.querySelector('{card}') && !!document.querySelector('{head}')", timeout=8)
       faces = chrome.eval(f"[...document.querySelectorAll('#pane-projects [data-agent-avatar-id=\"{dario}\"]')]"
                           ".map((a) => a.dataset.role || '')")
-      self.assertGreaterEqual(len(faces), 3, 'card manager, detail manager and Members')
+      for manager in (card, head):
+        self.assertTrue(chrome.eval(f"!!document.querySelector('{manager} .avatar-role.is-senator')"))
+      duplicate = f'.proj-head .avatar-row [data-agent-avatar-id="{dario}"]'
+      self.assertFalse(chrome.eval("!!document.querySelector(" + json.dumps(duplicate) + ")"))
+      self.assertGreaterEqual(len(faces), 2, 'card manager and detail manager')
       self.assertEqual(set(faces), {'senator'}, faces)
       # ii. The agent-to-agent header stack: Chrome's tree names Gem with the Consul role (not an ignored subtree).
       chrome.eval("document.querySelector('[data-tab=\"chats\"]').click(), true")

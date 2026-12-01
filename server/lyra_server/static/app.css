@@ -972,14 +972,22 @@ html[data-kb-fit] #compose-error { margin-top: 0; white-space: nowrap; overflow:
 .count-bar .cb-in_progress { background: color-mix(in srgb, var(--accent) 55%, var(--line)); }
 .count-bar .cb-blocked { background: var(--bad); }
 .count-bar .cb-cancelled { background: var(--line-strong); }
-.proj-head { display: grid; gap: .5rem; padding-bottom: .7rem; border-bottom: 1px solid var(--line); margin-bottom: .6rem; }
+.proj-head { display: grid; grid-template-columns: minmax(0, 1fr); gap: .5rem; padding-bottom: .7rem; border-bottom: 1px solid var(--line); margin-bottom: .6rem; }
 .proj-head-top { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
-.proj-head-top .pane-title { flex: 1; min-width: 0; }
+.proj-head-top .pane-title { flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
 .people { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem .9rem; font-size: .82rem; color: var(--muted); }
 .person { display: inline-flex; align-items: center; gap: .35rem; color: var(--text); }
-.avatar-row { display: inline-flex; }
-.avatar-row .avatar + .avatar { margin-left: -6px; }
-.avatar-row .avatar { box-shadow: 0 0 0 2px var(--card); }
+.proj-card-foot > .person { flex: 1; }
+.person-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.person.muted { color: var(--muted); }
+.avatar-row, .project-counts { display: inline-flex; align-items: center; flex: none; }
+.avatar-row .avatar { width: 20px; height: 20px; box-shadow: 0 0 0 1px var(--card); }
+.avatar-row .avatar + .avatar { margin-left: -3px; }
+.members-more { margin-left: .25rem; padding: 0 .32rem; background: var(--code); color: var(--muted);
+  border-radius: var(--r-pill); font-size: .68rem; line-height: 1.6; font-variant-numeric: tabular-nums; }
+.project-counts { flex-direction: column; align-items: flex-end; gap: .12rem; white-space: nowrap; }
+.project-manager, .project-members { display: inline-flex; gap: .35rem; align-items: center; }
+.project-manager, .project-manager .person { min-width: 0; max-width: 100%; }
 .task { display: grid; grid-template-columns: 4.2rem minmax(0, 1fr) auto; align-items: center; gap: .3rem .7rem;
   grid-template-areas: "prio title side" ". now now" ". desc desc" ". who who"; padding: .55rem .2rem; border-bottom: 1px solid var(--line); }
 .task .prio { grid-area: prio; justify-self: start; }
@@ -1282,22 +1290,21 @@ dialog.help { padding: 1.1rem 1.2rem; }
   border-radius: var(--r-pill); padding: 0 .4rem; }
 .mention-item .load-badges + .mention-tag { margin-left: .25rem; }
 
-/* Projects: the card opens the project, its chat button opens the project chat. */
-/* Desktop: the chat button sits in the card's top-right corner, so the footer keeps the full width. */
-.proj-card { position: relative; display: block; padding: 0; cursor: pointer; }
-/* The button spans the card and its one column may shrink, so a long name ellipsizes instead of pushing the
-   status pill and the chat button out of the card. */
-.proj-card-main { width: 100%; min-width: 0; grid-template-columns: minmax(0, 1fr);
-  display: grid; gap: .35rem; padding: .6rem .65rem; text-align: left; border: 0; border-radius: 10px;
-  background: transparent; font-weight: 400; min-width: 0; width: 100%; min-height: 0; }
+/* The main button shares the card's grid columns. Only its title reserves the columns
+   occupied by the sibling chat and favorite buttons, including their touch targets. */
+.proj-card { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 0; cursor: pointer; }
+.proj-card-main { grid-area: 1 / 1 / 2 / -1; display: grid; grid-template-columns: subgrid; row-gap: .45rem;
+  width: 100%; min-height: 0; padding: 0; border: 0; text-align: left; background: transparent; font-weight: 400; }
+.proj-card-main > * { grid-column: 1 / -1; }
+.proj-card-main > .proj-card-top { grid-column: 1; min-height: 32px; }
 .proj-card-main:hover { background: transparent; }
-.proj-card-main:focus-visible { outline-offset: -2px; }
-.proj-card-top { padding-right: 2.1rem; }
-.proj-card > .proj-chat { position: absolute; top: .38rem; right: .38rem; width: 30px; height: 30px; }
+.proj-card-main:focus-visible { outline-offset: 2px; }
+.proj-card > :is(.proj-chat, .fav-btn) { grid-row: 1; align-self: start; z-index: 1; margin-left: .25rem; }
+.proj-card > .proj-chat { grid-column: 2; width: 32px; height: 32px; justify-content: center; }
+.proj-card > .fav-btn { grid-column: 3; }
 @media (pointer: coarse), (max-width: 959px) {
-  .proj-card { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
-  .proj-card-top { padding-right: 0; }
-  .proj-card > .proj-chat { position: static; width: 44px; height: 44px; margin: .3rem .3rem 0 0; }
+  .proj-card-main > .proj-card-top { min-height: 44px; }
+  .proj-card > .proj-chat { width: 44px; height: 44px; }
 }
 .chat-btn { display: inline-flex; align-items: center; gap: .35rem; position: relative; }
 .chat-btn svg { flex: none; }
@@ -1583,9 +1590,6 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
 .fav-btn.on svg, .fav-foot svg { fill: currentColor; }
 .fav-foot { gap: 3px; font-size: 11px; }
 .fav-foot svg { width: 12px; height: 12px; }
-.proj-card { position: relative; padding-right: 44px; }
-.proj-card > .proj-chat { right: 44px; }
-.proj-card > .fav-btn { position: absolute; right: 6px; top: 6px; }
 .msg-tools .fav-btn { width: 28px; min-width: 28px; height: 28px; min-height: 28px; }
 #fav-dialog { box-sizing: border-box; width: min(560px, 100vw); max-width: 100vw; padding: 16px; }
 .fav-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
@@ -1608,7 +1612,6 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
 #fav-open[hidden], .fav-count[hidden], .fav-foot[hidden], #fav-empty[hidden] { display: none; }
 @media (pointer: coarse) {
   .fav-btn.icon-btn, .msg-tools .fav-btn, #fav-open { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
-  .proj-card { padding-right: 50px; }
 }
 @media (max-width: 440px) {
   .topbar { column-gap: 2px; padding-inline: max(6px, env(safe-area-inset-left)) max(6px, env(safe-area-inset-right)); }

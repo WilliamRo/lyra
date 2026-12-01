@@ -6026,9 +6026,25 @@ function taskLeaderId(t) {
   return t.leader ? t.leader.id : null;
 }
 
-function avatarRow(people, size) {
-  return h('span', { class: 'avatar-row' }, (people || []).slice(0, 6).map((p) => avatar(p, size || 'xs',
-    { label: p.display_name })));
+function projectManager(pm) {
+  if (!pm) return h('span', { class: 'person muted', text: 'No manager' });
+  return h('span', { class: 'person' }, avatar(pm, 'xs'),
+    h('span', { class: 'person-name', 'data-tip': pm.display_name, text: pm.display_name }));
+}
+
+function projectMemberRow(project, limit) {
+  const members = project.members.filter(p => p.id !== project.pm?.id);
+  if (!members.length) return null;
+  // A final face fits in the space a +1 badge would take.
+  const shown = members.length === limit + 1 ? members : members.slice(0, limit);
+  const rest = members.slice(shown.length);
+  const hiddenNames = rest.map(p => p.display_name).join(', ');
+  return h('span', { class: 'avatar-row' }, shown.map(p => {
+    const face = avatar(p, 'xs', { label: p.display_name });
+    if (!face.dataset.tip) face.dataset.tip = face.getAttribute('aria-label') || p.display_name;
+    return face;
+  }), rest.length ? h('span', { class: 'members-more', text: '+' + rest.length,
+    role: 'img', 'data-tip': hiddenNames, 'aria-label': rest.length + ' more members: ' + hiddenNames }) : null);
 }
 
 function taskCounts(p) {
@@ -6105,14 +6121,14 @@ function renderProjects() {
       'data-tip': p.conversation_id != null ? 'Click for tasks · Middle-click for the project chat' : null,
       onclick: () => { S.view.activeProjectId = p.id; S.view.projectView = 'detail'; saveView(); renderProjects(); renderTabs(); } },
       h('button', { type: 'button', class: 'proj-card-main', 'aria-current': active ? 'true' : null },
-        h('span', { class: 'proj-card-top' }, projectAvatar(p, 'sm'), h('span', { class: 'proj-card-name', text: p.name }),
+        h('span', { class: 'proj-card-top' }, projectAvatar(p, 'sm'), h('span', { class: 'proj-card-name', 'data-tip': p.name, text: p.name }),
           projectPill(p.status)),
         guestTaskNote(p), countBar(counts),
         h('span', { class: 'proj-card-foot' },
-          h('span', { class: 'person' }, p.pm ? avatar(p.pm, 'xs') : null, p.pm ? p.pm.display_name : 'No manager'),
-          avatarRow(p.members),
-          h('span', { class: 'tnum', text: `${counts.done || 0}/${counts.total - (counts.cancelled || 0)} done` +
-            (counts.blocked ? `, ${counts.blocked} blocked` : '') }))),
+          projectManager(p.pm), projectMemberRow(p, 4),
+          h('span', { class: 'project-counts' },
+            h('span', { class: 'tnum', text: `${counts.done || 0}/${counts.total - (counts.cancelled || 0)} done` }),
+            counts.blocked ? h('span', { class: 'pill warn', text: counts.blocked + ' blocked' }) : null))),
       isGuest() && p.access === 'task' ? null : favorites.button('project', p.id, p.name),
       chatButton(p.conversation_id, `${p.name} project`, { cls: 'icon-btn proj-chat' }));
     if (p.conversation_id != null) B.bindMiddleClick(card, () => openGroupChat(p.conversation_id));
@@ -6151,8 +6167,8 @@ function projectDetail(p) {
       isGuest() ? null : h('button', { type: 'button', class: 'ghost', onclick: () => openProjectDialog(p) }, 'Edit project')),
     guestTaskNote(p), p.description ? h('div', { class: 'msg-body' }, renderBody(p.description)) : null,
     h('div', { class: 'people' },
-      h('span', {}, 'Manager ', p.pm ? h('span', { class: 'person' }, avatar(p.pm, 'xs'), p.pm.display_name) : 'none'),
-      h('span', {}, `Members (${p.members.length}) `, avatarRow(p.members))),
+      h('span', { class: 'project-manager' }, p.pm ? 'Manager' : null, projectManager(p.pm)),
+      h('span', { class: 'project-members' }, `Members (${p.members.length})`, projectMemberRow(p, 6))),
     countBar(counts)));
   frag.append(h('div', { class: 'proj-toolbar' },
     h('div', { class: 'filters', role: 'group', 'aria-label': 'Filter tasks by status' },
