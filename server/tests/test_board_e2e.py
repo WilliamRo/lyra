@@ -4133,6 +4133,208 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_pending_questions_ui_and_notifications(self):
+    owner = self.board.owner
+    gem = self.board.agents['gem']
+    dario = self.board.agents['dario']
+    task_cid = self.board.task_conv
+    proj_cid = self.board.project_conv
+    gem_dm = self.board.conv['gem']
+    codex_dm = self.board.conv['codex']
+    # Make c.last overwrite the seeded card and end inside a partial fence opener.
+    gem.call('POST', f'/api/v1/conversations/{task_cid}/messages', {'body': 'Check this before merge\n\n```lyra-q'})
+    # Mark task and Codex DM read so we also test '?' badge with 0 unread messages and Unread quick-list exclusion.
+    owner.call('POST', f'/api/v1/conversations/{task_cid}/read', {})
+    owner.call('POST', f'/api/v1/conversations/{proj_cid}/read', {})
+    owner.call('POST', f'/api/v1/conversations/{gem_dm}/read', {})
+    owner.call('POST', f'/api/v1/conversations/{codex_dm}/read', {})
+
+    for width, height, theme in ((1440, 900, 'light'), (390, 844, 'dark')):
+      with self.subTest(width=width, theme=theme):
+        chrome = Chrome().open_page(width, height, mobile=width < 600)
+        try:
+          chrome.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
+          qa_shots._start(chrome, self.proxy.base)
+          chrome.wait_for("document.querySelectorAll('#needs .needs-question').length >= 2", timeout=8)
+          if width < 600:
+            chrome.eval("document.querySelector('.tab[data-tab=\"agents\"]').click()")
+            chrome.wait_for("document.querySelector('#needs .needs-question').offsetHeight >= 44", timeout=5)
+          # Oldest first, above agent rows; partial fence trimmed in conversation excerpt.
+          snap = chrome.eval("""(() => {
+            const rows = [...document.querySelectorAll('#needs .needs-item')];
+            const qRows = [...document.querySelectorAll('#needs .needs-question')];
+            const qTab = document.getElementById('tab-questions');
+            const nTab = document.getElementById('tab-needs');
+            return {
+              firstIsQuestion: rows[0].classList.contains('needs-question'),
+              qCount: qRows.length,
+              qTitles: qRows.map(r => r.querySelector('.needs-name').textContent),
+              qWhys: qRows.map(r => r.querySelector('.needs-why').textContent),
+              qLabel0: qRows[0].getAttribute('aria-label'),
+              disc0: qRows[0].querySelector('.needs-q-disc').textContent,
+              tabQText: qTab.textContent,
+              tabQLabel: qTab.getAttribute('aria-label'),
+              tabNeeds: Number(nTab.textContent),
+              titleHasTotal: /^\\(\\d+\\) Lyra$/.test(document.title),
+              needsHeight: rows[0].getBoundingClientRect().height,
+              overflow: document.documentElement.scrollWidth > innerWidth,
+            };
+          })()""")
+          self.assertTrue(snap['firstIsQuestion'])
+          self.assertEqual(snap['qCount'], 2)
+          self.assertEqual(snap['disc0'], '?')
+          self.assertEqual(snap['tabQText'], '?2')
+          self.assertEqual(snap['tabQLabel'], '2 open questions')
+          self.assertIn('CSP rollout', snap['qTitles'])
+          self.assertIn('Release branch', snap['qTitles'])
+          self.assertTrue(any('Gem in CSP style-src-attr, 3 questions' == w for w in snap['qWhys']), snap['qWhys'])
+          self.assertTrue(any('Codex, direct message, 3 questions' == w for w in snap['qWhys']), snap['qWhys'])
+          self.assertTrue(snap['qLabel0'].startswith('Question from '), snap['qLabel0'])
+          self.assertTrue(snap['titleHasTotal'])
+          self.assertGreaterEqual(snap['needsHeight'], 44)
+          self.assertFalse(snap['overflow'])
+
+          if width < 600:
+            chrome.eval("document.querySelector('.tab[data-tab=\"chats\"]').click()")
+          # Collapsed project rollup shows '?' on Route audit; excerpt strips trailing ```lyra-q.
+          chrome.eval(f"(() => {{ const t = document.querySelector('.conv-row[data-conv-id=\"{proj_cid}\"] .conv-expand'); if (t && t.getAttribute('aria-expanded') === 'true') t.click(); return true; }})()")
+          proj_badge = chrome.eval(f"""(() => {{
+            const r = document.querySelector('.conv-row[data-conv-id="{proj_cid}"]');
+            const b = r.querySelector('.conv-counts .question-badge');
+            return b ? [b.textContent, b.getAttribute('aria-label'), !!r.querySelector('.conv-members')] : null;
+          }})()""")
+          self.assertEqual(proj_badge, ['?', '1 open question', False])
+          # Expand project: task row gets '?', partial fence stripped from its excerpt, project row loses '?'.
+          chrome.eval(f"document.querySelector('.conv-row[data-conv-id=\"{proj_cid}\"] .conv-expand').click()")
+          chrome.wait_for(f"!!document.querySelector('.conv-row[data-conv-id=\"{task_cid}\"] .question-badge')", timeout=5)
+          self.assertFalse(chrome.eval(f"document.querySelector('.conv-row[data-conv-id=\"{task_cid}\"] .conv-excerpt').textContent.includes('```')"))
+          self.assertFalse(chrome.eval(f"!!document.querySelector('.conv-row[data-conv-id=\"{proj_cid}\"] .question-badge')"))
+
+          # Click Needs you question row: opens chat, marks current, focuses .md-q card (not an input).
+          if width < 600:
+            chrome.eval("document.querySelector('.tab[data-tab=\"agents\"]').click()")
+          chrome.eval("""[...document.querySelectorAll('#needs .needs-question')]
+            .find(r => r.querySelector('.needs-name').textContent === 'CSP rollout').click()""")
+          chrome.wait_for("document.activeElement && document.activeElement.classList.contains('md-q')", timeout=6)
+          self.assertEqual(chrome.eval("document.activeElement.getAttribute('data-q-index')"), '0')
+          if width < 600:
+            chrome.eval("document.querySelector('.tab[data-tab=\"agents\"]').click()")
+          self.assertEqual(chrome.eval("""[...document.querySelectorAll('#needs .needs-question')]
+            .find(r => r.querySelector('.needs-name').textContent === 'CSP rollout').getAttribute('aria-current')"""), 'true')
+          self.assertEqual(chrome.console_problems(), [])
+        finally:
+          chrome.close()
+
+    # Desktop behavioral check: N step-through (multi-card + wrap), >3 overflow, Unread quick list,
+    # notifications (baseline silence, live op:open chime, muted-agent suppression, click jump), submit auto-clear + focus.
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      chrome.send('Page.addScriptToEvaluateOnNewDocument', {'source': """
+        window.notices = []; window.tones = 0; window.bg = true;
+        Object.defineProperty(document, 'hidden', {get: () => window.bg});
+        Object.defineProperty(document, 'visibilityState', {get: () => window.bg ? 'hidden' : 'visible'});
+        window.Notification = class {
+          static get permission() { return 'granted'; }
+          constructor(title, opts) { this.title = title; Object.assign(this, opts); notices.push(this); }
+          close() {}
+        };
+        const osc = AudioContext.prototype.createOscillator;
+        AudioContext.prototype.createOscillator = function () { tones++; return osc.call(this); };
+      """})
+      qa_shots._start(chrome, self.proxy.base)
+      chrome.wait_for("document.querySelectorAll('#needs .needs-question').length >= 2 && !!document.querySelector('#live.on')", timeout=8)
+      # Mute Dario and enable desktop notifications while still baseline-clean.
+      chrome.eval(f"S.view.mutedAgentIds = [{self.board.ids['dario']}]; S.view.notify = true; saveView(); renderAgents(); renderNotifyToggle();")
+      self.assertEqual(chrome.eval("notices.filter(n => (n.tag || '').startsWith('lyra-q-')).length"), 0)
+
+      # Live question card from non-muted Gem -> desktop notification + chime.
+      live_q = gem.call('POST', '/api/v1/messages', {'to': 'owner', 'body':
+        '```lyra-questions\n' + json.dumps({'title': 'Live check', 'questions': [{'id': 'ok', 'label': 'Proceed?', 'type': 'choice', 'options': ['Yes', 'No']}]}) + '\n```'})['message']
+      expected_tag = f"lyra-q-{live_q['id']}-0"
+      chrome.wait_for(f"notices.some(n => n.tag === '{expected_tag}')", timeout=8)
+      notice = chrome.eval(f"(() => {{ const n = notices.find(x => x.tag === '{expected_tag}'); return {{title: n.title, body: n.body, tag: n.tag}}; }})()")
+      self.assertEqual(notice, {'title': 'Question for you: Live check', 'body': 'Gem, direct message, 1 question', 'tag': expected_tag})
+      tones_after_gem = chrome.eval("tones")
+      self.assertGreaterEqual(tones_after_gem, 1)
+
+      # Live question card from muted Dario -> shows in Needs you and badge, sends NO desktop notice.
+      dario_msg = dario.call('POST', f'/api/v1/conversations/{task_cid}/messages', {'body':
+        '```lyra-questions\n' + json.dumps({'title': 'Muted ask 1', 'questions': [{'id': 'm1', 'label': 'A?'}]}) + '\n```\n\n'
+        '```lyra-questions\n' + json.dumps({'title': 'Muted ask 2', 'questions': [{'id': 'm2', 'label': 'B?'}]}) + '\n```'})['message']
+      chrome.wait_for("document.querySelector('#tab-questions')?.textContent === '?5'", timeout=8)
+      self.assertEqual(chrome.eval("document.querySelectorAll('#needs .needs-question').length"), 3)
+      self.assertEqual(chrome.eval("document.querySelector('#needs .needs-more').textContent"), 'Show 2 more questions')
+      self.assertEqual(chrome.eval("notices.filter(n => (n.tag || '').startsWith('lyra-q-')).length"), 1)
+      self.assertEqual(chrome.eval("tones"), tones_after_gem)
+
+      # Clicking "Show 2 more questions" expands inline and focuses the 4th card row.
+      chrome.eval("document.querySelector('#needs .needs-more').click()")
+      chrome.wait_for("document.querySelectorAll('#needs .needs-question').length === 5", timeout=5)
+      self.assertEqual(chrome.eval("document.activeElement?.querySelector('.needs-name')?.textContent"), 'Muted ask 1')
+
+      # N steps through multi-card message cleanly (0 -> 1) and Shift+N ('N') steps back; focus lands on .md-q card.
+      chrome.eval(f"document.querySelector('#needs [data-message-id=\"{dario_msg['id']}\"][data-card-index=\"0\"]').click()")
+      chrome.wait_for("document.activeElement?.classList.contains('md-q') && document.activeElement.getAttribute('data-q-index') === '0'", timeout=5)
+      self.press(chrome, 'n', 'KeyN', 78, 'n')
+      chrome.wait_for("document.activeElement?.classList.contains('md-q') && document.activeElement.getAttribute('data-q-index') === '1'", timeout=5)
+      self.press(chrome, 'N', 'KeyN', 78, 'N')
+      chrome.wait_for("document.activeElement?.classList.contains('md-q') && document.activeElement.getAttribute('data-q-index') === '0'", timeout=5)
+
+      # Unread quick list includes '?' on an unread chat with an open question, without adding read question chats.
+      self.press_tab(chrome)
+      chrome.wait_for("!document.getElementById('unread-menu').hidden", timeout=5)
+      um_has_gem_dm = chrome.eval(f"!!document.querySelector('#unread-menu [data-conv-id=\"{gem_dm}\"] .question-badge')")
+      um_excludes_read_codex = chrome.eval(f"!document.querySelector('#unread-menu [data-conv-id=\"{codex_dm}\"]')")
+      self.assertTrue(um_has_gem_dm)
+      self.assertTrue(um_excludes_read_codex)
+      self.board_key(chrome, 'Escape', 27)
+
+      # Clicking notification jumps to the live card; submitting clears it; focused Needs you row shifts focus safely on close.
+      chrome.eval(f"window.bg = false; notices.find(x => x.tag === '{expected_tag}').onclick()")
+      chrome.wait_for(f"document.querySelector('.msg[data-msg-id=\"{live_q['id']}\"] .md-q[data-q-index=\"0\"]')?.classList.contains('is-jump-target')", timeout=6)
+      chrome.eval(f"""document.querySelector('.msg[data-msg-id="{live_q['id']}"] .md-q-opt').click();
+        document.querySelector('.msg[data-msg-id="{live_q['id']}"] .md-q-submit').click();""")
+      chrome.wait_for(f"!document.querySelector('#needs [data-message-id=\"{live_q['id']}\"]') && document.querySelector('#tab-questions')?.textContent === '?4'", timeout=8)
+      chrome.eval(f"document.querySelector('#needs [data-message-id=\"{dario_msg['id']}\"][data-card-index=\"0\"]').focus()")
+      owner.call('POST', f"/api/v1/messages/{dario_msg['id']}/reply", {'body': '**Answers: Muted ask 1**\n\n- **A?** ok'})
+      chrome.wait_for(f"!document.querySelector('#needs [data-message-id=\"{dario_msg['id']}\"][data-card-index=\"0\"]') && document.querySelector('#tab-questions')?.textContent === '?3'", timeout=8)
+      self.assertEqual(chrome.eval("document.activeElement?.querySelector('.needs-name')?.textContent"), 'Muted ask 2')
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+    # Guest isolation: guest sees '?' only on cards permitted for that guest, never owner-only cards, and no Needs you.
+    fixture = self.board.seed_guests()
+    shared_cid = fixture['task']['conversation_id']
+    proxy = QAProxy(self.board, browser_auth=True)
+    self.addCleanup(proxy.close)
+    chrome = Chrome().open_page(1440, 900)
+    self.addCleanup(chrome.close)
+    chrome.send('Page.addScriptToEvaluateOnNewDocument', {'source': """
+      window.gNotices = []; window.bg = true;
+      Object.defineProperty(document, 'hidden', {get: () => window.bg});
+      Object.defineProperty(document, 'visibilityState', {get: () => window.bg ? 'hidden' : 'visible'});
+      window.Notification = class {
+        static get permission() { return 'granted'; }
+        constructor(title, opts) { this.title = title; Object.assign(this, opts); gNotices.push(this); }
+        close() {}
+      };
+    """})
+    chrome.navigate(proxy.base + '/guest')
+    chrome.wait_for("!document.querySelector('#login').hidden && document.activeElement.matches('#login-form input')", timeout=8)
+    self.board_signin(chrome, 'alice')
+    chrome.wait_for("!!document.querySelector('#live.on')", timeout=8)
+    chrome.eval("S.view.notify = true; saveView();")
+    # Post both an owner-only card and a guest-permitted card in Alice's shared task chat.
+    owner_only = gem.call('POST', f'/api/v1/conversations/{shared_cid}/messages', {'body':
+      '```lyra-questions\n' + json.dumps({'title': 'Secret owner card', 'questions': [{'id': 's1', 'label': 'Owner?'}]}) + '\n```'})['message']
+    guest_open = gem.call('POST', f'/api/v1/conversations/{shared_cid}/messages', {'body':
+      '```lyra-questions\n' + json.dumps({'title': 'Guest card', 'can_answer': 'guests', 'questions': [{'id': 'g1', 'label': 'Guest?'}]}) + '\n```'})['message']
+    chrome.wait_for(f"!!document.querySelector('.conv-row[data-conv-id=\"{shared_cid}\"] .question-badge') && gNotices.some(n => n.tag === 'lyra-q-{guest_open['id']}-0')", timeout=8)
+    self.assertEqual(chrome.eval(f"document.querySelector('.conv-row[data-conv-id=\"{shared_cid}\"] .question-badge').getAttribute('aria-label')"), '1 open question')
+    self.assertFalse(chrome.eval("!!document.getElementById('tab-questions') || !!document.getElementById('needs')"))
+    self.assertFalse(chrome.eval(f"gNotices.some(n => n.tag === 'lyra-q-{owner_only['id']}-0')"))
+
 
 if __name__ == '__main__':
   unittest.main()

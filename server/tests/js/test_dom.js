@@ -971,4 +971,31 @@
     var both = R.tools({ canReact: true, menu: true, emoji: UP });
     assert.deep(Array.prototype.map.call(both.querySelectorAll('button'), function (b) { return b.getAttribute('data-act'); }), ['react', 'more']);
   });
+
+  test('dom markdown: question cards are programmatically focusable with sequential data-q-index', function () {
+    var src = [
+      '```lyra-questions',
+      JSON.stringify({ title: 'First card', questions: [{ id: 'q1', label: 'Notes?' }] }),
+      '```',
+      '',
+      '```lyra-questions',
+      JSON.stringify({ title: 'Second card', questions: [{ id: 'q2', label: 'Choice?', type: 'choice', options: ['A', 'B'] }] }),
+      '```',
+    ].join('\n');
+    var root = document.createElement('div');
+    document.body.appendChild(root);
+    try {
+      M.renderInto(root, src, { questions: function () { return { state: 'active' }; } });
+      var cards = root.querySelectorAll('.md-q');
+      assert.eq(cards.length, 2);
+      assert.eq(cards[0].getAttribute('data-q-index'), '0');
+      assert.eq(cards[1].getAttribute('data-q-index'), '1');
+      assert.eq(cards[0].getAttribute('tabindex'), '-1');
+      assert.eq(cards[1].getAttribute('tabindex'), '-1');
+      cards[1].focus();
+      assert.eq(document.activeElement, cards[1], 'focus lands on card container, not an input control');
+    } finally {
+      root.remove();
+    }
+  });
 })();

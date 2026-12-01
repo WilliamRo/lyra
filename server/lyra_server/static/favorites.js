@@ -40,6 +40,17 @@ window.LyraFavorites = function mountFavorites(options) {
     const node = element('span','fav-foot'); node.dataset.favFoot = key('message', id);
     node.append(glyph(), 'Starred'); node.hidden = !isOn(node.dataset.favFoot); return node;
   }
+  function paintQuestionBadge(badgeEl, count) {
+    const n = Number(count) || 0;
+    badgeEl.hidden = !n;
+    badgeEl.textContent = '';
+    if (!n) { badgeEl.removeAttribute('aria-label'); badgeEl.removeAttribute('title'); return; }
+    const label = window.LyraBoard.questionBadgeLabel(n);
+    badgeEl.setAttribute('aria-label', label);
+    badgeEl.title = label;
+    badgeEl.append(element('span', '', window.LyraBoard.questionBadgeText(n)));
+    badgeEl.firstChild.setAttribute('aria-hidden', 'true');
+  }
   function paint() {
     const displayed = new Set(active);
     pending.forEach((write,k) => write.desired ? displayed.add(k) : displayed.delete(k));
@@ -47,6 +58,13 @@ window.LyraFavorites = function mountFavorites(options) {
     opener.setAttribute('aria-label', displayed.size ? 'Favorites (' + displayed.size + ')' : 'Favorites');
     document.querySelectorAll('.fav-btn').forEach(paintButton);
     document.querySelectorAll('[data-fav-foot]').forEach(n => { n.hidden = !isOn(n.dataset.favFoot); });
+    if (options.openQuestions) {
+      for (const row of list.children) {
+        const qb = row.querySelector('[data-fav-q]');
+        const entry = items.get(row.dataset.favRow);
+        if (qb && entry) paintQuestionBadge(qb, options.openQuestions(entry));
+      }
+    }
   }
   function report(err) {
     options.error((err.status === 404 ? '404 · ' : '') + (err.message || 'Favorites unavailable.'));
@@ -120,7 +138,11 @@ window.LyraFavorites = function mountFavorites(options) {
       try { dialog.close(); await options.jump(f); requestAnimationFrame(() => opener.focus({preventScroll:true})); }
       catch (err) { report(err); }
     };
-    row.append(main,button(type,id,title));
+    const qb = element('span', 'count-badge is-needs question-badge');
+    qb.setAttribute('role', 'img');
+    qb.dataset.favQ = key(type, id);
+    paintQuestionBadge(qb, options.openQuestions ? options.openQuestions(f) : 0);
+    row.append(main, qb, button(type,id,title));
     return row;
   }
   function render() {
@@ -167,5 +189,5 @@ window.LyraFavorites = function mountFavorites(options) {
     ++session; ++reads; active.clear(); pending.clear(); undo.clear(); items.clear();
     if (dialog.open) dialog.close(); paint();
   }
-  return {button,foot,snapshot,refresh,toggle,reset,has:(type,id) => isOn(key(type,id))};
+  return {button,foot,snapshot,refresh,paint,toggle,reset,has:(type,id) => isOn(key(type,id))};
 };

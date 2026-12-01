@@ -223,6 +223,7 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
   border-radius: var(--r-pill); background: var(--accent); color: var(--accent-text); font-size: .7rem; font-weight: 700;
   font-variant-numeric: tabular-nums; }
 .count-badge.is-needs { background: var(--warn); color: light-dark(#ffffff, #202124); }
+.count-badge.question-badge { font-weight: 800; white-space: nowrap; }
 .count-badge.mention-badge { background: var(--card); color: var(--text); border: 1px solid var(--accent); white-space: nowrap; }
 .conv-counts { display: inline-flex; align-items: center; gap: .25rem; }
 /* Scroll containers are also containing blocks: an absolutely positioned descendant (a visually
@@ -403,10 +404,17 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
   text-align: left; padding: .35rem .45rem; border-radius: 8px; background: var(--card); border: 1px solid var(--line);
   min-height: 48px; }
 .needs-item:hover { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); }
+.needs-item[aria-current="true"] { border-color: color-mix(in srgb, var(--warn) 60%, var(--line));
+  box-shadow: inset 3px 0 0 var(--warn); }
+.needs-q-disc { flex: none; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center;
+  background: var(--warn); color: light-dark(#ffffff, #202124); font-weight: 800; font-size: .88rem; line-height: 1; }
 .needs-text { min-width: 0; display: grid; }
 .needs-name { font-weight: 650; font-size: .88rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .needs-why { font-size: .76rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .needs-item .ago { font-size: .72rem; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.needs-more { width: 100%; text-align: left; padding: .35rem .55rem; min-height: 36px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--warn); font-size: .82rem; font-weight: 600; cursor: pointer; }
+.needs-more:hover { background: color-mix(in srgb, var(--warn) 10%, transparent); }
 
 /* Overflow discipline: nothing inside a rail, card or row may cross its container or a divider. */
 .rail-card > *, .rail-title > *, .agent-row > *, .agent-main > *, .agent-text > *, .needs-item > *, .list-row > *,
@@ -1455,6 +1463,7 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
   .conv-expand { height: 44px; min-width: 44px; justify-content: center; }
   .av-swatch { width: 44px; height: 44px; }
   .conv-more { min-height: 44px; }
+  .needs-more { min-height: 44px; }
   .load-earlier, .latest-pill { min-height: 44px; }
   .quote { display: flex; align-items: center; min-height: 36px; }
   .quote-text { flex: 1; }
@@ -1534,6 +1543,7 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
 .fav-row:hover { background: var(--hover); border-radius: 8px; }
 #fav-list { max-height: 54dvh; overflow: auto; margin-top: 12px; }
 .fav-row { display: flex; align-items: center; gap: 4px; border-bottom: 1px solid var(--line); }
+.fav-row .question-badge { flex: none; }
 .fav-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; text-align: left;
   border: 0; background: transparent; color: var(--text); padding: 9px 4px; }
 .fav-copy { min-width: 0; display: grid; gap: 2px; }

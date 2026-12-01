@@ -139,6 +139,11 @@ ol.md-list > li::marker { font-weight: 600; font-variant-numeric: tabular-nums; 
 /* Question card (```lyra-questions): numbered rows, pill choices, one understated primary action. */
 .md-q { margin: .25em 0 .6em; border: 1px solid var(--line, #e2e5ea); border-radius: 10px; overflow: hidden;
   background: color-mix(in srgb, var(--bg, #f6f7f9) 40%, var(--card, #fff)); }
+.md-q:focus-visible { outline: 2px solid var(--focus, #155ec4); outline-offset: 2px; }
+.md-q.is-jump-target { animation: lyra-jump-pulse 1.8s ease-out both; animation-delay: var(--jump-delay, 0ms); }
+@media (prefers-reduced-motion: reduce) {
+  .md-q.is-jump-target { animation: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent, #155ec4) 35%, transparent); }
+}
 .md-q-head { display: flex; align-items: baseline; justify-content: space-between; gap: .6em; padding: .5em .8em .45em;
   border-bottom: 1px solid var(--line, #e2e5ea); }
 .md-q-title { min-width: 0; font-weight: 650; line-height: 1.3; overflow-wrap: anywhere; }

@@ -983,6 +983,7 @@
     var seq = ++qSeq;
     var card = el(doc, 'section', 'md-q is-' + state);
     card.setAttribute('data-q-index', String(index));
+    card.setAttribute('tabindex', '-1');
     card.setAttribute('aria-labelledby', 'mdq-' + seq + '-title');
     var head = el(doc, 'div', 'md-q-head');
     var title = el(doc, 'span', 'md-q-title');

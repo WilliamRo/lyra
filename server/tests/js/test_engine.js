@@ -1588,4 +1588,80 @@
     var capPaths = LB.historyTextParts('Branches Claude/task46, Gem/lyra, and @scope/pkg stay plain text.', fencePeople);
     assert.ok(capPaths.every(function (p) { return p.type === 'text'; }), 'capitalized repo/branch names and @scope/pkg stay protected');
   });
+
+  test('board: Task #67 pending-question helpers, rollups, partial-fence excerpt, and step-through', function () {
+    assert.eq(LB.plainExcerpt('Before I start:\n\n```lyra-q'), 'Before I start:', 'partial opener stripped');
+    assert.eq(LB.plainExcerpt('Heads up ```lyra-question…'), 'Heads up', 'partial opener with ellipsis stripped');
+    assert.eq(LB.plainExcerpt('Note ```l...'), 'Note', 'short partial fence with dots stripped');
+    assert.eq(LB.plainExcerpt('Real block:\n```js\nconst x = 1;\n```\nthen next'), 'Real block: ```js const x = 1; ``` then next',
+      'earlier complete code fence is kept intact');
+    assert.eq(LB.plainExcerpt('Asking:\n```lyra-questions\n{"title":"Release"}\n```'), 'Asking: [Questions: Release]',
+      'full question fence still summarizes cleanly');
+
+    var dmQ = {
+      message_id: 42, card_index: 0, conversation_id: 9, conversation_kind: 'owner_agent',
+      conversation_title: null, title: 'Release branch', question_count: 1,
+      created_at: 1000, asker: { id: 4, handle: 'codex', display_name: 'Codex' },
+    };
+    var taskQ = {
+      message_id: 55, card_index: 1, conversation_id: 12, conversation_kind: 'task',
+      conversation_title: 'CSP style-src-attr', title: 'CSP rollout', question_count: 3,
+      created_at: 820, asker: { id: 7, handle: 'gem', display_name: 'Gem' },
+    };
+    var untitledQ = {
+      message_id: 60, card_index: 0, conversation_id: 12, conversation_kind: 'task',
+      conversation_title: 'CSP style-src-attr', title: '', question_count: 2,
+      created_at: 900, asker: { id: 7, handle: 'gem', display_name: 'Gem' },
+    };
+    assert.eq(LB.questionKey(taskQ), 'q:55:1');
+    assert.eq(LB.questionTag(taskQ), 'lyra-q-55-1');
+    assert.eq(LB.questionBadgeText(0), '');
+    assert.eq(LB.questionBadgeText(1), '?');
+    assert.eq(LB.questionBadgeText(3), '?3');
+    assert.eq(LB.questionBadgeLabel(1), '1 open question');
+    assert.eq(LB.questionBadgeLabel(3), '3 open questions');
+    assert.eq(LB.questionSubline(dmQ), 'Codex, direct message, 1 question');
+    assert.eq(LB.questionSubline(taskQ), 'Gem in CSP style-src-attr, 3 questions');
+    assert.eq(LB.questionRowLabel(taskQ, 1060), 'Question from Gem: CSP rollout, 3 questions, waiting 4 minutes');
+    assert.deep(LB.questionNotifyContent(taskQ), {
+      title: 'Question for you: CSP rollout',
+      body: 'Gem in CSP style-src-attr, 3 questions',
+      tag: 'lyra-q-55-1',
+    });
+    assert.deep(LB.questionNotifyContent(untitledQ), {
+      title: 'Question for you',
+      body: 'CSP style-src-attr',
+      tag: 'lyra-q-60-0',
+    });
+    assert.eq(LB.ownerOpenQuestions({ kind: 'agent_agent', open_questions: 4 }), 0);
+    assert.eq(LB.ownerOpenQuestions({ kind: 'task', open_questions: 2 }), 2);
+    assert.eq(LB.unreadRowLabel('Route audit', 2, 1, 2), 'Route audit, 2 unread, 1 mention of you, 2 open questions');
+
+    // Collapsed project rolls up open_questions from its active task chats.
+    var tree = LB.projectTree([
+      { id: 100, kind: 'project', open_questions: 1, unread_count: 0 },
+      { id: 101, kind: 'task', open_questions: 2, unread_count: 0 },
+      { id: 102, kind: 'task', open_questions: 1, unread_count: 0 },
+    ], [
+      { id: 1, status: 'active', conversation_id: 100, tasks: [
+        { id: 11, status: 'in_progress', conversation_id: 101 },
+        { id: 12, status: 'open', conversation_id: 102 },
+      ] },
+    ]);
+    assert.eq(tree.nodes[0].taskQuestions, 3, 'task question count summed on project node');
+
+    // N step-through keys two open cards in the same chat separately and restarts cleanly if removed.
+    var keys = ['q:55:0', 'q:55:1', 'a:4'];
+    assert.eq(LB.nextNeedsKey(keys, null, 1), 'q:55:0');
+    assert.eq(LB.nextNeedsKey(keys, null, -1), 'a:4');
+    assert.eq(LB.nextNeedsKey(keys, 'q:55:0', 1), 'q:55:1');
+    assert.eq(LB.nextNeedsKey(keys, 'q:55:1', 1), 'a:4');
+    assert.eq(LB.nextNeedsKey(keys, 'a:4', 1), 'q:55:0');
+    assert.eq(LB.nextNeedsKey(keys, 'q:55:0', -1), 'a:4');
+    assert.eq(LB.nextNeedsKey(keys, 'q:99:0', 1), 'q:55:0');
+
+    // Notification diff: null baseline is silent (reload/resync); Set baseline returns only newly arrived keys.
+    assert.deep(LB.newQuestionItems([dmQ, taskQ], null), []);
+    assert.deep(LB.newQuestionItems([dmQ, taskQ], new Set(['q:42:0'])).map(LB.questionKey), ['q:55:1']);
+  });
 })(typeof window !== 'undefined' ? window : globalThis);

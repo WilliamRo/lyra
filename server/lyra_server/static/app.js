@@ -53,8 +53,10 @@ const S = {
   cache: new Map(),
   modelDraft: {}, modelNote: {}, modelBusy: {},
   pending: { board: false, convs: false, conv: false, timer: null }, receiptNodes: new Map(),
-  qs: { items: [], all: [], sel: 0 }, needs: [], needsKeys: null, failed: new Map(), notifyConvs: new Map(),
+  qs: { items: [], all: [], sel: 0 }, needs: [], needsKeys: null, needsKey: null, failed: new Map(), notifyConvs: new Map(),
   noticeWatermarks: new Map(), noticeEpoch: 0, noticeSeeded: false, noticeDrain: Promise.resolve(),
+  questions: [], questionKeys: null, questionsExpanded: false, currentQuestionKey: null,
+  questionFetch: { seq: 0, committed: 0, timer: null, pendingNotify: false },
   audio: null, menuHost: null, seenEventId: null, session: new AbortController(), pendingUploads: new Map(),
   resync: { pending: false, inflight: false, again: false, attempt: 0, timer: null, latest: null, dirty: null },
   // Snapshot versions: a read takes a number when it starts and commits only if no newer read of
@@ -70,8 +72,8 @@ const S = {
     error: '', timer: null },
   // Stage 4F: the open thread holds one contiguous window of its history (see freshWindow).
   win: null,
-  // The message a jump landed on: highlighted briefly, even across a re-render.
-  jump: { id: null, at: 0, seq: 0 },
+  // The message (and optional question card) a jump landed on: highlighted briefly, even across a re-render.
+  jump: { id: null, cardIndex: null, at: 0, seq: 0 },
   // In-thread search ("Search chat").
   ts: { open: false, q: '', results: [], sel: 0, seq: 0, timer: null, loading: false, error: '', shown: false, abort: null },
   // Stage 5E reactions, per message id: writes (Map emoji -> { desired, sent, settled }: one request in
@@ -388,7 +390,9 @@ function showLogin(ended = false) {
   for (const d of document.querySelectorAll('dialog[open]')) d.close();
   S.role = null; S.me = null; delete document.body.dataset.role;
   S.lastEventId = S.seenEventId = null; S.board = S.conv = S.msgsConvId = S.replyTo = null;
-  S.msgs = []; S.convs = []; S.staged = []; S.optimistic = []; S.needs = []; S.needsKeys = null;
+  S.msgs = []; S.convs = []; S.staged = []; S.optimistic = []; S.needs = []; S.needsKeys = null; S.needsKey = null;
+  S.questions = []; S.questionKeys = null; S.questionsExpanded = false; S.currentQuestionKey = null;
+  clearTimeout(S.questionFetch.timer); S.questionFetch.timer = null; S.questionFetch.pendingNotify = false;
   S.navigation++; S.win = freshWindow(S.win.gen + 1); S.qcards.clear(); resetNoticeStream(); S.noticeWatermarks.clear();
   for (const id of ['messages','conv-list','projects','roster-groups','conv-header','guest-identity']) clear($(id));
   $('compose-body').value = '';
@@ -433,7 +437,7 @@ async function boot() {
       $('guest-identity').replaceChildren(avatar(S.me, 'xs'), h('span', { class: 'me-name', text: name }), h('span', { class: 'pill info', text: 'Guest' }));
     }
     if (isGuest()) {
-      const selectors = ['.tab-agents', '.tab[data-tab=senate]', '.tab[data-tab=guests]', '#pane-agents',
+      const selectors = ['.tab-agents', '#tab-questions', '.tab[data-tab=senate]', '.tab[data-tab=guests]', '#pane-agents',
         '#pane-senate', '#pane-guests', '#sidebar-toggle', '#notifyToggle', '#notify-menu', '#notify-status', '#conv-menu', '#agent-menu',
         '#host-menu', '#compose-mode', '#compose-mode-static'];
       for (const node of document.querySelectorAll(selectors.join(','))) ownerControls.append(node);
@@ -785,6 +789,27 @@ $('sidebar-toggle').addEventListener('click', toggleSidebar);
 function passiveRead(path, passive = true) {
   return isGuest() && passive ? path + (path.includes('?') ? '&' : '?') + 'passive=1' : path;
 }
+function syncConvOpenQuestions() {
+  const counts = new Map();
+  for (const q of S.questions) counts.set(q.conversation_id, (counts.get(q.conversation_id) || 0) + 1);
+  for (const c of S.convs) c.open_questions = counts.get(c.id) || 0;
+}
+
+function applyQuestions(list, opts) {
+  const o = opts || {};
+  const prevKeys = S.questionKeys;
+  const next = Array.isArray(list) ? list : [];
+  const nextKeys = new Set(next.map(B.questionKey));
+  S.questions = next;
+  if (o.updateBaseline !== false || prevKeys == null) S.questionKeys = nextKeys;
+  if (S.currentQuestionKey && !nextKeys.has(S.currentQuestionKey)) S.currentQuestionKey = null;
+  syncConvOpenQuestions();
+  if (o.allowNotify && !S.resync.pending && prevKeys != null) {
+    const added = B.newQuestionItems(next, prevKeys);
+    if (added.length) notifyOpenQuestions(added);
+  }
+}
+
 async function loadBoard(passive = false) {
   const v = S.snap.board;
   const seq = ++v.started;
@@ -792,6 +817,14 @@ async function loadBoard(passive = false) {
   if (seq <= v.committed) return false;
   v.committed = seq;
   S.board = board;
+  if (Array.isArray(board.questions_open)) {
+    const resetBaseline = S.questionKeys == null || S.resync.pending;
+    if (resetBaseline) {
+      S.questionFetch.pendingNotify = false;
+      S.questionFetch.committed = ++S.questionFetch.seq;
+    }
+    applyQuestions(board.questions_open, { allowNotify: false, updateBaseline: resetBaseline });
+  }
   favorites.snapshot(board.favorites);
   if (MOD.av && MOD.av.setRoleBadges) MOD.av.setRoleBadges(board.role_badges);
   if (S.lastEventId == null && board.last_event_id != null) S.lastEventId = String(board.last_event_id);
@@ -805,12 +838,44 @@ async function loadConvs(passive = false) {
   if (seq <= v.committed) return false;
   v.committed = seq;
   S.convs = r.conversations || [];
+  if (S.questionKeys != null) syncConvOpenQuestions();
   if (isGuest()) {
     const allowed = new Set(S.convs.map(c => c.id));
     for (const id of S.cache.keys()) if (!allowed.has(id)) S.cache.delete(id);
     if (S.conv && !allowed.has(S.conv.id)) closeUnsharedChat();
   }
   return true;
+}
+
+async function loadQuestions(opts) {
+  const o = opts || {};
+  const seq = ++S.questionFetch.seq;
+  const r = await api('GET', passiveRead('/api/v1/questions/open', o.passive !== false));
+  if (seq <= S.questionFetch.committed) return false;
+  S.questionFetch.committed = seq;
+  applyQuestions(r.questions || [], { allowNotify: !!o.notify });
+  if (!o.quiet) {
+    if (!isGuest()) { renderNeeds(); renderTitle(); }
+    renderConvList();
+    if ($('fav-dialog').open) favorites.paint();
+  }
+  return true;
+}
+
+function scheduleQuestions(opts) {
+  const r = S.resync;
+  if (r.pending) {
+    const d = r.dirty || (r.dirty = { board: false, convs: false, conv: false, questions: false });
+    d.questions = true;
+    return;
+  }
+  if (opts && opts.notify) S.questionFetch.pendingNotify = true;
+  clearTimeout(S.questionFetch.timer);
+  S.questionFetch.timer = setTimeout(() => {
+    const allow = S.questionFetch.pendingNotify;
+    S.questionFetch.pendingNotify = false;
+    loadQuestions({ notify: allow, passive: true }).catch(() => {});
+  }, 250);
 }
 
 async function refreshAll(initial) {
@@ -820,6 +885,7 @@ async function refreshAll(initial) {
   await loadBoard(!initial);
   await loadConvs(!initial);
   const cutoff = S.convs.map(c => [c.id, c.last?.id || 0]);
+  if (!initial) await loadQuestions({ notify: false, passive: true, quiet: true });
   if (initial || !S.view) {
     loadView();
     if (isGuest() && initial) {
@@ -899,11 +965,16 @@ function projectFacesKey() {
 
 async function refreshWanted(want, propagate) {
   const faces = projectFacesKey();
-  const [gotBoard, gotConvs] = await Promise.all([want.board ? loadBoard(true) : false, want.convs ? loadConvs(true) : false]);
+  const [gotBoard, gotConvs, gotQuestions] = await Promise.all([
+    want.board ? loadBoard(true) : false,
+    want.convs ? loadConvs(true) : false,
+    want.questions ? loadQuestions({ notify: false, passive: true, quiet: true }) : false,
+  ]);
+  if (gotBoard || gotConvs || gotQuestions) syncConvOpenQuestions();
   if (gotBoard || gotConvs) renderProjects();
   if (gotBoard) { renderSenate(); paintProjectAvatarRow(); }
   // Project chat rows show the project's avatar and name from the board: a board-only reload repaints them.
-  if (gotConvs || (gotBoard && projectFacesKey() !== faces)) renderConvList();
+  if (gotConvs || gotQuestions || (gotBoard && projectFacesKey() !== faces)) renderConvList();
   if (want.convs && !S.resync.pending) await notifyNewMessages();
   if (gotBoard || gotConvs) applyPrincipals();
   if (gotConvs && syncOpenConv()) {
@@ -911,8 +982,9 @@ async function refreshWanted(want, propagate) {
     renderComposer();
     if (S.mention.open) updateMention();
   }
-  if (S.board && (gotBoard || gotConvs)) renderAgents();
-  if (gotBoard || gotConvs) renderTitle();
+  if (S.board && (gotBoard || gotConvs || gotQuestions)) renderAgents();
+  if (gotBoard || gotConvs || gotQuestions) renderTitle();
+  if (gotQuestions && $('fav-dialog').open) favorites.paint();
   if ((want.conv || want.board) && S.conv && S.conv.id) await reloadConv({ propagate, passive: true });
   else if (gotBoard && S.conv) { renderThreadHeader(); renderComposer(); }
 }
@@ -921,10 +993,11 @@ async function refreshWanted(want, propagate) {
 function invalidate(flags) {
   const r = S.resync;
   if (r.pending) {
-    const d = r.dirty || (r.dirty = { board: false, convs: false, conv: false });
+    const d = r.dirty || (r.dirty = { board: false, convs: false, conv: false, questions: false });
     d.board = d.board || !!flags.board;
     d.convs = d.convs || !!flags.convs;
     d.conv = d.conv || !!flags.conv;
+    d.questions = d.questions || !!flags.questions;
     return;
   }
   schedule(flags);
@@ -933,7 +1006,7 @@ function invalidate(flags) {
 // --- SSE: cursor seeded from /board, reset reloads, tick watchdog, reconnect banner --------
 
 const EVENT_TYPES = ['favorite', 'presence', 'principal', 'invite', 'pool', 'host', 'project', 'message', 'message_state',
-  'message_progress', 'reaction', 'conversation', 'server', 'role_policy', 'role_badge', 'reset', 'tick'];
+  'message_progress', 'reaction', 'question', 'conversation', 'server', 'role_policy', 'role_badge', 'reset', 'tick'];
 
 function stopEvents() {
   if (S.es) { S.es.close(); S.es = null; }
@@ -963,7 +1036,7 @@ function connectEvents() {
   es.onerror = () => dropConnection(es);      // also covers failures before the stream ever opened
   if (isGuest()) {
     es.addEventListener('signed-out', () => { if (es === S.es) showLogin(true); });
-    es.addEventListener('workspace', () => { if (es === S.es) invalidate({board:true, convs:true, conv:true}); });
+    es.addEventListener('workspace', () => { if (es === S.es) { invalidate({board:true, convs:true, conv:true}); scheduleQuestions({ notify: false }); } });
     es.addEventListener('task_history', ev => { if (es === S.es) onEvent('project', ev); });
   }
   for (const t of EVENT_TYPES) es.addEventListener(t, (ev) => { if (es === S.es) onEvent(t, ev); });
@@ -1075,6 +1148,10 @@ function onEvent(type, ev) {
       break;
     case 'message_progress': invalidate({ conv: inConv, board: true }); break;
     case 'favorite': favorites.refresh(); break;
+    case 'question':
+      scheduleQuestions({ notify: d.op === 'open' });
+      invalidate({ convs: true });
+      break;
     case 'reaction': onReactionEvent(d); break;           // one message's pills; the board is unchanged
     case 'project': invalidate({ board: true }); historyEvent(d); break;   // cards, and an open task timeline
     case 'conversation': invalidate({ convs: true }); break;
@@ -1284,14 +1361,24 @@ function chime() {
 
 function isMuted(agentId) { return S.view.mutedAgentIds.includes(agentId); }
 
-function notify(title, body, tag, onOpen) {
+function notify(title, body, tag, onOpen, opts) {
   if (!S.view.notify || !document.hidden || !notifySupported() || Notification.permission !== 'granted') return false;
   try {
     const n = new Notification(title, { body, tag, icon: '/static/favicon.svg', silent: true });
     n.onclick = () => { window.focus(); n.close(); if (onOpen) onOpen(); };
   } catch (_e) { return false; }
-  chime();
+  if (!opts || opts.chime !== false) chime();
   return true;
+}
+
+function notifyOpenQuestions(items) {
+  if (!S.view || !S.view.notify || !document.hidden || !notifySupported() || Notification.permission !== 'granted') return;
+  let chimed = false;
+  for (const q of (items || [])) {
+    if (!isGuest() && q.asker && isMuted(q.asker.id)) continue;
+    const msg = B.questionNotifyContent(q);
+    if (notify(msg.title, msg.body, msg.tag, () => jumpToQuestion(q), { chime: !chimed })) chimed = true;
+  }
 }
 
 function resetNoticeStream() {
@@ -2173,21 +2260,79 @@ function computeNeeds() {
 }
 
 function renderNeeds() {
-  const box = clear($('needs'));
-  const items = S.needs;
-  box.hidden = !items.length;
-  if (!items.length) return;
+  if (isGuest()) return;
+  const box = $('needs');
+  const ae = document.activeElement;
+  const hadFocus = !!(ae && box.contains(ae));
+  const prevKey = hadFocus && ae.dataset ? ae.dataset.needsKey : null;
+  const wasMore = !!(hadFocus && ae.classList && ae.classList.contains('needs-more'));
+  const prevIdx = prevKey ? Array.from(box.querySelectorAll('.needs-item')).indexOf(ae) : -1;
+  clear(box);
+  const qItems = S.questions || [];
+  const aItems = S.needs || [];
+  const total = qItems.length + aItems.length;
+  if (qItems.length <= 3) S.questionsExpanded = false;
+  box.hidden = !total;
+  if (!total) {
+    if (hadFocus) {
+      const head = $('agents-title');
+      head.tabIndex = -1;
+      head.focus({ preventScroll: true });
+    }
+    return;
+  }
   box.append(h('div', { class: 'needs-head' },
-    h('h3', { id: 'needs-title' }, `Needs you (${items.length})`),
+    h('h3', { id: 'needs-title', tabindex: '-1' }, `Needs you (${total})`),
     h('span', { class: 'muted note', text: 'N to step through' })));
-  for (const n of items) {
-    box.append(h('button', { type: 'button', class: 'needs-item', 'data-agent-id': n.agent.id, 'data-kind': n.kind,
+  const shownQ = S.questionsExpanded || qItems.length <= 3 ? qItems : qItems.slice(0, 3);
+  const hiddenQ = qItems.length - shownQ.length;
+  const t = now();
+  for (const q of shownQ) {
+    const key = B.questionKey(q);
+    const label = B.questionRowLabel(q, t);
+    const current = S.currentQuestionKey === key;
+    box.append(h('button', { type: 'button', class: 'needs-item needs-question',
+      'data-needs-key': key, 'data-message-id': q.message_id, 'data-card-index': q.card_index,
+      'aria-current': current ? 'true' : null, 'aria-label': label, title: label,
+      onclick: () => jumpToQuestion(q) },
+      h('span', { class: 'needs-q-disc', 'aria-hidden': 'true', text: '?' }),
+      h('span', { class: 'needs-text' },
+        h('span', { class: 'needs-name', text: q.title || 'Questions' }),
+        h('span', { class: 'needs-why', text: B.questionSubline(q) })),
+      q.created_at ? agoNode(q.created_at) : null));
+  }
+  if (hiddenQ > 0) {
+    box.append(h('button', { type: 'button', class: 'needs-more',
+      onclick: () => {
+        S.questionsExpanded = true;
+        renderNeeds();
+        const fourth = $('needs').querySelectorAll('.needs-question')[3];
+        if (fourth) fourth.focus({ preventScroll: true });
+      } }, `Show ${hiddenQ} more question${hiddenQ === 1 ? '' : 's'}`));
+  }
+  for (const n of aItems) {
+    const key = `a:${n.agent.id}`;
+    box.append(h('button', { type: 'button', class: 'needs-item',
+      'data-needs-key': key, 'data-agent-id': n.agent.id, 'data-kind': n.kind,
       'data-kinds': n.kinds.join(' '), title: `${n.agent.display_name}: ${n.why}`,
-      onclick: () => openWith(n.agent) },
+      onclick: () => { S.needsKey = key; S.currentQuestionKey = null; renderNeeds(); openWith(n.agent); } },
       avatar(n.agent, 'sm'),
       h('span', { class: 'needs-text' }, h('span', { class: 'needs-name', text: n.agent.display_name }),
         h('span', { class: 'needs-why', text: n.why })),
       n.since ? agoNode(n.since) : null));
+  }
+  if (hadFocus) {
+    if (prevKey) {
+      const same = box.querySelector(`.needs-item[data-needs-key="${CSS.escape(prevKey)}"]`);
+      if (same) same.focus({ preventScroll: true });
+      else {
+        const rows = box.querySelectorAll('.needs-item');
+        const next = prevIdx >= 0 && prevIdx < rows.length ? rows[prevIdx] : $('needs-title');
+        if (next) next.focus({ preventScroll: true });
+      }
+    } else if (wasMore) {
+      (box.querySelector('.needs-more') || $('needs-title')).focus({ preventScroll: true });
+    }
   }
 }
 
@@ -2838,14 +2983,28 @@ function setMentionBadge(el, count) {
   return el;
 }
 
+function setQuestionBadge(el, count) {
+  if (!el) return el;
+  el.hidden = !count;
+  const label = count ? B.questionBadgeLabel(count) : '';
+  el.title = label;
+  el.setAttribute('aria-label', label);
+  el.setAttribute('role', 'img');
+  clear(el);
+  if (count) el.append(h('span', { 'aria-hidden': 'true', text: B.questionBadgeText(count) }));
+  return el;
+}
+
 function renderTitle() {
   const unread = S.convs.reduce((n, c) => n + B.ownerUnread(c, S.view), 0);     // agent-to-agent never counts
-  const needs = S.needs.length;
+  const openQ = isGuest() ? 0 : (S.questions || []).length;
+  const needs = S.needs.length + openQ;
   const badge = $('tab-unread');
   badge.hidden = !unread;
   badge.textContent = unread > 99 ? '99+' : String(unread);
   badge.setAttribute('aria-label', `${unread} unread`);
   setMentionBadge($('tab-mentions'), S.convs.reduce((n, c) => n + (c.unread_mention_count || 0), 0));
+  setQuestionBadge($('tab-questions'), openQ);
   const nb = $('tab-needs');
   nb.hidden = !needs;
   nb.textContent = String(needs);
@@ -2875,6 +3034,7 @@ function convRow(c, opts) {
   const consul = c.kind === 'owner_agent' && agents.some((m) => m.role === 'consul');
   const active = S.conv && S.conv.id === c.id;
   const unread = B.ownerUnread(c, S.view);
+  const qCount = B.ownerOpenQuestions(c) + (node && !projectExpanded(node) ? (node.taskQuestions || 0) : 0);
   const lead = c.kind === 'project' ? projectAvatar(convProject(c), 'md')
     : group ? groupTile(c.kind, o.child ? 'sm' : null) : c.kind === 'agent_agent' && MOD.av ? avatarStack(agents, 'xs')
       : avatar(agents[0] || {}, 'md', { status: null });
@@ -2907,12 +3067,13 @@ function convRow(c, opts) {
       h('span', { class: 'conv-excerpt', text: convExcerpt(c) })),
     h('span', { class: 'conv-meta' },
       h('span', { text: c.last ? shortTime(c.last.created_at) : '' }),
-      quiet ? h('span', { class: 'quiet-unread-dot', role: 'img', title: quietLabel, 'aria-label': quietLabel }) : null,
-      group && !unread && !quiet ? h('span', { class: 'conv-members', title: `${members} member${members === 1 ? '' : 's'}`,
+      quiet && !qCount ? h('span', { class: 'quiet-unread-dot', role: 'img', title: quietLabel, 'aria-label': quietLabel }) : null,
+      group && !unread && !quiet && !qCount ? h('span', { class: 'conv-members', title: `${members} member${members === 1 ? '' : 's'}`,
         'aria-label': `${members} member${members === 1 ? '' : 's'}` }, icon('people', 12), h('span', { class: 'tnum', text: String(members) })) : null,
-      unread ? h('span', { class: 'conv-counts' },
-        h('span', { class: 'count-badge', 'aria-label': `${unread} unread`, text: unread > 99 ? '99+' : String(unread) }),
-        c.unread_mention_count ? setMentionBadge(h('span', { class: 'count-badge mention-badge', role: 'img' }), c.unread_mention_count) : null) : null));
+      unread || qCount ? h('span', { class: 'conv-counts' },
+        qCount ? setQuestionBadge(h('span', { class: 'count-badge is-needs question-badge' }), qCount) : null,
+        unread ? h('span', { class: 'count-badge', 'aria-label': `${unread} unread`, text: unread > 99 ? '99+' : String(unread) }) : null,
+        unread && c.unread_mention_count ? setMentionBadge(h('span', { class: 'count-badge mention-badge', role: 'img' }), c.unread_mention_count) : null) : null));
   if (group) main.title = `${groupKindLabel(c.kind)} chat, ${members} member${members === 1 ? '' : 's'}`;
   const pin = isGuest() ? null : h('button', { type: 'button', class: 'conv-pin quiet', 'aria-pressed': String(!!c.pinned),
     'aria-label': (c.pinned ? 'Unpin ' : 'Pin ') + convTitle(c), title: c.pinned ? 'Unpin conversation' : 'Pin conversation',
@@ -2971,9 +3132,12 @@ function expandToggle(node) {
   const n = node.total;
   const unread = !open && node.unread;
   const mentions = !open && node.mentions;
+  const questions = !open && (node.taskQuestions || 0);
   return h('button', { type: 'button', class: 'conv-expand quiet' + (unread ? ' has-unread' : ''),
     'aria-expanded': String(open), 'aria-controls': `conv-kids-${node.conv.id}`,
-    'aria-label': `${open ? 'Hide' : 'Show'} ${n} task chat${n === 1 ? '' : 's'} in ${name}` + (unread ? `, ${node.unread} unread` : '')
+    'aria-label': `${open ? 'Hide' : 'Show'} ${n} task chat${n === 1 ? '' : 's'} in ${name}`
+      + (questions ? `, ${B.questionBadgeLabel(questions)}` : '')
+      + (unread ? `, ${node.unread} unread` : '')
       + (mentions ? ', ' + mentionLabel(mentions) : ''),
     title: open ? 'Hide task chats (middle-click the project)' : 'Show task chats (middle-click the project)',
     onclick: (ev) => { ev.stopPropagation(); toggleProject(node.project.id); focusExpand(node.conv.id); } },
@@ -3258,14 +3422,16 @@ function renderUnreadMenu(opts) {
   for (const c of list) {
     const unread = B.ownerUnread(c, S.view);
     const mentions = c.unread_mention_count || 0;
+    const questions = B.ownerOpenQuestions(c);
     const title = convTitle(c);
     const excerpt = convExcerpt(c);
     menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item um-row' + (mentions ? ' has-mention' : ''),
-      'data-conv-id': c.id, 'aria-label': B.unreadRowLabel(title, unread, mentions), title: excerpt,
+      'data-conv-id': c.id, 'aria-label': B.unreadRowLabel(title, unread, mentions, questions), title: excerpt,
       onclick: () => openFromUnreadMenu(c.id) },
     h('span', { class: 'um-lead' }, unreadLead(c)),
     h('span', { class: 'um-text' }, h('span', { class: 'um-title clip', text: title }), h('span', { class: 'um-excerpt clip', text: excerpt })),
-    h('span', { class: 'um-counts', 'aria-hidden': 'true' },                // the list's order: count, then "@"
+    h('span', { class: 'um-counts', 'aria-hidden': 'true' },                // the list's order: ?, unread, then "@"
+      questions ? h('span', { class: 'count-badge is-needs question-badge', text: B.questionBadgeText(questions) }) : null,
       h('span', { class: 'count-badge tnum', text: unread > 99 ? '99+' : String(unread) }),
       mentions ? setMentionBadge(h('span', { class: 'count-badge mention-badge' }), mentions) : null)));
   }
@@ -3552,6 +3718,10 @@ function leaveConv() {
 // opts.around: open the conversation on a window centred on that message (a jump), not the newest 25.
 async function openConv(id, opts) {
   const o = opts || {};
+  if (o.user && o.cardIndex == null && S.currentQuestionKey) {
+    S.currentQuestionKey = null;
+    if (!isGuest()) renderNeeds();
+  }
   const meta = S.convs.find((c) => c.id === id);
   const mention = o.mentionId ?? (o.user && o.around == null && meta ? meta.first_unread_mention_id : null);
   const around = o.around != null ? o.around : mention;
@@ -3599,7 +3769,7 @@ async function openConv(id, opts) {
   if (o.user && !mqWide.matches && S.view.mobileChatView !== 'thread') { S.view.mobileChatView = 'thread'; saveView(); }
   // Start the jump before showing the tab: a cached or previously visible tail cannot clear the mention.
   if (o.user) S.conv.mentionReadLimit = mention;
-  const jump = around != null ? loadWindow(B.aroundQuery(around), { jumpTo: around, propagate: !!o.propagate }) : null;
+  const jump = around != null ? loadWindow(B.aroundQuery(around), { jumpTo: around, cardIndex: o.cardIndex, propagate: !!o.propagate }) : null;
   if (o.user) setTab('chats');
   renderTabs();
   renderConvList();
@@ -3684,7 +3854,7 @@ async function loadWindow(query, opts) {
     S.msgs = freshReactions(r.messages || [], startedAt);
     S.msgsConvId = id;
     noteLoaded(S.msgs, id);
-    if (o.jumpTo != null) markJump(o.jumpTo);
+    if (o.jumpTo != null) markJump(o.jumpTo, o.cardIndex);
     renderThreadHeader();
     renderMessages(o.jumpTo != null ? { jumpTo: o.jumpTo } : { toBottom: !!o.toBottom });
     renderComposer();
@@ -3865,8 +4035,13 @@ function msgNode(id) {
   return $('messages').querySelector(`.msg[data-msg-id="${CSS.escape(String(id))}"]`);
 }
 
-function markJump(id) {
+function markJump(id, cardIndex) {
+  $('messages').querySelectorAll('.is-jump-target').forEach((el) => {
+    el.classList.remove('is-jump-target');
+    el.style.removeProperty('--jump-delay');
+  });
   S.jump.id = Number(id);
+  S.jump.cardIndex = cardIndex != null ? Number(cardIndex) : null;
   S.jump.at = Date.now();
 }
 
@@ -3874,27 +4049,67 @@ function markJump(id) {
 function applyJumpMark(node, m) {
   if (S.jump.id == null || m.id !== S.jump.id) return;
   const elapsed = Date.now() - S.jump.at;
-  if (elapsed >= JUMP_MS) { S.jump.id = null; return; }
+  if (elapsed >= JUMP_MS) { S.jump.id = null; S.jump.cardIndex = null; return; }
   node.classList.add('is-jump-target');
   node.style.setProperty('--jump-delay', `-${elapsed}ms`);
+  const card = S.jump.cardIndex != null
+    ? node.querySelector(`.md-q[data-q-index="${CSS.escape(String(S.jump.cardIndex))}"]`)
+    : null;
+  if (card) {
+    card.classList.add('is-jump-target');
+    card.style.setProperty('--jump-delay', `-${elapsed}ms`);
+  }
   setTimeout(() => {
     node.classList.remove('is-jump-target');
     node.style.removeProperty('--jump-delay');
+    if (card) {
+      card.classList.remove('is-jump-target');
+      card.style.removeProperty('--jump-delay');
+    }
   }, JUMP_MS - elapsed);
 }
 
 // Centre a loaded message in the thread (top-aligned when it is taller than the view). Our own
 // scrolling never triggers history loads (quietUntil).
-function scrollToMessage(id, opts) {
+function scrollToTarget(el, opts) {
   const box = $('messages');
-  const node = msgNode(id);
-  if (!node) return false;
+  if (!el) return false;
   const smooth = !!(opts && opts.smooth) && !reducedMotion();
-  const offset = node.getBoundingClientRect().top - box.getBoundingClientRect().top;
-  const top = box.scrollTop + offset - Math.max(12, (box.clientHeight - node.offsetHeight) / 2);
+  const offset = el.getBoundingClientRect().top - box.getBoundingClientRect().top;
+  const top = box.scrollTop + offset - Math.max(12, (box.clientHeight - el.offsetHeight) / 2);
   S.win.quietUntil = Date.now() + (smooth ? 900 : 250);
   box.scrollTo({ top: Math.max(0, top), behavior: smooth ? 'smooth' : 'auto' });
   return true;
+}
+
+function scrollToMessage(id, opts) {
+  return scrollToTarget(msgNode(id), opts);
+}
+
+function focusQuestionCard(msgId, cardIndex, opts) {
+  const node = msgNode(msgId);
+  if (!node) return;
+  const card = cardIndex != null
+    ? node.querySelector(`.md-q[data-q-index="${CSS.escape(String(cardIndex))}"]`)
+    : null;
+  if (card) {
+    scrollToTarget(card, opts);
+    card.focus({ preventScroll: true });
+    return;
+  }
+  scrollToTarget(node, opts);
+  node.focus({ preventScroll: true });
+}
+
+async function jumpToQuestion(q) {
+  if (!q) return;
+  const key = B.questionKey(q);
+  S.needsKey = key;
+  S.currentQuestionKey = key;
+  if (!isGuest()) renderNeeds();
+  setTab('chats');
+  if (!mqWide.matches && S.view.mobileChatView !== 'thread') { S.view.mobileChatView = 'thread'; saveView(); renderTabs(); }
+  await jumpToMessage(q.message_id, { convId: q.conversation_id, cardIndex: q.card_index });
 }
 
 // targetId: a message id. opts.convId: where it lives when known (search results); otherwise a
@@ -3922,14 +4137,17 @@ async function jumpToMessage(targetId, opts) {
     plan = B.jumpPlan(id, ids(), here(), known);
   }
   if (plan === 'scroll') {
-    markJump(id);
+    markJump(id, o.cardIndex);
     const node = msgNode(id);
     if (node) applyJumpMark(node, { id });
-    scrollToMessage(id, { smooth: true });
+    if (o.cardIndex != null) focusQuestionCard(id, o.cardIndex, { smooth: true });
+    else scrollToMessage(id, { smooth: true });
   } else if (plan === 'around') {
-    await loadWindow(B.aroundQuery(id), { jumpTo: id });
+    await loadWindow(B.aroundQuery(id), { jumpTo: id, cardIndex: o.cardIndex });
+    if (o.cardIndex != null && seq === S.jump.seq) focusQuestionCard(id, o.cardIndex);
   } else if (S.convs.some((c) => c.id === known)) {
-    await openConv(known, { user: true, around: id });
+    await openConv(known, { user: true, around: id, cardIndex: o.cardIndex });
+    if (o.cardIndex != null && seq === S.jump.seq) focusQuestionCard(id, o.cardIndex);
   } else {
     toast(`Message #${id} is in a conversation that is not on your list.`, 'bad');
   }
@@ -4137,6 +4355,7 @@ async function submitAnswers(m, spec, q, summary) {
   q.state = 'submitted';
   q.shown = {};
   spec.questions.forEach((x) => { q.shown[x.id] = MOD.md.answerText(x, q.answers[x.id]); });
+  try { await loadQuestions({ notify: false, passive: false }); } catch (_e) { scheduleQuestions({ notify: false }); }
   try { if (await loadConvs()) renderConvList(); } catch (_e) { schedule({ convs: true }); }
   await refreshAfterSend(thread, readLimit);
 }
@@ -4612,18 +4831,20 @@ function thumb(image, opts) {
 // A re-render (any refresh) must not steal focus from a question card being answered.
 function focusMark(box) {
   const ae = document.activeElement;
-  if (!ae || !box.contains(ae) || !ae.dataset || !ae.dataset.focus) return null;
+  if (!ae || !box.contains(ae)) return null;
   const host = ae.closest('.msg[data-msg-id]');
   const card = ae.closest('.md-q');
   if (!host || !card) return null;
+  if (ae === card) return { mid: host.getAttribute('data-msg-id'), qi: card.getAttribute('data-q-index'), card: true };
+  if (!ae.dataset || !ae.dataset.focus) return null;
   return { mid: host.getAttribute('data-msg-id'), qi: card.getAttribute('data-q-index'), key: ae.dataset.focus,
     start: typeof ae.selectionStart === 'number' ? ae.selectionStart : null, end: ae.selectionEnd };
 }
 
 function focusRestore(box, mark) {
   if (!mark) return;
-  const el = box.querySelector(`.msg[data-msg-id="${CSS.escape(mark.mid)}"] .md-q[data-q-index="${CSS.escape(String(mark.qi))}"]`
-    + ` [data-focus="${CSS.escape(mark.key)}"]`);
+  const cardSel = `.msg[data-msg-id="${CSS.escape(mark.mid)}"] .md-q[data-q-index="${CSS.escape(String(mark.qi))}"]`;
+  const el = mark.card ? box.querySelector(cardSel) : box.querySelector(`${cardSel} [data-focus="${CSS.escape(mark.key)}"]`);
   if (!el || el.disabled || el.hidden) return;
   el.focus({ preventScroll: true });
   if (mark.start != null && el.setSelectionRange) { try { el.setSelectionRange(mark.start, mark.end); } catch (_e) { /* ignore */ } }
@@ -7602,14 +7823,23 @@ function stepConversation(dir) {
   if (next) openConv(next.id, { user: true });
 }
 
-// n / N: next or previous agent that needs you (wraps).
+// n / N: next or previous Needs you item (open questions oldest first, then agent rows; wraps).
 function stepNeeds(dir) {
-  const items = S.needs;
-  if (!items.length) return;
-  const current = recipientAgent();
-  const at = current ? items.findIndex((n) => n.agent.id === current.id) : -1;
-  const next = items[at === -1 ? (dir > 0 ? 0 : items.length - 1) : (at + dir + items.length) % items.length];
-  openWith(next.agent);
+  if (isGuest()) return;
+  const items = (S.questions || []).map((q) => ({ key: B.questionKey(q), kind: 'question', q }))
+    .concat(S.needs.map((n) => ({ key: `a:${n.agent.id}`, kind: 'agent', n })));
+  const nextKey = B.nextNeedsKey(items.map((x) => x.key), S.needsKey, dir);
+  if (!nextKey) return;
+  const next = items.find((x) => x.key === nextKey);
+  if (!next) return;
+  S.needsKey = next.key;
+  if (next.kind === 'question') {
+    jumpToQuestion(next.q);
+    return;
+  }
+  S.currentQuestionKey = null;
+  renderNeeds();
+  openWith(next.n.agent);
 }
 
 // x: next unread conversation after the current one (wraps).
@@ -7686,6 +7916,16 @@ setInterval(() => {
     const ts = Number(el.getAttribute('data-ago')) || 0;
     el.textContent = (el.getAttribute('data-prefix') || '') + ago(ts);
   });
+  if (S.questions && S.questions.length) {
+    const t = now();
+    document.querySelectorAll('.needs-question[data-needs-key]').forEach((row) => {
+      const q = S.questions.find((x) => B.questionKey(x) === row.dataset.needsKey);
+      if (!q) return;
+      const label = B.questionRowLabel(q, t);
+      row.setAttribute('aria-label', label);
+      row.title = label;
+    });
+  }
   paintResetCountdowns();
 }, 15000);
 setInterval(() => { if (!$('main').hidden && !document.hidden) refreshLiveTimers(); }, 1000);
@@ -7728,6 +7968,12 @@ const favorites = window.LyraFavorites({
   error: message => toast(message,'bad'),
   tile: (type,item) => type === 'project' ? projectAvatar({...item,name:item.title},'sm') :
     type === 'message' ? avatar(item.sender,'sm') : null,
+  openQuestions: f => {
+    if (f.item_type === 'project') return S.questions.filter(q => q.project_id === f.item_id).length;
+    if (f.item_type === 'task') return S.questions.filter(q => q.task_id === f.item_id).length;
+    if (f.item_type === 'message') return S.questions.filter(q => q.message_id === f.item_id).length;
+    return 0;
+  },
   jump: async f => {
     if (f.item_type === 'message') await jumpToMessage(f.item_id,{convId:f.item.conversation_id});
     else if (f.item_type === 'task') jumpToTaskId(f.item_id);

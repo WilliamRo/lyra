@@ -192,6 +192,76 @@
     return (groupMentionsOnly(c, view) ? c.unread_mention_count : c.unread_count) || 0;
   }
 
+  function ownerOpenQuestions(c) { return !c || c.kind === 'agent_agent' ? 0 : (Number(c.open_questions) || 0); }
+
+  function questionKey(q) { return 'q:' + q.message_id + ':' + q.card_index; }
+
+  function questionTag(q) { return 'lyra-q-' + q.message_id + '-' + q.card_index; }
+
+  function questionBadgeText(count) {
+    var n = Number(count) || 0;
+    return n > 0 ? (n === 1 ? '?' : '?' + (n > 99 ? '99+' : n)) : '';
+  }
+
+  function questionBadgeLabel(count) {
+    var n = Number(count) || 0;
+    return n === 1 ? '1 open question' : n + ' open questions';
+  }
+
+  function questionCountText(n) {
+    var c = Math.max(1, Number(n) || 1);
+    return c === 1 ? '1 question' : c + ' questions';
+  }
+
+  function questionAskerName(q) {
+    return (q && q.asker && (q.asker.display_name || q.asker.handle)) || 'Agent';
+  }
+
+  function questionSubline(q) {
+    var who = questionAskerName(q);
+    var cnt = questionCountText(q && q.question_count);
+    if (!q || q.conversation_kind === 'owner_agent' || !q.conversation_title) return who + ', direct message, ' + cnt;
+    return who + ' in ' + q.conversation_title + ', ' + cnt;
+  }
+
+  function questionWaitText(ts, nowSec) {
+    var s = Math.max(0, Math.round((nowSec || Date.now() / 1000) - ts));
+    if (s < 60) return s + (s === 1 ? ' second' : ' seconds');
+    if (s < 3600) { var m = Math.round(s / 60); return m + (m === 1 ? ' minute' : ' minutes'); }
+    if (s < 86400) { var h = Math.round(s / 3600); return h + (h === 1 ? ' hour' : ' hours'); }
+    var d = Math.round(s / 86400);
+    return d + (d === 1 ? ' day' : ' days');
+  }
+
+  function questionRowLabel(q, nowSec) {
+    var who = questionAskerName(q);
+    var title = (q && (q.title || q.conversation_title)) || 'Questions';
+    var cnt = questionCountText(q && q.question_count);
+    var wait = q && q.created_at ? ', waiting ' + questionWaitText(q.created_at, nowSec) : '';
+    return 'Question from ' + who + ': ' + title + ', ' + cnt + wait;
+  }
+
+  function questionNotifyContent(q) {
+    var rawTitle = q && typeof q.title === 'string' ? q.title.trim() : '';
+    var tag = questionTag(q);
+    if (rawTitle) return { title: 'Question for you: ' + rawTitle, body: questionSubline(q), tag: tag };
+    var body = (q && q.conversation_title)
+      || (q && q.asker && (q.asker.display_name || q.asker.handle) ? questionAskerName(q) + ', direct message' : 'Direct message');
+    return { title: 'Question for you', body: body, tag: tag };
+  }
+
+  function nextNeedsKey(keys, currentKey, dir) {
+    if (!Array.isArray(keys) || !keys.length) return null;
+    var at = currentKey != null ? keys.indexOf(currentKey) : -1;
+    if (at === -1) return dir < 0 ? keys[keys.length - 1] : keys[0];
+    return keys[(at + (dir < 0 ? -1 : 1) + keys.length) % keys.length];
+  }
+
+  function newQuestionItems(items, baseline) {
+    if (!baseline || !Array.isArray(items)) return [];
+    return items.filter(function (q) { return !baseline.has(questionKey(q)); });
+  }
+
   function paginate(list, page, size) {
     var n = list.length;
     var per = size || TEAM_PAGE_SIZE;
@@ -296,8 +366,10 @@
       }
       var unread = active.reduce(function (n, c) { return n + ownerUnread(c, o.view); }, 0);
       var mentions = active.reduce(function (n, c) { return n + (c.unread_mention_count || 0); }, 0);
+      var taskQuestions = active.reduce(function (n, c) { return n + ownerOpenQuestions(c); }, 0);
       var node = { conv: pc, project: p, tasks: shown, total: active.length, more: active.length - shown.length,
-                   unread: unread, mentions: mentions, at: Math.max(lastAt(pc), active.length ? lastAt(active[0]) : 0) };
+                   unread: unread, mentions: mentions, taskQuestions: taskQuestions,
+                   at: Math.max(lastAt(pc), active.length ? lastAt(active[0]) : 0) };
       if (pc.pinned) pinned[pc.id] = node; else nodes.push(node);
     });
     group.forEach(function (c) {
@@ -445,10 +517,11 @@
   // previews (reply quotes, conversation rows, notifications). "Questions: <title>" stands in for a card.
   function plainExcerpt(text) {
     var s = String(text == null ? '' : text);
-    s = s.replace(/```lyra-questions[\s\S]*?(?:```|$)/g, function (block) {
+    s = s.replace(/```lyra-questions[\s\S]*?(?:```|$)/gi, function (block) {
       var m = /"title"\s*:\s*"((?:[^"\\]|\\.){1,80})"/.exec(block);
       return ' [Questions' + (m ? ': ' + m[1].replace(/\\(.)/g, '$1') : '') + '] ';
     });
+    s = s.replace(/```(?:l(?:y(?:r(?:a(?:-(?:q(?:u(?:e(?:s(?:t(?:i(?:o(?:n)?)?)?)?)?)?)?)?)?)?)?)?)?(?:…|\.{3})?\s*$/i, '');
     s = s.replace(/\*\*|__|~~/g, '').replace(/^\s*#{1,6}\s+/gm, '').replace(/^\s*>\s?(\[![a-z]+\]\s*)?/gim, '')
       .replace(/^\s*(?:[-*+]|\d{1,3}[.)])\s+/gm, '');
     return s.replace(/\s+/g, ' ').trim();
@@ -966,9 +1039,11 @@
     });
   }
 
-  function unreadRowLabel(title, unread, mentions) {
+  function unreadRowLabel(title, unread, mentions, questions) {
     var s = title + ', ' + unread + ' unread';
-    return mentions ? s + ', ' + mentions + ' mention' + (mentions === 1 ? '' : 's') + ' of you' : s;
+    if (mentions) s += ', ' + mentions + ' mention' + (mentions === 1 ? '' : 's') + ' of you';
+    if (questions) s += ', ' + questionBadgeLabel(questions);
+    return s;
   }
 
   // --- reactions (Stage 5E) ------------------------------------------------------
@@ -1610,6 +1685,17 @@
     quotaLowInfo: quotaLowInfo,
     ownerUnread: ownerUnread,
     groupMentionsOnly: groupMentionsOnly,
+    ownerOpenQuestions: ownerOpenQuestions,
+    questionKey: questionKey,
+    questionTag: questionTag,
+    questionBadgeText: questionBadgeText,
+    questionBadgeLabel: questionBadgeLabel,
+    questionSubline: questionSubline,
+    questionWaitText: questionWaitText,
+    questionRowLabel: questionRowLabel,
+    questionNotifyContent: questionNotifyContent,
+    nextNeedsKey: nextNeedsKey,
+    newQuestionItems: newQuestionItems,
     paginate: paginate,
     convGroups: convGroups,
     projectTree: projectTree,
