@@ -27,7 +27,7 @@ SERVER = Path(__file__).resolve().parents[1]
 STATIC = SERVER / 'lyra_server' / 'static'
 JS = SERVER / 'tests' / 'js'
 MODULES = ['brand.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'board.js', 'reactions.js', 'worldmap.js']
-SCANNED = MODULES + ['favorites.js', 'select.js', 'app.js', 'guest-admin.js']
+SCANNED = MODULES + ['favorites.js', 'select.js', 'tooltip.js', 'app.js', 'guest-admin.js']
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
 CHROMES = [
   os.environ.get('LYRA_CHROME', ''),
@@ -138,7 +138,7 @@ class StaticHygieneTests(unittest.TestCase):
     for m in re.finditer(r'<script\b([^>]*)>(.*?)</script>', src, re.S):
       self.assertIn('src=', m.group(1))                  # every script is an external same-origin file
       self.assertEqual(m.group(2).strip(), '')
-    self.assertEqual(re.findall(r'<script[^>]*src="([^"]+)"', src)[-2:], ['/static/worldmap.js', '/static/app.js'])
+    self.assertEqual(re.findall(r'<script[^>]*src="([^"]+)"', src)[-3:], ['/static/worldmap.js', '/static/tooltip.js', '/static/app.js'])
 
   def test_ui_text_is_english(self):
     import unicodedata

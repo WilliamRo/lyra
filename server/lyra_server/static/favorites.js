@@ -27,7 +27,8 @@ window.LyraFavorites = function mountFavorites(options) {
   function paintButton(btn) {
     const on = isOn(btn.dataset.favKey);
     btn.classList.toggle('on', on); btn.setAttribute('aria-pressed', String(on));
-    btn.title = (on ? 'Unstar ' : 'Star ') + btn.dataset.favTitle; btn.setAttribute('aria-label', btn.title);
+    const hint = (on ? 'Unstar ' : 'Star ') + btn.dataset.favTitle;
+    btn.dataset.tip = hint; btn.setAttribute('aria-label', hint);
   }
   function button(type, id, title) {
     const btn = element('button','icon-btn fav-btn'); btn.type = 'button';
@@ -44,10 +45,10 @@ window.LyraFavorites = function mountFavorites(options) {
     const n = Number(count) || 0;
     badgeEl.hidden = !n;
     badgeEl.textContent = '';
-    if (!n) { badgeEl.removeAttribute('aria-label'); badgeEl.removeAttribute('title'); return; }
+    if (!n) { badgeEl.removeAttribute('aria-label'); badgeEl.removeAttribute('data-tip'); return; }
     const label = window.LyraBoard.questionBadgeLabel(n);
     badgeEl.setAttribute('aria-label', label);
-    badgeEl.title = label;
+    badgeEl.dataset.tip = label;
     badgeEl.append(element('span', '', window.LyraBoard.questionBadgeText(n)));
     badgeEl.firstChild.setAttribute('aria-hidden', 'true');
   }

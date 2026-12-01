@@ -244,7 +244,7 @@ window.LyraGuestAdmin = (() => {
         };
         pBox.setAttribute('aria-label', p.name + ' (all tasks)');
         const pName = el('span', p.name, 'grant-project-name');
-        pName.title = p.name;
+        pName.dataset.tip = p.name;
         pLabel.append(pBox, projectAvatar(p, 'xs'), pName);
         controls.append(toggle, pLabel);
         c1.append(controls);
@@ -252,7 +252,7 @@ window.LyraGuestAdmin = (() => {
         const c2 = el('td');
         const meta = el('div', null, 'grant-meta');
         const badge = el('span', projectBadgeText(p), 'grant-badge' + (projectChecked ? ' is-all' : ''));
-        badge.title = badge.textContent + ' tasks shared';
+        badge.dataset.tip = badge.textContent + ' tasks shared';
         meta.append(badge);
         c2.append(meta);
         pRow.append(c1, c2);
@@ -279,7 +279,7 @@ window.LyraGuestAdmin = (() => {
           };
           const tId = el('span', `#${t.id}`, 'grant-task-id tnum');
           const tTitle = el('span', t.title, 'grant-task-title');
-          tTitle.title = t.title;
+          tTitle.dataset.tip = t.title;
           tLabel.append(tBox, tId, tTitle);
           tc1.append(tLabel);
 
@@ -289,7 +289,7 @@ window.LyraGuestAdmin = (() => {
           tMeta.append(stPill);
           if (projectChecked) {
             const cov = el('span', 'Via project', 'grant-covered');
-            cov.title = 'Covered by project all-tasks grant';
+            cov.dataset.tip = 'Covered by project all-tasks grant';
             tMeta.append(cov);
           }
           tc2.append(tMeta);
@@ -447,7 +447,7 @@ window.LyraGuestAdmin = (() => {
       row.dataset.inviteId = item.invite_id;
       details.append(el('strong', item.label || 'Invitation'), el('div', accessSummary(item, projects), 'muted'));
       const expiry = el('span', 'Expires in ' + plural(Math.max(1, Math.ceil((item.expires_at * 1000 - Date.now()) / 86400000)), 'day'), 'muted');
-      expiry.title = new Date(item.expires_at * 1000).toLocaleString();
+      expiry.dataset.tip = new Date(item.expires_at * 1000).toLocaleString();
       const cancel = button('Cancel', 'danger', () => {
         if (window.confirm('Cancel this invite? The code will stop working.'))
           apply(cancel, 'DELETE', '/invites/' + item.invite_id, undefined, 'Invitation cancelled.');

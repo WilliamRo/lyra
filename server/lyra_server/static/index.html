@@ -29,6 +29,7 @@
 <script src="/static/favorites.js" defer></script>
 <script src="/static/select.js" defer></script>
 <script src="/static/worldmap.js" defer></script>
+<script src="/static/tooltip.js" defer></script>
 <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -82,7 +83,7 @@
   <section id="main" hidden>
     <header class="topbar">
       <button id="sidebar-toggle" type="button" class="icon-btn sidebar-toggle" aria-controls="pane-agents"
-              aria-expanded="true" aria-keyshortcuts="H" title="Hide agents sidebar (H)">
+              aria-expanded="true" aria-keyshortcuts="H" data-tip="Hide agents sidebar (H)">
         <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><path d="M4 5h16v14H4zM9.5 5v14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
         <span class="sr-only">Agents sidebar</span>
       </button>
@@ -99,13 +100,13 @@
         <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path d="M10.5 4a6.5 6.5 0 104.1 11.55L20 21M10.5 4a6.5 6.5 0 010 13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         <span class="search-label">Search</span><kbd id="qs-kbd">Ctrl K</kbd>
       </button>
-      <span id="live" class="live" role="status" title="Live connection"><span class="live-text">connecting…</span></span>
-      <button type="button" class="icon-btn" id="fav-open" aria-label="Favorites" aria-haspopup="dialog" title="Favorites"></button>
-      <button id="notifyToggle" type="button" class="icon-btn" aria-haspopup="menu" aria-controls="notify-menu" aria-expanded="false" title="Desktop notifications are off">
+      <span id="live" class="live" role="status" data-tip="Live connection"><span class="live-text">connecting…</span></span>
+      <button type="button" class="icon-btn" id="fav-open" aria-label="Favorites" aria-haspopup="dialog" data-tip="Favorites"></button>
+      <button id="notifyToggle" type="button" class="icon-btn" aria-haspopup="menu" aria-controls="notify-menu" aria-expanded="false" data-tip="Desktop notifications are off">
         <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><path d="M6 16V11a6 6 0 0112 0v5l1.5 2h-15L6 16zM10 20.5a2.2 2.2 0 004 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/><path class="bell-off" d="M4 4l16 16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         <span class="sr-only">Desktop notifications</span>
       </button>
-      <button id="themeToggle" type="button" class="theme-toggle" role="switch" aria-checked="false" title="Dark theme">
+      <button id="themeToggle" type="button" class="theme-toggle" role="switch" aria-checked="false" data-tip="Dark theme">
         <span class="tt-track" aria-hidden="true">
           <svg class="tt-sun" viewBox="0 0 24 24" width="14" height="14" focusable="false"><circle cx="12" cy="12" r="4" fill="currentColor"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
           <svg class="tt-moon" viewBox="0 0 24 24" width="14" height="14" focusable="false"><path d="M20 14.5A8 8 0 019.5 4a8 8 0 1010.5 10.5z" fill="currentColor"/></svg>
@@ -140,7 +141,7 @@
         </div>
         <div id="sidebar-resizer" class="resizer" role="separator" aria-orientation="vertical" tabindex="0"
              aria-controls="pane-agents" aria-label="Resize agents sidebar" aria-valuemin="280" aria-valuemax="560"
-             aria-valuenow="360" title="Drag to resize, double-click to reset"></div>
+             aria-valuenow="360" data-tip="Drag to resize, double-click to reset"></div>
       </aside>
 
       <section id="pane-chats" class="pane pane-chats" data-pane="chats" aria-label="Chats">
@@ -157,7 +158,7 @@
                 <input id="ts-input" type="search" placeholder="Search this chat" autocomplete="off" spellcheck="false"
                        role="combobox" aria-expanded="false" aria-autocomplete="list" aria-controls="ts-results" aria-label="Search this chat">
                 <span id="ts-count" class="ts-count tnum" aria-live="polite"></span>
-                <button id="ts-close" type="button" class="icon-btn ts-close" aria-label="Close search" title="Close search (Esc)">
+                <button id="ts-close" type="button" class="icon-btn ts-close" aria-label="Close search" data-tip="Close search (Esc)">
                   <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
                 </button>
               </div>
@@ -165,7 +166,7 @@
             </div>
             <div id="messages" class="messages scroll" aria-live="polite"></div>
             <button id="new-pill" type="button" class="new-pill" hidden>New messages</button>
-            <button id="latest-pill" type="button" class="new-pill latest-pill" title="Jump to the newest messages" hidden>
+            <button id="latest-pill" type="button" class="new-pill latest-pill" data-tip="Jump to the newest messages" hidden>
               <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path d="M12 5v14M6 13l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
               <span>Back to latest</span>
             </button>
@@ -191,7 +192,7 @@
                 </div>
                 <div class="composer-right">
                   <span id="draft-hint" class="draft-hint muted" aria-live="polite"></span>
-                  <button id="compose-send" type="submit" class="primary solid" title="Send (Ctrl+Enter)">Send</button>
+                  <button id="compose-send" type="submit" class="primary solid" data-tip="Send (Ctrl+Enter)">Send</button>
                 </div>
               </div>
               <p id="compose-image-note" class="muted note" hidden></p>

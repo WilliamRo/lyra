@@ -235,7 +235,7 @@
     head.appendChild(label);
     var timer = node(doc, 'span', 'live-timer', clock(info.elapsed));
     timer.setAttribute('data-since', String(info.since));
-    timer.setAttribute('title', 'Time since the agent picked this up');
+    timer.setAttribute('data-tip', 'Time since the agent picked this up');
     head.appendChild(timer);
     el.appendChild(head);
     // Calm work keeps a (possibly empty) note that the timer fills in when the progress goes quiet.

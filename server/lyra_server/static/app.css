@@ -864,13 +864,30 @@ mark.hit { color: inherit; background: light-dark(rgba(250, 204, 21, .4), rgba(2
 
 /* Attach image: a compact paperclip icon with a tooltip that also works when it is disabled. */
 .tip { position: relative; display: inline-flex; }
-.tip::after { content: attr(data-tip); position: absolute; left: 50%; bottom: calc(100% + 8px); transform: translate(-50%, 4px);
-  white-space: nowrap; font-size: .74rem; font-weight: 500; padding: .3rem .55rem; border-radius: 7px; pointer-events: none;
-  background: var(--text); color: var(--card); box-shadow: var(--shadow-float); opacity: 0; z-index: 20;
-  transition: opacity .12s ease-out, transform .12s ease-out; }
-.tip:hover::after, .tip:focus-within::after { opacity: 1; transform: translate(-50%, 0); }
-.composer-left .tip:first-child::after { left: 0; transform: translate(0, 4px); }
-.composer-left .tip:first-child:hover::after, .composer-left .tip:first-child:focus-within::after { transform: translate(0, 0); }
+.tip > :disabled { pointer-events: none; }
+#lyra-tip { position: fixed; z-index: 59; pointer-events: none; width: max-content;
+  max-width: min(260px, calc(100vw - 16px)); box-sizing: border-box; padding: .3rem .55rem;
+  border-radius: 7px; background: var(--text); color: var(--card); box-shadow: var(--shadow-float);
+  font-size: .76rem; font-weight: 500; line-height: 1.35; overflow-wrap: anywhere;
+  --tip-dx: 0px; --tip-dy: 4px; animation: lyra-tip-in 120ms ease-out; }
+#lyra-tip[hidden], #lyra-tip kbd[hidden] { display: none; }
+#lyra-tip > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+#lyra-tip kbd { margin-inline-start: .35rem; padding: .05rem .28rem; border: 0; border-radius: 4px; font: inherit;
+  font-weight: 650; color: inherit; background: color-mix(in srgb, var(--card) 16%, transparent); }
+#lyra-tip::after { content: ""; position: absolute; left: var(--arrow-x); bottom: -4px;
+  width: 8px; height: 8px; background: inherit; transform: translateX(-50%) rotate(45deg); }
+#lyra-tip[data-side="below"] { --tip-dy: -4px; }
+#lyra-tip[data-side="below"]::after { top: -4px; bottom: auto; }
+#lyra-tip[data-side="left"] { --tip-dx: 4px; --tip-dy: 0px; }
+#lyra-tip[data-side="left"]::after { left: auto; right: -4px; top: var(--arrow-y); bottom: auto;
+  transform: translateY(-50%) rotate(45deg); }
+@keyframes lyra-tip-in {
+  from { opacity: 0; transform: translate(var(--tip-dx), var(--tip-dy)); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #lyra-tip[data-side] { --tip-dx: 0px; --tip-dy: 0px; }
+}
 .attach-btn { width: 36px; height: 36px; border-radius: 10px; color: var(--muted); border: 1px solid transparent; }
 .attach-btn:hover:not(:disabled) { color: var(--accent); background: var(--info-wash); }
 .attach-btn:disabled, .attach-btn[aria-disabled="true"] { opacity: .38; cursor: not-allowed; }

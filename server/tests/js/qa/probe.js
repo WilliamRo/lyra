@@ -298,7 +298,7 @@
       q('[data-tab="chats"]').click();
       await openConvByTitle('Dario');
       const img = await until(() => q('#messages .image-strip img'), 3000, 'an image in a posted message');
-      ok(img.title === 'Click to zoom · Middle-click to insert a reference', 'title: ' + img.title);
+      ok(img.dataset.tip === 'Click to zoom · Middle-click to insert a reference', 'title: ' + img.dataset.tip);
       const body = q('#compose-body');
       typeIn(body, 'See ');
       body.setSelectionRange(4, 4);
@@ -354,7 +354,7 @@
         const chevron = getComputedStyle(button, '::after');
         ok(button.getAttribute('role') === 'combobox' && parseFloat(chevron.borderRightWidth) > 0 &&
           (!button.offsetWidth || chevron.transform !== 'none'), 'trigger chevron');
-        ok(button.getAttribute('aria-haspopup') === 'listbox' && button.title === (el.selectedOptions[0]?.label || ''), 'native selection mirrored');
+        ok(button.getAttribute('aria-haspopup') === 'listbox' && button.dataset.tip === (el.selectedOptions[0]?.label || ''), 'native selection mirrored');
       });
       // The seeded cards are answered by now: measure a stand-in option with the board's own styles.
       const row = document.createElement('div');
@@ -773,10 +773,10 @@
       const reply = msgByText('Re the sweep: use 3e-4');
       const up = pillOf(refs, UP);
       ok(up && up.getAttribute('aria-pressed') === 'true' && up.textContent === UP + '2', 'shared thumbs up: ' + (up && up.textContent));
-      ok(up.title === UP + ' You, Kimi', 'tooltip ' + up.title);
+      ok(up.dataset.tip === UP + ' You, Kimi', 'tooltip ' + up.dataset.tip);
       ok(up.getAttribute('aria-label').indexOf('Press to remove yours') !== -1, 'label says what a press does');
       const party = pillOf(reply, PARTY);
-      ok(reply.classList.contains('mine') && party && party.getAttribute('aria-pressed') === 'false' && party.title === PARTY + ' Kimi',
+      ok(reply.classList.contains('mine') && party && party.getAttribute('aria-pressed') === 'false' && party.dataset.tip === PARTY + ' Kimi',
         'a reaction on an owner bubble');
       const rr = q('.rx-row', reply).getBoundingClientRect(), pr = party.getBoundingClientRect();
       ok(Math.abs(rr.right - pr.right) < 1 && pr.left > rr.left + 4, 'owner bubbles keep pills on their (right) side');
@@ -871,7 +871,7 @@
       await rxHook('kimi', id, PARTY);
       await until(() => pillOf(msgByText('Cross-check: the CSP checklist'), PARTY), 4000, 'live pill');
       const pill = pillOf(msgByText('Cross-check: the CSP checklist'), PARTY);
-      ok(pill.getAttribute('aria-pressed') === 'false' && pill.title === PARTY + ' Kimi', 'live pill is Kimi\'s');
+      ok(pill.getAttribute('aria-pressed') === 'false' && pill.dataset.tip === PARTY + ' Kimi', 'live pill is Kimi\'s');
       const reads = (await requests(path)).slice(before).map((e) => e.query);
       const probe = `after=${id - 1}&limit=1`;
       ok(reads.length >= 1 && reads.every((x) => x === probe), 'only single-message re-reads, no window reload: ' + reads.join(' | '));
@@ -919,7 +919,7 @@
       q('.conv-main', row).click();
       const m = await until(() => plain().find((x) => q('.rx-pill', x)), 4000, 'pill in the agent DM');
       const pill = q('.rx-pill', m);
-      ok(pill.getAttribute('aria-disabled') === 'true' && pill.title === UP + ' Dario', 'read-only pill ' + pill.title);
+      ok(pill.getAttribute('aria-disabled') === 'true' && pill.dataset.tip === UP + ' Dario', 'read-only pill ' + pill.dataset.tip);
       ok(!q('#messages .rx-quick'), 'no quick reaction anywhere');
       ok(qa('.msg-tool', m).map((b) => b.dataset.act).join() === 'more', 'only Message actions (Task #17: the ID)');
       const ctx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 });
@@ -1001,7 +1001,7 @@
     ok(oldAv.getAttribute('data-retired') === 'true' && getComputedStyle(oldAv).filter.indexOf('grayscale') !== -1,
       'retired inline avatar has grayscale filter');
     ok(!q('.avatar-status', oldAv), 'retired inline avatar has no status dot');
-    ok(oldAv.title === 'Old helper (Retired)' && (oldAv.getAttribute('aria-label') || '').indexOf('Retired') !== -1,
+    ok(oldAv.dataset.tip === 'Old helper (Retired)' && (oldAv.getAttribute('aria-label') || '').indexOf('Retired') !== -1,
       'retired inline avatar has accessible Retired label');
     const det = q('.th-detail', item);
     ok(det && det.textContent === 'Inspect server/lyra_server/projects.py, `Claude` in claude.md, boris/task46-history-avatars, 1d982a2e, and coordinate with Dario/Gem.',
@@ -2004,7 +2004,7 @@
       const first = qa('#messages .msg.mine').find((m) => q('.dlv', m));
       ok(qa('.dlv', first).map((d) => d.dataset.handle + ':' + d.dataset.state).join(' ') === 'gem:delivered dario:failed', 'badges');
       const failed = q('.dlv[data-state="failed"]', first);
-      ok(failed.classList.contains('is-bad') && failed.title.indexOf('connector restarted during handoff') !== -1, 'failed badge and reason');
+      ok(failed.classList.contains('is-bad') && failed.dataset.tip.indexOf('connector restarted during handoff') !== -1, 'failed badge and reason');
       ok(q('.dlv[data-state="delivered"]', first).textContent === '@gemdelivered', 'delivered badge');
       ok(qa('.md-mention', first).map((s) => s.textContent).join(' ') === '@gem @dario', 'mentions highlighted');
       const route = q('#compose-route');
@@ -2335,7 +2335,7 @@
     await step('agents: no Chat buttons; middle-click a row opens its chat; the row says so', async () => {
       ok(!q('.agent-chat') && !qa('#roster button').some((b) => b.textContent.trim() === 'Chat'), 'Chat buttons are gone');
       const gem = agentMain('Gem');
-      ok(gem.title === 'Click for details · Middle-click to chat', 'hint: ' + gem.title);
+      ok(gem.dataset.tip === 'Click for details · Middle-click to chat', 'hint: ' + gem.dataset.tip);
       ok(middle(gem), 'mousedown default (autoscroll) prevented');
       await until(() => q('#conv-header .who-name') && q('#conv-header .who-name').textContent.indexOf('Gem') === 0, 3000, 'Gem chat opened');
       ok(gem.getAttribute('aria-expanded') === 'false', 'middle-click does not toggle the drawer');
@@ -2353,7 +2353,7 @@
       q('#agent-menu').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
       await until(() => q('#agent-menu').hidden, 2000, 'agent menu closed');
       const revoked = agentMain('Old helper');
-      ok(revoked.title === 'Click for details', 'no chat gesture for a revoked agent');
+      ok(revoked.dataset.tip === 'Click for details', 'no chat gesture for a revoked agent');
     });
     await step('agents: machine and pool cards stand apart from the agent list and the page', async () => {
       const card = q('.rail-card[data-host]');
@@ -2456,13 +2456,13 @@
       q('.seg-btn[data-group="provider"]').click();
       await until(() => poolCard('Claude Max'), 3000, 'Claude Max card');
       // Seeded resets: the 5-hour window about 1 h 34 min ahead (ISO date), the week about 1 d 20 h ahead (epoch string).
-      const titles = qa('.qbar', poolCard('Claude Max')).map((b) => b.title);
+      const titles = qa('.qbar', poolCard('Claude Max')).map((b) => b.dataset.tip);
       ok(/^Weekly window: 60% left, resets .+ \(in 1 d (19|20) h\)$/.test(titles[0]), 'week bar: ' + titles[0]);
       ok(/^5-hour window: 18% left, resets .+ \(in 1 h \d+ min\)$/.test(titles[1]), '5 h bar: ' + titles[1]);
       ok(q('.track', qa('.qbar', poolCard('Claude Max'))[1]).getAttribute('aria-label') === titles[1], 'bar aria-label matches');
       // A pool with no reset times reported keeps "N% left" alone and is not ticked.
-      ok(qa('.qbar', poolCard('Claude Pro')).every((b) => /% left$/.test(b.title) && !b.hasAttribute('data-reset-at')),
-        'Claude Pro: ' + qa('.qbar', poolCard('Claude Pro')).map((b) => b.title).join(' | '));
+      ok(qa('.qbar', poolCard('Claude Pro')).every((b) => /% left$/.test(b.dataset.tip) && !b.hasAttribute('data-reset-at')),
+        'Claude Pro: ' + qa('.qbar', poolCard('Claude Pro')).map((b) => b.dataset.tip).join(' | '));
       poolCard('Claude Max').click();
       await until(() => poolCard('Claude Max').getAttribute('aria-expanded') === 'true' && q('.rail-details .kv'), 3000, 'Claude Max details');
       const vals = () => qa('.rail-details .meter .val').filter((v) => /% left/.test(v.textContent));
@@ -2726,7 +2726,7 @@
       ok(box.value === 'Compare  with last week', 'an uploading tile inserts nothing');
       const img = await until(() => q('#compose-attachments .staged-image img'), 5000, 'uploaded');
       const id = img.closest('.staged-image').dataset.attachmentId;
-      ok(img.title.indexOf('Middle-click to insert') !== -1, 'thumbnail hint');
+      ok(img.dataset.tip.indexOf('Middle-click to insert') !== -1, 'thumbnail hint');
       box.blur();
       box.setSelectionRange(8, 8);
       ok(middle(q('#compose-attachments .staged-image img')), 'autoscroll prevented');
@@ -2953,7 +2953,7 @@
       // The header create buttons are "+" squares named by their label (William's choice E).
       const addTask = q('.proj-detail button.add-btn[aria-label="New task"]') || q('button.add-btn[aria-label="New task"]');
       const addProject = q('button.add-btn[aria-label="New project"]');
-      ok(addTask && addProject && addTask.title === 'New task' && addProject.title === 'New project' && !addTask.textContent.trim()
+      ok(addTask && addProject && addTask.dataset.tip === 'New task' && addProject.dataset.tip === 'New project' && !addTask.textContent.trim()
         && q('svg', addTask), 'icon-only create buttons');
       const r = addProject.getBoundingClientRect();
       ok(Math.abs(r.width - r.height) < 1 && r.width >= 33 && r.width <= 45, 'square: ' + r.width + 'x' + r.height);

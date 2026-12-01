@@ -799,7 +799,7 @@
     btn.setAttribute('type', 'button');
     btn.setAttribute('data-msg-id', String(tok.id));
     btn.setAttribute('aria-label', 'Jump to message ' + tok.v);
-    btn.setAttribute('title', 'Jump to message ' + tok.v);
+    btn.setAttribute('data-tip', 'Jump to message ' + tok.v);
     var id = el(doc, 'span', 'md-msg-ref-id');
     id.textContent = tok.v;
     btn.appendChild(id);
@@ -824,7 +824,7 @@
     btn.setAttribute('type', 'button');
     btn.setAttribute('data-task-id', String(tok.id));
     btn.setAttribute('aria-label', 'Open task #' + tok.id);
-    btn.setAttribute('title', 'Open task #' + tok.id);
+    btn.setAttribute('data-tip', 'Open task #' + tok.id);
     var id = el(doc, 'span', 'md-msg-ref-id');
     id.textContent = tok.v;
     btn.appendChild(id);

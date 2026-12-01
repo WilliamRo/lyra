@@ -162,7 +162,7 @@
   function roleMark(doc, role, preview) {
     var mark = doc.createElement('span');
     mark.className = 'avatar-role is-' + role;
-    mark.title = ROLES[role].label;
+    mark.dataset.tip = ROLES[role].label;
     var svg = doc.createElementNS(SVG_NS, 'svg');
     svg.setAttribute('viewBox', '0 0 12 12');
     svg.setAttribute('aria-hidden', 'true');
@@ -254,8 +254,8 @@
       n.appendChild(roleMark(doc, role, o.badgePreview));
     }
     var who = String((principal && (principal.display_name || principal.handle)) || '').trim();
-    if (retired) n.title = o.title || (who ? who + ' (Retired)' : 'Retired');
-    else if (o.title) n.title = o.title;
+    if (retired) n.dataset.tip = o.title || (who ? who + ' (Retired)' : 'Retired');
+    else if (o.title) n.dataset.tip = o.title;
     var name = (o.inline && !o.label) ? '' : (role ? (o.label ? o.label + ', ' : '') + ROLES[role].label : o.label);
     if (retired) name = name ? name + ', Retired' : (who ? who + ', Retired' : 'Retired');
     if (name) {

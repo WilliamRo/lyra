@@ -13,14 +13,14 @@
   function fieldName(sel) {
     return sel.getAttribute('aria-label') || [...(sel.labels || [])].map(label =>
       [...label.childNodes].filter(n => n.nodeType === Node.TEXT_NODE).map(n => n.textContent.trim()).join(' ')
-    ).join(' ').trim() || sel.title;
+    ).join(' ').trim() || sel.dataset.tip;
   }
 
   function sync(c) {
     const { sel, button, label } = c;
     const text = textOf(sel.selectedOptions[0]);
     if (label.textContent !== text) label.textContent = text;
-    button.title = text;
+    button.dataset.tip = text;
     button.disabled = sel.matches(':disabled');
     button.setAttribute('aria-label', fieldName(sel) || text);
     for (const attr of ['aria-labelledby', 'aria-describedby', 'aria-invalid']) {

@@ -285,7 +285,7 @@
     assert.ok(d.left > r.left + r.width / 2 && d.top > r.top + r.height / 2, 'the dot stays bottom-right');
     assert.eq(getComputedStyle(gem).boxShadow, 'none', 'no ring: the badge is the one role mark');
     assert.eq(gem.textContent, 'G', 'the badge adds no text');
-    assert.eq(mark.title, 'Consul', 'tooltip');
+    assert.eq(mark.dataset.tip, 'Consul', 'tooltip');
     // The name: the role alone beside a visible name, "<label>, <role>" when the caller names the avatar.
     assert.eq(gem.getAttribute('role'), 'img');
     assert.eq(gem.getAttribute('aria-label'), 'Consul');
@@ -445,7 +445,7 @@
     el.appendChild(rav);
     assert.ok(rav.classList.contains('is-retired') && rav.getAttribute('data-retired') === 'true');
     assert.eq(rav.querySelector('.avatar-status'), null, 'retired agent never shows a live status dot');
-    assert.eq(rav.title, 'Old helper (Retired)');
+    assert.eq(rav.dataset.tip, 'Old helper (Retired)');
     assert.eq(rav.getAttribute('aria-label'), 'Old helper, Retired');
   });
 
@@ -873,7 +873,7 @@
     assert.eq(pills[0].textContent, UP + '2');
     assert.eq(pills[0].getAttribute('aria-pressed'), 'true');
     assert.ok(pills[0].classList.contains('is-mine'));
-    assert.eq(pills[0].title, UP + ' Kimi, You', 'the tooltip lists who reacted');
+    assert.eq(pills[0].dataset.tip, UP + ' Kimi, You', 'the tooltip lists who reacted');
     assert.eq(pills[0].getAttribute('aria-label'), UP + ' 2 reactions, from Kimi, You. Press to remove yours');
     assert.eq(pills[1].getAttribute('aria-pressed'), 'false');
     assert.eq(pills[1].getAttribute('aria-disabled'), null);
@@ -893,7 +893,7 @@
     var pill = f.bubble.querySelector('.rx-pill');
     assert.eq(pill.getAttribute('aria-disabled'), 'true');
     assert.eq(pill.getAttribute('aria-label'), UP + ' 1, from Kimi', 'no "press to" hint where pressing does nothing');
-    assert.ok(pill.title, 'the tooltip still names who reacted');
+    assert.ok(pill.dataset.tip, 'the tooltip still names who reacted');
     pill.click();
     assert.deep(toggled, []);
     assert.eq(getComputedStyle(pill).cursor, 'default');

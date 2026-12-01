@@ -70,6 +70,140 @@ class WiredBoardTests(unittest.TestCase):
     self.addCleanup(self.board.close)
     self.addCleanup(self.proxy.close)
 
+  def test_tooltip_migration_after_board_interactions(self):
+    c = Chrome().open_page(1440, 900)
+    self.addCleanup(c.close)
+    qa_shots._start(c, self.proxy.base)
+    guard = "Array.from(document.querySelectorAll('[title]:not(iframe, abbr)'), e => e.outerHTML.slice(0,160))"
+    self.assertEqual(c.eval(guard), [])
+    self.open_chat(c, 'Dario')
+    self.assertEqual(c.eval(guard), [])
+    c.eval("""const starKey = document.querySelector('#messages .fav-btn').dataset.favKey;
+      const star = () => document.querySelector('[data-fav-key="' + starKey + '"]');
+      const was = star().dataset.tip; star().click()""")
+    c.wait_for("star().dataset.tip !== was && star().dataset.tip === star().getAttribute('aria-label')")
+    self.assertEqual(c.eval(guard), [])
+    c.eval("document.querySelector('[data-group=provider]').click()")
+    c.wait_for("!!document.querySelector('.qbar[data-reset-at]')", timeout=5)
+    c.eval("""const bar = document.querySelector('.qbar[data-reset-at]'); bar.dataset.tip = '';
+      paintResetCountdowns()""")
+    self.assertTrue(c.eval("Boolean(bar.dataset.tip)"))
+    self.assertEqual(c.eval(guard), [])
+    c.eval("LyraImgPop.open('/static/favicon.svg')")
+    c.wait_for("document.querySelector('#imgpop-dialog').open")
+    self.assertEqual(c.eval(guard), [])
+    c.eval("LyraImgPop.close(); document.querySelector('[data-tab=guests]').click()")
+    c.wait_for("!document.querySelector('#pane-guests').hidden")
+    self.assertEqual(c.eval(guard), [])
+    self.board.seed_guests()
+    guest_proxy = QAProxy(self.board, browser_auth=True)
+    self.addCleanup(guest_proxy.close)
+    g = self.guest_browser(guest_proxy.base, 390, 844, 'light')
+    self.board_signin(g, 'alice')
+    g.wait_for("!!document.querySelector('.conv-row')", timeout=8)
+    self.assertEqual(g.eval(guard), [])
+
+  def test_tooltip_lifecycle_and_native_title_fallback(self):
+    c = Chrome().open_page(1440, 900)
+    self.addCleanup(c.close)
+    qa_shots._start(c, self.proxy.base)
+    c.eval("""const tip = document.querySelector('#lyra-tip');
+      const one = document.createElement('button'), two = document.createElement('button');
+      one.title = 'Details'; two.textContent = 'Second'; two.dataset.tip = 'More about the second';
+      two.setAttribute('aria-describedby', 'agents-title');
+      const host = document.createElement('div'); host.append(one, two); document.body.prepend(host);
+      host.style.position='fixed'; host.style.inset='10px auto auto 10px'; host.style.zIndex='80';
+      const point = (el, type, pointerType='mouse') => el.dispatchEvent(new PointerEvent(type,{bubbles:true,pointerType}));
+      const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))""")
+    self.assertTrue(c.eval("one.dataset.tip === 'Details' && one.getAttribute('aria-label') === 'Details' && !one.hasAttribute('title')"))
+    result = c.eval("""(async () => {
+      point(one, 'pointerover'); await sleep(230); const cold = tip.hidden;
+      await sleep(300); const visible = !tip.hidden && tip.textContent === 'Details';
+      point(one, 'pointerout'); await sleep(20); const grace = !tip.hidden;
+      await sleep(120); const left = tip.hidden;
+      point(two, 'pointerover'); await sleep(50);
+      return [cold,visible,grace,left,!tip.hidden,two.getAttribute('aria-describedby')];
+    })()""")
+    self.assertEqual(result, [True, True, True, True, True, 'agents-title lyra-tip'])
+    c.eval("two.title = '<em>Updated</em>'")
+    c.wait_for("tip.textContent === '<em>Updated</em>' && !tip.querySelector('em')")
+    c.eval("const menu = document.getElementById('notify-menu'); menu.hidden = false")
+    c.wait_for("tip.hidden")
+    self.assertEqual(c.eval("two.getAttribute('aria-describedby')"), 'agents-title')
+    c.eval("point(two,'pointerover')")
+    self.assertTrue(c.eval("tip.hidden"))
+    c.eval("menu.hidden = true; point(two, 'pointerover')")
+    c.wait_for("!tip.hidden")
+    c.eval("two.remove()")
+    c.wait_for("tip.hidden")
+    c.eval("point(one, 'pointerover', 'touch')")
+    self.assertTrue(c.eval("(async () => { await sleep(550); return tip.hidden })()"))
+    c.send('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 5})
+    self.assertTrue(c.eval("matchMedia('(hover: none)').matches"))
+    c.eval("point(one, 'pointerover')")
+    self.assertTrue(c.eval("(async () => { await sleep(550); return tip.hidden })()"))
+    c.send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+    c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-reduced-motion', 'value': 'reduce'}]})
+    c.wait_for("!matchMedia('(hover: none)').matches && matchMedia('(prefers-reduced-motion: reduce)').matches", timeout=5)
+    # Chrome delivers the media change at a rendering boundary. Let the tooltip handle it before hovering.
+    c.eval("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))")
+    c.eval("point(one, 'pointerover')")
+    c.wait_for("!tip.hidden")
+    self.assertTrue(c.eval("['--tip-dx','--tip-dy'].every(k=>getComputedStyle(tip).getPropertyValue(k).trim()==='0px')"))
+    c.eval("point(one, 'pointerdown')")
+    self.assertTrue(c.eval("tip.hidden"))
+
+  def test_tooltip_interaction_and_placement(self):
+    # A narrow mouse viewport exercises hover independently of the touch suppression check.
+    for width, height, theme in ((1440, 900, 'light'), (1440, 900, 'dark'),
+                                 (960, 900, 'light'), (390, 844, 'light'), (390, 844, 'dark')):
+      with self.subTest(width=width, theme=theme):
+        c = Chrome().open_page(width, height)
+        try:
+          c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
+          qa_shots._start(c, self.proxy.base)
+          self.open_chat(c, 'Dario')
+          c.eval("""const tip = document.getElementById('lyra-tip');
+            const search = document.querySelector('.conv-search-btn');
+            const quick = [...document.querySelectorAll('.rx-quick')].reverse().find(el => el.dataset.tip.startsWith('React with'));
+            const bubble = quick.closest('.bubble');
+            const rect = el => el.getBoundingClientRect();
+            const center = el => {const r=rect(el); return [r.x+r.width/2, r.y+r.height/2]};
+            quick.scrollIntoView({block:'center'})""")
+          def point(element):
+            x, y = c.eval('center(' + element + ')')
+            c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y})
+          def capture(name):
+            dest = os.environ.get('LYRA_TOOLTIP_SHOTS')
+            if dest and width != 960:
+              time.sleep(.15)
+              c.screenshot(str(Path(dest) / f'{name}-{width}-{theme}.png'))
+          point('bubble')
+          point('quick')
+          c.wait_for("!tip.hidden && tip.textContent === quick.dataset.tip", timeout=4)
+          self.assertEqual(c.eval("tip.dataset.side"), 'above')
+          toolbar_top, tip_bottom, connected = c.eval("[rect(bubble.querySelector('.msg-tools')).top, rect(tip).bottom, quick.isConnected]")
+          self.assertTrue(connected)
+          self.assertLessEqual(tip_bottom, toolbar_top)
+          self.assertFalse(c.eval("quick.hasAttribute('aria-describedby')"))
+          capture('react')
+          point('search')
+          c.wait_for("!tip.hidden && tip.querySelector('kbd').textContent === 'F'")
+          self.assertEqual(c.eval("tip.querySelector('span > span').textContent"), 'Search chat')
+          self.assertTrue(c.eval("rect(tip).left >= 7.9 && rect(tip).right <= document.documentElement.clientWidth - 7.9"))
+          capture('search')
+          # Keyboard modality is established by a real key before moving focus.
+          c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': 1, 'y': 1})
+          self.board_key(c, 'Shift', 16)
+          c.eval("search.focus()")
+          c.wait_for("search.matches(':focus-visible') && !tip.hidden && search.getAttribute('aria-describedby')?.includes(tip.id)")
+          capture('focus')
+          self.board_key(c, 'Escape', 27)
+          self.assertTrue(c.eval("tip.hidden && document.activeElement === search && !search.hasAttribute('aria-describedby')"))
+          self.assertEqual(c.console_problems(), [])
+        finally:
+          c.close()
+
   def test_select_groups_typeahead_form_values_and_viewport_edges(self):
     chrome = Chrome().open_page(360, 640)
     try:
@@ -93,7 +227,7 @@ class WiredBoardTests(unittest.TestCase):
       self.press(chrome, ' ', 'Space', 32, ' ')
       self.assertEqual(chrome.eval("new FormData(fixture.form).get(fixture.name)"), 'Atlas')
       chrome.eval("fixture.value='Zulu'; true")
-      self.assertEqual(chrome.eval("control().title"), 'Zulu')
+      self.assertEqual(chrome.eval("control().dataset.tip"), 'Zulu')
       chrome.eval("control().click(); fixture.parentNode.querySelector('.select-trigger').blur(); document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true})); true")
       self.assertTrue(chrome.eval("!popupList()"))
       chrome.eval("""control().click(); document.getElementById('roster').dispatchEvent(new Event('scroll')); true""")
@@ -188,7 +322,7 @@ class WiredBoardTests(unittest.TestCase):
         try:
           qa_shots._start(chrome, self.proxy.base)
           chrome.eval("__qa.tab('projects')")
-          chrome.eval("[...document.querySelectorAll('button')].find(b=>b.title==='New project' || b.getAttribute('aria-label')==='New project' || b.textContent==='New project').click()")
+          chrome.eval("[...document.querySelectorAll('button')].find(b=>b.dataset.tip==='New project' || b.getAttribute('aria-label')==='New project' || b.textContent==='New project').click()")
           chrome.wait_for("document.getElementById('project-dialog').open")
           chrome.eval("""window.sel = document.getElementById('pf-pm');
             window.trigger = sel.parentElement.querySelector('.select-trigger');
@@ -224,7 +358,7 @@ class WiredBoardTests(unittest.TestCase):
             self.press(chrome, 'Enter', 'Enter', 13, '')
             self.press(chrome, 'End', 'End', 35, '')
             self.press(chrome, 'Enter', 'Enter', 13, '')
-            self.assertTrue(chrome.eval("!menu() && changes===1 && sel.selectedIndex===sel.length-1 && trigger.title===sel.selectedOptions[0].label"))
+            self.assertTrue(chrome.eval("!menu() && changes===1 && sel.selectedIndex===sel.length-1 && trigger.dataset.tip===sel.selectedOptions[0].label"))
             self.press(chrome, ' ', 'Space', 32, ' ')
             self.press_tab(chrome)
             self.assertTrue(chrome.eval("!menu() && document.activeElement===trigger && sel.closest('dialog').open"))
@@ -1118,10 +1252,10 @@ class WiredBoardTests(unittest.TestCase):
             expand = f"{qrow}.querySelector('.conv-expand')"
             if chrome.eval(f"{expand}.getAttribute('aria-expanded')") == 'true':
               chrome.eval(f"{expand}.click()")
-            self.assertEqual(chrome.eval(f"{qrow}.querySelector('.question-badge').title"), '1 open question')
+            self.assertEqual(chrome.eval(f"{qrow}.querySelector('.question-badge').dataset.tip"), '1 open question')
             self.assertFalse(chrome.eval(f"!!{qrow}.querySelector('.quiet-unread-dot')"))
             chrome.eval(f"{expand}.click()")
-            self.assertEqual(chrome.eval(f"{qrow}.querySelector('.quiet-unread-dot').title"), '1 new message, none mention you')
+            self.assertEqual(chrome.eval(f"{qrow}.querySelector('.quiet-unread-dot').dataset.tip"), '1 new message, none mention you')
             chrome.eval("notifyToggle.click()")
             chrome.wait_for("notifyToggle.getAttribute('aria-expanded') === 'true'")
             self.assertTrue(chrome.eval("""(() => { const r = document.querySelector('#notify-menu').getBoundingClientRect();
@@ -1306,7 +1440,7 @@ class WiredBoardTests(unittest.TestCase):
       chrome.session = one
       chrome.wait_for(f"!!{row(a)}.querySelector('.quiet-unread-dot')")
       self.assertEqual(chrome.eval('prefWrites'), writes)
-      self.assertEqual(chrome.eval(f"{row(a)}.querySelector('.quiet-unread-dot').title"), '3 new messages, none mention you')
+      self.assertEqual(chrome.eval(f"{row(a)}.querySelector('.quiet-unread-dot').dataset.tip"), '3 new messages, none mention you')
       chrome.eval("notifyToggle.click()")
       self.assertTrue(chrome.eval("document.querySelector('#notify-menu').getBoundingClientRect().right <= innerWidth"))
       self.assertTrue(chrome.eval("document.documentElement.scrollWidth <= innerWidth"))
@@ -3374,10 +3508,10 @@ class WiredBoardTests(unittest.TestCase):
             pro_quota(10)
             c.wait_for("S.view.quotaAlertDismissed.length===1")
             groups(2, 4)
-            c.wait_for("document.querySelector('.quota-hide')?.title.includes('Claude/GPT')")
+            c.wait_for("document.querySelector('.quota-hide')?.dataset.tip.includes('Claude/GPT')")
             pro_quota(5)
             c.eval("document.querySelector('.quota-hide').click()")
-            c.wait_for("document.querySelector('.quota-hide')?.title.includes('Claude Pro')")
+            c.wait_for("document.querySelector('.quota-hide')?.dataset.tip.includes('Claude Pro')")
             self.assertEqual(c.console_problems(), [])
           finally:
             c.close()
@@ -3398,7 +3532,7 @@ class WiredBoardTests(unittest.TestCase):
       chrome.eval("document.querySelector('.seg-btn[data-group=\"provider\"]').click(), true")
       chrome.wait_for(f"!!document.querySelector('{card}')", timeout=5)
       self.assertEqual(chrome.eval(f"document.querySelector('{card} .rail-sub').textContent"), 'Claude Code')
-      self.assertNotIn(email, chrome.eval(f"document.querySelector('{card}').textContent + ' ' + document.querySelector('{card}').title"))
+      self.assertNotIn(email, chrome.eval(f"document.querySelector('{card}').textContent + ' ' + document.querySelector('{card}').dataset.tip"))
       chrome.eval(f"document.querySelector('{card}').click(), true")
       details = f"#pool-details-{pool['id']}"
       chrome.wait_for(f"!!document.querySelector('{details} .kv')", timeout=5)
@@ -3489,7 +3623,7 @@ class WiredBoardTests(unittest.TestCase):
       chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5", timeout=20)
       self.open_chat(chrome, 'Kimi', ready=f"!!{pill}")
       self.assertEqual(chrome.eval(state), f'true {thumbs}1')
-      self.assertEqual(chrome.eval(f"{pill}.title"), f'{thumbs} You')
+      self.assertEqual(chrome.eval(f"{pill}.dataset.tip"), f'{thumbs} You')
       self.assertEqual(chrome.console_problems(), [])
     finally:
       chrome.close()
@@ -4407,11 +4541,11 @@ class WiredBoardTests(unittest.TestCase):
       rail_retired = chrome.eval("(() => { const av = document.querySelector('#th-list .th-item.is-current .th-who .avatar');"
                                  " return [av.classList.contains('is-retired'), av.getAttribute('data-retired'),"
                                  " getComputedStyle(av).filter.indexOf('grayscale') !== -1,"
-                                 " !!av.querySelector('.avatar-status'), av.title]; })()")
+                                 " !!av.querySelector('.avatar-status'), av.dataset.tip]; })()")
       self.assertEqual(rail_retired, [True, 'true', True, False, 'Retiree (Retired)'])
       inline_retired = chrome.eval("(() => { const av = document.querySelector('#th-list .th-item.is-current .th-inline-person.is-retired .avatar');"
                                    " return [getComputedStyle(av).filter.indexOf('grayscale') !== -1,"
-                                   " !!av.querySelector('.avatar-status'), av.title,"
+                                   " !!av.querySelector('.avatar-status'), av.dataset.tip,"
                                    " document.querySelector('#th-list .th-item.is-current .th-workers .is-retired').textContent,"
                                    " document.querySelector('#th-list .th-item:first-child .th-handoff .th-inline-person').classList.contains('is-retired')]; })()")
       self.assertEqual(inline_retired, [True, False, 'Retiree (Retired)', 'Retiree', True])

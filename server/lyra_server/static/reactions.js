@@ -37,7 +37,7 @@
     pills.forEach(function (p) {
       var b = el('button', {
         type: 'button', class: 'rx-pill' + (p.mine ? ' is-mine' : ''), 'data-emoji': p.emoji,
-        'aria-pressed': String(p.mine), 'aria-disabled': can ? null : 'true', title: p.title,
+        'aria-pressed': String(p.mine), 'aria-disabled': can ? null : 'true', 'data-tip': p.title,
         'aria-label': can ? p.label : p.emoji + ' ' + p.count + ', from ' + p.names.join(', '),
       }, [el('span', { class: 'rx-emoji', 'aria-hidden': 'true', text: p.emoji }),
         el('span', { class: 'rx-count tnum', 'aria-hidden': 'true', text: String(p.count) })]);
@@ -56,12 +56,12 @@
       var emoji = o.emoji || LB.QUICK_EMOJI;
       var say = o.mine ? 'Remove your ' + emoji : 'React with ' + emoji;
       quick = el('button', { type: 'button', class: 'msg-tool rx-quick', 'data-act': 'react',
-        'aria-pressed': String(!!o.mine), 'aria-label': say, title: say },
+        'aria-pressed': String(!!o.mine), 'aria-label': say, 'data-tip': say },
       [el('span', { 'aria-hidden': 'true', text: emoji })]);
       if (o.onQuick) quick.addEventListener('click', function () { o.onQuick(); });
     }
     var more = el('button', { type: 'button', class: 'msg-tool msg-more', 'data-act': 'more', 'aria-label': 'Message actions',
-      title: 'Message actions', 'aria-haspopup': 'menu', 'aria-expanded': 'false' },
+      'data-tip': 'Message actions', 'aria-haspopup': 'menu', 'aria-expanded': 'false' },
     [o.moreIcon || el('span', { 'aria-hidden': 'true', text: '…' })]);
     if (o.onMore) more.addEventListener('click', function (ev) { o.onMore(ev); });
     return el('div', { class: 'msg-tools' }, quick ? [quick, more] : [more]);

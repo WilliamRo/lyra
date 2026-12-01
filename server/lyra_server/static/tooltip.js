@@ -1,0 +1,181 @@
+// One delegated tooltip for the board, including controls added by live updates.
+(() => {
+  'use strict';
+  const doc = document;
+  const hintSelector = '[data-tip], [title]:not(iframe, abbr)';
+  const overlays = 'dialog[open], [role="menu"]:not([hidden]), [role="listbox"]:not([hidden])';
+  const noHover = matchMedia('(hover: none)');
+  const tip = doc.createElement('div');
+  const content = doc.createElement('span');
+  const text = doc.createElement('span');
+  const key = doc.createElement('kbd');
+  tip.id = 'lyra-tip';
+  tip.setAttribute('role', 'tooltip');
+  tip.hidden = true;
+  content.append(text, key);
+  tip.append(content);
+  doc.body.append(tip);
+
+  let anchor, described, focusTarget, showTimer, leaveTimer, touch = false;
+  let lastVisible = -Infinity, frame = 0;
+
+  function nameOf(el) {
+    const ids = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
+    return ids.map(id => doc.getElementById(id)?.textContent || '').join(' ').trim()
+      || el.getAttribute('aria-label') || el.labels?.[0]?.textContent.trim()
+      || el.getAttribute('alt') || el.textContent.trim();
+  }
+  function migrate(el) {
+    if (!el.matches('[title]:not(iframe, abbr)') || !el.dataset) return;
+    const value = el.getAttribute('title');
+    el.removeAttribute('title');
+    el.dataset.tip = value;
+    if (value && el.matches('button, a[href], input, select, textarea, [role="button"], [role="img"]') && !nameOf(el)) {
+      el.setAttribute('aria-label', value);
+    }
+  }
+  function trigger(el) {
+    const node = el?.closest?.(hintSelector);
+    if (node) migrate(node);
+    return node?.dataset.tip ? node : null;
+  }
+  function describe(el) {
+    if (described === el) return;
+    if (described) {
+      const ids = (described.getAttribute('aria-describedby') || '').split(/\s+/).filter(id => id && id !== tip.id);
+      if (ids.length) described.setAttribute('aria-describedby', ids.join(' '));
+      else described.removeAttribute('aria-describedby');
+    }
+    described = el;
+    if (el) {
+      const ids = new Set((el.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean));
+      el.setAttribute('aria-describedby', [...ids.add(tip.id)].join(' '));
+    }
+  }
+  function hide() {
+    clearTimeout(showTimer);
+    clearTimeout(leaveTimer);
+    cancelAnimationFrame(frame);
+    if (!tip.hidden) lastVisible = performance.now();
+    tip.hidden = true;
+    describe(null);
+    activeChanges.disconnect();
+    anchor = focusTarget = null;
+  }
+  const clamp = (n, lo, hi) => Math.max(lo, Math.min(n, hi));
+  function position(box, bar) {
+    const ref = bar || box;
+    const {width: w, height: h} = tip.getBoundingClientRect();
+    const cx = box.left + box.width / 2, cy = box.top + box.height / 2;
+    let x = cx - w / 2, y = ref.top - h - 8, side = 'above';
+    if (y < 8) {
+      if (bar && bar.left >= w + 16) {
+        x = bar.left - w - 8; y = bar.top + (bar.height - h) / 2; side = 'left';
+      } else {
+        y = ref.bottom + 8; side = 'below';
+      }
+    }
+    const root = doc.documentElement;
+    x = clamp(x, 8, root.clientWidth - w - 8);
+    y = clamp(y, 8, root.clientHeight - h - 8);
+    const body = bar && anchor.closest('.bubble')?.querySelector('.msg-body')?.getBoundingClientRect();
+    if (body && x < body.right && x + w > body.left && y < body.bottom && y + h > body.top) {
+      // The viewport can cut through the message. Use the space below its text if it fits.
+      if (body.bottom + 8 + h > root.clientHeight - 8) { hide(); return; }
+      side = 'below';
+      y = body.bottom + 8;
+    }
+    tip.style.left = x + 'px';
+    tip.style.top = y + 'px';
+    tip.style.setProperty('--arrow-x', clamp(cx - x, 10, w - 10) + 'px');
+    tip.style.setProperty('--arrow-y', clamp(cy - y, 10, h - 10) + 'px');
+    tip.dataset.side = side;
+  }
+  function blocked() {
+    return !anchor?.isConnected || !anchor.dataset.tip || !anchor.getClientRects().length ||
+      noHover.matches || Array.from(doc.querySelectorAll(overlays)).some(el => el.getClientRects().length);
+  }
+  function show() {
+    if (blocked()) { hide(); return; }
+    const label = anchor.dataset.tip.trim();
+    const shortcut = anchor.getAttribute('aria-keyshortcuts') || '';
+    const suffix = ' (' + shortcut + ')';
+    text.textContent = shortcut && label.endsWith(suffix) ? label.slice(0, -suffix.length) : label;
+    key.hidden = !shortcut;
+    key.textContent = shortcut;
+    const target = focusTarget || anchor;
+    describe(shortcut || text.textContent !== nameOf(target) ? target : null);
+    tip.hidden = false;
+    cancelAnimationFrame(frame);
+    // Images, fonts and live rows can move the trigger even when nobody scrolls.
+    const toolbar = anchor.closest('.msg-tools');
+    let previous = '';
+    function follow() {
+      const box = anchor.getBoundingClientRect(), bar = toolbar?.getBoundingClientRect();
+      const bounds = [box.x, box.y, box.width, box.height, bar?.x, bar?.y, bar?.width, bar?.height].join();
+      if (bounds !== previous) { previous = bounds; position(box, bar); }
+      if (!tip.hidden) frame = requestAnimationFrame(follow);
+    }
+    follow();
+  }
+  // Only watch menu visibility and the current hint for the life of an interaction.
+  const activeChanges = new MutationObserver(records => {
+    if (blocked()) hide();
+    else if (!tip.hidden && records.some(r => r.target === anchor)) show();
+  });
+  function schedule(node, focused) {
+    if (!node || noHover.matches || touch) { hide(); return; }
+    clearTimeout(leaveTimer);
+    if (node === anchor && focused === focusTarget) return;
+    hide();
+    anchor = node;
+    focusTarget = focused;
+    if (blocked()) { hide(); return; }
+    activeChanges.observe(doc.body, {subtree: true, attributes: true, attributeFilter: ['open', 'hidden']});
+    activeChanges.observe(anchor, {attributes: true, attributeFilter: ['data-tip', 'aria-keyshortcuts', 'hidden']});
+    const delay = focused ? 150 : performance.now() - lastVisible < 800 ? 0 : 450;
+    showTimer = setTimeout(show, delay);
+  }
+
+  doc.querySelectorAll('[title]').forEach(migrate);
+  new MutationObserver(records => {
+    for (const r of records) {
+      if (r.type === 'attributes') { migrate(r.target); continue; }
+      for (const n of r.addedNodes) {
+        if (n.nodeType !== 1) continue;
+        if (n.hasAttribute('title')) migrate(n);
+        n.querySelectorAll('[title]').forEach(migrate);
+      }
+    }
+    if (anchor && blocked()) hide();
+  }).observe(doc.body, {subtree: true, childList: true, attributes: true, attributeFilter: ['title']});
+
+  doc.addEventListener('pointerover', e => {
+    touch = e.pointerType === 'touch';
+    schedule(trigger(e.target), null);
+  });
+  doc.addEventListener('pointerout', e => {
+    if (!anchor || anchor.contains(e.relatedTarget)) return;
+    clearTimeout(leaveTimer);
+    if (tip.hidden) { hide(); return; }
+    leaveTimer = setTimeout(hide, 80);
+  });
+  doc.addEventListener('focusin', e => {
+    if (e.target.matches(':focus-visible')) schedule(trigger(e.target), e.target);
+  });
+  doc.addEventListener('focusout', e => { if (focusTarget === e.target) hide(); });
+  doc.addEventListener('keydown', e => {
+    touch = false;
+    if (e.key === 'Escape' && anchor) {
+      const visible = !tip.hidden;
+      hide();
+      if (visible) { e.preventDefault(); e.stopImmediatePropagation(); }
+    }
+  }, true);
+  doc.addEventListener('pointerdown', e => { touch = e.pointerType === 'touch'; hide(); }, true);
+  doc.addEventListener('click', hide, true);
+  doc.addEventListener('scroll', hide, true);
+  window.addEventListener('resize', hide);
+  window.addEventListener('blur', hide);
+  noHover.addEventListener('change', hide);
+})();
