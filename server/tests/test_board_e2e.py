@@ -667,8 +667,21 @@ class WiredBoardTests(unittest.TestCase):
             click(msg+' .msg-body')
           browser.wait_for(f"document.querySelector({json.dumps(msg+' .msg-tools')}).getBoundingClientRect().height>0")
           capture('message')
-          browser.eval("location.reload()")
-          browser.wait_for("document.querySelector('.fav-count')?.textContent==='3'")
+          # The old document already shows three favorites. Wait for a new main-frame
+          # load before querying the DOM again, so the click cannot race the reload.
+          browser.send('Page.setLifecycleEventsEnabled', {'enabled': True})
+          frame = browser.send('Page.getFrameTree')['frameTree']['frame']
+          event_start = len(browser.events)
+          browser.send('Page.reload')
+          deadline = time.monotonic() + 60
+          while not any(e['method'] == 'Page.lifecycleEvent' and e.get('sessionId') == browser.session
+                        and e['params']['name'] == 'load' and e['params']['frameId'] == frame['id']
+                        and e['params']['loaderId'] != frame['loaderId'] for e in browser.events[event_start:]):
+            self.assertLess(time.monotonic(), deadline, 'the reloaded favorites page did not finish loading')
+            time.sleep(0.05)
+          # The count comes from /board, but the message subtitle uses /conversations.
+          browser.wait_for("document.querySelector('#fav-open .fav-count')?.textContent==='3' && "
+                           f"S.convs.some(c => c.id === {self.board.history['conv']})")
           click('#fav-open')
           browser.wait_for("document.querySelectorAll('.fav-row').length===3")
           subtitle = browser.eval("document.querySelector('.fav-row[data-type=message] .fav-sub').textContent")
