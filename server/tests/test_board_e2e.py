@@ -115,6 +115,13 @@ class WiredBoardTests(unittest.TestCase):
             self.assertFalse(chrome.eval("!!document.querySelector('#pane-agents,#sidebar-toggle,[data-tab=senate]')"))
             chrome.eval("document.getElementById('projects-tab').click()")
             self.assertEqual(chrome.eval("document.querySelectorAll('#cards h4').length"), 1)
+            self.assertFalse(chrome.eval("!!document.querySelector('#cards article > .fav-btn')"))
+            chrome.eval("document.querySelector('#cards section .fav-btn').click()")
+            chrome.wait_for("document.querySelector('.fav-count').textContent==='1'")
+            chrome.eval("document.getElementById('fav-open').click()")
+            chrome.wait_for("!!document.querySelector('#fav-list [data-type=task]')")
+            self.assertEqual(chrome.eval("document.querySelectorAll('.fav-row').length"), 1)
+            chrome.eval("document.getElementById('fav-close').click()")
             chrome.eval("[...document.querySelectorAll('#cards button')].find(b=>b.textContent==='Task history').click()")
             chrome.wait_for("!!document.querySelector('#cards ol li')")
             chrome.eval("[...document.querySelectorAll('#cards button')].find(b=>b.textContent==='Task chat').click()")
@@ -136,8 +143,12 @@ class WiredBoardTests(unittest.TestCase):
             self.assertTrue(chrome.eval("document.documentElement.scrollWidth <= innerWidth + 1"))
             guest = next(g for g in owner.call('GET', '/api/v1/admin/guests')['guests']
                          if g['username'] == f'reader-{width}-{theme}')
+            chrome.eval("window.previousTaskStar=document.querySelector('#cards section .fav-btn'),true")
             owner.call('PATCH', f"/api/v1/admin/guests/{guest['guest_id']}", {'task_ids': []})
             chrome.wait_for("!document.querySelector('#threads button') && !document.getElementById('messages').textContent")
+            chrome.eval("window.previousTaskStar.click()")
+            chrome.wait_for("document.getElementById('notice').textContent.includes('404')")
+            self.assertEqual(chrome.eval("document.querySelector('.fav-count').textContent"), '0')
             owner.call('DELETE', f"/api/v1/admin/guests/{guest['guest_id']}")
             chrome.wait_for("document.getElementById('workspace').hidden")
           finally:
@@ -170,20 +181,99 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['overflow'], [], 'elements crossing their containers')
 
   def test_desktop_board_light(self):
-    self.check(self.run_probe(1440, 900), 'desktop', 113)        # +1 Task #46 inline history avatars
+    self.check(self.run_probe(1440, 900), 'desktop', 114)        # +1 Task #46 inline history avatars
 
   def test_desktop_board_dark(self):
-    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 113, theme='dark')
+    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 114, theme='dark')
 
   def test_phone_board_light(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2)
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 22)                                   # +1 Task #46 inline history avatars
+    self.check(r, 'mobile', 23)                                   # +1 Task #46 inline history avatars
 
   def test_phone_board_dark(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2, theme='dark')
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 22, theme='dark')
+    self.check(r, 'mobile', 23, theme='dark')
+
+  def test_favorites_sheet_navigation_and_captures(self):
+    shots = os.environ.get('LYRA_FAVORITES_SHOTS')
+    for width, height, theme in [(1440,900,'light'), (1440,900,'dark'), (390,844,'light'),
+                                  (390,844,'dark'), (360,800,'light')]:
+      with self.subTest(width=width, theme=theme):
+        browser = Chrome().open_page(width,height,mobile=width < 600)
+        def click(selector):
+          browser.eval(f"document.querySelector({json.dumps(selector)}).click(),true")
+        def capture(name):
+          if shots and width != 360:
+            path = Path(shots) / f'{width}-{theme}-{name}.png'
+            path.parent.mkdir(parents=True,exist_ok=True)
+            time.sleep(.18)
+            browser.screenshot(path)
+        try:
+          for f in self.board.owner.call('GET','/api/v1/favorites')['favorites']:
+            self.board.owner.call('DELETE',f"/api/v1/favorites/{f['item_type']}/{f['item_id']}")
+          browser.send('Emulation.setEmulatedMedia', {'features':[{'name':'prefers-color-scheme','value':theme}]})
+          qa_shots._start(browser,self.proxy.base)
+          browser.eval("__qa.tab('projects')")
+          click('#fav-open')
+          browser.wait_for("document.querySelector('#fav-empty').textContent==='Nothing starred yet.'")
+          for kind, expected in [('all','Nothing starred yet.'),('project','No starred projects yet. Star one from its card.'),
+                                  ('task','No starred tasks yet. Star one from its row.'),('message','No starred messages yet. Star one from its actions row.')]:
+            click('[data-filter="'+kind+'"][role=radio]')
+            self.assertEqual(browser.eval("document.querySelector('#fav-empty').textContent"),expected)
+            capture('empty-'+kind)
+          self.assertTrue(browser.eval("document.querySelector('#fav-dialog').scrollWidth<=document.querySelector('#fav-dialog').clientWidth"))
+          self.raw(browser,'Escape','Escape',27)
+          browser.wait_for("document.activeElement.id==='fav-open'")
+          project = browser.eval("S.board.projects.find(p=>p.tasks.length).id")
+          card = f'.proj-card[data-project-id="{project}"]'
+          click(card+' > .fav-btn')
+          browser.wait_for("S.board.favorites.length===1")
+          capture('project-cards')
+          click(card+' .proj-card-main')
+          task = browser.eval("Number(document.querySelector('.task[data-task-id]').dataset.taskId)")
+          task_row = f'.task[data-task-id="{task}"]'
+          click(task_row+' .task-side > .fav-btn:first-child')
+          browser.wait_for("S.board.favorites.length===2")
+          capture('task')
+          mid = self.board.history['cross']
+          self.open_chat(browser,'Kimi',ready=f"!!document.querySelector('.msg[data-msg-id=\\\"{mid}\\\"]')")
+          msg = f'.msg[data-msg-id="{mid}"]'
+          browser.eval(f"document.querySelector({json.dumps(msg)}).scrollIntoView({{block:'center'}}),true")
+          click(msg+' .msg-tools .fav-btn')
+          browser.wait_for("S.board.favorites.length===3")
+          browser.eval(f"document.querySelector({json.dumps(msg+' .fav-btn')}).focus(),true")
+          self.assertTrue(browser.eval(f"!document.querySelector({json.dumps(msg+' .fav-foot')}).hidden"))
+          if width < 600:
+            click(msg+' .msg-body')
+          browser.wait_for(f"document.querySelector({json.dumps(msg+' .msg-tools')}).getBoundingClientRect().height>0")
+          capture('message')
+          browser.eval("location.reload()")
+          browser.wait_for("document.querySelector('.fav-count')?.textContent==='3'")
+          click('#fav-open')
+          browser.wait_for("document.querySelectorAll('.fav-row').length===3")
+          subtitle = browser.eval("document.querySelector('.fav-row[data-type=message] .fav-sub').textContent")
+          self.assertTrue(subtitle.startswith('Kimi, '),subtitle)
+          self.assertNotIn('Owner',subtitle)
+          capture('all')
+          for kind in ('project','task','message'):
+            click('[data-filter="'+kind+'"][role=radio]')
+            self.assertEqual(browser.eval("[...document.querySelectorAll('.fav-row')].map(n=>n.dataset.type)"),[kind])
+            click('.fav-row .fav-main')
+            browser.wait_for("!document.querySelector('#fav-dialog').open && document.activeElement.id==='fav-open'")
+            if kind=='project':
+              self.assertEqual(browser.eval('S.view.activeProjectId'),project)
+            else:
+              target = task_row if kind=='task' else msg
+              browser.wait_for(f"document.querySelector({json.dumps(target)})?.classList.contains('is-jump-target')")
+            if kind!='message':
+              click('#fav-open')
+              browser.wait_for("document.querySelectorAll('.fav-row').length===3")
+          self.assertLessEqual(browser.eval('document.documentElement.scrollWidth'),width)
+          self.assertEqual(browser.console_problems(),[])
+        finally:
+          browser.close()
 
   def test_initial_load_reads_board_then_conversations_then_events(self):
     # The SSE cursor comes from /board; /conversations must be read after it and the stream opened
@@ -3087,14 +3177,14 @@ class WiredBoardTests(unittest.TestCase):
       # i. Kimi's DM. Kimi's message: React, Reply, then the ID. The owner's own message: no Reply, the ID still.
       self.open_chat(chrome, 'Kimi', ready=f"!!document.querySelector('#messages .msg[data-msg-id=\"{h['cross']}\"]')")
       open_menu(h['cross'])
-      self.assertEqual(chrome.eval(acts), 'react,reply,copy-id')
+      self.assertEqual(chrome.eval(acts), 'react,reply,favorite,copy-id')
       self.assertEqual(chrome.eval(ref), f"#{h['cross']}")
       self.assertEqual(chrome.eval("getComputedStyle(document.querySelector('#msg-menu .ctx-id')).fontVariantNumeric"), 'tabular-nums')
-      self.assertTrue(chrome.eval("!!document.querySelector('#msg-menu [data-act=\"reply\"] + .ctx-sep + [data-act=\"copy-id\"]')"),
+      self.assertTrue(chrome.eval("!!document.querySelector('#msg-menu [data-act=\"favorite\"] + .ctx-sep + [data-act=\"copy-id\"]')"),
                       'one quiet separator, then the ID')
       # Keyboard only: arrows reach Copy ID, Tab never moves focus, Enter copies.
-      self.raw(chrome, 'ArrowDown', 'ArrowDown', 40)
-      self.raw(chrome, 'ArrowDown', 'ArrowDown', 40)
+      for _ in range(3):
+        self.raw(chrome, 'ArrowDown', 'ArrowDown', 40)
       self.assertEqual(chrome.eval("document.activeElement.dataset.act"), 'copy-id')
       self.press_tab(chrome)
       self.assertEqual(chrome.eval("document.activeElement.dataset.act"), 'copy-id', 'Tab stays put')
@@ -3107,7 +3197,7 @@ class WiredBoardTests(unittest.TestCase):
       self.raw(chrome, 'Escape', 'Escape', 27)
       self.assertTrue(chrome.eval("document.getElementById('msg-menu').hidden"))
       open_menu(h['reply'])                                   # the owner's own message
-      self.assertEqual(chrome.eval(acts), 'react,copy-id')
+      self.assertEqual(chrome.eval(acts), 'react,favorite,copy-id')
       self.assertEqual(chrome.eval(ref), f"#{h['reply']}")
       chrome.eval("document.querySelector('#msg-menu [data-act=\"copy-id\"]').click(), true")
       chrome.wait_for(f"{label} === 'Copied'", timeout=3)
@@ -3121,7 +3211,7 @@ class WiredBoardTests(unittest.TestCase):
       row = f"document.querySelector('#messages .msg[data-msg-id=\"{team['message']}\"]')"
       self.assertEqual(chrome.eval(f"[...{row}.querySelectorAll('.msg-tool')].map((b) => b.dataset.act).join()"), 'more')
       open_menu(team['message'])
-      self.assertEqual(chrome.eval(acts), 'copy-id')
+      self.assertEqual(chrome.eval(acts), 'favorite,copy-id')
       self.assertEqual(chrome.eval(ref), f"#{team['message']}")
       self.raw(chrome, 'Escape', 'Escape', 27)
       chrome.eval(f"{row}.querySelector('.msg-more').click(), true")
@@ -3183,6 +3273,8 @@ class WiredBoardTests(unittest.TestCase):
       self.assertEqual(chrome.eval("document.activeElement.dataset.act"), 'copy-id', 'focus is back on Copy ID')
       self.assertEqual(chrome.eval("navigator.clipboard === undefined"), True)
       # Arrows still move through the open menu, and Escape still closes it (back to the message).
+      self.raw(chrome, 'ArrowUp', 'ArrowUp', 38)
+      self.assertEqual(chrome.eval("document.activeElement.dataset.act"), 'favorite')
       self.raw(chrome, 'ArrowUp', 'ArrowUp', 38)
       self.assertEqual(chrome.eval("document.activeElement.dataset.act"), 'reply')
       self.raw(chrome, 'Escape', 'Escape', 27)

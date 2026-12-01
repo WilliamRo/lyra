@@ -1403,7 +1403,26 @@
     return (mb >= 10 || Math.round(mb) === mb ? String(Math.round(mb)) : mb.toFixed(1)) + ' MB';
   }
 
+  function shortTime(ts) {
+    if (!ts) return '';
+    const d = new Date(ts * 1000);
+    if (d.toDateString() === new Date().toDateString()) {
+      return new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' }).format(d);
+    }
+    return new Intl.DateTimeFormat([], { month: 'short', day: 'numeric' }).format(d);
+  }
+
+  function favoriteKey(kind, id) { return kind + ':' + id; }
+
+  function favoriteRows(items, filter) {
+    return items.filter(function (f) { return filter === 'all' || f.item_type === filter; })
+      .sort(function (a, b) { return b.created_at - a.created_at || a.item_type.localeCompare(b.item_type) || a.item_id - b.item_id; });
+  }
+
   root.LyraBoard = {
+    shortTime: shortTime,
+    favoriteKey: favoriteKey,
+    favoriteRows: favoriteRows,
     version: '1.5.0',
     ATTACHMENT_CAP: ATTACHMENT_CAP,
     WINDOW: WINDOW,

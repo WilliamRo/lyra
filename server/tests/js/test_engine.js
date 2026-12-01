@@ -1383,6 +1383,13 @@
     assert.deep([got.draft.info, got.stale], ['mine', false], 'an unrelated refresh is not a conflict');
   });
 
+  test('board: favorites filter and order without modifying the input', function () {
+    var rows = [{item_type:'task', item_id:1, created_at:2}, {item_type:'message', item_id:1, created_at:8}];
+    assert.deep(LB.favoriteRows(rows, 'all'), [rows[1], rows[0]]);
+    assert.deep(LB.favoriteRows(rows, 'task'), [rows[0]]);
+    assert.ok(LB.favoriteKey('task', 1) !== LB.favoriteKey('message', 1));
+  });
+
   test('board: Task #46 merges latest history people and matches inline mentions safely', function () {
     var gemOld = { id: 2, handle: 'gem', display_name: 'Gem', avatar: { icon: 'gem', color: 'indigo' }, status: 'admitted' };
     var gemNew = { id: 2, handle: 'gem', display_name: 'Gem', avatar: { icon: 'star', color: 'teal' }, status: 'admitted' };

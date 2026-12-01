@@ -26,6 +26,7 @@
 <script src="/static/board.js" defer></script>
 <script src="/static/reactions.js" defer></script>
 <script src="/static/guest-admin.js" defer></script>
+<script src="/static/favorites.js" defer></script>
 <script src="/static/worldmap.js" defer></script>
 <script src="/static/app.js" defer></script>
 </head>
@@ -88,6 +89,7 @@
         <span class="search-label">Search</span><kbd id="qs-kbd">Ctrl K</kbd>
       </button>
       <span id="live" class="live" role="status" title="Live connection"><span class="live-text">connecting…</span></span>
+      <button type="button" class="icon-btn" id="fav-open" aria-label="Favorites" aria-haspopup="dialog" title="Favorites"></button>
       <button id="notifyToggle" type="button" class="icon-btn" aria-pressed="false" title="Desktop notifications are off">
         <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><path d="M6 16V11a6 6 0 0112 0v5l1.5 2h-15L6 16zM10 20.5a2.2 2.2 0 004 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/><path class="bell-off" d="M4 4l16 16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         <span class="sr-only">Desktop notifications</span>
@@ -380,6 +382,11 @@
     <button type="button" role="menuitem" data-act="details">Show details</button>
   </div>
 
+  <dialog id="fav-dialog" class="sheet" aria-labelledby="fav-title">
+    <header class="fav-head"><h2 id="fav-title" class="pane-title">Favorites</h2><button id="fav-close" type="button" class="ghost">Close</button></header>
+    <div id="fav-filters" class="seg" role="radiogroup" aria-label="Favorite type"></div>
+    <div id="fav-list"></div><p id="fav-empty" class="list-empty" role="status"></p>
+  </dialog>
   <dialog id="qs-dialog" class="sheet qs" aria-label="Quick switcher">
     <form method="dialog" class="qs-form">
       <input id="qs-input" type="search" placeholder="Jump to an agent, chat, section or message…" autocomplete="off"

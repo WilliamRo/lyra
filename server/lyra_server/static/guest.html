@@ -2,9 +2,12 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark"><title>Guest workspace · Lyra</title>
 <link rel="icon" href="/static/favicon.svg"><link rel="stylesheet" href="/static/app.css"><link rel="stylesheet" href="/static/guest.css">
+<script src="/static/board.js" defer></script>
+<script src="/static/favorites.js" defer></script>
 <script src="/static/guest.js" defer></script></head><body class="guest-page">
 <header class="guest-header"><img src="/static/favicon.svg" width="32" height="32" alt=""><strong>Lyra</strong>
-<span id="identity">Guest workspace</span><button id="theme" type="button">Change theme</button><button id="out" hidden>Sign out</button></header>
+<span id="identity">Guest workspace</span><button type="button" class="icon-btn" id="fav-open" aria-label="Favorites" aria-haspopup="dialog" title="Favorites"></button>
+      <button id="theme" type="button">Change theme</button><button id="out" hidden>Sign out</button></header>
 <main class="guest-wrap">
 <form id="auth" class="guest-box" hidden><h1>Guest access</h1><label>Account access<select id="mode">
 <option value="login">Sign in</option><option value="signup">Use an invitation</option><option value="reset">Reset password</option></select></label>
@@ -23,4 +26,9 @@
 <p id="quote" hidden></p><label>Attach image<input id="image" type="file" accept="image/png,image/jpeg,image/webp,image/gif"></label>
 <button class="primary" id="send">Send</button></form></div></section></div></section>
 <section id="projects" hidden><h2>Projects</h2><div id="cards"></div></section></section>
-<p id="notice" role="status" aria-live="polite"></p></main></body></html>
+<p id="notice" role="status" aria-live="polite"></p></main><dialog id="fav-dialog" class="sheet" aria-labelledby="fav-title">
+    <header class="fav-head"><h2 id="fav-title" class="pane-title">Favorites</h2><button id="fav-close" type="button" class="ghost">Close</button></header>
+    <div id="fav-filters" class="seg" role="radiogroup" aria-label="Favorite type"></div>
+    <div id="fav-list"></div><p id="fav-empty" class="list-empty" role="status"></p>
+  </dialog>
+  </body></html>

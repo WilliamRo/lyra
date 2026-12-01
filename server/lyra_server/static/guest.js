@@ -26,7 +26,8 @@
     if (!response.ok) {
       if (response.status === 401 && user) signedOut();
       const detail = await response.json().catch(() => null);
-      throw Error(detail?.message || detail?.error || ('Request failed (HTTP ' + response.status + ').'));
+      const error = Error(detail?.message || detail?.error || ('Request failed (HTTP ' + response.status + ').'));
+      error.status = response.status; throw error;
     }
     return response.json();
   }
@@ -40,6 +41,7 @@
     $('thread-content').hidden = true; $('mentions').textContent = ''; $('title').textContent = 'Select a chat';
   }
   function signedOut() {
+    favorites.reset(); $('fav-open').hidden = true;
     if (stream) stream.close();
     stream = null; user = null; version++; searchVersion++; projects = []; chats = []; clearThread();
     for (const id of ['results','threads','cards']) $(id).replaceChildren();
@@ -63,12 +65,14 @@
   }
   async function enter(who) {
     if (who.role !== 'guest') { location.replace('/'); return; }
+    $('fav-open').hidden = false;
     user = who; $('identity').textContent = who.display_name + ' · Guest'; $('out').hidden = false;
     $('workspace').hidden = false; $('auth').hidden = true; tab('chats'); notice('');
     if (stream) stream.close();
     stream = new EventSource(base + '/events');
     stream.addEventListener('workspace', () => refresh().catch(e => notice(e.message)));
     stream.addEventListener('signed-out', signedOut);
+    stream.addEventListener('favorite', favorites.refresh);
     stream.onerror = () => { if (user) backgroundRead('/auth/me').catch(e => notice(e.message)); };
     await refresh();
   }
@@ -103,10 +107,13 @@
     if (!projects.length) cards.append(el('p','No projects assigned.'));
     for (const p of projects) {
       const card = el('article'); card.className = 'guest-box'; card.append(el('h3',p.name));
+      card.dataset.projectId = p.id;
+      if (p.conversation_id) card.append(favorites.button('project',p.id,p.name));
       if (p.description) card.append(el('p',p.description));
       if (p.conversation_id) card.append(button('Project chat',() => openChat(p.conversation_id)));
       for (const t of p.tasks) {
         const item = el('section'); item.append(el('h4',t.title), el('span',t.status.replaceAll('_',' ')));
+        item.dataset.taskId = t.id; item.append(favorites.button('task',t.id,t.title));
         if (t.description) item.append(el('p',t.description));
         if (t.blocked_reason) item.append(el('p',t.blocked_reason));
         const timeline = el('ol');
@@ -124,6 +131,7 @@
     const rev = ++version;
     const [board, groups] = await Promise.all([backgroundRead('/board'),backgroundRead('/conversations')]);
     if (rev !== version || !user) return;
+    favorites.snapshot(board.favorites);
     projects = board.projects; chats = groups.conversations;
     if (!chats.some(c => c.id === selected)) clearThread();
     renderProjects(); renderThreads();
@@ -159,6 +167,7 @@
       }); b.setAttribute('aria-pressed',String(mine)); b.setAttribute('aria-label',(mine?'Remove ':'Add ')+emoji+' reaction');
       article.append(b);
     }
+    article.append(favorites.button('message',m.id,'message'), favorites.foot(m.id));
     return article;
   }
   async function loadMessages({before,around,readPage=read}={}) {
@@ -208,6 +217,22 @@
     if (!data.results.length) list.append(el('p','No matching messages.'));
   }
   $('search-form').onsubmit=e=>{e.preventDefault();search().catch(err=>notice(err.message));};
+  const favorites = window.LyraFavorites({
+    api:(method,path,body) => method === 'GET' ? backgroundRead(path) : api(method,path,body),
+    error:notice,
+    visible:f => f.item_type === 'project' ? projects.some(p => p.id === f.item_id && p.conversation_id) :
+      chats.some(c => c.id === f.item.conversation_id),
+    jump:async f => {
+    if (f.item_type === 'message') {
+      await openChat(f.item.conversation_id,f.item_id);
+      $('messages').querySelector('[data-mid="' + f.item_id + '"]')?.classList.add('is-jump-target');
+    } else {
+      tab('projects');
+      const node = $('cards').querySelector('[data-' + f.item_type + '-id="' + f.item_id + '"]');
+      if (!node) throw Error('Item unavailable.');
+      node.scrollIntoView({block:'center'}); node.tabIndex = -1; node.focus({preventScroll:true});
+    }
+  }});
   signedOut(); authMode();
   api('GET','/auth/me').then(r=>enter(r.user)).catch(()=>{});
 })();

@@ -185,14 +185,7 @@ function agoNode(ts, prefix) {
   return h('span', { class: 'ago', 'data-ago': ts || 0, 'data-prefix': prefix || '' }, (prefix || '') + ago(ts));
 }
 
-function shortTime(ts) {
-  if (!ts) return '';
-  const d = new Date(ts * 1000);
-  if (d.toDateString() === new Date().toDateString()) {
-    return new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' }).format(d);
-  }
-  return new Intl.DateTimeFormat([], { month: 'short', day: 'numeric' }).format(d);
-}
+const shortTime = B.shortTime;
 
 function fullTime(ts) {
   return ts ? new Intl.DateTimeFormat([], { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(ts * 1000)) : '';
@@ -385,6 +378,7 @@ function showLogin() {
   // The ended session's work stops: no resync retries, no requests still in flight.
   stopEvents();
   window.LyraGuestAdmin.clear();
+  favorites.reset();
   S.cache.clear();                            // transcripts never outlive the session
   S.rx.writes.clear(); S.rx.probe.clear(); S.rx.shown.clear(); S.rx.inflight.clear(); S.rx.tapped = null;
   const r = S.resync;
@@ -656,6 +650,7 @@ async function loadBoard() {
   if (seq <= v.committed) return false;
   v.committed = seq;
   S.board = board;
+  favorites.snapshot(board.favorites);
   if (MOD.av && MOD.av.setRoleBadges) MOD.av.setRoleBadges(board.role_badges);
   if (S.lastEventId == null && board.last_event_id != null) S.lastEventId = String(board.last_event_id);
   return true;
@@ -769,7 +764,7 @@ function invalidate(flags) {
 
 // --- SSE: cursor seeded from /board, reset reloads, tick watchdog, reconnect banner --------
 
-const EVENT_TYPES = ['presence', 'principal', 'invite', 'pool', 'host', 'project', 'message', 'message_state',
+const EVENT_TYPES = ['favorite', 'presence', 'principal', 'invite', 'pool', 'host', 'project', 'message', 'message_state',
   'message_progress', 'reaction', 'conversation', 'server', 'role_policy', 'role_badge', 'reset', 'tick'];
 
 function stopEvents() {
@@ -901,6 +896,7 @@ function onEvent(type, ev) {
       invalidate({ conv: inConv, board: true });
       break;
     case 'message_progress': invalidate({ conv: inConv, board: true }); break;
+    case 'favorite': favorites.refresh(); break;
     case 'reaction': onReactionEvent(d); break;           // one message's pills; the board is unchanged
     case 'project': invalidate({ board: true }); historyEvent(d); break;   // cards, and an open task timeline
     case 'conversation': invalidate({ convs: true }); break;
@@ -3801,6 +3797,7 @@ function messageNode(m, ctx) {
   }
   const rx = reactionRow(m);
   if (rx) bubble.append(rx);
+  if (m.id && !m.local) foot.append(favorites.foot(m.id));
   bubble.append(foot);
   const tools = msgTools(m);
   if (tools) bubble.append(tools);
@@ -3860,9 +3857,11 @@ function reactionRow(m) {
 // Hover (and focus) actions: the quick thumbs up and the message menu. Absent where reacting is refused.
 function msgTools(m) {
   if (!MOD.rx) return null;
-  return MOD.rx.tools({ canReact: B.canReact(S.conv, m), menu: !!B.messageRef(m), emoji: B.QUICK_EMOJI,
+  const tools = MOD.rx.tools({ canReact: B.canReact(S.conv, m), menu: !!B.messageRef(m), emoji: B.QUICK_EMOJI,
     mine: B.hasReacted(shownReactions(m), viewer().id, B.QUICK_EMOJI),
     onQuick: () => toggleReaction(m, B.QUICK_EMOJI), onMore: (ev) => openMsgMenu(ev, m), moreIcon: icon('more', 16) });
+  if (tools && m.id && !m.local) tools.insertBefore(favorites.button('message', m.id, 'message'), tools.querySelector('.msg-more'));
+  return tools;
 }
 
 function currentMsg(id) { return S.msgs.find((x) => x && x.id === id) || null; }
@@ -4102,6 +4101,11 @@ function openMsgMenu(ev, m) {
   if (canReply(cur)) {
     menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'reply',
       onclick: () => { closeMsgMenu(false); startReply(cur); } }, h('span', { class: 'ctx-label', text: 'Reply' })));
+  }
+  if (cur.id && !cur.local) {
+    menu.append(h('button', { type:'button', role:'menuitem', class:'ctx-item', 'data-act':'favorite',
+      onclick: () => { closeMsgMenu(true); favorites.toggle('message',cur.id); } },
+      favorites.has('message',cur.id) ? 'Unstar message' : 'Star message'));
   }
   // Task #17: every stored message shows its ID ("#1033", tabular) as the last item; activating it copies
   // the ID and the item says "Copied" for a moment (the menu stays open; Escape or a click outside closes it).
@@ -5280,6 +5284,7 @@ function renderProjects() {
           avatarRow(p.members),
           h('span', { class: 'tnum', text: `${counts.done || 0}/${counts.total - (counts.cancelled || 0)} done` +
             (counts.blocked ? `, ${counts.blocked} blocked` : '') }))),
+      favorites.button('project', p.id, p.name),
       chatButton(p.conversation_id, `${p.name} project`, { cls: 'icon-btn proj-chat' }));
     if (p.conversation_id != null) B.bindMiddleClick(card, () => openGroupChat(p.conversation_id));
     list.append(card);
@@ -5309,6 +5314,7 @@ function projectDetail(p) {
         onclick: () => { S.view.projectView = 'list'; saveView(); renderTabs(); } }, icon('back', 18)),
       projectAvatar(p, 'md'), h('h2', { class: 'pane-title', text: p.name }), projectPill(p.status),
       chatButton(p.conversation_id, `${p.name} project`, { cls: 'ghost', text: 'Project chat' }),
+      favorites.button('project', p.id, p.name),
       h('button', { type: 'button', class: 'ghost', onclick: () => openProjectDialog(p) }, 'Edit project')),
     p.description ? h('div', { class: 'msg-body' }, renderBody(p.description)) : null,
     h('div', { class: 'people' },
@@ -5338,7 +5344,7 @@ function projectDetail(p) {
       title: t.conversation_id != null ? 'Middle-click for the task chat' : null },
       h('span', { class: 'prio p' + prio, title: 'Priority', text: stateLabel(PRIORITIES, prio) }),
       h('span', { class: 'task-title', text: t.title }),
-      h('span', { class: 'task-side' }, chatButton(t.conversation_id, `${t.title} task`, { cls: 'icon-btn task-chat' }), statusSel,
+      h('span', { class: 'task-side' }, favorites.button('task', t.id, t.title), chatButton(t.conversation_id, `${t.title} task`, { cls: 'icon-btn task-chat' }), statusSel,
         historyButton(p, t),
         h('button', { type: 'button', class: 'quiet', onclick: () => openTaskDialog(p, t) }, 'Edit')),
       currentWorkLine(t),
@@ -7267,4 +7273,32 @@ applyTheme();
 applySidebar();
 renderNotifyToggle();
 if (MOD.pop) MOD.pop.bind(document.body);
+const favorites = window.LyraFavorites({
+  conversationTitle: item => {
+    const c = S.convs.find(row => row.id === item.conversation_id);
+    return c ? convTitle(c) : item.conversation_title;
+  },
+  synced: rows => {
+    if (S.board) S.board.favorites = rows.map(({item_type,item_id,created_at}) => ({item_type,item_id,created_at}));
+  },
+  changed: (type,id,entry) => {
+    if (!S.board) return;
+    const rows = (S.board.favorites || []).filter(f => f.item_type !== type || f.item_id !== id);
+    if (entry) rows.push({item_type:type,item_id:id,created_at:entry.created_at});
+    S.board.favorites = B.favoriteRows(rows,'all');
+  },
+  api: (method,path,data) => api(method,'/api/v1' + path,data),
+  error: message => toast(message,'bad'),
+  tile: (type,item) => type === 'project' ? projectAvatar({...item,name:item.title},'sm') :
+    type === 'message' ? avatar(item.sender,'sm') : null,
+  jump: async f => {
+    if (f.item_type === 'message') await jumpToMessage(f.item_id,{convId:f.item.conversation_id});
+    else if (f.item_type === 'task') jumpToTaskId(f.item_id);
+    else {
+      const project = projectById(f.item_id);
+      if (!project) throw new Error('Project unavailable.');
+      S.view.projectStatusFilter = 'all'; openProjectTab(project);
+    }
+  }
+});
 boot();

@@ -799,7 +799,7 @@
       q('.msg-body', cross).dispatchEvent(ctx);
       ok(ctx.defaultPrevented && !q('#msg-menu').hidden, 'menu opened');
       const items = qa('#msg-menu [role="menuitem"]');
-      ok(items.map((i) => i.dataset.act).join() === 'react,reply,copy-id', 'items ' + items.map((i) => i.dataset.act).join());
+      ok(items.map((i) => i.dataset.act).join() === 'react,reply,favorite,copy-id', 'items ' + items.map((i) => i.dataset.act).join());
       ok(q('#msg-menu .ctx-id').textContent === '#' + cross.dataset.msgId, 'Task #17: the ID trails Copy ID');
       ok(items[0].textContent.indexOf('React with ' + UP) !== -1 && document.activeElement === items[0], 'first item focused');
       ok(q('.msg-more', cross).getAttribute('aria-expanded') === 'true', 'the actions button reports the open menu');
@@ -889,7 +889,7 @@
       const ctx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 });
       q('.bubble', m).dispatchEvent(ctx);
       ok(ctx.defaultPrevented && !q('#msg-menu').hidden, 'the message menu opens');
-      ok(qa('#msg-menu [role="menuitem"]').map((i) => i.dataset.act).join() === 'copy-id', 'with the ID only, no react or reply');
+      ok(qa('#msg-menu [role="menuitem"]').map((i) => i.dataset.act).join() === 'favorite,copy-id', 'read-only message actions');
       ok(q('#msg-menu .ctx-id').textContent === '#' + m.dataset.msgId, 'the ID ' + q('#msg-menu .ctx-id').textContent);
       key(q('#msg-menu [role="menuitem"]'), 'Escape');
       ok(q('#msg-menu').hidden, 'Escape closes it');
@@ -3216,6 +3216,50 @@
     });
   }
 
+  async function favoriteProbe() {
+    await step('favorites: star placements, persistence, filters, undo, errors and sheet width', async () => {
+      q('[data-tab="projects"]').click();
+      const card = await until(() => q('.proj-card .fav-btn'),6000,'project star');
+      const pid = Number(card.closest('.proj-card').dataset.projectId);
+      ok(card.parentElement.matches('.proj-card') && !card.closest('.proj-card-main'), 'sibling star');
+      card.closest('.proj-card').querySelector('.proj-card-main').click();
+      const star = q('.proj-head-top .fav-btn');
+      const size = matchMedia('(pointer:coarse)').matches ? 44 : 32;
+      ok(star.offsetWidth === size && getComputedStyle(star).fontSize !== '15px','compact / touch scale');
+      const task = q('.task-side > .fav-btn:first-child');
+      ok(task,'task star precedes chat and status');
+      const before = Number(q('.fav-count').textContent || 0);
+      const projectPath = '/api/v1/favorites/project/' + pid;
+      star.click(); ok(star.classList.contains('on') && star.getAttribute('aria-pressed') === 'true','optimistic on');
+      await untilAsync(async () => (await api('GET','/api/v1/board')).data.favorites.some(f => f.item_type === 'project' && f.item_id === pid),4000,'persisted');
+      q('#fav-open').click();
+      const row = await until(() => q('.fav-row[data-type="project"]'),4000,'sheet item');
+      ok(qa('#fav-filters [role=radio]').length === 4,'four filters');
+      q('#fav-filters [data-filter=task]').click();
+      ok(q('#fav-empty').textContent === 'No starred tasks yet. Star one from its row.','task empty');
+      q('#fav-filters [data-filter=project]').click();
+      let btn = q('.fav-row .fav-btn'); btn.focus(); btn.click();
+      await untilAsync(async () => !(await api('GET','/api/v1/favorites')).data.favorites.length,4000,'unstar persisted');
+      ok(btn.isConnected && btn.getAttribute('aria-pressed') === 'false','retained undo');
+      await wait(150); ok(document.activeElement === btn,'focus survives SSE');
+      btn.click();
+      await until(() => +q('.fav-count').textContent === before + 1,2000,'undo count');
+      ok(q('#fav-dialog').scrollWidth <= q('#fav-dialog').clientWidth,'sheet fits');
+      q('#fav-close').click(); await until(() => document.activeElement === q('#fav-open'),1500,'focus restored');
+      await untilAsync(async () => (await api('GET','/api/v1/favorites')).data.favorites.length === 1,3000,'undo persisted');
+      await hook('fail?path=' + encodeURIComponent(projectPath) + '&status=503&count=1');
+      q('.proj-head-top .fav-btn').click(); await until(() => q('#toasts .toast.is-bad') && q('.proj-head-top .fav-btn').classList.contains('on'),4000,'failure rollback');
+      q('.proj-head-top .fav-btn').click();
+      await untilAsync(async () => !(await api('GET','/api/v1/favorites')).data.favorites.length,3000,'cleanup');
+      const priorDeletes = (await requests(projectPath,'DELETE')).length;
+      await hook('stall?path=/api/v1/favorites&ms=400&count=1');
+      const quick = q('.proj-head-top .fav-btn'); quick.click(); quick.click();
+      ok(quick.getAttribute('aria-pressed') === 'false','second tap immediately undoes pending add');
+      await untilAsync(async () => (await requests(projectPath,'DELETE')).length > priorDeletes,3500,'queued undo');
+      await untilAsync(async () => !(await api('GET','/api/v1/favorites')).data.favorites.length,3000,'rapid toggle persisted');
+    });
+  }
+
   window.addEventListener('load', async () => {
     const mob = window.innerWidth < 960;
     R.layout = mob ? 'mobile' : 'desktop';
@@ -3223,6 +3267,7 @@
     R.theme = document.getElementById('themeToggle').getAttribute('aria-checked') === 'true' ? 'dark' : 'light';
     try { localStorage.clear(); } catch (_e) { /* ignore */ }
     if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); await stage5eMobile(); await stage5dMobile(); await task21Mobile(); await task46Mobile(); await task24Mobile(); await task26Mobile(); await task31Mobile(); await task27Mobile(); } else await desktop();
+    await favoriteProbe();
     const out = document.createElement('pre');
     out.id = 'lyra-qa';
     out.textContent = JSON.stringify(R);
