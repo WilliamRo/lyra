@@ -164,12 +164,14 @@ class WiredBoardTests(unittest.TestCase):
           qa_shots._start(c, self.proxy.base)
           self.open_chat(c, 'Dario')
           c.eval("""const tip = document.getElementById('lyra-tip');
-            const search = document.querySelector('.conv-search-btn');
-            const quick = [...document.querySelectorAll('.rx-quick')].reverse().find(el => el.dataset.tip.startsWith('React with'));
-            const bubble = quick.closest('.bubble');
+            const search = () => document.querySelector('.conv-search-btn');
+            const first = [...document.querySelectorAll('.rx-quick')].reverse().find(el => el.dataset.tip.startsWith('React with'));
+            const mid = first.closest('[data-msg-id]').dataset.msgId;
+            const findQuick = () => document.querySelector('[data-msg-id="' + mid + '"] .rx-quick');
+            let quick;
             const rect = el => el.getBoundingClientRect();
             const center = el => {const r=rect(el); return [r.x+r.width/2, r.y+r.height/2]};
-            quick.scrollIntoView({block:'center'})""")
+            first.scrollIntoView({block:'center', behavior:'instant'})""")
           def point(element):
             x, y = c.eval('center(' + element + ')')
             c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y})
@@ -178,16 +180,25 @@ class WiredBoardTests(unittest.TestCase):
             if dest and width != 960:
               time.sleep(.15)
               c.screenshot(str(Path(dest) / f'{name}-{width}-{theme}.png'))
-          point('bubble')
-          point('quick')
-          c.wait_for("!tip.hidden && tip.textContent === quick.dataset.tip", timeout=4)
-          self.assertEqual(c.eval("tip.dataset.side"), 'above')
-          toolbar_top, tip_bottom, connected = c.eval("[rect(bubble.querySelector('.msg-tools')).top, rect(tip).bottom, quick.isConnected]")
-          self.assertTrue(connected)
-          self.assertLessEqual(tip_bottom, toolbar_top)
-          self.assertFalse(c.eval("quick.hasAttribute('aria-describedby')"))
+          # The initial transcript refresh can replace every message node while the pointer is moving.
+          # Reacquire only on actual replacement. A live trigger that fails to show still times out.
+          for attempt in range(3):
+            c.eval("quick = findQuick()")
+            point("quick.closest('.bubble')")
+            point("quick")
+            c.wait_for("!quick.isConnected || (!tip.hidden && tip.textContent === quick.dataset.tip)", timeout=4)
+            snapshot = c.eval("""quick.isConnected && !tip.hidden ? {
+              side: tip.dataset.side, top: rect(quick.closest('.msg-tools')).top, bottom: rect(tip).bottom,
+              described: quick.hasAttribute('aria-describedby')} : null""")
+            if snapshot:
+              break
+          else:
+            self.fail('The reaction toolbar kept being replaced before it could be measured')
+          self.assertEqual(snapshot['side'], 'above')
+          self.assertLessEqual(snapshot['bottom'], snapshot['top'])
+          self.assertFalse(snapshot['described'])
           capture('react')
-          point('search')
+          point('search()')
           c.wait_for("!tip.hidden && tip.querySelector('kbd').textContent === 'F'")
           self.assertEqual(c.eval("tip.querySelector('span > span').textContent"), 'Search chat')
           self.assertTrue(c.eval("rect(tip).left >= 7.9 && rect(tip).right <= document.documentElement.clientWidth - 7.9"))
@@ -195,11 +206,11 @@ class WiredBoardTests(unittest.TestCase):
           # Keyboard modality is established by a real key before moving focus.
           c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': 1, 'y': 1})
           self.board_key(c, 'Shift', 16)
-          c.eval("search.focus()")
-          c.wait_for("search.matches(':focus-visible') && !tip.hidden && search.getAttribute('aria-describedby')?.includes(tip.id)")
+          c.eval("search().focus()")
+          c.wait_for("search().matches(':focus-visible') && !tip.hidden && search().getAttribute('aria-describedby')?.includes(tip.id)")
           capture('focus')
           self.board_key(c, 'Escape', 27)
-          self.assertTrue(c.eval("tip.hidden && document.activeElement === search && !search.hasAttribute('aria-describedby')"))
+          self.assertTrue(c.eval("tip.hidden && document.activeElement === search() && !search().hasAttribute('aria-describedby')"))
           self.assertEqual(c.console_problems(), [])
         finally:
           c.close()
