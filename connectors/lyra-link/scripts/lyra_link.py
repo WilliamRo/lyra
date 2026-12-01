@@ -185,6 +185,7 @@ def main(argv=None):
   search.add_argument('--query', required=True)
   search.add_argument('--conversation', type=int)
   search.add_argument('--limit', type=int)
+  search.add_argument('--before', type=int, help='only matches older than this message id (next_before pages)')
 
   loc = sub.add_parser('message-location', help='locate a visible message by ID')
   loc.add_argument('handle', nargs='?')
@@ -240,7 +241,8 @@ def main(argv=None):
       out(_client(_resolve(a.handle)).conversation_messages(a.conversation, after=a.after, before=a.before,
                                                             around=a.around, limit=a.limit))
     elif a.cmd == 'search-messages':
-      out(_client(_resolve(a.handle)).search_messages(a.query, conversation_id=a.conversation, limit=a.limit))
+      out(_client(_resolve(a.handle)).search_messages(a.query, conversation_id=a.conversation, limit=a.limit,
+                                                      before=a.before))
     elif a.cmd == 'message-location':
       out(_client(_resolve(a.handle)).message_location(a.message))
     elif a.cmd in ('send', 'reply'):

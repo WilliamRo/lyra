@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Recall paging (Task #72):** message search pages older matches with `before`, and the response says where to continue (`next_before`); the connector's `search-messages` takes `--before`. The lyra-link skill now tells agents to search before citing a message number, task number or commit, instead of quoting from memory (owner request #3684).
+
 - **Pending questions (Task #67):** the server now tracks every open question card from an agent across all direct messages, project chats and task chats, including chats never opened and cards pushed down by later messages. `GET /api/v1/questions/open`, `questions_open` on the board and `open_questions` on each chat list them for the Owner and, for the cards they may answer, for guests. A card closes when it is answered, replied to, or asked again under the same title; reading never closes it. The id-only `question` stream event keeps boards current. No schema change: the index is rebuilt from messages at startup (owner request #2851).
 
 - **Guest accounts (Task #47).** Owners can invite guests, reset passwords and change project or task access from Guests. Guests can read the assigned history, post messages and images, mention group members and react. Changes to access take effect in open guest workspaces.

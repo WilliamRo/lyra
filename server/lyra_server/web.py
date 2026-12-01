@@ -524,7 +524,7 @@ def h_msg_search(ctx):
   return ctx.app.search_messages(ctx.principal, q.get('q'),
                                  conversation_id=_int(q.get('conversation_id')),
                                  limit=_int(q.get('limit')) or 30,
-                                 include_all=ctx.can_read_all)
+                                 include_all=ctx.can_read_all, before=_int(q.get('before')))
 
 
 @route('GET', r'/api/v1/messages/(\d+)/location', SHARED)

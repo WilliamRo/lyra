@@ -2879,6 +2879,16 @@ class Stage4BackendTests(ServerCase):
     self.assertEqual([r['id'] for r in s_cn], [ids[13]])
     s_id = self.api(o, 'GET', f'messages/search?q=%23{ids[4]}')['results']
     self.assertEqual(ids[4] in [r['id'] for r in s_id], True)
+    # Task #72: page older matches with before=next_before, newest first, keeping the same scope
+    page = self.api(a, 'GET', f'messages/search?conversation_id={cid}&q=regular&limit=10')
+    self.assertEqual([r['id'] for r in page['results']], [i for i in reversed(ids) if i not in (ids[7], ids[13])][:10])
+    seen = [r['id'] for r in page['results']]
+    while page['next_before'] is not None:
+      page = self.api(a, 'GET', f"messages/search?conversation_id={cid}&q=regular&limit=10&before={page['next_before']}")
+      seen += [r['id'] for r in page['results']]
+    self.assertEqual(seen, [i for i in reversed(ids) if i not in (ids[7], ids[13])])
+    self.assertEqual(self.api(a, 'GET', f'messages/search?q=secret_beta_only&before={m_other["id"] + 1}')['results'], [])
+    self.assertIsNone(self.api(a, 'GET', 'messages/search?q=checkpoint_alpha')['next_before'])
     # Agent a cannot see b's messages or query b's conversation
     self.assertEqual(self.api(a, 'GET', 'messages/search?q=secret_beta_only')['results'], [])
     self.api(a, 'GET', f"messages/search?conversation_id={m_other['conversation_id']}&q=secret", None, 403)

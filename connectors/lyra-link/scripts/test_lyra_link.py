@@ -1014,6 +1014,7 @@ class ClientTests(unittest.TestCase):
           (lambda: api.conversation_messages(8), '/conversations/8/messages'),
           (lambda: api.conversation_messages(8, around=3, limit=12), '/conversations/8/messages?around=3&limit=12'),
           (lambda: api.search_messages('a & b', conversation_id=8, limit=2), '/messages/search?q=a+%26+b&conversation_id=8&limit=2'),
+          (lambda: api.search_messages('gate', before=3053), '/messages/search?q=gate&before=3053'),
           (lambda: api.message_location(34), '/messages/34/location')]:
         with self.subTest(path=path):
           self.assertIs(call(), request.return_value)

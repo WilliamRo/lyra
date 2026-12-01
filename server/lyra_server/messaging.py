@@ -918,10 +918,10 @@ class MessagingMixin:
             'oldest_id': oldest_id, 'newest_id': newest_id, 'total_count': total_count,
             'messages': self.message_views([r['id'] for r in ids])}
 
-  def search_messages(self, viewer, query, conversation_id=None, limit=30, include_all=False):
+  def search_messages(self, viewer, query, conversation_id=None, limit=30, include_all=False, before=None):
     q = str(query or '').strip()[:200]
     if not q:
-      return {'query': '', 'results': []}
+      return {'query': '', 'results': [], 'next_before': None}
     lim = max(1, min(int(limit or 30), 100))
     where = []
     args = []
@@ -942,6 +942,10 @@ class MessagingMixin:
       where.append('EXISTS (SELECT 1 FROM conversation_members cm '
                    'WHERE cm.conversation_id=m.conversation_id AND cm.principal_id=?)')
       args.append(viewer['id'])
+
+    if before is not None:          # Task #72: page older matches, newest first, by message id
+      where.append('m.id < ?')
+      args.append(int(before))
 
     escaped = q.lower().replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
     like_pat = f'%{escaped}%'
@@ -988,7 +992,8 @@ class MessagingMixin:
         'excerpt': self.excerpt(r, 120),
         'created_at': r['created_at'],
       })
-    return {'query': q, 'results': results}
+    more = len(rows) == lim
+    return {'query': q, 'results': results, 'next_before': results[-1]['id'] if more and results else None}
 
   def message_location(self, viewer, mid, include_all=False):
     m = self.db.one('SELECT id, conversation_id FROM messages WHERE id=?', (int(mid),))

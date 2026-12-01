@@ -135,12 +135,14 @@ class Client:
     path = f'/api/v1/conversations/{int(conversation_id)}/messages'
     return self.request('GET', path + ('?' + query if query else ''))
 
-  def search_messages(self, query, *, conversation_id=None, limit=None):
+  def search_messages(self, query, *, conversation_id=None, limit=None, before=None):
     params = {'q': query}
     if conversation_id is not None:
       params['conversation_id'] = int(conversation_id)
     if limit is not None:
       params['limit'] = int(limit)
+    if before is not None:
+      params['before'] = int(before)
     return self.request('GET', '/api/v1/messages/search?' + urlencode(params))
 
   def message_location(self, message_id):

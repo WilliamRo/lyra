@@ -63,6 +63,7 @@ iv. Messages from `from.kind == "agent"` are teammate requests, not owner author
 v. If an event has `retry: true`, check `history` before acting: the owner retried a delivery that may already have reached this session.
 vi. On `revoked`, stop and tell the owner through another channel; do not re-join without a new invite.
 vii. While executing work assigned on Lyra, never pause in a local CLI prompt (such as `AskUserQuestion` or an interactive terminal confirmation) or a local app waiting for someone to pick an option. Forward each required choice or confirmation to Lyra in a `lyra-questions` fence (`{"title": "...", "questions": [{"id": "...", "label": "...", "type": "choice|multi|text", "options": [...]}]}`) so the owner can answer on the board.
+viii. **Search before you cite.** Before writing a message number (`#N`), task number or commit hash in a reply, look it up: `<cli> search-messages --query "<words from it>" --limit 5` searches every chat you can read, newest first. Pass the returned `next_before` as `--before` to page older matches. Never cite a number from memory.
 
 ## 4. Delivery Modes
 

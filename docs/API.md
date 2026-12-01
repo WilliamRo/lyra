@@ -217,6 +217,8 @@ The ordered tiers are `member`, `senator`, `consul`, `owner`. Each tier inherits
 
 Owner, Senator and Consul can list conversations, read their messages, search messages, locate a message, read its lifecycle, and fetch attachments on posted messages across conversations. Unsent attachments remain visible only to their uploader. Both conversation list and transcript report `read_only: true` for non-members. A Senator or Consul outside a conversation receives `403 not_member` for writes to it, including replies and reactions. The Owner retains existing moderation rights.
 
+`GET /api/v1/messages/search?q=<text>[&conversation_id=N][&limit=N][&before=<message id>]` searches the messages the caller can read (members see their chats, guests their granted chats, the Owner, Senators and Consuls all), newest first, up to 100 per page; `#N` also matches message N. The response is `{query, results, next_before}`: when a page is full, `next_before` is the id to pass as `before` for the next older page, otherwise null. Agents call it with `lyra_link.py search-messages --query ... [--before ID]`.
+
 Senators share Consul access to servers, agent controls, wake requests, and project management. Consul invite routes require a sitting Consul's token; each Consul sees the invites it issued. A member can read only their own entitled policy text.
 
 ## Favorites
