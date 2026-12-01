@@ -3085,8 +3085,15 @@ class WiredBoardTests(unittest.TestCase):
              " === 'Route audit')")
       self.assertTrue(chrome.eval(f"!{row}.querySelector('[data-agent-avatar-id]')"), 'a project face carries no agent tag')
       def conv_menu_from(sel):
-        x, y = chrome.eval(f"(() => {{ const e = {sel}; e.scrollIntoView({{ block: 'center' }}); const r = e.getBoundingClientRect();"
-                           " return [r.left + r.width / 2, r.top + r.height / 2]; })()")
+        # A list scroll dismisses an open menu. Let the test's own scroll finish before sending the right-click.
+        x, y, on_target = chrome.eval(f"""(async () => {{
+          ({sel}).scrollIntoView({{block: 'center', behavior: 'instant'}});
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const target = {sel}, r = target.getBoundingClientRect();
+          const x = r.left + r.width / 2, y = r.top + r.height / 2;
+          return [x, y, target.contains(document.elementFromPoint(x, y))];
+        }})()""")
+        self.assertTrue(on_target, 'the project avatar or title must be under the pointer')
         click(x, y, 'right')
         chrome.wait_for("!document.getElementById('conv-menu').hidden", timeout=3)
         self.assertTrue(chrome.eval("document.getElementById('agent-menu').hidden"))
