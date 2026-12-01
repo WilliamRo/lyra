@@ -1926,7 +1926,8 @@
       const quiet = rows.find((r) => q('.conv-members', r));
       ok(quiet && /^\d+$/.test(q('.conv-members', quiet).textContent) && q('.conv-members', quiet).getAttribute('aria-label').indexOf('member') !== -1,
         'member count');
-      ok(Number(q('#tab-unread').textContent) >= Number(q('.count-badge', top).textContent), 'group unread counts for the owner');
+      const taskUnread = Number(q('.count-badge[aria-label$=" unread"]', top).textContent);
+      ok(taskUnread > 0 && Number(q('#tab-unread').textContent) >= taskUnread, 'group unread counts for the owner');
       await noCrossing('group list');
     });
     await step('conversations: right-click hides a task or project chat; opening it from Projects brings it back', async () => {
@@ -2247,14 +2248,17 @@
       await until(() => t.getAttribute('aria-checked') === before, 2000, 'toggle back');
     });
     await step('needs you: input, stalled, unconfirmed and offline mail, counted in the title', async () => {
-      await until(() => !q('#needs').hidden && qa('#needs .needs-item').length === 3, 4000, 'needs section (one per agent)');
-      const kinds = qa('#needs .needs-item').map((n) => n.dataset.kinds).join(' ').split(' ');
+      await until(() => !q('#needs').hidden && qa('#needs .needs-item').length === 5, 4000, 'two question cards and three agents');
+      const rows = qa('#needs .needs-item');
+      ok(rows.slice(0, 2).every(r => r.classList.contains('needs-question')), 'questions lead Needs you');
+      ok(rows.slice(0, 2).map(r => q('.needs-name', r).textContent).join('|') === 'CSP rollout|Release branch', 'oldest question first');
+      const kinds = rows.slice(2).map((n) => n.dataset.kinds).join(' ').split(' ');
       ['input', 'stalled', 'unconfirmed', 'offline'].forEach((k) => ok(kinds.includes(k), 'missing ' + k + ' in ' + kinds));
       ok(q('#needs .needs-item[data-kinds="stalled unconfirmed"] .needs-why').textContent ===
         'Stalled: busy with no activity; delivery unconfirmed: check and retry', 'merged reasons');
-      ok(q('#needs-title').textContent.indexOf('Needs you (') === 0, 'title');
+      ok(q('#needs-title').textContent === 'Needs you (5)', 'title counts cards and agents');
       const n = Number((document.title.match(/^\((\d+)\) Lyra$/) || [])[1]);
-      ok(n >= qa('#needs .needs-item').length, 'document title ' + document.title);
+      ok(n === Number(q('#tab-unread').textContent) + rows.length, 'document title ' + document.title);
     });
     await step('agents: honest status chips, held pill, context bands, avatars', async () => {
       const chips = qa('#roster .agent .pill[data-status]').map((p) => p.dataset.status);
@@ -2798,8 +2802,13 @@
     });
     await step('needs input: live bubble asks for input; N steps through Needs you', async () => {
       document.activeElement && document.activeElement.blur && document.activeElement.blur();
+      for (const title of ['CSP rollout', 'Release branch']) {
+        key(document.body, 'n');
+        await until(() => document.activeElement?.classList.contains('md-q') &&
+          q('.md-q-title', document.activeElement)?.textContent === title, 4000, 'N focuses ' + title);
+      }
       key(document.body, 'n');
-      await until(() => q('#conv-header .who-name') && q('#conv-header .who-name').textContent.indexOf('Kimi') !== -1, 4000, 'Kimi first');
+      await until(() => q('#conv-header .who-name') && q('#conv-header .who-name').textContent.indexOf('Kimi') !== -1, 4000, 'Kimi after the questions');
       await until(() => q('#messages .msg.live.is-input_required'), 4000, 'input bubble');
       ok(q('#messages .msg.live .live-label').textContent.indexOf('Needs your input') === 0, 'label');
       key(document.body, 'n');

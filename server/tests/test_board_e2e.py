@@ -1013,6 +1013,12 @@ class WiredBoardTests(unittest.TestCase):
             self.assertEqual(chrome.eval(tab), initial)
             self.assertEqual(chrome.eval(group_notices + '.length'), 0)
             self.assertEqual(chrome.eval("tones"), tones)
+            expand = f"{qrow}.querySelector('.conv-expand')"
+            if chrome.eval(f"{expand}.getAttribute('aria-expanded')") == 'true':
+              chrome.eval(f"{expand}.click()")
+            self.assertEqual(chrome.eval(f"{qrow}.querySelector('.question-badge').title"), '1 open question')
+            self.assertFalse(chrome.eval(f"!!{qrow}.querySelector('.quiet-unread-dot')"))
+            chrome.eval(f"{expand}.click()")
             self.assertEqual(chrome.eval(f"{qrow}.querySelector('.quiet-unread-dot').title"), '1 new message, none mention you')
             chrome.eval("notifyToggle.click()")
             chrome.wait_for("notifyToggle.getAttribute('aria-expanded') === 'true'")
@@ -2103,7 +2109,8 @@ class WiredBoardTests(unittest.TestCase):
   def avatar_editor_page(self, chrome):
     """The board signed in and live; returns center(expr), click(x, y, button) and choose(path) helpers."""
     def center(expr):
-      return chrome.eval(f"(() => {{ const r = ({expr}).getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()")
+      return chrome.eval(f"""(() => {{ const el = ({expr}); el.scrollIntoView({{block: 'center'}});
+        const r = el.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()""")
     def click(x, y, button='left'):
       for t in ('mousePressed', 'mouseReleased'):
         chrome.send('Input.dispatchMouseEvent', {'type': t, 'x': x, 'y': y, 'button': button, 'clickCount': 1})
@@ -4133,6 +4140,78 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_late_board_updates_other_fields_without_restoring_an_answered_card(self):
+    chrome = Chrome().open_page(1440, 900)
+    self.addCleanup(chrome.close)
+    qa_shots._start(chrome, self.proxy.base)
+    chrome.wait_for("S.es?.readyState === 1 && S.questions.length === 2")
+    # Deliver the two real HTTP responses in reverse order, without background SSE reads.
+    mid = chrome.eval("S.es.close(); S.questions.find(q => q.title === 'Release branch').message_id")
+    chrome.eval("""window.heldBoard = S.board; window.holdPath = '/api/v1/board';
+      const request = window.fetch;
+      window.fetch = async (...args) => {
+        const response = await request(...args);
+        if (new URL(response.url).pathname === holdPath) {
+          window.holdPath = null;
+          await response.clone().json();
+          await new Promise(resolve => { window.releaseRead = resolve; });
+        }
+        return response;
+      };
+      window.boardDone = refreshWanted({board:true}, false); true""")
+    chrome.wait_for("typeof window.releaseRead === 'function'")
+    self.board.owner.call('POST', f'/api/v1/messages/{mid}/reply', {'body': 'Handled.'})
+    chrome.eval("loadQuestions({passive:true})")
+    chrome.eval("releaseRead(); boardDone")
+    self.assertTrue(chrome.eval("S.board !== heldBoard && S.board.agents.length > 0"))
+    self.assertEqual(chrome.eval("S.board.questions_open.map(q => q.title)"), ['CSP rollout'])
+    self.assertEqual(chrome.eval("S.questions.map(q => q.title)"), ['CSP rollout'])
+    self.assertEqual(chrome.eval("document.getElementById('tab-questions').textContent"), '?')
+    self.assertFalse(chrome.eval(f"!!document.querySelector('#needs [data-message-id=\"{mid}\"]')"))
+    # Reverse the endpoints. The fresh board must also win against an older standalone list.
+    mid = chrome.eval("S.questions[0].message_id")
+    chrome.eval("""window.releaseRead = null; window.holdPath = '/api/v1/questions/open';
+      window.listDone = loadQuestions({passive:true}); true""")
+    chrome.wait_for("typeof window.releaseRead === 'function'")
+    self.board.owner.call('POST', f'/api/v1/messages/{mid}/reply', {'body': 'Handled.'})
+    chrome.eval("refreshWanted({board:true}, false)")
+    self.assertFalse(chrome.eval("releaseRead(); listDone"))
+    self.assertEqual(chrome.eval("S.questions"), [])
+    self.assertEqual(chrome.eval("S.board.questions_open"), [])
+    self.assertTrue(chrome.eval("document.getElementById('tab-questions').hidden"))
+
+  def test_workspace_grant_and_live_open_in_one_batch_only_notify_the_live_card(self):
+    fixture = self.board.seed_guests()
+    proxy = QAProxy(self.board, browser_auth=True)
+    self.addCleanup(proxy.close)
+    chrome = self.guest_browser(proxy.base, 1440, 900, 'light')
+    # Control the delivery order at the EventSource boundary. Grants, cards and both reads use the real API.
+    chrome.eval("""window.EventSource = class extends EventTarget {
+        constructor() { super(); setTimeout(() => this.onopen?.(), 0); }
+        close() {}
+      };
+      window.frame = (type, data) => S.es.dispatchEvent(new MessageEvent(type, {data:JSON.stringify(data)})); true""")
+    self.board_signin(chrome, 'no-grants')
+    chrome.wait_for("document.querySelector('#live.on') && S.questionKeys?.size === 0")
+    chrome.eval("""window.tags = []; Object.defineProperty(document, 'hidden', {get: () => true});
+      window.Notification = class {
+        static get permission() { return 'granted'; }
+        constructor(title, opts) { tags.push(opts.tag); }
+      };
+      S.view.notify = true; true""")
+    guest_id = fixture['people']['no-grants'][1]['principal_id']
+    self.board.owner.call('PATCH', f'/api/v1/admin/guests/{guest_id}', {'project_ids': [self.board.project_id]})
+    spec = {'title': 'New shared card', 'can_answer': 'guests', 'questions': [{'id': 'q', 'label': 'Ready?'}]}
+    cards = [dict(spec, title=title) for title in ['First sibling', 'New shared card']]
+    msg = self.board.agents['gem'].call('POST', f'/api/v1/conversations/{self.board.task_conv}/messages',
+             {'body': '\n\n'.join('```lyra-questions\n' + json.dumps(card) + '\n```' for card in cards)})['message']
+    # C2 predates the grant. Card 0 shares the live card's message ID. Neither has an open event in this batch.
+    event = {'op': 'open', 'conversation_id': self.board.task_conv, 'message_id': msg['id'], 'card_index': 1}
+    chrome.eval(f"frame('workspace', {{}}); frame('question', {json.dumps(event)})")
+    chrome.wait_for(f"tags.includes('lyra-q-{msg['id']}-1')")
+    self.assertEqual(chrome.eval("tags"), [f"lyra-q-{msg['id']}-1"])
+    self.assertEqual(chrome.eval("S.questions.map(q => q.title)"), ['C2', 'First sibling', 'New shared card'])
+
   def test_pending_questions_ui_and_notifications(self):
     owner = self.board.owner
     gem = self.board.agents['gem']
@@ -4254,8 +4333,16 @@ class WiredBoardTests(unittest.TestCase):
       chrome.wait_for(f"notices.some(n => n.tag === '{expected_tag}')", timeout=8)
       notice = chrome.eval(f"(() => {{ const n = notices.find(x => x.tag === '{expected_tag}'); return {{title: n.title, body: n.body, tag: n.tag}}; }})()")
       self.assertEqual(notice, {'title': 'Question for you: Live check', 'body': 'Gem, direct message, 1 question', 'tag': expected_tag})
+      # Wait for the normal message notice path as well as the independently debounced card notice.
+      chrome.wait_for(f"S.convs.find(c => c.id === {gem_dm})?.last?.id === {live_q['id']}")
+      chrome.eval("S.noticeDrain")
+      self.assertEqual(chrome.eval("notices.map(n => n.tag)"), [expected_tag])
+      self.assertEqual(chrome.eval("tones"), 2, 'one two-note chime')
+      gem.call('POST', '/api/v1/messages', {'to': 'owner', 'body': 'Ordinary follow-up'})
+      chrome.wait_for(f"notices.some(n => n.tag === 'lyra-conv-{gem_dm}')")
+      self.assertEqual(chrome.eval("notices.map(n => n.tag)"), [expected_tag, f'lyra-conv-{gem_dm}'])
       tones_after_gem = chrome.eval("tones")
-      self.assertGreaterEqual(tones_after_gem, 1)
+      self.assertEqual(tones_after_gem, 4)
 
       # Live question card from muted Dario -> shows in Needs you and badge, sends NO desktop notice.
       dario_msg = dario.call('POST', f'/api/v1/conversations/{task_cid}/messages', {'body':
@@ -4299,6 +4386,10 @@ class WiredBoardTests(unittest.TestCase):
       owner.call('POST', f"/api/v1/messages/{dario_msg['id']}/reply", {'body': '**Answers: Muted ask 1**\n\n- **A?** ok'})
       chrome.wait_for(f"!document.querySelector('#needs [data-message-id=\"{dario_msg['id']}\"][data-card-index=\"0\"]') && document.querySelector('#tab-questions')?.textContent === '?3'", timeout=8)
       self.assertEqual(chrome.eval("document.activeElement?.querySelector('.needs-name')?.textContent"), 'Muted ask 2')
+      # The last visited card was submitted. Backward traversal starts again at the oldest open card.
+      self.press(chrome, 'N', 'KeyN', 78, 'N')
+      chrome.wait_for("document.activeElement?.classList.contains('md-q') && "
+                      "document.activeElement.querySelector('.md-q-title')?.textContent === 'CSP rollout'", timeout=5)
       self.assertEqual(chrome.console_problems(), [])
     finally:
       chrome.close()

@@ -1610,7 +1610,7 @@
     };
     var untitledQ = {
       message_id: 60, card_index: 0, conversation_id: 12, conversation_kind: 'task',
-      conversation_title: 'CSP style-src-attr', title: '', question_count: 2,
+      conversation_title: 'CSP style-src-attr', title: 'What ships first?', has_title: false, question_count: 2,
       created_at: 900, asker: { id: 7, handle: 'gem', display_name: 'Gem' },
     };
     assert.eq(LB.questionKey(taskQ), 'q:55:1');
@@ -1633,6 +1633,7 @@
       body: 'CSP style-src-attr',
       tag: 'lyra-q-60-0',
     });
+    assert.ok(LB.questionRowLabel(untitledQ, 1060).includes('What ships first?'));
     assert.eq(LB.ownerOpenQuestions({ kind: 'agent_agent', open_questions: 4 }), 0);
     assert.eq(LB.ownerOpenQuestions({ kind: 'task', open_questions: 2 }), 2);
     assert.eq(LB.unreadRowLabel('Route audit', 2, 1, 2), 'Route audit, 2 unread, 1 mention of you, 2 open questions');
@@ -1659,6 +1660,7 @@
     assert.eq(LB.nextNeedsKey(keys, 'a:4', 1), 'q:55:0');
     assert.eq(LB.nextNeedsKey(keys, 'q:55:0', -1), 'a:4');
     assert.eq(LB.nextNeedsKey(keys, 'q:99:0', 1), 'q:55:0');
+    assert.eq(LB.nextNeedsKey(keys, 'q:99:0', -1), 'q:55:0');
 
     // Notification diff: null baseline is silent (reload/resync); Set baseline returns only newly arrived keys.
     assert.deep(LB.newQuestionItems([dmQ, taskQ], null), []);

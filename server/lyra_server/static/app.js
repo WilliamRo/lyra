@@ -56,7 +56,8 @@ const S = {
   qs: { items: [], all: [], sel: 0 }, needs: [], needsKeys: null, needsKey: null, failed: new Map(), notifyConvs: new Map(),
   noticeWatermarks: new Map(), noticeEpoch: 0, noticeSeeded: false, noticeDrain: Promise.resolve(),
   questions: [], questionKeys: null, questionsExpanded: false, currentQuestionKey: null,
-  questionFetch: { seq: 0, committed: 0, timer: null, pendingNotify: false },
+  questionFetch: { seq: 0, committed: 0, timer: null, pendingOpens: new Set() },
+  questionMessages: new Map(),
   audio: null, menuHost: null, seenEventId: null, session: new AbortController(), pendingUploads: new Map(),
   resync: { pending: false, inflight: false, again: false, attempt: 0, timer: null, latest: null, dirty: null },
   // Snapshot versions: a read takes a number when it starts and commits only if no newer read of
@@ -392,7 +393,6 @@ function showLogin(ended = false) {
   S.lastEventId = S.seenEventId = null; S.board = S.conv = S.msgsConvId = S.replyTo = null;
   S.msgs = []; S.convs = []; S.staged = []; S.optimistic = []; S.needs = []; S.needsKeys = null; S.needsKey = null;
   S.questions = []; S.questionKeys = null; S.questionsExpanded = false; S.currentQuestionKey = null;
-  clearTimeout(S.questionFetch.timer); S.questionFetch.timer = null; S.questionFetch.pendingNotify = false;
   S.navigation++; S.win = freshWindow(S.win.gen + 1); S.qcards.clear(); resetNoticeStream(); S.noticeWatermarks.clear();
   for (const id of ['messages','conv-list','projects','roster-groups','conv-header','guest-identity']) clear($(id));
   $('compose-body').value = '';
@@ -795,35 +795,35 @@ function syncConvOpenQuestions() {
   for (const c of S.convs) c.open_questions = counts.get(c.id) || 0;
 }
 
-function applyQuestions(list, opts) {
-  const o = opts || {};
-  const prevKeys = S.questionKeys;
+function commitQuestions(seq, list, updateBaseline) {
+  if (seq <= S.questionFetch.committed) return false;
+  S.questionFetch.committed = seq;
   const next = Array.isArray(list) ? list : [];
   const nextKeys = new Set(next.map(B.questionKey));
   S.questions = next;
-  if (o.updateBaseline !== false || prevKeys == null) S.questionKeys = nextKeys;
+  if (S.questionMessages.size) {
+    for (const q of next) {
+      const message = S.questionMessages.get(q.message_id);
+      if (message && seq > message.after) message.visible = true;
+    }
+  }
+  if (S.board) S.board.questions_open = next;
+  if (updateBaseline || S.questionKeys == null) S.questionKeys = nextKeys;
   if (S.currentQuestionKey && !nextKeys.has(S.currentQuestionKey)) S.currentQuestionKey = null;
   syncConvOpenQuestions();
-  if (o.allowNotify && !S.resync.pending && prevKeys != null) {
-    const added = B.newQuestionItems(next, prevKeys);
-    if (added.length) notifyOpenQuestions(added);
-  }
+  return true;
 }
 
 async function loadBoard(passive = false) {
   const v = S.snap.board;
   const seq = ++v.started;
+  const questionSeq = ++S.questionFetch.seq;
   const board = await api('GET', passiveRead('/api/v1/board', passive));
   if (seq <= v.committed) return false;
   v.committed = seq;
   S.board = board;
   if (Array.isArray(board.questions_open)) {
-    const resetBaseline = S.questionKeys == null || S.resync.pending;
-    if (resetBaseline) {
-      S.questionFetch.pendingNotify = false;
-      S.questionFetch.committed = ++S.questionFetch.seq;
-    }
-    applyQuestions(board.questions_open, { allowNotify: false, updateBaseline: resetBaseline });
+    if (!commitQuestions(questionSeq, board.questions_open, S.resync.pending)) board.questions_open = S.questions;
   }
   favorites.snapshot(board.favorites);
   if (MOD.av && MOD.av.setRoleBadges) MOD.av.setRoleBadges(board.role_badges);
@@ -851,9 +851,15 @@ async function loadQuestions(opts) {
   const o = opts || {};
   const seq = ++S.questionFetch.seq;
   const r = await api('GET', passiveRead('/api/v1/questions/open', o.passive !== false));
-  if (seq <= S.questionFetch.committed) return false;
-  S.questionFetch.committed = seq;
-  applyQuestions(r.questions || [], { allowNotify: !!o.notify });
+  const committed = commitQuestions(seq, r.questions || [], true);
+  if (o.openKeys && o.epoch === S.noticeEpoch && !S.resync.pending) {
+    // A newer board read may already have committed. Resolve this batch against the newest list.
+    const eligible = new Set(o.openKeys.filter(key => S.questionFetch.pendingOpens.delete(key)));
+    const opened = S.questions.filter(q => eligible.has(B.questionKey(q)));
+    if (opened.length) notifyOpenQuestions(opened);
+    if (!committed) S.questionKeys = new Set(S.questions.map(B.questionKey));
+  }
+  if (!committed) return false;
   if (!o.quiet) {
     if (!isGuest()) { renderNeeds(); renderTitle(); }
     renderConvList();
@@ -862,19 +868,22 @@ async function loadQuestions(opts) {
   return true;
 }
 
-function scheduleQuestions(opts) {
+function scheduleQuestions(event) {
   const r = S.resync;
   if (r.pending) {
     const d = r.dirty || (r.dirty = { board: false, convs: false, conv: false, questions: false });
     d.questions = true;
     return;
   }
-  if (opts && opts.notify) S.questionFetch.pendingNotify = true;
+  const pending = S.questionFetch.pendingOpens;
+  if (event && Number.isSafeInteger(event.message_id) && Number.isSafeInteger(event.card_index)) {
+    const key = B.questionKey(event);
+    if (event.op === 'closed') pending.delete(key);
+    if (event.op === 'open' && S.questionKeys && !S.questionKeys.has(key)) pending.add(key);
+  }
   clearTimeout(S.questionFetch.timer);
   S.questionFetch.timer = setTimeout(() => {
-    const allow = S.questionFetch.pendingNotify;
-    S.questionFetch.pendingNotify = false;
-    loadQuestions({ notify: allow, passive: true }).catch(() => {});
+    loadQuestions({ openKeys: Array.from(pending), epoch: S.noticeEpoch, passive: true }).catch(() => {});
   }, 250);
 }
 
@@ -885,7 +894,7 @@ async function refreshAll(initial) {
   await loadBoard(!initial);
   await loadConvs(!initial);
   const cutoff = S.convs.map(c => [c.id, c.last?.id || 0]);
-  if (!initial) await loadQuestions({ notify: false, passive: true, quiet: true });
+  if (!initial) await loadQuestions({ passive: true, quiet: true });
   if (initial || !S.view) {
     loadView();
     if (isGuest() && initial) {
@@ -965,16 +974,19 @@ function projectFacesKey() {
 
 async function refreshWanted(want, propagate) {
   const faces = projectFacesKey();
+  const previousQuestions = S.questions;
   const [gotBoard, gotConvs, gotQuestions] = await Promise.all([
     want.board ? loadBoard(true) : false,
     want.convs ? loadConvs(true) : false,
-    want.questions ? loadQuestions({ notify: false, passive: true, quiet: true }) : false,
+    want.questions ? loadQuestions({ passive: true, quiet: true }) : false,
   ]);
   if (gotBoard || gotConvs || gotQuestions) syncConvOpenQuestions();
   if (gotBoard || gotConvs) renderProjects();
   if (gotBoard) { renderSenate(); paintProjectAvatarRow(); }
-  // Project chat rows show the project's avatar and name from the board: a board-only reload repaints them.
-  if (gotConvs || gotQuestions || (gotBoard && projectFacesKey() !== faces)) renderConvList();
+  // A board-only refresh can change project faces or the question badges on chat rows and favorites.
+  const questionsChanged = gotBoard && (previousQuestions.length !== S.questions.length ||
+    previousQuestions.some((q, i) => B.questionKey(q) !== B.questionKey(S.questions[i])));
+  if (gotConvs || gotQuestions || questionsChanged || (gotBoard && projectFacesKey() !== faces)) renderConvList();
   if (want.convs && !S.resync.pending) await notifyNewMessages();
   if (gotBoard || gotConvs) applyPrincipals();
   if (gotConvs && syncOpenConv()) {
@@ -984,7 +996,7 @@ async function refreshWanted(want, propagate) {
   }
   if (S.board && (gotBoard || gotConvs || gotQuestions)) renderAgents();
   if (gotBoard || gotConvs || gotQuestions) renderTitle();
-  if (gotQuestions && $('fav-dialog').open) favorites.paint();
+  if ((gotQuestions || questionsChanged) && $('fav-dialog').open) favorites.paint();
   if ((want.conv || want.board) && S.conv && S.conv.id) await reloadConv({ propagate, passive: true });
   else if (gotBoard && S.conv) { renderThreadHeader(); renderComposer(); }
 }
@@ -1036,7 +1048,7 @@ function connectEvents() {
   es.onerror = () => dropConnection(es);      // also covers failures before the stream ever opened
   if (isGuest()) {
     es.addEventListener('signed-out', () => { if (es === S.es) showLogin(true); });
-    es.addEventListener('workspace', () => { if (es === S.es) { invalidate({board:true, convs:true, conv:true}); scheduleQuestions({ notify: false }); } });
+    es.addEventListener('workspace', () => { if (es === S.es) { invalidate({board:true, convs:true, conv:true}); scheduleQuestions(); } });
     es.addEventListener('task_history', ev => { if (es === S.es) onEvent('project', ev); });
   }
   for (const t of EVENT_TYPES) es.addEventListener(t, (ev) => { if (es === S.es) onEvent(t, ev); });
@@ -1149,8 +1161,11 @@ function onEvent(type, ev) {
     case 'message_progress': invalidate({ conv: inConv, board: true }); break;
     case 'favorite': favorites.refresh(); break;
     case 'question':
-      scheduleQuestions({ notify: d.op === 'open' });
-      invalidate({ convs: true });
+      // Link the two SSE frames by message ID. The next scoped snapshot determines card visibility.
+      if (!isGuest() && d.op === 'open' && Number.isSafeInteger(d.message_id) && !S.questionMessages.has(d.message_id)) {
+        S.questionMessages.set(d.message_id, { after: S.questionFetch.seq, visible: false });
+      }
+      scheduleQuestions(d);
       break;
     case 'reaction': onReactionEvent(d); break;           // one message's pills; the board is unchanged
     case 'project': invalidate({ board: true }); historyEvent(d); break;   // cards, and an open task timeline
@@ -1382,6 +1397,10 @@ function notifyOpenQuestions(items) {
 }
 
 function resetNoticeStream() {
+  clearTimeout(S.questionFetch.timer);
+  S.questionFetch.pendingOpens.clear();
+  S.questionFetch.committed = ++S.questionFetch.seq;
+  S.questionMessages.clear();
   S.noticeEpoch++;
   S.noticeSeeded = false;
   S.notifyConvs.clear();
@@ -1444,6 +1463,23 @@ function notifyNewMessages() {
   S.notifyConvs = new Map();
   const drain = async () => {
     if (epoch !== S.noticeEpoch || isGuest()) return;
+    const cards = [];
+    for (const events of burst.values()) {
+      for (const id of events.keys()) {
+        const card = S.questionMessages.get(id);
+        if (card) cards.push({ events, id, card });
+      }
+    }
+    // Usually the message-triggered /board read has already classified these. An older, in-flight
+    // conversation read can reach the drain first. Give those cards a post-event snapshot as well.
+    if (cards.some(({ card }) => card.after >= S.questionFetch.committed)) {
+      try { await loadQuestions({ passive: true }); } catch (_e) { /* the queued question read can still notify */ }
+      if (epoch !== S.noticeEpoch) return;
+    }
+    for (const { events, id, card } of cards) {
+      if (card.visible || card.after >= S.questionFetch.committed) events.delete(id);
+      S.questionMessages.delete(id);
+    }
     await Promise.all(Array.from(burst, ([id, events]) => {
       const c = S.convs.find(x => x.id === id);
       if (c && (B.isGroup(c) || c.kind === 'owner_agent')) return notifyBurst(c, events, epoch);
@@ -4355,7 +4391,7 @@ async function submitAnswers(m, spec, q, summary) {
   q.state = 'submitted';
   q.shown = {};
   spec.questions.forEach((x) => { q.shown[x.id] = MOD.md.answerText(x, q.answers[x.id]); });
-  try { await loadQuestions({ notify: false, passive: false }); } catch (_e) { scheduleQuestions({ notify: false }); }
+  try { await loadQuestions({ passive: false }); } catch (_e) { scheduleQuestions(); }
   try { if (await loadConvs()) renderConvList(); } catch (_e) { schedule({ convs: true }); }
   await refreshAfterSend(thread, readLimit);
 }

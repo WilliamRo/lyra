@@ -242,7 +242,7 @@
   }
 
   function questionNotifyContent(q) {
-    var rawTitle = q && typeof q.title === 'string' ? q.title.trim() : '';
+    var rawTitle = q && q.has_title !== false && typeof q.title === 'string' ? q.title.trim() : '';
     var tag = questionTag(q);
     if (rawTitle) return { title: 'Question for you: ' + rawTitle, body: questionSubline(q), tag: tag };
     var body = (q && q.conversation_title)
@@ -253,7 +253,7 @@
   function nextNeedsKey(keys, currentKey, dir) {
     if (!Array.isArray(keys) || !keys.length) return null;
     var at = currentKey != null ? keys.indexOf(currentKey) : -1;
-    if (at === -1) return dir < 0 ? keys[keys.length - 1] : keys[0];
+    if (at === -1) return currentKey == null && dir < 0 ? keys[keys.length - 1] : keys[0];
     return keys[(at + (dir < 0 ? -1 : 1) + keys.length) % keys.length];
   }
 
