@@ -317,6 +317,8 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .group-override { display: inline-flex; flex: none; color: var(--muted); font-size: 12px; font-weight: 400; align-items: center; }
 @media (max-width: 959px) {
   .group-notification-select { width: 44px; }
+  .group-notification-select .select-trigger { border: 0; background: transparent; }
+  .group-notification-select .select-trigger:hover { background: var(--hover); }
   .group-notification-select .select-label, .group-notification-select .select-trigger::after { visibility: hidden; }
   .group-mode-icon { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; }
 }
