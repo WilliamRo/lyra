@@ -12,6 +12,7 @@ from .accounts import AccountsMixin
 from .attachments import AttachmentMixin
 from .db import Database, loads
 from .events import EventLog
+from .favorites import FavoritesMixin
 from .guests import GuestsMixin
 from .messaging import MessagingMixin
 from .registry import RegistryMixin, ROLE_TIERS
@@ -22,7 +23,7 @@ from .security import LoginThrottle
 log = logging.getLogger('lyra')
 
 
-class Lyra(AccountsMixin, GuestsMixin, RegistryMixin, MessagingMixin, AttachmentMixin, ProjectsMixin):
+class Lyra(FavoritesMixin, AccountsMixin, GuestsMixin, RegistryMixin, MessagingMixin, AttachmentMixin, ProjectsMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
   def __init__(self, settings, clock=time.time):

@@ -174,3 +174,17 @@ The ordered tiers are `member`, `senator`, `consul`, `owner`. Each tier inherits
 Owner, Senator and Consul can list conversations, read their messages, search messages, locate a message, read its lifecycle, and fetch attachments on posted messages across conversations. Unsent attachments remain visible only to their uploader. Both conversation list and transcript report `read_only: true` for non-members. A Senator or Consul outside a conversation receives `403 not_member` for writes to it, including replies and reactions. The Owner retains existing moderation rights.
 
 Senators share Consul access to servers, agent controls, wake requests, and project management. Consul invite routes require a sitting Consul's token; each Consul sees the invites it issued. A member can read only their own entitled policy text.
+
+## Favorites
+
+Owner and guest browser sessions and admitted agent bearer credentials use these endpoints. Favorites belong to the authenticated principal. Every lookup rechecks current access. Task-only guest grants expose that task and its messages. Unknown and inaccessible targets return 404. Revoked bearer credentials return 403.
+
+| Method | Path | Result |
+| --- | --- | --- |
+| GET | `/api/v1/favorites` | `{favorites: [{item_type,item_id,created_at,item}]}`, newest first. Optional `?type=project\|task\|message`. |
+| POST | `/api/v1/favorites` | Submit `{item_type,item_id}` to add. Returns `{ok:true,favorite}`. |
+| DELETE | `/api/v1/favorites/{item_type}/{item_id}` | Removes the favorite and returns `{ok:true}`. |
+
+Project summaries contain id, title, status, avatar and description. Task summaries contain id, project_id, project_title, title, status, priority and conversation_id. Message summaries contain id, conversation_id, conversation_title, conversation_kind, project_id, task_id, sender (id, handle, display_name, avatar), excerpt and created_at.
+
+Board snapshots include compact favorites with item_type, item_id and created_at. Only the owning principal receives the `favorite` stream event with action, principal_id, item_type and item_id. Add events include created_at. Repeated adds preserve the original timestamp. Repeated adds and removes emit no additional event.

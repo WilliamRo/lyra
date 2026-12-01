@@ -112,6 +112,15 @@ INSERT OR IGNORE INTO role_policies(role, updated_at)
   FROM (VALUES ('member'), ('senator'), ('consul'), ('owner'));
 
 -- Rotatable credentials; at most one active per principal.
+CREATE TABLE IF NOT EXISTS favorites (
+  principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  item_type TEXT NOT NULL CHECK (item_type IN ('project','task','message')),
+  item_id INTEGER NOT NULL,
+  created_at REAL NOT NULL,
+  PRIMARY KEY (principal_id,item_type,item_id)
+);
+CREATE INDEX IF NOT EXISTS ix_favorites_recent ON favorites(principal_id,created_at DESC);
+
 CREATE TABLE IF NOT EXISTS credentials (
   id INTEGER PRIMARY KEY,
   principal_id INTEGER NOT NULL,

@@ -11,7 +11,7 @@ import sqlite3
 import threading
 
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 
 def _schema_sql():
@@ -243,6 +243,19 @@ class Database:
       # The first v14 development milestone predated chat-bound staged images.
       if v == 14 and not self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='guest_upload_chats'").fetchone():
         self.conn.executescript('BEGIN;' + _schema_sql() + 'COMMIT;')
+      if v == 14:
+        self.conn.executescript("""BEGIN;
+CREATE TABLE IF NOT EXISTS favorites (
+  principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  item_type TEXT NOT NULL CHECK (item_type IN ('project','task','message')),
+  item_id INTEGER NOT NULL,
+  created_at REAL NOT NULL,
+  PRIMARY KEY (principal_id,item_type,item_id)
+);
+CREATE INDEX IF NOT EXISTS ix_favorites_recent ON favorites(principal_id,created_at DESC);
+UPDATE meta SET value='15' WHERE key='schema_version';
+COMMIT;""")
+        v = 15
       if v > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {v} is newer than this server ({SCHEMA_VERSION})')
 

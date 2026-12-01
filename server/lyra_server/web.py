@@ -17,6 +17,8 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from .accounts import COOKIE_NAME
 from .config import is_loopback
 from .events import ApiError
+from .favorites import favorite_audience
+from .security import token_hash
 from .guests import guest_person
 from .registry import AVATAR_HASHED_RE, ROLE_TIERS, can_read_all
 
@@ -33,6 +35,7 @@ STATIC_TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; ch
                 '.ttf': 'font/ttf', '.png': 'image/png'}
 ADMIN, AGENT, EITHER, PUBLIC = 'admin', 'agent', 'either', 'public'
 SHARED = 'shared'      # guest, agent or existing board principal, with resource-level checks
+FAVORITES = 'favorites'  # shared audience with explicit revoked-account reporting
 BROWSER = 'browser'    # session identity only; Owner and guest cookie sessions
 # Owner management API distinguishes a valid but insufficient agent token (403) from no login (401).
 ADMIN_API = 'admin_api'
@@ -168,9 +171,25 @@ def h_me(ctx):
 
 @route('GET', r'/api/v1/board', BROWSER)
 def h_board(ctx):
-  if ctx.is_guest:
-    return {'projects': ctx.app.guest_projects_view(ctx.principal)}
-  return ctx.app.board()
+  board = {'projects': ctx.app.guest_projects_view(ctx.principal)} if ctx.is_guest else ctx.app.board()
+  board['favorites'] = ctx.app.favorites(ctx.principal['id'], compact=True)
+  return board
+
+
+@route('GET', r'/api/v1/favorites', FAVORITES)
+def h_favorites(ctx):
+  return {'favorites': ctx.app.favorites(ctx.principal['id'], ctx.query().get('type'))}
+
+
+@route('POST', r'/api/v1/favorites', FAVORITES)
+def h_star(ctx):
+  data = ctx.body()
+  return ctx.app.set_favorite(ctx.principal['id'], data.get('item_type'), data.get('item_id'), True)
+
+
+@route('DELETE', r'/api/v1/favorites/([^/]+)/(\d{1,19})', FAVORITES)
+def h_unstar(ctx, kind, iid):
+  return ctx.app.set_favorite(ctx.principal['id'], kind, int(iid), False)
 
 
 @route('GET', r'/api/v1/usage', ADMIN)
@@ -777,9 +796,13 @@ class Ctx:
 
   def authenticate(self, mode, method, *, touch=True):
     auth = self.h.headers.get('Authorization') or ''
-    if auth.startswith('Bearer ') and mode in (AGENT, EITHER, SHARED, ADMIN_API):
+    if auth.startswith('Bearer ') and mode in (AGENT, EITHER, SHARED, FAVORITES, ADMIN_API):
       p = self.app.principal_for_token(auth[7:].strip())
       if not p:
+        if mode == FAVORITES and self.app.db.one(
+          "SELECT 1 FROM credentials c JOIN principals p ON p.id=c.principal_id WHERE c.token_hash=? "
+          "AND (c.status='revoked' OR p.status='revoked')", (token_hash(auth[7:].strip()),)):
+          raise ApiError(403, 'revoked', 'credential revoked')
         raise ApiError(401, 'bad_token', 'agent credential is invalid or revoked')
       if mode == ADMIN_API:
         raise ApiError(403, 'admin_only', 'administrator access required')
@@ -798,7 +821,7 @@ class Ctx:
     self.user = user
     self.is_admin = user['role'] == 'admin'
     if user['role'] == 'guest':
-      if mode not in (BROWSER, SHARED):
+      if mode not in (BROWSER, SHARED, FAVORITES):
         raise ApiError(403, 'forbidden', 'this endpoint is unavailable to this account')
     elif mode in (ADMIN, ADMIN_API, BROWSER) and not self.is_admin:
       raise ApiError(403, 'admin_only', 'administrator access required')
@@ -950,6 +973,10 @@ class Handler(BaseHTTPRequestHandler):
           return
         if batch:
           last = batch[-1]['id']
+          for ev in batch:
+            if ev['type'] == 'favorite' and favorite_audience(ev, ctx.principal['id']):
+              self._write_event(ev)
+              self.wfile.flush()
           if visible:
             self.wfile.write(b'event: workspace\ndata: {}\n\n')
             self.wfile.flush()
@@ -958,6 +985,10 @@ class Handler(BaseHTTPRequestHandler):
           self.wfile.flush()
     except (BrokenPipeError, ConnectionResetError, OSError):
       pass
+
+  def _write_event(self, ev):
+    payload = json.dumps({'type': ev['type'], **ev['payload']}, ensure_ascii=False)
+    self.wfile.write(f"id: {ev['id']}\nevent: {ev['type']}\ndata: {payload}\n\n".encode('utf-8'))
 
   def _sse(self):
     ctx = Ctx(self)
@@ -1002,9 +1033,11 @@ class Handler(BaseHTTPRequestHandler):
       while not self.server.stopping:
         batch = app.events.since(last)
         for ev in batch:
-          payload = json.dumps({'type': ev['type'], **ev['payload']}, ensure_ascii=False)
-          self.wfile.write(f"id: {ev['id']}\nevent: {ev['type']}\ndata: {payload}\n\n".encode('utf-8'))
           last = ev['id']
+          if favorite_audience(ev, ctx.principal['id']):
+            if ev['type'] == 'favorite' and not app.user_for_cookie(ctx.cookie(), touch=False):
+              return None
+            self._write_event(ev)
         if batch:
           self.wfile.flush()
           continue
