@@ -36,7 +36,7 @@ def secret_like(text):
     return True
   for match in _LONG.finditer(text):
     run = match.group(0)
-    if run.startswith(('/', '~/', './')):          # a file path: judge each segment on its own
+    if run.startswith('/'):                        # an absolute file path: judge each segment on its own
       if any(secret_like(part) for part in run.split('/') if len(part) >= 32):
         return True
       continue
@@ -52,7 +52,7 @@ def secret_like(text):
 def clean_body(raw):
   if not isinstance(raw, str):
     raise ApiError(422, 'bad_memory', 'expected text')
-  if any(unicodedata.category(ch) == 'Cc' and ch not in '\n\t' for ch in raw):
+  if any(unicodedata.category(ch) == 'Cc' and ch not in '\n\r\t' for ch in raw):
     raise ApiError(422, 'bad_memory', 'remove control characters')
   body = ' '.join(raw.split())
   if not body:
@@ -244,22 +244,28 @@ class MemoryMixin:
     self.events.notify()
     return {'removed': True}
 
-  def memory_decide(self, actor, admin, eid, approve):
+  def memory_decide(self, actor, admin, eid, approve, expected_version=None):
     now = self.now()
     with self.db.tx() as c:
       row = self._memory_entry(c, eid)
+      read, write, curate = self._memory_roles(c, actor, admin, row['scope'], row['scope_id'])
+      if not curate:                      # permission first, so status never leaks to non-curators
+        raise ApiError(403, 'memory_forbidden', 'only the Owner or a Consul decides org proposals')
       if row['status'] != 'proposed':
         raise ApiError(409, 'not_proposed', 'only proposed notes are approved or rejected')
-      read, write, curate = self._memory_roles(c, actor, admin, row['scope'], row['scope_id'])
-      if not curate:
-        raise ApiError(403, 'memory_forbidden', 'only the Owner or a Consul decides org proposals')
+      if expected_version is not None:    # the author may have edited the proposal since it was read
+        self._memory_check_version(row, expected_version)
       if approve:
         self._memory_fits(c, row['scope'], row['scope_id'], len(row['body']))
         c.execute("UPDATE memories SET status='active', version=version+1, updated_at=? WHERE id=?", (now, eid))
         row = self._memory_entry(c, eid)
         self._memory_event(c, row, 'approved')
+        people = {p['id']: p for p in c.execute('SELECT id, handle, display_name, kind, avatar FROM principals WHERE id=?',
+                                                (row['author_id'],))}
+        entry = self._memory_view(row, people)
       else:
         c.execute('DELETE FROM memories WHERE id=?', (eid,))
         self._memory_event(c, row, 'rejected')
+        entry = None
     self.events.notify()
-    return {'approved': bool(approve)}
+    return {'approved': bool(approve), 'entry': entry}

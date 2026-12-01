@@ -546,7 +546,9 @@ def h_memory_remove(ctx, eid):
 
 @route('POST', r'/api/v1/memory/(\d+)/(approve|reject)', EITHER)
 def h_memory_decide(ctx, eid, verdict):
-  return ctx.app.memory_decide(ctx.principal, ctx.is_admin, int(eid), verdict == 'approve')
+  body = ctx.body()
+  ev = body.get('expected_version') if isinstance(body, dict) else None
+  return ctx.app.memory_decide(ctx.principal, ctx.is_admin, int(eid), verdict == 'approve', expected_version=ev)
 
 
 @route('GET', r'/api/v1/messages/search', SHARED)

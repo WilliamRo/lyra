@@ -257,7 +257,7 @@ Curators edit or remove any note. Authors edit or remove their own project notes
 | POST | `/api/v1/memory` | `{scope, project_id?, body}` adds a note. `{entry}`, with `status` `active` or `proposed` |
 | PATCH | `/api/v1/memory/{id}` | `{body, expected_version}`; a stale version returns `409 version_conflict {current_version}` |
 | DELETE | `/api/v1/memory/{id}?expected_version=V` | removes the note |
-| POST | `/api/v1/memory/{id}/approve` or `/reject` | the Owner or a Consul decides an org proposal |
+| POST | `/api/v1/memory/{id}/approve` or `/reject` | the Owner or a Consul decides an org proposal. An optional `{expected_version}` guards against an author's edit since the proposal was read. Returns `{approved, entry}`; `entry` is null on reject. Non-curators always get 403, whatever the note's status. |
 
 Each entry is `{id, scope, scope_id, body, status, version, author {id, handle, display_name, kind, avatar}, created_at, updated_at}`. Every change emits an id-only `memory` stream event `{id, scope, scope_id, action, version}`, with action `added`, `proposed`, `updated`, `removed`, `approved` or `rejected`. Guests never receive it. Schema v17 adds the `memories` table.
 

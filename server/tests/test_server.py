@@ -5791,6 +5791,26 @@ class MemoryTests(ServerCase):
     self.assertEqual(owner.call('DELETE', f"{self.path}/{rule['id']}?expected_version=1")[0], 409)
     self.assertEqual(owner.call('DELETE', f"{self.path}/{rule['id']}?expected_version=2")[0], 200)
 
+  def test_decide_order_version_crlf_and_backup_counts(self):
+    owner = self.owner()
+    author, outsider = self.agent(owner, 'fu-author'), self.agent(owner, 'fu-outsider')
+    active = self.add(owner, 'An active org rule.')
+    pending = self.add(author, 'A pending org idea.')
+    for target in (active, pending):
+      self.assertEqual(outsider.call('POST', f"{self.path}/{target['id']}/approve", {})[0], 403,
+                       'non-curators get 403 whatever the status, so status never leaks')
+    self.assertEqual(owner.call('POST', f"{self.path}/{active['id']}/approve", {})[0], 409)
+    self.assertEqual(author.call('PATCH', f"{self.path}/{pending['id']}", {'body': 'A revised org idea.',
+                                                                            'expected_version': 1})[0], 200)
+    stale = owner.call('POST', f"{self.path}/{pending['id']}/approve", {'expected_version': 1})
+    self.assertEqual((stale[0], stale[1]['error'], stale[1]['current_version']), (409, 'version_conflict', 2))
+    status, out = owner.call('POST', f"{self.path}/{pending['id']}/approve", {'expected_version': 2})
+    self.assertEqual((status, out['entry']['status'], out['entry']['body']), (200, 'active', 'A revised org idea.'))
+    crlf = self.add(owner, 'Line one\r\nline two.')
+    self.assertEqual(crlf['body'], 'Line one line two.')
+    from lyra_server import backup
+    self.assertIn('memories', backup.TABLES)
+
   def test_project_members_write_authors_edit_and_curators_curate(self):
     owner = self.owner()
     a, pm, d, outsider, senator = (self.agent(owner, h) for h in ('proj-a', 'proj-pm', 'proj-d', 'proj-out', 'proj-sen'))

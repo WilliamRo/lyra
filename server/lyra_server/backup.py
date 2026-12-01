@@ -18,7 +18,7 @@ TABLES = ('users', 'principals', 'credentials', 'invites', 'pools', 'presence', 
           'events', 'attachments', 'message_attachments', 'conversation_reads', 'message_progress',
           'delivery_progress', 'projects', 'project_members', 'tasks', 'task_assignees',
           'host_aliases', 'agent_controls', 'infra_nodes', 'task_history', 'agent_model_config', 'role_badges',
-          'guest_invites', 'guest_projects', 'guest_tasks', 'guest_reset_codes', 'guest_upload_chats')
+          'guest_invites', 'guest_projects', 'guest_tasks', 'guest_reset_codes', 'guest_upload_chats', 'memories')
 
 
 def row_counts(path):
