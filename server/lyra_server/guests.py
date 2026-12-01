@@ -2,6 +2,8 @@
 
 from . import security
 from .accounts import PASSWORD_MIN
+from .db import loads
+from .projects import HISTORY_SELECT, TASK_STATES, _entries
 from .events import ApiError
 from .registry import HANDLE_RE, RESERVED_HANDLES
 
@@ -23,37 +25,102 @@ def guest_chat_allowed(c, guest_id, cid):
 def guest_person(person):
   if person is None:
     return None
-  return {k: person[k] for k in ('id', 'display_name', 'handle', 'kind') if k in person}
+  return {k: person[k] for k in ('id', 'display_name', 'handle', 'kind', 'avatar') if k in person}
 
 
 class GuestsMixin:
-  def guest_projects_view(self, guest):
+  def guest_conversations(self, guest):
+    groups = self.conversations_for(guest)
+    leads = {r['id']: r['lead'] for r in self.db.all(
+      'SELECT s.id, COALESCE(t.leader_principal_id, p.pm_principal_id) AS lead FROM (' + GUEST_CHATS + ') s '
+      'JOIN projects p ON p.id=s.project_id LEFT JOIN tasks t ON t.id=s.task_id', (guest['id'],))}
+    for group in groups:
+      group['members'] = [guest_person(p) for p in group['members'] if p['status'] == 'admitted']
+      group['default_lead'] = next((p for p in group['members'] if p['kind'] == 'agent' and
+                                    p['id'] == leads.get(group['id'])), None)
+    return groups
+
+  def guest_board(self, guest):
     with self.db.lock:
-      rows = self.db.all('SELECT s.*, p.name,p.description AS project_description,p.status AS project_status,'
-                         't.title,t.description,t.status,t.priority,t.blocked_reason FROM (' + GUEST_CHATS + ') s '
+      groups = self.guest_conversations(guest)
+      agents = {p['id']: p for group in groups for p in group['members'] if p['kind'] == 'agent'}
+      owner = self.owner_principal()
+      return {
+        'viewer': {'role': 'guest', 'principal_id': guest['id'], 'handle': guest['handle'],
+                   'display_name': guest['display_name']},
+        'owner': {'id': owner['id'], 'display_name': owner['display_name'], 'avatar': loads(owner['avatar'])},
+        'agents': sorted(agents.values(), key=lambda p: (p['display_name'], p['id'])),
+        'projects': self.guest_projects_view(guest, groups), 'conversations': groups,
+        'settings': {'max_attachment_bytes': self.settings.max_attachment_bytes,
+                     'max_attachments_per_message': self.settings.max_attachments_per_message},
+        'hosts': [], 'pools': [], 'needs': [], 'server_storage': None, 'last_event_id': self.events.latest_id(),
+      }
+
+  def guest_projects_view(self, guest, groups=None):
+    with self.db.lock:
+      if groups is None:
+        groups = self.guest_conversations(guest)
+      members = {g['id']: {p['id']: p for p in g['members']} for g in groups}
+      rows = self.db.all('SELECT s.*, p.name,p.avatar,p.description AS project_description,p.status AS project_status,'
+                         'p.pm_principal_id,t.title,t.description,t.status,t.priority,t.blocked_reason,'
+                         't.leader_principal_id,t.active_worker_principal_id,t.created_at,t.updated_at FROM (' + GUEST_CHATS + ') s '
                          'JOIN projects p ON p.id=s.project_id LEFT JOIN tasks t ON t.id=s.task_id '
                          'ORDER BY p.id,s.task_id', (guest['id'],))
+      tids = [r['task_id'] for r in rows if r['task_id'] is not None]
+      stats = self._batched('SELECT task_id,MAX(id) AS latest,COUNT(*) AS n FROM task_history '
+                            'WHERE task_id IN ({marks}) GROUP BY task_id', tids)
+      counts = {r['task_id']: r['n'] for r in stats}
+      latest = self._batched(HISTORY_SELECT + ' WHERE h.id IN ({marks})', [s['latest'] for s in stats])
+      work = {entry['task_id']: entry for entry in _entries(self.db.conn, latest)}
+      assigned = {}
+      for r in self._batched('SELECT task_id,principal_id FROM task_assignees WHERE task_id IN ({marks})', tids):
+        assigned.setdefault(r['task_id'], set()).add(r['principal_id'])
+      project_members = {}
+      for m in self._batched('SELECT project_id,principal_id FROM project_members WHERE project_id IN ({marks})',
+                             [r['project_id'] for r in rows if r['kind'] == 'project']):
+        project_members.setdefault(m['project_id'], set()).add(m['principal_id'])
       projects = {}
       for r in rows:
-        project = projects.setdefault(r['project_id'], {'id': r['project_id'], 'name': r['name'], 'tasks': []})
+        project = projects.setdefault(r['project_id'], {
+          'id': r['project_id'], 'name': r['name'], 'avatar': loads(r['avatar']), 'access': 'task',
+          'conversation_id': None, 'members': [], 'pm': None, 'tasks': [],
+          'task_counts': dict.fromkeys(('total', *TASK_STATES), 0)})
+        people = members[r['id']]
         if r['kind'] == 'project':
-          project.update(conversation_id=r['id'], description=r['project_description'], status=r['project_status'])
-        else:
-          project['tasks'].append({'id': r['task_id'], 'conversation_id': r['id'], **{
-            k: r[k] for k in ('title', 'description', 'status', 'priority', 'blocked_reason')}})
+          project.update(access='project', conversation_id=r['id'], description=r['project_description'],
+                         status=r['project_status'], pm=people.get(r['pm_principal_id']),
+                         members=[p for p in people.values() if p['id'] in project_members.get(r['project_id'], ())])
+          continue
+        tid = r['task_id']
+        project['task_counts']['total'] += 1
+        project['task_counts'][r['status']] += 1
+        project['tasks'].append({
+          'id': tid, 'project_id': r['project_id'], 'conversation_id': r['id'],
+          **{k: r[k] for k in ('title', 'description', 'status', 'priority', 'blocked_reason', 'created_at', 'updated_at')},
+          'assignees': [p for p in people.values() if p['id'] in assigned.get(tid, ())],
+          'leader': people.get(r['leader_principal_id']), 'active_worker': people.get(r['active_worker_principal_id']),
+          'current_work': self._guest_entry(work[tid], people) if tid in work else None, 'history_count': counts.get(tid, 0)})
       return list(projects.values())
+
+  @staticmethod
+  def _guest_entry(entry, people):
+    def visible(person):
+      return people.get(person['id']) if person else None
+    return {**entry, 'actor': visible(entry['actor']),
+            'workers': [people[p['id']] for p in entry['workers'] if p['id'] in people],
+            'handoff': {k: visible(p) for k, p in entry['handoff'].items()} if entry['handoff'] else None}
 
   def guest_task_history(self, guest, tid):
     with self.db.lock:
-      if not self.db.one('SELECT 1 FROM (' + GUEST_CHATS + ') WHERE task_id=?', (guest['id'], tid)):
+      group = self.db.one('SELECT id FROM (' + GUEST_CHATS + ') WHERE task_id=?', (guest['id'], tid))
+      if not group:
         raise ApiError(404, 'no_task', 'unknown task')
+      rows = self.db.all("SELECT p.id,p.handle,p.display_name,p.kind,p.avatar FROM conversation_members cm "
+                         "JOIN principals p ON p.id=cm.principal_id WHERE cm.conversation_id=? AND p.status='admitted'",
+                         (group['id'],))
+      people = {p['id']: {**dict(p), 'avatar': loads(p['avatar'])} for p in rows}
       result = self.task_history(tid, include_people=False)
-      for entry in result['history']:
-        entry['actor'] = guest_person(entry['actor'])
-        entry['workers'] = [guest_person(p) for p in entry['workers']]
-        if entry['handoff']:
-          entry['handoff'] = {key: guest_person(person) for key, person in entry['handoff'].items()}
-      return result
+      return {'task_id': tid, 'history': [self._guest_entry(entry, people) for entry in result['history']]}
 
   def guest_event_visible(self, guest, event):
     payload = event['payload']
@@ -62,11 +129,44 @@ class GuestsMixin:
       return payload.get('guest_id') == guest['id']
     if kind in ('message', 'reaction', 'conversation'):
       return guest_chat_allowed(self.db.conn, guest['id'], payload.get('conversation_id'))
-    if kind == 'project':
+    if kind == 'task_history' and payload.get('task_id') is None:
+      return False
+    if kind in ('project', 'task_history'):
       return self.db.one('SELECT 1 FROM (' + GUEST_CHATS + ') WHERE project_id=? '
                          'AND (task_id=? OR ? IS NULL)',
                          (guest['id'], payload.get('project_id'), payload.get('task_id'), payload.get('task_id'))) is not None
     return False
+
+  def guest_event_updates(self, guest, event):
+    if event['type'] == 'favorite':
+      if event['payload'].get('principal_id') == guest['id']:
+        return [('favorite', {'type': 'favorite', **event['payload']})]
+      return []
+    if not self.guest_event_visible(guest, event):
+      return []
+    kind, data = event['type'], event['payload']
+    if kind == 'guest_scope':
+      return [('workspace', {})]
+    fields = {'conversation': ('id', 'conversation_id', 'project_id', 'task_id'),
+              'message': ('id', 'conversation_id'), 'reaction': ('message_id', 'conversation_id'),
+              'project': ('id', 'project_id', 'task_id', 'action'), 'task_history': ('project_id', 'task_id')}
+    safe = {k: data[k] for k in fields[kind] if k in data}
+    updates = [(kind, {'type': kind, **safe})]
+    if kind == 'project' and data.get('action') == 'task_history' and data.get('task_id'):
+      updates.append(('task_history', {'type': 'task_history', 'project_id': data['project_id'], 'task_id': data['task_id']}))
+    return updates
+
+  def guest_avatar(self, guest, name):
+    with self.db.lock:
+      avatars = self.db.all('WITH granted AS (' + GUEST_CHATS + ') '
+        "SELECT avatar FROM principals WHERE kind='owner' OR (status='admitted' AND id IN "
+        '(SELECT cm.principal_id FROM conversation_members cm JOIN granted g ON g.id=cm.conversation_id)) '
+        'UNION ALL SELECT avatar FROM projects WHERE id IN (SELECT project_id FROM granted)', (guest['id'],))
+      for row in avatars:
+        avatar = loads(row['avatar'])
+        if isinstance(avatar, dict) and avatar.get('image') == '/api/v1/avatars/' + name:
+          return self.read_avatar(name)
+    raise ApiError(404, 'no_avatar', 'unknown avatar')
 
   def _guest_expiry(self, data):
     now = self.now()

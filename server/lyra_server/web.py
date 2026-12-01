@@ -171,7 +171,7 @@ def h_me(ctx):
 
 @route('GET', r'/api/v1/board', BROWSER)
 def h_board(ctx):
-  board = {'projects': ctx.app.guest_projects_view(ctx.principal)} if ctx.is_guest else ctx.app.board()
+  board = ctx.app.guest_board(ctx.principal) if ctx.is_guest else ctx.app.board()
   board['favorites'] = ctx.app.favorites(ctx.principal['id'], compact=True)
   return board
 
@@ -326,15 +326,15 @@ def h_project_avatar(ctx, pid):
   return ctx.app.upload_project_avatar(int(pid), raw)
 
 
-@route('GET', r'/api/v1/avatars/([^/]+)', EITHER)
+@route('GET', r'/api/v1/avatars/([^/]+)', SHARED)
 def h_avatar(ctx, name):
   name = unquote(name)
-  mime, raw = ctx.app.read_avatar(name)
+  mime, raw = ctx.app.guest_avatar(ctx.principal, name) if ctx.is_guest else ctx.app.read_avatar(name)
   # i. Signed-in reads only, so private: shared caches must not hand them to other sessions.
   #    Uploads are content-hashed, so their URL never changes meaning; operator-placed names may.
   cache = ('private, max-age=31536000, immutable' if AVATAR_HASHED_RE.fullmatch(name)
            else 'private, max-age=86400')
-  ctx.h._headers(200, mime, len(raw), cache=cache)
+  ctx.h._headers(200, mime, len(raw), cache='private, no-store' if ctx.is_guest else cache)
   ctx.h.wfile.write(raw)
 
 
@@ -473,11 +473,9 @@ def h_progress(ctx, mid):
 
 @route('GET', r'/api/v1/conversations', SHARED)
 def h_convs(ctx):
-  groups = ctx.app.conversations_for(ctx.principal, include_all=ctx.can_read_all)
   if ctx.is_guest:
-    for group in groups:
-      group['members'] = [guest_person(p) for p in group['members'] if p['status'] == 'admitted']
-  return {'conversations': groups}
+    return {'conversations': ctx.app.guest_conversations(ctx.principal)}
+  return {'conversations': ctx.app.conversations_for(ctx.principal, include_all=ctx.can_read_all)}
 
 
 @route('GET', r'/api/v1/conversations/(\d+)/messages', SHARED)
@@ -942,7 +940,7 @@ class Handler(BaseHTTPRequestHandler):
           passive = method == 'GET' and ctx.query().get('passive') == '1'
           ctx.authenticate(auth, method, touch=not passive)
         # Keep the grant check and the JSON read in one snapshot. Image reads lock inside read_attachment.
-        guard = ctx.app.db.lock if ctx.is_guest and method == 'GET' and fn != h_image else nullcontext()
+        guard = ctx.app.db.lock if ctx.is_guest and method == 'GET' and fn not in (h_image, h_avatar) else nullcontext()
         with guard:
           out = fn(ctx, *hit.groups())
           if ctx.is_guest and isinstance(out, dict) and 'message' in out:
@@ -964,7 +962,13 @@ class Handler(BaseHTTPRequestHandler):
     """Send invalidations only. Browsers refetch content through the scoped REST routes."""
     app = ctx.app
     token = ctx.cookie()
-    last = app.events.latest_id()
+    latest = app.events.latest_id()
+    raw = self.headers.get('Last-Event-ID') or ctx.query().get('last')
+    try:
+      cursor = int(raw)
+    except (TypeError, ValueError):
+      cursor = latest
+    last = cursor if 0 <= cursor <= latest else latest
     self.close_connection = True
     self._headers(200, 'text/event-stream; charset=utf-8', None,
                   {'X-Accel-Buffering': 'no', 'Connection': 'close'}, cache='no-store')
@@ -976,18 +980,18 @@ class Handler(BaseHTTPRequestHandler):
           active = app.user_for_cookie(token, touch=False)
           if active:
             batch = app.events.since(last)
-            visible = any(app.guest_event_visible(ctx.principal, event) for event in batch)
+            updates = [(event['id'], kind, payload) for event in batch
+                       for kind, payload in app.guest_event_updates(ctx.principal, event)]
         if not active:
           self.wfile.write(b'event: signed-out\ndata: {}\n\n')
           self.wfile.flush()
           return
         if batch:
           last = batch[-1]['id']
-          for ev in batch:
-            if ev['type'] == 'favorite' and favorite_audience(ev, ctx.principal['id']):
-              self._write_event(ev)
-              self.wfile.flush()
-          if visible:
+          if updates:
+            for eid, kind, payload in updates:
+              if kind != 'workspace':
+                self.wfile.write(f'id: {eid}\nevent: {kind}\ndata: {json.dumps(payload)}\n\n'.encode())
             self.wfile.write(b'event: workspace\ndata: {}\n\n')
             self.wfile.flush()
         elif not app.events.wait(last, 10):

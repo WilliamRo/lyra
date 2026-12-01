@@ -184,12 +184,31 @@ class FavoritesTests(ServerCase):
         copy.executescript("DROP TABLE favorites; UPDATE meta SET value='14' WHERE key='schema_version';")
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '15')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
         self.assertEqual(db.one("SELECT display_name FROM principals WHERE kind='owner'")[0], 'Owner')
         self.assertEqual(db.one('SELECT COUNT(*) FROM favorites')[0], 0)
         self.assertIn('ix_favorites_recent', [r['name'] for r in db.all('PRAGMA index_list(favorites)')])
       finally:
         db.close()
+
+  def test_upgrade_v15_preserves_existing_favorite(self):
+    from contextlib import closing
+    from lyra_server.db import Database
+    owner = self.owner()
+    project = owner.call('POST', '/api/v1/projects', {'name': 'Existing favorite'})[1]['project']
+    status, _ = owner.call('POST', '/api/v1/favorites', {'item_type': 'project', 'item_id': project['id']})
+    self.assertEqual(status, 200)
+    with tempfile.TemporaryDirectory() as directory:
+      path = Path(directory) / 'v15.db'
+      with closing(sqlite3.connect(path)) as snapshot:
+        self.app.db.conn.backup(snapshot)
+        before = snapshot.execute('SELECT * FROM favorites').fetchall()
+        snapshot.execute("UPDATE meta SET value='15' WHERE key='schema_version'")
+        snapshot.commit()
+      with closing(Database(path)) as db:
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
+        self.assertEqual([tuple(row) for row in db.all('SELECT * FROM favorites')], before)
+        self.assertIn('ix_favorites_recent', [row['name'] for row in db.all('PRAGMA index_list(favorites)')])
 
   def test_rest_idempotency_order_filter_revocation(self):
     path = '/api/v1/favorites'
@@ -431,6 +450,7 @@ class GuestAccountTests(ServerCase):
   def test_project_and_task_scope_across_board_chat_history_and_images(self):
     owner = self.owner()
     agent = self.agent(owner, 'assigned-agent', modes=('queue','jump'))
+    self.checkin(agent, modes=('queue','jump'), capabilities={'images': True})
     bystander = self.agent(owner, 'outside-directory')
     base = '/api/v1'
     def post(client, path, body):
@@ -460,7 +480,30 @@ class GuestAccountTests(ServerCase):
       self.assertEqual(st, 200, data)
       return data
     card, = fetch('/board')['projects']
-    self.assertEqual(set(card), {'id', 'name', 'tasks'})
+    self.assertEqual(card['access'], 'task')
+    self.assertIsNone(card['conversation_id'])
+    self.assertIsNone(card['pm'])
+    self.assertEqual(card['members'], [])
+    self.assertNotIn('description', card)
+    self.assertEqual(card['task_counts']['total'], 1)
+    board = fetch('/board')
+    self.assertEqual(board['projects'], fetch('/projects')['projects'])
+    self.assertEqual(board['conversations'], fetch('/conversations')['conversations'])
+    self.assertEqual(board['viewer'], {'principal_id': guest_id, 'display_name': 'task-reader', 'handle': 'task-reader', 'role': 'guest'})
+    self.assertEqual(set(board), {'viewer','owner','agents','projects','conversations','settings','hosts','pools','needs','server_storage','last_event_id'})
+    self.assertEqual(board['hosts'] + board['pools'] + board['needs'], [])
+    self.assertIsNone(board['server_storage'])
+    self.assertEqual(set(board['owner']), {'id','display_name','avatar'})
+    self.assertEqual(set(board['settings']), {'max_attachment_bytes','max_attachments_per_message'})
+    self.assertEqual([p['id'] for p in board['agents']], [agent.pid])
+    self.assertEqual(set(board['agents'][0]), {'id','display_name','handle','kind','avatar'})
+    self.assertNotIn('outside-directory', json.dumps(board))
+    task = card['tasks'][0]
+    history = fetch(f"/tasks/{task['id']}/history")['history']
+    self.assertEqual(task['history_count'], len(history))
+    self.assertEqual(task['current_work'], history[-1])
+    self.assertEqual(task['leader'], board['agents'][0])
+    self.assertEqual(task['assignees'], board['agents'])
     self.assertEqual([t['id'] for t in card['tasks']], [one['id']])
     conversations = fetch('/conversations')['conversations']
     self.assertEqual([c['id'] for c in conversations], [a])
@@ -552,6 +595,151 @@ class GuestAccountTests(ServerCase):
     self.assertEqual(guest.call('GET', path)[1]['favorites'], [])
     self.assertEqual(guest.call('DELETE', path + f"/task/{task['id']}")[0], 404)
 
+  def test_guest_stream_replays_scoped_updates_including_task_history(self):
+    owner = self.owner()
+    agent = self.agent(owner, 'event-lead')
+    def save(path, body):
+      status, result = owner.call('POST', '/api/v1'+path, body)
+      self.assertEqual(status, 200, result)
+      return result
+    project = save('/projects', {'name':'Event scope', 'member_ids':[agent.pid]})['project']
+    def task(title):
+      return save(f"/projects/{project['id']}/tasks", {'title':title, 'assignee_ids':[agent.pid]})['task']
+    visible, sibling = task('Assigned'), task('Other')
+    guest = Client(self.base)
+    _, ident = self.signup(guest, self.invite(owner, task_ids=[visible['id']]), 'stream-guest')
+    cursor = guest.call('GET','/api/v1/board')[1]['last_event_id']
+    for t in (sibling, visible):
+      cid = t['conversation_id']
+      m = save(f'/conversations/{cid}/messages', {'body':'Update'})['message']
+      self.assertEqual(owner.call('PUT',f"/api/v1/messages/{m['id']}/reactions/x",{})[0],200)
+      self.assertEqual(owner.call('PATCH',f"/api/v1/tasks/{t['id']}",{'history_note':'A milestone'})[0],200)
+    with guest.opener.open(self.base + f'/api/v1/events?last={cursor}', timeout=5) as stream:
+      frames = []
+      while len(frames) < 5:
+        frame = {}
+        for line in stream:
+          if line == b'\n':
+            break
+          key, _, value = line.decode().strip().partition(': ')
+          frame[key] = value
+        if frame.get('event') in ('workspace', None):
+          continue
+        self.assertGreater(int(frame['id']), cursor)
+        data = json.loads(frame['data'])
+        self.assertEqual(data['type'], frame['event'])
+        self.assertNotIn('deliveries', data)
+        self.assertNotIn('state', data)
+        self.assertNotIn('body', data)
+        if 'conversation_id' in data:
+          self.assertEqual(data['conversation_id'], visible['conversation_id'])
+        if 'task_id' in data:
+          self.assertEqual(data['task_id'], visible['id'])
+        frames.append(data['type'])
+      self.assertEqual(frames, ['message','reaction','project','task_history','conversation'])
+    self.assertEqual(owner.call('DELETE',self.admin+f"/{ident['user']['principal_id']}")[0],200)
+    self.assertEqual(guest.call('GET','/api/v1/board')[0],401)
+
+  def test_guest_can_read_only_avatars_referenced_in_their_scope(self):
+    owner = self.owner()
+    member, other = self.agent(owner, 'pictured'), self.agent(owner, 'elsewhere')
+    project = owner.call('POST','/api/v1/projects',{'name':'Pictures', 'member_ids':[member.pid]})[1]['project']
+    guest = Client(self.base)
+    _, ident = self.signup(guest, self.invite(owner, project_ids=[project['id']]), 'avatar-reader')
+    def upload(resource, pid, tag):
+      raw = b'\x89PNG\r\n\x1a\n' + bytes([tag])*70
+      st, result = owner.call('POST',f'/api/v1/admin/{resource}/{pid}/avatar',raw)
+      self.assertEqual(st,200,result)
+      return result['url'], raw
+    face, photo = upload('principals',member.pid,1)
+    outside, _ = upload('principals',other.pid,2)
+    badge, image = upload('projects',project['id'],3)
+    self.assertEqual(guest.call('GET',face),(200,photo))
+    self.assertIn('no-store',guest.last_headers['Cache-Control'])
+    self.assertEqual(guest.call('GET',badge),(200,image))
+    self.assertEqual(guest.call('GET',outside)[0],404)
+    board = guest.call('GET','/api/v1/board')[1]
+    self.assertEqual(board['agents'][0]['avatar']['image'],face)
+    self.assertEqual(board['projects'][0]['avatar']['image'],badge)
+    owner.call('PATCH',self.admin+f"/{ident['user']['principal_id']}",{'project_ids':[]})
+    self.assertEqual(guest.call('GET',face)[0],404)
+    self.assertEqual(guest.call('GET',badge)[0],404)
+
+  def test_guest_cookie_is_forbidden_by_all_privileged_route_guards(self):
+    owner, guest = self.owner(), Client(self.base)
+    self.assertEqual(self.signup(guest,self.invite(owner),'guard-reader')[0],200)
+    handler = mock.Mock()
+    handler.server.app = self.app
+    handler.headers = {'Cookie': '; '.join(c.name+'='+c.value for c in guest.jar), 'Sec-Fetch-Site':'same-origin'}
+    for method, rx, mode, _ in web.ROUTES:
+      if mode not in (web.ADMIN, web.ADMIN_API, web.EITHER, web.AGENT):
+        continue
+      with self.subTest(method=method, route=rx.pattern):
+        with self.assertRaises(web.ApiError) as err:
+          web.Ctx(handler).authenticate(mode, method, touch=False)
+        self.assertEqual(err.exception.status,403)
+
+  def test_guest_card_answer_policy_and_default_lead_delivery(self):
+    owner = self.owner()
+    lead = self.agent(owner, 'card-lead')
+    other = self.agent(owner, 'task-lead')
+    def call(client, method, path, data=None, status=200):
+      got, result = client.call(method, '/api/v1' + path, data)
+      self.assertEqual(got, status, result)
+      return result
+    project = call(owner, 'POST', '/projects', {'name':'Cards', 'pm_principal_id':lead.pid, 'member_ids':[lead.pid, other.pid]})['project']
+    task = call(owner, 'POST', f"/projects/{project['id']}/tasks",
+                {'title':'Review', 'assignee_ids':[other.pid], 'leader_principal_id':other.pid})['task']
+    first = self.invite(owner, project_ids=[project['id']])
+    second = self.invite(owner, task_ids=[task['id']])
+    invites = call(owner, 'GET', '/admin/guests')['invites']
+    self.assertEqual([(r['project_ids'],r['task_ids']) for r in invites[:2]], [([], [task['id']]), ([project['id']], [])])
+    alice, bob = Client(self.base), Client(self.base)
+    self.assertEqual(self.signup(alice, first, 'alice')[0], 200)
+    self.assertEqual(self.signup(bob, second, 'bob')[0], 200)
+    for client, role in [(owner, 'admin'), (alice, 'guest')]:
+      user = call(client, 'GET', '/auth/me')['user']
+      self.assertEqual(user['role'], role)
+      self.assertEqual(set(user), {'username','handle','principal_id','display_name','role'})
+    groups = {g['id']: g for g in call(alice, 'GET', '/conversations')['conversations']}
+    for entry, expected in [(project, lead), (task, other)]:
+      cid = entry['conversation_id']
+      self.assertEqual(groups[cid]['default_lead']['id'], expected.pid)
+      message = call(alice, 'POST', f'/conversations/{cid}/messages', {'body':'Please review the minutes'})['message']
+      self.assertNotIn('deliveries', message)
+      self.assertNotIn('state', message)
+      self.assertEqual([d['recipient_id'] for d in self.app.message_view(message['id'])['deliveries']], [expected.pid])
+    cid = task['conversation_id']
+    def card(policy, title='Decision'):
+      spec = {'title':title, 'questions':[{'id':'pick','label':'Choice','type':'text'}]}
+      if policy is not None:
+        spec['can_answer'] = policy
+      return '\x60\x60\x60lyra-questions\n' + json.dumps(spec) + '\n\x60\x60\x60'
+    def thread(spec):
+      mid = call(other, 'POST', f'/conversations/{cid}/messages', {'body':spec})['message']['id']
+      return f'/messages/{mid}/reply'
+    for policy, authorized in [(None, ()), ('owner', ()), ('guests', (alice,bob)), ('all', (alice,bob)),
+                               (['@ALIce'], (alice,)), (['alice',42], ()), ('everyone', ())]:
+      path = thread(card(policy))
+      for who in (alice, bob, owner):
+        permitted = who in authorized or who is owner
+        res = call(who, 'POST', path, {'body':'@task-lead\n**Answers: Decision**\n- **Choice:** A'},
+                   200 if permitted else 403)
+        if not permitted:
+          self.assertEqual(res['error'], 'question_card_forbidden')
+      self.assertIn('message', call(bob, 'POST', path, {'body':'Can you clarify the choices?'}))
+    path = thread(card('owner', ''))
+    self.assertEqual(call(alice, 'POST', path, {'body':'**Answers**\n- **Choice:** A'}, 403)['error'], 'question_card_forbidden')
+    quoted = thread('\n'.join('> ' + line for line in card(['alice']).splitlines()))
+    self.assertEqual(call(bob, 'POST', quoted, {'body':'**Answers: Decision**'}, 403)['error'], 'question_card_forbidden')
+    self.assertIn('message', call(alice, 'POST', quoted, {'body':'**Answers: Decision**'}))
+    other_card = card('owner', 'Private').replace('Choice', 'Owner choice')
+    mixed = thread(card(['alice']) + '\n' + other_card)
+    self.assertIn('message', call(alice, 'POST', mixed, {'body':'**Answers: Decision**\n- **Choice:** A'}))
+    self.assertEqual(call(alice, 'POST', mixed, {'body':'**Answers: Private**\n- **Owner choice:** A'}, 403)['error'], 'question_card_forbidden')
+    shared = call(alice, 'GET', f'/conversations/{cid}/messages')['messages']
+    self.assertTrue(all('deliveries' not in m and 'progress' not in m and 'state' not in m for m in shared))
+
   def test_guest_event_stream_filters_and_closes_on_disable(self):
     owner = self.owner()
     agent = self.agent(owner, 'event-agent')
@@ -570,6 +758,11 @@ class GuestAccountTests(ServerCase):
       self.assertIn(b'event: workspace', event())
       owner.call('POST','/api/v1/messages', {'to':agent.pid,'body':'private data'})
       owner.call('POST',f"/api/v1/conversations/{p['conversation_id']}/messages", {'body':'public to guest'})
+      frame = event().decode().splitlines()
+      self.assertEqual(frame[1], 'event: message')
+      payload = json.loads(frame[2][6:])
+      self.assertEqual(set(payload), {'type', 'id', 'conversation_id'})
+      self.assertEqual(payload['conversation_id'], p['conversation_id'])
       self.assertEqual(event(), b'event: workspace\ndata: {}\n')
       owner.call('PATCH', self.admin + f'/{gid}', {'project_ids': []})
       self.assertEqual(event(), b'event: workspace\ndata: {}\n')
@@ -638,6 +831,9 @@ class GuestAccountTests(ServerCase):
   def test_signed_out_stream_writes_after_releasing_database_lock(self):
     ctx, handler = mock.Mock(), mock.Mock()
     lock = ctx.app.db.lock = threading.Lock()
+    ctx.app.events.latest_id.return_value = 0
+    handler.headers = {}
+    ctx.query.return_value = {}
     ctx.app.user_for_cookie.return_value = None
     handler.server.stopping = False
     def require_unlocked(*args):
@@ -743,7 +939,7 @@ class GuestAccountTests(ServerCase):
       for _ in range(2):
         db = Database(path)
         try:
-          self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '15')
+          self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
           self.assertEqual(tuple(db.one("SELECT id,principal_id,password_hash FROM users WHERE role='admin'")), old)
           self.assertEqual(db.one("SELECT glyph FROM role_badges WHERE role='senator'")[0], 'shield')
           self.assertEqual(db.one('SELECT COUNT(*) FROM guest_invites')[0], 0)
@@ -2072,7 +2268,7 @@ class SenateAndConsulTests(ServerCase):
       self.assertEqual(int(ver), SCHEMA_VERSION)
       self.assertIn('worker_ids', [r['name'] for r in db.all('PRAGMA table_info(task_history)')])
       self.assertIn('active_worker_principal_id', [r['name'] for r in db.all('PRAGMA table_info(tasks)')])
-      self.assertEqual(SCHEMA_VERSION, 15)
+      self.assertEqual(SCHEMA_VERSION, 16)
       self.assertIn('avatar', [r['name'] for r in db.all('PRAGMA table_info(projects)')])
       self.assertEqual(db.one('SELECT COUNT(*) FROM role_policies')[0], 4)
       self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
@@ -2192,7 +2388,7 @@ class RoleBadgeTests(ServerCase):
         db.close()
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '15')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
         self.assertEqual([tuple(r) for r in db.all("SELECT display_name, consul_since FROM principals "
                                                    "WHERE role='consul' ORDER BY consul_since")], consuls)
         self.assertEqual(db.one("SELECT info FROM role_policies WHERE role='senator'")[0], 'pre-upgrade policy')
@@ -2465,7 +2661,7 @@ class Stage4BackendTests(ServerCase):
       from lyra_server.db import Database
       db = Database(db_path)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 15)   # v5 -> v6 -> v7 -> v8 -> v9 -> v10 -> v11 -> v12 -> v13 -> v14
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 16)   # v5 -> v6 -> v7 -> v8 -> v9 -> v10 -> v11 -> v12 -> v13 -> v14
         self.assertEqual(db.all('SELECT * FROM task_history'), [], 'legacy tasks start with an empty timeline')
         self.assertEqual(db.one('SELECT leader_principal_id FROM tasks WHERE id=10')[0], 2)
         self.assertIsNone(db.one('SELECT avatar FROM projects WHERE id=1')[0], 'v10 adds projects.avatar, empty')
@@ -3704,7 +3900,7 @@ class StageFiveDModelTests(ServerCase):
     conn.close()
     app = Lyra(config.validate(config.load(env={'LYRA_DATA_DIR': str(d), 'LYRA_PORT': '0'})))
     try:
-      self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '15')
+      self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
       self.assertEqual(app.db.all('SELECT * FROM task_history'), [], 'Stage 5F tables are added too')
       view = app.model_config_view(pid)
       self.assertEqual((view['confirmed_model'], view['confirmed_effort']), ('model-a', 'low'))
@@ -3733,7 +3929,7 @@ class StageFiveDModelTests(ServerCase):
     conn.close()
     db = Database(d / 'lyra.sqlite')
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '15')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
       self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
       self.assertIn('confirmed_model', [r['name'] for r in db.all('PRAGMA table_info(agent_model_config)')])
       self.assertEqual(db.all('SELECT * FROM agent_model_config'), [])
@@ -3770,7 +3966,7 @@ class StageFiveDModelTests(ServerCase):
       backup.backup(target, v6)                       # a pre-upgrade backup of the v6 file works
       db = Database(target)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '15')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
         self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
         self.assertEqual(db.all('SELECT * FROM agent_model_config'), [])
         self.assertEqual(db.one('SELECT COUNT(*) FROM presence WHERE principal_id=?', (a.pid,))[0], 1)
@@ -4140,7 +4336,7 @@ class StageFiveFTaskHistoryTests(ServerCase):
       conn.close()
       db = Database(v6)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 15)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 16)
         self.assertEqual(db.all('SELECT * FROM task_history'), [])
         self.assertEqual(db.one('SELECT title FROM tasks WHERE id=?', (tid,))[0], 'Keep')
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_task_history_task'"))
@@ -4158,7 +4354,7 @@ class StageFiveFTaskHistoryTests(ServerCase):
       backup.restore(v6_snap, again)
       db = Database(again)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 15)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 16)
         self.assertEqual(db.all('SELECT * FROM task_history'), [])
       finally:
         db.close()
@@ -4434,7 +4630,7 @@ class TaskWorkersTests(ServerCase):
         conn.close()
       db = Database(restored)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 15)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 16)
         self.assertIsNone(db.one('SELECT worker_ids FROM task_history WHERE task_id=? ORDER BY id DESC', (tid,))[0])
         self.assertIsNone(db.one('SELECT active_worker_principal_id FROM tasks WHERE id=?', (tid,))[0])
         self.assertEqual(db.one('SELECT title FROM tasks WHERE id=?', (tid,))[0], 'Keep')
@@ -4613,8 +4809,8 @@ class ProjectAvatarTests(ServerCase):
       self.assertEqual(v9['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 15)
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 15)
+        self.assertEqual(SCHEMA_VERSION, 16)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 16)
         self.assertIn('avatar', [r['name'] for r in db.all('PRAGMA table_info(projects)')])
         row = db.one('SELECT name, avatar FROM projects WHERE id=?', (proj['id'],))
         self.assertEqual((row['name'], row['avatar']), ('Avatar v10', None))
@@ -4622,7 +4818,7 @@ class ProjectAvatarTests(ServerCase):
         db.close()
       db = Database(restored)                                      # an upgraded database opens again unchanged
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 15)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 16)
       finally:
         db.close()
 
@@ -4876,7 +5072,7 @@ class StageFiveHSenateTests(ServerCase):
         db.close()
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '15')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
         self.assertIsNone(db.one("SELECT 1 FROM sqlite_master WHERE name='uq_principal_consul'"))
         self.assertEqual(db.one("SELECT consul_since FROM principals WHERE handle='sitting'")[0], 7)
         self.assertEqual(db.one("SELECT charter FROM role_policies WHERE role='consul'")[0], 'kept across the upgrade')
@@ -4916,7 +5112,7 @@ class StageFiveHSenateTests(ServerCase):
         db.close()
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '15')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
         self.assertEqual(db.one("SELECT role FROM principals WHERE handle='existing'")[0], 'consul')
         self.assertEqual(db.one("SELECT COUNT(*) FROM role_policies WHERE info='' AND charter=''")[0], 4)
         # v12 (Task #36): the single-holder index is dropped and the sitting Consul's term start is backfilled.
@@ -4966,7 +5162,7 @@ class StageFiveHSenateTests(ServerCase):
       self.assertEqual(backup.backup(restored, Path(d) / 'v10.sqlite')['integrity'], 'ok')   # a pre-upgrade backup works
       app = Lyra(config.validate(config.load(env={'LYRA_DATA_DIR': str(restored.parent), 'LYRA_PORT': '0'})))
       try:
-        self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '15')
+        self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
         rows = [dict(r) for r in app.db.all('SELECT * FROM role_policies ORDER BY role')]
         self.assertEqual([r['role'] for r in rows], ['consul', 'member', 'owner', 'senator'])
         self.assertTrue(all(r['info'] == r['charter'] == '' and r['updated_by_principal_id'] is None for r in rows))
@@ -4987,7 +5183,7 @@ class StageFiveHSenateTests(ServerCase):
         app.db.close()
       db = Database(restored)                                      # an upgraded database opens again unchanged
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '15')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
         self.assertEqual(db.one('SELECT COUNT(*) FROM role_policies')[0], 4)
       finally:
         db.close()

@@ -11,7 +11,7 @@ import sqlite3
 import threading
 
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 
 def _schema_sql():
@@ -256,6 +256,11 @@ CREATE INDEX IF NOT EXISTS ix_favorites_recent ON favorites(principal_id,created
 UPDATE meta SET value='15' WHERE key='schema_version';
 COMMIT;""")
         v = 15
+      if v == 15:
+        # The unified guest board uses the existing grants and favorites tables.
+        with self.conn:
+          self.conn.execute("UPDATE meta SET value='16' WHERE key='schema_version'")
+        v = 16
       if v > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {v} is newer than this server ({SCHEMA_VERSION})')
 

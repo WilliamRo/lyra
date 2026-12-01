@@ -481,9 +481,8 @@ class ProjectsMixin:
     handoff, Task #21, the owner's choice: a row each time). Title, description and priority edits alone
     add nothing."""
     if not old:
-      _record(c, tid, 'created', note or 'Task created', detail, status, actor['id'], now,
-              handoff=(None, active_id) if active_id is not None else None)
-      return
+      return _record(c, tid, 'created', note or 'Task created', detail, status, actor['id'], now,
+                     handoff=(None, active_id) if active_id is not None else None)
     kinds, parts = [], []
     was_reason = old['blocked_reason'] if old['status'] == 'blocked' else None
     reason_changed = status == 'blocked' and bool(blocked_reason) and blocked_reason != was_reason
@@ -508,9 +507,9 @@ class ProjectsMixin:
       if not parts:                     # a handoff alone: its own words are the summary (and the card's line)
         parts.append(_handoff_summary(c, *handoff))
     if note:
-      _record(c, tid, kinds[0] if kinds else 'note', note, detail, status, actor['id'], now, handoff=handoff)
+      return _record(c, tid, kinds[0] if kinds else 'note', note, detail, status, actor['id'], now, handoff=handoff)
     elif kinds:
-      _record(c, tid, kinds[0], '; '.join(parts), detail or (blocked_reason if reason_changed else None), status,
+      return _record(c, tid, kinds[0], '; '.join(parts), detail or (blocked_reason if reason_changed else None), status,
               actor['id'], now, handoff=handoff)
 
   def task_history(self, tid, include_people=True):
@@ -647,14 +646,15 @@ class ProjectsMixin:
       c.executemany('DELETE FROM task_assignees WHERE task_id=? AND principal_id=?',
                     ((tid, p) for p in current - assignees))
       c.executemany('INSERT INTO task_assignees VALUES (?, ?, ?)', ((tid, p, now) for p in assignees - current))
-      self._record_task_save(c, tid, old, status, blocked_reason, assignees, current, leader_id, note, note_detail,
-                             actor, now, active_id)
+      history_id = self._record_task_save(c, tid, old, status, blocked_reason, assignees, current, leader_id,
+                                          note, note_detail, actor, now, active_id)
       c.execute('UPDATE projects SET updated_at=? WHERE id=?', (now, pid))
       task_members = set(assignees)
       if project['pm_principal_id']:
         task_members.add(project['pm_principal_id'])
       cid = self._ensure_group_conversation(c, 'task', f'task:{tid}', pid, tid, task_members, now)
-      self.events.append(c, 'project', id=pid, project_id=pid, task_id=tid)
+      self.events.append(c, 'project', id=pid, project_id=pid, task_id=tid,
+                         **({'action': 'task_history'} if history_id else {}))
       self.events.append(c, 'conversation', id=cid, conversation_id=cid, project_id=pid, task_id=tid)
       pv = self.projects_view(pid)[0]
       task = next(t for t in pv['tasks'] if t['id'] == tid)

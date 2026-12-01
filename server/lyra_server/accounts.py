@@ -113,7 +113,8 @@ class AccountsMixin:
     now = self.now()
     row = self.db.one(
       'SELECT s.persistent, s.expires_at, u.* FROM web_sessions s JOIN users u ON u.id = s.user_id '
-      "WHERE s.id_hash=? AND u.status='active'",
+      "JOIN principals p ON p.id=u.principal_id WHERE s.id_hash=? AND u.status='active' "
+      "AND (u.role!='guest' OR p.status='admitted')",
       (h,),
     )
     if not row or row['expires_at'] < now:
@@ -125,10 +126,10 @@ class AccountsMixin:
     return row
 
   def _user_view(self, row):
-    principal = self.db.one('SELECT display_name FROM principals WHERE id=?', (row['principal_id'],))
+    principal = self.db.one('SELECT display_name,handle FROM principals WHERE id=?', (row['principal_id'],))
     return {
       'username': row['username'], 'role': row['role'],
-      'principal_id': row['principal_id'],
+      'principal_id': row['principal_id'], 'handle': principal['handle'] if principal else row['username'],
       'display_name': principal['display_name'] if principal else row['username'],
     }
 

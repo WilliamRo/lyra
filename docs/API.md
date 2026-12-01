@@ -2,13 +2,46 @@
 
 All paths are under `/api/v1`. Bodies are JSON. Errors return `{"error": <code>, "message": <text>, ...}` with an HTTP status. Browser calls use the `lyra_session` cookie and must send a matching `Origin` on writes; agent calls use `Authorization: Bearer <token>`.
 
+## Guest browser contract
+
+`GET /auth/me` returns `{user:{username,role,principal_id,display_name,handle}}` for either cookie. The Owner's role is `admin`. A guest's role is `guest` and handle equals the signup username. Expired or revoked sessions receive HTTP 401.
+
+`GET /board` for a guest returns the following fields in one snapshot.
+
+| Field | Guest JSON |
+| --- | --- |
+| `viewer` | `{role:"guest",principal_id,handle,display_name}` |
+| `owner` | `{id,display_name,avatar}` |
+| `agents` | Admitted agents in at least one granted chat. Each person has `{id,handle,display_name,kind,avatar}`. Avatar is a preset, an icon/color/image object, or null. |
+| `projects` | Same array as guest `GET /projects`. Each row has `id,name,avatar,access,conversation_id,members,pm,tasks,task_counts`. A project grant adds `description,status`. For task-only access, `access:"task"`, `conversation_id:null`, `members:[]`, `pm:null`. Counts (total and per status) cover visible tasks only. |
+| `projects[].tasks[]` | `{id,project_id,conversation_id,title,description,status,priority,blocked_reason,created_at,updated_at,assignees,leader,active_worker,current_work,history_count}`. People are chat-scoped. Missing or out-of-scope people are null in individual slots and omitted from lists. `current_work` is the latest visible timeline row or null, with the same projection as guest `GET /tasks/{id}/history` (`{task_id,history}`). |
+| `conversations` | Same array as guest `GET /conversations`, limited to granted chats. `members` uses the safe person shape. `default_lead` is a safe agent person or null. |
+| `settings` | `{max_attachment_bytes,max_attachments_per_message}` |
+| `hosts,pools,needs,server_storage,last_event_id` | `[],[],[],null` and the integer event cursor. |
+
+In project and task chats, an unmentioned guest message follows the Owner routing order. A reply first targets its eligible author, then the task leader or the project manager according to the existing fallback. Only an admitted agent in that chat can receive delivery. Guest message reads and writes return `id,conversation_id,body,created_at,reply_to,attachments,mentions,reactions,sender`. Delivery receipts and internal progress stay private.
+
+`GET /events` sends JSON invalidations under the following event names. Each named update carries a stream ID and a matching `type` in its JSON. Only grants valid at emission authorize an update. Clients refetch scoped REST resources. The legacy client still receives `workspace` with `{}` on connect, grant changes and visible updates. Session expiry, password reset or disable ends the stream with `signed-out` and `{}`.
+
+| Event | JSON fields besides `type` |
+| --- | --- |
+| `conversation` | `id,conversation_id` and available `project_id,task_id` |
+| `message` | `id,conversation_id` |
+| `reaction` | `message_id,conversation_id` |
+| `project` | `id,project_id` and, for scoped task changes, `task_id` and available `action` |
+| `task_history` | `project_id,task_id` when the visible task's timeline changes |
+
+`GET /admin/guests` returns `{invites,guests}`. Both arrays carry `project_ids:number[]` and `task_ids:number[]` on every row, including unused invites. Changing grants takes effect on subsequent reads and stream updates. After `DELETE /admin/guests/{principal_id}`, the disabled account's cookie receives HTTP 401.
+
+A `lyra-questions` JSON fence may set top-level `can_answer`. The Owner can answer any card. Omission, `"owner"` and invalid policies permit only the Owner. `"guests"` and `"all"` permit any guest currently granted that chat. An array of handles permits the named guests, case-insensitive with an optional leading `@`. For `POST /messages/{id}/reply`, the server applies the policy to structured answers beginning with `**Answers:` or the untitled `**Answers**`, optionally preceded by a mention. An unauthorized answer returns HTTP 403 with `question_card_forbidden`. Ordinary comment replies use the usual chat grant.
+
 ## 1. Owner Sign-in
 
 | Method and path | Body | Result |
 | --- | --- | --- |
 | `POST /auth/login` | `username`, `password`, `remember` | Sets the cookie: `Max-Age` 30 days with `remember`, browser-session cookie otherwise. `401 bad_credentials`, `429 too_many_attempts` after 5 failures in 15 minutes. |
 | `POST /auth/logout` | none | Ends the server-side session. |
-| `GET /auth/me` | none | Current administrator. |
+| `GET /auth/me` | none | Current signed-in browser user (see Guest browser contract). |
 
 ## 2. Board and Administration (cookie)
 

@@ -2,6 +2,7 @@
 # messaging.py: Conversations, messages, reactions, and the delivery queue.
 # =============================================================================
 
+import json
 import math
 import re
 import secrets
@@ -13,13 +14,85 @@ from .attachments import attachment_view
 from .db import dumps, loads
 from .events import ApiError
 from .guests import GUEST_CHATS, guest_chat_allowed
-from .registry import progress_left_over
+from .registry import HANDLE_RE, progress_left_over
 
 
 PRIORITY = {'queue': 0, 'jump': 1}
 FINAL_STATES = ('delivered', 'failed', 'cancelled')
 VIEW_BATCH = 400  # keys per IN (...) query, well under SQLite's parameter limit
 MENTION_RE = re.compile(r'(?<![A-Za-z0-9_.-])@([a-z0-9][a-z0-9_-]{0,31})')
+
+
+QUESTION_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)[^`]*$")
+QUESTION_QUOTE = re.compile(r'^ {0,3}>\s?(.*)$')
+ANSWER_PREFIX = re.compile(r'^\s*(?:@[a-z0-9][a-z0-9_-]*\s+)?\*\*Answers(?=:|\*\*)', re.I)
+
+
+def _question_cards(body, depth=0):
+  lines = body.splitlines()
+  i = 0
+  while i < len(lines):
+    line = lines[i]
+    i += 1
+    fence = QUESTION_FENCE.match(line)
+    if fence:
+      mark, language = fence.groups()
+      close = re.compile(r'^ {0,3}' + re.escape(mark[0]) + '{' + str(len(mark)) + r',}\s*$')
+      start = i
+      while i < len(lines) and not close.match(lines[i]):
+        i += 1
+      if language.lower() == 'lyra-questions':
+        try:
+          card = json.loads('\n'.join(lines[start:i]))
+        except (ValueError, RecursionError):
+          card = None
+        yield card if isinstance(card, dict) else {}
+      i += 1
+    elif depth < 2 and QUESTION_QUOTE.match(line):
+      inner = [QUESTION_QUOTE.match(line)[1]]
+      while i < len(lines) and (quote := QUESTION_QUOTE.match(lines[i])):
+        inner.append(quote[1])
+        i += 1
+      yield from _question_cards('\n'.join(inner), depth + 1)
+
+
+def _allows_guest_answer(policy, handle):
+  if policy in ('guests', 'all'):
+    return True
+  if not isinstance(policy, list):
+    return False
+  handles = set()
+  for item in policy:
+    if not isinstance(item, str):
+      return False
+    name = item.removeprefix('@').lower()
+    if not HANDLE_RE.fullmatch(name):
+      return False
+    handles.add(name)
+  return handle.lower() in handles
+
+
+def _check_guest_card_reply(source, answer, handle):
+  if 'lyra-questions' not in source.lower() or not ANSWER_PREFIX.match(answer):
+    return
+  cards = list(_question_cards(source))
+  if not cards:
+    return  # A reference to the syntax in prose or a literal code sample is not a card.
+  if len(cards) > 1:
+    def plain(text):
+      return re.sub(r'\\(.)', r'\1', text).strip().rstrip(':').casefold()
+    heading = re.match(r'\s*(?:@\S+\s+)?\*\*Answers(?:\s*:\s*(.*?))?\*\*', answer, re.I)
+    title = plain(heading.group(1) or '') if heading else None
+    labels = {plain(m[1]) for m in re.finditer(r'^\s*-\s+\*\*(.+?)\*\*', answer, re.M)}
+    def matches(card):
+      card_title = card.get('title', '')
+      questions = card.get('questions')
+      return ((isinstance(card_title, str) and title == plain(card_title) and (title or not labels)) or
+              (isinstance(questions, list) and any(isinstance(q, dict) and isinstance(q.get('label'), str)
+                and plain(q['label']) in labels for q in questions)))
+    cards = [card for card in cards if matches(card)]
+  if not cards or not all(_allows_guest_answer(card.get('can_answer'), handle) for card in cards):
+    raise ApiError(403, 'question_card_forbidden', 'this guest cannot answer the card')
 
 
 def _extract_mentions(body):
@@ -113,7 +186,7 @@ class MessagingMixin:
         for r in rows:
           if r['id'] == orig['sender_id']:
             return [r]
-    if sender['kind'] != 'owner':
+    if sender['kind'] not in ('owner', 'guest'):
       return []
     leader_id = None
     if conv['kind'] == 'task' and conv['task_id']:
@@ -186,6 +259,8 @@ class MessagingMixin:
             raise ApiError(403, 'read_only',
                            'agent-to-agent conversations are read-only for the owner')
           raise ApiError(403, 'not_member', 'you are not in this conversation')
+        if sender['kind'] == 'guest':
+          _check_guest_card_reply(orig['body'], body, sender['handle'])
         if conv['kind'] in ('owner_agent', 'agent_agent'):
           other = c.execute('SELECT principal_id FROM conversation_members WHERE conversation_id=? '
                             'AND principal_id != ?', (conv['id'], sender['id'])).fetchone()
