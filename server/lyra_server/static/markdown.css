@@ -182,10 +182,12 @@ ol.md-list > li::marker { font-weight: 600; font-variant-numeric: tabular-nums; 
   border-color: color-mix(in srgb, var(--bad, #c5221f) 70%, var(--line-strong, #cdd1d6)); }
 .md-q-foot { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: .5em .8em; padding: .5em .8em;
   border-top: 1px solid var(--line, #e2e5ea); }
+.md-q-permission { margin-right: auto; color: var(--muted); font-size: .8rem; }
+.md-q-chip[aria-disabled="true"] { pointer-events: none; cursor: default; }
 .md-q-error { margin: 0 auto 0 0; min-width: 0; color: var(--bad, #c5221f); font-size: .8em; }
 .md-q-error:empty { display: none; }
 .md-q-submit { font: inherit; font-size: .86em; font-weight: 600; min-height: 34px; padding: .3em 1.05em; border-radius: 999px;
-  border: 1px solid transparent; background: var(--accent, #155ec4); color: var(--accent-text, #fff); cursor: pointer; }
+  border: 1px solid transparent; background: var(--info-wash); color: var(--accent); cursor: pointer; }
 .md-q-submit:hover:not(:disabled) { filter: brightness(1.07); }
 .md-q-submit:disabled { opacity: .55; cursor: default; }
 .md-q-answer { font-size: .94em; overflow-wrap: anywhere; }

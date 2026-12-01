@@ -250,6 +250,12 @@
         if (c) placed[c.id] = true;
         return c ? { task: t, conv: c } : null;
       }).filter(Boolean);
+      if (p.access === 'task' && !pc) {
+        var granted = kids.map(function (k) { return k.conv; }).filter(free).sort(byActivity);
+        if (granted.length) nodes.push({ project: p, conv: granted[0], tasks: granted, taskOnly: true,
+          at: lastAt(granted[0]), total: granted.length, more: 0 });
+        return;
+      }
       var live = p.status === 'active';
       if (pc && isHidden(pc)) {                       // hiding a project hides its task chats with it
         kids.forEach(function (k) { if (!k.conv.pinned) suppressed[String(k.conv.id)] = true; });
@@ -438,15 +444,31 @@
     return s.replace(/\s+/g, ' ').trim();
   }
 
-  // A question card is answered once a later owner message replies to it.
-  function questionsAnswered(msg, msgs, ownerId) {
-    if (!msg || msg.id == null) return false;
-    return (msgs || []).some(function (x) {
-      if (!x || !x.reply_to || x.reply_to.id !== msg.id) return false;
-      if (x.id != null && x.id <= msg.id) return false;
-      var s = x.sender || {};
-      return s.kind === 'owner' || (ownerId != null && s.id === ownerId);
+  // Cards without an audience are for the owner. Guest policies arrive normalized by the Markdown parser.
+  function canAnswerQuestions(spec, person, ownerId) {
+    if (!person) return false;
+    if (person.kind === 'owner' || person.role === 'admin' || (ownerId != null && person.id === ownerId)) return true;
+    if (person.kind !== 'guest' && person.role !== 'guest') return false;
+    var policy = spec && spec.can_answer;
+    if (policy === 'guests' || policy === 'all') return true;
+    return Array.isArray(policy) && typeof person.handle === 'string' && policy.includes(person.handle.toLowerCase());
+  }
+
+  function firstQuestionReply(msg, msgs, ownerId, spec, readAnswers) {
+    if (!msg || msg.id == null) return null;
+    var first = null;
+    (msgs || []).forEach(function (reply) {
+      if (!reply || !reply.reply_to || reply.reply_to.id !== msg.id || reply.id <= msg.id) return;
+      if (first && reply.id >= first.reply.id) return;
+      if (!canAnswerQuestions(spec, reply.sender, ownerId)) return;
+      var shown = spec && readAnswers(spec, reply.body);
+      if (!spec || shown) first = { reply: reply, shown: shown };
     });
+    return first;
+  }
+
+  function questionsAnswered(msg, msgs, ownerId, spec, readAnswers) {
+    return !!firstQuestionReply(msg, msgs, ownerId, spec, readAnswers);
   }
 
   // --- Stage 4F: windowed transcripts ---------------------------------------------
@@ -1563,6 +1585,8 @@
     groupRoute: groupRoute,
     deliveryBadges: deliveryBadges,
     plainExcerpt: plainExcerpt,
+    canAnswerQuestions: canAnswerQuestions,
+    firstQuestionReply: firstQuestionReply,
     questionsAnswered: questionsAnswered,
     filterServers: filterServers,
     serverCounts: serverCounts,

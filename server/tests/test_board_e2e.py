@@ -57,7 +57,7 @@ sys.path.insert(0, str(JS))
 
 from cdp import Chrome, find_chrome  # noqa: E402
 import qa_shots  # noqa: E402
-from qa_board import QAProxy, SeededBoard, png_bytes  # noqa: E402
+from qa_board import PASSWORD, QAProxy, SeededBoard, png_bytes  # noqa: E402
 
 
 @unittest.skipUnless(os.environ.get('LYRA_BROWSER_TESTS') == '1' and find_chrome(),
@@ -232,89 +232,212 @@ class WiredBoardTests(unittest.TestCase):
         finally:
           chrome.close()
 
+  def guest_browser(self, base, width, height, theme, path='/guest'):
+    chrome = Chrome().open_page(width, height, mobile=width < 960)
+    self.addCleanup(chrome.close)
+    chrome.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
+    chrome.navigate(base + path)
+    chrome.wait_for("!document.querySelector('#login').hidden && document.activeElement.matches('#login-form input')", timeout=8)
+    return chrome
+
+  @staticmethod
+  def board_click(chrome, selector):
+    expr = json.dumps(selector)
+    x, y = chrome.eval(f"""(() => {{
+      const e = document.querySelector({expr}); e.scrollIntoView({{block:'center'}});
+      const r = e.getBoundingClientRect(); return [r.x+r.width/2, r.y+r.height/2];
+    }})()""")
+    for kind in ('mousePressed','mouseReleased'):
+      chrome.send('Input.dispatchMouseEvent', {'type':kind, 'x':x, 'y':y, 'button':'left', 'clickCount':1})
+
+  @staticmethod
+  def board_key(chrome, key, vk, modifiers=0):
+    for kind in ('keyDown','keyUp'):
+      chrome.send('Input.dispatchKeyEvent', {'type':kind, 'key':key, 'code':key, 'windowsVirtualKeyCode':vk,
+                                             'modifiers':modifiers})
+
+  def board_signin(self, chrome, username, password=PASSWORD, guest=True):
+    chrome.eval("document.querySelector('#login-user').value=" + json.dumps(username)
+                + ";document.querySelector('#login-pass').value=" + json.dumps(password))
+    self.board_click(chrome, '#login-submit')
+    role = 'guest' if guest else 'owner'
+    chrome.wait_for(f"document.body.dataset.role === '{role}' && !document.querySelector('#main').hidden", timeout=8)
+
   def test_guest_workspace_phone_desktop_both_themes(self):
-    # The guest browser uses its own cookie on the actual server, outside the Owner QA proxy.
-    owner = self.board.owner
-    project = owner.call('GET', '/api/v1/projects')['projects'][0]
-    task = project['tasks'][0]
-    for width, height in ((1440, 900), (390, 844)):
-      for theme in ('light', 'dark'):
-        with self.subTest(width=width, theme=theme):
-          chrome = Chrome().open_page(width, height, mobile=width < 600)
-          try:
-            chrome.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
-            chrome.navigate(self.proxy.base + '/')
-            chrome.wait_for("!document.getElementById('main').hidden && !!document.querySelector('#roster .agent')")
-            chrome.eval("document.querySelector('[data-tab=guests]').click()")
-            chrome.wait_for("!!document.querySelector('#guest-admin-content form')")
-            self.assertTrue(chrome.eval("document.querySelector('#pane-guests').classList.contains('active')"))
-            if width == 1440 and theme == 'light':
-              chrome.eval("document.querySelector('#guest-admin-content form button').click()")
-              chrome.wait_for("!!document.querySelector('#guest-admin-status input')")
-              chrome.eval("[...document.querySelectorAll('#guest-admin-content button')].find(b=>b.textContent==='Cancel invitation').click()")
-              chrome.wait_for("document.getElementById('guest-admin-status').textContent.includes('Invitation cancelled')")
-              self.assertTrue(chrome.eval("document.getElementById('guest-admin-content').textContent.includes('Expired')"))
-            self.assertTrue(chrome.eval("""[...document.querySelectorAll('#guest-admin-content form .grant-group label')].every(label => {
-              const box = label.control.getBoundingClientRect();
-              const text = label.querySelector('span').getBoundingClientRect();
-              return box.right <= text.left && text.left - box.right <= 12 &&
-                box.top < text.bottom && box.bottom > text.top && label.offsetHeight >= 44;
-            })"""))
-            grant_label = ("[...document.querySelectorAll('#guest-admin-content form .grant-group label')].find("
-                           f"l=>l.textContent.trim()==={json.dumps(task['title'])})")
-            chrome.eval(grant_label + ".querySelector('span').click()")
-            self.assertTrue(chrome.eval(grant_label + ".control.checked"))
-            chrome.eval("document.querySelector('#guest-admin-content form button').click()")
-            chrome.wait_for("document.querySelector('#guest-admin-status input')?.value")
-            code = chrome.eval("document.querySelector('#guest-admin-status input').value")
-            chrome.navigate(self.board.base + '/guest')
-            chrome.eval("mode.value='signup'; mode.dispatchEvent(new Event('change'));"
-                        f"code.value={json.dumps(code)};username.value='reader-{width}-{theme}';"
-                        "password.value='board test password';document.getElementById('auth').requestSubmit()")
-            chrome.wait_for("!workspace.hidden && !!document.querySelector('#threads button')")
-            self.assertEqual(chrome.eval("document.querySelectorAll('#threads button').length"), 1)
-            self.assertEqual(chrome.eval("matchMedia('(prefers-color-scheme: dark)').matches"), theme == 'dark')
-            self.assertFalse(chrome.eval("!!document.querySelector('#pane-agents,#sidebar-toggle,[data-tab=senate]')"))
-            chrome.eval("document.getElementById('projects-tab').click()")
-            self.assertEqual(chrome.eval("document.querySelectorAll('#cards h4').length"), 1)
-            self.assertFalse(chrome.eval("!!document.querySelector('#cards article > .fav-btn')"))
-            chrome.eval("document.querySelector('#cards section .fav-btn').click()")
-            chrome.wait_for("document.querySelector('.fav-count').textContent==='1'")
-            chrome.eval("document.getElementById('fav-open').click()")
-            chrome.wait_for("!!document.querySelector('#fav-list [data-type=task]')")
-            self.assertEqual(chrome.eval("document.querySelectorAll('.fav-row').length"), 1)
-            chrome.eval("document.getElementById('fav-close').click()")
-            chrome.eval("[...document.querySelectorAll('#cards button')].find(b=>b.textContent==='Task history').click()")
-            chrome.wait_for("!!document.querySelector('#cards ol li')")
-            chrome.eval("[...document.querySelectorAll('#cards button')].find(b=>b.textContent==='Task chat').click()")
-            chrome.wait_for("!document.getElementById('thread-content').hidden")
-            message = json.dumps(f'Guest browser check {width} {theme}')
-            posted = json.dumps(f'Posted from guest history {width} {theme}')
-            chrome.eval(f"document.getElementById('body').value={message};compose.requestSubmit()")
-            chrome.wait_for(f"!document.getElementById('send').disabled && document.getElementById('messages').textContent.includes({message})")
-            chrome.eval(f"document.getElementById('query').value={message};"
-                        "document.getElementById('search-form').requestSubmit()")
-            chrome.wait_for("!!document.querySelector('#results button')")
-            chrome.eval("document.querySelector('#results button').click()")
-            chrome.wait_for("!document.getElementById('latest').hidden")
-            article = f"[...document.querySelectorAll('#messages article')].find(a=>a.querySelector('p')?.textContent==={message})"
-            chrome.eval(article + ".querySelector('button[aria-pressed=false]').click()")
-            chrome.wait_for("!!" + article + "?.querySelector('button[aria-pressed=true]') && !document.getElementById('latest').hidden")
-            chrome.eval(f"document.getElementById('body').value={posted};compose.requestSubmit()")
-            chrome.wait_for(f"document.getElementById('latest').hidden && document.getElementById('messages').lastElementChild.textContent.includes({posted})")
-            self.assertTrue(chrome.eval("document.documentElement.scrollWidth <= innerWidth + 1"))
-            guest = next(g for g in owner.call('GET', '/api/v1/admin/guests')['guests']
-                         if g['username'] == f'reader-{width}-{theme}')
-            chrome.eval("window.previousTaskStar=document.querySelector('#cards section .fav-btn'),true")
-            owner.call('PATCH', f"/api/v1/admin/guests/{guest['guest_id']}", {'task_ids': []})
-            chrome.wait_for("!document.querySelector('#threads button') && !document.getElementById('messages').textContent")
-            chrome.eval("window.previousTaskStar.click()")
-            chrome.wait_for("document.getElementById('notice').textContent.includes('404')")
-            self.assertEqual(chrome.eval("document.querySelector('.fav-count').textContent"), '0')
-            owner.call('DELETE', f"/api/v1/admin/guests/{guest['guest_id']}")
-            chrome.wait_for("document.getElementById('workspace').hidden")
-          finally:
-            chrome.close()
+    fixture = self.board.seed_guests()
+    proxy = QAProxy(self.board, browser_auth=True)
+    self.addCleanup(proxy.close)
+    partial = fixture['partial_project']['id']
+    task = fixture['task']
+    for width, height, theme in ((1440,900,'light'),(1440,900,'dark'),(390,844,'light'),(360,780,'dark'),(320,700,'dark')):
+      with self.subTest(width=width, theme=theme):
+        chrome = self.guest_browser(proxy.base, width, height, theme)
+        self.board_signin(chrome, 'alice')
+        chrome.wait_for("!!document.querySelector('.conv-row') && !!document.querySelector('.proj-card')", timeout=8)
+        tabs = chrome.eval("Array.from(document.querySelectorAll('.tabs .tab')).filter(b=>b.getClientRects().length).map(b=>b.dataset.tab)")
+        self.assertEqual(tabs, ['chats','projects'])
+        self.assertTrue(chrome.eval("""['#pane-agents','#sidebar-toggle','#notifyToggle','#pane-senate','#pane-guests',
+                                  '.conv-pin','#conv-menu','#compose-mode'].every(s=>!document.querySelector(s))"""))
+        self.assertTrue(chrome.eval("document.querySelector('.shared-project-title').textContent.includes("
+                                    + json.dumps(fixture['partial_project']['name']) + ")"))
+        self.board_click(chrome, '[data-tab=projects]')
+        self.board_click(chrome, f'.proj-card[data-project-id="{partial}"] .proj-card-main')
+        chrome.wait_for("document.querySelector('.proj-detail').textContent.includes('Only the tasks shared with you')", timeout=5)
+        self.assertFalse(chrome.eval("!!document.querySelector('.proj-detail select,.proj-detail .task-edit,.proj-detail .proj-chat')"))
+        self.board_click(chrome, f'.task[data-task-id="{task["id"]}"] .task-history')
+        chrome.wait_for("document.querySelector('#task-history-dialog').open && document.querySelector('#th-list').getAttribute('aria-busy')==='false'", timeout=6)
+        self.board_key(chrome, 'Escape', 27)
+        self.board_click(chrome, f'.task[data-task-id="{task["id"]}"] .task-chat')
+        chrome.wait_for("!document.querySelector('#composer').hidden", timeout=6)
+        post = json.dumps(f'Guest board check {width} {theme}')
+        chrome.eval(f"const ta=document.querySelector('#compose-body');ta.value={post};ta.dispatchEvent(new Event('input'))")
+        self.board_click(chrome, '#compose-send')
+        chrome.wait_for(f"document.querySelector('#messages').textContent.includes({post})", timeout=8)
+        self.assertFalse(chrome.eval("!!document.querySelector('#messages .dlv-row')"))
+        self.assertTrue(chrome.eval("""[document.documentElement,...document.querySelectorAll('#main .pane,.topbar')]
+          .every(e=>!e.clientWidth || e.scrollWidth<=e.clientWidth+1)"""))
+        self.assertEqual([err for err in chrome.console_problems()
+                          if not ('401 (Unauthorized)' in err and err.endswith('/api/v1/auth/me]'))], [])
+    paths = [row['path'] for row in proxy.qa.log]
+    self.assertFalse(any(p.startswith(('/api/v1/admin/','/api/v1/servers','/api/v1/usage')) for p in paths), paths)
+
+  def test_guest_question_card_permissions_and_first_answer(self):
+    fixture = self.board.seed_guests()
+    proxy = QAProxy(self.board, browser_auth=True)
+    self.addCleanup(proxy.close)
+    c1, c2, c3 = [f'[data-msg-id="{fixture["cards"][k]}"] .md-q' for k in ('C1','C2','C3')]
+    browsers = {}
+    for user in ('owner','alice','bob'):
+      chrome = self.guest_browser(proxy.base, 390 if user=='bob' else 1440, 844, 'dark' if user=='bob' else 'light',
+                                   '/' if user=='owner' else '/guest')
+      browsers[user] = chrome
+      self.board_signin(chrome, user, guest=user!='owner')
+      self.board_click(chrome, '[data-tab=projects]')
+      self.board_click(chrome, f'.proj-card[data-project-id="{self.board.project_id}"] .proj-card-main')
+      self.board_click(chrome, f'.proj-detail .task-chat[data-conv-id="{self.board.task_conv}"]')
+      chrome.wait_for(f"!!document.querySelector('{c3}')",timeout=6)
+      for selector, enabled in ((c1,user=='owner'),(c2,True),(c3,user!='bob')):
+        data = chrome.eval(f"""(() => {{
+          const c=document.querySelector('{selector}'), disabled=c.querySelector('.md-q-chip');
+          const note=c.querySelector('.md-q-permission')?.textContent || '';
+          const focus=Array.from(c.querySelectorAll('button,input,textarea,[tabindex]')).filter(e=>e.tabIndex>=0).length;
+          if(disabled) disabled.click();
+          return [c.classList.contains('is-active'),!!c.querySelector('.md-q-submit'),!!focus,note,
+            disabled ? [getComputedStyle(disabled).pointerEvents,getComputedStyle(disabled).cursor,disabled.getAttribute('aria-disabled')] : null];
+        }})()""")
+        self.assertEqual(data[:3], [enabled]*3, (user,selector,data))
+        if not enabled:
+          self.assertEqual(data[4], ['none','default','true'])
+        notes = {'owner':['','Guests can answer this card too.','Alice can answer this card too.'],
+                 'alice':['The owner answers this card.','','You can answer this card.'],
+                 'bob':['The owner answers this card.','','Alice answers this card.']}
+        self.assertEqual(data[3],notes[user][(c1,c2,c3).index(selector)])
+    alice = browsers['alice']
+    self.board_click(alice, c3 + ' .md-q-opt')
+    self.assertEqual(alice.eval(f"document.querySelector('{c3} .md-q-opt').getAttribute('aria-checked')"),'true')
+    self.board_click(alice, c3 + ' .md-q-submit')
+    for user, chrome in browsers.items():
+      label='Answered by you' if user=='alice' else 'Answered by Alice'
+      chrome.wait_for(f"document.querySelector('{c3} .md-q-state')?.textContent === '{label}'",timeout=10)
+      self.assertFalse(chrome.eval(f"!!document.querySelector('{c3} .md-q-submit')"))
+
+  def test_guest_signin_navigation_and_reset(self):
+    fixture = self.board.seed_guests()
+    proxy = QAProxy(self.board, browser_auth=True)
+    self.addCleanup(proxy.close)
+    for width, theme in ((1440,'light'),(390,'dark'),(360,'light'),(320,'dark')):
+      c = self.guest_browser(proxy.base, width, 844, theme, '/')
+      self.board_click(c,'[data-login-role=owner]')
+      c.eval("document.querySelector('#login-user').value='keep-this'; document.querySelector('#login-pass').value='temporary';"
+             "document.querySelector('[data-login-role=owner]').focus()")
+      self.board_key(c,'ArrowRight',39)
+      self.assertEqual(c.eval("[location.pathname,document.querySelector('#login-user').value,document.querySelector('#login-pass').value]"),
+                       ['/guest','keep-this',''])
+      self.board_click(c,'[data-login-state=invite]')
+      self.assertEqual(c.eval("[location.hash,document.activeElement.id]"), ['#invite','login-code'])
+      c.eval('history.back()')
+      c.wait_for("location.pathname==='/guest' && !location.hash && document.querySelector('#login-code').disabled", timeout=4)
+      self.board_click(c,'[data-login-state=reset]')
+      self.assertEqual(c.eval("document.querySelector('#login-submit').textContent"), 'Set new password')
+      self.assertTrue(c.eval("document.querySelector('#login-user-field').hidden && document.querySelector('#login-remember-field').hidden"))
+      self.assertTrue(c.eval("document.documentElement.scrollWidth<=innerWidth+1"))
+    code = fixture['invites'][0]['code']
+    c = self.guest_browser(proxy.base, 390, 844, 'light', '/guest?invite='+code)
+    self.assertEqual(c.eval("[document.querySelector('#login-code').value,document.activeElement.id]"), [code,'login-user'])
+    self.board_signin(c,'new-guest')
+    self.board_click(c,'#logout')
+    c.wait_for("!document.querySelector('#login').hidden && document.querySelector('[data-login-role=guest]').getAttribute('aria-checked')==='true'")
+    self.assertTrue(c.eval("document.querySelector('#login-error').hidden"))
+    uid=next(x['guest_id'] for x in self.board.owner.call('GET','/api/v1/admin/guests')['guests'] if x['username']=='new-guest')
+    reset=self.board.owner.call('POST',f'/api/v1/admin/guests/{uid}/reset',{})['code']
+    self.board_click(c,'[data-login-state=reset]')
+    c.eval("document.querySelector('#login-code').value="+json.dumps(reset)+";document.querySelector('#login-pass').value='new fixture password'")
+    self.board_click(c,'#login-submit')
+    c.wait_for("document.querySelector('#login-notice').textContent==='Password changed. Sign in with your new password.'")
+    c.eval("document.querySelector('#login-user').value='new-guest';document.querySelector('#login-pass').value='incorrect password'")
+    self.board_click(c,'#login-submit')
+    c.wait_for("document.querySelector('#login-error').textContent==='Username or password is incorrect.'",timeout=5)
+    self.assertEqual(c.eval("[document.querySelector('#login-user').value,document.querySelector('#login-pass').value]"),['new-guest',''])
+    self.board_signin(c,'new-guest',password='new fixture password')
+
+  def test_guests_admin_grant_lifecycle(self):
+    fixture=self.board.seed_guests()
+    proxy=QAProxy(self.board,browser_auth=True)
+    self.addCleanup(proxy.close)
+    c=self.guest_browser(proxy.base,390,844,'dark','/')
+    self.board_signin(c,'owner',guest=False)
+    self.board_click(c,'[data-tab=guests]')
+    c.wait_for("document.querySelectorAll('#guest-admin-content .admin-section').length===3")
+    c.grant(proxy.base,['clipboardReadWrite','clipboardSanitizedWrite'])
+    form='#guest-admin-content form '
+    c.eval("document.querySelector('.guest-fields input').value='Workshop'")
+    self.board_click(c,form+'.grant-search')
+    c.send('Input.insertText',{'text':fixture['task']['title']})
+    self.board_key(c,'Enter',13)
+    target=form+f'.grant-task-row[data-task-id="{fixture["task"]["id"]}"] input'
+    self.board_click(c,target)
+    self.board_click(c,form+'[aria-pressed]')
+    self.assertTrue(c.eval("document.querySelector('form .grant-btn[aria-pressed]').getAttribute('aria-pressed')==='true'"))
+    self.board_click(c,form+'button[type=submit]')
+    c.wait_for("document.querySelector('.code-card strong')?.textContent==='Invite for Workshop'")
+    self.assertEqual(c.eval("document.activeElement.textContent"),'Copy link')
+    self.board_click(c,'.code-card button')
+    link=c.eval("navigator.clipboard.readText()")
+    self.assertTrue(link.startswith(proxy.base+'/guest?invite='))
+    invites=self.board.owner.call('GET','/api/v1/admin/guests')['invites']
+    invite=next(i for i in invites if i['label']=='Workshop')
+    self.assertEqual(invite['task_ids'],[fixture['task']['id']])
+    row=f'[data-invite-id="{invite["invite_id"]}"]'
+    self.assertIn('1 task',c.eval(f"document.querySelector('{row}').textContent"))
+    c.eval("window.confirm=()=>true")
+    self.board_click(c,row+' button.danger')
+    c.wait_for(f"!document.querySelector('{row}')")
+    account=f'[data-guest-id="{fixture["people"]["bob"][1]["principal_id"]}"]'
+    self.board_click(c,account+' button.ghost')
+    picker=account+' .guest-access-editor'
+    c.eval(f"[...document.querySelectorAll('{picker} button')].find(b=>b.textContent==='Expand all').click()")
+    self.assertTrue(c.eval(f"document.querySelector('{picker} .is-covered input').disabled && document.querySelector('{picker} .is-covered input').checked"))
+    c.eval(f"[...document.querySelectorAll('{picker} button')].find(b=>b.textContent==='Collapse all').click()")
+    self.assertFalse(c.eval(f"!!document.querySelector('{picker} .grant-task-row')"))
+    g=self.guest_browser(proxy.base,360,780,'light')
+    self.board_signin(g,'bob')
+    g.wait_for("!!document.querySelector('.shared-project-title')")
+    self.board_click(g,f'.conv-row[data-conv-id="{fixture["task"]["conversation_id"]}"] .conv-main')
+    g.wait_for("!document.querySelector('#composer').hidden")
+    self.board_click(c,picker+' .grant-search')
+    c.send('Input.insertText',{'text':fixture['task']['title']})
+    self.board_click(c,picker+f' .grant-task-row[data-task-id="{fixture["task"]["id"]}"] input')
+    self.board_click(c,picker+' button.primary')
+    g.wait_for("document.querySelector('#composer').hidden && !document.querySelector('#messages [data-msg-id]')",timeout=8)
+    self.assertTrue(g.eval("document.querySelector('.toasts').textContent.includes('This chat is no longer shared with you.')"))
+    c.eval(f"[...document.querySelectorAll('{account} button')].find(b=>b.textContent==='Reset code').click()")
+    c.wait_for("document.querySelector('.code-card strong')?.textContent==='Reset code for bob'")
+    self.board_click(c,'.code-card button')
+    self.assertIn('/guest#reset',c.eval('navigator.clipboard.readText()'))
+    self.board_click(c,account+' button.danger')
+    g.wait_for("!document.querySelector('#login').hidden && document.querySelector('#login-error').textContent.includes('Your guest access ended.')", timeout=8)
+    c.wait_for(f"!document.querySelector('{account} button')")
+    self.assertTrue(c.eval("document.documentElement.scrollWidth<=innerWidth+1"))
 
   def run_probe(self, width, height, mobile=False, dpr=1, theme='light'):
     chrome = Chrome().open_page(width, height, mobile=mobile, dpr=dpr)
@@ -1233,8 +1356,7 @@ class WiredBoardTests(unittest.TestCase):
           self.assertLess(panel[5], 900)
         self.assertEqual(chrome.eval("document.querySelector('#login .login-layout').firstElementChild.id"), 'login-form',
                          'the sign-in card comes first for keyboards and screen readers')
-        link = chrome.eval("(() => { const a = document.querySelector('.selfhost-link'); return [a.href, a.target, a.rel]; })()")
-        self.assertEqual(link, ['https://github.com/WilliamRo/lyra', '_blank', 'noopener noreferrer'])
+        self.assertFalse(chrome.eval("!!document.querySelector('#login a')"))
         self.assertTrue(chrome.eval("document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1"))
         btn = chrome.eval("(() => { const b = document.getElementById('selfhost-copy'); b.scrollIntoView({ block: 'center' });"
                           " const r = b.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2, r.height]; })()")

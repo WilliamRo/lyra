@@ -619,7 +619,15 @@
         'default': Array.isArray(dflt) ? dflt.map(optionText).filter(Boolean) : (dflt == null ? '' : String(dflt)),
       });
     }
-    return { title: clipText(data.title || '', 160), questions: questions };
+    var permitted = data.can_answer;
+    if (Array.isArray(permitted) && permitted.length && permitted.every(function (v) {
+      return typeof v === 'string' && /^@?[a-z0-9][a-z0-9_-]{0,31}$/i.test(v);
+    })) {
+      permitted = Array.from(new Set(permitted.map(function (v) { return v.replace(/^@/, '').toLowerCase(); })));
+    } else {
+      permitted = permitted === 'all' || permitted === 'guests' ? 'guests' : 'owner';
+    }
+    return { title: clipText(data.title || '', 160), questions: questions, can_answer: permitted };
   }
 
   function emptyAnswer() { return { picks: [], other: '', otherOn: false, text: '' }; }
@@ -697,19 +705,19 @@
   // Inverse of formatAnswers for a reply already sent: { id: text } or null when nothing matches.
   function readAnswers(spec, body) {
     if (!spec || typeof body !== 'string') return null;
-    var byLabel = Object.create(null);
-    spec.questions.forEach(function (q) { byLabel[labelKey(q.label)] = q.id; });
+    var lines = body.trim().split(/\r?\n/);
+    var heading = '**' + (spec.title ? 'Answers: ' + mdLabel(spec.title) : 'Answers') + '**';
+    if (lines.shift().replace(/^@[a-z0-9][a-z0-9_-]{0,31}\s+/i, '') !== heading) return null;
+    if (lines.length !== spec.questions.length) return null;
     var out = Object.create(null);
-    var found = 0;
-    body.split('\n').forEach(function (line) {
-      var m = /^\s*-\s+\*\*(.+?)\*\*\s?(.*)$/.exec(line);
-      if (!m) return;
-      var id = byLabel[labelKey(m[1])];
-      if (!id || Object.prototype.hasOwnProperty.call(out, id)) return;
-      out[id] = m[2].trim() === '_No answer_' ? '' : m[2].trim();
-      found += 1;
-    });
-    return found ? out : null;
+    for (var i = 0; i < lines.length; i++) {
+      var q = spec.questions[i];
+      var match = /^\s*-\s+\*\*(.+?)\*\*\s?(.*)$/.exec(lines[i]);
+      if (!match || labelKey(match[1]) !== labelKey(q.label)) return null;
+      var value = match[2].trim();
+      out[q.id] = value === '_No answer_' ? '' : value;
+    }
+    return out;
   }
 
   // ===========================================================================
@@ -982,7 +990,7 @@
     title.textContent = spec.title || 'Questions';
     var count = spec.questions.length;
     var meta = el(doc, 'span', state === 'submitted' || state === 'answered' ? 'md-q-state' : 'md-q-meta');
-    meta.textContent = state === 'submitted' ? 'Submitted' : state === 'answered' ? 'Answered'
+    meta.textContent = state === 'submitted' ? 'Submitted' : state === 'answered' ? (cfg.stateLabel || 'Answered')
       : count + (count === 1 ? ' question' : ' questions');
     head.appendChild(title);
     head.appendChild(meta);
@@ -1045,11 +1053,12 @@
           var chips = el(doc, 'div', 'md-q-opts is-static');
           q.options.concat(q.allowOther ? ['Other'] : []).forEach(function (o) {
             var c = el(doc, 'span', 'md-q-chip');
+            if (cfg && cfg.inert) c.setAttribute('aria-disabled', 'true');
             c.textContent = o;
             chips.appendChild(c);
           });
           main.appendChild(chips);
-        } else {
+        } else if (!(cfg && cfg.inert)) {
           var hint = el(doc, 'div', 'md-q-answer is-empty');
           hint.textContent = 'Free text';
           main.appendChild(hint);
@@ -1155,8 +1164,13 @@
     });
     card.appendChild(list);
 
+    var foot = el(doc, 'div', 'md-q-foot');
+    if (cfg && cfg.note) {
+      var note = el(doc, 'span', 'md-q-permission');
+      note.textContent = cfg.note;
+      foot.appendChild(note);
+    }
     if (active) {
-      var foot = el(doc, 'div', 'md-q-foot');
       err.setAttribute('role', 'alert');
       submit = el(doc, 'button', 'md-q-submit');
       submit.setAttribute('type', 'button');
@@ -1191,8 +1205,8 @@
       });
       foot.appendChild(err);
       foot.appendChild(submit);
-      card.appendChild(foot);
     }
+    if (active || (cfg && cfg.note)) card.appendChild(foot);
     return card;
   }
 

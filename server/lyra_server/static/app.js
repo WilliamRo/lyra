@@ -3,14 +3,17 @@
 // LyraMarkdown, LyraImgPop, LyraStore, LyraAvatar, LyraLifecycle, LyraBoard, LyraWorldMap.
 'use strict';
 
-const $ = (id) => document.getElementById(id);
+// Owner-only controls share event wiring but never enter a signed-in guest's workspace.
+const ownerControls = document.createDocumentFragment();
+const $ = (id) => document.getElementById(id) || ownerControls.getElementById(id);
 const MOD = {
   md: window.LyraMarkdown || null, pop: window.LyraImgPop || null, store: window.LyraStore || null,
   av: window.LyraAvatar || null, life: window.LyraLifecycle || null, brand: window.LyraBrand || null,
   map: window.LyraWorldMap || null, rx: window.LyraReactions || null,
 };
 const B = window.LyraBoard;          // pure board rules (board.js)
-const store = MOD.store ? MOD.store.create() : null;
+const ownerStore = MOD.store ? MOD.store.create() : null;
+let store = ownerStore;
 const mqDesktop = window.matchMedia('(min-width: 960px)');
 const mqWide = window.matchMedia('(min-width: 1200px)');
 const mqDark = window.matchMedia('(prefers-color-scheme: dark)');
@@ -43,7 +46,7 @@ const SERVER_STATUS_LABEL = { active: 'Active', maintenance: 'Maintenance', offl
 const SERVER_KIND_LABEL = { server: 'Server', pc: 'PC', bastion: 'Bastion', proxy: 'Proxy' };
 
 const S = {
-  me: null, board: null, convs: [], conv: null, msgs: [], msgsConvId: null, replyTo: null, view: null,
+  role: null, me: null, board: null, convs: [], conv: null, msgs: [], msgsConvId: null, replyTo: null, view: null,
   es: null, lastEventId: null,
   conn: { up: false, attempt: 0, timer: null, tick: null, retryAt: 0, wasDown: false, lastBeat: 0 },
   sending: false, staged: [], navigation: 0, optimistic: [], readInFlight: {}, composeMode: 'queue', composeModes: ['queue'],
@@ -251,7 +254,7 @@ function renderBody(text, opts) {
 // Project people carry no kind, so tag every non-owner principal (an integer id); the right-click resolves it
 // against admitted agents. Project faces ('project-<id>', square) are never tagged: their rows keep their own menu.
 function tagAgentAvatar(el, p) {
-  if (p && p.kind !== 'owner' && Number.isInteger(p.id) && el && el.setAttribute) el.setAttribute('data-agent-avatar-id', String(p.id));
+  if (!isGuest() && p && p.kind !== 'owner' && Number.isInteger(p.id) && el && el.setAttribute) el.setAttribute('data-agent-avatar-id', String(p.id));
   return el;
 }
 
@@ -365,7 +368,7 @@ async function api(method, path, body, headers = {}, extra = {}) {
   try { res = await fetch(path, opts); } finally { clearTimeout(timer); }
   let data = {};
   try { data = await res.json(); } catch (_e) { data = {}; }
-  if (res.status === 401 && path !== '/api/v1/auth/login') showLogin();
+  if (res.status === 401 && !path.startsWith('/api/v1/auth/')) showLogin(isGuest());
   if (!res.ok) {
     const err = new Error(data.message || data.error || `HTTP ${res.status}`);
     err.status = res.status; err.data = data;
@@ -374,11 +377,22 @@ async function api(method, path, body, headers = {}, extra = {}) {
   return data;
 }
 
-function showLogin() {
+function isGuest() { return S.role === 'guest'; }
+
+function showLogin(ended = false) {
+  const guest = isGuest();
+  if (guest) history.replaceState(null, '', '/guest');
+  for (const d of document.querySelectorAll('dialog[open]')) d.close();
+  S.role = null; S.me = null; delete document.body.dataset.role;
+  S.lastEventId = S.seenEventId = null; S.board = S.conv = S.msgsConvId = S.replyTo = null;
+  S.msgs = []; S.convs = []; S.staged = []; S.optimistic = []; S.needs = []; S.needsKeys = null;
+  S.navigation++; S.win = freshWindow(S.win.gen + 1); S.qcards.clear(); S.notifyConvs.clear();
+  for (const id of ['messages','conv-list','projects','roster-groups','conv-header','guest-identity']) clear($(id));
+  $('compose-body').value = '';
   // Drafts and view state stay in localStorage, so the same thread returns after sign-in.
   // The ended session's work stops: no resync retries, no requests still in flight.
   stopEvents();
-  window.LyraGuestAdmin.clear();
+  if (document.getElementById('guest-admin-content')) window.LyraGuestAdmin.clear();
   favorites.reset();
   S.cache.clear();                            // transcripts never outlive the session
   S.rx.writes.clear(); S.rx.probe.clear(); S.rx.shown.clear(); S.rx.inflight.clear(); S.rx.tapped = null;
@@ -392,14 +406,34 @@ function showLogin() {
   endTaskHistory();                           // never left open over the sign-in card (it sits in the top layer)
   $('main').hidden = true;
   $('login').hidden = false;
-  setTimeout(() => $('login-user').focus(), 0);
+  showLoginState(loginFromUrl(), true);
+  if (guest && ended) {
+    $('login-error').textContent = 'Your guest access ended. Ask the owner for a new invite code.';
+    $('login-error').hidden = false;
+  }
 }
 
 async function boot() {
   try {
     const r = await api('GET', '/api/v1/auth/me');
     S.me = r.user;
-    if (S.me.role === 'guest') { window.location.replace('/guest'); return; }
+    S.role = S.me.role === 'guest' ? 'guest' : 'owner';
+    document.body.dataset.role = S.role;
+    store = isGuest() && MOD.store ? MOD.store.create(null, { namespace: 'guest-' + S.me.principal_id }) : ownerStore;
+    $('qs-input').placeholder = isGuest() ? 'Jump to a chat, section or message…' : 'Jump to an agent, chat, section or message…';
+    $('qs-input').setAttribute('aria-label', isGuest() ? 'Search conversations, sections and messages' : 'Search agents, conversations, sections and messages');
+    $('guest-identity').hidden = !isGuest();
+    if (isGuest()) {
+      const name = S.me.display_name || S.me.username;
+      $('guest-identity').setAttribute('aria-label', name + ', guest');
+      $('guest-identity').replaceChildren(avatar(S.me, 'xs'), h('span', { class: 'me-name', text: name }), h('span', { class: 'pill info', text: 'Guest' }));
+    }
+    if (isGuest()) {
+      const selectors = ['.tab-agents', '.tab[data-tab=senate]', '.tab[data-tab=guests]', '#pane-agents',
+        '#pane-senate', '#pane-guests', '#sidebar-toggle', '#notifyToggle', '#conv-menu', '#agent-menu',
+        '#host-menu', '#compose-mode', '#compose-mode-static'];
+      for (const node of document.querySelectorAll(selectors.join(','))) ownerControls.append(node);
+    }
   } catch (_e) { showLogin(); return; }
   $('login').hidden = true;
   $('main').hidden = false;
@@ -450,15 +484,104 @@ $('selfhost-copy').addEventListener('click', async () => {
   S.copyTimer = setTimeout(() => { status.textContent = ''; status.classList.remove('is-ok'); }, 2400);
 });
 
+const loginStates = {
+  owner: ['Sign in to the board.', 'Sign in'],
+  login: ['Sign in to the projects shared with you.', 'Sign in'],
+  invite: ['Create your guest account with the invite code from the owner.', 'Create account and sign in'],
+  reset: ['Set a new password with the reset code from the owner.', 'Set new password'],
+};
+let loginState = 'owner';
+let loginAttempt = 0;
+function loginFromUrl() {
+  const url = new URL(location.href);
+  if (url.pathname !== '/guest') return 'owner';
+  if (url.searchParams.has('invite') || url.hash === '#invite') return 'invite';
+  return url.hash === '#reset' ? 'reset' : 'login';
+}
+function showLoginState(state, fromAddress = false, push = false) {
+  loginState = state;
+  ++loginAttempt;
+  const owner = state === 'owner', invite = state === 'invite', reset = state === 'reset', code = invite || reset;
+  if (!fromAddress) {
+    const url = owner ? '/' : '/guest' + (code ? '#' + state : '');
+    if (push) history.pushState(null, '', url);
+    else history.replaceState(null, '', url);
+  }
+  $('login-sub').textContent = loginStates[state][0];
+  $('login-submit').textContent = loginStates[state][1];
+  $('login-submit').disabled = false;
+  $('login-error').hidden = $('login-notice').hidden = true;
+  $('login-error').textContent = $('login-notice').textContent = '';
+  for (const b of document.querySelectorAll('[data-login-role]')) {
+    const selected = b.dataset.loginRole === (owner ? 'owner' : 'guest');
+    b.setAttribute('aria-checked', String(selected));
+    b.tabIndex = selected ? 0 : -1;
+  }
+  $('login-links').hidden = owner;
+  for (const b of $('login-links').children) b.hidden = (b.dataset.loginState === 'login') !== code;
+  $('login-code-field').hidden = $('login-code').disabled = !code;
+  $('login-code').required = code;
+  $('login-code-field').firstElementChild.textContent = reset ? 'Reset code' : 'Invite code';
+  $('login-code').value = invite && fromAddress ? new URL(location.href).searchParams.get('invite') || '' : '';
+  $('login-user-field').hidden = $('login-user').disabled = reset;
+  $('login-user-field').firstElementChild.textContent = invite ? 'Choose a username' : 'Username';
+  $('login-pass-label').textContent = invite ? 'Choose a password' : reset ? 'New password' : 'Password';
+  $('login-pass').value = '';
+  $('login-pass').autocomplete = code ? 'new-password' : 'current-password';
+  $('login-pass').minLength = code ? 10 : 0;
+  $('login-pass-hint').hidden = !code;
+  $('login-remember-field').hidden = reset;
+  const first = [$('login-code'), $('login-user'), $('login-pass')].find(x => !x.disabled && !x.value);
+  first.focus();
+}
+for (const b of document.querySelectorAll('[data-login-role]')) {
+  b.addEventListener('click', () => showLoginState(b.dataset.loginRole === 'owner' ? 'owner' : 'login'));
+  b.addEventListener('keydown', ev => {
+    if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+    ev.preventDefault();
+    showLoginState(b.dataset.loginRole === 'owner' ? 'login' : 'owner');
+    document.querySelector('.login-as [aria-checked=true]').focus();
+  });
+}
+for (const b of $('login-links').children) b.addEventListener('click', () => showLoginState(b.dataset.loginState, false, true));
+window.addEventListener('popstate', () => { if (!$('login').hidden) showLoginState(loginFromUrl(), true); });
+window.addEventListener('hashchange', () => {
+  if (!$('login').hidden && loginFromUrl() !== loginState) showLoginState(loginFromUrl(), true);
+});
 $('login-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
-  $('login-error').textContent = '';
+  if ($('login-submit').disabled) return;
+  const state = loginState, seq = ++loginAttempt;
+  $('login-error').hidden = $('login-notice').hidden = true;
+  $('login-submit').disabled = true;
   try {
-    await api('POST', '/api/v1/auth/login', { username: $('login-user').value,
-      password: $('login-pass').value, remember: $('login-remember').checked });
+    const path = state === 'owner' ? '/api/v1/auth/login' : '/api/v1/auth/guest/' + (state === 'invite' ? 'signup' : state);
+    const data = { password: $('login-pass').value };
+    if (state !== 'reset') Object.assign(data, { username: $('login-user').value, remember: $('login-remember').checked });
+    if (state === 'invite' || state === 'reset') data.code = $('login-code').value;
+    await api('POST', path, data);
+    if (seq !== loginAttempt) return;
+    $('login-pass').value = $('login-code').value = '';
+    if (state === 'reset') {
+      showLoginState('login');
+      $('login-notice').textContent = 'Password changed. Sign in with your new password.';
+      $('login-notice').hidden = false;
+      return;
+    }
+    // A new document keeps the previous account's DOM, request state and drafts out of this session.
+    history.replaceState(null, '', state === 'owner' ? '/' : '/guest');
+    location.reload();
+  } catch (e) {
+    if (seq !== loginAttempt) return;
+    const code = e.data && e.data.error;
+    const messages = { bad_credentials: 'Username or password is incorrect.',
+      invalid_code: state === 'reset' ? 'That reset code has expired or was already used. Ask the owner for a new code.'
+        : 'That code has expired or was already used. Ask the owner for a new invite.' };
+    $('login-error').textContent = messages[code] || e.message;
+    $('login-error').hidden = false;
     $('login-pass').value = '';
-    await boot();
-  } catch (e) { $('login-error').textContent = e.message; }
+    $(code === 'invalid_code' ? 'login-code' : code === 'bad_username' ? 'login-user' : 'login-pass').focus();
+  } finally { if (seq === loginAttempt) $('login-submit').disabled = false; }
 });
 
 $('logout').addEventListener('click', async () => {
@@ -527,10 +650,12 @@ mqDark.addEventListener('change', () => { if (!S.view.theme) applyTheme(); });
 
 function currentTab() {
   const t = S.view.activeTab;
+  if (isGuest() && t !== 'projects') return 'chats';
   return t === 'agents' && mqDesktop.matches ? 'chats' : t;
 }
 
 function setTab(tab) {
+  if (isGuest() && !['chats','projects'].includes(tab)) return;
   S.view.activeTab = tab;
   saveView();
   renderTabs();
@@ -574,7 +699,7 @@ mqWide.addEventListener('change', () => { renderTabs(); maybeMarkRead(); });
 function sidebarMax() { return Math.max(SIDEBAR.min, Math.min(SIDEBAR.max, Math.floor(window.innerWidth * 0.42))); }
 
 function applySidebar() {
-  const collapsed = !!S.view.sidebarCollapsed;
+  const collapsed = isGuest() || !!S.view.sidebarCollapsed;
   $('layout').classList.toggle('sidebar-collapsed', collapsed);
   document.documentElement.style.setProperty('--sidebar-w', S.view.sidebarWidth + 'px');
   const t = $('sidebar-toggle');
@@ -586,6 +711,7 @@ function applySidebar() {
 }
 
 function toggleSidebar() {
+  if (isGuest()) return;
   if (!mqDesktop.matches) { setTab(currentTab() === 'agents' ? 'chats' : 'agents'); return; }
   const collapsing = !S.view.sidebarCollapsed;
   if (collapsing && $('pane-agents').contains(document.activeElement)) $('sidebar-toggle').focus();
@@ -644,10 +770,14 @@ $('sidebar-toggle').addEventListener('click', toggleSidebar);
 
 // Versioned snapshot loaders: every path (refreshAll, runRefresh, reloadConv, send, task conflicts)
 // commits through these, so the newest started read always wins. They return true when committed.
-async function loadBoard() {
+// Background refreshes must not extend a guest session's idle deadline.
+function passiveRead(path, passive = true) {
+  return isGuest() && passive ? path + (path.includes('?') ? '&' : '?') + 'passive=1' : path;
+}
+async function loadBoard(passive = false) {
   const v = S.snap.board;
   const seq = ++v.started;
-  const board = await api('GET', '/api/v1/board');
+  const board = await api('GET', passiveRead('/api/v1/board', passive));
   if (seq <= v.committed) return false;
   v.committed = seq;
   S.board = board;
@@ -657,22 +787,33 @@ async function loadBoard() {
   return true;
 }
 
-async function loadConvs() {
+async function loadConvs(passive = false) {
   const v = S.snap.convs;
   const seq = ++v.started;
-  const r = await api('GET', '/api/v1/conversations');
+  const r = await api('GET', passiveRead('/api/v1/conversations', passive));
   if (seq <= v.committed) return false;
   v.committed = seq;
   S.convs = r.conversations || [];
+  if (isGuest()) {
+    const allowed = new Set(S.convs.map(c => c.id));
+    for (const id of S.cache.keys()) if (!allowed.has(id)) S.cache.delete(id);
+    if (S.conv && !allowed.has(S.conv.id)) closeUnsharedChat();
+  }
   return true;
 }
 
 async function refreshAll(initial) {
   // Board first: its last_event_id is the SSE cursor, so everything after it replays on connect.
   // Conversations are read after that cursor, never before it, so no message can slip between them.
-  await loadBoard();
-  await loadConvs();
-  if (initial || !S.view) { loadView(); applyTheme(); applySidebar(); renderNotifyToggle(); }
+  await loadBoard(!initial);
+  await loadConvs(!initial);
+  if (initial || !S.view) {
+    loadView();
+    if (isGuest() && initial) {
+      S.view.activeTab = 'chats'; S.view.mobileChatView = 'list'; S.view.selectedConvId = S.view.pendingAgentId = null;
+    }
+    applyTheme(); applySidebar(); renderNotifyToggle();
+  }
   renderTabs();
   renderAgents();
   renderConvList();
@@ -687,13 +828,13 @@ async function refreshAll(initial) {
       if (a) openWith(a, { restore: true }); else renderThread();
     } else renderThread();
   } else if (S.conv && S.conv.id) {
-    await reloadConv({ propagate: true });      // a failed transcript reload fails the resync too
+    await reloadConv({ propagate: true, passive: true });      // a failed transcript reload fails the resync too
   } else {
     renderThread();
   }
   // After a reconnect or reset, lines may have been added while no event could arrive: re-read an open
   // timeline too (only its list is redrawn; the draft, kind, focus and caret stay).
-  if (!initial && TH.taskId != null && $('task-history-dialog').open) loadTaskHistory();
+  if (!initial && TH.taskId != null && $('task-history-dialog').open) loadTaskHistory(true);
 }
 
 function schedule(flags) {
@@ -733,7 +874,7 @@ function projectFacesKey() {
 
 async function refreshWanted(want, propagate) {
   const faces = projectFacesKey();
-  const [gotBoard, gotConvs] = await Promise.all([want.board ? loadBoard() : false, want.convs ? loadConvs() : false]);
+  const [gotBoard, gotConvs] = await Promise.all([want.board ? loadBoard(true) : false, want.convs ? loadConvs(true) : false]);
   if (gotBoard) { renderProjects(); renderSenate(); paintProjectAvatarRow(); }
   // Project chat rows show the project's avatar and name from the board: a board-only reload repaints them.
   if (gotConvs || (gotBoard && projectFacesKey() !== faces)) renderConvList();
@@ -746,7 +887,7 @@ async function refreshWanted(want, propagate) {
   }
   if (S.board && (gotBoard || gotConvs)) renderAgents();
   if (gotBoard || gotConvs) renderTitle();
-  if ((want.conv || want.board) && S.conv && S.conv.id) await reloadConv({ propagate });
+  if ((want.conv || want.board) && S.conv && S.conv.id) await reloadConv({ propagate, passive: true });
   else if (gotBoard && S.conv) { renderThreadHeader(); renderComposer(); }
 }
 
@@ -777,7 +918,7 @@ function stopEvents() {
 function connectEvents() {
   stopEvents();
   const url = '/api/v1/events' + (S.lastEventId ? '?last=' + encodeURIComponent(S.lastEventId) : '');
-  const es = new EventSource(url);
+  const es = new EventSource(passiveRead(url));
   S.es = es;
   S.conn.lastBeat = Date.now();
   es.onopen = () => {
@@ -794,6 +935,11 @@ function connectEvents() {
     }
   };
   es.onerror = () => dropConnection(es);      // also covers failures before the stream ever opened
+  if (isGuest()) {
+    es.addEventListener('signed-out', () => { if (es === S.es) showLogin(true); });
+    es.addEventListener('workspace', () => { if (es === S.es) invalidate({board:true, convs:true, conv:true}); });
+    es.addEventListener('task_history', ev => { if (es === S.es) onEvent('project', ev); });
+  }
   for (const t of EVENT_TYPES) es.addEventListener(t, (ev) => onEvent(t, ev));
 }
 
@@ -805,7 +951,9 @@ function dropConnection(es) {
   planReconnect();          // the banner shows now and the retry is scheduled no matter what follows
   // A bounded session check runs alongside: a 401 shows the sign-in card (api() handles it and
   // stops the retries); a stalled or failed check is simply abandoned.
-  api('GET', '/api/v1/auth/me', undefined, {}, { timeoutMs: 5000 }).catch(() => {});
+  api('GET', passiveRead('/api/v1/auth/me'), undefined, {}, { timeoutMs: 5000 }).catch(e => {
+    if (e.status === 401 && isGuest()) showLogin(true);
+  });
 }
 
 // Reload the board after a reset or a reconnect. The cursor only moves once the reload worked;
@@ -905,7 +1053,7 @@ function onEvent(type, ev) {
       invalidate({ board: true, convs: true });   // names and avatars show everywhere
       if (TH.taskId != null && $('task-history-dialog').open) {
         clearTimeout(TH.timer);
-        TH.timer = setTimeout(loadTaskHistory, 260);
+        TH.timer = setTimeout(() => loadTaskHistory(true), 260);
       }
       break;
     case 'server': scheduleServers(); break;            // the topology only; the board is unchanged
@@ -1026,6 +1174,7 @@ function notify(title, body, tag, onOpen) {
 }
 
 function notifyNewMessages() {
+  if (isGuest()) { S.notifyConvs.clear(); return; }
   const ids = Array.from(S.notifyConvs);
   S.notifyConvs.clear();
   for (const id of ids) {
@@ -1870,6 +2019,7 @@ function renderNeeds() {
 }
 
 function renderAgents() {
+  if (isGuest()) return;
   if (!S.board) return;
   const agents = S.board.agents || [];
   const admitted = agents.filter((a) => a.status === 'admitted');
@@ -1954,6 +2104,7 @@ async function setHold(a, hold) {
 // --- Stage 5C: edit an agent's name and avatar --------------------------------------------------
 
 function openAgentMenu(ev, a, anchor) {
+  if (isGuest()) return;
   ev.preventDefault();
   closeHostMenu(false);
   const r = (anchor || ev.currentTarget).getBoundingClientRect();
@@ -2483,7 +2634,7 @@ $('host-form').addEventListener('submit', async (ev) => {
 // Conversations: pins, unread badges, read receipts
 // =============================================================================
 
-function ownerId() { return S.board && S.board.owner ? S.board.owner.id : (S.me && S.me.principal_id); }
+function ownerId() { return S.board?.owner?.id ?? (isGuest() ? null : S.me?.principal_id); }
 
 function convAgents(c) { return (c.members || []).filter((m) => m.kind === 'agent'); }
 
@@ -2534,7 +2685,7 @@ function renderTitle() {
 function convExcerpt(c) {
   if (!c.last) return 'No messages yet';
   const text = B.plainExcerpt(c.last.excerpt);
-  if (c.last.sender_id === ownerId()) return 'You: ' + text;
+  if (c.last.sender_id === S.me?.principal_id) return 'You: ' + text;
   if (B.isGroup(c)) {
     const who = (c.members || []).find((m) => m.id === c.last.sender_id);
     return (who ? who.display_name + ': ' : '') + text;
@@ -2555,7 +2706,7 @@ function convRow(c, opts) {
     : group ? groupTile(c.kind, o.child ? 'sm' : null) : c.kind === 'agent_agent' && MOD.av ? avatarStack(agents, 'xs')
       : avatar(agents[0] || {}, 'md', { status: null });
   const dm = c.kind === 'owner_agent';
-  const menu = dm || group;                    // DMs, project and task chats: right-click to hide
+  const menu = !isGuest() && (dm || group);                    // DMs, project and task chats: right-click to hide
   const members = groupMembersCount(c);
   const main = h('button', { type: 'button', class: 'conv-main', 'aria-current': active ? 'true' : null,
     'aria-haspopup': menu ? 'menu' : null,
@@ -2583,7 +2734,7 @@ function convRow(c, opts) {
         h('span', { class: 'count-badge', 'aria-label': `${unread} unread`, text: unread > 99 ? '99+' : String(unread) }),
         c.unread_mention_count ? setMentionBadge(h('span', { class: 'count-badge mention-badge', role: 'img' }), c.unread_mention_count) : null) : null));
   if (group) main.title = `${groupKindLabel(c.kind)} chat, ${members} member${members === 1 ? '' : 's'}`;
-  const pin = h('button', { type: 'button', class: 'conv-pin quiet', 'aria-pressed': String(!!c.pinned),
+  const pin = isGuest() ? null : h('button', { type: 'button', class: 'conv-pin quiet', 'aria-pressed': String(!!c.pinned),
     'aria-label': (c.pinned ? 'Unpin ' : 'Pin ') + convTitle(c), title: c.pinned ? 'Unpin conversation' : 'Pin conversation',
     onclick: (ev) => { ev.stopPropagation(); togglePin(c); } }, icon('pin', 16));
   if (node) B.bindMiddleClick(main, () => toggleProject(node.project.id));
@@ -2603,7 +2754,10 @@ function projectExpanded(node) {
 }
 
 // A row and, when its project is expanded, its task chats: the order the list shows them in.
-function withTasks(c, node) { return projectExpanded(node) ? [c].concat(node.tasks) : [c]; }
+function withTasks(c, node) {
+  if (node?.taskOnly) return node.tasks;
+  return projectExpanded(node) ? [c].concat(node.tasks) : [c];
+}
 
 // flat: the rows on screen, in order (j / k step through these). all: flat plus every other chat the
 // list can reach (collapsed task chats, chats of paused projects and finished tasks) for the switcher
@@ -2655,6 +2809,11 @@ function focusExpand(convId) {
 
 // A project row with its task chats under it (up to five, then a note that opens the project).
 function projectBranch(node) {
+  if (node.taskOnly) {
+    const title = h('div', { class: 'shared-project-title' }, projectAvatar(node.project, 'sm'), node.project.name);
+    return [title, h('div', { class: 'conv-kids', role: 'group', 'aria-label': node.project.name },
+      node.tasks.map(t => convRow(t, { child: true })))];
+  }
   const row = convRow(node.conv, { node });
   if (!projectExpanded(node)) return [row];
   const kids = h('div', { class: 'conv-kids', id: `conv-kids-${node.conv.id}`, role: 'group',
@@ -2696,6 +2855,10 @@ function pager(page, pages, label, go) {
 
 function renderConvList() {
   const root = clear($('conv-list'));
+  if (isGuest() && !S.convs.length) {
+    root.append(h('p',{class:'list-empty',text:'No chats are shared with you yet. The owner can add you to a project or task.'}));
+    return;
+  }
   const g = convGroupsNow();
   S.teamPage = g.page;
   S.groupPage = g.groupPage;
@@ -2706,6 +2869,7 @@ function renderConvList() {
     team: g.pages > 1 ? pager(g.page, g.pages, 'DM Between Agents pages', (p) => { S.teamPage = p; renderConvList(); }) : null,
   };
   for (const [id, title] of CONV_GROUPS) {
+    if (isGuest() && id !== 'group') continue;
     if (!totals[id] && !(id === 'group' && g.elsewhere)) continue;   // a section with only Projects chats keeps its note
     const collapsed = S.view.collapsedConvGroups.includes(id);
     const bodyId = 'conv-group-' + id;
@@ -3086,7 +3250,16 @@ function threadVisible() {
   return mqWide.matches || S.view.mobileChatView === 'thread';
 }
 
+// Automatic message refreshes do not count as activity for the guest idle timeout.
+let guestReadGesture = -Infinity;
+for (const name of ['pointerdown', 'keydown', 'wheel']) {
+  document.addEventListener(name, ev => {
+    if (isGuest() && ev.isTrusted) guestReadGesture = performance.now();
+  }, { capture: true, passive: true });
+}
+
 function maybeMarkRead() {
+  if (isGuest() && performance.now() - guestReadGesture > 2000) return;
   const c = S.conv && S.conv.id != null ? S.convs.find((x) => x.id === S.conv.id) : null;
   if (!c || !threadVisible() || document.visibilityState !== 'visible' || !document.hasFocus()) return;
   if (S.msgsConvId !== c.id || S.win.cached || S.win.replacing) return;
@@ -3253,7 +3426,7 @@ async function openConv(id, opts) {
     }
   }
   else if (!same && S.win.cached) await reloadConv({ propagate: !!o.propagate });   // stays put if the reader scrolled
-  else if (!same) await loadWindow(B.latestQuery(), { toBottom: true, propagate: !!o.propagate });
+  else if (!same) await loadWindow(B.latestQuery(), { toBottom: true, propagate: !!o.propagate, passive: o.passive });
   else if (o.user && S.win.hasAfter) await showLatest();           // opening it again returns to the live tail
   else await reloadConv({ toBottom: true, propagate: !!o.propagate });
 }
@@ -3280,8 +3453,18 @@ function noteLoaded(list, id) {
 function lastMsgId() { return S.msgs.length ? S.msgs[S.msgs.length - 1].id : 0; }
 
 // A 404 or 403 on the transcript itself means the conversation is gone for us: close it.
+function closeUnsharedChat() {
+  if (!S.conv) return;
+  S.cache.delete(S.conv.id); ++S.navigation; S.win = freshWindow(S.win.gen + 1);
+  S.conv = S.replyTo = S.msgsConvId = null; S.msgs = []; S.staged = [];
+  S.view.selectedConvId = null; S.view.mobileChatView = 'list'; saveView();
+  closeThreadSearch(false, true); closeMsgMenu(false);
+  renderThread(); renderTabs();
+  toast('This chat is no longer shared with you.');
+}
 function transcriptGone(e) {
   if (e.status !== 404 && e.status !== 403) return false;
+  if (isGuest()) { closeUnsharedChat(); return true; }
   S.conv = null; S.view.selectedConvId = null; saveView(); renderThread();
   return true;
 }
@@ -3300,7 +3483,7 @@ async function loadWindow(query, opts) {
   S.win.replacing = true;
   let committed = false;
   try {
-    const { r, at: startedAt } = await readMessages(`/api/v1/conversations/${id}/messages?${query}`);   // reads ordered (section 17.3)
+    const { r, at: startedAt } = await readMessages(`/api/v1/conversations/${id}/messages?${query}`, o.passive);   // reads ordered (section 17.3)
     if (navigation !== S.navigation || seq <= v.committed || gen !== S.win.gen) return false;
     v.committed = seq;
     committed = true;
@@ -3316,7 +3499,7 @@ async function loadWindow(query, opts) {
     renderThreadHeader();
     renderMessages(o.jumpTo != null ? { jumpTo: o.jumpTo } : { toBottom: !!o.toBottom });
     renderComposer();
-    if (again) reloadConv();               // events arrived while the window was loading
+    if (again) reloadConv({ passive: true });               // events arrived while the window was loading
     return true;
   } catch (e) {
     if (navigation !== S.navigation) return false;
@@ -3337,7 +3520,7 @@ async function loadWindow(query, opts) {
   } finally {
     if (!committed && gen === S.win.gen && navigation === S.navigation) {
       S.win.replacing = false;
-      if (S.win.reloadAfter) { S.win.reloadAfter = false; reloadConv(); }
+      if (S.win.reloadAfter) { S.win.reloadAfter = false; reloadConv({ passive: true }); }
     }
   }
 }
@@ -3363,7 +3546,7 @@ async function reloadConv(opts) {
   const o = opts || {};
   if (S.win.replacing) { S.win.reloadAfter = true; return; }   // the window read in flight covers it
   if (S.msgsConvId !== S.conv.id || (o.latest && S.win.hasAfter)) {
-    await loadWindow(B.latestQuery(), { toBottom: true, propagate: !!o.propagate });
+    await loadWindow(B.latestQuery(), { toBottom: true, propagate: !!o.propagate, passive: o.passive });
     return;
   }
   const navigation = S.navigation;
@@ -3376,12 +3559,12 @@ async function reloadConv(opts) {
   const query = !tail ? B.windowQuery(S.msgs) : S.win.cached ? B.tailQuery(S.msgs, { keep: S.msgs.length })
     : B.tailQuery(S.msgs);
   try {
-    const { r, at: startedAt } = await readMessages(`/api/v1/conversations/${id}/messages?${query}`);   // reads ordered (section 17.3)
+    const { r, at: startedAt } = await readMessages(`/api/v1/conversations/${id}/messages?${query}`, o.passive);   // reads ordered (section 17.3)
     // Another conversation or window is open now, or a newer read of this transcript already committed.
     if (navigation !== S.navigation || seq <= v.committed || gen !== S.win.gen) return;
     v.committed = seq;
     if (tail && r.has_more_after) {               // far more new messages than one read: start from the newest
-      await loadWindow(B.latestQuery(), { toBottom: true, propagate: !!o.propagate });
+      await loadWindow(B.latestQuery(), { toBottom: true, propagate: !!o.propagate, passive: o.passive });
       return;
     }
     applyConvMeta(r, id);
@@ -3564,6 +3747,7 @@ async function jumpToMessage(targetId, opts) {
 }
 
 function openWith(agent, opts) {
+  if (isGuest()) return;
   const c = convWithAgent(agent.id);
   if (c) {
     if (!(opts && opts.restore)) unhideConv(c.id);   // middle-click or "Message" restores a hidden card
@@ -3602,8 +3786,9 @@ function groupInfo() {
   const ctx = B.groupContext(conv, (S.board && S.board.projects) || []);
   const members = convAgents(conv).map((m) => Object.assign({}, m, agentById(m.id) || {}, { kind: 'agent' }))
     .filter((m) => !m.status || m.status === 'admitted');
-  return { members, project: ctx.project, task: ctx.task, leaderId: ctx.leaderId,
-    leader: members.find((m) => m.id === ctx.leaderId) || null };
+  const leaderId = conv.default_lead?.id ?? ctx.leaderId;
+  return { members, project: ctx.project, task: ctx.task, leaderId,
+    leader: members.find((m) => m.id === leaderId) || null };
 }
 
 function memberHandles() {
@@ -3695,35 +3880,43 @@ function isOwnerMsg(m) { return !!(m && m.sender && (m.sender.kind === 'owner' |
 
 // --- question cards (```lyra-questions) ------------------------------------------------
 
-// A question card is answered once a later owner reply to this message matches that card's spec.
-function answerForSpec(m, spec) {
-  if (!B.questionsAnswered(m, S.msgs, ownerId())) return null;
-  const replies = S.msgs.filter((x) => x && x.reply_to && x.reply_to.id === m.id
-    && (x.id == null || m.id == null || x.id > m.id) && isOwnerMsg(x));
-  for (const r of replies) {
-    const parsed = MOD.md.readAnswers(spec, r.body || '');
-    if (parsed) return { reply: r, shown: parsed };
-  }
-  return null;
+// The server applies the same permission when a structured answer is sent.
+function questionPermissionNote(spec, allowed) {
+  const policy = spec.can_answer;
+  if (policy === 'owner') return isGuest() ? 'The owner answers this card.' : '';
+  if (policy === 'guests') return isGuest() ? '' : 'Guests can answer this card too.';
+  if (isGuest() && allowed) return 'You can answer this card.';
+  const people = [viewer(), ...(S.conv?.members || []), ...S.msgs.map(m => m.sender).filter(Boolean)];
+  const names = policy.map(handle => people.find(p => p.handle?.toLowerCase() === handle)?.display_name || handle);
+  const listed = new Intl.ListFormat('en', {type: isGuest() ? 'disjunction' : 'conjunction'}).format(names);
+  return isGuest() ? listed + ' answers this card.' : listed + ' can answer this card too.';
+}
+
+function answeredLabel(author) {
+  if (author.kind === 'owner' || author.id === ownerId()) return isGuest() ? 'Answered by the owner' : 'Answered';
+  if (author.id === viewer().id) return 'Answered by you';
+  return 'Answered by ' + (author.display_name || author.handle);
 }
 
 function questionsFor(m) {
   if (!MOD.md || m.id == null || m.local) return null;
-  const mine = isOwnerMsg(m);
   return (spec, index) => {
+    if (m.sender?.kind !== 'agent') return { state: 'readonly' };
+    const matched = B.firstQuestionReply(m, S.msgs, ownerId(), spec, MOD.md.readAnswers);
+    if (matched) return { state: 'answered', shown: matched.shown, stateLabel: answeredLabel(matched.reply.sender) };
+    const allowed = B.canAnswerQuestions(spec, viewer(), ownerId());
+    const note = questionPermissionNote(spec, allowed);
+    if (!allowed) return { state: 'readonly', inert: true, note };
     const key = `${m.id}:${index}`;
     let q = S.qcards.get(key);
     if (q && q.state === 'submitted') return { state: 'submitted', answers: q.answers, shown: q.shown };
-    const matched = mine ? null : answerForSpec(m, spec);
-    if (matched) return { state: 'answered', shown: matched.shown };
-    // In an older window a later answer may not be loaded yet: never offer a second submission there.
-    const writable = !mine && S.conv && !S.conv.read_only && S.conv.kind !== 'agent_agent' && !S.win.hasAfter;
-    if (!writable) return { state: 'readonly' };
+    // The later answer may be outside an older window.
+    if (!S.conv || S.conv.read_only || S.conv.kind === 'agent_agent' || S.win.hasAfter) return { state: 'readonly', note };
     if (!q) {
       q = { state: 'active', answers: MOD.md.initialAnswers(spec), busy: false, error: '', shown: null, clientMsgId: null };
       S.qcards.set(key, q);
     }
-    return { state: 'active', answers: q.answers, busy: q.busy, error: q.error,
+    return { state: 'active', note, answers: q.answers, busy: q.busy, error: q.error,
       onChange: () => { q.error = ''; },
       onSubmit: (answers, summary) => submitAnswers(m, spec, q, summary) };
   };
@@ -3776,7 +3969,7 @@ function localState(m) {
 }
 
 function messageNode(m, ctx) {
-  const mine = isOwnerMsg(m);
+  const mine = isGuest() ? m.sender.id === S.me.principal_id : isOwnerMsg(m);
   const team = S.conv.kind === 'agent_agent';
   const group = B.isGroup(S.conv);
   const head = h('div', { class: 'msg-head' },
@@ -3785,8 +3978,8 @@ function messageNode(m, ctx) {
     team ? h('span', { text: `to ${m.recipient.display_name}` }) : null,
     h('time', { datetime: new Date((m.created_at || now()) * 1000).toISOString(), title: fullTime(m.created_at),
       text: shortTime(m.created_at) }),
-    m.mode === 'jump' ? h('span', { class: 'pill info', text: 'Jump queue' }) : null,
-    m.retry ? h('span', { class: 'pill', text: 'retried' }) : null);
+    !isGuest() && m.mode === 'jump' ? h('span', { class: 'pill info', text: 'Jump queue' }) : null,
+    !isGuest() && m.retry ? h('span', { class: 'pill', text: 'retried' }) : null);
   const quoted = m.reply_to ? `${m.reply_to.sender_name}: ${B.plainExcerpt(m.reply_to.excerpt)}` : '';
   const bubble = h('div', { class: 'bubble' }, head,
     m.reply_to ? h('button', { type: 'button', class: 'quote', 'data-reply-to': m.reply_to.id,
@@ -3798,7 +3991,7 @@ function messageNode(m, ctx) {
   const foot = h('div', { class: 'msg-foot' });
   if (group) {
     if (m.local) foot.append(localState(m));
-    else if ((m.deliveries || []).length) {
+    else if (!isGuest() && (m.deliveries || []).length) {
       foot.append(deliveryRow(m));
       if (mine) {
         if (m.deliveries.some((d) => d.state === 'unconfirmed')) {
@@ -3808,7 +4001,7 @@ function messageNode(m, ctx) {
           foot.append(h('button', { type: 'button', class: 'quiet', onclick: () => cancelMessage(m) }, 'Cancel'));
         }
       }
-    } else if (mine) foot.append(h('span', { class: 'msg-state', title: 'No @mention and no leader: no agent was notified',
+    } else if (mine && !isGuest()) foot.append(h('span', { class: 'msg-state', title: 'No @mention and no leader: no agent was notified',
       text: 'Posted, no agent notified' }));
   } else if (mine && m.recipient && m.recipient.kind === 'agent' && MOD.life) {
     const handlers = receiptHandlers(m);
@@ -3858,9 +4051,11 @@ function startReply(m) {
 // open thread and in the transcript cache, so a late answer can never undo newer state.
 
 function viewer() {
-  const owner = S.board && S.board.owner;
-  const id = (S.me && S.me.principal_id) || ownerId();
-  return { id, display_name: owner && owner.id === id ? owner.display_name : 'You' };
+  const me = S.me || {};
+  const profile = isGuest() ? S.board?.viewer : S.board?.owner;
+  return { id: me.principal_id ?? profile?.id, role: S.role, kind: isGuest() ? 'guest' : 'owner',
+    handle: me.handle || profile?.handle || me.username,
+    display_name: profile?.display_name || me.display_name || me.username };
 }
 
 function wishes(mid) {
@@ -3958,13 +4153,13 @@ function freshReactions(rows, startedAt) {
 // A messages read that may install reactions. Its start stays in S.rx.inflight until just after the
 // caller's own synchronous commit (a timer runs after the await's continuation), so no ordering record
 // it is compared against can be pruned while it is out.
-async function readMessages(path) {
+async function readMessages(path, passive = false) {
   const at = performance.now();
   const fl = S.rx.inflight;
   fl.set(at, (fl.get(at) || 0) + 1);
   const end = () => setTimeout(() => { const n = (fl.get(at) || 1) - 1; if (n > 0) fl.set(at, n); else fl.delete(at); }, 0);
   try {
-    const r = await api('GET', path);
+    const r = await api('GET', passiveRead(path, passive));
     end();
     return { r, at };
   } catch (e) { end(); throw e; }
@@ -4219,7 +4414,7 @@ function thumb(image, opts) {
   const url = '/api/v1/attachments/' + Number(image.id);
   const img = h('img', { alt: image.filename || 'Image', loading: 'lazy', width: 120, height: 72 });
   if (opts && opts.onError) img.addEventListener('error', () => opts.onError(img), { once: true });
-  img.src = url;
+  img.src = isGuest() ? url + '?passive=1' : url;
   if (MOD.pop) MOD.pop.enhance(img);
   return img;
 }
@@ -4305,7 +4500,7 @@ function renderMessages(opts) {
   if (!S.conv) {
     box.append(h('div', { class: 'conv-empty-state' }, h('div', {},
       h('h2', { class: 'pane-title', text: 'No conversation selected' }),
-      h('p', { text: 'Pick a conversation, or choose Chat next to an agent.' }))));
+      h('p', { text: isGuest() ? 'Pick a shared conversation.' : 'Pick a conversation, or choose Chat next to an agent.' }))));
     renderLatestPill();
     return;
   }
@@ -5100,7 +5295,7 @@ function baseEntry(mode) {
     mode, reply_to_id: S.replyTo ? S.replyTo.id : null,
     reply_to: S.replyTo ? { id: S.replyTo.id, sender_name: S.replyTo.sender ? S.replyTo.sender.display_name : '',
       excerpt: B.plainExcerpt(S.replyTo.body || '').slice(0, 160) } : null,
-    created_at: now(), sender: { id: ownerId(), kind: 'owner', display_name: 'You' },
+    created_at: now(), sender: { id: S.me.principal_id, kind: isGuest() ? 'guest' : 'owner', display_name: S.me.display_name || 'You' },
     conversation_id: S.conv.id, draftKey: draftKey(),
   };
 }
@@ -5188,6 +5383,7 @@ function findTask(id) {
 function stateLabel(list, key) { const f = list.find((x) => x[0] === key); return f ? f[1] : key; }
 
 function projectPill(status) {
+  if (!status) return null;
   const cls = { active: 'ok', paused: 'warn', completed: 'info' }[status] || '';
   return h('span', { class: 'pill ' + cls, text: stateLabel(PROJECT_STATES, status) });
 }
@@ -5209,6 +5405,7 @@ function openGroupChat(convId) {
 
 // A chat button for a project or task: the chat icon, an optional label and the unread count.
 function chatButton(convId, name, opts) {
+  if (isGuest() && !S.convs.some(c => c.id === convId)) return null;
   const o = opts || {};
   const c = convId != null ? S.convs.find((x) => x.id === convId) : null;
   const unread = c ? B.ownerUnread(c) : 0;
@@ -5276,6 +5473,7 @@ function projectsFocusRestore(root, mark) {
 // Header create buttons (William's choice E): a "+" square, the label in the tooltip and the accessible name.
 // A disabled one says why in its tooltip.
 function addButton(label, onclick, disabledWhy) {
+  if (isGuest()) return null;
   return h('button', { type: 'button', class: 'add-btn', 'aria-label': label, title: disabledWhy || label,
     disabled: !!disabledWhy, onclick }, icon('plus', 18));
 }
@@ -5293,7 +5491,7 @@ function renderProjects() {
       [['all', 'All']].concat(PROJECT_STATES).map(([k, label]) => h('button', { type: 'button', class: 'filter',
         'aria-pressed': String(filter === k), onclick: () => { S.view.projectStatusFilter = k; saveView(); renderProjects(); } }, label))));
   const shown = projects.filter((p) => filter === 'all' || p.status === filter);
-  if (!shown.length) list.append(h('p', { class: 'list-empty', text: projects.length ? 'No projects with this status.' : 'No projects yet.' }));
+  if (!shown.length) list.append(h('p', { class: 'list-empty', text: projects.length ? 'No projects with this status.' : isGuest() ? 'No projects are shared with you yet.' : 'No projects yet.' }));
   for (const p of shown) {
     const counts = taskCounts(p);
     const active = S.view.activeProjectId === p.id;
@@ -5305,13 +5503,13 @@ function renderProjects() {
       h('button', { type: 'button', class: 'proj-card-main', 'aria-current': active ? 'true' : null },
         h('span', { class: 'proj-card-top' }, projectAvatar(p, 'sm'), h('span', { class: 'proj-card-name', text: p.name }),
           projectPill(p.status)),
-        countBar(counts),
+        guestTaskNote(p), countBar(counts),
         h('span', { class: 'proj-card-foot' },
           h('span', { class: 'person' }, p.pm ? avatar(p.pm, 'xs') : null, p.pm ? p.pm.display_name : 'No manager'),
           avatarRow(p.members),
           h('span', { class: 'tnum', text: `${counts.done || 0}/${counts.total - (counts.cancelled || 0)} done` +
             (counts.blocked ? `, ${counts.blocked} blocked` : '') }))),
-      favorites.button('project', p.id, p.name),
+      isGuest() && p.access === 'task' ? null : favorites.button('project', p.id, p.name),
       chatButton(p.conversation_id, `${p.name} project`, { cls: 'icon-btn proj-chat' }));
     if (p.conversation_id != null) B.bindMiddleClick(card, () => openGroupChat(p.conversation_id));
     list.append(card);
@@ -5321,7 +5519,7 @@ function renderProjects() {
   if (!p) {
     detail.append(h('div', { class: 'conv-empty-state' }, h('div', {},
       h('h2', { class: 'pane-title', text: 'Projects and tasks' }),
-      h('p', { text: 'Choose a project to see its tasks, or create one.' }))));
+      h('p', { text: isGuest() ? 'Choose a project to see its tasks.' : 'Choose a project to see its tasks, or create one.' }))));
   } else {
     detail.append(projectDetail(p));
   }
@@ -5329,6 +5527,10 @@ function renderProjects() {
   root.dataset.view = S.view.projectView === 'detail' && p ? 'detail' : 'list';
   projectsFocusRestore(root, mark);
   syncOpenHistory();
+}
+
+function guestTaskNote(p) {
+  return isGuest() && p.access === 'task' ? h('span', { class: 'muted', text: 'Only the tasks shared with you' }) : null;
 }
 
 function projectDetail(p) {
@@ -5341,9 +5543,9 @@ function projectDetail(p) {
         onclick: () => { S.view.projectView = 'list'; saveView(); renderTabs(); } }, icon('back', 18)),
       projectAvatar(p, 'md'), h('h2', { class: 'pane-title', text: p.name }), projectPill(p.status),
       chatButton(p.conversation_id, `${p.name} project`, { cls: 'ghost', text: 'Project chat' }),
-      favorites.button('project', p.id, p.name),
-      h('button', { type: 'button', class: 'ghost', onclick: () => openProjectDialog(p) }, 'Edit project')),
-    p.description ? h('div', { class: 'msg-body' }, renderBody(p.description)) : null,
+      isGuest() && p.access === 'task' ? null : favorites.button('project', p.id, p.name),
+      isGuest() ? null : h('button', { type: 'button', class: 'ghost', onclick: () => openProjectDialog(p) }, 'Edit project')),
+    guestTaskNote(p), p.description ? h('div', { class: 'msg-body' }, renderBody(p.description)) : null,
     h('div', { class: 'people' },
       h('span', {}, 'Manager ', p.pm ? h('span', { class: 'person' }, avatar(p.pm, 'xs'), p.pm.display_name) : 'none'),
       h('span', {}, `Members (${p.members.length}) `, avatarRow(p.members))),
@@ -5361,7 +5563,7 @@ function projectDetail(p) {
   const list = h('div', { class: 'tasks' });
   if (!tasks.length) list.append(h('p', { class: 'list-empty', text: p.tasks.length ? 'No tasks with this status.' : 'No tasks yet.' }));
   for (const t of tasks) {
-    const statusSel = h('select', { 'data-focus': `task-status-${t.id}`, 'aria-label': `Status of ${t.title}`, onchange: (ev) => changeTaskStatus(p, t, ev.target) },
+    const statusSel = isGuest() ? h('span', { class: 'pill ' + taskStatusCls(t.status), text: stateLabel(TASK_STATES, t.status) }) : h('select', { 'data-focus': `task-status-${t.id}`, 'aria-label': `Status of ${t.title}`, onchange: (ev) => changeTaskStatus(p, t, ev.target) },
       TASK_STATES.map(([k, label]) => h('option', { value: k, selected: t.status === k, text: label })));
     const prio = Math.max(0, Math.min(3, t.priority));
     const leadId = taskLeaderId(t);
@@ -5373,7 +5575,7 @@ function projectDetail(p) {
       h('span', { class: 'task-title', text: t.title }),
       h('span', { class: 'task-side' }, favorites.button('task', t.id, t.title), chatButton(t.conversation_id, `${t.title} task`, { cls: 'icon-btn task-chat' }), statusSel,
         historyButton(p, t),
-        h('button', { type: 'button', class: 'quiet', onclick: () => openTaskDialog(p, t) }, 'Edit')),
+        isGuest() ? null : h('button', { type: 'button', class: 'quiet', onclick: () => openTaskDialog(p, t) }, 'Edit')),
       currentWorkLine(t),
       t.description || (t.status === 'blocked' && t.blocked_reason) ? h('span', { class: 'task-desc' },
         t.status === 'blocked' && t.blocked_reason ? h('span', { class: 'task-blocked', text: `Blocked: ${t.blocked_reason}` }) : null,
@@ -5382,7 +5584,7 @@ function projectDetail(p) {
         const lead = a.id === leadId;
         const label = lead ? `${a.display_name} leads this task. Chat with ${a.display_name}` : `Chat with ${a.display_name}`;
         return h('span', { class: 'task-person' + (lead ? ' is-lead' : '') },
-          h('button', { type: 'button', title: label, 'aria-label': label,
+          isGuest() ? avatar(a, 'xs', { label: a.display_name }) : h('button', { type: 'button', title: label, 'aria-label': label,
             onclick: () => { const ag = agentById(a.id); if (ag) openWith(ag); } }, avatar(a, 'xs')),
           lead ? h('span', { class: 'lead-tag', 'aria-hidden': 'true', text: 'Lead' }) : null);
       })));
@@ -5663,7 +5865,7 @@ function openTaskHistory(p, t) {
 }
 
 // Opening, closing or switching tasks bumps TH.load and aborts the read: a late answer never lands.
-async function loadTaskHistory() {
+async function loadTaskHistory(passive = false) {
   const tid = TH.taskId;
   if (tid == null) return;
   if (TH.abort) TH.abort.abort();
@@ -5673,7 +5875,7 @@ async function loadTaskHistory() {
   TH.loading = true;
   renderTaskHistory();
   try {
-    const r = await api('GET', `/api/v1/tasks/${tid}/history`, undefined, {}, { signal: ctl.signal });
+    const r = await api('GET', passiveRead(`/api/v1/tasks/${tid}/history`, passive), undefined, {}, { signal: ctl.signal });
     if (seq !== TH.load || tid !== TH.taskId || !$('task-history-dialog').open) return;
     TH.entries = r.history || [];
     TH.people = r.people || [];
@@ -5803,7 +6005,7 @@ function historyBehind() {
 
 function syncOpenHistory(rerender = true) {
   if (TH.taskId == null || TH.loading || !$('task-history-dialog').open) return;
-  if (historyBehind()) loadTaskHistory();
+  if (historyBehind()) loadTaskHistory(true);
   else if (rerender) renderTaskHistory();
 }
 
@@ -5811,7 +6013,7 @@ function syncOpenHistory(rerender = true) {
 function historyEvent(d) {
   if (TH.taskId == null || !$('task-history-dialog').open || d.task_id !== TH.taskId) return;
   clearTimeout(TH.timer);
-  TH.timer = setTimeout(loadTaskHistory, 120);
+  TH.timer = setTimeout(() => loadTaskHistory(true), 120);
 }
 
 $('task-history-dialog').addEventListener('close', () => {
@@ -5898,6 +6100,7 @@ document.querySelectorAll('dialog [data-close]').forEach((b) => b.addEventListen
 function listRow(...kids) { return h('div', { class: 'list-row' }, ...kids); }
 
 function renderSenate() {
+  if (isGuest()) return;
   if (!S.board) return;
   renderSenateTabs();
   renderRoleBadges();
@@ -6668,6 +6871,7 @@ document.querySelectorAll('[data-cleanup]').forEach((b) => b.addEventListener('c
 // --- Senate Servers: offline world map, filterable node list, add, edit and delete ---------
 
 async function loadServers() {
+  if (isGuest()) return;
   const sv = S.servers;
   const seq = ++sv.seq;
   try {
@@ -7120,6 +7324,7 @@ function quickItems() {
       sub: c.last ? B.plainExcerpt(c.last.excerpt) : '', avatar: group ? null : convAgents(c)[0], run: () => openConv(c.id, { user: true }) });
   }
   for (const a of (S.board.agents || []).filter((x) => x.status === 'admitted')) {
+    if (isGuest()) continue;
     items.push({ kind: 'Agent', label: `${a.display_name} @${a.handle}`, sub: activity(a).label, avatar: a,
       run: () => openWith(a) });
   }
@@ -7127,9 +7332,11 @@ function quickItems() {
     items.push({ kind: 'Project', label: p.name, sub: stateLabel(PROJECT_STATES, p.status), run: () => {
       S.view.activeProjectId = p.id; S.view.projectView = 'detail'; saveView(); setTab('projects'); renderProjects(); } });
   }
-  [['chats', 'Chats'], ['projects', 'Projects'], ['senate', 'Senate'], ['guests', 'Guests'], ['agents', 'Agents']].forEach(([k, label]) =>
+  const sections = [['chats','Chats'], ['projects','Projects']];
+  if (!isGuest()) sections.push(['senate','Senate'], ['guests','Guests'], ['agents','Agents']);
+  sections.forEach(([k, label]) =>
     items.push({ kind: 'Section', label, sub: '', run: () => setTab(k) }));
-  if (serversAvailable()) {
+  if (!isGuest() && serversAvailable()) {
     items.push({ kind: 'Section', label: 'Servers', sub: 'Senate', run: () => { setTab('senate'); setSenateTab('servers'); } });
   }
   return items;
@@ -7314,7 +7521,14 @@ const favorites = window.LyraFavorites({
     if (entry) rows.push({item_type:type,item_id:id,created_at:entry.created_at});
     S.board.favorites = B.favoriteRows(rows,'all');
   },
-  api: (method,path,data) => api(method,'/api/v1' + path,data),
+  visible: f => {
+    if (!isGuest()) return true;
+    const projects = S.board?.projects || [];
+    if (f.item_type === 'project') return projects.some(p => p.id === f.item_id && p.conversation_id);
+    const cid = f.item.conversation_id;
+    return projects.some(p => p.conversation_id === cid || p.tasks.some(t => t.conversation_id === cid));
+  },
+  api: (method,path,data) => api(method, passiveRead('/api/v1' + path, method === 'GET'), data),
   error: message => toast(message,'bad'),
   tile: (type,item) => type === 'project' ? projectAvatar({...item,name:item.title},'sm') :
     type === 'message' ? avatar(item.sender,'sm') : null,

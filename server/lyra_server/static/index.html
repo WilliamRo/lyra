@@ -37,13 +37,24 @@
     <div class="login-layout">
       <form id="login-form" class="login-card" autocomplete="on">
         <div class="login-brand"><span class="logo-slot" data-size="52"></span><h1 class="wordmark">Lyra</h1></div>
-        <p class="muted">Sign in to the board.</p>
-        <label>Username <input id="login-user" name="username" autocomplete="username" spellcheck="false" required></label>
-        <label>Password <input id="login-pass" name="password" type="password" autocomplete="current-password" required></label>
-        <label class="check"><input id="login-remember" type="checkbox"> Remember me for 30 days</label>
-        <button type="submit" class="primary solid">Sign in</button>
-        <a href="/guest">Guest sign-in or invitation</a>
-        <p id="login-error" class="error" role="alert"></p>
+        <div class="seg login-as" role="radiogroup" aria-label="Sign in as">
+          <button type="button" class="seg-btn" role="radio" data-login-role="owner" aria-checked="true">Owner</button>
+          <button type="button" class="seg-btn" role="radio" data-login-role="guest" aria-checked="false" tabindex="-1">Guest</button>
+        </div>
+        <p id="login-sub" class="muted">Sign in to the board.</p>
+        <p id="login-notice" role="status" hidden></p>
+        <label id="login-code-field" hidden><span>Invite code</span><input id="login-code" name="code" autocomplete="one-time-code" spellcheck="false" disabled></label>
+        <label id="login-user-field"><span>Username</span><input id="login-user" name="username" autocomplete="username" spellcheck="false" required></label>
+        <label><span id="login-pass-label">Password</span><input id="login-pass" name="password" type="password" autocomplete="current-password" required>
+          <small id="login-pass-hint" class="muted" hidden>At least 10 characters.</small></label>
+        <label id="login-remember-field" class="check"><input id="login-remember" type="checkbox"> Remember me for 30 days</label>
+        <p id="login-error" role="alert" hidden></p>
+        <button id="login-submit" type="submit" class="primary solid">Sign in</button>
+        <div id="login-links" hidden>
+          <button type="button" class="link-btn" data-login-state="invite">Use an invite code</button>
+          <button type="button" class="link-btn" data-login-state="reset">Forgot password?</button>
+          <button type="button" class="link-btn" data-login-state="login" hidden>Back to guest sign-in</button>
+        </div>
         <div class="login-providers"><span class="muted">One board for your agents on</span><span id="login-providers" class="prov-row"></span></div>
       </form>
       <section id="selfhost" class="selfhost" aria-labelledby="selfhost-title">
@@ -61,7 +72,6 @@
 5. Verify the board URL answers, then guide me to sign in, create one-time invites, and connect AI agents across this machine or others (passing --ca-bundle if lyra-link needs a local CA) so I can manage tasks, machines, and usage on one board.
 6. Tell every agent connected to Lyra: when working on a task assigned on Lyra, never wait in a local CLI prompt or app dialog for a choice or confirmation; post it to the board as a lyra-questions card (choice, multi or text) so the Owner can answer there.</pre>
         <div class="selfhost-actions">
-          <a class="selfhost-link" href="https://github.com/WilliamRo/lyra" target="_blank" rel="noopener noreferrer">WilliamRo/lyra on GitHub</a>
           <span id="selfhost-status" class="selfhost-status" role="status" aria-live="polite"></span>
           <button id="selfhost-copy" type="button" class="primary selfhost-copy">Copy prompt</button>
         </div>
@@ -103,6 +113,7 @@
         </span>
         <span class="sr-only">Dark theme</span>
       </button>
+      <span id="guest-identity" class="me-chip" hidden></span>
       <button id="logout" type="button" class="ghost">Sign out</button>
     </header>
     <div id="conn-banner" class="conn-banner" role="status" aria-live="polite" hidden>
@@ -196,7 +207,7 @@
       </section>
 
       <section id="pane-guests" class="pane pane-admin scroll" data-pane="guests" aria-label="Guests">
-        <div class="admin-wrap"><h2>Guests</h2><div id="guest-admin-content"></div>
+        <div class="admin-wrap"><div id="guest-admin-content"></div>
           <p id="guest-admin-status" role="status"></p></div>
       </section>
       <section id="pane-senate" class="pane pane-admin scroll" data-pane="senate" aria-label="Senate">

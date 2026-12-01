@@ -706,6 +706,32 @@
     assert.eq(LB.questionsAnswered(q, [{ id: 9, reply_to: { id: 10 }, sender: { kind: 'owner' } }], 1), false, 'must come later');
   });
 
+  test('question card audience and the first structured answer are scoped to a single card', function () {
+    var spec = function (policy, title) {
+      return M.parseQuestions(JSON.stringify({ title: title || 'Schedule', can_answer: policy, questions: [{ label: 'When?' }] }));
+    };
+    var alice = { id: 7, kind: 'guest', handle: 'alice' }, bob = { id: 8, kind: 'guest', handle: 'bob' };
+    var owner = { id: 1, kind: 'owner' }, agent = { id: 2, kind: 'agent', handle: 'alice' };
+    var named = spec(['@ALICE', 'alice']);
+    assert.deep(named.can_answer, ['alice']);
+    [undefined, 'owner', null, {}, ['@Alice', false], ['bad handle'], []].forEach(function (policy) {
+      assert.eq(LB.canAnswerQuestions(spec(policy), alice, 1), false);
+      assert.eq(LB.canAnswerQuestions(spec(policy), owner, 1), true);
+    });
+    ['all','guests'].forEach(function (policy) {
+      assert.eq(LB.canAnswerQuestions(spec(policy), bob, 1), true);
+      assert.eq(LB.canAnswerQuestions(spec(policy), agent, 1), false);
+    });
+    assert.eq(LB.canAnswerQuestions(named, alice, 1), true);
+    assert.eq(LB.canAnswerQuestions(named, bob, 1), false);
+    var body = M.formatAnswers(named, M.initialAnswers(named)), card = { id: 9 };
+    var reply = function (id, sender, text) { return { id: id, sender: sender, body: text, reply_to: card }; };
+    var replies = [reply(10, owner, 'I will check.'), reply(11, bob, body), reply(14, owner, body), reply(12, alice, '@helper ' + body)];
+    assert.eq(LB.firstQuestionReply(card, replies, 1, named, M.readAnswers).reply.id, 12);
+    assert.eq(LB.questionsAnswered(card, replies, 1, spec(['alice'], 'Other card'), M.readAnswers), false);
+    assert.eq(M.readAnswers(named, 'Suggestion\n- **When?** Soon'), null);
+  });
+
   test('board: server filters, counts and form checks match the server rules', function () {
     var list = [
       { id: 1, slug: 'a', name: 'Aurora', status: 'active', city: 'Singapore', address: '203.0.113.10' },

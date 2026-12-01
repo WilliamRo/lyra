@@ -192,6 +192,42 @@ class SeededBoard:
       a.call('POST', f"/api/v1/deliveries/{got['lease_id']}/delivered", {})
     return got.get('message')
 
+  def seed_guests(self):
+    """Independent browser identities for the guest shell (all requests go through the real API)."""
+    owner = self.owner
+    projects = owner.call('GET', '/api/v1/projects')['projects']
+    project = next(p for p in projects if p['id'] == self.project_id)
+    other = next(p for p in projects if p['id'] != self.project_id)
+    task = owner.call('POST', f"/api/v1/projects/{other['id']}/tasks",
+                      {'title': 'Shared task only', 'assignee_ids': [self.ids['gem']]})['task']
+    grants = {'project_ids': [project['id']], 'task_ids': [task['id']]}
+    people = {}
+    for handle, scope in [('alice', grants), ('bob', grants), ('no-grants', {}), ('disabled-guest', {})]:
+      invite = owner.call('POST', '/api/v1/admin/guests/invites', {'label': handle, **scope})
+      guest = Http(self.base)
+      user = guest.call('POST', '/api/v1/auth/guest/signup',
+                        {'code': invite['code'], 'username': handle, 'password': PASSWORD})['user']
+      people[handle] = (guest, user)
+    owner.call('DELETE', '/api/v1/admin/guests/' + str(people['disabled-guest'][1]['principal_id']))
+    # Guest profile editing is outside this UI. Give the fixture its separate display names.
+    with self.app.db.tx() as conn:
+      for handle in ('alice', 'bob'):
+        conn.execute('UPDATE principals SET display_name=? WHERE id=?', (handle.title(), people[handle][1]['principal_id']))
+    endpoint = f'/api/v1/conversations/{self.task_conv}/messages'
+    for handle in ('alice', 'bob'):
+      people[handle][0].call('POST', endpoint, {'body': 'Checking in as ' + handle.title()})
+    cards = {}
+    for title, policy in [('C1', None), ('C2', 'guests'), ('C3', ['@Alice'])]:
+      spec = {'title': title, 'questions': [{'id': 'choice', 'label': 'Choose a time', 'type': 'choice',
+              'options': ['Today', 'Tomorrow']}, {'id': 'note', 'label': 'Any notes?'}]}
+      if policy is not None:
+        spec['can_answer'] = policy
+      result = self.agents['gem'].call('POST', endpoint, {'body': '```lyra-questions\n' + json.dumps(spec) + '\n```'})
+      cards[title] = result['message']['id']
+    invites = [owner.call('POST', '/api/v1/admin/guests/invites', {'label': name, **grants})
+               for name in ('Guest invitation A', 'Guest invitation B')]
+    return {'people': people, 'cards': cards, 'invites': invites, 'project': project, 'partial_project': other, 'task': task}
+
   def seed(self):
     o = self.owner
     pa = o.call('POST', '/api/v1/admin/pools', {'provider': 'anthropic', 'label': 'Claude Max', 'account_label': 'Lab workspace',
@@ -729,7 +765,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     conn = http.client.HTTPConnection('127.0.0.1', board.settings.port, timeout=120)
     headers = {k: v for k, v in self.headers.items() if k.lower() not in ('host', 'cookie', 'origin', 'connection')}
     headers['Host'] = f'127.0.0.1:{board.settings.port}'
-    headers['Cookie'] = board.owner.cookie
+    if self.browser_auth:
+      if self.headers.get('Cookie'):
+        headers['Cookie'] = self.headers['Cookie']
+    else:
+      headers['Cookie'] = board.owner.cookie
     if self.command not in ('GET', 'HEAD'):
       headers['Origin'] = board.base
     path = u.path + ('?' + query if query and not query.startswith('qa=') else '')
@@ -760,7 +800,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     self.send_response(resp.status)
     for k, v in resp.getheaders():
       kl = k.lower()
-      if kl in ('content-length', 'transfer-encoding', 'connection', 'set-cookie'):
+      if kl in ('content-length', 'transfer-encoding', 'connection') or (kl == 'set-cookie' and not self.browser_auth):
         continue
       self.send_header(k, v)
     if is_sse:
@@ -808,10 +848,10 @@ class _QuietServer(ThreadingHTTPServer):
 
 
 class QAProxy:
-  def __init__(self, board):
+  def __init__(self, board, *, browser_auth=False):
     self.qa = QAState()
     handler = type('BoundProxy', (_ProxyHandler,), {'board': board, 'sse': set(), 'sse_lock': threading.Lock(),
-                                                    'qa': self.qa})
+                                                    'qa': self.qa, 'browser_auth': browser_auth})
     self.httpd = _QuietServer(('127.0.0.1', 0), handler)
     self.base = f'http://127.0.0.1:{self.httpd.server_address[1]}'
     threading.Thread(target=self.httpd.serve_forever, daemon=True).start()

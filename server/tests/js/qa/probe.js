@@ -1738,7 +1738,7 @@
         ok(menu.hidden && document.activeElement === el, label + ': focus is back');
       };
       stays(q('.tab[data-tab="chats"]'), 'toolbar tab');
-      stays(q('.seg-btn'), 'sidebar control');
+      stays(q('#pane-agents .seg-btn'), 'sidebar control');
       stays(q('#messages .msg-foot button'), 'message action button');
       const body = q('#compose-body');
       typeIn(body, 'draft');
@@ -1817,12 +1817,12 @@
       ok(n2.value === 'Rebase after the freeze' && document.activeElement === n2 && n2.selectionStart === 6, 'value, focus and caret kept');
       ok(qa('.md-q-opt[aria-checked="true"]', again).map((b) => b.textContent).join() === 'release/2.1,Unit tests,Lint', 'picks kept');
     });
-    await step('question cards: Submit replies to the question with a Markdown summary; the card turns Submitted', async () => {
+    await step('question cards: Submit replies to the question with a Markdown summary; the card shows the confirmed answer', async () => {
       const card = q('#messages .md-q.is-active');
       const qid = Number(card.closest('[data-msg-id]').dataset.msgId);
       q('.md-q-submit', card).click();
-      const done = await until(() => q('#messages .md-q.is-submitted'), 5000, 'submitted');
-      ok(q('.md-q-state', done).textContent === 'Submitted', 'state');
+      const done = await until(() => q(`#messages [data-msg-id="${qid}"] .md-q.is-answered`), 5000, 'confirmed answer');
+      ok(q('.md-q-state', done).textContent === 'Answered', 'state');
       ok(qa('.md-q-answer', done).map((a) => a.textContent).join('|') === 'release/2.1|Unit tests, Lint|Rebase after the freeze', 'summary');
       const msgs = (await api('GET', `/api/v1/conversations/${convId('Codex')}/messages?limit=300`)).data.messages;
       const reply = msgs.filter((m) => m.reply_to && m.reply_to.id === qid).pop();
@@ -2056,7 +2056,7 @@
       ok(document.activeElement === q('.md-q-other', card) && !q('.md-q-other', card).hidden, 'Other opens its input');
       typeIn(q('.md-q-other', card), 'Monthly digest');
       q('.md-q-submit', card).click();
-      await until(() => q('#messages .md-q.is-submitted'), 5000, 'submitted');
+      await until(() => q(`#messages [data-msg-id="${qid}"] .md-q.is-answered`), 5000, 'confirmed answer');
       const msgs = (await api('GET', `/api/v1/conversations/${q('.conv-row.active').dataset.convId}/messages?limit=300`)).data.messages;
       const reply = msgs.filter((m) => m.reply_to && String(m.reply_to.id) === qid).pop();
       ok(reply && reply.body.indexOf('@gem **Answers: CSP rollout**\n- **Where should the new policy apply first?** Staging\n'
