@@ -1017,7 +1017,7 @@ function invalidate(flags) {
 
 // --- SSE: cursor seeded from /board, reset reloads, tick watchdog, reconnect banner --------
 
-const EVENT_TYPES = ['favorite', 'presence', 'principal', 'invite', 'pool', 'host', 'project', 'message', 'message_state',
+const EVENT_TYPES = ['favorite', 'presence', 'principal', 'guest_scope', 'invite', 'pool', 'host', 'project', 'message', 'message_state',
   'message_progress', 'reaction', 'question', 'conversation', 'server', 'role_policy', 'role_badge', 'reset', 'tick'];
 
 function stopEvents() {
@@ -1170,6 +1170,10 @@ function onEvent(type, ev) {
     case 'reaction': onReactionEvent(d); break;           // one message's pills; the board is unchanged
     case 'project': invalidate({ board: true }); historyEvent(d); break;   // cards, and an open task timeline
     case 'conversation': invalidate({ convs: true }); break;
+    case 'guest_scope':
+      invalidate({ convs: true });
+      if (!isGuest() && currentTab() === 'guests') window.LyraGuestAdmin.refresh();
+      break;
     case 'principal':
       invalidate({ board: true, convs: true });   // names and avatars show everywhere
       if (TH.taskId != null && $('task-history-dialog').open) {

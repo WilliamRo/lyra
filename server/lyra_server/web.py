@@ -164,6 +164,11 @@ def h_guest_disable(ctx, guest_id):
   return ctx.app.disable_guest(int(guest_id))
 
 
+@route('POST', r'/api/v1/admin/guests/(\d+)/enable', ADMIN_API)
+def h_guest_enable(ctx, guest_id):
+  return ctx.app.enable_guest(int(guest_id))
+
+
 @route('GET', r'/api/v1/auth/me', BROWSER)
 def h_me(ctx):
   return {'user': ctx.app._user_view(ctx.user)}

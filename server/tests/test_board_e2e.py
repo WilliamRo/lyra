@@ -508,6 +508,108 @@ class WiredBoardTests(unittest.TestCase):
       finally:
         c.close()
 
+  def test_disabled_guest_disclosure_and_actions(self):
+    people = self.board.seed_guests()['people']
+    api = '/api/v1/admin/guests/'
+    owner = self.board.owner
+    def account(name):
+      return api + str(people[name][1]['principal_id'])
+    def row(name):
+      return f'[data-guest-id="{people[name][1]["principal_id"]}"]'
+    for width, height in ((1440, 900), (390, 844)):
+      for theme in ('light', 'dark'):
+        with self.subTest(width=width, theme=theme):
+          for name in ('alice', 'bob'):
+            owner.call('POST', account(name) + '/enable', {})
+          for name in ('no-grants', 'disabled-guest'):
+            owner.call('DELETE', account(name))
+          c = Chrome().open_page(width, height, mobile=width < 960)
+          try:
+            c.send('Emulation.setEmulatedMedia', {'features':[{'name':'prefers-color-scheme','value':theme}]})
+            c.navigate(self.proxy.base)
+            c.wait_for("!!document.querySelector('#roster .agent')")
+            self.board_click(c, '[data-tab=guests]')
+            c.wait_for("document.querySelector('.guest-disclosure')?.getAttribute('aria-label')==='Show disabled accounts, 2'")
+            c.eval("window.confirm=()=>true")
+            def capture(state):
+              c.eval("document.querySelector('.guest-disclosure').closest('section').scrollIntoView({block:'start',behavior:'instant'})")
+              self.assertTrue(c.eval('document.documentElement.scrollWidth <= innerWidth+1'))
+              output = os.environ.get('LYRA_QA_SHOTS')
+              if output:
+                Path(output).mkdir(exist_ok=True, parents=True)
+                c.screenshot(str(Path(output) / f'dg-{state}-{width}-{theme}.png'))
+            c.eval("document.querySelector('.guest-disclosure').scrollIntoView({block:'center'})")
+            capture('collapsed')
+            self.assertEqual(c.eval("document.querySelector('.guest-disclosure').offsetHeight"), 44 if width < 960 else 38)
+            c.eval("document.querySelector('.guest-disclosure').focus()")
+            self.press(c, 'Enter', 'Enter', 13, '\r')
+            c.wait_for("document.activeElement.getAttribute('aria-expanded')==='true'")
+            self.assertEqual(c.eval("document.querySelectorAll('#guest-disabled-list button').length"), 2)
+            self.assertIn('Disabled today', c.eval("document.querySelector('#guest-disabled-list').innerText"))
+            capture('expanded')
+            self.press(c, ' ', 'Space', 32, ' ')
+            c.wait_for("document.activeElement.getAttribute('aria-expanded')==='false'")
+            self.board_click(c, row('bob') + ' .danger')
+            c.wait_for("document.activeElement.classList.contains('guest-disclosure') && document.activeElement.getAttribute('aria-label')==='Show disabled accounts, 3'")
+            self.assertEqual(c.eval("document.querySelector('#guest-admin-status').textContent"),
+                             'bob disabled. The account is under disabled accounts.')
+            capture('disable')
+            self.board_click(c, '.guest-disclosure')
+            self.board_click(c, '[aria-label="Re-enable bob"]')
+            c.wait_for(f"document.activeElement.matches('{row('bob')} .guest-edit')")
+            self.assertEqual(c.eval("document.querySelector('#guest-admin-status').textContent"), 'bob re-enabled. They can sign in again.')
+            self.assertEqual(c.eval("document.querySelector('.guest-disclosure').getAttribute('aria-label')"), 'Hide disabled accounts, 2')
+            for name in ('alice', 'bob'):
+              self.board_click(c, row(name) + ' .danger')
+              c.wait_for("!!document.querySelector(" + json.dumps(f'[aria-label="Re-enable {name}"]') + ")")
+            self.board_click(c, '.guest-disclosure')
+            self.assertIn('No active guest accounts.', c.eval("document.querySelector('#guest-admin-content').innerText"))
+            capture('empty')
+            for name in people:
+              owner.call('POST', account(name) + '/enable', {})
+            c.wait_for("!document.querySelector('.guest-disclosure')", timeout=10)
+            self.assertEqual(c.console_problems(), [])
+          finally:
+            c.close()
+
+  def test_guest_disclosure_empty_and_handle_taken(self):
+    c = Chrome().open_page(390, 844, mobile=True)
+    self.addCleanup(c.close)
+    c.navigate(self.proxy.base)
+    c.wait_for("!!document.querySelector('#roster .agent')")
+    self.board_click(c, '[data-tab=guests]')
+    c.wait_for("document.querySelector('#guest-admin-content').innerText.includes('No guest accounts yet.')")
+    self.assertFalse(c.eval("!!document.querySelector('.guest-disclosure')"))
+    self.board.seed_guests()
+    self.board.join('disabled-guest', 'Replacement', 'qa-host', 'test')
+    c.wait_for("!!document.querySelector('.guest-disclosure')")
+    self.board_click(c, '.guest-disclosure')
+    self.board_click(c, '[aria-label="Re-enable disabled-guest"]')
+    c.wait_for("document.querySelector('#guest-admin-status').textContent.includes('the name disabled-guest is now in use.')")
+    self.assertEqual(c.eval("document.querySelector('.guest-disclosure').getAttribute('aria-label')"),
+                     'Hide disabled accounts, 1')
+    self.assertEqual(c.eval("document.querySelector('#guest-disabled-list .pill').textContent"), 'Disabled')
+
+  def test_passive_guest_scope_keeps_owner_draft_and_focus(self):
+    people = self.board.seed_guests()['people']
+    tabs = []
+    for _ in range(2):
+      c = Chrome().open_page(1440, 900)
+      self.addCleanup(c.close)
+      c.navigate(self.proxy.base)
+      c.wait_for("!!document.querySelector('#roster .agent')")
+      self.board_click(c, '[data-tab=guests]')
+      c.wait_for("!!document.querySelector('.guest-disclosure')")
+      tabs.append(c)
+    acting, watching = tabs
+    watching.eval("const name=document.querySelector('.guest-fields input'); name.focus(); name.value='Unsent invitation'")
+    acting.eval('window.confirm=()=>true')
+    pid = people['bob'][1]['principal_id']
+    self.board_click(acting, f'[data-guest-id="{pid}"] .danger')
+    watching.wait_for("document.querySelector('.guest-disclosure')?.getAttribute('aria-label')==='Show disabled accounts, 2'", timeout=10)
+    self.assertEqual(watching.eval("document.activeElement.value"), 'Unsent invitation')
+    self.assertEqual(watching.eval("document.querySelector('#guest-admin-status').textContent"), '')
+
   def test_guests_admin_grant_lifecycle(self):
     fixture=self.board.seed_guests()
     proxy=QAProxy(self.board,browser_auth=True)

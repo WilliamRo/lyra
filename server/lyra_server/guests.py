@@ -1,5 +1,7 @@
 """Owner-issued guest invitations, assignments and account recovery."""
 
+import sqlite3
+
 from . import security
 from .accounts import PASSWORD_MIN
 from .db import loads
@@ -223,8 +225,10 @@ class GuestsMixin:
   def guest_accounts(self):
     with self.db.lock:
       rows = self.db.all(
-        'SELECT i.id AS invite_id,i.label,i.created_at,i.expires_at,i.redeemed_at,i.guest_id,u.username,u.status '
-        'FROM guest_invites i LEFT JOIN users u ON u.principal_id=i.guest_id ORDER BY i.id DESC')
+        'SELECT i.id AS invite_id,i.label,i.created_at,i.expires_at,i.redeemed_at,i.guest_id,u.username,u.status, '
+        "CASE WHEN u.status='disabled' THEN p.revoked_at END AS disabled_at "
+        'FROM guest_invites i LEFT JOIN users u ON u.principal_id=i.guest_id '
+        'LEFT JOIN principals p ON p.id=i.guest_id ORDER BY i.id DESC')
       items = {r['invite_id']: {**dict(r), 'project_ids': [], 'task_ids': []} for r in rows}
       for table, column in (('guest_projects', 'project_id'), ('guest_tasks', 'task_id')):
         for r in self.db.all(f'SELECT invite_id,{column} FROM {table} ORDER BY invite_id,{column}'):
@@ -268,6 +272,27 @@ class GuestsMixin:
       self.events.append(c, 'guest_scope', guest_id=guest_id)
     self.events.notify()
     return {'disabled': True}
+
+  def enable_guest(self, guest_id):
+    with self.db.tx() as c:
+      guest = c.execute("SELECT u.id,u.status,p.handle FROM users u JOIN principals p ON p.id=u.principal_id "
+                        "WHERE u.principal_id=? AND u.role='guest'", (guest_id,)).fetchone()
+      if not guest:
+        raise ApiError(404, 'no_guest', 'unknown guest')
+      if guest['status'] == 'active':
+        return {'enabled': True}
+      conflict = ApiError(409, 'handle_taken', 'the guest handle is already in use')
+      if c.execute("SELECT 1 FROM principals WHERE handle=? COLLATE NOCASE AND status='admitted' AND id!=?",
+                   (guest['handle'], guest_id)).fetchone():
+        raise conflict
+      try:
+        c.execute("UPDATE principals SET status='admitted',revoked_at=NULL WHERE id=?", (guest_id,))
+      except sqlite3.IntegrityError as exc:
+        raise conflict from exc
+      c.execute("UPDATE users SET status='active' WHERE id=?", (guest['id'],))
+      self.events.append(c, 'guest_scope', guest_id=guest_id)
+    self.events.notify()
+    return {'enabled': True}
 
   def redeem_guest_code(self, data, client_ip, reset=False):
     keys = [f'guest-code-ip:{client_ip}']

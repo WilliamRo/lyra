@@ -11,6 +11,17 @@ window.LyraGuestAdmin = (() => {
     cancelled: 'Cancelled',
   };
   let revision = 0;
+  let disabledExpanded = false;
+  let refreshAccounts = null;
+
+  function disabledDate(seconds) {
+    if (seconds == null) return '';
+    const date = new Date(seconds * 1000), today = new Date(), yesterday = new Date(today);
+    yesterday.setDate(today.getDate() - 1);
+    if (date.toDateString() === today.toDateString()) return 'Disabled today';
+    if (date.toDateString() === yesterday.toDateString()) return 'Disabled yesterday';
+    return 'Disabled ' + date.toLocaleDateString('en-GB', {day: 'numeric', month: 'short'});
+  }
   function el(tag, text, cls) {
     const node = document.createElement(tag);
     if (cls) node.className = cls;
@@ -369,9 +380,11 @@ window.LyraGuestAdmin = (() => {
       return n ? [p.name + ': ' + plural(n, 'task')] : [];
     }).join(', ') || 'No access';
   }
-  function clear() { revision++; root().replaceChildren(); status().replaceChildren(); }
+  function clear() { revision++; refreshAccounts = null; disabledExpanded = false; root().replaceChildren(); status().replaceChildren(); }
   async function open(api, projects, issued) {
     const rev = ++revision, base = '/api/v1/admin/guests';
+    let changedWhileLoading = false;
+    refreshAccounts = () => { changedWhileLoading = true; };
     let data;
     try { data = await api('GET', base); }
     catch (e) { if (rev === revision) status().textContent = e.message; return; }
@@ -381,15 +394,20 @@ window.LyraGuestAdmin = (() => {
     const accounts = section('Guest accounts');
     root().replaceChildren(invite, invites, accounts);
     status().replaceChildren();
-    async function apply(b, method, suffix, body, success, issuedFor) {
+    async function apply(b, method, suffix, body, success, issuedFor, after, conflictMessage) {
       b.disabled = true;
       try {
         const result = await api(method, base + suffix, body);
         if (revision !== rev) return;
         const next = rev + 1;
         await open(api, projects, result.code ? { ...result, ...issuedFor } : null);
-        if (revision === next && !result.code) status().textContent = success;
-      } catch (e) { if (revision === rev) status().textContent = e.message; }
+        if (revision === next && !result.code) {
+          status().textContent = success;
+          if (after && !root().closest('[hidden]')) after();
+        }
+      } catch (e) {
+        if (revision === rev) status().textContent = conflictMessage && e.data?.error === 'handle_taken' ? conflictMessage : e.message;
+      }
       finally { b.disabled = false; }
     }
     function showCode(container) {
@@ -437,18 +455,45 @@ window.LyraGuestAdmin = (() => {
       row.append(details, expiry, cancel); invites.append(row);
     }
     if (!pending.length) invites.append(el('p', 'No open invites.', 'muted'));
-    const orderedGuests = [...data.guests].sort((a, b) => Number(b.status === 'active') - Number(a.status === 'active'));
-    for (const g of orderedGuests) {
-      const row = el('div', null, 'list-row'), details = el('div', null, 'grow');
+    const activeList = el('div');
+    const empty = el('p', null, 'muted');
+    const group = el('div');
+    group.id = 'guest-disabled-list';
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-label', 'Disabled accounts');
+    let guests = data.guests;
+    const toggle = button('', 'guest-disclosure', () => {
+      disabledExpanded = !disabledExpanded;
+      renderAccounts();
+    });
+    const chevron = el('span', null, 'guest-disclosure-chevron');
+    chevron.setAttribute('aria-hidden', 'true');
+    chevron.append(icon('chevron', 12));
+    const toggleLabel = el('span'), count = el('span', null, 'conv-group-count');
+    count.setAttribute('aria-hidden', 'true');
+    toggle.setAttribute('aria-controls', group.id);
+    toggle.append(chevron, toggleLabel, count);
+    accounts.append(activeList, empty);
+
+    function guestRow(g) {
+      const active = g.status === 'active';
+      const row = el('div', null, 'list-row' + (active ? '' : ' is-disabled')), details = el('div', null, 'grow');
       details.append(el('strong', g.username), el('div', accessSummary(g, projects), 'muted'));
       row.dataset.guestId = g.guest_id;
-      const active = g.status === 'active';
       row.append(avatar({ display_name:g.username }, 'sm'), details, el('span', active ? 'Active' : 'Disabled', active ? 'pill ok' : 'pill'));
-      accounts.append(row);
-      if (!active) continue;
-      const edit = button('Edit access', 'ghost', () => {
+      if (!active) {
+        if (g.disabled_at != null) details.append(el('div', disabledDate(g.disabled_at), 'muted'));
+        const enable = button('Re-enable', 'ghost', () => apply(enable, 'POST', '/' + g.guest_id + '/enable', {},
+          g.username + ' re-enabled. They can sign in again.', null, () => {
+            root().querySelector(`[data-guest-id="${g.guest_id}"] .guest-edit`)?.focus();
+          }, g.username + " can't be re-enabled: the name " + g.username + " is now in use."));
+        enable.setAttribute('aria-label', 'Re-enable ' + g.username);
+        row.append(enable);
+        return row;
+      }
+      const edit = button('Edit access', 'ghost guest-edit', () => {
         if (editor.childElementCount) { editor.replaceChildren(); edit.setAttribute('aria-expanded','false'); return; }
-        const picker = assignments(projects, g);
+        const picker = assignments(projects, guests.find(person => person.guest_id === g.guest_id) || g);
         const cancel = button('Cancel', 'quiet', () => { editor.replaceChildren(); edit.setAttribute('aria-expanded','false'); edit.focus(); });
         const save = button('Save access', 'primary', () => apply(save,'PATCH','/' + g.guest_id,picker.value(),'Access saved.'));
         editor.append(picker.field, cancel, save); edit.setAttribute('aria-expanded','true'); picker.field.querySelector('input').focus();
@@ -457,13 +502,73 @@ window.LyraGuestAdmin = (() => {
       const reset = button('Reset code', 'ghost', () => apply(reset,'POST','/' + g.guest_id + '/reset',{},'', {reset:true,label:g.username}));
       const disable = button('Disable', 'danger', () => {
         if (window.confirm('Disable ' + g.username + '? Their guest sessions will end.'))
-          apply(disable,'DELETE','/' + g.guest_id,undefined,'Account disabled.');
+          apply(disable, 'DELETE', '/' + g.guest_id, undefined,
+            g.username + ' disabled. The account is under disabled accounts.', null, () => {
+              const target = root().querySelector('.guest-disclosure');
+              if (target) { target.focus(); target.classList.add('is-jump-target'); }
+            });
       });
       const editor = el('div', null, 'guest-access-editor');
       row.append(edit, reset, disable, editor);
+      return row;
     }
-    if (!data.guests.length) accounts.append(el('p','No guest accounts yet.', 'muted'));
+
+    function syncRows(list, items) {
+      const rows = new Map(Array.from(list.children, node => [node.dataset.guestId, node]));
+      const ids = new Set(items.map(g => String(g.guest_id)));
+      for (const [id, row] of rows) {
+        if (!ids.has(id)) row.remove();
+      }
+      items.forEach((g, index) => {
+        let row = rows.get(String(g.guest_id));
+        if (!row) row = guestRow(g);
+        else {
+          row.querySelector('.grow .muted').textContent = accessSummary(g, projects);
+          if (g.status === 'disabled' && g.disabled_at != null) {
+            const details = row.querySelector('.grow');
+            if (details.children.length < 3) details.append(el('div', null, 'muted'));
+            details.lastElementChild.textContent = disabledDate(g.disabled_at);
+          }
+        }
+        if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+      });
+    }
+
+    function renderAccounts() {
+      const active = guests.filter(g => g.status === 'active');
+      const disabled = guests.filter(g => g.status === 'disabled')
+        .sort((a, b) => (b.disabled_at ?? -Infinity) - (a.disabled_at ?? -Infinity));
+      syncRows(activeList, active);
+      empty.hidden = active.length > 0;
+      empty.textContent = disabled.length ? 'No active guest accounts.' : 'No guest accounts yet.';
+      if (disabled.length) {
+        if (!toggle.isConnected) accounts.append(toggle, group);
+        toggleLabel.textContent = disabledExpanded ? 'Hide disabled accounts' : 'Show disabled accounts';
+        count.textContent = disabled.length;
+        toggle.setAttribute('aria-label', toggleLabel.textContent + ', ' + disabled.length);
+        toggle.setAttribute('aria-expanded', String(disabledExpanded));
+        group.hidden = !disabledExpanded;
+      } else {
+        disabledExpanded = false;
+        toggle.remove();
+        group.remove();
+      }
+      syncRows(group, disabledExpanded ? disabled : []);
+    }
+
+    let read = 0;
+    refreshAccounts = async () => {
+      const seq = ++read;
+      try {
+        const latest = await api('GET', base);
+        if (rev !== revision || seq !== read) return;
+        guests = latest.guests;
+        renderAccounts();
+      } catch (_e) { /* Keep the current view until the next refresh. */ }
+    };
+    renderAccounts();
+    if (changedWhileLoading) refreshAccounts();
     if (issued) showCode(issued.reset ? accounts : invite);
   }
-  return { open, clear };
+  return { open, clear, refresh() { if (refreshAccounts) refreshAccounts(); } };
 })();

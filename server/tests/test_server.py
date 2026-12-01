@@ -428,6 +428,78 @@ class GuestAccountTests(ServerCase):
     self.assertEqual(second.call('POST', self.auth + '/login', {**login, 'password': new_pw})[0], 401)
     self.assertEqual(owner.call('GET', '/api/v1/auth/me')[1]['user']['role'], 'admin')
 
+  def reactivation_fixture(self, name, **grants):
+    owner = self.owner()
+    guest = Client(self.base)
+    st, data = self.signup(guest, self.invite(owner, **grants), name)
+    self.assertEqual(st, 200, data)
+    pid = data['user']['principal_id']
+    return owner, guest, f'{self.admin}/{pid}', pid
+
+  def test_enable_accepts_old_password_with_current_grants(self):
+    agent = self.agent(self.owner(), 'enable-member')
+    project = self.owner().call('POST', '/api/v1/projects', {'name': 'Enabled scope', 'member_ids': [agent.pid]})[1]['project']
+    owner, guest, path, pid = self.reactivation_fixture('enable-grants')
+    self.assertEqual(owner.call('DELETE', path)[0], 200)
+    self.assertEqual(owner.call('PATCH', path, {'project_ids': [project['id']]})[0], 200)
+    self.assertEqual(owner.call('POST', path + '/enable', {}), (200, {'enabled': True}))
+    self.assertEqual(guest.call('POST', self.auth + '/login', {'username':'enable-grants','password':PASSWORD})[0], 200)
+    row = next(g for g in owner.call('GET', self.admin)[1]['guests'] if g['guest_id'] == pid)
+    self.assertEqual(row['project_ids'], [project['id']])
+
+  def test_enable_keeps_old_sessions_and_reset_codes_revoked(self):
+    owner, guest, path, _ = self.reactivation_fixture('enable-sessions')
+    code = owner.call('POST', path + '/reset', {})[1]['code']
+    self.assertEqual(owner.call('DELETE', path)[0], 200)
+    self.assertEqual(owner.call('POST', path + '/enable', {})[0], 200)
+    self.assertEqual(guest.call('GET', '/api/v1/auth/me')[0], 401)
+    self.assertEqual(guest.call('POST', self.auth + '/reset', {'code':code,'password':PASSWORD})[0], 400)
+    self.assertEqual(owner.call('POST', path + '/reset', {})[0], 200)
+
+  def test_disable_time_resets_on_enable(self):
+    owner, _, path, pid = self.reactivation_fixture('enable-date')
+    def disabled_at():
+      return next(g['disabled_at'] for g in owner.call('GET', self.admin)[1]['guests'] if g['guest_id'] == pid)
+    self.assertIsNone(disabled_at())
+    self.assertEqual(owner.call('DELETE', path)[0], 200)
+    first = disabled_at()
+    self.assertEqual(first, self.clock())
+    self.assertEqual(owner.call('POST', path + '/enable', {})[0], 200)
+    self.assertIsNone(disabled_at())
+    self.assertIsNone(self.app.db.one('SELECT revoked_at FROM principals WHERE id=?', (pid,))[0])
+    self.clock.advance(1)
+    self.assertEqual(owner.call('DELETE', path)[0], 200)
+    self.assertGreater(disabled_at(), first)
+
+  def test_enable_conflicting_admitted_handle_keeps_guest_disabled(self):
+    owner, _, path, pid = self.reactivation_fixture('enable-conflict')
+    self.assertEqual(owner.call('DELETE', path)[0], 200)
+    agent = self.agent(owner, 'enable-conflict')
+    # Include legacy mixed-case handles in the check, beyond the case-sensitive unique index.
+    with self.app.db.tx() as c:
+      c.execute('UPDATE principals SET handle=upper(handle) WHERE id=?', (agent.pid,))
+    st, data = owner.call('POST', path + '/enable', {})
+    self.assertEqual((st, data['error']), (409, 'handle_taken'))
+    self.assertEqual(self.app.db.one('SELECT status FROM users WHERE principal_id=?', (pid,))[0], 'disabled')
+    self.assertEqual(self.app.db.one('SELECT status FROM principals WHERE id=?', (pid,))[0], 'revoked')
+
+  def test_enable_emits_guest_scope_once(self):
+    owner, _, path, pid = self.reactivation_fixture('enable-event')
+    self.assertEqual(owner.call('DELETE', path)[0], 200)
+    before = self.app.events.latest_id()
+    for _ in range(2):
+      self.assertEqual(owner.call('POST', path + '/enable', {}), (200, {'enabled': True}))
+    events = self.app.db.all('SELECT type,payload FROM events WHERE id>?', (before,))
+    self.assertEqual([(e['type'], json.loads(e['payload'])['guest_id']) for e in events], [('guest_scope', pid)])
+
+  def test_enable_accepts_only_owner_requests_for_guest_ids(self):
+    owner, guest, path, _ = self.reactivation_fixture('enable-audience')
+    agent = self.agent(owner, 'enable-nonguest')
+    self.assertEqual(guest.call('POST', path + '/enable', {})[0], 403)
+    for pid in (agent.pid, owner.call('GET', '/api/v1/auth/me')[1]['user']['principal_id']):
+      st, data = owner.call('POST', f'{self.admin}/{pid}/enable', {})
+      self.assertEqual((st, data['error']), (404, 'no_guest'))
+
   def test_expiration_throttle_and_origin(self):
     owner = self.owner()
     code = self.invite(owner, expires_at=self.clock() + 2)
