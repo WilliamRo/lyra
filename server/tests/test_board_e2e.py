@@ -1149,6 +1149,11 @@ class WiredBoardTests(unittest.TestCase):
   def test_blocked_desktop_two_chats_and_preference_sync(self):
     owner, agent = self.board.owner, self.board.agents['dario']
     a, b = self.board.project_conv, self.board.task_conv
+    # Task #67: an open card's "?" badge replaces the quiet dot (locked spec §4). Close the seeded
+    # "CSP rollout" card first, so this test keeps checking Task #50's dot on its own.
+    for q in owner.call('GET', '/api/v1/questions/open')['questions']:
+      if q['conversation_id'] in (a, b):
+        owner.call('POST', f"/api/v1/messages/{q['message_id']}/reply", {'body': 'Handled.'})
     for cid in (a, b):
       path = f'/api/v1/conversations/{cid}'
       owner.call('POST', path + '/read', {})
