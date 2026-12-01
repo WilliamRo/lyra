@@ -259,7 +259,7 @@ function renderBody(text, opts) {
 // Project people carry no kind, so tag every non-owner principal (an integer id); the right-click resolves it
 // against admitted agents. Project faces ('project-<id>', square) are never tagged: their rows keep their own menu.
 function tagAgentAvatar(el, p) {
-  if (!isGuest() && p && p.kind !== 'owner' && Number.isInteger(p.id) && el && el.setAttribute) el.setAttribute('data-agent-avatar-id', String(p.id));
+  if (!isGuest() && p && p.kind !== 'owner' && p.kind !== 'guest' && Number.isInteger(p.id) && el && el.setAttribute) el.setAttribute('data-agent-avatar-id', String(p.id));
   return el;
 }
 
@@ -415,6 +415,9 @@ function showLogin(ended = false) {
   S.pending.board = S.pending.convs = S.pending.conv = false;
   S.session.abort();
   S.session = new AbortController();
+  if ($('avatar-dialog').open) $('avatar-dialog').close();
+  AV.session += 1;
+  AV.target = AV.draft = null;
   endTaskHistory();                           // never left open over the sign-in card (it sits in the top layer)
   $('main').hidden = true;
   $('login').hidden = false;
@@ -425,6 +428,18 @@ function showLogin(ended = false) {
   }
 }
 
+function renderIdentityChip() {
+  const chip = $('guest-identity');
+  const face = viewer();
+  const hint = face.display_name + ', ' + face.kind + '. Change your avatar.';
+  chip.hidden = false;
+  chip.disabled = !S.board;
+  chip.setAttribute('aria-label', hint);
+  chip.dataset.tip = hint;
+  chip.replaceChildren(avatar(face, 'sm'), h('span', {class: 'me-name', text: face.display_name}));
+}
+$('guest-identity').addEventListener('click', () => startAvatarDialog('self', viewer()));
+
 async function boot() {
   try {
     const r = await api('GET', '/api/v1/auth/me');
@@ -434,12 +449,7 @@ async function boot() {
     store = isGuest() && MOD.store ? MOD.store.create(null, { namespace: 'guest-' + S.me.principal_id }) : ownerStore;
     $('qs-input').placeholder = isGuest() ? 'Jump to a chat, section or message…' : 'Jump to an agent, chat, section or message…';
     $('qs-input').setAttribute('aria-label', isGuest() ? 'Search conversations, sections and messages' : 'Search agents, conversations, sections and messages');
-    $('guest-identity').hidden = !isGuest();
-    if (isGuest()) {
-      const name = S.me.display_name || S.me.username;
-      $('guest-identity').setAttribute('aria-label', name + ', guest');
-      $('guest-identity').replaceChildren(avatar(S.me, 'xs'), h('span', { class: 'me-name', text: name }), h('span', { class: 'pill info', text: 'Guest' }));
-    }
+    renderIdentityChip();
     if (isGuest()) {
       const selectors = ['.tab-agents', '#tab-questions', '.tab[data-tab=senate]', '.tab[data-tab=guests]', '#pane-agents',
         '#pane-senate', '#pane-guests', '#sidebar-toggle', '#notifyToggle', '#notify-menu', '#notify-status', '#conv-menu', '#agent-menu',
@@ -827,6 +837,7 @@ async function loadBoard(passive = false) {
   if (seq <= v.committed) return false;
   v.committed = seq;
   S.board = board;
+  renderIdentityChip();
   if (Array.isArray(board.questions_open)) {
     if (!commitQuestions(questionSeq, board.questions_open, S.resync.pending)) board.questions_open = S.questions;
   }
@@ -2740,16 +2751,21 @@ function startAvatarDialog(kind, target) {
   const from = pending && pending.save ? pending.save
     : { name: project ? target.name : target.display_name, avatar: target.avatar };
   setAvatarDraft(from.name, from.avatar);
-  $('avatar-dialog-title').textContent = project ? 'Project avatar' : 'Edit name & avatar';
+  const self = kind === 'self';
+  const hideName = project || (self && target.kind === 'guest');
+  $('avatar-dialog-title').textContent = self ? 'Your avatar' : project ? 'Project avatar' : 'Edit name & avatar';
   $('avatar-dialog').classList.toggle('is-project', project);
-  $('av-name-field').hidden = project;
+  $('av-name-field').hidden = hideName;
+  $('av-name').disabled = hideName;
   $('av-image-note').textContent = avatarNote(pending);
-  $('av-preview-handle').textContent = project ? 'Project' : '@' + target.handle;
+  $('av-preview-handle').textContent = self
+    ? (target.kind === 'guest' ? 'Guest, seen by the owner and people in your shared chats' : 'Owner')
+    : project ? 'Project' : '@' + target.handle;
   $('av-error').textContent = '';
   $('av-file').value = '';
   renderAvatarDialog();
   $('avatar-dialog').showModal();
-  if (project) focusAvatarField($('av-icons'));
+  if (hideName) focusAvatarField($('av-icons'));
   else { $('av-name').focus(); $('av-name').select(); }
 }
 
@@ -2759,7 +2775,7 @@ function avatarDraftFace() {
   const t = AV.target;
   const d = AV.draft;
   return AV.kind === 'project' ? projectFace({ id: t.id, name: t.name, avatar: draftAvatar(d) })
-    : { id: t.id, handle: t.handle, role: t.role, display_name: d.name || t.display_name, avatar: draftAvatar(d) };
+    : { id: t.id, kind: t.kind, handle: t.handle, role: t.role, display_name: d.name || t.display_name, avatar: draftAvatar(d) };
 }
 
 // The swatches stay in the page while the draft changes: only their checked state, tab stop and face
@@ -2893,7 +2909,8 @@ $('av-file').addEventListener('change', async () => {
   $('av-image-note').textContent = 'Uploading…';
   renderAvatarDialog();
   try {
-    const r = await api('POST', `/api/v1/admin/${project ? 'projects' : 'principals'}/${a.id}/avatar`, file,
+    const url = AV.kind === 'self' ? '/api/v1/me/avatar' : `/api/v1/admin/${project ? 'projects' : 'principals'}/${a.id}/avatar`;
+    const r = await api('POST', url, file,
       { 'Content-Type': file.type });
     const av = r.avatar && typeof r.avatar === 'object' ? r.avatar
       : Object.assign({}, draftAvatar(avatarParts(avatarConfirmed(key, a).avatar)) || {}, { image: r.url });
@@ -2935,7 +2952,7 @@ $('avatar-form').addEventListener('submit', async (ev) => {
   // Compared with what the server last confirmed (AV_CONFIRMED), not with the object captured at open time.
   const base = avatarConfirmed(key, { name: project ? a.name : a.display_name, avatar: a.avatar });
   const body = {};
-  if (!project && name !== base.name) body.display_name = name;
+  if (!project && !(AV.kind === 'self' && a.kind === 'guest') && name !== base.name) body.display_name = name;
   const next = draftAvatar(d);
   if (JSON.stringify(next) !== JSON.stringify(draftAvatar(avatarParts(base.avatar)))) body.avatar = next;
   if (!Object.keys(body).length) { $('avatar-dialog').close(); return; }
@@ -2956,10 +2973,20 @@ $('avatar-form').addEventListener('submit', async (ev) => {
       applyProjectUpdate(a.id, { avatar: saved });
       toast(`Saved the ${name} avatar.`);
     } else {
-      await api('PATCH', `/api/v1/admin/principals/${a.id}`, body);
+      if (AV.kind === 'self') {
+        const patch = {};
+        if ('display_name' in body) patch.display_name = name;
+        const before = avatarParts(base.avatar);
+        for (const field of ['icon', 'color']) {
+          if (before[field] !== d[field]) patch[field] = next?.[field] ?? null;
+        }
+        if (before.image && !d.image) patch.image = null;
+        const result = await api('PATCH', '/api/v1/me/avatar', patch);
+        saved = result.avatar;
+      } else await api('PATCH', `/api/v1/admin/principals/${a.id}`, body);
       setAvatarPending(key, 'save', null);
       confirmAvatar(key, { name, avatar: saved });
-      applyPersonUpdate(a.id, Object.assign({}, body.display_name ? { display_name: name } : {}, 'avatar' in body ? { avatar: next } : {}));
+      applyPersonUpdate(a.id, Object.assign({}, body.display_name ? { display_name: name } : {}, 'avatar' in body ? { avatar: saved } : {}));
       toast(`Saved ${name}.`);
     }
     if (mine()) $('avatar-dialog').close();
@@ -2998,6 +3025,14 @@ function applyProjectUpdate(id, fields) {
 // One person changed (a save here, or a principal event): every place that shows them follows at once:
 // the sidebar card, conversation rows, the open thread's header, and messages already on screen.
 function applyPersonUpdate(id, fields) {
+  if (id === S.me?.principal_id) {
+    const profile = isGuest() ? S.board?.viewer : S.board?.owner;
+    if (profile) Object.assign(profile, fields);
+    Object.assign(S.me, fields);
+    renderIdentityChip();
+  }
+  const guestFace = S.board?.guest_faces?.find(p => p.id === id);
+  if (guestFace) Object.assign(guestFace, fields);
   const a = agentById(id);
   if (a) Object.assign(a, fields);
   const hp = TH.people.find((p) => p && p.id === id);
@@ -3007,14 +3042,16 @@ function applyPersonUpdate(id, fields) {
 
 // all: also redraw the sidebar and the list (a refresh has just drawn them itself).
 function applyPrincipals(all) {
-  const people = new Map(((S.board && S.board.agents) || []).map((a) => [a.id, a]));
+  const faces = [...(S.board?.agents || []), ...(S.board?.guest_faces || [])];
+  if (S.board?.owner) faces.push(S.board.owner);
+  const people = new Map(faces.map(p => [p.id, p]));
   let n = B.refreshPeople(S.msgs, people) + B.refreshPeople(S.optimistic, people);
   for (const c of S.convs) n += B.refreshPeople(c.members, people);
   if (S.conv) n += B.refreshPeople(S.conv.members, people);
   for (const entry of S.cache.values()) B.refreshPeople(entry.msgs, people);
   if (all) { renderAgents(); renderConvList(); syncOpenHistory(); }
   else if (n) renderConvList();
-  if (S.conv && (all || n)) { renderThreadHeader(); renderComposer(); }
+  if (S.conv && (all || n || isGuest())) { renderThreadHeader(); renderComposer(); }
   if (n && S.conv && S.msgsConvId === S.conv.id) renderMessages({ keep: true });
   return n;
 }
@@ -4398,6 +4435,9 @@ function renderThreadHeader() {
     const where = kind === 'task'
       ? [g.project ? `Task in ${g.project.name}` : 'Task chat', g.leader ? `led by ${g.leader.display_name}` : 'no leader']
       : ['Project chat', g.leader ? `managed by ${g.leader.display_name}` : 'no manager'];
+    const members = isGuest() && S.board?.owner
+      ? [Object.assign({kind: 'owner'}, S.board.owner), ...g.members] : g.members;
+    const memberNames = members.map(m => m.display_name + (m.kind === 'owner' ? ' (owner)' : '')).join(', ');
     head.classList.add('is-group');
     head.append(kind === 'project' ? projectAvatar(g.project || convProject(S.conv), 'md') : groupTile(kind),
       h('div', { class: 'conv-who' },
@@ -4405,9 +4445,9 @@ function renderThreadHeader() {
           h('span', { class: 'tag-group is-' + kind, text: groupKindLabel(kind) }),
           g.task ? h('span', { class: 'pill ' + taskStatusCls(g.task.status), text: stateLabel(TASK_STATES, g.task.status) }) : null),
         h('div', { class: 'who-sub', text: `${where.join(', ')}, ${n} member${n === 1 ? '' : 's'}` })),
-      !isGuest() ? notificationSelect(S.conv) : null,
-      MOD.av ? h('span', { class: 'group-stack', 'data-tip': g.members.map((m) => m.display_name).join(', ') },
-        avatarStack(g.members.slice(0, 5), 'sm')) : null, searchToggle());
+      ...(!isGuest() ? [notificationSelect(S.conv)] : []),
+      ...(MOD.av ? [h('span', { class: 'group-stack', 'data-tip': memberNames }, avatarStack(members, 'sm'))] : []),
+      searchToggle());
     return;
   }
   const a = recipientAgent();
@@ -4612,7 +4652,7 @@ function viewer() {
   const profile = isGuest() ? S.board?.viewer : S.board?.owner;
   return { id: me.principal_id ?? profile?.id, role: S.role, kind: isGuest() ? 'guest' : 'owner',
     handle: me.handle || profile?.handle || me.username,
-    display_name: profile?.display_name || me.display_name || me.username };
+    display_name: profile?.display_name || me.display_name || me.username, avatar: profile?.avatar };
 }
 
 function wishes(mid) {

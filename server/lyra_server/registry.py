@@ -744,6 +744,43 @@ class RegistryMixin:
     self.events.notify()
     return {'updated': True}
 
+  @staticmethod
+  def check_self_avatar_fields(principal, data):
+    if 'id' in data or 'principal_id' in data:
+      raise ApiError(422, 'invalid_target', 'the session selects the avatar')
+    if principal['kind'] == 'guest' and 'display_name' in data:
+      raise ApiError(403, 'name_locked', 'guest names are locked')
+    if set(data) - {'icon', 'color', 'image', 'display_name'}:
+      raise ApiError(422, 'bad_avatar', 'unknown avatar field')
+    if data.get('image') is not None:
+      raise ApiError(422, 'bad_avatar', 'upload a picture to set it')
+
+  def update_self_avatar(self, principal, data):
+    self.check_self_avatar_fields(principal, data)
+    pid = principal['id']
+    with self.db.tx() as c:
+      p = c.execute('SELECT avatar,display_name FROM principals WHERE id=?', (pid,)).fetchone()
+      name = p['display_name']
+      if 'display_name' in data:
+        raw = data['display_name']
+        if (not isinstance(raw, str) or not 1 <= len(raw.strip()) <= 64
+            or any(unicodedata.category(ch) == 'Cc' for ch in raw)):
+          raise ApiError(422, 'bad_name', 'use 1 to 64 characters without control characters')
+        name = raw.strip()
+      old = loads(p['avatar'])
+      avatar = dict(old) if isinstance(old, dict) else ({'icon': old} if old else {})
+      for key in ('icon', 'color', 'image'):
+        if key in data:
+          if data[key] is None:
+            avatar.pop(key, None)
+          else:
+            avatar[key] = data[key]
+      encoded = clean_avatar(avatar or None) if set(data) & {'icon', 'color', 'image'} else p['avatar']
+      c.execute('UPDATE principals SET display_name=?,avatar=? WHERE id=?', (name, encoded, pid))
+      self.events.append(c, 'principal', id=pid, action='updated')
+    self.events.notify()
+    return {'display_name': name, 'avatar': loads(encoded)}
+
   def upload_avatar(self, pid, data):
     """Store an avatar under <data_dir>/avatars/<sha256_16>.<ext> and point the principal at it.
 

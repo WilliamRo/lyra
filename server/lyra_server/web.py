@@ -174,6 +174,19 @@ def h_me(ctx):
   return {'user': ctx.app._user_view(ctx.user)}
 
 
+@route('PATCH', r'/api/v1/me/avatar', BROWSER)
+def h_self_avatar(ctx):
+  return ctx.app.update_self_avatar(ctx.principal, ctx.body())
+
+
+@route('POST', r'/api/v1/me/avatar', BROWSER)
+def h_self_picture(ctx):
+  if ctx.h.headers.get_content_type() == 'application/json':
+    ctx.app.check_self_avatar_fields(ctx.principal, ctx.body())
+    raise ApiError(415, 'unsupported_media_type', 'expected an image body')
+  return ctx.app.upload_avatar(ctx.principal['id'], ctx.read_bytes(ctx.settings.max_avatar_bytes, 'avatar_too_large'))
+
+
 @route('GET', r'/api/v1/board', BROWSER)
 def h_board(ctx):
   board = ctx.app.guest_board(ctx.principal) if ctx.is_guest else ctx.app.board()

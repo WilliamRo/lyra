@@ -200,6 +200,7 @@ class Lyra(FavoritesMixin, QuestionsMixin, AccountsMixin, GuestsMixin, RegistryM
       now = self.now()
       agents = self.db.all("SELECT * FROM principals WHERE kind='agent' ORDER BY status, display_name")
       owner = self.owner_principal()
+      guest_faces = self.guest_faces()
       all_invites = self.list_invites()
       aliases = {r['host']: r['display_name'] for r in self.db.all('SELECT host, display_name FROM host_aliases')}
       agents = [self.agent_view(p) for p in agents]
@@ -233,7 +234,7 @@ class Lyra(FavoritesMixin, QuestionsMixin, AccountsMixin, GuestsMixin, RegistryM
       'owner': {'id': owner['id'], 'display_name': owner['display_name'], 'avatar': loads(owner['avatar'])} if owner else None,
       'consul': consuls[0] if consuls else None, 'consuls': consuls, 'senators': senators, 'role_policies': role_policies,
       'role_badges': role_badges,
-      'agents': agents, 'hosts': [hosts[key] for key in sorted(hosts)], 'projects': projects,
+      'guest_faces': guest_faces, 'agents': agents, 'hosts': [hosts[key] for key in sorted(hosts)], 'projects': projects,
       'invites': [i for i in all_invites if i['state'] == 'open'],
       'senate_invites': [i for i in all_invites if i.get('issued_by') and i['issued_by']['kind'] == 'agent'],
       'pools': pools,

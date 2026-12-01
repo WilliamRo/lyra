@@ -569,8 +569,8 @@ class GuestAccountTests(ServerCase):
     board = fetch('/board')
     self.assertEqual(board['projects'], fetch('/projects')['projects'])
     self.assertEqual(board['conversations'], fetch('/conversations')['conversations'])
-    self.assertEqual(board['viewer'], {'principal_id': guest_id, 'display_name': 'task-reader', 'handle': 'task-reader', 'role': 'guest'})
-    self.assertEqual(set(board), {'viewer','owner','agents','projects','conversations','settings','favorites','questions_open','hosts','pools','needs','server_storage','last_event_id'})
+    self.assertEqual(board['viewer'], {'principal_id': guest_id, 'display_name': 'task-reader', 'handle': 'task-reader', 'role': 'guest', 'avatar': None})
+    self.assertEqual(set(board), {'viewer','owner','guest_faces','agents','projects','conversations','settings','favorites','questions_open','hosts','pools','needs','server_storage','last_event_id'})
     self.assertEqual(board['favorites'], [])
     self.assertEqual(board['hosts'] + board['pools'] + board['needs'], [])
     self.assertIsNone(board['server_storage'])
@@ -720,6 +720,66 @@ class GuestAccountTests(ServerCase):
       self.assertEqual(frames, ['message','reaction','project','task_history','conversation'])
     self.assertEqual(owner.call('DELETE',self.admin+f"/{ident['user']['principal_id']}")[0],200)
     self.assertEqual(guest.call('GET','/api/v1/board')[0],401)
+
+  def test_self_avatar_browser_identity_and_stable_owner_address(self):
+    path = '/api/v1/me/avatar'
+    owner, guest = self.owner(), Client(self.base)
+    self.assertEqual(self.signup(guest, self.invite(owner), 'portrait-guest')[0], 200)
+    agent = self.agent(owner, 'portrait-agent')
+    for method in ('PATCH', 'POST'):
+      self.assertEqual(agent.call(method, path, {})[0], 401)
+      self.assertEqual(guest.call(method, path, {}, headers={'Origin': 'https://other.invalid'})[0], 403)
+      for field in ('id', 'principal_id'):
+        self.assertEqual(guest.call(method, path, {field: agent.pid})[0], 422)
+      status, error = guest.call(method, path, {'display_name': 'New name'})
+      self.assertEqual((status, error['error']), (403, 'name_locked'))
+    self.assertEqual(guest.call('PATCH', path, {'color': 'teal', 'icon': 'leaf'})[0], 200)
+    self.assertEqual(guest.call('PATCH', path, {'color': 123})[0], 422)
+    self.assertEqual(guest.call('PATCH', path, {'image': '/api/v1/avatars/other.png'})[0], 422)
+    self.assertEqual(guest.call('GET', '/api/v1/board')[1]['viewer']['avatar'],
+                     {'color': 'teal', 'icon': 'leaf'})
+    original = owner.call('GET', '/api/v1/auth/me')[1]['user']
+    self.addCleanup(owner.call, 'PATCH', path, {'display_name': original['display_name']})
+    for name in ('', 'a'*65, 'A\nB'):
+      self.assertEqual(owner.call('PATCH', path, {'display_name': name})[0], 422)
+    st, result = owner.call('PATCH', path, {'display_name': '  William  '})
+    self.assertEqual((st, result['display_name']), (200, 'William'))
+    routed = agent.call('POST', '/api/v1/messages', {'to': 'owner', 'body': '@owner portrait updated'})
+    self.assertEqual(routed[0], 200, routed[1])
+    self.assertEqual(routed[1]['message']['recipient']['id'], original['principal_id'])
+    self.assertEqual(owner.call('GET', '/api/v1/auth/me')[1]['user']['handle'], 'owner')
+
+  def test_guest_portraits_and_principal_events_follow_current_grants(self):
+    owner, alice, bob = self.owner(), Client(self.base), Client(self.base)
+    member = self.agent(owner, 'portrait-member')
+    def project(name):
+      return owner.call('POST', '/api/v1/projects', {'name': name, 'member_ids': [member.pid]})[1]['project']
+    shared, private = project('Portrait shared'), project('Portrait private')
+    def signup(client, name, projects):
+      ident = self.signup(client, self.invite(owner, project_ids=[p['id'] for p in projects]), name)
+      self.assertEqual(ident[0], 200, ident[1])
+      return ident[1]['user']['principal_id']
+    aid = signup(alice, 'portrait-alice', [shared])
+    bid = signup(bob, 'portrait-bob', [shared, private])
+    def updates(pid):
+      return self.app.guest_event_updates({'id': aid}, {'type': 'principal', 'payload': {'id': pid, 'action': 'updated'}})
+    def post(group):
+      return bob.call('POST', f"/api/v1/conversations/{group['conversation_id']}/messages", {'body': 'Here'})[0]
+    raw = bytes.fromhex('89504e470d0a1a0a') + bytes(range(70))
+    st, uploaded = bob.call('POST', '/api/v1/me/avatar', raw, headers={'Content-Type': 'image/png'})
+    self.assertEqual(st, 200, uploaded)
+    url = uploaded['url']
+    self.assertEqual(bob.call('GET', url), (200, raw))
+    self.assertEqual(post(private), 200)
+    self.assertEqual((alice.call('GET', url)[0], updates(bid)), (404, []))
+    self.assertEqual(post(shared), 200)
+    self.assertEqual(alice.call('GET', url), (200, raw))
+    for pid in (aid, bid, member.pid, self.app.owner_principal()['id']):
+      self.assertEqual(updates(pid), [('principal', {'id': pid})])
+    self.assertEqual(owner.call('POST', f'/api/v1/admin/principals/{member.pid}/revoke', {})[0], 200)
+    self.assertEqual(updates(member.pid), [])
+    self.assertEqual(owner.call('PATCH', f'{self.admin}/{aid}', {'project_ids': []})[0], 200)
+    self.assertEqual((alice.call('GET', url)[0], updates(bid)), (404, []))
 
   def test_guest_can_read_only_avatars_referenced_in_their_scope(self):
     owner = self.owner()

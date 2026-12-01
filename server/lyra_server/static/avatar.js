@@ -38,10 +38,14 @@
   // Task #27: the roles with a mark, each glyph drawn in a 12 x 12 box: a crown for the Consul, a portico
   // (the Senate's columns) for a Senator. Colours live in avatar.css.
   var ROLES = {
+    owner: { label: 'Owner', glyph: 'key' },
+    guest: { label: 'Guest', glyph: 'ticket' },
     consul: { label: 'Consul', glyph: 'crown' },
     senator: { label: 'Senator', glyph: 'portico' },
   };
   var BADGE_PATHS = {
+    key: 'M4 1a3 3 0 0 0-.7 5.92L6 9.6V11h2V9.6h1.6V8h1.3V6.7L7 3.1A3 3 0 0 0 4 1Zm0 1.5a1 1 0 1 1 0 2 1 1 0 0 1 0-2Z',
+    ticket: 'M1 2.4h10v2.2a1.5 1.5 0 0 0 0 3v2H1v-2a1.5 1.5 0 0 0 0-3Zm6 1v1.2h1V3.4Zm0 2v1.2h1V5.4Zm0 2v1.2h1V7.4Z',
     crown: 'M1.2 3.4 4 5.9 6 2.1l2 3.8 2.8-2.5-.8 6.5H2z',
     portico: 'M6 1.3 11 4.3H1zM2.2 5.2h1.7v3.5H2.2zm2.95 0h1.7v3.5h-1.7zm2.95 0h1.7v3.5H8.1zM1.3 9.4h9.4v1.5H1.3z',
     star: 'M6 .7 7.6 4l3.6.5-2.6 2.6.6 3.6L6 9l-3.2 1.7.6-3.6L.8 4.5 4.4 4z',
@@ -128,6 +132,7 @@
 
   function roleKey(principal, options) {
     var o = options || {};
+    if (principal && (principal.kind === 'owner' || principal.kind === 'guest')) return principal.kind;
     var r = Object.prototype.hasOwnProperty.call(o, 'role') ? o.role
       : o.consul ? 'consul' : principal && principal.role;      // the older { consul: true } still works
     return typeof r === 'string' && Object.prototype.hasOwnProperty.call(ROLES, r) ? r : null;
@@ -309,7 +314,7 @@
     imagePath: imagePath,
     roleLabel: roleLabel,
     setRoleBadges: setRoleBadges,
-    badgeGlyphs: Object.keys(BADGE_PATHS),
+    badgeGlyphs: Object.keys(BADGE_PATHS).filter(function (key) { return key !== 'key' && key !== 'ticket'; }),
     isRetired: isRetired,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -41,6 +41,8 @@
 .avatar-role svg { display: block; width: 74%; height: 74%; }
 .avatar-role.is-consul { --role-face: var(--consul-coin, #f0b429); --role-rim: var(--consul-coin-rim, #9a6700);
   --role-ink: var(--consul-coin-ink, #3d2800); }
+.avatar-role.is-owner { --role-face: #8c6200; --role-rim: #5c4200; --role-ink: #fff4c2; }
+.avatar-role.is-guest { --role-face: #dbeafe; --role-rim: #155ec4; --role-ink: #155ec4; }
 .avatar-role.is-senator { --role-face: var(--senator-coin, #e2e8f0); --role-rim: var(--senator-coin-rim, #7b8595);
   --role-ink: var(--senator-coin-ink, #334155); }
 @container lyra-avatar (max-width: 20px) { .avatar-role { display: none; } }

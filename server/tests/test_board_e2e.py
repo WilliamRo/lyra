@@ -408,6 +408,88 @@ class WiredBoardTests(unittest.TestCase):
     role = 'guest' if guest else 'owner'
     chrome.wait_for(f"document.body.dataset.role === '{role}' && !document.querySelector('#main').hidden", timeout=8)
 
+  def test_self_avatar_editor_and_shared_chat(self):
+    fixture = self.board.seed_guests()
+    owner = self.board.owner
+    endpoint = '/api/v1/me/avatar'
+    owner.call('PATCH', endpoint, {'display_name': 'William'})
+    owner.call('POST', endpoint, raw=png_bytes(64, 64), headers={'Content-Type': 'image/png'})
+    cid = fixture['task']['conversation_id']
+    mid = owner.call('POST', f'/api/v1/conversations/{cid}/messages', {'body': 'Welcome to the shared task.'})['message']['id']
+    proxy = QAProxy(self.board, browser_auth=True)
+    self.addCleanup(proxy.close)
+    for width, theme in ((1440,'light'), (1440,'dark'), (390,'light'), (390,'dark'), (360,'light'), (320,'dark')):
+      for role in ('owner', 'guest'):
+        with self.subTest(width=width, theme=theme, role=role):
+          guest = role == 'guest'
+          c = Chrome().open_page(width, 844 if width < 960 else 900, mobile=width < 960)
+          try:
+            c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
+            c.navigate(proxy.base + ('/guest' if guest else '/'))
+            c.wait_for("document.activeElement.matches('#login-form input')")
+            self.board_signin(c, 'alice' if guest else 'owner', guest=guest)
+            chip = '#guest-identity'
+            c.wait_for(f"!!document.querySelector('{chip} .is-{role}') && !!document.querySelector('.conv-row')")
+            if guest:
+              row = f'.conv-row[data-conv-id="{cid}"] .conv-main'
+              self.board_click(c, row)
+              c.wait_for(f"""!!document.querySelector('.msg[data-msg-id="{mid}"] > .avatar .is-owner')""")
+              self.assertTrue(c.eval("document.querySelector('.group-stack .avatar')?.dataset.role === 'owner'"))
+            self.assertEqual(c.eval("document.querySelector('#guest-identity').dataset.tip"),
+                             ('Alice, guest' if guest else 'William, owner') + '. Change your avatar.')
+            self.assertTrue(c.eval("document.documentElement.scrollWidth <= innerWidth + 1 && "
+                                   "document.querySelector('.topbar').scrollWidth <= innerWidth + 1"))
+            self.assertTrue(c.eval("Math.abs(document.querySelector('#guest-identity').getBoundingClientRect().y - "
+                                   "document.querySelector('#logout').getBoundingClientRect().y) <= 8"))
+            if width < 960:
+              self.assertTrue(c.eval("document.querySelector('#guest-identity').offsetHeight>=44 && "
+                                     "!document.querySelector('.me-name').offsetWidth"))
+            def capture(view):
+              out = os.environ.get('LYRA_AVATAR_SHOTS')
+              if out and width in (390, 1440):
+                Path(out).mkdir(parents=True, exist_ok=True)
+                c.screenshot(Path(out) / f'{role}-{view}-{width}-{theme}.png')
+            capture('chat' if guest else 'chip')
+            c.eval("document.querySelector('#guest-identity').focus()")
+            self.press(c, 'Enter', 'Enter', 13, '\r')
+            c.wait_for("document.querySelector('#avatar-dialog').open")
+            self.assertEqual(c.eval("document.querySelector('#avatar-dialog-title').textContent"), 'Your avatar')
+            self.assertEqual(c.eval("document.querySelector('#av-name').disabled"), guest)
+            self.assertEqual(c.eval("document.querySelector('#av-name-field').hidden"), guest)
+            capture('dialog')
+            self.board_key(c, 'Escape', 27)
+            c.wait_for("document.activeElement.id === 'guest-identity'")
+            if not guest and width == 1440 and theme == 'light':
+              self.press(c, ' ', 'Space', 32, ' ')
+              c.wait_for("document.querySelector('#avatar-dialog').open")
+              root = c.send('DOM.getDocument', {'depth': 0})['root']['nodeId']
+              field = c.send('DOM.querySelector', {'nodeId': root, 'selector': '#av-file'})['nodeId']
+              image = JS / 'fixtures' / 'imgpop-1600x800.png'
+              c.send('DOM.setFileInputFiles', {'nodeId': field, 'files': [str(image)]})
+              c.wait_for("document.querySelector('#av-image-note').textContent === 'Picture updated.'")
+              self.board_click(c, '#av-remove')
+              self.board_click(c, '#av-colors [data-color="teal"]')
+              c.eval("const name=document.querySelector('#av-name'); name.value='William R'; "
+                     "name.dispatchEvent(new Event('input', {bubbles:true})); true")
+              self.board_click(c, '#av-save')
+              c.wait_for("document.querySelector('#guest-identity .me-name').textContent === 'William R' && "
+                         "!document.querySelector('#guest-identity img') && !document.querySelector('#avatar-dialog').open")
+              self.assertEqual(owner.call('GET', '/api/v1/board')['owner']['avatar'], {'color': 'teal'})
+              owner.call('PATCH', endpoint, {'display_name': 'William', 'color': None})
+              owner.call('POST', endpoint, raw=png_bytes(64, 64), headers={'Content-Type': 'image/png'})
+            if guest and width == 1440 and theme == 'light':
+              self.board_click(c, chip)
+              self.board_click(c, '#av-icons [data-icon="leaf"]')
+              self.board_click(c, '#av-save')
+              c.wait_for("!document.querySelector('#avatar-dialog').open && "
+                         "document.querySelector('#guest-identity .avatar-text')?.textContent === '❦'")
+              owner.call('PATCH', endpoint, {'display_name': 'William updated'})
+              c.wait_for("document.querySelector('.group-stack').dataset.tip.startsWith('William updated (owner)') && "
+                         "document.querySelector('#messages').textContent.includes('William updated')")
+              owner.call('PATCH', endpoint, {'display_name': 'William'})
+          finally:
+            c.close()
+
   def test_guest_workspace_phone_desktop_both_themes(self):
     fixture = self.board.seed_guests()
     proxy = QAProxy(self.board, browser_auth=True)

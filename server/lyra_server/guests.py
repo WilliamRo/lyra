@@ -20,6 +20,15 @@ GUEST_CHATS = """SELECT cv.id,cv.project_id,cv.task_id,cv.kind FROM conversation
       WHERE gt.invite_id=i.id AND gt.task_id=cv.task_id)))"""
 
 
+# The same current grants govern avatar downloads, profile refreshes and principal events.
+GUEST_VISIBLE_PEOPLE = """WITH granted AS (""" + GUEST_CHATS + """), visible(id) AS (
+  SELECT id FROM principals WHERE kind='owner' OR id=?
+  UNION SELECT p.id FROM principals p JOIN conversation_members cm ON cm.principal_id=p.id
+    JOIN granted ON granted.id=cm.conversation_id WHERE p.kind='agent' AND p.status='admitted'
+  UNION SELECT DISTINCT m.sender_id FROM messages m JOIN principals p ON p.id=m.sender_id
+    WHERE p.kind='guest' AND m.conversation_id IN (SELECT id FROM granted)) """
+
+
 def guest_chat_allowed(c, guest_id, cid):
   return c.execute('SELECT 1 FROM (' + GUEST_CHATS + ') WHERE id=?', (guest_id, cid)).fetchone() is not None
 
@@ -49,7 +58,8 @@ class GuestsMixin:
       owner = self.owner_principal()
       return {
         'viewer': {'role': 'guest', 'principal_id': guest['id'], 'handle': guest['handle'],
-                   'display_name': guest['display_name']},
+                   'display_name': guest['display_name'], 'avatar': loads(guest['avatar'])},
+        'guest_faces': self.guest_faces(guest['id']),
         'owner': {'id': owner['id'], 'display_name': owner['display_name'], 'avatar': loads(owner['avatar'])},
         'agents': sorted(agents.values(), key=lambda p: (p['display_name'], p['id'])),
         'projects': self.guest_projects_view(guest, groups), 'conversations': groups,
@@ -124,9 +134,20 @@ class GuestsMixin:
       result = self.task_history(tid, include_people=False)
       return {'task_id': tid, 'history': [self._guest_entry(entry, people) for entry in result['history']]}
 
+  def guest_faces(self, viewer_id=None):
+    query = "SELECT id,kind,display_name,handle,avatar FROM principals WHERE kind='guest'"
+    params = ()
+    if viewer_id is not None:
+      query = GUEST_VISIBLE_PEOPLE + query + ' AND id IN (SELECT id FROM visible)'
+      params = (viewer_id, viewer_id)
+    return [{**dict(p), 'avatar': loads(p['avatar'])} for p in self.db.all(query, params)]
+
   def guest_event_visible(self, guest, event):
     payload = event['payload']
     kind = event['type']
+    if kind == 'principal':
+      return self.db.one(GUEST_VISIBLE_PEOPLE + 'SELECT 1 FROM visible WHERE id=?',
+                         (guest['id'], guest['id'], payload.get('id'))) is not None
     if kind == 'guest_scope':
       return payload.get('guest_id') == guest['id']
     if kind == 'question':
@@ -157,6 +178,8 @@ class GuestsMixin:
     kind, data = event['type'], event['payload']
     if kind == 'guest_scope':
       return [('workspace', {})]
+    if kind == 'principal':
+      return [('principal', {'id': data['id']})]
     fields = {'conversation': ('id', 'conversation_id', 'project_id', 'task_id'),
               'message': ('id', 'conversation_id'), 'reaction': ('message_id', 'conversation_id'),
               'project': ('id', 'project_id', 'task_id', 'action'), 'task_history': ('project_id', 'task_id'),
@@ -169,10 +192,10 @@ class GuestsMixin:
 
   def guest_avatar(self, guest, name):
     with self.db.lock:
-      avatars = self.db.all('WITH granted AS (' + GUEST_CHATS + ') '
-        "SELECT avatar FROM principals WHERE kind='owner' OR (status='admitted' AND id IN "
-        '(SELECT cm.principal_id FROM conversation_members cm JOIN granted g ON g.id=cm.conversation_id)) '
-        'UNION ALL SELECT avatar FROM projects WHERE id IN (SELECT project_id FROM granted)', (guest['id'],))
+      avatars = self.db.all(GUEST_VISIBLE_PEOPLE +
+        'SELECT avatar FROM principals WHERE id IN (SELECT id FROM visible) '
+        'UNION ALL SELECT avatar FROM projects WHERE id IN (SELECT project_id FROM granted)',
+        (guest['id'], guest['id']))
       for row in avatars:
         avatar = loads(row['avatar'])
         if isinstance(avatar, dict) and avatar.get('image') == '/api/v1/avatars/' + name:

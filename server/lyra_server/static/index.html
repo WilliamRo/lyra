@@ -114,8 +114,8 @@
         </span>
         <span class="sr-only">Dark theme</span>
       </button>
-      <span id="guest-identity" class="me-chip" hidden></span>
-      <button id="logout" type="button" class="ghost">Sign out</button>
+      <button id="guest-identity" type="button" class="me-chip" aria-haspopup="dialog" hidden></button>
+      <button id="logout" type="button" class="ghost" aria-label="Sign out" data-tip="Sign out"><span>Sign out</span><svg class="logout-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M10 4H5v16h5m-1-8h11m-4-4 4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
     </header>
     <div id="conn-banner" class="conn-banner" role="status" aria-live="polite" hidden>
       <span id="conn-text"></span>
