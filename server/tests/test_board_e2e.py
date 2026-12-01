@@ -341,6 +341,67 @@ class WiredBoardTests(unittest.TestCase):
       chrome.wait_for(f"document.querySelector('{c3} .md-q-state')?.textContent === '{label}'",timeout=10)
       self.assertFalse(chrome.eval(f"!!document.querySelector('{c3} .md-q-submit')"))
 
+  def test_guest_composer_and_empty_grants(self):
+    fixture = self.board.seed_guests()
+    self.board.checkin('gem', images=True)
+    proxy = QAProxy(self.board, browser_auth=True)
+    self.addCleanup(proxy.close)
+    c = self.guest_browser(proxy.base,1440,900,'light')
+    self.board_signin(c,'no-grants')
+    c.wait_for("document.querySelector('#conv-list').textContent.includes('No chats are shared with you yet.')")
+    self.board_key(c,'k',75,modifiers=2)
+    c.wait_for("document.querySelector('#qs-dialog').open")
+    options=c.eval("document.querySelector('#qs-list').textContent")
+    self.assertIn('Projects',options)
+    self.assertNotIn('Senate',options)
+    self.assertNotIn('Agents',options)
+    c.send('Input.insertText',{'text':'Projects'})
+    self.board_key(c,'Enter',13)
+    c.wait_for("document.querySelector('[data-tab=projects]').getAttribute('aria-current')==='page'")
+    self.assertIn('No projects are shared with you yet.',c.eval("document.querySelector('#projects').textContent"))
+    self.board_click(c,'#logout')
+    c.wait_for("!document.querySelector('#login').hidden")
+    self.board_signin(c,'alice')
+    self.board_click(c,'[data-tab=projects]')
+    self.board_click(c,f'.proj-card[data-project-id="{self.board.project_id}"] .proj-card-main')
+    self.board_click(c,f'.proj-detail .task-chat[data-conv-id="{self.board.task_conv}"]')
+    target=f'[data-msg-id="{fixture["cards"]["C1"]}"]'
+    c.wait_for(f"!!document.querySelector('{target} .msg-more')")
+    self.assertIn('Default:',c.eval("document.querySelector('#compose-route').textContent"))
+    c.eval(f"document.querySelector('{target} .msg-body').dispatchEvent(new MouseEvent('contextmenu',{{bubbles:true,cancelable:true}}))")
+    actions=c.eval("Array.from(document.querySelectorAll('#msg-menu [data-act]')).map(b=>b.dataset.act)")
+    self.assertEqual(actions,['react','reply','copy-id'])
+    self.board_click(c,'#msg-menu [data-act=react]')
+    c.wait_for(f"document.querySelector('{target} .rx-pill')?.getAttribute('aria-pressed')==='true'")
+    c.eval(f"document.querySelector('{target} .msg-body').dispatchEvent(new MouseEvent('contextmenu',{{bubbles:true,cancelable:true}}))")
+    self.board_click(c,'#msg-menu [data-act=reply]')
+    with tempfile.TemporaryDirectory() as tmp:
+      image=Path(tmp)/'chart.png'
+      image.write_bytes(png_bytes(32,20))
+      doc=c.send('DOM.getDocument',{})['root']['nodeId']
+      node=c.send('DOM.querySelector',{'nodeId':doc,'selector':'#compose-files'})['nodeId']
+      c.send('DOM.setFileInputFiles',{'nodeId':node,'files':[str(image)]})
+      c.wait_for("!!document.querySelector('#compose-attachments img') && !document.querySelector('.staged-uploading')",timeout=8)
+      self.board_click(c,'#compose-body')
+      c.send('Input.insertText',{'text':'@gem **Chart check**'})
+      self.board_click(c,'#compose-send')
+    c.wait_for("Array.from(document.querySelectorAll('#messages .msg')).some(m=>Number(m.dataset.msgId)>0 && m.querySelector('.msg-body strong')?.textContent==='Chart check' && m.querySelector('img'))",timeout=8)
+    msgs=fixture['people']['alice'][0].call('GET',f'/api/v1/conversations/{self.board.task_conv}/messages')['messages']
+    post=next(m for m in msgs if 'Chart check' in m['body'])
+    self.assertEqual(post['reply_to']['id'],fixture['cards']['C1'])
+    self.assertEqual(len(post['attachments']),1)
+    self.board_click(c,'.conv-search-btn')
+    self.board_click(c,'#ts-input')
+    c.send('Input.insertText',{'text':'Chart check'})
+    c.wait_for("!!document.querySelector('#ts-results [role=option]')",timeout=8)
+    self.board_click(c,'#ts-results [role=option]')
+    c.wait_for("Array.from(document.querySelectorAll('[data-msg-id]')).some(m=>Number(m.dataset.msgId)==="+str(post['id'])+")")
+    self.board_key(c,'Escape',27)
+    self.board_click(c,'#compose-body')
+    c.send('Input.insertText',{'text':'Sent from the search result'})
+    self.board_click(c,'#compose-send')
+    c.wait_for("document.querySelector('#messages').textContent.includes('Sent from the search result')")
+
   def test_guest_signin_navigation_and_reset(self):
     fixture = self.board.seed_guests()
     proxy = QAProxy(self.board, browser_auth=True)
@@ -379,6 +440,29 @@ class WiredBoardTests(unittest.TestCase):
     c.wait_for("document.querySelector('#login-error').textContent==='Username or password is incorrect.'",timeout=5)
     self.assertEqual(c.eval("[document.querySelector('#login-user').value,document.querySelector('#login-pass').value]"),['new-guest',''])
     self.board_signin(c,'new-guest',password='new fixture password')
+
+  def test_guest_picker_keyboard_and_narrow_widths(self):
+    self.board.seed_guests()
+    for width, theme in ((320, 'light'),(360, 'dark'),(390, 'light')):
+      c = Chrome().open_page(width,844,mobile=True)
+      try:
+        c.send('Emulation.setEmulatedMedia',{'features':[{'name':'prefers-color-scheme','value':theme}]})
+        c.navigate(self.proxy.base)
+        c.wait_for("!!document.querySelector('#roster .agent')")
+        self.board_click(c,'[data-tab=guests]')
+        c.wait_for("!!document.querySelector('.grant-project-row')")
+        toggle='.grant-project-row .grant-toggle:not(:disabled)'
+        c.eval(f"document.querySelector('{toggle}').focus()")
+        self.board_key(c,'ArrowRight',39)
+        self.assertEqual(c.eval("document.activeElement.getAttribute('aria-expanded')"),'true')
+        self.board_key(c,'ArrowLeft',37)
+        self.assertEqual(c.eval("document.activeElement.getAttribute('aria-expanded')"),'false')
+        self.assertTrue(c.eval("""[document.documentElement,...document.querySelectorAll(
+          '#pane-guests,.grant-table-wrap,.grant-toolbar,.guest-fields,.guest-access-editor')].every(
+          e=>!e.clientWidth || e.scrollWidth<=e.clientWidth+1)"""))
+        self.assertGreaterEqual(c.eval(f"document.querySelector('{toggle}').getBoundingClientRect().height"),44)
+      finally:
+        c.close()
 
   def test_guests_admin_grant_lifecycle(self):
     fixture=self.board.seed_guests()
@@ -739,7 +823,7 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
-  def test_question_card_submitted_then_answered_after_reload(self):
+  def test_question_card_matches_confirmed_answer_before_and_after_reload(self):
     # Submit an open card in a DM, then reload the page: the reply (reply_to.id === question id)
     # marks the card Answered, read only, with the answers read back from the summary.
     chrome = Chrome().open_page(1440, 900)
@@ -752,7 +836,7 @@ class WiredBoardTests(unittest.TestCase):
       chrome.eval("(() => { const c = document.querySelector('#messages .md-q.is-active');"
                   " [...c.querySelectorAll('.md-q-opt')].find((b) => b.textContent === 'main').click();"
                   " c.querySelector('.md-q-submit').click(); return true; })()")
-      chrome.wait_for("!!document.querySelector('#messages .md-q.is-submitted')", timeout=10)
+      chrome.wait_for("document.querySelectorAll('#messages .md-q.is-answered').length === 2", timeout=10)
       chrome.navigate(self.proxy.base + '/')
       chrome.wait_for("document.getElementById('conv-header').textContent.includes('Codex')"
                       " && document.querySelectorAll('#messages .md-q').length >= 2", timeout=20)

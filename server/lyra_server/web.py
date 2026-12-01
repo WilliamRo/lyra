@@ -920,12 +920,10 @@ class Handler(BaseHTTPRequestHandler):
 
   def _dispatch(self, method):
     path = urlsplit(self.path).path
-    if method == 'GET' and path in ('/', '/index.html'):
+    if method == 'GET' and path in ('/', '/index.html', '/guest'):
       return self._static('index.html')
     if method == 'GET' and path.startswith('/static/'):
       return self._static(path[len('/static/'):])
-    if method == 'GET' and path == '/guest':
-      return self._static('guest.html')
     if method == 'GET' and path == '/api/v1/events':
       return self._sse()
     ctx = Ctx(self)

@@ -379,8 +379,10 @@ async function api(method, path, body, headers = {}, extra = {}) {
 
 function isGuest() { return S.role === 'guest'; }
 
+let previousPrincipal = null;
 function showLogin(ended = false) {
   const guest = isGuest();
+  if (S.me) previousPrincipal = S.me.principal_id;
   if (guest) history.replaceState(null, '', '/guest');
   for (const d of document.querySelectorAll('dialog[open]')) d.close();
   S.role = null; S.me = null; delete document.body.dataset.role;
@@ -559,7 +561,7 @@ $('login-form').addEventListener('submit', async (ev) => {
     const data = { password: $('login-pass').value };
     if (state !== 'reset') Object.assign(data, { username: $('login-user').value, remember: $('login-remember').checked });
     if (state === 'invite' || state === 'reset') data.code = $('login-code').value;
-    await api('POST', path, data);
+    const result = await api('POST', path, data);
     if (seq !== loginAttempt) return;
     $('login-pass').value = $('login-code').value = '';
     if (state === 'reset') {
@@ -568,9 +570,12 @@ $('login-form').addEventListener('submit', async (ev) => {
       $('login-notice').hidden = false;
       return;
     }
-    // A new document keeps the previous account's DOM, request state and drafts out of this session.
-    history.replaceState(null, '', state === 'owner' ? '/' : '/guest');
-    location.reload();
+    const entry = state === 'owner' ? '/' : '/guest';
+    if (location.pathname !== entry || location.hash || new URL(location.href).searchParams.has('invite'))
+      history.replaceState(null, '', entry);
+    // Another account starts with a fresh document, including its event handlers and controls.
+    if (previousPrincipal != null && previousPrincipal !== result.user.principal_id) location.reload();
+    else await boot();
   } catch (e) {
     if (seq !== loginAttempt) return;
     const code = e.data && e.data.error;
@@ -826,7 +831,14 @@ async function refreshAll(initial) {
     else if (S.view.pendingAgentId != null) {
       const a = agentById(S.view.pendingAgentId);
       if (a) openWith(a, { restore: true }); else renderThread();
-    } else renderThread();
+    } else {
+      renderThread();
+      if (isGuest()) {
+        const list = $('conv-list');
+        list.tabIndex = -1;
+        (list.querySelector('.conv-group-toggle') || list).focus({preventScroll: true});
+      }
+    }
   } else if (S.conv && S.conv.id) {
     await reloadConv({ propagate: true, passive: true });      // a failed transcript reload fails the resync too
   } else {
@@ -3876,7 +3888,7 @@ function receiptHandlers(m) {
   return { onCancel: cancelMessage, onRetryDelivery: retryDelivery, onDetails: showDetails };
 }
 
-function isOwnerMsg(m) { return !!(m && m.sender && (m.sender.kind === 'owner' || m.sender.id === ownerId())); }
+function isMine(m) { return !!m?.sender && m.sender.id === viewer().id; }
 
 // --- question cards (```lyra-questions) ------------------------------------------------
 
@@ -3969,7 +3981,7 @@ function localState(m) {
 }
 
 function messageNode(m, ctx) {
-  const mine = isGuest() ? m.sender.id === S.me.principal_id : isOwnerMsg(m);
+  const mine = isMine(m);
   const team = S.conv.kind === 'agent_agent';
   const group = B.isGroup(S.conv);
   const head = h('div', { class: 'msg-head' },
@@ -4035,7 +4047,7 @@ function messageNode(m, ctx) {
 }
 
 function canReply(m) {
-  return !isOwnerMsg(m) && !!S.conv && !S.conv.read_only && S.conv.kind !== 'agent_agent' && m.id != null && !m.local;
+  return !isMine(m) && !!S.conv && !S.conv.read_only && S.conv.kind !== 'agent_agent' && m.id != null && !m.local;
 }
 
 function startReply(m) {
@@ -5061,7 +5073,7 @@ function setAttachTip(text) {
 // 410); network errors and 5xx keep it in the draft with a retry.
 async function attachmentStatus(id) {
   try {
-    const r = await fetch('/api/v1/attachments/' + Number(id), { credentials: 'same-origin', cache: 'no-store' });
+    const r = await fetch(passiveRead('/api/v1/attachments/' + Number(id)), { credentials: 'same-origin', cache: 'no-store' });
     return r.status;
   } catch (_e) { return 0; }
 }
@@ -5089,6 +5101,8 @@ async function onDraftImageError(item, img) {
 
 // Images: the DM agent must accept them; in a group chat every recipient of this message must.
 function imagesAllowed() {
+  // Guest snapshots omit agent capabilities. The shared upload route validates the chat grant.
+  if (isGuest()) return inGroup() && !S.conv.read_only;
   if (!inGroup()) return supportsImages(recipientAgent());
   const g = groupInfo();
   const replyHandle = S.replyTo && !S.replyTo.pending && S.replyTo.sender && S.replyTo.sender.kind === 'agent'
@@ -5160,7 +5174,8 @@ async function stageImages(files) {
     staged.push(item);
     trackUpload(item);
     renderImages();
-    api('POST', '/api/v1/attachments', file, { 'X-Filename': encodeURIComponent(file.name) })
+    const uploadPath = '/api/v1/attachments' + (isGuest() ? '?conversation_id=' + S.conv.id : '');
+    api('POST', uploadPath, file, { 'X-Filename': encodeURIComponent(file.name) })
       .then((r) => {
         item.image = r.attachment;
         untrackUpload(item);

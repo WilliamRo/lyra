@@ -1,15 +1,4 @@
-/* Use the board's color tokens in both themes. */
-.guest-page {overflow:auto; min-height:100dvh; height:auto; background:var(--bg); color:var(--text)}
-.guest-header,.guest-tabs {display:flex; align-items:center; gap:.75rem; flex-wrap:wrap}
-.guest-header {padding:.85rem clamp(1rem,4vw,3rem); border-bottom:1px solid var(--line); background:var(--card)}
-.guest-header strong {font-size:1.25rem}.guest-header #identity {margin-right:auto;color:var(--muted)}
-.guest-wrap {max-width:76rem; margin:auto; padding:1rem}.guest-tabs {margin-bottom:1rem}
-.guest-box {min-width:0;background:var(--card);border:1px solid var(--line);border-radius:.8rem;padding:1rem;margin-bottom:1rem}
-.guest-box h1,.guest-box h2,.guest-box h3 {margin:0 0 .8rem}.guest-page #auth {max-width:28rem;margin:5vh auto}
-.guest-box label,.guest-page label {display:block;margin:.7rem 0}.guest-box label :is(input:not([type=checkbox]),select,textarea) {display:block;width:100%;margin-top:.3rem}
-.guest-box fieldset {border:1px solid var(--line);border-radius:.5rem;margin:.8rem 0;padding:.6rem}
-.guest-box button,.guest-page button {margin:.18rem .25rem .18rem 0;min-height:2.75rem}
-.guest-box summary {cursor:pointer;padding:.5rem}
+/* Owner grant picker and guest account administration. */
 .grant-picker {min-width:0;padding:.75rem;border-radius:.6rem;background:var(--card)}
 .grant-toolbar {display:grid;gap:.5rem;margin-bottom:.6rem}
 .grant-picker .grant-search {display:block;width:100%;min-height:44px;margin:0;box-sizing:border-box}
@@ -44,31 +33,7 @@
 .grant-status.is-in_progress,.grant-status.is-in_review {color:var(--accent);border-color:color-mix(in srgb, var(--accent) 40%, var(--line))}
 .grant-status.is-blocked {color:var(--bad, #c92a2a);border-color:color-mix(in srgb, var(--bad, #c92a2a) 40%, var(--line))}
 .grant-table td.grant-empty-row,.grant-empty-row td {padding:1rem;text-align:center;color:var(--muted)}
-.guest-box a {color:var(--link)}.guest-page #auth a {margin-left:.6rem}
-.guest-grid {display:grid;grid-template-columns:minmax(13rem,1fr) minmax(0,2.5fr);gap:1rem;align-items:start}
-.guest-tabs [aria-current=page],.guest-page #threads [aria-current=true] {color:var(--accent);border-color:var(--accent)}
-.guest-page #threads button,.guest-page #results button {display:block;width:100%;text-align:left;overflow-wrap:anywhere}
-.guest-page .guest-message {border-bottom:1px solid var(--line);padding:.7rem 0;overflow-wrap:anywhere}
-.guest-message p {white-space:pre-wrap}.guest-message img {display:block;max-width:min(100%,20rem);max-height:18rem;object-fit:contain}
-.guest-page #messages {max-height:55dvh;overflow-y:auto}.guest-page #notice {color:var(--text);overflow-wrap:anywhere}
-@media(max-width:650px){
-  .guest-grid{grid-template-columns:1fr}.guest-header{gap:.4rem}.guest-page #messages{max-height:55dvh}.guest-wrap{padding:.75rem}
-  .guest-box .grant-picker{padding:.55rem}
-  .grant-table thead th:last-child{width:6.2rem}
-  .grant-table td.grant-task-cell{padding-left:1.35rem}
-}
-
-/* The unified sign-in form and guest surfaces use the board's palette and button scale. */
-.login-card :is(p, small) { margin: 0; }
-.login-as .seg-btn, #login-submit { min-height: 36px; }
-#login-code { font-family: var(--font-mono); }
-#login-pass-hint { display: block; margin-top: .25rem; }
-#login-links { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .25rem .75rem; }
-#login-links .link-btn { min-height: 32px; color: var(--accent); padding: .15rem 0; border: 0; background: transparent; }
-#login-error { color: var(--bad); background: var(--bad-wash); padding: .55rem .7rem; border-radius: var(--r-btn); }
-#login-notice { color: var(--text); background: var(--info-wash); padding: .55rem .7rem; border-radius: var(--r-btn); }
-button.primary.solid { background: var(--btn-solid-bg, light-dark(#155ec4, #2e6bd1)); color: white; box-shadow: none; }
-#selfhost-copy, #pane-guests button.primary { color: var(--accent); background: var(--info-wash); border: 1px solid color-mix(in srgb,var(--accent) 35%,transparent); box-shadow: none; }
+#pane-guests button.primary { color: var(--accent); background: var(--info-wash); border: 1px solid color-mix(in srgb,var(--accent) 35%,transparent); box-shadow: none; }
 #guest-admin-content { display: grid; grid-template-columns: minmax(0,1fr); gap: .8rem; }
 #pane-guests .guest-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: .6rem; }
 #pane-guests .guest-fields > *, #pane-guests .admin-section { min-width: 0; }
@@ -81,7 +46,7 @@ button.primary.solid { background: var(--btn-solid-bg, light-dark(#155ec4, #2e6b
 .guest-code-line { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: .5rem; }
 .grant-picker { margin: .8rem 0 0; min-width: 0; padding: 0; background: transparent; border: none; }
 .grant-picker legend { font-weight: 600; margin-bottom: .35rem; }
-.grant-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; background: var(--bg-2); padding: .45rem; margin: 0; border-radius: var(--r-btn) var(--r-btn) 0 0; }
+.grant-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; background: var(--bg-2); padding: .45rem; margin: 0; border-radius: var(--r-ctl) var(--r-ctl) 0 0; }
 .grant-picker .grant-search { flex: 1 1 14rem; min-width: 0; min-height: 36px; }
 .grant-toolbar-row { flex: 1 1 auto; gap: .35rem; }
 .grant-toolbar-row .grant-actions { order: -1; }
@@ -94,15 +59,9 @@ button.primary.solid { background: var(--btn-solid-bg, light-dark(#155ec4, #2e6b
 .grant-project-name, .grant-task-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .grant-table .grant-empty-row { display: table-row; }
 .grant-status, .grant-badge, .grant-covered { vertical-align: middle; }
-.me-chip { display: inline-flex; align-items: center; gap: .35rem; }
-.me-chip .me-name { max-width: 10rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-@media (max-width: 959px) {
-  .me-chip :is(.me-name,.pill) { display: none; }
-  .me-chip .avatar { width: 32px; height: 32px; }
-}
 @media (pointer: coarse), (max-width: 959px) {
-  .login-as .seg-btn, #login-links .link-btn, #login-submit, .grant-picker .grant-btn, .grant-picker .grant-search,
-  .grant-picker .grant-toggle, .grant-picker label.grant-check, #pane-guests button { min-height: 44px; }
+  .grant-picker .grant-btn, .grant-picker .grant-search, .grant-picker .grant-toggle,
+  .grant-picker label.grant-check, #pane-guests button { min-height: 44px; }
 }
 @media (max-width: 640px) {
   #pane-guests .guest-fields { grid-template-columns: minmax(0,1fr); }

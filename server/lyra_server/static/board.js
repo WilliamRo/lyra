@@ -451,7 +451,9 @@
     if (person.kind !== 'guest' && person.role !== 'guest') return false;
     var policy = spec && spec.can_answer;
     if (policy === 'guests' || policy === 'all') return true;
-    return Array.isArray(policy) && typeof person.handle === 'string' && policy.includes(person.handle.toLowerCase());
+    if (!Array.isArray(policy) || typeof person.handle !== 'string') return false;
+    return policy.every(function (v) { return typeof v === 'string' && /^@?[a-z0-9][a-z0-9_-]{0,31}$/i.test(v); })
+      && policy.some(function (v) { return v.replace(/^@/, '').toLowerCase() === person.handle.toLowerCase(); });
   }
 
   function firstQuestionReply(msg, msgs, ownerId, spec, readAnswers) {

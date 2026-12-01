@@ -377,6 +377,14 @@ class GuestAccountTests(ServerCase):
     return client.call('POST', self.auth + '/signup', {
       'code': code, 'username': username, 'password': PASSWORD, 'remember': True})
 
+  def test_guest_entry_serves_the_same_signin_document(self):
+    with urllib.request.urlopen(self.base + '/') as page:
+      shared = page.read()
+    for path in ('/guest', '/guest?invite=sample'):
+      with urllib.request.urlopen(self.base + path) as page:
+        self.assertEqual(page.read(), shared)
+    self.assertIn(b'data-login-role="guest"', shared)
+
   def test_enrollment_and_revocation(self):
     owner = self.owner()
     code = self.invite(owner)

@@ -253,7 +253,6 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
   white-space: pre-wrap; overflow-wrap: anywhere; }
 .selfhost-prompt:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .selfhost-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .8rem; }
-.selfhost-link { font-size: .84rem; color: var(--accent); }
 .selfhost-status { margin-left: auto; font-size: .8rem; color: var(--muted); }
 .selfhost-status.is-ok { color: var(--ok); }
 .selfhost-copy { flex: none; }
@@ -1533,4 +1532,27 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
 }
 @media (max-width: 390px) {
   #fav-dialog { width: 100vw; margin-inline: 0; }
+}
+
+/* The unified sign-in form and guest surfaces use the board's palette and button scale. */
+.login-card :is(p, small) { margin: 0; }
+.login-as .seg-btn, #login-submit { min-height: 36px; }
+#login-code { font-family: var(--font-mono); }
+#login-pass-hint { display: block; margin-top: .25rem; }
+#login-links { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .25rem .75rem; }
+#login-links .link-btn { min-height: 32px; color: var(--accent); padding: .15rem 0; border: 0; background: transparent; }
+#login-error { color: var(--bad); background: var(--bad-wash); padding: .55rem .7rem; border-radius: var(--r-ctl); }
+#login-notice { color: var(--text); background: var(--info-wash); padding: .55rem .7rem; border-radius: var(--r-ctl); }
+.me-chip { display: inline-flex; align-items: center; gap: .35rem; }
+.me-chip .me-name { max-width: 10rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 959px) {
+  .me-chip :is(.me-name,.pill) { display: none; }
+  .me-chip .avatar { width: 32px; height: 32px; }
+}
+@media (pointer: coarse), (max-width: 959px) {
+  .login-as .seg-btn, #login-links .link-btn, #login-submit { min-height: 44px; }
+}
+.shared-project-title {
+  display: flex; align-items: center; gap: .5rem; padding: .45rem .65rem;
+  font-weight: 600; overflow-wrap: anywhere;
 }

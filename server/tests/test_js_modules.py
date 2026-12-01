@@ -27,7 +27,7 @@ SERVER = Path(__file__).resolve().parents[1]
 STATIC = SERVER / 'lyra_server' / 'static'
 JS = SERVER / 'tests' / 'js'
 MODULES = ['brand.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'board.js', 'reactions.js', 'worldmap.js']
-SCANNED = MODULES + ['select.js', 'app.js', 'guest.js', 'guest-admin.js']
+SCANNED = MODULES + ['favorites.js', 'select.js', 'app.js', 'guest-admin.js']
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
 CHROMES = [
   os.environ.get('LYRA_CHROME', ''),
