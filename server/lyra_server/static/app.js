@@ -317,6 +317,7 @@ function presenceDot(a) {
 }
 
 // --- toasts: short confirmations and errors that float above everything else -------------
+document.addEventListener('lyra-select-option-removed', () => toast('The selected option is no longer available.'));
 function toast(text, kind) {
   const box = $('toasts');
   const t = h('div', { class: 'toast' + (kind ? ' is-' + kind : ''), role: kind === 'bad' ? 'alert' : null },
@@ -1320,7 +1321,7 @@ function agentDetails(a, id) {
   void act;
 
   const pools = (S.board.pools || []);
-  const poolSel = h('select', { 'aria-label': `Pool for ${a.display_name}`, onchange: (ev) => setPool(a, ev.target.value) },
+  const poolSel = h('select', { 'data-focus': `pool-${a.id}`, 'aria-label': `Pool for ${a.display_name}`, onchange: (ev) => setPool(a, ev.target.value) },
     h('option', { value: '', text: 'No pool' }),
     ...pools.map((pl) => h('option', { value: pl.id, selected: a.pool && a.pool.id === pl.id,
       text: `${providerName(pl.provider)}: ${pl.label}` })));
@@ -5349,7 +5350,7 @@ function projectDetail(p) {
   const list = h('div', { class: 'tasks' });
   if (!tasks.length) list.append(h('p', { class: 'list-empty', text: p.tasks.length ? 'No tasks with this status.' : 'No tasks yet.' }));
   for (const t of tasks) {
-    const statusSel = h('select', { 'aria-label': `Status of ${t.title}`, onchange: (ev) => changeTaskStatus(p, t, ev.target) },
+    const statusSel = h('select', { 'data-focus': `task-status-${t.id}`, 'aria-label': `Status of ${t.title}`, onchange: (ev) => changeTaskStatus(p, t, ev.target) },
       TASK_STATES.map(([k, label]) => h('option', { value: k, selected: t.status === k, text: label })));
     const prio = Math.max(0, Math.min(3, t.priority));
     const leadId = taskLeaderId(t);
@@ -6522,7 +6523,7 @@ function renderAdmin() {
     const form = h('form', { class: 'pool-edit', onsubmit: (ev) => { ev.preventDefault(); savePool(p, form); } },
       field('Label', 'label', p.label), field('Account', 'account_label', p.account_label),
       field('Subscription', 'subscription', p.subscription), field('Notes', 'notes', p.notes),
-      h('label', {}, 'Usage reporter', h('select', { onchange: (ev) => setReporter(p, ev.target.value) },
+      h('label', {}, 'Usage reporter', h('select', { 'data-focus': `reporter-${p.id}`, onchange: (ev) => setReporter(p, ev.target.value) },
         h('option', { value: '', text: 'No reporter' }),
         ...members.map((a) => h('option', { value: a.id, selected: p.reporter_principal_id === a.id, text: a.display_name })))),
       h('button', { type: 'button', class: 'ghost', onclick: () => savePool(p, form) }, 'Save'));

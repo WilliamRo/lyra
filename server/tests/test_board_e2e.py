@@ -70,6 +70,128 @@ class WiredBoardTests(unittest.TestCase):
     self.addCleanup(self.board.close)
     self.addCleanup(self.proxy.close)
 
+  def test_select_groups_typeahead_form_values_and_viewport_edges(self):
+    chrome = Chrome().open_page(360, 640)
+    try:
+      qa_shots._start(chrome, self.proxy.base)
+      chrome.eval("""const f=document.createElement('form'); f.style.position='fixed'; f.style.bottom='8px';
+        f.style.right='5px'; f.style.width='120px'; f.style.zIndex='100'; document.body.append(f);
+        const field=document.createElement('select'); field.name='test-picker'; field.setAttribute('aria-label','Fixture');
+        const group=document.createElement('optgroup'); group.label='Agents';
+        for(const label of ['Alpha','Amber','Atlas','Beta','Zulu']) group.append(new Option(label,label));
+        group.children[1].disabled=true; field.append(group); f.append(field); window.fixture=field;
+        window.control=()=>fixture.parentNode.querySelector('.select-trigger');
+        window.popupList=()=>document.querySelector('.select-menu'); true""")
+      chrome.wait_for("!!control()")
+      chrome.eval("control().click()")
+      self.assertTrue(chrome.eval("""(()=>{const m=popupList(), b=m.getBoundingClientRect(), t=control().getBoundingClientRect();
+        return b.bottom<=t.top && b.right<=innerWidth-8 && getComputedStyle(m.querySelector('.select-group-label')).fontSize==='11.5px' &&
+          m.querySelector('[aria-disabled=true]').textContent==='Amber';})()"""))
+      self.press(chrome, 'a', 'KeyA', 65, 'a')
+      self.press(chrome, 't', 'KeyT', 84, 't')
+      self.assertEqual(chrome.eval("document.getElementById(popupList().getAttribute('aria-activedescendant')).textContent"), 'Atlas')
+      self.press(chrome, ' ', 'Space', 32, ' ')
+      self.assertEqual(chrome.eval("new FormData(fixture.form).get(fixture.name)"), 'Atlas')
+      chrome.eval("fixture.value='Zulu'; true")
+      self.assertEqual(chrome.eval("control().title"), 'Zulu')
+      chrome.eval("control().click(); fixture.parentNode.querySelector('.select-trigger').blur(); document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true})); true")
+      self.assertTrue(chrome.eval("!popupList()"))
+      chrome.eval("""control().click(); document.getElementById('roster').dispatchEvent(new Event('scroll')); true""")
+      self.assertTrue(chrome.eval("!popupList()"))
+      chrome.eval("fixture.disabled=true; true")
+      self.assertTrue(chrome.eval("control().disabled && !new FormData(fixture.form).has(fixture.name) && getComputedStyle(control()).cursor==='not-allowed'"))
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_model_select_reanchors_across_a_real_board_refresh(self):
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      qa_shots._start(chrome, self.proxy.base)
+      def catalog(models, revision=1):
+        payload = json.dumps(json.dumps(dict(qa_shots.MODEL_CATALOG, models=models, updated_at=revision)))
+        chrome.eval(f"fetch('/__qa/model?handle=dario&catalog=' + encodeURIComponent({payload})).then(r=>r.ok)")
+      models = qa_shots.MODEL_CATALOG['models']
+      catalog(models)
+      chrome.eval("__qa.tab('agents'); __qa.qa('#roster .agent').find(a=>a.querySelector('.agent-name').textContent==='Dario').querySelector('.agent-main').click()")
+      chrome.eval("""window.nativeModel=()=>document.querySelector('select[aria-label="Model for Dario"]');
+        window.btn=()=>nativeModel()?.parentElement.querySelector('.select-trigger');
+        window.list=()=>document.querySelector('.select-menu'); true""")
+      chrome.wait_for("btn() && !btn().disabled")
+      chrome.eval("btn().scrollIntoView({block:'center'}); true")
+      chrome.eval("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(true))))")
+      self.assertEqual(chrome.eval("btn().offsetHeight"), 32)
+      chrome.eval("btn().focus()")
+      self.press(chrome, 'ArrowUp', 'ArrowUp', 38, '')
+      self.press(chrome, 'End', 'End', 35, '')
+      chrome.eval("window.oldSelect=nativeModel(); window.original=nativeModel().value; true")
+      catalog([dict(models[0], description='Updated catalog description'), *models[1:]], revision=2)
+      chrome.wait_for("nativeModel() && oldSelect!==nativeModel()", timeout=6)
+      self.assertTrue(chrome.eval("""list() && document.activeElement===list() && btn().getAttribute('aria-expanded')==='true' &&
+        document.getElementById(list().getAttribute('aria-activedescendant')).textContent==='Model C' &&
+        nativeModel().value===original && list().parentNode===document.body"""))
+      self.press(chrome, 'Escape', 'Escape', 27, '')
+      self.assertTrue(chrome.eval("!list() && document.activeElement===btn()"))
+      self.press(chrome, 'Enter', 'Enter', 13, '')
+      chrome.eval("window.noted=false; document.addEventListener('lyra-select-option-removed',()=>noted=true)")
+      catalog([m for m in models if m['id'] != chrome.eval("original")])
+      chrome.wait_for("!list() && noted")
+      self.assertTrue(chrome.eval("document.activeElement===btn()"))
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  def test_select_dialog_keyboard_geometry_and_native_phone(self):
+    for width, coarse in ((320, False), (360, False), (390, False), (390, True), (1440, False)):
+      with self.subTest(width=width, coarse=coarse):
+        chrome = Chrome().open_page(width, 900 if width == 1440 else 844, mobile=coarse)
+        try:
+          qa_shots._start(chrome, self.proxy.base)
+          chrome.eval("__qa.tab('projects')")
+          chrome.eval("[...document.querySelectorAll('button')].find(b=>b.title==='New project' || b.getAttribute('aria-label')==='New project' || b.textContent==='New project').click()")
+          chrome.wait_for("document.getElementById('project-dialog').open")
+          chrome.eval("""window.sel = document.getElementById('pf-pm');
+            window.trigger = sel.parentElement.querySelector('.select-trigger');
+            window.menu = () => document.querySelector('.select-menu');
+            window.changes = 0; sel.addEventListener('change', () => changes++);
+            trigger.scrollIntoView({block:'center'}); true""")
+          chrome.eval("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(true))))")
+          self.assertEqual(chrome.eval("trigger.offsetHeight"), 36 if width == 1440 else 44)
+          self.assertTrue(chrome.eval("document.documentElement.scrollWidth <= innerWidth"))
+          self.assertTrue(chrome.eval("document.querySelectorAll('select[id]').length === 12 && [...document.querySelectorAll('select')].every(s=>s.closest('.lyra-select'))"))
+          if coarse:
+            self.assertTrue(chrome.eval("""(() => { const b=trigger.getBoundingClientRect(); return matchMedia('(pointer:coarse)').matches &&
+              document.elementFromPoint(b.x+b.width/2,b.y+b.height/2)===sel && sel.tabIndex===0 && trigger.tabIndex===-1; })()"""))
+            x, y = chrome.eval("(()=>{const b=sel.getBoundingClientRect();return [b.x+b.width/2,b.y+b.height/2]})()")
+            chrome.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y}]})
+            chrome.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+            self.assertTrue(chrome.eval("!menu() && trigger.getAttribute('aria-expanded')==='false'"))
+          else:
+            self.press(chrome, 'Shift', 'ShiftLeft', 16, '')
+            chrome.eval("trigger.focus()")
+            self.assertEqual(chrome.eval("(()=>{const s=getComputedStyle(trigger);return [trigger.matches(':focus-visible'),s.outlineWidth,s.outlineOffset,s.boxShadow]})()"),
+                             [True, '2px', '2px', 'none'])
+            self.press(chrome, 'ArrowDown', 'ArrowDown', 40, '')
+            chrome.wait_for("menu() && menu().parentNode===sel.closest('dialog')")
+            self.assertTrue(chrome.eval("""(() => { const m=menu(), b=m.getBoundingClientRect(), s=m.querySelector('[aria-selected=true]');
+              return b.left>=7.9 && b.right<=innerWidth-7.9 && b.top>=7.9 && b.bottom<=innerHeight-7.9 &&
+                b.width>=Math.min(180,innerWidth-16) && b.width<=360 && b.height<=Math.min(320,innerHeight/2) &&
+                getComputedStyle(m).overscrollBehaviorY==='contain' && document.elementFromPoint(b.x+b.width/2,b.y+8).closest('[role=listbox]')===m &&
+                getComputedStyle(s,'::after').content.includes('✓') && s.offsetHeight>=32 && trigger.getAttribute('aria-controls')===m.id; })()"""))
+            self.press(chrome, 'End', 'End', 35, '')
+            self.press(chrome, 'Escape', 'Escape', 27, '')
+            self.assertTrue(chrome.eval("!menu() && changes===0 && document.activeElement===trigger"))
+            self.press(chrome, 'Enter', 'Enter', 13, '')
+            self.press(chrome, 'End', 'End', 35, '')
+            self.press(chrome, 'Enter', 'Enter', 13, '')
+            self.assertTrue(chrome.eval("!menu() && changes===1 && sel.selectedIndex===sel.length-1 && trigger.title===sel.selectedOptions[0].label"))
+            self.press(chrome, ' ', 'Space', 32, ' ')
+            self.press_tab(chrome)
+            self.assertTrue(chrome.eval("!menu() && document.activeElement===trigger && sel.closest('dialog').open"))
+          self.assertEqual(chrome.console_problems(), [])
+        finally:
+          chrome.close()
+
   def test_guest_workspace_phone_desktop_both_themes(self):
     # The guest browser uses its own cookie on the actual server, outside the Owner QA proxy.
     owner = self.board.owner

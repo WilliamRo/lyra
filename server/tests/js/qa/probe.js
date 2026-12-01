@@ -332,13 +332,15 @@
       ok(atEnd(q('#messages')), 'at the bottom when it was left at the bottom');
       await noCrossing('scroll restore');
     });
-    await step('selects: native pickers with a theme-drawn chevron; question options are calm rounded boxes', async () => {
+    await step('selects: native form controls have themed triggers; question options are calm rounded boxes', async () => {
       const sels = qa('select');
       ok(sels.length >= 8, 'selects in the page: ' + sels.length);
       sels.forEach((el) => {
-        const cs = getComputedStyle(el);
-        ok(cs.appearance === 'none' && cs.backgroundImage.indexOf('linear-gradient') !== -1, `${el.id || el.className || 'select'} chevron`);
-        ok(parseFloat(cs.paddingRight) >= 24, `${el.id || 'select'} leaves room for the chevron`);
+        const button = el.closest('.lyra-select').querySelector('.select-trigger');
+        const chevron = getComputedStyle(button, '::after');
+        ok(button.getAttribute('role') === 'combobox' && parseFloat(chevron.borderRightWidth) > 0 &&
+          (!button.offsetWidth || chevron.transform !== 'none'), 'trigger chevron');
+        ok(button.getAttribute('aria-haspopup') === 'listbox' && button.title === (el.selectedOptions[0]?.label || ''), 'native selection mirrored');
       });
       // The seeded cards are answered by now: measure a stand-in option with the board's own styles.
       const row = document.createElement('div');
@@ -631,12 +633,22 @@
       const models = q('select[data-focus^="model-"]', ctl(id));
       pick(models, 'model-c');
       await until(() => q('select[data-focus^="model-"]', ctl(id)).value === 'model-c', 2000, 'draft');
-      q('select[data-focus^="model-"]', ctl(id)).focus();
-      await stubModel('claude', Object.assign({}, CATALOG, { updated_at: 2 }));   // a real principal event, then a board refresh
+      const before = q('select[data-focus^="model-"]', ctl(id));
+      const trigger = before.parentElement.querySelector('.select-trigger');
+      ok(trigger.offsetHeight === 32, 'compact model control');
+      trigger.focus();
+      key(trigger, 'ArrowDown');
+      const menu = q('.select-menu');
+      ok(menu && menu.parentElement === document.body, 'drawer listbox portal');
+      key(menu, 'Home');
+      await stubModel('claude', Object.assign({}, CATALOG, { models: CATALOG.models.map(m => ({ ...m, description: 'Updated description' })) }));   // a real principal event, then a board refresh
       await wait(900);
       const now = q('select[data-focus^="model-"]', ctl(id));
       ok(now.value === 'model-c', 'the unsaved choice survives the refresh');
-      ok(document.activeElement === now, 'and keeps keyboard focus');
+      ok(now !== before && document.activeElement === menu && q('.select-menu') === menu, 'open across refresh');
+      ok(document.getElementById(menu.getAttribute('aria-activedescendant')).textContent === 'Model A', 'active row survives');
+      key(menu, 'Escape');
+      ok(document.activeElement === now.parentElement.querySelector('.select-trigger'), 'and keeps trigger focus');
       await noCrossing('model controls');
     });
   }
@@ -649,7 +661,7 @@
       const id = agentIdOf('Claude');
       if (agentMain('Claude').getAttribute('aria-expanded') !== 'true') agentMain('Claude').click();
       await until(() => ctl(id) && q('select', ctl(id)), 3000, 'drawer');
-      const sels = qa('select', ctl(id));
+      const sels = qa('.select-trigger', ctl(id));
       ok(sels.length === 2 && sels.every((x) => tall(x)), 'two 44 px selects');
       ok(Math.abs(sels[0].getBoundingClientRect().left - sels[1].getBoundingClientRect().left) < 2, 'stacked, one column');
       qa('.model-ctl-actions button', ctl(id)).forEach((b) => ok(tall(b), 'button ' + b.textContent));
