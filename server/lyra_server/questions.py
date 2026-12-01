@@ -232,7 +232,8 @@ class QuestionsMixin:
         'message_id': row['id'], 'card_index': index, 'conversation_id': row['conversation_id'],
         'conversation_kind': row['conversation_kind'], 'project_id': row['project_id'],
         'task_id': row['task_id'], 'sender_id': row['sender_id'], 'created_at': row['created_at'],
-        'title': spec['title'] or spec['questions'][0]['label'][:160], 'norm_title': title,
+        'title': spec['title'] or spec['questions'][0]['label'][:160], 'has_title': bool(spec['title']),
+        'norm_title': title,
         'question_count': len(spec['questions']), 'policy': spec['can_answer'], 'spec': spec,
       }
       self._questions[(row['id'], index)] = entry
@@ -315,7 +316,8 @@ class QuestionsMixin:
         'message_id': e['message_id'], 'card_index': e['card_index'],
         'conversation_id': e['conversation_id'], 'conversation_kind': e['conversation_kind'],
         'conversation_title': title, 'project_id': e['project_id'], 'task_id': e['task_id'],
-        'title': e['title'], 'question_count': e['question_count'], 'created_at': e['created_at'],
+        'title': e['title'], 'has_title': e['has_title'], 'question_count': e['question_count'],
+        'created_at': e['created_at'],
         'asker': {'id': asker['id'], 'handle': asker['handle'], 'display_name': asker['display_name'],
                   'avatar': loads(asker['avatar'])},
       })

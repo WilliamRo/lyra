@@ -5286,7 +5286,8 @@ class PendingQuestionTests(ServerCase):
     self.assertIn((ask['id'], 0), self.keys(owner))
     board = owner.call('GET', '/api/v1/board')[1]
     item = next(q for q in board['questions_open'] if q['message_id'] == ask['id'])
-    self.assertEqual((item['title'], item['question_count'], item['conversation_kind']), ('Release branch', 2, 'owner_agent'))
+    self.assertEqual((item['title'], item['has_title'], item['question_count'], item['conversation_kind']),
+                     ('Release branch', True, 2, 'owner_agent'))
     self.assertIsNone(item['conversation_title'])
     self.assertEqual(item['asker']['handle'], 'pq-dm')
     self.assertNotIn('spec', item)
@@ -5328,6 +5329,9 @@ class PendingQuestionTests(ServerCase):
     quoted = self.say(agent, '> ' + self.card('Quoted').replace('\n', '\n> ') + '\n\n' + self.card('After quote'))
     self.assertIn((quoted['id'], 1), self.keys(owner), 'the index counts quoted cards like data-q-index')
     self.assertNotIn((quoted['id'], 0), self.keys(owner), 'a quoted card is a reference, not an ask')
+    untitled = self.say(agent, self.card(labels=('Pick a split', 'Notes')))
+    row = next(q for q in owner.call('GET', '/api/v1/questions/open')[1]['questions'] if q['message_id'] == untitled['id'])
+    self.assertEqual((row['title'], row['has_title']), ('Pick a split', False), 'untitled: first label, flagged')
     bad = self.say(agent, '```lyra-questions\n{"questions": [oops\n```')
     peer = self.say(agent, self.card('Between agents'), to=other.handle)
     named = self.say(agent, self.card('For a guest', can_answer=['someone']))

@@ -248,7 +248,7 @@ The Owner may answer every card; a guest may answer only when the card's `can_an
 | --- | --- | --- |
 | GET | `/api/v1/questions/open` | `{questions: [...], count}`, oldest first. Owner and guest browser sessions. |
 
-Each item has message_id, card_index, conversation_id, conversation_kind, conversation_title (task title, project name, or null for a direct message), project_id, task_id, title (the card title, else its first question), question_count, created_at and asker (id, handle, display_name, avatar). Card JSON is never included.
+Each item has message_id, card_index, conversation_id, conversation_kind, conversation_title (task title, project name, or null for a direct message), project_id, task_id, title (the card title, else its first question), has_title (false when the card had no title, so notifications can use their generic fallback), question_count, created_at and asker (id, handle, display_name, avatar). Card JSON is never included.
 
 The Owner's list holds cards whose `can_answer` is absent, `owner`, `all` or `guests`; a card naming specific guests is theirs. A guest's list holds only cards the guest may answer, in chats the guest can open. Board snapshots include the same list as `questions_open`, and every conversation carries `open_questions`, the viewer's count for that chat.
 
