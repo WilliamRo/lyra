@@ -1672,21 +1672,33 @@ function renderByProvider(root, admitted) {
 
 function norm(v) { return String(v || '').trim().toLowerCase().replace(/\s+/g, ' '); }
 
-// Remaining quota at a glance: the primary (weekly) window and, when reported, the 5 h or session window.
+// Remaining quota at a glance: the primary (weekly) window and, when reported, the 5 h or session window,
+// grouped when a pool reports multiple named model groups.
 function quotaBars(pool) {
   const bars = B.quotaBars(pool);
   if (!bars.length) return h('span', { class: 'rail-sub', text: 'quota unknown' });
-  return h('span', { class: 'quota-bars' }, bars.map((b) => {
+  const grouped = bars.some((b) => b.group);
+  const children = [];
+  let lastGroup = null;
+  for (const b of bars) {
+    if (grouped && b.group && b.group !== lastGroup) {
+      lastGroup = b.group;
+      children.push(h('span', { class: 'qbar-group', text: b.group }));
+    }
     const fill = h('span', { class: 'fill ' + b.cls });
     fill.style.width = pct(b.remaining) + '%';
     const prefix = `${b.name}: ${Math.round(b.remaining)}% left`;
     const text = quotaText(prefix, b.resets_at);
-    return h('span', Object.assign({ class: 'qbar' + (b.short ? ' is-short' : ''), title: text, 'data-window': b.label },
-      resetAttrs(prefix, b.resets_at)),
+    const attrs = Object.assign(
+      { class: 'qbar' + (b.short ? ' is-short' : ''), title: text, 'data-window': b.label },
+      resetAttrs(prefix, b.resets_at));
+    if (b.group) attrs['data-group'] = b.group;
+    children.push(h('span', attrs,
       h('span', { class: 'qbar-label', text: b.label }),
       h('span', { class: 'track', role: 'img', 'aria-label': text }, fill),
-      h('span', { class: 'qbar-val tnum', text: `${Math.round(b.remaining)}%` }));
-  }));
+      h('span', { class: 'qbar-val tnum', text: `${Math.round(b.remaining)}%` })));
+  }
+  return h('span', { class: 'quota-bars' + (grouped ? ' is-grouped' : '') }, children);
 }
 
 const RUNTIME_LABELS = {
@@ -1767,11 +1779,14 @@ function poolGroup(pool, agents) {
 
 function renderQuotaAlert() {
   const box = clear($('quota-alert'));
-  const low = (S.board.pools || []).map((p) => ({ p, rem: poolRemaining(p) })).filter((x) => x.rem != null && x.rem < 10);
+  const low = (S.board.pools || [])
+    .map((p) => ({ p, info: B.quotaLowInfo ? B.quotaLowInfo(p) : { remaining: poolRemaining(p), group: null } }))
+    .filter((x) => x.info && x.info.remaining != null && x.info.remaining < 10);
   box.hidden = !low.length;
   if (!low.length) return;
   const first = low[0];
-  box.append(document.createTextNode(`Quota low: ${first.p.label} has ${Math.round(first.rem)}% left. `),
+  const scope = first.info.group ? ` (${first.info.group})` : '';
+  box.append(document.createTextNode(`Quota low: ${first.p.label}${scope} has ${Math.round(first.info.remaining)}% left. `),
     h('button', { type: 'button', onclick: () => {
       S.view.agentGroupMode = 'provider';
       if (!S.view.expandedPoolIds.includes(first.p.id)) S.view.expandedPoolIds.push(first.p.id);

@@ -1649,6 +1649,29 @@ class PoolTests(ServerCase):
     self.assertEqual(o.call('PATCH', f"/api/v1/admin/pools/{p1['id']}",
                             {'reporter_principal_id': c.pid})[0], 422)  # not a member
 
+  def test_pool_grouped_usage_preserves_and_clips_group(self):
+    o = self.owner()
+    _, p = o.call('POST', '/api/v1/admin/pools', {'provider': 'google', 'label': 'Google Ultra'})
+    rep = self.agent(o, 'gem', pool_id=p['id'])
+    self.assertEqual(o.call('PATCH', f"/api/v1/admin/pools/{p['id']}",
+                            {'reporter_principal_id': rep.pid})[0], 200)
+    usage = {'metrics': [
+      {'name': 'Gemini Weekly', 'group': 'Gemini', 'used_pct': 14.0, 'remaining_pct': 86.0},
+      {'name': 'Gemini 5-hour', 'group': '   ', 'used_pct': 19.0, 'remaining_pct': 81.0},
+      {'name': 'Claude/GPT Weekly', 'group': 'G' * 40, 'used_pct': 5.0, 'remaining_pct': 95.0},
+      {'name': 'Claude/GPT 5-hour', 'group': 'Claude/GPT', 'used_pct': 0.0, 'remaining_pct': 100.0},
+    ]}
+    self.assertTrue(self.checkin(rep, usage=usage)['accepted_usage'])
+    st, u = o.call('GET', '/api/v1/usage')
+    self.assertEqual(st, 200)
+    pools = {pool['label']: pool for prov in u['providers'] for pool in prov['pools']}
+    metrics = pools['Google Ultra']['usage']['metrics']
+    self.assertEqual(len(metrics), 4)
+    self.assertEqual(metrics[0].get('group'), 'Gemini')
+    self.assertNotIn('group', metrics[1])
+    self.assertEqual(metrics[2].get('group'), 'G' * 32)
+    self.assertEqual(metrics[3].get('group'), 'Claude/GPT')
+
 
 # =============================================================================
 # SSE replay and backup/restore (D1)

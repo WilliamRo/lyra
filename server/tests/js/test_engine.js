@@ -351,6 +351,52 @@
     assert.eq(LB.quotaBars({ usage: { metrics: [{ name: 'Weekly' }] } }).length, 0, 'metrics without numbers are skipped');
     ['5h', '5-hour window', '5 hours', 'Five-hour limit', 'Session'].forEach(function (n) { assert.ok(LB.isShortWindow(n), n); });
     ['15h rolling', 'Weekly window', 'Monthly'].forEach(function (n) { assert.ok(!LB.isShortWindow(n), n); });
+
+    var grouped = LB.quotaBars({
+      usage: {
+        metrics: [
+          { name: 'Gemini Weekly', group: 'Gemini', remaining_pct: 86 },
+          { name: 'Gemini 5-hour', group: 'Gemini', remaining_pct: 81 },
+          { name: 'Claude/GPT Weekly', group: 'Claude/GPT', remaining_pct: 95 },
+          { name: 'Claude/GPT 5-hour', group: 'Claude/GPT', remaining_pct: 100 },
+        ],
+      },
+    });
+    assert.deep(grouped.map(function (b) { return [b.group, b.label, b.remaining, b.cls, b.short]; }), [
+      ['Gemini', 'Week', 86, 'ok', false],
+      ['Gemini', '5h', 81, 'ok', true],
+      ['Claude/GPT', 'Week', 95, 'ok', false],
+      ['Claude/GPT', '5h', 100, 'ok', true],
+    ]);
+
+    var singleGrouped = LB.quotaBars({
+      usage: {
+        metrics: [
+          { name: 'Gemini Weekly', group: 'Gemini', remaining_pct: 60 },
+          { name: 'Gemini 5-hour', group: 'Gemini', remaining_pct: 18 },
+        ],
+      },
+    });
+    assert.deep(singleGrouped.map(function (b) { return [b.group, b.label, b.remaining, b.cls, b.short]; }), [
+      [undefined, 'Week', 60, 'ok', false],
+      [undefined, '5h', 18, 'warn', true],
+    ]);
+
+    assert.deep(LB.quotaLowInfo({
+      usage: {
+        metrics: [
+          { name: 'Gemini Weekly', group: 'Gemini', remaining_pct: 5 },
+          { name: 'Claude/GPT Weekly', group: 'Claude/GPT', remaining_pct: 1 },
+        ],
+      },
+    }), { remaining: 1, group: 'Claude/GPT' });
+    assert.deep(LB.quotaLowInfo({
+      usage: { metrics: [{ name: 'Gemini Weekly', group: 'Gemini', remaining_pct: 5 }] },
+    }), { remaining: 5, group: null });
+    assert.deep(LB.quotaLowInfo({
+      usage: { metrics: [{ name: 'Weekly window', remaining_pct: 8 }] },
+    }), { remaining: 8, group: null });
+    assert.eq(LB.quotaLowInfo({ usage: { metrics: [] } }), null);
   });
 
   test('board: conversation groups, hidden DMs, agent DM paging and owner-only unread', function () {

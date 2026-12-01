@@ -378,6 +378,10 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 
 /* Remaining quota on pool cards: the primary window and the 5 h or session window. */
 .quota-bars { display: grid; gap: 4px; width: 100%; min-width: 0; }
+.quota-bars.is-grouped { gap: 3px; }
+.qbar-group { font-size: .7rem; font-weight: 600; color: var(--muted); line-height: 1.15;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; max-width: 100%; }
+.qbar-group:not(:first-child) { margin-top: .4rem; }
 .qbar { display: grid; grid-template-columns: 2.7em minmax(0, 1fr) 2.5em; align-items: center; gap: .3rem; min-width: 0;
   font-size: .66rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .qbar .track { height: 5px; border-radius: 3px; background: color-mix(in srgb, var(--line-strong) 70%, transparent); }

@@ -1,6 +1,6 @@
 // Lyra board.js: pure board rules shared by app.js and the tests (no rendering, no network).
 //
-//   LyraBoard.quotaBars(pool)            -> up to two remaining-quota bars: primary (weekly) and short (5 h / session)
+//   LyraBoard.quotaBars(pool)            -> remaining-quota bars per pool (or per named group when multi-group)
 //   LyraBoard.convGroups(convs, opts)    -> { pinned, dm, group (project nodes), team, page, pages } for the list
 //   LyraBoard.projectTree(convs, projects, opts) -> { nodes, pinned, elsewhere, suppressed }: project chats over task chats
 //   LyraBoard.ownerUnread(conv)          -> unread count that may alert the owner (0 for agent-to-agent)
@@ -119,20 +119,60 @@
     return first.length > 7 ? first.slice(0, 6) + '…' : first;
   }
 
-  // The pool card shows the primary (weekly, else first) window and, when present, the short window.
-  function quotaBars(pool) {
-    var metrics = ((pool && pool.usage && pool.usage.metrics) || []).map(function (m) {
-      return { name: String(m.name || 'Quota'), remaining: remainingOf(m), resets_at: m.resets_at };
-    }).filter(function (m) { return m.remaining != null; });
+  function pickWindowBars(metrics, group) {
     var short = null, primary = null;
     metrics.forEach(function (m) { if (!short && isShortWindow(m.name)) short = m; });
     metrics.forEach(function (m) { if (!primary && m !== short && WEEK_RE.test(m.name)) primary = m; });
     metrics.forEach(function (m) { if (!primary && m !== short) primary = m; });
     return [primary, short].filter(Boolean).map(function (m) {
       var isShort = m === short;
-      return { name: m.name, label: shortLabel(m.name, isShort), remaining: m.remaining, cls: remClass(m.remaining),
-               short: isShort, resets_at: m.resets_at };
+      var bar = { name: m.name, label: shortLabel(m.name, isShort), remaining: m.remaining, cls: remClass(m.remaining),
+                  short: isShort, resets_at: m.resets_at };
+      if (group) bar.group = group;
+      return bar;
     });
+  }
+
+  // The pool card shows the primary (weekly, else first) window and, when present, the short window,
+  // or one pair per named group when metrics span multiple model groups (e.g., Gemini + Claude/GPT).
+  function quotaBars(pool) {
+    var metrics = ((pool && pool.usage && pool.usage.metrics) || []).map(function (m) {
+      return {
+        name: String(m.name || 'Quota'),
+        group: typeof m.group === 'string' ? m.group.trim() : '',
+        remaining: remainingOf(m),
+        resets_at: m.resets_at,
+      };
+    }).filter(function (m) { return m.remaining != null; });
+    var order = [], byGroup = Object.create(null);
+    metrics.forEach(function (m) {
+      if (!m.group) return;
+      if (!byGroup[m.group]) { byGroup[m.group] = []; order.push(m.group); }
+      byGroup[m.group].push(m);
+    });
+    if (order.length < 2) return pickWindowBars(metrics, '');
+    var out = [];
+    order.slice(0, 4).forEach(function (g) {
+      out = out.concat(pickWindowBars(byGroup[g], g));
+    });
+    return out;
+  }
+
+  // Lowest remaining quota for a pool, naming the group when metrics span 2+ named groups.
+  function quotaLowInfo(pool) {
+    var metrics = ((pool && pool.usage && pool.usage.metrics) || []).map(function (m) {
+      return {
+        group: typeof m.group === 'string' ? m.group.trim() : '',
+        remaining: remainingOf(m),
+      };
+    }).filter(function (m) { return m.remaining != null; });
+    if (!metrics.length) return null;
+    var groups = Object.create(null), groupCount = 0, lowest = metrics[0];
+    metrics.forEach(function (m) {
+      if (m.group && !groups[m.group]) { groups[m.group] = true; groupCount += 1; }
+      if (m.remaining < lowest.remaining) lowest = m;
+    });
+    return { remaining: lowest.remaining, group: groupCount >= 2 && lowest.group ? lowest.group : null };
   }
 
   function lastAt(c) { return (c && c.last && c.last.created_at) || 0; }
@@ -1522,6 +1562,7 @@
     remainingOf: remainingOf,
     remClass: remClass,
     quotaBars: quotaBars,
+    quotaLowInfo: quotaLowInfo,
     ownerUnread: ownerUnread,
     paginate: paginate,
     convGroups: convGroups,

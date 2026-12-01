@@ -148,7 +148,7 @@ def clean_modes(modes):
 
 
 def clean_usage(usage):
-  """Provider-neutral metrics: [{name, used_pct, remaining_pct, resets_at, unit, note}]."""
+  """Provider-neutral metrics: [{name, group, used_pct, remaining_pct, resets_at, unit, note}]."""
   if not isinstance(usage, dict):
     return None
   metrics = []
@@ -156,6 +156,9 @@ def clean_usage(usage):
     if not isinstance(m, dict) or not m.get('name'):
       continue
     item = {'name': _clip(m.get('name'), 40)}
+    group = _clip(m.get('group'), 32)
+    if group:
+      item['group'] = group
     for k in ('used_pct', 'remaining_pct'):
       v = m.get(k)
       if isinstance(v, (int, float)):
