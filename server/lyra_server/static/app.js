@@ -128,6 +128,7 @@ function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); return
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICONS = {
+  close: 'M5 5l14 14M19 5L5 19',
   plus: 'M12 5.5v13M5.5 12h13',
   pin: 'M9 4h6l-1 5 3 3H7l3-3-1-5zM12 15v5',
   back: 'M15 6l-6 6 6 6',
@@ -325,14 +326,17 @@ function presenceDot(a) {
 
 // --- toasts: short confirmations and errors that float above everything else -------------
 document.addEventListener('lyra-select-option-removed', () => toast('The selected option is no longer available.'));
-function toast(text, kind) {
+function toast(text, kind, action) {
   const box = $('toasts');
-  const t = h('div', { class: 'toast' + (kind ? ' is-' + kind : ''), role: kind === 'bad' ? 'alert' : null },
+  const t = h('div', { class: 'toast' + (kind ? ' is-' + kind : ''), role: kind === 'bad' ? 'alert' : action ? 'status' : null },
     h('span', { class: 'toast-text', text }),
+    action ? h('button', { type: 'button', class: 'toast-action', onclick: () => {
+      t.remove(); action.run();
+    } }, action.label) : null,
     h('button', { type: 'button', class: 'toast-close', 'aria-label': 'Dismiss', onclick: () => t.remove() }, '×'));
   box.append(t);
   while (box.children.length > 3) box.firstChild.remove();
-  setTimeout(() => { t.classList.add('is-leaving'); setTimeout(() => t.remove(), 200); }, kind === 'bad' ? 6000 : 3200);
+  setTimeout(() => { t.classList.add('is-leaving'); setTimeout(() => t.remove(), 200); }, kind === 'bad' || action ? 6000 : 3200);
   return t;
 }
 
@@ -623,12 +627,12 @@ function loadView() {
     expandedProviderIds: [], expandedPoolIds: [], selectedConvId: null, pendingAgentId: null,
     activeProjectId: null, projectStatusFilter: 'all', taskStatusFilter: 'all', mobileChatView: 'list',
     projectView: 'list', theme: null, sidebarCollapsed: false, sidebarWidth: SIDEBAR.initial, notify: false,
-    mutedAgentIds: [], groupMentionsOnly: true, groupNotificationOverrides: {} };
+    quotaAlertDismissed: [], mutedAgentIds: [], groupMentionsOnly: true, groupNotificationOverrides: {} };
 }
 
 function saveView() {
   if (!store || !S.view) return;
-  const { groupMentionsOnly, groupNotificationOverrides, ...changes } = S.view;
+  const { groupMentionsOnly, groupNotificationOverrides, quotaAlertDismissed, ...changes } = S.view;
   store.view.patch(changes);
 }
 
@@ -1266,6 +1270,10 @@ function updateGroupSetting(c, value) {
 window.addEventListener('storage', ev => {
   if (!store || !S.view || isGuest() || (ev.key !== store.view.key && ev.key !== null)) return;
   const next = store.view.load();
+  if (JSON.stringify(next.quotaAlertDismissed) !== JSON.stringify(S.view.quotaAlertDismissed)) {
+    S.view.quotaAlertDismissed = next.quotaAlertDismissed;
+    if (S.board) renderQuotaAlert(false);
+  }
   if (next.groupMentionsOnly === S.view.groupMentionsOnly &&
       JSON.stringify(next.groupNotificationOverrides) === JSON.stringify(S.view.groupNotificationOverrides)) return;
   S.view.groupMentionsOnly = next.groupMentionsOnly;
@@ -2045,16 +2053,6 @@ function uptime(sec) {
   return d ? `${d} d ${hrs} h` : `${hrs} h ${Math.floor((sec % 3600) / 60)} min`;
 }
 
-function poolRemaining(pool) {
-  const metrics = (pool.usage && pool.usage.metrics) || [];
-  let low = null;
-  for (const m of metrics) {
-    const rem = typeof m.remaining_pct === 'number' ? m.remaining_pct : typeof m.used_pct === 'number' ? 100 - m.used_pct : null;
-    if (rem != null && (low == null || rem < low)) low = rem;
-  }
-  return low;
-}
-
 function remClass(rem) { return rem == null ? '' : rem < 10 ? 'bad' : rem < 30 ? 'warn' : 'ok'; }
 
 // A reported reset time (epoch seconds, as a number or a string, or an ISO date) in epoch seconds, else null.
@@ -2090,9 +2088,11 @@ function paintResetCountdowns() {
     if (el.classList.contains('qbar')) {
       el.title = text;
       const track = el.querySelector('.track');
-      if (track) track.setAttribute('aria-label', text);
+      if (track) track.setAttribute('aria-label', text + (el.classList.contains('is-low') ? ', low' : ''));
     } else {
       el.textContent = text;
+      const row = el.closest('.meter.is-low');
+      if (row) row.querySelector('.track').setAttribute('aria-label', row.querySelector('.muted').textContent + ': ' + text + ', low');
     }
   });
 }
@@ -2117,6 +2117,8 @@ function renderByProvider(root, admitted) {
       h('button', { type: 'button', class: 'provider-head quiet', 'aria-expanded': String(!isCollapsed),
         onclick: () => { toggleIn(S.view.expandedProviderIds, key); renderAgents(); } },
         h('span', { class: 'ph-name' }, prov(key, 18), providerName(key)),
+        isCollapsed && group.pools.some(p => B.quotaLowInfo(p)?.remaining < 10)
+          ? h('span', { class: 'pill bad', text: 'Quota low' }) : null,
         h('span', { class: 'muted tnum', text: `${group.pools.length} account${group.pools.length === 1 ? '' : 's'}, ${activeCount} online` })));
     if (!isCollapsed) {
       for (const pool of group.pools) section.append(poolGroup(pool, agentsIn(pool)));
@@ -2144,19 +2146,20 @@ function quotaBars(pool) {
   for (const b of bars) {
     if (grouped && b.group && b.group !== lastGroup) {
       lastGroup = b.group;
-      children.push(h('span', { class: 'qbar-group', text: b.group }));
+      const low = B.quotaLevels(pool).some(level => level.group === b.group && level.remaining < 10);
+      children.push(h('span', { class: 'qbar-group' + (low ? ' is-low' : ''), text: b.group }));
     }
     const fill = h('span', { class: 'fill ' + b.cls });
     fill.style.width = pct(b.remaining) + '%';
     const prefix = `${b.name}: ${Math.round(b.remaining)}% left`;
     const text = quotaText(prefix, b.resets_at);
     const attrs = Object.assign(
-      { class: 'qbar' + (b.short ? ' is-short' : ''), title: text, 'data-window': b.label },
+      { class: 'qbar' + (b.short ? ' is-short' : '') + (b.cls === 'bad' ? ' is-low' : ''), title: text, 'data-window': b.label },
       resetAttrs(prefix, b.resets_at));
     if (b.group) attrs['data-group'] = b.group;
     children.push(h('span', attrs,
       h('span', { class: 'qbar-label', text: b.label }),
-      h('span', { class: 'track', role: 'img', 'aria-label': text }, fill),
+      h('span', { class: 'track', role: 'img', 'aria-label': text + (b.cls === 'bad' ? ', low' : '') }, fill),
       h('span', { class: 'qbar-val tnum', text: `${Math.round(b.remaining)}%` })));
   }
   return h('span', { class: 'quota-bars' + (grouped ? ' is-grouped' : '') }, children);
@@ -2201,11 +2204,12 @@ function poolGroup(pool, agents) {
   const runtimeSummary = poolRuntimeSummary(agents);
   const runtimeSub = distinct(runtimeSummary);
   const plan = distinct(pool.subscription);
-  const card = h('button', { type: 'button', class: 'rail-card pool-card', 'aria-expanded': String(expanded), 'aria-controls': detailsId,
-    'data-pool-id': pool.id, title: [pool.label, runtimeSummary, pool.subscription].filter(Boolean)
-      .filter((v, i, arr) => arr.findIndex((x) => norm(x) === norm(v)) === i).join(', '),
+  const low = B.quotaLowInfo(pool)?.remaining < 10;
+  const card = h('button', { type: 'button', class: 'rail-card pool-card' + (low ? ' is-low' : ''), 'aria-expanded': String(expanded), 'aria-controls': detailsId,
+    'data-pool-id': pool.id, 'data-focus': 'pool-' + pool.id, title: [pool.label, runtimeSummary, pool.subscription].filter(Boolean)
+      .filter((v, i, arr) => arr.findIndex((x) => norm(x) === norm(v)) === i).concat(low ? ['Quota low'] : []).join(', '),
     onclick: () => { toggleIn(S.view.expandedPoolIds, pool.id); renderAgents(); } },
-    h('span', { class: 'rail-title' }, prov(pool.provider, 13), h('span', { class: 'rail-name', text: pool.label }),
+    h('span', { class: 'rail-title' }, h('span', { class: 'rail-name', text: pool.label }),
       railChev(expanded)),
     runtimeSub ? h('span', { class: 'rail-sub', text: runtimeSub }) : null,
     plan ? h('span', { class: 'pill info', text: plan }) : null,
@@ -2214,14 +2218,19 @@ function poolGroup(pool, agents) {
   if (expanded) {
     details = h('div', { class: 'rail-details', id: detailsId });
     const metrics = (pool.usage && pool.usage.metrics) || [];
+    const groups = new Set(metrics.map(m => String(m.group || '').trim()).filter(Boolean));
     for (const m of metrics) {
       const remain = typeof m.remaining_pct === 'number' ? m.remaining_pct : typeof m.used_pct === 'number' ? 100 - m.used_pct : null;
       if (remain == null) continue;
       // Quota windows show what remains, like the collapsed card's bars and the "N% left" text.
       const left = `${Math.round(remain)}% left`;
-      details.append(meter(m.name, remain, quotaText(left, m.resets_at),
-        { cls: remClass(remain), ariaLabel: `${m.name} ${Math.round(pct(remain))}% left`, valAttrs: resetAttrs(left, m.resets_at),
-          stacked: true }));
+      const group = String(m.group || '').trim();
+      const label = groups.size > 1 && group ? group + ', ' + m.name : m.name;
+      const row = meter(label, remain, quotaText(left, m.resets_at),
+        { cls: remClass(remain), ariaLabel: remain < 10 ? quotaText(label + ': ' + left, m.resets_at) + ', low' : label + ' ' + left,
+          valAttrs: resetAttrs(left, m.resets_at), stacked: true });
+      row.classList.toggle('is-low', remain < 10);
+      details.append(row);
     }
     if (!metrics.length) details.append(h('p', { class: 'muted', text: 'No usage reported yet.' }));
     const kv = h('dl', { class: 'kv' });
@@ -2238,26 +2247,82 @@ function poolGroup(pool, agents) {
   return railGroup(card, agents, details, !agents.some((a) => a.presence.online));
 }
 
-function renderQuotaAlert() {
-  const box = clear($('quota-alert'));
-  const low = (S.board.pools || [])
-    .map((p) => ({ p, info: B.quotaLowInfo ? B.quotaLowInfo(p) : { remaining: poolRemaining(p), group: null } }))
-    .filter((x) => x.info && x.info.remaining != null && x.info.remaining < 10);
-  box.hidden = !low.length;
-  if (!low.length) return;
-  const first = low[0];
-  const scope = first.info.group ? ` (${first.info.group})` : '';
-  box.append(document.createTextNode(`Quota low: ${first.p.label}${scope} has ${Math.round(first.info.remaining)}% left. `),
-    h('button', { type: 'button', onclick: () => {
-      S.view.agentGroupMode = 'provider';
-      if (!S.view.expandedPoolIds.includes(first.p.id)) S.view.expandedPoolIds.push(first.p.id);
-      const k = MOD.brand ? MOD.brand.key(first.p.provider) : String(first.p.provider).toLowerCase();
-      S.view.expandedProviderIds = S.view.expandedProviderIds.filter((x) => x !== k);
-      saveView(); renderAgents();
-      if (!mqDesktop.matches) setTab('agents');      // on desktop the sidebar is already visible
-      const el = document.querySelector(`[data-pool-id="${first.p.id}"]`);
-      if (el) el.scrollIntoView({ block: 'nearest' });
-    } }, 'Show pool'));
+function saveQuotaDismissals(keys) {
+  S.view.quotaAlertDismissed = keys;
+  if (store) store.view.patch({ quotaAlertDismissed: keys });
+}
+
+function focusQuotaControl() {
+  const next = document.querySelector('#quota-alert:not([hidden]) .quota-hide')
+    || document.querySelector('.seg-btn[data-group][aria-checked="true"]');
+  if (next) next.focus({ preventScroll: true });
+}
+
+function showQuotaPool(pool) {
+  S.view.agentGroupMode = 'provider';
+  if (!S.view.expandedPoolIds.includes(pool.id)) S.view.expandedPoolIds.push(pool.id);
+  const key = MOD.brand ? MOD.brand.key(pool.provider) : String(pool.provider).toLowerCase();
+  S.view.expandedProviderIds = S.view.expandedProviderIds.filter(k => k !== key);
+  saveView(); renderAgents();
+  if (!mqDesktop.matches) setTab('agents');
+  const card = document.querySelector('.pool-card[data-pool-id="' + pool.id + '"]');
+  if (!card) return;
+  const group = card.closest('.rail-group');
+  group.scrollIntoView({ block: 'nearest' });
+  group.classList.add('is-jump-target');
+  setTimeout(() => group.classList.remove('is-jump-target'), JUMP_MS);
+  card.focus({ preventScroll: true });
+}
+
+function renderQuotaAlert(persist = true) {
+  const box = $('quota-alert');
+  const focused = box.contains(document.activeElement) ? document.activeElement.className : null;
+  const pools = S.board.pools || [];
+  const poolIds = new Set(pools.map(p => String(p.id)));
+  const levels = new Map();
+  const alerts = [];
+  const saved = persist && store ? store.view.load().quotaAlertDismissed : S.view.quotaAlertDismissed;
+  const groupedPools = new Set(saved.filter(key => key.indexOf(':') < key.length - 1).map(key => key.slice(0, key.indexOf(':'))));
+  for (const pool of pools) {
+    // A partial report must not turn a dismissed named group into a new pool-wide alert.
+    for (const { group, remaining } of B.quotaLevels(pool, groupedPools.has(String(pool.id)))) {
+      const key = pool.id + ':' + (group || '');
+      levels.set(key, remaining);
+      if (remaining < 10) {
+        const label = !group ? pool.label : pool.label.endsWith(')') ? pool.label + ', ' + group : pool.label + ' (' + group + ')';
+        alerts.push({ key, pool, label, remaining });
+      }
+    }
+  }
+  const dismissed = saved.filter(key => poolIds.has(key.slice(0, key.indexOf(':'))) &&
+    (!levels.has(key) || levels.get(key) < 10));
+  if (persist && dismissed.length !== saved.length) saveQuotaDismissals(dismissed);
+  else S.view.quotaAlertDismissed = dismissed;
+  alerts.sort((a, b) => a.remaining - b.remaining || a.label.localeCompare(b.label) || a.pool.id - b.pool.id);
+  const first = alerts.find(a => !dismissed.includes(a.key));
+  clear(box);
+  box.hidden = !first;
+  if (first) {
+    const { key, pool, label, remaining } = first;
+    const hide = () => {
+      const keys = store ? store.view.load().quotaAlertDismissed : S.view.quotaAlertDismissed;
+      saveQuotaDismissals([...new Set([...keys, key])]);
+      renderQuotaAlert(); focusQuotaControl();
+      toast('Quota alert hidden until ' + label + ' is back above 10%.', null, { label: 'Undo', run: () => {
+        const current = store ? store.view.load().quotaAlertDismissed : S.view.quotaAlertDismissed;
+        saveQuotaDismissals(current.filter(k => k !== key));
+        renderQuotaAlert(); focusQuotaControl();
+      } });
+    };
+    box.append(h('span', { class: 'quota-copy' }, 'Quota low: ' + label + ' has ' + Math.round(remaining) + '% left. ',
+      h('button', { type: 'button', class: 'quota-show', onclick: () => showQuotaPool(pool) }, 'Show pool')),
+      h('button', { type: 'button', class: 'quota-hide', title: 'Hide until ' + label + ' is back above 10%',
+        'aria-label': 'Hide quota alert for ' + label, onclick: hide }, icon('close', 14)));
+  }
+  if (focused) {
+    const same = first && box.querySelector(focused === 'quota-show' ? '.quota-show' : '.quota-hide');
+    if (same) same.focus({ preventScroll: true }); else focusQuotaControl();
+  }
 }
 
 // --- Needs you ----------------------------------------------------------------

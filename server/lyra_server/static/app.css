@@ -387,8 +387,20 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
   border: 1px solid var(--line); }
 .seg-btn { min-height: 30px; padding: .2rem .5rem; font-size: .85rem; color: var(--muted); border-radius: 7px; }
 .seg-btn[aria-checked="true"] { background: var(--raised); color: var(--text); font-weight: 600; box-shadow: var(--shadow-1); }
-.quota-alert { font-size: .82rem; color: var(--bad); background: var(--bad-wash); border-radius: 8px; padding: .35rem .55rem; }
-.quota-alert button { color: var(--bad); text-decoration: underline; padding: 0; min-height: 0; font-weight: 600; }
+.quota-alert { display: flex; align-items: center; gap: .4rem; font-size: .82rem; color: var(--bad); background: var(--bad-wash); border-radius: 8px; padding: .35rem .55rem; }
+.quota-alert .quota-show { color: var(--bad); text-decoration: underline; padding: 0; min-height: 0; font-weight: 600; }
+.quota-copy { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.quota-alert .quota-hide { flex: none; display: grid; place-items: center; width: 26px; height: 26px;
+  min-height: 0; padding: 0; color: var(--bad); background: transparent; border: 0; }
+.quota-hide:hover { background: color-mix(in srgb, var(--bad) 14%, transparent); }
+.pool-card.is-low { box-shadow: inset 3px 0 0 var(--bad), inset 0 1px 0 light-dark(#ffffff99, #ffffff0a); }
+.rail-group.is-offline .pool-card.is-low { opacity: 1; }
+.qbar.is-low .qbar-label, .qbar.is-low .qbar-val, .qbar-group.is-low,
+.meter.is-low > .muted, .meter.is-low > .val { color: var(--bad); }
+.qbar.is-low .qbar-val { font-weight: 700; }
+.meter.is-low > .val { font-weight: 650; }
+.qbar.is-low .track, .meter.is-low .track { background: color-mix(in srgb, var(--bad) 22%, transparent); }
+.qbar.is-low .fill, .meter.is-low .fill { min-width: 3px; }
 .roster { flex: 1; padding: .55rem .55rem 1rem; display: grid; align-content: start; grid-auto-rows: max-content; gap: .6rem;
   border-radius: 0 0 var(--r-card) var(--r-card); }
 .roster-groups { display: grid; grid-auto-rows: max-content; gap: .6rem; min-width: 0; }
@@ -543,7 +555,7 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
   text-underline-offset: 2px; overflow-wrap: break-word; }
 .work-link:hover { text-decoration-color: currentColor; }
 @media (pointer: coarse) { .work-link { display: inline-block; min-height: 44px; padding: .55rem 0; } }
-.task.is-jump-target { animation: lyra-jump-pulse 1.8s ease-out both; }
+.task.is-jump-target, .rail-group.is-jump-target { animation: lyra-jump-pulse 1.8s ease-out both; }
 .agent-chev { color: var(--muted); font-size: .8rem; flex: none; transition: transform .12s ease-out; }
 .agent-main[aria-expanded="true"] .agent-chev { transform: rotate(90deg); }
 .agent-details { padding: .2rem .8rem .75rem 2.95rem; display: grid; gap: .6rem; }
@@ -1096,6 +1108,7 @@ dialog.help { padding: 1.1rem 1.2rem; }
 .toast.is-ok { box-shadow: inset 3px 0 0 var(--ok), var(--shadow-float); }
 .toast.is-bad { box-shadow: inset 3px 0 0 var(--bad), var(--shadow-float); }
 .toast.is-leaving { opacity: 0; }
+.toast-action { flex: none; color: var(--accent); font-weight: 600; padding: .2rem .4rem; }
 .toast-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .toast-close { flex: none; width: 30px; min-height: 30px; padding: 0; color: var(--muted); font-size: 1.05rem; line-height: 1; }
 .toast-close:hover { color: var(--text); background: var(--hover); }
@@ -1465,7 +1478,7 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
   button, button.quiet, .tab, .seg-btn, .filter, .conv-pin, select, input:not([type="checkbox"]) { min-height: 44px; }
   .agent-actions button, .model-ctl-actions button, .model-ctl select, .list-row button, .consul-seat button,
   .senator-row button, .msg-foot .quiet, .conn-banner button, .task-side select, .rail-actions button,
-  .ctx-menu button, .quota-alert button, .mode-seg .seg-btn, .pick, .conv-group-toggle { min-height: 44px; }
+  .ctx-menu button, .quota-alert .quota-show, .mode-seg .seg-btn, .pick, .conv-group-toggle { min-height: 44px; }
   .pager-btn { width: 44px; height: 44px; }
   .task-who button { min-width: 44px; min-height: 44px; display: inline-grid; place-items: center; }
   /* 44 px hit area around the 24 px visible remove dot */
@@ -1483,7 +1496,8 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
   .ts-item { min-height: 44px; }
   .task-side .task-chat { width: 44px; height: 44px; }
   .senate-tab, .mention-item, .control-row .wake-btn, .toast-close, .server-row { min-height: 44px; }
-  .toast-close { width: 44px; }
+  .toast-close, .quota-alert .quota-hide { width: 44px; height: 44px; }
+  .toast-action { min-height: 44px; }
   .wmap-pin { width: 44px; height: 44px; margin: -22px 0 0 -22px; }
   .theme-toggle { min-height: 44px; display: inline-grid; place-items: center; }
   input, select, textarea, .model-ctl select { font-size: max(16px, 1rem); }
@@ -1521,7 +1535,7 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
   .skel-bar { animation: none; }
   .model-pending-dot { animation: none; opacity: 1; }
   .msg.is-jump-target > .bubble { animation: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent); }
-  .task.is-jump-target { animation: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent); }
+  .task.is-jump-target, .rail-group.is-jump-target { animation: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent); }
 }
 
 

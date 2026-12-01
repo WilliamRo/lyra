@@ -158,21 +158,23 @@
     return out;
   }
 
-  // Lowest remaining quota for a pool, naming the group when metrics span 2+ named groups.
-  function quotaLowInfo(pool) {
-    var metrics = ((pool && pool.usage && pool.usage.metrics) || []).map(function (m) {
-      return {
-        group: typeof m.group === 'string' ? m.group.trim() : '',
-        remaining: remainingOf(m),
-      };
-    }).filter(function (m) { return m.remaining != null; });
-    if (!metrics.length) return null;
-    var groups = Object.create(null), groupCount = 0, lowest = metrics[0];
+  // Single-model pools use the pool key. A multi-model report has one key per group.
+  function quotaLevels(pool, keepGroups) {
+    var metrics = pool && pool.usage && pool.usage.metrics || [];
+    var groups = new Set(metrics.map(function (m) { return String(m.group || '').trim(); }).filter(Boolean));
+    var levels = new Map();
     metrics.forEach(function (m) {
-      if (m.group && !groups[m.group]) { groups[m.group] = true; groupCount += 1; }
-      if (m.remaining < lowest.remaining) lowest = m;
+      var group = keepGroups || groups.size > 1 ? String(m.group || '').trim() : '';
+      var rem = remainingOf(m);
+      if (rem != null && (!levels.has(group) || rem < levels.get(group))) levels.set(group, rem);
     });
-    return { remaining: lowest.remaining, group: groupCount >= 2 && lowest.group ? lowest.group : null };
+    return Array.from(levels, function (entry) { return { remaining: entry[1], group: entry[0] || null }; });
+  }
+
+  function quotaLowInfo(pool) {
+    return quotaLevels(pool).reduce(function (low, next) {
+      return !low || next.remaining < low.remaining ? next : low;
+    }, null);
   }
 
   function lastAt(c) { return (c && c.last && c.last.created_at) || 0; }
@@ -1683,6 +1685,7 @@
     remClass: remClass,
     quotaBars: quotaBars,
     quotaLowInfo: quotaLowInfo,
+    quotaLevels: quotaLevels,
     ownerUnread: ownerUnread,
     groupMentionsOnly: groupMentionsOnly,
     ownerOpenQuestions: ownerOpenQuestions,

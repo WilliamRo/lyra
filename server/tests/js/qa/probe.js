@@ -2439,8 +2439,9 @@
         const band = left < 10 ? 'bad' : left < 30 ? 'warn' : 'ok';
         ok(Math.abs(parseFloat(fill.style.width) - left) <= 1, `bar width ${fill.style.width} for ${left}% left`);
         ok(fill.classList.contains(band), `band ${band} for ${left}% left: ${fill.className}`);
-        ok(/\d+% left$/.test(q('.track', m).getAttribute('aria-label'))
-          && q('.track', m).getAttribute('aria-label').endsWith(`${left}% left`), 'aria-label: ' + q('.track', m).getAttribute('aria-label'));
+        const aria = q('.track', m).getAttribute('aria-label');
+        ok(aria.includes(left + '% left') && (band === 'bad' ? aria.endsWith(', low') : aria.endsWith(left + '% left')),
+          'aria-label: ' + aria);
       });
       const open = poolCard('Google AI Ultra (Studio Mac)');
       ok(open.getAttribute('aria-expanded') === 'true' && getComputedStyle(q('.rail-chev svg', open)).transform !== 'none', 'chevron turned');

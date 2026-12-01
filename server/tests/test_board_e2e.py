@@ -3210,6 +3210,111 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_quota_alert_queue_recovery_and_provider_rail(self):
+    board = self.board
+    pools = board.owner.call('GET', '/api/v1/board')['pools']
+    pro = next(p for p in pools if p['label'] == 'Claude Pro')
+    google = next(p for p in pools if p['provider'] == 'google')
+    board.owner.call('PATCH', f"/api/v1/admin/pools/{google['id']}", {'reporter_principal_id': board.ids['gem']})
+
+    def report(handle, metrics):
+      board.checkin(handle, **dict(board.live[handle], usage={'metrics': metrics}))
+
+    def pro_quota(left):
+      report('claude', [{'name': '5-hour window', 'remaining_pct': left},
+                        {'name': 'Weekly window', 'remaining_pct': 29}])
+
+    def groups(gemini, other):
+      report('gem', [{'name': 'Weekly window', 'group': group, 'remaining_pct': left}
+                     for group, left in [('Gemini', gemini), ('Claude/GPT', other)]] +
+                    [{'name': '5-hour window', 'group': group, 'remaining_pct': 70}
+                     for group in ['Gemini', 'Claude/GPT']])
+
+    out = os.environ.get('LYRA_QUOTA_SHOTS')
+    def capture(chrome, name):
+      if out:
+        Path(out).mkdir(exist_ok=True, parents=True)
+        chrome.screenshot(str(Path(out) / (name + '.png')))
+
+    for width, height in [(1440, 900), (390, 844)]:
+      for theme in ['light', 'dark']:
+        with self.subTest(width=width, theme=theme):
+          pro_quota(1)
+          groups(2, 70)
+          c = Chrome().open_page(width, height, mobile=width < 600)
+          try:
+            c.send('Emulation.setEmulatedMedia', {'features': [
+                {'name': 'prefers-color-scheme', 'value': theme},
+                {'name': 'prefers-reduced-motion', 'value': 'reduce'}]})
+            qa_shots._start(c, self.proxy.base)
+            if width < 600:
+              c.eval("setTab('agents')")
+            c.eval("""window.qel = s => document.querySelector(s);
+              window.banner = () => qel('#quota-alert');
+              window.groupName = 'Google AI Ultra (Studio Mac), Gemini';
+              window.hideButton = () => qel('#quota-alert .quota-hide');
+              window.qclick = s => qel(s).click(); true""")
+            c.wait_for("hideButton()?.getAttribute('aria-label')==='Hide quota alert for Claude Pro'")
+            size = 44 if width < 600 else 26
+            self.assertEqual(c.eval("[hideButton().offsetWidth,hideButton().offsetHeight]"), [size, size])
+            c.eval("qclick('.quota-show')")
+            c.wait_for("document.activeElement.matches('.pool-card.is-low') && "
+                       "document.activeElement.closest('.rail-group').classList.contains('is-jump-target')")
+            self.assertEqual(c.eval("getComputedStyle(qel('.rail-group.is-jump-target')).animationName"), 'none')
+            card = f'.pool-card[data-pool-id="{pro["id"]}"]'
+            self.assertTrue(c.eval(f"qel('{card} .qbar.is-low .track').getAttribute('aria-label').endsWith(', low')"))
+            self.assertTrue(c.eval(f"qel('{card} .qbar.is-low .fill').getBoundingClientRect().width >= 3"))
+            self.assertTrue(c.eval("document.documentElement.scrollWidth <= innerWidth"))
+            capture(c, f'quota-{width}-{theme}-jump')
+            c.eval("hideButton().focus()")
+            self.press(c, 'Enter', 'Enter', 13, '\r')
+            c.wait_for("hideButton()?.getAttribute('aria-label')==='Hide quota alert for '+groupName")
+            self.assertTrue(c.eval("document.activeElement===hideButton() && "
+                                   "qel('.toast[role=status]').textContent.includes('Claude Pro')"))
+            self.assertTrue(c.eval(f"qel('{card}').classList.contains('is-low')"))
+            c.eval("qclick('.toast-action')")
+            self.assertTrue(c.eval("document.activeElement===hideButton() && !S.view.quotaAlertDismissed.length"))
+            c.eval("hideButton().click();qclick('.quota-show')")
+            drawer = f'#pool-details-{google["id"]}'
+            self.assertEqual(c.eval(f"[...qel('{drawer}').querySelectorAll('.meter.is-low > .muted')].map(e=>e.textContent)"),
+                             ['Gemini, Weekly window'])
+            self.assertEqual(c.eval("qel('.qbar-group.is-low').textContent"), 'Gemini')
+            self.assertEqual(c.eval("qel('.qbar[data-group=\"Claude/GPT\"]').classList.contains('is-low')"), False)
+            capture(c, f'quota-{width}-{theme}-groups')
+            c.eval("hideButton().click()")
+            self.assertTrue(c.eval("banner().hidden && document.activeElement.matches('.seg-btn[aria-checked=true]')"))
+            c.eval("qclick('[data-provider=google] .provider-head')")
+            self.assertEqual(c.eval("qel('[data-provider=google] .provider-head .pill.bad').textContent"), 'Quota low')
+            c.navigate(self.proxy.base + '/')
+            c.wait_for("S.board && S.conn.up && S.view.quotaAlertDismissed.length===2 && document.querySelector('#quota-alert').hidden")
+            # Same-origin storage events update only the local view; a listener must never echo them.
+            c.eval("""window.peer = document.createElement('iframe'); peer.hidden = true; document.body.append(peer);
+              window.prefs = peer.contentWindow.localStorage;
+              window.savedView = JSON.parse(prefs.getItem(store.view.key));
+              window.writes = 0;
+              const patchView = store.view.patch;
+              store.view.patch = (...args) => { writes++; return patchView(...args); };
+              prefs.setItem(store.view.key, JSON.stringify({...savedView, quotaAlertDismissed: []})); true""")
+            c.wait_for("!document.querySelector('#quota-alert').hidden && S.view.quotaAlertDismissed.length===0")
+            c.eval("prefs.setItem(store.view.key, JSON.stringify(savedView))")
+            c.wait_for("document.querySelector('#quota-alert').hidden && S.view.quotaAlertDismissed.length===2")
+            self.assertEqual(c.eval("writes"), 0)
+            # A partial usage report keeps the named key while the other model is missing or unknown.
+            report('gem', [{'name': 'Weekly window', 'group': 'Gemini', 'remaining_pct': 2}])
+            c.wait_for("S.board.pools.find(p=>p.provider==='google').usage.metrics.length===1")
+            self.assertTrue(c.eval("document.querySelector('#quota-alert').hidden && S.view.quotaAlertDismissed.length===2"))
+            # At the exact threshold only Claude Pro re-arms; another Google group goes low independently.
+            pro_quota(10)
+            c.wait_for("S.view.quotaAlertDismissed.length===1")
+            groups(2, 4)
+            c.wait_for("document.querySelector('.quota-hide')?.title.includes('Claude/GPT')")
+            pro_quota(5)
+            c.eval("document.querySelector('.quota-hide').click()")
+            c.wait_for("document.querySelector('.quota-hide')?.title.includes('Claude Pro')")
+            self.assertEqual(c.console_problems(), [])
+          finally:
+            c.close()
+
   def test_pool_cards_show_the_runtime_never_the_account_label(self):
     """Task #45 (William #1808, Jeff's live hotfix folded in): a pool's account label can hold an email address.
     The sidebar pool card, its hover title and its details show the pool agents' CLI or runtime instead; the

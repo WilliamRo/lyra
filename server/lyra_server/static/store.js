@@ -102,7 +102,7 @@
       expandedAgentIds: [], expandedMachineIds: [], expandedProviderIds: [], expandedPoolIds: [],
       activeProjectId: null, projectStatusFilter: 'all', taskStatusFilter: 'all', mobileChatView: 'list',
       projectView: 'list', theme: null, sidebarCollapsed: false, sidebarWidth: SIDEBAR.initial,
-      notify: false, mutedAgentIds: [], groupMentionsOnly: true, groupNotificationOverrides: {},
+      notify: false, quotaAlertDismissed: [], mutedAgentIds: [], groupMentionsOnly: true, groupNotificationOverrides: {},
       collapsedConvGroups: DEFAULT_COLLAPSED.slice(), hiddenConvIds: [],
       expandedProjectIds: [], senateTab: 'governance',
     };
@@ -147,6 +147,11 @@
     if (r.sidebarWidth != null) out.sidebarWidth = clampWidth(r.sidebarWidth);
     out.notify = r.notify === true;
     out.groupMentionsOnly = r.groupMentionsOnly !== false;
+    if (Array.isArray(r.quotaAlertDismissed)) {
+      out.quotaAlertDismissed = Array.from(new Set(r.quotaAlertDismissed.filter(function (key) {
+        return typeof key === 'string' && /^[1-9][0-9]*:/.test(key);
+      })));
+    }
     var overrides = r.groupNotificationOverrides;
     if (overrides && typeof overrides === 'object' && !Array.isArray(overrides)) {
       Object.keys(overrides).forEach(function (id) {
