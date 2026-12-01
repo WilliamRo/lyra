@@ -350,8 +350,12 @@ def _model_controls(c):
          " const m = a.querySelector('.agent-main'); if (m.getAttribute('aria-expanded') !== 'true') m.click(); return true; })()")
   box = ("(() => { const a = __qa.qa('#roster .agent').find((x) => x.querySelector('.agent-name').textContent === 'Dario');"
          " return a && a.querySelector('.model-ctl'); })()")
+  model_sel = f"({box}).querySelector('select[data-focus^=\"model-\"]')"
   apply = f"({box}).querySelector('[data-act=\"model-apply\"]')"
-  _ready(c, f"!!{box} && !!({box}).querySelector('select') && !{apply}.disabled")
+  _ready(c, f"!!{box} && !!{model_sel} && !{model_sel}.disabled")
+  c.eval(f"(() => {{ const s = {model_sel}; s.value = [...s.options].find(o => o.value !== s.value).value;"
+         " s.dispatchEvent(new Event('change', { bubbles: true })); })(), true")
+  _ready(c, f"!{apply}.disabled")
   c.eval(f"{apply}.click(), true")
   _ready(c, f"!!({box}).querySelector('.model-state[data-status=\"queued\"], .model-state[data-status=\"pending_turn_end\"]')")
   c.eval("fetch('/__qa/model-status?handle=dario&status=pending_turn_end').then(() => true)")

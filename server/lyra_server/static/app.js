@@ -1328,18 +1328,26 @@ function agentDetails(a, id) {
   const muted = isMuted(a.id);
   const actions = h('div', { class: 'agent-actions' });
   if (a.status === 'admitted') {
+    const holdBtn = a.hold
+      ? h('button', { type: 'button', class: 'ghost', onclick: () => setHold(a, false) }, 'Resume delivery')
+      : h('button', { type: 'button', class: 'ghost', title: 'Stop handing it new messages without revoking access',
+        onclick: () => setHold(a, true) }, 'Hold delivery');
+    const muteBtn = h('button', { type: 'button', class: 'ghost', 'aria-pressed': String(muted),
+      onclick: () => { toggleIn(S.view.mutedAgentIds, a.id); renderAgents(); } }, muted ? 'Unmute' : 'Mute notifications');
     actions.append(
-      h('button', { type: 'button', class: 'primary', onclick: () => openWith(a) }, 'Message'),
-      h('button', { type: 'button', class: 'ghost', 'data-act': 'edit-avatar', onclick: () => openAvatarDialog(a) }, 'Edit name & avatar'),
-      wakeButton(a),
-      a.hold ? h('button', { type: 'button', class: 'ghost', onclick: () => setHold(a, false) }, 'Resume delivery')
-        : h('button', { type: 'button', class: 'ghost', title: 'Stop handing it new messages without revoking access',
-          onclick: () => setHold(a, true) }, 'Hold delivery'),
-      h('button', { type: 'button', class: 'ghost', 'aria-pressed': String(muted),
-        onclick: () => { toggleIn(S.view.mutedAgentIds, a.id); renderAgents(); } }, muted ? 'Unmute' : 'Mute notifications'),
-      h('button', { type: 'button', class: 'danger', onclick: () => revoke(a) }, 'Revoke'));
+      h('div', { class: 'agent-action-group agent-action-primary' },
+        h('button', { type: 'button', class: 'primary', onclick: () => openWith(a) }, 'Message')),
+      h('div', { class: 'agent-action-group agent-action-manage', role: 'group', 'aria-label': `Manage ${a.display_name}` },
+        h('button', { type: 'button', class: 'ghost', 'data-act': 'edit-avatar', onclick: () => openAvatarDialog(a) }, 'Edit name & avatar'),
+        wakeButton(a),
+        holdBtn,
+        muteBtn),
+      h('div', { class: 'agent-action-group agent-action-danger' },
+        h('button', { type: 'button', class: 'danger', onclick: () => revoke(a) }, 'Revoke')));
   } else {
-    actions.append(h('button', { type: 'button', class: 'ghost', onclick: () => readmit(a) }, 'Re-admit'));
+    actions.append(
+      h('div', { class: 'agent-action-group' },
+        h('button', { type: 'button', class: 'ghost', onclick: () => readmit(a) }, 'Re-admit')));
   }
   return h('div', { class: 'agent-details', id },
     kv,
@@ -1391,15 +1399,18 @@ function modelSection(a) {
   if (status && status.status === 'failed') box.append(h('p', { class: 'error model-ctl-error', role: 'alert', text: status.detail }));
   if (note) box.append(h('p', { class: (note.bad ? 'error ' : 'muted ') + 'model-ctl-msg', role: note.bad ? 'alert' : 'status', text: note.text }));
   const actions = h('div', { class: 'model-ctl-actions' });
+  const changed = B.modelChanged(a, S.modelDraft[a.id]);
+  const applyReady = !locked && changed;
   if (cat && cat.models.length) {
-    actions.append(h('button', { type: 'button', class: 'primary', 'data-act': 'model-apply', 'data-focus': `model-apply-${a.id}`,
-      disabled: locked, onclick: () => applyModel(a, sel) }, busy === 'apply' ? 'Applying…' : 'Apply'));
+    actions.append(h('button', { type: 'button', class: applyReady ? 'primary' : 'ghost', 'data-act': 'model-apply',
+      'data-focus': `model-apply-${a.id}`, disabled: !applyReady, onclick: () => applyModel(a, sel) },
+    busy === 'apply' ? 'Applying…' : 'Apply'));
   }
   if (status && status.cancellable) {
     actions.append(h('button', { type: 'button', class: 'ghost', 'data-act': 'model-cancel', 'data-focus': `model-cancel-${a.id}`,
       disabled: !!busy, onclick: () => cancelModel(a) }, 'Cancel'));
   }
-  actions.append(h('button', { type: 'button', class: 'quiet', 'data-act': 'model-refresh', 'data-focus': `model-refresh-${a.id}`,
+  actions.append(h('button', { type: 'button', class: 'ghost', 'data-act': 'model-refresh', 'data-focus': `model-refresh-${a.id}`,
     disabled: !ctl.canRefresh || !!busy, title: ctl.canRefresh ? 'Ask the connector for its current model list' : 'The agent must be online',
     onclick: () => refreshCatalog(a) }, 'Refresh catalog'));
   box.append(actions);

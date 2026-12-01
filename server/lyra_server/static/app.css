@@ -23,6 +23,14 @@
   --selected: light-dark(#e8f0fe, #2d3036);
   --accent: light-dark(#155ec4, #8ab4f8);
   --accent-text: light-dark(#ffffff, #10213d);
+  --btn-primary-bg: light-dark(rgba(21, 94, 196, .10), rgba(138, 180, 248, .14));
+  --btn-primary-bg-hover: light-dark(rgba(21, 94, 196, .16), rgba(138, 180, 248, .18));
+  --btn-primary-bg-active: light-dark(rgba(21, 94, 196, .20), rgba(138, 180, 248, .22));
+  --btn-primary-border: color-mix(in srgb, var(--accent) 35%, transparent);
+  --btn-solid-bg: light-dark(#155ec4, #2e6bd1);
+  --btn-solid-bg-hover: light-dark(#1252ad, #3573db);
+  --btn-solid-bg-active: light-dark(#0f4696, #2860bf);
+  --btn-solid-text: #ffffff;
   --focus: light-dark(#155ec4, #8ab4f8);
   --link: light-dark(#155ec4, #8ab4f8);
   --ok: light-dark(#147231, #81c995);
@@ -112,9 +120,15 @@ button { font: inherit; color: inherit; cursor: pointer; border-radius: var(--r-
   background: transparent; padding: .42rem .85rem; min-height: 36px; touch-action: manipulation; font-weight: 500;
   transition: background-color .12s ease-out, border-color .12s ease-out, color .12s ease-out, box-shadow .12s ease-out; }
 button:disabled { opacity: .45; cursor: not-allowed; }
-button.primary { background: var(--accent); color: var(--accent-text); font-weight: 600; box-shadow: var(--shadow-1); }
-button.primary:hover:not(:disabled) { filter: brightness(1.07); }
-button.primary:active:not(:disabled) { filter: brightness(.96); }
+button:where(.primary, .ghost, .danger, .quiet) { font-size: .9rem; line-height: 1.25; }
+button.primary { background: var(--btn-primary-bg); color: var(--accent); border-color: var(--btn-primary-border);
+  font-weight: 600; box-shadow: none; }
+button.primary:hover:not(:disabled) { background: var(--btn-primary-bg-hover);
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent); }
+button.primary:active:not(:disabled) { background: var(--btn-primary-bg-active); }
+button.primary.solid { background: var(--btn-solid-bg); color: var(--btn-solid-text); border-color: transparent; box-shadow: none; }
+button.primary.solid:hover:not(:disabled) { background: var(--btn-solid-bg-hover); border-color: transparent; }
+button.primary.solid:active:not(:disabled) { background: var(--btn-solid-bg-active); }
 button.ghost { color: var(--accent); border-color: var(--line-strong); background: var(--card); }
 button.ghost:hover:not(:disabled) { background: var(--hover); border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong)); }
 /* Header create buttons (New project, New task; William's choice E): a quiet "+" square on the info wash.
@@ -428,7 +442,8 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .rail-details { grid-column: 1 / -1; border-top: 1px solid var(--line); padding: .6rem .7rem .7rem; display: grid; gap: .5rem;
   font-size: .82rem; }
 .rail-actions { display: flex; flex-wrap: wrap; gap: .45rem; }
-.rail-actions button { min-height: 32px; padding: .2rem .65rem; font-size: .8rem; }
+.rail-actions button, .agent-actions button, .model-ctl-actions button, .list-row button, .consul-seat button,
+.senator-row button, .control-row .wake-btn { min-height: 32px; padding: .25rem .65rem; font-size: .86rem; line-height: 1.25; }
 .mini-meter { display: grid; gap: 2px; font-size: .68rem; color: var(--muted); }
 .mini-meter .mm-top { display: flex; justify-content: space-between; gap: .3rem; }
 .track { display: block; position: relative; background: var(--line); overflow: hidden; }
@@ -501,8 +516,9 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .agent-details { padding: .2rem .8rem .75rem 2.95rem; display: grid; gap: .6rem; }
 .rail-agents .agent-details { padding-left: .6rem; }
 .rail-agents .kv { grid-template-columns: 6.4rem minmax(0, 1fr); }
-.agent-actions { display: flex; flex-wrap: wrap; gap: .45rem; }
-.agent-actions button { min-height: 32px; padding: .25rem .65rem; font-size: .82rem; }
+.agent-actions { display: grid; gap: .5rem; }
+.agent-action-group { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.agent-action-danger { padding-top: .5rem; border-top: 1px solid var(--line); }
 .hold-note { font-size: .78rem; color: var(--hold); }
 
 /* Floating context menus (machine aliases, Direct Message cards). */
@@ -1128,7 +1144,6 @@ dialog.help { padding: 1.1rem 1.2rem; }
 .control-name { display: grid; min-width: 0; line-height: 1.25; }
 .control-name .muted { font-size: .78rem; }
 .control-status .pill { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
-.control-row .wake-btn { min-height: 32px; padding: .2rem .7rem; font-size: .82rem; }
 @media (max-width: 760px) {
   .control-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "who btn" "status status" "consumer consumer" "wake wake"; }
   .control-who { grid-area: who; } .control-row .wake-btn { grid-area: btn; } .control-status { grid-area: status; }
@@ -1369,8 +1384,8 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
 .model-ctl-desc, .model-ctl-msg { margin: 0; font-size: .78rem; }
 .model-ctl-note { margin: 0; font-size: .8rem; color: var(--muted); padding-left: .55rem; border-left: 2px solid var(--line-strong); }
 .model-ctl-error { margin: 0; font-size: .8rem; }
+.model-ctl select { min-height: 32px; padding: .28rem 1.8rem .28rem .55rem; font-size: .86rem; }
 .model-ctl-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
-.model-ctl-actions .quiet { margin-left: auto; }
 /* A change on its way: a small accent dot that breathes next to the agent's name. */
 .model-pending { display: inline-grid; place-items: center; width: 14px; height: 14px; flex: none; }
 .model-pending-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent);
@@ -1402,7 +1417,8 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
 }
 @media (pointer: coarse), (max-width: 959px) {
   button, button.quiet, .tab, .seg-btn, .filter, .conv-pin, select, input:not([type="checkbox"]) { min-height: 44px; }
-  .agent-actions button, .msg-foot .quiet, .conn-banner button, .task-side select, .rail-actions button,
+  .agent-actions button, .model-ctl-actions button, .model-ctl select, .list-row button, .consul-seat button,
+  .senator-row button, .msg-foot .quiet, .conn-banner button, .task-side select, .rail-actions button,
   .ctx-menu button, .quota-alert button, .mode-seg .seg-btn, .pick, .conv-group-toggle { min-height: 44px; }
   .pager-btn { width: 44px; height: 44px; }
   .task-who button { min-width: 44px; min-height: 44px; display: inline-grid; place-items: center; }
@@ -1423,9 +1439,9 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
   .toast-close { width: 44px; }
   .wmap-pin { width: 44px; height: 44px; margin: -22px 0 0 -22px; }
   .theme-toggle { min-height: 44px; display: inline-grid; place-items: center; }
-  input, select, textarea { font-size: max(16px, 1rem); }
+  input, select, textarea, .model-ctl select { font-size: max(16px, 1rem); }
   .composer textarea { font-size: 16px; }
-  .composer-left, .composer-right, .agent-actions, .sheet-actions { gap: .5rem; }
+  .composer-left, .composer-right, .agent-actions, .agent-action-group, .model-ctl-actions, .sheet-actions { gap: .5rem; }
 }
 /* Phones: the sender's avatar moves into the bubble head, so the bubble gets the full row
    instead of a 28 px gutter that only made sense while the avatar was on screen. */

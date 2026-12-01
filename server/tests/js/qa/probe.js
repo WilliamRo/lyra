@@ -84,6 +84,20 @@
   function lum(c) { return [c.r, c.g, c.b].map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); })
     .reduce((acc, v, i) => acc + v * [0.2126, 0.7152, 0.0722][i], 0); }
   function contrast(a, b) { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); }
+  function effectiveBg(el) {
+    const chain = [];
+    for (let n = el; n && n.nodeType === 1; n = n.parentElement) chain.push(n);
+    let cur = rgb(getComputedStyle(document.body).backgroundColor || 'rgb(255,255,255)');
+    if (cur.a < 1) cur = { r: 255, g: 255, b: 255, a: 1 };
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const bg = getComputedStyle(chain[i]).backgroundColor;
+      if (bg && bg !== 'transparent') {
+        const p = rgb(bg);
+        if (p.a > 0) cur = over(p, cur);
+      }
+    }
+    return cur;
+  }
   async function pngFile(name) {
     const canvas = document.createElement('canvas');
     canvas.width = 64; canvas.height = 40;
@@ -558,6 +572,8 @@
       const effort = () => q('select[data-focus^="effort-"]', ctl(id));
       ok(models.value === 'model-a' && effort().value === 'medium', 'first model, its default effort');
       ok(q('.model-ctl-desc', ctl(id)).textContent === 'Balanced', 'the model description');
+      ok(q('[data-act="model-apply"]', ctl(id)).classList.contains('ghost') && q('[data-act="model-apply"]', ctl(id)).disabled,
+        'idle Apply starts ghost and disabled');
       pick(models, 'model-c');
       await until(() => effort() && Array.from(effort().options).map((o) => o.value).join() === 'fast,deep', 2000, 'Model C efforts');
       ok(effort().value === 'fast', 'no default: the first effort');
@@ -568,6 +584,8 @@
       await until(() => effort() && effort().value === 'medium', 2000, 'back to Model A');
       pick(effort(), 'high');
       await until(() => effort().value === 'high', 2000, 'effort picked');
+      ok(q('[data-act="model-apply"]', ctl(id)).classList.contains('primary') && !q('[data-act="model-apply"]', ctl(id)).disabled,
+        'changed choice turns Apply primary and enables it');
       ok(!badge(id) && !q('[data-act="model-cancel"]', ctl(id)), 'no request yet: no badge, no Cancel');
     });
     await step('agents: Apply queues for the turn end; status, Cancel and the row dot follow the connector', async () => {
@@ -585,6 +603,10 @@
       q('[data-act="model-cancel"]', ctl(id)).click();
       await until(() => badge(id).dataset.status === 'cancelled' && !row(), 3000, 'cancelled');
       ok(!q('[data-act="model-cancel"]', ctl(id)), 'nothing left to cancel');
+      ok(q('[data-act="model-apply"]', ctl(id)).disabled && q('[data-act="model-apply"]', ctl(id)).classList.contains('ghost'),
+        'cancelled resets Apply back to ghost disabled');
+      pick(q('select[data-focus^="effort-"]', ctl(id)), 'high');
+      await until(() => !q('[data-act="model-apply"]', ctl(id)).disabled, 2000, 'Apply re-enabled');
       q('[data-act="model-apply"]', ctl(id)).click();
       await until(() => badge(id).dataset.status === 'queued', 3000, 'queued again');
       await modelStatus('claude', 'applying');
@@ -593,7 +615,9 @@
       await modelStatus('claude', 'applied');
       await until(() => badge(id).dataset.status === 'applied' && !row(), 3000, 'applied');
       ok(/^Confirmed: Model A \((low|medium|high)\)$/.test(badge(id).textContent) && badge(id).classList.contains('ok'), 'confirmed: ' + badge(id).textContent);
-      // Acks only move forward: a fresh request to show a failure.
+      // Acks only move forward: pick another choice to trigger the failure case.
+      pick(q('select[data-focus^="model-"]', ctl(id)), 'model-c');
+      await until(() => !q('[data-act="model-apply"]', ctl(id)).disabled, 2000, 'Apply enabled for model-c');
       q('[data-act="model-apply"]', ctl(id)).click();
       await until(() => badge(id).dataset.status === 'queued', 3000, 'queued for the failure case');
       await modelStatus('claude', 'applying');
@@ -3080,7 +3104,157 @@
       await until(() => document.activeElement && document.activeElement.matches('.task[data-task-id="3"]'), 3000, 'task in view');
       q('[data-tab="chats"]').click();
     });
+    await task51Checks(false);
     await step('layout: no horizontal page overflow', async () => { ok(noOverflow(), 'page overflows'); });
+  }
+
+  async function task51Checks(mob) {
+    const pfx = mob ? 'mobile: ' : '';
+    const checkPair = (primary, neighbors, label) => {
+      const pRect = primary.getBoundingClientRect();
+      const pFs = parseFloat(getComputedStyle(primary).fontSize);
+      ok(pFs < 14.5, `${label} fontSize ${pFs}px must not inherit 15px body text`);
+      for (const n of neighbors) {
+        if (!n || n === primary) continue;
+        const r = n.getBoundingClientRect();
+        const fs = parseFloat(getComputedStyle(n).fontSize);
+        ok(Math.abs(pRect.height - r.height) <= 1.5, `${label} height ${pRect.height} vs neighbor ${n.textContent} ${r.height}`);
+        ok(Math.abs(pFs - fs) <= 0.25, `${label} fontSize ${pFs} vs neighbor ${n.textContent} ${fs}`);
+      }
+    };
+    await step(pfx + 'task #51: Option B drawer layout, single idle primary, equal heights, and focus order', async () => {
+      await stubModel('dario', CATALOG);
+      const id = await openDrawer('Dario');
+      const applyBtn = await until(() => q('[data-act="model-apply"]', ctl(id)), 4000, 'Dario model-apply');
+      const curDetails = () => q(`#${q(`.agent[data-agent-id="${id}"] .agent-main`).getAttribute('aria-controls')}`);
+      const refreshBtn = q('[data-act="model-refresh"]', ctl(id));
+      ok(applyBtn.classList.contains('ghost') && applyBtn.disabled, 'idle Apply is ghost and disabled');
+      ok(refreshBtn.classList.contains('ghost'), 'Refresh catalog is matching ghost');
+      ok(qa('button.primary', curDetails()).length === 1 && qa('button.primary', curDetails())[0].textContent === 'Message',
+        'only Message is primary in idle drawer');
+      ok(qa('button.primary', ctl(id)).length === 0, 'zero primaries inside idle model panel');
+      const models = q('select[data-focus^="model-"]', ctl(id));
+      pick(models, 'model-c');
+      await until(() => !q('[data-act="model-apply"]', ctl(id)).disabled, 2000, 'Apply turns enabled');
+      ok(q('[data-act="model-apply"]', ctl(id)).classList.contains('primary'), 'changed choice makes Apply primary');
+      checkPair(q('[data-act="model-apply"]', ctl(id)), qa('.model-ctl-actions button', ctl(id)), 'model-ctl');
+      if (!mob) {
+        const mSel = q('select[data-focus^="model-"]', ctl(id));
+        const mVis = mSel.closest('.lyra-select')?.querySelector('.select-trigger') || mSel;
+        const sH = mVis.getBoundingClientRect().height;
+        const aH = q('[data-act="model-apply"]', ctl(id)).getBoundingClientRect().height;
+        ok(Math.abs(sH - aH) <= 1.5, `Apply ${aH}px matches select ${sH}px on desktop`);
+      }
+      pick(q('select[data-focus^="model-"]', ctl(id)), 'model-a');
+      await until(() => q('[data-act="model-apply"]', ctl(id)).disabled, 2000, 'Apply reverts disabled');
+      ok(q('[data-act="model-apply"]', ctl(id)).classList.contains('ghost'), 'reverted choice restores Apply to ghost');
+
+      const dEl = curDetails();
+      const allBtns = qa('.agent-actions button', dEl);
+      const labels = allBtns.map((b) => b.textContent.trim());
+      ok(labels.length === 6 && labels[0] === 'Message' && labels[1] === 'Edit name & avatar' && labels[2] === 'Wake'
+        && (labels[3] === 'Hold delivery' || labels[3] === 'Resume delivery')
+        && (labels[4] === 'Mute notifications' || labels[4] === 'Unmute') && labels[5] === 'Revoke',
+        'exact drawer button focus order: ' + JSON.stringify(labels));
+      const hs = qa('.model-ctl-actions button, .agent-actions button', dEl).map((b) => b.getBoundingClientRect().height);
+      const minH = Math.min(...hs), maxH = Math.max(...hs);
+      ok(maxH - minH <= 1.5 && minH >= (mob ? 43.5 : 31.5), `drawer button heights equal: min=${minH}, max=${maxH}`);
+      const pGrp = q('.agent-action-primary', dEl), mGrp = q('.agent-action-manage', dEl), dGrp = q('.agent-action-danger', dEl);
+      ok(pGrp && mGrp && dGrp, 'three drawer action groups present');
+      ok(qa('button', dGrp).length === 1 && q('button', dGrp).classList.contains('danger'), 'Revoke alone in danger group');
+      ok(parseFloat(getComputedStyle(dGrp).borderTopWidth) >= 1, 'danger group separated by top rule');
+      const maxManageBottom = Math.max(...qa('button', mGrp).map((b) => b.getBoundingClientRect().bottom));
+      ok(q('button', dGrp).getBoundingClientRect().top >= maxManageBottom - 1, 'Revoke sits below Manage row on its own line');
+      await noCrossing('task #51 drawer');
+      await stubModel('dario', null);
+    });
+    await step(pfx + 'task #51: Style 2 tonal buttons, contrast >= 4.5:1, re-class, and neighbor parity', async () => {
+      const solids = qa('button.primary.solid').map((b) => b.id || b.textContent.trim());
+      ok(solids.length === 2 && solids.includes('compose-send') && solids.includes('Sign in'),
+        'only Send and Sign in are primary solid: ' + JSON.stringify(solids));
+      ok(!q('#help-dialog button.primary') && q('#help-dialog button').classList.contains('ghost'), 'help Close is ghost');
+      ok(!q('#lifecycle-dialog [data-close].primary') && q('#lifecycle-dialog [data-close]').classList.contains('ghost'), 'lifecycle Close is ghost');
+      ok(!q('#task-history-dialog [data-close].primary') && q('#task-history-dialog [data-close]').classList.contains('ghost'), 'history Close is ghost');
+      ok(q('[data-cleanup="all"]').classList.contains('danger') && !q('[data-cleanup="all"]').classList.contains('primary'),
+        'Run full cleanup is danger');
+
+      // Drawer tonal button contrast & parity
+      if (mob) q('[data-tab="agents"]').click();
+      const dId = await openDrawer('Dario');
+      const dDetails = q(`#${q(`.agent[data-agent-id="${dId}"] .agent-main`).getAttribute('aria-controls')}`);
+      const msgBtn = q('.agent-action-primary button.primary', dDetails);
+      ok(getComputedStyle(msgBtn).boxShadow === 'none', 'tonal primary has no shadow');
+      checkPair(msgBtn, qa('.agent-actions button', dDetails), 'agent-actions');
+      const crMsg = contrast(rgb(getComputedStyle(msgBtn).color), effectiveBg(msgBtn));
+      ok(crMsg >= 4.5, `tonal Message contrast ${crMsg.toFixed(2)} < 4.5`);
+      const qaBox = q('#quota-alert');
+      const qaBtn = q('#quota-alert button');
+      ok(qaBox && !qaBox.hidden && qaBtn, 'quota alert Show pool present');
+      ok(Math.abs(parseFloat(getComputedStyle(qaBtn).fontSize) - parseFloat(getComputedStyle(qaBox).fontSize)) <= 0.25,
+        `Show pool fontSize ${getComputedStyle(qaBtn).fontSize} must match alert ${getComputedStyle(qaBox).fontSize}`);
+      if (!mob) {
+        qa('.tab').filter((t) => getComputedStyle(t).display !== 'none').forEach((t) => {
+          const fs = parseFloat(getComputedStyle(t).fontSize);
+          ok(Math.abs(fs - 15) <= 0.25, `tab ${t.dataset.tab} fontSize ${fs}px != 15px`);
+        });
+        const srchFs = parseFloat(getComputedStyle(q('#qs-open')).fontSize);
+        ok(Math.abs(srchFs - 15) <= 0.25, `search trigger fontSize ${srchFs}px != 15px`);
+      }
+
+      // Solid Send contrast + height + font-size in composer
+      if (mob) {
+        q('[data-tab="chats"]').click();
+        if (!q('.chats') || q('.chats').dataset.view !== 'thread') await openConvByTitle('Claude');
+      } else if (!q('#composer') || q('#composer').hidden) {
+        await openConvByTitle('Claude');
+      }
+      const sendBtn = q('#compose-send');
+      ok(getComputedStyle(sendBtn).boxShadow === 'none', 'solid Send has no shadow');
+      const sendRect = sendBtn.getBoundingClientRect();
+      ok(sendRect.height >= (mob ? 43.5 : 35.5) && parseFloat(getComputedStyle(sendBtn).fontSize) < 14.5, 'Send size ok');
+      const crSend = contrast(rgb(getComputedStyle(sendBtn).color), effectiveBg(sendBtn));
+      ok(crSend >= 4.5, `solid Send contrast ${crSend.toFixed(2)} < 4.5`);
+      let expBtn = group('group') && q('.conv-expand', group('group'));
+      if (!expBtn && group('group')) {
+        const gToggle = q('.conv-group-toggle', group('group'));
+        if (gToggle && gToggle.getAttribute('aria-expanded') === 'false') { gToggle.click(); await wait(50); }
+        expBtn = q('.conv-expand', group('group'));
+      }
+      ok(expBtn, 'project row .conv-expand present');
+      const expFs = parseFloat(getComputedStyle(expBtn).fontSize);
+      ok(Math.abs(expFs - 10.8) <= 0.25, `.conv-expand fontSize ${expFs}px != 10.8px`);
+
+      // Solid Sign in contrast check on resolved style
+      const loginBtn = q('#login-form button[type="submit"]');
+      const crLogin = contrast(rgb(getComputedStyle(loginBtn).color), rgb(getComputedStyle(loginBtn).backgroundColor));
+      ok(crLogin >= 4.5, `solid Sign in contrast ${crLogin.toFixed(2)} < 4.5`);
+
+      // Dialog neighbor parity (#project-dialog)
+      q('[data-tab="projects"]').click();
+      await until(() => q('.proj-card-main .proj-card-name') && (q('.proj-head') || q('.proj-toolbar .add-btn')), 3000, 'projects ready');
+      const cardNames = qa('.proj-card-main .proj-card-name');
+      ok(cardNames.length > 0, 'project card names present');
+      cardNames.forEach((n) => {
+        const fs = parseFloat(getComputedStyle(n).fontSize);
+        ok(Math.abs(fs - 15) <= 0.25, `proj-card-name fontSize ${fs}px != 15px`);
+      });
+      if (q('.proj-head')) qa('.proj-head-top button').find((b) => b.textContent === 'Edit project').click();
+      else q('.proj-toolbar .add-btn').click();
+      await until(() => q('#project-dialog').open, 2000, 'project dialog');
+      checkPair(q('#pf-submit'), qa('#project-dialog .sheet-actions button'), 'project-dialog');
+      ok(getComputedStyle(q('#pf-submit')).boxShadow === 'none', 'dialog primary has no shadow');
+      const crDlg = contrast(rgb(getComputedStyle(q('#pf-submit')).color), effectiveBg(q('#pf-submit')));
+      ok(crDlg >= 4.5, `dialog tonal primary contrast ${crDlg.toFixed(2)} < 4.5`);
+      q('#project-dialog [data-close]').click();
+      await until(() => !q('#project-dialog').open, 2000, 'project dialog closed');
+
+      // Senate role actions parity
+      q('[data-tab="senate"]').click();
+      await until(() => q('.role-actions #role-save'), 3000, 'senate role-save');
+      checkPair(q('#role-save'), qa('.role-actions button'), 'role-actions');
+      await noCrossing('task #51 buttons');
+      if (mob) q('[data-tab="chats"]').click();
+    });
   }
 
   async function mobile() {
@@ -3278,7 +3452,7 @@
     R.viewport = [window.innerWidth, window.innerHeight];
     R.theme = document.getElementById('themeToggle').getAttribute('aria-checked') === 'true' ? 'dark' : 'light';
     try { localStorage.clear(); } catch (_e) { /* ignore */ }
-    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); await stage5eMobile(); await stage5dMobile(); await task21Mobile(); await task46Mobile(); await task24Mobile(); await task26Mobile(); await task31Mobile(); await task27Mobile(); } else await desktop();
+    if (mob) { await mobile(); await stage4fMobile(); await stage5aMobile(); await stage5cMobile(); await stage5eMobile(); await stage5dMobile(); await task21Mobile(); await task46Mobile(); await task24Mobile(); await task26Mobile(); await task31Mobile(); await task27Mobile(); await task51Checks(true); } else await desktop();
     await favoriteProbe();
     const out = document.createElement('pre');
     out.id = 'lyra-qa';

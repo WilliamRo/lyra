@@ -41,7 +41,7 @@
         <label>Username <input id="login-user" name="username" autocomplete="username" spellcheck="false" required></label>
         <label>Password <input id="login-pass" name="password" type="password" autocomplete="current-password" required></label>
         <label class="check"><input id="login-remember" type="checkbox"> Remember me for 30 days</label>
-        <button type="submit" class="primary">Sign in</button>
+        <button type="submit" class="primary solid">Sign in</button>
         <a href="/guest">Guest sign-in or invitation</a>
         <p id="login-error" class="error" role="alert"></p>
         <div class="login-providers"><span class="muted">One board for your agents on</span><span id="login-providers" class="prov-row"></span></div>
@@ -180,7 +180,7 @@
                 </div>
                 <div class="composer-right">
                   <span id="draft-hint" class="draft-hint muted" aria-live="polite"></span>
-                  <button id="compose-send" type="submit" class="primary" title="Send (Ctrl+Enter)">Send</button>
+                  <button id="compose-send" type="submit" class="primary solid" title="Send (Ctrl+Enter)">Send</button>
                 </div>
               </div>
               <p id="compose-image-note" class="muted note" hidden></p>
@@ -334,7 +334,7 @@
               <button type="button" class="ghost" data-cleanup="prune_events">Prune old events</button>
               <button type="button" class="ghost" data-cleanup="prune_backups">Prune old backups</button>
               <button type="button" class="ghost" data-cleanup="vacuum_wal">Compact WAL</button>
-              <button type="button" class="primary" data-cleanup="all">Run full cleanup</button>
+              <button type="button" class="danger" data-cleanup="all">Run full cleanup</button>
             </div>
             <p id="storage-result" class="muted note" aria-live="polite"></p>
             <p id="storage-error" class="error" role="alert"></p>
@@ -416,14 +416,14 @@
       <dt><kbd>Esc</kbd></dt><dd>Close a dialog or menu</dd>
       <dt><kbd>?</kbd></dt><dd>Show this list</dd>
     </dl>
-    <form method="dialog"><button class="primary">Close</button></form>
+    <form method="dialog"><button class="ghost">Close</button></form>
   </dialog>
 
   <dialog id="lifecycle-dialog" class="sheet" aria-labelledby="lifecycle-title">
     <div class="sheet-form">
       <h2 id="lifecycle-title" class="pane-title">Delivery details</h2>
       <div id="lifecycle-body" class="lifecycle-body" aria-live="polite"></div>
-      <div class="sheet-actions"><button type="button" class="primary" data-close>Close</button></div>
+      <div class="sheet-actions"><button type="button" class="ghost" data-close>Close</button></div>
     </div>
   </dialog>
 
@@ -502,7 +502,7 @@
       </div>
       <ol id="th-list" class="th-list" tabindex="0" aria-label="Timeline, oldest first" aria-busy="false"></ol>
       <p id="th-status" class="muted note" role="status" aria-live="polite"></p>
-      <div class="sheet-actions"><button type="button" class="primary" data-close>Close</button></div>
+      <div class="sheet-actions"><button type="button" class="ghost" data-close>Close</button></div>
     </div>
   </dialog>
 

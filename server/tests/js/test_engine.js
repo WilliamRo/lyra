@@ -1035,6 +1035,13 @@
     assert.deep(LB.modelSelection(a, null), { model: 'claude-haiku-5-5', effort: null }, 'a cancelled request does not count');
     assert.deep(LB.modelSelection(agent(null), null), { model: null, effort: null }, 'no catalog: nothing to show');
     assert.deep(LB.modelRequest({ model: 'claude-opus-5-5', effort: 'max' }), { model: 'claude-opus-5-5', effort: 'max', apply_when: 'turn_end' });
+    // Changed: only true when draft differs from baseline model or effort.
+    var bAgent = agent(anthropic, { presence: { online: true, model_catalog: anthropic, status: { model: 'Opus 5.5', effort: 'high' } } });
+    assert.eq(LB.modelChanged(bAgent, null), false, 'no draft: unchanged');
+    assert.eq(LB.modelChanged(bAgent, { model: 'claude-opus-5-5', effort: 'high' }), false, 'matching draft: unchanged');
+    assert.eq(LB.modelChanged(bAgent, { model: 'claude-opus-5-5', effort: 'max' }), true, 'different effort: changed');
+    assert.eq(LB.modelChanged(bAgent, { model: 'claude-haiku-5-5', effort: null }), true, 'different model: changed');
+    assert.eq(LB.modelChanged(agent(null), { model: 'claude-opus-5-5', effort: 'high' }), false, 'no catalog: unchanged');
   });
 
   test('board: model controls say honestly why they cannot act; status badges and cancellation', function () {

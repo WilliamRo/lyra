@@ -667,6 +667,14 @@
     return { model: first.id, effort: pickEffort(first, null) };
   }
 
+  // True when the chosen model or effort differs from the agent's current baseline.
+  function modelChanged(agent, draft) {
+    var base = modelSelection(agent, null);
+    if (!base.model) return false;
+    var sel = modelSelection(agent, draft);
+    return sel.model !== base.model || sel.effort !== base.effort;
+  }
+
   // The status line for a model change request (null when there is none).
   function modelStatus(config, catalog) {
     var c = config || null;
@@ -1490,6 +1498,7 @@
     modelControl: modelControl,
     pickEffort: pickEffort,
     modelSelection: modelSelection,
+    modelChanged: modelChanged,
     modelStatus: modelStatus,
     modelPending: modelPending,
     modelRequest: modelRequest,

@@ -343,20 +343,20 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['overflow'], [], 'elements crossing their containers')
 
   def test_desktop_board_light(self):
-    self.check(self.run_probe(1440, 900), 'desktop', 114)        # +1 Task #46 inline history avatars
+    self.check(self.run_probe(1440, 900), 'desktop', 116)        # +2 Task #51 tonal buttons & Option B drawer
 
   def test_desktop_board_dark(self):
-    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 114, theme='dark')
+    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 116, theme='dark')
 
   def test_phone_board_light(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2)
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 23)                                   # +1 Task #46 inline history avatars
+    self.check(r, 'mobile', 25)                                   # +2 Task #51 tonal buttons & Option B drawer
 
   def test_phone_board_dark(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2, theme='dark')
     self.assertEqual(r['viewport'], [390, 844])
-    self.check(r, 'mobile', 23, theme='dark')
+    self.check(r, 'mobile', 25, theme='dark')
 
   def test_favorites_sheet_navigation_and_captures(self):
     shots = os.environ.get('LYRA_FAVORITES_SHOTS')
