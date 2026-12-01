@@ -104,6 +104,46 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_reselecting_task_status_preserves_version_and_keeps_dialog_closed(self):
+    def saved_tasks():
+      projects = self.board.owner.call('GET', '/api/v1/projects')['projects']
+      return {t['id']: t for p in projects for t in p['tasks']}
+
+    before = saved_tasks()
+    chrome = Chrome().open_page(1440, 900)
+    self.addCleanup(chrome.close)
+    self.open_route_audit(chrome)
+    chrome.eval("""window.statusChanges = [];
+      document.addEventListener('change', e => {
+        if (e.target.matches('.task select')) statusChanges.push(e.target.value);
+      });
+      window.statusButton = status => document.querySelector('.task.is-' + status + ' .select-trigger');
+      window.menu = () => document.querySelector('.select-menu');
+      true""")
+    for status in ('open', 'blocked'):
+      with self.subTest(status=status):
+        task_id = chrome.eval(f"Number(statusButton('{status}').closest('.task').dataset.taskId)")
+        chrome.eval(f"statusButton('{status}').click()")
+        if status == 'open':
+          chrome.eval("menu().querySelector('[aria-selected=true]').click()")
+        else:
+          self.press(chrome, 'Enter', 'Enter', 13, '')
+        self.assertEqual(chrome.eval('statusChanges'), [])
+        self.assertTrue(chrome.eval(f"!menu() && !document.querySelector('dialog[open]') && "
+                                    f"document.activeElement === statusButton('{status}')"))
+        self.assertEqual(saved_tasks()[task_id]['version'], before[task_id]['version'])
+
+    open_id = chrome.eval("Number(statusButton('open').closest('.task').dataset.taskId)")
+    chrome.eval("""const button = statusButton('open');
+      const next = button.parentNode.querySelector('option[value=in_progress]');
+      button.click();
+      menu().querySelector('[data-index="' + next.index + '"]').click()""")
+    chrome.wait_for(f"!!document.querySelector('.task.is-in_progress[data-task-id=\"{open_id}\"]')", timeout=5)
+    self.assertEqual(chrome.eval('statusChanges'), ['in_progress'])
+    saved = saved_tasks()[open_id]
+    self.assertEqual((saved['status'], saved['version']), ('in_progress', before[open_id]['version'] + 1))
+    self.assertEqual(chrome.console_problems(), [])
+
   def test_model_select_reanchors_across_a_real_board_refresh(self):
     chrome = Chrome().open_page(1440, 900)
     try:

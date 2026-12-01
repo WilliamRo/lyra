@@ -182,7 +182,9 @@
   function commit(index) {
     const { c } = popup;
     if (!enabled(c.sel.options[index])) return;
+    const changed = c.sel.selectedIndex !== index;
     close(true);
+    if (!changed) return;
     c.sel.selectedIndex = index;
     c.sel.dispatchEvent(new Event('change', { bubbles: true }));
   }
