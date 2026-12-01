@@ -627,12 +627,12 @@ function loadView() {
     expandedProviderIds: [], expandedPoolIds: [], selectedConvId: null, pendingAgentId: null,
     activeProjectId: null, projectStatusFilter: 'all', taskStatusFilter: 'all', mobileChatView: 'list',
     projectView: 'list', theme: null, sidebarCollapsed: false, sidebarWidth: SIDEBAR.initial, notify: false,
-    quotaAlertDismissed: [], mutedAgentIds: [], groupMentionsOnly: true, groupNotificationOverrides: {} };
+    quotaAlertDismissed: [], quotaAlertReportTimes: {}, mutedAgentIds: [], groupMentionsOnly: true, groupNotificationOverrides: {} };
 }
 
 function saveView() {
   if (!store || !S.view) return;
-  const { groupMentionsOnly, groupNotificationOverrides, quotaAlertDismissed, ...changes } = S.view;
+  const { groupMentionsOnly, groupNotificationOverrides, quotaAlertDismissed, quotaAlertReportTimes, ...changes } = S.view;
   store.view.patch(changes);
 }
 
@@ -822,6 +822,7 @@ async function loadBoard(passive = false) {
   const v = S.snap.board;
   const seq = ++v.started;
   const questionSeq = ++S.questionFetch.seq;
+  const dismissedBeforeRead = !isGuest() && quotaPreferences();
   const board = await api('GET', passiveRead('/api/v1/board', passive));
   if (seq <= v.committed) return false;
   v.committed = seq;
@@ -829,6 +830,7 @@ async function loadBoard(passive = false) {
   if (Array.isArray(board.questions_open)) {
     if (!commitQuestions(questionSeq, board.questions_open, S.resync.pending)) board.questions_open = S.questions;
   }
+  if (dismissedBeforeRead) reconcileQuotaDismissals(board, dismissedBeforeRead);
   favorites.snapshot(board.favorites);
   if (MOD.av && MOD.av.setRoleBadges) MOD.av.setRoleBadges(board.role_badges);
   if (S.lastEventId == null && board.last_event_id != null) S.lastEventId = String(board.last_event_id);
@@ -1270,9 +1272,10 @@ function updateGroupSetting(c, value) {
 window.addEventListener('storage', ev => {
   if (!store || !S.view || isGuest() || (ev.key !== store.view.key && ev.key !== null)) return;
   const next = store.view.load();
+  S.view.quotaAlertReportTimes = next.quotaAlertReportTimes;
   if (JSON.stringify(next.quotaAlertDismissed) !== JSON.stringify(S.view.quotaAlertDismissed)) {
     S.view.quotaAlertDismissed = next.quotaAlertDismissed;
-    if (S.board) renderQuotaAlert(false);
+    if (S.board) renderQuotaAlert();
   }
   if (next.groupMentionsOnly === S.view.groupMentionsOnly &&
       JSON.stringify(next.groupNotificationOverrides) === JSON.stringify(S.view.groupNotificationOverrides)) return;
@@ -2260,9 +2263,36 @@ function poolGroup(pool, agents) {
   return rail;
 }
 
-function saveQuotaDismissals(keys) {
-  S.view.quotaAlertDismissed = keys;
-  if (store) store.view.patch({ quotaAlertDismissed: keys });
+function quotaPreferences() {
+  return store ? store.view.load() : S.view;
+}
+
+function saveQuotaDismissals(keys, reportTimes) {
+  const times = {};
+  for (const key of keys) if (reportTimes[key] > 0) times[key] = reportTimes[key];
+  const changes = { quotaAlertDismissed: keys, quotaAlertReportTimes: times };
+  if (S.view) Object.assign(S.view, changes);
+  if (store) store.view.patch(changes);
+}
+
+// Only a committed board read can establish recovery. A tab repainting an older board
+// must never clear another tab's dismissal, even while the tabs' event streams differ.
+function reconcileQuotaDismissals(board, beforeRead) {
+  if (!beforeRead.quotaAlertDismissed.length) return;
+  const current = quotaPreferences();
+  const pools = new Map((board.pools || []).map(pool => [String(pool.id), pool]));
+  const keep = current.quotaAlertDismissed.filter(key => {
+    const cutoff = current.quotaAlertReportTimes[key];
+    if (!beforeRead.quotaAlertDismissed.includes(key) || cutoff !== beforeRead.quotaAlertReportTimes[key]) return true;
+    const separator = key.indexOf(':');
+    const pool = pools.get(key.slice(0, separator));
+    if (!pool) return false;
+    if (cutoff && !(pool.reported_at > cutoff)) return true;
+    const group = key.slice(separator + 1);
+    const level = B.quotaLevels(pool, Boolean(group)).find(value => (value.group || '') === group);
+    return !level || level.remaining < 10;
+  });
+  if (keep.length !== current.quotaAlertDismissed.length) saveQuotaDismissals(keep, current.quotaAlertReportTimes);
 }
 
 function focusQuotaControl() {
@@ -2293,30 +2323,23 @@ function showQuotaPool(pool) {
   card.focus({ preventScroll: true });
 }
 
-function renderQuotaAlert(persist = true) {
+function renderQuotaAlert() {
   const box = $('quota-alert');
   const focused = box.contains(document.activeElement) ? document.activeElement.className : null;
   const pools = S.board.pools || [];
-  const poolIds = new Set(pools.map(p => String(p.id)));
-  const levels = new Map();
+  const dismissed = S.view.quotaAlertDismissed;
   const alerts = [];
-  const saved = persist && store ? store.view.load().quotaAlertDismissed : S.view.quotaAlertDismissed;
-  const groupedPools = new Set(saved.filter(key => key.indexOf(':') < key.length - 1).map(key => key.slice(0, key.indexOf(':'))));
+  const groupedPools = new Set(dismissed.filter(key => key.indexOf(':') < key.length - 1).map(key => key.slice(0, key.indexOf(':'))));
   for (const pool of pools) {
     // A partial report must not turn a dismissed named group into a new pool-wide alert.
     for (const { group, remaining } of B.quotaLevels(pool, groupedPools.has(String(pool.id)))) {
       const key = pool.id + ':' + (group || '');
-      levels.set(key, remaining);
       if (remaining < 10) {
         const label = !group ? pool.label : pool.label.endsWith(')') ? pool.label + ', ' + group : pool.label + ' (' + group + ')';
         alerts.push({ key, pool, label, remaining });
       }
     }
   }
-  const dismissed = saved.filter(key => poolIds.has(key.slice(0, key.indexOf(':'))) &&
-    (!levels.has(key) || levels.get(key) < 10));
-  if (persist && dismissed.length !== saved.length) saveQuotaDismissals(dismissed);
-  else S.view.quotaAlertDismissed = dismissed;
   alerts.sort((a, b) => a.remaining - b.remaining || a.label.localeCompare(b.label) || a.pool.id - b.pool.id);
   const first = alerts.find(a => !dismissed.includes(a.key));
   clear(box);
@@ -2324,12 +2347,13 @@ function renderQuotaAlert(persist = true) {
   if (first) {
     const { key, pool, label, remaining } = first;
     const hide = () => {
-      const keys = store ? store.view.load().quotaAlertDismissed : S.view.quotaAlertDismissed;
-      saveQuotaDismissals([...new Set([...keys, key])]);
+      const prefs = quotaPreferences();
+      saveQuotaDismissals([...new Set([...prefs.quotaAlertDismissed, key])],
+        { ...prefs.quotaAlertReportTimes, [key]: pool.reported_at });
       renderQuotaAlert(); focusQuotaControl();
       toast('Quota alert hidden until ' + label + ' is back above 10%.', null, { label: 'Undo', run: () => {
-        const current = store ? store.view.load().quotaAlertDismissed : S.view.quotaAlertDismissed;
-        saveQuotaDismissals(current.filter(k => k !== key));
+        const current = quotaPreferences();
+        saveQuotaDismissals(current.quotaAlertDismissed.filter(k => k !== key), current.quotaAlertReportTimes);
         renderQuotaAlert(); focusQuotaControl();
       } });
     };

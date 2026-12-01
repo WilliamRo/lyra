@@ -3210,6 +3210,61 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_stale_owner_tab_cannot_rearm_another_tabs_quota_alert(self):
+    board = self.board
+    pool = next(p for p in board.owner.call('GET', '/api/v1/board')['pools'] if p['label'] == 'Claude Pro')
+    key = json.dumps(str(pool['id']) + ':')
+    saved = f"store.view.load().quotaAlertDismissed.includes({key})"
+    hidden = "document.querySelector('#quota-alert').hidden"
+    quota = f"S.board?.pools.find(p => p.id === {pool['id']}).usage.metrics[0].remaining_pct"
+    def report(left):
+      board.checkin('claude', **dict(board.live['claude'], usage={'metrics': [
+          {'name': '5-hour window', 'remaining_pct': left}]}))
+
+    report(35)
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      qa_shots._start(chrome, self.proxy.base)
+      stale = chrome.session
+      chrome.wait_for(f"S.conn.up && {quota} === 35")
+      chrome.eval(f"""stopEvents(); window.sawDismissal = false;
+        addEventListener('storage', e => {{ if (e.key === store.view.key &&
+          JSON.parse(e.newValue)?.quotaAlertDismissed.includes({key})) window.sawDismissal = true; }})""")
+      # Hold a real healthy board response in the stale tab until after the other tab hides the alert.
+      chrome.eval("""const fetchNow = window.fetch;
+        window.fetch = async (...args) => {
+          const response = await fetchNow(...args);
+          if (new URL(response.url).pathname === '/api/v1/board') {
+            window.fetch = fetchNow;
+            await new Promise(resolve => { window.releaseHealthyBoard = resolve; });
+          }
+          return response;
+        };
+        window.healthyBoard = loadBoard(); true""")
+      chrome.wait_for("typeof releaseHealthyBoard === 'function'", timeout=5)
+      chrome.open_page(1440, 900)
+      live = chrome.session
+      qa_shots._start(chrome, self.proxy.base)
+      report(4)
+      chrome.wait_for("document.querySelector('.quota-hide')?.getAttribute('aria-label') === 'Hide quota alert for Claude Pro'")
+      chrome.eval("document.querySelector('.quota-hide').click()")
+      self.assertTrue(chrome.eval(saved))
+      chrome.session = stale
+      chrome.wait_for("window.sawDismissal", timeout=5)
+      self.assertEqual(chrome.eval(quota), 35)
+      chrome.eval("document.querySelector('.seg-btn[data-group=provider]').click()")
+      self.assertTrue(chrome.eval(saved), 'grouping in the stale tab must preserve the shared dismissal')
+      chrome.eval("releaseHealthyBoard(); healthyBoard.then(() => renderAgents())")
+      self.assertTrue(chrome.eval(saved), 'a late healthy response must preserve a newer dismissal')
+      chrome.session = live
+      self.assertTrue(chrome.eval(hidden))
+      report(10)
+      chrome.wait_for(f"{quota} === 10 && !({saved})")
+      report(4)
+      chrome.wait_for(f"{quota} === 4 && !({hidden})")
+    finally:
+      chrome.close()
+
   def test_quota_alert_queue_recovery_and_provider_rail(self):
     board = self.board
     pools = board.owner.call('GET', '/api/v1/board')['pools']
