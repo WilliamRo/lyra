@@ -5301,7 +5301,7 @@ class PendingQuestionTests(ServerCase):
     self.assertNotIn('title', opened[0], 'events carry ids only')
     self.assert_rebuild_matches()
     cursor = self.app.events.latest_id()
-    self.reply(owner, ask['id'], '**Answers**\n\n- **Which branch?** main\n- **Squash?** yes')
+    self.reply(owner, ask['id'], '**Answers: Release branch**\n- **Which branch?** main\n- **Squash?** yes')
     self.assertNotIn((ask['id'], 0), self.keys(owner))
     self.assertEqual([(e['op'], e['reason']) for e in self.events(cursor)], [('closed', 'answered')])
     self.assert_rebuild_matches()
@@ -5313,7 +5313,7 @@ class PendingQuestionTests(ServerCase):
     two = self.say(agent, self.card('Alpha', ('A1',)) + '\n\n' + self.card('Beta', ('B1',)))
     self.assertEqual({(two['id'], 0), (two['id'], 1)} - set(self.keys(owner)), set())
     cursor = self.app.events.latest_id()
-    self.reply(owner, two['id'], '**Answers: Beta**\n\n- **B1** yes')
+    self.reply(owner, two['id'], '**Answers: Beta**\n- **B1** yes')
     self.assertEqual([(e['card_index'], e['reason']) for e in self.events(cursor)], [(1, 'answered')])
     cursor = self.app.events.latest_id()
     self.reply(owner, two['id'], 'Skip this one, thanks.')
@@ -5353,6 +5353,28 @@ class PendingQuestionTests(ServerCase):
       if spec:
         self.assertEqual((spec['title'], len(spec['questions']), spec['can_answer']),
                          (case['title'], case['count'], case['can_answer']), case['src'][:60])
+
+  def test_answers_match_card_identity_not_open_siblings(self):
+    owner = self.owner()
+    agent = self.agent(owner, 'pq-siblings')
+    same = self.say(agent, self.card('Design', ('Ready?',)) + '\n\n' + self.card('Release', ('Ready?',)))
+    cursor = self.app.events.latest_id()
+    self.reply(owner, same['id'], '**Answers: Design**\n- **Ready?** yes')
+    self.assertEqual([(e['card_index'], e['reason']) for e in self.events(cursor)], [(0, 'answered')],
+                     'a shared label never answers the sibling card')
+    self.assertIn((same['id'], 1), self.keys(owner))
+    pair = self.say(agent, self.card('Morning', ('Start?',)) + '\n\n' + self.card('Evening', ('Stop?',)))
+    self.reply(owner, pair['id'], '**Answers: Morning**\n- **Start?** 9')
+    cursor = self.app.events.latest_id()
+    self.reply(owner, pair['id'], '**Answers: Morning**\n- **Start?** 10')
+    self.assertEqual(self.events(cursor), [], 'answering a closed card again closes nothing else')
+    self.assertIn((pair['id'], 1), self.keys(owner))
+    lone = self.say(agent, self.card('Lone', ('One?', 'Two?')))
+    cursor = self.app.events.latest_id()
+    self.reply(owner, lone['id'], '**Answers: Lone**\n\n- **One?** a\n- **Two?** b')
+    self.assertEqual([e['reason'] for e in self.events(cursor)], ['replied'],
+                     'not the board format (blank line): a reply, as the board would show it')
+    self.assert_rebuild_matches()
 
   def test_cancelled_card_message_is_hidden(self):
     owner = self.owner()
@@ -5402,7 +5424,7 @@ class PendingQuestionTests(ServerCase):
     self.assertEqual({k[0] for k in self.keys(owner)} & {private['id'], shared['id']}, set())
     owner.call('PATCH', f"/api/v1/projects/{project['id']}", {'status': 'active'})
     cursor = self.app.events.latest_id()
-    self.reply(guest, shared['id'], '**Answers**\n\n- **Which split?** test')
+    self.reply(guest, shared['id'], '**Answers: Anyone**\n- **Which split?** test')
     self.assertEqual([e['reason'] for e in self.events(cursor)], ['answered'])
     self.assertNotIn((shared['id'], 0), self.keys(owner), 'a permitted guest answer closes it for the owner')
     self.assertIn((private['id'], 0), self.keys(owner))

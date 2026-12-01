@@ -238,8 +238,8 @@ A pending question is one valid top-level ```` ```lyra-questions ```` card in an
 
 A card closes on the first of these:
 
-- `answered`: a reply to the message by a permitted answerer that starts with `**Answers`. With several cards, it closes only the card matched by title or question labels.
-- `replied`: any other reply by a permitted answerer. It closes every open card on that message the replier may answer.
+- `answered`: a reply to the message by a permitted answerer that is exactly the board's answer summary for a card, as `markdown.js` `readAnswers` reads it: that card's own heading (`**Answers: <title>**`, or `**Answers**` when untitled), then one `- **label** value` line per question, in order. Every card of the message is checked, closed ones included, and only matched cards that are still open close, so a shared label or a repeated answer never closes a sibling.
+- `replied`: any other reply by a permitted answerer, including an `**Answers` text that matches no card. It closes every open card on that message the replier may answer.
 - `superseded`: the same agent posts a card with the same normalized title in the same chat.
 
 The Owner may answer every card; a guest may answer only when the card's `can_answer` is `all`, `guests` or lists the guest's handle. Reading a chat never closes a card. A card is hidden, but not closed, while its message is cancelled, its asker is revoked, its task is done or cancelled, or its project is archived.

@@ -14,7 +14,7 @@ import re
 
 from .db import loads
 from .guests import GUEST_CHATS
-from .messaging import ANSWER_PREFIX, QUESTION_FENCE, QUESTION_QUOTE
+from .messaging import QUESTION_FENCE, QUESTION_QUOTE
 
 
 # === Card specs: a Python port of markdown.js parseQuestions (validity must match) ===
@@ -134,21 +134,31 @@ def _plain(text):
   return re.sub(r'\\(.)', r'\1', str(text or '')).strip().rstrip(':').casefold()
 
 
-def answered_cards(answer, cards):
-  """Indices (into cards) a structured **Answers reply closes; [] when it matches none."""
-  if not ANSWER_PREFIX.match(answer or ''):
-    return []
-  if len(cards) == 1:
-    return [0]
-  heading = re.match(r'\s*(?:@\S+\s+)?\*\*Answers(?:\s*:\s*(.*?))?\*\*', answer, re.I)
-  title = _plain(heading.group(1) or '') if heading else None
-  labels = {_plain(m[1]) for m in re.finditer(r'^\s*-\s+\*\*(.+?)\*\*', answer, re.M)}
-  out = []
-  for n, card in enumerate(cards):
-    if (title is not None and title == _plain(card['title']) and (title or not labels)) or \
-        any(_plain(q['label']) in labels for q in card['questions']):
-      out.append(n)
-  return out
+def _md_label(label):
+  return re.sub(r'([\\*_`])', r'\\\1', str(label))
+
+
+def _label_key(text):
+  text = re.sub(r'\\(.)', r'\1', str(text or ''))
+  text = re.sub(r':\Z', '', text)
+  return ' '.join(text.split()).lower()
+
+
+def reads_answers(spec, body):
+  """markdown.js readAnswers: True only when body is exactly the board's answer summary for this card
+  (its own titled heading, then one "- **label** value" line per question, in order)."""
+  if not isinstance(body, str):
+    return False
+  text = re.sub(r'^@[a-z0-9][a-z0-9_-]{0,31}\s+', '', body.strip(), flags=re.I)
+  lines = re.split(r'\r?\n', text)
+  heading = '**' + ('Answers: ' + _md_label(spec['title']) if spec['title'] else 'Answers') + '**'
+  if lines[0] != heading or len(lines) - 1 != len(spec['questions']):
+    return False
+  for line, question in zip(lines[1:], spec['questions']):
+    match = re.match(r'^\s*-\s+\*\*(.+?)\*\*\s?(.*)$', line)
+    if not match or _label_key(match.group(1)) != _label_key(question['label']):
+      return False
+  return True
 
 
 def may_answer(policy, person):
@@ -182,13 +192,15 @@ ROW_SQL = """SELECT m.id, m.conversation_id, m.sender_id, m.body, m.reply_to_id,
 class QuestionsMixin:
 
   def _init_questions(self):
-    self._questions = {}     # (message_id, card_index) -> entry
+    self._questions = {}     # (message_id, card_index) -> entry, open cards only
+    self._question_msgs = {}  # message_id -> {card_index: spec}, every top-level card, open or closed
     with self.db.lock:
       self._questions_rebuild(self.db.conn)
 
   def _questions_rebuild(self, c):
     """One pass over card messages and their replies, applied in id order like the live path."""
     self._questions = {}
+    self._question_msgs = {}
     kinds = ','.join('?' * len(QUESTION_KINDS))
     rows = {r['id']: r for r in c.execute(
       ROW_SQL + f" WHERE p.kind='agent' AND cv.kind IN ({kinds}) AND instr(lower(m.body), 'lyra-questions') > 0",
@@ -204,18 +216,17 @@ class QuestionsMixin:
   def _questions_apply(self, row, emit):
     """Close what this message answers or supersedes, then open its own cards."""
     reply_to = row['reply_to_id']
-    if reply_to is not None and row['sender_kind'] != 'agent':
-      open_cards = sorted((k, e) for k, e in self._questions.items() if k[0] == reply_to)
-      if open_cards:
-        replier = {'kind': row['sender_kind'], 'role': row['sender_role'], 'handle': row['sender_handle']}
-        allowed = [(k, e) for k, e in open_cards if may_answer(e['policy'], replier)]
-        hits = answered_cards(row['body'], [e['spec'] for _k, e in allowed])
-        if hits:
-          closing = [(allowed[n], 'answered') for n in hits]
-        else:
-          closing = [(item, 'replied') for item in allowed]
-        for (key, entry), reason in closing:
-          self._questions_close(key, entry, reason, emit)
+    cards = self._question_msgs.get(reply_to) if reply_to is not None else None
+    if cards and row['sender_kind'] != 'agent':
+      # Match against every card of the message (open or not), exactly as the board's readAnswers
+      # does; close only matched cards that are still open. No match at all is a free-text reply.
+      replier = {'kind': row['sender_kind'], 'role': row['sender_role'], 'handle': row['sender_handle']}
+      allowed = sorted(i for i, spec in cards.items() if may_answer(spec['can_answer'], replier))
+      hits = [i for i in allowed if reads_answers(cards[i], row['body'])]
+      for index in (hits or allowed):
+        entry = self._questions.get((reply_to, index))
+        if entry is not None:
+          self._questions_close((reply_to, index), entry, 'answered' if hits else 'replied', emit)
     if (row['sender_kind'] != 'agent' or row['conversation_kind'] not in QUESTION_KINDS
         or 'lyra-questions' not in row['body'].lower()):
       return
@@ -237,6 +248,7 @@ class QuestionsMixin:
         'question_count': len(spec['questions']), 'policy': spec['can_answer'], 'spec': spec,
       }
       self._questions[(row['id'], index)] = entry
+      self._question_msgs.setdefault(row['id'], {})[index] = spec
       if emit:
         emit('open', entry)
 
