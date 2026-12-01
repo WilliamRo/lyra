@@ -127,6 +127,14 @@ class GuestsMixin:
     kind = event['type']
     if kind == 'guest_scope':
       return payload.get('guest_id') == guest['id']
+    if kind == 'question':
+      from .questions import audience_allows      # local: questions imports this module
+      if payload.get('op') == 'refresh':
+        pid = payload.get('project_id')
+        return pid is None or self.db.one('SELECT 1 FROM (' + GUEST_CHATS + ') WHERE project_id=?',
+                                          (guest['id'], pid)) is not None
+      return (guest_chat_allowed(self.db.conn, guest['id'], payload.get('conversation_id'))
+              and audience_allows(payload.get('audience'), guest))
     if kind in ('message', 'reaction', 'conversation'):
       return guest_chat_allowed(self.db.conn, guest['id'], payload.get('conversation_id'))
     if kind == 'task_history' and payload.get('task_id') is None:
@@ -149,7 +157,8 @@ class GuestsMixin:
       return [('workspace', {})]
     fields = {'conversation': ('id', 'conversation_id', 'project_id', 'task_id'),
               'message': ('id', 'conversation_id'), 'reaction': ('message_id', 'conversation_id'),
-              'project': ('id', 'project_id', 'task_id', 'action'), 'task_history': ('project_id', 'task_id')}
+              'project': ('id', 'project_id', 'task_id', 'action'), 'task_history': ('project_id', 'task_id'),
+              'question': ('op', 'conversation_id', 'message_id', 'card_index', 'project_id')}
     safe = {k: data[k] for k in fields[kind] if k in data}
     updates = [(kind, {'type': kind, **safe})]
     if kind == 'project' and data.get('action') == 'task_history' and data.get('task_id'):

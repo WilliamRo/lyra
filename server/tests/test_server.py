@@ -498,7 +498,7 @@ class GuestAccountTests(ServerCase):
     self.assertEqual(board['projects'], fetch('/projects')['projects'])
     self.assertEqual(board['conversations'], fetch('/conversations')['conversations'])
     self.assertEqual(board['viewer'], {'principal_id': guest_id, 'display_name': 'task-reader', 'handle': 'task-reader', 'role': 'guest'})
-    self.assertEqual(set(board), {'viewer','owner','agents','projects','conversations','settings','favorites','hosts','pools','needs','server_storage','last_event_id'})
+    self.assertEqual(set(board), {'viewer','owner','agents','projects','conversations','settings','favorites','questions_open','hosts','pools','needs','server_storage','last_event_id'})
     self.assertEqual(board['favorites'], [])
     self.assertEqual(board['hosts'] + board['pools'] + board['needs'], [])
     self.assertIsNone(board['server_storage'])
@@ -5216,6 +5216,199 @@ class StageFiveHSenateTests(ServerCase):
         self.assertEqual(db.one('SELECT COUNT(*) FROM role_policies')[0], 4)
       finally:
         db.close()
+
+
+# =============================================================================
+# Pending question cards (Task #67, contract #2869/#2877)
+# =============================================================================
+
+class PendingQuestionTests(ServerCase):
+  guests = '/api/v1/admin/guests'
+
+  def setUp(self):
+    for key in ('ip:127.0.0.1', 'guest-ip:127.0.0.1', 'guest-code-ip:127.0.0.1'):
+      self.app.throttle.clear(key)
+
+  @staticmethod
+  def card(title=None, labels=('Which split?',), can_answer=None):
+    spec = {'questions': [{'label': label} for label in labels]}
+    if title is not None:
+      spec['title'] = title
+    if can_answer is not None:
+      spec['can_answer'] = can_answer
+    return '```lyra-questions\n' + json.dumps(spec) + '\n```'
+
+  @staticmethod
+  def keys(client):
+    status, data = client.call('GET', '/api/v1/questions/open')
+    assert status == 200, data
+    return [(q['message_id'], q['card_index']) for q in data['questions']]
+
+  def events(self, cursor):
+    return [e['payload'] for e in self.app.events.since(cursor) if e['type'] == 'question']
+
+  def reply(self, who, mid, body):
+    status, data = who.call('POST', f'/api/v1/messages/{mid}/reply', {'body': body})
+    self.assertEqual(status, 200, data)
+    return data['message']
+
+  def say(self, agent, body, to='owner', conversation_id=None):
+    if conversation_id is not None:
+      status, data = agent.call('POST', f'/api/v1/conversations/{conversation_id}/messages', {'body': body})
+    else:
+      status, data = agent.call('POST', '/api/v1/messages', {'to': to, 'body': body})
+    self.assertEqual(status, 200, data)
+    return data['message']
+
+  def guest_for(self, owner, task_id, username):
+    st, code = owner.call('POST', self.guests + '/invites', {'label': 'Reader', 'task_ids': [task_id]})
+    self.assertEqual(st, 200, code)
+    guest = Client(self.base)
+    st, data = guest.call('POST', '/api/v1/auth/guest/signup', {
+      'code': code['code'], 'username': username, 'password': PASSWORD, 'remember': True})
+    self.assertEqual(st, 200, data)
+    guest.pid = data['user']['principal_id']
+    return guest
+
+  def assert_rebuild_matches(self):
+    with self.app.db.lock:
+      live = {k: (e['policy'], e['title']) for k, e in self.app._questions.items()}
+      self.app._questions_rebuild(self.app.db.conn)
+      rebuilt = {k: (e['policy'], e['title']) for k, e in self.app._questions.items()}
+    self.assertEqual(rebuilt, live, 'a restart rebuilds the same index as the live path')
+
+  def test_dm_card_survives_reload_and_later_messages_then_closes_on_answer(self):
+    owner = self.owner()
+    agent = self.agent(owner, 'pq-dm')
+    cursor = self.app.events.latest_id()
+    ask = self.say(agent, 'Before I start:\n\n' + self.card('Release branch', ('Which branch?', 'Squash?')))
+    self.say(agent, 'Also, the build is green.')       # overwrites c.last
+    self.assertIn((ask['id'], 0), self.keys(owner))
+    board = owner.call('GET', '/api/v1/board')[1]
+    item = next(q for q in board['questions_open'] if q['message_id'] == ask['id'])
+    self.assertEqual((item['title'], item['question_count'], item['conversation_kind']), ('Release branch', 2, 'owner_agent'))
+    self.assertIsNone(item['conversation_title'])
+    self.assertEqual(item['asker']['handle'], 'pq-dm')
+    self.assertNotIn('spec', item)
+    conv = next(c for c in owner.call('GET', '/api/v1/conversations')[1]['conversations']
+                if c['id'] == ask['conversation_id'])
+    self.assertEqual(conv['open_questions'], 1)
+    owner.call('POST', f"/api/v1/conversations/{ask['conversation_id']}/read", {'message_id': ask['id'] + 1})
+    self.assertIn((ask['id'], 0), self.keys(owner), 'reading never clears a card')
+    opened = [e for e in self.events(cursor) if e['op'] == 'open']
+    self.assertEqual([(e['message_id'], e['card_index']) for e in opened], [(ask['id'], 0)])
+    self.assertNotIn('title', opened[0], 'events carry ids only')
+    self.assert_rebuild_matches()
+    cursor = self.app.events.latest_id()
+    self.reply(owner, ask['id'], '**Answers**\n\n- **Which branch?** main\n- **Squash?** yes')
+    self.assertNotIn((ask['id'], 0), self.keys(owner))
+    self.assertEqual([(e['op'], e['reason']) for e in self.events(cursor)], [('closed', 'answered')])
+    self.assert_rebuild_matches()
+
+  def test_free_text_reply_supersede_multi_card_and_exclusions(self):
+    owner = self.owner()
+    agent = self.agent(owner, 'pq-multi')
+    other = self.agent(owner, 'pq-peer')
+    two = self.say(agent, self.card('Alpha', ('A1',)) + '\n\n' + self.card('Beta', ('B1',)))
+    self.assertEqual({(two['id'], 0), (two['id'], 1)} - set(self.keys(owner)), set())
+    cursor = self.app.events.latest_id()
+    self.reply(owner, two['id'], '**Answers: Beta**\n\n- **B1** yes')
+    self.assertEqual([(e['card_index'], e['reason']) for e in self.events(cursor)], [(1, 'answered')])
+    cursor = self.app.events.latest_id()
+    self.reply(owner, two['id'], 'Skip this one, thanks.')
+    self.assertEqual([(e['card_index'], e['reason']) for e in self.events(cursor)], [(0, 'replied')])
+    first = self.say(agent, self.card('Same ask'))
+    cursor = self.app.events.latest_id()
+    second = self.say(agent, self.card('  same   ASK '))
+    keys = self.keys(owner)
+    self.assertNotIn((first['id'], 0), keys)
+    self.assertIn((second['id'], 0), keys)
+    self.assertEqual([(e['op'], e.get('reason'), e['message_id']) for e in self.events(cursor)],
+                     [('closed', 'superseded', first['id']), ('open', None, second['id'])])
+    quoted = self.say(agent, '> ' + self.card('Quoted').replace('\n', '\n> ') + '\n\n' + self.card('After quote'))
+    self.assertIn((quoted['id'], 1), self.keys(owner), 'the index counts quoted cards like data-q-index')
+    self.assertNotIn((quoted['id'], 0), self.keys(owner), 'a quoted card is a reference, not an ask')
+    bad = self.say(agent, '```lyra-questions\n{"questions": [oops\n```')
+    peer = self.say(agent, self.card('Between agents'), to=other.handle)
+    named = self.say(agent, self.card('For a guest', can_answer=['someone']))
+    keys = {k[0] for k in self.keys(owner)}
+    for mid in (bad['id'], peer['id'], named['id']):
+      self.assertNotIn(mid, keys)
+    self.assert_rebuild_matches()
+
+  def test_spec_fixture_matches_the_client_parser(self):
+    from lyra_server.questions import parse_question_spec
+    source = (Path(__file__).parent / 'js' / 'fixtures' / 'question_specs.js').read_text()
+    cases = json.loads(source.split('var QUESTION_SPEC_CASES =', 1)[1].strip().rstrip(';'))
+    self.assertGreaterEqual(len(cases), 20)
+    for case in cases:
+      spec = parse_question_spec(case['src'])
+      self.assertEqual(spec is not None, case['valid'], case['src'][:60])
+      if spec:
+        self.assertEqual((spec['title'], len(spec['questions']), spec['can_answer']),
+                         (case['title'], case['count'], case['can_answer']), case['src'][:60])
+
+  def test_cancelled_card_message_is_hidden(self):
+    owner = self.owner()
+    asker = self.agent(owner, 'pq-cancel')
+    lead = self.agent(owner, 'pq-lead')
+    project = owner.call('POST', '/api/v1/projects', {'name': 'PQ cancel', 'member_ids': [asker.pid, lead.pid]})[1]['project']
+    task = owner.call('POST', f"/api/v1/projects/{project['id']}/tasks",
+                      {'title': 'Cancel me', 'assignee_ids': [asker.pid, lead.pid], 'leader_id': lead.pid})[1]['task']
+    ask = self.say(asker, '@pq-lead\n\n' + self.card('Cancelled ask'), conversation_id=task['conversation_id'])
+    self.assertIn((ask['id'], 0), self.keys(owner))
+    cursor = self.app.events.latest_id()
+    status, data = asker.call('POST', f"/api/v1/messages/{ask['id']}/cancel", {'reason': 'asked elsewhere'})
+    self.assertEqual(status, 200, data)
+    self.assertNotIn((ask['id'], 0), self.keys(owner))
+    self.assertIn('refresh', [e['op'] for e in self.events(cursor)])
+
+  def test_task_chat_visibility_guests_and_read_time_hiding(self):
+    owner = self.owner()
+    agent = self.agent(owner, 'pq-task')
+    project = owner.call('POST', '/api/v1/projects', {'name': 'PQ project', 'member_ids': [agent.pid]})[1]['project']
+    task = owner.call('POST', f"/api/v1/projects/{project['id']}/tasks",
+                      {'title': 'CSP style-src-attr', 'assignee_ids': [agent.pid]})[1]['task']
+    cid = task['conversation_id']
+    guest = self.guest_for(owner, task['id'], 'pq-reader')
+    private = self.say(agent, self.card('Owner only'), conversation_id=cid)
+    shared = self.say(agent, self.card('Anyone', can_answer='all'), conversation_id=cid)
+    item = next(q for q in owner.call('GET', '/api/v1/questions/open')[1]['questions'] if q['message_id'] == shared['id'])
+    self.assertEqual((item['conversation_title'], item['task_id']), ('CSP style-src-attr', task['id']))
+    self.assertEqual(self.keys(guest), [(shared['id'], 0)], 'owner-only cards never reach a guest')
+    gconv = next(c for c in guest.call('GET', '/api/v1/conversations')[1]['conversations'] if c['id'] == cid)
+    self.assertEqual(gconv['open_questions'], 1)
+    self.assertEqual(self.app.open_questions(self.app.db.one('SELECT * FROM principals WHERE id=?', (agent.pid,))), [])
+    gp = self.app.db.one('SELECT * FROM principals WHERE id=?', (guest.pid,))
+    def guest_sees(payload):
+      return self.app.guest_event_updates(gp, {'type': 'question', 'payload': payload})
+    ev = {e['message_id']: e for e in self.events(0) if e['op'] == 'open' and e['conversation_id'] == cid}
+    self.assertEqual(guest_sees(ev[private['id']]), [])
+    seen = guest_sees(ev[shared['id']])
+    self.assertEqual(seen[0][1], {'type': 'question', 'op': 'open', 'conversation_id': cid,
+                                  'message_id': shared['id'], 'card_index': 0, 'project_id': project['id']})
+    for status, expected in (('done', set()), ('in_progress', {private['id'], shared['id']})):
+      cursor = self.app.events.latest_id()
+      self.assertEqual(owner.call('PATCH', f"/api/v1/tasks/{task['id']}", {'status': status})[0], 200)
+      self.assertIn('refresh', [e['op'] for e in self.events(cursor)])
+      self.assertEqual({k[0] for k in self.keys(owner)} & {private['id'], shared['id']}, expected)
+    owner.call('PATCH', f"/api/v1/projects/{project['id']}", {'status': 'archived'})
+    self.assertEqual({k[0] for k in self.keys(owner)} & {private['id'], shared['id']}, set())
+    owner.call('PATCH', f"/api/v1/projects/{project['id']}", {'status': 'active'})
+    cursor = self.app.events.latest_id()
+    self.reply(guest, shared['id'], '**Answers**\n\n- **Which split?** test')
+    self.assertEqual([e['reason'] for e in self.events(cursor)], ['answered'])
+    self.assertNotIn((shared['id'], 0), self.keys(owner), 'a permitted guest answer closes it for the owner')
+    self.assertIn((private['id'], 0), self.keys(owner))
+    again = self.say(agent, self.card('Anyone again', can_answer='guests'), conversation_id=cid)
+    self.assertIn((again['id'], 0), self.keys(guest))
+    owner.call('PATCH', self.guests + f'/{guest.pid}', {'task_ids': [], 'project_ids': []})
+    self.assertEqual(self.keys(guest), [], 'a revoked grant removes the card at once')
+    self.assert_rebuild_matches()
+    cursor = self.app.events.latest_id()
+    self.assertEqual(owner.call('POST', f'/api/v1/admin/principals/{agent.pid}/revoke')[0], 200)
+    self.assertIn('refresh', [e['op'] for e in self.events(cursor)])
+    self.assertEqual({k[0] for k in self.keys(owner)} & {private['id'], again['id']}, set())
 
 
 if __name__ == '__main__':

@@ -717,6 +717,7 @@ class RegistryMixin:
                   'failed_at=?, lease_id=NULL, lease_until=NULL WHERE id=?', (now, d['id']))
         self._sync_group_message_state(c, d['message_id'], now)
       self.events.append(c, 'principal', id=pid, action='revoked')
+      self._questions_touch(c, sender_id=pid)
     self.events.notify()
     self.delivery_cv_notify()
     return {'revoked': True, 'failed_messages': len(failed) + len(failed_deliv)}

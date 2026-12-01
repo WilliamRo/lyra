@@ -52,7 +52,7 @@ def csp_directives(policy=CSP):
 
 def engine_command():
   files = [str(JS / 'harness.js')] + [str(STATIC / m) for m in MODULES] + \
-    [str(JS / 'test_engine.js'), str(JS / 'run_engine.js')]
+    [str(JS / 'fixtures' / 'question_specs.js'), str(JS / 'test_engine.js'), str(JS / 'run_engine.js')]
   if os.path.exists(JSC):
     return [JSC] + files
   node = shutil.which('node')

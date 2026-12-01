@@ -578,6 +578,19 @@
     assert.eq(M.parse('```json\n' + JSON.stringify(spec) + '\n```')[0].type, 'code', 'only the lyra-questions tag');
   });
 
+  test('question cards: the shared spec fixture matches the server parser (Task #67)', function () {
+    var cases = g.QUESTION_SPEC_CASES || [];
+    assert.ok(cases.length >= 20, 'fixture loaded');
+    cases.forEach(function (c) {
+      var s = M.parseQuestions(c.src);
+      assert.eq(!!s, c.valid, 'validity: ' + c.src.slice(0, 60));
+      if (!s) return;
+      assert.eq(s.title, c.title, 'title: ' + c.src.slice(0, 40));
+      assert.eq(s.questions.length, c.count, 'count: ' + c.src.slice(0, 40));
+      assert.deep(s.can_answer, c.can_answer, 'can_answer: ' + c.src.slice(0, 40));
+    });
+  });
+
   test('question cards: defaults, answer text, validation', function () {
     var s = M.parseQuestions(JSON.stringify({ questions: [
       { id: 'a', label: 'Pick', type: 'choice', options: ['X', 'Y'], 'default': 'Y', required: true },

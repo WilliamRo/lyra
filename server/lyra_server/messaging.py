@@ -335,6 +335,7 @@ class MessagingMixin:
             (cur.lastrowid, target['id'], mode, PRIORITY[mode], now),
           )
         self.bind_attachments(c, ids, cur.lastrowid, sender['id'])
+        self._questions_on_insert(c, cur.lastrowid)       # Task #67: open, answer or supersede cards
         if sender['kind'] == 'agent':
           active_dp = c.execute(
             """SELECT dp.message_id FROM delivery_progress dp JOIN messages m ON m.id=dp.message_id
@@ -404,6 +405,7 @@ class MessagingMixin:
            'delivered' if to_owner else 'waiting', client_msg_id, cs_at, now, now if to_owner else None),
         )
         self.bind_attachments(c, ids, cur.lastrowid, sender['id'])
+        self._questions_on_insert(c, cur.lastrowid)       # Task #67: open, answer or supersede cards
         if sender['kind'] == 'agent' and (reply_to_id is not None or to_owner):
           active = c.execute("""SELECT p.message_id FROM message_progress p JOIN messages m
               ON m.id=p.message_id WHERE m.conversation_id=? AND m.recipient_id=? AND p.phase!='done'""",
@@ -790,6 +792,7 @@ class MessagingMixin:
         (viewer['id'],),
       )
     conv_ids = [cv['id'] for cv in rows]
+    open_questions = self.open_question_counts(viewer)
     members = {}
     for m in self._batched(
         'SELECT cm.conversation_id, p.id, p.display_name, p.handle, p.kind, p.status, p.role, p.avatar FROM '
@@ -842,6 +845,7 @@ class MessagingMixin:
         'unread_count': rd['unread'] if rd else 0, 'last_read_message_id': mid,
         'unread_mention_count': mention['n'] if mention else 0,
         'first_unread_mention_id': mention['first_id'] if mention else None,
+        'open_questions': open_questions.get(cv['id'], 0),
         'members': [{'id': m['id'], 'display_name': m['display_name'], 'handle': m['handle'],
                      'kind': m['kind'], 'status': m['status'], 'role': m['role'],
                      'avatar': loads(m['avatar'])} for m in mem],
@@ -1023,6 +1027,8 @@ class MessagingMixin:
     m = c.execute('SELECT conversation_id FROM messages WHERE id=?', (mid,)).fetchone()
     self.events.append(c, 'message_state', id=mid, state=state, reason=reason,
                        conversation_id=m['conversation_id'] if m else None)
+    if state == 'cancelled':
+      self._questions_touch(c, message_id=mid)
 
   def _sync_group_message_state(self, c, mid, now):
     rows = c.execute('SELECT state FROM message_deliveries WHERE message_id=?', (mid,)).fetchall()
@@ -1056,6 +1062,8 @@ class MessagingMixin:
         c.execute('UPDATE messages SET state=?, state_reason=? WHERE id=?', (new_state, reason, mid))
     self.events.append(c, 'message_state', id=mid, state=new_state, reason=reason,
                        conversation_id=cur['conversation_id'])
+    if new_state == 'cancelled':
+      self._questions_touch(c, message_id=mid)
 
   def _try_claim(self, agent):
     now = self.now()
@@ -1164,6 +1172,7 @@ class MessagingMixin:
           raise ApiError(409, 'message_claimed', 'message has already been claimed or finished', state=m['state'])
         self.events.append(c, 'message_state', id=mid, state='cancelled', reason=clean_reason,
                            conversation_id=m['conversation_id'])
+        self._questions_touch(c, message_id=mid)
     self.events.notify()
     return {'message': self.message_view(mid)}
 

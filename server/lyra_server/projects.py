@@ -470,6 +470,7 @@ class ProjectsMixin:
         self.events.append(c, 'conversation', id=t_cid, conversation_id=t_cid, project_id=pid, task_id=tid)
       self.events.append(c, 'project', id=pid, project_id=pid)
       self.events.append(c, 'conversation', id=cid, conversation_id=cid, project_id=pid)
+      self._questions_touch(c, project_id=pid)
       project = self.projects_view(pid)[0]
     self.events.notify()
     return {'project': project}
@@ -655,6 +656,7 @@ class ProjectsMixin:
       cid = self._ensure_group_conversation(c, 'task', f'task:{tid}', pid, tid, task_members, now)
       self.events.append(c, 'project', id=pid, project_id=pid, task_id=tid,
                          **({'action': 'task_history'} if history_id else {}))
+      self._questions_touch(c, project_id=pid)
       self.events.append(c, 'conversation', id=cid, conversation_id=cid, project_id=pid, task_id=tid)
       pv = self.projects_view(pid)[0]
       task = next(t for t in pv['tasks'] if t['id'] == tid)

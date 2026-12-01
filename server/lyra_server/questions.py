@@ -1,0 +1,329 @@
+# =============================================================================
+# questions.py: Pending question cards (```lyra-questions) for the Owner and guests.
+# =============================================================================
+"""A derived, in-process index of open question cards (Task #67, contract #2869/#2877).
+
+No table stores it: the index is rebuilt from `messages` at startup and kept current by
+`send()` inside the same transaction as each insert, so a restart yields the same state as
+the live path. Visibility (viewer, project, task, asker and message state) is evaluated on
+every read; only answers, replies and superseding cards close an entry.
+"""
+import json
+import math
+import re
+
+from .db import loads
+from .guests import GUEST_CHATS
+from .messaging import ANSWER_PREFIX, QUESTION_FENCE, QUESTION_QUOTE
+
+
+# === Card specs: a Python port of markdown.js parseQuestions (validity must match) ===
+
+Q_TYPES = ('choice', 'multi', 'text')
+Q_MAX = 12                 # questions per card
+OPT_MAX = 12               # options per question
+HANDLE_RE = re.compile(r'^@?[a-z0-9][a-z0-9_-]{0,31}$', re.I)
+QUESTION_KINDS = ('owner_agent', 'project', 'task')     # agent_agent is read-only for the Owner
+CLOSED_TASK = ('done', 'cancelled')
+QUOTE_DEPTH = 2
+
+
+def _reject_constant(_name):
+  raise ValueError('JSON.parse rejects NaN and Infinity')
+
+
+def _clip(value, n):
+  return ' '.join(value.split())[:n] if isinstance(value, str) else ''
+
+
+def _is_number(value):
+  return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _option(value):
+  if _is_number(value):
+    if not math.isfinite(value):
+      return None
+    return str(int(value)) if float(value).is_integer() else repr(float(value))
+  return _clip(value, 120) if isinstance(value, str) else None
+
+
+def parse_question_spec(text):
+  """Returns {title, questions: [{label}], can_answer} or None when the client keeps it as code."""
+  try:
+    data = json.loads(str(text or ''), parse_constant=_reject_constant)
+  except (ValueError, RecursionError):
+    return None
+  if not isinstance(data, dict):
+    return None
+  items = data.get('questions')
+  if not isinstance(items, list) or not items or len(items) > Q_MAX:
+    return None
+  title = data.get('title')
+  if title is not None and not isinstance(title, str):
+    return None
+  questions = []
+  for q in items:
+    if not isinstance(q, dict):
+      return None
+    label = _clip(q.get('label'), 300)
+    if not label:
+      return None
+    kind = 'text' if q.get('type') is None else q.get('type')
+    if not isinstance(kind, str) or kind not in Q_TYPES:
+      return None
+    options = []
+    if q.get('options') is not None:
+      if not isinstance(q['options'], list) or len(q['options']) > OPT_MAX:
+        return None
+      for raw in q['options']:
+        text_ = _option(raw)
+        if text_ is None:
+          return None
+        if text_ and text_ not in options:
+          options.append(text_)
+    allow_other = kind != 'text' and q.get('allow_other') is True
+    if kind != 'text' and not options and not allow_other:
+      return None
+    default = q.get('default')
+    if default is not None and not isinstance(default, (str, list)) and not _is_number(default):
+      return None
+    questions.append({'label': label})
+  permitted = data.get('can_answer')
+  if isinstance(permitted, list) and permitted and all(isinstance(v, str) and HANDLE_RE.match(v) for v in permitted):
+    seen = []
+    for v in permitted:
+      handle = v.removeprefix('@').lower()
+      if handle not in seen:
+        seen.append(handle)
+    permitted = seen
+  else:
+    permitted = 'guests' if permitted in ('all', 'guests') else 'owner'
+  return {'title': _clip(title or '', 160), 'questions': questions, 'can_answer': permitted}
+
+
+def card_specs(body, depth=0):
+  """(depth, spec) for every valid card in the client's render order; the index into this list
+  is the client's data-q-index. Only depth 0 cards are asks; quoted ones are references."""
+  lines = str(body or '').splitlines()
+  i = 0
+  while i < len(lines):
+    line = lines[i]
+    i += 1
+    fence = QUESTION_FENCE.match(line)
+    if fence:
+      mark, language = fence.groups()
+      close = re.compile(r'^ {0,3}' + re.escape(mark[0]) + '{' + str(len(mark)) + r',}\s*$')
+      start = i
+      while i < len(lines) and not close.match(lines[i]):
+        i += 1
+      if language.lower() == 'lyra-questions':
+        spec = parse_question_spec('\n'.join(lines[start:i]))
+        if spec:
+          yield depth, spec
+      i += 1
+    elif depth < QUOTE_DEPTH and QUESTION_QUOTE.match(line):
+      inner = [QUESTION_QUOTE.match(line)[1]]
+      while i < len(lines) and (quote := QUESTION_QUOTE.match(lines[i])):
+        inner.append(quote[1])
+        i += 1
+      yield from card_specs('\n'.join(inner), depth + 1)
+
+
+def _plain(text):
+  return re.sub(r'\\(.)', r'\1', str(text or '')).strip().rstrip(':').casefold()
+
+
+def answered_cards(answer, cards):
+  """Indices (into cards) a structured **Answers reply closes; [] when it matches none."""
+  if not ANSWER_PREFIX.match(answer or ''):
+    return []
+  if len(cards) == 1:
+    return [0]
+  heading = re.match(r'\s*(?:@\S+\s+)?\*\*Answers(?:\s*:\s*(.*?))?\*\*', answer, re.I)
+  title = _plain(heading.group(1) or '') if heading else None
+  labels = {_plain(m[1]) for m in re.finditer(r'^\s*-\s+\*\*(.+?)\*\*', answer, re.M)}
+  out = []
+  for n, card in enumerate(cards):
+    if (title is not None and title == _plain(card['title']) and (title or not labels)) or \
+        any(_plain(q['label']) in labels for q in card['questions']):
+      out.append(n)
+  return out
+
+
+def may_answer(policy, person):
+  """markdown/board.js canAnswerQuestions: the Owner always, a guest by the card's policy."""
+  if person['kind'] == 'owner' or person['role'] == 'admin':
+    return True
+  if person['kind'] != 'guest':
+    return False
+  if policy == 'guests':
+    return True
+  return isinstance(policy, list) and str(person['handle'] or '').lower() in policy
+
+
+def audience_allows(policy, viewer):
+  """Whose priority list a card joins: the Owner's unless it names guests; a guest's by policy."""
+  if viewer['kind'] == 'owner':
+    return policy in ('owner', 'guests')
+  if viewer['kind'] == 'guest':
+    return policy == 'guests' or (isinstance(policy, list) and str(viewer['handle'] or '').lower() in policy)
+  return False
+
+
+ROW_SQL = """SELECT m.id, m.conversation_id, m.sender_id, m.body, m.reply_to_id, m.created_at,
+  p.kind AS sender_kind, p.role AS sender_role, p.handle AS sender_handle,
+  cv.kind AS conversation_kind, cv.project_id, cv.task_id
+  FROM messages m JOIN principals p ON p.id=m.sender_id JOIN conversations cv ON cv.id=m.conversation_id"""
+
+
+# === Index ===
+
+class QuestionsMixin:
+
+  def _init_questions(self):
+    self._questions = {}     # (message_id, card_index) -> entry
+    with self.db.lock:
+      self._questions_rebuild(self.db.conn)
+
+  def _questions_rebuild(self, c):
+    """One pass over card messages and their replies, applied in id order like the live path."""
+    self._questions = {}
+    kinds = ','.join('?' * len(QUESTION_KINDS))
+    rows = {r['id']: r for r in c.execute(
+      ROW_SQL + f" WHERE p.kind='agent' AND cv.kind IN ({kinds}) AND instr(m.body, 'lyra-questions') > 0",
+      QUESTION_KINDS)}
+    ids = list(rows)
+    for n in range(0, len(ids), 400):
+      chunk = ids[n:n + 400]
+      for r in c.execute(ROW_SQL + f" WHERE m.reply_to_id IN ({','.join('?' * len(chunk))})", chunk):
+        rows.setdefault(r['id'], r)
+    for mid in sorted(rows):
+      self._questions_apply(rows[mid], None)
+
+  def _questions_apply(self, row, emit):
+    """Close what this message answers or supersedes, then open its own cards."""
+    reply_to = row['reply_to_id']
+    if reply_to is not None and row['sender_kind'] != 'agent':
+      open_cards = sorted((k, e) for k, e in self._questions.items() if k[0] == reply_to)
+      if open_cards:
+        replier = {'kind': row['sender_kind'], 'role': row['sender_role'], 'handle': row['sender_handle']}
+        allowed = [(k, e) for k, e in open_cards if may_answer(e['policy'], replier)]
+        hits = answered_cards(row['body'], [e['spec'] for _k, e in allowed])
+        if hits:
+          closing = [(allowed[n], 'answered') for n in hits]
+        else:
+          closing = [(item, 'replied') for item in allowed]
+        for (key, entry), reason in closing:
+          self._questions_close(key, entry, reason, emit)
+    if (row['sender_kind'] != 'agent' or row['conversation_kind'] not in QUESTION_KINDS
+        or 'lyra-questions' not in row['body']):
+      return
+    for index, (depth, spec) in enumerate(card_specs(row['body'])):
+      if depth:
+        continue
+      title = _plain(spec['title'])
+      if title:
+        for key, entry in list(self._questions.items()):
+          if (entry['sender_id'] == row['sender_id'] and entry['conversation_id'] == row['conversation_id']
+              and entry['norm_title'] == title):
+            self._questions_close(key, entry, 'superseded', emit)
+      entry = {
+        'message_id': row['id'], 'card_index': index, 'conversation_id': row['conversation_id'],
+        'conversation_kind': row['conversation_kind'], 'project_id': row['project_id'],
+        'task_id': row['task_id'], 'sender_id': row['sender_id'], 'created_at': row['created_at'],
+        'title': spec['title'] or spec['questions'][0]['label'][:160], 'norm_title': title,
+        'question_count': len(spec['questions']), 'policy': spec['can_answer'], 'spec': spec,
+      }
+      self._questions[(row['id'], index)] = entry
+      if emit:
+        emit('open', entry)
+
+  def _questions_close(self, key, entry, reason, emit):
+    self._questions.pop(key, None)
+    if emit:
+      emit('closed', entry, reason)
+
+  def _questions_emitter(self, c):
+    def emit(op, entry, reason=None):
+      payload = {'op': op, 'conversation_id': entry['conversation_id'], 'message_id': entry['message_id'],
+                 'card_index': entry['card_index'], 'project_id': entry['project_id'],
+                 'audience': entry['policy']}
+      if reason:
+        payload['reason'] = reason
+      self.events.append(c, 'question', **payload)
+    return emit
+
+  def _questions_on_insert(self, c, mid):
+    """Called by send() inside its transaction, right after the message row is written."""
+    row = c.execute(ROW_SQL + ' WHERE m.id=?', (mid,)).fetchone()
+    if row is not None:
+      self._questions_apply(row, self._questions_emitter(c))
+
+  def _questions_touch(self, c, project_id=None, sender_id=None, message_id=None):
+    """Read-time visibility changed (task or project state, asker revoked, message cancelled)."""
+    def hit(e):
+      return ((project_id is not None and e['project_id'] == project_id) or
+              (sender_id is not None and e['sender_id'] == sender_id) or
+              (message_id is not None and e['message_id'] == message_id))
+    if any(hit(e) for e in self._questions.values()):
+      self.events.append(c, 'question', op='refresh', project_id=project_id)
+
+  # === Reads ===
+
+  def open_questions(self, viewer):
+    """The viewer's open cards, oldest first (the Needs you and N step-through order)."""
+    if viewer is None or viewer['kind'] not in ('owner', 'guest'):
+      return []
+    with self.db.lock:
+      c = self.db.conn
+      entries = [e for e in self._questions.values() if audience_allows(e['policy'], viewer)]
+      if not entries:
+        return []
+      def lookup(sql, ids):
+        ids = sorted(set(i for i in ids if i is not None))
+        out = {}
+        for n in range(0, len(ids), 400):
+          chunk = ids[n:n + 400]
+          for r in c.execute(sql.format(marks=','.join('?' * len(chunk))), chunk):
+            out[r['id']] = r
+        return out
+      states = lookup('SELECT id, state FROM messages WHERE id IN ({marks})', [e['message_id'] for e in entries])
+      people = lookup('SELECT id, handle, display_name, avatar, status FROM principals WHERE id IN ({marks})',
+                      [e['sender_id'] for e in entries])
+      projects = lookup('SELECT id, name, status FROM projects WHERE id IN ({marks})',
+                        [e['project_id'] for e in entries])
+      tasks = lookup('SELECT id, title, status FROM tasks WHERE id IN ({marks})', [e['task_id'] for e in entries])
+      allowed = None
+      if viewer['kind'] == 'guest':
+        allowed = {r['id'] for r in c.execute('SELECT id FROM (' + GUEST_CHATS + ')', (viewer['id'],))}
+    items = []
+    for e in entries:
+      msg, asker = states.get(e['message_id']), people.get(e['sender_id'])
+      if msg is None or msg['state'] == 'cancelled' or asker is None or asker['status'] != 'admitted':
+        continue
+      project = projects.get(e['project_id']) if e['project_id'] is not None else None
+      task = tasks.get(e['task_id']) if e['task_id'] is not None else None
+      if e['project_id'] is not None and (project is None or project['status'] == 'archived'):
+        continue
+      if e['task_id'] is not None and (task is None or task['status'] in CLOSED_TASK):
+        continue
+      if allowed is not None and e['conversation_id'] not in allowed:
+        continue
+      title = task['title'] if task is not None else project['name'] if project is not None else None
+      items.append({
+        'message_id': e['message_id'], 'card_index': e['card_index'],
+        'conversation_id': e['conversation_id'], 'conversation_kind': e['conversation_kind'],
+        'conversation_title': title, 'project_id': e['project_id'], 'task_id': e['task_id'],
+        'title': e['title'], 'question_count': e['question_count'], 'created_at': e['created_at'],
+        'asker': {'id': asker['id'], 'handle': asker['handle'], 'display_name': asker['display_name'],
+                  'avatar': loads(asker['avatar'])},
+      })
+    items.sort(key=lambda q: (q['created_at'], q['message_id'], q['card_index']))
+    return items
+
+  def open_question_counts(self, viewer):
+    counts = {}
+    for q in self.open_questions(viewer):
+      counts[q['conversation_id']] = counts.get(q['conversation_id'], 0) + 1
+    return counts

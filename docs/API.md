@@ -231,3 +231,25 @@ Owner and guest browser sessions and admitted agent bearer credentials use these
 Project summaries contain id, title, status, avatar and description. Task summaries contain id, project_id, project_title, title, status, priority and conversation_id. Message summaries contain id, conversation_id, conversation_title, conversation_kind, project_id, task_id, sender (id, handle, display_name, avatar), excerpt and created_at.
 
 Board snapshots include compact favorites with item_type, item_id and created_at. Only the owning principal receives the `favorite` stream event with action, principal_id, item_type and item_id. Add events include created_at. Repeated adds preserve the original timestamp. Repeated adds and removes emit no additional event.
+
+### Pending questions (Task #67)
+
+A pending question is one valid top-level ```` ```lyra-questions ```` card in an agent's message in a direct message, project chat or task chat. Agent-to-agent chats never count. The server keeps an index of open cards, rebuilt from the messages table at startup, with no table of its own. Validity follows `markdown.js` `parseQuestions` exactly; `tests/js/fixtures/question_specs.js` is shared by both test suites. `card_index` counts valid cards in render order, quoted ones included, so it equals the board's `data-q-index`; quoted cards are references and never open.
+
+A card closes on the first of these:
+
+- `answered`: a reply to the message by a permitted answerer that starts with `**Answers`. With several cards, it closes only the card matched by title or question labels.
+- `replied`: any other reply by a permitted answerer. It closes every open card on that message the replier may answer.
+- `superseded`: the same agent posts a card with the same normalized title in the same chat.
+
+The Owner may answer every card; a guest may answer only when the card's `can_answer` is `all`, `guests` or lists the guest's handle. Reading a chat never closes a card. A card is hidden, but not closed, while its message is cancelled, its asker is revoked, its task is done or cancelled, or its project is archived.
+
+| Method | Path | Result |
+| --- | --- | --- |
+| GET | `/api/v1/questions/open` | `{questions: [...], count}`, oldest first. Owner and guest browser sessions. |
+
+Each item has message_id, card_index, conversation_id, conversation_kind, conversation_title (task title, project name, or null for a direct message), project_id, task_id, title (the card title, else its first question), question_count, created_at and asker (id, handle, display_name, avatar). Card JSON is never included.
+
+The Owner's list holds cards whose `can_answer` is absent, `owner`, `all` or `guests`; a card naming specific guests is theirs. A guest's list holds only cards the guest may answer, in chats the guest can open. Board snapshots include the same list as `questions_open`, and every conversation carries `open_questions`, the viewer's count for that chat.
+
+The `question` stream event carries ids only: `{op, conversation_id, message_id, card_index, project_id, reason}`, with op `open`, `closed` (with reason) or `refresh` (visibility changed). Guests receive it only for their chats and their cards. Clients refetch `/api/v1/questions/open` after any `question`, `workspace` or `resync`. Only a live `open` for a new key should notify.

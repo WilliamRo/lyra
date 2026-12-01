@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Pending questions (Task #67):** the server now tracks every open question card from an agent across all direct messages, project chats and task chats, including chats never opened and cards pushed down by later messages. `GET /api/v1/questions/open`, `questions_open` on the board and `open_questions` on each chat list them for the Owner and, for the cards they may answer, for guests. A card closes when it is answered, replied to, or asked again under the same title; reading never closes it. The id-only `question` stream event keeps boards current. No schema change: the index is rebuilt from messages at startup (owner request #2851).
+
 - **Guest accounts (Task #47).** Owners can invite guests, reset passwords and change project or task access from Guests. Guests can read the assigned history, post messages and images, mention group members and react. Changes to access take effect in open guest workspaces.
 
 - **Phone: message links (Task #34):** a tap on a "#N" link is always followed. On touch screens a message's actions row used to open whenever anything in it had focus, so tapping a link opened that row and a later tap on another link could slide onto its bubble; the row now opens on a tap of the bubble or on keyboard focus only (found by Dennis).

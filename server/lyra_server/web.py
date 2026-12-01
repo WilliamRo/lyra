@@ -173,7 +173,14 @@ def h_me(ctx):
 def h_board(ctx):
   board = ctx.app.guest_board(ctx.principal) if ctx.is_guest else ctx.app.board()
   board['favorites'] = ctx.app.favorites(ctx.principal['id'], compact=True)
+  board['questions_open'] = ctx.app.open_questions(ctx.principal)
   return board
+
+
+@route('GET', r'/api/v1/questions/open', BROWSER)
+def h_questions_open(ctx):
+  items = ctx.app.open_questions(ctx.principal)
+  return {'questions': items, 'count': len(items)}
 
 
 @route('GET', r'/api/v1/favorites', FAVORITES)

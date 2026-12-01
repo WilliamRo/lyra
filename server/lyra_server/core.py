@@ -17,13 +17,15 @@ from .guests import GuestsMixin
 from .messaging import MessagingMixin
 from .registry import RegistryMixin, ROLE_TIERS
 from .projects import ProjectsMixin
+from .questions import QuestionsMixin
 from .security import LoginThrottle
 
 
 log = logging.getLogger('lyra')
 
 
-class Lyra(FavoritesMixin, AccountsMixin, GuestsMixin, RegistryMixin, MessagingMixin, AttachmentMixin, ProjectsMixin):
+class Lyra(FavoritesMixin, QuestionsMixin, AccountsMixin, GuestsMixin, RegistryMixin, MessagingMixin, AttachmentMixin,
+           ProjectsMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
   def __init__(self, settings, clock=time.time):
@@ -34,6 +36,7 @@ class Lyra(FavoritesMixin, AccountsMixin, GuestsMixin, RegistryMixin, MessagingM
     self.throttle = LoginThrottle(settings.login_max_failures, settings.login_window_sec, clock)
     self._init_messaging()
     self._init_registry()
+    self._init_questions()
     self._sync_servers_file()
     self._started_at = self.now()
     self._stop = threading.Event()
