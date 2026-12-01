@@ -5332,6 +5332,8 @@ class PendingQuestionTests(ServerCase):
     untitled = self.say(agent, self.card(labels=('Pick a split', 'Notes')))
     row = next(q for q in owner.call('GET', '/api/v1/questions/open')[1]['questions'] if q['message_id'] == untitled['id'])
     self.assertEqual((row['title'], row['has_title']), ('Pick a split', False), 'untitled: first label, flagged')
+    shouty = self.say(agent, self.card('Case').replace('```lyra-questions', '```Lyra-Questions'))
+    self.assertIn((shouty['id'], 0), self.keys(owner), 'the fence tag is case-insensitive, as on the board')
     bad = self.say(agent, '```lyra-questions\n{"questions": [oops\n```')
     peer = self.say(agent, self.card('Between agents'), to=other.handle)
     named = self.say(agent, self.card('For a guest', can_answer=['someone']))

@@ -191,7 +191,7 @@ class QuestionsMixin:
     self._questions = {}
     kinds = ','.join('?' * len(QUESTION_KINDS))
     rows = {r['id']: r for r in c.execute(
-      ROW_SQL + f" WHERE p.kind='agent' AND cv.kind IN ({kinds}) AND instr(m.body, 'lyra-questions') > 0",
+      ROW_SQL + f" WHERE p.kind='agent' AND cv.kind IN ({kinds}) AND instr(lower(m.body), 'lyra-questions') > 0",
       QUESTION_KINDS)}
     ids = list(rows)
     for n in range(0, len(ids), 400):
@@ -217,7 +217,7 @@ class QuestionsMixin:
         for (key, entry), reason in closing:
           self._questions_close(key, entry, reason, emit)
     if (row['sender_kind'] != 'agent' or row['conversation_kind'] not in QUESTION_KINDS
-        or 'lyra-questions' not in row['body']):
+        or 'lyra-questions' not in row['body'].lower()):
       return
     for index, (depth, spec) in enumerate(card_specs(row['body'])):
       if depth:
