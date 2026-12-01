@@ -3169,9 +3169,9 @@
       await stubModel('dario', null);
     });
     await step(pfx + 'task #51: Style 2 tonal buttons, contrast >= 4.5:1, re-class, and neighbor parity', async () => {
-      const solids = qa('button.primary.solid').map((b) => b.id || b.textContent.trim());
-      ok(solids.length === 2 && solids.includes('compose-send') && solids.includes('Sign in'),
-        'only Send and Sign in are primary solid: ' + JSON.stringify(solids));
+      const solids = qa('button.primary.solid');
+      ok(solids.length === 2 && solids.includes(q('#compose-send')) && solids.includes(q('#login-submit')),
+        'only Send and Sign in are primary solid: ' + JSON.stringify(solids.map(b => b.id)));
       ok(!q('#help-dialog button.primary') && q('#help-dialog button').classList.contains('ghost'), 'help Close is ghost');
       ok(!q('#lifecycle-dialog [data-close].primary') && q('#lifecycle-dialog [data-close]').classList.contains('ghost'), 'lifecycle Close is ghost');
       ok(!q('#task-history-dialog [data-close].primary') && q('#task-history-dialog [data-close]').classList.contains('ghost'), 'history Close is ghost');

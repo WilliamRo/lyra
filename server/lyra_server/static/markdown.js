@@ -705,9 +705,9 @@
   // Inverse of formatAnswers for a reply already sent: { id: text } or null when nothing matches.
   function readAnswers(spec, body) {
     if (!spec || typeof body !== 'string') return null;
-    var lines = body.trim().split(/\r?\n/);
+    var lines = body.trim().replace(/^@[a-z0-9][a-z0-9_-]{0,31}\s+/i, '').split(/\r?\n/);
     var heading = '**' + (spec.title ? 'Answers: ' + mdLabel(spec.title) : 'Answers') + '**';
-    if (lines.shift().replace(/^@[a-z0-9][a-z0-9_-]{0,31}\s+/i, '') !== heading) return null;
+    if (lines.shift() !== heading) return null;
     if (lines.length !== spec.questions.length) return null;
     var out = Object.create(null);
     for (var i = 0; i < lines.length; i++) {

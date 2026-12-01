@@ -280,6 +280,8 @@ class WiredBoardTests(unittest.TestCase):
                                   '.conv-pin','#conv-menu','#compose-mode'].every(s=>!document.querySelector(s))"""))
         self.assertTrue(chrome.eval("document.querySelector('.shared-project-title').textContent.includes("
                                     + json.dumps(fixture['partial_project']['name']) + ")"))
+        self.assertTrue(chrome.eval("getComputedStyle(document.querySelector('.shared-project-title')).fontSize === "
+                                    "getComputedStyle(document.querySelector('.conv-row:not(.is-child) .conv-title')).fontSize"))
         self.board_click(chrome, '[data-tab=projects]')
         self.board_click(chrome, f'.proj-card[data-project-id="{partial}"] .proj-card-main')
         chrome.wait_for("document.querySelector('.proj-detail').textContent.includes('Only the tasks shared with you')", timeout=5)
@@ -300,6 +302,44 @@ class WiredBoardTests(unittest.TestCase):
                           if not ('401 (Unauthorized)' in err and err.endswith('/api/v1/auth/me]'))], [])
     paths = [row['path'] for row in proxy.qa.log]
     self.assertFalse(any(p.startswith(('/api/v1/admin/','/api/v1/servers','/api/v1/usage')) for p in paths), paths)
+
+  def test_guest_favorites_follow_live_grants_in_unified_shell(self):
+    fixture = self.board.seed_guests()
+    owner = self.board.owner
+    proxy = QAProxy(self.board, browser_auth=True)
+    self.addCleanup(proxy.close)
+    chrome = self.guest_browser(proxy.base, 1440, 900, 'light')
+    self.board_signin(chrome, 'alice')
+    project = fixture['project']['id']
+    partial = fixture['partial_project']['id']
+    task = fixture['task']
+    msg = owner.call('POST', f"/api/v1/conversations/{task['conversation_id']}/messages",
+                     {'body': 'Scoped guest favorite'})['message']['id']
+    self.board_click(chrome, '[data-tab=projects]')
+    chrome.wait_for("!!document.querySelector('.proj-card > .fav-btn')")
+    card = f'.proj-card[data-project-id="{partial}"]'
+    self.assertFalse(chrome.eval(f"!!document.querySelector('{card} > .fav-btn')"))
+    self.board_click(chrome, f'.proj-card[data-project-id="{project}"] > .fav-btn')
+    self.board_click(chrome, card + ' .proj-card-main')
+    row = f'.task[data-task-id="{task["id"]}"]'
+    self.board_click(chrome, row + ' .fav-btn')
+    self.board_click(chrome, row + ' .task-chat')
+    message = f'.msg[data-msg-id="{msg}"]'
+    chrome.wait_for(f"!!document.querySelector('{message} .msg-body')")
+    chrome.eval(f"document.querySelector('{message} .msg-body').dispatchEvent(new MouseEvent('contextmenu', "
+                "{bubbles:true,cancelable:true})),true")
+    self.board_click(chrome, '#msg-menu [data-act=favorite]')
+    chrome.wait_for("document.querySelector('.fav-count').textContent==='3'")
+    self.board_click(chrome, '#fav-open')
+    chrome.wait_for("document.querySelectorAll('#fav-dialog .fav-row').length===3")
+    # An unstarred row remains available for Undo until its underlying grant goes away.
+    self.board_click(chrome, '#fav-list [data-type=task] .fav-btn')
+    chrome.wait_for("document.querySelector('.fav-count').textContent==='2'")
+    gid = fixture['people']['alice'][1]['principal_id']
+    owner.call('PATCH', f'/api/v1/admin/guests/{gid}', {'project_ids':[project], 'task_ids':[]})
+    chrome.wait_for("document.querySelectorAll('#fav-list .fav-row').length===1 && "
+                    "document.querySelector('#fav-list .fav-row').dataset.type==='project'")
+    self.assertEqual(chrome.eval("document.querySelector('.fav-count').textContent"), '1')
 
   def test_guest_question_card_permissions_and_first_answer(self):
     fixture = self.board.seed_guests()
@@ -370,7 +410,7 @@ class WiredBoardTests(unittest.TestCase):
     self.assertIn('Default:',c.eval("document.querySelector('#compose-route').textContent"))
     c.eval(f"document.querySelector('{target} .msg-body').dispatchEvent(new MouseEvent('contextmenu',{{bubbles:true,cancelable:true}}))")
     actions=c.eval("Array.from(document.querySelectorAll('#msg-menu [data-act]')).map(b=>b.dataset.act)")
-    self.assertEqual(actions,['react','reply','copy-id'])
+    self.assertEqual(actions,['react','reply','favorite','copy-id'])
     self.board_click(c,'#msg-menu [data-act=react]')
     c.wait_for(f"document.querySelector('{target} .rx-pill')?.getAttribute('aria-pressed')==='true'")
     c.eval(f"document.querySelector('{target} .msg-body').dispatchEvent(new MouseEvent('contextmenu',{{bubbles:true,cancelable:true}}))")
@@ -455,6 +495,10 @@ class WiredBoardTests(unittest.TestCase):
         c.eval(f"document.querySelector('{toggle}').focus()")
         self.board_key(c,'ArrowRight',39)
         self.assertEqual(c.eval("document.activeElement.getAttribute('aria-expanded')"),'true')
+        ids = c.eval("Array.from(document.querySelectorAll('form .grant-task-row')).map(r=>Number(r.dataset.taskId))")
+        self.assertEqual(ids, sorted(ids))
+        account_states = c.eval("Array.from(document.querySelectorAll('[data-guest-id] .pill')).map(p=>p.textContent)")
+        self.assertEqual(account_states, sorted(account_states))
         self.board_key(c,'ArrowLeft',37)
         self.assertEqual(c.eval("document.activeElement.getAttribute('aria-expanded')"),'false')
         self.assertTrue(c.eval("""[document.documentElement,...document.querySelectorAll(
@@ -481,7 +525,7 @@ class WiredBoardTests(unittest.TestCase):
     target=form+f'.grant-task-row[data-task-id="{fixture["task"]["id"]}"] input'
     self.board_click(c,target)
     self.board_click(c,form+'[aria-pressed]')
-    self.assertTrue(c.eval("document.querySelector('form .grant-btn[aria-pressed]').getAttribute('aria-pressed')==='true'"))
+    self.assertTrue(c.eval("document.querySelector('form .filter[data-grant-act=selected]').getAttribute('aria-pressed')==='true'"))
     self.board_click(c,form+'button[type=submit]')
     c.wait_for("document.querySelector('.code-card strong')?.textContent==='Invite for Workshop'")
     self.assertEqual(c.eval("document.activeElement.textContent"),'Copy link')
@@ -508,11 +552,16 @@ class WiredBoardTests(unittest.TestCase):
     g.wait_for("!!document.querySelector('.shared-project-title')")
     self.board_click(g,f'.conv-row[data-conv-id="{fixture["task"]["conversation_id"]}"] .conv-main')
     g.wait_for("!document.querySelector('#composer').hidden")
+    self.board_click(g,'[data-tab=projects]')
+    self.board_click(g,f'.proj-card[data-project-id="{fixture["partial_project"]["id"]}"] .proj-card-main')
+    self.board_click(g,f'.task[data-task-id="{fixture["task"]["id"]}"] .task-history')
+    g.wait_for("document.querySelector('#task-history-dialog').open && document.querySelector('#th-list').getAttribute('aria-busy')==='false'")
     self.board_click(c,picker+' .grant-search')
     c.send('Input.insertText',{'text':fixture['task']['title']})
     self.board_click(c,picker+f' .grant-task-row[data-task-id="{fixture["task"]["id"]}"] input')
     self.board_click(c,picker+' button.primary')
     g.wait_for("document.querySelector('#composer').hidden && !document.querySelector('#messages [data-msg-id]')",timeout=8)
+    g.wait_for("!document.querySelector('#task-history-dialog').open && !document.querySelector('#th-list').childElementCount",timeout=6)
     self.assertTrue(g.eval("document.querySelector('.toasts').textContent.includes('This chat is no longer shared with you.')"))
     c.eval(f"[...document.querySelectorAll('{account} button')].find(b=>b.textContent==='Reset code').click()")
     c.wait_for("document.querySelector('.code-card strong')?.textContent==='Reset code for bob'")

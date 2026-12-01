@@ -30,13 +30,9 @@ window.LyraGuestAdmin = (() => {
     return String(state || 'open').replace(/[^a-z0-9_-]/gi, '_');
   }
   function sortedTasks(tasks) {
-    return [...(tasks || [])].sort((a, b) => {
-      const aDone = a.status === 'done' ? 1 : 0;
-      const bDone = b.status === 'done' ? 1 : 0;
-      if (aDone !== bDone) return aDone - bDone;
-      return (Number(b.id) || 0) - (Number(a.id) || 0);
-    });
+    return [...(tasks || [])].sort((a, b) => a.id - b.id);
   }
+
   function plural(n, word) { return `${n} ${word}${n === 1 ? '' : 's'}`; }
 
   function assignments(projects, current) {
@@ -72,7 +68,7 @@ window.LyraGuestAdmin = (() => {
     const collapseBtn = el('button', 'Collapse all', 'grant-btn');
     collapseBtn.type = 'button';
     collapseBtn.dataset.grantAct = 'collapse';
-    const selectedBtn = el('button', 'Selected only', 'grant-btn');
+    const selectedBtn = el('button', 'Selected only', 'filter');
     selectedBtn.type = 'button';
     selectedBtn.dataset.grantAct = 'selected';
     selectedBtn.setAttribute('aria-pressed', 'false');
@@ -441,7 +437,8 @@ window.LyraGuestAdmin = (() => {
       row.append(details, expiry, cancel); invites.append(row);
     }
     if (!pending.length) invites.append(el('p', 'No open invites.', 'muted'));
-    for (const g of data.guests) {
+    const orderedGuests = [...data.guests].sort((a, b) => Number(b.status === 'active') - Number(a.status === 'active'));
+    for (const g of orderedGuests) {
       const row = el('div', null, 'list-row'), details = el('div', null, 'grow');
       details.append(el('strong', g.username), el('div', accessSummary(g, projects), 'muted'));
       row.dataset.guestId = g.guest_id;

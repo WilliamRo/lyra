@@ -2822,7 +2822,7 @@ function focusExpand(convId) {
 // A project row with its task chats under it (up to five, then a note that opens the project).
 function projectBranch(node) {
   if (node.taskOnly) {
-    const title = h('div', { class: 'shared-project-title' }, projectAvatar(node.project, 'sm'), node.project.name);
+    const title = h('div', { class: 'conv-title shared-project-title' }, projectAvatar(node.project, 'sm'), node.project.name);
     return [title, h('div', { class: 'conv-kids', role: 'group', 'aria-label': node.project.name },
       node.tasks.map(t => convRow(t, { child: true })))];
   }
@@ -5897,6 +5897,7 @@ async function loadTaskHistory(passive = false) {
     TH.error = '';
   } catch (e) {
     if (e.name === 'AbortError' || seq !== TH.load || tid !== TH.taskId) return;
+    if (isGuest() && (e.status === 403 || e.status === 404)) { endTaskHistory(); return; }
     TH.error = e.status === 404 ? 'This task no longer exists.' : `Could not load the history: ${e.message || 'network error'}`;
   }
   TH.loading = false;
@@ -6019,7 +6020,9 @@ function historyBehind() {
 }
 
 function syncOpenHistory(rerender = true) {
-  if (TH.taskId == null || TH.loading || !$('task-history-dialog').open) return;
+  if (TH.taskId == null || !$('task-history-dialog').open) return;
+  if (isGuest() && !historyTask()) { endTaskHistory(); return; }
+  if (TH.loading) return;
   if (historyBehind()) loadTaskHistory(true);
   else if (rerender) renderTaskHistory();
 }

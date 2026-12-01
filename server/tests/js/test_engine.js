@@ -727,6 +727,7 @@
     var body = M.formatAnswers(named, M.initialAnswers(named)), card = { id: 9 };
     var reply = function (id, sender, text) { return { id: id, sender: sender, body: text, reply_to: card }; };
     var replies = [reply(10, owner, 'I will check.'), reply(11, bob, body), reply(14, owner, body), reply(12, alice, '@helper ' + body)];
+    assert.deep(M.readAnswers(named, '@helper\n' + body), M.readAnswers(named, body), 'mention on its own line');
     assert.eq(LB.firstQuestionReply(card, replies, 1, named, M.readAnswers).reply.id, 12);
     assert.eq(LB.questionsAnswered(card, replies, 1, spec(['alice'], 'Other card'), M.readAnswers), false);
     assert.eq(M.readAnswers(named, 'Suggestion\n- **When?** Soon'), null);

@@ -1,31 +1,29 @@
 /* Owner grant picker and guest account administration. */
-.grant-picker {min-width:0;padding:.75rem;border-radius:.6rem;background:var(--card)}
-.grant-toolbar {display:grid;gap:.5rem;margin-bottom:.6rem}
-.grant-picker .grant-search {display:block;width:100%;min-height:44px;margin:0;box-sizing:border-box}
-.grant-toolbar-row {display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.4rem .6rem}
+.grant-picker { margin: .8rem 0 0; min-width: 0; padding: 0; border: none; border-radius: .6rem; background: transparent; }
+.grant-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; background: var(--bg-2); padding: .45rem; margin: 0; border-radius: var(--r-ctl) var(--r-ctl) 0 0; }
+.grant-picker .grant-search { display: block; flex: 1 1 14rem; width: 100%; min-width: 0; min-height: 36px; margin: 0; box-sizing: border-box; }
+.grant-toolbar-row { display: flex; flex: 1 1 auto; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .35rem; }
 .grant-summary {font-size:.82rem;font-weight:600;color:var(--muted)}
 .grant-actions {display:flex;flex-wrap:wrap;gap:.35rem}
-.grant-picker .grant-btn {min-height:44px;margin:0;padding:.35rem .65rem;font-size:.82rem;border-radius:.45rem}
-.grant-picker .grant-btn[aria-pressed=true] {border-color:var(--accent);color:var(--accent);background:var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent))}
-.grant-table-wrap {max-height:22rem;overflow-y:auto;overflow-x:hidden;border:1px solid var(--line);border-radius:.5rem;background:var(--bg)}
+.grant-picker .grant-btn { min-height: 32px; margin: 0; padding: .35rem .65rem; font-size: .82rem; border-radius: .45rem; background: transparent; border-color: transparent; }
+.grant-table-wrap { max-height: 22rem; overflow-y: auto; overflow-x: hidden; border: 1px solid var(--line); border-radius: .5rem; background: var(--card); }
 .grant-table {width:100%;border-collapse:collapse;table-layout:fixed;font-size:.86rem}
 .grant-table thead th {position:sticky;top:0;z-index:2;background:var(--card);color:var(--muted);font-size:.76rem;font-weight:600;text-align:left;padding:.45rem .6rem;border-bottom:1px solid var(--line)}
 .grant-table thead th:last-child {width:9rem;text-align:right}
-.grant-table td {padding:0;vertical-align:middle}
+.grant-table td { min-width: 0; padding: 0; vertical-align: middle; }
 .grant-project-row {background:var(--card);border-bottom:1px solid var(--line)}
 .grant-project-controls {display:flex;align-items:center;gap:.2rem;min-width:0}
-.grant-picker .grant-toggle {flex:none;display:inline-grid;place-items:center;width:44px;min-width:44px;min-height:44px;margin:0;padding:0;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.grant-picker .grant-toggle {flex:none;display:inline-grid;place-items:center;width:44px;min-width:44px;min-height:40px;margin:0;padding:0;border:0;background:transparent;color:var(--muted);cursor:pointer}
 .grant-picker .grant-toggle:disabled {opacity:.35;cursor:default}
 .grant-picker .grant-toggle::before {content:"";width:.45rem;height:.45rem;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:rotate(-45deg);transition:transform .12s ease}
 .grant-picker .grant-toggle[aria-expanded=true]::before {transform:rotate(45deg)}
-.grant-picker label.grant-check {display:flex;align-items:center;gap:.5rem;min-height:44px;margin:0;padding:.25rem .4rem .25rem 0;cursor:pointer;min-width:0;flex:1;overflow-wrap:anywhere}
+.grant-picker label.grant-check {display:flex;align-items:center;gap:.5rem;min-height:40px;margin:0;padding:.25rem .4rem .25rem 0;cursor:pointer;min-width:0;flex:1;overflow-wrap:anywhere}
 .grant-picker label.grant-check input[type=checkbox] {flex:none;margin:0;width:16px;height:16px}
-.grant-project-name {font-weight:600;min-width:0;overflow-wrap:anywhere}
+.grant-project-name { font-weight: 600; }
 .grant-task-row {border-bottom:1px solid var(--line);background:var(--bg)}
 .grant-task-row.is-covered {background:color-mix(in srgb, var(--accent) 6%, var(--bg))}
 .grant-table td.grant-task-cell {padding:0 .35rem 0 2.5rem}
 .grant-task-id {flex:none;font-size:.78rem;color:var(--muted);font-variant-numeric:tabular-nums}
-.grant-task-title {min-width:0;overflow-wrap:anywhere}
 .grant-task-row.is-done .grant-task-title {color:var(--muted)}
 .grant-meta {display:flex;flex-direction:column;align-items:flex-end;gap:.2rem;padding:.25rem .55rem .25rem .2rem}
 .grant-badge,.grant-status,.grant-covered {display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.72rem;line-height:1.25;padding:.15rem .45rem;border-radius:999px;border:1px solid var(--line);color:var(--muted);background:var(--card)}
@@ -44,19 +42,10 @@
 #pane-guests .guest-access-editor:empty { display: none; }
 #pane-guests .guest-access-editor > button { margin: .5rem .35rem 0 0; }
 .guest-code-line { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: .5rem; }
-.grant-picker { margin: .8rem 0 0; min-width: 0; padding: 0; background: transparent; border: none; }
 .grant-picker legend { font-weight: 600; margin-bottom: .35rem; }
-.grant-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; background: var(--bg-2); padding: .45rem; margin: 0; border-radius: var(--r-ctl) var(--r-ctl) 0 0; }
-.grant-picker .grant-search { flex: 1 1 14rem; min-width: 0; min-height: 36px; }
-.grant-toolbar-row { flex: 1 1 auto; gap: .35rem; }
 .grant-toolbar-row .grant-actions { order: -1; }
-.grant-picker .grant-btn { min-height: 32px; background: transparent; border-color: transparent; }
-.grant-table-wrap { background: var(--card); }
-.grant-table td { min-width: 0; }
 .grant-table tr { display: grid; grid-template-columns: minmax(0,1fr) auto; min-height: 40px; align-items: center; }
-.grant-project-controls, .grant-picker label.grant-check { min-width: 0; }
-.grant-picker .grant-toggle, .grant-picker label.grant-check { min-height: 40px; }
-.grant-project-name, .grant-task-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.grant-project-name, .grant-task-title { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .grant-table .grant-empty-row { display: table-row; }
 .grant-status, .grant-badge, .grant-covered { vertical-align: middle; }
 @media (pointer: coarse), (max-width: 959px) {
