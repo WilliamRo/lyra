@@ -3260,6 +3260,8 @@ class WiredBoardTests(unittest.TestCase):
             c.eval("qclick('.quota-show')")
             c.wait_for("document.activeElement.matches('.pool-card.is-low') && "
                        "document.activeElement.closest('.rail-group').classList.contains('is-jump-target')")
+            c.eval("renderAgents()")  # An unrelated board repaint during the jump keeps the focus and ring.
+            self.assertTrue(c.eval("document.activeElement.matches('.pool-card.is-low')"))
             self.assertEqual(c.eval("getComputedStyle(qel('.rail-group.is-jump-target')).animationName"), 'none')
             card = f'.pool-card[data-pool-id="{pro["id"]}"]'
             self.assertTrue(c.eval(f"qel('{card} .qbar.is-low .track').getAttribute('aria-label').endsWith(', low')"))
@@ -3278,6 +3280,9 @@ class WiredBoardTests(unittest.TestCase):
             drawer = f'#pool-details-{google["id"]}'
             self.assertEqual(c.eval(f"[...qel('{drawer}').querySelectorAll('.meter.is-low > .muted')].map(e=>e.textContent)"),
                              ['Gemini, Weekly window'])
+            labels = c.eval(f"[...qel('{drawer}').querySelectorAll('.meter > .muted')].map(e=>e.textContent)")
+            self.assertEqual(labels, ['Gemini, Weekly window', 'Gemini, 5\u2011hour window',
+                                      'Claude/GPT, Weekly window', 'Claude/GPT, 5\u2011hour window'])
             self.assertEqual(c.eval("qel('.qbar-group.is-low').textContent"), 'Gemini')
             self.assertEqual(c.eval("qel('.qbar[data-group=\"Claude/GPT\"]').classList.contains('is-low')"), False)
             capture(c, f'quota-{width}-{theme}-groups')

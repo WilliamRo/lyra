@@ -2218,15 +2218,23 @@ function poolGroup(pool, agents) {
   if (expanded) {
     details = h('div', { class: 'rail-details', id: detailsId });
     const metrics = (pool.usage && pool.usage.metrics) || [];
-    const groups = new Set(metrics.map(m => String(m.group || '').trim()).filter(Boolean));
-    for (const m of metrics) {
+    const byGroup = new Map();
+    for (const metric of metrics) {
+      const group = String(metric.group || '').trim();
+      if (!byGroup.has(group)) byGroup.set(group, []);
+      byGroup.get(group).push(metric);
+    }
+    const grouped = [...byGroup.keys()].filter(Boolean).length > 1;
+    const ordered = grouped ? [...byGroup.values()].flat() : metrics;
+    for (const m of ordered) {
       const remain = typeof m.remaining_pct === 'number' ? m.remaining_pct : typeof m.used_pct === 'number' ? 100 - m.used_pct : null;
       if (remain == null) continue;
       // Quota windows show what remains, like the collapsed card's bars and the "N% left" text.
       const left = `${Math.round(remain)}% left`;
       const group = String(m.group || '').trim();
-      const label = groups.size > 1 && group ? group + ', ' + m.name : m.name;
-      const row = meter(label, remain, quotaText(left, m.resets_at),
+      const label = grouped && group ? group + ', ' + m.name : m.name;
+      const displayLabel = label.replace(/(\d)-(?=hour\b)/gi, '$1\u2011');
+      const row = meter(displayLabel, remain, quotaText(left, m.resets_at),
         { cls: remClass(remain), ariaLabel: remain < 10 ? quotaText(label + ': ' + left, m.resets_at) + ', low' : label + ' ' + left,
           valAttrs: resetAttrs(left, m.resets_at), stacked: true });
       row.classList.toggle('is-low', remain < 10);
@@ -2244,7 +2252,12 @@ function poolGroup(pool, agents) {
     details.append(kv);
     if (pool.reporter && pool.stale) details.append(h('span', { class: 'stale-note', text: 'Stale: reporter offline or no recent report.' }));
   }
-  return railGroup(card, agents, details, !agents.some((a) => a.presence.online));
+  const rail = railGroup(card, agents, details, !agents.some((a) => a.presence.online));
+  if (S.poolJump && S.poolJump.id === pool.id && Date.now() < S.poolJump.started + JUMP_MS) {
+    rail.classList.add('is-jump-target');
+    rail.style.animationDelay = (S.poolJump.started - Date.now()) + 'ms';
+  }
+  return rail;
 }
 
 function saveQuotaDismissals(keys) {
@@ -2259,6 +2272,8 @@ function focusQuotaControl() {
 }
 
 function showQuotaPool(pool) {
+  const jump = { id: pool.id, started: Date.now() };
+  S.poolJump = jump;
   S.view.agentGroupMode = 'provider';
   if (!S.view.expandedPoolIds.includes(pool.id)) S.view.expandedPoolIds.push(pool.id);
   const key = MOD.brand ? MOD.brand.key(pool.provider) : String(pool.provider).toLowerCase();
@@ -2269,8 +2284,12 @@ function showQuotaPool(pool) {
   if (!card) return;
   const group = card.closest('.rail-group');
   group.scrollIntoView({ block: 'nearest' });
-  group.classList.add('is-jump-target');
-  setTimeout(() => group.classList.remove('is-jump-target'), JUMP_MS);
+  setTimeout(() => {
+    if (S.poolJump !== jump) return;
+    S.poolJump = null;
+    const current = document.querySelector('.pool-card[data-pool-id="' + pool.id + '"]');
+    if (current) current.closest('.rail-group').classList.remove('is-jump-target');
+  }, JUMP_MS);
   card.focus({ preventScroll: true });
 }
 
