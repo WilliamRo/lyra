@@ -4194,10 +4194,10 @@ class GroupDumpTests(ServerCase):
     diff = ['--- a/a', '+++ b/a', '@@ -1 +1,198 @@', '-old'] + ['+new'] * 197
     short_bundle = encode(b'# v3 git bundle\n\nrefs/heads/demo\n')
     dumps = {
-      'single line': 'a' * 2000,
-      'wrapped fence': '~~~text\r\n' + ('A' * 50 + '\r\n') * 40 + '~~~',
-      'inline wrapped': 'Review: ' + 'A' * 1000 + '\n' + 'B' * 1000 + '.',
-      'indented fence': '  ~~~text\n' + ('  ' + 'A' * 80 + '\n') * 25 + '  ~~~',
+      'single line': 'a' * 1999 + 'g',
+      'wrapped fence': '~~~text\r\n' + ('G' * 50 + '\r\n') * 40 + '~~~',
+      'inline wrapped': 'Review: ' + 'A' * 1000 + '\n' + 'G' * 1000 + '.',
+      'indented fence': '  ~~~text\n' + ('  ' + 'Z' * 80 + '\n') * 25 + '  ~~~',
       'bare wrapped': '\n'.join(['AB+/' * 25] * 20),
       'inline': 'Payload: ' + 'z' * 2000 + '.',
       'v2 header': '# v2 git bundle\n',
@@ -4209,13 +4209,14 @@ class GroupDumpTests(ServerCase):
       'embedded pack': encode(b'partial prefix\nPACK\x00\x00\x00\x03'),
       'unified diff': '\n'.join(diff),
     }
-    allowed = ['a' * 1999, 'commit ' + 'a' * 64, '~~~py\nprint("hello")\n~~~',
+    allowed = ['g' * 1999, 'aF09' * 500, 'commit ' + 'a' * 64, '~~~py\nprint("hello")\n~~~',
                'This is a normal project status update. ' * 120,
                ('one two three\n' * 240), '\n'.join(diff[:-1]),
                'We discussed the # v2 git bundle format and the PACK signature.',
-               'B' * 1100 + ' ' + 'C' * 1100, 'B' * 1100 + ' \n' + 'C' * 1100,
-               '~~~base64\n' + 'A' * 1999 + '\n~~~']
+               'G' * 1100 + ' ' + 'Z' * 1100, 'G' * 1100 + ' \n' + 'Z' * 1100,
+               '~~~base64\n' + 'Z' * 1999 + '\n~~~']
     hint = 'Send bundles or patches by direct message; post only the commit, SHA-256 and test results here.'
+    digests = [hashlib.sha256(f'file-{i}'.encode()).hexdigest() for i in range(200)]
     for group in (proj, task):
       path = f"/api/v1/conversations/{group['conversation_id']}/messages"
       mid = owner.call('POST', path, {'body':'Please review.'})[1]['message']['id']
@@ -4230,7 +4231,16 @@ class GroupDumpTests(ServerCase):
       self.assertEqual(outsider.call('POST', path, {'body':dumps['single line']})[0], 403)
       for body in allowed:
         self.assertEqual(owner.call('POST', path, {'body':body})[0], 200)
+      for count in (32, 200):
+        release = '\n'.join(digests[:count])
+        for endpoint, caller in ((path, owner), (answer, first)):
+          with self.subTest(group=group['conversation_id'], count=count, endpoint=endpoint):
+            status, result = caller.call('POST', endpoint, {'body': release})
+            self.assertEqual(status, 200, result.get('error'))
+            self.assertEqual(result['message']['body'], release)
       self.assertEqual(owner.call('POST', path, {'body':'Z' * 17000})[1]['error'], 'dump_in_group_chat')
+      status, result = owner.call('POST', path, {'body':'F' * 17000})
+      self.assertEqual((status, result.get('error')), (413, 'body_too_long'))
 
     for sender, dest in ((owner, first), (first, peer)):
       for name, body in dumps.items():

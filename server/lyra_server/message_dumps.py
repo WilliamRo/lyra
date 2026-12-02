@@ -6,6 +6,7 @@ import re
 
 
 BASE64_RUN = re.compile(r'[A-Za-z0-9+/=]+(?:\n[A-Za-z0-9+/=]+)*')
+HEX_RUN = re.compile(r'[0-9a-fA-F]+')
 FENCE = re.compile(r'^( {0,3})(`{3,}|~{3,})([^`~]*)$')
 BASE64_LIMIT = 2000
 DIFF_LIMIT = 200
@@ -19,10 +20,11 @@ GROUP_DUMP_HINT = ('Send bundles or patches by direct message; '
 
 
 def _encoded_dump(token):
+  # Hex-only runs include checksum lists, even when wrapping joins many digests.
+  if len(token) < 6 or HEX_RUN.fullmatch(token):
+    return False
   if len(token) >= BASE64_LIMIT:
     return True
-  if len(token) < 6:  # A base64 encoding of the four-byte PACK signature needs six characters.
-    return False
   try:
     data = base64.b64decode(token + '=' * (-len(token) % 4), validate=True)
   except binascii.Error:

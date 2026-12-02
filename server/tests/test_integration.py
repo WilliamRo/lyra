@@ -50,7 +50,7 @@ class ConnectorRoundTrip(ServerCase):
     path = f"/api/v1/conversations/{project['conversation_id']}/messages"
     mid = owner.call('POST', path, {'body':'Send a short summary.'})[1]['message']['id']
     run = subprocess.run([sys.executable, '-B', str(CONNECTOR / 'lyra_link.py'), 'reply', 'guard-cli',
-                          '--to', str(mid), '--stdin'], input='A'*2000, capture_output=True, text=True)
+                          '--to', str(mid), '--stdin'], input='G'*2000, capture_output=True, text=True)
     self.assertEqual(run.returncode, 1)
     self.assertEqual(json.loads(run.stdout), {'status':422, 'error':'dump_in_group_chat',
       'message':'Send bundles or patches by direct message; post only the commit, SHA-256 and test results here.'})
