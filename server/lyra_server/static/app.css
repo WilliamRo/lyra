@@ -280,6 +280,7 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
   background: var(--bg-2); border-bottom: 1px solid var(--line); }
 .brand { display: inline-flex; align-items: center; gap: .5rem; margin-right: .35rem; flex: none; }
 .brand .wordmark { font-size: 1.5rem; line-height: 1; }
+.topbar .brand[data-tip] { user-select: none; }
 .tabs { display: flex; gap: .15rem; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
 .tabs::-webkit-scrollbar { display: none; }
 .tab { color: var(--muted); white-space: nowrap; display: inline-flex; align-items: center; gap: .35rem; font-weight: 500;

@@ -70,6 +70,109 @@ class WiredBoardTests(unittest.TestCase):
     self.addCleanup(self.board.close)
     self.addCleanup(self.proxy.close)
 
+  def test_desktop_brand_double_click_toggles_fullscreen(self):
+    chrome = Chrome().open_page(1440, 900)
+    self.addCleanup(chrome.close)
+    chrome.send('Page.addScriptToEvaluateOnNewDocument', {
+      'source': "Object.defineProperty(navigator, 'maxTouchPoints', {get: () => 0})"})
+    qa_shots._start(chrome, self.proxy.base)
+    chrome.eval("window.brand = document.querySelector('.topbar .brand')")
+    self.assertEqual(chrome.eval("brand.dataset.tip"), 'Double-click for full screen')
+    self.assertFalse(chrome.eval("brand.hasAttribute('title') || document.querySelector('.login-brand').hasAttribute('data-tip')"))
+
+    def click(count):
+      left, top = chrome.eval("(() => { const rect = brand.querySelector('svg').getBoundingClientRect();"
+                              " return [rect.left + rect.width / 2, rect.top + rect.height / 2]; })()")
+      for kind in ('mousePressed', 'mouseReleased'):
+        chrome.send('Input.dispatchMouseEvent', {'type': kind, 'x': left, 'y': top, 'button': 'left', 'clickCount': count})
+
+    click(1)
+    self.assertFalse(chrome.eval("!!document.fullscreenElement"))
+    click(2)
+    chrome.wait_for("document.fullscreenElement === document.documentElement && brand.dataset.tip === 'Exit full screen'")
+    click(1)
+    click(2)
+    chrome.wait_for("!document.fullscreenElement && brand.dataset.tip === 'Double-click for full screen'")
+    click(1)
+    click(2)
+    chrome.wait_for("!!document.fullscreenElement")
+    chrome.eval("document.exitFullscreen()")
+    chrome.wait_for("brand.dataset.tip === 'Double-click for full screen'")
+    chrome.eval("""document.documentElement.requestFullscreen = () => {
+      window.fullscreenDenied = true;
+      return Promise.reject(new TypeError('Fullscreen unavailable'));
+    }""")
+    click(1)
+    click(2)
+    chrome.wait_for("window.fullscreenDenied && !document.fullscreenElement && brand.dataset.tip === 'Double-click for full screen'")
+    self.assertEqual(chrome.console_problems(), [])
+
+  def test_brand_fullscreen_api_and_webkit_fallback(self):
+    for legacy, touch_points in ((False, 0), (True, 0), (False, 5)):
+      with self.subTest(legacy=legacy, touch_points=touch_points):
+        chrome = Chrome().open_page(1440, 900)
+        try:
+          setup = """
+            const legacy = LEGACY, calls = [];
+            window.fullscreenCalls = calls;
+            Object.defineProperty(navigator, 'maxTouchPoints', {value: TOUCH_POINTS});
+            if (legacy) {
+              Object.defineProperty(Element.prototype, 'requestFullscreen', {value: undefined});
+              Object.defineProperty(document, 'exitFullscreen', {value: undefined});
+            }
+            let current = null;
+            const event = legacy ? 'webkitfullscreenchange' : 'fullscreenchange';
+            Object.defineProperty(document, legacy ? 'webkitFullscreenElement' : 'fullscreenElement', {get: () => current});
+            Element.prototype[legacy ? 'webkitRequestFullscreen' : 'requestFullscreen'] = function () {
+              calls.push(this === document.documentElement ? 'enter' : 'wrong target');
+              current = this;
+              document.dispatchEvent(new Event(event));
+            };
+            document[legacy ? 'webkitExitFullscreen' : 'exitFullscreen'] = function () {
+              calls.push('exit');
+              current = null;
+              document.dispatchEvent(new Event(event));
+            };
+          """
+          source = setup.replace('LEGACY', json.dumps(legacy)).replace('TOUCH_POINTS', str(touch_points))
+          chrome.send('Page.addScriptToEvaluateOnNewDocument', {'source': source})
+          qa_shots._start(chrome, self.proxy.base)
+          self.assertTrue(chrome.eval("matchMedia('(hover: hover) and (pointer: fine)').matches"))
+          if touch_points:
+            self.assertEqual(chrome.eval("navigator.maxTouchPoints"), touch_points)
+            self.assertEqual(chrome.eval("""(() => {
+              const brand = document.querySelector('.topbar .brand');
+              brand.dispatchEvent(new MouseEvent('dblclick', {bubbles: true,
+                sourceCapabilities: new InputDeviceCapabilities({firesTouchEvents: true})}));
+              return [fullscreenCalls.slice(), brand.dataset.tip];
+            })()"""), [[], 'Double-click for full screen'])
+          toggle = """(() => { const logo = document.querySelector('.topbar .brand');
+            logo.dispatchEvent(new MouseEvent('dblclick', {bubbles: true}));
+            return [fullscreenCalls.slice(), logo.dataset.tip]; })()"""
+          self.assertEqual(chrome.eval(toggle), [['enter'], 'Exit full screen'])
+          self.assertEqual(chrome.eval(toggle), [['enter', 'exit'], 'Double-click for full screen'])
+          self.assertEqual(chrome.console_problems(), [])
+        finally:
+          chrome.close()
+
+  def test_touch_brand_has_no_fullscreen_gesture(self):
+    for width in (390, 1200):
+      with self.subTest(width=width):
+        chrome = Chrome().open_page(width, 844, mobile=True, dpr=2)
+        try:
+          qa_shots._start(chrome, self.proxy.base)
+          self.assertTrue(chrome.eval("navigator.maxTouchPoints > 0 && matchMedia('(pointer: coarse)').matches"))
+          self.assertTrue(chrome.eval("""(() => {
+            const brand = document.querySelector('.topbar .brand');
+            let calls = 0;
+            document.documentElement.requestFullscreen = () => { calls++; return Promise.resolve(); };
+            brand.dispatchEvent(new MouseEvent('dblclick', {bubbles: true}));
+            return calls === 0 && !brand.hasAttribute('data-tip') && !document.fullscreenElement;
+          })()"""))
+          self.assertEqual(chrome.console_problems(), [])
+        finally:
+          chrome.close()
+
   def test_tooltip_migration_after_board_interactions(self):
     c = Chrome().open_page(1440, 900)
     self.addCleanup(c.close)

@@ -8128,6 +8128,33 @@ setInterval(() => { if (!$('main').hidden && !document.hidden) refreshLiveTimers
 document.querySelectorAll('.logo-slot').forEach((slot) => {
   if (MOD.brand) slot.append(MOD.brand.logo(Number(slot.dataset.size) || 28));
 });
+(function bindLogoFullscreen() {
+  const brand = document.querySelector('.topbar .brand');
+  const root = document.documentElement;
+  const mouse = matchMedia('(hover: hover) and (pointer: fine)');
+  const standard = typeof root.requestFullscreen === 'function' && typeof document.exitFullscreen === 'function';
+  if (!brand || (!standard && (!root.webkitRequestFullscreen || !document.webkitExitFullscreen))) return;
+  const available = () => mouse.matches &&
+    (standard ? document.fullscreenEnabled : document.webkitFullscreenEnabled) !== false;
+  const active = () => standard ? document.fullscreenElement : document.webkitFullscreenElement;
+
+  function updateHint() {
+    if (available()) brand.dataset.tip = active() ? 'Exit full screen' : 'Double-click for full screen';
+    else delete brand.dataset.tip;
+  }
+  brand.addEventListener('dblclick', async event => {
+    if (event.button !== 0 || !available() || event.sourceCapabilities?.firesTouchEvents) return;
+    try {
+      if (active()) await (standard ? document.exitFullscreen() : document.webkitExitFullscreen());
+      else await (standard ? root.requestFullscreen() : root.webkitRequestFullscreen());
+    } catch {
+      updateHint();
+    }
+  });
+  mouse.addEventListener('change', updateHint);
+  document.addEventListener(standard ? 'fullscreenchange' : 'webkitfullscreenchange', updateHint);
+  updateHint();
+})();
 if (MOD.brand) {
   const row = $('login-providers');
   ['anthropic', 'openai', 'google', 'moonshot'].forEach((p) => row.append(MOD.brand.provider(p, 18)));
