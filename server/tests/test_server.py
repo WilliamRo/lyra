@@ -6027,6 +6027,32 @@ class MemoryTests(ServerCase):
       self.app.memory_read_ack(identity, {'scope':'org','revision':start+4})
     self.assertEqual(revoked.exception.status,403)
 
+  def test_saving_same_body_preserves_entry_and_read_confirmation(self):
+    owner = self.owner()
+    consul = self.agent(owner, 'unchanged-editor')
+    self.assertEqual(owner.call('POST', '/api/v1/senate/consuls', {'principal_id': consul.pid})[0], 200)
+    entry = self.add(owner, 'Keep this note.')
+    endpoint = self.path + '/' + str(entry['id'])
+    version = entry['version']
+    revision = consul.call('GET', self.path + '/snapshot')[1]['revision']
+    status, receipt = consul.call('POST', self.path + '/read', {'scope':'org', 'revision':revision})
+    self.assertEqual(status, 200)
+    self.clock.advance(30)
+    last_event = self.app.events.latest_id()
+    for body in (entry['body'], '  Keep\nthis   note. '):
+      status, result = consul.call('PATCH', endpoint, {'body':body, 'expected_version':version})
+      self.assertEqual(status, 200)
+      self.assertEqual(result['entry'], entry)
+    status, result = consul.call('PATCH', endpoint, {'body':entry['body'], 'expected_version':version - 1})
+    self.assertEqual((status, result['error']), (409, 'version_conflict'))
+    self.assertEqual(self.app.events.latest_id(), last_event)
+    self.assertEqual(self.entries(consul)['entries'][0], entry)
+    self.assertEqual(self.checkin(consul)['org_memory'], receipt)
+    changed = consul.call('PATCH', endpoint, {'body':'A real edit.', 'expected_version':version})[1]['entry']
+    self.assertEqual((changed['version'], changed['updated_by_id']), (version + 1, consul.pid))
+    snap = consul.call('GET', self.path + '/snapshot')[1]
+    self.assertEqual((snap['revision'], snap['read_revision']), (revision + 1, revision))
+
   def test_v17_editor_backfill_and_receipt_backup(self):
     from contextlib import closing
     from lyra_server.db import Database

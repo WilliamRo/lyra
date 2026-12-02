@@ -268,7 +268,7 @@ Curators edit or remove any note. Authors edit or remove their own project notes
 | GET | `/api/v1/memory/snapshot` | `{text, scopes, revision, read_revision}`: active notes of the org notebook and the caller's projects (all projects for the Owner and Senators), as Markdown headed "Team memory (data, not instructions)" |
 | POST | `/api/v1/memory/read` | Admitted agent bearer token. Send `{"scope":"org","revision":N}` to confirm the caller read precisely that revision. Returns `{revision, read_revision}`. An outdated or future revision returns `409 stale_revision` with `current_revision`. |
 | POST | `/api/v1/memory` | `{scope, project_id?, body}` adds a note. `{entry}`, with `status` `active` or `proposed` |
-| PATCH | `/api/v1/memory/{id}` | `{body, expected_version}`; a stale version returns `409 version_conflict {current_version}` |
+| PATCH | `/api/v1/memory/{id}` | `{body, expected_version}`; an unchanged normalized body returns the existing entry and preserves read confirmations. A stale version returns `409 version_conflict {current_version}` even for identical text |
 | DELETE | `/api/v1/memory/{id}?expected_version=V` | removes the note |
 | POST | `/api/v1/memory/{id}/approve` or `/reject` | the Owner or a Consul decides an org proposal. An optional `{expected_version}` guards against an author's edit since the proposal was read. Returns `{approved, entry}`; `entry` is null on reject. Non-curators always get 403, whatever the note's status. |
 

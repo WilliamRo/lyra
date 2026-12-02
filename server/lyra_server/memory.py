@@ -175,6 +175,12 @@ class MemoryMixin:
             'status': row['status'], 'version': row['version'], 'author': author,
             'created_at': row['created_at'], 'updated_at': row['updated_at']}
 
+  def _memory_entry_view(self, c, row):
+    people = {p['id']: p for p in c.execute(
+      'SELECT id, handle, display_name, kind, avatar FROM principals WHERE id IN (?, ?)',
+      (row['author_id'], row['updated_by_id']))}
+    return self._memory_view(row, people)
+
   def _memory_rows(self, c, actor, scope, scope_id, curate):
     rows = c.execute('SELECT * FROM memories WHERE scope=? AND scope_id IS ? ORDER BY id', (scope, scope_id)).fetchall()
     # Proposals are visible to the curators who decide them and to their own authors.
@@ -265,8 +271,10 @@ class MemoryMixin:
       row = self._memory_entry(c, eid)
       self._memory_editable(c, actor, admin, row)
       self._memory_check_version(row, data.get('expected_version'))
-      if body != row['body'] and c.execute('SELECT 1 FROM memories WHERE scope=? AND scope_id IS ? AND body=? AND id!=?',
-                                           (row['scope'], row['scope_id'], body, eid)).fetchone():
+      if body == row['body']:
+        return {'entry': self._memory_entry_view(c, row)}
+      if c.execute('SELECT 1 FROM memories WHERE scope=? AND scope_id IS ? AND body=? AND id!=?',
+                   (row['scope'], row['scope_id'], body, eid)).fetchone():
         raise ApiError(409, 'duplicate_memory', 'this note already exists')
       if row['status'] == 'active':
         self._memory_fits(c, row['scope'], row['scope_id'], len(body), minus=len(row['body']))
@@ -274,10 +282,7 @@ class MemoryMixin:
                 (body, now, actor['id'], eid))
       row = self._memory_entry(c, eid)
       self._memory_event(c, row, 'updated')
-      people = {p['id']: p for p in c.execute('SELECT id, handle, display_name, kind, avatar FROM principals WHERE id=?',
-                                              (row['author_id'],))}
-      people[actor['id']] = actor
-      view = self._memory_view(row, people)
+      view = self._memory_entry_view(c, row)
     self.events.notify()
     return {'entry': view}
 
@@ -308,10 +313,7 @@ class MemoryMixin:
                   (now, actor['id'], eid))
         row = self._memory_entry(c, eid)
         self._memory_event(c, row, 'approved')
-        people = {p['id']: p for p in c.execute('SELECT id, handle, display_name, kind, avatar FROM principals WHERE id=?',
-                                                (row['author_id'],))}
-        people[actor['id']] = actor
-        entry = self._memory_view(row, people)
+        entry = self._memory_entry_view(c, row)
       else:
         c.execute('DELETE FROM memories WHERE id=?', (eid,))
         self._memory_event(c, row, 'rejected')
