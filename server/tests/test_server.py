@@ -4203,6 +4203,8 @@ class GroupDumpTests(ServerCase):
       'v2 header': '# v2 git bundle\n',
       'v3 header': 'Handoff\n# v3 git bundle\n',
       'encoded header': short_bundle[:13] + '\n' + short_bundle[13:],
+      'short wrapped between sentences': ('Please read this\n' + '\n'.join(
+        short_bundle[i:i+7] for i in range(0, len(short_bundle), 7)) + '\nEnd of file.'),
       'encoded pack': encode(b'PACK\x00\x00\x00\x02'),
       'embedded pack': encode(b'partial prefix\nPACK\x00\x00\x00\x03'),
       'unified diff': '\n'.join(diff),

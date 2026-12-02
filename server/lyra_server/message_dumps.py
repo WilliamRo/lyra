@@ -51,12 +51,22 @@ def _chat_lines(body):
 
 
 def _has_encoded_dump(lines):
-  for match in BASE64_RUN.finditer('\n'.join(lines)):
-    run = match[0]
-    if _encoded_dump(run.replace('\n', '')):
+  text = '\n'.join(lines)
+  for match in BASE64_RUN.finditer(text):
+    parts = match[0].split('\n')
+    if _encoded_dump(''.join(parts)):
       return True
-    # An adjacent word may join a short encoded signature across a line boundary.
-    if '\n' in run and any(_encoded_dump(part) for part in run.split('\n')):
+    if len(parts) == 1:
+      continue
+    if any(_encoded_dump(part) for part in parts):
+      return True
+    # A word on either side of wrapped data can belong to a sentence. Decode
+    # the complete lines separately so those words don't shift the byte alignment.
+    first = 1 if match.start() and text[match.start()-1] != '\n' else 0
+    stop = len(parts)
+    if match.end() < len(text) and text[match.end()] != '\n':
+      stop -= 1
+    if (first or stop < len(parts)) and _encoded_dump(''.join(parts[first:stop])):
       return True
   return False
 
