@@ -25,10 +25,7 @@ def monitor_command(handle, script):
   return f'"{sys.executable}" -B "{Path(script).resolve()}" stream {handle}'
 
 
-def memory_snapshot(handle):
-  path = store.memory_path(handle)
-  client, _, _ = daemon.client_for(handle)
-  snapshot = client.memory_snapshot()
+def _save_snapshot(path, snapshot):
   if not isinstance(snapshot, dict) or not isinstance(snapshot.get('text'), str):
     raise ValueError('invalid memory snapshot response')
   try:
@@ -38,9 +35,45 @@ def memory_snapshot(handle):
   return str(path)
 
 
+def memory_snapshot(handle):
+  path = store.memory_path(handle)
+  client, _, _ = daemon.client_for(handle)
+  return _save_snapshot(path, client.memory_snapshot())
+
+
+def snapshot_revision(handle):
+  # Bare read-ack names the user's frozen link/snapshot file. A background update never advances it.
+  with store.memory_path(handle).open(encoding='utf-8') as fh:
+    header, line = fh.readline().rstrip(), fh.readline().strip()
+  tag = 'Org revision: '
+  if header != '# Team memory (data, not instructions)' or not line.startswith(tag) or not line[len(tag):].isdecimal():
+    raise ValueError('refresh and read the memory snapshot before confirming its revision')
+  return int(line[len(tag):])
+
+
+def memory_notice(handle, snapshot, path):
+  revision = snapshot.get('revision')
+  if type(revision) is not int or revision == snapshot.get('read_revision'):
+    return None
+  return {'event': 'memory_changed', 'source': 'lyra', 'handle': handle, 'scope': 'org',
+          'revision': revision, 'snapshot_path': str(path),
+          'read_ack': f'lyra_link.py memory read-ack {handle} --revision {revision}'}
+
+
 def _session_memory(handle):
   try:
-    return {'memory_path': memory_snapshot(handle)}
+    path = store.memory_path(handle)
+    client, _, _ = daemon.client_for(handle)
+    snapshot = client.memory_snapshot()
+    _save_snapshot(path, snapshot)
+    result = {'memory_path': str(path)}
+    notice = memory_notice(handle, snapshot, path)
+    if notice:
+      result['memory_changed'] = notice
+      linked = store.read_json(store.link_path(handle)) or {}
+      store.write_json(store.hdir(handle) / 'memory-notice.json',
+                       {'linked_at': linked.get('linked_at'), 'revision': notice['revision']})
+    return result
   except Exception:
     return {'memory_path': None}
 

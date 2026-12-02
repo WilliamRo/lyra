@@ -173,6 +173,9 @@ class Client:
       raise ValueError('expected approve or reject')
     return self.request('POST', f'/api/v1/memory/{int(entry_id)}/{verdict}', retries=0)
 
+  def memory_read_ack(self, revision):
+    return self.request('POST', '/api/v1/memory/read', {'scope': 'org', 'revision': revision}, retries=0)
+
   def memory_snapshot(self):
     return self.request('GET', '/api/v1/memory/snapshot', timeout=3, retries=0)
 

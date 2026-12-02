@@ -205,6 +205,15 @@ function drawerPerson(state, ctx, person) {
     if (pres.status?.model) line.append(h('span', {class:'drawer-model', text:pres.status.model}));
     info.append(h('div', {class:'member-secondary'}, a.hold ? h('span', {class:'pill hold', text:'held'}) : null,
       statusPill(a), work ? h('span', {class:'member-work', 'data-tip':work, text:work}) : null));
+    const revision = S.board.org_memory_revision;
+    if (Number.isInteger(revision) && a.status === 'admitted') {
+      const read = a.org_memory_read_revision;
+      const label = read === revision ? 'Read r' + revision :
+        read == null ? 'Unread (r' + revision + ')' : 'Behind (read r' + read + ' of r' + revision + ')';
+      const tip = read == null ? 'No org memory confirmation yet' : 'Confirmed r' + read + ' ' + ago(a.org_memory_read_at);
+      info.append(h('div', {class:'member-memory' + (read === revision ? '' : ' behind'),
+                            'data-tip':tip, text:'Org memory · ' + label}));
+    }
     const radio = leadRadio(a, task, current, false, () => {
       if (!(task && current)) changeDrawer('lead', a.id, current ? null : a.id);
     });

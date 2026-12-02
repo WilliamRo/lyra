@@ -106,6 +106,11 @@ def run(handle, once=False):
           break
         _log(handle, f'check-in failed: {e}')
       if resp is not None:
+        if isinstance(resp.get('org_memory'), dict):
+          try:
+            store.write_json(store.hdir(handle) / 'memory-status.json', resp['org_memory'])
+          except (OSError, subprocess.SubprocessError) as exc:
+            _log(handle, f'memory status write failed: {exc}')
         try:
           models.after_checkin(client, resp, payload['status'].get('busy'), 'model_catalog' in payload,
                                reported=payload['status'])

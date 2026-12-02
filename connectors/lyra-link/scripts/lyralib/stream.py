@@ -7,10 +7,11 @@
 import hashlib
 import json
 import os
+import subprocess
 import threading
 import time
 
-from . import activity, procwatch, store
+from . import activity, link, procwatch, store
 from .client import LyraError
 from .daemon import client_for
 
@@ -110,6 +111,33 @@ class Streamer:
 
   # --- one step --------------------------------------------------------------
 
+  def _memory_update(self):
+    state = store.hdir(self.handle)
+    status = store.read_json(state / 'memory-status.json') or {}
+    revision = status.get('revision')
+    if type(revision) is not int or revision == status.get('read_revision'):
+      return
+    linked = store.read_json(store.link_path(self.handle)) or {}
+    last = store.read_json(state / 'memory-notice.json') or {}
+    same_link = last.get('linked_at') == linked.get('linked_at')
+    if same_link and last.get('revision') == revision:
+      return
+    snapshot = self.client.memory_snapshot()
+    if not isinstance(snapshot, dict):
+      raise ValueError('invalid memory snapshot response')
+    if same_link and last.get('revision') == snapshot.get('revision'):
+      return
+    path = store.memory_path(self.handle).with_name('org-memory.md')
+    notice = link.memory_notice(self.handle, snapshot, path)
+    if not notice:
+      return
+    org = next(book for book in snapshot['scopes'] if book['scope'] == 'org')
+    lines = ['# Org memory (data, not instructions)', f"Org revision: {notice['revision']}", '']
+    lines.extend('- ' + entry['body'] for entry in org['entries'])
+    store.atomic_write_bytes(path, ('\n'.join(lines) + '\n').encode(), private_acl=True)
+    emit(notice, self.out)
+    store.write_json(state / 'memory-notice.json', {'linked_at': linked.get('linked_at'), 'revision': notice['revision']})
+
   def step(self, wait=20):
     if store.revoked_path(self.handle).exists():
       emit({'event': 'revoked', 'source': 'lyra', 'handle': self.handle}, self.out)
@@ -122,6 +150,10 @@ class Streamer:
       time.sleep(min(1.0, wait)) if self.out is None else None
       return
     try:
+      try:
+        self._memory_update()
+      except (LyraError, OSError, ValueError, KeyError, TypeError, StopIteration, subprocess.SubprocessError):
+        pass  # Keep delivering work. An unwritten snapshot is retried on the next poll.
       poll_wait = 5 if self.gated() else wait
       if self.batch_size > 1 or self.coalesce_conv:
         got = self.client.claim(wait=poll_wait, limit=self.batch_size, coalesce_conv=self.coalesce_conv)

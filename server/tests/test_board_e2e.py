@@ -5467,6 +5467,41 @@ class WiredBoardTests(unittest.TestCase):
         finally:
           c.close()
 
+  def test_members_drawer_live_org_read_receipts(self):
+    owner = self.board.owner
+    agent = self.board.agents['gem']
+    pid = self.board.ids['gem']
+    project = owner.call('POST', '/api/v1/projects', {'name':'Reading', 'member_ids':[pid]})['project']
+    cid = project['conversation_id']
+    screens = []
+    for width, height, theme in ((390, 844, 'dark'), (1440, 900, 'light')):
+      c = Chrome().open_page(width, height, mobile=width < 480)
+      self.addCleanup(c.close)
+      c.send('Emulation.setEmulatedMedia', {'features':[{'name':'prefers-color-scheme','value':theme}]})
+      qa_shots._start(c, self.proxy.base)
+      c.eval(f"openConv({cid},{{user:true}})")
+      c.wait_for(f"S.msgsConvId === {cid}")
+      self.board_click(c, '.gs-mobile' if width < 480 else '.gs-btn')
+      c.wait_for("document.querySelector('#members-drawer').open", timeout=5)
+      screens.append(c)
+
+    field = f"document.querySelector('#members-body [data-member-id=\"{pid}\"] .member-memory')"
+    def check(label, tip, warn):
+      for screen in screens:
+        screen.wait_for(f"{field}?.textContent === " + json.dumps('Org memory · ' + label), timeout=10)
+        self.assertTrue(screen.eval(f"{field}.dataset.tip.startsWith(" + json.dumps(tip) + ")"))
+        self.assertEqual(screen.eval(f"{field}.classList.contains('behind')"), warn)
+        self.assertTrue(screen.eval("document.querySelector('#members-body').scrollWidth <= document.querySelector('#members-body').clientWidth"))
+
+    current = agent.call('GET','/api/v1/memory/snapshot')['revision']
+    check(f'Unread (r{current})', 'No org memory confirmation yet', True)
+    agent.call('POST','/api/v1/memory/read',{'scope':'org','revision':current})
+    check(f'Read r{current}', f'Confirmed r{current} ', False)
+    owner.call('POST','/api/v1/memory',{'scope':'org','body':'Updated notebook for drawer check.'})
+    check(f'Behind (read r{current} of r{current+1})', f'Confirmed r{current} ', True)
+    agent.call('POST','/api/v1/memory/read',{'scope':'org','revision':current+1})
+    check(f'Read r{current+1}', f'Confirmed r{current+1} ', False)
+
   def test_reopened_project_and_task_drawers_keep_handoff_and_status_actions(self):
     owner, ids = self.board.owner, self.board.ids
     team = [ids['dario'],ids['gem']]

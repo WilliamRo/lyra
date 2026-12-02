@@ -48,6 +48,8 @@
 #members-notice:not(:empty) { margin: .5rem .8rem 0; color: var(--warn); font-size: .85rem; }
 #members-body { overflow: auto; flex: 1; padding: 0 .5rem .8rem; overscroll-behavior: contain; }
 .drawer-section { font: 600 .77rem/1.4 system-ui,sans-serif; color: var(--muted); margin: 1rem .4rem .35rem; }
+.member-memory { color: var(--muted); font-size: .76rem; white-space: normal; overflow-wrap: anywhere; }
+.member-memory.behind { color: var(--warn); font-weight: 600; }
 .drawer-row { padding: .4rem; border-bottom: 1px solid var(--line); }
 .drawer-row.is-lead { border-radius: 10px; border-color: transparent; background: var(--selected); }
 .drawer-row-top, .drawer-row.passive { gap: .5rem; min-height: 44px; }

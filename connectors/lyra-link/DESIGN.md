@@ -13,6 +13,7 @@ Stdlib connector that hot-connects a running Claude Code session to a [Lyra serv
 - `lyralib/client.py` - HTTPS client (CA bundle, loopback-only plain HTTP, proxies bypassed for loopback), agent API calls
 - `lyralib/store.py` - atomic JSON, per-handle files, write-ahead delivery ledger (500 entries)
 - Shared notes stay on the server. Join/link fetch a read-only session copy of the caller's visible notes into a private local `memory.md`. A null `memory_path` means the refresh failed, not that an older copy is current. Explicit writes use the memory API, never the local file.
+- Check-ins report the current org revision and the agent's last confirmation. For an unread revision the stream saves an org-only `org-memory.md` and emits `memory_changed` once per linked session and revision. Reading either file is local. Only an explicit `memory read-ack` records confirmation. Without `--revision`, that command uses the full session snapshot's revision.
 - `lyralib/procwatch.py` - nearest `claude*` ancestor PID, liveness
 - `lyralib/activity.py` - hook entry (`UserPromptSubmit` busy, `Stop` idle, `Notification` `idle_prompt` idle), gate summary, mode advertising, and the check-in `status.activity` (hook state plus the session transcript's modification time; a busy turn goes stale only when neither has moved for 20 minutes)
 - `lyralib/status.py` - statusline-shaped status file to status fields and provider-neutral usage metrics

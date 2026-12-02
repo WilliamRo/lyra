@@ -1039,7 +1039,7 @@ function invalidate(flags) {
 // --- SSE: cursor seeded from /board, reset reloads, tick watchdog, reconnect banner --------
 
 const EVENT_TYPES = ['favorite', 'presence', 'principal', 'guest_scope', 'invite', 'pool', 'host', 'project', 'message', 'message_state',
-  'message_progress', 'reaction', 'question', 'conversation', 'server', 'role_policy', 'role_badge', 'reset', 'tick'];
+  'message_progress', 'reaction', 'question', 'conversation', 'server', 'role_policy', 'role_badge', 'memory', 'memory_read', 'reset', 'tick'];
 
 function stopEvents() {
   if (S.es) { S.es.close(); S.es = null; }
@@ -1181,6 +1181,8 @@ function onEvent(type, ev) {
       break;
     case 'message_progress': invalidate({ conv: inConv, board: true }); break;
     case 'favorite': favorites.refresh(); break;
+    case 'memory': if (d.scope === 'org' && Number.isInteger(d.revision)) invalidate({ board: true }); break;
+    case 'memory_read': invalidate({ board: true }); break;
     case 'question':
       // Link the two SSE frames by message ID. The next scoped snapshot determines card visibility.
       if (!isGuest() && d.op === 'open' && Number.isSafeInteger(d.message_id) && !S.questionMessages.has(d.message_id)) {

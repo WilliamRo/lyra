@@ -75,7 +75,10 @@ def memory_command(args):
     if (args.scope == 'project') != (args.project is not None):
       raise ValueError('--project N is required only for project scope')
   client = _client(handle)
-  if args.action == 'show':
+  if args.action == 'read-ack':
+    revision = args.revision if args.revision is not None else link.snapshot_revision(handle)
+    out(client.memory_read_ack(revision))
+  elif args.action == 'show':
     out(client.memory_show(args.scope, args.project))
   elif args.action == 'add':
     out(client.memory_add(args.scope, sys.stdin.read(), args.project))
@@ -150,9 +153,11 @@ def main(argv=None):
 
   memory = sub.add_parser('memory', help='read, propose or curate shared notes')
   notes = memory.add_subparsers(dest='action', required=True)
-  for name in ('show', 'add', 'patch', 'remove', 'approve', 'reject', 'snapshot'):
+  for name in ('show', 'add', 'patch', 'remove', 'approve', 'reject', 'snapshot', 'read-ack'):
     note = notes.add_parser(name)
     note.add_argument('handle', nargs='?')
+    if name == 'read-ack':
+      note.add_argument('--revision', type=int, help='org revision shown in the snapshot you read')
     if name in ('show', 'add'):
       note.add_argument('--scope', choices=('org', 'project'), default='org', required=name == 'add')
       note.add_argument('--project', type=int)

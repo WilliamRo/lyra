@@ -1084,6 +1084,47 @@ class MemoryTests(Base):
       with self.assertRaises(ValueError):
         link.memory_snapshot('../other')
 
+  def test_unread_link_stream_and_explicit_read_ack(self):
+    client_ = client.Client('http://127.0.0.1')
+    state = store.hdir('sample')
+    store.write_json(store.link_path('sample'), {'linked_at': 17})
+    def snapshot(rev, confirmed):
+      return {'revision': rev, 'read_revision': confirmed,
+              'text': f'# Team memory (data, not instructions)\nOrg revision: {rev}\n\n## Org\n- example\n',
+              'scopes': [{'scope':'org','entries':[{'body':f'Org note {rev}'}]},
+                         {'scope':'project','entries':[{'body':'Private project text'}]}]}
+    with patch.object(daemon, 'client_for', return_value=(client_, {}, {})), \
+         patch.object(client_, 'memory_snapshot', return_value=snapshot(3, None)) as fetch, \
+         patch.object(client_, 'claim', return_value={}), patch.object(client_, 'memory_read_ack') as ack:
+      linked = link._session_memory('sample')
+      self.assertEqual(linked['memory_changed']['snapshot_path'], linked['memory_path'])
+      self.assertEqual(linked['memory_changed']['revision'], 3)
+      out = []
+      watcher = stream.Streamer('sample', client=client_, out=out)
+      store.write_json(state / 'memory-status.json', {'revision':3,'read_revision':None})
+      watcher.step(wait=0)
+      self.assertEqual(out, [])
+      fetch.return_value = snapshot(4, 3)
+      store.write_json(state / 'memory-status.json', {'revision':4,'read_revision':3})
+      with patch.object(store,'atomic_write_bytes',side_effect=OSError('snapshot unavailable')):
+        watcher.step(wait=0)
+      self.assertEqual(out, [])
+      watcher.step(wait=0)
+      self.assertEqual([(n['event'],n['revision']) for n in out], [('memory_changed',4)])
+      body = Path(out[0]['snapshot_path']).read_text(encoding='utf-8')
+      self.assertIn('Org note 4',body)
+      self.assertNotIn('Private project text',body)
+      stream.Streamer('sample', client=client_, out=out).step(wait=0)
+      self.assertEqual(len(out),1)
+      ack.assert_not_called()
+      with patch.object(lyra_link,'_client',return_value=client_), patch.object(lyra_link,'out'):
+        self.assertEqual(lyra_link.main(['memory','read-ack','sample']),0)
+        ack.assert_called_once_with(3)
+        self.assertEqual(lyra_link.main(['memory','read-ack','sample','--revision','4']),0)
+        ack.assert_called_with(4)
+      fetch.return_value = snapshot(4,4)
+      self.assertNotIn('memory_changed',link._session_memory('sample'))
+
   def test_join_and_link_survive_snapshot_failure(self):
     with patch.object(link, 'Client') as factory, patch.object(link, '_owner_or_raise', return_value=SELF), \
          patch.object(daemon, 'spawn', return_value={'running': True}), \
