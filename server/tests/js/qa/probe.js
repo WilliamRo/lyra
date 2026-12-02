@@ -2094,17 +2094,18 @@
       const row = await until(() => qa('.task').find((t) => q('.task-title', t).textContent === 'CSP style-src-attr'), 3000, 'task');
       qa('button', row).find((b) => b.textContent === 'Edit').click();
       await until(() => q('#task-dialog').open, 2000, 'dialog');
-      const opts = () => qa('#tf-leader option').map((o) => o.textContent).join();
-      ok(opts() === 'Dario,Gem (Consul)' && q('#tf-leader').selectedOptions[0].textContent === 'Dario', 'assignees: ' + opts());
-      const box = (name) => qa('#tf-assignees input').find((i) => i.closest('label').textContent.indexOf(name) !== -1);
-      box('Dario').click();
-      ok(opts() === 'Gem (Consul)', 'follows the assignees');
-      box('Gem').click();
-      ok(q('#tf-leader').disabled && opts() === 'Choose assignees first', 'no assignees, no leader');
-      box('Dario').click();
-      box('Gem').click();
+      const chip = name => qa('#tf-assignees .member-chip').find(c => q('.pick-name', c).textContent === name);
+      const offer = name => qa('#tf-assignees .member-grid .pick').find(b => q('.pick-name', b).textContent === name);
+      ok(chip('Dario') && chip('Gem') && q('.lead-radio', chip('Dario')).getAttribute('aria-checked') === 'true',
+        'saved assignees and leader');
+      q('.chip-remove', chip('Dario')).click();
+      ok(q('#tf-submit').disabled && chip('Gem'), 'an edited task needs an explicit replacement');
+      q('.chip-remove', chip('Gem')).click();
+      ok(q('#tf-submit').disabled && !q('#tf-assignees .member-chip'), 'no assignees, no leader');
+      offer('Dario').click();
+      offer('Gem').click();
       const gem = await agentId('gem');
-      q('#tf-leader').value = String(gem);
+      q('.lead-radio', chip('Gem')).click();
       q('#task-form').requestSubmit();
       await until(() => !q('#task-dialog').open, 3000, 'saved');
       ok((await taskNamed('CSP style-src-attr')).leader_principal_id === gem, 'leader saved');

@@ -18,6 +18,7 @@
 <link rel="stylesheet" href="/static/app.css">
 <link rel="stylesheet" href="/static/guest.css">
 <script src="/static/vendor/katex/katex.min.js" defer></script>
+<link rel="stylesheet" href="/static/members.css">
 <script src="/static/markdown.js" defer></script>
 <script src="/static/imgpop.js" defer></script>
 <script src="/static/store.js" defer></script>
@@ -28,6 +29,7 @@
 <script src="/static/guest-admin.js" defer></script>
 <script src="/static/favorites.js" defer></script>
 <script src="/static/select.js" defer></script>
+<script src="/static/members.js" defer></script>
 <script src="/static/worldmap.js" defer></script>
 <script src="/static/tooltip.js" defer></script>
 <script src="/static/app.js" defer></script>
@@ -424,6 +426,7 @@
       <dt><kbd>Alt</kbd> <kbd>↑</kbd> / <kbd>↓</kbd></dt><dd>Previous or next conversation</dd>
       <dt><kbd>N</kbd> / <kbd>Shift</kbd> <kbd>N</kbd></dt><dd>Next or previous agent that needs you</dd>
       <dt><kbd>X</kbd></dt><dd>Next unread conversation</dd>
+      <dt><kbd>M</kbd></dt><dd>Show or close members and roles in a group chat</dd>
       <dt><kbd>H</kbd></dt><dd>Hide or show the agents sidebar</dd>
       <dt><kbd>/</kbd></dt><dd>Focus the message box</dd>
       <dt><kbd>↑</kbd> in an empty message box</dt><dd>Go to the newest message; <kbd>↑</kbd> / <kbd>↓</kbd> move between messages</dd>
@@ -459,6 +462,21 @@
     </form>
   </dialog>
 
+  <dialog id="members-drawer" class="drawer-sheet" aria-labelledby="members-heading">
+    <header class="members-heading">
+      <div><h2 id="members-heading" class="pane-title"></h2><p id="members-subtitle"></p></div>
+      <button id="members-add" type="button" class="primary" aria-controls="members-add-tray">+ Add</button>
+      <button id="members-close" type="button" class="icon-btn" aria-label="Close members and roles" data-tip="Close">×</button>
+    </header>
+    <div id="members-add-tray" hidden>
+      <input id="members-filter" type="search" autocomplete="off">
+      <div id="members-options"></div>
+    </div>
+    <div id="members-notice" role="status"></div>
+    <div id="members-body"></div>
+    <p id="members-live" class="sr-only" role="status" aria-live="polite"></p>
+  </dialog>
+
   <dialog id="project-dialog" class="sheet form-sheet" aria-labelledby="project-dialog-title">
     <form id="project-form" class="sheet-form">
       <h2 id="project-dialog-title" class="pane-title">New project</h2>
@@ -472,9 +490,8 @@
       <label>Description <textarea id="pf-desc" rows="3"></textarea></label>
       <div class="form-row">
         <label>Status <select id="pf-status"></select></label>
-        <label>Project manager <select id="pf-pm"></select></label>
       </div>
-      <fieldset class="pick-list"><legend>Members</legend><div id="pf-members"></div></fieldset>
+      <section id="pf-members" class="member-picker" aria-label="Members and project manager"></section>
       <p id="pf-error" class="error" role="alert"></p>
       <div class="sheet-actions">
         <button type="button" class="ghost" data-close>Cancel</button>
@@ -495,9 +512,7 @@
       </div>
       <label id="tf-blocked-wrap" hidden>Blocked because <input id="tf-blocked" maxlength="400" autocomplete="off"
              placeholder="Waiting on credentials from IT"></label>
-      <fieldset class="pick-list"><legend>Assignees (project members)</legend><div id="tf-assignees"></div></fieldset>
-      <label>Task leader <select id="tf-leader" aria-describedby="tf-leader-note"></select></label>
-      <p id="tf-leader-note" class="muted note">The leader receives task chat messages that mention nobody.</p>
+      <section id="tf-assignees" class="member-picker" aria-label="Assignees and leader"></section>
       <section id="tf-conflict" class="conflict" role="alert" aria-labelledby="tf-conflict-title" hidden>
         <h3 id="tf-conflict-title">Someone else changed this task</h3>
         <p class="muted note">Your edits are still in the form. Their latest version is below. Save again to replace it with yours, or use theirs.</p>

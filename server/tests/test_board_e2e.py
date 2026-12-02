@@ -332,10 +332,9 @@ class WiredBoardTests(unittest.TestCase):
         chrome = Chrome().open_page(width, 900 if width == 1440 else 844, mobile=coarse)
         try:
           qa_shots._start(chrome, self.proxy.base)
-          chrome.eval("__qa.tab('projects')")
-          chrome.eval("[...document.querySelectorAll('button')].find(b=>b.dataset.tip==='New project' || b.getAttribute('aria-label')==='New project' || b.textContent==='New project').click()")
+          chrome.eval("openProjectDialog(projectById(" + str(self.board.project_id) + "))")
           chrome.wait_for("document.getElementById('project-dialog').open")
-          chrome.eval("""window.sel = document.getElementById('pf-pm');
+          chrome.eval("""window.sel = document.getElementById('pf-status');
             window.trigger = sel.parentElement.querySelector('.select-trigger');
             window.menu = () => document.querySelector('.select-menu');
             window.changes = 0; sel.addEventListener('change', () => changes++);
@@ -343,7 +342,7 @@ class WiredBoardTests(unittest.TestCase):
           chrome.eval("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(true))))")
           self.assertEqual(chrome.eval("trigger.offsetHeight"), 36 if width == 1440 else 44)
           self.assertTrue(chrome.eval("document.documentElement.scrollWidth <= innerWidth"))
-          self.assertTrue(chrome.eval("document.querySelectorAll('select[id]').length === 12 && [...document.querySelectorAll('select')].every(s=>s.closest('.lyra-select'))"))
+          self.assertTrue(chrome.eval("document.querySelectorAll('select[id]').length === 10 && [...document.querySelectorAll('select')].every(s=>s.closest('.lyra-select'))"))
           if coarse:
             self.assertTrue(chrome.eval("""(() => { const b=trigger.getBoundingClientRect(); return matchMedia('(pointer:coarse)').matches &&
               document.elementFromPoint(b.x+b.width/2,b.y+b.height/2)===sel && sel.tabIndex===0 && trigger.tabIndex===-1; })()"""))
@@ -484,7 +483,7 @@ class WiredBoardTests(unittest.TestCase):
               c.wait_for("!document.querySelector('#avatar-dialog').open && "
                          "document.querySelector('#guest-identity .avatar-text')?.textContent === '❦'")
               owner.call('PATCH', endpoint, {'display_name': 'William updated'})
-              c.wait_for("document.querySelector('.group-stack').dataset.tip.startsWith('William updated (owner)') && "
+              c.wait_for("document.querySelector('.group-stack').getAttribute('aria-label').includes('William updated (owner)') && "
                          "document.querySelector('#messages').textContent.includes('William updated')")
               owner.call('PATCH', endpoint, {'display_name': 'William'})
           finally:
@@ -5028,6 +5027,302 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(chrome.eval(f"document.querySelector('.conv-row[data-conv-id=\"{shared_cid}\"] .question-badge').getAttribute('aria-label')"), '1 open question')
     self.assertFalse(chrome.eval("!!document.getElementById('tab-questions') || !!document.getElementById('needs')"))
     self.assertFalse(chrome.eval(f"gNotices.some(n => n.tag === 'lyra-q-{owner_only['id']}-0')"))
+
+  def test_members_drawer_and_picker_layout(self):
+    self.board.seed_guests()
+    project = next(p for p in self.board.owner.call('GET', '/api/v1/projects')['projects'] if p['id'] == self.board.project_id)
+    task = next(t for t in project['tasks'] if t['title'] == 'CSP style-src-attr')
+    pid, tid = project['id'], task['id']
+    for width in (1440, 960, 390, 320):
+      for theme in (('light', 'dark') if width != 320 else ('dark',)):
+        with self.subTest(width=width, theme=theme):
+          c = Chrome().open_page(width, 900 if width == 1440 else 844, mobile=width < 600)
+          try:
+            c.send('Emulation.setEmulatedMedia', {'features':[{'name':'prefers-color-scheme','value':theme}]})
+            qa_shots._start(c, self.proxy.base)
+            def capture(name):
+              out = os.environ.get('LYRA_MEMBER_SHOTS')
+              if out and width != 320:
+                Path(out).mkdir(parents=True,exist_ok=True)
+                c.screenshot(Path(out) / f'{width}-{theme}-{name}.png')
+            def drawer(conv, header=False):
+              c.eval(f"openConv({conv}, {{user:true}})")
+              c.wait_for(f"S.msgsConvId === {conv}")
+              if header:
+                if width >= 480:
+                  self.assertTrue(c.eval('''(() => {
+                    const badge = document.querySelector('.gs-btn .avatar[data-role="consul"] .avatar-role');
+                    return badge && getComputedStyle(badge).display === 'none' &&
+                      badge.closest('.avatar').dataset.tip.includes('Consul');
+                  })()'''))
+                capture('project-header')
+              self.board_click(c, '.gs-mobile' if width < 480 else '.gs-btn')
+              c.wait_for("document.querySelector('#members-drawer').open && !!document.querySelector('.drawer-row-top')")
+              c.eval("new Promise(resolve=>setTimeout(resolve,220))")
+            def fits(sel):
+              self.assertTrue(c.eval("(()=>{const e=document.querySelector(" + json.dumps(sel) +
+                   ");return e.scrollWidth<=e.clientWidth+1})()"), sel)
+            drawer(project['conversation_id'], header=True)
+            c.wait_for("document.querySelector('#members-body').textContent.includes('Guests with access')")
+            self.assertEqual(c.eval("document.querySelectorAll('#members-body [role=radio][aria-checked=true]').length"),1)
+            self.assertEqual(c.eval("Math.round(document.querySelector('#members-drawer').getBoundingClientRect().width)"),
+                             384 if width >= 1280 else 360 if width >= 600 else width)
+            fits('#members-body')
+            capture('project-drawer')
+            self.board_click(c,'#members-close')
+            c.wait_for("!document.querySelector('#members-drawer').open")
+            drawer(task['conversation_id'])
+            self.assertTrue(c.eval("document.querySelector('#members-body').textContent.includes('Also in this chat')"))
+            self.board_click(c,'#members-add')
+            tray = f'#members-body [data-member-id="{self.board.ids["gem"]}"] [data-control="tray"]'
+            self.board_click(c,tray)
+            fits('#members-body')
+            capture('task-drawer')
+            self.board_click(c,tray)
+            self.board_click(c,'#members-add')
+            self.board_click(c,'#members-body .is-lead [data-control=remove]')
+            self.assertTrue(c.eval("document.querySelector('.drawer-prompt').textContent.includes('Pick a new leader')"))
+            if width < 600:
+              self.assertGreaterEqual(c.eval("document.querySelector('.prompt-cancel').offsetHeight"),44)
+              capture('leader-handoff')
+            self.board_key(c,'Escape',27)
+            c.wait_for("!document.querySelector('.drawer-prompt') && document.querySelector('#members-drawer').open",timeout=4)
+            self.board_key(c,'Escape',27)
+            c.wait_for("!document.querySelector('#members-drawer').open",timeout=4)
+            c.eval(f"window.pickProject=projectById({pid});window.pickTask=pickProject.tasks.find(t=>t.id==={tid})")
+            for kind, editing in [('task',False),('task',True),('project',False),('project',True)]:
+              if kind == 'task':
+                c.eval("openTaskDialog(pickProject,"+('pickTask' if editing else 'null')+")")
+              else:
+                c.eval("openProjectDialog("+('pickProject' if editing else 'null')+")")
+              root = '#tf-assignees' if kind == 'task' else '#pf-members'
+              if not editing:
+                c.eval("document.getElementById(" + ("'tf-title'" if kind == 'task' else "'pf-name'") +
+                       ").value = " + json.dumps('Review release notes' if kind == 'task' else 'Release planning'))
+                for handle in ('gem','dario'):
+                  self.board_click(c, root + f' .pick[data-agent-id="{self.board.ids[handle]}"]')
+                if kind == 'task':
+                  self.assertEqual(c.eval("document.querySelector('#tf-assignees .is-lead .pick-name').textContent"),'Gem')
+                else:
+                  self.board_click(c, root + f' .member-chip[data-agent-id="{self.board.ids["dario"]}"] .lead-radio')
+              fits(root)
+              self.assertFalse(c.eval("!!document.querySelector(" + json.dumps(root+' input[type=checkbox]') + ")"))
+              capture(('edit-' if editing else 'new-') + kind)
+              c.eval("document.querySelector('dialog[open]').close()")
+            self.assertEqual(c.console_problems(),[])
+          finally:
+            c.close()
+
+  def test_mobile_candidate_rows_contain_wrapped_badges_and_scroll_to_last_tile(self):
+    measure = """(() => {
+      const grid = document.querySelector('#pf-members .member-grid');
+      const tiles = Array.from(grid.querySelectorAll('.pick'));
+      const boxes = tiles.map(el => el.getBoundingClientRect());
+      const outside = [], overlaps = [], wrapped = [];
+      tiles.forEach((tile,i) => {
+        const rect = boxes[i];
+        const pills = Array.from(tile.querySelectorAll('.load-pill'));
+        const tops = new Set();
+        for (const pill of pills) {
+          const b = pill.getBoundingClientRect();
+          tops.add(Math.round(b.top));
+          if (b.top < rect.top-1 || b.bottom > rect.bottom+1 || b.left < rect.left-1 || b.right > rect.right+1)
+            outside.push([tile.dataset.agentId,pill.textContent,Math.round(b.bottom-rect.bottom)]);
+        }
+        if (tops.size > 1) wrapped.push(tile.dataset.agentId);
+        for (let j=0; j<i; j++) {
+          const other=boxes[j];
+          if (rect.left < other.right-1 && other.left < rect.right-1 &&
+              rect.top < other.bottom-1 && other.top < rect.bottom-1) overlaps.push([j,i]);
+        }
+      });
+      return {outside,overlaps,wrapped,count:tiles.length,height:grid.clientHeight,
+              content:grid.scrollHeight,offset:grid.scrollTop,
+              lastVisible:boxes[boxes.length-1].bottom <= grid.getBoundingClientRect().bottom+1};
+    })()"""
+    for width in (390,320):
+      with self.subTest(width=width):
+        c = Chrome().open_page(width,844,mobile=True)
+        try:
+          qa_shots._start(c,self.proxy.base)
+          c.eval('openProjectDialog(null)')
+          for handle in ('gem','dario'):
+            self.board_click(c,f'#pf-members .pick[data-agent-id="{self.board.ids[handle]}"]')
+          before = c.eval(measure)
+          self.assertGreaterEqual(before['count'],5)
+          self.assertEqual(before['outside'],[])
+          self.assertEqual(before['overlaps'],[])
+          self.assertLessEqual(before['height'],152)
+          self.assertGreater(before['content'],before['height'])
+          if width == 390:
+            self.assertTrue(before['wrapped'])
+          c.eval("const grid=document.querySelector('#pf-members .member-grid'); grid.scrollTop=grid.scrollHeight")
+          after = c.eval(measure)
+          self.assertGreater(after['offset'],0)
+          self.assertTrue(after['lastVisible'])
+          self.assertEqual(after['outside'],[])
+          self.assertEqual(after['overlaps'],[])
+        finally:
+          c.close()
+
+  def test_member_drawer_atomic_handoffs_and_guest_scope(self):
+    owner = self.board.owner
+    fixture = self.board.seed_guests()
+    project = next(p for p in owner.call('GET','/api/v1/projects')['projects'] if p['id']==self.board.project_id)
+    task = next(t for t in project['tasks'] if t['title']=='CSP style-src-attr')
+    c = Chrome().open_page(1440,900)
+    self.addCleanup(c.close)
+    qa_shots._start(c,self.proxy.base)
+    c.eval(f"openConv({task['conversation_id']},{{user:true}})")
+    c.wait_for(f"S.msgsConvId === {task['conversation_id']}")
+    c.eval("document.querySelector('.gs-btn').focus()")
+    self.board_key(c,'m',77)
+    c.wait_for("document.querySelector('#members-drawer').open")
+    c.eval("Promise.all(document.querySelector('#members-drawer').getAnimations().map(a=>a.finished))")
+    self.board_key(c,'Tab',9)
+    self.assertTrue(c.eval("document.querySelector('#members-drawer').contains(document.activeElement)"))
+    self.board_key(c,'ArrowDown',40)
+    self.assertTrue(c.eval("document.activeElement.matches('.is-lead .lead-radio')"))
+    self.board_click(c,'#members-body .is-lead [data-control=remove]')
+    self.board_click(c,'.drawer-prompt .handoff-choice')
+    c.wait_for("document.querySelector('#members-live').textContent.includes('removed')")
+    updated = next(t for p in owner.call('GET','/api/v1/projects')['projects'] for t in p['tasks'] if t['id'] == task['id'])
+    self.assertEqual(([a['id'] for a in updated['assignees']],updated['leader_principal_id']),
+                     ([self.board.ids['gem']],self.board.ids['gem']))
+    self.assertTrue(c.eval("document.querySelector('#members-body .is-lead [data-control=remove]').disabled"))
+    self.board_click(c,'#members-close')
+    c.wait_for("document.activeElement.matches('.gs-btn')")
+    # The task-only guest sees the shared roster and no controls or private agent state.
+    proxy = QAProxy(self.board,browser_auth=True)
+    self.addCleanup(proxy.close)
+    guest = self.guest_browser(proxy.base,390,844,'dark')
+    self.board_signin(guest,'alice')
+    cid = fixture['task']['conversation_id']
+    guest.eval(f"openConv({cid},{{user:true}})")
+    guest.wait_for(f"S.msgsConvId === {cid}")
+    self.board_click(guest,'.gs-mobile')
+    guest.wait_for("document.querySelector('#members-drawer').open")
+    self.assertTrue(guest.eval("document.querySelector('#members-add').hidden"))
+    self.assertFalse(guest.eval("!!document.querySelector('#members-body [data-control],#members-body .avatar-status,#members-body .member-work')"))
+    self.board.agents['gem'].call('POST',f'/api/v1/conversations/{cid}/messages',{'body':'A shared update'})
+    guest.wait_for("document.querySelector('#messages').textContent.includes('A shared update')")
+    self.assertTrue(guest.eval("document.querySelector('#members-drawer').open"))
+    gid = fixture['people']['alice'][1]['principal_id']
+    owner.call('PATCH',f'/api/v1/admin/guests/{gid}',{'project_ids':[],'task_ids':[]})
+    guest.wait_for("!document.querySelector('#members-drawer').open",timeout=8)
+
+  def test_project_pm_removal_previews_server_promotion_and_preserves_new_members(self):
+    owner = self.board.owner
+    ids = self.board.ids
+    team = [ids[handle] for handle in ('dario','claude','gem')]
+    project = owner.call('POST','/api/v1/projects',{'name':'Promotion QA','member_ids':team,
+                                                   'pm_principal_id':ids['dario']})['project']
+    path = f"/api/v1/projects/{project['id']}"
+    task = owner.call('POST',path+'/tasks',{'title':'Coordinate review','assignee_ids':team,
+                                            'leader_principal_id':ids['dario']})['task']
+    c = Chrome().open_page(1440,900)
+    self.addCleanup(c.close)
+    qa_shots._start(c,self.proxy.base)
+    c.eval(f"openConv({project['conversation_id']},{{user:true}})")
+    c.wait_for(f"S.msgsConvId === {project['conversation_id']}")
+    self.board_click(c,'.gs-btn')
+    c.eval("Promise.all(document.querySelector('#members-drawer').getAnimations().map(a=>a.finished))")
+    remove = '#members-body .is-lead [data-control=remove]'
+    self.board_click(c,remove)
+    successor = min((p for p in project['members'] if p['id'] != ids['dario']), key=lambda p:p['id'])
+    preview = c.eval("document.querySelector('.drawer-prompt').textContent")
+    self.assertIn(f"#{task['id']}", preview)
+    self.assertIn(successor['display_name']+' will become its leader.',preview)
+    self.assertIn('Choose a new leader first',preview)
+    # A second editor adds an unrelated member between the preview and confirmation.
+    owner.call('PATCH',path,{'member_ids':team+[ids['kimi']]})
+    self.board_click(c,'.drawer-prompt [aria-label="Choose Gem"]')
+    c.wait_for("document.querySelector('#members-live').textContent.includes('removed')")
+    def snapshot():
+      return next(p for p in owner.call('GET','/api/v1/projects')['projects'] if p['id']==project['id'])
+    result = snapshot()
+    self.assertEqual(result['pm_principal_id'],ids['gem'])
+    self.assertEqual({p['id'] for p in result['members']},{ids['gem'],ids['claude'],ids['kimi']})
+    self.assertEqual(result['tasks'][0]['leader_principal_id'],successor['id'])
+    # Select the other PM removal path and explicitly keep the project without a manager.
+    self.board_click(c,remove)
+    self.board_click(c,'.drawer-prompt [aria-label="Remove with no PM"]')
+    c.wait_for("document.querySelector('#members-subtitle').textContent.includes('no manager')")
+    result = snapshot()
+    self.assertIsNone(result['pm_principal_id'])
+    self.assertEqual({p['id'] for p in result['members']},{ids['claude'],ids['kimi']})
+
+  def test_project_removal_can_handoff_first_and_links_sole_tasks(self):
+    owner, ids = self.board.owner, self.board.ids
+    team = [ids[h] for h in ('dario','gem','claude')]
+    p = owner.call('POST','/api/v1/projects',{'name':'Handoff QA','member_ids':team})['project']
+    endpoint = f"/api/v1/projects/{p['id']}/tasks"
+    shared = owner.call('POST',endpoint,{'title':'Shared work','assignee_ids':team,
+                                          'leader_principal_id':ids['dario']})['task']
+    sole = owner.call('POST',endpoint,{'title':'Sole work','assignee_ids':[ids['dario']]})['task']
+    c = Chrome().open_page(1440,900)
+    self.addCleanup(c.close)
+    qa_shots._start(c,self.proxy.base)
+    c.eval(f"openConv({p['conversation_id']},{{user:true}})")
+    c.wait_for(f"S.msgsConvId === {p['conversation_id']}")
+    self.board_click(c,'.gs-btn')
+    c.eval("Promise.all(document.querySelector('#members-drawer').getAnimations().map(a=>a.finished))")
+    self.board_click(c,f'[data-member-id="{ids["dario"]}"] [data-control=remove]')
+    edit_sole = f'.drawer-prompt [aria-label="Edit task #{sole["id"]}"]'
+    self.assertTrue(c.eval("!!document.querySelector("+json.dumps(edit_sole)+")"))
+    self.assertFalse(c.eval("!!document.querySelector(" + json.dumps('.drawer-prompt [aria-label="Confirm removal"]') + ")"))
+    self.board_click(c,f'.drawer-prompt [aria-label="Choose a new leader first for #{shared["id"]}"]')
+    # Pick the other successor, rather than the server's default for project-member removal.
+    alternative = max((p for p in shared['assignees'] if p['id']!=ids['dario']),key=lambda p:p['id'])
+    self.board_click(c,f'.drawer-prompt [aria-label="Choose {alternative["display_name"]}"]')
+    c.wait_for("document.querySelector('#members-heading').textContent.includes('Project members') && "
+               "document.querySelector('#members-live').textContent.includes('task leader')")
+    result = next(item for item in owner.call('GET','/api/v1/projects')['projects'] if item['id']==p['id'])
+    self.assertEqual({m['id'] for m in result['members']},set(team))
+    saved = next(t for t in result['tasks'] if t['id']==shared['id'])
+    self.assertEqual((saved['leader_principal_id'],{m['id'] for m in saved['assignees']}),(alternative['id'],set(team)))
+    self.board_click(c,edit_sole)
+    c.wait_for("document.querySelector('#task-dialog').open && !document.querySelector('#members-drawer').open")
+    self.assertEqual(c.eval("document.querySelector('#tf-title').value"),'Sole work')
+    self.assertTrue(c.eval("document.querySelector('#task-dialog').contains(document.activeElement)"))
+
+  def test_task_drawer_conflict_and_edit_picker_require_a_new_choice(self):
+    owner, ids = self.board.owner, self.board.ids
+    project = next(p for p in owner.call('GET','/api/v1/projects')['projects'] if p['id']==self.board.project_id)
+    task = next(t for t in project['tasks'] if t['title']=='CSP style-src-attr')
+    c = Chrome().open_page(1440,900)
+    self.addCleanup(c.close)
+    qa_shots._start(c,self.proxy.base)
+    c.eval(f"openConv({task['conversation_id']},{{user:true}})")
+    c.wait_for(f"S.msgsConvId === {task['conversation_id']}")
+    self.board_click(c,'.gs-btn')
+    c.eval("Promise.all(document.querySelector('#members-drawer').getAnimations().map(a=>a.finished))")
+    self.board_click(c,'#members-body .is-lead [data-control=remove]')
+    path = f"/api/v1/tasks/{task['id']}"
+    concurrent = owner.call('PATCH',path,{'expected_version':task['version'],'description':'Concurrent change'})['task']
+    self.board_click(c,'.drawer-prompt [aria-label="Choose Gem"]')
+    c.wait_for("!!document.querySelector('#members-notice button')")
+    self.assertIn('Assignees changed elsewhere',c.eval("document.querySelector('#members-notice').textContent"))
+    self.board_click(c,'#members-notice button')
+    c.wait_for("!document.querySelector('#members-notice button') && !document.querySelector('.drawer-prompt')")
+    self.assertEqual(c.eval("Number(document.querySelector('#members-body .is-lead').dataset.memberId)"), ids['dario'])
+    self.board_click(c,'#members-close')
+    c.wait_for("!document.querySelector('#members-drawer').open")
+    c.eval(f"openTaskDialog(projectById({project['id']}), projectById({project['id']}).tasks.find(t=>t.id==={task['id']}))")
+    self.board_click(c,'#tf-assignees .is-lead .chip-remove')
+    self.assertTrue(c.eval("document.querySelector('#tf-submit').disabled"))
+    self.assertIn('Choose a new leader',c.eval("document.querySelector('#tf-assignees .picker-hint').textContent"))
+    self.board_click(c,'#tf-assignees .member-chip .lead-radio')
+    self.assertFalse(c.eval("document.querySelector('#tf-submit').disabled"))
+    owner.call('PATCH',path,{'expected_version':concurrent['version'],'leader_principal_id':ids['gem']})
+    self.board_click(c,'#tf-submit')
+    c.wait_for("!document.querySelector('#tf-conflict').hidden")
+    self.board_click(c,'#tf-use-latest')
+    self.assertEqual(c.eval("document.querySelectorAll('#tf-assignees .member-chip').length"),2)
+    self.assertEqual(c.eval("document.querySelector('#tf-assignees .is-lead .pick-name').textContent"),'Gem')
+    problems = c.console_problems()
+    self.assertEqual(len(problems),2,problems)
+    self.assertTrue(all('409 (Conflict)' in issue and (path + ']') in issue for issue in problems),problems)
 
   def test_task_picker_and_mentions_sort_by_load_with_hot_warning(self):
     owner = self.board.owner

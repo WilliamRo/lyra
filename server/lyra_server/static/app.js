@@ -844,6 +844,7 @@ async function loadBoard(passive = false) {
   if (dismissedBeforeRead) reconcileQuotaDismissals(board, dismissedBeforeRead);
   favorites.snapshot(board.favorites);
   if (MOD.av && MOD.av.setRoleBadges) MOD.av.setRoleBadges(board.role_badges);
+  renderMembers();
   if (S.lastEventId == null && board.last_event_id != null) S.lastEventId = String(board.last_event_id);
   return true;
 }
@@ -855,6 +856,7 @@ async function loadConvs(passive = false) {
   if (seq <= v.committed) return false;
   v.committed = seq;
   S.convs = r.conversations || [];
+  renderMembers();
   if (S.questionKeys != null) syncConvOpenQuestions();
   if (isGuest()) {
     const allowed = new Set(S.convs.map(c => c.id));
@@ -1185,9 +1187,10 @@ function onEvent(type, ev) {
       scheduleQuestions(d);
       break;
     case 'reaction': onReactionEvent(d); break;           // one message's pills; the board is unchanged
-    case 'project': invalidate({ board: true }); historyEvent(d); break;   // cards, and an open task timeline
+    case 'project': memberProjectRevision++; invalidate({ board: true }); historyEvent(d); break;   // cards, and an open task timeline
     case 'conversation': invalidate({ convs: true }); break;
     case 'guest_scope':
+      refreshDrawerGuests();
       invalidate({ convs: true });
       if (!isGuest() && currentTab() === 'guests') window.LyraGuestAdmin.refresh();
       break;
@@ -2599,7 +2602,11 @@ function openAgentMenu(ev, a, anchor) {
       onclick: () => { leave(); openWith(a); } }, h('span', { class: 'ctx-label', text: `Message ${a.display_name}` })));
   // Escape returns focus to what opened the menu: its nearest focusable (a message row, a project card), else its
   // header region (a chat or project header, focusable by script only). The agent's card is the last fallback.
-  let back = anchor && anchor.closest('button, a[href], input, select, textarea, [tabindex]');
+  let back = anchor?.closest('.drawer-row')?.querySelector('.lead-radio') ||
+    anchor?.closest('button, a[href], input, select, textarea, [tabindex]');
+  // The group pill now wraps the avatars. Escape from an avatar's menu still returns to the
+  // stable chat header when a live update has already rebuilt its children.
+  if (back?.matches('#conv-header [aria-controls="members-drawer"]')) back = null;
   if (anchor && !back) {
     back = anchor.closest('#conv-header, .proj-head, dialog');
     if (back && !back.hasAttribute('tabindex')) back.setAttribute('tabindex', '-1');
@@ -3477,6 +3484,9 @@ function renderGroupSection(menu, c) {
   const g = c.kind === 'project' ? convGroupsNow() : null;
   const node = g ? g.groupTree.concat(Object.values(g.pinnedTasks)).find((n) => n.conv.id === c.id && n.project && n.total) : null;
   const items = [];
+  if (p && B.isGroup(c)) items.push(h('button', { type:'button', role:'menuitem', class:'ctx-item', 'data-act':'members',
+    onclick:() => { closeConvMenu(false); openMembers(c.id, document.querySelector('.conv-row[data-conv-id="' + c.id + '"] .conv-main')); } },
+    h('span', {class:'ctx-label', text:'Members and roles…'})));
   if (node) {
     const open = projectExpanded(node);
     items.push(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'expand',
@@ -4411,6 +4421,7 @@ function searchToggle() {
 }
 
 function renderThreadHeader() {
+  const focusedGroup = document.activeElement?.closest('#conv-header [aria-controls="members-drawer"]')?.dataset.convId;
   const head = clear($('conv-header'));
   head.className = 'conv-header';
   const back = h('button', { type: 'button', class: 'conv-back quiet', 'aria-label': 'Back to conversations',
@@ -4435,19 +4446,16 @@ function renderThreadHeader() {
     const where = kind === 'task'
       ? [g.project ? `Task in ${g.project.name}` : 'Task chat', g.leader ? `led by ${g.leader.display_name}` : 'no leader']
       : ['Project chat', g.leader ? `managed by ${g.leader.display_name}` : 'no manager'];
-    const members = isGuest() && S.board?.owner
-      ? [Object.assign({kind: 'owner'}, S.board.owner), ...g.members] : g.members;
-    const memberNames = members.map(m => m.display_name + (m.kind === 'owner' ? ' (owner)' : '')).join(', ');
+    const title = h('span', { class: 'who-name' }, h('span', { text: convTitle(S.conv) }),
+      h('span', { class: 'tag-group is-' + kind, text: groupKindLabel(kind) }),
+      g.task ? h('span', { class: 'pill ' + taskStatusCls(g.task.status), text: stateLabel(TASK_STATES, g.task.status) }) : null);
+    const face = kind === 'project' ? projectAvatar(g.project || convProject(S.conv), 'md') : groupTile(kind);
+    const triggers = drawerTriggers(S.conv, g, face, title, where.join(', ') + ', ' + n + (n === 1 ? ' member' : ' members'), n);
     head.classList.add('is-group');
-    head.append(kind === 'project' ? projectAvatar(g.project || convProject(S.conv), 'md') : groupTile(kind),
-      h('div', { class: 'conv-who' },
-        h('div', { class: 'who-name' }, h('span', { text: convTitle(S.conv) }),
-          h('span', { class: 'tag-group is-' + kind, text: groupKindLabel(kind) }),
-          g.task ? h('span', { class: 'pill ' + taskStatusCls(g.task.status), text: stateLabel(TASK_STATES, g.task.status) }) : null),
-        h('div', { class: 'who-sub', text: `${where.join(', ')}, ${n} member${n === 1 ? '' : 's'}` })),
-      ...(!isGuest() ? [notificationSelect(S.conv)] : []),
-      ...(MOD.av ? [h('span', { class: 'group-stack', 'data-tip': memberNames }, avatarStack(members, 'sm'))] : []),
-      searchToggle());
+    head.append(...triggers.title, ...(!isGuest() ? [notificationSelect(S.conv)] : []), triggers.pill, searchToggle());
+    if (focusedGroup === String(S.conv.id)) {
+      [...head.querySelectorAll('[aria-controls="members-drawer"]')].find(el=>el.getClientRects().length)?.focus({preventScroll:true});
+    }
     return;
   }
   const a = recipientAgent();
@@ -6249,27 +6257,6 @@ function loadBadges(agent) {
   return h('span', { class: 'load-badges' }, ...chips);
 }
 
-function memberChecks(root, people, selected, locked, opts) {
-  clear(root);
-  const o = opts || {};
-  const items = o.showLoad ? B.sortByLoad(people, (p) => agentById(p.id) || p) : people;
-  if (!items.length) root.append(h('p', { class: 'list-empty', text: 'No eligible agents.' }));
-  for (const p of items) {
-    const id = `${root.id}-${p.id}`;
-    const agent = o.showLoad ? (agentById(p.id) || p) : null;
-    const info = agent ? B.agentLoad(agent) : null;
-    root.append(h('label', {
-      class: 'pick', for: id,
-      'data-agent-id': String(p.id),
-      'data-load-hot': info && info.hot ? '1' : '0',
-    },
-    h('input', { type: 'checkbox', id, value: p.id, checked: selected.includes(p.id), disabled: locked === p.id }),
-    avatar(p, 'xs'),
-    h('span', { class: 'pick-name', text: p.display_name }),
-    agent ? loadBadges(agent) : null));
-  }
-}
-
 let editingProject = null;
 let editingTask = null;
 let editingTaskVersion = null;      // the version the owner opened; a newer one on the server is a conflict
@@ -6287,17 +6274,7 @@ function openProjectDialog(p) {
   PROJECT_STATES.forEach(([k, label]) => statusSel.append(h('option', { value: k, selected: (p ? p.status : 'active') === k, text: label })));
   statusSel.disabled = !p;
   const agents = (S.board.agents || []).filter((a) => a.status === 'admitted');
-  const pm = clear($('pf-pm'));
-  pm.append(h('option', { value: '', text: 'No manager' }));
-  agents.forEach((a) => pm.append(h('option', { value: a.id, selected: p && p.pm_principal_id === a.id, text: a.display_name })));
-  const selected = p ? p.members.map((m) => m.id) : [];
-  const paint = () => memberChecks($('pf-members'), agents, selected.concat(pm.value ? [Number(pm.value)] : []),
-    pm.value ? Number(pm.value) : null);
-  pm.onchange = () => {
-    selected.splice(0, selected.length, ...Array.from($('pf-members').querySelectorAll('input:checked')).map((i) => Number(i.value)));
-    paint();
-  };
-  paint();
+  setMemberPicker('pf-members', agents, p?.members || [], p?.pm_principal_id, false);
   paintProjectAvatarRow();
   $('pf-error').textContent = '';
   $('project-dialog').showModal();
@@ -6338,15 +6315,22 @@ $('avatar-dialog').addEventListener('close', () => {
 
 $('project-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
-  const pm = $('pf-pm').value ? Number($('pf-pm').value) : null;
-  const ids = Array.from($('pf-members').querySelectorAll('input:checked')).map((i) => Number(i.value));
-  if (pm && !ids.includes(pm)) ids.push(pm);
+  const { ids, lead } = memberPickers.get('pf-members');
   const body = { name: $('pf-name').value.trim(), description: $('pf-desc').value.trim() || null,
-    pm_principal_id: pm, member_ids: ids };
+    pm_principal_id: lead, member_ids: ids.slice() };
   if (!body.name) { $('pf-error').textContent = 'Enter a project name.'; return; }
   try {
     let r;
-    if (editingProject) r = await api('PATCH', `/api/v1/projects/${editingProject.id}`, Object.assign(body, { status: $('pf-status').value }));
+    if (editingProject) {
+      const latest = await freshMemberProject(editingProject.id);
+      const before = editingProject.members.map(m => m.id);
+      body.member_ids = latest.members.map(m => m.id).filter(id => !before.includes(id) || ids.includes(id));
+      for (const id of ids) if (!before.includes(id) && !body.member_ids.includes(id)) body.member_ids.push(id);
+      if (lead === editingProject.pm_principal_id && latest.pm_principal_id !== lead) {
+        body.pm_principal_id = body.member_ids.includes(latest.pm_principal_id) ? latest.pm_principal_id : null;
+      }
+      r = await api('PATCH', `/api/v1/projects/${editingProject.id}`, Object.assign(body, { status: $('pf-status').value }));
+    }
     else r = await api('POST', '/api/v1/projects', body);
     $('project-dialog').close();
     S.view.activeProjectId = r.project.id;
@@ -6384,8 +6368,7 @@ function openTaskDialog(p, t, preset) {
   $('tf-blocked').value = t && t.blocked_reason ? t.blocked_reason : '';
   syncBlockedField();
   // Assignees come strictly from the project's members (spec 8.3); the leader from the assignees.
-  memberChecks($('tf-assignees'), p.members, t ? t.assignees.map((a) => a.id) : [], null, { showLoad: true });
-  syncLeaderOptions(t ? taskLeaderId(t) : null);
+  setMemberPicker('tf-assignees', p.members, t?.assignees || [], t ? taskLeaderId(t) : null, !!t);
   $('tf-error').textContent = '';
   $('task-dialog').showModal();
   if (preset && preset.status === 'blocked') $('tf-blocked').focus(); else $('tf-title').focus();
@@ -6393,33 +6376,14 @@ function openTaskDialog(p, t, preset) {
 
 $('tf-status').addEventListener('change', syncBlockedField);
 
-// Task leader: one of the checked assignees. Without a choice the server picks the lowest id,
-// so the form shows that default instead of an empty option.
-function syncLeaderOptions(preferred) {
-  const sel = $('tf-leader');
-  const checked = Array.from($('tf-assignees').querySelectorAll('input:checked')).map((i) => Number(i.value));
-  const people = ((taskProject && taskProject.members) || []).filter((m) => checked.includes(m.id));
-  const keep = preferred != null ? preferred : (sel.value ? Number(sel.value) : null);
-  clear(sel);
-  if (!people.length) {
-    sel.append(h('option', { value: '', text: 'Choose assignees first' }));
-    sel.disabled = true;
-    return;
-  }
-  sel.disabled = false;
-  const want = people.some((m) => m.id === keep) ? keep : Math.min(...people.map((m) => m.id));
-  people.forEach((m) => sel.append(h('option', { value: m.id, selected: m.id === want,
-    text: m.display_name + (B.roleTag(m.role) ? ` (${B.roleTag(m.role).text})` : '') })));
-}
-$('tf-assignees').addEventListener('change', () => syncLeaderOptions(null));
-
 $('task-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
-  const ids = Array.from($('tf-assignees').querySelectorAll('input:checked')).map((i) => Number(i.value));
+  const { ids, lead } = memberPickers.get('tf-assignees');
   if (!ids.length) { $('tf-error').textContent = 'Select at least one project member.'; return; }
+  if (lead == null || !ids.includes(lead)) { $('tf-error').textContent = 'Choose a new leader'; return; }
   const body = { title: $('tf-title').value.trim(), description: $('tf-desc').value.trim() || null,
     status: $('tf-status').value, priority: Number($('tf-priority').value), assignee_ids: ids,
-    leader_principal_id: $('tf-leader').value ? Number($('tf-leader').value) : null };
+    leader_principal_id: lead };
   if (!body.title) { $('tf-error').textContent = 'Enter a task title.'; return; }
   if (body.status === 'blocked') body.blocked_reason = $('tf-blocked').value.trim() || null;
   const seq = taskDialogSeq;
@@ -6729,9 +6693,8 @@ $('tf-use-latest').addEventListener('click', () => {
   $('tf-priority').value = String(Math.max(0, Math.min(3, t.priority)));
   $('tf-blocked').value = t.blocked_reason || '';
   syncBlockedField();
-  const ids = t.assignees.map((a) => a.id);
-  $('tf-assignees').querySelectorAll('input[type="checkbox"]').forEach((i) => { i.checked = ids.includes(Number(i.value)); });
-  syncLeaderOptions(taskLeaderId(t));
+  taskProject = projectById(taskProject.id) || taskProject;
+  setMemberPicker('tf-assignees', taskProject.members, t.assignees, taskLeaderId(t), true);
   $('tf-conflict').hidden = true;
   $('tf-submit').textContent = 'Save task';
   conflictTask = null;
@@ -8113,7 +8076,9 @@ document.addEventListener('keydown', (ev) => {
     return;
   }
   if (isTyping(ev.target) || ev.ctrlKey || ev.metaKey || ev.altKey) return;
-  if (key === '/') {
+  if (key.toLowerCase() === 'm' && currentTab() === 'chats' && S.conv && B.isGroup(S.conv)) {
+    ev.preventDefault(); openMembers(S.conv.id, [...$('conv-header').querySelectorAll('[aria-controls="members-drawer"]')].find(b=>b.getClientRects().length));
+  } else if (key === '/') {
     if (!$('composer').hidden) { ev.preventDefault(); setTab('chats'); $('compose-body').focus(); }
   } else if (key === '?') {
     ev.preventDefault();
@@ -8167,6 +8132,7 @@ if (MOD.brand) {
   ['anthropic', 'openai', 'google', 'moonshot'].forEach((p) => row.append(MOD.brand.provider(p, 18)));
 }
 
+initMemberDrawer();
 loadView();
 applyTheme();
 applySidebar();
