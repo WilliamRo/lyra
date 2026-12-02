@@ -1,0 +1,84 @@
+"""Recognize encoded bundles and large unified diffs in shared chat messages."""
+
+import base64
+import binascii
+import re
+
+
+BASE64_RUN = re.compile(r'[A-Za-z0-9+/=]+(?:\n[A-Za-z0-9+/=]+)*')
+FENCE = re.compile(r'^( {0,3})(`{3,}|~{3,})([^`~]*)$')
+BASE64_LIMIT = 2000
+DIFF_LIMIT = 200
+BUNDLE_HEADER = re.compile(rb'(?m)^# v[23] git bundle\r?$')
+HUNK_HEADER = re.compile(r'^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@')
+DIFF_METADATA = ('index ', 'old mode ', 'new mode ', 'deleted file mode ', 'new file mode ',
+                 'similarity index ', 'dissimilarity index ', 'rename from ', 'rename to ',
+                 'copy from ', 'copy to ', '--- ', '+++ ')
+GROUP_DUMP_HINT = ('Send bundles or patches by direct message; '
+                   'post only the commit, SHA-256 and test results here.')
+
+
+def _encoded_dump(token):
+  if len(token) >= BASE64_LIMIT:
+    return True
+  if len(token) < 6:  # A base64 encoding of the four-byte PACK signature needs six characters.
+    return False
+  try:
+    data = base64.b64decode(token + '=' * (-len(token) % 4), validate=True)
+  except binascii.Error:
+    return False
+  return bool(BUNDLE_HEADER.search(data) or data.startswith(b'PACK') or b'PACK\x00' in data)
+
+
+def _chat_lines(body):
+  # Ignore fence labels and remove only the Markdown fence's own indentation.
+  lines = []
+  fence = ''
+  indent = 0
+  for line in body.splitlines():
+    match = FENCE.fullmatch(line)
+    if match and not fence:
+      spaces, fence, _ = match.groups()
+      indent = len(spaces)
+      lines.append('')
+    elif match and match[2].startswith(fence) and not match[3].strip():
+      fence = ''
+      indent = 0
+      lines.append('')
+    else:
+      lines.append(line[min(indent, len(line) - len(line.lstrip(' '))):] if indent else line)
+  return lines
+
+
+def _has_encoded_dump(lines):
+  for match in BASE64_RUN.finditer('\n'.join(lines)):
+    run = match[0]
+    if _encoded_dump(run.replace('\n', '')):
+      return True
+    # An adjacent word may join a short encoded signature across a line boundary.
+    if '\n' in run and any(_encoded_dump(part) for part in run.split('\n')):
+      return True
+  return False
+
+
+def _has_large_diff(lines):
+  count = 0
+  for i, line in enumerate(lines):
+    file_pair = line.startswith('--- ') and i + 1 < len(lines) and lines[i+1].startswith('+++ ')
+    if line.startswith('diff --git ') or file_pair or HUNK_HEADER.match(line):
+      count += 1
+    elif count and (line.startswith((' ', '+', '-', '\\ No newline at end of file'))
+                    or line.startswith(DIFF_METADATA)):
+      count += 1
+    else:
+      count = 0
+    if count > DIFF_LIMIT:
+      return True
+  return False
+
+
+def contains_group_dump(body):
+  lines = _chat_lines(body)
+  return (any(line.strip() in ('# v2 git bundle', '# v3 git bundle') or line.startswith('PACK\x00')
+              for line in lines)
+          or _has_encoded_dump(lines) or _has_large_diff(lines))

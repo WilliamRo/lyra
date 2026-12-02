@@ -14,6 +14,7 @@ from .attachments import attachment_view
 from .db import dumps, loads
 from .events import ApiError
 from .guests import GUEST_CHATS, guest_chat_allowed
+from .message_dumps import GROUP_DUMP_HINT, contains_group_dump
 from .registry import HANDLE_RE, progress_left_over
 
 
@@ -239,8 +240,6 @@ class MessagingMixin:
     ids = self.validate_attachment_ids(attachment_ids)
     if not body.strip() and not ids:
       raise ApiError(422, 'empty_body', 'message body is empty')
-    if len(body) > self.settings.max_message_chars:
-      raise ApiError(413, 'body_too_long', 'message is too long')
     client_msg_id = (str(client_msg_id)[:64] if client_msg_id else None)
     cs_at = (float(client_sent_at) if type(client_sent_at) in (int, float)
              and math.isfinite(client_sent_at) and client_sent_at > 0 else None)
@@ -293,15 +292,20 @@ class MessagingMixin:
       if sender['kind'] == 'owner' and conv['kind'] == 'agent_agent':
         raise ApiError(403, 'read_only', 'agent-to-agent conversations are read-only for the owner')
 
-      if conv['kind'] in ('project', 'task'):
-        if client_msg_id:
-          dup = c.execute('SELECT * FROM messages WHERE sender_id=? AND client_msg_id=?',
-                          (sender['id'], client_msg_id)).fetchone()
-          if dup:
-            if dup['body'] != body or dup['conversation_id'] != conv['id'] or dup['reply_to_id'] != reply_to_id:
-              raise ApiError(409, 'client_msg_id_conflict',
-                             'client_msg_id already used with different message content')
-            return {'message': self.message_view(dup['id'], c=c), 'duplicate': True}
+      group_chat = conv['kind'] in ('project', 'task')
+      if group_chat and client_msg_id:
+        dup = c.execute('SELECT * FROM messages WHERE sender_id=? AND client_msg_id=?',
+                        (sender['id'], client_msg_id)).fetchone()
+        if dup:
+          if dup['body'] != body or dup['conversation_id'] != conv['id'] or dup['reply_to_id'] != reply_to_id:
+            raise ApiError(409, 'client_msg_id_conflict',
+                           'client_msg_id already used with different message content')
+          return {'message': self.message_view(dup['id'], c=c), 'duplicate': True}
+      if group_chat and contains_group_dump(body):
+        raise ApiError(422, 'dump_in_group_chat', GROUP_DUMP_HINT)
+      if len(body) > self.settings.max_message_chars:
+        raise ApiError(413, 'body_too_long', 'message is too long')
+      if group_chat:
         mode = (mode or 'queue').lower()
         if mode not in PRIORITY:
           raise ApiError(422, 'bad_mode', 'mode must be queue or jump')

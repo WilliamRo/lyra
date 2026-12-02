@@ -2,8 +2,10 @@
 # test_integration.py: Real server + real lyra-link connector code, no Claude.
 # =============================================================================
 
+import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -38,6 +40,20 @@ class ConnectorRoundTrip(ServerCase):
 
   def tearDown(self):
     os.environ.pop('LYRA_LINK_STATE_DIR', None)
+
+  def test_connector_prints_group_dump_hint_verbatim(self):
+    owner = self.owner()
+    _, invite = owner.call('POST', '/api/v1/admin/invites', {'display_name':'Guard','handle':'guard-cli'})
+    joined = link.join('guard-cli', self.base, invite['code'], script=__file__, link_session=False)
+    project = owner.call('POST', '/api/v1/projects', {'name':'CLI errors',
+                         'member_ids':[joined['principal']['id']]})[1]['project']
+    path = f"/api/v1/conversations/{project['conversation_id']}/messages"
+    mid = owner.call('POST', path, {'body':'Send a short summary.'})[1]['message']['id']
+    run = subprocess.run([sys.executable, '-B', str(CONNECTOR / 'lyra_link.py'), 'reply', 'guard-cli',
+                          '--to', str(mid), '--stdin'], input='A'*2000, capture_output=True, text=True)
+    self.assertEqual(run.returncode, 1)
+    self.assertEqual(json.loads(run.stdout), {'status':422, 'error':'dump_in_group_chat',
+      'message':'Send bundles or patches by direct message; post only the commit, SHA-256 and test results here.'})
 
   def test_checkin_progress_and_reply_through_connector(self):
     owner = self.owner()

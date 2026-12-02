@@ -4,6 +4,7 @@
 # =============================================================================
 
 import ast
+import base64
 import fnmatch
 import hashlib
 import http.cookiejar
@@ -4176,6 +4177,80 @@ class GroupChatGuardTests(ServerCase):
     self.assertEqual((st, body['error']), (429, 'group_loop_limited'))
     self.assertEqual(o.call('POST', path2, {'body': 'go on'})[0], 200)
     self.assertEqual(a.call('POST', path2, {'body': 'three'})[0], 200)
+
+
+class GroupDumpTests(ServerCase):
+
+  def test_group_dump_policy_on_send_reply_and_dm(self):
+    owner = self.owner()
+    first = self.agent(owner, 'dump-reader')
+    peer = self.agent(owner, 'dump-peer')
+    outsider = self.agent(owner, 'dump-outsider')
+    proj = owner.call('POST', '/api/v1/projects', {'name':'Shared notes', 'member_ids':[first.pid]})[1]['project']
+    task = owner.call('POST', f"/api/v1/projects/{proj['id']}/tasks",
+                      {'title':'Handoff', 'assignee_ids':[first.pid]})[1]['task']
+    def encode(data):
+      return base64.b64encode(data).decode('ascii')
+    diff = ['--- a/a', '+++ b/a', '@@ -1 +1,198 @@', '-old'] + ['+new'] * 197
+    short_bundle = encode(b'# v3 git bundle\n\nrefs/heads/demo\n')
+    dumps = {
+      'single line': 'a' * 2000,
+      'wrapped fence': '~~~text\r\n' + ('A' * 50 + '\r\n') * 40 + '~~~',
+      'inline wrapped': 'Review: ' + 'A' * 1000 + '\n' + 'B' * 1000 + '.',
+      'indented fence': '  ~~~text\n' + ('  ' + 'A' * 80 + '\n') * 25 + '  ~~~',
+      'bare wrapped': '\n'.join(['AB+/' * 25] * 20),
+      'inline': 'Payload: ' + 'z' * 2000 + '.',
+      'v2 header': '# v2 git bundle\n',
+      'v3 header': 'Handoff\n# v3 git bundle\n',
+      'encoded header': short_bundle[:13] + '\n' + short_bundle[13:],
+      'encoded pack': encode(b'PACK\x00\x00\x00\x02'),
+      'embedded pack': encode(b'partial prefix\nPACK\x00\x00\x00\x03'),
+      'unified diff': '\n'.join(diff),
+    }
+    allowed = ['a' * 1999, 'commit ' + 'a' * 64, '~~~py\nprint("hello")\n~~~',
+               'This is a normal project status update. ' * 120,
+               ('one two three\n' * 240), '\n'.join(diff[:-1]),
+               'We discussed the # v2 git bundle format and the PACK signature.',
+               'B' * 1100 + ' ' + 'C' * 1100, 'B' * 1100 + ' \n' + 'C' * 1100,
+               '~~~base64\n' + 'A' * 1999 + '\n~~~']
+    hint = 'Send bundles or patches by direct message; post only the commit, SHA-256 and test results here.'
+    for group in (proj, task):
+      path = f"/api/v1/conversations/{group['conversation_id']}/messages"
+      mid = owner.call('POST', path, {'body':'Please review.'})[1]['message']['id']
+      answer = f'/api/v1/messages/{mid}/reply'
+      last_event = self.app.events.latest_id()
+      for name, body in dumps.items():
+        for endpoint, caller in ((path, owner), (answer, first)):
+          with self.subTest(kind=group['conversation_id'], route=endpoint, pattern=name):
+            status, result = caller.call('POST', endpoint, {'body':body})
+            self.assertEqual((status, result.get('error'), result.get('message')), (422, 'dump_in_group_chat', hint))
+      self.assertEqual(self.app.events.latest_id(), last_event)
+      self.assertEqual(outsider.call('POST', path, {'body':dumps['single line']})[0], 403)
+      for body in allowed:
+        self.assertEqual(owner.call('POST', path, {'body':body})[0], 200)
+      self.assertEqual(owner.call('POST', path, {'body':'Z' * 17000})[1]['error'], 'dump_in_group_chat')
+
+    for sender, dest in ((owner, first), (first, peer)):
+      for name, body in dumps.items():
+        with self.subTest(dm=dest.pid, pattern=name):
+          status, result = sender.call('POST', '/api/v1/messages', {'to':dest.pid, 'body':body})
+          self.assertEqual(status, 200, result.get('error'))
+          self.assertEqual(result['message']['body'], body)
+      mid = result['message']['id']
+      self.assertEqual(dest.call('POST', f'/api/v1/messages/{mid}/reply', {'body':short_bundle})[0], 200)
+      self.assertEqual(sender.call('POST', '/api/v1/messages', {'to':dest.pid, 'body':'Z'*17000})[0], 413)
+
+  def test_historical_duplicate_is_returned_without_reposting(self):
+    owner = self.owner()
+    project = owner.call('POST', '/api/v1/projects', {'name':'Historical messages'})[1]['project']
+    path = f"/api/v1/conversations/{project['conversation_id']}/messages"
+    payload = {'body':'Z'*2000, 'client_msg_id':'pre-guard'}
+    with mock.patch('lyra_server.messaging.contains_group_dump', return_value=False):
+      message = owner.call('POST', path, payload)[1]['message']
+    event = self.app.events.latest_id()
+    status, result = owner.call('POST', path, payload)
+    self.assertEqual((status, result['duplicate'], result['message']['id']), (200, True, message['id']))
+    self.assertEqual(self.app.events.latest_id(), event)
 
 
 class CurrentWorkTests(ServerCase):
