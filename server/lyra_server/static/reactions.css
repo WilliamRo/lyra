@@ -35,12 +35,12 @@
   .rx-row { gap: .75rem .45rem; margin: .5rem 0 .45rem; }    /* clear of the footer's buttons below */
   .rx-pill { position: relative; min-height: 32px; padding: 0 .65rem; }
   .rx-pill::after { content: ""; position: absolute; inset: -7px -4px; }   /* padding box + 1 px border: 6 px out */
-  .msg-tool { width: 44px; height: 44px; }
 }
 
 /* Touch screens: a tap opens the actions as a row at the foot of that bubble (nothing floats over the
    text, and nothing takes room until the tap). */
 @media (hover: none), (pointer: coarse) {
+  .msg-tool { width: 44px; height: 44px; }
   .msg-tools { position: static; display: none; width: max-content; margin: .35rem 0 0 auto; padding: 2px;
     opacity: 1; pointer-events: auto; box-shadow: none; transition: none; }
   .msg:not(.mine) > .bubble > .msg-tools { margin-left: 0; }

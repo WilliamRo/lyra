@@ -256,6 +256,59 @@ class WiredBoardTests(unittest.TestCase):
     c.eval("point(one, 'pointerdown')")
     self.assertTrue(c.eval("tip.hidden"))
 
+  def test_message_toolbar_clears_text_on_hover_and_keeps_touch_targets(self):
+    for width, touch in ((390, False), (600, False), (959, False), (1440, False), (390, True), (1440, True)):
+      with self.subTest(width=width, touch=touch):
+        c = Chrome().open_page(width, 844, mobile=touch)
+        try:
+          qa_shots._start(c, self.proxy.base)
+          self.open_chat(c, 'Dario')
+          c.eval("""const body = () => [...document.querySelectorAll('#messages .msg-body')]
+            .find(el => el.textContent.includes('wire the board and post screenshots'));
+            const tools = () => body().closest('.bubble').querySelector('.msg-tools')""")
+          c.wait_for("!!body()")
+          media = '(pointer: coarse)' if touch else '(pointer: fine) and (hover: hover)'
+          self.assertTrue(c.eval(f"innerWidth === {width} && matchMedia('{media}').matches"))
+          point = c.eval("""(() => {
+            body().scrollIntoView({block: 'center', behavior: 'instant'});
+            const r = body().getBoundingClientRect();
+            return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+          })()""")
+          if touch:
+            c.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [point]})
+            c.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+          else:
+            c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', **point})
+          for theme in ('light', 'dark'):
+            with self.subTest(theme=theme):
+              c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
+              c.wait_for(f"matchMedia('(prefers-color-scheme: {theme})').matches && tools().offsetHeight > 0"
+                         " && getComputedStyle(tools()).opacity === '1'")
+              box = c.eval("""(() => {
+                const bar = tools(), rect = bar.getBoundingClientRect();
+                const range = document.createRange();
+                range.selectNodeContents(document.createTreeWalker(body(), NodeFilter.SHOW_TEXT).nextNode());
+                const lines = range.getClientRects();
+                return {height: rect.height, top: rect.top, bottom: rect.bottom,
+                  firstLine: lines[0].top, lastLine: lines[lines.length - 1].bottom,
+                  position: getComputedStyle(bar).position,
+                  targets: [...bar.querySelectorAll('.msg-tool')].map(el => [el.offsetWidth, el.offsetHeight]),
+                  overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth};
+              })()""")
+              self.assertEqual(box['overflow'], 0)
+              self.assertEqual(c.console_problems(), [])
+              if touch:
+                self.assertEqual(box['position'], 'static')
+                self.assertGreaterEqual(box['top'], box['lastLine'])
+                self.assertTrue(box['targets'])
+                self.assertEqual(set(map(tuple, box['targets'])), {(44, 44)})
+              else:
+                self.assertEqual(box['position'], 'absolute')
+                self.assertLessEqual(box['bottom'], box['firstLine'], box)
+                self.assertLessEqual(box['height'], 34)
+        finally:
+          c.close()
+
   def test_tooltip_interaction_and_placement(self):
     # A narrow mouse viewport exercises hover independently of the touch suppression check.
     for width, height, theme in ((1440, 900, 'light'), (1440, 900, 'dark'),
