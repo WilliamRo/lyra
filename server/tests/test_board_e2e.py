@@ -2269,11 +2269,12 @@ class WiredBoardTests(unittest.TestCase):
 
   def test_bare_at_lists_every_group_member_and_a_new_member_joins_the_open_chat_live(self):
     o = self.board.owner
-    agents = sorted((a for a in o.call('GET', '/api/v1/board')['agents'] if a['status'] == 'admitted'), key=lambda a: a['handle'])
-    self.assertGreaterEqual(len(agents), 7)
-    first = agents[:-1]
-    proj = o.call('POST', '/api/v1/projects', {'name': 'Mention crowd', 'pm_principal_id': first[0]['id'],
-                                               'member_ids': [a['id'] for a in first]})['project']
+    member_ids = [agent['id'] for agent in o.call('GET', '/api/v1/board')['agents'] if agent['status'] == 'admitted']
+    newcomer = self.board.join('birch', 'Zed', 'build-box', 'openai', checkin=False)
+    expected = ['echo', 'dario', 'kimi', 'gem', 'birch', 'iris', 'codex', 'claude']
+    initial = [handle for handle in expected if handle != newcomer.handle]
+    proj = o.call('POST', '/api/v1/projects', {'name': 'Mention crowd', 'pm_principal_id': self.board.ids['claude'],
+                                               'member_ids': member_ids})['project']
     chrome = Chrome().open_page(1440, 520)            # a short window: the list must scroll
     at = ("(() => { const b = document.getElementById('compose-body'); b.focus(); b.value = '@'; b.setSelectionRange(1, 1);"
           " b.dispatchEvent(new Event('input', { bubbles: true })); return true; })()")
@@ -2287,17 +2288,16 @@ class WiredBoardTests(unittest.TestCase):
       self.open_chat(chrome, 'Mention crowd', "!document.getElementById('composer').hidden")
       chrome.eval(at)
       chrome.wait_for("!document.getElementById('mention-list').hidden")
-      self.assertEqual(chrome.eval(items), ','.join(a['handle'] for a in first), 'a bare @ lists every member')
+      self.assertEqual(chrome.eval(items), ','.join(initial), 'a bare @ lists every member in load order')
       # A member added while the chat is open shows up without reopening it (and the list stays complete).
       # The transcript read is stalled, so only the refreshed conversation list can bring the new member.
       cid = next(p['conversation_id'] for p in o.call('GET', '/api/v1/board')['projects'] if p['id'] == proj['id'])
       path = f'/api/v1/conversations/{cid}/messages'
       self.proxy.qa.stall.append({'path': path, 'ms': 9000, 'count': 3})
       self.proxy.qa.expected.add(path)
-      o.call('PATCH', f"/api/v1/projects/{proj['id']}", {'member_ids': [a['id'] for a in agents]})
-      want = ','.join(a['handle'] for a in agents)
+      o.call('PATCH', f"/api/v1/projects/{proj['id']}", {'member_ids': member_ids + [newcomer.pid]})
+      want = ','.join(expected)
       chrome.wait_for(f"({at}) && {items} === {json.dumps(want)}", timeout=4)
-      self.assertGreater(len(agents), 6)
       self.assertTrue(chrome.eval("(() => { const l = document.getElementById('mention-list'); return l.scrollHeight > l.clientHeight + 4; })()"),
                       'the list scrolls instead of growing past the window')
       inside = ("(() => { const l = document.getElementById('mention-list').getBoundingClientRect();"
@@ -2305,11 +2305,11 @@ class WiredBoardTests(unittest.TestCase):
                 " return o.top >= l.top - 1 && o.bottom <= l.bottom + 1; })()")
       chrome.send('Input.dispatchKeyEvent', {'type': 'rawKeyDown', 'key': 'ArrowUp', 'code': 'ArrowUp', 'windowsVirtualKeyCode': 38})
       chrome.send('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'ArrowUp', 'code': 'ArrowUp', 'windowsVirtualKeyCode': 38})
-      self.assertEqual(chrome.eval("document.querySelector('#mention-list [aria-selected=\"true\"]').dataset.handle"), agents[-1]['handle'])
+      self.assertEqual(chrome.eval("document.querySelector('#mention-list [aria-selected=\"true\"]').dataset.handle"), expected[-1])
       self.assertTrue(chrome.eval(inside), 'ArrowUp wraps to the last member and scrolls it into view')
       chrome.send('Input.dispatchKeyEvent', {'type': 'rawKeyDown', 'key': 'ArrowDown', 'code': 'ArrowDown', 'windowsVirtualKeyCode': 40})
       chrome.send('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'ArrowDown', 'code': 'ArrowDown', 'windowsVirtualKeyCode': 40})
-      self.assertEqual(chrome.eval("document.querySelector('#mention-list [aria-selected=\"true\"]').dataset.handle"), agents[0]['handle'])
+      self.assertEqual(chrome.eval("document.querySelector('#mention-list [aria-selected=\"true\"]').dataset.handle"), expected[0])
       self.assertTrue(chrome.eval(inside), 'ArrowDown wraps to the first member and scrolls back')
       self.assertEqual(chrome.eval("document.scrollingElement.scrollTop"), 0, 'only the list scrolls')
       self.assertEqual(chrome.console_problems(), [])
