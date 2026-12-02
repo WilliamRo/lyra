@@ -11,7 +11,7 @@ import sqlite3
 import threading
 
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 
 def _schema_sql():
@@ -266,6 +266,18 @@ COMMIT;""")
         self.conn.executescript(
           'BEGIN;' + _schema_sql() + "UPDATE meta SET value='17' WHERE key='schema_version'; COMMIT;")
         v = 17
+      if v == 17:
+        # Earlier upgrade paths also use the current schema.sql to create missing tables.
+        columns = {r['name'] for r in self.conn.execute('PRAGMA table_info(memories)')}
+        add_editor = '' if 'updated_by_id' in columns else (
+          'ALTER TABLE memories ADD COLUMN updated_by_id INTEGER REFERENCES principals(id);')
+        self.conn.executescript('BEGIN IMMEDIATE;' + add_editor + _schema_sql() + """
+          UPDATE memories SET updated_by_id=author_id WHERE updated_by_id IS NULL;
+          INSERT OR REPLACE INTO memory_notebooks(notebook_id,revision)
+            SELECT DISTINCT COALESCE(scope_id,0),1 FROM memories WHERE status='active';
+          UPDATE meta SET value='18' WHERE key='schema_version';
+          COMMIT;""")
+        v = 18
       if v > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {v} is newer than this server ({SCHEMA_VERSION})')
 

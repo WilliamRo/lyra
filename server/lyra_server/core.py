@@ -231,7 +231,13 @@ class Lyra(FavoritesMixin, QuestionsMixin, MemoryMixin, AccountsMixin, GuestsMix
       active_map = self.active_task_counts()
       waiting_map = self.waiting_counts_map()
       agents = [self.agent_view(p, active_tasks_map=active_map, waiting_map=waiting_map) for p in agents]
+      org_revision = self._notebook_revision(self.db.conn, None)
+      org_reads = {r['principal_id']: r for r in self.db.conn.execute(
+        'SELECT principal_id,revision,read_at FROM memory_reads WHERE notebook_id=0')}
       for agent in agents:      # owner board only: which task, project chat or message each working agent is on
+        receipt = org_reads.get(agent['id'])
+        agent['org_memory_read_revision'] = receipt['revision'] if receipt else None
+        agent['org_memory_read_at'] = receipt['read_at'] if receipt else None
         agent['current_work'] = self.current_work(self.db.conn, agent['id'], agent['presence'], now)
       consuls = self.consul_views()        # Task #36: up to two, the longest-serving first
       senators = [agent for agent in agents if agent['status'] == 'admitted' and agent['role'] in ('senator', 'consul')]
@@ -257,7 +263,7 @@ class Lyra(FavoritesMixin, QuestionsMixin, MemoryMixin, AccountsMixin, GuestsMix
         if presence['host_metrics'] and (row['metrics_at'] is None or seen >= row['metrics_at']):
           row['metrics'], row['metrics_at'] = presence['host_metrics'], seen
     return {
-      'now': now, 'version': __version__,
+      'now': now, 'version': __version__, 'org_memory_revision': org_revision,
       'owner': {'id': owner['id'], 'display_name': owner['display_name'], 'avatar': loads(owner['avatar'])} if owner else None,
       'consul': consuls[0] if consuls else None, 'consuls': consuls, 'senators': senators, 'role_policies': role_policies,
       'role_badges': role_badges,

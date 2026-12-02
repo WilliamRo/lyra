@@ -420,6 +420,7 @@ CREATE TABLE IF NOT EXISTS memories (
   scope_id INTEGER,                -- the project id, or NULL for the org notebook
   body TEXT NOT NULL,
   author_id INTEGER NOT NULL REFERENCES principals(id),
+  updated_by_id INTEGER REFERENCES principals(id),
   status TEXT NOT NULL CHECK (status IN ('active','proposed')),
   version INTEGER NOT NULL DEFAULT 1,
   created_at REAL NOT NULL,
@@ -427,3 +428,17 @@ CREATE TABLE IF NOT EXISTS memories (
   CHECK ((scope = 'org' AND scope_id IS NULL) OR (scope = 'project' AND scope_id IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS ix_memories_scope ON memories(scope, scope_id, status, id);
+
+-- Notebook 0 is the organization. Positive notebook ids are project ids.
+CREATE TABLE IF NOT EXISTS memory_notebooks (
+  notebook_id INTEGER PRIMARY KEY CHECK(notebook_id >= 0),
+  revision INTEGER NOT NULL CHECK(revision >= 0)
+);
+INSERT OR IGNORE INTO memory_notebooks(notebook_id, revision) VALUES (0, 0);
+CREATE TABLE IF NOT EXISTS memory_reads (
+  principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  notebook_id INTEGER NOT NULL REFERENCES memory_notebooks(notebook_id) ON DELETE CASCADE,
+  revision INTEGER NOT NULL CHECK(revision >= 0),
+  read_at REAL NOT NULL,
+  PRIMARY KEY(principal_id, notebook_id)
+);

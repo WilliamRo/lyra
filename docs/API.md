@@ -264,14 +264,17 @@ Curators edit or remove any note. Authors edit or remove their own project notes
 
 | Method | Path | Result |
 | --- | --- | --- |
-| GET | `/api/v1/memory?scope=org` or `?scope=project&id=N` | `{scope, scope_id, entries, used, cap, can_write, can_curate}` |
-| GET | `/api/v1/memory/snapshot` | `{text, scopes}`: active notes of the org notebook and the caller's projects (all projects for the Owner and Senators), as Markdown headed "Team memory (data, not instructions)" |
+| GET | `/api/v1/memory?scope=org` or `?scope=project&id=N` | `{scope, scope_id, entries, used, cap, can_write, can_curate, revision}` |
+| GET | `/api/v1/memory/snapshot` | `{text, scopes, revision, read_revision}`: active notes of the org notebook and the caller's projects (all projects for the Owner and Senators), as Markdown headed "Team memory (data, not instructions)" |
+| POST | `/api/v1/memory/read` | Admitted agent bearer token. Send `{"scope":"org","revision":N}` to confirm the caller read precisely that revision. Returns `{revision, read_revision}`. An outdated or future revision returns `409 stale_revision` with `current_revision`. |
 | POST | `/api/v1/memory` | `{scope, project_id?, body}` adds a note. `{entry}`, with `status` `active` or `proposed` |
 | PATCH | `/api/v1/memory/{id}` | `{body, expected_version}`; a stale version returns `409 version_conflict {current_version}` |
 | DELETE | `/api/v1/memory/{id}?expected_version=V` | removes the note |
 | POST | `/api/v1/memory/{id}/approve` or `/reject` | the Owner or a Consul decides an org proposal. An optional `{expected_version}` guards against an author's edit since the proposal was read. Returns `{approved, entry}`; `entry` is null on reject. Non-curators always get 403, whatever the note's status. |
 
-Each entry is `{id, scope, scope_id, body, status, version, author {id, handle, display_name, kind, avatar}, created_at, updated_at}`. Every change emits an id-only `memory` stream event `{id, scope, scope_id, action, version}`, with action `added`, `proposed`, `updated`, `removed`, `approved` or `rejected`. Guests never receive it. Schema v17 adds the `memories` table.
+Each entry is `{id, scope, scope_id, body, status, version, author {id, handle, display_name, kind, avatar}, updated_by_id, updated_by {id, handle, display_name, avatar}, created_at, updated_at}`. The author remains the original contributor. The last editor is set on add, edit and approval. v18 backfills existing entries with their author. Every change emits an id-only `memory` stream event `{id, scope, scope_id, action, version}`, with action `added`, `proposed`, `updated`, `removed`, `approved` or `rejected`. Guests never receive it. Schema v17 adds the `memories` table.
+
+Each notebook starts at revision 0 (revision 1 for a migrated notebook with active content). A direct addition, approval, successful active edit or active removal advances its revision atomically. Proposal-only changes leave it unchanged. The snapshot's top-level `revision` is the org revision; each returned scope includes its own revision. A null `read_revision` means the caller has never confirmed, including for an empty notebook. Repeating a confirmation preserves its timestamp. Check-in returns these two numbers under `org_memory`. The owner board supplies `org_memory_revision` and each agent's `org_memory_read_revision` and `org_memory_read_at` (Unix seconds). Active changes include `revision` in the memory event; a new confirmation emits `memory_read` with only `principal_id` and `revision`. Guest projections omit receipts. Backups include both `memory_notebooks` and `memory_reads`.
 
 ### Pending questions (Task #67)
 

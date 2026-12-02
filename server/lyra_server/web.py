@@ -539,6 +539,11 @@ def h_memory_snapshot(ctx):
   return ctx.app.memory_snapshot(ctx.principal, ctx.is_admin)
 
 
+@route('POST', r'/api/v1/memory/read', AGENT)
+def h_memory_read(ctx):
+  return ctx.app.memory_read_ack(ctx.principal, ctx.body())
+
+
 @route('POST', r'/api/v1/memory', EITHER)
 def h_memory_add(ctx):
   return ctx.app.memory_add(ctx.principal, ctx.is_admin, ctx.body())

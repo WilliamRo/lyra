@@ -1086,9 +1086,10 @@ class RegistryMixin:
           accepted_usage = True
           if changed:
             self.events.append(c, 'pool', id=pool['id'], action='usage')
+      org_memory = self._org_memory_status(c, pid)
     self.events.notify()
     return {
-      'ok': True, 'accepted_usage': accepted_usage,
+      'ok': True, 'accepted_usage': accepted_usage, 'org_memory': org_memory,
       'checkin_interval_sec': self.settings.checkin_interval_sec, 'checkin_ttl_sec': ttl,
       'server': self._server_policy(),
       'hold': ({'reason': principal['hold_reason'], 'since': principal['hold_since']}

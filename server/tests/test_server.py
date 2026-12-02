@@ -184,7 +184,7 @@ class FavoritesTests(ServerCase):
         copy.executescript("DROP TABLE favorites; UPDATE meta SET value='14' WHERE key='schema_version';")
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
         self.assertEqual(db.one("SELECT display_name FROM principals WHERE kind='owner'")[0], 'Owner')
         self.assertEqual(db.one('SELECT COUNT(*) FROM favorites')[0], 0)
         self.assertIn('ix_favorites_recent', [r['name'] for r in db.all('PRAGMA index_list(favorites)')])
@@ -206,7 +206,7 @@ class FavoritesTests(ServerCase):
         snapshot.execute("UPDATE meta SET value='15' WHERE key='schema_version'")
         snapshot.commit()
       with closing(Database(path)) as db:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
         self.assertEqual([tuple(row) for row in db.all('SELECT * FROM favorites')], before)
         self.assertIn('ix_favorites_recent', [row['name'] for row in db.all('PRAGMA index_list(favorites)')])
 
@@ -1080,7 +1080,7 @@ class GuestAccountTests(ServerCase):
       for _ in range(2):
         db = Database(path)
         try:
-          self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
+          self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
           self.assertEqual(tuple(db.one("SELECT id,principal_id,password_hash FROM users WHERE role='admin'")), old)
           self.assertEqual(db.one("SELECT glyph FROM role_badges WHERE role='senator'")[0], 'shield')
           self.assertEqual(db.one('SELECT COUNT(*) FROM guest_invites')[0], 0)
@@ -2409,7 +2409,7 @@ class SenateAndConsulTests(ServerCase):
       self.assertEqual(int(ver), SCHEMA_VERSION)
       self.assertIn('worker_ids', [r['name'] for r in db.all('PRAGMA table_info(task_history)')])
       self.assertIn('active_worker_principal_id', [r['name'] for r in db.all('PRAGMA table_info(tasks)')])
-      self.assertEqual(SCHEMA_VERSION, 17)
+      self.assertEqual(SCHEMA_VERSION, 18)
       self.assertIn('avatar', [r['name'] for r in db.all('PRAGMA table_info(projects)')])
       self.assertEqual(db.one('SELECT COUNT(*) FROM role_policies')[0], 4)
       self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
@@ -2529,7 +2529,7 @@ class RoleBadgeTests(ServerCase):
         db.close()
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
         self.assertEqual([tuple(r) for r in db.all("SELECT display_name, consul_since FROM principals "
                                                    "WHERE role='consul' ORDER BY consul_since")], consuls)
         self.assertEqual(db.one("SELECT info FROM role_policies WHERE role='senator'")[0], 'pre-upgrade policy')
@@ -2822,7 +2822,7 @@ class Stage4BackendTests(ServerCase):
       from lyra_server.db import Database
       db = Database(db_path)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 17)   # v5 -> v6 -> v7 -> v8 -> v9 -> v10 -> v11 -> v12 -> v13 -> v14
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 18)   # v5 -> v6 -> v7 -> v8 -> v9 -> v10 -> v11 -> v12 -> v13 -> v14
         self.assertEqual(db.all('SELECT * FROM task_history'), [], 'legacy tasks start with an empty timeline')
         self.assertEqual(db.one('SELECT leader_principal_id FROM tasks WHERE id=10')[0], 2)
         self.assertIsNone(db.one('SELECT avatar FROM projects WHERE id=1')[0], 'v10 adds projects.avatar, empty')
@@ -4071,7 +4071,7 @@ class StageFiveDModelTests(ServerCase):
     conn.close()
     app = Lyra(config.validate(config.load(env={'LYRA_DATA_DIR': str(d), 'LYRA_PORT': '0'})))
     try:
-      self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
+      self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
       self.assertEqual(app.db.all('SELECT * FROM task_history'), [], 'Stage 5F tables are added too')
       view = app.model_config_view(pid)
       self.assertEqual((view['confirmed_model'], view['confirmed_effort']), ('model-a', 'low'))
@@ -4100,7 +4100,7 @@ class StageFiveDModelTests(ServerCase):
     conn.close()
     db = Database(d / 'lyra.sqlite')
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
       self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
       self.assertIn('confirmed_model', [r['name'] for r in db.all('PRAGMA table_info(agent_model_config)')])
       self.assertEqual(db.all('SELECT * FROM agent_model_config'), [])
@@ -4137,7 +4137,7 @@ class StageFiveDModelTests(ServerCase):
       backup.backup(target, v6)                       # a pre-upgrade backup of the v6 file works
       db = Database(target)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
         self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
         self.assertEqual(db.all('SELECT * FROM agent_model_config'), [])
         self.assertEqual(db.one('SELECT COUNT(*) FROM presence WHERE principal_id=?', (a.pid,))[0], 1)
@@ -4507,7 +4507,7 @@ class StageFiveFTaskHistoryTests(ServerCase):
       conn.close()
       db = Database(v6)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 17)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 18)
         self.assertEqual(db.all('SELECT * FROM task_history'), [])
         self.assertEqual(db.one('SELECT title FROM tasks WHERE id=?', (tid,))[0], 'Keep')
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_task_history_task'"))
@@ -4525,7 +4525,7 @@ class StageFiveFTaskHistoryTests(ServerCase):
       backup.restore(v6_snap, again)
       db = Database(again)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 17)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 18)
         self.assertEqual(db.all('SELECT * FROM task_history'), [])
       finally:
         db.close()
@@ -4801,7 +4801,7 @@ class TaskWorkersTests(ServerCase):
         conn.close()
       db = Database(restored)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 17)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 18)
         self.assertIsNone(db.one('SELECT worker_ids FROM task_history WHERE task_id=? ORDER BY id DESC', (tid,))[0])
         self.assertIsNone(db.one('SELECT active_worker_principal_id FROM tasks WHERE id=?', (tid,))[0])
         self.assertEqual(db.one('SELECT title FROM tasks WHERE id=?', (tid,))[0], 'Keep')
@@ -4980,8 +4980,8 @@ class ProjectAvatarTests(ServerCase):
       self.assertEqual(v9['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 17)
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 17)
+        self.assertEqual(SCHEMA_VERSION, 18)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 18)
         self.assertIn('avatar', [r['name'] for r in db.all('PRAGMA table_info(projects)')])
         row = db.one('SELECT name, avatar FROM projects WHERE id=?', (proj['id'],))
         self.assertEqual((row['name'], row['avatar']), ('Avatar v10', None))
@@ -4989,7 +4989,7 @@ class ProjectAvatarTests(ServerCase):
         db.close()
       db = Database(restored)                                      # an upgraded database opens again unchanged
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 17)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 18)
       finally:
         db.close()
 
@@ -5243,7 +5243,7 @@ class StageFiveHSenateTests(ServerCase):
         db.close()
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
         self.assertIsNone(db.one("SELECT 1 FROM sqlite_master WHERE name='uq_principal_consul'"))
         self.assertEqual(db.one("SELECT consul_since FROM principals WHERE handle='sitting'")[0], 7)
         self.assertEqual(db.one("SELECT charter FROM role_policies WHERE role='consul'")[0], 'kept across the upgrade')
@@ -5283,7 +5283,7 @@ class StageFiveHSenateTests(ServerCase):
         db.close()
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
         self.assertEqual(db.one("SELECT role FROM principals WHERE handle='existing'")[0], 'consul')
         self.assertEqual(db.one("SELECT COUNT(*) FROM role_policies WHERE info='' AND charter=''")[0], 4)
         # v12 (Task #36): the single-holder index is dropped and the sitting Consul's term start is backfilled.
@@ -5333,7 +5333,7 @@ class StageFiveHSenateTests(ServerCase):
       self.assertEqual(backup.backup(restored, Path(d) / 'v10.sqlite')['integrity'], 'ok')   # a pre-upgrade backup works
       app = Lyra(config.validate(config.load(env={'LYRA_DATA_DIR': str(restored.parent), 'LYRA_PORT': '0'})))
       try:
-        self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
+        self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
         rows = [dict(r) for r in app.db.all('SELECT * FROM role_policies ORDER BY role')]
         self.assertEqual([r['role'] for r in rows], ['consul', 'member', 'owner', 'senator'])
         self.assertTrue(all(r['info'] == r['charter'] == '' and r['updated_by_principal_id'] is None for r in rows))
@@ -5354,7 +5354,7 @@ class StageFiveHSenateTests(ServerCase):
         app.db.close()
       db = Database(restored)                                      # an upgraded database opens again unchanged
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
         self.assertEqual(db.one('SELECT COUNT(*) FROM role_policies')[0], 4)
       finally:
         db.close()
@@ -5967,9 +5967,91 @@ class MemoryTests(ServerCase):
         self.app.db.conn.backup(copy)
         copy.executescript("DROP TABLE memories; UPDATE meta SET value='16' WHERE key='schema_version';")
       with closing(Database(path)) as db:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
         self.assertEqual(db.one('SELECT COUNT(*) FROM memories')[0], 0)
         self.assertIn('ix_memories_scope', [r['name'] for r in db.all('PRAGMA index_list(memories)')])
+
+  def test_org_revisions_confirmations_and_editor(self):
+    owner = self.owner()
+    member = self.agent(owner, 'receipt-author')
+    reader = self.agent(owner, 'receipt-reader')
+    snap = lambda: reader.call('GET', self.path + '/snapshot')[1]
+    def ack(revision):
+      return reader.call('POST', self.path + '/read', {'scope': 'org', 'revision': revision})
+    start = snap()['revision']
+    self.assertIsNone(snap()['read_revision'])
+    idea = self.add(member, 'An org proposal.')
+    self.assertEqual((idea['updated_by_id'], idea['updated_by']['id']), (member.pid, member.pid))
+    endpoint = self.path + '/' + str(idea['id'])
+    edited = member.call('PATCH', endpoint, {'body': 'A revised proposal.', 'expected_version': 1})[1]['entry']
+    self.assertEqual(edited['updated_by']['handle'], member.handle)
+    self.assertEqual(snap()['revision'], start)
+    approved = owner.call('POST', endpoint + '/approve', {'expected_version': 2})[1]['entry']
+    self.assertEqual(snap()['revision'], start + 1)
+    self.assertEqual(approved['author']['id'], member.pid)
+    self.assertEqual(set(approved['updated_by']), {'id','display_name','handle','avatar'})
+    self.assertEqual(approved['updated_by']['handle'], 'owner')
+    self.assertEqual(self.entries(reader)['entries'][0]['updated_by'], approved['updated_by'])
+    self.assertEqual(ack(start)[0], 409)
+    self.assertEqual(ack(True)[0], 422)
+    status, receipt = ack(start + 1)
+    self.assertEqual((status, receipt['read_revision']), (200, start + 1))
+    event_id = self.app.events.latest_id()
+    self.assertEqual(ack(start + 1)[1], receipt)
+    self.assertEqual(self.app.events.latest_id(), event_id)
+    self.assertIsNone(member.call('GET', self.path + '/snapshot')[1]['read_revision'])
+    self.assertEqual(self.checkin(reader)['org_memory'], receipt)
+    self.assertEqual(owner.call('PATCH', endpoint, {'body': 'Changed again.', 'expected_version': 3})[0], 200)
+    self.assertEqual(owner.call('PATCH', endpoint, {'body': 'Wrong version.', 'expected_version': 3})[0], 409)
+    self.assertEqual((snap()['revision'], snap()['read_revision']), (start+2, start+1))
+    error = ack(start+1)[1]
+    self.assertEqual((error['error'], error['current_revision']), ('stale_revision', start+2))
+    self.assertEqual(owner.call('DELETE', endpoint + '?expected_version=4')[0], 200)
+    direct = self.add(owner, 'Direct addition.')
+    self.assertEqual((snap()['revision'], direct['updated_by']['handle']), (start+4, 'owner'))
+    other = self.add(member, 'Pending rejection.')
+    self.assertEqual(owner.call('POST', f"{self.path}/{other['id']}/reject", {})[0], 200)
+    project = owner.call('POST', '/api/v1/projects', {'name': 'Notebook isolation', 'member_ids':[member.pid]})[1]['project']
+    self.add(member, 'Project-only note.', 'project', project['id'])
+    self.assertEqual(snap()['revision'], start+4)
+    self.assertEqual(self.entries(member,'project',project['id'])['revision'], 1)
+    board = owner.call('GET', '/api/v1/board')[1]
+    self.assertEqual(board['org_memory_revision'], start+4)
+    person = next(a for a in board['agents'] if a['id'] == reader.pid)
+    self.assertEqual(person['org_memory_read_revision'], start+1)
+    self.assertEqual(person['org_memory_read_at'], self.clock())
+    identity = self.app.principal_for_token(reader.token)
+    self.app.revoke(reader.pid)
+    self.assertEqual(ack(start+4)[0], 401)
+    with self.assertRaises(web.ApiError) as revoked:
+      self.app.memory_read_ack(identity, {'scope':'org','revision':start+4})
+    self.assertEqual(revoked.exception.status,403)
+
+  def test_v17_editor_backfill_and_receipt_backup(self):
+    from contextlib import closing
+    from lyra_server.db import Database
+    owner = self.owner()
+    entry = self.add(owner, 'Before migration.')
+    agent = self.agent(owner, 'backup-reader')
+    revision = agent.call('GET', self.path + '/snapshot')[1]['revision']
+    self.assertEqual(agent.call('POST', self.path + '/read', {'scope':'org','revision':revision})[0],200)
+    with tempfile.TemporaryDirectory() as tmp:
+      path, saved, restored = [Path(tmp) / name for name in ('old.db','copy.sqlite','restored.db')]
+      with closing(sqlite3.connect(path)) as old:
+        self.app.db.conn.backup(old)
+        old.executescript("DROP TABLE memory_reads; DROP TABLE memory_notebooks; "
+                          "ALTER TABLE memories DROP COLUMN updated_by_id; "
+                          "UPDATE meta SET value='17' WHERE key='schema_version';")
+      with closing(Database(path)) as upgraded:
+        row = upgraded.one('SELECT author_id,updated_by_id FROM memories WHERE id=?', (entry['id'],))
+        self.assertEqual(row[0],row[1])
+        self.assertEqual(upgraded.one('SELECT revision FROM memory_notebooks WHERE notebook_id=0')[0],1)
+        self.assertFalse(upgraded.all('SELECT * FROM memory_reads'))
+      self.assertGreaterEqual(backup.backup(self.settings.db_path,out=saved)['rows']['memory_reads'],1)
+      backup.restore(saved,restored)
+      with closing(Database(restored)) as recovered:
+        self.assertEqual(recovered.one('SELECT revision FROM memory_reads WHERE principal_id=?',(agent.pid,))[0],revision)
+        self.assertEqual(recovered.one('SELECT revision FROM memory_notebooks WHERE notebook_id=0')[0],revision)
 
   def test_org_proposals_approval_and_curation(self):
     owner = self.owner()
@@ -6084,6 +6166,8 @@ class MemoryTests(ServerCase):
     self.assertEqual(st, 200, ident)
     self.assertEqual(guest.call('GET', self.path + '?scope=org')[0], 403)
     self.assertEqual(guest.call('GET', self.path + '/snapshot')[0], 403)
+    self.assertEqual(guest.call('POST', self.path + '/read', {'scope':'org','revision':1})[0], 403)
+    self.assertNotIn('org_memory_revision', guest.call('GET', '/api/v1/board')[1])
     gp = self.app.db.one('SELECT * FROM principals WHERE id=?', (ident['user']['principal_id'],))
     self.assertEqual(self.app.guest_event_updates(gp, events[1]), [], 'guests never receive memory events')
     snap = member.call('GET', self.path + '/snapshot')[1]
