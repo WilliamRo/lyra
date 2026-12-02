@@ -51,6 +51,7 @@ const S = {
   conn: { up: false, attempt: 0, timer: null, tick: null, retryAt: 0, wasDown: false, lastBeat: 0 },
   sending: false, staged: [], navigation: 0, optimistic: [], readInFlight: {}, composeMode: 'queue', composeModes: ['queue'],
   cache: new Map(),
+  memoryCollapsed: new Map(),
   modelDraft: {}, modelNote: {}, modelBusy: {},
   pending: { board: false, convs: false, conv: false, timer: null }, receiptNodes: new Map(),
   qs: { items: [], all: [], sel: 0 }, needs: [], needsKeys: null, needsKey: null, failed: new Map(), notifyConvs: new Map(),
@@ -408,6 +409,7 @@ function showLogin(ended = false) {
   closeNotifyMenu(false);
   if (document.getElementById('guest-admin-content')) window.LyraGuestAdmin.clear();
   favorites.reset();
+  clearProjectMemory();
   S.cache.clear();                            // transcripts never outlive the session
   S.rx.writes.clear(); S.rx.probe.clear(); S.rx.shown.clear(); S.rx.inflight.clear(); S.rx.tapped = null;
   const r = S.resync;
@@ -709,6 +711,7 @@ function renderTabs() {
   document.querySelectorAll('.pane').forEach((p) => p.classList.toggle('active', p.dataset.pane === tab));
   $('pane-chats').querySelector('.chats').dataset.view = S.view.mobileChatView === 'thread' && S.conv ? 'thread' : 'list';
   $('projects').dataset.view = S.view.projectView === 'detail' && activeProject() ? 'detail' : 'list';
+  syncProjectMemory();
 }
 
 // Task #26: a click (or tap, or Enter) on the Chats tab while already on Chats opens the Unread quick list;
@@ -1099,6 +1102,7 @@ async function startResync(latest, opts) {
   if (o.initial) r.initial = true;          // the first snapshot never loaded: restore the view on success
   r.pending = true;
   S.cache.clear();                          // events may have been missed: no cached tail is trusted
+  invalidateProjectMemory();
   setConn(S.conn.up);
   if (o.failedOnce) { retryResync(); return; }
   if (r.inflight) { r.again = true; return; }
@@ -1182,7 +1186,10 @@ function onEvent(type, ev) {
       break;
     case 'message_progress': invalidate({ conv: inConv, board: true }); break;
     case 'favorite': favorites.refresh(); break;
-    case 'memory': if (d.scope === 'org' && Number.isInteger(d.revision)) invalidate({ board: true }); break;
+    case 'memory':
+      if (d.scope === 'project') invalidateProjectMemory(d.scope_id);
+      if (d.scope === 'org' && Number.isInteger(d.revision)) invalidate({ board: true });
+      break;
     case 'memory_read': invalidate({ board: true }); break;
     case 'question':
       // Link the two SSE frames by message ID. The next scoped snapshot determines card visibility.
@@ -1200,6 +1207,7 @@ function onEvent(type, ev) {
       if (!isGuest() && currentTab() === 'guests') window.LyraGuestAdmin.refresh();
       break;
     case 'principal':
+      invalidateProjectMemory();
       invalidate({ board: true, convs: true });   // names and avatars show everywhere
       if (TH.taskId != null && $('task-history-dialog').open) {
         clearTimeout(TH.timer);
@@ -1691,7 +1699,7 @@ function meter(label, used, valueText, opts) {
   fill.style.width = pct(used) + '%';
   const name = label || (opts && opts.name) || '';
   const aria = (opts && opts.ariaLabel) || `${name} ${Math.round(pct(used))}%`.trim();
-  return h('div', { class: 'meter' + (label ? '' : ' no-label') + (opts && opts.stacked ? ' stacked' : '') },
+  return h(opts?.inline ? 'span' : 'div', { class: 'meter' + (label ? '' : ' no-label') + (opts && opts.stacked ? ' stacked' : '') },
     label ? h('span', { class: 'muted', text: label }) : null,
     h('span', { class: 'track', role: 'img', 'aria-label': aria }, fill),
     h('span', Object.assign({ class: 'val', text: valueText }, opts && opts.valAttrs)));
@@ -6113,6 +6121,150 @@ function countBar(counts) {
   return bar;
 }
 
+// Keep one mounted notebook. Only the visible project's request can commit to it.
+const projectMemory = { cache: new Map(), panel: null, request: null, sequence: 0 };
+
+function cancelMemoryRequest() {
+  if (projectMemory.request) projectMemory.request.abort();
+  projectMemory.request = null;
+  projectMemory.sequence++;
+}
+
+function clearProjectMemory() {
+  cancelMemoryRequest();
+  projectMemory.cache.clear();
+  S.memoryCollapsed.clear();
+  projectMemory.panel = null;
+}
+
+function memoryRow(entry) {
+  const author = entry.author;
+  const editor = entry.updated_by || author;
+  const identity = S.board.owner?.id === editor.id ? { ...S.board.owner, kind: 'owner' } : agentById(editor.id);
+  const person = { ...identity, ...editor };
+  const date = entry.updated_at || entry.created_at;
+  const who = person.display_name || person.handle;
+  const tip = editor.id === author.id ? 'Added by ' + who + ', ' + fullTime(date)
+    : 'Revised by ' + who + ', ' + fullTime(date) + ' (added by ' + (author.display_name || author.handle) + ')';
+  const proposed = entry.status === 'proposed';
+  return h('li', { class: 'proj-mem-row' + (proposed ? ' proposed' : '') },
+    avatar(person, 'xs', { title: tip }),
+    h('span', { class: 'proj-mem-text', text: entry.body }),
+    h('span', { class: 'proj-mem-meta', 'data-tip': tip },
+      proposed ? h('span', { class: 'pill warn', text: 'Proposed' }) : null,
+      who + ' · ', agoNode(date)));
+}
+
+function setMemoryOpen(panel) {
+  const collapsed = S.memoryCollapsed.get(panel.id);
+  const open = collapsed == null ? mqDesktop.matches && panel.hasRows : !collapsed;
+  panel.toggle.setAttribute('aria-expanded', String(open));
+  panel.body.hidden = !open;
+}
+
+function paintMemory(panel) {
+  const item = projectMemory.cache.get(panel.id);
+  const data = item?.data;
+  const entries = data?.entries || [];
+  const active = entries.filter(e => e.status === 'active');
+  const proposed = entries.filter(e => e.status === 'proposed' && (data.can_curate || e.author?.id === S.me?.principal_id));
+  panel.hasRows = !!(active.length || proposed.length);
+  const top = panel.list.scrollTop;
+  panel.count.replaceChildren();
+  if (panel.hasRows) {
+    panel.count.append(h('span', { class: 'proj-mem-badge', 'data-tip': active.length + ' active, ' + proposed.length + ' proposed', text: String(active.length) }));
+    if (proposed.length) panel.count.append(h('span', { class: 'proj-mem-proposals', text: '· ' + proposed.length + ' proposed' }));
+  }
+  panel.usage.replaceChildren();
+  panel.status.replaceChildren();
+  panel.status.hidden = !!data && !item.error;
+  if (item?.error) {
+    panel.status.append('Could not load project memory. ', h('button', { type: 'button', class: 'quiet proj-mem-retry',
+      onclick: () => invalidateProjectMemory(panel.id), text: 'Retry' }));
+  } else if (!data) panel.status.textContent = 'Loading project memory…';
+  if (data) {
+    const used = data.used * 100 / data.cap;
+    const amount = data.used.toLocaleString('en-US') + ' / ' + data.cap.toLocaleString('en-US') + ' chars';
+    panel.usage.append(meter('', used, amount, { inline: true, cls: used >= 95 ? 'bad' : used >= 80 ? 'warn' : 'accent', ariaLabel: amount }));
+  }
+  panel.list.replaceChildren(...active.concat(proposed).map(memoryRow));
+  panel.list.hidden = !panel.hasRows;
+  panel.empty.hidden = !data || panel.hasRows;
+  panel.hint.hidden = !data;
+  setMemoryOpen(panel);
+  panel.list.scrollTop = top;
+}
+
+function projectMemorySection(p) {
+  let panel = projectMemory.panel;
+  if (panel?.id !== p.id) {
+    cancelMemoryRequest();
+    const count = h('span', { class: 'proj-mem-count' });
+    const usage = h('span', { class: 'proj-mem-usage' });
+    const id = 'project-memory-' + p.id;
+    const toggle = h('button', { type: 'button', class: 'proj-mem-toggle', 'aria-controls': id,
+      onclick: () => {
+        S.memoryCollapsed.set(p.id, toggle.getAttribute('aria-expanded') === 'true');
+        setMemoryOpen(panel);
+      } }, icon('chevron', 14), h('strong', { text: 'Memory' }), count, usage);
+    const status = h('div', { class: 'proj-mem-status', role: 'status' });
+    const list = h('ul', { class: 'proj-mem-list' });
+    const empty = h('p', { class: 'proj-mem-empty', text: 'No notes yet.' });
+    const hint = h('p', { class: 'proj-mem-hint' });
+    const body = h('div', { id }, list, empty, hint);
+    const section = h('section', { class: 'proj-memory', 'aria-label': 'Project memory' }, toggle, status, body);
+    panel = { id: p.id, section, toggle, count, usage, status, list, empty, hint, body };
+    projectMemory.panel = panel;
+    paintMemory(panel);
+  }
+  panel.hint.textContent = p.pm ? 'Read-only. To change a note, ask the PM (' + p.pm.display_name + ') in the project chat.'
+    : 'Read-only. To change a note, ask in the project chat.';
+  return panel.section;
+}
+
+function invalidateProjectMemory(id) {
+  for (const [pid, item] of projectMemory.cache) {
+    if (id == null || id === pid) { item.dirty = true; item.error = false; }
+  }
+  if (id == null || id === projectMemory.panel?.id) {
+    cancelMemoryRequest();
+    syncProjectMemory();
+  }
+}
+
+async function syncProjectMemory() {
+  const panel = projectMemory.panel;
+  if (!panel?.section.isConnected || S.role !== 'owner' || currentTab() !== 'projects' ||
+      activeProject()?.id !== panel.id || (!mqWide.matches && S.view.projectView !== 'detail')) {
+    if (projectMemory.request) cancelMemoryRequest();
+    return;
+  }
+  setMemoryOpen(panel);
+  let item = projectMemory.cache.get(panel.id);
+  if (!item) {
+    item = { data: null, dirty: true, error: false };
+    projectMemory.cache.set(panel.id, item);
+  }
+  if (!item.dirty || projectMemory.request) return;
+  const controller = new AbortController();
+  const sequence = ++projectMemory.sequence;
+  projectMemory.request = controller;
+  if (!item.data) paintMemory(panel);
+  try {
+    const data = await api('GET', '/api/v1/memory?scope=project&id=' + panel.id, undefined, {}, { signal: controller.signal });
+    if (sequence !== projectMemory.sequence) return;
+    item.data = data;
+    item.error = false;
+  } catch (e) {
+    if (sequence !== projectMemory.sequence || e.name === 'AbortError') return;
+    item.error = true;
+  } finally {
+    if (sequence === projectMemory.sequence) projectMemory.request = null;
+  }
+  item.dirty = false;
+  paintMemory(panel);
+}
+
 // A refresh (an SSE board reload, a saved task) rebuilds the pane: the keyboard stays on the same control of
 // the same task (its History, Edit or status select) or the same project card.
 function projectsFocusMark(root) {
@@ -6147,6 +6299,9 @@ function addButton(label, onclick, disabledWhy) {
 function renderProjects() {
   if (!S.board) return;
   const mark = projectsFocusMark($('projects'));
+  const oldPanel = projectMemory.panel;
+  const memoryFocus = oldPanel && oldPanel.section.contains(document.activeElement) ? document.activeElement : null;
+  const memoryScroll = oldPanel?.list.scrollTop;
   const root = clear($('projects'));
   const projects = S.board.projects || [];
   const filter = S.view.projectStatusFilter;
@@ -6191,6 +6346,11 @@ function renderProjects() {
   }
   root.append(list, detail);
   root.dataset.view = S.view.projectView === 'detail' && p ? 'detail' : 'list';
+  if (oldPanel?.section.isConnected) {
+    oldPanel.list.scrollTop = memoryScroll;
+    if (memoryFocus?.isConnected) memoryFocus.focus({ preventScroll: true });
+  }
+  syncProjectMemory();
   projectsFocusRestore(root, mark);
   syncOpenHistory();
 }
@@ -6216,6 +6376,7 @@ function projectDetail(p) {
       h('span', { class: 'project-manager' }, p.pm ? 'Manager' : null, projectManager(p.pm)),
       h('span', { class: 'project-members' }, `Members (${p.members.length})`, projectMemberRow(p, 6))),
     countBar(counts)));
+  if (S.role === 'owner') frag.append(projectMemorySection(p));
   frag.append(h('div', { class: 'proj-toolbar' },
     h('div', { class: 'filters', role: 'group', 'aria-label': 'Filter tasks by status' },
       [['all', 'All']].concat(TASK_STATES).map(([k, label]) => h('button', { type: 'button', class: 'filter',

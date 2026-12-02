@@ -5498,6 +5498,188 @@ class WiredBoardTests(unittest.TestCase):
     self.assertFalse(chrome.eval("!!document.getElementById('tab-questions') || !!document.getElementById('needs')"))
     self.assertFalse(chrome.eval(f"gNotices.some(n => n.tag === 'lyra-q-{owner_only['id']}-0')"))
 
+  def test_project_memory_layout_attribution_and_live_updates(self):
+    board = self.board
+    owner = board.owner
+    pid = board.project_id
+    endpoint = '/api/v1/memory'
+    projects = owner.call('GET','/api/v1/projects')['projects']
+    other = next(p['id'] for p in projects if p['id'] != pid)
+    pm = board.agents['dario']
+    def add(client, body):
+      return client.call('POST',endpoint,{'scope':'project','project_id':pid,'body':body})['entry']
+    def change(client, entry, body):
+      return client.call('PATCH',endpoint + '/' + str(entry['id']),
+                         {'expected_version':entry['version'],'body':body})['entry']
+    revised = change(pm, add(owner, 'Draft review procedure.'), 'Review board changes at desktop and phone widths.')
+    add(pm, 'Keep <b>plain text</b> readable in both themes.')
+    add(owner, 'Read the project notes before starting a new task.')
+    # Ordinary project writes become active. Seed a proposal and a multiline legacy note in this fixture.
+    proposal = add(pm, 'Include the PM when revising the release checklist.')
+    with board.app.db.tx() as conn:
+      conn.execute("UPDATE memories SET status='proposed' WHERE id=?", (proposal['id'],))
+      conn.execute("UPDATE memories SET body=replace(body,'readable','readable' || char(10)) WHERE body LIKE '%<b>%'")
+    book = owner.call('GET',f'{endpoint}?scope=project&id={pid}')
+    usage = str(book['used']) + ' / 3,000 chars'
+    shotdir = os.environ.get('LYRA_PROJECT_MEMORY_SHOTS')
+    def capture(browser, name):
+      if shotdir:
+        Path(shotdir).mkdir(parents=True, exist_ok=True)
+        browser.screenshot(Path(shotdir) / name)
+    for width, height in ((1440,900),(390,844)):
+      for theme in ('light','dark'):
+        with self.subTest(width=width, theme=theme):
+          c = Chrome().open_page(width,height,mobile=width<960)
+          try:
+            c.send('Emulation.setEmulatedMedia',{'features':[{'name':'prefers-color-scheme','value':theme}]})
+            qa_shots._start(c,self.proxy.base)
+            self.board_click(c,'[data-tab=projects]')
+            def select(project_id):
+              self.board_click(c,f'.proj-card[data-project-id="{project_id}"] .proj-card-main')
+              c.wait_for("!!document.querySelector('.proj-memory .meter')")
+            def back():
+              if width<960:
+                self.board_click(c,'.proj-back')
+            select(other)
+            self.assertEqual(c.eval("document.querySelector('.proj-mem-toggle').getAttribute('aria-expanded')"),'false')
+            self.assertIsNone(c.eval("document.querySelector('.proj-mem-badge')"))
+            self.assertEqual(c.eval("document.querySelector('.proj-mem-usage').innerText"),'0 / 3,000 chars')
+            capture(c,f'{width}-{theme}-empty.png')
+            self.board_click(c,'.proj-mem-toggle')
+            self.assertTrue(c.eval("document.querySelector('.proj-mem-empty').innerText === 'No notes yet.'"))
+            back()
+            select(pid)
+            c.eval("""window.mem = document.querySelector('.proj-memory'); window.toggle = mem.querySelector('button');
+              window.rows = () => [...mem.querySelectorAll('.proj-mem-row')];""")
+            self.assertEqual(c.eval("toggle.getAttribute('aria-expanded')"),'true' if width==1440 else 'false')
+            if width<960:
+              self.assertGreaterEqual(c.eval("toggle.getBoundingClientRect().height"),44)
+              capture(c,f'{width}-{theme}-collapsed.png')
+              self.board_click(c,'.proj-mem-toggle')
+            self.assertEqual(c.eval("mem.querySelector('.proj-mem-badge').dataset.tip"),'3 active, 1 proposed')
+            self.assertEqual(c.eval("mem.querySelector('.proj-mem-proposals').innerText"),'· 1 proposed')
+            self.assertEqual(c.eval("mem.querySelector('.proj-mem-usage').innerText"),usage)
+            self.assertTrue(c.eval("""mem.previousElementSibling.matches('.proj-head') && mem.nextElementSibling.matches('.proj-toolbar')
+              && rows().length===4 && rows()[3].classList.contains('proposed')
+              && !mem.querySelector('a,input,textarea,select,.proj-mem-text b') && mem.querySelectorAll('button').length===1
+              && rows()[1].querySelector('.proj-mem-text').textContent.includes('<b>plain text</b> readable\\n')
+              && mem.querySelector('.proj-mem-hint').textContent.includes('ask the PM (Dario)')
+              && mem.scrollWidth<=mem.clientWidth+1 && document.documentElement.scrollWidth<=innerWidth
+              && mem.parentElement.scrollWidth<=mem.parentElement.clientWidth+1"""))
+            self.assertEqual(c.eval("rows()[0].querySelector('.avatar').dataset.agentAvatarId"), str(pm.pid))
+            self.assertTrue(c.eval("""rows()[0].querySelector('.avatar').dataset.tip.startsWith('Revised by Dario, ')
+              && rows()[0].querySelector('.proj-mem-meta').dataset.tip.endsWith('(added by Owner)')
+              && rows()[1].querySelector('.avatar').dataset.tip.startsWith('Added by Dario, ')"""))
+            capture(c,f'{width}-{theme}-expanded.png')
+            c.eval("toggle.focus(); renderProjects()")
+            self.assertTrue(c.eval("document.activeElement===toggle && document.querySelector('.proj-memory')===mem"))
+            self.board_click(c,'.proj-mem-toggle')
+            # A real edit triggers SSE. The user's collapsed choice survives this and a project switch.
+            body = f'Review board changes at desktop and phone widths. ({width}, {theme})'
+            revised = change(pm, revised, body)
+            c.wait_for("rows()[0].querySelector('.proj-mem-text').textContent === " + json.dumps(body))
+            self.assertEqual(c.eval("toggle.getAttribute('aria-expanded')"),'false')
+            back()
+            select(other)
+            back()
+            select(pid)
+            self.assertEqual(c.eval("document.querySelector('.proj-mem-toggle').getAttribute('aria-expanded')"),'false')
+          finally:
+            c.close()
+            # Restore the original length before the next layout's meter assertion.
+            revised = change(pm, revised, 'Review board changes at desktop and phone widths.')
+
+  def test_project_memory_long_notebook_keeps_scroll_and_focus(self):
+    owner = self.board.owner
+    project = owner.call('POST','/api/v1/projects',{'name':'Operations notebook'})['project']
+    pid = project['id']
+    def add(index, length):
+      line = 'Review item ' + str(index) + '. '
+      text = (line + 'Keep the decision and rationale together. ' * 8)[:length-1] + '.'
+      self.assertEqual(len(text),length)
+      return owner.call('POST','/api/v1/memory',{'scope':'project','project_id':pid,'body':text})['entry']
+    for index in range(10):
+      add(index,240)
+    c = Chrome().open_page(1440,900)
+    self.addCleanup(c.close)
+    qa_shots._start(c,self.proxy.base)
+    self.board_click(c,'[data-tab=projects]')
+    self.board_click(c,f'.proj-card[data-project-id="{pid}"] .proj-card-main')
+    c.wait_for("document.querySelector('.proj-mem-usage .fill.warn')?.style.width === '80%'")
+    self.assertEqual(c.eval("document.querySelector('.proj-mem-hint').textContent"),
+                     'Read-only. To change a note, ask in the project chat.')
+    c.eval("""window.list = document.querySelector('.proj-mem-list'); list.scrollTop=48;
+      window.toggle = document.querySelector('.proj-mem-toggle'); toggle.focus();""")
+    self.assertEqual(c.eval("list.scrollTop"),48)
+    add(10,225)
+    add(11,225)
+    c.wait_for("document.querySelector('.proj-mem-usage .fill.bad')?.style.width === '95%'")
+    self.assertEqual(c.eval("list.scrollTop"),48)
+    c.eval("renderProjects()")
+    self.assertTrue(c.eval("document.activeElement === toggle && list.scrollTop === 48 && list.isConnected"))
+    # Real project writes are auto-approved. Exercise the viewer-specific proposal view separately.
+    result = c.eval("""(() => {
+      const panel = projectMemory.panel;
+      const item = projectMemory.cache.get(panel.id);
+      const original = item.data;
+      const mine = {...original.entries[0],status:'proposed',body:'My proposal.'};
+      const theirs = {...original.entries[0],status:'proposed',body:'Another proposal.',author:{...mine.author,id:-1}};
+      item.data = {...original,can_curate:false,entries:[theirs,mine,original.entries[1]]};
+      paintMemory(panel);
+      const result = [panel.count.textContent,panel.list.lastElementChild.querySelector('.proj-mem-text').textContent,
+                      panel.list.querySelectorAll('li').length,panel.list.firstElementChild.classList.contains('proposed')];
+      item.data = original; paintMemory(panel);
+      return result;
+    })()""")
+    self.assertEqual(result,['1· 1 proposed','My proposal.',2,False])
+    self.assertEqual(c.console_problems(),[])
+
+  def test_project_memory_error_retry_navigation_and_guest(self):
+    board = self.board
+    path = '/api/v1/memory'
+    project = board.project_id
+    people = board.seed_guests()
+    other = people['partial_project']['id']
+    owner = board.owner
+    for pid, body in ((project,'First project only.'),(other,'Second project only.')):
+      owner.call('POST',path,{'scope':'project','project_id':pid,'body':body})
+    c = Chrome().open_page(1440,900)
+    self.addCleanup(c.close)
+    qa_shots._start(c,self.proxy.base)
+    def requests(proxy):
+      return [row for row in proxy.qa.log if row['path']==path]
+    self.assertEqual(requests(self.proxy),[])
+    self.board_click(c,'[data-tab=projects]')
+    failing = self.proxy.qa.fail_held(path)
+    self.addCleanup(failing.set)
+    def choose(pid):
+      self.board_click(c,f'.proj-card[data-project-id="{pid}"] .proj-card-main')
+    choose(project)
+    c.wait_for("document.querySelector('.proj-mem-status')?.textContent === 'Loading project memory…'")
+    failing.set()
+    c.wait_for("!!document.querySelector('.proj-mem-retry')")
+    old = self.proxy.qa.hold_next(path,query_re=f'scope=project&id={project}')
+    self.addCleanup(old.set)
+    self.board_click(c,'.proj-mem-retry')
+    c.wait_for("document.querySelector('.proj-mem-status').textContent === 'Loading project memory…'")
+    choose(other)
+    c.wait_for("document.querySelector('.proj-mem-text')?.textContent === 'Second project only.'")
+    old.set()
+    self.assertFalse(c.eval("document.querySelector('.proj-memory').innerText.includes('First project only.')"))
+    choose(project)
+    c.wait_for("document.querySelector('.proj-mem-text')?.textContent === 'First project only.'")
+    c.eval("document.querySelector('.proj-mem-toggle').click(); showLogin()")
+    self.assertTrue(c.eval("S.memoryCollapsed.size===0 && !document.querySelector('.proj-memory')"))
+    proxy = QAProxy(board,browser_auth=True)
+    self.addCleanup(proxy.close)
+    g = self.guest_browser(proxy.base,390,844,'dark')
+    self.board_signin(g,'alice')
+    self.board_click(g,'[data-tab=projects]')
+    self.board_click(g,f'.proj-card[data-project-id="{project}"] .proj-card-main')
+    g.wait_for("!!document.querySelector('.proj-detail .proj-head')")
+    self.assertFalse(g.eval("!!document.querySelector('.proj-memory')"))
+    self.assertEqual(requests(proxy),[])
+
   def test_members_drawer_and_picker_layout(self):
     self.board.seed_guests()
     project = next(p for p in self.board.owner.call('GET', '/api/v1/projects')['projects'] if p['id'] == self.board.project_id)
