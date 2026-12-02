@@ -6200,6 +6200,7 @@ function projectDetail(p) {
     const row = h('div', { class: 'task is-' + t.status, 'data-task-id': t.id,
       'data-tip': t.conversation_id != null ? 'Middle-click for the task chat' : null },
       h('span', { class: 'prio p' + prio, 'data-tip': 'Priority', text: stateLabel(PRIORITIES, prio) }),
+      h('span', { class: 'task-num tnum', 'data-tip': `Task #${t.id}`, text: `#${t.id}` }),
       h('span', { class: 'task-title', text: t.title }),
       h('span', { class: 'task-side' }, favorites.button('task', t.id, t.title), chatButton(t.conversation_id, `${t.title} task`, { cls: 'icon-btn task-chat' }), statusSel,
         historyButton(p, t),

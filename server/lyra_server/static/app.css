@@ -989,8 +989,10 @@ html[data-kb-fit] #compose-error { margin-top: 0; white-space: nowrap; overflow:
 .project-manager, .project-members { display: inline-flex; gap: .35rem; align-items: center; }
 .project-manager, .project-manager .person { min-width: 0; max-width: 100%; }
 .task { display: grid; grid-template-columns: 4.2rem minmax(0, 1fr) auto; align-items: center; gap: .3rem .7rem;
-  grid-template-areas: "prio title side" ". now now" ". desc desc" ". who who"; padding: .55rem .2rem; border-bottom: 1px solid var(--line); }
+  grid-template-areas: "prio title side" "num now now" ". desc desc" ". who who"; padding: .55rem .2rem; border-bottom: 1px solid var(--line); }
 .task .prio { grid-area: prio; justify-self: start; }
+.task-num { grid-area: num; justify-self: start; align-self: start; white-space: nowrap;
+  color: var(--muted); font-size: .78rem; line-height: 1.35; }
 .task-title { grid-area: title; font-weight: 600; font-size: .92rem; overflow-wrap: anywhere; }
 .task-side { grid-area: side; display: flex; align-items: center; gap: .5rem; }
 .task-desc { grid-area: desc; font-size: .8rem; color: var(--muted); display: grid; gap: .15rem; }
@@ -1008,9 +1010,9 @@ html[data-kb-fit] #compose-error { margin-top: 0; white-space: nowrap; overflow:
 .task.is-cancelled .task-title { text-decoration: line-through; color: var(--muted); }
 .task.is-done .task-title { color: var(--muted); }
 .proj-toolbar > button, .proj-head-top > button { flex: none; white-space: nowrap; }
-@media (max-width: 640px) {
-  .task { grid-template-columns: auto minmax(0, 1fr); row-gap: .5rem;
-    grid-template-areas: "prio title" "now now" "desc desc" "who who" "side side"; }
+@media (max-width: 1199px) {
+  .task { grid-template-columns: 4.2rem minmax(0, 1fr); row-gap: .5rem;
+    grid-template-areas: "prio title" "num now" "desc desc" "who who" "side side"; }
   .task .prio { align-self: start; margin-top: .15rem; }
   .task-side { flex-wrap: wrap; justify-content: flex-start; }
 }

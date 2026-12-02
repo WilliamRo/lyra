@@ -1189,6 +1189,79 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_task_numbers_fit_below_priority_in_owner_and_guest_project_rows(self):
+    owner = self.board.owner
+    guest = self.board.seed_guests()['people']['alice'][1]['principal_id']
+    pid = owner.call('POST','/api/v1/projects',{'name':'Release checklist','member_ids':[self.board.ids['gem']]})['project']['id']
+    # Set up a four-digit ID without creating a thousand tasks in this disposable database.
+    with self.board.app.db.tx() as db:
+      db.execute("INSERT INTO tasks(id,project_id,title,created_at,updated_at) VALUES(1233,?,'Prior task',0,0)",(pid,))
+    path = f'/api/v1/projects/{pid}/tasks'
+    high = owner.call('POST',path,{'title':'Review release notes','description':'Check the final copy.',
+                      'priority':2,'assignee_ids':[self.board.ids['gem']]})['task']['id']
+    normal = owner.call('POST',path,{'title':'Confirm sign-off','description':'Record the review decision.',
+                        'priority':1,'assignee_ids':[self.board.ids['gem']]})['task']['id']
+    self.assertEqual(high,1234)
+    self.post_line('owner',high,'Checking references across all supported versions and collecting final edits '
+                   'from the release reviewers before publishing the notes.')
+    with self.board.app.db.tx() as db:
+      db.execute('DELETE FROM tasks WHERE id=1233')
+      db.execute('DELETE FROM task_history WHERE task_id=?',(normal,))  # Legacy task without current work.
+    owner.call('PATCH',f'/api/v1/admin/guests/{guest}',{'project_ids':[pid],'task_ids':[]})
+    proxy = QAProxy(self.board,browser_auth=True)
+    self.addCleanup(proxy.close)
+    geometry = """[...document.querySelectorAll('.proj-detail .task')].map(row => {
+      const num = row.querySelector(':scope > .task-num.tnum');
+      const n = num.getBoundingClientRect();
+      const prio = row.querySelector(':scope > .prio').getBoundingClientRect();
+      const intersects = el => {
+        const r = el.getBoundingClientRect();
+        return r.left < n.right && n.left < r.right && r.top < n.bottom && n.top < r.bottom;
+      };
+      return {id:Number(row.dataset.taskId),text:num.textContent,tip:num.dataset.tip,
+        below:n.top >= prio.bottom && Math.abs(n.left-prio.left) <= 1,
+        collisions:[...row.querySelectorAll('.prio,.task-title,.task-now,.task-desc,.task-side')].filter(intersects).length,
+        fits:row.scrollWidth <= row.clientWidth && num.scrollWidth <= num.clientWidth &&
+          n.width <= parseFloat(getComputedStyle(document.documentElement).fontSize)*4.2+1,
+        hasWork:!!row.querySelector('.task-now'),nowrap:getComputedStyle(num).whiteSpace,
+        digits:getComputedStyle(num).fontVariantNumeric};
+    })"""
+    for role in ('owner','guest'):
+      for width in (1440,960,390,360):
+        with self.subTest(role=role,width=width):
+          c = Chrome().open_page(width,900 if width==1440 else 844,mobile=width<600)
+          try:
+            if role == 'owner':
+              qa_shots._start(c,self.proxy.base)
+            else:
+              c.navigate(proxy.base+'/guest')
+              c.wait_for("!document.querySelector('#login').hidden")
+              self.board_signin(c,'alice')
+            self.board_click(c,'[data-tab="projects"]')
+            self.board_click(c,f'.proj-card[data-project-id="{pid}"] .proj-card-main')
+            c.wait_for("document.querySelectorAll('.proj-detail .task > .task-num').length === 2",timeout=4)
+            for theme in ('light','dark'):
+              c.send('Emulation.setEmulatedMedia',{'features':[{'name':'prefers-color-scheme','value':theme}]})
+              c.eval('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+              c.eval("Promise.allSettled(document.getAnimations().filter(a=>a instanceof CSSTransition).map(a=>a.finished))")
+              rows = {r['id']:r for r in c.eval(geometry)}
+              self.assertEqual(set(rows),{high,normal})
+              for tid,row in rows.items():
+                self.assertEqual((row['text'],row['tip']),(f'#{tid}',f'Task #{tid}'))
+                self.assertTrue(row['below'] and row['fits'],row)
+                self.assertEqual((row['collisions'],row['hasWork'],row['nowrap']),(0,tid==high,'nowrap'))
+                self.assertIn('tabular-nums',row['digits'])
+              self.assertTrue(c.eval('document.documentElement.scrollWidth <= document.documentElement.clientWidth'))
+              out = os.environ.get('LYRA_TASK_NUM_SHOTS')
+              if out and width in (1440,390):
+                Path(out).mkdir(exist_ok=True,parents=True)
+                c.screenshot(Path(out)/f'{role}-{width}-{theme}.png')
+            problems = [issue for issue in c.console_problems() if not (
+              role == 'guest' and '401 (Unauthorized)' in issue and issue.endswith('/api/v1/auth/me]'))]
+            self.assertEqual(problems,[])
+          finally:
+            c.close()
+
   def test_project_card_layout_with_long_names_and_many_members(self):
     owner = self.board.owner
     team = [self.board.join(name.lower().split()[0], name, 'mac-mini.local', 'openai', checkin=False).pid
