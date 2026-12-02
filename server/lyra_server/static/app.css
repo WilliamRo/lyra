@@ -990,6 +990,7 @@ html[data-kb-fit] #compose-error { margin-top: 0; white-space: nowrap; overflow:
 .project-manager, .project-manager .person { min-width: 0; max-width: 100%; }
 .task { display: grid; grid-template-columns: 4.2rem minmax(0, 1fr) auto; align-items: center; gap: .3rem .7rem;
   grid-template-areas: "prio title side" "num now now" ". desc desc" ". who who"; padding: .55rem .2rem; border-bottom: 1px solid var(--line); }
+.task:not(:has(> .task-now)) { grid-template-areas: "prio title side" "num desc desc" ". who who"; }
 .task .prio { grid-area: prio; justify-self: start; }
 .task-num { grid-area: num; justify-self: start; align-self: start; white-space: nowrap;
   color: var(--muted); font-size: .78rem; line-height: 1.35; }
@@ -1013,6 +1014,7 @@ html[data-kb-fit] #compose-error { margin-top: 0; white-space: nowrap; overflow:
 @media (max-width: 1199px) {
   .task { grid-template-columns: 4.2rem minmax(0, 1fr); row-gap: .5rem;
     grid-template-areas: "prio title" "num now" "desc desc" "who who" "side side"; }
+  .task:not(:has(> .task-now)) { grid-template-areas: "prio title" "num desc" "who who" "side side"; }
   .task .prio { align-self: start; margin-top: .15rem; }
   .task-side { flex-wrap: wrap; justify-content: flex-start; }
 }

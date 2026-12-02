@@ -1214,6 +1214,7 @@ class WiredBoardTests(unittest.TestCase):
       const num = row.querySelector(':scope > .task-num.tnum');
       const n = num.getBoundingClientRect();
       const prio = row.querySelector(':scope > .prio').getBoundingClientRect();
+      const desc = row.querySelector('.task-desc').getBoundingClientRect();
       const intersects = el => {
         const r = el.getBoundingClientRect();
         return r.left < n.right && n.left < r.right && r.top < n.bottom && n.top < r.bottom;
@@ -1223,6 +1224,7 @@ class WiredBoardTests(unittest.TestCase):
         collisions:[...row.querySelectorAll('.prio,.task-title,.task-now,.task-desc,.task-side')].filter(intersects).length,
         fits:row.scrollWidth <= row.clientWidth && num.scrollWidth <= num.clientWidth &&
           n.width <= parseFloat(getComputedStyle(document.documentElement).fontSize)*4.2+1,
+        descBesideNumber:desc.left >= n.right && desc.top < n.bottom && n.top < desc.bottom,
         hasWork:!!row.querySelector('.task-now'),nowrap:getComputedStyle(num).whiteSpace,
         digits:getComputedStyle(num).fontVariantNumeric};
     })"""
@@ -1250,6 +1252,7 @@ class WiredBoardTests(unittest.TestCase):
                 self.assertEqual((row['text'],row['tip']),(f'#{tid}',f'Task #{tid}'))
                 self.assertTrue(row['below'] and row['fits'],row)
                 self.assertEqual((row['collisions'],row['hasWork'],row['nowrap']),(0,tid==high,'nowrap'))
+                self.assertEqual(row['descBesideNumber'],tid==normal)
                 self.assertIn('tabular-nums',row['digits'])
               self.assertTrue(c.eval('document.documentElement.scrollWidth <= document.documentElement.clientWidth'))
               out = os.environ.get('LYRA_TASK_NUM_SHOTS')
