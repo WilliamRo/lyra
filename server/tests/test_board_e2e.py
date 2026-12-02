@@ -5540,7 +5540,16 @@ class WiredBoardTests(unittest.TestCase):
             def back():
               if width<960:
                 self.board_click(c,'.proj-back')
-            select(other)
+            # Opening an empty notebook must not move tasks underneath a pointer while its GET completes.
+            pending = self.proxy.qa.hold_next(endpoint,query_re=f'scope=project&id={other}')
+            self.addCleanup(pending.set)
+            self.board_click(c,f'.proj-card[data-project-id="{other}"] .proj-card-main')
+            c.wait_for("!!document.querySelector('.proj-mem-loading')")
+            toolbar_y = "document.querySelector('.proj-detail .proj-toolbar').getBoundingClientRect().top"
+            before = c.eval(toolbar_y)
+            pending.set()
+            c.wait_for("!!document.querySelector('.proj-memory .meter')")
+            self.assertAlmostEqual(before,c.eval(toolbar_y),delta=1)
             self.assertEqual(c.eval("document.querySelector('.proj-mem-toggle').getAttribute('aria-expanded')"),'false')
             self.assertIsNone(c.eval("document.querySelector('.proj-mem-badge')"))
             self.assertEqual(c.eval("document.querySelector('.proj-mem-usage').innerText"),'0 / 3,000 chars')
@@ -5655,13 +5664,13 @@ class WiredBoardTests(unittest.TestCase):
     def choose(pid):
       self.board_click(c,f'.proj-card[data-project-id="{pid}"] .proj-card-main')
     choose(project)
-    c.wait_for("document.querySelector('.proj-mem-status')?.textContent === 'Loading project memory…'")
+    c.wait_for("document.querySelector('.proj-mem-loading')?.textContent === 'Loading project memory…'")
     failing.set()
     c.wait_for("!!document.querySelector('.proj-mem-retry')")
     old = self.proxy.qa.hold_next(path,query_re=f'scope=project&id={project}')
     self.addCleanup(old.set)
     self.board_click(c,'.proj-mem-retry')
-    c.wait_for("document.querySelector('.proj-mem-status').textContent === 'Loading project memory…'")
+    c.wait_for("document.querySelector('.proj-mem-loading')?.textContent === 'Loading project memory…'")
     choose(other)
     c.wait_for("document.querySelector('.proj-mem-text')?.textContent === 'Second project only.'")
     old.set()

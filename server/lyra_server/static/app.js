@@ -6177,11 +6177,13 @@ function paintMemory(panel) {
   }
   panel.usage.replaceChildren();
   panel.status.replaceChildren();
-  panel.status.hidden = !!data && !item.error;
+  panel.status.hidden = !item?.error;
   if (item?.error) {
     panel.status.append('Could not load project memory. ', h('button', { type: 'button', class: 'quiet proj-mem-retry',
       onclick: () => invalidateProjectMemory(panel.id), text: 'Retry' }));
-  } else if (!data) panel.status.textContent = 'Loading project memory…';
+  } else if (!data) {
+    panel.usage.append(h('span', { class: 'proj-mem-loading', role: 'status', text: 'Loading project memory…' }));
+  }
   if (data) {
     const used = data.used * 100 / data.cap;
     const amount = data.used.toLocaleString('en-US') + ' / ' + data.cap.toLocaleString('en-US') + ' chars';

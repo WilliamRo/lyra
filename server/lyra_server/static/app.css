@@ -996,6 +996,8 @@ html[data-kb-fit] #compose-error { margin-top: 0; white-space: nowrap; overflow:
 .proj-mem-badge { min-width: 1.25rem; padding: 0 .3rem; border-radius: var(--r-pill); background: var(--hover); text-align: center; }
 .proj-mem-count, .proj-mem-meta, .proj-mem-hint { font-size: .75rem; color: var(--muted); }
 .proj-mem-usage { margin-left: auto; min-width: 0; width: 10.2rem; }
+.proj-mem-usage:has(.proj-mem-loading) { width: auto; }
+.proj-mem-loading { display: block; color: var(--muted); font-size: .78rem; text-align: right; font-weight: 400; }
 .proj-mem-usage .fill.accent { background: var(--accent); }
 .proj-mem-usage .track { height: 5px; }
 .proj-mem-list { list-style: none; padding: 0; margin: 0; max-height: 260px; overflow-y: auto; overscroll-behavior: contain; }
