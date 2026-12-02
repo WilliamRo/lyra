@@ -4213,17 +4213,21 @@ class CurrentWorkTests(ServerCase):
       self.api(agent, 'POST', f'deliveries/{lease}/delivered')
       self.checkin(agent, status={'busy': True, 'activity': {'state':'busy', 'turn_started_at':self.clock()}})
     self.assertEqual({w['agent']['id'] for w in now()}, {a.pid, b.pid})
-    self.assertTrue(all(w['summary'].startswith('replying to ') for w in now()))
+    self.assertTrue(all(w['summary'] is None and w['replying_to'] == {'display_name':'Owner'} for w in now()))
     for agent, summary in ((a, 'Writing notes'), (b, 'Drawing charts')):
       self.clock.advance(1)
       self.api(agent, 'PUT', f'messages/{mid}/progress', {'phase': 'working', 'summary': summary})
     live = now()
     self.assertEqual([(w['agent']['id'], w['summary']) for w in live], [(b.pid, 'Drawing charts'), (a.pid, 'Writing notes')])
-    self.assertEqual(set(live[0]), {'agent','summary','since'})
+    self.assertEqual(set(live[0]), {'agent','summary','since','replying_to'})
+    self.assertIsNone(live[0]['replying_to'])
     self.assertEqual(set(live[0]['agent']), {'id','handle','display_name','avatar'})
     outsider = self.agent(owner, 'now-outsider')
     self.assertNotIn('Drawing charts', json.dumps(self.api(outsider, 'GET', 'projects')))
     self.assertIn('Drawing charts', json.dumps(self.api(a, 'GET', 'projects')))
+    for route in ('senate/senators', 'senate/consul'):
+      self.api(owner, 'POST', route, {'principal_id':outsider.pid})
+      self.assertIn('Drawing charts', json.dumps(self.api(outsider, 'GET', 'projects')))
     # One participant switches to a sibling task, then to a DM. Neither can label the shared task.
     for path, body in ((f"conversations/{private['conversation_id']}/messages", {'body':'@now-b next'}),
                        ('messages', {'to': b.pid, 'body':'DM'})):
@@ -4253,6 +4257,11 @@ class CurrentWorkTests(ServerCase):
     t = next(t for t in project['tasks'] if t['id'] == tid)
     self.assertEqual((t['blocked_update'], t['current_work']['actor']['id']), (update, a.pid))
     self.assertIsNone(self.api(owner, 'PATCH', f'tasks/{tid}', {'status':'in_review'})['task']['blocked_update'])
+    with self.app.db.tx() as c:  # A task created before timeline recording began.
+      c.execute('DELETE FROM task_history WHERE task_id=?', (tid,))
+    self.clock.advance(1)
+    first = self.api(owner, 'PATCH', f'tasks/{tid}', {'status':'blocked'})['task']
+    self.assertEqual((first['blocked_update']['actor']['handle'], first['blocked_update']['at']), ('owner', self.clock()))
 
   def test_guest_task_work_stream_only_invalidates_for_visible_changes(self):
     owner = self.owner()

@@ -281,10 +281,10 @@ class ProjectsMixin:
         "UNION ALL SELECT mp.summary FROM message_progress mp JOIN messages m ON m.id=mp.message_id "
         "WHERE mp.message_id=? AND m.recipient_id=? AND mp.phase!='done' "
         "AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id)", (mid, pid, mid, pid)).fetchone()
-      sender = work.get('from') or {}
-      summary = (progress['summary'] if progress else None) or 'replying to ' + (
-        sender.get('display_name') or sender.get('handle') or 'a message')
-      result.setdefault(tid, []).append({'agent': person, 'summary': summary, 'since': work['since']})
+      summary = progress['summary'] if progress else None
+      sender = work.get('from')
+      replying_to = {'display_name': sender['display_name'] or sender['handle']} if sender and not summary else None
+      result.setdefault(tid, []).append({'agent': person, 'summary': summary, 'since': work['since'], 'replying_to': replying_to})
     for workers in result.values():
       workers.sort(key=lambda w: (-w['since'], w['agent']['id']))
     return result
@@ -294,9 +294,9 @@ class ProjectsMixin:
     # its own edit, or to the entry where this uninterrupted blocked period actually started.
     rows = self._batched(HISTORY_SELECT + """
       WHERE h.id IN (SELECT MAX(b.id) FROM task_history b WHERE b.task_id IN ({marks})
-        AND b.status='blocked' AND (b.kind IN ('created','blocked') OR (b.kind='status' AND 'blocked' != (
+        AND b.status='blocked' AND (b.kind IN ('created','blocked') OR (b.kind='status' AND 'blocked' != COALESCE((
           SELECT prev.status FROM task_history prev WHERE prev.task_id=b.task_id AND prev.id<b.id
-          ORDER BY prev.id DESC LIMIT 1))) GROUP BY b.task_id)""", tids)
+          ORDER BY prev.id DESC LIMIT 1),''))) GROUP BY b.task_id)""", tids)
     return {e['task_id']: {'actor': e['actor'], 'at': e['created_at']} for e in _entries(self.db.conn, rows)}
 
   def projects_view(self, project_id=None, board_agents=None, actor=None, admin=False):
