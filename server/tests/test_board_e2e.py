@@ -5165,6 +5165,37 @@ class WiredBoardTests(unittest.TestCase):
         finally:
           c.close()
 
+  def test_reopened_project_and_task_drawers_keep_handoff_and_status_actions(self):
+    owner, ids = self.board.owner, self.board.ids
+    team = [ids['dario'],ids['gem']]
+    project = owner.call('POST','/api/v1/projects',{'name':'Reopen QA','member_ids':team,
+                                                    'pm_principal_id':ids['dario']})['project']
+    task = owner.call('POST',f"/api/v1/projects/{project['id']}/tasks",{
+      'title':'Reopen task','assignee_ids':team,'leader_principal_id':ids['dario']})['task']
+    for group, prompt in ((project,'Pick a new PM'),(task,'Pick a new leader')):
+      with self.subTest(group=group['conversation_id']):
+        c = Chrome().open_page(1440,900)
+        self.addCleanup(c.close)
+        qa_shots._start(c,self.proxy.base)
+        cid = group['conversation_id']
+        c.eval(f"openConv({cid},{{user:true}})")
+        c.wait_for(f"S.msgsConvId === {cid}")
+        for opening in (1,2):
+          self.board_click(c,'.gs-btn')
+          c.wait_for("document.querySelector('#members-drawer').open",timeout=3)
+          c.eval("Promise.all(document.querySelector('#members-drawer').getAnimations().map(a=>a.finished))")
+          self.board_click(c,'#members-body .is-lead [data-control=remove]')
+          self.assertIn(prompt,c.eval("document.querySelector('.drawer-prompt')?.textContent || ''"),opening)
+          self.board_click(c,'.prompt-cancel')
+          tray = f'#members-body [data-member-id="{ids["gem"]}"] [data-control=tray]'
+          self.board_click(c,tray)
+          self.assertTrue(c.eval("document.querySelector('.drawer-actions button')?.getAttribute('aria-label') === 'Message Gem'"),opening)
+          self.board_click(c,tray)
+          self.assertFalse(c.eval("!!document.querySelector('.drawer-actions')"),opening)
+          self.board_click(c,'#members-close')
+          c.wait_for("!document.querySelector('#members-drawer').open && document.activeElement.matches('.gs-btn')",timeout=3)
+        self.assertEqual(c.console_problems(),[])
+
   def test_member_drawer_atomic_handoffs_and_guest_scope(self):
     owner = self.board.owner
     fixture = self.board.seed_guests()
@@ -5251,6 +5282,36 @@ class WiredBoardTests(unittest.TestCase):
     result = snapshot()
     self.assertIsNone(result['pm_principal_id'])
     self.assertEqual({p['id'] for p in result['members']},{ids['claude'],ids['kimi']})
+
+  def test_live_removal_preview_refreshes_when_only_a_non_successor_changes(self):
+    owner, ids = self.board.owner, self.board.ids
+    next_id, extra_id = sorted([ids['claude'],ids['gem']])
+    team = [ids['dario'],next_id,extra_id]
+    p = owner.call('POST','/api/v1/projects',{'name':'Live removal QA','member_ids':team,
+                                                'pm_principal_id':ids['dario']})['project']
+    task = owner.call('POST',f"/api/v1/projects/{p['id']}/tasks",{
+      'title':'Live task','assignee_ids':team[:2],'leader_principal_id':ids['dario']})['task']
+    c = Chrome().open_page(1440,900)
+    self.addCleanup(c.close)
+    qa_shots._start(c,self.proxy.base)
+    c.eval(f"openConv({p['conversation_id']},{{user:true}})")
+    c.wait_for(f"S.msgsConvId === {p['conversation_id']}")
+    self.board_click(c,'.gs-btn')
+    c.eval("Promise.all(document.querySelector('#members-drawer').getAnimations().map(a=>a.finished))")
+    self.board_click(c,'#members-body .is-lead [data-control=remove]')
+    preview = c.eval("document.querySelector('.drawer-prompt').textContent")
+    owner.call('PATCH',f"/api/v1/tasks/{task['id']}",{'assignee_ids':team,
+               'leader_principal_id':ids['dario'],'expected_version':task['version']})
+    c.wait_for(f"projectById({p['id']}).tasks[0].assignees.length === 3")
+    self.assertEqual(c.eval("document.querySelector('.drawer-prompt').textContent"),preview)
+    self.board_click(c,'.drawer-prompt [aria-label="Choose Gem"]')
+    c.wait_for("document.querySelector('#members-live').textContent.includes('removed') || "
+               "document.querySelector('#members-notice').textContent")
+    self.assertEqual(c.eval("document.querySelector('#members-notice').textContent"),'')
+    project = next(x for x in owner.call('GET','/api/v1/projects')['projects'] if x['id']==p['id'])
+    self.assertEqual(project['pm_principal_id'],ids['gem'])
+    self.assertEqual(project['tasks'][0]['leader_principal_id'],next_id)
+    self.assertEqual({m['id'] for m in project['tasks'][0]['assignees']},{next_id,extra_id})
 
   def test_project_removal_can_handoff_first_and_links_sole_tasks(self):
     owner, ids = self.board.owner, self.board.ids

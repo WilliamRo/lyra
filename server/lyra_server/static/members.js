@@ -159,6 +159,9 @@ function openMembers(cid, trigger) {
     $('members-filter').value = '';
     $('members-live').textContent = '';
     clear($('members-notice'));
+    // Reconcile only within one opening. Row callbacks belong to this drawer session.
+    clear($('members-body'));
+    clear($('members-options'));
     $('members-drawer').classList.remove('closing');
     $('members-drawer').showModal();
     renderMembers();
@@ -362,6 +365,7 @@ function drawerPrompt(state,ctx,person) {
     const tasks = affectedTasks(ctx.project,person.id);
     const blockers = tasks.filter(t=>t.assignees.length === 1);
     const impact = removalImpact(ctx.project,person.id);
+    box.dataset.impact = impact;
     if (tasks.length) box.append(h('p',{text:'Also removes ' + person.display_name + ' from ' + tasks.length +
       ' unfinished task' + (tasks.length === 1 ? ': ' : 's: ') + tasks.map(t=>'#'+t.id).join(', ') + '.'}));
     for (const t of tasks.filter(t=>taskLeaderId(t) === person.id)) {
