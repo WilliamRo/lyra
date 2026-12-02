@@ -6142,10 +6142,11 @@ function memoryRow(entry) {
   const editor = entry.updated_by || author;
   const identity = S.board.owner?.id === editor.id ? { ...S.board.owner, kind: 'owner' } : agentById(editor.id);
   const person = { ...identity, ...editor };
-  const date = entry.updated_at || entry.created_at;
+  const revised = entry.version > 1;
+  const date = revised ? entry.updated_at || entry.created_at : entry.created_at;
   const who = person.display_name || person.handle;
-  const tip = editor.id === author.id ? 'Added by ' + who + ', ' + fullTime(date)
-    : 'Revised by ' + who + ', ' + fullTime(date) + ' (added by ' + (author.display_name || author.handle) + ')';
+  const originalAuthor = revised && editor.id !== author.id ? ' (added by ' + (author.display_name || author.handle) + ')' : '';
+  const tip = (revised ? 'Revised by ' : 'Added by ') + who + ', ' + fullTime(date) + originalAuthor;
   const proposed = entry.status === 'proposed';
   return h('li', { class: 'proj-mem-row' + (proposed ? ' proposed' : '') },
     avatar(person, 'xs', { title: tip }),
@@ -6176,12 +6177,18 @@ function paintMemory(panel) {
     if (proposed.length) panel.count.append(h('span', { class: 'proj-mem-proposals', text: '· ' + proposed.length + ' proposed' }));
   }
   panel.usage.replaceChildren();
-  panel.status.replaceChildren();
-  panel.status.hidden = !item?.error;
   if (item?.error) {
-    panel.status.append('Could not load project memory. ', h('button', { type: 'button', class: 'quiet proj-mem-retry',
-      onclick: () => invalidateProjectMemory(panel.id), text: 'Retry' }));
-  } else if (!data) {
+    const retrying = !!projectMemory.request;
+    panel.statusText.textContent = retrying ? 'Loading project memory… ' : 'Could not load project memory. ';
+    panel.retry.setAttribute('aria-disabled', String(retrying));
+    if (!panel.retry.parentNode) panel.status.append(panel.statusText, panel.retry);
+    panel.status.hidden = false;
+  } else {
+    if (document.activeElement === panel.retry) panel.toggle.focus({ preventScroll: true });
+    panel.status.hidden = true;
+    panel.status.replaceChildren();
+  }
+  if (!data && !item?.error) {
     panel.usage.append(h('span', { class: 'proj-mem-loading', role: 'status', text: 'Loading project memory…' }));
   }
   if (data) {
@@ -6191,8 +6198,8 @@ function paintMemory(panel) {
   }
   panel.list.replaceChildren(...active.concat(proposed).map(memoryRow));
   panel.list.hidden = !panel.hasRows;
-  panel.empty.hidden = !data || panel.hasRows;
-  panel.hint.hidden = !data;
+  panel.empty.hidden = panel.hasRows || (!data && !!item?.error);
+  panel.empty.textContent = data ? 'No notes yet.' : 'Loading project memory…';
   setMemoryOpen(panel);
   panel.list.scrollTop = top;
 }
@@ -6210,12 +6217,15 @@ function projectMemorySection(p) {
         setMemoryOpen(panel);
       } }, icon('chevron', 14), h('strong', { text: 'Memory' }), count, usage);
     const status = h('div', { class: 'proj-mem-status', role: 'status' });
+    const statusText = document.createTextNode('');
+    const retry = h('button', { type: 'button', class: 'quiet proj-mem-retry', text: 'Retry',
+      onclick: () => { if (!projectMemory.request) invalidateProjectMemory(p.id); } });
     const list = h('ul', { class: 'proj-mem-list' });
     const empty = h('p', { class: 'proj-mem-empty', text: 'No notes yet.' });
     const hint = h('p', { class: 'proj-mem-hint' });
     const body = h('div', { id }, list, empty, hint);
     const section = h('section', { class: 'proj-memory', 'aria-label': 'Project memory' }, toggle, status, body);
-    panel = { id: p.id, section, toggle, count, usage, status, list, empty, hint, body };
+    panel = { id: p.id, section, toggle, count, usage, status, statusText, retry, list, empty, hint, body };
     projectMemory.panel = panel;
     paintMemory(panel);
   }
@@ -6226,7 +6236,7 @@ function projectMemorySection(p) {
 
 function invalidateProjectMemory(id) {
   for (const [pid, item] of projectMemory.cache) {
-    if (id == null || id === pid) { item.dirty = true; item.error = false; }
+    if (id == null || id === pid) item.dirty = true;
   }
   if (id == null || id === projectMemory.panel?.id) {
     cancelMemoryRequest();
@@ -6251,7 +6261,7 @@ async function syncProjectMemory() {
   const controller = new AbortController();
   const sequence = ++projectMemory.sequence;
   projectMemory.request = controller;
-  if (!item.data) paintMemory(panel);
+  if (!item.data || item.error) paintMemory(panel);
   try {
     const data = await api('GET', '/api/v1/memory?scope=project&id=' + panel.id, undefined, {}, { signal: controller.signal });
     if (sequence !== projectMemory.sequence) return;

@@ -5512,13 +5512,14 @@ class WiredBoardTests(unittest.TestCase):
       return client.call('PATCH',endpoint + '/' + str(entry['id']),
                          {'expected_version':entry['version'],'body':body})['entry']
     revised = change(pm, add(owner, 'Draft review procedure.'), 'Review board changes at desktop and phone widths.')
-    add(pm, 'Keep <b>plain text</b> readable in both themes.')
-    add(owner, 'Read the project notes before starting a new task.')
+    created = add(pm, 'Keep <b>plain text</b> readable in both themes.')
+    self_edit = change(owner, add(owner, 'Read the notes.'), 'Read the project notes before starting a new task.')
     # Ordinary project writes become active. Seed a proposal and a multiline legacy note in this fixture.
     proposal = add(pm, 'Include the PM when revising the release checklist.')
     with board.app.db.tx() as conn:
       conn.execute("UPDATE memories SET status='proposed' WHERE id=?", (proposal['id'],))
       conn.execute("UPDATE memories SET body=replace(body,'readable','readable' || char(10)) WHERE body LIKE '%<b>%'")
+      conn.execute('UPDATE memories SET created_at=created_at-86400 WHERE id IN (?,?)',(self_edit['id'],revised['id']))
     book = owner.call('GET',f'{endpoint}?scope=project&id={pid}')
     usage = str(book['used']) + ' / 3,000 chars'
     shotdir = os.environ.get('LYRA_PROJECT_MEMORY_SHOTS')
@@ -5576,9 +5577,12 @@ class WiredBoardTests(unittest.TestCase):
               && mem.scrollWidth<=mem.clientWidth+1 && document.documentElement.scrollWidth<=innerWidth
               && mem.parentElement.scrollWidth<=mem.parentElement.clientWidth+1"""))
             self.assertEqual(c.eval("rows()[0].querySelector('.avatar').dataset.agentAvatarId"), str(pm.pid))
-            self.assertTrue(c.eval("""rows()[0].querySelector('.avatar').dataset.tip.startsWith('Revised by Dario, ')
-              && rows()[0].querySelector('.proj-mem-meta').dataset.tip.endsWith('(added by Owner)')
-              && rows()[1].querySelector('.avatar').dataset.tip.startsWith('Added by Dario, ')"""))
+            for index, label, date, suffix in ((0,'Revised by Dario',revised['updated_at'],' (added by Owner)'),
+                                               (1,'Added by Dario',created['created_at'],''),
+                                               (2,'Revised by Owner',self_edit['updated_at'],'')):
+              expected = label + ', ' + c.eval(f'fullTime({date})') + suffix
+              for selector in ('.avatar','.proj-mem-meta'):
+                self.assertEqual(c.eval(f"rows()[{index}].querySelector('{selector}').dataset.tip"), expected)
             capture(c,f'{width}-{theme}-expanded.png')
             c.eval("toggle.focus(); renderProjects()")
             self.assertTrue(c.eval("document.activeElement===toggle && document.querySelector('.proj-memory')===mem"))
@@ -5643,6 +5647,63 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result,['1· 1 proposed','My proposal.',2,False])
     self.assertEqual(c.console_problems(),[])
 
+  def test_project_memory_task_click_across_empty_response(self):
+    pid, conv = self.board.project_id, self.board.task_conv
+    for width in (1440,390):
+      for expand in (False,True):
+        with self.subTest(width=width,expand=expand):
+          c = Chrome().open_page(width,900 if width==1440 else 844,mobile=width==390)
+          pending = self.proxy.qa.hold_next('/api/v1/memory',query_re=f'scope=project&id={pid}')
+          try:
+            qa_shots._start(c,self.proxy.base)
+            self.board_click(c,'[data-tab=projects]')
+            self.board_click(c,f'.proj-card[data-project-id="{pid}"] .proj-card-main')
+            c.wait_for("!!document.querySelector('.proj-mem-loading')")
+            if expand:
+              self.board_click(c,'.proj-mem-toggle')
+              self.assertEqual(c.eval("document.querySelector('.proj-mem-empty').innerText"),'Loading project memory…')
+            selector = f'.proj-detail .task-chat[data-conv-id="{conv}"]'
+            qa_shots._ready(c, "!!document.querySelector(" + json.dumps(selector) + ") && S.conn.up")
+            c.eval("window.chatButtonUnderTest = document.querySelector(" + json.dumps(selector) + ");"
+                   "chatButtonUnderTest.scrollIntoView({block:'center'});"
+                   "window.chatPoint=()=>{const r=chatButtonUnderTest.getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]}")
+            x,y = c.eval('chatPoint()')
+            if width==390:
+              c.send('Input.dispatchTouchEvent',{'type':'touchStart','touchPoints':[{'x':x,'y':y}]})
+            else:
+              c.send('Input.dispatchMouseEvent',{'type':'mousePressed','x':x,'y':y,'button':'left','clickCount':1})
+            pending.set()
+            c.wait_for("!!document.querySelector('.proj-memory .meter')")
+            self.assertAlmostEqual(c.eval('chatPoint()[1]'),y,delta=1)
+            if width==390:
+              c.send('Input.dispatchTouchEvent',{'type':'touchEnd','touchPoints':[]})
+            else:
+              c.send('Input.dispatchMouseEvent',{'type':'mouseReleased','x':x,'y':y,'button':'left','clickCount':1})
+            c.wait_for(f"currentTab()==='chats' && S.msgsConvId==={conv}")
+          finally:
+            pending.set()
+            c.close()
+
+  def test_project_memory_keyboard_retry_focus(self):
+    c = Chrome().open_page(1440,900)
+    self.addCleanup(c.close)
+    qa_shots._start(c,self.proxy.base)
+    self.board_click(c,'[data-tab=projects]')
+    first = self.proxy.qa.fail_held('/api/v1/memory')
+    self.addCleanup(first.set)
+    first.set()
+    self.board_click(c,f'.proj-card[data-project-id="{self.board.project_id}"] .proj-card-main')
+    c.wait_for("!!document.querySelector('.proj-mem-retry')")
+    second = self.proxy.qa.fail_held('/api/v1/memory')
+    self.addCleanup(second.set)
+    c.eval("window.retry = document.querySelector('.proj-mem-retry'); retry.focus()")
+    self.press(c,'Enter','Enter',13,'\r')
+    c.wait_for("retry.getAttribute('aria-disabled') === 'true' && document.activeElement===retry")
+    second.set()
+    c.wait_for("retry.getAttribute('aria-disabled') === 'false' && document.activeElement===retry")
+    self.press(c,'Enter','Enter',13,'\r')
+    c.wait_for("!!document.querySelector('.proj-memory .meter') && document.activeElement.matches('.proj-mem-toggle')")
+
   def test_project_memory_error_retry_navigation_and_guest(self):
     board = self.board
     path = '/api/v1/memory'
@@ -5670,7 +5731,7 @@ class WiredBoardTests(unittest.TestCase):
     old = self.proxy.qa.hold_next(path,query_re=f'scope=project&id={project}')
     self.addCleanup(old.set)
     self.board_click(c,'.proj-mem-retry')
-    c.wait_for("document.querySelector('.proj-mem-loading')?.textContent === 'Loading project memory…'")
+    c.wait_for("document.querySelector('.proj-mem-retry')?.getAttribute('aria-disabled') === 'true'")
     choose(other)
     c.wait_for("document.querySelector('.proj-mem-text')?.textContent === 'Second project only.'")
     old.set()
