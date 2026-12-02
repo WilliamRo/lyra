@@ -5459,7 +5459,10 @@ class PendingQuestionTests(ServerCase):
     self.assertEqual([(e['card_index'], e['reason']) for e in self.events(cursor)], [(1, 'answered')])
     cursor = self.app.events.latest_id()
     self.reply(owner, two['id'], 'Skip this one, thanks.')
-    self.assertEqual([(e['card_index'], e['reason']) for e in self.events(cursor)], [(0, 'replied')])
+    self.assertEqual(self.events(cursor), [])
+    self.assertIn((two['id'], 0), self.keys(owner))
+    self.reply(owner, two['id'], '**Deferred: Alpha**\nWaiting on the spec.')
+    self.assertEqual([(e['card_index'], e['reason']) for e in self.events(cursor)], [(0, 'deferred')])
     first = self.say(agent, self.card('Same ask'))
     cursor = self.app.events.latest_id()
     second = self.say(agent, self.card('  same   ASK '))
@@ -5486,8 +5489,8 @@ class PendingQuestionTests(ServerCase):
 
   def test_spec_fixture_matches_the_client_parser(self):
     from lyra_server.questions import parse_question_spec
-    source = (Path(__file__).parent / 'js' / 'fixtures' / 'question_specs.js').read_text()
-    cases = json.loads(source.split('var QUESTION_SPEC_CASES =', 1)[1].strip().rstrip(';'))
+    source = (Path(__file__).parent / 'js' / 'fixtures' / 'question_specs.js').read_text(encoding='utf-8')
+    cases, _ = json.JSONDecoder().raw_decode(source.split('var QUESTION_SPEC_CASES =', 1)[1].lstrip())
     self.assertGreaterEqual(len(cases), 20)
     for case in cases:
       spec = parse_question_spec(case['src'])
@@ -5495,6 +5498,49 @@ class PendingQuestionTests(ServerCase):
       if spec:
         self.assertEqual((spec['title'], len(spec['questions']), spec['can_answer']),
                          (case['title'], case['count'], case['can_answer']), case['src'][:60])
+
+  def test_shared_question_reply_fixture(self):
+    from lyra_server.questions import deferred_note, reads_answers
+    source = (Path(__file__).parent / 'js' / 'fixtures' / 'question_specs.js').read_text(encoding='utf-8')
+    cases, _ = json.JSONDecoder().raw_decode(source.split('var QUESTION_REPLY_CASES =', 1)[1].lstrip())
+    for case in cases:
+      with self.subTest(case=case):
+        spec = {'title': case['title'], 'questions': [{'label': 'Which branch?'}]}
+        note = deferred_note(spec, case['body'])
+        self.assertEqual(note, case['note'])
+        self.assertEqual(reads_answers(spec, case['body']), case['state'] == 'answered')
+        self.assertEqual(note is not None, case['state'] == 'deferred')
+    ordered, _ = json.JSONDecoder().raw_decode(source.split('var QUESTION_REPLY_ORDER_CASES =', 1)[1].lstrip())
+    owner = self.owner()
+    asker = self.agent(owner, 'reply-order')
+    for case in ordered:
+      with self.subTest(first_close=case['state']):
+        card = self.say(asker, self.card(case['title'], ('Which branch?',)))
+        cursor = self.app.events.latest_id()
+        replies = [self.reply(owner, card['id'], body) for body in case['bodies']]
+        self.assertEqual([event['reason'] for event in self.events(cursor)], [case['state']])
+        self.assertNotIn((card['id'], 0), self.keys(owner))
+        self.assert_rebuild_matches()
+        page = f"/api/v1/conversations/{card['conversation_id']}/messages?around={card['id']}&limit=1"
+        original, = owner.call('GET', page)[1]['messages']
+        winner = original['question_replies']['0']
+        self.assertEqual((winner['id'], winner['body']), (replies[1]['id'], case['bodies'][1]))
+
+  def test_defer_closes_only_the_addressed_card_and_survives_restart(self):
+    owner = self.owner()
+    agent = self.agent(owner, 'pq-defer')
+    ask = self.say(agent, self.card('Design') + '\n\n' + self.card('Release'))
+    cursor = self.app.events.latest_id()
+    for text in ('Looking into it.', '**Deferred: Release**\n ', '**Deferred: Elsewhere**\nNeed a date.'):
+      self.reply(owner, ask['id'], text)
+    self.assertEqual(self.events(cursor), [])
+    self.assertTrue({(ask['id'], 0), (ask['id'], 1)} <= set(self.keys(owner)))
+    self.reply(owner, ask['id'], '@pq-defer **Deferred: RELEASE:**\nNeed an owner.')
+    self.reply(owner, ask['id'], '**Deferred: Release**\nNeed a date too.')
+    self.assertEqual([(event['card_index'], event['reason']) for event in self.events(cursor)], [(1, 'deferred')])
+    self.assertNotIn((ask['id'], 1), self.keys(owner))
+    self.assertIn((ask['id'], 0), self.keys(owner))
+    self.assert_rebuild_matches()
 
   def test_answers_match_card_identity_not_open_siblings(self):
     owner = self.owner()
@@ -5514,8 +5560,8 @@ class PendingQuestionTests(ServerCase):
     lone = self.say(agent, self.card('Lone', ('One?', 'Two?')))
     cursor = self.app.events.latest_id()
     self.reply(owner, lone['id'], '**Answers: Lone**\n\n- **One?** a\n- **Two?** b')
-    self.assertEqual([e['reason'] for e in self.events(cursor)], ['replied'],
-                     'not the board format (blank line): a reply, as the board would show it')
+    self.assertEqual(self.events(cursor), [], 'a malformed answer is ordinary prose')
+    self.assertIn((lone['id'], 0), self.keys(owner))
     self.assert_rebuild_matches()
 
   def test_cancelled_card_message_is_hidden(self):
@@ -5569,6 +5615,10 @@ class PendingQuestionTests(ServerCase):
     self.reply(guest, shared['id'], '**Answers: Anyone**\n- **Which split?** test')
     self.assertEqual([e['reason'] for e in self.events(cursor)], ['answered'])
     self.assertNotIn((shared['id'], 0), self.keys(owner), 'a permitted guest answer closes it for the owner')
+    self.assertIn((private['id'], 0), self.keys(owner))
+    cursor = self.app.events.latest_id()
+    self.reply(guest, private['id'], '**Deferred: Owner only**\nNeed clarification.')
+    self.assertEqual(self.events(cursor), [])
     self.assertIn((private['id'], 0), self.keys(owner))
     again = self.say(agent, self.card('Anyone again', can_answer='guests'), conversation_id=cid)
     self.assertIn((again['id'], 0), self.keys(guest))

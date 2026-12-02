@@ -60,6 +60,14 @@ import qa_shots  # noqa: E402
 from qa_board import PASSWORD, QAProxy, SeededBoard, png_bytes  # noqa: E402
 
 
+SEED_ANSWERS = {
+  'CSP rollout': ('**Answers: CSP rollout**\n- **Where should the new policy apply first?** Staging\n'
+                  '- **Which reports do you want?** Violations\n- **Anything else?** _No answer_'),
+  'Release branch': ('**Answers: Release branch**\n- **Rebase onto which branch?** main\n'
+                     '- **Run which checks first?** Unit tests\n- **Note for the changelog:** _No answer_'),
+}
+
+
 @unittest.skipUnless(os.environ.get('LYRA_BROWSER_TESTS') == '1' and find_chrome(),
                      'set LYRA_BROWSER_TESTS=1 with Chrome or Chromium installed')
 class WiredBoardTests(unittest.TestCase):
@@ -1538,6 +1546,63 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_defer_question_preserves_badge_until_reply_and_renders_note_after_reload(self):
+    owner, asker = self.board.owner, self.board.agents['gem']
+    cid = self.board.project_conv
+    path = f'/api/v1/conversations/{cid}'
+    card = {'title': 'Release criteria', 'questions': [{'label': 'Proceed?', 'type': 'choice', 'options': ['Yes', 'No']}]}
+    mid = asker.call('POST', path + '/messages', {'body': '```lyra-questions\n' + json.dumps(card) + '\n```'})['message']['id']
+    chrome = Chrome().open_page(1440, 900)
+    self.addCleanup(chrome.close)
+    qa_shots._start(chrome, self.proxy.base)
+    row = f'.conv-row[data-conv-id="{cid}"]'
+    badge = f'document.querySelector(\'{row} .question-badge\')'
+    chrome.wait_for(f'!!{badge}', timeout=8)
+    chrome.eval(f'document.querySelector(\'{row} .conv-main\').click()')
+    section = f'.msg[data-msg-id="{mid}"] .md-q'
+    find = f'document.querySelector(\'{section}\')'
+    button = find + ".querySelector('.md-q-defer-btn')"
+    field = find + ".querySelector('.md-q-defer-input')"
+    chrome.wait_for(f"{find}?.classList.contains('is-active')", timeout=8)
+    before = chrome.eval(f"{badge}.getAttribute('aria-label')")
+    self.assertTrue(chrome.eval(f'{button}.disabled'))
+    for width, height in ((390, 844), (1440, 900)):
+      chrome.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': height, 'deviceScaleFactor': 1,
+                                                          'mobile': width == 390})
+      chrome.wait_for(f'{field}.offsetHeight >= {44 if width == 390 else 34}', timeout=5)
+      self.assertGreaterEqual(chrome.eval(f'{button}.offsetHeight'), 44 if width == 390 else 34)
+      self.assertEqual(chrome.eval(f'{field}.offsetTop'), chrome.eval(f'{button}.offsetTop'))
+      self.assertFalse(chrome.eval('document.documentElement.scrollWidth > innerWidth'))
+    note = 'Need <b>sign-off</b> before release.'
+    chrome.eval(f"{field}.value = {json.dumps(note)}; {field}.dispatchEvent(new Event('input'));")
+    prose = owner.call('POST', f'/api/v1/messages/{mid}/reply', {'body': '@gem Checking the criteria.'})['message']['id']
+    chrome.wait_for(f"""!!document.querySelector('.msg[data-msg-id="{prose}"]')""", timeout=8)
+    self.assertEqual(chrome.eval(f"{badge}.getAttribute('aria-label')"), before)
+    self.assertEqual(chrome.eval(f'{field}.value'), note)
+    self.assertFalse(chrome.eval(f'{button}.disabled'))
+    chrome.eval(f"{field}.dispatchEvent(new KeyboardEvent('keydown', {{key:'Enter', isComposing:true}}))")
+    self.assertTrue(chrome.eval(f"{find}.classList.contains('is-active')"))
+    chrome.eval(f"{button}.click()")
+    for reload_page in (False, True):
+      if reload_page:
+        chrome.navigate(self.proxy.base + '/')
+        chrome.wait_for(f"!!document.querySelector('{row} .conv-main')", timeout=10)
+        chrome.eval(f"document.querySelector('{row} .conv-main').click()")
+      chrome.wait_for(f"{find}?.classList.contains('is-deferred')", timeout=10)
+      self.assertEqual(chrome.eval(f"{find}.querySelector('.md-q-state').textContent"), 'Deferred')
+      self.assertEqual(chrome.eval(f"{find}.querySelector('.md-q-defer-note').textContent"), 'Note: ' + note)
+      self.assertFalse(chrome.eval(f"!!{find}.querySelector('.md-q-defer-note b, .md-q-foot, .md-q-defer')"))
+      self.assertTrue(chrome.eval(f"""!!{find}.querySelector('.md-q-chip[aria-disabled="true"]')"""))
+    replies = owner.call('GET', path + '/messages')['messages']
+    self.assertEqual([msg['body'] for msg in replies if (msg.get('reply_to') or {}).get('id') == mid and msg['id'] > prose],
+                     ['@gem **Deferred: Release criteria**\n' + note])
+    self.assertFalse(any(q['message_id'] == mid for q in owner.call('GET', '/api/v1/questions/open')['questions']))
+    self.assertNotEqual(chrome.eval(f"{badge}?.getAttribute('aria-label') || null"), before)
+    chrome.eval(f"loadWindow('around={mid}&limit=1', {{}})")
+    chrome.wait_for(f"S.msgs.length === 1 && S.msgs[0].id === {mid} && {find}?.classList.contains('is-deferred')", timeout=8)
+    self.assertEqual(chrome.eval(f"{find}.querySelector('.md-q-defer-note').textContent"), 'Note: ' + note)
+    self.assertEqual(chrome.console_problems(), [])
+
   def test_question_card_matches_confirmed_answer_before_and_after_reload(self):
     # Submit an open card in a DM, then reload the page: the reply (reply_to.id === question id)
     # marks the card Answered, read only, with the answers read back from the summary.
@@ -1806,7 +1871,7 @@ class WiredBoardTests(unittest.TestCase):
     # "CSP rollout" card first, so this test keeps checking Task #50's dot on its own.
     for q in owner.call('GET', '/api/v1/questions/open')['questions']:
       if q['conversation_id'] in (a, b):
-        owner.call('POST', f"/api/v1/messages/{q['message_id']}/reply", {'body': 'Handled.'})
+        owner.call('POST', f"/api/v1/messages/{q['message_id']}/reply", {'body': SEED_ANSWERS[q['title']]})
     for cid in (a, b):
       path = f'/api/v1/conversations/{cid}'
       owner.call('POST', path + '/read', {})
@@ -4994,7 +5059,7 @@ class WiredBoardTests(unittest.TestCase):
       };
       window.boardDone = refreshWanted({board:true}, false); true""")
     chrome.wait_for("typeof window.releaseRead === 'function'")
-    self.board.owner.call('POST', f'/api/v1/messages/{mid}/reply', {'body': 'Handled.'})
+    self.board.owner.call('POST', f'/api/v1/messages/{mid}/reply', {'body': SEED_ANSWERS['Release branch']})
     chrome.eval("loadQuestions({passive:true})")
     chrome.eval("releaseRead(); boardDone")
     self.assertTrue(chrome.eval("S.board !== heldBoard && S.board.agents.length > 0"))
@@ -5007,7 +5072,7 @@ class WiredBoardTests(unittest.TestCase):
     chrome.eval("""window.releaseRead = null; window.holdPath = '/api/v1/questions/open';
       window.listDone = loadQuestions({passive:true}); true""")
     chrome.wait_for("typeof window.releaseRead === 'function'")
-    self.board.owner.call('POST', f'/api/v1/messages/{mid}/reply', {'body': 'Handled.'})
+    self.board.owner.call('POST', f'/api/v1/messages/{mid}/reply', {'body': SEED_ANSWERS['CSP rollout']})
     chrome.eval("refreshWanted({board:true}, false)")
     self.assertFalse(chrome.eval("releaseRead(); listDone"))
     self.assertEqual(chrome.eval("S.questions"), [])
@@ -5149,7 +5214,7 @@ class WiredBoardTests(unittest.TestCase):
         window.Notification = class {
           static get permission() { return 'granted'; }
           constructor(title, opts) { this.title = title; Object.assign(this, opts); notices.push(this); }
-          close() {}
+          close() { this.closed = true; }
         };
         const osc = AudioContext.prototype.createOscillator;
         AudioContext.prototype.createOscillator = function () { tones++; return osc.call(this); };
@@ -5213,9 +5278,14 @@ class WiredBoardTests(unittest.TestCase):
       # Clicking notification jumps to the live card; submitting clears it; focused Needs you row shifts focus safely on close.
       chrome.eval(f"window.bg = false; notices.find(x => x.tag === '{expected_tag}').onclick()")
       chrome.wait_for(f"document.querySelector('.msg[data-msg-id=\"{live_q['id']}\"] .md-q[data-q-index=\"0\"]')?.classList.contains('is-jump-target')", timeout=6)
+      notice_closed = f"!!notices.find(x => x.tag === '{expected_tag}').closed"
+      prose = owner.call('POST', f"/api/v1/messages/{live_q['id']}/reply", {'body': 'Checking.'})['message']['id']
+      chrome.wait_for(f"""!!document.querySelector('.msg[data-msg-id="{prose}"]')""", timeout=8)
+      self.assertFalse(chrome.eval(notice_closed))
       chrome.eval(f"""document.querySelector('.msg[data-msg-id="{live_q['id']}"] .md-q-opt').click();
         document.querySelector('.msg[data-msg-id="{live_q['id']}"] .md-q-submit').click();""")
       chrome.wait_for(f"!document.querySelector('#needs [data-message-id=\"{live_q['id']}\"]') && document.querySelector('#tab-questions')?.textContent === '?4'", timeout=8)
+      chrome.wait_for(notice_closed, timeout=5)
       chrome.eval(f"document.querySelector('#needs [data-message-id=\"{dario_msg['id']}\"][data-card-index=\"0\"]').focus()")
       owner.call('POST', f"/api/v1/messages/{dario_msg['id']}/reply", {'body': '**Answers: Muted ask 1**\n- **A?** ok'})
       chrome.wait_for(f"!document.querySelector('#needs [data-message-id=\"{dario_msg['id']}\"][data-card-index=\"0\"]') && document.querySelector('#tab-questions')?.textContent === '?3'", timeout=8)

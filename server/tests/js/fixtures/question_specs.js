@@ -29,3 +29,24 @@ var QUESTION_SPEC_CASES = [
   {"src": "{\"title\": \"Bad list\", \"can_answer\": [\"ok\", \"bad handle!\"], \"questions\": [{\"label\": \"x\"}]}", "valid": true, "title": "Bad list", "count": 1, "can_answer": "owner"},
   {"src": "{\"title\": \"Empty list\", \"can_answer\": [], \"questions\": [{\"label\": \"x\"}]}", "valid": true, "title": "Empty list", "count": 1, "can_answer": "owner"}
 ];
+
+var QUESTION_REPLY_CASES = [
+  {"title":"Release","body":"Thanks, let me check.","state":null,"note":null},
+  {"title":"Release","body":"**Answers: Release**\n- **Which branch?** main","state":"answered","note":null},
+  {"title":"Release","body":"@asker **Deferred: release:**\r\n  Need sign-off.\r\nPlease name the reviewer.  ","state":"deferred","note":"Need sign-off.\nPlease name the reviewer."},
+  {"title":"Design","body":"**Deferred: Release**\nNeed sign-off.","state":null,"note":null},
+  {"title":"Release","body":"**Deferred: Release**\n \t","state":null,"note":null},
+  {"title":"Release","body":"**Deferred: Release** Missing date","state":null,"note":null},
+  {"title":"Release","body":"Following up\n**Deferred: Release**\nNeed a date.","state":null,"note":null},
+  {"title":"Release","body":"> **Deferred: Release**\n> Need a date.","state":null,"note":null},
+  {"title":"Release","body":"**Deferred**\nNeed a date.","state":null,"note":null},
+  {"title":"","body":"**Deferred: Which branch?**\nMissing context.","state":"deferred","note":"Missing context."},
+  {"title":"Stage_1","body":"@asker\n**Deferred: Stage\\_1**\nA_B is missing.","state":"deferred","note":"A_B is missing."},
+  {"title":"Straße","body":"**Deferred: STRASSE**\nPlease clarify.","state":"deferred","note":"Please clarify."},
+  {"title":"I","body":"**Deferred: ı**\nPlease clarify.","state":null,"note":null}
+];
+
+var QUESTION_REPLY_ORDER_CASES = [
+  {"title":"Release","bodies":["Checking.","**Deferred: Release**\nNeed sign-off.","**Answers: Release**\n- **Which branch?** main"],"state":"deferred","note":"Need sign-off."},
+  {"title":"Release","bodies":["Checking.","**Answers: Release**\n- **Which branch?** main","**Deferred: Release**\nNeed sign-off."],"state":"answered","note":null}
+];

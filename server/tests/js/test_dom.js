@@ -652,6 +652,35 @@
     assert.ok(amber.classList.contains('is-stale') && !amber.querySelector('.live-note') && !amber.querySelector('.thinking-dots'), 'amber');
   });
 
+  test('dom question card: defer validates, guards concurrent sends and keeps the note on failure', function () {
+    var sent = [];
+    var result = card({questions: [{label: 'Which build?'}]}, function () {
+      return {state: 'active', onSubmit: function () {}, onDefer: function (summary) {
+        sent.push(summary);
+        return Promise.reject(new Error('offline'));
+      }};
+    });
+    var field = result.card.querySelector('.md-q-defer-input');
+    var defer = result.card.querySelector('.md-q-defer-btn');
+    var submit = result.card.querySelector('.md-q-submit');
+    field.value = '   ';
+    field.dispatchEvent(new Event('input'));
+    assert.ok(defer.disabled);
+    field.value = ' Need a build ID. ';
+    field.dispatchEvent(new Event('input'));
+    field.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', isComposing: true}));
+    assert.ok(!defer.disabled && !submit.disabled);
+    field.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter'}));
+    defer.click();
+    assert.ok(defer.disabled && submit.disabled && defer.textContent === 'Deferring...');
+    return wait(0).then(function () {
+      assert.deep(sent, ['**Deferred: Which build?**\nNeed a build ID.']);
+      assert.eq(field.value, ' Need a build ID. ');
+      assert.eq(result.card.querySelector('.md-q-error').textContent, 'Not sent: offline. Your note is kept.');
+      assert.ok(!defer.disabled && !submit.disabled);
+    });
+  });
+
   test('dom question card: a failed submit keeps the answers and says why', function () {
     var spec = { questions: [{ id: 'a', label: 'Pick', type: 'choice', options: ['X', 'Y'] }] };
     var r = card(spec, function (s) {

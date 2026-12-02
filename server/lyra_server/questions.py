@@ -6,7 +6,7 @@
 No table stores it: the index is rebuilt from `messages` at startup and kept current by
 `send()` inside the same transaction as each insert, so a restart yields the same state as
 the live path. Visibility (viewer, project, task, asker and message state) is evaluated on
-every read; only answers, replies and superseding cards close an entry.
+every read; only matched answers, explicit deferrals and superseding cards close an entry.
 """
 import json
 import math
@@ -144,15 +144,30 @@ def _label_key(text):
   return ' '.join(text.split()).lower()
 
 
+def _reply_lines(body):
+  if not isinstance(body, str):
+    return []
+  text = re.sub(r'^@[a-z0-9][a-z0-9_-]{0,31}\s+', '', body.strip(), flags=re.I)
+  return re.split(r'\r?\n', text)
+
+
+def deferred_note(spec, body):
+  lines = _reply_lines(body)
+  if len(lines) < 2:
+    return None
+  heading = re.fullmatch(r'\*\*Deferred: (.+)\*\*', lines[0])
+  title = spec['title'] or spec['questions'][0]['label'][:160]
+  if not heading or not _plain(heading[1]) or _plain(heading[1]) != _plain(_md_label(title)):
+    return None
+  return '\n'.join(lines[1:]).strip() or None
+
+
 def reads_answers(spec, body):
   """markdown.js readAnswers: True only when body is exactly the board's answer summary for this card
   (its own titled heading, then one "- **label** value" line per question, in order)."""
-  if not isinstance(body, str):
-    return False
-  text = re.sub(r'^@[a-z0-9][a-z0-9_-]{0,31}\s+', '', body.strip(), flags=re.I)
-  lines = re.split(r'\r?\n', text)
+  lines = _reply_lines(body)
   heading = '**' + ('Answers: ' + _md_label(spec['title']) if spec['title'] else 'Answers') + '**'
-  if lines[0] != heading or len(lines) - 1 != len(spec['questions']):
+  if len(lines) - 1 != len(spec['questions']) or lines[0] != heading:
     return False
   for line, question in zip(lines[1:], spec['questions']):
     match = re.match(r'^\s*-\s+\*\*(.+?)\*\*\s?(.*)$', line)
@@ -218,15 +233,21 @@ class QuestionsMixin:
     reply_to = row['reply_to_id']
     cards = self._question_msgs.get(reply_to) if reply_to is not None else None
     if cards and row['sender_kind'] != 'agent':
-      # Match against every card of the message (open or not), exactly as the board's readAnswers
-      # does; close only matched cards that are still open. No match at all is a free-text reply.
       replier = {'kind': row['sender_kind'], 'role': row['sender_role'], 'handle': row['sender_handle']}
-      allowed = sorted(i for i, spec in cards.items() if may_answer(spec['can_answer'], replier))
-      hits = [i for i in allowed if reads_answers(cards[i], row['body'])]
-      for index in (hits or allowed):
+      deferrals = []
+      for index, spec in cards.items():
         entry = self._questions.get((reply_to, index))
-        if entry is not None:
-          self._questions_close((reply_to, index), entry, 'answered' if hits else 'replied', emit)
+        if entry is None or not may_answer(spec['can_answer'], replier):
+          continue
+        if reads_answers(spec, row['body']):
+          spec['closing_reply_id'] = row['id']
+          self._questions_close((reply_to, index), entry, 'answered', emit)
+        elif deferred_note(spec, row['body']) is not None:
+          deferrals.append((index, entry))
+      if len(deferrals) == 1:
+        index, entry = deferrals[0]
+        cards[index]['closing_reply_id'] = row['id']
+        self._questions_close((reply_to, index), entry, 'deferred', emit)
     if (row['sender_kind'] != 'agent' or row['conversation_kind'] not in QUESTION_KINDS
         or 'lyra-questions' not in row['body'].lower()):
       return
@@ -283,6 +304,32 @@ class QuestionsMixin:
       self.events.append(c, 'question', op='refresh', project_id=project_id)
 
   # === Reads ===
+
+  def question_page(self, messages, conversation_id):
+    if not messages:
+      return messages
+    with self.db.lock:
+      winners = {}
+      for msg in messages:
+        parent = msg['reply_to']
+        if parent and parent['id'] in self._question_msgs:
+          msg['closed_card_indices'] = [idx for idx, spec in self._question_msgs[parent['id']].items()
+                                        if spec.get('closing_reply_id') == msg['id']]
+        for idx, spec in self._question_msgs.get(msg['id'], {}).items():
+          if 'closing_reply_id' in spec:
+            winners.setdefault(spec['closing_reply_id'], []).append((msg, idx))
+      if winners:
+        for row in self._batched(
+            'SELECT m.id,m.reply_to_id,m.body,p.id AS sender_id,p.kind,p.role,p.handle,p.display_name FROM messages m '
+            'JOIN principals p ON p.id=m.sender_id WHERE m.conversation_id=? AND m.id IN ({marks})',
+            winners, head=(conversation_id,), c=self.db.conn):
+          reply = {'id': row['id'], 'reply_to': {'id': row['reply_to_id']}, 'body': row['body'],
+                   'sender': {'id': row['sender_id'], 'kind': row['kind'], 'role': row['role'], 'handle': row['handle'],
+                              'display_name': row['display_name']}}
+          for msg, idx in winners[row['id']]:
+            if msg['id'] == row['reply_to_id']:
+              msg.setdefault('question_replies', {})[str(idx)] = reply
+    return messages
 
   def open_questions(self, viewer):
     """The viewer's open cards, oldest first (the Needs you and N step-through order)."""

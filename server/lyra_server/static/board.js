@@ -325,6 +325,9 @@
     var elsewhere = 0;
     var suppressed = {};      // task chats hidden with their project: never a row, never reached by x or the switcher
     var free = function (c) { return c && !c.pinned && !isHidden(c); };
+    function listStandalone(c, project) {
+      nodes.push({ conv: c, project: project, tasks: [], total: 0, more: 0, unread: 0, at: lastAt(c) });
+    }
     (projects || []).forEach(function (p) {
       var pc = p.conversation_id != null ? byId[String(p.conversation_id)] : null;
       if (pc) placed[pc.id] = true;
@@ -347,11 +350,13 @@
       if (!live || !pc) {
         // A paused or finished project, or one without a chat: its chats are reached from Projects
         // (a project without its own chat keeps its active task chats as top-level rows).
-        if (!live) { if (free(pc)) elsewhere++; }
+        if (!live && free(pc)) {
+          if (ownerOpenQuestions(pc)) listStandalone(pc, p); else elsewhere++;
+        }
         kids.forEach(function (k) {
           if (!free(k.conv)) return;
-          if (live && ACTIVE_TASK.indexOf(k.task.status) !== -1) {
-            nodes.push({ conv: k.conv, project: p, tasks: [], total: 0, more: 0, unread: 0, at: lastAt(k.conv) });
+          if (ownerOpenQuestions(k.conv) || (live && ACTIVE_TASK.indexOf(k.task.status) !== -1)) {
+            listStandalone(k.conv, p);
           } else elsewhere++;
         });
         return;
@@ -359,10 +364,10 @@
       var active = [];
       kids.forEach(function (k) {
         if (!free(k.conv)) return;
-        if (ACTIVE_TASK.indexOf(k.task.status) !== -1) active.push(k.conv); else elsewhere++;
+        if (ownerOpenQuestions(k.conv) || ACTIVE_TASK.indexOf(k.task.status) !== -1) active.push(k.conv); else elsewhere++;
       });
       active.sort(byActivity);
-      var shown = active.slice(0, max);
+      var shown = active.filter(function (c, index) { return index < max || ownerOpenQuestions(c); });
       if (activeId != null && !shown.some(function (c) { return String(c.id) === activeId; })) {
         var cur = active.filter(function (c) { return String(c.id) === activeId; })[0];
         if (cur) shown.push(cur);
@@ -594,11 +599,15 @@
       && policy.some(function (v) { return v.replace(/^@/, '').toLowerCase() === person.handle.toLowerCase(); });
   }
 
-  function firstQuestionReply(msg, msgs, ownerId, spec, readAnswers) {
+  function firstQuestionReply(msg, msgs, ownerId, spec, readAnswers, cardIndex) {
     if (!msg || msg.id == null) return null;
     var first = null;
-    (msgs || []).forEach(function (reply) {
+    var candidates = msgs || [];
+    var known = msg.question_replies && msg.question_replies[cardIndex];
+    if (known) candidates = [known];
+    candidates.forEach(function (reply) {
       if (!reply || !reply.reply_to || reply.reply_to.id !== msg.id || reply.id <= msg.id) return;
+      if (cardIndex != null && reply.closed_card_indices && reply.closed_card_indices.indexOf(cardIndex) < 0) return;
       if (first && reply.id >= first.reply.id) return;
       if (!canAnswerQuestions(spec, reply.sender, ownerId)) return;
       var shown = spec && readAnswers(spec, reply.body);

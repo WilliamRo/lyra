@@ -916,7 +916,7 @@ class MessagingMixin:
             'read_only': not member,
             'has_more_before': has_more_before, 'has_more_after': has_more_after,
             'oldest_id': oldest_id, 'newest_id': newest_id, 'total_count': total_count,
-            'messages': self.message_views([r['id'] for r in ids])}
+            'messages': self.question_page(self.message_views([r['id'] for r in ids]), conv_id)}
 
   def search_messages(self, viewer, query, conversation_id=None, limit=30, include_all=False, before=None):
     q = str(query or '').strip()[:200]

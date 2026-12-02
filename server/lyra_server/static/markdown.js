@@ -702,10 +702,36 @@
     return String(s || '').replace(/\\(.)/g, '$1').replace(/:$/, '').replace(/\s+/g, ' ').trim().toLowerCase();
   }
 
+  function replyLines(body) {
+    return body.trim().replace(/^@[a-z0-9][a-z0-9_-]{0,31}\s+/i, '').split(/\r?\n/);
+  }
+
+  function deferTitleKey(text) {
+    return Array.from(text.replace(/\\(.)/gu, '$1').trim().replace(/:+$/, ''), function (letter) {
+      return letter === '\u0131' ? letter : letter.toLowerCase().toUpperCase();
+    }).join('');
+  }
+
+  function deferTitle(spec) {
+    return mdLabel(spec.title || Array.from(spec.questions[0].label).slice(0, 160).join(''));
+  }
+
+  function readQuestionReply(spec, body) {
+    if (!spec || typeof body !== 'string') return null;
+    var answers = readAnswers(spec, body);
+    if (answers) return { state: 'answered', shown: answers };
+    var lines = replyLines(body);
+    var heading = /^\*\*Deferred: (.+)\*\*$/.exec(lines.shift());
+    var note = lines.join('\n').trim();
+    if (!heading || !note) return null;
+    var key = deferTitleKey(heading[1]);
+    return key && key === deferTitleKey(deferTitle(spec)) ? { state: 'deferred', note: note } : null;
+  }
+
   // Inverse of formatAnswers for a reply already sent: { id: text } or null when nothing matches.
   function readAnswers(spec, body) {
     if (!spec || typeof body !== 'string') return null;
-    var lines = body.trim().replace(/^@[a-z0-9][a-z0-9_-]{0,31}\s+/i, '').split(/\r?\n/);
+    var lines = replyLines(body);
     var heading = '**' + (spec.title ? 'Answers: ' + mdLabel(spec.title) : 'Answers') + '**';
     if (lines.shift() !== heading) return null;
     if (lines.length !== spec.questions.length) return null;
@@ -990,12 +1016,21 @@
     title.id = 'mdq-' + seq + '-title';
     title.textContent = spec.title || 'Questions';
     var count = spec.questions.length;
-    var meta = el(doc, 'span', state === 'submitted' || state === 'answered' ? 'md-q-state' : 'md-q-meta');
+    var meta = el(doc, 'span', state === 'deferred' ? 'md-q-state is-deferred'
+      : state === 'submitted' || state === 'answered' ? 'md-q-state' : 'md-q-meta');
     meta.textContent = state === 'submitted' ? 'Submitted' : state === 'answered' ? (cfg.stateLabel || 'Answered')
-      : count + (count === 1 ? ' question' : ' questions');
+      : state === 'deferred' ? 'Deferred' : count + (count === 1 ? ' question' : ' questions');
     head.appendChild(title);
     head.appendChild(meta);
     card.appendChild(head);
+    if (state === 'deferred') {
+      var banner = el(doc, 'div', 'md-q-defer-note');
+      var prefix = el(doc, 'strong');
+      prefix.textContent = 'Note:';
+      banner.appendChild(prefix);
+      banner.appendChild(doc.createTextNode(' ' + cfg.deferNote));
+      card.appendChild(banner);
+    }
 
     var list = el(doc, 'ol', 'md-q-list');
     var rows = [];
@@ -1176,9 +1211,58 @@
       submit = el(doc, 'button', 'md-q-submit');
       submit.setAttribute('type', 'button');
       submit.setAttribute('data-focus', 'submit');
-      var busy = !!(cfg && cfg.busy);
-      submit.textContent = busy ? 'Submitting…' : 'Submit answers';
-      submit.disabled = busy || !(cfg && cfg.onSubmit);
+      var busy = cfg.busy;
+      var deferRow = el(doc, 'div', 'md-q-defer');
+      var deferInput = el(doc, 'input', 'md-q-input md-q-defer-input');
+      deferInput.type = 'text';
+      deferInput.placeholder = "What's missing or wrong?";
+      deferInput.setAttribute('aria-label', 'Reason to defer');
+      deferInput.setAttribute('maxlength', '500');
+      deferInput.setAttribute('data-focus', 'defer:text');
+      deferInput.value = cfg.draft || '';
+      var deferButton = el(doc, 'button', 'md-q-defer-btn');
+      deferButton.type = 'button';
+      deferButton.setAttribute('data-focus', 'defer:submit');
+      function syncActions() {
+        submit.textContent = busy && busy !== 'defer' ? 'Submitting…' : 'Submit answers';
+        submit.disabled = !!busy || !cfg.onSubmit;
+        deferButton.textContent = busy === 'defer' ? 'Deferring...' : 'Defer';
+        deferButton.disabled = !!busy || !cfg.onDefer || !deferInput.value.trim();
+        deferInput.readOnly = !!busy;
+        if (busy) card.setAttribute('aria-busy', 'true');
+        else card.removeAttribute('aria-busy');
+      }
+      function send(action, callback) {
+        if (busy) return;
+        busy = action;
+        err.textContent = '';
+        syncActions();
+        Promise.resolve().then(callback).catch(function (e) {
+          busy = false;
+          syncActions();
+          err.textContent = 'Not sent: ' + ((e && e.message) || 'network error')
+            + (action === 'defer' ? '. Your note is kept.' : '. Your answers are kept.');
+        });
+      }
+      function defer() {
+        if (deferButton.disabled) return;
+        var summary = '**Deferred: ' + deferTitle(spec) + '**\n' + deferInput.value.trim();
+        send('defer', function () { return cfg.onDefer(summary); });
+      }
+      deferInput.addEventListener('input', function () {
+        if (cfg.onDraft) cfg.onDraft(deferInput.value);
+        syncActions();
+      });
+      deferInput.addEventListener('keydown', function (event) {
+        if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
+        event.preventDefault();
+        event.stopPropagation();
+        defer();
+      });
+      deferButton.addEventListener('click', defer);
+      deferRow.appendChild(deferInput);
+      deferRow.appendChild(deferButton);
+      syncActions();
       if (cfg && cfg.error) err.textContent = cfg.error;
       submit.addEventListener('click', function () {
         var errors = validateAnswers(spec, answers);
@@ -1192,22 +1276,13 @@
           if (target) target.focus();
           return;
         }
-        err.textContent = '';
-        submit.disabled = true;
-        submit.textContent = 'Submitting…';
-        card.setAttribute('aria-busy', 'true');
-        Promise.resolve().then(function () { return cfg.onSubmit(answers, formatAnswers(spec, answers)); })
-          .then(null, function (e) {
-            submit.disabled = false;
-            submit.textContent = 'Submit answers';
-            card.removeAttribute('aria-busy');
-            err.textContent = 'Not sent: ' + ((e && e.message) || 'network error') + '. Your answers are kept.';
-          });
+        send('answer', function () { return cfg.onSubmit(answers, formatAnswers(spec, answers)); });
       });
       foot.appendChild(err);
       foot.appendChild(submit);
     }
     if (active || (cfg && cfg.note)) card.appendChild(foot);
+    if (active) card.appendChild(deferRow);
     return card;
   }
 
@@ -1359,5 +1434,6 @@
     validateAnswers: validateAnswers,
     formatAnswers: formatAnswers,
     readAnswers: readAnswers,
+    readQuestionReply: readQuestionReply,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

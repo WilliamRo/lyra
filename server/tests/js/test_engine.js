@@ -591,6 +591,27 @@
     });
   });
 
+  test('question cards: reply classification agrees with the server', function () {
+    assert.ok(g.QUESTION_REPLY_CASES.length > 0);
+    g.QUESTION_REPLY_CASES.forEach(function (sample) {
+      var spec = M.parseQuestions(JSON.stringify({title: sample.title, questions: [{id: 'branch', label: 'Which branch?'}]}));
+      var result = M.readQuestionReply(spec, sample.body);
+      assert.eq(result ? result.state : null, sample.state, sample.body);
+      assert.eq(result && result.state === 'deferred' ? result.note : null, sample.note, sample.body);
+    });
+    g.QUESTION_REPLY_ORDER_CASES.forEach(function (sample) {
+      var spec = M.parseQuestions(JSON.stringify({title: sample.title, questions: [{label: 'Which branch?'}]}));
+      var card = {id: 10};
+      var replies = sample.bodies.map(function (body, index) {
+        return {id: 11 + index, sender: {kind: 'owner', id: 1}, reply_to: card, body: body};
+      });
+      var first = LB.firstQuestionReply(card, replies.reverse(), 1, spec, M.readQuestionReply);
+      assert.eq(first.reply.id, 12);
+      assert.eq(first.shown.state, sample.state);
+      assert.eq(first.shown.note || null, sample.note);
+    });
+  });
+
   test('question cards: defaults, answer text, validation', function () {
     var s = M.parseQuestions(JSON.stringify({ questions: [
       { id: 'a', label: 'Pick', type: 'choice', options: ['X', 'Y'], 'default': 'Y', required: true },
@@ -961,6 +982,14 @@
         [20, 21, 22, 23, 24, 25, 26].map(function (c, j) { return { id: 10 + j, status: j % 2 ? 'open' : 'in_review', conversation_id: c }; })) },
       { id: 102, status: 'paused', conversation_id: 7, tasks: [{ id: 5, status: 'open', conversation_id: 8 }] }];
     var t = LB.projectTree(convs, projects, {});
+    var pending = LB.projectTree(convs.map(function (conv) {
+      return Object.assign({}, conv, {open_questions: [4, 7, 8, 20].indexOf(conv.id) >= 0 ? 1 : 0});
+    }), projects, {});
+    assert.deep(pending.nodes.map(function (node) { return node.conv.id; }).sort(), [1, 5, 7, 8]);
+    assert.eq(pending.elsewhere, 1);
+    [4, 20].forEach(function (id) {
+      assert.ok(pending.nodes.some(function (node) { return node.tasks.some(function (task) { return task.id === id; }); }));
+    });
     assert.deep(t.nodes.map(function (n) { return n.conv.id; }), [1, 5], 'active projects only, busiest first (by their tasks too)');
     var p1 = t.nodes[0];
     assert.deep(p1.tasks.map(function (c) { return c.id; }), [2, 3], 'active tasks only, busiest first');

@@ -170,7 +170,7 @@ ol.md-list > li::marker { font-weight: 600; font-variant-numeric: tabular-nums; 
   border-radius: 14px; border: 1px solid var(--line-strong, #cdd1d6); background: var(--card, #fff); color: var(--text, #1f2328);
   cursor: pointer; max-width: 100%; min-width: 0; overflow-wrap: anywhere; text-align: left;
   transition: background-color .12s ease-out, border-color .12s ease-out, color .12s ease-out; }
-.md-q-opt:hover { border-color: color-mix(in srgb, var(--accent, #155ec4) 50%, var(--line-strong, #cdd1d6)); }
+.md-q-opt:hover, .md-q-defer-btn:hover:not(:disabled) { border-color: color-mix(in srgb, var(--accent, #155ec4) 50%, var(--line-strong, #cdd1d6)); }
 .md-q-opt[aria-checked="true"] { border-color: var(--accent, #155ec4); color: var(--accent, #155ec4); font-weight: 600;
   background: var(--info-wash, rgba(21, 94, 196, .08)); }
 /* The check is its own flex item on the first line, so wrapped text never runs under it. */
@@ -178,7 +178,7 @@ ol.md-list > li::marker { font-weight: 600; font-variant-numeric: tabular-nums; 
   margin: .26em .55em 0 .08em; border: solid currentColor; border-width: 0 .14em .14em 0; transform: rotate(45deg); }
 .md-q-opt.is-other { border-style: dashed; }
 .md-q-opt.is-other[aria-checked="true"] { border-style: solid; }
-.md-q-opt:focus-visible, .md-q-submit:focus-visible { outline: 2px solid var(--focus, #155ec4); outline-offset: 2px; }
+.md-q-opt:focus-visible, .md-q-submit:focus-visible, .md-q-defer-btn:focus-visible { outline: 2px solid var(--focus, #155ec4); outline-offset: 2px; }
 .md-q-input { font: inherit; font-size: .92em; width: 100%; min-height: 34px; padding: .3em .6em; border-radius: 8px;
   border: 1px solid var(--line-strong, #cdd1d6); background: var(--card, #fff); color: var(--text, #1f2328); }
 .md-q-input:focus { outline: none; border-color: var(--accent, #155ec4);
@@ -187,6 +187,13 @@ ol.md-list > li::marker { font-weight: 600; font-variant-numeric: tabular-nums; 
   border-color: color-mix(in srgb, var(--bad, #c5221f) 70%, var(--line-strong, #cdd1d6)); }
 .md-q-foot { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: .5em .8em; padding: .5em .8em;
   border-top: 1px solid var(--line, #e2e5ea); }
+.md-q-defer { display: flex; flex-wrap: wrap; align-items: center; gap: .5em; padding: .5em .8em; border-top: 1px solid var(--line, #e2e5ea); }
+.md-q-defer-input { flex: 1 1 11em; min-width: 0; width: auto; }
+.md-q-defer-btn { font: inherit; font-size: .86em; font-weight: 600; min-height: 34px; padding: .3em 1.05em; border-radius: 999px;
+  border: 1px solid var(--line-strong, #cdd1d6); background: var(--card, #fff); color: var(--text, #1f2328); cursor: pointer; }
+.md-q-state.is-deferred { color: var(--muted, #5d6577); background: var(--code, #eef1f5); border: 1px solid var(--line-strong, #cdd1d6); }
+.md-q-defer-note { padding: .5em .8em; border-bottom: 1px solid var(--line, #e2e5ea); overflow-wrap: anywhere; white-space: pre-wrap; }
+.md-q-defer-note strong { color: var(--muted, #5d6577); }
 .md-q-permission { margin-right: auto; color: var(--muted); font-size: .8rem; }
 .md-q-chip[aria-disabled="true"] { pointer-events: none; cursor: default; }
 .md-q-error { margin: 0 auto 0 0; min-width: 0; color: var(--bad, #c5221f); font-size: .8em; }
@@ -194,19 +201,19 @@ ol.md-list > li::marker { font-weight: 600; font-variant-numeric: tabular-nums; 
 .md-q-submit { font: inherit; font-size: .86em; font-weight: 600; min-height: 34px; padding: .3em 1.05em; border-radius: 999px;
   border: 1px solid transparent; background: var(--info-wash); color: var(--accent); cursor: pointer; }
 .md-q-submit:hover:not(:disabled) { filter: brightness(1.07); }
-.md-q-submit:disabled { opacity: .55; cursor: default; }
+.md-q-submit:disabled, .md-q-defer-btn:disabled { opacity: .55; cursor: default; }
 .md-q-answer { font-size: .94em; overflow-wrap: anywhere; }
 .md-q-answer.is-empty { color: var(--muted, #5d6577); }
 .md-q-opts.is-static { gap: .3em; }
 .md-q-chip { font-size: .8em; color: var(--muted, #5d6577); border: 1px solid var(--line, #e2e5ea); border-radius: 10px;
   padding: .02em .6em; overflow-wrap: anywhere; }
-.md-q.is-answered .md-q-label, .md-q.is-submitted .md-q-label { color: var(--muted, #5d6577); font-weight: 500; }
+.md-q.is-answered .md-q-label, .md-q.is-submitted .md-q-label, .md-q.is-deferred .md-q-label { color: var(--muted, #5d6577); font-weight: 500; }
 @media (pointer: coarse), (max-width: 959px) {
-  .md-q-opt, .md-q-submit, .md-q-input { min-height: 44px; }
+  .md-q-opt, .md-q-submit, .md-q-input, .md-q-defer-btn { min-height: 44px; }
   .md-q-opt { padding-top: calc((44px - 1.3em) / 2 - 1px); padding-bottom: calc((44px - 1.3em) / 2 - 1px); }
   .md-q-input { font-size: 16px; }
 }
 @media (max-width: 640px) {
   .md-q-row { grid-template-columns: 1.4em minmax(0, 1fr); gap: .5em; padding: .55em .6em .6em; }
-  .md-q-foot { padding: .5em .6em; }
+  .md-q-foot, .md-q-defer { padding: .5em .6em; }
 }

@@ -57,7 +57,7 @@ const S = {
   noticeWatermarks: new Map(), noticeEpoch: 0, noticeSeeded: false, noticeDrain: Promise.resolve(),
   questions: [], questionKeys: null, questionsExpanded: false, currentQuestionKey: null,
   questionFetch: { seq: 0, committed: 0, timer: null, pendingOpens: new Set() },
-  questionMessages: new Map(),
+  questionMessages: new Map(), questionNotices: new Map(),
   audio: null, menuHost: null, seenEventId: null, session: new AbortController(), pendingUploads: new Map(),
   resync: { pending: false, inflight: false, again: false, attempt: 0, timer: null, latest: null, dirty: null },
   // Snapshot versions: a read takes a number when it starts and commits only if no newer read of
@@ -397,6 +397,7 @@ function showLogin(ended = false) {
   S.lastEventId = S.seenEventId = null; S.board = S.conv = S.msgsConvId = S.replyTo = null;
   S.msgs = []; S.convs = []; S.staged = []; S.optimistic = []; S.needs = []; S.needsKeys = null; S.needsKey = null;
   S.questions = []; S.questionKeys = null; S.questionsExpanded = false; S.currentQuestionKey = null;
+  closeResolvedQuestionNotices(new Set());
   S.navigation++; S.win = freshWindow(S.win.gen + 1); S.qcards.clear(); resetNoticeStream(); S.noticeWatermarks.clear();
   for (const id of ['messages','conv-list','projects','roster-groups','conv-header','guest-identity']) clear($(id));
   $('compose-body').value = '';
@@ -814,6 +815,7 @@ function commitQuestions(seq, list, updateBaseline) {
   S.questionFetch.committed = seq;
   const next = Array.isArray(list) ? list : [];
   const nextKeys = new Set(next.map(B.questionKey));
+  closeResolvedQuestionNotices(nextKeys);
   S.questions = next;
   if (S.questionMessages.size) {
     for (const q of next) {
@@ -1409,10 +1411,23 @@ function notify(title, body, tag, onOpen, opts) {
   if (!S.view.notify || !document.hidden || !notifySupported() || Notification.permission !== 'granted') return false;
   try {
     const n = new Notification(title, { body, tag, icon: '/static/favicon.svg', silent: true });
-    n.onclick = () => { window.focus(); n.close(); if (onOpen) onOpen(); };
+    const key = opts?.questionKey;
+    if (key != null) {
+      S.questionNotices.set(key, n);
+      n.onclose = () => { if (S.questionNotices.get(key) === n) S.questionNotices.delete(key); };
+    }
+    n.onclick = () => { window.focus(); if (key == null) n.close(); if (onOpen) onOpen(); };
   } catch (_e) { return false; }
   if (!opts || opts.chime !== false) chime();
   return true;
+}
+
+function closeResolvedQuestionNotices(openKeys) {
+  for (const [key, notice] of S.questionNotices) {
+    if (openKeys.has(key)) continue;
+    S.questionNotices.delete(key);
+    notice.close();
+  }
 }
 
 function notifyOpenQuestions(items) {
@@ -1421,7 +1436,7 @@ function notifyOpenQuestions(items) {
   for (const q of (items || [])) {
     if (!isGuest() && q.asker && isMuted(q.asker.id)) continue;
     const msg = B.questionNotifyContent(q);
-    if (notify(msg.title, msg.body, msg.tag, () => jumpToQuestion(q), { chime: !chimed })) chimed = true;
+    if (notify(msg.title, msg.body, msg.tag, () => jumpToQuestion(q), { chime: !chimed, questionKey: B.questionKey(q) })) chimed = true;
   }
 }
 
@@ -4506,8 +4521,10 @@ function questionsFor(m) {
   if (!MOD.md || m.id == null || m.local) return null;
   return (spec, index) => {
     if (m.sender?.kind !== 'agent') return { state: 'readonly' };
-    const matched = B.firstQuestionReply(m, S.msgs, ownerId(), spec, MOD.md.readAnswers);
-    if (matched) return { state: 'answered', shown: matched.shown, stateLabel: answeredLabel(matched.reply.sender) };
+    const matched = B.firstQuestionReply(m, S.msgs, ownerId(), spec, MOD.md.readQuestionReply, index);
+    if (matched) return matched.shown.state === 'deferred'
+      ? { state: 'deferred', deferNote: matched.shown.note, inert: true }
+      : { state: 'answered', shown: matched.shown.shown, stateLabel: answeredLabel(matched.reply.sender) };
     const allowed = B.canAnswerQuestions(spec, viewer(), ownerId());
     const note = questionPermissionNote(spec, allowed);
     if (!allowed) return { state: 'readonly', inert: true, note };
@@ -4520,40 +4537,53 @@ function questionsFor(m) {
       q = { state: 'active', answers: MOD.md.initialAnswers(spec), busy: false, error: '', shown: null, clientMsgId: null };
       S.qcards.set(key, q);
     }
-    return { state: 'active', note, answers: q.answers, busy: q.busy, error: q.error,
+    return { state: 'active', note, answers: q.answers, busy: q.busy, error: q.error, draft: q.draft,
       onChange: () => { q.error = ''; },
-      onSubmit: (answers, summary) => submitAnswers(m, spec, q, summary) };
+      onDraft: (draft) => { q.draft = draft; q.error = ''; },
+      onDefer: (summary) => sendQuestionReply(m, spec, q, summary, 'defer', index),
+      onSubmit: (answers, summary) => sendQuestionReply(m, spec, q, summary, 'answer') };
   };
 }
 
 // Answers go back as a reply to the question message, so reply_to marks the card answered after a
 // reload. In a group chat the reply @mentions the asking agent: replies route by mention there.
-async function submitAnswers(m, spec, q, summary) {
+async function sendQuestionReply(m, spec, q, summary, action, index) {
+  if (q.busy) return;
   const thread = S.conv, readLimit = thread?.mentionReadLimit;
   const group = B.isGroup(S.conv);
   const asker = m.sender && m.sender.kind === 'agent' && m.sender.handle ? m.sender.handle : null;
-  const body = group && asker ? `@${asker} ${summary}` : summary;
+  const body = (group || action === 'defer') && asker ? `@${asker} ${summary}` : summary;
   const agent = group ? null : recipientAgent();
   const modes = (agent && agent.presence && agent.presence.modes) || ['queue'];
-  q.clientMsgId = q.clientMsgId || clientId();
-  q.busy = true;
+  if (q.lastBody !== body) q.clientMsgId = clientId();
+  q.lastBody = body;
+  q.busy = action;
   q.error = '';
   try {
     await api('POST', `/api/v1/messages/${m.id}/reply`, { body, mode: modes.includes('queue') ? 'queue' : modes[0],
       client_msg_id: q.clientMsgId, client_sent_at: now() });
   } catch (e) {
     q.busy = false;
-    q.error = `Not sent: ${e.status ? e.message : 'network error'}. Your answers are kept.`;
+    q.error = `Not sent: ${e.status ? e.message : 'network error'}. ${action === 'defer' ? 'Your note is kept.' : 'Your answers are kept.'}`;
     renderMessages({});
     throw e;
   }
-  q.busy = false;
-  q.state = 'submitted';
-  q.shown = {};
-  spec.questions.forEach((x) => { q.shown[x.id] = MOD.md.answerText(x, q.answers[x.id]); });
-  try { await loadQuestions({ passive: false }); } catch (_e) { scheduleQuestions(); }
-  try { if (await loadConvs()) renderConvList(); } catch (_e) { schedule({ convs: true }); }
-  await refreshAfterSend(thread, readLimit);
+  try {
+    if (action === 'answer') {
+      q.state = 'submitted';
+      q.shown = {};
+      spec.questions.forEach((x) => { q.shown[x.id] = MOD.md.answerText(x, q.answers[x.id]); });
+    }
+    try { await loadQuestions({ passive: false }); } catch (_e) { scheduleQuestions(); }
+    try { if (await loadConvs()) renderConvList(); } catch (_e) { schedule({ convs: true }); }
+    await refreshAfterSend(thread, readLimit);
+  } finally {
+    q.busy = false;
+    if (action === 'defer' && S.conv === thread && S.questionKeys?.has(B.questionKey({message_id: m.id, card_index: index}))) {
+      q.error = 'Note sent. The card is still open; check that its title identifies only one card.';
+      renderMessages({});
+    }
+  }
 }
 
 // --- group chats: per-recipient delivery ---------------------------------------------------
