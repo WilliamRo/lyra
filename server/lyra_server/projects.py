@@ -7,7 +7,7 @@ import unicodedata
 
 from .db import loads
 from .events import ApiError
-from .registry import clean_avatar, clean_usage, pool_usage_stale
+from .registry import can_read_all, clean_avatar, clean_usage, pool_usage_stale
 
 
 PROJECT_STATES = ('active', 'paused', 'completed', 'archived')
@@ -254,7 +254,52 @@ class ProjectsMixin:
         self._sync_group_message_state(c, d['message_id'], now)
     return cid
 
-  def projects_view(self, project_id=None):
+  def task_now(self, task_chats, board_agents=None):
+    """Project live, message-specific work into just the requested task chats."""
+    c = self.db.conn
+    members = {}
+    for row in self._batched(
+        "SELECT cm.conversation_id,p.id,p.handle,p.display_name,p.avatar FROM conversation_members cm "
+        "JOIN principals p ON p.id=cm.principal_id JOIN presence pr ON pr.principal_id=p.id "
+        "WHERE p.kind='agent' AND p.status='admitted' AND pr.online=1 AND cm.conversation_id IN ({marks})",
+        task_chats.values(), c=c):
+      _, chats = members.setdefault(row['id'], (
+        {k: row[k] for k in ('id', 'handle', 'display_name')} | {'avatar': loads(row['avatar'])}, set()))
+      chats.add(row['conversation_id'])
+    now = self.now()
+    result = {}
+    for pid, (person, chats) in members.items():
+      work = (board_agents.get(pid) if board_agents is not None else self.current_work(c, pid, self.presence_view(pid), now))
+      if not work or not work['task']:
+        continue
+      tid, cid = work['task']['id'], work['conversation_id']
+      if cid != task_chats.get(tid) or cid not in chats:
+        continue
+      mid = work['message_id']
+      progress = c.execute(
+        "SELECT summary FROM delivery_progress WHERE message_id=? AND recipient_id=? AND phase!='done' "
+        "UNION ALL SELECT mp.summary FROM message_progress mp JOIN messages m ON m.id=mp.message_id "
+        "WHERE mp.message_id=? AND m.recipient_id=? AND mp.phase!='done' "
+        "AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id)", (mid, pid, mid, pid)).fetchone()
+      sender = work.get('from') or {}
+      summary = (progress['summary'] if progress else None) or 'replying to ' + (
+        sender.get('display_name') or sender.get('handle') or 'a message')
+      result.setdefault(tid, []).append({'agent': person, 'summary': summary, 'since': work['since']})
+    for workers in result.values():
+      workers.sort(key=lambda w: (-w['since'], w['agent']['id']))
+    return result
+
+  def _block_updates(self, tids):
+    # A timeline note posted while blocked can describe unrelated work. Attribute the reason to
+    # its own edit, or to the entry where this uninterrupted blocked period actually started.
+    rows = self._batched(HISTORY_SELECT + """
+      WHERE h.id IN (SELECT MAX(b.id) FROM task_history b WHERE b.task_id IN ({marks})
+        AND b.status='blocked' AND (b.kind IN ('created','blocked') OR (b.kind='status' AND 'blocked' != (
+          SELECT prev.status FROM task_history prev WHERE prev.task_id=b.task_id AND prev.id<b.id
+          ORDER BY prev.id DESC LIMIT 1))) GROUP BY b.task_id)""", tids)
+    return {e['task_id']: {'actor': e['actor'], 'at': e['created_at']} for e in _entries(self.db.conn, rows)}
+
+  def projects_view(self, project_id=None, board_agents=None, actor=None, admin=False):
     with self.db.lock:
       c = self.db.conn
       query = 'SELECT * FROM projects'
@@ -263,7 +308,14 @@ class ProjectsMixin:
       proj_convs = {r['project_id']: r['id'] for r in c.execute(
         "SELECT id, project_id FROM conversations WHERE kind='project' AND project_id IS NOT NULL")}
       task_convs = {r['task_id']: r['id'] for r in c.execute(
-        "SELECT id, task_id FROM conversations WHERE kind='task' AND task_id IS NOT NULL")}
+        "SELECT id, task_id FROM conversations WHERE kind='task' AND task_id IS NOT NULL" +
+        (' AND project_id=?' if project_id is not None else ''), (project_id,) if project_id is not None else ())}
+      live_chats = task_convs
+      if actor is not None and not can_read_all(actor, admin):
+        allowed = {r[0] for r in c.execute('SELECT conversation_id FROM conversation_members WHERE principal_id=?',
+                                            (actor['id'],))}
+        live_chats = {tid: cid for tid, cid in task_convs.items() if cid in allowed}
+      live = self.task_now(live_chats, board_agents)
       result = []
       for project in rows:
         pid = project['id']
@@ -275,6 +327,7 @@ class ProjectsMixin:
           '(SELECT id FROM tasks WHERE project_id=?) GROUP BY task_id)', (pid,)).fetchall())}
         task_rows = c.execute('SELECT * FROM tasks WHERE project_id=? ORDER BY id', (pid,)).fetchall()
         active = _people(c, [t['active_worker_principal_id'] for t in task_rows])
+        blocked = self._block_updates([t['id'] for t in task_rows if t['status'] == 'blocked'])
         history_counts = {r[0]: r[1] for r in c.execute(
           'SELECT task_id, COUNT(*) FROM task_history WHERE task_id IN (SELECT id FROM tasks WHERE project_id=?) '
           'GROUP BY task_id', (pid,))}
@@ -292,6 +345,7 @@ class ProjectsMixin:
             'leader': ({k: leader[k] for k in ('id', 'handle', 'display_name', 'role', 'avatar')} if leader else None),
             'conversation_id': task_convs.get(t['id']),
             'current_work': latest.get(t['id']),
+            'now': live.get(t['id'], []), 'blocked_update': blocked.get(t['id']),
             'history_count': history_counts.get(t['id'], 0),
             'active_worker': active.get(t['active_worker_principal_id']),
           })
@@ -519,7 +573,7 @@ class ProjectsMixin:
       self.events.append(c, 'project', id=pid, project_id=pid)
       self.events.append(c, 'conversation', id=cid, conversation_id=cid, project_id=pid)
       self._questions_touch(c, project_id=pid)
-      project = self.projects_view(pid)[0]
+      project = self.projects_view(pid, actor=actor, admin=admin)[0]
     self.events.notify()
     return {'project': project}
 
@@ -602,7 +656,7 @@ class ProjectsMixin:
       c.execute('UPDATE projects SET updated_at=? WHERE id=?', (now, pid))
       self.events.append(c, 'project', id=pid, project_id=pid, task_id=tid, action='task_history')
       entry = _entries(c, [c.execute(HISTORY_SELECT + ' WHERE h.id=?', (hid,)).fetchone()])[0]
-      view = next(t for t in self.projects_view(pid)[0]['tasks'] if t['id'] == tid)
+      view = next(t for t in self.projects_view(pid, actor=actor, admin=admin)[0]['tasks'] if t['id'] == tid)
     self.events.notify()
     return {'entry': entry, 'task': view}
 
@@ -723,7 +777,7 @@ class ProjectsMixin:
                          **({'action': 'task_history'} if history_id else {}))
       self._questions_touch(c, project_id=pid)
       self.events.append(c, 'conversation', id=cid, conversation_id=cid, project_id=pid, task_id=tid)
-      pv = self.projects_view(pid)[0]
+      pv = self.projects_view(pid, actor=actor, admin=admin)[0]
       task = next(t for t in pv['tasks'] if t['id'] == tid)
     self.events.notify()
     return {'task': task}

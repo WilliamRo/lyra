@@ -433,7 +433,8 @@ def h_cleanup(ctx):
 
 @route('GET', r'/api/v1/projects', SHARED)
 def h_projects(ctx):
-  return {'projects': ctx.app.guest_projects_view(ctx.principal) if ctx.is_guest else ctx.app.projects_view()}
+  return {'projects': ctx.app.guest_projects_view(ctx.principal) if ctx.is_guest else
+          ctx.app.projects_view(actor=ctx.principal, admin=ctx.is_admin)}
 
 
 @route('GET', r'/api/v1/projects/(\d+)/quotas', EITHER)
@@ -1040,7 +1041,9 @@ class Handler(BaseHTTPRequestHandler):
     """Send invalidations only. Browsers refetch content through the scoped REST routes."""
     app = ctx.app
     token = ctx.cookie()
-    latest = app.events.latest_id()
+    with app.db.lock:
+      latest = app.events.latest_id()
+      live_tasks = app.guest_task_now(ctx.principal)
     raw = self.headers.get('Last-Event-ID') or ctx.query().get('last')
     try:
       cursor = int(raw)
@@ -1060,6 +1063,14 @@ class Handler(BaseHTTPRequestHandler):
             batch = app.events.since(last)
             updates = [(event['id'], kind, payload) for event in batch
                        for kind, payload in app.guest_event_updates(ctx.principal, event)]
+            # Work can leave a shared task for a private chat. Send only an empty refresh,
+            # and only when the guest's own task projection has actually changed.
+            if any(e['type'] in ('presence', 'message', 'message_state', 'message_progress', 'guest_scope',
+                                 'project', 'principal') for e in batch):
+              current = app.guest_task_now(ctx.principal)
+              if current != live_tasks and not updates:
+                updates.append((batch[-1]['id'], 'workspace', {}))
+              live_tasks = current
         if not active:
           self.wfile.write(b'event: signed-out\ndata: {}\n\n')
           self.wfile.flush()

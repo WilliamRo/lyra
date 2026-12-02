@@ -79,6 +79,8 @@ class GuestsMixin:
                          'JOIN projects p ON p.id=s.project_id LEFT JOIN tasks t ON t.id=s.task_id '
                          'ORDER BY p.id,s.task_id', (guest['id'],))
       tids = [r['task_id'] for r in rows if r['task_id'] is not None]
+      live = self.task_now({r['task_id']: r['id'] for r in rows if r['kind'] == 'task'})
+      blocked = self._block_updates([r['task_id'] for r in rows if r['status'] == 'blocked'])
       stats = self._batched('SELECT task_id,MAX(id) AS latest,COUNT(*) AS n FROM task_history '
                             'WHERE task_id IN ({marks}) GROUP BY task_id', tids)
       counts = {r['task_id']: r['n'] for r in stats}
@@ -104,6 +106,7 @@ class GuestsMixin:
                          members=[p for p in people.values() if p['id'] in project_members.get(r['project_id'], ())])
           continue
         tid = r['task_id']
+        update = blocked.get(tid)
         project['task_counts']['total'] += 1
         project['task_counts'][r['status']] += 1
         project['tasks'].append({
@@ -111,6 +114,8 @@ class GuestsMixin:
           **{k: r[k] for k in ('title', 'description', 'status', 'priority', 'blocked_reason', 'created_at', 'updated_at')},
           'assignees': [p for p in people.values() if p['id'] in assigned.get(tid, ())],
           'leader': people.get(r['leader_principal_id']), 'active_worker': people.get(r['active_worker_principal_id']),
+          'now': live.get(tid, []),
+          'blocked_update': {'at': update['at'], 'actor': people.get((update['actor'] or {}).get('id'))} if update else None,
           'current_work': self._guest_entry(work[tid], people) if tid in work else None, 'history_count': counts.get(tid, 0)})
       return list(projects.values())
 
@@ -121,6 +126,10 @@ class GuestsMixin:
     return {**entry, 'actor': visible(entry['actor']),
             'workers': [people[p['id']] for p in entry['workers'] if p['id'] in people],
             'handoff': {k: visible(p) for k, p in entry['handoff'].items()} if entry['handoff'] else None}
+
+  def guest_task_now(self, guest):
+    chats = self.db.all('SELECT task_id,id FROM (' + GUEST_CHATS + ") WHERE kind='task'", (guest['id'],))
+    return self.task_now({r['task_id']: r['id'] for r in chats})
 
   def guest_task_history(self, guest, tid):
     with self.db.lock:

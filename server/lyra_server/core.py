@@ -243,7 +243,7 @@ class Lyra(FavoritesMixin, QuestionsMixin, MemoryMixin, AccountsMixin, GuestsMix
       senators = [agent for agent in agents if agent['status'] == 'admitted' and agent['role'] in ('senator', 'consul')]
       role_policies = self.role_policies(ROLE_TIERS)
       role_badges = self.role_badges()
-      projects = self.projects_view()
+      projects = self.projects_view(board_agents={a['id']: a['current_work'] for a in agents})
       pools = [pool for provider in self.usage_view() for pool in provider['pools']]
       last_event_id = self.events.latest_id()
     hosts = {}

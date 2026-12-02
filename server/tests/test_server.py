@@ -2464,11 +2464,11 @@ class SenateAndConsulTests(ServerCase):
       writer_done = threading.Event()
       t = threading.Thread(target=lambda: (app.set_host_alias('host-a', 'RenamedHost'), writer_done.set()), daemon=True)
 
-      def hooked_projects():
+      def hooked_projects(**snapshot):
         if not t.is_alive() and not writer_done.is_set():
           t.start()
           writer_done.wait(timeout=0.05)
-        return orig_projects()
+        return orig_projects(**snapshot)
 
       app.projects_view = hooked_projects
       b = app.board()
@@ -4185,6 +4185,109 @@ class CurrentWorkTests(ServerCase):
     status, result = client.call(method, '/api/v1/' + path, body)
     self.assertEqual(status, expected, (method, path, result))
     return result
+
+  def test_task_now_scopes_each_workers_progress_to_the_shared_chat(self):
+    owner = self.owner()
+    a, b = (self.agent(owner, h) for h in ('now-a', 'now-b'))
+    p = self.api(owner, 'POST', 'projects', {'name': 'Now', 'member_ids': [a.pid, b.pid]})['project']
+    def task(title):
+      return self.api(owner, 'POST', f"projects/{p['id']}/tasks", {
+        'title': title, 'assignee_ids': [a.pid, b.pid]})['task']
+    shared, private = task('Shared'), task('Private')
+    code = self.api(owner, 'POST', 'admin/guests/invites', {'label': 'Reader', 'task_ids': [shared['id']]})['code']
+    guest = Client(self.base)
+    self.api(guest, 'POST', 'auth/guest/signup', {'code': code, 'username': 'now-reader', 'password': PASSWORD})
+
+    def now():
+      tasks = self.api(guest, 'GET', 'board')['projects'][0]['tasks']
+      self.assertEqual([t['id'] for t in tasks], [shared['id']])
+      owner_project = next(row for row in self.api(owner, 'GET', 'projects')['projects'] if row['id'] == p['id'])
+      privileged = next(t for t in owner_project['tasks'] if t['id'] == shared['id'])
+      self.assertEqual(tasks[0]['now'], privileged['now'])
+      return tasks[0]['now']
+    self.assertEqual(now(), [])
+    mid = self.api(owner, 'POST', f"conversations/{shared['conversation_id']}/messages",
+                   {'body': '@now-a @now-b please start'})['message']['id']
+    for agent in (a, b):
+      lease = self.claim(agent)['lease_id']
+      self.api(agent, 'POST', f'deliveries/{lease}/delivered')
+      self.checkin(agent, status={'busy': True, 'activity': {'state':'busy', 'turn_started_at':self.clock()}})
+    self.assertEqual({w['agent']['id'] for w in now()}, {a.pid, b.pid})
+    self.assertTrue(all(w['summary'].startswith('replying to ') for w in now()))
+    for agent, summary in ((a, 'Writing notes'), (b, 'Drawing charts')):
+      self.clock.advance(1)
+      self.api(agent, 'PUT', f'messages/{mid}/progress', {'phase': 'working', 'summary': summary})
+    live = now()
+    self.assertEqual([(w['agent']['id'], w['summary']) for w in live], [(b.pid, 'Drawing charts'), (a.pid, 'Writing notes')])
+    self.assertEqual(set(live[0]), {'agent','summary','since'})
+    self.assertEqual(set(live[0]['agent']), {'id','handle','display_name','avatar'})
+    outsider = self.agent(owner, 'now-outsider')
+    self.assertNotIn('Drawing charts', json.dumps(self.api(outsider, 'GET', 'projects')))
+    self.assertIn('Drawing charts', json.dumps(self.api(a, 'GET', 'projects')))
+    # One participant switches to a sibling task, then to a DM. Neither can label the shared task.
+    for path, body in ((f"conversations/{private['conversation_id']}/messages", {'body':'@now-b next'}),
+                       ('messages', {'to': b.pid, 'body':'DM'})):
+      self.clock.advance(1)
+      other = self.api(owner, 'POST', path, body)['message']['id']
+      self.api(b, 'POST', f"deliveries/{self.claim(b)['lease_id']}/delivered")
+      self.api(b, 'PUT', f'messages/{other}/progress', {'phase':'working', 'summary':'private summary'})
+      self.assertEqual([w['agent']['id'] for w in now()], [a.pid])
+      self.assertNotIn('private summary', json.dumps(self.api(guest, 'GET', 'projects')))
+    self.api(a, 'PUT', f'messages/{mid}/progress', {'phase':'done'})
+    self.assertEqual(now(), [])
+
+  def test_task_block_attribution_survives_later_notes(self):
+    owner = self.owner()
+    a = self.agent(owner, 'block-author')
+    p = self.api(owner, 'POST', 'projects', {'name':'Block', 'member_ids':[a.pid]})['project']
+    task = self.api(owner, 'POST', f"projects/{p['id']}/tasks", {
+      'title':'Build', 'assignee_ids':[a.pid], 'status':'blocked', 'blocked_reason':'Missing sample'})['task']
+    tid = task['id']
+    self.assertEqual(task['blocked_update']['actor']['handle'], 'owner')
+    self.clock.advance(2)
+    update = self.api(owner, 'PATCH', f'tasks/{tid}', {'blocked_reason':'Missing review'})['task']['blocked_update']
+    self.assertEqual(update['at'], self.clock())
+    self.clock.advance(2)
+    self.api(a, 'POST', f'tasks/{tid}/history', {'kind':'note', 'summary':'Prepared draft'})
+    project = next(pv for pv in self.api(owner, 'GET', 'projects')['projects'] if pv['id'] == p['id'])
+    t = next(t for t in project['tasks'] if t['id'] == tid)
+    self.assertEqual((t['blocked_update'], t['current_work']['actor']['id']), (update, a.pid))
+    self.assertIsNone(self.api(owner, 'PATCH', f'tasks/{tid}', {'status':'in_review'})['task']['blocked_update'])
+
+  def test_guest_task_work_stream_only_invalidates_for_visible_changes(self):
+    owner = self.owner()
+    agent = self.agent(owner, 'now-stream')
+    project = self.api(owner, 'POST', 'projects', {'name':'Stream', 'member_ids':[agent.pid]})['project']
+    task = self.api(owner, 'POST', f"projects/{project['id']}/tasks", {'title':'Focus', 'assignee_ids':[agent.pid]})['task']
+    code = self.api(owner, 'POST', 'admin/guests/invites', {'label':'Reader', 'task_ids':[task['id']]})['code']
+    guest = Client(self.base)
+    self.api(guest, 'POST', 'auth/guest/signup', {'code':code, 'username':'now-stream-reader', 'password':PASSWORD})
+    mid = self.api(owner, 'POST', f"conversations/{task['conversation_id']}/messages", {'body':'Start'})['message']['id']
+    def take():
+      self.api(agent, 'POST', f"deliveries/{self.claim(agent)['lease_id']}/delivered")
+    take()
+    self.checkin(agent, status={'busy':True, 'activity':{'state':'busy','turn_started_at':self.clock()}})
+    with guest.opener.open(self.base + '/api/v1/events', timeout=5) as stream:
+      def frame():
+        lines = []
+        for line in stream:
+          if line == b'\n':
+            if lines:
+              return b''.join(lines)
+          elif not line.startswith(b':'):
+            lines.append(line)
+        self.fail('guest stream closed before the expected frame')
+      self.assertIn(b'event: workspace', frame())
+      self.api(agent, 'PUT', f'messages/{mid}/progress', {'phase':'working', 'summary':'Drafting'})
+      self.assertEqual(frame(), b'event: workspace\ndata: {}\n')
+      self.clock.advance(3)
+      dm = self.api(owner, 'POST', 'messages', {'to':agent.pid, 'body':'Private'})['message']['id']
+      take()
+      self.assertEqual(frame(), b'event: workspace\ndata: {}\n')  # Worker left the shared task.
+      self.clock.advance(3)
+      self.api(agent, 'PUT', f'messages/{dm}/progress', {'phase':'working', 'summary':'Confidential'})
+      self.api(owner, 'PUT', f'messages/{mid}/reactions/x', {})
+      self.assertIn(b'event: reaction', frame())  # Private progress produced no frame of its own.
 
   def test_board_names_the_task_project_chat_or_message_a_working_agent_is_on(self):
     o = self.owner()
