@@ -1999,7 +1999,7 @@
     });
     await step('group chat: header, per-recipient delivery badges, mention highlights, routing hint', async () => {
       await openGroup('CSP style-src-attr');
-      ok(q('#conv-header .who-sub').textContent === 'Task in Route audit, led by Dario, 3 members', q('#conv-header .who-sub').textContent);
+      ok(!q('#conv-header .who-sub') && q('#conv-header .group-stack'), 'compact desktop task header with member access');
       ok(q('#conv-header .tag-group').textContent === 'Task', 'kind tag');
       const first = qa('#messages .msg.mine').find((m) => q('.dlv', m));
       ok(qa('.dlv', first).map((d) => d.dataset.handle + ':' + d.dataset.state).join(' ') === 'gem:delivered dario:failed', 'badges');

@@ -551,6 +551,7 @@ class WiredBoardTests(unittest.TestCase):
   @staticmethod
   def board_click(chrome, selector):
     expr = json.dumps(selector)
+    chrome.wait_for(f"document.querySelector({expr})?.getClientRects().length > 0", timeout=6)
     x, y = chrome.eval(f"""(() => {{
       const e = document.querySelector({expr}); e.scrollIntoView({{block:'center'}});
       const r = e.getBoundingClientRect(); return [r.x+r.width/2, r.y+r.height/2];
@@ -569,7 +570,8 @@ class WiredBoardTests(unittest.TestCase):
                 + ";document.querySelector('#login-pass').value=" + json.dumps(password))
     self.board_click(chrome, '#login-submit')
     role = 'guest' if guest else 'owner'
-    chrome.wait_for(f"document.body.dataset.role === '{role}' && !document.querySelector('#main').hidden", timeout=8)
+    chrome.wait_for(f"document.body.dataset.role === '{role}' && !document.querySelector('#main').hidden && "
+                    "document.querySelector('#live').classList.contains('on')", timeout=8)
 
   def test_self_avatar_editor_and_shared_chat(self):
     fixture = self.board.seed_guests()
@@ -4504,6 +4506,121 @@ class WiredBoardTests(unittest.TestCase):
   READ_ONLY = ("(() => { const d = document.getElementById('task-history-dialog');"
                " return [d.querySelectorAll('form, input, textarea, select, [role=\"radio\"]').length,"
                " [...d.querySelectorAll('button')].map((b) => b.textContent)]; })()")
+
+  def test_task_chat_strip_is_live_scoped_and_keyboard_accessible(self):
+    b = self.board
+    alice = b.seed_guests()['people']['alice'][1]['principal_id']
+    proxy = QAProxy(b, browser_auth=True)
+    self.addCleanup(proxy.close)
+    agents = [b.join(h, h.title(), 'test-host', 'test') for h in ('mira','alex','jo','sam')]
+    ids = [a.pid for a in agents]
+    project = b.owner.call('POST','/api/v1/projects',{'name':'Field notes','member_ids':ids})['project']
+    pid = project['id']
+    for role, width in (('owner',1440),('guest',390),('owner',390),('guest',1440)):
+      with self.subTest(role=role, width=width):
+        task = b.owner.call('POST', f'/api/v1/projects/{pid}/tasks', {
+          'title':'Check the field notes', 'assignee_ids':ids, 'history_note':'Paired the field notes with the samples'})['task']
+        tid, cid = task['id'], task['conversation_id']
+        b.owner.call('PATCH', f'/api/v1/admin/guests/{alice}', {'project_ids':[], 'task_ids':[tid]})
+        c = Chrome().open_page(width, 900 if width == 1440 else 844, mobile=width<480)
+        try:
+          if role == 'owner':
+            qa_shots._start(c,self.proxy.base)
+          else:
+            c.navigate(proxy.base+'/guest')
+            c.wait_for("!document.querySelector('#login').hidden")
+            self.board_signin(c,'alice')
+          for selector in ('[data-tab=projects]', f'.proj-card[data-project-id="{pid}"] .proj-card-main',
+                           f'.task-chat[data-conv-id="{cid}"]'):
+            target = 'document.querySelector(' + json.dumps(selector) + ')'
+            c.wait_for(f"{target}?.getClientRects().length > 0", timeout=6)
+            c.eval(f"{target}.click()")
+          strip = "document.getElementById('task-strip')"
+          label = strip + ".querySelector('.strip-label')?.textContent"
+          def state(expected):
+            c.wait_for(f"{label} === {json.dumps(expected)}", timeout=8)
+          state('Waiting')
+          self.assertTrue(c.eval(f"{strip}.previousElementSibling.id === 'conv-header'"))
+          self.assertEqual(c.eval("!!document.querySelector('#conv-header .who-sub')"), width<480)
+          if width<480:
+            self.assertIn('members ›', c.eval("document.querySelector('#conv-header .gs-mobile').textContent"))
+          msg = b.owner.call('POST',f'/api/v1/conversations/{cid}/messages', {
+            'body':' '.join('@'+a.handle for a in agents) + ' please review'})['message']['id']
+          progress = f'/api/v1/messages/{msg}/progress'
+          for i, agent in enumerate(agents):
+            b.deliver_until(agent.handle,msg)
+            b.checkin(agent.handle,status={'busy':True,'activity':{'state':'busy','turn_started_at':time.time()}})
+            if i == 0:
+              state('Now')
+              c.wait_for(f"{strip}.dataset.tip.includes('replying to Owner')", timeout=8)
+            agent.call('PUT',progress,{'phase':'working', 'summary':[
+              'Checking sample references','Comparing the observations','Verifying source notes',
+              'Reviewing the handover notes with the field team'][i]})
+          shown = 1 if width < 480 else 3
+          c.wait_for(f"{strip}.querySelector('.strip-more')?.textContent === '+{4-shown} more' && "
+                     f"{strip}.dataset.tip.includes('Reviewing the handover')", timeout=8)
+          self.assertEqual(c.eval(f"{strip}.querySelectorAll('.strip-worker').length"),shown)
+          name = c.eval(f"document.getElementById({strip}.getAttribute('aria-labelledby')).textContent")
+          for part in ('Mira','Alex','Jo','Sam','Paired the field notes','Open the task timeline'):
+            self.assertIn(part,name)
+          for theme in ('light','dark'):
+            c.send('Emulation.setEmulatedMedia',{'features':[{'name':'prefers-color-scheme','value':theme}]})
+            c.eval('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+            c.eval("Promise.allSettled(document.getAnimations().filter(a=>a instanceof CSSTransition).map(a=>a.finished))")
+            self.assertTrue(c.eval(f"{strip}.scrollWidth <= {strip}.clientWidth && "
+                                   "document.documentElement.scrollWidth <= document.documentElement.clientWidth"))
+            self.assertLessEqual(c.eval(f"{strip}.getBoundingClientRect().height"), 53)
+            out = os.environ.get('LYRA_TASK88_SHOTS')
+            if out:
+              Path(out).mkdir(exist_ok=True,parents=True)
+              c.screenshot(Path(out)/f'working-{role}-{width}-{theme}.png')
+          if width < 480:
+            c.eval("document.documentElement.dataset.kb='1'")
+            self.assertFalse(c.eval(f"!!{strip}.getClientRects().length"))
+            c.eval("delete document.documentElement.dataset.kb")
+          if role == 'owner':
+            c.eval("document.querySelector('#compose-body').focus()")
+            self.raw(c,'ArrowUp','ArrowUp',38)  # From the composer to the only message, then the strip.
+            self.raw(c,'ArrowUp','ArrowUp',38)
+            c.wait_for(f"document.activeElement === {strip}",timeout=5)
+            # Native button activation includes the Enter character in Chromium's keyDown.
+            key = {'key':'Enter','code':'Enter','windowsVirtualKeyCode':13}
+            c.send('Input.dispatchKeyEvent',dict(key,type='keyDown',text='\r'))
+            c.send('Input.dispatchKeyEvent',dict(key,type='keyUp'))
+          else:
+            self.board_click(c,'#task-strip')
+          c.wait_for("document.getElementById('task-history-dialog').open", timeout=5)
+          self.board_key(c,'Escape',27)
+          c.wait_for(f"document.activeElement === {strip}", timeout=5)
+          blocker = {'status':'blocked','blocked_reason':'Awaiting sample sign-off'}
+          b.owner.call('PATCH', f'/api/v1/tasks/{tid}', blocker)
+          state('Blocked')
+          self.post_line('mira',tid,'Checked the final sample')
+          c.wait_for(f"{strip}.dataset.tip.includes('Checked the final sample') && "
+                     f"{strip}.dataset.tip.includes('Awaiting sample sign-off')", timeout=8)
+          self.assertIn('Owner',c.eval(f"{strip}.querySelector('.strip-meta').textContent"))
+          b.owner.call('PATCH',f'/api/v1/tasks/{tid}',{'status':'in_progress'})
+          state('Now')
+          for agent in agents:
+            agent.call('PUT',progress,{'phase':'done'})
+            b.checkin(agent.handle,status={'busy':False,'activity':{'state':'idle','since':time.time(),'idle_source':'stop'}})
+          state('Waiting')
+          b.owner.call('PATCH', f'/api/v1/tasks/{tid}', {'status':'in_review','history_note':'Ready for final review'})
+          state('In review')
+          self.assertEqual(c.eval(f"{strip}.querySelectorAll('.strip-label').length"),1)
+          b.owner.call('PATCH',f'/api/v1/tasks/{tid}',{'status':'open','history_note':'Awaiting sign-off'})
+          state('Waiting')
+          if role == 'guest':
+            b.owner.call('PATCH', f'/api/v1/admin/guests/{alice}', {'project_ids':[], 'task_ids':[]})
+            c.wait_for(f"{strip}.hidden && !{strip}.dataset.tip && !{strip}.textContent", timeout=8)
+          else:
+            # Pre-timeline tasks can have no history. A normal project event refreshes the snapshot.
+            with b.app.db.tx() as db:
+              db.execute('DELETE FROM task_history WHERE task_id=?',(tid,))
+            b.owner.call('PATCH',f'/api/v1/tasks/{tid}',{'priority':2})
+            c.wait_for(f"{strip}.hidden && !{strip}.textContent",timeout=8)
+        finally:
+          c.close()
 
   def test_task_history_card_line_read_only_dialog_live_updates_and_races(self):
     timeline_task, legacy = self.task_ids()

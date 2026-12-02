@@ -400,6 +400,7 @@ function showLogin(ended = false) {
   closeResolvedQuestionNotices(new Set());
   S.navigation++; S.win = freshWindow(S.win.gen + 1); S.qcards.clear(); resetNoticeStream(); S.noticeWatermarks.clear();
   for (const id of ['messages','conv-list','projects','roster-groups','conv-header','guest-identity']) clear($(id));
+  renderTaskStrip(null);
   $('compose-body').value = '';
   // Drafts and view state stay in localStorage, so the same thread returns after sign-in.
   // The ended session's work stops: no resync retries, no requests still in flight.
@@ -4441,6 +4442,8 @@ function renderThreadHeader() {
   const focusedGroup = document.activeElement?.closest('#conv-header [aria-controls="members-drawer"]')?.dataset.convId;
   const head = clear($('conv-header'));
   head.className = 'conv-header';
+  const group = B.isGroup(S.conv) ? groupInfo() : null;
+  renderTaskStrip(group?.task);
   const back = h('button', { type: 'button', class: 'conv-back quiet', 'aria-label': 'Back to conversations',
     onclick: goBackToList }, icon('back', 18), h('span', { class: 'sr-only', text: 'Conversations' }));
   if (!S.conv) {
@@ -4456,18 +4459,17 @@ function renderThreadHeader() {
         h('div', { class: 'who-sub', text: 'DM between agents, read only' })), searchToggle());
     return;
   }
-  if (B.isGroup(S.conv)) {
-    const g = groupInfo();
+  if (group) {
+    const g = group;
     const kind = S.conv.kind;
     const n = (S.conv.members || []).length;
-    const where = kind === 'task'
-      ? [g.project ? `Task in ${g.project.name}` : 'Task chat', g.leader ? `led by ${g.leader.display_name}` : 'no leader']
-      : ['Project chat', g.leader ? `managed by ${g.leader.display_name}` : 'no manager'];
+    const manager = g.leader ? `managed by ${g.leader.display_name}` : 'no manager';
+    const subtitle = kind === 'project' ? `Project chat, ${manager}, ${n} ${n === 1 ? 'member' : 'members'}` : '';
     const title = h('span', { class: 'who-name' }, h('span', { text: convTitle(S.conv) }),
       h('span', { class: 'tag-group is-' + kind, text: groupKindLabel(kind) }),
       g.task ? h('span', { class: 'pill ' + taskStatusCls(g.task.status), text: stateLabel(TASK_STATES, g.task.status) }) : null);
     const face = kind === 'project' ? projectAvatar(g.project || convProject(S.conv), 'md') : groupTile(kind);
-    const triggers = drawerTriggers(S.conv, g, face, title, where.join(', ') + ', ' + n + (n === 1 ? ' member' : ' members'), n);
+    const triggers = drawerTriggers(S.conv, g, face, title, subtitle, n);
     head.classList.add('is-group');
     head.append(...triggers.title, ...(!isGuest() ? [notificationSelect(S.conv)] : []), triggers.pill, searchToggle());
     if (focusedGroup === String(S.conv.id)) {
@@ -4889,6 +4891,9 @@ function onMsgKey(ev, m) {
       return;
     }
     const rows = threadRows();
+    if (ev.key === 'ArrowUp' && row === rows[0] && $('task-strip').getClientRects().length) {
+      ev.preventDefault(); $('task-strip').focus(); return;
+    }
     const to = B.rowStep(rows.length, rows.indexOf(row), ev.key);
     if (to === null) return;
     ev.preventDefault();
@@ -5904,6 +5909,7 @@ $('compose-body').addEventListener('keydown', (ev) => {
   if (ev.key === 'ArrowUp' && !ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey && $('compose-body').value === '') {
     const rows = threadRows();
     if (rows.length) { ev.preventDefault(); focusRow(rows[rows.length - 1]); }
+    else if ($('task-strip').getClientRects().length) { ev.preventDefault(); $('task-strip').focus(); }
   }
 });
 
@@ -6444,7 +6450,7 @@ $('task-dialog').addEventListener('close', () => { taskDialogSeq += 1; });
 // events for that task. It only reads: agents write the timeline (POST /tasks/<id>/history).
 
 const TH = { taskId: null, projectId: null, title: '', entries: [], people: [], load: 0, abort: null, loading: false, error: '',
-  timer: null, loadedOnce: false };
+  timer: null, loadedOnce: false, fromChat: false };
 
 // The session ended: drop every trace of the open timeline and close it without returning focus to the card.
 function endTaskHistory() {
@@ -6492,11 +6498,84 @@ function historyTask() {
   return p ? (p.tasks || []).find((t) => t.id === TH.taskId) || null : null;
 }
 
-function openTaskHistory(p, t) {
+function renderTaskStrip(task) {
+  const strip = clear($('task-strip'));
+  const note = B.currentWork(task);
+  const workers = task?.now || [];
+  const blocked = task?.status === 'blocked';
+  strip.hidden = !blocked && !workers.length && !note;
+  if (strip.hidden) {
+    delete strip.dataset.tip;
+    delete strip.dataset.taskId;
+    strip.removeAttribute('aria-labelledby');
+    return;
+  }
+  strip.dataset.taskId = task.id;
+  const name = h('span', { id: 'task-strip-name', class: 'sr-only' });
+  const tips = [];
+  function line(label, body, full, author, at, tip = full) {
+    const by = personLabel(author);
+    const absolute = [by, at ? fullTime(at) : ''].filter(Boolean).join(' · ');
+    tips.push(label + ': ' + tip + (absolute ? ' · ' + absolute : ''));
+    name.append(label + ': ' + full, by ? ', ' + by : '', at ? agoNode(at, ', ') : '', '. ');
+    strip.append(h('span', {class: 'strip-label' + (label === 'Blocked' ? ' is-blocked' : ''), text: label}),
+      h('span', {class: 'strip-body'}, body),
+      h('span', {class: 'strip-meta'}, by, by && at ? ' · ' : '', at ? agoNode(at) : null));
+  }
+  if (blocked) {
+    const reason = task.blocked_reason || 'No reason recorded';
+    line('Blocked', reason, reason, task.blocked_update?.actor, task.blocked_update?.at);
+  } else if (workers.length) {
+    const limit = matchMedia('(max-width: 479px)').matches ? 1 : 3;
+    const parts = h('span', {class: 'strip-workers'});
+    const summaries = [], timed = [];
+    for (const [index, worker] of workers.entries()) {
+      const who = personLabel(worker.agent);
+      const sender = personLabel(worker.replying_to);
+      const action = worker.summary || ('replying to ' + (sender || 'a message'));
+      const words = who + ': ' + action;
+      summaries.push(words);
+      timed.push(words + (worker.since ? ' (' + fullTime(worker.since) + ')' : ''));
+      if (index >= limit) continue;
+      const face = MOD.av?.el(worker.agent, '2xs', {inline:true});
+      const activity = !worker.summary && sender ? ['replying to ', h('b', {text:sender})] : action;
+      parts.append(h('span', {class: 'strip-worker'}, face, h('b', {text:who}), h('span', {class:'strip-action'}, activity)));
+    }
+    if (workers.length > limit) parts.append(h('span', {class:'strip-more', text:'+' + (workers.length - limit) + ' more'}));
+    line('Now', parts, summaries.join('; '), null, null, timed.join('\n'));
+  }
+  if (note) {
+    const actor = task.current_work.actor;
+    if (blocked || workers.length) {
+      const who = personLabel(actor);
+      line('Done', [who ? h('b', {text:who + ' '}) : null, note.summary],
+        (who ? who + ', ' : '') + note.summary, null, note.at);
+    } else {
+      line(task.status === 'in_review' ? 'In review' : 'Waiting', note.summary, note.summary, actor, note.at);
+    }
+  }
+  name.append('Open the task timeline.');
+  strip.append(h('span', {class:'strip-chevron', 'aria-hidden':'true', text:'›'}), name);
+  strip.setAttribute('aria-labelledby', name.id);
+  strip.dataset.tip = tips.join('\n');
+}
+
+$('task-strip').addEventListener('click', () => {
+  const {project, task} = groupInfo();
+  if (project && task && String(task.id) === $('task-strip').dataset.taskId) openTaskHistory(project, task, true);
+});
+$('task-strip').addEventListener('keydown', ev => {
+  if (ev.key !== 'ArrowDown' || ev.shiftKey || ev.altKey || ev.ctrlKey || ev.metaKey) return;
+  ev.preventDefault();
+  const first = threadRows()[0];
+  if (first) focusRow(first); else focusComposer();
+});
+
+function openTaskHistory(p, t, fromChat = false) {
   if (TH.abort) TH.abort.abort();
   TH.load += 1;
   Object.assign(TH, { taskId: t.id, projectId: p.id, title: t.title, entries: [], people: [], loading: true, error: '', abort: null,
-    loadedOnce: false });
+    loadedOnce: false, fromChat });
   $('th-task').textContent = `${t.title} · ${p.name}`;
   renderTaskHistory();
   $('task-history-dialog').showModal();
@@ -6669,7 +6748,8 @@ $('task-history-dialog').addEventListener('close', () => {
   clearTimeout(TH.timer);
   Object.assign(TH, { taskId: null, projectId: null, abort: null, loading: false, loadedOnce: false });
   // Back to the card's History button (the card may have been redrawn while the dialog was open).
-  const back = tid != null ? document.querySelector(`.task[data-task-id="${tid}"] [data-act="history"]`) : null;
+  const back = TH.fromChat ? (tid != null && $('task-strip').dataset.taskId === String(tid) ? $('task-strip') : null)
+    : tid != null ? document.querySelector(`.task[data-task-id="${tid}"] [data-act="history"]`) : null;
   if (back) back.focus();
 });
 

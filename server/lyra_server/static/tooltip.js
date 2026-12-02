@@ -58,6 +58,7 @@
     cancelAnimationFrame(frame);
     if (!tip.hidden) lastVisible = performance.now();
     tip.hidden = true;
+    text.textContent = key.textContent = '';
     describe(null);
     activeChanges.disconnect();
     anchor = focusTarget = null;
@@ -98,6 +99,7 @@
   function show() {
     if (blocked()) { hide(); return; }
     const label = anchor.dataset.tip.trim();
+    tip.classList.toggle('full-hint', anchor.hasAttribute('data-tip-full'));
     const shortcut = anchor.getAttribute('aria-keyshortcuts') || '';
     const suffix = ' (' + shortcut + ')';
     text.textContent = shortcut && label.endsWith(suffix) ? label.slice(0, -suffix.length) : label;

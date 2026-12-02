@@ -142,7 +142,8 @@ function drawerTriggers(conv, group, face, title, subline, count) {
     ev => openMembers(conv.id, ev.currentTarget), { class:cls, 'data-tip':'Members and roles', 'data-conv-id':conv.id,
       'aria-haspopup':'dialog', 'aria-expanded':String(memberDrawer?.cid === conv.id), 'aria-controls':'members-drawer' }, ...children);
   const narrow = matchMedia('(max-width: 479px)').matches;
-  const body = h('span', {class:'conv-who'}, title, h('span', {class:'who-sub', text:narrow ? count + ' member' + (count === 1 ? '' : 's') + ' ›' : subline}));
+  const subtitle = narrow ? count + ' member' + (count === 1 ? '' : 's') + ' ›' : subline;
+  const body = h('span', {class:'conv-who'}, title, subtitle ? h('span', {class:'who-sub', text:subtitle}) : null);
   const stack = h('span', {class:'avatar-stack'}, people.slice(0,4).map(p => {
     const face = avatar(p, 'sm', {label:p.display_name});
     face.dataset.tip = face.getAttribute('aria-label') || p.display_name;
