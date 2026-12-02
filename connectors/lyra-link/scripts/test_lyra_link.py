@@ -3,6 +3,7 @@
 # Run: python3 -B .claude/skills/lyra-link/scripts/test_lyra_link.py
 # =============================================================================
 
+import contextlib
 import hashlib
 import io
 import json
@@ -19,7 +20,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import lyra_link
-from lyralib import activity, client, daemon, link, model_adapter, procwatch, status, store, stream, telemetry  # noqa: E402,E501
+from lyralib import activity, client, daemon, link, model_adapter, procwatch, questions, status, store, stream, telemetry  # noqa: E402,E501
 from lyralib.client import LyraError  # noqa: E402
 
 SELF = os.getpid()
@@ -1387,6 +1388,174 @@ class StreamTests(Base):
                      ['rick', 'jobs', 'dennis', 'ralph'])
     self.assertEqual([x['handle'] for x in lyra_link.sort_and_filter_roster(roster_in, idle_only=True)],
                      ['chris', 'rick', 'jobs'])
+
+
+class FakeAskClient:
+  def __init__(self):
+    self.calls = []
+
+  def reply(self, mid, body, mode=None, client_msg_id=None, attachment_ids=None):
+    self.calls.append(('reply', mid, body, client_msg_id))
+    return {'id': 1}
+
+  def conversation_send(self, cid, body, mode=None, client_msg_id=None, attachment_ids=None):
+    self.calls.append(('conversation', cid, body, client_msg_id))
+    return {'id': 2}
+
+
+class AskOwnerTests(Base):
+  VALID = {
+    'title': 'Roll out to two machines?',
+    'evidence': 'Stage 1 is green. Two machines first is safer.',
+    'questions': [{'id': 'scope', 'label': 'Roll out to two machines first, or everywhere?',
+                   'type': 'choice', 'options': ['Two first', 'Everywhere'], 'allow_other': True}],
+  }
+
+  def spec(self, **changes):
+    return json.loads(json.dumps({**self.VALID, **changes}))
+
+  def run_cli(self, argv, payload):
+    fake = FakeAskClient()
+    stdout = io.StringIO()
+    with patch.object(lyra_link, '_client', return_value=fake), \
+        patch.object(sys, 'stdin', io.StringIO(payload)), \
+        contextlib.redirect_stdout(stdout):
+      code = lyra_link.main(argv)
+    return code, fake, stdout.getvalue()
+
+  def test_parse_spec_normalizes_like_the_board(self):
+    ok = questions.parse_question_spec(json.dumps({'title': ' T ', 'questions': [
+      {'label': 'Pick', 'type': 'choice', 'options': ['A', 'A', 2, 2.5]}]}))
+    self.assertEqual(ok, {'title': 'T', 'questions': [{'label': 'Pick'}], 'can_answer': 'owner'})
+    guests = questions.parse_question_spec(json.dumps(
+      {'questions': [{'label': 'x', 'type': 'text'}], 'can_answer': 'all'}))
+    self.assertEqual(guests['can_answer'], 'guests')
+    handles = questions.parse_question_spec(json.dumps(
+      {'questions': [{'label': 'x', 'type': 'text'}], 'can_answer': ['@Owner', 'owner', 'Guest-1']}))
+    self.assertEqual(handles['can_answer'], ['owner', 'guest-1'])
+
+  def test_parse_spec_refuses_what_the_board_shows_as_code(self):
+    bad = [
+      '[]', '{}', '{"questions": []}', '{"questions": "x"}',
+      json.dumps({'questions': [{'label': ' ' * 3}]}),
+      json.dumps({'questions': [{'label': 'x', 'type': 'ranking'}]}),
+      json.dumps({'questions': [{'label': 'x', 'type': 'choice'}]}),
+      json.dumps({'questions': [{'label': 'x', 'type': 'choice', 'options': 'A'}]}),
+      json.dumps({'questions': [{'label': 'x', 'type': 'choice', 'options': ['A'] * 13}]}),
+      json.dumps({'questions': [{'label': 'x'}] * 13}),
+      json.dumps({'title': 5, 'questions': [{'label': 'x'}]}),
+      '{"questions": [{"label": "x", "options": [NaN]}]}',
+    ]
+    for text in bad:
+      self.assertIsNone(questions.parse_question_spec(text), text)
+    self.assertIsNotNone(questions.parse_question_spec(
+      json.dumps({'questions': [{'label': 'x', 'type': 'text'}]})))
+
+  def test_build_requires_a_title(self):
+    for title in (None, '', '   ', 7):
+      payload = self.spec()
+      if title is None:
+        payload.pop('title')
+      else:
+        payload['title'] = title
+      with self.assertRaises(ValueError):
+        questions.build_ask_owner(payload)
+
+  def test_build_forces_owner_and_refuses_unrenderable_specs(self):
+    evidence, card = questions.build_ask_owner(self.spec(can_answer='guests', extra='drop me'))
+    self.assertEqual(card['can_answer'], 'owner')
+    self.assertNotIn('extra', card)
+    self.assertEqual(evidence, self.VALID['evidence'])
+    with self.assertRaises(ValueError):
+      questions.build_ask_owner(self.spec(questions=[{'label': 'No options given', 'type': 'choice'}]))
+    with self.assertRaises(ValueError):
+      questions.build_ask_owner(self.spec(evidence={'not': 'text'}))
+
+  def test_render_message_is_evidence_plus_one_fence(self):
+    evidence, card = questions.build_ask_owner(self.spec())
+    body = questions.render_message(evidence, card)
+    self.assertTrue(body.startswith(self.VALID['evidence']))
+    self.assertEqual(body.count('```lyra-questions'), 1)
+    fenced = body.split('```lyra-questions\n', 1)[1].rsplit('```', 1)[0]
+    spec = questions.parse_question_spec(fenced)
+    self.assertIsNotNone(spec)
+    self.assertEqual(spec['title'], self.VALID['title'])
+    self.assertEqual(spec['can_answer'], 'owner')
+
+  def test_cli_reply_target_sends_one_message_with_a_stable_key(self):
+    payload = json.dumps(self.spec())
+    code, fake, _ = self.run_cli(['ask-owner', 'kimi', '--to', '123', '--stdin'], payload)
+    self.assertEqual(code, 0)
+    self.assertEqual(len(fake.calls), 1)
+    kind, mid, body, key = fake.calls[0]
+    self.assertEqual((kind, mid), ('reply', 123))
+    self.assertIn(self.VALID['evidence'], body)
+    self.assertIn('```lyra-questions', body)
+    self.assertEqual(key, hashlib.sha256(f'kimi:123:{body}'.encode()).hexdigest()[:40])
+    code, fake2, _ = self.run_cli(['ask-owner', 'kimi', '--to', '123', '--stdin'], payload)
+    self.assertEqual(fake2.calls[0][3], key, 'idempotency key is stable across retries')
+
+  def test_cli_conversation_target_posts_to_the_conversation(self):
+    code, fake, _ = self.run_cli(['ask-owner', 'kimi', '--conversation', '55', '--stdin'],
+                                 json.dumps(self.spec()))
+    self.assertEqual(code, 0)
+    kind, cid, body, key = fake.calls[0]
+    self.assertEqual((kind, cid), ('conversation', 55))
+    self.assertTrue(key)
+
+  def test_cli_refuses_invalid_input_without_sending(self):
+    for payload in ('not json', json.dumps(self.spec(title=' ')),
+                    json.dumps(self.spec(questions=[{'label': 'x', 'type': 'choice'}]))):
+      code, fake, printed = self.run_cli(['ask-owner', 'kimi', '--to', '123', '--stdin'], payload)
+      self.assertEqual(code, 1, payload)
+      self.assertEqual(fake.calls, [])
+      self.assertIn('error', printed)
+
+  def test_evidence_with_unclosed_fence_is_refused(self):
+    for evidence in ('Findings:\n```diff\n- old\n+ new',
+                     'Findings:\n~~~diff\n- old\n+ new',
+                     'Closed once, opened again:\n```\nok\n```\n```python\nx = 1'):
+      with self.assertRaises(ValueError):
+        questions.build_ask_owner(self.spec(evidence=evidence))
+    closed = questions.build_ask_owner(self.spec(evidence='Findings:\n```diff\n- old\n+ new\n```'))
+    self.assertIn('```diff', closed[0])
+    longer = questions.build_ask_owner(self.spec(evidence='```\nplain\n````'))
+    self.assertTrue(longer[1]['title'])
+
+  def test_evidence_cannot_smuggle_a_second_card(self):
+    smuggled = 'Notes\n```lyra-questions\n{"title": "sneaky", "questions": [{"label": "x"}]}\n```'
+    with self.assertRaises(ValueError):
+      questions.build_ask_owner(self.spec(evidence=smuggled))
+    with self.assertRaises(ValueError):
+      questions.build_ask_owner(self.spec(evidence='~~~lyra-questions\n{}\n~~~'))
+    prose = questions.build_ask_owner(self.spec(evidence='Use the lyra-questions format for this.'))
+    self.assertTrue(prose[1]['title'])
+
+  def test_inline_code_span_is_not_an_opener(self):
+    # Board semantics: ```inline``` is inline text, so the next ``` stays open
+    # and would swallow the appended card. It must be refused, not paired.
+    with self.assertRaises(ValueError):
+      questions.build_ask_owner(self.spec(evidence='```inline```\n```'))
+    ok = questions.build_ask_owner(self.spec(evidence='Some ```inline``` prose only.'))
+    self.assertTrue(ok[1]['title'])
+
+  def test_non_card_info_strings_and_extra_fields_pass(self):
+    ok = questions.build_ask_owner(self.spec(
+      evidence='```lyra-questions-example\nnot a card\n```',
+      questions=[{'id': 'q1', 'label': 'Pick', 'type': 'choice', 'options': ['a', 'b'],
+                  'placeholder': 'Choose one', 'required': True}]))
+    self.assertNotIn('lyra-questions fence', ok[0])
+    self.assertEqual(ok[1]['questions'][0]['placeholder'], 'Choose one')
+    self.assertIs(ok[1]['questions'][0]['required'], True)
+
+  def test_cli_requires_exactly_one_target(self):
+    for argv in (['ask-owner', 'kimi', '--stdin'],
+                 ['ask-owner', 'kimi', '--to', '1', '--conversation', '2', '--stdin']):
+      with patch.object(sys, 'stdin', io.StringIO(json.dumps(self.spec()))), \
+          contextlib.redirect_stderr(io.StringIO()):
+        with self.assertRaises(SystemExit):
+          lyra_link.main(argv)
+
 
 
 if __name__ == '__main__':

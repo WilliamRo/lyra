@@ -212,6 +212,11 @@ class Client:
                         {'body': body, 'mode': mode, 'client_msg_id': client_msg_id,
                          'attachment_ids': attachment_ids or []})
 
+  def conversation_send(self, conversation_id, body, mode=None, client_msg_id=None, attachment_ids=None):
+    return self.request('POST', f'/api/v1/conversations/{int(conversation_id)}/messages',
+                        {'body': body, 'mode': mode, 'client_msg_id': client_msg_id,
+                         'attachment_ids': attachment_ids or []})
+
   def progress(self, message_id, phase, summary=None, bullets=None):
     return self.request('PUT', f'/api/v1/messages/{int(message_id)}/progress',
                         {'phase': phase, 'summary': summary, 'bullets': bullets})

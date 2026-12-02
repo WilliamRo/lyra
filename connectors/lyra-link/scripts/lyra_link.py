@@ -11,7 +11,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from lyralib import activity, daemon, echo, link, store, stream  # noqa: E402
+from lyralib import activity, daemon, echo, link, questions, store, stream  # noqa: E402
 from lyralib.client import LyraError  # noqa: E402
 
 
@@ -190,6 +190,14 @@ def main(argv=None):
   r.add_argument('--image', action='append', default=[], metavar='PATH')
   r.add_argument('--mode', choices=('queue', 'jump'))
 
+  ao = sub.add_parser('ask-owner', help='send evidence and an owner-only question card as one message')
+  ao.add_argument('handle', nargs='?')
+  target = ao.add_mutually_exclusive_group(required=True)
+  target.add_argument('--to', type=int, help='reply to this message ID')
+  target.add_argument('--conversation', type=int, help='post into this conversation ID')
+  ao.add_argument('--stdin', action='store_true', required=True,
+                  help='read {title, evidence, questions:[{id,label,type,options,allow_other}]} JSON')
+
   pr = sub.add_parser('progress', help='report progress on a received message')
   pr.add_argument('handle', nargs='?')
   pr.add_argument('--to', type=int, required=True)
@@ -295,6 +303,20 @@ def main(argv=None):
         out(client.reply(a.to, body, mode=a.mode, client_msg_id=key, attachment_ids=ids))
       else:
         out(client.send(a.to, body, mode=a.mode, client_msg_id=str(uuid.uuid4()), attachment_ids=ids))
+    elif a.cmd == 'ask-owner':
+      h = _resolve(a.handle)
+      client = _client(h)
+      try:
+        spec = json.loads(sys.stdin.read())
+      except ValueError as exc:
+        raise ValueError(f'ask-owner needs valid JSON on stdin: {exc}') from exc
+      evidence, card = questions.build_ask_owner(spec)
+      body = questions.render_message(evidence, card)
+      if a.to is not None:
+        key = hashlib.sha256(f'{h}:{a.to}:{body}'.encode()).hexdigest()[:40]
+        out(client.reply(a.to, body, client_msg_id=key))
+      else:
+        out(client.conversation_send(a.conversation, body, client_msg_id=str(uuid.uuid4())))
     elif a.cmd == 'progress':
       bullets = []
       for item in a.bullet:
