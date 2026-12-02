@@ -7,6 +7,7 @@
   const noHover = matchMedia('(hover: none)');
   const tip = doc.createElement('div');
   const content = doc.createElement('span');
+  content.tabIndex = -1;  // Scrolling a long hint keeps the button as the keyboard tab stop.
   const text = doc.createElement('span');
   const key = doc.createElement('kbd');
   tip.id = 'lyra-tip';
@@ -66,6 +67,11 @@
   const clamp = (n, lo, hi) => Math.max(lo, Math.min(n, hi));
   function position(box, bar) {
     const ref = bar || box;
+    const root = doc.documentElement;
+    if (tip.classList.contains('full-hint')) {
+      const room = Math.max(ref.top, root.clientHeight - ref.bottom) - 16;
+      tip.style.setProperty('--tip-room', Math.max(0, Math.floor(room)) + 'px');
+    }
     const {width: w, height: h} = tip.getBoundingClientRect();
     const cx = box.left + box.width / 2, cy = box.top + box.height / 2;
     let x = cx - w / 2, y = ref.top - h - 8, side = 'above';
@@ -76,7 +82,6 @@
         y = ref.bottom + 8; side = 'below';
       }
     }
-    const root = doc.documentElement;
     x = clamp(x, 8, root.clientWidth - w - 8);
     y = clamp(y, 8, root.clientHeight - h - 8);
     const body = bar && anchor.closest('.bubble')?.querySelector('.msg-body')?.getBoundingClientRect();
@@ -107,7 +112,9 @@
     key.textContent = shortcut;
     const target = focusTarget || anchor;
     describe(shortcut || text.textContent !== nameOf(target) ? target : null);
+    const opening = tip.hidden;
     tip.hidden = false;
+    if (opening) content.scrollTop = 0;
     cancelAnimationFrame(frame);
     // Images, fonts and live rows can move the trigger even when nobody scrolls.
     const toolbar = anchor.closest('.msg-tools');
@@ -154,29 +161,43 @@
 
   doc.addEventListener('pointerover', e => {
     touch = e.pointerType === 'touch';
+    if (tip.contains(e.target)) { clearTimeout(leaveTimer); return; }
     schedule(trigger(e.target), null);
   });
   doc.addEventListener('pointerout', e => {
-    if (!anchor || anchor.contains(e.relatedTarget)) return;
+    if (!anchor || anchor.contains(e.relatedTarget) || tip.contains(e.relatedTarget)) return;
     clearTimeout(leaveTimer);
     if (tip.hidden) { hide(); return; }
     leaveTimer = setTimeout(hide, 80);
   });
   doc.addEventListener('focusin', e => {
-    if (e.target.matches(':focus-visible')) schedule(trigger(e.target), e.target);
+    if (!tip.contains(e.target) && e.target.matches(':focus-visible')) schedule(trigger(e.target), e.target);
   });
-  doc.addEventListener('focusout', e => { if (focusTarget === e.target) hide(); });
+  doc.addEventListener('focusout', e => {
+    if ((focusTarget === e.target || tip.contains(e.target)) && !tip.contains(e.relatedTarget)) hide();
+  });
   doc.addEventListener('keydown', e => {
     touch = false;
     if (e.key === 'Escape' && anchor) {
       const visible = !tip.hidden;
+      if (tip.contains(doc.activeElement)) anchor.focus({preventScroll:true});
       hide();
       if (visible) { e.preventDefault(); e.stopImmediatePropagation(); }
     }
+    if (tip.hidden || !tip.classList.contains('full-hint') || e.target !== anchor ||
+        e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || content.scrollHeight <= content.clientHeight) return;
+    const page = content.clientHeight;
+    const top = {PageDown: content.scrollTop + page, PageUp: content.scrollTop - page,
+      Home: 0, End: content.scrollHeight}[e.key];
+    if (typeof top === 'number') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      content.scrollTop = top;
+    }
   }, true);
-  doc.addEventListener('pointerdown', e => { touch = e.pointerType === 'touch'; hide(); }, true);
-  doc.addEventListener('click', hide, true);
-  doc.addEventListener('scroll', hide, true);
+  function hideOutside(e) { if (!tip.contains(e.target)) hide(); }
+  doc.addEventListener('pointerdown', e => { touch = e.pointerType === 'touch'; hideOutside(e); }, true);
+  doc.addEventListener('click', hideOutside, true);
+  doc.addEventListener('scroll', hideOutside, true);
   window.addEventListener('resize', hide);
   window.addEventListener('blur', hide);
   noHover.addEventListener('change', hide);

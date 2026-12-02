@@ -899,7 +899,13 @@ mark.hit { color: inherit; background: light-dark(rgba(250, 204, 21, .4), rgba(2
   --tip-dx: 0px; --tip-dy: 4px; animation: lyra-tip-in 120ms ease-out; }
 #lyra-tip[hidden], #lyra-tip kbd[hidden] { display: none; }
 #lyra-tip > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
-#lyra-tip.full-hint > span { display: block; white-space: pre-line; }
+#lyra-tip.full-hint { pointer-events: auto; }
+#lyra-tip.full-hint > span { display: block; white-space: pre-line; overflow-y: auto;
+  max-height: calc(var(--tip-room, 100vh) - .6rem); overscroll-behavior: contain; }
+/* Keep the pointer over the hint as it crosses the gap from the button. */
+#lyra-tip.full-hint::before { content: ""; position: absolute; inset-inline: 0; height: 8px; }
+#lyra-tip.full-hint[data-side="above"]::before { top: 100%; }
+#lyra-tip.full-hint[data-side="below"]::before { bottom: 100%; }
 #lyra-tip kbd { margin-inline-start: .35rem; padding: .05rem .28rem; border: 0; border-radius: 4px; font: inherit;
   font-weight: 650; color: inherit; background: color-mix(in srgb, var(--card) 16%, transparent); }
 #lyra-tip::after { content: ""; position: absolute; left: var(--arrow-x); bottom: -4px;

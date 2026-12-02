@@ -4507,6 +4507,57 @@ class WiredBoardTests(unittest.TestCase):
                " return [d.querySelectorAll('form, input, textarea, select, [role=\"radio\"]').length,"
                " [...d.querySelectorAll('button')].map((b) => b.textContent)]; })()")
 
+  def test_long_task_tooltip_reaches_done_on_a_short_desktop(self):
+    b = self.board
+    agents = [b.join(f'reader-{i}', f'Reader {i}', 'test-host', 'test') for i in range(8)]
+    ids = [a.pid for a in agents]
+    project = b.owner.call('POST', '/api/v1/projects', {'name':'Reading room', 'member_ids':ids})['project']
+    task = b.owner.call('POST', f"/api/v1/projects/{project['id']}/tasks", {
+      'title':'Read eight reports', 'assignee_ids':ids, 'history_note':'All reports assigned'})['task']
+    cid = task['conversation_id']
+    mid = b.owner.call('POST', f'/api/v1/conversations/{cid}/messages', {
+      'body':' '.join('@' + a.handle for a in agents)})['message']['id']
+    for a in agents:
+      b.deliver_until(a.handle, mid)
+      b.checkin(a.handle, status={'busy':True, 'activity':{'state':'busy','turn_started_at':time.time()}})
+      a.call('PUT', f'/api/v1/messages/{mid}/progress', {
+        'phase':'working', 'summary':('Checking the references in this report. ' * 6)[:240]})
+
+    c = Chrome().open_page(1366, 768)
+    self.addCleanup(c.close)
+    qa_shots._start(c, self.proxy.base)
+    for selector in ('[data-tab=projects]', f'.proj-card[data-project-id="{project["id"]}"] .proj-card-main',
+                     f'.task-chat[data-conv-id="{cid}"]'):
+      self.board_click(c, selector)
+    c.eval("""const strip = document.querySelector('#task-strip'), tip = document.querySelector('#lyra-tip');
+      const center = el => {const r=el.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2}};
+      const done = () => {const node=tip.querySelector('span > span').firstChild, range=document.createRange();
+        range.setStart(node,node.textContent.lastIndexOf('Done:')); range.setEnd(node,node.length);
+        return range.getBoundingClientRect()}""")
+    c.wait_for("strip.dataset.tip?.split('\\n').filter(line => line.includes('Checking the references')).length === 8 && "
+               "strip.dataset.tip.includes('All reports assigned')", timeout=8)
+    c.send('Input.dispatchMouseEvent', {'type':'mouseMoved', **c.eval('center(strip)')})
+    c.wait_for("!tip.hidden && tip.textContent.includes('Done:')", timeout=6)
+    self.assertTrue(c.eval("tip.getBoundingClientRect().bottom <= innerHeight - 7 && tip.getBoundingClientRect().top >= 7"))
+    self.assertTrue(c.eval("done().bottom > tip.getBoundingClientRect().bottom"))
+    c.send('Input.dispatchMouseEvent', {'type':'mouseMoved', **c.eval('center(tip)')})
+    c.send('Input.dispatchMouseEvent', {'type':'mouseWheel', 'deltaX':0, 'deltaY':2000, **c.eval('center(tip)')})
+    c.wait_for("!tip.hidden && done().bottom <= tip.getBoundingClientRect().bottom", timeout=6)
+    self.board_key(c, 'Escape', 27)
+    self.assertTrue(c.eval('tip.hidden'))
+    c.send('Input.dispatchMouseEvent', {'type':'mouseMoved', 'x':1, 'y':1})
+    c.eval("document.querySelector('#compose-body').focus()")
+    self.raw(c, 'ArrowUp', 'ArrowUp', 38)
+    self.raw(c, 'ArrowUp', 'ArrowUp', 38)
+    c.wait_for('!tip.hidden && document.activeElement === strip', timeout=6)
+    self.assertTrue(c.eval("done().bottom > tip.getBoundingClientRect().bottom"))
+    self.board_key(c, 'End', 35)
+    c.wait_for('!tip.hidden && done().bottom <= tip.getBoundingClientRect().bottom', timeout=6)
+    self.board_key(c, 'Home', 36)
+    c.wait_for('!tip.hidden && done().bottom > tip.getBoundingClientRect().bottom', timeout=6)
+    self.board_key(c, 'Escape', 27)
+    self.assertTrue(c.eval('tip.hidden && document.activeElement === strip'))
+
   def test_task_chat_strip_is_live_scoped_and_keyboard_accessible(self):
     b = self.board
     alice = b.seed_guests()['people']['alice'][1]['principal_id']
