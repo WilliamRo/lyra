@@ -21,7 +21,8 @@ SUMMARY_MAX = 240
 DETAIL_MAX = 2000
 WORKERS_MAX = 8
 HISTORY_SELECT = (
-  'SELECT h.id, h.task_id, h.kind, h.summary, h.detail, h.status, h.actor_principal_id, h.created_at, h.worker_ids, h.handoff, '
+  "SELECT h.id, h.task_id, CASE WHEN h.kind='status_change' THEN 'status' ELSE h.kind END AS kind, "
+  'h.summary, h.detail, h.status, h.actor_principal_id, h.created_at, h.worker_ids, h.handoff, '
   'p.id AS actor_id, p.handle AS actor_handle, p.display_name AS actor_name, p.avatar AS actor_avatar, '
   'p.role AS actor_role, p.status AS actor_status '
   'FROM task_history h LEFT JOIN principals p ON p.id = h.actor_principal_id')
@@ -281,7 +282,7 @@ class ProjectsMixin:
         "UNION ALL SELECT mp.summary FROM message_progress mp JOIN messages m ON m.id=mp.message_id "
         "WHERE mp.message_id=? AND m.recipient_id=? AND mp.phase!='done' "
         "AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id)", (mid, pid, mid, pid)).fetchone()
-      summary = progress['summary'] if progress else None
+      summary = progress['summary'] if progress and (progress['summary'] or '').strip() else None
       sender = work.get('from')
       replying_to = {'display_name': sender['display_name'] or sender['handle']} if sender and not summary else None
       result.setdefault(tid, []).append({'agent': person, 'summary': summary, 'since': work['since'], 'replying_to': replying_to})
@@ -290,13 +291,13 @@ class ProjectsMixin:
     return result
 
   def _block_updates(self, tids):
-    # A timeline note posted while blocked can describe unrelated work. Attribute the reason to
-    # its own edit, or to the entry where this uninterrupted blocked period actually started.
+    # Older 'status' rows represented both edits and notes. Credit one only if
+    # its predecessor proves a transition. New edits record their origin.
     rows = self._batched(HISTORY_SELECT + """
       WHERE h.id IN (SELECT MAX(b.id) FROM task_history b WHERE b.task_id IN ({marks})
-        AND b.status='blocked' AND (b.kind IN ('created','blocked') OR (b.kind='status' AND 'blocked' != COALESCE((
+        AND b.status='blocked' AND (b.kind IN ('created','blocked','status_change') OR (b.kind='status' AND 'blocked' != (
           SELECT prev.status FROM task_history prev WHERE prev.task_id=b.task_id AND prev.id<b.id
-          ORDER BY prev.id DESC LIMIT 1),''))) GROUP BY b.task_id)""", tids)
+          ORDER BY prev.id DESC LIMIT 1))) GROUP BY b.task_id)""", tids)
     return {e['task_id']: {'actor': e['actor'], 'at': e['created_at']} for e in _entries(self.db.conn, rows)}
 
   def projects_view(self, project_id=None, board_agents=None, actor=None, admin=False):
@@ -592,7 +593,7 @@ class ProjectsMixin:
     # Still blocked, but the reason was removed: the old reason must not stay the current work.
     reason_cleared = status == 'blocked' and old['status'] == 'blocked' and bool(was_reason) and not blocked_reason
     if old['status'] != status:
-      kinds.append('status')
+      kinds.append('status_change')
       parts.append(f"Status: {STATUS_LABELS.get(old['status'], old['status'])} \u2192 {STATUS_LABELS.get(status, status)}")
     if reason_changed:
       kinds.insert(0, 'blocked')

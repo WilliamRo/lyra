@@ -4214,6 +4214,9 @@ class CurrentWorkTests(ServerCase):
       self.checkin(agent, status={'busy': True, 'activity': {'state':'busy', 'turn_started_at':self.clock()}})
     self.assertEqual({w['agent']['id'] for w in now()}, {a.pid, b.pid})
     self.assertTrue(all(w['summary'] is None and w['replying_to'] == {'display_name':'Owner'} for w in now()))
+    self.api(a, 'PUT', f'messages/{mid}/progress', {'phase':'working', 'summary':'  \t '})
+    blank = next(w for w in now() if w['agent']['id'] == a.pid)
+    self.assertEqual((blank['summary'], blank['replying_to']), (None, {'display_name':'Owner'}))
     for agent, summary in ((a, 'Writing notes'), (b, 'Drawing charts')):
       self.clock.advance(1)
       self.api(agent, 'PUT', f'messages/{mid}/progress', {'phase': 'working', 'summary': summary})
@@ -4262,6 +4265,31 @@ class CurrentWorkTests(ServerCase):
     self.clock.advance(1)
     first = self.api(owner, 'PATCH', f'tasks/{tid}', {'status':'blocked'})['task']
     self.assertEqual((first['blocked_update']['actor']['handle'], first['blocked_update']['at']), ('owner', self.clock()))
+
+  def test_status_note_on_a_legacy_block_does_not_set_its_author(self):
+    owner = self.owner()
+    author = self.agent(owner, 'status-author')
+    project = self.api(owner, 'POST', 'projects', {'name':'Legacy', 'member_ids':[author.pid]})['project']
+    task = self.api(owner, 'POST', f"projects/{project['id']}/tasks", {
+      'title':'Import', 'assignee_ids':[author.pid], 'status':'blocked', 'blocked_reason':'Waiting for data'})['task']
+    tid = task['id']
+    with self.app.db.tx() as c:
+      c.execute('DELETE FROM task_history WHERE task_id=?', (tid,))
+    self.clock.advance(1)
+    posted = self.api(author, 'POST', f'tasks/{tid}/history', {'kind':'status', 'summary':'Still waiting'})
+    self.assertEqual(posted['entry']['kind'], 'status')
+    self.assertIsNone(posted['task']['blocked_update'])
+    self.api(owner, 'PATCH', f'tasks/{tid}', {'status':'open'})
+    self.clock.advance(1)
+    reblocked = self.api(owner, 'PATCH', f'tasks/{tid}', {'status':'blocked'})['task']
+    self.assertEqual((reblocked['blocked_update']['actor']['handle'], reblocked['blocked_update']['at']),
+                     ('owner', self.clock()))
+    # Before status edits had their own stored kind, adjacent rows still prove this transition.
+    with self.app.db.tx() as c:
+      c.execute("UPDATE task_history SET kind='status' WHERE task_id=? AND kind='status_change'", (tid,))
+    tasks = self.api(owner, 'GET', 'projects')['projects']
+    legacy = next(t for p in tasks for t in p['tasks'] if t['id'] == tid)
+    self.assertEqual(legacy['blocked_update'], reblocked['blocked_update'])
 
   def test_guest_task_work_stream_only_invalidates_for_visible_changes(self):
     owner = self.owner()
