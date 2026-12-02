@@ -446,6 +446,16 @@ def h_task_quotas(ctx, tid):
   return ctx.app.scoped_quotas(ctx.principal, ctx.is_admin, 'task', tid)
 
 
+@route('GET', r'/api/v1/projects/(\d+)/intake-candidates', EITHER)
+def h_intake_candidates(ctx, pid):
+  return ctx.app.task_candidates(ctx.principal, ctx.is_admin, 'project', pid, ctx.query())
+
+
+@route('GET', r'/api/v1/tasks/(\d+)/reassign-candidates', EITHER)
+def h_reassign_candidates(ctx, tid):
+  return ctx.app.task_candidates(ctx.principal, ctx.is_admin, 'task', tid, ctx.query())
+
+
 @route('POST', r'/api/v1/projects', EITHER)
 def h_new_project(ctx):
   return ctx.app.save_project(ctx.principal, ctx.is_admin, ctx.body())

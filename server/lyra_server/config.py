@@ -95,6 +95,10 @@ class Settings:
   progress_stale_sec: int = 300
   stall_sec: int = 600
   progress_ttl_sec: int = 1800
+  wip_soft_active_tasks: int = 2
+  wip_soft_waiting: int = 3
+  quota_spill_pct: float = 85.0
+  quota_hard_pct: float = 95.0
   storage_quota_gb: float = 10.0
   message_ttl_sec: int = 86400
   lease_sec: int = 30
@@ -232,6 +236,10 @@ def validate(s):
       problems.append('LYRA_PUBLIC_URL must use https off loopback')
   if s.checkin_ttl_sec <= s.checkin_interval_sec:
     problems.append('LYRA_CHECKIN_TTL_SEC must exceed LYRA_CHECKIN_INTERVAL_SEC')
+  if min(s.wip_soft_active_tasks, s.wip_soft_waiting) < 0:
+    problems.append('WIP thresholds must be nonnegative')
+  if not 0 <= s.quota_spill_pct <= s.quota_hard_pct <= 100:
+    problems.append('quota thresholds must satisfy 0 <= spill <= hard <= 100')
   if problems:
     raise ConfigError('; '.join(problems))
   return s

@@ -1512,6 +1512,76 @@ class RegistryMixin:
       })
     return out
 
+  def _intake_quota_penalty(self, row, now):
+    """One shared-pool penalty per ranking. None means fresh hard-limit pressure."""
+    reporter = row['reporter_principal_id']
+    if not reporter or pool_usage_stale(self.presence_view(reporter)['online'], row['reported_at'], now):
+      return 1
+    usage = clean_usage(loads(row['usage'], None)) or {}
+    values = []
+    for metric in usage.get('metrics', ()):
+      if 'used_pct' in metric:
+        values.append(metric['used_pct'])
+      elif 'remaining_pct' in metric:
+        values.append(100 - metric['remaining_pct'])
+    if not values:
+      return 1
+    peak = max(values)
+    if peak >= self.settings.quota_hard_pct:
+      return None
+    if peak >= self.settings.quota_spill_pct:
+      return 40
+    return 12 if peak >= 70 else 0
+
+  def _intake_candidates(self, c, project_id, *, pool_id=None, provider=None,
+                         exclude_principal_ids=(), allow_hot_fallback=False):
+    """Rank project agents under the caller's database lock or task-creation transaction."""
+    rows = c.execute(
+      'SELECT a.id,a.handle,a.display_name,a.status,a.hold_since,a.pool_id,p.provider,'
+      'p.reporter_principal_id,p.usage,p.reported_at,s.last_activity_at,s.provider AS agent_provider '
+      'FROM project_members m JOIN principals a ON a.id=m.principal_id '
+      'LEFT JOIN pools p ON p.id=a.pool_id LEFT JOIN presence s ON s.principal_id=a.id '
+      "WHERE m.project_id=? AND a.kind='agent'", (project_id,))
+    active_counts = self.active_task_counts()
+    waiting_counts = self.waiting_counts_map()
+    penalties = {}
+    ranked = []
+    now = self.now()
+    for row in rows:
+      pid, pool = row['id'], row['pool_id']
+      if pid in exclude_principal_ids:
+        continue
+      if pool_id is not None and pool != pool_id:
+        continue
+      if provider is not None and provider != (row['provider'] or row['agent_provider']):
+        continue
+      if pool not in penalties:
+        penalties[pool] = self._intake_quota_penalty(row, now)
+      penalty = penalties[pool]
+      if penalty is None and allow_hot_fallback:
+        penalty = 1000
+      presence = self.presence_view(pid)
+      status = presence['effective_status']
+      reason = None
+      if row['status'] != 'admitted':
+        reason = row['status']
+      elif row['hold_since'] is not None:
+        reason = 'hold'
+      elif not presence['online'] or status not in ('idle', 'working'):
+        reason = status
+      elif penalty is None:
+        reason = 'quota_exhausted'
+      waiting = waiting_counts.get(pid, {}).get('waiting', 0)
+      active = active_counts.get(pid, 0)
+      score = None if reason else 10 * (status == 'working') + 3 * waiting + 2 * active + penalty
+      key = (reason is not None, score or 0, status != 'idle', row['last_activity_at'] or 0, row['handle'], pid)
+      ranked.append((key, {
+        'id': pid, 'handle': row['handle'], 'display_name': row['display_name'], 'pool_id': pool,
+        'effective_status': status, 'waiting': waiting, 'active_tasks': active, 'quota_penalty': penalty,
+        'score': score, 'eligible': reason is None, 'reason': reason,
+      }))
+    return [candidate for _, candidate in sorted(ranked, key=lambda entry: entry[0])]
+
   # --- usage pools ---------------------------------------------------------
 
   def create_pool(self, provider, label, metadata=None):

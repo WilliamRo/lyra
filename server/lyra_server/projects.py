@@ -1,5 +1,6 @@
 """Projects, membership and task assignments share one transaction per mutation."""
 
+from collections import Counter
 import json
 import re
 import unicodedata
@@ -46,6 +47,24 @@ def _ids(values, field):
   if not isinstance(values, list) or any(type(v) is not int or not 0 < v < 2**63 for v in values):
     raise ApiError(422, 'bad_' + field, 'expected a list of principal IDs')
   return set(values)
+
+
+def _intake_options(value):
+  if not isinstance(value, dict) or value.keys() - {'pool_id', 'provider', 'count', 'allow_hot_fallback'}:
+    raise ApiError(422, 'bad_auto_assign', 'expected an auto_assign object with supported fields')
+  options = dict(value)
+  if 'pool_id' in options and (type(options['pool_id']) is not int or not 0 < options['pool_id'] < 2**63):
+    raise ApiError(422, 'bad_auto_assign', 'pool_id must be a positive integer')
+  if 'provider' in options:
+    provider = options['provider']
+    if not isinstance(provider, str) or not 1 <= len(provider.strip()) <= 40:
+      raise ApiError(422, 'bad_auto_assign', 'provider must be a nonempty provider name up to 40 characters')
+    options['provider'] = provider.strip()
+  if type(options.get('count', 1)) is not int or not 1 <= options.get('count', 1) <= 3:
+    raise ApiError(422, 'bad_auto_assign', 'count must be an integer from 1 to 3')
+  if type(options.get('allow_hot_fallback', False)) is not bool:
+    raise ApiError(422, 'bad_auto_assign', 'allow_hot_fallback must be a boolean')
+  return options
 
 
 def _state(value, allowed):
@@ -347,11 +366,40 @@ class ProjectsMixin:
       })
     return members, list(pools.values())
 
+  def task_candidates(self, actor, admin, scope, scope_id, query):
+    with self.db.lock:
+      c = self.db.conn
+      excluded = ()
+      if scope == 'task':
+        task = c.execute('SELECT project_id,leader_principal_id FROM tasks WHERE id=?', (scope_id,)).fetchone()
+        if not task:
+          raise ApiError(404, 'no_task', 'unknown task')
+        scope_id = task['project_id']
+      project = c.execute('SELECT * FROM projects WHERE id=?', (scope_id,)).fetchone()
+      if not project:
+        raise ApiError(404, 'no_project', 'unknown project')
+      self._project_access(c, actor, admin, project, 'create_task')
+      options = {k: query[k] for k in ('pool_id', 'provider') if k in query}
+      if 'pool_id' in options:
+        try:
+          options['pool_id'] = int(options['pool_id'])
+        except ValueError:
+          raise ApiError(422, 'bad_auto_assign', 'pool_id must be a positive integer') from None
+      for flag in ('exclude_current', 'allow_hot_fallback'):
+        if flag in query and query[flag] not in ('0', '1'):
+          raise ApiError(422, 'bad_auto_assign', f'{flag} must be 0 or 1')
+      if scope == 'task' and query.get('exclude_current', '1') == '1':
+        excluded = (task['leader_principal_id'],)
+      options['allow_hot_fallback'] = query.get('allow_hot_fallback') == '1'
+      return {'candidates': self._intake_candidates(c, project['id'], exclude_principal_ids=excluded,
+                                                     **_intake_options(options))}
+
   def _project_access(self, c, actor, admin, project, action, task_id=None):
     if admin or c.execute("SELECT 1 FROM principals WHERE id=? AND role IN ('senator','consul') AND status='admitted'",
                           (actor['id'],)).fetchone():
       return
-    if project and project['pm_principal_id'] == actor['id']:
+    if project and project['pm_principal_id'] == actor['id'] and c.execute(
+        "SELECT 1 FROM principals WHERE id=? AND status='admitted'", (actor['id'],)).fetchone():
       return
     if action == 'edit_task' and c.execute(
         'SELECT 1 FROM task_assignees WHERE task_id=? AND principal_id=?', (task_id, actor['id'])).fetchone():
@@ -569,6 +617,9 @@ class ProjectsMixin:
       if not project:
         raise ApiError(404, 'no_project', 'unknown project')
       self._project_access(c, actor, admin, project, 'edit_task' if old else 'create_task', tid)
+      if 'auto_assign' in data and (old or 'assignee_ids' in data or data.get('leader_principal_id') is not None):
+        raise ApiError(422, 'bad_auto_assign', 'auto_assign is for new tasks without explicit assignments')
+      options = _intake_options(data['auto_assign']) if 'auto_assign' in data else None
       if old and 'expected_version' in data:
         ev = data['expected_version']
         if type(ev) is not int:
@@ -596,6 +647,17 @@ class ProjectsMixin:
       if type(priority) is not int or not -(2**63) <= priority < 2**63:
         raise ApiError(422, 'bad_priority', 'priority must be an integer')
       current = {r[0] for r in c.execute('SELECT principal_id FROM task_assignees WHERE task_id=?', (tid,))}
+      auto_note = None
+      if options is not None:
+        count = options.pop('count', 1)
+        ranked = self._intake_candidates(c, pid, **options)
+        selected = [row for row in ranked if row['eligible']][:count]
+        if not selected:
+          reasons = dict(Counter(row['reason'] for row in ranked))
+          raise ApiError(409, 'no_eligible_candidate', 'no eligible project agent matches these filters',
+                         matched=len(ranked), skip_reasons=reasons)
+        data = {**data, 'assignee_ids': [row['id'] for row in selected], 'leader_principal_id': selected[0]['id']}
+        auto_note = 'Auto-assigned ' + ', '.join('@' + row['handle'] for row in selected) + ' (leader first)'
       assignees = _ids(data['assignee_ids'], 'assignees') if 'assignee_ids' in data else current
       members = {r[0] for r in c.execute('SELECT principal_id FROM project_members WHERE project_id=?', (pid,))}
       if not assignees or not assignees <= members:
@@ -648,7 +710,10 @@ class ProjectsMixin:
                     ((tid, p) for p in current - assignees))
       c.executemany('INSERT INTO task_assignees VALUES (?, ?, ?)', ((tid, p, now) for p in assignees - current))
       history_id = self._record_task_save(c, tid, old, status, blocked_reason, assignees, current, leader_id,
-                                          note, note_detail, actor, now, active_id)
+                                          auto_note or note, None if auto_note and note else note_detail,
+                                          actor, now, active_id)
+      if auto_note and note:
+        _record(c, tid, 'note', note, note_detail, status, actor['id'], now)
       c.execute('UPDATE projects SET updated_at=? WHERE id=?', (now, pid))
       task_members = set(assignees)
       if project['pm_principal_id']:

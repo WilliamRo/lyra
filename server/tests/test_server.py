@@ -5725,6 +5725,164 @@ class LoadBalancingPhaseOneTests(ServerCase):
 # Shared team memory (Task #72, owner #3701)
 # =============================================================================
 
+class TaskIntakeTests(ServerCase):
+
+  def api(self, actor, method, path, body=None, expected=200):
+    status, result = actor.call(method, '/api/v1/' + path, body)
+    self.assertEqual(status, expected, (method, path, result))
+    return result
+
+  def project(self, owner, name, members, pm=None):
+    project = self.api(owner, 'POST', 'projects', {'name': name, 'member_ids': [a.pid for a in members],
+                                                   'pm_principal_id': pm.pid if pm else None})['project']
+    return f"projects/{project['id']}"
+
+  def test_preview_permissions_and_reassign_scope(self):
+    owner = self.owner()
+    pm, member, senator, consul = [self.agent(owner, 'intake-' + who) for who in ('pm', 'member', 'sen', 'consul')]
+    path = self.project(owner, 'Intake access', [member], pm)
+    task = self.api(owner, 'POST', path + '/tasks', {'title': 'Explicit', 'assignee_ids': [member.pid]})['task']
+    reassign = f"tasks/{task['id']}/reassign-candidates"
+    guest = Client(self.base)
+    invite = self.api(owner, 'POST', 'admin/guests/invites', {'project_ids': [task['project_id']]})
+    self.api(guest, 'POST', 'auth/guest/signup', {'code': invite['code'], 'username': 'intake-guest',
+                                                 'password': PASSWORD})
+    self.api(owner, 'POST', 'senate/senators', {'principal_id': senator.pid})
+    self.api(owner, 'POST', 'senate/consuls', {'principal_id': consul.pid})
+    for endpoint in (path + '/intake-candidates', reassign):
+      for caller in (pm, senator, consul, owner):
+        rows = self.api(caller, 'GET', endpoint)['candidates']
+        self.assertEqual({r['id'] for r in rows}, {pm.pid} if endpoint == reassign else {pm.pid, member.pid})
+      for caller in (member, guest):
+        self.api(caller, 'GET', endpoint, expected=403)
+      self.api(Client(self.base), 'GET', endpoint, expected=401)
+    self.assertEqual(len(self.api(pm, 'GET', reassign + '?exclude_current=0')['candidates']), 2)
+
+  def test_validation_and_zero_eligible_rollback(self):
+    owner = self.owner()
+    agent = self.agent(owner, 'intake-validate')
+    path = self.project(owner, 'Validation', [agent])
+    for options in (None, [], {'count': False}, {'count': 0}, {'count': 4}, {'count': 2.0}, {'pool_id': '1'},
+                    {'provider': ''}, {'pool_id': True}, {'allow_hot_fallback': 1}, {'unexpected': True}):
+      error = self.api(owner, 'POST', path + '/tasks', {'title': 'Invalid', 'auto_assign': options}, 422)
+      self.assertEqual(error['error'], 'bad_auto_assign', options)
+    for extra in ({'assignee_ids': []}, {'assignee_ids': [agent.pid]}, {'leader_principal_id': agent.pid}):
+      error = self.api(owner, 'POST', path + '/tasks', {'title': 'Conflict', 'auto_assign': {}, **extra}, 422)
+      self.assertEqual(error['error'], 'bad_auto_assign')
+    error = self.api(owner, 'POST', path + '/tasks', {'title': 'Empty', 'auto_assign': {}}, 409)
+    self.assertEqual((error['error'], error['skip_reasons']), ('no_eligible_candidate', {'unknown': 1}))
+    self.assertFalse(self.app.projects_view(int(path.split('/')[1]))[0]['tasks'])
+    task = self.api(owner, 'POST', path + '/tasks', {'title': 'Manual', 'assignee_ids': [agent.pid]})['task']
+    error = self.api(owner, 'PATCH', f"tasks/{task['id']}", {'auto_assign': {}}, 422)
+    self.assertEqual(error['error'], 'bad_auto_assign')
+    for query in ('pool_id=xx', 'pool_id=0', 'allow_hot_fallback=maybe'):
+      self.api(owner, 'GET', path + '/intake-candidates?' + query, expected=422)
+
+  def test_status_exclusions_and_scoring(self):
+    owner = self.owner()
+    labels = ('idle-a', 'idle-b', 'work', 'held', 'offline', 'retired', 'unknown', 'stalled', 'input', 'detached', 'stale')
+    agents = {k: self.agent(owner, 'intake-' + k) for k in labels}
+    path = self.project(owner, 'Status ranking', agents.values())
+    stale = agents['stale']
+    msg = self.api(owner, 'POST', 'messages', {'to': stale.pid, 'body': 'Check progress'})['message']
+    self.api(stale, 'PUT', f"messages/{msg['id']}/progress", {'phase': 'working', 'summary': 'Working'})
+    self.clock.advance(self.settings.progress_stale_sec + 1)
+    now = self.clock()
+    states = {'idle-a': {'busy': False, 'activity': {'state': 'idle', 'last_activity_at': now - 2}},
+              'idle-b': {'busy': False, 'activity': {'state': 'idle', 'last_activity_at': now - 20}},
+              'work': {'busy': True}, 'held': {'busy': False}, 'unknown': {}, 'detached': {'attached': False},
+              'stalled': {'busy': True, 'activity': {'last_activity_at': now - self.settings.stall_sec - 1}},
+              'input': {'activity': {'state': 'waiting_input'}}, 'stale': {'busy': True}}
+    for key, status in states.items():
+      self.checkin(agents[key], status=status)
+    self.app.hold_principal(agents['held'].pid, True, 'On hold')
+    self.app.revoke(agents['retired'].pid)
+    def ranking():
+      return self.api(owner, 'GET', path + '/intake-candidates')['candidates']
+    rows = ranking()
+    self.assertEqual([r['id'] for r in rows if r['eligible']], [agents[k].pid for k in ('idle-b', 'idle-a', 'work')])
+    self.assertEqual({r['reason'] for r in rows if not r['eligible']},
+                     {'hold', 'offline', 'revoked', 'unknown', 'stalled', 'needs_input', 'detached', 'stale'})
+    self.api(owner, 'POST', 'messages', {'to': agents['idle-b'].pid, 'body': 'Waiting'})
+    self.api(owner, 'POST', path + '/tasks', {'title': 'Assigned', 'assignee_ids': [agents['idle-a'].pid]})
+    self.assertEqual([(r['id'], r['score']) for r in ranking() if r['eligible']],
+                     [(agents['idle-a'].pid, 3), (agents['idle-b'].pid, 4), (agents['work'].pid, 11)])
+    task = self.api(owner, 'POST', path + '/tasks', {'title': 'Top three', 'auto_assign': {'count': 3},
+                    'leader_principal_id': None, 'history_note': 'Start here', 'history_detail': 'On Monday'})['task']
+    self.assertEqual({a['id'] for a in task['assignees']}, {agents[k].pid for k in ('idle-a','idle-b','work')})
+    history = self.api(owner, 'GET', f"tasks/{task['id']}/history")['history']
+    self.assertIn('Auto-assigned @intake-idle-a', history[0]['summary'])
+    self.assertEqual((history[-1]['summary'], history[-1]['detail']), ('Start here', 'On Monday'))
+
+  def test_quota_spillover_groups_staleness_and_hot_fallback(self):
+    owner = self.owner()
+    pools = [self.app.create_pool('vendor', name)['id'] for name in ('Intake hot', 'Intake cool')]
+    hot, cool = [self.agent(owner, 'intake-pool-' + str(i), pool_id=i) for i in pools]
+    path = self.project(owner, 'Pool ranking', [hot, cool])
+    for agent, pool in zip((hot, cool), pools):
+      self.app.update_pool(pool, {'reporter_principal_id': agent.pid})
+    def report(agent, used):
+      metrics = [{'name':'Primary', 'used_pct': 5}, {'name':'Secondary', 'group':'Model A', 'remaining_pct': 100-used}]
+      self.assertTrue(self.checkin(agent, status={'busy':False}, usage={'metrics':metrics})['accepted_usage'])
+    report(cool, 12)
+    for used, penalty in ((69, 0), (70, 12), (85, 40), (95, None)):
+      report(hot, used)
+      rows = self.api(owner, 'GET', path + '/intake-candidates?provider=vendor')['candidates']
+      hot_row = next(r for r in rows if r['id'] == hot.pid)
+      self.assertEqual(hot_row['quota_penalty'], penalty)
+      if used >= 70:
+        self.assertEqual(rows[0]['id'], cool.pid)
+    self.assertEqual(hot_row['reason'], 'quota_exhausted')
+    opt = {'pool_id': pools[0]}
+    err = self.api(owner, 'POST', path + '/tasks', {'title':'Exhausted', 'auto_assign': opt}, 409)
+    self.assertEqual(err['skip_reasons'], {'quota_exhausted': 1})
+    opt['allow_hot_fallback'] = True
+    prev = self.api(owner, 'GET', path + f'/intake-candidates?pool_id={pools[0]}&allow_hot_fallback=1')['candidates']
+    self.assertEqual([(r['id'], r['score']) for r in prev], [(hot.pid, 1000)])
+    picked = self.api(owner, 'POST', path + '/tasks', {'title':'Fallback', 'auto_assign': opt})['task']
+    self.assertEqual(picked['leader_principal_id'], hot.pid)
+    self.clock.advance(601)
+    self.checkin(hot, status={'busy': False})
+    report(cool, 12)
+    rows = self.api(owner, 'GET', path + '/intake-candidates')['candidates']
+    self.assertEqual([(r['id'], r['quota_penalty'], r['eligible']) for r in rows], [(cool.pid,0,True),(hot.pid,1,True)])
+    rows = self.api(owner, 'GET', path + '/intake-candidates?provider=absent')['candidates']
+    self.assertEqual(rows, [])
+
+  def test_concurrent_assignments_and_sticky_replies(self):
+    from concurrent.futures import ThreadPoolExecutor
+    owner = self.owner()
+    b, a = [self.agent(owner, 'intake-tie-' + s) for s in ('b','a')]
+    for agent in (a,b):
+      self.checkin(agent, status={'busy': False})
+    path = self.project(owner, 'Concurrent intake', [a,b])
+    ranked = self.api(owner, 'GET', path + '/intake-candidates')['candidates']
+    self.assertEqual([r['id'] for r in ranked], [a.pid,b.pid])
+    # The best-ranked member can have a larger ID. A completed task does not affect the next tie.
+    both = self.api(owner, 'POST', path + '/tasks', {'title': 'Team', 'auto_assign': {'count': 3},
+                                                    'status': 'done'})['task']
+    self.assertEqual(both['leader_principal_id'], a.pid)
+    self.assertEqual({p['id'] for p in both['assignees']}, {a.pid, b.pid})
+    gate = threading.Barrier(2)
+    def create(client):
+      gate.wait(5)
+      return self.api(client, 'POST', path + '/tasks', {'title':'Concurrent', 'auto_assign': {}})['task']
+    with ThreadPoolExecutor(max_workers=2) as executor:
+      first, second = executor.map(create, [owner,self.owner()])
+    self.assertEqual({first['leader_principal_id'], second['leader_principal_id']}, {a.pid,b.pid})
+    leader = next(agent for agent in (a,b) if agent.pid == first['leader_principal_id'])
+    self.checkin(leader, status={'busy': True})
+    chat = f"conversations/{first['conversation_id']}/messages"
+    original = self.api(leader, 'POST', chat, {'body':'Started'})['message']
+    for url in (chat, f"messages/{original['id']}/reply"):
+      followup = self.api(owner, 'POST', url, {'body':'Please continue'})['message']
+      recipients = self.app.db.all('SELECT recipient_id FROM message_deliveries WHERE message_id=?', (followup['id'],))
+      self.assertEqual([r[0] for r in recipients], [leader.pid])
+    settings = self.api(owner, 'GET', 'board')['settings']
+    self.assertEqual([settings[k] for k in ('wip_soft_active_tasks','wip_soft_waiting','quota_spill_pct','quota_hard_pct')],
+                     [2,3,85.0,95.0])
+
+
 class MemoryTests(ServerCase):
   path = '/api/v1/memory'
 
