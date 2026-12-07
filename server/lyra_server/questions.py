@@ -463,6 +463,10 @@ class QuestionsMixin:
       allowed = None
       if viewer['kind'] == 'guest':
         allowed = {r['id'] for r in c.execute('SELECT id FROM (' + GUEST_CHATS + ')', (viewer['id'],))}
+        message_ids = {e['message_id'] for e in entries if e['conversation_id'] in allowed}
+        mentioned = {r['message_id'] for r in self._batched(
+          'SELECT message_id FROM message_mentions WHERE principal_id=? AND message_id IN ({marks})',
+          message_ids, head=(viewer['id'],), c=c)}
     items = []
     for e in entries:
       msg, asker = states.get(e['message_id']), people.get(e['sender_id'])
@@ -483,6 +487,7 @@ class QuestionsMixin:
         'conversation_title': title, 'project_id': e['project_id'], 'task_id': e['task_id'],
         'title': e['title'], 'has_title': e['has_title'], 'question_count': e['question_count'],
         'created_at': e['created_at'],
+        **({'mentions_me': e['message_id'] in mentioned} if allowed is not None else {}),
         'asker': {'id': asker['id'], 'handle': asker['handle'], 'display_name': asker['display_name'],
                   'avatar': loads(asker['avatar'])},
       })

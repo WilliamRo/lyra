@@ -232,7 +232,8 @@ class CommentsMixin:
     if not viewer_id or not conv_ids:
       return {}
     rows = self._batched(
-      'SELECT m.conversation_id, m.comment_thread_id, ct.parent_message_id '
+      'SELECT m.conversation_id, m.comment_thread_id, ct.parent_message_id, '
+      'EXISTS (SELECT 1 FROM message_mentions mm WHERE mm.message_id=m.id AND mm.principal_id=?) AS mentioned '
       'FROM conversations cv '
       'LEFT JOIN conversation_reads cr ON cr.conversation_id = cv.id AND cr.principal_id = ? '
       'JOIN messages m INDEXED BY ix_messages_conv_comments ON m.conversation_id = cv.id '
@@ -242,7 +243,7 @@ class CommentsMixin:
       'AND ct.dismissed_at IS NULL '
       'AND m.sender_id != ? '
       'ORDER BY m.id ASC',
-      conv_ids, head=(viewer_id,), tail=(viewer_id,), c=c,
+      conv_ids, head=(viewer_id, viewer_id), tail=(viewer_id,), c=c,
     )
     result = {}
     for r in rows:
@@ -250,12 +251,13 @@ class CommentsMixin:
       entry = result.get(cid)
       if entry is None:
         result[cid] = {
-          'count': 1,
+          'count': 1, 'mention_count': r['mentioned'],
           'thread_id': r['comment_thread_id'],
           'parent_id': r['parent_message_id'],
         }
       else:
         entry['count'] += 1
+        entry['mention_count'] += r['mentioned']
     return result
 
   def owner_comment_needs(self, c, owner_id):
@@ -356,7 +358,7 @@ class CommentsMixin:
                            'client_msg_id already used with different message content')
           return {
             'thread': self.comment_thread_summary(c, dthread['id']),
-            'message': self.message_view(dup['id'], c=c),
+            'message': self.message_view(dup['id'], c=c, viewer=actor),
             'duplicate': True,
           }
 
@@ -406,6 +408,8 @@ class CommentsMixin:
     self.events.notify()
     if not res['to_owner']:
       self.delivery_cv_notify()
+    for pid in res.get('notify_steer_targets', ()):
+      self._notify_control_waiters(pid)
     return {'thread': summary, 'message': res['message'], 'duplicate': False}
 
   def get_comment_thread(self, actor, tid):
@@ -419,7 +423,7 @@ class CommentsMixin:
       summary = self.comment_thread_summary(c, tid)
       mids = [r[0] for r in c.execute('SELECT id FROM messages WHERE comment_thread_id=? ORDER BY id ASC',
                                       (tid,)).fetchall()]
-      return {'thread': summary, 'messages': self.message_views(mids, c=c)}
+      return {'thread': summary, 'messages': self.message_views(mids, c=c, viewer=actor)}
 
   def post_comment_message(self, actor, tid, data):
     raw_reply = data.get('reply_to_id')
@@ -460,6 +464,8 @@ class CommentsMixin:
     self.events.notify()
     if not res['to_owner']:
       self.delivery_cv_notify()
+    for tid_notify in res.get('notify_steer_targets', ()):
+      self._notify_control_waiters(tid_notify)
     return {'thread': summary, 'message': res['message'], 'duplicate': res['duplicate']}
 
   def set_comment_thread_dismissed(self, actor, tid, dismissed):

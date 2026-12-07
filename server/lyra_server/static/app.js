@@ -69,6 +69,7 @@ function initCommentsUI() {
       if (c && through > (c.last_read_message_id || 0)) {
         applyReadCursor(c, through);
         c.unread_comment_count = 0;
+        c.unread_comment_mention_count = 0;
         c.first_unread_comment_thread_id = null;
         c.first_unread_comment_parent_id = null;
         renderConvList();
@@ -1068,10 +1069,9 @@ async function boot(fromSignin = false) {
     renderIdentityChip();
     if (isGuest()) {
       const selectors = ['.tab-agents', '#tab-questions', '.tab[data-tab=senate]', '.tab[data-tab=guests]', '#pane-agents',
-        '#pane-senate', '#pane-guests', '#sidebar-toggle', '#notifyToggle', '#notify-menu', '#notify-status', '#conv-menu', '#agent-menu',
-        '#work-drawer', '#agent-memory-dialog', '#pool-dialog', '#host-menu', '#compose-mode', '#compose-mode-static', '#av-desktop-notify', '#av-group-mentions'];
+        '#pane-senate', '#pane-guests', '#sidebar-toggle', '#agent-menu',
+        '#work-drawer', '#agent-memory-dialog', '#pool-dialog', '#host-menu', '#compose-mode', '#compose-mode-static'];
       for (const node of document.querySelectorAll(selectors.join(','))) ownerControls.append(node);
-      $('av-account').setAttribute('aria-label', 'Account');
     }
   } catch (e) {
     if (seq !== loginAttempt) return;
@@ -1265,6 +1265,7 @@ function viewCtx() {
   return {
     desktop: mqDesktop.matches,
     convIds: S.board ? S.convs.map((c) => c.id) : null,
+    hasArchivedConvs: !!S.convArchive?.archived_count,
     agentIds: S.board ? (b.agents || []).map((a) => a.id) : null,
     humanIds: S.board && S.snap.people.committed > 0 ? (S.people || []).map((p) => p.id) : null,
     machineIds: S.board ? (b.hosts || []).map((x) => x.host).concat(['__unknown__']) : null,
@@ -1316,7 +1317,7 @@ function loadView() {
 function saveView() {
   if (!store || !S.view) return;
   // These preferences have independent writers. A navigation save in an older tab must leave them alone.
-  const { groupMentionsOnly, groupNotificationOverrides, quotaAlertDismissed, quotaAlertReportTimes,
+  const { notify, groupMentionsOnly, groupNotificationOverrides, quotaAlertDismissed, quotaAlertReportTimes,
     sidebarCollapsed, sidebarWidth, convListWidth, projectListWidth, revokedExpanded, ...changes } = S.view;
   store.view.patch(changes);
 }
@@ -2081,7 +2082,6 @@ async function refreshAll(initial, snapshot = null) {
     if (isGuest() && initial) {
       S.view.activeTab = 'chats'; S.view.mobileChatView = 'list'; S.view.selectedConvId = S.view.pendingAgentId = S.view.pendingHumanId = null;
     }
-    if (isGuest()) { S.view.groupMentionsOnly = false; S.view.groupNotificationOverrides = {}; }
     applyTheme(); applySidebar(); renderNotifyToggle();
   }
   renderTabs();
@@ -2593,6 +2593,9 @@ function onEvent(type, ev) {
       invalidate({ presence: !isGuest() });
       break;
     case 'comment':
+      if (isGuest() && (d.op === 'thread_created' || d.op === 'message')) {
+        queueMessageNotice({ ...d, id: d.message_id });
+      }
       if (!inConv && d.conversation_id != null) S.cache.delete(d.conversation_id);
       if (commentsUI) commentsUI.onEvent('comment', d);
       else ensureComments().then((ui) => { if (ui && !syncing) ui.onEvent('comment', d); }).catch(() => {});
@@ -2634,7 +2637,7 @@ function onEvent(type, ev) {
         reopenQuestionCard(d.message_id, d.card_index);
       }
       // Link the two SSE frames by message ID. The next scoped snapshot determines card visibility.
-      if (!isGuest() && d.op === 'open' && Number.isSafeInteger(d.message_id) && !S.questionMessages.has(d.message_id)) {
+      if (d.op === 'open' && Number.isSafeInteger(d.message_id) && !S.questionMessages.has(d.message_id)) {
         S.questionMessages.set(d.message_id, { after: S.questionFetch.seq, visible: false });
       }
       scheduleQuestions(d);
@@ -2749,8 +2752,10 @@ $('conn-retry').addEventListener('click', () => {
 
 function notifySupported() { return 'Notification' in window; }
 
+function mentionsModeLabel() { return isGuest() ? 'mentions only' : '@owner only'; }
+
 function notificationLabel(c) {
-  const mode = B.groupMentionsOnly(c, S.view) ? '@owner only' : 'all messages';
+  const mode = B.groupMentionsOnly(c, S.view) ? mentionsModeLabel() : 'all messages';
   return 'Notifications for this chat: ' + mode + (S.view.groupNotificationOverrides[c.id] ? '' : ' (default)');
 }
 
@@ -2784,14 +2789,18 @@ function updateGroupSetting(c) {
   if (store) store.view.patch(prefs);
   repaintGroupSettings();
   $('notify-status').textContent = c ? notificationLabel(c) + '.'
-    : 'Group chats: @owner only, ' + (mentions ? 'on.' : 'off.');
+    : 'Group chats: mentions only, ' + (mentions ? 'on.' : 'off.');
 }
 
 window.addEventListener('storage', ev => {
-  if (!store || !S.view || isGuest() || (ev.key !== store.view.key && ev.key !== null)) return;
+  if (!store || !S.view || (ev.key !== store.view.key && ev.key !== null)) return;
   const next = store.view.load();
-  S.view.quotaAlertReportTimes = next.quotaAlertReportTimes;
-  if (JSON.stringify(next.quotaAlertDismissed) !== JSON.stringify(S.view.quotaAlertDismissed)) {
+  if (S.view.notify !== next.notify) {
+    S.view.notify = next.notify;
+    renderNotifyToggle();
+  }
+  if (!isGuest()) S.view.quotaAlertReportTimes = next.quotaAlertReportTimes;
+  if (!isGuest() && JSON.stringify(next.quotaAlertDismissed) !== JSON.stringify(S.view.quotaAlertDismissed)) {
     S.view.quotaAlertDismissed = next.quotaAlertDismissed;
     if (S.board) renderQuotaAlert();
   }
@@ -2821,7 +2830,7 @@ function chatSettings(c, group, existing, { full = false } = {}) {
   toggle.setAttribute('aria-checked', String(!B.groupMentionsOnly(c, S.view)));
   toggle.dataset.tip = notificationLabel(c);
   toggle.setAttribute('aria-label', toggle.dataset.tip);
-  const task = group.task;
+  const task = !isGuest() && group.task;
   let status = box.querySelector('select');
   if (task) {
     if (!status) {
@@ -2891,7 +2900,7 @@ function renderNotifyToggle() {
   const perm = notifySupported() ? Notification.permission : 'unsupported';
   const on = S.view.notify && perm === 'granted';
   b.dataset.on = String(on);
-  b.dataset.tip = 'Notifications: desktop ' + (on ? 'on' : 'off') + ', group chats ' + (S.view.groupMentionsOnly ? '@owner only' : 'all messages');
+  b.dataset.tip = 'Notifications: desktop ' + (on ? 'on' : 'off') + ', group chats ' + (S.view.groupMentionsOnly ? mentionsModeLabel() : 'all messages');
   b.setAttribute('aria-label', b.dataset.tip);
   $('av-desktop-notify').disabled = $('av-group-mentions').disabled = false;
   const unavailable = perm === 'denied' || perm === 'unsupported';
@@ -2905,7 +2914,7 @@ function renderNotifyToggle() {
   for (const button of [$('groupMentionToggle'), $('av-group-mentions')])
     button.setAttribute('aria-checked', String(S.view.groupMentionsOnly));
   const state = $('av-notify-state');
-  if (state && !isGuest()) {
+  if (state) {
     const toggle = $('av-desktop-notify');
     if (unavailable && document.activeElement === toggle) $('av-group-mentions').focus({preventScroll:true});
     toggle.hidden = unavailable;
@@ -2956,13 +2965,15 @@ $('groupMentionToggle').addEventListener('click', () => updateGroupSetting(null)
 $('av-group-mentions').addEventListener('click', () => updateGroupSetting(null));
 async function toggleDesktopNotify() {
   if (!notifySupported() || Notification.permission === 'denied') return;
+  const session = S.session;
   primeAudio();
   let perm = Notification.permission;
   if (!S.view.notify && perm === 'default') {
     try { perm = await Notification.requestPermission(); } catch (_e) { perm = 'denied'; }
   }
+  if (session !== S.session) return;
   S.view.notify = !S.view.notify && perm === 'granted';
-  saveView();
+  if (store) store.view.patch({ notify: S.view.notify });
   renderNotifyToggle();
 }
 $('desktopNotify').addEventListener('click', toggleDesktopNotify);
@@ -3025,6 +3036,8 @@ function notifyOpenQuestions(items) {
   let chimed = false;
   for (const q of (items || [])) {
     if (!isGuest() && q.asker && isMuted(q.asker.id)) continue;
+    if (isGuest() && (q.asker?.id === viewer().id || (!q.mentions_me &&
+        B.groupMentionsOnly({ id: q.conversation_id, kind: q.conversation_kind }, S.view)))) continue;
     const msg = B.questionNotifyContent(q);
     if (notify(msg.title, msg.body, msg.tag, () => jumpToQuestion(q), { chime: !chimed, questionKey: B.questionKey(q) })) chimed = true;
   }
@@ -3085,15 +3098,18 @@ async function notifyBurst(c, events, epoch) {
   S.noticeWatermarks.set(c.id, high);
   const current = S.convs.find(x => x.id === c.id);
   if (!current) return;
-  const only = isGuest() ? true : B.groupMentionsOnly(current, S.view);
+  const only = B.groupMentionsOnly(current, S.view);
   const target = candidates.filter(x => x.id > (current.last_read_message_id || 0) &&
-    !isMuted(x.sender) && (!only || current.kind === 'human_dm' || x.mention)).sort((a, b) => b.id - a.id)[0];
+    !isMuted(x.sender) && (!only || x.mention)).sort((a, b) => b.id - a.id)[0];
   if (!target) return;
   const sender = current.members?.find(m => m.id === target.sender) || current.guests?.find(m => m.id === target.sender);
   const text = target.preview || (target.mention ? 'You were mentioned' : 'New message');
   const body = B.isGroup(current) && sender && target.preview ? sender.display_name + ': ' + text : text;
-  notify(convTitle(current), body, 'lyra-conv-' + c.id, () => openConv(c.id,
-    target.mention ? { user: true, around: target.id, mentionId: target.id } : { user: true }));
+  const open = { user: true };
+  const threadId = events.get(target.id)?.thread_id;
+  if (threadId != null) Object.assign(open, { around: target.id, commentThreadId: threadId, commentMessageId: target.id });
+  else if (target.mention) Object.assign(open, { around: target.id, mentionId: target.id });
+  notify(convTitle(current), body, 'lyra-conv-' + c.id, () => openConv(c.id, open));
 }
 
 function notifyNewMessages() {
@@ -3102,23 +3118,21 @@ function notifyNewMessages() {
   const drain = async () => {
     if (epoch !== S.noticeEpoch) return;
     const cards = [];
-    if (!isGuest()) {
-      for (const events of burst.values()) {
-        for (const id of events.keys()) {
-          const card = S.questionMessages.get(id);
-          if (card) cards.push({ events, id, card });
-        }
+    for (const events of burst.values()) {
+      for (const id of events.keys()) {
+        const card = S.questionMessages.get(id);
+        if (card) cards.push({ events, id, card });
       }
-      // Usually the message-triggered /board read has already classified these. An older, in-flight
-      // conversation read can reach the drain first. Give those cards a post-event snapshot as well.
-      if (cards.some(({ card }) => card.after >= S.questionFetch.committed)) {
-        try { await loadQuestions({ passive: true }); } catch (_e) { /* the queued question read can still notify */ }
-        if (epoch !== S.noticeEpoch) return;
-      }
-      for (const { events, id, card } of cards) {
-        if (card.visible || card.after >= S.questionFetch.committed) events.delete(id);
-        S.questionMessages.delete(id);
-      }
+    }
+    // Usually the message-triggered /board read has already classified these. An older, in-flight
+    // conversation read can reach the drain first. Give those cards a post-event snapshot as well.
+    if (cards.some(({ card }) => card.after >= S.questionFetch.committed)) {
+      try { await loadQuestions({ passive: true }); } catch (_e) { /* the queued question read can still notify */ }
+      if (epoch !== S.noticeEpoch) return;
+    }
+    for (const { events, id, card } of cards) {
+      if (card.visible || card.after >= S.questionFetch.committed) events.delete(id);
+      S.questionMessages.delete(id);
     }
     await Promise.all(Array.from(burst, ([id, events]) => {
       const c = S.convs.find(x => x.id === id);
@@ -3867,7 +3881,7 @@ function agentDetails(a, id) {
   if (!showContext) addD('Context', 'unknown');
   addD('Runtime', [p.provider ? prov(p.provider, 14) : null, ' ',
     [providerName(p.provider), p.runtime, p.connector].filter(Boolean).join(' · ') || 'unknown']);
-  addD('Delivery', (p.modes || ['queue']).map((m) => (m === 'jump' ? 'Jump queue' : 'Queue')).join(', '));
+  addD('Delivery', (p.modes || ['queue']).map(modeLabel).join(', '));
   addD('Images', supportsImages(a) ? 'accepted' : 'text only');
   if (!detached) {
     addD('Stream', st.attached === false ? 'not attached' : st.attached ? 'attached' : 'unknown');
@@ -5435,7 +5449,7 @@ function mountPhoneAvatar(phone) {
   if (phone === (account.parentElement === $('avatar-dialog'))) return;
   const desktop = $('av-desktop-notify'), group = $('av-group-mentions'), exit = $('av-signout');
   if (phone) {
-    if (!isGuest()) accountContent.querySelector('#av-notify-rows').prepend(group, desktop);
+    accountContent.querySelector('#av-notify-rows').prepend(group, desktop);
     accountContent.querySelector('#av-exit-group').append(exit);
     account.append(accountContent);
     form.before(account, editHeader);
@@ -5487,7 +5501,7 @@ function syncAvatarLayout() {
   editHeader.hidden = overview;
   $('av-edit-title').textContent = isGuest() ? 'Edit avatar' : 'Your avatar';
   $('av-profile').hidden = !AV.target;
-  $('av-notifications').hidden = !AV.target || isGuest();
+  $('av-notifications').hidden = !AV.target;
   renderAccountProfile();
   if (S.view) renderNotifyToggle();
 }
@@ -6250,7 +6264,8 @@ function convRow(c, opts) {
   const consul = c.kind === 'owner_agent' && agents.some((m) => m.role === 'consul');
   const active = S.conv && S.conv.id === c.id;
   const unread = B.ownerUnread(c, S.view);
-  const commentUnread = c.kind !== 'agent_agent' ? (c.unread_comment_count || 0) : 0;
+  const commentCount = isGuest() && B.groupMentionsOnly(c, S.view) ? c.unread_comment_mention_count : c.unread_comment_count;
+  const commentUnread = c.kind === 'agent_agent' ? 0 : commentCount || 0;
   const qCount = B.ownerOpenQuestions(c) + (node && !projectExpanded(node) ? (node.taskQuestions || 0) : 0);
   const task = c.kind === 'task' && B.groupContext(c, S.board?.projects).task;
   const typing = humanDm ? null : typingAgentsForConv(c);
@@ -6259,12 +6274,12 @@ function convRow(c, opts) {
       : humanDm ? avatar(humanPeer || {}, 'md', { status: null })
       : c.kind === 'agent_agent' && MOD.av ? avatarStack(agents, 'xs')
       : avatar(agents[0] || {}, 'md', { status: null });
-  const mode = !isGuest() && group && S.view.groupNotificationOverrides[c.id];
-  const modeLabel = mode && 'Notifications: ' + (mode === 'all' ? 'all messages' : '@owner only') + ' (set for this chat)';
+  const mode = group && S.view.groupNotificationOverrides[c.id];
+  const modeLabel = mode && 'Notifications: ' + (mode === 'all' ? 'all messages' : mentionsModeLabel()) + ' (set for this chat)';
   const quiet = !isGuest() && group && c.unread_count > 0 && !unread;
   const quietLabel = quiet && c.unread_count + (c.unread_count === 1 ? ' new message' : ' new messages') + ', none mention you';
   const dm = c.kind === 'owner_agent' || humanDm;
-  const menu = !isGuest() && (dm || group || (c.kind === 'agent_agent' && canUseChatTabs()));
+  const menu = group || (!isGuest() && (dm || (c.kind === 'agent_agent' && canUseChatTabs())));
   const members = groupMembersCount(c);
   const main = h('button', { type: 'button', class: 'conv-main', 'aria-current': active ? 'true' : null,
     'aria-haspopup': menu ? 'menu' : null,
@@ -6693,7 +6708,7 @@ function renderConvList(pagerFocus) {
 // --- right-click menu on Direct Message rows ----------------------------------------------
 
 function openConvMenu(ev, c) {
-  if (c.kind === 'agent_agent' && !canUseChatTabs()) return;
+  if ((isGuest() && !B.isGroup(c)) || (c.kind === 'agent_agent' && !canUseChatTabs())) return;
   closeNotifyMenu(false);
   closeTaskPriorityMenu(false);
   ev.preventDefault();
@@ -6701,7 +6716,7 @@ function openConvMenu(ev, c) {
   const fromKeys = ev.type === 'keydown' || !ev.clientX;
   S.convMenu = { conv: c, page: 1, x: fromKeys ? r.left + 24 : ev.clientX, y: fromKeys ? r.top + 24 : ev.clientY };
   renderConvMenu();
-  const first = $('conv-menu').querySelector('[role="menuitem"]:not([aria-disabled="true"])');
+  const first = $('conv-menu').querySelector('button:not([aria-disabled="true"])');
   if (first) first.focus();
 }
 
@@ -6711,13 +6726,14 @@ function renderConvMenu(focusSel) {
   const c = S.convs.find((x) => x.id === m.conv.id) || m.conv;
   m.conv = c;
   const menu = clear($('conv-menu'));
-  if (canUseChatTabs()) {
+  if (isGuest()) appendChatNotificationItem(menu, c);
+  if (!isGuest() && canUseChatTabs()) {
     menu.append(h('button', {
       type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'open-new-tab',
       onclick: () => { closeConvMenu(false); openConvInNewTab(c.id, { background: false }); },
     }, ctxIcon('newTab'), h('span', { class: 'ctx-label', text: 'Open in new tab' })));
   }
-  if (c.kind !== 'agent_agent') {
+  if (!isGuest() && c.kind !== 'agent_agent') {
     if (menu.firstChild) menu.append(h('div', { class: 'ctx-sep', role: 'separator' }));
     if (c.kind === 'owner_agent') renderAgentDmSection(menu, m, c);
     else if (B.isGroup(c)) renderGroupSection(menu, c);
@@ -6762,6 +6778,10 @@ function renderGroupSection(menu, c) {
       ctxIcon('project'), h('span', { class: 'ctx-label', text: 'Open in Projects' })));
   }
   if (items.length) menu.append(h('div', { class: 'ctx-section', role: 'group', 'aria-label': convTitle(c) }, items));
+  appendChatNotificationItem(menu, c);
+}
+
+function appendChatNotificationItem(menu, c) {
   const allMsgs = !B.groupMentionsOnly(c, S.view);
   menu.append(h('div', { class: 'ctx-section', role: 'group', 'aria-label': 'Notifications' },
     h('div', { class: 'ctx-head', text: 'Notifications' }),
@@ -7254,7 +7274,8 @@ function leaveConv() {
   cacheTail();
   saveConvScroll();
   S.navigation++;
-  S.composeMode = 'queue';                  // Jump queue is chosen per conversation, never carried over
+  S.composeMode = 'queue';                  // Jump queue and Break in are never carried over
+  S.draftMode = null;
   S.staged = [];
   S.replyTo = null;
   S.msgsConvId = null;
@@ -7485,6 +7506,7 @@ function clearSelectedThread() {
   ++S.navigation;
   S.win = freshWindow(S.win.gen + 1);
   S.composeMode = 'queue';
+  S.draftMode = null;
   S.conv = S.replyTo = S.msgsConvId = null;
   S.msgs = [];
   S.staged = [];
@@ -8482,11 +8504,11 @@ function renderThreadHeader() {
     }
     if (typeof drawerTriggers === 'function' && typeof reconcileMemberNodes === 'function') {
       const triggers = drawerTriggers(S.conv, g, face, title, subtitles, n);
-      reconcileMemberNodes(head, [back, ...triggers.title, ...(!mqPhone.matches && !isGuest() ? [chatSettings(S.conv, g, head.querySelector('.hdr-ctl'))] : []),
+      reconcileMemberNodes(head, [back, ...triggers.title, ...(!mqPhone.matches ? [chatSettings(S.conv, g, head.querySelector('.hdr-ctl'))] : []),
         triggers.pill, searchToggle()]);
     } else {
       const triggers = fallbackDrawerTriggers(S.conv, g, face, title, subtitles, n);
-      head.replaceChildren(back, ...triggers.title, ...(!mqPhone.matches && !isGuest() ? [chatSettings(S.conv, g, head.querySelector('.hdr-ctl'))] : []),
+      head.replaceChildren(back, ...triggers.title, ...(!mqPhone.matches ? [chatSettings(S.conv, g, head.querySelector('.hdr-ctl'))] : []),
         triggers.pill, searchToggle());
       ensureMembers().catch(() => {});
     }
@@ -8508,7 +8530,7 @@ function renderThreadHeader() {
         statusPill(a)),
       h('div', { class: 'who-sub', text: [`@${a.handle}`, p.provider ? providerName(p.provider) : null,
         p.effective_status === 'detached' ? 'detached: messages wait until a consumer attaches'
-          : p.online ? ((p.modes || []).includes('jump') ? 'queue and jump queue' : 'queue only')
+          : p.online ? modeListLabel(p.modes)
             : 'offline: messages wait until it reconnects'].filter(Boolean).join(', ') })),
     workBtn, searchToggle());
   if (workBtn && focusedWork === String(a.id) && workBtn !== document.activeElement) {
@@ -8814,6 +8836,7 @@ function messageNode(m, ctx, questions) {
   const senderLabel = mine ? 'You' : m.sender.display_name;
   const pinInfo = (!m.local && m.id != null) ? pinnedInfoFor(m.id) : null;
   const pinnedBy = pinInfo && pinInfo.pinned_by ? (pinInfo.pinned_by.display_name || pinInfo.pinned_by.handle || 'Unknown') : '';
+  const steerQueued = m.mode === 'steer' && (m.steer_interrupted === false || m.steer_status === 'fallback_queued');
   const head = h('div', { class: 'msg-head' },
     interactiveSender
       ? h('button', { type: 'button', class: 'msg-sender-btn', 'aria-haspopup': 'menu',
@@ -8826,7 +8849,13 @@ function messageNode(m, ctx, questions) {
       text: shortTime(m.created_at) }),
     pinInfo ? h('span', { class: 'msg-pin-badge', role: 'img', 'aria-label': `Pinned by ${pinnedBy}`,
       'data-tip': `Pinned by ${pinnedBy}` }, icon('pin', 12)) : null,
-    !isGuest() && m.mode === 'jump' ? h('span', { class: 'pill info', text: 'Jump queue' }) : null,
+    !isGuest() && m.mode === 'steer'
+      ? h('span', { class: steerQueued ? 'pill info' : 'pill warn',
+          'data-tip': steerQueued
+            ? 'Queued next (did not interrupt active turn)'
+            : 'Break in (interrupts active turn)',
+          text: steerQueued ? 'Queued next' : 'Break in' })
+      : !isGuest() && m.mode === 'jump' ? h('span', { class: 'pill info', text: 'Jump queue' }) : null,
     !isGuest() && m.retry ? h('span', { class: 'pill', text: 'retried' }) : null);
   const quoted = m.reply_to ? `${m.reply_to.sender_name}: ${B.plainExcerpt(m.reply_to.excerpt)}` : '';
   const mentions = group ? (m.mentions || B.extractMentions(m.body)) : [];
@@ -10173,8 +10202,9 @@ function saveDraft() {
   const key = draftKey();
   if (!key || !store) return;
   const attachments = S.staged.filter((i) => i.image).map((i) => attachmentMeta(i.image, i.name));
+  const persistedMode = composeMode() === 'steer' ? 'queue' : composeMode();
   store.drafts.save(key, { text: $('compose-body').value, replyToId: S.replyTo ? S.replyTo.id : null,
-    mode: composeMode(), attachments });
+    mode: persistedMode, attachments });
   $('draft-hint').textContent = $('compose-body').value || attachments.length ? 'Draft saved' : '';
 }
 
@@ -10276,15 +10306,39 @@ function resolveReply() {
   }
 }
 
-function modeLabel(m) { return m === 'jump' ? 'Jump queue' : 'Queue'; }
+function modeLabel(m) { return m === 'steer' ? 'Break in' : m === 'jump' ? 'Jump queue' : 'Queue'; }
 
-// The delivery mode is a two-way toggle (a radio group) when the agent advertises both modes.
+function modeListLabel(modes) {
+  const list = (modes || ['queue']).map((m) => modeLabel(m).toLowerCase());
+  if (list.length <= 1) return (list[0] || 'queue') + ' only';
+  if (list.length === 2) return list.join(' and ');
+  return list.slice(0, -1).join(', ') + ', and ' + list[list.length - 1];
+}
+
+function modeTip(m) {
+  if (m === 'steer') return "Stops the agent's current turn now, then delivers this. Work in progress is cancelled, not resumed.";
+  return m === 'jump' ? 'Deliver ahead of queued messages, once the agent is idle' : 'Deliver in order after earlier messages';
+}
+
+function syncSendBtn() {
+  const sb = $('compose-send');
+  if (!sb) return;
+  const arm = composeMode() === 'steer';
+  sb.textContent = arm ? 'Break in & send' : 'Send';
+  sb.classList.toggle('is-steer-send', arm);
+  sb.setAttribute('data-tip', arm ? 'Break in & send (Ctrl+Enter)' : 'Send (Ctrl+Enter)');
+}
+
+// The delivery mode is a segmented radio group when the agent advertises multiple modes.
 function renderModeToggle() {
   const seg = $('compose-mode');
   const modes = S.composeModes || ['queue'];
-  const show = !inGroup() && modes.length >= 2;
+  const show = !inGroup() && S.conv?.kind !== 'human_dm' && modes.length >= 2;
+  const hasSteer = show && modes.includes('steer');
   seg.hidden = !show;
-  if (!show) { clear(seg); return; }
+  seg.classList.toggle('has-steer', hasSteer);
+  seg.closest('.composer-row')?.classList.toggle('has-steer', hasSteer);
+  if (!show) { clear(seg); syncSendBtn(); return; }
   // Same modes: update the radios in place, so a focused radio keeps focus (and arrow keys keep working).
   const now = Array.from(seg.children).map((b) => b.dataset.mode);
   if (now.join() === modes.join()) {
@@ -10293,24 +10347,28 @@ function renderModeToggle() {
       b.setAttribute('aria-checked', String(on));
       b.tabIndex = on ? 0 : -1;
     }
+    syncSendBtn();
     return;
   }
   const hadFocus = seg.contains(document.activeElement);
   clear(seg);
   for (const m of modes) {
     const on = m === S.composeMode;
-    seg.append(h('button', { type: 'button', role: 'radio', class: 'seg-btn' + (m === 'jump' ? ' is-jump' : ''),
+    const cls = 'seg-btn' + (m === 'jump' ? ' is-jump' : m === 'steer' ? ' is-steer' : '');
+    const content = m === 'steer' ? [icon('wake', 13), h('span', { text: modeLabel(m) })] : [modeLabel(m)];
+    seg.append(h('button', { type: 'button', role: 'radio', class: cls,
       'data-mode': m, 'aria-checked': String(on), tabindex: on ? '0' : '-1',
-      'data-tip': m === 'jump' ? 'Deliver ahead of queued messages, once the agent is idle' : 'Deliver in order after earlier messages',
-      onclick: () => pickMode(m, false) }, modeLabel(m)));
+      'data-tip': modeTip(m),
+      onclick: () => pickMode(m, false) }, ...content));
   }
   if (hadFocus) { const b = seg.querySelector('[aria-checked="true"]'); if (b) b.focus(); }
+  syncSendBtn();
 }
 
 function pickMode(m, focus) {
-  if (!(S.composeModes || []).includes(m) || inGroup()) return;
+  if (!(S.composeModes || []).includes(m) || inGroup() || S.conv?.kind === 'human_dm') return;
   S.composeMode = m;
-  S.draftMode = m;
+  S.draftMode = m === 'steer' ? null : m;
   saveDraft();
   renderModeToggle();
   if (focus) { const b = $('compose-mode').querySelector(`[data-mode="${m}"]`); if (b) b.focus(); }
@@ -10893,12 +10951,28 @@ $('compose-body').addEventListener('blur', () => setTimeout(() => {
   if (document.activeElement !== $('compose-body')) closeMention();
 }, 120));
 $('compose-mode').addEventListener('keydown', (ev) => {
+  const seg = $('compose-mode');
   const modes = S.composeModes || [];
-  if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(ev.key) || modes.length < 2) return;
+  if (modes.length < 2) return;
+  const focused = seg.contains(document.activeElement) ? document.activeElement.closest('[data-mode]') : null;
+  if (ev.key === 'Enter' || ev.key === ' ') {
+    if (focused && modes.includes(focused.dataset.mode)) {
+      ev.preventDefault();
+      pickMode(focused.dataset.mode, true);
+    }
+    return;
+  }
+  if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(ev.key)) return;
   ev.preventDefault();
-  const i = modes.indexOf(S.composeMode);
+  const curMode = focused ? focused.dataset.mode : S.composeMode;
+  const cur = modes.includes(curMode) ? modes.indexOf(curMode) : 0;
   const step = ev.key === 'ArrowLeft' || ev.key === 'ArrowUp' ? -1 : 1;
-  pickMode(modes[(i + step + modes.length) % modes.length], true);
+  const next = modes[Math.max(0, Math.min(modes.length - 1, cur + step))];
+  if (next === 'steer') {
+    seg.querySelector('[data-mode="steer"]')?.focus();
+  } else {
+    pickMode(next, true);
+  }
 });
 window.addEventListener('resize', () => {
   autoGrow();
@@ -10966,6 +11040,11 @@ $('composer').addEventListener('submit', (ev) => {
   S.optimistic.push(entry);
   if (S.win.hasAfter) showLatest();          // reading an older window: the sent message belongs at the tail
   sendEntry(entry);
+  if (entry.mode === 'steer') {
+    S.composeMode = 'queue';
+    S.draftMode = null;
+    renderModeToggle();
+  }
 });
 
 // The fields every optimistic send shares.
@@ -11015,6 +11094,11 @@ async function sendEntry(entry) {
       S.staged = [];
       S.replyTo = null;
       if (S.composeErrorKind === 'limit') setComposeError('');
+    }
+    if (entry.mode === 'steer' && S.composeMode === 'steer') {
+      S.composeMode = 'queue';
+      S.draftMode = null;
+      renderModeToggle();
     }
     S.sending = false;
     // The message is accepted; a failed list refresh must not turn it into "Not sent".
@@ -12437,11 +12521,15 @@ function renderTaskHistory() {
       return w > 0 ? w < 640 : window.innerWidth < 640;
     };
     const isPhone = isCompact();
-    const sameGantt = prevView === 'timeline' && TH.ganttRendered && TH.ganttRendered.timeline === TH.timeline
+    // A refresh that brought the same gantt data repaints nothing (quiet refresh; scroll and zoom stay put).
+    const ganttSig = JSON.stringify([TH.timeline?.task?.id, TH.timeline?.task?.conversation_id, TH.timeline?.gantt]);
+    const sameGantt = prevView === 'timeline' && TH.ganttRendered
+      && (TH.ganttRendered.timeline === TH.timeline || TH.ganttRendered.sig === ganttSig)
       && TH.ganttRendered.phone === isPhone && Math.abs((TH.ganttRendered.width || 0) - curW) <= 1
       && ganttHost.childNodes.length > 0;
     if (sameGantt) {
-      $('th-status').textContent = TH.error || (TH.loading ? 'Refreshing…' : '');
+      TH.ganttRendered.timeline = TH.timeline;
+      $('th-status').textContent = TH.error || '';
       return;
     }
 
@@ -12464,11 +12552,13 @@ function renderTaskHistory() {
       onJump: jumpFromTimeline,
       onFocusClose: () => { if (closeBtn) closeBtn.focus(); },
       onFocusTabs: () => { const tb = $('th-view-bar')?.querySelector('[aria-selected="true"]'); if (tb) tb.focus(); },
+      renderAvatar: (p) => avatar(p, 'xs', { status: null, inline: true }),
+      renderProviderIcon: (provider, size) => prov(provider, size || 12, null),
       isPhone: isCompact,
       openSheetLane,
     });
-    TH.ganttRendered = { timeline: TH.timeline, phone: isPhone, width: ganttHost.clientWidth || 0 };
-    $('th-status').textContent = TH.error || (TH.loading ? 'Refreshing…' : '');
+    TH.ganttRendered = { timeline: TH.timeline, sig: ganttSig, phone: isPhone, width: ganttHost.clientWidth || 0 };
+    $('th-status').textContent = TH.error || '';
     if (gFocus) {
       let nextG = null;
       if (gFocus.kind === 'sheet') {

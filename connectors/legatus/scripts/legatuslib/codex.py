@@ -597,6 +597,13 @@ class CodexSession:
     def stalled(self):
         return self.operation is not None and time.monotonic() - self.last_update >= 600
 
+    def local_activity(self):
+        if self.operation == "compact":
+            return {"kind": "compacting", "summary": "Compacting context"}
+        if self.operation == "prompt":
+            return {"kind": "local_turn", "summary": "Running local Codex turn"}
+        return None
+
     async def close(self):
         tasks = [task for task in (self._catalog_task, self._quota_task) if task is not None]
         for task in tasks:

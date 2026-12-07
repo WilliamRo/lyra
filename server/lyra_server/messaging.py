@@ -20,10 +20,29 @@ from .guests import (
 from .progress import GRANTED_CHATS, audience, coarse_progress
 from .pins import MAX_PINS_PER_CONVERSATION
 from .message_dumps import GROUP_DUMP_HINT, contains_group_dump
-from .registry import HANDLE_RE, progress_left_over
+from .registry import HANDLE_RE, is_senator, progress_left_over
 
 
 PRIORITY = {'queue': 0, 'jump': 1}
+COALESCE_MAX_ITEMS = 10
+COALESCE_MAX_BODY_BYTES = 32 * 1024
+_WAITING_CANDIDATES_SQL = """
+  SELECT 0 AS is_deliv, m.id AS msg_id, NULL AS deliv_id, m.conversation_id,
+         m.comment_thread_id, m.sender_id, p.kind AS sender_kind, m.body,
+         m.mode, m.priority, m.created_at, m.attempts
+  FROM messages m
+  JOIN principals p ON p.id = m.sender_id
+  WHERE m.recipient_id=? AND m.state='waiting' AND (m.lease_until IS NULL OR m.lease_until < ?)
+    AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id)
+  UNION ALL
+  SELECT 1 AS is_deliv, md.message_id AS msg_id, md.id AS deliv_id, m.conversation_id,
+         m.comment_thread_id, m.sender_id, p.kind AS sender_kind, m.body,
+         md.mode, md.priority, md.created_at, md.attempts
+  FROM message_deliveries md
+  JOIN messages m ON m.id=md.message_id
+  JOIN principals p ON p.id = m.sender_id
+  WHERE md.recipient_id=? AND md.state='waiting' AND (md.lease_until IS NULL OR md.lease_until < ?)
+"""
 MAX_CONV_DELTA_EVENTS = 500
 _CONV_IGNORED_PRINCIPAL_ACTIONS = frozenset({
   'model_config_updated', 'model_catalog_updated', 'model_catalog_refresh',
@@ -436,24 +455,151 @@ class MessagingMixin:
       'parent_message_id': row['parent_message_id'] if row else None,
     }
 
+  def _authorize_steer_mode(self, sender, raw_mode):
+    if raw_mode == 'steer':
+      if sender['kind'] == 'owner':
+        return 3, 'owner'
+      if is_senator(sender):
+        return 2, 'senator'
+      raise ApiError(403, 'steer_forbidden', 'only the owner, senators, and consuls can break in')
+    if raw_mode not in PRIORITY:
+      raise ApiError(422, 'bad_mode', 'mode must be queue, jump, or steer')
+    return PRIORITY[raw_mode], None
+
+  def _prepare_steer_in_tx(self, c, sender, target, new_priority, sender_tier, now):
+    open_row = c.execute(
+      "SELECT request_id FROM agent_steer WHERE sender_id=? AND principal_id=? "
+      "AND status IN ('queued', 'interrupting', 'fallback_queued', 'running') LIMIT 1",
+      (sender['id'], target['id']),
+    ).fetchone()
+    if open_row:
+      raise ApiError(409, 'steer_already_open', 'a break-in steer is already open for this agent')
+
+    pres_row = c.execute(
+      'SELECT online, capabilities FROM presence WHERE principal_id=?',
+      (target['id'],),
+    ).fetchone()
+    caps = loads(pres_row['capabilities'], {}) if pres_row else {}
+    supports_steer = bool(pres_row and pres_row['online'] and caps.get('steer') is True)
+    compacting = c.execute(
+      "SELECT 1 FROM agent_compact WHERE principal_id=? AND status='applying' LIMIT 1",
+      (target['id'],),
+    ).fetchone() is not None
+    switching = c.execute(
+      "SELECT 1 FROM agent_model_config WHERE principal_id=? AND status='applying' LIMIT 1",
+      (target['id'],),
+    ).fetchone() is not None
+    higher_or_equal_waiting = c.execute(
+      f'SELECT 1 FROM ({_WAITING_CANDIDATES_SQL}) WHERE attempts < ? AND priority >= ? LIMIT 1',
+      (target['id'], now, target['id'], now, self.settings.max_attempts, new_priority),
+    ).fetchone() is not None
+
+    active_priority = 0
+    pres_view = self.presence_view(target['id'])
+    in_turn = self._in_turn(pres_view)
+    if in_turn:
+      work = self.current_work(c, target['id'], pres_view, now)
+      if work:
+        wrow = c.execute('SELECT priority FROM messages WHERE id=?', (work['message_id'],)).fetchone()
+        if wrow:
+          active_priority = max(active_priority, int(wrow['priority']))
+    for sr in c.execute(
+      "SELECT priority FROM agent_steer WHERE principal_id=? AND status IN ('queued', 'interrupting', 'running')",
+      (target['id'],),
+    ).fetchall():
+      active_priority = max(active_priority, int(sr['priority']))
+
+    should_interrupt = (
+      supports_steer and in_turn and not compacting and not switching
+      and not higher_or_equal_waiting and new_priority > active_priority
+    )
+    return {
+      'priority': new_priority,
+      'sender_tier': sender_tier,
+      'did_interrupt': 1 if should_interrupt else 0,
+      'status': 'queued' if should_interrupt else 'fallback_queued',
+    }
+
+  def _insert_steer_in_tx(self, c, sender, target, conv_id, message_id, steer_info, now):
+    rid = 'st_' + secrets.token_hex(16)
+    c.execute(
+      'INSERT INTO agent_steer(request_id, principal_id, sender_id, sender_tier, message_id, '
+      'conversation_id, priority, status, did_interrupt, requested_at, updated_at) '
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      (rid, target['id'], sender['id'], steer_info['sender_tier'], message_id, conv_id,
+       steer_info['priority'], steer_info['status'], steer_info['did_interrupt'], now, now),
+    )
+    self.events.append(c, 'principal', id=target['id'], action='steer_updated',
+                       request_id=rid, status=steer_info['status'])
+    row = dict(c.execute('SELECT * FROM agent_steer WHERE request_id=?', (rid,)).fetchone())
+    row['did_interrupt'] = bool(row['did_interrupt'])
+    return row
+
   def send(self, sender, to=None, body=None, mode=None, client_msg_id=None, reply_to_id=None,
-           attachment_ids=None, client_sent_at=None, conversation_id=None):
+           attachment_ids=None, client_sent_at=None, conversation_id=None, *, steer_target_id=None):
     """Sender always comes from the credential, never from the request body."""
     with self.db.tx() as c:
       res = self._send_in_tx(
         c, sender, to=to, body=body, mode=mode, client_msg_id=client_msg_id,
         reply_to_id=reply_to_id, attachment_ids=attachment_ids,
         client_sent_at=client_sent_at, conversation_id=conversation_id,
+        steer_target_id=steer_target_id,
       )
     self.events.notify()
     if not res['to_owner']:
       self.delivery_cv_notify()
+    for pid in res.get('notify_steer_targets', ()):
+      self._notify_control_waiters(pid)
     return {'message': res['message'], 'duplicate': res['duplicate']}
+
+  def admin_steer(self, owner, pid, data):
+    """Owner-only explicit break-in steering against an admitted agent."""
+    if not isinstance(data, dict):
+      raise ApiError(422, 'bad_body', 'expected a JSON object')
+    agent = self.db.one("SELECT * FROM principals WHERE id=? AND kind='agent'", (pid,))
+    if not agent:
+      raise ApiError(404, 'no_principal', 'unknown agent')
+    if agent['status'] != 'admitted':
+      raise ApiError(409, 'recipient_not_admitted', 'recipient is revoked')
+    conv_id = data.get('conversation_id')
+    if conv_id is not None:
+      if type(conv_id) is not int or conv_id <= 0:
+        raise ApiError(422, 'bad_conversation', 'conversation_id must be a positive integer')
+    reply_to_id = data.get('reply_to_id')
+    if reply_to_id is not None:
+      if type(reply_to_id) is not int or reply_to_id <= 0:
+        raise ApiError(422, 'bad_reply_target', 'reply_to_id must be a positive integer')
+    with self.db.tx() as c:
+      res = self._send_in_tx(
+        c, owner,
+        to=None if (conv_id is not None or reply_to_id is not None) else pid,
+        body=data.get('body'),
+        mode='steer',
+        client_msg_id=data.get('client_msg_id'),
+        reply_to_id=reply_to_id,
+        attachment_ids=data.get('attachment_ids'),
+        client_sent_at=data.get('client_sent_at'),
+        conversation_id=conv_id,
+        steer_target_id=pid,
+      )
+    self.events.notify()
+    if not res['to_owner']:
+      self.delivery_cv_notify()
+    for tid in res.get('notify_steer_targets', ()):
+      self._notify_control_waiters(tid)
+    steer_row = res.get('steer')
+    if steer_row is None:
+      row = self.db.one('SELECT * FROM agent_steer WHERE message_id=?', (res['message']['id'],))
+      steer_row = dict(row) if row is not None else None
+    if steer_row is not None:
+      steer_row['did_interrupt'] = bool(steer_row.get('did_interrupt'))
+    return {'message': res['message'], 'steer': steer_row, 'duplicate': res['duplicate']}
 
   def _send_in_tx(self, c, sender, to=None, body=None, mode=None, client_msg_id=None, reply_to_id=None,
                   attachment_ids=None, client_sent_at=None, conversation_id=None, *,
                   conv=None, recipient=None, comment_thread_id=None, comment_op=None,
-                  comment_target_override=None, parent_msg=None, thread_row=None, now=None):
+                  comment_target_override=None, parent_msg=None, thread_row=None, now=None,
+                  steer_target_id=None):
     body = str(body or '')
     ids = self.validate_attachment_ids(attachment_ids)
     if not body.strip() and not ids:
@@ -469,6 +615,8 @@ class MessagingMixin:
           orig = c.execute('SELECT * FROM messages WHERE id=?', (reply_to_id,)).fetchone()
           if not orig:
             raise ApiError(404, 'no_message', 'unknown message')
+          if conversation_id is not None and orig['conversation_id'] != int(conversation_id):
+            raise ApiError(422, 'bad_reply_target', 'reply_to_id does not belong to this conversation')
           conv = c.execute('SELECT * FROM conversations WHERE id=?',
                            (orig['conversation_id'],)).fetchone()
           if not self._can_chat(c, conv['id'], sender):
@@ -517,6 +665,8 @@ class MessagingMixin:
       if sender['kind'] == 'owner' and conv['kind'] == 'agent_agent':
         raise ApiError(403, 'read_only', 'agent-to-agent conversations are read-only for the owner')
 
+      notify_steer_targets = []
+      steer_row_out = None
       group_chat = conv['kind'] in ('project', 'task')
       if group_chat and client_msg_id:
         dup = c.execute('SELECT * FROM messages WHERE sender_id=? AND client_msg_id=?',
@@ -526,36 +676,56 @@ class MessagingMixin:
               or dup['reply_to_id'] != reply_to_id or dup['comment_thread_id'] != comment_thread_id):
             raise ApiError(409, 'client_msg_id_conflict',
                            'client_msg_id already used with different message content')
-          return {'message': self.message_view(dup['id'], c=c), 'duplicate': True, 'to_owner': True}
+          return {'message': self.message_view(dup['id'], c=c, viewer=sender), 'duplicate': True, 'to_owner': True}
       if group_chat and contains_group_dump(body):
         raise ApiError(422, 'dump_in_group_chat', GROUP_DUMP_HINT)
       if len(body) > self.settings.max_message_chars:
         raise ApiError(413, 'body_too_long', 'message is too long')
       if group_chat:
         mode = (mode or 'queue').lower()
-        if mode not in PRIORITY:
-          raise ApiError(422, 'bad_mode', 'mode must be queue or jump')
+        msg_priority, sender_tier = self._authorize_steer_mode(sender, mode)
         self._check_group_limits(c, conv, sender, now, comment_thread_id=comment_thread_id)
         mentions = _extract_mentions(body)
-        if comment_thread_id is not None:
-          if mentions:
-            targets = self._resolve_group_targets(c, conv, sender, mentions, reply_to_id=None)
-          elif comment_target_override is not None:
-            targets = [comment_target_override]
-          elif sender['kind'] == 'agent':
-            targets = []
-          else:
-            t = self._resolve_comment_default_target(c, conv, parent_msg or orig, sender, thread=thread_row)
-            targets = [t] if t else []
+        if mode == 'steer' and steer_target_id is not None:
+          tgt = c.execute('SELECT * FROM principals WHERE id=?', (int(steer_target_id),)).fetchone()
+          if not tgt or tgt['kind'] != 'agent':
+            raise ApiError(404, 'no_principal', 'unknown agent')
+          if tgt['status'] != 'admitted':
+            raise ApiError(409, 'recipient_not_admitted', 'recipient is revoked')
+          if tgt['id'] == sender['id']:
+            raise ApiError(422, 'self_steer', 'cannot break in on yourself')
+          if not self._is_member(c, conv['id'], tgt['id']):
+            raise ApiError(422, 'target_not_member', 'agent is not a member of this conversation')
+          targets = [tgt]
         else:
-          targets = self._resolve_group_targets(c, conv, sender, mentions, reply_to_id=reply_to_id)
+          if comment_thread_id is not None:
+            if mentions:
+              targets = self._resolve_group_targets(c, conv, sender, mentions, reply_to_id=None)
+            elif comment_target_override is not None:
+              targets = [comment_target_override]
+            elif sender['kind'] == 'agent':
+              targets = []
+            else:
+              t = self._resolve_comment_default_target(c, conv, parent_msg or orig, sender, thread=thread_row)
+              targets = [t] if t else []
+          else:
+            targets = self._resolve_group_targets(c, conv, sender, mentions, reply_to_id=reply_to_id)
+          if mode == 'steer':
+            if len(targets) != 1 or targets[0]['kind'] != 'agent' or targets[0]['status'] != 'admitted':
+              raise ApiError(422, 'steer_single_target',
+                             'break-in steering in group chats must target one admitted agent')
+            if targets[0]['id'] == sender['id']:
+              raise ApiError(422, 'self_steer', 'cannot break in on yourself')
         required = self.attachment_capabilities(c, ids, sender['id'])
         for target in targets:
           self.check_attachment_support(target, required)
-          modes = self.recipient_modes(target['id'])
-          if mode not in modes:
-            raise ApiError(422, 'mode_unsupported', f"{target['display_name']} supports only {modes}",
-                           supported=modes)
+          if mode != 'steer':
+            modes = self.recipient_modes(target['id'])
+            if mode not in modes:
+              raise ApiError(422, 'mode_unsupported', f"{target['display_name']} supports only {modes}",
+                             supported=modes)
+        steer_info = (self._prepare_steer_in_tx(c, sender, targets[0], msg_priority, sender_tier, now)
+                      if mode == 'steer' else None)
         owner = c.execute("SELECT id FROM principals WHERE kind='owner' LIMIT 1").fetchone()
         nom_recipient = (targets[0]['id'] if len(targets) == 1
                          else (owner['id'] if owner else sender['id']))
@@ -564,7 +734,7 @@ class MessagingMixin:
           'INSERT INTO messages(conversation_id, sender_id, recipient_id, body, reply_to_id, '
           'comment_thread_id, mode, priority, state, mentions, client_msg_id, client_sent_at, created_at, delivered_at) '
           'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          (conv['id'], sender['id'], nom_recipient, body, reply_to_id, comment_thread_id, mode, PRIORITY[mode],
+          (conv['id'], sender['id'], nom_recipient, body, reply_to_id, comment_thread_id, mode, msg_priority,
            'waiting' if has_targets else 'delivered', dumps(mentions) if mentions else None,
            client_msg_id, cs_at, now, None if has_targets else now),
         )
@@ -572,8 +742,13 @@ class MessagingMixin:
           c.execute(
             "INSERT INTO message_deliveries(message_id, recipient_id, mode, priority, state, created_at) "
             "VALUES (?, ?, ?, ?, 'waiting', ?)",
-            (cur.lastrowid, target['id'], mode, PRIORITY[mode], now),
+            (cur.lastrowid, target['id'], mode, msg_priority, now),
           )
+        if steer_info is not None:
+          srow = self._insert_steer_in_tx(c, sender, targets[0], conv['id'], cur.lastrowid, steer_info, now)
+          steer_row_out = dict(srow)
+          if srow['status'] == 'queued':
+            notify_steer_targets.append(targets[0]['id'])
         human_members = c.execute(
           "SELECT id, 'owner' AS handle FROM principals WHERE kind='owner' AND status='admitted' "
           "UNION SELECT DISTINCT p.id, LOWER(p.handle) AS handle FROM guest_invites i "
@@ -620,6 +795,15 @@ class MessagingMixin:
             self.events.append(c, 'message_progress', id=row[0], message_id=row[0], conversation_id=conv['id'],
                                recipient_id=sender['id'], phase='done', summary=None, bullets=None, updated_at=now,
                                **cmeta)
+          c.execute(
+            "UPDATE owner_work_detail SET owner_progress_message_id=NULL, owner_progress_phase=NULL, "
+            "owner_progress_summary=NULL, owner_progress_bullets=NULL, owner_progress_updated_at=NULL "
+            "WHERE principal_id=? AND owner_progress_message_id IN ("
+            "  SELECT id FROM messages WHERE conversation_id=? AND comment_thread_id IS ?)",
+            (sender['id'], conv['id'], comment_thread_id),
+          )
+          self._close_running_steer(c, sender['id'], now, conversation_id=conv['id'],
+                                    comment_thread_id=comment_thread_id)
         if comment_thread_id is not None:
           c.execute('UPDATE comment_threads SET updated_at=?, dismissed_at=NULL, dismissed_by=NULL WHERE id=?',
                     (now, comment_thread_id))
@@ -643,7 +827,7 @@ class MessagingMixin:
                              state='waiting' if has_targets else 'delivered', sender_id=sender['id'],
                              recipient_ids=[t['id'] for t in targets],
                              mentions_owner=bool(owner and owner['id'] in mentioned_human_ids))
-        view = self.message_view(cur.lastrowid, c=c)
+        view = self.message_view(cur.lastrowid, c=c, viewer=sender)
         to_owner = not has_targets
       else:
         if client_msg_id:
@@ -654,21 +838,33 @@ class MessagingMixin:
                 or dup['reply_to_id'] != reply_to_id or dup['comment_thread_id'] != comment_thread_id):
               raise ApiError(409, 'client_msg_id_conflict',
                              'client_msg_id already used with different message content')
-            return {'message': self.message_view(dup['id'], c=c), 'duplicate': True, 'to_owner': True}
+            return {'message': self.message_view(dup['id'], c=c, viewer=sender), 'duplicate': True, 'to_owner': True}
 
         human_dm = conv['kind'] == 'human_dm'
-        # i. Mode must be one the recipient currently advertises.
-        mode = 'queue' if human_dm else (mode or 'queue').lower()
-        if mode not in PRIORITY:
-          raise ApiError(422, 'bad_mode', 'mode must be queue or jump')
-        if recipient['kind'] == 'agent':
+        # i. Mode must be authorized and (outside owner/senator steer) advertised by recipient.
+        raw_mode = (mode or 'queue').lower()
+        if raw_mode == 'steer':
+          msg_priority, sender_tier = self._authorize_steer_mode(sender, 'steer')
+          if human_dm or recipient['kind'] != 'agent' or recipient['status'] != 'admitted':
+            raise ApiError(422, 'steer_agent_only', 'break-in steering targets one admitted agent')
+          if recipient['id'] == sender['id']:
+            raise ApiError(422, 'self_steer', 'cannot break in on yourself')
+          mode = 'steer'
           self.check_attachment_support(recipient, self.attachment_capabilities(c, ids, sender['id']))
-          modes = self.recipient_modes(recipient['id'])
-          if mode not in modes:
-            raise ApiError(422, 'mode_unsupported', f'recipient supports only {modes}',
-                           supported=modes)
+          steer_info = self._prepare_steer_in_tx(c, sender, recipient, msg_priority, sender_tier, now)
         else:
-          mode = 'queue'
+          mode = 'queue' if human_dm else raw_mode
+          msg_priority, _ = self._authorize_steer_mode(sender, mode)
+          steer_info = None
+          if recipient['kind'] == 'agent':
+            self.check_attachment_support(recipient, self.attachment_capabilities(c, ids, sender['id']))
+            modes = self.recipient_modes(recipient['id'])
+            if mode not in modes:
+              raise ApiError(422, 'mode_unsupported', f'recipient supports only {modes}',
+                             supported=modes)
+          else:
+            mode = 'queue'
+            msg_priority = 0
 
         # ii. Loop guard on agent-to-agent traffic.
         if conv['kind'] == 'agent_agent':
@@ -685,9 +881,14 @@ class MessagingMixin:
           'INSERT INTO messages(conversation_id, sender_id, recipient_id, body, reply_to_id, '
           'comment_thread_id, mode, priority, state, client_msg_id, client_sent_at, created_at, delivered_at) '
           'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          (conv['id'], sender['id'], recipient['id'], body, reply_to_id, comment_thread_id, mode, PRIORITY[mode],
+          (conv['id'], sender['id'], recipient['id'], body, reply_to_id, comment_thread_id, mode, msg_priority,
            'delivered' if to_owner else 'waiting', client_msg_id, cs_at, now, now if to_owner else None),
         )
+        if steer_info is not None:
+          srow = self._insert_steer_in_tx(c, sender, recipient, conv['id'], cur.lastrowid, steer_info, now)
+          steer_row_out = dict(srow)
+          if srow['status'] == 'queued':
+            notify_steer_targets.append(recipient['id'])
         self.bind_attachments(c, ids, cur.lastrowid, sender['id'])
         if not human_dm and comment_thread_id is None:
           self._questions_on_insert(c, cur.lastrowid)       # Task #67: open, answer or supersede cards
@@ -701,6 +902,15 @@ class MessagingMixin:
             self.events.append(c, 'message_progress', id=row[0], message_id=row[0], conversation_id=conv['id'],
                                recipient_id=sender['id'], phase='done', summary=None, bullets=None, updated_at=now,
                                **cmeta)
+          c.execute(
+            "UPDATE owner_work_detail SET owner_progress_message_id=NULL, owner_progress_phase=NULL, "
+            "owner_progress_summary=NULL, owner_progress_bullets=NULL, owner_progress_updated_at=NULL "
+            "WHERE principal_id=? AND owner_progress_message_id IN ("
+            "  SELECT id FROM messages WHERE conversation_id=? AND comment_thread_id IS ?)",
+            (sender['id'], conv['id'], comment_thread_id),
+          )
+          self._close_running_steer(c, sender['id'], now, conversation_id=conv['id'],
+                                    comment_thread_id=comment_thread_id)
         ev_extra = {'conversation_kind': 'human_dm', 'member_ids': [sender['id'], recipient['id']]} if human_dm else {'conversation_kind': conv['kind']}
         if comment_thread_id is not None:
           c.execute('UPDATE comment_threads SET updated_at=?, dismissed_at=NULL, dismissed_by=NULL WHERE id=?',
@@ -723,8 +933,9 @@ class MessagingMixin:
           self.events.append(c, 'message', id=cur.lastrowid, conversation_id=conv['id'],
                              state='delivered' if to_owner else 'waiting', sender_id=sender['id'],
                              recipient_id=recipient['id'], **dm_extra)
-        view = self.message_view(cur.lastrowid, c=c)
-      return {'message': view, 'duplicate': False, 'to_owner': to_owner}
+        view = self.message_view(cur.lastrowid, c=c, viewer=sender)
+      return {'message': view, 'duplicate': False, 'to_owner': to_owner,
+              'notify_steer_targets': notify_steer_targets, 'steer': steer_row_out}
 
   def reply(self, sender, message_id, body, mode=None, client_msg_id=None, attachment_ids=None,
             client_sent_at=None):
@@ -732,15 +943,11 @@ class MessagingMixin:
                      reply_to_id=int(message_id), attachment_ids=attachment_ids,
                      client_sent_at=client_sent_at)
 
-  def set_progress(self, actor, mid, data):
-    phase = data.get('phase')
-    if phase not in ('thinking', 'working', 'input_required', 'done'):
-      raise ApiError(422, 'bad_progress', 'unknown progress phase')
-    summary = data.get('summary')
+  @staticmethod
+  def _parse_progress_fields(summary, bullets):
     if summary is not None and not isinstance(summary, str):
       raise ApiError(422, 'bad_progress', 'summary must be text')
     summary = summary[:240] if summary else None
-    bullets = data.get('bullets')
     if bullets is not None:
       if not isinstance(bullets, list) or len(bullets) > 12:
         raise ApiError(422, 'bad_progress', 'expected at most 12 bullets')
@@ -756,6 +963,20 @@ class MessagingMixin:
           bullet['tag'] = b['tag']
         cleaned.append(bullet)
       bullets = cleaned
+    return summary, bullets
+
+  def set_progress(self, actor, mid, data):
+    phase = data.get('phase')
+    if phase not in ('thinking', 'working', 'input_required', 'done'):
+      raise ApiError(422, 'bad_progress', 'unknown progress phase')
+    summary, bullets = self._parse_progress_fields(data.get('summary'), data.get('bullets'))
+    owner_prog_in = data.get('owner_progress')
+    owner_prog = None
+    if owner_prog_in is not None:
+      if not isinstance(owner_prog_in, dict):
+        raise ApiError(422, 'bad_progress', 'owner_progress must be an object')
+      op_sum, op_bul = self._parse_progress_fields(owner_prog_in.get('summary'), owner_prog_in.get('bullets'))
+      owner_prog = (op_sum, op_bul)
     now = self.now()
     emit = False
     with self.db.tx() as c:
@@ -777,6 +998,7 @@ class MessagingMixin:
           raise ApiError(403, 'not_recipient', 'only the recipient can update progress')
         prev = c.execute('SELECT phase FROM message_progress WHERE message_id=?', (mid,)).fetchone()
       visibility = audience(c, m['conversation_id'], m['sender_kind'])
+      raw_summary, raw_bullets = summary, bullets
       if visibility == 'coarse':
         summary, bullets = coarse_progress(phase, bullets)
       if phase != 'done' and data.get('unless_done') is True:
@@ -813,6 +1035,42 @@ class MessagingMixin:
                              **cmeta)
           self._progress_emit_at[mid] = now
           emit = True
+      if phase == 'done':
+        c.execute(
+          'UPDATE owner_work_detail SET owner_progress_message_id=NULL, owner_progress_phase=NULL, '
+          'owner_progress_summary=NULL, owner_progress_bullets=NULL, owner_progress_updated_at=NULL '
+          'WHERE principal_id=? AND owner_progress_message_id=?',
+          (actor['id'], mid),
+        )
+        self._close_running_steer(c, actor['id'], now, message_id=mid)
+      else:
+        op_sum, op_bul = (None, None)
+        if owner_prog is not None:
+          op_sum, op_bul = owner_prog
+        elif visibility == 'coarse' and (raw_summary is not None or raw_bullets is not None):
+          op_sum, op_bul = raw_summary, raw_bullets
+        if op_sum is not None or op_bul is not None:
+          c.execute(
+            """INSERT INTO owner_work_detail(
+                 principal_id, owner_progress_message_id, owner_progress_phase,
+                 owner_progress_summary, owner_progress_bullets, owner_progress_updated_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(principal_id) DO UPDATE SET
+                 owner_progress_message_id=excluded.owner_progress_message_id,
+                 owner_progress_phase=excluded.owner_progress_phase,
+                 owner_progress_summary=excluded.owner_progress_summary,
+                 owner_progress_bullets=excluded.owner_progress_bullets,
+                 owner_progress_updated_at=excluded.owner_progress_updated_at,
+                 updated_at=excluded.updated_at""",
+            (actor['id'], mid, phase, op_sum, dumps(op_bul) if op_bul is not None else None, now, now),
+          )
+        elif visibility == 'private':
+          c.execute(
+            'UPDATE owner_work_detail SET owner_progress_message_id=NULL, owner_progress_phase=NULL, '
+            'owner_progress_summary=NULL, owner_progress_bullets=NULL, owner_progress_updated_at=NULL '
+            'WHERE principal_id=? AND owner_progress_message_id=?',
+            (actor['id'], mid),
+          )
       if phase in ('thinking', 'working', 'input_required'):
         # Live turn progress refreshes last_activity_at for online agents only (never revives offline).
         c.execute(
@@ -932,11 +1190,11 @@ class MessagingMixin:
       out.extend(c.execute(sql, args).fetchall() if c else self.db.all(sql, args))
     return out
 
-  def message_view(self, mid, c=None):
-    views = self.message_views([mid], c=c)
+  def message_view(self, mid, c=None, viewer=None):
+    views = self.message_views([mid], c=c, viewer=viewer)
     return views[0] if views else None
 
-  def message_views(self, ids, c=None):
+  def message_views(self, ids, c=None, viewer=None):
     """Views for a page of messages with a fixed number of batched queries.
 
     Every per-message part (deliveries, attachments, reactions, progress and the
@@ -992,7 +1250,7 @@ class MessagingMixin:
       'ON p.id = m.sender_id WHERE m.id IN ({marks})', reply_ids)} if reply_ids else {}
     empty = [o['id'] for o in quoted.values() if not o['body'].strip()]
     summaries = self.attachment_excerpts(empty, c=c)
-    progress = self._progress_views(found, rows, batched)
+    progress = self._progress_views(found, rows, batched, viewer=viewer)
     positions = self._queue_positions(
       [rows[mid] for mid in found if rows[mid]['state'] == 'waiting' and not delivs.get(mid)], c=c)
     thread_ids = sorted({rows[mid]['comment_thread_id'] for mid in found
@@ -1010,6 +1268,12 @@ class MessagingMixin:
     } if thread_ids else {})
     top_ids = [mid for mid in found if rows[mid]['comment_thread_id'] is None]
     threads_by_parent = self.comment_threads_for_parents(c or self.db.conn, top_ids) if top_ids else {}
+    steer_ids = [mid for mid in found if rows[mid]['mode'] == 'steer']
+    steers = ({
+      r['message_id']: r
+      for r in batched('SELECT message_id, sender_tier, status, did_interrupt FROM agent_steer WHERE message_id IN ({marks})',
+                       steer_ids)
+    } if steer_ids else {})
     out = []
     for mid in found:
       m = rows[mid]
@@ -1020,6 +1284,7 @@ class MessagingMixin:
         reply_to = {'id': o['id'], 'sender_name': o['display_name'],
                     'excerpt': self.excerpt(o, 160, summary=summaries.get(o['id'], (0, None)))}
       ct_id = m['comment_thread_id']
+      st_row = steers.get(mid)
       out.append({
         'id': m['id'], 'conversation_id': m['conversation_id'],
         'conversation_kind': m['conversation_kind'],
@@ -1047,6 +1312,8 @@ class MessagingMixin:
         'delivered_at': m['delivered_at'], 'failed_at': m['failed_at'],
         'cancelled_at': m['cancelled_at'], 'reactions': reacts.get(mid, []),
         'queue_position': positions.get(mid) if (m['state'] == 'waiting' and not dl) else None,
+        **({'steer_status': st_row['status'], 'steer_tier': st_row['sender_tier'],
+            'steer_interrupted': bool(st_row['did_interrupt'])} if st_row is not None else {}),
       })
     return out
 
@@ -1105,9 +1372,18 @@ class MessagingMixin:
                          conversation_id=r['conversation_id'], recipient_id=pid,
                          phase='done', summary=None, bullets=None, updated_at=now,
                          **self._comment_ev_meta(c, r['comment_thread_id']))
+    closed_mids = [r['message_id'] for r in rows] + [r['message_id'] for r in drows]
+    if closed_mids:
+      marks = ','.join('?' for _ in closed_mids)
+      c.execute(
+        f'UPDATE owner_work_detail SET owner_progress_message_id=NULL, owner_progress_phase=NULL, '
+        f'owner_progress_summary=NULL, owner_progress_bullets=NULL, owner_progress_updated_at=NULL '
+        f'WHERE principal_id=? AND owner_progress_message_id IN ({marks})',
+        (pid, *closed_mids),
+      )
     return len(rows) + len(drows)
 
-  def _progress_views(self, ids, rows, batched):
+  def _progress_views(self, ids, rows, batched, viewer=None):
     """Active progress per message: the message row, else the freshest delivery row.
 
     A view is stale when max(progress.updated_at, the owner's last_activity_at)
@@ -1136,6 +1412,7 @@ class MessagingMixin:
       'WHERE principal_id IN ({marks})', owners)}
     now = self.now()
     stale_sec = self.settings.progress_stale_sec
+    viewer_is_owner = bool(viewer is not None and viewer['kind'] == 'owner')
 
     def eligible(r, owner):
       pr = presence.get(owner)
@@ -1155,7 +1432,8 @@ class MessagingMixin:
       if isinstance(act, (int, float)) and act > ref:
         ref = act
       summary, bullets = r['summary'], loads(r['bullets'])
-      if rows[mid]['conversation_id'] in shared or rows[mid]['sender_kind'] not in ('owner', 'agent'):
+      if rows[mid]['sender_kind'] not in ('owner', 'agent') or (
+          rows[mid]['conversation_id'] in shared and not viewer_is_owner):
         summary, bullets = coarse_progress(r['phase'], bullets)
       out[mid] = {'phase': r['phase'], 'summary': summary, 'bullets': bullets,
                   'updated_at': r['updated_at'], 'stale': bool(now - ref > stale_sec)}
@@ -1299,10 +1577,14 @@ class MessagingMixin:
         'read_only': ro,
         'last': ({'id': last['id'], 'excerpt': self.excerpt(last, 120, summary=summaries.get(last['id'], (0, None))),
                   'created_at': last['created_at'], 'sender_id': last['sender_id'],
-                  'mentions_me': last['id'] in last_mentioned,
-                  'mentions_owner': (last['id'] in last_mentioned) if viewer['kind'] == 'owner'
-                  else ('owner' in loads(last['mentions'], []) if viewer['kind'] != 'guest' else False)} if last else None),
+                  'mentions_me': last['id'] in last_mentioned} if last else None),
       }
+      if viewer['kind'] == 'guest':
+        if cu:
+          entry['unread_comment_mention_count'] = cu['mention_count']
+      elif last:
+        entry['last']['mentions_owner'] = (last['id'] in last_mentioned if viewer['kind'] == 'owner'
+                                           else 'owner' in loads(last['mentions'], []))
       if cv['kind'] in ('project', 'task'):
         entry['guests'] = group_guests.get(cv['id'], [])
       if is_human_dm:
@@ -1680,7 +1962,7 @@ class MessagingMixin:
             'focus_comment_thread_id': focus_comment_thread_id,
             'focus_comment_message_id': focus_comment_message_id,
             'pins': pins, 'pin_limit': MAX_PINS_PER_CONVERSATION, 'can_pin': can_pin,
-            'messages': self.question_page(self.message_views([r['id'] for r in ids]), conv_id)}
+            'messages': self.question_page(self.message_views([r['id'] for r in ids], viewer=viewer), conv_id)}
 
   def search_messages(self, viewer, query, conversation_id=None, limit=30, include_all=False, before=None):
     q = str(query or '').strip()[:200]
@@ -1806,7 +2088,7 @@ class MessagingMixin:
     rows = self.db.all('SELECT id FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT ?',
                        (conv['id'], min(int(limit), 200)))
     return {'conversation_id': conv['id'],
-            'messages': self.message_views([r['id'] for r in reversed(rows)])}
+            'messages': self.message_views([r['id'] for r in reversed(rows)], viewer=agent)}
 
   # --- delivery queue ------------------------------------------------------
 
@@ -1869,69 +2151,132 @@ class MessagingMixin:
       self._emit_unpins(c, mid, pin_convs)
       self._questions_on_cancel(c, mid)
 
-  def _try_claim_batch(self, agent, limit=1, coalesce_conv=False):
+  def _fail_exhausted_candidate(self, c, cand, now):
+    if cand['is_deliv']:
+      c.execute("UPDATE message_deliveries SET state='failed', state_reason='delivery attempts exhausted', "
+                'failed_at=?, lease_id=NULL, lease_until=NULL WHERE id=?', (now, cand['deliv_id']))
+      self._sync_group_message_state(c, cand['msg_id'], now)
+    else:
+      self._set_state(c, cand['msg_id'], 'failed', 'delivery attempts exhausted', now)
+    self._expire_open_steers_for_msg(c, cand['msg_id'], now, status='expired',
+                                     reason='delivery attempts exhausted')
+
+  def _claim_candidate(self, c, agent, cand, now, until):
+    lease_id = 'ls_' + secrets.token_urlsafe(18)
+    if cand['is_deliv']:
+      c.execute('UPDATE message_deliveries SET lease_id=?, lease_until=?, attempts=attempts+1 WHERE id=?',
+                (lease_id, until, cand['deliv_id']))
+      c.execute('INSERT INTO delivery_attempts(message_id, lease_id, claimed_at, lease_until, recipient_id, delivery_id) '
+                'VALUES (?, ?, ?, ?, ?, ?)',
+                (cand['msg_id'], lease_id, now, until, agent['id'], cand['deliv_id']))
+    else:
+      c.execute('UPDATE messages SET lease_id=?, lease_until=?, attempts=attempts+1 WHERE id=?',
+                (lease_id, until, cand['msg_id']))
+      c.execute('INSERT INTO delivery_attempts(message_id, lease_id, claimed_at, lease_until, recipient_id) '
+                'VALUES (?, ?, ?, ?, ?)', (cand['msg_id'], lease_id, now, until, agent['id']))
+    view = self.message_view(cand['msg_id'], c=c, viewer=agent)
+    view['progress_audience'] = audience(c, view['conversation_id'], view['sender']['kind'])
+    if view['sender']['kind'] == 'guest':
+      view['sender_badge'] = 'Guest'
+      view['guest_scope'] = ('Share general information for this group only. '
+                             'Ask the Owner before edits or sharing private information.')
+    return {'lease_id': lease_id, 'lease_until': until, 'attempt': cand['attempts'] + 1, 'message': view}
+
+  def _next_coalesce_batch(self, c, pid, now, *, limit=COALESCE_MAX_ITEMS, max_body_bytes=COALESCE_MAX_BODY_BYTES):
+    """Return the exact next claimable batch for `pid` under Task #215 coalescing rules."""
+    max_att = self.settings.max_attempts
+    head = c.execute(
+      f'SELECT * FROM ({_WAITING_CANDIDATES_SQL}) WHERE attempts < ? '
+      'ORDER BY priority DESC, created_at, msg_id LIMIT 1',
+      (pid, now, pid, now, max_att),
+    ).fetchone()
+    if not head:
+      return []
+    batch = [head]
+    if limit <= 1 or int(head['priority']) > 0:
+      return batch
+    total_bytes = len((head['body'] or '').encode('utf-8'))
+    head_sender_kind = head['sender_kind']
+    rows = c.execute(
+      f"""SELECT * FROM ({_WAITING_CANDIDATES_SQL})
+          WHERE attempts < ? AND conversation_id=? AND comment_thread_id IS ? AND priority=0
+            AND (created_at > ? OR (created_at = ? AND msg_id > ?))
+          ORDER BY created_at, msg_id LIMIT ?""",
+      (pid, now, pid, now, max_att, head['conversation_id'], head['comment_thread_id'],
+       head['created_at'], head['created_at'], head['msg_id'], max(0, int(limit) - 1)),
+    ).fetchall()
+    for r in rows:
+      if r['sender_kind'] != head_sender_kind:
+        break
+      b = len((r['body'] or '').encode('utf-8'))
+      if total_bytes + b > max_body_bytes:
+        break
+      total_bytes += b
+      batch.append(r)
+    return batch
+
+  def _try_claim_batch(self, agent, limit=1, coalesce_conv=False, count_remaining=False):
     now = self.now()
     s = self.settings
     items = []
-    head_conv_id = None
+    head = None
+    body_bytes = 0
     with self.db.tx() as c:
-      while len(items) < limit:
-        order = ('priority DESC, (CASE WHEN conversation_id=? THEN 0 ELSE 1 END), created_at, msg_id'
-                 if (coalesce_conv and head_conv_id is not None) else 'priority DESC, created_at, msg_id')
-        params = [agent['id'], now, agent['id'], now]
-        if coalesce_conv and head_conv_id is not None:
-          params.append(head_conv_id)
+      while True:
         cand = c.execute(
-          f"""SELECT is_deliv, msg_id, deliv_id, conversation_id, priority, created_at, attempts FROM (
-                SELECT 0 AS is_deliv, m.id AS msg_id, NULL AS deliv_id, m.conversation_id,
-                       m.priority, m.created_at, m.attempts
-                FROM messages m
-                WHERE m.recipient_id=? AND m.state='waiting' AND (m.lease_until IS NULL OR m.lease_until < ?)
-                  AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id)
-                UNION ALL
-                SELECT 1 AS is_deliv, md.message_id AS msg_id, md.id AS deliv_id, m.conversation_id,
-                       md.priority, md.created_at, md.attempts
-                FROM message_deliveries md
-                JOIN messages m ON m.id=md.message_id
-                WHERE md.recipient_id=? AND md.state='waiting' AND (md.lease_until IS NULL OR md.lease_until < ?)
-              ) ORDER BY {order} LIMIT 1""",
-          tuple(params),
+          f'SELECT * FROM ({_WAITING_CANDIDATES_SQL}) ORDER BY priority DESC, created_at, msg_id LIMIT 1',
+          (agent['id'], now, agent['id'], now),
         ).fetchone()
         if not cand:
           break
         if cand['attempts'] >= s.max_attempts:
-          if cand['is_deliv']:
-            c.execute("UPDATE message_deliveries SET state='failed', state_reason='delivery attempts exhausted', "
-                      'failed_at=?, lease_id=NULL, lease_until=NULL WHERE id=?', (now, cand['deliv_id']))
-            self._sync_group_message_state(c, cand['msg_id'], now)
-          else:
-            self._set_state(c, cand['msg_id'], 'failed', 'delivery attempts exhausted', now)
+          self._fail_exhausted_candidate(c, cand, now)
           continue
-        if head_conv_id is None:
-          head_conv_id = cand['conversation_id']
-        lease_id = 'ls_' + secrets.token_urlsafe(18)
-        until = now + s.lease_sec
-        if cand['is_deliv']:
-          c.execute('UPDATE message_deliveries SET lease_id=?, lease_until=?, attempts=attempts+1 WHERE id=?',
-                    (lease_id, until, cand['deliv_id']))
-          c.execute('INSERT INTO delivery_attempts(message_id, lease_id, claimed_at, lease_until, recipient_id, delivery_id) '
-                    'VALUES (?, ?, ?, ?, ?, ?)',
-                    (cand['msg_id'], lease_id, now, until, agent['id'], cand['deliv_id']))
+        head = cand
+        body_bytes = len((cand['body'] or '').encode('utf-8'))
+        items.append(self._claim_candidate(c, agent, cand, now, now + s.lease_sec))
+        break
+
+      if head is not None and len(items) < limit:
+        if coalesce_conv:
+          # High-priority (jump/steer) heads are always solo 1-item claims.
+          if int(head['priority']) == 0:
+            head_sender_kind = head['sender_kind']
+            while len(items) < limit:
+              cand = c.execute(
+                f"""SELECT * FROM ({_WAITING_CANDIDATES_SQL})
+                    WHERE conversation_id=? AND comment_thread_id IS ? AND priority=0
+                      AND (created_at > ? OR (created_at = ? AND msg_id > ?))
+                    ORDER BY created_at, msg_id LIMIT 1""",
+                (agent['id'], now, agent['id'], now, head['conversation_id'],
+                 head['comment_thread_id'], head['created_at'], head['created_at'], head['msg_id']),
+              ).fetchone()
+              if not cand:
+                break
+              if cand['attempts'] >= s.max_attempts:
+                self._fail_exhausted_candidate(c, cand, now)
+                continue
+              if cand['sender_kind'] != head_sender_kind:
+                break
+              cand_bytes = len((cand['body'] or '').encode('utf-8'))
+              if body_bytes + cand_bytes > COALESCE_MAX_BODY_BYTES:
+                break
+              body_bytes += cand_bytes
+              items.append(self._claim_candidate(c, agent, cand, now, now + s.lease_sec))
         else:
-          c.execute('UPDATE messages SET lease_id=?, lease_until=?, attempts=attempts+1 WHERE id=?',
-                    (lease_id, until, cand['msg_id']))
-          c.execute('INSERT INTO delivery_attempts(message_id, lease_id, claimed_at, lease_until, recipient_id) '
-                    'VALUES (?, ?, ?, ?, ?)', (cand['msg_id'], lease_id, now, until, agent['id']))
-        view = self.message_view(cand['msg_id'], c=c)
-        view['progress_audience'] = audience(c, view['conversation_id'], view['sender']['kind'])
-        if view['sender']['kind'] == 'guest':
-          view['sender_badge'] = 'Guest'
-          view['guest_scope'] = ('Share general information for this group only. '
-                                 'Ask the Owner before edits or sharing private information.')
-        items.append({'lease_id': lease_id, 'lease_until': until, 'attempt': cand['attempts'] + 1,
-                      'message': view})
+          while len(items) < limit:
+            cand = c.execute(
+              f'SELECT * FROM ({_WAITING_CANDIDATES_SQL}) ORDER BY priority DESC, created_at, msg_id LIMIT 1',
+              (agent['id'], now, agent['id'], now),
+            ).fetchone()
+            if not cand:
+              break
+            if cand['attempts'] >= s.max_attempts:
+              self._fail_exhausted_candidate(c, cand, now)
+              continue
+            items.append(self._claim_candidate(c, agent, cand, now, now + s.lease_sec))
       rem = 0
-      if items and limit > 1:
+      if items and (limit > 1 or count_remaining):
         rem = c.execute(
           """SELECT
                (SELECT COUNT(*) FROM messages m
@@ -1949,34 +2294,42 @@ class MessagingMixin:
     items, _ = self._try_claim_batch(agent, limit=1)
     return items[0] if items else None
 
-  def claim(self, agent, wait=25.0, limit=1, coalesce_conv=False):
-    """Long-poll for deliverable message(s); limit=1 preserves the single-item response shape."""
+  def claim(self, agent, wait=25.0, limit=1, coalesce_conv=False, always_batch=False):
+    """Long-poll for deliverable message(s); limit=1 preserves the single-item response shape unless always_batch=True."""
     if type(limit) is not int or not (1 <= limit <= 10):
       raise ApiError(422, 'bad_limit', 'limit must be an integer between 1 and 10')
+    batch_mode = bool(always_batch) or limit > 1
     deadline = time.monotonic() + max(0.0, min(float(wait), 55.0))
+    stop_ev = getattr(self, '_stop', None)
+    def _empty_result(reason='empty', **extra):
+      if batch_mode:
+        return {'items': [], 'remaining_waiting': 0, 'reason': reason, **extra}
+      return {'lease_id': None, 'message': None, 'reason': reason, **extra}
     self.note_claim_enter(agent['id'])
     try:
       while True:
         self.note_claim_touch(agent['id'])
+        if stop_ev is not None and stop_ev.is_set():
+          return _empty_result()
         p = self.principal_for_id_active(agent['id'])
         if not p:
           raise ApiError(401, 'revoked', 'credential is no longer valid')
         if p['hold_since'] is not None:
-          if limit > 1:
-            return {'items': [], 'remaining_waiting': 0, 'reason': 'held', 'retry_after_ms': 5000}
-          return {'lease_id': None, 'message': None, 'reason': 'held', 'retry_after_ms': 5000}
-        items, rem = self._try_claim_batch(agent, limit=limit, coalesce_conv=bool(coalesce_conv))
+          return _empty_result('held', retry_after_ms=5000)
+        items, rem = self._try_claim_batch(
+          agent, limit=limit, coalesce_conv=bool(coalesce_conv), count_remaining=batch_mode,
+        )
         if items:
           self.events.notify()
-          if limit > 1:
+          if batch_mode:
             return {'items': items, 'remaining_waiting': rem}
           return items[0]
         left = deadline - time.monotonic()
-        if left <= 0:
-          if limit > 1:
-            return {'items': [], 'remaining_waiting': 0, 'reason': 'empty'}
-          return {'lease_id': None, 'message': None, 'reason': 'empty'}
+        if left <= 0 or (stop_ev is not None and stop_ev.is_set()):
+          return _empty_result()
         with self.delivery_cv:
+          if stop_ev is not None and stop_ev.is_set():
+            return _empty_result()
           self.delivery_cv.wait(min(left, 5.0))
     finally:
       self.note_claim_exit(agent['id'])
@@ -2019,8 +2372,11 @@ class MessagingMixin:
                            **self._comment_ev_meta(c, m['comment_thread_id']))
         self._emit_unpins(c, mid, pin_convs)
         self._questions_on_cancel(c, mid)
+      cancelled_steer = self._expire_open_steers_for_msg(c, mid, now, status='cancelled', reason=clean_reason)
     self.events.notify()
-    return {'message': self.message_view(mid)}
+    if cancelled_steer:
+      self._notify_control_waiters()
+    return {'message': self.message_view(mid, viewer=actor)}
 
   def message_lifecycle(self, viewer, mid, include_all=False):
     with self.db.lock:
@@ -2108,95 +2464,134 @@ class MessagingMixin:
       'attempts': [dict(a) for a in attempts],
     }
 
+  def _maybe_start_thinking_in_tx(self, c, agent, m, is_deliv, now):
+    pres_row = c.execute('SELECT connector FROM presence WHERE principal_id=?', (agent['id'],)).fetchone()
+    if pres_row and pres_row['connector'] == 'mcp':
+      return
+    answered = c.execute("""SELECT 1 FROM messages WHERE conversation_id=? AND sender_id=? AND id>?
+        AND comment_thread_id IS ?
+        AND (reply_to_id=? OR recipient_id IN (SELECT id FROM principals WHERE kind='owner')) LIMIT 1""",
+                         (m['conversation_id'], agent['id'], m['id'], m['comment_thread_id'], m['id'])).fetchone()
+    if answered:
+      return
+    if is_deliv:
+      inserted = c.execute(
+        "INSERT OR IGNORE INTO delivery_progress(message_id, recipient_id, phase, updated_at) "
+        "VALUES (?, ?, 'thinking', ?)", (m['id'], agent['id'], now),
+      ).rowcount
+    else:
+      inserted = c.execute(
+        "INSERT OR IGNORE INTO message_progress(message_id, phase, updated_at) "
+        "VALUES (?, 'thinking', ?)", (m['id'], now),
+      ).rowcount
+    if inserted:
+      self.events.append(c, 'message_progress', id=m['id'], message_id=m['id'],
+                         conversation_id=m['conversation_id'], recipient_id=agent['id'],
+                         phase='thinking', summary=None, bullets=None, updated_at=now,
+                         **self._comment_ev_meta(c, m['comment_thread_id']))
+
+  def _ack_one_in_tx(self, c, agent, lease_id, outcome, reason, now, *, create_thinking=True):
+    att = c.execute('SELECT * FROM delivery_attempts WHERE lease_id=?', (lease_id,)).fetchone()
+    if not att:
+      raise ApiError(404, 'no_lease', 'unknown lease')
+    m = c.execute('SELECT * FROM messages WHERE id=?', (att['message_id'],)).fetchone()
+    is_deliv = att['delivery_id'] is not None
+    if is_deliv:
+      d = c.execute('SELECT * FROM message_deliveries WHERE id=?', (att['delivery_id'],)).fetchone()
+      if not d or d['recipient_id'] != agent['id']:
+        raise ApiError(403, 'not_recipient', 'this lease belongs to another agent')
+      if att['outcome']:
+        if att['outcome'] == outcome:
+          return {'ok': True, 'state': d['state'], 'idempotent': True, 'message': m, 'is_deliv': True}
+        raise ApiError(409, 'lease_closed', 'this lease already has an outcome', state=d['state'])
+      if d['state'] in FINAL_STATES:
+        raise ApiError(409, 'message_final', 'message already final', state=d['state'])
+      newer_active = (d['lease_id'] and d['lease_id'] != lease_id and d['lease_until']
+                      and d['lease_until'] >= now)
+      if newer_active:
+        raise ApiError(409, 'stale_lease', 'a newer delivery attempt holds this message')
+      c.execute('UPDATE delivery_attempts SET outcome=?, outcome_at=? WHERE id=?',
+                (outcome, now, att['id']))
+      if outcome == 'delivered':
+        c.execute("UPDATE message_deliveries SET state='delivered', state_reason=NULL, delivered_at=?, "
+                  'lease_id=NULL, lease_until=NULL WHERE id=?', (now, d['id']))
+        c.execute(
+          "UPDATE agent_steer SET status='running', updated_at=? WHERE principal_id=? AND message_id=? "
+          "AND status IN ('queued', 'interrupting', 'fallback_queued')",
+          (now, agent['id'], m['id']),
+        )
+        if create_thinking:
+          self._maybe_start_thinking_in_tx(c, agent, m, True, now)
+      elif outcome == 'unconfirmed':
+        c.execute("UPDATE message_deliveries SET state='unconfirmed', state_reason=?, lease_id=NULL, "
+                  'lease_until=NULL WHERE id=?',
+                  (_clip_reason(reason) or 'handoff could not be confirmed', d['id']))
+      else:
+        c.execute("UPDATE message_deliveries SET state='failed', state_reason=?, failed_at=?, "
+                  'lease_id=NULL, lease_until=NULL WHERE id=?',
+                  (_clip_reason(reason) or 'connector error', now, d['id']))
+        c.execute(
+          "UPDATE agent_steer SET status='cancelled', updated_at=?, note='delivery failed' "
+          "WHERE principal_id=? AND message_id=? AND status IN ('queued', 'interrupting', 'fallback_queued')",
+          (now, agent['id'], m['id']),
+        )
+      self._sync_group_message_state(c, m['id'], now)
+    else:
+      if m['recipient_id'] != agent['id']:
+        raise ApiError(403, 'not_recipient', 'this lease belongs to another agent')
+      if att['outcome']:
+        if att['outcome'] == outcome:
+          return {'ok': True, 'state': m['state'], 'idempotent': True, 'message': m, 'is_deliv': False}
+        raise ApiError(409, 'lease_closed', 'this lease already has an outcome', state=m['state'])
+      if m['state'] in FINAL_STATES:
+        raise ApiError(409, 'message_final', 'message already final', state=m['state'])
+      newer_active = (m['lease_id'] and m['lease_id'] != lease_id and m['lease_until']
+                      and m['lease_until'] >= now)
+      if newer_active:
+        raise ApiError(409, 'stale_lease', 'a newer delivery attempt holds this message')
+      c.execute('UPDATE delivery_attempts SET outcome=?, outcome_at=? WHERE id=?',
+                (outcome, now, att['id']))
+      if outcome == 'delivered':
+        self._set_state(c, m['id'], 'delivered', None, now)
+        c.execute(
+          "UPDATE agent_steer SET status='running', updated_at=? WHERE principal_id=? AND message_id=? "
+          "AND status IN ('queued', 'interrupting', 'fallback_queued')",
+          (now, agent['id'], m['id']),
+        )
+        if create_thinking:
+          self._maybe_start_thinking_in_tx(c, agent, m, False, now)
+      elif outcome == 'unconfirmed':
+        self._set_state(c, m['id'], 'unconfirmed',
+                        _clip_reason(reason) or 'handoff could not be confirmed', now)
+      else:
+        self._set_state(c, m['id'], 'failed', _clip_reason(reason) or 'connector error', now)
+        c.execute(
+          "UPDATE agent_steer SET status='cancelled', updated_at=?, note='delivery failed' "
+          "WHERE principal_id=? AND message_id=? AND status IN ('queued', 'interrupting', 'fallback_queued')",
+          (now, agent['id'], m['id']),
+        )
+    return {'ok': True, 'state': outcome, 'idempotent': False, 'message': m, 'is_deliv': is_deliv}
+
   def ack(self, agent, lease_id, outcome, reason=None):
     """Record a handoff outcome; stale leases cannot close a newer attempt."""
     if outcome not in ('delivered', 'unconfirmed', 'failed'):
       raise ApiError(422, 'bad_outcome', 'outcome must be delivered, unconfirmed or failed')
     now = self.now()
     with self.db.tx() as c:
-      att = c.execute('SELECT * FROM delivery_attempts WHERE lease_id=?', (lease_id,)).fetchone()
-      if not att:
-        raise ApiError(404, 'no_lease', 'unknown lease')
-      m = c.execute('SELECT * FROM messages WHERE id=?', (att['message_id'],)).fetchone()
-      if att['delivery_id'] is not None:
-        d = c.execute('SELECT * FROM message_deliveries WHERE id=?', (att['delivery_id'],)).fetchone()
-        if not d or d['recipient_id'] != agent['id']:
-          raise ApiError(403, 'not_recipient', 'this lease belongs to another agent')
-        if att['outcome']:
-          if att['outcome'] == outcome:
-            return {'ok': True, 'state': d['state'], 'idempotent': True}
-          raise ApiError(409, 'lease_closed', 'this lease already has an outcome', state=d['state'])
-        if d['state'] in FINAL_STATES:
-          raise ApiError(409, 'message_final', 'message already final', state=d['state'])
-        newer_active = (d['lease_id'] and d['lease_id'] != lease_id and d['lease_until']
-                        and d['lease_until'] >= now)
-        if newer_active:
-          raise ApiError(409, 'stale_lease', 'a newer delivery attempt holds this message')
-        c.execute('UPDATE delivery_attempts SET outcome=?, outcome_at=? WHERE id=?',
-                  (outcome, now, att['id']))
-        if outcome == 'delivered':
-          c.execute("UPDATE message_deliveries SET state='delivered', state_reason=NULL, delivered_at=?, "
-                    'lease_id=NULL, lease_until=NULL WHERE id=?', (now, d['id']))
-          answered = c.execute("""SELECT 1 FROM messages WHERE conversation_id=? AND sender_id=? AND id>?
-              AND comment_thread_id IS ?
-              AND (reply_to_id=? OR recipient_id IN (SELECT id FROM principals WHERE kind='owner')) LIMIT 1""",
-                               (m['conversation_id'], agent['id'], m['id'], m['comment_thread_id'], m['id'])).fetchone()
-          if not answered and c.execute(
-            "INSERT OR IGNORE INTO delivery_progress(message_id, recipient_id, phase, updated_at) "
-            "VALUES (?, ?, 'thinking', ?)", (m['id'], agent['id'], now),
-          ).rowcount:
-            self.events.append(c, 'message_progress', id=m['id'], message_id=m['id'],
-                               conversation_id=m['conversation_id'], recipient_id=agent['id'],
-                               phase='thinking', summary=None, bullets=None, updated_at=now,
-                               **self._comment_ev_meta(c, m['comment_thread_id']))
-        elif outcome == 'unconfirmed':
-          c.execute("UPDATE message_deliveries SET state='unconfirmed', state_reason=?, lease_id=NULL, "
-                    'lease_until=NULL WHERE id=?',
-                    (_clip_reason(reason) or 'handoff could not be confirmed', d['id']))
-        else:
-          c.execute("UPDATE message_deliveries SET state='failed', state_reason=?, failed_at=?, "
-                    'lease_id=NULL, lease_until=NULL WHERE id=?',
-                    (_clip_reason(reason) or 'connector error', now, d['id']))
-        self._sync_group_message_state(c, m['id'], now)
-      else:
-        if m['recipient_id'] != agent['id']:
-          raise ApiError(403, 'not_recipient', 'this lease belongs to another agent')
-        if att['outcome']:
-          if att['outcome'] == outcome:
-            return {'ok': True, 'state': m['state'], 'idempotent': True}
-          raise ApiError(409, 'lease_closed', 'this lease already has an outcome', state=m['state'])
-        if m['state'] in FINAL_STATES:
-          raise ApiError(409, 'message_final', 'message already final', state=m['state'])
-        newer_active = (m['lease_id'] and m['lease_id'] != lease_id and m['lease_until']
-                        and m['lease_until'] >= now)
-        if newer_active:
-          raise ApiError(409, 'stale_lease', 'a newer delivery attempt holds this message')
-        c.execute('UPDATE delivery_attempts SET outcome=?, outcome_at=? WHERE id=?',
-                  (outcome, now, att['id']))
-        if outcome == 'delivered':
-          self._set_state(c, m['id'], 'delivered', None, now)
-          answered = c.execute("""SELECT 1 FROM messages WHERE conversation_id=? AND sender_id=? AND id>?
-              AND comment_thread_id IS ?
-              AND (reply_to_id=? OR recipient_id IN (SELECT id FROM principals WHERE kind='owner')) LIMIT 1""",
-                               (m['conversation_id'], agent['id'], m['id'], m['comment_thread_id'], m['id'])).fetchone()
-          if not answered and c.execute("INSERT OR IGNORE INTO message_progress(message_id,phase,updated_at) "
-                                        "VALUES (?,'thinking',?)", (m['id'], now)).rowcount:
-            self.events.append(c, 'message_progress', id=m['id'], message_id=m['id'],
-                               conversation_id=m['conversation_id'], recipient_id=agent['id'],
-                               phase='thinking', summary=None, bullets=None, updated_at=now,
-                               **self._comment_ev_meta(c, m['comment_thread_id']))
-        elif outcome == 'unconfirmed':
-          self._set_state(c, m['id'], 'unconfirmed',
-                          _clip_reason(reason) or 'handoff could not be confirmed', now)
-        else:
-          self._set_state(c, m['id'], 'failed', _clip_reason(reason) or 'connector error', now)
+      res = self._ack_one_in_tx(c, agent, lease_id, outcome, reason, now, create_thinking=True)
+    if res.get('idempotent'):
+      return {'ok': True, 'state': res['state'], 'idempotent': True}
     self.events.notify()
-    return {'ok': True, 'state': outcome}
+    return {'ok': True, 'state': res['state']}
 
-  def ack_batch(self, agent, leases):
-    """Record outcomes for up to 50 claimed leases without one stale item aborting the rest."""
+  def ack_batch(self, agent, leases, *, anchor_lease_id=None):
+    """Commit batch lease outcomes atomically with one timestamp and per-lease savepoint isolation."""
     if not isinstance(leases, list) or not (1 <= len(leases) <= 50):
       raise ApiError(422, 'bad_leases', 'leases must be a non-empty list of up to 50 items')
+    if anchor_lease_id is not None:
+      if not isinstance(anchor_lease_id, str) or not anchor_lease_id.strip():
+        raise ApiError(422, 'bad_anchor', 'anchor_lease_id must be a non-empty string or null')
+      anchor_lease_id = anchor_lease_id.strip()
     parsed = []
     for item in leases:
       if not isinstance(item, dict) or not isinstance(item.get('lease_id'), str) or not item['lease_id'].strip():
@@ -2208,15 +2603,42 @@ class MessagingMixin:
       if reason is not None and not isinstance(reason, str):
         raise ApiError(422, 'bad_reason', 'reason must be a string or null')
       parsed.append((item['lease_id'].strip(), outcome, reason))
+    now = self.now()
     results = []
-    for lease_id, outcome, reason in parsed:
-      try:
-        res = self.ack(agent, lease_id, outcome, reason=reason)
-        results.append({'lease_id': lease_id, **res})
-      except ApiError as exc:
-        results.append({'lease_id': lease_id, 'ok': False, 'status': exc.status,
-                        'error': exc.code, 'message': exc.message, **exc.extra})
-    return {'ok': all(r.get('ok') for r in results), 'results': results}
+    delivered_entries = []
+    anchor_message_id = None
+    with self.db.tx() as c:
+      for idx, (lease_id, outcome, reason) in enumerate(parsed):
+        sp = f'ack_sp_{idx}'
+        c.execute(f'SAVEPOINT {sp}')
+        try:
+          res = self._ack_one_in_tx(c, agent, lease_id, outcome, reason, now, create_thinking=False)
+          c.execute(f'RELEASE SAVEPOINT {sp}')
+          pub = {'lease_id': lease_id, 'ok': True, 'state': res['state']}
+          if res.get('idempotent'):
+            pub['idempotent'] = True
+          results.append(pub)
+          if outcome == 'delivered':
+            delivered_entries.append((lease_id, res['message'], res['is_deliv']))
+        except ApiError as exc:
+          c.execute(f'ROLLBACK TO SAVEPOINT {sp}')
+          c.execute(f'RELEASE SAVEPOINT {sp}')
+          results.append({'lease_id': lease_id, 'ok': False, 'status': exc.status,
+                          'error': exc.code, 'message': exc.message, **exc.extra})
+      if delivered_entries:
+        chosen = None
+        if anchor_lease_id is not None:
+          chosen = next((e for e in delivered_entries if e[0] == anchor_lease_id), None)
+        if chosen is None:
+          chosen = max(delivered_entries, key=lambda e: int(e[1]['id']))
+        anchor_message_id = int(chosen[1]['id'])
+        self._maybe_start_thinking_in_tx(c, agent, chosen[1], chosen[2], now)
+    self.events.notify()
+    return {
+      'ok': all(r.get('ok') for r in results),
+      'results': results,
+      'anchor_message_id': anchor_message_id,
+    }
 
   def retry(self, mid):
     """Owner-initiated retry of an unconfirmed message; marked so agents can de-duplicate."""
@@ -2265,6 +2687,8 @@ class MessagingMixin:
     label = f'{hours:g} hours' if hours >= 1 else f'{ttl} seconds'
     for r in rows:
       self._set_state(c, r['id'], 'failed', f'not delivered within {label}', now)
+      self._expire_open_steers_for_msg(c, r['id'], now, status='expired',
+                                       reason=f'not delivered within {label}')
     drows = c.execute(
       "SELECT id, message_id FROM message_deliveries WHERE state='waiting' AND created_at < ?",
       (now - ttl,),
@@ -2274,6 +2698,8 @@ class MessagingMixin:
                 'lease_id=NULL, lease_until=NULL WHERE id=?',
                 (f'not delivered within {label}', now, d['id']))
       self._sync_group_message_state(c, d['message_id'], now)
+      self._expire_open_steers_for_msg(c, d['message_id'], now, status='expired',
+                                       reason=f'not delivered within {label}')
     lapsed = c.execute("SELECT COUNT(*) FROM messages m WHERE m.state='waiting' AND m.lease_until IS "
                        'NOT NULL AND m.lease_until < ? '
                        'AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id)',

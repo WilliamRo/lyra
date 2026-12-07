@@ -55,7 +55,7 @@ class TimelineTests(ServerCase):
     return proj, pm, dev, qa
 
   def test_v25_to_v26_migration_and_restart_idempotency(self):
-    self.assertEqual(SCHEMA_VERSION, 28)
+    self.assertEqual(SCHEMA_VERSION, 30)
     data_dir = Path(tmpdir())
     try:
       clock = Clock()
@@ -701,15 +701,21 @@ class TimelineTests(ServerCase):
     self.assertEqual(jobs_lane['spans'][1]['end'], base + 5180)
     # Idle folds capture the >60m gap between 550 and 5000 (and 5520 to 12000)!
     self.assertGreaterEqual(len(g['window']['folds']), 2)
-    # KPIs use real time despite folds (Open to live == 12000)!
+    # KPIs use real time despite folds (Open to live == 12000), using Gantt v2 model!
+    self.assertEqual(g['schema_version'], 2)
+    self.assertEqual(g['view']['preset'], 'coding')
+    self.assertEqual(g['window']['fold_min_sec'], 3600)
     kmap = {k['key']: k for k in g['kpis']}
     self.assertEqual(kmap['open_to_live']['value_sec'], 12000)
     self.assertGreater(kmap['open_to_live']['idle_sec'], 0)
-    self.assertEqual(kmap['open_to_gate']['from_ts'], base)
-    self.assertIn('→', kmap['open_to_gate']['sub'])
+    self.assertNotIn('open_to_gate', kmap)
+    self.assertNotIn('hold_to_pass', kmap)
+    self.assertEqual(kmap['creation_work']['label'], 'Build time')
+    self.assertGreater(kmap['creation_work']['value_sec'], 0)
+    self.assertIn('turn', kmap['creation_work']['sub'])
     self.assertIn('Deploy', kmap['gate_to_live']['sub'])
     self.assertIn('v1.4.0', kmap['gate_to_live']['sub'])
-    self.assertEqual(kmap['hold_to_pass']['text'], 'No holds')
+    self.assertNotIn('No holds', json.dumps(g))
     # Live pill includes tag!
     live_m = next(m for m in g['markers'] if m['kind'] == 'live')
     self.assertEqual(live_m['text'], 'Live · v1.4.0')
@@ -781,9 +787,10 @@ class TimelineTests(ServerCase):
     })
 
     ot = self.api(o, 'GET', f'tasks/{tid}/timeline')
+    self.assertEqual(ot['gantt']['schema_version'], 2)
     okpis = {k['key']: k for k in ot['gantt']['kpis']}
-    self.assertIsNone(okpis['hold_to_pass'].get('text'))  # owner sees the internal hold!
-    self.assertIn('Code review', okpis['hold_to_pass']['sub'])
+    self.assertIn('review_time', okpis)  # owner sees the internal hold!
+    self.assertIn('1 hold', okpis['review_time']['sub'])
     self.assertEqual(next(m['text'] for m in ot['gantt']['markers'] if m['kind'] == 'live'), 'Live · rel-secret-194')
     self.assertEqual(okpis['gate_to_live'].get('rel_ref'), 'rel-secret-194')
 
@@ -795,13 +802,234 @@ class TimelineTests(ServerCase):
     # Guest sees hybrid bars from admitted task chat ONLY, ZERO internal holds, ZERO release tag/SHA!
     gt = self.api(guest, 'GET', f'tasks/{tid}/timeline')
     self.assertEqual(gt['gantt']['data_source'], 'hybrid')
+    self.assertEqual(gt['gantt']['schema_version'], 2)
     gkpis = {k['key']: k for k in gt['gantt']['kpis']}
-    self.assertEqual(gkpis['hold_to_pass'].get('text'), 'No holds')
+    self.assertNotIn('hold_to_pass', gkpis)
+    self.assertNotIn('review_time', gkpis)
     self.assertIsNone(gkpis['gate_to_live'].get('rel_ref'))
     self.assertEqual(next(m['text'] for m in gt['gantt']['markers'] if m['kind'] == 'live'), 'Live')
     gt_dump = json.dumps(gt['gantt'])
     self.assertNotIn('rel-secret-194', gt_dump)
     self.assertNotIn('deadbeef', gt_dump)
+    self.assertNotIn('No holds', gt_dump)
+    for ln in gt['gantt']['lanes']:
+      for p in ln['people']:
+        self.assertTrue(set(p.keys()) <= {'id', 'display_name', 'handle', 'kind', 'avatar'})
+
+  def test_gantt_v2_multi_domain_presets_and_adaptive_folds(self):
+    b = 1700000000.0
+    principals = {
+      1: {'id': 1, 'kind': 'human', 'display_name': 'Owner', 'handle': 'owner'},
+      2: {'id': 2, 'kind': 'agent', 'display_name': 'Worker', 'handle': 'worker'},
+    }
+
+    def run_case(title, project_name, duration_sec, turns, stage='build'):
+      msgs = [{'id': 1, 'sender_id': 1, 'created_at': b, 'body': title, 'reply_to_id': None}]
+      delivs = []
+      entries = []
+      mid = 2
+      did = 1
+      eid = 1
+      for t0, t1 in turns:
+        req_id = mid
+        rep_id = mid + 1
+        mid += 2
+        msgs.append({'id': req_id, 'sender_id': 1, 'created_at': b + t0, 'body': f'step {eid}', 'reply_to_id': None})
+        msgs.append({'id': rep_id, 'sender_id': 2, 'created_at': b + t1, 'body': f'done {eid}', 'reply_to_id': req_id})
+        delivs.append({'id': did, 'message_id': req_id, 'recipient_id': 2, 'created_at': b + t0, 'claimed_at': b + t0 + 10, 'delivered_at': b + t0 + 15})
+        did += 1
+        entries.append({
+          'id': eid, 'task_id': 1, 'kind': 'comment', 'stage': stage, 'verdict': None,
+          'summary': f'Update {eid}', 'created_at': b + t1, 'actor_principal_id': 2, 'source_message_id': rep_id,
+        })
+        eid += 1
+      end_ts = b + duration_sec
+      return compute_gantt_timeline(
+        task={
+          'id': 1, 'project_id': 1, 'project_name': project_name, 'title': title,
+          'status': 'done', 'created_at': b, 'completed_at': end_ts, 'updated_at': end_ts,
+          'created_by_principal_id': 1,
+        },
+        origin=msgs[0], entries=entries, metrics=[], now=end_ts,
+        messages=msgs, deliveries=delivs, principals=principals,
+      )
+
+    # 1. Writing preset (4 days -> 10800s threshold): 2h gap does NOT fold; 14400s+ tail folds.
+    g_w1 = run_case('Write research paper draft', 'Papers', 4 * 86400, [(0, 300), (7500, 7800), (4 * 86400 - 300, 4 * 86400)])
+    self.assertEqual(g_w1['schema_version'], 2)
+    self.assertEqual(g_w1['view']['preset'], 'writing')
+    self.assertEqual(g_w1['view']['stage_labels']['build'], 'Draft')
+    self.assertEqual(g_w1['view']['stage_labels']['review'], 'Peer review')
+    self.assertEqual(g_w1['window']['fold_min_sec'], 10800)
+    self.assertEqual(len(g_w1['window']['folds']), 1)
+    self.assertEqual(g_w1['status_badge'], {'tone': 'done', 'text': 'Done'})
+    self.assertEqual({m['kind'] for m in g_w1['markers']}, {'open', 'done'})
+    wk1 = {k['key']: k for k in g_w1['kpis']}
+    self.assertIn('open_to_done', wk1)
+    self.assertNotIn('gate_to_live', wk1)
+    self.assertEqual(wk1['creation_work']['label'], 'Draft time')
+    self.assertEqual(g_w1['lanes'][0]['label'], 'Draft')
+    dump_w1 = json.dumps(g_w1)
+    self.assertNotIn('Shipped', dump_w1)
+    self.assertNotIn('No holds', dump_w1)
+    self.assertNotIn('No gate recorded', dump_w1)
+
+    # Writing preset boundary check: 7200s (< 10800) does NOT fold, 14400s (>= 10800) DOES fold.
+    g_w2 = run_case('Write research paper draft', 'Papers', 4 * 86400, [(0, 300), (7500, 7800), (22200, 22500)])
+    self.assertEqual(g_w2['window']['fold_min_sec'], 10800)
+    self.assertFalse(any(f['start'] < b + 7500 for f in g_w2['window']['folds']))
+    self.assertTrue(any(abs(f['start'] - (b + 7800)) < 5 and abs(f['end'] - (b + 22200)) < 5 for f in g_w2['window']['folds']))
+
+    # 2. Slides preset
+    g_sl = run_case('Build HPT lecture slides', 'Teaching', 3600, [(0, 300)])
+    self.assertEqual(g_sl['view']['preset'], 'slides')
+    sl_k = {k['key']: k for k in g_sl['kpis']}
+    self.assertEqual(sl_k['creation_work']['label'], 'Authoring time')
+    self.assertEqual(g_sl['status_badge'], {'tone': 'done', 'text': 'Done'})
+
+    # 3. Study preset (> 7d -> 43200s threshold): 6h gap (21600s) must NOT fold.
+    g_st = run_case('Deep research survey', 'Knowledge', 10 * 86400, [(0, 300), (21900, 22200), (10 * 86400 - 300, 10 * 86400)])
+    self.assertEqual(g_st['view']['preset'], 'study')
+    self.assertEqual(g_st['window']['fold_min_sec'], 43200)
+    self.assertEqual(len(g_st['window']['folds']), 1)
+    self.assertGreaterEqual(g_st['window']['folds'][0]['start'], b + 22200 - 1)
+    st_k = {k['key']: k for k in g_st['kpis']}
+    self.assertEqual(st_k['creation_work']['label'], 'Research time')
+
+    # 4. Ops preset
+    g_ops = run_case('Server outage runbook', 'Infra', 3600, [(0, 300)])
+    self.assertEqual(g_ops['view']['preset'], 'ops')
+    self.assertEqual({k['key']: k for k in g_ops['kpis']}['creation_work']['label'], 'Execution time')
+
+    # A bare release or QA stage must not turn a manuscript into a shipped coding task (John, 7818da68).
+    for bare_stage in ('release', 'qa'):
+      g_bare = run_case('Write manuscript', 'Papers', 3600, [(0, 300)], stage=bare_stage)
+      self.assertEqual(g_bare['view']['preset'], 'writing', bare_stage)
+      self.assertEqual(g_bare['status_badge'], {'tone': 'done', 'text': 'Done'}, bare_stage)
+      dump_bare = json.dumps(g_bare)
+      self.assertNotIn('Shipped', dump_bare)
+      self.assertNotIn('Release gate', dump_bare)
+      self.assertNotIn('Live', dump_bare)
+      self.assertNotIn('gate_to_live', {k['key'] for k in g_bare['kpis']})
+    g_code = run_case('Fix server bug', 'Backend', 3600, [(0, 300)], stage='release')
+    self.assertEqual(g_code['view']['preset'], 'coding')
+    self.assertIn('Release gate', {m['text'] for m in g_code['markers']})
+
+    # Idle time is clamped to the headline span: a message days after completion adds no idle to 'Open to done'.
+    g_tail = run_case('Coordinate team trip', 'General', 3600, [(0, 300), (3 * 86400, 3 * 86400 + 300)])
+    tail_k = {k['key']: k for k in g_tail['kpis']}
+    self.assertTrue(g_tail['window']['folds'] and g_tail['window']['folds'][-1]['end'] > b + 3600)  # a real late fold exists
+    self.assertEqual(tail_k['open_to_done']['value_sec'], 3600)
+    self.assertLessEqual(tail_k['open_to_done']['idle_sec'], tail_k['open_to_done']['value_sec'])
+
+    # 5. Generic preset
+    g_gen = run_case('Coordinate team trip', 'General', 3600, [(0, 300)])
+    self.assertEqual(g_gen['view']['preset'], 'generic')
+    self.assertEqual({k['key']: k for k in g_gen['kpis']}['creation_work']['label'], 'Work time')
+
+  def test_gantt_v2_domain_cue_beats_a_bare_qa_stage(self):
+    from lyra_server import timeline as T
+    ms = T._detect_timeline_view
+    # A manuscript that has a QA/check step stays a writing timeline (review of a9451e75, P2).
+    self.assertEqual(ms({'title': 'Write manuscript'}, [{'stage': 'qa'}], [], False), 'writing')
+    self.assertEqual(ms({'title': 'Build HPT lecture slides'}, [{'stage': 'release'}], [], False), 'slides')
+    # Hard shipping evidence still means coding, whatever the words say.
+    self.assertEqual(ms({'title': 'Write manuscript'}, [{'artifact_refs': {'commit': 'abc1234'}}], [], False), 'coding')
+    self.assertEqual(ms({'title': 'Write manuscript'}, [{'verdict': 'shipped'}], [], False), 'coding')
+    self.assertEqual(ms({'title': 'Write manuscript'}, [], [], True), 'coding')
+    # No domain words: a QA or release stage is a weak coding hint, otherwise generic.
+    self.assertEqual(ms({'title': 'Coordinate team trip'}, [{'stage': 'qa'}], [], False), 'coding')
+    self.assertEqual(ms({'title': 'Coordinate team trip'}, [], [], False), 'generic')
+
+  def test_gantt_v2_worker_metadata_cache_invalidation_and_guest_redaction(self):
+    clear_gantt_cache()
+    o = self.owner()
+    proj, _pm, dev, qa = self._setup_project(o, 'wmeta')
+    guest = self._enroll_guest(o, 'g_wmeta', project_ids=[proj['id']])
+    task = self.api(o, 'POST', f"projects/{proj['id']}/tasks", {
+      'title': 'Fix build bug',
+      'assignee_ids': [dev.pid, qa.pid],
+    })['task']
+    tid = task['id']
+    tcid = task['conversation_id']
+
+    def claim_and_reply(agent, msg_id, body):
+      cl = self.api(agent, 'POST', 'deliveries/claim?wait=0')
+      self.api(agent, 'POST', f"deliveries/{cl['lease_id']}/delivered")
+      self.clock.advance(45)
+      return self.api(agent, 'POST', f'conversations/{tcid}/messages', {'body': body, 'reply_to_id': msg_id})['message']
+
+    m1 = self.api(o, 'POST', f'conversations/{tcid}/messages', {'body': f'@{dev.handle} implement fix'})['message']
+    r1 = claim_and_reply(dev, m1['id'], 'Implemented fix')
+    self.api(dev, 'POST', f'tasks/{tid}/history', {'stage': 'build', 'summary': 'Built', 'source_message_id': r1['id']})
+
+    m2 = self.api(o, 'POST', f'conversations/{tcid}/messages', {'body': f'@{qa.handle} verify fix'})['message']
+    r2 = claim_and_reply(qa, m2['id'], 'Verified **PASS**')
+    self.api(qa, 'POST', f'tasks/{tid}/history', {'stage': 'review', 'verdict': 'approved', 'summary': 'Reviewed', 'source_message_id': r2['id']})
+
+    now = self.clock()
+    with self.app.db.tx() as c:
+      pool_id = c.execute(
+        "INSERT INTO pools(provider, label, reporter_principal_id, created_at) VALUES ('openai', 'Pool Q', ?, ?)",
+        (qa.pid, now),
+      ).lastrowid
+      c.execute('UPDATE principals SET pool_id=? WHERE id=?', (pool_id, qa.pid))
+      # dev: presence.status overrides agent_model_config
+      c.execute(
+        "INSERT OR REPLACE INTO presence(principal_id, provider, status, online, last_checkin_at) VALUES (?, 'anthropic', ?, 1, ?)",
+        (dev.pid, json.dumps({'model': 'claude-opus-4-6', 'effort': 'high'}), now),
+      )
+      c.execute(
+        "INSERT OR REPLACE INTO agent_model_config(principal_id, request_id, desired_model, desired_effort, "
+        "apply_when, status, requested_at, updated_at, confirmed_model, confirmed_effort, applied_model, applied_effort) "
+        "VALUES (?, 'mc_dev', 'claude-sonnet-4-6', 'medium', 'turn_end', 'applied', ?, ?, 'claude-sonnet-4-6', 'medium', 'claude-haiku-4-5', 'low')",
+        (dev.pid, now, now),
+      )
+      # qa: pools.provider fallback + confirmed_model precedence without effort
+      c.execute(
+        "INSERT OR REPLACE INTO presence(principal_id, provider, status, online, last_checkin_at) VALUES (?, NULL, '{}', 1, ?)",
+        (qa.pid, now),
+      )
+      c.execute(
+        "INSERT OR REPLACE INTO agent_model_config(principal_id, request_id, desired_model, desired_effort, "
+        "apply_when, status, requested_at, updated_at, confirmed_model, confirmed_effort, applied_model, applied_effort) "
+        "VALUES (?, 'mc_qa', 'gpt-5.4', NULL, 'turn_end', 'applied', ?, ?, 'gpt-5.4', NULL, 'gpt-5.3', 'low')",
+        (qa.pid, now, now),
+      )
+
+    ot1 = self.api(o, 'GET', f'tasks/{tid}/timeline')
+    by_id1 = {p['id']: p for ln in ot1['gantt']['lanes'] for p in ln['people']}
+    self.assertEqual((by_id1[dev.pid].get('provider'), by_id1[dev.pid].get('model'), by_id1[dev.pid].get('effort')),
+                     ('anthropic', 'claude-opus-4-6', 'high'))
+    self.assertEqual((by_id1[qa.pid].get('provider'), by_id1[qa.pid].get('model'), by_id1[qa.pid].get('effort')),
+                     ('openai', 'gpt-5.4', None))
+    owner_pid = task['created_by_principal_id']
+    self.assertIn(owner_pid, by_id1)
+    self.assertTrue(all(k not in by_id1[owner_pid] for k in ('provider', 'model', 'effort')))
+    span_actors = [sp.get('actor_id') for ln in ot1['gantt']['lanes'] for sp in ln['spans']]
+    self.assertIn(dev.pid, span_actors)
+    self.assertIn(qa.pid, span_actors)
+
+    # Updating presence.status or confirmed_model must bust the timeline cache immediately.
+    with self.app.db.tx() as c:
+      c.execute(
+        'UPDATE presence SET status=? WHERE principal_id=?',
+        (json.dumps({'model': 'claude-sonnet-4-7', 'effort': 'medium'}), dev.pid),
+      )
+      c.execute(
+        "UPDATE agent_model_config SET confirmed_model='gpt-5.5', confirmed_effort='high' WHERE principal_id=?",
+        (qa.pid,),
+      )
+    ot2 = self.api(o, 'GET', f'tasks/{tid}/timeline')
+    by_id2 = {p['id']: p for ln in ot2['gantt']['lanes'] for p in ln['people']}
+    self.assertEqual((by_id2[dev.pid].get('model'), by_id2[dev.pid].get('effort')), ('claude-sonnet-4-7', 'medium'))
+    self.assertEqual((by_id2[qa.pid].get('model'), by_id2[qa.pid].get('effort')), ('gpt-5.5', 'high'))
+
+    # Guest response strips all worker metadata and never leaks provider/model/effort.
+    gt = self.api(guest, 'GET', f'tasks/{tid}/timeline')
+    gt_dump = json.dumps(gt['gantt'])
+    for leak in ('anthropic', 'openai', 'claude-sonnet-4-7', 'claude-opus-4-6', 'gpt-5.5', 'gpt-5.4', 'effort'):
+      self.assertNotIn(leak, gt_dump)
     for ln in gt['gantt']['lanes']:
       for p in ln['people']:
         self.assertTrue(set(p.keys()) <= {'id', 'display_name', 'handle', 'kind', 'avatar'})

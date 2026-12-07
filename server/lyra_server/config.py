@@ -134,6 +134,20 @@ class Settings:
   backup_keep: int = 14
   login_max_failures: int = 5
   login_window_sec: int = 900
+  mcp_access_token_ttl_sec: int = 3600
+  mcp_refresh_token_ttl_sec: int = 30 * 86400
+  mcp_auth_code_ttl_sec: int = 60
+  mcp_pending_auth_ttl_sec: int = 600
+  mcp_refresh_grace_sec: int = 60
+  mcp_client_unconsented_ttl_sec: int = 86400
+  mcp_max_waiters_per_seat: int = 1
+  mcp_max_waiters_total: int = 32
+  mcp_dcr_max_per_ip: int = 20
+  mcp_dcr_window_sec: int = 3600
+  mcp_pending_max_per_ip: int = 30
+  mcp_pending_window_sec: int = 600
+  mcp_token_max_failures: int = 20
+  mcp_token_window_sec: int = 900
   extra: dict = field(default_factory=dict)
 
   # --- derived -------------------------------------------------------------
@@ -261,6 +275,17 @@ def validate(s):
     problems.append('WIP thresholds must be nonnegative')
   if not 0 <= s.quota_spill_pct <= s.quota_hard_pct <= 100:
     problems.append('quota thresholds must satisfy 0 <= spill <= hard <= 100')
+  if min(
+      s.mcp_access_token_ttl_sec, s.mcp_refresh_token_ttl_sec, s.mcp_auth_code_ttl_sec,
+      s.mcp_pending_auth_ttl_sec, s.mcp_refresh_grace_sec, s.mcp_client_unconsented_ttl_sec,
+      s.mcp_max_waiters_per_seat, s.mcp_max_waiters_total,
+      s.mcp_dcr_max_per_ip, s.mcp_dcr_window_sec,
+      s.mcp_pending_max_per_ip, s.mcp_pending_window_sec,
+      s.mcp_token_max_failures, s.mcp_token_window_sec,
+  ) <= 0:
+    problems.append('MCP/OAuth TTLs and caps must be positive')
+  if s.mcp_auth_code_ttl_sec > 60:
+    problems.append('LYRA_MCP_AUTH_CODE_TTL_SEC must not exceed 60')
   if not hasattr(hashlib, 'scrypt'):
     problems.append(
       "Python's hashlib lacks scrypt (common with Apple's LibreSSL /usr/bin/python3 on macOS); "

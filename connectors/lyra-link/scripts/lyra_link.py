@@ -321,14 +321,14 @@ def main(argv=None):
   s.add_argument('--to', required=True)
   s.add_argument('--stdin', action='store_true')
   s.add_argument('--image', '--file', dest='attachments', action=AttachmentArgument, metavar='PATH')
-  s.add_argument('--mode', choices=('queue', 'jump'), default='queue')
+  s.add_argument('--mode', choices=('queue', 'jump', 'steer'), default='queue')
 
   r = sub.add_parser('reply', help='reply to a message')
   r.add_argument('handle', nargs='?')
   r.add_argument('--to', required=True, type=int)
   r.add_argument('--stdin', action='store_true')
   r.add_argument('--image', '--file', dest='attachments', action=AttachmentArgument, metavar='PATH')
-  r.add_argument('--mode', choices=('queue', 'jump'))
+  r.add_argument('--mode', choices=('queue', 'jump', 'steer'))
 
   ao = sub.add_parser('ask-owner', help='send evidence and an owner-only question card as one message')
   ao.add_argument('handle', nargs='?')

@@ -70,6 +70,8 @@ class AcpSession:
     self.last_update = None
     self._chunks = None
     self._usage = {}
+    self._live_context_tokens = None
+    self._saw_usage_update = False
     self._launch = None
     self._failures = 0
     self._active = False
@@ -122,6 +124,8 @@ class AcpSession:
     self._opening_mode = {}
     self._replaying_history = False
     self._tool_calls = {}
+    self._live_context_tokens = None
+    self._saw_usage_update = False
     self._config_options_seq = 0
     self._mode_seq = 0
     self.connection = await Connection.open(command, self.workspace, log_path, self._notification, self._request,
@@ -377,10 +381,12 @@ class AcpSession:
       return
     if not self.session_id or sid != self.session_id:
       return
+    self._note_live_context(params)
     if kind not in KNOWN_UPDATES:
       self.unknown_updates[kind] += 1
       return
     if kind == 'usage_update':
+      self._saw_usage_update = True
       if self._replaying_history or self._compacting:
         return
       for event in normalize(update, self.workspace):
@@ -417,6 +423,35 @@ class AcpSession:
         self._usage = event['usage']
       self.on_event(event)
 
+  def _context_window(self):
+    model_id = self._active_model_id()
+    for entry in self.models.get('availableModels') or []:
+      if not isinstance(entry, dict) or entry.get('modelId') != model_id:
+        continue
+      entry_meta = entry.get('_meta')
+      if isinstance(entry_meta, dict):
+        size = entry_meta.get('totalContextTokens')
+        if type(size) is int and size > 0:
+          return size
+      break
+    return None
+
+  def _note_live_context(self, params):
+    # Grok puts the current window occupancy on every session/update. The prompt
+    # result's usage.totalTokens is the sum of every API call in the turn.
+    if self._replaying_history or self._compacting or not self._active or self._saw_usage_update:
+      return
+    meta = params.get('_meta') if isinstance(params, dict) else None
+    if not isinstance(meta, dict):
+      return
+    used = meta.get('totalTokens')
+    if type(used) is not int or used <= 0 or used == self._live_context_tokens:
+      return
+    self._live_context_tokens = used
+    size = self._context_window()
+    self._usage = {'used': used, **({'size': size} if size is not None else {})}
+    self.on_event({'kind': 'usage', 'usage': self._usage})
+
   def _note_prompt_usage(self, result):
     if self._usage or not isinstance(result, dict):
       return
@@ -429,17 +464,8 @@ class AcpSession:
     used = usage.get('totalTokens')
     if type(used) is not int or used <= 0:
       return
-    model_id = self._active_model_id()
-    size = None
-    for entry in self.models.get('availableModels') or []:
-      if not isinstance(entry, dict) or entry.get('modelId') != model_id:
-        continue
-      entry_meta = entry.get('_meta')
-      if isinstance(entry_meta, dict):
-        size = entry_meta.get('totalContextTokens')
-      break
-    valid_size = size if type(size) is int and size > 0 else None
-    self._usage = {'used': used, **({'size': valid_size} if valid_size is not None else {})}
+    size = self._context_window()
+    self._usage = {'used': used, **({'size': size} if size is not None else {})}
     self.on_event({'kind': 'usage', 'usage': self._usage})
 
   def _finish(self, reason):
@@ -585,6 +611,8 @@ class AcpSession:
     self._chunks = []
     self._thought = ThoughtHeadline()
     self._usage = {}
+    self._live_context_tokens = None
+    self._saw_usage_update = False
     stop = self._local_stop = asyncio.Event()
     try:
       self.on_event({'kind': 'turn.started'})
@@ -679,6 +707,13 @@ class AcpSession:
   @property
   def stalled(self):
     return self._active and time.monotonic() - self.last_update >= 600
+
+  def local_activity(self):
+    if self._compacting:
+      return {'kind': 'compacting', 'summary': 'Compacting context'}
+    if self._active:
+      return {'kind': 'local_turn', 'summary': 'Running local ACP turn'}
+    return None
 
   async def _disconnect(self):
     self._tool_calls = {}

@@ -111,7 +111,10 @@ class FakeAgent:
       if item.get('crash'):
         sys.exit(1)
       update = item['update'] if 'update' in item else item
-      self.send({'method': 'session/update', 'params': {'sessionId': self.sid, 'update': update}})
+      params = {'sessionId': self.sid, 'update': update}
+      if isinstance(item.get('meta'), dict):
+        params['_meta'] = item['meta']
+      self.send({'method': 'session/update', 'params': params})
 
   def finish(self, reason):
     payload = {'stopReason': reason}
@@ -200,8 +203,10 @@ class FakeAgent:
   def advance(self):
     for step in self.steps:
       if 'update' in step:
-        self.send({'method': 'session/update', 'params': {
-          'sessionId': self.sid, 'update': step['update']}}, split=step.get('split', False))
+        params = {'sessionId': self.sid, 'update': step['update']}
+        if isinstance(step.get('meta'), dict):
+          params['_meta'] = step['meta']
+        self.send({'method': 'session/update', 'params': params}, split=step.get('split', False))
       elif 'permission' in step:
         self.sequence += 1
         self.permission_id = 'permission-' + str(self.sequence)

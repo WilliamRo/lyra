@@ -21,7 +21,7 @@ AUTHORIZATION = re.compile(r'(?i)\b(?:bearer|basic)\s+([a-z0-9+/_.=~-]{8,})')
 FLAG = re.compile(rf'(?i)(?<!\w)--?(?:token|password|passwd|pass|secret|api-?key|access-key|auth)(?:\s+|=)({VALUE})')
 CREDENTIAL_SHAPE = re.compile(
   r'(?i)(?<![a-z0-9])(?:(?:sk-|sk_live_|gh[po]_|github_pat_|xox[a-z]-)[a-z0-9_./+=-]*|AKIA[a-z0-9]{16}|AIza[a-z0-9_-]{35})'
-  r'|eyJ[a-z0-9_-]*\.[a-z0-9_-]+\.[a-z0-9_-]+|-----BEGIN')
+  r'|(?<![a-z0-9_-])eyJ[a-z0-9_-]*\.[a-z0-9_-]+\.[a-z0-9_-]+|-----BEGIN')
 RUN = re.compile(r'[A-Za-z0-9_+/=-]{24,}')
 LDH = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
 IDNA_DOTS = str.maketrans({'。': '.', '．': '.', '｡': '.'})

@@ -1,9 +1,10 @@
-// Lyra task-gantt.js: Interactive Visual Execution Gantt Timeline & standalone SVG export.
+// Lyra task-gantt.js: Interactive Visual Execution Gantt Timeline v2 & standalone SVG export.
 // Lazy-loaded on first Task History dialog open. Zero HTML sinks, zero inline style attributes.
 (function (root) {
   'use strict';
 
   var SVG_NS = 'http://www.w3.org/2000/svg';
+  var MAX_ZOOM = 24;
   var VALID_STAGES = {
     intake: 1, spec: 1, build: 1, review: 1, qa: 1, release: 1, blocked: 1, other: 1,
   };
@@ -18,15 +19,113 @@
     other: 'Other',
   };
   var VERDICT_CHIPS = {
-    changes_requested: { text: 'HOLD', tone: 'hold' },
-    failed: { text: 'HOLD', tone: 'hold' },
-    approved: { text: 'PASS', tone: 'pass' },
-    passed: { text: 'PASS', tone: 'pass' },
-    blocked: { text: 'BLOCKED', tone: 'blocked' },
-    rolled_back: { text: 'ROLLED BACK', tone: 'hold' },
+    changes_requested: { text: 'HOLD', tone: 'hold', priority: 2 },
+    failed: { text: 'HOLD', tone: 'hold', priority: 2 },
+    blocked: { text: 'BLOCKED', tone: 'blocked', priority: 3 },
+    rolled_back: { text: 'ROLLED BACK', tone: 'hold', priority: 2 },
+    approved: { text: 'PASS', tone: 'pass', priority: 1 },
+    passed: { text: 'PASS', tone: 'pass', priority: 1 },
   };
-  var TICK_STEPS = [300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400];
-  var DEFAULT_FOOTNOTE = "Bars run from handoff to the agent's reply in the task chat. Stages can overlap. Gaps over 60 min are folded.";
+  var TICK_STEPS = [10, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400, 172800, 604800];
+  var AVATAR_PALETTE = [
+    '#3f37c9', '#0f6e66', '#b4233c', '#08704f', '#1d4fd8',
+    '#7b2cbf', '#8a4b08', '#475569', '#be185d', '#0b6584',
+  ];
+
+  // Canonical M4 editorial palette tokens synced 1:1 with task-gantt.css (--tg-*).
+  var PALETTE_TOKENS = {
+    light: {
+      bg: '#ffffff',
+      card: '#ffffff',
+      surface: '#f6f7f9',
+      rulerBg: '#eef0f3',
+      text: '#1f2328',
+      muted: '#5f6368',
+      line: '#e3e5e8',
+      lineStrong: '#cdd1d6',
+      grid: '#eef0f3',
+      barText: '#ffffff',
+      foldBg: '#e9ebef',
+      foldStripe: '#cbd5e1',
+      wait: '#64748b',
+      scrubber: '#5b636e',
+      scrubberBg: '#1f2328',
+      scrubberFg: '#ffffff',
+      stages: {
+        intake: '#6b7078',
+        spec: '#6d5a8c',
+        build: '#3d5f8a',
+        review: '#2f6f7e',
+        qa: '#4a6f4f',
+        release: '#85562e',
+        blocked: '#9b3d3a',
+        other: '#6b7078',
+      },
+      edges: null,
+      chips: {
+        pass: { bg: '#eef5f0', stroke: '#9ec2aa', text: '#235c38' },
+        hold: { bg: '#faf3e6', stroke: '#d4b078', text: '#8a5410' },
+        blocked: { bg: '#faeeed', stroke: '#d69b96', text: '#8f2e28' },
+      },
+      markers: {
+        open: '#5b636e',
+        gate: '#9a6522',
+        live: '#2c6b64',
+        done: '#2c6b64',
+        now: '#335c85',
+      },
+    },
+    dark: {
+      bg: '#202124',
+      card: '#202124',
+      surface: '#121316',
+      rulerBg: '#18191c',
+      text: '#e8eaed',
+      muted: '#9aa0a6',
+      line: '#2f3136',
+      lineStrong: '#3c4043',
+      grid: '#26282c',
+      barText: '#f1f3f5',
+      foldBg: '#1b1c1f',
+      foldStripe: '#2e3239',
+      wait: '#9aa0a6',
+      scrubber: '#9aa1ab',
+      scrubberBg: '#e8eaed',
+      scrubberFg: '#121316',
+      stages: {
+        intake: '#4b5563',
+        spec: '#5e5082',
+        build: '#38618c',
+        review: '#2c6a78',
+        qa: '#38664f',
+        release: '#7a4e2d',
+        blocked: '#8f3b35',
+        other: '#575551',
+      },
+      edges: {
+        intake: '#a0a6af',
+        spec: '#b9a8d6',
+        build: '#8fb0d9',
+        review: '#7fb8c4',
+        qa: '#9bc09f',
+        release: '#d4a97c',
+        blocked: '#dc8f8a',
+        other: '#a0a6af',
+      },
+      chips: {
+        pass: { bg: '#1f2e25', stroke: '#436b52', text: '#9ad0ad' },
+        hold: { bg: '#30281b', stroke: '#785c32', text: '#e2bc7d' },
+        blocked: { bg: '#331f1e', stroke: '#7d403b', text: '#e89c96' },
+      },
+      markers: {
+        open: '#9aa1ab',
+        gate: '#c99a54',
+        live: '#64aba2',
+        done: '#64aba2',
+        now: '#7da6cf',
+      },
+    },
+  };
 
   function pad2(n) {
     return n < 10 ? '0' + n : String(n);
@@ -36,8 +135,37 @@
     return VALID_STAGES[stage] ? stage : 'other';
   }
 
-  function stageLabel(stage) {
-    return STAGE_LABELS[stage] || STAGE_LABELS.other;
+  function stageLabel(stage, gantt) {
+    var s = normStage(stage);
+    var map = gantt && gantt.view && gantt.view.stage_labels;
+    if (map && map[s]) return String(map[s]);
+    return STAGE_LABELS[s] || STAGE_LABELS.other;
+  }
+
+  function providerLabel(key) {
+    if (!key) return '';
+    if (root.LyraBrand && typeof root.LyraBrand.providerName === 'function') {
+      return root.LyraBrand.providerName(key);
+    }
+    var s = String(key);
+    return s.charAt(0).toUpperCase() + s.slice(1);
+  }
+
+  function formatWorkerTooltip(person, opts) {
+    if (!person) return '';
+    var parts = [];
+    var name = person.display_name || person.handle || '';
+    if (name) parts.push(name);
+    if (person.kind === 'human' || person.kind === 'owner' || person.kind === 'guest') {
+      return parts.join(' · ');
+    }
+    var pName = person.provider
+      ? ((opts && opts.providerName) ? opts.providerName(person.provider) : providerLabel(person.provider))
+      : '';
+    if (pName) parts.push(pName);
+    if (person.model) parts.push(String(person.model));
+    if (person.effort) parts.push('effort ' + String(person.effort));
+    return parts.join(' · ');
   }
 
   function verdictChipMeta(verdict) {
@@ -59,6 +187,11 @@
     return remH ? days + 'd ' + remH + 'h' : days + 'd';
   }
 
+  function formatElapsed(sec) {
+    if (sec == null || !isFinite(Number(sec))) return '';
+    return '+' + formatDuration(sec);
+  }
+
   function dayIndex(ts, useUtc) {
     var d = new Date(Number(ts) * 1000);
     if (useUtc) {
@@ -75,14 +208,24 @@
     return pad2(hh) + ':' + pad2(mm);
   }
 
-  function formatTickLabel(ts, stepSec, useUtc) {
+  function formatTickLabel(ts, stepSec, useUtc, multiDay) {
     var d = new Date(Number(ts) * 1000);
+    var monNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    var mon = useUtc ? d.getUTCMonth() : d.getMonth();
+    var day = useUtc ? d.getUTCDate() : d.getDate();
+    var hh = useUtc ? d.getUTCHours() : d.getHours();
+    var mm = useUtc ? d.getUTCMinutes() : d.getMinutes();
+    var ss = useUtc ? d.getUTCSeconds() : d.getSeconds();
     if (stepSec >= 86400) {
-      var mon = (useUtc ? d.getUTCMonth() : d.getMonth()) + 1;
-      var day = useUtc ? d.getUTCDate() : d.getDate();
-      return pad2(mon) + '/' + pad2(day);
+      return day + ' ' + monNames[mon];
     }
-    return formatShortTime(ts, useUtc);
+    if (stepSec < 60) {
+      return pad2(hh) + ':' + pad2(mm) + ':' + pad2(ss);
+    }
+    if (multiDay && hh === 0 && mm === 0) {
+      return day + ' ' + monNames[mon] + ' · 00:00';
+    }
+    return pad2(hh) + ':' + pad2(mm);
   }
 
   function formatUtcOffset(ts, useUtc) {
@@ -133,12 +276,31 @@
     return totalSpans >= 3 ? 'timeline' : 'log';
   }
 
+  function computeMaxZoom(windowObj, viewportTrackW) {
+    var baseW = Math.max(240, Number(viewportTrackW) || 760);
+    var byCanvas = Math.max(1, Math.floor(32000 / baseW));
+    var wStart = windowObj && windowObj.start != null ? Number(windowObj.start) : 0;
+    var wEnd = windowObj && windowObj.end != null ? Number(windowObj.end) : wStart + 1;
+    var folds = (windowObj && Array.isArray(windowObj.folds)) ? windowObj.folds : [];
+    var foldSum = folds.reduce(function (acc, f) {
+      var s = Math.max(wStart, Number(f.start) || 0);
+      var e = Math.min(wEnd, Number(f.end) || 0);
+      return acc + Math.max(0, e - s);
+    }, 0);
+    var activeSec = Math.max(60, (wEnd - wStart) - foldSum);
+    // Target ~60px per 10s tick at top zoom when the task span warrants it.
+    var byTenSec = Math.max(4, Math.ceil((activeSec / 10) * 60 / baseW));
+    return Math.max(2, Math.min(MAX_ZOOM, byCanvas, byTenSec));
+  }
+
   // Maps window timestamps [start, end] onto pixel range [padL, trackW - padR],
-  // collapsing each idle fold into a fixed break width (26px desktop, 16px phone).
+  // keeping fixed compact fold breaks at 1x while gently uncompressing when zoomed,
+  // and exposes axis.fromX(px) for exact cursor-anchored zoom & hover scrubbing.
   function buildFoldAxis(windowObj, trackW, opts) {
     var cfg = opts || {};
     var width = Math.max(120, Number(trackW) || 760);
     var phone = !!cfg.phone;
+    var zoom = Math.max(1, Number(cfg.zoom) || 1);
     var padL = cfg.padL != null ? Number(cfg.padL) : (phone ? 8 : 12);
     var padR = cfg.padR != null ? Number(cfg.padR) : (phone ? 8 : 12);
     var wStart = windowObj && windowObj.start != null ? Number(windowObj.start) : 0;
@@ -156,7 +318,6 @@
       .filter(Boolean)
       .sort(function (a, b) { return a.start - b.start; });
 
-    // Merge overlapping folds if any.
     var folds = [];
     rawFolds.forEach(function (f) {
       if (folds.length && f.start <= folds[folds.length - 1].end) {
@@ -166,7 +327,10 @@
       }
     });
 
-    var foldPx = cfg.foldPx != null ? Number(cfg.foldPx) : (phone ? 16 : 26);
+    var baseFoldPx = cfg.foldPx != null ? Number(cfg.foldPx) : (phone ? 16 : 26);
+    var foldPx = zoom > 1
+      ? Math.min(72, Math.round(baseFoldPx * (1 + (zoom - 1) * 0.15)))
+      : baseFoldPx;
     if (folds.length > 0 && folds.length * foldPx > usableW * 0.55) {
       foldPx = Math.max(8, (usableW * 0.55) / folds.length);
     }
@@ -189,7 +353,6 @@
     var activePxTotal = Math.max(10, usableW - folds.length * foldPx);
     var pxPerSec = totalActiveSec > 0 ? activePxTotal / totalActiveSec : 0;
 
-    // Build piecewise layout blocks in chronological order.
     var pieces = [];
     var pxCur = padL;
     var tCur = wStart;
@@ -207,6 +370,7 @@
         x: pxCur,
         w: foldPx,
         label: formatDuration(f.end - f.start) + ' idle',
+        compactLabel: formatDuration(f.end - f.start),
         dayLabel: dDiff >= 1 ? (dDiff === 1 ? '+1 day' : '+' + dDiff + ' days') : null,
       });
       pxCur += foldPx;
@@ -221,7 +385,15 @@
     }
 
     var foldBoxes = pieces.filter(function (p) { return p.kind === 'fold'; }).map(function (p) {
-      return { start: p.start, end: p.end, x: p.x, width: p.w, label: p.label, dayLabel: p.dayLabel };
+      return {
+        start: p.start,
+        end: p.end,
+        x: p.x,
+        width: p.w,
+        label: p.label,
+        compactLabel: p.compactLabel,
+        dayLabel: p.dayLabel,
+      };
     });
 
     function toX(ts) {
@@ -245,8 +417,35 @@
       return padL + usableW;
     }
 
+    function fromX(px) {
+      var x = Number(px);
+      if (!isFinite(x) || x <= padL) return wStart;
+      if (x >= padL + usableW) return wEnd;
+      for (var i = 0; i < pieces.length; i += 1) {
+        var p = pieces[i];
+        var pEnd = p.x + p.w;
+        if (x <= pEnd || i === pieces.length - 1) {
+          if (p.w <= 0) return p.start;
+          var frac = Math.max(0, Math.min(1, (x - p.x) / p.w));
+          return p.start + frac * (p.end - p.start);
+        }
+      }
+      return wEnd;
+    }
+
+    function foldAtX(px) {
+      var x = Number(px);
+      for (var i = 0; i < foldBoxes.length; i += 1) {
+        var fb = foldBoxes[i];
+        if (x >= fb.x && x <= fb.x + fb.width) return fb;
+      }
+      return null;
+    }
+
     return {
       toX: toX,
+      fromX: fromX,
+      foldAtX: foldAtX,
       foldBoxes: foldBoxes,
       pieces: pieces,
       totalActiveSec: totalActiveSec,
@@ -256,6 +455,7 @@
       usableW: usableW,
       start: wStart,
       end: wEnd,
+      zoom: zoom,
     };
   }
 
@@ -263,20 +463,47 @@
     return Math.round(String(text || '').length * 6.2 + 16);
   }
 
-  // Computes ruler ticks at 15/30/60m or multi-hour/daily cadence, guaranteed >= 56px apart,
-  // skipping within 20px of any fold break and within 24px of Open/Gate/Live/Now marker pills.
+  function intervalsOverlap(a0, a1, b0, b1) {
+    return a0 < b1 && a1 > b0;
+  }
+
+  function isSlotFree(occupied, a0, a1, minX, maxX) {
+    if (a0 < minX || a1 > maxX) return false;
+    for (var i = 0; i < occupied.length; i += 1) {
+      if (intervalsOverlap(a0, a1, occupied[i][0], occupied[i][1])) return false;
+    }
+    return true;
+  }
+
+  function alignFirstTick(segStart, stepSec, useUtc) {
+    if (stepSec < 86400) {
+      return Math.ceil(segStart / stepSec) * stepSec;
+    }
+    // Calendar-midnight alignment for daily+ steps.
+    var d = new Date(Number(segStart) * 1000);
+    var dayStep = Math.max(1, Math.round(stepSec / 86400));
+    var mid = useUtc
+      ? Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) / 1000
+      : Math.floor(new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() / 1000);
+    while (mid < segStart) {
+      mid += 86400 * dayStep;
+    }
+    return mid;
+  }
+
+  // Computes per-segment ruler ticks at 10s..1w cadence, guaranteed >= minGapPx apart,
+  // clearing folds & markers cleanly (never exhausting a fixed iteration cap across large folds).
   function computeTicks(axis, windowObj, markers, opts) {
     var cfg = opts || {};
     var minGapPx = cfg.minGapPx != null ? Number(cfg.minGapPx) : (cfg.phone ? 52 : 56);
     var foldPad = cfg.foldClearancePx != null ? Number(cfg.foldClearancePx) : 20;
-    var markerPad = cfg.markerClearancePx != null ? Number(cfg.markerClearancePx) : 24;
+    var markerPad = cfg.markerClearancePx != null ? Number(cfg.markerClearancePx) : 20;
     var useUtc = !!cfg.utc;
 
     var wStart = windowObj && windowObj.start != null ? Number(windowObj.start) : axis.start;
     var wEnd = windowObj && windowObj.end != null ? Number(windowObj.end) : axis.end;
     if (wEnd <= wStart) return [];
 
-    // Estimate active seconds per pixel across un-folded segments so ticks appear richly in each segment.
     var activePieces = (axis.pieces || []).filter(function (p) { return p.kind === 'active' && p.w > 1; });
     var secPerPx = 60;
     if (axis.totalActiveSec > 0 && activePieces.length) {
@@ -293,52 +520,54 @@
       }
     }
 
-    var markerAnchors = (markers || []).map(function (m) {
+    var markerAnchors = cfg.skipMarkerClearance ? [] : (markers || []).map(function (m) {
       return axis.toX(m.at);
     });
-
+    var multiDay = dayIndex(wEnd, useUtc) > dayIndex(wStart, useUtc);
     var folds = axis.foldBoxes || [];
-    var firstTick = Math.ceil(wStart / step) * step;
+    var extraClear = cfg.occupied || [];
     var ticks = [];
-    var maxIter = 500;
     var lastX = -Infinity;
 
-    for (var t = firstTick, iter = 0; t <= wEnd && iter < maxIter; t += step, iter += 1) {
-      // Skip timestamps that sit strictly inside a fold interval.
-      var inFold = false;
-      for (var fi = 0; fi < folds.length; fi += 1) {
-        if (t > folds[fi].start && t < folds[fi].end) {
-          inFold = true;
-          break;
+    activePieces.forEach(function (seg) {
+      var s0 = Math.max(wStart, seg.start);
+      var s1 = Math.min(wEnd, seg.end);
+      if (s1 <= s0) return;
+      var t = alignFirstTick(s0, step, useUtc);
+      for (var iter = 0; t <= s1 && iter < 600; t += step, iter += 1) {
+        var x = axis.toX(t);
+        if (x < axis.padL + 10 || x > axis.trackW - axis.padR - 10) continue;
+        if (x - lastX < minGapPx) continue;
+
+        var nearFold = false;
+        for (var fj = 0; fj < folds.length; fj += 1) {
+          if (x >= folds[fj].x - foldPad && x <= folds[fj].x + folds[fj].width + foldPad) {
+            nearFold = true;
+            break;
+          }
         }
-      }
-      if (inFold) continue;
+        if (nearFold) continue;
 
-      var x = axis.toX(t);
-      if (x < axis.padL + 10 || x > axis.trackW - axis.padR - 10) continue;
-      if (x - lastX < minGapPx) continue;
-
-      var nearFold = false;
-      for (var fj = 0; fj < folds.length; fj += 1) {
-        if (x >= folds[fj].x - foldPad && x <= folds[fj].x + folds[fj].width + foldPad) {
-          nearFold = true;
-          break;
+        var nearMarker = false;
+        for (var mi = 0; mi < markerAnchors.length; mi += 1) {
+          if (Math.abs(x - markerAnchors[mi]) < markerPad) {
+            nearMarker = true;
+            break;
+          }
         }
-      }
-      if (nearFold) continue;
+        if (nearMarker) continue;
 
-      var nearMarker = false;
-      for (var mi = 0; mi < markerAnchors.length; mi += 1) {
-        if (Math.abs(x - markerAnchors[mi]) < markerPad) {
-          nearMarker = true;
-          break;
+        var lbl = formatTickLabel(t, step, useUtc, multiDay);
+        var halfW = Math.round(lbl.length * 3.2 + 4);
+        if (!isSlotFree(extraClear, x - halfW, x + halfW, axis.padL + 4, axis.trackW - axis.padR - 4)) {
+          continue;
         }
-      }
-      if (nearMarker) continue;
 
-      ticks.push({ at: t, x: x, label: formatTickLabel(t, step, useUtc) });
-      lastX = x;
-    }
+        ticks.push({ at: t, x: x, label: lbl, stepSec: step });
+        lastX = x;
+      }
+    });
+
     return ticks;
   }
 
@@ -348,25 +577,29 @@
     var shortLbl = String(span.label || '');
     var fullLbl = shortLbl ? shortLbl + ' · ' + dur : dur;
     var charW = cfg.charW != null ? Number(cfg.charW) : 6.4;
+    var leadPad = cfg.leadPad != null ? Number(cfg.leadPad) : 0;
     var rightLimit = cfg.rightLimit != null ? Number(cfg.rightLimit) : trackW - 4;
+    var availW = Math.max(0, barW - leadPad);
     var fullW = fullLbl.length * charW + 10;
     var shortW = shortLbl.length * charW + 10;
     var durW = dur.length * charW + 6;
+    var centerX = barX + leadPad + availW / 2;
 
-    if (barW >= fullW) {
-      return { mode: 'inside', text: fullLbl, x: barX + barW / 2, anchor: 'middle' };
+    if (availW >= fullW) {
+      return { mode: 'inside', text: fullLbl, x: centerX, anchor: 'middle' };
     }
-    if (shortLbl && barW >= shortW) {
-      return { mode: 'inside', text: shortLbl, x: barX + barW / 2, anchor: 'middle' };
+    if (shortLbl && availW >= shortW) {
+      return { mode: 'inside', text: shortLbl, x: centerX, anchor: 'middle' };
+    }
+    if (availW >= durW + 6) {
+      return { mode: 'inside', text: dur, x: centerX, anchor: 'middle' };
     }
     if (barX + barW + 5 + durW <= rightLimit) {
-      return { mode: 'outside-right', text: dur, x: barX + barW + 5, anchor: 'start' };
+      return { mode: 'outside-right', text: dur, x: barX + barW + 5, anchor: 'start', w: durW };
     }
-    return { mode: 'none', text: '', x: barX, anchor: 'start' };
+    return { mode: 'none', text: '', x: barX, anchor: 'start', suppressed: true };
   }
 
-  // Places verdict chips right of the bar on desktop, flipping left or clamping inside
-  // [pad, trackW - pad - chipW] on narrow (e.g. 390px) viewports so chips never clip.
   function computeChipPlacement(barX, barW, chipW, trackW, opts) {
     var cfg = opts || {};
     var pad = cfg.pad != null ? Number(cfg.pad) : 4;
@@ -383,6 +616,182 @@
     return { x: Math.max(pad, maxX), side: 'clamped', clipped: true };
   }
 
+  // Deterministic two-pass per-lane solver: assigns subtracks only when bars overlap horizontally,
+  // seeds fixed occupancy (bars + folds + dots), places priority verdict chips (falling back to a
+  // 5px docked pip if tightly bounded), and suppresses colliding outside duration labels cleanly.
+  function computeLaneLayout(lane, axis, opts) {
+    var cfg = opts || {};
+    var trackW = axis.trackW;
+    var baseH = cfg.trackH != null ? Number(cfg.trackH) : 36;
+    var subtrackH = cfg.subtrackH != null ? Number(cfg.subtrackH) : 28;
+    var barH = cfg.barH != null ? Number(cfg.barH) : 22;
+    var people = (lane && Array.isArray(lane.people)) ? lane.people : [];
+    var personById = {};
+    people.forEach(function (p) {
+      if (p && p.id != null) personById[p.id] = p;
+    });
+    var showBarActor = people.length > 1;
+
+    var dots = (lane && Array.isArray(lane.dots) ? lane.dots : []).map(function (d) {
+      return { dot: d, x: axis.toX(d.at) };
+    });
+
+    var indexed = (lane && Array.isArray(lane.spans) ? lane.spans : []).map(function (sp, idx) {
+      var x0 = axis.toX(sp.start);
+      var x1 = axis.toX(sp.end);
+      var barW = Math.max(6, x1 - x0);
+      if (x0 + barW > trackW - axis.padR) {
+        x0 = Math.max(axis.padL, trackW - axis.padR - barW);
+      }
+      var dur = Math.max(0, Number(sp.end) - Number(sp.start));
+      var durTxt = formatDuration(dur);
+      var waitX = (sp.wait_start != null && Number(sp.wait_start) < Number(sp.start))
+        ? axis.toX(sp.wait_start) : null;
+      var actor = sp.actor_id != null ? personById[sp.actor_id] || null : null;
+      return {
+        span: sp,
+        spanIdx: idx,
+        actor: actor,
+        barX: x0,
+        barW: barW,
+        waitX: waitX,
+        dur: dur,
+        durTxt: durTxt,
+        row: 0,
+        lbl: null,
+        chip: null,
+      };
+    }).sort(function (a, b) {
+      return (a.barX - b.barX) || ((a.barX + a.barW) - (b.barX + b.barW)) || (a.spanIdx - b.spanIdx);
+    });
+
+    // Greedy subtrack packing for overlapping bars.
+    var rowEnds = [];
+    indexed.forEach(function (it) {
+      var chosen = -1;
+      for (var r = 0; r < rowEnds.length; r += 1) {
+        if (it.barX >= rowEnds[r] + 2) {
+          chosen = r;
+          break;
+        }
+      }
+      if (chosen < 0) {
+        chosen = rowEnds.length;
+        rowEnds.push(-Infinity);
+      }
+      it.row = chosen;
+      rowEnds[chosen] = it.barX + it.barW;
+    });
+
+    var rowCount = Math.max(1, rowEnds.length);
+    var laneH = rowCount > 1 ? Math.max(baseH, rowCount * subtrackH + 8) : baseH;
+    var rowTopPad = rowCount > 1 ? Math.round((laneH - rowCount * subtrackH) / 2) : 0;
+    var dotCy = Math.round(laneH / 2);
+
+    // Pass 1 & 2 per subtrack row.
+    for (var rowIdx = 0; rowIdx < rowCount; rowIdx += 1) {
+      var slotH = rowCount > 1 ? subtrackH : baseH;
+      var slotY = rowCount > 1 ? (rowTopPad + rowIdx * subtrackH) : 0;
+      var slotCenterY = Math.round(slotY + slotH / 2);
+      var rowItems = indexed.filter(function (it) { return it.row === rowIdx; });
+      var occ = [];
+      (axis.foldBoxes || []).forEach(function (fb) {
+        occ.push([fb.x - 2, fb.x + fb.width + 2]);
+      });
+      if (Math.abs(slotCenterY - dotCy) <= 14) {
+        dots.forEach(function (d) {
+          occ.push([d.x - 5, d.x + 5]);
+        });
+      }
+      rowItems.forEach(function (it) {
+        occ.push([it.barX - 2, it.barX + it.barW + 2]);
+        // The queue-wait lead-in is drawn from waitX to the bar: chips and labels must not sit across it.
+        if (it.waitX != null && it.barX - it.waitX >= 2) occ.push([it.waitX - 2, it.barX]);
+      });
+
+      // Compute inside-bar labels first (zero external footprint).
+      rowItems.forEach(function (it) {
+        var lead = (showBarActor && it.actor && it.barW >= 46) ? 15 : 0;
+        var trial = computeBarLabel(it.span, it.barX, it.barW, trackW, {
+          leadPad: lead,
+          rightLimit: -1, // defer outside-right placement until chips are placed
+        });
+        it._leadPad = lead;
+        it.lbl = trial;
+      });
+
+      // Priority verdict chips: HOLD / BLOCKED / ROLLED BACK before PASS.
+      var chipCands = rowItems.filter(function (it) { return !!verdictChipMeta(it.span.verdict); });
+      chipCands.sort(function (a, b) {
+        var pa = verdictChipMeta(a.span.verdict).priority;
+        var pb = verdictChipMeta(b.span.verdict).priority;
+        if (pa !== pb) return pb - pa;
+        return a.barX - b.barX;
+      });
+
+      chipCands.forEach(function (it) {
+        var meta = verdictChipMeta(it.span.verdict);
+        var chipW = Math.round(meta.text.length * 6.2 + 12);
+        var rx = it.barX + it.barW + 4;
+        var lx = it.barX - 4 - chipW;
+        var waitClearLeft = it.waitX == null || it.waitX <= lx - 4 || (it.barX - it.waitX) < 3;
+        var placed = false;
+
+        if (isSlotFree(occ, rx, rx + chipW + 2, 4, trackW - 4)) {
+          it.chip = { mode: 'chip', meta: meta, x: rx, w: chipW, side: 'right' };
+          occ.push([rx - 2, rx + chipW + 2]);
+          placed = true;
+        } else if (waitClearLeft && isSlotFree(occ, lx - 2, lx + chipW, 4, trackW - 4)) {
+          it.chip = { mode: 'chip', meta: meta, x: lx, w: chipW, side: 'left' };
+          occ.push([lx - 2, lx + chipW + 2]);
+          placed = true;
+        }
+
+        if (!placed) {
+          // Crowded (<24px clear edge space): dock a quiet 5px pip cleanly inside/flush on bar end.
+          it.chip = {
+            mode: 'pip',
+            meta: meta,
+            x: Math.max(it.barX + 1, it.barX + it.barW - 5.5),
+            yOffset: 2.5,
+            w: 5,
+            suppressed: true,
+          };
+        }
+      });
+
+      // Outside-right duration labels for remaining narrow bars (zero overlap against occ).
+      rowItems.forEach(function (it) {
+        if (it.lbl && it.lbl.mode === 'inside') return;
+        var ox = (it.chip && it.chip.mode === 'chip' && it.chip.side === 'right')
+          ? (it.chip.x + it.chip.w + 4)
+          : (it.barX + it.barW + 5);
+        var durW = Math.ceil(it.durTxt.length * 6.3 + 4);
+        if (isSlotFree(occ, ox, ox + durW, 4, trackW - 4)) {
+          it.lbl = { mode: 'outside-right', text: it.durTxt, x: ox, anchor: 'start', w: durW };
+          occ.push([ox - 2, ox + durW + 2]);
+        } else {
+          it.lbl = { mode: 'none', text: '', x: it.barX, anchor: 'start', suppressed: true };
+        }
+      });
+
+      // Compute Y coordinates for each item in this subtrack.
+      rowItems.forEach(function (it) {
+        it.barY = Math.round(slotY + (slotH - barH) / 2);
+        it.slotCenterY = slotCenterY;
+      });
+    }
+
+    return {
+      rowCount: rowCount,
+      laneH: laneH,
+      barH: barH,
+      showBarActor: showBarActor,
+      items: indexed,
+      dots: dots,
+    };
+  }
+
   function formatPersonList(people) {
     return (people || []).map(function (p) {
       return (p && (p.display_name || p.handle)) || '';
@@ -392,7 +801,9 @@
   function decorateMarkers(markers, useUtc) {
     return (markers || []).map(function (m) {
       var text = m.text;
-      if ((m.kind === 'open' && text === 'Open') || (m.kind === 'live' && text === 'Live')) {
+      if ((m.kind === 'open' && text === 'Open')
+          || (m.kind === 'live' && text === 'Live')
+          || (m.kind === 'done' && text === 'Done')) {
         text = text + ' ' + formatShortTime(m.at, useUtc);
       }
       return { kind: m.kind, at: m.at, text: text };
@@ -410,20 +821,13 @@
     var cfg = opts || {};
     var useUtc = !!cfg.utc;
     var phone = !!cfg.phone;
-    if (k.key === 'open_to_gate' && k.from_ts != null && k.to_ts != null) {
-      var s = formatShortTime(k.from_ts, useUtc) + ' \u2192 ' + formatShortTime(k.to_ts, useUtc);
-      var diff = dayIndex(k.to_ts, useUtc) - dayIndex(k.from_ts, useUtc);
-      if (!phone && diff >= 1) {
-        s += diff === 1 ? ' +1 day' : ' +' + diff + ' days';
-      }
-      return s;
-    }
-    if (k.key === 'open_to_live' && k.idle_sec != null && k.idle_sec > 0) {
+    if ((k.key === 'open_to_live' || k.key === 'open_to_done' || k.key === 'open_to_now')
+        && k.idle_sec != null && k.idle_sec > 0) {
       if (phone) return formatDuration(k.idle_sec) + ' idle';
       var overnight = (gantt && gantt.window && Array.isArray(gantt.window.folds) ? gantt.window.folds : []).some(function (f) {
         return dayIndex(f.end, useUtc) > dayIndex(f.start, useUtc);
       });
-      return formatDuration(k.idle_sec) + ' of it idle' + (overnight ? ' overnight' : '');
+      return formatDuration(k.idle_sec) + ' idle' + (overnight ? ' overnight' : '');
     }
     if (k.key === 'gate_to_live' && phone && k.rel_ref) {
       return String(k.rel_ref);
@@ -432,13 +836,22 @@
   }
 
   function resolveFootnote(gantt) {
-    if (gantt && gantt.data_source === 'history_only' && gantt.footnote) {
-      return gantt.footnote;
-    }
+    var folds = gantt && gantt.window && Array.isArray(gantt.window.folds) ? gantt.window.folds : [];
+    var foldMin = (gantt && gantt.window && gantt.window.fold_min_sec != null)
+      ? Number(gantt.window.fold_min_sec)
+      : 3600;
+    var foldDesc = foldMin >= 3600
+      ? (Math.round(foldMin / 3600) + ' h')
+      : (Math.round(foldMin / 60) + ' min');
+    if (foldMin === 3600) foldDesc = '60 min';
+    var base = gantt && gantt.data_source === 'history_only'
+      ? ''
+      : ('Bars run from handoff to reply in the task chat.' +
+         (folds.length ? (' Gaps over ' + foldDesc + ' are folded.') : ''));
     if (gantt && gantt.footnote) {
-      return DEFAULT_FOOTNOTE + ' ' + gantt.footnote;
+      return base ? base + ' ' + gantt.footnote : String(gantt.footnote);
     }
-    return DEFAULT_FOOTNOTE;
+    return base;
   }
 
   function svgEl(doc, tag, attrs, text) {
@@ -464,11 +877,43 @@
     return formatDuration(k.value_sec);
   }
 
-  function kpiAccentClass(key) {
-    if (key === 'open_to_live' || key === 'active_work') return 'is-build';
-    if (key === 'open_to_gate' || key === 'open_to_now') return 'is-spec';
-    if (key === 'gate_to_live' || key === 'current_stage') return 'is-release';
-    return 'is-hold';
+  function kpiToneClass(key) {
+    if (key === 'open_to_live' || key === 'open_to_done' || key === 'open_to_now') return 'is-headline';
+    if (key === 'creation_work' || key === 'active_work') return 'is-work';
+    if (key === 'review_time' || key === 'hold_to_pass') return 'is-review';
+    return 'is-deploy';
+  }
+
+  function hashStr(str) {
+    var h = 0x811c9dc5;
+    for (var i = 0; i < str.length; i += 1) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h >>> 0;
+  }
+
+  function personInitials(person) {
+    var src = String((person && (person.display_name || person.handle)) || '?').trim();
+    if (!src) return '?';
+    var parts = src.split(/[\s._-]+/).filter(Boolean);
+    if (parts.length === 1) return parts[0].slice(0, 1).toUpperCase();
+    return (parts[0].slice(0, 1) + parts[parts.length - 1].slice(0, 1)).toUpperCase();
+  }
+
+  function avatarColors(person) {
+    if (root.LyraAvatar && typeof root.LyraAvatar.spec === 'function') {
+      try {
+        var sp = root.LyraAvatar.spec(person);
+        return { bg: sp.bg, fg: sp.fg, text: sp.text };
+      } catch (_e) { /* fall through */ }
+    }
+    var key = String((person && (person.handle || person.id)) || '?');
+    return {
+      bg: AVATAR_PALETTE[hashStr(key) % AVATAR_PALETTE.length],
+      fg: '#ffffff',
+      text: personInitials(person),
+    };
   }
 
   // Draws diagonal hatch lines strictly inside box [x, y, w, h] (zero <pattern>/url(#) refs).
@@ -479,7 +924,6 @@
       var y1 = y + h;
       var x2 = x + dx + h;
       var y2 = y;
-      // Clip segment (x1, y1)->(x2, y2) cleanly to [x, x+w] horizontally along slope -1.
       if (x2 < x || x1 > x + w) continue;
       if (x1 < x) {
         y1 -= (x - x1);
@@ -505,57 +949,133 @@
     }
   }
 
+  // Flush milestone capsule alignment: Open left-flush with its dashed stem,
+  // right-side markers (Release gate / Live / Done / Now) right-flush with their dashed stem;
+  // stacks onto Row 1 automatically when close.
+  // Phone ruler: where an overnight "+1 day" label can sit without touching a milestone pill or a tick label.
+  // Returns {x, y} or null when no clear spot exists (the fold width is still in the lane sheet).
+  function placePhoneFoldDay(fb, pills, hasStacked, ticks, trackW, prH) {
+    if (!fb || !fb.dayLabel) return null;
+    var tw = String(fb.dayLabel).length * 6 + 6;
+    var cx = Math.max(tw / 2 + 2, Math.min(trackW - tw / 2 - 2, fb.x + fb.width / 2));
+    var x0 = cx - tw / 2;
+    var x1 = cx + tw / 2;
+    function hits(list, band) {
+      return list.some(function (b) { return x0 < b.x1 + 2 && x1 > b.x0 - 2 && band[0] < b.y1 && band[1] > b.y0; });
+    }
+    var boxes = (pills || []).map(function (m) {
+      var top = m.row === 0 ? 3 : 23;
+      return { x0: m.pillX, x1: m.pillX + m.pillW, y0: top, y1: top + 18 };
+    });
+    (ticks || []).forEach(function (tk) {
+      var w = String(tk.label || '').length * 5.6 + 4;
+      boxes.push({ x0: tk.x - w / 2, x1: tk.x + w / 2, y0: prH - 18, y1: prH - 4 });
+    });
+    if (!hits(boxes, [4, 16])) return { x: cx, y: 14 };
+    if (!hasStacked && !hits(boxes, [22, 33])) return { x: cx, y: 32 };
+    return null;
+  }
+
   function layoutMarkers(markers, axis, trackW) {
-    var laid = [];
-    var row0Right = -Infinity;
-    (markers || []).forEach(function (m) {
+    var list = (markers || []).map(function (m, idx) {
       var ax = axis.toX(m.at);
       var pw = Math.min(trackW - 12, Math.max(40, estimatePillWidth(m.text)));
-      var x = Math.max(4, Math.min(trackW - pw - 4, ax - pw / 2));
-      var row = 0;
-      if (x < row0Right + 4) row = 1;
-      if (row === 0) row0Right = x + pw;
-      laid.push({
+      var px;
+      if (m.kind === 'open') {
+        px = Math.max(4, Math.min(trackW - pw - 4, ax));
+      } else {
+        var rightAlignX = ax - pw;
+        px = rightAlignX >= 4 ? rightAlignX : Math.max(4, Math.min(trackW - pw - 4, ax));
+      }
+      return {
         kind: m.kind,
         at: m.at,
         text: m.text,
         anchorX: ax,
-        pillX: x,
+        pillX: px,
         pillW: pw,
-        row: row,
-      });
+        row: 0,
+        idx: idx,
+      };
     });
-    return laid;
+
+    // Terminal markers (open + live/done/now) hold row 0; gate stacks to row 1 if near any row-0 pill.
+    var row0 = [];
+    list.forEach(function (item) {
+      if (item.kind !== 'gate') {
+        var conflict = row0.some(function (other) {
+          return intervalsOverlap(item.pillX - 4, item.pillX + item.pillW + 4, other.pillX, other.pillX + other.pillW);
+        });
+        item.row = conflict ? 1 : 0;
+        if (item.row === 0) row0.push(item);
+      }
+    });
+    list.forEach(function (item) {
+      if (item.kind === 'gate') {
+        var conflict = row0.some(function (other) {
+          return intervalsOverlap(item.pillX - 6, item.pillX + item.pillW + 6, other.pillX, other.pillX + other.pillW);
+        });
+        item.row = conflict ? 1 : 0;
+        if (item.row === 0) row0.push(item);
+      }
+    });
+
+    return list;
+  }
+
+  // Computes Band 2 fold labels cleanly inside the bottom band of the ruler, sharing one
+  // horizontal occupancy list with time ticks so zero overlaps can ever occur.
+  function computeRulerBand2Layout(axis, windowObj, markers, opts) {
+    var trackW = axis.trackW;
+    var foldOcc = [];
+    var foldLabels = [];
+    (axis.foldBoxes || []).forEach(function (fb) {
+      var text = fb.compactLabel || fb.label;
+      var estW = Math.round(text.length * 6.0 + 10);
+      var fcx = Math.max(estW / 2 + 4, Math.min(trackW - estW / 2 - 4, fb.x + fb.width / 2));
+      var a0 = fcx - estW / 2;
+      var a1 = fcx + estW / 2;
+      if (isSlotFree(foldOcc, a0 - 3, a1 + 3, 2, trackW - 2)) {
+        foldOcc.push([a0 - 3, a1 + 3]);
+        foldLabels.push({ x: fcx, text: text, fb: fb });
+      }
+    });
+    var tickOpts = {};
+    if (opts) {
+      Object.keys(opts).forEach(function (k) { tickOpts[k] = opts[k]; });
+    }
+    tickOpts.occupied = foldOcc;
+    // Two-band desktop ruler separates capsules (Band 1) cleanly from ticks (Band 2).
+    if (!tickOpts.phone) tickOpts.skipMarkerClearance = true;
+    var ticks = computeTicks(axis, windowObj, markers, tickOpts);
+    return { foldLabels: foldLabels, ticks: ticks };
   }
 
   // Renders track primitives for one lane (reused between live interactive chart & SVG export).
   function renderLaneTrack(doc, group, lane, laneIdx, axis, opts) {
     var trackW = axis.trackW;
-    var trackH = opts.trackH;
-    var barH = opts.barH;
-    var barY = Math.round((trackH - barH) / 2);
+    var layout = opts.layout || computeLaneLayout(lane, axis, opts);
+    var trackH = layout.laneH;
+    var barH = layout.barH;
     var stage = normStage(lane.stage);
-    var stageName = stageLabel(stage);
+    var stageName = lane.label || stageLabel(stage, opts.gantt);
     var peopleStr = formatPersonList(lane.people);
     var barNodes = [];
     var staticSvg = !!opts.staticSvg;
     var palette = opts.palette || null;
 
-    // Lane divider inside SVG so CSS row height matches viewBox height 1:1 (zero border pixel drift).
     if (opts.dividerTop) {
       var divAttrs = { x1: 0, y1: 0.5, x2: trackW, y2: 0.5, class: 'tg-lane-divider' };
       if (staticSvg && palette) divAttrs.stroke = palette.line;
       group.appendChild(svgEl(doc, 'line', divAttrs));
     }
 
-    // 0. Vertical tick gridlines (desktop tracks).
     (opts.ticks || []).forEach(function (tk) {
       var gAttrs = { x1: tk.x, y1: 0, x2: tk.x, y2: trackH, class: 'tg-grid-line' };
       if (staticSvg && palette) gAttrs.stroke = palette.grid;
       group.appendChild(svgEl(doc, 'line', gAttrs));
     });
 
-    // 1. Fold columns.
     if (!opts.skipFolds) {
       (axis.foldBoxes || []).forEach(function (fb) {
         var fAttrs = { x: fb.x, y: 0, width: fb.width, height: trackH, class: 'tg-fold-rect' };
@@ -568,101 +1088,47 @@
         );
         var e1 = { x1: fb.x, y1: 0, x2: fb.x, y2: trackH, class: 'tg-fold-edge' };
         var e2 = { x1: fb.x + fb.width, y1: 0, x2: fb.x + fb.width, y2: trackH, class: 'tg-fold-edge' };
-        if (staticSvg && palette) { e1.stroke = palette.line; e2.stroke = palette.line; }
+        if (staticSvg && palette) { e1.stroke = palette.lineStrong; e2.stroke = palette.lineStrong; }
         group.appendChild(svgEl(doc, 'line', e1));
         group.appendChild(svgEl(doc, 'line', e2));
       });
     }
 
-    // 2. Owner circle dots on Intake.
-    (lane.dots || []).forEach(function (dot) {
-      var dx = axis.toX(dot.at);
-      var cy = Math.round(trackH / 2);
-      var dotG = svgEl(doc, 'g', {
-        class: 'tg-owner-dot',
-        'data-mid': dot.mid != null ? dot.mid : '',
-      });
-      var cAttrs = { cx: dx, cy: cy, r: 4, class: 'tg-owner-circle' };
-      if (staticSvg && palette) {
-        cAttrs.fill = palette.bg;
-        cAttrs.stroke = palette.muted;
-        cAttrs['stroke-width'] = '1.8';
-      }
-      dotG.appendChild(svgEl(doc, 'circle', cAttrs));
-      if (!staticSvg && opts.onInspectDot) {
-        dotG.addEventListener('mouseenter', function () {
-          opts.onInspectDot(dot, dx, laneIdx);
-        });
-        dotG.addEventListener('mouseleave', opts.onLeave);
-        dotG.addEventListener('click', function (ev) {
-          ev.stopPropagation();
-          if (opts.onJump && dot.mid != null) opts.onJump(dot.mid);
-        });
-      }
-      group.appendChild(dotG);
-    });
+    layout.items.forEach(function (it) {
+      var sp = it.span;
+      var x0 = it.barX;
+      var barW = it.barW;
+      var barY = it.barY;
+      var cy = it.slotCenterY;
 
-    // 3. Spans + queue wait lead-ins + clamped verdict chips.
-    var prevChipRight = axis.padL;
-    var spans = lane.spans || [];
-    spans.forEach(function (sp, sIdx) {
-      var x0 = axis.toX(sp.start);
-      var x1 = axis.toX(sp.end);
-      var barW = Math.max(6, x1 - x0);
-      if (x0 + barW > trackW - axis.padR) {
-        x0 = Math.max(axis.padL, trackW - axis.padR - barW);
-      }
-      var dur = Math.max(0, Number(sp.end) - Number(sp.start));
-      var durTxt = formatDuration(dur);
-
-      // Queue wait lead-in line.
-      if (sp.wait_start != null && Number(sp.wait_start) < Number(sp.start)) {
-        var wx = axis.toX(sp.wait_start);
-        if (x0 - wx >= 2) {
-          var cy = Math.round(trackH / 2);
-          var wLine = { x1: wx, y1: cy, x2: x0, y2: cy, class: 'tg-wait-line' };
-          var wDot = { cx: wx, cy: cy, r: 2, class: 'tg-wait-dot' };
-          if (staticSvg && palette) {
-            wLine.stroke = palette.wait;
-            wLine['stroke-width'] = '1.5';
-            wLine['stroke-dasharray'] = '3 2';
-            wDot.fill = palette.wait;
-          }
-          group.appendChild(svgEl(doc, 'line', wLine));
-          group.appendChild(svgEl(doc, 'circle', wDot));
+      if (it.waitX != null && x0 - it.waitX >= 2) {
+        var wLine = { x1: it.waitX, y1: cy, x2: x0, y2: cy, class: 'tg-wait-line' };
+        var wDot = { cx: it.waitX, cy: cy, r: 2, class: 'tg-wait-dot' };
+        if (staticSvg && palette) {
+          wLine.stroke = palette.wait;
+          wLine['stroke-width'] = '1.5';
+          wLine['stroke-dasharray'] = '3 2';
+          wDot.fill = palette.wait;
         }
+        group.appendChild(svgEl(doc, 'line', wLine));
+        group.appendChild(svgEl(doc, 'circle', wDot));
       }
 
-      // Compute verdict chip before bar label so right-side label won't collide with chip.
-      var chipMeta = verdictChipMeta(sp.verdict);
-      var chipInfo = null;
-      if (chipMeta) {
-        var chipW = Math.round(chipMeta.text.length * 6.3 + 12);
-        var placed = computeChipPlacement(x0, barW, chipW, trackW, {
-          pad: 4,
-          prevRight: prevChipRight,
-        });
-        chipInfo = { meta: chipMeta, w: chipW, x: placed.x, side: placed.side };
-        if (placed.side === 'right') prevChipRight = placed.x + chipW;
-      }
-
-      var rightLabelLimit = chipInfo && chipInfo.side === 'right' ? chipInfo.x - 4 : trackW - 4;
-      var lbl = computeBarLabel(sp, x0, barW, trackW, { rightLimit: rightLabelLimit });
-
+      var chipMeta = it.chip ? it.chip.meta : null;
+      var lbl = it.lbl || { mode: 'none', text: '', x: x0 };
       var tStart = formatShortTime(sp.start, opts.utc);
       var tEnd = formatShortTime(sp.end, opts.utc);
-      var aria = (sp.label || stageName) + ', ' + tStart + ' to ' + tEnd + ', ' + durTxt +
+      var actorName = it.actor ? (it.actor.display_name || it.actor.handle || '') : '';
+      var aria = (sp.label || stageName) + (actorName ? ', ' + actorName : '') + ', ' + tStart + ' to ' + tEnd + ', ' + it.durTxt +
         (chipMeta ? ', ' + chipMeta.text : '') + (sp.live ? ', live' : '');
 
-      var barAttrs = {
-        class: 'tg-bar is-' + stage + (sp.live ? ' is-live' : ''),
-      };
+      var barAttrs = { class: 'tg-bar is-' + stage + (sp.live ? ' is-live' : '') };
       if (opts.interactive) {
         barAttrs.role = 'button';
         barAttrs.tabindex = '-1';
         barAttrs['aria-label'] = aria;
         barAttrs['data-lane'] = laneIdx;
-        barAttrs['data-span'] = sIdx;
+        barAttrs['data-span'] = it.spanIdx;
       }
       var barG = svgEl(doc, 'g', barAttrs);
 
@@ -671,13 +1137,39 @@
         y: barY,
         width: Math.round(barW * 10) / 10,
         height: barH,
-        rx: 6,
+        rx: 5,
         class: 'tg-bar-rect is-' + stage,
       };
       if (staticSvg && palette) {
         rectAttrs.fill = palette.stages[stage] || palette.stages.other;
+        if (palette.edges && palette.edges[stage]) {
+          rectAttrs.stroke = palette.edges[stage];
+          rectAttrs['stroke-width'] = '1';
+        }
       }
       barG.appendChild(svgEl(doc, 'rect', rectAttrs));
+
+      if (layout.showBarActor && it.actor && barW >= 46) {
+        var ac = avatarColors(it.actor);
+        var bCx = Math.round((x0 + 9) * 10) / 10;
+        barG.appendChild(svgEl(doc, 'circle', {
+          cx: bCx,
+          cy: cy,
+          r: 6.5,
+          fill: ac.bg,
+          class: 'tg-bar-actor-dot',
+        }));
+        barG.appendChild(svgEl(doc, 'text', {
+          x: bCx,
+          y: cy + 3,
+          'text-anchor': 'middle',
+          fill: ac.fg,
+          'font-size': '7.5',
+          'font-weight': '700',
+          'font-family': 'system-ui, -apple-system, sans-serif',
+          class: 'tg-bar-actor-txt',
+        }, ac.text));
+      }
 
       if (lbl.mode === 'inside') {
         var tInAttrs = {
@@ -711,7 +1203,7 @@
       if (sp.live && barW >= 8) {
         var pulseAttrs = {
           cx: Math.round((x0 + barW - 5) * 10) / 10,
-          cy: Math.round(barY + barH / 2),
+          cy: cy,
           r: 2.5,
           class: 'tg-live-dot',
         };
@@ -720,13 +1212,16 @@
       }
 
       if (opts.interactive) {
+        var whoForTip = it.actor
+          ? formatWorkerTooltip(it.actor, { providerName: opts.providerName })
+          : peopleStr;
         if (opts.onInspectSpan) {
           barG.addEventListener('mouseenter', function () {
-            opts.onInspectSpan(sp, stageName, peopleStr, x0 + barW / 2, laneIdx);
+            opts.onInspectSpan(sp, stageName, whoForTip, x0 + barW / 2, laneIdx, it.slotCenterY);
           });
           barG.addEventListener('focus', function () {
             if (typeof barG.matches === 'function' && !barG.matches(':focus-visible')) return;
-            opts.onInspectSpan(sp, stageName, peopleStr, x0 + barW / 2, laneIdx);
+            opts.onInspectSpan(sp, stageName, whoForTip, x0 + barW / 2, laneIdx, it.slotCenterY);
           });
         }
         if (opts.onLeave) {
@@ -743,47 +1238,91 @@
       }
 
       group.appendChild(barG);
-      barNodes.push({ node: barG, center: (sp.start + sp.end) / 2, span: sp });
+      barNodes.push({ node: barG, center: (sp.start + sp.end) / 2, span: sp, item: it });
 
-      // Render verdict chip after bar so chip borders always remain readable.
-      if (chipInfo) {
-        var chH = 16;
-        var chY = Math.round((trackH - chH) / 2);
-        var chipG = svgEl(doc, 'g', {
-          class: 'tg-chip is-' + chipInfo.meta.tone + (sp.inferred ? ' is-inferred' : ''),
-        });
-        var chRectAttrs = {
-          x: Math.round(chipInfo.x * 10) / 10,
-          y: chY,
-          width: chipInfo.w,
-          height: chH,
-          rx: 5,
-          class: 'tg-chip-rect',
-        };
-        if (sp.inferred && staticSvg) chRectAttrs['stroke-dasharray'] = '3 2';
-        if (staticSvg && palette) {
-          var tone = palette.chips[chipInfo.meta.tone] || palette.chips.hold;
-          chRectAttrs.fill = tone.bg;
-          chRectAttrs.stroke = tone.stroke;
-          chRectAttrs['stroke-width'] = '1';
+      if (it.chip) {
+        if (it.chip.mode === 'pip') {
+          var pipAttrs = {
+            x: Math.round(it.chip.x * 10) / 10,
+            y: Math.round((barY + 2) * 10) / 10,
+            width: 5,
+            height: 5,
+            rx: 2,
+            class: 'tg-verdict-pip is-' + it.chip.meta.tone,
+          };
+          if (staticSvg && palette) {
+            var pTone = palette.chips[it.chip.meta.tone] || palette.chips.hold;
+            pipAttrs.fill = pTone.stroke;
+          }
+          group.appendChild(svgEl(doc, 'rect', pipAttrs));
+        } else {
+          var chH = 16;
+          var chY = Math.round(cy - chH / 2);
+          var chipG = svgEl(doc, 'g', {
+            class: 'tg-chip is-' + it.chip.meta.tone + (sp.inferred ? ' is-inferred' : ''),
+          });
+          var chRectAttrs = {
+            x: Math.round(it.chip.x * 10) / 10,
+            y: chY,
+            width: it.chip.w,
+            height: chH,
+            rx: 5,
+            class: 'tg-chip-rect',
+          };
+          if (sp.inferred && staticSvg) chRectAttrs['stroke-dasharray'] = '3 2';
+          if (staticSvg && palette) {
+            var tone = palette.chips[it.chip.meta.tone] || palette.chips.hold;
+            chRectAttrs.fill = tone.bg;
+            chRectAttrs.stroke = tone.stroke;
+            chRectAttrs['stroke-width'] = '1';
+          }
+          chipG.appendChild(svgEl(doc, 'rect', chRectAttrs));
+          var chTextAttrs = {
+            x: Math.round((it.chip.x + it.chip.w / 2) * 10) / 10,
+            y: chY + 11.5,
+            'text-anchor': 'middle',
+            class: 'tg-chip-text',
+          };
+          if (staticSvg && palette) {
+            var tTone = palette.chips[it.chip.meta.tone] || palette.chips.hold;
+            chTextAttrs.fill = tTone.text;
+            chTextAttrs['font-size'] = '9.5';
+            chTextAttrs['font-weight'] = '700';
+            chTextAttrs['font-family'] = 'system-ui, -apple-system, sans-serif';
+          }
+          chipG.appendChild(svgEl(doc, 'text', chTextAttrs, it.chip.meta.text));
+          group.appendChild(chipG);
         }
-        chipG.appendChild(svgEl(doc, 'rect', chRectAttrs));
-        var chTextAttrs = {
-          x: Math.round((chipInfo.x + chipInfo.w / 2) * 10) / 10,
-          y: chY + 11.5,
-          'text-anchor': 'middle',
-          class: 'tg-chip-text',
-        };
-        if (staticSvg && palette) {
-          var tTone = palette.chips[chipInfo.meta.tone] || palette.chips.hold;
-          chTextAttrs.fill = tTone.text;
-          chTextAttrs['font-size'] = '9.5';
-          chTextAttrs['font-weight'] = '700';
-          chTextAttrs['font-family'] = 'system-ui, -apple-system, sans-serif';
-        }
-        chipG.appendChild(svgEl(doc, 'text', chTextAttrs, chipInfo.meta.text));
-        group.appendChild(chipG);
       }
+    });
+
+    // Paint owner dots after lane items so they sit above overlapping stacked subtracks.
+    layout.dots.forEach(function (dObj) {
+      var dot = dObj.dot;
+      var dx = dObj.x;
+      var cy = Math.round(trackH / 2);
+      var dotG = svgEl(doc, 'g', {
+        class: 'tg-owner-dot',
+        'data-mid': dot.mid != null ? dot.mid : '',
+      });
+      var cAttrs = { cx: dx, cy: cy, r: 4, class: 'tg-owner-circle' };
+      if (staticSvg && palette) {
+        cAttrs.fill = palette.bg;
+        cAttrs.stroke = palette.muted;
+        cAttrs['stroke-width'] = '1.8';
+      }
+      dotG.appendChild(svgEl(doc, 'circle', cAttrs));
+      if (!staticSvg && opts.onInspectDot) {
+        dotG.addEventListener('mouseenter', function () {
+          opts.onInspectDot(dot, dx, laneIdx);
+        });
+        dotG.addEventListener('mouseleave', opts.onLeave);
+        dotG.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          if (opts.onJump && dot.mid != null) opts.onJump(dot.mid);
+        });
+      }
+      group.appendChild(dotG);
     });
 
     return barNodes;
@@ -794,6 +1333,8 @@
     var titleEl = doc.getElementById('th-title');
     var taskEl = doc.getElementById('th-task');
     var metaEl = doc.getElementById('th-meta');
+    var zoomCtl = doc.getElementById('th-zoom-ctl');
+    if (zoomCtl && viewMode !== 'timeline') zoomCtl.hidden = true;
     if (!titleEl || !taskEl) return;
 
     var t = timeline && timeline.task;
@@ -826,9 +1367,11 @@
   }
 
   function renderKpis(doc, gantt, opts) {
-    var wrap = htmlEl(doc, 'div', 'tg-kpis');
-    (gantt.kpis || []).forEach(function (k) {
-      var card = htmlEl(doc, 'div', 'tl-kpi tg-kpi ' + kpiAccentClass(k.key));
+    var list = (gantt && Array.isArray(gantt.kpis)) ? gantt.kpis.slice(0, 4) : [];
+    var cols = Math.max(2, Math.min(4, list.length || 3));
+    var wrap = htmlEl(doc, 'div', 'tg-kpis cols-' + cols);
+    list.forEach(function (k) {
+      var card = htmlEl(doc, 'div', 'tl-kpi tg-kpi ' + kpiToneClass(k.key));
       card.appendChild(htmlEl(doc, 'div', 'tl-kpi-label', k.label));
       card.appendChild(htmlEl(doc, 'div', 'tl-kpi-val tnum', kpiDisplayValue(k)));
       var subText = kpiDisplaySub(k, gantt, opts);
@@ -838,11 +1381,62 @@
     return wrap;
   }
 
+  function buildFallbackAvatar(doc, person) {
+    var span = htmlEl(doc, 'span', 'tg-worker-av-fb');
+    var info = avatarColors(person);
+    span.setAttribute('data-initials', info.text);
+    span.setAttribute('aria-hidden', 'true');
+    var s = svgEl(doc, 'svg', { viewBox: '0 0 18 18', width: '18', height: '18', 'aria-hidden': 'true' });
+    s.appendChild(svgEl(doc, 'circle', { cx: '9', cy: '9', r: '9', fill: info.bg }));
+    s.appendChild(svgEl(doc, 'text', {
+      x: '9', y: '12', 'text-anchor': 'middle', fill: info.fg,
+      'font-size': '8.5', 'font-weight': '700', 'font-family': 'system-ui, -apple-system, sans-serif',
+    }, info.text));
+    span.appendChild(s);
+    return span;
+  }
+
+  function renderPeopleNodes(doc, people, cb) {
+    var wrap = htmlEl(doc, 'span', 'tg-lane-people muted');
+    (people || []).forEach(function (p, idx) {
+      if (idx > 0) {
+        wrap.appendChild(htmlEl(doc, 'span', 'tg-worker-sep', ' · '));
+      }
+      var chip = htmlEl(doc, 'span', 'tg-worker-chip');
+      var tip = formatWorkerTooltip(p, { providerName: providerLabel });
+      if (tip) chip.dataset.tip = tip;
+
+      var avBox = htmlEl(doc, 'span', 'tg-worker-av');
+      avBox.setAttribute('aria-hidden', 'true');
+      var avNode = (cb && cb.renderAvatar) ? cb.renderAvatar(p) : buildFallbackAvatar(doc, p);
+      if (avNode) {
+        if (avNode.dataset && avNode.dataset.tip) delete avNode.dataset.tip;
+        avBox.appendChild(avNode);
+      }
+      chip.appendChild(avBox);
+
+      if (p && p.kind === 'agent' && p.provider && cb && cb.renderProviderIcon) {
+        var pvBox = htmlEl(doc, 'span', 'tg-worker-prov');
+        pvBox.setAttribute('aria-hidden', 'true');
+        var pvNode = cb.renderProviderIcon(p.provider, 11);
+        if (pvNode) {
+          if (pvNode.dataset && pvNode.dataset.tip) delete pvNode.dataset.tip;
+          pvBox.appendChild(pvNode);
+          chip.appendChild(pvBox);
+        }
+      }
+
+      chip.appendChild(htmlEl(doc, 'span', 'tg-worker-name', (p && (p.display_name || p.handle)) || ''));
+      wrap.appendChild(chip);
+    });
+    return wrap;
+  }
+
   function openLaneSheet(doc, container, lane, convId, opts) {
     var existing = container.querySelector('.tg-sheet');
     if (existing) existing.remove();
     container.dataset.openSheetLane = opts.laneKey || laneSheetKey(lane);
-    var stageName = stageLabel(normStage(lane.stage));
+    var stageName = (lane && lane.label) || stageLabel(normStage(lane.stage), opts.gantt);
     var peopleStr = formatPersonList(lane.people);
     var sheetTitle = stageName + (peopleStr ? ' · ' + peopleStr : '');
 
@@ -866,6 +1460,11 @@
     hd.appendChild(hLeft);
     hd.appendChild(closeBtn);
     card.appendChild(hd);
+
+    var peopleById = {};
+    (lane.people || []).forEach(function (p) {
+      if (p && p.id != null) peopleById[p.id] = p;
+    });
 
     var list = htmlEl(doc, 'ul', 'tg-sheet-list');
     var spans = lane.spans || [];
@@ -892,6 +1491,10 @@
         var info = htmlEl(doc, 'div', 'tg-sheet-info');
         var topLine = htmlEl(doc, 'div', 'tg-sheet-top');
         topLine.appendChild(htmlEl(doc, 'span', 'tg-sheet-main', sp.label || stageName));
+        var actor = sp.actor_id != null ? peopleById[sp.actor_id] : null;
+        if (actor && (lane.people || []).length > 1) {
+          topLine.appendChild(htmlEl(doc, 'span', 'muted', actor.display_name || actor.handle || ''));
+        }
         var cm = verdictChipMeta(sp.verdict);
         if (cm) {
           topLine.appendChild(htmlEl(doc, 'span', 'pill tg-sheet-verdict is-' + cm.tone + (sp.inferred ? ' is-inferred' : ''), cm.text));
@@ -939,11 +1542,47 @@
     return !!(doc && doc.defaultView && doc.defaultView.innerWidth < 640);
   }
 
+  function ensureZoomResetControl(doc, onReset) {
+    var viewBar = doc.getElementById('th-view-bar');
+    if (!viewBar) return null;
+    var existing = doc.getElementById('th-zoom-ctl');
+    if (existing) {
+      existing._onReset = onReset;
+      return existing;
+    }
+    var btn = htmlEl(doc, 'button', 'quiet tg-zoom-ctl tnum', 'Reset zoom');
+    btn.id = 'th-zoom-ctl';
+    btn.type = 'button';
+    btn.hidden = true;
+    btn.setAttribute('aria-label', 'Reset timeline zoom to fit');
+    btn.dataset.tip = 'Reset timeline zoom (0 or double-click ruler)';
+    btn._onReset = onReset;
+    btn.addEventListener('click', function () {
+      if (btn._onReset) btn._onReset();
+    });
+    viewBar.appendChild(btn);
+    return btn;
+  }
+
+  // A refresh re-renders in place within one task: keep the lanes' vertical scroll (the horizontal view is
+  // restored from container._tgZoom inside the render) so a quiet refresh never jumps the chart.
   function renderGantt(doc, container, timeline, callbacks) {
+    var tid = timeline && timeline.task ? timeline.task.id : null;
+    var sameTask = tid != null && container._tgScrollTask === tid;
+    var keepTop = sameTask ? container.scrollTop : 0;
+    if (sameTask && typeof container._tgSnapshot === 'function') container._tgSnapshot();
+    renderGanttInner(doc, container, timeline, callbacks);
+    container._tgScrollTask = tid;
+    if (sameTask && keepTop > 0) container.scrollTop = keepTop;
+  }
+
+  function renderGanttInner(doc, container, timeline, callbacks) {
     var cb = callbacks || {};
     while (container.firstChild) container.removeChild(container.firstChild);
+    container._tgSnapshot = null;
     if (!timeline || !timeline.gantt) return;
     var g = timeline.gantt;
+    var taskId = timeline.task ? timeline.task.id : null;
     var convId = timeline.task ? timeline.task.conversation_id : null;
     var useUtc = !!cb.utc;
     var phone = cb.isPhone ? !!cb.isPhone() : isCompactWidth(container, doc);
@@ -954,30 +1593,40 @@
     var totalSpans = lanes.reduce(function (n, ln) { return n + (ln.spans || []).length; }, 0);
     if (!lanes.length || (g.data_source === 'empty' && totalSpans === 0)) {
       delete container.dataset.openSheetLane;
+      var zc0 = doc.getElementById('th-zoom-ctl');
+      if (zc0) zc0.hidden = true;
       container.appendChild(htmlEl(doc, 'p', 'tg-empty muted', 'No agent turns in this task chat yet.'));
       return;
     }
 
     var displayMarkers = decorateMarkers(g.markers, useUtc);
     var measW = container.clientWidth || (phone ? 358 : 1040);
-    var trackWOverride = cb.measuredTrackW ? Number(cb.measuredTrackW) : 0;
+    // A refresh at the same container width reuses the settled track width: no provisional render, no second pass.
+    var settled = container._tgMeasured;
+    var settledW = settled && settled.cw === (container.clientWidth || 0) && settled.phone === phone ? settled.trackW : 0;
+    var trackWOverride = cb.measuredTrackW ? Number(cb.measuredTrackW) : settledW;
     var measureEl = null;
+    var measureTrack = null;
     var trackW = trackWOverride;
 
     if (phone) {
       delete container.dataset.openSheetLane;
+      var zcP = doc.getElementById('th-zoom-ctl');
+      if (zcP) zcP.hidden = true;
       var pWrap = htmlEl(doc, 'div', 'tg-phone-chart');
       container.appendChild(pWrap);
       var rectPhone = pWrap.getBoundingClientRect ? Math.round(pWrap.getBoundingClientRect().width) : 0;
       trackW = trackWOverride || (rectPhone >= 120 ? rectPhone : Math.max(240, measW - 2));
       measureEl = pWrap;
+      measureTrack = function () { return Math.round(pWrap.getBoundingClientRect().width); };
 
-      var axis = buildFoldAxis(g.window, trackW, { phone: true, foldPx: 16, utc: useUtc });
-      var markers = layoutMarkers(displayMarkers, axis, trackW);
-      var hasStackedMarkers = markers.some(function (m) { return m.row > 0; });
-      var ticks = computeTicks(axis, g.window, displayMarkers, { utc: useUtc, phone: true, minGapPx: 44, foldClearancePx: 14, markerClearancePx: 18 });
-      var prH = hasStackedMarkers ? 64 : 50;
-      var axisY = hasStackedMarkers ? 48 : 34;
+      var axisP = buildFoldAxis(g.window, trackW, { phone: true, foldPx: 16, utc: useUtc });
+      var markersP = layoutMarkers(displayMarkers, axisP, trackW);
+      var hasStackedP = markersP.some(function (m) { return m.row > 0; });
+      var band2P = computeRulerBand2Layout(axisP, g.window, displayMarkers, {
+        utc: useUtc, phone: true, minGapPx: 44, foldClearancePx: 14, markerClearancePx: 18,
+      });
+      var prH = hasStackedP ? 64 : 50;
 
       var bgSvg = svgEl(doc, 'svg', {
         class: 'tg-phone-bg-svg',
@@ -986,32 +1635,32 @@
       pWrap.appendChild(bgSvg);
 
       var prSvg = svgEl(doc, 'svg', {
-        class: 'tg-ruler-svg is-phone' + (hasStackedMarkers ? ' is-stacked' : ''),
+        class: 'tg-ruler-svg is-phone' + (hasStackedP ? ' is-stacked' : ''),
         viewBox: '0 0 ' + trackW + ' ' + prH,
         'aria-hidden': 'true',
       });
-      (axis.foldBoxes || []).forEach(function (fb) {
-        var fcx = Math.max(24, Math.min(trackW - 24, fb.x + fb.width / 2));
+      (axisP.foldBoxes || []).forEach(function (fb) {
         prSvg.appendChild(svgEl(doc, 'rect', { x: fb.x, y: 0, width: fb.width, height: prH, class: 'tg-fold-rect' }));
         drawFoldHatch(doc, prSvg, fb.x, 0, fb.width, prH, 'tg-fold-hatch', null);
         prSvg.appendChild(svgEl(doc, 'line', { x1: fb.x, y1: 0, x2: fb.x, y2: prH, class: 'tg-fold-edge' }));
         prSvg.appendChild(svgEl(doc, 'line', { x1: fb.x + fb.width, y1: 0, x2: fb.x + fb.width, y2: prH, class: 'tg-fold-edge' }));
-        if (fb.dayLabel) {
-          prSvg.appendChild(svgEl(doc, 'text', { x: fcx, y: 14, 'text-anchor': 'middle', class: 'tg-fold-day' }, fb.dayLabel));
+        var dayPos = placePhoneFoldDay(fb, markersP, hasStackedP, band2P.ticks, trackW, prH);
+        if (dayPos) {
+          prSvg.appendChild(svgEl(doc, 'text', { x: dayPos.x, y: dayPos.y, 'text-anchor': 'middle', class: 'tg-fold-day' }, fb.dayLabel));
         }
       });
-      markers.forEach(function (m) {
+      markersP.forEach(function (m) {
         var my = m.row === 0 ? 3 : 23;
         prSvg.appendChild(svgEl(doc, 'line', { x1: m.anchorX, y1: my + 18, x2: m.anchorX, y2: prH, class: 'tg-marker-stem is-' + m.kind }));
       });
-      markers.forEach(function (m) {
+      markersP.forEach(function (m) {
         var my = m.row === 0 ? 3 : 23;
         var mg = svgEl(doc, 'g', { class: 'tg-marker-pill is-' + m.kind });
         mg.appendChild(svgEl(doc, 'rect', { x: m.pillX, y: my, width: m.pillW, height: 18, rx: 9, class: 'tg-marker-rect' }));
         mg.appendChild(svgEl(doc, 'text', { x: m.pillX + m.pillW / 2, y: my + 12.5, 'text-anchor': 'middle', class: 'tg-marker-text' }, m.text));
         prSvg.appendChild(mg);
       });
-      ticks.forEach(function (tk) {
+      band2P.ticks.forEach(function (tk) {
         prSvg.appendChild(svgEl(doc, 'line', { x1: tk.x, y1: prH - 4, x2: tk.x, y2: prH, class: 'tg-tick-line' }));
         prSvg.appendChild(svgEl(doc, 'text', { x: tk.x, y: prH - 8, 'text-anchor': 'middle', class: 'tg-tick-text' }, tk.label));
       });
@@ -1021,38 +1670,46 @@
       var matchedRestore = null;
       lanes.forEach(function (lane, laneIdx) {
         var stage = normStage(lane.stage);
+        var stLbl = lane.label || stageLabel(stage, g);
         var pplStr = formatPersonList(lane.people);
         var lKey = laneSheetKey(lane);
         var btn = htmlEl(doc, 'button', 'tg-lane-btn');
         btn.type = 'button';
         btn.dataset.laneKey = lKey;
-        btn.setAttribute('aria-label', stageLabel(stage) + (pplStr ? ', ' + pplStr : '') + ', elapsed ' + formatDuration(lane.elapsed_sec));
+        btn.setAttribute('aria-label', stLbl + (pplStr ? ', ' + pplStr : '') + ', elapsed ' + formatDuration(lane.elapsed_sec));
 
         var top = htmlEl(doc, 'div', 'tg-lane-btn-head');
         var left = htmlEl(doc, 'span', 'tg-lane-btn-title');
         left.appendChild(htmlEl(doc, 'span', 'tg-dot is-' + stage));
-        left.appendChild(htmlEl(doc, 'span', 'tg-lane-stage', stageLabel(stage)));
-        if (pplStr) {
+        left.appendChild(htmlEl(doc, 'span', 'tg-lane-stage', stLbl));
+        if ((lane.people || []).length) {
           left.appendChild(doc.createTextNode(' '));
-          left.appendChild(htmlEl(doc, 'span', 'tg-lane-people muted', pplStr));
+          left.appendChild(renderPeopleNodes(doc, lane.people, cb));
         }
         top.appendChild(left);
         top.appendChild(htmlEl(doc, 'span', 'tg-lane-elapsed tnum', formatDuration(lane.elapsed_sec)));
         btn.appendChild(top);
 
+        var layP = computeLaneLayout(lane, axisP, { trackH: 26, subtrackH: 22, barH: 18 });
         var tSvg = svgEl(doc, 'svg', {
           class: 'tg-track-svg is-phone',
-          viewBox: '0 0 ' + trackW + ' 26',
+          viewBox: '0 0 ' + trackW + ' ' + layP.laneH,
           'aria-hidden': 'true',
         });
-        renderLaneTrack(doc, tSvg, lane, laneIdx, axis, {
-          trackH: 26, barH: 18, utc: useUtc, skipFolds: true,
+        renderLaneTrack(doc, tSvg, lane, laneIdx, axisP, {
+          gantt: g,
+          layout: layP,
+          trackH: layP.laneH,
+          barH: 18,
+          utc: useUtc,
+          skipFolds: true,
         });
         btn.appendChild(tSvg);
         btn.addEventListener('click', function () {
           openLaneSheet(doc, container, lane, convId, {
             laneKey: lKey,
             utc: useUtc,
+            gantt: g,
             onJump: cb.onJump,
             onDismissFocus: function () { btn.focus(); },
           });
@@ -1066,22 +1723,23 @@
       var bgH = pWrap.getBoundingClientRect ? Math.round(pWrap.getBoundingClientRect().height) : 0;
       if (bgH < prH + 20) bgH = prH + lanes.length * 60;
       bgSvg.setAttribute('viewBox', '0 0 ' + trackW + ' ' + bgH);
-      ticks.forEach(function (tk) {
+      band2P.ticks.forEach(function (tk) {
         bgSvg.appendChild(svgEl(doc, 'line', { x1: tk.x, y1: prH, x2: tk.x, y2: bgH, class: 'tg-grid-line' }));
       });
-      (axis.foldBoxes || []).forEach(function (fb) {
+      (axisP.foldBoxes || []).forEach(function (fb) {
         bgSvg.appendChild(svgEl(doc, 'rect', { x: fb.x, y: prH, width: fb.width, height: bgH - prH, class: 'tg-fold-rect' }));
         drawFoldHatch(doc, bgSvg, fb.x, prH, fb.width, bgH - prH, 'tg-fold-hatch', null);
         bgSvg.appendChild(svgEl(doc, 'line', { x1: fb.x, y1: prH, x2: fb.x, y2: bgH, class: 'tg-fold-edge' }));
         bgSvg.appendChild(svgEl(doc, 'line', { x1: fb.x + fb.width, y1: prH, x2: fb.x + fb.width, y2: bgH, class: 'tg-fold-edge' }));
       });
-      markers.forEach(function (m) {
+      markersP.forEach(function (m) {
         bgSvg.appendChild(svgEl(doc, 'line', { x1: m.anchorX, y1: prH, x2: m.anchorX, y2: bgH, class: 'tg-marker-guide is-' + m.kind }));
       });
       if (matchedRestore) {
         openLaneSheet(doc, container, matchedRestore.lane, convId, {
           laneKey: matchedRestore.key,
           utc: useUtc,
+          gantt: g,
           quiet: true,
           onJump: cb.onJump,
           onDismissFocus: function () { matchedRestore.btn.focus(); },
@@ -1089,181 +1747,517 @@
       }
     } else {
       delete container.dataset.openSheetLane;
-      // Desktop multi-lane grid [Stage · Owner | SVG track | Elapsed] + abspos overlay guides & tooltip.
+      var savedZoom = (container._tgZoom && container._tgZoom.taskId === taskId) ? container._tgZoom : null;
+      var curZoom = cb.zoom != null ? Math.max(1, Number(cb.zoom)) : (savedZoom ? savedZoom.zoom : 1);
+
       var chart = htmlEl(doc, 'div', 'tg-chart');
-      chart.setAttribute('role', 'region');
-      chart.setAttribute('aria-label', 'Execution lanes');
+      var viewport = htmlEl(doc, 'div', 'tg-viewport');
+      viewport.setAttribute('role', 'region');
+      viewport.setAttribute('aria-label', 'Execution lanes');
+      var grid = htmlEl(doc, 'div', 'tg-grid');
+      viewport.appendChild(grid);
+      chart.appendChild(viewport);
 
       var hdrLeft = htmlEl(doc, 'div', 'tg-grid-head tg-col-label', 'Stage · Owner');
+      var rulerCell = htmlEl(doc, 'div', 'tg-ruler-cell');
       var rulerSvg = svgEl(doc, 'svg', {
         class: 'tg-ruler-svg',
         'aria-hidden': 'true',
       });
+      rulerCell.appendChild(rulerSvg);
       var hdrRight = htmlEl(doc, 'div', 'tg-grid-head tg-col-elapsed', 'Elapsed');
-      chart.appendChild(hdrLeft);
-      chart.appendChild(rulerSvg);
-      chart.appendChild(hdrRight);
+      grid.appendChild(hdrLeft);
+      grid.appendChild(rulerCell);
+      grid.appendChild(hdrRight);
       container.appendChild(chart);
 
-      var rectDesk = rulerSvg.getBoundingClientRect ? Math.round(rulerSvg.getBoundingClientRect().width) : 0;
-      trackW = trackWOverride || (rectDesk >= 120 ? rectDesk : Math.max(320, measW - 282));
-      measureEl = rulerSvg;
+      var leftColW = (hdrLeft.getBoundingClientRect && Math.round(hdrLeft.getBoundingClientRect().width)) || 224;
+      var rightColW = (hdrRight.getBoundingClientRect && Math.round(hdrRight.getBoundingClientRect().width)) || 78;
+      var chartW = (viewport.clientWidth && viewport.clientWidth > 120) ? viewport.clientWidth : Math.max(620, measW - 2);
+      var viewportTrackW = trackWOverride || Math.max(300, chartW - leftColW - rightColW);
+      var maxZoom = computeMaxZoom(g.window, viewportTrackW);
+      if (curZoom > maxZoom) curZoom = maxZoom;
+      trackW = viewportTrackW;
+      measureEl = rulerCell;
+      // The ruler cell grows with the zoomed canvas, so the settled track width is the viewport minus the sticky columns.
+      measureTrack = function () {
+        return Math.round(viewport.clientWidth - hdrLeft.getBoundingClientRect().width - hdrRight.getBoundingClientRect().width);
+      };
 
-      var axis = buildFoldAxis(g.window, trackW, { phone: false, utc: useUtc });
-      var markers = layoutMarkers(displayMarkers, axis, trackW);
-      var hasStackedMarkers = markers.some(function (m) { return m.row > 0; });
-      var ticks = computeTicks(axis, g.window, displayMarkers, { utc: useUtc });
-      var rulerH = hasStackedMarkers ? 74 : 58;
-      var laneH = 36;
-      var axisY = rulerH;
-      if (hasStackedMarkers) {
-        hdrLeft.classList.add('is-stacked');
-        rulerSvg.classList.add('is-stacked');
-        hdrRight.classList.add('is-stacked');
-      }
-      rulerSvg.setAttribute('viewBox', '0 0 ' + trackW + ' ' + rulerH);
-
-      (axis.foldBoxes || []).forEach(function (fb) {
-        var fcx = Math.max(32, Math.min(trackW - 32, fb.x + fb.width / 2));
-        rulerSvg.appendChild(svgEl(doc, 'rect', { x: fb.x, y: 0, width: fb.width, height: rulerH, class: 'tg-fold-rect' }));
-        drawFoldHatch(doc, rulerSvg, fb.x, 0, fb.width, rulerH, 'tg-fold-hatch', null);
-        rulerSvg.appendChild(svgEl(doc, 'line', { x1: fb.x, y1: 0, x2: fb.x, y2: rulerH, class: 'tg-fold-edge' }));
-        rulerSvg.appendChild(svgEl(doc, 'line', { x1: fb.x + fb.width, y1: 0, x2: fb.x + fb.width, y2: rulerH, class: 'tg-fold-edge' }));
-        rulerSvg.appendChild(svgEl(doc, 'text', { x: fcx, y: 18, 'text-anchor': 'middle', class: 'tg-fold-label' }, fb.label));
-        if (fb.dayLabel) {
-          rulerSvg.appendChild(svgEl(doc, 'text', { x: fcx, y: 33, 'text-anchor': 'middle', class: 'tg-fold-day' }, fb.dayLabel));
-        }
-      });
-      markers.forEach(function (m) {
-        var my = m.row === 0 ? 5 : 27;
-        rulerSvg.appendChild(svgEl(doc, 'line', { x1: m.anchorX, y1: my + 20, x2: m.anchorX, y2: rulerH, class: 'tg-marker-stem is-' + m.kind }));
-      });
-      markers.forEach(function (m) {
-        var my = m.row === 0 ? 5 : 27;
-        var mg = svgEl(doc, 'g', { class: 'tg-marker-pill is-' + m.kind });
-        mg.appendChild(svgEl(doc, 'rect', { x: m.pillX, y: my, width: m.pillW, height: 20, rx: 10, class: 'tg-marker-rect' }));
-        mg.appendChild(svgEl(doc, 'text', { x: m.pillX + m.pillW / 2, y: my + 13.5, 'text-anchor': 'middle', class: 'tg-marker-text' }, m.text));
-        rulerSvg.appendChild(mg);
-      });
-      ticks.forEach(function (tk) {
-        rulerSvg.appendChild(svgEl(doc, 'line', { x1: tk.x, y1: axisY - 5, x2: tk.x, y2: axisY, class: 'tg-grid-line' }));
-        rulerSvg.appendChild(svgEl(doc, 'text', { x: tk.x, y: axisY - 8, 'text-anchor': 'middle', class: 'tg-tick-text' }, tk.label));
-      });
-      rulerSvg.appendChild(svgEl(doc, 'line', { x1: 0, y1: rulerH - 0.5, x2: trackW, y2: rulerH - 0.5, class: 'tg-ruler-border' }));
-
-      // Shared abspos overlay SVG for marker guide lines and clamped tooltip (zero grid shift).
-      var totalH = rulerH + lanes.length * laneH;
-      var overlaySvg = svgEl(doc, 'svg', {
-        class: 'tg-overlay-svg',
-        viewBox: '0 0 ' + trackW + ' ' + totalH,
-        'aria-hidden': 'true',
-      });
-      markers.forEach(function (m) {
-        overlaySvg.appendChild(svgEl(doc, 'line', {
-          x1: m.anchorX, y1: rulerH, x2: m.anchorX, y2: totalH,
-          class: 'tg-marker-guide is-' + m.kind,
-        }));
-      });
-
-      var tipG = svgEl(doc, 'g', { class: 'tg-tooltip', hidden: '' });
-      var tipBg = svgEl(doc, 'rect', { x: 0, y: 0, width: 240, height: 54, rx: 8, class: 'tg-tip-bg' });
-      var tipT1 = svgEl(doc, 'text', { x: 10, y: 16, class: 'tg-tip-title' });
-      var tipT2 = svgEl(doc, 'text', { x: 10, y: 32, class: 'tg-tip-line tnum' });
-      var tipT3 = svgEl(doc, 'text', { x: 10, y: 47, class: 'tg-tip-meta tnum' });
-      tipG.appendChild(tipBg);
-      tipG.appendChild(tipT1);
-      tipG.appendChild(tipT2);
-      tipG.appendChild(tipT3);
-      overlaySvg.appendChild(tipG);
-
-      function showTooltip(l1, l2, l3, anchorX, laneIdx) {
-        tipT1.textContent = l1;
-        tipT2.textContent = l2;
-        tipT3.textContent = l3;
-        var maxLen = Math.max(l1.length, l2.length, l3.length);
-        var tipW = Math.min(trackW - 8, Math.max(170, Math.round(maxLen * 6.5 + 24)));
-        var tipH = 54;
-        tipBg.setAttribute('width', String(tipW));
-        var tx = Math.max(4, Math.min(trackW - tipW - 4, anchorX - tipW / 2));
-        var rowTop = rulerH + laneIdx * laneH;
-        var ty = rowTop >= tipH + 4 ? rowTop - tipH - 2 : Math.min(totalH - tipH - 2, rowTop + laneH + 2);
-        tipG.setAttribute('transform', 'translate(' + Math.round(tx) + ',' + Math.round(ty) + ')');
-        tipG.removeAttribute('hidden');
-      }
-
-      function hideTooltip() {
-        tipG.setAttribute('hidden', '');
-      }
-
-      var barGrid = [];
-      lanes.forEach(function (lane, laneIdx) {
+      var laneRows = [];
+      lanes.forEach(function (lane) {
         var stage = normStage(lane.stage);
-        var pplStr = formatPersonList(lane.people);
+        var stLbl = lane.label || stageLabel(stage, g);
 
         var lblCell = htmlEl(doc, 'div', 'tg-lane-label');
         lblCell.appendChild(htmlEl(doc, 'span', 'tg-dot is-' + stage));
         var textWrap = htmlEl(doc, 'span', 'tg-lane-copy');
-        textWrap.appendChild(htmlEl(doc, 'span', 'tg-lane-stage', stageLabel(stage)));
-        if (pplStr) {
+        textWrap.appendChild(htmlEl(doc, 'span', 'tg-lane-stage', stLbl));
+        if ((lane.people || []).length) {
           textWrap.appendChild(doc.createTextNode(' '));
-          textWrap.appendChild(htmlEl(doc, 'span', 'tg-lane-people muted', pplStr));
+          textWrap.appendChild(renderPeopleNodes(doc, lane.people, cb));
         }
         lblCell.appendChild(textWrap);
-        chart.appendChild(lblCell);
+        grid.appendChild(lblCell);
 
-        var trackSvg = svgEl(doc, 'svg', {
-          class: 'tg-track-svg',
-          viewBox: '0 0 ' + trackW + ' ' + laneH,
-        });
-        var laneBars = renderLaneTrack(doc, trackSvg, lane, laneIdx, axis, {
-          trackH: laneH,
-          barH: 22,
-          dividerTop: true,
-          interactive: true,
-          utc: useUtc,
-          ticks: ticks,
-          onInspectSpan: function (sp, sName, who, cx, lIdx) {
-            var line1 = sName + (who ? ' · ' + who : '') + (sp.label ? ' (' + sp.label + ')' : '');
-            var waitStr = (sp.wait_start != null && sp.wait_start < sp.start)
-              ? ' · waited ' + formatDuration(sp.start - sp.wait_start) : '';
-            var line2 = formatShortTime(sp.start, useUtc) + '–' + formatShortTime(sp.end, useUtc) +
-              ' · ' + formatDuration(sp.end - sp.start) + waitStr;
-            var midPart = sp.from_mid != null && sp.to_mid != null && sp.from_mid !== sp.to_mid
-              ? '#' + sp.from_mid + ' → #' + sp.to_mid
-              : (sp.to_mid != null ? '#' + sp.to_mid : '');
-            var line3 = (midPart ? midPart + ' · ' : '') + 'click or Enter to jump';
-            showTooltip(line1, line2, line3, cx, lIdx);
-          },
-          onInspectDot: function (dot, dx, lIdx) {
-            showTooltip('Intake · Owner message', formatShortTime(dot.at, useUtc), '#' + dot.mid + ' · click to jump', dx, lIdx);
-          },
-          onLeave: hideTooltip,
-          onJump: function (mid) {
-            if (cb.onJump) cb.onJump(mid, convId);
-          },
-        });
-        barGrid.push(laneBars);
-        chart.appendChild(trackSvg);
+        var trackCell = htmlEl(doc, 'div', 'tg-track-cell');
+        var trackSvg = svgEl(doc, 'svg', { class: 'tg-track-svg' });
+        trackCell.appendChild(trackSvg);
+        grid.appendChild(trackCell);
 
-        chart.appendChild(htmlEl(doc, 'div', 'tg-lane-elapsed tnum', formatDuration(lane.elapsed_sec)));
+        var elpCell = htmlEl(doc, 'div', 'tg-lane-elapsed tnum', formatDuration(lane.elapsed_sec));
+        grid.appendChild(elpCell);
+        laneRows.push({ lane: lane, trackSvg: trackSvg });
       });
 
-      chart.appendChild(overlaySvg);
+      var overlaySvg = svgEl(doc, 'svg', {
+        class: 'tg-overlay-svg',
+        'aria-hidden': 'true',
+      });
+      grid.appendChild(overlaySvg);
 
-      // Keyboard navigation: arrows move between bars/lanes, Enter jumps, Tab never moves focus.
-      var nonEmptyRows = barGrid.map(function (arr, idx) { return arr.length ? idx : -1; }).filter(function (x) { return x >= 0; });
+      var state = {
+        zoom: curZoom,
+        maxZoom: maxZoom,
+        viewportTrackW: viewportTrackW,
+        canvasW: viewportTrackW,
+        axis: null,
+        rulerH: 60,
+        totalH: 0,
+        barGrid: [],
+      };
+      var zoomCtl = ensureZoomResetControl(doc, function () { applyZoom(1, null); });
+
+      var tipG = null;
+      var tipBg = null;
+      var tipT1 = null;
+      var tipT2 = null;
+      var tipT3 = null;
+      var scrubLine = null;
+      var scrubPillG = null;
+      var scrubPillBg = null;
+      var scrubPillText = null;
+
+      function hideTooltip() {
+        if (tipG) tipG.setAttribute('hidden', '');
+      }
+
+      function hideScrubber() {
+        if (scrubLine) scrubLine.setAttribute('hidden', '');
+        if (scrubPillG) scrubPillG.setAttribute('hidden', '');
+      }
+
+      function showTooltip(l1, l2, l3, anchorX, rowCenterY) {
+        if (!tipG) return;
+        tipT1.textContent = l1;
+        tipT2.textContent = l2;
+        tipT3.textContent = l3;
+        var maxLen = Math.max(l1.length, l2.length, l3.length);
+        var tipW = Math.min(viewportTrackW - 8, Math.max(176, Math.round(maxLen * 6.5 + 24)));
+        var tipH = 54;
+        tipBg.setAttribute('width', String(tipW));
+        var visL = viewport.scrollLeft || 0;
+        var visR = visL + viewportTrackW;
+        var tx = Math.max(visL + 4, Math.min(visR - tipW - 4, anchorX - tipW / 2));
+        var rowTop = state.rulerH + rowCenterY - 18;
+        var ty = rowTop >= tipH + 6 ? rowTop - tipH - 2 : Math.min(state.totalH - tipH - 2, rowTop + 36);
+        tipG.setAttribute('transform', 'translate(' + Math.round(tx) + ',' + Math.round(ty) + ')');
+        tipG.removeAttribute('hidden');
+      }
+
+      function showScrubber(xCanvas) {
+        if (!state.axis || !scrubLine || !scrubPillG) return;
+        var clampedX = Math.max(state.axis.padL, Math.min(state.canvasW - state.axis.padR, xCanvas));
+        var rx = Math.round(clampedX * 10) / 10;
+        scrubLine.setAttribute('x1', String(rx));
+        scrubLine.setAttribute('x2', String(rx));
+        scrubLine.removeAttribute('hidden');
+
+        var fold = state.axis.foldAtX(clampedX);
+        var readout = fold
+          ? fold.label
+          : (formatElapsed(Math.max(0, state.axis.fromX(clampedX) - Number(g.window.start))) +
+             ' · ' + formatShortTime(state.axis.fromX(clampedX), useUtc));
+        var pillW = Math.round(readout.length * 6.1 + 14);
+        scrubPillBg.setAttribute('width', String(pillW));
+        scrubPillText.setAttribute('x', String(Math.round(pillW * 5) / 10));
+        scrubPillText.textContent = readout;
+
+        var visL = viewport.scrollLeft || 0;
+        var visR = visL + viewportTrackW;
+        var px = Math.max(visL + 4, Math.min(visR - pillW - 4, clampedX - pillW / 2));
+        scrubPillG.setAttribute('transform', 'translate(' + Math.round(px) + ',4)');
+        scrubPillG.removeAttribute('hidden');
+      }
+
+      function syncStickyShadows() {
+        var sl = viewport.scrollLeft || 0;
+        var maxSl = Math.max(0, state.canvasW - state.viewportTrackW);
+        viewport.classList.toggle('is-zoomed', state.zoom > 1.001);
+        viewport.classList.toggle('is-scrolled-l', sl > 2);
+        viewport.classList.toggle('is-scrolled-r', state.zoom > 1.001 && sl < maxSl - 2);
+      }
+
+      function updateZoomButton() {
+        if (!zoomCtl) return;
+        if (state.zoom > 1.001) {
+          zoomCtl.textContent = (Math.round(state.zoom * 10) / 10).toFixed(1) + '× · Reset';
+          zoomCtl.hidden = false;
+        } else {
+          zoomCtl.hidden = true;
+        }
+      }
+
+      function rebuildTrackPass() {
+        var canvasW = Math.max(viewportTrackW, Math.round(viewportTrackW * state.zoom));
+        state.canvasW = canvasW;
+        var axis = buildFoldAxis(g.window, canvasW, { phone: false, utc: useUtc, zoom: state.zoom });
+        state.axis = axis;
+        var markers = layoutMarkers(displayMarkers, axis, canvasW);
+        var hasStackedMarkers = markers.some(function (m) { return m.row > 0; });
+        var rulerH = hasStackedMarkers ? 80 : 60;
+        var axisY = rulerH;
+        state.rulerH = rulerH;
+
+        hdrLeft.classList.toggle('is-stacked', hasStackedMarkers);
+        rulerSvg.classList.toggle('is-stacked', hasStackedMarkers);
+        hdrRight.classList.toggle('is-stacked', hasStackedMarkers);
+
+        var band2 = computeRulerBand2Layout(axis, g.window, displayMarkers, { utc: useUtc });
+        var ticks = band2.ticks;
+
+        while (rulerSvg.firstChild) rulerSvg.removeChild(rulerSvg.firstChild);
+        rulerSvg.setAttribute('width', String(canvasW));
+        rulerSvg.setAttribute('height', String(rulerH));
+        rulerSvg.setAttribute('viewBox', '0 0 ' + canvasW + ' ' + rulerH);
+
+        (axis.foldBoxes || []).forEach(function (fb) {
+          rulerSvg.appendChild(svgEl(doc, 'rect', { x: fb.x, y: 0, width: fb.width, height: rulerH, class: 'tg-fold-rect' }));
+          drawFoldHatch(doc, rulerSvg, fb.x, 0, fb.width, rulerH, 'tg-fold-hatch', null);
+          rulerSvg.appendChild(svgEl(doc, 'line', { x1: fb.x, y1: 0, x2: fb.x, y2: rulerH, class: 'tg-fold-edge' }));
+          rulerSvg.appendChild(svgEl(doc, 'line', { x1: fb.x + fb.width, y1: 0, x2: fb.x + fb.width, y2: rulerH, class: 'tg-fold-edge' }));
+        });
+        band2.foldLabels.forEach(function (fl) {
+          rulerSvg.appendChild(svgEl(doc, 'text', { x: fl.x, y: axisY - 9, 'text-anchor': 'middle', class: 'tg-fold-label' }, fl.text));
+        });
+        markers.forEach(function (m) {
+          var my = m.row === 0 ? 4 : 26;
+          rulerSvg.appendChild(svgEl(doc, 'line', { x1: m.anchorX, y1: my + 20, x2: m.anchorX, y2: rulerH, class: 'tg-marker-stem is-' + m.kind }));
+        });
+        markers.forEach(function (m) {
+          var my = m.row === 0 ? 4 : 26;
+          var mg = svgEl(doc, 'g', { class: 'tg-marker-pill is-' + m.kind });
+          mg.appendChild(svgEl(doc, 'rect', { x: m.pillX, y: my, width: m.pillW, height: 20, rx: 10, class: 'tg-marker-rect' }));
+          mg.appendChild(svgEl(doc, 'text', { x: m.pillX + m.pillW / 2, y: my + 13.5, 'text-anchor': 'middle', class: 'tg-marker-text' }, m.text));
+          rulerSvg.appendChild(mg);
+        });
+        ticks.forEach(function (tk) {
+          rulerSvg.appendChild(svgEl(doc, 'line', { x1: tk.x, y1: axisY - 5, x2: tk.x, y2: axisY, class: 'tg-tick-line' }));
+          rulerSvg.appendChild(svgEl(doc, 'text', { x: tk.x, y: axisY - 9, 'text-anchor': 'middle', class: 'tg-tick-text' }, tk.label));
+        });
+        rulerSvg.appendChild(svgEl(doc, 'line', { x1: 0, y1: rulerH - 0.5, x2: canvasW, y2: rulerH - 0.5, class: 'tg-ruler-border' }));
+
+        var barGrid = [];
+        var lanesOffsetY = 0;
+        laneRows.forEach(function (entry, laneIdx) {
+          var lay = computeLaneLayout(entry.lane, axis, { trackH: 36, subtrackH: 28, barH: 22 });
+          var rowOffsetY = lanesOffsetY;
+          lanesOffsetY += lay.laneH;
+          while (entry.trackSvg.firstChild) entry.trackSvg.removeChild(entry.trackSvg.firstChild);
+          entry.trackSvg.setAttribute('width', String(canvasW));
+          entry.trackSvg.setAttribute('height', String(lay.laneH));
+          entry.trackSvg.setAttribute('viewBox', '0 0 ' + canvasW + ' ' + lay.laneH);
+          var laneBars = renderLaneTrack(doc, entry.trackSvg, entry.lane, laneIdx, axis, {
+            gantt: g,
+            layout: lay,
+            trackH: lay.laneH,
+            barH: 22,
+            dividerTop: true,
+            interactive: true,
+            utc: useUtc,
+            ticks: ticks,
+            providerName: providerLabel,
+            onInspectSpan: function (sp, sName, who, cx, lIdx, slotCenterY) {
+              var line1 = sName + (who ? ' · ' + who : '') + (sp.label ? ' (' + sp.label + ')' : '');
+              var waitStr = (sp.wait_start != null && sp.wait_start < sp.start)
+                ? ' · waited ' + formatDuration(sp.start - sp.wait_start) : '';
+              var line2 = formatShortTime(sp.start, useUtc) + '–' + formatShortTime(sp.end, useUtc) +
+                ' · ' + formatDuration(sp.end - sp.start) + waitStr;
+              var midPart = sp.from_mid != null && sp.to_mid != null && sp.from_mid !== sp.to_mid
+                ? '#' + sp.from_mid + ' → #' + sp.to_mid
+                : (sp.to_mid != null ? '#' + sp.to_mid : '');
+              var line3 = (midPart ? midPart + ' · ' : '') + 'click or Enter to jump';
+              showTooltip(line1, line2, line3, cx, rowOffsetY + slotCenterY);
+            },
+            onInspectDot: function (dot, dx) {
+              showTooltip('Intake · Owner message', formatShortTime(dot.at, useUtc), '#' + dot.mid + ' · click to jump', dx, rowOffsetY + Math.round(lay.laneH / 2));
+            },
+            onLeave: hideTooltip,
+            onJump: function (mid) {
+              if (cb.onJump) cb.onJump(mid, convId);
+            },
+          });
+          barGrid.push(laneBars);
+        });
+        state.barGrid = barGrid;
+        var totalH = rulerH + lanesOffsetY;
+        state.totalH = totalH;
+
+        while (overlaySvg.firstChild) overlaySvg.removeChild(overlaySvg.firstChild);
+        overlaySvg.setAttribute('width', String(canvasW));
+        overlaySvg.setAttribute('height', String(totalH));
+        overlaySvg.setAttribute('viewBox', '0 0 ' + canvasW + ' ' + totalH);
+        markers.forEach(function (m) {
+          overlaySvg.appendChild(svgEl(doc, 'line', {
+            x1: m.anchorX, y1: rulerH, x2: m.anchorX, y2: totalH,
+            class: 'tg-marker-guide is-' + m.kind,
+          }));
+        });
+
+        scrubLine = svgEl(doc, 'line', {
+          x1: 0, y1: 0, x2: 0, y2: totalH,
+          class: 'tg-scrubber-line', hidden: '',
+        });
+        overlaySvg.appendChild(scrubLine);
+
+        scrubPillG = svgEl(doc, 'g', { class: 'tg-scrubber-pill', hidden: '' });
+        scrubPillBg = svgEl(doc, 'rect', { x: 0, y: 0, width: 84, height: 18, rx: 9, class: 'tg-scrubber-rect' });
+        scrubPillText = svgEl(doc, 'text', { x: 42, y: 12.5, 'text-anchor': 'middle', class: 'tg-scrubber-text tnum' });
+        scrubPillG.appendChild(scrubPillBg);
+        scrubPillG.appendChild(scrubPillText);
+        overlaySvg.appendChild(scrubPillG);
+
+        tipG = svgEl(doc, 'g', { class: 'tg-tooltip', hidden: '' });
+        tipBg = svgEl(doc, 'rect', { x: 0, y: 0, width: 240, height: 54, rx: 8, class: 'tg-tip-bg' });
+        tipT1 = svgEl(doc, 'text', { x: 10, y: 16, class: 'tg-tip-title' });
+        tipT2 = svgEl(doc, 'text', { x: 10, y: 32, class: 'tg-tip-line tnum' });
+        tipT3 = svgEl(doc, 'text', { x: 10, y: 47, class: 'tg-tip-meta tnum' });
+        tipG.appendChild(tipBg);
+        tipG.appendChild(tipT1);
+        tipG.appendChild(tipT2);
+        tipG.appendChild(tipT3);
+        overlaySvg.appendChild(tipG);
+
+        updateZoomButton();
+        syncStickyShadows();
+      }
+
+      function applyZoom(targetZoom, clientX) {
+        // A wheel callback can outlive its chart: a refresh replaced this viewport, so it must not save stale zoom.
+        if (!viewport.isConnected) return;
+        var nextZoom = Math.max(1, Math.min(state.maxZoom, Number(targetZoom) || 1));
+        if (Math.abs(nextZoom - 1) < 0.02) nextZoom = 1;
+        if (Math.abs(nextZoom - state.zoom) < 0.001) return;
+
+        var oldAxis = state.axis;
+        var rulerRect = rulerSvg.getBoundingClientRect ? rulerSvg.getBoundingClientRect() : null;
+        var vpOffset = viewportTrackW / 2;
+        if (clientX != null && rulerRect) {
+          vpOffset = Math.max(0, Math.min(viewportTrackW, clientX - (rulerRect.left + (viewport.scrollLeft || 0))));
+        }
+        var anchorTs = oldAxis ? oldAxis.fromX((viewport.scrollLeft || 0) + vpOffset) : null;
+
+        state.zoom = nextZoom;
+        hideTooltip();
+        rebuildTrackPass();
+
+        if (nextZoom <= 1) {
+          viewport.scrollLeft = 0;
+        } else if (anchorTs != null && state.axis) {
+          var newX = state.axis.toX(anchorTs);
+          var maxSl = Math.max(0, state.canvasW - viewportTrackW);
+          viewport.scrollLeft = Math.max(0, Math.min(maxSl, Math.round(newX - vpOffset)));
+        }
+        syncStickyShadows();
+        container._tgZoom = { taskId: taskId, zoom: state.zoom, scrollLeft: viewport.scrollLeft || 0, leftTs: leftEdgeTs() };
+      }
+
+      // Time at the visible left edge: lets a quiet refresh keep the same view even when the axis end moves.
+      function leftEdgeTs() {
+        if (!state.axis || state.zoom <= 1) return null;
+        var ts = state.axis.fromX(viewport.scrollLeft || 0);
+        // Inside the left padding fromX clamps to the window start; keep the raw offset there instead.
+        return ts > Number(g.window.start) ? ts : null;
+      }
+      // A refresh reads the live scroll position right before it rebuilds, never a stale scroll event.
+      container._tgSnapshot = function () {
+        if (container._tgZoom && container._tgZoom.taskId === taskId) {
+          container._tgZoom.scrollLeft = viewport.scrollLeft || 0;
+          container._tgZoom.leftTs = leftEdgeTs();
+        }
+      };
+
+      rebuildTrackPass();
+      if (savedZoom && savedZoom.zoom > 1 && (savedZoom.scrollLeft || savedZoom.leftTs != null)) {
+        var restoreX = savedZoom.leftTs != null && state.axis ? state.axis.toX(savedZoom.leftTs) : savedZoom.scrollLeft;
+        viewport.scrollLeft = Math.min(Math.max(0, state.canvasW - viewportTrackW), Math.max(0, Math.round(restoreX)));
+        syncStickyShadows();
+      }
+
+      // Cursor-anchored wheel zoom & pan respecting vertical lane scrolling on overflowing charts.
+      var pendingWheel = null;
+      var wheelRaf = 0;
+      function scheduleWheelZoom(factor, clientX) {
+        if (!pendingWheel) pendingWheel = { factor: 1, clientX: clientX };
+        pendingWheel.factor *= factor;
+        pendingWheel.clientX = clientX;
+        if (!wheelRaf) {
+          var raf = doc.defaultView && doc.defaultView.requestAnimationFrame;
+          if (raf) {
+            wheelRaf = raf(function () {
+              wheelRaf = 0;
+              if (!pendingWheel) return;
+              var job = pendingWheel;
+              pendingWheel = null;
+              applyZoom(state.zoom * job.factor, job.clientX);
+            });
+          } else {
+            var jobSync = pendingWheel;
+            pendingWheel = null;
+            applyZoom(state.zoom * jobSync.factor, jobSync.clientX);
+          }
+        }
+      }
+      viewport.addEventListener('wheel', function (ev) {
+        var dx = Number(ev.deltaX) || 0;
+        var dy = Number(ev.deltaY) || 0;
+        var inRuler = !!(ev.target && ev.target.closest && ev.target.closest('.tg-ruler-svg, .tg-ruler-cell'));
+        var inSide = !!(ev.target && ev.target.closest && ev.target.closest('.tg-lane-label, .tg-lane-elapsed, .tg-grid-head'));
+        var inTracks = !!(ev.target && ev.target.closest && ev.target.closest('.tg-track-svg, .tg-track-cell'));
+
+        if (ev.ctrlKey || ev.metaKey || inRuler) {
+          ev.preventDefault();
+          scheduleWheelZoom(Math.pow(1.0025, -(dy || dx)), ev.clientX);
+          return;
+        }
+
+        if (ev.shiftKey || (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 0)) {
+          if (state.zoom > 1.001) {
+            ev.preventDefault();
+            var panDelta = (ev.shiftKey && Math.abs(dy) >= Math.abs(dx)) ? dy : dx;
+            viewport.scrollLeft += panDelta;
+            syncStickyShadows();
+          }
+          return;
+        }
+
+        if (inSide) return;
+        if (inTracks) {
+          // Owner #12544: vertical wheel scrolls overflowing long charts vertically; otherwise zooms cursor-anchored.
+          var hasVertOverflow = container.scrollHeight > container.clientHeight + 2;
+          if (hasVertOverflow) return;
+          ev.preventDefault();
+          scheduleWheelZoom(Math.pow(1.0022, -dy), ev.clientX);
+        }
+      }, { passive: false });
+
+      viewport.addEventListener('scroll', function () {
+        syncStickyShadows();
+        if (container._tgZoom && container._tgZoom.taskId === taskId) {
+          container._tgZoom.scrollLeft = viewport.scrollLeft || 0;
+          container._tgZoom.leftTs = leftEdgeTs();
+        }
+      });
+
+      // Ruler hover elapsed readout + double-click reset.
+      rulerSvg.addEventListener('pointermove', function (ev) {
+        if (!state.axis || !rulerSvg.getBoundingClientRect) return;
+        var rr = rulerSvg.getBoundingClientRect();
+        showScrubber(ev.clientX - rr.left);
+      });
+      rulerSvg.addEventListener('pointerleave', hideScrubber);
+      rulerSvg.addEventListener('dblclick', function (ev) {
+        ev.preventDefault();
+        applyZoom(1, null);
+      });
+
+      // Drag-pan with 5px dead-zone + one-shot click guard so click-to-jump always works.
+      var drag = null;
+      var suppressNextClick = false;
+      viewport.addEventListener('pointerdown', function (ev) {
+        if (ev.button !== 0 || state.zoom <= 1.001) return;
+        if (ev.target && ev.target.closest && ev.target.closest('.tg-lane-label, .tg-lane-elapsed, .tg-grid-head')) return;
+        drag = {
+          active: false,
+          pointerId: ev.pointerId,
+          startX: ev.clientX,
+          startY: ev.clientY,
+          startScroll: viewport.scrollLeft || 0,
+        };
+      });
+      viewport.addEventListener('pointermove', function (ev) {
+        if (!drag || ev.pointerId !== drag.pointerId) return;
+        var dx = ev.clientX - drag.startX;
+        var dy = ev.clientY - drag.startY;
+        if (!drag.active && Math.abs(dx) >= 5 && Math.abs(dx) >= Math.abs(dy)) {
+          drag.active = true;
+          viewport.classList.add('is-panning');
+          hideTooltip();
+          hideScrubber();
+          if (viewport.setPointerCapture) {
+            try { viewport.setPointerCapture(ev.pointerId); } catch (_e) { /* ok */ }
+          }
+        }
+        if (drag.active) {
+          viewport.scrollLeft = drag.startScroll - dx;
+          syncStickyShadows();
+        }
+      });
+      function endDrag(ev) {
+        if (!drag || ev.pointerId !== drag.pointerId) return;
+        if (drag.active) {
+          suppressNextClick = true;
+          viewport.classList.remove('is-panning');
+          setTimeout(function () { suppressNextClick = false; }, 0);
+        }
+        drag = null;
+      }
+      viewport.addEventListener('pointerup', endDrag);
+      viewport.addEventListener('pointercancel', endDrag);
+      viewport.addEventListener('click', function (ev) {
+        if (suppressNextClick) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          suppressNextClick = false;
+        }
+      }, true);
+
+      // Keyboard nav (arrows between bars/lanes + +/-/0 zoom).
       chart.addEventListener('keydown', function (ev) {
         if (ev.key === 'Tab') {
           ev.preventDefault();
+          return;
+        }
+        if (ev.key === '+' || ev.key === '=') {
+          ev.preventDefault();
+          applyZoom(state.zoom * 1.4, null);
+          return;
+        }
+        if (ev.key === '-' || ev.key === '_') {
+          ev.preventDefault();
+          applyZoom(state.zoom / 1.4, null);
+          return;
+        }
+        if (ev.key === '0') {
+          ev.preventDefault();
+          applyZoom(1, null);
           return;
         }
         var targetBar = ev.target && ev.target.closest ? ev.target.closest('.tg-bar') : null;
         if (!targetBar) return;
         var lIdx = Number(targetBar.getAttribute('data-lane'));
         var sIdx = Number(targetBar.getAttribute('data-span'));
+        var rowBars = state.barGrid[lIdx] || [];
+        var curPosIdx = -1;
+        for (var bi = 0; bi < rowBars.length; bi += 1) {
+          if (Number(rowBars[bi].node.getAttribute('data-span')) === sIdx) {
+            curPosIdx = bi;
+            break;
+          }
+        }
         if (ev.key === 'Enter' || ev.key === ' ') {
           ev.preventDefault();
-          var cur = barGrid[lIdx] && barGrid[lIdx][sIdx];
+          var cur = curPosIdx >= 0 ? rowBars[curPosIdx] : null;
           if (cur && cb.onJump) {
             var mid = cur.span.to_mid != null ? cur.span.to_mid : cur.span.from_mid;
             if (mid != null) cb.onJump(mid, convId);
@@ -1272,18 +2266,19 @@
         }
         if (ev.key === 'ArrowRight') {
           ev.preventDefault();
-          var next = barGrid[lIdx] && barGrid[lIdx][sIdx + 1];
+          var next = curPosIdx >= 0 ? rowBars[curPosIdx + 1] : null;
           if (next) next.node.focus();
         } else if (ev.key === 'ArrowLeft') {
           ev.preventDefault();
-          var prev = barGrid[lIdx] && barGrid[lIdx][sIdx - 1];
+          var prev = curPosIdx > 0 ? rowBars[curPosIdx - 1] : null;
           if (prev) prev.node.focus();
         } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
           ev.preventDefault();
-          var curObj = barGrid[lIdx] && barGrid[lIdx][sIdx];
-          var curPos = nonEmptyRows.indexOf(lIdx);
-          if (curPos < 0) return;
-          var targetPos = curPos + (ev.key === 'ArrowDown' ? 1 : -1);
+          var nonEmptyRows = state.barGrid.map(function (arr, idx) { return arr.length ? idx : -1; }).filter(function (x) { return x >= 0; });
+          var curObj = curPosIdx >= 0 ? rowBars[curPosIdx] : null;
+          var curRowPos = nonEmptyRows.indexOf(lIdx);
+          if (curRowPos < 0) return;
+          var targetPos = curRowPos + (ev.key === 'ArrowDown' ? 1 : -1);
           if (targetPos >= nonEmptyRows.length) {
             if (cb.onFocusClose) cb.onFocusClose();
             return;
@@ -1292,7 +2287,7 @@
             if (cb.onFocusTabs) cb.onFocusTabs();
             return;
           }
-          var targetLane = barGrid[nonEmptyRows[targetPos]];
+          var targetLane = state.barGrid[nonEmptyRows[targetPos]];
           var best = targetLane[0];
           if (curObj) {
             var bestDist = Math.abs(best.center - curObj.center);
@@ -1308,8 +2303,9 @@
 
     if (!trackWOverride && measureEl && doc.defaultView && doc.defaultView.requestAnimationFrame) {
       doc.defaultView.requestAnimationFrame(function () {
-        if (!measureEl.isConnected || !measureEl.getBoundingClientRect) return;
-        var actualW = Math.round(measureEl.getBoundingClientRect().width);
+        if (!measureEl.isConnected || !measureEl.getBoundingClientRect || !measureTrack) return;
+        var actualW = measureTrack();
+        if (actualW >= 120) container._tgMeasured = { cw: container.clientWidth || 0, phone: phone, trackW: actualW };
         if (actualW >= 120 && Math.abs(actualW - trackW) > 1) {
           var nextCb = {};
           Object.keys(cb).forEach(function (k) { nextCb[k] = cb[k]; });
@@ -1320,25 +2316,39 @@
       });
     }
 
-    // Bottom legend + snapshot meta + footnote.
+    // Dynamic footer legend: show only stages present in lanes, plus owner dot / inferred verdict iff present.
     var foot = htmlEl(doc, 'div', 'tg-footer');
     var footRow = htmlEl(doc, 'div', 'tg-foot-row');
     var leg = htmlEl(doc, 'div', 'tg-legend');
-    [['intake', 'Intake'], ['spec', 'Spec'], ['build', 'Build'], ['review', 'Review'],
-     ['qa', 'QA'], ['release', 'Release']].forEach(function (pair) {
+    var seenStages = {};
+    var hasOwnerDot = false;
+    var hasInferredChip = false;
+    lanes.forEach(function (ln) {
+      seenStages[normStage(ln.stage)] = 1;
+      if ((ln.dots || []).length) hasOwnerDot = true;
+      (ln.spans || []).forEach(function (sp) {
+        if (sp.verdict && sp.inferred) hasInferredChip = true;
+      });
+    });
+    ['intake', 'spec', 'build', 'review', 'qa', 'release', 'blocked'].forEach(function (stKey) {
+      if (!seenStages[stKey]) return;
       var item = htmlEl(doc, 'span', 'tg-leg-item');
-      item.appendChild(htmlEl(doc, 'span', 'tg-dot is-' + pair[0]));
-      item.appendChild(htmlEl(doc, 'span', '', pair[1]));
+      item.appendChild(htmlEl(doc, 'span', 'tg-dot is-' + stKey));
+      item.appendChild(htmlEl(doc, 'span', '', stageLabel(stKey, g)));
       leg.appendChild(item);
     });
-    var ownerItem = htmlEl(doc, 'span', 'tg-leg-item muted');
-    ownerItem.appendChild(htmlEl(doc, 'span', 'tg-leg-owner'));
-    ownerItem.appendChild(htmlEl(doc, 'span', '', 'Owner message'));
-    leg.appendChild(ownerItem);
-    var infItem = htmlEl(doc, 'span', 'tg-leg-item muted');
-    infItem.appendChild(htmlEl(doc, 'span', 'tg-leg-chip'));
-    infItem.appendChild(htmlEl(doc, 'span', '', 'Verdict read from reply'));
-    leg.appendChild(infItem);
+    if (hasOwnerDot) {
+      var ownerItem = htmlEl(doc, 'span', 'tg-leg-item muted');
+      ownerItem.appendChild(htmlEl(doc, 'span', 'tg-leg-owner'));
+      ownerItem.appendChild(htmlEl(doc, 'span', '', 'Owner message'));
+      leg.appendChild(ownerItem);
+    }
+    if (hasInferredChip) {
+      var infItem = htmlEl(doc, 'span', 'tg-leg-item muted');
+      infItem.appendChild(htmlEl(doc, 'span', 'tg-leg-chip'));
+      infItem.appendChild(htmlEl(doc, 'span', '', 'Verdict read from reply'));
+      leg.appendChild(infItem);
+    }
     footRow.appendChild(leg);
 
     var lastMid = null;
@@ -1358,61 +2368,42 @@
       footRow.appendChild(htmlEl(doc, 'span', 'tg-snap-meta muted tnum', snapStr));
     }
     foot.appendChild(footRow);
-    foot.appendChild(htmlEl(doc, 'p', 'tg-footnote muted', resolveFootnote(g)));
+    var footStr = resolveFootnote(g);
+    if (footStr) foot.appendChild(htmlEl(doc, 'p', 'tg-footnote muted', footStr));
     container.appendChild(foot);
   }
 
   function resolvePalette(doc) {
-    var dark = doc.documentElement && doc.documentElement.dataset && doc.documentElement.dataset.theme === 'dark';
-    var cs = doc.defaultView && doc.defaultView.getComputedStyle ? doc.defaultView.getComputedStyle(doc.documentElement) : null;
-    function tok(name, lightFallback, darkFallback) {
-      var v = cs ? cs.getPropertyValue(name).trim() : '';
-      return v || (dark ? darkFallback : lightFallback);
+    var html = doc && doc.documentElement;
+    var attrTheme = html && html.getAttribute ? html.getAttribute('data-theme') : '';
+    var dark = attrTheme === 'dark';
+    if (!attrTheme && root.matchMedia) {
+      try { dark = !!root.matchMedia('(prefers-color-scheme: dark)').matches; } catch (_e) { dark = false; }
     }
+    var base = PALETTE_TOKENS[dark ? 'dark' : 'light'];
     return {
-      bg: tok('--raised', '#ffffff', '#1b1d22'),
-      card: tok('--card', '#f8fafc', '#23262d'),
-      text: tok('--text', '#181a1f', '#eef1f6'),
-      muted: tok('--muted', '#5f6368', '#9aa0a6'),
-      line: tok('--line', '#e2e5ea', '#313640'),
-      grid: tok('--tg-grid', '#eef0f3', '#26282c'),
-      barText: dark ? '#121316' : '#ffffff',
-      foldBg: dark ? '#1b1c1f' : '#e9ebef',
-      foldStripe: dark ? '#26282c' : '#cbd5e1',
-      wait: tok('--muted', '#64748b', '#94a3b8'),
-      stages: {
-        intake: tok('--tl-request', '#64748b', '#94a3b8'),
-        spec: tok('--tl-spec', '#7c3aed', '#c084fc'),
-        build: tok('--tl-build', '#155ec4', '#8ab4f8'),
-        review: tok('--tl-review', '#0284c7', '#38bdf8'),
-        qa: tok('--tl-qa', '#15803d', '#4ade80'),
-        release: tok('--tg-release', '#0f766e', '#2dd4bf'),
-        blocked: tok('--tl-blocked', '#c5221f', '#f28b82'),
-        other: tok('--tl-note', '#5f6368', '#9aa0a6'),
-      },
+      dark: dark,
+      bg: base.bg,
+      card: base.card,
+      surface: base.surface,
+      rulerBg: base.rulerBg,
+      text: base.text,
+      muted: base.muted,
+      line: base.line,
+      lineStrong: base.lineStrong,
+      grid: base.grid,
+      barText: base.barText,
+      foldBg: base.foldBg,
+      foldStripe: base.foldStripe,
+      wait: base.wait,
+      stages: Object.assign({}, base.stages),
+      edges: base.edges ? Object.assign({}, base.edges) : null,
       chips: {
-        hold: {
-          bg: dark ? '#3b372c' : '#f4ebe0',
-          stroke: dark ? '#fdd663' : '#a35a00',
-          text: dark ? '#fdd663' : '#a35a00',
-        },
-        pass: {
-          bg: dark ? '#2c3532' : '#e3eee6',
-          stroke: dark ? '#81c995' : '#147231',
-          text: dark ? '#81c995' : '#147231',
-        },
-        blocked: {
-          bg: dark ? '#3b1f1b' : '#fef2f2',
-          stroke: dark ? '#f87171' : '#dc2626',
-          text: dark ? '#fca5a5' : '#991b1b',
-        },
+        pass: Object.assign({}, base.chips.pass),
+        hold: Object.assign({}, base.chips.hold),
+        blocked: Object.assign({}, base.chips.blocked),
       },
-      markers: {
-        open: dark ? '#94a3b8' : '#475569',
-        gate: dark ? '#fbbf24' : '#b45309',
-        live: dark ? '#2dd4bf' : '#0f766e',
-        now: dark ? '#60a5fa' : '#1d4ed8',
-      },
+      markers: Object.assign({}, base.markers),
     };
   }
 
@@ -1425,7 +2416,6 @@
       .replace(/'/g, '&#39;');
   }
 
-  // Serializes DOM SVG cleanly via DOM attributes and child nodes.
   function serializeNode(node) {
     var tag = node.nodeName;
     var parts = ['<' + tag];
@@ -1453,7 +2443,7 @@
     return parts.join('');
   }
 
-  // Standalone SVG builder (zero external href/url() refs, resolved colors in presentation attrs).
+  // Standalone SVG builder (1x reproducible overview, resolved concrete hexes, zero href/url()).
   function buildStandaloneSvgString(timeline, docOrOpts, maybeOpts) {
     var doc = docOrOpts && docOrOpts.createElementNS ? docOrOpts : null;
     var opts = (doc ? maybeOpts : docOrOpts) || {};
@@ -1461,19 +2451,8 @@
     var t = timeline && timeline.task;
     if (!g || !t) return '';
 
-    var palette = opts.palette || (doc ? resolvePalette(doc) : {
-      bg: '#ffffff', card: '#f8fafc', text: '#181a1f', muted: '#5f6368', line: '#e2e5ea', grid: '#eef0f3',
-      barText: '#ffffff', foldBg: '#e9ebef', foldStripe: '#cbd5e1', wait: '#64748b',
-      stages: { intake: '#64748b', spec: '#7c3aed', build: '#155ec4', review: '#0284c7', qa: '#15803d', release: '#0f766e', blocked: '#c5221f', other: '#5f6368' },
-      chips: {
-        hold: { bg: '#f4ebe0', stroke: '#a35a00', text: '#a35a00' },
-        pass: { bg: '#e3eee6', stroke: '#147231', text: '#147231' },
-        blocked: { bg: '#fef2f2', stroke: '#dc2626', text: '#991b1b' },
-      },
-      markers: { open: '#475569', gate: '#b45309', live: '#0f766e', now: '#1d4ed8' },
-    });
+    var palette = opts.palette || resolvePalette(doc);
 
-    // Lightweight virtual node helper when run outside DOM (e.g. Node/jsc unit tests).
     function mk(tag, attrs, text) {
       if (doc) return svgEl(doc, tag, attrs, text);
       var obj = {
@@ -1498,22 +2477,34 @@
       return obj;
     }
 
-    var W = 1080;
+    var W = 1100;
     var padX = 24;
-    var labelW = 190;
+    var labelW = 216;
     var elapsedW = 76;
     var trackX = padX + labelW;
     var trackW = W - trackX - elapsedW - padX;
     var hdrH = 68;
-    var kpiH = 62;
-    var rulerH = 44;
-    var laneH = 36;
-    var lanes = g.lanes || [];
-    var footText = resolveFootnote(g);
-    var footH = footText ? 46 : 30;
-    var H = hdrH + kpiH + rulerH + Math.max(1, lanes.length) * laneH + footH + 18;
-    var font = 'system-ui, -apple-system, sans-serif';
+    var kpis = (g.kpis || []).slice(0, 4);
+    var kpiH = kpis.length ? 56 : 8;
+
     var useUtc = !!opts.utc;
+    var displayMarkers = decorateMarkers(g.markers, useUtc);
+    var axis = buildFoldAxis(g.window, trackW, { phone: false, utc: useUtc, zoom: 1 });
+    var markers = layoutMarkers(displayMarkers, axis, trackW);
+    var hasStacked = markers.some(function (m) { return m.row > 0; });
+    var rulerH = hasStacked ? 60 : 44;
+    var band2 = computeRulerBand2Layout(axis, g.window, displayMarkers, { utc: useUtc });
+    var ticks = band2.ticks;
+
+    var lanes = g.lanes || [];
+    var layouts = lanes.map(function (ln) {
+      return computeLaneLayout(ln, axis, { trackH: 36, subtrackH: 28, barH: 22 });
+    });
+    var totalLanesH = layouts.reduce(function (s, l) { return s + l.laneH; }, 0) || 36;
+    var footText = resolveFootnote(g);
+    var footH = footText ? 46 : 28;
+    var H = hdrH + kpiH + rulerH + totalLanesH + footH + 18;
+    var font = 'system-ui, -apple-system, sans-serif';
 
     var svg = mk('svg', {
       xmlns: SVG_NS,
@@ -1523,7 +2514,6 @@
     });
     svg.appendChild(mk('rect', { x: 0, y: 0, width: W, height: H, rx: 12, fill: palette.bg, stroke: palette.line }));
 
-    // Header text + status pill.
     svg.appendChild(mk('text', { x: padX, y: 24, fill: palette.muted, 'font-size': '12', 'font-family': font },
       'Project ' + t.project_id + ' · Task #' + t.id));
     svg.appendChild(mk('text', { x: padX, y: 46, fill: palette.text, 'font-size': '17', 'font-weight': '700', 'font-family': font }, t.title || 'Execution timeline'));
@@ -1531,90 +2521,112 @@
       formatDateRange(g.window && g.window.start, g.window && g.window.end, useUtc) +
       (g.status_badge && g.status_badge.text ? ' · ' + g.status_badge.text : '')));
 
-    // 4 KPI cards as text.
-    var kpis = g.kpis || [];
-    var cardGap = 10;
-    var cardW = Math.floor((W - 2 * padX - 3 * cardGap) / 4);
-    var kpiY = hdrH + 4;
-    kpis.forEach(function (k, idx) {
-      var kx = padX + idx * (cardW + cardGap);
-      svg.appendChild(mk('rect', { x: kx, y: kpiY, width: cardW, height: 52, rx: 8, fill: palette.card, stroke: palette.line }));
-      var accColor = k.key === 'open_to_live' || k.key === 'active_work' ? palette.stages.build
-        : (k.key === 'open_to_gate' || k.key === 'open_to_now' ? palette.stages.spec
-          : (k.key === 'gate_to_live' || k.key === 'current_stage' ? palette.stages.release : palette.chips.hold.stroke));
-      svg.appendChild(mk('rect', { x: kx, y: kpiY + 4, width: 3, height: 44, rx: 1.5, fill: accColor }));
-      svg.appendChild(mk('text', { x: kx + 12, y: kpiY + 17, fill: palette.muted, 'font-size': '11', 'font-family': font }, k.label));
-      svg.appendChild(mk('text', { x: kx + 12, y: kpiY + 35, fill: palette.text, 'font-size': '15', 'font-weight': '700', 'font-family': font }, kpiDisplayValue(k)));
-      var subText = kpiDisplaySub(k, g, { utc: useUtc, phone: false });
-      if (subText) {
-        svg.appendChild(mk('text', { x: kx + 12, y: kpiY + 47, fill: palette.muted, 'font-size': '10.5', 'font-family': font }, subText));
-      }
-    });
+    // Quiet hairline KPI strip (no loud accent stripes).
+    if (kpis.length) {
+      var kpiY = hdrH + 4;
+      var stripW = W - 2 * padX;
+      var cellW = stripW / kpis.length;
+      svg.appendChild(mk('rect', { x: padX, y: kpiY, width: stripW, height: 46, rx: 8, fill: palette.surface, stroke: palette.line }));
+      kpis.forEach(function (k, idx) {
+        var kx = padX + idx * cellW;
+        if (idx > 0) {
+          svg.appendChild(mk('line', { x1: kx, y1: kpiY + 8, x2: kx, y2: kpiY + 38, stroke: palette.line }));
+        }
+        svg.appendChild(mk('text', { x: kx + 12, y: kpiY + 15, fill: palette.muted, 'font-size': '10.5', 'font-family': font }, k.label));
+        svg.appendChild(mk('text', { x: kx + 12, y: kpiY + 32, fill: palette.text, 'font-size': '14', 'font-weight': '700', 'font-family': font }, kpiDisplayValue(k)));
+        var subText = kpiDisplaySub(k, g, { utc: useUtc, phone: false });
+        if (subText) {
+          svg.appendChild(mk('text', { x: kx + 12, y: kpiY + 42, fill: palette.muted, 'font-size': '10', 'font-family': font }, subText));
+        }
+      });
+    }
 
-    // Ruler + markers.
     var chartY = hdrH + kpiH + 6;
-    var displayMarkers = decorateMarkers(g.markers, useUtc);
-    var axis = buildFoldAxis(g.window, trackW, { phone: false, utc: useUtc });
-    var markers = layoutMarkers(displayMarkers, axis, trackW);
-    var ticks = computeTicks(axis, g.window, displayMarkers, { utc: useUtc });
+    svg.appendChild(mk('text', { x: padX, y: chartY + rulerH - 8, fill: palette.muted, 'font-size': '11.5', 'font-weight': '600', 'font-family': font }, 'Stage · Owner'));
+    svg.appendChild(mk('text', { x: trackX + trackW + elapsedW, y: chartY + rulerH - 8, 'text-anchor': 'end', fill: palette.muted, 'font-size': '11.5', 'font-weight': '600', 'font-family': font }, 'Elapsed'));
 
-    svg.appendChild(mk('text', { x: padX, y: chartY + 30, fill: palette.muted, 'font-size': '11.5', 'font-weight': '600', 'font-family': font }, 'Stage · Owner'));
-    svg.appendChild(mk('text', { x: trackX + trackW + elapsedW, y: chartY + 30, 'text-anchor': 'end', fill: palette.muted, 'font-size': '11.5', 'font-weight': '600', 'font-family': font }, 'Elapsed'));
-
-    var axisY = chartY + 24;
+    var axisY = chartY + rulerH;
     svg.appendChild(mk('line', { x1: trackX + axis.padL, y1: axisY, x2: trackX + trackW - axis.padR, y2: axisY, stroke: palette.line }));
-    var lanesTop = chartY + rulerH;
-    var lanesBot = lanesTop + Math.max(1, lanes.length) * laneH;
+    var lanesTop = axisY;
+    var lanesBot = lanesTop + totalLanesH;
 
     markers.forEach(function (m) {
-      var my = chartY + (m.row === 0 ? 2 : 16);
+      var my = chartY + (m.row === 0 ? 2 : 20);
       var mCol = palette.markers[m.kind] || palette.muted;
-      svg.appendChild(mk('line', { x1: trackX + m.anchorX, y1: my + 15, x2: trackX + m.anchorX, y2: lanesBot, stroke: mCol, 'stroke-opacity': '0.35', 'stroke-dasharray': '3 3' }));
-      svg.appendChild(mk('rect', { x: trackX + m.pillX, y: my, width: m.pillW, height: 15, rx: 7.5, fill: palette.card, stroke: mCol }));
-      svg.appendChild(mk('text', { x: trackX + m.pillX + m.pillW / 2, y: my + 11, 'text-anchor': 'middle', fill: mCol, 'font-size': '10', 'font-weight': '600', 'font-family': font }, m.text));
+      svg.appendChild(mk('line', { x1: trackX + m.anchorX, y1: my + 16, x2: trackX + m.anchorX, y2: lanesBot, stroke: mCol, 'stroke-opacity': '0.4', 'stroke-dasharray': '3 3' }));
+      svg.appendChild(mk('rect', { x: trackX + m.pillX, y: my, width: m.pillW, height: 16, rx: 8, fill: palette.card, stroke: mCol }));
+      svg.appendChild(mk('text', { x: trackX + m.pillX + m.pillW / 2, y: my + 11.5, 'text-anchor': 'middle', fill: mCol, 'font-size': '10', 'font-weight': '600', 'font-family': font }, m.text));
+    });
+    band2.foldLabels.forEach(function (fl) {
+      svg.appendChild(mk('text', { x: trackX + fl.x, y: axisY - 8, 'text-anchor': 'middle', fill: palette.muted, 'font-size': '9.5', 'font-family': font }, fl.text));
     });
     ticks.forEach(function (tk) {
-      svg.appendChild(mk('line', { x1: trackX + tk.x, y1: axisY, x2: trackX + tk.x, y2: lanesBot, stroke: palette.grid || palette.line }));
-      svg.appendChild(mk('text', { x: trackX + tk.x, y: axisY + 15, 'text-anchor': 'middle', fill: palette.muted, 'font-size': '10', 'font-family': font }, tk.label));
-    });
-    (axis.foldBoxes || []).forEach(function (fb) {
-      var fx = trackX + fb.x + fb.width / 2;
-      svg.appendChild(mk('text', { x: fx, y: axisY + 15, 'text-anchor': 'middle', fill: palette.muted, 'font-size': '9.5', 'font-family': font }, fb.label));
-      if (fb.dayLabel) {
-        svg.appendChild(mk('text', { x: fx, y: axisY - 5, 'text-anchor': 'middle', fill: palette.muted, 'font-size': '9', 'font-family': font }, fb.dayLabel));
-      }
+      svg.appendChild(mk('line', { x1: trackX + tk.x, y1: axisY - 5, x2: trackX + tk.x, y2: lanesBot, stroke: palette.grid }));
+      svg.appendChild(mk('text', { x: trackX + tk.x, y: axisY - 8, 'text-anchor': 'middle', fill: palette.muted, 'font-size': '10', 'font-family': font }, tk.label));
     });
 
-    // Lanes.
     var fakeDoc = { createElementNS: function (_ns, tag) { return mk(tag); } };
+    var yCur = lanesTop;
     lanes.forEach(function (lane, idx) {
-      var ly = lanesTop + idx * laneH;
+      var lay = layouts[idx];
+      var ly = yCur;
+      yCur += lay.laneH;
       var stage = normStage(lane.stage);
       var stCol = palette.stages[stage] || palette.stages.other;
+      var stLbl = lane.label || stageLabel(stage, g);
       var pplStr = formatPersonList(lane.people);
       svg.appendChild(mk('line', { x1: padX, y1: ly, x2: W - padX, y2: ly, stroke: palette.line, 'stroke-opacity': '0.6' }));
-      svg.appendChild(mk('circle', { cx: padX + 5, cy: ly + laneH / 2, r: 4, fill: stCol }));
-      svg.appendChild(mk('text', { x: padX + 15, y: ly + laneH / 2 + 4, fill: palette.text, 'font-size': '12', 'font-weight': '600', 'font-family': font },
-        stageLabel(stage) + (pplStr ? '  ' + pplStr : '')));
+      svg.appendChild(mk('circle', { cx: padX + 5, cy: ly + lay.laneH / 2, r: 4, fill: stCol }));
+
+      var txtStartX = padX + 14;
+      svg.appendChild(mk('text', { x: txtStartX, y: ly + lay.laneH / 2 + 4, fill: palette.text, 'font-size': '11.5', 'font-weight': '600', 'font-family': font }, stLbl));
+      var leadP = (lane.people || [])[0];
+      if (leadP) {
+        var avX = txtStartX + Math.round(stLbl.length * 6.5 + 14);
+        if (avX + 26 < trackX) {
+          var ac = avatarColors(leadP);
+          svg.appendChild(mk('circle', { cx: avX, cy: ly + lay.laneH / 2, r: 7, fill: ac.bg }));
+          svg.appendChild(mk('text', { x: avX, y: ly + lay.laneH / 2 + 3, 'text-anchor': 'middle', fill: ac.fg, 'font-size': '7.5', 'font-weight': '700', 'font-family': font }, ac.text));
+          var nmX = avX + 11;
+          if (leadP.kind === 'agent' && leadP.provider) {
+            var pGlyph = String(leadP.provider).slice(0, 1).toUpperCase();
+            svg.appendChild(mk('rect', { x: avX + 10, y: ly + lay.laneH / 2 - 5, width: 10, height: 10, rx: 2.5, fill: palette.surface, stroke: palette.lineStrong, 'stroke-width': '0.8' }));
+            svg.appendChild(mk('text', { x: avX + 15, y: ly + lay.laneH / 2 + 3, 'text-anchor': 'middle', fill: palette.muted, 'font-size': '7', 'font-weight': '700', 'font-family': font }, pGlyph));
+            nmX = avX + 24;
+          }
+          var maxChars = Math.max(4, Math.floor((trackX - 8 - nmX) / 5.8));
+          var shownWho = pplStr.length > maxChars ? pplStr.slice(0, Math.max(1, maxChars - 1)) + '…' : pplStr;
+          svg.appendChild(mk('text', { x: nmX, y: ly + lay.laneH / 2 + 4, fill: palette.muted, 'font-size': '11', 'font-family': font }, shownWho));
+        }
+      }
 
       var trackGroup = mk('g', { transform: 'translate(' + trackX + ',' + ly + ')' });
       renderLaneTrack(fakeDoc, trackGroup, lane, idx, axis, {
-        trackH: laneH, barH: 22, staticSvg: true, palette: palette, utc: useUtc, ticks: ticks,
+        gantt: g,
+        layout: lay,
+        trackH: lay.laneH,
+        barH: 22,
+        staticSvg: true,
+        palette: palette,
+        utc: useUtc,
+        ticks: ticks,
       });
       svg.appendChild(trackGroup);
 
-      svg.appendChild(mk('text', { x: trackX + trackW + elapsedW, y: ly + laneH / 2 + 4, 'text-anchor': 'end', fill: palette.muted, 'font-size': '12', 'font-family': font },
+      svg.appendChild(mk('text', { x: trackX + trackW + elapsedW, y: ly + lay.laneH / 2 + 4, 'text-anchor': 'end', fill: palette.muted, 'font-size': '11.5', 'font-family': font },
         formatDuration(lane.elapsed_sec)));
     });
 
-    // Footer legend + footnote.
     var fy = lanesBot + 18;
     var lx = padX;
-    [['intake', 'Intake'], ['spec', 'Spec'], ['build', 'Build'], ['review', 'Review'],
-     ['qa', 'QA'], ['release', 'Release']].forEach(function (pair) {
-      svg.appendChild(mk('circle', { cx: lx + 4, cy: fy - 4, r: 4, fill: palette.stages[pair[0]] }));
-      svg.appendChild(mk('text', { x: lx + 12, y: fy, fill: palette.muted, 'font-size': '11', 'font-family': font }, pair[1]));
-      lx += 74;
+    var legSeen = {};
+    lanes.forEach(function (ln) { legSeen[normStage(ln.stage)] = 1; });
+    ['intake', 'spec', 'build', 'review', 'qa', 'release', 'blocked'].forEach(function (stKey) {
+      if (!legSeen[stKey]) return;
+      var lbl = stageLabel(stKey, g);
+      svg.appendChild(mk('circle', { cx: lx + 4, cy: fy - 4, r: 4, fill: palette.stages[stKey] || palette.stages.other }));
+      svg.appendChild(mk('text', { x: lx + 12, y: fy, fill: palette.muted, 'font-size': '11', 'font-family': font }, lbl));
+      lx += Math.round(lbl.length * 6.4 + 26);
     });
     if (footText) {
       svg.appendChild(mk('text', { x: padX, y: fy + 16, fill: palette.muted, 'font-size': '11', 'font-family': font }, footText));
@@ -1644,17 +2656,27 @@
   }
 
   root.LyraTaskGantt = {
+    MAX_ZOOM: MAX_ZOOM,
+    PALETTE_TOKENS: PALETTE_TOKENS,
     formatDuration: formatDuration,
+    formatElapsed: formatElapsed,
     formatShortTime: formatShortTime,
     formatDateRange: formatDateRange,
     formatPersonList: formatPersonList,
+    formatWorkerTooltip: formatWorkerTooltip,
     verdictChipMeta: verdictChipMeta,
     stageLabel: stageLabel,
     defaultViewMode: defaultViewMode,
+    computeMaxZoom: computeMaxZoom,
     buildFoldAxis: buildFoldAxis,
     computeTicks: computeTicks,
+    computeRulerBand2Layout: computeRulerBand2Layout,
     computeBarLabel: computeBarLabel,
     computeChipPlacement: computeChipPlacement,
+    computeLaneLayout: computeLaneLayout,
+    layoutMarkers: layoutMarkers,
+    placePhoneFoldDay: placePhoneFoldDay,
+    resolvePalette: resolvePalette,
     updateDialogHeader: updateDialogHeader,
     renderGantt: renderGantt,
     buildStandaloneSvgString: buildStandaloneSvgString,

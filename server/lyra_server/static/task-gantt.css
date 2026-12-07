@@ -1,30 +1,55 @@
-/* Lyra task-gantt.css: Lazy-loaded Visual Execution Gantt Timeline styles.
-   No external asset or import rules, no inline style attributes. */
+/* Lyra task-gantt.css: Lazy-loaded Visual Execution Gantt Timeline v2 styles.
+   No external asset or import rules, no inline style attributes.
+   Colors use isolated --tg-* tokens aligned 1:1 with LyraTaskGantt.PALETTE_TOKENS. */
 :root {
-  --tg-release: light-dark(#0f766e, #2dd4bf);
-  --tg-bar-text: light-dark(#ffffff, #121316);
+  --tg-stage-intake: light-dark(#6b7078, #4b5563);
+  --tg-stage-spec: light-dark(#6d5a8c, #5e5082);
+  --tg-stage-build: light-dark(#3d5f8a, #38618c);
+  --tg-stage-review: light-dark(#2f6f7e, #2c6a78);
+  --tg-stage-qa: light-dark(#4a6f4f, #38664f);
+  --tg-stage-release: light-dark(#85562e, #7a4e2d);
+  --tg-stage-blocked: light-dark(#9b3d3a, #8f3b35);
+  --tg-stage-other: light-dark(#6b7078, #575551);
+
+  --tg-stage-intake-edge: light-dark(#6b7078, #a0a6af);
+  --tg-stage-spec-edge: light-dark(#6d5a8c, #b9a8d6);
+  --tg-stage-build-edge: light-dark(#3d5f8a, #8fb0d9);
+  --tg-stage-review-edge: light-dark(#2f6f7e, #7fb8c4);
+  --tg-stage-qa-edge: light-dark(#4a6f4f, #9bc09f);
+  --tg-stage-release-edge: light-dark(#85562e, #d4a97c);
+  --tg-stage-blocked-edge: light-dark(#9b3d3a, #dc8f8a);
+  --tg-stage-other-edge: light-dark(#6b7078, #a0a6af);
+
+  --tg-bar-text: light-dark(#ffffff, #f1f3f5);
   --tg-grid: light-dark(#eef0f3, #26282c);
+  --tg-ruler-bg: light-dark(#eef0f3, #18191c);
   --tg-fold-bg: light-dark(#e9ebef, #1b1c1f);
-  --tg-fold-stripe: light-dark(#cbd5e1, #26282c);
-  --tg-hold: light-dark(#a35a00, #fdd663);
-  --tg-pass: light-dark(#147231, #81c995);
-  --tg-marker: light-dark(#94a3b8, #5f6873);
-  --tg-wait: light-dark(#64748b, #94a3b8);
+  --tg-fold-stripe: light-dark(#cbd5e1, #2e3239);
+  --tg-wait: light-dark(#64748b, #9aa0a6);
   --tg-tip-bg: light-dark(#ffffff, #252830);
   --tg-tip-border: light-dark(#cbd5e1, #3f4654);
-  --tg-chip-hold-bg: color-mix(in srgb, var(--tg-hold) 12%, var(--card));
-  --tg-chip-hold-bd: var(--tg-hold);
-  --tg-chip-hold-fg: var(--tg-hold);
-  --tg-chip-blocked-bg: light-dark(#fef2f2, #3b1f1b);
-  --tg-chip-blocked-bd: light-dark(#dc2626, #f87171);
-  --tg-chip-blocked-fg: light-dark(#991b1b, #fca5a5);
-  --tg-chip-pass-bg: color-mix(in srgb, var(--tg-pass) 12%, var(--card));
-  --tg-chip-pass-bd: var(--tg-pass);
-  --tg-chip-pass-fg: var(--tg-pass);
-  --tg-marker-open: light-dark(#475569, #94a3b8);
-  --tg-marker-gate: light-dark(#b45309, #fbbf24);
-  --tg-marker-live: light-dark(#0f766e, #2dd4bf);
-  --tg-marker-now: light-dark(#1d4ed8, #60a5fa);
+
+  --tg-chip-pass-bg: light-dark(#eef5f0, #1f2e25);
+  --tg-chip-pass-bd: light-dark(#9ec2aa, #436b52);
+  --tg-chip-pass-fg: light-dark(#235c38, #9ad0ad);
+
+  --tg-chip-hold-bg: light-dark(#faf3e6, #30281b);
+  --tg-chip-hold-bd: light-dark(#d4b078, #785c32);
+  --tg-chip-hold-fg: light-dark(#8a5410, #e2bc7d);
+
+  --tg-chip-blocked-bg: light-dark(#faeeed, #331f1e);
+  --tg-chip-blocked-bd: light-dark(#d69b96, #7d403b);
+  --tg-chip-blocked-fg: light-dark(#8f2e28, #e89c96);
+
+  --tg-marker-open: light-dark(#5b636e, #9aa1ab);
+  --tg-marker-gate: light-dark(#9a6522, #c99a54);
+  --tg-marker-live: light-dark(#2c6b64, #64aba2);
+  --tg-marker-done: light-dark(#2c6b64, #64aba2);
+  --tg-marker-now: light-dark(#335c85, #7da6cf);
+
+  --tg-scrubber-line: light-dark(#5b636e, #9aa1ab);
+  --tg-scrubber-bg: light-dark(#1f2328, #e8eaed);
+  --tg-scrubber-fg: light-dark(#ffffff, #121316);
 }
 
 dialog.sheet.history-sheet.is-gantt {
@@ -45,6 +70,12 @@ dialog.sheet.history-sheet.is-gantt .th-head-copy {
 
 dialog.sheet.history-sheet.is-gantt .th-head-actions {
   flex: none;
+}
+
+.th-download-svg.icon-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
 }
 
 .th-kicker {
@@ -78,31 +109,47 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
   background: currentColor;
 }
 
-.tg-status-pill.is-live {
-  color: var(--tg-release);
-  background: color-mix(in srgb, var(--tg-release) 14%, transparent);
+.tg-status-pill.is-live,
+.tg-status-pill.is-done {
+  color: var(--tg-marker-live);
+  background: color-mix(in srgb, var(--tg-marker-live) 14%, transparent);
 }
 
 .tg-status-pill.is-active {
-  color: var(--tl-build);
-  background: color-mix(in srgb, var(--tl-build) 14%, transparent);
+  color: var(--tg-stage-build-edge);
+  background: color-mix(in srgb, var(--tg-stage-build-edge) 14%, transparent);
 }
 
 .tg-status-pill.is-review {
-  color: var(--tl-review);
-  background: color-mix(in srgb, var(--tl-review) 14%, transparent);
+  color: var(--tg-stage-review-edge);
+  background: color-mix(in srgb, var(--tg-stage-review-edge) 14%, transparent);
 }
 
 .tg-status-pill.is-bad {
-  color: var(--tl-blocked);
-  background: var(--bad-wash);
+  color: var(--tg-stage-blocked-edge);
+  background: color-mix(in srgb, var(--tg-stage-blocked-edge) 14%, transparent);
 }
 
 .tg-view-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: .5rem;
   flex: none;
+}
+
+.tg-zoom-ctl {
+  min-height: 26px;
+  padding: .15rem .55rem;
+  border-radius: 7px;
+  font-size: .74rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.tg-zoom-ctl:hover {
+  color: var(--text);
+  background: var(--hover);
 }
 
 .tg-tab {
@@ -127,7 +174,7 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
 .tg-root {
   display: flex;
   flex-direction: column;
-  gap: .65rem;
+  gap: .55rem;
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
@@ -141,26 +188,55 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
   display: none;
 }
 
+/* Quiet compact KPI strip with subtle hairline dividers (no loud boxes/accent stripes). */
 .tg-kpis {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: .5rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
   flex: none;
+  overflow: hidden;
+}
+
+.tg-kpis.cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.tg-kpis.cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.tg-kpis.cols-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 .tg-kpi {
-  border-left-width: 3px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: .38rem .7rem;
+  gap: .05rem;
+}
+
+.tg-kpi + .tg-kpi {
+  border-left: 1px solid var(--line);
+}
+
+.tg-kpi .tl-kpi-label {
+  font-size: .68rem;
+  letter-spacing: .01em;
 }
 
 .tg-kpi .tl-kpi-val {
-  font-size: 1.28rem;
+  font-size: 1.04rem;
+  font-weight: 650;
   letter-spacing: -.01em;
 }
 
-.tg-kpi.is-spec { border-left-color: var(--tl-spec); }
-.tg-kpi.is-build { border-left-color: var(--tl-build); }
-.tg-kpi.is-release { border-left-color: var(--tg-release); }
-.tg-kpi.is-hold { border-left-color: var(--tg-hold); }
+.tg-kpi .tl-kpi-sub {
+  font-size: .68rem;
+}
 
 .tg-empty {
   margin: 0;
@@ -172,10 +248,6 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
 
 .tg-chart {
   position: relative;
-  display: grid;
-  grid-template-columns: 204px minmax(0, 1fr) 78px;
-  column-gap: 0;
-  align-items: stretch;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--card);
@@ -184,49 +256,68 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
   flex: none;
 }
 
+.tg-viewport {
+  width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+}
+
+.tg-viewport.is-zoomed {
+  cursor: grab;
+}
+
+.tg-viewport.is-panning,
+.tg-viewport.is-panning * {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.tg-grid {
+  position: relative;
+  display: grid;
+  grid-template-columns: 224px max-content 78px;
+  min-width: 100%;
+  align-items: stretch;
+}
+
 .tg-grid-head {
-  height: 58px;
+  position: sticky;
+  z-index: 6;
+  height: 60px;
   box-sizing: border-box;
-  font-size: .76rem;
+  font-size: .74rem;
   font-weight: 600;
   color: var(--muted);
-  background: var(--bg);
+  background: var(--tg-ruler-bg);
   border-bottom: 1px solid var(--line);
   display: flex;
   align-items: flex-end;
-  padding: 0 .5rem .5rem .85rem;
+  padding: 0 .5rem .45rem .85rem;
 }
 
 .tg-grid-head.is-stacked {
-  height: 74px;
+  height: 80px;
+}
+
+.tg-col-label {
+  left: 0;
 }
 
 .tg-col-elapsed {
+  right: 0;
   justify-content: flex-end;
-  padding: 0 .85rem .5rem .5rem;
+  padding: 0 .85rem .45rem .5rem;
+}
+
+.tg-ruler-cell {
+  background: var(--tg-ruler-bg);
+  min-width: 0;
 }
 
 .tg-ruler-svg {
-  width: 100%;
-  height: 58px;
-  background: var(--bg);
   display: block;
   overflow: visible;
-}
-
-.tg-ruler-svg.is-stacked {
-  height: 74px;
-}
-
-.tg-ruler-svg.is-phone {
-  position: relative;
-  z-index: 1;
-  height: 50px;
-  background: var(--bg);
-}
-
-.tg-ruler-svg.is-phone.is-stacked {
-  height: 64px;
 }
 
 .tg-ruler-border {
@@ -244,7 +335,7 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
   height: 100%;
   pointer-events: none;
   overflow: visible;
-  z-index: 5;
+  z-index: 4;
 }
 
 .tg-grid-line {
@@ -258,7 +349,6 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
   opacity: .55;
 }
 
-.tg-axis-line,
 .tg-tick-line {
   stroke: var(--line-strong);
   stroke-width: 1;
@@ -266,7 +356,7 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
 
 .tg-tick-text {
   fill: var(--muted);
-  font-size: 11.5px;
+  font-size: 11px;
   font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
 }
@@ -282,39 +372,42 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
 
 .tg-fold-label {
   fill: var(--muted);
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 600;
   font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
 }
 
 .tg-fold-day {
   fill: var(--muted);
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 650;
   font-family: var(--font-sans);
 }
 
 .tg-marker-pill .tg-marker-rect {
   fill: var(--card);
-  stroke: var(--tg-marker);
+  stroke: var(--tg-marker-open);
   stroke-width: 1;
 }
 
 .tg-marker-pill .tg-marker-text {
-  fill: var(--muted);
-  font-size: 11px;
+  fill: var(--tg-marker-open);
+  font-size: 10.5px;
   font-weight: 650;
   font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
 }
 
-.tg-marker-pill.is-live .tg-marker-rect {
-  stroke: var(--tg-release);
-  fill: color-mix(in srgb, var(--tg-release) 10%, var(--card));
+.tg-marker-pill.is-live .tg-marker-rect,
+.tg-marker-pill.is-done .tg-marker-rect {
+  stroke: var(--tg-marker-live);
+  fill: color-mix(in srgb, var(--tg-marker-live) 10%, var(--card));
 }
 
-.tg-marker-pill.is-live .tg-marker-text {
-  fill: var(--tg-release);
+.tg-marker-pill.is-live .tg-marker-text,
+.tg-marker-pill.is-done .tg-marker-text {
+  fill: var(--tg-marker-live);
 }
 
 .tg-marker-pill.is-gate .tg-marker-rect {
@@ -345,27 +438,60 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
 .tg-marker-stem.is-open, .tg-marker-guide.is-open { stroke: var(--tg-marker-open); }
 .tg-marker-stem.is-gate, .tg-marker-guide.is-gate { stroke: var(--tg-marker-gate); }
 .tg-marker-stem.is-live, .tg-marker-guide.is-live { stroke: var(--tg-marker-live); }
+.tg-marker-stem.is-done, .tg-marker-guide.is-done { stroke: var(--tg-marker-done); }
 .tg-marker-stem.is-now, .tg-marker-guide.is-now { stroke: var(--tg-marker-now); }
 
+.tg-scrubber-line {
+  stroke: var(--tg-scrubber-line);
+  stroke-width: 1;
+  opacity: .75;
+}
+
+.tg-scrubber-rect {
+  fill: var(--tg-scrubber-bg);
+}
+
+.tg-scrubber-text {
+  fill: var(--tg-scrubber-fg);
+  font-size: 10px;
+  font-weight: 600;
+  font-family: var(--font-sans);
+}
+
 .tg-lane-label {
+  position: sticky;
+  left: 0;
+  z-index: 6;
   display: flex;
   align-items: center;
-  gap: .45rem;
+  gap: .4rem;
   min-width: 0;
-  height: 36px;
+  min-height: 36px;
+  align-self: stretch;
+  background: var(--card);
   box-shadow: inset 0 1px 0 var(--tg-grid);
   padding: 0 .45rem 0 .85rem;
 }
 
+.tg-viewport.is-scrolled-l .tg-lane-label,
+.tg-viewport.is-scrolled-l .tg-col-label {
+  box-shadow: inset 0 1px 0 var(--tg-grid), 2px 0 6px -2px rgba(0, 0, 0, .18);
+}
+
+.tg-viewport.is-scrolled-r .tg-lane-elapsed,
+.tg-viewport.is-scrolled-r .tg-col-elapsed {
+  box-shadow: inset 0 1px 0 var(--tg-grid), -2px 0 6px -2px rgba(0, 0, 0, .18);
+}
+
 .tg-lane-copy {
   display: flex;
-  align-items: baseline;
-  column-gap: .45rem;
+  align-items: center;
+  column-gap: .4rem;
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-size: .82rem;
+  font-size: .8rem;
 }
 
 .tg-lane-stage {
@@ -375,14 +501,56 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
 }
 
 .tg-lane-people {
+  display: inline-flex;
+  align-items: center;
+  gap: .2rem;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-size: .78rem;
+  font-size: .77rem;
+}
+
+.tg-worker-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: .22rem;
+  min-width: 0;
+}
+
+.tg-worker-av {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.tg-worker-av .avatar {
+  width: 18px;
+  height: 18px;
+  font-size: 8.5px;
+}
+
+.tg-worker-av .avatar-role {
+  display: none;
+}
+
+.tg-worker-prov {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  opacity: .85;
+}
+
+.tg-worker-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tg-track-cell {
+  min-width: 0;
 }
 
 .tg-track-svg {
-  width: 100%;
-  height: 36px;
   display: block;
 }
 
@@ -391,17 +559,18 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
   stroke-width: 1;
 }
 
-.tg-lane-btn .tg-track-svg {
-  height: 26px;
-}
-
 .tg-lane-elapsed {
+  position: sticky;
+  right: 0;
+  z-index: 6;
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  height: 36px;
+  min-height: 36px;
+  align-self: stretch;
+  background: var(--card);
   padding: 0 .85rem 0 .45rem;
-  font-size: .82rem;
+  font-size: .8rem;
   font-weight: 650;
   color: var(--text);
   box-shadow: inset 0 1px 0 var(--tg-grid);
@@ -414,30 +583,34 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
   flex: none;
 }
 
-.tg-dot.is-intake { background: var(--tl-request); }
-.tg-dot.is-spec { background: var(--tl-spec); }
-.tg-dot.is-build { background: var(--tl-build); }
-.tg-dot.is-review { background: var(--tl-review); }
-.tg-dot.is-qa { background: var(--tl-qa); }
-.tg-dot.is-release { background: var(--tg-release); }
-.tg-dot.is-blocked { background: var(--tl-blocked); }
-.tg-dot.is-other { background: var(--tl-note); }
+.tg-dot.is-intake { background: var(--tg-stage-intake); }
+.tg-dot.is-spec { background: var(--tg-stage-spec); }
+.tg-dot.is-build { background: var(--tg-stage-build); }
+.tg-dot.is-review { background: var(--tg-stage-review); }
+.tg-dot.is-qa { background: var(--tg-stage-qa); }
+.tg-dot.is-release { background: var(--tg-stage-release); }
+.tg-dot.is-blocked { background: var(--tg-stage-blocked); }
+.tg-dot.is-other { background: var(--tg-stage-other); }
 
-.tg-bar-rect.is-intake { fill: var(--tl-request); }
-.tg-bar-rect.is-spec { fill: var(--tl-spec); }
-.tg-bar-rect.is-build { fill: var(--tl-build); }
-.tg-bar-rect.is-review { fill: var(--tl-review); }
-.tg-bar-rect.is-qa { fill: var(--tl-qa); }
-.tg-bar-rect.is-release { fill: var(--tg-release); }
-.tg-bar-rect.is-blocked { fill: var(--tl-blocked); }
-.tg-bar-rect.is-other { fill: var(--tl-note); }
+.tg-bar-rect {
+  stroke-width: 1;
+}
+
+.tg-bar-rect.is-intake { fill: var(--tg-stage-intake); stroke: var(--tg-stage-intake-edge); }
+.tg-bar-rect.is-spec { fill: var(--tg-stage-spec); stroke: var(--tg-stage-spec-edge); }
+.tg-bar-rect.is-build { fill: var(--tg-stage-build); stroke: var(--tg-stage-build-edge); }
+.tg-bar-rect.is-review { fill: var(--tg-stage-review); stroke: var(--tg-stage-review-edge); }
+.tg-bar-rect.is-qa { fill: var(--tg-stage-qa); stroke: var(--tg-stage-qa-edge); }
+.tg-bar-rect.is-release { fill: var(--tg-stage-release); stroke: var(--tg-stage-release-edge); }
+.tg-bar-rect.is-blocked { fill: var(--tg-stage-blocked); stroke: var(--tg-stage-blocked-edge); }
+.tg-bar-rect.is-other { fill: var(--tg-stage-other); stroke: var(--tg-stage-other-edge); }
 
 .tg-bar {
   cursor: pointer;
 }
 
 .tg-bar:hover .tg-bar-rect {
-  opacity: .9;
+  filter: brightness(1.06);
 }
 
 .tg-bar:focus {
@@ -469,7 +642,7 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
 
 .tg-wait-line {
   stroke: var(--tg-wait);
-  stroke-width: 1.6;
+  stroke-width: 1.5;
   stroke-dasharray: 3 2;
   opacity: .7;
 }
@@ -494,7 +667,7 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
 }
 
 .tg-chip-rect {
-  stroke-width: 1.1;
+  stroke-width: 1;
 }
 
 .tg-chip.is-inferred .tg-chip-rect {
@@ -527,6 +700,14 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
 .tg-chip.is-pass .tg-chip-text {
   fill: var(--tg-chip-pass-fg);
 }
+
+.tg-verdict-pip {
+  pointer-events: none;
+}
+
+.tg-verdict-pip.is-hold { fill: var(--tg-chip-hold-bd); }
+.tg-verdict-pip.is-blocked { fill: var(--tg-chip-blocked-bd); }
+.tg-verdict-pip.is-pass { fill: var(--tg-chip-pass-bd); }
 
 .tg-chip-text {
   font-size: 9.5px;
@@ -595,7 +776,7 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
   display: inline-block;
   width: 12px;
   height: 10px;
-  border: 1.5px dashed var(--tg-pass);
+  border: 1.5px dashed var(--tg-chip-pass-bd);
   border-radius: 4px;
 }
 
@@ -605,7 +786,7 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
 
 .tg-footnote {
   margin: 0;
-  font-size: .75rem;
+  font-size: .74rem;
 }
 
 /* Phone view (< 640px) & tap-lane bottom sheet */
@@ -668,7 +849,9 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
 }
 
 .tg-lane-btn .tg-lane-elapsed {
-  height: auto;
+  position: static;
+  min-height: 0;
+  background: transparent;
   padding: 0;
   box-shadow: none;
   font-size: .78rem;
@@ -813,17 +996,26 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
     display: none;
   }
 
-  .tg-kpis {
+  .tg-kpis,
+  .tg-kpis.cols-3,
+  .tg-kpis.cols-4 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: .4rem;
+  }
+
+  .tg-kpi:nth-child(odd) {
+    border-left: 0;
+  }
+
+  .tg-kpi:nth-child(n+3) {
+    border-top: 1px solid var(--line);
   }
 
   .tg-kpi {
-    padding: .42rem .55rem;
+    padding: .36rem .55rem;
   }
 
   .tg-kpi .tl-kpi-val {
-    font-size: 1.05rem;
+    font-size: .96rem;
   }
 }
 

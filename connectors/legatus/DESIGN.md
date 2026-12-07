@@ -927,7 +927,7 @@ Guest-visible turns use fixed phase and action labels. The server re-evaluates a
 - **Switching:** grok switches with `session/set_config_option`, using a bare-string `value`.
 - **Confirming a switch:** when the provider reports the current model or effort back (grok's `configOptions`), a switch is acknowledged as applied only if that report matches the target; otherwise Legatus reconciles once or reports a mismatch. agy's `session/set_model` returns no state, so its successful response counts as applied, as before (Elon #8381).
 - **No change for agy:** a recorded agy handshake must produce a byte-identical catalog and `status.model`.
-- **Context:** grok sends no `usage_update`. `context_pct` is `_meta.usage.totalTokens` from the `session/prompt` result, divided by the model's `_meta.totalContextTokens`.
+- **Context:** grok sends no `usage_update`. Each `session/update` may carry `params._meta.totalTokens`, the current window occupancy. Legatus uses the latest positive value during the turn, divided by the model's `_meta.totalContextTokens`. The prompt result's `_meta.usage.totalTokens` sums every API call in the turn, so it is only the fallback when that live sample is absent. An explicit `usage_update` still wins. A later reading below `auto_compact_pct - 10` clears a pause that an earlier full reading had set.
 - **Tool kind:** read from `_meta["x.ai/tool"].kind` on `tool_call`, then from the generic `kind`.
 
 ### 18.4 How a turn ends (all providers)
@@ -954,7 +954,7 @@ The ending is decided by what Legatus did, never by provider labels:
 
 - Endings: local cancel; a denial with `cancelled`; a denial with `end_turn`; `MidTurnAbort` with no denial.
 - Catalog: from `configOptions` for grok, and the byte-identical agy catalog.
-- `context_pct` from the prompt result.
+- `context_pct` from the live `session/update` occupancy when present, otherwise the prompt result. A multi-call turn does not use the summed `usage.totalTokens`.
 - A `deny_all` turn on a provider with `enforces_read_permission: false` never starts the provider turn.
 - The child environment lacks `GROK_SESSION_ID` and `GROK_AGENT`.
 

@@ -384,7 +384,7 @@ function renderMembers() {
   const task = !!ctx.task, guest = S.role !== 'owner';
   const focus = document.activeElement;
   const body = $('members-body'), top = body.scrollTop;
-  if (mqPhone.matches && !guest) {
+  if (mqPhone.matches) {
     const band = $('members-settings');
     if (state.settingsCid !== ctx.conv.id) {
       clearMemberSettings();

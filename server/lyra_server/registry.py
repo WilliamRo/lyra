@@ -13,6 +13,7 @@ import secrets
 import sqlite3
 import tempfile
 import threading
+import time
 import unicodedata
 
 from . import security
@@ -159,7 +160,7 @@ def can_read_all(actor, is_admin):
   return is_admin or is_senator(actor)
 
 
-MODES = ('queue', 'jump')
+MODES = ('queue', 'jump', 'steer')
 STATUS_KEYS = ('model', 'effort', 'context_pct', 'busy', 'attached', 'version', 'gate', 'activity',
                'auto_compact_pct', 'auto_compact_paused')
 ACTIVITY_STATES = ('busy', 'idle', 'waiting_input', 'unknown')
@@ -353,8 +354,9 @@ def _pool_provider_rank(provider):
 
 def clean_capabilities(caps):
   result = {key: isinstance(caps, dict) and caps.get(key) is True for key in ('images', 'files')}
-  if isinstance(caps, dict) and caps.get('compact') is True:
-    result['compact'] = True
+  for opt in ('compact', 'steer'):
+    if isinstance(caps, dict) and caps.get(opt) is True:
+      result[opt] = True
   return result
 
 
@@ -519,6 +521,167 @@ class RegistryMixin(CompactionMixin):
     self._claim_lock = threading.Lock()
     self._active_claimers = {}
     self._last_claim_at = {}
+    self._control_lock = threading.Lock()
+    self._control_waiters = {}
+
+  def _notify_control_waiters(self, pid=None):
+    with self._control_lock:
+      if pid is None:
+        waiters = list(self._control_waiters.values())
+        self._control_waiters.clear()
+      else:
+        ev = self._control_waiters.get(pid)
+        waiters = [ev] if ev is not None else []
+    for ev in waiters:
+      ev.set()
+
+  @staticmethod
+  def _clear_owner_work_detail(c, pid):
+    c.execute('DELETE FROM owner_work_detail WHERE principal_id=?', (pid,))
+
+  @staticmethod
+  def _close_running_steer(c, pid, now, *, message_id=None, conversation_id=None, comment_thread_id=None):
+    if message_id is not None:
+      c.execute(
+        "UPDATE agent_steer SET status='applied', updated_at=? WHERE principal_id=? AND message_id=? "
+        "AND status IN ('running', 'interrupting', 'queued', 'fallback_queued')",
+        (now, pid, message_id),
+      )
+      return
+    if conversation_id is not None:
+      rows = c.execute(
+        "SELECT s.id FROM agent_steer s JOIN messages m ON m.id=s.message_id "
+        "WHERE s.principal_id=? AND s.conversation_id=? AND m.comment_thread_id IS ? AND s.status='running'",
+        (pid, conversation_id, comment_thread_id),
+      ).fetchall()
+      for r in rows:
+        c.execute("UPDATE agent_steer SET status='applied', updated_at=? WHERE id=?", (now, r['id']))
+      return
+    c.execute(
+      "UPDATE agent_steer SET status='applied', updated_at=? WHERE principal_id=? AND status='running'",
+      (now, pid),
+    )
+
+  def _expire_open_steers_for_msg(self, c, mid, now, *, status='expired', reason=None, recipient_id=None):
+    if recipient_id is not None:
+      cur = c.execute(
+        "UPDATE agent_steer SET status=?, updated_at=?, note=? "
+        "WHERE message_id=? AND principal_id=? AND status IN ('queued', 'interrupting', 'fallback_queued', 'running')",
+        (status, now, _clip(reason, 240), mid, recipient_id),
+      )
+    else:
+      cur = c.execute(
+        "UPDATE agent_steer SET status=?, updated_at=?, note=? "
+        "WHERE message_id=? AND status IN ('queued', 'interrupting', 'fallback_queued', 'running')",
+        (status, now, _clip(reason, 240), mid),
+      )
+    return cur.rowcount
+
+  @staticmethod
+  def steer_control(c, pid):
+    """Latest active interrupt-tier steer control signal for an agent (IDs/status only, never body)."""
+    row = c.execute(
+      """SELECT s.request_id, s.message_id, s.conversation_id, s.priority, s.sender_tier, s.status, s.requested_at
+         FROM agent_steer s
+         JOIN messages m ON m.id = s.message_id
+         WHERE s.principal_id=? AND s.status IN ('queued', 'interrupting')
+           AND (m.state='waiting' OR EXISTS (
+             SELECT 1 FROM message_deliveries md
+             WHERE md.message_id=m.id AND md.recipient_id=s.principal_id AND md.state='waiting'
+           ))
+         ORDER BY s.priority DESC, s.requested_at ASC, s.id ASC LIMIT 1""",
+      (pid,),
+    ).fetchone()
+    return {'request': dict(row) if row is not None else None}
+
+  def steer_control_view(self, pid):
+    with self.db.lock:
+      return self.steer_control(self.db.conn, pid)
+
+  def _ack_steer(self, c, pid, ack, now):
+    if not isinstance(ack, dict):
+      raise ApiError(422, 'bad_steer_ack', 'expected a steer acknowledgement object')
+    rid = ack.get('request_id')
+    st = ack.get('status')
+    if not isinstance(rid, str) or not rid.strip():
+      raise ApiError(422, 'bad_steer_ack', 'request_id is required')
+    if st not in ('interrupting', 'fallback_queued', 'applied', 'cancelled'):
+      raise ApiError(422, 'bad_steer_ack', 'status must be interrupting, fallback_queued, applied, or cancelled')
+    rid = rid.strip()
+    note = _clip(ack.get('note'), 240) if isinstance(ack.get('note'), str) else None
+    row = c.execute('SELECT * FROM agent_steer WHERE principal_id=? AND request_id=?', (pid, rid)).fetchone()
+    if row is None:
+      raise ApiError(404, 'no_steer_request', 'unknown steer request')
+    cur = row['status']
+    if cur == st:
+      out = dict(row)
+      out['did_interrupt'] = bool(out['did_interrupt'])
+      return out
+    terminal = ('applied', 'expired', 'cancelled')
+    if cur in terminal:
+      raise ApiError(409, 'invalid_transition', f'a {cur} steer request cannot move to {st}', current_status=cur)
+    if cur == 'running' and st in ('interrupting', 'fallback_queued'):
+      raise ApiError(409, 'invalid_transition', f'a {cur} steer request cannot move to {st}', current_status=cur)
+    c.execute(
+      "UPDATE agent_steer SET status=?, "
+      "did_interrupt=CASE WHEN ?='fallback_queued' THEN 0 ELSE did_interrupt END, "
+      "acked_at=COALESCE(acked_at, ?), updated_at=?, note=COALESCE(?, note) "
+      "WHERE id=?",
+      (st, st, now, now, note, row['id']),
+    )
+    self.events.append(c, 'principal', id=pid, action='steer_updated', request_id=rid, status=st)
+    out = dict(c.execute('SELECT * FROM agent_steer WHERE id=?', (row['id'],)).fetchone())
+    out['did_interrupt'] = bool(out['did_interrupt'])
+    return out
+
+  def ack_steer(self, principal, data):
+    now = self.now()
+    with self.db.tx() as c:
+      row = self._ack_steer(c, principal['id'], data, now)
+      ctrl = self.steer_control(c, principal['id'])
+    self.events.notify()
+    self._notify_control_waiters(principal['id'])
+    return {'ok': True, 'steer': row, 'steer_control': ctrl}
+
+  def wait_control(self, agent, *, wait=25.0, cursor=None):
+    """Single-waiter-per-agent long-poll for break-in steer signals (does not consume a claim slot)."""
+    pid = agent['id']
+    ev = threading.Event()
+    with self._control_lock:
+      prev = self._control_waiters.get(pid)
+      self._control_waiters[pid] = ev
+    if prev is not None and prev is not ev:
+      prev.set()
+    deadline = time.monotonic() + max(0.0, min(float(wait), 55.0))
+    stop_ev = getattr(self, '_stop', None)
+    try:
+      while True:
+        if stop_ev is not None and stop_ev.is_set():
+          return {'steer': None, 'cursor': cursor}
+        with self.db.lock:
+          p = self.db.conn.execute("SELECT id, status FROM principals WHERE id=? AND status='admitted'", (pid,)).fetchone()
+          if not p:
+            raise ApiError(401, 'revoked', 'credential is no longer valid')
+          ctrl = self.steer_control(self.db.conn, pid)
+        req = ctrl['request']
+        token = f"{req['request_id']}:{req['status']}" if req else 'none'
+        if req is not None and (cursor is None or token != cursor):
+          return {'steer': req, 'cursor': token}
+        if cursor is not None and cursor != 'none' and req is None:
+          return {'steer': None, 'cursor': 'none'}
+        with self._control_lock:
+          superseded = self._control_waiters.get(pid) is not ev
+        if superseded:
+          return {'steer': req, 'cursor': token, 'superseded': True}
+        left = deadline - time.monotonic()
+        if left <= 0:
+          return {'steer': req, 'cursor': token}
+        ev.wait(min(left, 5.0))
+        ev.clear()
+    finally:
+      with self._control_lock:
+        if self._control_waiters.get(pid) is ev:
+          del self._control_waiters[pid]
 
   def note_claim_enter(self, pid):
     now = self.now()
@@ -937,12 +1100,19 @@ class RegistryMixin(CompactionMixin):
     self.events.notify()
     return self._join_result(p, token, rotated=False, account_secret=account_secret)
 
-  def _issue_credential(self, c, pid, invite_id, now):
+  def _issue_credential_with_id(self, c, pid, invite_id, now, *, audience=None, expires_at=None):
     c.execute("UPDATE credentials SET status='revoked', revoked_at=? WHERE principal_id=? "
               "AND status='active'", (now, pid))
     token = security.new_token('lyra_at')
-    c.execute("INSERT INTO credentials(principal_id, token_hash, invite_id, status, created_at) "
-              "VALUES (?, ?, ?, 'active', ?)", (pid, security.token_hash(token), invite_id, now))
+    cur = c.execute(
+      'INSERT INTO credentials(principal_id, token_hash, invite_id, status, created_at, audience, expires_at) '
+      "VALUES (?, ?, ?, 'active', ?, ?, ?)",
+      (pid, security.token_hash(token), invite_id, now, audience, expires_at),
+    )
+    return token, cur.lastrowid
+
+  def _issue_credential(self, c, pid, invite_id, now, *, audience=None, expires_at=None):
+    token, _ = self._issue_credential_with_id(c, pid, invite_id, now, audience=audience, expires_at=expires_at)
     return token
 
   def _server_policy(self):
@@ -967,13 +1137,17 @@ class RegistryMixin(CompactionMixin):
       'account_secret': account_secret,
     }
 
-  def principal_for_token(self, token):
+  def principal_for_token(self, token, *, allow_mcp=False):
     if not token:
       return None
+    aud_clause = "(c.audience IS NULL OR c.audience='mcp')" if allow_mcp else 'c.audience IS NULL'
+    now = self.now()
     return self.db.one(
-      "SELECT p.* FROM credentials c JOIN principals p ON p.id = c.principal_id "
-      "WHERE c.token_hash=? AND c.status='active' AND p.status='admitted' AND p.kind='agent'",
-      (security.token_hash(token),),
+      f'SELECT p.* FROM credentials c JOIN principals p ON p.id = c.principal_id '
+      f"WHERE c.token_hash=? AND c.status='active' AND {aud_clause} "
+      'AND (c.expires_at IS NULL OR c.expires_at >= ?) '
+      "AND p.status='admitted' AND p.kind='agent'",
+      (security.token_hash(token), now),
     )
 
   # --- revocation ----------------------------------------------------------
@@ -995,7 +1169,21 @@ class RegistryMixin(CompactionMixin):
         self._compact_changed(c, pid)
       c.execute("UPDATE credentials SET status='revoked', revoked_at=? WHERE principal_id=? "
                 "AND status='active'", (now, pid))
-      c.execute('UPDATE presence SET online=0 WHERE principal_id=?', (pid,))
+      c.execute('UPDATE oauth_refresh_tokens SET revoked_at=? WHERE principal_id=? AND revoked_at IS NULL',
+                (now, pid))
+      c.execute('DELETE FROM oauth_auth_codes WHERE principal_id=? AND used_at IS NULL', (pid,))
+      c.execute(
+        "UPDATE presence SET online=0, derived_status='offline', "
+        "last_activity_at=CASE WHEN connector='mcp' THEN NULL ELSE last_activity_at END "
+        'WHERE principal_id=?',
+        (pid,),
+      )
+      self._clear_owner_work_detail(c, pid)
+      c.execute(
+        "UPDATE agent_steer SET status='cancelled', updated_at=?, note='recipient revoked' "
+        "WHERE principal_id=? AND status IN ('queued', 'interrupting', 'fallback_queued', 'running')",
+        (now, pid),
+      )
       if p['pool_id'] is not None:
         _, changed = self._fallback_pool_reporter(c, p['pool_id'], only_if_reporter=pid)
         if not changed:
@@ -1229,7 +1417,50 @@ class RegistryMixin(CompactionMixin):
       (pid, cutoff),
     ).fetchone() is not None
 
+  def touch_mcp_presence(self, pid):
+    """Record authenticated /mcp activity for connector='mcp' seats (on-demand -> online)."""
+    now = self.now()
+    ttl = self.settings.checkin_ttl_sec
+    changed = False
+    with self.db.tx() as c:
+      row = c.execute(
+        "SELECT pr.online, pr.derived_status, pr.activity_since, pr.last_activity_at "
+        "FROM presence pr JOIN principals p ON p.id=pr.principal_id "
+        "WHERE pr.principal_id=? AND pr.connector='mcp' AND p.status='admitted'",
+        (pid,),
+      ).fetchone()
+      if not row:
+        return
+      last_act = row['last_activity_at']
+      was_online = (
+        bool(row['online'])
+        and row['derived_status'] == 'online'
+        and isinstance(last_act, (int, float))
+        and (now - last_act) <= ttl
+      )
+      since = row['activity_since'] if was_online and isinstance(row['activity_since'], (int, float)) else now
+      c.execute(
+        "UPDATE presence SET online=1, last_activity_at=?, activity_since=?, derived_status='online' "
+        "WHERE principal_id=? AND connector='mcp'",
+        (now, since, pid),
+      )
+      if not was_online:
+        changed = True
+        self.events.append(c, 'presence', id=pid, online=True, changed=True,
+                           effective_status='online', since=now)
+    if changed:
+      self.events.notify()
+
   def _is_presence_online(self, r, now, active_row=None):
+    if r['connector'] == 'mcp':
+      if r['derived_status'] == 'offline':
+        return False, None
+      last_act = r['last_activity_at']
+      ttl = self.settings.checkin_ttl_sec
+      if isinstance(last_act, (int, float)) and (now - last_act) <= ttl:
+        return True, None
+      since = (last_act + ttl) if isinstance(last_act, (int, float)) else r['activity_since']
+      return False, since
     last_at = r['last_checkin_at']
     ttl = self.settings.checkin_ttl_sec
     if not r['online'] or last_at is None:
@@ -1257,6 +1488,13 @@ class RegistryMixin(CompactionMixin):
     return False, last_at + grace
 
   def _derive_presence(self, r, now, active_row, stale_waiting=False):
+    if r['connector'] == 'mcp':
+      if r['derived_status'] == 'offline':
+        return False, 'offline', None
+      online, since = self._is_presence_online(r, now, active_row)
+      if online:
+        return True, 'online', r['activity_since'] or r['last_activity_at']
+      return False, 'on-demand', since
     last_at = r['last_checkin_at']
     online, off_since = self._is_presence_online(r, now, active_row)
     if not online:
@@ -1279,7 +1517,7 @@ class RegistryMixin(CompactionMixin):
     #     stream is re-armed between turns, so a working agent never reads as detached.
     if status.get('attached') is False and not is_working:
       return False, 'detached', act_since or last_at
-    if stale_waiting and not is_working and not self.is_consumer_active(pid, now):
+    if r['connector'] != 'mcp' and stale_waiting and not is_working and not self.is_consumer_active(pid, now):
       return False, 'detached', act_since or last_at
     if act_state == 'waiting_input' or prog_phase == 'input_required':
       return True, 'needs_input', act_since or prog_updated or last_at
@@ -1292,7 +1530,7 @@ class RegistryMixin(CompactionMixin):
       return True, 'stale', (act_ref if act_ref is not None else prog_updated) + self.settings.progress_stale_sec
     if is_working:
       return True, 'working', turn_started or prog_updated or act_since or last_at
-    if busy_flag is None and act_state not in ('idle', 'busy', 'waiting_input'):
+    if r['connector'] != 'mcp' and busy_flag is None and act_state not in ('idle', 'busy', 'waiting_input'):
       return True, 'unknown', act_since or last_at
     return True, 'idle', act_since or last_at
 
@@ -1341,6 +1579,141 @@ class RegistryMixin(CompactionMixin):
       if loads(prev['status'], {}).get('busy') is True or prev['activity_state'] == 'busy':
         cutoffs.append(prev['last_checkin_at'])
     return max(cutoffs) if cutoffs else None
+
+  @staticmethod
+  def _clean_activity_bullets(raw):
+    if not isinstance(raw, list):
+      return None
+    out = []
+    for item in raw[:30]:
+      if not isinstance(item, dict):
+        continue
+      txt = _clip(item.get('text'), 200)
+      if not txt:
+        continue
+      st = item.get('status') or item.get('state') or 'pending'
+      if st not in ('done', 'active', 'pending'):
+        st = 'pending'
+      entry = {'text': txt, 'status': st}
+      tag = item.get('tag')
+      if isinstance(tag, str) and re.fullmatch(r'[A-Za-z0-9._+-]{1,32}', tag):
+        entry['tag'] = tag
+      out.append(entry)
+    return out
+
+  @staticmethod
+  def _verify_delivered_msg_ids(c, pid, raw_ids):
+    if not isinstance(raw_ids, list):
+      return None
+    cleaned = []
+    seen = set()
+    for x in raw_ids[:10]:
+      if type(x) is int and x > 0 and x not in seen:
+        seen.add(x)
+        cleaned.append(x)
+    if not cleaned:
+      return []
+    marks = ','.join('?' for _ in cleaned)
+    rows = c.execute(
+      f"""SELECT m.id FROM messages m
+          WHERE m.id IN ({marks}) AND (
+            (m.recipient_id=? AND m.delivered_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id))
+            OR EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id AND md.recipient_id=? AND md.delivered_at IS NOT NULL)
+          )""",
+      (*cleaned, pid, pid),
+    ).fetchall()
+    valid = {r['id'] for r in rows}
+    return [i for i in cleaned if i in valid]
+
+  def _ingest_owner_work_detail(self, c, pid, data, prev, cur, eff, now):
+    if eff in ('idle', 'offline', 'detached'):
+      self._clear_owner_work_detail(c, pid)
+      self._close_running_steer(c, pid, now)
+      return
+    prev_turn = prev['turn_started_at'] if prev is not None else None
+    cur_turn = cur['turn_started_at']
+    turn_advanced = isinstance(cur_turn, (int, float)) and (
+      not isinstance(prev_turn, (int, float)) or cur_turn > prev_turn
+    )
+    if turn_advanced:
+      self._clear_owner_work_detail(c, pid)
+      stale_runs = c.execute(
+        "SELECT s.id, s.message_id, s.updated_at FROM agent_steer s WHERE s.principal_id=? AND s.status='running'",
+        (pid,),
+      ).fetchall()
+      for sr in stale_runs:
+        has_open_prog = c.execute(
+          "SELECT 1 FROM message_progress WHERE message_id=? AND phase!='done' "
+          "UNION ALL SELECT 1 FROM delivery_progress WHERE message_id=? AND recipient_id=? AND phase!='done' LIMIT 1",
+          (sr['message_id'], sr['message_id'], pid),
+        ).fetchone()
+        if not has_open_prog and sr['updated_at'] < cur_turn - 2.0:
+          c.execute("UPDATE agent_steer SET status='applied', updated_at=? WHERE id=?", (now, sr['id']))
+
+    raw_status = data.get('status') if isinstance(data.get('status'), dict) else {}
+    raw_act = raw_status.get('activity') if isinstance(raw_status.get('activity'), dict) else {}
+    owner_act = data.get('owner_activity') if isinstance(data.get('owner_activity'), dict) else {}
+    has_active_mid = 'active_message_id' in data
+    has_batch_ids = 'active_batch_ids' in data
+    act_kind = _clip(owner_act.get('kind') if 'kind' in owner_act else raw_act.get('kind'), 40)
+    act_source = _clip(owner_act.get('source') if 'source' in owner_act else raw_act.get('source'), 64)
+    act_summary = _clip(owner_act.get('summary') if 'summary' in owner_act else raw_act.get('summary'), 240)
+    has_bullets = 'bullets' in owner_act or 'bullets' in raw_act
+    act_bullets = (self._clean_activity_bullets(owner_act.get('bullets') if 'bullets' in owner_act else raw_act.get('bullets'))
+                   if has_bullets else None)
+    raw_since = owner_act.get('since') if 'since' in owner_act else raw_act.get('since')
+    act_since = (float(raw_since) if type(raw_since) in (int, float) and math.isfinite(raw_since) and raw_since > 0 else None)
+
+    has_rich = any(v is not None for v in (act_kind, act_source, act_summary, act_bullets))
+    if not (has_active_mid or has_batch_ids or has_rich):
+      return
+
+    existing = c.execute('SELECT * FROM owner_work_detail WHERE principal_id=?', (pid,)).fetchone()
+    existing_d = dict(existing) if existing is not None else {}
+
+    active_mid = existing_d.get('active_message_id')
+    if has_active_mid:
+      raw_mid = data.get('active_message_id')
+      if raw_mid is None:
+        active_mid = None
+      elif type(raw_mid) is int and raw_mid > 0:
+        verified = self._verify_delivered_msg_ids(c, pid, [raw_mid])
+        active_mid = verified[0] if verified else None
+
+    batch_json = existing_d.get('active_batch_ids')
+    if has_batch_ids:
+      raw_batch = data.get('active_batch_ids')
+      if raw_batch is None:
+        batch_json = None
+      else:
+        verified = self._verify_delivered_msg_ids(c, pid, raw_batch)
+        batch_json = dumps(verified) if verified else None
+
+    c.execute(
+      """INSERT INTO owner_work_detail(
+           principal_id, active_message_id, active_batch_ids, activity_kind, activity_source,
+           activity_summary, activity_bullets, activity_since, owner_progress_message_id,
+           owner_progress_phase, owner_progress_summary, owner_progress_bullets,
+           owner_progress_updated_at, turn_started_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(principal_id) DO UPDATE SET
+           active_message_id=excluded.active_message_id,
+           active_batch_ids=excluded.active_batch_ids,
+           activity_kind=COALESCE(excluded.activity_kind, owner_work_detail.activity_kind),
+           activity_source=COALESCE(excluded.activity_source, owner_work_detail.activity_source),
+           activity_summary=COALESCE(excluded.activity_summary, owner_work_detail.activity_summary),
+           activity_bullets=COALESCE(excluded.activity_bullets, owner_work_detail.activity_bullets),
+           activity_since=COALESCE(excluded.activity_since, owner_work_detail.activity_since),
+           turn_started_at=excluded.turn_started_at,
+           updated_at=excluded.updated_at""",
+      (
+        pid, active_mid, batch_json, act_kind, act_source, act_summary,
+        dumps(act_bullets) if act_bullets is not None else None, act_since,
+        existing_d.get('owner_progress_message_id'), existing_d.get('owner_progress_phase'),
+        existing_d.get('owner_progress_summary'), existing_d.get('owner_progress_bullets'),
+        existing_d.get('owner_progress_updated_at'), cur_turn, now,
+      ),
+    )
 
   def checkin(self, principal, data):
     now = self.now()
@@ -1411,6 +1784,15 @@ class RegistryMixin(CompactionMixin):
       stale_waiting = self._has_stale_waiting(c, pid, now)
       online_eff, eff, eff_since = self._derive_presence(cur, now, active, stale_waiting=stale_waiting)
       c.execute('UPDATE presence SET derived_status=? WHERE principal_id=?', (eff, pid))
+      steer_ack = None
+      if data.get('steer_ack') is not None:
+        try:
+          self._ack_steer(c, pid, data['steer_ack'], now)
+          steer_ack = {'ok': True}
+        except ApiError as exc:
+          steer_ack = {'ok': False, 'error': exc.code, 'message': exc.message}
+      self._ingest_owner_work_detail(c, pid, data, prev, cur, eff, now)
+      steer_control = self.steer_control(c, pid)
       reported = loads(cur['status'], {})
       if not was_online:
         self.events.append(c, 'presence', id=pid, online=online_eff, effective_status=eff, since=eff_since)
@@ -1471,6 +1853,8 @@ class RegistryMixin(CompactionMixin):
       account_secret = self._account_secret(c)
       org_memory = self._org_memory_status(c, pid)
     self.events.notify()
+    if steer_ack and steer_ack.get('ok'):
+      self._notify_control_waiters(pid)
     return {
       'ok': True, 'accepted_usage': accepted_usage, 'accepted_local_pool': accepted_local_pool,
       'org_memory': org_memory,
@@ -1484,7 +1868,9 @@ class RegistryMixin(CompactionMixin):
                if p_row['hold_since'] is not None else None),
       'model_control': model_control,
       'compact_control': compact_control,
+      'steer_control': steer_control,
       **({'compact_ack': compact_ack} if compact_ack is not None else {}),
+      **({'steer_ack': steer_ack} if steer_ack is not None else {}),
       'account_secret': account_secret,
       **({'account': 'rejected'} if account_rejected else {}),
       **({'model_config_ack': ack_result} if ack_result is not None else {}),
@@ -1492,7 +1878,7 @@ class RegistryMixin(CompactionMixin):
 
   def sweep_presence(self, c, now):
     ttl = self.settings.checkin_ttl_sec
-    rows = c.execute('SELECT * FROM presence WHERE online=1 AND '
+    rows = c.execute("SELECT * FROM presence WHERE online=1 AND COALESCE(connector, '') != 'mcp' AND "
                      '(last_checkin_at IS NULL OR last_checkin_at < ?)', (now - ttl,)).fetchall()
     went_offline = 0
     for r in rows:
@@ -1502,6 +1888,8 @@ class RegistryMixin(CompactionMixin):
         continue
       c.execute("UPDATE presence SET online=0, derived_status='offline' WHERE principal_id=?",
                 (r['principal_id'],))
+      self._clear_owner_work_detail(c, r['principal_id'])
+      self._close_running_steer(c, r['principal_id'], now)
       self.events.append(c, 'presence', id=r['principal_id'], online=False, effective_status='offline')
       went_offline += 1
     return went_offline
@@ -1515,8 +1903,15 @@ class RegistryMixin(CompactionMixin):
       stale_waiting = self._has_stale_waiting(c, r['principal_id'], now)
       online, eff, since = self._derive_presence(r, now, active, stale_waiting=stale_waiting)
       if eff != r['derived_status']:
-        c.execute('UPDATE presence SET derived_status=? WHERE principal_id=?',
-                  (eff, r['principal_id']))
+        if r['connector'] == 'mcp':
+          c.execute('UPDATE presence SET online=?, derived_status=?, activity_since=? WHERE principal_id=?',
+                    (1 if online else 0, eff, since, r['principal_id']))
+        else:
+          c.execute('UPDATE presence SET derived_status=? WHERE principal_id=?',
+                    (eff, r['principal_id']))
+        if eff in ('idle', 'offline', 'detached'):
+          self._clear_owner_work_detail(c, r['principal_id'])
+          self._close_running_steer(c, r['principal_id'], now)
         self.events.append(c, 'presence', id=r['principal_id'], online=online,
                            changed=True, effective_status=eff, since=since)
         changed += 1

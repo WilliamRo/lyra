@@ -1025,6 +1025,40 @@ sys.stdin.buffer.read()
     self.assertEqual(usage, [{'kind': 'usage', 'usage': {'used': 1280, 'size': 256000}}])
     self.assertEqual(self.events[-1]['usage'], {'used': 1280, 'size': 256000})
 
+  async def test_live_context_tokens_beat_summed_prompt_usage(self):
+    client = await self.start({
+      'promptMeta': {'usage': {'totalTokens': 900000, 'modelCalls': 8}, 'totalTokens': 5},
+      'steps': [
+        {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'a'}},
+         'meta': {'totalTokens': 40000}},
+        {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'b'}},
+         'meta': {'totalTokens': 120000}},
+        {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'c'}},
+         'meta': {'totalTokens': 120000}},
+        {'stop': 'end_turn'}],
+      'session': {'models': {'currentModelId': 'grok-4.7', 'availableModels': [
+        {'modelId': 'grok-4.7', 'name': 'Grok 4.7', '_meta': {'totalContextTokens': 256000}}]}}})
+    await client.prompt('measure')
+    usage = [event['usage'] for event in self.events if event['kind'] == 'usage']
+    self.assertEqual(usage, [
+      {'used': 40000, 'size': 256000},
+      {'used': 120000, 'size': 256000}])
+    self.assertEqual(self.events[-1]['usage'], {'used': 120000, 'size': 256000})
+    self.assertNotIn(900000, [item.get('used') for item in usage])
+
+  async def test_usage_update_beats_live_context_tokens(self):
+    client = await self.start({
+      'promptMeta': {'usage': {'totalTokens': 900000}},
+      'steps': [
+        {'update': {'sessionUpdate': 'usage_update', 'used': 2, 'size': 100}},
+        {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'a'}},
+         'meta': {'totalTokens': 120000}},
+        {'stop': 'end_turn'}],
+      'session': {'models': {'currentModelId': 'grok-4.7', 'availableModels': [
+        {'modelId': 'grok-4.7', 'name': 'Grok 4.7', '_meta': {'totalContextTokens': 256000}}]}}})
+    await client.prompt('measure')
+    self.assertEqual(self.events[-1]['usage'], {'used': 2, 'size': 100})
+
   async def test_usage_update_beats_prompt_meta(self):
     client = await self.start({
       'promptMeta': {'usage': {'totalTokens': 1280}},

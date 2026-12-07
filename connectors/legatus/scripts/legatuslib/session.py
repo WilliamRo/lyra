@@ -7,6 +7,7 @@ import hashlib
 from http.client import HTTPException
 import json
 import logging
+import math
 from pathlib import Path
 import re
 import os
@@ -22,13 +23,17 @@ from .acp import AcpSession
 from .claude import ClaudeSession
 from .codex import CodexSession
 from .compaction import Compaction
-from .events import CANCEL_REPLIES, NO_REPLY, NO_TEXT, Summary, cancel_reply, guest_denial
+from .events import (
+    CANCEL_REPLIES, NO_REPLY, NO_TEXT, Summary, ThoughtHeadline,
+    cancel_reply, guest_denial, is_no_reply, private_progress, strip_no_reply,
+)
 from .guardrails import TurnGuardrail, calibrated_context_pct
 from .openai_local import OpenAILocalSession
 from .watchdog import (
     DEFAULT_TRIAGE_AFTER_SECONDS, DEFAULT_TRIAGE_TIMEOUT_SECONDS, MAX_TRIAGES_PER_TURN,
     WatchdogCoordinator, is_triage_message, run_triage, should_enable_triage,
 )
+from .worksteps import PurposeFilter, TOOL_KINDS
 from .host_metrics import (
     SHARED_CACHE, attach as attach_host_metrics, host_name as local_host_name,
     should_refresh as should_refresh_metrics,
@@ -48,12 +53,15 @@ REPLY_ATTEMPTS = 5
 PROGRESS_TIMEOUT = 2
 WORKING_PUT_TIMEOUT = 120
 ACK_TIMEOUT = 3
+STEER_CONTROL_WAIT_SEC = 2
 CANCEL_TIMEOUT = 25
 HEARTBEAT_CHECKIN_TIMEOUT = 8
 HEARTBEAT_RETRY_DELAY = 2.0
 BOARD_RETRY_DELAYS = (1, 2, 4, 5)
 HEARTBEAT_WARN_INTERVAL = 60.0
 HEARTBEAT_TRANSIENT_ERRORS = (LyraError, HTTPException, OSError, TimeoutError, asyncio.TimeoutError, ValueError)
+LOCAL_ACTIVITY_KINDS = frozenset(("compacting", "switching_model", "local_session", "local_turn", "background_task"))
+LOCAL_ACTIVITY_TAGS = TOOL_KINDS | frozenset(("plan",))
 TRUNCATED = "(truncated)"
 RESTARTED = CANCEL_REPLIES["shutdown"]
 INTERRUPTED = CANCEL_REPLIES["interrupt"]
@@ -141,10 +149,20 @@ class ACPClient(Client):
     def ack(self, lease_id, outcome, reason=None):
         return super().ack(lease_id, outcome, reason, timeout=ACK_TIMEOUT)
 
-    def progress(self, message_id, phase, summary=None, bullets=None):
+    def ack_batch(self, leases, *, anchor_lease_id=None):
+        return super().ack_batch(leases, anchor_lease_id=anchor_lease_id, timeout=ACK_TIMEOUT)
+
+    def progress(self, message_id, phase, summary=None, bullets=None, *, owner_progress=None):
         working = phase == "working"
+        kwargs = {"owner_progress": owner_progress} if owner_progress is not None else {}
         return super().progress(message_id, phase, summary, bullets, unless_done=working,
-                                timeout=WORKING_PUT_TIMEOUT if working else PROGRESS_TIMEOUT)
+                                timeout=WORKING_PUT_TIMEOUT if working else PROGRESS_TIMEOUT, **kwargs)
+
+    def control_wait(self, wait=STEER_CONTROL_WAIT_SEC, cursor=None, *, timeout=None):
+        return super().control_wait(wait=wait, cursor=cursor, timeout=timeout)
+
+    def steer_ack(self, request_id, status, note=None, *, timeout=None):
+        return super().steer_ack(request_id, status, note=note, timeout=timeout)
 
     def model_config_ack(self, request_id, status, error=None, **fields):
         if status == "failed" and isinstance(error, str) and error.startswith("withdrawn:"):
@@ -191,6 +209,16 @@ class Session:
     _in_prepare_claim = False
     _after_checkin_task = None
     _checkin_timeout = None
+    active_turn_priority = 0
+    cancel_steer = None
+    owner_summary = None
+    _pending_steer_req = None
+    _pending_steer_bound = None
+    _inflight_steer_rid = None
+    _steer_dispatch_task = None
+    _turn_token = 0
+    _active_turn_token = None
+    _local_activity_since = None
 
     def _is_host_claude(self):
         return self.cfg.get("kind") == "claude" and self.cfg.get("profile") == "host"
@@ -204,9 +232,25 @@ class Session:
         self.local_pool_cache = SHARED_LOCAL_POOL_CACHE if local_pool_cache is None else local_pool_cache
         self.watchdog_coordinator = WatchdogCoordinator() if watchdog_coordinator is None else watchdog_coordinator
         self.active_mid = None
+        self.active_batch_ids = []
+        self.active_turn_priority = 0
         self.cancel_reason = None
+        self.cancel_steer = None
         self.cancel_wakeup = asyncio.Event()
         self.progress_lock = threading.Lock()
+        self._steer_lock = threading.Lock()
+        self._handled_steer_ids = set()
+        self._inflight_fallback_rids = set()
+        self._steer_wait_threads = set()
+        self._pending_steer_req = None
+        self._pending_steer_bound = None
+        self._inflight_steer_rid = None
+        self._steer_dispatch_task = None
+        self._steer_ack_tasks = set()
+        self._turn_token = 0
+        self._active_turn_token = None
+        self._local_activity_since = None
+        self.owner_summary = None
         # Only in-flight writes are present. True queues a terminal close behind the write.
         self.close_after_working = {}
         self.handle = cfg["handle"]
@@ -475,14 +519,14 @@ class Session:
 
     def _recovery_outcome(self, summary, stop_reason):
         if self.cancel_reason is not None:
-            return cancel_reply(self.cancel_reason), False
+            return cancel_reply(self.cancel_reason, steer=self.cancel_steer), False
         if (stop_reason in ("end_turn", "max_tokens")
                 and summary.last_denial is None
                 and not summary._closed_by_error
                 and summary._has_final_answer
                 and summary.reply):
             body = summary.reply
-            if body.strip() == NO_REPLY or body.replace(NO_REPLY, "").strip():
+            if is_no_reply(body) or strip_no_reply(body).strip():
                 return body, True
         return NO_TEXT, False
 
@@ -560,8 +604,16 @@ class Session:
                 # Decide at completion, even if the worker is awaiting progress or check-in.
                 self.cancel_reason = "shutdown"
             if self.cancel_reason is not None:
-                event = {**event, "cancel_reason": self.cancel_reason}
+                event = {
+                    **event,
+                    "cancel_reason": self.cancel_reason,
+                    **({"steer_meta": self.cancel_steer} if self.cancel_reason == "steer" and self.cancel_steer else {}),
+                }
         target.consume(event)
+        if not recovering and self.owner_summary is not None and kind in (
+            "turn.started", "approval.decided", "message.final", "error", "turn.finished"
+        ):
+            self.owner_summary.consume(event)
         if kind == "turn.started":
             self.turn_active = True
         elif kind in ("turn.finished", "error"):
@@ -650,6 +702,62 @@ class Session:
             header += "\nAttachments:\n" + "\n".join(attachment_paths)
         return header + "\n--- Message body ---\n" + msg["body"]
 
+    def envelope_batch(self, msgs, attachments_by_mid=None, *, anchor_msg=None):
+        attachments_by_mid = attachments_by_mid or {}
+        if len(msgs) == 1:
+            msg = msgs[0]
+            return self.envelope(msg, attachments_by_mid.get(msg["id"], ()))
+        msg_by_id = {m["id"]: m for m in msgs}
+        anchor = anchor_msg if (isinstance(anchor_msg, dict) and anchor_msg.get("id") in msg_by_id) else msgs[-1]
+        sender_kinds = {m["sender"]["kind"] for m in msgs}
+        if sender_kinds == {"owner"}:
+            sender_summary = f"{self.label(anchor['sender']['display_name'])} (@{anchor['sender']['handle']}, kind=owner)"
+        else:
+            seen_handles = []
+            for m in msgs:
+                tag = f"@{m['sender']['handle']}"
+                if tag not in seen_handles:
+                    seen_handles.append(tag)
+            batch_kind = "guest" if "guest" in sender_kinds else ("agent" if "agent" in sender_kinds else "owner")
+            sender_summary = f"{', '.join(seen_handles)} (kind={batch_kind})"
+        title = self.label(anchor.get("conversation_title"))
+        conversation = self.label(anchor["conversation_kind"]) + (": " + title if title else "")
+        outer = (
+            f"[Lyra batch: {len(msgs)} messages | anchor #{anchor['id']} | "
+            f"conv #{anchor['conversation_id']} ({conversation}) | from {sender_summary}]\n"
+            f"Respond to these {len(msgs)} coalesced messages in conversation #{anchor['conversation_id']} together "
+            f"(use #id references if distinguishing items). End your turn with exact `{NO_REPLY}` if none need a reply."
+        )
+        parts = []
+        total = len(msgs)
+        for idx, msg in enumerate(msgs, start=1):
+            sender = msg["sender"]
+            kind = sender["kind"]
+            sub = f"--- Message {idx}/{total} (#{msg['id']} from {self.label(sender['display_name'])} (@{sender['handle']}, kind={kind})"
+            parent = (msg.get("reply_to") or {}).get("id")
+            if type(parent) is int:
+                sub += f" | reply_to #{parent}"
+            ct = msg.get("comment_thread")
+            if isinstance(ct, dict) and type(ct.get("id")) is int:
+                sub += f" | comment_thread #{ct['id']} on #{ct.get('parent_message_id')}"
+            sub += ") ---"
+            if isinstance(ct, dict) and ct.get("quote_text"):
+                sub += "\nQuoted text: " + self.label(ct["quote_text"])
+            if kind == "guest":
+                scope = msg.get("guest_scope")
+                if scope and not isinstance(scope, str):
+                    scope = json.dumps(scope, ensure_ascii=False)
+                sub += "\nGuest scope restriction: " + (
+                    self.label(scope) if scope else
+                    "General information for this group only. Owner authorization is required for edits or private information."
+                )
+            att_paths = attachments_by_mid.get(msg["id"]) or ()
+            if att_paths:
+                sub += f"\nAttachments for #{msg['id']}:\n" + "\n".join(att_paths)
+            sub += "\n" + msg["body"]
+            parts.append(sub)
+        return outer + "\n--- Message body ---\n" + "\n\n".join(parts)
+
     def catalog(self, *_args, **_kwargs):
         conn = self.adapter.connection
         if conn is None or conn.closed:
@@ -716,6 +824,7 @@ class Session:
         finally:
             if self.switch_connection is connection:
                 self.switch_connection = None
+            self._flush_pending_steer()
 
     def on_config_update(self):
         was_missing = self.missing_selection_controls()
@@ -1166,9 +1275,86 @@ class Session:
             return self.adapter.model, self.adapter.effort
         return self.choices.selection(self.adapter.models.get("currentModelId"), self.adapter.config_options)
 
+    def supports_steer(self):
+        return isinstance(self.adapter, (CodexSession, ClaudeSession, AcpSession))
+
+    def _local_activity_payload(self):
+        if not self.cfg.get("report_local_activity"):
+            self._local_activity_since = None
+            return None
+        purpose = PurposeFilter(self.summary.text, rich=True)
+        kind = None
+        summary = None
+        bullets = None
+        since = None
+        if self.compaction.running:
+            kind = "compacting"
+            summary = "Compacting context"
+        elif self.switch_connection is not None:
+            kind = "switching_model"
+            summary = "Switching model"
+        elif callable(getattr(self.adapter, "local_activity", None)):
+            raw = self.adapter.local_activity()
+            if isinstance(raw, dict):
+                kind = raw.get("kind") or "local_session"
+                summary = raw.get("summary")
+                bullets = raw.get("bullets")
+                since = raw.get("since")
+        if summary is None and not bullets:
+            self._local_activity_since = None
+            return None
+
+        def _clean_local(raw, limit):
+            if not isinstance(raw, str) or not raw.strip():
+                return None
+            scrubbed = private_progress.scrub(raw, purpose)
+            if not scrubbed:
+                return None
+            cleaned = purpose.redact_cleaned(self.summary.text.clean(scrubbed)).strip()
+            return cleaned[:limit] if cleaned else None
+
+        clean_summary = _clean_local(summary, 240)
+        clean_bullets = None
+        if isinstance(bullets, list):
+            out_bullets = []
+            for item in bullets[:12]:
+                if not isinstance(item, dict):
+                    continue
+                txt = _clean_local(item.get("text"), 200)
+                if not txt:
+                    continue
+                st = item.get("status") or item.get("state") or "pending"
+                if st not in ("done", "active", "pending"):
+                    st = "pending"
+                entry = {"text": txt, "status": st}
+                tag = item.get("tag")
+                if isinstance(tag, str) and tag in LOCAL_ACTIVITY_TAGS:
+                    entry["tag"] = tag
+                out_bullets.append(entry)
+            if out_bullets:
+                clean_bullets = out_bullets
+        if not clean_summary and not clean_bullets:
+            self._local_activity_since = None
+            return None
+        clean_kind = kind if (isinstance(kind, str) and kind in LOCAL_ACTIVITY_KINDS) else "local_session"
+        if type(since) in (int, float) and math.isfinite(since) and since > 0:
+            eff_since = float(since)
+            self._local_activity_since = eff_since
+        else:
+            if self._local_activity_since is None:
+                self._local_activity_since = time.time()
+            eff_since = self._local_activity_since
+        payload = {"kind": clean_kind, "source": config.runtime(self.cfg), "since": eff_since}
+        if clean_summary:
+            payload["summary"] = clean_summary
+        if clean_bullets:
+            payload["bullets"] = clean_bullets
+        return payload
+
     def presence(self, attached, busy):
         model, effort = self.observed_model() if attached else (None, None)
-        busy = busy or (attached and (self.compaction.running or self.compaction.pending_ack is not None))
+        local_act = self._local_activity_payload() if (attached and self.active_mid is None) else None
+        busy = busy or (attached and (self.compaction.running or self.compaction.pending_ack is not None or local_act is not None))
         status = {"busy": busy, "attached": attached}
         deciding = (self.selection_pending and self.selection) or self.switch_connection is not None
         if not (attached and deciding):
@@ -1181,14 +1367,28 @@ class Session:
         capabilities = dict(self.capabilities)
         if self.compaction.capable:
             capabilities["compact"] = True
+        steer_ready = bool(attached and not draining and self.supports_steer())
+        if steer_ready:
+            capabilities["steer"] = True
+        modes = ["queue", "jump", "steer"] if steer_ready else (["queue", "jump"] if attached and not draining else ["queue"])
         if self.cfg.get("auto_compact_pct") is not None:
             status["auto_compact_pct"] = self.cfg["auto_compact_pct"]
         if self.compaction.paused:
             status["auto_compact_paused"] = True
-        return {"instance_id": f"legatus-{self.handle}", "host": local_host_name(),
-                "modes": ["queue", "jump"] if attached and not draining else ["queue"],
-                "provider": self.cfg["lyra_provider"], "runtime": config.runtime(self.cfg), "connector": "legatus",
-                "capabilities": capabilities, "status": status}
+        payload = {"instance_id": f"legatus-{self.handle}", "host": local_host_name(),
+                   "modes": modes,
+                   "provider": self.cfg["lyra_provider"], "runtime": config.runtime(self.cfg), "connector": "legatus",
+                   "capabilities": capabilities, "status": status}
+        if attached and busy:
+            if self.active_mid is not None:
+                payload["active_message_id"] = self.active_mid
+                payload["active_batch_ids"] = list(self.active_batch_ids) if self.active_batch_ids else [self.active_mid]
+            else:
+                payload["active_message_id"] = None
+                payload["active_batch_ids"] = None
+                if local_act:
+                    payload["owner_activity"] = local_act
+        return payload
 
     async def _run_heartbeat_io(self, fn, *args, **kwargs):
         call = functools.partial(fn, *args, **kwargs)
@@ -1259,6 +1459,12 @@ class Session:
         self.compaction.observe(answer)
         self.progress_bullet_tag = answer.get("progress_bullet_tag") is True
         self.summary.tagged = self.progress_bullet_tag
+        steer_ctrl = answer.get("steer_control")
+        steer_req = steer_ctrl.get("request") if isinstance(steer_ctrl, dict) else None
+        if isinstance(steer_req, dict) and steer_req.get("request_id"):
+            self._observe_steer_request(steer_req)
+        else:
+            self._flush_pending_steer()
         return answer
 
     def _after_checkin_in_flight(self):
@@ -1344,6 +1550,232 @@ class Session:
                     )
                 self.next_beat = failed_at + HEARTBEAT_RETRY_DELAY
 
+    def _safe_steer_ack(self, request_id, status, note=None):
+        fn = getattr(self.client, "steer_ack", None)
+        if not callable(fn):
+            return ("unsupported", None)
+        try:
+            return ("ok", fn(request_id, status, note=note, timeout=5))
+        except LyraError as exc:
+            if exc.status in (401, 403, 404, 409):
+                return ("terminal", exc.code)
+            logging.getLogger(__name__).warning("Steer ack failed for %s (%s)", self.handle, exc.code)
+            return ("transient", exc.code)
+        except (HTTPException, OSError, TimeoutError, ValueError) as exc:
+            logging.getLogger(__name__).warning("Steer ack failed for %s (%s)", self.handle, type(exc).__name__)
+            return ("transient", type(exc).__name__)
+
+    async def _ack_steer_fallback(self, rid, note, *, _tracked=False):
+        if not _tracked:
+            if not isinstance(rid, str) or not rid or rid in self._handled_steer_ids or rid in self._inflight_fallback_rids:
+                return None
+            self._inflight_fallback_rids.add(rid)
+        try:
+            ack_status, _ = await asyncio.to_thread(
+                self._safe_steer_ack, rid, "fallback_queued", note
+            )
+            if ack_status in ("ok", "terminal", "unsupported"):
+                self._handled_steer_ids.add(rid)
+            return ack_status
+        finally:
+            self._inflight_fallback_rids.discard(rid)
+
+    def _schedule_steer_fallback(self, rid, note):
+        if not isinstance(rid, str) or not rid or rid in self._handled_steer_ids or rid in self._inflight_fallback_rids:
+            return
+        self._inflight_fallback_rids.add(rid)
+        try:
+            task = self.loop.create_task(self._ack_steer_fallback(rid, note, _tracked=True))
+        except Exception:
+            self._inflight_fallback_rids.discard(rid)
+            raise
+        self._steer_ack_tasks.add(task)
+        task.add_done_callback(self._steer_ack_tasks.discard)
+
+    def _flush_pending_steer(self):
+        req = self._pending_steer_req
+        bound = self._pending_steer_bound
+        if not (isinstance(req, dict) and req.get("request_id")):
+            return
+        if bound is not None and bound != (self._active_turn_token, self.active_mid):
+            self._pending_steer_req = None
+            self._pending_steer_bound = None
+            self._schedule_steer_fallback(req.get("request_id"), "turn changed before interrupt")
+            return
+        self._observe_steer_request(req)
+
+    def _observe_steer_request(self, req):
+        if not isinstance(req, dict):
+            return
+        rid = req.get("request_id")
+        if (not isinstance(rid, str) or not rid or rid in self._handled_steer_ids
+                or rid in self._inflight_fallback_rids or self.cancel_reason is not None):
+            return
+        mid = req.get("message_id")
+        if mid is not None and (mid == self.active_mid or mid in self.active_batch_ids):
+            return
+        if int(req.get("priority") or 0) <= self.active_turn_priority:
+            self._schedule_steer_fallback(rid, "active turn has equal or higher priority")
+            return
+        if not self.supports_steer():
+            self._schedule_steer_fallback(rid, "runtime cannot interrupt live turn")
+            return
+        bound = (self._active_turn_token, self.active_mid)
+        if self.compaction.running or self.switch_connection is not None or self._in_prepare_claim:
+            self._pending_steer_req = dict(req)
+            self._pending_steer_bound = bound
+            return
+        if self._pending_steer_req and self._pending_steer_req.get("request_id") == rid:
+            self._pending_steer_req = None
+            self._pending_steer_bound = None
+        if self._inflight_steer_rid == rid:
+            return
+        if self._steer_dispatch_task is not None and not self._steer_dispatch_task.done():
+            existing_prio = int((self._pending_steer_req or {}).get("priority") or 0)
+            if int(req.get("priority") or 0) >= existing_prio:
+                self._pending_steer_req = dict(req)
+                self._pending_steer_bound = bound
+            return
+        self._inflight_steer_rid = rid
+        bound_token, bound_mid = bound
+        self._steer_dispatch_task = self.loop.create_task(
+            self._apply_steer_request(dict(req), bound_token=bound_token, bound_mid=bound_mid)
+        )
+
+    async def _apply_steer_request(self, req, *, bound_token=None, bound_mid=None):
+        rid = req["request_id"]
+        if bound_token is None:
+            bound_token = self._active_turn_token
+        if bound_mid is None:
+            bound_mid = self.active_mid
+        try:
+            if rid in self._handled_steer_ids or rid in self._inflight_fallback_rids or self.cancel_reason is not None:
+                return
+            mid = req.get("message_id")
+            if mid is not None and (mid == self.active_mid or mid == bound_mid or mid in self.active_batch_ids):
+                return
+            if int(req.get("priority") or 0) <= self.active_turn_priority:
+                await self._ack_steer_fallback(rid, "active turn has equal or higher priority")
+                return
+            if self.compaction.running or self.switch_connection is not None or self._in_prepare_claim:
+                self._pending_steer_req = dict(req)
+                self._pending_steer_bound = (bound_token, bound_mid)
+                return
+            if not self.supports_steer():
+                await self._ack_steer_fallback(rid, "runtime cannot interrupt live turn")
+                return
+            rec = store.ledger_get(self.handle, bound_mid) if bound_mid is not None else None
+            same_turn = (
+                bound_mid is not None
+                and self.active_mid == bound_mid
+                and (bound_token is None or self._active_turn_token == bound_token)
+            )
+            turn_open = (
+                (rec is not None and rec.get("state") in ("handing", "handed"))
+                or (rec is None and (self.turn_active or self.claim_cancel is not None))
+            )
+            if not (same_turn and turn_open):
+                await self._ack_steer_fallback(rid, "turn already completed")
+                return
+            ack_status, _ = await asyncio.to_thread(self._safe_steer_ack, rid, "interrupting")
+            if ack_status == "terminal":
+                self._handled_steer_ids.add(rid)
+                return
+            if ack_status == "transient":
+                return
+            # Revalidate hold, identity, priority, and active turn state after awaiting network ack.
+            if self.cancel_reason is not None:
+                return
+            if self.compaction.running or self.switch_connection is not None or self._in_prepare_claim:
+                self._pending_steer_req = dict(req)
+                self._pending_steer_bound = (bound_token, bound_mid)
+                return
+            rec_now = store.ledger_get(self.handle, self.active_mid) if self.active_mid is not None else None
+            same_turn_now = (
+                self.active_mid is not None
+                and self.active_mid == bound_mid
+                and (bound_token is None or self._active_turn_token == bound_token)
+                and (mid is None or (mid != self.active_mid and mid not in self.active_batch_ids))
+            )
+            still_higher = int(req.get("priority") or 0) > self.active_turn_priority
+            still_open = (
+                (rec_now is not None and rec_now.get("state") in ("handing", "handed"))
+                or (rec_now is None and (self.turn_active or self.claim_cancel is not None))
+            )
+            if not (same_turn_now and still_higher and still_open):
+                note = "active turn has equal or higher priority" if (same_turn_now and still_open and not still_higher) else "turn changed before interrupt"
+                await self._ack_steer_fallback(rid, note)
+                return
+            steer_meta = {
+                "request_id": rid,
+                "message_id": mid,
+                "sender_tier": req.get("sender_tier", "owner"),
+                "priority": req.get("priority"),
+            }
+            ok = await self.interrupt("steer", steer=steer_meta, expected_mid=bound_mid, expected_token=bound_token)
+            if ok:
+                self._handled_steer_ids.add(rid)
+            else:
+                await self._ack_steer_fallback(rid, "turn already completed")
+        finally:
+            if self._inflight_steer_rid == rid:
+                self._inflight_steer_rid = None
+            if (isinstance(self._pending_steer_req, dict) and self._pending_steer_req.get("request_id") != rid
+                    and not (self.compaction.running or self.switch_connection is not None or self._in_prepare_claim)):
+                self._flush_pending_steer()
+
+    def _start_steer_watcher(self, async_stop):
+        if self.client is None or not self.supports_steer() or not callable(getattr(self.client, "control_wait", None)):
+            return None
+        thread_stop = threading.Event()
+        holder = {}
+
+        def on_signal(req):
+            if thread_stop.is_set() or async_stop.is_set() or self.stop.is_set():
+                return
+            self._observe_steer_request(req)
+
+        def run_watch():
+            cursor = None
+            try:
+                while not thread_stop.is_set() and not async_stop.is_set() and not self.stop.is_set():
+                    try:
+                        res = self.client.control_wait(wait=STEER_CONTROL_WAIT_SEC, cursor=cursor)
+                    except LyraError as exc:
+                        if exc.status in (401, 403, 404, 405):
+                            return
+                        thread_stop.wait(0.25)
+                        continue
+                    except (HTTPException, OSError, TimeoutError, ValueError):
+                        thread_stop.wait(0.25)
+                        continue
+                    if thread_stop.is_set() or async_stop.is_set() or self.stop.is_set():
+                        return
+                    if not isinstance(res, dict):
+                        return
+                    if res.get("cursor") is not None:
+                        cursor = res["cursor"]
+                    req = res.get("steer")
+                    if isinstance(req, dict) and req.get("request_id"):
+                        try:
+                            self.loop.call_soon_threadsafe(on_signal, req)
+                        except RuntimeError:
+                            return
+                    else:
+                        thread_stop.wait(0.05)
+            finally:
+                with self._steer_lock:
+                    t_ref = holder.get("thread")
+                    if t_ref is not None:
+                        self._steer_wait_threads.discard(t_ref)
+
+        t = threading.Thread(target=run_watch, daemon=True, name=f"legatus-steer-{self.handle}")
+        holder["thread"] = t
+        with self._steer_lock:
+            self._steer_wait_threads.add(t)
+        t.start()
+        return thread_stop
+
     @asynccontextmanager
     async def _busy_heartbeat(self):
         if self.client is None:
@@ -1353,16 +1785,20 @@ class Session:
         started = self._heartbeat_depth == 1
         prev_active = self._heartbeat_active
         self._heartbeat_active = True
+        steer_thread_stop = None
         if started:
             self._heartbeat_fatal = None
             self._heartbeat_stop = asyncio.Event()
             self._heartbeat_task = asyncio.create_task(self._busy_heartbeat_loop(self._heartbeat_stop))
+            steer_thread_stop = self._start_steer_watcher(self._heartbeat_stop)
         try:
             yield
         finally:
             self._heartbeat_depth -= 1
             if self._heartbeat_depth == 0:
                 self._heartbeat_active = False
+                if steer_thread_stop is not None:
+                    steer_thread_stop.set()
                 if self._heartbeat_stop is not None:
                     self._heartbeat_stop.set()
                 task = self._heartbeat_task
@@ -1461,6 +1897,7 @@ class Session:
                 self.next_beat = time.monotonic() + 1
             finally:
                 self.compaction.running = False
+                self._flush_pending_steer()
             return
         control = answer.get("model_control") or {}
         request = control.get("request") or {}
@@ -1512,29 +1949,37 @@ class Session:
         return ((deciding and not self.selection_pending) or (probe and (unsupported or rediscovered))
                 or (native and self.choices is not self.adapter.choices))
 
-    async def interrupt(self, reason="interrupt"):
+    async def interrupt(self, reason="interrupt", *, steer=None, expected_mid=None, expected_token=None):
         if reason == "shutdown":
             self.cancel_wakeup.set()
             if self.compaction.task is not None:
                 self.compaction.task.cancel()
                 return True
+        if expected_mid is not None and self.active_mid != expected_mid:
+            return False
+        if expected_token is not None and self._active_turn_token != expected_token:
+            return False
         if self.claim_cancel is None and not self.turn_active:
             return False
         if self.cancel_reason is not None:
             return True
         if self.force_due():
             reason = "shutdown"
-        reply_text = cancel_reply(reason)
+        steer_meta = dict(steer) if (reason == "steer" and isinstance(steer, dict)) else None
+        reply_text = cancel_reply(reason, steer=steer_meta)
         if self.active_mid is not None:
             record = store.ledger_get(self.handle, self.active_mid)
             if record and record["state"] not in ("handing", "handed"):
                 return False
             # If this process dies while cancelling, recovery must use the same reason.
             fields = {"cancel_reason": reason}
+            if steer_meta is not None:
+                fields["cancel_steer"] = steer_meta
             if record and record["state"] == "handed":
                 fields.update(state="reply_pending", reply=reply_text)
             store.ledger_set(self.handle, self.active_mid, **fields)
         self.cancel_reason = reason
+        self.cancel_steer = steer_meta
         self.cancel_wakeup.set()
         if self.claim_cancel is not None:
             self.claim_cancel.set()
@@ -1553,12 +1998,13 @@ class Session:
         if prior and prior["state"] not in ("handing", "handed"):
             return prior
         if self.cancel_reason:
-            body = cancel_reply(self.cancel_reason)
+            body = cancel_reply(self.cancel_reason, steer=self.cancel_steer)
+            extra = {"cancel_steer": self.cancel_steer} if self.cancel_reason == "steer" and self.cancel_steer else {}
             return store.ledger_set(self.handle, mid, state="reply_pending", reply=body,
-                                    cancel_reason=self.cancel_reason)
-        elif body.strip() == NO_REPLY and self.summary.last_denial is None:
+                                    cancel_reason=self.cancel_reason, **extra)
+        elif is_no_reply(body) and self.summary.last_denial is None:
             return store.ledger_set(self.handle, mid, state="no_reply_pending", reply=None, outcome="no_reply")
-        return store.ledger_set(self.handle, mid, state="reply_pending", reply=body.replace(NO_REPLY, ""))
+        return store.ledger_set(self.handle, mid, state="reply_pending", reply=strip_no_reply(body))
 
     def ack_accepted_reply(self, mid, record):
         # Older pending records can lack a lease. A duplicate claim is acknowledged in step().
@@ -1570,13 +2016,44 @@ class Session:
                     raise
         self.finish_reply(mid, record)
 
+    def _batch_settlement_updates(self, anchor_mid, record):
+        updates = {}
+        for member_id in (record or {}).get("batch_member_ids") or ():
+            if int(member_id) == int(anchor_mid):
+                continue
+            existing = store.ledger_get(self.handle, member_id)
+            if existing and existing.get("state") not in ("superseded", "closed"):
+                updates[member_id] = {"state": "acked", "reply": None, "progress_done_pending": False}
+        return updates
+
     def finish_reply(self, mid, record):
-        store.ledger_set(self.handle, mid, state="acked", reply=None)
+        updates = self._batch_settlement_updates(mid, record)
+        if record.get("closed_notice_only"):
+            anchor_fields = {
+                "state": "closed",
+                "reply": None,
+                "progress_done_pending": False,
+                "batch_anchor_id": None,
+                "batch_member_ids": None,
+                "batch_role": None,
+                "closed_notice_only": False,
+                "reply_client_msg_id": None,
+            }
+            if updates:
+                updates[mid] = anchor_fields
+                store.ledger_set_many(self.handle, updates)
+            else:
+                store.ledger_set(self.handle, mid, **anchor_fields)
+        elif updates:
+            updates[mid] = {"state": "acked", "reply": None}
+            store.ledger_set_many(self.handle, updates)
+        else:
+            store.ledger_set(self.handle, mid, state="acked", reply=None)
         if record.get("progress_done_pending"):
             self.close_progress(mid, replied=True)
 
     def deliver(self, mid, record):
-        key = f"legatus-{self.handle}-{mid}"
+        key = record.get("reply_client_msg_id") or f"legatus-{self.handle}-{mid}"
         # An older host may have persisted an unfiltered pending reply before upgrading.
         body = self.summary.text.clean(record["reply"])
         if not body or not body.strip():
@@ -1621,7 +2098,12 @@ class Session:
                 self.client.react(mid, "👍")
             except LyraError as exc:
                 logging.getLogger(__name__).warning("No-reply reaction failed for message %s (HTTP %s)", mid, exc.status)
-            store.ledger_set(self.handle, mid, state="acked", progress_done_pending=True)
+            updates = self._batch_settlement_updates(mid, record)
+            if updates:
+                updates[mid] = {"state": "acked", "progress_done_pending": True}
+                store.ledger_set_many(self.handle, updates)
+            else:
+                store.ledger_set(self.handle, mid, state="acked", progress_done_pending=True)
         self.close_progress(mid)
 
     def close_progress(self, mid, *, replied=False):
@@ -1655,12 +2137,83 @@ class Session:
             return exc.code
         return "delivered"
 
+    def confirm_handoff_batch(self, items, anchor_lease_id):
+        leases = [{"lease_id": lease, "outcome": "delivered"} for _, lease in items]
+        if _accepts_kwarg(self.client.ack_batch, "anchor_lease_id"):
+            return self.client.ack_batch(leases, anchor_lease_id=anchor_lease_id)
+        return self.client.ack_batch(leases)
+
     def recover(self):
         path = store.ledger_path(self.handle)
         if path.exists() and not isinstance(store.read_json(path), dict):
             raise ValueError(f"unreadable delivery ledger: {path}")
         last_error = None
-        for mid, rec in store.ledger_read(self.handle).items():
+        ledger = store.ledger_read(self.handle)
+        batch_confirmed_mids = set()
+        if callable(getattr(self.client, "ack_batch", None)):
+            handing_batches = {}
+            for mid, rec in ledger.items():
+                members = rec.get("batch_member_ids")
+                if not isinstance(members, list) or len(members) <= 1:
+                    continue
+                if rec.get("state") == "handing" and rec.get("lease_id"):
+                    key = ("anchor", rec.get("batch_anchor_id")) if rec.get("batch_anchor_id") is not None else ("members", tuple(sorted(int(m) for m in members)))
+                    handing_batches.setdefault(key, []).append((int(mid), mid, rec["lease_id"], rec))
+            for handing_items in handing_batches.values():
+                handing_items.sort(key=lambda item: item[0])
+                anchor_lease = next(
+                    (lease for nmid, _, lease, r in handing_items if r.get("batch_role") == "anchor" or nmid == r.get("batch_anchor_id")),
+                    handing_items[-1][2],
+                )
+                res = self.confirm_handoff_batch([({"id": nmid}, lease) for nmid, _, lease, _ in handing_items], anchor_lease)
+                results = res.get("results") if isinstance(res, dict) else None
+                surviving_handing = []
+                stale_handing = []
+                closed_handing = []
+                for idx, (nmid, smid, _, _) in enumerate(handing_items):
+                    batch_confirmed_mids.add(smid)
+                    r = results[idx] if isinstance(results, list) and idx < len(results) else {"ok": True}
+                    if r.get("ok"):
+                        surviving_handing.append((nmid, smid))
+                    elif r.get("error") == "stale_lease":
+                        stale_handing.append(smid)
+                    else:
+                        closed_handing.append((smid, r))
+                updates = {}
+                if surviving_handing:
+                    surviving_ids = [nmid for nmid, _ in surviving_handing]
+                    server_anchor = res.get("anchor_message_id") if isinstance(res, dict) else None
+                    eff_anchor = server_anchor if server_anchor in surviving_ids else surviving_ids[-1]
+                    for nmid, smid in surviving_handing:
+                        updates[smid] = {
+                            "state": "handed",
+                            "batch_anchor_id": eff_anchor,
+                            "batch_member_ids": surviving_ids,
+                            "batch_role": "anchor" if nmid == eff_anchor else "member",
+                        }
+                for smid in stale_handing:
+                    updates[smid] = {
+                        "state": "superseded",
+                        "reply": None,
+                        "progress_done_pending": False,
+                        "batch_anchor_id": None,
+                        "batch_member_ids": None,
+                        "batch_role": None,
+                    }
+                for smid, r in closed_handing:
+                    updates[smid] = {
+                        "state": "closed",
+                        "closed_reason": r.get("error") or "closed",
+                        "closed_state": r.get("state"),
+                        "reply": None,
+                        "progress_done_pending": False,
+                        "batch_anchor_id": None,
+                        "batch_member_ids": None,
+                        "batch_role": None,
+                    }
+                if updates:
+                    store.ledger_set_many(self.handle, updates)
+        for mid, rec in list(ledger.items()):
             state = rec.get("state")
             if state == "no_reply_pending" or (state == "acked" and rec.get("progress_done_pending")):
                 self.finish_no_reply(mid, rec)
@@ -1668,26 +2221,105 @@ class Session:
             if state == "reply_ack_pending":
                 self.ack_accepted_reply(mid, rec)
                 continue
-            if state == "handing":
-                if self.confirm_handoff(rec["lease_id"]) == "stale_lease":
+            if state == "handing" and mid not in batch_confirmed_mids:
+                outcome = self.confirm_handoff(rec["lease_id"])
+                if outcome == "stale_lease":
                     store.ledger_set(self.handle, mid, state="superseded")
                     continue
+        # Reload after handoff confirmations and group remaining active entries by coalesced batch.
+        ledger = store.ledger_read(self.handle)
+        handled_batch_mids = set()
+        batch_groups = {}
+        for mid, rec in ledger.items():
+            members = rec.get("batch_member_ids")
+            if not isinstance(members, list) or len(members) <= 1:
+                continue
+            key = ("anchor", rec.get("batch_anchor_id")) if rec.get("batch_anchor_id") is not None else ("members", tuple(sorted(int(m) for m in members)))
+            batch_groups.setdefault(key, []).append((int(mid), mid, rec))
+        for items in batch_groups.values():
+            surviving = [(nmid, smid, rec) for nmid, smid, rec in items
+                         if rec.get("state") in ("handing", "handed", "reply_pending", "reply_ack_pending", "reply_unconfirmed", "acked", "no_reply_pending")]
+            if not surviving:
+                continue
+            if any(rec.get("state") == "acked" for _, _, rec in surviving):
+                ack_updates = {
+                    smid: {"state": "acked", "reply": None, "progress_done_pending": False}
+                    for _, smid, rec in surviving
+                    if rec.get("state") in ("handing", "handed")
+                }
+                if ack_updates:
+                    store.ledger_set_many(self.handle, ack_updates)
+                for _, smid, _ in surviving:
+                    handled_batch_mids.add(smid)
+                continue
+            ready = [(nmid, smid, rec) for nmid, smid, rec in surviving
+                     if rec.get("state") in ("reply_pending", "reply_ack_pending", "reply_unconfirmed", "no_reply_pending")]
+            if ready:
+                for _, smid, rec in ready:
+                    if rec.get("state") == "reply_pending" or (rec.get("state") == "reply_unconfirmed" and rec.get("reply") and rec.get("reply_error") == "retry_limit"):
+                        last_error = self.deliver(smid, rec) or last_error
+                for _, smid, _ in surviving:
+                    handled_batch_mids.add(smid)
+                continue
+            explicit_anchors = [
+                item for item in surviving
+                if item[2].get("batch_role") == "anchor" or item[0] == item[2].get("batch_anchor_id")
+            ]
+            anchor_nmid, anchor_smid, anchor_rec = max(explicit_anchors or surviving, key=lambda item: item[0])
+            surv_ids = [nmid for nmid, _, _ in sorted(surviving)]
+            cause = anchor_rec.get("cancel_reason")
+            steer_meta = anchor_rec.get("cancel_steer")
+            if cause not in CANCEL_REPLIES:
+                for _, _, srec in surviving:
+                    if srec.get("cancel_reason") in CANCEL_REPLIES:
+                        cause = srec.get("cancel_reason")
+                        steer_meta = srec.get("cancel_steer")
+                        break
+            reply = cancel_reply(cause, steer=steer_meta) if cause in CANCEL_REPLIES else RESTARTED
+            batch_updates = {
+                smid: {
+                    "state": "reply_pending" if smid == anchor_smid else "handed",
+                    **({"reply": reply} if smid == anchor_smid else {}),
+                    "batch_anchor_id": anchor_nmid,
+                    "batch_member_ids": surv_ids,
+                    "batch_role": "anchor" if smid == anchor_smid else "member",
+                }
+                for _, smid, _ in surviving
+            }
+            written_batch = store.ledger_set_many(self.handle, batch_updates)
+            anchor_rec = written_batch[anchor_smid]
+            for _, smid, _ in surviving:
+                handled_batch_mids.add(smid)
+            last_error = self.deliver(anchor_smid, anchor_rec) or last_error
+
+        for mid, rec in store.ledger_read(self.handle).items():
+            if mid in handled_batch_mids:
+                continue
+            state = rec.get("state")
             if state in ("handing", "handed"):
                 cause = rec.get("cancel_reason")
-                reply = cancel_reply(cause) if cause in CANCEL_REPLIES else RESTARTED
+                reply = cancel_reply(cause, steer=rec.get("cancel_steer")) if cause in CANCEL_REPLIES else RESTARTED
                 rec = store.ledger_set(self.handle, mid, state="reply_pending", reply=reply)
             if rec.get("state") == "reply_pending" or (state == "reply_unconfirmed" and rec.get("reply") and
                                                        rec.get("reply_error") == "retry_limit"):
                 last_error = self.deliver(mid, rec) or last_error
         return last_error
 
-    def publish_progress(self, mid, note, bullets, rebuild=None):
+    def publish_progress(self, mid, note, bullets, rebuild=None, *, owner_progress=None):
         steps = self.summary.steps
+        use_owner_prog = owner_progress is not None and _accepts_kwarg(self.client.progress, "owner_progress")
         try:
+            if use_owner_prog:
+                return self.client.progress(mid, "working", note, bullets, owner_progress=owner_progress)
             return self.client.progress(mid, "working", note, bullets)
         except LyraError as exc:
-            if exc.status != 422 or exc.code != "bad_progress" or not any("tag" in b for b in bullets or ()):
+            has_tags = any("tag" in b for b in bullets or ()) or any(
+                "tag" in b for b in ((owner_progress or {}).get("bullets") or ())
+            )
+            if exc.status != 422 or exc.code != "bad_progress" or (not has_tags and not use_owner_prog):
                 raise
+            if use_owner_prog and not has_tags:
+                return self.client.progress(mid, "working", note, bullets)
         logging.getLogger(__name__).warning("Retrying rejected tagged progress without tags for message %s", mid)
         if rebuild is not None:
             packet = rebuild()
@@ -1696,13 +2328,25 @@ class Session:
         else:
             return
         if packet is not None:
+            clean_owner = None
+            if use_owner_prog and isinstance(owner_progress, dict):
+                clean_owner = {
+                    "summary": owner_progress.get("summary"),
+                    "bullets": [{k: v for k, v in b.items() if k != "tag"} for b in (owner_progress.get("bullets") or [])],
+                }
+            if clean_owner is not None:
+                try:
+                    return self.client.progress(mid, "working", packet["summary"], packet["bullets"], owner_progress=clean_owner)
+                except LyraError as exc:
+                    if exc.status != 422 or exc.code != "bad_progress":
+                        raise
             return self.client.progress(mid, "working", packet["summary"], packet["bullets"])
 
     def working_in_flight(self, mid):
         with self.progress_lock:
             return int(mid) in self.close_after_working
 
-    def report_working(self, mid, note, bullets):
+    def report_working(self, mid, note, bullets, *, owner_progress=None):
         # Only the provider loop admits writes. Each message owns its own slot.
         mid = int(mid)
         with self.progress_lock:
@@ -1737,7 +2381,10 @@ class Session:
 
         def publish():
             try:
-                answer = self.publish_progress(mid, note, bullets, rebuild)
+                if owner_progress is not None and _accepts_kwarg(self.publish_progress, "owner_progress"):
+                    answer = self.publish_progress(mid, note, bullets, rebuild, owner_progress=owner_progress)
+                else:
+                    answer = self.publish_progress(mid, note, bullets, rebuild)
                 if steps.filter.rich and (not isinstance(answer, dict) or answer.get("progress_audience") != "private"):
                     on_provider_loop(restrict)
             except (LyraError, HTTPException, OSError) as exc:
@@ -1754,25 +2401,36 @@ class Session:
 
         threading.Thread(target=publish, daemon=True).start()
 
-    async def _provider_turn(self, msg, policy):
+    async def _provider_turn(self, msg, policy, *, msgs=None):
         mid = msg["id"]
+        turn_msgs = msgs or [msg]
         cancelled = self.claim_cancel = self.claim_cancel or threading.Event()
         self.save(phase="working", message_id=mid, last_error=None, stop_reason=None)
-        sender = msg["sender"]["kind"]
-        private = sender in ("owner", "agent") and msg.get("progress_audience") == "private"
-        self.summary = Summary(workspace=self.cfg["workspace"], guest=sender == "guest",
+        has_guest = any(m["sender"]["kind"] == "guest" for m in turn_msgs)
+        all_owner = all(m["sender"]["kind"] == "owner" for m in turn_msgs)
+        all_owner_or_agent = all(m["sender"]["kind"] in ("owner", "agent") for m in turn_msgs)
+        private = all_owner_or_agent and all(m.get("progress_audience") == "private" for m in turn_msgs)
+        self.summary = Summary(workspace=self.cfg["workspace"], guest=has_guest,
                                tagged=self.progress_bullet_tag, audience="private" if private else "coarse")
         self.summary.text.header_tag = self.header_tag
+        if private:
+            self.owner_summary = None
+        else:
+            self.owner_summary = Summary(workspace=self.cfg["workspace"], guest=False,
+                                         tagged=self.progress_bullet_tag, audience="private")
+            self.owner_summary.text.header_tag = self.header_tag
+            self.summary.set_owner_sink(self.owner_summary)
         self.adapter.policy = policy
         if isinstance(self.adapter, OpenAILocalSession):
-            self.adapter.guest_turn = (sender == "guest")
+            self.adapter.guest_turn = has_guest
         if isinstance(self.adapter, ClaudeSession):
             self.adapter.unrestricted_turn = (
                 self.adapter.host_mode
+                and not has_guest
                 and (
-                    sender == "owner"
+                    all_owner
                     or (
-                        sender == "agent"
+                        all_owner_or_agent
                         and bool(self.cfg.get("teammate_unrestricted", False))
                         and policy in ("allow_all", "full_access")
                     )
@@ -1794,12 +2452,13 @@ class Session:
         triage_stop = asyncio.Event()
 
         async def prompt():
-            paths = []
-            if msg.get("attachments") and not cancelled.is_set() and not self.force_due():
-                paths = await asyncio.to_thread(
-                    attachments.receive, self.client, self.cfg["workspace"], self.handle, msg,
-                    cancelled=cancelled, state_dir=self.directory if self._is_host_claude() else None,
-                )
+            paths_by_mid = {}
+            for m in turn_msgs:
+                if m.get("attachments") and not cancelled.is_set() and not self.force_due():
+                    paths_by_mid[m["id"]] = await asyncio.to_thread(
+                        attachments.receive, self.client, self.cfg["workspace"], self.handle, m,
+                        cancelled=cancelled, state_dir=self.directory if self._is_host_claude() else None,
+                    )
             # Downloads may outlive a child. Reconcile its replacement here,
             # while this claim still owns the turn and before prompt dispatch.
             conn = self.adapter.connection
@@ -1811,7 +2470,7 @@ class Session:
                 return
             # ACP owns cancellation from turn.started, emitted before prompt() first yields.
             self.claim_cancel = None
-            return await self.adapter.prompt(self.envelope(msg, paths))
+            return await self.adapter.prompt(self.envelope_batch(turn_msgs, paths_by_mid, anchor_msg=msg))
         active_task = asyncio.create_task(prompt())
         next_progress = 0
         stall_reported = False
@@ -1924,13 +2583,34 @@ class Session:
                 if now >= next_progress and not self.working_in_flight(mid):
                     # progress() consumes the newest packet. Leave it dirty while the writer is busy.
                     progress = self.summary.progress()
+                    owner_pkt = self.owner_summary.progress() if self.owner_summary is not None else None
+                    owner_prog = None
+                    if owner_pkt is not None:
+                        owner_prog = {"summary": owner_pkt.get("summary"), "bullets": owner_pkt.get("bullets") or []}
+                    elif self.owner_summary is not None and (progress or not next_progress) and self.owner_summary._sent:
+                        owner_prog = {
+                            "summary": self.owner_summary._sent.get("summary"),
+                            "bullets": self.owner_summary._sent.get("bullets") or [],
+                        }
                     stalled = self.adapter.stalled
-                    if progress or not next_progress or (stalled and not stall_reported):
-                        note = "No ACP update for 10 minutes" if stalled else (progress or {}).get("summary")
-                        if self.summary.audience is not None or self.summary.tagged or self.summary.guest:
-                            note = (progress or self.summary.steps.packet())["summary"]
-                        bullets = progress["bullets"] if progress else None
-                        self.report_working(mid, note, bullets)
+                    if progress or owner_pkt or not next_progress or (stalled and not stall_reported):
+                        if progress is not None:
+                            note = "No ACP update for 10 minutes" if stalled else progress.get("summary")
+                            bullets = progress.get("bullets")
+                        else:
+                            cached_pub = self.summary._sent or (
+                                self.summary.steps.packet(tagged=self.summary.tagged)
+                                if (self.summary.audience is not None or self.summary.tagged or self.summary.guest)
+                                else None
+                            )
+                            note = "No ACP update for 10 minutes" if stalled else (cached_pub.get("summary") if cached_pub else None)
+                            bullets = cached_pub.get("bullets") if (owner_pkt and cached_pub is not None) else None
+                        if not stalled and (self.summary.audience is not None or self.summary.tagged or self.summary.guest) and note is None:
+                            note = self.summary.steps.packet(tagged=self.summary.tagged)["summary"]
+                        if owner_prog is not None and _accepts_kwarg(self.report_working, "owner_progress"):
+                            self.report_working(mid, note, bullets, owner_progress=owner_prog)
+                        else:
+                            self.report_working(mid, note, bullets)
                         next_progress = time.monotonic() + 3
                         stall_reported = stalled
                     elif not stalled:
@@ -1948,9 +2628,13 @@ class Session:
                 if self.cancel_reason:
                     reason = "cancelled"
                     if cancelled.is_set():
-                        self.summary.consume({"kind": "turn.finished", "stop_reason": "cancelled",
-                                              "cancel_reason": self.cancel_reason})
-                    body = self.summary.reply or cancel_reply(self.cancel_reason)
+                        self.summary.consume({
+                            "kind": "turn.finished",
+                            "stop_reason": "cancelled",
+                            "cancel_reason": self.cancel_reason,
+                            **({"steer_meta": self.cancel_steer} if self.cancel_reason == "steer" and self.cancel_steer else {}),
+                        })
+                    body = self.summary.reply or cancel_reply(self.cancel_reason, steer=self.cancel_steer)
                 else:
                     try:
                         reason = active_task.result()["stopReason"]
@@ -1987,7 +2671,7 @@ class Session:
                         self._recovery_summary = None
                         if self.cancel_reason:
                             reason = "cancelled"
-                            body = cancel_reply(self.cancel_reason)
+                            body = cancel_reply(self.cancel_reason, steer=self.cancel_steer)
                         else:
                             try:
                                 recovery_reason = active_task.result()["stopReason"]
@@ -2034,6 +2718,7 @@ class Session:
                 await asyncio.gather(active_task, return_exceptions=True)
                 self._recovery_summary = None
                 self._guardrail = None
+                self.owner_summary = None
 
     async def ready_for_turn(self, refresh=False):
         if getattr(self.adapter, "incompatible", None):
@@ -2062,105 +2747,363 @@ class Session:
             await self.retry_delay(0, wake)
         return False
 
+    def _is_retryable_unprocessed_close(self, prior, msg, lease):
+        if not isinstance(prior, dict) or prior.get("state") != "closed":
+            return False
+        if prior.get("closed_reason") != "lease_closed":
+            return False
+        if prior.get("closed_state") not in (None, "unconfirmed", "waiting"):
+            return False
+        if prior.get("lease_id") == lease:
+            return False
+        if msg.get("retry") is True:
+            return True
+        pid = self.principal.get("id")
+        return any(
+            isinstance(d, dict) and d.get("retry") is True and (pid is None or d.get("recipient_id") == pid)
+            for d in (msg.get("deliveries") or ())
+        )
+
     async def step(self, once):
         if self.restart_requested.is_set() or not await self.ready_for_turn() or self.stop.is_set():
             return False
+        limit = int(self.cfg.get("coalesce_limit", 1) or 1)
         def poll():
             # The executor may have queued this work before stop closed admission.
-            result = {} if self.stop.is_set() or self.restart_requested.is_set() else self.client.claim(wait=0 if once else 2)
+            if self.stop.is_set() or self.restart_requested.is_set():
+                result = {}
+            elif limit > 1 and _accepts_kwarg(self.client.claim, "coalesce_conv"):
+                result = self.client.claim(wait=0 if once else 2, limit=limit, coalesce_conv=True)
+            else:
+                result = self.client.claim(wait=0 if once else 2)
             return result, time.monotonic()
 
         got, returned_at = await asyncio.to_thread(poll)
-        if not got.get("message") or self.force_due(returned_at) or self.restart_requested.is_set():
+        if not isinstance(got, dict) or self.force_due(returned_at) or self.restart_requested.is_set():
             return False
-        mid, lease = got["message"]["id"], got["lease_id"]
-        prior = store.ledger_get(self.handle, mid)
-        if prior and prior["state"] != "superseded":
-            await asyncio.to_thread(self.client.ack, lease, "delivered")
+        raw_items = got.get("items")
+        if isinstance(raw_items, list):
+            claimed = [(it["message"], it["lease_id"]) for it in raw_items
+                       if isinstance(it, dict) and it.get("message") and it.get("lease_id")]
+        elif got.get("message") and got.get("lease_id"):
+            claimed = [(got["message"], got["lease_id"])]
+        else:
             return False
-        self.active_mid = mid
+        if not claimed:
+            return False
+        fresh = []
+        for msg, lease in claimed:
+            prior = store.ledger_get(self.handle, msg["id"])
+            if prior and prior["state"] != "superseded" and not self._is_retryable_unprocessed_close(prior, msg, lease):
+                await asyncio.to_thread(self.client.ack, lease, "delivered")
+            else:
+                fresh.append((msg, lease))
+        if not fresh:
+            return False
+        self.active_mid = fresh[-1][0]["id"]
+        self.active_batch_ids = [m["id"] for m, _ in fresh]
+        self.active_turn_priority = max((self._msg_priority(m) for m, _ in fresh), default=0)
+        self._turn_token += 1
+        self._active_turn_token = self._turn_token
         self.cancel_reason = None
+        self.cancel_steer = None
         self.cancel_wakeup.clear()
         self.claim_cancel = threading.Event()
         try:
             async with self._busy_heartbeat():
-                return await self.handle_claim(got["message"], lease, once=once)
+                if len(fresh) == 1:
+                    return await self.handle_claim(fresh[0][0], fresh[0][1], once=once)
+                return await self.handle_claim_batch(fresh, once=once)
         finally:
+            if isinstance(self._pending_steer_req, dict):
+                pending_rid = self._pending_steer_req.get("request_id")
+                self._pending_steer_req = None
+                self._pending_steer_bound = None
+                self._schedule_steer_fallback(pending_rid, "turn already completed")
             self.active_mid = None
+            self.active_batch_ids = []
+            self.active_turn_priority = 0
+            self._active_turn_token = None
+            self.cancel_reason = None
+            self.cancel_steer = None
             self.claim_cancel = None
+            self.owner_summary = None
+
+    async def handle_claim_batch(self, items, *, once=False):
+        owns_token = self._active_turn_token is None
+        if owns_token:
+            self._turn_token += 1
+            self._active_turn_token = self._turn_token
+        self.active_turn_priority = max((self._msg_priority(m) for m, _ in items), default=0)
+        try:
+            anchor_msg, anchor_lease = items[-1]
+            requested_anchor_mid = anchor_msg["id"]
+            member_ids = [m["id"] for m, _ in items]
+            store.ledger_set_many(
+                self.handle,
+                {
+                    m["id"]: {
+                        "state": "handing",
+                        "lease_id": lease,
+                        "cancel_reason": None,
+                        "cancel_steer": None,
+                        "closed_reason": None,
+                        "closed_state": None,
+                        "closed_notice_only": False,
+                        "reply_client_msg_id": None,
+                        "batch_anchor_id": requested_anchor_mid,
+                        "batch_member_ids": member_ids,
+                    }
+                    for m, lease in items
+                },
+            )
+            failures = 0
+            while True:
+                last_attempt = failures > 0 and self.force_due()
+                try:
+                    res = await asyncio.to_thread(self.confirm_handoff_batch, items, anchor_lease)
+                    break
+                except LyraError as exc:
+                    transient = transient_board_error(exc)
+                    once_exhausted = once and not self.stop.is_set() and (exc.status != 0 or failures > 0)
+                    if not transient or last_attempt or once_exhausted:
+                        raise
+                if not self.force_due():
+                    if self.stop.is_set():
+                        await asyncio.sleep(0.25)
+                    else:
+                        await self.retry_delay(failures)
+                failures += 1
+
+            results = res.get("results") if isinstance(res, dict) else None
+            surviving = []
+            stale_items = []
+            closed_non_stale = []
+            for idx, (m, lease) in enumerate(items):
+                r = results[idx] if isinstance(results, list) and idx < len(results) else {"ok": True}
+                if r.get("ok"):
+                    surviving.append((m, lease))
+                elif r.get("error") == "stale_lease":
+                    stale_items.append(m)
+                else:
+                    closed_non_stale.append((m, lease, r))
+
+            def _terminal_closed_updates():
+                updates = {}
+                for sm in stale_items:
+                    updates[sm["id"]] = {
+                        "state": "superseded",
+                        "reply": None,
+                        "progress_done_pending": False,
+                        "batch_anchor_id": None,
+                        "batch_member_ids": None,
+                        "batch_role": None,
+                    }
+                for cm, _, cr in closed_non_stale:
+                    updates[cm["id"]] = {
+                        "state": "closed",
+                        "closed_reason": cr.get("error") or "closed",
+                        "closed_state": cr.get("state"),
+                        "reply": None,
+                        "progress_done_pending": False,
+                        "batch_anchor_id": None,
+                        "batch_member_ids": None,
+                        "batch_role": None,
+                    }
+                return updates
+
+            if not surviving:
+                updates = _terminal_closed_updates()
+                noticeable = [(cm, lease, cr) for cm, lease, cr in closed_non_stale if cr.get("error") != "message_final"]
+                if not noticeable:
+                    if updates:
+                        store.ledger_set_many(self.handle, updates)
+                    return False
+                c_anchor_msg, c_anchor_lease, c_anchor_res = noticeable[-1]
+                c_anchor = c_anchor_msg["id"]
+                c_closed_reason = c_anchor_res.get("error") or "closed"
+                c_closed_state = c_anchor_res.get("state")
+                closed_ids = [cm["id"] for cm, _, _ in noticeable]
+                retryable_close = c_closed_reason == "lease_closed" and c_closed_state in (None, "unconfirmed", "waiting")
+                notice_fields = {}
+                if retryable_close:
+                    digest = hashlib.sha256(f"{self.handle}:{c_anchor}:{c_anchor_lease}".encode()).hexdigest()[:24]
+                    notice_fields = {
+                        "closed_notice_only": True,
+                        "reply_client_msg_id": f"legatus-closed-{digest}",
+                    }
+                notice_body = cancel_reply(self.cancel_reason, steer=self.cancel_steer) if self.cancel_reason else RESTARTED
+                cancel_fields = {}
+                if self.cancel_reason:
+                    cancel_fields["cancel_reason"] = self.cancel_reason
+                    if self.cancel_reason == "steer" and self.cancel_steer:
+                        cancel_fields["cancel_steer"] = self.cancel_steer
+                updates[c_anchor] = {
+                    "state": "reply_pending",
+                    "reply": notice_body,
+                    "lease_id": c_anchor_lease,
+                    "closed_reason": c_closed_reason,
+                    "closed_state": c_closed_state,
+                    "batch_anchor_id": c_anchor,
+                    "batch_member_ids": closed_ids,
+                    "batch_role": "anchor",
+                    **cancel_fields,
+                    **notice_fields,
+                }
+                written = store.ledger_set_many(self.handle, updates)
+                rec = written[str(c_anchor)]
+                error = await asyncio.to_thread(self.deliver, c_anchor, rec)
+                self.save(phase="idle", message_id=None, last_error=error)
+                return True
+
+            surviving_msgs = [m for m, _ in surviving]
+            surviving_ids = [m["id"] for m in surviving_msgs]
+            server_anchor_id = res.get("anchor_message_id") if isinstance(res, dict) else None
+            if server_anchor_id in surviving_ids:
+                anchor_mid = server_anchor_id
+                eff_anchor_msg = next(m for m in surviving_msgs if m["id"] == anchor_mid)
+            else:
+                eff_anchor_msg = surviving_msgs[-1]
+                anchor_mid = eff_anchor_msg["id"]
+
+            self.active_mid = anchor_mid
+            self.active_batch_ids = surviving_ids
+            self.active_turn_priority = max((self._msg_priority(m) for m in surviving_msgs), default=0)
+            updates = _terminal_closed_updates()
+            for m in surviving_msgs:
+                updates[m["id"]] = {
+                    "state": "handed",
+                    "batch_anchor_id": anchor_mid,
+                    "batch_member_ids": surviving_ids,
+                    "batch_role": "anchor" if m["id"] == anchor_mid else "member",
+                }
+            store.ledger_set_many(self.handle, updates)
+            await self.turn_batch(surviving_msgs, eff_anchor_msg)
+            return True
+        finally:
+            self.active_turn_priority = 0
+            if owns_token:
+                self._active_turn_token = None
 
     async def handle_claim(self, msg, lease, *, once=False):
         mid = msg["id"]
-        store.ledger_set(self.handle, mid, state="handing", lease_id=lease, cancel_reason=None)
-        failures = 0
-        while True:
-            last_attempt = failures > 0 and self.force_due()
-            try:
-                outcome = await asyncio.to_thread(self.confirm_handoff, lease)
-                break
-            except LyraError as exc:
-                transient = transient_board_error(exc)
-                once_exhausted = once and not self.stop.is_set() and (exc.status != 0 or failures > 0)
-                if not transient or last_attempt or once_exhausted:
-                    raise
-            # The board may have committed even when every response was lost.
-            # Repeat the same idempotent ack rather than relinquishing the turn.
-            if not self.force_due():
-                if self.stop.is_set():
-                    await asyncio.sleep(0.25)
-                else:
-                    await self.retry_delay(failures)
-            failures += 1
-        if outcome == "stale_lease":
-            store.ledger_set(self.handle, mid, state="superseded")
-            return False
-        if outcome != "delivered":
-            # The board closed this lease with a different outcome. As in
-            # crash recovery, send one notice without dispatching a prompt.
-            rec = self.record_outcome(mid, RESTARTED)
-            error = await asyncio.to_thread(self.deliver, mid, rec)
-            self.save(phase="idle", message_id=None, last_error=error)
+        owns_token = self._active_turn_token is None
+        if owns_token:
+            self._turn_token += 1
+            self._active_turn_token = self._turn_token
+        self.active_turn_priority = self._msg_priority(msg)
+        try:
+            store.ledger_set(self.handle, mid, state="handing", lease_id=lease, cancel_reason=None, cancel_steer=None,
+                             closed_reason=None, closed_state=None, closed_notice_only=False, reply_client_msg_id=None)
+            failures = 0
+            while True:
+                last_attempt = failures > 0 and self.force_due()
+                try:
+                    outcome = await asyncio.to_thread(self.confirm_handoff, lease)
+                    break
+                except LyraError as exc:
+                    transient = transient_board_error(exc)
+                    once_exhausted = once and not self.stop.is_set() and (exc.status != 0 or failures > 0)
+                    if not transient or last_attempt or once_exhausted:
+                        raise
+                # The board may have committed even when every response was lost.
+                # Repeat the same idempotent ack rather than relinquishing the turn.
+                if not self.force_due():
+                    if self.stop.is_set():
+                        await asyncio.sleep(0.25)
+                    else:
+                        await self.retry_delay(failures)
+                failures += 1
+            if outcome == "stale_lease":
+                store.ledger_set(self.handle, mid, state="superseded")
+                return False
+            if outcome != "delivered":
+                # The board closed this lease with a different outcome. As in
+                # crash recovery, send one notice without dispatching a prompt.
+                rec = self.record_outcome(mid, RESTARTED)
+                error = await asyncio.to_thread(self.deliver, mid, rec)
+                self.save(phase="idle", message_id=None, last_error=error)
+                return True
+            store.ledger_set(self.handle, mid, state="handed")
+            await self.turn(msg)
             return True
-        store.ledger_set(self.handle, mid, state="handed")
-        await self.turn(msg)
-        return True
+        finally:
+            self.active_turn_priority = 0
+            if owns_token:
+                self._active_turn_token = None
+
+    @staticmethod
+    def _msg_priority(msg):
+        if type(msg.get("priority")) is int:
+            return msg["priority"]
+        mode = msg.get("mode")
+        if mode == "steer":
+            return 3 if (msg.get("steer_tier") == "owner" or (msg.get("sender") or {}).get("kind") == "owner") else 2
+        if mode == "jump":
+            return 1
+        return 0
 
     async def turn(self, msg):
-        mid = msg["id"]
-        policy = turn_policy(self.cfg, msg["sender"]["kind"])
-        async with self._busy_heartbeat():
-            if not self.cancel_reason and not self.force_due() and policy == "deny_all" and not (
-                    self.cfg.get("enforces_read_permission") is True or getattr(self.adapter, "enforces_read_permission", False) is True):
-                # Deny before reconciliation, attachments or any provider prompt.
-                rec = store.ledger_set(self.handle, mid, state="reply_pending", reply=guest_denial(policy),
-                                       progress_done_pending=True)
-                self.save(phase="reply_pending", message_id=mid, stop_reason="denied", last_error=None)
-                error = await asyncio.to_thread(self.deliver, mid, rec)
-                self.save(phase="idle", message_id=None, last_error=error)
-                return
-            self.claim_cancel = self.claim_cancel or threading.Event()
-            await self.prepare_claim_model()
-            if self.force_due():
-                await self.interrupt("shutdown")
-            if self.cancel_reason:
-                self.claim_cancel = None
-                summary = Summary(workspace=self.cfg["workspace"], guest=msg["sender"]["kind"] == "guest")
-                summary.consume({"kind": "turn.finished", "stop_reason": "cancelled", "cancel_reason": self.cancel_reason})
-                rec = self.record_outcome(mid, summary.reply)
-                self.save(phase="reply_pending", message_id=mid, stop_reason="cancelled")
-                error = await asyncio.to_thread(self.deliver, mid, rec)
-                self.save(phase="idle", message_id=None, last_error=error)
-                return
-            await self._provider_turn(msg, policy)
-        # The claim's outcome is settled. The idle heartbeat must compact before switching models.
-        self._heartbeat_active = False
-        self.active_mid = None
-        if not self.stop.is_set():
-            try:
-                await self.beat(False)
-            except TransportError as exc:
-                if isinstance(exc, Incompatible) or not self.stop.is_set():
-                    raise
+        await self.turn_batch([msg], msg)
+
+    async def turn_batch(self, msgs, anchor_msg):
+        mid = anchor_msg["id"]
+        levels = ("deny_all", "read_only", "workspace_write", "allow_all", "full_access")
+        policy = min((turn_policy(self.cfg, m["sender"]["kind"]) for m in msgs), key=levels.index)
+        owns_token = self._active_turn_token is None
+        if owns_token:
+            self._turn_token += 1
+            self._active_turn_token = self._turn_token
+        self.active_mid = mid
+        self.active_batch_ids = [m["id"] for m in msgs]
+        self.active_turn_priority = max((self._msg_priority(m) for m in msgs), default=0)
+        try:
+            async with self._busy_heartbeat():
+                if not self.cancel_reason and not self.force_due() and policy == "deny_all" and not (
+                        self.cfg.get("enforces_read_permission") is True or getattr(self.adapter, "enforces_read_permission", False) is True):
+                    # Deny before reconciliation, attachments or any provider prompt.
+                    extra = {"batch_anchor_id": mid, "batch_member_ids": [m["id"] for m in msgs], "batch_role": "anchor"} if len(msgs) > 1 else {}
+                    rec = store.ledger_set(self.handle, mid, state="reply_pending", reply=guest_denial(policy),
+                                           progress_done_pending=True, **extra)
+                    self.save(phase="reply_pending", message_id=mid, stop_reason="denied", last_error=None)
+                    error = await asyncio.to_thread(self.deliver, mid, rec)
+                    self.save(phase="idle", message_id=None, last_error=error)
+                    return
+                self.claim_cancel = self.claim_cancel or threading.Event()
+                await self.prepare_claim_model()
+                if self.force_due():
+                    await self.interrupt("shutdown")
+                if self.cancel_reason:
+                    self.claim_cancel = None
+                    summary = Summary(workspace=self.cfg["workspace"], guest=any(m["sender"]["kind"] == "guest" for m in msgs))
+                    summary.consume({
+                        "kind": "turn.finished",
+                        "stop_reason": "cancelled",
+                        "cancel_reason": self.cancel_reason,
+                        **({"steer_meta": self.cancel_steer} if self.cancel_reason == "steer" and self.cancel_steer else {}),
+                    })
+                    rec = self.record_outcome(mid, summary.reply)
+                    self.save(phase="reply_pending", message_id=mid, stop_reason="cancelled")
+                    error = await asyncio.to_thread(self.deliver, mid, rec)
+                    self.save(phase="idle", message_id=None, last_error=error)
+                    return
+                await self._provider_turn(anchor_msg, policy, msgs=msgs)
+            # The claim's outcome is settled. The idle heartbeat must compact before switching models.
+            self._heartbeat_active = False
+            self.active_mid = None
+            self.active_batch_ids = []
+            if owns_token:
+                self._active_turn_token = None
+            if not self.stop.is_set():
+                try:
+                    await self.beat(False)
+                except TransportError as exc:
+                    if isinstance(exc, Incompatible) or not self.stop.is_set():
+                        raise
+        finally:
+            self.active_turn_priority = 0
+            if owns_token:
+                self._active_turn_token = None
 
     async def prepare_claim_model(self):
         # A planned stop still runs this acknowledged turn, including reconciliation.
@@ -2191,6 +3134,8 @@ class Session:
                 failures += 1
         finally:
             self._in_prepare_claim = prev_prepare
+            if not prev_prepare:
+                self._flush_pending_steer()
 
     async def retry_delay(self, failures, wake=None):
         try:
@@ -2212,6 +3157,16 @@ class Session:
 
     async def disconnect(self):
         await self._drain_after_checkin()
+        steer_tasks = [t for t in ([self._steer_dispatch_task, *list(self._steer_ack_tasks)]) if t is not None and not t.done()]
+        if steer_tasks:
+            await asyncio.gather(*steer_tasks, return_exceptions=True)
+        with self._steer_lock:
+            steer_threads = list(self._steer_wait_threads)
+        if steer_threads and self.stop.is_set():
+            def _join_waiters():
+                for t in steer_threads:
+                    t.join(timeout=STEER_CONTROL_WAIT_SEC + 0.5)
+            await asyncio.to_thread(_join_waiters)
         await self.adapter.close()
         async with self.presence_lock:
             self.pool.close()

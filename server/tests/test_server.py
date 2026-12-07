@@ -3086,7 +3086,7 @@ class SenateAndConsulTests(ServerCase):
       self.assertEqual(int(ver), SCHEMA_VERSION)
       self.assertIn('worker_ids', [r['name'] for r in db.all('PRAGMA table_info(task_history)')])
       self.assertIn('active_worker_principal_id', [r['name'] for r in db.all('PRAGMA table_info(tasks)')])
-      self.assertEqual(SCHEMA_VERSION, 28)
+      self.assertEqual(SCHEMA_VERSION, 30)
       self.assertIn('name', [r['name'] for r in db.all('PRAGMA table_info(pools)')])
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_memory_revisions'"))
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_diary'"))
@@ -5347,7 +5347,8 @@ class CurrentWorkTests(ServerCase):
       self.api(agent, 'PUT', f'messages/{mid}/progress', {'phase':'working', 'summary':'Drafting', 'bullets':bullets})
       self.assertEqual(frame(), b'event: workspace\ndata: {}\n')
       history = f"conversations/{task['conversation_id']}/messages"
-      self.assertEqual(self.api(owner, 'GET', history)['messages'][0]['progress']['bullets'],
+      self.assertEqual(self.api(owner, 'GET', history)['messages'][0]['progress']['bullets'], bullets)
+      self.assertEqual(self.api(agent, 'GET', history)['messages'][0]['progress']['bullets'],
                        [{'state':'active', 'text':'Used a tool'}])
       self.assertNotIn('progress', self.api(guest, 'GET', history)['messages'][0])
       for path in ('board', 'projects'):
@@ -6158,7 +6159,7 @@ class ProjectAvatarTests(ServerCase):
       self.assertEqual(v9['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 28)
+        self.assertEqual(SCHEMA_VERSION, 30)
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_mentions'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_message_mentions_principal'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_guest_projects_project'"))
@@ -8875,7 +8876,7 @@ class AccountPoolRenameTests(ServerCase):
       self.assertEqual(pre['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 28)
+        self.assertEqual(SCHEMA_VERSION, 30)
         self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), SCHEMA_VERSION)
         cols = [r['name'] for r in db.all('PRAGMA table_info(pools)')]
         self.assertIn('name', cols)

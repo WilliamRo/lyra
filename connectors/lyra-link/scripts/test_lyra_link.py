@@ -1449,6 +1449,57 @@ foreach ($acl in @([IO.File]::GetAccessControl($p), [IO.Directory]::GetAccessCon
       self.assertEqual(keys[1], keys[2])
       self.assertEqual(lyra_link.main(['send', 'vision', '--to', 'owner']), 1)
 
+  def test_task215_client_and_cli_steer_contracts(self):
+    c = client.Client('http://localhost')
+    c.request = Mock(return_value={'ok': True})
+    c.ack_batch([{'lease_id': 'L1', 'outcome': 'delivered'}], anchor_lease_id='L1', timeout=3)
+    self.assertEqual(
+      c.request.call_args,
+      unittest.mock.call('POST', '/api/v1/deliveries/ack-batch',
+                         {'leases': [{'lease_id': 'L1', 'outcome': 'delivered'}], 'anchor_lease_id': 'L1'},
+                         timeout=3),
+    )
+    c.control_wait(wait=2, cursor='st_1:queued')
+    self.assertEqual(
+      c.request.call_args,
+      unittest.mock.call('GET', '/api/v1/me/control/wait?wait=2&cursor=st_1%3Aqueued', timeout=12, retries=0),
+    )
+    c.steer_ack('st_1', 'interrupting', note='cancelling turn', timeout=5)
+    self.assertEqual(
+      c.request.call_args,
+      unittest.mock.call('POST', '/api/v1/me/steer/ack',
+                         {'request_id': 'st_1', 'status': 'interrupting', 'note': 'cancelling turn'},
+                         timeout=5, retries=0),
+    )
+    c.progress(77, 'working', 'Working', owner_progress={'summary': 'Secret step', 'bullets': []}, unless_done=True)
+    self.assertEqual(
+      c.request.call_args.args[2]['owner_progress'],
+      {'summary': 'Secret step', 'bullets': []},
+    )
+
+    mock_client = Mock()
+    mock_client.send.return_value = {'message': {'id': 91}}
+    mock_client.reply.return_value = {'message': {'id': 92}}
+    with patch.object(lyra_link, '_client', return_value=mock_client), patch.object(lyra_link, 'out'):
+      with patch('sys.stdin', io.StringIO('urgent steer')):
+        self.assertEqual(lyra_link.main(['send', 'senator', '--to', 'worker', '--mode', 'steer', '--stdin']), 0)
+      self.assertEqual(mock_client.send.call_args.kwargs['mode'], 'steer')
+      with patch('sys.stdin', io.StringIO('reply steer')):
+        self.assertEqual(lyra_link.main(['reply', 'senator', '--to', '50', '--mode', 'steer', '--stdin']), 0)
+      self.assertEqual(mock_client.reply.call_args.kwargs['mode'], 'steer')
+
+    with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {'LYRA_LINK_STATE_DIR': tmpdir}):
+      from lyralib import store as _store
+      with patch.object(_store, 'write_json', wraps=_store.write_json) as wj:
+        written = _store.ledger_set_many('w1', {
+          101: {'state': 'handing', 'lease_id': 'l1'},
+          102: {'state': 'handing', 'lease_id': 'l2'},
+          103: {'state': 'handing', 'lease_id': 'l3'},
+        })
+      wj.assert_called_once()
+      self.assertEqual(set(written.keys()), {'101', '102', '103'})
+      self.assertEqual(_store.ledger_get('w1', 102)['lease_id'], 'l2')
+
 
 class ProgressAndMetricsTests(Base):
   def test_cli_and_client_progress_payload(self):

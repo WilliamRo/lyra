@@ -132,7 +132,9 @@ CREATE TABLE IF NOT EXISTS credentials (
   invite_id INTEGER,
   status TEXT NOT NULL,            -- active | revoked
   created_at REAL NOT NULL,
-  revoked_at REAL
+  revoked_at REAL,
+  audience TEXT,                   -- NULL (REST + /mcp) | 'mcp' (/mcp only)
+  expires_at REAL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_credential_active
   ON credentials(principal_id) WHERE status = 'active';
@@ -200,7 +202,7 @@ CREATE TABLE IF NOT EXISTS messages (
   body TEXT NOT NULL,
   reply_to_id INTEGER,
   comment_thread_id INTEGER REFERENCES comment_threads(id),
-  mode TEXT NOT NULL,              -- queue | jump
+  mode TEXT NOT NULL,              -- queue | jump | steer
   priority INTEGER NOT NULL,
   state TEXT NOT NULL,             -- waiting | delivered | unconfirmed | failed
   state_reason TEXT,
@@ -571,3 +573,112 @@ CREATE TRIGGER IF NOT EXISTS tr_pinned_messages_msg_redact
   BEGIN
     DELETE FROM pinned_messages WHERE message_id = NEW.id;
   END;
+
+-- Task #212: Universal Lyra Remote MCP Bridge & OAuth 2.1 (v29).
+CREATE TABLE IF NOT EXISTS oauth_clients (
+  client_id TEXT PRIMARY KEY,
+  client_name TEXT NOT NULL,
+  redirect_uris TEXT NOT NULL,     -- JSON array of validated redirect URIs
+  grant_types TEXT NOT NULL,       -- JSON array
+  response_types TEXT NOT NULL,    -- JSON array
+  token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none',
+  created_at REAL NOT NULL,
+  consented_at REAL
+);
+CREATE INDEX IF NOT EXISTS ix_oauth_clients_unconsented
+  ON oauth_clients(consented_at, created_at);
+
+CREATE TABLE IF NOT EXISTS oauth_pending_authorizations (
+  id_hash TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+  redirect_uri TEXT NOT NULL,
+  code_challenge TEXT NOT NULL,
+  code_challenge_method TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  resource TEXT NOT NULL,
+  state TEXT,
+  csrf_hash TEXT,
+  session_hash TEXT,
+  created_at REAL NOT NULL,
+  expires_at REAL NOT NULL,
+  used_at REAL
+);
+CREATE INDEX IF NOT EXISTS ix_oauth_pending_expires
+  ON oauth_pending_authorizations(expires_at, used_at);
+
+CREATE TABLE IF NOT EXISTS oauth_auth_codes (
+  code_hash TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+  principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  redirect_uri TEXT NOT NULL,
+  code_challenge TEXT NOT NULL,
+  code_challenge_method TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  resource TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  expires_at REAL NOT NULL,
+  used_at REAL,
+  issued_credential_id INTEGER REFERENCES credentials(id),
+  issued_family_id TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_oauth_codes_principal
+  ON oauth_auth_codes(principal_id, expires_at);
+
+CREATE TABLE IF NOT EXISTS oauth_refresh_tokens (
+  token_hash TEXT PRIMARY KEY,
+  family_id TEXT NOT NULL,
+  client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+  principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  scope TEXT NOT NULL,
+  resource TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  expires_at REAL NOT NULL,
+  used_at REAL,
+  revoked_at REAL,
+  replaced_by_hash TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_oauth_refresh_principal
+  ON oauth_refresh_tokens(principal_id, revoked_at);
+CREATE INDEX IF NOT EXISTS ix_oauth_refresh_family
+  ON oauth_refresh_tokens(family_id, revoked_at);
+
+-- Task #215: Break-in steering state and strictly Owner-only work detail (v30).
+CREATE TABLE IF NOT EXISTS agent_steer (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  request_id TEXT NOT NULL UNIQUE,
+  principal_id INTEGER NOT NULL REFERENCES principals(id),
+  sender_id INTEGER NOT NULL REFERENCES principals(id),
+  sender_tier TEXT NOT NULL CHECK (sender_tier IN ('owner', 'senator')),
+  message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id),
+  conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+  priority INTEGER NOT NULL CHECK (priority IN (2, 3)),
+  status TEXT NOT NULL CHECK (status IN ('queued', 'interrupting', 'fallback_queued', 'running', 'applied', 'expired', 'cancelled')),
+  did_interrupt INTEGER NOT NULL DEFAULT 0 CHECK (did_interrupt IN (0, 1)),
+  requested_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  acked_at REAL,
+  note TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_agent_steer_principal_status
+  ON agent_steer(principal_id, status, priority DESC, requested_at, id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_steer_open_sender_target
+  ON agent_steer(sender_id, principal_id)
+  WHERE status IN ('queued', 'interrupting', 'fallback_queued', 'running');
+
+CREATE TABLE IF NOT EXISTS owner_work_detail (
+  principal_id INTEGER PRIMARY KEY REFERENCES principals(id) ON DELETE CASCADE,
+  active_message_id INTEGER,
+  active_batch_ids TEXT,
+  activity_kind TEXT,
+  activity_source TEXT,
+  activity_summary TEXT,
+  activity_bullets TEXT,
+  activity_since REAL,
+  owner_progress_message_id INTEGER,
+  owner_progress_phase TEXT,
+  owner_progress_summary TEXT,
+  owner_progress_bullets TEXT,
+  owner_progress_updated_at REAL,
+  turn_started_at REAL,
+  updated_at REAL NOT NULL
+);

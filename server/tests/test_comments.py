@@ -83,7 +83,7 @@ class CommentsTests(ServerCase):
   def test_v24_to_v25_migration_and_restart_persistence(self):
     self.assertIn('comment_threads', backup.TABLES)
     self.assertIn('charter_revisions', backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 28)
+    self.assertEqual(SCHEMA_VERSION, 30)
     data_dir = Path(tmpdir())
     try:
       clock = Clock()

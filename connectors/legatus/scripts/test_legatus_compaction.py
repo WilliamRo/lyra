@@ -350,6 +350,16 @@ class ProviderTests(Isolated, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(w.compaction.paused)
         self.assertEqual(w.presence(True, False)["status"]["auto_compact_pct"], 95)
 
+    async def test_pause_clears_once_the_window_is_below_the_band(self):
+        w = self.worker
+        await self.open(steps=[{"update": {**USAGE, "used": 21}}])
+        w.cfg.update(auto_compact_pct=65, auto_compact_min_turns=0)
+        w.compaction.last = {"request_id": "cp_test", "origin": "auto", "before_pct": 100,
+                             "after_pct": 100, "at": "2026-12-07T00:00:00+00:00"}
+        w.compaction.paused = True
+        await w.adapter.prompt("[room]\nbody")
+        self.assertEqual((w.context_pct, w.compaction.paused, w.compaction.last["after_pct"]), (21, False, 100))
+
 
 @unittest.skipUnless(hasattr(fixture.Lyra, "ack_compact"), "requires the Task 126 server")
 class CombinedServerTests(Isolated, fixture.ServerCase):
@@ -632,7 +642,7 @@ class CombinedServerTests(Isolated, fixture.ServerCase):
                 self.assertIsNone(self.app.compact_view(agent.pid)["after_pct"])
                 await w.adapter.prompt("[measured]\nfixture")
                 self.assertEqual(w.context_pct, 21)
-                self.assertTrue(w.compaction.paused)
+                self.assertFalse(w.compaction.paused)
                 self.assertEqual(w.compaction.last["after_pct"], 62)
                 await w.checkin(w.presence(True, False))
                 self.assertIsNone(self.app.compact_view(agent.pid)["after_pct"])

@@ -3230,4 +3230,185 @@
       box.remove();
     }
   });
+
+  test('Task #215 DOM: WorkInspector universal Now disclosure, collapsible break-in draft preservation & next_batch preview', function () {
+    var WI = window.LyraWorkInspector;
+    var dlg = document.createElement('dialog');
+    dlg.id = 'wi-t215-test';
+    dlg.className = 'drawer-sheet';
+    var h = document.createElement('header');
+    var av = document.createElement('span'); av.id = 'work-avatar';
+    var hd = document.createElement('h2'); hd.id = 'work-heading';
+    var st = document.createElement('span'); st.id = 'work-status';
+    var cl = document.createElement('button'); cl.id = 'work-close'; cl.type = 'button';
+    h.append(av, hd, st, cl);
+    var body = document.createElement('div'); body.id = 'work-body';
+    var sr = document.createElement('p'); sr.id = 'work-live';
+    dlg.append(h, body, sr);
+    document.body.appendChild(dlg);
+
+    var bullets25 = [];
+    for (var i = 1; i <= 25; i++) bullets25.push({ tag: 'read', text: 'Owner step ' + i, status: i < 25 ? 'done' : 'active' });
+    var snap = {
+      server_now: 3000,
+      agent: { id: 9, handle: 'gem', display_name: 'Gem', effective_status: 'working', online: true, hold: false, hold_since: null },
+      now: {
+        message_id: 50, delivery_id: 12,
+        conversation: { id: 10, kind: 'task', title: 'Secret', project_id: 1, task_id: 215 },
+        sender: { id: 1, kind: 'owner', handle: 'owner', display_name: 'Owner' },
+        snippet: 'Run check', body_preview: 'Full prompt text for #50', started_at: 2980,
+        progress: { phase: 'working', summary: 'Working on it', bullets: [{ tag: 'read', text: 'Read a file', status: 'active' }], updated_at: 2995, stale: false },
+        owner_progress: { phase: 'working', summary: 'Inspecting workspace', bullets: bullets25, updated_at: 2996, stale: false },
+        batch: [
+          { message_id: 49, sender: { kind: 'agent', display_name: 'Bob' }, created_at: 2970, snippet: 'Earlier ask' },
+          { message_id: 50, sender: { kind: 'agent', display_name: 'Bob' }, created_at: 2975, snippet: 'Latest ask' },
+        ],
+        telemetry: { model: 'gpt-5', effort: 'high', context_pct: 55, runtime: 'codex', connector: 'legatus', last_activity_at: 2998 },
+      },
+      external_work: null,
+      idle_since: null, last_conversation: null,
+      delivering: [],
+      waiting: [
+        { item_key: 'd:301', message_id: 60, delivery_id: 301, position: 1, conversation: { id: 10, kind: 'task', task_id: 215 }, sender: { kind: 'agent', display_name: 'Bob' }, mode: 'steer', priority: 2, steer_status: 'fallback_queued', created_at: 2990, snippet: 'Senator blocked ask' },
+        { item_key: 'd:302', message_id: 61, delivery_id: 302, position: 2, conversation: { id: 11, kind: 'task', task_id: 216 }, sender: { kind: 'agent', display_name: 'Bob' }, mode: 'queue', priority: 0, created_at: 2991, snippet: 'Next batch 1' },
+        { item_key: 'd:303', message_id: 62, delivery_id: 303, position: 3, conversation: { id: 11, kind: 'task', task_id: 216 }, sender: { kind: 'agent', display_name: 'Bob' }, mode: 'queue', priority: 0, created_at: 2992, snippet: 'Next batch 2' },
+      ],
+      waiting_total: 3,
+      next_batch: { count: 2, conversation: { id: 11, kind: 'task', task_id: 216 }, anchor_message_id: 62, message_ids: [61, 62] },
+      steer_events: [{ request_id: 'st_1', message_id: 50, conversation_id: 10, sender_tier: 'owner', priority: 3, status: 'running', requested_at: 2978, updated_at: 2980 }],
+      capabilities: { can_front: false, can_priority: false, can_cancel: false, can_steer: true, supports_live_interrupt: true },
+    };
+    var postedSteer = null;
+    var jumped = null;
+    if (window.LyraLifecycle && window.LyraLifecycle.setProgressMode) window.LyraLifecycle.setProgressMode('detail');
+    var insp = WI.create({
+      dialog: dlg,
+      api: function (m, url, payload) {
+        if (m === 'POST') { postedSteer = { url: url, payload: payload }; return Promise.resolve({ steer: { status: 'queued' } }); }
+        return Promise.resolve(snap);
+      },
+      jumpToMessage: function (mid, opts) { jumped = { mid: mid, opts: opts }; },
+      getAgent: function () { return { id: 9, handle: 'gem', display_name: 'Gem', presence: { online: true, effective_status: 'working' } }; },
+      isGuest: function () { return false; },
+      staleSec: function () { return 120; },
+    });
+    insp.open(9);
+    return new Promise(function (resolve) { setTimeout(resolve, 0); }).then(function () {
+      assert.eq(body.querySelector('.wi-now-disclosure'), null, 'no redundant lower disclosure bar');
+      assert.eq(body.querySelector('.wi-details-toggle'), null, 'no duplicate details toggle button');
+      assert.eq(body.querySelector('#wi-now-details'), null, 'no duplicate #wi-now-details panel');
+      assert.eq(body.querySelector('.wi-body-preview'), null, 'no raw message context box');
+      assert.eq(body.textContent.indexOf('Owner-only detail'), -1, 'no duplicate OWNER-ONLY DETAIL block');
+
+      var card = body.querySelector('.wi-live-card');
+      assert.ok(card, 'single .wi-live-card renders in Now');
+      assert.ok(card.querySelector('.live-label').textContent.indexOf('Inspecting workspace') !== -1, 'prefers owner_progress summary');
+      assert.ok(card.textContent.indexOf('Owner step 25') !== -1, 'prefers owner_progress rich bullets');
+      var nativeToggle = card.querySelector('.live-mode-toggle');
+      assert.ok(nativeToggle && nativeToggle.textContent === 'Summary', 'native lifecycle Summary/Details toggle renders inside single card');
+      assert.eq(body.querySelector('.wi-now-badges .wi-prio-pill.is-batch').textContent, '×2 coalesced', 'inline batch pill renders when batch > 1');
+      var batchLinks = body.querySelectorAll('.wi-batch-links .wi-batch-link');
+      assert.eq(batchLinks.length, 2, 'compact clickable batch links render when batch > 1');
+      assert.eq(batchLinks[0].textContent, '#49');
+      assert.eq(batchLinks[1].textContent, '#50');
+
+      assert.ok(body.querySelector('.wi-next-batch').textContent.indexOf('×2') !== -1, 'next_batch header visible above raw rows');
+      assert.eq(body.querySelectorAll('.wi-queue-list .wi-row').length, 3, 'raw waiting rows remain visible');
+      assert.eq(body.querySelector('.wi-queue-list .wi-row .wi-prio-pill').textContent, 'Queued next', 'fallback_queued renders honest Queued next pill');
+
+      // Native lifecycle toggle switches Summary <-> Details in-place and survives SSE refetch.
+      nativeToggle.click();
+      var collapsedToggle = body.querySelector('.wi-live-card .live-mode-toggle');
+      assert.ok(collapsedToggle && collapsedToggle.textContent === 'Details' && collapsedToggle.getAttribute('aria-expanded') === 'false', 'native toggle switched to Summary view');
+      assert.ok(body.querySelector('.wi-live-card').classList.contains('is-summary'));
+
+      // Expand Break in form, enter draft, trigger SSE refetch -> draft, focus & Summary mode survive!
+      var trig = body.querySelector('.wi-steer-trigger');
+      assert.eq(trig.textContent, 'Break in…');
+      trig.click();
+      var ta = body.querySelector('.wi-steer-input');
+      ta.value = 'Stop and pivot';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.focus();
+      insp.onEvent('principal', { id: 9, action: 'steer_updated' });
+      return new Promise(function (resolve) { setTimeout(resolve, 220); });
+    }).then(function () {
+      assert.ok(body.querySelector('.wi-live-card').classList.contains('is-summary'), 'native Summary mode survived SSE refetch');
+      body.querySelector('.wi-live-card .live-mode-toggle').click();
+      assert.eq(body.querySelector('.wi-live-card .live-mode-toggle').textContent, 'Summary', 'native toggle switches back to full Details');
+      assert.eq(body.querySelector('.wi-steer-input').value, 'Stop and pivot', 'Steer draft survived SSE refetch');
+      assert.eq(document.activeElement, body.querySelector('.wi-steer-input'), 'Steer textarea kept focus');
+      body.querySelector('.wi-steer-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      return new Promise(function (resolve) { setTimeout(resolve, 10); });
+    }).then(function () {
+      assert.ok(postedSteer && postedSteer.url.indexOf('/admin/principals/9/steer') !== -1 && postedSteer.payload.body === 'Stop and pivot');
+
+      // Non-interrupting steer & single message (batch null): "Queued next", ZERO "Owner break-in"/"Paused for", no extra batch links.
+      snap = Object.assign({}, snap, {
+        now: Object.assign({}, snap.now, {
+          batch: null,
+          steer: { request_id: 'st_nb', message_id: 50, sender_tier: 'owner', priority: 3, status: 'running', did_interrupt: false },
+        }),
+        steer_events: [
+          { request_id: 'st_nb', message_id: 50, conversation_id: 10, sender_tier: 'owner', priority: 3, status: 'running', did_interrupt: false, requested_at: 2978, updated_at: 2980 },
+        ],
+      });
+      insp.onEvent('principal', { id: 9, action: 'steer_updated' });
+      return new Promise(function (resolve) { setTimeout(resolve, 220); });
+    }).then(function () {
+      assert.eq(body.querySelector('.wi-now-badges .wi-prio-pill.is-jump').textContent, 'Queued next', 'Running non-interrupting steer renders Queued next');
+      assert.eq(body.querySelector('.wi-now').textContent.indexOf('Owner break-in'), -1, 'Never falsely claims Owner break-in');
+      assert.eq(body.querySelector('.wi-now').textContent.indexOf('Paused for'), -1, 'Never falsely claims Paused for');
+      assert.eq(body.querySelector('.wi-steer-receipt').hidden, true, 'steer receipt hidden for non-interrupting steer');
+      assert.eq(body.querySelector('.wi-batch-links').hidden, true, 'batch links hidden when batch <= 1');
+      assert.eq(body.querySelectorAll('.wi-batch-link').length, 0);
+
+      // Out-of-band external work: ONE compact status card, no empty disclosure box; inline steps ONLY when non-empty.
+      snap = Object.assign({}, snap, {
+        now: null,
+        external_work: { kind: 'unknown_external', summary: 'Working outside a board message', bullets: [], started_at: 2990, telemetry_available: false, telemetry: { model: 'gpt-5', connector: 'lyra-link' } },
+        waiting: [], waiting_total: 0, next_batch: null,
+      });
+      insp.onEvent('presence', { id: 9 });
+      return new Promise(function (resolve) { setTimeout(resolve, 220); });
+    }).then(function () {
+      var extCard = body.querySelector('.wi-ext-card');
+      assert.ok(extCard, 'renders compact single .wi-ext-card');
+      assert.ok(extCard.querySelector('.wi-ext-badge').textContent === 'External');
+      assert.ok(extCard.querySelector('.wi-ext-timer.live-timer'));
+      assert.eq(extCard.querySelector('.wi-step-list'), null, 'no step list when external bullets empty');
+      assert.eq(body.querySelector('.wi-details-toggle'), null);
+      assert.eq(body.querySelector('#wi-now-details'), null);
+
+      snap = Object.assign({}, snap, {
+        external_work: {
+          kind: 'local_session',
+          summary: 'Refactoring harness',
+          bullets: [{ text: 'Edit file.py', status: 'active' }],
+          started_at: 2992, telemetry_available: true, telemetry: null,
+        },
+      });
+      insp.onEvent('presence', { id: 9 });
+      return new Promise(function (resolve) { setTimeout(resolve, 220); });
+    }).then(function () {
+      assert.eq(body.querySelectorAll('.wi-ext-card .wi-step-item').length, 1, 'inline steps shown when external bullets non-empty');
+
+      // Idle shows .wi-empty and zero cards.
+      snap = Object.assign({}, snap, {
+        agent: { id: 9, handle: 'gem', display_name: 'Gem', effective_status: 'idle', online: true, hold: false },
+        now: null, external_work: null, idle_since: 3000,
+      });
+      insp.onEvent('presence', { id: 9 });
+      return new Promise(function (resolve) { setTimeout(resolve, 220); });
+    }).then(function () {
+      assert.eq(body.querySelector('.wi-live-card'), null);
+      assert.eq(body.querySelector('.wi-ext-card'), null);
+      assert.eq(body.querySelector('.wi-details-toggle'), null, 'Details toggle hidden when idle');
+      assert.ok(body.querySelector('.wi-now .wi-empty').textContent.indexOf('Idle') !== -1);
+    }).finally(function () {
+      if (window.LyraLifecycle && window.LyraLifecycle.setProgressMode) window.LyraLifecycle.setProgressMode('detail');
+      insp.close({ immediate: true });
+      dlg.remove();
+    });
+  });
 })();

@@ -168,13 +168,34 @@
     function liveMsgAndCtx(data) {
       var nowWork = data && data.now;
       if (!nowWork) return null;
-      var prog = nowWork.progress || {
-        phase: 'thinking',
-        summary: null,
-        bullets: null,
-        updated_at: nowWork.started_at || serverNow(),
-        stale: false,
-      };
+      var baseProg = nowWork.progress;
+      var ownerProg = nowWork.owner_progress;
+      var hasOwnerBullets = !!(ownerProg && Array.isArray(ownerProg.bullets) && ownerProg.bullets.length);
+      var hasOwnerSummary = !!(ownerProg && typeof ownerProg.summary === 'string' && ownerProg.summary.trim());
+      var prog;
+      if (hasOwnerBullets || hasOwnerSummary) {
+        var phase = (ownerProg.phase && ownerProg.phase !== 'thinking')
+          ? ownerProg.phase
+          : ((baseProg && baseProg.phase && baseProg.phase !== 'thinking')
+            ? baseProg.phase
+            : (hasOwnerBullets ? 'working' : ((baseProg && baseProg.phase) || 'working')));
+        prog = {
+          phase: phase,
+          summary: hasOwnerSummary ? ownerProg.summary : ((baseProg && baseProg.summary) || null),
+          bullets: hasOwnerBullets ? ownerProg.bullets : ((baseProg && Array.isArray(baseProg.bullets)) ? baseProg.bullets : null),
+          updated_at: (typeof ownerProg.updated_at === 'number' ? ownerProg.updated_at : null) ||
+            (baseProg && baseProg.updated_at) || nowWork.started_at || serverNow(),
+          stale: ownerProg.stale === true || (!!baseProg && baseProg.stale === true && typeof ownerProg.updated_at !== 'number'),
+        };
+      } else {
+        prog = baseProg || {
+          phase: 'thinking',
+          summary: null,
+          bullets: null,
+          updated_at: nowWork.started_at || serverNow(),
+          stale: false,
+        };
+      }
       var msg = {
         id: nowWork.message_id,
         state: 'delivered',
@@ -270,6 +291,98 @@
       return box;
     }
 
+    function extKindLabel(kind) {
+      if (kind === 'compacting') return 'Compacting';
+      if (kind === 'switching_model') return 'Model switch';
+      if (kind === 'local_session') return 'Local session';
+      return 'External';
+    }
+
+    function steerReceiptLine(ev) {
+      if (!ev) return '';
+      var who = ev.sender_tier === 'senator' ? 'Senator' : 'Owner';
+      return 'Paused for ' + who + ' break-in (#' + ev.message_id + ').';
+    }
+
+    function syncNowActiveExtras(s, data) {
+      var nowWork = data && data.now;
+      if (!nowWork) return;
+      if (s.nowBadgesEl) {
+        clear(s.nowBadgesEl);
+        var batchLen = Array.isArray(nowWork.batch) ? nowWork.batch.length : 0;
+        if (batchLen > 1) {
+          s.nowBadgesEl.appendChild(el(doc, 'span', 'wi-prio-pill is-batch', '×' + batchLen + ' coalesced'));
+        }
+        if (nowWork.steer) {
+          var nowQueued = nowWork.steer.did_interrupt === false || nowWork.steer.status === 'fallback_queued';
+          if (nowQueued) {
+            s.nowBadgesEl.appendChild(el(doc, 'span', 'wi-prio-pill is-jump', 'Queued next'));
+          } else {
+            var sw = nowWork.steer.sender_tier === 'senator' ? 'Senator' : 'Owner';
+            s.nowBadgesEl.appendChild(el(doc, 'span', 'wi-prio-pill is-steer', sw + ' break-in'));
+          }
+        }
+        s.nowBadgesEl.hidden = !s.nowBadgesEl.firstChild;
+      }
+      if (s.nowReceiptEl) {
+        var evs = Array.isArray(data.steer_events) ? data.steer_events : [];
+        var receiptEv = (!nowWork.steer && evs.length && evs[0]
+          && evs[0].did_interrupt !== false
+          && (evs[0].status === 'queued' || evs[0].status === 'interrupting')) ? evs[0] : null;
+        if (receiptEv) {
+          s.nowReceiptEl.textContent = steerReceiptLine(receiptEv);
+          s.nowReceiptEl.hidden = false;
+        } else {
+          s.nowReceiptEl.textContent = '';
+          s.nowReceiptEl.hidden = true;
+        }
+      }
+      if (s.nowBatchEl) {
+        clear(s.nowBatchEl);
+        if (Array.isArray(nowWork.batch) && nowWork.batch.length > 1) {
+          s.nowBatchEl.appendChild(el(doc, 'span', 'wi-batch-label muted', 'Batch:'));
+          for (var bi = 0; bi < nowWork.batch.length; bi++) {
+            (function (item) {
+              var b = el(doc, 'button', 'wi-batch-link tnum', '#' + item.message_id);
+              b.type = 'button';
+              b.setAttribute('aria-label', 'Open message #' + item.message_id + ' in chat');
+              if (item.snippet) b.setAttribute('data-tip', item.snippet);
+              b.addEventListener('click', function () {
+                navigateToMessage(item.message_id, nowWork.conversation && nowWork.conversation.id);
+              });
+              s.nowBatchEl.appendChild(b);
+            })(nowWork.batch[bi]);
+          }
+          s.nowBatchEl.hidden = false;
+        } else {
+          s.nowBatchEl.hidden = true;
+        }
+      }
+    }
+
+    function syncExtCard(card, ext) {
+      clear(card);
+      var head = el(doc, 'div', 'wi-ext-head');
+      head.appendChild(el(doc, 'span', 'wi-ext-badge is-' + (ext.kind || 'unknown_external'), extKindLabel(ext.kind)));
+      head.appendChild(el(doc, 'span', 'wi-ext-text', ext.summary || 'Working outside a board message'));
+      if (typeof ext.started_at === 'number' && isFinite(ext.started_at)) {
+        var lc = root.LyraLifecycle;
+        var timer = el(doc, 'span', 'live-timer wi-ext-timer', lc ? lc.clock(serverNow() - ext.started_at) : '');
+        timer.setAttribute('data-since', String(ext.started_at));
+        head.appendChild(timer);
+      }
+      card.appendChild(head);
+      if (Array.isArray(ext.bullets) && ext.bullets.length) {
+        var list = el(doc, 'ul', 'wi-step-list');
+        for (var i = 0; i < ext.bullets.length; i++) {
+          var b = ext.bullets[i];
+          if (!b || !b.text) continue;
+          list.appendChild(el(doc, 'li', 'wi-step-item is-' + (b.status || b.state || 'pending'), b.text));
+        }
+        if (list.firstChild) card.appendChild(list);
+      }
+    }
+
     function renderNowSection(s, data) {
       var sec = s.nowSection;
       if (!sec) {
@@ -280,20 +393,55 @@
         sec.appendChild(s.nowContent);
         s.nowSection = sec;
       }
+      var eff = data.agent ? data.agent.effective_status : 'offline';
       var nowWork = data.now;
-      if (!nowWork) {
+      var extWork = !nowWork && (data.external_work || (WORKING_STATUSES[eff] ? {
+        kind: 'unknown_external', summary: 'Working outside a board message', bullets: [],
+        started_at: null, telemetry_available: false, telemetry: null,
+      } : null));
+
+      if (!nowWork && !extWork) {
         s.nowMsgId = null;
+        s.nowExtKey = null;
         s.liveEl = null;
+        s.nowBadgesEl = null;
+        s.nowReceiptEl = null;
+        s.nowBatchEl = null;
+        s.extCardEl = null;
         clear(s.nowContent);
         s.nowContent.appendChild(renderNowEmpty(data));
         return sec;
       }
+
+      if (!nowWork && extWork) {
+        var extKey = 'ext:' + (extWork.kind || 'unknown_external');
+        if (s.nowExtKey === extKey && s.extCardEl && s.extCardEl.isConnected) {
+          syncExtCard(s.extCardEl, extWork);
+          return sec;
+        }
+        s.nowMsgId = null;
+        s.nowExtKey = extKey;
+        s.liveEl = null;
+        s.nowBadgesEl = null;
+        s.nowReceiptEl = null;
+        s.nowBatchEl = null;
+        clear(s.nowContent);
+        var card = el(doc, 'div', 'wi-ext-card');
+        syncExtCard(card, extWork);
+        s.extCardEl = card;
+        s.nowContent.appendChild(card);
+        return sec;
+      }
+
+      s.nowExtKey = null;
+      s.extCardEl = null;
       var lc = root.LyraLifecycle;
       var pair = liveMsgAndCtx(data);
-      // Same message still active: patch live card in place without tearing down the DOM.
+      // Same message still active: patch the single live card & inline status in place without tearing down the DOM.
       if (s.nowMsgId === nowWork.message_id && s.liveEl && s.liveEl.isConnected && lc) {
         lc.updateLive(s.liveEl, pair.msg, pair.ctx);
         s.liveEl.classList.add('wi-live-card');
+        syncNowActiveExtras(s, data);
         return sec;
       }
       s.nowMsgId = nowWork.message_id;
@@ -304,6 +452,9 @@
       metaLeft.appendChild(targetChip(doc, nowWork.conversation));
       var from = senderName(nowWork.sender);
       if (from) metaLeft.appendChild(el(doc, 'span', 'wi-for muted', 'for ' + from));
+      s.nowBadgesEl = el(doc, 'span', 'wi-now-badges');
+      s.nowBadgesEl.hidden = true;
+      metaLeft.appendChild(s.nowBadgesEl);
       meta.appendChild(metaLeft);
 
       var openBtn = el(doc, 'button', 'wi-open-btn', 'Open ›');
@@ -328,6 +479,156 @@
       } else {
         s.liveEl = null;
       }
+
+      s.nowReceiptEl = el(doc, 'div', 'wi-steer-receipt');
+      s.nowReceiptEl.setAttribute('aria-live', 'polite');
+      s.nowReceiptEl.hidden = true;
+      s.nowContent.appendChild(s.nowReceiptEl);
+
+      s.nowBatchEl = el(doc, 'div', 'wi-batch-links');
+      s.nowBatchEl.hidden = true;
+      s.nowContent.appendChild(s.nowBatchEl);
+
+      syncNowActiveExtras(s, data);
+      return sec;
+    }
+
+    function submitSteer(s) {
+      var text = String(s.steerDraft || '').trim();
+      if (!text || s.steerBusy) return;
+      s.steerBusy = true;
+      s.steerError = '';
+      if (s.data) renderSteerSection(s, s.data);
+      deps.api('POST', '/api/v1/admin/principals/' + s.agentId + '/steer', { body: text })
+        .then(function (res) {
+          if (state !== s) return;
+          s.steerBusy = false;
+          s.steerDraft = '';
+          s.steerOpen = false;
+          var st = res && res.steer;
+          var didInt = !!(st && st.did_interrupt !== false && st.status !== 'fallback_queued');
+          s.steerFeedback = didInt
+            ? 'Break-in sent.'
+            : 'Queued next (did not interrupt active turn).';
+          if (liveSr) liveSr.textContent = s.steerFeedback;
+          fetchSnapshot(s);
+          if (s.steerTrigger && s.steerTrigger.isConnected) s.steerTrigger.focus();
+        })
+        .catch(function (err) {
+          if (state !== s) return;
+          s.steerBusy = false;
+          s.steerError = (err && (err.message || err.error)) || 'Could not send break-in.';
+          if (s.data) renderSteerSection(s, s.data);
+        });
+    }
+
+    function renderSteerSection(s, data) {
+      var caps = data && data.capabilities;
+      if (!caps || !caps.can_steer) {
+        if (s.steerSection && s.steerSection.parentNode) s.steerSection.parentNode.removeChild(s.steerSection);
+        s.steerSection = null;
+        return null;
+      }
+      var eff = data.agent ? data.agent.effective_status : 'offline';
+      var activeWork = !!(data.now || data.external_work || WORKING_STATUSES[eff]);
+      var canInterrupt = !!(caps.supports_live_interrupt && activeWork);
+      var triggerLabel = canInterrupt ? 'Break in…' : 'Send next…';
+
+      if (!s.steerSection) {
+        s.steerSection = el(doc, 'section', 'wi-section wi-steer');
+        s.steerSection.setAttribute('aria-label', 'Break-in steering');
+      }
+      var sec = s.steerSection;
+
+      if (!s.steerOpen) {
+        s.steerInput = null;
+        clear(sec);
+        var row = el(doc, 'div', 'wi-steer-collapsed');
+        var trig = el(doc, 'button', 'wi-steer-trigger' + (canInterrupt ? ' is-interrupt' : ''), triggerLabel);
+        trig.type = 'button';
+        trig.setAttribute('aria-expanded', 'false');
+        trig.addEventListener('click', function () {
+          s.steerOpen = true;
+          s.steerError = '';
+          s.steerFeedback = '';
+          renderSteerSection(s, s.data || data);
+          if (s.steerInput) s.steerInput.focus();
+        });
+        s.steerTrigger = trig;
+        row.appendChild(trig);
+        if (s.steerFeedback) {
+          row.appendChild(el(doc, 'span', 'wi-steer-feedback muted', s.steerFeedback));
+        }
+        sec.appendChild(row);
+        return sec;
+      }
+
+      // Preserve live <textarea> across 150ms SSE refetches so unsent draft & focus never jump.
+      if (s.steerInput && s.steerInput.isConnected && sec.querySelector('.wi-steer-form')) {
+        if (s.steerSubLabel) {
+          s.steerSubLabel.textContent = canInterrupt
+            ? 'Cancels current turn immediately and delivers ahead of queue.'
+            : 'Live interrupt unavailable; delivers next ahead of queued work.';
+        }
+        if (s.steerSubmitBtn) {
+          s.steerSubmitBtn.textContent = canInterrupt ? 'Break in & send' : 'Send next';
+          s.steerSubmitBtn.className = canInterrupt ? 'wi-steer-submit is-interrupt' : 'wi-steer-submit';
+          s.steerSubmitBtn.disabled = s.steerBusy || !String(s.steerDraft || '').trim();
+        }
+        if (s.steerErrEl) {
+          s.steerErrEl.textContent = s.steerError || '';
+          s.steerErrEl.hidden = !s.steerError;
+        }
+        return sec;
+      }
+
+      clear(sec);
+      var form = el(doc, 'form', 'wi-steer-form');
+      var sub = el(doc, 'p', 'wi-steer-sub muted', canInterrupt
+        ? 'Cancels current turn immediately and delivers ahead of queue.'
+        : 'Live interrupt unavailable; delivers next ahead of queued work.');
+      var ta = doc.createElement('textarea');
+      ta.className = 'wi-steer-input';
+      ta.rows = 2;
+      ta.placeholder = canInterrupt ? 'Instruction to interrupt with…' : 'Message to deliver next…';
+      ta.value = s.steerDraft || '';
+      ta.addEventListener('input', function () {
+        s.steerDraft = ta.value;
+        if (s.steerSubmitBtn) s.steerSubmitBtn.disabled = s.steerBusy || !ta.value.trim();
+      });
+      var errEl = el(doc, 'p', 'wi-steer-error', s.steerError || '');
+      errEl.setAttribute('role', 'alert');
+      errEl.hidden = !s.steerError;
+
+      var actions = el(doc, 'div', 'wi-steer-actions');
+      var cancelBtn = el(doc, 'button', 'wi-steer-cancel', 'Cancel');
+      cancelBtn.type = 'button';
+      cancelBtn.addEventListener('click', function () {
+        s.steerOpen = false;
+        s.steerError = '';
+        renderSteerSection(s, s.data || data);
+        if (s.steerTrigger && s.steerTrigger.isConnected) s.steerTrigger.focus();
+      });
+      var submitBtn = el(doc, 'button', canInterrupt ? 'wi-steer-submit is-interrupt' : 'wi-steer-submit',
+        canInterrupt ? 'Break in & send' : 'Send next');
+      submitBtn.type = 'submit';
+      submitBtn.disabled = s.steerBusy || !String(s.steerDraft || '').trim();
+
+      form.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        submitSteer(s);
+      });
+      actions.appendChild(cancelBtn);
+      actions.appendChild(submitBtn);
+      form.appendChild(sub);
+      form.appendChild(ta);
+      form.appendChild(errEl);
+      form.appendChild(actions);
+      sec.appendChild(form);
+      s.steerInput = ta;
+      s.steerSubLabel = sub;
+      s.steerSubmitBtn = submitBtn;
+      s.steerErrEl = errEl;
       return sec;
     }
 
@@ -385,7 +686,15 @@
       if (who) top.appendChild(el(doc, 'span', 'wi-sender', who));
 
       var trail = el(doc, 'span', 'wi-row-trail');
-      if (item.priority > 1) {
+      if (item.mode === 'steer') {
+        var stIsFallback = item.steer_interrupted === false || item.steer_status === 'fallback_queued';
+        var stPill = el(doc, 'span', stIsFallback ? 'wi-prio-pill is-jump' : 'wi-prio-pill is-steer',
+          stIsFallback ? 'Queued next' : 'Break in');
+        stPill.setAttribute('data-tip', stIsFallback
+          ? 'Queued next (did not interrupt active turn)'
+          : 'Break in (priority ' + item.priority + ')');
+        trail.appendChild(stPill);
+      } else if (item.priority > 1) {
         trail.appendChild(el(doc, 'span', 'wi-prio-pill is-high', 'P' + item.priority));
       } else if (item.mode === 'jump' || item.priority === 1) {
         trail.appendChild(el(doc, 'span', 'wi-prio-pill is-jump', 'Jump'));
@@ -428,6 +737,9 @@
         head.appendChild(s.queueTitle);
         head.appendChild(s.queueCaption);
         sec.appendChild(head);
+        s.nextBatchEl = el(doc, 'div', 'wi-next-batch');
+        s.nextBatchEl.hidden = true;
+        sec.appendChild(s.nextBatchEl);
         s.queueList = el(doc, 'div', 'wi-queue-list');
         sec.appendChild(s.queueList);
         s.queuePager = el(doc, 'div', 'wi-queue-pager');
@@ -446,6 +758,29 @@
       var nowSec = serverNow();
 
       s.queueTitle.textContent = 'Waiting (' + total + ')';
+
+      if (s.nextBatchEl) {
+        clear(s.nextBatchEl);
+        var nb = data.next_batch;
+        if (nb && nb.count > 1) {
+          s.nextBatchEl.hidden = false;
+          s.nextBatchEl.appendChild(el(doc, 'span', 'wi-prio-pill is-batch', '×' + nb.count));
+          if (nb.conversation) s.nextBatchEl.appendChild(targetChip(doc, nb.conversation));
+          s.nextBatchEl.appendChild(el(doc, 'span', 'wi-next-batch-copy',
+            'Next turn coalesces ' + nb.count + ' messages'));
+          if (nb.anchor_message_id != null) {
+            var anchorBtn = el(doc, 'button', 'wi-inline-link wi-next-anchor muted',
+              '(#' + nb.anchor_message_id + ')');
+            anchorBtn.type = 'button';
+            anchorBtn.addEventListener('click', function () {
+              navigateToMessage(nb.anchor_message_id, nb.conversation && nb.conversation.id);
+            });
+            s.nextBatchEl.appendChild(anchorBtn);
+          }
+        } else {
+          s.nextBatchEl.hidden = true;
+        }
+      }
 
       var combined = [];
       for (var i = 0; i < delivering.length; i++) combined.push({ item: delivering[i], delivering: true });
@@ -548,10 +883,14 @@
       }
       renderHeader(data.agent);
       var nowSec = renderNowSection(s, data);
+      var steerEl = renderSteerSection(s, data);
       var holdEl = renderHoldBanner(s, data);
       var queueSec = renderQueueSection(s, data);
 
-      var wanted = holdEl ? [nowSec, holdEl, queueSec] : [nowSec, queueSec];
+      var wanted = [nowSec];
+      if (steerEl) wanted.push(steerEl);
+      if (holdEl) wanted.push(holdEl);
+      wanted.push(queueSec);
       for (var i = 0; i < wanted.length; i++) {
         if (bodyEl.children[i] !== wanted[i]) bodyEl.insertBefore(wanted[i], bodyEl.children[i] || null);
       }
@@ -623,13 +962,30 @@
         clockOffset: 0,
         data: null,
         nowMsgId: null,
+        nowExtKey: null,
+        nowBadgesEl: null,
+        nowReceiptEl: null,
+        nowBatchEl: null,
+        extCardEl: null,
         liveEl: null,
         nowSection: null,
         nowContent: null,
+        steerOpen: false,
+        steerDraft: '',
+        steerBusy: false,
+        steerError: '',
+        steerFeedback: '',
+        steerSection: null,
+        steerTrigger: null,
+        steerInput: null,
+        steerSubLabel: null,
+        steerSubmitBtn: null,
+        steerErrEl: null,
         holdEl: null,
         queueSection: null,
         queueTitle: null,
         queueCaption: null,
+        nextBatchEl: null,
         queueList: null,
         queueMore: null,
         rowMap: null,
@@ -687,6 +1043,9 @@
           if (pair) {
             root.LyraLifecycle.updateLive(s.liveEl, pair.msg, pair.ctx);
             s.liveEl.classList.add('wi-live-card');
+          }
+          if (s.data.now.owner_progress != null) {
+            scheduleRefetch(s);
           }
           return;
         }

@@ -2563,6 +2563,13 @@ class ClaudeSession:
     def stalled(self):
         return self.operation is not None and time.monotonic() - self.last_update >= 600
 
+    def local_activity(self):
+        if self.operation == "compact":
+            return {"kind": "compacting", "summary": "Compacting context"}
+        if self.operation == "prompt":
+            return {"kind": "local_turn", "summary": "Running local Claude turn"}
+        return None
+
     async def close(self):
         conn = self.connection
         self._cancel_usage_poll(conn)

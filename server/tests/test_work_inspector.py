@@ -37,7 +37,10 @@ class WorkInspectorTests(ServerCase):
     # Owner -> 200
     data = self.api(owner, 'GET', path)
     self.assertEqual(data['agent']['id'], worker.pid)
-    self.assertEqual(data['capabilities'], {'can_front': False, 'can_priority': False, 'can_cancel': False})
+    self.assertEqual(data['capabilities'], {
+      'can_front': False, 'can_priority': False, 'can_cancel': False,
+      'can_steer': True, 'supports_live_interrupt': False,
+    })
     self.assertIsInstance(data['server_now'], (int, float))
     # Never exposed on /board
     board = self.api(owner, 'GET', 'board')
@@ -284,13 +287,47 @@ class WorkInspectorTests(ServerCase):
     self.assertNotIn('recipient_ids', joined_guest)
     self.assertNotIn('recipient_id', joined_guest)
 
-    # 4. Reply finishes work and agent goes idle -> idle_since + last_conversation populated
+    # 4. Shared task turn: Owner /work & Owner chat get rich progress; Guest views & SSE stay strictly coarse/isolated
     self.clock.advance(5)
     self.api(worker, 'POST', f'messages/{m_wait}/reply', {'body': 'Done!'})
+    self.checkin(worker, status={'busy': True, 'activity': {'state': 'busy', 'turn_started_at': self.clock()}})
+    m_shared = self.api(owner, 'POST', f"conversations/{task['conversation_id']}/messages",
+                        {'body': f'@{worker.handle} inspect shared task'})['message']['id']
+    l_shared = None
+    for _ in range(5):
+      cand = self.claim(worker)
+      self.api(worker, 'POST', f"deliveries/{cand['lease_id']}/delivered")
+      if cand['message']['id'] == m_shared:
+        l_shared = cand
+        break
+    self.assertIsNotNone(l_shared)
+    self.assertEqual((l_shared['message']['id'], l_shared['message']['progress_audience']), (m_shared, 'private'))
+    self.checkin(worker, active_message_id=m_shared, active_batch_ids=[m_shared],
+                 status={'busy': True, 'activity': {'state': 'busy', 'turn_started_at': self.clock()}})
+    before_shared_ev = self.app.events.latest_id()
+    self.api(worker, 'PUT', f'messages/{m_shared}/progress', {
+      'phase': 'working',
+      'summary': 'Checking /private/shared_step.py',
+      'bullets': [{'tag': 'read', 'text': 'Read /private/shared_step.py', 'state': 'active'}],
+    })
+    shared_work = self.api(owner, 'GET', f'admin/principals/{worker.pid}/work')
+    self.assertEqual(shared_work['now']['progress']['summary'], 'Checking /private/shared_step.py')
+    self.assertEqual(shared_work['now']['progress']['bullets'][0]['text'], 'Read /private/shared_step.py')
+    self.assertIn('/private/shared_step.py', json.dumps(self.api(owner, 'GET', f"conversations/{task['conversation_id']}/messages")))
+    self.assertNotIn('/private/shared_step.py', json.dumps(self.api(guest_client, 'GET', f"conversations/{task['conversation_id']}/messages")))
+    self.assertNotIn('/private/shared_step.py', json.dumps(self.api(guest_client, 'GET', 'board')))
+    shared_evs = [e for e in self.app.events.since(before_shared_ev) if e['type'] == 'message_progress']
+    self.assertEqual(len(shared_evs), 1)
+    self.assertFalse(self.app.guest_event_visible(guest_row, shared_evs[0]))
+    self.assertEqual(self.app.guest_event_updates(guest_row, shared_evs[0]), [])
+
+    # 5. Reply finishes work and agent goes idle -> idle_since + last_conversation populated
+    self.clock.advance(5)
+    self.api(worker, 'POST', f'messages/{m_shared}/reply', {'body': 'Done shared!'})
     self.checkin(worker, status={'busy': False, 'activity': {'state': 'idle', 'since': self.clock()}})
     idle = self.api(owner, 'GET', f'admin/principals/{worker.pid}/work')
     self.assertEqual(idle['agent']['effective_status'], 'idle')
     self.assertIsNone(idle['now'])
     self.assertIsNotNone(idle['idle_since'])
     self.assertIsNotNone(idle['last_conversation'])
-    self.assertEqual(idle['last_conversation']['kind'], 'owner_agent')
+    self.assertEqual(idle['last_conversation']['kind'], 'task')

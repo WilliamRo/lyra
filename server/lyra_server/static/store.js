@@ -179,7 +179,7 @@
     var overrides = r.groupNotificationOverrides;
     if (overrides && typeof overrides === 'object' && !Array.isArray(overrides)) {
       Object.keys(overrides).forEach(function (id) {
-        if (/^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id)) && (!convOk || convOk(id)) && ['mentions', 'all'].includes(overrides[id])) {
+        if (/^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id)) && (c.hasArchivedConvs || !convOk || convOk(id)) && ['mentions', 'all'].includes(overrides[id])) {
           out.groupNotificationOverrides[id] = overrides[id];
         }
       });

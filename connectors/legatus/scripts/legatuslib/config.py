@@ -440,6 +440,18 @@ def _watchdog_triage_timeout(value):
     return value
 
 
+def _coalesce_limit(value):
+    if value is not None and (type(value) is not int or not 1 <= value <= 10):
+        raise ValueError("coalesce_limit must be an integer between 1 and 10")
+    return value
+
+
+def _report_local_activity(value):
+    if value is not None and type(value) is not bool:
+        raise ValueError("report_local_activity must be a boolean")
+    return value
+
+
 OPENAI_LOCAL_FORBIDDEN_KEYS = (
     "command", "args", "profile", "profile_dir", "profile_arg", "profile_env",
 )
@@ -587,6 +599,8 @@ def validate(cfg, *, allow_empty=False):
     host_watchdog_triage = _watchdog_triage_flag(cfg.get("watchdog_triage"))
     host_triage_seconds = _watchdog_triage_seconds(cfg.get("watchdog_triage_seconds"))
     host_triage_timeout = _watchdog_triage_timeout(cfg.get("watchdog_triage_timeout_seconds"))
+    host_coalesce_limit = _coalesce_limit(cfg.get("coalesce_limit"))
+    host_report_local_activity = _report_local_activity(cfg.get("report_local_activity"))
     if "teammate_unrestricted" in cfg and type(cfg["teammate_unrestricted"]) is not bool:
         raise ValueError("teammate_unrestricted must be a boolean")
     host_teammate_unrestricted = cfg.get("teammate_unrestricted", False)
@@ -896,6 +910,20 @@ def validate(cfg, *, allow_empty=False):
             prov_triage_to if prov_triage_to is not None else
             host_triage_timeout if host_triage_timeout is not None else 90
         )
+        prov_coalesce_limit = _coalesce_limit(provider.get("coalesce_limit"))
+        row_coalesce_limit = _coalesce_limit(row.get("coalesce_limit"))
+        session_coalesce_limit = (
+            row_coalesce_limit if row_coalesce_limit is not None else
+            prov_coalesce_limit if prov_coalesce_limit is not None else
+            host_coalesce_limit if host_coalesce_limit is not None else 1
+        )
+        prov_local_activity = _report_local_activity(provider.get("report_local_activity"))
+        row_local_activity = _report_local_activity(row.get("report_local_activity"))
+        session_local_activity = (
+            row_local_activity if row_local_activity is not None else
+            prov_local_activity if prov_local_activity is not None else
+            host_report_local_activity if host_report_local_activity is not None else False
+        )
         sessions[handle] = dict(kind=kind, handle=handle, drain_seconds=drain, provider=provider_key, lyra_provider=lyra_provider,
                                 compact=allow_compact, compact_mode=compact_mode, auto_compact_pct=compact_pct,
                                 auto_compact_revision=row.get("auto_compact_revision"),
@@ -904,6 +932,8 @@ def validate(cfg, *, allow_empty=False):
                                 watchdog_triage=session_watchdog_triage,
                                 watchdog_triage_seconds=session_triage_seconds,
                                 watchdog_triage_timeout_seconds=session_triage_timeout,
+                                coalesce_limit=session_coalesce_limit,
+                                report_local_activity=session_local_activity,
                                 argv=argv + args, env=env, show_program_names=show_program_names,
                                 version_cmd=row.get("version_cmd", provider.get("version_cmd")), latest_cmd=provider.get("latest_cmd"),
                                 account_report=account_report, quota_cmd=quota_cmd, quota_interval_seconds=interval,

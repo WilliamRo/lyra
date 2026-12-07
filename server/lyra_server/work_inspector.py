@@ -6,6 +6,7 @@ import re
 
 from .db import loads
 from .events import ApiError
+from .registry import WORKING_STATUSES
 
 
 _MD_LINK_RE = re.compile(r'\[([^\]]+)\]\([^)]+\)')
@@ -34,6 +35,16 @@ def plain_snippet(body, limit=140, att_summary=None):
     if count:
       return f'[Image x{count}]'
   return ''
+
+
+def _body_preview(body, limit=2000):
+  """Bounded plain-readable message preview preserving paragraph structure."""
+  text = (body or '').replace('\r\n', '\n').replace('\r', '\n').strip()
+  if not text:
+    return ''
+  if len(text) > limit:
+    return text[: max(1, limit - 1)].rstrip() + '…'
+  return text
 
 
 def _normalize_bullets(raw):
@@ -157,9 +168,16 @@ class WorkInspectorMixin:
 
       pres = self.presence_view(pid)
       pr_row = c.execute(
-        'SELECT last_activity_at FROM presence WHERE principal_id=?', (pid,),
+        'SELECT runtime, connector, provider, status, capabilities, last_checkin_at, '
+        'last_activity_at, turn_started_at FROM presence WHERE principal_id=?',
+        (pid,),
       ).fetchone()
       last_act = pr_row['last_activity_at'] if pr_row else None
+      st_json = loads(pr_row['status'], {}) if pr_row else {}
+      pres_caps = loads(pr_row['capabilities'], {}) if pr_row else {}
+      owd = c.execute('SELECT * FROM owner_work_detail WHERE principal_id=?', (pid,)).fetchone()
+      compact_row = self._compact_row(c, pid)
+      mc_row = c.execute('SELECT * FROM agent_model_config WHERE principal_id=?', (pid,)).fetchone()
 
       # i. Waiting queue: exact _try_claim_batch UNION & priority DESC, created_at, msg_id order,
       #    excluding leased rows and exhausted rows (attempts >= max_attempts).
@@ -219,15 +237,21 @@ class WorkInspectorMixin:
         (pid, now, pid, now),
       ).fetchall()
 
-      # iii. Current live work via registry.current_work + per-agent progress row.
+      # iii. Current live work via registry.current_work + per-agent progress row + Owner-only detail.
+      eff = pres['effective_status']
       work = self.current_work(c, pid, pres, now)
       now_msg = None
       now_deliv = None
       now_prog = None
-      if work:
+      active_mid = work['message_id'] if work else None
+      if active_mid is None and eff in WORKING_STATUSES and owd and owd['active_message_id']:
+        verified_mid = self._verify_delivered_msg_ids(c, pid, [owd['active_message_id']])
+        if verified_mid:
+          active_mid = verified_mid[0]
+      if active_mid is not None:
         now_msg = c.execute(
-          'SELECT id, conversation_id, sender_id, body, created_at, delivered_at FROM messages WHERE id=?',
-          (work['message_id'],),
+          'SELECT id, conversation_id, sender_id, body, mode, created_at, delivered_at FROM messages WHERE id=?',
+          (active_mid,),
         ).fetchone()
         if now_msg:
           now_deliv = c.execute(
@@ -257,10 +281,22 @@ class WorkInspectorMixin:
               'stale': bool(now - ref > stale_sec),
             }
 
+      batch_rows = []
+      if now_msg and owd and owd['active_batch_ids']:
+        batch_ids = self._verify_delivered_msg_ids(c, pid, loads(owd['active_batch_ids'], []))
+        if len(batch_ids) > 1 and now_msg['id'] in batch_ids:
+          marks = ','.join('?' for _ in batch_ids)
+          batch_rows = c.execute(
+            f'SELECT id, sender_id, body, created_at FROM messages WHERE id IN ({marks}) '
+            'ORDER BY created_at ASC, id ASC',
+            tuple(batch_ids),
+          ).fetchall()
+
+      next_batch_raw = self._next_coalesce_batch(c, pid, now)
       all_rows = list(delivering_rows) + list(waiting_rows)
-      conv_ids = [r['conversation_id'] for r in all_rows]
-      sender_ids = [r['sender_id'] for r in all_rows]
-      msg_ids = [r['msg_id'] for r in all_rows]
+      conv_ids = [r['conversation_id'] for r in all_rows] + [r['conversation_id'] for r in next_batch_raw[:1]]
+      sender_ids = [r['sender_id'] for r in all_rows] + [r['sender_id'] for r in batch_rows]
+      msg_ids = [r['msg_id'] for r in all_rows] + [r['id'] for r in batch_rows]
       if now_msg:
         conv_ids.append(now_msg['conversation_id'])
         sender_ids.append(now_msg['sender_id'])
@@ -270,24 +306,116 @@ class WorkInspectorMixin:
       sender_map = self._principal_brief_map(c, sender_ids)
       att_map = self.attachment_excerpts(msg_ids) if msg_ids else {}
 
+      steer_msg_ids = sorted({
+        *(r['msg_id'] for r in all_rows if r['mode'] == 'steer'),
+        *([now_msg['id']] if now_msg and now_msg['mode'] == 'steer' else []),
+      })
+      steer_by_msg = {}
+      if steer_msg_ids:
+        marks = ','.join('?' for _ in steer_msg_ids)
+        for sr in c.execute(
+          f'SELECT request_id, message_id, sender_tier, priority, status, did_interrupt, requested_at, updated_at '
+          f'FROM agent_steer WHERE principal_id=? AND message_id IN ({marks})',
+          (pid, *steer_msg_ids),
+        ).fetchall():
+          d = dict(sr)
+          d['did_interrupt'] = bool(d['did_interrupt'])
+          steer_by_msg[sr['message_id']] = d
+
+      telemetry = {
+        'model': st_json.get('model'),
+        'effort': st_json.get('effort'),
+        'context_pct': st_json.get('context_pct'),
+        'runtime': pr_row['runtime'] if pr_row else None,
+        'connector': pr_row['connector'] if pr_row else None,
+        'provider': pr_row['provider'] if pr_row else None,
+        'last_activity_at': last_act,
+        'turn_started_at': pr_row['turn_started_at'] if pr_row else None,
+        'last_checkin_at': pr_row['last_checkin_at'] if pr_row else None,
+        'phase': now_prog['phase'] if now_prog else None,
+      }
+
+      owner_prog = None
+      if now_msg and owd and owd['owner_progress_message_id'] == now_msg['id'] and owd['owner_progress_phase'] != 'done':
+        op_ref = owd['owner_progress_updated_at'] or now
+        if isinstance(last_act, (int, float)) and last_act > op_ref:
+          op_ref = last_act
+        owner_prog = {
+          'phase': owd['owner_progress_phase'],
+          'summary': owd['owner_progress_summary'],
+          'bullets': _normalize_bullets(loads(owd['owner_progress_bullets'])),
+          'updated_at': owd['owner_progress_updated_at'],
+          'stale': bool(now - op_ref > stale_sec),
+        }
+
       now_view = None
-      if work and now_msg:
+      if now_msg and (work or eff in WORKING_STATUSES):
         started_at = (
           now_deliv['delivered_at'] if (now_deliv and now_deliv['delivered_at'] is not None)
           else now_msg['delivered_at'] if now_msg['delivered_at'] is not None
-          else work['since']
+          else (work['since'] if work else telemetry['turn_started_at'])
         )
+        batch_view = None
+        if len(batch_rows) > 1:
+          batch_view = [{
+            'message_id': br['id'],
+            'sender': sender_map.get(br['sender_id']),
+            'created_at': br['created_at'],
+            'snippet': plain_snippet(br['body'], 140, att_map.get(br['id'])),
+          } for br in batch_rows]
         now_view = {
           'message_id': now_msg['id'],
           'delivery_id': now_deliv['id'] if now_deliv else None,
           'conversation': conv_map.get(now_msg['conversation_id']),
           'sender': sender_map.get(now_msg['sender_id']),
           'snippet': plain_snippet(now_msg['body'], 140, att_map.get(now_msg['id'])),
+          'body_preview': _body_preview(now_msg['body'], 2000),
           'started_at': started_at,
           'progress': now_prog,
+          'owner_progress': owner_prog,
+          'batch': batch_view,
+          'steer': steer_by_msg.get(now_msg['id']),
+          'telemetry': telemetry,
+        }
+
+      external_work = None
+      if now_view is None and eff in WORKING_STATUSES:
+        ext_bullets = (_normalize_bullets(loads(owd['activity_bullets'])) if owd else None) or []
+        if compact_row and compact_row['status'] == 'applying':
+          pct = compact_row['before_pct']
+          ext_kind = 'compacting'
+          ext_summary = f'Compacting context ({round(pct)}%)' if pct is not None else 'Compacting context'
+          ext_since = compact_row['updated_at'] or compact_row['requested_at'] or telemetry['turn_started_at']
+          ext_avail = True
+        elif mc_row and mc_row['status'] == 'applying':
+          ext_kind = 'switching_model'
+          target = ' '.join(x for x in (mc_row['desired_model'], mc_row['desired_effort']) if x)
+          ext_summary = f'Switching model to {target}' if target else 'Switching model'
+          ext_since = mc_row['updated_at'] or mc_row['requested_at'] or telemetry['turn_started_at']
+          ext_avail = True
+        elif owd and (owd['activity_summary'] or ext_bullets):
+          ext_kind = owd['activity_kind'] or 'local_session'
+          ext_summary = owd['activity_summary'] or 'Working outside a board message'
+          ext_since = owd['activity_since'] or telemetry['turn_started_at'] or pres.get('effective_since')
+          ext_avail = True
+        else:
+          ext_kind = 'unknown_external'
+          ext_summary = 'Working outside a board message'
+          ext_since = telemetry['turn_started_at'] or pres.get('effective_since')
+          ext_avail = False
+        external_work = {
+          'kind': ext_kind,
+          'source': owd['activity_source'] if owd else None,
+          'summary': ext_summary,
+          'bullets': ext_bullets,
+          'started_at': ext_since,
+          'last_activity_at': last_act,
+          'telemetry_available': ext_avail,
+          'telemetry': telemetry,
         }
 
       def fmt_item(r, position=None):
+        st_info = steer_by_msg.get(r['msg_id']) if r['mode'] == 'steer' else None
         return {
           'item_key': f"d:{r['deliv_id']}" if r['is_deliv'] else f"m:{r['msg_id']}",
           'position': position,
@@ -302,14 +430,47 @@ class WorkInspectorMixin:
           'snippet': plain_snippet(r['body'], 140, att_map.get(r['msg_id'])),
           'state': r['state'],
           'leased': bool(r['state'] == 'waiting' and r['lease_until'] is not None and r['lease_until'] >= now),
+          **({'steer_status': st_info['status'], 'steer_tier': st_info['sender_tier'],
+              'steer_interrupted': st_info['did_interrupt']} if st_info else {}),
         }
 
       delivering = [fmt_item(r, position=None) for r in delivering_rows]
       waiting = [fmt_item(r, position=idx) for idx, r in enumerate(waiting_rows, start=1)]
 
-      eff = pres['effective_status']
+      next_batch = None
+      if len(next_batch_raw) >= 2:
+        last_b = next_batch_raw[-1]
+        next_batch = {
+          'count': len(next_batch_raw),
+          'conversation': conv_map.get(last_b['conversation_id']),
+          'anchor_message_id': last_b['msg_id'],
+          'anchor_item_key': f"d:{last_b['deliv_id']}" if last_b['is_deliv'] else f"m:{last_b['msg_id']}",
+          'item_keys': [f"d:{r['deliv_id']}" if r['is_deliv'] else f"m:{r['msg_id']}" for r in next_batch_raw],
+          'message_ids': [r['msg_id'] for r in next_batch_raw],
+        }
+
+      steer_events = [
+        {
+          'request_id': sr['request_id'],
+          'message_id': sr['message_id'],
+          'conversation_id': sr['conversation_id'],
+          'sender_tier': sr['sender_tier'],
+          'priority': int(sr['priority']),
+          'status': sr['status'],
+          'did_interrupt': True,
+          'requested_at': sr['requested_at'],
+          'updated_at': sr['updated_at'],
+        }
+        for sr in c.execute(
+          'SELECT request_id, message_id, conversation_id, sender_tier, priority, status, '
+          'requested_at, updated_at FROM agent_steer WHERE principal_id=? AND did_interrupt=1 '
+          'ORDER BY id DESC LIMIT 5',
+          (pid,),
+        ).fetchall()
+      ]
+
       idle_since = pres.get('effective_since') if eff == 'idle' else None
-      last_conv = self._last_conversation_for(c, pid) if now_view is None else None
+      last_conv = self._last_conversation_for(c, pid) if (now_view is None and external_work is None) else None
 
       return {
         'server_now': now,
@@ -325,14 +486,19 @@ class WorkInspectorMixin:
           'avatar': loads(p['avatar']),
         },
         'now': now_view,
+        'external_work': external_work,
         'idle_since': idle_since,
         'last_conversation': last_conv,
         'delivering': delivering,
         'waiting': waiting,
         'waiting_total': int(waiting_total),
+        'next_batch': next_batch,
+        'steer_events': steer_events,
         'capabilities': {
           'can_front': False,
           'can_priority': False,
           'can_cancel': False,
+          'can_steer': bool(p['status'] == 'admitted'),
+          'supports_live_interrupt': bool(pres['online'] and pres_caps.get('steer') is True),
         },
       }

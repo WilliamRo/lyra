@@ -19,6 +19,7 @@ from .accounts import COOKIE_NAME
 from .config import is_loopback
 from .events import ApiError
 from .favorites import favorite_audience
+from .mcp import JsonRpcError, OAuthError
 from .security import token_hash
 from .guests import guest_person
 from .registry import AVATAR_HASHED_RE, ROLE_TIERS, can_read_all
@@ -239,6 +240,78 @@ def route(method, pattern, auth):
 @route('GET', r'/healthz', PUBLIC)
 def h_health(ctx):
   return {'ok': True}
+
+
+def _form_params(ctx, *, as_oauth=False):
+  if 'Content-Type' in ctx.h.headers and ctx.h.headers.get_content_type() != 'application/x-www-form-urlencoded':
+    if as_oauth:
+      raise OAuthError(400, 'invalid_request', 'Content-Type must be application/x-www-form-urlencoded')
+    raise ApiError(415, 'unsupported_media_type', 'expected application/x-www-form-urlencoded')
+  raw = ctx.read_bytes(ctx.settings.max_body_bytes, 'body_too_large')
+  try:
+    qs = parse_qs(raw.decode('utf-8'), keep_blank_values=True)
+  except UnicodeDecodeError:
+    if as_oauth:
+      raise OAuthError(400, 'invalid_request', 'form body must be valid UTF-8') from None
+    raise ApiError(400, 'bad_form', 'form body must be valid UTF-8') from None
+  return {k: v[-1] for k, v in qs.items()}
+
+
+def _finish_oauth_authorize(ctx, outcome):
+  kind = outcome[0]
+  if kind == 'html':
+    ctx.h._html(outcome[1], outcome[2], csp=outcome[3], extra=outcome[4] if len(outcome) > 4 else None)
+  elif kind == 'redirect':
+    ctx.h._redirect(302, outcome[1], csp=outcome[2])
+  elif kind == 'login_redirect':
+    ctx.set_cookie(outcome[1], outcome[2])
+    ctx.h._redirect(303, outcome[3], csp=outcome[4], cookie=ctx.cookie_out)
+  return None
+
+
+@route('GET', r'/\.well-known/oauth-protected-resource(?:/mcp)?', PUBLIC)
+def h_oauth_protected_resource(ctx):
+  meta = ctx.app.oauth_protected_resource_metadata()
+  if meta is None:
+    raise ApiError(404, 'not_found', 'not found')
+  return meta
+
+
+@route('GET', r'/\.well-known/oauth-authorization-server', PUBLIC)
+def h_oauth_authorization_server(ctx):
+  meta = ctx.app.oauth_authorization_server_metadata()
+  if meta is None:
+    raise ApiError(404, 'not_found', 'not found')
+  return meta
+
+
+@route('POST', r'/oauth/register', PUBLIC)
+def h_oauth_register(ctx):
+  out = ctx.app.oauth_register_client(ctx.body(), ctx.client_ip())
+  ctx.h._json(201, out)
+  return None
+
+
+@route('GET', r'/oauth/authorize', PUBLIC)
+def h_oauth_authorize_get(ctx):
+  outcome = ctx.app.oauth_authorize_get(ctx.query(keep_blank_values=True), ctx.cookie(), ctx.client_ip())
+  return _finish_oauth_authorize(ctx, outcome)
+
+
+@route('POST', r'/oauth/authorize', PUBLIC)
+def h_oauth_authorize_post(ctx):
+  ctx.check_origin()
+  form = _form_params(ctx, as_oauth=False)
+  outcome = ctx.app.oauth_authorize_post(form, ctx.cookie(), ctx.client_ip())
+  return _finish_oauth_authorize(ctx, outcome)
+
+
+@route('POST', r'/oauth/token', PUBLIC)
+def h_oauth_token(ctx):
+  form = _form_params(ctx, as_oauth=True)
+  out = ctx.app.oauth_token(form, ctx.client_ip())
+  ctx.h._json(200, out, extra={'Pragma': 'no-cache'})
+  return None
 
 
 @route('POST', r'/api/v1/auth/login', PUBLIC)
@@ -714,6 +787,11 @@ def h_unhold(ctx, pid):
 @route('GET', r'/api/v1/admin/principals/(\d+)/work', ADMIN_API)
 def h_principal_work(ctx, pid):
   return ctx.app.principal_work(int(pid), limit=ctx.query().get('limit'))
+
+
+@route('POST', r'/api/v1/admin/principals/(\d+)/steer', ADMIN_API)
+def h_admin_steer(ctx, pid):
+  return ctx.app.admin_steer(ctx.principal, int(pid), ctx.body())
 
 
 @route('PUT', r'/api/v1/admin/hosts/([^/]+)', ADMIN)
@@ -1208,6 +1286,7 @@ def h_agent_me(ctx):
           'control': ctx.app._agent_control_view(p['id']),
           'model_control': ctx.app.model_control(p['id']),
           'compact_control': ctx.app.compact_control(ctx.app.compact_view(p['id'])),
+          'steer_control': ctx.app.steer_control_view(p['id']),
           **ctx.app.my_roles(p, ctx.is_admin)}
 
 
@@ -1234,6 +1313,20 @@ def h_compact_ack(ctx):
 @route('PUT', r'/api/v1/me/control', AGENT)
 def h_agent_control(ctx):
   return ctx.app.set_agent_control(ctx.principal, ctx.body())
+
+
+@route('GET', r'/api/v1/me/control/wait', AGENT)
+def h_control_wait(ctx):
+  q = ctx.query()
+  wait_raw = q.get('wait')
+  wait = 25.0 if wait_raw in (None, '') else float(wait_raw)
+  cursor = q.get('cursor') or None
+  return ctx.app.wait_control(ctx.principal, wait=wait, cursor=cursor)
+
+
+@route('POST', r'/api/v1/me/steer/ack', AGENT)
+def h_steer_ack(ctx):
+  return ctx.app.ack_steer(ctx.principal, ctx.body())
 
 
 @route('GET', r'/api/v1/consul/agents/controls', EITHER)
@@ -1310,7 +1403,8 @@ def h_claim(ctx):
 
 @route('POST', r'/api/v1/deliveries/ack-batch', AGENT)
 def h_ack_batch(ctx):
-  return ctx.app.ack_batch(ctx.principal, ctx.body().get('leases'))
+  b = ctx.body()
+  return ctx.app.ack_batch(ctx.principal, b.get('leases'), anchor_lease_id=b.get('anchor_lease_id'))
 
 
 @route('POST', r'/api/v1/deliveries/([A-Za-z0-9_\-]+)/(delivered|unconfirmed|failed)', AGENT)
@@ -1341,6 +1435,7 @@ class Ctx:
     self.principal = None
     self.is_admin = False
     self._body = None
+    self._body_read = False
     self.cookie_out = None
     self.revalidate = False
 
@@ -1360,7 +1455,9 @@ class Ctx:
       raise ApiError(413, error_code, 'request body exceeds the size limit')
     raw = self.h.rfile.read(n)
     if len(raw) != n:
+      self.h.close_connection = True
       raise ApiError(400, 'short_body', 'incomplete request body')
+    self._body_read = True
     return raw
 
   def body(self, limit=None):
@@ -1432,7 +1529,8 @@ class Ctx:
       if not p:
         if mode == FAVORITES and self.app.db.one(
           "SELECT 1 FROM credentials c JOIN principals p ON p.id=c.principal_id WHERE c.token_hash=? "
-          "AND (c.status='revoked' OR p.status='revoked')", (token_hash(auth[7:].strip()),)):
+          "AND c.audience IS NULL AND (c.status='revoked' OR p.status='revoked')",
+          (token_hash(auth[7:].strip()),)):
           raise ApiError(403, 'revoked', 'credential revoked')
         raise ApiError(401, 'bad_token', 'agent credential is invalid or revoked')
       if mode == ADMIN_API:
@@ -1488,28 +1586,61 @@ class Handler(BaseHTTPRequestHandler):
   def log_message(self, fmt, *args):
     log.info('%s %s', self.address_string(), fmt % args)
 
-  def _headers(self, status, ctype, length, extra=None, cache='no-store'):
+  def _has_unread_body(self):
+    ctx = getattr(self, '_ctx', None)
+    if ctx is not None and ctx._body_read:
+      return False
+    if self.headers.get('Transfer-Encoding'):
+      return True
+    lengths = self.headers.get_all('Content-Length', [])
+    if len(lengths) > 1:
+      return True
+    return bool(lengths and lengths[0].strip() != '0')
+
+  def _headers(self, status, ctype, length, extra=None, cache='no-store', csp=CSP, referrer_policy='no-referrer'):
+    if self._has_unread_body():
+      self.close_connection = True
+    extra_hdrs = dict(extra or {})
+    if self.close_connection and not any(k.lower() == 'connection' for k in extra_hdrs):
+      extra_hdrs['Connection'] = 'close'
     self.send_response(status)
     self.send_header('Content-Type', ctype)
     if length is not None:
       self.send_header('Content-Length', str(length))
     self.send_header('Cache-Control', cache)
-    self.send_header('Content-Security-Policy', CSP)
+    self.send_header('Content-Security-Policy', csp)
     self.send_header('X-Content-Type-Options', 'nosniff')
-    self.send_header('Referrer-Policy', 'no-referrer')
+    self.send_header('Referrer-Policy', referrer_policy)
     self.send_header('X-Frame-Options', 'DENY')
     self.send_header('X-Lyra-Build', static_build_id())
-    for k, v in (extra or {}).items():
+    for k, v in extra_hdrs.items():
       self.send_header(k, v)
     self.end_headers()
 
-  def _json(self, status, obj, cookie=None):
+  def _json(self, status, obj, cookie=None, extra=None):
     data = json.dumps(obj, ensure_ascii=False).encode('utf-8')
-    extra = {'Set-Cookie': cookie} if cookie else {}
-    if status == 429 and isinstance(obj, dict) and obj.get('retry_after'):
-      extra['Retry-After'] = str(obj['retry_after'])
-    self._headers(status, 'application/json; charset=utf-8', len(data), extra)
+    hdrs = dict(extra or {})
+    if cookie:
+      hdrs['Set-Cookie'] = cookie
+    if status == 429 and isinstance(obj, dict) and obj.get('retry_after') and 'Retry-After' not in hdrs:
+      hdrs['Retry-After'] = str(obj['retry_after'])
+    self._headers(status, 'application/json; charset=utf-8', len(data), hdrs)
     self.wfile.write(data)
+
+  def _html(self, status, html_body, *, csp, extra=None, cookie=None, referrer_policy='same-origin'):
+    data = html_body.encode('utf-8')
+    hdrs = dict(extra or {})
+    if cookie:
+      hdrs['Set-Cookie'] = cookie
+    self._headers(status, 'text/html; charset=utf-8', len(data), hdrs,
+                  cache='no-store', csp=csp, referrer_policy=referrer_policy)
+    self.wfile.write(data)
+
+  def _redirect(self, status, location, *, csp=CSP, cookie=None):
+    hdrs = {'Location': location}
+    if cookie:
+      hdrs['Set-Cookie'] = cookie
+    self._headers(status, 'text/html; charset=utf-8', 0, hdrs, cache='no-store', csp=csp)
 
   def _revalidated_json(self, obj, cookie=None):
     # Keep legacy clock fields on a 200. A tick alone should not invalidate the snapshot.
@@ -1592,19 +1723,66 @@ class Handler(BaseHTTPRequestHandler):
     if not head_only:
       self.wfile.write(data)
 
+  def _mcp(self, ctx):
+    if 'Origin' in self.headers:
+      ctx.check_origin()
+    auth = self.headers.get('Authorization') or ''
+    token = auth[7:].strip() if auth[:7].lower() == 'bearer ' else ''
+    principal = ctx.app.principal_for_token(token, allow_mcp=True) if token else None
+    if not principal:
+      www = ctx.app.mcp_www_authenticate(
+        error='invalid_token' if token else None,
+        description='token is invalid, expired, or revoked' if token else None,
+      )
+      return self._json(
+        401, {'error': 'unauthorized', 'message': 'valid agent bearer token required'},
+        extra={'WWW-Authenticate': www},
+      )
+    raw = ctx.read_bytes(ctx.settings.max_body_bytes, 'body_too_large')
+    if not raw:
+      return self._json(400, {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32700, 'message': 'Parse error'}})
+    try:
+      req = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+      return self._json(400, {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32700, 'message': 'Parse error'}})
+    if not isinstance(req, dict):
+      return self._json(400, {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32600, 'message': 'Invalid Request'}})
+    raw_id = req.get('id')
+    safe_id = raw_id if (raw_id is None or (type(raw_id) in (str, int))) else None
+    if req.get('jsonrpc') != '2.0' or not isinstance(req.get('method'), str) or not req['method']:
+      return self._json(400, {'jsonrpc': '2.0', 'id': safe_id, 'error': {'code': -32600, 'message': 'Invalid Request'}})
+    if 'id' in req and raw_id is not None and type(raw_id) not in (str, int):
+      return self._json(400, {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32600, 'message': 'Invalid Request'}})
+    ctx.app.touch_mcp_presence(principal['id'])
+    if 'id' not in req:
+      # JSON-RPC 2.0 notifications return 202 with empty body and no Mcp-Session-Id.
+      self._headers(202, 'application/json; charset=utf-8', 0)
+      return None
+    http_st, extra_hdrs, resp = ctx.app.mcp_handle_rpc(principal, req)
+    return self._json(http_st, resp, extra=extra_hdrs)
+
   def _dispatch(self, method):
+    self._ctx = None
     path = urlsplit(self.path).path
     if method in ('GET', 'HEAD') and path in ('/', '/index.html', '/guest'):
       return self._static('index.html', head_only=(method == 'HEAD'))
     if method in ('GET', 'HEAD') and path.startswith('/static/'):
       return self._static(path[len('/static/'):], head_only=(method == 'HEAD'))
+    if path == '/mcp' and method != 'POST':
+      if method == 'HEAD':
+        self._headers(405, 'application/json; charset=utf-8', 0, {'Allow': 'POST'})
+        return
+      return self._json(405, {'error': 'method_not_allowed'}, extra={'Allow': 'POST'})
     if method == 'HEAD':
       self._headers(405, 'application/json; charset=utf-8', 0)
       return
     if method == 'GET' and path == '/api/v1/events':
       return self._sse()
     ctx = Ctx(self)
+    self._ctx = ctx
     try:
+      if path == '/mcp':
+        return self._mcp(ctx)
       for m, rx, auth, fn in ROUTES:
         if m != method:
           continue
@@ -1628,6 +1806,10 @@ class Handler(BaseHTTPRequestHandler):
         return
       known = any(rx.match(path) for _m, rx, _a, _f in ROUTES)
       return self._json(405 if known else 404, {'error': 'method_not_allowed' if known else 'not_found'})
+    except JsonRpcError as exc:
+      return self._json(exc.http_status, exc.payload(), ctx.cookie_out, extra=exc.headers)
+    except OAuthError as exc:
+      return self._json(exc.status, exc.body(), ctx.cookie_out, extra=exc.headers)
     except ApiError as exc:
       return self._json(exc.status, exc.body(), ctx.cookie_out)
     except (BrokenPipeError, ConnectionResetError):

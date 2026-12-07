@@ -468,18 +468,25 @@ def compute_timeline_metrics(task, origin, entries, now):
   }
 
 
-# --- Visual Execution Gantt Timeline (Task #194) ---------------------------
+# --- Visual Execution Gantt Timeline (Task #194 / v2 Task #210) ------------
 
-GANTT_SCHEMA_VERSION = 1
+GANTT_SCHEMA_VERSION = 2
 GANTT_MAX_MESSAGES = 500
 GANTT_MAX_LANES = 16
 GANTT_MAX_SPANS_PER_LANE = 60
 GANTT_MERGE_GAP_SEC = 90.0
 GANTT_FOLD_MIN_SEC = 3600.0
+GANTT_FOLD_THRESHOLDS = (
+  (86400.0, 3600.0),       # <= 24h -> 60 min
+  (7.0 * 86400.0, 10800.0),  # <= 7d -> 3 h
+)
+GANTT_FOLD_LONG_SEC = 43200.0  # > 7d -> 12 h
 GANTT_CACHE_TTL_SEC = 30.0
 _GANTT_CACHE_MAX = 128
 
 GANTT_LANE_ORDER = ('intake', 'spec', 'build', 'review', 'qa', 'release', 'blocked')
+GANTT_CREATION_STAGES = frozenset({'intake', 'spec', 'build'})
+GANTT_REVIEW_STAGES = frozenset({'review', 'qa'})
 GANTT_STAGE_TO_LANE = {
   'request': 'intake',
   'kickoff': 'intake',
@@ -512,13 +519,132 @@ GANTT_LANE_LABELS = {
   'blocked': 'Blocked',
   'other': 'Other',
 }
+GANTT_VIEW_PRESETS = {
+  'coding': {
+    'stage_labels': dict(GANTT_LANE_LABELS),
+    'creation_kpi_label': 'Build time',
+    'review_kpi_label': 'Review time',
+    'deploy_kpi_label': 'Deploy time',
+    'done_badge': 'Done',
+    'done_marker': 'Done',
+  },
+  'writing': {
+    'stage_labels': {
+      'intake': 'Topic',
+      'spec': 'Outline',
+      'build': 'Draft',
+      'review': 'Peer review',
+      'qa': 'Verify',
+      'release': 'Submit',
+      'blocked': 'Blocked',
+      'other': 'Notes',
+    },
+    'creation_kpi_label': 'Draft time',
+    'review_kpi_label': 'Review time',
+    'deploy_kpi_label': 'Submission',
+    'done_badge': 'Done',
+    'done_marker': 'Done',
+  },
+  'slides': {
+    'stage_labels': {
+      'intake': 'Brief',
+      'spec': 'Outline',
+      'build': 'Authoring',
+      'review': 'Review',
+      'qa': 'Polish',
+      'release': 'Publish',
+      'blocked': 'Blocked',
+      'other': 'Notes',
+    },
+    'creation_kpi_label': 'Authoring time',
+    'review_kpi_label': 'Review time',
+    'deploy_kpi_label': 'Publish time',
+    'done_badge': 'Done',
+    'done_marker': 'Done',
+  },
+  'study': {
+    'stage_labels': {
+      'intake': 'Question',
+      'spec': 'Plan',
+      'build': 'Research',
+      'review': 'Critique',
+      'qa': 'Check',
+      'release': 'Synthesis',
+      'blocked': 'Blocked',
+      'other': 'Notes',
+    },
+    'creation_kpi_label': 'Research time',
+    'review_kpi_label': 'Review time',
+    'deploy_kpi_label': 'Finalize',
+    'done_badge': 'Done',
+    'done_marker': 'Done',
+  },
+  'ops': {
+    'stage_labels': {
+      'intake': 'Intake',
+      'spec': 'Runbook',
+      'build': 'Execute',
+      'review': 'Peer check',
+      'qa': 'Verify',
+      'release': 'Cutover',
+      'blocked': 'Blocked',
+      'other': 'Other',
+    },
+    'creation_kpi_label': 'Execution time',
+    'review_kpi_label': 'Verify time',
+    'deploy_kpi_label': 'Cutover time',
+    'done_badge': 'Done',
+    'done_marker': 'Done',
+  },
+  'generic': {
+    'stage_labels': {
+      'intake': 'Intake',
+      'spec': 'Plan',
+      'build': 'Work',
+      'review': 'Review',
+      'qa': 'Check',
+      'release': 'Finish',
+      'blocked': 'Blocked',
+      'other': 'Other',
+    },
+    'creation_kpi_label': 'Work time',
+    'review_kpi_label': 'Review time',
+    'deploy_kpi_label': 'Finish time',
+    'done_badge': 'Done',
+    'done_marker': 'Done',
+  },
+}
+_RE_PRESET_SLIDES = re.compile(
+  r'\b(?:slides?|deck|hpt|pptx|keynote|presentation|lecture\s+notes|courseware)\b',
+  re.I,
+)
+_RE_PRESET_WRITING = re.compile(
+  r'\b(?:papers?|manuscripts?|articles?|literature\s+reviews?|systematic\s+reviews?|'
+  r'meta-?analys[ei]s|rebuttals?|arxiv|latex|thesis|dissertations?|whitepapers?|citations?|bibliograph(?:y|ies))\b',
+  re.I,
+)
+_RE_PRESET_STUDY = re.compile(
+  r'\b(?:deep\s+research|surveys?|study|curricul(?:um|a)|syllabus|reading\s+notes|literature\s+search)\b',
+  re.I,
+)
+_RE_PRESET_OPS = re.compile(
+  r'\b(?:infra|dns|ssl|tls|nginx|systemd|backups?|restores?|runbooks?|incidents?|'
+  r'outages?|docker|kubernetes|firewall|bastion|certs?|certificates?)\b',
+  re.I,
+)
+_RE_PRESET_CODING = re.compile(
+  r'\b(?:code\s+review|cr\s+(?:pass|hold)|pull\s+requests?|commits?|branch(?:es)?|refactor(?:ing)?|'
+  r'bugs?|adapters?|endpoints?|apis?|gantt|css|javascript|python|sql|legatus|connectors?|frontend|backend|'
+  r'e2e|unit\s+tests?|server\s+qa|browser\s+qa|phone\s+qa)\b',
+  re.I,
+)
 _GANTT_STATUS_BADGES = {
   'open': ('muted', 'Open'),
   'planning': ('muted', 'Planning'),
   'in_progress': ('active', 'In progress'),
   'in_review': ('review', 'In review'),
   'blocked': ('bad', 'Blocked'),
-  'done': ('live', 'Shipped'),
+  'done': ('done', 'Done'),
   'cancelled': ('muted', 'Cancelled'),
 }
 
@@ -603,11 +729,65 @@ def _load_avatar(raw):
   return None
 
 
-def _clean_principal(row):
+def _norm_meta_str(val, limit=80):
+  if not isinstance(val, str):
+    return None
+  s = ' '.join(val.split()).strip()
+  return s[:limit] if s else None
+
+
+def _extract_worker_meta(row):
+  if not isinstance(row, dict) or row.get('kind') != 'agent':
+    return None, None, None
+  provider = _norm_meta_str(row.get('presence_provider') or row.get('provider'), 40)
+  pres_status = row.get('presence_status')
+  if isinstance(pres_status, str) and pres_status:
+    try:
+      pres_status = json.loads(pres_status)
+    except ValueError:
+      pres_status = None
+  if not isinstance(pres_status, dict):
+    pres_status = {}
+  pres_model = _norm_meta_str(pres_status.get('model'), 80)
+  pres_effort = _norm_meta_str(pres_status.get('effort'), 32)
+  conf_model = _norm_meta_str(row.get('confirmed_model'), 80)
+  conf_effort = _norm_meta_str(row.get('confirmed_effort'), 32)
+  app_model = _norm_meta_str(row.get('applied_model'), 80)
+  app_effort = _norm_meta_str(row.get('applied_effort'), 32)
+  direct_model = _norm_meta_str(row.get('model'), 80)
+  direct_effort = _norm_meta_str(row.get('effort'), 32)
+
+  if pres_model is not None:
+    model = pres_model
+    effort = pres_effort
+    if effort is None and conf_model == model:
+      effort = conf_effort
+    if effort is None and app_model == model:
+      effort = app_effort
+    if effort is None:
+      effort = direct_effort
+  elif conf_model is not None:
+    model = conf_model
+    effort = conf_effort
+    if effort is None and app_model == model:
+      effort = app_effort
+    if effort is None:
+      effort = direct_effort
+  elif app_model is not None:
+    model = app_model
+    effort = app_effort if app_effort is not None else direct_effort
+  else:
+    model = direct_model
+    effort = direct_effort
+
+  return provider, model, effort
+
+
+def _clean_principal(row, *, allow_worker_meta=True):
   if row is None:
     return None
   d = dict(row) if not isinstance(row, dict) else dict(row)
-  return {
+  out = {
     'id': d.get('id'),
     'kind': d.get('kind'),
     'handle': d.get('handle'),
@@ -615,6 +795,18 @@ def _clean_principal(row):
     'avatar': _load_avatar(d.get('avatar')),
     'status': d.get('status'),
   }
+  if allow_worker_meta:
+    if d.get('role'):
+      out['role'] = d.get('role')
+    if d.get('kind') == 'agent':
+      provider, model, effort = _extract_worker_meta(d)
+      if provider is not None:
+        out['provider'] = provider
+      if model is not None:
+        out['model'] = model
+      if effort is not None:
+        out['effort'] = effort
+  return out
 
 
 def _merge_intervals(intervals):
@@ -669,7 +861,86 @@ def _infer_stage_verdict_from_text(body):
   return stage_cue, verdict
 
 
-def _choose_bar_label(lane_stage, raw_stage, verdict, idx_in_lane, seen_hold_before, msg_body=''):
+def _detect_timeline_view(task, entries, spans_source, has_release):
+  # Hard evidence of shipping code wins. A bare qa/release stage is only a weak coding hint: a manuscript
+  # or a lecture deck can also be checked and delivered, so the domain cues in the text come first.
+  if has_release:
+    return 'coding'
+  for e in entries or ():
+    if e.get('verdict') == 'shipped':
+      return 'coding'
+    art = e.get('artifact_refs')
+    if isinstance(art, dict) and any(art.get(k) for k in ('commit', 'branch', 'tag')):
+      return 'coding'
+  parts = [str((task or {}).get('title') or ''), str((task or {}).get('project_name') or '')]
+  for e in entries or ():
+    if e.get('summary'):
+      parts.append(str(e['summary']))
+  for s in spans_source or ():
+    if s.get('msg_body'):
+      parts.append(str(s['msg_body'])[:200])
+  blob = ' '.join(parts)
+  if _RE_PRESET_SLIDES.search(blob):
+    return 'slides'
+  if _RE_PRESET_WRITING.search(blob):
+    return 'writing'
+  if _RE_PRESET_STUDY.search(blob):
+    return 'study'
+  if _RE_PRESET_OPS.search(blob):
+    return 'ops'
+  if _RE_PRESET_CODING.search(blob):
+    return 'coding'
+  weak = any(e.get('stage') in ('qa', 'release') for e in entries or ()) \
+    or any(s.get('stage') in ('qa', 'release') for s in spans_source or ())
+  return 'coding' if weak else 'generic'
+
+
+def _fold_threshold_sec(span_sec):
+  span = max(0.0, float(span_sec or 0.0))
+  for limit, thresh in GANTT_FOLD_THRESHOLDS:
+    if span <= limit:
+      return thresh
+  return GANTT_FOLD_LONG_SEC
+
+
+def _choose_bar_label(lane_stage, raw_stage, verdict, idx_in_lane, seen_hold_before, msg_body='', preset_key='coding'):
+  if preset_key != 'coding':
+    preset = GANTT_VIEW_PRESETS.get(preset_key, GANTT_VIEW_PRESETS['generic'])
+    slabels = preset['stage_labels']
+    if lane_stage == 'intake':
+      first = slabels.get('intake', 'Intake')
+      return (first, slabels.get('spec', 'Plan'), 'Triage')[min(idx_in_lane, 2)]
+    if lane_stage == 'spec':
+      if verdict in ('approved', 'passed'):
+        return 'Approved'
+      lbl = slabels.get('spec', 'Plan')
+      return lbl if idx_in_lane == 0 else f'{lbl} v{idx_in_lane + 1}'
+    if lane_stage == 'build':
+      lbl = slabels.get('build', 'Work')
+      if raw_stage == 'rework' or seen_hold_before:
+        return 'Revision' if idx_in_lane == 0 else f'Rev v{idx_in_lane + 1}'
+      return lbl if idx_in_lane == 0 else f'{lbl} v{idx_in_lane + 1}'
+    if lane_stage == 'review':
+      if verdict in ('changes_requested', 'failed'):
+        return 'Hold'
+      if verdict in ('approved', 'passed'):
+        return 'Pass'
+      lbl = slabels.get('review', 'Review')
+      return lbl if idx_in_lane == 0 else f'{lbl} v{idx_in_lane + 1}'
+    if lane_stage == 'qa':
+      if verdict == 'failed':
+        return 'Hold'
+      if verdict == 'passed':
+        return 'Pass'
+      lbl = slabels.get('qa', 'Check')
+      return lbl if idx_in_lane == 0 else f'{lbl} v{idx_in_lane + 1}'
+    if lane_stage == 'release':
+      lbl = slabels.get('release', 'Finish')
+      return lbl if idx_in_lane == 0 else f'{lbl} v{idx_in_lane + 1}'
+    if lane_stage == 'blocked':
+      return 'Blocked' if idx_in_lane == 0 else f'Blocked v{idx_in_lane + 1}'
+    return slabels.get('other', 'Work')
+
   if lane_stage == 'intake':
     return ('Kickoff', 'Scope', 'Triage')[min(idx_in_lane, 2)]
   if lane_stage == 'spec':
@@ -762,13 +1033,18 @@ def compute_gantt_timeline(
   person_transform=None,
   visible_people_ids=None,
   allow_release_ref=True,
+  allow_worker_meta=True,
 ):
   """Compute structured Gantt lanes, spans, markers, idle folds, and KPIs."""
   now_ts = float(now)
   ordered_entries = list(entries or ())
   msg_list = sorted((dict(m) for m in messages), key=lambda m: (float(m.get('created_at') or 0), int(m.get('id') or 0)))
   msg_by_id = {m['id']: m for m in msg_list}
-  p_map = {pid: _clean_principal(p) for pid, p in (principals or {}).items() if p is not None}
+  p_map = {
+    pid: _clean_principal(p, allow_worker_meta=allow_worker_meta)
+    for pid, p in (principals or {}).items()
+    if p is not None
+  }
 
   def resolve_person(pid):
     if pid is None:
@@ -1075,7 +1351,7 @@ def compute_gantt_timeline(
       actor_obj = (workers[0] if workers else e.get('actor')) or {}
       actor_id = actor_obj.get('id')
       if actor_id is not None and actor_id not in p_map:
-        p_map[actor_id] = _clean_principal(actor_obj)
+        p_map[actor_id] = _clean_principal(actor_obj, allow_worker_meta=allow_worker_meta)
       src_mid = e.get('source_message_id')
       spans_source.append({
         'actor_id': actor_id,
@@ -1197,6 +1473,17 @@ def compute_gantt_timeline(
     kept.append({'stage': 'other', 'people': [], 'spans': overflow_spans, 'dots': overflow_dots})
     raw_lanes = kept
 
+  rel_ref = _extract_release_ref(ordered_entries) if allow_release_ref else None
+  raw_rel_ref = _extract_release_ref(ordered_entries)
+  # A release-stage entry is not proof of a code shipment (a manuscript is also "submitted"). Only a shipped
+  # verdict or a release ref decides the domain; a bare release stage counts as a release only for coding.
+  release_evidence = bool(live_entry) or bool(raw_rel_ref)
+  is_done = bool(live_entry) or task.get('status') == 'done'
+  preset_key = _detect_timeline_view(task, ordered_entries, spans_source, release_evidence)
+  has_release = release_evidence or (gate_ts is not None and preset_key == 'coding')
+  preset = GANTT_VIEW_PRESETS.get(preset_key, GANTT_VIEW_PRESETS['generic'])
+  stage_labels = dict(preset['stage_labels'])
+
   lanes = []
   all_final_spans = []
   for ln in raw_lanes:
@@ -1213,11 +1500,15 @@ def compute_gantt_timeline(
         idx_s,
         seen_hold_ts is not None and s['start'] > seen_hold_ts,
         s.get('msg_body', ''),
+        preset_key=preset_key,
       )
+      aid = s.get('actor_id')
+      visible_aid = aid if (aid is not None and (visible_people_ids is None or aid in visible_people_ids)) else None
       sp = {
         'start': s['start'],
         'end': s['end'],
         'wait_start': s['wait_start'],
+        'actor_id': visible_aid,
         'label': label,
         'verdict': s['verdict'],
         'inferred': bool(s['inferred']),
@@ -1230,6 +1521,7 @@ def compute_gantt_timeline(
     elapsed_sec = round(_interval_union_sec([(sp['start'], sp['end']) for sp in out_spans]))
     lanes.append({
       'stage': ln['stage'],
+      'label': stage_labels.get(ln['stage'], 'Other'),
       'people': ln['people'],
       'elapsed_sec': elapsed_sec,
       'spans': out_spans,
@@ -1242,16 +1534,19 @@ def compute_gantt_timeline(
   end_candidates.extend(d['at'] for ln in lanes for d in ln['dots'])
   end_ts = max(end_candidates)
 
-  rel_ref = _extract_release_ref(ordered_entries) if allow_release_ref else None
   markers = [{'kind': 'open', 'at': open_ts, 'text': 'Open'}]
   if gate_ts is not None:
-    markers.append({'kind': 'gate', 'at': gate_ts, 'text': 'Release gate'})
-  if is_shipped and live_ts is not None:
+    gate_text = 'Release gate' if has_release else stage_labels.get('release', 'Release')
+    markers.append({'kind': 'gate', 'at': gate_ts, 'text': gate_text})
+  if is_done and has_release and live_ts is not None:
     markers.append({'kind': 'live', 'at': live_ts, 'text': f'Live · {rel_ref}' if rel_ref else 'Live'})
+  elif is_done and live_ts is not None:
+    markers.append({'kind': 'done', 'at': live_ts, 'text': preset['done_marker']})
   else:
     markers.append({'kind': 'now', 'at': max(open_ts, now_ts), 'text': 'Now'})
 
-  # Idle folds: stretches > 60 min (3600s) with no bar, wait, dot, or marker.
+  # Adaptive idle folds based on total span duration.
+  fold_min_sec = _fold_threshold_sec(end_ts - open_ts)
   busy = [(open_ts, open_ts), (end_ts, end_ts)]
   for sp in all_final_spans:
     s0 = sp['wait_start'] if sp['wait_start'] is not None else sp['start']
@@ -1266,28 +1561,26 @@ def compute_gantt_timeline(
   merged_busy = _merge_intervals(busy)
   folds = []
   for (_, a_end), (b_start, _) in zip(merged_busy, merged_busy[1:]):
-    if (b_start - a_end) > GANTT_FOLD_MIN_SEC:
+    if (b_start - a_end) > fold_min_sec:
       folds.append({'start': a_end, 'end': b_start})
   idle_sec = sum(f['end'] - f['start'] for f in folds)
 
   # Holds (from visible turns + visible entries only -> internal excluded for guests!).
   hold_events = []
-  pass_events = []
   hold_stages = []
   seen_hold_stages = set()
   def _note_hold_stage(raw_st):
-    lane_st = GANTT_STAGE_TO_LANE.get(raw_st) or (raw_st if raw_st in GANTT_LANE_LABELS else None)
-    lbl = GANTT_LANE_LABELS.get(lane_st or '', '')
+    lane_st = GANTT_STAGE_TO_LANE.get(raw_st) or (raw_st if raw_st in stage_labels else None)
+    lbl = stage_labels.get(lane_st or '', '')
     if lbl and lbl not in seen_hold_stages:
       seen_hold_stages.add(lbl)
       hold_stages.append(lbl)
 
-  for sp in all_final_spans:
-    if sp['verdict'] in ('changes_requested', 'failed'):
-      hold_events.append(sp['end'])
-      _note_hold_stage(sp.get('stage'))
-    elif sp['verdict'] in ('approved', 'passed', 'shipped'):
-      pass_events.append(sp['end'])
+  for ln in lanes:
+    for sp in ln['spans']:
+      if sp['verdict'] in ('changes_requested', 'failed'):
+        hold_events.append(sp['end'])
+        _note_hold_stage(ln['stage'])
   for e in ordered_entries:
     if e.get('created_at') is None:
       continue
@@ -1295,11 +1588,7 @@ def compute_gantt_timeline(
     if e.get('verdict') in ('changes_requested', 'failed'):
       hold_events.append(ets)
       _note_hold_stage(e.get('stage'))
-    elif e.get('verdict') in ('approved', 'passed', 'shipped'):
-      pass_events.append(ets)
-  first_hold_ts = min(hold_events) if hold_events else None
   hold_count = len(set(round(h, 2) for h in hold_events))
-  final_pass_ts = max((p for p in pass_events if first_hold_ts is not None and p >= first_hold_ts), default=None)
 
   release_lane = next((ln for ln in lanes if ln['stage'] == 'release'), None)
   deployer_person = release_lane['people'][-1] if (release_lane and release_lane.get('people')) else None
@@ -1313,116 +1602,109 @@ def compute_gantt_timeline(
       deployer_person = resolve_person(live_entry['actor']['id'])
   deployer_name = ((deployer_person.get('display_name') or deployer_person.get('handle')) if deployer_person else '') or ''
 
-  active_work_sec = round(_interval_union_sec([(sp['start'], sp['end']) for sp in all_final_spans]))
-  idle_label = f'{_gantt_fmt_dur(idle_sec)} of it idle' if idle_sec > 0 else 'Continuous flow'
+  # Idle time belongs to the headline span only: a chat message long after the ship must not add idle days.
+  kpi_horizon = ((live_ts if live_ts is not None else end_ts) if is_done else now_ts)
+  idle_sec = sum(
+    max(0.0, min(f['end'], kpi_horizon) - max(f['start'], open_ts)) for f in folds
+  )
 
-  if is_shipped:
-    if gate_ts is not None:
-      d_open = datetime.fromtimestamp(open_ts, tz=timezone.utc).date()
-      d_gate = datetime.fromtimestamp(gate_ts, tz=timezone.utc).date()
-      day_diff = (d_gate - d_open).days
-      day_sfx = f' +{day_diff} day{"s" if day_diff != 1 else ""}' if day_diff >= 1 else ''
-      open_gate_kpi = {
-        'key': 'open_to_gate',
-        'label': 'Open to release gate',
-        'value_sec': round(max(0.0, gate_ts - open_ts)),
-        'from_ts': open_ts,
-        'to_ts': gate_ts,
-        'sub': f'{_fmt_hhmm_utc(open_ts)} \u2192 {_fmt_hhmm_utc(gate_ts)}{day_sfx}',
-      }
-    else:
-      open_gate_kpi = {
-        'key': 'open_to_gate',
-        'label': 'Open to release gate',
-        'value_sec': None,
-        'sub': 'No gate recorded',
-      }
-    if gate_ts is not None and live_ts is not None:
-      if deployer_name and rel_ref:
-        deploy_sub = f'Deploy by {deployer_name} · {rel_ref}'
-      elif deployer_name:
-        deploy_sub = f'Deploy by {deployer_name}'
-      elif rel_ref:
-        deploy_sub = f'Deploy · {rel_ref}'
-      else:
-        deploy_sub = 'Deployed'
-      gate_live_kpi = {
-        'key': 'gate_to_live',
-        'label': 'Gate to live',
-        'value_sec': round(max(0.0, live_ts - gate_ts)),
-        'sub': deploy_sub,
-      }
-      if rel_ref is not None:
-        gate_live_kpi['rel_ref'] = rel_ref
-    else:
-      gate_live_kpi = {
-        'key': 'gate_to_live',
-        'label': 'Gate to live',
-        'value_sec': None,
-        'sub': 'No gate recorded',
-      }
-    hold_suffix = f' · {", ".join(hold_stages[:2])}' if hold_stages else ''
-    kpis = [
-      open_gate_kpi,
-      {
-        'key': 'open_to_live',
-        'label': 'Open to live',
-        'value_sec': round(max(0.0, live_ts - open_ts)) if live_ts is not None else None,
-        'idle_sec': round(idle_sec),
-        'sub': idle_label,
-      },
-      gate_live_kpi,
-      {
-        'key': 'hold_to_pass',
-        'label': 'First hold to final pass',
-        'value_sec': (
-          round(max(0.0, final_pass_ts - first_hold_ts)) if (first_hold_ts is not None and final_pass_ts is not None)
-          else (round(max(0.0, live_ts - first_hold_ts)) if (first_hold_ts is not None and live_ts is not None) else None)
-        ),
-        'text': 'No holds' if first_hold_ts is None else None,
-        'sub': 'Clean first pass' if first_hold_ts is None else (
-          f'{hold_count} hold{"s" if hold_count != 1 else ""}{hold_suffix}'
-        ),
-      },
-    ]
+  # Disjoint quiet KPI strip (at most 4 metrics; zero 'No holds' / 'No gate recorded' filler).
+  idle_label = f'{_gantt_fmt_dur(idle_sec)} idle' if idle_sec > 0 else 'Continuous flow'
+  creation_spans = [sp for ln in lanes if ln['stage'] in GANTT_CREATION_STAGES for sp in ln['spans']]
+  review_spans = [sp for ln in lanes if ln['stage'] in GANTT_REVIEW_STAGES for sp in ln['spans']]
+  creation_sec = round(_interval_union_sec([(sp['start'], sp['end']) for sp in creation_spans]))
+  review_sec = round(_interval_union_sec([(sp['start'], sp['end']) for sp in review_spans]))
+
+  if is_done and has_release:
+    headline_kpi = {
+      'key': 'open_to_live',
+      'label': 'Open to live',
+      'value_sec': round(max(0.0, (live_ts if live_ts is not None else end_ts) - open_ts)),
+      'idle_sec': round(idle_sec),
+      'sub': idle_label,
+    }
+  elif is_done:
+    headline_kpi = {
+      'key': 'open_to_done',
+      'label': 'Open to done',
+      'value_sec': round(max(0.0, (live_ts if live_ts is not None else end_ts) - open_ts)),
+      'idle_sec': round(idle_sec),
+      'sub': idle_label,
+    }
   else:
-    cur_stage = (metrics or {}).get('summary', {}).get('current_stage') or task.get('status') or 'planning'
-    cur_lane = GANTT_STAGE_TO_LANE.get(cur_stage) or GANTT_STATUS_TO_LANE.get(cur_stage, 'spec')
-    cur_sec = (metrics or {}).get('summary', {}).get('current_stage_sec')
-    if cur_sec is None:
-      cur_sec = round(max(0.0, now_ts - open_ts))
-    kpis = [
-      {
-        'key': 'open_to_now',
-        'label': 'Open to now',
-        'value_sec': round(max(0.0, now_ts - open_ts)),
-        'sub': idle_label,
-      },
-      {
-        'key': 'active_work',
-        'label': 'Active work',
-        'value_sec': active_work_sec,
-        'sub': f'{len(all_final_spans)} turn{"s" if len(all_final_spans) != 1 else ""}',
-      },
-      {
-        'key': 'current_stage',
-        'label': 'Current stage',
-        'value_sec': cur_sec,
-        'text': GANTT_LANE_LABELS.get(cur_lane, cur_stage.capitalize()),
-        'sub': f'{_gantt_fmt_dur(cur_sec)} so far',
-      },
-      {
-        'key': 'holds_so_far',
-        'label': 'Holds so far',
-        'value_sec': None,
-        'text': str(hold_count),
-        'sub': 'No holds' if hold_count == 0 else f'First hold {_gantt_fmt_dur(now_ts - first_hold_ts)} ago',
-      },
-    ]
+    headline_kpi = {
+      'key': 'open_to_now',
+      'label': 'Open to now',
+      'value_sec': round(max(0.0, now_ts - open_ts)),
+      'idle_sec': round(idle_sec),
+      'sub': idle_label,
+    }
 
-  tone, status_text = _GANTT_STATUS_BADGES.get(task.get('status') or 'open', ('muted', 'Open'))
-  if is_shipped:
+  phase_parts = []
+  for st in ('spec', 'build'):
+    st_sec = round(_interval_union_sec([(sp['start'], sp['end']) for ln in lanes if ln['stage'] == st for sp in ln['spans']]))
+    if st_sec > 0:
+      phase_parts.append(f"{stage_labels.get(st, st.capitalize())} {_gantt_fmt_dur(st_sec)}")
+  n_creation = len(creation_spans)
+  if len(phase_parts) >= 2:
+    creation_sub = ' · '.join(phase_parts)
+  elif n_creation:
+    creation_sub = f'{n_creation} turn{"s" if n_creation != 1 else ""}'
+  else:
+    creation_sub = 'No turns yet'
+
+  kpis = [
+    headline_kpi,
+    {
+      'key': 'creation_work',
+      'label': preset['creation_kpi_label'],
+      'value_sec': creation_sec,
+      'sub': creation_sub,
+    },
+  ]
+
+  if review_spans or hold_count > 0:
+    rev_parts = []
+    n_rev = len(review_spans)
+    if n_rev:
+      rev_parts.append(f'{n_rev} turn{"s" if n_rev != 1 else ""}')
+    if hold_count > 0:
+      hold_str = f'{hold_count} hold{"s" if hold_count != 1 else ""}'
+      if not n_rev and hold_stages:
+        hold_str += f' · {", ".join(hold_stages[:2])}'
+      rev_parts.append(hold_str)
+    kpis.append({
+      'key': 'review_time',
+      'label': preset['review_kpi_label'],
+      'value_sec': review_sec,
+      'sub': ' · '.join(rev_parts),
+    })
+
+  if is_done and has_release and gate_ts is not None and live_ts is not None:
+    if deployer_name and rel_ref:
+      deploy_sub = f'Deploy by {deployer_name} · {rel_ref}'
+    elif deployer_name:
+      deploy_sub = f'Deploy by {deployer_name}'
+    elif rel_ref:
+      deploy_sub = f'Deploy · {rel_ref}'
+    else:
+      deploy_sub = 'Deployed'
+    gate_live_kpi = {
+      'key': 'gate_to_live',
+      'label': preset['deploy_kpi_label'],
+      'value_sec': round(max(0.0, live_ts - gate_ts)),
+      'sub': deploy_sub,
+    }
+    if rel_ref is not None:
+      gate_live_kpi['rel_ref'] = rel_ref
+    kpis.append(gate_live_kpi)
+
+  if is_done and has_release:
     tone, status_text = 'live', 'Shipped'
+  elif is_done:
+    tone, status_text = 'done', preset['done_badge']
+  else:
+    tone, status_text = _GANTT_STATUS_BADGES.get(task.get('status') or 'open', ('muted', 'Open'))
 
   notes = []
   if data_source == 'history_only':
@@ -1435,7 +1717,17 @@ def compute_gantt_timeline(
   return {
     'schema_version': GANTT_SCHEMA_VERSION,
     'data_source': data_source,
-    'window': {'start': open_ts, 'end': end_ts, 'folds': folds},
+    'view': {
+      'preset': preset_key,
+      'stage_labels': stage_labels,
+      'has_release': has_release,
+    },
+    'window': {
+      'start': open_ts,
+      'end': end_ts,
+      'folds': folds,
+      'fold_min_sec': int(fold_min_sec),
+    },
     'status_badge': {'tone': tone, 'text': status_text},
     'kpis': kpis,
     'markers': markers,
@@ -1459,11 +1751,39 @@ def load_gantt_timeline(
   person_transform=None,
   visible_people_ids=None,
   allow_release_ref=True,
+  allow_worker_meta=True,
 ):
   """Load task-chat deliveries/attempts from SQLite (with 30s closed cache) and compute Gantt."""
   now_ts = float(now)
   max_history_id = entries[-1]['id'] if entries else 0
   cache_key = None
+  entry_pids = set()
+  for e in entries or ():
+    act = e.get('actor')
+    if act and act.get('id') is not None:
+      entry_pids.add(int(act['id']))
+    for w in (e.get('workers') or ()):
+      if w and w.get('id') is not None:
+        entry_pids.add(int(w['id']))
+
+  def _fetch_principals_map(pid_set):
+    if not pid_set:
+      return {}
+    pph = ','.join('?' * len(pid_set))
+    prows = c.execute(
+      f'SELECT p.id, p.kind, p.handle, p.display_name, p.avatar, p.status, p.role, '
+      f'COALESCE(pr.provider, pl.provider) AS presence_provider, '
+      f'pr.status AS presence_status, '
+      f'amc.confirmed_model, amc.confirmed_effort, '
+      f'amc.applied_model, amc.applied_effort '
+      f'FROM principals p '
+      f'LEFT JOIN presence pr ON pr.principal_id=p.id '
+      f'LEFT JOIN pools pl ON pl.id=p.pool_id '
+      f'LEFT JOIN agent_model_config amc ON amc.principal_id=p.id '
+      f'WHERE p.id IN ({pph}) ORDER BY p.id ASC',
+      tuple(sorted(pid_set)),
+    ).fetchall()
+    return {pr['id']: dict(pr) for pr in prows}
 
   if conversation_id is None:
     msg_rows = ()
@@ -1471,7 +1791,7 @@ def load_gantt_timeline(
     att_rows = ()
     prog_rows = ()
     rx_rows = ()
-    principals = {}
+    principals = _fetch_principals_map(entry_pids)
     msg_truncated = False
     has_active_live = False
   else:
@@ -1501,17 +1821,45 @@ def load_gantt_timeline(
     has_active_live = bool((sig_deliv[2] or 0) > 0 or (sig_prog[0] or 0) > 0)
 
     if cache_ns is not None and not has_active_live:
+      worker_sig = ()
+      if allow_worker_meta:
+        sig_pids = set(entry_pids)
+        cm_rows = c.execute(
+          'SELECT principal_id FROM conversation_members WHERE conversation_id=?',
+          (conversation_id,),
+        ).fetchall()
+        for cm in cm_rows:
+          if cm[0] is not None:
+            sig_pids.add(int(cm[0]))
+        msg_pids = c.execute(
+          'SELECT DISTINCT sender_id FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL AND sender_id IS NOT NULL '
+          'UNION SELECT DISTINCT recipient_id FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL AND recipient_id IS NOT NULL',
+          (conversation_id, conversation_id),
+        ).fetchall()
+        for mp in msg_pids:
+          if mp[0] is not None:
+            sig_pids.add(int(mp[0]))
+        if sig_pids:
+          sig_map = _fetch_principals_map(sig_pids)
+          worker_sig = tuple(
+            (pid, sig_map[pid].get('role'), sig_map[pid].get('avatar'), *_extract_worker_meta(sig_map[pid]))
+            for pid in sorted(sig_map)
+          )
       cache_key = (
+        GANTT_SCHEMA_VERSION,
         cache_ns,
         task_meta['id'],
         viewer_scope,
         task_meta.get('updated_at'),
+        task_meta.get('title'),
+        task_meta.get('project_name'),
         sig_msg,
         max_history_id,
         len(entries),
         tuple(sig_deliv),
         sig_prog[1],
         sig_rx,
+        worker_sig,
       )
       with _GANTT_CACHE_LOCK:
         cached = _GANTT_CACHE.get(cache_key)
@@ -1552,7 +1900,7 @@ def load_gantt_timeline(
         f'FROM reactions WHERE message_id IN ({ph}) ORDER BY created_at ASC',
         mids,
       ).fetchall()
-      pids = set()
+      pids = set(entry_pids)
       for r in msg_rows:
         if r['sender_id'] is not None:
           pids.add(r['sender_id'])
@@ -1561,21 +1909,13 @@ def load_gantt_timeline(
       for r in deliv_rows:
         if r['recipient_id'] is not None:
           pids.add(r['recipient_id'])
-      if pids:
-        pph = ','.join('?' * len(pids))
-        prows = c.execute(
-          f'SELECT id, kind, handle, display_name, avatar, status FROM principals WHERE id IN ({pph})',
-          tuple(pids),
-        ).fetchall()
-        principals = {pr['id']: dict(pr) for pr in prows}
-      else:
-        principals = {}
+      principals = _fetch_principals_map(pids)
     else:
       deliv_rows = ()
       att_rows = ()
       prog_rows = ()
       rx_rows = ()
-      principals = {}
+      principals = _fetch_principals_map(entry_pids)
 
   gantt = compute_gantt_timeline(
     task_meta,
@@ -1593,6 +1933,7 @@ def load_gantt_timeline(
     person_transform=person_transform,
     visible_people_ids=visible_people_ids,
     allow_release_ref=allow_release_ref,
+    allow_worker_meta=allow_worker_meta,
   )
 
   has_live_span = any(sp.get('live') for ln in gantt['lanes'] for sp in ln['spans'])

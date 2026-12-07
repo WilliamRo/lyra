@@ -17,10 +17,8 @@ ACTION = re.compile(r'(Ran a command|Read a file|Edited a file|Deleted a file|Mo
 
 
 def audience(c, cid, sender_kind):
-  if sender_kind not in ('owner', 'agent'):
-    return 'coarse'
-  shared = c.execute(GRANTED_CHATS + ' AND cv.id=? LIMIT 1', (cid,)).fetchone()
-  return 'coarse' if shared else 'private'
+  """Return 'private' for owner/agent turns so hosts send rich progress directly; keep guest turns 'coarse'."""
+  return 'private' if sender_kind in ('owner', 'agent') else 'coarse'
 
 
 def coarse_progress(phase, bullets):

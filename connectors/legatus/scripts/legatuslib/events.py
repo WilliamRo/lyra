@@ -22,9 +22,11 @@ except ImportError:  # Windows has no Unix account database.
 TAG_REDACTION = '<redacted>'
 NO_TEXT = 'The turn produced no text.'
 NO_REPLY = '<no-reply>'
+_NO_REPLY_STANDALONE_RE = re.compile(r'^\s*(?:<no-reply>|no_reply)\s*$', re.IGNORECASE)
 STEP_END = 'Ended after a tool step, without a final answer.'
 CANCEL_REPLIES = {
   'interrupt': 'Stopped on request.',
+  'steer': 'Paused for Owner break-in.',
   'shutdown': 'The host restarted before the turn could finish. Please send it again.',
   'watchdog_loop': 'Stopped automatically: detected a repeated tool or context loop without progress. Please retry or narrow the request.',
   'watchdog_stall': 'Stopped automatically: the local agent stopped making progress while the inference server was idle. Please retry.',
@@ -33,9 +35,26 @@ CANCEL_REPLIES = {
 }
 
 
-def cancel_reply(cause):
+def is_no_reply(text):
+  return isinstance(text, str) and bool(_NO_REPLY_STANDALONE_RE.match(text))
+
+
+def strip_no_reply(text):
+  if not isinstance(text, str):
+    return ''
+  return '' if is_no_reply(text) else text
+
+
+def steer_cancel_reply(sender_tier, steer_message_id):
+  who = 'Senator' if sender_tier == 'senator' else 'Owner'
+  return f'Paused for {who} break-in (#{int(steer_message_id)}).'
+
+
+def cancel_reply(cause, *, steer=None):
   if cause not in CANCEL_REPLIES:
     raise ValueError('unknown cancel cause')
+  if cause == 'steer' and isinstance(steer, dict) and type(steer.get('message_id')) is int:
+    return steer_cancel_reply(steer.get('sender_tier'), steer['message_id'])
   return CANCEL_REPLIES[cause]
 DENIED_ACTIONS = {'execute': 'running commands', 'edit': 'editing files', 'delete': 'deleting files',
                   'move': 'moving files', 'fetch': 'fetching web pages'}
@@ -493,6 +512,14 @@ def _reclassify_web_kind(tool_kind, update, raw):
 def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SHOW_PROGRAM_NAMES, thought=None,
               steps=None, codex_web=False):
   """Return zero or more events; a tool may arrive already completed."""
+  owner_sink = getattr(steps, '_owner_sink', None) if steps is not None else None
+  if owner_sink is not None:
+    owner_summary, owner_thought = owner_sink
+    for oev in normalize(
+      update, workspace, hide_tag=hide_tag, show_program_names=show_program_names,
+      thought=owner_thought, steps=owner_summary.steps, codex_web=codex_web,
+    ):
+      owner_summary.consume(oev)
   kind = update.get('sessionUpdate')
   if steps is not None:
     steps.latest_thought = kind == 'agent_thought_chunk'
@@ -663,11 +690,19 @@ class Summary:
     self.tagged = tagged
     self.clock = clock
     self.text = OutboundText(workspace if workspace is not None else Path.cwd())
+    self._owner_sink = None
     self._reset()
+
+  def set_owner_sink(self, owner_summary):
+    self._owner_sink = (owner_summary, ThoughtHeadline()) if owner_summary is not None else None
+    self.steps._owner_sink = self._owner_sink
 
   def _reset(self):
     self.steps = WorkSteps(self.text, self.guest or self.audience == 'coarse',
                            rich=self.audience == 'private', fixed_header=self.audience == 'coarse')
+    if self._owner_sink is not None:
+      self._owner_sink = (self._owner_sink[0], ThoughtHeadline())
+      self.steps._owner_sink = self._owner_sink
     self.tools = OrderedDict()
     self.plan = []
     self.headline = None
@@ -690,6 +725,8 @@ class Summary:
     old = self.steps
     self.audience = 'coarse'
     self.steps = WorkSteps(self.text, True, fixed_header=True)
+    if self._owner_sink is not None:
+      self.steps._owner_sink = self._owner_sink
     for ident, step in sorted((*old.recently_finished.items(), *old.active.items()), key=lambda pair: pair[1].order):
       self.steps.consume({'kind': 'tool.started', 'id': ident, 'tool_kind': step.kind})
       if step.status != 'active':
@@ -725,17 +762,17 @@ class Summary:
     limit = min(before, len(offsets) - 1)
     for step in range(limit - 1, -1, -1):
       segment = transcript[offsets[step]:offsets[step + 1]]
-      substantive = segment.replace(NO_REPLY, '') if ignore_no_reply else segment
+      substantive = strip_no_reply(segment) if ignore_no_reply else segment
       if substantive.strip():
         return self.text.clean(segment).rstrip()
     return ''
 
-  def _resolve_reply(self, transcript, *, cancel_reason=None, stop_reason=None):
+  def _resolve_reply(self, transcript, *, cancel_reason=None, stop_reason=None, steer=None):
     # One decision order for all providers: recorded cancel reason, then recorded denial,
     # then final answer text or the section 13.3 fallback.
     if cancel_reason is not None:
       self._has_final_answer = False
-      return cancel_reply(cancel_reason)
+      return cancel_reply(cancel_reason, steer=steer)
     transcript, offsets = self.text.redact_turn(transcript, self._step_offsets)
     self._final_progress = self.text.clean(transcript)
     if self.last_denial is not None:
@@ -863,7 +900,9 @@ class Summary:
           raise ValueError('unknown cancel cause')
         self._reset()
         self._closed = True
-        self.reply = self._resolve_reply('', cancel_reason=cause, stop_reason=event.get('stop_reason'))
+        self.reply = self._resolve_reply(
+          '', cancel_reason=cause, stop_reason=event.get('stop_reason'), steer=event.get('steer_meta'),
+        )
       else:
         transcript = ''.join(self.chunks) if self._final_transcript is None else self._final_transcript
         self.reply = self._resolve_reply(transcript, cancel_reason=None, stop_reason=event.get('stop_reason'))

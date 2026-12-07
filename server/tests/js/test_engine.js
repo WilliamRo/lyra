@@ -283,6 +283,7 @@
     var back = S.create(mem).view.load({ convIds: [3, 4, 5] });
     assert.eq(back.groupMentionsOnly, false);
     assert.deep(back.groupNotificationOverrides, { 3: 'mentions', 4: 'all' });
+    assert.eq(view.load({convIds: [3, 4], hasArchivedConvs: true}).groupNotificationOverrides[6], 'all');
     assert.deep(S.sanitizeView({ groupNotificationOverrides: ['all'] }).groupNotificationOverrides, {});
   });
 
@@ -3001,9 +3002,318 @@
     assert.ok(svg.indexOf('Open to live') !== -1);
     assert.ok(svg.indexOf('Demis') !== -1);
     assert.ok(svg.indexOf('15–16 Nov 2023 · UTC') !== -1);
-    assert.ok(svg.indexOf('Bars run from handoff to the agent') !== -1);
+    assert.ok(svg.indexOf('Bars run from handoff to reply') !== -1);
     assert.eq(svg.indexOf('href='), -1, 'no external href in exported SVG');
     assert.eq(svg.indexOf('url('), -1, 'no url() in exported SVG');
     assert.eq(svg.indexOf('var(--'), -1, 'resolved colors only in exported SVG');
+  });
+
+  test('task-gantt v2: collision solver, zoom/fromX axis, band2 markers, worker tooltip & SVG', function () {
+    var rootObj = typeof window !== 'undefined' ? window : globalThis;
+    var TG = rootObj.LyraTaskGantt;
+
+    // 1. Attachment #1059 & crowded verdict chips -> 5px pip fallback at 1x, unmasked at 6x zoom
+    var wTight = { start: 0, end: 3600, folds: [], is_live: false };
+    var axis1 = TG.buildFoldAxis(wTight, 700, { phone: false, utc: true, zoom: 1 });
+    var denseLane = {
+      id: 'review',
+      stage: 'review',
+      elapsed_sec: 1200,
+      people: [{ id: 2, display_name: 'QA', handle: 'qa', kind: 'agent' }],
+      spans: [
+        { id: 1, start: 800, end: 841, label: 'R1', verdict: 'changes_requested', actor_id: 2 },
+        { id: 2, start: 921, end: 1005, label: 'R2', verdict: 'approved', actor_id: 2 },
+        { id: 3, start: 1085, end: 1235, label: 'R3', actor_id: 2 },
+        { id: 4, start: 1800, end: 1841, label: 'R4', verdict: 'changes_requested', actor_id: 2 },
+        { id: 5, start: 2100, end: 2200, label: 'R5', actor_id: 2 },
+      ],
+      dots: [],
+    };
+    var lay1 = TG.computeLaneLayout(denseLane, axis1, { trackH: 36, subtrackH: 28, barH: 22 });
+    assert.eq(lay1.rowCount, 1);
+    // Chips placed as full chips must NEVER overlap any bar on the same row.
+    lay1.items.forEach(function (it) {
+      if (it.chip && it.chip.mode === 'chip') {
+        lay1.items.forEach(function (other) {
+          var overlap = it.chip.x < (other.barX + other.barW) && (it.chip.x + it.chip.w) > other.barX;
+          assert.eq(overlap, false, 'verdict chip overlapped bar ' + other.span.label);
+        });
+      }
+    });
+    // Priority: tightly sandwiched PASS bar degrades cleanly to 5px docked pip at 1x...
+    var tightItem2 = lay1.items.find(function (it) { return it.span.id === 2; });
+    assert.eq(tightItem2.chip.mode, 'pip');
+    assert.eq(tightItem2.chip.w, 5);
+    // ...and dense outside-right durations (41s, 1m 24s, 2m 30s) remain pairwise disjoint.
+    var outLbls = lay1.items.filter(function (it) { return it.lbl && it.lbl.mode === 'outside-right'; });
+    for (var li = 0; li < outLbls.length; li += 1) {
+      for (var lj = li + 1; lj < outLbls.length; lj += 1) {
+        var lo = outLbls[li].lbl.x < (outLbls[lj].lbl.x + outLbls[lj].lbl.w) &&
+          (outLbls[li].lbl.x + outLbls[li].lbl.w) > outLbls[lj].lbl.x;
+        assert.eq(lo, false, 'outside durations must never overlap');
+      }
+    }
+    // Zooming to 6x unmasks crowded chips cleanly.
+    var axis6 = TG.buildFoldAxis(wTight, 700 * 6, { phone: false, utc: true, zoom: 6 });
+    var lay6 = TG.computeLaneLayout(denseLane, axis6, { trackH: 36, subtrackH: 28, barH: 22 });
+    var zoomItem2 = lay6.items.find(function (it) { return it.span.id === 2; });
+    assert.eq(zoomItem2.chip.mode, 'chip');
+
+    // The queue-wait lead-in of the next span must never run under a verdict chip (review of a9451e75, P2).
+    var waitLane = {
+      id: 'review',
+      stage: 'review',
+      elapsed_sec: 400,
+      people: [{ id: 2, display_name: 'QA', handle: 'qa', kind: 'agent' }],
+      spans: [
+        { id: 20, start: 800, end: 900, label: 'R1', verdict: 'approved', actor_id: 2 },
+        { id: 21, start: 1200, end: 1300, wait_start: 900, label: 'R2', actor_id: 2 },
+      ],
+      dots: [],
+    };
+    var waitLay = TG.computeLaneLayout(waitLane, axis1, { trackH: 36, subtrackH: 28, barH: 22 });
+    waitLay.items.forEach(function (it) {
+      if (!it.chip || it.chip.mode !== 'chip') return;
+      waitLay.items.forEach(function (other) {
+        if (other.waitX == null || other.barX - other.waitX < 2) return;
+        var hit = it.chip.x < other.barX && (it.chip.x + it.chip.w) > other.waitX;
+        assert.eq(hit, false, 'verdict chip ran across a wait line of ' + other.span.label);
+      });
+    });
+
+    // Phone ruler: the overnight "+1 day" label never sits on a milestone pill (Quoc's check on a9451e75).
+    var pillOpen = { kind: 'open', at: 0, text: 'Open 23:00', anchorX: 21, pillX: 21, pillW: 78, row: 0 };
+    var foldNear = { x: 100, width: 16, dayLabel: '+1 day' };
+    var dayPos = TG.placePhoneFoldDay(foldNear, [pillOpen], false, [], 358, 50);
+    assert.ok(dayPos === null || dayPos.y > 22 || dayPos.x - 20 > pillOpen.pillX + pillOpen.pillW, 'label overlaps the Open pill');
+    var foldOver = { x: 30, width: 16, dayLabel: '+1 day' };
+    var dayOver = TG.placePhoneFoldDay(foldOver, [pillOpen], true, [], 358, 64);
+    assert.eq(dayOver, null, 'no free spot while two pill rows are in use');
+    var dayEdge = TG.placePhoneFoldDay({ x: 340, width: 16, dayLabel: '+12 days' }, [], false, [], 358, 50);
+    assert.ok(dayEdge.x + 24 <= 358, 'label clipped at the right edge');
+
+    // Overlapping spans split onto distinct subtracks cleanly.
+    var ovLay = TG.computeLaneLayout({
+      id: 'build',
+      stage: 'build',
+      elapsed_sec: 500,
+      people: [{ id: 1, display_name: 'Dev', kind: 'agent' }],
+      spans: [
+        { id: 10, start: 800, end: 1100, label: 'Dev' },
+        { id: 11, start: 900, end: 1200, label: 'Kimi' },
+      ],
+    }, axis1, { trackH: 36, subtrackH: 28, barH: 22 });
+    assert.eq(ovLay.rowCount, 2);
+    assert.ok(ovLay.laneH > 36);
+    assert.ok(ovLay.items[0].row !== ovLay.items[1].row);
+
+    // 2. Fold axis zoom uncompression, axis.fromX round-trip, computeMaxZoom & multi-day ticks
+    var tBase = 1700000000;
+    var wMulti = {
+      start: tBase,
+      end: tBase + 3 * 86400,
+      folds: [{ start: tBase + 1800, end: tBase + 1800 + 21480 }],
+      is_live: false,
+    };
+    var ax1 = TG.buildFoldAxis(wMulti, 760, { phone: false, utc: true, zoom: 1 });
+    var axZ = TG.buildFoldAxis(wMulti, 760 * 6, { phone: false, utc: true, zoom: 6 });
+    assert.eq(ax1.foldBoxes.length, 1);
+    assert.eq(ax1.foldBoxes[0].width, 26);
+    assert.ok(axZ.foldBoxes[0].width > 26 && axZ.foldBoxes[0].width <= 72);
+    var midFold = ax1.foldBoxes[0].x + ax1.foldBoxes[0].width / 2;
+    assert.ok(ax1.foldAtX(midFold) !== null);
+    assert.ok(ax1.foldAtX(ax1.padL + 1) === null);
+    [ax1.padL + 10, midFold, ax1.padL + ax1.usableW - 10].forEach(function (px) {
+      var rt = ax1.toX(ax1.fromX(px));
+      assert.ok(Math.abs(rt - px) <= 1.5, 'fromX round-trip failed at ' + px + ': ' + rt);
+    });
+    assert.ok(TG.computeMaxZoom(wMulti, 760) >= 1 && TG.computeMaxZoom(wMulti, 760) <= TG.MAX_ZOOM);
+
+    // Band 2 separates ruler ticks from fold labels (e.g. 5h 58m).
+    var mks = [
+      { kind: 'open', at: tBase, text: 'Open' },
+      { kind: 'gate', at: tBase + 3 * 86400 - 120, text: 'Gate' },
+      { kind: 'live', at: tBase + 3 * 86400, text: 'Live' },
+    ];
+    var mLay = TG.layoutMarkers(mks, ax1, 760);
+    var mOpen = mLay.find(function (m) { return m.kind === 'open'; });
+    var mGate = mLay.find(function (m) { return m.kind === 'gate'; });
+    var mLive = mLay.find(function (m) { return m.kind === 'live'; });
+    assert.ok(mOpen.pillX <= mOpen.anchorX + 1 && mOpen.pillX >= mOpen.anchorX - 1);
+    assert.ok(Math.abs((mLive.pillX + mLive.pillW) - mLive.anchorX) <= 1);
+    assert.eq(mGate.row, 1);
+    var band2 = TG.computeRulerBand2Layout(ax1, wMulti, mks, { utc: true });
+    assert.ok(band2.ticks.length >= 2);
+    assert.ok(band2.foldLabels.length >= 1);
+    band2.ticks.forEach(function (tk) {
+      band2.foldLabels.forEach(function (fl) {
+        assert.ok(Math.abs(tk.x - fl.x) >= 16, 'band2 tick overlapped fold label');
+      });
+    });
+
+    // 3. Worker tooltip formatting
+    assert.eq(
+      TG.formatWorkerTooltip({ display_name: 'Dev', kind: 'agent', provider: 'anthropic', model: 'sonnet-4', effort: 'high' }),
+      'Dev · Anthropic · sonnet-4 · effort high'
+    );
+    assert.eq(
+      TG.formatWorkerTooltip({ display_name: 'Dev', kind: 'agent', provider: 'openai', model: 'gpt-5.4' }),
+      'Dev · OpenAI · gpt-5.4'
+    );
+    assert.eq(
+      TG.formatWorkerTooltip({ display_name: 'William', kind: 'human', provider: 'anthropic', model: 'should-hide', effort: 'high' }),
+      'William'
+    );
+    assert.eq(
+      TG.formatWorkerTooltip({ display_name: 'William', kind: 'owner', provider: 'anthropic', model: 'should-hide' }),
+      'William'
+    );
+    assert.eq(TG.formatWorkerTooltip({ display_name: 'GuestView', kind: 'agent' }), 'GuestView');
+
+    // 4. Standalone SVG v2 multi-domain preset (writing + Done) + resolved concrete hexes + vector fallback
+    var svgW = TG.buildStandaloneSvgString({
+      task: { id: 210, project_id: 9, title: 'Paper Draft', conversation_id: 42 },
+      gantt: {
+        schema_version: 2,
+        view: {
+          preset: 'writing',
+          stage_labels: { intake: 'Topic', spec: 'Outline', build: 'Draft', review: 'Peer review', qa: 'Verify', release: 'Submit' },
+          has_release: false,
+        },
+        window: { start: tBase, end: tBase + 3600, folds: [], is_live: false, fold_min_sec: 3600 },
+        status_badge: { tone: 'done', text: 'Done' },
+        kpis: [
+          { key: 'open_to_done', label: 'Open to done', value_sec: 3600, idle_sec: 0, sub: 'Continuous flow' },
+          { key: 'creation_work', label: 'Draft time', value_sec: 600, sub: '1 turn' },
+        ],
+        markers: [{ kind: 'open', at: tBase, text: 'Open' }, { kind: 'done', at: tBase + 3600, text: 'Done' }],
+        lanes: [{
+          id: 'build',
+          stage: 'build',
+          label: 'Draft',
+          elapsed_sec: 600,
+          people: [{ id: 3, display_name: 'Ada Lovelace', handle: 'ada', kind: 'agent', provider: 'openai', model: 'gpt-5.4' }],
+          spans: [{ id: 1, start: tBase + 100, end: tBase + 700, label: 'Draft', actor_id: 3 }],
+          dots: [],
+        }],
+        footnote: null,
+        truncated: false,
+      },
+    }, { utc: true });
+    assert.ok(svgW.indexOf('Draft time') !== -1);
+    assert.ok(svgW.indexOf('>Draft<') !== -1);
+    assert.ok(svgW.indexOf('>Done') !== -1 || svgW.indexOf('· Done') !== -1);
+    assert.ok(svgW.indexOf('>AL<') !== -1, 'vector initials fallback rendered in SVG');
+    assert.ok(svgW.indexOf('>O<') !== -1, 'provider glyph fallback rendered in SVG');
+    assert.eq(svgW.indexOf('Shipped'), -1);
+    assert.eq(svgW.indexOf('light-dark('), -1);
+    assert.eq(svgW.indexOf('color-mix('), -1);
+    assert.eq(svgW.indexOf('var(--'), -1);
+    assert.eq(svgW.indexOf('href='), -1);
+    assert.eq(svgW.indexOf('url('), -1);
+  });
+
+  test('task-gantt Task #216: owner dot collision clearance across stacked subtracks and SVG paint order', function () {
+    var rootObj = typeof window !== 'undefined' ? window : globalThis;
+    var TG = rootObj.LyraTaskGantt;
+    var tBase = 1700000000;
+    var wTight = { start: tBase, end: tBase + 3600, folds: [], is_live: false };
+    var axis1 = TG.buildFoldAxis(wTight, 700, { phone: false, utc: true, zoom: 1 });
+    var dotAt = tBase + 1260;
+    var dotX = axis1.toX(dotAt);
+
+    // 1. Two-subtrack lane (laneH=64, dotCy=32, subtrack centers 18 and 46): BOTH rows clear the owner dot.
+    var twoLay = TG.computeLaneLayout({
+      id: 'intake',
+      stage: 'intake',
+      elapsed_sec: 500,
+      people: [{ id: 2, display_name: 'Gem', kind: 'agent' }],
+      spans: [
+        { id: 1, start: tBase + 800, end: tBase + 1200, label: 'I1', verdict: 'approved', actor_id: 2 },
+        { id: 2, start: tBase + 900, end: tBase + 1200, label: 'I2', verdict: 'approved', actor_id: 2 },
+      ],
+      dots: [{ at: dotAt, mid: 101 }],
+    }, axis1, { trackH: 36, subtrackH: 28, barH: 22 });
+    assert.eq(twoLay.rowCount, 2);
+    assert.eq(twoLay.laneH, 64);
+    assert.eq(twoLay.items[0].row, 0);
+    assert.eq(twoLay.items[1].row, 1);
+    twoLay.items.forEach(function (it) {
+      if (it.chip && it.chip.mode === 'chip') {
+        var hitsDot = it.chip.x < dotX + 5 && (it.chip.x + it.chip.w) > dotX - 5;
+        assert.eq(hitsDot, false, '2-subtrack row ' + it.row + ' chip overlapped owner dot');
+      }
+    });
+
+    // 2. Three-subtrack lane (laneH=92, dotCy=46, subtrack centers 18, 46, 74):
+    // middle row (row 1) clears dotX, while outer rows (0 & 2) remain unblocked on the right.
+    var threeLay = TG.computeLaneLayout({
+      id: 'intake',
+      stage: 'intake',
+      elapsed_sec: 500,
+      people: [{ id: 2, display_name: 'Gem', kind: 'agent' }],
+      spans: [
+        { id: 1, start: tBase + 800, end: tBase + 1200, label: 'I1', verdict: 'approved', actor_id: 2 },
+        { id: 2, start: tBase + 900, end: tBase + 1200, label: 'I2', verdict: 'approved', actor_id: 2 },
+        { id: 3, start: tBase + 950, end: tBase + 1200, label: 'I3', verdict: 'approved', actor_id: 2 },
+      ],
+      dots: [{ at: dotAt, mid: 101 }],
+    }, axis1, { trackH: 36, subtrackH: 28, barH: 22 });
+    assert.eq(threeLay.rowCount, 3);
+    assert.eq(threeLay.laneH, 92);
+    var r0 = threeLay.items.find(function (it) { return it.row === 0; });
+    var r1 = threeLay.items.find(function (it) { return it.row === 1; });
+    var r2 = threeLay.items.find(function (it) { return it.row === 2; });
+    assert.eq(r0.chip.mode, 'chip');
+    assert.eq(r0.chip.side, 'right');
+    assert.eq(r2.chip.mode, 'chip');
+    assert.eq(r2.chip.side, 'right');
+    if (r1.chip && r1.chip.mode === 'chip') {
+      assert.eq(r1.chip.x < dotX + 5 && (r1.chip.x + r1.chip.w) > dotX - 5, false, 'middle row chip overlapped owner dot');
+    }
+
+    // 3. Static export SVG paints tg-owner-dot AFTER overlapping subtrack bars, wait lines, and verdict chips.
+    var exportSvg = TG.buildStandaloneSvgString({
+      task: { id: 216, project_id: 1, title: 'Owner Dot Z-Order', conversation_id: 99 },
+      gantt: {
+        schema_version: 2,
+        view: {
+          preset: 'coding',
+          stage_labels: { intake: 'Intake' },
+          has_release: false,
+        },
+        window: { start: tBase, end: tBase + 3600, folds: [], is_live: false, fold_min_sec: 3600 },
+        status_badge: { tone: 'done', text: 'Done' },
+        kpis: [{ key: 'open_to_done', label: 'Open to done', value_sec: 3600 }],
+        markers: [{ kind: 'open', at: tBase, text: 'Open' }, { kind: 'done', at: tBase + 3600, text: 'Done' }],
+        lanes: [{
+          id: 'intake',
+          stage: 'intake',
+          label: 'Intake',
+          elapsed_sec: 1100,
+          people: [
+            { id: 2, display_name: 'Gem', handle: 'gem', kind: 'agent', provider: 'google', model: 'gemini-3.1-pro' },
+            { id: 1, display_name: 'Owner', handle: 'owner', kind: 'owner' },
+          ],
+          spans: [
+            { id: 1, start: tBase + 200, end: tBase + 1200, wait_start: tBase + 100, label: 'Kickoff 1', verdict: 'changes_requested', actor_id: 2 },
+            { id: 2, start: tBase + 300, end: tBase + 1100, wait_start: tBase + 220, label: 'Kickoff 2', verdict: 'approved', actor_id: 2 },
+            { id: 3, start: tBase + 400, end: tBase + 1000, label: 'Kickoff 3', actor_id: 2 },
+          ],
+          dots: [{ at: tBase + 700, mid: 216 }],
+        }],
+        footnote: null,
+        truncated: false,
+      },
+    }, { utc: true });
+    var dotPos = exportSvg.indexOf('class="tg-owner-dot"');
+    assert.ok(dotPos !== -1, 'exported SVG contains owner dot');
+    assert.ok(dotPos > exportSvg.lastIndexOf('class="tg-bar'), 'owner dot painted after bars');
+    assert.ok(dotPos > exportSvg.lastIndexOf('class="tg-wait-line"'), 'owner dot painted after wait lines');
+    assert.ok(dotPos > exportSvg.lastIndexOf('class="tg-chip'), 'owner dot painted after verdict chips');
+    assert.eq(exportSvg.indexOf('href='), -1);
+    assert.eq(exportSvg.indexOf('url('), -1);
+    assert.eq(exportSvg.indexOf('var(--'), -1);
+    assert.eq(exportSvg.indexOf('light-dark('), -1);
   });
 })(typeof window !== 'undefined' ? window : globalThis);

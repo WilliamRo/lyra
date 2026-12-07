@@ -459,6 +459,8 @@ class HumanDmAndMentionsTests(ServerCase):
       self.assertEqual(grp_b['unread_mention_count'], 1)
       self.assertEqual(grp_b['first_unread_mention_id'], mid1)
       self.assertIs(grp_b['last']['mentions_me'], True)
+      self.assertNotIn('mentions_owner', grp_b['last'])
+      self.assertNotIn('mentions_owner', payload)
 
       # Reading clears unread_mention_count and first_unread_mention_id.
       self.assertEqual(guest_b.call('POST', f'/api/v1/conversations/{proj_cid}/read', {'last_read_message_id': mid1})[0], 200)
@@ -511,9 +513,47 @@ class HumanDmAndMentionsTests(ServerCase):
                                    {'body': '**Answers:**\n- **Ok?**: Yes'})
       self.assertEqual(st_qrep, 200, qrep)
 
+  def test_guest_comment_mentions_are_personal_and_require_a_chat_grant(self):
+    owner = self.owner()
+    project = owner.call('POST', '/api/v1/projects', {'name': 'Guest comments'})[1]['project']
+    other = owner.call('POST', '/api/v1/projects', {'name': 'Other chat'})[1]['project']
+    cid = project['conversation_id']
+    guest = self.enroll_guest(owner, 'reader', project_ids=[project['id']])
+    outsider = self.enroll_guest(owner, 'other-reader', project_ids=[other['id']])
+    parent = owner.call('POST', f'/api/v1/conversations/{cid}/messages', {'body': 'Review this'})[1]['message']
+    with (guest.opener.open(self.base + '/api/v1/events', timeout=5) as stream,
+          outsider.opener.open(self.base + '/api/v1/events', timeout=5) as other_stream):
+      for target in (stream, other_stream):
+        self.assertEqual(next_non_heartbeat_frame(target), ('workspace', {}))
+      status, created = owner.call('POST', f"/api/v1/messages/{parent['id']}/comments",
+                                   {'quote_text': 'Review', 'body': 'Plain comment'})
+      self.assertEqual(status, 200, created)
+      tid = created['thread']['id']
+      status, reply = owner.call('POST', f'/api/v1/comments/{tid}/messages', {'body': '@reader please review'})
+      self.assertEqual(status, 200, reply)
+      def next_update(target):
+        for _ in range(8):
+          kind, payload = next_non_heartbeat_frame(target)
+          if kind != 'workspace':
+            return kind, payload
+        self.fail('No content update after workspace invalidations')
+
+      for item, op, mentioned in [(created, 'thread_created', False), (reply, 'message', True)]:
+        kind, payload = next_update(stream)
+        self.assertEqual((kind, payload['op'], payload['message_id']), ('comment', op, item['message']['id']))
+        self.assertIs(payload['mentions_me'], mentioned)
+        self.assertNotIn('mentions_owner', payload)
+      # A visible checkpoint follows both comment events. The other guest must see only that checkpoint.
+      probe = owner.call('POST', f"/api/v1/conversations/{other['conversation_id']}/messages", {'body': 'Next event'})[1]
+      kind, payload = next_update(other_stream)
+      self.assertEqual((kind, payload['id']), ('message', probe['message']['id']))
+      view = next(c for c in guest.call('GET', '/api/v1/conversations')[1]['conversations'] if c['id'] == cid)
+      self.assertEqual((view['unread_comment_count'], view['unread_comment_mention_count']), (2, 1))
+      self.assertNotIn('mentions_owner', view['last'])
+
   def test_v22_to_v23_migration_and_restart_persistence(self):
     self.assertIn('message_mentions', backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 28)
+    self.assertEqual(SCHEMA_VERSION, 30)
 
     data_dir = Path(tmpdir())
     try:

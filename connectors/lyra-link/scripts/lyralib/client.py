@@ -253,8 +253,25 @@ class Client:
     return self.request('POST', f'/api/v1/deliveries/{lease_id}/{outcome}',
                         {'reason': reason} if reason else {}, timeout=timeout)
 
-  def ack_batch(self, leases):
-    return self.request('POST', '/api/v1/deliveries/ack-batch', {'leases': leases})
+  def ack_batch(self, leases, *, anchor_lease_id=None, timeout=None):
+    payload = {'leases': leases}
+    if anchor_lease_id is not None:
+      payload['anchor_lease_id'] = anchor_lease_id
+    return self.request('POST', '/api/v1/deliveries/ack-batch', payload, timeout=timeout)
+
+  def control_wait(self, wait=25, cursor=None, *, timeout=None):
+    params = {'wait': int(wait)}
+    if cursor is not None:
+      params['cursor'] = cursor
+    return self.request('GET', '/api/v1/me/control/wait?' + urlencode(params),
+                        timeout=timeout if timeout is not None else int(wait) + 10, retries=0)
+
+  def steer_ack(self, request_id, status, note=None, *, timeout=None):
+    payload = {'request_id': request_id, 'status': status}
+    if note is not None:
+      payload['note'] = note
+    return self.request('POST', '/api/v1/me/steer/ack', payload,
+                        timeout=timeout or 10, retries=0 if timeout else 1)
 
   def upload_attachment(self, path, *, file=False):
     path = Path(path)
@@ -310,8 +327,10 @@ class Client:
                         {'body': body, 'mode': mode, 'client_msg_id': client_msg_id,
                          'attachment_ids': attachment_ids or []})
 
-  def progress(self, message_id, phase, summary=None, bullets=None, *, timeout=None, unless_done=False):
+  def progress(self, message_id, phase, summary=None, bullets=None, *, owner_progress=None, timeout=None, unless_done=False):
     payload = {'phase': phase, 'summary': summary, 'bullets': bullets}
+    if owner_progress is not None:
+      payload['owner_progress'] = owner_progress
     if unless_done:
       payload['unless_done'] = True
     return self.request('PUT', f'/api/v1/messages/{int(message_id)}/progress',

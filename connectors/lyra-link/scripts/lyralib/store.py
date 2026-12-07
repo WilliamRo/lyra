@@ -209,17 +209,40 @@ def ledger_read(h):
   return read_json(ledger_path(h), {}) or {}
 
 
+def _trim_ledger(led):
+  if len(led) > LEDGER_LIMIT:
+    for k in sorted(led, key=lambda k: led[k].get('ts', 0))[:len(led) - LEDGER_LIMIT]:
+      led.pop(k, None)
+
+
 def ledger_set(h, mid, **fields):
   led = ledger_read(h)
   rec = led.get(str(mid), {})
   rec.update(fields)
   rec['ts'] = time.time()
   led[str(mid)] = rec
-  if len(led) > LEDGER_LIMIT:
-    for k in sorted(led, key=lambda k: led[k].get('ts', 0))[:len(led) - LEDGER_LIMIT]:
-      led.pop(k, None)
+  _trim_ledger(led)
   write_json(ledger_path(h), led)
   return rec
+
+
+def ledger_set_many(h, updates):
+  """Persist multiple message ledger updates in a single atomic file write."""
+  if not updates:
+    return {}
+  led = ledger_read(h)
+  now = time.time()
+  written = {}
+  items = updates.items() if isinstance(updates, dict) else updates
+  for mid, fields in items:
+    rec = led.get(str(mid), {})
+    rec.update(fields)
+    rec['ts'] = now
+    led[str(mid)] = rec
+    written[str(mid)] = rec
+  _trim_ledger(led)
+  write_json(ledger_path(h), led)
+  return written
 
 
 def ledger_get(h, mid):

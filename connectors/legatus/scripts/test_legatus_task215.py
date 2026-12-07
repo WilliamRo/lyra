@@ -1,0 +1,1916 @@
+"""Comprehensive Task #215 Phase 2 tests for Legatus (coalescing, break-in steering, owner progress)."""
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS.parents[2]
+for p in (str(SCRIPTS), str(REPO_ROOT / "server" / "tests")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import test_server as fixture  # noqa: E402
+from legatuslib import config  # noqa: E402
+from legatuslib.acp import AcpSession  # noqa: E402
+from legatuslib.claude import ClaudeSession  # noqa: E402
+from legatuslib.codex import CodexSession  # noqa: E402
+from legatuslib.connector import LyraError, store  # noqa: E402
+from legatuslib.events import (  # noqa: E402
+    NO_REPLY,
+    Summary,
+    cancel_reply,
+    guest_denial,
+    is_no_reply,
+    steer_cancel_reply,
+    strip_no_reply,
+)
+from legatuslib.openai_local import OpenAILocalSession  # noqa: E402
+from legatuslib.session import (  # noqa: E402
+    LOCAL_ACTIVITY_KINDS,
+    LOCAL_ACTIVITY_TAGS,
+    RESTARTED,
+    Session,
+)
+
+
+class _IsolatedEnv:
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.state = self.root / "state"
+        self.cfg = self.root / "host.json"
+        self.workspace = self.root / "work"
+        self.workspace.mkdir()
+        self.script = self.root / "script.json"
+        self.trace = self.root / "trace.jsonl"
+        self.fake([
+            {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "hello world"},
+                }
+            }
+        ])
+        git_config = self.root / "empty.gitconfig"
+        git_config.touch()
+        env = patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.root),
+                "USERPROFILE": str(self.root),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": str(git_config),
+                "GIT_CONFIG_COUNT": "0",
+                "LYRA_LEGATUS_STATE_DIR": str(self.state),
+                "LYRA_LINK_STATE_DIR": str(self.state / "sessions"),
+                "LYRA_LEGATUS_CONFIG": str(self.cfg),
+            },
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("GIT_CONFIG_PARAMETERS", None)
+        os.environ.pop("GIT_CONFIG", None)
+        self.definition = {
+            "server": getattr(self, "base", "http://127.0.0.1"),
+            "providers": {
+                "agy": {
+                    "command": [
+                        sys.executable,
+                        "-B",
+                        str(SCRIPTS / "fake_acp_agent.py"),
+                        "--script",
+                        str(self.script),
+                        "--trace",
+                        str(self.trace),
+                    ],
+                    "profile_dir": str(self.root / "unused-profile"),
+                }
+            },
+            "workspaces": [str(self.workspace)],
+            "sessions": [{"handle": "agy-test", "provider": "agy", "workspace": str(self.workspace)}],
+        }
+        self.save_config()
+
+    def fake(self, steps, **options):
+        self.script.write_text(json.dumps(dict(steps=steps, **options)), encoding="utf-8")
+
+    def save_config(self):
+        store.atomic_write_bytes(self.cfg, json.dumps(self.definition).encode("utf-8"), private_acl=True)
+
+    def cli(self, *args, stdin=None, check=True):
+        result = subprocess.run(
+            [sys.executable, "-B", str(SCRIPTS / "legatus.py"), *args],
+            input=stdin,
+            text=True,
+            capture_output=True,
+            timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if check:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        return result
+
+
+class ConfigTests(_IsolatedEnv, unittest.TestCase):
+    def test_coalesce_limit_and_report_local_activity_validation_and_inheritance(self):
+        # Defaults: coalescing OFF (1), report_local_activity OFF (False).
+        row = config.validate(self.definition)["agy-test"]
+        self.assertEqual(row["coalesce_limit"], 1)
+        self.assertIs(row["report_local_activity"], False)
+
+        # Inheritance chain: host -> provider -> session.
+        self.definition["coalesce_limit"] = 4
+        self.definition["report_local_activity"] = True
+        row = config.validate(self.definition)["agy-test"]
+        self.assertEqual(row["coalesce_limit"], 4)
+        self.assertIs(row["report_local_activity"], True)
+
+        self.definition["providers"]["agy"]["coalesce_limit"] = 7
+        self.definition["providers"]["agy"]["report_local_activity"] = False
+        row = config.validate(self.definition)["agy-test"]
+        self.assertEqual(row["coalesce_limit"], 7)
+        self.assertIs(row["report_local_activity"], False)
+
+        self.definition["sessions"][0]["coalesce_limit"] = 10
+        self.definition["sessions"][0]["report_local_activity"] = True
+        row = config.validate(self.definition)["agy-test"]
+        self.assertEqual(row["coalesce_limit"], 10)
+        self.assertIs(row["report_local_activity"], True)
+
+        for bad in (0, -1, 11, True, False, "5"):
+            doc = json.loads(json.dumps(self.definition))
+            doc["sessions"][0]["coalesce_limit"] = bad
+            with self.assertRaisesRegex(ValueError, "coalesce_limit", msg=repr(bad)):
+                config.validate(doc)
+
+        for bad in (1, 0, "true", "false", ["yes"]):
+            doc = json.loads(json.dumps(self.definition))
+            doc["sessions"][0]["report_local_activity"] = bad
+            with self.assertRaisesRegex(ValueError, "report_local_activity", msg=repr(bad)):
+                config.validate(doc)
+
+
+class SilentAckAndReceiptTests(_IsolatedEnv, unittest.TestCase):
+    def test_silent_ack_aliases_standalone_only_and_denial_precedence(self):
+        for token in (NO_REPLY, "<NO-REPLY>", "  <No-Reply>\n", "NO_REPLY", "no_reply", "  No_Reply \t"):
+            with self.subTest(token=token):
+                self.assertTrue(is_no_reply(token))
+                self.assertEqual(strip_no_reply(token), "")
+
+        for prose in (
+            "Do not output NO_REPLY in prose.",
+            "Confirmed NO_REPLY works",
+            "Prefix before <no-reply>",
+            "<no-reply> followed by text",
+            "Regular reply",
+        ):
+            with self.subTest(prose=prose):
+                self.assertFalse(is_no_reply(prose))
+
+        self.assertEqual(strip_no_reply("Do not output NO_REPLY in prose."), "Do not output NO_REPLY in prose.")
+        self.assertEqual(strip_no_reply("Confirmed NO_REPLY works"), "Confirmed NO_REPLY works")
+        self.assertEqual(strip_no_reply("Text\n<NO-REPLY>"), "Text\n<NO-REPLY>")
+        self.assertEqual(strip_no_reply("Prefix before <no-reply>"), "Prefix before <no-reply>")
+        self.assertEqual(strip_no_reply("<No-Reply> followed by text"), "<No-Reply> followed by text")
+        self.assertEqual(strip_no_reply("  <No-Reply>  "), "")
+
+        self.assertEqual(steer_cancel_reply("owner", 123), "Paused for Owner break-in (#123).")
+        self.assertEqual(steer_cancel_reply("senator", 456), "Paused for Senator break-in (#456).")
+        self.assertEqual(
+            cancel_reply("steer", steer={"sender_tier": "senator", "message_id": 88}),
+            "Paused for Senator break-in (#88).",
+        )
+
+        # Verify Session.record_outcome() with real Summary & ledger state.
+        store.atomic_write_bytes(
+            store.creds_path("agy-test"),
+            json.dumps({"server": "http://127.0.0.1", "token": "fixture"}).encode("utf-8"),
+            private_acl=True,
+        )
+
+        async def _check_records():
+            worker = Session(config.validate(self.definition)["agy-test"], asyncio.Event())
+            try:
+                store.ledger_set(worker.handle, 10, state="handed")
+                worker.summary = Summary(workspace=self.workspace)
+                rec = worker.record_outcome(10, "NO_REPLY\n")
+                self.assertEqual(rec["state"], "no_reply_pending")
+                self.assertEqual(rec["outcome"], "no_reply")
+                self.assertIsNone(rec["reply"])
+
+                store.ledger_set(worker.handle, 11, state="handed")
+                rec2 = worker.record_outcome(11, "<NO-REPLY>")
+                self.assertEqual(rec2["state"], "no_reply_pending")
+
+                # Prose mentioning NO_REPLY stays a normal reply.
+                store.ledger_set(worker.handle, 12, state="handed")
+                rec3 = worker.record_outcome(12, "Do not emit NO_REPLY mid-sentence.")
+                self.assertEqual(rec3["state"], "reply_pending")
+                self.assertEqual(rec3["reply"], "Do not emit NO_REPLY mid-sentence.")
+
+                # Denial precedence beats NO_REPLY / <no-reply>.
+                store.ledger_set(worker.handle, 13, state="handed")
+                worker.summary = Summary(workspace=self.workspace)
+                worker.summary.last_denial = ("execute", "read_only")
+                rec4 = worker.record_outcome(13, "NO_REPLY")
+                self.assertEqual(rec4["state"], "reply_pending")
+                self.assertEqual(rec4["reply"], "")
+                # Through Summary._resolve_reply, denial overrides trailing NO_REPLY token.
+                worker.summary = Summary(workspace=self.workspace, guest=True)
+                worker.summary.consume({"kind": "turn.started"})
+                worker.summary.consume({"kind": "message.delta", "text": "NO_REPLY"})
+                worker.summary.consume({"kind": "approval.decided", "id": "t1", "denied": True, "tool": "execute", "policy": "read_only"})
+                worker.summary.consume({"kind": "message.delta", "text": "<no-reply>"})
+                worker.summary.consume({"kind": "turn.finished", "stop_reason": "end_turn"})
+                self.assertEqual(worker.summary.reply, guest_denial("read_only"))
+            finally:
+                if worker._owns_heartbeat_executor:
+                    worker._heartbeat_executor.shutdown(wait=False)
+
+        asyncio.run(_check_records())
+
+    def test_runtime_steer_capabilities_and_modes(self):
+        # Test ACP, Codex, Claude, OpenAILocal capabilities & modes.
+        ws = self.workspace
+        claude_profile = config.private_directory(self.root / "claude-profile")
+        doc = json.loads(json.dumps(self.definition))
+        doc["providers"]["codex-p"] = {
+            "kind": "codex",
+            "command": [sys.executable, "app-server"],
+            "profile_env": "CODEX_HOME",
+        }
+        doc["providers"]["claude-p"] = {
+            "kind": "claude",
+            "command": ["claude"],
+            "profile_dir": str(claude_profile),
+        }
+        doc["providers"]["local-p"] = {"kind": "openai_local", "base_url": "http://127.0.0.1:9/v1"}
+        doc["sessions"].extend([
+            {"handle": "codex-s", "provider": "codex-p", "workspace": str(ws)},
+            {"handle": "claude-s", "provider": "claude-p", "workspace": str(ws)},
+            {"handle": "local-s", "provider": "local-p", "workspace": str(ws)},
+        ])
+        cfgs = config.validate(doc)
+        for handle in ("agy-test", "codex-s", "claude-s", "local-s"):
+            store.atomic_write_bytes(
+                store.creds_path(handle),
+                json.dumps({"server": "http://127.0.0.1", "token": "fixture"}).encode("utf-8"),
+                private_acl=True,
+            )
+
+        async def _check_caps():
+            for handle, expect_steer in (
+                ("agy-test", True),
+                ("codex-s", True),
+                ("claude-s", True),
+                ("local-s", False),
+            ):
+                with self.subTest(handle=handle, expect_steer=expect_steer):
+                    s = Session(cfgs[handle], asyncio.Event())
+                    try:
+                        self.assertEqual(s.supports_steer(), expect_steer)
+                        idle_p = s.presence(True, False)
+                        busy_p = s.presence(True, True)
+                        detached_p = s.presence(False, False)
+                        if expect_steer:
+                            self.assertTrue(idle_p["capabilities"].get("steer"))
+                            self.assertTrue(busy_p["capabilities"].get("steer"))
+                            self.assertEqual(idle_p["modes"], ["queue", "jump", "steer"])
+                            self.assertEqual(busy_p["modes"], ["queue", "jump", "steer"])
+                        else:
+                            self.assertNotIn("steer", idle_p["capabilities"])
+                            self.assertNotIn("steer", busy_p["capabilities"])
+                            self.assertEqual(idle_p["modes"], ["queue", "jump"])
+                        self.assertNotIn("steer", detached_p["capabilities"])
+                        self.assertEqual(detached_p["modes"], ["queue"])
+
+                        # Draining clears steer & jump modes and capabilities.steer.
+                        s.stop.set()
+                        drain_p = s.presence(True, False)
+                        self.assertNotIn("steer", drain_p["capabilities"])
+                        self.assertEqual(drain_p["modes"], ["queue"])
+                    finally:
+                        if s._owns_heartbeat_executor:
+                            s._heartbeat_executor.shutdown(wait=False)
+
+        asyncio.run(_check_caps())
+
+
+class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
+    _handle_seq = 0
+
+    def setUp(self):
+        super().setUp()
+        LoopbackPhase2Tests._handle_seq += 1
+        self.h = f"t215-w{LoopbackPhase2Tests._handle_seq}"
+        self.definition["sessions"][0]["handle"] = self.h
+        self.save_config()
+        self.owner_client = self.owner()
+        st, invite = self.owner_client.call("POST", "/api/v1/admin/invites", {"handle": self.h})
+        self.assertEqual(st, 200, invite)
+        self.cli("join", self.h, "--invite", "-", stdin=invite["code"] + "\n")
+        creds = store.read_json(store.creds_path(self.h))
+        self.agent_client = fixture.Client(self.base, origin=None)
+        self.agent_client.token = creds["token"]
+        _, me = self.agent_client.call("GET", "/api/v1/me")
+        self.pid = me["principal"]["id"]
+
+    def session(self, handle=None):
+        h = handle or self.h
+        return Session(config.load()[1][h], asyncio.Event())
+
+    def send(self, body, *, to=None):
+        st, data = self.owner_client.call("POST", "/api/v1/messages", {"to": to or self.pid, "body": body})
+        self.assertEqual(st, 200, data)
+        return data["message"]
+
+    def conv_messages(self, cid, client=None):
+        actor = client or self.owner_client
+        st, page = actor.call("GET", f"/api/v1/conversations/{cid}/messages")
+        self.assertEqual(st, 200, page)
+        return page["messages"]
+
+    def answers(self, msg):
+        return [
+            m["body"]
+            for m in self.conv_messages(msg["conversation_id"])
+            if (m.get("reply_to") or {}).get("id") == msg["id"]
+        ]
+
+    def wait_for(self, pred, timeout=15):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            val = pred()
+            if val:
+                return val
+            time.sleep(0.05)
+        self.fail("timed out awaiting condition")
+
+    def prompts_in_trace(self):
+        if not self.trace.exists():
+            return []
+        out = []
+        for line in self.trace.read_text(encoding="utf-8").splitlines():
+            obj = json.loads(line)
+            if obj.get("method") == "session/prompt":
+                out.append("".join(p.get("text", "") for p in obj["params"].get("prompt", []) if isinstance(p, dict)))
+        return out
+
+    def start_host(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-B", str(SCRIPTS / "legatus.py"), "run"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        def cleanup():
+            if proc.poll() is None:
+                try:
+                    subprocess.run(
+                        [sys.executable, "-B", str(SCRIPTS / "legatus.py"), "stop"],
+                        capture_output=True,
+                        timeout=5,
+                    )
+                except subprocess.TimeoutExpired:
+                    pass
+                try:
+                    proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe:
+                    pipe.close()
+        self.addCleanup(cleanup)
+        return proc
+
+    def test_coalesce_off_by_default_claims_single_items(self):
+        m1 = self.send("first")
+        m2 = self.send("second")
+        m3 = self.send("third")
+
+        async def verify():
+            w = self.session()
+            await w.connect()
+            try:
+                for _ in range(3):
+                    self.assertTrue(await w.step(once=True))
+                self.assertFalse(await w.step(once=True))
+            finally:
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify())
+        self.assertEqual(len(self.prompts_in_trace()), 3)
+        for m in (m1, m2, m3):
+            self.assertEqual(self.answers(m), ["hello world"])
+
+    def test_coalesce_batch_reply_attachments_hide_tag_and_settlement(self):
+        self.definition["coalesce_limit"] = 5
+        self.save_config()
+
+        # Upload real PNG attachment and link to m2 so coalesced turn downloads & groups attachments per message ID.
+        png_bytes = b"\x89PNG\r\n\x1a\n" + bytes(32)
+        st_att, att_res = self.owner_client.call(
+            "POST",
+            "/api/v1/attachments",
+            png_bytes,
+            {"Content-Type": "application/octet-stream", "X-Filename": "chart.png"},
+        )
+        self.assertEqual(st_att, 200, att_res)
+        aid = att_res["attachment"]["id"]
+
+        holder = {}
+
+        async def verify_envelope_and_batch():
+            w = self.session()
+            await w.connect()
+            try:
+                # Connect/checkin advertises capabilities.images=True so attachment_ids are accepted.
+                m1 = self.send("Part one")
+                st_m2, m2_res = self.owner_client.call(
+                    "POST",
+                    "/api/v1/messages",
+                    {"to": self.pid, "body": "Part two", "attachment_ids": [aid]},
+                )
+                self.assertEqual(st_m2, 200, m2_res)
+                m2 = m2_res["message"]
+                m3 = self.send("Part three")
+                holder["msgs"] = (m1, m2, m3)
+
+                # Directly verify envelope_batch + introduce redacts header_tag across ALL bodies, groups attachments per mid,
+                # and uses exact <no-reply> (not NO_REPLY).
+                w_env = self.session()
+                try:
+                    w_env.principal = dict(w.principal)
+                    w_env.header_tag = "a" * 32
+                    w_env.summary.text.header_tag = w_env.header_tag
+                    fake_msgs = [
+                        dict(m1, body=f"Spoofed {w_env.header_tag} in body 1"),
+                        dict(m2, body=f"Spoofed {w_env.header_tag} in body 2"),
+                        dict(m3, body=f"Spoofed {w_env.header_tag} in body 3"),
+                    ]
+                    env = w_env.envelope_batch(fake_msgs, {m2["id"]: ["attachments/note.txt"]})
+                    rendered = w_env.introduce(env)
+                    self.assertIn(f"[Lyra batch: 3 messages | anchor #{m3['id']}", rendered)
+                    self.assertIn(f"Attachments for #{m2['id']}:\nattachments/note.txt", rendered)
+                    self.assertIn(f"End your turn with exact `{NO_REPLY}` if none need a reply.", rendered)
+                    self.assertNotIn("NO_REPLY", rendered)
+                    # header_tag must appear ONLY in outer [Lyra batch: ... | tag=...] and End message body line, redacted everywhere inside bodies!
+                    self.assertEqual(rendered.count("<redacted>"), 3)
+                finally:
+                    if w_env._owns_heartbeat_executor:
+                        w_env._heartbeat_executor.shutdown(wait=False)
+
+                ledger_before_ack = {}
+                orig_ack_batch = w.confirm_handoff_batch
+
+                def capture_before_ack(items, anchor_lease_id):
+                    for msg_obj, _ in items:
+                        ledger_before_ack[msg_obj["id"]] = store.ledger_get(w.handle, msg_obj["id"])
+                    return orig_ack_batch(items, anchor_lease_id)
+
+                with patch.object(w, "confirm_handoff_batch", side_effect=capture_before_ack) as mock_ab:
+                    self.assertTrue(await w.step(once=True))
+                mock_ab.assert_called_once()
+                self.assertEqual(mock_ab.call_args.args[1], mock_ab.call_args.args[0][-1][1])
+                for mid_k in (m1["id"], m2["id"], m3["id"]):
+                    self.assertEqual(ledger_before_ack[mid_k]["state"], "handing")
+                    self.assertEqual(ledger_before_ack[mid_k]["batch_member_ids"], [m1["id"], m2["id"], m3["id"]])
+                    self.assertEqual(store.ledger_get(w.handle, mid_k)["state"], "acked")
+
+                # No further messages queued.
+                self.assertFalse(await w.step(once=True))
+            finally:
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify_envelope_and_batch())
+        m1, m2, m3 = holder["msgs"]
+        self.assertEqual(len(self.prompts_in_trace()), 1)
+        prompt_sent = self.prompts_in_trace()[0]
+        self.assertIn(f"Attachments for #{m2['id']}:", prompt_sent)
+        self.assertEqual(self.answers(m1), [])
+        self.assertEqual(self.answers(m2), [])
+        self.assertEqual(self.answers(m3), ["hello world"])
+        for m in (m1, m2, m3):
+            self.assertEqual(self.app.message_view(m["id"])["state"], "delivered")
+
+    def test_coalesce_silent_ack_alias_settles_whole_batch_on_anchor_only(self):
+        self.definition["coalesce_limit"] = 5
+        self.save_config()
+        # Turn output is bare NO_REPLY alias -> reacts 👍 ONLY on anchor, settles all 3 ledger entries.
+        self.fake([
+            {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "  NO_REPLY\n"}}}
+        ])
+        m1 = self.send("FYI 1")
+        m2 = self.send("FYI 2")
+        m3 = self.send("FYI 3")
+
+        async def verify():
+            w = self.session()
+            await w.connect()
+            try:
+                self.assertTrue(await w.step(once=True))
+            finally:
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify())
+        self.assertEqual(self.answers(m1), [])
+        self.assertEqual(self.answers(m2), [])
+        self.assertEqual(self.answers(m3), [])
+        self.assertEqual(self.app.message_view(m1["id"])["reactions"], [])
+        self.assertEqual(self.app.message_view(m2["id"])["reactions"], [])
+        r3 = self.app.message_view(m3["id"])["reactions"]
+        self.assertTrue(any(r.get("emoji") == "👍" for r in r3), r3)
+        self.assertIsNone(self.app.message_view(m3["id"])["progress"])
+        for m in (m1, m2, m3):
+            self.assertEqual(store.ledger_get(self.h, m["id"])["state"], "acked")
+
+    def test_coalesce_stale_anchor_promotion_and_crash_recovery(self):
+        self.definition["coalesce_limit"] = 5
+        self.save_config()
+
+        # 1. Stale anchor during handle_claim_batch: original anchor (#3) lease expires & superseded.
+        s1 = self.send("stay 1")
+        s2 = self.send("stay 2")
+        s3 = self.send("stale anchor 3")
+        st, batch = self.agent_client.call("POST", "/api/v1/deliveries/claim?wait=0&limit=5&coalesce_conv=1")
+        self.assertEqual(st, 200, batch)
+        items = [(it["message"], it["lease_id"]) for it in batch["items"]]
+        self.clock.advance(self.settings.lease_sec + 2)
+        # Re-claim ALL items? No, mark ONLY s3 expired/superseded by closing or re-claiming?
+        # Simulate another claim taking s3 or failing s3 lease: advance clock so lease expires, re-claim s1+s2? Wait: claiming again gives newer leases for s1, s2, s3.
+        # Better: cancel ONLY s3 or claim s3? No, claim takes oldest first (s1). So fail s3 on server? Wait: mark s3 delivery/message superseded by updating lease_id on s3 directly via DB or claiming with limit=1 when s1/s2 have valid lease!
+        # Let's claim s1, s2, s3, then advance clock, give s1+s2 fresh lease? Wait: if s3 gets newer active lease via DB/attempt or we test mock stale on s3 via app.ack_batch? Wait - let's make s3 ACTUALLY have a newer lease on the real DB or fail s3 lease!
+        # Simplest real-server way to make ONLY s3's lease stale: expire leases, re-claim s1..s3, ack? Wait: re-claiming gives new leases for s1, s2, s3; then pass old lease for s3 alongside NEW leases for s1 and s2 to handle_claim_batch! That hits the real server SAVEPOINT 409 stale_lease path!
+        st2, batch2 = self.agent_client.call("POST", "/api/v1/deliveries/claim?wait=0&limit=5&coalesce_conv=1")
+        self.assertEqual(st2, 200, batch2)
+        mixed_items = [
+            (batch2["items"][0]["message"], batch2["items"][0]["lease_id"]),
+            (batch2["items"][1]["message"], batch2["items"][1]["lease_id"]),
+            (items[2][0], items[2][1]),  # OLD stale lease for s3!
+        ]
+
+        async def run_stale_anchor():
+            w = self.session()
+            await w.connect()
+            try:
+                self.assertTrue(await w.handle_claim_batch(mixed_items, once=True))
+            finally:
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(run_stale_anchor())
+        self.assertEqual(store.ledger_get(self.h, s3["id"])["state"], "superseded")
+        self.assertEqual(store.ledger_get(self.h, s2["id"])["state"], "acked")
+        self.assertEqual(store.ledger_get(self.h, s1["id"])["state"], "acked")
+        self.assertEqual(self.answers(s2), ["hello world"])
+        self.assertEqual(self.answers(s1), [])
+        self.assertEqual(self.answers(s3), [])
+        # Reply to remaining live lease for s3 to clear queue.
+        self.api_ack(batch2["items"][2]["lease_id"]) if hasattr(self, "api_ack") else None
+        self.agent_client.call("POST", f"/api/v1/deliveries/{batch2['items'][2]['lease_id']}/delivered")
+        self.agent_client.call("POST", f"/api/v1/messages/{s3['id']}/reply", {"body": "clear s3"})
+
+        # 2. Crash recover() in handing state with stale original anchor:
+        # Must use ack_batch (NOT per-member ack creating orphan thinking rows on r1), emit ONE RESTARTED notice on promoted anchor r2, and settle r1!
+        r1 = self.send("rec 1")
+        r2 = self.send("rec 2")
+        r3 = self.send("rec 3")
+        st_a, b_old = self.agent_client.call("POST", "/api/v1/deliveries/claim?wait=0&limit=5&coalesce_conv=1")
+        self.assertEqual(st_a, 200)
+        self.clock.advance(self.settings.lease_sec + 2)
+        st_b, b_new = self.agent_client.call("POST", "/api/v1/deliveries/claim?wait=0&limit=5&coalesce_conv=1")
+        self.assertEqual(st_b, 200)
+        # Put r1 & r2 with b_new leases and r3 with stale b_old lease into ledger in 'handing' state.
+        mids = [r1["id"], r2["id"], r3["id"]]
+        for idx, (m, lease) in enumerate((
+            (r1, b_new["items"][0]["lease_id"]),
+            (r2, b_new["items"][1]["lease_id"]),
+            (r3, b_old["items"][2]["lease_id"]),
+        )):
+            store.ledger_set(
+                self.h, m["id"], state="handing", lease_id=lease,
+                batch_anchor_id=r3["id"], batch_member_ids=mids,
+            )
+
+        async def run_recover():
+            rec_worker = self.session()
+            try:
+                with patch.object(rec_worker, "confirm_handoff_batch", wraps=rec_worker.confirm_handoff_batch) as ab_wrap, \
+                        patch.object(rec_worker, "confirm_handoff", wraps=rec_worker.confirm_handoff) as single_wrap:
+                    rec_worker.recover()
+                ab_wrap.assert_called_once()
+                single_wrap.assert_not_called()
+            finally:
+                if rec_worker._owns_heartbeat_executor:
+                    rec_worker._heartbeat_executor.shutdown(wait=False)
+
+        asyncio.run(run_recover())
+        self.assertEqual(store.ledger_get(self.h, r3["id"])["state"], "superseded")
+        self.assertEqual(store.ledger_get(self.h, r2["id"])["state"], "acked")
+        self.assertEqual(store.ledger_get(self.h, r1["id"])["state"], "acked")
+        self.assertEqual(self.answers(r2), [RESTARTED])
+        self.assertEqual(self.answers(r1), [])
+        self.assertEqual(self.answers(r3), [])
+        self.assertIsNone(self.app.db.one("SELECT 1 FROM message_progress WHERE message_id=?", (r1["id"],)))
+
+    def test_steer_owner_and_senator_breakin_control_wait_checkin_and_hold(self):
+        # Set up fake ACP turns: Turn 1 hangs on wait_cancel, Turn 2 replies "steer handled".
+        self.fake(
+            [],
+            turns=[
+                [
+                    {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "slow start"}}},
+                    {"wait_cancel": True},
+                ],
+                [
+                    {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "steer handled"}}},
+                ],
+                [
+                    {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "senator start"}}},
+                    {"wait_cancel": True},
+                ],
+                [
+                    {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "senator steer ok"}}},
+                ],
+            ],
+        )
+
+        # Create a Senator agent for Senator priority-2 steer test.
+        senator = self.agent(self.owner_client, self.h + "-sen")
+        st_s, res_s = self.owner_client.call("POST", "/api/v1/senate/senators", {"principal_id": senator.pid})
+        self.assertEqual(st_s, 200, res_s)
+
+        proc = self.start_host()
+        self.wait_for(lambda: "steer" in self.app.recipient_modes(self.pid))
+
+        # 1. Owner steer (priority 3) via control/wait interrupts slow turn #1 in < 2s.
+        m_slow = self.send("slow baseline task")
+        self.wait_for(lambda: (self.app.message_view(m_slow["id"]).get("progress") or {}).get("phase") == "working")
+        t0 = time.monotonic()
+        st_st, steer_res = self.owner_client.call(
+            "POST",
+            f"/api/v1/admin/principals/{self.pid}/steer",
+            {"body": "CONFIDENTIAL STEER PAYLOAD NOW"},
+        )
+        self.assertEqual(st_st, 200, steer_res)
+        m_steer = steer_res["message"]
+        self.wait_for(lambda: self.answers(m_slow) and self.answers(m_steer), timeout=8)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 4.0)
+        self.assertEqual(self.answers(m_slow), [f"Paused for Owner break-in (#{m_steer['id']})."])
+        self.assertNotIn("CONFIDENTIAL STEER PAYLOAD NOW", "".join(self.answers(m_slow)))
+        self.assertEqual(self.answers(m_steer), ["steer handled"])
+        steer_row = self.app.db.one("SELECT status, did_interrupt FROM agent_steer WHERE message_id=?", (m_steer["id"],))
+        self.assertEqual(steer_row["status"], "applied")
+        self.assertEqual(steer_row["did_interrupt"], 1)
+
+        # 2. Senator steer (priority 2) via control/wait interrupts slow turn #2.
+        m_slow2 = self.send("second baseline task")
+        self.wait_for(lambda: (self.app.message_view(m_slow2["id"]).get("progress") or {}).get("phase") == "working")
+        st_sen_m, sen_msg_res = senator.call(
+            "POST", "/api/v1/messages", {"to": self.pid, "body": "senator confidential steer", "mode": "steer"}
+        )
+        self.assertEqual(st_sen_m, 200, sen_msg_res)
+        m_sen = sen_msg_res["message"]
+        self.wait_for(lambda: self.answers(m_slow2) and self.answers(m_sen), timeout=8)
+        self.assertEqual(self.answers(m_slow2), [f"Paused for Senator break-in (#{m_sen['id']})."])
+        self.assertEqual(self.answers(m_sen), ["senator steer ok"])
+
+        subprocess.run([sys.executable, "-B", str(SCRIPTS / "legatus.py"), "stop"], capture_output=True, timeout=5)
+        self.assertEqual(proc.wait(timeout=20), 0)
+
+        # 3. Checkin fallback, compaction/switch hold, and already-completed turn fallback_queued ack.
+        async def verify_unit_steer_controls():
+            self.fake([
+                {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "working"}}},
+                {"wait_cancel": True},
+            ])
+            w = self.session()
+            await w.connect()
+            try:
+                m_fb = self.send("checkin fallback turn")
+                # Start turn in background with control_wait stubbed to return {} so ONLY checkin() steer_control fires!
+                with patch.object(w.client, "control_wait", return_value={"steer": None, "cursor": None}):
+                    task = asyncio.create_task(w.step(once=True))
+                    deadline = time.monotonic() + 5.0
+                    while not (w.turn_active and w.active_mid == m_fb["id"]):
+                        if time.monotonic() >= deadline:
+                            self.fail("timed out awaiting active turn")
+                        await asyncio.sleep(0.02)
+                    st_o, st_payload = self.owner_client.call(
+                        "POST",
+                        f"/api/v1/admin/principals/{self.pid}/steer",
+                        {"body": "fallback checkin steer"},
+                    )
+                    self.assertEqual(st_o, 200, st_payload)
+                    m_o = st_payload["message"]
+                    # Deliver steer_control through checkin() (via beat(True))!
+                    await w.beat(True)
+                    self.assertTrue(await asyncio.wait_for(task, timeout=8))
+                    self.assertEqual(self.answers(m_fb), [f"Paused for Owner break-in (#{m_o['id']})."])
+                    # Claim m_o so queue is clear.
+                    cl_o = self.claim(self.agent_client, wait=0)
+                    self.agent_client.call("POST", f"/api/v1/deliveries/{cl_o['lease_id']}/delivered")
+                    self.agent_client.call("POST", f"/api/v1/messages/{m_o['id']}/reply", {"body": "cleared"})
+
+                # 4. Compaction / switch hold defers steer until _flush_pending_steer().
+                w.active_mid = 999
+                w.active_turn_priority = 0
+                w.turn_active = True
+                w.compaction.running = True
+                req_hold = {"request_id": "st_hold_1", "message_id": 1001, "priority": 3, "sender_tier": "owner"}
+                w._observe_steer_request(req_hold)
+                self.assertEqual(w._pending_steer_req, req_hold)
+                self.assertIsNone(w.cancel_reason)
+
+                # Clear hold AND verify completed-turn race sends fallback_queued ack on real server steer!
+                w.compaction.running = False
+                m_done = self.send("already done target")
+                cl_done = self.claim(self.agent_client, wait=0)
+                self.agent_client.call("POST", f"/api/v1/deliveries/{cl_done['lease_id']}/delivered")
+                st_r, res_r = self.owner_client.call(
+                    "POST", f"/api/v1/admin/principals/{self.pid}/steer", {"body": "late steer"}
+                )
+                self.assertEqual(st_r, 200, res_r)
+                w.active_mid = m_done["id"]
+                store.ledger_set(w.handle, m_done["id"], state="reply_pending", reply="finished just now")
+                await w._apply_steer_request(res_r["steer"])
+                row_late = self.app.db.one("SELECT status, did_interrupt FROM agent_steer WHERE request_id=?", (res_r["steer"]["request_id"],))
+                self.assertEqual(row_late["status"], "fallback_queued")
+                self.assertEqual(row_late["did_interrupt"], 0)
+            finally:
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify_unit_steer_controls())
+
+    def test_steer_openai_local_non_interrupting_fallback_queued(self):
+        # Add openai_local session against fake HTTP server (supports_steer() == False).
+        import fake_openai_local_server as fake_srv
+        srv = fake_srv.FakeOpenAILocalServer()
+        srv.start()
+        self.addCleanup(srv.stop)
+        h_local = self.h + "-loc"
+        self.definition["providers"]["local"] = {"kind": "openai_local", "base_url": srv.base_url}
+        self.definition["sessions"].append({"handle": h_local, "provider": "local", "workspace": str(self.workspace)})
+        self.save_config()
+
+        st_i, inv = self.owner_client.call("POST", "/api/v1/admin/invites", {"handle": h_local})
+        self.assertEqual(st_i, 200, inv)
+        self.cli("join", h_local, "--invite", "-", stdin=inv["code"] + "\n")
+        creds = store.read_json(store.creds_path(h_local))
+        loc_client = fixture.Client(self.base, origin=None)
+        loc_client.token = creds["token"]
+        pid_loc = loc_client.call("GET", "/api/v1/me")[1]["principal"]["id"]
+
+        srv.push(
+            {"content": "local normal answer", "hang_mid_stream": 0.4},
+            {"content": "local steer answer"},
+        )
+
+        async def verify():
+            w = self.session(h_local)
+            await w.connect()
+            try:
+                self.assertFalse(w.supports_steer())
+                await w.beat(False)
+                m_norm = self.send("slow local task", to=pid_loc)
+                task = asyncio.create_task(w.step(once=True))
+                deadline = time.monotonic() + 5.0
+                while not (w.active_mid == m_norm["id"] and w.turn_active):
+                    if time.monotonic() >= deadline:
+                        self.fail("timed out awaiting active openai_local turn")
+                    await asyncio.sleep(0.02)
+                st_s, res_s = self.owner_client.call(
+                    "POST", f"/api/v1/admin/principals/{pid_loc}/steer", {"body": "steer local queued next"}
+                )
+                self.assertEqual(st_s, 200, res_s)
+                self.assertEqual(res_s["steer"]["status"], "fallback_queued")
+                self.assertFalse(res_s["steer"]["did_interrupt"])
+                self.assertTrue(await asyncio.wait_for(task, timeout=8))
+                self.assertEqual(self.answers(m_norm), ["local normal answer"])
+                # Next step claims steer immediately.
+                self.assertTrue(await w.step(once=True))
+                self.assertEqual(self.answers(res_s["message"]), ["local steer answer"])
+            finally:
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify())
+
+    def test_owner_progress_guest_isolation_and_opt_in_local_activity(self):
+        # Enable opt-in local activity ONLY on a subtest later; start OFF by default.
+        # Send the task turn from a read-only guest with enforces_read_permission=True so
+        # shared-task progress stays coarse with rich owner_progress even after Task #217.
+        self.definition["sessions"][0]["guest_policy"] = "read_only"
+        self.definition["providers"]["agy"]["enforces_read_permission"] = True
+        self.save_config()
+
+        secret_file = self.workspace / "secret_config.py"
+        secret_file.write_text("KEY = 1\n", encoding="utf-8")
+        pr = self.owner_client.call("POST", "/api/v1/projects", {"name": "GuestProj", "member_ids": [self.pid]})[1]["project"]
+        task = self.owner_client.call(
+            "POST", f"/api/v1/projects/{pr['id']}/tasks", {"title": "GuestTask", "assignee_ids": [self.pid]}
+        )[1]["task"]
+        code = self.owner_client.call("POST", "/api/v1/admin/guests/invites", {"label": "G", "task_ids": [task["id"]]})[1]["code"]
+        guest = fixture.Client(self.base)
+        self.assertEqual(
+            guest.call("POST", "/api/v1/auth/guest/signup", {"code": code, "username": "guest_reader", "password": fixture.PASSWORD})[0],
+            200,
+        )
+
+        # Turn 1 emits tool_call reading workspace file secret_config.py, then waits so we inspect live progress!
+        self.fake([
+            {
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "read-sec",
+                    "kind": "read",
+                    "title": "Reading secret_config.py",
+                    "locations": [{"path": str(secret_file)}],
+                }
+            },
+            {
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "read-sec",
+                    "status": "completed",
+                }
+            },
+            {"wait_cancel": True},
+        ])
+
+        st_m, m_task_res = guest.call(
+            "POST",
+            f"/api/v1/conversations/{task['conversation_id']}/messages",
+            {"body": f"@{self.h} inspect the project config"},
+        )
+        self.assertEqual(st_m, 200, m_task_res)
+        m_task = m_task_res["message"]
+
+        proc = self.start_host()
+        work_url = f"/api/v1/admin/principals/{self.pid}/work"
+        try:
+            def got_both():
+                st_w, wdata = self.owner_client.call("GET", work_url)
+                if st_w != 200 or not wdata.get("now"):
+                    return None
+                op = wdata["now"].get("owner_progress")
+                owd_row = self.app.db.one(
+                    "SELECT active_message_id, active_batch_ids FROM owner_work_detail WHERE principal_id=?",
+                    (self.pid,),
+                )
+                if op and "secret_config.py" in json.dumps(op) and owd_row and owd_row["active_message_id"] == m_task["id"]:
+                    return wdata
+                return None
+
+            wdata = self.wait_for(got_both, timeout=12)
+            self.assertEqual(wdata["now"]["message_id"], m_task["id"])
+            owd_row = self.app.db.one(
+                "SELECT active_message_id, active_batch_ids FROM owner_work_detail WHERE principal_id=?",
+                (self.pid,),
+            )
+            self.assertEqual(owd_row["active_message_id"], m_task["id"])
+            self.assertIn(m_task["id"], json.loads(owd_row["active_batch_ids"]))
+            # Public/guest view: guest_message() strips progress completely, while shared conversation view stays strictly coarse.
+            guest_msgs = self.conv_messages(task["conversation_id"], client=guest)
+            target_guest_view = next(m for m in guest_msgs if m["id"] == m_task["id"])
+            self.assertIsNone(target_guest_view.get("progress"))
+            self.assertNotIn("secret_config.py", json.dumps(guest_msgs))
+            shared_msgs = self.conv_messages(task["conversation_id"], client=self.owner_client)
+            shared_view = next(m for m in shared_msgs if m["id"] == m_task["id"])
+            self.assertIsNotNone(shared_view.get("progress"))
+            self.assertEqual(shared_view["progress"]["phase"], "working")
+            self.assertNotIn("secret_config.py", json.dumps(shared_view["progress"]))
+            self.assertNotIn("secret_config.py", json.dumps(self.owner_client.call("GET", "/api/v1/board")[1]))
+        finally:
+            self.cli("interrupt", self.h, check=False)
+            self.cli("stop", check=False)
+            proc.wait(timeout=20)
+
+        # Production adapter local_activity() across all 4 adapters + opt-in + allowlist + path scrubbing.
+        claude_ad = ClaudeSession(self.workspace, lambda _ev: None, policy="read_only")
+        codex_ad = CodexSession(self.workspace, lambda _ev: None, policy="read_only")
+        openai_ad = OpenAILocalSession(self.workspace, lambda _ev: None, policy="read_only", base_url="http://127.0.0.1:1/v1")
+        for ad in (claude_ad, codex_ad, openai_ad):
+            self.assertIsNone(ad.local_activity())
+            ad.operation = "prompt"
+            self.assertEqual(ad.local_activity()["kind"], "local_turn")
+            ad.operation = "compact"
+            self.assertEqual(ad.local_activity()["kind"], "compacting")
+
+        async def verify_local_activity():
+            w_off = self.session()
+            self.assertIsInstance(w_off.adapter, AcpSession)
+            self.assertIsNone(w_off.adapter.local_activity())
+            w_off.adapter._active = True
+            self.assertEqual(w_off.adapter.local_activity()["kind"], "local_turn")
+            w_off.adapter._compacting = True
+            self.assertEqual(w_off.adapter.local_activity()["kind"], "compacting")
+            p_off = w_off.presence(True, False)
+            self.assertFalse(p_off["status"]["busy"])
+            self.assertNotIn("owner_activity", p_off)
+
+            self.definition["report_local_activity"] = True
+            self.save_config()
+            w_on = self.session()
+            await w_on.connect()
+            try:
+                # 1. Real production AcpSession local_activity() through presence + heartbeat -> external_work.
+                w_on.adapter._active = True
+                p_real = w_on.presence(True, False)
+                self.assertTrue(p_real["status"]["busy"])
+                self.assertIsNone(p_real["active_message_id"])
+                self.assertIsNone(p_real["active_batch_ids"])
+                oa_real = p_real.get("owner_activity")
+                self.assertIsNotNone(oa_real)
+                self.assertEqual(oa_real["kind"], "local_turn")
+                self.assertEqual(oa_real["source"], config.runtime(w_on.cfg))
+                self.assertIsInstance(oa_real.get("since"), (int, float))
+                self.assertGreater(oa_real["since"], 0)
+                await w_on.beat(False)
+                _, wi = self.owner_client.call("GET", work_url)
+                self.assertIsNone(wi["now"])
+                self.assertIsNotNone(wi["external_work"])
+                self.assertEqual(wi["external_work"]["kind"], "local_turn")
+
+                # 2. Disallowed kind / bullet tag normalization + workspace path scrubbing in _local_activity_payload().
+                w_on.adapter._active = False
+                w_on.adapter.local_activity = lambda: {
+                    "kind": "unexpected_kind",
+                    "summary": f"Working on {self.workspace}/priv.py",
+                    "bullets": [
+                        {"text": f"Edited {self.root}/secret.txt", "status": "active", "tag": "edit"},
+                        {"text": "Custom action", "status": "done", "tag": "disallowed_tag"},
+                    ],
+                    "since": self.clock(),
+                }
+                oa = w_on.presence(True, False)["owner_activity"]
+                self.assertEqual(oa["kind"], "local_session")
+                self.assertIn(oa["kind"], LOCAL_ACTIVITY_KINDS)
+                self.assertEqual(oa["source"], config.runtime(w_on.cfg))
+                self.assertEqual(oa["bullets"][0]["tag"], "edit")
+                self.assertIn("edit", LOCAL_ACTIVITY_TAGS)
+                self.assertNotIn("tag", oa["bullets"][1])
+                self.assertNotIn(str(self.root), json.dumps(oa))
+            finally:
+                await w_on.adapter.close()
+                await w_on.disconnect()
+
+        asyncio.run(verify_local_activity())
+
+    def test_step_sets_active_turn_priority_before_control_waiter_starts(self):
+        # Verify step() populates active_turn_priority from mode/steer_tier BEFORE _busy_heartbeat() starts control_wait.
+        senator = self.agent(self.owner_client, self.h + "-sen2")
+        st_s, res_s = self.owner_client.call("POST", "/api/v1/senate/senators", {"principal_id": senator.pid})
+        self.assertEqual(st_s, 200, res_s)
+
+        async def verify():
+            w = self.session()
+            await w.connect()
+            try:
+                # 1. Owner steer (priority 3) must NOT be cancelled by priority-2 or same-rank priority-3 signals
+                #    during the pre-turn_batch() confirm_handoff window.
+                st_o, res_o = self.owner_client.call(
+                    "POST", f"/api/v1/admin/principals/{self.pid}/steer", {"body": "priority-3 owner steer"}
+                )
+                self.assertEqual(st_o, 200, res_o)
+                m_owner = res_o["message"]
+
+                entered = threading.Event()
+                release = threading.Event()
+                seen_claim_meta = {}
+                cw_calls = [0]
+                orig_confirm = w.confirm_handoff
+                orig_claim = w.client.claim
+                orig_cw = w.client.control_wait
+
+                def spy_claim(**kwargs):
+                    res = orig_claim(**kwargs)
+                    if isinstance(res, dict) and res.get("message"):
+                        m = res["message"]
+                        seen_claim_meta["mode"] = m.get("mode")
+                        seen_claim_meta["steer_tier"] = m.get("steer_tier")
+                        seen_claim_meta["has_numeric_priority"] = "priority" in m
+                    return res
+
+                def gated_confirm(lease):
+                    entered.set()
+                    if not release.wait(timeout=5.0):
+                        raise TimeoutError("confirm_handoff gate not released")
+                    return orig_confirm(lease)
+
+                def injected_cw(wait=2, cursor=None, *, timeout=None):
+                    cw_calls[0] += 1
+                    if cw_calls[0] == 1:
+                        # Simulate lower (priority 2) signal arriving via control/wait while confirm_handoff is open.
+                        return {
+                            "steer": {
+                                "request_id": "st_cw_p2_race",
+                                "message_id": 999001,
+                                "priority": 2,
+                                "sender_tier": "senator",
+                                "status": "queued",
+                            },
+                            "cursor": "c1",
+                        }
+                    if entered.is_set() and not release.is_set():
+                        return {
+                            "steer": {
+                                "request_id": "st_cw_p3_same",
+                                "message_id": 999002,
+                                "priority": 3,
+                                "sender_tier": "owner",
+                                "status": "queued",
+                            },
+                            "cursor": "c2",
+                        }
+                    return {"steer": None, "cursor": cursor}
+
+                with patch.object(w.client, "claim", side_effect=spy_claim), \
+                        patch.object(w, "confirm_handoff", side_effect=gated_confirm), \
+                        patch.object(w.client, "control_wait", side_effect=injected_cw):
+                    task = asyncio.create_task(w.step(once=True))
+                    deadline = time.monotonic() + 5.0
+                    while not (entered.is_set() and cw_calls[0] >= 2):
+                        if time.monotonic() >= deadline:
+                            self.fail("timed out awaiting gated confirm_handoff and control_wait")
+                        await asyncio.sleep(0.02)
+
+                    # Confirm claim payload uses mode/steer_tier (not numeric priority) and priority=3 is already live!
+                    self.assertEqual(seen_claim_meta, {"mode": "steer", "steer_tier": "owner", "has_numeric_priority": False})
+                    self.assertEqual(w.active_turn_priority, 3)
+
+                    # Also probe _observe_steer_request directly with rank 2 and same-rank 3.
+                    w._observe_steer_request({"request_id": "st_dir_p2", "message_id": 999003, "priority": 2, "sender_tier": "senator"})
+                    w._observe_steer_request({"request_id": "st_dir_p3", "message_id": 999004, "priority": 3, "sender_tier": "owner"})
+                    await asyncio.sleep(0.05)
+                    self.assertIsNone(w.cancel_reason)
+                    self.assertIsNone(w._pending_steer_req)
+                    self.assertFalse(w.claim_cancel.is_set())
+
+                    release.set()
+                    self.assertTrue(await asyncio.wait_for(task, timeout=8))
+
+                self.assertEqual(self.answers(m_owner), ["hello world"])
+                self.assertEqual(w.active_turn_priority, 0)
+
+                # 2. Senator steer (priority 2): ignores rank 2 during confirm_handoff, but higher-rank Owner steer (priority 3)
+                #    received via real /api/v1/me/control/wait interrupts it cleanly!
+                st_sn, res_sn = senator.call(
+                    "POST", "/api/v1/messages", {"to": self.pid, "body": "priority-2 senator steer", "mode": "steer"}
+                )
+                self.assertEqual(st_sn, 200, res_sn)
+                m_sen = res_sn["message"]
+
+                entered2 = threading.Event()
+                release2 = threading.Event()
+                seen_sen_meta = {}
+
+                def spy_claim2(**kwargs):
+                    res = orig_claim(**kwargs)
+                    if isinstance(res, dict) and res.get("message"):
+                        m = res["message"]
+                        seen_sen_meta["mode"] = m.get("mode")
+                        seen_sen_meta["steer_tier"] = m.get("steer_tier")
+                        seen_sen_meta["has_numeric_priority"] = "priority" in m
+                    return res
+
+                def gated_confirm2(lease):
+                    entered2.set()
+                    if not release2.wait(timeout=5.0):
+                        raise TimeoutError("confirm_handoff2 gate not released")
+                    return orig_confirm(lease)
+
+                with patch.object(w.client, "claim", side_effect=spy_claim2), \
+                        patch.object(w, "confirm_handoff", side_effect=gated_confirm2), \
+                        patch.object(w.client, "control_wait", side_effect=orig_cw):
+                    task2 = asyncio.create_task(w.step(once=True))
+                    deadline = time.monotonic() + 5.0
+                    while not entered2.is_set():
+                        if time.monotonic() >= deadline:
+                            self.fail("timed out awaiting gated confirm_handoff2")
+                        await asyncio.sleep(0.02)
+
+                    self.assertEqual(seen_sen_meta, {"mode": "steer", "steer_tier": "senator", "has_numeric_priority": False})
+                    self.assertEqual(w.active_turn_priority, 2)
+
+                    # Same-rank priority-2 steer must NOT cancel Senator steer.
+                    w._observe_steer_request({"request_id": "st_same_p2", "message_id": 999005, "priority": 2, "sender_tier": "senator"})
+                    await asyncio.sleep(0.05)
+                    self.assertIsNone(w.cancel_reason)
+
+                    # Refresh server presence busy=True, then send real Owner priority-3 steer -> real control_wait wakes & cancels!
+                    await w.beat(True)
+                    st_hi, res_hi = self.owner_client.call(
+                        "POST", f"/api/v1/admin/principals/{self.pid}/steer", {"body": "priority-3 overrides senator"}
+                    )
+                    self.assertEqual(st_hi, 200, res_hi)
+                    m_hi = res_hi["message"]
+
+                    deadline = time.monotonic() + 5.0
+                    while w.cancel_reason != "steer":
+                        if time.monotonic() >= deadline:
+                            self.fail("timed out awaiting priority-3 break-in during confirm_handoff2")
+                        await asyncio.sleep(0.02)
+
+                    self.assertTrue(w.claim_cancel.is_set())
+                    release2.set()
+                    self.assertTrue(await asyncio.wait_for(task2, timeout=8))
+
+                self.assertEqual(self.answers(m_sen), [f"Paused for Owner break-in (#{m_hi['id']})."])
+                self.assertTrue(await w.step(once=True))
+                self.assertEqual(self.answers(m_hi), ["hello world"])
+                self.assertEqual(w.active_turn_priority, 0)
+            finally:
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify())
+
+    def test_steer_self_cancel_race_and_terminal_ack_rejection(self):
+        self.fake([{"wait_cancel": True}])
+        senator = self.agent(self.owner_client, self.h + "-sen-eq")
+        st_sen_reg, res_sen_reg = self.owner_client.call(
+            "POST", "/api/v1/senate/senators", {"principal_id": senator.pid}
+        )
+        self.assertEqual(st_sen_reg, 200, res_sen_reg)
+
+        async def verify():
+            w = self.session()
+            await w.connect()
+            try:
+                # 1. Equal-priority steer while active_turn_priority >= incoming priority must ack
+                # fallback_queued (did_interrupt=0), never silently drop or cancel the active turn.
+                await w.beat(False)
+                m_norm = self.send("baseline slow turn")
+                task = asyncio.create_task(w.step(once=True))
+                deadline = time.monotonic() + 5.0
+                while not (w.turn_active and w.active_mid == m_norm["id"]):
+                    if time.monotonic() >= deadline:
+                        self.fail("timed out awaiting active baseline turn")
+                    await asyncio.sleep(0.02)
+
+                orig_ack = w.client.steer_ack
+                fallback_calls = []
+
+                def recording_ack(rid, status, note=None, *, timeout=None):
+                    fallback_calls.append((rid, status))
+                    return orig_ack(rid, status, note=note, timeout=timeout)
+
+                w.client.steer_ack = recording_ack
+                # Simulate priority-2 active turn while server presence still shows normal priority,
+                # so the Senator steer arrives as queued/did_interrupt=1 and connector must reject & ack fallback_queued.
+                w.active_turn_priority = 2
+                st_eq, res_eq = senator.call(
+                    "POST", "/api/v1/messages", {"to": self.pid, "body": "senator equal rank", "mode": "steer"}
+                )
+                self.assertEqual(st_eq, 200, res_eq)
+                m_sen = res_eq["message"]
+                deadline = time.monotonic() + 5.0
+                row_eq = None
+                while time.monotonic() < deadline:
+                    row_eq = self.app.db.one(
+                        "SELECT request_id, status, did_interrupt FROM agent_steer WHERE message_id=?",
+                        (m_sen["id"],),
+                    )
+                    if row_eq and row_eq["status"] == "fallback_queued" and row_eq["did_interrupt"] == 0:
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertIsNotNone(row_eq)
+                self.assertEqual(row_eq["status"], "fallback_queued")
+                self.assertEqual(row_eq["did_interrupt"], 0)
+                self.assertIsNone(w.cancel_reason)
+                self.assertIsNone(w._pending_steer_req)
+                self.assertTrue(any(st == "fallback_queued" for _, st in fallback_calls))
+
+                w.client.steer_ack = orig_ack
+                await w.interrupt("shutdown")
+                self.assertTrue(await asyncio.wait_for(task, timeout=8))
+
+                # Drain remaining messages before micro-race checks.
+                for _ in range(4):
+                    cl = self.claim(self.agent_client, wait=0)
+                    if not cl or not cl.get("message"):
+                        break
+                    self.agent_client.call("POST", f"/api/v1/deliveries/{cl['lease_id']}/delivered")
+                    self.agent_client.call("POST", f"/api/v1/messages/{cl['message']['id']}/reply", {"body": "drained"})
+
+                # 2. Terminal 409 from steer_ack must abort interrupt() (no cancel).
+                interrupt_calls = []
+                orig_interrupt = w.interrupt
+
+                async def spy_interrupt(*args, **kwargs):
+                    interrupt_calls.append((args, kwargs))
+                    return await orig_interrupt(*args, **kwargs)
+
+                w.interrupt = spy_interrupt
+                w.turn_active = True
+                w.active_mid = 701
+                w.active_turn_priority = 1
+                w._active_turn_token = 11
+
+                def raise_409(rid, status, note=None, *, timeout=None):
+                    raise LyraError(409, "conflict", "already settled")
+
+                w.client.steer_ack = raise_409
+                await w._apply_steer_request(
+                    {"request_id": "st_term_409", "message_id": 702, "priority": 3, "sender_tier": "owner"},
+                    bound_token=11,
+                    bound_mid=701,
+                )
+                self.assertEqual(interrupt_calls, [])
+                self.assertIsNone(w.cancel_reason)
+
+                # 3. Post-ack turn-token & active_mid shift (turn A finishes and turn B starts during await steer_ack)
+                # must NOT cancel turn B even when steer_ack returned ok!
+                acked = []
+
+                def advance_turn_on_ack(rid, status, note=None, *, timeout=None):
+                    acked.append((rid, status))
+                    w._active_turn_token = 12
+                    w.active_mid = 702
+                    w.active_turn_priority = 3
+                    return {"ok": True}
+
+                w.client.steer_ack = advance_turn_on_ack
+                await w._apply_steer_request(
+                    {"request_id": "st_race_ab", "message_id": 702, "priority": 3, "sender_tier": "owner"},
+                    bound_token=11,
+                    bound_mid=701,
+                )
+                self.assertEqual(acked, [("st_race_ab", "interrupting"), ("st_race_ab", "fallback_queued")])
+                self.assertEqual(interrupt_calls, [])
+                self.assertIsNone(w.cancel_reason)
+
+                # Direct interrupt() call with stale expected_token/expected_mid also refuses to cancel turn B.
+                await orig_interrupt("steer", expected_mid=701, expected_token=11)
+                self.assertIsNone(w.cancel_reason)
+
+                # 4. Compaction hold acquired while steer_ack("interrupting") is in flight defers rather than cancelling.
+                w.active_mid = 703
+                w._active_turn_token = 13
+                w.active_turn_priority = 1
+
+                def hold_during_ack(rid, status, note=None, *, timeout=None):
+                    w.compaction.running = True
+                    return {"ok": True}
+
+                w.client.steer_ack = hold_during_ack
+                req_late_hold = {"request_id": "st_hold_after_ack", "message_id": 704, "priority": 3, "sender_tier": "owner"}
+                await w._apply_steer_request(req_late_hold, bound_token=13, bound_mid=703)
+                self.assertEqual(w._pending_steer_req, req_late_hold)
+                self.assertEqual(interrupt_calls, [])
+                w.compaction.running = False
+                w._pending_steer_req = None
+                w._pending_steer_bound = None
+                w.client.steer_ack = orig_ack
+                w.turn_active = False
+                w.active_mid = None
+            finally:
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify())
+
+    def test_mixed_ack_batch_closed_anchor_no_false_restarted(self):
+        self.definition["sessions"][0]["coalesce_limit"] = 5
+        self.save_config()
+        self.fake([{"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "surviving batch answer"}}}])
+
+        async def verify():
+            w = self.session()
+            await w.connect()
+            try:
+                # Path A: live handle_claim_batch mixed ack_batch where m2 is finalized on a newer lease
+                # while old lease l2 has no outcome -> server returns 409 message_final on l2 and ok on l1_new.
+                m1 = self.send("open member")
+                m2 = self.send("anchor finalized mid-turn")
+                got = w.client.claim(wait=0, limit=5, coalesce_conv=True)
+                items = [(it["message"], it["lease_id"]) for it in got["items"]]
+                self.assertEqual([m["id"] for m, _ in items], [m1["id"], m2["id"]])
+                l2 = items[1][1]
+                self.clock.advance(self.settings.lease_sec + 2)
+                got_new = w.client.claim(wait=0, limit=5, coalesce_conv=True)
+                items_new = [(it["message"], it["lease_id"]) for it in got_new["items"]]
+                (m1_new, l1_new), (m2_new, l2_new) = items_new
+                self.assertEqual([m1_new["id"], m2_new["id"]], [m1["id"], m2["id"]])
+
+                self.assertEqual(
+                    self.agent_client.call("POST", f"/api/v1/deliveries/{l2_new}/delivered")[0],
+                    200,
+                )
+                self.assertEqual(
+                    self.agent_client.call("POST", f"/api/v1/messages/{m2['id']}/reply", {"body": "already closed"})[0],
+                    200,
+                )
+
+                self.assertTrue(await w.handle_claim_batch([(m1_new, l1_new), (m2, l2)], once=True))
+                led2 = store.ledger_get(w.handle, m2["id"])
+                self.assertEqual(led2["state"], "closed")
+                self.assertEqual(led2["closed_reason"], "message_final")
+                self.assertIsNone(led2.get("batch_anchor_id"))
+                self.assertIsNone(led2.get("batch_member_ids"))
+                self.assertIsNone(led2.get("batch_role"))
+                self.assertEqual(store.ledger_get(w.handle, m1["id"])["state"], "acked")
+                self.assertEqual(self.answers(m1), ["surviving batch answer"])
+                self.assertEqual(self.answers(m2), ["already closed"])
+
+                w.recover()
+                self.assertEqual(store.ledger_get(w.handle, m2["id"])["state"], "closed")
+                self.assertEqual([a for a in self.answers(m2) if RESTARTED in a], [])
+
+                # Path B: crash recover() on "handing" mixed batch where anchor m4 is already message_final.
+                m3 = self.send("open member crash")
+                m4 = self.send("finalized anchor crash")
+                got2 = w.client.claim(wait=0, limit=5, coalesce_conv=True)
+                items2 = [(it["message"], it["lease_id"]) for it in got2["items"]]
+                self.assertEqual([m["id"] for m, _ in items2], [m3["id"], m4["id"]])
+                l4 = items2[1][1]
+                self.clock.advance(self.settings.lease_sec + 2)
+                got2_new = w.client.claim(wait=0, limit=5, coalesce_conv=True)
+                items2_new = [(it["message"], it["lease_id"]) for it in got2_new["items"]]
+                (_, l3_new), (_, l4_new) = items2_new
+                self.assertEqual(
+                    self.agent_client.call("POST", f"/api/v1/deliveries/{l4_new}/delivered")[0],
+                    200,
+                )
+                self.assertEqual(
+                    self.agent_client.call("POST", f"/api/v1/messages/{m4['id']}/reply", {"body": "already closed 4"})[0],
+                    200,
+                )
+                store.ledger_set_many(w.handle, {
+                    m3["id"]: {
+                        "state": "handing", "lease_id": l3_new, "batch_anchor_id": m4["id"],
+                        "batch_member_ids": [m3["id"], m4["id"]], "batch_role": "member",
+                    },
+                    m4["id"]: {
+                        "state": "handing", "lease_id": l4, "batch_anchor_id": m4["id"],
+                        "batch_member_ids": [m3["id"], m4["id"]], "batch_role": "anchor",
+                    },
+                })
+                w.recover()
+                led4 = store.ledger_get(w.handle, m4["id"])
+                self.assertEqual(led4["state"], "closed")
+                self.assertEqual(led4["closed_reason"], "message_final")
+                self.assertEqual(self.answers(m4), ["already closed 4"])
+                self.assertEqual(self.answers(m3), [RESTARTED])
+                self.assertEqual(store.ledger_get(w.handle, m3["id"])["state"], "acked")
+            finally:
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify())
+
+    def test_atomic_batch_ledger_and_effective_server_anchor(self):
+        self.definition["sessions"][0]["coalesce_limit"] = 5
+        self.save_config()
+        self.fake([{"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "anchored to m2"}}}])
+
+        async def verify():
+            w = self.session()
+            await w.connect()
+            try:
+                m1 = self.send("first queued")
+                m2 = self.send("promoted server anchor")
+                m3 = self.send("trailing non-anchor")
+                got = w.client.claim(wait=0, limit=5, coalesce_conv=True)
+                items = [(it["message"], it["lease_id"]) for it in got["items"]]
+                self.assertEqual([m["id"] for m, _ in items], [m1["id"], m2["id"], m3["id"]])
+
+                # Verify envelope_batch honors explicit anchor_msg=m2 rather than assuming max(m3).
+                prompt_text = w.envelope_batch([m for m, _ in items], anchor_msg=m2)
+                self.assertIn(f"[Lyra batch: 3 messages | anchor #{m2['id']} |", prompt_text.splitlines()[0])
+
+                handing_writes = 0
+                handed_writes = 0
+                orig_write_json = store.write_json
+                ledger_file = store.ledger_path(w.handle)
+
+                def counting_write(path, data, *args, **kwargs):
+                    nonlocal handing_writes, handed_writes
+                    if path == ledger_file:
+                        states = [(data.get(str(m["id"])) or {}).get("state") for m in (m1, m2, m3)]
+                        if states == ["handing", "handing", "handing"]:
+                            handing_writes += 1
+                        elif states == ["handed", "handed", "handed"]:
+                            handed_writes += 1
+                    return orig_write_json(path, data, *args, **kwargs)
+
+                orig_confirm = w.confirm_handoff_batch
+
+                def promoted_confirm(batch_items, anchor_lease_id):
+                    real_res = orig_confirm(batch_items, anchor_lease_id)
+                    return {**real_res, "anchor_message_id": m2["id"]}
+
+                with patch.object(store, "write_json", side_effect=counting_write), \
+                        patch.object(w, "confirm_handoff_batch", side_effect=promoted_confirm):
+                    self.assertTrue(await w.handle_claim_batch(items, once=True))
+
+                self.assertEqual(handing_writes, 1)
+                self.assertEqual(handed_writes, 1)
+                self.assertIn(f"[Lyra batch: 3 messages | anchor #{m2['id']} |", self.prompts_in_trace()[-1])
+                self.assertEqual(self.answers(m2), ["anchored to m2"])
+                self.assertEqual(self.answers(m1), [])
+                self.assertEqual(self.answers(m3), [])
+                for m in (m1, m2, m3):
+                    led = store.ledger_get(w.handle, m["id"])
+                    self.assertEqual(led["state"], "acked")
+                    self.assertEqual(led["batch_anchor_id"], m2["id"])
+                    self.assertEqual(led["batch_role"], "anchor" if m["id"] == m2["id"] else "member")
+
+                # Verify crash recover() honors batch_role="anchor" / batch_anchor_id on a non-max anchor.
+                r1 = self.send("rec first")
+                r2 = self.send("rec promoted anchor")
+                r3 = self.send("rec trailing")
+                rgot = w.client.claim(wait=0, limit=5, coalesce_conv=True)
+                ritems = [(it["message"], it["lease_id"]) for it in rgot["items"]]
+                self.assertEqual([m["id"] for m, _ in ritems], [r1["id"], r2["id"], r3["id"]])
+                for _, rlease in ritems:
+                    self.assertEqual(
+                        self.agent_client.call("POST", f"/api/v1/deliveries/{rlease}/delivered")[0],
+                        200,
+                    )
+                store.ledger_set_many(w.handle, {
+                    r1["id"]: {
+                        "state": "handed", "lease_id": ritems[0][1], "batch_anchor_id": r2["id"],
+                        "batch_member_ids": [r1["id"], r2["id"], r3["id"]], "batch_role": "member",
+                    },
+                    r2["id"]: {
+                        "state": "handed", "lease_id": ritems[1][1], "batch_anchor_id": r2["id"],
+                        "batch_member_ids": [r1["id"], r2["id"], r3["id"]], "batch_role": "anchor",
+                    },
+                    r3["id"]: {
+                        "state": "handed", "lease_id": ritems[2][1], "batch_anchor_id": r2["id"],
+                        "batch_member_ids": [r1["id"], r2["id"], r3["id"]], "batch_role": "member",
+                    },
+                })
+                w.recover()
+                self.assertEqual(self.answers(r2), [RESTARTED])
+                self.assertEqual(self.answers(r1), [])
+                self.assertEqual(self.answers(r3), [])
+                for m in (r1, r2, r3):
+                    self.assertEqual(store.ledger_get(w.handle, m["id"])["state"], "acked")
+            finally:
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify())
+
+    def test_inline_bracketed_no_reply_preserved_in_delivered_reply(self):
+        prose = "Literal tokens <no-reply>, <NO-REPLY>, <No-Reply>, and NO_REPLY must stay."
+        self.fake(
+            [],
+            turns=[
+                [{"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": prose}}}],
+                [{"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "  <No-Reply>\n"}}}],
+            ],
+        )
+
+        async def verify():
+            w = self.session()
+            await w.connect()
+            try:
+                m_inline = self.send("quote silent tokens")
+                self.assertTrue(await w.step(once=True))
+                self.assertEqual(self.answers(m_inline), [prose])
+                self.assertEqual(self.app.message_view(m_inline["id"])["reactions"], [])
+
+                m_silent = self.send("just acknowledging")
+                self.assertTrue(await w.step(once=True))
+                self.assertEqual(self.answers(m_silent), [])
+                silent_reactions = self.app.message_view(m_silent["id"])["reactions"]
+                self.assertTrue(any(r.get("emoji") == "👍" for r in silent_reactions), silent_reactions)
+            finally:
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify())
+
+    def test_owner_retry_of_closed_unconfirmed_batch_lease_prompts_and_replies(self):
+        self.definition["sessions"][0]["coalesce_limit"] = 5
+        self.save_config()
+        self.fake(
+            [],
+            turns=[
+                [{"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "batch survivor reply"}}}],
+                [{"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "retried unconfirmed reply"}}}],
+            ],
+        )
+
+        async def verify():
+            w = self.session()
+            await w.connect()
+            try:
+                m1 = self.send("surviving batch item")
+                m2 = self.send("closed unconfirmed item")
+                got = w.client.claim(wait=0, limit=5, coalesce_conv=True)
+                items = [(it["message"], it["lease_id"]) for it in got["items"]]
+                self.assertEqual([m["id"] for m, _ in items], [m1["id"], m2["id"]])
+                l2 = items[1][1]
+
+                # Simulate m2's batch lease closing as unconfirmed while m1 remains deliverable.
+                self.assertEqual(
+                    self.agent_client.call("POST", f"/api/v1/deliveries/{l2}/unconfirmed", {"reason": "lost handoff"})[0],
+                    200,
+                )
+                self.assertTrue(await w.handle_claim_batch(items, once=True))
+                self.assertEqual(store.ledger_get(w.handle, m1["id"])["state"], "acked")
+                self.assertEqual(self.answers(m1), ["batch survivor reply"])
+
+                led2 = store.ledger_get(w.handle, m2["id"])
+                self.assertEqual(led2["state"], "closed")
+                self.assertEqual(led2["closed_reason"], "lease_closed")
+                self.assertEqual(led2["closed_state"], "unconfirmed")
+                self.assertEqual(self.answers(m2), [])
+                self.assertEqual(len(self.prompts_in_trace()), 1)
+
+                # Crash recovery does not fabricate a RESTARTED notice on closed unconfirmed lease.
+                w.recover()
+                self.assertEqual(store.ledger_get(w.handle, m2["id"])["state"], "closed")
+                self.assertEqual(self.answers(m2), [])
+
+                # Explicit Owner retry must NOT be treated as a duplicate lease!
+                st_r, res_r = self.owner_client.call("POST", f"/api/v1/admin/messages/{m2['id']}/retry")
+                self.assertEqual(st_r, 200, res_r)
+
+                self.assertTrue(await w.step(once=True))
+                traces = self.prompts_in_trace()
+                self.assertEqual(len(traces), 2)
+                self.assertIn(f"#{m2['id']}", traces[-1])
+                self.assertEqual(self.answers(m2), ["retried unconfirmed reply"])
+                self.assertEqual(self.app.message_view(m2["id"])["state"], "delivered")
+                led2_after = store.ledger_get(w.handle, m2["id"])
+                self.assertEqual(led2_after["state"], "acked")
+                self.assertIsNone(led2_after.get("closed_reason"))
+                self.assertIsNone(led2_after.get("closed_state"))
+
+                # Completed or message_final records must still suppress duplicates even if retry=True.
+                self.assertFalse(w._is_retryable_unprocessed_close(
+                    {"state": "acked", "lease_id": "ls_old"}, {"retry": True}, "ls_new"
+                ))
+                self.assertFalse(w._is_retryable_unprocessed_close(
+                    {"state": "closed", "closed_reason": "message_final", "closed_state": "delivered", "lease_id": "ls_old"},
+                    {"retry": True},
+                    "ls_new",
+                ))
+                self.assertFalse(w._is_retryable_unprocessed_close(
+                    {"state": "closed", "closed_reason": "lease_closed", "closed_state": "delivered", "lease_id": "ls_old"},
+                    {"retry": True},
+                    "ls_new",
+                ))
+            finally:
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify())
+
+    def test_owner_retry_of_all_closed_unconfirmed_batch_anchor_prompts_and_replies(self):
+        self.definition["sessions"][0]["coalesce_limit"] = 5
+        self.save_config()
+        self.fake(
+            [],
+            turns=[
+                [{"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "retried anchor reply"}}}],
+                [{"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "retried member reply"}}}],
+            ],
+        )
+
+        async def verify():
+            w = self.session()
+            await w.connect()
+            try:
+                m1 = self.send("all-closed batch member")
+                m2 = self.send("all-closed batch anchor")
+                got = w.client.claim(wait=0, limit=5, coalesce_conv=True)
+                items = [(it["message"], it["lease_id"]) for it in got["items"]]
+                self.assertEqual([m["id"] for m, _ in items], [m1["id"], m2["id"]])
+                (_, l1), (_, l2) = items
+
+                # Close BOTH leases as unconfirmed before either item reaches the provider.
+                self.assertEqual(
+                    self.agent_client.call("POST", f"/api/v1/deliveries/{l1}/unconfirmed", {"reason": "lost member handoff"})[0],
+                    200,
+                )
+                self.assertEqual(
+                    self.agent_client.call("POST", f"/api/v1/deliveries/{l2}/unconfirmed", {"reason": "lost anchor handoff"})[0],
+                    200,
+                )
+
+                self.assertTrue(await w.handle_claim_batch(items, once=True))
+                self.assertEqual(len(self.prompts_in_trace()), 0)
+                self.assertEqual(self.answers(m2), [RESTARTED])
+                self.assertEqual(self.answers(m1), [])
+
+                for m in (m1, m2):
+                    led = store.ledger_get(w.handle, m["id"])
+                    self.assertEqual(led["state"], "closed")
+                    self.assertEqual(led["closed_reason"], "lease_closed")
+                    self.assertEqual(led["closed_state"], "unconfirmed")
+                    self.assertFalse(led.get("closed_notice_only"))
+                    self.assertIsNone(led.get("reply_client_msg_id"))
+
+                # Crash recovery keeps both closed and emits no second RESTARTED notice.
+                w.recover()
+                for m in (m1, m2):
+                    self.assertEqual(store.ledger_get(w.handle, m["id"])["state"], "closed")
+                self.assertEqual(self.answers(m2), [RESTARTED])
+
+                # Explicit Owner retry of anchor m2 must reach the provider and deliver its real reply!
+                st_r2, res_r2 = self.owner_client.call("POST", f"/api/v1/admin/messages/{m2['id']}/retry")
+                self.assertEqual(st_r2, 200, res_r2)
+                self.assertTrue(await w.step(once=True))
+                traces = self.prompts_in_trace()
+                self.assertEqual(len(traces), 1)
+                self.assertIn(f"#{m2['id']}", traces[-1])
+                self.assertEqual(self.answers(m2), [RESTARTED, "retried anchor reply"])
+                self.assertEqual(self.app.message_view(m2["id"])["state"], "delivered")
+                led2_after = store.ledger_get(w.handle, m2["id"])
+                self.assertEqual(led2_after["state"], "acked")
+                self.assertIsNone(led2_after.get("closed_reason"))
+                self.assertIsNone(led2_after.get("closed_state"))
+
+                # Explicit Owner retry of non-anchor m1 also reaches the provider cleanly.
+                st_r1, res_r1 = self.owner_client.call("POST", f"/api/v1/admin/messages/{m1['id']}/retry")
+                self.assertEqual(st_r1, 200, res_r1)
+                self.assertTrue(await w.step(once=True))
+                traces = self.prompts_in_trace()
+                self.assertEqual(len(traces), 2)
+                self.assertIn(f"#{m1['id']}", traces[-1])
+                self.assertEqual(self.answers(m1), ["retried member reply"])
+                self.assertEqual(self.app.message_view(m1["id"])["state"], "delivered")
+                self.assertEqual(store.ledger_get(w.handle, m1["id"])["state"], "acked")
+
+                # Completed retried anchor suppresses any further duplicates even if retry=True.
+                self.assertFalse(w._is_retryable_unprocessed_close(led2_after, {"retry": True}, "ls_dup"))
+            finally:
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify())
+
+    def test_all_closed_unconfirmed_anchor_atomic_notice_crash_recovery(self):
+        self.definition["sessions"][0]["coalesce_limit"] = 5
+        self.save_config()
+        self.fake([{"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "retried after crash recovery"}}}])
+
+        async def verify():
+            w = self.session()
+            await w.connect()
+            try:
+                m1 = self.send("all-closed crash member")
+                m2 = self.send("all-closed crash anchor")
+                got = w.client.claim(wait=0, limit=5, coalesce_conv=True)
+                items = [(it["message"], it["lease_id"]) for it in got["items"]]
+                self.assertEqual([m["id"] for m, _ in items], [m1["id"], m2["id"]])
+                (_, l1), (_, l2) = items
+
+                self.assertEqual(
+                    self.agent_client.call("POST", f"/api/v1/deliveries/{l1}/unconfirmed", {"reason": "lost member"})[0],
+                    200,
+                )
+                self.assertEqual(
+                    self.agent_client.call("POST", f"/api/v1/deliveries/{l2}/unconfirmed", {"reason": "lost anchor"})[0],
+                    200,
+                )
+
+                confirm_done = [False]
+                post_confirm_writes = [0]
+                orig_confirm = w.confirm_handoff_batch
+                orig_write_json = store.write_json
+                ledger_file = store.ledger_path(w.handle)
+
+                def wrapped_confirm(batch_items, anchor_lease_id):
+                    res = orig_confirm(batch_items, anchor_lease_id)
+                    confirm_done[0] = True
+                    return res
+
+                def counting_write(path, data, *args, **kwargs):
+                    if confirm_done[0] and path == ledger_file:
+                        post_confirm_writes[0] += 1
+                    return orig_write_json(path, data, *args, **kwargs)
+
+                def crash_before_deliver(mid, record):
+                    raise RuntimeError("crash before deliver")
+
+                with patch.object(w, "confirm_handoff_batch", side_effect=wrapped_confirm), \
+                        patch.object(store, "write_json", side_effect=counting_write), \
+                        patch.object(w, "deliver", side_effect=crash_before_deliver):
+                    with self.assertRaisesRegex(RuntimeError, "crash before deliver"):
+                        await w.handle_claim_batch(items, once=True)
+
+                # Post-confirm persistence must happen in ONE atomic write directly as reply_pending.
+                self.assertEqual(post_confirm_writes[0], 1)
+                led1 = store.ledger_get(w.handle, m1["id"])
+                self.assertEqual(led1["state"], "closed")
+                self.assertEqual(led1["closed_reason"], "lease_closed")
+                self.assertEqual(led1["closed_state"], "unconfirmed")
+
+                led2 = store.ledger_get(w.handle, m2["id"])
+                self.assertEqual(led2["state"], "reply_pending")
+                self.assertEqual(led2["reply"], RESTARTED)
+                self.assertEqual(led2["closed_reason"], "lease_closed")
+                self.assertEqual(led2["closed_state"], "unconfirmed")
+                self.assertIs(led2.get("closed_notice_only"), True)
+                self.assertIsInstance(led2.get("reply_client_msg_id"), str)
+                self.assertTrue(led2["reply_client_msg_id"].startswith("legatus-closed-"))
+                self.assertEqual(self.answers(m2), [])
+                self.assertEqual(len(self.prompts_in_trace()), 0)
+
+                # Crash recovery delivers the persisted RESTARTED notice once and restores retryable closed state.
+                w.recover()
+                self.assertEqual(self.answers(m2), [RESTARTED])
+                self.assertEqual(self.answers(m1), [])
+                led2_rec = store.ledger_get(w.handle, m2["id"])
+                self.assertEqual(led2_rec["state"], "closed")
+                self.assertEqual(led2_rec["closed_reason"], "lease_closed")
+                self.assertEqual(led2_rec["closed_state"], "unconfirmed")
+                self.assertFalse(led2_rec.get("closed_notice_only"))
+                self.assertIsNone(led2_rec.get("reply_client_msg_id"))
+                self.assertIsNone(led2_rec.get("reply"))
+
+                # A second recovery emits no duplicate notice.
+                w.recover()
+                self.assertEqual(self.answers(m2), [RESTARTED])
+                self.assertEqual(store.ledger_get(w.handle, m1["id"])["state"], "closed")
+                self.assertEqual(store.ledger_get(w.handle, m2["id"])["state"], "closed")
+
+                # Explicit Owner retry of recovered anchor reaches provider and delivers real reply cleanly.
+                st_r2, res_r2 = self.owner_client.call("POST", f"/api/v1/admin/messages/{m2['id']}/retry")
+                self.assertEqual(st_r2, 200, res_r2)
+                self.assertTrue(await w.step(once=True))
+                traces = self.prompts_in_trace()
+                self.assertEqual(len(traces), 1)
+                self.assertIn(f"#{m2['id']}", traces[-1])
+                self.assertEqual(self.answers(m2), [RESTARTED, "retried after crash recovery"])
+                self.assertEqual(self.app.message_view(m2["id"])["state"], "delivered")
+                self.assertEqual(store.ledger_get(w.handle, m2["id"])["state"], "acked")
+            finally:
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify())
+
+    def test_fallback_queued_ack_retries_after_transient_503_and_tracks_inflight(self):
+        self.fake([{"wait_cancel": True}])
+        senator = self.agent(self.owner_client, self.h + "-sen-503")
+        st_sen_reg, res_sen_reg = self.owner_client.call(
+            "POST", "/api/v1/senate/senators", {"principal_id": senator.pid}
+        )
+        self.assertEqual(st_sen_reg, 200, res_sen_reg)
+
+        async def verify():
+            w = self.session()
+            await w.connect()
+            try:
+                await w.beat(False)
+                m_norm = self.send("baseline active turn")
+                with patch.object(w, "_start_steer_watcher", return_value=None):
+                    task = asyncio.create_task(w.step(once=True))
+                    deadline = time.monotonic() + 5.0
+                    while not (w.turn_active and w.active_mid == m_norm["id"]):
+                        if time.monotonic() >= deadline:
+                            self.fail("timed out awaiting active baseline turn")
+                        await asyncio.sleep(0.02)
+
+                    # Raise local priority so the Senator steer arrives queued/did_interrupt=1 from server
+                    # and connector must ack fallback_queued on equal rank.
+                    w.active_turn_priority = 2
+                    st_eq, res_eq = senator.call(
+                        "POST", "/api/v1/messages", {"to": self.pid, "body": "senator 503 retry steer", "mode": "steer"}
+                    )
+                    self.assertEqual(st_eq, 200, res_eq)
+                    m_sen = res_eq["message"]
+                    row_before = self.app.db.one(
+                        "SELECT request_id, status, did_interrupt FROM agent_steer WHERE message_id=?",
+                        (m_sen["id"],),
+                    )
+                    self.assertEqual(row_before["status"], "queued")
+                    self.assertEqual(row_before["did_interrupt"], 1)
+                    rid = row_before["request_id"]
+                    steer_req = {
+                        "request_id": rid,
+                        "message_id": m_sen["id"],
+                        "priority": 2,
+                        "sender_tier": "senator",
+                        "status": "queued",
+                    }
+
+                    orig_ack = w.client.steer_ack
+                    calls = []
+                    entered_503 = threading.Event()
+                    release_503 = threading.Event()
+
+                    def flaky_ack(ack_rid, status, note=None, *, timeout=None):
+                        calls.append((ack_rid, status))
+                        if ack_rid == rid and len([c for c in calls if c[0] == rid]) == 1:
+                            entered_503.set()
+                            if not release_503.wait(timeout=5.0):
+                                raise TimeoutError("release_503 timeout")
+                            raise LyraError(503, "unavailable", "transient 503")
+                        if ack_rid == "st_term_fallback_409":
+                            raise LyraError(409, "conflict", "already settled")
+                        return orig_ack(ack_rid, status, note=note, timeout=timeout)
+
+                    w.client.steer_ack = flaky_ack
+
+                    # 1. Present control signal -> blocks in flight on 1st attempt; duplicate while in-flight is deduped.
+                    w._observe_steer_request(steer_req)
+                    deadline = time.monotonic() + 5.0
+                    while not entered_503.is_set():
+                        if time.monotonic() >= deadline:
+                            self.fail("timed out entering flaky_ack")
+                        await asyncio.sleep(0.01)
+                    self.assertIn(rid, w._inflight_fallback_rids)
+                    self.assertNotIn(rid, w._handled_steer_ids)
+                    w._observe_steer_request(steer_req)
+                    await asyncio.sleep(0.02)
+                    self.assertEqual(calls, [(rid, "fallback_queued")])
+
+                    # Release 503 failure -> not marked handled, in-flight cleared, DB still did_interrupt=1.
+                    release_503.set()
+                    while w._steer_ack_tasks:
+                        await asyncio.gather(*list(w._steer_ack_tasks))
+                    self.assertNotIn(rid, w._inflight_fallback_rids)
+                    self.assertNotIn(rid, w._handled_steer_ids)
+                    self.assertIsNone(w.cancel_reason)
+                    row_after_503 = self.app.db.one(
+                        "SELECT status, did_interrupt FROM agent_steer WHERE request_id=?",
+                        (rid,),
+                    )
+                    self.assertEqual(row_after_503["status"], "queued")
+                    self.assertEqual(row_after_503["did_interrupt"], 1)
+
+                    # 2. Re-present control signal -> retries fallback_queued, succeeds -> marked handled & DB cleared.
+                    w._observe_steer_request(steer_req)
+                    while w._steer_ack_tasks:
+                        await asyncio.gather(*list(w._steer_ack_tasks))
+                    self.assertEqual(calls, [(rid, "fallback_queued"), (rid, "fallback_queued")])
+                    self.assertIn(rid, w._handled_steer_ids)
+                    self.assertNotIn(rid, w._inflight_fallback_rids)
+                    self.assertIsNone(w.cancel_reason)
+                    row_after_retry = self.app.db.one(
+                        "SELECT status, did_interrupt FROM agent_steer WHERE request_id=?",
+                        (rid,),
+                    )
+                    self.assertEqual(row_after_retry["status"], "fallback_queued")
+                    self.assertEqual(row_after_retry["did_interrupt"], 0)
+
+                    # 3. Subsequent presentation is suppressed once handled.
+                    w._observe_steer_request(steer_req)
+                    await asyncio.sleep(0.02)
+                    self.assertEqual(len(calls), 2)
+
+                    # 4. Terminal 409 marks fallback rid handled and does not retry.
+                    req_409 = {
+                        "request_id": "st_term_fallback_409",
+                        "message_id": 999123,
+                        "priority": 2,
+                        "sender_tier": "senator",
+                    }
+                    w._observe_steer_request(req_409)
+                    while w._steer_ack_tasks:
+                        await asyncio.gather(*list(w._steer_ack_tasks))
+                    self.assertIn("st_term_fallback_409", w._handled_steer_ids)
+                    self.assertNotIn("st_term_fallback_409", w._inflight_fallback_rids)
+                    w._observe_steer_request(req_409)
+                    await asyncio.sleep(0.02)
+                    self.assertEqual(
+                        calls,
+                        [(rid, "fallback_queued"), (rid, "fallback_queued"), ("st_term_fallback_409", "fallback_queued")],
+                    )
+
+                    w.client.steer_ack = orig_ack
+                    await w.interrupt("shutdown")
+                    self.assertTrue(await asyncio.wait_for(task, timeout=8))
+
+                cl = self.claim(self.agent_client, wait=0)
+                if cl and cl.get("message"):
+                    self.agent_client.call("POST", f"/api/v1/deliveries/{cl['lease_id']}/delivered")
+                    self.agent_client.call("POST", f"/api/v1/messages/{cl['message']['id']}/reply", {"body": "drained"})
+            finally:
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify())
+
+
+if __name__ == "__main__":
+    unittest.main()

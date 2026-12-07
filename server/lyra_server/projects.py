@@ -353,7 +353,7 @@ class ProjectsMixin:
           ORDER BY prev.id DESC LIMIT 1))) GROUP BY b.task_id)""", tids)
     return {e['task_id']: {'actor': e['actor'], 'at': e['created_at']} for e in _entries(self.db.conn, rows)}
 
-  def projects_view(self, project_id=None, board_agents=None, actor=None, admin=False):
+  def projects_view(self, project_id=None, board_agents=None, actor=None, admin=False, *, allow_read_all=True):
     with self.db.lock:
       c = self.db.conn
       query = 'SELECT * FROM projects'
@@ -365,7 +365,7 @@ class ProjectsMixin:
         "SELECT id, task_id FROM conversations WHERE kind='task' AND task_id IS NOT NULL" +
         (' AND project_id=?' if project_id is not None else ''), (project_id,) if project_id is not None else ())}
       live_chats = task_convs
-      if actor is not None and not can_read_all(actor, admin):
+      if actor is not None and (not allow_read_all or not can_read_all(actor, admin)):
         allowed = {r[0] for r in c.execute('SELECT conversation_id FROM conversation_members WHERE principal_id=?',
                                             (actor['id'],))}
         live_chats = {tid: cid for tid, cid in task_convs.items() if cid in allowed}
@@ -789,6 +789,30 @@ class ProjectsMixin:
       else:
         out.append(e)
     return origin, out
+
+  def _scrub_agent_task_views(self, c, viewer, tasks):
+    """Strip human_dm origin/current_work metadata from task summaries for agent viewers."""
+    if not viewer or viewer['kind'] != 'agent' or not tasks:
+      return tasks
+    origin_ids = tuple(dict.fromkeys(
+      t['origin_message_id'] for t in tasks if type(t.get('origin_message_id')) is int
+    ))
+    dm_origins = set()
+    if origin_ids:
+      rows = c.execute(
+        f'SELECT m.id FROM messages m JOIN conversations cv ON cv.id=m.conversation_id '
+        f"WHERE cv.kind='human_dm' AND m.id IN ({','.join('?' * len(origin_ids))})",
+        origin_ids,
+      ).fetchall()
+      dm_origins = {r['id'] for r in rows}
+    for t in tasks:
+      if t.get('origin_message_id') in dm_origins:
+        t['origin_message_id'] = None
+      cw = t.get('current_work')
+      if isinstance(cw, dict):
+        _, [scrubbed] = self._scrub_agent_timeline(c, viewer, [cw])
+        t['current_work'] = scrubbed
+    return tasks
 
   def task_timeline(self, tid, viewer=None):
     """Structured execution timeline, phase durations, and audit metrics for one task."""

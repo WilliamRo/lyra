@@ -49,13 +49,18 @@ class Compaction:
         self.worker.next_beat = 0
 
     def measure(self, pct):
+        # The first reading after a compact is the recorded result. Stay paused only
+        # while occupancy is still within 10 points under the threshold. A later
+        # reading below that band means the window has room, so auto may run again.
+        threshold = self.policy[0]
         if self.last and self.last["after_pct"] is None:
             self.last = {**self.last, "after_pct": pct}
             rid = self.last.get("request_id")
             if rid:  # Older session files have local history but no board request ID.
                 self.pending_ack = dict(request_id=rid, status="applied", after_pct=pct)
-            threshold = self.policy[0]
             self.paused = threshold is not None and pct >= threshold - 10
+        elif self.paused and threshold is not None and pct < threshold - 10:
+            self.paused = False
 
     def observe(self, response):
         control = response.get("compact_control")

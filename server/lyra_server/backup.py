@@ -24,7 +24,9 @@ TABLES = ('users', 'principals', 'credentials', 'invites', 'pools', 'presence', 
           'host_aliases', 'agent_controls', 'infra_nodes', 'task_history', 'agent_model_config', 'role_badges',
           'guest_invites', 'guest_projects', 'guest_tasks', 'guest_reset_codes', 'guest_upload_chats', 'memories',
           'memory_notebooks', 'memory_reads', 'charter_revisions', 'agent_memory_revisions', 'agent_diary',
-          'question_withdrawals', 'comment_threads', 'pinned_messages')
+          'question_withdrawals', 'comment_threads', 'pinned_messages',
+          'oauth_clients', 'oauth_pending_authorizations', 'oauth_auth_codes', 'oauth_refresh_tokens',
+          'agent_steer', 'owner_work_detail')
 
 
 def row_counts(path):

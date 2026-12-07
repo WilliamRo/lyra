@@ -1,11 +1,17 @@
 """Exercise private and shared progress through provider events and the publishing reducer."""
 
 import asyncio
+import base64
+import hmac
 from pathlib import Path
+import shlex
+import subprocess
+import sys
 import threading
 import unittest
 from unittest.mock import Mock
 
+from legatuslib import private_progress
 from legatuslib.codex import CodexSession
 from legatuslib.events import Summary, normalize
 from legatuslib.session import Session
@@ -110,6 +116,210 @@ class PrivateProgress(unittest.TestCase):
       self.assertNotIn('UmVh', str(self.rows()))
     update(self.s, 'execute', 'env', rawInput={'command':'env SERVICE_PASSWORD=TinySecret git status'})
     self.assertNotIn('TinySecret', self.rows()[-1]['text'])
+
+  def test_oversized_command_only_downgrades_its_own_step(self):
+    body = 'printf ' + 'sample ' * 11568
+    commands = (
+      ('direct', body),
+      ('argv', ['bash', '-lc', body]),
+      ('shell', f"bash -lc '{body}'"),
+      ('powershell', ['pwsh', '-Command', 'Write-Output ' + 'sample ' * 11568]),
+    )
+    for wrapper, command in commands:
+      with self.subTest(wrapper=wrapper):
+        self.setUp()
+        update(self.s, 'execute', 'before', rawInput={'command':'git status --short'})
+        update(self.s, 'execute', 'before', completed=True)
+        update(self.s, 'execute', 'large', rawInput={'command':command})
+        self.assertTrue(self.s.steps.find('large').command_checked)
+        self.assertFalse(self.s.steps.unresolved_commands)
+        update(self.s, 'execute', 'after', rawInput={'command':'git diff --stat'})
+        self.s.consume({'kind':'activity.headline', 'text':'Checking project changes'})
+        self.assertFalse(self.s.steps.filter.opaque)
+        self.assertEqual(self.s.steps.packet()['summary'], 'Checking project changes')
+        self.assertEqual(self.rows(), [
+          {'state':'done', 'text':'git status --short', 'tag':'git'},
+          {'state':'active', 'text':'Ran a command'},
+          {'state':'active', 'text':'git diff --stat', 'tag':'git'},
+        ])
+
+  def test_oversized_command_redacts_credentials_on_replay_and_later_steps(self):
+    boundary = 'BoundaryCredential'
+    secrets = (boundary, 'WindowCredential', 'NamedReader', 'UrlCredential', 'HeaderCredential',
+               'DecodedCredential', 'EncodedNameCredential', 'CurlCredential', 'BareCredential', 'TailCredential')
+    update(self.s, 'execute', 'before', rawInput={'command':f'git show {boundary}'})
+    self.assertIn(boundary, self.rows()[0]['text'])
+    body = 'echo ' + 'x ' * 8187 + f'--token {boundary}\n'
+    body += ' ' * (32768 - len(body) - 12) + '--token WindowCredential\n'
+    body += ('curl' + ' -s' * 15950 + ' -u CurlCredential -H "Authorization: Token HeaderCredential" '
+             'https://NamedReader:UrlCredential@example.com/doc\n'
+             'echo --password Decod%65dCredential %74oken=EncodedNameCredential\n'
+             'Authorization: Token BareCredential --password TailCredential')
+    update(self.s, 'execute', 'large', rawInput={'argv':['bash', '-lc', body]})
+    update(self.s, 'execute', 'after', rawInput={'command':'git show ' + ' '.join(secrets)})
+    self.assertFalse(self.s.steps.filter.opaque)
+    rows = self.rows()
+    self.assertEqual(rows[1], {'state':'active', 'text':'Ran a command'})
+    self.assertEqual(rows[2]['tag'], 'git')
+    cached = [self.s.steps.find(ident).detail for ident in ('before', 'large', 'after')]
+    for secret in secrets:
+      with self.subTest(secret=secret):
+        self.assertIn(secret.casefold(), self.s.steps.filter.secrets)
+        self.assertNotIn(secret, str((rows, cached)))
+
+  def test_oversized_progress_preserves_fail_closed_inputs(self):
+    pem = 'x ' * 26000 + '-----END TEST DATA-----'
+    large_named = 'v' * 16385
+    cases = {
+      'late pem': {'command':'echo ' + pem},
+      'encoded command pem': {'argv':['pwsh', '-EncodedCommand', pem]},
+      'short encoded command pem': {'command':'powershell -EncodedCommand "-----BEGIN TEST DATA-----"'},
+      'partial header': {'command':"curl -H 'Authorization: Digest " + 'x="fixed", ' * 3000 + '\nresponse="SyntheticValue"'},
+      'named credential': {'command':'git status', 'api_key':large_named},
+      'nested credential': {'command':'git status', 'env':{'SERVICE_TOKEN':large_named}},
+      'secret table overflow': {'command':'echo ' + ' '.join(f'--token TestValue{n:04d}' for n in range(2049))},
+      'scan limit': {'command':'echo ' + 'x ' * (512 * 1024 // 2)},
+    }
+    for case, args in cases.items():
+      with self.subTest(case=case):
+        self.setUp()
+        update(self.s, 'execute', rawInput=args)
+        self.assertTrue(self.s.steps.filter.opaque)
+        self.assertEqual(self.rows(), [{'state':'active', 'text':'Ran a command'}])
+
+  def test_oversized_authorization_header_harvests_late_digest_parameter(self):
+    header = ('Authorization: Digest ' + ''.join(f'x{i}="fixed", ' for i in range(2500)) +
+              'response="DigestCredential"')
+    escaped = header.replace('"', '\\"').replace('response=', 'response = ')
+    for quoting, value in (("'", header), ('"', escaped)):
+      with self.subTest(quoting=quoting):
+        self.setUp()
+        body = f'curl -H {quoting}{value}{quoting} https://example.com'
+        update(self.s, 'execute', 'oversized', rawInput={'command':body})
+        update(self.s, 'execute', 'echo', rawInput={'command':'git show DigestCredential'})
+        self.assertFalse(self.s.steps.filter.opaque)
+        self.assertIn('digestcredential', self.s.steps.filter.secrets)
+        self.assertEqual(self.rows()[0], {'state':'active', 'text':'Ran a command'})
+        self.assertEqual(self.rows()[1]['tag'], 'git')
+        for tagged in (True, False):
+          self.assertNotIn('DigestCredential', str(self.s.steps.packet(tagged=tagged)))
+        self.assertNotIn('DigestCredential', self.s.steps.find('echo').detail)
+
+  def test_oversized_url_authority_cannot_expose_password_in_later_step(self):
+    body = f"curl https://{'x' * 50000}:AuthorityCredential@example.com/"
+    self.assert_oversized_command_fails_closed(body, 'AuthorityCredential')
+
+  def assert_oversized_command_fails_closed(self, command, secret):
+    self.setUp()
+    update(self.s, 'execute', 'oversized', rawInput={'command':command})
+    self.assertTrue(self.s.steps.filter.opaque)
+    self.assertEqual(self.rows()[0], {'state':'active', 'text':'Ran a command'})
+    update(self.s, 'execute', 'echo', rawInput={'command':f'git show {secret}'})
+    for tagged in (True, False):
+      self.assertNotIn(secret, str(self.s.steps.packet(tagged=tagged)))
+    self.assertFalse(self.s.steps.find('echo').detail)
+
+  def test_oversized_powershell_encoded_commands_fail_closed(self):
+    script = 'echo ' + 'x ' * 10000 + '--token EncodedCredential'
+    encoded = base64.b64encode(script.encode('utf-16le')).decode('ascii')
+    commands = (
+      ['pwsh', '-EncodedCommand', encoded],
+      f"bash -lc 'pwsh -EncodedCommand {encoded}'",
+      ['bash', '-lc', f'pwsh -NoProfile -InputFormat Text -enc {encoded}'],
+    )
+    for n, command in enumerate(commands):
+      with self.subTest(case=n):
+        self.assert_oversized_command_fails_closed(command, 'EncodedCredential')
+
+  def test_oversized_powershell_header_with_ambiguous_quotes_fails_closed(self):
+    headers = (
+      '"Authorization: Digest username=`"alice`", response=`"HeaderCredential`""',
+      '\u201cAuthorization: Digest username=alice, response=HeaderCredential\u201d',
+    )
+    for n, header in enumerate(headers):
+      with self.subTest(case=n):
+        body = f'curl.exe -H {header} https://example.com; echo ' + 'x ' * 10000
+        self.assert_oversized_command_fails_closed(['pwsh', '-Command', body], 'HeaderCredential')
+
+  def test_oversized_wrapper_rejects_powershell_unicode_encoded_switches(self):
+    script = 'echo --token EncodedCredential'
+    encoded = base64.b64encode(script.encode('utf-16le')).decode('ascii')
+    for dash in '\u2010\u2011\u2012\u2013\u2014\u2015\u2212\uff0d':
+      with self.subTest(dash=ord(dash)):
+        body = 'echo ' + 'x ' * 10000 + f'; powershell.exe -NoProfile {dash}EncodedCommand {encoded}'
+        self.assert_oversized_command_fails_closed(['bash', '-lc', body], 'EncodedCredential')
+
+  def test_oversized_header_with_continued_shell_token_fails_closed(self):
+    body = (r'curl -H "Authorization: Digest username="alice", response=\"HeaderCredential\"" '
+            'https://example.com; echo ' + 'x ' * 10000)
+    self.assert_oversized_command_fails_closed(['bash', '-lc', body], 'HeaderCredential')
+
+  def test_oversized_headers_with_ambiguous_escape_boundaries_fail_closed(self):
+    cases = {
+      'doubled quotes': 'curl -H "Authorization: Digest username=""alice"", response=""HeaderCredential"""',
+      'doubled apostrophes': "curl -H 'Authorization: Digest username=''alice'', response=HeaderCredential'",
+      'shlex quoting': shlex.join([
+        'curl', '-H', '''Authorization: Digest username="alice's", response="HeaderCredential"''',
+      ]),
+      'unquoted backslash': r'curl -H Authorization: Digest username=alice, response=\"HeaderCredential\"',
+      'unquoted backtick': 'curl -H Authorization: Digest username=alice, response=`"HeaderCredential`"',
+      'escaped name': r'curl -H \"Proxy-Authorization\": Digest username=alice, response="HeaderCredential"',
+      'backtick-escaped name': 'curl -H `"Proxy-Authorization`": Digest username=alice, response="HeaderCredential"',
+      'stacked escapes': r'curl -H "Authorization: Digest username=\\"alice\\", response=\"HeaderCredential\""',
+    }
+    for case, header in cases.items():
+      with self.subTest(case=case):
+        body = header + ' https://example.com; echo ' + 'x ' * 10000
+        self.assert_oversized_command_fails_closed(['bash', '-lc', body], 'HeaderCredential')
+
+  def test_oversized_scan_includes_its_limit(self):
+    body = 'x ' * (private_progress.MAX_OVERSIZED_SCAN // 2)
+    self.assertEqual(private_progress.scrub(body, self.s.steps.filter), '')
+    self.assertFalse(self.s.steps.filter.opaque)
+
+  def test_oversized_repeated_jwt_prefix_is_bounded(self):
+    # Run out of process so a slow regex cannot stall the rest of the suite.
+    probe = (
+      'from legatuslib import private_progress\n'
+      'from legatuslib.events import Summary\n'
+      'limit = private_progress.MAX_OVERSIZED_SCAN\n'
+      'body = ("eyJ" * ((limit + 2) // 3))[:limit]\n'
+      'purpose = Summary(audience="private").steps.filter\n'
+      'if private_progress.scrub(body, purpose) or purpose.opaque:\n'
+      '  raise SystemExit("oversized text did not fall back locally")\n'
+    )
+    try:
+      result = subprocess.run([sys.executable, '-B', '-c', probe], cwd=Path(__file__).parent,
+                              capture_output=True, text=True, timeout=5.0)
+    except subprocess.TimeoutExpired:
+      raise self.failureException('Scanning repeated JWT prefixes at the cap exceeded 5 seconds') from None
+    self.assertEqual(result.returncode, 0, result.stderr)
+
+  def test_oversized_jwt_is_harvested_and_redacted_on_later_steps(self):
+    header = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').rstrip(b'=')
+    payload = base64.urlsafe_b64encode(b'{"sub":"synthetic-fixture"}').rstrip(b'=')
+    message = header + b'.' + payload
+    signature = hmac.digest(b'fixture-only-key', message, 'sha256')
+    jwt = (message + b'.' + base64.urlsafe_b64encode(signature).rstrip(b'=')).decode('ascii')
+    cases = (
+      ('punctuation', f'[{jwt}]', jwt),
+      ('glued', f'prefix_{jwt}', 'prefix_' + header.decode('ascii')),
+    )
+    for case, word, secret in cases:
+      with self.subTest(case=case):
+        self.setUp()
+        body = 'echo ' + 'x ' * 10000 + word
+        update(self.s, 'execute', 'oversized', rawInput={'command':body})
+        self.assertFalse(self.s.steps.filter.opaque)
+        self.assertEqual(self.rows()[0], {'state':'active', 'text':'Ran a command'})
+        self.assertIn(secret.casefold(), self.s.steps.filter.secrets)
+        update(self.s, 'execute', 'echo', rawInput={'command':f'git show {word}'})
+        for tagged in (True, False):
+          packet = str(self.s.steps.packet(tagged=tagged))
+          self.assertNotIn(secret, packet)
+          self.assertNotIn(jwt, packet)
+        self.assertNotIn(secret, self.s.steps.find('echo').detail)
+        self.assertNotIn(jwt, self.s.steps.find('echo').detail)
 
   def test_opaque_and_guest_events_never_extract_rich_fields(self):
     class Unreadable(dict):

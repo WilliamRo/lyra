@@ -14,6 +14,7 @@ from .db import Database, loads
 from .events import ApiError, EventLog
 from .favorites import FavoritesMixin
 from .guests import GuestsMixin
+from .mcp import McpMixin
 from .messaging import MessagingMixin
 from .registry import RegistryMixin, ROLE_TIERS
 from .projects import ProjectsMixin
@@ -30,7 +31,7 @@ log = logging.getLogger('lyra')
 
 
 class Lyra(CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin, DiaryMixin, AccountsMixin, GuestsMixin,
-           RegistryMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin):
+           RegistryMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
   def __init__(self, settings, clock=time.time):
@@ -42,6 +43,7 @@ class Lyra(CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin
     self._init_messaging()
     self._init_registry()
     self._init_questions()
+    self._init_mcp()
     self._sync_servers_file()
     self._started_at = self.now()
     self._stop = threading.Event()
@@ -59,6 +61,7 @@ class Lyra(CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin
       self.events.prune(c, now - self.settings.event_retention_days * 86400)
       self.prune_sessions(c, now)
       self.sweep_orphan_attachments(c, now)
+      self.sweep_oauth(c, now)
     if went_offline or expired or reaped_progress or derived_changed:
       self.events.notify()
     # i. Lapsed leases become claimable again; wake long-pollers to retry.
@@ -80,6 +83,7 @@ class Lyra(CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin
     self._stop.set()
     self.events.close()
     self.delivery_cv_notify()
+    self._notify_control_waiters()
 
   # --- board ---------------------------------------------------------------
 

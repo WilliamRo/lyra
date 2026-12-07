@@ -826,7 +826,7 @@ class Loopback(Isolated, fixture.ServerCase):
             {"to": self.pid, "body": "urgent", "mode": "jump"})
         self.assertEqual(status, 200, response)
         jump = response["message"]
-        self.assertEqual(self.app.recipient_modes(self.pid), ["queue", "jump"])
+        self.assertEqual(self.app.recipient_modes(self.pid), ["queue", "jump", "steer"])
         self.assertEqual(self.prompt_count(), 1)
         self.assertEqual([self.app.message_view(m["id"])["state"] for m in (normal, jump)], ["waiting"]*2)
         self.cli("interrupt", self.h)
@@ -924,9 +924,9 @@ class Loopback(Isolated, fixture.ServerCase):
                   "Ask the host owner for more access, or ask again without that step.")
         ended = "Ended after a tool step, without a final answer."
         for label, steps, expected in [
-                ("mixed marker", [text("First<no-re"), text("ply> line.\n<no-reply>Second.")], "First line.\nSecond."),
+                ("mixed marker", [text("First<no-re"), text("ply> line.\n<no-reply>Second.")], "First<no-reply> line.\n<no-reply>Second."),
                 ("marker in earlier step", [text("<no-reply>"), call, done, text("Result.")], "Result."),
-                ("two markers", [text("<no-reply><no-reply>")], NO_TEXT),
+                ("two markers", [text("<no-reply><no-reply>")], "<no-reply><no-reply>"),
                 ("provider cancel preserves final text", [text("Finished."), {"stop": "cancelled"}], "Finished."),
                 ("provider cancel keeps no-reply marker", [text("<no-reply>"), {"stop": "cancelled"}], None),
                 ("silent denial", [denied], reason),

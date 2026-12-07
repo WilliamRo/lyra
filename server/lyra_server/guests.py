@@ -491,6 +491,7 @@ class GuestsMixin:
         person_transform=guest_person,
         visible_people_ids=visible_ids,
         allow_release_ref=False,
+        allow_worker_meta=False,
       )
       return {
         'task': task_meta,
