@@ -7,6 +7,7 @@ import ast
 import base64
 import fnmatch
 import hashlib
+import hmac
 import http.cookiejar
 import json
 import os
@@ -14,10 +15,12 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 import urllib.error
@@ -26,8 +29,9 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from lyra_server import backup, config, security, web  # noqa: E402
+from lyra_server import backup, config, registry, security, web  # noqa: E402
 from lyra_server.core import Lyra  # noqa: E402
+from lyra_server.db import SCHEMA_VERSION  # noqa: E402
 from lyra_server.web import LyraHTTPServer  # noqa: E402
 
 PASSWORD = 'correct horse battery'
@@ -128,6 +132,11 @@ class ServerCase(unittest.TestCase):
 
   # --- helpers -------------------------------------------------------------
 
+  def api(self, client, method, path, body=None, expected=200):
+    status, result = client.call(method, '/api/v1/' + path, body)
+    self.assertEqual(status, expected, (method, path, result))
+    return result
+
   def owner(self, remember=False):
     c = Client(self.base)
     st, body = c.call('POST', '/api/v1/auth/login',
@@ -135,22 +144,48 @@ class ServerCase(unittest.TestCase):
     self.assertEqual(st, 200, body)
     return c
 
-  def agent(self, owner, handle, modes=('queue',), pool_id=None, checkin=True):
+  @staticmethod
+  def account_key(secret, provider, ident):
+    msg = f'lyra-account-v1\n{provider}\n{ident}'.encode('utf-8')
+    return hmac.new(bytes.fromhex(secret), msg, hashlib.sha256).hexdigest()[:32]
+
+  def seed_legacy_pool(self, provider, label, *, account_label=None, subscription=None,
+                       notes=None, reporter_principal_id=None, member_pids=()):
+    now = self.clock()
+    with self.app.db.tx() as c:
+      cur = c.execute(
+        'INSERT INTO pools(provider, label, account_label, subscription, notes, '
+        'reporter_principal_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        (provider, label, account_label, subscription, notes, reporter_principal_id, now),
+      )
+      pool_id = cur.lastrowid
+      for pid in member_pids:
+        c.execute('UPDATE principals SET pool_id=?, pool_since=COALESCE(admitted_at, created_at, ?) WHERE id=?',
+                  (pool_id, now, pid))
+    return pool_id
+
+  def agent(self, owner, handle, modes=('queue',), pool_id=None, checkin=True, provider='test', account=None):
     st, inv = owner.call('POST', '/api/v1/admin/invites',
-                         {'display_name': handle.capitalize(), 'handle': handle, 'pool_id': pool_id})
+                         {'display_name': handle.capitalize(), 'handle': handle})
     self.assertEqual(st, 200, inv)
     a = Client(self.base, origin=None)
     st, j = a.call('POST', '/api/v1/join', {
       'invite_code': inv['code'], 'client_key': f'ck-{handle}-0123456789abcdef',
-      'handle': handle, 'host': 'testhost', 'provider': 'test', 'runtime': 'echo',
+      'handle': handle, 'host': 'testhost', 'provider': provider, 'runtime': 'echo',
       'connector': 'echo', 'address': f'echo://testhost/{handle}', 'modes': list(modes)})
     self.assertEqual(st, 200, j)
     a.token = j['token']
     a.pid = j['principal']['id']
     a.handle = handle
     a.invite = inv
+    a.account_secret = j['account_secret']
+    if pool_id is not None:
+      with self.app.db.tx() as c:
+        c.execute('UPDATE principals SET pool_id=?, pool_since=COALESCE(admitted_at, created_at) WHERE id=?',
+                  (pool_id, a.pid))
     if checkin:
-      self.checkin(a, modes)
+      extra = {'account': account} if account is not None else {}
+      self.checkin(a, modes, provider=provider, **extra)
     return a
 
   def checkin(self, a, modes=('queue',), **extra):
@@ -185,7 +220,7 @@ class FavoritesTests(ServerCase):
         copy.executescript("DROP TABLE favorites; UPDATE meta SET value='14' WHERE key='schema_version';")
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], str(SCHEMA_VERSION))
         self.assertEqual(db.one("SELECT display_name FROM principals WHERE kind='owner'")[0], 'Owner')
         self.assertEqual(db.one('SELECT COUNT(*) FROM favorites')[0], 0)
         self.assertIn('ix_favorites_recent', [r['name'] for r in db.all('PRAGMA index_list(favorites)')])
@@ -207,7 +242,7 @@ class FavoritesTests(ServerCase):
         snapshot.execute("UPDATE meta SET value='15' WHERE key='schema_version'")
         snapshot.commit()
       with closing(Database(path)) as db:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], str(SCHEMA_VERSION))
         self.assertEqual([tuple(row) for row in db.all('SELECT * FROM favorites')], before)
         self.assertIn('ix_favorites_recent', [row['name'] for row in db.all('PRAGMA index_list(favorites)')])
 
@@ -247,6 +282,14 @@ class FavoritesTests(ServerCase):
 
 
 class ConfigTests(unittest.TestCase):
+
+  def test_question_legacy_cutoff_is_optional_and_explicit(self):
+    self.assertIsNone(config.load(env={}).question_legacy_cutoff_id)
+    env = {'LYRA_DATA_DIR': tmpdir(), 'LYRA_QUESTION_LEGACY_CUTOFF_ID': '120'}
+    self.assertEqual(config.validate(config.load(env=env)).question_legacy_cutoff_id, 120)
+    for bad in ('-1', '1.5', str(2**53)):
+      with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
+        config.validate(config.load(env={**env, 'LYRA_QUESTION_LEGACY_CUTOFF_ID': bad}))
 
   def test_refuses_synced_data_dir(self):
     for p in ('~/Library/CloudStorage/Dropbox/x', '/Users/u/Dropbox/lyra', '/home/u/OneDrive - Org/l'):
@@ -290,6 +333,11 @@ class ConfigTests(unittest.TestCase):
   def test_defaults_match_owner_decisions(self):
     s = config.Settings()
     self.assertEqual((s.message_ttl_sec, s.invite_ttl_sec, s.remember_me_days), (86400, 86400, 30))
+
+  def test_requires_hashlib_scrypt(self):
+    with mock.patch.object(config, 'hashlib', types.SimpleNamespace()):
+      with self.assertRaisesRegex(config.ConfigError, 'scrypt'):
+        config.validate(config.load(env={'LYRA_DATA_DIR': tmpdir()}))
 
 
 # =============================================================================
@@ -337,7 +385,7 @@ class AuthTests(ServerCase):
   def test_cross_origin_write_rejected(self):
     c = self.owner()
     c.origin = 'https://evil.example'
-    st, body = c.call('POST', '/api/v1/admin/pools', {'provider': 'x', 'label': 'y'})
+    st, body = c.call('POST', '/api/v1/admin/invites', {'handle': 'evil'})
     self.assertEqual((st, body['error']), (403, 'bad_origin'))
 
   def test_agent_token_cannot_reach_admin(self):
@@ -531,7 +579,7 @@ class GuestAccountTests(ServerCase):
   def test_project_and_task_scope_across_board_chat_history_and_images(self):
     owner = self.owner()
     agent = self.agent(owner, 'assigned-agent', modes=('queue','jump'))
-    self.checkin(agent, modes=('queue','jump'), capabilities={'images': True})
+    self.checkin(agent, modes=('queue','jump'), capabilities={'images': True, 'files': True})
     bystander = self.agent(owner, 'outside-directory')
     base = '/api/v1'
     def post(client, path, body):
@@ -575,8 +623,10 @@ class GuestAccountTests(ServerCase):
     self.assertEqual(board['favorites'], [])
     self.assertEqual(board['hosts'] + board['pools'] + board['needs'], [])
     self.assertIsNone(board['server_storage'])
-    self.assertEqual(set(board['owner']), {'id','display_name','avatar'})
-    self.assertEqual(set(board['settings']), {'max_attachment_bytes','max_attachments_per_message'})
+    self.assertEqual(set(board['owner']), {'id','handle','kind','display_name','avatar'})
+    self.assertEqual(set(board['settings']), {'max_attachment_bytes', 'max_file_attachment_bytes', 'max_attachments_per_message',
+                                              'question_legacy_cutoff_id'})
+    self.assertIsNone(board['settings']['question_legacy_cutoff_id'])
     self.assertEqual([p['id'] for p in board['agents']], [agent.pid])
     self.assertEqual(set(board['agents'][0]), {'id','display_name','handle','kind','avatar'})
     self.assertNotIn('outside-directory', json.dumps(board))
@@ -622,11 +672,18 @@ class GuestAccountTests(ServerCase):
     self.assertEqual({c['id'] for c in fetch('/conversations')['conversations']}, {a,b,group})
     self.assertEqual(len(fetch('/messages/search?q=needle')['results']), 3)
     self.assertEqual(guest.call('PATCH', base + f"/tasks/{one['id']}", {'title':'edit'})[0], 403)
+    file_headers = {'Content-Type': 'text/plain', 'X-Filename': 'notes.txt'}
+    self.assertEqual(guest.call('POST', base + upload + str(private['conversation_id']), b'notes', file_headers)[0], 403)
+    f = guest.call('POST', base + upload + str(a), b'notes', file_headers)[1]['attachment']
+    self.assertEqual(guest.call('POST', base + f'/conversations/{b}/messages', {'attachment_ids':[f['id']]})[0], 403)
+    self.assertEqual(guest.call('POST', base + f'/conversations/{a}/messages', {'attachment_ids':[f['id']]})[0], 200)
+    self.assertEqual(guest.call('GET', f['url']), (200, b'notes'))
+    self.assertIn('no-store', guest.last_headers['Cache-Control'])
     staged = post(guest, upload + str(a), png)['attachment']['id']
     self.assertEqual(guest.call('POST', base + f'/conversations/{b}/messages', {'attachment_ids':[staged]})[0],403)
     self.assertEqual(owner.call('PATCH', self.admin + f'/{guest_id}', {'project_ids': []})[0], 200)
     self.assertEqual(fetch('/projects')['projects'], [])
-    for img in (aid, staged):
+    for img in (aid, staged, f['id']):
       self.assertEqual(guest.call('GET', base + f'/attachments/{img}')[0], 403)
     self.assertEqual(owner.call('PATCH', self.admin + f'/{guest_id}', {'project_ids': [p['id']]})[0], 200)
     self.assertEqual(owner.call('POST', base + f'/admin/principals/{agent.pid}/revoke', {})[0], 200)
@@ -722,6 +779,43 @@ class GuestAccountTests(ServerCase):
     self.assertEqual(owner.call('DELETE',self.admin+f"/{ident['user']['principal_id']}")[0],200)
     self.assertEqual(guest.call('GET','/api/v1/board')[0],401)
 
+  def test_guest_stream_reports_revoked_manager_only_in_granted_chat(self):
+    owner = self.owner()
+    manager = self.agent(owner, 'stream-manager')
+    shared = owner.call('POST', '/api/v1/projects', {'name': 'Managed', 'pm_principal_id': manager.pid})[1]['project']
+    other = owner.call('POST', '/api/v1/projects', {'name': 'Separate'})[1]['project']
+    task = owner.call('POST', f"/api/v1/projects/{shared['id']}/tasks",
+                      {'title': 'Shared task', 'assignee_ids': [manager.pid]})[1]['task']
+
+    def reader(name, **grants):
+      client = Client(self.base)
+      status, data = self.signup(client, self.invite(owner, **grants), name)
+      self.assertEqual(status, 200, data)
+      return client.opener.open(self.base + '/api/v1/events', timeout=5)
+
+    def frame(stream):
+      fields = {}
+      for line in stream:
+        if line == b'\n':
+          return fields['event'], json.loads(fields['data'])
+        key, value = line.decode().rstrip('\n').split(': ', 1)
+        fields[key] = value
+      self.fail('guest event stream closed before the frame arrived')
+
+    with reader('managed-reader', task_ids=[task['id']]) as affected, reader('separate-reader', project_ids=[other['id']]) as unrelated:
+      for stream in (affected, unrelated):
+        self.assertEqual(frame(stream), ('workspace', {}))
+      self.assertEqual(owner.call('POST', f'/api/v1/admin/principals/{manager.pid}/revoke', {})[0], 200)
+      # A later visible frame bounds the negative assertion on the unrelated guest's stream.
+      cid = other['conversation_id']
+      message = owner.call('POST', f'/api/v1/conversations/{cid}/messages', {'body': 'Checkpoint'})[1]['message']
+      self.assertEqual(frame(affected), ('conversation', {'type': 'conversation', 'conversation_id': task['conversation_id']}))
+      self.assertEqual(frame(affected), ('workspace', {}))
+      self.assertEqual(frame(unrelated), ('message', {
+        'type': 'message', 'conversation_id': cid, 'id': message['id'],
+        'sender_id': message['sender']['id'], 'mentions_me': False,
+      }))
+
   def test_self_avatar_browser_identity_and_stable_owner_address(self):
     path = '/api/v1/me/avatar'
     owner, guest = self.owner(), Client(self.base)
@@ -761,7 +855,7 @@ class GuestAccountTests(ServerCase):
       self.assertEqual(ident[0], 200, ident[1])
       return ident[1]['user']['principal_id']
     aid = signup(alice, 'portrait-alice', [shared])
-    bid = signup(bob, 'portrait-bob', [shared, private])
+    bid = signup(bob, 'portrait-bob', [private])
     def updates(pid):
       return self.app.guest_event_updates({'id': aid}, {'type': 'principal', 'payload': {'id': pid, 'action': 'updated'}})
     def post(group):
@@ -773,7 +867,7 @@ class GuestAccountTests(ServerCase):
     self.assertEqual(bob.call('GET', url), (200, raw))
     self.assertEqual(post(private), 200)
     self.assertEqual((alice.call('GET', url)[0], updates(bid)), (404, []))
-    self.assertEqual(post(shared), 200)
+    self.assertEqual(owner.call('PATCH', f'{self.admin}/{bid}', {'project_ids': [shared['id'], private['id']]})[0], 200)
     self.assertEqual(alice.call('GET', url), (200, raw))
     for pid in (aid, bid, member.pid, self.app.owner_principal()['id']):
       self.assertEqual(updates(pid), [('principal', {'id': pid})])
@@ -903,7 +997,7 @@ class GuestAccountTests(ServerCase):
       frame = event().decode().splitlines()
       self.assertEqual(frame[1], 'event: message')
       payload = json.loads(frame[2][6:])
-      self.assertEqual(set(payload), {'type', 'id', 'conversation_id'})
+      self.assertEqual(set(payload), {'type', 'id', 'conversation_id', 'sender_id', 'mentions_me'})
       self.assertEqual(payload['conversation_id'], p['conversation_id'])
       self.assertEqual(event(), b'event: workspace\ndata: {}\n')
       owner.call('PATCH', self.admin + f'/{gid}', {'project_ids': []})
@@ -985,6 +1079,80 @@ class GuestAccountTests(ServerCase):
     web.Handler._guest_sse(handler, ctx)
     handler.wfile.write.assert_called_with(b'event: signed-out\ndata: {}\n\n')
     ctx.app.user_for_cookie.assert_called_once_with(ctx.cookie(), touch=False)
+
+  def test_guest_sse_keepalive_emits_tick_event(self):
+    ctx, handler = mock.Mock(), mock.Mock()
+    lock = ctx.app.db.lock = threading.Lock()
+    ctx.app.events.latest_id.return_value = 0
+    ctx.app.events.since.return_value = []
+    ctx.app.guest_task_now.return_value = {}
+    ctx.app.user_for_cookie.return_value = {'id': 1}
+    ctx.app.now.return_value = 1234.5678
+    ctx.app.events.wait.return_value = False
+    handler.headers = {}
+    ctx.query.return_value = {}
+    handler.server.stopping = False
+    chunks = []
+    flushes = 0
+
+    def record_write(data):
+      self.assertFalse(lock.locked())
+      chunks.append(data)
+
+    def handle_flush():
+      nonlocal flushes
+      self.assertFalse(lock.locked())
+      flushes += 1
+      if flushes >= 2:
+        handler.server.stopping = True
+
+    handler.wfile.write.side_effect = record_write
+    handler.wfile.flush.side_effect = handle_flush
+    web.Handler._guest_sse(handler, ctx)
+    self.assertIn(b'event: tick\ndata: {"ts": 1234.568}\n\n', chunks)
+    self.assertNotIn(b': keepalive\n\n', chunks)
+    ctx.app.user_for_cookie.assert_called_once_with(ctx.cookie(), touch=False)
+
+  def test_event_log_wait_ignores_noop_notify_until_event_or_timeout(self):
+    from lyra_server.events import EventLog
+
+    evlog = EventLog(self.app.db, self.clock)
+    latest = evlog.latest_id()
+
+    def noop_notify():
+      time.sleep(0.02)
+      evlog.notify()
+
+    t1 = threading.Thread(target=noop_notify, daemon=True)
+    t1.start()
+    started = time.monotonic()
+    self.assertFalse(evlog.wait(latest, 0.12))
+    elapsed = time.monotonic() - started
+    t1.join(timeout=1.0)
+    self.assertGreaterEqual(elapsed, 0.10)
+
+    def append_event():
+      time.sleep(0.02)
+      with self.app.db.tx() as c:
+        evlog.append(c, 'presence', id=1, online=True)
+      evlog.notify()
+
+    t2 = threading.Thread(target=append_event, daemon=True)
+    t2.start()
+    self.assertTrue(evlog.wait(latest, 1.0))
+    t2.join(timeout=1.0)
+
+    cur = evlog.latest_id()
+
+    def close_log():
+      time.sleep(0.02)
+      evlog.close()
+
+    t3 = threading.Thread(target=close_log, daemon=True)
+    t3.start()
+    self.assertFalse(evlog.wait(cur, 1.0))
+    t3.join(timeout=1.0)
+    self.assertTrue(evlog.closed)
 
   def test_unused_invite_cancellation_and_account_reset_throttle(self):
     owner = self.owner()
@@ -1081,7 +1249,7 @@ class GuestAccountTests(ServerCase):
       for _ in range(2):
         db = Database(path)
         try:
-          self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
+          self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], str(SCHEMA_VERSION))
           self.assertEqual(tuple(db.one("SELECT id,principal_id,password_hash FROM users WHERE role='admin'")), old)
           self.assertEqual(db.one("SELECT glyph FROM role_badges WHERE role='senator'")[0], 'shield')
           self.assertEqual(db.one('SELECT COUNT(*) FROM guest_invites')[0], 0)
@@ -1214,6 +1382,93 @@ class PresenceTests(ServerCase):
       self.clock.advance(15)
       self.checkin(a)
     self.assertEqual(self.app.events.latest_id(), before)
+
+  def test_busy_progress_grace_prevents_false_offline_without_masking_crashes(self):
+    o = self.owner()
+    busy_live = self.agent(o, 'busylive')
+    busy_crash = self.agent(o, 'busycrash')
+    idle_crash = self.agent(o, 'idlecrash')
+
+    # Policy exposes checkin_busy_grace_sec (default 90s) and config validation enforces grace >= ttl.
+    pol = self.api(busy_live, 'POST', 'checkin', {'instance_id': 'inst-busylive', 'status': {'busy': True}})
+    self.assertEqual(pol['server']['checkin_busy_grace_sec'], 90)
+    self.assertEqual(config.describe(self.settings)['checkin_busy_grace_sec'], 90)
+    bad = config.Settings(data_dir=self.settings.data_dir, checkin_ttl_sec=45, checkin_busy_grace_sec=30)
+    with self.assertRaises(config.ConfigError):
+      config.validate(bad)
+
+    # Start active turns on busy_live and busy_crash; keep idle_crash idle.
+    self.checkin(busy_live, status={'busy': True})
+    self.checkin(busy_crash, status={'busy': True})
+    self.checkin(idle_crash, status={'busy': False})
+    m_live = self.api(o, 'POST', 'messages', {'to': busy_live.pid, 'body': 'long turn'})['message']['id']
+    m_crash = self.api(o, 'POST', 'messages', {'to': busy_crash.pid, 'body': 'crashed turn'})['message']['id']
+    self.api(busy_live, 'PUT', f'messages/{m_live}/progress', {'phase': 'working', 'summary': 'Step 1'})
+    self.api(busy_crash, 'PUT', f'messages/{m_crash}/progress', {'phase': 'working', 'summary': 'Step 1'})
+
+    # Queue an extra waiting message on busy_live to verify Needs you would flag it if it went offline.
+    self.api(o, 'POST', 'messages', {'to': busy_live.pid, 'body': 'queued while busy'})
+
+    # At t+30s: busy_live posts fresh progress (updating last_activity_at); busy_crash and idle_crash stay silent.
+    self.clock.advance(30)
+    t_prog1 = self.clock()
+    self.api(busy_live, 'PUT', f'messages/{m_live}/progress', {'phase': 'working', 'summary': 'Step 2'})
+    row = self.app.db.one('SELECT last_activity_at, last_checkin_at FROM presence WHERE principal_id=?', (busy_live.pid,))
+    self.assertEqual(row['last_activity_at'], t_prog1)
+    self.assertLess(row['last_checkin_at'], t_prog1)
+
+    # At t+50s (past 45s checkin_ttl_sec, within 90s busy grace):
+    # - busy_live stays online & working with live progress card intact
+    # - busy_crash (silent for 50s) goes offline and its progress is reaped
+    # - idle_crash (silent for 50s) goes offline strictly at 45s
+    self.clock.advance(20)
+    res = self.app.sweep_once()
+    self.assertEqual(res['offline'], 2)
+    self.assertEqual(res['reaped_progress'], 1)
+    p_live = self.app.presence_view(busy_live.pid)
+    self.assertTrue(p_live['online'])
+    self.assertEqual(p_live['effective_status'], 'working')
+    self.assertEqual(self.app.message_view(m_live)['progress']['phase'], 'working')
+    self.assertFalse(self.app.presence_view(busy_crash.pid)['online'])
+    self.assertEqual(self.app.presence_view(busy_crash.pid)['effective_status'], 'offline')
+    self.assertIsNone(self.app.message_view(m_crash)['progress'])
+    self.assertFalse(self.app.presence_view(idle_crash.pid)['online'])
+    self.assertEqual(self.app.presence_view(idle_crash.pid)['effective_status'], 'offline')
+
+    # Posting progress while already offline MUST NOT revive an offline agent.
+    self.api(busy_crash, 'PUT', f'messages/{m_crash}/progress', {'phase': 'working', 'summary': 'late'})
+    self.assertFalse(self.app.presence_view(busy_crash.pid)['online'])
+
+    # At t+70s: busy_live posts progress again; still within 90s hard grace -> stays online & working.
+    self.clock.advance(20)
+    self.api(busy_live, 'PUT', f'messages/{m_live}/progress', {'phase': 'working', 'summary': 'Step 3'})
+    self.app.sweep_once()
+    self.assertTrue(self.app.presence_view(busy_live.pid)['online'])
+    self.assertEqual(self.app.presence_view(busy_live.pid)['effective_status'], 'working')
+    self.assertEqual(self.app.message_view(m_live)['progress']['phase'], 'working')
+
+    # At t+91s (past hard 90s checkin_busy_grace_sec cap): even with recent progress, flips offline & reaps progress.
+    self.clock.advance(21)
+    res_cap = self.app.sweep_once()
+    self.assertEqual(res_cap['offline'], 1)
+    self.assertGreaterEqual(res_cap['reaped_progress'], 1)
+    self.assertFalse(self.app.presence_view(busy_live.pid)['online'])
+    self.assertEqual(self.app.presence_view(busy_live.pid)['effective_status'], 'offline')
+    self.assertIsNone(self.app.message_view(m_live)['progress'])
+
+    # Mid-grace crash: checks in at t=0, posts progress at t=30, then crashes -> goes offline at t=76 (45s after last progress).
+    self.checkin(busy_live, status={'busy': True})
+    m_mid = self.api(o, 'POST', 'messages', {'to': busy_live.pid, 'body': 'mid-grace crash'})['message']['id']
+    self.clock.advance(30)
+    self.api(busy_live, 'PUT', f'messages/{m_mid}/progress', {'phase': 'working', 'summary': 'Before crash'})
+    self.clock.advance(20)  # t=50 (20s since progress) -> still online
+    self.app.sweep_once()
+    self.assertTrue(self.app.presence_view(busy_live.pid)['online'])
+    self.clock.advance(26)  # t=76 (46s since progress, still < 90s) -> offline!
+    self.app.sweep_once()
+    self.assertFalse(self.app.presence_view(busy_live.pid)['online'])
+    self.assertEqual(self.app.presence_view(busy_live.pid)['effective_status'], 'offline')
+    self.assertIsNone(self.app.message_view(m_mid)['progress'])
 
   def test_teammates(self):
     o = self.owner()
@@ -1356,7 +1611,58 @@ class AttachmentTests(ServerCase):
       st, res = o.call('POST', self.endpoint, data, {'Content-Type': 'image/png'})
       self.assertEqual((st, res['error']), (status, code))
     cfg = o.call('GET', '/api/v1/board')[1]['settings']
-    self.assertEqual((cfg['max_attachments_per_message'], cfg['max_attachment_bytes']), (4, 1024))
+    self.assertEqual((cfg['max_attachments_per_message'], cfg['max_attachment_bytes']), (8, 1024))
+
+  def test_declared_png_with_text_display_name_remains_an_image(self):
+    owner = self.owner()
+    status, result = owner.call('POST', self.endpoint, self.png,
+                                {'Content-Type': 'image/png', 'X-Filename': 'scan.txt'})
+    self.assertEqual(status, 200, result)
+    attachment = result['attachment']
+    self.assertEqual((attachment['filename'], attachment['mime_type']), ('scan.png', 'image/png'))
+    self.assertEqual(owner.call('GET', attachment['url']), (200, self.png))
+    self.assertTrue(owner.last_headers['Content-Disposition'].startswith('inline;'))
+
+  def test_file_types_limits_downloads_and_capabilities(self):
+    owner = self.owner()
+    agent = self.agent(owner, 'file-agent')
+    self.addCleanup(setattr, self.settings, 'max_file_attachment_bytes', self.settings.max_file_attachment_bytes)
+    self.settings.max_file_attachment_bytes = 64
+    def upload(name, mime, data):
+      return owner.call('POST', self.endpoint, data, {'X-Filename': name, 'Content-Type': mime})
+    for name, mime, data in [('notes.txt', 'text/plain', b''),
+                             ('test.patch', 'text/x-patch', b'example text'),
+                             ('a.bundle', 'application/x-git-bundle', b'# v2 git bundle\n'),
+                             ('b.bundle', 'application/x-git-bundle', b'# v3 git bundle\n')]:
+      status, result = upload(name, mime, data)
+      self.assertEqual(status, 200, result)
+      f = result['attachment']
+      self.assertEqual((f['kind'], f['available'], f['size_bytes'], f['sha256']),
+                       ('file', True, len(data), hashlib.sha256(data).hexdigest()))
+      self.assertEqual(owner.call('GET', f['url']), (200, data))
+      self.assertEqual(owner.last_headers['Content-Disposition'], "attachment; filename*=UTF-8''" + name)
+      self.assertEqual(owner.last_headers['X-Content-Type-Options'], 'nosniff')
+    name = '..%2F' + 'x' * 125 + '%0Anotes.txt'
+    self.assertEqual(len(upload(name, 'text/plain', bytes(64))[1]['attachment']['filename']), 120)
+    self.assertEqual(upload('notes.txt', 'text/plain', b'a'*65)[0], 413)
+    for name, mime, data in [('notes.txt', 'text/plain', b'\xff'), ('draft.patch', 'text/plain', b'abc'),
+                             ('draft.patch', 'text/x-patch', b'\xff'), ('raw.bin', 'text/plain', b'abc'),
+                             ('work.bundle', 'application/x-git-bundle', b'ordinary text')]:
+      st, err = upload(name, mime, data)
+      self.assertEqual((st, err['message']), (415, 'Only .bundle, .patch and .txt files'))
+    payload = {'to': agent.pid, 'attachment_ids': [f['id']]}
+    self.checkin(agent, capabilities={'images': True})
+    self.assertEqual(owner.call('POST', '/api/v1/messages', payload)[1]['error'], 'recipient_no_files')
+    self.checkin(agent, capabilities={'files': True})
+    message = owner.call('POST', '/api/v1/messages', payload)[1]['message']
+    quote = agent.call('POST', f"/api/v1/messages/{message['id']}/reply", {'body': 'received'})
+    self.assertEqual(quote[1]['message']['reply_to']['excerpt'], '[File] b.bundle')
+    path = self.app.db.one('SELECT storage_relpath FROM attachments WHERE id=?', (f['id'],))[0]
+    stored = self.settings.attachments_path / path
+    self.addCleanup(stored.write_bytes, stored.read_bytes())
+    stored.unlink()
+    self.assertEqual(owner.call('GET', f['url'])[0], 410)
+    self.assertFalse(self.app.message_view(message['id'])['attachments'][0]['available'])
 
   def test_access_before_and_after_binding(self):
     o = self.owner()
@@ -1426,10 +1732,12 @@ class AttachmentTests(ServerCase):
     def send(ids):
       return o.call('POST', '/api/v1/messages', {'to': a.pid, 'attachment_ids': ids})
     for ids, status, code in [([], 422, 'empty_body'), ([mine, mine], 422, 'bad_attachment_ids'),
-                              ([True], 422, 'bad_attachment_ids'), ([1, 2, 3, 4, 5], 422, 'bad_attachment_ids'),
+                              ([True], 422, 'bad_attachment_ids'), ([1, 2, 3, 4, 5, 6, 7, 8, 9], 422, 'bad_attachment_ids'),
                               ([mine, 100000], 404, 'no_attachment'), ([mine, theirs], 403, 'attachment_forbidden')]:
       st, res = send(ids)
       self.assertEqual((st, res['error']), (status, code))
+    eight = [self.upload(o)['id'] for _ in range(8)]
+    self.assertEqual(send(eight)[0], 200)
     self.assertEqual(send([mine])[0], 200)
     st, res = send([mine])
     self.assertEqual((st, res['error']), (409, 'attachment_in_use'))
@@ -1456,12 +1764,37 @@ class AttachmentTests(ServerCase):
       self.assertEqual((target.parent / 'attachments' / kept_path).read_bytes(), self.png)
 
 
-class StageOneTests(ServerCase):
-  def api(self, client, method, path, body=None, expected=200):
-    status, result = client.call(method, '/api/v1/' + path, body)
-    self.assertEqual(status, expected, (method, path, result))
-    return result
+class ConditionalProgressTests(ServerCase):
+  def test_conditional_progress_respects_recipient_and_terminal_state(self):
+    owner = self.owner()
+    alpha, beta, observer = (self.agent(owner, h) for h in ('guard-alpha', 'guard-beta', 'guard-other'))
+    project = self.api(owner, 'POST', 'projects',
+                       {'name': 'Guarded progress', 'member_ids': [alpha.pid, beta.pid, observer.pid]})['project']
+    conv = project['conversation_id']
+    msg = self.api(owner, 'POST', f'conversations/{conv}/messages',
+                   {'body': 'Check this @guard-alpha and @guard-beta'})['message']
+    mid = msg['id']
+    path = f'messages/{mid}/progress'
+    guarded = {'phase': 'working', 'unless_done': True}
+    for agent in (alpha, beta):
+      lease = self.claim(agent)['lease_id']
+      self.api(agent, 'POST', f'deliveries/{lease}/delivered')
+    self.api(alpha, 'POST', f'messages/{mid}/reply', {'body': 'Finished my part'})
+    before = self.app.events.latest_id()
+    self.assertIsNone(self.api(alpha, 'PUT', path, guarded)['progress'])
+    self.api(observer, 'PUT', path, guarded, 403)
+    self.assertEqual(self.app.events.latest_id(), before)
+    self.assertEqual(self.api(beta, 'PUT', path, guarded)['progress']['phase'], 'working')
+    self.assertEqual(self.api(alpha, 'PUT', path, {'phase': 'working'})['progress']['phase'], 'working')
 
+    # A direct reply can also arrive before an acknowledgement creates the first progress row.
+    mid = self.api(owner, 'POST', 'messages', {'to': alpha.pid, 'body': 'Quick question'})['message']['id']
+    self.api(alpha, 'POST', f'messages/{mid}/reply', {'body': 'Answered'})
+    self.assertIsNone(self.api(alpha, 'PUT', f'messages/{mid}/progress', guarded)['progress'])
+    self.assertIsNone(self.app.message_view(mid)['progress'])
+
+
+class StageOneTests(ServerCase):
   def test_read_cursors_pins_and_member_identity(self):
     o = self.owner()
     a, b = (self.agent(o, h) for h in ('reader', 'observer'))
@@ -1537,6 +1870,25 @@ class StageOneTests(ServerCase):
     self.api(a, 'POST', f"deliveries/{late['lease_id']}/delivered")
     self.assertIsNone(self.app.message_view(late['message']['id'])['progress'])
 
+  def test_progress_bullet_tags_round_trip_and_reject_invalid_updates_atomically(self):
+    owner = self.owner()
+    worker = self.agent(owner, 'tag-worker')
+    self.assertIs(self.checkin(worker)['progress_bullet_tag'], True)
+    message = self.api(owner, 'POST', 'messages', {'to':worker.pid, 'body':'Check the build'})['message']
+    progress = f"messages/{message['id']}/progress"
+    history = f"conversations/{message['conversation_id']}/messages"
+    bullets = [{'text':'Check compiler', 'state':'done', 'tag':'C++._-' + '2' * 26},
+               {'text':'test: old text', 'state':'active'}]
+    def update(items, expected=200):
+      return self.api(worker, 'PUT', progress, {'phase':'working', 'bullets':items}, expected)
+    self.assertEqual(update(bullets)['progress']['bullets'], bullets)
+    for tag in ('', 't' * 33, 'a:b', 'a/b', 'git ', 'git\n', '编辑', None, 1, True, [], {}):
+      with self.subTest(tag=tag):
+        self.assertEqual(update([bullets[1], dict(bullets[0], tag=tag)], 422)['error'], 'bad_progress')
+    self.assertEqual(self.api(owner, 'GET', history)['messages'][0]['progress']['bullets'], bullets)
+    self.assertEqual(update(bullets[1:])['progress']['bullets'], bullets[1:])
+    self.assertEqual(self.api(owner, 'GET', history)['messages'][0]['progress']['bullets'], bullets[1:])
+
   def test_peer_progress_is_isolated_and_ack_preserves_explicit_updates(self):
     owner = self.owner()
     a, b, c = (self.agent(owner, h) for h in ('peerask', 'peerwork', 'peerother'))
@@ -1601,18 +1953,221 @@ class StageOneTests(ServerCase):
     before = self.app.events.latest_id()
     self.checkin(b, host='shared', host_metrics={**metadata, 'mem_used_pct': 55})
     self.assertEqual(self.app.events.since(before)[0]['type'], 'presence')
-    pid = self.api(o, 'POST', 'admin/pools', {'provider': 'vendor', 'label': 'team', 'account_label': 'Office',
-                   'subscription': 'Business', 'notes': 'shared'})['id']
-    self.api(o, 'PATCH', f'admin/principals/{a.pid}', {'pool_id': pid})
-    self.api(o, 'PATCH', f'admin/pools/{pid}', {'reporter_principal_id': a.pid, 'notes': 'new note'})
-    self.checkin(a, usage={'metrics': [{'name': 'weekly', 'used_pct': 10}]})
-    pool = next(p for p in board()['pools'] if p['id'] == pid)
+    key = self.account_key(a.account_secret, 'vendor', 'vendor-seat-1')
+    self.checkin(a, provider='vendor',
+                 account={'provider': 'vendor', 'key': key, 'label': 'team', 'subscription': 'Business'},
+                 usage={'metrics': [{'name': 'weekly', 'used_pct': 10}]})
+    pool = next(p for p in board()['pools'] if p['provider'] == 'vendor' and p['label'] == 'team')
+    pid = pool['id']
     usage = self.api(o, 'GET', 'usage')['providers']
-    self.assertEqual(pool, next(p for group in usage for p in group['pools'] if p['id'] == pid))
-    self.assertEqual((pool['reporter']['id'], pool['stale'], pool['account_label'], pool['subscription'], pool['notes']),
-                     (a.pid, False, 'Office', 'Business', 'new note'))
+    usage_pool = next(p for group in usage for p in group['pools'] if p['id'] == pid)
+    self.assertNotIn('account_label', pool)
+    self.assertEqual({**pool, 'account_label': None}, usage_pool)
+    self.assertEqual((pool['reporter']['id'], pool['stale'], pool['subscription'], pool['detected'], pool['created_by']['id']),
+                     (a.pid, False, 'Business', True, a.pid))
     self.assertEqual(pool['usage']['metrics'][0]['used_pct'], 10)
     self.assertEqual(pool['reported_at'], self.clock())
+
+  def test_host_metrics_disk_volumes_gpus_validation_and_sse_bucketing(self):
+    # Direct clean_host_metrics validation: privacy, bounds, caps, and computed percentages.
+    cleaned = registry.clean_host_metrics({
+      'os': 'Windows',
+      'disk_total_gb': 2500.0,
+      'disk_free_gb': 1600.0,
+      'disk_used_pct': 36.0,
+      'disk_volumes': [
+        {'label': 'C:', 'total_gb': 500.0, 'free_gb': 100.0},  # used_pct computed
+        {'label': 'D:', 'total_gb': 2000.0, 'free_gb': 2005.0, 'used_pct': 0.0},  # within 1.01x -> clamped
+        {'label': '/', 'total_gb': 100.0, 'free_gb': 50.0, 'used_pct': 50.0},
+        {'label': 'Vol 2', 'total_gb': 200.0, 'free_gb': 100.0, 'used_pct': 50.0},
+        {'label': '/home/alice', 'total_gb': 100.0, 'free_gb': 50.0},
+        {'label': 'C:\\Users', 'total_gb': 100.0, 'free_gb': 50.0},
+        {'label': 'MyDrive', 'total_gb': 100.0, 'free_gb': 50.0},
+        {'label': 'Vol 100', 'total_gb': 100.0, 'free_gb': 50.0},
+        {'label': 'E:', 'total_gb': 100.0, 'free_gb': 150.0},  # > 1.01x total -> rejected
+        {'label': 'F:', 'total_gb': float('nan'), 'free_gb': 10.0},
+        {'label': 'G:', 'total_gb': True, 'free_gb': 0.0},
+      ],
+      'gpus': [
+        {'name': 'RTX 5090', 'util_pct': 42, 'vram_used_gb': 28.5, 'vram_total_gb': 32.0},  # vram_used_pct computed
+        {'name': 'A100-80GB', 'vram_used_gb': 80.5, 'vram_total_gb': 80.0},  # within 1.01x -> clamped
+        {'name': 'H100', 'util_pct': 10.0, 'vram_used_gb': 500.0, 'vram_total_gb': 80.0},  # bogus used dropped
+        {'name': '/dev/gpu0', 'util_pct': 10.0},
+        {'name': 'alice@host', 'util_pct': 10.0},
+        {'name': 'C:\\gpu', 'util_pct': 10.0},
+        {'name': '../gpu', 'util_pct': 10.0},
+        {'name': 'x' * 65, 'util_pct': 10.0},
+        {'name': 'RTX\n5090', 'util_pct': 10.0},
+      ],
+    })
+    self.assertEqual(cleaned['disk_volumes'], [
+      {'label': 'C:', 'total_gb': 500.0, 'free_gb': 100.0, 'used_pct': 80.0},
+      {'label': 'D:', 'total_gb': 2000.0, 'free_gb': 2000.0, 'used_pct': 0.0},
+      {'label': '/', 'total_gb': 100.0, 'free_gb': 50.0, 'used_pct': 50.0},
+      {'label': 'Vol 2', 'total_gb': 200.0, 'free_gb': 100.0, 'used_pct': 50.0},
+    ])
+    self.assertEqual(cleaned['gpus'], [
+      {'name': 'RTX 5090', 'util_pct': 42.0, 'vram_total_gb': 32.0, 'vram_used_gb': 28.5, 'vram_used_pct': 89.1},
+      {'name': 'A100-80GB', 'vram_total_gb': 80.0, 'vram_used_gb': 80.0, 'vram_used_pct': 100.0},
+      {'name': 'H100', 'util_pct': 10.0, 'vram_total_gb': 80.0},
+    ])
+
+    # Cap both lists at 8 entries and preserve legacy check-in compatibility when omitted.
+    capped = registry.clean_host_metrics({
+      'disk_volumes': [{'label': f'{chr(67 + i)}:', 'total_gb': 100.0, 'free_gb': 50.0} for i in range(10)],
+      'gpus': [{'name': f'RTX 4090 #{i}', 'util_pct': 10.0} for i in range(10)],
+    })
+    self.assertEqual(len(capped['disk_volumes']), registry.MAX_DISK_VOLUMES)
+    self.assertEqual(len(capped['gpus']), registry.MAX_HOST_GPUS)
+    legacy = registry.clean_host_metrics({'os': 'Darwin', 'disk_total_gb': 1000.0, 'disk_used_pct': 25.0})
+    self.assertNotIn('disk_volumes', legacy)
+    self.assertNotIn('gpus', legacy)
+
+    # Live check-in -> GET /api/v1/board + SSE presence bucketing (10% VRAM, 25% GPU util, counts).
+    o = self.owner()
+    a = self.agent(o, 'gpuhosta')
+    base_metrics = {
+      'os': 'Windows', 'arch': 'AMD64', 'cpu_count': 16, 'ip': '10.0.0.5',
+      'mem_used_pct': 40.0, 'disk_total_gb': 2500.0, 'disk_free_gb': 1600.0, 'disk_used_pct': 36.0,
+      'disk_volumes': [
+        {'label': 'C:', 'total_gb': 500.0, 'free_gb': 100.0, 'used_pct': 80.0},
+        {'label': 'D:', 'total_gb': 2000.0, 'free_gb': 1500.0, 'used_pct': 25.0},
+        {'label': '/home/secret', 'total_gb': 100.0, 'free_gb': 50.0, 'used_pct': 50.0},
+      ],
+      'gpus': [
+        {'name': 'RTX 5090', 'util_pct': 10.0, 'vram_used_gb': 12.0, 'vram_total_gb': 32.0},
+        {'name': 'user@secret', 'util_pct': 99.0, 'vram_used_gb': 1.0, 'vram_total_gb': 2.0},
+      ],
+    }
+    self.checkin(a, host='gpu-box', host_metrics=base_metrics)
+    host = next(h for h in self.api(o, 'GET', 'board')['hosts'] if h['host'] == 'gpu-box')
+    self.assertEqual([v['label'] for v in host['metrics']['disk_volumes']], ['C:', 'D:'])
+    self.assertEqual(host['metrics']['gpus'], [
+      {'name': 'RTX 5090', 'util_pct': 10.0, 'vram_total_gb': 32.0, 'vram_used_gb': 12.0, 'vram_used_pct': 37.5},
+    ])
+
+    # Within-bucket jitter (util 10 -> 20 within 0..24%, VRAM 37.5% -> 39.1% within 30..39%) emits NO event.
+    before = self.app.events.latest_id()
+    self.checkin(a, host='gpu-box', host_metrics={
+      **base_metrics,
+      'gpus': [{'name': 'RTX 5090', 'util_pct': 20.0, 'vram_used_gb': 12.5, 'vram_total_gb': 32.0}],
+    })
+    self.assertEqual(self.app.events.latest_id(), before)
+
+    # Crossing 10% VRAM bucket (39.1% -> 43.8%) emits presence event.
+    before = self.app.events.latest_id()
+    self.checkin(a, host='gpu-box', host_metrics={
+      **base_metrics,
+      'gpus': [{'name': 'RTX 5090', 'util_pct': 20.0, 'vram_used_gb': 14.0, 'vram_total_gb': 32.0}],
+    })
+    self.assertEqual(self.app.events.since(before)[0]['type'], 'presence')
+
+    # Crossing 25% GPU compute bucket (20% -> 30%) emits presence event.
+    before = self.app.events.latest_id()
+    self.checkin(a, host='gpu-box', host_metrics={
+      **base_metrics,
+      'gpus': [{'name': 'RTX 5090', 'util_pct': 30.0, 'vram_used_gb': 14.0, 'vram_total_gb': 32.0}],
+    })
+    self.assertEqual(self.app.events.since(before)[0]['type'], 'presence')
+
+    # GPU count change (1 -> 2 GPUs) emits presence event.
+    before = self.app.events.latest_id()
+    self.checkin(a, host='gpu-box', host_metrics={
+      **base_metrics,
+      'gpus': [
+        {'name': 'RTX 5090', 'util_pct': 30.0, 'vram_used_gb': 14.0, 'vram_total_gb': 32.0},
+        {'name': 'RTX 5090', 'util_pct': 30.0, 'vram_used_gb': 14.0, 'vram_total_gb': 32.0},
+      ],
+    })
+    self.assertEqual(self.app.events.since(before)[0]['type'], 'presence')
+
+    # Volume count change (2 -> 3 volumes, same disk_used_pct) emits presence event.
+    before = self.app.events.latest_id()
+    self.checkin(a, host='gpu-box', host_metrics={
+      **base_metrics,
+      'disk_volumes': [
+        {'label': 'C:', 'total_gb': 500.0, 'free_gb': 100.0, 'used_pct': 80.0},
+        {'label': 'D:', 'total_gb': 2000.0, 'free_gb': 1500.0, 'used_pct': 25.0},
+        {'label': 'E:', 'total_gb': 500.0, 'free_gb': 320.0, 'used_pct': 36.0},
+      ],
+      'gpus': [
+        {'name': 'RTX 5090', 'util_pct': 30.0, 'vram_used_gb': 14.0, 'vram_total_gb': 32.0},
+        {'name': 'RTX 5090', 'util_pct': 30.0, 'vram_used_gb': 14.0, 'vram_total_gb': 32.0},
+      ],
+    })
+    self.assertEqual(self.app.events.since(before)[0]['type'], 'presence')
+
+  def test_host_metrics_prefers_richer_online_reporter_on_mixed_host(self):
+    o = self.owner()
+    rich1, rich2, legacy, vols_only = (self.agent(o, h) for h in ('mixr1', 'mixr2', 'mixleg', 'mixvol'))
+    board_host = lambda name: next(h for h in self.api(o, 'GET', 'board')['hosts'] if h['host'] == name)
+
+    rich_v1 = {
+      'os': 'Windows', 'arch': 'AMD64', 'cpu_count': 16, 'mem_used_pct': 45.0,
+      'disk_total_gb': 3421.0, 'disk_free_gb': 1800.0, 'disk_used_pct': 47.4,
+      'disk_volumes': [
+        {'label': 'C:', 'total_gb': 500.0, 'free_gb': 100.0, 'used_pct': 80.0},
+        {'label': 'D:', 'total_gb': 2000.0, 'free_gb': 1200.0, 'used_pct': 40.0},
+        {'label': 'E:', 'total_gb': 921.0, 'free_gb': 500.0, 'used_pct': 45.7},
+      ],
+      'gpus': [{'name': 'RTX 5090', 'util_pct': 20.0, 'vram_used_gb': 28.4, 'vram_total_gb': 31.8}],
+    }
+    legacy_metrics = {
+      'os': 'Windows', 'arch': 'AMD64', 'cpu_count': 16, 'mem_used_pct': 46.0,
+      'disk_total_gb': 500.0, 'disk_free_gb': 100.0, 'disk_used_pct': 80.0,
+    }
+    vols_only_metrics = {
+      'os': 'Windows', 'arch': 'AMD64', 'cpu_count': 16, 'mem_used_pct': 46.0,
+      'disk_total_gb': 3421.0, 'disk_free_gb': 1800.0, 'disk_used_pct': 47.4,
+      'disk_volumes': [{'label': 'C:', 'total_gb': 500.0, 'free_gb': 100.0, 'used_pct': 80.0}],
+    }
+
+    # Rich #153 reporter checks in first, then newer legacy & volumes-only reporters check in on the same host.
+    t_rich1 = self.clock()
+    self.checkin(rich1, host='gpu-win', host_metrics=rich_v1)
+    self.clock.advance(5)
+    self.checkin(legacy, host='gpu-win', host_metrics=legacy_metrics)
+    self.clock.advance(5)
+    self.checkin(vols_only, host='gpu-win', host_metrics=vols_only_metrics)
+    host = board_host('gpu-win')
+    self.assertEqual(host['metrics']['disk_total_gb'], 3421.0)
+    self.assertEqual(len(host['metrics']['disk_volumes']), 3)
+    self.assertEqual(host['metrics']['gpus'][0]['name'], 'RTX 5090')
+    self.assertEqual(host['metrics_at'], t_rich1)
+    self.assertEqual(host['last_seen_at'], self.clock())
+    self.assertNotIn('metrics_rank', host)
+
+    # A second online #153 GPU+volumes reporter checking in later wins over the earlier #153 reporter.
+    self.clock.advance(5)
+    t_rich2 = self.clock()
+    rich_v2 = {
+      **rich_v1,
+      'gpus': [{'name': 'RTX 5090', 'util_pct': 65.0, 'vram_used_gb': 29.0, 'vram_total_gb': 31.8}],
+    }
+    self.checkin(rich2, host='gpu-win', host_metrics=rich_v2)
+    host = board_host('gpu-win')
+    self.assertEqual(host['metrics']['gpus'][0]['util_pct'], 65.0)
+    self.assertEqual(host['metrics_at'], t_rich2)
+
+    # Once all richer reporters go offline, an online legacy reporter wins cleanly (no stale offline metrics).
+    self.clock.advance(self.app.settings.checkin_ttl_sec + 5)
+    t_legacy_online = self.clock()
+    self.checkin(legacy, host='gpu-win', host_metrics=legacy_metrics)
+    host = board_host('gpu-win')
+    self.assertEqual(host['online_count'], 1)
+    self.assertEqual(host['metrics']['disk_total_gb'], 500.0)
+    self.assertNotIn('gpus', host['metrics'])
+    self.assertEqual(host['metrics_at'], t_legacy_online)
+
+    # Non-GPU mixed host: online #153 multi-volume reporter beats a newer online legacy reporter.
+    t_vol = self.clock()
+    self.checkin(vols_only, host='cpu-box', host_metrics=vols_only_metrics)
+    self.clock.advance(5)
+    self.checkin(legacy, host='cpu-box', host_metrics=legacy_metrics)
+    cpu_host = board_host('cpu-box')
+    self.assertEqual(cpu_host['metrics']['disk_total_gb'], 3421.0)
+    self.assertEqual(len(cpu_host['metrics']['disk_volumes']), 1)
+    self.assertEqual(cpu_host['metrics_at'], t_vol)
 
   def test_project_roles_tasks_and_membership(self):
     o = self.owner()
@@ -2015,18 +2570,23 @@ class ScopedQuotaTests(ServerCase):
 
   def test_scoped_rosters_pool_privacy_and_freshness(self):
     owner = self.owner()
-    shared = self.call(owner, 'POST', 'admin/pools', {'provider': 'test', 'label': 'Shared', 'subscription': 'Team',
-      'account_label': 'private-account', 'notes': 'private-pool-note'})['id']
-    retired_pool = self.call(owner, 'POST', 'admin/pools', {'provider': 'test', 'label': 'Retired only'})['id']
+    shared = self.seed_legacy_pool('test', 'Shared', subscription='Team',
+                                   account_label='private-account', notes='private-pool-note')
+    retired_pool = self.seed_legacy_pool('test', 'Retired only')
     pm = self.agent(owner, 'quota-pm', pool_id=shared)
     lead = self.agent(owner, 'quota-lead', pool_id=shared)
     worker = self.agent(owner, 'quota-worker')
     retired = self.agent(owner, 'quota-retired', pool_id=retired_pool)
     reporter = self.agent(owner, 'other-reporter', pool_id=shared)
     self.call(owner, 'PATCH', f'admin/pools/{shared}', {'reporter_principal_id': reporter.pid})
+    shared_key = self.account_key(reporter.account_secret, 'test', 'scoped-shared')
     metric = {'name': 'Weekly', 'remaining_pct': 67, 'used_pct': 33, 'resets_at': '2030-02-01', 'unit': '%'}
     report = {**metric, 'group': 'Google 3p', 'note': 'private-metric-note'}
-    self.assertTrue(self.checkin(reporter, usage={'metrics': [report]})['accepted_usage'])
+    self.assertTrue(self.checkin(
+      reporter,
+      account={'provider': 'test', 'key': shared_key, 'label': 'Shared', 'subscription': 'Team'},
+      usage={'metrics': [report]},
+    )['accepted_usage'])
     owner_id = self.app.db.one("SELECT id FROM principals WHERE kind='owner'")['id']
     proj = self.call(owner, 'POST', 'projects', {'name': 'Quota roster', 'pm_principal_id': pm.pid,
       'member_ids': [owner_id, lead.pid, worker.pid, retired.pid]})['project']['id']
@@ -2071,6 +2631,7 @@ class ScopedQuotaTests(ServerCase):
         self.assertIsNone(by_id[worker.pid][key], key)
       payload = json.dumps(view)
       for excluded in ('account_label', 'notes', 'private-account', 'private-pool-note', 'private-metric-note',
+                       'account_key', 'account_secret', shared_key, reporter.account_secret,
                        reporter.handle, retired.handle, 'Retired only'):
         self.assertNotIn(excluded, payload)
 
@@ -2085,17 +2646,17 @@ class PoolTests(ServerCase):
 
   def test_one_entry_per_pool_and_single_reporter(self):
     o = self.owner()
-    st, p1 = o.call('POST', '/api/v1/admin/pools', {'provider': 'anthropic', 'label': 'Account A'})
-    st, p2 = o.call('POST', '/api/v1/admin/pools', {'provider': 'anthropic', 'label': 'Account B'})
-    a = self.agent(o, 'rep', pool_id=p1['id'])
-    b = self.agent(o, 'mate', pool_id=p1['id'])
-    c = self.agent(o, 'other', pool_id=p2['id'])
-    self.assertEqual(o.call('PATCH', f"/api/v1/admin/pools/{p1['id']}",
-                            {'reporter_principal_id': a.pid})[0], 200)
+    a = self.agent(o, 'rep', provider='anthropic', checkin=False)
+    b = self.agent(o, 'mate', provider='anthropic', checkin=False)
+    c = self.agent(o, 'other', provider='anthropic', checkin=False)
+    k1 = self.account_key(a.account_secret, 'anthropic', 'acct-a')
+    k2 = self.account_key(c.account_secret, 'anthropic', 'acct-b')
+    self.checkin(a, provider='anthropic', account={'provider': 'anthropic', 'key': k1, 'label': 'Account A'})
+    self.checkin(b, provider='anthropic', account={'provider': 'anthropic', 'key': k1, 'label': 'Account A'})
+    self.checkin(c, provider='anthropic', account={'provider': 'anthropic', 'key': k2, 'label': 'Account B'})
     usage = {'metrics': [{'name': '5-hour window', 'used_pct': 30, 'resets_at': '2026-11-27T18:00:00Z'}]}
     self.assertTrue(self.checkin(a, usage=usage)['accepted_usage'])
     self.assertFalse(self.checkin(b, usage={'metrics': [{'name': 'x', 'used_pct': 99}]})['accepted_usage'])
-    self.assertFalse(self.checkin(c, usage=usage)['accepted_usage'])  # p2 has no reporter
     st, u = o.call('GET', '/api/v1/usage')
     self.assertEqual(len(u['providers']), 1)
     pools = {p['label']: p for p in u['providers'][0]['pools']}
@@ -2103,15 +2664,18 @@ class PoolTests(ServerCase):
     self.assertEqual(pools['Account A']['usage']['metrics'][0]['used_pct'], 30.0)
     self.assertEqual({m['display_name'] for m in pools['Account A']['members']}, {'Rep', 'Mate'})
     self.assertIsNone(pools['Account B']['usage'])
-    self.assertEqual(o.call('PATCH', f"/api/v1/admin/pools/{p1['id']}",
+    p1_id = pools['Account A']['id']
+    self.assertEqual(o.call('PATCH', f'/api/v1/admin/pools/{p1_id}',
                             {'reporter_principal_id': c.pid})[0], 422)  # not a member
+    self.assertEqual(o.call('PATCH', f'/api/v1/admin/pools/{p1_id}',
+                            {'reporter_principal_id': b.pid})[0], 200)
+    self.assertTrue(self.checkin(b, usage=usage)['accepted_usage'])
 
   def test_pool_grouped_usage_preserves_and_clips_group(self):
     o = self.owner()
-    _, p = o.call('POST', '/api/v1/admin/pools', {'provider': 'google', 'label': 'Google Ultra'})
-    rep = self.agent(o, 'gem', pool_id=p['id'])
-    self.assertEqual(o.call('PATCH', f"/api/v1/admin/pools/{p['id']}",
-                            {'reporter_principal_id': rep.pid})[0], 200)
+    rep = self.agent(o, 'gem', provider='google', checkin=False)
+    k = self.account_key(rep.account_secret, 'google', 'ultra@example.com')
+    self.checkin(rep, provider='google', account={'provider': 'google', 'key': k, 'label': 'Google Ultra'})
     usage = {'metrics': [
       {'name': 'Gemini Weekly', 'group': 'Gemini', 'used_pct': 14.0, 'remaining_pct': 86.0},
       {'name': 'Gemini 5-hour', 'group': '   ', 'used_pct': 19.0, 'remaining_pct': 81.0},
@@ -2128,6 +2692,116 @@ class PoolTests(ServerCase):
     self.assertNotIn('group', metrics[1])
     self.assertEqual(metrics[2].get('group'), 'G' * 32)
     self.assertEqual(metrics[3].get('group'), 'Claude/GPT')
+
+
+class NativeQuotaReceiptTests(ServerCase):
+
+  def test_legatus_native_receipt_recovery_and_me_pool(self):
+    o = self.owner()
+    reporter = self.agent(o, 'legrep', provider='google', checkin=False)
+    mate = self.agent(o, 'legmate', provider='google', checkin=False)
+    me = reporter.call('GET', '/api/v1/me')
+    self.assertEqual(me[0], 200)
+    self.assertIsNone(me[1]['principal']['pool_id'])
+
+    def stored(pool_id):
+      with self.app.db.tx() as c:
+        row = c.execute('SELECT usage FROM pools WHERE id=?', (pool_id,)).fetchone()
+      return json.loads(row['usage']) if row and row['usage'] else None
+
+    def meta_value():
+      with self.app.db.tx() as c:
+        row = c.execute('SELECT value FROM meta WHERE key=?',
+                        (f'legatus_previous_pool:{reporter.pid}',)).fetchone()
+      return json.loads(row['value']) if row else None
+
+    key = self.account_key(reporter.account_secret, 'google', 'seat@example.com')
+    account = {'provider': 'google', 'key': key, 'label': 'Seat'}
+    joined = self.checkin(reporter, provider='google', connector='legatus', account=account)
+    self.assertNotIn('usage_pool_id', joined)
+    self.assertNotIn('quota_recovery', joined)
+    pool_id = reporter.call('GET', '/api/v1/me')[1]['principal']['pool_id']
+    self.assertIsInstance(pool_id, int)
+
+    usage = {'metrics': [{'name': 'month', 'remaining_pct': 90}]}
+    accepted = self.checkin(reporter, provider='google', connector='legatus', usage=usage)
+    self.assertTrue(accepted['accepted_usage'])
+    self.assertEqual(accepted['usage_pool_id'], pool_id)
+    self.assertNotIn('_native', stored(pool_id))
+
+    stamp = 1_700_000_000
+    first = self.checkin(reporter, provider='google', connector='legatus', usage=usage,
+                         native_sample_at=stamp, native_sample_age_seconds=20)
+    self.assertEqual(first['usage_pool_id'], pool_id)
+    receipt = stored(pool_id)['_native']
+    self.assertEqual(receipt['source_at'], stamp)
+    self.assertEqual(receipt['sampled_at'], self.clock() - 20)
+    self.assertEqual(receipt['accepted_at'], self.clock())
+    st, view = o.call('GET', '/api/v1/usage')
+    self.assertEqual(st, 200)
+    self.assertNotIn('_native', json.dumps(view))
+
+    self.clock.advance(15)
+    same = self.checkin(reporter, provider='google', connector='legatus', usage=usage,
+                        native_sample_at=stamp, native_sample_age_seconds=0)
+    kept = stored(pool_id)['_native']
+    self.assertEqual(kept['sampled_at'], receipt['sampled_at'])
+    self.assertEqual(kept['accepted_at'], self.clock())
+    self.assertNotIn('quota_recovery', same)
+
+    self.clock.advance(1)
+    self.checkin(reporter, provider='google', connector='legatus', usage=usage,
+                 native_sample_at=stamp + 1, native_sample_age_seconds=600)
+    self.assertEqual(stored(pool_id)['_native'], kept)
+    echoed = self.checkin(reporter, provider='google', connector='echo', verify_account_pool=True,
+                          usage=usage, native_sample_at=stamp + 2, native_sample_age_seconds=1)
+    self.assertNotIn('quota_recovery', echoed)
+    self.assertIsNone(meta_value())
+    self.assertEqual(stored(pool_id)['_native'], kept)
+
+    other = self.checkin(mate, provider='google', connector='legatus', account=account, usage=usage)
+    self.assertFalse(other['accepted_usage'])
+    self.assertNotIn('usage_pool_id', other)
+
+    moved_key = self.account_key(reporter.account_secret, 'google', 'other@example.com')
+    moved = self.checkin(
+      reporter, provider='google', connector='legatus', verify_account_pool=True,
+      account={'provider': 'google', 'key': moved_key, 'label': 'Other'},
+      usage={'metrics': [{'name': 'month', 'remaining_pct': 40}]},
+      native_sample_at=stamp + 3, native_sample_age_seconds=5,
+    )
+    new_pool = reporter.call('GET', '/api/v1/me')[1]['principal']['pool_id']
+    self.assertNotEqual(new_pool, pool_id)
+    self.assertEqual(moved['usage_pool_id'], new_pool)
+    self.assertEqual(moved['quota_recovery'],
+                     {'pool_id': pool_id, 'covered': False, 'fresh_seconds_left': 0})
+    self.assertIsNone(stored(pool_id))
+    self.assertEqual(meta_value(), [pool_id, self.clock()])
+    move_record = meta_value()
+
+    self.clock.advance(30)
+    self.checkin(mate, provider='google', connector='legatus', usage=usage,
+                 native_sample_at=stamp + 4, native_sample_age_seconds=5)
+    fresh = self.checkin(reporter, provider='google', connector='legatus',
+                         verify_account_pool=True,
+                         account={'provider': 'google', 'key': moved_key, 'label': 'Other'})
+    self.assertEqual(meta_value(), move_record)
+    self.assertTrue(fresh['quota_recovery']['covered'])
+    self.assertEqual(fresh['quota_recovery']['pool_id'], pool_id)
+    self.assertEqual(fresh['quota_recovery']['fresh_seconds_left'], 595)
+    self.assertNotIn('usage_pool_id', fresh)
+
+    self.clock.advance(600)
+    stale = self.checkin(reporter, provider='google', connector='legatus',
+                         verify_account_pool=1,
+                         account={'provider': 'google', 'key': moved_key, 'label': 'Other'})
+    self.assertNotIn('quota_recovery', stale)
+    still = self.checkin(reporter, provider='google', connector='legatus',
+                         verify_account_pool=True,
+                         account={'provider': 'google', 'key': moved_key, 'label': 'Other'})
+    self.assertEqual(still['quota_recovery'],
+                     {'pool_id': pool_id, 'covered': False, 'fresh_seconds_left': 0})
+    self.assertEqual(meta_value(), move_record)
 
 
 # =============================================================================
@@ -2187,7 +2861,9 @@ class SseAndBackupTests(ServerCase):
     self.assertIn("addEventListener('keydown'", js)
     self.assertIn('ev.isComposing', js)
     self.assertIn('requestSubmit()', js)
-    self.assertIn('/api/v1/senate/consul', js)
+    with urllib.request.urlopen(f'{self.base}/static/senate.js') as resp:
+      senate_js = resp.read().decode('utf-8')
+    self.assertIn('/api/v1/senate/consul', senate_js)
 
 
 # =============================================================================
@@ -2410,7 +3086,22 @@ class SenateAndConsulTests(ServerCase):
       self.assertEqual(int(ver), SCHEMA_VERSION)
       self.assertIn('worker_ids', [r['name'] for r in db.all('PRAGMA table_info(task_history)')])
       self.assertIn('active_worker_principal_id', [r['name'] for r in db.all('PRAGMA table_info(tasks)')])
-      self.assertEqual(SCHEMA_VERSION, 18)
+      self.assertEqual(SCHEMA_VERSION, 28)
+      self.assertIn('name', [r['name'] for r in db.all('PRAGMA table_info(pools)')])
+      self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_memory_revisions'"))
+      self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_diary'"))
+      self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_agent_diary_principal_created'"))
+      self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_mentions'"))
+      self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_message_mentions_principal'"))
+      self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_guest_projects_project'"))
+      self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_guest_tasks_task'"))
+      self.assertIn('account_key', [r['name'] for r in db.all('PRAGMA table_info(pools)')])
+      self.assertIn('created_by', [r['name'] for r in db.all('PRAGMA table_info(pools)')])
+      self.assertIn('pool_since', [r['name'] for r in db.all('PRAGMA table_info(principals)')])
+      self.assertIn('pool_account_key', [r['name'] for r in db.all('PRAGMA table_info(principals)')])
+      self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='uq_pools_provider_account_key'"))
+      sec = db.one("SELECT value FROM meta WHERE key='account_secret'")
+      self.assertTrue(sec and re.fullmatch(r'[0-9a-f]{64}', sec['value']))
       self.assertIn('avatar', [r['name'] for r in db.all('PRAGMA table_info(projects)')])
       self.assertEqual(db.one('SELECT COUNT(*) FROM role_policies')[0], 4)
       self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
@@ -2530,7 +3221,7 @@ class RoleBadgeTests(ServerCase):
         db.close()
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], str(SCHEMA_VERSION))
         self.assertEqual([tuple(r) for r in db.all("SELECT display_name, consul_since FROM principals "
                                                    "WHERE role='consul' ORDER BY consul_since")], consuls)
         self.assertEqual(db.one("SELECT info FROM role_policies WHERE role='senator'")[0], 'pre-upgrade policy')
@@ -2823,7 +3514,7 @@ class Stage4BackendTests(ServerCase):
       from lyra_server.db import Database
       db = Database(db_path)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 18)   # v5 -> v6 -> v7 -> v8 -> v9 -> v10 -> v11 -> v12 -> v13 -> v14
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), SCHEMA_VERSION)   # v5 -> v6 -> v7 -> v8 -> v9 -> v10 -> v11 -> v12 -> v13 -> v14
         self.assertEqual(db.all('SELECT * FROM task_history'), [], 'legacy tasks start with an empty timeline')
         self.assertEqual(db.one('SELECT leader_principal_id FROM tasks WHERE id=10')[0], 2)
         self.assertIsNone(db.one('SELECT avatar FROM projects WHERE id=1')[0], 'v10 adds projects.avatar, empty')
@@ -3013,6 +3704,67 @@ class StageFiveBackendTests(ServerCase):
     with urllib.request.urlopen(self.base + '/static/vendor/katex/katex.min.css') as response:
       self.assertIsNone(response.headers.get('ETag'))
       self.assertEqual(response.headers.get('Cache-Control'), 'public, max-age=604800')
+
+  def test_static_immutable_versioned_caching_and_build_header(self):
+    import hashlib
+    import re
+    from urllib.parse import urlsplit
+
+    expected_build = web.static_build_id(refresh=True)
+    expected_lazy = hashlib.sha256((ROOT / 'lyra_server/static/lazy.js').read_bytes()).hexdigest()[:8]
+
+    # 1. Index always serves no-cache + strong ETag + X-Lyra-Build, even with ?v=, and supports HEAD /.
+    with urllib.request.urlopen(self.base + '/') as resp:
+      self.assertEqual(resp.headers.get('Cache-Control'), 'no-cache')
+      self.assertEqual(resp.headers.get('X-Lyra-Build'), expected_build)
+      self.assertEqual(resp.headers.get('X-Lyra-Lazy-Version'), expected_lazy)
+      idx_etag = resp.headers['ETag']
+      html_body = resp.read().decode('utf-8')
+    head_req = urllib.request.Request(self.base + '/', method='HEAD')
+    with urllib.request.urlopen(head_req) as resp:
+      self.assertEqual(resp.status, 200)
+      self.assertEqual(resp.headers.get('Cache-Control'), 'no-cache')
+      self.assertEqual(resp.headers.get('X-Lyra-Build'), expected_build)
+      self.assertEqual(resp.headers.get('X-Lyra-Lazy-Version'), expected_lazy)
+      self.assertEqual(resp.read(), b'')
+    with urllib.request.urlopen(f'{self.base}/static/index.html?v={expected_build}') as resp:
+      self.assertEqual(resp.headers.get('Cache-Control'), 'no-cache')
+      self.assertEqual(resp.headers.get('ETag'), idx_etag)
+      resp.read()
+
+    # 2. JSON API responses carry X-Lyra-Build so open tabs detect deploy skew.
+    with urllib.request.urlopen(self.base + '/healthz') as resp:
+      self.assertEqual(resp.headers.get('X-Lyra-Build'), expected_build)
+      resp.read()
+
+    # 3. Every stamped /static/<rel>?v=<8hex> in index.html gets 1-year immutable caching + ETag 304.
+    refs = re.findall(r'(?:href|src)="(/static/[^"]+)"', html_body)
+    self.assertGreater(len(refs), 10)
+    for ref in refs:
+      with urllib.request.urlopen(self.base + ref) as resp:
+        self.assertEqual(resp.headers.get('Cache-Control'), 'public, max-age=31536000, immutable', ref)
+        self.assertEqual(resp.headers.get('X-Lyra-Build'), expected_build)
+        etag = resp.headers['ETag']
+        asset_ver = resp.headers.get('X-Lyra-Asset-Version')
+        self.assertRegex(etag, r'^"[0-9a-f]{32}"$')
+        body = resp.read()
+      rel = urlsplit(ref).path[len('/static/'):]
+      self.assertEqual(body, (ROOT / 'lyra_server/static' / rel).read_bytes())
+      self.assertEqual(asset_ver, hashlib.sha256(body).hexdigest()[:8], ref)
+      req = urllib.request.Request(self.base + ref, headers={'If-None-Match': etag})
+      with self.assertRaises(urllib.error.HTTPError) as caught:
+        urllib.request.urlopen(req)
+      self.assertEqual(caught.exception.code, 304)
+      self.assertEqual(caught.exception.headers.get('Cache-Control'), 'public, max-age=31536000, immutable')
+
+    # 4. Mismatched ?v= must never serve current bytes: returns 409 version_skew with empty body & no-store.
+    for bad in ('/static/app.js?v=00000000', '/static/vendor/katex/katex.min.css?v=00000000'):
+      with self.assertRaises(urllib.error.HTTPError) as caught:
+        urllib.request.urlopen(self.base + bad)
+      self.assertEqual(caught.exception.code, 409, bad)
+      self.assertEqual(caught.exception.headers.get('X-Lyra-Error'), 'version_skew', bad)
+      self.assertEqual(caught.exception.headers.get('Cache-Control'), 'no-store', bad)
+      self.assertEqual(caught.exception.read(), b'', bad)
 
   def selects_during(self, fn):
     statements = []
@@ -3704,6 +4456,100 @@ class StageFiveDModelTests(ServerCase):
     self.assertEqual(st, 200, body)
     return viewer
 
+  def test_consul_model_controls_follow_each_appointment(self):
+    owner = self.owner()
+    first, second, ordinary = [self.agent(owner, h) for h in ('mcfirst', 'mcsecond', 'mcother')]
+    target = self.switchable(owner, 'mctarget', busy=True)
+    for consul in (first, second):
+      self.api(owner, 'POST', 'senate/consuls', {'principal_id': consul.pid})
+    self.addCleanup(self.api, owner, 'DELETE', f'senate/consuls/{second.pid}')
+    path = f'consul/agents/{target.pid}/model-config'
+    refresh = f'consul/agents/{target.pid}/model-catalog/refresh'
+    change = {'model': 'model-b', 'effort': 'standard'}
+
+    def denied(actor):
+      for method, url, data in [('GET', path, None), ('PUT', path, change),
+                                ('DELETE', path, None), ('POST', refresh, None)]:
+        with self.subTest(actor=actor, method=method):
+          self.api(actor, method, url, data, 403)
+
+    denied(ordinary)
+    denied(self.member())
+    self.api(Client(self.base), 'GET', path, None, 401)
+    self.api(first, 'GET', f'consul/agents/{2**63}/model-config', None, 404)
+    self.api(first, 'GET', 'admin/invites', None, 401)
+    self.api(first, 'POST', f'admin/principals/{target.pid}/hold', {}, 401)
+    for consul in (first, second):
+      self.assertEqual(self.api(consul, 'GET', path)['reported'], {'model': 'Model A', 'effort': 'high'})
+      self.assertEqual(self.api(consul, 'PUT', path, {'model': 'no-such-model'}, 422)['error'], 'unknown_model')
+      self.assertEqual(self.api(consul, 'PUT', path, {**change, 'effort': 'high'}, 422)['error'], 'invalid_effort')
+    before = self.app.events.latest_id()
+    self.api(first, 'POST', refresh)
+    queued = self.api(first, 'PUT', path, change)['model_config']
+    self.assertEqual((queued['status'], queued['requested_by_principal_id']), ('pending_turn_end', first.pid))
+    self.api(first, 'POST', 'me/model-config/ack', {'request_id': queued['request_id'], 'status': 'applied'}, 409)
+    readback = self.api(second, 'GET', path)
+    self.assertEqual([m['id'] for m in readback['model_catalog']['models']], ['model-a', 'model-b', 'model-c'])
+    self.assertEqual((readback['reported']['model'], readback['model_config']), ('Model A', queued))
+    expected = queued['request_id']
+    admin_path = f'admin/principals/{target.pid}/model-config'
+    for client, url in [(second, path), (owner, path), (owner, admin_path + '?expected_request_id=')]:
+      # An ID in the DELETE body cannot satisfy the query requirement.
+      self.api(client, 'DELETE', url, {'expected_request_id': expected}, 422)
+    conflict = self.api(owner, 'DELETE', admin_path + '?expected_request_id=mc_old', None, 409)
+    self.assertEqual((conflict['error'], conflict['model_config']), ('model_config_changed', queued))
+    cancelled = self.api(second, 'DELETE', path + '?expected_request_id=' + expected)['model_config']
+    self.assertEqual((cancelled['status'], cancelled['requested_by_principal_id']), ('cancelled', first.pid))
+    self.assertEqual([e['by'] for e in self.events(before)], [first.pid, first.pid, second.pid])
+    self.assertIsNone(self.checkin(target, status={'busy': False})['model_control']['request'])
+    self.api(target, 'POST', 'me/model-config/ack', {'request_id': queued['request_id'], 'status': 'applying'}, 409)
+    self.api(owner, 'DELETE', f'senate/consuls/{first.pid}')
+    denied(first)
+    self.assertEqual(self.api(second, 'GET', path)['model_config']['status'], 'cancelled')
+    accepted = self.api(second, 'PUT', path, change)['model_config']
+    self.assertEqual(accepted['requested_by_principal_id'], second.pid)
+    for state in ('applying', 'applied'):
+      self.api(target, 'POST', 'me/model-config/ack', {'request_id': accepted['request_id'], 'status': state})
+    applied = self.api(second, 'GET', path)['model_config']
+    self.assertEqual((applied['status'], applied['confirmed_model'], applied['confirmed_effort']),
+                     ('applied', 'model-b', 'standard'))
+
+  def test_consul_departure_settles_only_their_unstarted_requests(self):
+    owner = self.owner()
+    remaining = self.agent(owner, 'mcseated')
+    self.api(owner, 'POST', 'senate/consuls', {'principal_id': remaining.pid})
+    self.addCleanup(self.api, owner, 'DELETE', f'senate/consuls/{remaining.pid}')
+    for departure in ('dismiss', 'revoke'):
+      with self.subTest(departure=departure):
+        departing = self.agent(owner, 'mc-' + departure)
+        self.api(owner, 'POST', 'senate/consuls', {'principal_id': departing.pid})
+        cases = []
+        for name, busy in [('queued', False), ('pending', True), ('applying', False), ('other', True)]:
+          target = self.switchable(owner, f'mc-{departure}-{name}', busy=busy)
+          path = f'consul/agents/{target.pid}/model-config'
+          operator = remaining if name == 'other' else departing
+          request = self.api(operator, 'PUT', path, {'model': 'model-b'})['model_config']
+          if name == 'applying':
+            self.api(target, 'POST', 'me/model-config/ack', {'request_id': request['request_id'], 'status': 'applying'})
+          cases.append((name, target, path, request['request_id']))
+        if departure == 'dismiss':
+          self.api(owner, 'DELETE', f'senate/consuls/{departing.pid}')
+        else:
+          self.api(owner, 'POST', f'admin/principals/{departing.pid}/revoke')
+        self.api(departing, 'GET', path, None, 403 if departure == 'dismiss' else 401)
+        for name, target, path, rid in cases:
+          cfg = self.api(remaining, 'GET', path)['model_config']
+          if name in ('queued', 'pending'):
+            self.assertEqual(cfg['status'], 'cancelled')
+            self.assertIn('office', cfg['error'])
+            self.assertIsNone(self.checkin(target, status={'busy': False})['model_control']['request'])
+            self.api(target, 'POST', 'me/model-config/ack', {'request_id': rid, 'status': 'applying'}, 409)
+          elif name == 'applying':
+            self.assertEqual(cfg['status'], 'applying')
+            self.api(target, 'POST', 'me/model-config/ack', {'request_id': rid, 'status': 'applied'})
+          else:
+            self.assertEqual((cfg['status'], cfg['requested_by_principal_id']), ('pending_turn_end', remaining.pid))
+
   def test_catalog_is_validated_and_normalized(self):
     from lyra_server.registry import clean_model_catalog
     from lyra_server.events import ApiError
@@ -3853,7 +4699,7 @@ class StageFiveDModelTests(ServerCase):
     self.assertIsNotNone(first['requested_by_principal_id'])
     self.assertEqual(self.events(before, 'model_config_updated'),
                      [{'id': a.pid, 'action': 'model_config_updated', 'request_id': first['request_id'],
-                       'status': 'queued'}])
+                       'status': 'queued', 'by': first['requested_by_principal_id']}])
     self.assertEqual(self.board_agent(o, a.pid)['model_config'], first)
     # ii. A model switch with no effort: the pending effort (low) is not offered, so the default.
     second = self.api(o, 'PUT', path, {'model': 'model-b'})['model_config']
@@ -3866,6 +4712,61 @@ class StageFiveDModelTests(ServerCase):
     self.assertEqual(self.api(o, 'PUT', path, {'model': 'model-a'})['model_config']['desired_effort'], 'high')
     self.assertIsNone(self.api(o, 'PUT', path, {'model': 'Model C'})['model_config']['desired_effort'])
     self.assertEqual(self.app.model_config_view(a.pid)['desired_model'], 'model-c')
+    # iv-b. Static catalogs (with or without default_effort) preserve a supported current effort on
+    #       model-only switches while recording effort_explicit=False; replacing pending B/Low with
+    #       model-only C keeps Low (effort_explicit=False); explicit effort=None in an applied ack
+    #       records applied_effort=None and confirmed_effort=None.
+    codex_cat = {'hot_switch': True, 'source': 'codex', 'models': [
+      {'id': 'codex-a', 'label': 'Codex A', 'efforts': ['Low', 'Medium', 'High'], 'default_effort': 'Medium'},
+      {'id': 'codex-b', 'label': 'Codex B', 'efforts': ['Low', 'Medium', 'High'], 'default_effort': 'Medium'},
+      {'id': 'dyn-b', 'label': 'Dyn B', 'efforts': ['Off', 'Low', 'High'], 'default_effort': None},
+      {'id': 'dyn-c', 'label': 'Dyn C', 'efforts': ['Low', 'High'], 'default_effort': None},
+    ]}
+    self.api(o, 'DELETE', path)
+    self.checkin(a, status={'busy': False, 'model': 'codex-a', 'effort': 'High'}, model_catalog=codex_cat)
+    kept = self.api(o, 'PUT', path, {'model': 'codex-b', 'effort': None})['model_config']
+    self.assertEqual((kept['desired_model'], kept['desired_effort']), ('codex-b', 'High'))
+    self.assertFalse(self.app.model_control(a.pid)['request']['effort_explicit'])
+    self.api(o, 'DELETE', path)
+    first_dyn = self.api(o, 'PUT', path, {'model': 'dyn-b', 'effort': None})['model_config']
+    self.assertEqual(first_dyn['desired_effort'], 'High')
+    self.assertFalse(self.app.model_control(a.pid)['request']['effort_explicit'])
+    second_dyn = self.api(o, 'PUT', path, {'model': 'dyn-b', 'effort': None})['model_config']
+    self.assertEqual(second_dyn['desired_effort'], 'High')
+    self.assertFalse(self.app.model_control(a.pid)['request']['effort_explicit'])
+    # Queue B/Low explicitly, then replace before heartbeat with model-only C ([Low, High]): keeps Low, effort_explicit=False.
+    self.api(o, 'PUT', path, {'model': 'codex-b', 'effort': 'Low'})
+    self.assertTrue(self.app.model_control(a.pid)['request']['effort_explicit'])
+    replaced_c = self.api(o, 'PUT', path, {'model': 'dyn-c', 'effort': None})['model_config']
+    self.assertEqual((replaced_c['desired_model'], replaced_c['desired_effort']), ('dyn-c', 'Low'))
+    self.assertFalse(self.app.model_control(a.pid)['request']['effort_explicit'])
+    # Pending fallback parity: A/High -> queue B ([Off, Low], no default) -> replace before heartbeat
+    # with model-only C (either default=Medium or no default) keeps effective Low, matching drawer preview.
+    fb_cat = {'hot_switch': True, 'source': 'acp', 'models': [
+      {'id': 'fb-a', 'label': 'FB A', 'efforts': ['Low', 'High'], 'default_effort': 'High'},
+      {'id': 'fb-b', 'label': 'FB B', 'efforts': ['Off', 'Low'], 'default_effort': None},
+      {'id': 'fb-c-def', 'label': 'FB C Def', 'efforts': ['Low', 'Medium', 'High'], 'default_effort': 'Medium'},
+      {'id': 'fb-c-nodef', 'label': 'FB C NoDef', 'efforts': ['Low', 'Medium', 'High'], 'default_effort': None},
+    ]}
+    self.api(o, 'DELETE', path)
+    self.checkin(a, status={'busy': False, 'model': 'fb-a', 'effort': 'High'}, model_catalog=fb_cat)
+    for target_c in ('fb-c-def', 'fb-c-nodef'):
+      self.api(o, 'PUT', path, {'model': 'fb-b', 'effort': None})
+      got_c = self.api(o, 'PUT', path, {'model': target_c, 'effort': None})['model_config']
+      self.assertEqual((got_c['desired_model'], got_c['desired_effort']), (target_c, 'Low'), target_c)
+      self.assertFalse(self.app.model_control(a.pid)['request']['effort_explicit'], target_c)
+      self.api(o, 'DELETE', path)
+    self.checkin(a, status={'busy': False, 'model': 'codex-a', 'effort': 'High'}, model_catalog=codex_cat)
+    queued_b = self.api(o, 'PUT', path, {'model': 'codex-b', 'effort': 'Medium'})['model_config']
+    self.api(a, 'POST', 'me/model-config/ack', {'request_id': queued_b['request_id'], 'status': 'applying'})
+    acked_null = self.api(a, 'POST', 'me/model-config/ack', {
+      'request_id': queued_b['request_id'], 'status': 'applied', 'model': 'codex-b', 'effort': None,
+    })['model_config']
+    self.assertEqual((acked_null['applied_model'], acked_null['applied_effort'],
+                      acked_null['confirmed_model'], acked_null['confirmed_effort']),
+                     ('codex-b', None, 'codex-b', None))
+    # Restore original catalog for subsequent assertions.
+    self.checkin(a, status={'busy': False, 'model': 'Model A', 'effort': 'high'}, model_catalog=self.CATALOG)
     # v. A busy agent gets the request as pending_turn_end.
     b = self.switchable(o, 'mcbusy', busy=True)
     self.assertEqual(self.api(o, 'PUT', f'admin/principals/{b.pid}/model-config', {'model': 'model-b'})
@@ -3877,7 +4778,7 @@ class StageFiveDModelTests(ServerCase):
     path = f'admin/principals/{a.pid}/model-config'
     rid = self.api(o, 'PUT', path, {'model': 'model-b'})['model_config']['request_id']
     want = {'request_id': rid, 'desired_model': 'model-b', 'desired_effort': 'standard', 'apply_when': 'turn_end',
-            'status': 'queued', 'requested_at': self.clock()}
+            'status': 'queued', 'requested_at': self.clock(), 'effort_explicit': False}
     self.assertEqual(self.checkin(a, status={'busy': True})['model_control'], {'request': want, 'refresh_requested_at': None})
     self.assertEqual(self.api(a, 'GET', 'me')['model_control']['request'], want)
     ack = lambda status, expected=200, **kw: self.api(a, 'POST', 'me/model-config/ack',
@@ -3939,7 +4840,8 @@ class StageFiveDModelTests(ServerCase):
     got = self.api(o, 'DELETE', path)['model_config']
     self.assertEqual((got['request_id'], got['status']), (rid, 'cancelled'))
     self.assertEqual(self.events(before, 'model_config_updated'),
-                     [{'id': a.pid, 'action': 'model_config_updated', 'request_id': rid, 'status': 'cancelled'}])
+                     [{'id': a.pid, 'action': 'model_config_updated', 'request_id': rid, 'status': 'cancelled',
+                       'by': got['requested_by_principal_id']}])
     self.assertIsNone(self.checkin(a, status={'busy': False})['model_control']['request'])
     self.assertEqual(self.api(a, 'POST', 'me/model-config/ack', {'request_id': rid, 'status': 'applying'}, 409)['error'],
                      'invalid_transition')
@@ -3955,13 +4857,15 @@ class StageFiveDModelTests(ServerCase):
     only_a = {**self.CATALOG, 'models': self.CATALOG['models'][:1]}
     other_effort = {**self.CATALOG, 'models': [self.CATALOG['models'][0],
                                                {'id': 'model-b', 'efforts': ['other'], 'default_effort': 'other'}]}
-    for name, catalog, via_put, error in [
-        ('hot', {**self.CATALOG, 'hot_switch': False}, False, 'withdrawn: the agent no longer offers hot switching'),
-        ('model', only_a, True, 'withdrawn: the agent no longer offers model-b'),
-        ('effort', other_effort, False, 'withdrawn: model-b no longer offers effort standard'),
-        ('null', None, True, 'withdrawn: the agent no longer offers hot switching')]:
+    for name, catalog, via_put, body, error in [
+        ('hot', {**self.CATALOG, 'hot_switch': False}, False, {'model': 'model-b'},
+         'withdrawn: the agent no longer offers hot switching'),
+        ('model', only_a, True, {'model': 'model-b'}, 'withdrawn: the agent no longer offers model-b'),
+        ('effort', other_effort, False, {'model': 'model-b', 'effort': 'standard'},
+         'withdrawn: model-b no longer offers effort standard'),
+        ('null', None, True, {'model': 'model-b'}, 'withdrawn: the agent no longer offers hot switching')]:
       a = self.switchable(o, 'mcw' + name, busy=True)
-      rid = self.api(o, 'PUT', path(a), {'model': 'model-b'})['model_config']['request_id']
+      rid = self.api(o, 'PUT', path(a), body)['model_config']['request_id']
       self.assertEqual(self.app.model_config_view(a.pid)['status'], 'pending_turn_end')
       before = self.app.events.latest_id()
       if via_put:
@@ -3973,6 +4877,25 @@ class StageFiveDModelTests(ServerCase):
       self.assertIsNone(control['request'], name)
       self.assertIn({'id': a.pid, 'action': 'model_config_updated', 'request_id': rid, 'status': 'failed'},
                     self.events(before), name)
+    # i-b. Model-only switch (effort_explicit=False) is NOT withdrawn when the target drops the
+    #      preferred effort but retains other efforts; desired_effort rebases to default (or None).
+    a_imp = self.switchable(o, 'mcwimp', busy=True)
+    imp_cat = {'hot_switch': True, 'source': 'acp', 'models': [
+      {'id': 'model-a', 'label': 'Model A', 'efforts': ['Low', 'High'], 'default_effort': 'High'},
+      {'id': 'model-b', 'label': 'Model B', 'efforts': ['Low', 'High'], 'default_effort': None},
+    ]}
+    self.checkin(a_imp, status={'busy': True, 'model': 'model-a', 'effort': 'High'}, model_catalog=imp_cat)
+    imp_rid = self.api(o, 'PUT', path(a_imp), {'model': 'model-b'})['model_config']['request_id']
+    self.assertEqual(self.app.model_config_view(a_imp.pid)['desired_effort'], 'High')
+    dropped_high = {'hot_switch': True, 'source': 'acp', 'models': [
+      {'id': 'model-a', 'label': 'Model A', 'efforts': ['Low', 'High'], 'default_effort': 'High'},
+      {'id': 'model-b', 'label': 'Model B', 'efforts': ['Low'], 'default_effort': None},
+    ]}
+    ctrl = self.checkin(a_imp, status={'busy': True, 'model': 'model-a', 'effort': 'High'}, model_catalog=dropped_high)['model_control']
+    self.assertEqual(ctrl['request']['request_id'], imp_rid)
+    self.assertEqual(ctrl['request']['status'], 'pending_turn_end')
+    self.assertIsNone(ctrl['request']['desired_effort'])
+    self.assertFalse(ctrl['request']['effort_explicit'])
     # i. A catalog that still offers the choice keeps it; an applying request is left to the connector.
     a = self.switchable(o, 'mcwkeep', busy=True)
     rid = self.api(o, 'PUT', path(a), {'model': 'model-b'})['model_config']['request_id']
@@ -4063,7 +4986,8 @@ class StageFiveDModelTests(ServerCase):
     conn = sqlite3.connect(str(d / 'lyra.sqlite'))
     if self.drop_confirmed_columns:
       conn.executescript('ALTER TABLE agent_model_config DROP COLUMN confirmed_model; '
-                         'ALTER TABLE agent_model_config DROP COLUMN confirmed_effort;')
+                         'ALTER TABLE agent_model_config DROP COLUMN confirmed_effort; '
+                         'ALTER TABLE agent_model_config DROP COLUMN implicit_effort_request_id;')
     else:
       conn.execute('UPDATE agent_model_config SET confirmed_model=NULL, confirmed_effort=NULL')
     # A pre-release Stage 5D build called its schema v7 and had no task_history (Stage 5F).
@@ -4072,12 +4996,29 @@ class StageFiveDModelTests(ServerCase):
     conn.close()
     app = Lyra(config.validate(config.load(env={'LYRA_DATA_DIR': str(d), 'LYRA_PORT': '0'})))
     try:
-      self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
+      self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], str(SCHEMA_VERSION))
       self.assertEqual(app.db.all('SELECT * FROM task_history'), [], 'Stage 5F tables are added too')
       view = app.model_config_view(pid)
       self.assertEqual((view['confirmed_model'], view['confirmed_effort']), ('model-a', 'low'))
+      # Upgrade & rollback safety:
+      # - Legacy null desired_effort is implicit (effort_explicit=False).
+      # - A replacement written by an older server during rollback (new request_id, stale
+      #   implicit_effort_request_id from an earlier model-only request) reopens as explicit (True).
+      with app.db.tx() as c:
+        c.execute("UPDATE agent_model_config SET request_id='mc_legacy_null', desired_effort=NULL, "
+                  "implicit_effort_request_id=NULL, status='queued' WHERE principal_id=?", (pid,))
+      self.assertFalse(app.model_control(pid)['request']['effort_explicit'])
+      with app.db.tx() as c:
+        c.execute("UPDATE agent_model_config SET request_id='mc_stock_explicit', desired_effort='high', "
+                  "implicit_effort_request_id='mc_prev_implicit', status='queued' WHERE principal_id=?", (pid,))
+      self.assertTrue(app.model_control(pid)['request']['effort_explicit'])
+      with app.db.tx() as c:
+        c.execute("UPDATE agent_model_config SET request_id='mc_old', desired_effort='low', "
+                  "implicit_effort_request_id=NULL, status='applied' WHERE principal_id=?", (pid,))
       # ii. Without model telemetry, an effort-only change resolves to the confirmed model.
-      got = app.set_model_config(None, pid, {'effort': 'high'})['model_config']
+      app.init_admin('owner', PASSWORD)
+      owner = app.db.one("SELECT principal_id AS id FROM users WHERE role='admin' LIMIT 1")
+      got = app.set_model_config(owner, pid, {'effort': 'high'}, is_admin=True)['model_config']
       self.assertEqual((got['desired_model'], got['desired_effort']), ('model-a', 'high'))
     finally:
       app.stop()
@@ -4101,7 +5042,7 @@ class StageFiveDModelTests(ServerCase):
     conn.close()
     db = Database(d / 'lyra.sqlite')
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], str(SCHEMA_VERSION))
       self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
       self.assertIn('confirmed_model', [r['name'] for r in db.all('PRAGMA table_info(agent_model_config)')])
       self.assertEqual(db.all('SELECT * FROM agent_model_config'), [])
@@ -4138,7 +5079,7 @@ class StageFiveDModelTests(ServerCase):
       backup.backup(target, v6)                       # a pre-upgrade backup of the v6 file works
       db = Database(target)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], str(SCHEMA_VERSION))
         self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
         self.assertEqual(db.all('SELECT * FROM agent_model_config'), [])
         self.assertEqual(db.one('SELECT COUNT(*) FROM presence WHERE principal_id=?', (a.pid,))[0], 1)
@@ -4215,7 +5156,7 @@ class GroupDumpTests(ServerCase):
                'We discussed the # v2 git bundle format and the PACK signature.',
                'G' * 1100 + ' ' + 'Z' * 1100, 'G' * 1100 + ' \n' + 'Z' * 1100,
                '~~~base64\n' + 'Z' * 1999 + '\n~~~']
-    hint = 'Send bundles or patches by direct message; post only the commit, SHA-256 and test results here.'
+    hint = 'Attach bundles or patches as files in a direct message; post only the commit, SHA-256 and test results here.'
     digests = [hashlib.sha256(f'file-{i}'.encode()).hexdigest() for i in range(200)]
     for group in (proj, task):
       path = f"/api/v1/conversations/{group['conversation_id']}/messages"
@@ -4300,24 +5241,24 @@ class CurrentWorkTests(ServerCase):
       self.api(agent, 'POST', f'deliveries/{lease}/delivered')
       self.checkin(agent, status={'busy': True, 'activity': {'state':'busy', 'turn_started_at':self.clock()}})
     self.assertEqual({w['agent']['id'] for w in now()}, {a.pid, b.pid})
-    self.assertTrue(all(w['summary'] is None and w['replying_to'] == {'display_name':'Owner'} for w in now()))
+    self.assertTrue(all(w['summary'] == 'Thinking' and w['replying_to'] is None for w in now()))
     self.api(a, 'PUT', f'messages/{mid}/progress', {'phase':'working', 'summary':'  \t '})
     blank = next(w for w in now() if w['agent']['id'] == a.pid)
-    self.assertEqual((blank['summary'], blank['replying_to']), (None, {'display_name':'Owner'}))
+    self.assertEqual((blank['summary'], blank['replying_to']), ('Working', None))
     for agent, summary in ((a, 'Writing notes'), (b, 'Drawing charts')):
       self.clock.advance(1)
       self.api(agent, 'PUT', f'messages/{mid}/progress', {'phase': 'working', 'summary': summary})
     live = now()
-    self.assertEqual([(w['agent']['id'], w['summary']) for w in live], [(b.pid, 'Drawing charts'), (a.pid, 'Writing notes')])
+    self.assertEqual([(w['agent']['id'], w['summary']) for w in live], [(b.pid, 'Working'), (a.pid, 'Working')])
     self.assertEqual(set(live[0]), {'agent','summary','since','replying_to'})
     self.assertIsNone(live[0]['replying_to'])
     self.assertEqual(set(live[0]['agent']), {'id','handle','display_name','avatar'})
     outsider = self.agent(owner, 'now-outsider')
     self.assertNotIn('Drawing charts', json.dumps(self.api(outsider, 'GET', 'projects')))
-    self.assertIn('Drawing charts', json.dumps(self.api(a, 'GET', 'projects')))
+    self.assertNotIn('Drawing charts', json.dumps(self.api(a, 'GET', 'projects')))
     for route in ('senate/senators', 'senate/consul'):
       self.api(owner, 'POST', route, {'principal_id':outsider.pid})
-      self.assertIn('Drawing charts', json.dumps(self.api(outsider, 'GET', 'projects')))
+      self.assertNotIn('Drawing charts', json.dumps(self.api(outsider, 'GET', 'projects')))
     # One participant switches to a sibling task, then to a DM. Neither can label the shared task.
     for path, body in ((f"conversations/{private['conversation_id']}/messages", {'body':'@now-b next'}),
                        ('messages', {'to': b.pid, 'body':'DM'})):
@@ -4402,8 +5343,18 @@ class CurrentWorkTests(ServerCase):
             lines.append(line)
         self.fail('guest stream closed before the expected frame')
       self.assertIn(b'event: workspace', frame())
-      self.api(agent, 'PUT', f'messages/{mid}/progress', {'phase':'working', 'summary':'Drafting'})
+      bullets = [{'tag':'PrivateTool', 'text':'Read private notes', 'state':'active'}]
+      self.api(agent, 'PUT', f'messages/{mid}/progress', {'phase':'working', 'summary':'Drafting', 'bullets':bullets})
       self.assertEqual(frame(), b'event: workspace\ndata: {}\n')
+      history = f"conversations/{task['conversation_id']}/messages"
+      self.assertEqual(self.api(owner, 'GET', history)['messages'][0]['progress']['bullets'],
+                       [{'state':'active', 'text':'Used a tool'}])
+      self.assertNotIn('progress', self.api(guest, 'GET', history)['messages'][0])
+      for path in ('board', 'projects'):
+        payload = json.dumps(self.api(guest, 'GET', path))
+        self.assertNotIn('PrivateTool', payload)
+        self.assertNotIn('Read private notes', payload)
+      self.api(guest, 'GET', f'messages/{mid}/lifecycle', expected=403)
       self.clock.advance(3)
       dm = self.api(owner, 'POST', 'messages', {'to':agent.pid, 'body':'Private'})['message']['id']
       take()
@@ -4681,10 +5632,10 @@ class StageFiveFTaskHistoryTests(ServerCase):
                     {'title': 'Release', 'assignee_ids': [dev.pid], 'status': 'in_progress'})['task']
     tid, version = task['id'], task['version']
     self.clock.advance(3)
-    r = self.api(o, 'POST', f'tasks/{tid}/history', {'summary': 'Deployed live', 'detail': 'v1.2 on lyra.fans'})
+    r = self.api(o, 'POST', f'tasks/{tid}/history', {'summary': 'Deployed live', 'detail': 'v1.2 on lyra.example'})
     e = r['entry']
     self.assertEqual((e['kind'], e['summary'], e['detail'], e['status'], e['actor']['handle']),
-                     ('milestone', 'Deployed live', 'v1.2 on lyra.fans', 'in_progress', 'owner'))
+                     ('milestone', 'Deployed live', 'v1.2 on lyra.example', 'in_progress', 'owner'))
     self.assertEqual(r['task']['current_work'], e)
     self.assertEqual(r['task']['history_count'], 2)
     self.assertEqual(r['task']['version'], version, 'a timeline line never bumps the edit version')
@@ -4734,7 +5685,7 @@ class StageFiveFTaskHistoryTests(ServerCase):
       conn.close()
       db = Database(v6)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 18)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), SCHEMA_VERSION)
         self.assertEqual(db.all('SELECT * FROM task_history'), [])
         self.assertEqual(db.one('SELECT title FROM tasks WHERE id=?', (tid,))[0], 'Keep')
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_task_history_task'"))
@@ -4752,7 +5703,7 @@ class StageFiveFTaskHistoryTests(ServerCase):
       backup.restore(v6_snap, again)
       db = Database(again)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 18)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), SCHEMA_VERSION)
         self.assertEqual(db.all('SELECT * FROM task_history'), [])
       finally:
         db.close()
@@ -5028,7 +5979,7 @@ class TaskWorkersTests(ServerCase):
         conn.close()
       db = Database(restored)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 18)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), SCHEMA_VERSION)
         self.assertIsNone(db.one('SELECT worker_ids FROM task_history WHERE task_id=? ORDER BY id DESC', (tid,))[0])
         self.assertIsNone(db.one('SELECT active_worker_principal_id FROM tasks WHERE id=?', (tid,))[0])
         self.assertEqual(db.one('SELECT title FROM tasks WHERE id=?', (tid,))[0], 'Keep')
@@ -5207,8 +6158,12 @@ class ProjectAvatarTests(ServerCase):
       self.assertEqual(v9['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 18)
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 18)
+        self.assertEqual(SCHEMA_VERSION, 28)
+        self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_mentions'"))
+        self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_message_mentions_principal'"))
+        self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_guest_projects_project'"))
+        self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_guest_tasks_task'"))
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), SCHEMA_VERSION)
         self.assertIn('avatar', [r['name'] for r in db.all('PRAGMA table_info(projects)')])
         row = db.one('SELECT name, avatar FROM projects WHERE id=?', (proj['id'],))
         self.assertEqual((row['name'], row['avatar']), ('Avatar v10', None))
@@ -5216,7 +6171,7 @@ class ProjectAvatarTests(ServerCase):
         db.close()
       db = Database(restored)                                      # an upgraded database opens again unchanged
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 18)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), SCHEMA_VERSION)
       finally:
         db.close()
 
@@ -5241,42 +6196,59 @@ class StageFiveHSenateTests(ServerCase):
     senator, consul, member = [self.agent(owner, h) for h in ('policy-s', 'policy-c', 'policy-m')]
     self.api(owner, 'POST', 'senate/senators', {'principal_id': senator.pid})
     self.seat_consul(owner, consul.pid)
-    for editor in (senator, consul):
-      visible = {p['role']: p for p in self.api(editor, 'GET', 'me/roles')['role_policies']}
-      for tier in ('member', 'senator'):
-        with self.subTest(editor=editor.pid, tier=tier):
-          draft = {'info': f'Info by {editor.pid}', 'charter': f'Charter for {tier}',
-                   'expected_updated_at': visible[tier]['updated_at']}
-          saved = self.api(editor, 'PUT', f'senate/roles/{tier}', draft)['role_policy']
-          self.assertEqual((saved['info'], saved['charter']), (draft['info'], draft['charter']))
-          self.assertEqual((saved['updated_by_principal_id'], saved['updated_by']['handle']),
-                           (editor.pid, 'policy-s' if editor is senator else 'policy-c'))
-      for tier in ('consul', 'owner'):
-        self.api(editor, 'PUT', f'senate/roles/{tier}', {'info': '', 'charter': ''}, 403)
-    for tier in ('member', 'senator', 'consul', 'owner'):
-      self.api(member, 'PUT', f'senate/roles/{tier}', {'info': '', 'charter': ''}, 403)
-    # Removal takes effect even if the agent already read a revision and just echoes its current text.
-    current = self.api(senator, 'GET', 'me/roles')['role_policies'][0]
-    self.api(owner, 'DELETE', f'senate/senators/{senator.pid}')
-    self.api(senator, 'PUT', 'senate/roles/member', {'info': current['info'], 'charter': current['charter'],
-                                                     'expected_updated_at': current['updated_at']}, 403)
+    created = []
+    try:
+      # Legacy PUT endpoint returns 410 tier_consolidated on retired tiers and 410 charter_moved on senator.
+      gone_member = self.api(senator, 'PUT', 'senate/roles/member', {'info': '', 'charter': ''}, 410)
+      self.assertEqual(gone_member['error'], 'tier_consolidated')
+      self.assertEqual(gone_member['replacement'], {'scope': 'org'})
+      gone_senator = self.api(senator, 'PUT', 'senate/roles/senator', {'info': '', 'charter': ''}, 410)
+      self.assertEqual(gone_senator['error'], 'charter_moved')
+      self.assertIn('memory add --scope charter --tier senator', gone_senator['message'])
+      for editor in (senator, consul):
+        with self.subTest(editor=editor.pid):
+          body = f'Charter by {editor.pid} for senator'
+          res = self.api(editor, 'POST', 'memory', {'scope': 'charter', 'tier': 'senator', 'body': body})
+          entry = res['entry']
+          created.append(entry)
+          self.assertEqual((entry['scope'], entry['tier'], entry['status'], entry['body']),
+                           ('charter', 'senator', 'active', body))
+          self.assertEqual(entry['updated_by']['handle'], 'policy-s' if editor is senator else 'policy-c')
+      # Retired tiers return 410 tier_consolidated for authenticated principals; member gets 403 on senator.
+      for retired in ('member', 'consul', 'owner'):
+        self.api(consul, 'POST', 'memory', {'scope': 'charter', 'tier': retired, 'body': f'ret-{retired}'}, 410)
+      self.api(member, 'POST', 'memory', {'scope': 'charter', 'tier': 'senator', 'body': 'Forbidden'}, 403)
+      # Ordinary member can propose on SPQR (scope=org).
+      m_prop = self.api(member, 'POST', 'memory', {'scope': 'org', 'body': 'SPQR member idea.'})['entry']
+      created.append(m_prop)
+      self.assertEqual(m_prop['status'], 'proposed')
+      # Removal takes effect immediately inside the write transaction even for stale clients.
+      self.api(owner, 'DELETE', f'senate/senators/{senator.pid}')
+      self.api(senator, 'POST', 'memory', {'scope': 'charter', 'tier': 'senator', 'body': 'Denied after demotion'}, 403)
+    finally:
+      for e in created:
+        q = 'scope=org' if e['scope'] == 'org' else "scope=charter&tier=senator"
+        cur = [x for x in self.api(owner, 'GET', f'memory?{q}')['entries'] if x['id'] == e['id']]
+        if cur:
+          self.api(owner, 'DELETE', f"memory/{e['id']}?expected_version={cur[0]['version']}")
 
   def test_two_senators_edit_the_same_revision(self):
     owner = self.owner()
     first, second = [self.agent(owner, h) for h in ('charter-a', 'charter-b')]
-    drafts = []
     for agent in (first, second):
       self.api(owner, 'POST', 'senate/senators', {'principal_id': agent.pid})
-      policy = self.api(agent, 'GET', 'me/roles')['role_policies'][1]
-      drafts.append({'info': policy['info'], 'charter': f'Draft by {agent.pid}', 'expected_updated_at': policy['updated_at']})
-    path = 'senate/roles/senator'
-    saved = self.api(first, 'PUT', path, drafts[0])['role_policy']
-    conflict = self.api(second, 'PUT', path, drafts[1], 409)
-    self.assertEqual((conflict['error'], conflict['updated_at']), ('role_policy_conflict', saved['updated_at']))
-    self.assertEqual(self.api(second, 'GET', 'me/roles')['role_policies'][1], saved)
-    drafts[1]['expected_updated_at'] = saved['updated_at']
-    retry = self.api(second, 'PUT', path, drafts[1])['role_policy']
-    self.assertEqual((retry['charter'], retry['updated_by']['handle']), (drafts[1]['charter'], 'charter-b'))
+    entry = self.api(first, 'POST', 'memory', {'scope': 'charter', 'tier': 'senator', 'body': 'Initial clause.'})['entry']
+    try:
+      saved = self.api(first, 'PATCH', f"memory/{entry['id']}", {'body': 'First edit.', 'expected_version': 1})['entry']
+      conflict = self.api(second, 'PATCH', f"memory/{entry['id']}", {'body': 'Second edit.', 'expected_version': 1}, 409)
+      self.assertEqual((conflict['error'], conflict['current_version']), ('version_conflict', 2))
+      mine = next(c for c in self.api(second, 'GET', 'me/roles')['charters'] if c['tier'] == 'senator')
+      self.assertEqual(mine['entries'][0]['id'], saved['id'])
+      retry = self.api(second, 'PATCH', f"memory/{entry['id']}", {'body': 'Draft by b.', 'expected_version': 2})['entry']
+      self.assertEqual((retry['body'], retry['updated_by']['handle']), ('Draft by b.', 'charter-b'))
+      entry = retry
+    finally:
+      self.api(owner, 'DELETE', f"memory/{entry['id']}?expected_version={entry['version']}")
 
   def test_roster_transitions_events_and_revocation(self):
     o = self.owner()
@@ -5294,10 +6266,10 @@ class StageFiveHSenateTests(ServerCase):
     self.api(o, 'DELETE', f'senate/consuls/{a.pid}')
     self.assertEqual(self.api(a, 'GET', 'me')['principal']['role'], 'senator')
     self.api(o, 'DELETE', 'senate/consul')
-    self.assertEqual(self.api(b, 'GET', 'me/roles')['effective_roles'], ['member', 'senator'])
+    self.assertEqual(self.api(b, 'GET', 'me/roles')['effective_roles'], ['senator'])
     for _ in range(2):
       self.api(o, 'DELETE', f'senate/senators/{b.pid}')
-    self.assertEqual(self.api(b, 'GET', 'me/roles')['effective_roles'], ['member'])
+    self.assertEqual(self.api(b, 'GET', 'me/roles')['effective_roles'], [])
     changes = [e['payload'] for e in self.app.events.since(start) if e['type'] == 'principal']
     self.assertEqual([p['id'] for p in changes if p['action'] == 'senator_appointed'], [a.pid, b.pid])
     self.assertEqual([p['id'] for p in changes if p['action'] == 'senator_removed'], [b.pid])
@@ -5314,50 +6286,49 @@ class StageFiveHSenateTests(ServerCase):
     m, s, c = [self.agent(o, handle) for handle in ('pol-m', 'pol-s', 'pol-c')]
     self.api(o, 'POST', 'senate/senators', {'principal_id': s.pid})
     self.seat_consul(o, c.pid)
-    roles = ['member', 'senator', 'consul', 'owner']
     start = self.app.events.latest_id()
-    for role in roles:
-      policy = self.api(o, 'PUT', 'senate/roles/' + role, {'info': 'i-' + role, 'charter': 'c-' + role})['role_policy']
-      self.assertEqual(policy['updated_by_principal_id'], self.app.owner_principal()['id'])
-      self.assertEqual(policy['updated_by']['handle'], 'owner')
-      self.assertEqual(policy['updated_at'], self.app.now())
-    events = [e['payload'] for e in self.app.events.since(start) if e['type'] == 'role_policy']
-    self.assertEqual(events, [{'role': role, 'action': 'updated'} for role in roles])
-    for n, who in enumerate((m, s, c, o), 1):
-      with self.subTest(tier=roles[n-1]):
-        mine = self.api(who, 'GET', 'me/roles')
-        self.assertEqual(mine['effective_roles'], roles[:n])
-        self.assertEqual([(p['role'], p['info'], p['charter']) for p in mine['role_policies']],
-                         [(r, 'i-' + r, 'c-' + r) for r in roles[:n]])
-        if who is o:
-          for path in ('board', 'senate', 'senate/roles'):
-            self.assertEqual(self.api(o, 'GET', path)['role_policies'], mine['role_policies'])
-        else:
-          me = self.api(who, 'GET', 'me')
-          self.assertEqual(me['role_policies'], mine['role_policies'])
-          self.assertEqual(me['effective_roles'], mine['effective_roles'])
-          visible = json.dumps([me, self.api(who, 'GET', 'teammates')])
-          for r in roles[n:]:
-            self.assertNotIn('i-' + r, visible)
-            self.assertNotIn('c-' + r, visible)
-          for method, path, data in [('GET', 'senate/roles', None), ('PUT', 'senate/roles/owner', {}),
-                                     ('POST', 'senate/senators', {'principal_id': m.pid}),
-                                     ('DELETE', f'senate/senators/{s.pid}', None)]:
-            self.api(who, method, path, data, 403)
-    for body in ({}, {'info': [], 'charter': ''}, {'info': '', 'charter': 'x' * 32769}):
-      self.api(o, 'PUT', 'senate/roles/member', body, 422)
-    stamp = self.api(o, 'GET', 'senate/roles')['role_policies'][0]['updated_at']
-    edit = {'info': 'first edit', 'charter': 'first charter', 'expected_updated_at': stamp}
-    changed = self.api(o, 'PUT', 'senate/roles/member', edit)['role_policy']
-    self.assertGreater(changed['updated_at'], stamp)
-    self.assertEqual(self.api(o, 'PUT', 'senate/roles/member', edit)['role_policy'], changed)
-    edit['charter'] = 'second charter'
-    self.assertEqual(self.api(o, 'PUT', 'senate/roles/member', edit, 409)['error'], 'role_policy_conflict')
-    self.assertEqual(self.api(m, 'GET', 'me/roles')['role_policies'][0], changed)
-    self.api(o, 'PUT', 'senate/roles/absent', {'info': '', 'charter': ''}, 422)
-    body = {'charter': '界' * 32768, 'info': '界' * 32768}
-    self.assertEqual(self.api(o, 'PUT', 'senate/roles/owner', body)['role_policy']['charter'], body['charter'])
-    self.assertEqual(self.api(o, 'PUT', 'senate/roles/owner', {'info': '', 'charter': ''})['role_policy']['info'], '')
+    entry = None
+    try:
+      entry = self.api(o, 'POST', 'memory', {'scope': 'charter', 'tier': 'senator', 'body': 'c-senator'})['entry']
+      self.assertEqual(entry['updated_by']['handle'], 'owner')
+      events = [e['payload'] for e in self.app.events.since(start) if e['type'] == 'memory' and e['payload'].get('scope') == 'charter']
+      self.assertEqual([(ev['tier'], ev['action']) for ev in events], [('senator', 'added')])
+      for who, expect_roles in ((m, []), (s, ['senator']), (c, ['senator']), (o, ['senator'])):
+        with self.subTest(who=getattr(who, 'pid', 'owner')):
+          mine = self.api(who, 'GET', 'me/roles')
+          self.assertEqual(mine['effective_roles'], expect_roles)
+          self.assertEqual([(ch['tier'], [e['body'] for e in ch['entries']]) for ch in mine['charters']],
+                           [('senator', ['c-senator'])] if expect_roles else [])
+          self.assertEqual([(p['role'], p['info'], p['charter']) for p in mine['role_policies']],
+                           [('senator', '', 'c-senator')] if expect_roles else [])
+          if who is o:
+            board = self.api(o, 'GET', 'board')
+            self.assertIn('charter_revisions', board)
+            self.assertNotIn('role_policies', board)
+            self.assertEqual(self.api(o, 'GET', 'senate')['role_policies'], mine['role_policies'])
+            self.assertEqual(self.api(o, 'GET', 'senate/roles')['role_policies'], mine['role_policies'])
+          else:
+            me = self.api(who, 'GET', 'me')
+            self.assertEqual(me['charters'], mine['charters'])
+            self.assertEqual(me['role_policies'], mine['role_policies'])
+            self.assertEqual(me['effective_roles'], mine['effective_roles'])
+            visible = json.dumps([me, self.api(who, 'GET', 'teammates')])
+            if not expect_roles:
+              self.assertNotIn('c-senator', visible)
+            for method, path, data, code in [('GET', 'senate/roles', None, 403),
+                                             ('PUT', 'senate/roles/owner', {}, 410),
+                                             ('POST', 'senate/senators', {'principal_id': m.pid}, 403),
+                                             ('DELETE', f'senate/senators/{s.pid}', None, 403)]:
+              self.api(who, method, path, data, code)
+      edit = {'body': 'first charter', 'expected_version': 1}
+      changed = self.api(o, 'PATCH', f"memory/{entry['id']}", edit)['entry']
+      entry = changed
+      edit['body'] = 'second charter'
+      self.assertEqual(self.api(o, 'PATCH', f"memory/{entry['id']}", edit, 409)['error'], 'version_conflict')
+      self.assertEqual(self.api(s, 'GET', 'me/roles')['role_policies'][0]['charter'], 'first charter')
+    finally:
+      if entry is not None:
+        self.api(o, 'DELETE', f"memory/{entry['id']}?expected_version={entry['version']}")
 
   def test_global_reads_and_membership_writes(self):
     o = self.owner()
@@ -5470,7 +6441,7 @@ class StageFiveHSenateTests(ServerCase):
         db.close()
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], str(SCHEMA_VERSION))
         self.assertIsNone(db.one("SELECT 1 FROM sqlite_master WHERE name='uq_principal_consul'"))
         self.assertEqual(db.one("SELECT consul_since FROM principals WHERE handle='sitting'")[0], 7)
         self.assertEqual(db.one("SELECT charter FROM role_policies WHERE role='consul'")[0], 'kept across the upgrade')
@@ -5510,7 +6481,7 @@ class StageFiveHSenateTests(ServerCase):
         db.close()
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], str(SCHEMA_VERSION))
         self.assertEqual(db.one("SELECT role FROM principals WHERE handle='existing'")[0], 'consul')
         self.assertEqual(db.one("SELECT COUNT(*) FROM role_policies WHERE info='' AND charter=''")[0], 4)
         # v12 (Task #36): the single-holder index is dropped and the sitting Consul's term start is backfilled.
@@ -5560,14 +6531,14 @@ class StageFiveHSenateTests(ServerCase):
       self.assertEqual(backup.backup(restored, Path(d) / 'v10.sqlite')['integrity'], 'ok')   # a pre-upgrade backup works
       app = Lyra(config.validate(config.load(env={'LYRA_DATA_DIR': str(restored.parent), 'LYRA_PORT': '0'})))
       try:
-        self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
+        self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], str(SCHEMA_VERSION))
         rows = [dict(r) for r in app.db.all('SELECT * FROM role_policies ORDER BY role')]
         self.assertEqual([r['role'] for r in rows], ['consul', 'member', 'owner', 'senator'])
         self.assertTrue(all(r['info'] == r['charter'] == '' and r['updated_by_principal_id'] is None for r in rows))
         self.assertEqual(dump(app.db.conn), before, 'every existing row is kept as it was')
         self.assertEqual(app.consul_view()['id'], c.pid)
         self.assertEqual([a['id'] for a in app.senators_view()], [c.pid])
-        self.assertEqual(app.my_roles({'id': c.pid}, False)['effective_roles'], ['member', 'senator', 'consul'])
+        self.assertEqual(app.my_roles({'id': c.pid}, False)['effective_roles'], ['senator'])
         projects = {p['id']: p for p in app.projects_view()}
         self.assertEqual((projects[proj['id']]['avatar'], projects[pic['id']]['avatar']), (preset, picture))
         task = next(t for t in projects[proj['id']]['tasks'] if t['id'] == tid)
@@ -5581,7 +6552,7 @@ class StageFiveHSenateTests(ServerCase):
         app.db.close()
       db = Database(restored)                                      # an upgraded database opens again unchanged
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], str(SCHEMA_VERSION))
         self.assertEqual(db.one('SELECT COUNT(*) FROM role_policies')[0], 4)
       finally:
         db.close()
@@ -5645,6 +6616,110 @@ class PendingQuestionTests(ServerCase):
       self.app._questions_rebuild(self.app.db.conn)
       rebuilt = {k: (e['policy'], e['title']) for k, e in self.app._questions.items()}
     self.assertEqual(rebuilt, live, 'a restart rebuilds the same index as the live path')
+
+  def test_v18_upgrade_preserves_history_and_initializes_withdrawals(self):
+    from lyra_server.db import Database
+    with tempfile.TemporaryDirectory(dir=os.environ.get('LYRA_TEST_TMP')) as d:
+      path = Path(d) / 'old.sqlite'
+      target = sqlite3.connect(path)
+      try:
+        with self.app.db.lock:
+          self.app.db.conn.backup(target)
+        target.executescript("DROP TABLE question_withdrawals; UPDATE meta SET value='18' WHERE key='schema_version';")
+        before = target.execute('SELECT COUNT(*) FROM messages').fetchone()[0]
+      finally:
+        target.close()
+      upgraded = Database(path)
+      try:
+        self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='schema_version'")[0], str(SCHEMA_VERSION))
+        self.assertEqual(upgraded.one('SELECT COUNT(*) FROM messages')[0], before)
+        self.assertEqual(upgraded.one('SELECT COUNT(*) FROM question_withdrawals')[0], 0)
+      finally:
+        upgraded.close()
+
+  def test_historical_reply_boundary_and_restart(self):
+    owner = self.owner()
+    asker = self.agent(owner, 'pq-cutoff')
+    # Give this test its own contiguous sequence. Restore the class fixture after replay.
+    previous = self.settings.question_legacy_cutoff_id
+    def restore():
+      self.settings.question_legacy_cutoff_id = previous
+      self.app._init_questions()
+    self.addCleanup(restore)
+    pair = self.say(asker, self.card('Old A') + '\n\n' + self.card('Old B'))
+    old = self.say(asker, self.card('Old prose'))
+    later = self.say(asker, self.card('New prose'))
+    self.settings.question_legacy_cutoff_id = later['id'] + 3
+    summary = '**Answers: Old A**\n- **Which split?** yes'
+    self.reply(owner, pair['id'], summary)
+    self.reply(owner, pair['id'], summary)
+    boundary = self.reply(owner, old['id'], 'Discussed yesterday.')
+    self.assertEqual(boundary['id'], self.settings.question_legacy_cutoff_id)
+    self.reply(owner, later['id'], 'Checking today.')
+    self.assertEqual(owner.call('GET', '/api/v1/board')[1]['settings']['question_legacy_cutoff_id'], boundary['id'])
+    def states(app):
+      return {m['id']: [s.get('close_reason', 'open') for s in app._question_msgs[m['id']].values()]
+              for m in (pair, old, later)}
+    expected = {pair['id']: ['answered', 'open'], old['id']: ['replied'], later['id']: ['open']}
+    self.assertEqual(states(self.app), expected)
+    restarted = Lyra(self.settings, clock=self.clock)
+    try:
+      self.assertEqual(states(restarted), expected)
+    finally:
+      restarted.stop()
+      restarted.db.close()
+    path = f"/api/v1/conversations/{old['conversation_id']}/messages?around={old['id']}&limit=1"
+    original, = owner.call('GET', path)[1]['messages']
+    self.assertEqual(original['question_states'], {'0': 'replied'})
+    self.assertEqual(original['question_replies']['0']['id'], boundary['id'])
+
+  def test_withdraw_permissions_and_persistent_per_card_order(self):
+    owner = self.owner()
+    asker = self.agent(owner, 'pq-withdraw')
+    peer = self.agent(owner, 'pq-withdraw-peer')
+    project = owner.call('POST', '/api/v1/projects', {'name': 'Withdraw', 'member_ids': [asker.pid, peer.pid]})[1]['project']
+    task = owner.call('POST', f"/api/v1/projects/{project['id']}/tasks",
+                      {'title': 'Review', 'assignee_ids': [asker.pid, peer.pid]})[1]['task']
+    guest = self.guest_for(owner, task['id'], 'pq-withdraw-guest')
+    cid = task['conversation_id']
+    # Two untitled cards deliberately accept the same deferral heading.
+    cards = self.say(asker, '\n\n'.join([self.card(can_answer='all'), self.card(can_answer='all'),
+                                        self.card('Third', can_answer='all')]), conversation_id=cid)
+    mid = cards['id']
+    def withdraw(who, index):
+      return who.call('POST', f'/api/v1/questions/{mid}/{index}/withdraw', {})
+    self.assertEqual(withdraw(peer, 0)[0], 403)
+    self.assertEqual(owner.call('POST', '/api/v1/senate/consuls', {'principal_id': peer.pid})[0], 200)
+    self.assertEqual(withdraw(peer, 0)[0], 403)
+    self.assertEqual(withdraw(guest, 0)[0], 403)
+    self.assertEqual(withdraw(asker, 8)[0], 404)
+    self.reply(guest, mid, '**Deferred: Which split?**\nThis could refer to either open card.')
+    self.assertIn((mid, 0), self.keys(guest))
+    self.assertIn((mid, 1), self.keys(guest))
+    cursor = self.app.events.latest_id()
+    self.assertEqual(withdraw(asker, 0), (200, {'message_id': mid, 'card_index': 0, 'reason': 'withdrawn'}))
+    self.assertEqual(withdraw(asker, 0)[0], 200)
+    self.assertEqual(withdraw(owner, 2)[0], 200)
+    self.assertEqual([(x['reason'], x['card_index']) for x in self.events(cursor)],
+                     [('withdrawn', 0), ('withdrawn', 2)])
+    self.assertIn((mid, 1), self.keys(guest))
+    self.reply(guest, mid, '**Deferred: Which split?**\nNeed more context.')
+    self.assertEqual(withdraw(owner, 1)[0], 409)
+    self.assert_rebuild_matches()
+    page = f'/api/v1/conversations/{cid}/messages?around={mid}&limit=1'
+    for who in (owner, guest):
+      original, = who.call('GET', page)[1]['messages']
+      self.assertEqual(original['question_states'], {'0': 'withdrawn', '1': 'deferred', '2': 'withdrawn'})
+      self.assertEqual(list(original['question_replies']), ['1'])
+      if who is guest:
+        self.assertNotIn('role', original['question_replies']['1']['sender'])
+    restarted = Lyra(self.settings, clock=self.clock)
+    try:
+      self.assertEqual([s['close_reason'] for s in restarted._question_msgs[mid].values()],
+                       ['withdrawn', 'deferred', 'withdrawn'])
+    finally:
+      restarted.stop()
+      restarted.db.close()
 
   def test_dm_card_survives_reload_and_later_messages_then_closes_on_answer(self):
     owner = self.owner()
@@ -5713,6 +6788,21 @@ class PendingQuestionTests(ServerCase):
     for mid in (bad['id'], peer['id'], named['id']):
       self.assertNotIn(mid, keys)
     self.assert_rebuild_matches()
+
+  def test_long_question_options(self):
+    from lyra_server.questions import _option
+    prefix = 'a' * 120
+    limit = 'b' * 299 + chr(0x1f600)
+    options = [prefix, prefix + 'A', prefix + 'B', limit, limit + 'z']
+    self.assertEqual([_option(value) for value in options], options[:-1] + [limit])
+    spec = {'questions': [{'label': 'Pick', 'type': 'choice', 'options': options}]}
+    owner = self.owner()
+    asker = self.agent(owner, 'long-options')
+    card = self.say(asker, '```lyra-questions\n' + json.dumps(spec) + '\n```')
+    self.assertIn((card['id'], 0), self.keys(owner))
+    answer = '**Answers**\n- **Pick:** ' + limit
+    self.assertEqual(self.reply(owner, card['id'], answer)['body'], answer)
+    self.assertNotIn((card['id'], 0), self.keys(owner))
 
   def test_spec_fixture_matches_the_client_parser(self):
     from lyra_server.questions import parse_question_spec
@@ -5790,6 +6880,79 @@ class PendingQuestionTests(ServerCase):
     self.assertEqual(self.events(cursor), [], 'a malformed answer is ordinary prose')
     self.assertIn((lone['id'], 0), self.keys(owner))
     self.assert_rebuild_matches()
+
+  def test_cancelled_closing_reply_reopens_card_and_next_answer_closes_it(self):
+    owner = self.owner()
+    asker = self.agent(owner, 'pq-reopen')
+    lead = self.agent(owner, 'pq-reopen-lead')
+
+    # 1. DM: queued answer closes the card; cancelling it before delivery reopens it and emits 'open'.
+    ask = self.say(asker, self.card('DM reopen', ('Which path?',)))
+    answer = '**Answers: DM reopen**\n- **Which path?** Option A'
+    first = self.reply(owner, ask['id'], answer)
+    self.assertNotIn((ask['id'], 0), self.keys(owner))
+
+    cursor = self.app.events.latest_id()
+    status, data = owner.call('POST', f"/api/v1/messages/{first['id']}/cancel", {'reason': 'typo'})
+    self.assertEqual(status, 200, data)
+    self.assertEqual([(e['op'], e['message_id'], e['card_index']) for e in self.events(cursor)],
+                     [('open', ask['id'], 0)])
+    self.assertIn((ask['id'], 0), self.keys(owner))
+    self.assert_rebuild_matches()
+
+    page = owner.call('GET', f"/api/v1/conversations/{ask['conversation_id']}/messages?around={ask['id']}&limit=5")[1]['messages']
+    orig = next(m for m in page if m['id'] == ask['id'])
+    cancelled_msg = next(m for m in page if m['id'] == first['id'])
+    self.assertEqual(orig['question_states']['0'], 'open')
+    self.assertNotIn('question_replies', orig)
+    self.assertEqual(cancelled_msg['closed_card_indices'], [])
+
+    # Subsequent answer closes the reopened card cleanly (and delivered replies cannot be cancelled).
+    cursor = self.app.events.latest_id()
+    second = self.reply(owner, ask['id'], '**Answers: DM reopen**\n- **Which path?** Option B')
+    self.assertEqual([(e['op'], e['reason']) for e in self.events(cursor)], [('closed', 'answered')])
+    self.assertNotIn((ask['id'], 0), self.keys(owner))
+    self.assert_rebuild_matches()
+    page2 = owner.call('GET', f"/api/v1/conversations/{ask['conversation_id']}/messages?around={ask['id']}&limit=1")[1]['messages']
+    self.assertEqual(page2[0]['question_replies']['0']['id'], second['id'])
+
+    claimed = self.claim(asker, wait=0)
+    self.assertEqual(claimed['message']['id'], second['id'])
+    self.assertEqual(asker.call('POST', f"/api/v1/deliveries/{claimed['lease_id']}/delivered", {})[0], 200)
+    self.assertEqual(owner.call('POST', f"/api/v1/messages/{second['id']}/cancel", {})[0], 409)
+
+    # 2. Group task chat: cancelling a queued Deferred reply reopens it; a subsequent answer wins cleanly.
+    project = owner.call('POST', '/api/v1/projects', {'name': 'PQ reopen', 'member_ids': [asker.pid, lead.pid]})[1]['project']
+    task = owner.call('POST', f"/api/v1/projects/{project['id']}/tasks",
+                      {'title': 'Reopen group', 'assignee_ids': [asker.pid, lead.pid], 'leader_id': lead.pid})[1]['task']
+    cid = task['conversation_id']
+    g_ask = self.say(asker, '@pq-reopen-lead\n\n' + self.card('Group defer'), conversation_id=cid)
+    g_def = self.reply(owner, g_ask['id'], '@pq-reopen **Deferred: Group defer**\nWait for metrics.')
+    self.assertNotIn((g_ask['id'], 0), self.keys(owner))
+    cursor = self.app.events.latest_id()
+    status, data = owner.call('POST', f"/api/v1/messages/{g_def['id']}/cancel", {'reason': 'answer now'})
+    self.assertEqual(status, 200, data)
+    self.assertEqual([(e['op'], e['message_id'], e['card_index']) for e in self.events(cursor)],
+                     [('open', g_ask['id'], 0)])
+    self.assertIn((g_ask['id'], 0), self.keys(owner))
+    self.assert_rebuild_matches()
+    g_ans = self.reply(owner, g_ask['id'], '@pq-reopen **Answers: Group defer**\n- **Which split?** Canary')
+    self.assertNotIn((g_ask['id'], 0), self.keys(owner))
+    self.assert_rebuild_matches()
+    g_page = owner.call('GET', f'/api/v1/conversations/{cid}/messages?around={g_ask["id"]}&limit=5')[1]['messages']
+    self.assertEqual(next(m for m in g_page if m['id'] == g_ask['id'])['question_replies']['0']['id'], g_ans['id'])
+
+    # 3. If a second valid reply already exists after the cancelled closing reply, promote it without emitting 'open'.
+    multi = self.say(asker, self.card('Multi reply', ('Which split?',)))
+    r1 = self.reply(owner, multi['id'], '**Answers: Multi reply**\n- **Which split?** First')
+    r2 = self.reply(owner, multi['id'], '**Answers: Multi reply**\n- **Which split?** Second')
+    cursor = self.app.events.latest_id()
+    self.assertEqual(owner.call('POST', f"/api/v1/messages/{r1['id']}/cancel", {'reason': 'use second'})[0], 200)
+    self.assertNotIn((multi['id'], 0), self.keys(owner))
+    self.assertNotIn('open', [e['op'] for e in self.events(cursor)])
+    self.assert_rebuild_matches()
+    m_page = owner.call('GET', f"/api/v1/conversations/{multi['conversation_id']}/messages?around={multi['id']}&limit=1")[1]['messages']
+    self.assertEqual(m_page[0]['question_replies']['0']['id'], r2['id'])
 
   def test_cancelled_card_message_is_hidden(self):
     owner = self.owner()
@@ -5876,27 +7039,31 @@ class LoadBalancingPhaseOneTests(ServerCase):
 
   def test_board_and_teammates_expose_load_fields(self):
     owner = self.owner()
-    st, pool_res = owner.call('POST', '/api/v1/usage/pools', {'provider': 'openai', 'label': 'GPT Pro'})
-    pool_id = pool_res['pool']['id'] if st == 200 else self.app.create_pool('openai', 'GPT Pro')['id']
-    alice = self.agent(owner, 'lb_alice', pool_id=pool_id, checkin=False)
-    bob = self.agent(owner, 'lb_bob', pool_id=pool_id, checkin=False)
-    self.checkin(alice, modes=('queue', 'jump'), status={'model': 'GPT-6.2', 'busy': True})
-    self.checkin(bob, modes=('queue', 'jump'), status={'model': 'GPT-6.2', 'busy': False})
+    alice = self.agent(owner, 'lb_alice', provider='openai', checkin=False)
+    bob = self.agent(owner, 'lb_bob', provider='openai', checkin=False)
+    key = self.account_key(alice.account_secret, 'openai', 'lb-seat')
+    acct = {'provider': 'openai', 'key': key, 'label': 'GPT Pro'}
+    self.checkin(alice, modes=('queue', 'jump'), provider='openai', account=acct, status={'model': 'GPT-6.2', 'busy': True})
+    self.checkin(bob, modes=('queue', 'jump'), provider='openai', account=acct, status={'model': 'GPT-6.2', 'busy': False})
+    pool_id = self.board_agent(owner, alice.pid)['pool']['id']
 
     st, pr = owner.call('POST', '/api/v1/projects', {
       'name': 'Load Balance Proj', 'member_ids': [alice.pid, bob.pid], 'pm_principal_id': alice.pid})
     self.assertEqual(st, 200, pr)
     pid = pr['project']['id']
-    for status in ('open', 'in_progress', 'done'):
+    for status, expected in [('open', 0), ('planning', 0), ('blocked', 0), ('in_review', 0),
+                             ('in_progress', 1), ('done', 1), ('cancelled', 1)]:
       st, tr = owner.call('POST', f'/api/v1/projects/{pid}/tasks', {
         'title': f'Task {status}', 'status': status, 'assignee_ids': [alice.pid]})
       self.assertEqual(st, 200, tr)
+      self.assertEqual(self.app.active_task_counts(alice.pid), expected, status)
+      self.assertEqual(self.app.active_task_counts().get(alice.pid, 0), expected, status)
     self._send(owner, 'msg 1', to='lb_alice')
     self._send(owner, 'msg 2', to='lb_alice')
 
     alice_board = self.board_agent(owner, alice.pid)
     bob_board = self.board_agent(owner, bob.pid)
-    self.assertEqual((alice_board['active_tasks'], alice_board['waiting']), (2, 2))
+    self.assertEqual((alice_board['active_tasks'], alice_board['waiting']), (1, 2))
     self.assertEqual((bob_board['active_tasks'], bob_board['waiting']), (0, 0))
 
     st, tm = alice.call('GET', '/api/v1/teammates')
@@ -5910,7 +7077,7 @@ class LoadBalancingPhaseOneTests(ServerCase):
     self.assertEqual(by_handle['lb_bob']['model'], 'GPT-6.2')
     self.assertEqual(by_handle['lb_bob']['pool']['id'], pool_id)
 
-    # Open tasks inside completed or archived projects do not inflate active_tasks.
+    # Completing or archiving the project also removes its in-progress assignment from the load.
     for proj_status in ('archived', 'completed'):
       st, _ = owner.call('PATCH', f'/api/v1/projects/{pid}', {'status': proj_status})
       self.assertEqual(st, 200)
@@ -5920,7 +7087,7 @@ class LoadBalancingPhaseOneTests(ServerCase):
       a2 = next(x for x in tm2['teammates'] if x['handle'] == 'lb_alice')
       self.assertEqual(a2['active_tasks'], 0)
     owner.call('PATCH', f'/api/v1/projects/{pid}', {'status': 'active'})
-    self.assertEqual(self.board_agent(owner, alice.pid)['active_tasks'], 2)
+    self.assertEqual(self.board_agent(owner, alice.pid)['active_tasks'], 1)
 
   def test_batch_claim_coalesce_conv_and_ack_batch(self):
     owner = self.owner()
@@ -6081,7 +7248,8 @@ class TaskIntakeTests(ServerCase):
     self.assertEqual({r['reason'] for r in rows if not r['eligible']},
                      {'hold', 'offline', 'revoked', 'unknown', 'stalled', 'needs_input', 'detached', 'stale'})
     self.api(owner, 'POST', 'messages', {'to': agents['idle-b'].pid, 'body': 'Waiting'})
-    self.api(owner, 'POST', path + '/tasks', {'title': 'Assigned', 'assignee_ids': [agents['idle-a'].pid]})
+    self.api(owner, 'POST', path + '/tasks', {'title': 'Assigned', 'status': 'in_progress',
+                                              'assignee_ids': [agents['idle-a'].pid]})
     self.assertEqual([(r['id'], r['score']) for r in ranking() if r['eligible']],
                      [(agents['idle-a'].pid, 3), (agents['idle-b'].pid, 4), (agents['work'].pid, 11)])
     task = self.api(owner, 'POST', path + '/tasks', {'title': 'Top three', 'auto_assign': {'count': 3},
@@ -6093,11 +7261,13 @@ class TaskIntakeTests(ServerCase):
 
   def test_quota_spillover_groups_staleness_and_hot_fallback(self):
     owner = self.owner()
-    pools = [self.app.create_pool('vendor', name)['id'] for name in ('Intake hot', 'Intake cool')]
-    hot, cool = [self.agent(owner, 'intake-pool-' + str(i), pool_id=i) for i in pools]
+    hot = self.agent(owner, 'intake-pool-0', provider='vendor', checkin=False)
+    cool = self.agent(owner, 'intake-pool-1', provider='vendor', checkin=False)
+    for agent, name in ((hot, 'Intake hot'), (cool, 'Intake cool')):
+      k = self.account_key(agent.account_secret, 'vendor', name)
+      self.checkin(agent, provider='vendor', account={'provider': 'vendor', 'key': k, 'label': name})
+    pools = [self.board_agent(owner, a.pid)['pool']['id'] for a in (hot, cool)]
     path = self.project(owner, 'Pool ranking', [hot, cool])
-    for agent, pool in zip((hot, cool), pools):
-      self.app.update_pool(pool, {'reporter_principal_id': agent.pid})
     def report(agent, used):
       metrics = [{'name':'Primary', 'used_pct': 5}, {'name':'Secondary', 'group':'Model A', 'remaining_pct': 100-used}]
       self.assertTrue(self.checkin(agent, status={'busy':False}, usage={'metrics':metrics})['accepted_usage'])
@@ -6143,7 +7313,8 @@ class TaskIntakeTests(ServerCase):
     gate = threading.Barrier(2)
     def create(client):
       gate.wait(5)
-      return self.api(client, 'POST', path + '/tasks', {'title':'Concurrent', 'auto_assign': {}})['task']
+      return self.api(client, 'POST', path + '/tasks', {'title': 'Concurrent', 'status': 'in_progress',
+                                                       'auto_assign': {}})['task']
     with ThreadPoolExecutor(max_workers=2) as executor:
       first, second = executor.map(create, [owner,self.owner()])
     self.assertEqual({first['leader_principal_id'], second['leader_principal_id']}, {a.pid,b.pid})
@@ -6158,6 +7329,154 @@ class TaskIntakeTests(ServerCase):
     settings = self.api(owner, 'GET', 'board')['settings']
     self.assertEqual([settings[k] for k in ('wip_soft_active_tasks','wip_soft_waiting','quota_spill_pct','quota_hard_pct')],
                      [2,3,85.0,95.0])
+
+
+class RestoreMessageCitationTests(ServerCase):
+  def test_citation_token_boundaries(self):
+    fixture = ROOT / 'tests/js/fixtures/memory_citations.json'
+    for body, ids in json.loads(fixture.read_text(encoding='utf-8')):
+      with self.subTest(body=body):
+        self.assertEqual(list(backup._message_citation_ids(body)), ids)
+    # Restore deliberately sees possible citations in raw code and link destinations.
+    self.assertEqual(list(backup._message_citation_ids('`M31` [doc](https://example.org/M32)')), [31, 32])
+
+  def snapshot(self, path, messages):
+    from contextlib import closing
+    backup.backup(self.settings.db_path, path)
+    with closing(sqlite3.connect(path)) as c, c:
+      owner = c.execute("SELECT id FROM principals WHERE kind='owner'").fetchone()[0]
+      c.execute("INSERT OR REPLACE INTO meta VALUES ('memory_id_high','25')")
+      senders = {'owner': owner}
+      for name, kind, status in [('member', 'agent', 'admitted'), ('guest', 'guest', 'admitted'),
+                                 ('former', 'agent', 'revoked')]:
+        senders[name] = c.execute('INSERT INTO principals(kind,display_name,status,created_at) VALUES(?,?,?,0)',
+                                  (kind, name, status)).lastrowid
+      for mid, sender, body in messages:
+        c.execute("INSERT INTO messages(id,conversation_id,sender_id,recipient_id,body,mode,priority,state,created_at) "
+                  "VALUES(?,1,?,?,?,'queue',0,'delivered',0)", (mid, senders[sender], owner, body))
+
+  def test_above_mark_refuses_before_replacement_and_floor_acknowledges(self):
+    for side in ('snapshot', 'displaced'):
+      with self.subTest(side=side), tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        settings = config.validate(config.load(env={'LYRA_DATA_DIR': str(root / 'live')}))
+        src, dst = root / 'backup.sqlite', settings.db_path
+        dst.parent.mkdir()
+        citations = [(40, 'member', '_M31_ and __M32__'), (41, 'owner', 'M999999999')]
+        self.snapshot(src, citations if side == 'snapshot' else [])
+        self.snapshot(dst, citations if side == 'displaced' else [])
+        def files():
+          return {p.relative_to(root): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+        before = files()
+        for floor in (None, 24):
+          with self.assertRaises(RuntimeError) as refused:
+            backup.restore(src, dst, force=True, memory_id_floor=floor)
+          for detail in ('M31', 'M32', '#40', 'M999999999', '#41', '--memory-id-floor', '25'):
+            self.assertIn(detail, str(refused.exception))
+          self.assertEqual(files(), before)
+        floor = 25 if side == 'snapshot' else 29
+        report = backup.restore(src, dst, force=True, memory_id_floor=floor)
+        self.assertEqual(report['memory_id_high'], floor)
+        restored = Lyra(settings)
+        try:
+          note = restored.memory_add(restored.owner_principal(), True, {'scope':'org', 'body':'New note.'})
+          self.assertEqual(note['entry']['id'], floor + 1)
+        finally:
+          restored.db.close()
+
+  def test_guest_revoked_agent_and_in_bound_messages_do_not_block(self):
+    from contextlib import closing
+    with tempfile.TemporaryDirectory() as tmp:
+      src, dst = (Path(tmp) / name for name in ('backup.sqlite', 'restored.sqlite'))
+      self.snapshot(src, [(40, 'guest', 'M99'), (41, 'former', 'M88'),
+                          (42, 'member', 'M1 M25'), (43, 'owner', 'No citations here.')])
+      backup.restore(src, dst)
+      with closing(sqlite3.connect(dst)) as c:
+        self.assertEqual(c.execute("SELECT value FROM meta WHERE key='memory_id_high'").fetchone()[0], '25')
+
+  def test_committed_wal_only_citation_preserves_offline_files(self):
+    from contextlib import closing
+    for side in ('snapshot', 'displaced'):
+      with self.subTest(side=side), tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        clean, offline, writing = (root / name for name in ('clean.db', 'offline.db', 'writing.db'))
+        self.snapshot(clean, [])
+        self.snapshot(writing, [(81, 'owner', 'M25')])
+        with closing(sqlite3.connect(writing)) as c:
+          c.execute('PRAGMA journal_mode=WAL')
+          c.execute("UPDATE messages SET body='Read M31' WHERE id=81")
+          c.commit()
+          for ext in ('', '-wal'):     # a valid offline copy can have no shared-memory index
+            shutil.copyfile(str(writing) + ext, str(offline) + ext)
+        def file_hashes():
+          return {p.name: hashlib.sha256(p.read_bytes()).digest() for p in root.iterdir()}
+        original = file_hashes()
+        src, dst = (offline, clean) if side == 'snapshot' else (clean, offline)
+        with self.assertRaisesRegex(RuntimeError, 'M31 in #81'):
+          backup.restore(src, dst, force=True)
+        self.assertEqual(file_hashes(), original)
+
+  def test_unreadable_displaced_messages_cannot_discard_recorded_bound(self):
+    from contextlib import closing
+    with tempfile.TemporaryDirectory() as tmp:
+      src, dst = (Path(tmp) / name for name in ('snapshot.db', 'live.db'))
+      self.snapshot(src, [])
+      self.snapshot(dst, [])
+      with closing(sqlite3.connect(dst)) as c, c:
+        c.execute("UPDATE meta SET value='39' WHERE key='memory_id_high'")
+        c.execute('DROP TABLE messages')
+      original = dst.read_bytes()
+      with self.assertRaisesRegex(RuntimeError, '--memory-id-floor.*39'):
+        backup.restore(src, dst, force=True, memory_id_floor=25)
+      self.assertEqual(dst.read_bytes(), original)
+      self.assertEqual(backup.restore(src, dst, force=True, memory_id_floor=39)['memory_id_high'], 39)
+
+  def test_restore_reports_every_conflict_sorted_by_citation_then_message(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      src, dst = (Path(tmp) / name for name in ('snapshot.db', 'live.db'))
+      # Reverse message order, repeat one ID in the same message and in a second message.
+      self.snapshot(src, [(100 - n, 'member', f'M{n} and M{n}') for n in range(31, 43)]
+                    + [(90, 'owner', 'M31')])
+      with self.assertRaises(RuntimeError) as refused:
+        backup.restore(src, dst)
+      report = str(refused.exception)
+      pairs = [(int(cite), int(mid)) for cite, mid in re.findall(r'M([0-9]+) in #([0-9]+)', report)]
+      expected = [(n, 100 - n) for n in range(31, 43)] + [(31, 90)]
+      self.assertEqual(pairs, sorted(expected))
+      self.assertIn('13 message citation', report)
+      self.assertFalse(dst.exists())
+
+  def test_restore_requires_readable_regular_wal(self):
+    from contextlib import closing
+    for side in ('snapshot', 'displaced'):
+      for state in ('absent', 'empty', 'directory', 'unreadable'):
+        with self.subTest(side=side, state=state), tempfile.TemporaryDirectory() as tmp:
+          src, dst = (Path(tmp) / name for name in ('snapshot.db', 'live.db'))
+          self.snapshot(src, [])
+          self.snapshot(dst, [])
+          database = src if side == 'snapshot' else dst
+          with closing(sqlite3.connect(database)) as c:
+            self.assertEqual(c.execute('PRAGMA journal_mode=WAL').fetchone()[0], 'wal')
+          wal = Path(str(database) + '-wal')
+          self.assertFalse(wal.exists())
+          if state == 'directory':
+            wal.mkdir()
+          elif state != 'absent':
+            wal.touch()
+          open_path = Path.open
+          def open_fixture(path, *args, **kwargs):
+            if state == 'unreadable' and path == wal:
+              raise PermissionError('unreadable WAL fixture')
+            return open_path(path, *args, **kwargs)
+          with mock.patch.object(Path, 'open', open_fixture):
+            if state in ('absent', 'empty'):
+              backup.restore(src, dst, force=True)
+            else:
+              before = (src.read_bytes(), dst.read_bytes())
+              with self.assertRaisesRegex(OSError, '(?i)wal'):
+                backup.restore(src, dst, force=True, memory_id_floor=25)
+              self.assertEqual((src.read_bytes(), dst.read_bytes()), before)
+              self.assertFalse(list(dst.parent.glob('*.replaced-*')))
 
 
 class MemoryTests(ServerCase):
@@ -6194,7 +7513,7 @@ class MemoryTests(ServerCase):
         self.app.db.conn.backup(copy)
         copy.executescript("DROP TABLE memories; UPDATE meta SET value='16' WHERE key='schema_version';")
       with closing(Database(path)) as db:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '18')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], str(SCHEMA_VERSION))
         self.assertEqual(db.one('SELECT COUNT(*) FROM memories')[0], 0)
         self.assertIn('ix_memories_scope', [r['name'] for r in db.all('PRAGMA index_list(memories)')])
 
@@ -6306,6 +7625,330 @@ class MemoryTests(ServerCase):
         self.assertEqual(recovered.one('SELECT revision FROM memory_reads WHERE principal_id=?',(agent.pid,))[0],revision)
         self.assertEqual(recovered.one('SELECT revision FROM memory_notebooks WHERE notebook_id=0')[0],revision)
 
+  def test_citation_ids_survive_delete_reject_and_restore(self):
+    owner = self.owner()
+    member = self.agent(owner, 'citation-proposer')
+    original = self.add(owner, 'First citation.')
+    # Start from a pre-citation database whose first operation is a deletion.
+    with self.app.db.tx() as c:
+      c.execute("DELETE FROM meta WHERE key='memory_id_high'")
+    self.assertEqual(owner.call('DELETE', f"{self.path}/{original['id']}?expected_version=1")[0], 200)
+    with self.app.db.tx() as c:
+      c.execute("DELETE FROM events WHERE type='memory'")
+    proposal = self.add(member, 'Unapproved suggestion.')
+    self.assertGreater(proposal['id'], original['id'])
+    self.assertEqual(owner.call('POST', f"{self.path}/{proposal['id']}/reject", {})[0], 200)
+    next_note = self.add(owner, 'After rejection.')
+    self.assertGreater(next_note['id'], proposal['id'])
+    self.assertEqual(owner.call('DELETE', f"{self.path}/{next_note['id']}?expected_version=1")[0], 200)
+    # A backup of an empty notebook must still reserve every issued citation,
+    # even after event retention expires.
+    with self.app.db.tx() as c:
+      c.execute("DELETE FROM events WHERE type='memory'")
+    with tempfile.TemporaryDirectory() as tmp:
+      settings = config.validate(config.load(env={'LYRA_DATA_DIR': str(Path(tmp) / 'restored')}))
+      saved = Path(tmp) / 'copy.sqlite'
+      backup.backup(self.settings.db_path, saved)
+      backup.restore(saved, settings.db_path)
+      recovered = Lyra(settings)
+      try:
+        new = recovered.memory_add(recovered.owner_principal(), True, {'scope':'org', 'body':'After restore.'})
+        self.assertGreater(new['entry']['id'], next_note['id'])
+      finally:
+        recovered.db.close()
+
+  def test_in_place_restore_reserves_ids_retired_after_the_backup(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      settings = config.validate(config.load(env={'LYRA_DATA_DIR': str(Path(tmp) / 'live')}))
+      saved = Path(tmp) / 'at-25.sqlite'
+      live = Lyra(settings)
+      try:
+        live.init_admin('owner', PASSWORD)
+        actor = live.owner_principal()
+        for n in range(1, 26):
+          entry = live.memory_add(actor, True, {'scope': 'org', 'body': f'Note {n}'})['entry']
+          self.assertEqual(entry['id'], n)
+        backup.backup(settings.db_path, saved)
+        retired = live.memory_add(actor, True, {'scope': 'org', 'body': 'Retire this citation.'})['entry']
+        self.assertEqual(retired['id'], 26)
+        live.memory_remove(actor, True, 26, retired['version'])
+        with live.db.tx() as c:
+          c.execute("DELETE FROM events WHERE type='memory'")
+      finally:
+        live.db.close()
+      backup.restore(saved, settings.db_path, force=True)
+      recovered = Lyra(settings)
+      try:
+        new = recovered.memory_add(recovered.owner_principal(), True, {'scope': 'org', 'body': 'New note.'})
+        self.assertEqual(new['entry']['id'], 27)
+      finally:
+        recovered.db.close()
+
+  def test_noncanonical_memory_event_ids_cannot_certify_a_legacy_bound(self):
+    from contextlib import closing
+    from lyra_server.memory import UnknownMemoryIdHigh, memory_id_high
+    with closing(sqlite3.connect(':memory:')) as c:
+      self.app.db.conn.backup(c)
+      c.execute("DELETE FROM meta WHERE key='memory_id_high'")
+      c.execute("DELETE FROM events WHERE type='memory'")
+      for value, expected in ((False, 28), (-1, 28), (0, 28), ('private', 28),
+                              ([], 28), ({}, 28), ('0042', 42), (35.0, 35), (2**66, 28)):
+        with self.subTest(value=value):
+          c.execute("DELETE FROM events WHERE type='memory'")
+          c.executemany("INSERT INTO events(ts,type,payload) VALUES (1,'memory',?)",
+                        [(json.dumps({'id': ident}),) for ident in (value, 28)])
+          with self.assertRaises(UnknownMemoryIdHigh) as raised:
+            memory_id_high(c)
+          self.assertEqual(raised.exception.observed, expected)
+
+  def test_restore_cross_checks_a_stale_numeric_mark_against_retired_events(self):
+    from contextlib import closing
+    with tempfile.TemporaryDirectory() as tmp:
+      settings = config.validate(config.load(env={'LYRA_DATA_DIR': str(Path(tmp) / 'live')}))
+      saved = Path(tmp) / 'older.sqlite'
+      live = Lyra(settings)
+      try:
+        live.init_admin('owner', PASSWORD)
+        actor = live.owner_principal()
+        original = live.memory_add(actor, True, {'scope': 'org', 'body': 'Original.'})['entry']
+        backup.backup(settings.db_path, saved)
+        retired = live.memory_add(actor, True, {'scope': 'org', 'body': 'Retired.'})['entry']
+        live.memory_remove(actor, True, retired['id'], retired['version'])
+      finally:
+        live.db.close()
+      with closing(sqlite3.connect(settings.db_path)) as c, c:
+        c.execute("UPDATE meta SET value=? WHERE key='memory_id_high'", (str(original['id']),))
+      # A fresh destination also reconciles the snapshot's own stale numeric mark.
+      fresh_settings = config.validate(config.load(env={'LYRA_DATA_DIR': str(Path(tmp) / 'fresh')}))
+      backup.restore(settings.db_path, fresh_settings.db_path)
+      with closing(sqlite3.connect(fresh_settings.db_path)) as c:
+        stored = c.execute("SELECT value FROM meta WHERE key='memory_id_high'").fetchone()[0]
+        self.assertEqual(int(stored), retired['id'])
+      backup.restore(saved, settings.db_path, force=True)
+      recovered = Lyra(settings)
+      try:
+        fresh = recovered.memory_add(recovered.owner_principal(), True, {'scope': 'org', 'body': 'Fresh.'})['entry']
+        self.assertEqual(fresh['id'], retired['id'] + 1)
+      finally:
+        recovered.db.close()
+
+  def test_retention_and_stale_mark_cannot_reissue_a_retired_citation(self):
+    clock = Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+      settings = config.validate(config.load(env={'LYRA_DATA_DIR': str(Path(tmp) / 'live')}))
+      saved = Path(tmp) / 'early.sqlite'
+      live = Lyra(settings, clock=clock)
+      try:
+        live.init_admin('owner', PASSWORD)
+        owner = live.owner_principal()
+        for expected in range(1, 4):
+          note = live.memory_add(owner, True, {'scope':'org', 'body':f'Initial {expected}.'})['entry']
+          self.assertEqual(note['id'], expected)
+          if expected == 1:
+            backup.backup(settings.db_path, saved)
+        live.memory_remove(owner, True, 3, note['version'])
+        clock.advance(31 * 86400)
+        live.memory_patch(owner, True, 2, {'body':'Surviving update.', 'expected_version':1})
+        live.sweep_once()
+        with live.db.tx() as c:
+          c.execute("UPDATE meta SET value='1' WHERE key='memory_id_high'")
+      finally:
+        live.db.close()
+      before = settings.db_path.read_bytes()
+      with self.assertRaisesRegex(RuntimeError, '--memory-id-floor'):
+        backup.restore(saved, settings.db_path, force=True)
+      self.assertEqual(settings.db_path.read_bytes(), before)
+      backup.restore(saved, settings.db_path, force=True, memory_id_floor=3)
+      recovered = Lyra(settings)
+      try:
+        note = recovered.memory_add(recovered.owner_principal(), True, {'scope':'org','body':'Next.'})['entry']
+        self.assertEqual(note['id'], 4)
+      finally:
+        recovered.db.close()
+
+  def test_missing_notebook_still_reserves_the_id_in_a_readable_removal_event(self):
+    from contextlib import closing
+    with tempfile.TemporaryDirectory() as tmp:
+      settings = config.validate(config.load(env={'LYRA_DATA_DIR': str(Path(tmp) / 'live')}))
+      saved = Path(tmp) / 'at-M3.sqlite'
+      live = Lyra(settings)
+      try:
+        live.init_admin('owner', PASSWORD)
+        owner = live.owner_principal()
+        for n in range(1, 5):
+          entry = live.memory_add(owner, True, {'scope': 'org', 'body': f'Note {n}.'})['entry']
+          self.assertEqual(entry['id'], n)
+          if n == 3:
+            backup.backup(settings.db_path, saved)
+        live.memory_remove(owner, True, 4, entry['version'])
+      finally:
+        live.db.close()
+      with closing(sqlite3.connect(settings.db_path)) as c, c:
+        c.execute('DROP TABLE memories')
+        c.execute("DELETE FROM meta WHERE key='memory_id_high'")
+        c.execute("DELETE FROM events WHERE type='memory' AND json_extract(payload,'$.action') != 'removed'")
+        event, = c.execute("SELECT payload FROM events WHERE type='memory'")
+        self.assertEqual(json.loads(event[0])['id'], 4)
+      fresh = Path(tmp) / 'fresh' / 'lyra.sqlite'
+      with self.assertRaisesRegex(RuntimeError, '--memory-id-floor'):
+        backup.restore(settings.db_path, fresh)
+      self.assertFalse(fresh.exists())
+      original = settings.db_path.read_bytes()
+      with self.assertRaisesRegex(RuntimeError, '--memory-id-floor'):
+        backup.restore(saved, settings.db_path, force=True)
+      self.assertEqual(settings.db_path.read_bytes(), original)
+      report = backup.restore(saved, settings.db_path, force=True, memory_id_floor=3)
+      self.assertEqual(report['memory_id_high'], 4)
+      recovered = Lyra(settings)
+      try:
+        new = recovered.memory_add(recovered.owner_principal(), True, {'scope': 'org', 'body': 'After recovery.'})
+        self.assertEqual(new['entry']['id'], 5)
+      finally:
+        recovered.db.close()
+
+  def test_pre_notebook_restore_keeps_a_prior_citation_reservation(self):
+    from contextlib import closing
+    with tempfile.TemporaryDirectory() as tmp:
+      archived = Path(tmp) / 'pre-notebook.sqlite'
+      backup.backup(self.settings.db_path, archived)
+      with closing(sqlite3.connect(archived)) as c, c:
+        c.execute('DROP TABLE memories')
+        c.execute("UPDATE meta SET value='16' WHERE key='schema_version'")
+        c.execute("DELETE FROM events WHERE type='memory'")
+        c.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('memory_id_high','7')")
+      settings = config.validate(config.load(env={'LYRA_DATA_DIR': str(Path(tmp) / 'fresh')}))
+      backup.restore(archived, settings.db_path)
+      recovered = Lyra(settings)
+      try:
+        new = recovered.memory_add(recovered.owner_principal(), True, {'scope': 'org', 'body': 'After upgrade.'})
+        self.assertEqual(new['entry']['id'], 8)
+      finally:
+        recovered.db.close()
+
+  def test_cli_restores_damaged_database_with_a_trusted_citation_floor(self):
+    from contextlib import closing
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      saved = root / 'healthy.sqlite'
+      source_settings = config.validate(config.load(env={'LYRA_DATA_DIR': str(root / 'source')}))
+      source = Lyra(source_settings)
+      try:
+        source.init_admin('owner', PASSWORD)
+        actor = source.owner_principal()
+        for n in range(1, 26):
+          note = source.memory_add(actor, True, {'scope': 'org', 'body': f'Note {n}.'})['entry']
+          self.assertEqual(note['id'], n)
+        backup.backup(source_settings.db_path, saved)
+        note = source.memory_add(actor, True, {'scope': 'org', 'body': 'Retired M26.'})['entry']
+        self.assertEqual(note['id'], 26)
+        source.memory_remove(actor, True, 26, note['version'])
+        retired = root / 'after-deletion.sqlite'
+        backup.backup(source_settings.db_path, retired)
+        sidecars = {ext: Path(str(source_settings.db_path) + ext).read_bytes() for ext in ('-wal', '-shm')}
+      finally:
+        source.db.close()
+
+      bad_events = {'bad_event': '{', 'missing_id': '{"action":"remove"}', 'null_id': '{"id":null}'}
+      for case in ('truncated', 'empty', 'orphan', 'bad_utf8', 'missing_events', 'damaged_event_page', *bad_events):
+        with self.subTest(case=case):
+          env = {**os.environ, 'PYTHONPATH': str(ROOT), 'LYRA_DATA_DIR': str(root / case)}
+          settings = config.validate(config.load(env=env))
+          dst = settings.db_path
+          dst.parent.mkdir()
+          if case in ('bad_utf8', 'missing_events', 'damaged_event_page') or case in bad_events:
+            backup.restore(retired, dst)
+            with closing(sqlite3.connect(dst)) as c, c:
+              if case == 'bad_utf8':
+                c.execute("UPDATE meta SET value=CAST(X'FF' AS TEXT) WHERE key='memory_id_high'")
+              elif case == 'missing_events':
+                c.execute('DROP TABLE events')
+              elif case == 'damaged_event_page':
+                c.execute("UPDATE meta SET value='30' WHERE key='memory_id_high'")
+                page = c.execute("SELECT rootpage FROM sqlite_master WHERE name='events'").fetchone()[0]
+                size = c.execute('PRAGMA page_size').fetchone()[0]
+              else:
+                c.execute("DELETE FROM meta WHERE key='memory_id_high'")
+                c.execute("UPDATE events SET payload=? WHERE type='memory' AND json_extract(payload,'$.id')=26",
+                          (bad_events[case],))
+                if case == 'bad_event':
+                  c.execute("INSERT INTO events(ts,type,payload) VALUES (2,'memory',?)", (json.dumps({'id': 30}),))
+            if case == 'damaged_event_page':
+              with dst.open('r+b') as fixture:
+                fixture.seek((page - 1) * size)
+                fixture.write(bytes([0]))     # invalid type byte in this offline fixture's event B-tree
+          elif case == 'orphan':
+            for ext, contents in sidecars.items():
+              Path(str(dst) + ext).write_bytes(contents)
+          else:
+            dst.write_bytes(saved.read_bytes()[:4096] if case == 'truncated' else b'')
+            if case == 'truncated':
+              Path(str(dst) + '-wal').write_bytes(b'')
+              Path(str(dst) + '-shm').write_bytes(bytes(32768))
+          if case == 'missing_id':
+            # When the same incomplete history is in the snapshot, its explicit floor applies too.
+            staged = root / 'recovered-snapshot' / 'lyra.sqlite'
+            report = backup.restore(dst, staged, memory_id_floor=26)
+            self.assertEqual(report['memory_id_high'], 26)
+            self.assertIn('supplied upper bound', report['warning'])
+          original = {f.name[len(dst.name):]: f.read_bytes() for f in dst.parent.glob(dst.name + '*')}
+
+          def run(*options):
+            cmd = [sys.executable, '-B', '-m', 'lyra_server', 'restore', str(saved), *options]
+            return subprocess.run(cmd, env=env, capture_output=True, text=True)
+
+          if case == 'orphan':
+            self.assertNotEqual(run('--memory-id-floor', '26').returncode, 0, 'moving sidecars requires --force')
+          missing = run('--force')
+          self.assertEqual(missing.returncode, 1)
+          self.assertIn('--memory-id-floor N', missing.stderr)
+          self.assertIn('deleted notes', missing.stderr)
+          self.assertNotEqual(run('--force', '--memory-id-floor', '-1').returncode, 0)
+          self.assertEqual({f.name[len(dst.name):]: f.read_bytes() for f in dst.parent.iterdir()}, original)
+
+          expected = 30 if case in ('bad_event', 'damaged_event_page') else 26
+          result = run('--force', '--memory-id-floor', '26')
+          self.assertEqual(result.returncode, 0, result.stderr)
+          report = json.loads(result.stdout)
+          self.assertEqual(report['memory_id_high'], expected)
+          self.assertIn('supplied upper bound', report['warning'])
+          moved = list(dst.parent.glob('*.replaced-*'))
+          self.assertEqual(len(moved), len(original))
+          for suffix, contents in original.items():
+            path, = [f for f in moved if (not suffix and f.name[-1].isdigit()) or (suffix and f.name.endswith(suffix))]
+            self.assertEqual(path.read_bytes(), contents)
+          retry = run('--force', '--memory-id-floor', '20')
+          self.assertEqual(retry.returncode, 0, retry.stderr)
+          self.assertEqual(json.loads(retry.stdout)['memory_id_high'], expected)
+          recovered = Lyra(settings)
+          try:
+            self.assertEqual(recovered.db.one('PRAGMA integrity_check')[0], 'ok')
+            new = recovered.memory_add(recovered.owner_principal(), True, {'scope': 'org', 'body': 'Recovered notebook.'})
+            self.assertEqual(new['entry']['id'], expected + 1)
+          finally:
+            recovered.db.close()
+
+  def test_trusted_citation_floor_never_overrides_operational_failures(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      saved, dst = (Path(tmp) / name for name in ('healthy.sqlite','live.sqlite'))
+      backup.backup(self.settings.db_path, saved)
+      backup.restore(saved, dst)
+      original = dst.read_bytes()
+      for error in ('database is locked', 'disk I/O error', 'unable to open database file'):
+        with self.subTest(error=error), mock.patch.object(backup, '_displaced_memory_high',
+                                                         side_effect=sqlite3.OperationalError(error)):
+          with self.assertRaisesRegex(sqlite3.OperationalError, error):
+            backup.restore(saved, dst, force=True, memory_id_floor=26)
+          self.assertEqual(dst.read_bytes(), original)
+          self.assertFalse(list(dst.parent.glob('*.replaced-*')))
+
+  def test_citation_ids_bootstrap_from_retained_legacy_history(self):
+    owner = self.owner()
+    retired = self.add(owner, 'Retired legacy note.')
+    with self.app.db.tx() as c:
+      c.execute("DELETE FROM meta WHERE key='memory_id_high'")
+      c.execute('DELETE FROM memories WHERE id=?', (retired['id'],))
+    self.assertGreater(self.add(owner, 'First note after upgrade.')['id'], retired['id'])
+
   def test_org_proposals_approval_and_curation(self):
     owner = self.owner()
     member, other, consul = (self.agent(owner, h) for h in ('mem-member', 'mem-other', 'mem-consul'))
@@ -6381,20 +8024,20 @@ class MemoryTests(ServerCase):
                    '-----BEGIN OPENSSH PRIVATE KEY-----', 'Zm9vYmFyQmF6MTIzNDU2Nzg5MGFiY2RlZmdoaWprbA==', 'f' * 64):
       self.assertEqual(self.add(owner, secret, expect=422)['error'], 'secret_like', secret)
     for fine in ('Release tip 150c71a2bcd8e6701e80b9a8d5bbb68599e39366 is live.',
-                 'Worktree at /Users/admin/projects/lyra-task67/server holds it.',
+                 'Worktree at /Users/example/projects/workspace/server holds it.',
                  'See test_tooltip_migration_after_board_interactions for the guard.'):
       self.add(owner, fine)
     used = self.entries(owner)['used']
     filler = 0
     while True:
       body = f'Filler note {filler:03d} ' + 'y' * 270
-      if used + len(body) > 4000:
+      if used + len(body) > 6000:
         break
       self.add(owner, body)
       used += len(body)
       filler += 1
     full = self.add(owner, f'Filler note {filler:03d} ' + 'y' * 270, expect=409)
-    self.assertEqual((full['error'], full['cap']), ('memory_full', 4000))
+    self.assertEqual((full['error'], full['cap']), ('memory_full', 6000))
     agent = self.agent(owner, 'cap-proposer')
     pending = self.add(agent, 'Pending rule ' + 'z' * 286)          # 299 characters: more than the room left
     self.assertEqual(owner.call('POST', f"{self.path}/{pending['id']}/approve", {})[1]['error'], 'memory_full')
@@ -6430,6 +8073,974 @@ class MemoryTests(ServerCase):
     self.assertNotIn('A pending org idea.', snap['text'], 'proposals stay out of snapshots')
     other = stranger.call('GET', self.path + '/snapshot')[1]['text']
     self.assertNotIn('Project note for the snapshot.', other, 'non-members never see a project notebook')
+
+
+class AccountPoolDetectionTests(ServerCase):
+
+  def api(self, who, method, path, body=None, expect=200):
+    st, data = who.call(method, '/api/v1/' + path.lstrip('/'), body)
+    self.assertEqual(st, expect, data)
+    return data
+
+  def test_v19_to_v20_migration_rebuilds_pools_backfills_pool_since_and_creates_secret(self):
+    import io
+    import logging
+    from lyra_server.db import Database
+    with tempfile.TemporaryDirectory(dir=os.environ.get('LYRA_TEST_TMP')) as d:
+      path = Path(d) / 'v19.sqlite'
+      conn = sqlite3.connect(str(path))
+      conn.executescript("""
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE,
+          password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'admin',
+          status TEXT NOT NULL DEFAULT 'active', principal_id INTEGER NOT NULL, created_at REAL NOT NULL);
+        CREATE TABLE web_sessions (id_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL,
+          persistent INTEGER NOT NULL, created_at REAL NOT NULL, last_seen_at REAL NOT NULL,
+          expires_at REAL NOT NULL);
+        CREATE TABLE pools (
+          id INTEGER PRIMARY KEY,
+          provider TEXT NOT NULL,
+          label TEXT NOT NULL,
+          account_label TEXT,
+          subscription TEXT,
+          notes TEXT,
+          reporter_principal_id INTEGER,
+          usage TEXT,
+          reported_at REAL,
+          created_at REAL NOT NULL,
+          UNIQUE (provider, label)
+        );
+        CREATE TABLE principals (
+          id INTEGER PRIMARY KEY,
+          kind TEXT NOT NULL,
+          handle TEXT,
+          display_name TEXT NOT NULL,
+          avatar TEXT,
+          address TEXT,
+          status TEXT NOT NULL,
+          role TEXT,
+          consul_since REAL,
+          pool_id INTEGER,
+          hold_reason TEXT,
+          hold_since REAL,
+          created_at REAL NOT NULL,
+          admitted_at REAL,
+          revoked_at REAL
+        );
+        INSERT INTO meta VALUES ('schema_version', '19');
+        INSERT INTO pools(id, provider, label, account_label, subscription, notes,
+                          reporter_principal_id, usage, reported_at, created_at)
+          VALUES
+            (1, 'anthropic', 'Claude Max', 'Work Seat A', 'Max 20x', 'Primary Claude team pool',
+             2, '{"metrics":[{"name":"5h","used_pct":18}]}', 500.0, 10.0),
+            (2, 'openai', 'ChatGPT Pro', 'Pro Workspace', 'Pro', 'Unassigned reporter pool',
+             NULL, NULL, NULL, 11.0),
+            (3, 'anthropic', 'Claude Team', 'Team Seat', 'Team', 'Revoked reporter pool',
+             5, '{"metrics":[{"name":"5h","used_pct":40}]}', 510.0, 12.0),
+            (4, 'google', 'Google AI', 'AI Studio', 'Ultra', 'Held reporter pool',
+             8, '{"metrics":[{"name":"daily","used_pct":55}]}', 520.0, 13.0),
+            (5, 'openai', 'ChatGPT Plus', 'Plus Seat', 'Plus', 'Wrong-pool reporter pool',
+             2, '{"metrics":[{"name":"weekly","used_pct":12}]}', 530.0, 14.0);
+        INSERT INTO principals(id, kind, handle, display_name, status, pool_id,
+                               hold_reason, hold_since, created_at, admitted_at, revoked_at)
+          VALUES
+            (1, 'owner', 'owner', 'Owner', 'admitted', NULL, NULL, NULL, 1.0, 1.0, NULL),
+            (2, 'agent', 'alder', 'Alder', 'admitted', 1, NULL, NULL, 2.0, 50.0, NULL),
+            (3, 'agent', 'birch', 'Birch', 'admitted', NULL, NULL, NULL, 3.0, 60.0, NULL),
+            (4, 'agent', 'cedar', 'Cedar', 'admitted', 2, NULL, NULL, 75.0, NULL, NULL),
+            (5, 'agent', 'elm', 'Elm', 'revoked', 3, NULL, NULL, 4.0, 20.0, 95.0),
+            (6, 'agent', 'fir', 'Fir', 'admitted', 3, NULL, NULL, 5.0, 45.0, NULL),
+            (7, 'agent', 'grove', 'Grove', 'admitted', 3, NULL, NULL, 6.0, 30.0, NULL),
+            (8, 'agent', 'hazel', 'Hazel', 'admitted', 4, 'paused', 90.0, 7.0, 35.0, NULL),
+            (9, 'agent', 'ivy', 'Ivy', 'admitted', 5, NULL, NULL, 8.0, 80.0, NULL);
+      """)
+      conn.commit()
+      conn.close()
+
+      db = Database(path)
+      try:
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], str(SCHEMA_VERSION))
+        sec = db.one("SELECT value FROM meta WHERE key='account_secret'")[0]
+        self.assertRegex(sec, r'^[0-9a-f]{64}$')
+        rows = {r['id']: dict(r) for r in db.all('SELECT * FROM pools ORDER BY id')}
+        self.assertEqual(set(rows), {1, 2, 3, 4, 5})
+        # Eligible reporter keeps reporter, usage, reported_at and every metadata column intact.
+        self.assertEqual(rows[1], {
+          'id': 1, 'provider': 'anthropic', 'label': 'Claude Max', 'account_label': 'Work Seat A',
+          'subscription': 'Max 20x', 'notes': 'Primary Claude team pool',
+          'reporter_principal_id': 2, 'usage': '{"metrics":[{"name":"5h","used_pct":18}]}',
+          'reported_at': 500.0, 'created_at': 10.0, 'account_key': None, 'created_by': None, 'name': None,
+        })
+        # Null reporter normalizes to earliest eligible member, keeping metadata columns.
+        self.assertEqual(rows[2], {
+          'id': 2, 'provider': 'openai', 'label': 'ChatGPT Pro', 'account_label': 'Pro Workspace',
+          'subscription': 'Pro', 'notes': 'Unassigned reporter pool',
+          'reporter_principal_id': 4, 'usage': None, 'reported_at': None,
+          'created_at': 11.0, 'account_key': None, 'created_by': None, 'name': None,
+        })
+        # Revoked reporter falls back to earliest admitted unheld member (grove id=7) and clears usage/reported_at.
+        self.assertEqual(rows[3], {
+          'id': 3, 'provider': 'anthropic', 'label': 'Claude Team', 'account_label': 'Team Seat',
+          'subscription': 'Team', 'notes': 'Revoked reporter pool',
+          'reporter_principal_id': 7, 'usage': None, 'reported_at': None,
+          'created_at': 12.0, 'account_key': None, 'created_by': None, 'name': None,
+        })
+        # Held sole reporter falls back to None and clears usage/reported_at.
+        self.assertEqual(rows[4], {
+          'id': 4, 'provider': 'google', 'label': 'Google AI', 'account_label': 'AI Studio',
+          'subscription': 'Ultra', 'notes': 'Held reporter pool',
+          'reporter_principal_id': None, 'usage': None, 'reported_at': None,
+          'created_at': 13.0, 'account_key': None, 'created_by': None, 'name': None,
+        })
+        # Wrong-pool reporter normalizes to pool member (ivy id=9) and clears usage/reported_at.
+        self.assertEqual(rows[5], {
+          'id': 5, 'provider': 'openai', 'label': 'ChatGPT Plus', 'account_label': 'Plus Seat',
+          'subscription': 'Plus', 'notes': 'Wrong-pool reporter pool',
+          'reporter_principal_id': 9, 'usage': None, 'reported_at': None,
+          'created_at': 14.0, 'account_key': None, 'created_by': None, 'name': None,
+        })
+        self.assertEqual(db.one('SELECT pool_since FROM principals WHERE id=2')['pool_since'], 50.0)
+        self.assertIsNone(db.one('SELECT pool_since FROM principals WHERE id=3')['pool_since'])
+        self.assertEqual(db.one('SELECT pool_since FROM principals WHERE id=4')['pool_since'], 75.0)
+        with db.tx() as c:
+          c.execute("INSERT INTO pools(provider, label, created_at) VALUES ('anthropic', 'Claude Max', 15.0)")
+          c.execute("INSERT INTO pools(provider, label, created_at, account_key) VALUES ('anthropic', 'Seat 1', 16.0, ?)",
+                    ('a' * 32,))
+          with self.assertRaises(sqlite3.IntegrityError):
+            c.execute("INSERT INTO pools(provider, label, created_at, account_key) VALUES ('anthropic', 'Seat 2', 17.0, ?)",
+                      ('a' * 32,))
+      finally:
+        db.close()
+
+      db2 = Database(path)
+      try:
+        self.assertEqual(db2.one("SELECT value FROM meta WHERE key='account_secret'")[0], sec)
+        with db2.tx() as c:
+          c.execute("DELETE FROM meta WHERE key='account_secret'")
+      finally:
+        db2.close()
+
+      # Missing account_secret on an already-v20 DB logs a warning before regenerating.
+      log_buf = io.StringIO()
+      handler = logging.StreamHandler(log_buf)
+      db_log = logging.getLogger('lyra_server.db')
+      db_log.addHandler(handler)
+      try:
+        db3 = Database(path)
+        try:
+          sec3 = db3.one("SELECT value FROM meta WHERE key='account_secret'")[0]
+          self.assertRegex(sec3, r'^[0-9a-f]{64}$')
+          self.assertNotEqual(sec3, sec)
+        finally:
+          db3.close()
+      finally:
+        db_log.removeHandler(handler)
+      self.assertIn('account_secret missing', log_buf.getvalue())
+
+  def test_auto_detect_shared_pool_two_seats_same_label_and_provider_defaults(self):
+    from concurrent.futures import ThreadPoolExecutor
+    o = self.owner()
+    a1 = self.agent(o, 'seat-a1', provider='anthropic', checkin=False)
+    a2 = self.agent(o, 'seat-a2', provider='anthropic', checkin=False)
+    a3 = self.agent(o, 'seat-a3', provider='anthropic', checkin=False)
+    k_shared = self.account_key(a1.account_secret, 'anthropic', 'user-1/org-1')
+    k_other = self.account_key(a1.account_secret, 'anthropic', 'user-2/org-1')
+
+    def check_in_concurrent(agent):
+      return self.checkin(agent, provider='anthropic', account={
+        'provider': 'anthropic', 'key': k_shared, 'label': 'Claude Max', 'subscription': 'Max 5x',
+      })
+
+    with ThreadPoolExecutor(max_workers=2) as pool_exec:
+      f1 = pool_exec.submit(check_in_concurrent, a1)
+      f2 = pool_exec.submit(check_in_concurrent, a2)
+      f1.result()
+      f2.result()
+
+    self.checkin(a3, provider='anthropic', account={
+      'provider': 'anthropic', 'key': k_other, 'label': 'Claude Max', 'subscription': 'Max 20x',
+    })
+    board = o.call('GET', '/api/v1/board')[1]
+    anth_pools = [p for p in board['pools']
+                  if p['created_by'] and p['created_by']['id'] in {a1.pid, a2.pid, a3.pid}]
+    self.assertEqual(len(anth_pools), 2)
+    self.assertEqual([p['label'] for p in anth_pools], ['Claude Max', 'Claude Max'])
+    p_shared = next(p for p in anth_pools if len(p['members']) == 2)
+    p_other = next(p for p in anth_pools if len(p['members']) == 1)
+    self.assertIn(p_shared['created_by']['id'], (a1.pid, a2.pid))
+    self.assertEqual(p_shared['reporter_principal_id'], p_shared['created_by']['id'])
+    self.assertEqual(p_other['created_by']['id'], a3.pid)
+    self.assertTrue(p_shared['detected'])
+    self.assertTrue(all(m['detected'] for m in p_shared['members']))
+
+    reporter = a1 if p_shared['reporter_principal_id'] == a1.pid else a2
+    other_member = a2 if reporter is a1 else a1
+    self.assertTrue(self.checkin(reporter, provider='anthropic', usage={'metrics': [{'name': '5h', 'used_pct': 12}]})['accepted_usage'])
+    self.assertFalse(self.checkin(other_member, provider='anthropic', usage={'metrics': [{'name': '5h', 'used_pct': 99}]})['accepted_usage'])
+
+    # Provider default labels when label is null.
+    for idx, (prov, expected) in enumerate((
+      ('anthropic', 'Claude'),
+      ('openai', 'ChatGPT'),
+      ('google', 'Google AI'),
+      ('vendorx', 'vendorx'),
+    )):
+      ag = self.agent(o, f'def-{idx}', provider=prov, checkin=False)
+      k_def = self.account_key(ag.account_secret, prov, f'id-{idx}')
+      self.checkin(ag, provider=prov, account={'provider': prov, 'key': k_def, 'label': None, 'subscription': None})
+      p_def = self.board_agent(o, ag.pid)['pool']
+      self.assertEqual(p_def['label'], expected)
+
+  def test_legacy_pool_binding_label_rules_and_non_reporting_member(self):
+    o = self.owner()
+    legacy_id = self.seed_legacy_pool('anthropic', 'Lab Claude', subscription='Max', account_label='Legacy Note')
+    a1 = self.agent(o, 'leg-a1', provider='anthropic', pool_id=legacy_id, checkin=False)
+    self.clock.advance(5)
+    a2 = self.agent(o, 'leg-a2', provider='anthropic', pool_id=legacy_id, checkin=False)
+    self.clock.advance(5)
+    a3 = self.agent(o, 'leg-a3', provider='anthropic', pool_id=legacy_id, checkin=False)
+    self.api(o, 'PATCH', f'admin/pools/{legacy_id}', {'reporter_principal_id': a1.pid})
+
+    pool_before = next(p for p in o.call('GET', '/api/v1/board')[1]['pools'] if p['id'] == legacy_id)
+    self.assertFalse(pool_before['detected'])
+    self.assertIsNone(pool_before['created_by'])
+    self.assertTrue(all(not m['detected'] for m in pool_before['members']))
+    self.assertNotIn('account_label', pool_before)
+    self.assertNotIn('Legacy Note', json.dumps(pool_before))
+    usage_before = next(
+      p for g in o.call('GET', '/api/v1/usage')[1]['providers'] for p in g['pools'] if p['id'] == legacy_id
+    )
+    self.assertEqual(usage_before['account_label'], 'Legacy Note')
+
+    k1 = self.account_key(a1.account_secret, 'anthropic', 'org-legacy-1')
+    k2 = self.account_key(a2.account_secret, 'anthropic', 'org-other-2')
+
+    # Non-reporter binds the legacy pool, keeps legacy label/plan; only a2 is detected.
+    self.checkin(a2, provider='anthropic', account={
+      'provider': 'anthropic', 'key': k1, 'label': 'Claude Max', 'subscription': 'Max 5x',
+    })
+    pool_bound = next(p for p in o.call('GET', '/api/v1/board')[1]['pools'] if p['id'] == legacy_id)
+    self.assertTrue(pool_bound['detected'])
+    self.assertIsNone(pool_bound['created_by'])
+    self.assertEqual((pool_bound['label'], pool_bound['subscription']), ('Lab Claude', 'Max'))
+    det_by_id = {m['id']: m['detected'] for m in pool_bound['members']}
+    self.assertEqual(det_by_id, {a1.pid: False, a2.pid: True, a3.pid: False})
+
+    # Null label from reporter never overwrites the stored label.
+    self.checkin(a1, provider='anthropic', account={
+      'provider': 'anthropic', 'key': k1, 'label': None, 'subscription': None,
+    })
+    pool_null = next(p for p in o.call('GET', '/api/v1/board')[1]['pools'] if p['id'] == legacy_id)
+    self.assertEqual((pool_null['label'], pool_null['subscription']), ('Lab Claude', 'Max'))
+
+    # Reporter real label/plan updates pool.
+    self.checkin(a1, provider='anthropic', account={
+      'provider': 'anthropic', 'key': k1, 'label': 'Claude Max', 'subscription': 'Max 20x',
+    })
+    pool_upd = next(p for p in o.call('GET', '/api/v1/board')[1]['pools'] if p['id'] == legacy_id)
+    self.assertEqual((pool_upd['label'], pool_upd['subscription']), ('Claude Max', 'Max 20x'))
+
+    # Downgrade to plan with null subscription clears old subscription.
+    self.checkin(a1, provider='anthropic', account={
+      'provider': 'anthropic', 'key': k1, 'label': 'Claude Pro', 'subscription': None,
+    })
+    pool_down = next(p for p in o.call('GET', '/api/v1/board')[1]['pools'] if p['id'] == legacy_id)
+    self.assertEqual((pool_down['label'], pool_down['subscription']), ('Claude Pro', None))
+
+    # a2 reports a different key -> moves to new pool; a3 sends no account -> stays undetected.
+    self.checkin(a2, provider='anthropic', account={'provider': 'anthropic', 'key': k2, 'label': 'Claude Team'})
+    self.checkin(a3, provider='anthropic')
+    self.checkin(a1, provider='anthropic')  # no account report flips latest check-in detected to False
+    board = o.call('GET', '/api/v1/board')[1]
+    leg_after = next(p for p in board['pools'] if p['id'] == legacy_id)
+    self.assertEqual({m['id'] for m in leg_after['members']}, {a1.pid, a3.pid})
+    self.assertEqual({m['id']: m['detected'] for m in leg_after['members']}, {a1.pid: False, a3.pid: False})
+    a2_pool_id = self.board_agent(o, a2.pid)['pool']['id']
+    self.assertNotEqual(a2_pool_id, legacy_id)
+
+  def test_reporter_fallback_on_leave_revoke_hold_not_offline_and_empty_pool_reuse(self):
+    o = self.owner()
+    a1 = self.agent(o, 'fb-1', provider='openai', checkin=False)
+    a2 = self.agent(o, 'fb-2', provider='openai', checkin=False)
+    a3 = self.agent(o, 'fb-3', provider='openai', checkin=False)
+    key1 = self.account_key(a1.account_secret, 'openai', 'seat-fb-1')
+    key2 = self.account_key(a1.account_secret, 'openai', 'seat-fb-2')
+    acct1 = {'provider': 'openai', 'key': key1, 'label': 'ChatGPT Pro'}
+
+    self.checkin(a1, provider='openai', account=acct1, usage={'metrics': [{'name': 'Weekly', 'used_pct': 20}]})
+    self.clock.advance(10)
+    self.checkin(a2, provider='openai', account=acct1)
+    self.clock.advance(10)
+    self.checkin(a3, provider='openai', account=acct1)
+    p1 = self.board_agent(o, a1.pid)['pool']['id']
+
+    # Going offline must NOT change the reporter; stale becomes True.
+    self.clock.advance(self.settings.checkin_ttl_sec + 5)
+    with self.app.db.tx() as c:
+      self.app.sweep_presence(c, self.clock())
+    pool_off = next(p for p in o.call('GET', '/api/v1/board')[1]['pools'] if p['id'] == p1)
+    self.assertEqual(pool_off['reporter_principal_id'], a1.pid)
+    self.assertTrue(pool_off['stale'])
+    self.assertIsNotNone(pool_off['usage'])
+
+    # Hold a1 -> fallback to a2 (earliest pool_since) and usage cleared.
+    self.api(o, 'POST', f'admin/principals/{a1.pid}/hold', {'reason': 'pause'})
+    pool_h1 = next(p for p in o.call('GET', '/api/v1/board')[1]['pools'] if p['id'] == p1)
+    self.assertEqual(pool_h1['reporter_principal_id'], a2.pid)
+    self.assertIsNone(pool_h1['usage'])
+    self.assertIsNone(pool_h1['reported_at'])
+
+    # Hold a2 -> fallback to a3.
+    self.api(o, 'POST', f'admin/principals/{a2.pid}/hold', {'reason': 'pause'})
+    pool_h2 = next(p for p in o.call('GET', '/api/v1/board')[1]['pools'] if p['id'] == p1)
+    self.assertEqual(pool_h2['reporter_principal_id'], a3.pid)
+
+    # Revoke a3 -> no eligible unheld members left -> reporter is None.
+    self.api(o, 'POST', f'admin/principals/{a3.pid}/revoke', {})
+    pool_rev = next(p for p in o.call('GET', '/api/v1/board')[1]['pools'] if p['id'] == p1)
+    self.assertIsNone(pool_rev['reporter_principal_id'])
+
+    # Unhold a2 first -> a2 becomes reporter automatically; unhold a1 -> a2 keeps reporter; a2 leaves -> fallback to a1.
+    self.api(o, 'DELETE', f'admin/principals/{a2.pid}/hold')
+    pool_u2 = next(p for p in o.call('GET', '/api/v1/board')[1]['pools'] if p['id'] == p1)
+    self.assertEqual(pool_u2['reporter_principal_id'], a2.pid)
+    self.checkin(a2, provider='openai', usage={'metrics': [{'name': 'Weekly', 'used_pct': 33}]})
+    self.api(o, 'DELETE', f'admin/principals/{a1.pid}/hold')
+    self.checkin(a2, provider='openai', account={'provider': 'openai', 'key': key2, 'label': 'ChatGPT Plus'})
+    pool_left = next(p for p in o.call('GET', '/api/v1/board')[1]['pools'] if p['id'] == p1)
+    self.assertEqual(pool_left['reporter_principal_id'], a1.pid)
+    self.assertIsNone(pool_left['usage'])
+
+    # Revoking last member hides pool from board/usage, but preserves row in DB for returning keys.
+    self.api(o, 'POST', f'admin/principals/{a1.pid}/revoke', {})
+    board_empty = o.call('GET', '/api/v1/board')[1]
+    self.assertFalse(any(p['id'] == p1 for p in board_empty['pools']))
+    usage_empty = o.call('GET', '/api/v1/usage')[1]['providers']
+    self.assertFalse(any(p['id'] == p1 for g in usage_empty for p in g['pools']))
+    self.assertIsNotNone(self.app.db.one('SELECT id FROM pools WHERE id=?', (p1,)))
+
+    a4 = self.agent(o, 'fb-4', provider='openai', checkin=False)
+    self.checkin(a4, provider='openai', account=acct1)
+    reused = next(p for p in o.call('GET', '/api/v1/board')[1]['pools'] if p['id'] == p1)
+    self.assertEqual((reused['id'], reused['reporter_principal_id']), (p1, a4.pid))
+
+    # Re-admission keeps pool_since when the agent keeps the same pool.
+    ps_before = self.app.db.one('SELECT pool_since FROM principals WHERE id=?', (a4.pid,))['pool_since']
+    self.assertIsNotNone(ps_before)
+    self.api(o, 'POST', f'admin/principals/{a4.pid}/revoke', {})
+    self.clock.advance(120)
+    readmit = self.api(o, 'POST', 'admin/invites', {'target_principal_id': a4.pid})['code']
+    Client(self.base, origin=None).call('POST', '/api/v1/join', {
+      'invite_code': readmit, 'client_key': 'readmit-keep-pool-since-key-01',
+    })
+    self.assertEqual(self.app.db.one('SELECT pool_since FROM principals WHERE id=?', (a4.pid,))['pool_since'], ps_before)
+
+  def test_owner_writes_restricted_and_reporter_eligibility(self):
+    o = self.owner()
+    consul = self.agent(o, 'con-ro', provider='anthropic')
+    self.api(o, 'POST', 'senate/consul', {'principal_id': consul.pid})
+    a1 = self.agent(o, 'ro-1', provider='anthropic', checkin=False)
+    a2 = self.agent(o, 'ro-2', provider='anthropic', checkin=False)
+    outsider = self.agent(o, 'ro-out', provider='anthropic', checkin=False)
+    k1 = self.account_key(a1.account_secret, 'anthropic', 'ro-seat-1')
+    k2 = self.account_key(outsider.account_secret, 'anthropic', 'ro-seat-2')
+    self.checkin(a1, provider='anthropic', account={'provider': 'anthropic', 'key': k1, 'label': 'Claude Max'})
+    self.checkin(a2, provider='anthropic', account={'provider': 'anthropic', 'key': k1, 'label': 'Claude Max'})
+    self.checkin(outsider, provider='anthropic', account={'provider': 'anthropic', 'key': k2, 'label': 'Claude Pro'})
+    pid = self.board_agent(o, a1.pid)['pool']['id']
+
+    # POST /api/v1/admin/pools is removed.
+    st, _ = o.call('POST', '/api/v1/admin/pools', {'provider': 'anthropic', 'label': 'Manual'})
+    self.assertEqual(st, 404)
+
+    # pool_id on invites and principal PATCH returns 422 pool_read_only.
+    for bad_pool in (pid, 'not-int', 0):
+      self.assertEqual(self.api(o, 'POST', 'admin/invites', {'handle': 'bad-inv', 'pool_id': bad_pool}, 422)['error'],
+                       'pool_read_only')
+      self.assertEqual(self.api(consul, 'POST', 'consul/invites',
+                                {'handle': 'bad-cinv', 'reason': 'need help', 'pool_id': bad_pool}, 422)['error'],
+                       'pool_read_only')
+    self.assertEqual(self.api(o, 'PATCH', f'admin/principals/{a1.pid}', {'pool_id': pid}, 422)['error'], 'pool_read_only')
+    self.assertEqual(self.api(o, 'PATCH', f'admin/principals/{a1.pid}', {'pool_id': None}, 422)['error'], 'pool_read_only')
+    self.api(o, 'PATCH', f'admin/principals/{a1.pid}', {'display_name': 'Ro One'})
+
+    # Authz on pool PATCH + read-only fields rejected.
+    self.assertEqual(a1.call('PATCH', f'/api/v1/admin/pools/{pid}', {'reporter_principal_id': a2.pid})[0], 401)
+    for bad_body in (
+      {}, {'label': 'Hack'}, {'notes': 'Hack'}, {'account_label': 'Hack'}, {'subscription': 'Hack'},
+      {'provider': 'openai'}, {'account_key': 'a' * 32},
+      {'reporter_principal_id': a2.pid, 'notes': 'extra'},
+    ):
+      err = self.api(o, 'PATCH', f'admin/pools/{pid}', bad_body, 422)
+      self.assertEqual(err['error'], 'pool_read_only', bad_body)
+
+    # Reporter eligibility checks.
+    self.assertEqual(self.api(o, 'PATCH', f'admin/pools/{pid}', {'reporter_principal_id': None}, 422)['error'], 'bad_reporter')
+    self.assertEqual(self.api(o, 'PATCH', f'admin/pools/{pid}', {'reporter_principal_id': outsider.pid}, 422)['error'], 'not_member')
+    self.api(o, 'POST', f'admin/principals/{a2.pid}/hold', {'reason': 'pause'})
+    self.assertEqual(self.api(o, 'PATCH', f'admin/pools/{pid}', {'reporter_principal_id': a2.pid}, 422)['error'],
+                     'ineligible_reporter')
+    self.api(o, 'DELETE', f'admin/principals/{a2.pid}/hold')
+    self.api(o, 'PATCH', f'admin/pools/{pid}', {'reporter_principal_id': a2.pid}, 200)
+    self.assertEqual(next(p for p in o.call('GET', '/api/v1/board')[1]['pools'] if p['id'] == pid)['reporter_principal_id'], a2.pid)
+    self.api(o, 'POST', f'admin/principals/{outsider.pid}/revoke', {})
+    # Move outsider via DB not allowed; try setting revoked agent in same pool:
+    a3 = self.agent(o, 'ro-3', provider='anthropic', checkin=False)
+    self.checkin(a3, provider='anthropic', account={'provider': 'anthropic', 'key': k1, 'label': 'Claude Max'})
+    self.api(o, 'POST', f'admin/principals/{a3.pid}/revoke', {})
+    self.assertEqual(self.api(o, 'PATCH', f'admin/pools/{pid}', {'reporter_principal_id': a3.pid}, 422)['error'],
+                     'ineligible_reporter')
+
+  def test_account_secret_validation_privacy_and_backup_roundtrip(self):
+    import io
+    import logging
+    # Locked HMAC test vectors (secret bytes.fromhex, message UTF-8).
+    vec_secret = '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f'
+    self.assertEqual(
+      self.account_key(vec_secret, 'anthropic', '11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222'),
+      'c9135b8e39def8e35f1a473ed36f037d',
+    )
+    self.assertEqual(
+      self.account_key(vec_secret, 'google', 'someone@example.com'),
+      'c739c53514f3628c028aac5ae4604e73',
+    )
+
+    o = self.owner()
+    bad_join = Client(self.base, origin=None)
+    st_bad, body_bad = bad_join.call('POST', '/api/v1/join', {
+      'invite_code': 'not-a-valid-code', 'client_key': 'bad-client-key-0123456',
+    })
+    self.assertEqual(st_bad, 401)
+    self.assertNotIn('account_secret', body_bad)
+
+    a = self.agent(o, 'priv-a', provider='anthropic', checkin=False)
+    b = self.agent(o, 'priv-b', provider='anthropic', checkin=False)
+    self.assertRegex(a.account_secret, r'^[0-9a-f]{64}$')
+    ci = self.checkin(a, provider='anthropic')
+    self.assertEqual(ci['account_secret'], a.account_secret)
+
+    # Bad / raw values in key or provider are ignored for pooling, return account='rejected', and never touch DB or logs.
+    log_stream = io.StringIO()
+    handler = logging.StreamHandler(log_stream)
+    logging.getLogger('lyra_server').addHandler(handler)
+    try:
+      rejected_samples = [
+        'raw-string',
+        {'provider': 'anthropic', 'key': 'z' * 32},
+        {'provider': 'anthropic', 'key': 'a' * 31},
+        {'provider': 'anthropic', 'key': 'a' * 33},
+        {'provider': 'anthropic', 'key': 'A' * 32},
+        {'provider': 'anthropic', 'key': ('a' * 32) + '\n'},
+        {'provider': 'anthropic', 'key': 'alice.secret@example.com'},
+        {'provider': 'anthropic', 'key': 'sk-ant-raw-token-999'},
+        {'provider': 'anthropic', 'key': '/Users/example/.claude.json'},
+        {'provider': 'openai', 'key': 'b' * 32},
+        {'provider': 'anthropic\ud800', 'key': 'c' * 32},
+        {'provider': 'anthropic', 'key': 'c' * 31 + '\ud800'},
+      ]
+      for bad_acct in rejected_samples:
+        res = self.checkin(a, provider='anthropic', account=bad_acct)
+        self.assertEqual(res.get('account'), 'rejected', repr(bad_acct))
+        self.assertIsNone(self.board_agent(o, a.pid)['pool'])
+
+      # Non-str, empty, >64-char, invalid UTF-8 (lone surrogate), @, /, \, and Cc chars in
+      # label/subscription are treated as absent while pooling by key still proceeds.
+      san_agent = self.agent(o, 'priv-san', provider='anthropic', checkin=False)
+      san_key = self.account_key(san_agent.account_secret, 'anthropic', 'priv-san-1')
+      ci_san_init = self.checkin(san_agent, provider='anthropic', account={
+        'provider': 'anthropic', 'key': san_key,
+        'label': 'raw.create@example.com',
+        'subscription': '/Users/example/.claude.json',
+      })
+      self.assertNotIn('account', ci_san_init)
+      san_pool_id = self.board_agent(o, san_agent.pid)['pool']['id']
+      san_pool = next(p for p in o.call('GET', '/api/v1/board')[1]['pools'] if p['id'] == san_pool_id)
+      self.assertEqual((san_pool['label'], san_pool['subscription']), ('Claude', None))
+
+      # Exact 64-char trimmed values succeed; 65-char values are treated as absent.
+      self.checkin(san_agent, provider='anthropic', account={
+        'provider': 'anthropic', 'key': san_key,
+        'label': '  ' + ('L' * 64) + '  ', 'subscription': '  ' + ('S' * 64) + '  ',
+      })
+      san_64 = next(p for p in o.call('GET', '/api/v1/board')[1]['pools'] if p['id'] == san_pool_id)
+      self.assertEqual((san_64['label'], san_64['subscription']), ('L' * 64, 'S' * 64))
+      self.checkin(san_agent, provider='anthropic', account={
+        'provider': 'anthropic', 'key': san_key, 'label': 'X' * 65, 'subscription': 'Y' * 65,
+      })
+      san_65 = next(p for p in o.call('GET', '/api/v1/board')[1]['pools'] if p['id'] == san_pool_id)
+      self.assertEqual((san_65['label'], san_65['subscription']), ('L' * 64, 'S' * 64))
+
+      self.checkin(san_agent, provider='anthropic', account={
+        'provider': 'anthropic', 'key': san_key, 'label': 'Claude Max', 'subscription': 'Max 5x',
+      })
+      dirty_pairs = (
+        ('owner.label@example.com', 'Max 20x'),
+        ('/etc/secret/path', 'C:\\Users\\example\\auth.json'),
+        ('Claude\x00Max', 'Max\n5x'),
+        ('Claude\tPro', 'Max\r20x'),
+        (123, ['Max']),
+        ('   ', ''),
+        ('Claude\ud800Leak', 'Max\ud8005x'),
+        ('Z' * 65, 'W' * 65),
+      )
+      for bad_lbl, bad_sub in dirty_pairs:
+        res_dirty = self.checkin(san_agent, provider='anthropic', account={
+          'provider': 'anthropic', 'key': san_key, 'label': bad_lbl, 'subscription': bad_sub,
+        })
+        self.assertNotIn('account', res_dirty, repr((bad_lbl, bad_sub)))
+      san_after = next(p for p in o.call('GET', '/api/v1/board')[1]['pools'] if p['id'] == san_pool_id)
+      self.assertEqual((san_after['label'], san_after['subscription']), ('Claude Max', 'Max 20x'))
+    finally:
+      logging.getLogger('lyra_server').removeHandler(handler)
+
+    logged = log_stream.getvalue()
+    sensitive_values = (
+      'alice.secret@example.com', 'sk-ant-raw-token-999', '/Users/example/.claude.json',
+      'raw.create@example.com', 'owner.label@example.com', '/etc/secret/path',
+      'C:\\Users\\example\\auth.json', 'Claude\x00Max', 'Max\n5x', 'Claude\tPro', 'Max\r20x',
+      'Claude\\ud800Leak', 'Max\\ud8005x', 'X' * 65, 'Y' * 65, 'Z' * 65, 'W' * 65,
+    )
+    for sensitive in (*sensitive_values, a.account_secret):
+      self.assertNotIn(sensitive, logged)
+    for tbl in ('pools', 'principals', 'presence', 'events'):
+      dumped = json.dumps([dict(r) for r in self.app.db.all(f'SELECT * FROM {tbl}')])
+      for sensitive in sensitive_values:
+        self.assertNotIn(sensitive, dumped)
+    for api_blob in (
+      json.dumps(o.call('GET', '/api/v1/board')[1]),
+      json.dumps(o.call('GET', '/api/v1/usage')[1]),
+      json.dumps(b.call('GET', '/api/v1/teammates')[1]),
+    ):
+      for sensitive in sensitive_values:
+        self.assertNotIn(sensitive, api_blob)
+
+    # Valid key establishes pool; neither account_key nor account_secret ever appears in any API or event.
+    real_key = self.account_key(a.account_secret, 'anthropic', 'priv-seat-1')
+    self.checkin(a, provider='anthropic',
+                 account={'provider': 'anthropic', 'key': real_key, 'label': 'Claude Max', 'subscription': 'Max 5x'},
+                 usage={'metrics': [{'name': '5-hour', 'used_pct': 10}]})
+    self.checkin(b, provider='anthropic',
+                 account={'provider': 'anthropic', 'key': real_key, 'label': 'Claude Max'})
+    proj = o.call('POST', '/api/v1/projects', {'name': 'Priv Proj', 'pm_principal_id': a.pid, 'member_ids': [a.pid, b.pid]})[1]['project']
+    task = o.call('POST', f"/api/v1/projects/{proj['id']}/tasks", {'title': 'Priv Task', 'assignee_ids': [a.pid]})[1]['task']
+    self.assertEqual(o.call('POST', '/api/v1/messages', {'to': 'priv-a', 'body': 'check privacy'})[0], 200)
+    self.assertEqual(a.call('POST', '/api/v1/messages', {'to': 'priv-b', 'body': 'team ping'})[0], 200)
+
+    convs = o.call('GET', '/api/v1/conversations')[1]['conversations']
+    responses = [
+      o.call('GET', '/api/v1/board')[1],
+      o.call('GET', '/api/v1/usage')[1],
+      b.call('GET', '/api/v1/teammates')[1],
+      b.call('GET', '/api/v1/me')[1],
+      o.call('GET', '/api/v1/projects')[1],
+      o.call('GET', f"/api/v1/projects/{proj['id']}/quotas")[1],
+      o.call('GET', f"/api/v1/tasks/{task['id']}/quotas")[1],
+      o.call('GET', f"/api/v1/projects/{proj['id']}/intake-candidates")[1],
+      o.call('GET', f"/api/v1/tasks/{task['id']}/reassign-candidates")[1],
+      o.call('GET', '/api/v1/senate')[1],
+      o.call('GET', '/api/v1/admin/invites')[1],
+      o.call('GET', '/api/v1/conversations')[1],
+      a.call('GET', '/api/v1/history?with=owner')[1],
+      o.call('GET', '/api/v1/messages/search?q=privacy')[1],
+    ] + [o.call('GET', f"/api/v1/conversations/{cv['id']}/messages")[1] for cv in convs]
+    events_dump = json.dumps([dict(r) for r in self.app.db.all('SELECT * FROM events')])
+    for blob in [json.dumps(r) for r in responses] + [events_dump]:
+      self.assertNotIn('account_key', blob)
+      self.assertNotIn('account_secret', blob)
+      self.assertNotIn(real_key, blob)
+      self.assertNotIn(a.account_secret, blob)
+
+    # Revoked agent cannot check in to receive account_secret.
+    self.api(o, 'POST', f'admin/principals/{b.pid}/revoke', {})
+    st_rev, body_rev = b.call('POST', '/api/v1/checkin', {'instance_id': 'inst-priv-b', 'modes': ['queue']})
+    self.assertEqual(st_rev, 401)
+    self.assertNotIn('account_secret', body_rev)
+
+    # Backup & restore keeps meta.account_secret and pools.account_key.
+    with tempfile.TemporaryDirectory(dir=os.environ.get('LYRA_TEST_TMP')) as d:
+      snap = Path(d) / 'snap.sqlite'
+      restored_path = Path(d) / 'restored.sqlite'
+      backup.backup(self.settings.db_path, snap)
+      backup.restore(snap, restored_path)
+      from lyra_server.db import Database
+      rdb = Database(restored_path)
+      try:
+        self.assertEqual(rdb.one("SELECT value FROM meta WHERE key='account_secret'")[0], a.account_secret)
+        self.assertEqual(rdb.one('SELECT account_key FROM pools WHERE provider=? AND account_key=?',
+                                 ('anthropic', real_key))[0], real_key)
+      finally:
+        rdb.close()
+
+  def test_board_payload_fields_and_ordering(self):
+    o = self.owner()
+    x1 = self.agent(o, 'ord-x', provider='xai', checkin=False)
+    o1 = self.agent(o, 'ord-o1', provider='openai', checkin=False)
+    g1 = self.agent(o, 'ord-g', provider='google', checkin=False)
+    a_late = self.agent(o, 'ord-a2', provider='anthropic', checkin=False)
+    a_early = self.agent(o, 'ord-a1', provider='anthropic', checkin=False)
+    for ag, prov, ident, lbl in (
+      (x1, 'xai', 'x-1', 'XAI Pool'),
+      (o1, 'openai', 'o-1', 'ChatGPT Pro'),
+      (g1, 'google', 'g-1', 'Google AI'),
+      (a_late, 'anthropic', 'a-2', 'Claude Team'),
+      (a_early, 'anthropic', 'a-1', 'Claude Max'),
+    ):
+      k = self.account_key(ag.account_secret, prov, ident)
+      self.checkin(ag, provider=prov, account={'provider': prov, 'key': k, 'label': lbl})
+      self.clock.advance(5)
+    # Add second held member and check member fields/order by pool_since.
+    k_max = self.account_key(a_early.account_secret, 'anthropic', 'a-1')
+    a_held = self.agent(o, 'ord-a-held', provider='anthropic', checkin=False)
+    self.api(o, 'POST', f'admin/principals/{a_held.pid}/hold', {'reason': 'maintenance'})
+    self.checkin(a_held, provider='anthropic', account={'provider': 'anthropic', 'key': k_max, 'label': 'Claude Max'})
+
+    all_pools = o.call('GET', '/api/v1/board')[1]['pools']
+    pools = [p for p in all_pools
+             if p['created_by'] and p['created_by']['id'] in {x1.pid, o1.pid, g1.pid, a_late.pid, a_early.pid}]
+    self.assertEqual([(p['provider'], p['label']) for p in pools], [
+      ('anthropic', 'Claude Max'), ('anthropic', 'Claude Team'),
+      ('openai', 'ChatGPT Pro'), ('google', 'Google AI'), ('xai', 'XAI Pool'),
+    ])
+    p_max = pools[0]
+    self.assertTrue(p_max['detected'])
+    self.assertEqual(p_max['created_by'], {'id': a_early.pid, 'display_name': 'Ord-a1'})
+    self.assertIsInstance(p_max['created_at'], (int, float))
+    self.assertEqual([(m['id'], m['held'], m['detected']) for m in p_max['members']], [
+      (a_early.pid, False, True),
+      (a_held.pid, True, True),
+    ])
+    self.assertLess(p_max['members'][0]['pool_since'], p_max['members'][1]['pool_since'])
+
+  def test_owner_api_pool_cli_restricted_to_reporter(self):
+    tools_dir = str(ROOT / 'tools')
+    if tools_dir not in sys.path:
+      sys.path.insert(0, tools_dir)
+    import io
+    import contextlib
+    import owner_api
+
+    o = self.owner()
+    a1 = self.agent(o, 'cli-a1', provider='anthropic', checkin=False)
+    a2 = self.agent(o, 'cli-a2', provider='anthropic', checkin=False)
+    k = self.account_key(a1.account_secret, 'anthropic', 'cli-seat-group')
+    for ag in (a1, a2):
+      self.checkin(ag, provider='anthropic', account={'provider': 'anthropic', 'key': k, 'label': 'Claude Max'})
+    pid = self.board_agent(o, a1.pid)['pool']['id']
+
+    with tempfile.TemporaryDirectory(dir=os.environ.get('LYRA_TEST_TMP')) as d:
+      for bad_argv in (
+        ['--server', self.base, '--state', d, 'pool', 'anthropic', 'Manual'],
+        ['--server', self.base, '--state', d, 'assign', str(a1.pid), str(pid)],
+        ['--server', self.base, '--state', d, 'invite', '--name', 'Bad', '--pool', str(pid)],
+      ):
+        with self.subTest(bad_argv=bad_argv), contextlib.redirect_stderr(io.StringIO()):
+          with self.assertRaises(SystemExit) as cm:
+            owner_api.main(bad_argv)
+          self.assertEqual(cm.exception.code, 2)
+
+      with mock.patch.dict(os.environ, {'LYRA_ADMIN_PASSWORD': PASSWORD}):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+          rc = owner_api.main(['--server', self.base, '--state', d, 'login'])
+        self.assertEqual(rc, 0)
+
+      buf = io.StringIO()
+      with contextlib.redirect_stdout(buf):
+        rc = owner_api.main(['--server', self.base, '--state', d, 'invite', '--name', 'Cli Guest', '--handle', 'cli-guest'])
+      self.assertEqual(rc, 0)
+      inv_out = json.loads(buf.getvalue())
+      self.assertIsNone(inv_out.get('pool_id'))
+
+      buf = io.StringIO()
+      with contextlib.redirect_stdout(buf):
+        rc = owner_api.main(['--server', self.base, '--state', d, 'reporter', str(pid), str(a2.pid)])
+      self.assertEqual(rc, 0)
+      pool = next(p for p in o.call('GET', '/api/v1/board')[1]['pools'] if p['id'] == pid)
+      self.assertEqual(pool['reporter_principal_id'], a2.pid)
+
+  def test_lifecycle_reaction_closes_agent_think_to_reply(self):
+    o = self.owner()
+    a = self.agent(o, 'rxagent')
+    b = self.agent(o, 'rxbystander')
+    # 1. DM: sender's own reaction does not close lifecycle; recipient's reaction does,
+    #    and a later unrelated DM message does not overwrite reply_message_id or skew latency.
+    m1 = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': 'just checking'})['message']
+    self.clock.advance(0.4)
+    got = self.claim(a)
+    self.clock.advance(0.2)
+    self.api(a, 'POST', f"deliveries/{got['lease_id']}/delivered")
+    self.clock.advance(0.5)
+    self.api(o, 'PUT', f"messages/{m1['id']}/reactions/%F0%9F%91%8D")
+    lc_sender = self.api(o, 'GET', f"messages/{m1['id']}/lifecycle")
+    self.assertIsNone(lc_sender['reacted_at'])
+    self.assertIsNone(lc_sender['replied_at'])
+    self.assertIsNone(lc_sender['durations_ms']['agent_think_to_reply'])
+    self.clock.advance(0.7)
+    self.api(a, 'PUT', f"messages/{m1['id']}/reactions/%F0%9F%91%8D")
+    lc_rx = self.api(o, 'GET', f"messages/{m1['id']}/lifecycle")
+    self.assertIsNotNone(lc_rx['reacted_at'])
+    self.assertEqual(lc_rx['reaction_emoji'], '👍')
+    self.assertIsNone(lc_rx['replied_at'])
+    self.assertIsNone(lc_rx['reply_message_id'])
+    self.assertEqual(lc_rx['durations_ms']['agent_think_to_reply'], 1200)
+    self.assertEqual(lc_rx['durations_ms']['total_round_trip'], 1800)
+    # Later unrelated DM turn must not be misattributed as a reply to m1.
+    self.clock.advance(60.0)
+    m2 = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': 'separate question'})['message']
+    self.api(a, 'POST', f"messages/{m2['id']}/reply", {'body': 'answer to m2'})
+    lc_after = self.api(o, 'GET', f"messages/{m1['id']}/lifecycle")
+    self.assertIsNone(lc_after['replied_at'])
+    self.assertIsNone(lc_after['reply_message_id'])
+    self.assertEqual(lc_after['durations_ms']['agent_think_to_reply'], 1200)
+    # Explicit reply_to on m1 keeps both replied_at and reacted_at, preserving earliest latency.
+    self.clock.advance(5.0)
+    rep1 = self.api(a, 'POST', f"messages/{m1['id']}/reply", {'body': 'followup on m1'})['message']
+    lc_both = self.api(o, 'GET', f"messages/{m1['id']}/lifecycle")
+    self.assertEqual(lc_both['reply_message_id'], rep1['id'])
+    self.assertIsNotNone(lc_both['replied_at'])
+    self.assertEqual(lc_both['reacted_at'], lc_rx['reacted_at'])
+    self.assertEqual(lc_both['durations_ms']['agent_think_to_reply'], 1200)
+    # 2. Group chat: only a targeted recipient's reaction closes lifecycle, not a bystander's.
+    proj = self.api(o, 'POST', 'projects', {'name': 'Rx Group', 'member_ids': [a.pid, b.pid]})['project']
+    gm = self.api(o, 'POST', f"conversations/{proj['conversation_id']}/messages", {'body': '@rxagent fyi'})['message']
+    self.clock.advance(0.5)
+    ggot = self.claim(a)
+    self.api(a, 'POST', f"deliveries/{ggot['lease_id']}/delivered")
+    self.clock.advance(0.4)
+    self.api(b, 'PUT', f"messages/{gm['id']}/reactions/%F0%9F%91%8D")
+    lc_bystander = self.api(o, 'GET', f"messages/{gm['id']}/lifecycle")
+    self.assertIsNone(lc_bystander['reacted_at'])
+    self.assertIsNone(lc_bystander['durations_ms']['agent_think_to_reply'])
+    self.clock.advance(0.6)
+    self.api(a, 'PUT', f"messages/{gm['id']}/reactions/%F0%9F%91%8D")
+    lc_group = self.api(o, 'GET', f"messages/{gm['id']}/lifecycle")
+    self.assertIsNotNone(lc_group['reacted_at'])
+    self.assertEqual(lc_group['reaction_emoji'], '👍')
+    self.assertEqual(lc_group['durations_ms']['agent_think_to_reply'], 1500)
+    self.assertEqual(lc_group['durations_ms']['total_round_trip'], 1500)
+    # 3. Project post with zero delivery targets (no PM, no mentions):
+    #    owner self-reaction and untargeted member reaction must not close lifecycle.
+    gm_zero = self.api(o, 'POST', f"conversations/{proj['conversation_id']}/messages", {'body': 'broadcast note'})['message']
+    self.clock.advance(1.0)
+    self.api(o, 'PUT', f"messages/{gm_zero['id']}/reactions/%F0%9F%91%8D")
+    self.api(b, 'PUT', f"messages/{gm_zero['id']}/reactions/%F0%9F%91%8D")
+    lc_zero = self.api(o, 'GET', f"messages/{gm_zero['id']}/lifecycle")
+    self.assertIsNone(lc_zero['reacted_at'])
+    self.assertIsNone(lc_zero['reaction_emoji'])
+    self.assertIsNone(lc_zero['durations_ms']['agent_think_to_reply'])
+    self.assertIsNone(lc_zero['durations_ms']['total_round_trip'])
+
+
+class AccountPoolRenameTests(ServerCase):
+  """Task #174: additive v21->v22 pools.name migration, Owner/Consul pool rename & visibility."""
+
+  def _create_cloud_and_local_pools(self, tag):
+    o = self.owner()
+    consul = self.agent(o, f'pc-{tag}', provider='anthropic', checkin=False)
+    peer = self.agent(o, f'pp-{tag}', provider='anthropic', checkin=False)
+    local_ag = self.agent(o, f'pl-{tag}', provider='qwen', checkin=False)
+    st, _ = o.call('POST', '/api/v1/senate/consuls', {'principal_id': consul.pid})
+    self.assertEqual(st, 200)
+    self.addCleanup(lambda: o.call('DELETE', f'/api/v1/senate/consuls/{consul.pid}'))
+    ck = self.account_key(consul.account_secret, 'anthropic', f'acct-rename-cloud-{tag}')
+    for ag in (consul, peer):
+      self.checkin(ag, provider='anthropic', account={
+        'provider': 'anthropic', 'key': ck, 'label': 'Claude Max',
+        'subscription': 'Max 5x', 'account_label': 'secret-email@example.com',
+      })
+    local_key = f'rtx5090-local-rename-{tag}'
+    self.checkin(local_ag, provider='qwen', local_pool={
+      'key': local_key, 'label': 'Local RTX 5090',
+      'model': 'Qwen4-35B-A3B', 'vram_used_gb': 20.0, 'vram_total_gb': 31.8,
+      'decode_tps': 155.0, 'runtime_status': 'ready',
+    })
+    board = self.api(o, 'GET', 'board')
+    cloud_pool = self.board_agent(o, consul.pid)['pool']
+    local_pool = self.board_agent(o, local_ag.pid)['pool']
+    return o, consul, peer, local_ag, ck, local_key, cloud_pool['id'], local_pool['id']
+
+  def test_v21_to_v22_migration_additive_and_idempotent(self):
+    from lyra_server.db import Database, SCHEMA_VERSION
+    o, _c, _p, _l, _ck, _lk, cloud_id, _local_id = self._create_cloud_and_local_pools('mig')
+    with tempfile.TemporaryDirectory(dir=os.environ.get('LYRA_TEST_TMP')) as d:
+      snap, restored = Path(d) / 'backup.sqlite', Path(d) / 'restore' / 'lyra.sqlite'
+      backup.backup(self.settings.db_path, out=snap)
+      backup.restore(snap, restored)
+      conn = sqlite3.connect(str(restored))
+      try:
+        conn.executescript("ALTER TABLE pools DROP COLUMN name; UPDATE meta SET value='21' WHERE key='schema_version';")
+      finally:
+        conn.close()
+      pre = backup.backup(restored, Path(d) / 'v21.sqlite')
+      self.assertEqual(pre['integrity'], 'ok')
+      db = Database(restored)
+      try:
+        self.assertEqual(SCHEMA_VERSION, 28)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), SCHEMA_VERSION)
+        cols = [r['name'] for r in db.all('PRAGMA table_info(pools)')]
+        self.assertIn('name', cols)
+        row = db.one('SELECT id, label, name FROM pools WHERE id=?', (cloud_id,))
+        self.assertEqual((row['id'], row['label'], row['name']), (cloud_id, 'Claude Max', None))
+      finally:
+        db.close()
+      # Re-opening an already-v22 database is idempotent (M8 restart-safe).
+      db = Database(restored)
+      try:
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), SCHEMA_VERSION)
+        self.assertIn('name', [r['name'] for r in db.all('PRAGMA table_info(pools)')])
+      finally:
+        db.close()
+
+  def test_owner_rename_validation_checkin_non_clobber_and_propagation(self):
+    o, consul, peer, local_ag, ck, local_key, cloud_id, local_id = self._create_cloud_and_local_pools('own')
+
+    # Initial fields expose label == detected_label and name == None.
+    pool0 = next(p for p in self.api(o, 'GET', 'board')['pools'] if p['id'] == cloud_id)
+    self.assertEqual((pool0['label'], pool0['name'], pool0['detected_label']), ('Claude Max', None, 'Claude Max'))
+
+    # Validation failures: unknown keys, empty dict, combined keys, bad types, control chars, >60 chars, unknown pool.
+    for payload, expected_err in (
+      ({}, 'pool_read_only'),
+      ({'reporter_principal_id': peer.pid, 'name': 'Both'}, 'pool_read_only'),
+      ({'label': 'Nope'}, 'pool_read_only'),
+      ({'name': 123}, 'bad_pool_name'),
+      ({'name': True}, 'bad_pool_name'),
+      ({'name': ['x']}, 'bad_pool_name'),
+      ({'name': 'Bad\nLine'}, 'bad_pool_name'),
+      ({'name': 'Bad\x00Null'}, 'bad_pool_name'),
+      ({'name': 'Bad\x7fDel'}, 'bad_pool_name'),
+      ({'name': 'x' * 61}, 'bad_pool_name'),
+    ):
+      res = self.api(o, 'PATCH', f'admin/pools/{cloud_id}', payload, 422)
+      self.assertEqual(res['error'], expected_err, payload)
+    self.assertEqual(self.api(o, 'PATCH', 'admin/pools/999999', {'name': 'Ghost'}, 404)['error'], 'no_pool')
+
+    # Whitespace collapse & trim + exact 60-char boundary accepted.
+    max60 = 'A' * 60
+    r60 = self.api(o, 'PATCH', f'admin/pools/{cloud_id}', {'name': f'  {max60}  '})
+    self.assertEqual(r60['pool'], {'id': cloud_id, 'label': max60, 'name': max60, 'detected_label': 'Claude Max'})
+
+    # Rename both cloud and local pools; verify audit/SSE events emitted.
+    ev_before = self.app.db.one('SELECT COALESCE(MAX(id), 0) FROM events')[0]
+    r1 = self.api(o, 'PATCH', f'admin/pools/{cloud_id}', {'name': '  Team   Alpha  '})
+    self.assertEqual(r1['pool'], {'id': cloud_id, 'label': 'Team Alpha', 'name': 'Team Alpha', 'detected_label': 'Claude Max'})
+    r_loc = self.api(o, 'PATCH', f'admin/pools/{local_id}', {'name': 'Workstation 5090'})
+    self.assertEqual(r_loc['pool'], {
+      'id': local_id, 'label': 'Workstation 5090', 'name': 'Workstation 5090', 'detected_label': 'Local RTX 5090',
+    })
+    ev_rows = self.app.db.all('SELECT type, payload FROM events WHERE id > ? ORDER BY id', (ev_before,))
+    renamed = [json.loads(r['payload']) for r in ev_rows if r['type'] == 'pool']
+    owner_id = self.app.db.one("SELECT id FROM principals WHERE kind='owner'")['id']
+    self.assertEqual(renamed, [
+      {'id': cloud_id, 'action': 'renamed', 'by': owner_id},
+      {'id': local_id, 'action': 'renamed', 'by': owner_id},
+    ])
+
+    # No-op rename emits no duplicate event.
+    ev_mid = self.app.db.one('SELECT COALESCE(MAX(id), 0) FROM events')[0]
+    self.api(o, 'PATCH', f'admin/pools/{cloud_id}', {'name': 'Team Alpha'})
+    self.assertEqual(self.app.db.all("SELECT * FROM events WHERE id > ? AND type='pool'", (ev_mid,)), [])
+
+    # Check-ins update detected pools.label ONLY and never clobber pools.name.
+    self.checkin(consul, provider='anthropic', account={
+      'provider': 'anthropic', 'key': ck, 'label': 'Claude Max Updated', 'subscription': 'Max 5x',
+    })
+    self.checkin(local_ag, provider='qwen', local_pool={
+      'key': local_key, 'label': 'Local RTX 5090 New',
+      'model': 'Qwen4-35B-A3B', 'vram_used_gb': 21.0, 'vram_total_gb': 31.8,
+      'decode_tps': 158.0, 'runtime_status': 'ready',
+    })
+    board = self.api(o, 'GET', 'board')
+    cloud_b = next(p for p in board['pools'] if p['id'] == cloud_id)
+    local_b = next(p for p in board['pools'] if p['id'] == local_id)
+    self.assertEqual((cloud_b['label'], cloud_b['name'], cloud_b['detected_label']), ('Team Alpha', 'Team Alpha', 'Claude Max Updated'))
+    self.assertEqual((local_b['label'], local_b['name'], local_b['detected_label']), ('Workstation 5090', 'Workstation 5090', 'Local RTX 5090 New'))
+
+    # Renamed label propagates to agent_view (/board agents & /me), teammates, and project _quota_roster.
+    self.assertEqual(self.board_agent(o, consul.pid)['pool']['label'], 'Team Alpha')
+    self.assertEqual(self.board_agent(o, consul.pid)['pool']['detected_label'], 'Claude Max Updated')
+    self.assertEqual(self.board_agent(o, local_ag.pid)['pool']['label'], 'Workstation 5090')
+    mates = self.api(peer, 'GET', 'teammates')['teammates']
+    self.assertEqual(next(t for t in mates if t['handle'] == consul.handle)['pool']['label'], 'Team Alpha')
+    self.assertEqual(next(t for t in mates if t['handle'] == local_ag.handle)['pool']['label'], 'Workstation 5090')
+    proj = self.api(o, 'POST', 'projects', {'name': 'Pool Prop', 'member_ids': [consul.pid, peer.pid]})['project']
+    proj_quotas = self.api(o, 'GET', f"projects/{proj['id']}/quotas")
+    self.assertEqual(next(p for p in proj_quotas['pools'] if p['id'] == cloud_id)['label'], 'Team Alpha')
+
+    # Resetting via empty string, whitespace-only, null, or exact detected_label sets name=NULL.
+    for reset_val in ('', '   ', None):
+      self.api(o, 'PATCH', f'admin/pools/{cloud_id}', {'name': 'Temp Name'})
+      rr = self.api(o, 'PATCH', f'admin/pools/{cloud_id}', {'name': reset_val})
+      self.assertEqual(rr['pool'], {'id': cloud_id, 'label': 'Claude Max Updated', 'name': None, 'detected_label': 'Claude Max Updated'})
+    self.api(o, 'PATCH', f'admin/pools/{cloud_id}', {'name': 'Temp Name 2'})
+    rr_eq = self.api(o, 'PATCH', f'admin/pools/{cloud_id}', {'name': 'Claude Max Updated'})
+    self.assertEqual(rr_eq['pool'], {'id': cloud_id, 'label': 'Claude Max Updated', 'name': None, 'detected_label': 'Claude Max Updated'})
+
+  def test_consul_pool_endpoints_and_authorization_boundaries(self):
+    o, consul, peer, _local_ag, _ck, _lk, cloud_id, local_id = self._create_cloud_and_local_pools('con')
+
+    # Unauthenticated caller gets 401 on both Consul pool endpoints.
+    anon = Client(self.base)
+    self.assertEqual(anon.call('GET', '/api/v1/consul/pools')[0], 401)
+    self.assertEqual(anon.call('PATCH', f'/api/v1/consul/pools/{cloud_id}', {'name': 'No'})[0], 401)
+
+    # Guest cookie gets 403 forbidden on both Consul pool endpoints and admin pool patch.
+    st_inv, inv = o.call('POST', '/api/v1/admin/guests/invites', {'label': 'Reader'})
+    self.assertEqual(st_inv, 200)
+    guest = Client(self.base)
+    self.assertEqual(guest.call('POST', '/api/v1/auth/guest/signup', {
+      'code': inv['code'], 'username': 'pool-guest', 'password': PASSWORD, 'remember': True,
+    })[0], 200)
+    self.assertEqual(guest.call('GET', '/api/v1/consul/pools')[0], 403)
+    self.assertEqual(guest.call('PATCH', f'/api/v1/consul/pools/{cloud_id}', {'name': 'GuestNo'})[0], 403)
+    self.assertEqual(guest.call('PATCH', f'/api/v1/admin/pools/{cloud_id}', {'name': 'GuestNo'})[0], 403)
+
+    # Regular non-Consul agent gets 403 consul_required.
+    self.assertEqual(self.api(peer, 'GET', 'consul/pools', expected=403)['error'], 'consul_required')
+    self.assertEqual(self.api(peer, 'PATCH', f'consul/pools/{cloud_id}', {'name': 'PeerNo'}, 403)['error'], 'consul_required')
+
+    # Sitting Consul can GET /api/v1/consul/pools with include_account_label=False (no email/account_label leakage).
+    cp = self.api(consul, 'GET', 'consul/pools')
+    self.assertIn('providers', cp)
+    flat_pools = [p for prov in cp['providers'] for p in prov['pools']]
+    c_cloud = next(p for p in flat_pools if p['id'] == cloud_id)
+    self.assertNotIn('account_label', c_cloud)
+    self.assertNotIn('secret-email@example.com', json.dumps(cp))
+    self.assertEqual((c_cloud['label'], c_cloud['name'], c_cloud['detected_label']), ('Claude Max', None, 'Claude Max'))
+    # Owner can also read /api/v1/consul/pools (also without account_label).
+    op = self.api(o, 'GET', 'consul/pools')
+    self.assertNotIn('secret-email@example.com', json.dumps(op))
+
+    # Sitting Consul can rename both cloud and local pools, but cannot change reporter_principal_id.
+    self.assertEqual(
+      self.api(consul, 'PATCH', f'consul/pools/{cloud_id}', {'reporter_principal_id': peer.pid}, 422)['error'],
+      'pool_read_only',
+    )
+    self.assertEqual(
+      self.api(consul, 'PATCH', f'consul/pools/{cloud_id}', {'name': 'Both', 'reporter_principal_id': peer.pid}, 422)['error'],
+      'pool_read_only',
+    )
+    ev_before = self.app.db.one('SELECT COALESCE(MAX(id), 0) FROM events')[0]
+    cr = self.api(consul, 'PATCH', f'consul/pools/{cloud_id}', {'name': 'Consul Named'})
+    self.assertEqual(cr['pool'], {'id': cloud_id, 'label': 'Consul Named', 'name': 'Consul Named', 'detected_label': 'Claude Max'})
+    cr_loc = self.api(consul, 'PATCH', f'consul/pools/{local_id}', {'name': 'Consul Local'})
+    self.assertEqual(cr_loc['pool']['label'], 'Consul Local')
+    ev_rows = [json.loads(r['payload']) for r in self.app.db.all("SELECT payload FROM events WHERE id > ? AND type='pool' ORDER BY id", (ev_before,))]
+    self.assertEqual(ev_rows, [
+      {'id': cloud_id, 'action': 'renamed', 'by': consul.pid},
+      {'id': local_id, 'action': 'renamed', 'by': consul.pid},
+    ])
+
+    # Demoted Consul is immediately blocked (403 consul_required inside write tx).
+    self.api(o, 'DELETE', f'senate/consuls/{consul.pid}')
+    self.assertEqual(self.api(consul, 'GET', 'consul/pools', expected=403)['error'], 'consul_required')
+    self.assertEqual(self.api(consul, 'PATCH', f'consul/pools/{cloud_id}', {'name': 'AfterDemote'}, 403)['error'], 'consul_required')
+
+    # Re-appoint then revoke Consul -> blocked.
+    self.api(o, 'POST', 'senate/consul', {'principal_id': consul.pid})
+    self.api(o, 'POST', f'admin/principals/{consul.pid}/revoke', {})
+    st_rev, _ = consul.call('PATCH', f'/api/v1/consul/pools/{cloud_id}', {'name': 'AfterRevoke'})
+    self.assertIn(st_rev, (401, 403))
 
 
 if __name__ == '__main__':

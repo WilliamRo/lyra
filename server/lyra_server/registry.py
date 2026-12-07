@@ -10,12 +10,14 @@ import math
 import os
 import re
 import secrets
+import sqlite3
 import tempfile
 import threading
 import unicodedata
 
 from . import security
 from .attachments import image_type
+from .compaction import CompactionMixin, valid_percentage
 from .db import dumps, loads
 from .events import ApiError
 
@@ -23,8 +25,125 @@ log = logging.getLogger(__name__)
 
 
 HANDLE_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}$')
+ACCOUNT_KEY_RE = re.compile(r'[0-9a-f]{32}')
+LOCAL_POOL_KEY_RE = re.compile(r'local:[a-z0-9][a-z0-9._-]{0,62}')
+LOCAL_POOL_SLUG_RE = re.compile(r'[a-z0-9][a-z0-9._-]{0,62}')
+LOCAL_STATUS_VALUES = ('ready', 'sleeping', 'loading', 'offline', 'unknown')
+LOCAL_TPS_SOURCES = ('measured', 'configured', 'unavailable')
+WIN_DRIVE_RE = re.compile(r'^[A-Za-z]:')
+ACCOUNT_TEXT_MAX_LEN = 64
+ACCOUNT_TEXT_FORBIDDEN = ('@', '/', '\\')
+PROVIDER_DEFAULT_LABELS = {
+  'anthropic': 'Claude',
+  'openai': 'ChatGPT',
+  'google': 'Google AI',
+  'qwen': 'Qwen',
+}
+
+
+def _is_valid_utf8(value):
+  try:
+    value.encode('utf-8')
+    return True
+  except UnicodeEncodeError:
+    return False
+
+
+def _clean_account_text(value):
+  if not isinstance(value, str):
+    return None
+  text = value.strip()
+  if not text or len(text) > ACCOUNT_TEXT_MAX_LEN or not _is_valid_utf8(text):
+    return None
+  if any(ch in ACCOUNT_TEXT_FORBIDDEN or unicodedata.category(ch) == 'Cc' for ch in text):
+    return None
+  return text
+
+
+def _clean_local_text(value, limit=80):
+  if not isinstance(value, str):
+    return None
+  text = value.strip()
+  if not text or len(text) > limit or not _is_valid_utf8(text):
+    return None
+  if '@' in text or '\\' in text or '..' in text or text.startswith('/') or WIN_DRIVE_RE.match(text):
+    return None
+  if any(unicodedata.category(ch) == 'Cc' for ch in text):
+    return None
+  return text
+
+
+def _clean_local_key(value):
+  if not isinstance(value, str) or not _is_valid_utf8(value):
+    return None
+  text = value.strip().lower()
+  if LOCAL_POOL_KEY_RE.fullmatch(text):
+    return text
+  if LOCAL_POOL_SLUG_RE.fullmatch(text):
+    return 'local:' + text
+  return None
+
+
+def clean_local_info(raw):
+  """Sanitize bounded runtime/hardware telemetry for a self-hosted local pool."""
+  if not isinstance(raw, dict):
+    return {}
+  info = {}
+  for key, limit in (('model', 80), ('quant', 40), ('engine', 64), ('gpu', 64)):
+    text = _clean_local_text(raw.get(key), limit)
+    if text:
+      info[key] = text
+  status = raw.get('runtime_status')
+  if isinstance(status, str) and status.strip().lower() in LOCAL_STATUS_VALUES:
+    info['runtime_status'] = status.strip().lower()
+  tps_source = raw.get('tps_source')
+  if isinstance(tps_source, str) and tps_source.strip().lower() in LOCAL_TPS_SOURCES:
+    info['tps_source'] = tps_source.strip().lower()
+  for key, lo, hi, allow_zero in (
+    ('vram_used_gb', 0.0, 4096.0, True),
+    ('vram_total_gb', 0.0, 4096.0, False),
+    ('decode_tps', 0.0, 1_000_000.0, True),
+    ('prefill_tps', 0.0, 10_000_000.0, True),
+  ):
+    val = raw.get(key)
+    if type(val) in (int, float) and math.isfinite(val):
+      fval = float(val)
+      if (fval >= lo if allow_zero else fval > lo) and fval <= hi:
+        info[key] = round(fval, 1)
+  for key, lo, hi in (
+    ('context_tokens', 1, 100_000_000),
+    ('slots_busy', 0, 4096),
+    ('slots_total', 1, 4096),
+  ):
+    val = raw.get(key)
+    if type(val) is int and lo <= val <= hi:
+      info[key] = val
+  if 'slots_busy' in info and 'slots_total' in info and info['slots_busy'] > info['slots_total']:
+    info['slots_busy'] = info['slots_total']
+  return info
+
+
+def is_local_pool_row(row):
+  if not row:
+    return False
+  keys = row.keys()
+  ak = row['account_key'] if 'account_key' in keys else None
+  if isinstance(ak, str) and ak.startswith('local:'):
+    return True
+  raw = loads(row['usage'], None) if 'usage' in keys else None
+  return isinstance(raw, dict) and raw.get('_kind') == 'local'
+
+
+def extract_local_info(usage_text):
+  raw = loads(usage_text, None)
+  if isinstance(raw, dict) and raw.get('_kind') == 'local':
+    return clean_local_info(raw.get('_local'))
+  return None
+POOL_PROVIDER_ORDER = ('anthropic', 'openai', 'google', 'moonshot', 'xai', 'qwen')
 RESERVED_HANDLES = {'owner', 'admin', 'lyra', 'system'}
-ROLE_TIERS = ('member', 'senator', 'consul', 'owner')
+LEGACY_ROLE_TIERS = ('member', 'senator', 'consul', 'owner')
+RETIRED_ROLE_TIERS = ('member', 'consul', 'owner')
+ROLE_TIERS = ('senator',)
 MAX_CONSULS = 2                    # Task #36: Co-Consuls, like the Republic's two
 POLICY_TEXT_LIMIT = 32768
 BADGE_DEFAULTS = {'consul': 'crown', 'senator': 'portico'}
@@ -41,9 +160,10 @@ def can_read_all(actor, is_admin):
 
 
 MODES = ('queue', 'jump')
-STATUS_KEYS = ('model', 'effort', 'context_pct', 'busy', 'attached', 'version', 'gate', 'activity')
+STATUS_KEYS = ('model', 'effort', 'context_pct', 'busy', 'attached', 'version', 'gate', 'activity',
+               'auto_compact_pct', 'auto_compact_paused')
 ACTIVITY_STATES = ('busy', 'idle', 'waiting_input', 'unknown')
-# Effective statuses that mean "in a turn", for current_work.
+# Effective statuses that mean the agent is still in a turn.
 WORKING_STATUSES = ('working', 'stale', 'stalled', 'needs_input')
 # A message is handed over a moment before the turn it starts: look back this far from the turn start.
 HANDOFF_SLACK_SEC = 120
@@ -104,6 +224,23 @@ def clean_avatar(value):
   return encoded
 
 
+DISK_VOLUME_LABEL_RE = re.compile(r'^(?:[A-Z]:|/|Vol \d{1,2})$')
+GPU_NAME_DRIVE_RE = re.compile(r'^[A-Za-z]:')
+MAX_DISK_VOLUMES = 8
+MAX_HOST_GPUS = 8
+
+
+def _clean_gpu_name(value):
+  if not isinstance(value, str):
+    return None
+  text = value.strip()
+  if not text or len(text) > 64 or not text.isprintable():
+    return None
+  if '@' in text or '\\' in text or '..' in text or text.startswith('/') or GPU_NAME_DRIVE_RE.match(text):
+    return None
+  return text
+
+
 def clean_host_metrics(data):
   if not isinstance(data, dict):
     return {}
@@ -120,26 +257,105 @@ def clean_host_metrics(data):
     value = data.get(key)
     if type(value) in (float, int) and 0 <= value <= 1e20 and math.isfinite(value):
       metrics[key] = min(100.0, float(value)) if key.endswith('_pct') else float(value)
+  raw_vols = data.get('disk_volumes')
+  if isinstance(raw_vols, list):
+    volumes = []
+    for item in raw_vols:
+      if len(volumes) >= MAX_DISK_VOLUMES:
+        break
+      if not isinstance(item, dict):
+        continue
+      lbl = item.get('label')
+      if not isinstance(lbl, str):
+        continue
+      label = lbl.strip()
+      if not DISK_VOLUME_LABEL_RE.fullmatch(label):
+        continue
+      total = item.get('total_gb')
+      free = item.get('free_gb')
+      if (type(total) not in (int, float) or not math.isfinite(total) or not (0.0 < total <= 1e7)
+          or type(free) not in (int, float) or not math.isfinite(free) or free < 0.0 or free > total * 1.01):
+        continue
+      total_gb = round(float(total), 1)
+      if total_gb <= 0.0:
+        continue
+      free_gb = min(total_gb, round(float(free), 1))
+      pct = item.get('used_pct')
+      if type(pct) in (int, float) and math.isfinite(pct) and 0.0 <= pct <= 100.0:
+        used_pct = round(float(pct), 1)
+      else:
+        used_pct = round(min(100.0, max(0.0, 100.0 * (total_gb - free_gb) / total_gb)), 1)
+      volumes.append({'label': label, 'total_gb': total_gb, 'free_gb': free_gb, 'used_pct': used_pct})
+    if volumes:
+      metrics['disk_volumes'] = volumes
+  raw_gpus = data.get('gpus')
+  if isinstance(raw_gpus, list):
+    gpus = []
+    for item in raw_gpus:
+      if len(gpus) >= MAX_HOST_GPUS:
+        break
+      if not isinstance(item, dict):
+        continue
+      name = _clean_gpu_name(item.get('name'))
+      if not name:
+        continue
+      gpu = {'name': name}
+      util = item.get('util_pct')
+      if type(util) in (int, float) and math.isfinite(util) and 0.0 <= util <= 100.0:
+        gpu['util_pct'] = round(float(util), 1)
+      vram_total = item.get('vram_total_gb')
+      if type(vram_total) in (int, float) and math.isfinite(vram_total) and 0.0 < vram_total <= 4096.0:
+        gpu['vram_total_gb'] = round(float(vram_total), 1)
+      vram_used = item.get('vram_used_gb')
+      if type(vram_used) in (int, float) and math.isfinite(vram_used) and 0.0 <= vram_used <= 4096.0:
+        if 'vram_total_gb' not in gpu or vram_used <= float(vram_total) * 1.01:
+          used_gb = round(float(vram_used), 1)
+          if 'vram_total_gb' in gpu:
+            used_gb = min(gpu['vram_total_gb'], used_gb)
+          gpu['vram_used_gb'] = used_gb
+      vram_pct = item.get('vram_used_pct')
+      if type(vram_pct) in (int, float) and math.isfinite(vram_pct) and 0.0 <= vram_pct <= 100.0:
+        gpu['vram_used_pct'] = round(float(vram_pct), 1)
+      elif 'vram_used_gb' in gpu and 'vram_total_gb' in gpu:
+        gpu['vram_used_pct'] = round(min(100.0, 100.0 * gpu['vram_used_gb'] / gpu['vram_total_gb']), 1)
+      gpus.append(gpu)
+    if gpus:
+      metrics['gpus'] = gpus
   return metrics
 
 
 def _metrics_summary(metrics):
+  gpus = metrics.get('gpus') if isinstance(metrics.get('gpus'), list) else []
+  vols = metrics.get('disk_volumes') if isinstance(metrics.get('disk_volumes'), list) else []
+  vram_total = sum(g['vram_total_gb'] for g in gpus
+                   if type(g.get('vram_total_gb')) in (int, float) and type(g.get('vram_used_gb')) in (int, float))
+  vram_used = sum(g['vram_used_gb'] for g in gpus
+                  if type(g.get('vram_total_gb')) in (int, float) and type(g.get('vram_used_gb')) in (int, float))
+  if vram_total > 0:
+    vram_bucket = int(min(100.0, 100.0 * vram_used / vram_total) // 10)
+  else:
+    pcts = [g['vram_used_pct'] for g in gpus if type(g.get('vram_used_pct')) in (int, float)]
+    vram_bucket = int(max(pcts) // 10) if pcts else -1
+  utils = [g['util_pct'] for g in gpus if type(g.get('util_pct')) in (int, float)]
+  util_bucket = int(max(utils) // 25) if utils else -1
   return (bool(metrics), metrics.get('os'), metrics.get('arch'), metrics.get('ip'), metrics.get('cpu_count'),
-          *(int(metrics.get(key, -10) // 10) for key in ('mem_used_pct', 'disk_used_pct')))
+          *(int(metrics.get(key, -10) // 10) for key in ('mem_used_pct', 'disk_used_pct')),
+          len(vols), len(gpus), vram_bucket, util_bucket)
 
 
-def _pool_metadata(data):
-  result = {}
-  for key, limit in (('account_label', 128), ('subscription', 128), ('notes', 1000)):
-    if key in data:
-      if data[key] is not None and not isinstance(data[key], str):
-        raise ApiError(422, 'bad_pool', key + ' must be text')
-      result[key] = _clip(data[key], limit)
-  return result
+def _pool_provider_rank(provider):
+  p = (provider or '').lower()
+  try:
+    return (POOL_PROVIDER_ORDER.index(p), p)
+  except ValueError:
+    return (len(POOL_PROVIDER_ORDER), p)
 
 
 def clean_capabilities(caps):
-  return {'images': bool(caps.get('images', False)) if isinstance(caps, dict) else False}
+  result = {key: isinstance(caps, dict) and caps.get(key) is True for key in ('images', 'files')}
+  if isinstance(caps, dict) and caps.get('compact') is True:
+    result['compact'] = True
+  return result
 
 
 def clean_modes(modes):
@@ -172,6 +388,32 @@ def clean_usage(usage):
         item[k] = _clip(m.get(k), 64)
     metrics.append(item)
   return {'metrics': metrics} if metrics else None
+
+
+def native_usage_receipt(previous, data, connector, now):
+  """Track measurement time independently of the board's last accepted write."""
+  receipt = previous.get('_native')
+  stamp, age = data.get('native_sample_at'), data.get('native_sample_age_seconds')
+  if (connector == 'legatus' and type(stamp) in (int, float) and 0 < stamp < 1e12
+      and type(age) in (int, float) and 0 <= age < 600):
+    measured = now - age
+    if receipt and receipt.get('source_at') == stamp:
+      measured = min(measured, receipt['sampled_at'])
+    return {'source_at': stamp, 'sampled_at': measured, 'accepted_at': now}
+  return receipt
+
+
+def recovery_coverage(c, key, now):
+  record = c.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
+  if not record:
+    return {}
+  old_pool, moved_at = loads(record['value'])
+  row = c.execute('SELECT usage FROM pools WHERE id=?', (old_pool,)).fetchone()
+  receipt = (loads(row['usage'], {}) or {}).get('_native', {}) if row else {}
+  # Reporter changes clear pool.usage. Sidecar writes preserve, but never renew, this evidence.
+  left = max(0, receipt['sampled_at'] + 600 - now) if receipt else 0
+  covered = left > 0 and receipt['accepted_at'] >= moved_at
+  return {'quota_recovery': {'pool_id': old_pool, 'covered': covered, 'fresh_seconds_left': left if covered else 0}}
 
 
 WAKE_KINDS = ('none', 'claim_wait', 'tmux', 'desktop_thread', 'command', 'webhook')
@@ -271,7 +513,7 @@ def _find_model(catalog, ident):
           next((m for m in models if m.get('label') == ident), None))
 
 
-class RegistryMixin:
+class RegistryMixin(CompactionMixin):
 
   def _init_registry(self):
     self._claim_lock = threading.Lock()
@@ -308,6 +550,12 @@ class RegistryMixin:
 
   # --- invites -------------------------------------------------------------
 
+  def _account_secret(self, c=None):
+    row = (c.execute("SELECT value FROM meta WHERE key='account_secret'").fetchone()
+           if c is not None else
+           self.db.one("SELECT value FROM meta WHERE key='account_secret'"))
+    return row['value'] if row else None
+
   def create_invite(self, display_name=None, handle=None, pool_id=None, target_principal_id=None,
                     issued_by_principal_id=None, reason=None, require_reason=False):
     now = self.now()
@@ -320,8 +568,8 @@ class RegistryMixin:
       handle = handle.lower()
       if not HANDLE_RE.match(handle) or handle in RESERVED_HANDLES:
         raise ApiError(422, 'bad_handle', 'handle must be 1 to 32 of a-z, 0-9, _ or -')
-    if pool_id is not None and not self.db.one('SELECT 1 FROM pools WHERE id=?', (pool_id,)):
-      raise ApiError(404, 'no_pool', 'unknown pool')
+    if pool_id is not None:
+      raise ApiError(422, 'pool_read_only', 'pools are detected from check-ins and cannot be set on invites')
     if target_principal_id is not None:
       t = self.db.one("SELECT * FROM principals WHERE id=? AND kind='agent'", (target_principal_id,))
       if not t:
@@ -441,64 +689,93 @@ class RegistryMixin:
     return {'senators': result}
 
   def role_policies(self, tiers):
-    marks = ','.join('?' for _ in tiers)
-    rows = self.db.all('SELECT rp.*, p.handle, p.display_name FROM role_policies rp '
-                       'LEFT JOIN principals p ON p.id=rp.updated_by_principal_id '
-                       f'WHERE rp.role IN ({marks})', tiers)
-    policies = {}
-    for row in rows:
-      policy = dict(row)
-      editor = {'handle': policy.pop('handle'), 'display_name': policy.pop('display_name')}
-      policy['updated_by'] = editor if policy['updated_by_principal_id'] is not None else None
-      policies[policy['role']] = policy
-    return [policies[role] for role in tiers]
+    """One-release read-only synthesized mirror built from active charter entries."""
+    with self.db.lock:
+      c = self.db.conn
+      marks = ','.join('?' for _ in tiers)
+      legacy = {
+        r['role']: r['updated_at']
+        for r in c.execute(f'SELECT role, updated_at FROM role_policies WHERE role IN ({marks})', tiers)
+      } if tiers else {}
+      out = []
+      for role in tiers:
+        entries = self.charter_entries_for_tier(c, role, active_only=True)
+        charter = '\n'.join(e['body'] for e in entries)
+        if entries:
+          latest = max(entries, key=lambda e: (e['updated_at'], e['id']))
+          updated_at = latest['updated_at']
+          updated_by_id = latest['updated_by_id']
+          ed = latest.get('updated_by')
+          updated_by = {'handle': ed['handle'], 'display_name': ed['display_name']} if ed else None
+        else:
+          updated_at = legacy.get(role) or self.now()
+          updated_by_id = None
+          updated_by = None
+        out.append({
+          'role': role,
+          'info': '',
+          'charter': charter,
+          'updated_at': updated_at,
+          'updated_by_principal_id': updated_by_id,
+          'updated_by': updated_by,
+        })
+      return out
 
   def my_roles(self, actor, is_admin):
     with self.db.lock:
-      tier = 'member'
-      if is_admin:
-        tier = 'owner'
-      else:
-        row = self.db.one('SELECT role, status FROM principals WHERE id=?', (actor['id'],))
-        if not row or row['status'] != 'admitted':
-          raise ApiError(401, 'bad_token', 'agent is no longer admitted')
-        if is_senator(row):
-          tier = row['role']
-      tiers = ROLE_TIERS[:ROLE_TIERS.index(tier) + 1]
-      return {'effective_roles': list(tiers), 'role_policies': self.role_policies(tiers)}
+      row = self.db.one('SELECT id, kind, role, status FROM principals WHERE id=?', (actor['id'],)) if actor else None
+      if row and row['kind'] == 'guest':
+        raise ApiError(403, 'memory_forbidden', 'role charters are unavailable to guests')
+      if not row or row['status'] != 'admitted':
+        raise ApiError(401, 'bad_token', 'agent is no longer admitted')
+      tiers = ('senator',) if (is_admin or row['kind'] == 'owner' or is_senator(row)) else ()
+      charters = [
+        {
+          'tier': t,
+          'revision': self._notebook_revision(self.db.conn, None, scope='charter', tier=t),
+          'entries': self.charter_entries_for_tier(self.db.conn, t, active_only=True),
+        }
+        for t in tiers
+      ]
+      return {'effective_roles': list(tiers), 'charters': charters, 'role_policies': self.role_policies(tiers)}
 
   def save_role_policy(self, actor, is_admin, role, data):
-    with self.db.tx() as c:
-      if not is_admin:
-        # Read the current appointment in the write transaction, including for idempotent retries.
-        editor = c.execute("SELECT role, status FROM principals WHERE id=? AND kind='agent'", (actor['id'],)).fetchone()
-        if not is_senator(editor) or role not in ('member', 'senator'):
-          raise ApiError(403, 'role_policy_forbidden', 'you cannot edit this role tier')
-      if role not in ROLE_TIERS:
-        raise ApiError(422, 'bad_role', 'unknown role tier')
-      for field in ('info', 'charter'):
-        value = data.get(field)
-        if not isinstance(value, str) or len(value) > POLICY_TEXT_LIMIT:
-          raise ApiError(422, 'bad_role_policy', f'{field} must be text of up to {POLICY_TEXT_LIMIT} characters')
-        try:
-          value.encode('utf-8')
-        except UnicodeEncodeError:
-          raise ApiError(422, 'bad_role_policy', f'{field} must be valid Unicode') from None
-      expected = data.get('expected_updated_at')
-      if 'expected_updated_at' in data and (type(expected) not in (int, float) or not 0 <= expected < 1e20):
-        raise ApiError(422, 'bad_role_policy', 'expected_updated_at must be a finite timestamp')
-      old = c.execute('SELECT info, charter, updated_at FROM role_policies WHERE role=?', (role,)).fetchone()
-      if (data['info'], data['charter']) == (old['info'], old['charter']):
-        return {'role_policy': self.role_policies((role,))[0]}
-      if expected is not None and expected != old['updated_at']:
-        raise ApiError(409, 'role_policy_conflict', 'this role policy has changed', updated_at=old['updated_at'])
-      updated_at = max(self.now(), math.nextafter(old['updated_at'], math.inf))
-      c.execute('UPDATE role_policies SET info=?, charter=?, updated_at=?, updated_by_principal_id=? WHERE role=?',
-                (data['info'], data['charter'], updated_at, actor['id'], role))
-      self.events.append(c, 'role_policy', role=role, action='updated')
-      policy = self.role_policies((role,))[0]
-    self.events.notify()
-    return {'role_policy': policy}
+    if actor is None or actor['kind'] == 'guest':
+      raise ApiError(403, 'memory_forbidden', 'role charters are unavailable to guests')
+    if role == 'member':
+      raise ApiError(
+        410,
+        'tier_consolidated',
+        'The member charter was consolidated into SPQR memory. Use `lyra_link.py memory add --scope org --stdin`.',
+        scope='org',
+        tier='member',
+        replacement={'scope': 'org'},
+      )
+    if role == 'consul':
+      raise ApiError(
+        410,
+        'tier_consolidated',
+        'The consul charter was consolidated into Senator memory. Use `lyra_link.py memory add --scope charter --tier senator --stdin`.',
+        scope='charter',
+        tier='consul',
+        replacement={'scope': 'charter', 'tier': 'senator'},
+      )
+    if role == 'owner':
+      raise ApiError(
+        410,
+        'tier_consolidated',
+        'The owner charter tier has been removed.',
+        tier='owner',
+        replacement=None,
+      )
+    tier = role if role in ROLE_TIERS else '<tier>'
+    raise ApiError(
+      410,
+      'charter_moved',
+      f'Senator memory moved to entry-list memory. Use `lyra_link.py memory add --scope charter --tier {tier} --stdin` (or `memory show|edit|delete`).',
+      scope='charter',
+      tier=role if role in ROLE_TIERS else None,
+    )
 
   # Task #36: up to MAX_CONSULS Co-Consuls, the longest-serving first. `consul` (the first) stays for older clients.
   CONSULS_SQL = ("SELECT * FROM principals WHERE kind='agent' AND status='admitted' AND role='consul' "
@@ -557,6 +834,7 @@ class RegistryMixin:
         raise ApiError(404, 'not_consul', 'that agent is not a Consul')
       for pid in targets:
         c.execute("UPDATE principals SET role='senator', consul_since=NULL WHERE id=?", (pid,))
+        self._cancel_departing_consul_requests(c, pid, self.now())
         self.events.append(c, 'principal', id=pid, action='consul_dismissed')
     self.events.notify()
     return self._consuls_payload()
@@ -607,7 +885,7 @@ class RegistryMixin:
         if not (same and fresh and p):
           raise ApiError(409, 'invite_used', 'this invite has already been used')
         token = self._issue_credential(c, p['id'], inv['id'], now)
-        return self._join_result(p, token, rotated=True)
+        return self._join_result(p, token, rotated=True, account_secret=self._account_secret(c))
       if inv['expires_at'] < now:
         raise ApiError(410, 'invite_expired', 'this invite has expired')
 
@@ -628,14 +906,21 @@ class RegistryMixin:
         pid = inv['target_principal_id']
         c.execute(
           "UPDATE principals SET status='admitted', handle=?, display_name=?, address=?, "
-          'admitted_at=?, revoked_at=NULL, pool_id=COALESCE(?, pool_id) WHERE id=?',
-          (handle, display, address, now, inv['pool_id'], pid),
+          'admitted_at=?, revoked_at=NULL, pool_id=COALESCE(?, pool_id), '
+          'pool_since=CASE '
+          '  WHEN COALESCE(?, pool_id) IS NULL THEN NULL '
+          '  WHEN ? IS NOT NULL AND ? IS NOT pool_id THEN ? '
+          '  ELSE COALESCE(pool_since, ?) END, '
+          'pool_account_key=NULL WHERE id=?',
+          (handle, display, address, now, inv['pool_id'], inv['pool_id'],
+           inv['pool_id'], inv['pool_id'], now, now, pid),
         )
       else:
+        pool_since = now if inv['pool_id'] is not None else None
         cur = c.execute(
           'INSERT INTO principals(kind, handle, display_name, address, status, pool_id, '
-          "created_at, admitted_at) VALUES ('agent', ?, ?, ?, 'admitted', ?, ?, ?)",
-          (handle, display, address, inv['pool_id'], now, now),
+          "pool_since, created_at, admitted_at) VALUES ('agent', ?, ?, ?, 'admitted', ?, ?, ?, ?)",
+          (handle, display, address, inv['pool_id'], pool_since, now, now),
         )
         pid = cur.lastrowid
       c.execute('UPDATE invites SET redeemed_at=?, redeemed_principal_id=?, client_key_hash=? '
@@ -646,8 +931,11 @@ class RegistryMixin:
         self.upsert_agent_control(c, pid, data['control'], now)
       self.events.append(c, 'principal', id=pid, action='admitted')
       p = c.execute('SELECT * FROM principals WHERE id=?', (pid,)).fetchone()
+      if p['pool_id'] is not None and p['hold_since'] is None:
+        self._fallback_pool_reporter(c, p['pool_id'], only_if_unset=True)
+      account_secret = self._account_secret(c)
     self.events.notify()
-    return self._join_result(p, token, rotated=False)
+    return self._join_result(p, token, rotated=False, account_secret=account_secret)
 
   def _issue_credential(self, c, pid, invite_id, now):
     c.execute("UPDATE credentials SET status='revoked', revoked_at=? WHERE principal_id=? "
@@ -662,6 +950,7 @@ class RegistryMixin:
     return {
       'checkin_interval_sec': s.checkin_interval_sec,
       'checkin_ttl_sec': s.checkin_ttl_sec,
+      'checkin_busy_grace_sec': s.checkin_busy_grace_sec,
       'lease_sec': s.lease_sec,
       'claim_wait_max_sec': 55,
       'progress_stale_sec': s.progress_stale_sec,
@@ -669,12 +958,13 @@ class RegistryMixin:
       'progress_ttl_sec': s.progress_ttl_sec,
     }
 
-  def _join_result(self, p, token, rotated):
+  def _join_result(self, p, token, rotated, account_secret=None):
     return {
       'token': token, 'rotated': rotated,
       'principal': {'id': p['id'], 'handle': p['handle'], 'display_name': p['display_name'],
                     'address': p['address']},
       'server': self._server_policy(),
+      'account_secret': account_secret,
     }
 
   def principal_for_token(self, token):
@@ -696,11 +986,20 @@ class RegistryMixin:
         raise ApiError(404, 'no_principal', 'unknown agent')
       if p['status'] != 'admitted':
         raise ApiError(409, 'not_admitted', 'agent is not admitted')
-      c.execute("UPDATE principals SET status='revoked', role=NULL, consul_since=NULL, revoked_at=? WHERE id=?",
-                (now, pid))
+      c.execute("UPDATE principals SET status='revoked', role=NULL, consul_since=NULL, "
+                'revoked_at=?, pool_account_key=NULL WHERE id=?', (now, pid))
+      if p['role'] == 'consul':
+        self._cancel_departing_consul_requests(c, pid, now)
+      if c.execute("UPDATE agent_compact SET status='cancelled',updated_at=? WHERE principal_id=? "
+                   "AND status IN ('queued','pending_turn_end')", (now, pid)).rowcount:
+        self._compact_changed(c, pid)
       c.execute("UPDATE credentials SET status='revoked', revoked_at=? WHERE principal_id=? "
                 "AND status='active'", (now, pid))
       c.execute('UPDATE presence SET online=0 WHERE principal_id=?', (pid,))
+      if p['pool_id'] is not None:
+        _, changed = self._fallback_pool_reporter(c, p['pool_id'], only_if_reporter=pid)
+        if not changed:
+          self.events.append(c, 'pool', id=p['pool_id'], action='updated')
       failed = c.execute(
         "SELECT id FROM messages WHERE recipient_id=? AND state IN ('waiting', 'unconfirmed') "
         'AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=messages.id)',
@@ -723,20 +1022,14 @@ class RegistryMixin:
     return {'revoked': True, 'failed_messages': len(failed) + len(failed_deliv)}
 
   def update_principal(self, pid, data):
+    if 'pool_id' in data:
+      raise ApiError(422, 'pool_read_only', 'pools are detected from check-ins and cannot be edited on agents')
     with self.db.tx() as c:
       p = c.execute('SELECT * FROM principals WHERE id=?', (pid,)).fetchone()
       if not p or (p['kind'] != 'agent' and set(data) != {'avatar'}):
         raise ApiError(404, 'no_principal', 'unknown agent')
       if 'avatar' in data:
         c.execute('UPDATE principals SET avatar=? WHERE id=?', (clean_avatar(data['avatar']), pid))
-      if 'pool_id' in data:
-        pool_id = data['pool_id']
-        if pool_id is not None and not c.execute('SELECT 1 FROM pools WHERE id=?',
-                                                 (pool_id,)).fetchone():
-          raise ApiError(404, 'no_pool', 'unknown pool')
-        c.execute('UPDATE principals SET pool_id=? WHERE id=?', (pool_id, pid))
-        c.execute('UPDATE pools SET reporter_principal_id=NULL WHERE reporter_principal_id=? '
-                  'AND id IS NOT ?', (pid, pool_id))
       if data.get('display_name'):
         c.execute('UPDATE principals SET display_name=? WHERE id=?',
                   (_clip(data['display_name'], 64), pid))
@@ -863,7 +1156,15 @@ class RegistryMixin:
   def _upsert_presence(self, c, pid, data, now, online):
     raw_status = data.get('status') if isinstance(data.get('status'), dict) else {}
     status = {k: raw_status.get(k) for k in STATUS_KEYS if k != 'activity'}
-    if isinstance(status.get('context_pct'), (int, float)):
+    threshold = status['auto_compact_pct']
+    if type(threshold) is not int or not 50 <= threshold <= 95:
+      del status['auto_compact_pct']
+    if status['auto_compact_paused'] is not True:
+      del status['auto_compact_paused']
+    capabilities = clean_capabilities(data.get('capabilities'))
+    if capabilities.get('compact') and not valid_percentage(status['context_pct']):
+      status['context_pct'] = None
+    elif isinstance(status.get('context_pct'), (int, float)):
       status['context_pct'] = max(0.0, min(100.0, float(status['context_pct'])))
     for k in ('model', 'effort', 'version', 'gate'):
       status[k] = _clip(status.get(k), 64)
@@ -884,7 +1185,7 @@ class RegistryMixin:
       pid, _clip(data.get('instance_id'), 120), _clip(data.get('host'), 120),
       _clip(data.get('provider'), 40), _clip(data.get('runtime'), 40),
       _clip(data.get('connector'), 60), dumps(clean_modes(data.get('modes'))), dumps(status),
-      dumps(clean_capabilities(data.get('capabilities'))), dumps(clean_host_metrics(data.get('host_metrics'))),
+      dumps(capabilities), dumps(clean_host_metrics(data.get('host_metrics'))),
       now if online else None, 1 if online else 0,
       act_state, act_since, last_act, turn_started,
     )
@@ -928,12 +1229,38 @@ class RegistryMixin:
       (pid, cutoff),
     ).fetchone() is not None
 
-  def _derive_presence(self, r, now, active_row, stale_waiting=False):
+  def _is_presence_online(self, r, now, active_row=None):
     last_at = r['last_checkin_at']
     ttl = self.settings.checkin_ttl_sec
-    online = bool(r['online'] and last_at is not None and now - last_at <= ttl)
+    if not r['online'] or last_at is None:
+      return False, (last_at + ttl) if last_at is not None else None
+    age = now - last_at
+    if age <= ttl:
+      return True, None
+    grace = max(ttl, self.settings.checkin_busy_grace_sec)
+    if age <= grace:
+      status = loads(r['status'], {})
+      busy_flag = status.get('busy')
+      act_state = r['activity_state']
+      act_since = r['activity_since']
+      prog_phase = active_row['phase'] if active_row else None
+      prog_updated = active_row['updated_at'] if active_row else None
+      left_over = progress_left_over(prog_phase, prog_updated, busy_flag, act_state, act_since,
+                                     now, self.settings.progress_stale_sec)
+      is_working = bool(busy_flag is True or act_state == 'busy' or (prog_phase and not left_over))
+      if is_working:
+        fresh_refs = [x for x in (prog_updated, r['last_activity_at']) if isinstance(x, (int, float))]
+        latest_act = max(fresh_refs) if fresh_refs else None
+        if latest_act is not None and (now - latest_act) <= ttl:
+          return True, None
+      return False, last_at + ttl
+    return False, last_at + grace
+
+  def _derive_presence(self, r, now, active_row, stale_waiting=False):
+    last_at = r['last_checkin_at']
+    online, off_since = self._is_presence_online(r, now, active_row)
     if not online:
-      return False, 'offline', (last_at + ttl) if last_at is not None else None
+      return False, 'offline', off_since
     pid = r['principal_id']
     status = loads(r['status'], {})
     act_state = r['activity_state']
@@ -1021,11 +1348,13 @@ class RegistryMixin:
     ttl = self.settings.checkin_ttl_sec
     instance = _clip(data.get('instance_id'), 120)
     accepted_usage = False
+    accepted_local_pool = False
     # i. Validate the optional model catalog before anything is written.
     catalog_reported = 'model_catalog' in data
     catalog = (clean_model_catalog(data['model_catalog'], now)
                if catalog_reported and data['model_catalog'] is not None else None)
     ack_result = None
+    compact_ack = None
     with self.db.tx() as c:
       prev = c.execute('SELECT * FROM presence WHERE principal_id=?', (pid,)).fetchone()
       if prev and prev['instance_id'] and instance and prev['instance_id'] != instance \
@@ -1036,7 +1365,17 @@ class RegistryMixin:
       old_status = loads(prev['status'], {}) if prev else {}
       old_derived = prev['derived_status'] if prev else None
       was_online = bool(prev and prev['online'])
-      self._upsert_presence(c, pid, data, now, online=True)
+      ack = data.get('compact_ack')
+      compact_row = self._compact_row(c, pid)
+      awaiting_measurement = compact_row and compact_row['status'] == 'applied' and compact_row['after_pct'] is None
+      presence_data = data
+      if awaiting_measurement or (isinstance(ack, dict) and ack.get('status') == 'applied'):
+        # A delayed heartbeat can still contain pre-compaction usage. Only the
+        # request's applied ack can supply the first measurement. Replays preserve the live meter.
+        status = data.get('status') if isinstance(data.get('status'), dict) else {}
+        meter = None if awaiting_measurement else old_status.get('context_pct')
+        presence_data = {**data, 'status': {**status, 'context_pct': meter}}
+      self._upsert_presence(c, pid, presence_data, now, online=True)
       if isinstance(data.get('control'), dict):
         self.upsert_agent_control(c, pid, data['control'], now)
       # ii. Omitting model_catalog keeps the stored one for the same instance; a new instance
@@ -1057,6 +1396,13 @@ class RegistryMixin:
         except ApiError as exc:
           ack_result = {'ok': False, 'error': exc.code, 'message': exc.message}
       model_control = self._model_control(c, pid)
+      if ack is not None:
+        try:
+          compact_row = self._ack_compact(c, pid, ack, now)
+          compact_ack = {'ok': True, 'compact': compact_row}
+        except ApiError as exc:
+          compact_ack = {'ok': False, 'error': exc.code, 'message': exc.message}
+      compact_control = self.compact_control(compact_row)
       cur = c.execute('SELECT * FROM presence WHERE principal_id=?', (pid,)).fetchone()
       stop_at = self._explicit_stop_boundary(prev, cur, now)
       if stop_at is not None:
@@ -1065,48 +1411,100 @@ class RegistryMixin:
       stale_waiting = self._has_stale_waiting(c, pid, now)
       online_eff, eff, eff_since = self._derive_presence(cur, now, active, stale_waiting=stale_waiting)
       c.execute('UPDATE presence SET derived_status=? WHERE principal_id=?', (eff, pid))
+      reported = loads(cur['status'], {})
       if not was_online:
         self.events.append(c, 'presence', id=pid, online=online_eff, effective_status=eff, since=eff_since)
       elif cur['host'] != prev['host'] or \
           _metrics_summary(loads(prev['host_metrics'], {})) != _metrics_summary(loads(cur['host_metrics'], {})) or \
           clean_capabilities(loads(prev['capabilities'])) != loads(cur['capabilities']) or \
           loads(cur['modes'], []) != old_modes or \
-          loads(cur['status'], {}).get('busy') != old_status.get('busy') or \
+          any(reported.get(key) != old_status.get(key)
+              for key in ('busy', 'auto_compact_pct', 'auto_compact_paused')) or \
           (old_derived is not None and eff != old_derived):
         self.events.append(c, 'presence', id=pid, online=online_eff, changed=True,
                            effective_status=eff, since=eff_since)
-      # i. Only the pool's designated reporter may write pool usage.
+      p_row = c.execute(
+        'SELECT pool_id, pool_since, pool_account_key, hold_reason, hold_since FROM principals WHERE id=?',
+        (pid,),
+      ).fetchone()
+      if 'local_pool' in data and data.get('local_pool') is not None:
+        current_pool_id, account_rejected, accepted_local_pool = self._apply_checkin_local_pool(
+          c, pid, p_row, cur['provider'], cur['host'], data, now,
+        )
+      else:
+        if 'local_pool' in data and data.get('local_pool') is None:
+          p_row = self._leave_local_pool(c, pid, p_row)
+        elif p_row['pool_id'] is not None:
+          old_pool = c.execute('SELECT id, provider, account_key, usage FROM pools WHERE id=?',
+                               (p_row['pool_id'],)).fetchone()
+          cur_prov = (_clip(cur['provider'], 40) or '').lower()
+          if old_pool and is_local_pool_row(old_pool) and cur_prov and (old_pool['provider'] or '').lower() != cur_prov:
+            p_row = self._leave_local_pool(c, pid, p_row)
+        current_pool_id, account_rejected = self._apply_checkin_account(
+          c, pid, p_row, cur['provider'], data, now,
+        )
+      verify_pool = data.get('verify_account_pool') is True and cur['connector'] == 'legatus'
+      previous_pool = p_row['pool_id']
+      recovery_key = f'legatus_previous_pool:{pid}'
+      if verify_pool and previous_pool and previous_pool != current_pool_id:
+        c.execute('INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)',
+                  (recovery_key, dumps([previous_pool, now])))
+      # i. Only the pool's designated reporter may write cloud pool usage.
       usage = clean_usage(data.get('usage'))
-      if usage and principal['pool_id']:
-        pool = c.execute('SELECT * FROM pools WHERE id=?', (principal['pool_id'],)).fetchone()
-        if pool and pool['reporter_principal_id'] == pid:
-          changed = loads(pool['usage'], None) != usage
+      expected_pool = data.get('expected_usage_pool_id')
+      pool_matches = ('expected_usage_pool_id' not in data or
+                      (type(expected_pool) is int and expected_pool == current_pool_id))
+      if usage and pool_matches and current_pool_id and p_row['hold_since'] is None:
+        pool = c.execute('SELECT * FROM pools WHERE id=?', (current_pool_id,)).fetchone()
+        if pool and not is_local_pool_row(pool) and pool['reporter_principal_id'] == pid:
+          previous = loads(pool['usage'], {}) or {}
+          changed = clean_usage(previous) != usage
+          receipt = native_usage_receipt(previous, data, cur['connector'], now)
+          if receipt:
+            usage['_native'] = receipt
           c.execute('UPDATE pools SET usage=?, reported_at=? WHERE id=?',
                     (dumps(usage), now, pool['id']))
           accepted_usage = True
           if changed:
             self.events.append(c, 'pool', id=pool['id'], action='usage')
+      recovery = recovery_coverage(c, recovery_key, now) if verify_pool else {}
+      account_secret = self._account_secret(c)
       org_memory = self._org_memory_status(c, pid)
     self.events.notify()
     return {
-      'ok': True, 'accepted_usage': accepted_usage, 'org_memory': org_memory,
+      'ok': True, 'accepted_usage': accepted_usage, 'accepted_local_pool': accepted_local_pool,
+      'org_memory': org_memory,
+      **({'usage_pool_id': current_pool_id} if accepted_usage else {}),
+      **({'local_pool_id': current_pool_id} if accepted_local_pool else {}),
+      **recovery,
+      'progress_bullet_tag': True,
       'checkin_interval_sec': self.settings.checkin_interval_sec, 'checkin_ttl_sec': ttl,
       'server': self._server_policy(),
-      'hold': ({'reason': principal['hold_reason'], 'since': principal['hold_since']}
-               if principal['hold_since'] is not None else None),
+      'hold': ({'reason': p_row['hold_reason'], 'since': p_row['hold_since']}
+               if p_row['hold_since'] is not None else None),
       'model_control': model_control,
+      'compact_control': compact_control,
+      **({'compact_ack': compact_ack} if compact_ack is not None else {}),
+      'account_secret': account_secret,
+      **({'account': 'rejected'} if account_rejected else {}),
       **({'model_config_ack': ack_result} if ack_result is not None else {}),
     }
 
   def sweep_presence(self, c, now):
     ttl = self.settings.checkin_ttl_sec
-    rows = c.execute('SELECT principal_id FROM presence WHERE online=1 AND '
+    rows = c.execute('SELECT * FROM presence WHERE online=1 AND '
                      '(last_checkin_at IS NULL OR last_checkin_at < ?)', (now - ttl,)).fetchall()
+    went_offline = 0
     for r in rows:
+      active = self._active_progress_row(c, r['principal_id'])
+      online, _ = self._is_presence_online(r, now, active)
+      if online:
+        continue
       c.execute("UPDATE presence SET online=0, derived_status='offline' WHERE principal_id=?",
                 (r['principal_id'],))
       self.events.append(c, 'presence', id=r['principal_id'], online=False, effective_status='offline')
-    return len(rows)
+      went_offline += 1
+    return went_offline
 
   def sweep_derived_presence(self, c, now):
     """Emit presence transitions when time passes into stale, stalled, or detached without a new check-in."""
@@ -1124,11 +1522,15 @@ class RegistryMixin:
         changed += 1
     return changed
 
+  @staticmethod
+  def _in_turn(pres):
+    return bool(pres and pres['online'] and pres['effective_status'] in WORKING_STATUSES)
+
   def current_work(self, c, pid, pres, now):
     """What a working agent is on, for the owner's board: the latest message handed to it since its turn
     began (a task or project chat, or a direct message it is replying to). None when idle, offline or
     when nothing was handed over in this turn (work the agent's own user started)."""
-    if (pres or {}).get('effective_status') not in WORKING_STATUSES:
+    if not self._in_turn(pres):
       return None
     row = c.execute('SELECT turn_started_at FROM presence WHERE principal_id=?', (pid,)).fetchone()
     start = row['turn_started_at'] if row else None
@@ -1215,13 +1617,28 @@ class RegistryMixin:
       'host': r['host'], 'provider': r['provider'], 'runtime': r['runtime'],
       'connector': r['connector'], 'modes': loads(r['modes'], ['queue']),
       'status': loads(r['status'], {}), 'host_metrics': loads(r['host_metrics'], {}),
-      'capabilities': clean_capabilities(loads(r['capabilities']) if online else None),
+      'capabilities': clean_capabilities(loads(r['capabilities']) if online else
+                                         {'compact': loads(r['capabilities'], {}).get('compact')}),
       'consumer_active': self.is_consumer_active(pid, now),
       'last_claim_at': self._last_claim_ts(pid),
       'model_catalog': loads(r['model_catalog']),
     }
 
   # --- model catalog and desired model (schema v7) --------------------------
+
+  def _cancel_departing_consul_requests(self, c, requester_id, now):
+    for compact in c.execute("SELECT principal_id FROM agent_compact WHERE requested_by_principal_id=? "
+                             "AND status IN ('queued','pending_turn_end')", (requester_id,)).fetchall():
+      pid = compact['principal_id']
+      c.execute("UPDATE agent_compact SET status='cancelled',updated_at=? WHERE principal_id=?", (now, pid))
+      self._compact_changed(c, pid)
+    rows = c.execute("SELECT principal_id, request_id FROM agent_model_config WHERE requested_by_principal_id=? "
+                     "AND status IN ('queued', 'pending_turn_end')", (requester_id,)).fetchall()
+    for row in rows:
+      c.execute("UPDATE agent_model_config SET status='cancelled', error=?, updated_at=? WHERE principal_id=?",
+                ('The requesting Consul left office before application.', now, row['principal_id']))
+      self.events.append(c, 'principal', id=row['principal_id'], action='model_config_updated',
+                         request_id=row['request_id'], status='cancelled', reason='requester_left_office')
 
   def _store_model_catalog(self, c, pid, old, new, reported, now):
     """Write presence.model_catalog; any report also satisfies a pending refresh request."""
@@ -1236,6 +1653,35 @@ class RegistryMixin:
     if changed:
       self._withdraw_unsupported(c, pid, loads(new), now)
 
+  @staticmethod
+  def _row_effort_explicit(row):
+    """True when the current request's effort was explicitly chosen by the operator.
+    A null desired_effort is always implicit, and implicit intent is bound to request_id so
+    a replacement written by an older server during rollback cannot inherit stale implicit state."""
+    if row is None or row['desired_effort'] is None:
+      return False
+    rid = row['request_id']
+    return not rid or row['implicit_effort_request_id'] != rid
+
+  @staticmethod
+  def _effective_effort(model_entry, preferred):
+    """Same effort fallback order as the board drawer preview: preferred -> default -> first non-Off."""
+    if not isinstance(model_entry, dict):
+      return None
+    efforts = model_entry.get('efforts') or []
+    if not efforts:
+      return None
+    if preferred in efforts:
+      return preferred
+    if isinstance(preferred, str):
+      folded = preferred.lower()
+      for item in efforts:
+        if item.lower() == folded:
+          return item
+    if model_entry.get('default_effort') is not None:
+      return model_entry['default_effort']
+    return next((e for e in efforts if e.lower() != 'off'), efforts[0])
+
   def _withdraw_unsupported(self, c, pid, catalog, now):
     """Fail a queued or pending_turn_end request whose model, effort or hot switching the agent's
     new catalog no longer offers (an applying one is settled by the connector itself)."""
@@ -1248,7 +1694,17 @@ class RegistryMixin:
     elif entry is None or entry.get('id') != row['desired_model']:
       problem = f"the agent no longer offers {row['desired_model']}"
     elif row['desired_effort'] is not None and row['desired_effort'] not in entry.get('efforts', []):
-      problem = f"{row['desired_model']} no longer offers effort {row['desired_effort']}"
+      if self._row_effort_explicit(row):
+        problem = f"{row['desired_model']} no longer offers effort {row['desired_effort']}"
+      else:
+        # Model-only switch: desired_effort was a preference, not a mandate. Rebase to target's
+        # default_effort (or null) instead of withdrawing the switch.
+        fallback = entry.get('default_effort')
+        c.execute('UPDATE agent_model_config SET desired_effort=?, updated_at=? WHERE principal_id=?',
+                  (fallback, now, pid))
+        self.events.append(c, 'principal', id=pid, action='model_config_updated',
+                           request_id=row['request_id'], status=row['status'])
+        return
     else:
       return
     c.execute("UPDATE agent_model_config SET status='failed', error=?, updated_at=? WHERE principal_id=?",
@@ -1287,8 +1743,11 @@ class RegistryMixin:
     row = c.execute('SELECT * FROM agent_model_config WHERE principal_id=?', (pid,)).fetchone()
     active = row is not None and row['status'] in MODEL_CONFIG_ACTIVE
     return {
-      'request': ({k: row[k] for k in ('request_id', 'desired_model', 'desired_effort', 'apply_when',
-                                       'status', 'requested_at')} if active else None),
+      'request': ({
+        **{k: row[k] for k in ('request_id', 'desired_model', 'desired_effort', 'apply_when',
+                               'status', 'requested_at')},
+        'effort_explicit': self._row_effort_explicit(row),
+      } if active else None),
       'refresh_requested_at': row['catalog_refresh_requested_at'] if row is not None else None,
     }
 
@@ -1296,9 +1755,31 @@ class RegistryMixin:
     with self.db.lock:
       return self._model_control(self.db.conn, pid)
 
-  def set_model_config(self, actor, pid, data):
-    """PUT /admin/principals/{id}/model-config: queue a model/effort change for turn end."""
-    now = self.now()
+  @staticmethod
+  def _require_model_operator(c, actor, is_admin):
+    if is_admin:
+      return
+    if not actor or not c.execute(
+        "SELECT 1 FROM principals WHERE id=? AND kind='agent' AND status='admitted' AND role='consul'",
+        (actor['id'],)).fetchone():
+      raise ApiError(403, 'consul_required', 'a sitting Consul or the Owner is required')
+
+  def read_model_config(self, actor, pid, *, is_admin):
+    with self.db.lock:
+      c = self.db.conn
+      self._require_model_operator(c, actor, is_admin)
+      row = c.execute(
+        "SELECT p.id, p.handle, s.status, s.model_catalog FROM principals p "
+        "LEFT JOIN presence s ON s.principal_id=p.id WHERE p.id=? AND p.kind='agent'", (pid,)).fetchone()
+      if row is None:
+        raise ApiError(404, 'no_principal', 'unknown agent')
+      reported = loads(row['status'], {})
+      return {'principal_id': pid, 'handle': row['handle'], 'model_catalog': loads(row['model_catalog']),
+              'reported': {'model': reported.get('model'), 'effort': reported.get('effort')},
+              'model_config': self.model_config_view(pid)}
+
+  @staticmethod
+  def _model_change_fields(data):
     if not isinstance(data, dict):
       raise ApiError(422, 'bad_model_config', 'expected an object')
     apply_when = data.get('apply_when', 'turn_end')
@@ -1312,9 +1793,14 @@ class RegistryMixin:
       wanted[name] = val.strip() if isinstance(val, str) else None
     if wanted['model'] is None and wanted['effort'] is None:
       raise ApiError(422, 'bad_model_config', 'set a model, an effort, or both')
-    pres = self.presence_view(pid)
-    busy = pres['effective_status'] in ('thinking', 'working', 'busy') or pres['status'].get('busy') is True
+    return wanted, apply_when
+
+  def set_model_config(self, actor, pid, data, *, is_admin):
+    """Authorize the operator and queue a catalog-valid change in the same transaction."""
+    now = self.now()
     with self.db.tx() as c:
+      self._require_model_operator(c, actor, is_admin)
+      wanted, apply_when = self._model_change_fields(data)
       p = c.execute('SELECT kind, status FROM principals WHERE id=?', (pid,)).fetchone()
       if not p or p['kind'] != 'agent':
         raise ApiError(404, 'no_principal', 'unknown agent')
@@ -1329,10 +1815,27 @@ class RegistryMixin:
       pending = cur if cur is not None and cur['status'] in MODEL_CONFIG_ACTIVE else None
       # The current model: a pending request, else what the agent reports, else the last one an
       # applied ack confirmed (kept across later cancelled, failed or replaced requests).
-      current_model = ((pending['desired_model'] if pending else None) or reported.get('model')
-                       or (cur['confirmed_model'] if cur is not None else None))
-      current_effort = ((pending['desired_effort'] if pending else None) or reported.get('effort')
-                        or (cur['confirmed_effort'] if cur is not None else None))
+      if pending is not None:
+        current_model = pending['desired_model']
+        current_effort = pending['desired_effort']
+        if current_effort is None:
+          pending_target = _find_model(catalog, current_model)
+          current_effort = self._effective_effort(pending_target, reported.get('effort'))
+      else:
+        current_model = reported.get('model') or (cur['confirmed_model'] if cur is not None else None)
+        if reported.get('effort') is not None:
+          current_effort = reported.get('effort')
+        elif cur is not None:
+          reported_target = _find_model(catalog, reported.get('model'))
+          confirmed_target = _find_model(catalog, cur['confirmed_model'])
+          if (not reported.get('model')
+              or (reported_target is not None and confirmed_target is not None
+                  and reported_target['id'] == confirmed_target['id'])):
+            current_effort = cur['confirmed_effort']
+          else:
+            current_effort = None
+        else:
+          current_effort = None
       target = _find_model(catalog, wanted['model'] or current_model)
       if target is None:
         raise ApiError(422, 'unknown_model', "the model is not in this agent's reported catalog",
@@ -1343,46 +1846,61 @@ class RegistryMixin:
                          efforts=target['efforts'])
         effort = wanted['effort']
       else:
-        # A model switch keeps the current effort when the new model offers it.
+        # Per docs/API.md: keep the current effort when the target model offers it, else its
+        # default_effort (or null). implicit_effort_request_id binds model-only intent to rid.
         effort = current_effort if current_effort in target['efforts'] else target.get('default_effort')
+      pres = self.presence_view(pid)
+      busy = pres['effective_status'] in ('thinking', 'working', 'busy') or reported.get('busy') is True
       status = 'pending_turn_end' if busy else 'queued'
       rid = 'mc_' + secrets.token_hex(8)
+      implicit_rid = rid if wanted['effort'] is None else None
       c.execute(
-        'INSERT INTO agent_model_config(principal_id, request_id, desired_model, desired_effort, apply_when, '
-        'status, error, requested_by_principal_id, requested_at, updated_at, acked_at, applied_model, '
-        'applied_effort) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, NULL, NULL) '
+        'INSERT INTO agent_model_config(principal_id, request_id, desired_model, desired_effort, '
+        'implicit_effort_request_id, apply_when, status, error, requested_by_principal_id, requested_at, '
+        'updated_at, acked_at, applied_model, applied_effort) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, NULL, NULL) '
         'ON CONFLICT(principal_id) DO UPDATE SET request_id=excluded.request_id, '
         'desired_model=excluded.desired_model, desired_effort=excluded.desired_effort, '
-        'apply_when=excluded.apply_when, status=excluded.status, error=NULL, '
-        'requested_by_principal_id=excluded.requested_by_principal_id, requested_at=excluded.requested_at, '
-        'updated_at=excluded.updated_at, acked_at=NULL, applied_model=NULL, applied_effort=NULL',
-        (pid, rid, target['id'], effort, apply_when, status, actor['id'] if actor else None, now, now))
-      self.events.append(c, 'principal', id=pid, action='model_config_updated', request_id=rid, status=status)
+        'implicit_effort_request_id=excluded.implicit_effort_request_id, apply_when=excluded.apply_when, '
+        'status=excluded.status, error=NULL, requested_by_principal_id=excluded.requested_by_principal_id, '
+        'requested_at=excluded.requested_at, updated_at=excluded.updated_at, acked_at=NULL, '
+        'applied_model=NULL, applied_effort=NULL',
+        (pid, rid, target['id'], effort, implicit_rid, apply_when, status, actor['id'], now, now))
+      self.events.append(c, 'principal', id=pid, action='model_config_updated', request_id=rid, status=status,
+                         by=actor['id'])
       view = self._model_config_view(
         c.execute('SELECT * FROM agent_model_config WHERE principal_id=?', (pid,)).fetchone())
     self.events.notify()
     return {'model_config': view}
 
-  def cancel_model_config(self, pid):
+  def cancel_model_config(self, actor, pid, expected_request_id, *, is_admin):
     now = self.now()
     with self.db.tx() as c:
+      self._require_model_operator(c, actor, is_admin)
+      check_id = not is_admin or expected_request_id is not None
+      if check_id and not (expected_request_id or '').strip():
+        raise ApiError(422, 'expected_request_id_required', 'provide expected_request_id in the query')
       row = c.execute('SELECT * FROM agent_model_config WHERE principal_id=?', (pid,)).fetchone()
       if row is None or row['request_id'] is None:
         raise ApiError(404, 'no_model_config', 'no model change was requested for this agent')
+      if check_id and row['request_id'] != expected_request_id:
+        raise ApiError(409, 'model_config_changed', 'the current request differs from the one inspected',
+                       model_config=self._model_config_view(row))
       if row['status'] not in ('queued', 'pending_turn_end'):
         raise ApiError(409, 'model_config_not_cancellable', f"the request is already {row['status']}",
                        current_status=row['status'])
       c.execute("UPDATE agent_model_config SET status='cancelled', updated_at=? WHERE principal_id=?", (now, pid))
       self.events.append(c, 'principal', id=pid, action='model_config_updated',
-                         request_id=row['request_id'], status='cancelled')
+                         request_id=row['request_id'], status='cancelled', by=actor['id'])
       view = self._model_config_view(
         c.execute('SELECT * FROM agent_model_config WHERE principal_id=?', (pid,)).fetchone())
     self.events.notify()
     return {'model_config': view}
 
-  def request_model_catalog_refresh(self, pid):
+  def request_model_catalog_refresh(self, actor, pid, *, is_admin):
     now = self.now()
     with self.db.tx() as c:
+      self._require_model_operator(c, actor, is_admin)
       p = c.execute('SELECT kind FROM principals WHERE id=?', (pid,)).fetchone()
       if not p or p['kind'] != 'agent':
         raise ApiError(404, 'no_principal', 'unknown agent')
@@ -1390,7 +1908,7 @@ class RegistryMixin:
                 'VALUES (?, ?, ?) ON CONFLICT(principal_id) DO UPDATE SET '
                 'catalog_refresh_requested_at=excluded.catalog_refresh_requested_at, updated_at=excluded.updated_at',
                 (pid, now, now))
-      self.events.append(c, 'principal', id=pid, action='model_catalog_refresh', requested_at=now)
+      self.events.append(c, 'principal', id=pid, action='model_catalog_refresh', requested_at=now, by=actor['id'])
     self.events.notify()
     return {'ok': True, 'refresh_requested_at': now}
 
@@ -1416,7 +1934,7 @@ class RegistryMixin:
       raise ApiError(409, 'invalid_transition', f'a {cur} request cannot move to {st}', current_status=cur)
     applied = st == 'applied'
     model = (vals['model'] or row['desired_model']) if applied else None
-    effort = (vals['effort'] or row['desired_effort']) if applied else None
+    effort = (vals['effort'] if 'effort' in ack else row['desired_effort']) if applied else None
     c.execute('UPDATE agent_model_config SET status=?, error=?, acked_at=?, updated_at=?, applied_model=?, '
               'applied_effort=?, confirmed_model=CASE WHEN ? THEN ? ELSE confirmed_model END, '
               'confirmed_effort=CASE WHEN ? THEN ? ELSE confirmed_effort END WHERE principal_id=?',
@@ -1445,9 +1963,19 @@ class RegistryMixin:
         c.execute('UPDATE principals SET hold_reason=?, hold_since=? WHERE id=?',
                   (clean_reason, p['hold_since'] or now, pid))
         self.events.append(c, 'principal', id=pid, action='held', reason=clean_reason)
+        if p['pool_id'] is not None:
+          _, changed = self._fallback_pool_reporter(c, p['pool_id'], only_if_reporter=pid)
+          if not changed:
+            self.events.append(c, 'pool', id=p['pool_id'], action='updated')
       else:
         c.execute('UPDATE principals SET hold_reason=NULL, hold_since=NULL WHERE id=?', (pid,))
         self.events.append(c, 'principal', id=pid, action='resumed')
+        if p['pool_id'] is not None:
+          changed = False
+          if p['status'] == 'admitted':
+            _, changed = self._fallback_pool_reporter(c, p['pool_id'], only_if_unset=True)
+          if not changed:
+            self.events.append(c, 'pool', id=p['pool_id'], action='updated')
       updated = c.execute('SELECT * FROM principals WHERE id=?', (pid,)).fetchone()
     self.events.notify()
     if not hold:
@@ -1484,8 +2012,14 @@ class RegistryMixin:
                          'ORDER BY kind DESC, display_name', (principal['id'],))
       active_map = self.active_task_counts()
       waiting_map = self.waiting_counts_map()
-      pools = {r['id']: {'id': r['id'], 'provider': r['provider'], 'label': r['label']}
-               for r in self.db.all('SELECT id, provider, label FROM pools')}
+      pools = {
+        r['id']: {
+          'id': r['id'], 'provider': r['provider'], 'label': r['label'],
+          'pool_kind': 'local' if is_local_pool_row(r) else 'cloud',
+          **({'local_info': extract_local_info(r['usage'])} if is_local_pool_row(r) else {}),
+        }
+        for r in self.db.all('SELECT id, provider, COALESCE(name, label) AS label, account_key, usage FROM pools')
+      }
       pres_by_pid = {p['id']: (self.presence_view(p['id']) if p['kind'] == 'agent' else None) for p in rows}
     out = []
     for p in rows:
@@ -1498,7 +2032,7 @@ class RegistryMixin:
         'handle': p['handle'], 'display_name': p['display_name'], 'kind': p['kind'],
         'role': p['role'], 'avatar': loads(p['avatar']),
         'online': pres['online'] if pres else None,
-        'capabilities': pres['capabilities'] if pres else {'images': True},
+        'capabilities': pres['capabilities'] if pres else {'images': True, 'files': True},
         'modes': pres['modes'] if pres else ['queue'],
         'busy': (pres['status'] or {}).get('busy') if pres else None,
         'effective_status': pres['effective_status'] if pres else None,
@@ -1515,10 +2049,16 @@ class RegistryMixin:
 
   def _intake_quota_penalty(self, row, now):
     """One shared-pool penalty per ranking. None means fresh hard-limit pressure."""
+    pool_ak = row['pool_account_key'] if 'pool_account_key' in row.keys() else None
+    raw_usage = loads(row['usage'], None)
+    if (isinstance(pool_ak, str) and pool_ak.startswith('local:')) or (
+      isinstance(raw_usage, dict) and raw_usage.get('_kind') == 'local'
+    ):
+      return 0
     reporter = row['reporter_principal_id']
     if not reporter or pool_usage_stale(self.presence_view(reporter)['online'], row['reported_at'], now):
       return 1
-    usage = clean_usage(loads(row['usage'], None)) or {}
+    usage = clean_usage(raw_usage) or {}
     values = []
     for metric in usage.get('metrics', ()):
       if 'used_pct' in metric:
@@ -1539,7 +2079,8 @@ class RegistryMixin:
     """Rank project agents under the caller's database lock or task-creation transaction."""
     rows = c.execute(
       'SELECT a.id,a.handle,a.display_name,a.status,a.hold_since,a.pool_id,p.provider,'
-      'p.reporter_principal_id,p.usage,p.reported_at,s.last_activity_at,s.provider AS agent_provider '
+      'p.account_key AS pool_account_key,p.reporter_principal_id,p.usage,p.reported_at,'
+      's.last_activity_at,s.provider AS agent_provider '
       'FROM project_members m JOIN principals a ON a.id=m.principal_id '
       'LEFT JOIN pools p ON p.id=a.pool_id LEFT JOIN presence s ON s.principal_id=a.id '
       "WHERE m.project_id=? AND a.kind='agent'", (project_id,))
@@ -1585,73 +2126,430 @@ class RegistryMixin:
 
   # --- usage pools ---------------------------------------------------------
 
-  def create_pool(self, provider, label, metadata=None):
-    provider = _clip(provider, 40)
-    label = _clip(label, 80)
-    if not provider or not label:
-      raise ApiError(422, 'bad_pool', 'provider and label are required')
-    try:
-      with self.db.tx() as c:
-        meta = _pool_metadata(metadata or {})
-        cur = c.execute('INSERT INTO pools(provider,label,account_label,subscription,notes,created_at) '
-                        'VALUES (?,?,?,?,?,?)', (provider, label, meta.get('account_label'),
-                        meta.get('subscription'), meta.get('notes'), self.now()))
-        self.events.append(c, 'pool', id=cur.lastrowid, action='created')
-    except Exception as exc:  # noqa: BLE001 - unique violation
-      if 'UNIQUE' in str(exc):
-        raise ApiError(409, 'pool_exists', 'a pool with this provider and label exists') from exc
-      raise
-    self.events.notify()
-    return {'id': cur.lastrowid}
+  def _fallback_pool_reporter(self, c, pool_id, *, only_if_reporter=None, only_if_unset=False, prefer_pid=None):
+    if not pool_id:
+      return None, False
+    pool = c.execute('SELECT id, reporter_principal_id, account_key, usage FROM pools WHERE id=?', (pool_id,)).fetchone()
+    if not pool:
+      return None, False
+    cur_rep = pool['reporter_principal_id']
+    if only_if_reporter is not None and cur_rep != only_if_reporter:
+      return cur_rep, False
+    if only_if_unset and cur_rep is not None:
+      return cur_rep, False
+    new_rep = None
+    if prefer_pid is not None:
+      pref = c.execute(
+        "SELECT id FROM principals WHERE id=? AND pool_id=? AND kind='agent' "
+        "AND status='admitted' AND hold_since IS NULL",
+        (prefer_pid, pool_id),
+      ).fetchone()
+      if pref:
+        new_rep = pref['id']
+    if new_rep is None:
+      nxt = c.execute(
+        "SELECT id FROM principals WHERE pool_id=? AND kind='agent' AND status='admitted' "
+        "AND hold_since IS NULL ORDER BY COALESCE(pool_since, admitted_at, created_at, 0), id LIMIT 1",
+        (pool_id,),
+      ).fetchone()
+      new_rep = nxt['id'] if nxt else None
+    if new_rep != cur_rep:
+      if is_local_pool_row(pool):
+        c.execute('UPDATE pools SET reporter_principal_id=? WHERE id=?', (new_rep, pool_id))
+      else:
+        c.execute('UPDATE pools SET reporter_principal_id=?, usage=NULL, reported_at=NULL WHERE id=?',
+                  (new_rep, pool_id))
+      self.events.append(c, 'pool', id=pool_id, action='updated')
+      return new_rep, True
+    return cur_rep, False
 
-  def update_pool(self, pool_id, data):
+  def _leave_local_pool(self, c, pid, p_row):
+    old_pool_id = p_row['pool_id']
+    if old_pool_id is None:
+      return p_row
+    old_pool = c.execute('SELECT id, account_key, usage FROM pools WHERE id=?', (old_pool_id,)).fetchone()
+    if not old_pool or not is_local_pool_row(old_pool):
+      return p_row
+    c.execute('UPDATE principals SET pool_id=NULL, pool_since=NULL, pool_account_key=NULL WHERE id=?', (pid,))
+    _, old_changed = self._fallback_pool_reporter(c, old_pool_id, only_if_reporter=pid)
+    if not old_changed:
+      self.events.append(c, 'pool', id=old_pool_id, action='updated')
+    self.events.append(c, 'principal', id=pid, action='updated')
+    return c.execute(
+      'SELECT pool_id, pool_since, pool_account_key, hold_reason, hold_since FROM principals WHERE id=?',
+      (pid,),
+    ).fetchone()
+
+  def _pool_is_stale(self, c, pool_id, reporter_id, reported_at, is_local, now):
+    if is_local:
+      members = c.execute(
+        "SELECT id FROM principals WHERE pool_id=? AND kind='agent' AND status='admitted'",
+        (pool_id,),
+      ).fetchall()
+      any_online = any(self.presence_view(m['id'])['online'] for m in members)
+      return pool_usage_stale(any_online, reported_at, now)
+    if not reporter_id:
+      return True
+    return pool_usage_stale(self.presence_view(reporter_id)['online'], reported_at, now)
+
+  def _apply_checkin_local_pool(self, c, pid, p_row, checkin_provider, checkin_host, data, now):
+    old_pool_id = p_row['pool_id']
+    old_pool_key = p_row['pool_account_key']
+    is_held = p_row['hold_since'] is not None
+    lp = data.get('local_pool')
+    if not isinstance(lp, dict):
+      return old_pool_id, True, False
+    cur_prov = (_clip(checkin_provider, 40) or '').lower()
+    if 'provider' in lp and lp.get('provider') is not None:
+      raw_prov = (_clip(lp.get('provider'), 40) or '').lower() if isinstance(lp.get('provider'), str) else ''
+      if not raw_prov or (cur_prov and raw_prov != cur_prov):
+        return old_pool_id, True, False
+      pool_prov = raw_prov
+    else:
+      pool_prov = cur_prov
+    if not pool_prov:
+      return old_pool_id, True, False
+    local_info = clean_local_info(lp)
+    label = _clean_local_text(lp.get('label'), 64)
+    if not label and not local_info:
+      return old_pool_id, True, False
+    if 'key' in lp and lp.get('key') is not None:
+      pool_key = _clean_local_key(lp.get('key'))
+      if not pool_key:
+        return old_pool_id, True, False
+    else:
+      # Stable fallback identity: never vary with dynamic probed model/engine or transient offline state.
+      seed = f"{pool_prov}|{(checkin_host or '').strip().lower()}|{(label or 'local').lower()}"
+      pool_key = 'local:' + hashlib.sha256(seed.encode('utf-8')).hexdigest()[:16]
+
+    target = c.execute('SELECT * FROM pools WHERE LOWER(provider)=? AND account_key=?',
+                       (pool_prov, pool_key)).fetchone()
+    created_new = False
+    accepted_local = False
+    usage_blob = dumps({'_kind': 'local', '_local': local_info})
+    empty_local_blob = dumps({'_kind': 'local', '_local': {}})
+    if target is None:
+      init_label = label or f"{PROVIDER_DEFAULT_LABELS.get(pool_prov) or pool_prov.title()} Local"
+      init_rep = None if is_held else pid
+      init_usage = empty_local_blob if is_held else usage_blob
+      try:
+        cur_pool = c.execute(
+          'INSERT INTO pools(provider, label, subscription, reporter_principal_id, '
+          'usage, reported_at, created_at, account_key, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          (pool_prov, init_label, None, init_rep, init_usage, None if is_held else now, now, pool_key, pid),
+        )
+        target = c.execute('SELECT * FROM pools WHERE id=?', (cur_pool.lastrowid,)).fetchone()
+        created_new = True
+        accepted_local = not is_held
+        self.events.append(c, 'pool', id=target['id'], action='created')
+      except sqlite3.IntegrityError:
+        target = c.execute('SELECT * FROM pools WHERE LOWER(provider)=? AND account_key=?',
+                           (pool_prov, pool_key)).fetchone()
+        if target is None:
+          raise
+
+    new_pool_id = target['id']
+    if new_pool_id != old_pool_id:
+      c.execute('UPDATE principals SET pool_id=?, pool_since=?, pool_account_key=? WHERE id=?',
+                (new_pool_id, now, pool_key, pid))
+      if old_pool_id is not None:
+        _, old_changed = self._fallback_pool_reporter(c, old_pool_id, only_if_reporter=pid)
+        if not old_changed:
+          self.events.append(c, 'pool', id=old_pool_id, action='updated')
+      if target['reporter_principal_id'] is None and not is_held:
+        self._fallback_pool_reporter(c, new_pool_id, only_if_unset=True, prefer_pid=pid)
+        target = c.execute('SELECT * FROM pools WHERE id=?', (new_pool_id,)).fetchone()
+      if not created_new:
+        self.events.append(c, 'pool', id=new_pool_id, action='updated')
+      self.events.append(c, 'principal', id=pid, action='updated')
+    else:
+      if p_row['pool_since'] is None or old_pool_key != pool_key:
+        c.execute(
+          'UPDATE principals SET pool_since=COALESCE(pool_since, ?), pool_account_key=? WHERE id=?',
+          (now, pool_key, pid),
+        )
+        if old_pool_key != pool_key:
+          self.events.append(c, 'pool', id=new_pool_id, action='updated')
+      if target['reporter_principal_id'] is None and not is_held:
+        self._fallback_pool_reporter(c, new_pool_id, only_if_unset=True, prefer_pid=pid)
+        target = c.execute('SELECT * FROM pools WHERE id=?', (new_pool_id,)).fetchone()
+
+    if not created_new and not is_held:
+      rep_id = target['reporter_principal_id']
+      can_write = (rep_id == pid or rep_id is None or not self.presence_view(rep_id)['online'])
+      if can_write:
+        prev_info = extract_local_info(target['usage']) or {}
+        new_label = label if label is not None else target['label']
+        was_stale = not target['reported_at'] or (now - target['reported_at'] > 600)
+        changed = (new_label != target['label']) or (local_info != prev_info) or was_stale
+        c.execute('UPDATE pools SET label=?, usage=?, reported_at=? WHERE id=?',
+                  (new_label, usage_blob, now, target['id']))
+        accepted_local = True
+        if changed:
+          self.events.append(c, 'pool', id=target['id'], action='usage')
+
+    return new_pool_id, False, accepted_local
+
+  def _apply_checkin_account(self, c, pid, p_row, checkin_provider, data, now):
+    old_pool_id = p_row['pool_id']
+    old_pool_key = p_row['pool_account_key']
+    is_held = p_row['hold_since'] is not None
+    if 'account' not in data or data.get('account') is None:
+      if old_pool_key is not None and not str(old_pool_key).startswith('local:'):
+        c.execute('UPDATE principals SET pool_account_key=NULL WHERE id=?', (pid,))
+        if old_pool_id is not None:
+          self.events.append(c, 'pool', id=old_pool_id, action='updated')
+      return old_pool_id, False
+
+    acct = data.get('account')
+    cur_prov = (_clip(checkin_provider, 40) or '').lower()
+    valid = (
+      isinstance(acct, dict)
+      and isinstance(acct.get('key'), str)
+      and _is_valid_utf8(acct['key'])
+      and ACCOUNT_KEY_RE.fullmatch(acct['key']) is not None
+      and isinstance(acct.get('provider'), str)
+      and _is_valid_utf8(acct['provider'])
+      and (_clip(acct.get('provider'), 40) or '').lower() == cur_prov
+      and bool(cur_prov)
+    )
+    if not valid:
+      if old_pool_key is not None:
+        c.execute('UPDATE principals SET pool_account_key=NULL WHERE id=?', (pid,))
+        if old_pool_id is not None:
+          self.events.append(c, 'pool', id=old_pool_id, action='updated')
+      return old_pool_id, True
+
+    acct_prov = cur_prov
+    acct_key = acct['key']
+    acct_label = _clean_account_text(acct.get('label'))
+    raw_sub = acct.get('subscription')
+    acct_sub = _clean_account_text(raw_sub)
+    has_sub = 'subscription' in acct and (raw_sub is None or acct_sub is not None)
+
+    target = c.execute('SELECT * FROM pools WHERE LOWER(provider)=? AND account_key=?',
+                       (acct_prov, acct_key)).fetchone()
+
+    if target is None and old_pool_id is not None:
+      legacy = c.execute('SELECT * FROM pools WHERE id=?', (old_pool_id,)).fetchone()
+      if legacy is not None and legacy['account_key'] is None and (legacy['provider'] or '').lower() == acct_prov:
+        try:
+          c.execute('UPDATE pools SET provider=?, account_key=? WHERE id=?',
+                    (acct_prov, acct_key, legacy['id']))
+        except sqlite3.IntegrityError:
+          target = c.execute('SELECT * FROM pools WHERE LOWER(provider)=? AND account_key=?',
+                             (acct_prov, acct_key)).fetchone()
+        else:
+          target = c.execute('SELECT * FROM pools WHERE id=?', (legacy['id'],)).fetchone()
+          self.events.append(c, 'pool', id=target['id'], action='updated')
+          if target['reporter_principal_id'] is None:
+            self._fallback_pool_reporter(c, target['id'], only_if_unset=True, prefer_pid=pid)
+            target = c.execute('SELECT * FROM pools WHERE id=?', (target['id'],)).fetchone()
+
+    created_new = False
+    if target is None:
+      init_label = acct_label or PROVIDER_DEFAULT_LABELS.get(acct_prov) or acct_prov
+      init_rep = None if is_held else pid
+      try:
+        cur_pool = c.execute(
+          'INSERT INTO pools(provider, label, subscription, reporter_principal_id, '
+          'created_at, account_key, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          (acct_prov, init_label, acct_sub, init_rep, now, acct_key, pid),
+        )
+        target = c.execute('SELECT * FROM pools WHERE id=?', (cur_pool.lastrowid,)).fetchone()
+        created_new = True
+        self.events.append(c, 'pool', id=target['id'], action='created')
+      except sqlite3.IntegrityError:
+        target = c.execute('SELECT * FROM pools WHERE LOWER(provider)=? AND account_key=?',
+                           (acct_prov, acct_key)).fetchone()
+        if target is None:
+          raise
+
+    new_pool_id = target['id']
+    if new_pool_id != old_pool_id:
+      c.execute('UPDATE principals SET pool_id=?, pool_since=?, pool_account_key=? WHERE id=?',
+                (new_pool_id, now, acct_key, pid))
+      if old_pool_id is not None:
+        _, old_changed = self._fallback_pool_reporter(c, old_pool_id, only_if_reporter=pid)
+        if not old_changed:
+          self.events.append(c, 'pool', id=old_pool_id, action='updated')
+      if target['reporter_principal_id'] is None and not is_held:
+        self._fallback_pool_reporter(c, new_pool_id, only_if_unset=True, prefer_pid=pid)
+        target = c.execute('SELECT * FROM pools WHERE id=?', (new_pool_id,)).fetchone()
+      if not created_new:
+        self.events.append(c, 'pool', id=new_pool_id, action='updated')
+      self.events.append(c, 'principal', id=pid, action='updated')
+    else:
+      if p_row['pool_since'] is None or old_pool_key != acct_key:
+        c.execute(
+          'UPDATE principals SET pool_since=COALESCE(pool_since, ?), pool_account_key=? WHERE id=?',
+          (now, acct_key, pid),
+        )
+        if old_pool_key != acct_key:
+          self.events.append(c, 'pool', id=new_pool_id, action='updated')
+      if target['reporter_principal_id'] is None and not is_held:
+        self._fallback_pool_reporter(c, new_pool_id, only_if_unset=True, prefer_pid=pid)
+        target = c.execute('SELECT * FROM pools WHERE id=?', (new_pool_id,)).fetchone()
+
+    if not created_new and target['reporter_principal_id'] == pid:
+      new_label = acct_label if acct_label is not None else target['label']
+      if has_sub and (acct_sub is not None or acct_label is not None):
+        new_sub = acct_sub
+      else:
+        new_sub = target['subscription']
+      if (new_label, new_sub) != (target['label'], target['subscription']):
+        c.execute('UPDATE pools SET label=?, subscription=? WHERE id=?',
+                  (new_label, new_sub, target['id']))
+        self.events.append(c, 'pool', id=target['id'], action='updated')
+
+    return new_pool_id, False
+
+  @staticmethod
+  def _clean_pool_name(value):
+    if value is None:
+      return None
+    if not isinstance(value, str):
+      raise ApiError(422, 'bad_pool_name', 'name must be a string or null')
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+      raise ApiError(422, 'bad_pool_name', 'name cannot contain control characters')
+    cleaned = ' '.join(value.split())
+    if not cleaned:
+      return None
+    if len(cleaned) > 60:
+      raise ApiError(422, 'bad_pool_name', 'name must be at most 60 characters')
+    return cleaned
+
+  def _rename_pool_tx(self, c, pool_id, raw_name, actor_id):
+    cleaned = self._clean_pool_name(raw_name)
+    pool = c.execute('SELECT * FROM pools WHERE id=?', (pool_id,)).fetchone()
+    if not pool:
+      raise ApiError(404, 'no_pool', 'unknown pool')
+    new_name = None if (cleaned is None or cleaned == pool['label']) else cleaned
+    if pool['name'] != new_name:
+      c.execute('UPDATE pools SET name=? WHERE id=?', (new_name, pool_id))
+      self.events.append(c, 'pool', id=pool_id, action='renamed', by=actor_id)
+    return {
+      'updated': True,
+      'pool': {
+        'id': pool['id'],
+        'label': new_name or pool['label'],
+        'name': new_name,
+        'detected_label': pool['label'],
+      },
+    }
+
+  def update_pool(self, pool_id, data, *, actor=None):
+    if not isinstance(data, dict) or set(data) not in ({'reporter_principal_id'}, {'name'}):
+      raise ApiError(422, 'pool_read_only',
+                     'account pools are read-only; only reporter_principal_id or name may be changed')
+    if 'name' in data:
+      with self.db.tx() as c:
+        actor_id = actor['id'] if actor else (self.owner_principal() or {}).get('id')
+        res = self._rename_pool_tx(c, pool_id, data['name'], actor_id)
+      self.events.notify()
+      return res
+    rid = data['reporter_principal_id']
+    if type(rid) is not int or not 0 < rid < 2**63:
+      raise ApiError(422, 'bad_reporter', 'reporter_principal_id must be a positive integer')
     with self.db.tx() as c:
       pool = c.execute('SELECT * FROM pools WHERE id=?', (pool_id,)).fetchone()
       if not pool:
         raise ApiError(404, 'no_pool', 'unknown pool')
-      for field, value in _pool_metadata(data).items():
-        c.execute(f'UPDATE pools SET {field}=? WHERE id=?', (value, pool_id))
-      if 'reporter_principal_id' in data:
-        rid = data['reporter_principal_id']
-        if rid is not None:
-          member = c.execute("SELECT 1 FROM principals WHERE id=? AND pool_id=? AND kind='agent'",
-                             (rid, pool_id)).fetchone()
-          if not member:
-            raise ApiError(422, 'not_member', 'the reporter must be an agent in this pool')
-        c.execute('UPDATE pools SET reporter_principal_id=?, usage=NULL, reported_at=NULL '
-                  'WHERE id=?', (rid, pool_id))
-      if data.get('label'):
-        c.execute('UPDATE pools SET label=? WHERE id=?', (_clip(data['label'], 80), pool_id))
-      self.events.append(c, 'pool', id=pool_id, action='updated')
+      member = c.execute(
+        "SELECT id, status, hold_since FROM principals WHERE id=? AND pool_id=? AND kind='agent'",
+        (rid, pool_id),
+      ).fetchone()
+      if not member:
+        raise ApiError(422, 'not_member', 'the reporter must be an agent in this pool')
+      if member['status'] != 'admitted':
+        raise ApiError(422, 'ineligible_reporter', 'the reporter must be an admitted member of this pool')
+      if member['hold_since'] is not None:
+        raise ApiError(422, 'ineligible_reporter', 'a held agent cannot report pool usage')
+      if pool['reporter_principal_id'] != rid:
+        if is_local_pool_row(pool):
+          c.execute('UPDATE pools SET reporter_principal_id=? WHERE id=?', (rid, pool_id))
+        else:
+          c.execute('UPDATE pools SET reporter_principal_id=?, usage=NULL, reported_at=NULL '
+                    'WHERE id=?', (rid, pool_id))
+        self.events.append(c, 'pool', id=pool_id, action='updated')
     self.events.notify()
     return {'updated': True}
 
-  def usage_view(self):
-    """One entry per pool, grouped by provider; members change the roster only."""
-    now = self.now()
-    providers = {}
-    for pool in self.db.all('SELECT * FROM pools ORDER BY provider, label'):
-      members = self.db.all("SELECT id, display_name, status FROM principals WHERE pool_id=? "
-                            "AND kind='agent' ORDER BY display_name", (pool['id'],))
-      reporter = None
-      stale = True
-      if pool['reporter_principal_id']:
-        rp = self.db.one('SELECT display_name FROM principals WHERE id=?',
-                         (pool['reporter_principal_id'],))
-        pres = self.presence_view(pool['reporter_principal_id'])
-        reporter = {'id': pool['reporter_principal_id'],
-                    'display_name': rp['display_name'] if rp else None,
-                    'online': pres['online']}
-        stale = pool_usage_stale(pres['online'], pool['reported_at'], now)
-      providers.setdefault(pool['provider'], []).append({
-        'id': pool['id'], 'provider': pool['provider'], 'label': pool['label'],
-        'account_label': pool['account_label'], 'subscription': pool['subscription'], 'notes': pool['notes'],
-        'reporter_principal_id': pool['reporter_principal_id'], 'reporter': reporter, 'usage': loads(pool['usage'], None),
-        'reported_at': pool['reported_at'], 'stale': stale,
-        'members': [{'id': m['id'], 'display_name': m['display_name'], 'status': m['status']}
-                    for m in members],
-      })
-    return [{'provider': k, 'pools': v} for k, v in providers.items()]
+  def consul_pools(self, actor, *, is_admin):
+    with self.db.lock:
+      self._require_model_operator(self.db.conn, actor, is_admin)
+      return {'providers': self.usage_view(include_account_label=False)}
+
+  def consul_rename_pool(self, actor, pool_id, data, *, is_admin):
+    with self.db.tx() as c:
+      self._require_model_operator(c, actor, is_admin)
+      if not isinstance(data, dict) or set(data) != {'name'}:
+        raise ApiError(422, 'pool_read_only', 'Consuls may only rename a pool via name')
+      actor_id = actor['id'] if actor else (self.owner_principal() or {}).get('id')
+      res = self._rename_pool_tx(c, pool_id, data['name'], actor_id)
+    self.events.notify()
+    return res
+
+  def usage_view(self, *, include_account_label=True):
+    """One entry per non-empty pool, grouped by provider in display order."""
+    with self.db.lock:
+      now = self.now()
+      providers = {}
+      all_pools = sorted(
+        self.db.all('SELECT * FROM pools'),
+        key=lambda pool: (_pool_provider_rank(pool['provider']),
+                          ((pool['name'] or pool['label']) or '').lower(),
+                          pool['created_at'] or 0,
+                          pool['id']),
+      )
+      for pool in all_pools:
+        members = self.db.all(
+          'SELECT id, display_name, status, hold_since, pool_since, pool_account_key '
+          "FROM principals WHERE pool_id=? AND kind='agent' AND status='admitted' "
+          'ORDER BY COALESCE(pool_since, admitted_at, created_at, 0), id',
+          (pool['id'],),
+        )
+        if not members:
+          continue
+        is_local = is_local_pool_row(pool)
+        reporter = None
+        if pool['reporter_principal_id']:
+          rp = self.db.one('SELECT display_name FROM principals WHERE id=?',
+                           (pool['reporter_principal_id'],))
+          pres = self.presence_view(pool['reporter_principal_id'])
+          reporter = {'id': pool['reporter_principal_id'],
+                      'display_name': rp['display_name'] if rp else None,
+                      'online': pres['online']}
+        stale = self._pool_is_stale(self.db.conn, pool['id'], pool['reporter_principal_id'],
+                                    pool['reported_at'], is_local, now)
+        created_by = None
+        if pool['created_by'] is not None:
+          cb = self.db.one('SELECT id, display_name FROM principals WHERE id=?', (pool['created_by'],))
+          if cb:
+            created_by = {'id': cb['id'], 'display_name': cb['display_name']}
+        pool_key = pool['account_key']
+        local_info = extract_local_info(pool['usage']) if is_local else None
+        display_label = pool['name'] or pool['label']
+        entry = {
+          'id': pool['id'], 'provider': pool['provider'],
+          'label': display_label, 'name': pool['name'], 'detected_label': pool['label'],
+          'pool_kind': 'local' if is_local else 'cloud',
+          'local_info': local_info,
+          **({'account_label': pool['account_label']} if include_account_label else {}),
+          'subscription': pool['subscription'], 'notes': pool['notes'],
+          'detected': bool(pool_key), 'created_by': created_by, 'created_at': pool['created_at'],
+          'reporter_principal_id': pool['reporter_principal_id'], 'reporter': reporter,
+          'usage': None if is_local else clean_usage(loads(pool['usage'], None)),
+          'reported_at': pool['reported_at'], 'stale': stale,
+          'members': [{
+            'id': m['id'], 'display_name': m['display_name'], 'status': m['status'],
+            'held': m['hold_since'] is not None,
+            'detected': bool(pool_key and m['pool_account_key'] == pool_key),
+            'pool_since': m['pool_since'],
+          } for m in members],
+        }
+        providers.setdefault(pool['provider'], []).append(entry)
+      return [{'provider': k, 'pools': v} for k, v in providers.items()]
 
   # --- agent control plane & Consul wake -----------------------------------
 

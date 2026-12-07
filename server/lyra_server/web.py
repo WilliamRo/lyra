@@ -14,6 +14,7 @@ import socket
 import ssl
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+from .attachments import FILE_TYPES, file_upload, thumbnail_filename
 from .accounts import COOKIE_NAME
 from .config import is_loopback
 from .events import ApiError
@@ -21,6 +22,7 @@ from .favorites import favorite_audience
 from .security import token_hash
 from .guests import guest_person
 from .registry import AVATAR_HASHED_RE, ROLE_TIERS, can_read_all
+from .snapshots import CompactSnapshot, json_bytes
 
 
 log = logging.getLogger('lyra.web')
@@ -39,18 +41,168 @@ FAVORITES = 'favorites'  # shared audience with explicit revoked-account reporti
 BROWSER = 'browser'    # session identity only; Owner and guest cookie sessions
 # Owner management API distinguishes a valid but insufficient agent token (403) from no login (401).
 ADMIN_API = 'admin_api'
+MAX_REPLAY_EVENTS = 500
+
+
+def _parse_sse_cursor(raw_last, oldest, latest, *, enforce_cap=False):
+  reset_reason = None
+  try:
+    if raw_last in (None, ''):
+      last = latest
+    else:
+      parsed = int(raw_last)
+      if parsed == -1:
+        last = (oldest - 1) if oldest is not None else 0
+      elif parsed > latest:
+        reset_reason = 'ahead'
+        last = latest
+      elif (oldest is not None and parsed < oldest - 1) or parsed < 0:
+        reset_reason = 'expired'
+        last = latest
+      else:
+        last = parsed
+  except ValueError:
+    last = latest
+  if enforce_cap and reset_reason is None and raw_last not in (None, '') and latest - last > MAX_REPLAY_EVENTS:
+    reset_reason = 'too_many'
+    last = latest
+  return last, reset_reason
+
+
+def guest_comment_thread(thread):
+  if thread is None:
+    return None
+  fields = ('id', 'conversation_id', 'parent_message_id', 'quote_text', 'anchor_kind',
+            'dismissed_at', 'created_at', 'updated_at', 'message_count', 'latest_message_id',
+            'latest_body', 'latest_created_at')
+  data = {k: thread[k] for k in fields if k in thread}
+  for person_key in ('created_by', 'default_target', 'dismissed_by', 'latest_sender'):
+    if person_key in thread:
+      p = thread[person_key]
+      data[person_key] = guest_person(p) if p is not None else None
+  return data
 
 
 def guest_message(message):
   # Delivery diagnostics and progress can contain operational details.
   fields = ('id', 'conversation_id', 'body', 'created_at', 'reply_to', 'attachments', 'mentions', 'reactions')
-  return {**{k: message[k] for k in fields}, 'sender': guest_person(message['sender'])}
+  data = {**{k: message[k] for k in fields}, 'sender': guest_person(message['sender'])}
+  if 'comment_thread_id' in message:
+    data['comment_thread_id'] = message['comment_thread_id']
+  if 'comment_thread' in message:
+    data['comment_thread'] = message['comment_thread']
+  if 'comment_threads' in message:
+    data['comment_threads'] = [guest_comment_thread(t) for t in message['comment_threads']]
+  for field in ('question_states', 'closed_card_indices'):
+    if field in message:
+      data[field] = message[field]
+  if 'question_replies' in message:
+    data['question_replies'] = {
+      index: {**{k: reply[k] for k in ('id', 'reply_to', 'body')}, 'sender': guest_person(reply['sender'])}
+      for index, reply in message['question_replies'].items()}
+  return data
+
+
+def guest_pin(pin):
+  msg = pin.get('message') or {}
+  return {
+    'conversation_id': pin['conversation_id'],
+    'message_id': pin['message_id'],
+    'pinned_at': pin['pinned_at'],
+    'pinned_by': guest_person(pin['pinned_by']),
+    'message': {
+      'id': msg['id'],
+      'conversation_id': msg['conversation_id'],
+      'created_at': msg['created_at'],
+      'excerpt': msg['excerpt'],
+      'sender': guest_person(msg['sender']),
+    },
+  }
+
+
+def personal_layer_audience(ev, principal):
+  kind = ev.get('type')
+  payload = ev.get('payload') or {}
+  if kind == 'memory' and payload.get('scope') == 'agent':
+    if not principal:
+      return False
+    p = dict(principal)
+    return p.get('kind') == 'owner' or p.get('id') == payload.get('scope_id')
+  if kind == 'diary':
+    if not principal:
+      return False
+    p = dict(principal)
+    return p.get('kind') == 'owner' or p.get('id') == payload.get('principal_id')
+  return True
+
+
+_STATIC_CACHE = {}
+_STATIC_BUILD_CACHE = None
 
 
 def static_root():
   """The packaged board assets. /static/avatars/ there is the operator fallback for avatar files
   (the repository ships none); uploads live in <data_dir>/avatars/ instead."""
   return resources.files('lyra_server').joinpath('static')
+
+
+def static_asset(name):
+  """Read a static asset with in-memory mtime/size-keyed byte, 8-hex version, and ETag cache."""
+  global _STATIC_BUILD_CACHE
+  path = PurePosixPath(name)
+  res = static_root()
+  for part in path.parts:
+    res = res.joinpath(part)
+  if not res.is_file():
+    return None
+  try:
+    st = res.stat()
+    key = (str(res), st.st_mtime_ns, st.st_size)
+  except (OSError, AttributeError):
+    key = None
+  cached = _STATIC_CACHE.get(name)
+  if key is not None and cached is not None and cached[0] == key:
+    return cached[1]
+  data = res.read_bytes()
+  digest = hashlib.sha256(data).hexdigest()
+  entry = (data, digest[:8], '"' + digest[:32] + '"')
+  if key is not None:
+    if cached is not None and cached[1][1] != entry[1]:
+      _STATIC_BUILD_CACHE = None
+    _STATIC_CACHE[name] = (key, entry)
+  return entry
+
+
+def static_build_id(refresh=False):
+  """8-hex build fingerprint over all static files (changes when any static file changes;
+  unchanged across Python-only backend deploys)."""
+  global _STATIC_BUILD_CACHE
+  root = static_root()
+  root_id = str(root)
+  if not refresh and _STATIC_BUILD_CACHE is not None and _STATIC_BUILD_CACHE[0] == root_id:
+    return _STATIC_BUILD_CACHE[1]
+  rels = []
+
+  def walk(node, prefix):
+    for child in sorted(node.iterdir(), key=lambda p: p.name):
+      rel = f'{prefix}/{child.name}' if prefix else child.name
+      if child.is_dir():
+        walk(child, rel)
+      elif child.is_file():
+        rels.append(rel)
+
+  walk(root, '')
+  h = hashlib.sha256()
+  for rel in rels:
+    entry = static_asset(rel)
+    if entry is not None:
+      h.update(rel.encode('utf-8'))
+      h.update(b'\0')
+      h.update(entry[1].encode('ascii'))
+      h.update(b'\n')
+  build_id = h.hexdigest()[:8]
+  _STATIC_BUILD_CACHE = (root_id, build_id)
+  return build_id
 
 
 def static_etag(data):
@@ -65,7 +217,8 @@ def etag_matches(header, etag):
   if header.strip() == '*':
     return True
   tags = [t.strip() for t in header.split(',')]
-  return any((t[2:] if t.startswith('W/') else t) == etag for t in tags)
+  target = etag[2:] if etag.startswith('W/') else etag
+  return any((t[2:] if t.startswith('W/') else t) == target for t in tags)
 
 ROUTES = []
 
@@ -187,18 +340,124 @@ def h_self_picture(ctx):
   return ctx.app.upload_avatar(ctx.principal['id'], ctx.read_bytes(ctx.settings.max_avatar_bytes, 'avatar_too_large'))
 
 
-@route('GET', r'/api/v1/board', BROWSER)
-def h_board(ctx):
-  board = ctx.app.guest_board(ctx.principal) if ctx.is_guest else ctx.app.board()
+def board_view(ctx, compact=False):
+  board = ctx.app.guest_board(ctx.principal) if ctx.is_guest else ctx.app.board(include_storage=not compact)
   board['favorites'] = ctx.app.favorites(ctx.principal['id'], compact=True)
   board['questions_open'] = ctx.app.open_questions(ctx.principal)
   return board
+
+
+def compact_board(ctx, shape, board):
+  if ctx.is_guest:
+    board['people'] = ctx.app.people_for(ctx.principal)
+  else:
+    owner = board.get('owner')
+    if owner:
+      row = ctx.app.owner_principal()
+      if row:
+        shape.person_id({
+          'id': owner['id'],
+          'handle': row['handle'],
+          'display_name': owner['display_name'],
+          'kind': row['kind'],
+          'status': row['status'],
+          'role': row['role'],
+          'avatar': owner['avatar'],
+        })
+    for person in board.get('people') or ():
+      shape.person_id({'status': 'admitted', 'role': None, **person})
+  return shape.board(board)
+
+
+@route('GET', r'/api/v1/board', BROWSER)
+def h_board(ctx):
+  q = ctx.query()
+  slice_name = q.get('slice')
+  compact = q.get('compact') == '1'
+  if slice_name is not None:
+    if slice_name not in ('activity', 'presence'):
+      raise ApiError(422, 'bad_slice', 'unknown board slice')
+    if ctx.is_guest and slice_name == 'presence':
+      raise ApiError(403, 'forbidden', 'guest access denied')
+    data = ctx.app.guest_activity_slice(ctx.principal) if ctx.is_guest else ctx.app.board_slice(slice_name)
+    if compact:
+      shape = CompactSnapshot()
+      data = shape.board_slice(data)
+    ctx.revalidate = True
+    return data
+  with ctx.app.db.lock:
+    board = board_view(ctx, compact)
+    if compact:
+      shape = CompactSnapshot()
+      raw_convs = board.get('conversations')
+      board = compact_board(ctx, shape, board)
+      if raw_convs is not None:
+        board['conversations'] = [shape.conversation(c) for c in raw_convs]
+      board.update(principals=shape.principals, model_catalogs=shape.model_catalogs)
+  ctx.revalidate = True
+  return board
+
+
+def _int_list(raw, limit=16):
+  if not raw:
+    return []
+  out = []
+  for part in str(raw).split(','):
+    val = _int(part.strip())
+    if val is not None and val > 0 and val not in out:
+      out.append(val)
+      if len(out) >= limit:
+        break
+  return out
+
+
+@route('GET', r'/api/v1/bootstrap', BROWSER)
+def h_bootstrap(ctx):
+  q = ctx.query()
+  cid = None if ctx.is_guest else _int(q.get('conv_id'))
+  tab_ids = [] if ctx.is_guest else _int_list(q.get('tab_ids'), limit=8)
+  active_ids = ([cid] if cid else []) + tab_ids
+  include_archived = q.get('include_archived') == '1'
+  with ctx.app.db.lock:
+    board = board_view(ctx, q.get('compact') == '1')
+    convs = board.pop('conversations') if ctx.is_guest else conversation_list(ctx)
+    if include_archived:
+      archive_meta = {
+        'recent_days': max(1, int(ctx.settings.recent_conversation_days)),
+        'total': len(convs), 'loaded': len(convs), 'archived_count': 0,
+        'by_group': {'dm': 0, 'group': 0, 'team': 0},
+      }
+    else:
+      convs, _archived, archive_meta = ctx.app.partition_recent_conversations(
+        ctx.principal, convs, active_ids=active_ids, favorites=board.get('favorites'),
+      )
+    active = (conversation_window(ctx, cid, limit=25)
+              if cid and any(c['id'] == cid for c in convs) else None)
+    cursor = board.pop('last_event_id')
+    user = ctx.app._user_view(ctx.user)
+    if q.get('compact') == '1':
+      shape = CompactSnapshot()
+      board = compact_board(ctx, shape, board)
+      convs = [shape.conversation(c) for c in convs]
+      extra = {'principals': shape.principals, 'model_catalogs': shape.model_catalogs}
+    else:
+      if ctx.is_guest:
+        board['people'] = ctx.app.people_for(ctx.principal)
+      extra = {}
+  return {'user': user, 'board': board, 'conversations': convs, 'conversations_archive': archive_meta,
+          'active_messages': active, 'last_event_id': cursor, **extra}
 
 
 @route('GET', r'/api/v1/questions/open', BROWSER)
 def h_questions_open(ctx):
   items = ctx.app.open_questions(ctx.principal)
   return {'questions': items, 'count': len(items)}
+
+
+@route('POST', r'/api/v1/questions/(\d{1,19})/(\d{1,9})/withdraw', SHARED)
+def h_withdraw_question(ctx, mid, index):
+  ctx.body()
+  return ctx.app.withdraw_question(ctx.principal, int(mid), int(index))
 
 
 @route('GET', r'/api/v1/favorites', FAVORITES)
@@ -230,7 +489,9 @@ def h_invites(ctx):
 @route('POST', r'/api/v1/admin/invites', ADMIN)
 def h_invite_new(ctx):
   b = ctx.body()
-  return ctx.app.create_invite(b.get('display_name'), b.get('handle'), _int(b.get('pool_id')),
+  if b.get('pool_id') is not None:
+    raise ApiError(422, 'pool_read_only', 'pools are detected from check-ins and cannot be set on invites')
+  return ctx.app.create_invite(b.get('display_name'), b.get('handle'), None,
                                _int(b.get('target_principal_id')),
                                issued_by_principal_id=ctx.user['principal_id'],
                                reason=b.get('reason'))
@@ -242,6 +503,8 @@ def h_senate_get(ctx):
     return {
       **ctx.app._consuls_payload(),
       'senators': ctx.app.senators_view(),
+      'charter_revisions': ctx.app.charter_revisions_view(),
+      'charter_counts': ctx.app.charter_counts_view(),
       'role_policies': ctx.app.role_policies(ROLE_TIERS),
       'role_badges': ctx.app.role_badges(),
       'invites': [i for i in ctx.app.list_invites()
@@ -331,7 +594,7 @@ def h_principal_patch(ctx, pid):
   b = ctx.body()
   data = {}
   if 'pool_id' in b:
-    data['pool_id'] = _int(b.get('pool_id'))
+    data['pool_id'] = b.get('pool_id')
   if 'avatar' in b:
     data['avatar'] = b['avatar']
   if b.get('display_name'):
@@ -363,37 +626,74 @@ def h_avatar(ctx, name):
   ctx.h.wfile.write(raw)
 
 
-@route('PUT', r'/api/v1/admin/principals/(\d+)/model-config', ADMIN)
+def _model_pid(raw):
+  digits = raw.lstrip('0')
+  if not digits or len(digits) > 19 or int(digits) >= 2**63:
+    raise ApiError(404, 'no_principal', 'unknown agent')
+  return int(digits)
+
+
+@route('GET', r'/api/v1/consul/agents/([0-9]+)/model-config', EITHER)
+def h_model_config_read(ctx, pid):
+  return ctx.app.read_model_config(ctx.principal, _model_pid(pid), is_admin=ctx.is_admin)
+
+
+@route('POST', r'/api/v1/admin/principals/([0-9]+)/compact', ADMIN)
+@route('POST', r'/api/v1/consul/agents/([0-9]+)/compact', EITHER)
+def h_compact_request(ctx, pid):
+  return ctx.app.request_compact(ctx.principal, _model_pid(pid), ctx.body(), is_admin=ctx.is_admin)
+
+
+@route('DELETE', r'/api/v1/consul/agents/([0-9]+)/compact', EITHER)
+def h_consul_compact_cancel(ctx, pid):
+  expected = ctx.query(keep_blank_values=True).get('expected_request_id', '')
+  return ctx.app.cancel_compact(ctx.principal, _model_pid(pid), expected, is_admin=ctx.is_admin)
+
+
+@route('DELETE', r'/api/v1/admin/principals/([0-9]+)/compact', ADMIN)
+def h_compact_cancel(ctx, pid):
+  expected = ctx.query(keep_blank_values=True).get('expected_request_id')
+  return ctx.app.cancel_compact(ctx.principal, _model_pid(pid), expected, is_admin=ctx.is_admin)
+
+
+@route('PUT', r'/api/v1/consul/agents/([0-9]+)/model-config', EITHER)
+@route('PUT', r'/api/v1/admin/principals/([0-9]+)/model-config', ADMIN)
 def h_model_config_set(ctx, pid):
-  return ctx.app.set_model_config(ctx.principal, int(pid), ctx.body())
+  return ctx.app.set_model_config(ctx.principal, _model_pid(pid), ctx.body(), is_admin=ctx.is_admin)
 
 
-@route('DELETE', r'/api/v1/admin/principals/(\d+)/model-config', ADMIN)
+@route('DELETE', r'/api/v1/consul/agents/([0-9]+)/model-config', EITHER)
+def h_consul_model_config_cancel(ctx, pid):
+  expected = ctx.query(keep_blank_values=True).get('expected_request_id', '')
+  return ctx.app.cancel_model_config(ctx.principal, _model_pid(pid), expected, is_admin=ctx.is_admin)
+
+
+@route('DELETE', r'/api/v1/admin/principals/([0-9]+)/model-config', ADMIN)
 def h_model_config_cancel(ctx, pid):
-  return ctx.app.cancel_model_config(int(pid))
+  # Only the administrator route permits omitting the ID to cancel the current request.
+  expected = ctx.query(keep_blank_values=True).get('expected_request_id')
+  return ctx.app.cancel_model_config(ctx.principal, _model_pid(pid), expected, is_admin=ctx.is_admin)
 
 
-@route('POST', r'/api/v1/admin/principals/(\d+)/model-catalog/refresh', ADMIN)
+@route('POST', r'/api/v1/consul/agents/([0-9]+)/model-catalog/refresh', EITHER)
+@route('POST', r'/api/v1/admin/principals/([0-9]+)/model-catalog/refresh', ADMIN)
 def h_model_catalog_refresh(ctx, pid):
-  return ctx.app.request_model_catalog_refresh(int(pid))
-
-
-@route('POST', r'/api/v1/admin/pools', ADMIN)
-def h_pool_new(ctx):
-  b = ctx.body()
-  return ctx.app.create_pool(b.get('provider'), b.get('label'), b)
+  return ctx.app.request_model_catalog_refresh(ctx.principal, _model_pid(pid), is_admin=ctx.is_admin)
 
 
 @route('PATCH', r'/api/v1/admin/pools/(\d+)', ADMIN)
 def h_pool_patch(ctx, pool_id):
-  b = ctx.body()
-  data = {}
-  data.update({k: b[k] for k in ('account_label', 'subscription', 'notes') if k in b})
-  if 'reporter_principal_id' in b:
-    data['reporter_principal_id'] = _int(b.get('reporter_principal_id'))
-  if b.get('label'):
-    data['label'] = b['label']
-  return ctx.app.update_pool(int(pool_id), data)
+  return ctx.app.update_pool(int(pool_id), ctx.body(), actor=ctx.principal)
+
+
+@route('GET', r'/api/v1/consul/pools', EITHER)
+def h_consul_pools(ctx):
+  return ctx.app.consul_pools(ctx.principal, is_admin=ctx.is_admin)
+
+
+@route('PATCH', r'/api/v1/consul/pools/(\d+)', EITHER)
+def h_consul_pool_patch(ctx, pool_id):
+  return ctx.app.consul_rename_pool(ctx.principal, int(pool_id), ctx.body(), is_admin=ctx.is_admin)
 
 
 @route('POST', r'/api/v1/admin/messages/(\d+)/retry', ADMIN)
@@ -409,6 +709,11 @@ def h_hold(ctx, pid):
 @route('DELETE', r'/api/v1/admin/principals/(\d+)/hold', ADMIN)
 def h_unhold(ctx, pid):
   return ctx.app.hold_principal(int(pid), False)
+
+
+@route('GET', r'/api/v1/admin/principals/(\d+)/work', ADMIN_API)
+def h_principal_work(ctx, pid):
+  return ctx.app.principal_work(int(pid), limit=ctx.query().get('limit'))
 
 
 @route('PUT', r'/api/v1/admin/hosts/([^/]+)', ADMIN)
@@ -433,8 +738,22 @@ def h_cleanup(ctx):
 
 @route('GET', r'/api/v1/projects', SHARED)
 def h_projects(ctx):
+  ctx.revalidate = True
   return {'projects': ctx.app.guest_projects_view(ctx.principal) if ctx.is_guest else
           ctx.app.projects_view(actor=ctx.principal, admin=ctx.is_admin)}
+
+
+@route('GET', r'/api/v1/projects/(\d{1,19})', BROWSER)
+def h_project_detail(ctx, pid):
+  pid = int(pid)
+  if pid > 2**63 - 1:
+    raise ApiError(404, 'no_project', 'unknown project')
+  projects = (ctx.app.guest_projects_view(ctx.principal, project_id=pid) if ctx.is_guest else
+              ctx.app.projects_view(project_id=pid, actor=ctx.principal, admin=ctx.is_admin))
+  if not projects:
+    raise ApiError(404, 'no_project', 'unknown project')
+  ctx.revalidate = True
+  return {'project': projects[0]}
 
 
 @route('GET', r'/api/v1/projects/(\d+)/quotas', EITHER)
@@ -482,6 +801,11 @@ def h_task_history(ctx, tid):
   return ctx.app.guest_task_history(ctx.principal, int(tid)) if ctx.is_guest else ctx.app.task_history(int(tid))
 
 
+@route('GET', r'/api/v1/tasks/(\d+)/timeline', SHARED)
+def h_task_timeline(ctx, tid):
+  return ctx.app.guest_task_timeline(ctx.principal, int(tid)) if ctx.is_guest else ctx.app.task_timeline(int(tid), viewer=ctx.principal)
+
+
 @route('POST', r'/api/v1/tasks/(\d+)/history', EITHER)
 def h_add_task_history(ctx, tid):
   return ctx.app.add_task_history(ctx.principal, ctx.is_admin, int(tid), ctx.body())
@@ -507,32 +831,142 @@ def h_progress(ctx, mid):
   return ctx.app.set_progress(ctx.principal, int(mid), ctx.body())
 
 
+def conversation_list(ctx):
+  if ctx.is_guest:
+    return ctx.app.guest_conversations(ctx.principal)
+  return ctx.app.conversations_for(ctx.principal, include_all=ctx.can_read_all)
+
+
+def _conv_archive_group(conv):
+  kind = conv.get('kind')
+  if kind in ('owner_agent', 'human_dm'):
+    return 'dm'
+  if kind == 'agent_agent':
+    return 'team'
+  return 'group'
+
+
 @route('GET', r'/api/v1/conversations', SHARED)
 def h_convs(ctx):
+  q = ctx.query()
+  scope = (q.get('scope') or 'all').strip().lower()
+  if scope not in ('all', 'recent', 'archived'):
+    raise ApiError(422, 'bad_scope', 'expected scope all, recent, or archived')
+  group = (q.get('group') or '').strip().lower() or None
+  if group is not None and group not in ('dm', 'group', 'team'):
+    raise ApiError(422, 'bad_group', 'expected group dm, group, or team')
+  include_ids = _int_list(q.get('include_ids'), limit=16)
+  raw_since = q.get('since_event')
+  if raw_since is not None and raw_since != '':
+    if scope == 'archived':
+      raise ApiError(422, 'bad_scope', 'since_event only supports scope all or recent')
+    try:
+      since_event = int(raw_since)
+    except ValueError:
+      raise ApiError(422, 'bad_since_event', 'since_event must be a non-negative integer') from None
+    if since_event < 0:
+      raise ApiError(422, 'bad_since_event', 'since_event must be a non-negative integer')
+    res = ctx.app.conversations_delta(
+      ctx.principal, since_event, include_all=ctx.can_read_all, scope=scope, include_ids=include_ids,
+    )
+    ctx.revalidate = True
+    if q.get('compact') == '1':
+      shape = CompactSnapshot()
+      res['conversations'] = [shape.conversation(c) for c in res['conversations']]
+      res['principals'] = shape.principals
+    return res
+  with ctx.app.db.lock:
+    conversations = conversation_list(ctx)
+    extra = {}
+    if scope in ('recent', 'archived'):
+      recent, archived, archive_meta = ctx.app.partition_recent_conversations(
+        ctx.principal, conversations, active_ids=include_ids,
+      )
+      extra['conversations_archive'] = archive_meta
+      if scope == 'recent':
+        conversations = recent
+      else:
+        conversations = [c for c in archived if group is None or _conv_archive_group(c) == group]
+        extra['group'] = group or 'all'
+  ctx.revalidate = True
+  if q.get('compact') == '1':
+    shape = CompactSnapshot()
+    return {'conversations': [shape.conversation(c) for c in conversations],
+            'principals': shape.principals, **extra}
+  return {'conversations': conversations, **extra}
+
+
+@route('GET', r'/api/v1/conversations/(\d+)', SHARED)
+def h_conv_get(ctx, cid):
+  cid_int = int(cid)
+  conv = (ctx.app.guest_conversation(ctx.principal, cid_int) if ctx.is_guest
+          else ctx.app.conversation_for(ctx.principal, cid_int, include_all=ctx.can_read_all))
+  ctx.revalidate = True
+  if ctx.query().get('compact') == '1':
+    shape = CompactSnapshot()
+    return {'conversation': shape.conversation(conv), 'principals': shape.principals}
+  return {'conversation': conv}
+
+
+@route('GET', r'/api/v1/people', BROWSER)
+def h_people(ctx):
+  ctx.revalidate = True
+  return {'people': ctx.app.people_for(ctx.principal)}
+
+
+def conversation_window(ctx, cid, **page):
+  out = ctx.app.conversation_messages(ctx.principal, cid, include_all=ctx.can_read_all, **page)
   if ctx.is_guest:
-    return {'conversations': ctx.app.guest_conversations(ctx.principal)}
-  return {'conversations': ctx.app.conversations_for(ctx.principal, include_all=ctx.can_read_all)}
+    out['messages'] = [guest_message(m) for m in out['messages']]
+    out['pins'] = [guest_pin(p) for p in out.get('pins') or ()]
+  return out
 
 
 @route('GET', r'/api/v1/conversations/(\d+)/messages', SHARED)
 def h_conv_msgs(ctx, cid):
   q = ctx.query()
-  out = ctx.app.conversation_messages(ctx.principal, int(cid), after=_int(q.get('after')) or 0,
-                                        before=_int(q.get('before')),
-                                        around=_int(q.get('around')),
-                                        limit=_int(q.get('limit')) or 200,
-                                        include_all=ctx.can_read_all)
-  if ctx.is_guest:
-    out['messages'] = [guest_message(m) for m in out['messages']]
-  else:
+  out = conversation_window(ctx, int(cid), after=_int(q.get('after')) or 0, before=_int(q.get('before')),
+                            around=_int(q.get('around')), limit=_int(q.get('limit')) or 200)
+  if not ctx.is_guest:
     out['last_event_id'] = ctx.app.events.latest_id()
   return out
+
+
+@route('GET', r'/api/v1/conversations/(\d+)/pins', SHARED)
+def h_conv_pins_list(ctx, cid):
+  out = ctx.app.conversation_pins(ctx.principal, int(cid), include_all=ctx.can_read_all)
+  if ctx.is_guest:
+    out = {**out, 'pins': [guest_pin(p) for p in out.get('pins') or ()]}
+  return out
+
+
+@route('PUT', r'/api/v1/conversations/(\d+)/pins/(\d+)', EITHER)
+def h_conv_pin_put(ctx, cid, mid):
+  ctx.body()
+  return ctx.app.pin_message(ctx.principal, int(cid), int(mid))
+
+
+@route('POST', r'/api/v1/conversations/(\d+)/pins', EITHER)
+def h_conv_pin_post(ctx, cid):
+  return ctx.app.pin_message(ctx.principal, int(cid), ctx.body().get('message_id'))
+
+
+@route('DELETE', r'/api/v1/conversations/(\d+)/pins/(\d+)', EITHER)
+def h_conv_pin_del(ctx, cid, mid):
+  ctx.body()
+  return ctx.app.unpin_message(ctx.principal, int(cid), int(mid))
 
 
 @route('GET', r'/api/v1/memory', EITHER)
 def h_memory_list(ctx):
   q = ctx.query()
-  return ctx.app.memory_list(ctx.principal, ctx.is_admin, q.get('scope'), _int(q.get('id')))
+  return ctx.app.memory_list(ctx.principal, ctx.is_admin, q.get('scope'), _int(q.get('id')), q.get('tier'),
+                             agent_id=_int(q.get('agent_id')))
+
+
+@route('GET', r'/api/v1/memory/citations', ADMIN_API)
+def h_memory_citations(ctx):
+  return ctx.app.owner_memory_citations(ctx.principal)
 
 
 @route('GET', r'/api/v1/memory/snapshot', EITHER)
@@ -567,6 +1001,39 @@ def h_memory_decide(ctx, eid, verdict):
   return ctx.app.memory_decide(ctx.principal, ctx.is_admin, int(eid), verdict == 'approve', expected_version=ev)
 
 
+@route('GET', r'/api/v1/diary', EITHER)
+def h_diary_list(ctx):
+  q = ctx.query()
+  page = _int(q.get('page'))
+  limit = _int(q.get('limit'))
+  return ctx.app.diary_list(
+    ctx.principal, ctx.is_admin,
+    agent_id=_int(q.get('agent_id')),
+    q=q.get('q'),
+    tag=q.get('tag'),
+    task_id=_int(q.get('task_id')),
+    since=q.get('from'),
+    until=q.get('to'),
+    page=1 if page is None else page,
+    limit=10 if limit is None else limit,
+  )
+
+
+@route('POST', r'/api/v1/diary', EITHER)
+def h_diary_add(ctx):
+  return ctx.app.diary_add(ctx.principal, ctx.is_admin, ctx.body())
+
+
+@route('PATCH', r'/api/v1/diary/(\d+)', EITHER)
+def h_diary_patch(ctx, eid):
+  return ctx.app.diary_patch(ctx.principal, ctx.is_admin, int(eid), ctx.body())
+
+
+@route('DELETE', r'/api/v1/diary/(\d+)', EITHER)
+def h_diary_delete(ctx, eid):
+  return ctx.app.diary_delete(ctx.principal, ctx.is_admin, int(eid), _int(ctx.query().get('expected_version')))
+
+
 @route('GET', r'/api/v1/messages/search', SHARED)
 def h_msg_search(ctx):
   q = ctx.query()
@@ -581,21 +1048,43 @@ def h_msg_loc(ctx, mid):
   return ctx.app.message_location(ctx.principal, int(mid), include_all=ctx.can_read_all)
 
 
+@route('GET', r'/api/v1/attachments/limits', SHARED)
+def h_attachment_limits(ctx):
+  return {'max_file_attachment_bytes': ctx.settings.max_file_attachment_bytes,
+          'max_attachment_bytes': ctx.settings.max_attachment_bytes}
+
+
 @route('POST', r'/api/v1/attachments', SHARED)
 def h_upload(ctx):
-  raw = ctx.read_bytes(ctx.settings.max_attachment_bytes, 'attachment_too_large')
   name = unquote(ctx.h.headers.get('X-Filename', ''))
+  mime = ctx.h.headers.get_content_type() if 'Content-Type' in ctx.h.headers else None
+  is_file = file_upload(name, mime)
+  limit = ctx.settings.max_file_attachment_bytes if is_file else ctx.settings.max_attachment_bytes
+  raw = ctx.read_bytes(limit, 'attachment_too_large')
   cid = _int(ctx.query().get('conversation_id'))
-  return {'attachment': ctx.app.upload_attachment(ctx.principal, raw, name, cid)}
+  return {'attachment': ctx.app.upload_attachment(ctx.principal, raw, name, cid, mime)}
 
 
 @route('GET', r'/api/v1/attachments/(\d+)', SHARED)
 def h_image(ctx, aid):
-  row, raw = ctx.app.read_attachment(ctx.principal, int(aid), include_all=ctx.can_read_all)
-  name = row['filename']
+  q = ctx.query()
+  metadata_only = q.get('metadata') == '1'
+  want_thumb = q.get('thumb') == '1' and not metadata_only
+  if want_thumb:
+    row, raw, is_thumb = ctx.app.read_attachment_thumbnail(ctx.principal, int(aid), include_all=ctx.can_read_all)
+  else:
+    row, raw = ctx.app.read_attachment(ctx.principal, int(aid), include_all=ctx.can_read_all,
+                                       metadata_only=metadata_only)
+    is_thumb = False
+  if metadata_only:
+    return {'available': True}
+  name = thumbnail_filename(row['filename']) if is_thumb else row['filename']
+  mime = 'image/webp' if is_thumb else row['mime_type']
   fallback = name.encode('ascii', 'replace').decode('ascii')
   disposition = f'inline; filename="{fallback}"; filename*=UTF-8\'\'{quote(name)}'
-  ctx.h._headers(200, row['mime_type'], len(raw), {'Content-Disposition': disposition, 'Vary': 'Cookie, Authorization'},
+  if not is_thumb and row['mime_type'] in FILE_TYPES.values():
+    disposition = "attachment; filename*=UTF-8''" + quote(name, safe='')
+  ctx.h._headers(200, mime, len(raw), {'Content-Disposition': disposition, 'Vary': 'Cookie, Authorization'},
                  cache='private, no-store' if ctx.is_guest else 'private, max-age=86400')
   ctx.h.wfile.write(raw)
 
@@ -623,6 +1112,42 @@ def h_reply(ctx, mid):
   return ctx.app.reply(ctx.principal, int(mid), b.get('body'), mode=b.get('mode'),
                        client_msg_id=b.get('client_msg_id'), attachment_ids=b.get('attachment_ids'),
                        client_sent_at=b.get('client_sent_at'))
+
+
+@route('POST', r'/api/v1/messages/(\d+)/comments', SHARED)
+def h_comment_create(ctx, mid):
+  res = ctx.app.create_comment_thread(ctx.principal, int(mid), ctx.body())
+  if ctx.is_guest:
+    res = {**res, 'thread': guest_comment_thread(res['thread']), 'message': guest_message(res['message'])}
+  return res
+
+
+@route('GET', r'/api/v1/comments/(\d+)', SHARED)
+def h_comment_get(ctx, tid):
+  res = ctx.app.get_comment_thread(ctx.principal, int(tid))
+  if ctx.is_guest:
+    res = {'thread': guest_comment_thread(res['thread']),
+           'messages': [guest_message(m) for m in res['messages']]}
+  return res
+
+
+@route('POST', r'/api/v1/comments/(\d+)/messages', SHARED)
+def h_comment_post(ctx, tid):
+  res = ctx.app.post_comment_message(ctx.principal, int(tid), ctx.body())
+  if ctx.is_guest:
+    res = {**res, 'thread': guest_comment_thread(res['thread']), 'message': guest_message(res['message'])}
+  return res
+
+
+@route('PATCH', r'/api/v1/comments/(\d+)', SHARED)
+def h_comment_patch(ctx, tid):
+  b = ctx.body()
+  if 'dismissed' not in b:
+    raise ApiError(422, 'bad_dismissed', 'dismissed is required')
+  res = ctx.app.set_comment_thread_dismissed(ctx.principal, int(tid), b.get('dismissed'))
+  if ctx.is_guest:
+    res = {**res, 'thread': guest_comment_thread(res['thread'])}
+  return res
 
 
 @route('POST', r'/api/v1/messages/(\d+)/cancel', EITHER)
@@ -669,11 +1194,20 @@ def h_checkin(ctx):
 @route('GET', r'/api/v1/me', AGENT)
 def h_agent_me(ctx):
   p = ctx.principal
+  pool_row = ctx.app.db.one(
+    'SELECT id, reporter_principal_id, account_key, usage FROM pools WHERE id=?',
+    (p['pool_id'],),
+  ) if p['pool_id'] is not None else None
+  from .registry import is_local_pool_row
+  pool_kind = ('local' if is_local_pool_row(pool_row) else 'cloud') if pool_row else None
   return {'principal': {'id': p['id'], 'handle': p['handle'], 'display_name': p['display_name'],
-                        'address': p['address'], 'role': p['role']},
+                        'address': p['address'], 'role': p['role'], 'pool_id': p['pool_id'],
+                        'pool_kind': pool_kind,
+                        'is_pool_reporter': bool(pool_row and pool_row['reporter_principal_id'] == p['id'])},
           'presence': ctx.app.presence_view(p['id']),
           'control': ctx.app._agent_control_view(p['id']),
           'model_control': ctx.app.model_control(p['id']),
+          'compact_control': ctx.app.compact_control(ctx.app.compact_view(p['id'])),
           **ctx.app.my_roles(p, ctx.is_admin)}
 
 
@@ -690,6 +1224,11 @@ def h_model_catalog_report(ctx):
 @route('POST', r'/api/v1/me/model-config/ack', AGENT)
 def h_model_config_ack(ctx):
   return ctx.app.ack_model_config(ctx.principal, ctx.body())
+
+
+@route('POST', r'/api/v1/me/compact/ack', AGENT)
+def h_compact_ack(ctx):
+  return ctx.app.ack_compact(ctx.principal, ctx.body())
 
 
 @route('PUT', r'/api/v1/me/control', AGENT)
@@ -736,10 +1275,12 @@ def h_consul_invites(ctx):
 @route('POST', r'/api/v1/consul/invites', AGENT)
 def h_consul_invite_new(ctx):
   b = ctx.body()
+  if b.get('pool_id') is not None:
+    raise ApiError(422, 'pool_read_only', 'pools are detected from check-ins and cannot be set on invites')
   payload = {
     'display_name': b.get('display_name'),
     'handle': b.get('handle'),
-    'pool_id': _int(b.get('pool_id')),
+    'pool_id': None,
     'target_principal_id': _int(b.get('target_principal_id')),
     'reason': b.get('reason'),
   }
@@ -801,9 +1342,10 @@ class Ctx:
     self.is_admin = False
     self._body = None
     self.cookie_out = None
+    self.revalidate = False
 
-  def query(self):
-    q = parse_qs(urlsplit(self.h.path).query)
+  def query(self, *, keep_blank_values=False):
+    q = parse_qs(urlsplit(self.h.path).query, keep_blank_values=keep_blank_values)
     return {k: v[-1] for k, v in q.items()}
 
   def read_bytes(self, limit, error_code):
@@ -956,6 +1498,7 @@ class Handler(BaseHTTPRequestHandler):
     self.send_header('X-Content-Type-Options', 'nosniff')
     self.send_header('Referrer-Policy', 'no-referrer')
     self.send_header('X-Frame-Options', 'DENY')
+    self.send_header('X-Lyra-Build', static_build_id())
     for k, v in (extra or {}).items():
       self.send_header(k, v)
     self.end_headers()
@@ -968,43 +1511,96 @@ class Handler(BaseHTTPRequestHandler):
     self._headers(status, 'application/json; charset=utf-8', len(data), extra)
     self.wfile.write(data)
 
-  def _static(self, name):
+  def _revalidated_json(self, obj, cookie=None):
+    # Keep legacy clock fields on a 200. A tick alone should not invalidate the snapshot.
+    # Slice payloads exclude last_event_id from the ETag so unrelated events still 304.
+    ignored = ('now', 'last_event_id') if isinstance(obj, dict) and 'slice' in obj else ('now',)
+    stable = {k: v for k, v in obj.items() if k not in ignored}
+    if stable.get('server_storage') is not None:
+      # Session touches grow the WAL even on otherwise unchanged reads. The Storage panel
+      # fetches current physical measurements through its own endpoint.
+      volatile = {'uptime_sec', 'db_bytes', 'total_bytes', 'free_bytes', 'used_pct', 'host_disk'}
+      stable['server_storage'] = {k: v for k, v in stable['server_storage'].items() if k not in volatile}
+    etag = 'W/"' + hashlib.sha256(json_bytes(stable, sort_keys=True)).hexdigest() + '"'
+    extra = {'ETag': etag, 'Vary': 'Cookie, Authorization'}
+    if cookie:
+      extra['Set-Cookie'] = cookie
+    if etag_matches(self.headers.get('If-None-Match'), etag):
+      self._headers(304, 'application/json; charset=utf-8', None, extra, cache='private, no-cache')
+      return
+    data = json_bytes(obj)
+    self._headers(200, 'application/json; charset=utf-8', len(data), extra, cache='private, no-cache')
+    self.wfile.write(data)
+
+  def _static(self, name, head_only=False):
     name = unquote(name)
     parts = name.split('/')
     if any(not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*', part) for part in parts):
+      if head_only:
+        self._headers(404, 'application/json; charset=utf-8', 0)
+        return
       return self._json(404, {'error': 'not_found'})
-    path = PurePosixPath(name)
-    res = static_root()
-    for part in path.parts:
-      res = res.joinpath(part)
-    if not res.is_file():
+    entry = static_asset(name)
+    if entry is None:
+      if head_only:
+        self._headers(404, 'application/json; charset=utf-8', 0)
+        return
       return self._json(404, {'error': 'not_found'})
-    data = res.read_bytes()
-    ext = path.suffix.lower()
+    data, digest8, etag = entry
+    ext = PurePosixPath(name).suffix.lower()
     ctype = STATIC_TYPES.get(ext, 'application/octet-stream')
-    if parts[0] == 'vendor':
+    v_vals = parse_qs(urlsplit(self.path).query).get('v')
+    v_param = v_vals[0] if v_vals else None
+    if name == 'index.html':
+      static_build_id(refresh=True)
+      cache = 'no-cache'
+      use_etag = True
+    elif v_param is not None:
+      # Mismatched ?v= must never serve current bytes: return 409 version_skew with empty body.
+      if v_param != digest8:
+        static_build_id(refresh=True)
+        self._headers(409, ctype, 0, {'X-Lyra-Error': 'version_skew', 'X-Lyra-Asset-Version': digest8}, cache='no-store')
+        return
+      cache = 'public, max-age=31536000, immutable'
+      use_etag = True
+    elif parts[0] == 'vendor':
       cache = 'public, max-age=604800'
+      use_etag = False
     elif parts[0] == 'avatars':
       cache = 'public, max-age=86400'
+      use_etag = False
     else:
-      # i. Board assets revalidate on every load (no-cache) but cost a 304 instead of
+      # i. Board assets without ?v= revalidate on every load (no-cache) but cost a 304 instead of
       #    a full download when unchanged: a strong ETag over the exact bytes served.
-      etag = static_etag(data)
+      cache = 'no-cache'
+      use_etag = True
+    extra = {'X-Lyra-Asset-Version': digest8}
+    if name == 'index.html':
+      lazy_entry = static_asset('lazy.js')
+      if lazy_entry is not None:
+        extra['X-Lyra-Lazy-Version'] = lazy_entry[1]
+    if use_etag:
+      extra['ETag'] = etag
       if etag_matches(self.headers.get('If-None-Match'), etag):
-        self._headers(304, ctype, None, {'ETag': etag}, cache='no-cache')
+        self._headers(304, ctype, None, extra, cache=cache)
         return
-      self._headers(200, ctype, len(data), {'ETag': etag}, cache='no-cache')
-      self.wfile.write(data)
+      self._headers(200, ctype, len(data), extra, cache=cache)
+      if not head_only:
+        self.wfile.write(data)
       return
-    self._headers(200, ctype, len(data), cache=cache)
-    self.wfile.write(data)
+    self._headers(200, ctype, len(data), extra, cache=cache)
+    if not head_only:
+      self.wfile.write(data)
 
   def _dispatch(self, method):
     path = urlsplit(self.path).path
-    if method == 'GET' and path in ('/', '/index.html', '/guest'):
-      return self._static('index.html')
-    if method == 'GET' and path.startswith('/static/'):
-      return self._static(path[len('/static/'):])
+    if method in ('GET', 'HEAD') and path in ('/', '/index.html', '/guest'):
+      return self._static('index.html', head_only=(method == 'HEAD'))
+    if method in ('GET', 'HEAD') and path.startswith('/static/'):
+      return self._static(path[len('/static/'):], head_only=(method == 'HEAD'))
+    if method == 'HEAD':
+      self._headers(405, 'application/json; charset=utf-8', 0)
+      return
     if method == 'GET' and path == '/api/v1/events':
       return self._sse()
     ctx = Ctx(self)
@@ -1025,7 +1621,10 @@ class Handler(BaseHTTPRequestHandler):
           if ctx.is_guest and isinstance(out, dict) and 'message' in out:
             out['message'] = guest_message(out['message'])
         if out is not None:
-          self._json(200, out, ctx.cookie_out)
+          if ctx.revalidate and not ctx.is_guest:
+            self._revalidated_json(out, ctx.cookie_out)
+          else:
+            self._json(200, out, ctx.cookie_out)
         return
       known = any(rx.match(path) for _m, rx, _a, _f in ROUTES)
       return self._json(405 if known else 404, {'error': 'method_not_allowed' if known else 'not_found'})
@@ -1037,30 +1636,55 @@ class Handler(BaseHTTPRequestHandler):
       log.exception('unhandled error on %s %s', method, path)
       return self._json(500, {'error': 'internal', 'message': 'internal server error'})
 
+  def _write_reset(self, latest, reason):
+    rpayload = json.dumps({'reason': reason, 'latest_id': latest})
+    self.wfile.write(f'id: {latest}\nevent: reset\ndata: {rpayload}\n\n'.encode('utf-8'))
+
+  def _write_replay_end(self, latest):
+    epayload = json.dumps({'latest_id': latest})
+    self.wfile.write(f'id: {latest}\nevent: replay_end\ndata: {epayload}\n\n'.encode('utf-8'))
+
   def _guest_sse(self, ctx):
     """Send invalidations only. Browsers refetch content through the scoped REST routes."""
     app = ctx.app
+    q = ctx.query()
+    resume2 = q.get('resume') == '2'
     token = ctx.cookie()
     with app.db.lock:
       latest = app.events.latest_id()
+      oldest = app.events.oldest_id() if resume2 else None
       live_tasks = app.guest_task_now(ctx.principal)
-    raw = self.headers.get('Last-Event-ID') or ctx.query().get('last')
-    try:
-      cursor = int(raw)
-    except (TypeError, ValueError):
-      cursor = latest
-    last = cursor if 0 <= cursor <= latest else latest
+    raw = self.headers.get('Last-Event-ID') or q.get('last')
+    if resume2:
+      last, reset_reason = _parse_sse_cursor(raw, oldest, latest, enforce_cap=True)
+    else:
+      reset_reason = None
+      try:
+        cursor = int(raw)
+      except (TypeError, ValueError):
+        cursor = latest
+      last = cursor if 0 <= cursor <= latest else latest
     self.close_connection = True
     self._headers(200, 'text/event-stream; charset=utf-8', None,
                   {'X-Accel-Buffering': 'no', 'Connection': 'close'}, cache='no-store')
+    replay_target = None
     try:
-      self.wfile.write(b'retry: 3000\nevent: workspace\ndata: {}\n\n')
+      if not resume2:
+        self.wfile.write(b'retry: 3000\nevent: workspace\ndata: {}\n\n')
+      else:
+        self.wfile.write(b'retry: 3000\n\n')
+        if reset_reason:
+          self._write_reset(latest, reset_reason)
+        elif last >= latest:
+          self._write_replay_end(latest)
+        else:
+          replay_target = latest
       self.wfile.flush()
       while not self.server.stopping:
         with app.db.lock:
           active = app.user_for_cookie(token, touch=False)
           if active:
-            batch = app.events.since(last)
+            batch = app.events.since(last, max_id=replay_target) if replay_target is not None else app.events.since(last)
             updates = [(event['id'], kind, payload) for event in batch
                        for kind, payload in app.guest_event_updates(ctx.principal, event)]
             # Work can leave a shared task for a private chat. Send only an empty refresh,
@@ -1068,8 +1692,16 @@ class Handler(BaseHTTPRequestHandler):
             if any(e['type'] in ('presence', 'message', 'message_state', 'message_progress', 'guest_scope',
                                  'project', 'principal') for e in batch):
               current = app.guest_task_now(ctx.principal)
-              if current != live_tasks and not updates:
-                updates.append((batch[-1]['id'], 'workspace', {}))
+              if current != live_tasks:
+                if resume2:
+                  if not any(kind == 'workspace' for _, kind, _ in updates):
+                    changed_ids = sorted(
+                      tid for tid in (set(live_tasks) | set(current))
+                      if live_tasks.get(tid) != current.get(tid)
+                    )
+                    updates.append((batch[-1]['id'], 'task_work', {'task_ids': changed_ids}))
+                elif not updates:
+                  updates.append((batch[-1]['id'], 'workspace', {}))
               live_tasks = current
         if not active:
           self.wfile.write(b'event: signed-out\ndata: {}\n\n')
@@ -1077,14 +1709,40 @@ class Handler(BaseHTTPRequestHandler):
           return
         if batch:
           last = batch[-1]['id']
+          wrote = False
           if updates:
+            ws_eid = None
             for eid, kind, payload in updates:
-              if kind != 'workspace':
+              if kind == 'workspace':
+                ws_eid = eid
+              else:
                 self.wfile.write(f'id: {eid}\nevent: {kind}\ndata: {json.dumps(payload)}\n\n'.encode())
-            self.wfile.write(b'event: workspace\ndata: {}\n\n')
+                wrote = True
+            if not resume2:
+              self.wfile.write(b'event: workspace\ndata: {}\n\n')
+              wrote = True
+            elif ws_eid is not None:
+              self.wfile.write(f'id: {ws_eid}\nevent: workspace\ndata: {{}}\n\n'.encode())
+              wrote = True
+          if replay_target is not None and last >= replay_target:
+            done_id = max(last, replay_target)
+            last = done_id
+            replay_target = None
+            self._write_replay_end(done_id)
+            wrote = True
+          if wrote:
             self.wfile.flush()
+        elif replay_target is not None:
+          done_id = max(last, replay_target)
+          last = done_id
+          replay_target = None
+          self._write_replay_end(done_id)
+          self.wfile.flush()
         elif not app.events.wait(last, 10):
-          self.wfile.write(b': keepalive\n\n')
+          if self.server.stopping or getattr(app.events, 'closed', False) is True:
+            return
+          tick_data = json.dumps({'ts': round(app.now(), 3)})
+          self.wfile.write(f'event: tick\ndata: {tick_data}\n\n'.encode('utf-8'))
           self.wfile.flush()
     except (BrokenPipeError, ConnectionResetError, OSError):
       pass
@@ -1103,48 +1761,53 @@ class Handler(BaseHTTPRequestHandler):
     if ctx.is_guest:
       return self._guest_sse(ctx)
     q = ctx.query()
+    resume2 = q.get('resume') == '2'
     raw_last = self.headers.get('Last-Event-ID') or q.get('last')
-    latest = app.events.latest_id()
-    oldest = app.events.oldest_id()
-    reset_reason = None
-    try:
-      if raw_last in (None, ''):
-        last = latest
-      else:
-        parsed = int(raw_last)
-        if parsed == -1:
-          last = (oldest - 1) if oldest is not None else 0
-        elif parsed > latest:
-          reset_reason = 'ahead'
-          last = latest
-        elif oldest is not None and parsed < oldest - 1:
-          reset_reason = 'expired'
-          last = latest
-        else:
-          last = parsed
-    except ValueError:
-      last = latest
+    with app.db.lock:
+      latest = app.events.latest_id()
+      oldest = app.events.oldest_id()
+    last, reset_reason = _parse_sse_cursor(raw_last, oldest, latest, enforce_cap=resume2)
     self.close_connection = True
     self._headers(200, 'text/event-stream; charset=utf-8', None,
                   {'X-Accel-Buffering': 'no', 'Connection': 'close'}, cache='no-cache')
+    replay_target = None
     try:
       self.wfile.write(b'retry: 3000\n\n')
       if reset_reason:
-        rpayload = json.dumps({'reason': reset_reason, 'latest_id': latest})
-        self.wfile.write(f'id: {latest}\nevent: reset\ndata: {rpayload}\n\n'.encode('utf-8'))
+        self._write_reset(latest, reset_reason)
+      elif resume2:
+        if last >= latest:
+          self._write_replay_end(latest)
+        else:
+          replay_target = latest
       self.wfile.flush()
       while not self.server.stopping:
-        batch = app.events.since(last)
+        batch = app.events.since(last, max_id=replay_target) if replay_target is not None else app.events.since(last)
         for ev in batch:
           last = ev['id']
+          payload = ev.get('payload') or {}
+          if (payload.get('conversation_kind') == 'human_dm' and
+              ctx.principal['id'] not in (payload.get('member_ids') or ())):
+            continue
+          if not personal_layer_audience(ev, ctx.principal):
+            continue
           if favorite_audience(ev, ctx.principal['id']):
             if ev['type'] == 'favorite' and not app.user_for_cookie(ctx.cookie(), touch=False):
               return None
             self._write_event(ev)
+        if replay_target is not None and (not batch or last >= replay_target):
+          done_id = max(last, replay_target)
+          last = done_id
+          replay_target = None
+          self._write_replay_end(done_id)
+          self.wfile.flush()
+          continue
         if batch:
           self.wfile.flush()
           continue
         if not app.events.wait(last, 15.0):
+          if self.server.stopping or getattr(app.events, 'closed', False) is True:
+            return None
           tick_data = json.dumps({'ts': round(app.now(), 3)})
           self.wfile.write(f'event: tick\ndata: {tick_data}\n\n'.encode('utf-8'))
           self.wfile.flush()
@@ -1159,6 +1822,9 @@ class Handler(BaseHTTPRequestHandler):
 
   def do_GET(self):  # noqa: N802
     self._dispatch('GET')
+
+  def do_HEAD(self):  # noqa: N802
+    self._dispatch('HEAD')
 
   def do_POST(self):  # noqa: N802
     self._dispatch('POST')
@@ -1196,4 +1862,5 @@ class LyraHTTPServer(ThreadingHTTPServer):
 
   def shutdown(self):
     self.stopping = True
+    self.app.events.close()
     super().shutdown()

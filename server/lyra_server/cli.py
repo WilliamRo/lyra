@@ -1,6 +1,6 @@
 # =============================================================================
 # cli.py: lyra-server serve | check-config | init-admin | reset-password |
-#         backup | restore
+#         backup | restore | charter-migrate
 # =============================================================================
 
 import argparse
@@ -94,7 +94,25 @@ def cmd_backup(args):
 
 def cmd_restore(args):
   s = _settings(args)
-  _print(backup_mod.restore(args.source, s.db_path, force=args.force))
+  _print(backup_mod.restore(args.source, s.db_path, force=args.force, memory_id_floor=args.memory_id_floor))
+  return 0
+
+
+def cmd_charter_migrate(args):
+  import sqlite3
+  from contextlib import closing
+  from .memory import preview_charter_migration
+  s = _settings(args)
+  if not args.dry_run:
+    print('charter migration runs automatically on server startup; pass --dry-run to preview', file=sys.stderr)
+    return 2
+  if not s.db_path.exists():
+    raise FileNotFoundError(f'no database at {s.db_path}')
+  # Open read-only without instantiating Database() so a dry run never modifies or locks the live DB.
+  uri = s.db_path.resolve().as_uri() + '?mode=ro'
+  with closing(sqlite3.connect(uri, uri=True)) as conn:
+    conn.row_factory = sqlite3.Row
+    _print(preview_charter_migration(conn))
   return 0
 
 
@@ -124,6 +142,10 @@ def build_parser():
   sp = add('restore', cmd_restore, 'restore a backup into the data directory')
   sp.add_argument('source')
   sp.add_argument('--force', action='store_true', help='move an existing database aside')
+  sp.add_argument('--memory-id-floor', type=int, metavar='N',
+                  help='reserve all memory citation IDs through N, including deleted notes; use a trusted upper bound')
+  sp = add('charter-migrate', cmd_charter_migrate, 'preview converting legacy role_policies texts into charter entries')
+  sp.add_argument('--dry-run', action='store_true', help='inspect legacy role_policies read-only and print split plan')
   return p
 
 

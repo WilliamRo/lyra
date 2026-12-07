@@ -18,10 +18,13 @@
   var THEMES = ['dark', 'light'];
   // Pinned, Direct Message, Project & task chats, DM Between Agents
   var CONV_GROUPS = ['pinned', 'dm', 'group', 'team'];
+  var CONV_TABS = ['dm', 'group'];
   var DEFAULT_COLLAPSED = ['team'];
   var SENATE_TABS = ['governance', 'servers'];
   var PROJECT_FILTERS = ['all', 'active', 'paused', 'completed', 'archived'];
-  var TASK_FILTERS = ['all', 'open', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'];
+  var TASK_FILTERS = ['all', 'open', 'planning', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'];
+  var CONV_LIST = { min: 240, max: 440, initial: 290 };
+  var PROJ_LIST = { min: 240, max: 440, initial: 300 };
   var SIDEBAR = { min: 280, max: 560, initial: 360 };
   var MAX_DRAFT = 20000;
   var MAX_IDS = 200;
@@ -98,20 +101,22 @@
 
   function defaults() {
     return {
-      activeTab: 'chats', selectedConvId: null, pendingAgentId: null, agentGroupMode: 'machine',
+      activeTab: 'chats', selectedConvId: null, pendingAgentId: null, pendingHumanId: null, agentGroupMode: 'machine',
       expandedAgentIds: [], expandedMachineIds: [], expandedProviderIds: [], expandedPoolIds: [],
-      activeProjectId: null, projectStatusFilter: 'all', taskStatusFilter: 'all', mobileChatView: 'list',
+      activeProjectId: null, projectStatusFilter: 'all', taskStatusFilter: 'all', taskPage: null, mobileChatView: 'list',
       projectView: 'list', theme: null, sidebarCollapsed: false, sidebarWidth: SIDEBAR.initial,
+      convListWidth: CONV_LIST.initial, projectListWidth: PROJ_LIST.initial, revokedExpanded: false,
       notify: false, quotaAlertDismissed: [], quotaAlertReportTimes: {}, mutedAgentIds: [], groupMentionsOnly: true, groupNotificationOverrides: {},
       collapsedConvGroups: DEFAULT_COLLAPSED.slice(), hiddenConvIds: [],
-      expandedProjectIds: [], senateTab: 'governance',
+      expandedProjectIds: [], convTab: 'dm', senateTab: 'governance',
     };
   }
 
-  function clampWidth(w) {
+  function clampWidth(w, bounds) {
+    bounds = bounds || SIDEBAR;
     var n = Math.round(Number(w));
-    if (!isFinite(n)) return SIDEBAR.initial;
-    return Math.max(SIDEBAR.min, Math.min(SIDEBAR.max, n));
+    if (!isFinite(n)) return bounds.initial;
+    return Math.max(bounds.min, Math.min(bounds.max, n));
   }
 
   // Restore rules from spec section 3.1. ctx lists what the current snapshot knows about;
@@ -134,16 +139,29 @@
     if (out.selectedConvId == null && r.pendingAgentId != null && (!agentOk || agentOk(r.pendingAgentId))) {
       out.pendingAgentId = r.pendingAgentId;
     }
+    var humanOk = has(c.humanIds);
+    if (out.selectedConvId == null && out.pendingAgentId == null && r.pendingHumanId != null &&
+        Number.isSafeInteger(r.pendingHumanId) && r.pendingHumanId > 0 && (!humanOk || humanOk(r.pendingHumanId))) {
+      out.pendingHumanId = r.pendingHumanId;
+    }
     var projOk = has(c.projectIds);
     if (r.activeProjectId != null && (!projOk || projOk(r.activeProjectId))) out.activeProjectId = r.activeProjectId;
     if (PROJECT_FILTERS.indexOf(r.projectStatusFilter) !== -1) out.projectStatusFilter = r.projectStatusFilter;
     if (TASK_FILTERS.indexOf(r.taskStatusFilter) !== -1) out.taskStatusFilter = r.taskStatusFilter;
+    var pg = r.taskPage;
+    if (pg && Number.isSafeInteger(pg.project) && pg.project > 0 && pg.project === out.activeProjectId && pg.filter === out.taskStatusFilter
+        && Number.isSafeInteger(pg.page) && pg.page > 0) {
+      out.taskPage = {project: pg.project, filter: pg.filter, page: pg.page};
+    }
     if (r.projectView === 'detail' && out.activeProjectId != null) out.projectView = 'detail';
-    if (r.mobileChatView === 'thread' && (out.selectedConvId != null || out.pendingAgentId != null)) {
+    if (r.mobileChatView === 'thread' && (out.selectedConvId != null || out.pendingAgentId != null || out.pendingHumanId != null)) {
       out.mobileChatView = 'thread';
     }
     if (THEMES.indexOf(r.theme) !== -1) out.theme = r.theme;      // null follows the system
     out.sidebarCollapsed = r.sidebarCollapsed === true;
+    out.revokedExpanded = r.revokedExpanded === true;
+    if (r.convListWidth != null) out.convListWidth = clampWidth(r.convListWidth, CONV_LIST);
+    if (r.projectListWidth != null) out.projectListWidth = clampWidth(r.projectListWidth, PROJ_LIST);
     if (r.sidebarWidth != null) out.sidebarWidth = clampWidth(r.sidebarWidth);
     out.notify = r.notify === true;
     out.groupMentionsOnly = r.groupMentionsOnly !== false;
@@ -175,6 +193,7 @@
     }
     out.hiddenConvIds = idList(r.hiddenConvIds, has(c.convIds));
     out.expandedProjectIds = idList(r.expandedProjectIds, has(c.projectIds));   // projects showing their task chats
+    if (CONV_TABS.indexOf(r.convTab) !== -1) out.convTab = r.convTab;
     if (SENATE_TABS.indexOf(r.senateTab) !== -1) out.senateTab = r.senateTab;
     return out;
   }
@@ -187,10 +206,12 @@
       var a = list[i];
       if (!a || !Number.isInteger(a.id) || a.id <= 0) continue;
       if (out.some(function (x) { return x.id === a.id; })) continue;
+      const file = ['text/plain', 'text/x-patch', 'application/x-git-bundle'].includes(a.mime_type);
       out.push({
         id: a.id,
+        ...(file ? { kind: 'file', sha256: /^[a-f0-9]{64}$/.test(a.sha256) ? a.sha256 : null } : {}),
         filename: typeof a.filename === 'string' ? a.filename.slice(0, 200) : 'image',
-        mime_type: typeof a.mime_type === 'string' && /^image\/[a-z0-9.+-]+$/.test(a.mime_type) ? a.mime_type : null,
+        mime_type: typeof a.mime_type === 'string' && (file || /^image\/[a-z0-9.+-]+$/.test(a.mime_type)) ? a.mime_type : null,
         size_bytes: Number.isInteger(a.size_bytes) && a.size_bytes >= 0 ? a.size_bytes : null,
       });
     }
@@ -230,6 +251,7 @@
       key: function (ref) {
         var r = ref || {};
         if (r.convId != null) return DRAFT_PREFIX + 'conv:' + r.convId + ns;
+        if (r.humanId != null) return DRAFT_PREFIX + 'dm:human:' + r.humanId + ns;
         if (r.agentId != null) return DRAFT_PREFIX + 'pending:' + r.agentId + ns;
         return null;
       },
@@ -259,6 +281,8 @@
   root.LyraStore = {
     version: '3.2.0',
     VIEW_KEY: VIEW_KEY,
+    CONV_LIST: Object.assign({}, CONV_LIST),
+    PROJ_LIST: Object.assign({}, PROJ_LIST),
     SIDEBAR: Object.assign({}, SIDEBAR),
     CONV_GROUPS: CONV_GROUPS.slice(),
     SENATE_TABS: SENATE_TABS.slice(),

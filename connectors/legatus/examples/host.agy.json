@@ -1,0 +1,35 @@
+{
+  "server": "http://127.0.0.1:8740",
+  "permission_policy": "workspace_write",
+  "teammate_policy": "read_only",
+  "guest_policy": "deny_all",
+  "workspaces": [
+    "~/legatus-workspaces"
+  ],
+  "providers": {
+    "agy": {
+      "kind": "acp",
+      "lyra_provider": "google",
+      "command": [
+        "agy",
+        "acp"
+      ],
+      "quota_cmd": [
+        "agy",
+        "-p",
+        "/quota",
+        "--output-format",
+        "json"
+      ],
+      "profile_arg": "--gemini-dir"
+    }
+  },
+  "sessions": [
+    {
+      "handle": "agy-agent",
+      "provider": "agy",
+      "workspace": "~/legatus-workspaces/agy-agent",
+      "max_turn_seconds": 1800
+    }
+  ]
+}

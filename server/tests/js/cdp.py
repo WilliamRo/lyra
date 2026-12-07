@@ -1,53 +1,109 @@
 # =============================================================================
-# cdp.py: Minimal Chrome DevTools Protocol client over --remote-debugging-pipe
-# (stdlib only). Used by the opt-in browser tests to emulate exact phone
+# cdp.py: Minimal Chrome DevTools Protocol client over a POSIX pipe or a
+# loopback WebSocket on Windows (stdlib only). Used to emulate exact phone
 # viewports (390x844, touch, DPR 2), evaluate scripts and capture screenshots.
+#
+# By default each worker reuses one headless Chrome process and isolates every
+# Chrome() instance inside its own ephemeral CDP BrowserContext (clean cookies,
+# localStorage, sessionStorage, cache, permissions, downloads and emulation),
+# disposing the context on close(). Set LYRA_CHROME_REUSE=0 to launch one
+# dedicated Chrome process per Chrome() instance instead.
 # =============================================================================
 
+import atexit
 import base64
 try:
   import fcntl
-except ImportError:  # Windows: no pipe-fd duplication; the opt-in browser tests skip there.
+except ImportError:  # Windows uses a loopback WebSocket instead.
   fcntl = None
+import hashlib
 import json
 import os
+from pathlib import Path
 import shutil
+import socket
+import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import weakref
 
 CHROME_CANDIDATES = [
-  os.environ.get('LYRA_CHROME') or '',
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   '/Applications/Chromium.app/Contents/MacOS/Chromium',
   shutil.which('google-chrome') or '', shutil.which('chromium') or '', shutil.which('chromium-browser') or '',
 ]
+if os.name == 'nt':
+  CHROME_CANDIDATES += [os.path.join(root, 'Google', 'Chrome', 'Application', 'chrome.exe')
+                        for name in ('ProgramFiles', 'ProgramFiles(x86)', 'LocalAppData')
+                        if (root := os.environ.get(name))]
+
+CHROME_REQUIRED = 'LYRA_BROWSER_TESTS=1 requires Chrome or Chromium. Install it or set LYRA_CHROME to its executable.'
+
+# Browser-domain commands that accept browserContextId so state never leaks across contexts.
+_CONTEXT_SCOPED_METHODS = frozenset({
+  'Browser.grantPermissions',
+  'Browser.resetPermissions',
+  'Browser.setPermission',
+  'Browser.setDownloadBehavior',
+})
+
+# Recycle the shared browser when idle after this many contexts to bound long-run RSS.
+_DEFAULT_MAX_CONTEXTS = 40
+
+_POOL_LOCK = threading.Lock()
+_SHARED_BROWSERS = {}
 
 
-def find_chrome():
-  if fcntl is None:
-    return None
-  for c in CHROME_CANDIDATES:
-    if c and os.path.exists(c):
+def find_chrome(candidates=None):
+  if candidates is None:
+    candidates = CHROME_CANDIDATES
+  for c in (os.environ.get('LYRA_CHROME'), *candidates):
+    if c and os.path.isfile(c) and os.access(c, os.X_OK):
       return c
   return None
+
+
+def _reuse_enabled(reuse):
+  if reuse is not None:
+    return bool(reuse)
+  return os.environ.get('LYRA_CHROME_REUSE', '1') != '0'
+
+
+def _max_contexts():
+  raw = os.environ.get('LYRA_CHROME_MAX_CONTEXTS')
+  if raw is None or not raw.strip():
+    return _DEFAULT_MAX_CONTEXTS
+  try:
+    return max(0, int(raw))
+  except ValueError:
+    return _DEFAULT_MAX_CONTEXTS
 
 
 class CDPError(RuntimeError):
   pass
 
 
-class Chrome:
-  """One headless browser with one page session."""
+def remove_profile(profile):
+  if os.name == 'nt':
+    # Chrome's children can briefly retain file handles after the browser exits.
+    for _ in range(20):
+      try:
+        shutil.rmtree(profile)
+        return
+      except FileNotFoundError:
+        if not os.path.exists(profile):
+          return
+      except PermissionError:
+        pass
+      time.sleep(0.1)
+  shutil.rmtree(profile, ignore_errors=True)
 
-  def __init__(self, binary=None):
-    binary = binary or find_chrome()
-    if not binary:
-      raise CDPError('Chrome not found')
-    if fcntl is None:
-      raise CDPError('the DevTools pipe transport needs POSIX fcntl')
-    self.profile = tempfile.mkdtemp(prefix='lyra-cdp-', dir=os.environ.get('LYRA_TEST_TMP'))
+
+class _PipeTransport:
+  def __init__(self, args):
     to_chrome_r, self._w = os.pipe()
     self._r, from_chrome_w = os.pipe()
     # Chrome reads commands from fd 3 and writes replies to fd 4. Move the child ends above 10
@@ -56,101 +112,501 @@ class Chrome:
     cw = fcntl.fcntl(from_chrome_w, fcntl.F_DUPFD, 10)
     os.close(to_chrome_r)
     os.close(from_chrome_w)
-    args = [binary, '--headless=new', '--remote-debugging-pipe', '--no-first-run', '--no-default-browser-check',
+    try:
+      self.proc = subprocess.Popen(
+        ['/bin/sh', '-c', f'exec "$0" "$@" 3<&{cr} 4>&{cw} {cr}<&- {cw}>&-'] + args,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=(cr, cw))
+    except OSError:
+      os.close(self._r)
+      os.close(self._w)
+      raise
+    finally:
+      os.close(cr)
+      os.close(cw)
+
+  def send(self, raw):
+    os.write(self._w, raw + b'\0')
+
+  def messages(self):
+    buf = b''
+    while True:
+      chunk = os.read(self._r, 1 << 16)
+      if not chunk:
+        return
+      buf += chunk
+      while b'\0' in buf:
+        raw, buf = buf.split(b'\0', 1)
+        yield raw
+
+  def close(self):
+    for fd in (self._w, self._r):
+      try:
+        os.close(fd)
+      except OSError:
+        pass
+
+
+class _WebSocketTransport:
+  """The browser-level DevTools socket, opened on IPv4 loopback only."""
+
+  def __init__(self, port, path, timeout):
+    self._socket = socket.create_connection(('127.0.0.1', port), timeout=timeout)
+    self._stream = self._socket.makefile('rb')
+    self._write_lock = threading.Lock()
+    try:
+      key = base64.b64encode(os.urandom(16))
+      self._socket.sendall((f'GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n'
+                            'Upgrade: websocket\r\nConnection: Upgrade\r\n'
+                            'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ').encode('ascii') + key + b'\r\n\r\n')
+      status = self._stream.readline(8192).split()
+      headers = {}
+      while (line := self._stream.readline(8192)) != b'\r\n':
+        name, sep, value = line.partition(b':')
+        if not sep or not line.endswith(b'\r\n'):
+          raise CDPError('invalid Chrome DevTools WebSocket response')
+        headers[name.lower()] = value.strip()
+      challenge = key + b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+      accept = base64.b64encode(hashlib.sha1(challenge).digest())
+      connection = headers.get(b'connection', b'').lower().split(b',')
+      if (status[:2] != [b'HTTP/1.1', b'101'] or headers.get(b'upgrade', b'').lower() != b'websocket'
+          or b'upgrade' not in (token.strip() for token in connection)
+          or headers.get(b'sec-websocket-accept') != accept):
+        raise CDPError('Chrome DevTools WebSocket upgrade failed')
+      self._socket.settimeout(None)
+    except BaseException:
+      self.close()
+      raise
+
+  def _send_frame(self, opcode, data):
+    size = len(data)
+    if size < 126:
+      header = bytes((0x80 | opcode, 0x80 | size))
+    elif size <= 0xffff:
+      header = struct.pack('!BBH', 0x80 | opcode, 0x80 | 126, size)
+    else:
+      header = struct.pack('!BBQ', 0x80 | opcode, 0x80 | 127, size)
+    mask = os.urandom(4)
+    data = bytes(value ^ mask[i & 3] for i, value in enumerate(data))
+    with self._write_lock:
+      self._socket.sendall(header + mask + data)
+
+  def send(self, raw):
+    self._send_frame(0x1, raw)
+
+  def _read(self, size):
+    data = self._stream.read(size)
+    if len(data) != size:
+      raise EOFError('Chrome DevTools socket closed')
+    return data
+
+  def messages(self):
+    fragments = None
+    while True:
+      first, second = self._read(2)
+      final, opcode = bool(first & 0x80), first & 0x0f
+      size = second & 0x7f
+      if first & 0x70 or second & 0x80 or (opcode >= 8 and (not final or size > 125)):
+        raise CDPError('invalid Chrome DevTools WebSocket frame')
+      if size == 126:
+        size, = struct.unpack('!H', self._read(2))
+      elif size == 127:
+        size, = struct.unpack('!Q', self._read(8))
+        if size > sys.maxsize:
+          raise CDPError('invalid Chrome DevTools WebSocket frame length')
+      data = self._read(size)
+      if opcode == 0x8:
+        return
+      if opcode == 0x9:
+        self._send_frame(0xA, data)
+      elif opcode == 0xA:
+        continue
+      elif opcode in (0x1, 0x2) and fragments is None:
+        if final:
+          yield data
+        else:
+          fragments = bytearray(data)
+      elif opcode == 0x0 and fragments is not None:
+        fragments.extend(data)
+        if final:
+          yield bytes(fragments)
+          fragments = None
+      else:
+        raise CDPError('unexpected Chrome DevTools WebSocket frame')
+
+  def close(self):
+    try:
+      self._socket.shutdown(socket.SHUT_RDWR)
+    except OSError:
+      pass
+    self._stream.close()
+    self._socket.close()
+
+
+def _connect_windows_chrome(proc, profile):
+  deadline = time.monotonic() + 15
+  port_file = Path(profile) / 'DevToolsActivePort'
+  while (remaining := deadline - time.monotonic()) > 0:
+    if proc.poll() is not None:
+      raise CDPError(f'Chrome exited before DevTools started (exit {proc.returncode})')
+    try:
+      port, path, *_ = port_file.read_text(encoding='ascii').splitlines()
+      port = int(port)
+    except (OSError, ValueError):
+      pass  # Chrome can create the file before both lines are readable.
+    else:
+      if 0 < port < 65536 and path.startswith('/devtools/browser/') and not any(c.isspace() for c in path):
+        return _WebSocketTransport(port, path, remaining)
+    time.sleep(min(0.05, remaining))
+  raise CDPError('Chrome did not publish DevToolsActivePort within 15 seconds')
+
+
+def _wait_for_exit(proc, terminate=False):
+  if terminate and proc.poll() is None:
+    proc.terminate()
+  try:
+    proc.wait(timeout=10)
+  except subprocess.TimeoutExpired:
+    proc.kill()
+    proc.wait()
+
+
+class _BrowserProcess:
+  """One headless Chrome process and its browser-level CDP connection."""
+
+  def __init__(self, binary, tmp_dir=None):
+    self.binary = binary
+    self.tmp_dir = tmp_dir or None
+    self.profile = tempfile.mkdtemp(prefix='lyra-cdp-', dir=self.tmp_dir)
+    self._windows = os.name == 'nt'
+    args = [binary, '--headless=new', '--no-first-run', '--no-default-browser-check',
             '--disable-gpu', '--disable-extensions', '--disable-background-networking', '--disable-sync',
-            '--hide-scrollbars', '--mute-audio', '--force-color-profile=srgb', f'--user-data-dir={self.profile}',
-            'about:blank']
-    self.proc = subprocess.Popen(
-      ['/bin/sh', '-c', f'exec "$0" "$@" 3<&{cr} 4>&{cw} {cr}<&- {cw}>&-'] + args,
-      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=(cr, cw))
-    os.close(cr)
-    os.close(cw)
+            '--hide-scrollbars', '--mute-audio', '--force-color-profile=srgb',
+            # Headless Linux hosts without a physical pointing device default desktop targets to
+            # (hover: none); pin fine+hover defaults while mobile=True touch emulation overrides them.
+            # Note: Emulation.setTouchEmulationEnabled(enabled=False) reverts Blink to host OS
+            # WebPreferences until the next navigation/reload or fresh target, so tests needing
+            # (hover: hover) and (pointer: fine) must navigate/reload or open a new desktop target.
+            '--blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2',
+            f'--user-data-dir={self.profile}', 'about:blank']
+    try:
+      if self._windows:
+        args[2:2] = ['--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1']
+        self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        try:
+          self._transport = _connect_windows_chrome(self.proc, self.profile)
+        except BaseException:
+          _wait_for_exit(self.proc, terminate=True)
+          raise
+      else:
+        args.insert(2, '--remote-debugging-pipe')
+        if sys.platform == 'darwin' and os.getenv('LYRA_E2E_PARALLEL'):
+          # Concurrent installed-Chrome instances can lose their updater's temporary bundle
+          # during launch. Chrome for Testing also omits this update-only clone.
+          # https://chromium.googlesource.com/chromium/src/+/HEAD/chrome/browser/mac/code_sign_clone_manager.mm
+          args.insert(1, '--disable-features=MacAppCodeSignClone')
+        self._transport = _PipeTransport(args)
+        self.proc = self._transport.proc
+    except BaseException:
+      remove_profile(self.profile)
+      raise
     self._id = 0
     self._lock = threading.Lock()
     self._pending = {}
-    self.events = []
-    self._buf = b''
+    self._session_owners = {}
+    self._default_owner = None
+    self._active_contexts = weakref.WeakSet()
+    self._total_contexts = 0
+    self._unhealthy = False
+    self._closed = False
     self._reader = threading.Thread(target=self._read_loop, daemon=True)
     self._reader.start()
-    self.session = None
 
-  # --- transport -------------------------------------------------------------
+  def is_alive(self):
+    return (not self._closed) and (not self._unhealthy) and (self.proc.poll() is None) and self._reader.is_alive()
+
+  def mark_unhealthy(self):
+    self._unhealthy = True
+
+  def register_session(self, session_id, owner):
+    with self._lock:
+      self._session_owners[session_id] = owner
+
+  def unregister_sessions(self, session_ids):
+    with self._lock:
+      for sid in session_ids:
+        self._session_owners.pop(sid, None)
 
   def _read_loop(self):
-    while True:
-      try:
-        chunk = os.read(self._r, 1 << 16)
-      except OSError:
-        break
-      if not chunk:
-        break
-      self._buf += chunk
-      while b'\0' in self._buf:
-        raw, self._buf = self._buf.split(b'\0', 1)
+    try:
+      for raw in self._transport.messages():
         msg = json.loads(raw)
         if 'id' in msg:
-          slot = self._pending.get(msg['id'])
+          with self._lock:
+            slot = self._pending.get(msg['id'])
           if slot:
             slot['msg'] = msg
             slot['ev'].set()
         else:
-          self.events.append(msg)
-    for slot in list(self._pending.values()):
-      slot['ev'].set()
+          sid = msg.get('sessionId')
+          with self._lock:
+            owner = self._session_owners.get(sid) if sid else self._default_owner
+            if owner is None and self._default_owner is not None:
+              owner = self._default_owner
+          if owner is not None:
+            owner._on_event(msg)
+    except (OSError, EOFError, CDPError):
+      pass
+    finally:
+      with self._lock:
+        self._unhealthy = True
+        pending = list(self._pending.values())
+      for slot in pending:
+        slot['ev'].set()
 
-  def send(self, method, params=None, session=True, timeout=30):
+  def send(self, method, params=None, session_id=None, timeout=30):
     with self._lock:
+      if self._closed or self._unhealthy:
+        raise CDPError(f'{method}: browser closed')
       self._id += 1
       mid = self._id
       slot = {'ev': threading.Event(), 'msg': None}
       self._pending[mid] = slot
       msg = {'id': mid, 'method': method, 'params': params or {}}
-      if session and self.session:
-        msg['sessionId'] = self.session
-      os.write(self._w, json.dumps(msg).encode() + b'\0')
-    if not slot['ev'].wait(timeout):
+      if session_id:
+        msg['sessionId'] = session_id
+      try:
+        self._transport.send(json.dumps(msg).encode())
+      except OSError:
+        self._pending.pop(mid, None)
+        self._unhealthy = True
+        raise CDPError(f'{method}: browser closed')
+    done = slot['ev'].wait(timeout)
+    with self._lock:
+      self._pending.pop(mid, None)
+    if not done:
       raise CDPError(f'{method} timed out')
-    self._pending.pop(mid, None)
     got = slot['msg']
     if got is None:
+      self._unhealthy = True
       raise CDPError(f'{method}: browser closed')
     if 'error' in got:
       raise CDPError(f"{method}: {got['error'].get('message')}")
     return got.get('result', {})
 
+  def close(self):
+    with self._lock:
+      if self._closed:
+        return
+      already_dead = self._unhealthy or self.proc.poll() is not None
+    if not already_dead:
+      try:
+        self.send('Browser.close', session_id=None, timeout=5)
+      except (CDPError, OSError):
+        pass
+    with self._lock:
+      self._closed = True
+      self._unhealthy = True
+      pending = list(self._pending.values())
+      self._pending.clear()
+      self._session_owners.clear()
+    for slot in pending:
+      slot['ev'].set()
+    _wait_for_exit(self.proc, terminate=self._windows)
+    self._transport.close()
+    if self._reader.is_alive() and threading.current_thread() is not self._reader:
+      self._reader.join(timeout=1)
+    remove_profile(self.profile)
+
+
+def _acquire_shared_browser(binary, owner):
+  tmp_dir = os.environ.get('LYRA_TEST_TMP') or ''
+  key = (binary, tmp_dir)
+  max_ctx = _max_contexts()
+  stale = None
+  with _POOL_LOCK:
+    browser = _SHARED_BROWSERS.get(key)
+    if browser is not None:
+      should_recycle = max_ctx > 0 and browser._total_contexts >= max_ctx and not browser._active_contexts
+      if not browser.is_alive() or should_recycle:
+        stale = _SHARED_BROWSERS.pop(key, None)
+        browser = None
+    if browser is None:
+      browser = _BrowserProcess(binary, tmp_dir=tmp_dir or None)
+      _SHARED_BROWSERS[key] = browser
+    browser._active_contexts.add(owner)
+    browser._total_contexts += 1
+  if stale is not None:
+    stale.close()
+  return browser
+
+
+def _release_shared_browser(browser, owner):
+  stale = None
+  key = (browser.binary, browser.tmp_dir or '')
+  with _POOL_LOCK:
+    browser._active_contexts.discard(owner)
+    if not browser.is_alive() and not browser._active_contexts:
+      if _SHARED_BROWSERS.get(key) is browser:
+        stale = _SHARED_BROWSERS.pop(key)
+      else:
+        stale = browser
+  if stale is not None:
+    stale.close()
+
+
+def close_shared_browsers():
+  """Shut down all pooled headless Chrome processes held by this worker."""
+  with _POOL_LOCK:
+    browsers = list(_SHARED_BROWSERS.values())
+    _SHARED_BROWSERS.clear()
+  for browser in browsers:
+    browser.close()
+
+
+atexit.register(close_shared_browsers)
+
+
+class Chrome:
+  """One isolated browser context (backing one or more tabs) on a headless Chrome."""
+
+  def __init__(self, binary=None, reuse=None):
+    binary = binary or find_chrome()
+    if not binary:
+      raise CDPError('Chrome not found')
+    if os.name != 'nt' and fcntl is None:
+      raise CDPError('the DevTools pipe transport needs POSIX fcntl')
+    self.session = None
+    self.events = []
+    self._navigations = {}
+    self._sessions = set()
+    self._targets = []
+    self._closed = False
+    self.browser_context_id = None
+    self._browser = None
+    self._pooled = _reuse_enabled(reuse)
+
+    if self._pooled:
+      for attempt in range(2):
+        browser = _acquire_shared_browser(binary, self)
+        self._browser = browser
+        try:
+          self.browser_context_id = browser.send('Target.createBrowserContext', {}, session_id=None, timeout=15)['browserContextId']
+          break
+        except (CDPError, OSError, KeyError):
+          browser.mark_unhealthy()
+          _release_shared_browser(browser, self)
+          self._browser = None
+          if attempt == 1:
+            raise
+    else:
+      self._browser = _BrowserProcess(binary, tmp_dir=os.environ.get('LYRA_TEST_TMP') or None)
+      self._browser._default_owner = self
+
+  @property
+  def proc(self):
+    return self._browser.proc if self._browser else None
+
+  @property
+  def profile(self):
+    return self._browser.profile if self._browser else None
+
+  def _on_event(self, msg):
+    self.events.append(msg)
+
+  # --- transport -------------------------------------------------------------
+
+  def send(self, method, params=None, session=True, timeout=30):
+    if self._closed or self._browser is None:
+      raise CDPError(f'{method}: browser closed')
+    p = dict(params) if params else {}
+    use_session = session
+    if self.browser_context_id and method in _CONTEXT_SCOPED_METHODS:
+      p.setdefault('browserContextId', self.browser_context_id)
+      use_session = False
+    sid = self.session if use_session else None
+    return self._browser.send(method, p, session_id=sid, timeout=timeout)
+
   # --- page helpers ----------------------------------------------------------
 
   def open_page(self, width, height, mobile=False, dpr=1):
-    target = self.send('Target.createTarget', {'url': 'about:blank'}, session=False)['targetId']
-    self.session = self.send('Target.attachToTarget', {'targetId': target, 'flatten': True}, session=False)['sessionId']
-    for m in ('Page.enable', 'Runtime.enable', 'Log.enable'):
-      self.send(m)
-    self.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': height, 'deviceScaleFactor': dpr,
-                                                     'mobile': mobile})
-    if mobile:
-      self.send('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 5})
-    self.send('Emulation.setFocusEmulationEnabled', {'enabled': True})
+    try:
+      params = {'url': 'about:blank'}
+      if self.browser_context_id:
+        params['browserContextId'] = self.browser_context_id
+      target = self.send('Target.createTarget', params, session=False)['targetId']
+      self._targets.append(target)
+      sid = self.send('Target.attachToTarget', {'targetId': target, 'flatten': True}, session=False)['sessionId']
+      self._sessions.add(sid)
+      self._browser.register_session(sid, self)
+      self.session = sid
+      for m in ('Page.enable', 'Runtime.enable', 'Log.enable'):
+        self.send(m)
+      self.send('Page.setLifecycleEventsEnabled', {'enabled': True})
+      self.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': height, 'deviceScaleFactor': dpr,
+                                                       'mobile': mobile})
+      if mobile:
+        self.send('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 5})
+      self.send('Emulation.setFocusEmulationEnabled', {'enabled': True})
+    except BaseException:
+      self.close()
+      raise
     return self
 
   def grant(self, origin, permissions):
     self.send('Browser.grantPermissions', {'origin': origin, 'permissions': permissions}, session=False)
 
   def navigate(self, url, timeout=20):
-    self.events = [e for e in self.events if e.get('method') != 'Page.loadEventFired']
-    self.send('Page.navigate', {'url': url})
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-      if any(e.get('method') == 'Page.loadEventFired' for e in self.events):
-        return
+    sid = self.session
+    event_start = len(self.events)
+    result = self.send('Page.navigate', {'url': url})
+    self._navigations[sid] = {'requestedUrl': url, 'result': result}
+    if result.get('errorText'):
+      raise CDPError('page navigation failed' + self._navigation_diagnostics())
+    loader = result.get('loaderId')
+    if not loader:  # Same-document navigation has no new load event.
+      return
+    # An earlier document can finish while Chrome waits for the next response.
+    # Wait for the main frame and the loader this navigation created.
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+      for e in self.events[event_start:]:
+        if e.get('method') == 'Page.lifecycleEvent' and e.get('sessionId') == sid:
+          params = e['params']
+          if params['name'] == 'load' and params['frameId'] == result['frameId'] and params['loaderId'] == loader:
+            return
       time.sleep(0.05)
-    raise CDPError('page load timed out')
+    raise CDPError('page load timed out' + self._navigation_diagnostics())
+
+  def _navigation_diagnostics(self):
+    navigation = self._navigations.get(self.session)
+    if navigation is None:
+      return ''
+    detail = dict(navigation)
+    try:
+      frame = self.send('Page.getFrameTree', timeout=2)['frameTree']['frame']
+      detail['frame'] = {k: frame.get(k) for k in ('url', 'loaderId', 'unreachableUrl') if k in frame}
+    except (CDPError, KeyError) as exc:
+      detail['frameError'] = str(exc)
+    try:
+      result = self.send('Runtime.evaluate', {'returnByValue': True, 'expression': """({
+        readyState: document.readyState,
+        status: performance.getEntriesByType('navigation')[0]?.responseStatus ?? null,
+        failedResources: performance.getEntriesByType('resource').filter(e => e.responseStatus >= 400)
+          .slice(0, 10).map(e => ({path: new URL(e.name).pathname, status: e.responseStatus})),
+      })"""}, timeout=2)
+      detail['document'] = result.get('result', {}).get('value')
+    except CDPError as exc:
+      detail['documentError'] = str(exc)
+    return '\nNavigation: ' + json.dumps(detail, ensure_ascii=False)
 
   def eval(self, expr, timeout=30):
     r = self.send('Runtime.evaluate', {'expression': expr, 'awaitPromise': True, 'returnByValue': True,
                                        'userGesture': True}, timeout=timeout)
     if 'exceptionDetails' in r:
       d = r['exceptionDetails']
-      raise CDPError('eval failed: ' + str((d.get('exception') or {}).get('description') or d.get('text')))
+      raise CDPError('eval failed: ' + str((d.get('exception') or {}).get('description') or d.get('text'))
+                     + self._navigation_diagnostics())
     return r.get('result', {}).get('value')
 
   def wait_for(self, expr, timeout=60, interval=0.1):
@@ -160,7 +616,18 @@ class Chrome:
       if v:
         return v
       time.sleep(interval)
-    raise CDPError('timed out waiting for ' + expr)
+    raise CDPError('timed out waiting for ' + expr + self._navigation_diagnostics())
+
+  def tap(self, x, y):
+    if os.name == 'nt':
+      # Headless Chrome on Windows can emit touch events without the subsequent click
+      # for synthesizeTapGesture. An explicit touch sequence generates both.
+      self.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y}]})
+      self.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+      return
+    # Chromium dispatches both ends immediately at duration 0. A positive duration
+    # waits for another compositor tick, which can turn a short tap into a long press under load.
+    self.send('Input.synthesizeTapGesture', {'x': x, 'y': y, 'duration': 0, 'gestureSourceType': 'touch'})
 
   def screenshot(self, path):
     data = self.send('Page.captureScreenshot', {'format': 'png', 'captureBeyondViewport': False})['data']
@@ -184,17 +651,26 @@ class Chrome:
     return out
 
   def close(self):
-    try:
-      self.send('Browser.close', session=False, timeout=5)
-    except CDPError:
-      pass
-    try:
-      self.proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-      self.proc.kill()
-    for fd in (self._w, self._r):
-      try:
-        os.close(fd)
-      except OSError:
-        pass
-    shutil.rmtree(self.profile, ignore_errors=True)
+    if self._closed:
+      return
+    self._closed = True
+    browser = self._browser
+    sessions = list(self._sessions)
+    context_id = self.browser_context_id
+    self.session = None
+    self.browser_context_id = None
+    self._sessions.clear()
+    self._targets.clear()
+    self._navigations.clear()
+    if browser is None:
+      return
+    browser.unregister_sessions(sessions)
+    if self._pooled:
+      if context_id and browser.is_alive():
+        try:
+          browser.send('Target.disposeBrowserContext', {'browserContextId': context_id}, session_id=None, timeout=10)
+        except (CDPError, OSError):
+          browser.mark_unhealthy()
+      _release_shared_browser(browser, self)
+    else:
+      browser.close()

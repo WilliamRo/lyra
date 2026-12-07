@@ -1,0 +1,6 @@
+# Keep tracked static web assets on canonical LF across Windows/macOS/Linux so
+# content-hash stamps (?v=<8hex>), ETag parity, and cold-byte gates match Git blobs.
+server/lyra_server/static/**/*.js text eol=lf
+server/lyra_server/static/**/*.css text eol=lf
+server/lyra_server/static/**/*.html text eol=lf
+server/lyra_server/static/**/*.svg text eol=lf

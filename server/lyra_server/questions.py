@@ -3,16 +3,15 @@
 # =============================================================================
 """A derived, in-process index of open question cards (Task #67, contract #2869/#2877).
 
-No table stores it: the index is rebuilt from `messages` at startup and kept current by
-`send()` inside the same transaction as each insert, so a restart yields the same state as
-the live path. Visibility (viewer, project, task, asker and message state) is evaluated on
-every read; only matched answers, explicit deferrals and superseding cards close an entry.
+The index replays messages and explicit withdrawals in message order at startup.
+Visibility (viewer, project, task, asker and message state) is evaluated on each read.
 """
 import json
 import math
 import re
 
 from .db import loads
+from .events import ApiError
 from .guests import GUEST_CHATS
 from .messaging import QUESTION_FENCE, QUESTION_QUOTE
 
@@ -45,7 +44,7 @@ def _option(value):
     if not math.isfinite(value):
       return None
     return str(int(value)) if float(value).is_integer() else repr(float(value))
-  return _clip(value, 120) if isinstance(value, str) else None
+  return _clip(value, 300) if isinstance(value, str) else None
 
 
 def parse_question_spec(text):
@@ -196,7 +195,7 @@ def audience_allows(policy, viewer):
   return False
 
 
-ROW_SQL = """SELECT m.id, m.conversation_id, m.sender_id, m.body, m.reply_to_id, m.created_at,
+ROW_SQL = """SELECT m.id, m.conversation_id, m.sender_id, m.body, m.reply_to_id, m.comment_thread_id, m.created_at, m.state,
   p.kind AS sender_kind, p.role AS sender_role, p.handle AS sender_handle,
   cv.kind AS conversation_kind, cv.project_id, cv.task_id
   FROM messages m JOIN principals p ON p.id=m.sender_id JOIN conversations cv ON cv.id=m.conversation_id"""
@@ -207,8 +206,9 @@ ROW_SQL = """SELECT m.id, m.conversation_id, m.sender_id, m.body, m.reply_to_id,
 class QuestionsMixin:
 
   def _init_questions(self):
-    self._questions = {}     # (message_id, card_index) -> entry, open cards only
-    self._question_msgs = {}  # message_id -> {card_index: spec}, every top-level card, open or closed
+    self._questions = {}        # (message_id, card_index) -> entry, open cards only
+    self._question_msgs = {}    # message_id -> {card_index: spec}, every top-level card, open or closed
+    self._question_entries = {} # (message_id, card_index) -> entry, every top-level card for reopen on cancel
     with self.db.lock:
       self._questions_rebuild(self.db.conn)
 
@@ -216,38 +216,63 @@ class QuestionsMixin:
     """One pass over card messages and their replies, applied in id order like the live path."""
     self._questions = {}
     self._question_msgs = {}
+    self._question_entries = {}
     kinds = ','.join('?' * len(QUESTION_KINDS))
     rows = {r['id']: r for r in c.execute(
-      ROW_SQL + f" WHERE p.kind='agent' AND cv.kind IN ({kinds}) AND instr(lower(m.body), 'lyra-questions') > 0",
+      ROW_SQL + f" WHERE m.comment_thread_id IS NULL AND p.kind='agent' AND cv.kind IN ({kinds}) "
+                "AND instr(lower(m.body), 'lyra-questions') > 0",
       QUESTION_KINDS)}
     ids = list(rows)
     for n in range(0, len(ids), 400):
       chunk = ids[n:n + 400]
-      for r in c.execute(ROW_SQL + f" WHERE m.reply_to_id IN ({','.join('?' * len(chunk))})", chunk):
+      for r in c.execute(
+          ROW_SQL + f" WHERE m.comment_thread_id IS NULL AND m.reply_to_id IN ({','.join('?' * len(chunk))})",
+          chunk):
         rows.setdefault(r['id'], r)
-    for mid in sorted(rows):
-      self._questions_apply(rows[mid], None)
+    # Withdrawals are not chat messages. Replay each one after the last message
+    # that existed at that point, before a subsequent reply can match the card.
+    withdrawals = {}
+    for record in c.execute('SELECT after_message_id,message_id,card_index FROM question_withdrawals'):
+      withdrawals.setdefault(record['after_message_id'], []).append((record['message_id'], record['card_index']))
+    for mid in sorted(rows.keys() | withdrawals.keys()):
+      if mid in rows:
+        self._questions_apply(rows[mid], None)
+      for key in withdrawals.get(mid, ()):
+        if key in self._questions:
+          self._questions_close(key, self._questions[key], 'withdrawn', None)
+
+  def _questions_apply_reply(self, row, emit, only_indices=None):
+    """Apply a single non-agent reply against open cards on its reply_to target."""
+    reply_to = row['reply_to_id']
+    cards = self._question_msgs.get(reply_to) if reply_to is not None else None
+    if not cards or row['sender_kind'] == 'agent' or row['state'] == 'cancelled':
+      return
+    replier = {'kind': row['sender_kind'], 'role': row['sender_role'], 'handle': row['sender_handle']}
+    all_allowed = [i for i, spec in cards.items() if may_answer(spec['can_answer'], replier)]
+    allowed = [i for i in all_allowed if only_indices is None or i in only_indices]
+    if not allowed:
+      return
+    hits = [i for i in allowed if reads_answers(cards[i], row['body'])]
+    cutoff = self.settings.question_legacy_cutoff_id
+    legacy = cutoff is not None and row['id'] <= cutoff
+    if hits or legacy:
+      # A repeat answer to an already-closed card must never close its siblings.
+      closures = [(i, 'answered' if hits else 'replied') for i in (hits or allowed)]
+    elif only_indices is not None and any(spec.get('closing_reply_id') == row['id'] for spec in cards.values()):
+      closures = []
+    else:
+      deferrals = [i for i in all_allowed if (reply_to, i) in self._questions
+                   and deferred_note(cards[i], row['body']) is not None]
+      closures = [(deferrals[0], 'deferred')] if len(deferrals) == 1 and (only_indices is None or deferrals[0] in only_indices) else []
+    for index, reason in closures:
+      key = (reply_to, index)
+      if key in self._questions:
+        cards[index]['closing_reply_id'] = row['id']
+        self._questions_close(key, self._questions[key], reason, emit)
 
   def _questions_apply(self, row, emit):
     """Close what this message answers or supersedes, then open its own cards."""
-    reply_to = row['reply_to_id']
-    cards = self._question_msgs.get(reply_to) if reply_to is not None else None
-    if cards and row['sender_kind'] != 'agent':
-      replier = {'kind': row['sender_kind'], 'role': row['sender_role'], 'handle': row['sender_handle']}
-      deferrals = []
-      for index, spec in cards.items():
-        entry = self._questions.get((reply_to, index))
-        if entry is None or not may_answer(spec['can_answer'], replier):
-          continue
-        if reads_answers(spec, row['body']):
-          spec['closing_reply_id'] = row['id']
-          self._questions_close((reply_to, index), entry, 'answered', emit)
-        elif deferred_note(spec, row['body']) is not None:
-          deferrals.append((index, entry))
-      if len(deferrals) == 1:
-        index, entry = deferrals[0]
-        cards[index]['closing_reply_id'] = row['id']
-        self._questions_close((reply_to, index), entry, 'deferred', emit)
+    self._questions_apply_reply(row, emit)
     if (row['sender_kind'] != 'agent' or row['conversation_kind'] not in QUESTION_KINDS
         or 'lyra-questions' not in row['body'].lower()):
       return
@@ -269,12 +294,14 @@ class QuestionsMixin:
         'question_count': len(spec['questions']), 'policy': spec['can_answer'], 'spec': spec,
       }
       self._questions[(row['id'], index)] = entry
+      self._question_entries[(row['id'], index)] = entry
       self._question_msgs.setdefault(row['id'], {})[index] = spec
       if emit:
         emit('open', entry)
 
   def _questions_close(self, key, entry, reason, emit):
     self._questions.pop(key, None)
+    entry['spec']['close_reason'] = reason
     if emit:
       emit('closed', entry, reason)
 
@@ -291,7 +318,7 @@ class QuestionsMixin:
   def _questions_on_insert(self, c, mid):
     """Called by send() inside its transaction, right after the message row is written."""
     row = c.execute(ROW_SQL + ' WHERE m.id=?', (mid,)).fetchone()
-    if row is not None:
+    if row is not None and row['comment_thread_id'] is None:
       self._questions_apply(row, self._questions_emitter(c))
 
   def _questions_touch(self, c, project_id=None, sender_id=None, message_id=None):
@@ -302,6 +329,84 @@ class QuestionsMixin:
               (message_id is not None and e['message_id'] == message_id))
     if any(hit(e) for e in self._questions.values()):
       self.events.append(c, 'question', op='refresh', project_id=project_id)
+
+  def _questions_on_cancel(self, c, mid):
+    """Reopen any card whose closing reply was cancelled before delivery, preserving rebuild parity."""
+    row = c.execute('SELECT reply_to_id, comment_thread_id FROM messages WHERE id=?', (mid,)).fetchone()
+    if row and row['comment_thread_id'] is None and row['reply_to_id'] is not None:
+      parent_id = row['reply_to_id']
+      cards = self._question_msgs.get(parent_id)
+      reopened = [idx for idx, spec in (cards or {}).items() if spec.get('closing_reply_id') == mid]
+      if reopened:
+        for idx in reopened:
+          spec = cards[idx]
+          spec.pop('closing_reply_id', None)
+          spec.pop('close_reason', None)
+          entry = self._question_entries.get((parent_id, idx))
+          if entry is not None:
+            self._questions[(parent_id, idx)] = entry
+        later_replies = {r['id']: r for r in c.execute(
+          ROW_SQL + " WHERE m.comment_thread_id IS NULL AND m.reply_to_id=? AND m.id>? "
+                    "AND m.state!='cancelled' ORDER BY m.id",
+          (parent_id, mid))}
+        supersedes = {}
+        for idx in reopened:
+          entry = self._question_entries.get((parent_id, idx))
+          if not entry or not entry['norm_title']:
+            continue
+          for other in self._question_entries.values():
+            if (other['message_id'] > mid and other['sender_id'] == entry['sender_id']
+                and other['conversation_id'] == entry['conversation_id']
+                and other['norm_title'] == entry['norm_title']):
+              supersedes.setdefault(other['message_id'], []).append(idx)
+        only = set(reopened)
+        for event_mid in sorted(later_replies.keys() | supersedes.keys()):
+          if event_mid in later_replies:
+            self._questions_apply_reply(later_replies[event_mid], None, only_indices=only)
+          for idx in supersedes.get(event_mid, ()):
+            key = (parent_id, idx)
+            if key in self._questions:
+              self._questions_close(key, self._questions[key], 'superseded', None)
+        emit = self._questions_emitter(c)
+        refreshed = False
+        for idx in reopened:
+          key = (parent_id, idx)
+          if key in self._questions:
+            emit('open', self._questions[key])
+          elif not refreshed:
+            entry = self._question_entries.get(key)
+            self.events.append(c, 'question', op='refresh', project_id=entry['project_id'] if entry else None)
+            refreshed = True
+    self._questions_touch(c, message_id=mid)
+
+  def withdraw_question(self, actor, mid, index):
+    key = (mid, index)
+    result = {'message_id': mid, 'card_index': index, 'reason': 'withdrawn'}
+    with self.db.lock:
+      with self.db.tx() as c:
+        person = c.execute('SELECT id,kind,status FROM principals WHERE id=?', (actor['id'],)).fetchone()
+        message = c.execute('SELECT sender_id,conversation_id FROM messages WHERE id=?', (mid,)).fetchone()
+        if not message:
+          raise ApiError(404, 'no_message', 'unknown message')
+        if not person or (person['kind'] != 'owner' and not (
+            person['kind'] == 'agent' and person['status'] == 'admitted' and person['id'] == message['sender_id']
+            and self._is_member(c, message['conversation_id'], person['id']))):
+          raise ApiError(403, 'withdraw_forbidden', 'only the asker or the Owner may withdraw this card')
+        spec = self._question_msgs.get(mid, {}).get(index)
+        if spec is None:
+          raise ApiError(404, 'no_card', 'unknown question card')
+        if spec.get('close_reason') == 'withdrawn':
+          return result
+        if key not in self._questions:
+          raise ApiError(409, 'card_closed', 'this question card is already closed')
+        entry = self._questions[key]
+        c.execute('INSERT INTO question_withdrawals(message_id,card_index,after_message_id,actor_id,withdrawn_at) '
+                  'SELECT ?,?,MAX(id),?,? FROM messages', (mid, index, person['id'], self.now()))
+        self._questions_emitter(c)('closed', entry, 'withdrawn')
+      # Keep other writers out until the committed terminal state is visible in memory.
+      self._questions_close(key, entry, 'withdrawn', None)
+    self.events.notify()
+    return result
 
   # === Reads ===
 
@@ -316,14 +421,15 @@ class QuestionsMixin:
           msg['closed_card_indices'] = [idx for idx, spec in self._question_msgs[parent['id']].items()
                                         if spec.get('closing_reply_id') == msg['id']]
         for idx, spec in self._question_msgs.get(msg['id'], {}).items():
+          msg.setdefault('question_states', {})[str(idx)] = spec.get('close_reason', 'open')
           if 'closing_reply_id' in spec:
             winners.setdefault(spec['closing_reply_id'], []).append((msg, idx))
       if winners:
         for row in self._batched(
-            'SELECT m.id,m.reply_to_id,m.body,p.id AS sender_id,p.kind,p.role,p.handle,p.display_name FROM messages m '
-            'JOIN principals p ON p.id=m.sender_id WHERE m.conversation_id=? AND m.id IN ({marks})',
+            'SELECT m.id,m.reply_to_id,m.body,m.state,p.id AS sender_id,p.kind,p.role,p.handle,p.display_name FROM messages m '
+            "JOIN principals p ON p.id=m.sender_id WHERE m.conversation_id=? AND m.state!='cancelled' AND m.id IN ({marks})",
             winners, head=(conversation_id,), c=self.db.conn):
-          reply = {'id': row['id'], 'reply_to': {'id': row['reply_to_id']}, 'body': row['body'],
+          reply = {'id': row['id'], 'reply_to': {'id': row['reply_to_id']}, 'body': row['body'], 'state': row['state'],
                    'sender': {'id': row['sender_id'], 'kind': row['kind'], 'role': row['role'], 'handle': row['handle'],
                               'display_name': row['display_name']}}
           for msg, idx in winners[row['id']]:

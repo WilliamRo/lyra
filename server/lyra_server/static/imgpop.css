@@ -54,3 +54,7 @@
   .lyra-imgpop-btn { min-width: 44px; min-height: 44px; }
   .lyra-imgpop-bar { top: 8px; right: 8px; gap: 8px; }
 }
+@media (width < 640px) {
+  .lyra-imgpop-btn { min-width: var(--ctl-h-phone, 34px); min-height: var(--ctl-h-phone, 34px); height: var(--ctl-h-phone, 34px); }
+  .lyra-imgpop-bar { gap: 4px; }
+}

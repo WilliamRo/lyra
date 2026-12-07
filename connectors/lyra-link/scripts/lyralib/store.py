@@ -12,6 +12,7 @@ import time
 
 
 LEDGER_LIMIT = 500
+LEGATUS_MARKER = '.legatus-owned'
 
 
 def state_root():
@@ -39,10 +40,58 @@ def atomic_write(path, text, mode=0o600):
   atomic_write_bytes(path, text.encode('utf-8'), mode)
 
 
+def _attachments_directory(handle):
+  root = state_root().resolve()
+  directory = root / memory_handle(handle) / 'attachments'
+  if directory.resolve() != directory or _synced_directory(directory):
+    raise ValueError('attachment downloads require a local, non-synced handle directory')
+  if os.name == 'nt':
+    import ctypes
+    # Only local fixed, removable, and RAM drives (including resolved junction targets).
+    if ctypes.windll.kernel32.GetDriveTypeW(str(directory.anchor)) not in (2, 3, 6):
+      raise ValueError('attachment downloads require a local volume')
+  return directory
+
+
 def attachments_dir(handle):
-  p = hdir(handle) / 'attachments'
-  p.mkdir(mode=0o700, exist_ok=True)
-  return p
+  directory = _attachments_directory(handle)
+  directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+  return directory
+
+
+def private_attachment_path(dest_path):
+  dest = Path(dest_path).absolute()
+  directory = _attachments_directory(dest.parent.parent.name)
+  path = directory / dest.name
+  if dest.parent.resolve() != directory or path.resolve() != path or dest.resolve() != path:
+    raise ValueError('download destination must be in the private handle attachment directory')
+  directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+  if os.name == 'nt':
+    # Replace inherited and explicit grants on the dedicated download folder.
+    script = """
+$ErrorActionPreference = 'Stop'
+$p = $env:LYRA_ATTACHMENT_DIR
+$acl = [IO.Directory]::GetAccessControl($p)
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$user = $identity.User
+$owner = $acl.GetOwner([Security.Principal.SecurityIdentifier])
+if ($owner -ne $user -and $owner -ne $identity.Owner) { throw 'Unexpected folder owner' }
+if ($owner -ne $user) { $acl.SetOwner($user) }
+$acl.SetAccessRuleProtection($true, $false)
+foreach ($rule in @($acl.Access)) { [void]$acl.RemoveAccessRuleSpecific($rule) }
+$rule = [Security.AccessControl.FileSystemAccessRule]::new($user, 'FullControl',
+    'ContainerInherit, ObjectInherit', 'None', 'Allow')
+$acl.AddAccessRule($rule)
+[IO.Directory]::SetAccessControl($p, $acl)
+"""
+    subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
+                   env={**os.environ, 'LYRA_ATTACHMENT_DIR': str(directory)}, capture_output=True,
+                   creationflags=subprocess.CREATE_NO_WINDOW, timeout=15, check=True)
+  else:
+    if directory.stat().st_uid != os.getuid():
+      raise ValueError('unexpected attachment directory owner')
+    directory.chmod(0o700)
+  return path
 
 
 def _private_windows_file(path):
@@ -110,15 +159,19 @@ def memory_handle(handle):
   return handle
 
 
+def _synced_directory(directory):
+  sync_roots = (Path(value).resolve() for key in ('OneDrive', 'OneDriveCommercial', 'OneDriveConsumer')
+                if (value := os.environ.get(key)))
+  return any(directory.is_relative_to(sync) for sync in sync_roots) or any(
+      'dropbox' in part.casefold() or part.casefold().startswith(('onedrive', 'googledrive'))
+      or part.casefold() in ('google drive', 'icloud drive', 'iclouddrive', 'mobile documents', 'cloudstorage')
+      for part in directory.parts)
+
+
 def memory_path(handle):
   root = state_root().resolve()
   directory = root / memory_handle(handle)
-  sync_roots = (Path(value).resolve() for key in ('OneDrive', 'OneDriveCommercial', 'OneDriveConsumer')
-                if (value := os.environ.get(key)))
-  if directory.resolve() != directory or any(directory.is_relative_to(sync) for sync in sync_roots) or any(
-      'dropbox' in part.casefold() or part.casefold().startswith(('onedrive', 'googledrive'))
-      or part.casefold() in ('google drive', 'icloud drive', 'iclouddrive', 'mobile documents', 'cloudstorage')
-      for part in directory.parts):
+  if directory.resolve() != directory or _synced_directory(directory):
     raise ValueError('memory snapshot requires a local, non-synced handle directory')
   return directory / 'memory.md'
 

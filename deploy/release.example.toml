@@ -1,0 +1,51 @@
+# Copy outside the repository and replace the example values.
+remote = "origin"
+target_mode = "ssh"
+ssh_target = "192.0.2.10"
+# Optional trust root on the controller for the public HTTPS origin.
+# ca_bundle = "/example/controller/public-ca.pem"
+forbidden_commits = []
+
+[target]
+target_python = "/example/build/bin/python3"
+build_python = "/example/build/bin/python3"
+venv_python = "/example/venv/bin/python3"
+server_cli = "/example/venv/bin/lyra-server"
+server_config = "/example/config/server.toml"
+data_dir = "/example/data"
+# Private operator-owned state directory (0700 on POSIX).
+releases_dir = "/example/state/releases"
+previous_dir = "/example/state/previous"
+manifest_path = "/example/state/installed.json"
+lock_path = "/example/state/deploy.lock"
+base_url = "https://example.invalid"
+local_url = "http://127.0.0.1:8740"
+health_timeout = 45
+# Optional trust root on the target for HTTPS local_url.
+# ca_bundle = "/example/config/ca.pem"
+# Optional existing account switch for check-config, backup and database probes.
+# For example, ["sudo", "-n", "-u", "lyra-service"] if already authorized.
+service_prefix = []
+privilege_prefix = []
+# Applies to package installation, package restore and runtime image copies.
+install_prefix = []
+restart_command = ["/example/bin/restart-service"]
+pid_command = ["/example/bin/service-pid"]
+env_check = ["LYRA_CONFIG"]
+# Optional on targets without procfs. Reads PID on stdin, takes key names as arguments,
+# and exits 0 if all are present. Output is discarded.
+# env_keys_command = ["/example/bin/check-service-keys"]
+# Optional: recent log severity counts are reported on cutover failure.
+# logs_command = ["/example/bin/recent-service-logs"]
+
+[target.overlays]
+# "static/avatars" = "/example/state/avatars"
+
+# Optional task timeline auto-recording when deploy/release.py runs with --task <id>.
+# [timeline]
+# api_url = "https://example.invalid"
+# token_file = "/example/state/release-token"
+# token_env = "LYRA_RELEASE_TOKEN"
+# state_dir = "/example/state/lyra-link"
+# handle = "release-bot"
+# visibility = "shared"

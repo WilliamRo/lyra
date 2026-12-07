@@ -26,19 +26,17 @@ from urllib.parse import parse_qs, urlsplit
 SERVER = Path(__file__).resolve().parents[1]
 STATIC = SERVER / 'lyra_server' / 'static'
 JS = SERVER / 'tests' / 'js'
-MODULES = ['brand.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'board.js', 'reactions.js', 'worldmap.js']
-SCANNED = MODULES + ['favorites.js', 'select.js', 'tooltip.js', 'members.js', 'app.js', 'guest-admin.js']
+MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'board.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'memory-notebook.js', 'agent-memory.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js']
+SCANNED = MODULES + ['favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'app.js', 'guest-admin.js']
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
-CHROMES = [
-  os.environ.get('LYRA_CHROME', ''),
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/Applications/Chromium.app/Contents/MacOS/Chromium',
-  shutil.which('google-chrome') or '', shutil.which('chromium') or '', shutil.which('chromium-browser') or '',
-]
 RESULT_RE = re.compile(r'<pre id="lyra-result">(.*?)</pre>', re.S)
 
 sys.path.insert(0, str(SERVER))
+sys.path.insert(0, str(JS))
+import cdp  # noqa: E402
 from lyra_server.web import CSP  # noqa: E402  (read-only: the CSP the server sends)
+
+CHROMES = cdp.CHROME_CANDIDATES
 
 
 def csp_directives(policy=CSP):
@@ -52,7 +50,8 @@ def csp_directives(policy=CSP):
 
 def engine_command():
   files = [str(JS / 'harness.js')] + [str(STATIC / m) for m in MODULES] + \
-    [str(JS / 'fixtures' / 'question_specs.js'), str(JS / 'test_engine.js'), str(JS / 'run_engine.js')]
+    [str(JS / 'fixtures' / name) for name in ('question_specs.js', 'mention_routing.js')] + \
+    [str(JS / 'test_engine.js'), str(JS / 'run_engine.js')]
   if os.path.exists(JSC):
     return [JSC] + files
   node = shutil.which('node')
@@ -62,7 +61,7 @@ def engine_command():
 
 
 def find_chrome():
-  return next((c for c in CHROMES if c and os.path.exists(c)), None)
+  return cdp.find_chrome(CHROMES)
 
 
 def parse_result(text, marker='LYRA_JS_RESULT '):
@@ -111,7 +110,7 @@ class StaticHygieneTests(unittest.TestCase):
       src = p.read_text(encoding='utf-8')
       allowed = set(self.ALLOWED_HOSTS)
       if p.name == 'index.html':
-        allowed.add('github.com')
+        allowed.update({'github.com', '127.0.0.1'})
         with self.subTest(file=p.name, check='repo link'):
           for m in re.finditer(r'https://github\.com[^\s"<),]*', src):
             self.assertEqual(m.group(0), self.REPO_URL)
@@ -138,7 +137,176 @@ class StaticHygieneTests(unittest.TestCase):
     for m in re.finditer(r'<script\b([^>]*)>(.*?)</script>', src, re.S):
       self.assertIn('src=', m.group(1))                  # every script is an external same-origin file
       self.assertEqual(m.group(2).strip(), '')
-    self.assertEqual(re.findall(r'<script[^>]*src="([^"]+)"', src)[-3:], ['/static/worldmap.js', '/static/tooltip.js', '/static/app.js'])
+    scripts = re.findall(r'<script[^>]*src="([^"]+)"', src)
+    stripped = [urlsplit(u).path for u in scripts]
+    self.assertIn('/static/lazy.js', stripped)
+    self.assertEqual(stripped[-2:], ['/static/tooltip.js', '/static/app.js'])
+    for deferred in ('/static/worldmap.js', '/static/vendor/katex/katex.min.js', '/static/guest-admin.js',
+                     '/static/work-inspector.js', '/static/agent-memory.js', '/static/task-timeline.js',
+                     '/static/task-gantt.js', '/static/memory-notebook.js', '/static/connect-prompt.js',
+                     '/static/members.js', '/static/imgpop.js', '/static/comments.js',
+                     '/static/memory-citations.js', '/static/task-load.js', '/static/pins.js',
+                     '/static/longpress.js', '/static/senate.js'):
+      self.assertNotIn(deferred, stripped, f'{deferred} must be lazy-loaded, not eager in index.html')
+
+  def test_static_asset_version_stamps_are_current(self):
+    repo_root = SERVER.parent
+    sys.path.insert(0, str(repo_root / 'scripts'))
+    try:
+      import stamp_static_versions
+      ok, changed = stamp_static_versions.stamp_static(STATIC, check=True)
+      self.assertTrue(ok, f'Stale static version stamps in {changed}; run scripts/stamp_static_versions.py')
+    finally:
+      if str(repo_root / 'scripts') in sys.path:
+        sys.path.remove(str(repo_root / 'scripts'))
+
+  def test_cold_critical_static_byte_budget(self):
+    import gzip
+    import hashlib
+    src = (STATIC / 'index.html').read_text(encoding='utf-8')
+    refs = re.findall(r'(?:href|src)="(/static/[^"]+)"', src)
+    self.assertGreater(len(refs), 10)
+    gz_bytes = 0
+    seen = set()
+    for ref in refs:
+      parsed = urlsplit(ref)
+      rel = parsed.path[len('/static/'):]
+      qs = parse_qs(parsed.query)
+      self.assertIn('v', qs, f'{ref} must carry a ?v=<8hex> content stamp')
+      v = qs['v'][0]
+      data = (STATIC / rel).read_bytes()
+      self.assertEqual(v, hashlib.sha256(data).hexdigest()[:8], f'stale ?v= hash on {ref}')
+      if rel not in seen:
+        seen.add(rel)
+        gz_bytes += len(gzip.compress(data, compresslevel=6))
+    # M4 Phase 1A cold critical static budget: <= 350 KB gz (down from 526 KB gz).
+    self.assertLessEqual(gz_bytes, 350 * 1024, f'cold critical static {gz_bytes / 1024:.1f} KB gz exceeds 350 KB gz')
+
+  def test_lazy_bundles_have_no_unhandled_cross_bundle_globals(self):
+    # Static closure check: any deferred JS file referencing a top-level symbol declared in another
+    # deferred JS file must either share the same lazy bundle or have an explicit runtime loader hook.
+    lazy_src = (STATIC / 'lazy.js').read_text(encoding='utf-8')
+    # Parse bundle -> js list directly from BUNDLES in lazy.js.
+    bundles = {}
+    for m in re.finditer(r"'([a-z0-9-]+)':\s*\{[^}]*js:\s*\[([^\]]*)\]", lazy_src, re.S):
+      bundles[m.group(1)] = re.findall(r"'([^']+)'", m.group(2))
+    self.assertGreaterEqual(len(bundles), 13)
+    self.assertEqual(bundles['members'], ['task-load.js', 'members.js'])
+    self.assertEqual(bundles['task-load'], ['task-load.js', 'members.js'])
+
+    deferred_files = sorted({f for files in bundles.values() for f in files if not f.startswith('vendor/')})
+    decls = {}
+    for fn in deferred_files:
+      src = (STATIC / fn).read_text(encoding='utf-8')
+      top = set(re.findall(r'^(?:async\s+)?(?:function|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)', src, re.M))
+      ns = set(re.findall(r'(?:root|window)\.(Lyra[A-Za-z0-9_]+)\s*=', src))
+      decls[fn] = top | ns
+
+    # Explicitly wired runtime cross-bundle dependencies (loaded together via app.js / openOrgMemory).
+    allowed_cross = {
+      ('agent-memory.js', 'memory-notebook.js'): {'LyraMemoryNotebook'},
+      ('memory-citations.js', 'memory-notebook.js'): {'LyraMemoryNotebook'},
+      ('memory-citations.js', 'longpress.js'): {'LyraLongPress'},  # optional EXCLUDED_SELECTOR with inline fallback
+      ('members.js', 'memory-citations.js'): {'openOrgMemory'},  # guarded via lazyOpenOrgMemory fallback
+    }
+    for bname, bfiles in bundles.items():
+      bset = set(bfiles)
+      for fn in bfiles:
+        if fn.startswith('vendor/'):
+          continue
+        src = (STATIC / fn).read_text(encoding='utf-8')
+        # Strip // line comments before symbol scanning so prose mentions do not false-positive.
+        code_only = re.sub(r'//[^\n]*', '', src)
+        for other, syms in decls.items():
+          if other in bset:
+            continue
+          allowed = allowed_cross.get((fn, other), set())
+          used = {s for s in syms if len(s) >= 4 and re.search(rf'\b{re.escape(s)}\b', code_only)} - allowed
+          self.assertEqual(used, set(),
+                           f'lazy bundle {bname!r} ({fn}) references deferred symbols from {other}: {sorted(used)}')
+
+  def test_lazy_bundles_have_no_bare_startup_listeners(self):
+    # Deferred JS files load after DOMContentLoaded/load have already fired; any startup listener
+    # must check document.readyState instead of registering a bare DOMContentLoaded/window load hook.
+    lazy_src = (STATIC / 'lazy.js').read_text(encoding='utf-8')
+    bundles = {}
+    for m in re.finditer(r"'([a-z0-9-]+)':\s*\{[^}]*js:\s*\[([^\]]*)\]", lazy_src, re.S):
+      bundles[m.group(1)] = re.findall(r"'([^']+)'", m.group(2))
+    deferred_files = sorted({f for files in bundles.values() for f in files if not f.startswith('vendor/')})
+    self.assertGreaterEqual(len(deferred_files), 13)
+
+    dcl_re = re.compile(r"""addEventListener\s*\(\s*['"]DOMContentLoaded['"]""")
+    win_load_re = re.compile(
+      r"""(?:window|document|self|globalThis)\s*(?:\.\s*addEventListener\s*\(\s*['"]load['"]|\.\s*onload\s*=)""")
+    ready_guard_re = re.compile(r"""document\.readyState\s*(?:===|!==|==|!=)\s*['"](?:loading|complete)['"]""")
+
+    for fn in deferred_files:
+      src = (STATIC / fn).read_text(encoding='utf-8')
+      code = re.sub(r'/\*.*?\*/', '', src, flags=re.S)
+      code = re.sub(r'//[^\n]*', '', code)
+      if dcl_re.search(code):
+        self.assertRegex(
+          code, ready_guard_re,
+          f'deferred file {fn} registers a bare DOMContentLoaded listener without checking document.readyState')
+      if win_load_re.search(code):
+        self.assertRegex(
+          code, ready_guard_re,
+          f'deferred file {fn} registers a bare window/document load listener without checking document.readyState')
+
+    # Verify canonical CSS_ORDER in lazy.js covers every lazy CSS file and preserves original index.html order.
+    order_m = re.search(r'var\s+CSS_ORDER\s*=\s*\[([^\]]+)\]', lazy_src, re.S)
+    self.assertIsNotNone(order_m, 'lazy.js must define CSS_ORDER')
+    css_order = re.findall(r"'([^']+)'", order_m.group(1))
+    lazy_css = sorted({f for m in re.finditer(r"css:\s*\[([^\]]*)\]", lazy_src, re.S)
+                       for f in re.findall(r"'([^']+)'", m.group(1))})
+    for rel in lazy_css:
+      self.assertIn(rel, css_order, f'lazy CSS {rel} missing from lazy.js CSS_ORDER')
+    app_idx = css_order.index('app.css')
+    self.assertLess(css_order.index('vendor/katex/katex.min.css'), app_idx)
+    self.assertLess(css_order.index('imgpop.css'), app_idx)
+    for after in ('guest.css', 'members.css', 'work-inspector.css', 'agent-memory.css',
+                  'comments.css', 'task-timeline.css', 'task-gantt.css'):
+      self.assertGreater(css_order.index(after), app_idx)
+
+  def test_lazy_bundle_form_submits_have_eager_guards(self):
+    # Static form IDs whose submit handlers live in deferred bundles must have an eager
+    # capture-phase submit preventDefault() guard in app.js so early submits don't reload the page.
+    lazy_src = (STATIC / 'lazy.js').read_text(encoding='utf-8')
+    app_src = (STATIC / 'app.js').read_text(encoding='utf-8')
+    html_src = (STATIC / 'index.html').read_text(encoding='utf-8')
+    app_code = re.sub(r'/\*.*?\*/', '', app_src, flags=re.S)
+    app_code = re.sub(r'//[^\n]*', '', app_code)
+
+    guard_sets = {}
+    for m in re.finditer(r'(LAZY_[A-Z0-9_]*FORMS)\s*=\s*new\s+Set\(\s*\[([^\]]*)\]\s*\)', app_code, re.S):
+      guard_sets[m.group(1)] = set(re.findall(r"'([^']+)'", m.group(2)))
+    self.assertTrue(guard_sets, 'app.js must declare eager LAZY_*_FORMS guard sets')
+    for set_name in guard_sets:
+      matched = re.search(
+        rf"document\.addEventListener\(\s*['\"]submit['\"][\s\S]{{0,300}}?{re.escape(set_name)}\.has\([\s\S]{{0,120}}?preventDefault\(\)[\s\S]{{0,120}}?,\s*true\s*\)",
+        app_code,
+      )
+      self.assertIsNotNone(
+        matched,
+        f'app.js guard set {set_name} must be wired to a capture-phase document submit preventDefault() listener',
+      )
+    guarded_forms = {fid for ids in guard_sets.values() for fid in ids}
+
+    deferred_files = sorted({
+      f for m in re.finditer(r"'([a-z0-9-]+)':\s*\{[^}]*js:\s*\[([^\]]*)\]", lazy_src, re.S)
+      for f in re.findall(r"'([^']+)'", m.group(2)) if not f.startswith('vendor/')
+    })
+    form_submits = []
+    for fn in deferred_files:
+      src = (STATIC / fn).read_text(encoding='utf-8')
+      code = re.sub(r'/\*.*?\*/', '', src, flags=re.S)
+      code = re.sub(r'//[^\n]*', '', code)
+      for fm in re.finditer(r"""(?:\$|document\.getElementById)\(\s*['"]([^'"]+)['"]\s*\)\s*(?:\?\.)?\s*\.addEventListener\(\s*['"]submit['"]""", code):
+        form_id = fm.group(1)
+        form_submits.append((fn, form_id))
+        self.assertIn(f'id="{form_id}"', html_src, f'{fn} binds submit on #{form_id} which is not in index.html')
+        self.assertIn(form_id, guarded_forms, f'{fn} binds submit on #{form_id} without an eager guard in app.js')
+    self.assertTrue(form_submits)
 
   def test_ui_text_is_english(self):
     import unicodedata
@@ -175,7 +343,21 @@ class StaticHygieneTests(unittest.TestCase):
 class EngineTests(unittest.TestCase):
 
   def test_engine_suite(self):
-    out = subprocess.run(engine_command(), capture_output=True, text=True, timeout=120)
+    cases = json.loads((JS / 'fixtures' / 'memory_citations.json').read_text(encoding='utf-8'))
+    with tempfile.TemporaryDirectory() as tmp:
+      probe = Path(tmp) / 'citation_tokens.js'
+      probe.write_text('test("memory citation tokens", function () {\n'
+                       + json.dumps(cases) + '.forEach(function (row) {\n'
+                       '  var ids = [];\n'
+                       '  function visit(tokens) { tokens.forEach(function (t) {\n'
+                       '    if (t.t === "memoryref") ids.push(t.id);\n'
+                       '    if (t.children) visit(t.children);\n'
+                       '  }); }\n'
+                       '  visit(LyraMarkdown.parseInline(row[0]));\n'
+                       '  assert.deep(ids, row[1]);\n});\n});', encoding='utf-8')
+      command = engine_command()
+      command.insert(-1, str(probe))
+      out = subprocess.run(command, capture_output=True, text=True, timeout=120)
     result = parse_result(out.stdout + out.stderr)
     self.assertGreater(result['total'], 20)
     self.assertEqual(failures(result), [])
@@ -202,12 +384,14 @@ class _StaticHandler(SimpleHTTPRequestHandler):
     pass
 
 
-@unittest.skipUnless(os.environ.get('LYRA_BROWSER_TESTS') == '1' and find_chrome(),
-                     'set LYRA_BROWSER_TESTS=1 with Chrome or Chromium installed')
+@unittest.skipUnless(os.environ.get('LYRA_BROWSER_TESTS') == '1', 'set LYRA_BROWSER_TESTS=1 to run browser tests')
 class BrowserTests(unittest.TestCase):
 
   @classmethod
   def setUpClass(cls):
+    cls.chrome = find_chrome()
+    if not cls.chrome:
+      raise RuntimeError(cdp.CHROME_REQUIRED)
     cls.httpd = ThreadingHTTPServer(('127.0.0.1', 0), _StaticHandler)
     cls.base = f'http://127.0.0.1:{cls.httpd.server_address[1]}'
     cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
@@ -218,15 +402,15 @@ class BrowserTests(unittest.TestCase):
   def tearDownClass(cls):
     cls.httpd.shutdown()
     cls.httpd.server_close()
-    shutil.rmtree(cls.profile, ignore_errors=True)
+    cdp.remove_profile(cls.profile)
 
   def run_page(self, page='browser.html', size='1280,800'):
-    cmd = [find_chrome(), '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+    cmd = [self.chrome, '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
            '--disable-extensions', f'--user-data-dir={self.profile}', f'--window-size={size}',
            '--virtual-time-budget=15000', '--dump-dom', f'{self.base}/tests/js/{page}?csp=live']
     if sys.platform.startswith('linux'):
       cmd.insert(1, '--no-sandbox')
-    out = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    out = subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='replace', timeout=120)
     m = RESULT_RE.search(out.stdout)
     self.assertIsNotNone(m, 'browser produced no result:\n' + out.stdout[-1500:] + out.stderr[-1500:])
     return json.loads(html.unescape(m.group(1)))

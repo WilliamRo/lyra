@@ -1,0 +1,608 @@
+"""Codex app-server over stdio. Each operation owns one thread and one turn."""
+import asyncio
+import json
+import math
+import re
+import time
+from pathlib import Path
+
+from .connector import model_adapter
+from .events import ThoughtHeadline, normalize
+from .jsonrpc import Connection, RpcError, TransportError
+from .models import ModelChoices
+from .quota import MAX_AGE, Sample, openai_identity
+
+
+def rate_metrics(payload):
+    def metrics(snapshot):
+        result = []
+        for key in ("primary", "secondary"):
+            window = snapshot.get(key)
+            if not isinstance(window, dict):
+                continue
+            duration = window.get("windowDurationMins")
+            name = "5-hour window" if duration == 300 else "Weekly window" if duration == 10080 else None
+            used = window.get("usedPercent")
+            if not name or type(used) not in (float, int) or not math.isfinite(used) or not 0 <= used <= 100:
+                continue
+            row = dict(name=name, used_pct=round(used, 1), remaining_pct=round(100 - used, 1))
+            reset = window.get("resetsAt")
+            if type(reset) in (int, float) and math.isfinite(reset) and reset > 0:
+                row["resets_at"] = str(int(reset / 1000 if reset > 1e11 else reset))
+            result.append(row)
+        return result
+    by_id = payload.get("rateLimitsByLimitId")
+    if not isinstance(by_id, dict):
+        by_id = {}
+    for snapshot in (payload.get("rateLimits"), by_id.get("codex")):
+        if isinstance(snapshot, dict) and snapshot.get("limitId") in (None, "codex"):
+            rows = metrics(snapshot)
+            if rows:
+                return rows
+    return []
+
+
+def error_kind(error):
+    info = (error or {}).get("codexErrorInfo")
+    if isinstance(info, dict):
+        info = next(iter(info), None)
+    if info in ("usageLimitExceeded", "rateLimitExceeded"):
+        return "quota"
+    if info == "unauthorized":
+        return "auth_required"
+    if info == "contextWindowExceeded":
+        return "context_full"
+    if isinstance(info, str) and (info in ("serverOverloaded", "httpConnectionFailed") or info.startswith("responseStream")):
+        return "upstream"
+    return "model_error"
+
+
+class CodexChoices(ModelChoices):
+    def __init__(self, data, complete, *, unsupported=False):
+        super().__init__([])
+        self.unsupported = unsupported
+        self.complete = complete
+        self.rows = []
+        for entry in data:
+            if not isinstance(entry, dict):
+                self.complete = False
+                continue
+            model = entry.get("model")
+            if not isinstance(model, str) or not model:
+                self.complete = False
+                continue
+            if model in self.variants:
+                continue
+            advertised = entry.get("supportedReasoningEfforts")
+            if not isinstance(advertised, list):
+                advertised = []
+                self.complete = False
+            efforts = []
+            for item in advertised:
+                effort = item.get("reasoningEffort") if isinstance(item, dict) else None
+                if not isinstance(effort, str) or not effort:
+                    self.complete = False
+                elif effort not in efforts:
+                    efforts.append(effort)
+            default = entry.get("defaultReasoningEffort")
+            row = dict(id=model, label=entry.get("displayName") or model, description=entry.get("description"),
+                       efforts=efforts, default_effort=default if default in efforts else None)
+            clean = model_adapter.clean_catalog({"hot_switch": True, "models": [row], "source": "codex"})
+            if not clean or not clean["models"]:
+                self.complete = False
+                continue
+            self.rows.extend(clean["models"])
+            self.variants[model] = {}
+            for effort in [None, *efforts]:
+                target = self.key(model, effort)
+                self.by_raw[target] = (model, effort)
+                self.variants[model][effort] = target
+
+    @staticmethod
+    def key(model, effort):
+        return json.dumps([model, effort], separators=(",", ":")) if model else None
+
+    def resolve_steps(self, model, effort, current, config_options=None):
+        target = self.resolve(model, effort, current)
+        return (target, [], self.selection(target)) if target is not None else None
+
+    def catalog(self, current, config_options=None):
+        return self.rows
+
+    def confirms_absence(self, catalog, config_options, model, effort):
+        return self.complete
+
+    def resolve(self, model, effort, current):
+        old_model, old_effort = self.selection(current)
+        model = model or old_model
+        variants = self.variants.get(model, {})
+        if effort is None:
+            default = next((r["default_effort"] for r in self.rows if r["id"] == model), None)
+            if old_effort is not None and old_effort in variants:
+                effort = old_effort
+            elif default is not None and default in variants:
+                effort = default
+            else:
+                non_none = [e for e in variants if e is not None]
+                effort = next((e for e in non_none if e.lower() != "off"), non_none[0] if non_none else None)
+        return variants.get(effort)
+
+
+from .versions import Incompatible
+
+
+def required_field(value, path, expected):
+    for part in path.split("."):
+        value = value.get(part) if isinstance(value, dict) else None
+    if not isinstance(value, expected) or expected is str and not value:
+        raise Incompatible("codex_field:" + path)
+    return value
+
+
+class CodexSession:
+    runtime = "codex-app-server"
+    native_choices = True
+    native_quota = True
+    CANCEL_GRACE = 10
+
+    def __init__(self, workspace, on_event, *, policy="read_only", prepare_prompt=None, hide_tag=None,
+                 env=None, show_program_names=True, work_steps=None, control_timeout=30):
+        self.workspace = Path(workspace).resolve()
+        self.on_event, self.policy, self.prepare_prompt = on_event, policy, prepare_prompt
+        self.hide_tag, self.env = hide_tag, env
+        self.show_program_names, self.work_steps = show_program_names, work_steps
+        self.control_timeout = control_timeout
+        self.connection = self.session_id = self.sample = self.version = None
+        self.protocol = "app-server"
+        self.probe_observer = None
+        self.incompatible = None
+        self.profile_dir = None
+        self._quota_identity = None
+        self._catalog_task = None
+        self._quota_task = None
+        self._quota_unsupported = False
+        self._quota_retry_at = 0
+        self._quota_requested_for = None
+        self.models, self.config_options = {}, []
+        self.choices = CodexChoices([], False)
+        self.compact_advertised = False
+        self.context_pct = None
+        self.operation = self.turn_id = self.terminal = None
+        self.last_update = 0
+        self.model = self.effort = None
+        self._started = asyncio.Event()
+        self._stop_requested = False
+
+    async def rpc(self, method, params):
+        if self.incompatible:
+            raise Incompatible(self.incompatible)
+        return await self.connection.request(method, params, self.control_timeout)
+
+    async def open(self, argv, *, log_path, profile_dir=None, profile_arg=None, resume_id=None):
+        if self.connection:
+            raise RuntimeError("provider already open")
+        self.profile_dir = profile_dir or (self.env or {}).get("CODEX_HOME")
+        self._quota_identity = self.sample = None
+        self._quota_unsupported = False
+        self._quota_retry_at = 0
+        self._quota_requested_for = None
+        self.incompatible = None
+        self.version = None
+        self.choices = CodexChoices([], False)
+        self._catalog_rows = []
+        self._catalog_cursor = None
+        self._catalog_seen = set()
+        self.next_catalog_retry = 0
+        self.catalog_backoff = 1
+        self.connection = await Connection.open([*argv, "--listen", "stdio://"], self.workspace, log_path,
+                                               self.notify, self.approval, env=self.env, envelope="lite", observer=self.probe_observer)
+        try:
+            init = await self.rpc("initialize", {"clientInfo": {"name": "legatus", "title": "Lyra Legatus",
+                                  "version": "1"}, "capabilities": {"experimentalApi": False}})
+            # Persist just the version, never the platform or host components of userAgent.
+            from .versions import token
+            user_agent = init.get("userAgent")
+            self.version = token(user_agent.split("/", 1)[1]) if isinstance(user_agent, str) and "/" in user_agent else None
+            await self.connection.notify("initialized", {})
+            auth = await self.rpc("account/read", {})
+            if auth.get("account") is None and auth.get("requiresOpenaiAuth"):
+                raise TransportError("auth_required")
+            self.schedule_discovery()
+            # Submit discovery first. A slow catalog must not delay opening the thread.
+            await asyncio.sleep(0)
+            # No claimed human sender exists at startup or during resume.
+            args = dict(cwd=str(self.workspace), sandbox="read-only", approvalPolicy="on-request")
+            resumed = False
+            if resume_id:
+                try:
+                    info = await self.rpc("thread/resume", dict(args, threadId=resume_id))
+                    resumed = required_field(info, "thread.id", str) == resume_id
+                    if not resumed:
+                        raise TransportError("thread_resume_mismatch")
+                except RpcError:
+                    pass
+            if not resumed:
+                info = await self.rpc("thread/start", dict(args, ephemeral=False))
+            self.session_id = required_field(info, "thread.id", str)
+            self.model = info.get("model")
+            self.effort = info.get("reasoningEffort")
+            self.models = {"currentModelId": self.choices.key(self.model, self.effort)}
+            self.schedule_usage_refresh()
+            self.compact_advertised = True
+            self.context_pct = None
+            self.on_event({"kind": "session.opened", "resumed": resumed})
+            return self.session_id
+        except BaseException:
+            await self.close()
+            raise
+
+    @property
+    def discovering(self):
+        return self._catalog_task is not None and not self._catalog_task.done()
+
+    @property
+    def discovery_pending(self):
+        return self.discovering or self._catalog_cursor is not None
+
+    def schedule_discovery(self, *, requested=True):
+        if not requested and self._catalog_cursor is None:
+            return
+        if self.choices.complete or self.discovering or time.monotonic() < self.next_catalog_retry:
+            return
+        self._catalog_task = asyncio.create_task(self.discover_models())
+
+    async def discover_models(self):
+        complete = unsupported = restart = False
+        try:
+            for _ in range(5):
+                params = {"includeHidden": False}
+                if self._catalog_cursor is not None:
+                    params["cursor"] = self._catalog_cursor
+                page = await self.rpc("model/list", params)
+                required_field(page, "data", list)
+                cursor = page.get("nextCursor")
+                if cursor is not None and (not isinstance(cursor, str) or not cursor or cursor in self._catalog_seen):
+                    restart = True
+                    break
+                self._catalog_rows.extend(page["data"])
+                self._catalog_cursor = cursor
+                if cursor is None:
+                    complete = True
+                    break
+                self._catalog_seen.add(cursor)
+        except Incompatible as exc:
+            self.incompatible = exc.kind
+            # The host observes this stable latch before polling or starting another turn.
+        except RpcError as exc:
+            if exc.code == -32601:
+                self._catalog_rows.clear()
+                complete = unsupported = True
+            elif exc.code == -32602:
+                restart = True  # The provider may have invalidated a continuation cursor.
+        except (TransportError, OSError, asyncio.TimeoutError):
+            pass
+        self.choices = CodexChoices(self._catalog_rows, complete, unsupported=unsupported)
+        if complete or restart:
+            self._catalog_cursor = None
+            self._catalog_rows.clear()
+            self._catalog_seen.clear()
+        self.next_catalog_retry = time.monotonic() + self.catalog_backoff
+        self.catalog_backoff = min(self.catalog_backoff * 2, 30)
+
+    def _usage(self, payload, identity):
+        if not identity or not isinstance(payload, dict):
+            return
+        source = payload.get("accountId")
+        # The local pool key uses user-id/account-id. Native snapshots name the account alone.
+        if source is not None and source != identity.rsplit("/", 1)[-1]:
+            self._quota_identity = self.sample = None
+            return
+        self._quota_identity = identity
+        rows = rate_metrics(payload)
+        if rows:
+            self.sample = Sample(rows, time.monotonic(), time.time(), identity)
+
+    async def refresh_usage(self):
+        before = openai_identity(self.profile_dir)
+        if before != self._quota_identity:
+            self._quota_identity = self.sample = None
+        if not before or self._quota_unsupported:
+            return
+        try:
+            result = await self.rpc("account/rateLimits/read", {})
+        except RpcError as exc:
+            if exc.code == -32601:
+                self._quota_unsupported = True
+                self._quota_identity = self.sample = None
+            return
+        except (TransportError, OSError, asyncio.TimeoutError):
+            return
+        if before != openai_identity(self.profile_dir):
+            self._quota_identity = self.sample = None
+            return
+        self._usage(result, before)
+
+    def schedule_usage_refresh(self, *, force=False):
+        current = openai_identity(self.profile_dir)
+        if self._quota_identity != current:
+            self._quota_identity = self.sample = None
+        if (not current or not self.connection or self.connection.closed or self._quota_unsupported
+                or self._quota_task is not None and not self._quota_task.done()):
+            return
+        if not force and current == self._quota_requested_for:
+            if self.rate_limits_usage() or time.monotonic() < self._quota_retry_at:
+                return
+        self._quota_requested_for = current
+        self._quota_retry_at = time.monotonic() + 30
+        self._quota_task = asyncio.create_task(self.refresh_usage())
+
+    async def usage_for_checkin(self):
+        """Return the current sample without waiting for the optional provider RPC."""
+        await asyncio.to_thread(openai_identity, self.profile_dir)
+        self.schedule_usage_refresh()
+        return self.rate_limits_usage()
+
+    def rate_limits_usage(self):
+        if self.sample and time.monotonic() - self.sample.measured < MAX_AGE:
+            return self.sample
+        return None
+
+    async def set_model(self, target):
+        if self.operation or target not in self.choices.by_raw:
+            raise TransportError("unsupported")
+        self.model, self.effort = self.choices.by_raw[target]
+        self.models["currentModelId"] = target
+
+    def approval(self, method, params):
+        tools = {"item/commandExecution/requestApproval": "execute", "item/fileChange/requestApproval": "edit",
+                 "item/permissions/requestApproval": "other"}
+        if method in tools:
+            active = (self.operation == "prompt" and self.turn_id and self.terminal is not None and not self.terminal.done()
+                      and params.get("turnId") == self.turn_id and params.get("threadId") == self.session_id)
+            accept = active and method != "item/permissions/requestApproval" and self.policy in ("allow_all", "full_access")
+            if active:
+                self.on_event({"kind": "approval.decided", "id": params.get("itemId", ""),
+                               "tool": tools[method], "denied": not accept, "policy": self.policy})
+            if method == "item/permissions/requestApproval":
+                return {"permissions": {}, "scope": "turn"}
+            return {"decision": "accept" if accept else "decline"}
+        if method == "mcpServer/elicitation/request":
+            return {"action": "decline"}
+        if method == "item/tool/requestUserInput":
+            return {"answers": {}}
+        raise RpcError(-32601)
+
+    def notify(self, method, params):
+        if method == "account/rateLimits/updated":
+            # An unsolicited notification carries no verified local profile identity.
+            current = openai_identity(self.profile_dir)
+            if current != self._quota_identity:
+                self._quota_identity = self.sample = None
+            elif current and (self._quota_task is None or self._quota_task.done()):
+                self._usage(params, current)
+            return
+        if not self.operation or params.get("threadId") != self.session_id or self.terminal.done():
+            return
+        turn = params.get("turn") or {}
+        ident = turn.get("id") if method in ("turn/started", "turn/completed") else params.get("turnId")
+        if method == "turn/started" and self.turn_id is None and isinstance(ident, str):
+            self.turn_id = ident
+            self._started.set()
+        if not self.turn_id or ident != self.turn_id:
+            return
+        self.last_update = time.monotonic()
+        item = params.get("item") or {}
+        if method == "turn/completed":
+            self.terminal.set_result(turn)
+        elif self.operation == "compact":
+            if method == "item/completed" and item.get("type") == "contextCompaction":
+                self.compacted = True
+        elif method in ("item/started", "item/completed"):
+            self.item(method == "item/completed", item)
+        elif method == "item/agentMessage/delta":
+            delta = params.get("delta")
+            if isinstance(delta, str) and self.phases.get(params.get("itemId")) == "final_answer":
+                self.on_event({"kind": "message.delta", "text": delta})
+        elif method == "turn/plan/updated":
+            self.on_event({"kind": "plan", "entries": [{"content": e.get("step", ""),
+                           "status": "in_progress" if e.get("status") == "inProgress" else e.get("status")}
+                          for e in params.get("plan", []) if isinstance(e, dict)]})
+        elif method == "thread/tokenUsage/updated":
+            usage = params.get("tokenUsage") or {}
+            used, size = (usage.get("last") or {}).get("totalTokens"), usage.get("modelContextWindow")
+            if type(used) is int and type(size) is int and size > 0:
+                self.context_pct = max(0, min(100, round(100 * used / size)))
+                self.on_event({"kind": "usage", "usage": {"used": used, "size": size}})
+
+    def item(self, completed, item):
+        kind, ident = item.get("type"), item.get("id")
+        if kind == "agentMessage":
+            self.phases[ident] = item.get("phase")
+            if completed and isinstance(item.get("text"), str):
+                self.last_answer = item["text"]
+                if item.get("phase") == "final_answer":
+                    self.final_answer = item["text"]
+            return
+        tool = {"commandExecution": "execute", "fileChange": "edit", "webSearch": "search",
+                "mcpToolCall": "other", "dynamicToolCall": "other", "collabAgentToolCall": "other",
+                "imageGeneration": "other"}.get(kind)
+        steps = self.work_steps() if self.work_steps else None
+        if kind == "reasoning" and completed and steps is not None:
+            summary = item.get("summary")
+            if isinstance(summary, list) and summary and isinstance(summary[0], str):
+                update = {"sessionUpdate": "agent_thought_chunk", "messageId": ident,
+                          "content": {"type": "text", "text": summary[0] + "\n"}}
+            else:
+                return
+        elif tool:
+            update = {"sessionUpdate": "tool_call_update" if completed else "tool_call", "toolCallId": ident,
+                      "kind": tool}
+            if completed:
+                update["status"] = "failed" if item.get("status") in ("failed", "declined", "cancelled") or item.get("success") is False else "completed"
+            if kind == "webSearch" and completed:
+                action = item.get("action")
+                if isinstance(action, dict) and action.get("type") == "openPage":
+                    update["kind"] = "fetch"
+                    if steps is not None and not steps.guest:
+                        update["rawInput"] = {"url": action.get("url")}
+                elif steps is not None and not steps.guest and isinstance(action, dict) and action.get("type") == "search":
+                    query = action.get("query")
+                    if not isinstance(query, str) or not query.strip():
+                        query = item.get("query")
+                    update["rawInput"] = {"query": query}
+            if steps is not None and steps.filter.rich and tool == "other":
+                if kind in ("mcpToolCall", "dynamicToolCall"):
+                    update["toolServer"] = item.get("server") or item.get("namespace")
+                    update["toolName"] = item.get("tool")
+                    args = item.get("arguments")
+                    if isinstance(args, dict):
+                        update["rawInput"] = args
+                elif kind == "collabAgentToolCall":
+                    update["toolName"] = item.get("tool") or "collabAgentToolCall"
+                    targets = item.get("receiverThreadIds")
+                    if isinstance(targets, list):
+                        update["rawInput"] = {"target": ", ".join(t for t in targets if isinstance(t, str))}
+                else:
+                    update["toolName"] = "imageGeneration"
+                    if isinstance(item.get("savedPath"), str):
+                        update["rawInput"] = {"target": item["savedPath"]}
+            if tool == "execute" and item.get("command") is not None and not (steps and steps.guest):
+                update["rawInput"] = {"command": item.get("command")}
+            if tool == "edit" and not (steps and steps.guest):
+                update["locations"] = item.get("changes") or []
+        else:
+            return
+        for event in normalize(update, self.workspace, hide_tag=self.hide_tag, thought=self.thought,
+                               show_program_names=self.show_program_names, steps=steps, codex_web=kind == "webSearch"):
+            self.on_event(event)
+
+    def _begin(self, operation):
+        if not self.connection or self.connection.closed:
+            raise TransportError("agent_exited")
+        if self.operation:
+            raise RuntimeError("provider is busy")
+        self.operation, self.turn_id = operation, None
+        self.terminal = asyncio.get_running_loop().create_future()
+        self.last_update = time.monotonic()
+        self._started.clear()
+        self._stop_requested = False
+        self.compacted = False
+
+    def _end(self):
+        self.operation = None
+        self._started.set()
+        if self.terminal and not self.terminal.done():
+            self.terminal.cancel()
+
+    async def _wait_terminal(self):
+        done, _ = await asyncio.wait((self.terminal, self.connection.disconnected), return_when=asyncio.FIRST_COMPLETED)
+        if self.terminal in done:
+            return self.terminal.result()
+        raise TransportError("agent_exited")
+
+    async def prompt(self, text):
+        # Every turn carries an explicit sandbox and approval policy from the authenticated sender tier.
+        sandbox = {"deny_all": "readOnly", "read_only": "readOnly", "workspace_write": "workspaceWrite",
+                   "allow_all": "workspaceWrite", "full_access": "dangerFullAccess"}.get(self.policy)
+        if sandbox is None:
+            raise TransportError("unknown_permission_policy")
+        self._begin("prompt")
+        self.last_answer = ""
+        self.final_answer = None
+        self.phases = {}
+        self.thought = ThoughtHeadline()
+        self.on_event({"kind": "turn.started"})
+        try:
+            policy = {"type": sandbox}
+            if sandbox == "workspaceWrite":
+                policy.update(writableRoots=[str(self.workspace)], excludeSlashTmp=True,
+                              excludeTmpdirEnvVar=True, networkAccess=False)
+            approval_policy = ("never" if self.policy == "full_access" else
+                               "untrusted" if self.policy == "deny_all" else "on-request")
+            params = {"threadId": self.session_id, "cwd": str(self.workspace), "sandboxPolicy": policy,
+                      "approvalPolicy": approval_policy,
+                      "input": [{"type": "text", "text": self.prepare_prompt(text) if self.prepare_prompt else text}]}
+            for key, value in (("model", self.model), ("effort", self.effort)):
+                if value:
+                    params[key] = value
+            started = await self.rpc("turn/start", params)
+            ident = required_field(started, "turn.id", str)
+            if self.turn_id and self.turn_id != ident:
+                raise TransportError("turn_id_mismatch")
+            self.turn_id = ident
+            self._started.set()
+            turn = await self._wait_terminal()
+            cancelled = self._stop_requested
+            if turn.get("status") not in ("completed", "interrupted", "failed"):
+                raise TransportError("invalid_turn_status")
+            if turn.get("status") == "failed" and not cancelled:
+                self.on_event({"kind": "error", "error_kind": error_kind(turn.get("error"))})
+                return {"stopReason": "failed"}
+            reason = "cancelled" if cancelled or turn.get("status") == "interrupted" else "end_turn"
+            self.on_event({"kind": "message.final", "text": self.last_answer if self.final_answer is None else self.final_answer,
+                           "independent_final": True})
+            self.on_event({"kind": "turn.finished", "stop_reason": reason,
+                           "cancel_reason": "interrupt" if cancelled else None})
+            self.schedule_usage_refresh(force=True)
+            return {"stopReason": reason}
+        except (RpcError, TransportError, OSError, asyncio.TimeoutError) as exc:
+            if self._stop_requested:
+                self.on_event({"kind": "turn.finished", "stop_reason": "cancelled", "cancel_reason": "interrupt"})
+                await self.close()
+                return {"stopReason": "cancelled"}
+            self.on_event({"kind": "error", "error_kind": getattr(exc, "kind", "model_error")})
+            await self.close()
+            raise
+        except asyncio.CancelledError:
+            await self.close()
+            raise
+        finally:
+            self._end()
+
+    async def cancel(self):
+        if self.operation != "prompt":
+            return
+        self._stop_requested = True
+        try:
+            async def interrupt():
+                await self._started.wait()
+                if self.operation == "prompt" and self.turn_id and not self.terminal.done():
+                    await self.rpc("turn/interrupt", {"threadId": self.session_id, "turnId": self.turn_id})
+                    await asyncio.shield(self.terminal)
+            await asyncio.wait_for(interrupt(), self.CANCEL_GRACE)
+        except (RpcError, TransportError, OSError, asyncio.TimeoutError):
+            if self.operation == "prompt" and self.connection:
+                await self.connection.terminate()
+
+    async def compact(self, timeout):
+        self._begin("compact")
+        try:
+            async def perform():
+                await self.rpc("thread/compact/start", {"threadId": self.session_id})
+                turn = await self._wait_terminal()
+                if turn.get("status") != "completed" or not self.compacted:
+                    raise TransportError("compact_rejected")
+            await asyncio.wait_for(perform(), timeout)
+        except RpcError as exc:
+            if exc.code == -32601:
+                self.compact_advertised = False
+            raise
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            await self.close()
+            raise
+        finally:
+            self._end()
+
+    @property
+    def stalled(self):
+        return self.operation is not None and time.monotonic() - self.last_update >= 600
+
+    async def close(self):
+        tasks = [task for task in (self._catalog_task, self._quota_task) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._catalog_task = self._quota_task = None
+        if self.connection:
+            await self.connection.close()
+        self.connection = self.session_id = self.sample = None

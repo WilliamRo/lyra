@@ -2,8 +2,11 @@
 # client.py: Stdlib HTTPS client for the Lyra agent API.
 # =============================================================================
 
+import http.client
 import ipaddress
 import json
+import os
+import stat
 from pathlib import Path
 import ssl
 import time
@@ -12,6 +15,10 @@ import urllib.request
 from urllib.parse import quote, urlencode, urlsplit
 
 from . import store
+
+
+FILE_TYPES = {'.bundle': 'application/x-git-bundle', '.patch': 'text/x-patch', '.txt': 'text/plain'}
+_UNSET = object()
 
 
 class LyraError(Exception):
@@ -65,7 +72,7 @@ class Client:
     for attempt in range(retries + 1):
       req = urllib.request.Request(self.base + path, data=data, method=method)
       req.add_header('Content-Type', 'application/json')
-      req.add_header('Accept', 'image/*' if binary else 'application/json')
+      req.add_header('Accept', '*/*' if binary else 'application/json')
       for name, value in (headers or {}).items():
         req.add_header(name, value)
       if self.token:
@@ -83,7 +90,7 @@ class Client:
         except ValueError:
           b = {}
         raise LyraError(e.code, b.get('error', 'http_error'), b.get('message', ''), b) from None
-      except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as e:
+      except (urllib.error.URLError, ConnectionError, TimeoutError, OSError, http.client.HTTPException) as e:
         last = e
         if attempt < retries:
           time.sleep(0.5 * (attempt + 1))
@@ -94,11 +101,11 @@ class Client:
   def join(self, payload):
     return self.request('POST', '/api/v1/join', payload)
 
-  def checkin(self, payload):
-    return self.request('POST', '/api/v1/checkin', payload, timeout=15, retries=0)
+  def checkin(self, payload, *, timeout=15):
+    return self.request('POST', '/api/v1/checkin', payload, timeout=timeout, retries=0)
 
-  def me(self):
-    return self.request('GET', '/api/v1/me')
+  def me(self, *, timeout=None, retries=2):
+    return self.request('GET', '/api/v1/me', timeout=timeout, retries=retries)
 
   def model_catalog(self, catalog):
     return self.request('PUT', '/api/v1/me/model-catalog', {'model_catalog': catalog}, timeout=15, retries=0)
@@ -148,16 +155,24 @@ class Client:
   def message_location(self, message_id):
     return self.request('GET', f'/api/v1/messages/{int(message_id)}/location')
 
-  def memory_show(self, scope='org', project=None):
+  def memory_show(self, scope='org', project=None, tier=None, agent_id=None):
     params = {'scope': scope}
     if project is not None:
       params['id'] = int(project)
+    if tier is not None:
+      params['tier'] = tier
+    if agent_id is not None:
+      params['agent_id'] = int(agent_id)
     return self.request('GET', '/api/v1/memory?' + urlencode(params))
 
-  def memory_add(self, scope, body, project=None):
+  def memory_add(self, scope, body, project=None, tier=None, agent_id=None):
     payload = {'scope': scope, 'body': body}
     if project is not None:
       payload['project_id'] = int(project)
+    if tier is not None:
+      payload['tier'] = tier
+    if agent_id is not None:
+      payload['agent_id'] = int(agent_id)
     return self.request('POST', '/api/v1/memory', payload, retries=0)
 
   def memory_patch(self, entry_id, body, expected_version):
@@ -168,10 +183,57 @@ class Client:
     return self.request('DELETE', f'/api/v1/memory/{int(entry_id)}?expected_version={int(expected_version)}',
                         retries=0)
 
-  def memory_decide(self, entry_id, verdict):
+  def memory_decide(self, entry_id, verdict, expected_version=None):
     if verdict not in ('approve', 'reject'):
       raise ValueError('expected approve or reject')
+    if expected_version is not None:
+      return self.request('POST', f'/api/v1/memory/{int(entry_id)}/{verdict}',
+                          {'expected_version': int(expected_version)}, retries=0)
     return self.request('POST', f'/api/v1/memory/{int(entry_id)}/{verdict}', retries=0)
+
+  def diary_list(self, *, q=None, tag=None, task_id=None, since=None, until=None,
+                 page=1, limit=10, agent_id=None):
+    params = {
+      'q': q, 'tag': tag,
+      'task_id': int(task_id) if task_id is not None else None,
+      'from': since, 'to': until,
+      'page': int(page), 'limit': int(limit),
+      'agent_id': int(agent_id) if agent_id is not None else None,
+    }
+    query = urlencode({k: v for k, v in params.items() if v is not None and v != ''})
+    return self.request('GET', '/api/v1/diary' + ('?' + query if query else ''))
+
+  def diary_add(self, body, *, tags=None, task_id=None, message_id=None):
+    payload = {'body': body}
+    if tags is not None:
+      payload['tags'] = list(tags)
+    if task_id is not None:
+      payload['task_id'] = int(task_id)
+    if message_id is not None:
+      payload['message_id'] = int(message_id)
+    return self.request('POST', '/api/v1/diary', payload, retries=0)
+
+  def diary_edit(self, entry_id, body=None, expected_version=None, *,
+                 tags=None, task_id=None, message_id=None):
+    if expected_version is None:
+      raise ValueError('--expected-version is required')
+    payload = {'expected_version': int(expected_version)}
+    if body is not None:
+      payload['body'] = body
+    if tags is not None:
+      payload['tags'] = list(tags)
+    if task_id is not None:
+      payload['task_id'] = int(task_id)
+    if message_id is not None:
+      payload['message_id'] = int(message_id)
+    return self.request('PATCH', f'/api/v1/diary/{int(entry_id)}', payload, retries=0)
+
+  def diary_delete(self, entry_id, expected_version):
+    return self.request('DELETE', f'/api/v1/diary/{int(entry_id)}?expected_version={int(expected_version)}',
+                        retries=0)
+
+  def withdraw_card(self, message_id, card_index=0):
+    return self.request('POST', f'/api/v1/questions/{int(message_id)}/{int(card_index)}/withdraw', {})
 
   def memory_read_ack(self, revision):
     return self.request('POST', '/api/v1/memory/read', {'scope': 'org', 'revision': revision}, retries=0)
@@ -187,23 +249,51 @@ class Client:
       path += '&coalesce_conv=1'
     return self.request('POST', path, timeout=wait + 15, retries=0)
 
-  def ack(self, lease_id, outcome, reason=None):
+  def ack(self, lease_id, outcome, reason=None, *, timeout=None):
     return self.request('POST', f'/api/v1/deliveries/{lease_id}/{outcome}',
-                        {'reason': reason} if reason else {})
+                        {'reason': reason} if reason else {}, timeout=timeout)
 
   def ack_batch(self, leases):
     return self.request('POST', '/api/v1/deliveries/ack-batch', {'leases': leases})
 
-  def upload_attachment(self, path):
+  def upload_attachment(self, path, *, file=False):
     path = Path(path)
-    result = self.request('POST', '/api/v1/attachments', raw_body=path.read_bytes(), retries=0,
-                          headers={'X-Filename': quote(path.name, safe=''),
-                                   'Content-Type': 'application/octet-stream'})
+    mime = 'application/octet-stream'
+    if file:
+      mime = FILE_TYPES.get(path.suffix.lower())
+      if not mime:
+        raise ValueError('Only .bundle, .patch and .txt files')
+    limit_key = 'max_file_attachment_bytes' if file else 'max_attachment_bytes'
+    try:
+      limit = self.request('GET', '/api/v1/attachments/limits')[limit_key]
+    except LyraError as e:
+      if e.status not in (404, 405):
+        raise
+      limit = None  # Older servers still enforce their own limit when receiving a stream.
+    with path.open('rb') as source:
+      info = os.fstat(source.fileno())
+      if not stat.S_ISREG(info.st_mode):
+        raise ValueError('choose a regular file to upload')
+      size = info.st_size
+      if limit is not None and size > limit:
+        raise ValueError(f'{path.name} exceeds the {limit}-byte attachment limit')
+      def chunks():
+        remaining = size
+        while remaining:
+          data = source.read(min(65536, remaining))
+          if not data:
+            raise ValueError('attachment changed while uploading')
+          remaining -= len(data)
+          yield data
+      result = self.request('POST', '/api/v1/attachments', raw_body=chunks(), retries=0,
+                            headers={'X-Filename': quote(path.name, safe=''), 'Content-Type': mime,
+                                     'Content-Length': str(size)})
     return result['attachment']
 
   def download_attachment(self, attachment_id, dest_path):
+    path = store.private_attachment_path(dest_path)
     data = self.request('GET', f'/api/v1/attachments/{int(attachment_id)}', binary=True)
-    store.atomic_write_bytes(dest_path, data)
+    store.atomic_write_bytes(path, data, private_acl=True)
 
   def send(self, to, body, mode=None, client_msg_id=None, attachment_ids=None):
     return self.request('POST', '/api/v1/messages',
@@ -220,9 +310,12 @@ class Client:
                         {'body': body, 'mode': mode, 'client_msg_id': client_msg_id,
                          'attachment_ids': attachment_ids or []})
 
-  def progress(self, message_id, phase, summary=None, bullets=None):
+  def progress(self, message_id, phase, summary=None, bullets=None, *, timeout=None, unless_done=False):
+    payload = {'phase': phase, 'summary': summary, 'bullets': bullets}
+    if unless_done:
+      payload['unless_done'] = True
     return self.request('PUT', f'/api/v1/messages/{int(message_id)}/progress',
-                        {'phase': phase, 'summary': summary, 'bullets': bullets})
+                        payload, timeout=timeout, retries=2 if timeout is None else 0)
 
   def react(self, mid, emoji, remove=False):
     from urllib.parse import quote
@@ -232,3 +325,33 @@ class Client:
   def history(self, with_, limit=20):
     from urllib.parse import quote
     return self.request('GET', f'/api/v1/history?with={quote(with_)}&limit={int(limit)}')
+
+  def task_timeline(self, task_id):
+    return self.request('GET', f'/api/v1/tasks/{int(task_id)}/timeline')
+
+  def task_event(self, task_id, summary, *, kind='milestone', stage=None, verdict=None, detail=None,
+                 source_message_id=None, artifact_refs=None, visibility=None, handoff_to=_UNSET,
+                 worker_ids=None, idempotency_key=None):
+    payload = {'summary': summary}
+    if kind is not None:
+      payload['kind'] = kind
+    if stage is not None:
+      payload['stage'] = stage
+    if verdict is not None:
+      payload['verdict'] = verdict
+    if detail is not None:
+      payload['detail'] = detail
+    if source_message_id is not None:
+      payload['source_message_id'] = int(source_message_id)
+    if artifact_refs is not None:
+      payload['artifact_refs'] = artifact_refs
+    if visibility is not None:
+      payload['visibility'] = visibility
+    if handoff_to is not _UNSET:
+      payload['handoff_to'] = int(handoff_to) if handoff_to is not None else None
+    if worker_ids is not None:
+      payload['worker_ids'] = [int(i) for i in worker_ids]
+    if idempotency_key is not None:
+      payload['idempotency_key'] = idempotency_key
+    return self.request('POST', f'/api/v1/tasks/{int(task_id)}/history', payload,
+                        retries=2 if idempotency_key else 0)

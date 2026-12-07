@@ -1,0 +1,75 @@
+{
+  "server": "https://lyra.example",
+  "permission_policy": "workspace_write",
+  "teammate_policy": "read_only",
+  "guest_policy": "deny_all",
+  "workspaces": [
+    "~/legatus-workspaces"
+  ],
+  "providers": {
+    "qwen-native": {
+      "kind": "openai_local",
+      "lyra_provider": "qwen",
+      "base_url": "http://127.0.0.1:8080/v1",
+      "model": "qwen4-35b-a3b",
+      "default_effort": "Medium",
+      "thinking_mode": "auto",
+      "max_tokens": 4096,
+      "request_timeout_seconds": 300,
+      "max_tool_steps": 32,
+      "shell_tool": true,
+      "command_timeout_seconds": 60,
+      "local_pool": {
+        "key": "local:qwen4-35b-a3b",
+        "label": "Local GPU · Qwen4 Native",
+        "model": "Qwen4-35B-A3B",
+        "quant": "Q4_K_M",
+        "engine": "llama.cpp",
+        "context_tokens": 131072,
+        "probe_gpu": true,
+        "ttl_seconds": 60
+      }
+    },
+    "qwen-acp": {
+      "kind": "acp",
+      "lyra_provider": "qwen",
+      "command": [
+        "qwen",
+        "--acp"
+      ],
+      "profile_arg": null,
+      "env": {
+        "OPENAI_BASE_URL": "http://127.0.0.1:8080/v1",
+        "OPENAI_API_KEY": "local-no-key",
+        "OPENAI_MODEL": "qwen4-35b-a3b"
+      },
+      "local_pool": {
+        "key": "local:qwen4-35b-a3b-acp",
+        "label": "Local GPU · Qwen4 ACP",
+        "model": "Qwen4-35B-A3B",
+        "quant": "Q4_K_M",
+        "engine": "llama.cpp",
+        "context_tokens": 131072,
+        "probe_url": "http://127.0.0.1:8080",
+        "probe_gpu": true,
+        "ttl_seconds": 60
+      }
+    }
+  },
+  "sessions": [
+    {
+      "handle": "qwen-test",
+      "provider": "qwen-native",
+      "workspace": "~/legatus-workspaces/qwen-test",
+      "auto_compact_pct": 75,
+      "account_report": false
+    },
+    {
+      "handle": "qwen-legacy",
+      "provider": "qwen-acp",
+      "workspace": "~/legatus-workspaces/qwen-legacy",
+      "auto_compact_pct": 75,
+      "account_report": false
+    }
+  ]
+}

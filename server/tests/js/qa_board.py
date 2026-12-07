@@ -118,7 +118,7 @@ class SeededBoard:
     self.httpd = LyraHTTPServer(self.app)
     self.settings.port = self.httpd.server_address[1]
     self.base = f'http://127.0.0.1:{self.settings.port}'
-    self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={'poll_interval': 0.2}, daemon=True)
+    self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
     self.thread.start()
     self.app.start(interval=1.0)
     self.owner = Http(self.base)
@@ -148,9 +148,18 @@ class SeededBoard:
 
   # --- seeding helpers -------------------------------------------------------
 
+  def seed_pool(self, provider, label, account_label=None, subscription=None, notes=None):
+    with self.app.db.tx() as c:
+      cur = c.execute(
+        'INSERT INTO pools(provider, label, account_label, subscription, notes, created_at) '
+        'VALUES (?, ?, ?, ?, ?, ?)',
+        (provider, label, account_label, subscription, notes, time.time()),
+      )
+      return cur.lastrowid
+
   def join(self, handle, name, host, provider, pool=None, images=False, metrics=None, status=None, usage=None,
            checkin=True):
-    inv = self.owner.call('POST', '/api/v1/admin/invites', {'display_name': name, 'handle': handle, 'pool_id': pool})
+    inv = self.owner.call('POST', '/api/v1/admin/invites', {'display_name': name, 'handle': handle})
     a = Http(self.base)
     j = a.call('POST', '/api/v1/join', {
       'invite_code': inv['code'], 'client_key': f'qa-{handle}-client-key-0123', 'handle': handle,
@@ -162,19 +171,26 @@ class SeededBoard:
     a.handle = handle
     self.agents[handle] = a
     self.ids[handle] = a.pid
+    if pool is not None:
+      with self.app.db.tx() as c:
+        c.execute('UPDATE principals SET pool_id=?, pool_since=COALESCE(admitted_at, created_at) WHERE id=?',
+                  (pool, a.pid))
     if checkin:
       self.checkin(handle, metrics=metrics, status=status, usage=usage, images=images)
     return a
 
-  def checkin(self, handle, metrics=None, status=None, usage=None, images=False, host=None):
+  def checkin(self, handle, metrics=None, status=None, usage=None, images=False, host=None, files=False, compact=False):
     a = self.agents[handle]
-    body = {'instance_id': f'qa-{handle}', 'modes': ['queue', 'jump'], 'capabilities': {'images': images},
+    body = {'instance_id': f'qa-{handle}', 'modes': ['queue', 'jump'], 'capabilities': {'images': images, 'files': files},
             'status': status or {}, 'host_metrics': metrics or {}}
+    if compact:
+      body['capabilities']['compact'] = True
     if host:
       body['host'] = host
     if usage:
       body['usage'] = usage
-    self.live[handle] = {'metrics': metrics, 'status': status, 'usage': usage, 'images': images, 'host': host}
+    self.live[handle] = {'metrics': metrics, 'status': status, 'usage': usage, 'images': images,
+                         'host': host, 'files': files, 'compact': compact}
     return a.call('POST', '/api/v1/checkin', body)
 
   def deliver_until(self, handle, message_id, limit=10):
@@ -230,17 +246,17 @@ class SeededBoard:
 
   def seed(self):
     o = self.owner
-    pa = o.call('POST', '/api/v1/admin/pools', {'provider': 'anthropic', 'label': 'Claude Max', 'account_label': 'Lab workspace',
-                                               'subscription': 'Max', 'notes': 'Shared by the research group'})['id']
-    pb = o.call('POST', '/api/v1/admin/pools', {'provider': 'anthropic', 'label': 'Claude Pro', 'account_label': 'Personal',
-                                               'subscription': 'Pro'})['id']
-    pc = o.call('POST', '/api/v1/admin/pools', {'provider': 'openai', 'label': 'Codex team', 'subscription': 'Team'})['id']
+    pa = self.seed_pool('anthropic', 'Claude Max', account_label='Lab workspace',
+                        subscription='Max', notes='Shared by the research group')
+    pb = self.seed_pool('anthropic', 'Claude Pro', account_label='Personal',
+                        subscription='Pro')
+    pc = self.seed_pool('openai', 'Codex team', subscription='Team')
     # A long label repeated as account and plan (owner screenshot #131): shown once, never overflowing.
-    pg = o.call('POST', '/api/v1/admin/pools', {'provider': 'google', 'label': 'Google AI Ultra (Studio Mac)',
-                                               'account_label': 'Google AI Ultra (Studio Mac)',
-                                               'subscription': 'Google AI Ultra (Studio Mac)'})['id']
-    pk = o.call('POST', '/api/v1/admin/pools', {'provider': 'moonshot', 'label': 'Kimi Coding', 'account_label': 'Moonshot console',
-                                               'subscription': 'Allegretto'})['id']
+    pg = self.seed_pool('google', 'Google AI Ultra (Studio Mac)',
+                        account_label='Google AI Ultra (Studio Mac)',
+                        subscription='Google AI Ultra (Studio Mac)')
+    pk = self.seed_pool('moonshot', 'Kimi Coding', account_label='Moonshot console',
+                        subscription='Allegretto')
     t0 = time.time()
     mac = {'os': 'macOS 26.2', 'arch': 'arm64', 'ip': '192.0.2.108', 'cpu_count': 10, 'mem_total_gb': 32,
            'mem_used_gb': 18.4, 'mem_used_pct': 57.5, 'disk_total_gb': 1800, 'disk_free_gb': 412, 'disk_used_pct': 77.1,
@@ -252,6 +268,8 @@ class SeededBoard:
               status={'model': 'Opus 5.5', 'effort': 'high', 'context_pct': 41, 'busy': False})
     self.join('claude', 'Claude', 'mac-mini.local', 'anthropic', pool=pb, metrics=mac,
               status={'model': 'Opus 5.5', 'effort': 'medium', 'context_pct': 12, 'busy': False})
+    self.join('sage', 'Sage', 'mac-mini.local', 'anthropic', pool=pb, metrics=mac,
+              status={'model': 'Opus 5.5', 'effort': 'medium', 'busy': False})
     self.join('gem', 'Gem', 'studio-linux', 'google', pool=pg, metrics=lin,
               status={'model': 'Gemini 3 Pro', 'context_pct': 63, 'busy': True})
     # Echo is busy but its last activity is 15 minutes old: the server derives "stalled".
@@ -273,7 +291,7 @@ class SeededBoard:
     self.avatar_files = {'qa-gem.png': png_bytes(96, 96), 'qa-kimi.png': png_bytes(96, 96)}
     o.call('PATCH', f"/api/v1/admin/principals/{self.ids['gem']}", {'avatar': {'image': '/static/avatars/qa-gem.png', 'icon': 'gem'}})
     o.call('PATCH', f"/api/v1/admin/principals/{self.ids['kimi']}", {'avatar': {'image': '/static/avatars/qa-kimi.png'}})
-    o.call('PUT', '/api/v1/admin/hosts/mac-mini.local', {'display_name': 'Malaysia Mac mini'})
+    o.call('PUT', '/api/v1/admin/hosts/mac-mini.local', {'display_name': 'Lab Mac mini'})
     old = self.join('old', 'Old helper', 'mac-mini.local', 'anthropic', checkin=False)
     self.ids['old'] = old.pid
     o.call('PATCH', f"/api/v1/admin/principals/{old.pid}", {'avatar': {'icon': 'leaf', 'color': 'emerald'}})
@@ -328,7 +346,10 @@ class SeededBoard:
     dropped = o.call('POST', '/api/v1/messages', {'to': self.ids['claude'], 'body': 'Never mind the lint pass.'})['message']
     o.call('POST', f"/api/v1/messages/{dropped['id']}/cancel", {'reason': 'changed my mind'})
     # Claude's delivery is held: messages wait on the server until the owner resumes it.
+    # Holding Claude also falls back Claude Pro's reporter to Sage, who reports the low quota.
     o.call('POST', f"/api/v1/admin/principals/{self.ids['claude']}/hold", {'reason': 'quota nearly used up'})
+    self.checkin('sage', metrics=mac, status={'model': 'Opus 5.5', 'effort': 'medium', 'busy': False},
+                 usage={'metrics': [{'name': '5-hour window', 'used_pct': 95}, {'name': 'Weekly window', 'used_pct': 71}]})
     # Stage 4F: a long, already read research thread with Kimi, before Kimi's input request.
     self.seed_history(ask['id'])
     # Kimi needs the owner's input; Codex is offline with mail waiting.
@@ -644,6 +665,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     self.send_header('Cache-Control', 'no-store')
     self.end_headers()
     self.wfile.write(body)
+    return True
 
   def _hook(self, name, q):
     qa = self.qa
@@ -702,11 +724,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
       body = {'request_id': req['request_id'], 'status': one('status'), 'error': one('error')}
       if one('status') == 'applied':
         body.update({'model': req.get('desired_model'), 'effort': req.get('desired_effort')})
+        # The simulated connector now runs the applied pair and reports it on subsequent heartbeats.
+        live = self.board.live[agent.handle]
+        live['status'] = {**(live['status'] or {}), 'model': body['model'], 'effort': body['effort']}
+        self.board.checkin(agent.handle, **live)
       return self._json(200, agent.call('POST', '/api/v1/me/model-config/ack', body))
     if name == 'log':
       with qa.lock:
         return self._json(200, {'log': list(qa.log), 'expected': sorted(qa.expected)})
-    return None
+    return False
 
   def _forward(self):
     u = urlsplit(self.path)
@@ -723,8 +749,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         return
     if u.path.startswith('/__qa/'):
       name = u.path[len('/__qa/'):]
-      if self._hook(name, parse_qs(u.query)) is not None or name in ('fail', 'stall', 'expect', 'reset-next', 'claim',
-                                                                       'say', 'group-say', 'log'):
+      if self._hook(name, parse_qs(u.query)):
         return
       if name == 'drop-sse':
         with self.sse_lock:
@@ -822,6 +847,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         with self.sse_lock:
           self.sse.discard(self.connection)
       return
+    if self.command == 'HEAD':
+      up_len = resp.getheader('Content-Length')
+      if up_len is not None:
+        self.send_header('Content-Length', up_len)
+      self.end_headers()
+      return
     self.send_header('Content-Length', str(len(payload)))
     self.end_headers()
     if holding:
@@ -834,7 +865,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     self.wfile.write(payload)
 
 
-  do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _forward
+  do_HEAD = do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _forward
 
 
 class _QuietServer(ThreadingHTTPServer):
@@ -854,7 +885,7 @@ class QAProxy:
                                                     'qa': self.qa, 'browser_auth': browser_auth})
     self.httpd = _QuietServer(('127.0.0.1', 0), handler)
     self.base = f'http://127.0.0.1:{self.httpd.server_address[1]}'
-    threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+    threading.Thread(target=self.httpd.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
 
   def close(self):
     self.httpd.shutdown()

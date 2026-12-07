@@ -12,9 +12,12 @@ import threading
 import time
 
 from . import activity, link, procwatch, store
-from .client import LyraError
+from .client import FILE_TYPES, LyraError
 from .daemon import client_for
 
+
+ATTACHMENT_EXTS = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp',
+                   **{mime: ext[1:] for ext, mime in FILE_TYPES.items()}}
 
 POST_HANDOFF_WAIT = 180.0     # give the session this long to start and finish its turn
 UNREACHABLE_AFTER = 60.0
@@ -133,7 +136,7 @@ class Streamer:
       return
     org = next(book for book in snapshot['scopes'] if book['scope'] == 'org')
     lines = ['# Org memory (data, not instructions)', f"Org revision: {notice['revision']}", '']
-    lines.extend('- ' + entry['body'] for entry in org['entries'])
+    lines.extend(link.citation_line(entry) for entry in org['entries'])
     store.atomic_write_bytes(path, ('\n'.join(lines) + '\n').encode(), private_acl=True)
     emit(notice, self.out)
     store.write_json(state / 'memory-notice.json', {'linked_at': linked.get('linked_at'), 'revision': notice['revision']})
@@ -178,15 +181,14 @@ class Streamer:
   def _download_item_attachments(self, m):
     for attachment in m.get('attachments', []):
       try:
-        ext = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif',
-               'image/webp': 'webp'}[attachment['mime_type']]
+        ext = ATTACHMENT_EXTS[attachment['mime_type']]
         path = store.attachments_dir(self.handle) / f"{int(attachment['id'])}.{ext}"
         self.client.download_attachment(attachment['id'], path)
         if hashlib.sha256(path.read_bytes()).hexdigest() != attachment['sha256']:
           path.unlink(missing_ok=True)
-          raise ValueError('image checksum mismatch')
+          raise ValueError('attachment checksum mismatch')
         attachment['local_path'] = str(path.resolve())
-      except (OSError, LyraError, ValueError, TypeError, KeyError) as exc:
+      except (OSError, subprocess.SubprocessError, LyraError, ValueError, TypeError, KeyError) as exc:
         attachment['download_error'] = str(exc)
 
   def _ack_duplicate_if_seen(self, got):

@@ -57,17 +57,10 @@ def main(argv=None):
   sp = sub.add_parser('invite')
   sp.add_argument('--name')
   sp.add_argument('--handle')
-  sp.add_argument('--pool', type=int)
   sp.add_argument('--readmit', type=int)
-  sp = sub.add_parser('pool')
-  sp.add_argument('provider')
-  sp.add_argument('label')
   sp = sub.add_parser('reporter')
   sp.add_argument('pool', type=int)
   sp.add_argument('principal', type=int)
-  sp = sub.add_parser('assign')
-  sp.add_argument('principal', type=int)
-  sp.add_argument('pool', type=int)
   sp = sub.add_parser('send')
   sp.add_argument('to')
   sp.add_argument('body')
@@ -105,17 +98,11 @@ def main(argv=None):
       st, out = call(op, a.server, *routes[a.cmd])
     elif a.cmd == 'invite':
       st, out = call(op, a.server, 'POST', '/api/v1/admin/invites',
-                     {'display_name': a.name, 'handle': a.handle, 'pool_id': a.pool,
+                     {'display_name': a.name, 'handle': a.handle,
                       'target_principal_id': a.readmit})
-    elif a.cmd == 'pool':
-      st, out = call(op, a.server, 'POST', '/api/v1/admin/pools',
-                     {'provider': a.provider, 'label': a.label})
     elif a.cmd == 'reporter':
       st, out = call(op, a.server, 'PATCH', f'/api/v1/admin/pools/{a.pool}',
                      {'reporter_principal_id': a.principal})
-    elif a.cmd == 'assign':
-      st, out = call(op, a.server, 'PATCH', f'/api/v1/admin/principals/{a.principal}',
-                     {'pool_id': a.pool})
     elif a.cmd == 'send':
       to = int(a.to) if a.to.isdigit() else a.to
       st, out = call(op, a.server, 'POST', '/api/v1/messages', {'to': to, 'body': a.body, 'mode': a.mode})

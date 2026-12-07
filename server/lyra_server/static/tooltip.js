@@ -99,12 +99,14 @@
   }
   function blocked() {
     return !anchor?.isConnected || !anchor.dataset.tip || !anchor.getClientRects().length ||
-      noHover.matches || Array.from(doc.querySelectorAll(overlays)).some(el => el.getClientRects().length);
+      noHover.matches || Array.from(doc.querySelectorAll(overlays)).some(el => el.getClientRects().length && !el.contains(anchor));
   }
   function show() {
     if (blocked()) { hide(); return; }
     const label = anchor.dataset.tip.trim();
     tip.classList.toggle('full-hint', anchor.hasAttribute('data-tip-full'));
+    tip.classList.toggle('hash-hint', anchor.matches('.md-hash'));
+    tip.classList.toggle('ref-hint', anchor.matches('.md-msg-ref'));
     const shortcut = anchor.getAttribute('aria-keyshortcuts') || '';
     const suffix = ' (' + shortcut + ')';
     text.textContent = shortcut && label.endsWith(suffix) ? label.slice(0, -suffix.length) : label;
@@ -141,7 +143,7 @@
     focusTarget = focused;
     if (blocked()) { hide(); return; }
     activeChanges.observe(doc.body, {subtree: true, attributes: true, attributeFilter: ['open', 'hidden']});
-    activeChanges.observe(anchor, {attributes: true, attributeFilter: ['data-tip', 'aria-keyshortcuts', 'hidden']});
+    activeChanges.observe(anchor, {attributes: true, attributeFilter: ['data-tip', 'data-tip-full', 'aria-keyshortcuts', 'hidden']});
     const delay = focused ? 150 : performance.now() - lastVisible < 800 ? 0 : 450;
     showTimer = setTimeout(show, delay);
   }

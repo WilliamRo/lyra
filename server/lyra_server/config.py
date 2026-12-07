@@ -3,10 +3,12 @@
 # =============================================================================
 
 from dataclasses import dataclass, field, fields
+import hashlib
 import ipaddress
 import os
 from pathlib import Path
 import sys
+from typing import Optional
 from urllib.parse import urlsplit
 
 
@@ -92,6 +94,7 @@ class Settings:
   allow_plaintext_bind: bool = False
   checkin_interval_sec: int = 15
   checkin_ttl_sec: int = 45
+  checkin_busy_grace_sec: int = 90
   progress_stale_sec: int = 300
   stall_sec: int = 600
   progress_ttl_sec: int = 1800
@@ -112,10 +115,13 @@ class Settings:
   # localized text is several hundred KB once JSON-escaped); other routes keep max_body_bytes.
   max_catalog_body_bytes: int = 1024 * 1024
   max_attachment_bytes: int = 10 * 1024 * 1024
+  max_file_attachment_bytes: int = 2 * 1024 * 1024
   max_avatar_bytes: int = 512 * 1024
-  max_attachments_per_message: int = 4
+  max_attachments_per_message: int = 8
   orphan_attachment_ttl_sec: int = 3600
+  recent_conversation_days: int = 14
   max_message_chars: int = 16000
+  question_legacy_cutoff_id: Optional[int] = None
   event_retention_days: int = 30
   # Agent messages per conversation per hour, in agent DMs and in project and task chats alike: the brake on
   # runaway agent loops. 120 is the owner's choice (William, #1094); LYRA_AGENT_RATE_PER_HOUR overrides it.
@@ -143,6 +149,10 @@ class Settings:
   @property
   def attachments_path(self):
     return self.data_path / 'attachments'
+
+  @property
+  def thumbs_path(self):
+    return self.data_path / 'thumbs'
 
   @property
   def avatars_path(self):
@@ -179,6 +189,10 @@ _BOOL_FIELDS = {f.name for f in fields(Settings) if f.type in (bool, 'bool')}
 
 
 def _coerce(name, value):
+  if name == 'question_legacy_cutoff_id':
+    if isinstance(value, bool) or not str(value).isdecimal():
+      raise ConfigError('LYRA_QUESTION_LEGACY_CUTOFF_ID must be a nonnegative integer')
+    return int(value)
   if name in _INT_FIELDS:
     return int(value)
   if name in _FLOAT_FIELDS:
@@ -236,10 +250,22 @@ def validate(s):
       problems.append('LYRA_PUBLIC_URL must use https off loopback')
   if s.checkin_ttl_sec <= s.checkin_interval_sec:
     problems.append('LYRA_CHECKIN_TTL_SEC must exceed LYRA_CHECKIN_INTERVAL_SEC')
+  if s.checkin_busy_grace_sec < s.checkin_ttl_sec:
+    problems.append('LYRA_CHECKIN_BUSY_GRACE_SEC must be at least LYRA_CHECKIN_TTL_SEC')
+  if s.recent_conversation_days < 1:
+    problems.append('LYRA_RECENT_CONVERSATION_DAYS must be at least 1')
+  cutoff = s.question_legacy_cutoff_id
+  if cutoff is not None and (type(cutoff) is not int or not 0 <= cutoff <= 2**53 - 1):
+    problems.append('LYRA_QUESTION_LEGACY_CUTOFF_ID must be a nonnegative safe integer')
   if min(s.wip_soft_active_tasks, s.wip_soft_waiting) < 0:
     problems.append('WIP thresholds must be nonnegative')
   if not 0 <= s.quota_spill_pct <= s.quota_hard_pct <= 100:
     problems.append('quota thresholds must satisfy 0 <= spill <= hard <= 100')
+  if not hasattr(hashlib, 'scrypt'):
+    problems.append(
+      "Python's hashlib lacks scrypt (common with Apple's LibreSSL /usr/bin/python3 on macOS); "
+      'recreate .venv with an OpenSSL-backed Python 3.11+ (e.g., Homebrew python3.11+ or python.org installer)'
+    )
   if problems:
     raise ConfigError('; '.join(problems))
   return s
@@ -256,7 +282,9 @@ def describe(s):
     'trust_proxy_headers': s.trust_proxy_headers,
     'checkin_interval_sec': s.checkin_interval_sec,
     'checkin_ttl_sec': s.checkin_ttl_sec,
+    'checkin_busy_grace_sec': s.checkin_busy_grace_sec,
     'message_ttl_sec': s.message_ttl_sec,
     'invite_ttl_sec': s.invite_ttl_sec,
     'remember_me_days': s.remember_me_days,
+    'recent_conversation_days': s.recent_conversation_days,
   }

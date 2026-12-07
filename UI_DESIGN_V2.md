@@ -267,6 +267,8 @@ Survey input: Vibe Kanban and Codex group work by attention. Within each host or
 - Semantic highlights `==red:BLOCKED==` with the allow-list red, orange, amber, green, blue, purple, gray; each maps to a fixed class with a text color plus a faint wash, both themes at 4.5:1 or better. Unknown tokens stay literal.
 - Currency guard keeps "Price is $5 to $10" as text; inline code shields math and highlight tokens.
 
+Readable memory citations such as `M3` open the note in the project notebook or org drawer. Guests see plain text. A memory row’s menu copies its citation or a citation with an 80-character preview. Right-click, long-press, the Menu key and Shift+F10 open the same menu. Up and Down move between notes and the notebook header.
+
 ### 6.7 Message lifecycle
 
 Below each owner message to an agent:

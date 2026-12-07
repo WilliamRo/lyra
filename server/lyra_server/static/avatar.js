@@ -314,6 +314,8 @@
     imagePath: imagePath,
     roleLabel: roleLabel,
     setRoleBadges: setRoleBadges,
+    // Task #77: a standalone role coin (the Senate count badges); it repaints with setRoleBadges like any coin.
+    roleMark: function (role) { return Object.prototype.hasOwnProperty.call(ROLES, role) ? roleMark(root.document, role) : null; },
     badgeGlyphs: Object.keys(BADGE_PATHS).filter(function (key) { return key !== 'key' && key !== 'ticket'; }),
     isRetired: isRetired,
   };

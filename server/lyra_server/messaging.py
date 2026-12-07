@@ -13,20 +13,43 @@ import unicodedata
 from .attachments import attachment_view
 from .db import dumps, loads
 from .events import ApiError
-from .guests import GUEST_CHATS, guest_chat_allowed
+from .guests import (
+  GUEST_CHATS, GUEST_CONVS, can_see_person, guest_chat_allowed,
+  guest_conv_allowed, human_dm_peer_status, is_active_human,
+)
+from .progress import GRANTED_CHATS, audience, coarse_progress
+from .pins import MAX_PINS_PER_CONVERSATION
 from .message_dumps import GROUP_DUMP_HINT, contains_group_dump
 from .registry import HANDLE_RE, progress_left_over
 
 
 PRIORITY = {'queue': 0, 'jump': 1}
+MAX_CONV_DELTA_EVENTS = 500
+_CONV_IGNORED_PRINCIPAL_ACTIONS = frozenset({
+  'model_config_updated', 'model_catalog_updated', 'model_catalog_refresh',
+  'compact_updated', 'control_updated', 'held', 'resumed',
+})
+PROGRESS_TAG_RE = re.compile(r'[A-Za-z0-9._+-]{1,32}')
 FINAL_STATES = ('delivered', 'failed', 'cancelled')
 VIEW_BATCH = 400  # keys per IN (...) query, well under SQLite's parameter limit
 MENTION_RE = re.compile(r'(?<![A-Za-z0-9_.-])@([a-z0-9][a-z0-9_-]{0,31})')
 
 
-QUESTION_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)[^`]*$")
+QUESTION_FENCE = re.compile(r"^ {0,3}(`{3,}(?!`)|~{3,}(?!~))(?=[^`]*$)\s*([^\s`]*)")
 QUESTION_QUOTE = re.compile(r'^ {0,3}>\s?(.*)$')
 ANSWER_PREFIX = re.compile(r'^\s*(?:@[a-z0-9][a-z0-9_-]*\s+)?\*\*Answers(?=:|\*\*)', re.I)
+BACKTICKS = re.compile(r'`+')
+INLINE_MENTION_TOKEN = re.compile(r'\\[\\`\[]|`+|\[')
+# A recognized Markdown link consumes its label literally, including any backticks.
+INLINE_LINK = re.compile(r"""\[([^\]\n]{1,500})\]\(https?://[^\s()<>"'`]+(?:\([^\s()<>"'`]*\)[^\s()<>"'`]*)*\)""")
+ATX_HEADING = re.compile(r'^ {0,3}#{1,4}\s+')
+LIST_ITEM = re.compile(r'^(\s*)(?:[-*+]|\d{1,9}[.)])\s+')
+THEMATIC_BREAK = re.compile(r'^ {0,3}([-*_])(?:\s*\1){2,}\s*$')
+TABLE_DELIMITER = re.compile(r'^\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$|^\|\s*:?-{3,}:?\s*\|$')
+
+
+def _closing_fence(mark):
+  return re.compile(r'^ {0,3}' + re.escape(mark[0]) + '{' + str(len(mark)) + r',}\s*$')
 
 
 def _question_cards(body, depth=0):
@@ -38,7 +61,7 @@ def _question_cards(body, depth=0):
     fence = QUESTION_FENCE.match(line)
     if fence:
       mark, language = fence.groups()
-      close = re.compile(r'^ {0,3}' + re.escape(mark[0]) + '{' + str(len(mark)) + r',}\s*$')
+      close = _closing_fence(mark)
       start = i
       while i < len(lines) and not close.match(lines[i]):
         i += 1
@@ -96,13 +119,105 @@ def _check_guest_card_reply(source, answer, handle):
     raise ApiError(403, 'question_card_forbidden', 'this guest cannot answer the card')
 
 
+def _display_math_end(lines, start, last_close):
+  # Same one-line/multiline pairing and nonempty-content rule as matchDisplayMath.
+  line = lines[start].strip()
+  if not line.startswith('$$') or start > last_close:
+    return None
+  if len(line) > 4 and line.endswith('$$'):
+    return start + 1 if line[2:-2].strip() else None
+  has_content = bool(line[2:].strip())
+  for i in range(start + 1, last_close + 1):
+    line = lines[i].strip()
+    if line.endswith('$$'):
+      return i + 1 if has_content or line[:-2].strip() else None
+    has_content = has_content or bool(line)
+  return None
+
+
+def _mention_blocks(body):
+  paragraph = []
+  close = None
+  item_indent = None
+  table = False
+  lines = body.replace('\r\n', '\n').replace('\r', '\n').split('\n')
+  # Bound lookahead for unmatched openers. A math block separates surrounding
+  # paragraphs without changing mention handling inside the block.
+  last_math_close = next((i for i in reversed(range(len(lines))) if lines[i].rstrip().endswith('$$')), -1)
+  math_end = -1
+  for idx, line in enumerate(lines):
+    after_math = idx == math_end
+    if after_math:
+      close = item_indent = None
+      table = False
+    if close:
+      if close.match(line):
+        close = None
+      continue
+    fence = QUESTION_FENCE.match(line)
+    quoted = QUESTION_QUOTE.match(line)
+    heading = ATX_HEADING.match(line)
+    item = LIST_ITEM.match(line)
+    ends_item = item_indent is not None and len(line) - len(line.lstrip()) <= item_indent
+    separator = not line.strip() or THEMATIC_BREAK.match(line)
+    math = _display_math_end(lines, idx, last_math_close) if idx >= math_end else None
+    if math is not None:
+      math_end = math
+    table = ('|' in line and not fence and not quoted and
+             (table or idx + 1 < len(lines) and TABLE_DELIMITER.fullmatch(lines[idx + 1].strip())))
+    if after_math or math is not None or separator or fence or quoted or heading or item or ends_item or table:
+      if paragraph:
+        yield '\n'.join(paragraph)
+        paragraph.clear()
+      item_indent = len(item[1]) if item else None
+    if fence:
+      close = _closing_fence(fence[1])
+    elif heading or table:
+      yield line
+    elif not quoted and not separator:
+      paragraph.append(line)
+  if paragraph:
+    yield '\n'.join(paragraph)
+
+
+def _outside_code_spans(text):
+  # Each opener pairs with the next full run of exactly its length. Indexing
+  # closers once keeps messages with many unmatched runs linear.
+  if '`' not in text:
+    yield text
+    return
+  next_by_length = {}
+  closers = {}
+  for run in reversed(list(BACKTICKS.finditer(text))):
+    start, end = run.span()
+    slash = start
+    while slash and text[slash - 1] == '\\':
+      slash -= 1
+    length = end - start
+    width = length - (start - slash) % 2  # A backslash can escape the first opening tick.
+    if width in next_by_length:
+      closers[end - width] = next_by_length[width]
+    next_by_length[length] = end
+  start = i = 0
+  while token := INLINE_MENTION_TOKEN.search(text, i):
+    i = token.end()
+    if token[0] == '[':
+      link = INLINE_LINK.match(text, token.start())
+      if link:
+        i = link.end()
+    elif token.start() in closers:
+      yield text[start:token.start()]
+      start = i = closers[token.start()]
+  yield text[start:]
+
+
 def _extract_mentions(body):
-  seen = []
-  for match in MENTION_RE.finditer(str(body or '').lower()):
-    handle = match.group(1)
-    if handle not in seen:
-      seen.append(handle)
-  return seen
+  text = str(body or '')
+  if '@' not in text:
+    return []
+  return list(dict.fromkeys(match[1] for block in _mention_blocks(text)
+                            for prose in _outside_code_spans(block)
+                            for match in MENTION_RE.finditer(prose.lower())))
 
 
 def valid_emoji(emoji):
@@ -130,11 +245,13 @@ class MessagingMixin:
     return c.execute('SELECT * FROM principals WHERE id=?', (pid,)).fetchone()
 
   def _conversation_for(self, c, a, b, now):
-    key = f'{min(a["id"], b["id"])}:{max(a["id"], b["id"])}'
+    is_human_pair = a['kind'] in ('owner', 'guest') and b['kind'] in ('owner', 'guest')
+    prefix = 'h:' if is_human_pair else ''
+    key = f'{prefix}{min(a["id"], b["id"])}:{max(a["id"], b["id"])}'
     row = c.execute('SELECT * FROM conversations WHERE dm_pair_key=?', (key,)).fetchone()
     if row:
       return row
-    kind = 'owner_agent' if 'owner' in (a['kind'], b['kind']) else 'agent_agent'
+    kind = 'human_dm' if is_human_pair else ('owner_agent' if 'owner' in (a['kind'], b['kind']) else 'agent_agent')
     cur = c.execute('INSERT INTO conversations(kind, dm_pair_key, created_at) VALUES (?, ?, ?)',
                     (kind, key, now))
     for p in (a, b):
@@ -147,17 +264,93 @@ class MessagingMixin:
                      (conv_id, pid)).fetchone() is not None
 
   def _can_chat(self, c, conv_id, viewer):
+    if conv_id is None:
+      return False
     if viewer['kind'] == 'guest':
-      return guest_chat_allowed(c, viewer['id'], conv_id)
+      return guest_conv_allowed(c, viewer['id'], conv_id)
+    if viewer['kind'] == 'agent':
+      cv = c.execute('SELECT kind FROM conversations WHERE id=?', (conv_id,)).fetchone()
+      if cv and cv['kind'] == 'human_dm':
+        return False
     return self._is_member(c, conv_id, viewer['id'])
+
+  def _lookup_principal(self, c, to, allow_revoked=False):
+    if type(to) is int or (isinstance(to, str) and to.isdigit()):
+      return self._principal(c, int(to))
+    handle = str(to or '').strip().removeprefix('@').lower()
+    if not handle:
+      return None
+    if handle == 'owner':
+      row = c.execute("SELECT * FROM principals WHERE kind='owner' LIMIT 1").fetchone()
+      if row:
+        return row
+    sql = ('SELECT * FROM principals WHERE handle=? COLLATE NOCASE '
+           + ("ORDER BY CASE status WHEN 'admitted' THEN 0 ELSE 1 END, id DESC LIMIT 1"
+              if allow_revoked else "AND status='admitted' LIMIT 1"))
+    return c.execute(sql, (handle,)).fetchone()
 
   def resolve_recipient(self, c, to):
     """Accept a principal id, an agent handle, or 'owner'."""
-    if isinstance(to, int) or (isinstance(to, str) and to.isdigit()):
-      row = self._principal(c, int(to))
-    else:
-      row = c.execute("SELECT * FROM principals WHERE handle=? AND status='admitted'",
-                      (str(to or '').strip().lower(),)).fetchone()
+    row = self._lookup_principal(c, to, allow_revoked=(type(to) is int or (isinstance(to, str) and to.isdigit())))
+    if not row or row['kind'] not in ('owner', 'agent'):
+      raise ApiError(404, 'no_recipient', 'unknown recipient')
+    if row['status'] != 'admitted':
+      raise ApiError(409, 'recipient_not_admitted', 'recipient is revoked')
+    return row
+
+  def _resolve_dm_recipient(self, c, sender, to):
+    by_id = type(to) is int or (isinstance(to, str) and to.isdigit())
+    row = self._lookup_principal(c, to, allow_revoked=True)
+    if row and row['id'] == sender['id']:
+      raise ApiError(422, 'self_message', 'cannot message yourself')
+    if sender['kind'] == 'guest':
+      if not row:
+        raise ApiError(404, 'no_recipient', 'unknown recipient')
+      if row['kind'] == 'agent':
+        vis = c.execute(
+          'SELECT 1 FROM (' + GUEST_CHATS + ') g JOIN conversation_members cm ON cm.conversation_id=g.id '
+          "JOIN principals p ON p.id=cm.principal_id WHERE p.id=? AND p.kind='agent' AND p.status='admitted' LIMIT 1",
+          (sender['id'], row['id']),
+        ).fetchone()
+        if vis:
+          raise ApiError(403, 'forbidden', 'guests cannot direct message agents')
+        raise ApiError(404, 'no_recipient', 'unknown recipient')
+      if row['kind'] in ('owner', 'guest'):
+        if can_see_person(c, sender, row):
+          return row
+        key = f'h:{min(sender["id"], row["id"])}:{max(sender["id"], row["id"])}'
+        existing = c.execute("SELECT id FROM conversations WHERE kind='human_dm' AND dm_pair_key=?", (key,)).fetchone()
+        if existing:
+          _ok, reason = human_dm_peer_status(c, sender, row)
+          if reason == 'recipient_inactive':
+            raise ApiError(409, 'recipient_not_admitted', 'recipient is revoked')
+          raise ApiError(403, 'no_shared_scope', 'you no longer share a project or task with this person')
+        raise ApiError(404, 'no_recipient', 'unknown recipient')
+      raise ApiError(404, 'no_recipient', 'unknown recipient')
+    if sender['kind'] == 'owner':
+      if not row or row['kind'] not in ('agent', 'guest'):
+        raise ApiError(404, 'no_recipient', 'unknown recipient')
+      if row['kind'] == 'guest':
+        if not is_active_human(c, row):
+          raise ApiError(409, 'recipient_not_admitted', 'recipient is revoked')
+        return row
+      if not by_id and row['status'] != 'admitted':
+        raise ApiError(404, 'no_recipient', 'unknown recipient')
+      if row['status'] != 'admitted':
+        raise ApiError(409, 'recipient_not_admitted', 'recipient is revoked')
+      return row
+    # Agent sender: cannot DM guests; conceal unshared guests behind 404.
+    if row and row['kind'] == 'guest':
+      vis = c.execute(
+        'SELECT 1 FROM (' + GUEST_CHATS + ') g JOIN conversation_members cm ON cm.conversation_id=g.id '
+        'WHERE cm.principal_id=? LIMIT 1',
+        (row['id'], sender['id']),
+      ).fetchone()
+      if vis:
+        raise ApiError(403, 'forbidden', 'agents cannot direct message guests')
+      raise ApiError(404, 'no_recipient', 'unknown recipient')
+    if not by_id and row and row['status'] != 'admitted':
+      raise ApiError(404, 'no_recipient', 'unknown recipient')
     if not row or row['kind'] not in ('owner', 'agent'):
       raise ApiError(404, 'no_recipient', 'unknown recipient')
     if row['status'] != 'admitted':
@@ -209,7 +402,7 @@ class MessagingMixin:
           return [r]
     return []
 
-  def _check_group_limits(self, c, conv, sender, now):
+  def _check_group_limits(self, c, conv, sender, now, *, comment_thread_id=None):
     if sender['kind'] != 'agent':
       return
     recent = c.execute(
@@ -226,16 +419,41 @@ class MessagingMixin:
       return                                    # the consecutive-agent stop is off (default)
     tail = c.execute(
       'SELECT p.kind FROM messages m JOIN principals p ON p.id=m.sender_id '
-      'WHERE m.conversation_id=? ORDER BY m.id DESC LIMIT ?',
-      (conv['id'], max_hops),
+      'WHERE m.conversation_id=? AND m.comment_thread_id IS ? ORDER BY m.id DESC LIMIT ?',
+      (conv['id'], comment_thread_id, max_hops),
     ).fetchall()
     if len(tail) >= max_hops and all(r['kind'] == 'agent' for r in tail):
       raise ApiError(429, 'group_loop_limited',
                      f'stopped after {max_hops} consecutive agent messages without owner input')
 
+  def _comment_ev_meta(self, c, comment_thread_id):
+    if comment_thread_id is None:
+      return {}
+    row = c.execute('SELECT parent_message_id FROM comment_threads WHERE id=?',
+                    (comment_thread_id,)).fetchone()
+    return {
+      'comment_thread_id': comment_thread_id,
+      'parent_message_id': row['parent_message_id'] if row else None,
+    }
+
   def send(self, sender, to=None, body=None, mode=None, client_msg_id=None, reply_to_id=None,
            attachment_ids=None, client_sent_at=None, conversation_id=None):
     """Sender always comes from the credential, never from the request body."""
+    with self.db.tx() as c:
+      res = self._send_in_tx(
+        c, sender, to=to, body=body, mode=mode, client_msg_id=client_msg_id,
+        reply_to_id=reply_to_id, attachment_ids=attachment_ids,
+        client_sent_at=client_sent_at, conversation_id=conversation_id,
+      )
+    self.events.notify()
+    if not res['to_owner']:
+      self.delivery_cv_notify()
+    return {'message': res['message'], 'duplicate': res['duplicate']}
+
+  def _send_in_tx(self, c, sender, to=None, body=None, mode=None, client_msg_id=None, reply_to_id=None,
+                  attachment_ids=None, client_sent_at=None, conversation_id=None, *,
+                  conv=None, recipient=None, comment_thread_id=None, comment_op=None,
+                  comment_target_override=None, parent_msg=None, thread_row=None, now=None):
     body = str(body or '')
     ids = self.validate_attachment_ids(attachment_ids)
     if not body.strip() and not ids:
@@ -243,51 +461,58 @@ class MessagingMixin:
     client_msg_id = (str(client_msg_id)[:64] if client_msg_id else None)
     cs_at = (float(client_sent_at) if type(client_sent_at) in (int, float)
              and math.isfinite(client_sent_at) and client_sent_at > 0 else None)
-    now = self.now()
-    with self.db.tx() as c:
-      conv = None
-      recipient = None
-      if reply_to_id is not None:
-        orig = c.execute('SELECT * FROM messages WHERE id=?', (reply_to_id,)).fetchone()
-        if not orig:
-          raise ApiError(404, 'no_message', 'unknown message')
-        conv = c.execute('SELECT * FROM conversations WHERE id=?',
-                         (orig['conversation_id'],)).fetchone()
-        if not self._can_chat(c, conv['id'], sender):
-          if sender['kind'] == 'owner' and conv['kind'] == 'agent_agent':
-            raise ApiError(403, 'read_only',
-                           'agent-to-agent conversations are read-only for the owner')
-          raise ApiError(403, 'not_member', 'you are not in this conversation')
-        if sender['kind'] == 'guest':
-          _check_guest_card_reply(orig['body'], body, sender['handle'])
-        if conv['kind'] in ('owner_agent', 'agent_agent'):
-          other = c.execute('SELECT principal_id FROM conversation_members WHERE conversation_id=? '
-                            'AND principal_id != ?', (conv['id'], sender['id'])).fetchone()
-          recipient = self._principal(c, other['principal_id'])
-          if recipient['status'] != 'admitted':
-            raise ApiError(409, 'recipient_not_admitted', 'recipient is revoked')
-      elif conversation_id is not None:
-        conv = c.execute('SELECT * FROM conversations WHERE id=?', (int(conversation_id),)).fetchone()
-        if not conv:
-          raise ApiError(404, 'no_conversation', 'unknown conversation')
-        if not self._can_chat(c, conv['id'], sender):
-          if sender['kind'] == 'owner' and conv['kind'] == 'agent_agent':
-            raise ApiError(403, 'read_only',
-                           'agent-to-agent conversations are read-only for the owner')
-          raise ApiError(403, 'not_member', 'you are not in this conversation')
-        if conv['kind'] in ('owner_agent', 'agent_agent'):
-          other = c.execute('SELECT principal_id FROM conversation_members WHERE conversation_id=? '
-                            'AND principal_id != ?', (conv['id'], sender['id'])).fetchone()
-          recipient = self._principal(c, other['principal_id'])
-          if recipient['status'] != 'admitted':
-            raise ApiError(409, 'recipient_not_admitted', 'recipient is revoked')
-      else:
-        if sender['kind'] == 'guest':
-          raise ApiError(403, 'group_required', 'choose an assigned group chat')
-        recipient = self.resolve_recipient(c, to)
-        if recipient['id'] == sender['id']:
-          raise ApiError(422, 'self_message', 'cannot message yourself')
-        conv = self._conversation_for(c, sender, recipient, now)
+    now = now if now is not None else self.now()
+    if True:
+      orig = None
+      if conv is None:
+        if reply_to_id is not None:
+          orig = c.execute('SELECT * FROM messages WHERE id=?', (reply_to_id,)).fetchone()
+          if not orig:
+            raise ApiError(404, 'no_message', 'unknown message')
+          conv = c.execute('SELECT * FROM conversations WHERE id=?',
+                           (orig['conversation_id'],)).fetchone()
+          if not self._can_chat(c, conv['id'], sender):
+            if sender['kind'] == 'owner' and conv['kind'] == 'agent_agent':
+              raise ApiError(403, 'read_only',
+                             'agent-to-agent conversations are read-only for the owner')
+            raise ApiError(403, 'not_member', 'you are not in this conversation')
+          if comment_thread_id is None and orig['comment_thread_id'] is not None:
+            comment_thread_id = orig['comment_thread_id']
+            thread_row = c.execute('SELECT * FROM comment_threads WHERE id=?',
+                                   (comment_thread_id,)).fetchone()
+            if thread_row:
+              parent_msg = c.execute('SELECT * FROM messages WHERE id=?',
+                                     (thread_row['parent_message_id'],)).fetchone()
+            comment_op = comment_op or 'message'
+          if sender['kind'] == 'guest' and conv['kind'] != 'human_dm' and comment_thread_id is None:
+            _check_guest_card_reply(orig['body'], body, sender['handle'])
+        elif conversation_id is not None:
+          conv = c.execute('SELECT * FROM conversations WHERE id=?', (int(conversation_id),)).fetchone()
+          if not conv:
+            raise ApiError(404, 'no_conversation', 'unknown conversation')
+          if not self._can_chat(c, conv['id'], sender):
+            if sender['kind'] == 'owner' and conv['kind'] == 'agent_agent':
+              raise ApiError(403, 'read_only',
+                             'agent-to-agent conversations are read-only for the owner')
+            raise ApiError(403, 'not_member', 'you are not in this conversation')
+        else:
+          if sender['kind'] == 'guest' and to is None:
+            raise ApiError(403, 'group_required', 'choose an assigned group chat')
+          recipient = self._resolve_dm_recipient(c, sender, to)
+          conv = self._conversation_for(c, sender, recipient, now)
+
+      if recipient is None and conv['kind'] in ('owner_agent', 'agent_agent', 'human_dm'):
+        other = c.execute('SELECT principal_id FROM conversation_members WHERE conversation_id=? '
+                          'AND principal_id != ?', (conv['id'], sender['id'])).fetchone()
+        recipient = self._principal(c, other['principal_id'])
+        if conv['kind'] == 'human_dm':
+          ok, reason = human_dm_peer_status(c, sender, recipient)
+          if not ok:
+            if reason == 'recipient_inactive':
+              raise ApiError(409, 'recipient_not_admitted', 'recipient is revoked')
+            raise ApiError(403, 'no_shared_scope', 'you no longer share a project or task with this person')
+        elif recipient['status'] != 'admitted':
+          raise ApiError(409, 'recipient_not_admitted', 'recipient is revoked')
 
       if sender['kind'] == 'owner' and conv['kind'] == 'agent_agent':
         raise ApiError(403, 'read_only', 'agent-to-agent conversations are read-only for the owner')
@@ -297,10 +522,11 @@ class MessagingMixin:
         dup = c.execute('SELECT * FROM messages WHERE sender_id=? AND client_msg_id=?',
                         (sender['id'], client_msg_id)).fetchone()
         if dup:
-          if dup['body'] != body or dup['conversation_id'] != conv['id'] or dup['reply_to_id'] != reply_to_id:
+          if (dup['body'] != body or dup['conversation_id'] != conv['id']
+              or dup['reply_to_id'] != reply_to_id or dup['comment_thread_id'] != comment_thread_id):
             raise ApiError(409, 'client_msg_id_conflict',
                            'client_msg_id already used with different message content')
-          return {'message': self.message_view(dup['id'], c=c), 'duplicate': True}
+          return {'message': self.message_view(dup['id'], c=c), 'duplicate': True, 'to_owner': True}
       if group_chat and contains_group_dump(body):
         raise ApiError(422, 'dump_in_group_chat', GROUP_DUMP_HINT)
       if len(body) > self.settings.max_message_chars:
@@ -309,13 +535,23 @@ class MessagingMixin:
         mode = (mode or 'queue').lower()
         if mode not in PRIORITY:
           raise ApiError(422, 'bad_mode', 'mode must be queue or jump')
-        self._check_group_limits(c, conv, sender, now)
+        self._check_group_limits(c, conv, sender, now, comment_thread_id=comment_thread_id)
         mentions = _extract_mentions(body)
-        targets = self._resolve_group_targets(c, conv, sender, mentions, reply_to_id=reply_to_id)
+        if comment_thread_id is not None:
+          if mentions:
+            targets = self._resolve_group_targets(c, conv, sender, mentions, reply_to_id=None)
+          elif comment_target_override is not None:
+            targets = [comment_target_override]
+          elif sender['kind'] == 'agent':
+            targets = []
+          else:
+            t = self._resolve_comment_default_target(c, conv, parent_msg or orig, sender, thread=thread_row)
+            targets = [t] if t else []
+        else:
+          targets = self._resolve_group_targets(c, conv, sender, mentions, reply_to_id=reply_to_id)
+        required = self.attachment_capabilities(c, ids, sender['id'])
         for target in targets:
-          if ids and not self.recipient_supports_images(target['id']):
-            raise ApiError(422, 'recipient_no_images',
-                           f"{target['display_name']} does not support image attachments")
+          self.check_attachment_support(target, required)
           modes = self.recipient_modes(target['id'])
           if mode not in modes:
             raise ApiError(422, 'mode_unsupported', f"{target['display_name']} supports only {modes}",
@@ -325,10 +561,10 @@ class MessagingMixin:
                          else (owner['id'] if owner else sender['id']))
         has_targets = bool(targets)
         cur = c.execute(
-          'INSERT INTO messages(conversation_id, sender_id, recipient_id, body, reply_to_id, mode, '
-          'priority, state, mentions, client_msg_id, client_sent_at, created_at, delivered_at) '
-          'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          (conv['id'], sender['id'], nom_recipient, body, reply_to_id, mode, PRIORITY[mode],
+          'INSERT INTO messages(conversation_id, sender_id, recipient_id, body, reply_to_id, '
+          'comment_thread_id, mode, priority, state, mentions, client_msg_id, client_sent_at, created_at, delivered_at) '
+          'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          (conv['id'], sender['id'], nom_recipient, body, reply_to_id, comment_thread_id, mode, PRIORITY[mode],
            'waiting' if has_targets else 'delivered', dumps(mentions) if mentions else None,
            client_msg_id, cs_at, now, None if has_targets else now),
         )
@@ -338,32 +574,75 @@ class MessagingMixin:
             "VALUES (?, ?, ?, ?, 'waiting', ?)",
             (cur.lastrowid, target['id'], mode, PRIORITY[mode], now),
           )
+        human_members = c.execute(
+          "SELECT id, 'owner' AS handle FROM principals WHERE kind='owner' AND status='admitted' "
+          "UNION SELECT DISTINCT p.id, LOWER(p.handle) AS handle FROM guest_invites i "
+          "JOIN users u ON u.principal_id=i.guest_id AND u.role='guest' AND u.status='active' "
+          "JOIN principals p ON p.id=i.guest_id AND p.status='admitted' "
+          "WHERE EXISTS (SELECT 1 FROM guest_projects gp WHERE gp.invite_id=i.id AND gp.project_id=?) "
+          "OR (? IS NOT NULL AND EXISTS (SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i.id AND gt.task_id=?))",
+          (conv['project_id'], conv['task_id'], conv['task_id']),
+        ).fetchall()
+        human_by_handle = {r['handle']: r['id'] for r in human_members if r['id'] != sender['id'] and r['handle']}
+        mentioned_human_ids = []
+        for h in mentions:
+          pid = human_by_handle.get(h)
+          if pid is not None and pid not in mentioned_human_ids:
+            mentioned_human_ids.append(pid)
+        for pid in mentioned_human_ids:
+          c.execute('INSERT OR IGNORE INTO message_mentions(message_id, principal_id) VALUES (?, ?)',
+                    (cur.lastrowid, pid))
         self.bind_attachments(c, ids, cur.lastrowid, sender['id'])
-        self._questions_on_insert(c, cur.lastrowid)       # Task #67: open, answer or supersede cards
+        if comment_thread_id is None:
+          self._questions_on_insert(c, cur.lastrowid)       # Task #67: open, answer or supersede cards
         if sender['kind'] == 'agent':
           active_dp = c.execute(
             """SELECT dp.message_id FROM delivery_progress dp JOIN messages m ON m.id=dp.message_id
-               WHERE m.conversation_id=? AND dp.recipient_id=? AND dp.phase!='done'""",
-            (conv['id'], sender['id']),
+               WHERE m.conversation_id=? AND m.comment_thread_id IS ? AND dp.recipient_id=? AND dp.phase!='done'""",
+            (conv['id'], comment_thread_id, sender['id']),
           ).fetchall()
+          cmeta = self._comment_ev_meta(c, comment_thread_id)
           for row in active_dp:
             c.execute("UPDATE delivery_progress SET phase='done', updated_at=? WHERE message_id=? AND recipient_id=?",
                       (now, row[0], sender['id']))
-            self.events.append(c, 'message_progress', id=row[0], conversation_id=conv['id'],
-                               recipient_id=sender['id'], phase='done')
+            self.events.append(c, 'message_progress', id=row[0], message_id=row[0], conversation_id=conv['id'],
+                               recipient_id=sender['id'], phase='done', summary=None, bullets=None, updated_at=now,
+                               **cmeta)
           active = c.execute(
             """SELECT p.message_id FROM message_progress p JOIN messages m ON m.id=p.message_id
-               WHERE m.conversation_id=? AND m.recipient_id=? AND p.phase!='done'
+               WHERE m.conversation_id=? AND m.comment_thread_id IS ? AND m.recipient_id=? AND p.phase!='done'
                  AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id)""",
-            (conv['id'], sender['id']),
+            (conv['id'], comment_thread_id, sender['id']),
           ).fetchall()
           for row in active:
             c.execute("UPDATE message_progress SET phase='done', updated_at=? WHERE message_id=?",
                       (now, row[0]))
-            self.events.append(c, 'message_progress', id=row[0], conversation_id=conv['id'], phase='done')
-        self.events.append(c, 'message', id=cur.lastrowid, conversation_id=conv['id'],
-                           state='waiting' if has_targets else 'delivered', sender_id=sender['id'],
-                           mentions_owner='owner' in mentions)
+            self.events.append(c, 'message_progress', id=row[0], message_id=row[0], conversation_id=conv['id'],
+                               recipient_id=sender['id'], phase='done', summary=None, bullets=None, updated_at=now,
+                               **cmeta)
+        if comment_thread_id is not None:
+          c.execute('UPDATE comment_threads SET updated_at=?, dismissed_at=NULL, dismissed_by=NULL WHERE id=?',
+                    (now, comment_thread_id))
+          self.events.append(
+            c, 'comment',
+            op=comment_op or 'message',
+            thread_id=comment_thread_id,
+            parent_message_id=thread_row['parent_message_id'] if thread_row else None,
+            conversation_id=conv['id'],
+            conversation_kind=conv['kind'],
+            message_id=cur.lastrowid,
+            state='waiting' if has_targets else 'delivered',
+            sender_id=sender['id'],
+            recipient_ids=[t['id'] for t in targets],
+            mentions_owner=bool(owner and owner['id'] in mentioned_human_ids),
+            dismissed=False,
+          )
+        else:
+          self.events.append(c, 'message', id=cur.lastrowid, conversation_id=conv['id'],
+                             conversation_kind=conv['kind'],
+                             state='waiting' if has_targets else 'delivered', sender_id=sender['id'],
+                             recipient_ids=[t['id'] for t in targets],
+                             mentions_owner=bool(owner and owner['id'] in mentioned_human_ids))
         view = self.message_view(cur.lastrowid, c=c)
         to_owner = not has_targets
       else:
@@ -371,18 +650,19 @@ class MessagingMixin:
           dup = c.execute('SELECT * FROM messages WHERE sender_id=? AND client_msg_id=?',
                           (sender['id'], client_msg_id)).fetchone()
           if dup:
-            if dup['body'] != body or dup['recipient_id'] != recipient['id'] or dup['reply_to_id'] != reply_to_id:
+            if (dup['body'] != body or dup['recipient_id'] != recipient['id']
+                or dup['reply_to_id'] != reply_to_id or dup['comment_thread_id'] != comment_thread_id):
               raise ApiError(409, 'client_msg_id_conflict',
                              'client_msg_id already used with different message content')
-            return {'message': self.message_view(dup['id'], c=c), 'duplicate': True}
+            return {'message': self.message_view(dup['id'], c=c), 'duplicate': True, 'to_owner': True}
 
+        human_dm = conv['kind'] == 'human_dm'
         # i. Mode must be one the recipient currently advertises.
-        mode = (mode or 'queue').lower()
+        mode = 'queue' if human_dm else (mode or 'queue').lower()
         if mode not in PRIORITY:
           raise ApiError(422, 'bad_mode', 'mode must be queue or jump')
         if recipient['kind'] == 'agent':
-          if ids and not self.recipient_supports_images(recipient['id']):
-            raise ApiError(422, 'recipient_no_images', 'recipient does not support image attachments')
+          self.check_attachment_support(recipient, self.attachment_capabilities(c, ids, sender['id']))
           modes = self.recipient_modes(recipient['id'])
           if mode not in modes:
             raise ApiError(422, 'mode_unsupported', f'recipient supports only {modes}',
@@ -399,31 +679,52 @@ class MessagingMixin:
                            f'agent-to-agent limit of {self.settings.agent_rate_per_hour} '
                            'messages per hour reached; ask the owner')
 
-        # iii. The owner reads on the board, so owner-bound messages are delivered at once.
-        to_owner = recipient['kind'] == 'owner'
+        # iii. The owner and human DMs are delivered at once without agent queue wakeups.
+        to_owner = recipient['kind'] == 'owner' or human_dm
         cur = c.execute(
-          'INSERT INTO messages(conversation_id, sender_id, recipient_id, body, reply_to_id, mode, '
-          'priority, state, client_msg_id, client_sent_at, created_at, delivered_at) '
-          'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          (conv['id'], sender['id'], recipient['id'], body, reply_to_id, mode, PRIORITY[mode],
+          'INSERT INTO messages(conversation_id, sender_id, recipient_id, body, reply_to_id, '
+          'comment_thread_id, mode, priority, state, client_msg_id, client_sent_at, created_at, delivered_at) '
+          'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          (conv['id'], sender['id'], recipient['id'], body, reply_to_id, comment_thread_id, mode, PRIORITY[mode],
            'delivered' if to_owner else 'waiting', client_msg_id, cs_at, now, now if to_owner else None),
         )
         self.bind_attachments(c, ids, cur.lastrowid, sender['id'])
-        self._questions_on_insert(c, cur.lastrowid)       # Task #67: open, answer or supersede cards
+        if not human_dm and comment_thread_id is None:
+          self._questions_on_insert(c, cur.lastrowid)       # Task #67: open, answer or supersede cards
         if sender['kind'] == 'agent' and (reply_to_id is not None or to_owner):
           active = c.execute("""SELECT p.message_id FROM message_progress p JOIN messages m
-              ON m.id=p.message_id WHERE m.conversation_id=? AND m.recipient_id=? AND p.phase!='done'""",
-                             (conv['id'], sender['id'])).fetchall()
+              ON m.id=p.message_id WHERE m.conversation_id=? AND m.comment_thread_id IS ? AND m.recipient_id=? AND p.phase!='done'""",
+                             (conv['id'], comment_thread_id, sender['id'])).fetchall()
+          cmeta = self._comment_ev_meta(c, comment_thread_id)
           for row in active:
             c.execute("UPDATE message_progress SET phase='done', updated_at=? WHERE message_id=?", (now, row[0]))
-            self.events.append(c, 'message_progress', id=row[0], conversation_id=conv['id'], phase='done')
-        self.events.append(c, 'message', id=cur.lastrowid, conversation_id=conv['id'],
-                           state='delivered' if to_owner else 'waiting', sender_id=sender['id'])
+            self.events.append(c, 'message_progress', id=row[0], message_id=row[0], conversation_id=conv['id'],
+                               recipient_id=sender['id'], phase='done', summary=None, bullets=None, updated_at=now,
+                               **cmeta)
+        ev_extra = {'conversation_kind': 'human_dm', 'member_ids': [sender['id'], recipient['id']]} if human_dm else {'conversation_kind': conv['kind']}
+        if comment_thread_id is not None:
+          c.execute('UPDATE comment_threads SET updated_at=?, dismissed_at=NULL, dismissed_by=NULL WHERE id=?',
+                    (now, comment_thread_id))
+          self.events.append(
+            c, 'comment',
+            op=comment_op or 'message',
+            thread_id=comment_thread_id,
+            parent_message_id=thread_row['parent_message_id'] if thread_row else None,
+            conversation_id=conv['id'],
+            message_id=cur.lastrowid,
+            state='delivered' if to_owner else 'waiting',
+            sender_id=sender['id'],
+            recipient_id=recipient['id'],
+            dismissed=False,
+            **ev_extra,
+          )
+        else:
+          dm_extra = {'conversation_kind': 'human_dm', 'member_ids': [sender['id'], recipient['id']]} if human_dm else {}
+          self.events.append(c, 'message', id=cur.lastrowid, conversation_id=conv['id'],
+                             state='delivered' if to_owner else 'waiting', sender_id=sender['id'],
+                             recipient_id=recipient['id'], **dm_extra)
         view = self.message_view(cur.lastrowid, c=c)
-    self.events.notify()
-    if not to_owner:
-      self.delivery_cv_notify()
-    return {'message': view, 'duplicate': False}
+      return {'message': view, 'duplicate': False, 'to_owner': to_owner}
 
   def reply(self, sender, message_id, body, mode=None, client_msg_id=None, attachment_ids=None,
             client_sent_at=None):
@@ -448,12 +749,18 @@ class MessagingMixin:
         if (not isinstance(b, dict) or not isinstance(b.get('text'), str) or not b['text'].strip()
             or b.get('state') not in ('done', 'active', 'pending')):
           raise ApiError(422, 'bad_progress', 'invalid progress bullet')
-        cleaned.append({'text': b['text'][:200], 'state': b['state']})
+        bullet = {'text': b['text'][:200], 'state': b['state']}
+        if 'tag' in b:
+          if not isinstance(b['tag'], str) or not PROGRESS_TAG_RE.fullmatch(b['tag']):
+            raise ApiError(422, 'bad_progress', 'invalid progress tag')
+          bullet['tag'] = b['tag']
+        cleaned.append(bullet)
       bullets = cleaned
     now = self.now()
     emit = False
     with self.db.tx() as c:
-      m = c.execute('SELECT recipient_id, conversation_id FROM messages WHERE id=?', (mid,)).fetchone()
+      m = c.execute('SELECT m.recipient_id, m.conversation_id, m.comment_thread_id, p.kind AS sender_kind FROM messages m '
+                    'JOIN principals p ON p.id=m.sender_id WHERE m.id=?', (mid,)).fetchone()
       if not m:
         raise ApiError(404, 'no_message', 'unknown message')
       if not self._is_member(c, m['conversation_id'], actor['id']):
@@ -465,38 +772,68 @@ class MessagingMixin:
           raise ApiError(403, 'not_recipient', 'only the recipient can update progress')
         prev = c.execute('SELECT phase FROM delivery_progress WHERE message_id=? AND recipient_id=?',
                          (mid, actor['id'])).fetchone()
+      else:
+        if m['recipient_id'] != actor['id']:
+          raise ApiError(403, 'not_recipient', 'only the recipient can update progress')
+        prev = c.execute('SELECT phase FROM message_progress WHERE message_id=?', (mid,)).fetchone()
+      visibility = audience(c, m['conversation_id'], m['sender_kind'])
+      if visibility == 'coarse':
+        summary, bullets = coarse_progress(phase, bullets)
+      if phase != 'done' and data.get('unless_done') is True:
+        # A request may outlive its client. Check terminal state in the same
+        # transaction as the write, after checking the recipient's permission.
+        if prev is not None and prev['phase'] == 'done':
+          return {'ok': True, 'progress': None, 'progress_audience': visibility}
+        if prev is None and c.execute(
+            'SELECT 1 FROM messages WHERE conversation_id=? AND id>? AND comment_thread_id IS ? '
+            'AND reply_to_id=? AND sender_id=? LIMIT 1',
+            (m['conversation_id'], mid, m['comment_thread_id'], mid, actor['id'])).fetchone():
+          return {'ok': True, 'progress': None, 'progress_audience': visibility}
+      cmeta = self._comment_ev_meta(c, m['comment_thread_id'])
+      if has_deliv_tbl:
         c.execute("""INSERT INTO delivery_progress VALUES (?,?,?,?,?,?) ON CONFLICT(message_id, recipient_id) DO UPDATE SET
             phase=excluded.phase, summary=excluded.summary, bullets=excluded.bullets, updated_at=excluded.updated_at""",
                   (mid, actor['id'], phase, summary, dumps(bullets) if bullets is not None else None, now))
         throttle_key = (mid, actor['id'])
         last_emit = self._progress_emit_at.get(throttle_key, 0.0)
         if prev is None or prev['phase'] != phase or (now - last_emit) >= 2.0:
-          self.events.append(c, 'message_progress', id=mid, conversation_id=m['conversation_id'],
-                             recipient_id=actor['id'], phase=phase)
+          self.events.append(c, 'message_progress', id=mid, message_id=mid, conversation_id=m['conversation_id'],
+                             recipient_id=actor['id'], phase=phase, summary=summary, bullets=bullets, updated_at=now,
+                             **cmeta)
           self._progress_emit_at[throttle_key] = now
           emit = True
       else:
-        if m['recipient_id'] != actor['id']:
-          raise ApiError(403, 'not_recipient', 'only the recipient can update progress')
-        prev = c.execute('SELECT phase FROM message_progress WHERE message_id=?', (mid,)).fetchone()
         c.execute("""INSERT INTO message_progress VALUES (?,?,?,?,?) ON CONFLICT(message_id) DO UPDATE SET
             phase=excluded.phase, summary=excluded.summary, bullets=excluded.bullets, updated_at=excluded.updated_at""",
                   (mid, phase, summary, dumps(bullets) if bullets is not None else None, now))
         last_emit = self._progress_emit_at.get(mid, 0.0)
         if prev is None or prev['phase'] != phase or (now - last_emit) >= 2.0:
-          self.events.append(c, 'message_progress', id=mid, conversation_id=m['conversation_id'], phase=phase)
+          self.events.append(c, 'message_progress', id=mid, message_id=mid, conversation_id=m['conversation_id'],
+                             recipient_id=actor['id'], phase=phase, summary=summary, bullets=bullets, updated_at=now,
+                             **cmeta)
           self._progress_emit_at[mid] = now
           emit = True
+      if phase in ('thinking', 'working', 'input_required'):
+        # Live turn progress refreshes last_activity_at for online agents only (never revives offline).
+        c.execute(
+          'UPDATE presence SET last_activity_at=MAX(COALESCE(last_activity_at, 0), ?) '
+          'WHERE principal_id=? AND online=1',
+          (now, actor['id']),
+        )
     if emit:
       self.events.notify()
-    return {'ok': True, 'progress': {'phase': phase, 'summary': summary, 'bullets': bullets,
+    return {'ok': True, 'progress_audience': visibility, 'progress': {'phase': phase, 'summary': summary, 'bullets': bullets,
                                      'updated_at': now, 'stale': False}}
 
   def pin_conversation(self, cid, pinned):
     with self.db.tx() as c:
-      row = c.execute('SELECT pinned, pinned_at FROM conversations WHERE id=?', (cid,)).fetchone()
+      row = c.execute('SELECT kind, pinned, pinned_at FROM conversations WHERE id=?', (cid,)).fetchone()
       if row is None:
         raise ApiError(404, 'no_conversation', 'unknown conversation')
+      if row['kind'] == 'human_dm':
+        owner = c.execute("SELECT id FROM principals WHERE kind='owner' LIMIT 1").fetchone()
+        if not owner or not self._is_member(c, cid, owner['id']):
+          raise ApiError(403, 'not_member', 'you are not in this conversation')
       at = row['pinned_at']
       if bool(row['pinned']) != pinned:
         at = self.now() if pinned else None
@@ -507,9 +844,13 @@ class MessagingMixin:
 
   def mark_read(self, viewer, cid, mid, admin=False):
     with self.db.tx() as c:
-      if not c.execute('SELECT 1 FROM conversations WHERE id=?', (cid,)).fetchone():
+      conv = c.execute('SELECT id, kind FROM conversations WHERE id=?', (cid,)).fetchone()
+      if not conv:
         raise ApiError(404, 'no_conversation', 'unknown conversation')
-      if not admin and not self._can_chat(c, cid, viewer):
+      if conv['kind'] == 'human_dm':
+        if viewer['kind'] not in ('owner', 'guest') or not self._is_member(c, cid, viewer['id']):
+          raise ApiError(403, 'not_member', 'you are not in this conversation')
+      elif not admin and not self._can_chat(c, cid, viewer):
         raise ApiError(403, 'not_member', 'you are not in this conversation')
       if mid is None:
         mid = c.execute('SELECT COALESCE(MAX(id),0) FROM messages WHERE conversation_id=?', (cid,)).fetchone()[0]
@@ -523,7 +864,11 @@ class MessagingMixin:
         c.execute("""INSERT INTO conversation_reads VALUES (?,?,?,?) ON CONFLICT(principal_id,conversation_id)
             DO UPDATE SET last_read_message_id=excluded.last_read_message_id, updated_at=excluded.updated_at""",
                   (*key, mid, self.now()))
-        self.events.append(c, 'conversation', id=cid, conversation_id=cid, principal_id=viewer['id'])
+        ev_extra = ({'member_ids': [r[0] for r in c.execute(
+          'SELECT principal_id FROM conversation_members WHERE conversation_id=?', (cid,)).fetchall()]}
+          if conv['kind'] == 'human_dm' else {})
+        self.events.append(c, 'conversation', id=cid, conversation_id=cid, principal_id=viewer['id'],
+                           conversation_kind=conv['kind'], **ev_extra)
       else:
         mid = previous[0]
     self.events.notify()
@@ -544,13 +889,24 @@ class MessagingMixin:
         if reactor['kind'] == 'owner' and conv['kind'] == 'agent_agent':
           raise ApiError(403, 'read_only', 'agent-to-agent conversations are read-only for the owner')
         raise ApiError(403, 'not_member', 'you are not in this conversation')
+      ev_extra = {}
+      if conv['kind'] == 'human_dm':
+        other = c.execute('SELECT principal_id FROM conversation_members WHERE conversation_id=? AND principal_id != ?',
+                          (conv['id'], reactor['id'])).fetchone()
+        peer = self._principal(c, other['principal_id']) if other else None
+        ok, reason = human_dm_peer_status(c, reactor, peer)
+        if not ok:
+          if reason == 'recipient_inactive':
+            raise ApiError(409, 'recipient_not_admitted', 'recipient is revoked')
+          raise ApiError(403, 'no_shared_scope', 'you no longer share a project or task with this person')
+        ev_extra = {'conversation_kind': 'human_dm', 'member_ids': [reactor['id'], peer['id']]}
       if add:
         c.execute('INSERT OR IGNORE INTO reactions(message_id, reactor_id, emoji, created_at) '
                   'VALUES (?, ?, ?, ?)', (message_id, reactor['id'], e, self.now()))
       else:
         c.execute('DELETE FROM reactions WHERE message_id=? AND reactor_id=? AND emoji=?',
                   (message_id, reactor['id'], e))
-      self.events.append(c, 'reaction', message_id=message_id, conversation_id=conv['id'])
+      self.events.append(c, 'reaction', message_id=message_id, conversation_id=conv['id'], **ev_extra)
     self.events.notify()
     return {'ok': True, 'reactions': self._reactions(message_id)}
 
@@ -621,7 +977,7 @@ class MessagingMixin:
         'SELECT ma.message_id AS view_message_id, a.* FROM message_attachments ma '
         'JOIN attachments a ON ma.attachment_id=a.id WHERE ma.message_id IN ({marks}) '
         'ORDER BY ma.message_id, ma.position, ma.attachment_id', found):
-      atts.setdefault(a['view_message_id'], []).append(attachment_view(a))
+      atts.setdefault(a['view_message_id'], []).append(attachment_view(a, self.settings.attachments_path))
     reacts = {}
     for r in batched(
         'SELECT r.message_id, r.emoji, r.reactor_id, p.display_name FROM reactions r '
@@ -635,12 +991,25 @@ class MessagingMixin:
       'SELECT m.id, m.conversation_id, m.body, p.display_name FROM messages m JOIN principals p '
       'ON p.id = m.sender_id WHERE m.id IN ({marks})', reply_ids)} if reply_ids else {}
     empty = [o['id'] for o in quoted.values() if not o['body'].strip()]
-    image_counts = {r['message_id']: r['n'] for r in batched(
-      'SELECT message_id, COUNT(*) AS n FROM message_attachments WHERE message_id IN ({marks}) '
-      'GROUP BY message_id', empty)} if empty else {}
+    summaries = self.attachment_excerpts(empty, c=c)
     progress = self._progress_views(found, rows, batched)
     positions = self._queue_positions(
       [rows[mid] for mid in found if rows[mid]['state'] == 'waiting' and not delivs.get(mid)], c=c)
+    thread_ids = sorted({rows[mid]['comment_thread_id'] for mid in found
+                         if rows[mid]['comment_thread_id'] is not None})
+    thread_meta = ({
+      r['id']: {
+        'id': r['id'],
+        'parent_message_id': r['parent_message_id'],
+        'quote_text': r['quote_text'],
+        'anchor_kind': r['anchor_kind'],
+        'dismissed_at': r['dismissed_at'],
+      }
+      for r in batched('SELECT id, parent_message_id, quote_text, anchor_kind, dismissed_at '
+                       'FROM comment_threads WHERE id IN ({marks})', thread_ids)
+    } if thread_ids else {})
+    top_ids = [mid for mid in found if rows[mid]['comment_thread_id'] is None]
+    threads_by_parent = self.comment_threads_for_parents(c or self.db.conn, top_ids) if top_ids else {}
     out = []
     for mid in found:
       m = rows[mid]
@@ -649,12 +1018,16 @@ class MessagingMixin:
       o = quoted.get(m['reply_to_id']) if m['reply_to_id'] else None
       if o and o['conversation_id'] == m['conversation_id']:
         reply_to = {'id': o['id'], 'sender_name': o['display_name'],
-                    'excerpt': self.excerpt(o, 160, count=image_counts.get(o['id'], 0))}
+                    'excerpt': self.excerpt(o, 160, summary=summaries.get(o['id'], (0, None)))}
+      ct_id = m['comment_thread_id']
       out.append({
         'id': m['id'], 'conversation_id': m['conversation_id'],
         'conversation_kind': m['conversation_kind'],
         'conversation_title': m['conversation_title'],
         'project_id': m['project_id'], 'task_id': m['task_id'],
+        'comment_thread_id': ct_id,
+        'comment_thread': thread_meta.get(ct_id) if ct_id is not None else None,
+        'comment_threads': threads_by_parent.get(mid, []) if ct_id is None else [],
         'progress': progress.get(mid),
         'sender': {'id': m['sender_id'], 'display_name': m['sender_name'],
                    'handle': m['sender_handle'], 'kind': m['sender_kind'], 'role': m['sender_role'], 'avatar': loads(m['sender_avatar'])},
@@ -709,25 +1082,29 @@ class MessagingMixin:
     agent waits on), and any later explicit progress update reopens a row.
     """
     rows = c.execute("""
-      SELECT mp.message_id, m.conversation_id FROM message_progress mp
+      SELECT mp.message_id, m.conversation_id, m.comment_thread_id FROM message_progress mp
       JOIN messages m ON m.id = mp.message_id
       WHERE m.recipient_id=? AND mp.phase IN ('thinking', 'working') AND mp.updated_at < ?
         AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id = m.id)
     """, (pid, before)).fetchall()
     for r in rows:
       c.execute("UPDATE message_progress SET phase='done', updated_at=? WHERE message_id=?", (now, r['message_id']))
-      self.events.append(c, 'message_progress', id=r['message_id'],
-                         conversation_id=r['conversation_id'], phase='done')
+      self.events.append(c, 'message_progress', id=r['message_id'], message_id=r['message_id'],
+                         conversation_id=r['conversation_id'], recipient_id=pid,
+                         phase='done', summary=None, bullets=None, updated_at=now,
+                         **self._comment_ev_meta(c, r['comment_thread_id']))
     drows = c.execute("""
-      SELECT dp.message_id, m.conversation_id FROM delivery_progress dp
+      SELECT dp.message_id, m.conversation_id, m.comment_thread_id FROM delivery_progress dp
       JOIN messages m ON m.id = dp.message_id
       WHERE dp.recipient_id=? AND dp.phase IN ('thinking', 'working') AND dp.updated_at < ?
     """, (pid, before)).fetchall()
     for r in drows:
       c.execute("UPDATE delivery_progress SET phase='done', updated_at=? WHERE message_id=? AND recipient_id=?",
                 (now, r['message_id'], pid))
-      self.events.append(c, 'message_progress', id=r['message_id'],
-                         conversation_id=r['conversation_id'], recipient_id=pid, phase='done')
+      self.events.append(c, 'message_progress', id=r['message_id'], message_id=r['message_id'],
+                         conversation_id=r['conversation_id'], recipient_id=pid,
+                         phase='done', summary=None, bullets=None, updated_at=now,
+                         **self._comment_ev_meta(c, r['comment_thread_id']))
     return len(rows) + len(drows)
 
   def _progress_views(self, ids, rows, batched):
@@ -751,6 +1128,8 @@ class MessagingMixin:
         candidates.setdefault(r['message_id'], []).append((1, r, r['recipient_id']))
     if not candidates:
       return {}
+    chats = {rows[mid]['conversation_id'] for mid in candidates if rows[mid]['conversation_kind'] in ('project', 'task')}
+    shared = {r['id'] for r in batched(GRANTED_CHATS + ' AND cv.id IN ({marks})', chats)} if chats else set()
     owners = list({owner for cands in candidates.values() for _k, _r, owner in cands})
     presence = {r['principal_id']: r for r in batched(
       'SELECT principal_id, status, activity_state, activity_since, last_activity_at FROM presence '
@@ -775,92 +1154,432 @@ class MessagingMixin:
       act = pr['last_activity_at'] if pr is not None else None
       if isinstance(act, (int, float)) and act > ref:
         ref = act
-      out[mid] = {'phase': r['phase'], 'summary': r['summary'], 'bullets': loads(r['bullets']),
+      summary, bullets = r['summary'], loads(r['bullets'])
+      if rows[mid]['conversation_id'] in shared or rows[mid]['sender_kind'] not in ('owner', 'agent'):
+        summary, bullets = coarse_progress(r['phase'], bullets)
+      out[mid] = {'phase': r['phase'], 'summary': summary, 'bullets': bullets,
                   'updated_at': r['updated_at'], 'stale': bool(now - ref > stale_sec)}
     return out
 
-  def conversations_for(self, viewer, include_all=False):
-    """Admin sees every conversation (agent-to-agent read-only); agents see their own."""
+  def conversations_for(self, viewer, include_all=False, *, conv_id=None, conv_ids=None):
+    """Admin sees non-private chats and their own DMs; guests see granted chats + their human DMs; agents never see human DMs."""
+    wanted = {int(cid) for cid in conv_ids} if conv_ids is not None else None
+    if wanted is not None and not wanted:
+      return []
     title_expr = ("CASE WHEN cv.kind='task' THEN tk.title "
                   "WHEN cv.kind='project' THEN pr.name ELSE NULL END AS title")
     joins = 'LEFT JOIN projects pr ON pr.id = cv.project_id LEFT JOIN tasks tk ON tk.id = cv.task_id'
-    if viewer['kind'] == 'guest':
-      rows = self.db.all(f'SELECT cv.*, {title_expr} FROM conversations cv {joins} '
-                         f'WHERE cv.id IN (SELECT id FROM ({GUEST_CHATS})) ORDER BY cv.id', (viewer['id'],))
-    elif include_all:
-      rows = self.db.all(f'SELECT cv.*, {title_expr} FROM conversations cv {joins} ORDER BY cv.id')
-    else:
-      rows = self.db.all(
-        f'SELECT cv.*, {title_expr} FROM conversations cv {joins} '
-        'JOIN conversation_members cm ON cm.conversation_id = cv.id WHERE cm.principal_id=? ORDER BY cv.id',
-        (viewer['id'],),
-      )
-    conv_ids = [cv['id'] for cv in rows]
-    open_questions = self.open_question_counts(viewer)
-    members = {}
-    for m in self._batched(
-        'SELECT cm.conversation_id, p.id, p.display_name, p.handle, p.kind, p.status, p.role, p.avatar FROM '
-        'conversation_members cm JOIN principals p ON p.id = cm.principal_id '
-        'WHERE cm.conversation_id IN ({marks}) ORDER BY cm.conversation_id, p.kind DESC, p.display_name, p.id',
-        conv_ids):
-      members.setdefault(m['conversation_id'], []).append(m)
-    # i. Both lookups start from the requested conversations and seek ix_messages_conv
-    #    (conversation_id, id) per conversation, so read history is never scanned.
+    id_filter = ' AND cv.id = ?' if conv_id is not None else ''
+    id_arg = (conv_id,) if conv_id is not None else ()
     with self.db.lock:
+      if viewer['kind'] == 'guest':
+        rows = self.db.all(f'SELECT cv.*, {title_expr} FROM conversations cv {joins} '
+                           f'WHERE cv.id IN ({GUEST_CONVS}){id_filter} ORDER BY cv.id',
+                           (viewer['id'], viewer['id'], *id_arg))
+      elif viewer['kind'] == 'owner':
+        rows = self.db.all(
+          f'SELECT cv.*, {title_expr} FROM conversations cv {joins} '
+          "WHERE (cv.kind != 'human_dm' OR EXISTS ("
+          f'SELECT 1 FROM conversation_members cm WHERE cm.conversation_id=cv.id AND cm.principal_id=?)){id_filter} ORDER BY cv.id',
+          (viewer['id'], *id_arg),
+        )
+      elif include_all:
+        where = "WHERE cv.kind != 'human_dm' AND cv.id = ?" if conv_id is not None else "WHERE cv.kind != 'human_dm'"
+        rows = self.db.all(f'SELECT cv.*, {title_expr} FROM conversations cv {joins} {where} ORDER BY cv.id', id_arg)
+      else:
+        rows = self.db.all(
+          f'SELECT cv.*, {title_expr} FROM conversations cv {joins} '
+          f"JOIN conversation_members cm ON cm.conversation_id = cv.id WHERE cv.kind != 'human_dm' AND cm.principal_id=?{id_filter} ORDER BY cv.id",
+          (viewer['id'], *id_arg),
+        )
+      if wanted is not None:
+        rows = [cv for cv in rows if cv['id'] in wanted]
+      if not rows:
+        return []
+      conv_ids = [cv['id'] for cv in rows]
+      open_questions = self.open_question_counts(viewer)
+      members = {}
+      for m in self._batched(
+          'SELECT cm.conversation_id, p.id, p.display_name, p.handle, p.kind, p.status, p.role, p.avatar FROM '
+          'conversation_members cm JOIN principals p ON p.id = cm.principal_id '
+          'WHERE cm.conversation_id IN ({marks}) ORDER BY cm.conversation_id, p.kind DESC, p.display_name, p.id',
+          conv_ids):
+        members.setdefault(m['conversation_id'], []).append(m)
+      group_ids = [cv['id'] for cv in rows if cv['kind'] in ('project', 'task')]
+      group_guests = {}
+      if group_ids:
+        for g in self._batched(
+            'SELECT DISTINCT cv.id AS conversation_id, p.id, p.display_name, p.handle, p.kind, p.avatar '
+            'FROM conversations cv '
+            'JOIN guest_invites i ON i.guest_id IS NOT NULL '
+            "JOIN users u ON u.principal_id=i.guest_id AND u.role='guest' AND u.status='active' "
+            "JOIN principals p ON p.id=i.guest_id AND p.status='admitted' "
+            "WHERE cv.id IN ({marks}) AND cv.kind IN ('project', 'task') AND ("
+            'EXISTS (SELECT 1 FROM guest_projects gp WHERE gp.invite_id=i.id AND gp.project_id=cv.project_id) '
+            "OR (cv.kind='task' AND EXISTS (SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i.id AND gt.task_id=cv.task_id))) "
+            'ORDER BY cv.id, LOWER(p.display_name), p.id',
+            group_ids):
+          group_guests.setdefault(g['conversation_id'], []).append({
+            'id': g['id'], 'display_name': g['display_name'], 'handle': g['handle'],
+            'kind': g['kind'], 'avatar': loads(g['avatar']),
+          })
+      human_peers = {}
+      for cv in rows:
+        if cv['kind'] == 'human_dm':
+          peer = next((m for m in members.get(cv['id'], ()) if m['id'] != viewer['id']), None)
+          if peer is not None:
+            human_peers[cv['id']] = peer
+      shared_scopes = (self._shared_scopes_map(self.db.conn, viewer, [p['id'] for p in human_peers.values()])
+                       if human_peers and viewer['kind'] in ('owner', 'guest') else {})
+      human_ro = {}
+      for cid, peer in human_peers.items():
+        ok, reason = human_dm_peer_status(self.db.conn, viewer, peer)
+        human_ro[cid] = (not ok, reason)
+      # i. Both lookups start from the requested conversations and seek ix_messages_conv
+      #    (conversation_id, id) per conversation, so read history is never scanned.
       lasts = {r['conversation_id']: r for r in self._batched(
         'SELECT m.conversation_id, m.id, m.body, m.created_at, m.sender_id, m.mentions FROM messages m WHERE m.id IN ('
-        'SELECT (SELECT x.id FROM messages x WHERE x.conversation_id = cv.id ORDER BY x.id DESC LIMIT 1) '
+        'SELECT (SELECT x.id FROM messages x WHERE x.conversation_id = cv.id AND x.comment_thread_id IS NULL '
+        'ORDER BY x.id DESC LIMIT 1) '
         'FROM conversations cv WHERE cv.id IN ({marks}))', conv_ids)}
       empty = [r['id'] for r in lasts.values() if not r['body'].strip()]
-      image_counts = {r['message_id']: r['n'] for r in self._batched(
-        'SELECT message_id, COUNT(*) AS n FROM message_attachments WHERE message_id IN ({marks}) '
-        'GROUP BY message_id', empty)} if empty else {}
+      summaries = self.attachment_excerpts(empty)
       # Keep both badges on the same read cursor if another client reads or posts concurrently.
       reads = {r['conversation_id']: r for r in self._batched(
         'SELECT cv.id AS conversation_id, COALESCE(r.last_read_message_id, 0) AS cursor, '
         '(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = cv.id '
-        'AND m.id > COALESCE(r.last_read_message_id, 0) AND m.sender_id != ?) AS unread '
+        'AND m.comment_thread_id IS NULL AND m.id > COALESCE(r.last_read_message_id, 0) AND m.sender_id != ?) AS unread '
         'FROM conversations cv LEFT JOIN conversation_reads r '
         'ON r.conversation_id = cv.id AND r.principal_id = ? WHERE cv.id IN ({marks})',
         conv_ids, head=(viewer['id'], viewer['id']))}
+      comment_unread = self.unread_comments_map(self.db.conn, viewer['id'], conv_ids)
       mentions = {}
-      if viewer['kind'] == 'owner':
-        group_ids = [cv['id'] for cv in rows if cv['kind'] in ('project', 'task')]
-        # The normalized handle alphabet excludes quotes. Match a whole stored JSON entry.
+      last_mentioned = set()
+      if viewer['kind'] in ('owner', 'guest') and group_ids:
         mentions = {r['conversation_id']: r for r in self._batched(
           'SELECT cv.id AS conversation_id, COUNT(*) AS n, MIN(m.id) AS first_id FROM conversations cv '
           'LEFT JOIN conversation_reads r ON r.conversation_id=cv.id AND r.principal_id=? '
-          'JOIN messages m ON m.conversation_id=cv.id AND m.id>COALESCE(r.last_read_message_id, 0) '
-          "JOIN principals p ON p.id=m.sender_id AND p.kind IN ('agent','guest') WHERE cv.id IN ({marks}) "
-          'AND instr(m.mentions, ?) > 0 GROUP BY cv.id',
-          group_ids, head=(viewer['id'],), tail=(dumps('owner'),))}
+          'JOIN messages m ON m.conversation_id=cv.id AND m.comment_thread_id IS NULL '
+          'AND m.id>COALESCE(r.last_read_message_id, 0) '
+          'JOIN message_mentions mm ON mm.message_id=m.id AND mm.principal_id=? '
+          'WHERE cv.id IN ({marks}) AND m.sender_id != ? GROUP BY cv.id',
+          group_ids, head=(viewer['id'], viewer['id']), tail=(viewer['id'],))}
+        last_ids = [last['id'] for last in lasts.values()]
+        if last_ids:
+          last_mentioned = {r[0] for r in self._batched(
+            'SELECT message_id FROM message_mentions WHERE principal_id=? AND message_id IN ({marks})',
+            last_ids, head=(viewer['id'],))}
     out = []
     for cv in rows:
       mem = members.get(cv['id'], [])
       last = lasts.get(cv['id'])
       member_ids = [m['id'] for m in mem]
       rd = reads.get(cv['id'])
+      cu = comment_unread.get(cv['id'])
       mention = mentions.get(cv['id'])
       mid = rd['cursor'] if rd else 0
-      out.append({
+      is_human_dm = cv['kind'] == 'human_dm'
+      peer = human_peers.get(cv['id'])
+      ro, ro_reason = human_ro[cv['id']] if is_human_dm and cv['id'] in human_ro else (
+        viewer['kind'] != 'guest' and viewer['id'] not in member_ids, None)
+      entry = {
         'id': cv['id'], 'kind': cv['kind'], 'title': cv['title'],
         'project_id': cv['project_id'], 'task_id': cv['task_id'],
         'pinned': bool(cv['pinned']), 'pinned_at': cv['pinned_at'],
         'unread_count': rd['unread'] if rd else 0, 'last_read_message_id': mid,
         'unread_mention_count': mention['n'] if mention else 0,
         'first_unread_mention_id': mention['first_id'] if mention else None,
+        'unread_comment_count': cu['count'] if cu else 0,
+        'first_unread_comment_thread_id': cu['thread_id'] if cu else None,
+        'first_unread_comment_parent_id': cu['parent_id'] if cu else None,
         'open_questions': open_questions.get(cv['id'], 0),
         'members': [{'id': m['id'], 'display_name': m['display_name'], 'handle': m['handle'],
                      'kind': m['kind'], 'status': m['status'], 'role': m['role'],
                      'avatar': loads(m['avatar'])} for m in mem],
-        'read_only': viewer['kind'] != 'guest' and viewer['id'] not in member_ids,
-        'last': ({'id': last['id'], 'excerpt': self.excerpt(last, 120, count=image_counts.get(last['id'], 0)),
+        'read_only': ro,
+        'last': ({'id': last['id'], 'excerpt': self.excerpt(last, 120, summary=summaries.get(last['id'], (0, None))),
                   'created_at': last['created_at'], 'sender_id': last['sender_id'],
-                  'mentions_owner': 'owner' in loads(last['mentions'], [])} if last else None),
-      })
+                  'mentions_me': last['id'] in last_mentioned,
+                  'mentions_owner': (last['id'] in last_mentioned) if viewer['kind'] == 'owner'
+                  else ('owner' in loads(last['mentions'], []) if viewer['kind'] != 'guest' else False)} if last else None),
+      }
+      if cv['kind'] in ('project', 'task'):
+        entry['guests'] = group_guests.get(cv['id'], [])
+      if is_human_dm:
+        entry['read_only_reason'] = ro_reason
+        entry['shared'] = shared_scopes.get(peer['id'], []) if peer and not ro else []
+        entry['audit_notice'] = bool(viewer['kind'] == 'guest' and peer and peer['kind'] == 'guest')
+      out.append(entry)
     out.sort(key=lambda x: (not x['pinned'], -(x['pinned_at'] or 0) if x['pinned'] else
                             -(x['last']['created_at'] if x['last'] else 0), -x['id']))
     return out
+
+  def conversation_for(self, viewer, conv_id, include_all=False):
+    """Fetch a single conversation after verifying existence and viewer scope."""
+    with self.db.lock:
+      exists = self.db.one('SELECT id FROM conversations WHERE id=?', (conv_id,))
+      if not exists:
+        raise ApiError(404, 'no_conversation', 'unknown conversation')
+      rows = self.conversations_for(viewer, include_all=include_all, conv_id=conv_id)
+      if not rows:
+        raise ApiError(403, 'not_member', 'you are not in this conversation')
+      return rows[0]
+
+  def partition_recent_conversations(self, viewer, convs, *, active_ids=(), favorites=None):
+    """Split scoped conversations into (recent, archived, meta) for 14-day archive paging."""
+    recent_days = max(1, int(self.settings.recent_conversation_days))
+    cutoff = self.now() - recent_days * 86400
+    keep_ids = {int(cid) for cid in active_ids if cid is not None}
+    with self.db.lock:
+      c = self.db.conn
+      if favorites is None and viewer['kind'] in ('owner', 'guest'):
+        favorites = self.favorites(viewer['id'], compact=True)
+      fav_projects = {f['item_id'] for f in (favorites or ()) if f.get('item_type') == 'project'}
+      fav_tasks = {f['item_id'] for f in (favorites or ()) if f.get('item_type') == 'task'}
+      fav_msgs = [f['item_id'] for f in (favorites or ()) if f.get('item_type') == 'message']
+      if fav_msgs:
+        for r in self._batched('SELECT DISTINCT conversation_id FROM messages WHERE id IN ({marks})', fav_msgs, c=c):
+          keep_ids.add(r[0])
+      active_projects = {r[0] for r in c.execute("SELECT id FROM projects WHERE status='active'")}
+      active_tasks = {
+        r[0] for r in c.execute(
+          "SELECT id FROM tasks WHERE status IN ('open', 'planning', 'in_progress', 'in_review', 'blocked')"
+        )
+      }
+      conv_ids = [cv['id'] for cv in convs]
+      created_map = (
+        {r['id']: r['created_at'] for r in self._batched(
+          'SELECT id, created_at FROM conversations WHERE id IN ({marks})', conv_ids, c=c)}
+        if conv_ids else {}
+      )
+
+    def _group_of(cv):
+      kind = cv.get('kind')
+      if kind in ('owner_agent', 'human_dm'):
+        return 'dm'
+      if kind == 'agent_agent':
+        return 'team'
+      return 'group'
+
+    def _is_recent(cv):
+      cid = cv['id']
+      if cid in keep_ids or cv.get('pinned'):
+        return True
+      if ((cv.get('unread_count') or 0) > 0
+          or (cv.get('unread_mention_count') or 0) > 0
+          or (cv.get('unread_comment_count') or 0) > 0
+          or (cv.get('open_questions') or 0) > 0):
+        return True
+      kind = cv.get('kind')
+      if kind == 'project':
+        if cv.get('project_id') in fav_projects or cv.get('project_id') in active_projects:
+          return True
+      elif kind == 'task':
+        if cv.get('task_id') in fav_tasks:
+          return True
+        if cv.get('task_id') in active_tasks and cv.get('project_id') in active_projects:
+          return True
+      elif kind == 'owner_agent':
+        if any(m.get('kind') == 'agent' and m.get('status') == 'admitted' for m in (cv.get('members') or ())):
+          return True
+      elif kind == 'human_dm':
+        if not cv.get('read_only'):
+          return True
+      last = cv.get('last')
+      ts = last.get('created_at') if isinstance(last, dict) and last.get('created_at') is not None else created_map.get(cid)
+      return ts is not None and ts >= cutoff
+
+    recent = []
+    archived = []
+    by_group = {'dm': 0, 'group': 0, 'team': 0}
+    for cv in convs:
+      if _is_recent(cv):
+        recent.append(cv)
+      else:
+        archived.append(cv)
+        by_group[_group_of(cv)] += 1
+    meta = {
+      'recent_days': recent_days,
+      'total': len(convs),
+      'loaded': len(recent),
+      'archived_count': len(archived),
+      'by_group': by_group,
+    }
+    return recent, archived, meta
+
+  def conversations_delta(self, viewer, since_event, include_all=False, *, scope='all', include_ids=()):
+    """Return updated conversations since `since_event`, or a scoped full list on a cursor gap."""
+    if type(since_event) is not int or since_event < 0:
+      raise ApiError(422, 'bad_since_event', 'since_event must be a non-negative integer')
+    if scope not in ('all', 'recent'):
+      raise ApiError(422, 'bad_scope', 'expected scope all or recent')
+    is_guest = viewer['kind'] == 'guest'
+    with self.db.lock:
+      oldest = self.events.oldest_id()
+      latest = self.events.latest_id()
+
+      def all_scoped_convs():
+        return (self.guest_conversations(viewer) if is_guest
+                else self.conversations_for(viewer, include_all=include_all))
+
+      def full_response():
+        all_convs = all_scoped_convs()
+        if scope == 'recent':
+          recent, _archived, archive_meta = self.partition_recent_conversations(
+            viewer, all_convs, active_ids=include_ids,
+          )
+          return {
+            'full': True, 'last_event_id': latest,
+            'conversations': recent, 'conversations_archive': archive_meta,
+          }
+        return {'full': True, 'last_event_id': latest, 'conversations': all_convs}
+
+      if since_event > latest:
+        return full_response()
+      if oldest is not None and since_event < oldest - 1:
+        return full_response()
+      if latest - since_event > MAX_CONV_DELTA_EVENTS:
+        return full_response()
+      evs = self.events.since(since_event, limit=MAX_CONV_DELTA_EVENTS + 1, max_id=latest)
+      if len(evs) > MAX_CONV_DELTA_EVENTS:
+        return full_response()
+
+      dirty_cids = set()
+      membership_cids = set()
+      for ev in evs:
+        kind = ev['type']
+        payload = ev.get('payload') or {}
+        if kind == 'guest_scope':
+          return full_response()
+        if kind == 'principal':
+          action = payload.get('action')
+          if action in _CONV_IGNORED_PRINCIPAL_ACTIONS:
+            continue
+          if is_guest and action != 'revoked' and not self.guest_event_visible(viewer, ev):
+            continue
+          return full_response()
+        if kind == 'favorite':
+          if payload.get('principal_id') != viewer['id']:
+            continue
+          itype = payload.get('item_type')
+          iid = payload.get('item_id')
+          f_rows = ()
+          if itype == 'project' and isinstance(iid, int):
+            f_rows = self.db.conn.execute(
+              "SELECT id FROM conversations WHERE kind='project' AND project_id=?", (iid,),
+            ).fetchall()
+          elif itype == 'task' and isinstance(iid, int):
+            f_rows = self.db.conn.execute(
+              "SELECT id FROM conversations WHERE kind='task' AND task_id=?", (iid,),
+            ).fetchall()
+          elif itype == 'message' and isinstance(iid, int):
+            f_rows = self.db.conn.execute(
+              'SELECT conversation_id AS id FROM messages WHERE id=?', (iid,),
+            ).fetchall()
+          for r in f_rows:
+            cid = r['id']
+            if cid is not None and (not is_guest or guest_conv_allowed(self.db.conn, viewer['id'], cid)):
+              dirty_cids.add(cid)
+          continue
+        if is_guest:
+          if kind == 'question' and payload.get('op') == 'refresh' and payload.get('project_id') is None:
+            return full_response()
+          if not self.guest_event_visible(viewer, ev):
+            continue
+        elif payload.get('conversation_kind') == 'human_dm':
+          if viewer['kind'] != 'owner' or viewer['id'] not in (payload.get('member_ids') or ()):
+            continue
+
+        if kind in ('message', 'conversation', 'comment', 'pin'):
+          cid = payload.get('conversation_id')
+          if cid is None and kind == 'conversation':
+            cid = payload.get('id')
+          if isinstance(cid, int):
+            dirty_cids.add(cid)
+            if kind == 'conversation':
+              membership_cids.add(cid)
+        elif kind == 'question':
+          if payload.get('op') == 'refresh':
+            pid = payload.get('project_id')
+            if pid is None:
+              return full_response()
+            if is_guest:
+              q_rows = self.db.conn.execute(
+                'SELECT id FROM (' + GUEST_CHATS + ') WHERE project_id=?', (viewer['id'], pid)
+              )
+            else:
+              q_rows = self.db.conn.execute('SELECT id FROM conversations WHERE project_id=?', (pid,))
+            for r in q_rows:
+              dirty_cids.add(r['id'])
+          else:
+            cid = payload.get('conversation_id')
+            if isinstance(cid, int):
+              dirty_cids.add(cid)
+        elif kind == 'project':
+          if payload.get('action') == 'task_history':
+            continue
+          tid = payload.get('task_id')
+          pid = payload.get('project_id') if payload.get('project_id') is not None else payload.get('id')
+          if tid is not None:
+            p_rows = self.db.conn.execute('SELECT id FROM conversations WHERE task_id=?', (tid,)).fetchall()
+          elif pid is not None:
+            p_rows = self.db.conn.execute('SELECT id FROM conversations WHERE project_id=?', (pid,)).fetchall()
+          else:
+            p_rows = ()
+          for r in p_rows:
+            cid = r['id']
+            if is_guest and not guest_conv_allowed(self.db.conn, viewer['id'], cid):
+              continue
+            dirty_cids.add(cid)
+            membership_cids.add(cid)
+
+      convs = (self.guest_conversations(viewer, conv_ids=dirty_cids) if is_guest
+               else self.conversations_for(viewer, include_all=include_all, conv_ids=dirty_cids))
+      if convs and scope == 'recent':
+        recent_dirty, _arch_dirty, _ = self.partition_recent_conversations(
+          viewer, convs, active_ids=include_ids,
+        )
+        eligible_ids = {c['id'] for c in recent_dirty}
+        convs = [{**c, 'boot_eligible': c['id'] in eligible_ids} for c in convs]
+      returned_ids = {c['id'] for c in convs}
+      missing = sorted(dirty_cids - returned_ids)
+      removed_ids = []
+      if missing:
+        existing = {r['id']: r['kind'] for r in self._batched(
+          'SELECT id, kind FROM conversations WHERE id IN ({marks})', missing)}
+        for cid in missing:
+          if cid not in existing:
+            removed_ids.append(cid)
+          elif viewer['kind'] == 'agent' and not include_all and cid in membership_cids and existing[cid] != 'human_dm':
+            removed_ids.append(cid)
+      out = {
+        'delta': True,
+        'since_event': since_event,
+        'last_event_id': latest,
+        'conversations': convs,
+        'removed_ids': removed_ids,
+      }
+      if scope == 'recent' and (convs or removed_ids):
+        recent_days = max(1, int(self.settings.recent_conversation_days))
+        cutoff = self.now() - recent_days * 86400
+        has_old = self.db.one('SELECT 1 FROM conversations WHERE created_at < ? LIMIT 1', (cutoff,)) is not None
+        if not has_old:
+          out['conversations_archive'] = {
+            'recent_days': recent_days,
+            'archived_count': 0,
+            'by_group': {'dm': 0, 'group': 0, 'team': 0},
+          }
+        else:
+          dirty_ids_list = [c['id'] for c in convs]
+          old_dirty = bool(dirty_ids_list and self._batched(
+            'SELECT 1 FROM conversations WHERE created_at < ? AND id IN ({marks})',
+            dirty_ids_list, head=(cutoff,),
+          ))
+          if removed_ids or any(not c['boot_eligible'] for c in convs) or old_dirty:
+            _recent, _archived, out['conversations_archive'] = self.partition_recent_conversations(
+              viewer, all_scoped_convs(), active_ids=include_ids,
+            )
+      return out
 
   def conversation_messages(self, viewer, conv_id, after=0, before=None, around=None,
                             limit=200, include_all=False):
@@ -873,53 +1592,94 @@ class MessagingMixin:
     )
     if not conv:
       raise ApiError(404, 'no_conversation', 'unknown conversation')
+    read_only_reason = None
+    audit_notice = False
     with self.db.lock:
+      if conv['kind'] == 'human_dm' and viewer['kind'] == 'agent':
+        raise ApiError(403, 'not_member', 'you are not in this conversation')
       member = self._can_chat(self.db.conn, conv_id, viewer)
-    if not member and not include_all:
-      raise ApiError(403, 'not_member', 'you are not in this conversation')
+      if not member and not include_all:
+        raise ApiError(403, 'not_member', 'you are not in this conversation')
+      read_only = not member
+      if conv['kind'] == 'human_dm':
+        if not member:
+          read_only = True
+        else:
+          other = self.db.one('SELECT principal_id FROM conversation_members WHERE conversation_id=? AND principal_id != ?',
+                              (conv_id, viewer['id']))
+          peer = self._principal(self.db.conn, other['principal_id']) if other else None
+          ok, read_only_reason = human_dm_peer_status(self.db.conn, viewer, peer)
+          read_only = not ok
+          audit_notice = bool(viewer['kind'] == 'guest' and peer and peer['kind'] == 'guest')
+      can_pin, _, _ = self._can_pin_in_conv(self.db.conn, conv, viewer)
+      pins = self._conversation_pins(self.db.conn, conv_id)
     lim = max(1, min(int(limit or 200), 500))
-    total_count = int(self.db.one('SELECT COUNT(*) FROM messages WHERE conversation_id=?', (conv_id,))[0])
+    total_count = int(self.db.one(
+      'SELECT COUNT(*) FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL', (conv_id,))[0])
     after_id = int(after or 0)
+    focus_comment_thread_id = None
+    focus_comment_message_id = None
     if around is not None:
       mid = int(around)
-      if not self.db.one('SELECT 1 FROM messages WHERE conversation_id=? AND id=?', (conv_id, mid)):
+      arow = self.db.one('SELECT id, comment_thread_id FROM messages WHERE conversation_id=? AND id=?',
+                         (conv_id, mid))
+      if not arow:
         raise ApiError(404, 'no_message', 'unknown message')
+      anchor_mid = mid
+      if arow['comment_thread_id'] is not None:
+        focus_comment_thread_id = arow['comment_thread_id']
+        focus_comment_message_id = mid
+        ct = self.db.one('SELECT parent_message_id FROM comment_threads WHERE id=?',
+                         (focus_comment_thread_id,))
+        if ct:
+          anchor_mid = ct['parent_message_id']
       half = max(0, (lim - 1) // 2)
       older = list(reversed(self.db.all(
-        'SELECT id FROM messages WHERE conversation_id=? AND id < ? ORDER BY id DESC LIMIT ?',
-        (conv_id, mid, half),
+        'SELECT id FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL '
+        'AND id < ? ORDER BY id DESC LIMIT ?',
+        (conv_id, anchor_mid, half),
       )))
       newer = self.db.all(
-        'SELECT id FROM messages WHERE conversation_id=? AND id >= ? ORDER BY id ASC LIMIT ?',
-        (conv_id, mid, lim - len(older)),
+        'SELECT id FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL '
+        'AND id >= ? ORDER BY id ASC LIMIT ?',
+        (conv_id, anchor_mid, lim - len(older)),
       )
       ids = older + newer
     elif before is not None:
       ids = list(reversed(self.db.all(
-        'SELECT id FROM messages WHERE conversation_id=? AND id < ? ORDER BY id DESC LIMIT ?',
+        'SELECT id FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL '
+        'AND id < ? ORDER BY id DESC LIMIT ?',
         (conv_id, int(before), lim),
       )))
     elif after_id > 0:
       ids = self.db.all(
-        'SELECT id FROM messages WHERE conversation_id=? AND id > ? ORDER BY id ASC LIMIT ?',
+        'SELECT id FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL '
+        'AND id > ? ORDER BY id ASC LIMIT ?',
         (conv_id, after_id, lim),
       )
     else:
       ids = list(reversed(self.db.all(
-        'SELECT id FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT ?',
+        'SELECT id FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL '
+        'ORDER BY id DESC LIMIT ?',
         (conv_id, lim),
       )))
     oldest_id = ids[0]['id'] if ids else None
     newest_id = ids[-1]['id'] if ids else None
     has_more_before = bool(oldest_id and self.db.one(
-      'SELECT 1 FROM messages WHERE conversation_id=? AND id < ? LIMIT 1', (conv_id, oldest_id)))
+      'SELECT 1 FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL AND id < ? LIMIT 1',
+      (conv_id, oldest_id)))
     has_more_after = bool(newest_id and self.db.one(
-      'SELECT 1 FROM messages WHERE conversation_id=? AND id > ? LIMIT 1', (conv_id, newest_id)))
+      'SELECT 1 FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL AND id > ? LIMIT 1',
+      (conv_id, newest_id)))
     return {'conversation_id': conv_id, 'kind': conv['kind'], 'title': conv['title'],
             'project_id': conv['project_id'], 'task_id': conv['task_id'],
-            'read_only': not member,
+            'read_only': read_only, 'read_only_reason': read_only_reason,
+            **({'audit_notice': audit_notice} if conv['kind'] == 'human_dm' else {}),
             'has_more_before': has_more_before, 'has_more_after': has_more_after,
             'oldest_id': oldest_id, 'newest_id': newest_id, 'total_count': total_count,
+            'focus_comment_thread_id': focus_comment_thread_id,
+            'focus_comment_message_id': focus_comment_message_id,
+            'pins': pins, 'pin_limit': MAX_PINS_PER_CONVERSATION, 'can_pin': can_pin,
             'messages': self.question_page(self.message_views([r['id'] for r in ids]), conv_id)}
 
   def search_messages(self, viewer, query, conversation_id=None, limit=30, include_all=False, before=None):
@@ -931,16 +1691,28 @@ class MessagingMixin:
     args = []
     if conversation_id is not None:
       cid = int(conversation_id)
-      conv = self.db.one('SELECT id FROM conversations WHERE id=?', (cid,))
+      conv = self.db.one('SELECT id, kind FROM conversations WHERE id=?', (cid,))
       if not conv:
         raise ApiError(404, 'no_conversation', 'unknown conversation')
       with self.db.lock:
+        if conv['kind'] == 'human_dm' and viewer['kind'] == 'agent':
+          raise ApiError(403, 'not_member', 'you are not in this conversation')
         if not include_all and not self._can_chat(self.db.conn, cid, viewer):
           raise ApiError(403, 'not_member', 'you are not in this conversation')
       where.append('m.conversation_id = ?')
       args.append(cid)
     elif viewer['kind'] == 'guest':
-      where.append('m.conversation_id IN (SELECT id FROM (' + GUEST_CHATS + '))')
+      where.append('m.conversation_id IN (' + GUEST_CONVS + ')')
+      args.extend((viewer['id'], viewer['id']))
+    elif viewer['kind'] == 'agent':
+      where.append("cv.kind != 'human_dm'")
+      if not include_all:
+        where.append('EXISTS (SELECT 1 FROM conversation_members cm '
+                     'WHERE cm.conversation_id=m.conversation_id AND cm.principal_id=?)')
+        args.append(viewer['id'])
+    elif viewer['kind'] == 'owner':
+      where.append("(cv.kind != 'human_dm' OR EXISTS (SELECT 1 FROM conversation_members cm "
+                   'WHERE cm.conversation_id=cv.id AND cm.principal_id=?))')
       args.append(viewer['id'])
     elif not include_all:
       where.append('EXISTS (SELECT 1 FROM conversation_members cm '
@@ -962,11 +1734,13 @@ class MessagingMixin:
       args.append(like_pat)
 
     sql = (
-      'SELECT m.id, m.conversation_id, m.sender_id, m.body, m.created_at, '
+      'SELECT m.id, m.conversation_id, m.comment_thread_id, ct.parent_message_id, '
+      'm.sender_id, m.body, m.created_at, '
       's.display_name AS sender_name, s.handle AS sender_handle, s.kind AS sender_kind, '
       'cv.kind AS conversation_kind, '
       "CASE WHEN cv.kind='task' THEN tk.title WHEN cv.kind='project' THEN pr.name ELSE NULL END AS conversation_title "
       'FROM messages m '
+      'LEFT JOIN comment_threads ct ON ct.id = m.comment_thread_id '
       'JOIN principals s ON s.id = m.sender_id '
       'JOIN conversations cv ON cv.id = m.conversation_id '
       'LEFT JOIN projects pr ON pr.id = cv.project_id '
@@ -990,6 +1764,8 @@ class MessagingMixin:
         'conversation_id': r['conversation_id'],
         'conversation_kind': r['conversation_kind'],
         'conversation_title': r['conversation_title'],
+        'comment_thread_id': r['comment_thread_id'],
+        'parent_message_id': r['parent_message_id'],
         'sender': {'id': r['sender_id'], 'display_name': r['sender_name'],
                    'handle': r['sender_handle'], 'kind': r['sender_kind']},
         'snippet': snip,
@@ -1000,13 +1776,24 @@ class MessagingMixin:
     return {'query': q, 'results': results, 'next_before': results[-1]['id'] if more and results else None}
 
   def message_location(self, viewer, mid, include_all=False):
-    m = self.db.one('SELECT id, conversation_id FROM messages WHERE id=?', (int(mid),))
+    m = self.db.one('SELECT m.id, m.conversation_id, m.comment_thread_id, ct.parent_message_id, cv.kind '
+                    'FROM messages m '
+                    'LEFT JOIN comment_threads ct ON ct.id=m.comment_thread_id '
+                    'JOIN conversations cv ON cv.id=m.conversation_id WHERE m.id=?', (int(mid),))
     if not m:
       raise ApiError(404, 'no_message', 'unknown message')
     with self.db.lock:
-      if not include_all and not self._can_chat(self.db.conn, m['conversation_id'], viewer):
+      if m['kind'] == 'human_dm':
+        if viewer['kind'] == 'agent' or not self._can_chat(self.db.conn, m['conversation_id'], viewer):
+          raise ApiError(403, 'not_member', 'you are not in this conversation')
+      elif not include_all and not self._can_chat(self.db.conn, m['conversation_id'], viewer):
         raise ApiError(403, 'not_member', 'you are not in this conversation')
-    return {'message_id': m['id'], 'conversation_id': m['conversation_id']}
+    return {
+      'message_id': m['id'],
+      'conversation_id': m['conversation_id'],
+      'comment_thread_id': m['comment_thread_id'],
+      'parent_message_id': m['parent_message_id'],
+    }
 
   def history_with(self, agent, handle, limit=20):
     with self.db.tx() as c:
@@ -1024,6 +1811,7 @@ class MessagingMixin:
   # --- delivery queue ------------------------------------------------------
 
   def _set_state(self, c, mid, state, reason, now):
+    pin_convs = self._pinned_convs(c, mid) if state == 'cancelled' else ()
     if state == 'delivered':
       c.execute("UPDATE messages SET state='delivered', state_reason=?, delivered_at=?, "
                 'lease_id=NULL, lease_until=NULL WHERE id=?', (reason, now, mid))
@@ -1033,14 +1821,17 @@ class MessagingMixin:
     else:
       c.execute('UPDATE messages SET state=?, state_reason=?, lease_id=NULL, lease_until=NULL '
                 'WHERE id=?', (state, reason, mid))
-    m = c.execute('SELECT conversation_id FROM messages WHERE id=?', (mid,)).fetchone()
+    m = c.execute('SELECT conversation_id, recipient_id, comment_thread_id FROM messages WHERE id=?', (mid,)).fetchone()
+    cmeta = self._comment_ev_meta(c, m['comment_thread_id']) if m else {}
     self.events.append(c, 'message_state', id=mid, state=state, reason=reason,
-                       conversation_id=m['conversation_id'] if m else None)
+                       conversation_id=m['conversation_id'] if m else None,
+                       recipient_id=m['recipient_id'] if m else None, **cmeta)
     if state == 'cancelled':
-      self._questions_touch(c, message_id=mid)
+      self._emit_unpins(c, mid, pin_convs)
+      self._questions_on_cancel(c, mid)
 
   def _sync_group_message_state(self, c, mid, now):
-    rows = c.execute('SELECT state FROM message_deliveries WHERE message_id=?', (mid,)).fetchall()
+    rows = c.execute('SELECT recipient_id, state FROM message_deliveries WHERE message_id=?', (mid,)).fetchall()
     if not rows:
       return
     states = [r['state'] for r in rows]
@@ -1054,9 +1845,10 @@ class MessagingMixin:
       new_state, reason = 'delivered', None
     else:
       new_state, reason = 'failed', 'all deliveries failed'
-    cur = c.execute('SELECT state, state_reason, conversation_id FROM messages WHERE id=?', (mid,)).fetchone()
+    cur = c.execute('SELECT state, state_reason, conversation_id, comment_thread_id FROM messages WHERE id=?', (mid,)).fetchone()
     if not cur:
       return
+    pin_convs = self._pinned_convs(c, mid) if new_state == 'cancelled' else ()
     if cur['state'] != new_state or cur['state_reason'] != reason:
       if new_state == 'delivered':
         c.execute("UPDATE messages SET state='delivered', state_reason=NULL, delivered_at=COALESCE(delivered_at, ?) WHERE id=?",
@@ -1070,9 +1862,12 @@ class MessagingMixin:
       else:
         c.execute('UPDATE messages SET state=?, state_reason=? WHERE id=?', (new_state, reason, mid))
     self.events.append(c, 'message_state', id=mid, state=new_state, reason=reason,
-                       conversation_id=cur['conversation_id'])
+                       conversation_id=cur['conversation_id'],
+                       recipient_ids=[r['recipient_id'] for r in rows],
+                       **self._comment_ev_meta(c, cur['comment_thread_id']))
     if new_state == 'cancelled':
-      self._questions_touch(c, message_id=mid)
+      self._emit_unpins(c, mid, pin_convs)
+      self._questions_on_cancel(c, mid)
 
   def _try_claim_batch(self, agent, limit=1, coalesce_conv=False):
     now = self.now()
@@ -1128,6 +1923,7 @@ class MessagingMixin:
           c.execute('INSERT INTO delivery_attempts(message_id, lease_id, claimed_at, lease_until, recipient_id) '
                     'VALUES (?, ?, ?, ?, ?)', (cand['msg_id'], lease_id, now, until, agent['id']))
         view = self.message_view(cand['msg_id'], c=c)
+        view['progress_audience'] = audience(c, view['conversation_id'], view['sender']['kind'])
         if view['sender']['kind'] == 'guest':
           view['sender_badge'] = 'Guest'
           view['guest_scope'] = ('Share general information for this group only. '
@@ -1210,6 +2006,7 @@ class MessagingMixin:
           raise ApiError(409, 'message_claimed', 'message has already been claimed or finished', state=m['state'])
         self._sync_group_message_state(c, mid, now)
       else:
+        pin_convs = self._pinned_convs(c, mid)
         cur = c.execute(
           "UPDATE messages SET state='cancelled', state_reason=?, cancelled_at=?, lease_id=NULL, "
           "lease_until=NULL WHERE id=? AND state='waiting' AND (lease_until IS NULL OR lease_until < ?)",
@@ -1218,8 +2015,10 @@ class MessagingMixin:
         if cur.rowcount == 0:
           raise ApiError(409, 'message_claimed', 'message has already been claimed or finished', state=m['state'])
         self.events.append(c, 'message_state', id=mid, state='cancelled', reason=clean_reason,
-                           conversation_id=m['conversation_id'])
-        self._questions_touch(c, message_id=mid)
+                           conversation_id=m['conversation_id'],
+                           **self._comment_ev_meta(c, m['comment_thread_id']))
+        self._emit_unpins(c, mid, pin_convs)
+        self._questions_on_cancel(c, mid)
     self.events.notify()
     return {'message': self.message_view(mid)}
 
@@ -1229,29 +2028,49 @@ class MessagingMixin:
       m = c.execute('SELECT * FROM messages WHERE id=?', (mid,)).fetchone()
       if not m:
         raise ApiError(404, 'no_message', 'unknown message')
-      if not include_all and not self._is_member(c, m['conversation_id'], viewer['id']):
+      conv = c.execute('SELECT kind FROM conversations WHERE id=?', (m['conversation_id'],)).fetchone()
+      if conv and conv['kind'] == 'human_dm':
+        if viewer['kind'] not in ('owner', 'guest') or not self._is_member(c, m['conversation_id'], viewer['id']):
+          raise ApiError(403, 'not_member', 'you are not in this conversation')
+      elif not include_all and not self._is_member(c, m['conversation_id'], viewer['id']):
         raise ApiError(403, 'not_member', 'you are not in this conversation')
       attempts = c.execute('SELECT lease_id, claimed_at, lease_until, outcome, outcome_at, recipient_id '
                            'FROM delivery_attempts WHERE message_id=? ORDER BY id', (mid,)).fetchall()
+      is_direct = conv is not None and conv['kind'] in ('owner_agent', 'agent_agent')
       has_delivs = c.execute('SELECT 1 FROM message_deliveries WHERE message_id=? LIMIT 1', (mid,)).fetchone()
       if has_delivs:
         prog = c.execute(
-          "SELECT phase, summary, bullets, updated_at FROM delivery_progress WHERE message_id=? "
+          "SELECT phase, updated_at FROM delivery_progress WHERE message_id=? "
           "ORDER BY (phase != 'done') DESC, updated_at DESC LIMIT 1", (mid,),
         ).fetchone()
+        reaction = c.execute(
+          'SELECT emoji, created_at FROM reactions WHERE message_id=? '
+          'AND reactor_id IN (SELECT recipient_id FROM message_deliveries WHERE message_id=?) '
+          'ORDER BY created_at, rowid LIMIT 1',
+          (mid, mid),
+        ).fetchone()
+        reacted_at = reaction['created_at'] if reaction else None
         reply = c.execute(
-          'SELECT id, created_at, delivered_at FROM messages WHERE conversation_id=? AND id>? '
-          'AND (reply_to_id=? OR sender_id IN (SELECT recipient_id FROM message_deliveries WHERE message_id=?)) '
+          'SELECT id, created_at, delivered_at FROM messages WHERE conversation_id=? AND id>? AND comment_thread_id IS ? '
+          'AND (reply_to_id=? OR (sender_id IN (SELECT recipient_id FROM message_deliveries WHERE message_id=?) '
+          'AND (? IS NULL OR created_at < ?))) '
           'ORDER BY id LIMIT 1',
-          (m['conversation_id'], mid, mid, mid),
+          (m['conversation_id'], mid, m['comment_thread_id'], mid, mid, reacted_at, reacted_at),
         ).fetchone()
       else:
-        prog = c.execute('SELECT phase, summary, bullets, updated_at FROM message_progress WHERE message_id=?',
+        prog = c.execute('SELECT phase, updated_at FROM message_progress WHERE message_id=?',
                          (mid,)).fetchone()
+        reaction = (c.execute(
+          'SELECT emoji, created_at FROM reactions WHERE message_id=? AND reactor_id=? '
+          'ORDER BY created_at, rowid LIMIT 1',
+          (mid, m['recipient_id']),
+        ).fetchone() if is_direct and m['recipient_id'] != m['sender_id'] else None)
+        reacted_at = reaction['created_at'] if reaction else None
         reply = c.execute(
-          'SELECT id, created_at, delivered_at FROM messages WHERE conversation_id=? AND id>? '
-          'AND (reply_to_id=? OR sender_id=?) ORDER BY id LIMIT 1',
-          (m['conversation_id'], mid, mid, m['recipient_id']),
+          'SELECT id, created_at, delivered_at FROM messages WHERE conversation_id=? AND id>? AND comment_thread_id IS ? '
+          'AND (reply_to_id=? OR (sender_id=? AND (? IS NULL OR created_at < ?))) '
+          'ORDER BY id LIMIT 1',
+          (m['conversation_id'], mid, m['comment_thread_id'], mid, m['recipient_id'], reacted_at, reacted_at),
         ).fetchone()
     def _ms(start, end):
       if start is None or end is None:
@@ -1259,7 +2078,10 @@ class MessagingMixin:
       return round(max(0.0, (end - start) * 1000.0))
     first_claim = attempts[0]['claimed_at'] if attempts else None
     last_claim = attempts[-1]['claimed_at'] if attempts else None
+    reaction_emoji = reaction['emoji'] if reaction else None
     reply_at = reply['created_at'] if reply else None
+    response_times = [t for t in (reply_at, reacted_at) if t is not None]
+    response_at = min(response_times) if response_times else None
     return {
       'message_id': mid,
       'state': m['state'],
@@ -1271,6 +2093,8 @@ class MessagingMixin:
       'progress_updated_at': prog['updated_at'] if prog else None,
       'replied_at': reply_at,
       'reply_message_id': reply['id'] if reply else None,
+      'reacted_at': reacted_at,
+      'reaction_emoji': reaction_emoji,
       'cancelled_at': m['cancelled_at'],
       'failed_at': m['failed_at'],
       'durations_ms': {
@@ -1278,8 +2102,8 @@ class MessagingMixin:
         'server_to_claim': _ms(m['created_at'], first_claim),
         'claim_to_agent_read': _ms(last_claim, m['delivered_at']),
         'server_to_agent_read': _ms(m['created_at'], m['delivered_at']),
-        'agent_think_to_reply': _ms(m['delivered_at'] or m['created_at'], reply_at),
-        'total_round_trip': _ms(m['created_at'], reply_at),
+        'agent_think_to_reply': _ms(m['delivered_at'] or m['created_at'], response_at),
+        'total_round_trip': _ms(m['created_at'], response_at),
       },
       'attempts': [dict(a) for a in attempts],
     }
@@ -1314,14 +2138,17 @@ class MessagingMixin:
           c.execute("UPDATE message_deliveries SET state='delivered', state_reason=NULL, delivered_at=?, "
                     'lease_id=NULL, lease_until=NULL WHERE id=?', (now, d['id']))
           answered = c.execute("""SELECT 1 FROM messages WHERE conversation_id=? AND sender_id=? AND id>?
+              AND comment_thread_id IS ?
               AND (reply_to_id=? OR recipient_id IN (SELECT id FROM principals WHERE kind='owner')) LIMIT 1""",
-                               (m['conversation_id'], agent['id'], m['id'], m['id'])).fetchone()
+                               (m['conversation_id'], agent['id'], m['id'], m['comment_thread_id'], m['id'])).fetchone()
           if not answered and c.execute(
             "INSERT OR IGNORE INTO delivery_progress(message_id, recipient_id, phase, updated_at) "
             "VALUES (?, ?, 'thinking', ?)", (m['id'], agent['id'], now),
           ).rowcount:
-            self.events.append(c, 'message_progress', id=m['id'], conversation_id=m['conversation_id'],
-                               recipient_id=agent['id'], phase='thinking')
+            self.events.append(c, 'message_progress', id=m['id'], message_id=m['id'],
+                               conversation_id=m['conversation_id'], recipient_id=agent['id'],
+                               phase='thinking', summary=None, bullets=None, updated_at=now,
+                               **self._comment_ev_meta(c, m['comment_thread_id']))
         elif outcome == 'unconfirmed':
           c.execute("UPDATE message_deliveries SET state='unconfirmed', state_reason=?, lease_id=NULL, "
                     'lease_until=NULL WHERE id=?',
@@ -1349,11 +2176,15 @@ class MessagingMixin:
         if outcome == 'delivered':
           self._set_state(c, m['id'], 'delivered', None, now)
           answered = c.execute("""SELECT 1 FROM messages WHERE conversation_id=? AND sender_id=? AND id>?
+              AND comment_thread_id IS ?
               AND (reply_to_id=? OR recipient_id IN (SELECT id FROM principals WHERE kind='owner')) LIMIT 1""",
-                               (m['conversation_id'], agent['id'], m['id'], m['id'])).fetchone()
+                               (m['conversation_id'], agent['id'], m['id'], m['comment_thread_id'], m['id'])).fetchone()
           if not answered and c.execute("INSERT OR IGNORE INTO message_progress(message_id,phase,updated_at) "
                                         "VALUES (?,'thinking',?)", (m['id'], now)).rowcount:
-            self.events.append(c, 'message_progress', id=m['id'], conversation_id=m['conversation_id'], phase='thinking')
+            self.events.append(c, 'message_progress', id=m['id'], message_id=m['id'],
+                               conversation_id=m['conversation_id'], recipient_id=agent['id'],
+                               phase='thinking', summary=None, bullets=None, updated_at=now,
+                               **self._comment_ev_meta(c, m['comment_thread_id']))
         elif outcome == 'unconfirmed':
           self._set_state(c, m['id'], 'unconfirmed',
                           _clip_reason(reason) or 'handoff could not be confirmed', now)
@@ -1416,7 +2247,8 @@ class MessagingMixin:
           (cap, mid),
         )
         self.events.append(c, 'message_state', id=mid, state='waiting', reason='owner retry',
-                           conversation_id=m['conversation_id'])
+                           conversation_id=m['conversation_id'], recipient_id=m['recipient_id'],
+                           **self._comment_ev_meta(c, m['comment_thread_id']))
     self.events.notify()
     self.delivery_cv_notify()
     return {'ok': True}
@@ -1452,10 +2284,13 @@ class MessagingMixin:
 
   def sweep_progress(self, c, now):
     """Close active progress rows when the target agent goes offline or exceeds progress_ttl_sec."""
-    checkin_cutoff = now - self.settings.checkin_ttl_sec
+    ttl = self.settings.checkin_ttl_sec
+    grace = max(ttl, self.settings.checkin_busy_grace_sec)
+    checkin_cutoff = now - ttl
+    grace_cutoff = now - grace
     progress_cutoff = now - self.settings.progress_ttl_sec
     rows = c.execute("""
-      SELECT mp.message_id, m.conversation_id
+      SELECT mp.message_id, m.conversation_id, m.recipient_id
       FROM message_progress mp
       JOIN messages m ON m.id = mp.message_id
       LEFT JOIN presence pr ON pr.principal_id = m.recipient_id
@@ -1463,13 +2298,17 @@ class MessagingMixin:
         AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id = m.id)
         AND ((mp.phase != 'input_required' AND mp.updated_at < ?)
              OR pr.principal_id IS NULL OR pr.online = 0
-             OR pr.last_checkin_at IS NULL OR pr.last_checkin_at < ?)
-    """, (progress_cutoff, checkin_cutoff)).fetchall()
+             OR pr.last_checkin_at IS NULL
+             OR pr.last_checkin_at < ?
+             OR (pr.last_checkin_at < ? AND mp.updated_at < ?
+                 AND (pr.last_activity_at IS NULL OR pr.last_activity_at < ?)))
+    """, (progress_cutoff, grace_cutoff, checkin_cutoff, checkin_cutoff, checkin_cutoff)).fetchall()
     for r in rows:
       c.execute("UPDATE message_progress SET phase='done', updated_at=? WHERE message_id=?",
                 (now, r['message_id']))
-      self.events.append(c, 'message_progress', id=r['message_id'],
-                         conversation_id=r['conversation_id'], phase='done')
+      self.events.append(c, 'message_progress', id=r['message_id'], message_id=r['message_id'],
+                         conversation_id=r['conversation_id'], recipient_id=r['recipient_id'],
+                         phase='done', summary=None, bullets=None, updated_at=now)
     drows = c.execute("""
       SELECT dp.message_id, dp.recipient_id, m.conversation_id
       FROM delivery_progress dp
@@ -1478,13 +2317,17 @@ class MessagingMixin:
       WHERE dp.phase != 'done'
         AND ((dp.phase != 'input_required' AND dp.updated_at < ?)
              OR pr.principal_id IS NULL OR pr.online = 0
-             OR pr.last_checkin_at IS NULL OR pr.last_checkin_at < ?)
-    """, (progress_cutoff, checkin_cutoff)).fetchall()
+             OR pr.last_checkin_at IS NULL
+             OR pr.last_checkin_at < ?
+             OR (pr.last_checkin_at < ? AND dp.updated_at < ?
+                 AND (pr.last_activity_at IS NULL OR pr.last_activity_at < ?)))
+    """, (progress_cutoff, grace_cutoff, checkin_cutoff, checkin_cutoff, checkin_cutoff)).fetchall()
     for r in drows:
       c.execute("UPDATE delivery_progress SET phase='done', updated_at=? WHERE message_id=? AND recipient_id=?",
                 (now, r['message_id'], r['recipient_id']))
-      self.events.append(c, 'message_progress', id=r['message_id'],
-                         conversation_id=r['conversation_id'], recipient_id=r['recipient_id'], phase='done')
+      self.events.append(c, 'message_progress', id=r['message_id'], message_id=r['message_id'],
+                         conversation_id=r['conversation_id'], recipient_id=r['recipient_id'],
+                         phase='done', summary=None, bullets=None, updated_at=now)
     return len(rows) + len(drows)
 
   def waiting_counts(self, pid):

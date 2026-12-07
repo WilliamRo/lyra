@@ -71,14 +71,11 @@
 //   LyraBoard.messageRef(msg)            -> "#1033" for a message the server has stored, else null (Task #17)
 //   LyraBoard.reactionPath(messageId, emoji) / reactionProbeQuery(messageId)
 //
-// Stage 5H (Senators and role charters):
-//   LyraBoard.ROLE_TIERS / POLICY_MAX    -> ['member', 'senator', 'consul', 'owner'] / 32768 characters
+// Stage 5H / Task #175 / Task #184 (Senators and leadership charter):
+//   LyraBoard.ROLE_TIERS                 -> ['senator']
 //   LyraBoard.roleTag(role)              -> { cls, text } for the Consul (gold) or a Senator (neutral), else null
-//   LyraBoard.tierLabel(role)            -> "Member", "Senator", ... ('' for anything else)
-//   LyraBoard.rolePolicies(raw)          -> one entry per tier in ladder order, empty text when missing
+//   LyraBoard.tierLabel(role)            -> "Senator" ('' for anything else)
 //   LyraBoard.textLength(s)              -> length in code points, as the server counts it
-//   LyraBoard.policyProblem(info, charter) -> '' or why Save cannot send
-//   LyraBoard.policyDirty(draft, saved) / policySync(draft, base, incoming) -> an edit survives live updates
 //   LyraBoard.senatorRoster(senators) / senatorCandidates(agents) -> the Senators block's lists
 //   LyraBoard.readOnlyNote(conv)         -> why the composer is closed, or ''
 (function (root) {
@@ -87,6 +84,8 @@
   var ATTACHMENT_CAP = 10485760;          // 10 MB, the board's hard cap for one image
   var TEAM_PAGE_SIZE = 5;
   var GROUP_PAGE_SIZE = 5;
+  var LIST_PAGE_SIZE = 10;
+  var DM_PAGE_SIZE = 10;
   var GROUP_KINDS = ['project', 'task'];
   var MENTION_RE = /(^|[^A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_-]{0,31})/g;
   var SERVER_STATUSES = ['active', 'maintenance', 'offline', 'retired'];
@@ -134,9 +133,27 @@
     });
   }
 
+  function isLocalPool(pool) { return Boolean(pool && pool.pool_kind === 'local'); }
+
+  function providerPoolCountText(pools, activeCount) {
+    var list = pools || [];
+    var localCount = list.filter(isLocalPool).length;
+    var cloudCount = list.length - localCount;
+    var parts = [];
+    if (cloudCount > 0 || localCount === 0) {
+      parts.push(cloudCount + ' account' + (cloudCount === 1 ? '' : 's'));
+    }
+    if (localCount > 0) {
+      parts.push(localCount + ' local');
+    }
+    return parts.join(' · ') + ', ' + activeCount + ' online';
+  }
+
   // The pool card shows the primary (weekly, else first) window and, when present, the short window,
   // or one pair per named group when metrics span multiple model groups (e.g., Gemini + Claude/GPT).
+  // Self-hosted local pools have unlimited inference and never show cloud quota bars.
   function quotaBars(pool) {
+    if (isLocalPool(pool)) return [];
     var metrics = ((pool && pool.usage && pool.usage.metrics) || []).map(function (m) {
       return {
         name: String(m.name || 'Quota'),
@@ -161,6 +178,7 @@
 
   // Single-model pools use the pool key. A multi-model report has one key per group.
   function quotaLevels(pool, keepGroups) {
+    if (isLocalPool(pool)) return [];
     var metrics = pool && pool.usage && pool.usage.metrics || [];
     var groups = new Set(metrics.map(function (m) { return String(m.group || '').trim(); }).filter(Boolean));
     var levels = new Map();
@@ -273,28 +291,157 @@
     return { items: list.slice((p - 1) * per, p * per), page: p, pages: pages };
   }
 
-  function isGroup(c) { return !!c && GROUP_KINDS.indexOf(c.kind) !== -1; }
+  function pageForIndex(index, size) {
+    var per = size || LIST_PAGE_SIZE;
+    return index >= 0 ? Math.floor(index / per) + 1 : 1;
+  }
 
-  // Pinned first; then Direct Message (owner DMs not hidden); then project and task chats (a tree of
+  function pageRangeText(page, pageSize, total) {
+    if (!total || total <= 0) return '';
+    var per = pageSize || LIST_PAGE_SIZE;
+    var p = Math.max(1, Math.floor(Number(page) || 1));
+    var start = Math.min(total, (p - 1) * per + 1);
+    var end = Math.min(total, p * per);
+    return start + '\u2013' + end + ' of ' + total;
+  }
+
+  function pagerArrowSvg(doc, dir) {
+    var ns = 'http://www.w3.org/2000/svg';
+    var svg = doc.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '14');
+    svg.setAttribute('height', '14');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    var p = doc.createElementNS(ns, 'path');
+    p.setAttribute('d', dir === 'prev' ? 'M15 6l-6 6 6 6' : 'M9 6l6 6-6 6');
+    p.setAttribute('fill', 'none');
+    p.setAttribute('stroke', 'currentColor');
+    p.setAttribute('stroke-width', '2');
+    p.setAttribute('stroke-linecap', 'round');
+    p.setAttribute('stroke-linejoin', 'round');
+    svg.appendChild(p);
+    return svg;
+  }
+
+  function buildListPager(doc, opts) {
+    var o = opts || {};
+    var page = o.page || 1;
+    var pages = o.pages || 1;
+    var wrap = doc.createElement('div');
+    wrap.className = 'list-pager' + (o.compact ? ' is-compact' : '');
+    var range = doc.createElement('span');
+    range.className = 'list-pager-range tnum';
+    range.textContent = pageRangeText(page, o.pageSize || LIST_PAGE_SIZE, o.total);
+    var nav = doc.createElement('span');
+    nav.className = 'pager';
+    nav.setAttribute('role', 'group');
+    if (o.label) nav.setAttribute('aria-label', o.label);
+    function mkBtn(dir, text, targetPage, disabled) {
+      var btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pager-btn';
+      btn.setAttribute('data-pager-dir', dir);
+      btn.setAttribute('aria-label', text);
+      btn.disabled = !!disabled;
+      if (o.keepFocus) {
+        btn.addEventListener('pointerdown', function (ev) { ev.preventDefault(); });
+      }
+      btn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        if (typeof o.onPage === 'function') o.onPage(targetPage, dir);
+      });
+      var glyph = typeof o.icon === 'function'
+        ? o.icon(dir === 'prev' ? 'back' : 'chevron', 14)
+        : pagerArrowSvg(doc, dir);
+      if (glyph) btn.appendChild(glyph);
+      return btn;
+    }
+    var pos = doc.createElement('span');
+    pos.className = 'pager-pos tnum';
+    pos.setAttribute('aria-live', 'polite');
+    pos.textContent = page + '/' + pages;
+    nav.appendChild(mkBtn('prev', 'Previous page', page - 1, page <= 1));
+    nav.appendChild(pos);
+    nav.appendChild(mkBtn('next', 'Next page', page + 1, page >= pages));
+    wrap.appendChild(range);
+    wrap.appendChild(nav);
+    return wrap;
+  }
+
+  function restoreListPagerFocus(container, dir, fallback) {
+    if (!container) {
+      if (fallback && typeof fallback.focus === 'function') fallback.focus({ preventScroll: true });
+      return;
+    }
+    var preferred = dir ? container.querySelector('.pager-btn[data-pager-dir="' + dir + '"]') : null;
+    var target = (preferred && !preferred.disabled) ? preferred
+      : (container.querySelector('.pager-btn:not(:disabled)') || fallback);
+    if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+  }
+
+  function syncListPager(host, doc, opts) {
+    if (!host) return;
+    var o = opts || {};
+    var ae = doc && doc.activeElement;
+    var hadDir = ae && host.contains(ae) ? ae.getAttribute('data-pager-dir') : null;
+    if (o.pages > 1) {
+      host.replaceChildren(buildListPager(doc, o));
+      host.hidden = false;
+      if (hadDir) restoreListPagerFocus(host, hadDir, o.fallback);
+    } else {
+      host.hidden = true;
+      host.replaceChildren();
+      if (hadDir && o.fallback && typeof o.fallback.focus === 'function') {
+        o.fallback.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  // Keep the ends visible and the control count constant. Zero is a gap.
+  function pagerSlots(page, pages) {
+    if (pages <= 7) return Array.from({length: pages}, function (_, i) { return i + 1; });
+    if (page <= 4) return [1, 2, 3, 4, 5, 0, pages];
+    if (page >= pages - 3) return [1, 0, pages - 4, pages - 3, pages - 2, pages - 1, pages];
+    return [1, 0, page - 1, page, page + 1, 0, pages];
+  }
+
+  function isGroup(c) { return !!c && GROUP_KINDS.indexOf(c.kind) !== -1; }
+  function isHumanDm(c) { return !!c && c.kind === 'human_dm'; }
+  function humanDmPeer(c, viewerId) {
+    if (!c) return null;
+    if (c.pendingTo) return c.pendingTo;
+    var mem = c.members || [];
+    for (var i = 0; i < mem.length; i++) {
+      if (mem[i] && (viewerId == null || !sameId(mem[i].id, viewerId))) return mem[i];
+    }
+    return mem[0] || null;
+  }
+
+  // Pinned first; then Direct Message (owner DMs + human DMs not hidden); then project and task chats (a tree of
   // project nodes, busiest first, paged by project); then DM Between Agents, newest first, one page.
   // group / groupAll are the top-level rows; groupNodes / groupTree the same rows as tree nodes
-  // { conv, project, tasks[], total, more, unread }, and pinnedTasks the nodes behind pinned project chats.
+  // { conv, project, tasks[], total, unread }, and pinnedTasks the nodes behind pinned project chats.
   function convGroups(convs, opts) {
     var o = opts || {};
     var hidden = (o.hiddenIds || []).map(String);
     var list = convs || [];
-    var pinned = list.filter(function (c) { return c.pinned; });
-    var dm = list.filter(function (c) {
-      return !c.pinned && c.kind === 'owner_agent' && hidden.indexOf(String(c.id)) === -1;
+    var pinnedAll = list.filter(function (c) { return c.pinned; });
+    var pinnedPaged = paginate(pinnedAll, o.pinnedPage, o.pinnedPageSize || LIST_PAGE_SIZE);
+    var dmAll = list.filter(function (c) {
+      return !c.pinned && (c.kind === 'owner_agent' || c.kind === 'human_dm') && hidden.indexOf(String(c.id)) === -1;
     });
-    var tree = projectTree(list, o.projects, { hiddenIds: o.hiddenIds, activeId: o.activeId, view: o.view });
+    var dmPaged = paginate(dmAll, o.dmPage, o.dmPageSize || DM_PAGE_SIZE);
+    var tree = projectTree(list, o.projects, { hiddenIds: o.hiddenIds, activeId: o.activeId, view: o.view, taskPages: o.taskPages });
     var nodesPaged = paginate(tree.nodes, o.groupPage, o.groupPageSize || GROUP_PAGE_SIZE);
     var conv = function (n) { return n.conv; };
     var groupAll = tree.nodes.map(conv);
     var groupPaged = { items: nodesPaged.items.map(conv), page: nodesPaged.page, pages: nodesPaged.pages };
     var teamAll = list.filter(function (c) { return !c.pinned && c.kind === 'agent_agent'; }).slice().sort(byActivity);
     var paged = paginate(teamAll, o.page, o.pageSize || TEAM_PAGE_SIZE);
-    return { pinned: pinned, dm: dm, group: groupPaged.items, groupAll: groupAll, groupPage: groupPaged.page,
+    return { pinned: pinnedPaged.items, pinnedAll: pinnedAll, pinnedPage: pinnedPaged.page, pinnedPages: pinnedPaged.pages,
+             dm: dmPaged.items, dmAll: dmAll, dmPage: dmPaged.page, dmPages: dmPaged.pages,
+             group: groupPaged.items, groupAll: groupAll, groupPage: groupPaged.page,
              groupNodes: nodesPaged.items, groupTree: tree.nodes, pinnedTasks: tree.pinned, elsewhere: tree.elsewhere,
              suppressedIds: tree.suppressed,
              groupPages: groupPaged.pages, team: paged.items, teamAll: teamAll, page: paged.page, pages: paged.pages };
@@ -302,13 +449,26 @@
 
   // --- Project & task chats as a two-level tree ---------------------------------------------------
   // Level 1: chats of active projects (hidden ones left out), busiest first, where a project's activity
-  // is its own chat or its busiest active task chat. Level 2: up to 5 active task chats under each
-  // project (open, in progress, in review, blocked), busiest first; the open chat is always listed.
+  // is its own chat or its busiest active task chat. Level 2: pages of active task chats, with open
+  // questions first and each set ordered by activity.
   // Chats of paused, completed or archived projects and of finished tasks leave the list (counted as
   // `elsewhere`; the Projects tab opens them). A group chat the project list does not place yet stays
   // a top-level row, so nothing disappears before the board has loaded.
-  var ACTIVE_TASK = ['open', 'in_progress', 'in_review', 'blocked'];
+  var ACTIVE_TASK = ['open', 'planning', 'in_progress', 'in_review', 'blocked'];
   var TASKS_SHOWN = 5;
+
+  function preserveScroll(root, update) {
+    const positions = [];
+    for (let node = root; node; node = node.parentElement) {
+      if (node.scrollTop || node.scrollLeft) positions.push([node, node.scrollTop, node.scrollLeft]);
+    }
+    try { return update(); } finally {
+      positions.forEach(([node, top, left]) => {
+        if (node.scrollTop !== top) node.scrollTop = top;
+        if (node.scrollLeft !== left) node.scrollLeft = left;
+      });
+    }
+  }
 
   function projectTree(convs, projects, opts) {
     var o = opts || {};
@@ -325,8 +485,13 @@
     var elsewhere = 0;
     var suppressed = {};      // task chats hidden with their project: never a row, never reached by x or the switcher
     var free = function (c) { return c && !c.pinned && !isHidden(c); };
+    function taskPage(chats, projectId) {
+      var ordered = chats.filter(c => ownerOpenQuestions(c)).concat(chats.filter(c => !ownerOpenQuestions(c)));
+      var page = paginate(ordered, o.taskPages?.[projectId] || 1, max);
+      return { tasks: page.items, tasksAll: ordered, total: chats.length, taskPage: page.page, taskPages: page.pages };
+    }
     function listStandalone(c, project) {
-      nodes.push({ conv: c, project: project, tasks: [], total: 0, more: 0, unread: 0, at: lastAt(c) });
+      nodes.push({ conv: c, project: project, tasks: [], total: 0, unread: 0, at: lastAt(c) });
     }
     (projects || []).forEach(function (p) {
       var pc = p.conversation_id != null ? byId[String(p.conversation_id)] : null;
@@ -337,9 +502,11 @@
         return c ? { task: t, conv: c } : null;
       }).filter(Boolean);
       if (p.access === 'task' && !pc) {
-        var granted = kids.map(function (k) { return k.conv; }).filter(free).sort(byActivity);
-        if (granted.length) nodes.push({ project: p, conv: granted[0], tasks: granted, taskOnly: true,
-          at: lastAt(granted[0]), total: granted.length, more: 0 });
+        var granted = kids.map(k => k.conv).filter(free).sort(byActivity);
+        if (granted.length) {
+          var shared = taskPage(granted, p.id);
+          nodes.push({ ...shared, project: p, conv: granted[0], taskOnly: true, at: lastAt(granted[0]) });
+        }
         return;
       }
       var live = p.status === 'active';
@@ -367,31 +534,26 @@
         if (ownerOpenQuestions(k.conv) || ACTIVE_TASK.indexOf(k.task.status) !== -1) active.push(k.conv); else elsewhere++;
       });
       active.sort(byActivity);
-      var shown = active.filter(function (c, index) { return index < max || ownerOpenQuestions(c); });
-      if (activeId != null && !shown.some(function (c) { return String(c.id) === activeId; })) {
-        var cur = active.filter(function (c) { return String(c.id) === activeId; })[0];
-        if (cur) shown.push(cur);
-      }
+      var page = taskPage(active, p.id);
       var unread = active.reduce(function (n, c) { return n + ownerUnread(c, o.view); }, 0);
       var mentions = active.reduce(function (n, c) { return n + (c.unread_mention_count || 0); }, 0);
       var taskQuestions = active.reduce(function (n, c) { return n + ownerOpenQuestions(c); }, 0);
-      var node = { conv: pc, project: p, tasks: shown, total: active.length, more: active.length - shown.length,
-                   unread: unread, mentions: mentions, taskQuestions: taskQuestions,
+      var node = { ...page, conv: pc, project: p, unread: unread, mentions: mentions, taskQuestions: taskQuestions,
                    at: Math.max(lastAt(pc), active.length ? lastAt(active[0]) : 0) };
       if (pc.pinned) pinned[pc.id] = node; else nodes.push(node);
     });
     group.forEach(function (c) {
       if (placed[c.id] || !free(c)) return;
-      nodes.push({ conv: c, project: null, tasks: [], total: 0, more: 0, unread: 0, at: lastAt(c) });
+      nodes.push({ conv: c, project: null, tasks: [], total: 0, unread: 0, at: lastAt(c) });
     });
     // The open chat stays visible even when its project is paused or its task is done.
     var open = activeId != null ? byId[activeId] : null;
     var listed = function (id) {
-      return nodes.some(function (n) { return String(n.conv.id) === id || n.tasks.some(function (t) { return String(t.id) === id; }); })
-        || Object.keys(pinned).some(function (k) { return pinned[k].tasks.some(function (t) { return String(t.id) === id; }); });
+      return nodes.some(function (n) { return String(n.conv.id) === id || (n.tasksAll || n.tasks).some(function (t) { return String(t.id) === id; }); })
+        || Object.keys(pinned).some(function (k) { return pinned[k].tasksAll.some(function (t) { return String(t.id) === id; }); });
     };
     if (open && free(open) && !suppressed[activeId] && !listed(activeId)) {
-      nodes.push({ conv: open, project: null, tasks: [], total: 0, more: 0, unread: 0, at: lastAt(open), stray: true });
+      nodes.push({ conv: open, project: null, tasks: [], total: 0, unread: 0, at: lastAt(open), stray: true });
       elsewhere = Math.max(0, elsewhere - 1);
     }
     nodes.sort(function (a, b) { return b.at - a.at || b.conv.id - a.conv.id; });
@@ -439,6 +601,8 @@
   function extractMentions(body) {
     var seen = [];
     var s = String(body || '');
+    if (s.indexOf('@') === -1) return seen;
+    if (root.LyraMarkdown) s = root.LyraMarkdown.mentionProse(s);
     var m;
     MENTION_RE.lastIndex = 0;
     while ((m = MENTION_RE.exec(s)) !== null) {
@@ -507,17 +671,22 @@
   function mentionCandidates(members, query, limit, opts) {
     var q = String(query || '').toLowerCase();
     var byId = opts && typeof opts.agentById === 'function' ? opts.agentById : null;
+    var selfId = opts && opts.selfId != null ? opts.selfId : null;
     var resolve = byId ? function (p) { return (p.kind && p.kind !== 'agent') ? p : (byId(p.id) || p); } : null;
-    var scored = [];
-    (members || []).forEach(function (p, i) {
-      var handle = String(p.handle || '').toLowerCase();
-      var name = String(p.display_name || '').toLowerCase();
-      if (!handle) return;
-      var score = !q ? 1 : handle.indexOf(q) === 0 ? 4 : name.indexOf(q) === 0 ? 3
-        : name.split(/\s+/).some(function (w) { return w.indexOf(q) === 0; }) ? 2 : handle.indexOf(q) !== -1 ? 1 : 0;
-      if (score) scored.push({ p: p, s: score, i: i });
-    });
-    scored.sort(function (a, b) {
+    function scoreList(list) {
+      var scored = [];
+      (list || []).forEach(function (p, i) {
+        if (!p || (selfId != null && sameId(p.id, selfId))) return;
+        var handle = String(p.handle || '').toLowerCase();
+        var name = String(p.display_name || '').toLowerCase();
+        if (!handle) return;
+        var score = !q ? 1 : handle.indexOf(q) === 0 ? 4 : name.indexOf(q) === 0 ? 3
+          : name.split(/\s+/).some(function (w) { return w.indexOf(q) === 0; }) ? 2 : handle.indexOf(q) !== -1 ? 1 : 0;
+        if (score) scored.push({ p: p, s: score, i: i });
+      });
+      return scored;
+    }
+    var agentScored = scoreList(members).sort(function (a, b) {
       var diff = b.s - a.s;
       if (diff) return diff;
       if (resolve) {
@@ -526,8 +695,13 @@
       }
       return String(a.p.handle).localeCompare(String(b.p.handle)) || a.i - b.i;
     });
-    // Every member is reachable: a bare "@" lists them all (the list scrolls); 50 is only a safety cap.
-    return scored.slice(0, limit || MENTION_MAX).map(function (x) { return x.p; });
+    var humanScored = scoreList(opts && opts.humans).sort(function (a, b) {
+      var diff = b.s - a.s;
+      if (diff) return diff;
+      return byName(a.p, b.p) || a.i - b.i;
+    });
+    // Agents appear first sorted by load, followed by permitted human members with role pills.
+    return agentScored.concat(humanScored).slice(0, limit || MENTION_MAX).map(function (x) { return x.p; });
   }
 
   // Replaces the typed "@par" with "@parsa " and puts the caret after the space.
@@ -538,29 +712,46 @@
     return { text: s.slice(0, q.start) + insert + next, caret: q.start + insert.length };
   }
 
-  // Mirrors messaging._resolve_group_targets for an owner message: mentioned admitted agent
-  // members, else the sender of the replied-to message, else the leader. kind: 'mentions' | 'leader' | 'none'.
-  function groupRoute(body, members, leaderId, replyToHandle) {
+  // Mirrors messaging._resolve_group_targets for an owner/guest message: mentioned admitted agent
+  // members, mentioned visible human members, else the sender of the replied-to message, else the leader.
+  // kind: 'mentions' | 'human_mentions' | 'leader' | 'none'.
+  function groupRoute(body, members, leaderId, replyToHandle, humans) {
     var agents = (members || []).filter(function (m) {
       return m.kind === 'agent' && (m.status == null || m.status === 'admitted');
     });
     var byHandle = Object.create(null);
     agents.forEach(function (a) { if (a.handle) byHandle[String(a.handle).toLowerCase()] = a; });
+    var humanByHandle = Object.create(null);
+    (humans || []).forEach(function (h) {
+      if (h && h.handle) humanByHandle[String(h.handle).toLowerCase()] = h;
+    });
     var mentions = extractMentions(body);
     var targets = [];
+    var humanTargets = [];
     var unknown = [];
     mentions.forEach(function (h) {
       var a = byHandle[h];
-      if (a && targets.indexOf(a) === -1) targets.push(a);
-      else if (!a) unknown.push(h);
+      if (a) {
+        if (targets.indexOf(a) === -1) targets.push(a);
+        return;
+      }
+      var hm = humanByHandle[h];
+      if (hm) {
+        if (humanTargets.indexOf(hm) === -1) humanTargets.push(hm);
+        return;
+      }
+      if (unknown.indexOf(h) === -1) unknown.push(h);
     });
     var leader = agents.filter(function (a) { return a.id === leaderId; })[0] || null;
-    if (mentions.length) return { kind: targets.length ? 'mentions' : 'none', targets: targets, unknown: unknown, leader: leader };
+    if (mentions.length) {
+      var kind = targets.length ? 'mentions' : (humanTargets.length ? 'human_mentions' : 'none');
+      return { kind: kind, targets: targets, humanTargets: humanTargets, unknown: unknown, leader: leader };
+    }
     if (replyToHandle) {
       var rt = byHandle[String(replyToHandle).toLowerCase()];
-      if (rt) return { kind: 'mentions', targets: [rt], unknown: [], leader: leader, viaReply: true };
+      if (rt) return { kind: 'mentions', targets: [rt], humanTargets: [], unknown: [], leader: leader, viaReply: true };
     }
-    return { kind: leader ? 'leader' : 'none', targets: leader ? [leader] : [], unknown: [], leader: leader };
+    return { kind: leader ? 'leader' : 'none', targets: leader ? [leader] : [], humanTargets: [], unknown: [], leader: leader };
   }
 
   function deliveryBadges(deliveries) {
@@ -599,18 +790,18 @@
       && policy.some(function (v) { return v.replace(/^@/, '').toLowerCase() === person.handle.toLowerCase(); });
   }
 
-  function firstQuestionReply(msg, msgs, ownerId, spec, readAnswers, cardIndex) {
+  function firstQuestionReply(msg, msgs, ownerId, spec, readAnswers, cardIndex, legacyCutoff) {
     if (!msg || msg.id == null) return null;
     var first = null;
     var candidates = msgs || [];
     var known = msg.question_replies && msg.question_replies[cardIndex];
-    if (known) candidates = [known];
+    if (known && known.state !== 'cancelled') candidates = [known];
     candidates.forEach(function (reply) {
-      if (!reply || !reply.reply_to || reply.reply_to.id !== msg.id || reply.id <= msg.id) return;
+      if (!reply || reply.state === 'cancelled' || !reply.reply_to || reply.reply_to.id !== msg.id || reply.id <= msg.id) return;
       if (cardIndex != null && reply.closed_card_indices && reply.closed_card_indices.indexOf(cardIndex) < 0) return;
       if (first && reply.id >= first.reply.id) return;
       if (!canAnswerQuestions(spec, reply.sender, ownerId)) return;
-      var shown = spec && readAnswers(spec, reply.body);
+      var shown = spec && readAnswers(spec, reply.body, reply.id, legacyCutoff);
       if (!spec || shown) first = { reply: reply, shown: shown };
     });
     return first;
@@ -810,16 +1001,23 @@
   }
 
   // The effort to show for a model: the wanted one if the model supports it, else its default, else
-  // its first; null when the model has no effort options.
+  // its first non-Off effort (so a model-only switch never silently turns thinking off), else its
+  // first; null when the model has no effort options.
   function pickEffort(model, wanted) {
     if (!model || !model.efforts.length) return null;
-    if (wanted != null && model.efforts.indexOf(wanted) !== -1) return wanted;
-    if (model.default_effort) return model.default_effort;
-    return model.efforts[0];
+    if (model.efforts.indexOf(wanted) !== -1) return wanted;
+    var key = str(wanted);
+    if (key) {
+      var folded = key.toLowerCase();
+      var match = model.efforts.find(function (effort) { return effort.toLowerCase() === folded; });
+      if (match) return match;
+    }
+    return model.default_effort
+      || model.efforts.find(function (effort) { return effort.toLowerCase() !== 'off'; })
+      || model.efforts[0];
   }
 
-  // What the selectors show: the owner's unsaved draft if it still fits the catalog, else the pending
-  // or confirmed request, else what the agent reports it runs, else the first model.
+  // Use the first catalog match from the draft, pending request, runtime report or applied request.
   function modelSelection(agent, draft) {
     var cat = modelCatalog(agent);
     if (!cat || !cat.models.length) return { model: null, effort: null };
@@ -827,35 +1025,74 @@
     var st = (agent && agent.presence && agent.presence.status) || {};
     var tries = [];
     if (draft && draft.model) tries.push([draft.model, draft.effort]);
-    if (cfg && MODEL_PENDING.indexOf(cfg.status) !== -1) tries.push([cfg.desired_model, cfg.desired_effort]);
-    if (cfg && cfg.status === 'applied') tries.push([cfg.applied_model || cfg.desired_model, cfg.applied_effort || cfg.desired_effort]);
-    tries.push([st.model, st.effort]);
+    if (cfg && MODEL_PENDING.indexOf(cfg.status) !== -1) tries.push([cfg.desired_model, cfg.desired_effort || str(st.effort)]);
     for (var i = 0; i < tries.length; i++) {
       var m = findModel(cat, tries[i][0]);
       if (m) return { model: m.id, effort: pickEffort(m, tries[i][1]) };
     }
-    var first = cat.models[0];
-    return { model: first.id, effort: pickEffort(first, null) };
+    var live = findModel(cat, str(st.model));
+    var applied = cfg && cfg.status === 'applied' ? findModel(cat, cfg.applied_model || cfg.desired_model) : null;
+    var model = live || applied || cat.models[0];
+    var effort = live && str(st.effort);
+    if (!effort && model === applied) effort = cfg.applied_effort !== undefined ? cfg.applied_effort : cfg.desired_effort;
+    return { model: model.id, effort: pickEffort(model, effort) };
+  }
+
+  // The agent's actual baseline model and effort, keeping an explicitly confirmed null effort
+  // distinct from the suggested default shown in the Effort selector so Apply stays enabled.
+  function modelBaseline(agent) {
+    var cat = modelCatalog(agent);
+    if (!cat || !cat.models.length) return { model: null, effort: null };
+    var cfg = (agent && agent.model_config) || null;
+    var st = (agent && agent.presence && agent.presence.status) || {};
+    if (cfg && MODEL_PENDING.indexOf(cfg.status) !== -1) {
+      var pm = findModel(cat, cfg.desired_model);
+      if (pm) return { model: pm.id, effort: pickEffort(pm, cfg.desired_effort || str(st.effort)) };
+    }
+    var live = findModel(cat, str(st.model));
+    var applied = cfg && cfg.status === 'applied' ? findModel(cat, cfg.applied_model || cfg.desired_model) : null;
+    var model = live || applied || cat.models[0];
+    var effort = live && str(st.effort);
+    if (!effort && model === applied) {
+      if (cfg.applied_effort === null) return { model: model.id, effort: null };
+      effort = cfg.applied_effort !== undefined ? cfg.applied_effort : cfg.desired_effort;
+    } else if (!effort && cfg && cfg.confirmed_effort === null && findModel(cat, cfg.confirmed_model) === model
+        && live && Object.prototype.hasOwnProperty.call(st, 'effort') && st.effort === null) {
+      return { model: model.id, effort: null };
+    }
+    return { model: model.id, effort: pickEffort(model, effort) };
   }
 
   // True when the chosen model or effort differs from the agent's current baseline.
   function modelChanged(agent, draft) {
-    var base = modelSelection(agent, null);
+    var base = modelBaseline(agent);
     if (!base.model) return false;
     var sel = modelSelection(agent, draft);
     return sel.model !== base.model || sel.effort !== base.effort;
   }
 
   // The status line for a model change request (null when there is none).
-  function modelStatus(config, catalog) {
+  function modelStatus(config, catalog, reported) {
     var c = config || null;
     if (!c || !MODEL_STATUS[c.status]) return null;
     var meta = MODEL_STATUS[c.status];
     var name = function (id) { var m = findModel(catalog, id); return m ? m.label : id; };
     var pair = function (m, e) { return m ? name(m) + (e ? ' (' + e + ')' : '') : (e ? 'effort ' + e : ''); };
-    var detail = c.status === 'applied' ? pair(c.applied_model || c.desired_model, c.applied_effort || c.desired_effort)
-      : c.status === 'failed' ? (str(c.error) || 'The connector could not switch.')
-      : pair(c.desired_model, c.desired_effort);
+    var detail;
+    if (c.status === 'applied') {
+      var model = c.applied_model || c.desired_model;
+      var effort = c.applied_effort !== undefined ? c.applied_effort : c.desired_effort;
+      var reportedModel = reported && str(reported.model);
+      if (reportedModel) {
+        var live = findModel(catalog, reportedModel), applied = findModel(catalog, model);
+        if (!live || !applied || live.id !== applied.id) return null;
+        var reportedEffort = str(reported.effort);
+        if (reportedEffort && effort && reportedEffort.toLowerCase() !== effort.toLowerCase()) return null;
+      }
+      detail = pair(model, effort);
+    } else {
+      detail = c.status === 'failed' ? (str(c.error) || 'The connector could not switch.') : pair(c.desired_model, c.desired_effort);
+    }
     return { status: c.status, label: meta.label, tone: meta.tone, detail: detail,
              pending: MODEL_PENDING.indexOf(c.status) !== -1,
              cancellable: c.status === 'queued' || c.status === 'pending_turn_end' };
@@ -867,8 +1104,15 @@
   }
 
   // The body for PUT /api/v1/admin/principals/<id>/model-config.
-  function modelRequest(selection) {
-    return { model: (selection && selection.model) || null, effort: (selection && selection.effort) || null, apply_when: 'turn_end' };
+  // A model-only change omits effort (null) so the server and connector distinguish a model-only
+  // fallback from an explicit effort request.
+  function modelRequest(selection, options) {
+    var modelOnly = !!(options && options.modelOnly);
+    return {
+      model: (selection && selection.model) || null,
+      effort: modelOnly ? null : ((selection && selection.effort) || null),
+      apply_when: 'turn_end',
+    };
   }
 
   // --- Stage 5G: is the soft keyboard covering the page (iOS Safari)? ------------------------------
@@ -910,10 +1154,9 @@
     return appH < KB_MINIMAL ? 'minimal' : appH < KB_COMPACT ? 'compact' : 'full';
   }
 
-  // --- Stage 5H: Senators and role charters --------------------------------------------------------
-  var ROLE_TIERS = ['member', 'senator', 'consul', 'owner'];
-  var ROLE_LABELS = { member: 'Member', senator: 'Senator', consul: 'Consul', owner: 'Owner' };
-  var POLICY_MAX = 32768;
+  // --- Stage 5H / Task #175 / Task #184: Senators and unified Senator Memory -----------------------
+  var ROLE_TIERS = ['senator'];
+  var ROLE_LABELS = { senator: 'Senator' };
 
   function isTier(role) { return typeof role === 'string' && Object.prototype.hasOwnProperty.call(ROLE_LABELS, role); }
   function tierLabel(role) { return isTier(role) ? ROLE_LABELS[role] : ''; }
@@ -926,51 +1169,8 @@
     return null;
   }
 
-  // role_policies as a list or a map keyed by tier -> one entry per tier, in ladder order, with empty
-  // text for a tier the Owner has not written yet (nothing is ever filled in for them).
-  function rolePolicies(raw) {
-    var byRole = {};
-    var list = Array.isArray(raw) ? raw
-      : raw && typeof raw === 'object' ? Object.keys(raw).map(function (k) { return Object.assign({ role: k }, raw[k]); }) : [];
-    list.forEach(function (p) { if (p && isTier(p.role)) byRole[p.role] = p; });
-    return ROLE_TIERS.map(function (role) {
-      var p = byRole[role] || {};
-      return { role: role, label: ROLE_LABELS[role],
-               info: typeof p.info === 'string' ? p.info : '', charter: typeof p.charter === 'string' ? p.charter : '',
-               updated_at: p.updated_at || null,
-               updated_by: p.updated_by && typeof p.updated_by === 'object' ? p.updated_by : null,
-               updated_by_principal_id: p.updated_by_principal_id != null ? p.updated_by_principal_id
-                 : p.updated_by && p.updated_by.id != null ? p.updated_by.id : null };
-    });
-  }
-
   // Code points, like Python's len(): an emoji counts once, not as two UTF-16 units.
   function textLength(s) { return Array.from(String(s == null ? '' : s)).length; }
-
-  function policyProblem(info, charter) {
-    var parts = [['Info', info], ['Charter', charter]];
-    for (var i = 0; i < parts.length; i++) {
-      var n = textLength(parts[i][1] || '');
-      if (n > POLICY_MAX) return parts[i][0] + ' is too long (' + n + ' of ' + POLICY_MAX + ' characters).';
-    }
-    return '';
-  }
-
-  function policyDirty(draft, saved) {
-    var d = draft || {}; var s = saved || {};
-    return (d.info || '') !== (s.info || '') || (d.charter || '') !== (s.charter || '');
-  }
-
-  // A live update while the Owner edits one tier: an untouched draft follows the new text; an edited
-  // one is kept, and stale says the saved text changed elsewhere since the edit began.
-  function policySync(draft, base, incoming) {
-    var inc = incoming || {};
-    if (!policyDirty(draft, base)) {
-      return { draft: { info: inc.info || '', charter: inc.charter || '' }, base: inc, stale: false };
-    }
-    var moved = (inc.updated_at || null) !== ((base || {}).updated_at || null) || !!policyDirty(inc, base);
-    return { draft: draft, base: base, stale: moved };
-  }
 
   function byName(a, b) {
     var x = String(a.display_name || a.handle || '').toLowerCase();
@@ -994,9 +1194,16 @@
     return (agents || []).filter(function (a) { return a && a.status === 'admitted' && !a.role; }).slice().sort(byName);
   }
 
-  function readOnlyNote(conv) {
+  function readOnlyNote(conv, viewerId) {
     if (!conv) return '';
     if (conv.kind === 'agent_agent') return 'Agent-to-agent conversation: read-only for the owner.';
+    if (conv.kind === 'human_dm' && conv.read_only) {
+      var peer = humanDmPeer(conv, viewerId);
+      var name = (peer && (peer.display_name || peer.handle)) || 'this person';
+      if (conv.read_only_reason === 'no_shared_scope') return 'You no longer share a project with ' + name + '.';
+      if (conv.read_only_reason === 'recipient_inactive') return name + "'s account is inactive. History is preserved.";
+      return 'Read only: you can no longer message ' + name + '.';
+    }
     if (conv.read_only) return 'Read only: you are not a member of this conversation.';
     return '';
   }
@@ -1655,14 +1862,9 @@
     viewportState: viewportState,
     keyboardFit: keyboardFit,
     ROLE_TIERS: ROLE_TIERS,
-    POLICY_MAX: POLICY_MAX,
     textLength: textLength,
     roleTag: roleTag,
     tierLabel: tierLabel,
-    rolePolicies: rolePolicies,
-    policyProblem: policyProblem,
-    policyDirty: policyDirty,
-    policySync: policySync,
     senatorRoster: senatorRoster,
     senatorCandidates: senatorCandidates,
     readOnlyNote: readOnlyNote,
@@ -1725,9 +1927,13 @@
     reactionProbeQuery: reactionProbeQuery,
     TEAM_PAGE_SIZE: TEAM_PAGE_SIZE,
     GROUP_PAGE_SIZE: GROUP_PAGE_SIZE,
+    LIST_PAGE_SIZE: LIST_PAGE_SIZE,
+    DM_PAGE_SIZE: DM_PAGE_SIZE,
     SERVER_STATUSES: SERVER_STATUSES.slice(),
     SERVER_KINDS: SERVER_KINDS.slice(),
     isGroup: isGroup,
+    isHumanDm: isHumanDm,
+    humanDmPeer: humanDmPeer,
     groupContext: groupContext,
     extractMentions: extractMentions,
     mentionQuery: mentionQuery,
@@ -1745,6 +1951,8 @@
     filterServers: filterServers,
     serverCounts: serverCounts,
     serverErrors: serverErrors,
+    isLocalPool: isLocalPool,
+    providerPoolCountText: providerPoolCountText,
     isShortWindow: isShortWindow,
     remainingOf: remainingOf,
     remClass: remClass,
@@ -1765,8 +1973,15 @@
     nextNeedsKey: nextNeedsKey,
     newQuestionItems: newQuestionItems,
     paginate: paginate,
+    pageForIndex: pageForIndex,
+    pageRangeText: pageRangeText,
+    buildListPager: buildListPager,
+    restoreListPagerFocus: restoreListPagerFocus,
+    syncListPager: syncListPager,
+    pagerSlots: pagerSlots,
     convGroups: convGroups,
     projectTree: projectTree,
+    preserveScroll: preserveScroll,
     projectOfTaskConv: projectOfTaskConv,
     ACTIVE_TASK: ACTIVE_TASK,
     TASKS_SHOWN: TASKS_SHOWN,

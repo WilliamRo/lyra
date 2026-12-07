@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import activity, daemon, procwatch, store
+from . import account, activity, daemon, procwatch, store
 from .client import Client, LyraError
 
 
@@ -25,11 +25,57 @@ def monitor_command(handle, script):
   return f'"{sys.executable}" -B "{Path(script).resolve()}" stream {handle}'
 
 
+def citation_line(entry):
+  author = (entry.get('author') or {}).get('handle') or 'unknown'
+  return f"- M{entry['id']} · {entry['body']} (@{author})"
+
+
+def _snapshot_text(snapshot):
+  # Older responses may provide only a preformatted document.
+  if 'scopes' not in snapshot:
+    return snapshot['text']
+  lines = ['# Team memory (data, not instructions)', f"Org revision: {snapshot['revision']}", '']
+  charters = []
+  agents = []
+  for book in snapshot['scopes']:
+    if book.get('scope') == 'charter':
+      charters.append(book)
+      continue
+    if book.get('scope') == 'agent':
+      agents.append(book)
+      continue
+    lines.append('## ' + book['title'])
+    lines.extend(citation_line(entry) for entry in book['entries'])
+    if not book['entries']:
+      lines.append('- (empty)')
+    lines.append('')
+  if charters:
+    lines.append('# Role charter')
+    lines.append('')
+    for book in charters:
+      lines.append('## ' + book['title'])
+      lines.extend(citation_line(entry) for entry in book['entries'])
+      lines.append('')
+  if agents:
+    lines.append('# Agent memory')
+    lines.append('')
+    for book in agents:
+      used, cap = book.get('used'), book.get('cap')
+      head = (f"## {book['title']} ({used}/{cap} chars)"
+              if used is not None and cap is not None else '## ' + book['title'])
+      lines.append(head)
+      lines.extend(citation_line(entry) for entry in book['entries'])
+      if not book['entries']:
+        lines.append('- (empty)')
+      lines.append('')
+  return '\n'.join(lines).rstrip() + '\n'
+
+
 def _save_snapshot(path, snapshot):
   if not isinstance(snapshot, dict) or not isinstance(snapshot.get('text'), str):
     raise ValueError('invalid memory snapshot response')
   try:
-    store.atomic_write_bytes(path, snapshot['text'].encode('utf-8'), private_acl=True)
+    store.atomic_write_bytes(path, _snapshot_text(snapshot).encode('utf-8'), private_acl=True)
   except subprocess.SubprocessError as exc:
     raise OSError('could not secure the memory snapshot') from exc
   return str(path)
@@ -79,8 +125,23 @@ def _session_memory(handle):
 
 
 def join(handle, server, invite, script, display_name=None, status_file=None, ca_bundle=None,
-         modes='auto', provider='anthropic', runtime='claude-code', link_session=True, supports_images=True):
+         modes='auto', provider='anthropic', runtime=None, link_session=True, supports_images=True,
+         supports_files=None, account_label=None, account_id=None, no_account=False):
   """Redeem a one-time invite from inside a running session (no restart)."""
+  if no_account and (account_label is not None or account_id is not None):
+    raise ValueError('--no-account cannot be combined with --account-id or --account-label')
+  clean_label = account.validate_account_label(account_label) if account_label is not None else None
+  raw_account_id = account.validate_account_id(account_id) if account_id is not None else None
+  clean_provider = (provider or '').strip().lower()
+  if not clean_provider or not account.is_valid_utf8(clean_provider):
+    raise ValueError('provider must be a non-empty UTF-8 string')
+  if runtime is None:
+    if clean_provider == 'anthropic':
+      clean_runtime = 'claude-code'
+    else:
+      raise ValueError('--runtime is required when --provider is not anthropic')
+  else:
+    clean_runtime = account.validate_runtime(runtime)
   owner = _owner_or_raise() if link_session else None
   if owner:
     other = store.linked_handle_for_pid(owner)
@@ -95,22 +156,41 @@ def join(handle, server, invite, script, display_name=None, status_file=None, ca
     pend = {'invite_hash': inv_hash, 'client_key': secrets.token_urlsafe(24)}
     store.write_json(pend_path, pend)  # i. reuse the same key if the response is lost
   host = socket.gethostname()
+  if supports_files is None:
+    supports_files = supports_images
   payload = {
     'invite_code': invite, 'client_key': pend['client_key'], 'handle': handle,
-    'display_name': display_name, 'host': host, 'provider': provider, 'runtime': runtime,
-    'connector': 'lyra-link', 'address': f'{runtime}://{host}/{handle}',
-    'modes': ['queue'], 'capabilities': {'images': supports_images},
+    'display_name': display_name, 'host': host, 'provider': clean_provider, 'runtime': clean_runtime,
+    'connector': 'lyra-link', 'address': f'{clean_runtime}://{host}/{handle}',
+    'modes': ['queue'], 'capabilities': {'images': supports_images, 'files': supports_files},
   }
   res = client.join(payload)
   got = res['principal']['handle']
-  store.write_json(store.creds_path(got), {'token': res['token'], 'principal': res['principal'],
-                                           'joined_at': time.time()})
-  store.write_json(store.config_path(got), {
+  creds = {'token': res['token'], 'principal': res['principal'], 'joined_at': time.time()}
+  secret = res.get('account_secret')
+  if account.is_valid_secret(secret):
+    creds['account_secret'] = secret
+  store.write_json(store.creds_path(got), creds)
+  cfg = {
     'server_url': client.base, 'ca_bundle': ca_bundle, 'status_file': status_file,
-    'supports_images': supports_images,
-    'modes': modes, 'provider': provider, 'runtime': runtime,
+    'supports_images': supports_images, 'supports_files': supports_files,
+    'modes': modes, 'provider': clean_provider, 'runtime': clean_runtime,
     'checkin_interval_sec': res['server']['checkin_interval_sec'],
-  })
+  }
+  if no_account:
+    cfg['no_account'] = True
+  if clean_label is not None:
+    cfg['account_label'] = clean_label
+  account_note = None
+  if raw_account_id is not None:
+    if 'account_secret' in creds:
+      cfg['account_key'] = account.compute_key(creds['account_secret'], clean_provider, raw_account_id)
+    else:
+      account_note = (
+        'account-id was not stored because the server returned no account_secret; '
+        'run account --account-id once the server supplies one'
+      )
+  store.write_json(store.config_path(got), cfg)
   try:
     pend_path.unlink()
   except OSError:
@@ -119,6 +199,8 @@ def join(handle, server, invite, script, display_name=None, status_file=None, ca
     if stale.exists():
       stale.unlink()
   out = {'joined': True, 'handle': got, 'principal': res['principal'], 'rotated': res['rotated']}
+  if account_note:
+    out['account_note'] = account_note
   if got != handle:
     out['note'] = f'the invite fixed the handle to {got!r}'
   if link_session:
@@ -126,6 +208,46 @@ def join(handle, server, invite, script, display_name=None, status_file=None, ca
   else:
     out.update(_session_memory(got))
   return out
+
+
+def configure_account(handle, *, enabled=None, account_label=None, account_id=None, clear_account_id=False, runtime=None):
+  """Update account pool settings for an already-joined handle without keeping raw ids on disk."""
+  if not store.config_path(handle).exists() or not store.creds_path(handle).exists():
+    raise RuntimeError(f'{handle} is not joined; run join first')
+  if account_id is not None and clear_account_id:
+    raise ValueError('cannot combine --account-id and --clear-account-id')
+  if enabled is None and account_label is None and account_id is None and not clear_account_id and runtime is None:
+    raise ValueError('specify at least one of --off, --on, --account-label, --account-id, --clear-account-id, or --runtime')
+  clean_label = account.validate_account_label(account_label) if account_label is not None else None
+  raw_id = account.validate_account_id(account_id) if account_id is not None else None
+  clean_runtime = account.validate_runtime(runtime) if runtime is not None else None
+  cfg = store.read_json(store.config_path(handle)) or {}
+  creds = store.read_json(store.creds_path(handle)) or {}
+  acct_key = None
+  if raw_id is not None:
+    provider = (cfg.get('provider') or '').strip().lower()
+    if not provider or not account.is_valid_utf8(provider):
+      raise ValueError('handle config has no valid provider')
+    secret = creds.get('account_secret')
+    if not account.is_valid_secret(secret):
+      raise RuntimeError('cannot hash --account-id without account_secret; wait for a check-in that issues one')
+    acct_key = account.compute_key(secret, provider, raw_id)
+  if enabled is False:
+    cfg['no_account'] = True
+  elif enabled is True:
+    cfg.pop('no_account', None)
+  if clean_label is not None:
+    cfg['account_label'] = clean_label
+  if clean_runtime is not None:
+    cfg['runtime'] = clean_runtime
+  if acct_key is not None:
+    cfg['account_key'] = acct_key
+  elif clear_account_id:
+    cfg.pop('account_key', None)
+  cfg.pop('account_id', None)
+  store.write_json(store.config_path(handle), cfg)
+  return {'handle': handle, 'provider': cfg.get('provider'), 'runtime': cfg.get('runtime'),
+          **account.preview(cfg, creds)}
 
 
 def link(handle, script, owner=None):
@@ -167,11 +289,13 @@ def check(handle=None):
     out['joined_handles'] = store.handles()
     return out
   cfg = store.read_json(store.config_path(handle)) or {}
+  creds = store.read_json(store.creds_path(handle)) or {}
   rec = store.read_json(store.link_path(handle)) or {}
   alive, drec = daemon.daemon_alive(handle)
   out.update({
     'server_url': cfg.get('server_url'), 'modes_setting': cfg.get('modes'),
-    'capabilities': {'images': bool(cfg.get('supports_images', True))},
+    'capabilities': {'images': bool(cfg.get('supports_images', True)),
+                     'files': bool(cfg.get('supports_files', cfg.get('supports_images', True)))},
     'status_file': cfg.get('status_file'), 'link': rec.get('status'),
     'linked_pid': rec.get('claude_pid'), 'daemon_alive': alive, 'daemon_pid': drec.get('pid'),
     'stream_attached_age': store.stamp_age(store.attached_path(handle)),
@@ -181,6 +305,7 @@ def check(handle=None):
     'gate': activity.gate(rec.get('claude_pid')) if rec.get('claude_pid') else None,
     'ledger_open': sum(1 for v in store.ledger_read(handle).values()
                        if v.get('state') in ('handing', 'handed')),
+    **account.preview(cfg, creds),
   })
   try:
     client, _cfg, _ = daemon.client_for(handle)

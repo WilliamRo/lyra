@@ -1,0 +1,5 @@
+URL: https://publicsuffix.org/list/public_suffix_list.dat
+Version: 2026-12-04_14-00-15_UTC
+SHA-256: e9de58df2a953240db833fd0a7d7c173ac75e5b3c09a69e93cd85ca0b76eeb2c
+Vendored form: the MPL 2.0 header plus every rule line, with all other comment lines removed (the upstream submitter e-mail addresses trip the shared remote's content policy). The rule set is identical to upstream.
+Vendored SHA-256: b43d13c3d21dea3281c8ec802446985322f6a2d875c222084c1181431d0a1ab3

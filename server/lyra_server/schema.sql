@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS pools (
   id INTEGER PRIMARY KEY,
   provider TEXT NOT NULL,
   label TEXT NOT NULL,
+  name TEXT,
   account_label TEXT,
   subscription TEXT,
   notes TEXT,
@@ -35,7 +36,8 @@ CREATE TABLE IF NOT EXISTS pools (
   usage TEXT,
   reported_at REAL,
   created_at REAL NOT NULL,
-  UNIQUE (provider, label)
+  account_key TEXT,
+  created_by INTEGER
 );
 
 -- Durable identities; conversations attach here, never to credentials.
@@ -50,6 +52,8 @@ CREATE TABLE IF NOT EXISTS principals (
   role TEXT,                       -- NULL | senator | consul (at most two active Consuls: Task #36)
   consul_since REAL,               -- when the current Consul term began (orders Co-Consuls); NULL otherwise
   pool_id INTEGER,
+  pool_since REAL,
+  pool_account_key TEXT,
   hold_reason TEXT,
   hold_since REAL,
   created_at REAL NOT NULL,
@@ -195,6 +199,7 @@ CREATE TABLE IF NOT EXISTS messages (
   recipient_id INTEGER NOT NULL,
   body TEXT NOT NULL,
   reply_to_id INTEGER,
+  comment_thread_id INTEGER REFERENCES comment_threads(id),
   mode TEXT NOT NULL,              -- queue | jump
   priority INTEGER NOT NULL,
   state TEXT NOT NULL,             -- waiting | delivered | unconfirmed | failed
@@ -338,6 +343,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   completed_at REAL,
   blocked_reason TEXT,
   active_worker_principal_id INTEGER REFERENCES principals(id),   -- v9: who is working on it right now
+  origin_message_id INTEGER REFERENCES messages(id),            -- v26: optional initiating message anchor
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL
 );
@@ -360,9 +366,17 @@ CREATE TABLE IF NOT EXISTS task_history (
   actor_principal_id INTEGER REFERENCES principals(id),
   created_at REAL NOT NULL,
   worker_ids TEXT,               -- v9: JSON list of who did the work; NULL (older rows) means the poster
-  handoff TEXT                   -- v9: JSON {"from": id|null, "to": id|null} when the save changed the active worker
+  handoff TEXT,                  -- v9: JSON {"from": id|null, "to": id|null} when the save changed the active worker
+  stage TEXT,                    -- v26: request|spec|kickoff|build|review|rework|qa|release|blocked|note
+  verdict TEXT,                  -- v26: approved|changes_requested|passed|failed|shipped|rolled_back|blocked|unblocked|cancelled
+  source_message_id INTEGER REFERENCES messages(id),
+  artifact_refs TEXT,            -- v26: bounded JSON {commit, branch, tag, attachment_ids}
+  visibility TEXT NOT NULL DEFAULT 'shared' CHECK (visibility IN ('shared', 'internal')),
+  idempotency_key TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_task_history_task ON task_history(task_id, id);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_task_history_idem
+  ON task_history(task_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS host_aliases (
   host TEXT PRIMARY KEY,
   display_name TEXT NOT NULL,
@@ -376,12 +390,28 @@ CREATE TABLE IF NOT EXISTS agent_controls (
   notes TEXT,
   updated_at REAL NOT NULL
 );
+-- v21: latest manual or automatic context compaction.
+CREATE TABLE IF NOT EXISTS agent_compact (
+  principal_id INTEGER PRIMARY KEY REFERENCES principals(id),
+  request_id TEXT NOT NULL UNIQUE,
+  origin TEXT NOT NULL CHECK (origin IN ('manual','auto')),
+  status TEXT NOT NULL CHECK (status IN ('queued','pending_turn_end','applying','applied','failed','cancelled')),
+  error TEXT,
+  requested_by_principal_id INTEGER REFERENCES principals(id),
+  requested_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  acked_at REAL,
+  before_pct REAL CHECK (before_pct BETWEEN 0 AND 100),
+  after_pct REAL CHECK (after_pct BETWEEN 0 AND 100)
+);
+
 -- v7: the owner's desired model/effort for one agent, applied by its connector at turn end.
 CREATE TABLE IF NOT EXISTS agent_model_config (
   principal_id INTEGER PRIMARY KEY REFERENCES principals(id),
   request_id TEXT,
   desired_model TEXT,
   desired_effort TEXT,
+  implicit_effort_request_id TEXT,
   apply_when TEXT,                 -- turn_end
   status TEXT,                     -- queued | pending_turn_end | applying | applied | failed | cancelled
   error TEXT,
@@ -413,11 +443,13 @@ CREATE TABLE IF NOT EXISTS infra_nodes (
   updated_at REAL NOT NULL
 );
 
--- Shared team memory (Task #72, schema v17): the org notebook and one per project.
+-- Shared team & personal memory (Task #72 v17, Role charters Task #175 v24,
+-- SPQR/Senator consolidation + Personal Agent Memory & Diary Task #184 v28).
 CREATE TABLE IF NOT EXISTS memories (
   id INTEGER PRIMARY KEY,
-  scope TEXT NOT NULL CHECK (scope IN ('org','project')),
-  scope_id INTEGER,                -- the project id, or NULL for the org notebook
+  scope TEXT NOT NULL CHECK (scope IN ('org','project','charter','agent')),
+  scope_id INTEGER,                -- the project id, the agent principal_id, or NULL for org / charter
+  tier TEXT CHECK (tier IN ('senator')),
   body TEXT NOT NULL,
   author_id INTEGER NOT NULL REFERENCES principals(id),
   updated_by_id INTEGER REFERENCES principals(id),
@@ -425,9 +457,39 @@ CREATE TABLE IF NOT EXISTS memories (
   version INTEGER NOT NULL DEFAULT 1,
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL,
-  CHECK ((scope = 'org' AND scope_id IS NULL) OR (scope = 'project' AND scope_id IS NOT NULL))
+  CHECK (
+    (scope = 'org' AND scope_id IS NULL AND tier IS NULL)
+    OR (scope = 'project' AND scope_id IS NOT NULL AND tier IS NULL)
+    OR (scope = 'charter' AND scope_id IS NULL AND tier = 'senator')
+    OR (scope = 'agent' AND scope_id IS NOT NULL AND tier IS NULL AND status = 'active')
+  )
 );
-CREATE INDEX IF NOT EXISTS ix_memories_scope ON memories(scope, scope_id, status, id);
+CREATE INDEX IF NOT EXISTS ix_memories_scope ON memories(scope, scope_id, tier, status, id);
+
+CREATE TABLE IF NOT EXISTS charter_revisions (
+  tier TEXT PRIMARY KEY CHECK (tier IN ('senator')),
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0)
+);
+INSERT OR IGNORE INTO charter_revisions(tier, revision) VALUES ('senator', 0);
+
+CREATE TABLE IF NOT EXISTS agent_memory_revisions (
+  principal_id INTEGER PRIMARY KEY REFERENCES principals(id) ON DELETE CASCADE,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0)
+);
+
+CREATE TABLE IF NOT EXISTS agent_diary (
+  id INTEGER PRIMARY KEY,
+  principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  body TEXT NOT NULL,
+  tags TEXT NOT NULL DEFAULT '[]',
+  task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+  message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_agent_diary_principal_created
+  ON agent_diary(principal_id, created_at DESC, id DESC);
 
 -- Notebook 0 is the organization. Positive notebook ids are project ids.
 CREATE TABLE IF NOT EXISTS memory_notebooks (
@@ -435,6 +497,15 @@ CREATE TABLE IF NOT EXISTS memory_notebooks (
   revision INTEGER NOT NULL CHECK(revision >= 0)
 );
 INSERT OR IGNORE INTO memory_notebooks(notebook_id, revision) VALUES (0, 0);
+CREATE TABLE IF NOT EXISTS question_withdrawals (
+  message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  card_index INTEGER NOT NULL CHECK(card_index >= 0),
+  after_message_id INTEGER NOT NULL,
+  actor_id INTEGER NOT NULL REFERENCES principals(id),
+  withdrawn_at REAL NOT NULL,
+  PRIMARY KEY(message_id, card_index)
+);
+
 CREATE TABLE IF NOT EXISTS memory_reads (
   principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
   notebook_id INTEGER NOT NULL REFERENCES memory_notebooks(notebook_id) ON DELETE CASCADE,
@@ -442,3 +513,61 @@ CREATE TABLE IF NOT EXISTS memory_reads (
   read_at REAL NOT NULL,
   PRIMARY KEY(principal_id, notebook_id)
 );
+
+-- Task #173: human @mentions in group chats and fast guest co-grant lookups.
+CREATE TABLE IF NOT EXISTS message_mentions (
+  message_id   INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  principal_id INTEGER NOT NULL REFERENCES principals(id),
+  PRIMARY KEY (message_id, principal_id)
+);
+CREATE INDEX IF NOT EXISTS ix_message_mentions_principal ON message_mentions(principal_id, message_id);
+CREATE INDEX IF NOT EXISTS ix_guest_projects_project ON guest_projects(project_id, invite_id);
+CREATE INDEX IF NOT EXISTS ix_guest_tasks_task ON guest_tasks(task_id, invite_id);
+
+-- Task #172: quote-anchored inline comment follow-up threads.
+CREATE TABLE IF NOT EXISTS comment_threads (
+  id INTEGER PRIMARY KEY,
+  conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+  parent_message_id INTEGER NOT NULL REFERENCES messages(id),
+  quote_text TEXT NOT NULL,
+  anchor_kind TEXT NOT NULL DEFAULT 'body' CHECK (anchor_kind IN ('body', 'question_card')),
+  created_by INTEGER NOT NULL REFERENCES principals(id),
+  default_target_id INTEGER REFERENCES principals(id),
+  dismissed_at REAL,
+  dismissed_by INTEGER REFERENCES principals(id),
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_comment_threads_parent ON comment_threads(parent_message_id, id);
+CREATE INDEX IF NOT EXISTS ix_comment_threads_conv ON comment_threads(conversation_id, parent_message_id, id);
+
+-- Task #181: pinned messages per conversation (max 20 enforced in app layer).
+CREATE TABLE IF NOT EXISTS pinned_messages (
+  conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  pinned_by INTEGER NOT NULL REFERENCES principals(id),
+  pinned_at REAL NOT NULL,
+  PRIMARY KEY (conversation_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS ix_pinned_messages_conv
+  ON pinned_messages(conversation_id, pinned_at DESC, message_id DESC);
+CREATE INDEX IF NOT EXISTS ix_pinned_messages_msg
+  ON pinned_messages(message_id);
+CREATE TRIGGER IF NOT EXISTS tr_pinned_messages_msg_delete
+  AFTER DELETE ON messages
+  BEGIN
+    DELETE FROM pinned_messages WHERE message_id = OLD.id;
+  END;
+CREATE TRIGGER IF NOT EXISTS tr_pinned_messages_msg_cancelled
+  AFTER UPDATE OF state ON messages
+  WHEN NEW.state = 'cancelled'
+  BEGIN
+    DELETE FROM pinned_messages WHERE message_id = NEW.id;
+  END;
+CREATE TRIGGER IF NOT EXISTS tr_pinned_messages_msg_redact
+  AFTER UPDATE OF body ON messages
+  WHEN TRIM(NEW.body) = ''
+   AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.message_id = NEW.id)
+  BEGIN
+    DELETE FROM pinned_messages WHERE message_id = NEW.id;
+  END;

@@ -1,0 +1,984 @@
+"""Load host-owned settings and put connector state in the Legatus namespace."""
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+import shutil
+import subprocess
+import sys
+
+from .connector import check_url, store
+from .events import DEFAULT_SHOW_PROGRAM_NAMES
+from .local_pool import check_loopback_url, validate_config as validate_local_pool
+
+
+KIMI_PROVIDERS = frozenset({"kimi", "kimi-code", "moonshot"})
+DEFAULT_LYRA_PROVIDERS = {
+    "agy": "google", "google": "google", "anthropic": "anthropic", "claude": "anthropic", "openai": "openai", "codex": "openai",
+    "grok": "xai", "xai": "xai",
+    "qwen": "qwen", "qwen-code": "qwen", "qwen4": "qwen",
+    "kimi": "moonshot", "kimi-code": "moonshot", "moonshot": "moonshot",
+}
+DEFAULT_PROVIDER_COMMANDS = {
+    "grok": ["grok", "agent", "--no-leader", "--leader-socket", "{session_dir}/leader.sock", "stdio"],
+    "xai": ["grok", "agent", "--no-leader", "--leader-socket", "{session_dir}/leader.sock", "stdio"],
+    "kimi": ["kimi", "acp"],
+    "kimi-code": ["kimi", "acp"],
+    "moonshot": ["kimi", "acp"],
+}
+RESERVED_ENV = frozenset({
+    "LYRA_LEGATUS_STATE_DIR", "LYRA_LEGATUS_CONFIG", "LYRA_LINK_STATE_DIR",
+    "GROK_SESSION_ID", "GROK_AGENT",
+    "KIMI_CODE_SESSION_ID", "KIMI_CODE_WORKSPACE_ID", "KIMI_SESSION_ID", "KIMI_CODE_UPDATE_REEXEC",
+})
+NONINTERACTIVE_GIT_ENV = {
+    "GCM_INTERACTIVE": "never",
+    "GIT_TERMINAL_PROMPT": "0",
+}
+
+
+def noninteractive_git_env(base=None, *, override=True):
+    """Return an env dict with non-interactive Git/GCM vars so background children never pop up prompts."""
+    env = dict(os.environ if base is None else base)
+    if override:
+        drop = {k for k in env if k.upper() in NONINTERACTIVE_GIT_ENV}
+        for k in drop:
+            del env[k]
+        env.update(NONINTERACTIVE_GIT_ENV)
+    else:
+        existing = {k.upper() for k in env}
+        for k, v in NONINTERACTIVE_GIT_ENV.items():
+            if k not in existing:
+                env[k] = v
+    return env
+
+
+def expand_argv(argv, directory):
+    session_dir = str(directory)
+    expanded = []
+    for arg in argv:
+        if "{session_dir}" not in arg:
+            expanded.append(arg)
+        elif arg == "{session_dir}":
+            expanded.append(session_dir)
+        elif arg.startswith(("{session_dir}/", "{session_dir}\\")):
+            expanded.append(str(directory / Path(arg[len("{session_dir}") + 1:])))
+        else:
+            expanded.append(arg.replace("{session_dir}", session_dir))
+    return expanded
+
+
+def is_kimi(cfg_or_provider, lyra_provider=None):
+    """Return True if a session config or provider identity uses the native Kimi adapter."""
+    if isinstance(cfg_or_provider, dict):
+        provider = cfg_or_provider.get("provider")
+        lyra_provider = cfg_or_provider.get("lyra_provider")
+    else:
+        provider = cfg_or_provider
+    return provider in KIMI_PROVIDERS or lyra_provider == "moonshot"
+
+
+def provider_environment(cfg):
+    """Use the same profile and environment precedence for ACP, Codex, and quota subprocesses."""
+    env = noninteractive_git_env()
+    configured = cfg.get("env", {})
+    profile_env = cfg.get("profile_env")
+    if os.name == "nt":
+        configured = {k.upper(): v for k, v in configured.items()}
+        profile_env = profile_env.upper() if profile_env else None
+    if cfg.get("profile_dir") and profile_env:
+        env[profile_env] = str(cfg["profile_dir"])
+    env.update(configured)
+    if cfg.get("provider") in ("agy", "google") or cfg.get("lyra_provider") == "google":
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    if cfg.get("provider") in ("grok", "xai") or cfg.get("lyra_provider") == "xai":
+        env["GROK_DISABLE_AUTOUPDATER"] = "1"
+    if is_kimi(cfg):
+        env["KIMI_CODE_NO_AUTO_UPDATE"] = "1"
+        env["KIMI_CLI_NO_AUTO_UPDATE"] = "1"
+    excluded = RESERVED_ENV
+    if cfg.get("kind") == "codex":
+        excluded = excluded | {"OPENAI_API_KEY", "CODEX_API_KEY"}
+        if cfg.get("profile_dir"):
+            env["CODEX_HOME"] = str(cfg["profile_dir"])
+    elif cfg.get("kind") == "claude":
+        excluded = excluded | {
+            "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_CONFIG_DIR",
+            "CLAUDECODE",
+        }
+        result = {
+            k: v for k, v in env.items()
+            if k.upper() not in excluded and not k.upper().startswith("CLAUDE_CODE_")
+            and k.upper() not in ("CLAUDE_CONFIG_DIR", "DISABLE_UPDATES", "DISABLE_AUTOUPDATER", "DISABLE_AUTO_COMPACT")
+        }
+        if cfg.get("profile_dir"):
+            result["CLAUDE_CONFIG_DIR"] = str(cfg["profile_dir"])
+        result["DISABLE_UPDATES"] = "1"
+        result["DISABLE_AUTOUPDATER"] = "1"
+        result["DISABLE_AUTO_COMPACT"] = "1"
+        return result
+    return {k: v for k, v in env.items() if k.upper() not in excluded}
+
+
+def _reject_kimi_auto_flags(tokens):
+    for tok in tokens:
+        if (tok in ("-y", "--yolo", "--auto")
+                or tok.startswith(("--yolo=", "--auto="))
+                or re.fullmatch(r"-[A-Za-z]*y[A-Za-z]*", tok)):
+            raise ValueError("Kimi auto-approval flags (-y, --yolo, --auto) are forbidden")
+
+
+def kimi_home_dir(cfg):
+    """Resolve the isolated KIMI_CODE_HOME directory for a Kimi session config."""
+    configured = cfg.get("env") or {}
+    if os.name == "nt":
+        configured = {k.upper(): v for k, v in configured.items()}
+    value = configured.get("KIMI_CODE_HOME")
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        path = Path(stripped).expanduser()
+        if not path.is_absolute() and cfg.get("workspace") is not None:
+            path = Path(cfg["workspace"]) / path
+        return path.resolve()
+    profile_env = cfg.get("profile_env")
+    if os.name == "nt" and isinstance(profile_env, str):
+        profile_env = profile_env.upper()
+    if profile_env == "KIMI_CODE_HOME" and cfg.get("profile_dir") is not None:
+        return Path(cfg["profile_dir"]).expanduser().resolve()
+    return None
+
+
+def _parse_kimi_pattern(pattern):
+    if not isinstance(pattern, str):
+        raise ValueError("Kimi config.toml has invalid [permission] rule pattern")
+    trimmed = pattern.strip()
+    if not trimmed:
+        raise ValueError("Kimi config.toml has invalid [permission] rule pattern")
+    open_idx = trimmed.find("(")
+    if open_idx == -1:
+        return trimmed, None
+    if not trimmed.endswith(")"):
+        raise ValueError("Kimi config.toml has invalid [permission] rule pattern")
+    tool_name = trimmed[:open_idx]
+    arg_pattern = trimmed[open_idx + 1:-1]
+    if not tool_name:
+        raise ValueError("Kimi config.toml has invalid [permission] rule pattern")
+    return tool_name, (arg_pattern if arg_pattern else None)
+
+
+def _load_toml(text):
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        try:
+            import tomli as tomllib
+        except ModuleNotFoundError:
+            raise ValueError("Kimi config.toml parsing requires Python 3.11+") from None
+    try:
+        return tomllib.loads(text)
+    except ValueError:
+        raise ValueError("Kimi config.toml is invalid or unreadable") from None
+
+
+def check_kimi_profile(cfg):
+    """Verify Kimi profile config.toml keeps manual mode and gates Write/Edit via ask rules."""
+    home = kimi_home_dir(cfg)
+    if home is None:
+        raise ValueError("Kimi requires an isolated profile_dir (KIMI_CODE_HOME)")
+    if not home.is_dir():
+        raise ValueError("Kimi profile directory missing")
+    resolved_home = home.resolve()
+    cfg_path = resolved_home / "config.toml"
+    try:
+        is_regular = cfg_path.exists() and not cfg_path.is_symlink() and cfg_path.is_file() and cfg_path.resolve() == cfg_path
+    except OSError:
+        is_regular = False
+    if not is_regular:
+        raise ValueError("Kimi config.toml missing or redirected")
+    try:
+        raw_toml = cfg_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise ValueError("Kimi config.toml is invalid or unreadable") from None
+    doc = _load_toml(raw_toml)
+    if not isinstance(doc, dict):
+        raise ValueError("Kimi config.toml is invalid or unreadable")
+    mode = doc.get("default_permission_mode")
+    if mode is not None and mode != "manual":
+        raise ValueError("Kimi config.toml sets default_permission_mode != manual")
+    if doc.get("yolo") not in (None, False) or doc.get("default_yolo") not in (None, False):
+        raise ValueError("Kimi config.toml enables yolo auto-approval")
+    perm = doc.get("permission")
+    if not isinstance(perm, dict):
+        if "permissions" in doc:
+            raise ValueError("Kimi config.toml uses [permissions] (ignored by Kimi 2.9.0); use singular [[permission.ask]] with tool = 'Write' and tool = 'Edit'")
+        raise ValueError("Kimi config.toml missing [permission] ask rules for Write and Edit")
+    if "dangerous_command_guard" in perm and type(perm["dangerous_command_guard"]) is not bool:
+        raise ValueError("Kimi config.toml has invalid [permission] dangerous_command_guard")
+    covered = set()
+    for key, forced_decision in (("rules", None), ("deny", "deny"), ("allow", "allow"), ("ask", "ask")):
+        raw_entries = perm.get(key)
+        if raw_entries is None:
+            continue
+        if not isinstance(raw_entries, list):
+            raise ValueError("Kimi config.toml [permission] rules must be TOML array tables ([[permission.ask]]), not a single table")
+        entries = raw_entries
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError("Kimi config.toml [permission] rules must be TOML tables ([[permission.ask]] tool = 'Write' / 'Edit'), not bare strings")
+            decision = forced_decision if forced_decision is not None else entry.get("decision")
+            if decision not in ("allow", "deny", "ask"):
+                raise ValueError("Kimi config.toml has invalid [permission] rule decision")
+            scope = entry.get("scope", "user")
+            if scope not in ("turn-override", "session-runtime", "project", "user"):
+                raise ValueError("Kimi config.toml has invalid [permission] rule scope")
+            reason = entry.get("reason")
+            if reason is not None and not isinstance(reason, str):
+                raise ValueError("Kimi config.toml has invalid [permission] rule reason")
+            tool = entry.get("tool")
+            match = entry.get("match")
+            pattern = entry.get("pattern")
+            if tool is not None:
+                if not isinstance(tool, str):
+                    raise ValueError("Kimi config.toml has invalid [permission] rule pattern")
+                if match is not None and not isinstance(match, str):
+                    raise ValueError("Kimi config.toml has invalid [permission] rule pattern")
+                if match is None and pattern is not None and not isinstance(pattern, str):
+                    raise ValueError("Kimi config.toml has invalid [permission] rule pattern")
+                arg_pat = match if isinstance(match, str) else (pattern if isinstance(pattern, str) else None)
+                eff_pat = f"{tool}({arg_pat})" if arg_pat is not None else tool
+            else:
+                eff_pat = pattern
+            tool_name, arg_pattern = _parse_kimi_pattern(eff_pat)
+            if decision == "allow" and tool_name.lower() in ("*", "write", "edit"):
+                raise ValueError("Kimi config.toml allows Write or Edit without asking")
+            if decision == "ask" and scope in ("user", "project") and arg_pattern is None:
+                if tool_name == "*":
+                    covered.update(("Write", "Edit"))
+                elif tool_name in ("Write", "Edit"):
+                    covered.add(tool_name)
+    if covered != {"Write", "Edit"}:
+        raise ValueError("Kimi config.toml missing unconditional [permission] ask rules for Write and Edit")
+    return "manual mode with Write/Edit ask rules"
+
+
+def _explicit_token(provider, key):
+    """Return (value, was_set). Explicit null is allowed. Omitted keys are not set."""
+    if key not in provider:
+        return None, False
+    value = provider[key]
+    if value is None:
+        return None, True
+    if not isinstance(value, str) or not value.strip() or not value.isprintable():
+        raise ValueError(f"{key} must be a nonempty printable string or null")
+    if key == "profile_env" and "=" in value:
+        raise ValueError(f"{key} must be an environment variable name or null")
+    if key == "profile_env" and value.upper() in RESERVED_ENV:
+        raise ValueError(f"{key} cannot name a reserved environment variable")
+    return value, True
+
+
+def local_path(value):
+    path = Path(value).expanduser().resolve()
+    cloud = {"google drive", "icloud drive", "iclouddrive", "mobile documents", "cloudstorage"}
+    if any("dropbox" in s.lower() or s.lower().startswith(("onedrive", "googledrive"))
+           or s.lower() in cloud for s in path.parts):
+        raise ValueError("host configuration and state require a non-synced directory")
+    for key in ("OneDrive", "OneDriveCommercial", "OneDriveConsumer"):
+        if os.environ.get(key) and path.is_relative_to(Path(os.environ[key]).resolve()):
+            raise ValueError("synced host directory")
+    return path
+
+
+def check_private(path, directory=False, control_socket=False):
+    info = path.lstat()
+    expected = stat.S_ISDIR if directory else stat.S_ISSOCK if control_socket else stat.S_ISREG
+    if not expected(info.st_mode):
+        raise ValueError(f"unexpected file type: {path}")
+    if os.name != "nt":
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise ValueError(f"expected owner-only permissions: {path}")
+        return
+    # Windows mode bits do not represent permissions. Inspect SIDs through .NET.
+    script = """
+$ErrorActionPreference='Stop'
+$p=$env:LEGATUS_ACL_PATH
+if ([IO.Directory]::Exists($p)) { $a=[IO.Directory]::GetAccessControl($p) } else { $a=[IO.File]::GetAccessControl($p) }
+$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$trusted=@($me,'S-1-5-18','S-1-5-32-544')
+if ($trusted -notcontains $a.GetOwner([Security.Principal.SecurityIdentifier]).Value) { exit 1 }
+foreach ($r in $a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
+  if ($r.AccessControlType -eq 'Allow' -and $trusted -notcontains $r.IdentityReference.Value) { exit 1 }
+}
+"""
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                            env={**os.environ, "LEGATUS_ACL_PATH": str(path)}, capture_output=True,
+                            timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        raise ValueError(f"expected a private owner ACL: {path}")
+
+
+def runtime(cfg):
+    kind = cfg.get("kind")
+    if kind == "claude":
+        return "claude-stream-json"
+    if kind == "codex":
+        return "codex-app-server"
+    if kind == "openai_local":
+        return "openai-local-http"
+    return "acp"
+
+
+def session_filename(cfg):
+    kind = cfg.get("kind")
+    if kind == "claude":
+        return "claude-session.json"
+    if kind == "codex":
+        return "codex-session.json"
+    if kind == "openai_local":
+        return "openai-local-session.json"
+    return "acp-session.json"
+
+
+def config_path():
+    return local_path(os.environ.get("LYRA_LEGATUS_CONFIG", "~/.config/lyra-legatus/host.json"))
+
+
+def state_dir():
+    return local_path(os.environ.get("LYRA_LEGATUS_STATE_DIR", "~/.local/share/lyra-legatus"))
+
+
+def private_directory(path):
+    if path.resolve() != path:
+        raise ValueError(f"redirected directory: {path}")
+    if not path.parent.exists():
+        private_directory(path.parent)
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        check_private(path, directory=True)
+    else:
+        if os.name == "nt":
+            _secure_directory(path)
+        else:
+            path.chmod(0o700)
+            check_private(path, directory=True)
+    return path
+
+
+def settings_json(path):
+    check_private(path)
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError("expected an object in host.json")
+    return cfg
+
+
+def read_host():
+    return settings_json(config_path())
+
+
+DEFAULT_DRAIN_SECONDS = 600
+
+
+def drain_seconds(cfg):
+    seconds = cfg.get("drain_seconds", DEFAULT_DRAIN_SECONDS)
+    if type(seconds) is not int or seconds < 0:
+        raise ValueError("drain_seconds must be a nonnegative integer")
+    return seconds
+
+
+def compact_threshold(value):
+    if value is not None and (type(value) is not int or not 50 <= value <= 95):
+        raise ValueError("auto_compact_pct must be an integer from 50 to 95, or null")
+    return value
+
+
+def _full_access_senders(value):
+    if (not isinstance(value, list) or not value or not all(isinstance(v, str) for v in value)
+            or len(value) != len(set(value)) or "owner" not in value or not set(value) <= {"owner", "agent"}):
+        raise ValueError("full_access_senders must be a unique list containing 'owner' and optionally 'agent'")
+    return list(value)
+
+
+def _min_turns(value):
+    if value is not None and (type(value) is not int or value < 0):
+        raise ValueError("auto_compact_min_turns must be a nonnegative integer")
+    return value
+
+
+def _max_turn_seconds(value):
+    if value is not None and (type(value) is not int or value < 60):
+        raise ValueError("max_turn_seconds must be an integer of at least 60, or null")
+    return value
+
+
+def _guardrails_flag(value):
+    if value is not None and type(value) is not bool:
+        raise ValueError("guardrails must be a boolean")
+    return value
+
+
+def _watchdog_triage_flag(value):
+    if value is not None and type(value) is not bool:
+        raise ValueError("watchdog_triage must be a boolean or null")
+    return value
+
+
+def _watchdog_triage_seconds(value):
+    if value is not None and (type(value) is not int or value < 60):
+        raise ValueError("watchdog_triage_seconds must be an integer of at least 60")
+    return value
+
+
+def _watchdog_triage_timeout(value):
+    if value is not None and (type(value) is not int or not 15 <= value <= 300):
+        raise ValueError("watchdog_triage_timeout_seconds must be an integer from 15 to 300")
+    return value
+
+
+OPENAI_LOCAL_FORBIDDEN_KEYS = (
+    "command", "args", "profile", "profile_dir", "profile_arg", "profile_env",
+)
+OPENAI_LOCAL_EFFORTS = ("Off", "Low", "Medium", "High")
+OPENAI_LOCAL_THINKING_MODES = (
+    "auto",
+    "qwen_chat_template",
+    "reasoning_effort",
+    "both",
+    "none",
+)
+
+
+def _overlay(row, provider, key, default=None):
+    return row[key] if key in row else provider.get(key, default)
+
+
+def _validate_openai_local(row, provider):
+    for key in OPENAI_LOCAL_FORBIDDEN_KEYS:
+        if key in provider or key in row:
+            raise ValueError(f"{key} is not supported for openai_local")
+    if "api_key" in provider or "api_key" in row:
+        raise ValueError("api_key is not supported for openai_local; use api_key_env")
+    raw_base_url = _overlay(row, provider, "base_url")
+    if raw_base_url is None:
+        raise ValueError("openai_local requires base_url")
+    base_url = check_loopback_url(raw_base_url)
+
+    raw_model = _overlay(row, provider, "model")
+    model = None
+    if raw_model is not None:
+        if not isinstance(raw_model, str) or not raw_model.strip() or len(raw_model.strip()) > 128 or not raw_model.strip().isprintable():
+            raise ValueError("model must be a nonempty printable string of at most 128 characters")
+        model = raw_model.strip()
+
+    raw_api_key_env = _overlay(row, provider, "api_key_env")
+    api_key_env = None
+    if raw_api_key_env is not None:
+        if not isinstance(raw_api_key_env, str):
+            raise ValueError("api_key_env must be a string or null")
+        name = raw_api_key_env.strip()
+        if (
+            not name
+            or name != raw_api_key_env
+            or "=" in name
+            or any(ch.isspace() or ch == "\x00" for ch in name)
+            or not name.isprintable()
+            or name in RESERVED_ENV
+            or name.upper() in RESERVED_ENV
+            or name.upper().startswith("LYRA_LEGATUS_")
+        ):
+            raise ValueError("api_key_env must be a valid non-reserved environment variable name")
+        api_key_env = name
+
+    raw_effort = _overlay(row, provider, "default_effort")
+    default_effort = "Medium" if raw_effort is None else raw_effort
+    if default_effort not in OPENAI_LOCAL_EFFORTS:
+        raise ValueError("default_effort must be Off, Low, Medium, or High")
+
+    raw_mode = _overlay(row, provider, "thinking_mode")
+    thinking_mode = "auto" if raw_mode is None else raw_mode
+    if thinking_mode not in OPENAI_LOCAL_THINKING_MODES:
+        raise ValueError(
+            "thinking_mode must be auto, qwen_chat_template, reasoning_effort, both, or none"
+        )
+
+    raw_budgets = _overlay(row, provider, "thinking_budgets")
+    thinking_budgets = None
+    if raw_budgets is not None:
+        if not isinstance(raw_budgets, dict):
+            raise ValueError("thinking_budgets must be an object or null")
+        norm_map = {e.lower(): e for e in OPENAI_LOCAL_EFFORTS}
+        thinking_budgets = {}
+        for rk, rv in raw_budgets.items():
+            if not isinstance(rk, str) or rk.strip().lower() not in norm_map:
+                raise ValueError("thinking_budgets keys must be Off, Low, Medium, or High")
+            norm_k = norm_map[rk.strip().lower()]
+            if type(rv) is not int or (rv < 0 if norm_k == "Off" else rv <= 0) or rv > 100_000_000:
+                raise ValueError("thinking_budgets values must be valid integers")
+            thinking_budgets[norm_k] = rv
+
+    raw_max_tokens = _overlay(row, provider, "max_tokens")
+    max_tokens = 4096 if raw_max_tokens is None else raw_max_tokens
+    if type(max_tokens) is not int or not 256 <= max_tokens <= 32768:
+        raise ValueError("max_tokens must be an integer from 256 to 32768")
+
+    raw_temp = _overlay(row, provider, "temperature")
+    temperature = None
+    if raw_temp is not None:
+        if type(raw_temp) not in (int, float) or not math.isfinite(raw_temp) or not 0.0 <= float(raw_temp) <= 2.0:
+            raise ValueError("temperature must be a finite number from 0.0 to 2.0")
+        temperature = float(raw_temp)
+
+    raw_req_to = _overlay(row, provider, "request_timeout_seconds")
+    request_timeout_seconds = 300 if raw_req_to is None else raw_req_to
+    if type(request_timeout_seconds) is not int or not 30 <= request_timeout_seconds <= 1800:
+        raise ValueError("request_timeout_seconds must be an integer from 30 to 1800")
+
+    raw_steps = _overlay(row, provider, "max_tool_steps")
+    max_tool_steps = 32 if raw_steps is None else raw_steps
+    if type(max_tool_steps) is not int or not 1 <= max_tool_steps <= 128:
+        raise ValueError("max_tool_steps must be an integer from 1 to 128")
+
+    raw_ctx = _overlay(row, provider, "context_tokens")
+    context_tokens = None
+    if raw_ctx is not None:
+        if type(raw_ctx) is not int or not 1024 <= raw_ctx <= 100_000_000:
+            raise ValueError("context_tokens must be an integer from 1024 to 100000000")
+        context_tokens = raw_ctx
+
+    shell_tool = _overlay(row, provider, "shell_tool", True)
+    if type(shell_tool) is not bool:
+        raise ValueError("shell_tool must be a boolean")
+
+    raw_cmd_to = _overlay(row, provider, "command_timeout_seconds")
+    command_timeout_seconds = 60 if raw_cmd_to is None else raw_cmd_to
+    if type(command_timeout_seconds) is not int or not 5 <= command_timeout_seconds <= 600:
+        raise ValueError("command_timeout_seconds must be an integer from 5 to 600")
+
+    return {
+        "base_url": base_url,
+        "model": model,
+        "api_key_env": api_key_env,
+        "default_effort": default_effort,
+        "thinking_mode": thinking_mode,
+        "thinking_budgets": thinking_budgets,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "request_timeout_seconds": request_timeout_seconds,
+        "max_tool_steps": max_tool_steps,
+        "context_tokens": context_tokens,
+        "shell_tool": shell_tool,
+        "command_timeout_seconds": command_timeout_seconds,
+    }
+
+
+def validate(cfg, *, allow_empty=False):
+    from .layout import session_handle
+
+    drain = drain_seconds(cfg)
+    compact_timeout = cfg.get("compact_timeout_seconds", 300)
+    host_min_turns = _min_turns(cfg.get("auto_compact_min_turns"))
+    host_max_turn_seconds = _max_turn_seconds(cfg.get("max_turn_seconds"))
+    host_guardrails = _guardrails_flag(cfg.get("guardrails"))
+    host_watchdog_triage = _watchdog_triage_flag(cfg.get("watchdog_triage"))
+    host_triage_seconds = _watchdog_triage_seconds(cfg.get("watchdog_triage_seconds"))
+    host_triage_timeout = _watchdog_triage_timeout(cfg.get("watchdog_triage_timeout_seconds"))
+    if "teammate_unrestricted" in cfg and type(cfg["teammate_unrestricted"]) is not bool:
+        raise ValueError("teammate_unrestricted must be a boolean")
+    host_teammate_unrestricted = cfg.get("teammate_unrestricted", False)
+    if type(compact_timeout) is not int or compact_timeout < 1:
+        raise ValueError("compact_timeout_seconds must be a positive integer")
+    server = check_url(cfg["server"])
+    policy = cfg.get("permission_policy", "read_only")
+    teammate_policy = cfg.get("teammate_policy", "allow_all")
+    guest_policy = cfg.get("guest_policy", "deny_all")
+    policies = ("read_only", "deny_all", "workspace_write", "allow_all")
+    full_policies = (*policies, "full_access")
+    if policy not in full_policies or teammate_policy not in full_policies or guest_policy not in policies:
+        raise ValueError("unknown permission_policy, teammate_policy or guest_policy")
+    host_full_access_senders = _full_access_senders(cfg.get("full_access_senders", ["owner"]))
+    roots = [Path(p).expanduser().resolve(strict=True) for p in cfg["workspaces"]]
+    disjoint_dirs = list(roots)
+    def add_extra_dirs(container):
+        if not isinstance(container, dict):
+            return
+        for key in ("additional_dirs", "additional_directories", "extra_dirs"):
+            entries = container.get(key)
+            if entries is None:
+                continue
+            if not isinstance(entries, list) or not all(isinstance(item, str) and item for item in entries):
+                raise ValueError(f"{key} must be a list of nonempty path strings")
+            for item in entries:
+                disjoint_dirs.append(local_path(item).resolve())
+        perms = container.get("permissions")
+        if isinstance(perms, dict) and "additionalDirectories" in perms:
+            extra = perms["additionalDirectories"]
+            if extra is not None and (not isinstance(extra, list) or not all(isinstance(item, str) and item for item in extra)):
+                raise ValueError("permissions.additionalDirectories must be a list of nonempty path strings")
+            for item in extra or ():
+                disjoint_dirs.append(local_path(item).resolve())
+    add_extra_dirs(cfg)
+    for provider in cfg["providers"].values():
+        add_extra_dirs(provider)
+        if "teammate_unrestricted" in provider and type(provider["teammate_unrestricted"]) is not bool:
+            raise ValueError("teammate_unrestricted must be a boolean")
+    sessions = {}
+    for row in cfg["sessions"]:
+        add_extra_dirs(row)
+        handle = session_handle(row["handle"])
+        if handle in sessions:
+            raise ValueError("duplicate session handle")
+        if "teammate_unrestricted" in row and type(row["teammate_unrestricted"]) is not bool:
+            raise ValueError("teammate_unrestricted must be a boolean")
+        provider_key = row["provider"]
+        from .versions import name as provider_name
+        provider_name(provider_key)
+        provider = cfg["providers"][provider_key]
+        kind = provider.get("kind", "acp")
+        if kind not in ("acp", "codex", "claude", "openai_local"):
+            raise ValueError("unknown provider kind")
+        if "profile" in provider or "profile" in row:
+            if kind != "claude":
+                raise ValueError("profile is only supported for Claude Code")
+            if ("profile" in provider and provider["profile"] != "host") or ("profile" in row and row["profile"] != "host"):
+                raise ValueError("Claude profile must be 'host'")
+        if "shared_workspace" in provider and type(provider["shared_workspace"]) is not bool:
+            raise ValueError("shared_workspace must be a boolean")
+        if "shared_workspace" in row and type(row["shared_workspace"]) is not bool:
+            raise ValueError("shared_workspace must be a boolean")
+        has_profile_dir = ("profile_dir" in provider and provider["profile_dir"] is not None) or (
+            "profile_dir" in row and row["profile_dir"] is not None
+        )
+        has_host_profile = (provider.get("profile") == "host") or (row.get("profile") == "host")
+        if kind == "claude":
+            if has_profile_dir and has_host_profile:
+                raise ValueError("specify either profile_dir or profile='host', not both")
+            if not has_profile_dir and not has_host_profile:
+                raise ValueError("Claude Code requires profile_dir or profile='host'")
+        host_mode = kind == "claude" and has_host_profile
+        shared_workspace = row["shared_workspace"] if "shared_workspace" in row else provider.get("shared_workspace", False)
+        if (shared_workspace or provider.get("shared_workspace") is True or row.get("shared_workspace") is True) and not host_mode:
+            raise ValueError("shared_workspace is only supported in Claude host mode")
+        workspace = (Path(row["workspace"]).expanduser() if host_mode else local_path(row["workspace"])).resolve(strict=True)
+        if not workspace.is_dir() or not any(workspace.is_relative_to(root) for root in roots):
+            raise ValueError("workspace outside configured roots")
+        disjoint_dirs.append(workspace)
+        mode = row.get("permission_policy", policy)
+        if mode not in full_policies:
+            raise ValueError("unknown session permission_policy")
+        session_teammate_policy = row.get("teammate_policy", teammate_policy)
+        if session_teammate_policy not in full_policies:
+            raise ValueError("unknown session teammate_policy")
+        full_access_senders = _full_access_senders(row.get("full_access_senders", host_full_access_senders))
+        default_lyra = (
+            "anthropic" if kind == "claude"
+            else "openai" if kind == "codex"
+            else DEFAULT_LYRA_PROVIDERS.get(provider_key, "local" if kind == "openai_local" else None)
+        )
+        lyra_provider = provider.get("lyra_provider", default_lyra)
+        kimi_like = is_kimi(provider_key, lyra_provider)
+        allow_compact = provider.get("compact", True)
+        if type(allow_compact) is not bool:
+            raise ValueError("provider compact must be a boolean")
+        compact_mode = provider.get("compact_mode", "async" if kimi_like else "sync")
+        if compact_mode not in ("sync", "async"):
+            raise ValueError("provider compact_mode must be 'sync' or 'async'")
+        default_pct = compact_threshold(provider.get("auto_compact_pct"))
+        compact_pct = compact_threshold(row.get("auto_compact_pct", default_pct))
+        if kind == "openai_local":
+            if provider.get("enforces_read_permission") is False or row.get("enforces_read_permission") is False:
+                raise ValueError("openai_local always enforces read permission")
+            enforces_reads = _overlay(row, provider, "enforces_read_permission", True)
+            if type(enforces_reads) is not bool or not enforces_reads:
+                raise ValueError("enforces_read_permission must be True for openai_local")
+        else:
+            enforces_reads = provider.get("enforces_read_permission", False)
+            if type(enforces_reads) is not bool:
+                raise ValueError("enforces_read_permission must be a boolean")
+        if kimi_like and enforces_reads:
+            raise ValueError("Kimi has no verified deny_all read enforcement")
+        if "lyra_provider" in provider and (not isinstance(lyra_provider, str) or not lyra_provider.strip()
+                                            or len(lyra_provider) > 40 or not lyra_provider.isprintable()):
+            raise ValueError("lyra_provider must be a nonempty provider name of at most 40 characters")
+        openai_local_cfg = _validate_openai_local(row, provider) if kind == "openai_local" else {}
+        if kind == "openai_local":
+            argv = []
+            args = []
+        else:
+            if "command" in row:
+                argv = row["command"]
+            elif "command" in provider or provider_key not in DEFAULT_PROVIDER_COMMANDS:
+                argv = provider["command"]
+            else:
+                argv = list(DEFAULT_PROVIDER_COMMANDS[provider_key])
+            if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
+                raise ValueError("provider command must be a nonempty argv list")
+            args = row.get("args", provider.get("args", []))
+            if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+                raise ValueError("provider args must be a string list")
+        env = row.get("env", provider.get("env", {}))
+        if kimi_like:
+            _reject_kimi_auto_flags(argv[1:] + args)
+        if not isinstance(env, dict) or not all(isinstance(k, str) and k and "=" not in k and isinstance(v, str)
+                                               and "\x00" not in k + v for k, v in env.items()):
+            raise ValueError("provider env must contain environment variable names and string values")
+        profile_dir = row.get("profile_dir", provider.get("profile_dir"))
+        profile = local_path(profile_dir) if profile_dir else None
+        if kind == "openai_local":
+            profile_arg, profile_env = None, None
+        else:
+            profile_arg, arg_set = _explicit_token(provider, "profile_arg")
+            profile_env, env_set = _explicit_token(provider, "profile_env")
+            grok_like = provider_key in ("grok", "xai")
+            if not arg_set:
+                profile_arg = None if (grok_like or kimi_like) else "--gemini-dir"
+            if not env_set:
+                profile_env = "GROK_HOME" if grok_like else "KIMI_CODE_HOME" if kimi_like else None
+        if kind == "codex":
+            if enforces_reads:
+                raise ValueError("Codex has no verified deny_all read enforcement")
+            if len(argv) != 2 or argv[1] != "app-server" or args or provider.get("args"):
+                raise ValueError("expected exactly [codex binary, app-server] without extra arguments")
+            if (arg_set and profile_arg is not None) or (env_set and profile_env != "CODEX_HOME"):
+                raise ValueError("Codex profiles use CODEX_HOME")
+            if any(k.upper() == "CODEX_HOME" for k in env):
+                raise ValueError("use profile_dir to select the Codex profile")
+            if profile is not None:
+                check_private(profile, directory=True)
+            if os.name == "nt":
+                binary = shutil.which(argv[0])
+                if binary is None or Path(binary).suffix.lower() != ".exe":
+                    raise ValueError("point command[0] at the native codex.exe")
+                argv = [str(Path(binary).resolve()), "app-server"]
+            profile_arg, profile_env = None, "CODEX_HOME"
+        if "teammate_unrestricted" in row:
+            session_teammate_unrestricted = row["teammate_unrestricted"]
+        elif "teammate_unrestricted" in provider:
+            session_teammate_unrestricted = provider["teammate_unrestricted"]
+        else:
+            session_teammate_unrestricted = host_teammate_unrestricted
+        allow_bypass = row.get("allow_bypass", provider.get("allow_bypass", False))
+        if type(allow_bypass) is not bool:
+            raise ValueError("allow_bypass must be a boolean")
+        profile_mode = None
+        if kind == "claude":
+            if len(argv) != 1 or argv[0].startswith("-") or args or provider.get("args"):
+                raise ValueError("expected a single Claude CLI binary without extra arguments")
+            if any(row.get(k) or provider.get(k) for k in ("additional_dirs", "additional_directories", "extra_dirs", "permissions")):
+                raise ValueError("additional directories and permission overrides are refused for Claude Code")
+            if any(k.upper() == "CLAUDE_CONFIG_DIR" for k in env) or any(
+                k.upper() == "CLAUDE_CONFIG_DIR" for k in provider.get("env", {})
+            ):
+                raise ValueError("use profile_dir to select CLAUDE_CONFIG_DIR")
+            if host_mode:
+                if arg_set or env_set:
+                    raise ValueError("Claude host mode does not accept profile_arg or profile_env")
+                if session_teammate_policy in ("allow_all", "full_access") and not session_teammate_unrestricted:
+                    raise ValueError(
+                        "claude_host_teammate_policy: host mode requires teammate_policy of read_only, deny_all, or workspace_write unless teammate_unrestricted is true"
+                    )
+                profile_mode = "host"
+                profile = None
+                profile_arg, profile_env = None, None
+            else:
+                if (arg_set and profile_arg is not None) or (env_set and profile_env != "CLAUDE_CONFIG_DIR"):
+                    raise ValueError("Claude profiles use CLAUDE_CONFIG_DIR via profile_dir")
+                if profile is None:
+                    raise ValueError("Claude Code requires profile_dir")
+                profile = profile.resolve(strict=True)
+                check_private(profile, directory=True)
+                profile_arg, profile_env = None, "CLAUDE_CONFIG_DIR"
+        quota_cmd = provider.get("quota_cmd")
+        for field in ("version_cmd", "latest_cmd"):
+            value = row.get(field, provider.get(field)) if field == "version_cmd" else provider.get(field)
+            if value is not None and (not isinstance(value, list) or not value or
+                                      not all(isinstance(arg, str) and arg and "\x00" not in arg for arg in value)):
+                raise ValueError(field + " must be a nonempty argv list")
+        if quota_cmd is not None and (not isinstance(quota_cmd, list) or not quota_cmd or
+                                      not all(isinstance(arg, str) and arg and "\x00" not in arg for arg in quota_cmd)):
+            raise ValueError("quota_cmd must be a nonempty argv list")
+        interval = provider.get("quota_interval_seconds", cfg.get("quota_interval_seconds", 180))
+        if type(interval) is not int or interval < 60:
+            raise ValueError("quota_interval_seconds must be an integer of at least 60")
+        if quota_cmd and profile and not (profile_arg or profile_env):
+            raise ValueError("a profile-scoped quota_cmd requires profile_arg or profile_env")
+        account_report = row.get("account_report", False)
+        if type(account_report) is not bool:
+            raise ValueError("account_report must be a per-session boolean")
+        capabilities = {k: row.get(k, cfg.get(k)) for k in ("images", "files") if k in row or k in cfg}
+        if any(type(v) is not bool for v in capabilities.values()):
+            raise ValueError("images and files must be booleans")
+        show_program_names = row.get("show_program_names", cfg.get("show_program_names", DEFAULT_SHOW_PROGRAM_NAMES))
+        if type(show_program_names) is not bool:
+            raise ValueError("show_program_names must be a boolean")
+        prov_lp = provider.get("local_pool")
+        if prov_lp is not None and not isinstance(prov_lp, dict):
+            raise ValueError("provider local_pool must be an object or null")
+        if "local_pool" in row:
+            row_lp = row["local_pool"]
+            if row_lp is None:
+                merged_lp = None
+            elif isinstance(row_lp, dict):
+                merged_lp = {**(prov_lp or {}), **row_lp}
+            else:
+                raise ValueError("session local_pool must be an object or null")
+        else:
+            merged_lp = dict(prov_lp) if prov_lp is not None else None
+        if kind == "openai_local" and isinstance(merged_lp, dict) and merged_lp.get("probe_url") is None:
+            merged_lp = {**merged_lp, "probe_url": openai_local_cfg["base_url"]}
+        local_pool_cfg = validate_local_pool(merged_lp, default_provider=lyra_provider)
+        prov_min_turns = _min_turns(provider.get("auto_compact_min_turns"))
+        row_min_turns = _min_turns(row.get("auto_compact_min_turns"))
+        if row_min_turns is not None:
+            session_min_turns = row_min_turns
+        elif prov_min_turns is not None:
+            session_min_turns = prov_min_turns
+        elif host_min_turns is not None:
+            session_min_turns = host_min_turns
+        else:
+            session_min_turns = 1 if (local_pool_cfg or kind == "openai_local") else 10
+        prov_max_turn = _max_turn_seconds(provider.get("max_turn_seconds"))
+        row_max_turn = _max_turn_seconds(row.get("max_turn_seconds"))
+        if "max_turn_seconds" in row:
+            session_max_turn_seconds = row_max_turn
+        elif "max_turn_seconds" in provider:
+            session_max_turn_seconds = prov_max_turn
+        else:
+            session_max_turn_seconds = host_max_turn_seconds
+        prov_guardrails = _guardrails_flag(provider.get("guardrails"))
+        row_guardrails = _guardrails_flag(row.get("guardrails"))
+        if row_guardrails is not None:
+            session_guardrails = row_guardrails
+        elif prov_guardrails is not None:
+            session_guardrails = prov_guardrails
+        elif host_guardrails is not None:
+            session_guardrails = host_guardrails
+        else:
+            session_guardrails = bool(local_pool_cfg or kind == "openai_local")
+        prov_triage = _watchdog_triage_flag(provider.get("watchdog_triage"))
+        row_triage = _watchdog_triage_flag(row.get("watchdog_triage"))
+        if "watchdog_triage" in row:
+            session_watchdog_triage = row_triage
+        elif "watchdog_triage" in provider:
+            session_watchdog_triage = prov_triage
+        else:
+            session_watchdog_triage = host_watchdog_triage
+        prov_triage_sec = _watchdog_triage_seconds(provider.get("watchdog_triage_seconds"))
+        row_triage_sec = _watchdog_triage_seconds(row.get("watchdog_triage_seconds"))
+        session_triage_seconds = (
+            row_triage_sec if row_triage_sec is not None else
+            prov_triage_sec if prov_triage_sec is not None else
+            host_triage_seconds if host_triage_seconds is not None else 600
+        )
+        prov_triage_to = _watchdog_triage_timeout(provider.get("watchdog_triage_timeout_seconds"))
+        row_triage_to = _watchdog_triage_timeout(row.get("watchdog_triage_timeout_seconds"))
+        session_triage_timeout = (
+            row_triage_to if row_triage_to is not None else
+            prov_triage_to if prov_triage_to is not None else
+            host_triage_timeout if host_triage_timeout is not None else 90
+        )
+        sessions[handle] = dict(kind=kind, handle=handle, drain_seconds=drain, provider=provider_key, lyra_provider=lyra_provider,
+                                compact=allow_compact, compact_mode=compact_mode, auto_compact_pct=compact_pct,
+                                auto_compact_revision=row.get("auto_compact_revision"),
+                                auto_compact_min_turns=session_min_turns, compact_timeout_seconds=compact_timeout,
+                                max_turn_seconds=session_max_turn_seconds, guardrails=session_guardrails,
+                                watchdog_triage=session_watchdog_triage,
+                                watchdog_triage_seconds=session_triage_seconds,
+                                watchdog_triage_timeout_seconds=session_triage_timeout,
+                                argv=argv + args, env=env, show_program_names=show_program_names,
+                                version_cmd=row.get("version_cmd", provider.get("version_cmd")), latest_cmd=provider.get("latest_cmd"),
+                                account_report=account_report, quota_cmd=quota_cmd, quota_interval_seconds=interval,
+                                local_pool=local_pool_cfg,
+                                workspace=workspace, enforces_read_permission=enforces_reads, **capabilities,
+                                permission_policy=mode, teammate_policy=session_teammate_policy,
+                                teammate_unrestricted=session_teammate_unrestricted,
+                                guest_policy=guest_policy, full_access_senders=full_access_senders,
+                                profile=profile_mode, shared_workspace=shared_workspace,
+                                profile_dir=profile, profile_arg=profile_arg, profile_env=profile_env,
+                                allow_bypass=allow_bypass,
+                                server=server, ca_bundle=cfg.get("ca_bundle"),
+                                **openai_local_cfg)
+    for row in sessions.values():
+        if row["kind"] == "claude" and row.get("profile") != "host":
+            p = row["profile_dir"].resolve(strict=True)
+            for d in disjoint_dirs:
+                if p == d or p.is_relative_to(d) or d.is_relative_to(p):
+                    raise ValueError("Claude profile_dir must be mutually disjoint from all workspaces and additional directories")
+    if any(row["kind"] == "claude" and row.get("profile") == "host" for row in sessions.values()):
+        try:
+            raw_home = Path.home()
+            home = raw_home.resolve(strict=True)
+        except (OSError, RuntimeError):
+            raise ValueError("Claude host mode requires a valid existing home directory") from None
+        if not home.is_dir():
+            raise ValueError("Claude host mode requires a valid existing home directory")
+        protected_candidates = []
+        for base in (home, raw_home) if raw_home != home else (home,):
+            for name in (".claude", ".claude.json"):
+                cand = base / name
+                protected_candidates.append(Path(os.path.normpath(str(cand.absolute()))))
+                try:
+                    protected_candidates.append(cand.resolve())
+                except (OSError, RuntimeError):
+                    raise ValueError("Claude host mode failed to inspect home Claude paths") from None
+        case_ins = sys.platform in ("darwin", "win32")
+        def _same_or_nested(a, b):
+            if a == b or a.is_relative_to(b) or b.is_relative_to(a):
+                return True
+            if case_ins and a.anchor.casefold() == b.anchor.casefold():
+                ap = [part.casefold() for part in a.parts]
+                bp = [part.casefold() for part in b.parts]
+                n = min(len(ap), len(bp))
+                return ap[:n] == bp[:n]
+            return False
+        for d in disjoint_dirs:
+            try:
+                resolved_d = d.resolve()
+            except (OSError, RuntimeError):
+                raise ValueError("Claude host mode failed to resolve workspace directory") from None
+            if resolved_d == home or home.is_relative_to(resolved_d) or (
+                case_ins and resolved_d.anchor.casefold() == home.anchor.casefold()
+                and [p.casefold() for p in home.parts[:len(resolved_d.parts)]] == [p.casefold() for p in resolved_d.parts]
+                and len(home.parts) >= len(resolved_d.parts)
+            ):
+                raise ValueError("Claude host mode workspaces must not equal or contain the user home directory")
+            if any(_same_or_nested(resolved_d, p) or _same_or_nested(Path(os.path.normpath(str(d.absolute()))), p)
+                   for p in protected_candidates):
+                raise ValueError("Claude host mode workspaces must be mutually disjoint from ~/.claude and ~/.claude.json")
+    if not sessions and not allow_empty:
+        raise ValueError("no configured sessions")
+    return sessions
+
+
+def load(*, migrate=False, allow_empty=False):
+    from . import layout
+    sessions = validate(read_host(), allow_empty=allow_empty)
+    state = private_directory(state_dir())
+    layout.prepare(state, sessions, migrate=migrate)
+    os.environ["LYRA_LINK_STATE_DIR"] = str(state / "sessions")
+    for handle, row in sessions.items():
+        directory = state / "sessions" / handle
+        if directory.resolve() != directory:
+            raise ValueError("session state directory must not be redirected")
+        row["argv"] = expand_argv(row["argv"], directory)
+    return state, sessions
+
+
+def _secure_directory(path):
+    # Grant inheritable owner rights on Windows, including to the local control token.
+    script = """
+$ErrorActionPreference='Stop'
+$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl=New-Object Security.AccessControl.DirectorySecurity
+$acl.SetOwner($sid)
+$acl.SetAccessRuleProtection($true,$false)
+$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+[IO.Directory]::SetAccessControl($env:LEGATUS_ACL_PATH,$acl)
+"""
+    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                   env={**os.environ, "LEGATUS_ACL_PATH": str(path)}, capture_output=True, check=True,
+                   timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)

@@ -58,7 +58,7 @@ def _option(value):
     if not math.isfinite(value):
       return None
     return str(int(value)) if float(value).is_integer() else repr(float(value))
-  return _clip(value, 120) if isinstance(value, str) else None
+  return _clip(value, 300) if isinstance(value, str) else None
 
 
 def parse_question_spec(text):

@@ -6,6 +6,7 @@
   var A = window.LyraAvatar;
   var L = window.LyraLifecycle;
   var S = window.LyraStore;
+  var TL = window.LyraTaskTimeline;
 
   function stage() {
     var el = document.getElementById('stage');
@@ -65,6 +66,22 @@
     assert.eq(a.getAttribute('rel'), 'noopener noreferrer');
     assert.eq(a.getAttribute('target'), '_blank');
     assert.ok(el.querySelector('.md-color.md-color-green'));
+  });
+
+  test('dom markdown: only allowed table breaks create HTML elements', function () {
+    var el = stage();
+    var literal = '<b>bold</b> <script>text</script> <img alt="<br>" src=x> <br class=x>';
+    M.renderInto(el, '| a<BR>b | literal |\n| --- | --- |\n' +
+      '| x<br>y<br/>z<br />w | `<br>` ' + literal + ' |\n\noutside<br>table');
+    var header = el.querySelector('th');
+    var cells = el.querySelectorAll('td');
+    assert.eq(header.querySelectorAll('br').length, 1);
+    assert.eq(cells[0].querySelectorAll('br').length, 3);
+    assert.eq(cells[0].innerText, 'x\ny\nz\nw');
+    assert.eq(cells[1].querySelector('code').textContent, '<br>');
+    assert.eq(cells[1].textContent, '<br> ' + literal);
+    assert.eq(cells[1].querySelectorAll('br, b, script, img').length, 0);
+    assert.eq(el.querySelector('.md-p').textContent, 'outside<br>table');
   });
 
   test('dom markdown: vendored KaTeX renders inline and display math, currency stays text', function () {
@@ -359,13 +376,19 @@
     assert.deep(calls, ['cancel:3', 'details:3', 'retry:3']);
     var bullets = [];
     for (var i = 0; i < 9; i++) bullets.push({ text: 'Step ' + i, state: i < 5 ? 'done' : i === 5 ? 'active' : 'pending' });
+    bullets[5].text = 'git diff -- /' + 'directory/'.repeat(17) + 'report.html';
+    bullets[5].tag = 'git';
+    el.style.width = '260px';
     var msg = Object.assign({ state: 'delivered', delivered_at: 1,
                               progress: { phase: 'working', summary: 'Auditing routes', bullets: bullets } }, base);
     var live = L.renderLive(msg, { now: 76 });
     el.appendChild(live);
     assert.eq(live.getAttribute('data-phase'), 'working');
     assert.eq(live.querySelectorAll('.work-bullet').length, 6);
-    assert.ok(live.querySelector('.work-bullet.is-active'));
+    var active = live.querySelector('.work-bullet.is-active');
+    assert.eq(active.querySelector('.work-text').textContent, bullets[5].text);
+    assert.eq(active.querySelector('.work-tag').textContent, 'git');
+    assert.ok(active.scrollWidth <= active.clientWidth + 1, 'long command fits a narrow card');
     assert.eq(live.querySelector('.live-timer').textContent, '1:15');
     assert.ok(live.querySelector('.thinking-dots'));
     L.updateLive(live, msg, { replied: true });
@@ -387,8 +410,65 @@
     assert.eq(a.getAttribute('aria-label'), 'Anthropic');
     assert.ok(a.querySelector('svg path').getAttribute('d').length > 50);
     var other = window.LyraBrand.provider('acme', 16, { title: null });
+    var fallback = other.querySelector('path').getAttribute('d');
+    var meta = window.LyraBrand.provider('meta', 18);
+    var metaPath = meta.querySelector('path').getAttribute('d');
+    assert.ok(metaPath && metaPath !== fallback);
+    ['muse', 'meta-ai', 'metaai'].forEach(function (alias) {
+      var mark = window.LyraBrand.provider(alias, 18);
+      assert.ok(mark.classList.contains('prov-meta'));
+      assert.eq(mark.getAttribute('aria-label'), 'Meta');
+      assert.eq(mark.querySelector('path').getAttribute('d'), metaPath);
+    });
+    var deepseek = window.LyraBrand.provider('deepseek', 18);
+    var whale = deepseek.querySelector('svg path');
+    assert.eq(deepseek.getAttribute('aria-label'), 'DeepSeek');
+    assert.ok(whale.getAttribute('d') !== fallback && whale.getAttribute('d') !== metaPath);
+    assert.eq(whale.getAttribute('fill-rule'), 'evenodd');
     assert.ok(other.classList.contains('prov-other'));
     assert.eq(other.getAttribute('aria-hidden'), 'true');
+  });
+
+  test('dom brand: Grok uses the xAI mark and the seven existing glyphs stay unchanged', async function () {
+    var brand = window.LyraBrand;
+    var xai = brand.provider('xai', 18);
+    var grok = brand.provider('grok', 18);
+    var path = xai.querySelector('svg path');
+    assert.ok(xai.classList.contains('prov-xai'));
+    assert.eq(xai.getAttribute('aria-label'), 'xAI');
+    assert.eq(path.getAttribute('fill-rule'), 'evenodd');
+    assert.eq(grok.outerHTML, xai.outerHTML);
+    var google = brand.provider('google', 18);
+    ['agy', 'antigravity'].forEach(function (alias) {
+      var mark = brand.provider(alias, 18);
+      assert.ok(mark.classList.contains('prov-google'));
+      assert.eq(mark.getAttribute('aria-label'), 'Google');
+      assert.eq(mark.outerHTML, google.outerHTML);
+    });
+    var keys = ['anthropic', 'openai', 'google', 'gemini', 'meta', 'moonshot', 'deepseek'];
+    var oldPaths = keys.map(function (key) {
+      var mark = brand.provider(key, 18);
+      assert.ok(mark.classList.contains('prov-' + key));
+      return key + ':' + mark.querySelector('svg path').getAttribute('d');
+    });
+    // SHA-256 of the ordered key:path lines from the deployed parent c82fa63.
+    var digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(oldPaths.join('\n')));
+    var hex = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+    assert.eq(hex, 'bb6f04ebc56ab6eac31de63f661af5d134e1bf5d9c503b72bcbc964b79228e5a');
+    assert.ok(path.getAttribute('d') !== brand.provider('other', 18).querySelector('path').getAttribute('d'));
+    var qwen = brand.provider('qwen', 18);
+    var qwenPath = qwen.querySelector('svg path');
+    assert.ok(qwen.classList.contains('prov-qwen'));
+    assert.eq(qwen.getAttribute('aria-label'), 'Qwen');
+    assert.eq(qwen.style.color, 'rgb(97, 92, 237)');
+    assert.eq(qwenPath.getAttribute('fill-rule'), 'evenodd');
+    assert.ok(qwenPath.getAttribute('d') && qwenPath.getAttribute('d') !== brand.provider('other', 18).querySelector('path').getAttribute('d'));
+    ['qwen-code', 'qwen4', 'tongyi', 'alibaba-qwen'].forEach(function (alias) {
+      var mark = brand.provider(alias, 18);
+      assert.ok(mark.classList.contains('prov-qwen'));
+      assert.eq(mark.getAttribute('aria-label'), 'Qwen');
+      assert.eq(mark.outerHTML, qwen.outerHTML);
+    });
   });
 
   test('dom avatar: image avatars crop to the circle and fall back on error', function () {
@@ -561,6 +641,44 @@
     assert.eq(el.querySelectorAll('.md-mention').length, 0, 'off unless asked');
   });
 
+  test('dom markdown: shared routing examples render literal code and highlight visible recipients', function () {
+    MENTION_ROUTING_CASES.forEach(function (c) {
+      var el = stage();
+      M.renderInto(el, c.body, { mentions: c.deliveries });
+      assert.deep(Array.from(el.querySelectorAll('code.md-code'), function (n) { return n.textContent; }), c.code, c.name);
+      assert.deep(Array.from(el.querySelectorAll('.md-mention'), function (n) { return n.dataset.handle; }), c.highlights, c.name);
+    });
+  });
+
+  test('dom markdown: mention highlighting follows prose outside quotes and code', function () {
+    var el = stage();
+    var body = ['@Gem before `@gem` and ``@gem ` @gem``', '   > **@gem**', '> ```', '> @gem',
+      '', '> [!NOTE]', '> @gem', '   ~~~~lang', '~~~', '> ~~~~', '@gem', '~~~~~',
+      'across `a soft break', '@gem` then @GEM', 'unclosed ` @gem'].join('\n');
+    M.renderInto(el, body, { mentions: ['gem'] });
+    assert.deep(Array.from(el.querySelectorAll('.md-mention'), function (n) { return n.textContent; }),
+      ['@Gem', '@GEM', '@gem']);
+    assert.ok(!el.querySelector('code .md-mention, .md-quote .md-mention, .md-callout .md-mention'));
+    M.renderInto(el, '*example `x* @gem` done* @GEM', { mentions: ['gem'] });
+    assert.deep(Array.from(el.querySelectorAll('.md-mention'), function (n) { return n.textContent; }), ['@GEM']);
+    M.renderInto(el, '==red:example `x== @gem` done== @GEM', { mentions: ['gem'] });
+    assert.deep(Array.from(el.querySelectorAll('.md-mention'), function (n) { return n.textContent; }), ['@GEM']);
+  });
+
+  test('dom question card: select and submit a long option with its distinguishing suffix', function () {
+    var prefix = 'Keep the current rollout open until the reviewers finish checking both the server and the connector, then publish the changes ';
+    var options = [prefix + 'to staging.', prefix + 'to production.'];
+    var submitted;
+    var c = card({ questions: [{ label: 'Rollout', type: 'choice', options: options }] }, function (s) {
+      return { state: 'active', answers: M.initialAnswers(s), onSubmit: function (answers, md) { submitted = md; } };
+    }).card;
+    var radios = c.querySelectorAll('[role="radio"]');
+    assert.deep(Array.from(radios, function (r) { return r.textContent; }), options);
+    radios[1].click();
+    c.querySelector('.md-q-submit').click();
+    return wait(0).then(function () { assert.eq(submitted, '**Answers**\n- **Rollout:** ' + options[1]); });
+  });
+
   test('dom question card: pills, Other, text, keyboard, validation and the submitted summary', function () {
     var sent = null;
     var changes = 0;
@@ -650,6 +768,100 @@
       'before it goes quiet: an empty note the timer can fill');
     var amber = L.renderLive(msg, { now: 1300, agentStatus: 'stale' });
     assert.ok(amber.classList.contains('is-stale') && !amber.querySelector('.live-note') && !amber.querySelector('.thinking-dots'), 'amber');
+  });
+
+  test('dom lifecycle: header toggle button switches Detail/Summary, leaves work-card clicks uninterrupted, persists mode, and omits coarse cards (Task #170)', function () {
+    localStorage.removeItem('lyra.liveProgressMode');
+    var el = stage();
+    try {
+      var richMsg1 = {
+        id: 50, conversation_id: 1, recipient: { id: 2 }, state: 'delivered', delivered_at: 1000,
+        progress: {
+          phase: 'working', summary: 'Checking code',
+          bullets: [
+            { tag: 'read', state: 'done', text: '/repo/static/app.js' },
+            { tag: 'read', state: 'done', text: '/repo/static/app.js' },
+            { tag: 'git', state: 'active', text: 'git diff --check' },
+          ],
+        },
+      };
+      var richMsg2 = {
+        id: 51, conversation_id: 1, recipient: { id: 2 }, state: 'delivered', delivered_at: 1000,
+        progress: {
+          phase: 'working', summary: 'Running suite',
+          bullets: [{ tag: 'pytest', state: 'done', text: 'pytest -q (failed)' }],
+        },
+      };
+      var live1 = L.renderLive(richMsg1, { now: 1010 });
+      var live2 = L.renderLive(richMsg2, { now: 1010 });
+      el.appendChild(live1);
+      el.appendChild(live2);
+
+      // Default mode is Detail with a quiet header toggle button labeled for the target mode ("Summary").
+      assert.eq(L.getProgressMode(), 'detail');
+      assert.eq(live1.getAttribute('data-live-mode'), 'detail');
+      var btn1 = live1.querySelector('.live-mode-toggle');
+      assert.ok(btn1 && btn1.tagName === 'BUTTON' && btn1.textContent === 'Summary');
+      assert.eq(btn1.getAttribute('aria-expanded'), 'true');
+      assert.ok(live1.querySelectorAll('.work-tag').length === 3);
+
+      // Clicking inside .work-card, .work-text, or .live-status outside the toggle button MUST NOT toggle.
+      live1.querySelector('.work-card').click();
+      live1.querySelector('.work-text').click();
+      live1.querySelector('.live-label').click();
+      assert.eq(L.getProgressMode(), 'detail', 'work-card / bubble clicks stay inert');
+      assert.eq(localStorage.getItem('lyra.liveProgressMode'), null);
+
+      // Clicking .live-mode-toggle switches both visible rich bubbles to Summary and persists in localStorage.
+      btn1.focus();
+      btn1.click();
+      assert.eq(localStorage.getItem('lyra.liveProgressMode'), 'summary');
+      assert.ok(live1.classList.contains('is-summary') && live1.getAttribute('data-live-mode') === 'summary');
+      assert.ok(document.activeElement && document.activeElement.classList.contains('live-mode-toggle'),
+        'focus preserved on rebuilt toggle button');
+      assert.eq(live1.querySelector('.live-mode-toggle').textContent, 'Details');
+      assert.eq(live1.querySelector('.live-mode-toggle').getAttribute('aria-expanded'), 'false');
+      assert.eq(live1.querySelectorAll('.work-tag').length, 0);
+      assert.deep(Array.prototype.slice.call(live1.querySelectorAll('.work-text')).map(function (x) { return x.textContent; }),
+        ['Read app.js \u00d72', 'Ran git']);
+      assert.eq(live2.getAttribute('data-live-mode'), 'summary', 'second rich bubble synced');
+      assert.eq(live2.querySelector('.work-text').textContent, 'Ran pytest (failed)');
+
+      // Subsequent updateLive keeps persisted Summary mode.
+      L.updateLive(live1, richMsg1, { now: 1020 });
+      assert.eq(live1.getAttribute('data-live-mode'), 'summary');
+      assert.eq(live1.querySelectorAll('.work-tag').length, 0);
+
+      // Clicking .live-mode-toggle again switches both bubbles back to Detail.
+      live1.querySelector('.live-mode-toggle').click();
+      assert.eq(localStorage.getItem('lyra.liveProgressMode'), 'detail');
+      assert.eq(live1.getAttribute('data-live-mode'), 'detail');
+      assert.eq(live1.querySelector('.live-mode-toggle').textContent, 'Summary');
+      assert.eq(live1.querySelector('.live-mode-toggle').getAttribute('aria-expanded'), 'true');
+      assert.eq(live2.getAttribute('data-live-mode'), 'detail');
+
+      // Coarse-only card (guest / coarse owner view) renders no button and stays untouched.
+      var coarseMsg = {
+        id: 52, conversation_id: 2, recipient: { id: 2 }, state: 'delivered', delivered_at: 1000,
+        progress: {
+          phase: 'working', summary: 'Working',
+          bullets: [
+            { state: 'done', text: 'Read a file \u00d72' },
+            { state: 'active', text: 'Used a tool' },
+          ],
+        },
+      };
+      var coarseLive = L.renderLive(coarseMsg, { now: 1010 });
+      el.appendChild(coarseLive);
+      assert.eq(coarseLive.hasAttribute('data-live-mode'), false);
+      assert.eq(coarseLive.querySelector('.live-mode-toggle'), null);
+      coarseLive.querySelector('.work-card').click();
+      assert.eq(localStorage.getItem('lyra.liveProgressMode'), 'detail');
+      assert.deep(Array.prototype.slice.call(coarseLive.querySelectorAll('.work-text')).map(function (x) { return x.textContent; }),
+        ['Read a file \u00d72', 'Used a tool']);
+    } finally {
+      localStorage.removeItem('lyra.liveProgressMode');
+    }
   });
 
   test('dom question card: defer validates, guards concurrent sends and keeps the note on failure', function () {
@@ -781,6 +993,50 @@
   // Stage 4F: message reference chips
   // ---------------------------------------------------------------------------
 
+  test('markdown preserves the HTTPS link following a literal scheme URL', function () {
+    var el = stage();
+    var git = 'git+ssh://git.example/repo#12?rev=' + '1AbC'.repeat(10);
+    var https = 'https://example.org/commit/' + 'De09'.repeat(16);
+    var samples = ['["' + git + '","' + https + '"]', '<' + git + '><' + https + '>',
+      "'" + git + "','" + https + "'"];
+    samples.forEach(function (source) {
+      M.renderInto(el, source, {renderHash: function () { throw new Error('hash inside URL'); }});
+      var links = el.querySelectorAll('a');
+      assert.eq(links.length, 1, source);
+      assert.eq(links[0].getAttribute('href'), https);
+      assert.eq(el.textContent, source);
+    });
+  });
+
+  test('markdown folds eligible hashes only in transcript text and inline code', function () {
+    var el = stage(), a = '1AbC'.repeat(10), b = 'De09'.repeat(16), seen = [];
+    var source = [
+      '## ' + a, '**' + b + '**', '> ' + a, '- ' + b,
+      '| Item | Value |\n| --- | --- |\n| Hash | ' + a + ' |',
+      '`' + b + '` and `' + a + '..' + b + '`',
+      '[' + a + '](https://example.test/' + b + ')',
+      'git+ssh://git.example/repo?rev=' + a + ' and `ssh://git.example/' + b + '`',
+      '`svn+ssh://git.example/?tree=' + b + '` and git+ssh://git.example/repo#12?rev=' + a,
+      'HTTPS://example.test/#12?rev=' + a + ' and sha256:' + b + ' and ' + a + '..' + b,
+      '```text\n' + a + '\n```',
+      '```lyra-questions\n' + JSON.stringify({title: 'T', questions: [{id: 'q', label: b, type: 'text'}]}) + '\n```',
+      ['0'.repeat(40), 'f'.repeat(39), 'a'.repeat(41), 'a'.repeat(63), b+'f', '0x'+a, a+'_item', '/'+b, b+'-tag'].join(' ')
+    ].join('\n\n');
+    M.renderInto(el, source, {renderHash: function (value, index) {
+      assert.eq(index, seen.length);
+      seen.push(value);
+      var btn = document.createElement('button');
+      btn.className = 'md-hash';
+      btn.textContent = value;
+      return btn;
+    }});
+    assert.deep(seen, [b, a, b, a, b, a, b, b, a, b]);
+    assert.eq(el.querySelectorAll('.md-code .md-hash').length, 2);
+    assert.ok(!el.querySelector('.md-h .md-hash, pre .md-hash, a .md-hash, .md-q .md-hash'));
+    M.renderInto(el, a + ' and `' + b + '`');
+    assert.ok(!el.querySelector('.md-hash'), 'other Markdown previews stay literal');
+  });
+
   test('dom markdown: "#id" chips are buttons that report the id; never in code, links, headings or labels', function () {
     var el = stage();
     var got = [];
@@ -816,21 +1072,25 @@
     assert.ok(h1 <= h2 + 1, 'line height with chips ' + h1 + ' vs ' + h2);
   });
 
-  test('dom markdown: "Task #12" is a task chip; a bare "#12" stays a message chip (Task #28)', function () {
+  test('dom markdown: "Task #12" and "Tasks #9" are task chips; a bare "#12" stays a message chip (Task #28 / #142)', function () {
     var el = stage();
     var tasks = [], msgs = [];
-    var src = 'Done in Task #15, see #1033. Also task #7; subtask #3 and Tasks #9 stay as they are.\n\n## Task #4 heading\n\n`Task #5`';
+    var src = 'Done in Task #15, see #1033. Also task #7; subtask #3 stays text while Tasks #9 is a task chip.\n\n## Task #4 heading\n\n`Task #5`';
     M.renderInto(el, src, { onJumpMessage: function (id) { msgs.push(id); }, onJumpTask: function (id) { tasks.push(id); } });
     var tchips = Array.prototype.slice.call(el.querySelectorAll('.md-task-ref'));
-    assert.deep(tchips.map(function (c) { return c.getAttribute('data-task-id'); }), ['15', '7']);
-    assert.deep(tchips.map(function (c) { return c.querySelector('.md-msg-ref-id').textContent; }), ['Task #15', 'task #7']);
+    assert.deep(tchips.map(function (c) { return c.getAttribute('data-task-id'); }), ['15', '7', '9']);
+    assert.deep(tchips.map(function (c) { return c.querySelector('.md-msg-ref-id').textContent; }), ['Task #15', 'task #7', 'Tasks #9']);
     tchips.forEach(function (c) {
       assert.eq(c.tagName, 'BUTTON');
       assert.eq(c.getAttribute('aria-label'), 'Open task #' + c.getAttribute('data-task-id'));
       assert.ok(!c.hasAttribute('data-msg-id'), 'a task chip is not a message chip');
+      assert.ok(c.querySelector('svg.md-task-ref-icon[aria-hidden="true"]'), 'task micro-icon');
     });
     var mchips = Array.prototype.slice.call(el.querySelectorAll('.md-msg-ref:not(.md-task-ref)'));
-    assert.deep(mchips.map(function (c) { return c.getAttribute('data-msg-id'); }), ['1033', '3', '9']);
+    assert.deep(mchips.map(function (c) { return c.getAttribute('data-msg-id'); }), ['1033', '3']);
+    mchips.forEach(function (c) {
+      assert.ok(c.querySelector('svg.md-msg-ref-icon[aria-hidden="true"]'), 'message micro-icon');
+    });
     assert.ok(el.querySelector('.md-h2').textContent === 'Task #4 heading' && !el.querySelector('.md-h2 button'), 'heading text');
     assert.eq(el.querySelector('code.md-code').textContent, 'Task #5');
     tchips[0].click();
@@ -846,9 +1106,122 @@
     });
     // Without onJumpTask (previews, excerpts): plain text, and its "#15" is not a message chip either.
     var plain = stage();
-    M.renderInto(plain, 'Task #15', { onJumpMessage: function () {} });
+    M.renderInto(plain, 'Task #15 / #16', { onJumpMessage: function () {} });
     assert.eq(plain.querySelectorAll('button').length, 0);
-    assert.eq(plain.textContent, 'Task #15');
+    assert.eq(plain.textContent, 'Task #15 / #16');
+  });
+
+  test('dom markdown: task-run continuation chips inherit Task #141 tooltips, left-click, and middle-click (Task #142)', function () {
+    var el = stage();
+    var left = [], mid = [], msgs = [];
+    var src = 'Task #139 / #140; \u4efb\u52a1 #141\u3001#142 fixes #5705.';
+    M.renderInto(el, src, {
+      onJumpMessage: function (id) { msgs.push(id); },
+      onJumpTask: function (id) { left.push(id); },
+      onMiddleJumpTask: function (id) { mid.push(id); },
+      taskTip: function (id) {
+        return { tip: 'Task #' + id + ': Title ' + id, ariaLabel: 'Task #' + id + ': Title ' + id, fullTip: true };
+      },
+    });
+    var tchips = Array.prototype.slice.call(el.querySelectorAll('.md-task-ref'));
+    assert.deep(tchips.map(function (c) { return c.getAttribute('data-task-id'); }), ['139', '140', '141', '142']);
+    assert.deep(tchips.map(function (c) { return c.querySelector('.md-msg-ref-id').textContent; }), ['Task #139', '#140', '\u4efb\u52a1 #141', '#142']);
+    assert.eq(tchips[1].getAttribute('data-tip'), 'Task #140: Title 140');
+    assert.eq(tchips[3].getAttribute('data-tip'), 'Task #142: Title 142');
+    tchips[1].click();
+    tchips[3].dispatchEvent(new MouseEvent('auxclick', { button: 1, bubbles: true, cancelable: true }));
+    var mchips = Array.prototype.slice.call(el.querySelectorAll('.md-msg-ref:not(.md-task-ref)'));
+    assert.deep(mchips.map(function (c) { return c.getAttribute('data-msg-id'); }), ['5705']);
+    mchips[0].click();
+    assert.deep([left, mid, msgs], [[140], [142], [5705]]);
+  });
+
+  test('dom markdown: Task #N chip supports full title tooltip, left-click chat, and middle-click projects (Task #141)', function () {
+    var el = stage();
+    var left = [], mid = [], msgs = [];
+    M.renderInto(el, 'Check Task #137, missing Task #999; see #42.', {
+      onJumpMessage: function (id) { msgs.push(id); },
+      onJumpTask: function (id) { left.push(id); },
+      onMiddleJumpTask: function (id) { mid.push(id); },
+      taskTip: function (id) {
+        if (id === 137) {
+          return {
+            tip: 'Task #137: Verify Windows Legatus reasoning flag end to end\nClick: task chat · Middle-click: Projects',
+            ariaLabel: 'Task #137: Verify Windows Legatus reasoning flag end to end',
+            fullTip: true,
+          };
+        }
+        return { tip: 'Task #' + id, ariaLabel: 'Task #' + id, fullTip: false };
+      },
+    });
+    var known = el.querySelector('.md-task-ref[data-task-id="137"]');
+    var missing = el.querySelector('.md-task-ref[data-task-id="999"]');
+    var msgChip = el.querySelector('.md-msg-ref[data-msg-id="42"]');
+    assert.ok(known && missing && msgChip, 'all three chips rendered');
+    assert.ok(known.getAttribute('data-tip').indexOf('Verify Windows Legatus reasoning flag end to end') !== -1, 'full title in data-tip');
+    assert.ok(known.hasAttribute('data-tip-full'), 'known task chip opts into full-hint wrapping');
+    assert.eq(missing.getAttribute('data-tip'), 'Task #999', 'unknown task falls back cleanly');
+    assert.ok(!missing.hasAttribute('data-tip-full'), 'fallback does not need full-hint');
+    known.click();
+    assert.deep([left, mid], [[137], []]);
+    var down = new MouseEvent('mousedown', { button: 1, bubbles: true, cancelable: true });
+    known.dispatchEvent(down);
+    assert.ok(down.defaultPrevented, 'middle mousedown prevents browser autoscroll');
+    known.dispatchEvent(new MouseEvent('auxclick', { button: 1, bubbles: true, cancelable: true }));
+    assert.deep([left, mid], [[137], [137]]);
+    msgChip.click();
+    assert.deep(msgs, [42]);
+  });
+
+  test('dom markdown: Project #N chips gate on canJumpProject, support hover/click/middle-click, and Conv #N stays plain text (Task #167)', function () {
+    var el = stage();
+    var left = [], mid = [], msgs = [];
+    var src = 'Check Project #1, Projects #1, #2 and #999, \u9879\u76ee #1\u3001#999; Conv #10, #11; Conversation #333; Chat #5; \u4f1a\u8bdd #10; see #42.\n\n## Project #1 heading\n\n`Project #1`';
+    M.renderInto(el, src, {
+      onJumpMessage: function (id) { msgs.push(id); },
+      canJumpProject: function (id) { return id === 1 || id === 2; },
+      onJumpProject: function (id) { left.push(id); },
+      onMiddleJumpProject: function (id) { mid.push(id); },
+      projectTip: function (id) {
+        return {
+          tip: 'Project #' + id + ' \u00b7 Lyra (Active)\n3 open tasks \u00b7 4 members\nLeft-click: Projects \u00b7 Middle-click: chat',
+          ariaLabel: 'Project #' + id + ': Lyra (Active)',
+          fullTip: true,
+        };
+      },
+    });
+    var pchips = Array.prototype.slice.call(el.querySelectorAll('.md-project-ref'));
+    assert.deep(pchips.map(function (c) { return c.getAttribute('data-project-id'); }), ['1', '1', '2', '1']);
+    assert.deep(pchips.map(function (c) { return c.querySelector('.md-msg-ref-id').textContent; }), ['Project #1', 'Projects #1', '#2', '\u9879\u76ee #1']);
+    pchips.forEach(function (c) {
+      assert.eq(c.tagName, 'BUTTON');
+      assert.ok(!c.hasAttribute('data-msg-id'), 'project chip is not a message chip');
+      assert.ok(c.querySelector('svg.md-project-ref-icon[aria-hidden="true"]'), 'project folder icon');
+      assert.ok(c.hasAttribute('data-tip-full'), 'project chip opts into full-hint wrapping');
+    });
+    assert.ok(pchips[0].getAttribute('data-tip').indexOf('Lyra (Active)') !== -1, 'tooltip carries project name and status');
+    assert.eq(pchips[0].getAttribute('aria-label'), 'Project #1: Lyra (Active)');
+    // Unauthorized/unknown #999 and all Conv/Conversation/Chat/CJK session refs stay plain text (only #42 is a message chip).
+    assert.ok(!el.querySelector('.md-project-ref[data-project-id="999"]'), 'unknown project stays plain text');
+    var mchips = Array.prototype.slice.call(el.querySelectorAll('.md-msg-ref:not(.md-project-ref):not(.md-task-ref):not(.md-memory-ref)'));
+    assert.deep(mchips.map(function (c) { return c.getAttribute('data-msg-id'); }), ['42']);
+    assert.ok(el.querySelector('.md-h2').textContent === 'Project #1 heading' && !el.querySelector('.md-h2 button'), 'heading stays plain text');
+    assert.eq(el.querySelector('code.md-code').textContent, 'Project #1');
+    // Left-click and middle-click callbacks fire cleanly.
+    pchips[2].click();
+    assert.deep([left, mid, msgs], [[2], [], []]);
+    var down = new MouseEvent('mousedown', { button: 1, bubbles: true, cancelable: true });
+    pchips[0].dispatchEvent(down);
+    assert.ok(down.defaultPrevented, 'middle mousedown prevents autoscroll');
+    pchips[0].dispatchEvent(new MouseEvent('auxclick', { button: 1, bubbles: true, cancelable: true }));
+    assert.deep([left, mid, msgs], [[2], [1], []]);
+    mchips[0].click();
+    assert.deep([left, mid, msgs], [[2], [1], [42]]);
+    // Without canJumpProject (or returning false): strictly plain text and NOT a message chip either.
+    var plain = stage();
+    M.renderInto(plain, 'Project #1 / #2 and Conv #10', { onJumpMessage: function () {}, onJumpProject: function () {} });
+    assert.eq(plain.querySelectorAll('button').length, 0, 'fail-closed without canJumpProject');
+    assert.eq(plain.textContent, 'Project #1 / #2 and Conv #10');
   });
 
   test('dom markdown: without onJumpMessage, "#id" stays plain text (previews, excerpts)', function () {
@@ -1025,6 +1398,1832 @@
       assert.eq(document.activeElement, cards[1], 'focus lands on card container, not an input control');
     } finally {
       root.remove();
+    }
+  });
+
+  test('dom lifecycle: maxBullets expands live work-card beyond default 6 rows (Task #152)', function () {
+    var bullets = [];
+    for (var i = 1; i <= 9; i++) bullets.push({ tag: 'step', text: 'Step ' + i, status: i < 8 ? 'done' : i === 8 ? 'active' : 'pending' });
+    var msg = { id: 50, state: 'delivered', delivered_at: 1000,
+      progress: { phase: 'working', summary: 'Long plan', bullets: bullets, updated_at: 1010, stale: false } };
+    var compact = L.renderLive(msg, { now: 1020, agentStatus: 'working', staleSec: 120 });
+    assert.eq(compact.querySelectorAll('.work-bullet').length, 6, 'threads keep 6 visible bullets');
+    assert.ok(compact.querySelector('.work-more'), 'compact thread shows earlier-steps notice');
+    var full = L.renderLive(msg, { now: 1020, agentStatus: 'working', staleSec: 120, maxBullets: 50 });
+    assert.eq(full.querySelectorAll('.work-bullet').length, 9, 'inspector shows all bullets');
+    assert.eq(full.querySelector('.work-more'), null, 'no truncation notice when maxBullets covers all');
+  });
+
+  test('dom work-inspector: patches live progress in place with zero refetch on message_progress SSE', function () {
+    var WI = window.LyraWorkInspector;
+    var dlg = document.createElement('dialog');
+    dlg.id = 'work-drawer-test';
+    dlg.className = 'drawer-sheet';
+    var h = document.createElement('header');
+    var av = document.createElement('span'); av.id = 'work-avatar';
+    var hd = document.createElement('h2'); hd.id = 'work-heading';
+    var st = document.createElement('span'); st.id = 'work-status';
+    var cl = document.createElement('button'); cl.id = 'work-close'; cl.type = 'button';
+    h.append(av, hd, st, cl);
+    var body = document.createElement('div'); body.id = 'work-body';
+    var sr = document.createElement('p'); sr.id = 'work-live';
+    dlg.append(h, body, sr);
+    document.body.appendChild(dlg);
+    var calls = 0;
+    var snap = {
+      server_now: 2000,
+      agent: { id: 9, handle: 'gem', display_name: 'Gem', effective_status: 'working', online: true, hold: false, hold_since: null },
+      now: {
+        message_id: 42, delivery_id: 7,
+        conversation: { id: 10, kind: 'task', title: 'Inspect', project_id: 1, task_id: 152 },
+        sender: { id: 1, kind: 'owner', handle: 'owner', display_name: 'William' },
+        snippet: 'Run live check', started_at: 1980,
+        progress: { phase: 'working', summary: 'Initial step', bullets: [{ tag: 'read', text: 'First', status: 'active' }], updated_at: 1995, stale: false },
+      },
+      idle_since: null, last_conversation: null,
+      delivering: [], waiting: [], waiting_total: 0,
+      capabilities: { can_front: false, can_priority: false, can_cancel: false },
+    };
+    var resolveApi;
+    var insp = WI.create({
+      dialog: dlg,
+      api: function () {
+        calls += 1;
+        return new Promise(function (res) { resolveApi = res; });
+      },
+      getAgent: function () { return { id: 9, handle: 'gem', display_name: 'Gem', presence: { online: true, effective_status: 'working' } }; },
+      isGuest: function () { return false; },
+      staleSec: function () { return 120; },
+    });
+    insp.open(9);
+    assert.eq(calls, 1, 'initial open triggers one snapshot fetch');
+    resolveApi(snap);
+    return new Promise(function (resolve) { setTimeout(resolve, 0); }).then(function () {
+      var liveBefore = body.querySelector('.wi-live-card');
+      assert.ok(liveBefore && liveBefore.textContent.indexOf('Initial step') !== -1, 'initial progress rendered');
+      // Unrelated agent event does nothing
+      insp.onEvent('message_progress', { recipient_id: 99, message_id: 42, phase: 'working', summary: 'Other agent', bullets: [] });
+      // Target agent progress tick patches in place without a second HTTP fetch
+      insp.onEvent('message_progress', {
+        recipient_id: 9, message_id: 42, phase: 'working', summary: 'Patched in place',
+        bullets: [{ tag: 'read', text: 'First', state: 'done' }, { tag: 'test', text: 'Second', state: 'active' }],
+        updated_at: 2005,
+      });
+      assert.eq(calls, 1, 'message_progress SSE triggers zero HTTP refetch');
+      assert.eq(body.querySelector('.wi-live-card'), liveBefore, 'same DOM live node patched in place');
+      assert.ok(liveBefore.textContent.indexOf('Patched in place') !== -1, 'updated summary visible');
+      assert.eq(liveBefore.querySelectorAll('.work-bullet').length, 2, 'updated bullets visible');
+    }).finally(function () {
+      insp.close({ immediate: true });
+      dlg.remove();
+    });
+  });
+
+  test('dom drawer-resize: pointer drag, backdrop-click guard, keyboard resize/reset, and focus fallback under live CSP', function () {
+    var DR = window.LyraDrawerResize;
+    var WI = window.LyraWorkInspector;
+    var RV = window.LyraRecentViews;
+    assert.ok(DR && typeof DR.attach === 'function', 'LyraDrawerResize available');
+    var mem = RV.memoryStorage();
+    var dlg = document.createElement('dialog');
+    dlg.className = 'drawer-sheet';
+    var dismissed = 0;
+    dlg.addEventListener('click', function (ev) {
+      if (ev.target === dlg) dismissed += 1;
+    });
+    document.body.appendChild(dlg);
+    var winListeners = {};
+    var fakeWin = {
+      innerWidth: 1200,
+      addEventListener: function (type, fn) { (winListeners[type] = winListeners[type] || []).push(fn); },
+      removeEventListener: function (type, fn) {
+        if (!winListeners[type]) return;
+        winListeners[type] = winListeners[type].filter(function (f) { return f !== fn; });
+      },
+      emit: function (type, ev) { (winListeners[type] || []).slice().forEach(function (fn) { fn(ev); }); },
+    };
+    var ctl = DR.attach([dlg], { win: fakeWin, doc: document, storage: mem });
+    var wd = null;
+    try {
+      var hdl = dlg.querySelector('.drawer-resize-handle');
+      assert.ok(hdl, 'handle attached');
+      assert.eq(hdl.getAttribute('role'), 'separator');
+      assert.eq(hdl.getAttribute('aria-orientation'), 'vertical');
+      assert.eq(hdl.getAttribute('aria-label'), 'Resize side drawer');
+      assert.eq(hdl.getAttribute('tabindex'), '0');
+      assert.eq(hdl.getAttribute('aria-valuemin'), '320');
+      assert.eq(hdl.getAttribute('aria-valuemax'), '960');
+
+      // Pointer drag updates --drawer-width, persists on pointerup, and guards trailing backdrop click.
+      hdl.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 1, clientX: 816, bubbles: true, cancelable: true }));
+      assert.ok(dlg.classList.contains('is-resizing'));
+      fakeWin.emit('pointermove', { pointerId: 1, clientX: 600 });
+      assert.eq(document.documentElement.style.getPropertyValue('--drawer-width'), '600px');
+      fakeWin.emit('pointerup', { type: 'pointerup', pointerId: 1, clientX: 600 });
+      assert.ok(!dlg.classList.contains('is-resizing'));
+      assert.eq(mem.getItem(DR.STORAGE_KEY), '600');
+      assert.eq(hdl.getAttribute('aria-valuenow'), '600');
+      dlg.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      assert.eq(dismissed, 0, 'post-drag backdrop click is suppressed');
+
+      // Keyboard ArrowLeft widens (+24), Shift+ArrowLeft (+64), ArrowRight narrows (-24), Home resets.
+      hdl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      assert.eq(ctl.getWidth(), 624);
+      hdl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true, bubbles: true, cancelable: true }));
+      assert.eq(ctl.getWidth(), 688);
+      hdl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+      assert.eq(ctl.getWidth(), 664);
+      hdl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }));
+      assert.eq(ctl.getWidth(), null);
+      assert.eq(document.documentElement.style.getPropertyValue('--drawer-width'), '');
+      assert.eq(mem.getItem(DR.STORAGE_KEY), null);
+
+      // Double-click resets persisted width; phone viewport (<600px) ignores drag/keyboard resize.
+      ctl.applyWidth(520, true);
+      assert.eq(mem.getItem(DR.STORAGE_KEY), '520');
+      hdl.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+      assert.eq(ctl.getWidth(), null);
+      assert.eq(mem.getItem(DR.STORAGE_KEY), null);
+
+      fakeWin.innerWidth = 390;
+      hdl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      assert.eq(ctl.getWidth(), null, 'phone viewport ignores keyboard resize');
+
+      // WorkInspector onStateChange and onCloseFocusFallback pass detached header trigger cleanly.
+      wd = document.createElement('dialog');
+      var h = document.createElement('header');
+      var av = document.createElement('span'); av.id = 'work-avatar';
+      var title = document.createElement('h2'); title.id = 'work-heading';
+      var st = document.createElement('span'); st.id = 'work-status';
+      var closeB = document.createElement('button'); closeB.id = 'work-close';
+      var body = document.createElement('div'); body.id = 'work-body';
+      var live = document.createElement('p'); live.id = 'work-live';
+      h.append(av, title, st, closeB);
+      wd.append(h, body, live);
+      document.body.appendChild(wd);
+      var states = [];
+      var fallbackTrigger = null;
+      var fakeTrig = document.createElement('button');
+      fakeTrig.setAttribute('aria-controls', 'work-drawer');
+      document.body.appendChild(fakeTrig);
+      var wi = WI.create({
+        dialog: wd,
+        api: function () { return new Promise(function () {}); },
+        getAgent: function () { return { id: 5, handle: 'gem', display_name: 'Gem', presence: {} }; },
+        isGuest: function () { return false; },
+        onStateChange: function (aid, isOpen) { states.push([aid, isOpen]); },
+        onCloseFocusFallback: function (aid, trig) { fallbackTrigger = [aid, trig]; },
+      });
+      wi.open(5, fakeTrig);
+      fakeTrig.remove();
+      wi.close({ immediate: true });
+      assert.deep(states, [[5, true], [5, false]]);
+      assert.ok(fallbackTrigger && fallbackTrigger[0] === 5 && fallbackTrigger[1] === fakeTrig);
+    } finally {
+      ctl.destroy();
+      document.documentElement.style.removeProperty('--drawer-width');
+      if (wd) wd.remove();
+      dlg.remove();
+    }
+  });
+
+  test('dom chatTabs: pure DOM sibling buttons (never nested) and storage reload under live CSP', function () {
+    var RV = window.LyraRecentViews;
+    var mem = RV.memoryStorage();
+    var ct = RV.createChatTabs(mem, { maxTabs: 8 });
+    ct.open({ type: 'conv', id: 11 });
+    ct.open({ type: 'conv', id: 22 });
+    var nav = document.createElement('nav');
+    nav.className = 'chat-tabs';
+    nav.setAttribute('aria-label', 'Open chats');
+    var ul = document.createElement('ul');
+    ul.className = 'chat-tabs-list';
+    ct.list().forEach(function (t, idx) {
+      var li = document.createElement('li');
+      li.className = 'chat-tab' + (idx === 1 ? ' is-active' : '');
+      var openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'chat-tab-open';
+      if (idx === 1) openBtn.setAttribute('aria-current', 'page');
+      openBtn.textContent = 'Chat #' + t.id;
+      var closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'chat-tab-close';
+      closeBtn.setAttribute('aria-label', 'Close Chat #' + t.id);
+      closeBtn.textContent = '\u00d7';
+      li.append(openBtn, closeBtn);
+      ul.appendChild(li);
+    });
+    nav.appendChild(ul);
+    document.body.appendChild(nav);
+    try {
+      assert.eq(nav.querySelectorAll('button button').length, 0, 'never nests buttons');
+      assert.eq(nav.querySelectorAll('.chat-tab-open[aria-current="page"]').length, 1);
+      assert.eq(nav.querySelectorAll('.chat-tab-close').length, 2);
+      // Cross-window reload syncs updated storage cleanly (including move reorder).
+      var other = RV.createChatTabs(mem, { maxTabs: 8 });
+      other.open({ type: 'conv', id: 33 }, { activeKey: 'conv:11', afterKey: 'conv:11' });
+      assert.ok(other.move('conv:33', 0));
+      ct.reload();
+      assert.deep(ct.keys(), ['conv:33', 'conv:11', 'conv:22']);
+      // CSSOM transform sliding and .sr-only move announcement stay CSP-clean.
+      var status = document.createElement('span');
+      status.className = 'sr-only';
+      status.setAttribute('role', 'status');
+      status.setAttribute('aria-live', 'polite');
+      status.textContent = 'Chat #33 moved to position 1 of 3';
+      nav.appendChild(status);
+      ul.firstChild.style.transform = 'translate3d(12px, 0px, 0px)';
+      assert.eq(ul.firstChild.style.transform, 'translate3d(12px, 0px, 0px)');
+      assert.eq(status.textContent, 'Chat #33 moved to position 1 of 3');
+    } finally {
+      nav.remove();
+    }
+  });
+
+  test('dom context-menu icons: pure SVG .ctx-ico preserves exact textContent and aria-hidden under live CSP', function () {
+    var SVG_NS = 'http://www.w3.org/2000/svg';
+    var menu = document.createElement('div');
+    menu.className = 'ctx-menu';
+    menu.setAttribute('role', 'menu');
+    function makeItem(act, label, opts) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ctx-item';
+      btn.setAttribute('role', 'menuitem');
+      btn.setAttribute('data-act', act);
+      var ico = document.createElement('span');
+      ico.className = 'ctx-ico' + (opts && opts.active ? ' is-active' : '');
+      ico.setAttribute('aria-hidden', 'true');
+      var svg = document.createElementNS(SVG_NS, 'svg');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('width', '15');
+      svg.setAttribute('height', '15');
+      svg.setAttribute('aria-hidden', 'true');
+      svg.setAttribute('focusable', 'false');
+      var p = document.createElementNS(SVG_NS, 'path');
+      p.setAttribute('d', 'M12 3.5l2.6 5.3 5.9.8-4.2 4.1 1 5.8L12 16.7 6.7 19.5l1-5.8-4.2-4.1 5.9-.8z');
+      p.setAttribute('fill', opts && opts.filled ? 'currentColor' : 'none');
+      p.setAttribute('stroke', 'currentColor');
+      p.setAttribute('stroke-width', '2');
+      svg.appendChild(p);
+      ico.appendChild(svg);
+      var span = document.createElement('span');
+      span.className = 'ctx-label';
+      span.textContent = label;
+      btn.append(ico, span);
+      if (opts && opts.suffix) {
+        var suf = document.createElement('span');
+        suf.className = 'ctx-id tnum';
+        suf.textContent = opts.suffix;
+        btn.appendChild(suf);
+      }
+      return btn;
+    }
+    menu.append(
+      makeItem('open-new-tab', 'Open in new tab'),
+      makeItem('favorite', 'Star message'),
+      makeItem('favorite-on', 'Unstar message', { filled: true, active: true }),
+      makeItem('copy-id', 'Copy ID', { suffix: '#123' })
+    );
+    document.body.appendChild(menu);
+    try {
+      var items = Array.prototype.slice.call(menu.querySelectorAll('[role="menuitem"]'));
+      assert.deep(items.map(function (b) { return b.textContent; }),
+        ['Open in new tab', 'Star message', 'Unstar message', 'Copy ID#123']);
+      items.forEach(function (b) {
+        var ico = b.querySelector('.ctx-ico');
+        var svg = ico && ico.querySelector('svg[aria-hidden="true"][focusable="false"]');
+        assert.ok(ico && svg, 'pure SVG icon wrapper present');
+        assert.eq(ico.textContent, '', 'zero text nodes inside .ctx-ico');
+      });
+      var starPath = menu.querySelector('[data-act="favorite-on"] .ctx-ico.is-active path');
+      assert.ok(starPath && starPath.getAttribute('fill') === 'currentColor', 'starred icon is filled');
+    } finally {
+      menu.remove();
+    }
+  });
+
+  test('memory-notebook DOM: mountNotebook inline CRUD, split preview, SSE edit preservation, conflict & delete confirm', function () {
+    var NB = window.LyraMemoryNotebook;
+    NB.clearAllDrafts();
+    var host = document.createElement('div');
+    document.body.appendChild(host);
+    var calls = [];
+    var data = {
+      scope: 'charter', scope_id: null, tier: 'member',
+      entries: [
+        { id: 10, scope: 'charter', tier: 'member', body: 'First charter entry.', status: 'active', version: 1,
+          author: { id: 1, display_name: 'William' }, updated_by: { id: 1, display_name: 'William' }, created_at: 100, updated_at: 100 },
+        { id: 11, scope: 'charter', tier: 'member', body: 'Pending proposal.', status: 'proposed', version: 1,
+          author: { id: 2, display_name: 'Gem' }, updated_by: { id: 2, display_name: 'Gem' }, created_at: 101, updated_at: 101 },
+      ],
+      used: 20, cap: 4000, over_cap: false, can_write: true, can_curate: true, revision: 1,
+    };
+    var failConflict = true;
+    var nb = NB.mountNotebook(host, {
+      scope: 'charter',
+      tier: 'member',
+      title: 'Member charter',
+      mode: 'curate',
+      emptyText: 'No charter entries yet.',
+      viewerId: 1,
+      api: function (method, path, body) {
+        calls.push([method, path, body]);
+        if (method === 'GET') return Promise.resolve(data);
+        if (method === 'POST' && path === '/api/v1/memory') {
+          var nid = 20 + calls.length;
+          data = Object.assign({}, data, {
+            entries: data.entries.concat([{ id: nid, scope: 'charter', tier: 'member', body: body.body, status: 'active',
+              version: 1, author: { id: 1, display_name: 'William' }, updated_by: { id: 1, display_name: 'William' },
+              created_at: 120, updated_at: 120 }]),
+          });
+          return Promise.resolve({ entry: data.entries[data.entries.length - 1] });
+        }
+        if (method === 'PATCH' && path === '/api/v1/memory/10') {
+          if (failConflict) {
+            failConflict = false;
+            var err = new Error('conflict');
+            err.status = 409; err.code = 'version_conflict'; err.data = { error: 'version_conflict', current_version: 2 };
+            data = Object.assign({}, data, {
+              entries: [Object.assign({}, data.entries[0], { body: 'Remote edit v2.', version: 2 })].concat(data.entries.slice(1)),
+            });
+            return Promise.reject(err);
+          }
+          data = Object.assign({}, data, {
+            entries: [Object.assign({}, data.entries[0], { body: body.body, version: 3 })].concat(data.entries.slice(1)),
+          });
+          return Promise.resolve({ entry: data.entries[0] });
+        }
+        if (method === 'DELETE' && path.indexOf('/api/v1/memory/10') === 0) {
+          data = Object.assign({}, data, { entries: data.entries.slice(1) });
+          return Promise.resolve({ removed: true });
+        }
+        if (method === 'POST' && path.indexOf('/approve') !== -1) {
+          data = Object.assign({}, data, {
+            entries: [data.entries[0], Object.assign({}, data.entries[1], { status: 'active', version: 2 })],
+          });
+          return Promise.resolve({ approved: true });
+        }
+        return Promise.resolve({});
+      },
+    });
+    return nb.refresh().then(function () {
+      assert.eq(host.querySelectorAll('.nb-row').length, 2, 'renders active and proposed rows');
+      assert.ok(host.querySelector('.nb-approve-btn'), 'renders Approve button on proposed row');
+      // 1. Add composer multi-paragraph split preview.
+      host.querySelector('.nb-add-btn').click();
+      var ta = host.querySelector('.nb-add-form .nb-textarea');
+      ta.value = '- Bullet one.\n- Bullet two.';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      assert.ok(!host.querySelector('.nb-split-box').hidden, 'split banner offered');
+      host.querySelector('.nb-split-toggle').click();
+      assert.eq(host.querySelectorAll('.nb-split-preview li').length, 2, '2 preview entries');
+      host.querySelector('.nb-add-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      return new Promise(function (r) { setTimeout(r, 20); });
+    }).then(function () {
+      assert.eq(calls.filter(function (c) { return c[0] === 'POST' && c[1] === '/api/v1/memory'; }).length, 2, 'split saved 2 entries');
+      // 2. Edit row 10: remote update while editing keeps draft and shows changed elsewhere.
+      host.querySelector('.nb-row[data-memory-id="10"] .nb-edit-btn').click();
+      var editTa = host.querySelector('.nb-row[data-memory-id="10"] .nb-textarea');
+      editTa.value = 'My in-flight draft';
+      editTa.dispatchEvent(new Event('input', { bubbles: true }));
+      nb.setData(Object.assign({}, data, {
+        entries: [Object.assign({}, data.entries[0], { body: 'Sibling update', version: 2 })].concat(data.entries.slice(1)),
+      }));
+      assert.eq(host.querySelector('.nb-row[data-memory-id="10"] .nb-textarea').value, 'My in-flight draft', 'draft preserved across SSE update');
+      assert.ok(!host.querySelector('.nb-row[data-memory-id="10"] .nb-conflict').hidden, 'changed elsewhere banner shown');
+      // Trigger 409 conflict path, then Replace with mine.
+      host.querySelector('.nb-row[data-memory-id="10"] .nb-edit-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      return new Promise(function (r) { setTimeout(r, 20); });
+    }).then(function () {
+      assert.ok(!host.querySelector('.nb-conflict').hidden, '409 keeps conflict UI open');
+      host.querySelector('.nb-conflict-replace').click();
+      return new Promise(function (r) { setTimeout(r, 20); });
+    }).then(function () {
+      assert.ok(!host.querySelector('.nb-edit-form'), 'Replace with mine resolved edit');
+      assert.eq(data.entries[0].body, 'My in-flight draft');
+      // 3. Inline delete confirmation without window.confirm.
+      host.querySelector('.nb-row[data-memory-id="10"] .nb-del-btn').click();
+      assert.ok(host.querySelector('.nb-del-prompt') && host.querySelector('.nb-del-confirm'), 'inline delete prompt rendered');
+      host.querySelector('.nb-del-confirm').click();
+      return new Promise(function (r) { setTimeout(r, 20); });
+    }).then(function () {
+      assert.ok(!host.querySelector('.nb-row[data-memory-id="10"]'), 'row 10 deleted');
+    }).finally(function () {
+      NB.clearAllDrafts();
+      nb.destroy();
+      host.remove();
+    });
+  });
+
+  test('memory-notebook DOM: in-place focus preservation, tier switch isolation, and remote delete of edited draft', function () {
+    var NB = window.LyraMemoryNotebook;
+    NB.clearAllDrafts();
+    var host = document.createElement('div');
+    document.body.appendChild(host);
+    var aborted = 0;
+    var memberData = {
+      scope: 'charter', scope_id: null, tier: 'member',
+      entries: [
+        { id: 101, scope: 'charter', tier: 'member', body: 'Member rule.', status: 'active', version: 1,
+          author: { id: 1, display_name: 'William' }, updated_by: { id: 1, display_name: 'William' }, created_at: 100, updated_at: 100 },
+      ],
+      used: 12, cap: 4000, over_cap: false, can_write: true, can_curate: true, revision: 1,
+    };
+    var senatorData = {
+      scope: 'charter', scope_id: null, tier: 'senator',
+      entries: [
+        { id: 202, scope: 'charter', tier: 'senator', body: 'Senator rule.', status: 'active', version: 1,
+          author: { id: 1, display_name: 'William' }, updated_by: { id: 1, display_name: 'William' }, created_at: 110, updated_at: 110 },
+      ],
+      used: 13, cap: 4000, over_cap: false, can_write: true, can_curate: true, revision: 1,
+    };
+    var nb = NB.mountNotebook(host, {
+      scope: 'charter',
+      tier: 'member',
+      title: 'Member charter',
+      mode: 'curate',
+      emptyText: 'No charter entries yet.',
+      viewerId: 1,
+      api: function (_method, _path, _body, opts) {
+        return new Promise(function (resolve, reject) {
+          if (opts && opts.signal) {
+            opts.signal.addEventListener('abort', function () {
+              aborted += 1;
+              var err = new Error('Aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          }
+          setTimeout(function () { resolve(memberData); }, 100);
+        });
+      },
+    });
+    try {
+      // 1. Unchanged setData refresh keeps exact DOM node attached & focused.
+      nb.setData(memberData);
+      var row = host.querySelector('.nb-row[data-memory-id="101"]');
+      row.focus();
+      assert.eq(document.activeElement, row, 'row focused before refresh');
+      nb.setData(JSON.parse(JSON.stringify(memberData)));
+      assert.eq(document.activeElement, row, 'unchanged refresh preserves row focus');
+      assert.eq(host.querySelector('.nb-row[data-memory-id="101"]'), row, 'same DOM element retained');
+
+      // 2. While editing with textarea focused: sibling insert + remote edit preserve form & focus.
+      host.querySelector('.nb-row[data-memory-id="101"] .nb-edit-btn').click();
+      var formBefore = host.querySelector('.nb-row[data-memory-id="101"] .nb-edit-form');
+      var taBefore = formBefore.querySelector('.nb-textarea');
+      taBefore.focus();
+      taBefore.value = 'In-flight member edit';
+      taBefore.dispatchEvent(new Event('input', { bubbles: true }));
+
+      var withSibling = JSON.parse(JSON.stringify(memberData));
+      withSibling.entries.push({
+        id: 102, scope: 'charter', tier: 'member', body: 'Sibling rule.', status: 'active', version: 1,
+        author: { id: 2, display_name: 'Gem' }, updated_by: { id: 2, display_name: 'Gem' }, created_at: 105, updated_at: 105,
+      });
+      nb.setData(withSibling);
+      assert.eq(host.querySelector('.nb-row[data-memory-id="101"] .nb-edit-form'), formBefore, 'sibling insert keeps edit form');
+      assert.eq(document.activeElement, taBefore, 'sibling insert keeps focus in textarea');
+
+      var remoteEdited = JSON.parse(JSON.stringify(withSibling));
+      remoteEdited.entries[0].body = 'Remote updated member rule.';
+      remoteEdited.entries[0].version = 2;
+      nb.setData(remoteEdited);
+      assert.eq(host.querySelector('.nb-row[data-memory-id="101"] .nb-edit-form'), formBefore, 'remote edit keeps form instance');
+      assert.eq(document.activeElement, taBefore, 'remote edit keeps textarea focus');
+      assert.ok(!host.querySelector('.nb-row[data-memory-id="101"] .nb-conflict').hidden, 'shows changed elsewhere');
+
+      // 3. Tier switching: updates title & aria-label, aborts prior refresh, preserves Senator edit draft without false removed flag.
+      nb.setData(memberData);
+      nb.refresh();
+      nb.updateOptions({ tier: 'senator', title: 'Senator charter' }, { data: senatorData });
+      assert.eq(aborted, 1, 'tier switch aborts in-flight previous tier refresh');
+      assert.eq(host.querySelector('.nb-title').textContent, 'Senator charter');
+      assert.eq(host.querySelector('.nb-root').getAttribute('aria-label'), 'Senator charter');
+
+      host.querySelector('.nb-row[data-memory-id="202"] .nb-edit-btn').click();
+      var senTa = host.querySelector('.nb-row[data-memory-id="202"] .nb-textarea');
+      assert.eq(senTa.value, 'Senator rule.');
+      // Switch Senator -> Member -> Senator without modifying Senator draft.
+      nb.updateOptions({ tier: 'member', title: 'Member charter' }, { data: memberData });
+      assert.eq(host.querySelector('.nb-title').textContent, 'Member charter');
+      nb.updateOptions({ tier: 'senator', title: 'Senator charter' }, { data: senatorData });
+      assert.ok(host.querySelector('.nb-row[data-memory-id="202"] .nb-conflict').hidden, 'no false removed warning on round-trip');
+      assert.eq(host.querySelector('.nb-row[data-memory-id="202"] .nb-textarea').value, 'Senator rule.');
+
+      // 4. Stale non-fromConflict flag clears cleanly if entries match draft base again.
+      var d = NB.getDraft('charter:senator');
+      d.conflict = { fromConflict: false, removed: true, latest: null };
+      NB.setDraft('charter:senator', d);
+      nb.setData(senatorData);
+      assert.ok(host.querySelector('.nb-row[data-memory-id="202"] .nb-conflict').hidden, 'clears non-fromConflict stale flag when matching');
+
+      // 5. Remote deletion of edited entry (even leaving zero server entries) renders synthetic row & Discard mine cleans up.
+      var sTa = host.querySelector('.nb-row[data-memory-id="202"] .nb-textarea');
+      sTa.value = 'Unsaved senator edit before delete';
+      sTa.dispatchEvent(new Event('input', { bubbles: true }));
+      assert.ok(NB.hasUnsavedDrafts());
+      nb.setData({ scope: 'charter', scope_id: null, tier: 'senator', entries: [], used: 0, cap: 4000, over_cap: false, can_write: true, can_curate: true, revision: 2 });
+      assert.ok(!nb.list.hidden && nb.empty.hidden, 'synthetic removed row stays visible when server entries become empty');
+      assert.ok(!host.querySelector('.nb-row[data-memory-id="202"] .nb-conflict').hidden);
+      assert.ok(host.querySelector('.nb-row[data-memory-id="202"] .nb-conflict-msg').textContent.indexOf('removed') !== -1);
+      assert.eq(host.querySelector('.nb-row[data-memory-id="202"] .nb-textarea').value, 'Unsaved senator edit before delete');
+      assert.ok(host.querySelector('.nb-row[data-memory-id="202"] .nb-save').disabled, 'save disabled on removed entry');
+      host.querySelector('.nb-row[data-memory-id="202"] .nb-conflict-discard').click();
+      assert.ok(nb.list.hidden && !nb.empty.hidden, 'discarding synthetic row shows empty state');
+      assert.ok(!nb.hasDraft() && !NB.getDraft('charter:senator'), 'discarding removed draft clears senator draft');
+      assert.ok(NB.hasUnsavedDrafts(), 'unrelated member draft remains isolated across senator discard');
+      NB.clearDraft('charter:member');
+      assert.ok(!NB.hasUnsavedDrafts(), 'no unsaved drafts remain after clearing member draft');
+    } finally {
+      NB.clearAllDrafts();
+      nb.destroy();
+      host.remove();
+    }
+  });
+
+  test('dom comments: selection context, KaTeX copy strip, highlight fallback, and keyed sync preserving .md-q & reply drafts', function () {
+    var CM = window.LyraComments;
+    assert.ok(CM, 'LyraComments available in DOM');
+    var root = stage();
+
+    // Parent msg 55 with markdown + KaTeX + .md-q input inside .msg-body
+    var msgEl1 = document.createElement('div');
+    msgEl1.className = 'msg';
+    msgEl1.dataset.msgId = '55';
+    var bubble1 = document.createElement('div');
+    bubble1.className = 'bubble';
+    var body1 = document.createElement('div');
+    body1.className = 'msg-body';
+    M.renderInto(body1, 'Formula $x^2 + 1$ and key sentence here.');
+    var qWrap = document.createElement('div');
+    qWrap.className = 'md-q';
+    var qLabel = document.createElement('span');
+    qLabel.textContent = 'Confirm rollout target?';
+    var qInput = document.createElement('input');
+    qInput.type = 'text';
+    qInput.className = 'md-q-input';
+    qInput.value = 'staging-eu';
+    qWrap.append(qLabel, qInput);
+    body1.appendChild(qWrap);
+    bubble1.appendChild(body1);
+    msgEl1.appendChild(bubble1);
+
+    // Second msg 56 to test multi-message rejection
+    var msgEl2 = document.createElement('div');
+    msgEl2.className = 'msg';
+    msgEl2.dataset.msgId = '56';
+    var body2 = document.createElement('div');
+    body2.className = 'msg-body';
+    body2.textContent = 'Second message text.';
+    msgEl2.appendChild(body2);
+    root.append(msgEl1, msgEl2);
+
+    // 1. KaTeX selection strips .katex-mathml and extracts clean text
+    var rMath = document.createRange();
+    rMath.setStartBefore(body1.firstChild);
+    var pNode = body1.querySelector('p');
+    rMath.setEndAfter(pNode.lastChild);
+    var sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(rMath);
+    var mathCtx = CM.resolveSelectionContext(sel, root, 55);
+    assert.ok(mathCtx, 'single-message selection accepted');
+    assert.eq(mathCtx.anchorKind, 'body');
+    assert.ok(mathCtx.quoteText.indexOf('key sentence here') !== -1);
+    // .katex-mathml should not duplicate formula text
+    var katexMathml = body1.querySelector('.katex-mathml');
+    if (katexMathml) {
+      assert.eq(mathCtx.quoteText.indexOf(katexMathml.textContent), -1, 'mathml hidden text stripped');
+    }
+
+    // 2. Question card text selection maps to anchorKind='question_card'
+    var rQ = document.createRange();
+    rQ.selectNodeContents(qLabel);
+    sel.removeAllRanges();
+    sel.addRange(rQ);
+    var qCtx = CM.resolveSelectionContext(sel, root);
+    assert.ok(qCtx && qCtx.anchorKind === 'question_card' && qCtx.quoteText === 'Confirm rollout target?');
+
+    // 3. Multi-message selection is rejected (leaves native menu)
+    var rMulti = document.createRange();
+    rMulti.setStart(pNode.firstChild, 0);
+    rMulti.setEnd(body2.firstChild, 6);
+    sel.removeAllRanges();
+    sel.addRange(rMulti);
+    assert.eq(CM.resolveSelectionContext(sel, root), null, 'cross-message selection returns null');
+    sel.removeAllRanges();
+
+    // 4. Quote highlight works with both CSS.highlights and fallback env
+    assert.ok(CM.findQuoteRange(msgEl1, 'key sentence here'), 'finds range in msg-body');
+    CM.highlightQuote(msgEl1, 'key sentence here', window);
+    assert.ok(msgEl1.classList.contains('is-comment-quote-active'));
+    CM.clearQuoteHighlight(root, window);
+    assert.ok(!msgEl1.classList.contains('is-comment-quote-active'));
+    CM.highlightQuote(msgEl1, 'key sentence here', { document: document, CSS: {} });
+    assert.ok(msgEl1.classList.contains('is-comment-quote-active'));
+    CM.clearQuoteHighlight(root, { document: document, CSS: {} });
+
+    // 5. Keyed in-place syncCommentStack preserves open reply textarea + focus + sibling .md-q input
+    var thread = {
+      id: 10, conversation_id: 1, parent_message_id: 55,
+      quote_text: 'key sentence here', anchor_kind: 'body',
+      dismissed_at: null, message_count: 1,
+      created_by: { id: 1, kind: 'owner', display_name: 'Owner' },
+      latest_message_id: 201, latest_sender: { id: 1, kind: 'owner', display_name: 'Owner' },
+      latest_body: 'Initial comment',
+    };
+    var msgData = { id: 55, comment_threads: [thread] };
+    var expanded = new Set([10]);
+    var loaded = new Map([[10, { thread: thread, messages: [{ id: 201, body: 'Initial comment', sender: thread.created_by }], loading: false }]]);
+    var drafts = new Map();
+    var syncOpts = {
+      expanded: expanded,
+      dismissedOpen: new Set(),
+      loaded: loaded,
+      drafts: drafts,
+      conv: { id: 1, kind: 'owner_agent', members: [{ id: 2, kind: 'agent', display_name: 'Gem' }] },
+      canReply: true,
+      canToggleDismiss: function () { return true; },
+      viewerId: 1,
+      onDraftChange: function (tid, patch) { drafts.set(tid, Object.assign({}, drafts.get(tid) || {}, patch)); },
+    };
+    CM.syncCommentStack(msgEl1, msgData, syncOpts);
+    var ta = msgEl1.querySelector('.comment-reply-input');
+    assert.ok(ta, 'reply textarea mounted inside .comment-stack');
+    ta.focus();
+    ta.value = 'Draft reply in progress';
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+
+    // Simulate incoming SSE comment reply triggering syncCommentStack update
+    loaded.get(10).messages.push({ id: 202, body: 'Agent response arrived', sender: { id: 2, kind: 'agent', display_name: 'Gem' } });
+    thread.message_count = 2;
+    thread.latest_message_id = 202;
+    CM.syncCommentStack(msgEl1, msgData, syncOpts);
+
+    assert.eq(msgEl1.querySelectorAll('.comment-msg').length, 2, 'new comment message added in place');
+    assert.eq(msgEl1.querySelector('.comment-reply-input'), ta, 'same reply textarea element preserved');
+    assert.eq(ta.value, 'Draft reply in progress', 'unsent comment reply preserved');
+    assert.eq(document.activeElement, ta, 'reply textarea keeps focus');
+    assert.eq(msgEl1.querySelector('.md-q-input'), qInput, 'same .md-q input element preserved');
+    assert.eq(qInput.value, 'staging-eu', '.md-q input value preserved');
+
+    // Selection inside .comment-stack itself is rejected
+    var cmBody = msgEl1.querySelector('.comment-msg-body');
+    var rInComment = document.createRange();
+    rInComment.selectNodeContents(cmBody);
+    sel.removeAllRanges();
+    sel.addRange(rInComment);
+    assert.eq(CM.resolveSelectionContext(sel, root), null, 'nested comment selection rejected');
+    sel.removeAllRanges();
+  });
+
+  test('dom comments controller: mobile sheet visibility, passive SSE read isolation, and group delivery state sync', function () {
+    var CM = window.LyraComments;
+    var root = stage();
+    var sheet = document.createElement('dialog');
+    sheet.id = 'comment-sheet';
+    sheet.appendChild(Object.assign(document.createElement('div'), { id: 'comment-sheet-quote' }));
+    var form = document.createElement('form');
+    form.id = 'comment-sheet-form';
+    var ta = document.createElement('textarea');
+    ta.id = 'comment-sheet-body';
+    form.appendChild(ta);
+    form.appendChild(Object.assign(document.createElement('button'), { id: 'comment-sheet-send', type: 'submit', textContent: 'Send' }));
+    form.appendChild(Object.assign(document.createElement('button'), { id: 'comment-sheet-cancel', type: 'button', textContent: 'Cancel' }));
+    sheet.appendChild(form);
+    document.body.appendChild(sheet);
+
+    var msgEl = document.createElement('div');
+    msgEl.className = 'msg';
+    msgEl.dataset.msgId = '70';
+    root.appendChild(msgEl);
+
+    var markReadCalls = [];
+    var fetchedUrls = [];
+    var conv = { id: 9, kind: 'task', members: [{ id: 2, kind: 'agent', display_name: 'Gem', status: 'admitted' }] };
+    var convMeta = { id: 9, last_read_message_id: 70 };
+    var parentMsg = {
+      id: 70, conversation_id: 9,
+      comment_threads: [{
+        id: 11, conversation_id: 9, parent_message_id: 70,
+        quote_text: 'Check queue', anchor_kind: 'body', dismissed_at: null,
+        message_count: 1, latest_message_id: 71,
+        created_by: { id: 1, kind: 'owner', display_name: 'Owner' },
+      }],
+    };
+    var serverThreadMsgs = [
+      { id: 71, body: 'Ping agent', sender: { id: 1, kind: 'owner', display_name: 'Owner' }, state: 'waiting', deliveries: [{ id: 1, recipient_id: 2, state: 'waiting' }] },
+    ];
+    var resolves = [];
+    var ui = CM.create({
+      api: function (method, url) {
+        fetchedUrls.push([method, url]);
+        return new Promise(function (resolve) { resolves.push(resolve); });
+      },
+      passiveRead: function (path, passive) { return passive ? path + '?passive=1' : path; },
+      threadReadable: function () { return true; },
+      getConv: function () { return conv; },
+      getConvMeta: function () { return convMeta; },
+      getViewer: function () { return { id: 1, kind: 'owner' }; },
+      getMsg: function (id) { return id === 70 ? parentMsg : null; },
+      getMsgNode: function (id) { return id === 70 ? msgEl : null; },
+      isPhoneViewport: function () { return true; },
+      isGroup: function () { return true; },
+      markConvRead: function (cid, through) { markReadCalls.push([cid, through]); },
+      updateParentThread: function (pid, th) {
+        if (pid === 70) parentMsg.comment_threads = CM.patchThreadList(parentMsg.comment_threads, th);
+      },
+    });
+    try {
+      // 1. Native <dialog> before resetConv has isSheetOpen === false
+      assert.eq(ui.isSheetOpen(), false, 'native dialog not open initially');
+      ui.resetConv();
+      // Calling openCreate on phone clears any stale hidden attribute so dialog is actually visible
+      sheet.hidden = true;
+      ui.openCreate({ messageId: 70, quoteText: 'Check queue', anchorKind: 'body' });
+      assert.eq(sheet.open, true, 'sheet open');
+      assert.eq(sheet.hidden, false, 'hidden cleared before showModal');
+      assert.eq(ui.isSheetOpen(), true, 'isSheetOpen true while open');
+      ui.cancelCreate();
+      assert.eq(sheet.open, false, 'sheet closed on cancel');
+      assert.eq(ui.isSheetOpen(), false, 'isSheetOpen false after close');
+
+      // 2. Expand thread -> markRead:true, passive:false
+      ui.syncMessageEl(msgEl, parentMsg);
+      msgEl.querySelector('.comment-toggle').click();
+      assert.eq(fetchedUrls[0][1], '/api/v1/comments/11');
+      resolves.shift()({ thread: parentMsg.comment_threads[0], messages: serverThreadMsgs });
+      return Promise.resolve().then(function () {
+        assert.eq(markReadCalls.length, 1, 'explicit open marks read');
+        assert.eq(msgEl.querySelectorAll('.comment-body > .comment-quote-banner').length, 0, 'redundant quote banner removed from expanded card');
+        assert.eq(msgEl.querySelector('.comment-card.is-expanded .comment-quote-chip').textContent, 'Check queue', 'expanded header shows full unquoted text');
+        var waitPill = msgEl.querySelector('.comment-msg-status .dlv[data-state="waiting"]');
+        assert.ok(waitPill && waitPill.textContent.indexOf('waiting') !== -1, 'initial waiting delivery shown as pill');
+
+        // 3. Background SSE 'comment' arrives -> uses passive=1 AND does NOT call markConvRead!
+        parentMsg.comment_threads[0].latest_message_id = 72;
+        ui.onEvent('comment', { conversation_id: 9, parent_message_id: 70, thread_id: 11, op: 'message' });
+        assert.eq(fetchedUrls[1][1], '/api/v1/comments/11?passive=1');
+        resolves.shift()({ thread: parentMsg.comment_threads[0], messages: serverThreadMsgs });
+        return Promise.resolve();
+      }).then(function () {
+        assert.eq(markReadCalls.length, 1, 'passive SSE comment never marks read automatically');
+
+        // 4. message_state 'delivered' updates group comment status out of waiting immediately
+        ui.onEvent('message_state', { conversation_id: 9, comment_thread_id: 11, parent_message_id: 70, message_id: 71, state: 'delivered' });
+        assert.eq(msgEl.querySelectorAll('.comment-msg-status').length, 0, 'delivered state clears delivery pills immediately');
+      });
+    } finally {
+      sheet.remove();
+    }
+  });
+
+  test('Task #177 DOM: MemoryNotebook max-10 pagination & highlightRow auto-page jump', function () {
+    var NB = window.LyraMemoryNotebook;
+    NB.clearAllDrafts();
+    var host = document.createElement('div');
+    document.body.appendChild(host);
+    function mkEntries(n) {
+      var out = [];
+      for (var i = 1; i <= n; i++) {
+        out.push({
+          id: 500 + i, scope: 'project', scope_id: 42, tier: null,
+          body: 'Note #' + i, status: 'active', version: 1,
+          author: { id: 1, display_name: 'William' },
+          updated_by: { id: 1, display_name: 'William' },
+          created_at: 1000 + i, updated_at: 1000 + i,
+        });
+      }
+      return out;
+    }
+    var payload = {
+      scope: 'project', scope_id: 42, tier: null,
+      entries: mkEntries(10),
+      used: 100, cap: 4000, over_cap: false, can_write: false, can_curate: false, revision: 1,
+    };
+    var nb = NB.mountNotebook(host, {
+      scope: 'project', scopeId: 42, title: 'Project memory', mode: 'read',
+      collapsible: true, emptyText: 'No notes yet.', viewerId: 1,
+      api: function () { return Promise.resolve(payload); },
+    });
+    return nb.refresh().then(function () {
+      assert.eq(host.querySelectorAll('.nb-row').length, 10, '10 items render without paging');
+      assert.eq(host.querySelector('.nb-pager').hidden, true, 'pager stays hidden at <= 10 entries');
+      assert.eq(host.querySelectorAll('button').length, 1, 'read-only <= 10 keeps single header toggle button');
+      nb.setData(Object.assign({}, payload, { entries: mkEntries(15), revision: 2 }));
+      var pager = host.querySelector('.nb-pager');
+      assert.eq(pager.hidden, false, 'pager visible when > 10 entries');
+      assert.eq(host.querySelectorAll('.nb-row').length, 10, 'page 1 renders 10 entries');
+      assert.ok(pager.textContent.indexOf('1\u201310 of 15') !== -1, 'page 1 range shown');
+      // B5: background SSE refresh keeps focus on the active pager button.
+      var nextBtn = pager.querySelector('[data-pager-dir="next"]');
+      nextBtn.focus();
+      nb.setData(Object.assign({}, payload, { entries: mkEntries(16), revision: 3 }));
+      assert.eq(document.activeElement, host.querySelector('.nb-pager [data-pager-dir="next"]'), 'B5: nb-pager keeps focus across SSE refresh');
+      pager.querySelector('[data-pager-dir="next"]').click();
+      assert.eq(host.querySelectorAll('.nb-row').length, 6, 'page 2 renders 6 entries');
+      assert.ok(pager.textContent.indexOf('11\u201316 of 16') !== -1, 'page 2 range shown');
+      pager.querySelector('[data-pager-dir="prev"]').click();
+      assert.eq(host.querySelectorAll('.nb-row').length, 10, 'back on page 1');
+      assert.eq(nb.highlightRow(512), true, 'highlightRow auto-jumps to page 2');
+      assert.eq(host.querySelectorAll('.nb-row').length, 6, 'page 2 active after highlightRow');
+      var row = host.querySelector('.nb-row[data-memory-id="512"]');
+      assert.ok(row && row.classList.contains('is-jump-target'), 'highlighted row visible on target page');
+      nb.destroy();
+
+      // B4: adding an 11th entry in a writable notebook auto-jumps to page 2 and highlights the created row.
+      var curEntries = mkEntries(10);
+      var addNb = NB.mountNotebook(host, {
+        scope: 'org', title: 'Org memory', mode: 'curate',
+        emptyText: 'No notes yet.', viewerId: 1,
+        api: function (method, path, body) {
+          if (method === 'GET') {
+            return Promise.resolve({
+              scope: 'org', scope_id: null, tier: null, entries: curEntries,
+              used: 200, cap: 4000, over_cap: false, can_write: true, can_curate: true, revision: curEntries.length,
+            });
+          }
+          if (method === 'POST' && path === '/api/v1/memory') {
+            var created = {
+              id: 999, scope: 'org', scope_id: null, tier: null, body: body.body, status: 'active', version: 1,
+              author: { id: 1, display_name: 'William' }, updated_by: { id: 1, display_name: 'William' },
+              created_at: 2000, updated_at: 2000,
+            };
+            curEntries = curEntries.concat([created]);
+            return Promise.resolve({ entry: created });
+          }
+          return Promise.resolve({});
+        },
+      });
+      return addNb.refresh().then(function () {
+        assert.eq(host.querySelectorAll('.nb-row').length, 10, 'starts at 10 rows on page 1');
+        host.querySelector('.nb-add-btn').click();
+        var ta = host.querySelector('.nb-add-form .nb-textarea');
+        ta.value = 'Eleventh entry auto-jump';
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        host.querySelector('.nb-add-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        return new Promise(function (r) { setTimeout(r, 30); });
+      }).then(function () {
+        assert.ok(host.querySelector('.nb-pager').textContent.indexOf('2/2') !== -1, 'B4: auto-jumped to page 2 after creating 11th entry');
+        var createdRow = host.querySelector('.nb-row[data-memory-id="999"]');
+        assert.ok(createdRow && createdRow.classList.contains('is-jump-target'), 'B4: newly added entry visible and highlighted on page 2');
+        addNb.destroy();
+      });
+    }).finally(function () {
+      host.remove();
+    });
+  });
+
+  test('Task #177 DOM: WorkInspector waiting queue paginates at 10 per page', function () {
+    var WI = window.LyraWorkInspector;
+    var dlg = document.createElement('dialog');
+    dlg.id = 'wi-pager-test';
+    dlg.className = 'drawer-sheet';
+    var h = document.createElement('header');
+    var av = document.createElement('span'); av.id = 'work-avatar';
+    var hd = document.createElement('h2'); hd.id = 'work-heading';
+    var st = document.createElement('span'); st.id = 'work-status';
+    var cl = document.createElement('button'); cl.id = 'work-close'; cl.type = 'button';
+    h.append(av, hd, st, cl);
+    var body = document.createElement('div'); body.id = 'work-body';
+    var sr = document.createElement('p'); sr.id = 'work-live';
+    dlg.append(h, body, sr);
+    document.body.appendChild(dlg);
+    var waiting = [];
+    for (var i = 1; i <= 14; i++) {
+      waiting.push({
+        item_key: 'd:' + (200 + i),
+        message_id: 100 + i, delivery_id: 200 + i, position: i,
+        conversation: { id: 10, kind: 'owner_agent', title: 'Direct' },
+        sender: { id: 1, kind: 'owner', handle: 'owner', display_name: 'William' },
+        snippet: 'Queued item #' + i, created_at: 1000 + i, priority: 'normal',
+      });
+    }
+    var snap = {
+      server_now: 2000,
+      agent: { id: 9, handle: 'gem', display_name: 'Gem', effective_status: 'idle', online: true, hold: false, hold_since: null },
+      now: null, idle_since: 1500, last_conversation: null,
+      delivering: [], waiting: waiting, waiting_total: 14,
+      capabilities: { can_front: false, can_priority: false, can_cancel: false },
+    };
+    var insp = WI.create({
+      dialog: dlg,
+      api: function () { return Promise.resolve(snap); },
+      getAgent: function () { return { id: 9, handle: 'gem', display_name: 'Gem', presence: { online: true, effective_status: 'idle' } }; },
+      isGuest: function () { return false; },
+      staleSec: function () { return 120; },
+    });
+    insp.open(9);
+    return new Promise(function (resolve) { setTimeout(resolve, 0); }).then(function () {
+      assert.eq(body.querySelectorAll('.wi-queue-list .wi-row').length, 10, 'waiting queue shows 10 items on page 1');
+      var pager = body.querySelector('.wi-queue-pager .list-pager');
+      assert.ok(pager && pager.textContent.indexOf('1\u201310 of 14') !== -1, 'queue pager shows 1-10 of 14');
+      pager.querySelector('[data-pager-dir="next"]').click();
+      assert.eq(body.querySelectorAll('.wi-queue-list .wi-row').length, 4, 'waiting queue shows 4 items on page 2');
+      assert.ok(body.querySelector('.wi-queue-pager .list-pager').textContent.indexOf('11\u201314 of 14') !== -1, 'queue pager shows 11-14 of 14');
+      // B5: refetch triggered by SSE preserves focus on .wi-queue-pager rather than dropping to body.
+      var prevBtn = body.querySelector('.wi-queue-pager [data-pager-dir="prev"]');
+      prevBtn.focus();
+      assert.eq(document.activeElement, prevBtn);
+      snap = Object.assign({}, snap, {
+        waiting: waiting.concat([{
+          item_key: 'd:215', message_id: 115, delivery_id: 215, position: 15,
+          conversation: { id: 10, kind: 'owner_agent', title: 'Direct' },
+          sender: { id: 1, kind: 'owner', handle: 'owner', display_name: 'William' },
+          snippet: 'Queued item #15', created_at: 1015, priority: 'normal',
+        }]),
+        waiting_total: 15,
+      });
+      insp.onEvent('message_progress', { recipient_id: 9, message_id: 101, phase: 'done' });
+      return new Promise(function (resolve) { setTimeout(resolve, 220); }).then(function () {
+        assert.eq(document.activeElement, body.querySelector('.wi-queue-pager [data-pager-dir="prev"]'),
+          'B5: wi-queue-pager keeps focus across live refetch');
+        assert.eq(body.querySelectorAll('.wi-queue-list .wi-row').length, 5, 'page 2 reflects 15 total waiting items');
+      });
+    }).finally(function () {
+      insp.close({ immediate: true });
+      dlg.remove();
+    });
+  });
+
+  test('dom comments: auto-grow textareas, post-mount sizing, sender avatars & live principal sync', async function () {
+    var CM = window.LyraComments;
+    var B = window.LyraBoard;
+    var A = window.LyraAvatar;
+    var root = stage();
+
+    var agent = { id: 3, kind: 'agent', role: 'consul', display_name: 'Gem', handle: 'gem', status: 'admitted', avatar: { icon: 'gem', color: 'indigo' } };
+    var owner = { id: 1, kind: 'owner', role: 'owner', display_name: 'Owner', handle: 'owner', avatar: null };
+
+    var sheet = document.createElement('dialog');
+    sheet.id = 'comment-sheet';
+    sheet.appendChild(Object.assign(document.createElement('div'), { id: 'comment-sheet-quote' }));
+    var form = document.createElement('form');
+    form.id = 'comment-sheet-form';
+    var sheetTa = document.createElement('textarea');
+    sheetTa.id = 'comment-sheet-body';
+    sheetTa.className = 'comment-draft-input';
+    sheetTa.rows = 1;
+    form.appendChild(sheetTa);
+    form.appendChild(Object.assign(document.createElement('button'), { id: 'comment-sheet-send', type: 'submit', textContent: 'Comment' }));
+    form.appendChild(Object.assign(document.createElement('button'), { id: 'comment-sheet-cancel', type: 'button', textContent: 'Cancel' }));
+    sheet.appendChild(form);
+    document.body.appendChild(sheet);
+
+    var box = document.createElement('div');
+    box.id = 'messages';
+    var msgEl = document.createElement('div');
+    msgEl.className = 'msg';
+    msgEl.dataset.msgId = '80';
+    box.appendChild(msgEl);
+    root.appendChild(box);
+
+    var conv = { id: 12, kind: 'task', members: [agent] };
+    var parentMsg = {
+      id: 80, conversation_id: 12,
+      comment_threads: [{
+        id: 21, conversation_id: 12, parent_message_id: 80,
+        quote_text: 'Check sizing', anchor_kind: 'body', dismissed_at: null,
+        message_count: 2, latest_message_id: 82,
+        created_by: owner,
+        latest_sender: agent,
+        latest_body: 'Ready',
+      }],
+    };
+    var staleAgent = { id: 3, kind: 'agent', display_name: 'Gem', handle: 'gem', avatar: { icon: 'gem', color: 'indigo' } };
+    var serverMsgs = [
+      { id: 81, body: 'First note', sender: owner, created_at: 100 },
+      { id: 82, body: 'Agent note', sender: staleAgent, created_at: 101 },
+    ];
+    var phoneMode = false;
+    var replyResolves = [];
+    var ui = CM.create({
+      api: function (method, url) {
+        if (method === 'GET') {
+          return Promise.resolve({ thread: parentMsg.comment_threads[0], messages: serverMsgs });
+        }
+        if (url === '/api/v1/comments/21/messages') {
+          return new Promise(function (resolve) { replyResolves.push(resolve); });
+        }
+        return Promise.resolve({});
+      },
+      getConv: function () { return conv; },
+      getConvMeta: function () { return { id: 12, last_read_message_id: 82 }; },
+      getViewer: function () { return owner; },
+      getMsg: function (id) { return id === 80 ? parentMsg : null; },
+      getMsgNode: function (id) { return id === 80 ? msgEl : null; },
+      isPhoneViewport: function () { return phoneMode; },
+      isGroup: function () { return true; },
+      growTextarea: function (el, maxPx, minPx) { return B.growTextarea(el, maxPx, minPx); },
+      resolveSender: function (s) { return s && s.id === agent.id ? Object.assign({}, s, agent) : s; },
+      renderAvatar: function (s) { return A.el(s, 'xs', { status: null }); },
+      senderSignature: function (s) { return s ? [s.id, s.display_name, s.role, s.avatar] : null; },
+      updateParentThread: function (pid, th) {
+        if (pid === 80) parentMsg.comment_threads = CM.patchThreadList(parentMsg.comment_threads, th);
+      },
+    });
+    try {
+      // Desktop draft textarea starts single-line (rows="1") and grows post-mount on multiline input
+      ui.openCreate({ messageId: 80, quoteText: 'Check sizing', anchorKind: 'body' });
+      var draftTa = msgEl.querySelector('.comment-draft-input');
+      assert.ok(draftTa, 'draft textarea mounted');
+      assert.eq(draftTa.getAttribute('rows'), '1');
+      var hDraftSingle = parseFloat(draftTa.style.height);
+      assert.ok(hDraftSingle >= 36, 'draft initial height >= 36');
+      draftTa.value = 'line 1\nline 2\nline 3\nline 4';
+      draftTa.dispatchEvent(new Event('input', { bubbles: true }));
+      assert.ok(parseFloat(draftTa.style.height) > hDraftSingle, 'draft grows on multiline input');
+      draftTa.value = new Array(25).join('overflow line\n');
+      draftTa.dispatchEvent(new Event('input', { bubbles: true }));
+      assert.eq(draftTa.style.overflowY, 'auto', 'overflow-y switches to auto at cap');
+      assert.ok(parseFloat(draftTa.style.height) <= 180, 'capped <= 180px');
+      ui.cancelCreate();
+
+      // Expand reply thread: check rows="1", multiline auto-grow, cap, submit reset, and collapse/re-expand restore
+      ui.syncMessageEl(msgEl, parentMsg);
+      msgEl.querySelector('.comment-toggle').click();
+      await Promise.resolve();
+      var heads = msgEl.querySelectorAll('.comment-msg-head');
+      assert.eq(heads.length, 2, 'both comment headers rendered');
+      assert.ok(heads[0].firstElementChild.classList.contains('avatar-xs'), 'owner avatar-xs precedes <strong>');
+      assert.eq(heads[0].firstElementChild.nextElementSibling.tagName, 'STRONG');
+      assert.ok(heads[1].firstElementChild.classList.contains('avatar-xs'), 'agent avatar-xs precedes <strong>');
+      assert.eq(heads[1].querySelector('strong').textContent, 'Gem');
+      assert.ok(heads[1].textContent.indexOf('\u25c6') !== -1, 'custom agent icon rendered');
+
+      var replyTa = msgEl.querySelector('.comment-reply-input');
+      assert.eq(replyTa.getAttribute('rows'), '1');
+      var h1 = parseFloat(replyTa.style.height);
+      replyTa.value = 'r1\nr2\nr3\nr4';
+      replyTa.dispatchEvent(new Event('input', { bubbles: true }));
+      var hMulti = parseFloat(replyTa.style.height);
+      assert.ok(hMulti > h1, 'reply textarea grows on multiline input');
+      assert.eq(replyTa.style.overflowY, 'hidden');
+
+      // Collapse & re-expand must keep/restore multiline draft height after mounting (offsetParent !== null)
+      msgEl.querySelector('.comment-toggle').click();
+      assert.eq(msgEl.querySelector('.comment-reply-input'), null);
+      msgEl.querySelector('.comment-toggle').click();
+      await Promise.resolve();
+      var reopenedTa = msgEl.querySelector('.comment-reply-input');
+      assert.ok(parseFloat(reopenedTa.style.height) >= 60, 'restored draft re-measures after expand');
+
+      // Live principal avatar/name refresh updates .comment-msg-head without touching unsent reply draft
+      agent = { id: 3, kind: 'agent', role: 'consul', display_name: 'Gem Star', handle: 'gem', status: 'admitted', avatar: { icon: 'star', color: 'teal' } };
+      ui.syncVisibleThreads();
+      var updatedHead = msgEl.querySelectorAll('.comment-msg-head')[1];
+      assert.eq(updatedHead.querySelector('strong').textContent, 'Gem Star');
+      assert.ok(updatedHead.textContent.indexOf('\u2605') !== -1, 'updated avatar glyph rendered in comment header');
+      assert.eq(msgEl.querySelector('.comment-reply-input').value, 'r1\nr2\nr3\nr4', 'draft text preserved across live avatar sync');
+
+      // Submit reply clears and shrinks textarea back to 1-line hidden overflow
+      msgEl.querySelector('.comment-reply-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      replyResolves.shift()({
+        thread: parentMsg.comment_threads[0],
+        message: { id: 83, body: 'r1\nr2\nr3\nr4', sender: owner, created_at: 102 },
+      });
+      await Promise.resolve();
+      var clearedTa = msgEl.querySelector('.comment-reply-input');
+      assert.eq(clearedTa.value, '');
+      assert.eq(clearedTa.style.overflowY, 'hidden');
+      assert.eq(parseFloat(clearedTa.style.height), 36, 'reply textarea resets to 36px min height after submit');
+
+      // Phone #comment-sheet-body grows when sheet is open and resets inline height on close
+      phoneMode = true;
+      ui.openCreate({ messageId: 80, quoteText: 'Check sizing', anchorKind: 'body' });
+      assert.eq(sheetTa.getAttribute('rows'), '1');
+      var hSheet1 = parseFloat(sheetTa.style.height);
+      sheetTa.value = 'p1\np2\np3\np4';
+      sheetTa.dispatchEvent(new Event('input', { bubbles: true }));
+      assert.ok(parseFloat(sheetTa.style.height) > hSheet1, 'mobile sheet textarea grows on input');
+      ui.cancelCreate();
+      assert.eq(sheetTa.style.height, '', 'closing sheet clears inline height');
+    } finally {
+      sheet.remove();
+    }
+  });
+
+  test('dom task-timeline: renders KPI strip, CSP-safe SVG phase bar, origin jump, and evidence chips (Task #183)', function () {
+    var box = stage();
+    var payload = {
+      task: { id: 183, title: 'Timeline Panel', status: 'done' },
+      origin: { message_id: 10965, conversation_id: 10, created_at: 1700000000, actor: { handle: 'owner', display_name: 'William' } },
+      summary: {
+        is_active: false, current_stage: 'release', current_stage_sec: 0,
+        request_to_live_sec: 1200, kickoff_to_live_sec: 1080, blocked_sec: 0,
+        rework_count: 1, rework_sec: 180, handoff_count: 3,
+        bottleneck_stage: 'build', bottleneck_sec: 600,
+      },
+      phase_durations: [
+        { stage: 'request', duration_sec: 120, share_pct: 10, spans: 1 },
+        { stage: 'build', duration_sec: 600, share_pct: 50, spans: 1 },
+        { stage: 'review', duration_sec: 300, share_pct: 25, spans: 2 },
+        { stage: 'rework', duration_sec: 180, share_pct: 15, spans: 1 },
+        { stage: 'release', duration_sec: 0, share_pct: 0, spans: 1 },
+      ],
+    };
+
+    var kpis = TL.renderKpiStrip(document, payload);
+    assert.eq(kpis.querySelectorAll('.tl-kpi').length, 4);
+    assert.ok(kpis.textContent.indexOf('20m') !== -1);
+    assert.ok(kpis.textContent.indexOf('Rework loops') !== -1);
+
+    var picked = [];
+    var bar = TL.renderPhaseBar(document, payload, 'all', function (st) { picked.push(st); });
+    box.appendChild(bar);
+    var svg = bar.querySelector('svg.tl-bar-svg');
+    assert.ok(!!svg, 'inline SVG rendered');
+    assert.eq(svg.querySelectorAll('rect.tl-seg').length, 5);
+    assert.ok(!bar.querySelector('[style]'), 'zero inline style attributes under strict CSP');
+    svg.querySelector('rect[data-stage="build"]').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    svg.querySelector('rect[data-stage="review"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    assert.deep(picked, ['build', 'review']);
+
+    var filtered = TL.renderPhaseBar(document, payload, 'build', function (st) { picked.push(st); });
+    box.appendChild(filtered);
+    filtered.querySelector('.tl-leg-reset').click();
+    assert.eq(picked[2], 'all');
+
+    var jumps = [];
+    var copied = [];
+    var enhanced = 0;
+    var origin = TL.renderOriginAnchor(document, payload, {
+      onJumpMessage: function (mid, cid) { jumps.push([mid, cid]); },
+    });
+    box.appendChild(origin);
+    origin.querySelector('[data-jump-message="10965"]').click();
+
+    var chips = TL.renderEvidenceChips(document, {
+      id: 42,
+      source_message_id: 10948,
+      source_conversation_id: 358,
+      artifact_refs: {
+        commit: 'deadbeef1234',
+        branch: 'tasks/183-demis',
+        tag: 'live-20261206-183',
+        attachments: [
+          { id: 5, kind: 'image', filename: 'shot.png' },
+          { id: 6, kind: 'file', filename: 'patch.txt' },
+        ],
+      },
+    }, {
+      guest: false,
+      onJumpMessage: function (mid, cid) { jumps.push([mid, cid]); },
+      onCopyText: function (txt) { copied.push(txt); },
+      enhanceImage: function () { enhanced += 1; },
+    });
+    box.appendChild(chips);
+    chips.querySelector('[data-jump-message="10948"]').click();
+    chips.querySelector('[data-commit="deadbeef1234"]').click();
+    assert.deep(jumps, [[10965, 10], [10948, 358]]);
+    assert.deep(copied, ['deadbeef1234']);
+    assert.eq(enhanced, 1);
+    assert.ok(!!chips.querySelector('.tl-attach-thumb img[data-imgpop]'), 'image thumb carries data-imgpop for LyraImgPop');
+    assert.ok(!!chips.querySelector('a.tl-chip.is-file[href="/api/v1/attachments/6"]'));
+
+    // Guest defense-in-depth hides commit/branch/tag even if accidentally present while allowing shared #msg
+    var gChips = TL.renderEvidenceChips(document, {
+      id: 43,
+      source_message_id: 10948,
+      source_conversation_id: 358,
+      artifact_refs: { commit: 'secret', branch: 'priv', tag: 'live-x', attachments: [] },
+    }, { guest: true });
+    assert.ok(!!gChips.querySelector('[data-jump-message="10948"]'));
+    assert.eq(gChips.querySelectorAll('.is-commit, .is-branch, .is-tag').length, 0);
+  });
+
+  test('Task #181: LyraPins bar visibility, 10-per-page list, Unpin permission, and keyboard nav', function () {
+    assert.ok(window.LyraPins, 'LyraPins exported');
+    var root = stage();
+    var bar = document.createElement('div');
+    bar.id = 'pinned-bar-test';
+    bar.className = 'pinned-bar';
+    bar.hidden = true;
+    var backdrop = document.createElement('div');
+    backdrop.id = 'pinned-backdrop-test';
+    backdrop.className = 'pinned-backdrop';
+    backdrop.hidden = true;
+    var popover = document.createElement('div');
+    popover.id = 'pinned-popover-test';
+    popover.className = 'pinned-popover';
+    popover.hidden = true;
+    root.appendChild(bar);
+    root.appendChild(backdrop);
+    root.appendChild(popover);
+
+    var jumped = [];
+    var unpinned = [];
+    var ctrl = window.LyraPins.create({
+      document: document,
+      bar: bar,
+      popover: popover,
+      backdrop: backdrop,
+      board: window.LyraBoard,
+      shortTime: function () { return '12:00'; },
+      fullTime: function () { return 'Dec 6, 12:00'; },
+      onJump: function (mid) { jumped.push(mid); },
+      onUnpin: function (mid) { unpinned.push(mid); },
+    });
+
+    try {
+      // 0 pins: hidden
+      ctrl.setPins([], { limit: 20, canPin: true });
+      assert.ok(bar.hidden, 'bar hidden at 0 pins');
+      assert.eq(ctrl.count(), 0);
+
+      // 1 pin: visible single row without count button or close button
+      function mkPin(i) {
+        return {
+          conversation_id: 7,
+          message_id: 100 + i,
+          pinned_at: 1000 + i,
+          pinned_by: { id: 1, display_name: 'Owner', handle: 'owner', kind: 'owner', avatar: null },
+          message: {
+            id: 100 + i,
+            conversation_id: 7,
+            created_at: 900 + i,
+            excerpt: 'Pinned note #' + i + ' with context',
+            sender: { id: 2, display_name: 'Sender' + i, handle: 's' + i, kind: 'agent', avatar: null },
+          },
+        };
+      }
+      ctrl.setPins([mkPin(1)], { limit: 20, canPin: true });
+      assert.ok(!bar.hidden, 'bar visible at 1 pin');
+      assert.ok(!!bar.querySelector('.pinned-bar-jump'), 'jump button present');
+      assert.ok(!bar.querySelector('.pinned-bar-count'), 'no count button at 1 pin');
+      assert.ok(!bar.querySelector('.pinned-pop-close'), 'no dismiss button on bar');
+      assert.ok(bar.textContent.indexOf('Sender1: Pinned note #1') !== -1, 'latest sender + excerpt shown');
+      bar.querySelector('.pinned-bar-jump').click();
+      assert.deep(jumped, [101]);
+
+      // 11 pins: newest first, paginated at 10 per page with compact pager
+      var eleven = [];
+      for (var i = 1; i <= 11; i++) eleven.push(mkPin(i));
+      ctrl.setPins(eleven, { limit: 20, canPin: true });
+      var countBtn = bar.querySelector('.pinned-bar-count');
+      assert.ok(countBtn && countBtn.textContent.indexOf('11 pinned') !== -1, '11 pinned toggle present');
+      countBtn.click();
+      assert.ok(ctrl.isOpen() && !popover.hidden, 'popover opens on count click');
+      assert.eq(popover.querySelectorAll('.pinned-row').length, 10, '10 items on page 1');
+      assert.eq(popover.querySelector('.pinned-row').dataset.pinMsgId, '111', 'newest pin #111 is first');
+      assert.eq(popover.querySelectorAll('.pinned-row-unpin').length, 10, 'unpin buttons shown when canPin=true');
+      var pagerPos = popover.querySelector('.pinned-pop-foot .pager-pos');
+      assert.ok(pagerPos && pagerPos.textContent === '1/2', 'compact pager shows 1/2');
+      assert.eq(document.activeElement, popover.querySelector('.pinned-row-main'), 'opening focuses first row');
+
+      // Keyboard navigation matching #msg-menu: ArrowDown, ArrowRight -> Unpin, ArrowLeft -> Main, Escape -> Count
+      var rows = popover.querySelectorAll('.pinned-row-main');
+      popover.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      assert.eq(document.activeElement, rows[1], 'ArrowDown moves to second row');
+      popover.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      assert.eq(document.activeElement, rows[1].parentElement.querySelector('.pinned-row-unpin'), 'ArrowRight moves to Unpin');
+      popover.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+      assert.eq(document.activeElement, rows[1], 'ArrowLeft returns to row main');
+
+      // Next page shows 1 remaining item
+      popover.querySelector('.pager-btn[data-pager-dir="next"]').click();
+      assert.eq(popover.querySelectorAll('.pinned-row').length, 1, 'page 2 shows 1 item');
+      assert.eq(popover.querySelector('.pinned-row').dataset.pinMsgId, '101', 'oldest pin #101 on page 2');
+      assert.eq(popover.querySelector('.pinned-pop-foot .pager-pos').textContent, '2/2');
+
+      // Unpin button triggers onUnpin without jumping
+      popover.querySelector('.pinned-row-unpin').click();
+      assert.deep(unpinned, [101]);
+      assert.deep(jumped, [101]);
+
+      // Escape closes and returns focus to count button
+      popover.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      assert.ok(!ctrl.isOpen() && popover.hidden, 'Escape closes popover');
+      assert.eq(document.activeElement, bar.querySelector('.pinned-bar-count'), 'Escape returns focus to bar count button');
+
+      // Read-only / Guest mode omits Unpin buttons and keeps list clickable
+      ctrl.setPins([mkPin(1), mkPin(2)], { limit: 20, canPin: false });
+      bar.querySelector('.pinned-bar-count').click();
+      assert.eq(popover.querySelectorAll('.pinned-row').length, 2);
+      assert.eq(popover.querySelectorAll('.pinned-row-unpin').length, 0, 'no Unpin buttons when canPin=false');
+      popover.querySelector('.pinned-row-main').click();
+      assert.ok(!ctrl.isOpen(), 'row click closes popover');
+      assert.deep(jumped, [101, 102], 'row click jumps to message');
+    } finally {
+      ctrl.reset();
+      root.replaceChildren();
+    }
+  });
+
+  test('agent-memory DOM: Task #184 Owner drawer (Agent Memory CRUD + Agent Diary search/tag/pager/read-only delete)', function () {
+    var NB = window.LyraMemoryNotebook;
+    var AM = window.LyraAgentMemory;
+    NB.clearAllDrafts();
+    var dlg = document.createElement('dialog');
+    dlg.id = 'agent-memory-dialog';
+    var hAvatar = document.createElement('span'); hAvatar.id = 'agent-memory-avatar';
+    var hTitle = document.createElement('h2'); hTitle.id = 'agent-memory-heading';
+    var hRole = document.createElement('span'); hRole.id = 'agent-memory-role';
+    var hHandle = document.createElement('span'); hHandle.id = 'agent-memory-handle';
+    var closeBtn = document.createElement('button'); closeBtn.id = 'agent-memory-close'; closeBtn.type = 'button';
+    var tabMem = document.createElement('button'); tabMem.id = 'am-tab-memory'; tabMem.type = 'button'; tabMem.setAttribute('role', 'tab');
+    var tabDiary = document.createElement('button'); tabDiary.id = 'am-tab-diary'; tabDiary.type = 'button'; tabDiary.setAttribute('role', 'tab');
+    var tablist = document.createElement('div'); tablist.setAttribute('role', 'tablist');
+    tablist.append(tabMem, tabDiary);
+    var pMem = document.createElement('div'); pMem.id = 'am-panel-memory';
+    var pDiary = document.createElement('div'); pDiary.id = 'am-panel-diary'; pDiary.hidden = true;
+    var toasts = document.createElement('div'); toasts.className = 'toasts';
+    var live = document.createElement('p'); live.id = 'agent-memory-live';
+    dlg.append(hAvatar, hTitle, hRole, hHandle, closeBtn, tablist, pMem, pDiary, toasts, live);
+    document.body.appendChild(dlg);
+
+    var memEntries = [
+      { id: 501, scope: 'agent', scope_id: 9, tier: null, body: 'Always verify migrations twice.', status: 'active', version: 1,
+        author: { id: 9, handle: 'gem', display_name: 'Gem' }, updated_by: { id: 9, handle: 'gem', display_name: 'Gem' },
+        created_at: 1000, updated_at: 1000 },
+    ];
+    var diaryAll = [];
+    for (var i = 1; i <= 12; i++) {
+      diaryAll.push({
+        id: i, ref: 'D' + i, principal_id: 9,
+        body: (i === 11 ? 'Postmortem lesson on rollback' : 'Daily reflection #' + i),
+        tags: i % 2 === 0 ? ['ops'] : ['retro'],
+        task_id: i === 12 ? 184 : null,
+        task_title: i === 12 ? 'Layered Memory' : null,
+        task_conversation_id: i === 12 ? 359 : null,
+        message_id: i === 12 ? 11022 : null,
+        message_conversation_id: i === 12 ? 359 : null,
+        version: 1, created_at: 2000 + i, updated_at: 2000 + i,
+      });
+    }
+    var calls = [];
+    var jumpedTask = null;
+    var pendingAgent10Resolve = null;
+    var agent10Diary = [
+      { id: 201, ref: 'D201', principal_id: 10, body: 'Dario private note', tags: ['dario'],
+        task_id: null, task_title: null, task_conversation_id: null, message_id: null,
+        message_conversation_id: null, version: 1, created_at: 3000, updated_at: 3000 },
+    ];
+    var mockApi = function (method, path, body) {
+      calls.push([method, path, body]);
+      if (method === 'GET' && path === '/api/v1/memory?scope=agent&agent_id=9') {
+        var used = memEntries.reduce(function (s, e) { return s + e.body.length; }, 0);
+        return Promise.resolve({
+          scope: 'agent', scope_id: 9, tier: null, entries: memEntries.slice(),
+          used: used, cap: 2500, over_cap: used > 2500, can_write: true, can_curate: true, revision: 1,
+        });
+      }
+      if (method === 'GET' && path === '/api/v1/memory?scope=agent&agent_id=10') {
+        return Promise.resolve({
+          scope: 'agent', scope_id: 10, tier: null, entries: [],
+          used: 0, cap: 2500, over_cap: false, can_write: true, can_curate: true, revision: 1,
+        });
+      }
+      if (method === 'POST' && path === '/api/v1/memory') {
+        memEntries.push({
+          id: 502, scope: 'agent', scope_id: 9, tier: null, body: body.body, status: 'active', version: 1,
+          author: { id: 1, display_name: 'Owner' }, updated_by: { id: 1, display_name: 'Owner' },
+          created_at: 1100, updated_at: 1100,
+        });
+        return Promise.resolve({ entry: memEntries[memEntries.length - 1] });
+      }
+      if (method === 'GET' && path.indexOf('/api/v1/diary?') === 0) {
+        var qs = path.split('?')[1] || '';
+        var p = {};
+        qs.split('&').forEach(function (kv) {
+          var idx = kv.indexOf('=');
+          if (idx > 0) p[decodeURIComponent(kv.slice(0, idx))] = decodeURIComponent(kv.slice(idx + 1));
+        });
+        if (p.agent_id === '10') {
+          var payload10 = {
+            agent_id: 10, entries: agent10Diary.slice(), page: 1, limit: 10, pages: 1,
+            total: agent10Diary.length, total_all: agent10Diary.length,
+            available_tags: ['dario'], can_write: false, can_delete: true,
+          };
+          if (pendingAgent10Resolve) return Promise.resolve(payload10);
+          return new Promise(function (resolve) {
+            pendingAgent10Resolve = function () { resolve(payload10); };
+          });
+        }
+        var list = diaryAll.slice().reverse().filter(function (e) {
+          if (p.tag && e.tags.indexOf(p.tag) === -1) return false;
+          if (p.q && e.body.toLowerCase().indexOf(p.q.toLowerCase()) === -1) return false;
+          return true;
+        });
+        var pg = Number(p.page || 1);
+        var pgs = Math.max(1, Math.ceil(list.length / 10));
+        return Promise.resolve({
+          agent_id: 9, entries: list.slice((pg - 1) * 10, pg * 10),
+          page: pg, limit: 10, pages: pgs, total: list.length, total_all: diaryAll.length,
+          available_tags: ['ops', 'retro'], can_write: false, can_delete: true,
+        });
+      }
+      if (method === 'DELETE' && path.indexOf('/api/v1/diary/') === 0) {
+        var dId = Number(path.split('/api/v1/diary/')[1].split('?')[0]);
+        diaryAll = diaryAll.filter(function (e) { return e.id !== dId; });
+        return Promise.resolve({ removed: true });
+      }
+      return Promise.resolve({});
+    };
+    var drawer = AM.create({
+      dialog: dlg,
+      api: mockApi,
+      getAgent: function (aid) {
+        if (aid === 10) return { id: 10, handle: 'dario', display_name: 'Dario', role: '', online: false };
+        return { id: 9, handle: 'gem', display_name: 'Gem', role: 'consul', online: true };
+      },
+      isGuest: function () { return false; },
+      nbAdapters: function () { return { api: mockApi, viewerId: function () { return 1; } }; },
+      jumpToTask: function (tid, cid) { jumpedTask = [tid, cid]; },
+    });
+    drawer.open(9);
+    return new Promise(function (r) { setTimeout(r, 20); }).then(function () {
+      assert.eq(hTitle.textContent, 'Gem');
+      assert.eq(hHandle.textContent, '@gem');
+      assert.eq(pMem.querySelectorAll('.nb-row').length, 1, 'Agent Memory tab renders personal note');
+      assert.ok(pMem.querySelector('.nb-usage').textContent.indexOf('2,500') !== -1, 'renders 2,500 cap meter');
+      pMem.querySelector('.nb-add-btn').click();
+      var ta = pMem.querySelector('.nb-add-form .nb-textarea');
+      ta.value = 'Owner curated habit';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      pMem.querySelector('.nb-add-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      return new Promise(function (r) { setTimeout(r, 20); });
+    }).then(function () {
+      var addCall = calls.find(function (c) { return c[0] === 'POST' && c[1] === '/api/v1/memory'; });
+      assert.ok(addCall && addCall[2].scope === 'agent' && addCall[2].agent_id === 9, 'adds scope=agent with agent_id');
+      assert.eq(pMem.querySelectorAll('.nb-row').length, 2, 'new personal note rendered');
+      // Switch to Diary tab.
+      tabDiary.click();
+      return new Promise(function (r) { setTimeout(r, 20); });
+    }).then(function () {
+      assert.ok(pMem.hidden && !pDiary.hidden, 'Agent Diary panel shown');
+      assert.ok(!pDiary.querySelector('.nb-add-btn') && !pDiary.querySelector('.nb-edit-btn'), 'Owner diary view has zero add/edit buttons');
+      assert.eq(pDiary.querySelectorAll('.am-diary-card').length, 10, 'max 10 diary cards on page 1');
+      assert.ok(pDiary.querySelector('#am-diary-pager .list-pager').textContent.indexOf('1\u201310 of 12') !== -1);
+      assert.ok(pDiary.querySelector('.am-diary-ref').textContent === 'D12', 'newest D12 badge first');
+      // Task #184 link click jumps cleanly.
+      var taskBtn = pDiary.querySelector('.am-diary-link.is-task');
+      assert.ok(taskBtn && taskBtn.textContent === 'Task #184');
+      // Tag filter + search + clear.
+      pDiary.querySelector('#am-diary-tags [data-tag="retro"]').click();
+      return new Promise(function (r) { setTimeout(r, 20); });
+    }).then(function () {
+      assert.eq(pDiary.querySelectorAll('.am-diary-card').length, 6, 'tag=retro filters to 6 entries');
+      var search = pDiary.querySelector('#am-diary-search');
+      search.value = 'Postmortem';
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+      return new Promise(function (r) { setTimeout(r, 220); });
+    }).then(function () {
+      assert.eq(pDiary.querySelectorAll('.am-diary-card').length, 1, 'keyword search narrows to Postmortem entry');
+      assert.eq(pDiary.querySelector('.am-diary-ref').textContent, 'D11');
+      pDiary.querySelector('#am-diary-clear').click();
+      return new Promise(function (r) { setTimeout(r, 20); });
+    }).then(function () {
+      assert.eq(pDiary.querySelectorAll('.am-diary-card').length, 10, 'clear restores full list');
+      // 2-step delete on D12.
+      pDiary.querySelector('[data-diary-id="12"] [data-act="delete-diary"]').click();
+      assert.ok(pDiary.querySelector('[data-diary-id="12"] [data-act="confirm-delete"]'), 'two-step delete prompt shown');
+      pDiary.querySelector('[data-diary-id="12"] [data-act="confirm-delete"]').click();
+      return new Promise(function (r) { setTimeout(r, 20); });
+    }).then(function () {
+      assert.ok(!pDiary.querySelector('[data-diary-id="12"]'), 'D12 removed after delete');
+      void jumpedTask;
+      // Switching to Agent 10 while its diary load is pending must clear Agent 9 diary DOM immediately.
+      pDiary.querySelector('#am-diary-search').value = 'stale query';
+      drawer.open(10, { tab: 'diary' });
+      assert.eq(hTitle.textContent, 'Dario');
+      assert.eq(pDiary.querySelectorAll('.am-diary-card').length, 0, 'no Agent 9 cards leak under Dario header');
+      assert.ok(pDiary.querySelector('#am-diary-tags').hidden && !pDiary.querySelector('#am-diary-tags').childElementCount, 'stale tags cleared');
+      assert.eq(pDiary.querySelector('#am-diary-summary').textContent, '', 'stale summary cleared');
+      assert.ok(pDiary.querySelector('#am-diary-pager').hidden && !pDiary.querySelector('#am-diary-pager').childElementCount, 'stale pager cleared');
+      assert.eq(pDiary.querySelector('#am-diary-search').value, '', 'filter input cleared on agent switch');
+      pendingAgent10Resolve();
+      return new Promise(function (r) { setTimeout(r, 20); });
+    }).then(function () {
+      assert.eq(pDiary.querySelectorAll('.am-diary-card').length, 1, 'Dario entry renders once loaded');
+      assert.eq(pDiary.querySelector('.am-diary-ref').textContent, 'D201');
+      // Closing drawer clears both Memory and Diary DOM.
+      drawer.close({ immediate: true });
+      assert.ok(!dlg.open, 'close dismisses dialog');
+      assert.eq(pMem.childElementCount, 0, 'close clears memory panel');
+      assert.eq(pDiary.querySelector('#am-diary-list').childElementCount, 0, 'close clears diary list');
+      assert.ok(pDiary.querySelector('#am-diary-tags').hidden && !pDiary.querySelector('#am-diary-tags').childElementCount, 'close clears tags');
+      assert.eq(pDiary.querySelector('#am-diary-summary').textContent, '', 'close clears summary');
+      assert.ok(pDiary.querySelector('#am-diary-pager').hidden, 'close clears pager');
+      // Reset (logout/session teardown) while open closes dialog and wipes all private DOM & header text.
+      drawer.open(10, { tab: 'diary' });
+      return new Promise(function (r) { setTimeout(r, 20); });
+    }).then(function () {
+      assert.ok(dlg.open && pDiary.querySelectorAll('.am-diary-card').length === 1);
+      drawer.reset();
+      assert.ok(!dlg.open, 'reset closes dialog on session teardown');
+      assert.eq(hTitle.textContent, '', 'reset clears agent heading');
+      assert.eq(pMem.childElementCount, 0, 'reset clears memory panel');
+      assert.eq(pDiary.querySelector('#am-diary-list').childElementCount, 0, 'reset clears diary list');
+      assert.eq(pDiary.querySelector('#am-diary-summary').textContent, '', 'reset clears diary summary');
+    }).finally(function () {
+      NB.clearAllDrafts();
+      drawer.close({ immediate: true });
+      dlg.remove();
+    });
+  });
+
+  test('dom proj-resizer: store clamping/persistence, ARIA attributes, drag, dblclick reset, and keyboard resize under live CSP', function () {
+    var ST = window.LyraStore;
+    assert.ok(ST && ST.PROJ_LIST, 'LyraStore.PROJ_LIST exported');
+    var mem = ST.memoryStorage();
+    var st = ST.create(mem);
+    assert.eq(st.view.load().projectListWidth, 300);
+    st.view.patch({ projectListWidth: 999 });
+    assert.eq(st.view.load().projectListWidth, 440, 'clamps above max');
+    st.view.patch({ projectListWidth: 10 });
+    assert.eq(st.view.load().projectListWidth, 240, 'clamps below min');
+    st.view.patch({ projectListWidth: 300 });
+
+    var grid = document.createElement('div');
+    grid.className = 'projects';
+    var wrap = document.createElement('div');
+    wrap.className = 'proj-list-wrap';
+    var list = document.createElement('div');
+    list.className = 'proj-list';
+    var r = document.createElement('div');
+    r.id = 'proj-resizer';
+    r.className = 'resizer';
+    r.setAttribute('role', 'separator');
+    r.setAttribute('aria-orientation', 'vertical');
+    r.setAttribute('tabindex', '0');
+    r.setAttribute('aria-label', 'Resize projects panel');
+    r.setAttribute('aria-valuemin', String(ST.PROJ_LIST.min));
+    r.setAttribute('aria-valuemax', String(ST.PROJ_LIST.max));
+    r.setAttribute('aria-valuenow', String(ST.PROJ_LIST.initial));
+    r.setAttribute('data-tip', 'Drag to resize, double-click to reset');
+    var detail = document.createElement('div');
+    detail.className = 'proj-detail';
+    wrap.append(list, r);
+    grid.append(wrap, detail);
+    document.body.appendChild(grid);
+
+    var curW = ST.PROJ_LIST.initial;
+    function setW(w, persist) {
+      curW = Math.max(ST.PROJ_LIST.min, Math.min(ST.PROJ_LIST.max, Math.round(w)));
+      grid.style.setProperty('--proj-w', curW + 'px');
+      r.setAttribute('aria-valuenow', String(curW));
+      if (persist) st.view.patch({ projectListWidth: curW });
+    }
+    var startX = 0; var startW = 0;
+    var move = function (ev) { setW(startW + (ev.clientX - startX), false); };
+    var up = function () {
+      r.classList.remove('is-dragging');
+      r.removeEventListener('pointermove', move);
+      r.removeEventListener('pointerup', up);
+      if (curW !== startW) setW(curW, true);
+    };
+    r.addEventListener('pointerdown', function (ev) {
+      if (ev.button !== 0) return;
+      startX = ev.clientX; startW = curW;
+      r.classList.add('is-dragging');
+      r.addEventListener('pointermove', move);
+      r.addEventListener('pointerup', up);
+    });
+    r.addEventListener('dblclick', function () { setW(ST.PROJ_LIST.initial, true); });
+    r.addEventListener('keydown', function (ev) {
+      var step = ev.shiftKey ? 48 : 16;
+      if (ev.key === 'ArrowRight') setW(curW + step, true);
+      else if (ev.key === 'ArrowLeft') setW(curW - step, true);
+      else if (ev.key === 'Home') setW(Number(r.getAttribute('aria-valuemin')), true);
+      else if (ev.key === 'End') setW(Number(r.getAttribute('aria-valuemax')), true);
+    });
+
+    try {
+      assert.eq(r.getAttribute('role'), 'separator');
+      assert.eq(r.getAttribute('aria-orientation'), 'vertical');
+      assert.eq(r.getAttribute('aria-label'), 'Resize projects panel');
+      assert.eq(r.getAttribute('data-tip'), 'Drag to resize, double-click to reset');
+
+      // Pointer drag +60px -> 360px persisted
+      r.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 1, clientX: 300, bubbles: true }));
+      assert.ok(r.classList.contains('is-dragging'));
+      r.dispatchEvent(new PointerEvent('pointermove', { button: 0, pointerId: 1, clientX: 360, bubbles: true }));
+      r.dispatchEvent(new PointerEvent('pointerup', { button: 0, pointerId: 1, clientX: 360, bubbles: true }));
+      assert.ok(!r.classList.contains('is-dragging'));
+      assert.eq(grid.style.getPropertyValue('--proj-w'), '360px');
+      assert.eq(r.getAttribute('aria-valuenow'), '360');
+      assert.eq(st.view.load().projectListWidth, 360);
+
+      // Keyboard resize (+16, Shift -48, Home, End)
+      r.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      assert.eq(st.view.load().projectListWidth, 376);
+      r.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true, bubbles: true }));
+      assert.eq(st.view.load().projectListWidth, 328);
+      r.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+      assert.eq(st.view.load().projectListWidth, 240);
+      r.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+      assert.eq(st.view.load().projectListWidth, 440);
+
+      // Double-click resets to 300px
+      r.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+      assert.eq(grid.style.getPropertyValue('--proj-w'), '300px');
+      assert.eq(r.getAttribute('aria-valuenow'), '300');
+      assert.eq(st.view.load().projectListWidth, 300);
+    } finally {
+      grid.remove();
+    }
+  });
+
+  test('dom markdown: attachment citation chips render Variant A Img #id / File #id with tooltip, click, and no arrow (Task #188)', function () {
+    var el = stage();
+    var opens = [], msgs = [];
+    var src = 'Check [Attachment #4821: train_loss_curve_v3.png], [Attachment #99: report.pdf], and #42.\n\n## [Attachment #4821: heading.png]\n\n`[Attachment #4821: code.png]`';
+    M.renderInto(el, src, {
+      onJumpMessage: function (id) { msgs.push(id); },
+      onOpenAttachment: function (id, fname) { opens.push([id, fname]); },
+      attachmentInfo: function (id, name) {
+        if (id === 99) return { isFile: true, filename: name, meta: '42 KB' };
+        return { isFile: false, filename: name, meta: '1280 \u00d7 720' };
+      },
+    });
+    var imgChip = el.querySelector('.md-att-ref[data-att-id="4821"]');
+    var fileChip = el.querySelector('.md-att-ref[data-att-id="99"]');
+    var msgChip = el.querySelector('.md-msg-ref[data-msg-id="42"]');
+    assert.ok(imgChip && fileChip && msgChip, 'both attachment chips and message chip rendered');
+    assert.eq(imgChip.querySelector('.md-msg-ref-id').textContent, 'Img #4821');
+    assert.ok(!!imgChip.querySelector('.md-ref-icon.md-att-ref-icon'), 'attachment icon rendered');
+    assert.eq(imgChip.querySelectorAll('.md-msg-ref-arrow').length, 0, 'attachment chip has no arrow');
+    assert.eq(imgChip.getAttribute('data-tip'), 'train_loss_curve_v3.png\nAttachment #4821 \u00b7 1280 \u00d7 720');
+    assert.ok(imgChip.hasAttribute('data-tip-full'), 'attachment chip uses full-tip wrapping');
+    assert.eq(imgChip.getAttribute('data-att-raw'), '[Attachment #4821: train_loss_curve_v3.png]');
+    assert.ok(!imgChip.hasAttribute('data-msg-id'), 'attachment chip is not a message ref');
+    assert.eq(fileChip.querySelector('.md-msg-ref-id').textContent, 'File #99');
+    assert.eq(fileChip.getAttribute('data-att-kind'), 'file');
+    assert.eq(fileChip.getAttribute('data-tip'), 'report.pdf\nAttachment #99 \u00b7 42 KB');
+
+    imgChip.click();
+    fileChip.click();
+    msgChip.click();
+    assert.deep(opens, [[4821, 'train_loss_curve_v3.png'], [99, 'report.pdf']]);
+    assert.deep(msgs, [42]);
+    assert.eq(el.querySelectorAll('.md-h .md-att-ref, code .md-att-ref').length, 0, 'headings and inline code stay literal');
+
+    var plain = stage();
+    M.renderInto(plain, 'Plain [Attachment #4821: train_loss_curve_v3.png] preview');
+    assert.eq(plain.querySelectorAll('button').length, 0, 'without onOpenAttachment, citation stays plain text');
+  });
+
+  test('dom lazy + katex upgradeMath: CSP-safe version-skew guard and in-place math upgrade', function () {
+    var LZ = window.LyraLazy;
+    var MD = window.LyraMarkdown;
+    assert.ok(LZ && MD && typeof MD.upgradeMath === 'function', 'LyraLazy and LyraMarkdown.upgradeMath exported');
+
+    // 1. Render math without katex -> fallback with data-tex, then upgradeMath renders in place.
+    var savedKatex = window.katex;
+    var box = document.createElement('div');
+    document.body.appendChild(box);
+    try {
+      window.katex = undefined;
+      box.appendChild(MD.render('Inline $a+b$ and:\n$$x^2 + y^2 = z^2$$'));
+      var fallbacks = box.querySelectorAll('.md-math-fallback[data-tex]');
+      assert.eq(fallbacks.length, 2, 'two math fallbacks recorded with data-tex');
+      assert.eq(fallbacks[0].dataset.display, '0');
+      assert.eq(fallbacks[1].dataset.display, '1');
+
+      window.katex = savedKatex;
+      var count = MD.upgradeMath(box);
+      assert.eq(count, 2, 'upgradeMath upgraded both fallbacks in place');
+      assert.eq(box.querySelectorAll('.md-math-fallback').length, 0, 'no fallback class remains');
+      assert.ok(box.querySelectorAll('.katex').length >= 2, 'KaTeX output rendered in place');
+
+      // 2. Script error probes HEAD /: same build -> load_failed (Retry); different build -> version_skew.
+      function makeFakeDoc() {
+        var head = {
+          nodes: [],
+          appendChild: function (n) { this.nodes.push(n); n.parentNode = this; return n; },
+          insertBefore: function (n, ref) {
+            var i = ref ? this.nodes.indexOf(ref) : -1;
+            if (i >= 0) this.nodes.splice(i, 0, n); else this.nodes.push(n);
+            n.parentNode = this;
+            return n;
+          },
+          removeChild: function (n) {
+            var i = this.nodes.indexOf(n);
+            if (i >= 0) this.nodes.splice(i, 1);
+            n.parentNode = null;
+          },
+          querySelectorAll: function (sel) {
+            if (sel === 'link[rel="stylesheet"]') return this.nodes.filter(function (n) { return n.tagName === 'LINK'; });
+            if (sel === 'script[src]') return this.nodes.filter(function (n) { return n.tagName === 'SCRIPT'; });
+            return [];
+          },
+        };
+        return {
+          head: head,
+          querySelectorAll: function (sel) { return head.querySelectorAll(sel); },
+          createElement: function (tag) {
+            var listeners = {};
+            return {
+              tagName: tag.toUpperCase(),
+              dataset: {},
+              href: '',
+              src: '',
+              rel: '',
+              getAttribute: function (k) { return k === 'href' ? this.href : k === 'src' ? this.src : null; },
+              addEventListener: function (ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+              _fire: function (ev) { (listeners[ev] || []).forEach(function (fn) { fn(); }); },
+            };
+          },
+        };
+      }
+
+      LZ._resetForTest();
+      LZ.observeBuild('aaaa1111');
+      var fdSame = makeFakeDoc();
+      var headSame = function (u, o) {
+        assert.eq(u, '/');
+        assert.eq(o.method, 'HEAD');
+        assert.eq(o.cache, 'no-store');
+        return Promise.resolve({ ok: true, headers: { get: function (k) { return k === 'X-Lyra-Build' ? 'aaaa1111' : null; } } });
+      };
+      var pSame = LZ.load('worldmap', { force: true, document: fdSame, fetch: headSame });
+      assert.eq(fdSame.head.nodes.length, 1);
+      fdSame.head.nodes[0]._fire('error');
+      return pSame.then(function () {
+        throw new Error('expected load_failed on same-build error');
+      }, function (errSame) {
+        assert.eq(errSame.code, 'load_failed');
+        assert.eq(LZ.isSkewed(), false);
+        assert.eq(fdSame.head.nodes.length, 0, 'failed script removed for retry');
+
+        // Different build on HEAD / -> version_skew and skew listener fires.
+        var sawSkew = null;
+        LZ.onSkew(function (info) { sawSkew = info; });
+        var fdDiff = makeFakeDoc();
+        var headDiff = function () {
+          return Promise.resolve({ ok: true, headers: { get: function (k) { return k === 'X-Lyra-Build' ? 'bbbb2222' : null; } } });
+        };
+        var pDiff = LZ.load('worldmap', { force: true, document: fdDiff, fetch: headDiff });
+        fdDiff.head.nodes[0]._fire('error');
+        return pDiff.then(function () {
+          throw new Error('expected version_skew on different-build HEAD');
+        }, function (errDiff) {
+          assert.eq(errDiff.code, 'version_skew');
+          assert.ok(LZ.isSkewed() && sawSkew && sawSkew.bootBuild === 'aaaa1111' && sawSkew.serverBuild === 'bbbb2222');
+
+          // 3. Concurrent loads with an in-flight stylesheet link must all wait for the load event.
+          LZ._resetForTest();
+          var fdCss = makeFakeDoc();
+          var done1 = false; var done2 = false; var done3 = false;
+          // work-inspector JS is already loaded in browser.html (alreadyReady=true), so only its CSS link is pending.
+          var p1 = LZ.load('work-inspector', { document: fdCss }).then(function () { done1 = true; });
+          var p2 = LZ.load('work-inspector', { document: fdCss }).then(function () { done2 = true; });
+          assert.eq(fdCss.head.nodes.length, 1, 'only one stylesheet link appended for concurrent calls');
+          var p3 = LZ.load('work-inspector', { document: fdCss }).then(function () { done3 = true; });
+          return new Promise(function (resolve) { setTimeout(resolve, 15); }).then(function () {
+            assert.eq(done1, false, 'first caller still awaits stylesheet load');
+            assert.eq(done2, false, 'second caller must NOT resolve while stylesheet link is pending');
+            assert.eq(done3, false, 'third caller seeing pending DOM <link> must NOT resolve before load event');
+            fdCss.head.nodes[0]._fire('load');
+            return Promise.all([p1, p2, p3]).then(function () {
+              assert.eq(done1, true);
+              assert.eq(done2, true);
+              assert.eq(done3, true);
+
+              // 4. Lazy stylesheets insert into their canonical index.html cascade slot regardless of load order.
+              LZ._resetForTest();
+              var fdOrder = makeFakeDoc();
+              ['markdown.css', 'avatar.css', 'app.css'].forEach(function (rel) {
+                var l = fdOrder.createElement('link');
+                l.rel = 'stylesheet';
+                l.href = '/static/' + rel + '?v=00000000';
+                fdOrder.head.appendChild(l);
+              });
+              var lp = [
+                LZ.load('comments', { document: fdOrder }),
+                LZ.load('work-inspector', { document: fdOrder }),
+                LZ.load('imgpop', { document: fdOrder }),
+                LZ.load('katex', { document: fdOrder }),
+              ];
+              fdOrder.head.nodes.slice().forEach(function (n) {
+                if (n.dataset && n.dataset.lyraLazyManaged === '1') n._fire('load');
+              });
+              return Promise.all(lp).then(function () {
+                var hrefs = fdOrder.head.querySelectorAll('link[rel="stylesheet"]').map(function (n) {
+                  return n.href.replace(/^\/static\//, '').replace(/\?.*$/, '');
+                });
+                assert.deep(hrefs, [
+                  'vendor/katex/katex.min.css',
+                  'markdown.css',
+                  'imgpop.css',
+                  'avatar.css',
+                  'app.css',
+                  'work-inspector.css',
+                  'comments.css',
+                ], 'lazy CSS inserted in exact original index.html cascade order');
+              });
+            });
+          });
+        });
+      });
+    } finally {
+      window.katex = savedKatex;
+      LZ._resetForTest();
+      box.remove();
     }
   });
 })();

@@ -5,14 +5,23 @@ import json
 import re
 import unicodedata
 
+from .attachments import attachment_view
 from .db import loads
 from .events import ApiError
-from .registry import can_read_all, clean_avatar, clean_usage, pool_usage_stale
+from .progress import GRANTED_CHATS, PHASE_LABELS
+from .registry import (
+  can_read_all, clean_avatar, clean_usage, extract_local_info, is_local_pool_row, pool_usage_stale,
+)
+from .timeline import (
+  compute_timeline_metrics, default_timeline_summary, infer_legacy_stage, infer_save_stage_verdict,
+  load_gantt_timeline, parse_artifact_refs, validate_artifact_refs, validate_idempotency_key,
+  validate_message_ref, validate_stage, validate_verdict, validate_visibility,
+)
 
 
 PROJECT_STATES = ('active', 'paused', 'completed', 'archived')
-TASK_STATES = ('open', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled')
-STATUS_LABELS = {'open': 'Open', 'in_progress': 'In progress', 'in_review': 'In review', 'blocked': 'Blocked',
+TASK_STATES = ('open', 'planning', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled')
+STATUS_LABELS = {'open': 'Open', 'planning': 'Planning', 'in_progress': 'In progress', 'in_review': 'In review', 'blocked': 'Blocked',
                  'done': 'Done', 'cancelled': 'Cancelled'}
 # v7 task timeline: every row is one event in a task's life; the newest one is its current work.
 HISTORY_KINDS = ('created', 'status', 'blocked', 'assignees', 'handoff', 'milestone', 'note')
@@ -23,9 +32,13 @@ WORKERS_MAX = 8
 HISTORY_SELECT = (
   "SELECT h.id, h.task_id, CASE WHEN h.kind='status_change' THEN 'status' ELSE h.kind END AS kind, "
   'h.summary, h.detail, h.status, h.actor_principal_id, h.created_at, h.worker_ids, h.handoff, '
+  "h.stage, h.verdict, h.source_message_id, h.artifact_refs, COALESCE(h.visibility, 'shared') AS visibility, "
+  'm_src.conversation_id AS source_conversation_id, '
   'p.id AS actor_id, p.handle AS actor_handle, p.display_name AS actor_name, p.avatar AS actor_avatar, '
   'p.role AS actor_role, p.status AS actor_status '
-  'FROM task_history h LEFT JOIN principals p ON p.id = h.actor_principal_id')
+  'FROM task_history h '
+  'LEFT JOIN principals p ON p.id = h.actor_principal_id '
+  'LEFT JOIN messages m_src ON m_src.id = h.source_message_id')
 
 
 def _scoped_usage(usage):
@@ -147,7 +160,23 @@ def _handoff_ids(row):
   return tuple(i if type(i) is int else None for i in ids)
 
 
-def _entry(row, people=None):
+def _attachment_views(c, rows, attachments_root):
+  if attachments_root is None:
+    return None
+  aids = []
+  for r in rows:
+    parsed = parse_artifact_refs(r['artifact_refs']) if 'artifact_refs' in r.keys() else None
+    if parsed:
+      aids.extend(parsed.get('attachment_ids') or ())
+  aids = tuple(dict.fromkeys(aids))
+  if not aids:
+    return {}
+  found = c.execute(f"SELECT * FROM attachments WHERE id IN ({','.join('?' * len(aids))})", aids).fetchall()
+  return {a['id']: attachment_view(a, attachments_root) for a in found}
+
+
+def _entry(row, people=None, attachments=None, *, structured=False):
+  keys = row.keys()
   actor = None
   if row['actor_id'] is not None:
     actor = {'id': row['actor_id'], 'handle': row['actor_handle'], 'display_name': row['actor_name'],
@@ -162,16 +191,31 @@ def _entry(row, people=None):
     person = lambda i: None if i is None else ((people or {}).get(i) or {'id': i, 'handle': None, 'display_name': f'#{i}',
                                                                         'avatar': None, 'role': None, 'status': 'revoked'})
     handoff = {'from': person(pair[0]), 'to': person(pair[1])}
-  return {'id': row['id'], 'task_id': row['task_id'], 'kind': row['kind'], 'summary': row['summary'],
-          'detail': row['detail'], 'status': row['status'], 'actor': actor, 'workers': workers,
-          'handoff': handoff, 'created_at': row['created_at']}
+  out = {'id': row['id'], 'task_id': row['task_id'], 'kind': row['kind'], 'summary': row['summary'],
+         'detail': row['detail'], 'status': row['status'], 'actor': actor, 'workers': workers,
+         'handoff': handoff, 'created_at': row['created_at']}
+  if not structured:
+    return out
+  raw_stage = row['stage'] if 'stage' in keys else None
+  stage, stage_inferred = infer_legacy_stage(row['kind'], row['status'], raw_stage)
+  out.update({
+    'stage': stage,
+    'stage_inferred': stage_inferred,
+    'verdict': row['verdict'] if 'verdict' in keys else None,
+    'visibility': (row['visibility'] if 'visibility' in keys else None) or 'shared',
+    'source_message_id': row['source_message_id'] if 'source_message_id' in keys else None,
+    'source_conversation_id': row['source_conversation_id'] if 'source_conversation_id' in keys else None,
+    'artifact_refs': parse_artifact_refs(row['artifact_refs'], attachments) if 'artifact_refs' in keys else None,
+  })
+  return out
 
 
-def _entries(c, rows):
-  """Timeline rows to entries, with every worker resolved in one query."""
+def _entries(c, rows, attachments_root=None, *, structured=False):
+  """Timeline rows to entries, with every worker and attachment resolved in batched queries."""
   rows = list(rows)
   people = _people(c, [i for r in rows for i in (_worker_ids(r) or [])] + [i for r in rows for i in (_handoff_ids(r) or ())])
-  return [_entry(r, people) for r in rows]
+  attachments = _attachment_views(c, rows, attachments_root) if structured else None
+  return [_entry(r, people, attachments, structured=structured) for r in rows]
 
 
 def _assignee_summary(c, assignees, leader_id):
@@ -183,16 +227,20 @@ def _assignee_summary(c, assignees, leader_id):
   return 'Assignees: ' + ', '.join(names.get(i, f'#{i}') + (' (lead)' if i == leader_id else '') for i in order)
 
 
-def _record(c, task_id, kind, summary, detail, status, actor_id, now, worker_ids=None, handoff=None):
+def _record(c, task_id, kind, summary, detail, status, actor_id, now, worker_ids=None, handoff=None,
+            *, stage=None, verdict=None, source_message_id=None, artifact_refs=None,
+            visibility='shared', idempotency_key=None):
   """A timeline row; who did the work defaults to its poster. handoff=(from, to) records an active-worker
   change as data of its own, so neither a note nor a long summary can drop or cut it."""
   workers = list(dict.fromkeys(worker_ids)) if worker_ids else ([actor_id] if actor_id is not None else [])
   return c.execute(
-    'INSERT INTO task_history(task_id, kind, summary, detail, status, actor_principal_id, created_at, worker_ids, handoff) '
-    'VALUES (?,?,?,?,?,?,?,?,?)',
+    'INSERT INTO task_history(task_id, kind, summary, detail, status, actor_principal_id, created_at, '
+    'worker_ids, handoff, stage, verdict, source_message_id, artifact_refs, visibility, idempotency_key) '
+    'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
     (task_id, kind, _clip(summary, SUMMARY_MAX), detail[:DETAIL_MAX] if detail else None, status, actor_id, now,
      json.dumps(workers) if workers else None,
-     json.dumps({'from': handoff[0], 'to': handoff[1]}) if handoff else None),
+     json.dumps({'from': handoff[0], 'to': handoff[1]}) if handoff else None,
+     stage, verdict, source_message_id, artifact_refs, visibility or 'shared', idempotency_key),
   ).lastrowid
 
 
@@ -255,9 +303,11 @@ class ProjectsMixin:
         self._sync_group_message_state(c, d['message_id'], now)
     return cid
 
-  def task_now(self, task_chats, board_agents=None):
+  def task_now(self, task_chats, board_agents=None, *, guest=False):
     """Project live, message-specific work into just the requested task chats."""
     c = self.db.conn
+    shared = set(task_chats.values()) if guest else {
+      r['id'] for r in self._batched(GRANTED_CHATS + ' AND cv.id IN ({marks})', task_chats.values(), c=c)}
     members = {}
     for row in self._batched(
         "SELECT cm.conversation_id,p.id,p.handle,p.display_name,p.avatar FROM conversation_members cm "
@@ -278,24 +328,27 @@ class ProjectsMixin:
         continue
       mid = work['message_id']
       progress = c.execute(
-        "SELECT summary FROM delivery_progress WHERE message_id=? AND recipient_id=? AND phase!='done' "
-        "UNION ALL SELECT mp.summary FROM message_progress mp JOIN messages m ON m.id=mp.message_id "
+        "SELECT phase,summary FROM delivery_progress WHERE message_id=? AND recipient_id=? AND phase!='done' "
+        "UNION ALL SELECT mp.phase,mp.summary FROM message_progress mp JOIN messages m ON m.id=mp.message_id "
         "WHERE mp.message_id=? AND m.recipient_id=? AND mp.phase!='done' "
         "AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id)", (mid, pid, mid, pid)).fetchone()
       summary = progress['summary'] if progress and (progress['summary'] or '').strip() else None
       sender = work.get('from')
+      if progress and (cid in shared or (sender or {}).get('kind') not in ('owner', 'agent')):
+        summary = PHASE_LABELS[progress['phase']]
       replying_to = {'display_name': sender['display_name'] or sender['handle']} if sender and not summary else None
       result.setdefault(tid, []).append({'agent': person, 'summary': summary, 'since': work['since'], 'replying_to': replying_to})
     for workers in result.values():
       workers.sort(key=lambda w: (-w['since'], w['agent']['id']))
     return result
 
-  def _block_updates(self, tids):
+  def _block_updates(self, tids, *, shared_only=False):
     # Older 'status' rows represented both edits and notes. Credit one only if
     # its predecessor proves a transition. New edits record their origin.
-    rows = self._batched(HISTORY_SELECT + """
-      WHERE h.id IN (SELECT MAX(b.id) FROM task_history b WHERE b.task_id IN ({marks})
-        AND b.status='blocked' AND (b.kind IN ('created','blocked','status_change') OR (b.kind='status' AND 'blocked' != (
+    vis_clause = " AND COALESCE(b.visibility, 'shared')='shared'" if shared_only else ''
+    rows = self._batched(HISTORY_SELECT + f"""
+      WHERE h.id IN (SELECT MAX(b.id) FROM task_history b WHERE b.task_id IN ({{marks}})
+        AND b.status='blocked'{vis_clause} AND (b.kind IN ('created','blocked','status_change') OR (b.kind='status' AND 'blocked' != (
           SELECT prev.status FROM task_history prev WHERE prev.task_id=b.task_id AND prev.id<b.id
           ORDER BY prev.id DESC LIMIT 1))) GROUP BY b.task_id)""", tids)
     return {e['task_id']: {'actor': e['actor'], 'at': e['created_at']} for e in _entries(self.db.conn, rows)}
@@ -325,7 +378,8 @@ class ProjectsMixin:
         # The newest timeline row of each task (its current work) and the row count; never the full list.
         latest = {e['task_id']: e for e in _entries(c, c.execute(
           HISTORY_SELECT + ' WHERE h.id IN (SELECT MAX(id) FROM task_history WHERE task_id IN '
-          '(SELECT id FROM tasks WHERE project_id=?) GROUP BY task_id)', (pid,)).fetchall())}
+          '(SELECT id FROM tasks WHERE project_id=?) GROUP BY task_id)', (pid,)).fetchall(),
+          attachments_root=self.settings.attachments_path)}
         task_rows = c.execute('SELECT * FROM tasks WHERE project_id=? ORDER BY id', (pid,)).fetchall()
         active = _people(c, [t['active_worker_principal_id'] for t in task_rows])
         blocked = self._block_updates([t['id'] for t in task_rows if t['status'] == 'blocked'])
@@ -392,8 +446,8 @@ class ProjectsMixin:
 
   def _quota_roster(self, c, roster, params):
     rows = c.execute(
-      'SELECT a.id, a.handle, a.display_name, p.id AS pool_id, p.provider, p.label AS pool_label, '
-      'p.subscription, p.usage, p.reported_at, p.reporter_principal_id FROM principals a '
+      'SELECT a.id, a.handle, a.display_name, p.id AS pool_id, p.provider, COALESCE(p.name, p.label) AS pool_label, '
+      'p.subscription, p.account_key, p.usage, p.reported_at, p.reporter_principal_id FROM principals a '
       'LEFT JOIN pools p ON p.id=a.pool_id '
       f"WHERE a.kind='agent' AND a.status='admitted' AND a.id IN ({roster}) ORDER BY a.id", params)
     members, pools = [], {}
@@ -402,12 +456,14 @@ class ProjectsMixin:
       pid, pool_id = row['id'], row['pool_id']
       presence = self.presence_view(pid)
       if pool_id is not None and pool_id not in pools:
-        reporter = row['reporter_principal_id']
-        online = self.presence_view(reporter)['online'] if reporter is not None else False
+        is_local = is_local_pool_row(row)
         pools[pool_id] = {
           'id': pool_id, 'provider': row['provider'], 'label': row['pool_label'], 'subscription': row['subscription'],
-          'usage': _scoped_usage(loads(row['usage'], None)), 'reported_at': row['reported_at'],
-          'stale': pool_usage_stale(online, row['reported_at'], now), 'member_ids': [],
+          **({'pool_kind': 'local', 'local_info': extract_local_info(row['usage'])} if is_local else {}),
+          'usage': None if is_local else _scoped_usage(loads(row['usage'], None)),
+          'reported_at': row['reported_at'],
+          'stale': self._pool_is_stale(c, pool_id, row['reporter_principal_id'], row['reported_at'], is_local, now),
+          'member_ids': [],
         }
       pool = pools.get(pool_id)
       if pool is not None:
@@ -416,6 +472,7 @@ class ProjectsMixin:
         'principal_id': pid, 'handle': row['handle'], 'display_name': row['display_name'],
         'online': presence['online'], 'effective_status': presence['effective_status'],
         'pool_id': pool_id, 'provider': row['provider'], 'pool_label': row['pool_label'],
+        **({'pool_kind': 'local', 'local_info': pool['local_info']} if pool and pool.get('pool_kind') == 'local' else {}),
         'subscription': row['subscription'], 'usage': pool['usage'] if pool else None,
         'reported_at': row['reported_at'], 'stale': pool['stale'] if pool else None,
       })
@@ -566,7 +623,7 @@ class ProjectsMixin:
                     'ELSE NULL END WHERE id=?', (now, *assignees, tid))
           gone = was_active is not None and was_active not in assignees
           _record(c, tid, 'assignees', _assignee_summary(c, assignees, leader), 'After a project membership change.',
-                  was[2], actor['id'], now, handoff=(was_active, None) if gone else None)
+                  was[2], actor['id'], now, handoff=(was_active, None) if gone else None, stage='note')
           self.events.append(c, 'project', id=pid, project_id=pid, task_id=tid, action='task_history')
         task_members = set(assignees) | ({pm} if pm is not None else set())
         t_cid = self._ensure_group_conversation(c, 'task', f'task:{tid}', pid, tid, task_members, now)
@@ -579,14 +636,20 @@ class ProjectsMixin:
     return {'project': project}
 
   def _record_task_save(self, c, tid, old, status, blocked_reason, assignees, current, leader_id, note, detail,
-                        actor, now, active_id=None):
-    """One timeline row per save at most: creation always; an edit only with an explicit note or when the
-    status, the blocked reason (while blocked), the assignees and leader, or the active worker change (a
-    handoff, Task #21, the owner's choice: a row each time). Title, description and priority edits alone
-    add nothing."""
+                        actor, now, active_id=None, *, stage=None, verdict=None, source_message_id=None,
+                        artifact_refs=None, visibility='shared', idempotency_key=None):
+    """One timeline row per save at most: creation always; an edit only with an explicit note, structured
+    timeline metadata, or when the status, the blocked reason (while blocked), the assignees and leader,
+    or the active worker change (a handoff, Task #21: a row each time)."""
+    if idempotency_key is not None and c.execute(
+        'SELECT 1 FROM task_history WHERE task_id=? AND idempotency_key=?', (tid, idempotency_key)).fetchone():
+      return None
     if not old:
+      eff_stage, eff_verdict = infer_save_stage_verdict(c, tid, None, status, False, stage, verdict)
       return _record(c, tid, 'created', note or 'Task created', detail, status, actor['id'], now,
-                     handoff=(None, active_id) if active_id is not None else None)
+                     handoff=(None, active_id) if active_id is not None else None,
+                     stage=eff_stage, verdict=eff_verdict, source_message_id=source_message_id,
+                     artifact_refs=artifact_refs, visibility=visibility, idempotency_key=idempotency_key)
     kinds, parts = [], []
     was_reason = old['blocked_reason'] if old['status'] == 'blocked' else None
     reason_changed = status == 'blocked' and bool(blocked_reason) and blocked_reason != was_reason
@@ -610,11 +673,22 @@ class ProjectsMixin:
       kinds.append('handoff')
       if not parts:                     # a handoff alone: its own words are the summary (and the card's line)
         parts.append(_handoff_summary(c, *handoff))
+    has_structured = any(x is not None for x in (stage, verdict, source_message_id, artifact_refs))
+    eff_stage, eff_verdict = infer_save_stage_verdict(c, tid, old, status, reason_changed, stage, verdict)
     if note:
-      return _record(c, tid, kinds[0] if kinds else 'note', note, detail, status, actor['id'], now, handoff=handoff)
+      return _record(c, tid, kinds[0] if kinds else 'note', note, detail, status, actor['id'], now, handoff=handoff,
+                     stage=eff_stage, verdict=eff_verdict, source_message_id=source_message_id,
+                     artifact_refs=artifact_refs, visibility=visibility, idempotency_key=idempotency_key)
     elif kinds:
       return _record(c, tid, kinds[0], '; '.join(parts), detail or (blocked_reason if reason_changed else None), status,
-              actor['id'], now, handoff=handoff)
+                     actor['id'], now, handoff=handoff, stage=eff_stage, verdict=eff_verdict,
+                     source_message_id=source_message_id, artifact_refs=artifact_refs,
+                     visibility=visibility, idempotency_key=idempotency_key)
+    elif has_structured:
+      return _record(c, tid, 'milestone', default_timeline_summary(eff_stage, eff_verdict), detail, status,
+                     actor['id'], now, stage=eff_stage, verdict=eff_verdict,
+                     source_message_id=source_message_id, artifact_refs=artifact_refs,
+                     visibility=visibility, idempotency_key=idempotency_key)
 
   def task_history(self, tid, include_people=True):
     """The full timeline of one task, oldest first."""
@@ -623,10 +697,142 @@ class ProjectsMixin:
       if not c.execute('SELECT 1 FROM tasks WHERE id=?', (tid,)).fetchone():
         raise ApiError(404, 'no_task', 'unknown task')
       rows = c.execute(HISTORY_SELECT + ' WHERE h.task_id=? ORDER BY h.id', (tid,)).fetchall()
-      result = {'task_id': tid, 'history': _entries(c, rows)}
+      result = {'task_id': tid, 'history': _entries(c, rows, attachments_root=self.settings.attachments_path)}
       if include_people:
         result['people'] = _all_people(c)
       return result
+
+  def _origin_view(self, c, origin_message_id):
+    if origin_message_id is None:
+      return None
+    row = c.execute(
+      'SELECT m.id, m.conversation_id, m.created_at, '
+      'p.id AS actor_id, p.handle AS actor_handle, p.display_name AS actor_name, '
+      'p.kind AS actor_kind, p.avatar AS actor_avatar, p.role AS actor_role, p.status AS actor_status '
+      'FROM messages m LEFT JOIN principals p ON p.id=m.sender_id WHERE m.id=?',
+      (origin_message_id,),
+    ).fetchone()
+    if not row:
+      return None
+    actor = None
+    if row['actor_id'] is not None:
+      actor = {'id': row['actor_id'], 'kind': row['actor_kind'], 'handle': row['actor_handle'],
+               'display_name': row['actor_name'], 'avatar': loads(row['actor_avatar']),
+               'role': row['actor_role'], 'status': row['actor_status']}
+    return {'message_id': row['id'], 'conversation_id': row['conversation_id'],
+            'created_at': row['created_at'], 'actor': actor}
+
+  def _scrub_agent_timeline(self, c, viewer, entries, origin=None, task_meta=None):
+    if not viewer or viewer['kind'] != 'agent':
+      return origin, entries
+    conv_ids = [e.get('source_conversation_id') for e in entries if e.get('source_conversation_id') is not None]
+    if origin and origin.get('conversation_id') is not None:
+      conv_ids.append(origin['conversation_id'])
+    conv_kinds = {}
+    uniq = tuple(dict.fromkeys(conv_ids))
+    if uniq:
+      rows = c.execute(f"SELECT id, kind FROM conversations WHERE id IN ({','.join('?' * len(uniq))})", uniq).fetchall()
+      conv_kinds = {r['id']: r['kind'] for r in rows}
+    if origin and conv_kinds.get(origin.get('conversation_id')) == 'human_dm':
+      origin = None
+      if task_meta is not None:
+        task_meta['origin_message_id'] = None
+    aids = set()
+    for e in entries:
+      art = e.get('artifact_refs')
+      if not isinstance(art, dict):
+        continue
+      for aid in art.get('attachment_ids') or ():
+        if type(aid) is int:
+          aids.add(aid)
+      for att in art.get('attachments') or ():
+        if isinstance(att, dict) and type(att.get('id')) is int:
+          aids.add(att['id'])
+    allowed_att = set()
+    if aids:
+      rows = c.execute(
+        f'SELECT a.id, a.uploader_id, m.conversation_id, cv.kind AS conv_kind FROM attachments a '
+        f'LEFT JOIN message_attachments ma ON ma.attachment_id=a.id '
+        f'LEFT JOIN messages m ON m.id=ma.message_id '
+        f'LEFT JOIN conversations cv ON cv.id=m.conversation_id WHERE a.id IN ({",".join("?" * len(aids))})',
+        tuple(aids),
+      ).fetchall()
+      by_id = {}
+      for r in rows:
+        by_id.setdefault(r['id'], []).append(r)
+      for aid, group in by_id.items():
+        attached = [r for r in group if r['conversation_id'] is not None]
+        if not attached:
+          if group[0]['uploader_id'] == viewer['id']:
+            allowed_att.add(aid)
+        elif all(r['conv_kind'] != 'human_dm' for r in attached):
+          allowed_att.add(aid)
+    out = []
+    for e in entries:
+      src_cid = e.get('source_conversation_id')
+      src_mid = e.get('source_message_id')
+      if src_cid is not None and conv_kinds.get(src_cid) == 'human_dm':
+        src_cid = None
+        src_mid = None
+      art = e.get('artifact_refs')
+      new_art = art
+      if isinstance(art, dict):
+        kept_aids = [aid for aid in (art.get('attachment_ids') or ()) if aid in allowed_att]
+        kept_atts = [a for a in (art.get('attachments') or ()) if a.get('id') in allowed_att] if 'attachments' in art else None
+        candidate = {'commit': art.get('commit'), 'branch': art.get('branch'), 'tag': art.get('tag'), 'attachment_ids': kept_aids}
+        if kept_atts is not None:
+          candidate['attachments'] = kept_atts
+        new_art = candidate if any((candidate['commit'], candidate['branch'], candidate['tag'],
+                                    candidate['attachment_ids'], candidate.get('attachments'))) else None
+      if src_cid != e.get('source_conversation_id') or src_mid != e.get('source_message_id') or new_art is not art:
+        out.append({**e, 'source_message_id': src_mid, 'source_conversation_id': src_cid, 'artifact_refs': new_art})
+      else:
+        out.append(e)
+    return origin, out
+
+  def task_timeline(self, tid, viewer=None):
+    """Structured execution timeline, phase durations, and audit metrics for one task."""
+    with self.db.lock:
+      c = self.db.conn
+      row = c.execute(
+        'SELECT t.*, p.name AS project_name, cv.id AS conversation_id '
+        'FROM tasks t JOIN projects p ON p.id=t.project_id '
+        "LEFT JOIN conversations cv ON cv.kind='task' AND cv.task_id=t.id "
+        'WHERE t.id=?',
+        (tid,),
+      ).fetchone()
+      if not row:
+        raise ApiError(404, 'no_task', 'unknown task')
+      task_meta = {
+        'id': row['id'], 'project_id': row['project_id'], 'project_name': row['project_name'],
+        'title': row['title'], 'status': row['status'], 'priority': row['priority'],
+        'conversation_id': row['conversation_id'], 'origin_message_id': row['origin_message_id'],
+        'blocked_reason': row['blocked_reason'],
+        'created_at': row['created_at'], 'started_at': row['started_at'],
+        'completed_at': row['completed_at'], 'updated_at': row['updated_at'],
+      }
+      origin = self._origin_view(c, row['origin_message_id'])
+      rows = c.execute(HISTORY_SELECT + ' WHERE h.task_id=? ORDER BY h.id', (tid,)).fetchall()
+      entries = _entries(c, rows, attachments_root=self.settings.attachments_path, structured=True)
+      origin, entries = self._scrub_agent_timeline(c, viewer, entries, origin=origin, task_meta=task_meta)
+      now = self.now()
+      metrics = compute_timeline_metrics(task_meta, origin, entries, now)
+      viewer_scope = f"agent:{viewer['id']}" if (viewer and viewer['kind'] == 'agent') else 'owner'
+      gantt = load_gantt_timeline(
+        c, task_meta, origin, entries, metrics, now,
+        conversation_id=row['conversation_id'],
+        viewer_scope=viewer_scope,
+        cache_ns=getattr(self.db, 'cache_token', None),
+        allow_release_ref=True,
+      )
+      return {
+        'task': task_meta,
+        'origin': origin,
+        **metrics,
+        'gantt': gantt,
+        'entries': entries,
+        'people': _all_people(c),
+      }
 
   def add_task_history(self, actor, admin, tid, data):
     """A milestone (or status or note) line posted by someone who may edit the task."""
@@ -640,6 +846,15 @@ class ProjectsMixin:
       self._project_access(c, actor, admin, project, 'edit_task', tid)
       if not isinstance(data, dict):
         raise ApiError(422, 'bad_body', 'expected a JSON object')
+      idem_key = validate_idempotency_key(data.get('idempotency_key'))
+      if idem_key is not None:
+        existing = c.execute(HISTORY_SELECT + ' WHERE h.task_id=? AND h.idempotency_key=?', (tid, idem_key)).fetchone()
+        if existing:
+          entry = _entries(c, [existing])[0]
+          t_entry = _entries(c, [existing], attachments_root=self.settings.attachments_path, structured=True)[0]
+          _, [t_entry] = self._scrub_agent_timeline(c, actor, [t_entry])
+          view = next(t for t in self.projects_view(pid, actor=actor, admin=admin)[0]['tasks'] if t['id'] == tid)
+          return {'entry': entry, 'timeline_entry': t_entry, 'task': view, 'idempotent': True}
       summary = _history_text(data.get('summary'), 'summary', SUMMARY_MAX, required=True)
       detail = _history_text(data.get('detail'), 'detail', DETAIL_MAX)
       # Omitted or null means a milestone; anything else (false, 0, [], {} included) must name a kind.
@@ -648,18 +863,40 @@ class ProjectsMixin:
         kind = 'milestone'
       elif not isinstance(kind, str) or kind not in POSTED_KINDS:
         raise ApiError(422, 'bad_kind', 'kind must be milestone, status or note')
+      stage = validate_stage(data.get('stage'))
+      verdict = validate_verdict(data.get('verdict'))
+      visibility = validate_visibility(data.get('visibility'))
+      source_message_id = validate_message_ref(c, self, actor, admin, data.get('source_message_id'), 'source_message_id')
+      artifact_refs = validate_artifact_refs(c, self, actor, admin, data.get('artifact_refs'))
+      allowed_assignees = {r[0] for r in c.execute('SELECT principal_id FROM task_assignees WHERE task_id=?', (tid,))}
       workers = None
       if data.get('worker_ids') is not None:
-        allowed = {r[0] for r in c.execute('SELECT principal_id FROM task_assignees WHERE task_id=?', (tid,))}
-        workers = _worker_list(data['worker_ids'], allowed | {actor['id']})
-      hid = _record(c, tid, kind, summary, detail, task['status'], actor['id'], now, workers)
+        workers = _worker_list(data['worker_ids'], allowed_assignees | {actor['id']})
+      handoff = None
+      if 'handoff_to' in data:
+        target = data['handoff_to']
+        if target is not None:
+          if type(target) is not int or not 0 < target < 2**63:
+            raise ApiError(422, 'bad_handoff_to', 'handoff_to must be a principal ID or null')
+          if target not in allowed_assignees:
+            raise ApiError(422, 'bad_active_worker', 'the active worker must be one of the task assignees')
+        if target != task['active_worker_principal_id']:
+          handoff = (task['active_worker_principal_id'], target)
+          c.execute('UPDATE tasks SET active_worker_principal_id=?, version=version+1, updated_at=? WHERE id=?',
+                    (target, now, tid))
+      hid = _record(c, tid, kind, summary, detail, task['status'], actor['id'], now, workers, handoff=handoff,
+                    stage=stage, verdict=verdict, source_message_id=source_message_id,
+                    artifact_refs=artifact_refs, visibility=visibility, idempotency_key=idem_key)
       c.execute('UPDATE tasks SET updated_at=? WHERE id=?', (now, tid))
       c.execute('UPDATE projects SET updated_at=? WHERE id=?', (now, pid))
-      self.events.append(c, 'project', id=pid, project_id=pid, task_id=tid, action='task_history')
-      entry = _entries(c, [c.execute(HISTORY_SELECT + ' WHERE h.id=?', (hid,)).fetchone()])[0]
+      self.events.append(c, 'project', id=pid, project_id=pid, task_id=tid,
+                         action='task_history', visibility=visibility)
+      row = c.execute(HISTORY_SELECT + ' WHERE h.id=?', (hid,)).fetchone()
+      entry = _entries(c, [row])[0]
+      t_entry = _entries(c, [row], attachments_root=self.settings.attachments_path, structured=True)[0]
       view = next(t for t in self.projects_view(pid, actor=actor, admin=admin)[0]['tasks'] if t['id'] == tid)
     self.events.notify()
-    return {'entry': entry, 'task': view}
+    return {'entry': entry, 'timeline_entry': t_entry, 'task': view}
 
   def save_task(self, actor, admin, data, pid=None, tid=None):
     now = self.now()
@@ -672,6 +909,8 @@ class ProjectsMixin:
       if not project:
         raise ApiError(404, 'no_project', 'unknown project')
       self._project_access(c, actor, admin, project, 'edit_task' if old else 'create_task', tid)
+      if not isinstance(data, dict):
+        raise ApiError(422, 'bad_body', 'expected a JSON object')
       if 'auto_assign' in data and (old or 'assignee_ids' in data or data.get('leader_principal_id') is not None):
         raise ApiError(422, 'bad_auto_assign', 'auto_assign is for new tasks without explicit assignments')
       options = _intake_options(data['auto_assign']) if 'auto_assign' in data else None
@@ -690,6 +929,16 @@ class ProjectsMixin:
       note_key = 'history_note' if 'history_note' in data else 'current_work'
       note = _history_text(data.get(note_key), note_key, SUMMARY_MAX)
       note_detail = _history_text(data.get('history_detail'), 'history_detail', DETAIL_MAX)
+      if 'origin_message_id' in data:
+        origin_message_id = validate_message_ref(c, self, actor, admin, data.get('origin_message_id'), 'origin_message_id')
+      else:
+        origin_message_id = old['origin_message_id'] if old else None
+      ev_stage = validate_stage(data.get('stage'))
+      ev_verdict = validate_verdict(data.get('verdict'))
+      ev_vis = validate_visibility(data.get('visibility'))
+      ev_src_msg = validate_message_ref(c, self, actor, admin, data.get('source_message_id'), 'source_message_id')
+      ev_art = validate_artifact_refs(c, self, actor, admin, data.get('artifact_refs'))
+      ev_idem = validate_idempotency_key(data.get('idempotency_key'))
       raw_reason = data['blocked_reason'] if 'blocked_reason' in data else data.get('reason')
       if 'blocked_reason' in data or 'reason' in data:
         blocked_reason = _text(raw_reason, 'blocked_reason')
@@ -749,33 +998,55 @@ class ProjectsMixin:
           completed_at = None
         c.execute('UPDATE tasks SET title=?, description=?, status=?, priority=?, leader_principal_id=?, '
                   'blocked_reason=?, status_changed_at=?, started_at=?, completed_at=?, active_worker_principal_id=?, '
-                  'version=version+1, updated_at=? WHERE id=?',
+                  'origin_message_id=?, version=version+1, updated_at=? WHERE id=?',
                   (title, description, status, priority, leader_id, blocked_reason,
-                   status_changed_at, started_at, completed_at, active_id, now, tid))
+                   status_changed_at, started_at, completed_at, active_id, origin_message_id, now, tid))
       else:
         status_changed_at = now
         started_at = now if status == 'in_progress' else None
         completed_at = now if status in ('done', 'cancelled') else None
         tid = c.execute('INSERT INTO tasks(project_id,title,description,status,priority,created_by_principal_id,'
                         'leader_principal_id,version,status_changed_at,started_at,completed_at,blocked_reason,'
-                        'active_worker_principal_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                        'active_worker_principal_id,origin_message_id,created_at,updated_at) '
+                        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                         (pid, title, description, status, priority, actor['id'], leader_id,
-                         1, status_changed_at, started_at, completed_at, blocked_reason, active_id, now, now)).lastrowid
+                         1, status_changed_at, started_at, completed_at, blocked_reason, active_id,
+                         origin_message_id, now, now)).lastrowid
       c.executemany('DELETE FROM task_assignees WHERE task_id=? AND principal_id=?',
                     ((tid, p) for p in current - assignees))
       c.executemany('INSERT INTO task_assignees VALUES (?, ?, ?)', ((tid, p, now) for p in assignees - current))
       history_id = self._record_task_save(c, tid, old, status, blocked_reason, assignees, current, leader_id,
                                           auto_note or note, None if auto_note and note else note_detail,
-                                          actor, now, active_id)
+                                          actor, now, active_id, stage=ev_stage, verdict=ev_verdict,
+                                          source_message_id=ev_src_msg, artifact_refs=ev_art,
+                                          visibility=ev_vis, idempotency_key=ev_idem)
       if auto_note and note:
-        _record(c, tid, 'note', note, note_detail, status, actor['id'], now)
+        _record(c, tid, 'note', note, note_detail, status, actor['id'], now, visibility=ev_vis)
       c.execute('UPDATE projects SET updated_at=? WHERE id=?', (now, pid))
       task_members = set(assignees)
       if project['pm_principal_id']:
         task_members.add(project['pm_principal_id'])
       cid = self._ensure_group_conversation(c, 'task', f'task:{tid}', pid, tid, task_members, now)
-      self.events.append(c, 'project', id=pid, project_id=pid, task_id=tid,
-                         **({'action': 'task_history'} if history_id else {}))
+      shared_changed = (
+        not old
+        or title != old['title']
+        or description != old['description']
+        or status != old['status']
+        or priority != old['priority']
+        or leader_id != old['leader_principal_id']
+        or blocked_reason != old['blocked_reason']
+        or active_id != old['active_worker_principal_id']
+        or assignees != current
+        or origin_message_id != old['origin_message_id']
+      )
+      if history_id and ev_vis == 'internal':
+        self.events.append(c, 'project', id=pid, project_id=pid, task_id=tid,
+                           action='task_history', visibility='internal')
+        if shared_changed:
+          self.events.append(c, 'project', id=pid, project_id=pid, task_id=tid)
+      else:
+        self.events.append(c, 'project', id=pid, project_id=pid, task_id=tid,
+                           **({'action': 'task_history', 'visibility': ev_vis} if history_id else {}))
       self._questions_touch(c, project_id=pid)
       self.events.append(c, 'conversation', id=cid, conversation_id=cid, project_id=pid, task_id=tid)
       pv = self.projects_view(pid, actor=actor, admin=admin)[0]

@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 
-from . import activity, model_adapter, procwatch, status, store
+from . import account, activity, model_adapter, procwatch, status, store
 from .client import Client, LyraError
 from .telemetry import host_metrics
 
@@ -35,7 +35,7 @@ def client_for(handle):
   return Client(cfg['server_url'], creds['token'], cfg.get('ca_bundle')), cfg, creds
 
 
-def checkin_payload(handle, cfg, pid):
+def checkin_payload(handle, cfg, pid, creds=None):
   modes, g = activity.advertise(pid, cfg.get('modes', 'auto'))
   st, usage = status.read(cfg.get('status_file'))
   age = store.stamp_age(store.attached_path(handle))
@@ -45,12 +45,19 @@ def checkin_payload(handle, cfg, pid):
     if cfg.get('modes', 'auto') != 'queue' else 'off'
   st['activity'] = activity.activity_status(pid)
   store.write_json(store.advertised_path(handle), {'modes': modes, 'gate': g, 'ts': time.time()})
-  return {
+  payload = {
     'instance_id': f'{socket.gethostname()}:{pid}', 'host': socket.gethostname(),
     'provider': cfg.get('provider', 'anthropic'), 'runtime': cfg.get('runtime', 'claude-code'),
-    'capabilities': {'images': bool(cfg.get('supports_images', True))}, 'host_metrics': host_metrics(),
+    'capabilities': {'images': bool(cfg.get('supports_images', True)),
+                     'files': bool(cfg.get('supports_files', cfg.get('supports_images', True)))}, 'host_metrics': host_metrics(),
     'connector': 'lyra-link', 'modes': modes, 'status': st, 'usage': usage,
   }
+  if creds is None:
+    creds = store.read_json(store.creds_path(handle)) or {}
+  acct = account.build_report(cfg, creds)
+  if acct is not None:
+    payload['account'] = acct
+  return payload
 
 
 def checkin_once(client, payload, models, log):
@@ -73,7 +80,7 @@ def checkin_once(client, payload, models, log):
 def run(handle, once=False):
   link = store.read_json(store.link_path(handle)) or {}
   pid = int(link.get('claude_pid') or 0)
-  client, cfg, _creds = client_for(handle)
+  client, cfg, creds = client_for(handle)
   interval = int(cfg.get('checkin_interval_sec') or 15)
   store.write_json(store.daemon_pid_path(handle), {'pid': os.getpid(), 'claude_pid': pid,
                                                    'started_at': time.time()})
@@ -95,7 +102,13 @@ def run(handle, once=False):
     if store.revoked_path(handle).exists():
       break
     if not store.paused_path(handle).exists():
-      payload = models.decorate(checkin_payload(handle, cfg, pid))
+      fresh_cfg = store.read_json(store.config_path(handle))
+      if isinstance(fresh_cfg, dict) and fresh_cfg:
+        cfg = fresh_cfg
+      fresh_creds = store.read_json(store.creds_path(handle))
+      if isinstance(fresh_creds, dict) and fresh_creds.get('account_secret') and not creds.get('account_secret'):
+        creds['account_secret'] = fresh_creds['account_secret']
+      payload = models.decorate(checkin_payload(handle, cfg, pid, creds=creds))
       resp = None
       try:
         resp = checkin_once(client, payload, models, lambda msg: _log(handle, msg))
@@ -106,6 +119,12 @@ def run(handle, once=False):
           break
         _log(handle, f'check-in failed: {e}')
       if resp is not None:
+        try:
+          account.save_secret_from_response(handle, resp, cfg, creds, log=lambda msg: _log(handle, msg))
+        except (OSError, ValueError):
+          _log(handle, 'account secret save failed')
+        if resp.get('account') == 'rejected':
+          _log(handle, 'account report rejected by server')
         if isinstance(resp.get('org_memory'), dict):
           try:
             store.write_json(store.hdir(handle) / 'memory-status.json', resp['org_memory'])

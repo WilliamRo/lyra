@@ -5,13 +5,61 @@
 from contextlib import contextmanager
 from importlib import resources
 import json
+import logging
 import os
 from pathlib import Path
+import secrets
 import sqlite3
 import threading
 
 
-SCHEMA_VERSION = 18
+log = logging.getLogger(__name__)
+SCHEMA_VERSION = 28
+POOLS_ACCOUNT_KEY_INDEX_SQL = (
+  'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
+  'ON pools(provider, account_key) WHERE account_key IS NOT NULL'
+)
+DELIVERY_ATTEMPTS_MSG_INDEX_SQL = (
+  'CREATE INDEX IF NOT EXISTS ix_delivery_attempts_msg '
+  'ON delivery_attempts(message_id, recipient_id, id)'
+)
+MESSAGES_COMMENT_INDEXES_SQL = (
+  'CREATE INDEX IF NOT EXISTS ix_messages_comment_thread '
+  'ON messages(comment_thread_id, id) WHERE comment_thread_id IS NOT NULL; '
+  'CREATE INDEX IF NOT EXISTS ix_messages_conv_main '
+  'ON messages(conversation_id, id) WHERE comment_thread_id IS NULL; '
+  'CREATE INDEX IF NOT EXISTS ix_messages_conv_comments '
+  'ON messages(conversation_id, id) WHERE comment_thread_id IS NOT NULL;'
+)
+PINNED_MESSAGES_V27_STMTS = (
+  """CREATE TABLE IF NOT EXISTS pinned_messages (
+    conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    pinned_by INTEGER NOT NULL REFERENCES principals(id),
+    pinned_at REAL NOT NULL,
+    PRIMARY KEY (conversation_id, message_id)
+  )""",
+  'CREATE INDEX IF NOT EXISTS ix_pinned_messages_conv ON pinned_messages(conversation_id, pinned_at DESC, message_id DESC)',
+  'CREATE INDEX IF NOT EXISTS ix_pinned_messages_msg ON pinned_messages(message_id)',
+  """CREATE TRIGGER IF NOT EXISTS tr_pinned_messages_msg_delete
+    AFTER DELETE ON messages
+    BEGIN
+      DELETE FROM pinned_messages WHERE message_id = OLD.id;
+    END""",
+  """CREATE TRIGGER IF NOT EXISTS tr_pinned_messages_msg_cancelled
+    AFTER UPDATE OF state ON messages
+    WHEN NEW.state = 'cancelled'
+    BEGIN
+      DELETE FROM pinned_messages WHERE message_id = NEW.id;
+    END""",
+  """CREATE TRIGGER IF NOT EXISTS tr_pinned_messages_msg_redact
+    AFTER UPDATE OF body ON messages
+    WHEN TRIM(NEW.body) = ''
+     AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.message_id = NEW.id)
+    BEGIN
+      DELETE FROM pinned_messages WHERE message_id = NEW.id;
+    END""",
+)
 
 
 def _schema_sql():
@@ -29,6 +77,7 @@ class Database:
     except OSError:
       pass
     self.lock = threading.RLock()
+    self.cache_token = secrets.token_hex(8)
     self.conn = sqlite3.connect(
       str(self.path), check_same_thread=False, isolation_level=None, timeout=30,
     )
@@ -60,8 +109,23 @@ class Database:
     with self.lock:
       v = self._version()
       if v == 0:
-        self.conn.executescript('BEGIN;' + _schema_sql() +
-                                f"INSERT INTO meta VALUES ('schema_version', '{SCHEMA_VERSION}'); COMMIT;")
+        self.conn.executescript(
+          'BEGIN;' + _schema_sql() + POOLS_ACCOUNT_KEY_INDEX_SQL + ';' +
+          DELIVERY_ATTEMPTS_MSG_INDEX_SQL + ';' +
+          MESSAGES_COMMENT_INDEXES_SQL +
+          f"INSERT INTO meta VALUES ('schema_version', '{SCHEMA_VERSION}'); COMMIT;"
+        )
+        with self.tx() as c:
+          c.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('account_secret', ?)",
+                    (secrets.token_hex(32),))
+          c.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('charter_migrated', ?)",
+            (dumps({'imported_count': 0, 'tiers': {}}),),
+          )
+          c.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('memory_layers_consolidated', ?)",
+            (dumps({'moved_member_to_org': 0, 'moved_consul_to_senator': 0, 'archived_owner': 0, 'deduped': 0}),),
+          )
         return
       if v == 1:
         self.conn.executescript(
@@ -278,6 +342,222 @@ COMMIT;""")
           UPDATE meta SET value='18' WHERE key='schema_version';
           COMMIT;""")
         v = 18
+      if v == 18:
+        self.conn.executescript('BEGIN IMMEDIATE;' + _schema_sql() +
+                                "UPDATE meta SET value='19' WHERE key='schema_version'; COMMIT;")
+        v = 19
+      if v == 19:
+        with self.tx() as c:
+          pool_cols = {r[1] for r in c.execute('PRAGMA table_info(pools)')}
+          p_cols = {r[1] for r in c.execute('PRAGMA table_info(principals)')}
+          ak_col = 'account_key' if 'account_key' in pool_cols else 'NULL'
+          cb_col = 'created_by' if 'created_by' in pool_cols else 'NULL'
+          c.execute("""CREATE TABLE pools_v20 (
+            id INTEGER PRIMARY KEY,
+            provider TEXT NOT NULL,
+            label TEXT NOT NULL,
+            account_label TEXT,
+            subscription TEXT,
+            notes TEXT,
+            reporter_principal_id INTEGER,
+            usage TEXT,
+            reported_at REAL,
+            created_at REAL NOT NULL,
+            account_key TEXT,
+            created_by INTEGER
+          )""")
+          c.execute(
+            'INSERT INTO pools_v20(id, provider, label, account_label, subscription, notes, '
+            'reporter_principal_id, usage, reported_at, created_at, account_key, created_by) '
+            'SELECT id, provider, label, account_label, subscription, notes, '
+            f'reporter_principal_id, usage, reported_at, created_at, {ak_col}, {cb_col} FROM pools'
+          )
+          c.execute('DROP TABLE pools')
+          c.execute('ALTER TABLE pools_v20 RENAME TO pools')
+          c.execute(POOLS_ACCOUNT_KEY_INDEX_SQL)
+          if 'pool_since' not in p_cols:
+            c.execute('ALTER TABLE principals ADD COLUMN pool_since REAL')
+          if 'pool_account_key' not in p_cols:
+            c.execute('ALTER TABLE principals ADD COLUMN pool_account_key TEXT')
+          c.execute(
+            'UPDATE principals SET pool_since = COALESCE(admitted_at, created_at) '
+            'WHERE pool_id IS NOT NULL AND pool_since IS NULL'
+          )
+          for pool in c.execute('SELECT id, reporter_principal_id FROM pools').fetchall():
+            cur_rep = pool['reporter_principal_id']
+            eligible = cur_rep is not None and c.execute(
+              "SELECT 1 FROM principals WHERE id=? AND pool_id=? AND kind='agent' "
+              "AND status='admitted' AND hold_since IS NULL",
+              (cur_rep, pool['id']),
+            ).fetchone() is not None
+            if not eligible:
+              nxt = c.execute(
+                "SELECT id FROM principals WHERE pool_id=? AND kind='agent' "
+                "AND status='admitted' AND hold_since IS NULL "
+                'ORDER BY COALESCE(pool_since, admitted_at, created_at, 0), id LIMIT 1',
+                (pool['id'],),
+              ).fetchone()
+              new_rep = nxt['id'] if nxt else None
+              if new_rep != cur_rep:
+                c.execute(
+                  'UPDATE pools SET reporter_principal_id=?, usage=NULL, reported_at=NULL WHERE id=?',
+                  (new_rep, pool['id']),
+                )
+          c.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('account_secret', ?)",
+                    (secrets.token_hex(32),))
+          c.execute("UPDATE meta SET value='20' WHERE key='schema_version'")
+        v = 20
+      if v == 20:
+        self.conn.executescript('BEGIN IMMEDIATE;' + _schema_sql() +
+                                "UPDATE meta SET value='21' WHERE key='schema_version'; COMMIT;")
+        v = 21
+      if v == 21:
+        with self.tx() as c:
+          pool_cols = {r[1] for r in c.execute('PRAGMA table_info(pools)')}
+          if 'name' not in pool_cols:
+            c.execute('ALTER TABLE pools ADD COLUMN name TEXT')
+          c.execute("UPDATE meta SET value='22' WHERE key='schema_version'")
+        v = 22
+      if v == 22:
+        with self.tx() as c:
+          c.execute(
+            'CREATE TABLE IF NOT EXISTS message_mentions ('
+            'message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, '
+            'principal_id INTEGER NOT NULL REFERENCES principals(id), '
+            'PRIMARY KEY (message_id, principal_id))'
+          )
+          c.execute('CREATE INDEX IF NOT EXISTS ix_message_mentions_principal ON message_mentions(principal_id, message_id)')
+          c.execute('CREATE INDEX IF NOT EXISTS ix_guest_projects_project ON guest_projects(project_id, invite_id)')
+          c.execute('CREATE INDEX IF NOT EXISTS ix_guest_tasks_task ON guest_tasks(task_id, invite_id)')
+          owner = c.execute(
+            "SELECT id, LOWER(COALESCE(handle, 'owner')) AS handle FROM principals WHERE kind='owner' LIMIT 1"
+          ).fetchone()
+          guest_rows = c.execute(
+            'SELECT gi.id AS invite_id, gi.guest_id, LOWER(p.handle) AS handle '
+            'FROM guest_invites gi '
+            "JOIN users u ON u.principal_id=gi.guest_id AND u.role='guest' AND u.status='active' "
+            "JOIN principals p ON p.id=gi.guest_id AND p.kind='guest' AND p.status='admitted' "
+            'WHERE gi.guest_id IS NOT NULL AND p.handle IS NOT NULL'
+          ).fetchall()
+          guest_handles = {r['guest_id']: r['handle'] for r in guest_rows}
+          invite_to_guest = {r['invite_id']: r['guest_id'] for r in guest_rows}
+          proj_guests = {}
+          for r in c.execute('SELECT invite_id, project_id FROM guest_projects').fetchall():
+            gid = invite_to_guest.get(r['invite_id'])
+            if gid is not None:
+              proj_guests.setdefault(r['project_id'], set()).add(gid)
+          task_guests = {}
+          for r in c.execute('SELECT invite_id, task_id FROM guest_tasks').fetchall():
+            gid = invite_to_guest.get(r['invite_id'])
+            if gid is not None:
+              task_guests.setdefault(r['task_id'], set()).add(gid)
+          owner_handles = {'owner'}
+          if owner and owner['handle']:
+            owner_handles.add(owner['handle'])
+          rows = c.execute(
+            'SELECT m.id, m.sender_id, m.mentions, cv.kind, cv.project_id, cv.task_id '
+            'FROM messages m JOIN conversations cv ON cv.id=m.conversation_id '
+            "WHERE cv.kind IN ('project', 'task') AND m.mentions IS NOT NULL "
+            "AND m.mentions != '' AND m.mentions != '[]'"
+          ).fetchall()
+          for m in rows:
+            mentioned = {str(h).lower() for h in (loads(m['mentions'], []) or []) if isinstance(h, str)}
+            if not mentioned:
+              continue
+            if owner and m['sender_id'] != owner['id'] and (mentioned & owner_handles):
+              c.execute('INSERT OR IGNORE INTO message_mentions(message_id, principal_id) VALUES (?, ?)',
+                        (m['id'], owner['id']))
+            if guest_handles:
+              scoped = set(proj_guests.get(m['project_id'], ()))
+              if m['kind'] == 'task' and m['task_id'] is not None:
+                scoped.update(task_guests.get(m['task_id'], ()))
+              for gid in scoped:
+                if gid != m['sender_id'] and guest_handles.get(gid) in mentioned:
+                  c.execute('INSERT OR IGNORE INTO message_mentions(message_id, principal_id) VALUES (?, ?)',
+                            (m['id'], gid))
+          c.execute("UPDATE meta SET value='23' WHERE key='schema_version'")
+        v = 23
+      if v == 23:
+        from .memory import migrate_v24_charters
+        with self.tx() as c:
+          migrate_v24_charters(c)
+          c.execute("UPDATE meta SET value='24' WHERE key='schema_version'")
+        v = 24
+      if v == 24:
+        with self.tx() as c:
+          c.execute("""CREATE TABLE IF NOT EXISTS comment_threads (
+            id INTEGER PRIMARY KEY,
+            conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+            parent_message_id INTEGER NOT NULL REFERENCES messages(id),
+            quote_text TEXT NOT NULL,
+            anchor_kind TEXT NOT NULL DEFAULT 'body' CHECK (anchor_kind IN ('body', 'question_card')),
+            created_by INTEGER NOT NULL REFERENCES principals(id),
+            default_target_id INTEGER REFERENCES principals(id),
+            dismissed_at REAL,
+            dismissed_by INTEGER REFERENCES principals(id),
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+          )""")
+          msg_cols = {r[1] for r in c.execute('PRAGMA table_info(messages)')}
+          if 'comment_thread_id' not in msg_cols:
+            c.execute('ALTER TABLE messages ADD COLUMN comment_thread_id INTEGER REFERENCES comment_threads(id)')
+          c.execute('CREATE INDEX IF NOT EXISTS ix_comment_threads_parent ON comment_threads(parent_message_id, id)')
+          c.execute('CREATE INDEX IF NOT EXISTS ix_comment_threads_conv ON comment_threads(conversation_id, parent_message_id, id)')
+          c.execute('CREATE INDEX IF NOT EXISTS ix_messages_comment_thread ON messages(comment_thread_id, id) WHERE comment_thread_id IS NOT NULL')
+          c.execute('CREATE INDEX IF NOT EXISTS ix_messages_conv_main ON messages(conversation_id, id) WHERE comment_thread_id IS NULL')
+          c.execute('CREATE INDEX IF NOT EXISTS ix_messages_conv_comments ON messages(conversation_id, id) WHERE comment_thread_id IS NOT NULL')
+          c.execute("UPDATE meta SET value='25' WHERE key='schema_version'")
+        v = 25
+      if v == 25:
+        with self.tx() as c:
+          task_cols = {r[1] for r in c.execute('PRAGMA table_info(tasks)')}
+          if 'origin_message_id' not in task_cols:
+            c.execute('ALTER TABLE tasks ADD COLUMN origin_message_id INTEGER REFERENCES messages(id)')
+          hist_cols = {r[1] for r in c.execute('PRAGMA table_info(task_history)')}
+          if 'stage' not in hist_cols:
+            c.execute('ALTER TABLE task_history ADD COLUMN stage TEXT')
+          if 'verdict' not in hist_cols:
+            c.execute('ALTER TABLE task_history ADD COLUMN verdict TEXT')
+          if 'source_message_id' not in hist_cols:
+            c.execute('ALTER TABLE task_history ADD COLUMN source_message_id INTEGER REFERENCES messages(id)')
+          if 'artifact_refs' not in hist_cols:
+            c.execute('ALTER TABLE task_history ADD COLUMN artifact_refs TEXT')
+          if 'visibility' not in hist_cols:
+            c.execute("ALTER TABLE task_history ADD COLUMN visibility TEXT NOT NULL DEFAULT 'shared' "
+                      "CHECK (visibility IN ('shared', 'internal'))")
+          if 'idempotency_key' not in hist_cols:
+            c.execute('ALTER TABLE task_history ADD COLUMN idempotency_key TEXT')
+          c.execute('CREATE UNIQUE INDEX IF NOT EXISTS ix_task_history_idem '
+                    'ON task_history(task_id, idempotency_key) WHERE idempotency_key IS NOT NULL')
+          c.execute("UPDATE meta SET value='26' WHERE key='schema_version'")
+        v = 26
+      if v == 26:
+        with self.tx() as c:
+          for stmt in PINNED_MESSAGES_V27_STMTS:
+            c.execute(stmt)
+          c.execute("UPDATE meta SET value='27' WHERE key='schema_version'")
+        v = 27
+      if v == 27:
+        from .memory import migrate_memory_consolidation_and_personal
+        with self.tx() as c:
+          migrate_memory_consolidation_and_personal(c)
+          c.execute("UPDATE meta SET value='28' WHERE key='schema_version'")
+        v = 28
+      if v == SCHEMA_VERSION:
+        if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
+          log.warning(
+            'meta.account_secret missing on schema v%d database; regenerating secret '
+            '(existing account keys will not match new check-ins)',
+            SCHEMA_VERSION,
+          )
+          with self.tx() as c:
+            c.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('account_secret', ?)",
+                      (secrets.token_hex(32),))
+        self.conn.execute(POOLS_ACCOUNT_KEY_INDEX_SQL)
+        self.conn.execute(DELIVERY_ATTEMPTS_MSG_INDEX_SQL)
+        amc_cols = {r[1] for r in self.conn.execute('PRAGMA table_info(agent_model_config)')}
+        if 'implicit_effort_request_id' not in amc_cols:
+          self.conn.execute('ALTER TABLE agent_model_config ADD COLUMN implicit_effort_request_id TEXT')
       if v > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {v} is newer than this server ({SCHEMA_VERSION})')
 

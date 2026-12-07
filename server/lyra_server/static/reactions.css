@@ -29,6 +29,16 @@
 /* Task #17: the message's ID, trailing its "Copy ID" item in the message menu. */
 .ctx-id { flex: none; color: var(--muted); font-size: .8rem; font-variant-numeric: tabular-nums; }
 
+/* An absolutely positioned toolbar adds nothing to its bubble's intrinsic width.
+   Reserve its actual button slots, end inset, gaps, and borders even on a one-letter reply. */
+@media (hover: hover) and (pointer: fine) {
+  .bubble:has(> .msg-tools) {
+    --action-slots: 2;
+    min-inline-size: calc(.5rem + var(--action-slots) * (28px + 2px) + 6px);
+  }
+  .bubble:has(> .msg-tools > :nth-child(3)) { --action-slots: 3; }
+}
+
 /* Touch and narrow screens: the same 44 px targets as every other control. A pill keeps a calm 32 px
    look and gets its 44 px through an invisible hit area; the wider row gap keeps those areas apart. */
 @media (pointer: coarse), (max-width: 959px) {
@@ -50,4 +60,25 @@
      next tap landed on a bubble instead. Text-entry controls never open it. */
   .msg.is-tools > .bubble > .msg-tools,
   .msg:is(:focus-visible, :has(:focus-visible:not(input, textarea, select, [contenteditable]))) > .bubble > .msg-tools { display: flex; }
+}
+@media (width < 640px) {
+  .msg-tools { padding: 0; gap: 2px; }
+  .msg-tool { position: relative; width: var(--ctl-h-phone, 34px); min-width: var(--ctl-h-phone, 34px);
+    height: var(--ctl-h-phone, 34px); min-height: var(--ctl-h-phone, 34px); padding: 0; border-radius: 7px; }
+}
+@media (hover: none), (pointer: coarse) {
+  @media (width < 640px) {
+    .msg-tool::after { content: ""; position: absolute; inset: -5px 0; }
+  }
+}
+@media (hover: hover) and (pointer: fine) {
+  @media (width < 640px) {
+    .msg-tools { top: -14px; }
+    .bubble:has(> .msg-tools) {
+      min-inline-size: calc(.5rem + var(--action-slots) * (var(--ctl-h-phone, 34px) + 2px) + 2px);
+    }
+    .bubble:has(> .msg-tools) > .msg-head {
+      padding-inline-end: calc(var(--action-slots) * (var(--ctl-h-phone, 34px) + 2px) + .35rem);
+    }
+  }
 }

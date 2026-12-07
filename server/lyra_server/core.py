@@ -11,22 +11,26 @@ from . import __version__
 from .accounts import AccountsMixin
 from .attachments import AttachmentMixin
 from .db import Database, loads
-from .events import EventLog
+from .events import ApiError, EventLog
 from .favorites import FavoritesMixin
 from .guests import GuestsMixin
 from .messaging import MessagingMixin
 from .registry import RegistryMixin, ROLE_TIERS
 from .projects import ProjectsMixin
+from .comments import CommentsMixin
+from .pins import PinsMixin
+from .diary import DiaryMixin
 from .questions import QuestionsMixin
 from .memory import MemoryMixin
 from .security import LoginThrottle
+from .work_inspector import WorkInspectorMixin
 
 
 log = logging.getLogger('lyra')
 
 
-class Lyra(FavoritesMixin, QuestionsMixin, MemoryMixin, AccountsMixin, GuestsMixin, RegistryMixin, MessagingMixin, AttachmentMixin,
-           ProjectsMixin):
+class Lyra(CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin, DiaryMixin, AccountsMixin, GuestsMixin,
+           RegistryMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
   def __init__(self, settings, clock=time.time):
@@ -74,7 +78,7 @@ class Lyra(FavoritesMixin, QuestionsMixin, MemoryMixin, AccountsMixin, GuestsMix
 
   def stop(self):
     self._stop.set()
-    self.events.notify()
+    self.events.close()
     self.delivery_cv_notify()
 
   # --- board ---------------------------------------------------------------
@@ -88,7 +92,7 @@ class Lyra(FavoritesMixin, QuestionsMixin, MemoryMixin, AccountsMixin, GuestsMix
         'SELECT COUNT(*) AS n FROM task_assignees ta '
         'JOIN tasks t ON t.id=ta.task_id '
         'JOIN projects p ON p.id=t.project_id '
-        "WHERE ta.principal_id=? AND t.status NOT IN ('done', 'cancelled') "
+        "WHERE ta.principal_id=? AND t.status = 'in_progress' "
         "AND p.status NOT IN ('completed', 'archived')",
         (pid,),
       )
@@ -97,7 +101,7 @@ class Lyra(FavoritesMixin, QuestionsMixin, MemoryMixin, AccountsMixin, GuestsMix
       'SELECT ta.principal_id, COUNT(*) AS n FROM task_assignees ta '
       'JOIN tasks t ON t.id=ta.task_id '
       'JOIN projects p ON p.id=t.project_id '
-      "WHERE t.status NOT IN ('done', 'cancelled') "
+      "WHERE t.status = 'in_progress' "
       "AND p.status NOT IN ('completed', 'archived') "
       'GROUP BY ta.principal_id'
     )
@@ -105,7 +109,8 @@ class Lyra(FavoritesMixin, QuestionsMixin, MemoryMixin, AccountsMixin, GuestsMix
 
   def agent_view(self, p, active_tasks_map=None, waiting_map=None):
     pres = self.presence_view(p['id'])
-    pool = self.db.one('SELECT id, provider, label, reporter_principal_id FROM pools WHERE id=?',
+    pool = self.db.one('SELECT id, provider, COALESCE(name, label) AS label, name, label AS detected_label, '
+                       'reporter_principal_id FROM pools WHERE id=?',
                        (p['pool_id'],)) if p['pool_id'] else None
     counts = (waiting_map.get(p['id'], {'waiting': 0, 'unconfirmed': 0})
               if waiting_map is not None else self.waiting_counts(p['id']))
@@ -116,10 +121,12 @@ class Lyra(FavoritesMixin, QuestionsMixin, MemoryMixin, AccountsMixin, GuestsMix
       'hold': ({'reason': p['hold_reason'], 'since': p['hold_since']} if p['hold_since'] is not None else None),
       'admitted_at': p['admitted_at'], 'revoked_at': p['revoked_at'],
       'pool': ({'id': pool['id'], 'provider': pool['provider'], 'label': pool['label'],
+                'name': pool['name'], 'detected_label': pool['detected_label'],
                 'is_reporter': pool['reporter_principal_id'] == p['id']} if pool else None),
       'presence': pres,
       'control': self._agent_control_view(p['id']),
       'model_config': self.model_config_view(p['id']),
+      'compact': self.compact_view(p['id']),
       'waiting': counts.get('waiting', 0), 'unconfirmed': counts.get('unconfirmed', 0),
       'active_tasks': active_tasks,
     }
@@ -133,6 +140,10 @@ class Lyra(FavoritesMixin, QuestionsMixin, MemoryMixin, AccountsMixin, GuestsMix
     att_files = list(att_root.rglob('*')) if att_root.is_dir() else []
     att_bytes = sum(p.stat().st_size for p in att_files if p.is_file())
     att_count = sum(1 for p in att_files if p.is_file())
+    thumbs_root = self.settings.thumbs_path
+    thumb_files = [p for p in thumbs_root.glob('*_*.webp') if p.is_file()] if thumbs_root.is_dir() else []
+    thumbs_bytes = sum(p.stat().st_size for p in thumb_files)
+    thumbs_count = len(thumb_files)
     bk_dir = db_path.parent / 'backups'
     bk_files = [p for p in bk_dir.glob('*.sqlite') if p.is_file()] if bk_dir.is_dir() else []
     bk_bytes = sum(p.stat().st_size for p in bk_files)
@@ -144,7 +155,7 @@ class Lyra(FavoritesMixin, QuestionsMixin, MemoryMixin, AccountsMixin, GuestsMix
         SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM attachments a
         WHERE NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id)
       """).fetchone()
-    total_bytes = db_bytes + att_bytes + bk_bytes
+    total_bytes = db_bytes + att_bytes + thumbs_bytes + bk_bytes
     quota_bytes = max(1, int(float(self.settings.storage_quota_gb) * (1024 ** 3)))
     used_pct = round(100.0 * total_bytes / quota_bytes, 2)
     try:
@@ -161,6 +172,8 @@ class Lyra(FavoritesMixin, QuestionsMixin, MemoryMixin, AccountsMixin, GuestsMix
       'db_bytes': db_bytes,
       'attachments_bytes': att_bytes,
       'attachments_count': att_count,
+      'thumbs_bytes': thumbs_bytes,
+      'thumbs_count': thumbs_count,
       'orphan_attachments_count': int(orphan_row[0]),
       'orphan_attachments_bytes': int(orphan_row[1]),
       'backups_bytes': bk_bytes,
@@ -176,7 +189,8 @@ class Lyra(FavoritesMixin, QuestionsMixin, MemoryMixin, AccountsMixin, GuestsMix
     if action not in ('all', 'sweep_orphans', 'prune_events', 'prune_backups', 'vacuum_wal'):
       raise ApiError(422, 'bad_cleanup_action', 'unknown cleanup action')
     now = self.now()
-    cleaned = {'orphans_removed': 0, 'events_deleted': 0, 'backups_removed': 0, 'wal_checkpointed': False}
+    cleaned = {'orphans_removed': 0, 'thumbs_removed': 0, 'events_deleted': 0,
+               'backups_removed': 0, 'wal_checkpointed': False}
     if action in ('all', 'sweep_orphans'):
       # i. Same grace as the background sweeper, so a manual cleanup never deletes an
       #    image that a user uploaded but has not sent yet.
@@ -196,6 +210,7 @@ class Lyra(FavoritesMixin, QuestionsMixin, MemoryMixin, AccountsMixin, GuestsMix
             pass
           c.execute('DELETE FROM attachments WHERE id=?', (row['id'],))
         cleaned['orphans_removed'] = len(rows)
+        cleaned['thumbs_removed'] = self.prune_orphan_thumbs(c)
     if action in ('all', 'prune_events'):
       cutoff = now - max(1, int(event_days)) * 86400
       with self.db.tx() as c:
@@ -218,7 +233,7 @@ class Lyra(FavoritesMixin, QuestionsMixin, MemoryMixin, AccountsMixin, GuestsMix
       cleaned['wal_checkpointed'] = True
     return {'cleaned': cleaned, 'storage': self.storage_view()}
 
-  def board(self):
+  def board(self, *, include_storage=True):
     # Hold db.lock across every snapshot query and latest_id() so concurrent mutations
     # cannot update last_event_id after stale rows were read.
     with self.db.lock:
@@ -226,6 +241,7 @@ class Lyra(FavoritesMixin, QuestionsMixin, MemoryMixin, AccountsMixin, GuestsMix
       agents = self.db.all("SELECT * FROM principals WHERE kind='agent' ORDER BY status, display_name")
       owner = self.owner_principal()
       guest_faces = self.guest_faces()
+      people = self.people_for(owner) if owner else []
       all_invites = self.list_invites()
       aliases = {r['host']: r['display_name'] for r in self.db.all('SELECT host, display_name FROM host_aliases')}
       active_map = self.active_task_counts()
@@ -241,38 +257,31 @@ class Lyra(FavoritesMixin, QuestionsMixin, MemoryMixin, AccountsMixin, GuestsMix
         agent['current_work'] = self.current_work(self.db.conn, agent['id'], agent['presence'], now)
       consuls = self.consul_views()        # Task #36: up to two, the longest-serving first
       senators = [agent for agent in agents if agent['status'] == 'admitted' and agent['role'] in ('senator', 'consul')]
-      role_policies = self.role_policies(ROLE_TIERS)
+      charter_revisions = self.charter_revisions_view()
+      charter_counts = self.charter_counts_view()
+      charter_notice = self.charter_migration_notice()
       role_badges = self.role_badges()
       projects = self.projects_view(board_agents={a['id']: a['current_work'] for a in agents})
-      pools = [pool for provider in self.usage_view() for pool in provider['pools']]
+      pools = [pool for provider in self.usage_view(include_account_label=False) for pool in provider['pools']]
+      comment_needs = self.owner_comment_needs(self.db.conn, owner['id']) if owner else []
       last_event_id = self.events.latest_id()
-    hosts = {}
-    for agent in agents:
-      presence = agent['presence']
-      host = presence.get('host')
-      if not host or agent['status'] != 'admitted':
-        continue
-      row = hosts.setdefault(host, {'host': host, 'display_name': aliases.get(host, host),
-                                    'online_count': 0, 'agent_ids': [], 'last_seen_at': None,
-                                    'metrics': {}, 'metrics_at': None})
-      row['agent_ids'].append(agent['id'])
-      row['online_count'] += int(presence['online'])
-      seen = presence['last_checkin_at']
-      if seen is not None:
-        row['last_seen_at'] = max(seen, row['last_seen_at'] or seen)
-        if presence['host_metrics'] and (row['metrics_at'] is None or seen >= row['metrics_at']):
-          row['metrics'], row['metrics_at'] = presence['host_metrics'], seen
+    hosts = self._hosts_view(agents, aliases)
     return {
       'now': now, 'version': __version__, 'org_memory_revision': org_revision,
       'owner': {'id': owner['id'], 'display_name': owner['display_name'], 'avatar': loads(owner['avatar'])} if owner else None,
-      'consul': consuls[0] if consuls else None, 'consuls': consuls, 'senators': senators, 'role_policies': role_policies,
+      'consul': consuls[0] if consuls else None, 'consuls': consuls, 'senators': senators,
+      'charter_revisions': charter_revisions, 'charter_counts': charter_counts,
+      'charter_migration_notice': charter_notice,
       'role_badges': role_badges,
-      'guest_faces': guest_faces, 'agents': agents, 'hosts': [hosts[key] for key in sorted(hosts)], 'projects': projects,
+      'guest_faces': guest_faces, 'people': people, 'agents': agents, 'hosts': hosts, 'projects': projects,
       'invites': [i for i in all_invites if i['state'] == 'open'],
       'senate_invites': [i for i in all_invites if i.get('issued_by') and i['issued_by']['kind'] == 'agent'],
       'pools': pools,
-      'server_storage': self.storage_view(),
-      'settings': {'max_attachment_bytes': self.settings.max_attachment_bytes,
+      'comment_needs': comment_needs,
+      'server_storage': self.storage_view() if include_storage else None,
+      'settings': {'question_legacy_cutoff_id': self.settings.question_legacy_cutoff_id,
+                   'max_attachment_bytes': self.settings.max_attachment_bytes,
+                   'max_file_attachment_bytes': self.settings.max_file_attachment_bytes,
                    'max_attachments_per_message': self.settings.max_attachments_per_message,
                    'checkin_ttl_sec': self.settings.checkin_ttl_sec,
                    'progress_stale_sec': self.settings.progress_stale_sec,
@@ -286,3 +295,113 @@ class Lyra(FavoritesMixin, QuestionsMixin, MemoryMixin, AccountsMixin, GuestsMix
                    'invite_ttl_sec': self.settings.invite_ttl_sec},
       'last_event_id': last_event_id,
     }
+
+  @staticmethod
+  def _hosts_view(agents, aliases):
+    hosts = {}
+    metrics_rank = {}
+    for agent in agents:
+      presence = agent['presence']
+      host = presence.get('host')
+      if not host or agent['status'] != 'admitted':
+        continue
+      row = hosts.setdefault(host, {'host': host, 'display_name': aliases.get(host, host),
+                                    'online_count': 0, 'agent_ids': [], 'last_seen_at': None,
+                                    'metrics': {}, 'metrics_at': None})
+      row['agent_ids'].append(agent['id'])
+      row['online_count'] += int(presence['online'])
+      seen = presence['last_checkin_at']
+      if seen is not None:
+        row['last_seen_at'] = max(seen, row['last_seen_at'] or seen)
+        metrics = presence['host_metrics']
+        if metrics:
+          rank = (int(bool(presence['online'])), int(bool(metrics.get('gpus'))),
+                  int(bool(metrics.get('disk_volumes'))), seen)
+          if host not in metrics_rank or rank >= metrics_rank[host]:
+            row['metrics'], row['metrics_at'], metrics_rank[host] = metrics, seen, rank
+    return [hosts[key] for key in sorted(hosts)]
+
+  def board_slice(self, slice_name):
+    """Lightweight owner board slices for activity and presence invalidations."""
+    if slice_name not in ('activity', 'presence'):
+      raise ApiError(422, 'bad_slice', 'unknown board slice')
+    with self.db.lock:
+      now = self.now()
+      owner = self.owner_principal()
+      agent_rows = self.db.all("SELECT * FROM principals WHERE kind='agent' ORDER BY status, display_name")
+      active_map = self.active_task_counts()
+      waiting_map = self.waiting_counts_map()
+      pool_rows = ({
+        r['id']: {
+          'id': r['id'], 'provider': r['provider'], 'label': r['label'],
+          'name': r['name'], 'detected_label': r['detected_label'],
+          'reporter_principal_id': r['reporter_principal_id'],
+        }
+        for r in self.db.all(
+          'SELECT id, provider, COALESCE(name, label) AS label, name, '
+          'label AS detected_label, reporter_principal_id FROM pools'
+        )
+      } if slice_name == 'presence' else None)
+      agents_map = {}
+      board_agents = {}
+      host_inputs = []
+      for p in agent_rows:
+        pid = p['id']
+        pres = self.presence_view(pid)
+        cw = self.current_work(self.db.conn, pid, pres, now)
+        counts = waiting_map.get(pid, {'waiting': 0, 'unconfirmed': 0})
+        active_tasks = active_map.get(pid, 0)
+        board_agents[pid] = cw
+        if slice_name == 'activity':
+          agents_map[str(pid)] = {
+            'waiting': counts.get('waiting', 0),
+            'unconfirmed': counts.get('unconfirmed', 0),
+            'active_tasks': active_tasks,
+            'current_work': cw,
+            'presence': {
+              'online': pres['online'],
+              'effective_status': pres['effective_status'],
+              'effective_since': pres['effective_since'],
+              'last_checkin_at': pres['last_checkin_at'],
+            },
+          }
+        else:
+          p_row = pool_rows.get(p['pool_id']) if p['pool_id'] else None
+          pool_view = ({
+            'id': p_row['id'], 'provider': p_row['provider'], 'label': p_row['label'],
+            'name': p_row['name'], 'detected_label': p_row['detected_label'],
+            'is_reporter': p_row['reporter_principal_id'] == pid,
+          } if p_row else None)
+          agents_map[str(pid)] = {
+            'waiting': counts.get('waiting', 0),
+            'unconfirmed': counts.get('unconfirmed', 0),
+            'active_tasks': active_tasks,
+            'current_work': cw,
+            'pool': pool_view,
+            'presence': pres,
+          }
+          host_inputs.append({'id': pid, 'status': p['status'], 'presence': pres})
+      task_convs = {
+        r['task_id']: r['id'] for r in self.db.conn.execute(
+          "SELECT id, task_id FROM conversations WHERE kind='task' AND task_id IS NOT NULL"
+        )
+      }
+      live = self.task_now(task_convs, board_agents=board_agents)
+      task_work = {str(tid): {'now': workers} for tid, workers in live.items() if workers}
+      comment_needs = self.owner_comment_needs(self.db.conn, owner['id']) if owner else []
+      if slice_name == 'presence':
+        aliases = {r['host']: r['display_name'] for r in self.db.all('SELECT host, display_name FROM host_aliases')}
+        hosts = self._hosts_view(host_inputs, aliases)
+        pools = [pool for provider in self.usage_view(include_account_label=False) for pool in provider['pools']]
+      last_event_id = self.events.latest_id()
+    out = {
+      'slice': slice_name,
+      'agents': agents_map,
+      'task_work': task_work,
+      'comment_needs': comment_needs,
+      'last_event_id': last_event_id,
+    }
+    if slice_name == 'presence':
+      out['hosts'] = hosts
+      out['pools'] = pools
+    return out

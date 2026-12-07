@@ -3,6 +3,7 @@
 # =============================================================================
 
 import threading
+import time
 
 from .db import dumps, loads
 
@@ -28,6 +29,17 @@ class EventLog:
     self.db = db
     self.clock = clock
     self.cv = threading.Condition()
+    self._closed = False
+
+  @property
+  def closed(self):
+    return self._closed
+
+  def close(self):
+    """Wake idle SSE readers during server shutdown."""
+    with self.cv:
+      self._closed = True
+      self.cv.notify_all()
 
   def append(self, conn, type_, **payload):
     conn.execute(
@@ -47,21 +59,32 @@ class EventLog:
     row = self.db.one('SELECT MIN(id) FROM events')
     return int(row[0]) if row and row[0] is not None else None
 
-  def since(self, last_id, limit=200):
-    rows = self.db.all(
-      'SELECT id, ts, type, payload FROM events WHERE id > ? ORDER BY id LIMIT ?',
-      (int(last_id), int(limit)),
-    )
+  def since(self, last_id, limit=200, max_id=None):
+    if max_id is None:
+      rows = self.db.all(
+        'SELECT id, ts, type, payload FROM events WHERE id > ? ORDER BY id LIMIT ?',
+        (int(last_id), int(limit)),
+      )
+    else:
+      rows = self.db.all(
+        'SELECT id, ts, type, payload FROM events WHERE id > ? AND id <= ? ORDER BY id LIMIT ?',
+        (int(last_id), int(max_id), int(limit)),
+      )
     return [{'id': r['id'], 'ts': r['ts'], 'type': r['type'], 'payload': loads(r['payload'], {})}
             for r in rows]
 
   def wait(self, last_id, timeout):
-    """Block until an event newer than last_id exists or timeout passes."""
+    """Block until an event newer than last_id exists, close() runs, or timeout passes."""
+    deadline = time.monotonic() + max(0.0, timeout)
     with self.cv:
-      if self.latest_id() > last_id:
-        return True
-      self.cv.wait(timeout)
-    return self.latest_id() > last_id
+      while not self._closed:
+        if self.latest_id() > last_id:
+          return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+          return False
+        self.cv.wait(remaining)
+      return False
 
   def prune(self, conn, before_ts):
     conn.execute('DELETE FROM events WHERE ts < ?', (before_ts,))

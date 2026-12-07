@@ -1,0 +1,2174 @@
+"""Claude Code CLI stdio NDJSON (stream-json + control_request) adapter."""
+import asyncio
+import json
+import logging
+import math
+import os
+from pathlib import Path, PureWindowsPath
+import re
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+try:
+    import pwd
+except ImportError:  # Windows has no Unix passwd database.
+    pwd = None
+
+from . import config
+from .connector import model_adapter
+from .events import DEFAULT_SHOW_PROGRAM_NAMES, ThoughtHeadline, cancel_reply, normalize
+from .guardrails import calibrated_context_pct
+from .jsonrpc import MAX_LINE, RpcError, TransportError
+from .models import ModelChoices
+from .policy import permission_choice
+from .quota import MAX_AGE, Sample, anthropic_identity
+from .versions import Incompatible
+
+
+PROTOCOL = "claude-stream-json"
+ALLOWED_SUBSCRIPTION_TYPES = frozenset({"pro", "max"})
+LYRA_QUESTIONS_DENIAL = (
+    "Interactive tool is disabled in this session; send a Lyra lyra-questions card to ask the user instead."
+)
+DENIED_BY_POLICY = "denied by host policy"
+STARTUP_STDERR_LIMIT = 16 * 1024
+AUTH_STATUS_LIMIT = 64 * 1024
+RESUME_REJECT_RE = re.compile(
+    r"(?i)(?:session.{0,40}(?:not found|missing|unknown|invalid|expired|does not exist)"
+    r"|no conversation found|invalid session|unknown session|expired session)"
+)
+DISALLOWED_SETTINGS_TOP_KEYS = frozenset({
+    "hooks",
+    "permissions",
+    "apikeyhelper",
+    "awsauthrefresh",
+    "awscredentialexport",
+    "otelheadershelper",
+    "env",
+    "enabledplugins",
+    "extraknownmarketplaces",
+    "mcpservers",
+    "enableallprojectmcpservers",
+    "enabledmcpjsonservers",
+    "statusline",
+    "filesuggestion",
+})
+DISALLOWED_KEY_SUBSTRINGS = ("auth", "credential", "token", "key")
+DISALLOWED_KEY_SUFFIXES = ("helper", "command")
+TOOL_MAP = {
+    "Read": "read",
+    "Glob": "read",
+    "Grep": "read",
+    "NotebookRead": "read",
+    "Skill": "think",
+    "Task": "think",
+    "Agent": "think",
+    "TodoWrite": "think",
+    "ToolSearch": "think",
+    "Edit": "edit",
+    "Write": "edit",
+    "MultiEdit": "edit",
+    "NotebookEdit": "edit",
+    "Bash": "execute",
+    "WebSearch": "search",
+    "WebFetch": "fetch",
+}
+HOST_DISALLOWED_SETTINGS_KEYS = frozenset({
+    "apikeyhelper",
+    "awsauthrefresh",
+    "awscredentialexport",
+    "otelheadershelper",
+    "env",
+})
+HOST_DISALLOWED_KEY_SUBSTRINGS = ("credential", "token")
+PERMISSION_OPTIONS = (
+    {"kind": "allow_once", "optionId": "allow"},
+    {"kind": "reject_once", "optionId": "deny"},
+)
+RATE_LIMIT_LABELS = {
+    "five_hour": "5-hour window",
+    "5h": "5-hour window",
+    "session": "5-hour window",
+    "seven_day": "Weekly window",
+    "seven_day_opus": "Weekly window",
+    "seven_day_sonnet": "Weekly window",
+    "seven_day_oauth_apps": "Weekly window",
+    "seven_day_cowork": "Weekly window",
+    "weekly": "Weekly window",
+    "7d": "Weekly window",
+    "overage": "Overage",
+}
+
+
+class ClaudeControlError(RpcError):
+    """Sanitized control_response error; never exposes raw CLI text."""
+
+    def __init__(self, *, resume_rejected=False):
+        self.resume_rejected = bool(resume_rejected)
+        super().__init__("control_error")
+
+
+def _contains_disallowed_key(value, *, top_level=False):
+    if isinstance(value, dict):
+        for raw_key, child in value.items():
+            if not isinstance(raw_key, str):
+                return True
+            lower = raw_key.lower()
+            if top_level and lower in DISALLOWED_SETTINGS_TOP_KEYS:
+                return True
+            if lower.endswith(DISALLOWED_KEY_SUFFIXES) or any(part in lower for part in DISALLOWED_KEY_SUBSTRINGS):
+                return True
+            if _contains_disallowed_key(child, top_level=False):
+                return True
+    elif isinstance(value, list):
+        for item in value:
+            if _contains_disallowed_key(item, top_level=False):
+                return True
+    return False
+
+
+def validate_profile_settings(profile_dir):
+    """Fail closed if <profile_dir>/settings.json or sibling files violate §22.2."""
+    if not profile_dir:
+        raise Incompatible("claude_settings")
+    profile = Path(profile_dir)
+    try:
+        config.check_private(profile, directory=True)
+    except (OSError, ValueError):
+        raise Incompatible("claude_settings") from None
+    for forbidden in ("settings.local.json", ".mcp.json"):
+        target = profile / forbidden
+        try:
+            os.lstat(target)
+            raise Incompatible("claude_settings")
+        except FileNotFoundError:
+            pass
+        except OSError:
+            raise Incompatible("claude_settings") from None
+    settings_path = profile / "settings.json"
+    try:
+        info = os.lstat(settings_path)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise Incompatible("claude_settings") from None
+    if stat.S_ISLNK(info.st_mode):
+        raise Incompatible("claude_settings")
+    try:
+        config.check_private(settings_path)
+        raw = settings_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        raise Incompatible("claude_settings") from None
+    if not isinstance(data, dict) or _contains_disallowed_key(data, top_level=True):
+        raise Incompatible("claude_settings")
+
+
+def _is_reparse_or_link(info):
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
+
+
+def _contains_host_disallowed_key(value):
+    if isinstance(value, dict):
+        for raw_key, child in value.items():
+            if not isinstance(raw_key, str):
+                return True
+            lower = raw_key.lower()
+            if lower in HOST_DISALLOWED_SETTINGS_KEYS or any(part in lower for part in HOST_DISALLOWED_KEY_SUBSTRINGS):
+                return True
+            if _contains_host_disallowed_key(child):
+                return True
+    elif isinstance(value, list):
+        for item in value:
+            if _contains_host_disallowed_key(item):
+                return True
+    return False
+
+
+def validate_host_settings(workspace):
+    """Fail closed if host user/project/local Claude settings use refused keys or unsafe files."""
+    try:
+        home = Path.home().resolve(strict=True)
+        ws = Path(workspace).resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise Incompatible("claude_settings") from None
+    if not home.is_dir() or not ws.is_dir():
+        raise Incompatible("claude_settings")
+    home_claude = home / ".claude"
+    ws_claude = ws / ".claude"
+    check_ws_files = False
+    try:
+        ws_claude_info = os.lstat(ws_claude)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        raise Incompatible("claude_settings") from None
+    else:
+        if _is_reparse_or_link(ws_claude_info) or not stat.S_ISDIR(ws_claude_info.st_mode):
+            raise Incompatible("claude_settings")
+        check_ws_files = True
+    targets = [home_claude / "settings.json"]
+    if check_ws_files:
+        targets.extend([ws_claude / "settings.json", ws_claude / "settings.local.json"])
+    for path in targets:
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except NotADirectoryError:
+            if path.parent == home_claude and not os.path.lexists(home_claude):
+                continue
+            raise Incompatible("claude_settings") from None
+        except OSError:
+            raise Incompatible("claude_settings") from None
+        if _is_reparse_or_link(info) or not stat.S_ISREG(info.st_mode):
+            raise Incompatible("claude_settings")
+        try:
+            raw = path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+            raise Incompatible("claude_settings") from None
+        if not isinstance(data, dict) or _contains_host_disallowed_key(data):
+            raise Incompatible("claude_settings")
+
+
+def _js_hash_base36(text):
+    h = 0
+    for ch in text:
+        h = (h * 31 + ord(ch)) & 0xFFFFFFFF
+    if h & 0x80000000:
+        h -= 0x100000000
+    val = abs(h)
+    if val == 0:
+        return "0"
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out = []
+    while val:
+        out.append(digits[val % 36])
+        val //= 36
+    return "".join(reversed(out))
+
+
+def _trim_path_str(path_str):
+    if len(path_str) > 1 and not (len(path_str) == 3 and path_str[1:3] in (":/", ":\\")):
+        return path_str.rstrip("/\\") or path_str[0]
+    return path_str
+
+
+def _claude_project_slug(path_str):
+    trimmed = _trim_path_str(str(path_str))
+    sanitized = re.sub(r"[^a-zA-Z0-9]", "-", trimmed)
+    if len(sanitized) <= 200:
+        return sanitized, None, None
+    prefix = sanitized[:200]
+    return sanitized, f"{prefix}-{_js_hash_base36(trimmed)}", prefix + "-"
+
+
+def _workspace_identity_candidates(workspace):
+    ws = Path(workspace).expanduser()
+    raw_ws = Path(os.path.normpath(str(ws.absolute())))
+    resolved_ws = ws.resolve(strict=True)
+    candidates = []
+    def add_path(p):
+        norm = Path(os.path.normpath(str(p)))
+        if norm not in candidates:
+            candidates.append(norm)
+    add_path(raw_ws)
+    add_path(resolved_ws)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(resolved_ws), "rev-parse", "--show-toplevel", "--git-common-dir"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=config.noninteractive_git_env(),
+            timeout=5,
+            creationflags=flags,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return candidates
+    if proc.returncode == 0:
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        if lines:
+            top = Path(lines[0])
+            if not top.is_absolute():
+                top = resolved_ws / top
+            add_path(top)
+            try:
+                add_path(top.resolve())
+            except (OSError, RuntimeError):
+                pass
+        if len(lines) >= 2:
+            common = Path(lines[1])
+            if not common.is_absolute():
+                common = resolved_ws / common
+            try:
+                common_resolved = common.resolve()
+            except (OSError, RuntimeError):
+                common_resolved = None
+            if common.name == ".git":
+                add_path(common.parent)
+            if common_resolved is not None and common_resolved.name == ".git":
+                add_path(common_resolved.parent)
+    return candidates
+
+
+def _paths_overlap(a, b, *, case_insensitive=False):
+    if a == b or a.is_relative_to(b) or b.is_relative_to(a):
+        return True
+    if case_insensitive and a.anchor.casefold() == b.anchor.casefold():
+        ap = [p.casefold() for p in a.parts]
+        bp = [p.casefold() for p in b.parts]
+        n = min(len(ap), len(bp))
+        return ap[:n] == bp[:n]
+    return False
+
+
+def check_host_workspace_fresh(workspace):
+    """Fail closed if ~/.claude.json or ~/.claude/projects already knows workspace or its git root."""
+    try:
+        raw_home = Path.home()
+        home = raw_home.resolve(strict=True)
+        candidates = _workspace_identity_candidates(workspace)
+    except (OSError, RuntimeError):
+        raise Incompatible("claude_host_workspace") from None
+    if not home.is_dir():
+        raise Incompatible("claude_host_workspace")
+    case_ins = sys.platform in ("darwin", "win32")
+
+    claude_json = home / ".claude.json"
+    try:
+        cj_info = os.lstat(claude_json)
+    except FileNotFoundError:
+        cj_info = None
+    except OSError:
+        raise Incompatible("claude_host_workspace") from None
+    if cj_info is not None:
+        if _is_reparse_or_link(cj_info) or not stat.S_ISREG(cj_info.st_mode):
+            raise Incompatible("claude_host_workspace")
+        try:
+            cj_data = json.loads(claude_json.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+            raise Incompatible("claude_host_workspace") from None
+        if not isinstance(cj_data, dict):
+            raise Incompatible("claude_host_workspace")
+        if "projects" in cj_data and cj_data["projects"] is not None:
+            projects = cj_data["projects"]
+            if not isinstance(projects, dict):
+                raise Incompatible("claude_host_workspace")
+            for raw_key in projects:
+                if not isinstance(raw_key, str) or not raw_key:
+                    raise Incompatible("claude_host_workspace")
+                key_raw_path = Path(os.path.normpath(str(Path(raw_key).expanduser())))
+                key_paths = [key_raw_path]
+                try:
+                    resolved_key = Path(raw_key).expanduser().resolve()
+                    if resolved_key not in key_paths:
+                        key_paths.append(resolved_key)
+                except (OSError, RuntimeError):
+                    pass
+                for cand in candidates:
+                    if any(_paths_overlap(cand, kp, case_insensitive=case_ins) for kp in key_paths):
+                        raise Incompatible("claude_host_workspace")
+
+    home_claude = home / ".claude"
+    projects_dir = home_claude / "projects"
+    try:
+        pd_info = os.lstat(projects_dir)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise Incompatible("claude_host_workspace") from None
+    if _is_reparse_or_link(pd_info) or not stat.S_ISDIR(pd_info.st_mode):
+        raise Incompatible("claude_host_workspace")
+    try:
+        with os.scandir(projects_dir) as it:
+            entries = [entry.name for entry in it]
+    except OSError:
+        raise Incompatible("claude_host_workspace") from None
+    cmp_entries = [e.casefold() for e in entries] if case_ins else entries
+    for cand in candidates:
+        slug, hashed, prefix = _claude_project_slug(str(cand))
+        slug_cmp = slug.casefold() if case_ins else slug
+        if slug_cmp in cmp_entries:
+            raise Incompatible("claude_host_workspace")
+        if hashed is not None:
+            hashed_cmp = hashed.casefold() if case_ins else hashed
+            prefix_cmp = prefix.casefold() if case_ins else prefix
+            if hashed_cmp in cmp_entries or any(name.startswith(prefix_cmp) for name in cmp_entries):
+                raise Incompatible("claude_host_workspace")
+
+
+def _probe_lexists(path):
+    """Return True if path exists or cannot be inspected (fail closed on EACCES)."""
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    if stat.S_ISDIR(info.st_mode):
+        try:
+            with os.scandir(path) as it:
+                next(it, None)
+        except OSError:
+            return True
+    return True
+
+
+def _current_username():
+    if pwd is not None:
+        try:
+            return pwd.getpwuid(os.getuid()).pw_name
+        except KeyError:
+            pass
+    return os.environ.get("USER") or os.environ.get("USERNAME")
+
+
+def _macos_defaults_present():
+    try:
+        proc = subprocess.run(
+            ["defaults", "read", "com.anthropic.claudecode"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        return proc.returncode == 0
+    except FileNotFoundError:
+        return False
+    except (subprocess.TimeoutExpired, OSError):
+        return True
+
+
+def _winreg_policy_present():
+    try:
+        import winreg
+    except ImportError:
+        return False
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            with winreg.OpenKey(hive, r"SOFTWARE\Policies\ClaudeCode"):
+                return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+    return False
+
+
+def managed_source_class(profile_dir=None, *, _override_root=None, _platform=None):
+    """Return fixed source class tag if any documented OS/server managed source exists."""
+    if profile_dir is not None and _probe_lexists(Path(profile_dir) / "remote-settings.json"):
+        return "remote_settings_cache"
+    if _override_root is not None:
+        root = Path(_override_root)
+        for name, label in (
+            ("managed-settings.json", "override_managed_file"),
+            ("managed-settings.d", "override_managed_dropin"),
+            ("managed-mcp.json", "override_managed_mcp"),
+        ):
+            if _probe_lexists(root / name):
+                return label
+        return None
+    plat = _platform or sys.platform
+    if plat == "darwin":
+        checks = [
+            (Path("/Library/Application Support/ClaudeCode/managed-settings.json"), "macos_managed_file"),
+            (Path("/Library/Application Support/ClaudeCode/managed-settings.d"), "macos_managed_dropin"),
+            (Path("/Library/Application Support/ClaudeCode/managed-mcp.json"), "macos_managed_mcp"),
+            (Path("/Library/Managed Preferences/com.anthropic.claudecode.plist"), "macos_managed_preferences"),
+            (Path("/Library/Preferences/com.anthropic.claudecode.plist"), "macos_managed_preferences"),
+            (Path.home() / "Library" / "Preferences" / "com.anthropic.claudecode.plist", "macos_managed_preferences"),
+        ]
+        user = _current_username()
+        if user:
+            checks.append((Path("/Library/Managed Preferences") / user / "com.anthropic.claudecode.plist",
+                           "macos_managed_preferences"))
+        for target, label in checks:
+            if _probe_lexists(target):
+                return label
+        if _macos_defaults_present():
+            return "macos_managed_preferences"
+        return None
+    if plat.startswith("linux"):
+        for target, label in (
+            (Path("/etc/claude-code/managed-settings.json"), "linux_managed_file"),
+            (Path("/etc/claude-code/managed-settings.d"), "linux_managed_dropin"),
+            (Path("/etc/claude-code/managed-mcp.json"), "linux_managed_mcp"),
+        ):
+            if _probe_lexists(target):
+                return label
+        return None
+    if plat == "win32":
+        program_files = os.environ.get("ProgramFiles") or r"C:\Program Files"
+        program_data = os.environ.get("ProgramData") or r"C:\ProgramData"
+        roots = [Path(program_files) / "ClaudeCode", Path(program_data) / "ClaudeCode"]
+        for base in roots:
+            for name, label in (
+                ("managed-settings.json", "windows_managed_file"),
+                ("managed-settings.d", "windows_managed_dropin"),
+                ("managed-mcp.json", "windows_managed_mcp"),
+            ):
+                if _probe_lexists(base / name):
+                    return label
+        if _winreg_policy_present():
+            return "windows_registry_policy"
+    return None
+
+
+def check_managed_settings(profile_dir=None, *, _override_root=None, _platform=None):
+    """Refuse launch/doctor/probe whenever any documented managed source exists."""
+    cls = managed_source_class(profile_dir, _override_root=_override_root, _platform=_platform)
+    if cls is not None:
+        logging.getLogger(__name__).warning("Claude managed settings detected: %s", cls)
+        raise Incompatible("claude_managed_settings")
+
+
+def _wait_job_empty_sync(job, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while job.active() > 0 and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+
+def _wait_pgid_empty_sync(pgid, timeout=2.0):
+    if pgid is None:
+        return
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        except OSError:
+            return
+        time.sleep(0.02)
+
+
+def verify_claude_auth(binary, workspace, env, *, timeout=10):
+    """Run `[binary, auth, status]` without persisting output; enforce individual plans."""
+    captured = bytearray()
+    child = None
+    reader = None
+    job = None
+    pgid = None
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+    def kill_tree():
+        if job is not None:
+            try:
+                job.terminate()
+            except OSError:
+                pass
+            try:
+                _wait_job_empty_sync(job, 2.0)
+            except OSError:
+                pass
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                pass
+            else:
+                _wait_pgid_empty_sync(pgid, 2.0)
+        if child is not None and child.poll() is None:
+            try:
+                child.kill()
+            except (ProcessLookupError, OSError):
+                pass
+
+    try:
+        if os.name == "nt":
+            from lyralib.switch_runner import Job
+            from .windows_job import CREATE_SUSPENDED, resume_primary_thread
+            job = Job.create(None)
+            job.kill_on_close()
+            flags |= CREATE_SUSPENDED
+        child = subprocess.Popen(
+            [binary, "auth", "status"],
+            cwd=workspace,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=os.name != "nt",
+            creationflags=flags,
+        )
+        if os.name != "nt":
+            pgid = child.pid
+        if job is not None:
+            job.assign(child)
+            resume_primary_thread(child.pid)
+
+        def drain():
+            try:
+                while True:
+                    data = child.stdout.read(4096)
+                    if not data:
+                        return
+                    if len(captured) <= AUTH_STATUS_LIMIT:
+                        room = AUTH_STATUS_LIMIT + 1 - len(captured)
+                        captured.extend(data[:room])
+            except (OSError, ValueError):
+                return
+
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
+        try:
+            code = child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_tree()
+            try:
+                child.wait(timeout=2.0)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            reader.join(timeout=1.0)
+            raise TransportError("auth_required") from None
+        if pgid is not None:
+            kill_tree()
+        elif job is not None:
+            try:
+                if job.active() > 0:
+                    kill_tree()
+            except OSError:
+                pass
+        reader.join(timeout=1.0)
+    except OSError:
+        raise TransportError("auth_required") from None
+    finally:
+        if child is not None and child.poll() is None:
+            kill_tree()
+            try:
+                child.wait(timeout=2.0)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        elif pgid is not None:
+            kill_tree()
+        if job is not None:
+            try:
+                if job.active() > 0:
+                    job.terminate()
+                    _wait_job_empty_sync(job, 2.0)
+            except OSError:
+                pass
+            try:
+                job.close()
+            except OSError:
+                pass
+        if reader is not None:
+            reader.join(timeout=1.0)
+        if child is not None and child.stdout and (reader is None or not reader.is_alive()):
+            try:
+                child.stdout.close()
+            except OSError:
+                pass
+    if code != 0 or len(captured) > AUTH_STATUS_LIMIT:
+        raise TransportError("auth_required")
+    try:
+        data = json.loads(bytes(captured).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise TransportError("auth_required") from None
+    if (
+        not isinstance(data, dict)
+        or data.get("loggedIn") is not True
+        or data.get("authMethod") != "claude.ai"
+        or data.get("apiProvider") != "firstParty"
+    ):
+        raise TransportError("auth_required")
+    sub = data.get("subscriptionType")
+    if not isinstance(sub, str) or sub not in ALLOWED_SUBSCRIPTION_TYPES:
+        raise Incompatible("claude_managed_eligible")
+
+
+def doctor_preflight(cfg, *, _override_root=None, _platform=None, host_workspace_claimed=False, has_saved_session=False):
+    """Read-only doctor preflight for Claude profile settings, managed sources, and eligibility."""
+    if cfg.get("profile") == "host":
+        validate_host_settings(cfg["workspace"])
+        try:
+            home = Path.home().resolve(strict=True)
+        except (OSError, RuntimeError):
+            raise Incompatible("claude_settings") from None
+        check_managed_settings(home / ".claude", _override_root=_override_root, _platform=_platform)
+        if not cfg.get("shared_workspace") and not has_saved_session and not host_workspace_claimed:
+            check_host_workspace_fresh(cfg["workspace"])
+        env = config.provider_environment(cfg)
+        verify_claude_auth(cfg["argv"][0], cfg["workspace"], env)
+        return "first-party individual plan verified"
+    validate_profile_settings(cfg.get("profile_dir"))
+    check_managed_settings(cfg.get("profile_dir"), _override_root=_override_root, _platform=_platform)
+    env = config.provider_environment(cfg)
+    verify_claude_auth(cfg["argv"][0], cfg["workspace"], env)
+    return "first-party individual plan verified"
+
+
+def error_kind(payload, *, fallback_assistant=None):
+    """Map Claude `result` / `assistant.error` fields to Legatus fixed error_kind tokens."""
+    data = payload if isinstance(payload, dict) else {}
+    fb = fallback_assistant if isinstance(fallback_assistant, dict) else {}
+    status = data.get("api_error_status")
+    if status is None:
+        status = fb.get("api_error_status")
+    assistant_err = data.get("error") or fb.get("error")
+    term_reason = data.get("terminal_reason") or fb.get("terminal_reason")
+    stop_reason = data.get("stop_reason") or fb.get("stop_reason")
+    if status == 429 or assistant_err in ("rate_limit", "billing_error"):
+        return "quota"
+    if status in (401, 403) or assistant_err == "authentication_failed":
+        return "auth_required"
+    if term_reason == "context_limit" or stop_reason == "model_context_window_exceeded":
+        return "context_full"
+    if (type(status) is int and status >= 500) or assistant_err == "server_error":
+        return "upstream"
+    return "model_error"
+
+
+class ClaudeChoices(ModelChoices):
+    def __init__(self, models, *, current_model=None, current_effort=None, unsupported=False):
+        super().__init__([])
+        self.unsupported = unsupported
+        self.rows = []
+        self.supported_efforts = {}
+        self.complete = isinstance(models, list) and bool(models)
+        if not isinstance(models, list):
+            return
+        for entry in models:
+            if not isinstance(entry, dict):
+                self.complete = False
+                continue
+            mid = entry.get("value")
+            if not isinstance(mid, str) or not mid:
+                self.complete = False
+                continue
+            if mid in self.variants:
+                continue
+            supports = bool(entry.get("supportsEffort"))
+            raw_efforts = entry.get("supportedEffortLevels") if supports else []
+            if supports and not isinstance(raw_efforts, list):
+                raw_efforts = []
+                self.complete = False
+            efforts = []
+            if supports:
+                for item in raw_efforts:
+                    if isinstance(item, str) and item and item not in efforts:
+                        efforts.append(item)
+                    elif isinstance(item, dict):
+                        val = item.get("value") or item.get("name")
+                        if isinstance(val, str) and val and val not in efforts:
+                            efforts.append(val)
+            desc = entry.get("description")
+            row = {
+                "id": mid,
+                "label": entry.get("displayName") or mid,
+                "description": desc if isinstance(desc, str) else None,
+                "efforts": efforts,
+                "default_effort": efforts[0] if efforts else None,
+            }
+            clean = model_adapter.clean_catalog({"hot_switch": True, "models": [row], "source": "claude"})
+            if not clean or not clean["models"]:
+                self.complete = False
+                continue
+            self.rows.extend(clean["models"])
+            self.supported_efforts[mid] = list(efforts)
+            self.variants[mid] = {}
+            for effort in ([None, *efforts] if not efforts else efforts):
+                target = self.key(mid, effort)
+                self.by_raw[target] = (mid, effort)
+                self.variants[mid][effort] = target
+            if efforts:
+                bare = self.key(mid, None)
+                self.variants[mid].setdefault(None, bare)
+                self.by_raw.setdefault(bare, (mid, None))
+
+    @staticmethod
+    def key(model, effort):
+        return json.dumps([model, effort], separators=(",", ":")) if model else None
+
+    def selection(self, raw, config_options=None):
+        if isinstance(raw, str) and raw in self.by_raw:
+            return self.by_raw[raw]
+        if isinstance(raw, str) and raw.startswith("["):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list) and len(parsed) == 2:
+                    m, e = parsed
+                    if isinstance(m, str) and (e is None or isinstance(e, str)):
+                        return m, e
+            except ValueError:
+                pass
+        return (raw, None) if isinstance(raw, str) and raw else (None, None)
+
+    def resolve(self, model, effort, current):
+        old_model, old_effort = self.selection(current)
+        model = model or old_model
+        variants = self.variants.get(model, {})
+        if not variants:
+            return None
+        if effort is None:
+            if old_effort in variants:
+                effort = old_effort
+            elif None in variants and not self.supported_efforts.get(model):
+                effort = None
+            else:
+                efforts = self.supported_efforts.get(model) or []
+                effort = efforts[0] if efforts else None
+        return variants.get(effort)
+
+    def resolve_steps(self, model, effort, current, config_options=None):
+        target = self.resolve(model, effort, current)
+        return (target, [], self.selection(target)) if target is not None else None
+
+    def catalog(self, current, config_options=None):
+        return self.rows
+
+    def confirms_absence(self, catalog, config_options, model, effort):
+        return self.complete
+
+
+_FRAME_YIELD_EVERY = 16
+
+
+async def _ndjson_frames(stream):
+    pending = bytearray()
+    emitted = 0
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            if pending:
+                if len(pending) > MAX_LINE:
+                    raise TransportError("protocol_error")
+                if pending.strip():
+                    yield bytes(pending)
+            return
+        pieces = chunk.split(b"\n")
+        for index, piece in enumerate(pieces):
+            complete = index < len(pieces) - 1
+            if len(pending) + len(piece) > MAX_LINE:
+                pending.clear()
+                raise TransportError("protocol_error")
+            pending.extend(piece)
+            if complete:
+                if pending.strip():
+                    yield bytes(pending)
+                    emitted += 1
+                    if emitted % _FRAME_YIELD_EVERY == 0:
+                        await asyncio.sleep(0)
+                pending.clear()
+
+
+class ClaudeConnection:
+    """Isolated NDJSON child connection owning request IDs, waiters, stderr drain, and frozen identity."""
+
+    def __init__(self, process, on_frame, on_control, on_close, *, job=None, pgid=None, observer=None, connection_identity=None):
+        self.process = process
+        self.on_frame = on_frame
+        self.on_control = on_control
+        self.on_close = on_close
+        self._job = job
+        self._pgid = pgid if pgid is not None else (process.pid if (job is None and os.name != "nt") else None)
+        self.observer = observer
+        self.connection_identity = connection_identity
+        self._pending = {}
+        self._next_req = 1
+        self._error = None
+        self.unknown_frames = 0
+        self.stderr_lines = 0
+        self.stderr_bytes = 0
+        self._capture_startup_stderr = True
+        self._startup_stderr = bytearray()
+        self._stderr_trailing_nonempty = False
+        self._reader = asyncio.create_task(self._read())
+        self._stderr = asyncio.create_task(self._drain_stderr())
+
+    @classmethod
+    async def open(cls, argv, cwd, on_frame, on_control, on_close, *, env, observer=None, connection_identity=None):
+        if isinstance(argv, (str, bytes)) or not argv:
+            raise ValueError("expected a nonempty command argument list")
+        job = child = pgid = None
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        child_env = config.noninteractive_git_env(env, override=env is None)
+        try:
+            if os.name == "nt":
+                from lyralib.switch_runner import Job
+                from .windows_job import CREATE_SUSPENDED, resume_primary_thread
+                job = Job.create(None)
+                job.kill_on_close()
+                flags |= CREATE_SUSPENDED
+            child = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=cwd,
+                env=child_env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=MAX_LINE,
+                start_new_session=os.name != "nt",
+                creationflags=flags,
+            )
+            if os.name != "nt":
+                pgid = child.pid
+            if job is not None:
+                job.assign(child._transport.get_extra_info("subprocess"))
+                resume_primary_thread(child.pid)
+        except BaseException:
+            if job is not None:
+                try:
+                    job.terminate()
+                except OSError:
+                    pass
+                try:
+                    job.close()
+                except OSError:
+                    pass
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except (ProcessLookupError, OSError):
+                    pass
+            if child is not None:
+                if child.returncode is None:
+                    try:
+                        child.kill()
+                    except (ProcessLookupError, OSError):
+                        pass
+                try:
+                    await asyncio.wait_for(child.wait(), 2.0)
+                except Exception:
+                    pass
+            raise
+        return cls(
+            child,
+            on_frame,
+            on_control,
+            on_close,
+            job=job,
+            pgid=pgid,
+            observer=observer,
+            connection_identity=connection_identity,
+        )
+
+    def clear_startup_stderr(self):
+        self._capture_startup_stderr = False
+        self._startup_stderr.clear()
+
+    def consume_startup_stderr(self):
+        text = bytes(self._startup_stderr).decode("utf-8", "replace")
+        self.clear_startup_stderr()
+        return text
+
+    async def _drain_stderr(self):
+        try:
+            while True:
+                data = await self.process.stderr.read(8192)
+                if not data:
+                    if self._stderr_trailing_nonempty:
+                        self.stderr_lines += 1
+                    break
+                self.stderr_bytes += len(data)
+                newlines = data.count(b"\n")
+                self.stderr_lines += newlines
+                self._stderr_trailing_nonempty = not data.endswith(b"\n")
+                if self._capture_startup_stderr and len(self._startup_stderr) < STARTUP_STDERR_LIMIT:
+                    room = STARTUP_STDERR_LIMIT - len(self._startup_stderr)
+                    self._startup_stderr.extend(data[:room])
+        except Exception:
+            pass
+
+    async def write(self, frame):
+        if self.observer is not None:
+            self.observer("out", frame)
+        if self._error is not None:
+            raise TransportError(self._error)
+        encoded = json.dumps(frame, ensure_ascii=False, allow_nan=False).encode("utf-8") + b"\n"
+        try:
+            self.process.stdin.write(encoded)
+            await self.process.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            raise TransportError("agent_exited") from None
+
+    async def control_request(self, request, timeout=30):
+        req_id = f"req_{self._next_req}"
+        self._next_req += 1
+        future = asyncio.get_running_loop().create_future()
+        self._pending[req_id] = future
+        try:
+            async def exchange():
+                await self.write({"type": "control_request", "request_id": req_id, "request": request})
+                return await future
+            return await asyncio.wait_for(exchange(), timeout)
+        finally:
+            self._pending.pop(req_id, None)
+            if not future.done():
+                future.cancel()
+            elif not future.cancelled():
+                future.exception()
+
+    async def _handle_control_request(self, msg):
+        req_id = msg.get("request_id")
+        req = msg.get("request")
+        if not isinstance(req_id, str) or not req_id or not isinstance(req, dict):
+            return
+        subtype = req.get("subtype")
+        if subtype in ("can_use_tool", "hook_callback"):
+            try:
+                payload = self.on_control(self, subtype, req)
+                reply = {
+                    "type": "control_response",
+                    "response": {"subtype": "success", "request_id": req_id, "response": payload},
+                }
+            except Exception:
+                reply = {
+                    "type": "control_response",
+                    "response": {"subtype": "error", "request_id": req_id, "error": "control_handler_error"},
+                }
+        else:
+            label = subtype if isinstance(subtype, str) and subtype else "unknown"
+            reply = {
+                "type": "control_response",
+                "response": {"subtype": "error", "request_id": req_id, "error": f"unsupported:{label}"},
+            }
+        try:
+            await self.write(reply)
+        except TransportError:
+            pass
+
+    def _handle_control_response(self, msg):
+        resp = msg.get("response")
+        if not isinstance(resp, dict):
+            raise ValueError("invalid control_response")
+        req_id = resp.get("request_id")
+        future = self._pending.get(req_id)
+        if future is None or future.done():
+            return
+        if resp.get("subtype") == "error":
+            err = resp.get("error")
+            rejected = isinstance(err, str) and bool(RESUME_REJECT_RE.search(err))
+            future.set_exception(ClaudeControlError(resume_rejected=rejected))
+        elif resp.get("subtype") == "success":
+            payload = resp.get("response")
+            future.set_result(payload if isinstance(payload, dict) else {})
+        else:
+            raise ValueError("invalid control_response subtype")
+
+    async def _dispatch(self, msg):
+        if self.observer is not None:
+            self.observer("in", msg)
+        if not isinstance(msg, dict):
+            raise ValueError("non-object frame")
+        ftype = msg.get("type")
+        if ftype == "control_response":
+            self._handle_control_response(msg)
+            return
+        if ftype == "control_request":
+            await self._handle_control_request(msg)
+            return
+        self.on_frame(self, msg)
+
+    async def _wait_job_empty(self, timeout=2.0):
+        if self._job is None:
+            return
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if self._job.active() == 0:
+                    return
+            except OSError:
+                return
+            if time.monotonic() >= deadline:
+                return
+            await asyncio.sleep(0.02)
+
+    async def _wait_pgid_empty(self, timeout=2.0):
+        if self._pgid is None:
+            return
+        deadline = time.monotonic() + timeout
+        while self._pgid is not None:
+            try:
+                os.killpg(self._pgid, 0)
+            except ProcessLookupError:
+                self._pgid = None
+                return
+            except OSError:
+                return
+            if time.monotonic() >= deadline:
+                return
+            await asyncio.sleep(0.02)
+
+    async def _drain_stderr_bounded(self, timeout):
+        if self._stderr.done():
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(self._stderr), timeout)
+        except Exception:
+            if not self._stderr.done():
+                self._stderr.cancel()
+                await asyncio.gather(self._stderr, return_exceptions=True)
+
+    async def _read(self):
+        reason = "agent_exited"
+        try:
+            async for raw in _ndjson_frames(self.process.stdout):
+                try:
+                    msg = json.loads(raw.decode("utf-8"))
+                    await self._dispatch(msg)
+                except (UnicodeDecodeError, ValueError, RecursionError):
+                    raise TransportError("protocol_error") from None
+        except TransportError as exc:
+            reason = exc.kind
+        except Exception:
+            reason = "protocol_error"
+        finally:
+            self._error = reason
+            waiters_woken = False
+            def wake_waiters():
+                nonlocal waiters_woken
+                if waiters_woken:
+                    return
+                waiters_woken = True
+                for future in list(self._pending.values()):
+                    if not future.done():
+                        future.set_exception(TransportError(reason))
+                self.on_close(self, reason)
+
+            if reason != "agent_exited":
+                try:
+                    self._signal_tree(True)
+                except (ProcessLookupError, OSError):
+                    pass
+                wake_waiters()
+                try:
+                    await asyncio.wait_for(self.process.wait(), 2.0)
+                except Exception:
+                    pass
+                await self._wait_job_empty(2.0)
+                await self._wait_pgid_empty(2.0)
+                await self._drain_stderr_bounded(1.0)
+            else:
+                if self.process.returncode is None:
+                    try:
+                        await asyncio.wait_for(self.process.wait(), 0.5)
+                    except Exception:
+                        pass
+                need_tree_kill = self.process.returncode is None or self._pgid is not None
+                if not need_tree_kill and self._job is not None:
+                    try:
+                        need_tree_kill = self._job.active() > 0
+                    except OSError:
+                        need_tree_kill = False
+                if need_tree_kill:
+                    try:
+                        self._signal_tree(True)
+                    except (ProcessLookupError, OSError):
+                        pass
+                    if self.process.returncode is None:
+                        try:
+                            await asyncio.wait_for(self.process.wait(), 2.0)
+                        except Exception:
+                            pass
+                    await self._wait_job_empty(2.0)
+                    await self._wait_pgid_empty(2.0)
+                await self._drain_stderr_bounded(0.5)
+                wake_waiters()
+            if self.stderr_bytes > 0:
+                logging.getLogger(__name__).info(
+                    "Claude child closed (reason=%s, stderr_lines=%d, stderr_bytes=%d, unknown_frames=%d)",
+                    reason, self.stderr_lines, self.stderr_bytes, self.unknown_frames,
+                )
+
+    @property
+    def disconnected(self):
+        return self._reader
+
+    @property
+    def closed(self):
+        return self._error is not None or self.process.returncode is not None
+
+    def _signal_tree(self, force):
+        if self._job is not None:
+            try:
+                self._job.terminate()
+            except OSError:
+                pass
+        elif self._pgid is not None:
+            try:
+                os.killpg(self._pgid, signal.SIGKILL if force else signal.SIGTERM)
+            except ProcessLookupError:
+                self._pgid = None
+        elif self.process.returncode is None:
+            if force:
+                self.process.kill()
+            else:
+                self.process.terminate()
+
+    async def terminate(self, grace=5):
+        if self.process.returncode is None or self._job is not None or self._pgid is not None:
+            try:
+                self._signal_tree(False)
+            except (ProcessLookupError, OSError):
+                pass
+        try:
+            await asyncio.wait_for(self.process.wait(), grace)
+        except asyncio.TimeoutError:
+            pass
+        if self._pgid is not None:
+            await self._wait_pgid_empty(grace if self.process.returncode is not None else 0.0)
+        if self.process.returncode is None or self._pgid is not None:
+            try:
+                self._signal_tree(True)
+            except (ProcessLookupError, OSError):
+                pass
+            if self.process.returncode is None:
+                try:
+                    await asyncio.wait_for(self.process.wait(), 2.0)
+                except Exception:
+                    pass
+            await self._wait_pgid_empty(2.0)
+        if self._job is not None:
+            try:
+                if self._job.active() > 0:
+                    self._job.terminate()
+            except OSError:
+                pass
+            await self._wait_job_empty(2.0)
+
+    async def close(self):
+        if self.process.stdin is not None and not self.process.stdin.is_closing():
+            self.process.stdin.close()
+        try:
+            await asyncio.wait_for(self.process.wait(), 5)
+        except asyncio.TimeoutError:
+            await self.terminate()
+        if self._pgid is not None:
+            try:
+                self._signal_tree(True)
+            except (ProcessLookupError, OSError):
+                pass
+            await self._wait_pgid_empty(2.0)
+            self._pgid = None
+        if self._job is not None:
+            try:
+                if self._job.active() > 0:
+                    self._job.terminate()
+            except OSError:
+                pass
+            await self._wait_job_empty(2.0)
+            try:
+                self._job.close()
+            except OSError:
+                pass
+            self._job = None
+        _, pending = await asyncio.wait((self._reader, self._stderr), timeout=2.0)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
+class ClaudeSession:
+    """Claude Code provider session speaking stream-json + control_request."""
+
+    runtime = PROTOCOL
+    native_choices = True
+    native_quota = True
+    CANCEL_GRACE = 10
+
+    def __init__(
+        self,
+        workspace,
+        on_event,
+        *,
+        policy="read_only",
+        prepare_prompt=None,
+        hide_tag=None,
+        env=None,
+        show_program_names=DEFAULT_SHOW_PROGRAM_NAMES,
+        work_steps=None,
+        control_timeout=30,
+        allow_bypass=False,
+        protected_dirs=(),
+        host_mode=False,
+        shared_workspace=False,
+        teammate_unrestricted=False,
+        attachments_dir=None,
+        host_workspace_claimed=False,
+    ):
+        self.workspace = Path(workspace).resolve()
+        self.on_event = on_event
+        self.policy = policy
+        self.prepare_prompt = prepare_prompt
+        self.hide_tag = hide_tag
+        self.env = env
+        self.show_program_names = show_program_names
+        self.work_steps = work_steps
+        self.control_timeout = control_timeout
+        self.allow_bypass = bool(allow_bypass)
+        self.protected_dirs = tuple(protected_dirs)
+        self.host_mode = bool(host_mode)
+        self.shared_workspace = bool(shared_workspace)
+        self.teammate_unrestricted = bool(teammate_unrestricted)
+        self.attachments_dir = Path(attachments_dir) if attachments_dir is not None else None
+        self.host_workspace_claimed = bool(host_workspace_claimed)
+        self.unrestricted_turn = False
+        self.connection = None
+        self.session_id = None
+        self.sample = None
+        self.version = None
+        self.protocol = PROTOCOL
+        self.probe_observer = None
+        self.incompatible = None
+        self.enforces_read_permission = False
+        self.profile_dir = None
+        self._quota_identity = None
+        self.models = {}
+        self.config_options = []
+        self.choices = ClaudeChoices([])
+        self.compact_advertised = False
+        self.context_pct = None
+        self.operation = None
+        self.terminal = None
+        self.last_update = 0
+        self.model = None
+        self.effort = None
+        self.active_flag_settings = {}
+        self.discovering = False
+        self.discovery_pending = False
+        self._stop_requested = False
+        self._started = asyncio.Event()
+        self._prompt_sent = False
+        self._pre_prompt_resume_rejected = False
+        self._compacted = False
+        self._post_compact_tokens = None
+        self.resume_cleared = False
+        self._last_top_tokens = None
+        self._last_top_model = None
+        self._context_windows = {}
+        self._final_chunks = []
+        self._msg_has_delta = False
+        self._last_assistant_error = None
+        self._tool_kinds = {}
+        self._subagent_parents = {}
+        self._thought = ThoughtHeadline()
+        self._managed_override = None
+
+    def schedule_discovery(self, *, requested=True):
+        return None
+
+    async def discover_models(self):
+        return None
+
+    async def open(self, argv, *, log_path, profile_dir=None, profile_arg=None, resume_id=None):
+        if self.connection is not None:
+            raise RuntimeError("provider already open")
+        if isinstance(argv, (str, bytes)) or len(argv) != 1 or not isinstance(argv[0], str) or not argv[0]:
+            raise ValueError("Claude Code requires a single binary in command")
+        self.profile_dir = None if self.host_mode else (profile_dir or (self.env or {}).get("CLAUDE_CONFIG_DIR"))
+        self._quota_identity = self.sample = None
+        self.incompatible = None
+        self.enforces_read_permission = False
+        self.choices = ClaudeChoices([])
+        self.models = {}
+        self.compact_advertised = False
+        self.context_pct = None
+        self._last_top_tokens = None
+        self._post_compact_tokens = None
+        self._last_top_model = None
+        self._context_windows = {}
+        auth_env = dict(self.env) if self.env is not None else config.noninteractive_git_env()
+        if self.host_mode:
+            await asyncio.to_thread(validate_host_settings, self.workspace)
+            try:
+                home = await asyncio.to_thread(lambda: Path.home().resolve(strict=True))
+            except (OSError, RuntimeError):
+                raise Incompatible("claude_settings") from None
+            await asyncio.to_thread(check_managed_settings, home / ".claude", _override_root=self._managed_override)
+            if not self.shared_workspace and not (isinstance(resume_id, str) and resume_id) and not self.host_workspace_claimed:
+                await asyncio.to_thread(check_host_workspace_fresh, self.workspace)
+            await asyncio.to_thread(verify_claude_auth, argv[0], self.workspace, auth_env)
+            frozen_identity = await asyncio.to_thread(anthropic_identity, "")
+        else:
+            if not self.protected_dirs and self.profile_dir:
+                self.protected_dirs = (self.profile_dir,)
+            await asyncio.to_thread(validate_profile_settings, self.profile_dir)
+            await asyncio.to_thread(check_managed_settings, self.profile_dir, _override_root=self._managed_override)
+            await asyncio.to_thread(verify_claude_auth, argv[0], self.workspace, auth_env)
+            frozen_identity = await asyncio.to_thread(anthropic_identity, self.profile_dir)
+
+        resumed = False
+        self.resume_cleared = False
+        resumed_from = resume_id if isinstance(resume_id, str) and resume_id else None
+        sid_arg = resumed_from
+        for attempt in range(2):
+            self.session_id = sid_arg
+            self._prompt_sent = False
+            self._pre_prompt_resume_rejected = False
+            launch_argv = [
+                argv[0],
+                "--output-format", "stream-json",
+                "--input-format", "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "--permission-prompt-tool", "stdio",
+            ]
+            if not self.host_mode:
+                launch_argv.extend(["--setting-sources", "user", "--strict-mcp-config"])
+            if self.allow_bypass:
+                launch_argv.append("--allow-dangerously-skip-permissions")
+            if sid_arg:
+                launch_argv.extend(["--resume", sid_arg])
+            conn = await ClaudeConnection.open(
+                launch_argv,
+                self.workspace,
+                self._on_frame,
+                self._on_control,
+                self._on_conn_close,
+                env=auth_env,
+                observer=self.probe_observer,
+                connection_identity=frozen_identity,
+            )
+            self.connection = conn
+            self._quota_identity = frozen_identity
+            try:
+                try:
+                    init = await conn.control_request(
+                        {
+                            "subtype": "initialize",
+                            "hooks": {
+                                "PreToolUse": [
+                                    {
+                                        "matcher": None,
+                                        "hookCallbackIds": ["legatus_policy"],
+                                        "onFailure": "block",
+                                    }
+                                ]
+                            },
+                        },
+                        self.control_timeout,
+                    )
+                except (ClaudeControlError, TransportError) as exc:
+                    if isinstance(exc, ClaudeControlError) and exc.resume_rejected:
+                        self._pre_prompt_resume_rejected = True
+                    startup_stderr = conn.consume_startup_stderr()
+                    startup_rejected = (
+                        conn.process.returncode not in (None, 0)
+                        and bool(RESUME_REJECT_RE.search(startup_stderr))
+                    )
+                    if (
+                        sid_arg
+                        and not self._prompt_sent
+                        and (self._pre_prompt_resume_rejected or startup_rejected)
+                    ):
+                        await self.close()
+                        sid_arg = None
+                        continue
+                    if isinstance(exc, ClaudeControlError):
+                        raise TransportError("initialize_failed") from None
+                    raise
+
+                # Allow buffered pre-prompt frames emitted alongside initialize to run.
+                await asyncio.sleep(0)
+                if self.incompatible:
+                    raise Incompatible(self.incompatible)
+                if self._pre_prompt_resume_rejected and sid_arg and not self._prompt_sent:
+                    await self.close()
+                    sid_arg = None
+                    continue
+                if conn.closed or self.connection is not conn:
+                    startup_stderr = conn.consume_startup_stderr()
+                    startup_rejected = (
+                        conn.process.returncode not in (None, 0)
+                        and bool(RESUME_REJECT_RE.search(startup_stderr))
+                    )
+                    if sid_arg and not self._prompt_sent and (self._pre_prompt_resume_rejected or startup_rejected):
+                        await self.close()
+                        sid_arg = None
+                        continue
+                    raise TransportError("agent_exited")
+
+                conn.clear_startup_stderr()
+                if init.get("hooks_applied") is False or init.get("hook_on_failure_supported") is not True:
+                    raise Incompatible("claude_hooks")
+                models = init.get("models")
+                if not isinstance(models, list):
+                    raise Incompatible("claude_field:initialize.models")
+                commands = init.get("commands")
+                if not isinstance(commands, list):
+                    raise Incompatible("claude_field:initialize.commands")
+
+                self.choices = ClaudeChoices(models)
+                first_id = self.choices.rows[0]["id"] if self.choices.rows else None
+                if self.model is None or self.model not in self.choices.variants:
+                    self.model = first_id
+                if self.model and self.effort not in self.choices.variants.get(self.model, {}):
+                    effs = self.choices.supported_efforts.get(self.model, [])
+                    self.effort = effs[0] if effs else None
+                self.models = {"currentModelId": self.choices.key(self.model, self.effort)}
+
+                cmd_names = {
+                    (c.get("name") if isinstance(c, dict) else c)
+                    for c in commands
+                }
+                self.compact_advertised = "compact" in cmd_names
+                if isinstance(init.get("session_id"), str) and init["session_id"]:
+                    self.session_id = init["session_id"]
+
+                resumed = bool(sid_arg)
+                if not resumed and resumed_from:
+                    self.resume_cleared = True
+                if self.host_mode:
+                    self.host_workspace_claimed = True
+                self.enforces_read_permission = True
+                self.on_event({
+                    "kind": "session.opened",
+                    "resumed": resumed,
+                    **({"resumed_from": resumed_from} if resumed and resumed_from else {}),
+                })
+                return self.session_id
+            except BaseException:
+                await self.close()
+                raise
+        raise TransportError("agent_exited")
+
+    def _on_conn_close(self, conn, reason):
+        if conn is not self.connection:
+            return
+        if self.terminal is not None and not self.terminal.done():
+            self.terminal.set_exception(TransportError(reason))
+
+    def _host_protected_dirs(self):
+        home = Path.home().resolve(strict=True)
+        return (home / ".claude", home / ".claude.json")
+
+    def _host_allowed_read_roots(self):
+        home = Path.home().resolve(strict=True)
+        roots = [
+            self.workspace,
+            home / ".claude" / "skills",
+            home / ".claude" / "agents",
+            home / ".claude" / "commands",
+            home / ".claude" / "plugins",
+        ]
+        if self.attachments_dir is not None:
+            roots.append(self.attachments_dir)
+        return tuple(roots)
+
+    def _tool_descriptor(self, tool_name, tool_input):
+        kind = TOOL_MAP.get(tool_name, "other")
+        raw = tool_input if isinstance(tool_input, dict) else {}
+        locations = []
+        for key in ("file_path", "notebook_path", "path"):
+            val = raw.get(key)
+            if isinstance(val, str):
+                locations.append({"path": val})
+        return {"kind": kind, "locations": locations, "rawInput": raw}
+
+    def _on_control(self, conn, subtype, req):
+        if conn is not self.connection:
+            if subtype == "hook_callback":
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": DENIED_BY_POLICY,
+                    }
+                }
+            return {"behavior": "deny", "message": DENIED_BY_POLICY}
+
+        payload = req.get("input") if isinstance(req.get("input"), dict) else {}
+        if subtype == "hook_callback":
+            tool_name = payload.get("tool_name") or req.get("tool_name")
+            tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else req.get("tool_input")
+            ident = payload.get("tool_use_id") or req.get("tool_use_id") or ""
+            parent_id = payload.get("parent_tool_use_id") or req.get("parent_tool_use_id") or self._subagent_parents.get(ident)
+        else:
+            tool_name = req.get("tool_name") or payload.get("tool_name")
+            tool_input = req.get("input") if isinstance(req.get("input"), dict) else req.get("tool_input")
+            ident = req.get("tool_use_id") or payload.get("tool_use_id") or ""
+            parent_id = req.get("parent_tool_use_id") or payload.get("parent_tool_use_id") or self._subagent_parents.get(ident)
+
+        if tool_name in ("AskUserQuestion", "ExitPlanMode"):
+            if subtype == "hook_callback":
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": LYRA_QUESTIONS_DENIAL,
+                    }
+                }
+            return {"behavior": "deny", "message": LYRA_QUESTIONS_DENIAL}
+
+        active = self.operation == "prompt" and self.terminal is not None and not self.terminal.done()
+        descriptor = self._tool_descriptor(tool_name, tool_input)
+        kind = descriptor["kind"]
+        if not active:
+            granted = False
+        else:
+            host_ws_protect = False
+            read_roots = None
+            pdirs = self.protected_dirs
+            home_ok = True
+            if self.host_mode:
+                if self.unrestricted_turn:
+                    pdirs = ()
+                else:
+                    try:
+                        pdirs = self._host_protected_dirs()
+                        read_roots = self._host_allowed_read_roots()
+                    except (OSError, RuntimeError, ValueError):
+                        home_ok = False
+                    host_ws_protect = True
+            if not home_ok:
+                granted = False
+            else:
+                _, granted = permission_choice(
+                    descriptor,
+                    list(PERMISSION_OPTIONS),
+                    policy=self.policy,
+                    workspace=self.workspace,
+                    protected_dirs=pdirs,
+                    host_protected_workspace=host_ws_protect,
+                    allowed_read_roots=read_roots,
+                    tool_name=tool_name,
+                )
+            ev = {
+                "kind": "approval.decided",
+                "id": ident if isinstance(ident, str) else "",
+                "tool": kind,
+                "denied": not granted,
+                "policy": self.policy,
+            }
+            if parent_id:
+                ev["parent_id"] = parent_id
+            self.on_event(ev)
+
+        if subtype == "hook_callback":
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow" if granted else "deny",
+                    **({} if granted else {"permissionDecisionReason": DENIED_BY_POLICY}),
+                }
+            }
+        if granted:
+            return {"behavior": "allow", "updatedInput": dict(tool_input) if isinstance(tool_input, dict) else {}}
+        return {"behavior": "deny", "message": DENIED_BY_POLICY}
+
+    def _emit_normalized(self, update, *, parent_id=None):
+        steps = self.work_steps() if self.work_steps else None
+        for event in normalize(
+            update,
+            self.workspace,
+            hide_tag=self.hide_tag,
+            thought=self._thought,
+            show_program_names=self.show_program_names,
+            steps=steps,
+        ):
+            if parent_id:
+                event["parent_id"] = parent_id
+            self.on_event(event)
+
+    def _tool_block_to_update(self, block):
+        bid = block.get("id")
+        if not isinstance(bid, str) or not bid:
+            return None
+        name = block.get("name")
+        raw = block.get("input") if isinstance(block.get("input"), dict) else {}
+        tool = TOOL_MAP.get(name, "other")
+        self._tool_kinds[bid] = tool
+        update = {
+            "sessionUpdate": "tool_call",
+            "toolCallId": bid,
+            "kind": tool,
+        }
+        if isinstance(name, str) and name:
+            update["_meta"] = {"x.ai/tool": {"kind": tool, "name": name}}
+        if tool in ("read", "edit"):
+            locs = []
+            for key in ("file_path", "notebook_path", "path"):
+                val = raw.get(key)
+                if isinstance(val, str):
+                    locs.append({"path": val})
+            if locs:
+                update["locations"] = locs
+            update["rawInput"] = raw
+        elif tool == "execute":
+            update["rawInput"] = {"command": raw.get("command")} if raw.get("command") is not None else raw
+        elif tool == "search":
+            query = raw.get("query")
+            update["rawInput"] = {"query": query} if query is not None else raw
+        elif tool == "fetch":
+            url = raw.get("url")
+            update["rawInput"] = {"url": url} if url is not None else raw
+        else:
+            update["rawInput"] = raw
+        return update
+
+    def _tool_result_to_update(self, block):
+        bid = block.get("tool_use_id")
+        if not isinstance(bid, str) or not bid:
+            return None
+        tool = self._tool_kinds.get(bid, "other")
+        return {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": bid,
+            "kind": tool,
+            "status": "failed" if block.get("is_error") else "completed",
+        }
+
+    def _context_window_from(self, model_usage):
+        if isinstance(model_usage, dict):
+            for key, entry in model_usage.items():
+                if isinstance(key, str) and isinstance(entry, dict):
+                    cw = entry.get("contextWindow")
+                    if type(cw) is int and cw > 0:
+                        self._context_windows[key] = cw
+        for candidate in (self._last_top_model, self.model):
+            if candidate and candidate in self._context_windows:
+                return self._context_windows[candidate]
+        return None
+
+    def _latch_usage(self, tokens, model_usage=None):
+        if type(tokens) is not int or tokens < 0:
+            return
+        size = self._context_window_from(model_usage)
+        if type(size) is not int or size <= 0:
+            self.context_pct = None
+            self.on_event({"kind": "usage", "usage": {"unknown": True}})
+            return
+        pct = calibrated_context_pct(tokens, size)
+        if pct is not None:
+            self.context_pct = pct
+            self.on_event({"kind": "usage", "usage": {"used": tokens, "size": size}})
+
+    def _on_frame(self, conn, msg):
+        if conn is not self.connection:
+            return
+        ftype = msg.get("type")
+        if ftype == "system":
+            subtype = msg.get("subtype")
+            if subtype == "init":
+                sid = msg.get("session_id")
+                if not isinstance(sid, str) or not sid:
+                    self.incompatible = "claude_field:system:init.session_id"
+                    if self.terminal is not None and not self.terminal.done():
+                        self.terminal.set_exception(Incompatible(self.incompatible))
+                    return
+                self.session_id = sid
+                init_model = msg.get("model")
+                if isinstance(init_model, str) and init_model and self.model is None:
+                    self.model = init_model
+                return
+            if subtype == "compact_boundary":
+                self._compacted = True
+                meta = msg.get("compact_metadata")
+                if isinstance(meta, dict):
+                    post = meta.get("post_tokens")
+                    if type(post) is int and post >= 0:
+                        self._post_compact_tokens = post
+                        self._last_top_tokens = post
+                        self._latch_usage(post, msg.get("modelUsage"))
+                return
+            conn.unknown_frames += 1
+            return
+
+        if ftype == "rate_limit_event":
+            info = msg.get("rate_limit_info")
+            if not isinstance(info, dict):
+                return
+            identity = conn.connection_identity
+            if not identity:
+                return
+            util = info.get("utilization")
+            if type(util) not in (int, float) or not math.isfinite(util):
+                return
+            pct = float(util) * 100.0 if 0.0 <= float(util) <= 1.0 else float(util)
+            if not 0.0 <= pct <= 100.0:
+                return
+            rtype = info.get("rateLimitType")
+            key = rtype.strip().lower() if isinstance(rtype, str) else ""
+            name = RATE_LIMIT_LABELS.get(key, "Claude window")
+            row = {"name": name, "used_pct": round(pct, 1), "remaining_pct": round(100.0 - pct, 1)}
+            reset = info.get("resetsAt")
+            if type(reset) in (int, float) and math.isfinite(reset) and reset > 0:
+                row["resets_at"] = str(int(reset / 1000 if reset > 1e11 else reset))
+            self._quota_identity = identity
+            self.sample = Sample([row], time.monotonic(), time.time(), identity)
+            return
+
+        if ftype == "result":
+            errors = msg.get("errors")
+            if (
+                not self._prompt_sent
+                and msg.get("is_error") is True
+                and isinstance(errors, list)
+                and any(isinstance(e, str) and RESUME_REJECT_RE.search(e) for e in errors)
+            ):
+                self._pre_prompt_resume_rejected = True
+                return
+            subtype = msg.get("subtype")
+            is_err = msg.get("is_error")
+            sid = msg.get("session_id")
+            if not isinstance(subtype, str):
+                exc = Incompatible("claude_field:result.subtype")
+                self.incompatible = exc.kind
+                if self.terminal is not None and not self.terminal.done():
+                    self.terminal.set_exception(exc)
+                return
+            if type(is_err) is not bool:
+                exc = Incompatible("claude_field:result.is_error")
+                self.incompatible = exc.kind
+                if self.terminal is not None and not self.terminal.done():
+                    self.terminal.set_exception(exc)
+                return
+            if not isinstance(sid, str) or not sid:
+                exc = Incompatible("claude_field:result.session_id")
+                self.incompatible = exc.kind
+                if self.terminal is not None and not self.terminal.done():
+                    self.terminal.set_exception(exc)
+                return
+            self.session_id = sid
+            if self.operation and self.terminal is not None and not self.terminal.done():
+                self.last_update = time.monotonic()
+                self.terminal.set_result(msg)
+            return
+
+        if not self.operation or self.terminal is None or self.terminal.done():
+            if ftype not in ("assistant", "user", "stream_event"):
+                conn.unknown_frames += 1
+            return
+
+        self.last_update = time.monotonic()
+        parent_id = msg.get("parent_tool_use_id")
+        is_subagent = isinstance(parent_id, str) and bool(parent_id)
+
+        if ftype == "stream_event":
+            if is_subagent:
+                return
+            ev = msg.get("event")
+            if not isinstance(ev, dict):
+                return
+            ev_type = ev.get("type")
+            if ev_type == "message_start":
+                self._msg_has_delta = False
+            elif ev_type == "content_block_delta":
+                delta = ev.get("delta")
+                if not isinstance(delta, dict):
+                    return
+                dtype = delta.get("type")
+                if dtype == "text_delta" and isinstance(delta.get("text"), str):
+                    self._msg_has_delta = True
+                    self._final_chunks.append(delta["text"])
+                    self.on_event({"kind": "message.delta", "text": delta["text"]})
+                elif dtype == "thinking_delta" and isinstance(delta.get("thinking"), str):
+                    self._emit_normalized({
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": delta["thinking"]},
+                    })
+            return
+
+        if ftype == "assistant":
+            message = msg.get("message")
+            if not isinstance(message, dict):
+                return
+            if not is_subagent:
+                if msg.get("error"):
+                    self._last_assistant_error = msg
+                usage = message.get("usage")
+                if isinstance(usage, dict):
+                    tokens = (
+                        (usage.get("input_tokens") if type(usage.get("input_tokens")) is int else 0)
+                        + (usage.get("cache_read_input_tokens") if type(usage.get("cache_read_input_tokens")) is int else 0)
+                        + (usage.get("cache_creation_input_tokens") if type(usage.get("cache_creation_input_tokens")) is int else 0)
+                    )
+                    if any(type(usage.get(k)) is int for k in (
+                        "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"
+                    )):
+                        self._last_top_tokens = tokens
+                        if self.operation != "compact":
+                            self._post_compact_tokens = None
+                        if isinstance(message.get("model"), str):
+                            self._last_top_model = message["model"]
+            content = message.get("content")
+            if not isinstance(content, list):
+                return
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype in ("tool_use", "server_tool_use"):
+                    if is_subagent and isinstance(block.get("id"), str):
+                        self._subagent_parents[block["id"]] = parent_id
+                    update = self._tool_block_to_update(block)
+                    if update is not None:
+                        self._emit_normalized(update, parent_id=parent_id if is_subagent else None)
+                elif btype == "thinking" and not is_subagent and isinstance(block.get("thinking"), str):
+                    self._emit_normalized({
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": block["thinking"]},
+                    })
+                elif btype == "text" and not is_subagent and isinstance(block.get("text"), str):
+                    if not self._msg_has_delta and block["text"]:
+                        self._final_chunks.append(block["text"])
+                        self.on_event({"kind": "message.delta", "text": block["text"]})
+            self._msg_has_delta = False
+            return
+
+        if ftype == "user":
+            message = msg.get("message")
+            if not isinstance(message, dict):
+                return
+            content = message.get("content")
+            if not isinstance(content, list):
+                return
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    update = self._tool_result_to_update(block)
+                    if update is not None:
+                        self._emit_normalized(update, parent_id=parent_id if is_subagent else None)
+            return
+
+        conn.unknown_frames += 1
+
+    async def usage_for_checkin(self):
+        return await asyncio.to_thread(self.rate_limits_usage)
+
+    def rate_limits_usage(self):
+        conn = self.connection
+        if conn is None or conn.closed or self.sample is None:
+            return None
+        current = anthropic_identity("" if self.host_mode else self.profile_dir)
+        if not current or self.sample.account_id != conn.connection_identity or current != conn.connection_identity:
+            self._quota_identity = self.sample = None
+            return None
+        if time.monotonic() - self.sample.measured >= MAX_AGE:
+            return None
+        return self.sample
+
+    async def set_model(self, target):
+        if self.operation or target not in self.choices.by_raw:
+            raise TransportError("unsupported")
+        if self.connection is None or self.connection.closed:
+            raise TransportError("agent_exited")
+        new_model, new_effort = self.choices.by_raw[target]
+        await self.connection.control_request({"subtype": "set_model", "model": new_model}, self.control_timeout)
+        if new_effort is not None or "effortLevel" in self.active_flag_settings:
+            settings = dict(self.active_flag_settings)
+            if new_effort is not None:
+                settings["effortLevel"] = new_effort
+            else:
+                settings.pop("effortLevel", None)
+            await self.connection.control_request(
+                {"subtype": "apply_flag_settings", "settings": settings},
+                self.control_timeout,
+            )
+            self.active_flag_settings = settings
+        self.model, self.effort = new_model, new_effort
+        self.models["currentModelId"] = self.choices.key(self.model, self.effort)
+
+    async def apply_flag_settings(self, settings):
+        if self.operation:
+            raise RuntimeError("flag settings switch requires an idle session")
+        if self.connection is None or self.connection.closed:
+            raise TransportError("agent_exited")
+        merged = {**self.active_flag_settings, **settings}
+        await self.connection.control_request(
+            {"subtype": "apply_flag_settings", "settings": merged},
+            self.control_timeout,
+        )
+        self.active_flag_settings = merged
+        if "effortLevel" in merged and self.model:
+            self.effort = merged["effortLevel"]
+            self.models["currentModelId"] = self.choices.key(self.model, self.effort)
+
+    def _begin(self, operation):
+        if not self.connection or self.connection.closed:
+            raise TransportError("agent_exited")
+        if self.operation:
+            raise RuntimeError("provider is busy")
+        self.operation = operation
+        self.terminal = asyncio.get_running_loop().create_future()
+        self.last_update = time.monotonic()
+        self._stop_requested = False
+        self._started.clear()
+        self._compacted = False
+        self._post_compact_tokens = None
+        self.resume_cleared = False
+        self._last_top_tokens = None
+        self._last_top_model = None
+        self._final_chunks = []
+        self._msg_has_delta = False
+        self._last_assistant_error = None
+        self._tool_kinds = {}
+        self._subagent_parents = {}
+        self._thought = ThoughtHeadline()
+
+    def _end(self):
+        self.operation = None
+        self._started.set()
+        if self.terminal and not self.terminal.done():
+            self.terminal.cancel()
+
+    async def _wait_terminal(self):
+        conn = self.connection
+        if conn is None:
+            raise TransportError("agent_exited")
+        done, _ = await asyncio.wait((self.terminal, conn.disconnected), return_when=asyncio.FIRST_COMPLETED)
+        if self.terminal in done:
+            return self.terminal.result()
+        raise TransportError("agent_exited")
+
+    async def prompt(self, text):
+        if self.policy not in ("read_only", "deny_all", "workspace_write", "allow_all", "full_access"):
+            raise TransportError("unknown_permission_policy")
+        self._begin("prompt")
+        self.on_event({"kind": "turn.started"})
+        conn = self.connection
+        can_bypass = self.allow_bypass and self.policy in ("allow_all", "full_access") and (
+            not self.host_mode or self.unrestricted_turn
+        )
+        mode = "bypassPermissions" if can_bypass else "default"
+        try:
+            await conn.control_request({"subtype": "set_permission_mode", "mode": mode}, self.control_timeout)
+            if self._stop_requested:
+                self.on_event({"kind": "turn.finished", "stop_reason": "cancelled", "cancel_reason": "interrupt"})
+                return {"stopReason": "cancelled"}
+            prepared = self.prepare_prompt(text) if self.prepare_prompt else text
+            self._prompt_sent = True
+            await conn.write({
+                "type": "user",
+                "session_id": self.session_id or "",
+                "message": {"role": "user", "content": prepared},
+                "parent_tool_use_id": None,
+            })
+            self._started.set()
+            result = await self._wait_terminal()
+            cancelled = self._stop_requested
+            tokens = self._last_top_tokens
+            if tokens is not None:
+                self._latch_usage(tokens, result.get("modelUsage"))
+            is_err = result.get("is_error")
+            subtype = result.get("subtype")
+            if not cancelled and (is_err or (isinstance(subtype, str) and subtype != "success")):
+                kind = error_kind(result, fallback_assistant=self._last_assistant_error)
+                self.on_event({"kind": "error", "error_kind": kind})
+                return {"stopReason": "failed"}
+            reason = "cancelled" if cancelled else "end_turn"
+            if not cancelled:
+                if self._final_chunks:
+                    self.on_event({"kind": "message.final", "text": "".join(self._final_chunks)})
+                else:
+                    res_text = result.get("result")
+                    final_text = res_text if isinstance(res_text, str) else ""
+                    self.on_event({"kind": "message.final", "text": final_text, "independent_final": True})
+            self.on_event({
+                "kind": "turn.finished",
+                "stop_reason": reason,
+                "cancel_reason": "interrupt" if cancelled else None,
+            })
+            return {"stopReason": reason}
+        except Incompatible as exc:
+            self.incompatible = exc.kind
+            await self.close()
+            raise
+        except (RpcError, TransportError, OSError, asyncio.TimeoutError) as exc:
+            if self._stop_requested:
+                self.on_event({"kind": "turn.finished", "stop_reason": "cancelled", "cancel_reason": "interrupt"})
+                await self.close()
+                return {"stopReason": "cancelled"}
+            self.on_event({"kind": "error", "error_kind": getattr(exc, "kind", "model_error")})
+            await self.close()
+            raise
+        except asyncio.CancelledError:
+            await self.close()
+            raise
+        finally:
+            if mode == "bypassPermissions" and self.connection is conn and not conn.closed:
+                try:
+                    await conn.control_request({"subtype": "set_permission_mode", "mode": "default"}, self.control_timeout)
+                except (RpcError, TransportError, OSError, asyncio.TimeoutError):
+                    await self.close()
+            self._end()
+
+    async def cancel(self):
+        if self.operation != "prompt" or self.connection is None:
+            return
+        self._stop_requested = True
+        conn = self.connection
+        deadline = time.monotonic() + self.CANCEL_GRACE
+        try:
+            async def interrupt():
+                rem_start = deadline - time.monotonic()
+                if rem_start <= 0:
+                    raise asyncio.TimeoutError()
+                await asyncio.wait_for(self._started.wait(), rem_start)
+                if (
+                    self.operation != "prompt"
+                    or self.connection is not conn
+                    or self.terminal is None
+                    or self.terminal.done()
+                ):
+                    return
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise asyncio.TimeoutError()
+                await conn.control_request({"subtype": "interrupt"}, rem)
+                if self.operation == "prompt" and self.terminal is not None and not self.terminal.done():
+                    rem2 = deadline - time.monotonic()
+                    if rem2 <= 0:
+                        raise asyncio.TimeoutError()
+                    await asyncio.wait_for(asyncio.shield(self.terminal), rem2)
+            rem_total = deadline - time.monotonic()
+            await asyncio.wait_for(interrupt(), max(0.0, rem_total))
+        except (RpcError, TransportError, OSError, asyncio.TimeoutError):
+            if self.operation == "prompt" and self.connection is conn:
+                await conn.terminate()
+
+    async def compact(self, timeout):
+        if not self.compact_advertised:
+            raise TransportError("compact_rejected")
+        self._begin("compact")
+        conn = self.connection
+        try:
+            async def perform():
+                self._prompt_sent = True
+                await conn.write({
+                    "type": "user",
+                    "session_id": self.session_id or "",
+                    "message": {"role": "user", "content": "/compact"},
+                    "parent_tool_use_id": None,
+                })
+                result = await self._wait_terminal()
+                if not self._compacted or result.get("is_error") or result.get("subtype") != "success":
+                    raise TransportError("compact_rejected")
+                tokens = self._post_compact_tokens if self._post_compact_tokens is not None else self._last_top_tokens
+                if tokens is not None:
+                    self._latch_usage(tokens, result.get("modelUsage"))
+            await asyncio.wait_for(perform(), timeout)
+        except Incompatible as exc:
+            self.incompatible = exc.kind
+            await self.close()
+            raise
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            await self.close()
+            raise
+        finally:
+            self._end()
+
+    @property
+    def stalled(self):
+        return self.operation is not None and time.monotonic() - self.last_update >= 600
+
+    async def close(self):
+        conn = self.connection
+        self.connection = None
+        self.enforces_read_permission = False
+        if conn is not None:
+            await conn.close()
+        self.session_id = self.sample = None

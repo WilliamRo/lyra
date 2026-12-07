@@ -4,6 +4,7 @@ window.LyraGuestAdmin = (() => {
   const status = () => document.getElementById('guest-admin-status');
   const STATUS_LABELS = {
     open: 'Open',
+    planning: 'Planning',
     in_progress: 'In progress',
     in_review: 'In review',
     blocked: 'Blocked',
@@ -13,6 +14,7 @@ window.LyraGuestAdmin = (() => {
   let revision = 0;
   let disabledExpanded = false;
   let refreshAccounts = null;
+  let pagerState = { invitesPage: 1, activePage: 1, disabledPage: 1 };
 
   function disabledDate(seconds) {
     if (seconds == null) return '';
@@ -58,6 +60,8 @@ window.LyraGuestAdmin = (() => {
     const selectedTasks = new Set(current.task_ids || []);
     const manualExpanded = new Set();
     const searchOverrides = new Map();
+    const taskPages = new Map();
+    let grantPage = 1;
     let query = '';
     let selectedOnly = false;
 
@@ -101,7 +105,9 @@ window.LyraGuestAdmin = (() => {
     thead.className = 'sr-only';
     table.append(thead, tbody);
     wrap.append(table);
-    field.append(toolbar, wrap);
+    const grantPager = el('div', null, 'section-pager');
+    grantPager.hidden = true;
+    field.append(toolbar, wrap, grantPager);
 
     function projectHasSelection(p) {
       return selectedProjects.has(p.id) || p.tasks.some((t) => selectedTasks.has(t.id));
@@ -151,6 +157,10 @@ window.LyraGuestAdmin = (() => {
     function captureFocus() {
       const active = document.activeElement;
       if (!active || !tbody.contains(active)) return null;
+      const tp = active.closest('tr.grant-task-pager');
+      if (tp && tp.dataset.grantTaskProject) {
+        return { kind: 'task-pager', projectId: tp.dataset.grantTaskProject, dir: active.dataset.pagerDir || 'next' };
+      }
       const tRow = active.closest('tr.grant-task-row');
       if (tRow) return { kind: 'task', projectId: tRow.dataset.projectId, taskId: tRow.dataset.taskId };
       const pRow = active.closest('tr.grant-project-row');
@@ -169,6 +179,10 @@ window.LyraGuestAdmin = (() => {
     function restoreFocus(saved) {
       if (!saved) return;
       let target = null;
+      if (saved.kind === 'task-pager') {
+        const tp = rowByAttr('grantTaskProject', saved.projectId, 'grant-task-pager');
+        if (tp) { window.LyraBoard.restoreListPagerFocus(tp, saved.dir); return; }
+      }
       if (saved.kind === 'task') {
         const tRow = rowByAttr('taskId', saved.taskId, 'grant-task-row');
         if (tRow) target = tRow.querySelector('input');
@@ -204,10 +218,15 @@ window.LyraGuestAdmin = (() => {
         emptyRow.append(td);
         frag.append(emptyRow);
         tbody.replaceChildren(frag);
+        grantPager.hidden = true;
+        grantPager.replaceChildren();
         restoreFocus(savedFocus);
         return;
       }
-      for (const { p, tasks } of rows) {
+      const B = window.LyraBoard;
+      const pagedProjects = B.paginate(rows, grantPage, B.LIST_PAGE_SIZE);
+      grantPage = pagedProjects.page;
+      for (const { p, tasks } of pagedProjects.items) {
         const expanded = isExpanded(p, tasks);
         const projectChecked = selectedProjects.has(p.id);
         const pRow = el('tr', null, 'grant-project-row' + (projectChecked ? ' is-selected' : ''));
@@ -259,7 +278,9 @@ window.LyraGuestAdmin = (() => {
         frag.append(pRow);
 
         if (!expanded) continue;
-        for (const t of tasks) {
+        const pagedTasks = B.paginate(tasks, taskPages.get(p.id) || 1, B.LIST_PAGE_SIZE);
+        taskPages.set(p.id, pagedTasks.page);
+        for (const t of pagedTasks.items) {
           const tChecked = selectedTasks.has(t.id);
           const tRow = el('tr', null,
             'grant-task-row' + (t.status === 'done' ? ' is-done' : '') + (projectChecked ? ' is-covered' : ''));
@@ -296,14 +317,53 @@ window.LyraGuestAdmin = (() => {
           tRow.append(tc1, tc2);
           frag.append(tRow);
         }
+        if (pagedTasks.pages > 1) {
+          const tpRow = el('tr', null, 'grant-task-pager');
+          tpRow.dataset.grantTaskProject = String(p.id);
+          const tpCell = el('td');
+          tpCell.colSpan = 2;
+          tpCell.append(B.buildListPager(document, {
+            page: pagedTasks.page,
+            pages: pagedTasks.pages,
+            total: tasks.length,
+            pageSize: B.LIST_PAGE_SIZE,
+            label: p.name + ' task pages',
+            compact: true,
+            onPage: (nextPage, dir) => {
+              taskPages.set(p.id, nextPage);
+              renderBody();
+              const targetRow = Array.from(tbody.rows).find((r) => r.classList.contains('grant-task-pager')
+                && r.dataset.grantTaskProject === String(p.id));
+              B.restoreListPagerFocus(targetRow || tbody, dir);
+            },
+          }));
+          tpRow.append(tpCell);
+          frag.append(tpRow);
+        }
       }
       tbody.replaceChildren(frag);
+      B.syncListPager(grantPager, document, {
+        page: pagedProjects.page,
+        pages: pagedProjects.pages,
+        total: rows.length,
+        pageSize: B.LIST_PAGE_SIZE,
+        label: 'Grant project pages',
+        compact: true,
+        fallback: search,
+        onPage: (nextPage, dir) => {
+          grantPage = nextPage;
+          renderBody();
+          B.restoreListPagerFocus(grantPager, dir, search);
+        },
+      });
       restoreFocus(savedFocus);
     }
 
     search.oninput = () => {
       query = search.value;
       searchOverrides.clear();
+      grantPage = 1;
+      taskPages.clear();
       renderBody();
     };
     search.onkeydown = (ev) => {
@@ -331,6 +391,8 @@ window.LyraGuestAdmin = (() => {
     };
     selectedBtn.onclick = () => {
       selectedOnly = !selectedOnly;
+      grantPage = 1;
+      taskPages.clear();
       renderBody();
     };
 
@@ -380,8 +442,14 @@ window.LyraGuestAdmin = (() => {
       return n ? [p.name + ': ' + plural(n, 'task')] : [];
     }).join(', ') || 'No access';
   }
-  function clear() { revision++; refreshAccounts = null; disabledExpanded = false; root().replaceChildren(); status().replaceChildren(); }
-  async function open(api, projects, issued) {
+  let onMessageHandler = null;
+  function clear() {
+    revision++; refreshAccounts = null; disabledExpanded = false; onMessageHandler = null;
+    pagerState = { invitesPage: 1, activePage: 1, disabledPage: 1 };
+    root().replaceChildren(); status().replaceChildren();
+  }
+  async function open(api, projects, issued, opts) {
+    if (opts && Object.prototype.hasOwnProperty.call(opts, 'onMessage')) onMessageHandler = opts.onMessage;
     const rev = ++revision, base = '/api/v1/admin/guests';
     let changedWhileLoading = false;
     refreshAccounts = () => { changedWhileLoading = true; };
@@ -392,6 +460,7 @@ window.LyraGuestAdmin = (() => {
     const invite = section('Invite a guest', "Guests sign in at /guest. They see only the projects and tasks you share, can post and react in those chats, and can’t edit anything.");
     const invites = section('Open invites');
     const accounts = section('Guest accounts');
+    invite.classList.add('guest-invite'); invites.classList.add('guest-open'); accounts.classList.add('guest-accounts');   // Task #77 §9
     root().replaceChildren(invite, invites, accounts);
     status().replaceChildren();
     async function apply(b, method, suffix, body, success, issuedFor, after, conflictMessage) {
@@ -431,7 +500,7 @@ window.LyraGuestAdmin = (() => {
     const form = el('form'), fields = el('div', null, 'form-row guest-fields');
     const name = el('input'); name.maxLength = 160;
     const expires = el('input'); expires.type = 'date';
-    fields.append(label('Label', name), label('Expires', expires));
+    fields.append(label('Label', name), label('Expires (optional)', expires));
     const grant = assignments(projects, {}), submit = el('button', 'Create invite', 'primary');
     submit.type = 'submit'; form.append(fields, grant.field, submit);
     invite.append(form);
@@ -442,38 +511,93 @@ window.LyraGuestAdmin = (() => {
       apply(submit, 'POST', '/invites', body, '', { label: name.value || 'guest' });
     };
     const pending = data.invites.filter(i => !i.redeemed_at && !i.guest_id && i.expires_at * 1000 > Date.now());
-    for (const item of pending) {
-      const row = el('div', null, 'list-row'), details = el('div', null, 'grow');
-      row.dataset.inviteId = item.invite_id;
-      details.append(el('strong', item.label || 'Invitation'), el('div', accessSummary(item, projects), 'muted'));
-      const expiry = el('span', 'Expires in ' + plural(Math.max(1, Math.ceil((item.expires_at * 1000 - Date.now()) / 86400000)), 'day'), 'muted');
-      expiry.dataset.tip = new Date(item.expires_at * 1000).toLocaleString();
-      const cancel = button('Cancel', 'danger', () => {
-        if (window.confirm('Cancel this invite? The code will stop working.'))
-          apply(cancel, 'DELETE', '/invites/' + item.invite_id, undefined, 'Invitation cancelled.');
-      });
-      row.append(details, expiry, cancel); invites.append(row);
+    const pendingWrap = el('div');
+    const pendingPager = el('div', null, 'section-pager');
+    pendingPager.hidden = true;
+    if (pending.length) {
+      invites.append(pendingWrap, pendingPager);
+    } else {
+      invites.append(el('p', 'No open invites.', 'muted'));
     }
-    if (!pending.length) invites.append(el('p', 'No open invites.', 'muted'));
+    function renderPendingInvites() {
+      if (!pending.length) return;
+      const B = window.LyraBoard;
+      const paged = B.paginate(pending, pagerState.invitesPage, B.LIST_PAGE_SIZE);
+      pagerState.invitesPage = paged.page;
+      // Task #77 §9: a compact table of Label, Access, Expires and Cancel.
+      const table = el('table', null, 'guest-invite-table'), head = el('tr'), body = el('tbody');
+      table.append(el('caption', 'Open guest invites', 'sr-only'));
+      for (const name of ['Label', 'Access', 'Expires']) { const th = el('th', name); th.scope = 'col'; head.append(th); }
+      const actions = el('th'); actions.scope = 'col'; actions.append(el('span', 'Actions', 'sr-only')); head.append(actions);
+      const thead = el('thead'); thead.append(head); table.append(thead, body);
+      for (const item of paged.items) {
+        const row = el('tr');
+        row.dataset.inviteId = item.invite_id;
+        const label = el('td', null, 'guest-invite-label'); label.append(el('strong', item.label || 'Invitation'));
+        const expiry = el('td', 'in ' + plural(Math.max(1, Math.ceil((item.expires_at * 1000 - Date.now()) / 86400000)), 'day'), 'num');
+        expiry.dataset.tip = new Date(item.expires_at * 1000).toLocaleString();
+        const cancel = button('Cancel', 'danger', () => {
+          if (window.confirm('Cancel this invite? The code will stop working.'))
+            apply(cancel, 'DELETE', '/invites/' + item.invite_id, undefined, 'Invitation cancelled.');
+        });
+        cancel.setAttribute('aria-label', 'Cancel the invite ' + (item.label || 'Invitation'));
+        const act = el('td', null, 'act'); act.append(cancel);
+        row.append(label, el('td', accessSummary(item, projects), 'muted'), expiry, act); body.append(row);
+      }
+      pendingWrap.replaceChildren(table);
+      B.syncListPager(pendingPager, document, {
+        page: paged.page,
+        pages: paged.pages,
+        total: pending.length,
+        pageSize: B.LIST_PAGE_SIZE,
+        label: 'Open guest invites pages',
+        compact: true,
+        fallback: pendingWrap.querySelector('button'),
+        onPage: (nextPage, dir) => {
+          pagerState.invitesPage = nextPage;
+          renderPendingInvites();
+          B.restoreListPagerFocus(pendingPager, dir, pendingWrap.querySelector('button'));
+        },
+      });
+    }
+    renderPendingInvites();
     const activeList = el('div');
+    const activePager = el('div', null, 'section-pager');
+    activePager.hidden = true;
     const empty = el('p', null, 'muted');
     const group = el('div');
+    const disabledList = el('div');
+    const disabledPager = el('div', null, 'section-pager');
+    disabledPager.hidden = true;
     group.id = 'guest-disabled-list';
     group.setAttribute('role', 'group');
     group.setAttribute('aria-label', 'Disabled accounts');
+    group.append(disabledList, disabledPager);
     let guests = data.guests;
-    const toggle = button('', 'guest-disclosure', () => {
+    const toggle = button('', 'guest-disclosure quiet-disclosure', () => {
       disabledExpanded = !disabledExpanded;
       renderAccounts();
     });
-    const chevron = el('span', null, 'guest-disclosure-chevron');
+    const chevron = el('span', null, 'guest-disclosure-chevron quiet-disclosure-chevron');
     chevron.setAttribute('aria-hidden', 'true');
     chevron.append(icon('chevron', 12));
     const toggleLabel = el('span'), count = el('span', null, 'conv-group-count');
     count.setAttribute('aria-hidden', 'true');
     toggle.setAttribute('aria-controls', group.id);
     toggle.append(chevron, toggleLabel, count);
-    accounts.append(activeList, empty);
+    const toolbar = el('div', null, 'guest-toolbar'), activePill = el('span', null, 'pill ok');
+    let filterQ = '';
+    const filter = el('input'); filter.type = 'search'; filter.placeholder = 'Filter guests'; filter.autocomplete = 'off';
+    filter.setAttribute('aria-label', 'Filter guests by username or shared scope');
+    filter.oninput = () => {
+      filterQ = filter.value.trim().toLowerCase();
+      pagerState.activePage = 1;
+      pagerState.disabledPage = 1;
+      renderAccounts();
+    };
+    toolbar.append(activePill);
+    accounts.append(toolbar, activeList, activePager, empty);
+    const matches = g => !filterQ || (g.username + ' ' + accessSummary(g, projects)).toLowerCase().includes(filterQ);
 
     function guestRow(g) {
       const active = g.status === 'active';
@@ -488,7 +612,9 @@ window.LyraGuestAdmin = (() => {
             root().querySelector(`[data-guest-id="${g.guest_id}"] .guest-edit`)?.focus();
           }, g.username + " can't be re-enabled: the name " + g.username + " is now in use."));
         enable.setAttribute('aria-label', 'Re-enable ' + g.username);
-        row.append(enable);
+        const actions = el('div', null, 'guest-row-actions');
+        actions.append(enable);
+        row.append(actions);
         return row;
       }
       const edit = button('Edit access', 'ghost guest-edit', () => {
@@ -509,7 +635,16 @@ window.LyraGuestAdmin = (() => {
             });
       });
       const editor = el('div', null, 'guest-access-editor');
-      row.append(edit, reset, disable, editor);
+      const actions = el('div', null, 'guest-row-actions');
+      actions.append(edit);
+      if (typeof onMessageHandler === 'function') {
+        const msgBtn = button('Message', 'ghost guest-message', () => onMessageHandler(g));
+        msgBtn.setAttribute('aria-label', 'Message ' + g.username);
+        msgBtn.dataset.act = 'message-guest';
+        actions.append(msgBtn);
+      }
+      actions.append(reset, disable);
+      row.append(actions, editor);
       return row;
     }
 
@@ -535,12 +670,35 @@ window.LyraGuestAdmin = (() => {
     }
 
     function renderAccounts() {
-      const active = guests.filter(g => g.status === 'active');
-      const disabled = guests.filter(g => g.status === 'disabled')
+      const B = window.LyraBoard;
+      const allActive = guests.filter(g => g.status === 'active');
+      activePill.textContent = allActive.length + ' active';
+      if (guests.length > 8) { if (!filter.isConnected) toolbar.append(filter); }
+      else if (filter.isConnected) { filter.remove(); filterQ = ''; filter.value = ''; }
+      const active = allActive.filter(matches);
+      const disabled = guests.filter(g => g.status === 'disabled' && matches(g))
         .sort((a, b) => (b.disabled_at ?? -Infinity) - (a.disabled_at ?? -Infinity));
-      syncRows(activeList, active);
+      const pagedActive = B.paginate(active, pagerState.activePage, B.LIST_PAGE_SIZE);
+      pagerState.activePage = pagedActive.page;
+      syncRows(activeList, pagedActive.items);
+      B.syncListPager(activePager, document, {
+        page: pagedActive.page,
+        pages: pagedActive.pages,
+        total: active.length,
+        pageSize: B.LIST_PAGE_SIZE,
+        label: 'Active guest accounts pages',
+        compact: true,
+        fallback: activeList.querySelector('button') || toggle,
+        onPage: (nextPage, dir) => {
+          pagerState.activePage = nextPage;
+          renderAccounts();
+          B.restoreListPagerFocus(activePager, dir, activeList.querySelector('button') || toggle);
+        },
+      });
       empty.hidden = active.length > 0;
       empty.textContent = disabled.length ? 'No active guest accounts.' : 'No guest accounts yet.';
+      const pagedDisabled = B.paginate(disabled, pagerState.disabledPage, B.LIST_PAGE_SIZE);
+      pagerState.disabledPage = pagedDisabled.page;
       if (disabled.length) {
         if (!toggle.isConnected) accounts.append(toggle, group);
         toggleLabel.textContent = disabledExpanded ? 'Hide disabled accounts' : 'Show disabled accounts';
@@ -553,22 +711,40 @@ window.LyraGuestAdmin = (() => {
         toggle.remove();
         group.remove();
       }
-      syncRows(group, disabledExpanded ? disabled : []);
+      syncRows(disabledList, disabledExpanded ? pagedDisabled.items : []);
+      B.syncListPager(disabledPager, document, {
+        page: pagedDisabled.page,
+        pages: disabledExpanded ? pagedDisabled.pages : 1,
+        total: disabled.length,
+        pageSize: B.LIST_PAGE_SIZE,
+        label: 'Disabled guest accounts pages',
+        compact: true,
+        fallback: toggle,
+        onPage: (nextPage, dir) => {
+          pagerState.disabledPage = nextPage;
+          renderAccounts();
+          B.restoreListPagerFocus(disabledPager, dir, toggle);
+        },
+      });
     }
 
     let read = 0;
+    let guestSignature = JSON.stringify(guests);
     refreshAccounts = async () => {
       const seq = ++read;
       try {
         const latest = await api('GET', base);
         if (rev !== revision || seq !== read) return;
+        const signature = JSON.stringify(latest.guests);
+        if (signature === guestSignature) return;
         guests = latest.guests;
-        renderAccounts();
+        window.LyraBoard.preserveScroll(root(), renderAccounts);
+        guestSignature = signature;
       } catch (_e) { /* Keep the current view until the next refresh. */ }
     };
     renderAccounts();
     if (changedWhileLoading) refreshAccounts();
     if (issued) showCode(issued.reset ? accounts : invite);
   }
-  return { open, clear, refresh() { if (refreshAccounts) refreshAccounts(); } };
+  return { open, clear, refresh() { if (refreshAccounts) return refreshAccounts(); } };
 })();

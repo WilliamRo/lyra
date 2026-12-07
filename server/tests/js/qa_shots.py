@@ -17,15 +17,24 @@ window.__qa = window.__qa || {
   q: (s) => document.querySelector(s),
   qa: (s) => Array.from(document.querySelectorAll(s)),
   row(title) {
-    return this.qa('.conv-row').find((r) => { const t = r.querySelector('.conv-title span'); return t && t.textContent === title; });
+    return this.qa('.conv-row').find((r) => !r.closest('[hidden]') &&
+      (() => { const t = r.querySelector('.conv-title span'); return t && t.textContent === title; })());
   },
   open(title) {
+    const reveal = () => {
+      for (let i = 0; i < 6; i++) {              // task chats sit under their (collapsed) project
+        const b = document.querySelector('.conv-expand[aria-expanded="false"]');
+        if (!b) break;
+        b.click();
+      }
+      const team = document.querySelector('.conv-group[data-group="team"] .conv-group-toggle[aria-expanded="false"]');
+      if (!this.row(title) && team) team.click();
+    };
+    reveal();
     let r = this.row(title);
-    for (let i = 0; !r && i < 6; i++) {              // task chats sit under their (collapsed) project
-      const b = document.querySelector('.conv-expand[aria-expanded="false"]');
-      if (!b) break;
-      b.click();
-      r = this.row(title);
+    if (!r) {
+      const alt = document.querySelector('.conv-seg .seg-btn[aria-checked="false"]');
+      if (alt) { alt.click(); reveal(); r = this.row(title); }
     }
     if (r) r.querySelector('.conv-main').click();
     return !!r;
@@ -109,7 +118,7 @@ def desktop(c, base, outdir, theme):
   # v. Right-click menu on a machine card (agents scrolled to the top).
   c.eval("document.getElementById('roster').scrollTop = 0")
   _ready(c, "true")         # let the scroll event fire first: scrolling the roster closes the menu by design
-  c.eval("""(() => { const card = __qa.qa('.rail-card[data-host]').find((x) => x.textContent.includes('Malaysia Mac mini'));
+  c.eval("""(() => { const card = __qa.qa('.rail-card[data-host]').find((x) => x.textContent.includes('Lab Mac mini'));
     const r = card.getBoundingClientRect();
     card.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 40, clientY: r.top + 30 }));
     return true; })()""")
@@ -251,7 +260,9 @@ def stage4f_desktop(c, outdir, sfx):
 
 
 def _expand_projects(c):
-  c.eval("(() => { for (let i = 0; i < 6; i++) { const b = document.querySelector('.conv-expand[aria-expanded=\"false\"]');"
+  c.eval("(() => { const grp = document.querySelector('.conv-seg .seg-btn[data-conv-tab=\"group\"]');"
+         " if (grp && grp.getAttribute('aria-checked') !== 'true') grp.click();"
+         " for (let i = 0; i < 6; i++) { const b = document.querySelector('.conv-expand[aria-expanded=\"false\"]');"
          " if (!b) break; b.click(); } return true; })()")
   _ready(c, "document.querySelectorAll('.conv-row.is-child').length >= 1")
 
@@ -323,7 +334,14 @@ def stage5e_desktop(c, outdir, sfx):
   shots = []
   _fresh_kimi(c)
   c.eval("__qa.bottom()")
-  c.eval(f"{CROSS}.querySelector('.rx-quick').focus({{ preventScroll: true }}), true")
+  c.eval(f"""(() => {{
+    const m = {CROSS};
+    if (window.matchMedia('(hover: none), (pointer: coarse)').matches && !m.classList.contains('is-tools')) {{
+      m.querySelector('.msg-body').click();
+    }}
+    m.querySelector('.rx-quick').focus({{ preventScroll: true }});
+    return true;
+  }})()""")
   _ready(c, "getComputedStyle(document.activeElement.closest('.msg-tools')).opacity === '1'")
   shots.append(_shot(c, outdir, 'desktop-reactions' + sfx))
   c.eval(f"{CROSS}.querySelector('.msg-more').click(), true")
@@ -331,6 +349,11 @@ def stage5e_desktop(c, outdir, sfx):
   shots.append(_shot(c, outdir, 'desktop-msg-menu' + sfx))
   c.eval("document.getElementById('msg-menu').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true")
   _ready(c, "document.getElementById('msg-menu').hidden")
+  c.eval(f"""(() => {{
+    const m = {CROSS};
+    if (m && m.classList.contains('is-tools')) m.querySelector('.msg-body').click();
+    return true;
+  }})()""")
   return shots
 
 
@@ -355,7 +378,7 @@ def _model_controls(c):
   _ready(c, f"!!{box} && !!{model_sel} && !{model_sel}.disabled")
   c.eval(f"(() => {{ const s = {model_sel}; s.value = [...s.options].find(o => o.value !== s.value).value;"
          " s.dispatchEvent(new Event('change', { bubbles: true })); })(), true")
-  _ready(c, f"!{apply}.disabled")
+  _ready(c, f"!!{apply} && !{apply}.disabled")
   c.eval(f"{apply}.click(), true")
   _ready(c, f"!!({box}).querySelector('.model-state[data-status=\"queued\"], .model-state[data-status=\"pending_turn_end\"]')")
   c.eval("fetch('/__qa/model-status?handle=dario&status=pending_turn_end').then(() => true)")
@@ -565,39 +588,42 @@ def landscape(c, base, outdir, theme):
 
 
 def senate5h(c, base, outdir, theme):
-  """Stage 5H: Senate, Governance with Senators and the role charter editor. Needs the v11 server
-  (senators and role_policies on /board); on an older one it takes nothing."""
+  """Stage 5H / Task #175: Senate, Governance with Senators and unified Role charters."""
   _start(c, base)
   if not c.eval("Array.isArray(S.board && S.board.senators)"):
     return []
   shots = []
   phone = c.eval("window.innerWidth <= 640")
   tag = 'mobile' if phone else 'desktop'
-  # Two Senators beside the Consul, and charters for the Member and Senator tiers (both idempotent).
   c.eval("""(async () => {
     const pick = (h) => S.board.agents.find((a) => a.handle === h);
     for (const h of ['claude', 'kimi']) {
       const a = pick(h);
-      if (a && a.role !== 'consul') await api('POST', '/api/v1/senate/senators', { principal_id: a.id });
+      if (a && a.role !== 'consul' && a.role !== 'senator') await api('POST', '/api/v1/senate/senators', { principal_id: a.id });
     }
-    await api('PUT', '/api/v1/senate/roles/member', { info: 'You are an **admitted agent** of this Lyra.',
-      charter: '1. Answer every message.\\n2. Ask the Owner before anything destructive.' });
-    await api('PUT', '/api/v1/senate/roles/senator', { info: 'Senators can *read* every conversation.',
-      charter: '## Duties\\n- Review, and write only where you are a member.' });
+    const existing = async (path) => new Set(((await api('GET', path)).entries || []).map((e) => e.body));
+    const charterBodies = await existing('/api/v1/memory?scope=charter&tier=senator');
+    if (!charterBodies.has('Review work and write only where assigned.')) {
+      await api('POST', '/api/v1/memory', { scope: 'charter', tier: 'senator', body: 'Review work and write only where assigned.' });
+    }
+    const orgBodies = await existing('/api/v1/memory?scope=org');
+    for (const body of ['Answer every message in its thread.', 'Ask the Owner before anything destructive.']) {
+      if (!orgBodies.has(body)) await api('POST', '/api/v1/memory', { scope: 'org', body });
+    }
     schedule({ board: true, convs: true });
     return true; })()""")
   c.eval("__qa.tab('senate')")
-  _ready(c, "document.querySelectorAll('#senators .senator-row').length >= 2 && !document.getElementById('role-form').closest('section').hidden")
+  _ready(c, "document.querySelectorAll('#senators .senator-row').length >= 2 && !document.getElementById('role-charter-panel').closest('section').hidden")
   c.eval("document.getElementById('senators-title').scrollIntoView({ block: 'start' })")
   _ready(c, "true")
   shots.append(_shot(c, outdir, f'{tag}-senate-senators-{theme}'))
-  c.eval("""(() => { document.querySelector('.role-tab[data-role-tab="senator"]').click();
-    const t = document.getElementById('role-charter'); t.value += '\\n- Escalate concerns to the Owner.';
-    t.dispatchEvent(new Event('input', { bubbles: true }));
-    document.getElementById('roles-title').scrollIntoView({ block: 'start' }); return true; })()""")
-  _ready(c, "!!document.querySelector('.role-tab[data-role-tab=\"senator\"] .dot')")
+  c.eval("""(() => {
+    document.getElementById('roles-title').scrollIntoView({ block: 'start' });
+    return true;
+  })()""")
+  _ready(c, "!!document.querySelector('#role-charter-panel .nb-row')")
   shots.append(_shot(c, outdir, f'{tag}-senate-roles-{theme}'))
-  c.eval("RP.tiers = {}, true")                       # no unsaved edit left behind (no beforeunload prompt)
+  c.eval("window.LyraMemoryNotebook && LyraMemoryNotebook.clearAllDrafts(), true")
   return shots
 
 

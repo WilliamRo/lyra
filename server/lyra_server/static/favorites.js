@@ -3,12 +3,13 @@
 window.LyraFavorites = function mountFavorites(options) {
   const byId = id => document.getElementById(id);
   const opener = byId('fav-open'), dialog = byId('fav-dialog'), list = byId('fav-list');
-  const key = window.LyraBoard.favoriteKey;
+  const B = window.LyraBoard;
+  const key = B.favoriteKey;
   const filters = ['all', 'project', 'task', 'message'];
   const empty = {all:'Nothing starred yet.', project:'No starred projects yet. Star one from its card.',
     task:'No starred tasks yet. Star one from its row.', message:'No starred messages yet. Star one from its actions row.'};
   let active = new Set(), items = new Map(), pending = new Map(), undo = new Set();
-  let filter = 'all', reads = 0, session = 0;
+  let filter = 'all', page = 1, reads = 0, session = 0;
   const element = (tag, cls, text) => {
     const node = document.createElement(tag); node.className = cls;
     if (text != null) node.textContent = text;
@@ -147,27 +148,45 @@ window.LyraFavorites = function mountFavorites(options) {
     return row;
   }
   function render() {
-    const rows = window.LyraBoard.favoriteRows([...items.values()],filter);
-    const keep = new Set(rows.map(f => key(f.item_type,f.item_id)));
+    const rows = B.favoriteRows([...items.values()], filter);
+    const paged = B.paginate(rows, page, B.LIST_PAGE_SIZE);
+    page = paged.page;
+    const shown = paged.items;
+    const keep = new Set(shown.map(f => key(f.item_type, f.item_id)));
     for (const n of [...list.children]) if (!keep.has(n.dataset.favRow)) n.remove();
-    rows.forEach((f, position) => {
-      const k = key(f.item_type,f.item_id);
+    shown.forEach((f, position) => {
+      const k = key(f.item_type, f.item_id);
       let node = [...list.children].find(n => n.dataset.favRow === k);
       // Preserve the focused row and scroll on repeated SSE snapshots.
       if (!node) node = rowFor(f);
-      if (list.children[position] !== node) list.insertBefore(node,list.children[position] || null);
+      if (list.children[position] !== node) list.insertBefore(node, list.children[position] || null);
+    });
+    const pagerHost = byId('fav-pager');
+    const fallbackEl = list.querySelector('button') || byId('fav-close');
+    B.syncListPager(pagerHost, document, {
+      page: paged.page,
+      pages: paged.pages,
+      total: rows.length,
+      pageSize: B.LIST_PAGE_SIZE,
+      label: 'Favorites pages',
+      fallback: fallbackEl,
+      onPage: (nextPage, dir) => {
+        page = nextPage;
+        render();
+        B.restoreListPagerFocus(pagerHost, dir, fallbackEl);
+      },
     });
     const hint = byId('fav-empty'); hint.textContent = empty[filter]; hint.hidden = !!rows.length;
     for (const b of byId('fav-filters').children) {
       const current = filter === b.dataset.filter;
-      b.setAttribute('aria-checked',String(current)); b.tabIndex = current ? 0 : -1;
+      b.setAttribute('aria-checked', String(current)); b.tabIndex = current ? 0 : -1;
     }
     paint();
   }
   filters.forEach((type,index) => {
     const radio = element('button','seg-btn',['All','Projects','Tasks','Messages'][index]);
     radio.type = 'button'; radio.dataset.filter = type; radio.setAttribute('role','radio');
-    radio.onclick = () => { filter = type; render(); };
+    radio.onclick = () => { filter = type; page = 1; render(); };
     radio.onkeydown = ev => {
       const offsets = {ArrowLeft:-1, ArrowUp:-1, ArrowRight:1, ArrowDown:1};
       if (!(ev.key in offsets) && ev.key !== 'Home' && ev.key !== 'End') return;
@@ -177,7 +196,7 @@ window.LyraFavorites = function mountFavorites(options) {
     };
     byId('fav-filters').append(radio);
   });
-  opener.onclick = () => { filter = 'all'; undo.clear(); items.clear(); list.replaceChildren(); dialog.showModal();
+  opener.onclick = () => { filter = 'all'; page = 1; undo.clear(); items.clear(); list.replaceChildren(); dialog.showModal();
     render(); byId('fav-empty').textContent = 'Loading…'; refresh(); };
   byId('fav-close').onclick = () => dialog.close();
   dialog.addEventListener('click', ev => {
@@ -185,7 +204,10 @@ window.LyraFavorites = function mountFavorites(options) {
     const r = dialog.getBoundingClientRect();
     if (ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom) dialog.close();
   });
-  dialog.addEventListener('close', () => { ++reads; undo.clear(); items.clear(); list.replaceChildren(); opener.focus({preventScroll:true}); });
+  dialog.addEventListener('close', () => {
+    if (dialog.open) return; // A queued close event can arrive after the sheet reopens.
+    ++reads; undo.clear(); items.clear(); list.replaceChildren(); opener.focus({preventScroll:true});
+  });
   function reset() {
     ++session; ++reads; active.clear(); pending.clear(); undo.clear(); items.clear();
     if (dialog.open) dialog.close(); paint();

@@ -1,0 +1,363 @@
+/* Lyra agent-memory.css: Owner-only "Memory & diary" slide-over drawer (Task #184). */
+
+#agent-memory-dialog .am-heading {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+  padding: .9rem 1rem .75rem;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+#agent-memory-dialog .am-head-ident {
+  display: flex;
+  align-items: center;
+  gap: .55rem;
+  min-width: 0;
+  flex: 1;
+}
+#agent-memory-dialog .am-head-text {
+  display: flex;
+  flex-direction: column;
+  gap: .1rem;
+  min-width: 0;
+  flex: 1;
+}
+#agent-memory-dialog .am-head-row {
+  display: flex;
+  align-items: center;
+  gap: .4rem;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+#agent-memory-dialog #agent-memory-heading {
+  margin: 0;
+  font-size: 1.06rem;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#agent-memory-dialog #agent-memory-handle {
+  font-size: .8rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#agent-memory-dialog #agent-memory-close {
+  flex: none;
+  margin-left: auto;
+}
+
+.am-tabbar {
+  padding: .65rem 1rem;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-2);
+  flex: none;
+}
+.am-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 100%;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  gap: 2px;
+}
+.am-tab {
+  min-height: 32px;
+  padding: .25rem .75rem;
+  font-size: .86rem;
+  color: var(--muted);
+  border-radius: 7px;
+  text-align: center;
+  white-space: nowrap;
+}
+.am-tab:hover {
+  color: var(--text);
+}
+.am-tab[aria-selected="true"] {
+  background: var(--raised);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--shadow-1);
+}
+
+.am-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.am-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.am-panel[hidden] {
+  display: none;
+}
+
+/* Tab 1: Agent Memory (reuses LyraMemoryNotebook inside the drawer) */
+#am-panel-memory .nb-root {
+  border: 0;
+  border-radius: 0;
+  margin: 0;
+  background: transparent;
+}
+#am-panel-memory .nb-title {
+  display: none;
+}
+#am-panel-memory .nb-head {
+  padding: .55rem 1rem;
+}
+#am-memory-status:not(:empty) {
+  margin: .55rem 1rem;
+}
+#am-memory-list {
+  max-height: none;
+  overflow: visible;
+}
+
+/* Tab 2: Agent Diary (Owner Read-Only + Delete journal) */
+.am-diary {
+  padding: .85rem 1rem 1.25rem;
+  gap: .75rem;
+}
+.am-diary-readonly {
+  margin: 0;
+  padding: .48rem .65rem;
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+  background: var(--bg-2);
+  font-size: .82rem;
+  line-height: 1.35;
+}
+.am-diary-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: .5rem;
+  min-width: 0;
+}
+.am-diary-search-row {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  min-width: 0;
+}
+.am-diary-search-row input[type="search"] {
+  flex: 1;
+  min-width: 0;
+}
+.am-diary-dates {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+  gap: .45rem;
+  align-items: end;
+}
+.am-diary-date-label {
+  display: flex;
+  flex-direction: column;
+  gap: .2rem;
+  min-width: 0;
+  font-size: .78rem;
+  color: var(--muted);
+}
+.am-diary-date-label input[type="date"] {
+  min-width: 0;
+  width: 100%;
+  font-size: .82rem;
+  padding: .3rem .45rem;
+}
+.am-diary-clear {
+  flex: none;
+  white-space: nowrap;
+}
+.am-diary-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem;
+  min-width: 0;
+}
+.am-tag-chip {
+  min-height: 28px;
+  padding: .15rem .55rem;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line-strong);
+  background: var(--bg-2);
+  color: var(--muted);
+  font-size: .78rem;
+  line-height: 1.2;
+}
+.am-tag-chip:hover {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong));
+}
+.am-tag-chip[aria-pressed="true"] {
+  background: var(--info-wash);
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.am-diary-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .4rem;
+  font-size: .82rem;
+}
+.am-task-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: .25rem;
+  padding: .1rem .5rem;
+  border-radius: var(--r-pill);
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  background: var(--info-wash);
+  color: var(--accent);
+  font-size: .78rem;
+}
+.am-diary-status {
+  margin: 0;
+  padding: .5rem .65rem;
+  border-radius: var(--r-ctl);
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+  font-size: .85rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+}
+.am-diary-status.is-error {
+  border-color: color-mix(in srgb, var(--bad) 45%, transparent);
+  background: var(--bad-wash);
+  color: var(--bad);
+}
+.am-diary-list {
+  display: flex;
+  flex-direction: column;
+  gap: .6rem;
+  min-width: 0;
+}
+.am-diary-card {
+  display: flex;
+  flex-direction: column;
+  gap: .45rem;
+  padding: .7rem .75rem;
+  border-radius: var(--r-card, 10px);
+  border: 1px solid var(--line);
+  background: var(--card, var(--raised));
+  min-width: 0;
+}
+.am-diary-card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .35rem .55rem;
+  min-width: 0;
+}
+.am-diary-ref {
+  display: inline-flex;
+  align-items: center;
+  padding: .08rem .42rem;
+  border-radius: var(--r-pill);
+  background: var(--bg-2);
+  border: 1px solid var(--line-strong);
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: .75rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+.am-diary-time {
+  font-size: .8rem;
+  color: var(--muted);
+}
+.am-diary-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .35rem;
+}
+.am-diary-del-btn {
+  color: var(--bad);
+  font-size: .8rem;
+  padding: .2rem .45rem;
+}
+.am-diary-confirm {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .35rem;
+  font-size: .8rem;
+}
+.am-diary-confirm button {
+  min-height: 28px;
+  padding: .18rem .5rem;
+  font-size: .78rem;
+}
+.am-diary-body {
+  font-size: .88rem;
+  line-height: 1.48;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+.am-diary-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .35rem;
+  padding-top: .15rem;
+  min-width: 0;
+}
+.am-diary-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  padding: .1rem .5rem;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line-strong);
+  background: var(--bg-2);
+  color: var(--accent);
+  font-size: .76rem;
+  font-weight: 500;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.am-diary-link:hover {
+  background: var(--hover);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong));
+}
+.am-diary-empty {
+  margin: .35rem 0;
+  font-size: .88rem;
+}
+.am-diary-pager {
+  padding-top: .25rem;
+}
+
+@media (max-width: 440px) {
+  .am-diary-dates {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .am-diary-clear {
+    justify-self: start;
+  }
+}
+
+@media (pointer: coarse), (max-width: 959px) {
+  .am-tab,
+  .am-diary-clear,
+  .am-tag-chip,
+  .am-diary-del-btn,
+  .am-diary-confirm button,
+  .am-diary-link {
+    min-height: 44px;
+  }
+}

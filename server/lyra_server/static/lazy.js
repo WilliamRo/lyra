@@ -1,0 +1,529 @@
+// Lyra lazy.js: CSP-safe same-origin lazy asset loader, content-hash version map,
+// idle prefetch (respecting Save-Data), and X-Lyra-Build version-skew guard.
+(function (root) {
+  'use strict';
+
+  var SAFE_REL_RE = /^[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$/;
+
+  /* LYRA_ASSET_VERSIONS_START */
+  var VERSIONS = {
+    "agent-memory.css": "daab3fb6",
+    "agent-memory.js": "97bf55eb",
+    "app.css": "dd91f6fc",
+    "app.js": "395445e5",
+    "avatar.css": "291b62d6",
+    "avatar.js": "adbfd8de",
+    "board.js": "ad80d725",
+    "brand.js": "965eafbd",
+    "comments.css": "29ef6d4f",
+    "comments.js": "2e220639",
+    "connect-prompt.js": "6bd180e0",
+    "favicon.svg": "8fdc0856",
+    "favorites.js": "c2681cd5",
+    "guest-admin.js": "d8b0e8d3",
+    "guest.css": "2ee161aa",
+    "hash-chips.js": "ad895ae6",
+    "imgpop.css": "b7468ec4",
+    "imgpop.js": "5738b760",
+    "lifecycle.css": "2b8c0d48",
+    "lifecycle.js": "2ed65cce",
+    "longpress.js": "91c6579d",
+    "markdown.css": "5eac71fe",
+    "markdown.js": "720332e4",
+    "members.css": "7512e344",
+    "members.js": "54dc89f4",
+    "memory-citations.js": "6d64ba0c",
+    "memory-notebook.js": "12ce1dd3",
+    "pins.js": "c7a1e7f6",
+    "reactions.css": "f3b1bdec",
+    "reactions.js": "0fac4c55",
+    "recent-views.js": "447f96e6",
+    "select.js": "edf9e639",
+    "senate.js": "4eb0e575",
+    "store.js": "4d567a07",
+    "task-gantt.css": "8e39e678",
+    "task-gantt.js": "1efc2b99",
+    "task-load.js": "d7cd7f05",
+    "task-timeline.css": "9b68696e",
+    "task-timeline.js": "21e2ccde",
+    "tooltip.js": "6e385a36",
+    "vendor/katex/katex.min.css": "717bc9ae",
+    "vendor/katex/katex.min.js": "e6bfe5de",
+    "work-inspector.css": "00ee7b6d",
+    "work-inspector.js": "7c52fedb",
+    "worldmap.js": "50f87631"
+  };
+  /* LYRA_ASSET_VERSIONS_END */
+
+  var BUNDLES = {
+    'katex': {
+      css: ['vendor/katex/katex.min.css'],
+      js: ['vendor/katex/katex.min.js'],
+      check: function () { return typeof root.katex !== 'undefined'; },
+    },
+    'guest-admin': {
+      css: ['guest.css'],
+      js: ['guest-admin.js'],
+      check: function () { return !!root.LyraGuestAdmin; },
+    },
+    'worldmap': {
+      css: [],
+      js: ['worldmap.js'],
+      check: function () { return !!root.LyraWorldMap; },
+    },
+    'connect-prompt': {
+      css: [],
+      js: ['connect-prompt.js'],
+      check: function () { return !!root.LyraConnectPrompt; },
+    },
+    'work-inspector': {
+      css: ['work-inspector.css'],
+      js: ['work-inspector.js'],
+      check: function () { return !!root.LyraWorkInspector; },
+    },
+    'agent-memory': {
+      css: ['agent-memory.css'],
+      js: ['agent-memory.js'],
+      check: function () { return !!root.LyraAgentMemory; },
+    },
+    'task-timeline': {
+      css: ['task-timeline.css'],
+      js: ['task-timeline.js'],
+      check: function () { return !!root.LyraTaskTimeline; },
+    },
+    'task-gantt': {
+      css: ['task-gantt.css'],
+      js: ['task-gantt.js'],
+      check: function () { return !!root.LyraTaskGantt; },
+    },
+    'memory-notebook': {
+      css: [],
+      js: ['memory-notebook.js'],
+      check: function () { return !!root.LyraMemoryNotebook; },
+    },
+    'task-load': {
+      css: ['members.css'],
+      js: ['task-load.js', 'members.js'],
+      check: function () { return typeof root.mountTaskAssignment === 'function' && typeof root.initMemberDrawer === 'function'; },
+    },
+    'members': {
+      css: ['members.css'],
+      js: ['task-load.js', 'members.js'],
+      check: function () { return typeof root.initMemberDrawer === 'function' && typeof root.mountTaskAssignment === 'function'; },
+    },
+    'imgpop': {
+      css: ['imgpop.css'],
+      js: ['imgpop.js'],
+      check: function () { return !!root.LyraImgPop; },
+    },
+    'comments': {
+      css: ['comments.css'],
+      js: ['comments.js'],
+      check: function () { return !!root.LyraComments; },
+    },
+    'memory-citations': {
+      css: [],
+      js: ['memory-citations.js'],
+      check: function () { return typeof root.refreshMemoryCitations === 'function'; },
+    },
+    'pins': {
+      css: [],
+      js: ['pins.js'],
+      check: function () { return !!root.LyraPins; },
+    },
+    'longpress': {
+      css: [],
+      js: ['longpress.js'],
+      check: function () { return !!root.LyraLongPress; },
+    },
+    'senate': {
+      css: [],
+      js: ['senate.js'],
+      check: function () { return !!root.LyraSenate; },
+    },
+  };
+
+  var IDLE_PREFETCH = ['members', 'imgpop', 'comments', 'memory-citations', 'pins'];
+
+  // Canonical stylesheet cascade order matching original index.html (katex & imgpop before app.css).
+  var CSS_ORDER = [
+    'vendor/katex/katex.min.css',
+    'markdown.css',
+    'imgpop.css',
+    'avatar.css',
+    'lifecycle.css',
+    'reactions.css',
+    'app.css',
+    'guest.css',
+    'members.css',
+    'work-inspector.css',
+    'agent-memory.css',
+    'comments.css',
+    'task-timeline.css',
+    'task-gantt.css',
+  ];
+
+  var inflightCss = {};
+  var inflightJs = {};
+  var loadedCss = {};
+  var loadedJs = {};
+  var bootBuild = null;
+  var serverBuild = null;
+  var skewed = false;
+  var skewListeners = [];
+  var headProbe = null;
+  var myLazyVersion = null;
+
+  function detectSelfVersion() {
+    try {
+      var cs = root.document && root.document.currentScript;
+      var src = cs && cs.getAttribute ? cs.getAttribute('src') : '';
+      var m = src && src.match(/[?&]v=([0-9a-f]{8})(?:&|$)/);
+      if (m) myLazyVersion = m[1];
+    } catch (_e) { /* ignore */ }
+  }
+  detectSelfVersion();
+
+  function makeError(code, message) {
+    var err = new Error(message);
+    err.code = code;
+    return err;
+  }
+
+  function isSafeRel(rel) {
+    if (typeof rel !== 'string' || !SAFE_REL_RE.test(rel)) return false;
+    var parts = rel.split('/');
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i] === '.' || parts[i] === '..') return false;
+    }
+    return true;
+  }
+
+  function assetUrl(rel, versions) {
+    if (!isSafeRel(rel)) {
+      throw makeError('invalid_asset', 'Unsafe static asset path: ' + String(rel));
+    }
+    var map = versions || VERSIONS;
+    var v = map && Object.prototype.hasOwnProperty.call(map, rel) ? map[rel] : null;
+    return '/static/' + rel + (v ? '?v=' + v : '');
+  }
+
+  function stripQuery(url) {
+    if (typeof url !== 'string') return '';
+    var q = url.indexOf('?');
+    return q === -1 ? url : url.slice(0, q);
+  }
+
+  function isSaveData(nav) {
+    var n = nav || (typeof root.navigator !== 'undefined' ? root.navigator : null);
+    return !!(n && n.connection && n.connection.saveData === true);
+  }
+
+  function revealSkewBanner() {
+    try {
+      var doc = root.document;
+      if (!doc) return;
+      var b = doc.getElementById('build-skew-banner');
+      if (b) b.hidden = false;
+      var main = doc.getElementById('main');
+      if (main && main.hidden && b) {
+        var login = doc.getElementById('login');
+        if (login && !login.hidden && b.parentNode !== login) login.insertBefore(b, login.firstChild);
+      }
+    } catch (_e) { /* ignore */ }
+  }
+
+  function notifySkew() {
+    revealSkewBanner();
+    var info = { bootBuild: bootBuild, serverBuild: serverBuild };
+    for (var i = 0; i < skewListeners.length; i++) {
+      try { skewListeners[i](info); } catch (_e) { /* ignore listener errors */ }
+    }
+  }
+
+  function observeBuild(value) {
+    if (typeof value !== 'string') return skewed;
+    var clean = value.trim();
+    if (!clean) return skewed;
+    if (bootBuild === null) {
+      bootBuild = clean;
+      serverBuild = clean;
+      return false;
+    }
+    if (clean !== bootBuild) {
+      serverBuild = clean;
+      var first = !skewed;
+      skewed = true;
+      if (first) notifySkew();
+    }
+    return skewed;
+  }
+
+  function onSkew(fn) {
+    if (typeof fn !== 'function') return function () {};
+    skewListeners.push(fn);
+    if (skewed) {
+      try { fn({ bootBuild: bootBuild, serverBuild: serverBuild }); } catch (_e) { /* ignore */ }
+    }
+    return function () {
+      var idx = skewListeners.indexOf(fn);
+      if (idx >= 0) skewListeners.splice(idx, 1);
+    };
+  }
+
+  function findExistingLink(doc, basePath) {
+    var links = doc.querySelectorAll('link[rel="stylesheet"]');
+    for (var i = 0; i < links.length; i++) {
+      var href = links[i].getAttribute('href') || '';
+      if (stripQuery(href) === basePath || stripQuery(href).endsWith(basePath)) return links[i];
+    }
+    return null;
+  }
+
+  function findExistingScript(doc, basePath) {
+    var scripts = doc.querySelectorAll('script[src]');
+    for (var i = 0; i < scripts.length; i++) {
+      var src = scripts[i].getAttribute('src') || '';
+      if (stripQuery(src) === basePath || stripQuery(src).endsWith(basePath)) return scripts[i];
+    }
+    return null;
+  }
+
+  function checkBuildViaHead(opts) {
+    if (skewed) {
+      notifySkew();
+      return Promise.resolve('version_skew');
+    }
+    var customFetch = opts && typeof opts.fetch === 'function' ? opts.fetch : null;
+    if (!customFetch && headProbe) return headProbe;
+    var fetcher = customFetch || (typeof root.fetch === 'function' ? function (u, o) { return root.fetch(u, o); } : null);
+    if (!fetcher) return Promise.resolve('load_failed');
+    var p = fetcher('/', { method: 'HEAD', cache: 'no-store', credentials: 'same-origin' }).then(function (res) {
+      if (!customFetch) headProbe = null;
+      if (!res || !res.headers || typeof res.headers.get !== 'function') return 'load_failed';
+      var b = res.headers.get('X-Lyra-Build');
+      if (b && bootBuild !== null) {
+        if (observeBuild(b)) return 'version_skew';
+        return 'load_failed';
+      }
+      var lv = res.headers.get('X-Lyra-Lazy-Version');
+      if (lv && myLazyVersion && lv.trim() !== myLazyVersion) {
+        serverBuild = (b && b.trim()) || lv.trim();
+        skewed = true;
+        notifySkew();
+        return 'version_skew';
+      }
+      if (b && bootBuild === null) observeBuild(b);
+      return 'load_failed';
+    }, function () {
+      if (!customFetch) headProbe = null;
+      return 'load_failed';
+    });
+    if (!customFetch) headProbe = p;
+    return p;
+  }
+
+  function isStaticResourceTarget(el) {
+    if (!el || !el.tagName) return false;
+    var tag = el.tagName.toUpperCase();
+    var raw = '';
+    if (tag === 'SCRIPT') raw = el.getAttribute ? (el.getAttribute('src') || '') : '';
+    else if (tag === 'LINK' && String(el.rel || '').toLowerCase() === 'stylesheet') {
+      raw = el.getAttribute ? (el.getAttribute('href') || '') : '';
+    } else return false;
+    return raw.indexOf('/static/') === 0;
+  }
+
+  if (typeof root.document !== 'undefined' && root.document && typeof root.document.addEventListener === 'function') {
+    // Capture-phase error listener catches failed eager AND lazy /static/ scripts & stylesheets.
+    root.document.addEventListener('error', function (ev) {
+      var target = ev && ev.target;
+      if (!isStaticResourceTarget(target)) return;
+      if (target.dataset && target.dataset.lyraLazyManaged === '1') return;
+      checkBuildViaHead();
+    }, true);
+  }
+
+  function relFromHref(href) {
+    var clean = stripQuery(href || '');
+    var idx = clean.indexOf('/static/');
+    return idx >= 0 ? clean.slice(idx + 8) : '';
+  }
+
+  function insertStyleLink(d, rel, link) {
+    var slot = CSS_ORDER.indexOf(rel);
+    if (slot >= 0 && typeof d.head.insertBefore === 'function' && typeof d.head.querySelectorAll === 'function') {
+      var links = d.head.querySelectorAll('link[rel="stylesheet"]');
+      for (var i = 0; i < links.length; i++) {
+        var other = CSS_ORDER.indexOf(relFromHref(links[i].getAttribute ? links[i].getAttribute('href') : links[i].href));
+        if (other > slot && links[i].parentNode === d.head) {
+          d.head.insertBefore(link, links[i]);
+          return;
+        }
+      }
+    }
+    d.head.appendChild(link);
+  }
+
+  function loadStyle(rel, doc, opts) {
+    var d = doc || root.document;
+    var url = assetUrl(rel);
+    if (loadedCss[rel]) return Promise.resolve(url);
+    if (inflightCss[rel]) return inflightCss[rel];
+    if (!d || !d.head) return Promise.reject(makeError('no_document', 'Document unavailable'));
+    var existingLink = findExistingLink(d, '/static/' + rel);
+    if (existingLink && (!existingLink.dataset || existingLink.dataset.lyraLazyPending !== '1')) {
+      loadedCss[rel] = true;
+      return Promise.resolve(url);
+    }
+    inflightCss[rel] = new Promise(function (resolve, reject) {
+      var link = d.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = url;
+      link.dataset.lyraLazyManaged = '1';
+      link.dataset.lyraLazyPending = '1';
+      link.addEventListener('load', function () {
+        delete link.dataset.lyraLazyPending;
+        loadedCss[rel] = true;
+        delete inflightCss[rel];
+        resolve(url);
+      }, { once: true });
+      link.addEventListener('error', function () {
+        delete inflightCss[rel];
+        if (link.parentNode) link.parentNode.removeChild(link);
+        checkBuildViaHead(opts).then(function (kind) {
+          if (kind === 'version_skew') reject(makeError('version_skew', 'Lyra was updated. Reload to continue.'));
+          else reject(makeError('load_failed', 'Failed to load stylesheet: ' + rel));
+        });
+      }, { once: true });
+      insertStyleLink(d, rel, link);
+    });
+    return inflightCss[rel];
+  }
+
+  function loadScript(rel, doc, opts) {
+    var d = doc || root.document;
+    var url = assetUrl(rel);
+    if (loadedJs[rel]) return Promise.resolve(url);
+    if (inflightJs[rel]) return inflightJs[rel];
+    if (!d || !d.head) return Promise.reject(makeError('no_document', 'Document unavailable'));
+    var existing = findExistingScript(d, '/static/' + rel);
+    if (existing && existing.dataset && existing.dataset.lyraLazyLoaded === '1') {
+      loadedJs[rel] = true;
+      return Promise.resolve(url);
+    }
+    inflightJs[rel] = new Promise(function (resolve, reject) {
+      var script = d.createElement('script');
+      script.src = url;
+      script.async = false;
+      script.dataset.lyraLazyManaged = '1';
+      script.addEventListener('load', function () {
+        script.dataset.lyraLazyLoaded = '1';
+        loadedJs[rel] = true;
+        delete inflightJs[rel];
+        resolve(url);
+      }, { once: true });
+      script.addEventListener('error', function () {
+        delete inflightJs[rel];
+        if (script.parentNode) script.parentNode.removeChild(script);
+        checkBuildViaHead(opts).then(function (kind) {
+          if (kind === 'version_skew') reject(makeError('version_skew', 'Lyra was updated. Reload to continue.'));
+          else reject(makeError('load_failed', 'Failed to load script: ' + rel));
+        });
+      }, { once: true });
+      d.head.appendChild(script);
+    });
+    return inflightJs[rel];
+  }
+
+  function load(name, opts) {
+    var bundle = BUNDLES[name];
+    if (!bundle) return Promise.reject(makeError('unknown_bundle', 'Unknown lazy bundle: ' + String(name)));
+    var doc = opts && opts.document ? opts.document : root.document;
+    var alreadyReady = !(opts && opts.force) && typeof bundle.check === 'function' && bundle.check();
+    var allCssReady = bundle.css.every(function (rel) {
+      if (inflightCss[rel]) return false;
+      if (loadedCss[rel]) return true;
+      var el = doc && findExistingLink(doc, '/static/' + rel);
+      return !!(el && (!el.dataset || el.dataset.lyraLazyPending !== '1'));
+    });
+    if (alreadyReady && allCssReady) return Promise.resolve(name);
+    if (skewed) {
+      notifySkew();
+      return Promise.reject(makeError('version_skew', 'Lyra was updated. Reload to continue.'));
+    }
+    var tasks = [];
+    for (var i = 0; i < bundle.css.length; i++) {
+      tasks.push(loadStyle(bundle.css[i], doc, opts));
+    }
+    if (!alreadyReady && bundle.js.length) {
+      var jsChain = loadScript(bundle.js[0], doc, opts);
+      for (var j = 1; j < bundle.js.length; j++) {
+        (function (rel) {
+          jsChain = jsChain.then(function () { return loadScript(rel, doc, opts); });
+        })(bundle.js[j]);
+      }
+      tasks.push(jsChain);
+    }
+    return Promise.all(tasks).then(function () { return name; });
+  }
+
+  function isLoaded(name) {
+    var bundle = BUNDLES[name];
+    if (!bundle) return false;
+    return typeof bundle.check === 'function' && !!bundle.check();
+  }
+
+  function prefetchIdle(names, opts) {
+    var list = Array.isArray(names) ? names.slice() : IDLE_PREFETCH.slice();
+    if (!list.length || skewed || isSaveData(opts && opts.navigator)) return false;
+    var run = function () {
+      if (skewed || isSaveData(opts && opts.navigator)) return;
+      var chain = Promise.resolve();
+      list.forEach(function (name) {
+        chain = chain.then(function () {
+          if (skewed) return;
+          return load(name, opts).catch(function () { /* silent background prefetch */ });
+        });
+      });
+    };
+    if (typeof root.requestIdleCallback === 'function') {
+      root.requestIdleCallback(run, { timeout: 2500 });
+    } else if (typeof root.setTimeout === 'function') {
+      root.setTimeout(run, 1200);
+    } else {
+      run();
+    }
+    return true;
+  }
+
+  function resetState() {
+    inflightCss = {};
+    inflightJs = {};
+    loadedCss = {};
+    loadedJs = {};
+    bootBuild = null;
+    serverBuild = null;
+    skewed = false;
+    skewListeners = [];
+    headProbe = null;
+  }
+
+  root.LyraLazy = {
+    VERSIONS: Object.assign({}, VERSIONS),
+    BUNDLES: Object.keys(BUNDLES),
+    CSS_ORDER: CSS_ORDER.slice(),
+    IDLE_PREFETCH: IDLE_PREFETCH.slice(),
+    isSafeRel: isSafeRel,
+    assetUrl: assetUrl,
+    isSaveData: isSaveData,
+    observeBuild: observeBuild,
+    onSkew: onSkew,
+    isSkewed: function () { return skewed; },
+    getBuild: function () { return { bootBuild: bootBuild, serverBuild: serverBuild }; },
+    isLoaded: isLoaded,
+    load: load,
+    prefetchIdle: prefetchIdle,
+    _resetForTest: resetState,
+  };
+})(typeof window !== 'undefined' ? window : globalThis);

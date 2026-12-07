@@ -3,6 +3,7 @@
   'use strict';
   const controls = new WeakMap();
   const coarse = matchMedia('(pointer: coarse)');
+  const phone = matchMedia('(width < 640px)');
   let popup = null, focused = null, serial = 0;
 
   const keyOf = sel => sel.dataset.focus || sel.id || sel.getAttribute('aria-label');
@@ -16,11 +17,19 @@
     ).join(' ').trim() || sel.dataset.tip;
   }
 
+  // Task #77 §4a: the value is a tooltip only while the visible label is truncated, so a fully shown "Crown" gets no
+  // "Crown" tooltip. Measured again just before a tooltip could show (pointerover and focusin on the button itself).
+  function syncTip(c) {
+    const { button, label } = c;
+    if (label.clientWidth && label.scrollWidth > label.clientWidth) button.dataset.tip = label.textContent;
+    else delete button.dataset.tip;
+  }
+
   function sync(c) {
     const { sel, button, label } = c;
     const text = textOf(sel.selectedOptions[0]);
     if (label.textContent !== text) label.textContent = text;
-    button.dataset.tip = text;
+    syncTip(c);
     button.disabled = sel.matches(':disabled');
     button.setAttribute('aria-label', fieldName(sel) || text);
     for (const attr of ['aria-labelledby', 'aria-describedby', 'aria-invalid']) {
@@ -81,11 +90,12 @@
     sel.addEventListener('click', ev => {
       if (!coarse.matches) { ev.preventDefault(); button.focus(); if (!popup || popup.c !== c) open(c); }
     });
+    for (const type of ['pointerover', 'focusin']) button.addEventListener(type, () => syncTip(c));
     button.addEventListener('click', () => {
       if (popup?.c === c) close(true);
       else open(c);
     });
-    if (hadFocus && !coarse.matches) button.focus({ preventScroll: true });
+    if (hadFocus) (coarse.matches ? sel : button).focus({ preventScroll: true });
     return c;
   }
 
@@ -184,9 +194,12 @@
     if (!enabled(c.sel.options[index])) return;
     const changed = c.sel.selectedIndex !== index;
     close(true);
-    if (!changed) return;
-    c.sel.selectedIndex = index;
-    c.sel.dispatchEvent(new Event('change', { bubbles: true }));
+    if (changed) {
+      c.sel.selectedIndex = index;
+      c.sel.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    // Every commit, the current value too, so a form can move on from its picker without Tab (Task #77 §4a, §5).
+    c.sel.dispatchEvent(new CustomEvent('lyra-select-commit', { bubbles: true }));
   }
   function open(c) {
     if (coarse.matches || c.sel.matches(':disabled')) return;
@@ -208,13 +221,21 @@
   }
 
   window.addEventListener('keydown', ev => {
-    if (coarse.matches || ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing) return;
+    if (coarse.matches || ev.ctrlKey || ev.metaKey || ev.isComposing) return;
     if (!popup) {
-      if (!['Enter', ' ', 'ArrowDown', 'ArrowUp'].includes(ev.key) || !ev.target.matches?.('.select-trigger')) return;
+      if (ev.altKey) {
+        if (ev.key !== 'ArrowDown' || ev.shiftKey || !ev.target.matches?.('.select-trigger')) return;
+      } else {
+        const sheetNav = ev.target.closest?.('dialog.form-sheet')
+          || (phone.matches && ev.target.closest?.('#members-drawer'));
+        const keys = sheetNav ? ['Enter', ' '] : ['Enter', ' ', 'ArrowDown', 'ArrowUp'];
+        if (ev.shiftKey || !keys.includes(ev.key) || !ev.target.matches?.('.select-trigger')) return;
+      }
       ev.preventDefault(); ev.stopPropagation();
       open(controls.get(triggerFor(ev.target)));
       return;
     }
+    if (ev.altKey) return;
     const { c, index } = popup;
     const opts = [...c.sel.options], indexes = opts.map((_, i) => i).filter(i => enabled(opts[i]));
     const at = indexes.indexOf(index);
@@ -244,7 +265,12 @@
     if (!last || current[0] !== last[0] || current[1] !== last[1]) close(false);
   }, true);
   window.addEventListener('resize', position);
+  document.addEventListener('lyra-select-dismiss', ev => {
+    if (focused?.sel === ev.target) focused = null;
+    if (popup?.c.sel === ev.target) close(false);
+  });
   document.addEventListener('close', ev => { if (popup && ev.target.contains(popup.menu)) close(false); }, true);
+  document.addEventListener('submit', ev => { if (popup && ev.target.contains(popup.c.sel)) close(false); }, true);
   document.addEventListener('focusin', ev => {
     if (popup?.menu.contains(ev.target)) return;
     const sel = triggerFor(ev.target);

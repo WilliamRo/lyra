@@ -387,6 +387,8 @@ def switch_running(handle, now=None):
 def withdrawn(catalog, model, effort):
   """Why the current catalog no longer allows this switch, or None when it still does."""
   if not isinstance(catalog, dict) or catalog.get('hot_switch') is not True:
+    if isinstance(catalog, dict) and catalog.get('source') == 'codex':
+      return 'unsupported'
     return 'withdrawn: this session no longer offers hot switching'
   entry = next((m for m in catalog.get('models') or [] if m.get('id') == model), None)
   if entry is None:
@@ -404,6 +406,9 @@ def ledger_path(handle):
   return store.hdir(handle) / 'model_control.json'
 
 
+_ANY_EFFORT = object()
+
+
 class ModelControl:
   """Daemon-side model control: which catalog to report and how far each directive has gone.
 
@@ -413,11 +418,13 @@ class ModelControl:
   """
 
   def __init__(self, handle, cfg, discover=discover_catalog, apply=apply_config, clock=time.time, log=None,
-               is_busy=None, turn_lock=None, current_status=None):
+               is_busy=None, turn_lock=None, current_status=None, *, accept_model_labels=True, require_target_id=False):
     """`is_busy()` reads the live turn state; `turn_lock()` returns activity.turn_lock for the
     owner. Without them (tests, other runtimes) the switch relies on the check-in's busy flag.
     `current_status()` reads the session's model and effort now (the statusline snapshot), used
-    to reconcile a switch whose outcome is unknown."""
+    to reconcile a switch whose outcome is unknown. With `require_target_id`, the adapter
+    calls `on_target(raw_id)` before switching and supplies the observed target_id in its
+    local check-in status for recovery."""
     self.cfg = {**cfg, 'handle': handle}
     self.handle = handle
     self._discover, self._apply, self._clock = discover, apply, clock
@@ -425,6 +432,8 @@ class ModelControl:
     self._is_busy = is_busy or (lambda: False)
     self._turn_lock = turn_lock or (lambda: contextlib.nullcontext(activity.Gate(True)))
     self._current_status = current_status or (lambda: None)
+    self._accept_model_labels = accept_model_labels
+    self._require_target_id = require_target_id
     self.pending = self._discover(self.cfg)         # reported with the first check-in
     self.sent = None
     self.discovered_at = clock()
@@ -448,7 +457,7 @@ class ModelControl:
     """The server refused the catalog (413 or 422): report the safe unavailable catalog instead."""
     self.pending = unavailable()
 
-  def after_checkin(self, client, response, busy, sent_catalog, reported=None):
+  def after_checkin(self, client, response, busy, sent_catalog, reported=None, *, settle_replaced=False):
     """`reported` is the check-in's status (model, effort) used to settle an interrupted switch."""
     if sent_catalog:
       self.sent, self.pending = self.pending, None
@@ -466,8 +475,14 @@ class ModelControl:
       except LyraError as e:
         self._log(f'model catalog refresh not reported: {e}')
         self.pending = fresh
-    if isinstance(control.get('request'), dict):
-      self.handle_request(client, control['request'], busy, reported)
+    request = control.get('request')
+    if settle_replaced and busy is False and (reported or {}).get('attached') and 'request' in control:
+      rid = request.get('request_id') if isinstance(request, dict) else None
+      self._settle_replaced(client, rid, reported)
+      if self._others_applying(self.ledger(), rid):
+        return
+    if isinstance(request, dict):
+      self.handle_request(client, request, busy, reported)
 
   # --- ledger --------------------------------------------------------------
 
@@ -479,7 +494,8 @@ class ModelControl:
     ledger = self.ledger()
     ledger[rid] = {**record, 'at': self._clock()}
     if len(ledger) > LEDGER_KEEP:
-      for old in sorted(ledger, key=lambda k: ledger[k].get('at', 0))[:len(ledger) - LEDGER_KEEP]:
+      finished = [k for k in ledger if ledger[k].get('status') not in ('queued', 'applying') and k != rid]
+      for old in sorted(finished, key=lambda k: ledger[k].get('at', 0))[:len(ledger) - LEDGER_KEEP]:
         ledger.pop(old, None)
     store.write_json(ledger_path(self.handle), ledger)
 
@@ -507,6 +523,18 @@ class ModelControl:
 
   # --- directives ----------------------------------------------------------
 
+  def _settle_replaced(self, client, current_id, reported):
+    """Reconcile outstanding local work missing from an authoritative idle check-in."""
+    for rid, record in self.ledger().items():
+      if rid == current_id:
+        continue
+      if record['status'] == 'applying':
+        self._recover(client, rid, {'desired_model': record.get('model'), 'desired_effort': record.get('effort')},
+                      reported, superseded=True)
+      elif record['status'] == 'queued':
+        self._remember(rid, {'status': 'superseded', 'model': record.get('model'),
+                             'observed_model': reported.get('model')})
+
   def _ack(self, client, rid, status, **fields):
     """True when the server accepted the ack. A 409 means the request was cancelled or
     replaced: it is recorded as dropped so it is never applied."""
@@ -525,7 +553,7 @@ class ModelControl:
     self._ack(client, rid, record['status'], error=record.get('error'), model=record.get('model'),
               effort=record.get('effort'))
 
-  def _reconcile(self, model, effort, reported, error):
+  def _reconcile(self, model, effort, reported, error, *, target_id=None):
     """The record for a switch whose outcome is unknown: applied when the session now runs the
     desired model (id or label) and effort, else failed with `error`."""
     try:
@@ -533,16 +561,24 @@ class ModelControl:
     except Exception:  # noqa: BLE001  an unreadable snapshot counts as no evidence
       now = None
     current = now if isinstance(now, dict) and now.get('model') else (reported if isinstance(reported, dict) else {})
-    names = {model}
-    for catalog in (self.sent, self.pending):
-      entry = next((m for m in (catalog or {}).get('models') or [] if m.get('id') == model), None)
-      if entry:
-        names.add(entry.get('label'))
-    if current.get('model') in names and (effort is None or current.get('effort') == effort):
-      return {'status': 'applied', 'error': None, 'model': model, 'effort': effort}
+    if self._require_target_id:
+      # A refreshed catalog may reassign the old logical ID. An older claim
+      # with no underlying target cannot establish which model was requested.
+      model = current.get('model')
+      matches = bool(model and target_id and current.get('attached') and current.get('target_id') == target_id)
+    else:
+      names = {model}
+      if self._accept_model_labels:
+        for catalog in (self.sent, self.pending):
+          entry = next((m for m in (catalog or {}).get('models') or [] if m.get('id') == model), None)
+          if entry:
+            names.add(entry.get('label'))
+      matches = current.get('model') in names
+    if matches and (effort is _ANY_EFFORT or current.get('effort') == effort):
+      return {'status': 'applied', 'error': None, 'model': model, 'effort': current.get('effort')}
     return {'status': 'failed', 'model': None, 'effort': None, 'error': error}
 
-  def _recover(self, client, rid, req, reported):
+  def _recover(self, client, rid, req, reported, *, superseded=False):
     """A claim left at applying by an earlier controller. It is never run again. Under the turn
     lock (on POSIX a surviving runner still holds it), a live runner is waited for; afterwards its
     result file settles the request exactly. With no result, the session's reported model and
@@ -561,24 +597,38 @@ class ModelControl:
       if runner_alive(claim, self._clock()):
         return
       model, effort = req.get('desired_model'), req.get('desired_effort')
+      effort_explicit = bool(req.get('effort_explicit', claim.get('effort_explicit', effort is not None)))
+      if 'resolved_effort' in claim:
+        expected_effort = claim['resolved_effort']
+      elif effort_explicit:
+        expected_effort = effort
+      else:
+        expected_effort = _ANY_EFFORT
       result = store.read_json(claim['result_path']) if claim.get('result_path') else None
       if isinstance(result, dict):
         out = result_record(result, model, effort)
         record = {'status': 'applied' if out['ok'] else 'failed', 'error': out['error'], 'model': out['model'],
                   'effort': out['effort']}
       else:
-        record = self._reconcile(model, effort, reported,
-                                 'interrupted: the connector stopped during the switch; it was not repeated')
+        record = self._reconcile(model, expected_effort, reported,
+                                 'interrupted: the connector stopped during the switch; it was not repeated',
+                                 target_id=claim.get('target_id'))
+      if superseded:
+        record = {'status': 'superseded', 'model': model, 'observed_model': reported.get('model'),
+                  'reconciled_status': record['status']}
       self._remember(rid, record)
       self._drop_result(claim)
-    self._finish(client, rid, record)
+    if superseded:
+      self.waiting.discard(rid)
+    else:
+      self._finish(client, rid, record)
 
   def handle_request(self, client, req, busy, reported=None):
     rid = req.get('request_id')
     if not rid:
       return
     done = self.ledger().get(rid)
-    if done:
+    if done and done['status'] != 'queued':
       if done['status'] in ('applied', 'failed'):
         # Recorded already (here or by another controller): resend the result only.
         self._ack(client, rid, done['status'], error=done.get('error'), model=done.get('model'),
@@ -607,7 +657,7 @@ class ModelControl:
       if not gate:
         return                                  # a prompt is being admitted: next check-in
       ledger = self.ledger()
-      if ledger.get(rid) or self._others_applying(ledger, rid):
+      if ledger.get(rid, {}).get('status') not in (None, 'queued') or self._others_applying(ledger, rid):
         return                                  # claimed meanwhile, or another switch came first
       if self._is_busy():
         return                                  # a turn started meanwhile: retry at the next idle
@@ -616,7 +666,12 @@ class ModelControl:
       self.discovered_at = self._clock()
       if _content(catalog) != _content(self.sent):
         self.pending = catalog
-      problem = withdrawn(catalog, model, effort)
+      effort_explicit = bool(req.get('effort_explicit', effort is not None))
+      problem = withdrawn(catalog, model, effort if effort_explicit else None)
+      if not problem and not effort_explicit and effort is not None:
+        entry = next((m for m in (catalog or {}).get('models') or [] if m.get('id') == model), None)
+        if entry and effort not in entry.get('efforts', []):
+          effort = entry.get('default_effort')
       if problem:
         record = {'status': 'failed', 'error': problem, 'model': None, 'effort': None}
         self._remember(rid, record)
@@ -625,15 +680,24 @@ class ModelControl:
         #      any point after this is settled from them, never replayed.
         work = store.hdir(self.handle) / 'switch'
         paths = switch_paths(work, rid)
-        claim = {'status': 'applying', 'model': model, 'effort': effort, 'started_at': self._clock(),
-                 'owner_pid': os.getpid(), 'result_path': paths['result'], 'confirm_path': paths['confirm'],
-                 'hook_pid_path': paths['hook_pid']}
+        claim = {'status': 'applying', 'model': model, 'effort': effort, 'effort_explicit': effort_explicit,
+                 'started_at': self._clock(), 'owner_pid': os.getpid(), 'result_path': paths['result'],
+                 'confirm_path': paths['confirm'], 'hook_pid_path': paths['hook_pid']}
         self._remember(rid, claim)
         def spawned(runner_pid):
           claim['runner_pid'] = runner_pid
           self._remember(rid, claim)           # only once this is on disk may the hook start
+        _unset = object()
+        def remember_target(target_id, resolved_effort=_unset):
+          claim['target_id'] = target_id
+          if resolved_effort is not _unset:
+            claim['resolved_effort'] = resolved_effort
+          self._remember(rid, claim)
+        remember_target._accepts_effort = True
+        extra = ({'on_target': remember_target, 'effort_explicit': effort_explicit}
+                 if self._require_target_id else {})
         result = self._apply(self.cfg, model, effort, request_id=rid, gate=gate, on_spawn=spawned,
-                             work_dir=str(work))
+                             work_dir=str(work), **extra)
         if result.get('unstopped'):
           # Its hook could not be stopped: the claim and its pid record stay, so turn admission and
           # recovery keep waiting for that hook instead of anything being reported now.
@@ -641,7 +705,14 @@ class ModelControl:
           return
         if result.get('interrupted'):
           # The hook was stopped mid-switch: whatever it already changed decides the outcome.
-          record = self._reconcile(model, effort, reported, f"interrupted: {result.get('error')}")
+          if 'resolved_effort' in claim:
+            expected_effort = claim['resolved_effort']
+          elif effort_explicit:
+            expected_effort = effort
+          else:
+            expected_effort = _ANY_EFFORT
+          record = self._reconcile(model, expected_effort, reported, f"interrupted: {result.get('error')}",
+                                   target_id=claim.get('target_id'))
         else:
           record = {'status': 'applied' if result.get('ok') else 'failed', 'error': result.get('error'),
                     'model': result.get('model'), 'effort': result.get('effort')}

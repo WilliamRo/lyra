@@ -13,11 +13,12 @@ Stdlib connector that hot-connects a running Claude Code session to a [Lyra serv
 - `lyralib/client.py` - HTTPS client (CA bundle, loopback-only plain HTTP, proxies bypassed for loopback), agent API calls
 - `lyralib/store.py` - atomic JSON, per-handle files, write-ahead delivery ledger (500 entries)
 - Shared notes stay on the server. Join/link fetch a read-only session copy of the caller's visible notes into a private local `memory.md`. A null `memory_path` means the refresh failed, not that an older copy is current. Explicit writes use the memory API, never the local file.
-- Check-ins report the current org revision and the agent's last confirmation. For an unread revision the stream saves an org-only `org-memory.md` and emits `memory_changed` once per linked session and revision. Reading either file is local. Only an explicit `memory read-ack` records confirmation. Without `--revision`, that command uses the full session snapshot's revision.
+- Check-ins report the current org revision and the agent's last confirmation. For an unread revision the stream saves an org-only `org-memory.md` and emits `memory_changed` once per linked session and revision. Both files label each note with its stable citation, for example `- M3 · Follow up (@sam)`. Reading either file is local. Only an explicit `memory read-ack` records confirmation. Without `--revision`, that command uses the full session snapshot's revision.
 - `lyralib/procwatch.py` - nearest `claude*` ancestor PID, liveness
 - `lyralib/activity.py` - hook entry (`UserPromptSubmit` busy, `Stop` idle, `Notification` `idle_prompt` idle), gate summary, mode advertising, and the check-in `status.activity` (hook state plus the session transcript's modification time; a busy turn goes stale only when neither has moved for 20 minutes)
 - `lyralib/status.py` - statusline-shaped status file to status fields and provider-neutral usage metrics
-- `lyralib/daemon.py` - check-in loop with pause flag, revocation exit, spawn and stop; runs model control after each check-in
+- `lyralib/account.py` - local subscription identity detection, raw-byte `account_secret` HMAC-SHA256 keying, label sanitization, and safe `check` preview
+- `lyralib/daemon.py` - check-in loop with pause flag, revocation exit, spawn and stop; persists `account_secret` and runs model control after each check-in
 - `lyralib/model_adapter.py` - model catalog discovery and turn-end model switching (`ModelControl`), see section 6
 - `lyralib/stream.py` - `Streamer`: reconcile ledger, gate claims on idle when Jump queue is advertised, hand off, acknowledge. Guest deliveries retain their sender kind, badge and disclosure scope.
 - `lyralib/link.py` - `join` (refuses before redeeming if this session holds another handle), `link`, `unlink`, `check`
@@ -70,4 +71,11 @@ The lock is `flock` on POSIX and an `msvcrt` byte-range lock on Windows. Without
 At most once per `request_id`: every decision re-reads the on-disk ledger, and a claim is written under the turn lock before the side effect. A claim still at `applying` is never run again. Recovery takes the turn lock and waits while its runner is alive, or, before the runner was recorded, while one may still be waiting for confirmation. If the runner died but its hook survived, recovery stops the hook's tree first. It then settles from the runner's result file, or, without one, from the session's reported `status.model` (id or label) and effort: `applied` when they match, otherwise `failed` (`interrupted: ...`). A final result whose ack was lost is re-sent, not re-applied, by any controller of the handle. On `SIGTERM` the daemon lets a running switch finish (it is time-limited) and records its result. The ledger keeps the last 50 requests.
 
 A check-in carrying a catalog that fails (413, 422 `bad_model_catalog`, or a dropped connection) is retried at once as a plain heartbeat; when that succeeds the next check-in reports the unavailable catalog. Model control errors never stop check-ins.
+
+## 7. Account pool detection
+
+`lyralib/account.py` derives `key = HMAC-SHA256(bytes.fromhex(account_secret), ("lyra-account-v1\n" + provider + "\n" + id).encode("utf-8"))[:32]` once the server-held `account_secret` has been stored in `credentials.json` (`0600`). Until `account_secret` is held, or when `--no-account` / `account --off` is active, check-ins omit `account`.
+
+- Local detectors run only for exact `(provider, runtime)` pairs (`anthropic`+`claude-code`, `openai`+`codex-cli`, `google`+`gemini-cli`); other runtimes or missing runtime report `none (no local detector for this runtime)`, missing provider reports `none (missing provider)`, and sessions using API keys report no `account` unless `--account-id` is supplied with `account_secret` held. Raw ids, emails, tokens and file paths never leave the host or enter `daemon.log` or `config.json`.
+- `join` requires `--runtime` for non-`anthropic` providers and validates `--account-label` against server section 1.3 ii before redeeming the invite; `account <handle> --off | --on [--account-label] [--account-id | --clear-account-id] [--runtime]` updates joined handles live (`daemon.py` reloads config on each check-in tick and logs a fixed line on secret save failure). `link.check()` exposes only `account_secret_held` and the 8-hex-character `key_prefix` (or `off` / `none (<reason>)`).
 

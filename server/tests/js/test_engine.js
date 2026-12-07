@@ -8,6 +8,7 @@
   var L = g.LyraLifecycle;
   var B = g.LyraBrand;
   var LB = g.LyraBoard;
+  var TL = g.LyraTaskTimeline;
 
   function types(blocks) { return blocks.map(function (b) { return b.type; }); }
   function inl(s) { return M.parseInline(s); }
@@ -53,6 +54,18 @@
     assert.eq(t.rows[0][1][0].v, 'a|b');
     assert.eq(flat(t.rows[0][2]), '|');
     assert.eq(t.rows[1].length, 3, 'short rows are padded');
+  });
+
+  test('markdown: table breaks are inline tokens with a narrow HTML allow-list', function () {
+    var literal = '<b>bold</b> <script>text</script> <img alt="<br>" src=x> <br class=x> </br>';
+    var t = M.parse('| a<BR>b | literal |\n| --- | --- |\n' +
+      '| x<br>y<br/>z<br />w **p<Br>q** | `<br>` \\<br> ' + literal + ' |')[0];
+    assert.eq(flat(t.head[0]), 'a\\nb');
+    assert.eq(flat(t.rows[0][0]), 'x\\ny\\nz\\nw <strong>p\\nq</strong>');
+    assert.eq(t.rows[0][1][0].t, 'code');
+    assert.eq(t.rows[0][1][0].v, '<br>');
+    assert.deep(t.rows[0][1].slice(1), [{ t: 'text', v: ' <br> ' + literal }]);
+    assert.deep(inl('outside<br>table'), [{ t: 'text', v: 'outside<br>table' }]);
   });
 
   test('markdown: lists, nesting, ordered start and task items', function () {
@@ -241,7 +254,24 @@
     assert.eq(d.theme, null); assert.eq(d.sidebarCollapsed, false); assert.eq(d.sidebarWidth, S.SIDEBAR.min);
     assert.eq(d.notify, false);
     assert.eq(S.sanitizeView({}).sidebarWidth, S.SIDEBAR.initial);
+    assert.eq(S.sanitizeView({}).convListWidth, 290);
+    assert.eq(S.sanitizeView({convListWidth: 999}).convListWidth, 440);
+    assert.eq(S.sanitizeView({convListWidth: 0}).convListWidth, 240);
+    assert.deep(S.PROJ_LIST, { min: 240, max: 440, initial: 300 });
+    assert.eq(S.sanitizeView({}).projectListWidth, 300);
+    assert.eq(S.sanitizeView({projectListWidth: 999}).projectListWidth, 440);
+    assert.eq(S.sanitizeView({projectListWidth: 0}).projectListWidth, 240);
+    assert.eq(S.sanitizeView({projectListWidth: 365.4}).projectListWidth, 365);
+    assert.eq(S.sanitizeView({}).revokedExpanded, false);
+    assert.eq(S.sanitizeView({revokedExpanded: true}).revokedExpanded, true);
+    assert.eq(S.sanitizeView({taskStatusFilter: 'planning'}).taskStatusFilter, 'planning');
     assert.eq(S.sanitizeView({ taskStatusFilter: 'cancelled' }).taskStatusFilter, 'cancelled');
+    var view = {activeProjectId: 3, taskStatusFilter: 'done', taskPage: {project: 3, filter: 'done', page: 2}};
+    assert.deep(S.sanitizeView(view).taskPage, view.taskPage);
+    [null, {project: 9, filter: 'done', page: 2}, {project: 3, filter: 'bad', page: 2},
+      {project: 3, filter: 'done', page: -1}].forEach(function (bad) {
+      assert.eq(S.sanitizeView(Object.assign({}, view, {taskPage: bad})).taskPage, null);
+    });
   });
 
   test('store: group unread modes survive reload and ignore stale or invalid overrides', function () {
@@ -316,13 +346,24 @@
   test('brand: provider keys, aliases and names', function () {
     assert.eq(B.key('Anthropic'), 'anthropic');
     assert.eq(B.key('kimi'), 'moonshot');
+    ['xai', 'grok'].forEach(function (key) {
+      assert.eq(B.key(key), 'xai');
+      assert.eq(B.providerName(key), 'xAI');
+    });
+    ['google', 'agy', 'antigravity'].forEach(function (key) {
+      assert.eq(B.key(key), 'google');
+      assert.eq(B.providerName(key), 'Google');
+    });
     assert.eq(B.key('codex'), 'openai');
+    ['qwen', 'qwen-code', 'qwen4', 'tongyi', 'alibaba-qwen'].forEach(function (key) {
+      assert.eq(B.key(key), 'qwen');
+      assert.eq(B.providerName(key), 'Qwen');
+    });
     assert.eq(B.key(''), 'other');
     assert.eq(B.providerName('openai'), 'OpenAI');
-    assert.eq(B.providerName('google'), 'Google');
     assert.eq(B.providerName('deepseek'), 'DeepSeek');
     assert.eq(B.providerName('acme'), 'Acme');
-    assert.deep(B.PROVIDERS, ['anthropic', 'openai', 'google', 'gemini', 'moonshot']);
+    assert.deep(B.PROVIDERS, ['anthropic', 'openai', 'google', 'gemini', 'meta', 'moonshot', 'deepseek', 'xai', 'qwen']);
   });
 
   test('avatar: Feishu image avatars use safe paths only', function () {
@@ -409,6 +450,22 @@
       usage: { metrics: [{ name: 'Weekly window', remaining_pct: 8 }] },
     }), { remaining: 8, group: null });
     assert.eq(LB.quotaLowInfo({ usage: { metrics: [] } }), null);
+    var localPool = {
+      pool_kind: 'local',
+      local_info: { model: 'Qwen4-35B-A3B', quant: 'UD-Q4_K_XL', vram_used_gb: 31.5, vram_total_gb: 31.8 },
+      usage: { metrics: [{ name: '5-hour window', remaining_pct: 1 }] },
+    };
+    assert.eq(LB.isLocalPool(localPool), true);
+    assert.eq(LB.isLocalPool({ pool_kind: 'cloud' }), false);
+    assert.eq(LB.quotaBars(localPool).length, 0, 'local pools never render cloud quota bars');
+    assert.eq(LB.quotaLevels(localPool).length, 0, 'local pools have no quota levels');
+    assert.eq(LB.quotaLowInfo(localPool), null, 'local pools never trigger low quota alerts');
+    assert.eq(LB.providerPoolCountText([localPool], 1), '1 local, 1 online');
+    assert.eq(LB.providerPoolCountText([localPool, localPool], 3), '2 local, 3 online');
+    assert.eq(LB.providerPoolCountText([{ pool_kind: 'cloud' }, localPool], 2), '1 account · 1 local, 2 online');
+    assert.eq(LB.providerPoolCountText([{ pool_kind: 'cloud' }, { pool_kind: 'cloud' }, localPool], 4), '2 accounts · 1 local, 4 online');
+    assert.eq(LB.providerPoolCountText([{ pool_kind: 'cloud' }], 1), '1 account, 1 online');
+    assert.eq(LB.providerPoolCountText([], 0), '0 accounts, 0 online');
   });
 
   test('board: conversation groups, hidden DMs, agent DM paging and owner-only unread', function () {
@@ -434,6 +491,17 @@
     assert.deep(LB.teamDmsWith(convs, 22).map(function (c) { return c.id; }), [12]);
     assert.eq(LB.teamDmsWith(convs, 7).length, 7);
     assert.deep(LB.paginate([1, 2, 3], 0, 5), { items: [1, 2, 3], page: 1, pages: 1 });
+  });
+
+  test('board: task page slots keep both ends and seven positions', function () {
+    var tasks = Array.from({length: 101}, function (_, i) { return i + 1; });
+    assert.deep(LB.paginate(tasks, 12, 10), {items: [101], page: 11, pages: 11});
+    assert.deep(LB.pagerSlots(1, 1), [1]);
+    assert.deep(LB.pagerSlots(3, 7), [1, 2, 3, 4, 5, 6, 7]);
+    assert.deep(LB.pagerSlots(5, 8), [1, 0, 4, 5, 6, 7, 8]);
+    [1, 4].forEach(function (page) { assert.deep(LB.pagerSlots(page, 11), [1, 2, 3, 4, 5, 0, 11]); });
+    [5, 6, 7].forEach(function (page) { assert.deep(LB.pagerSlots(page, 11), [1, 0, page - 1, page, page + 1, 0, 11]); });
+    [8, 11].forEach(function (page) { assert.deep(LB.pagerSlots(page, 11), [1, 0, 7, 8, 9, 10, 11]); });
   });
 
   test('board: attachment references and the 10 MB cap', function () {
@@ -495,12 +563,18 @@
     assert.eq(L.replied(sent, [sent, { id: 11, conversation_id: 1, sender: { id: 2 } }]), true);
     assert.eq(L.replied(sent, [sent, { id: 12, conversation_id: 1, sender: { id: 1 }, reply_to: { id: 10 } }]), true);
     assert.eq(L.replied(sent, [{ id: 9, conversation_id: 1, sender: { id: 2 } }, sent]), false);
+    assert.eq(L.replied(Object.assign({}, sent, { reactions: [{ by: 1, emoji: '👍' }] }), [sent]), false);
+    assert.eq(L.replied(Object.assign({}, sent, { recipient: { id: 1 }, reactions: [{ by: 1, emoji: '👍' }] }), [sent]), false);
+    assert.eq(L.replied(Object.assign({}, sent, { reactions: [{ by: 2, emoji: '👍' }] }), [sent]), true);
     var c = L.cleanProgress({ phase: 'working', summary: 's', bullets: [{ text: 'x', status: 'weird' }, { text: '' }, 3] });
     assert.deep(c.bullets, [{ text: 'x', status: 'pending' }]);
     assert.eq(L.cleanProgress({ phase: 'hacking' }), null);
   });
 
   test('lifecycle: server progress (bullet state, stale flag)', function () {
+    var command = 'git diff -- ' + 'directory/'.repeat(17) + 'report.html';
+    var longRow = L.cleanProgress({phase:'working', bullets:[{state:'active', tag:'git', text:command}]}).bullets[0];
+    assert.deep(longRow, {text:command, status:'active', tag:'git'});
     var p = L.cleanProgress({ phase: 'working', summary: 'Auditing', updated_at: 1000, stale: true,
                               bullets: [{ text: 'a', state: 'done' }, { text: 'b', state: 'active' }, { text: 'c', state: 'pending' }] });
     assert.deep(p.bullets.map(function (b) { return b.status; }), ['done', 'active', 'pending']);
@@ -516,6 +590,90 @@
     var fresh = L.live(Object.assign({}, m, { progress: { phase: 'thinking', updated_at: 1290 } }), { now: 1300 });
     assert.ok(!fresh.stale, 'fresh progress is not stale');
     assert.eq(fresh.label, 'Thinking');
+  });
+
+  test('lifecycle: summary mode preference, restricted localStorage fallback, and client summary mapper (Task #170)', function () {
+    var origDesc = Object.getOwnPropertyDescriptor(g, 'localStorage');
+    try {
+      // Restricted environment: throwing localStorage getter must fall back cleanly to in-memory mode.
+      Object.defineProperty(g, 'localStorage', {
+        configurable: true,
+        get: function () { throw new Error('SecurityError'); },
+      });
+      assert.eq(L.setProgressMode('detail'), 'detail');
+      assert.eq(L.getProgressMode(), 'detail');
+      assert.eq(L.setProgressMode('summary'), 'summary');
+      assert.eq(L.getProgressMode(), 'summary');
+      assert.eq(L.setProgressMode('weird'), 'detail');
+      assert.eq(L.getProgressMode(), 'detail');
+    } finally {
+      if (origDesc) Object.defineProperty(g, 'localStorage', origDesc);
+      else delete g.localStorage;
+    }
+
+    assert.eq(L.hasRichBullets([]), false);
+    assert.eq(L.hasRichBullets([
+      { text: 'Read a file \u00d72', status: 'done' },
+      { text: 'Used a tool', status: 'active' },
+      { text: 'Ran a command (failed)', status: 'done' },
+    ]), false, 'coarse-only guest/shared bullets stay non-toggleable');
+    assert.eq(L.hasRichBullets([{ text: 'Read a file', status: 'done', tag: 'read' }]), true);
+    assert.eq(L.hasRichBullets([{ text: 'github / list_prs \u2014 repo=lyra', status: 'active' }]), true);
+
+    var rich = [
+      { tag: 'read', status: 'done', text: '/workspace/a/server/static/app.js' },
+      { tag: 'read', status: 'done', text: '/workspace/b/server/static/app.js' },
+      { tag: 'read', status: 'done', text: 'Read a file' },
+      { tag: 'edit', status: 'done', text: 'C:\\repo\\static\\lifecycle.js' },
+      { tag: 'edit', status: 'done', text: '<outside workspace>' },
+      { tag: 'delete', status: 'done', text: '/tmp/old.log' },
+      { tag: 'move', status: 'done', text: '/tmp/old.js \u2192 /tmp/new.js' },
+      { tag: 'search', status: 'done', text: 'MODE_KEY \u2014 /workspace/server/static' },
+      { tag: 'search', status: 'done', text: 'lyra dark mode contrast' },
+      { tag: 'fetch', status: 'done', text: 'https://lyra.example/docs/progress' },
+      { tag: 'Get-Date', status: 'done', text: 'Get-Date -Format o' },
+      { tag: 'git', status: 'done', text: 'git status' },
+      { tag: 'git', status: 'done', text: 'git diff --check' },
+      { tag: 'python3', status: 'done', text: 'python3 -m unittest \u00d72' },
+      { tag: 'pytest', status: 'done', text: 'pytest -q server/tests (failed)' },
+      { tag: 'execute', status: 'done', text: 'ls -la /workspace' },
+      { tag: 'bash', status: 'done', text: 'Permission denied (read_only)' },
+      { status: 'done', text: 'github / list_prs \u2014 state=open' },
+      { status: 'active', text: 'MCP server inspection without delimiter' },
+    ];
+    assert.deep(L.summarizeBullets(rich), [
+      { text: 'Read app.js \u00d72', status: 'done' },
+      { text: 'Read a file', status: 'done' },
+      { text: 'Edited lifecycle.js', status: 'done' },
+      { text: 'Edited a file', status: 'done' },
+      { text: 'Deleted old.log', status: 'done' },
+      { text: 'Moved new.js', status: 'done' },
+      { text: 'Searched files', status: 'done' },
+      { text: 'Searched the web', status: 'done' },
+      { text: 'Fetched a page', status: 'done' },
+      { text: 'Ran Get-Date', status: 'done' },
+      { text: 'Ran git \u00d72', status: 'done' },
+      { text: 'Ran python3 \u00d72', status: 'done' },
+      { text: 'Ran pytest (failed)', status: 'done' },
+      { text: 'Ran a command', status: 'done' },
+      { text: 'Permission denied', status: 'done' },
+      { text: 'github / list_prs', status: 'done' },
+      { text: 'MCP server inspection without delimiter', status: 'active' },
+    ]);
+
+    var denied = [
+      { tag: 'edit', status: 'done', text: 'Permission denied (read-only)' },
+      { tag: 'delete', status: 'done', text: 'Permission denied (read-only)' },
+      { tag: 'execute', status: 'done', text: 'Permission denied (workspace-only)' },
+      { tag: 'search', status: 'done', text: 'Permission denied (no-tools)' },
+      { tag: 'read', status: 'done', text: 'Permission denied (no-tools)' },
+      { tag: 'move', status: 'done', text: 'Permission denied (read-only)' },
+      { tag: 'fetch', status: 'done', text: 'Permission denied (no-tools)' },
+    ];
+    denied.forEach(function (d) {
+      assert.eq(L.summarizeBullet(d).text, 'Permission denied', d.tag + ': denied stays Permission denied');
+    });
+    assert.deep(L.summarizeBullets(denied), [{ text: 'Permission denied \u00d77', status: 'done' }]);
   });
 
   // ---------------------------------------------------------------------------
@@ -612,6 +770,85 @@
     });
   });
 
+  test('only permitted historical replies close cards at the inclusive reply boundary', function () {
+    var spec = M.parseQuestions(JSON.stringify({title: 'Split', questions: [{label: 'Which?'}]}));
+    var card = {id: 8}, owner = {kind: 'owner', id: 1};
+    var reply = {id: 12, reply_to: card, body: 'Discussed offline.', sender: owner};
+    function match(cutoff) { return LB.firstQuestionReply(card, [reply], 1, spec, M.readQuestionReply, 1, cutoff); }
+    assert.eq(match(null), null);
+    assert.eq(match(11), null);
+    assert.eq(match(12).shown.state, 'replied');
+    reply.sender = {kind: 'agent', id: 4};
+    assert.eq(match(12), null);
+    reply.sender = owner;
+    reply.closed_card_indices = [0];
+    assert.eq(match(12), null);
+    reply.closed_card_indices = [1];
+    reply.body = '**Answers: Split**\n- **Which?** Left';
+    assert.eq(match(12).shown.state, 'answered');
+    reply.body = '**Deferred: Split**\nNeed a figure';
+    assert.eq(match(11).shown.state, 'deferred');
+  });
+
+  test('question cards: cancelled replies do not count in readAnswers or firstQuestionReply (Task #87)', function () {
+    var spec = M.parseQuestions(JSON.stringify({title: 'Reopen', questions: [{label: 'Which?'}]}));
+    var owner = {kind: 'owner', id: 1};
+    var card = {id: 20, question_replies: {'0': {id: 21, state: 'cancelled', reply_to: {id: 20},
+      sender: owner, body: '**Answers: Reopen**\n- **Which?** Cancelled cached'}}};
+    var cancelledAnswer = {id: 21, state: 'cancelled', reply_to: card, sender: owner,
+      body: '**Answers: Reopen**\n- **Which?** First'};
+    var cancelledDefer = {id: 22, state: 'cancelled', reply_to: card, sender: owner,
+      body: '**Deferred: Reopen**\nHold on'};
+    var validAnswer = {id: 23, state: 'waiting', reply_to: card, sender: owner,
+      body: '**Answers: Reopen**\n- **Which?** Final'};
+    assert.eq(LB.firstQuestionReply(card, [cancelledAnswer, cancelledDefer], 1, spec, M.readQuestionReply, 0, 25), null);
+    assert.eq(LB.questionsAnswered(card, [cancelledAnswer], 1, spec, M.readAnswers), false);
+    assert.eq(LB.questionsAnswered(card, [cancelledAnswer, cancelledDefer], 1, spec, M.readQuestionReply), false);
+    var picked = LB.firstQuestionReply(card, [cancelledAnswer, cancelledDefer, validAnswer], 1, spec, M.readQuestionReply, 0);
+    assert.eq(picked.reply.id, 23);
+    assert.eq(picked.shown.state, 'answered');
+  });
+
+  test('question cards: long options keep distinct suffixes and round-trip through defaults', function () {
+    var prefix = 'a'.repeat(120);
+    var first = prefix + 'A';
+    var second = prefix + 'B';
+    var limit = 'b'.repeat(299) + String.fromCodePoint(0x1f600);
+    var spec = M.parseQuestions(JSON.stringify({ questions: [
+      { id: 'one', label: 'Pick', type: 'choice', options: [first, second], 'default': second },
+      { id: 'many', label: 'Choose', type: 'multi', options: [prefix, limit, limit + 'z'], 'default': [prefix, limit + 'z'] }
+    ] }));
+    assert.deep(spec.questions[0].options, [first, second]);
+    assert.deep(spec.questions[1].options, [prefix, limit]);
+    var answers = M.initialAnswers(spec);
+    assert.deep(answers.one.picks, [second]);
+    assert.deep(answers.many.picks, [prefix, limit]);
+    assert.deep(M.readAnswers(spec, M.formatAnswers(spec, answers)), { one: second, many: prefix + ', ' + limit });
+  });
+
+  test('question cards: a clipped space still matches both scalar and array defaults', function () {
+    var raw = 'word '.repeat(59) + 'last X';
+    var expected = raw.slice(0, 300);
+    var spec = M.parseQuestions(JSON.stringify({ questions: [
+      { id: 'one', label: 'One', type: 'choice', options: [raw], 'default': raw, required: true },
+      { id: 'many', label: 'Many', type: 'multi', options: [raw], 'default': [raw], required: true }
+    ] }));
+    var answers = M.initialAnswers(spec);
+    assert.deep(answers.one.picks, [expected]);
+    assert.deep(answers.many.picks, [expected]);
+    assert.deep(M.validateAnswers(spec, answers), []);
+  });
+
+  test('question cards: Other keeps the whole emoji at character 200', function () {
+    var expected = 'a'.repeat(199) + String.fromCodePoint(0x1f600);
+    var spec = M.parseQuestions(JSON.stringify({ questions: [
+      { id: 'note', label: 'Note', type: 'choice', allow_other: true, 'default': expected + 'X' }
+    ] }));
+    var answers = M.initialAnswers(spec);
+    assert.eq(answers.note.other, expected);
+    assert.eq(M.formatAnswers(spec, answers), '**Answers**\n- **Note:** ' + expected);
+  });
+
   test('question cards: defaults, answer text, validation', function () {
     var s = M.parseQuestions(JSON.stringify({ questions: [
       { id: 'a', label: 'Pick', type: 'choice', options: ['X', 'Y'], 'default': 'Y', required: true },
@@ -694,6 +931,10 @@
   test('board: @mentions follow the server rule; the query, candidates and insertion', function () {
     assert.deep(LB.extractMentions('@Gem and @dario, mail a@b.example, x.@no, @dario again, -@no, @ok_1-x.'), ['gem', 'dario', 'ok_1-x']);
     assert.deep(LB.extractMentions('(@kimi) @-no'), ['kimi']);
+    assert.deep(LB.extractMentions('@Gem ``@a ` @b``\n   > ``` @c\n> @d\n   ~~~~\n~~~\n@e\n~~~~~\n@F'), ['gem', 'f']);
+    assert.deep(LB.extractMentions('unclosed ` @a, then ``@b`` @c'), ['a', 'c']);
+    assert.deep(LB.extractMentions('a `soft\n@b` @c'), ['c']);
+    assert.deep(LB.extractMentions('| col |\n| --- |\n| `literal |\n| @a` |\n> @b |'), ['a']);
     assert.deep(LB.mentionQuery('Hi @da', 6), { start: 3, end: 6, query: 'da' });
     assert.deep(LB.mentionQuery('@', 1), { start: 0, end: 1, query: '' });
     assert.deep(LB.mentionQuery('Hi @dario now', 5), { start: 3, end: 9, query: 'd' }, 'a caret inside a handle replaces it all');
@@ -733,6 +974,14 @@
     var ownerMember = { id: 9, kind: 'owner', handle: 'owner', display_name: 'Owner' };
     assert.deep(LB.mentionCandidates(loadMembers.concat([ownerMember]), '', null, { agentById: function (id) { return loadMap[id]; } }).map(function (p) { return p.handle; }),
       ['gamma', 'owner', 'beta', 'alpha', 'delta'], 'mentionCandidates keeps non-agents neutral rather than sinking behind busy agents');
+  });
+
+  test('board: owner composer routes the shared Markdown examples', function () {
+    var members = [{ id: 1, kind: 'agent', handle: 'writer' }, { id: 2, kind: 'agent', handle: 'reader' }];
+    MENTION_ROUTING_CASES.forEach(function (c) {
+      var route = LB.groupRoute(c.body, members, 1);
+      assert.deep(route.targets.map(function (t) { return t.handle; }), c.composer, c.name);
+    });
   });
 
   test('board: group routing mirrors the server (mentions, else the leader, never non-members)', function () {
@@ -820,6 +1069,9 @@
     assert.eq(S.sanitizeView({}).senateTab, 'governance');
     assert.eq(S.sanitizeView({ senateTab: 'servers' }).senateTab, 'servers');
     assert.eq(S.sanitizeView({ senateTab: 'admin' }).senateTab, 'governance');
+    assert.eq(S.sanitizeView({}).convTab, 'dm');
+    assert.eq(S.sanitizeView({ convTab: 'group' }).convTab, 'group');
+    assert.eq(S.sanitizeView({ convTab: 'bogus' }).convTab, 'dm');
     assert.deep(S.sanitizeView({ collapsedConvGroups: ['group', 'team', 'x'] }).collapsedConvGroups, ['group', 'team']);
     assert.ok(S.CONV_GROUPS.indexOf('group') !== -1);
   });
@@ -880,6 +1132,108 @@
     assert.deep(M.messageRefs('@task #3'), [3]);
     assert.deep(M.messageRefs('@qa-task #3'), [3]);
     assert.deep(M.messageRefs('ping @dario Task #4 and @task #5'), [5]);
+
+    // Task #142: natural-language task-run continuation ("Task #N", "Tasks #N", CJK task head) and counter-examples.
+    function refsOf(src) {
+      var out = [];
+      (function walk(toks) {
+        (toks || []).forEach(function (t) {
+          if (t.t === 'taskref' || t.t === 'ref') out.push(t.t + ':' + t.id + ':' + t.v);
+          else if (t.children) walk(t.children);
+        });
+      })(M.parse(src)[0].children);
+      return out;
+    }
+    assert.deep(refsOf('Task #139 / #140'), ['taskref:139:Task #139', 'taskref:140:#140']);
+    assert.deep(refsOf('Task #139/#140'), ['taskref:139:Task #139', 'taskref:140:#140']);
+    assert.deep(refsOf('Tasks #131, #132, and #133'), [
+      'taskref:131:Tasks #131', 'taskref:132:#132', 'taskref:133:#133',
+    ]);
+    assert.deep(refsOf('Tasks #131\u2013#134'), ['taskref:131:Tasks #131', 'taskref:134:#134'], 'range endpoints only');
+    assert.deep(refsOf('Task #131-#134 and #135 + #136 ~ #137 & #138 or #139'), [
+      'taskref:131:Task #131', 'taskref:134:#134', 'taskref:135:#135',
+      'taskref:136:#136', 'taskref:137:#137', 'taskref:138:#138', 'taskref:139:#139',
+    ]);
+    assert.deep(refsOf('\u4efb\u52a1 #139\u3001#140'), ['taskref:139:\u4efb\u52a1 #139', 'taskref:140:#140']);
+    assert.deep(refsOf('\u4efb\u52a1 #139 \u548c #140'), ['taskref:139:\u4efb\u52a1 #139', 'taskref:140:#140']);
+    assert.deep(refsOf('\u5b8c\u6210\u4efb\u52a1#139\u4e0e#140\u6216#141\u53ca#142'), [
+      'taskref:139:\u4efb\u52a1#139', 'taskref:140:#140', 'taskref:141:#141', 'taskref:142:#142',
+    ]);
+    assert.deep(refsOf('Task #139 fixes #5705'), ['taskref:139:Task #139', 'ref:5705:#5705']);
+    assert.deep(refsOf('\u6309\u5f53\u524d #5705 \u4ee3\u7801\u5b9e\u73b0'), ['ref:5705:#5705']);
+    assert.deep(refsOf('Task #139. #5705; #5706 (#5707)'), [
+      'taskref:139:Task #139', 'ref:5705:#5705', 'ref:5706:#5706', 'ref:5707:#5707',
+    ], 'clause punctuation stops the task run');
+    // CR fixes: full-line match (no 32-char slice split) and horizontal Unicode whitespace (\u3000, \u00a0).
+    var pad27 = '                           ';
+    assert.deep(refsOf('Tasks #1,' + pad27 + '#123456'), [
+      'taskref:1:Tasks #1', 'taskref:123456:#123456',
+    ], 'long horizontal spacing never truncates a 6-digit task ID');
+    assert.deep(refsOf('Tasks #1,' + pad27 + '#1234567'), [
+      'taskref:1:Tasks #1',
+    ], '7-digit id stays plain text even after long spacing');
+    assert.deep(refsOf('Tasks' + pad27 + '#123456'), [
+      'taskref:123456:Tasks' + pad27 + '#123456',
+    ], 'long spacing in task head preserves full 6-digit ID');
+    assert.deep(refsOf('\u4efb\u52a1\u3000#12\u3001#13'), [
+      'taskref:12:\u4efb\u52a1\u3000#12', 'taskref:13:#13',
+    ], 'ideographic space in CJK task head');
+    assert.deep(refsOf('Task\u00a0#12\u3000/\u3000#13'), [
+      'taskref:12:Task\u00a0#12', 'taskref:13:#13',
+    ], 'NBSP and ideographic spaces around connector');
+    assert.deep(M.messageRefs('Task #139\n#5705'), [5705], 'newline stops a task run');
+    assert.deep(M.messageRefs('Task #139 / #140 fixes #5705; \u4efb\u52a1 #141\u3001#142'), [5705]);
+
+    // Task #167: Project #N / Projects #N / CJK project head (\u9879\u76ee) + Conv/Conversation/Chat/\u4f1a\u8bdd guard.
+    function allRefsOf(src) {
+      var out = [];
+      (function walk(toks) {
+        (toks || []).forEach(function (t) {
+          if (t.t === 'projectref' || t.t === 'taskref' || t.t === 'ref') out.push(t.t + ':' + t.id + ':' + t.v);
+          else if (t.children) walk(t.children);
+        });
+      })(M.parse(src)[0].children);
+      return out;
+    }
+    assert.deep(allRefsOf('Project #1'), ['projectref:1:Project #1']);
+    assert.deep(allRefsOf('project #2 and Projects #3, #4 and #5'), [
+      'projectref:2:project #2', 'projectref:3:Projects #3', 'projectref:4:#4', 'projectref:5:#5',
+    ]);
+    assert.deep(allRefsOf('Projects #1/#2, #3\u2013#4'), [
+      'projectref:1:Projects #1', 'projectref:2:#2', 'projectref:3:#3', 'projectref:4:#4',
+    ]);
+    assert.deep(allRefsOf('\u9879\u76ee #1\u3001#2 \u548c #3'), [
+      'projectref:1:\u9879\u76ee #1', 'projectref:2:#2', 'projectref:3:#3',
+    ]);
+    assert.deep(allRefsOf('\u67e5\u770b\u9879\u76ee#1\u3001#2'), [
+      'projectref:1:\u9879\u76ee#1', 'projectref:2:#2',
+    ]);
+    assert.deep(allRefsOf('\u9879\u76ee\u3000#12\u3001#13'), [
+      'projectref:12:\u9879\u76ee\u3000#12', 'projectref:13:#13',
+    ], 'ideographic space in CJK project head');
+    assert.deep(allRefsOf('Project #1 fixes #5705'), ['projectref:1:Project #1', 'ref:5705:#5705']);
+    assert.deep(M.messageRefs('Project #1\n#5705'), [5705], 'newline stops a project run');
+    // Boundary exclusions keep @handles and compound words out of projectref.
+    assert.deep(allRefsOf('@project #3'), ['ref:3:#3']);
+    assert.deep(allRefsOf('my-project #4'), ['ref:4:#4']);
+    assert.deep(allRefsOf('subproject #5'), ['ref:5:#5']);
+    assert.deep(allRefsOf('foo.project #6'), ['ref:6:#6']);
+    assert.deep(allRefsOf('Project #1234567'), [], '7-digit project ID stays plain text');
+    // Conv / Conversation / Chat / CJK session head (\u4f1a\u8bdd) guard: stays plain text, never a message ref.
+    assert.deep(allRefsOf('Conv #10'), []);
+    assert.deep(allRefsOf('Convs #10, #11 and #12'), []);
+    assert.deep(allRefsOf('Conversation #333 / #334'), []);
+    assert.deep(allRefsOf('Chat #5, #6'), []);
+    assert.deep(allRefsOf('\u4f1a\u8bdd #10\u3001#11 \u548c #12'), []);
+    assert.deep(allRefsOf('\u4f1a\u8bdd#10'), []);
+    assert.deep(allRefsOf('Conv #10 see #5705'), ['ref:5705:#5705']);
+    assert.deep(allRefsOf('@conv #10'), ['ref:10:#10']);
+    assert.deep(allRefsOf('my-chat #5'), ['ref:5:#5']);
+    // messageRefs() strictly excludes projectref, taskref, guarded conv refs, code, links, and headings.
+    assert.deep(
+      M.messageRefs('Project #1 / #2; \u9879\u76ee #3; Conv #10, #11; Conversation #333; Chat #5; \u4f1a\u8bdd #12; see #42 and `Project #9` [Project #8](https://example.com)'),
+      [42]
+    );
   });
 
   test('board: windowed transcripts merge, page and keep the reader in place', function () {
@@ -979,7 +1333,7 @@
         { id: 1, status: 'in_progress', conversation_id: 2 }, { id: 2, status: 'blocked', conversation_id: 3 },
         { id: 3, status: 'done', conversation_id: 4 }] },
       { id: 101, status: 'active', conversation_id: 5, tasks: [{ id: 4, status: 'cancelled', conversation_id: 6 }].concat(
-        [20, 21, 22, 23, 24, 25, 26].map(function (c, j) { return { id: 10 + j, status: j % 2 ? 'open' : 'in_review', conversation_id: c }; })) },
+        [20, 21, 22, 23, 24, 25, 26].map(function (c, j) { return { id: 10 + j, status: j % 2 ? 'planning' : 'in_review', conversation_id: c }; })) },
       { id: 102, status: 'paused', conversation_id: 7, tasks: [{ id: 5, status: 'open', conversation_id: 8 }] }];
     var t = LB.projectTree(convs, projects, {});
     var pending = LB.projectTree(convs.map(function (conv) {
@@ -996,12 +1350,24 @@
     assert.eq(p1.total, 2);
     assert.eq(p1.unread, 0, 'ordinary task messages follow the global mentions-only default');
     assert.eq(LB.projectTree(convs, projects, { view: { groupNotificationOverrides: { 2: 'all' } } }).nodes[0].unread, 2);
+    var sharedChats = convs.filter(c => c.id >= 20).map(c => ({ ...c, open_questions: c.id === 20 ? 1 : 0 }));
+    var sharedProject = { ...projects[1], access: 'task', conversation_id: null,
+      tasks: projects[1].tasks.filter(task => task.conversation_id >= 20) };
+    var guestPage = page => LB.projectTree(sharedChats, [sharedProject], { taskPages: { 101: page } }).nodes[0];
+    assert.deep(guestPage(1).tasks.map(c => c.id), [20, 26, 25, 24, 23], 'shared tasks with an open question come first');
+    assert.deep(guestPage(2).tasks.map(c => c.id), [22, 21], 'remaining grants stay in most-recent order');
     var p2 = t.nodes[1];
     assert.deep(p2.tasks.map(function (c) { return c.id; }), [26, 25, 24, 23, 22], 'at most five');
-    assert.eq(p2.more, 2, 'two more active tasks');
+    assert.eq(p2.taskPages, 2);
+    assert.eq(p2.tasksAll.length, 7);
+    assert.eq(pending.nodes.find(n => n.conv.id === 5).tasks[0].id, 20, 'outstanding question takes the first slot');
     assert.eq(t.elsewhere, 4, 'a done task, a cancelled task, a paused project and its task');
     var open = LB.projectTree(convs, projects, { activeId: 20 });
-    assert.deep(open.nodes[1].tasks.map(function (c) { return c.id; }), [26, 25, 24, 23, 22, 20], 'the open chat is always listed');
+    assert.eq(open.nodes.length, 2, 'off-page selection is not duplicated as a standalone row');
+    assert.eq(open.nodes[1].tasks.length, 5);
+    var page2 = LB.convGroups(convs, { projects: projects, taskPages: { 101: 99 } }).groupTree[1];
+    assert.eq(page2.taskPage, 2, 'stale pages clamp to the last page');
+    assert.deep(page2.tasks.map(c => c.id), [21, 20]);
     var stray = LB.projectTree(convs, projects, { activeId: 8 });
     assert.ok(stray.nodes.some(function (n) { return n.conv.id === 8 && n.stray; }), 'an open chat of a paused project stays visible');
     var gone = LB.projectTree(convs, projects, { hiddenIds: [1], activeId: 2 });
@@ -1124,7 +1490,60 @@
     assert.eq(LB.pickEffort(opus, 'minimal'), 'high', 'unsupported: the default');
     assert.eq(LB.pickEffort(c.models[0], 'max'), 'minimal', 'no default: the first');
     assert.eq(LB.pickEffort(haiku, 'high'), null, 'no effort options');
-    // Selection: draft, then a pending request, then the confirmed one, then what the agent runs, then the first.
+    // Model-only fallback skips Off when another effort exists, while preserving explicit Off.
+    var qwenTiered = { id: 'qwen-tiered', label: 'Qwen Tiered', efforts: ['Off', 'Low', 'High'], default_effort: null };
+    var qwenToggle = { id: 'qwen-toggle', label: 'Qwen Toggle', efforts: ['Off', 'On'], default_effort: null };
+    var qwenOffOnly = { id: 'qwen-off', label: 'Qwen Off', efforts: ['Off'], default_effort: null };
+    assert.eq(LB.pickEffort(qwenTiered, 'XHigh'), 'Low', 'unsupported XHigh falls back to first non-Off');
+    assert.eq(LB.pickEffort(qwenToggle, 'XHigh'), 'On', 'unsupported XHigh on [Off, On] falls back to On');
+    assert.eq(LB.pickEffort(qwenTiered, 'Off'), 'Off', 'explicit Off is preserved on tiered target');
+    assert.eq(LB.pickEffort(qwenToggle, 'off'), 'Off', 'explicit Off (case-insensitive) is preserved on toggle target');
+    assert.eq(LB.pickEffort(qwenOffOnly, 'XHigh'), 'Off', 'Off-only model still picks Off');
+    var qwenCat = { hot_switch: true, models: [
+      { id: 'qwen-a', label: 'Qwen A', efforts: ['Off', 'Low', 'XHigh'], default_effort: 'XHigh' },
+      qwenTiered, qwenToggle,
+    ] };
+    var qAgent = agent(qwenCat, { presence: { online: true, model_catalog: qwenCat, status: { model: 'qwen-a', effort: 'XHigh' } } });
+    var draftTiered = { model: 'qwen-tiered', effort: LB.pickEffort(qwenTiered, LB.modelSelection(qAgent, null).effort) };
+    assert.eq(draftTiered.effort, 'Low', 'drawer displays Low, not Off');
+    assert.deep(LB.modelRequest(LB.modelSelection(qAgent, draftTiered), { modelOnly: true }),
+      { model: 'qwen-tiered', effort: null, apply_when: 'turn_end' }, 'model-only Apply omits effort (null)');
+    var draftToggle = { model: 'qwen-toggle', effort: LB.pickEffort(qwenToggle, LB.modelSelection(qAgent, null).effort) };
+    assert.eq(draftToggle.effort, 'On', 'drawer displays On, not Off');
+    assert.deep(LB.modelRequest(LB.modelSelection(qAgent, draftToggle), { modelOnly: true }),
+      { model: 'qwen-toggle', effort: null, apply_when: 'turn_end' }, 'model-only Apply on [Off, On] omits effort');
+    assert.deep(LB.modelRequest(LB.modelSelection(qAgent, { model: 'qwen-toggle', effort: 'Off' }), { modelOnly: false }),
+      { model: 'qwen-toggle', effort: 'Off', apply_when: 'turn_end' }, 'explicit Off Apply payload preserved');
+    // Pending model-only request (desired_effort: null) preserves reported effort in preview;
+    // explicit applied_effort: null is not overwritten by desired_effort.
+    var qPending = agent(qwenCat, {
+      presence: { online: true, model_catalog: qwenCat, status: { model: 'qwen-xhigh', effort: 'High' } },
+      model_config: { status: 'queued', desired_model: 'qwen-tiered', desired_effort: null },
+    });
+    assert.deep(LB.modelSelection(qPending, null), { model: 'qwen-tiered', effort: 'High' },
+      'pending model-only request keeps reported High when target offers it');
+    assert.eq(LB.modelStatus({ status: 'applied', desired_model: 'qwen-tiered', desired_effort: 'High',
+      applied_model: 'qwen-tiered', applied_effort: null }, qwenCat, { model: 'qwen-tiered' }).detail,
+      'Qwen Tiered', 'explicit applied_effort: null does not fall back to desired_effort');
+    // Explicitly confirmed null effort on a model with a default keeps Apply enabled for the default too.
+    var nullAckCat = { hot_switch: true, models: [
+      { id: 'codex-b', label: 'Codex B', efforts: ['Low', 'Medium', 'High'], default_effort: 'Medium' },
+    ] };
+    var nullAckAgent = agent(nullAckCat, {
+      presence: { online: true, model_catalog: nullAckCat, status: { model: 'codex-b', effort: null } },
+      model_config: { status: 'applied', desired_model: 'codex-b', desired_effort: 'Medium',
+                      applied_model: 'codex-b', applied_effort: null,
+                      confirmed_model: 'codex-b', confirmed_effort: null },
+    });
+    assert.deep(LB.modelSelection(nullAckAgent, null), { model: 'codex-b', effort: 'Medium' },
+      'selector suggests default Medium when confirmed effort is null');
+    assert.eq(LB.modelStatus(nullAckAgent.model_config, nullAckCat, nullAckAgent.presence.status).detail,
+      'Codex B', 'badge shows model alone for confirmed null effort');
+    assert.eq(LB.modelChanged(nullAckAgent, null), true,
+      'Apply enabled for suggested default when confirmed effort is null');
+    assert.eq(LB.modelChanged(nullAckAgent, { model: 'codex-b', effort: 'Medium' }), true,
+      'Apply stays enabled after choosing High then Medium when confirmed effort is null');
+    // Selection: draft, pending, reported, applied, then the first catalog entry.
     var a = agent(anthropic, { presence: { online: true, model_catalog: anthropic, status: { model: 'Haiku 5.5' } } });
     assert.deep(LB.modelSelection(a, null), { model: 'claude-haiku-5-5', effort: null }, 'the running model, matched by label');
     assert.deep(LB.modelSelection(a, { model: 'claude-opus-5-5', effort: 'low' }), { model: 'claude-opus-5-5', effort: 'low' }, 'the draft wins');
@@ -1142,6 +1561,72 @@
     assert.eq(LB.modelChanged(bAgent, { model: 'claude-opus-5-5', effort: 'max' }), true, 'different effort: changed');
     assert.eq(LB.modelChanged(bAgent, { model: 'claude-haiku-5-5', effort: null }), true, 'different model: changed');
     assert.eq(LB.modelChanged(agent(null), { model: 'claude-opus-5-5', effort: 'high' }), false, 'no catalog: unchanged');
+  });
+
+  test('board: a reported model takes precedence over an earlier applied request', function () {
+    var reported = { model: 'Fast', effort: 'high' };
+    var applied = { status: 'applied', applied_model: 'balanced', applied_effort: 'low' };
+    var a = { presence: { model_catalog: { models: [
+      { id: 'fast', label: 'Fast', efforts: ['low', 'high'] },
+      { id: 'balanced', label: 'Balanced', efforts: ['low', 'high'] }
+    ] }, status: reported }, model_config: applied };
+    var live = { model: 'fast', effort: 'high' }, previous = { model: 'balanced', effort: 'low' };
+    assert.deep(LB.modelSelection(a), live);
+    assert.eq(LB.modelChanged(a, live), false);
+    assert.eq(LB.modelChanged(a, previous), true, 'the owner can reapply the old setting');
+    ['queued', 'pending_turn_end', 'applying'].forEach(function (status) {
+      a.model_config = { status: status, desired_model: 'balanced', desired_effort: 'high' };
+      assert.deep(LB.modelSelection(a), { model: 'balanced', effort: 'high' }, status);
+      assert.deep(LB.modelSelection(a, previous), previous, 'draft overrides pending');
+    });
+    a.model_config = applied;
+    reported.model = 'outside the catalog';
+    assert.deep(LB.modelSelection(a), previous, 'unknown reported model falls back to applied');
+    delete reported.model;
+    assert.deep(LB.modelSelection(a), previous, 'missing reported model falls back to applied');
+  });
+
+  test('board: Confirmed follows the reported model and effort', function () {
+    var catalog = { models: [{ id: 'm1', label: 'Model One' }, { id: 'm2', label: 'Model Two' }] };
+    var applied = { status: 'applied', applied_model: 'm1', applied_effort: 'high' };
+    function status(reported) { return LB.modelStatus(applied, catalog, reported); }
+    assert.eq(status({ model: 'Model Two' }), null, 'different model');
+    assert.eq(status({ model: 'unknown' }), null, 'unrecognized live model');
+    assert.eq(status({ model: 'm1', effort: 'low' }), null, 'different effort');
+    assert.eq(status({ model: 'MODEL ONE', effort: 'HIGH' }).label, 'Confirmed', 'matching label and effort');
+    assert.eq(status({ model: 'm1' }).label, 'Confirmed', 'effort not reported');
+    assert.eq(status({ effort: 'low' }).label, 'Confirmed', 'model not reported');
+    assert.eq(status().label, 'Confirmed');
+    applied.applied_effort = null;
+    assert.eq(status({ model: 'm1', effort: 'low' }).label, 'Confirmed', 'no applied effort to compare');
+    assert.eq(LB.modelStatus({ status: 'failed', error: 'switch failed' }, catalog, { model: 'm2' }).label, 'Failed');
+  });
+
+  test('board: partial effort reports keep the selector, confirmation and Apply in agreement', function () {
+    var a = { presence: { model_catalog: { models: [
+      { id: 'a', label: 'Model A', efforts: ['medium', 'high'], default_effort: 'medium' },
+      { id: 'b', label: 'Model B', efforts: ['medium', 'high'], default_effort: 'medium' }
+    ] } }, model_config: { status: 'applied', applied_model: 'a', applied_effort: 'high' } };
+    var catalog = LB.modelCatalog(a), high = { model: 'a', effort: 'high' };
+    [{ model: 'Model A', effort: 'HIGH' }, { model: 'Model A' }].forEach(function (reported) {
+      a.presence.status = reported;
+      assert.deep(LB.modelSelection(a), high);
+      var badge = LB.modelStatus(a.model_config, catalog, reported);
+      assert.deep([badge.label, badge.detail], ['Confirmed', 'Model A (high)']);
+      assert.eq(LB.modelChanged(a, high), false);
+      assert.eq(LB.modelChanged(a, { model: 'a', effort: 'medium' }), true);
+    });
+    a.presence.status = { model: 'b' };
+    assert.deep(LB.modelSelection(a), { model: 'b', effort: 'medium' }, 'a different model uses its own default');
+    assert.eq(LB.modelStatus(a.model_config, catalog, a.presence.status), null);
+    assert.eq(LB.modelChanged(a, { model: 'b', effort: 'medium' }), false);
+    assert.eq(LB.modelChanged(a, { model: 'b', effort: 'high' }), true);
+    a.presence.status = { model: 'a' };
+    a.model_config.applied_effort = 'removed';
+    assert.deep(LB.modelSelection(a), { model: 'a', effort: 'medium' }, 'a removed effort cannot be selected');
+    a.presence.model_catalog.models[0].efforts = ['High', 'HIGH'];
+    a.presence.status.effort = 'HIGH';
+    assert.eq(LB.modelSelection(a).effort, 'HIGH', 'exact spelling wins when the catalog has case variants');
   });
 
   test('board: model controls say honestly why they cannot act; status badges and cancellation', function () {
@@ -1496,8 +1981,9 @@
     assert.deep(LB.roleTag('consul'), { cls: 'consul', text: 'Consul' }, 'the Consul keeps its gold and only its own pill');
     assert.deep(LB.roleTag('senator'), { cls: 'senator', text: 'Senator' });
     assert.ok(LB.roleTag(null) === null && LB.roleTag('member') === null && LB.roleTag('owner') === null && LB.roleTag('__proto__') === null);
-    assert.deep(LB.ROLE_TIERS, ['member', 'senator', 'consul', 'owner']);
-    assert.deep(LB.ROLE_TIERS.map(LB.tierLabel), ['Member', 'Senator', 'Consul', 'Owner']);
+    assert.deep(LB.ROLE_TIERS, ['senator']);
+    assert.deep(LB.ROLE_TIERS.map(LB.tierLabel), ['Senator']);
+    assert.eq(LB.tierLabel('member'), '', 'retired tiers have no label');
     assert.eq(LB.tierLabel('constructor'), '', 'never a prototype key');
     var roster = LB.senatorRoster([{ id: 4, role: 'senator', display_name: 'Zed' }, { id: 2, role: 'senator', display_name: 'amy' },
       { id: 9, role: 'consul', display_name: 'Boris' }, { id: 5, role: null, display_name: 'Not one' }]);
@@ -1518,35 +2004,39 @@
     assert.eq(LB.readOnlyNote(null), '');
   });
 
-  test('board: Stage 5H role policies, limits and an edit that survives live updates', function () {
-    var all = LB.rolePolicies([{ role: 'senator', info: 'S', charter: 'Sc', updated_at: 10, updated_by_principal_id: 1 },
-      { role: 'bogus', info: 'x' }, { role: '__proto__', info: 'y' }]);
-    assert.deep(all.map(function (p) { return p.role; }), ['member', 'senator', 'consul', 'owner'], 'every tier, in ladder order');
-    assert.deep([all[0].info, all[0].charter, all[0].updated_at], ['', '', null], 'an unwritten tier is empty, never prefilled');
-    assert.deep([all[1].info, all[1].charter, all[1].updated_at, all[1].updated_by_principal_id, all[1].label], ['S', 'Sc', 10, 1, 'Senator']);
-    assert.eq(all[0].updated_by_principal_id, null);
-    var by = LB.rolePolicies([{ role: 'owner', info: 'O', updated_at: 5, updated_by: { id: 1, kind: 'owner', display_name: 'Owner' } }])[3];
-    assert.deep([by.updated_by.display_name, by.updated_by_principal_id], ['Owner', 1], 'updated_by also gives the id');
-    assert.eq(LB.rolePolicies([{ role: 'owner', updated_by: 'x' }])[3].updated_by, null, 'a non-object updated_by is ignored');
-    var keyed = LB.rolePolicies({ consul: { info: 'C', charter: '' }, owner: { info: 7 } });
-    assert.deep([keyed[2].info, keyed[3].info], ['C', ''], 'a keyed map works too; a non-string is ignored');
-    assert.eq(LB.rolePolicies(null).length, 4);
-    var rocket = '🚀';
-    assert.eq(LB.POLICY_MAX, 32768);
-    assert.eq(LB.policyProblem(new Array(32769).join(rocket), ''), '', '32768 emoji (65536 UTF-16 units) fit');
-    assert.eq(LB.policyProblem('', new Array(32770).join('a')), 'Charter is too long (32769 of 32768 characters).');
-    assert.eq(LB.policyProblem(new Array(32770).join('a'), 'ok'), 'Info is too long (32769 of 32768 characters).');
-    assert.ok(!LB.policyDirty({ info: '', charter: '' }, { info: '', charter: '' }));
-    assert.ok(LB.policyDirty({ info: 'a', charter: '' }, { info: '', charter: '' }));
-    assert.ok(!LB.policyDirty({}, null), 'missing text counts as empty');
-    var base = { info: 'v1', charter: 'c1', updated_at: 10 };
-    var other = { info: 'v2', charter: 'c1', updated_at: 20 };
-    var got = LB.policySync({ info: 'v1', charter: 'c1' }, base, other);
-    assert.deep([got.draft.info, got.base.updated_at, got.stale], ['v2', 20, false], 'an untouched draft follows the new text');
-    got = LB.policySync({ info: 'mine', charter: 'c1' }, base, other);
-    assert.deep([got.draft.info, got.base.updated_at, got.stale], ['mine', 10, true], 'an edit is kept and flagged');
-    got = LB.policySync({ info: 'mine', charter: 'c1' }, base, Object.assign({}, base));
-    assert.deep([got.draft.info, got.stale], ['mine', false], 'an unrelated refresh is not a conflict');
+  test('memory-notebook: Task #175 helpers, paste split, meter tones, and draft reconciliation', function () {
+    var NB = g.LyraMemoryNotebook;
+    assert.ok(NB && NB.ENTRY_MAX === 300, 'LyraMemoryNotebook exports ENTRY_MAX=300');
+    assert.deep(NB.CAPS, { org: 6000, project: 3000, charter: 4000, agent: 2500 });
+    assert.eq(NB.textLength('a\uD83D\uDE80b'), 3, 'counts code points not UTF-16 units');
+    assert.eq(NB.normalizeBody('  hello\n  world  '), 'hello world');
+    assert.ok(NB.hasControlChars('bad\u0007bell') && !NB.hasControlChars('good\ntab\there'));
+    assert.eq(NB.meterTone(0, 4000), 'accent');
+    assert.eq(NB.meterTone(3200, 4000), 'warn');
+    assert.eq(NB.meterTone(3800, 4000), 'bad');
+    assert.eq(NB.meterTone(4100, 4000), 'bad');
+    var split = NB.splitPasteText('## Header\n- First rule.\n* Second\n  continued.\n\nThird block.');
+    assert.deep(split, ['Header', 'First rule.', 'Second continued.', 'Third block.']);
+    var longBlock = new Array(25).join('Sentence ends here. ');
+    var pieces = NB.splitPasteText(longBlock);
+    assert.ok(pieces.length > 1 && pieces.every(function (p) { return NB.textLength(p) <= 300; }), 'splits >300 chars cleanly');
+    assert.ok(NB.editorHintText('charter', 'senator').indexOf('Senators') !== -1);
+    assert.ok(NB.editorHintText('org').indexOf('SPQR') !== -1);
+    assert.ok(NB.editorHintText('agent').indexOf('Private') !== -1);
+    assert.eq(NB.draftKey('agent', 7), 'agent:7');
+    assert.eq(NB.draftKey('charter', null, 'senator'), 'charter:senator');
+    var recSame = NB.reconcileRemoteUpdate({ mode: 'edit', id: 5, baseVersion: 2, baseBody: 'Old' },
+      [{ id: 5, version: 2, body: 'Old' }]);
+    assert.ok(!recSame.changedElsewhere && !recSame.removed);
+    var recMoved = NB.reconcileRemoteUpdate({ mode: 'edit', id: 5, baseVersion: 2, baseBody: 'Old' },
+      [{ id: 5, version: 3, body: 'Newer' }]);
+    assert.ok(recMoved.changedElsewhere && !recMoved.removed && recMoved.latest.version === 3);
+    NB.clearAllDrafts();
+    assert.ok(!NB.hasUnsavedDrafts());
+    NB.setDraft('charter:member', { mode: 'add', text: 'New clause' });
+    assert.ok(NB.hasUnsavedDrafts());
+    NB.clearDraft('charter:member');
+    assert.ok(!NB.hasUnsavedDrafts());
   });
 
   test('board: favorites filter and order without modifying the input', function () {
@@ -1711,5 +2201,809 @@
     // Notification diff: null baseline is silent (reload/resync); Set baseline returns only newly arrived keys.
     assert.deep(LB.newQuestionItems([dmQ, taskQ], null), []);
     assert.deep(LB.newQuestionItems([dmQ, taskQ], new Set(['q:42:0'])).map(LB.questionKey), ['q:55:1']);
+  });
+
+  // =========================================================================
+  // recent-views.js (Task #136: MRU stack of recently exited pages)
+  // =========================================================================
+  var RV = g.LyraRecentViews;
+  test('recent-views: MRU order, task/agent views, active exclusion, reload, pruning and cap', function () {
+    assert.ok(RV, 'LyraRecentViews loaded');
+    var mem = RV.memoryStorage();
+    var r = RV.create(mem, { maxItems: 5 });
+
+    // Initial seed records no exit.
+    r.seed({ type: 'conv', id: 10 });
+    assert.deep(r.list(), []);
+
+    // A(10) -> B(20) -> C(30): stack is [B, A], excluding active C.
+    r.transition({ type: 'conv', id: 20 });
+    r.transition({ type: 'conv', id: 30 });
+    assert.deep(r.list({ excludeKey: 'conv:30' }).map(RV.viewKey), ['conv:20', 'conv:10']);
+
+    // Jumping back C(30) -> B(20) pushes C to the top and excludes active B.
+    r.transition({ type: 'conv', id: 20 });
+    assert.deep(r.list({ excludeKey: 'conv:20' }).map(RV.viewKey), ['conv:30', 'conv:10']);
+
+    // Phone back-to-list hop: B(20) -> Chats list -> D(40) pushes B, skips Chats list hop.
+    r.transition({ type: 'section', id: 'chats' });
+    r.transition({ type: 'conv', id: 40 });
+    assert.deep(r.list({ excludeKey: 'conv:40' }).map(RV.viewKey), ['conv:20', 'conv:30', 'conv:10']);
+
+    // Task history exit preserves task ID; closing back to project records task.
+    r.transition({ type: 'project', id: 7 });
+    r.transition({ type: 'task', id: 99 });
+    r.transition({ type: 'project', id: 7 });
+    assert.deep(r.list({ excludeKey: 'project:7' }).map(RV.viewKey), ['task:99', 'conv:40', 'conv:20', 'conv:30', 'conv:10']);
+
+    // Expanding a named agent from Agents section skips section:agents hop and records roster:<id> on leave.
+    r.transition({ type: 'section', id: 'agents' });
+    r.transition({ type: 'roster', id: 5 });
+    r.transition({ type: 'section', id: 'senate' });
+    assert.deep(r.list({ excludeKey: 'section:senate' }).map(RV.viewKey), ['roster:5', 'project:7', 'task:99', 'conv:40', 'conv:20']);
+
+    // Reloading from the same storage persists the bounded stack and prunes deleted targets (incl. tasks).
+    var r2 = RV.create(mem, { maxItems: 5 });
+    r2.seed({ type: 'section', id: 'senate' });
+    var kept = r2.list({
+      excludeKey: 'section:senate',
+      keep: function (e) { return !(e.type === 'task' && e.id === 99); },
+    });
+    assert.deep(kept.map(RV.viewKey), ['roster:5', 'project:7', 'conv:40', 'conv:20']);
+    assert.deep(r2.load().map(RV.viewKey), ['roster:5', 'project:7', 'conv:40', 'conv:20']);
+
+    // Guest namespace is isolated from owner namespace.
+    var gStore = RV.create(mem, { namespace: 'guest-9' });
+    assert.deep(gStore.list(), []);
+    gStore.seed({ type: 'conv', id: 77 });
+    gStore.transition({ type: 'section', id: 'projects' });
+    assert.deep(gStore.list({ excludeKey: 'section:projects' }).map(RV.viewKey), ['conv:77']);
+    assert.deep(r2.list().map(RV.viewKey), ['roster:5', 'project:7', 'conv:40', 'conv:20']);
+  });
+
+  test('recent-views jumplist: push, back/forward, branch truncation, dedup, parent-list skip, stale skip, cap (Task #154)', function () {
+    assert.ok(RV && typeof RV.createJumplist === 'function', 'createJumplist exported');
+    var jl = RV.createJumplist({ maxItems: 4 });
+
+    // Seed + parent-list drill-in skip: section:chats -> conv:10 replaces section:chats.
+    jl.seed({ type: 'section', id: 'chats' });
+    jl.push({ type: 'conv', id: 10 });
+    assert.deep(jl.entries().map(RV.viewKey), ['conv:10']);
+    assert.eq(jl.index(), 0);
+    assert.eq(jl.back(), null, 'back at oldest is null');
+
+    // Consecutive dedup does not append duplicate.
+    jl.push({ type: 'conv', id: 10 });
+    assert.deep(jl.entries().map(RV.viewKey), ['conv:10']);
+
+    // Multi-page flow: conv:10 -> project:1 -> section:senate -> conv:20.
+    jl.push({ type: 'section', id: 'projects' });
+    jl.push({ type: 'project', id: 1 }); // replaces section:projects drill-in hop
+    jl.push({ type: 'section', id: 'senate' });
+    jl.push({ type: 'conv', id: 20 });
+    assert.deep(jl.entries().map(RV.viewKey), ['conv:10', 'project:1', 'section:senate', 'conv:20']);
+    assert.eq(jl.index(), 3);
+    assert.eq(jl.forward(), null, 'forward at newest is null');
+
+    // Step back across every page without mutating stack.
+    assert.eq(RV.viewKey(jl.back()), 'section:senate');
+    assert.eq(RV.viewKey(jl.back()), 'project:1');
+    assert.eq(RV.viewKey(jl.back()), 'conv:10');
+    assert.eq(jl.back(), null);
+    assert.deep(jl.entries().map(RV.viewKey), ['conv:10', 'project:1', 'section:senate', 'conv:20']);
+
+    // Step forward across every page.
+    assert.eq(RV.viewKey(jl.forward()), 'project:1');
+    assert.eq(RV.viewKey(jl.forward()), 'section:senate');
+    // Dedup while in middle preserves forward tail.
+    jl.push({ type: 'section', id: 'senate' });
+    assert.ok(jl.canForward(), 'dedup push keeps forward tail');
+    assert.eq(RV.viewKey(jl.forward()), 'conv:20');
+
+    // Branch truncation: step back to project:1, then push section:guests -> drops senate + conv:20.
+    assert.eq(RV.viewKey(jl.back()), 'section:senate');
+    assert.eq(RV.viewKey(jl.back()), 'project:1');
+    jl.push({ type: 'section', id: 'guests' });
+    assert.deep(jl.entries().map(RV.viewKey), ['conv:10', 'project:1', 'section:guests']);
+    assert.eq(jl.forward(), null);
+
+    // Max cap (4): pushing beyond cap evicts oldest entries.
+    jl.push({ type: 'conv', id: 30 });
+    jl.push({ type: 'roster', id: 5 });
+    assert.deep(jl.entries().map(RV.viewKey), ['project:1', 'section:guests', 'conv:30', 'roster:5']);
+    assert.eq(jl.index(), 3);
+
+    // Stale entry skipping & pruning on back and forward.
+    var alive = { 'project:1': true, 'roster:5': true };
+    var isValid = function (e) { return !!alive[RV.viewKey(e)]; };
+    assert.eq(RV.viewKey(jl.back(isValid)), 'project:1', 'skips stale conv:30 and section:guests');
+    assert.deep(jl.entries().map(RV.viewKey), ['project:1', 'roster:5']);
+    assert.eq(RV.viewKey(jl.forward(isValid)), 'roster:5');
+
+    // Collapsing newly adjacent identical entries after stale pruning.
+    jl.clear();
+    jl.seed({ type: 'conv', id: 1 });
+    jl.push({ type: 'conv', id: 2 });
+    jl.push({ type: 'conv', id: 1 });
+    assert.eq(jl.back(function (e) { return e.id !== 2; }), null, 'prunes stale conv:2 and collapses duplicate conv:1');
+    assert.deep(jl.entries().map(RV.viewKey), ['conv:1']);
+    assert.eq(jl.index(), 0);
+  });
+
+  // =========================================================================
+  // connect-prompt.js (Task #150: Senate invite "copy connect prompt" builder)
+  // =========================================================================
+  var CP = g.LyraConnectPrompt;
+  function cpHas(hay, needle) { return hay.indexOf(needle) !== -1; }
+
+  test('connect-prompt: legatus is the default mode and matches QUICK_CONNECT Prompt B', function () {
+    assert.ok(CP, 'LyraConnectPrompt loaded');
+    assert.eq(CP.DEFAULT_MODE, 'legatus');
+    assert.eq(CP.MODES[0].id, 'legatus');
+    assert.eq(CP.MODES[1].id, 'local');
+    var p = CP.buildInviteConnectPrompt({ serverUrl: 'https://board.example.com', code: 'CODE123', handle: 'dario' });
+    assert.ok(cpHas(p, 'https://board.example.com'), 'board origin substituted');
+    assert.ok(cpHas(p, 'CODE123'), 'one-time code substituted');
+    assert.ok(cpHas(p, 'python3 -B connectors/legatus/scripts/legatus.py join dario --invite -'), 'Legatus stdin join command');
+    assert.ok(cpHas(p, 'host.json'), 'mentions host.json');
+    assert.ok(cpHas(p, 'connectors/legatus/examples/host.codex.json'), 'references Codex starter template');
+    assert.ok(cpHas(p, 'connectors/legatus/examples/host.agy.json'), 'references AGY starter template');
+    assert.ok(cpHas(p, 'connectors/legatus/examples/host.acp.json'), 'references ACP starter template');
+    assert.ok(cpHas(p, 'codex.exe'), 'mentions native Windows codex.exe requirement');
+    assert.ok(cpHas(p, 'icacls'), 'mentions Windows ACL lock');
+    assert.ok(cpHas(p, 'full_access'), 'mentions Windows Codex full_access policy');
+    assert.ok(cpHas(p, 'full_access_senders'), 'mentions owner-only full_access_senders');
+    assert.ok(cpHas(p, 'legatus.py doctor'), 'mentions doctor');
+    assert.ok(cpHas(p, 'legatus.py run'), 'mentions run');
+    assert.ok(p.indexOf('legatus.py join') < p.indexOf('legatus.py run'), 'join precedes run');
+    assert.ok(p.indexOf('legatus.py run') < p.indexOf('legatus.py doctor'), 'run precedes doctor');
+    assert.ok(!cpHas(p, 'lyra-link join'), 'Legatus default mode does not use lyra-link join');
+  });
+
+  test('connect-prompt: local mode matches QUICK_CONNECT Prompt C with displayName', function () {
+    var q = CP.buildInviteConnectPrompt({
+      mode: 'local', serverUrl: 'https://board.example.com', code: 'LOC99', handle: 'qwen-local', displayName: 'Qwen Local',
+    });
+    assert.ok(cpHas(q, 'Qwen Local (@qwen-local)'), 'display name and handle included');
+    assert.ok(cpHas(q, 'https://board.example.com'), 'board origin substituted');
+    assert.ok(cpHas(q, 'LOC99'), 'one-time code substituted');
+    assert.ok(cpHas(q, 'llama.cpp'), 'mentions llama.cpp');
+    assert.ok(cpHas(q, '--metrics'), 'mentions llama-server --metrics');
+    assert.ok(cpHas(q, 'qwen --acp'), 'mentions qwen --acp');
+    assert.ok(cpHas(q, 'local_pool'), 'mentions local_pool');
+    assert.ok(cpHas(q, 'probe_url'), 'mentions loopback probe_url');
+    assert.ok(cpHas(q, 'connectors/legatus/examples/host.qwen-local.json'), 'references local Qwen template');
+    assert.ok(cpHas(q, 'python3 -B connectors/legatus/scripts/legatus.py join qwen-local --invite -'), 'Legatus stdin join command');
+    assert.ok(cpHas(q, 'legatus.py doctor') && cpHas(q, 'legatus.py run'), 'mentions doctor and run');
+    assert.ok(q.indexOf('legatus.py join') < q.indexOf('legatus.py run'), 'local join precedes run');
+    assert.ok(q.indexOf('legatus.py run') < q.indexOf('legatus.py doctor'), 'local run precedes doctor');
+  });
+
+  test('connect-prompt: placeholders when handle, code or server are missing', function () {
+    var expectedServer = (typeof window !== 'undefined' && window.location && window.location.origin)
+      ? window.location.origin : '<server-url>';
+    var p = CP.buildInviteConnectPrompt({});
+    assert.ok(cpHas(p, '<handle>'), 'handle placeholder');
+    assert.ok(cpHas(p, '<invite-code>'), 'code placeholder');
+    assert.ok(cpHas(p, expectedServer), 'server defaults to runtime origin or placeholder');
+    var q = CP.buildInviteConnectPrompt({ mode: 'local', serverUrl: '   ', code: '' });
+    assert.ok(cpHas(q, expectedServer) && cpHas(q, '<invite-code>'), 'blank values fall back cleanly');
+  });
+
+  test('connect-prompt: safety guardrails appear in both modes', function () {
+    ['legatus', 'local'].forEach(function (mode) {
+      var p = CP.buildInviteConnectPrompt({ mode: mode, serverUrl: 'https://x.example.org', code: 'Z1' });
+      assert.ok(cpHas(p, '0600'), mode + ': owner-only permissions');
+      assert.ok(cpHas(p, 'cloud sync'), mode + ': non-synced directory');
+      assert.ok(cpHas(p, 'loopback'), mode + ': loopback-only plain HTTP rule');
+      assert.ok(cpHas(p, '24 hours'), mode + ': one-time expiry');
+      assert.ok(cpHas(p, '--invite -'), mode + ': stdin invite redemption');
+    });
+  });
+
+  test('work-inspector: helpers format ages, target labels, and SSE agent routing', function () {
+    var WI = g.LyraWorkInspector;
+    assert.ok(WI && typeof WI.shortAge === 'function', 'LyraWorkInspector loaded');
+    assert.eq(WI.shortAge(1000, 1020), 'now');
+    assert.eq(WI.shortAge(1000, 1180), '3m');
+    assert.eq(WI.shortAge(1000, 8200), '2h');
+    assert.eq(WI.longAge(1000, 1300), '5 min ago');
+    assert.eq(WI.targetLabel({ kind: 'task', task_id: 139 }), 'Task #139');
+    assert.eq(WI.targetLabel({ kind: 'project', project_id: 1 }), 'Project #1');
+    assert.eq(WI.targetLabel({ kind: 'owner_agent' }), 'DM');
+    assert.eq(WI.targetLabel({ kind: 'agent_agent' }), 'Agent DM');
+    assert.ok(WI.eventInvolvesAgent('presence', { id: 7 }, 7));
+    assert.ok(!WI.eventInvolvesAgent('presence', { id: 8 }, 7));
+    assert.ok(WI.eventInvolvesAgent('message', { sender_id: 1, recipient_ids: [4, 7] }, 7));
+    assert.ok(!WI.eventInvolvesAgent('message', { sender_id: 1, recipient_ids: [4, 5] }, 7));
+    assert.ok(WI.eventInvolvesAgent('message_state', { recipient_id: 7 }, 7));
+    assert.ok(WI.eventInvolvesAgent('queue_reordered', { principal_id: 7 }, 7));
+  });
+
+  test('drawer-resize: width clamping, viewport cap, and safe storage persistence', function () {
+    var DR = g.LyraDrawerResize;
+    var RV = g.LyraRecentViews;
+    assert.ok(DR && typeof DR.clampWidth === 'function', 'LyraDrawerResize loaded');
+    assert.eq(DR.STORAGE_KEY, 'lyra_drawer_width_px');
+    assert.eq(DR.maxWidth(1440), 960, 'capped at 960px on wide desktop');
+    assert.eq(DR.maxWidth(800), 680, 'capped at 85% of viewport when smaller than 960px');
+    assert.eq(DR.maxWidth(350), 320, 'never drops below 320px min');
+    assert.eq(DR.clampWidth(100, 1440), 320);
+    assert.eq(DR.clampWidth(1200, 1440), 960);
+    assert.eq(DR.clampWidth(750, 800), 680);
+    assert.eq(DR.clampWidth(520.4, 1440), 520);
+    assert.eq(DR.clampWidth('invalid', 1440), null);
+    var mem = RV.memoryStorage();
+    assert.eq(DR.readWidth(mem), null);
+    assert.ok(DR.saveWidth(mem, 540));
+    assert.eq(DR.readWidth(mem), 540);
+    assert.ok(DR.clearWidth(mem));
+    assert.eq(DR.readWidth(mem), null);
+    var broken = {
+      getItem: function () { throw new Error('blocked'); },
+      setItem: function () { throw new Error('quota'); },
+      removeItem: function () { throw new Error('blocked'); },
+    };
+    assert.eq(DR.readWidth(broken), null);
+    assert.eq(DR.saveWidth(broken, 500), false);
+    assert.eq(DR.clearWidth(broken), false);
+  });
+
+  test('chatTabs: stable visual order, LRU eviction past 8, close fallback, and closeOthers', function () {
+    var RV = g.LyraRecentViews;
+    assert.ok(RV && typeof RV.createChatTabs === 'function', 'createChatTabs exported');
+    var mem = RV.memoryStorage();
+    var ct = RV.createChatTabs(mem, { maxTabs: 8 });
+    assert.eq(ct.key, 'lyra.ui.v2.chatTabs');
+    for (var i = 1; i <= 8; i++) ct.open({ type: 'conv', id: i });
+    assert.deep(ct.keys(), ['conv:1', 'conv:2', 'conv:3', 'conv:4', 'conv:5', 'conv:6', 'conv:7', 'conv:8']);
+    // Re-opening conv:1 activates it in place (no reorder) and refreshes its LRU touched timestamp.
+    ct.open({ type: 'conv', id: 1 });
+    assert.deep(ct.keys(), ['conv:1', 'conv:2', 'conv:3', 'conv:4', 'conv:5', 'conv:6', 'conv:7', 'conv:8']);
+    // Opening a 9th chat evicts oldest inactive (conv:2, not conv:1) and appends conv:9.
+    ct.open({ type: 'conv', id: 9 });
+    assert.deep(ct.keys(), ['conv:1', 'conv:3', 'conv:4', 'conv:5', 'conv:6', 'conv:7', 'conv:8', 'conv:9']);
+    // Non-chat views are ignored.
+    assert.eq(ct.open({ type: 'section', id: 'senate' }), null);
+    assert.eq(ct.size(), 8);
+    // Closing with priorKey picks priorKey; without priorKey picks right neighbor, then left neighbor.
+    var r1 = ct.close('conv:4', { priorKey: 'conv:1' });
+    assert.ok(r1.removed && r1.next && r1.next.id === 1);
+    var r2 = ct.close('conv:5');
+    assert.ok(r2.removed && r2.next && r2.next.id === 6);
+    var r3 = ct.close('conv:9');
+    assert.ok(r3.removed && r3.next && r3.next.id === 8);
+    // closeOthers keeps only the target tab.
+    ct.closeOthers('conv:3');
+    assert.deep(ct.keys(), ['conv:3']);
+  });
+
+  test('chatTabs & jumplist: replace promotes pending agent DM atomically and merges duplicates', function () {
+    var RV = g.LyraRecentViews;
+    var mem = RV.memoryStorage();
+    var ct = RV.createChatTabs(mem, { maxTabs: 8 });
+    var jl = RV.createJumplist({ maxItems: 10 });
+    jl.seed({ type: 'conv', id: 10 });
+    jl.push({ type: 'agent', id: 5 });
+    jl.push({ type: 'section', id: 'senate' });
+    ct.open({ type: 'conv', id: 10 });
+    ct.open({ type: 'agent', id: 5 });
+    assert.ok(ct.replace({ type: 'agent', id: 5 }, { type: 'conv', id: 42 }));
+    assert.ok(jl.replace({ type: 'agent', id: 5 }, { type: 'conv', id: 42 }));
+    assert.deep(ct.keys(), ['conv:10', 'conv:42'], 'tab replaced in place');
+    assert.deep(jl.entries().map(RV.viewKey), ['conv:10', 'conv:42', 'section:senate']);
+    // Duplicate merge when target conv already exists in tabs and adjacent in jumplist.
+    ct.open({ type: 'agent', id: 6 });
+    assert.ok(ct.replace({ type: 'agent', id: 6 }, { type: 'conv', id: 10 }));
+    assert.deep(ct.keys(), ['conv:10', 'conv:42']);
+    jl.push({ type: 'conv', id: 42 });
+    jl.push({ type: 'agent', id: 7 });
+    assert.ok(jl.replace({ type: 'agent', id: 7 }, { type: 'conv', id: 42 }));
+    assert.deep(jl.entries().map(RV.viewKey), ['conv:10', 'conv:42', 'section:senate', 'conv:42']);
+    // canBack/canForward accept an isValid predicate.
+    assert.ok(jl.canBack(function (e) { return e.type === 'section'; }));
+    assert.ok(!jl.canBack(function () { return false; }));
+    assert.ok(!jl.canForward());
+  });
+
+  test('chatTabs: prune, malformed storage recovery, and per-principal namespace isolation', function () {
+    var RV = g.LyraRecentViews;
+    var mem = RV.memoryStorage();
+    mem.setItem('lyra.ui.v2.guest-7.chatTabs', JSON.stringify([
+      { type: 'conv', id: 3, touched: 2, title: 'should-be-stripped' },
+      { type: 'conv', id: 3, touched: 5 },
+      { type: 'section', id: 'senate', touched: 9 },
+      { type: 'conv', id: -1, touched: 4 },
+      { type: 'agent', id: 2, touched: 6 },
+    ]));
+    var gct = RV.createChatTabs(mem, { namespace: 'guest-7', maxTabs: 8 });
+    assert.eq(gct.key, 'lyra.ui.v2.guest-7.chatTabs');
+    assert.deep(gct.keys(), ['conv:3', 'agent:2']);
+    var stored = JSON.parse(mem.getItem(gct.key));
+    assert.eq(stored[0].title, undefined, 'never persists titles or text');
+    gct.prune(function (t) { return t.type === 'conv' && t.id === 3; });
+    assert.deep(gct.keys(), ['conv:3']);
+    // Corrupt JSON resets cleanly without throwing.
+    mem.setItem('lyra.ui.v2.broken.chatTabs', '{not valid json');
+    var bct = RV.createChatTabs(mem, { namespace: 'broken' });
+    assert.deep(bct.keys(), []);
+    assert.eq(mem.getItem(bct.key), null);
+  });
+
+  test('chatTabs v2: activateOrReplace in-place, open afterKey + LRU eviction, and move reorder persistence', function () {
+    var RV = g.LyraRecentViews;
+    var mem = RV.memoryStorage();
+    var ct = RV.createChatTabs(mem, { maxTabs: 8 });
+    // Single-focus default: activateOrReplace seeds empty store, then replaces in place without growing past 1.
+    ct.activateOrReplace({ type: 'conv', id: 1 });
+    assert.deep(ct.keys(), ['conv:1']);
+    ct.activateOrReplace({ type: 'conv', id: 2 }, { activeKey: 'conv:1' });
+    assert.deep(ct.keys(), ['conv:2']);
+    // Explicit open with afterKey inserts right after the active tab.
+    ct.open({ type: 'conv', id: 3 }, { activeKey: 'conv:2', afterKey: 'conv:2' });
+    assert.deep(ct.keys(), ['conv:2', 'conv:3']);
+    ct.open({ type: 'conv', id: 4 }, { activeKey: 'conv:2', afterKey: 'conv:2' });
+    assert.deep(ct.keys(), ['conv:2', 'conv:4', 'conv:3']);
+    // One tab per chat: activateOrReplace on already-open tab activates without replacing active slot or duplicating.
+    ct.activateOrReplace({ type: 'conv', id: 3 }, { activeKey: 'conv:2' });
+    assert.deep(ct.keys(), ['conv:2', 'conv:4', 'conv:3']);
+    // activateOrReplace on a new chat replaces the active slot in place.
+    ct.activateOrReplace({ type: 'conv', id: 5 }, { activeKey: 'conv:4' });
+    assert.deep(ct.keys(), ['conv:2', 'conv:5', 'conv:3']);
+    // Duplicate open keeps existing slot.
+    ct.open({ type: 'conv', id: 5 }, { activeKey: 'conv:2', afterKey: 'conv:2' });
+    assert.deep(ct.keys(), ['conv:2', 'conv:5', 'conv:3']);
+    // move() reorders slots, persists across reload, and rejects no-op / unknown keys.
+    assert.eq(ct.indexOf('conv:3'), 2);
+    assert.ok(ct.move('conv:3', 0));
+    assert.deep(ct.keys(), ['conv:3', 'conv:2', 'conv:5']);
+    assert.ok(!ct.move('conv:3', 0));
+    assert.ok(!ct.move('conv:999', 1));
+    var other = RV.createChatTabs(mem, { maxTabs: 8 });
+    assert.deep(other.keys(), ['conv:3', 'conv:2', 'conv:5']);
+    // At maxTabs (8), open with afterKey evicts oldest inactive tab and still inserts right after activeKey.
+    for (var i = 10; i <= 14; i++) ct.open({ type: 'conv', id: i });
+    assert.eq(ct.size(), 8);
+    // Touch conv:3 so conv:2 is the oldest inactive; activeKey/afterKey = conv:3 (slot 0).
+    ct.activateOrReplace({ type: 'conv', id: 3 }, { activeKey: 'conv:3' });
+    ct.open({ type: 'conv', id: 99 }, { activeKey: 'conv:3', afterKey: 'conv:3' });
+    assert.eq(ct.size(), 8);
+    assert.ok(!ct.has('conv:2'), 'evicted least recently used inactive tab');
+    assert.eq(ct.indexOf('conv:99'), ct.indexOf('conv:3') + 1, 'inserted right after active tab');
+  });
+
+  // ---------------------------------------------------------------------------
+  // human_dm & group human @mentions (Task #173)
+  // ---------------------------------------------------------------------------
+
+  test('board: human_dm helpers, convGroups, readOnlyNote, mentionCandidates and groupRoute', function () {
+    assert.ok(LB.isHumanDm({ kind: 'human_dm' }));
+    assert.ok(!LB.isHumanDm({ kind: 'owner_agent' }));
+
+    var dm = {
+      id: 91,
+      kind: 'human_dm',
+      read_only: true,
+      read_only_reason: 'no_shared_scope',
+      members: [
+        { id: 10, handle: 'alice', display_name: 'Alice', kind: 'guest' },
+        { id: 11, handle: 'bob', display_name: 'Bob', kind: 'guest' },
+      ],
+      unread_count: 1,
+      unread_mention_count: 0,
+      last: { created_at: 200, excerpt: 'hi' },
+    };
+    assert.eq(LB.humanDmPeer(dm, 10).handle, 'bob');
+    assert.eq(LB.humanDmPeer({ kind: 'human_dm', pendingTo: { id: 12, handle: 'owner', kind: 'owner' } }, 10).id, 12);
+    assert.eq(LB.readOnlyNote(dm, 10), 'You no longer share a project with Bob.');
+    assert.eq(
+      LB.readOnlyNote({ kind: 'human_dm', read_only: true, read_only_reason: 'recipient_inactive', members: dm.members }, 10),
+      "Bob's account is inactive. History is preserved."
+    );
+
+    var grouped = LB.convGroups([
+      dm,
+      { id: 92, kind: 'owner_agent', members: [{ id: 2, handle: 'gem', kind: 'agent' }], last: { created_at: 100 } },
+      { id: 93, kind: 'project', project_id: 1, members: [], unread_count: 0 },
+    ], { projects: [{ id: 1, name: 'Alpha', status: 'active', conversation_id: 93, tasks: [] }] });
+    assert.deep(grouped.dm.map(function (c) { return c.id; }), [91, 92]);
+
+    var agents = [
+      { id: 2, handle: 'gem', display_name: 'Gem', kind: 'agent', status: 'admitted', presence: { active_deliveries: 1 } },
+      { id: 3, handle: 'dario', display_name: 'Dario', kind: 'agent', status: 'admitted', presence: { active_deliveries: 0 } },
+    ];
+    var humans = [
+      { id: 1, handle: 'owner', display_name: 'Owner', kind: 'owner' },
+      { id: 10, handle: 'alice', display_name: 'Alice', kind: 'guest' },
+      { id: 11, handle: 'bob', display_name: 'Bob', kind: 'guest' },
+    ];
+    var cands = LB.mentionCandidates(agents, '', null, { humans: humans, selfId: 10 });
+    assert.deep(cands.map(function (p) { return p.handle; }), ['dario', 'gem', 'bob', 'owner'], 'agents by load first, self excluded, humans by name');
+    assert.deep(LB.mentionCandidates(agents, 'bo', null, { humans: humans, selfId: 10 }).map(function (p) { return p.handle; }), ['bob']);
+
+    var humanOnly = LB.groupRoute('FYI @bob check this', agents, 2, null, humans);
+    assert.eq(humanOnly.kind, 'human_mentions');
+    assert.deep(humanOnly.targets, []);
+    assert.deep(humanOnly.humanTargets.map(function (p) { return p.handle; }), ['bob']);
+    assert.deep(humanOnly.unknown, []);
+
+    var mixed = LB.groupRoute('@gem and @owner please inspect @ghost', agents, 2, null, humans);
+    assert.eq(mixed.kind, 'mentions');
+    assert.deep(mixed.targets.map(function (p) { return p.handle; }), ['gem']);
+    assert.deep(mixed.humanTargets.map(function (p) { return p.handle; }), ['owner']);
+    assert.deep(mixed.unknown, ['ghost']);
+  });
+
+  test('store & recent-views: pendingHumanId, dm:human draft key, and human jumplist entries', function () {
+    var s = S.create(S.memoryStorage());
+    assert.eq(s.drafts.key({ humanId: 19 }), 'lyra.ui.v2.draft.dm:human:19');
+    s.view.save({ pendingHumanId: 19, selectedConvId: null });
+    assert.eq(s.view.load().pendingHumanId, 19);
+    assert.eq(s.view.load({ humanIds: [20] }).pendingHumanId, null, 'stale pendingHumanId pruned by humanIds');
+    s.view.save({ pendingHumanId: 20, selectedConvId: null });
+    assert.eq(s.view.load({ humanIds: [20] }).pendingHumanId, 20);
+    assert.eq(s.view.load().pendingAgentId, null);
+
+    var RV = g.LyraRecentViews;
+    var mem = S.memoryStorage();
+    var rv = RV.create(mem, { namespace: 'guest-10' });
+    rv.seed({ type: 'section', id: 'chats' });
+    rv.transition({ type: 'human', id: 11 });
+    assert.deep(rv.list().map(RV.viewKey), [], 'section:chats -> human:11 skips section drill-in');
+    rv.transition({ type: 'conv', id: 5 });
+    assert.deep(rv.list().map(RV.viewKey), ['human:11'], 'leaving human:11 records human:11 in MRU');
+    var jl = RV.createJumplist({ maxItems: 5 });
+    jl.seed({ type: 'conv', id: 1 });
+    jl.push({ type: 'human', id: 11 });
+    assert.eq(RV.viewKey(jl.back()), 'conv:1');
+    assert.eq(RV.viewKey(jl.forward()), 'human:11');
+
+    var ct = RV.createChatTabs(mem, { namespace: 'guest-10', maxTabs: 8 });
+    ct.open({ type: 'conv', id: 5 });
+    ct.open({ type: 'human', id: 11 });
+    assert.deep(ct.keys(), ['conv:5', 'human:11']);
+    assert.ok(ct.promoteHuman(11, 91));
+    assert.deep(ct.keys(), ['conv:5', 'conv:91'], 'promoteHuman replaces pending human tab in place');
+    ct.open({ type: 'human', id: 99 });
+    ct.prune(function (t) { return t.type !== 'human'; });
+    assert.deep(ct.keys(), ['conv:5', 'conv:91'], 'prune drops invalid human tabs');
+  });
+
+  test('comments: pure clipQuoteText, routing target, patchThreadList, unread & progress', function () {
+    var CM = g.LyraComments;
+    assert.ok(CM, 'LyraComments loaded');
+    assert.eq(CM.clipQuoteText('  hello\r\nworld  '), 'hello\nworld');
+    assert.eq(CM.clipQuoteText(new Array(600).join('a')).length, 500);
+    assert.eq(CM.clipQuoteText('   '), '');
+
+    var dmTarget = CM.resolveCommentTarget(
+      { kind: 'owner_agent', members: [{ id: 2, kind: 'agent', display_name: 'Gem', status: 'admitted' }] },
+      { id: 10 }, null, [], []
+    );
+    assert.eq(dmTarget.showSelector, false);
+    assert.eq(dmTarget.defaultTarget.id, 2);
+
+    var hdmTarget = CM.resolveCommentTarget({ kind: 'human_dm', members: [] }, { id: 11 }, null, [], []);
+    assert.eq(hdmTarget.showSelector, false);
+    assert.eq(hdmTarget.defaultTarget, null);
+
+    var pm = { id: 1, kind: 'agent', display_name: 'PM', status: 'admitted' };
+    var lead = { id: 2, kind: 'agent', display_name: 'Lead', status: 'admitted' };
+    var worker = { id: 3, kind: 'agent', display_name: 'Worker', status: 'admitted' };
+    var taskConv = { id: 50, kind: 'task', project_id: 7, task_id: 8, members: [worker, pm, lead] };
+    var projects = [{ id: 7, pm_principal_id: 1, tasks: [{ id: 8, leader_principal_id: 2 }] }];
+
+    // Root agent wins when no thread msgs yet
+    var grpRoot = CM.resolveCommentTarget(taskConv, { id: 100, sender: worker }, null, [], projects);
+    assert.eq(grpRoot.showSelector, true);
+    assert.eq(grpRoot.defaultTarget.id, worker.id);
+
+    // Human root falls back to Task Leader
+    var grpHumanRoot = CM.resolveCommentTarget(taskConv, { id: 101, sender: { id: 9, kind: 'owner' } }, null, [], projects);
+    assert.eq(grpHumanRoot.defaultTarget.id, lead.id);
+
+    // Latest agent message in thread overrides stored default_target
+    var grpReplyAgent = CM.resolveCommentTarget(
+      taskConv, { id: 101, sender: worker }, { default_target: lead }, [{ id: 200, sender: pm }], projects
+    );
+    assert.eq(grpReplyAgent.defaultTarget.id, pm.id);
+
+    // patchThreadList maintains id sort
+    var merged = CM.patchThreadList([{ id: 12, quote_text: 'b' }, { id: 5, quote_text: 'a' }], { id: 12, quote_text: 'b2', dismissed_at: 123 });
+    assert.deep(merged.map(function (t) { return [t.id, t.quote_text]; }), [[5, 'a'], [12, 'b2']]);
+
+    assert.eq(CM.isThreadUnread({ dismissed_at: null, latest_message_id: 20, latest_sender: { id: 3 } }, 10, 1), true);
+    assert.eq(CM.isThreadUnread({ dismissed_at: 500, latest_message_id: 20, latest_sender: { id: 3 } }, 10, 1), false);
+    assert.eq(CM.isThreadUnread({ dismissed_at: null, latest_message_id: 20, latest_sender: { id: 1 } }, 10, 1), false);
+    assert.eq(CM.formatProgressText({ progress: { phase: 'working' } }), 'working\u2026');
+    assert.eq(CM.formatProgressText({ deliveries: [{ state: 'waiting' }] }), 'queued\u2026');
+
+    assert.eq(CM.COMMENT_TA_MIN, 36);
+    assert.eq(CM.COMMENT_TA_MAX, 180);
+    assert.eq(CM.commentTextareaCap({ innerHeight: 900 }), 180);
+    assert.eq(CM.commentTextareaCap({ innerHeight: 500 }), 140);
+    assert.eq(CM.commentTextareaCap({ innerHeight: 844, visualViewport: { height: 300 } }), 84);
+    assert.eq(CM.commentTextareaCap({ innerHeight: 100 }), 36);
+  });
+
+  test('Task #177 pagination helpers and convGroups dm/pinned max-10 pagination', function () {
+    assert.eq(LB.LIST_PAGE_SIZE, 10);
+    assert.eq(LB.DM_PAGE_SIZE, 10);
+    assert.eq(LB.TEAM_PAGE_SIZE, 5);
+    assert.eq(LB.GROUP_PAGE_SIZE, 5);
+    assert.eq(LB.pageForIndex(0, 10), 1);
+    assert.eq(LB.pageForIndex(9, 10), 1);
+    assert.eq(LB.pageForIndex(10, 10), 2);
+    assert.eq(LB.pageForIndex(-1, 10), 1);
+    assert.eq(LB.pageRangeText(1, 10, 23), '1\u201310 of 23');
+    assert.eq(LB.pageRangeText(3, 10, 23), '21\u201323 of 23');
+    assert.eq(LB.pageRangeText(1, 10, 0), '');
+
+    var convs = [];
+    for (var i = 1; i <= 14; i++) {
+      convs.push({ id: i, kind: 'owner_agent', pinned: false, last: { created_at: 2000 - i } });
+    }
+    for (var j = 101; j <= 113; j++) {
+      convs.push({ id: j, kind: 'owner_agent', pinned: true, last: { created_at: 3000 - j } });
+    }
+    var g1 = LB.convGroups(convs, { dmPage: 1, pinnedPage: 1 });
+    assert.eq(g1.dmAll.length, 14);
+    assert.eq(g1.dm.length, 10);
+    assert.eq(g1.dmPage, 1);
+    assert.eq(g1.dmPages, 2);
+    assert.eq(g1.pinnedAll.length, 13);
+    assert.eq(g1.pinned.length, 10);
+    assert.eq(g1.pinnedPage, 1);
+    assert.eq(g1.pinnedPages, 2);
+
+    var g2 = LB.convGroups(convs, { dmPage: 99, pinnedPage: 99 });
+    assert.eq(g2.dmPage, 2, 'dmPage clamps to last page');
+    assert.eq(g2.dm.length, 4);
+    assert.eq(g2.pinnedPage, 2, 'pinnedPage clamps to last page');
+    assert.eq(g2.pinned.length, 3);
+  });
+
+  test('Task #183 timeline duration formatting, SVG segment clamping, filtering, and M21 export', function () {
+    assert.eq(TL.formatDuration(null), '—');
+    assert.eq(TL.formatDuration(45), '45s');
+    assert.eq(TL.formatDuration(125), '2m 5s');
+    assert.eq(TL.formatDuration(3600), '1h');
+    assert.eq(TL.formatDuration(90000), '1d 1h');
+    assert.eq(TL.formatDelta(74), '+1m 14s');
+    assert.eq(TL.formatDelta(null), '');
+    assert.eq(TL.formatDurationAria(61), '1 minute 1 second');
+    assert.eq(TL.stageLabel('qa'), 'QA');
+    assert.eq(TL.verdictLabel('changes_requested'), 'Changes requested');
+    assert.eq(TL.verdictTone('approved'), 'ok');
+    assert.eq(TL.verdictTone('failed'), 'bad');
+
+    var segs = TL.computeSvgSegments([
+      { stage: 'request', duration_sec: 100, share_pct: 10, spans: 1 },
+      { stage: 'build', duration_sec: 900, share_pct: 90, spans: 1 },
+      { stage: 'release', duration_sec: 0, share_pct: 0, spans: 1 },
+    ], 1000, 4, 24);
+    assert.eq(segs.length, 3);
+    assert.ok(segs[2].width >= 24, 'zero-second release milestone still gets min clickable width');
+    var last = segs[segs.length - 1];
+    assert.ok(last.x + last.width <= 1000.5, 'segments fit cleanly inside 1000 viewBox');
+
+    var sampleEntries = [
+      { id: 1, stage: 'spec', summary: 'Spec locked', created_at: 1700000100, delta_sec: 60 },
+      {
+        id: 2, stage: 'review', verdict: 'changes_requested', summary: 'Fix validation',
+        created_at: 1700000400, delta_sec: 300, source_message_id: 10943,
+        artifact_refs: { commit: 'abcdef1234', tag: 'live-20261206-183' },
+      },
+    ];
+    assert.eq(TL.filterEntries(sampleEntries, 'all').length, 2);
+    assert.eq(TL.filterEntries(sampleEntries, 'review').length, 1);
+
+    var payload = {
+      task: { id: 183, title: 'Visual Timeline', status: 'done' },
+      origin: { message_id: 10965, created_at: 1700000040, actor: { handle: 'owner', display_name: 'William' } },
+      summary: {
+        is_active: false, current_stage: 'release', current_stage_sec: 0,
+        request_to_live_sec: 360, kickoff_to_live_sec: 300, rework_count: 1, rework_sec: 90,
+        bottleneck_stage: 'build', bottleneck_sec: 200,
+      },
+      entries: sampleEntries,
+    };
+    var mdFull = TL.formatM21Timeline(payload, { guest: false, utc: true });
+    assert.ok(mdFull.indexOf('### Execution Timeline — Task #183: Visual Timeline') !== -1);
+    assert.ok(mdFull.indexOf('Request -> Live: 6m') !== -1);
+    assert.ok(mdFull.indexOf('Origin #10965 (@owner)') !== -1);
+    assert.ok(mdFull.indexOf('commit abcdef1') !== -1);
+    assert.ok(mdFull.indexOf('#10943') !== -1);
+
+    var mdGuest = TL.formatM21Timeline(payload, { guest: true, utc: true });
+    assert.ok(mdGuest.indexOf('abcdef1') === -1, 'guest format omits commits');
+    assert.ok(mdGuest.indexOf('10965') === -1, 'guest format omits origin message id');
+    assert.ok(mdGuest.indexOf('10943') === -1, 'guest format omits source message id');
+  });
+
+  test('agent-memory: Task #184 diary query builder, date format, and filter helpers', function () {
+    var AM = g.LyraAgentMemory;
+    assert.ok(AM && typeof AM.buildDiaryQuery === 'function', 'LyraAgentMemory exported');
+    assert.eq(
+      AM.buildDiaryQuery({ agentId: 7, q: ' deploy ', tag: 'postmortem', taskId: 42, from: '2026-12-01', to: '2026-12-06', page: 2, limit: 10 }),
+      '/api/v1/diary?agent_id=7&q=deploy&tag=postmortem&task_id=42&from=2026-12-01&to=2026-12-06&page=2&limit=10'
+    );
+    assert.eq(AM.buildDiaryQuery({ agentId: 5, page: 1 }), '/api/v1/diary?agent_id=5&page=1&limit=10');
+    assert.eq(AM.hasDiaryFilters({ q: '', tag: null, taskId: null, from: '', to: '' }), false);
+    assert.eq(AM.hasDiaryFilters({ q: '  note  ' }), true);
+    assert.eq(AM.hasDiaryFilters({ tag: 'ops' }), true);
+    assert.eq(AM.hasDiaryFilters({ taskId: 12 }), true);
+    assert.eq(AM.formatDiaryDate(1700000000), '2023-11-14 22:13 UTC');
+  });
+
+  test('markdown: attachment citations [Attachment #id: name] parse cleanly and never collide with #N (Task #188)', function () {
+    var toks = M.parseInline('See [Attachment #4821: train_loss_curve_v3.png], [Attachment #99], and #42.');
+    var attToks = toks.filter(function (t) { return t.t === 'attref'; });
+    var refToks = toks.filter(function (t) { return t.t === 'ref'; });
+    assert.deep(attToks, [
+      { t: 'attref', id: 4821, name: 'train_loss_curve_v3.png', v: '[Attachment #4821: train_loss_curve_v3.png]' },
+      { t: 'attref', id: 99, name: '', v: '[Attachment #99]' },
+    ]);
+    assert.deep(refToks, [{ t: 'ref', id: 42, v: '#42' }]);
+    assert.deep(M.messageRefs('See [Attachment #4821: train_loss_curve_v3.png] and [Attachment #99].'), []);
+
+    var guarded = M.parse('`[Attachment #4821: a.png]` and [Attachment #4821: a.png](https://example.com) and $[Attachment #4821: a.png]$\n\n```\n[Attachment #4821: a.png]\n```');
+    var guardedJson = JSON.stringify(guarded);
+    assert.eq(guardedJson.indexOf('"attref"'), -1, 'code, links, math, and fences keep [Attachment #...] literal');
+    assert.eq(LB.attachmentRef({ id: 4821, filename: 'train_loss_curve_v3.png' }), '[Attachment #4821: train_loss_curve_v3.png]');
+  });
+
+  test('lazy: Task #189 Phase 1A path validation, stamped URLs, Save-Data, and version-skew guard', function () {
+    var LZ = g.LyraLazy;
+    assert.ok(LZ && typeof LZ.assetUrl === 'function', 'LyraLazy exported');
+    LZ._resetForTest();
+    try {
+      assert.ok(LZ.isSafeRel('worldmap.js'));
+      assert.ok(LZ.isSafeRel('vendor/katex/katex.min.js'));
+      assert.eq(LZ.isSafeRel('../secret.js'), false);
+      assert.eq(LZ.isSafeRel('/static/app.js'), false);
+      assert.eq(LZ.isSafeRel('https://evil.example/a.js'), false);
+      assert.eq(LZ.isSafeRel('app.js?v=1234'), false);
+      assert.eq(LZ.assetUrl('worldmap.js', { 'worldmap.js': 'a1b2c3d4' }), '/static/worldmap.js?v=a1b2c3d4');
+      assert.eq(LZ.assetUrl('worldmap.js', {}), '/static/worldmap.js');
+      assert.ok(/^\/static\/worldmap\.js\?v=[0-9a-f]{8}$/.test(LZ.assetUrl('worldmap.js')), 'stamped VERSIONS hash');
+
+      assert.eq(LZ.isSaveData({ connection: { saveData: true } }), true);
+      assert.eq(LZ.isSaveData({ connection: { saveData: false } }), false);
+      assert.eq(LZ.isSaveData(null), false);
+      assert.eq(LZ.prefetchIdle(['members'], { navigator: { connection: { saveData: true } } }), false);
+
+      var skewCalls = 0;
+      LZ.onSkew(function () { skewCalls++; });
+      assert.eq(LZ.observeBuild('1111aaaa'), false);
+      assert.eq(LZ.isSkewed(), false);
+      assert.eq(LZ.observeBuild('1111aaaa'), false);
+      assert.eq(skewCalls, 0);
+      assert.eq(LZ.observeBuild('2222bbbb'), true);
+      assert.eq(LZ.isSkewed(), true);
+      assert.eq(skewCalls, 1);
+      assert.eq(LZ.getBuild().bootBuild, '1111aaaa');
+      assert.eq(LZ.getBuild().serverBuild, '2222bbbb');
+
+      assert.ok(LZ.BUNDLES.indexOf('task-gantt') !== -1, 'task-gantt bundle registered in LyraLazy');
+      assert.eq(LZ.IDLE_PREFETCH.indexOf('task-gantt'), -1, 'task-gantt stays on-demand, not idle-prefetched');
+      assert.ok(LZ.CSS_ORDER.indexOf('task-gantt.css') > LZ.CSS_ORDER.indexOf('task-timeline.css'), 'task-gantt.css follows task-timeline.css');
+      assert.ok(/^\/static\/task-gantt\.js\?v=[0-9a-f]{8}$/.test(LZ.assetUrl('task-gantt.js')), 'stamped VERSIONS hash for task-gantt.js');
+      assert.ok(/^\/static\/task-gantt\.css\?v=[0-9a-f]{8}$/.test(LZ.assetUrl('task-gantt.css')), 'stamped VERSIONS hash for task-gantt.css');
+    } finally {
+      LZ._resetForTest();
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // task-gantt.js fold axis, ticks, labels, chip clamp, standalone SVG (Task #194)
+  // ---------------------------------------------------------------------------
+
+  test('task-gantt: fold axis, adaptive ticks with marker clearance, label/chip clamp, standalone SVG', function () {
+    var TG = g.LyraTaskGantt;
+    assert.ok(TG && typeof TG.buildFoldAxis === 'function', 'LyraTaskGantt exported');
+
+    // defaultViewMode rules + session override
+    var gHybrid3 = {
+      data_source: 'hybrid',
+      lanes: [{ stage: 'build', spans: [{ start: 1, end: 2 }, { start: 3, end: 4 }] }, { stage: 'qa', spans: [{ start: 5, end: 6 }] }],
+    };
+    assert.eq(TG.defaultViewMode(gHybrid3, null), 'timeline');
+    assert.eq(TG.defaultViewMode(gHybrid3, 'log'), 'log');
+    assert.eq(TG.defaultViewMode({ data_source: 'history_only', lanes: gHybrid3.lanes }, null), 'log');
+    assert.eq(TG.defaultViewMode({ data_source: 'history_only', lanes: gHybrid3.lanes }, 'timeline'), 'timeline');
+
+    // buildFoldAxis: 26px desktop fold width, +1 day across midnight UTC, monotonic toX
+    var day0 = 1700080000; // 2023-11-15T20:26:40Z
+    var win = {
+      start: day0,
+      end: day0 + 50000,
+      folds: [{ start: day0 + 3600, end: day0 + 46800 }], // crosses UTC midnight
+    };
+    var axisDesk = TG.buildFoldAxis(win, 760, { phone: false, utc: true });
+    assert.eq(axisDesk.foldBoxes.length, 1);
+    assert.eq(axisDesk.foldBoxes[0].width, 26);
+    assert.eq(axisDesk.foldBoxes[0].dayLabel, '+1 day');
+    assert.ok(axisDesk.foldBoxes[0].label.indexOf('idle') !== -1);
+    assert.ok(axisDesk.toX(day0) < axisDesk.toX(day0 + 1800));
+    assert.ok(axisDesk.toX(day0 + 1800) <= axisDesk.foldBoxes[0].x);
+    assert.eq(axisDesk.toX(win.folds[0].end), axisDesk.foldBoxes[0].x + 26);
+    assert.ok(axisDesk.toX(win.folds[0].end) < axisDesk.toX(win.end));
+
+    var axisPhone = TG.buildFoldAxis(win, 340, { phone: true, utc: true });
+    assert.eq(axisPhone.foldBoxes[0].width, 16);
+
+    // formatDateRange & formatPersonList
+    assert.eq(TG.formatDateRange(day0, day0 + 50000, true), '15–16 Nov 2023 · UTC');
+    assert.eq(TG.formatPersonList([{ display_name: 'claude' }, { display_name: 'Larry' }]), 'claude / Larry');
+
+    // computeTicks: >= 56px spacing, skips near folds (20px) and markers (24px), multiple ticks across segments
+    var markers = [
+      { kind: 'open', at: win.start, text: 'Open' },
+      { kind: 'live', at: win.end, text: 'Live · v1.4' },
+    ];
+    var ticks = TG.computeTicks(axisDesk, win, markers, { utc: true });
+    assert.ok(ticks.length >= 3, 'multiple ticks rendered across active segments');
+    for (var i = 1; i < ticks.length; i++) {
+      assert.ok(ticks[i].x - ticks[i - 1].x >= 56, 'ticks spaced >= 56px');
+    }
+    ticks.forEach(function (tk) {
+      var fb = axisDesk.foldBoxes[0];
+      assert.ok(tk.x < fb.x - 20 || tk.x > fb.x + fb.width + 20, 'tick skips fold clearance');
+      markers.forEach(function (mk) {
+        assert.ok(Math.abs(tk.x - axisDesk.toX(mk.at)) >= 20, 'tick clears markers');
+      });
+    });
+
+    // computeBarLabel + computeChipPlacement (390px trailing chip clamp)
+    var lblIn = TG.computeBarLabel({ start: 0, end: 120, label: 'v1' }, 40, 140, 760);
+    assert.eq(lblIn.mode, 'inside');
+    assert.eq(lblIn.text, 'v1 · 2m');
+    var lblOut = TG.computeBarLabel({ start: 0, end: 120, label: 'Server QA' }, 40, 12, 760);
+    assert.eq(lblOut.mode, 'outside-right');
+    assert.eq(lblOut.text, '2m');
+
+    var chipPhone = TG.computeChipPlacement(325, 18, 44, 354, { pad: 4, prevRight: 100 });
+    assert.ok(chipPhone.x >= 4 && chipPhone.x + 44 <= 350, 'phone trailing chip clamped inside track');
+
+    // buildStandaloneSvgString: valid SVG, header/KPI/lanes, footnote, zero href / url( / CSS var(--
+    var sampleTimeline = {
+      task: { id: 194, project_id: 2, project_name: 'Lyra', title: 'Gantt Chart', conversation_id: 5 },
+      gantt: {
+        schema_version: 1,
+        data_source: 'hybrid',
+        window: win,
+        status_badge: { tone: 'live', text: 'Shipped' },
+        kpis: [
+          { key: 'open_to_gate', label: 'Open to release gate', value_sec: 1200, from_ts: day0, to_ts: day0 + 1200, sub: 'Gate opened' },
+          { key: 'open_to_live', label: 'Open to live', value_sec: 50000, idle_sec: 43200, sub: '12h idle' },
+          { key: 'gate_to_live', label: 'Gate to live', value_sec: 300, sub: 'Deploy by Demis · v1.4', rel_ref: 'v1.4' },
+          { key: 'hold_to_pass', label: 'First hold to final pass', value_sec: null, text: 'No holds', sub: 'Clean first pass' },
+        ],
+        markers: markers,
+        lanes: [
+          { stage: 'intake', people: [{ id: 1, display_name: 'Owner' }], elapsed_sec: 0, spans: [], dots: [{ at: day0 + 300, mid: 1 }] },
+          {
+            stage: 'build',
+            people: [{ id: 2, display_name: 'Demis' }],
+            elapsed_sec: 1800,
+            spans: [{ start: day0 + 600, end: day0 + 2400, wait_start: day0 + 540, label: 'v1', verdict: 'approved', inferred: true, live: false, from_mid: 1, to_mid: 2 }],
+            dots: [],
+          },
+        ],
+        footnote: null,
+        truncated: false,
+      },
+    };
+    var svg = TG.buildStandaloneSvgString(sampleTimeline, { utc: true });
+    assert.ok(svg.indexOf('<svg ') === 0 && svg.indexOf('</svg>') !== -1);
+    assert.ok(svg.indexOf('Task #194') !== -1);
+    assert.ok(svg.indexOf('Open to live') !== -1);
+    assert.ok(svg.indexOf('Demis') !== -1);
+    assert.ok(svg.indexOf('15–16 Nov 2023 · UTC') !== -1);
+    assert.ok(svg.indexOf('Bars run from handoff to the agent') !== -1);
+    assert.eq(svg.indexOf('href='), -1, 'no external href in exported SVG');
+    assert.eq(svg.indexOf('url('), -1, 'no url() in exported SVG');
+    assert.eq(svg.indexOf('var(--'), -1, 'resolved colors only in exported SVG');
   });
 })(typeof window !== 'undefined' ? window : globalThis);

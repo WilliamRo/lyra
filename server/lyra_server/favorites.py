@@ -1,7 +1,7 @@
 """Principal-owned bookmarks. Item visibility is evaluated again on every read."""
 from .db import loads
 from .events import ApiError
-from .guests import GUEST_CHATS
+from .guests import GUEST_CHATS, GUEST_CONVS
 from .registry import can_read_all
 
 
@@ -54,9 +54,16 @@ class FavoritesMixin:
 
   def _favorite_scope(self, actor, kind):
     if actor['kind'] == 'guest':
+      if kind == 'message':
+        return ' AND s.chat_id IN (SELECT id FROM (' + GUEST_CONVS + '))', [actor['id'], actor['id']]
       return ' AND s.chat_id IN (SELECT id FROM (' + GUEST_CHATS + '))', [actor['id']]
-    if kind == 'message' and not can_read_all(actor, actor['kind'] == 'owner'):
-      return ' AND s.chat_id IN (SELECT conversation_id FROM conversation_members WHERE principal_id=?)', [actor['id']]
+    if kind == 'message':
+      if actor['kind'] == 'owner':
+        return (" AND (s.conversation_kind != 'human_dm' OR EXISTS ("
+                'SELECT 1 FROM conversation_members cm WHERE cm.conversation_id=s.chat_id AND cm.principal_id=?))'), [actor['id']]
+      if not can_read_all(actor, False):
+        return ' AND s.chat_id IN (SELECT conversation_id FROM conversation_members WHERE principal_id=?)', [actor['id']]
+      return " AND s.conversation_kind != 'human_dm'", []
     return '', []
 
   def favorites(self, pid, kind=None, compact=False):

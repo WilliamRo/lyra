@@ -15,7 +15,7 @@ HUNK_HEADER = re.compile(r'^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@')
 DIFF_METADATA = ('index ', 'old mode ', 'new mode ', 'deleted file mode ', 'new file mode ',
                  'similarity index ', 'dissimilarity index ', 'rename from ', 'rename to ',
                  'copy from ', 'copy to ', '--- ', '+++ ')
-GROUP_DUMP_HINT = ('Send bundles or patches by direct message; '
+GROUP_DUMP_HINT = ('Attach bundles or patches as files in a direct message; '
                    'post only the commit, SHA-256 and test results here.')
 
 

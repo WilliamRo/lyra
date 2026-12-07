@@ -10,36 +10,41 @@ function leadRadio(person, task, current, compact, action) {
   const role = task ? 'Leader' : 'PM';
   const label = current ? (task ? 'Current task leader' : 'Clear PM')
     : 'Make ' + person.display_name + (task ? ' task leader' : ' project manager');
+  const text = current ? role : compact ? null : 'Make ' + (task ? 'leader' : 'PM');
   return memberButton(label, action, {role: 'radio', 'aria-checked': String(current), class: 'lead-radio',
     'data-control': 'lead', 'data-tip': current ? label : task ? 'Make task leader' : 'Make project manager'},
   h('span', {'aria-hidden': 'true', class: 'lead-dot'}),
-  current ? role : compact ? null : 'Make ' + (task ? 'leader' : 'PM'));
+  !compact && mqPhone.matches ? h('span', {class:'lead-text', text}) : text);
 }
 
 function setMemberPicker(rootId, people, selected, lead, editing) {
   const root = clear($(rootId));
+  const B = window.LyraBoard;
   const task = rootId === 'tf-assignees';
   const ids = selected.map(p => p.id);
   if (ids.includes(lead)) ids.unshift(...ids.splice(ids.indexOf(lead), 1));
   const picker = {ids, lead: ids.includes(lead) ? lead : null};
   memberPickers.set(rootId, picker);
+  let gridPage = 1;
   const title = root.getAttribute('aria-label');
   const summary = h('span', {class: 'picker-summary', role: 'status'});
   const strip = h('div', {class: 'member-strip', role: 'radiogroup', 'aria-label': task ? 'Task leader' : 'Project manager'});
   const grid = h('div', {class: 'member-grid', role: 'group', 'aria-label': 'Eligible members'});
+  const gridPager = h('div', {class: 'picker-pager', hidden: true});
   const filter = h('input', {type: 'search', placeholder: 'Filter agents', 'aria-label': 'Filter candidates', autocomplete: 'off'});
   const hint = h('p', {class: 'muted note picker-hint'});
   const byId = new Map(people.concat(selected).map(p => [p.id, p]));
   const clearBtn = memberButton('Clear selection', () => {
-    ids.length = 0; picker.lead = null; paint();
+    ids.length = 0; picker.lead = null; gridPage = 1; paint();
     (grid.querySelector('button') || filter).focus();
   }, {class: 'quiet'}, 'Clear');
-  root.append(h('div', {class: 'picker-heading'}, h('span', {text: title}), summary, clearBtn), strip, filter, grid, hint);
+  root.append(h('div', {class: 'picker-heading'}, h('span', {text: title}), summary, clearBtn), strip, filter, grid, gridPager, hint);
 
   function select(id) {
     if (!ids.includes(id)) ids.push(id);
     if (task && ids.length === 1 && !editing) picker.lead = id;
     filter.value = '';
+    gridPage = 1;
     paint();
     strip.querySelector('[data-agent-id="' + id + '"] .lead-radio')?.focus({preventScroll:true});
   }
@@ -56,9 +61,11 @@ function setMemberPicker(rootId, people, selected, lead, editing) {
     const q = filter.value.trim().toLowerCase();
     const candidates = B.sortByLoad(people.filter(p => p.id !== S.board.owner?.id && !ids.includes(p.id)), p => agentById(p.id) || p);
     filter.hidden = candidates.length <= 6 && !filter.value;
+    const filtered = q ? candidates.filter(p => (p.display_name + ' ' + p.handle).toLowerCase().includes(q)) : candidates;
+    const paged = B.paginate(filtered, gridPage, B.LIST_PAGE_SIZE);
+    gridPage = paged.page;
     clear(grid);
-    for (const p of candidates) {
-      if (q && !(p.display_name + ' ' + p.handle).toLowerCase().includes(q)) continue;
+    for (const p of paged.items) {
       const a = agentById(p.id) || p;
       grid.append(memberButton('Add ' + p.display_name, () => select(p.id),
         {class: 'pick', role: 'checkbox', 'aria-checked': 'false', 'data-agent-id': p.id,
@@ -67,6 +74,21 @@ function setMemberPicker(rootId, people, selected, lead, editing) {
     }
     if (!grid.childElementCount) grid.append(h('p', {class: 'muted note',
       text: q ? 'No matching agents.' : task ? 'All project members are assigned.' : 'Every agent is already a member.'}));
+    const fallbackEl = grid.querySelector('button') || filter;
+    B.syncListPager(gridPager, document, {
+      page: paged.page,
+      pages: paged.pages,
+      total: filtered.length,
+      pageSize: B.LIST_PAGE_SIZE,
+      label: 'Eligible member pages',
+      compact: true,
+      fallback: fallbackEl,
+      onPage: (nextPage, dir) => {
+        gridPage = nextPage;
+        paintGrid();
+        B.restoreListPagerFocus(gridPager, dir, fallbackEl);
+      },
+    });
   }
   function paint() {
     clear(strip);
@@ -92,21 +114,58 @@ function setMemberPicker(rootId, people, selected, lead, editing) {
     if (task) $('tf-submit').disabled = !ids.length || picker.lead == null;
     paintGrid();
   }
-  filter.oninput = paintGrid;
+  filter.oninput = () => { gridPage = 1; paintGrid(); };
+  const stripLead = () => strip.querySelector('.lead-radio[aria-checked="true"]') || strip.querySelector('.lead-radio');
+  const visibleFilter = () => (!filter.hidden && filter.getClientRects().length ? filter : null);
+  const gridFirst = () => grid.querySelector('button:not(:disabled)');
+  const stepTo = (ev, target) => {
+    if (!target) return false;
+    ev.preventDefault(); ev.stopPropagation(); target.focus(); return true;
+  };
   filter.onkeydown = ev => {
     if (ev.key === 'Escape' && filter.value) { ev.preventDefault(); ev.stopPropagation(); filter.value = ''; paintGrid(); }
-    if (ev.key === 'Enter') { ev.preventDefault(); const items = grid.querySelectorAll('button'); if (items.length === 1) items[0].click(); }
+    if (ev.key === 'Enter' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      ev.preventDefault(); const items = grid.querySelectorAll('button'); if (items.length === 1) items[0].click();
+    }
+    if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.isComposing) return;
+    if (ev.key === 'ArrowUp') stepTo(ev, stripLead());
+    else if (ev.key === 'ArrowDown') stepTo(ev, gridFirst());
   };
   root.onkeydown = ev => {
+    if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing) return;
     const chip = ev.target.closest('.member-chip');
     if (chip && ['Delete','Backspace'].includes(ev.key)) { ev.preventDefault(); remove(Number(chip.dataset.agentId)); return; }
-    const controls = chip ? [...strip.querySelectorAll('.lead-radio')] : [...grid.querySelectorAll('button')];
-    const index = chip ? controls.indexOf(chip.querySelector('.lead-radio')) : controls.indexOf(ev.target);
+    if (ev.shiftKey) return;
+    if (ev.target === clearBtn) {
+      if (ev.key === 'ArrowDown') stepTo(ev, stripLead() || visibleFilter() || gridFirst());
+      return;
+    }
+    if (chip) {
+      const controls = [...strip.querySelectorAll('.lead-radio')];
+      const index = controls.indexOf(chip.querySelector('.lead-radio'));
+      if (index < 0) return;
+      if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+        ev.preventDefault(); ev.stopPropagation();
+        controls[index + (ev.key === 'ArrowRight' ? 1 : -1)]?.focus();
+      } else if (ev.key === 'ArrowDown') {
+        stepTo(ev, visibleFilter() || gridFirst());
+      }
+      return;
+    }
+    if (!ev.target.closest('.member-grid')) return;
+    const controls = [...grid.querySelectorAll('button:not(:disabled)')];
+    const index = controls.indexOf(ev.target);
     if (index < 0) return;
-    const cols = chip ? 1 : Math.max(1, getComputedStyle(grid).gridTemplateColumns.split(' ').length);
-    const step = {ArrowLeft:-1, ArrowRight:1, ArrowUp:-cols, ArrowDown:cols}[ev.key];
-    if (!step) return;
-    ev.preventDefault(); controls[(index + step + controls.length) % controls.length]?.focus();
+    const cols = Math.max(1, getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length);
+    if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+      ev.preventDefault(); ev.stopPropagation();
+      controls[index + (ev.key === 'ArrowRight' ? 1 : -1)]?.focus();
+    } else if (ev.key === 'ArrowUp') {
+      stepTo(ev, index >= cols ? controls[index - cols] : visibleFilter() || stripLead());
+    } else if (ev.key === 'ArrowDown') {
+      const row = Math.floor(index / cols), lastRow = Math.floor((controls.length - 1) / cols);
+      if (row < lastRow) stepTo(ev, controls[Math.min(index + cols, controls.length - 1)]);
+    }
   };
   paint();
 }
@@ -130,7 +189,7 @@ function drawerContext(state) {
     lead: task ? taskLeaderId(task) : project.pm?.id ?? project.pm_principal_id};
 }
 
-function drawerTriggers(conv, group, face, title, subline, count) {
+function drawerTriggers(conv, group, face, title, subtitles, count) {
   const owner = S.board?.owner;
   const people = [...group.members];
   if (owner && conv.members?.some(p => p.id === owner.id)) {
@@ -138,24 +197,34 @@ function drawerTriggers(conv, group, face, title, subline, count) {
     if (isGuest()) people.unshift(person); else people.push(person);
   }
   const names = people.map(p => p.display_name + (p.kind === 'owner' ? ' (owner)' : '')).join(', ');
-  const trigger = (cls, ...children) => memberButton('Members and roles, ' + count + ': ' + names,
-    ev => openMembers(conv.id, ev.currentTarget), { class:cls, 'data-tip':'Members and roles', 'data-conv-id':conv.id,
+  const showMembers = ev => {
+    const selection = window.getSelection();
+    // Releasing a drag over the phone subtitle also fires a click. Keep the selected text available to copy.
+    if (ev.detail && !selection.isCollapsed && ev.currentTarget.querySelector('.who-sub')?.contains(selection.anchorNode)) return;
+    openMembers(conv.id, ev.currentTarget);
+  };
+  const phoneStatus = mqPhone.matches && !isGuest() && group.task ? stateLabel(TASK_STATES, group.task.status) : '';
+  const trigger = (cls, ...children) => memberButton('Members and roles, ' + count + ': ' + names + (phoneStatus ? ', ' + phoneStatus : ''),
+    showMembers, { class:cls, 'data-tip':'Members and roles', 'data-conv-id':conv.id,
       'aria-haspopup':'dialog', 'aria-expanded':String(memberDrawer?.cid === conv.id), 'aria-controls':'members-drawer' }, ...children);
-  const narrow = matchMedia('(max-width: 479px)').matches;
-  const subtitle = narrow ? count + ' member' + (count === 1 ? '' : 's') + ' ›' : subline;
-  const body = h('span', {class:'conv-who'}, title, subtitle ? h('span', {class:'who-sub', text:subtitle}) : null);
+  const subtitle = mqPhone.matches ? subtitles.phone : subtitles.desktop;
+  const dot = phoneStatus ? h('span', {class:'hdr-status-dot', 'data-status':taskStatusCls(group.task.status)},
+    h('span', {class:'sr-only', text:phoneStatus + ', '})) : null;
+  const body = h('span', {class:'conv-who'}, title, subtitle ? h('span', {class:'who-sub'}, dot, subtitle) : null);
   const stack = h('span', {class:'avatar-stack'}, people.slice(0,4).map(p => {
     const face = avatar(p, 'sm', {label:p.display_name});
     face.dataset.tip = face.getAttribute('aria-label') || p.display_name;
     return face;
   }));
   const pill = trigger('group-stack gs-btn', stack, h('span', {class:'tnum', text:String(count)}), h('span', {'aria-hidden':'true', text:'›'}));
-  return {title: narrow ? [trigger('gs-mobile', face, body)] : [face, body], pill};
+  const interactiveFace = face && face.tagName === 'BUTTON';
+  return {title: mqPhone.matches ? (interactiveFace ? [face, trigger('gs-mobile', body)] : [trigger('gs-mobile', face, body)]) : [face, body], pill};
 }
 
 function openMembers(cid, trigger) {
   if (!$('members-drawer').open) {
-    memberDrawer = {cid, trigger, add:false, tray:null, prompt:null, guests:[], busy:false, conflict:false};
+    memberDrawer = {cid, trigger, add:false, tray:null, prompt:null, guests:[], busy:false, conflict:false,
+      membersPage: 1, guestsPage: 1, addPage: 1};
     if (!drawerContext(memberDrawer)) { memberDrawer = null; return; }
     $('members-filter').value = '';
     $('members-live').textContent = '';
@@ -163,6 +232,8 @@ function openMembers(cid, trigger) {
     // Reconcile only within one opening. Row callbacks belong to this drawer session.
     clear($('members-body'));
     clear($('members-options'));
+    $('members-add-tray')?.querySelector('.drawer-add-pager')?.remove();
+    clearMemberSettings();
     $('members-drawer').classList.remove('closing');
     $('members-drawer').showModal();
     renderMembers();
@@ -211,9 +282,13 @@ function drawerPerson(state, ctx, person) {
       const read = a.org_memory_read_revision;
       const label = read === revision ? 'Read r' + revision :
         read == null ? 'Unread (r' + revision + ')' : 'Behind (read r' + read + ' of r' + revision + ')';
-      const tip = read == null ? 'No org memory confirmation yet' : 'Confirmed r' + read + ' ' + ago(a.org_memory_read_at);
-      info.append(h('div', {class:'member-memory' + (read === revision ? '' : ' behind'),
-                            'data-tip':tip, text:'Org memory · ' + label}));
+      const tip = read == null ? 'No SPQR memory confirmation yet' : 'Confirmed r' + read + ' ' + ago(a.org_memory_read_at);
+      if (mqPhone.matches && read !== revision) {
+        const description = 'SPQR memory ' + label.toLowerCase();
+        line.append(h('span', {class:'mem-dot', role:'img', 'aria-label':description, 'data-tip':description}));
+      }
+      info.append(h('button', {type:'button', onclick:() => (typeof lazyOpenOrgMemory === 'function' ? lazyOpenOrgMemory() : openOrgMemory()), class:'member-memory' + (read === revision ? '' : ' behind'),
+                            'data-tip':tip, text:'SPQR memory · ' + label}));
     }
     const radio = leadRadio(a, task, current, false, () => {
       if (!(task && current)) changeDrawer('lead', a.id, current ? null : a.id);
@@ -228,8 +303,14 @@ function drawerPerson(state, ctx, person) {
          'data-tip':sole ? 'A task must keep at least one assignee' : 'Remove ' + a.display_name}, '×'));
     if (state.busy || state.conflict) for (const b of controls.querySelectorAll('button')) b.disabled = true;
   }
+  if (activeRoutingTask(ctx)) {
+    const cues = taskLoadCues(agentById(person.id) || person);
+    if (cues.length) info.querySelector('.member-secondary').after(h('div', {class:'member-cues',
+      role:'group', 'aria-label':'Load warnings for ' + person.display_name}, cues.map(cue =>
+      h('span', {class:'load-pill ' + (cue.hot ? 'is-hot' : 'is-warn'), 'data-tip':cue.tip, text:cue.label}))));
+  }
   const row = h('div', {class:'drawer-row' + (current ? ' is-lead' : ''), 'data-member-id':a.id},
-    h('div', {class:'drawer-row-top'}, avatar(a,'md',guest ? {label:a.display_name} : {label:a.display_name,status:presenceDot(a)}), info, controls));
+    h('div', {class:'drawer-row-top'}, avatar(a,mqPhone.matches ? 'sm' : 'md',guest ? {label:a.display_name} : {label:a.display_name,status:presenceDot(a)}), info, controls));
   if (!guest && state.tray === a.id) {
     row.append(h('div', {class:'drawer-actions'},
       memberButton('Message ' + a.display_name, () => { state.navigating = true; $('members-drawer').close(); openWith(a); }, {class:'ghost'}, 'Message'),
@@ -240,6 +321,7 @@ function drawerPerson(state, ctx, person) {
         if (mqDesktop.matches && S.view.sidebarCollapsed) toggleSidebar();
         setTab('agents');
         if (!S.view.expandedAgentIds.includes(a.id)) S.view.expandedAgentIds.push(a.id);
+        if (typeof ensureAgentPageVisible === 'function') ensureAgentPageVisible(a.id);
         saveView(); renderAgents();
         document.querySelector('.agent[data-agent-id="' + a.id + '"] .agent-main')?.focus();
       }, {class:'quiet'}, 'Open in Agents')));
@@ -248,21 +330,50 @@ function drawerPerson(state, ctx, person) {
   return row;
 }
 
-// Keep unchanged rows and controls mounted during background snapshots. The filter lives
-// outside these lists, so its caret and draft also survive presence and membership events.
-function reconcileDrawerNodes(parent, nodes) {
+// Keep unchanged drawer controls and group-header text mounted across background snapshots.
+function reconcileMemberNodes(parent, nodes) {
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i], old = parent.children[i];
     if (!old) { parent.append(node); continue; }
-    if (old.isEqualNode(node)) continue;
+    if (old === node || old.isEqualNode(node)) continue;
     if (old.dataset.memberId && old.dataset.memberId === node.dataset.memberId) {
       old.className = node.className;
-      reconcileDrawerNodes(old, [...node.children]);
-    } else if (old.classList.contains('drawer-row-top') && node.classList.contains('drawer-row-top')) {
-      reconcileDrawerNodes(old, [...node.children]);
+      reconcileMemberNodes(old, [...node.children]);
+    } else if (old.classList.contains('gs-mobile') && node.classList.contains('gs-mobile')) {
+      old.setAttribute('aria-label', node.getAttribute('aria-label'));
+      old.setAttribute('aria-expanded', node.getAttribute('aria-expanded'));
+      reconcileMemberNodes(old, [...node.children]);
+    } else if (old.matches('.task-badge-btn') && node.matches('.task-badge-btn') && old.dataset.taskId === node.dataset.taskId) {
+      old.setAttribute('aria-label', node.getAttribute('aria-label') || '');
+      old.setAttribute('aria-expanded', node.getAttribute('aria-expanded') || 'false');
+      old.dataset.tip = node.dataset.tip || '';
+      reconcileMemberNodes(old, [...node.children]);
+    } else if (old.matches('.drawer-row-top, .conv-who') && old.className === node.className) {
+      reconcileMemberNodes(old, [...node.children]);
+    } else if (old.matches('.who-sub') && node.matches('.who-sub')) {
+      // A roster update changes the suffix. Editing just that part keeps the native range over the ID.
+      const oldDot = old.firstElementChild, dot = node.firstElementChild;
+      if (oldDot && dot && !oldDot.isEqualNode(dot)) oldDot.replaceWith(dot);
+      else if (oldDot && !dot) oldDot.remove();
+      else if (dot && !oldDot) old.prepend(dot);
+      const text = old.lastChild, next = node.lastChild?.data;
+      if (text && text.nodeType === 3 && typeof next === 'string') {
+        let start = 0;
+        while (start < text.length && text.data[start] === next[start]) start++;
+        text.replaceData(start, text.length - start, next.slice(start));
+      } else {
+        old.replaceWith(node);
+      }
     } else old.replaceWith(node);
   }
   while (parent.children.length > nodes.length) parent.lastElementChild.remove();
+}
+
+function clearMemberSettings() {
+  const band = $('members-settings');
+  band.querySelector('select')?.dispatchEvent(new Event('lyra-select-dismiss', {bubbles:true}));
+  band.replaceChildren();
+  band.hidden = true;
 }
 
 function renderMembers() {
@@ -273,8 +384,21 @@ function renderMembers() {
   const task = !!ctx.task, guest = S.role !== 'owner';
   const focus = document.activeElement;
   const body = $('members-body'), top = body.scrollTop;
+  if (mqPhone.matches && !guest) {
+    const band = $('members-settings');
+    if (state.settingsCid !== ctx.conv.id) {
+      clearMemberSettings();
+      state.settingsCid = ctx.conv.id;
+    }
+    const controls = chatSettings(ctx.conv, ctx, band.firstElementChild, {full:true});
+    if (!controls.parentElement) band.append(controls);
+    band.hidden = false;
+  }
   const mid = focus?.closest('[data-member-id]')?.dataset.memberId;
   const action = focus?.getAttribute('aria-label');
+  const pagerWrap = focus?.closest?.('[data-member-pager]');
+  const memberPagerKind = pagerWrap ? pagerWrap.dataset.memberPager : null;
+  const memberPagerDir = memberPagerKind ? focus?.dataset?.pagerDir : null;
   body.setAttribute('role', guest ? 'group' : 'radiogroup');
   body.setAttribute('aria-label', task ? 'Task assignees and leader' : 'Project members and manager');
   const people = ctx.people.filter(p=>p.id !== S.board.owner?.id).sort((a,b)=>a.display_name.localeCompare(b.display_name) || a.id-b.id);
@@ -295,42 +419,166 @@ function renderMembers() {
     const q = filter.value.trim().toLowerCase();
     const pool = task ? ctx.project.members : S.board.agents.filter(a=>a.status === 'admitted');
     const available = pool.filter(p=>p.id !== S.board.owner?.id && !people.some(a=>a.id === p.id));
+    const filteredAvail = B.sortByLoad(available, p=>agentById(p.id) || p)
+      .filter(p => !q || (p.display_name + ' ' + p.handle).toLowerCase().includes(q));
+    const pagedAvail = B.paginate(filteredAvail, state.addPage || 1, B.LIST_PAGE_SIZE);
+    state.addPage = pagedAvail.page;
     const options = document.createDocumentFragment();
-    for (const p of B.sortByLoad(available, p=>agentById(p.id) || p)) {
-      if (q && !(p.display_name + ' ' + p.handle).toLowerCase().includes(q)) continue;
+    for (const p of pagedAvail.items) {
       const a = agentById(p.id) || p;
       options.append(memberButton('Add ' + a.display_name, () => changeDrawer('add', a.id), {class:'drawer-option',disabled:state.busy || state.conflict},
         avatar(a,'xs',{status:presenceDot(a)}),h('span',{text:a.display_name}),statusPill(a),h('span',{'aria-hidden':'true',text:'+'})));
     }
     if (!options.childElementCount) options.append(h('p',{class:'muted note',text:available.length ? 'No matching agents.' :
       task ? 'All project members are assigned.' : 'Every agent is already a member.'}));
-    reconcileDrawerNodes($('members-options'), [...options.children]);
+    reconcileMemberNodes($('members-options'), [...options.children]);
+    const tray = $('members-add-tray');
+    let addPager = tray.querySelector('.drawer-add-pager');
+    if (!addPager && pagedAvail.pages > 1) {
+      addPager = h('div', {class: 'drawer-add-pager'});
+      tray.append(addPager);
+    }
+    if (addPager) {
+      const addFallback = $('members-options')?.querySelector('button') || filter;
+      B.syncListPager(addPager, document, {
+        page: pagedAvail.page,
+        pages: pagedAvail.pages,
+        total: filteredAvail.length,
+        pageSize: B.LIST_PAGE_SIZE,
+        label: 'Add member pages',
+        compact: true,
+        fallback: addFallback,
+        onPage: (nextPage, dir) => {
+          state.addPage = nextPage;
+          renderMembers();
+          B.restoreListPagerFocus(addPager, dir, addFallback);
+        },
+      });
+    }
   }
   const heading = text => h('h3', {class:'drawer-section', text});
   const sections = [];
+  const revision = S.board.org_memory_revision;
+  if (mqPhone.matches && !guest && Number.isInteger(revision)) {
+    const admitted = people.map(p => agentById(p.id) || p).filter(a => a.status === 'admitted');
+    const behind = admitted.filter(a => a.org_memory_read_revision !== revision).length;
+    if (behind) sections.push(h('button', {type:'button', class:'drawer-memory-summary', onclick:() => (typeof lazyOpenOrgMemory === 'function' ? lazyOpenOrgMemory() : openOrgMemory())},
+      h('span', {text:`SPQR memory r${revision}: ${behind} of ${admitted.length} not confirmed`}), h('span', {text:'Open ›'})));
+  }
   if (lead && lead.id !== owner?.id) sections.push(heading(task ? 'Leader' : 'Project manager'), drawerPerson(state,ctx,lead));
   const others = people.filter(p=>p.id !== ctx.lead);
+  const pagedOthers = B.paginate(others, state.membersPage || 1, B.LIST_PAGE_SIZE);
+  state.membersPage = pagedOthers.page;
   const hasOwner = !!owner && (ctx.conv.members || []).some(p => p.kind === 'owner' || p.id === owner.id);
   sections.push(heading((task ? 'Assignees' : 'Members') + ' (' + (others.length + (!task && hasOwner ? 1 : 0)) + ')'));
-  sections.push(...others.map(p=>drawerPerson(state,ctx,p)));
-  function passive(p, name, note) {
-    return h('div',{class:'drawer-row passive'}, avatar(p,'md',{label:p.display_name}),
-      h('div',{class:'member-info'},h('strong',{text:name}),h('div',{class:'member-secondary',text:note})));
+  sections.push(...pagedOthers.items.map(p=>drawerPerson(state,ctx,p)));
+  if (pagedOthers.pages > 1) {
+    const pagerEl = B.buildListPager(document, {
+      page: pagedOthers.page,
+      pages: pagedOthers.pages,
+      total: others.length,
+      pageSize: B.LIST_PAGE_SIZE,
+      label: (task ? 'Assignees' : 'Members') + ' pages',
+      compact: true,
+      onPage: (nextPage, dir) => {
+        state.membersPage = nextPage;
+        renderMembers();
+        const box = body.querySelector('[data-member-pager="members"]');
+        B.restoreListPagerFocus(box, dir);
+      },
+    });
+    pagerEl.dataset.memberPager = 'members';
+    sections.push(pagerEl);
+  }
+  function humanDrawerRow(p, roleLabel, opts) {
+    const o = opts || {};
+    const person = { ...p, kind: roleLabel.toLowerCase(), handle: p.handle || (roleLabel === 'Owner' ? 'owner' : '') };
+    const handleText = person.handle ? '@' + person.handle : '';
+    const line = h('div', { class: 'member-line' },
+      h('strong', { class: 'member-name', text: person.display_name, 'data-tip': person.display_name }),
+      h('span', { class: 'pill dm-role-pill', text: roleLabel }),
+      o.self ? h('span', { class: 'pill ok', text: 'You' }) : null);
+    const secondary = [handleText, o.note].filter(Boolean).join(' · ');
+    const info = h('div', { class: 'member-info' }, line,
+      secondary ? h('div', { class: 'member-secondary', text: secondary }) : null);
+    const controls = h('div', { class: 'member-controls' });
+    const canMsg = !o.self && typeof openWithHuman === 'function';
+    if (canMsg) {
+      controls.append(memberButton('Message ' + person.display_name, () => {
+        state.navigating = true;
+        $('members-drawer').close();
+        openWithHuman(person);
+      }, { class: 'ghost member-msg-btn', 'data-act': 'message-human', 'data-human-id': person.id }, 'Message'));
+    }
+    const row = h('div', {
+      class: 'drawer-row is-human' + (canMsg ? '' : ' passive'),
+      'data-member-id': person.id,
+      'data-human-id': person.id,
+    }, h('div', { class: 'drawer-row-top' },
+      avatar(person, mqPhone.matches ? 'sm' : 'md', { label: person.display_name }), info, controls));
+    if (canMsg) {
+      B.bindMiddleClick(row, () => {
+        state.navigating = true;
+        $('members-drawer').close();
+        openWithHuman(person);
+      });
+    }
+    return row;
   }
   if (hasOwner) {
     if (task) sections.push(heading('Also in this chat'));
-    sections.push(passive({...owner,kind:'owner'}, guest ? owner.display_name : 'You', guest ? 'Owner' : 'Owner, sees every chat'));
+    const ownerPerson = { ...owner, kind: 'owner', handle: owner.handle || 'owner' };
+    sections.push(humanDrawerRow(ownerPerson, 'Owner', {
+      self: !guest,
+      note: guest ? '' : 'Sees every chat',
+    }));
   }
-  if (!guest) {
-    const guests = state.guests.filter(g=>g.project_ids?.includes(ctx.project.id) || (task && g.task_ids?.includes(ctx.task.id)));
-    const guestFaces = guests.map(g=>S.board.guest_faces?.find(p=>p.id === g.guest_id) ||
-      {id:g.guest_id, kind:'guest', display_name:g.username});
-    guestFaces.sort((a,b)=>a.display_name.localeCompare(b.display_name) || a.id-b.id);
-    if (guestFaces.length) sections.push(heading('Guests with access (' + guestFaces.length + ')'),
-      ...guestFaces.map(p=>passive(p,p.display_name,'Guest, managed on the Guests page')));
+  const convGuests = (ctx.conv.guests || []).filter(p => p && p.id != null);
+  let guestFaces = convGuests;
+  if (!guest && !guestFaces.length) {
+    const fallback = state.guests.filter(g => g.project_ids?.includes(ctx.project.id) || (task && g.task_ids?.includes(ctx.task.id)));
+    guestFaces = fallback.map(g => S.board.guest_faces?.find(p => p.id === g.guest_id) ||
+      { id: g.guest_id, kind: 'guest', handle: g.username, display_name: g.username });
   }
-  reconcileDrawerNodes(body, sections);
-  if (mid && action && !focus.isConnected) {
+  guestFaces = guestFaces.slice().sort((a, b) => (a.display_name || '').localeCompare(b.display_name || '') || a.id - b.id);
+  if (guestFaces.length) {
+    const pagedGuests = B.paginate(guestFaces, state.guestsPage || 1, B.LIST_PAGE_SIZE);
+    state.guestsPage = pagedGuests.page;
+    sections.push(heading('Guests with access (' + guestFaces.length + ')'),
+      ...pagedGuests.items.map(p => humanDrawerRow(p, 'Guest', { self: p.id === S.me?.principal_id })));
+    if (pagedGuests.pages > 1) {
+      const gPager = B.buildListPager(document, {
+        page: pagedGuests.page,
+        pages: pagedGuests.pages,
+        total: guestFaces.length,
+        pageSize: B.LIST_PAGE_SIZE,
+        label: 'Guest access pages',
+        compact: true,
+        onPage: (nextPage, dir) => {
+          state.guestsPage = nextPage;
+          renderMembers();
+          const box = body.querySelector('[data-member-pager="guests"]');
+          B.restoreListPagerFocus(box, dir);
+        },
+      });
+      gPager.dataset.memberPager = 'guests';
+      sections.push(gPager);
+    }
+  }
+  if (!guest && guestFaces.length) {
+    sections.push(h('div', { class: 'drawer-footer-link' },
+      h('button', { type: 'button', class: 'quiet', onclick: () => {
+        state.navigating = true;
+        $('members-drawer').close();
+        setTab('guests');
+      } }, 'Manage on Guests page ›')));
+  }
+  reconcileMemberNodes(body, sections);
+  refreshReassignment(state, ctx);
+  if (memberPagerKind && memberPagerDir && !focus.isConnected) {
+    const pagerBox = body.querySelector('[data-member-pager="' + CSS.escape(memberPagerKind) + '"]');
+    B.restoreListPagerFocus(pagerBox, memberPagerDir, body.querySelector('button:not(:disabled)') || $('members-close'));
+  } else if (mid && action && !focus.isConnected) {
     const row = body.querySelector('[data-member-id="' + mid + '"]');
     const next = [...(row?.querySelectorAll('button') || [])].find(b=>b.getAttribute('aria-label') === action) ||
       row?.querySelector('button:not(:disabled)') || $('members-close');
@@ -404,17 +652,20 @@ function drawerPrompt(state,ctx,person) {
   return box;
 }
 
-async function changeDrawer(action, id, replacement, impact) {
+async function changeDrawer(action, id, replacement, impact, handoff) {
   const state = memberDrawer, ctx = state && drawerContext(state);
-  if (!ctx || S.role !== 'owner' || state.busy || state.conflict) return;
+  if (!ctx || state.busy || state.conflict) return;
+  if (handoff ? !activeRoutingTask(ctx) || handoff.taskId !== ctx.task.id : S.role !== 'owner') return;
   state.busy = true;
   const who = (agentById(action === 'lead' && replacement ? replacement : id) || {}).display_name || 'Member';
-  const version = state.prompt?.version ?? ctx.task?.version;
+  const version = handoff?.version ?? state.prompt?.version ?? ctx.task?.version;
+  state.routing = null;
   clear($('members-notice')); renderMembers();
   try {
     if (ctx.task) {
       const ids = ctx.people.map(p=>p.id);
-      const finalIds = action === 'remove' ? ids.filter(pid=>pid !== id) : action === 'add' ? [...new Set([...ids,id])] : ids;
+      const finalIds = handoff ? [...new Set([...handoff.ids.filter(pid => handoff.keep || pid !== id), replacement])] :
+        action === 'remove' ? ids.filter(pid=>pid !== id) : action === 'add' ? [...new Set([...ids,id])] : ids;
       const leader = action === 'add' ? ctx.lead : replacement;
       if (!finalIds.includes(leader)) throw new Error('Choose a task leader before saving.');
       await api('PATCH','/api/v1/tasks/' + ctx.task.id, {assignee_ids:finalIds,leader_principal_id:leader,expected_version:version});
@@ -441,7 +692,8 @@ async function changeDrawer(action, id, replacement, impact) {
     schedule({board:true,convs:true});
     if (memberDrawer === state) {
       const group = ctx.task ? 'task' : 'project';
-      $('members-live').textContent = action === 'lead' ? (replacement == null ? 'The project manager was cleared.' :
+      $('members-live').textContent = handoff ? handoff.peerName + ' now leads this task.' +
+        (handoff.keep ? '' : ' ' + handoff.leadName + ' left the task.') : action === 'lead' ? (replacement == null ? 'The project manager was cleared.' :
         who + ' is now the ' + (ctx.task ? 'task leader.' : 'project manager.')) :
         who + (action === 'remove' ? ' was removed from the ' : ' was added to the ') + group + '.';
       renderThreadHeader();
@@ -460,13 +712,52 @@ async function changeDrawer(action, id, replacement, impact) {
         }, {class:'quiet'}, 'Reload'));
     } else {
       if (e.data?.error === 'member_has_sole_task') { await loadBoard(); state.prompt = {id}; }
-      if (memberDrawer === state) $('members-notice').textContent = e.message;
+      if (memberDrawer === state) {
+        const notice = $('members-notice');
+        notice.textContent = e.message;
+        if (handoff) notice.append(' ', memberButton('Dismiss error', () => {
+          clear(notice); renderMembers();
+        }, {class:'quiet'}, 'Dismiss'));
+      }
     }
   } finally {
     state.busy = false;
     if (memberDrawer === state) renderMembers();
   }
 }
+
+// At phone width the sheet owns plain arrows on its closed Status picker; select.js
+// leaves ArrowUp/ArrowDown to this listener regardless of lazy load order, while an
+// open listbox keeps its own keys.
+window.addEventListener('keydown', ev => {
+  if (!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(ev.key) || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.isComposing) return;
+  const dialog = ev.target.closest?.('#members-drawer[open]');
+  if (!dialog || !mqPhone.matches || ev.target.matches('select:is(:open), [role="listbox"]')) return;
+  const band = $('members-settings');
+  const notification = band.querySelector('#chat-notify-toggle');
+  if (!notification) return;
+  const status = liveControl(band.querySelector('.lyra-select'));
+  const summary = dialog.querySelector('.drawer-memory-summary');
+  const firstRow = $('members-body').querySelector('.member-controls button:not(:disabled)');
+  const close = $('members-close'), add = $('members-add');
+  const target = ev.target;
+  let next;
+  if (target === close && ev.key === 'ArrowDown') next = add.hidden ? notification : add;
+  else if (target === add && ev.key === 'ArrowDown') next = notification;
+  else if (band.contains(target)) {
+    if (ev.key === 'ArrowLeft' && target === status) next = notification;
+    if (ev.key === 'ArrowRight' && target === notification) next = status;
+    if (ev.key === 'ArrowUp') next = close;
+    if (ev.key === 'ArrowDown') next = summary || firstRow || target;
+  } else if (target === summary) {
+    if (ev.key === 'ArrowUp') next = notification;
+    if (ev.key === 'ArrowDown') next = firstRow;
+  } else if (target === firstRow && ev.key === 'ArrowUp') next = summary || notification;
+  if (!next) return;
+  ev.preventDefault();
+  ev.stopImmediatePropagation();
+  next.focus();
+}, true);
 
 function initMemberDrawer() {
   const dialog = $('members-drawer');
@@ -480,10 +771,10 @@ function initMemberDrawer() {
   }
   $('members-close').onclick = dismiss;
   $('members-add').onclick = () => {
-    memberDrawer.add = !memberDrawer.add; $('members-filter').value = ''; renderMembers();
+    memberDrawer.add = !memberDrawer.add; memberDrawer.addPage = 1; $('members-filter').value = ''; renderMembers();
     if (memberDrawer.add) $('members-filter').focus();
   };
-  $('members-filter').oninput = renderMembers;
+  $('members-filter').oninput = () => { if (memberDrawer) memberDrawer.addPage = 1; renderMembers(); };
   dialog.addEventListener('click', ev => {
     if (ev.target !== dialog) return;
     const r = dialog.getBoundingClientRect();
@@ -492,6 +783,7 @@ function initMemberDrawer() {
   dialog.addEventListener('close', () => {
     if (dialog.open) return;
     dialog.classList.remove('closing');
+    clearMemberSettings();
     const state = memberDrawer; memberDrawer = null;
     const trigger = state?.trigger;
     $('conv-header').querySelectorAll('[aria-controls="members-drawer"]').forEach(el=>el.setAttribute('aria-expanded','false'));
@@ -507,6 +799,7 @@ function initMemberDrawer() {
     if (!state) return;
     ev.preventDefault();
     if (!$('agent-menu').hidden) closeAgentMenu(true);
+    else if (state.routing?.confirm) cancelReassignment(state);
     else if (state.prompt) $('members-body').querySelector('.prompt-cancel')?.click();
     else if (state.add && $('members-filter').value) { $('members-filter').value = ''; renderMembers(); $('members-filter').focus(); }
     else if (state.add) { $('members-add').click(); $('members-add').focus(); }
@@ -517,7 +810,22 @@ function initMemberDrawer() {
       ev.preventDefault(); dismiss(); return;
     }
     if (ev.target.closest('[role="menu"]')) return;
+    const strip = $('members-notice').querySelector('.reassign-strip');
+    const stripControls = strip ? [...strip.querySelectorAll('button:not(:disabled), input:not(:disabled)')] : [];
     const heading = ev.target.closest('.members-heading');
+    if (stripControls.length && ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(ev.key)) {
+      const firstRow = dialog.querySelector('[data-control="lead"]:not(:disabled)');
+      const position = stripControls.indexOf(ev.target);
+      let next;
+      if (position >= 0) {
+        const step = ['ArrowUp','ArrowLeft'].includes(ev.key) ? -1 : 1;
+        next = stripControls[position + step] || (step < 0 ? $('members-close') : firstRow || $('members-close'));
+      } else if (ev.target === $('members-close') && ev.key === 'ArrowUp' && !$('members-settings').hidden) next = stripControls.at(-1);
+      else if (heading && ev.key === 'ArrowDown') next = stripControls[0];
+      else if (ev.key === 'ArrowUp' && firstRow && ev.target.closest('[data-member-id]') === firstRow.closest('[data-member-id]'))
+        next = stripControls.at(-1);
+      if (next) { ev.preventDefault(); next.focus(); return; }
+    }
     if (heading && ['ArrowLeft', 'ArrowRight', 'ArrowDown'].includes(ev.key)) {
       ev.preventDefault();
       const next = ev.key === 'ArrowDown' ? dialog.querySelector('[data-control="lead"]:not(:disabled)') :
@@ -527,7 +835,7 @@ function initMemberDrawer() {
     }
     const row = ev.target.closest('[data-member-id]');
     if (!row || !['Home','End','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(ev.key)) return;
-    const controls = node => [...node.querySelectorAll('.member-controls button:not(:disabled)')];
+    const controls = node => [...node.querySelectorAll('.member-controls button:not(:disabled), button.member-memory')].filter(b => b.getClientRects().length);
     const rows = [...$('members-body').querySelectorAll('[data-member-id]')].filter(node=>controls(node).length);
     const list = controls(row);
     if (!list.includes(ev.target)) return;
@@ -540,5 +848,4 @@ function initMemberDrawer() {
       const target = controls(rows[j]); target[Math.min(k,target.length-1)].focus();
     }
   });
-  matchMedia('(max-width: 479px)').addEventListener('change', () => { if (S.conv) renderThreadHeader(); });
 }

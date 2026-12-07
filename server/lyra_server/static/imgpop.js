@@ -181,6 +181,11 @@
     dialog.addEventListener('click', function (ev) {
       if (ev.target === dialog && !justDragged) closeViewer();
     });
+    dialog.addEventListener('cancel', function (ev) {
+      // Restore focus now so the queued close event preserves the user's next focus.
+      ev.preventDefault();
+      closeViewer();
+    });
     dialog.addEventListener('close', onClosed);
     dialog.addEventListener('keydown', onKey);
     viewport.addEventListener('wheel', onWheel, { passive: false });
@@ -417,8 +422,9 @@
 
   function openFromThumb(img, ev) {
     var link = img.closest('a');
+    var full = (img.dataset && img.dataset.fullSrc) || img.currentSrc || img.src;
     if (ev) ev.preventDefault();
-    open(img.currentSrc || img.src, { alt: img.alt, href: link ? link.href : img.src, trigger: img });
+    open(full, { alt: img.alt, href: link ? link.href : full, trigger: img });
   }
 
   function bind(container, selector) {

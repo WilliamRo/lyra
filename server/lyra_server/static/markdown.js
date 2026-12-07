@@ -26,6 +26,14 @@
 //   - "Task #15" (any case, a whole word) is a task reference, never a message one: with
 //     render(text, { onJumpTask: fn(id, event) }) it becomes a chip that opens the task
 //     (<button class="md-msg-ref md-task-ref" data-task-id>); without it, plain text.
+//
+// Task #167:
+//   - "Project #1" / "Projects #1, #2" / CJK project head (\u9879\u76ee #1) parse into
+//     { t: 'projectref', id } tokens. With render(text, { canJumpProject, onJumpProject }),
+//     authorized projects render as warm amber chips (<button class="md-msg-ref md-project-ref"
+//     data-project-id>); unknown or unauthorized IDs render strictly as plain text.
+//   - "Conv #10" / "Conversation #333" / "Chat #5" / CJK session head (\u4f1a\u8bdd #10) and
+//     contiguous list/range runs stay plain text so conversation IDs never render as message chips.
 (function (root) {
   'use strict';
 
@@ -49,17 +57,29 @@
   // (URL fragments, HTML entities, "##"). Checked by hand, so no regex lookbehind is needed.
   var MSG_REF_RE = /^#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/;
   var MSG_REF_BEFORE = /[A-Za-z0-9_\/&#]/;
-  // Task references: the word "task" (any case) and a "#" id, so "#15" alone stays a message reference.
+  // Task references: "Task #12", "Tasks #12" (any case) or CJK "task #12" (\u4efb\u52a1).
   // Never inside an @handle or a dotted or hyphenated word: "@task #3" and "@qa-task #3" keep the whole
   // mention, and their "#3" stays a message reference (the same boundary as MENTION_RE, plus "@").
-  var TASK_REF_RE = /^task #([1-9][0-9]{0,5})(?![0-9A-Za-z_])/i;
+  // After a task head, contiguous "#M" tokens joined only by list/range connectors continue the task run.
+  // Horizontal Unicode whitespace (spaces, tabs, NBSP, ideographic space \u3000, etc.) is accepted,
+  // while line breaks always stop a task head or task run.
+  var TASK_REF_RE = /^tasks?[^\S\r\n\v\f\u2028\u2029]+#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/i;
+  var TASK_REF_ZH_RE = /^\u4efb\u52a1[^\S\r\n\v\f\u2028\u2029]*#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/;
+  var PROJECT_REF_RE = /^projects?[^\S\r\n\v\f\u2028\u2029]+#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/i;
+  var PROJECT_REF_ZH_RE = /^\u9879\u76ee[^\S\r\n\v\f\u2028\u2029]*#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/;
+  // Conversation ID guards: "Conv #10", "Conversation #333", "Chat #5", CJK session head (\u4f1a\u8bdd #10).
+  // Consumed as plain literal text (with any contiguous list/range run) so they never become message chips.
+  var CONV_GUARD_RE = /^(?:conv(?:ersation)?s?|chats?)[^\S\r\n\v\f\u2028\u2029]+#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/i;
+  var CONV_GUARD_ZH_RE = /^\u4f1a\u8bdd[^\S\r\n\v\f\u2028\u2029]*#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/;
+  var ATT_REF_RE = /^\[Attachment #([1-9][0-9]{0,8})(?:: ([^\]\r\n]+))?\]/;
   var TASK_REF_BEFORE = /[A-Za-z0-9_.@-]/;
+  var TASK_RUN_CONT_RE = /^([^\S\r\n\v\f\u2028\u2029]*(?:[,\u3001][^\S\r\n\v\f\u2028\u2029]*(?:(?:and|or)[^\S\r\n\v\f\u2028\u2029]+|[\u548c\u4e0e\u6216\u53ca][^\S\r\n\v\f\u2028\u2029]*)|[/,\u3001&+\u2013\-~][^\S\r\n\v\f\u2028\u2029]*)|[^\S\r\n\v\f\u2028\u2029]+(?:and|or)[^\S\r\n\v\f\u2028\u2029]+|[^\S\r\n\v\f\u2028\u2029]*[\u548c\u4e0e\u6216\u53ca][^\S\r\n\v\f\u2028\u2029]*)(#([1-9][0-9]{0,5})(?![0-9A-Za-z_]))/i;
 
   // ===========================================================================
   // Stage 1: blocks
   // ===========================================================================
 
-  var FENCE_RE = /^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/;
+  var FENCE_RE = /^ {0,3}(`{3,}(?!`)|~{3,}(?!~))(?=[^`]*$)\s*([^\s`]*)/;
   var HEADING_RE = /^ {0,3}(#{1,4})\s+(.*?)\s*#*\s*$/;
   var HR_RE = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
   var QUOTE_RE = /^ {0,3}>\s?(.*)$/;
@@ -121,6 +141,10 @@
       matchDisplayMath(lines, i) !== null;
   }
 
+  function closingFence(mark) {
+    return new RegExp('^ {0,3}' + mark[0] + '{' + mark.length + ',}\\s*$');
+  }
+
   function parseBlocks(lines, depth) {
     var out = [];
     var i = 0;
@@ -132,7 +156,7 @@
       // i. Fenced code: highest precedence, contents are literal.
       if ((m = FENCE_RE.exec(line))) {
         var fence = m[1];
-        var closeRe = new RegExp('^ {0,3}' + (fence[0] === '`' ? '`' : '~') + '{' + fence.length + ',}\\s*$');
+        var closeRe = closingFence(fence);
         var body = [];
         i += 1;
         while (i < lines.length && !closeRe.test(lines[i])) { body.push(lines[i]); i += 1; }
@@ -162,14 +186,15 @@
         if (head.length === align.length) {
           i += 2;
           var rows = [];
-          while (i < lines.length && lines[i].trim() && lines[i].indexOf('|') !== -1) {
+          while (i < lines.length && lines[i].trim() && lines[i].indexOf('|') !== -1 &&
+                 !QUOTE_RE.test(lines[i]) && !FENCE_RE.test(lines[i])) {
             rows.push(padRow(splitRow(lines[i]), head.length));
             i += 1;
           }
           out.push({
             type: 'table', align: align,
-            head: head.map(function (c) { return parseInline(c); }),
-            rows: rows.map(function (r) { return r.map(function (c) { return parseInline(c); }); }),
+            head: head.map(parseTableCell),
+            rows: rows.map(function (r) { return r.map(parseTableCell); }),
           });
           continue;
         }
@@ -332,7 +357,7 @@
   }
 
   // ===========================================================================
-  // Stage 2: inline tokens (single line per token; "\n" becomes a line break)
+  // Stage 2: inline tokens (soft breaks may occur inside code spans).
   // ===========================================================================
 
   function countRun(s, i, ch) {
@@ -347,16 +372,73 @@
   }
 
   function findBacktickClose(s, from, run) {
-    var end = lineEnd(s, from);
     var j = from;
-    while (j < end) {
+    while (j < s.length) {
       var k = s.indexOf('`', j);
-      if (k === -1 || k >= end) return -1;
+      if (k === -1) return -1;
       var n = countRun(s, k, '`');
       if (n === run) return k;
       j = k + n;
     }
     return -1;
+  }
+
+  // Mask code with punctuation so offsets, line breaks and handle boundaries survive.
+  function maskInlineCode(s) {
+    if (s.indexOf('`') === -1) return s;
+    var tokens = /\\[\\`\[]|`+|\[/g, parts = [], from = 0, missing = new Set(), m;
+    while ((m = tokens.exec(s)) !== null) {
+      if (m[0] === '[') {
+        var link = LINK_RE.exec(s.slice(m.index));
+        if (link) tokens.lastIndex = m.index + link[0].length;
+        continue;
+      }
+      if (m[0][0] !== '`' || missing.has(m[0].length)) continue;
+      var end = findBacktickClose(s, tokens.lastIndex, m[0].length);
+      if (end === -1) { missing.add(m[0].length); continue; }
+      parts.push(s.slice(from, m.index));
+      from = tokens.lastIndex = end + m[0].length;
+      parts.push(s.slice(m.index, from).replace(/[^\n]/g, ':'));
+    }
+    return parts.length ? parts.join('') + s.slice(from) : s;
+  }
+
+  // Source used by the composer's routing preview. Keep the same block and
+  // exact-length code-span boundaries as messaging._extract_mentions.
+  function mentionProse(text) {
+    var parts = [], paragraph = [], close = null, itemIndent = null, table = false;
+    function flush() {
+      if (!paragraph.length) return;
+      parts.push(maskInlineCode(paragraph.join('\n')));
+      paragraph = [];
+    }
+    var lines = String(text || '').split(/\r\n?|\n/), mathEnd = -1;
+    // Avoid rescanning the rest of the message for each unmatched "$$" opener.
+    var lastMathClose = lines.length - 1;
+    while (lastMathClose >= 0 && !lines[lastMathClose].trimEnd().endsWith('$$')) lastMathClose--;
+    lines.forEach(function (line, index) {
+      var afterMath = index === mathEnd;
+      if (afterMath) { close = null; itemIndent = null; table = false; }
+      if (close) { if (close.test(line)) close = null; return; }
+      var fence = FENCE_RE.exec(line), quote = QUOTE_RE.test(line);
+      var heading = HEADING_RE.test(line), item = ITEM_RE.exec(line);
+      var endsItem = itemIndent !== null && line.length - line.trimStart().length <= itemIndent;
+      var separator = !line.trim() || HR_RE.test(line);
+      var math = index >= mathEnd && index <= lastMathClose && matchDisplayMath(lines, index);
+      if (math) mathEnd = math.next;
+      table = line.includes('|') && !fence && !quote && (table || startsTable(lines, index));
+      if (afterMath || math || separator || fence || quote || heading || item || endsItem || table) {
+        flush();
+        itemIndent = item ? item[1].length : null;
+      }
+      if (fence) close = closingFence(fence[1]);
+      else if (!quote && !separator) {
+        paragraph.push(line);
+        if (heading || table) flush();
+      }
+    });
+    flush();
+    return parts.join('\n');
   }
 
   // Inline math guard (currency-safe): opener not followed by whitespace; the first
@@ -390,12 +472,38 @@
     return u;
   }
 
+  // Locate a scheme:// run without repeatedly matching a scheme against long words.
+  // Only HTTP(S) gets a link. Other schemes stay literal through inline parsing.
+  function nextSchemeUrl(text, from) {
+    var colon = text.indexOf('://', from);
+    while (colon !== -1) {
+      var start = colon;
+      while (start > from && /[a-z0-9+.-]/i.test(text[start - 1])) start--;
+      while (start < colon && !/[a-z]/i.test(text[start])) start++;
+      if (start < colon) {
+        var end = colon + 3;
+        // Match the bare-link delimiters in URL_RE so a neighbouring link is parsed on its own.
+        while (end < text.length && !/[\s<>"'`]/.test(text[end])) end++;
+        return { start: start, end: end };
+      }
+      colon = text.indexOf('://', colon + 3);
+    }
+    return null;
+  }
+
   function parseInline(text, depth) {
     return inline(String(text == null ? '' : text), depth || 0, 0);
   }
 
+  var CELL_TAG_RE = /<\/?[A-Za-z][A-Za-z0-9-]*(?=[\t />])(?:[^<>"']|"[^"]*"|'[^']*')*>/y;
+  var CELL_BREAK_RE = /^<br(?: ?\/)?>$/i;
+
+  function parseTableCell(text) {
+    return inline(text, 0, 0, true);
+  }
+
   // colorDepth counts nested colour spans; depth counts emphasis nesting.
-  function inline(s, colorDepth, depth) {
+  function inline(s, colorDepth, depth, tableCell) {
     var out = [];
     var buf = '';
     var noClose = {};           // delimiter -> true once no closer exists later on this line
@@ -403,13 +511,16 @@
     function flush() { if (buf) { out.push({ t: 'text', v: buf }); buf = ''; } }
     function push(tok) { flush(); out.push(tok); }
 
+    var literalUrl = nextSchemeUrl(s, 0);
+    var prose = maskInlineCode(s);
     var i = 0;
     while (i < s.length) {
       var ch = s[i];
 
       if (ch === '\n') { push({ t: 'br' }); i += 1; noClose = {}; lineStart = i; continue; }
 
-      if (ch === '\\' && i + 1 < s.length && ESCAPABLE.indexOf(s[i + 1]) !== -1) {
+      if (ch === '\\' && i + 1 < s.length &&
+          (ESCAPABLE.indexOf(s[i + 1]) !== -1 || (tableCell && s[i + 1] === '<'))) {
         buf += s[i + 1];
         i += 2;
         continue;
@@ -420,13 +531,24 @@
         var run = countRun(s, i, '`');
         var close = noClose['`' + run] ? -1 : findBacktickClose(s, i + run, run);
         if (close === -1) { noClose['`' + run] = true; buf += s.slice(i, i + run); i += run; continue; }
-        var code = s.slice(i + run, close);
+        var code = s.slice(i + run, close).replace(/\n/g, ' ');
         if (code.length > 2 && code[0] === ' ' && code[code.length - 1] === ' ' && code.trim()) {
           code = code.slice(1, -1);
         }
         push({ t: 'code', v: code });
         i = close + run;
         continue;
+      }
+
+      if (tableCell && ch === '<') {
+        CELL_TAG_RE.lastIndex = i;
+        var cellTag = CELL_TAG_RE.exec(s);
+        if (cellTag) {
+          if (CELL_BREAK_RE.test(cellTag[0])) push({ t: 'br' });
+          else buf += cellTag[0]; // Keep a tag and its quoted attributes literal.
+          i += cellTag[0].length;
+          continue;
+        }
       }
 
       // ii. Inline math.
@@ -441,15 +563,17 @@
 
       // iii. Semantic colour token from the allow-list; anything else stays literal.
       if (ch === '=' && s[i + 1] === '=') {
-        var cm = COLOR_RE.exec(s.slice(i, lineEnd(s, i)));
+        var cm = COLOR_RE.exec(prose.slice(i, lineEnd(s, i)));
         if (cm) {
+          var original = s.slice(i, i + cm[0].length);
+          var colored = original.slice(cm[1].length + 3, -2);
           if (COLORS.indexOf(cm[1]) !== -1) {
             push({
               t: 'color', c: cm[1],
-              children: colorDepth < MAX_NEST ? inline(cm[2], colorDepth + 1, depth) : [{ t: 'text', v: cm[2] }],
+              children: colorDepth < MAX_NEST ? inline(colored, colorDepth + 1, depth, tableCell) : [{ t: 'text', v: colored }],
             });
           } else {
-            buf += cm[0];
+            buf += original;
           }
           i += cm[0].length;
           continue;
@@ -458,18 +582,24 @@
 
       // iv. Bold, strikethrough, italic.
       if ((ch === '*' || ch === '_' || ch === '~') && depth < MAX_INLINE_DEPTH) {
-        var em = matchEmphasis(s, i, noClose);
+        var em = matchEmphasis(prose, i, noClose);
         if (em) {
-          push({ t: em.tag, children: inline(s.slice(i + em.len, em.close), colorDepth, depth + 1) });
+          push({ t: em.tag, children: inline(s.slice(i + em.len, em.close), colorDepth, depth + 1, tableCell) });
           i = em.close + em.len;
           continue;
         }
       }
 
-      // v. Links: [label](https://...) and bare http(s) URLs only.
+      // v. Links: [label](https://...), attachment citations "[Attachment #id: name]", and bare http(s) URLs.
       if (ch === '[') {
         var lm = LINK_RE.exec(s.slice(i, lineEnd(s, i)));
         if (lm) { push({ t: 'link', href: lm[2], v: lm[1] }); i += lm[0].length; continue; }
+        var am = ATT_REF_RE.exec(s.slice(i, lineEnd(s, i)));
+        if (am) {
+          push({ t: 'attref', id: Number(am[1]), name: (am[2] || '').trim(), v: am[0] });
+          i += am[0].length;
+          continue;
+        }
       }
       if ((ch === 'h' || ch === 'H') && !isAlnum(s[i - 1]) && i >= lineStart) {
         var um = URL_RE.exec(s.slice(i, lineEnd(s, i)));
@@ -483,10 +613,86 @@
         }
       }
 
-      // vi. Task references "Task #12" (see TASK_REF_RE): taken whole, so their "#12" never reads as a message.
+      // Keep other scheme URLs together so a fragment cannot expose a hash as a separate text token.
+      if (literalUrl && i > literalUrl.start) literalUrl = nextSchemeUrl(s, i);
+      if (literalUrl && i === literalUrl.start) {
+        buf += s.slice(i, literalUrl.end);
+        i = literalUrl.end;
+        continue;
+      }
+
+      // vi. Task references: "Task #12", "Tasks #12", CJK task head, plus contiguous list/range runs.
+      var rt = null;
+      var runEnd = 0;
       if ((ch === 'T' || ch === 't') && !(i > 0 && TASK_REF_BEFORE.test(s[i - 1]))) {
-        var rt = TASK_REF_RE.exec(s.slice(i, i + 13));
-        if (rt) { push({ t: 'taskref', id: Number(rt[1]), v: rt[0] }); i += rt[0].length; continue; }
+        runEnd = lineEnd(s, i);
+        rt = TASK_REF_RE.exec(s.slice(i, runEnd));
+      } else if (ch === '\u4efb' && s[i + 1] === '\u52a1') {
+        runEnd = lineEnd(s, i);
+        rt = TASK_REF_ZH_RE.exec(s.slice(i, runEnd));
+      }
+      if (rt) {
+        push({ t: 'taskref', id: Number(rt[1]), v: rt[0] });
+        i += rt[0].length;
+        while (i < runEnd) {
+          var rc = TASK_RUN_CONT_RE.exec(s.slice(i, runEnd));
+          if (!rc) break;
+          buf += rc[1];
+          push({ t: 'taskref', id: Number(rc[3]), v: rc[2] });
+          i += rc[0].length;
+        }
+        continue;
+      }
+
+      // vi-b. Project references: "Project #1", "Projects #1, #2", CJK project head, plus contiguous runs.
+      var rp = null;
+      if ((ch === 'P' || ch === 'p') && !(i > 0 && TASK_REF_BEFORE.test(s[i - 1]))) {
+        runEnd = lineEnd(s, i);
+        rp = PROJECT_REF_RE.exec(s.slice(i, runEnd));
+      } else if (ch === '\u9879' && s[i + 1] === '\u76ee') {
+        runEnd = lineEnd(s, i);
+        rp = PROJECT_REF_ZH_RE.exec(s.slice(i, runEnd));
+      }
+      if (rp) {
+        push({ t: 'projectref', id: Number(rp[1]), v: rp[0] });
+        i += rp[0].length;
+        while (i < runEnd) {
+          var rpc = TASK_RUN_CONT_RE.exec(s.slice(i, runEnd));
+          if (!rpc) break;
+          buf += rpc[1];
+          push({ t: 'projectref', id: Number(rpc[3]), v: rpc[2] });
+          i += rpc[0].length;
+        }
+        continue;
+      }
+
+      // vi-c. Conversation ID guards: consume "Conv #10" / "Conversation #333" / "Chat #5" / CJK session head
+      // (and any contiguous list/range run) as plain text so they never parse as message refs.
+      var rcg = null;
+      if ((ch === 'C' || ch === 'c') && !(i > 0 && TASK_REF_BEFORE.test(s[i - 1]))) {
+        runEnd = lineEnd(s, i);
+        rcg = CONV_GUARD_RE.exec(s.slice(i, runEnd));
+      } else if (ch === '\u4f1a' && s[i + 1] === '\u8bdd') {
+        runEnd = lineEnd(s, i);
+        rcg = CONV_GUARD_ZH_RE.exec(s.slice(i, runEnd));
+      }
+      if (rcg) {
+        buf += rcg[0];
+        i += rcg[0].length;
+        while (i < runEnd) {
+          var rcgc = TASK_RUN_CONT_RE.exec(s.slice(i, runEnd));
+          if (!rcgc) break;
+          buf += rcgc[0];
+          i += rcgc[0].length;
+        }
+        continue;
+      }
+
+      if (ch === 'M' && !(i > 0 && TASK_REF_BEFORE.test(s[i - 1]))) {
+        var mem = /^M([1-9][0-9]{0,15})(?![A-Za-z0-9_])/.exec(s.slice(i, i + 18));
+        if (mem && Number.isSafeInteger(Number(mem[1]))) {
+          push({ t: 'memoryref', id: Number(mem[1]), v: mem[0] }); i += mem[0].length; continue;
+        }
       }
 
       // vii. Message references "#123" (see MSG_REF_RE). An escaped "\#" never gets here.
@@ -570,14 +776,21 @@
   // ```
   // An answer is { picks: [option...], other: '', otherOn: false, text: '' } for every type.
 
+  function normalizedText(v) {
+    return typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : '';
+  }
+
   function clipText(v, n) {
-    if (typeof v !== 'string') return '';
-    return v.replace(/\s+/g, ' ').trim().slice(0, n);
+    return normalizedText(v).slice(0, n);
   }
 
   function optionText(v) {
     if (typeof v === 'number' && isFinite(v)) return String(v);
-    return typeof v === 'string' ? clipText(v, 120) : null;
+    return typeof v === 'string' ? Array.from(normalizedText(v)).slice(0, 300).join('') : null;
+  }
+
+  function limitOtherAnswer(text) {
+    return text.length <= 200 ? text : Array.from(text).slice(0, 200).join('');
   }
 
   // Returns a normalized spec, or null when the JSON is malformed (the fence then stays code).
@@ -641,15 +854,15 @@
       if (q.type === 'text') {
         a.text = typeof d === 'string' ? d.slice(0, 500) : '';
       } else {
-        var vals = Array.isArray(d) ? d : (d ? [d] : []);
-        vals.forEach(function (raw) {
-          var v = clipText(String(raw), 120);
+        // Array entries are already normalized by parseQuestions.
+        var vals = Array.isArray(d) ? d : [optionText(d)];
+        vals.forEach(function (v) {
           if (!v) return;
           if (q.options.indexOf(v) !== -1) {
             if ((q.type === 'multi' || (!a.picks.length && !a.otherOn)) && a.picks.indexOf(v) === -1) a.picks.push(v);
           } else if (q.allowOther && !a.otherOn && (q.type === 'multi' || !a.picks.length)) {
             a.otherOn = true;
-            a.other = v;
+            a.other = limitOtherAnswer(v);
           }
         });
       }
@@ -662,7 +875,7 @@
   function answerText(q, ans) {
     var a = ans || emptyAnswer();
     if (q.type === 'text') return clipText(a.text, 500);
-    var other = a.otherOn ? clipText(a.other, 200) : '';
+    var other = a.otherOn ? limitOtherAnswer(normalizedText(a.other)) : '';
     var picks = (a.picks || []).filter(function (p) { return q.options.indexOf(p) !== -1; });
     if (q.type === 'choice') return other || picks[0] || '';
     return q.options.filter(function (o) { return picks.indexOf(o) !== -1; }).concat(other ? [other] : []).join(', ');
@@ -674,7 +887,7 @@
     ((spec && spec.questions) || []).forEach(function (q, i) {
       if (!q.required || answerText(q, answers && answers[q.id])) return;
       var a = (answers && answers[q.id]) || emptyAnswer();
-      var msg = a.otherOn && !clipText(a.other, 200) ? 'Type your answer for "Other" in question ' + (i + 1) + '.'
+      var msg = a.otherOn && !normalizedText(a.other) ? 'Type your answer for "Other" in question ' + (i + 1) + '.'
         : 'Answer question ' + (i + 1) + '.';
       errors.push({ id: q.id, index: i, message: msg });
     });
@@ -716,10 +929,13 @@
     return mdLabel(spec.title || Array.from(spec.questions[0].label).slice(0, 160).join(''));
   }
 
-  function readQuestionReply(spec, body) {
+  function readQuestionReply(spec, body, replyId, legacyCutoff) {
     if (!spec || typeof body !== 'string') return null;
     var answers = readAnswers(spec, body);
     if (answers) return { state: 'answered', shown: answers };
+    if (Number.isSafeInteger(legacyCutoff) && Number.isSafeInteger(replyId) && replyId > 0 && replyId <= legacyCutoff) {
+      return { state: 'replied' };
+    }
     var lines = replyLines(body);
     var heading = /^\*\*Deferred: (.+)\*\*$/.exec(lines.shift());
     var note = lines.join('\n').trim();
@@ -768,14 +984,36 @@
           displayMode: !!displayMode, throwOnError: false, strict: false, trust: false,
           maxSize: 40, maxExpand: 500,
         });
+        target.classList.remove('md-math-fallback');
         return true;
       } catch (_e) {
         while (target.firstChild) target.removeChild(target.firstChild);
       }
     }
+    target.dataset.tex = tex;
+    target.dataset.display = displayMode ? '1' : '0';
     target.textContent = displayMode ? '$$' + tex + '$$' : '$' + tex + '$';
     target.classList.add('md-math-fallback');
     return false;
+  }
+
+  function upgradeMath(container, katex) {
+    var k = katex || (typeof root.katex !== 'undefined' ? root.katex : null);
+    if (!container || !k || typeof k.render !== 'function') return 0;
+    var nodes = container.querySelectorAll('.md-math-fallback[data-tex]');
+    var upgraded = 0;
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      var tex = n.dataset.tex;
+      var display = n.dataset.display === '1';
+      while (n.firstChild) n.removeChild(n.firstChild);
+      if (renderKatex(tex, n, display, k)) {
+        delete n.dataset.tex;
+        delete n.dataset.display;
+        upgraded++;
+      }
+    }
+    return upgraded;
   }
 
   function copyText(btn, status, text, doc) {
@@ -817,8 +1055,45 @@
   }
 
   var REF_ARROW = 'M7 17L17 7M9 7h8v8';
+  var REF_MSG_ICON = 'M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9l-5 3V6z';
+  var REF_TASK_ICON = 'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM9 12l2 2 4-4';
+  var REF_PROJECT_ICON = 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z';
+  var REF_MEMORY_ICON = 'M6 4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18l-6-4-6 4V4z';
+  var REF_IMAGE_ICON = 'M4 5.5h16a1.5 1.5 0 011.5 1.5v10a1.5 1.5 0 01-1.5 1.5H4A1.5 1.5 0 012.5 17V7A1.5 1.5 0 014 5.5zM8.5 10a1.25 1.25 0 100-2.5 1.25 1.25 0 000 2.5zM3 16l4.8-4.5 3.6 3.3 3-2.6L21 17';
+  var REF_FILE_ICON = 'M6.5 3.5h7.5l4 4v13h-11.5zM14 3.5v4h4';
 
-  // An understated inline chip: "#123" plus a tiny arrow. The click goes to ctx.onJumpMessage.
+  // Hashes are display controls in transcript bodies. Preserve links (also inside code),
+  // other lengths and identifiers. Consume entire hex runs so a prefix can never fold.
+  function appendHashRuns(parent, text, ctx, code) {
+    var dest = code ? el(ctx.doc, 'code', 'md-code') : parent;
+    function literal(s) {
+      if (code) dest.appendChild(ctx.doc.createTextNode(s));
+      else appendText(dest, s, ctx);
+    }
+    var last = 0;
+    if (ctx.renderHash && !ctx.noRefs && text.length >= 40) {
+      var runs = /[a-f0-9]{40,}/gi;
+      var url = nextSchemeUrl(text, 0);
+      var edge = /[0-9a-z_\/\\-]/i;
+      var m;
+      while ((m = runs.exec(text)) !== null) {
+        while (url && m.index >= url.end) url = nextSchemeUrl(text, url.end);
+        if (url && runs.lastIndex > url.start) { runs.lastIndex = url.end; continue; }
+        var value = m[0];
+        if ((value.length !== 40 && value.length !== 64) ||
+            !/[a-f]/i.test(value) || edge.test(text.charAt(m.index - 1)) || edge.test(text.charAt(runs.lastIndex))) continue;
+        if (m.index > last) literal(text.slice(last, m.index));
+        var chip = ctx.renderHash(value, ctx.hashIndex++);
+        if (code && value === text) { parent.appendChild(chip); return; }
+        dest.appendChild(chip);
+        last = runs.lastIndex;
+      }
+    }
+    if (last < text.length) literal(text.slice(last));
+    if (code) parent.appendChild(dest);
+  }
+
+  // An understated inline message ref: speech-bubble icon, "#123", and a tiny arrow.
   function refChip(tok, ctx) {
     var doc = ctx.doc;
     var btn = el(doc, 'button', 'md-msg-ref');
@@ -826,6 +1101,11 @@
     btn.setAttribute('data-msg-id', String(tok.id));
     btn.setAttribute('aria-label', 'Jump to message ' + tok.v);
     btn.setAttribute('data-tip', 'Jump to message ' + tok.v);
+    if (doc.createElementNS) {
+      var icon = svgIcon(doc, REF_MSG_ICON, 11);
+      icon.setAttribute('class', 'md-ref-icon md-msg-ref-icon');
+      btn.appendChild(icon);
+    }
     var id = el(doc, 'span', 'md-msg-ref-id');
     id.textContent = tok.v;
     btn.appendChild(id);
@@ -843,29 +1123,82 @@
     return btn;
   }
 
-  // A task reference: the same quiet chip, "Task #12" plus the arrow. The click goes to ctx.onJumpTask.
-  function taskChip(tok, ctx) {
+  // Task and memory chips have distinct micro-icons and pill styling while keeping the arrow.
+  function entityChip(tok, ctx, kind, label, open, opts) {
+    var o = opts || {};
     var doc = ctx.doc;
-    var btn = el(doc, 'button', 'md-msg-ref md-task-ref');
+    var btn = el(doc, 'button', 'md-msg-ref md-' + kind + '-ref');
     btn.setAttribute('type', 'button');
-    btn.setAttribute('data-task-id', String(tok.id));
-    btn.setAttribute('aria-label', 'Open task #' + tok.id);
-    btn.setAttribute('data-tip', 'Open task #' + tok.id);
-    var id = el(doc, 'span', 'md-msg-ref-id');
-    id.textContent = tok.v;
-    btn.appendChild(id);
+    btn.setAttribute('data-' + kind + '-id', String(tok.id));
+    var aria = o.ariaLabel || label;
+    var tip = o.tip || label;
+    btn.setAttribute('aria-label', aria);
+    btn.setAttribute('data-tip', tip);
+    if (o.fullTip) btn.setAttribute('data-tip-full', '');
     if (doc.createElementNS) {
+      var iconPath = o.iconPath || (kind === 'task' ? REF_TASK_ICON : kind === 'project' ? REF_PROJECT_ICON : REF_MEMORY_ICON);
+      var icon = svgIcon(doc, iconPath, 11);
+      icon.setAttribute('class', 'md-ref-icon md-' + kind + '-ref-icon');
+      btn.appendChild(icon);
+    }
+    var id = el(doc, 'span', 'md-msg-ref-id');
+    id.textContent = o.text || tok.v;
+    btn.appendChild(id);
+    if (!o.noArrow && doc.createElementNS) {
       var arrow = svgIcon(doc, REF_ARROW, 10);
       arrow.setAttribute('class', 'md-msg-ref-arrow');
       btn.appendChild(arrow);
     }
-    var open = ctx.onJumpTask;
+    if (o.attrs) {
+      Object.keys(o.attrs).forEach(function (k) {
+        if (o.attrs[k] != null) btn.setAttribute(k, String(o.attrs[k]));
+      });
+    }
     btn.addEventListener('click', function (ev) {
       ev.preventDefault();
       ev.stopPropagation();
       open(tok.id, ev);
     });
+    if (o.onMiddle) {
+      btn.addEventListener('mousedown', function (ev) {
+        if (ev.button === 1) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+      });
+      btn.addEventListener('auxclick', function (ev) {
+        if (ev.button !== 1) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        o.onMiddle(tok.id, ev);
+      });
+    }
     return btn;
+  }
+
+  function attChip(tok, ctx) {
+    var aInfo = ctx.attachmentInfo ? ctx.attachmentInfo(tok.id, tok.name) : null;
+    var isFile = !!(aInfo && aInfo.isFile);
+    var fname = (aInfo && aInfo.filename) || tok.name || ('Attachment #' + tok.id);
+    var meta = aInfo && aInfo.meta ? (' \u00b7 ' + aInfo.meta) : '';
+    var chipText = (isFile ? 'File #' : 'Img #') + tok.id;
+    var aTip = fname + '\nAttachment #' + tok.id + meta;
+    var aAria = (isFile ? 'Open file ' : 'Open image ') + fname;
+    return entityChip(tok, ctx, 'att', aAria, function (id, ev) {
+      ctx.onOpenAttachment(id, fname, ev.currentTarget, ev);
+    }, {
+      iconPath: isFile ? REF_FILE_ICON : REF_IMAGE_ICON,
+      text: chipText,
+      noArrow: true,
+      tip: aTip,
+      ariaLabel: aAria,
+      fullTip: true,
+      attrs: {
+        'data-att-name': fname,
+        'data-att-raw': tok.v,
+        'data-att-kind': isFile ? 'file' : 'image',
+      },
+    });
   }
 
   // Headings and question-card labels show references as plain text.
@@ -881,13 +1214,9 @@
       var tok = tokens[i];
       var n;
       switch (tok.t) {
-        case 'text': appendText(parent, tok.v, ctx); break;
+        case 'text': appendHashRuns(parent, tok.v, ctx, false); break;
         case 'br': parent.appendChild(doc.createElement('br')); break;
-        case 'code':
-          n = el(doc, 'code', 'md-code');
-          n.textContent = tok.v;
-          parent.appendChild(n);
-          break;
+        case 'code': appendHashRuns(parent, tok.v, ctx, true); break;
         case 'math':
           n = el(doc, 'span', 'md-math-inline');
           renderKatex(tok.v, n, false, ctx.katex);
@@ -907,8 +1236,47 @@
           if (ctx.onJumpMessage && !ctx.noRefs) parent.appendChild(refChip(tok, ctx));
           else appendText(parent, tok.v, ctx);
           break;
+        case 'memoryref':
+          if (!ctx.noRefs && ctx.canJumpMemory && ctx.onJumpMemory && ctx.canJumpMemory(tok.id)) {
+            parent.appendChild(entityChip(tok, ctx, 'memory', 'Open memory ' + tok.v, ctx.onJumpMemory));
+          } else appendText(parent, tok.v, ctx);
+          break;
+        case 'projectref':
+          if (!ctx.noRefs && ctx.canJumpProject && ctx.onJumpProject && ctx.canJumpProject(tok.id)) {
+            var pInfo = ctx.projectTip ? ctx.projectTip(tok.id) : null;
+            var pLabel = 'Open project #' + tok.id;
+            var pOpts = { onMiddle: ctx.onMiddleJumpProject || null };
+            if (typeof pInfo === 'string') {
+              pOpts.tip = pInfo;
+              pOpts.ariaLabel = pInfo;
+              pOpts.fullTip = true;
+            } else if (pInfo && typeof pInfo === 'object') {
+              if (pInfo.tip) pOpts.tip = pInfo.tip;
+              if (pInfo.ariaLabel) pOpts.ariaLabel = pInfo.ariaLabel;
+              if (pInfo.fullTip !== false) pOpts.fullTip = true;
+            }
+            parent.appendChild(entityChip(tok, ctx, 'project', pLabel, ctx.onJumpProject, pOpts));
+          } else appendText(parent, tok.v, ctx);
+          break;
         case 'taskref':
-          if (ctx.onJumpTask && !ctx.noRefs) parent.appendChild(taskChip(tok, ctx));
+          if (ctx.onJumpTask && !ctx.noRefs) {
+            var tInfo = ctx.taskTip ? ctx.taskTip(tok.id) : null;
+            var tLabel = 'Open task #' + tok.id;
+            var tOpts = { onMiddle: ctx.onMiddleJumpTask || null };
+            if (typeof tInfo === 'string') {
+              tOpts.tip = tInfo;
+              tOpts.ariaLabel = tInfo;
+              tOpts.fullTip = true;
+            } else if (tInfo && typeof tInfo === 'object') {
+              if (tInfo.tip) tOpts.tip = tInfo.tip;
+              if (tInfo.ariaLabel) tOpts.ariaLabel = tInfo.ariaLabel;
+              if (tInfo.fullTip !== false) tOpts.fullTip = true;
+            }
+            parent.appendChild(entityChip(tok, ctx, 'task', tLabel, ctx.onJumpTask, tOpts));
+          } else appendText(parent, tok.v, ctx);
+          break;
+        case 'attref':
+          if (ctx.onOpenAttachment && !ctx.noRefs) parent.appendChild(attChip(tok, ctx));
           else appendText(parent, tok.v, ctx);
           break;
         case 'link':
@@ -1016,10 +1384,11 @@
     title.id = 'mdq-' + seq + '-title';
     title.textContent = spec.title || 'Questions';
     var count = spec.questions.length;
-    var meta = el(doc, 'span', state === 'deferred' ? 'md-q-state is-deferred'
+    var terminalLabel = { withdrawn: 'Withdrawn', replied: 'Replied', superseded: 'Superseded' }[state];
+    var meta = el(doc, 'span', state === 'deferred' || terminalLabel ? 'md-q-state is-deferred'
       : state === 'submitted' || state === 'answered' ? 'md-q-state' : 'md-q-meta');
     meta.textContent = state === 'submitted' ? 'Submitted' : state === 'answered' ? (cfg.stateLabel || 'Answered')
-      : state === 'deferred' ? 'Deferred' : count + (count === 1 ? ' question' : ' questions');
+      : state === 'deferred' ? 'Deferred' : terminalLabel || count + (count === 1 ? ' question' : ' questions');
     head.appendChild(title);
     head.appendChild(meta);
     card.appendChild(head);
@@ -1155,7 +1524,6 @@
         otherBtn.classList.add('is-other');
         otherInput = el(doc, 'input', 'md-q-input md-q-other');
         otherInput.setAttribute('type', 'text');
-        otherInput.setAttribute('maxlength', '200');
         otherInput.setAttribute('autocomplete', 'off');
         otherInput.setAttribute('aria-label', 'Other answer for question ' + (qi + 1));
         otherInput.setAttribute('placeholder', q.placeholder || 'Type your answer');
@@ -1167,7 +1535,15 @@
           changed(row);
           if (a.otherOn) otherInput.focus();
         });
-        otherInput.addEventListener('input', function () { a.other = otherInput.value; changed(row); });
+        // Native maxlength counts UTF-16 units. Apply the code-point limit after composition.
+        var updateOther = function (ev) {
+          if (ev.isComposing) return;
+          var value = limitOtherAnswer(otherInput.value);
+          if (otherInput.value !== value) otherInput.value = value;
+          if (a.other !== value) { a.other = value; changed(row); }
+        };
+        otherInput.addEventListener('input', updateOther);
+        otherInput.addEventListener('compositionend', updateOther);
         otherInput.addEventListener('keydown', function (ev) {
           if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); focusNext(qi); }
         });
@@ -1206,6 +1582,13 @@
       note.textContent = cfg.note;
       foot.appendChild(note);
     }
+    var withdrawButton = null;
+    if (cfg && cfg.onWithdraw) {
+      withdrawButton = el(doc, 'button', 'md-q-withdraw');
+      withdrawButton.type = 'button';
+      withdrawButton.textContent = 'Withdraw';
+      withdrawButton.setAttribute('data-focus', 'withdraw');
+    }
     if (active) {
       err.setAttribute('role', 'alert');
       submit = el(doc, 'button', 'md-q-submit');
@@ -1224,11 +1607,12 @@
       deferButton.type = 'button';
       deferButton.setAttribute('data-focus', 'defer:submit');
       function syncActions() {
-        submit.textContent = busy && busy !== 'defer' ? 'Submitting…' : 'Submit answers';
+        submit.textContent = busy === 'answer' ? 'Submitting…' : 'Submit answers';
         submit.disabled = !!busy || !cfg.onSubmit;
         deferButton.textContent = busy === 'defer' ? 'Deferring...' : 'Defer';
         deferButton.disabled = !!busy || !cfg.onDefer || !deferInput.value.trim();
         deferInput.readOnly = !!busy;
+        if (withdrawButton) withdrawButton.disabled = !!busy;
         if (busy) card.setAttribute('aria-busy', 'true');
         else card.removeAttribute('aria-busy');
       }
@@ -1240,8 +1624,9 @@
         Promise.resolve().then(callback).catch(function (e) {
           busy = false;
           syncActions();
-          err.textContent = 'Not sent: ' + ((e && e.message) || 'network error')
-            + (action === 'defer' ? '. Your note is kept.' : '. Your answers are kept.');
+          var reason = (e && e.message) || 'network error';
+          err.textContent = action === 'withdraw' ? 'Could not withdraw: ' + reason
+            : 'Not sent: ' + reason + (action === 'defer' ? '. Your note is kept.' : '. Your answers are kept.');
         });
       }
       function defer() {
@@ -1260,6 +1645,7 @@
         defer();
       });
       deferButton.addEventListener('click', defer);
+      if (withdrawButton) withdrawButton.addEventListener('click', function () { send('withdraw', cfg.onWithdraw); });
       deferRow.appendChild(deferInput);
       deferRow.appendChild(deferButton);
       syncActions();
@@ -1281,7 +1667,19 @@
       foot.appendChild(err);
       foot.appendChild(submit);
     }
-    if (active || (cfg && cfg.note)) card.appendChild(foot);
+    if (withdrawButton && !active) {
+      err.setAttribute('role', 'alert');
+      foot.appendChild(err);
+      withdrawButton.addEventListener('click', function () {
+        withdrawButton.disabled = true;
+        Promise.resolve().then(cfg.onWithdraw).catch(function (error) {
+          withdrawButton.disabled = false;
+          err.textContent = 'Could not withdraw: ' + (error.message || 'network error');
+        });
+      });
+    }
+    if (withdrawButton) foot.appendChild(withdrawButton);
+    if (foot.childNodes.length) card.appendChild(foot);
     if (active) card.appendChild(deferRow);
     return card;
   }
@@ -1290,6 +1688,9 @@
     var doc = ctx.doc;
     blocks.forEach(function (b) {
       var n;
+      var mentions = ctx.mentions;
+      // Quoted callouts and fenced question cards can themselves contain rich text.
+      if (b.type === 'quote' || b.type === 'callout' || b.type === 'questions') ctx.mentions = null;
       switch (b.type) {
         case 'callout':
           n = renderCallout(b, ctx);
@@ -1379,6 +1780,7 @@
         }
         default: return;
       }
+      ctx.mentions = mentions;
       parent.appendChild(n);
     });
   }
@@ -1388,11 +1790,21 @@
     var doc = o.document || root.document;
     if (!doc) throw new Error('LyraMarkdown.render needs a document');
     return {
-      doc: doc, katex: o.katex || null, qIndex: 0,
+      doc: doc, katex: o.katex || null, qIndex: 0, hashIndex: 0, renderHash: o.renderHash,
       questions: typeof o.questions === 'function' ? o.questions : null,
       mentions: Array.isArray(o.mentions) ? o.mentions.map(function (x) { return String(x).toLowerCase(); }) : null,
       onJumpMessage: typeof o.onJumpMessage === 'function' ? o.onJumpMessage : null,
-      onJumpTask: typeof o.onJumpTask === 'function' ? o.onJumpTask : null, noRefs: false,
+      canJumpMemory: o.canJumpMemory, onJumpMemory: o.onJumpMemory,
+      canJumpProject: typeof o.canJumpProject === 'function' ? o.canJumpProject : null,
+      onJumpProject: typeof o.onJumpProject === 'function' ? o.onJumpProject : null,
+      onMiddleJumpProject: typeof o.onMiddleJumpProject === 'function' ? o.onMiddleJumpProject : null,
+      projectTip: typeof o.projectTip === 'function' ? o.projectTip : null,
+      onJumpTask: typeof o.onJumpTask === 'function' ? o.onJumpTask : null,
+      onMiddleJumpTask: typeof o.onMiddleJumpTask === 'function' ? o.onMiddleJumpTask : null,
+      taskTip: typeof o.taskTip === 'function' ? o.taskTip : null,
+      onOpenAttachment: typeof o.onOpenAttachment === 'function' ? o.onOpenAttachment : null,
+      attachmentInfo: typeof o.attachmentInfo === 'function' ? o.attachmentInfo : null,
+      noRefs: false,
     };
   }
 
@@ -1423,13 +1835,16 @@
     QUESTIONS_LANG: QUESTIONS_LANG,
     parse: parse,
     parseInline: parseInline,
+    mentionProse: mentionProse,
     messageRefs: messageRefs,
     render: render,
     renderInline: renderInline,
     renderInto: renderInto,
     renderKatex: renderKatex,
+    upgradeMath: upgradeMath,
     parseQuestions: parseQuestions,
     initialAnswers: initialAnswers,
+    limitOtherAnswer: limitOtherAnswer,
     answerText: answerText,
     validateAnswers: validateAnswers,
     formatAnswers: formatAnswers,

@@ -1,0 +1,27 @@
+{
+  "server": "http://127.0.0.1:8740",
+  "permission_policy": "read_only",
+  "teammate_policy": "read_only",
+  "guest_policy": "deny_all",
+  "workspaces": [
+    "~/legatus-workspaces"
+  ],
+  "providers": {
+    "acp": {
+      "kind": "acp",
+      "lyra_provider": "google",
+      "command": [
+        "agy",
+        "acp"
+      ],
+      "profile_arg": null
+    }
+  },
+  "sessions": [
+    {
+      "handle": "acp-agent",
+      "provider": "acp",
+      "workspace": "~/legatus-workspaces/acp-agent"
+    }
+  ]
+}

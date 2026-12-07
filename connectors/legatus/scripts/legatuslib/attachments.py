@@ -1,0 +1,186 @@
+"""Keep board attachments inside the workspace and out of Git."""
+import hashlib
+import os
+import re
+import stat
+import subprocess
+import tempfile
+import time
+from http.client import HTTPException
+from pathlib import Path
+from urllib.request import Request
+
+from . import config
+from .connector import LyraError, store
+
+
+EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
+MAX_AGE = 7 * 24 * 3600
+
+
+def redirected(path):
+    info = path.lstat()
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _ensure_private_dir(path, *, create):
+    if create:
+        if os.path.lexists(path):
+            if redirected(path) or not path.is_dir():
+                raise ValueError("invalid attachment directory")
+            config.check_private(path, directory=True)
+        else:
+            path.mkdir(mode=0o700)
+            if os.name == "nt":
+                config._secure_directory(path)
+            else:
+                path.chmod(0o700)
+            config.check_private(path, directory=True)
+    else:
+        if redirected(path) or not path.is_dir():
+            raise ValueError("invalid attachment directory")
+        config.check_private(path, directory=True)
+
+
+def directory(workspace, handle, mid=None, *, create=False, state_dir=None):
+    if state_dir is not None:
+        base = Path(state_dir)
+        if redirected(base) or not base.is_dir():
+            raise ValueError("invalid attachment directory")
+        base = base.resolve()
+        config.check_private(base, directory=True)
+        parts = ["attachments"]
+        if mid is not None:
+            if type(mid) is not int or mid <= 0:
+                raise ValueError("invalid message ID")
+            parts.append(str(mid))
+        path = base
+        for name in parts:
+            path = path / name
+            _ensure_private_dir(path, create=create)
+        return path
+    parts = [".lyra", "attachments", store.memory_handle(handle)]
+    if mid is not None:
+        if type(mid) is not int or mid <= 0:
+            raise ValueError("invalid message ID")
+        parts.append(str(mid))
+    path = workspace
+    for name in parts:
+        path = path / name
+        if create:
+            path.mkdir(exist_ok=True, mode=0o700)
+        if redirected(path) or not path.is_dir():
+            raise ValueError("invalid attachment directory")
+    return path
+
+
+def _prune_attachments_root(root):
+    cutoff = time.time() - MAX_AGE
+    for folder in root.iterdir():
+        if not folder.name.isdecimal() or redirected(folder) or not folder.is_dir():
+            continue
+        for path in folder.iterdir():
+            if re.fullmatch(r"[0-9]+\.[a-z0-9]{1,12}|\.part-[\w-]+", path.name):
+                try:
+                    if not redirected(path) and path.is_file() and path.stat().st_mtime < cutoff:
+                        path.unlink()
+                except FileNotFoundError:
+                    pass
+        try:
+            folder.rmdir()
+        except OSError:
+            pass  # Another session may still have attachments here.
+
+
+def prepare_workspace(workspace, handle, *, state_dir=None):
+    if state_dir is not None:
+        try:
+            root = directory(workspace, handle, state_dir=state_dir)
+        except FileNotFoundError:
+            return
+        _prune_attachments_root(root)
+        return
+    if any(os.path.lexists(parent / ".git") for parent in (workspace, *workspace.parents)):
+        result = subprocess.run(["git", "-C", str(workspace), "rev-parse", "--path-format=absolute",
+                                 "--git-common-dir"], capture_output=True, text=True, check=True,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        info = Path(result.stdout.strip()) / "info"
+        info.mkdir(exist_ok=True)
+        exclude = info / "exclude"
+        if redirected(info) or (os.path.lexists(exclude) and (redirected(exclude) or not exclude.is_file())):
+            raise ValueError("invalid Git exclude path")
+        with exclude.open("a+b") as f:
+            f.seek(0)
+            if b".lyra/" not in f.read().splitlines():
+                f.write(b"\n.lyra/\n")
+    try:
+        root = directory(workspace, handle)
+    except FileNotFoundError:
+        return
+    _prune_attachments_root(root)
+
+
+def download_verified_attachment(client, attachment, dest_path, *, cancelled=None):
+    """Publish only the payload matching the size and digest admitted by the server."""
+    aid, expected = attachment["id"], attachment["size_bytes"]
+    if type(aid) is not int or aid <= 0 or type(expected) is not int or expected <= 0:
+        raise ValueError("invalid attachment metadata")
+    request = Request(f"{client.base}/api/v1/attachments/{aid}")
+    request.add_unredirected_header("Authorization", f"Bearer {client.token}")
+    digest = hashlib.sha256()
+    written = 0
+    with client.opener.open(request, timeout=client.timeout) as response:
+        fd, tmp = tempfile.mkstemp(dir=dest_path.parent, prefix=".part-")
+        try:
+            with os.fdopen(fd, "wb") as out:
+                if os.name == "nt":
+                    store._private_windows_file(tmp)
+                while chunk := response.read(min(65536, expected - written + 1)):
+                    if cancelled is not None and cancelled.is_set():
+                        return
+                    written += len(chunk)
+                    if written > expected:
+                        raise ValueError("attachment exceeds admitted size")
+                    digest.update(chunk)
+                    out.write(chunk)
+                if written != expected or digest.hexdigest() != attachment.get("sha256"):
+                    raise ValueError("attachment verification failed")
+            if cancelled is None or not cancelled.is_set():
+                os.replace(tmp, dest_path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+
+
+def receive(client, workspace, handle, msg, *, cancelled=None, state_dir=None):
+    paths = []
+    items = msg.get("attachments") or ()
+    if not items:
+        return paths
+    try:
+        limits = client.request("GET", "/api/v1/attachments/limits")
+    except LyraError as exc:
+        if exc.status not in (404, 405):
+            return ["attachment unavailable"] * len(items)
+        limits = {}  # Older boards expose only the admitted byte count on the message.
+    for item in items:
+        if cancelled is not None and cancelled.is_set():
+            break
+        try:
+            aid = item["id"]
+            if type(aid) is not int or aid <= 0:
+                raise ValueError("invalid attachment ID")
+            key = "max_file_attachment_bytes" if item.get("kind") == "file" else "max_attachment_bytes"
+            if key in limits and item["size_bytes"] > limits[key]:
+                raise ValueError("attachment exceeds the server limit")
+            ext = EXTENSIONS.get(item.get("mime_type"))
+            if ext is None:
+                suffix = Path(item.get("filename") or "").suffix.lower().lstrip(".")
+                ext = suffix if re.fullmatch(r"[a-z0-9]{1,12}", suffix) else "bin"
+            path = directory(workspace, handle, msg["id"], create=True, state_dir=state_dir) / f"{aid}.{ext}"
+            download_verified_attachment(client, item, path, cancelled=cancelled)
+            if cancelled is not None and cancelled.is_set():
+                break
+            paths.append(str(path.resolve()) if state_dir is not None else path.relative_to(workspace).as_posix())
+        except (KeyError, TypeError, ValueError, OSError, HTTPException):
+            paths.append("attachment unavailable")
+    return paths

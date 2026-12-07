@@ -1,0 +1,514 @@
+"""Quote-anchored inline comment follow-up threads (Task #172)."""
+
+from .db import loads
+from .events import ApiError
+from .guests import human_dm_peer_status
+from .messaging import _extract_mentions
+
+MAX_QUOTE_CHARS = 500
+MAX_THREADS_PER_PARENT = 50
+ALLOWED_ANCHOR_KINDS = ('body', 'question_card')
+
+_THREAD_BASE_SQL = """
+  SELECT ct.id, ct.conversation_id, ct.parent_message_id, ct.quote_text, ct.anchor_kind,
+         ct.created_by, ct.default_target_id, ct.dismissed_at, ct.dismissed_by,
+         ct.created_at, ct.updated_at,
+         cb.id AS cb_id, cb.display_name AS cb_display_name, cb.handle AS cb_handle,
+         cb.kind AS cb_kind, cb.role AS cb_role, cb.avatar AS cb_avatar,
+         dt.id AS dt_id, dt.display_name AS dt_display_name, dt.handle AS dt_handle,
+         dt.kind AS dt_kind, dt.role AS dt_role, dt.avatar AS dt_avatar,
+         db.id AS db_id, db.display_name AS db_display_name, db.handle AS db_handle,
+         db.kind AS db_kind, db.role AS db_role, db.avatar AS db_avatar
+  FROM comment_threads ct
+  JOIN principals cb ON cb.id = ct.created_by
+  LEFT JOIN principals dt ON dt.id = ct.default_target_id
+  LEFT JOIN principals db ON db.id = ct.dismissed_by
+"""
+
+
+def _comment_person(row, prefix=''):
+  if row is None:
+    return None
+  pid = row[f'{prefix}id']
+  if pid is None:
+    return None
+  return {
+    'id': pid,
+    'display_name': row[f'{prefix}display_name'],
+    'handle': row[f'{prefix}handle'],
+    'kind': row[f'{prefix}kind'],
+    'role': row[f'{prefix}role'],
+    'avatar': loads(row[f'{prefix}avatar']),
+  }
+
+
+def _clean_quote(raw):
+  if not isinstance(raw, str):
+    raise ApiError(422, 'bad_quote', 'quote_text must be a non-empty string')
+  quote = raw.replace('\r\n', '\n').replace('\r', '\n').strip()
+  if not quote:
+    raise ApiError(422, 'bad_quote', 'quote_text must not be empty')
+  if len(quote) > MAX_QUOTE_CHARS:
+    raise ApiError(422, 'quote_too_long', f'quote_text must be at most {MAX_QUOTE_CHARS} characters')
+  return quote
+
+
+def _clean_anchor_kind(raw):
+  if raw is None:
+    return 'body'
+  if raw not in ALLOWED_ANCHOR_KINDS:
+    raise ApiError(422, 'bad_anchor_kind', "anchor_kind must be 'body' or 'question_card'")
+  return raw
+
+
+class CommentsMixin:
+  """Backend CRUD, routing, unread tracking, and hydration for inline comment threads."""
+
+  def _require_comment_conv(self, c, actor, conv, *, write=False):
+    if conv is None:
+      raise ApiError(404, 'no_conversation', 'unknown conversation')
+    if not write:
+      if conv['kind'] == 'human_dm':
+        if actor['kind'] not in ('owner', 'guest') or not self._is_member(c, conv['id'], actor['id']):
+          raise ApiError(403, 'forbidden', 'you do not have access to this conversation')
+        return
+      if actor['kind'] == 'owner':
+        return
+      if not self._can_chat(c, conv['id'], actor):
+        raise ApiError(403, 'forbidden', 'you do not have access to this conversation')
+      return
+
+    if not self._can_chat(c, conv['id'], actor):
+      if actor['kind'] == 'owner' and conv['kind'] == 'agent_agent':
+        raise ApiError(403, 'read_only', 'agent-to-agent conversations are read-only for the owner')
+      raise ApiError(403, 'forbidden', 'you cannot post in this conversation')
+    if conv['kind'] == 'human_dm':
+      peer = c.execute(
+        'SELECT p.* FROM conversation_members cm JOIN principals p ON p.id=cm.principal_id '
+        'WHERE cm.conversation_id=? AND cm.principal_id != ? LIMIT 1',
+        (conv['id'], actor['id']),
+      ).fetchone()
+      ok, reason = human_dm_peer_status(c, actor, peer)
+      if not ok:
+        raise ApiError(403, 'peer_inactive', reason)
+
+  def _admitted_agent_member(self, c, conv_id, pid, *, exclude_id=None):
+    if pid is None or pid == exclude_id:
+      return None
+    return c.execute(
+      'SELECT p.* FROM conversation_members cm JOIN principals p ON p.id=cm.principal_id '
+      "WHERE cm.conversation_id=? AND p.id=? AND p.kind='agent' AND p.status='admitted'",
+      (conv_id, pid),
+    ).fetchone()
+
+  def _parse_target_override(self, c, conv, sender, target_principal_id):
+    if target_principal_id is None:
+      return None
+    if type(target_principal_id) is not int or not (0 < target_principal_id < 2**63):
+      raise ApiError(422, 'bad_target', 'target_principal_id must be a positive integer')
+    if conv['kind'] == 'human_dm':
+      raise ApiError(422, 'bad_target', 'human direct messages cannot target an agent')
+    target = self._admitted_agent_member(c, conv['id'], target_principal_id, exclude_id=sender['id'])
+    if not target:
+      raise ApiError(422, 'bad_target', 'target_principal_id must be another admitted agent in this conversation')
+    return target
+
+  def _fallback_group_comment_target(self, c, conv, parent_msg, exclude_id=None):
+    if parent_msg is not None:
+      parent_author = self._admitted_agent_member(c, conv['id'], parent_msg['sender_id'], exclude_id=exclude_id)
+      if parent_author:
+        return parent_author
+    leader_id = None
+    if conv['kind'] == 'task' and conv['task_id']:
+      trow = c.execute('SELECT leader_principal_id, project_id FROM tasks WHERE id=?',
+                       (conv['task_id'],)).fetchone()
+      if trow:
+        leader_id = trow['leader_principal_id']
+        if leader_id is None:
+          prow = c.execute('SELECT pm_principal_id FROM projects WHERE id=?',
+                           (trow['project_id'],)).fetchone()
+          leader_id = prow['pm_principal_id'] if prow else None
+    elif conv['kind'] == 'project' and conv['project_id']:
+      prow = c.execute('SELECT pm_principal_id FROM projects WHERE id=?',
+                       (conv['project_id'],)).fetchone()
+      leader_id = prow['pm_principal_id'] if prow else None
+    if leader_id is not None:
+      return self._admitted_agent_member(c, conv['id'], leader_id, exclude_id=exclude_id)
+    return None
+
+  def _resolve_comment_default_target(self, c, conv, parent_msg, sender, *, thread=None):
+    if conv['kind'] == 'human_dm':
+      return None
+    if conv['kind'] == 'owner_agent':
+      return c.execute(
+        'SELECT p.* FROM conversation_members cm JOIN principals p ON p.id=cm.principal_id '
+        "WHERE cm.conversation_id=? AND p.kind='agent' AND p.status='admitted' AND p.id != ? "
+        'ORDER BY cm.principal_id LIMIT 1',
+        (conv['id'], sender['id']),
+      ).fetchone()
+    if thread is not None:
+      last_agent = c.execute(
+        'SELECT p.* FROM messages m '
+        'JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.principal_id = m.sender_id '
+        'JOIN principals p ON p.id = m.sender_id '
+        "WHERE m.comment_thread_id=? AND p.kind='agent' AND p.status='admitted' AND p.id != ? "
+        'ORDER BY m.id DESC LIMIT 1',
+        (thread['id'], sender['id']),
+      ).fetchone()
+      if last_agent:
+        return last_agent
+      if thread['default_target_id'] is not None:
+        stored = self._admitted_agent_member(c, conv['id'], thread['default_target_id'], exclude_id=sender['id'])
+        if stored:
+          return stored
+    return self._fallback_group_comment_target(c, conv, parent_msg, exclude_id=sender['id'])
+
+  def _hydrate_comment_threads(self, c, thread_rows):
+    if not thread_rows:
+      return []
+    tids = [r['id'] for r in thread_rows]
+    stats_rows = self._batched(
+      'SELECT comment_thread_id, COUNT(*) AS message_count, MAX(id) AS latest_message_id '
+      'FROM messages WHERE comment_thread_id IN ({marks}) GROUP BY comment_thread_id',
+      tids, c=c,
+    )
+    stats_by_tid = {r['comment_thread_id']: r for r in stats_rows}
+    latest_ids = [r['latest_message_id'] for r in stats_rows if r['latest_message_id'] is not None]
+    latest_by_id = {}
+    if latest_ids:
+      latest_rows = self._batched(
+        'SELECT m.id, m.body, m.created_at, '
+        'p.id AS s_id, p.display_name AS s_display_name, p.handle AS s_handle, '
+        'p.kind AS s_kind, p.role AS s_role, p.avatar AS s_avatar '
+        'FROM messages m JOIN principals p ON p.id = m.sender_id WHERE m.id IN ({marks})',
+        latest_ids, c=c,
+      )
+      latest_by_id = {r['id']: r for r in latest_rows}
+
+    out = []
+    for r in thread_rows:
+      st = stats_by_tid.get(r['id'])
+      latest_id = st['latest_message_id'] if st else None
+      latest = latest_by_id.get(latest_id) if latest_id is not None else None
+      out.append({
+        'id': r['id'],
+        'conversation_id': r['conversation_id'],
+        'parent_message_id': r['parent_message_id'],
+        'quote_text': r['quote_text'],
+        'anchor_kind': r['anchor_kind'],
+        'created_by': _comment_person(r, 'cb_'),
+        'default_target': _comment_person(r, 'dt_'),
+        'dismissed_at': r['dismissed_at'],
+        'dismissed_by': _comment_person(r, 'db_'),
+        'created_at': r['created_at'],
+        'updated_at': r['updated_at'],
+        'message_count': st['message_count'] if st else 0,
+        'latest_message_id': latest_id,
+        'latest_sender': _comment_person(latest, 's_') if latest else None,
+        'latest_body': latest['body'] if latest else None,
+        'latest_created_at': latest['created_at'] if latest else None,
+      })
+    return out
+
+  def comment_thread_summary(self, c, tid):
+    row = c.execute(_THREAD_BASE_SQL + ' WHERE ct.id=?', (tid,)).fetchone()
+    if not row:
+      return None
+    return self._hydrate_comment_threads(c, [row])[0]
+
+  def comment_threads_for_parents(self, c, parent_ids):
+    if not parent_ids:
+      return {}
+    rows = self._batched(
+      _THREAD_BASE_SQL + ' WHERE ct.parent_message_id IN ({marks}) ORDER BY ct.id ASC',
+      parent_ids, c=c,
+    )
+    by_parent = {}
+    for view in self._hydrate_comment_threads(c, rows):
+      by_parent.setdefault(view['parent_message_id'], []).append(view)
+    return by_parent
+
+  def unread_comments_map(self, c, viewer_id, conv_ids):
+    if not viewer_id or not conv_ids:
+      return {}
+    rows = self._batched(
+      'SELECT m.conversation_id, m.comment_thread_id, ct.parent_message_id '
+      'FROM conversations cv '
+      'LEFT JOIN conversation_reads cr ON cr.conversation_id = cv.id AND cr.principal_id = ? '
+      'JOIN messages m INDEXED BY ix_messages_conv_comments ON m.conversation_id = cv.id '
+      'AND m.comment_thread_id IS NOT NULL AND m.id > COALESCE(cr.last_read_message_id, 0) '
+      'JOIN comment_threads ct ON ct.id = m.comment_thread_id '
+      'WHERE cv.id IN ({marks}) '
+      'AND ct.dismissed_at IS NULL '
+      'AND m.sender_id != ? '
+      'ORDER BY m.id ASC',
+      conv_ids, head=(viewer_id,), tail=(viewer_id,), c=c,
+    )
+    result = {}
+    for r in rows:
+      cid = r['conversation_id']
+      entry = result.get(cid)
+      if entry is None:
+        result[cid] = {
+          'count': 1,
+          'thread_id': r['comment_thread_id'],
+          'parent_id': r['parent_message_id'],
+        }
+      else:
+        entry['count'] += 1
+    return result
+
+  def owner_comment_needs(self, c, owner_id):
+    if not owner_id:
+      return []
+    rows = c.execute(
+      'SELECT m.id AS message_id, m.conversation_id, m.comment_thread_id, m.sender_id, '
+      'm.body, m.created_at, '
+      'ct.parent_message_id, ct.quote_text, ct.anchor_kind, ct.updated_at, '
+      'cv.kind AS conversation_kind, '
+      "CASE WHEN cv.kind='task' THEN t.title WHEN cv.kind='project' THEN p.name ELSE NULL END AS conversation_title, "
+      'cv.project_id, cv.task_id, '
+      's.id AS s_id, s.display_name AS s_display_name, s.handle AS s_handle, '
+      's.kind AS s_kind, s.role AS s_role, s.avatar AS s_avatar, '
+      'p.name AS project_name, t.title AS task_title '
+      'FROM comment_threads ct '
+      'JOIN messages m INDEXED BY ix_messages_comment_thread ON m.comment_thread_id = ct.id '
+      'JOIN conversations cv ON cv.id = ct.conversation_id '
+      'JOIN principals s ON s.id = m.sender_id '
+      'LEFT JOIN projects p ON p.id = cv.project_id '
+      'LEFT JOIN tasks t ON t.id = cv.task_id '
+      'LEFT JOIN conversation_reads cr ON cr.conversation_id = cv.id AND cr.principal_id = ? '
+      'WHERE ct.dismissed_at IS NULL '
+      'AND m.comment_thread_id IS NOT NULL '
+      "AND cv.kind != 'agent_agent' "
+      "AND (cv.kind != 'human_dm' OR EXISTS (SELECT 1 FROM conversation_members cm "
+      'WHERE cm.conversation_id = cv.id AND cm.principal_id = ?)) '
+      'AND m.sender_id != ? '
+      'AND m.id > COALESCE(cr.last_read_message_id, 0) '
+      'ORDER BY m.id DESC',
+      (owner_id, owner_id, owner_id),
+    ).fetchall()
+    by_thread = {}
+    ordered = []
+    for r in rows:
+      tid = r['comment_thread_id']
+      if tid not in by_thread:
+        if len(ordered) >= 50:
+          continue
+        item = {
+          'thread_id': tid,
+          'conversation_id': r['conversation_id'],
+          'conversation_kind': r['conversation_kind'],
+          'conversation_title': r['conversation_title'],
+          'project_id': r['project_id'],
+          'project_name': r['project_name'],
+          'task_id': r['task_id'],
+          'task_title': r['task_title'],
+          'parent_message_id': r['parent_message_id'],
+          'message_id': r['message_id'],
+          'sender_id': r['sender_id'],
+          'sender': _comment_person(r, 's_'),
+          'quote_text': r['quote_text'],
+          'anchor_kind': r['anchor_kind'],
+          'body': r['body'],
+          'created_at': r['created_at'],
+          'unread_count': 1,
+        }
+        by_thread[tid] = item
+        ordered.append(item)
+      else:
+        by_thread[tid]['unread_count'] += 1
+    return ordered
+
+  def create_comment_thread(self, actor, parent_mid, data):
+    quote_text = _clean_quote(data.get('quote_text'))
+    anchor_kind = _clean_anchor_kind(data.get('anchor_kind'))
+    body = str(data.get('body') or '')
+    attachment_ids = self.validate_attachment_ids(data.get('attachment_ids'))
+    if not body.strip() and not attachment_ids:
+      raise ApiError(422, 'empty_body', 'message body is empty')
+    raw_cmid = data.get('client_msg_id')
+    client_msg_id = (str(raw_cmid)[:64] if raw_cmid else None)
+    now = self.now()
+
+    with self.db.tx() as c:
+      parent_msg = c.execute('SELECT * FROM messages WHERE id=?', (parent_mid,)).fetchone()
+      if not parent_msg:
+        raise ApiError(404, 'no_message', 'unknown message')
+      conv = c.execute('SELECT * FROM conversations WHERE id=?', (parent_msg['conversation_id'],)).fetchone()
+      self._require_comment_conv(c, actor, conv, write=True)
+      if parent_msg['comment_thread_id'] is not None:
+        raise ApiError(422, 'nested_comment_unsupported', 'comments cannot be nested inside another comment thread')
+
+      if client_msg_id:
+        dup = c.execute('SELECT * FROM messages WHERE sender_id=? AND client_msg_id=?',
+                        (actor['id'], client_msg_id)).fetchone()
+        if dup:
+          if dup['comment_thread_id'] is None:
+            raise ApiError(409, 'client_msg_id_conflict',
+                           'client_msg_id already used with different message content')
+          dthread = c.execute('SELECT * FROM comment_threads WHERE id=?',
+                              (dup['comment_thread_id'],)).fetchone()
+          if (not dthread or dthread['parent_message_id'] != parent_mid
+              or dthread['quote_text'] != quote_text or dthread['anchor_kind'] != anchor_kind
+              or dup['body'] != body):
+            raise ApiError(409, 'client_msg_id_conflict',
+                           'client_msg_id already used with different message content')
+          return {
+            'thread': self.comment_thread_summary(c, dthread['id']),
+            'message': self.message_view(dup['id'], c=c),
+            'duplicate': True,
+          }
+
+      existing_count = c.execute('SELECT COUNT(*) FROM comment_threads WHERE parent_message_id=?',
+                                 (parent_mid,)).fetchone()[0]
+      if existing_count >= MAX_THREADS_PER_PARENT:
+        raise ApiError(409, 'comment_limit_reached',
+                       f'a message can have at most {MAX_THREADS_PER_PARENT} comment threads')
+
+      target_override = self._parse_target_override(c, conv, actor, data.get('target_principal_id'))
+      default_target_id = None
+      if conv['kind'] in ('project', 'task'):
+        mentions = _extract_mentions(body)
+        mention_targets = self._resolve_group_targets(c, conv, actor, mentions) if mentions else []
+        if mention_targets:
+          default_target_id = mention_targets[0]['id']
+        elif target_override is not None:
+          default_target_id = target_override['id']
+        elif actor['kind'] == 'agent':
+          default_target_id = actor['id']
+        else:
+          fallback = self._resolve_comment_default_target(c, conv, parent_msg, actor)
+          default_target_id = fallback['id'] if fallback else None
+      elif conv['kind'] == 'owner_agent':
+        agent_row = c.execute(
+          'SELECT p.id FROM conversation_members cm JOIN principals p ON p.id=cm.principal_id '
+          "WHERE cm.conversation_id=? AND p.kind='agent' AND p.status='admitted' LIMIT 1",
+          (conv['id'],),
+        ).fetchone()
+        default_target_id = agent_row['id'] if agent_row else None
+
+      cur = c.execute(
+        'INSERT INTO comment_threads(conversation_id, parent_message_id, quote_text, anchor_kind, '
+        'created_by, default_target_id, created_at, updated_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        (conv['id'], parent_mid, quote_text, anchor_kind, actor['id'], default_target_id, now, now),
+      )
+      tid = cur.lastrowid
+      thread_row = c.execute('SELECT * FROM comment_threads WHERE id=?', (tid,)).fetchone()
+      res = self._send_in_tx(
+        c, actor, body=body, mode=data.get('mode'), client_msg_id=client_msg_id,
+        attachment_ids=attachment_ids, client_sent_at=data.get('client_sent_at'),
+        conv=conv, comment_thread_id=tid, comment_op='thread_created',
+        comment_target_override=target_override, parent_msg=parent_msg, thread_row=thread_row, now=now,
+      )
+      summary = self.comment_thread_summary(c, tid)
+    self.events.notify()
+    if not res['to_owner']:
+      self.delivery_cv_notify()
+    return {'thread': summary, 'message': res['message'], 'duplicate': False}
+
+  def get_comment_thread(self, actor, tid):
+    with self.db.lock:
+      c = self.db.conn
+      thread_row = c.execute('SELECT * FROM comment_threads WHERE id=?', (tid,)).fetchone()
+      if not thread_row:
+        raise ApiError(404, 'no_comment_thread', 'unknown comment thread')
+      conv = c.execute('SELECT * FROM conversations WHERE id=?', (thread_row['conversation_id'],)).fetchone()
+      self._require_comment_conv(c, actor, conv, write=False)
+      summary = self.comment_thread_summary(c, tid)
+      mids = [r[0] for r in c.execute('SELECT id FROM messages WHERE comment_thread_id=? ORDER BY id ASC',
+                                      (tid,)).fetchall()]
+      return {'thread': summary, 'messages': self.message_views(mids, c=c)}
+
+  def post_comment_message(self, actor, tid, data):
+    raw_reply = data.get('reply_to_id')
+    if raw_reply is not None and (type(raw_reply) is not int or raw_reply <= 0):
+      raise ApiError(422, 'bad_reply_target', 'reply_to_id must be a positive integer')
+    body = str(data.get('body') or '')
+    now = self.now()
+    with self.db.tx() as c:
+      thread_row = c.execute('SELECT * FROM comment_threads WHERE id=?', (tid,)).fetchone()
+      if not thread_row:
+        raise ApiError(404, 'no_comment_thread', 'unknown comment thread')
+      conv = c.execute('SELECT * FROM conversations WHERE id=?', (thread_row['conversation_id'],)).fetchone()
+      self._require_comment_conv(c, actor, conv, write=True)
+      parent_msg = c.execute('SELECT * FROM messages WHERE id=?',
+                             (thread_row['parent_message_id'],)).fetchone()
+      if raw_reply is not None:
+        rm = c.execute('SELECT id, conversation_id, comment_thread_id FROM messages WHERE id=?',
+                       (raw_reply,)).fetchone()
+        if (not rm or rm['conversation_id'] != conv['id']
+            or rm['comment_thread_id'] not in (tid, None)
+            or (rm['comment_thread_id'] is None and rm['id'] != thread_row['parent_message_id'])):
+          raise ApiError(422, 'bad_reply_target', 'reply_to_id must belong to this comment thread')
+      target_override = self._parse_target_override(c, conv, actor, data.get('target_principal_id'))
+      if target_override is not None and conv['kind'] in ('project', 'task') and actor['kind'] in ('owner', 'guest'):
+        mentions = _extract_mentions(body)
+        if not mentions:
+          c.execute('UPDATE comment_threads SET default_target_id=? WHERE id=?', (target_override['id'], tid))
+          thread_row = c.execute('SELECT * FROM comment_threads WHERE id=?', (tid,)).fetchone()
+
+      res = self._send_in_tx(
+        c, actor, body=body, mode=data.get('mode'), client_msg_id=data.get('client_msg_id'),
+        reply_to_id=raw_reply, attachment_ids=data.get('attachment_ids'),
+        client_sent_at=data.get('client_sent_at'),
+        conv=conv, comment_thread_id=tid, comment_op='message',
+        comment_target_override=target_override, parent_msg=parent_msg, thread_row=thread_row, now=now,
+      )
+      summary = self.comment_thread_summary(c, tid)
+    self.events.notify()
+    if not res['to_owner']:
+      self.delivery_cv_notify()
+    return {'thread': summary, 'message': res['message'], 'duplicate': res['duplicate']}
+
+  def set_comment_thread_dismissed(self, actor, tid, dismissed):
+    if type(dismissed) is not bool:
+      raise ApiError(422, 'bad_dismissed', 'dismissed must be a boolean')
+    now = self.now()
+    changed = False
+    with self.db.tx() as c:
+      thread_row = c.execute('SELECT * FROM comment_threads WHERE id=?', (tid,)).fetchone()
+      if not thread_row:
+        raise ApiError(404, 'no_comment_thread', 'unknown comment thread')
+      conv = c.execute('SELECT * FROM conversations WHERE id=?', (thread_row['conversation_id'],)).fetchone()
+      self._require_comment_conv(c, actor, conv, write=True)
+      if actor['kind'] == 'guest' and thread_row['created_by'] != actor['id']:
+        raise ApiError(403, 'forbidden', 'guests may only dismiss or reopen comment threads they created')
+
+      currently_dismissed = thread_row['dismissed_at'] is not None
+      if dismissed and not currently_dismissed:
+        c.execute(
+          'UPDATE comment_threads SET dismissed_at=?, dismissed_by=?, updated_at=? WHERE id=?',
+          (now, actor['id'], now, tid),
+        )
+        changed = True
+      elif not dismissed and currently_dismissed:
+        c.execute(
+          'UPDATE comment_threads SET dismissed_at=NULL, dismissed_by=NULL, updated_at=? WHERE id=?',
+          (now, tid),
+        )
+        changed = True
+
+      if changed:
+        extra = {}
+        if conv['kind'] == 'human_dm':
+          extra['member_ids'] = [r[0] for r in c.execute(
+            'SELECT principal_id FROM conversation_members WHERE conversation_id=?', (conv['id'],),
+          ).fetchall()]
+        self.events.append(
+          c, 'comment',
+          op='dismissed' if dismissed else 'reopened',
+          thread_id=tid,
+          parent_message_id=thread_row['parent_message_id'],
+          conversation_id=conv['id'],
+          conversation_kind=conv['kind'],
+          dismissed=dismissed,
+          sender_id=actor['id'],
+          actor_id=actor['id'],
+          **extra,
+        )
+      summary = self.comment_thread_summary(c, tid)
+    if changed:
+      self.events.notify()
+    return {'thread': summary}

@@ -12,7 +12,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from lyralib import activity, daemon, echo, link, questions, store, stream  # noqa: E402
-from lyralib.client import LyraError  # noqa: E402
+from lyralib.client import _UNSET, LyraError  # noqa: E402
 
 
 SCRIPT = Path(__file__).resolve()
@@ -22,9 +22,36 @@ def out(obj):
   print(json.dumps(obj, ensure_ascii=False, indent=1))
 
 
+def _client_and_meta(handle):
+  return daemon.client_for(handle)
+
+
 def _client(handle):
   c, _cfg, _ = daemon.client_for(handle)
   return c
+
+
+def _resolve_handoff_target(client, cfg, creds, raw):
+  cleaned = str(raw or '').strip()
+  if cleaned.startswith('@'):
+    cleaned = cleaned[1:].strip()
+  if not cleaned:
+    raise ValueError('--handoff cannot be empty')
+  if cleaned.lower() in ('none', 'clear'):
+    return None
+  if cleaned.isdigit():
+    val = int(cleaned)
+    if val <= 0:
+      raise ValueError('--handoff principal ID must be positive')
+    return val
+  low = cleaned.lower()
+  self_handle = str(cfg.get('handle') or creds.get('handle') or '').lower()
+  if low == self_handle and (creds.get('principal_id') or cfg.get('principal_id')):
+    return int(creds.get('principal_id') or cfg.get('principal_id'))
+  for row in (client.teammates().get('teammates') or []):
+    if str(row.get('handle') or '').lower() == low:
+      return int(row['id'])
+  raise ValueError(f'unknown handoff handle: {raw}')
 
 
 def _resolve(handle):
@@ -38,19 +65,36 @@ def _resolve(handle):
   return h
 
 
+class AttachmentArgument(argparse.Action):
+  def __call__(self, parser, namespace, value, option_string=None):
+    parts = list(getattr(namespace, self.dest, None) or [])
+    parts.append((option_string, value))
+    setattr(namespace, self.dest, parts)
+
+
 def message_parts(args, client):
   body = sys.stdin.read() if args.stdin else ''
-  if not body.strip() and not args.image:
-    raise ValueError('provide a message with --stdin or an image with --image PATH')
-  return body, [client.upload_attachment(path)['id'] for path in args.image]
+  if not body.strip() and not args.attachments:
+    raise ValueError('provide a message with --stdin or attach with --image PATH or --file PATH')
+  return body, [client.upload_attachment(path, file=flag == '--file')['id']
+                for flag, path in (args.attachments or [])]
 
 
 def charter_command(args):
   client = _client(_resolve(args.handle))
-  policy = client.role_policy(args.tier)
   if args.action == 'show':
-    out(policy)
+    print(f'warning: `charter show` is deprecated; use `memory show --scope charter --tier {args.tier}`',
+          file=sys.stderr)
+    try:
+      out(client.memory_show('charter', tier=args.tier))
+    except LyraError as exc:
+      if exc.code != 'bad_scope':
+        raise
+      out(client.role_policy(args.tier))
     return 0
+  print(f'warning: `charter edit` is deprecated; use `memory add|edit|delete --scope charter --tier {args.tier}`',
+        file=sys.stderr)
+  policy = client.role_policy(args.tier)
   fields = {key: policy[key] for key in ('info', 'charter')}
   fields[args.field] = sys.stdin.read()
   try:
@@ -72,22 +116,66 @@ def memory_command(args):
     print(link.memory_snapshot(handle))
     return
   if args.action in ('show', 'add'):
-    if (args.scope == 'project') != (args.project is not None):
-      raise ValueError('--project N is required only for project scope')
+    if args.scope == 'project':
+      if args.project is None:
+        raise ValueError('--project N is required for project scope')
+      if args.tier is not None:
+        raise ValueError('--tier cannot be combined with project scope')
+    elif args.scope == 'charter':
+      if args.tier is None:
+        raise ValueError('--tier is required for charter scope')
+      if args.project is not None:
+        raise ValueError('--project cannot be combined with charter scope')
+    else:
+      if args.project is not None or args.tier is not None:
+        raise ValueError(f'--project and --tier are not allowed for {args.scope} scope')
   client = _client(handle)
   if args.action == 'read-ack':
     revision = args.revision if args.revision is not None else link.snapshot_revision(handle)
     out(client.memory_read_ack(revision))
   elif args.action == 'show':
-    out(client.memory_show(args.scope, args.project))
+    out(client.memory_show(args.scope, args.project, args.tier))
   elif args.action == 'add':
-    out(client.memory_add(args.scope, sys.stdin.read(), args.project))
-  elif args.action == 'patch':
+    out(client.memory_add(args.scope, sys.stdin.read(), args.project, args.tier))
+  elif args.action in ('patch', 'edit'):
     out(client.memory_patch(args.id, sys.stdin.read(), args.expected_version))
-  elif args.action == 'remove':
+  elif args.action in ('remove', 'delete'):
     out(client.memory_remove(args.id, args.expected_version))
   else:
-    out(client.memory_decide(args.id, args.action))
+    out(client.memory_decide(args.id, args.action, expected_version=args.expected_version))
+
+
+def _parse_tags(tags_csv=None, tag_list=None):
+  if tags_csv is None and tag_list is None:
+    return None
+  raw = []
+  if tags_csv:
+    raw.extend(part.strip() for part in tags_csv.split(',') if part.strip())
+  if tag_list:
+    raw.extend(part.strip() for part in tag_list if part and part.strip())
+  return list(dict.fromkeys(raw))
+
+
+def diary_command(args):
+  handle = store.memory_handle(_resolve(args.handle))
+  client = _client(handle)
+  if args.action == 'list':
+    out(client.diary_list(
+      q=args.q, tag=args.tag, task_id=args.task_id,
+      since=args.since, until=args.until,
+      page=args.page, limit=args.limit,
+    ))
+  elif args.action == 'add':
+    tags = _parse_tags(args.tags, args.tag)
+    out(client.diary_add(sys.stdin.read(), tags=tags, task_id=args.task_id, message_id=args.message_id))
+  elif args.action == 'edit':
+    tags = _parse_tags(args.tags, args.tag)
+    body = sys.stdin.read() if args.stdin else None
+    if body is None and tags is None:
+      raise ValueError('provide --stdin or --tags/--tag when editing a diary entry')
+    out(client.diary_edit(args.id, body=body, expected_version=args.expected_version, tags=tags))
+  elif args.action == 'delete':
+    out(client.diary_delete(args.id, args.expected_version))
 
 
 def sort_and_filter_roster(teammates, *, idle_only=False, provider=None, include_owner=False):
@@ -131,6 +219,12 @@ def main(argv=None):
   j.add_argument('--server', required=True)
   j.add_argument('--invite', required=True, help="one-time code, or '-' to read it from stdin")
   j.add_argument('--display-name')
+  j.add_argument('--provider', default='anthropic', help='model provider (default: anthropic)')
+  j.add_argument('--runtime', help='agent runtime (default: claude-code for anthropic; required for other providers)')
+  j.add_argument('--account-label', help='override the detected account pool label (1-64 safe UTF-8 chars)')
+  j.add_argument('--account-id', help='override local account detection with an explicit id')
+  j.add_argument('--no-account', action='store_true', help='disable account pool detection')
+  j.add_argument('--no-files', action='store_true', help='decline file attachments')
   j.add_argument('--no-images', action='store_true', help='advertise text-only input')
   j.add_argument('--status-file', help='statusline-shaped JSON for model, effort, usage')
   j.add_argument('--ca-bundle')
@@ -151,24 +245,65 @@ def main(argv=None):
   rs.add_argument('--provider', help='filter by pool/runtime provider (e.g. openai, anthropic, google)')
   rs.add_argument('--include-owner', action='store_true', help='include the owner entry alongside agents')
 
-  memory = sub.add_parser('memory', help='read, propose or curate shared notes')
+  withdraw = sub.add_parser('withdraw-card', help='withdraw one open question card you asked')
+  withdraw.add_argument('handle', nargs='?')
+  withdraw.add_argument('--message', type=int, required=True)
+  withdraw.add_argument('--card', type=int, default=0, help='zero-based card index (default 0)')
+
+  memory = sub.add_parser('memory', help='read, propose or curate SPQR, Project, Senator and Agent memory')
   notes = memory.add_subparsers(dest='action', required=True)
-  for name in ('show', 'add', 'patch', 'remove', 'approve', 'reject', 'snapshot', 'read-ack'):
+  for name in ('show', 'add', 'patch', 'edit', 'remove', 'delete', 'approve', 'reject', 'snapshot', 'read-ack'):
     note = notes.add_parser(name)
     note.add_argument('handle', nargs='?')
     if name == 'read-ack':
       note.add_argument('--revision', type=int, help='org revision shown in the snapshot you read')
     if name in ('show', 'add'):
-      note.add_argument('--scope', choices=('org', 'project'), default='org', required=name == 'add')
+      note.add_argument('--scope', choices=('org', 'project', 'charter', 'agent'), default='org', required=name == 'add')
       note.add_argument('--project', type=int)
-    if name in ('patch', 'remove', 'approve', 'reject'):
+      note.add_argument('--tier', choices=('member', 'senator', 'consul', 'owner'))
+    if name in ('patch', 'edit', 'remove', 'delete', 'approve', 'reject'):
       note.add_argument('--id', type=int, required=True)
-    if name in ('patch', 'remove'):
+    if name in ('patch', 'edit', 'remove', 'delete'):
       note.add_argument('--expected-version', type=int, required=True)
-    if name in ('add', 'patch'):
+    if name in ('approve', 'reject'):
+      note.add_argument('--expected-version', type=int)
+    if name in ('add', 'patch', 'edit'):
       note.add_argument('--stdin', action='store_true', required=True, help='read note text from stdin')
 
-  charter = sub.add_parser('charter', help='read and edit role texts')
+  diary = sub.add_parser('diary', help='read, search, add, edit or delete your private Agent Diary')
+  dsubs = diary.add_subparsers(dest='action', required=True)
+  d_add = dsubs.add_parser('add', help='record a new reflective diary entry')
+  d_add.add_argument('handle', nargs='?')
+  d_add.add_argument('--stdin', action='store_true', required=True, help='read entry text from stdin')
+  d_add.add_argument('--tags', help='comma-separated short tags (up to 5)')
+  d_add.add_argument('--tag', action='append', default=None, help='add one tag (repeatable)')
+  d_add.add_argument('--task', '--task-id', dest='task_id', type=int, help='optional Task #N reference')
+  d_add.add_argument('--message', '--message-id', dest='message_id', type=int, help='optional message #M reference')
+
+  d_list = dsubs.add_parser('list', help='search and browse your diary entries (max 10 per page)')
+  d_list.add_argument('handle', nargs='?')
+  d_list.add_argument('--q', help='keyword or D<id> search')
+  d_list.add_argument('--tag', help='filter by tag')
+  d_list.add_argument('--task', '--task-id', dest='task_id', type=int, help='filter by Task #N')
+  d_list.add_argument('--since', '--from', dest='since', help='YYYY-MM-DD or Unix timestamp')
+  d_list.add_argument('--until', '--to', dest='until', help='YYYY-MM-DD or Unix timestamp')
+  d_list.add_argument('--page', type=int, default=1)
+  d_list.add_argument('--limit', type=int, default=10)
+
+  d_edit = dsubs.add_parser('edit', help='update an existing diary entry')
+  d_edit.add_argument('handle', nargs='?')
+  d_edit.add_argument('--id', type=int, required=True)
+  d_edit.add_argument('--expected-version', type=int, required=True)
+  d_edit.add_argument('--stdin', action='store_true', help='read updated text from stdin')
+  d_edit.add_argument('--tags', help='replace tags with comma-separated list')
+  d_edit.add_argument('--tag', action='append', default=None, help='replace tags (repeatable)')
+
+  d_del = dsubs.add_parser('delete', help='delete a diary entry')
+  d_del.add_argument('handle', nargs='?')
+  d_del.add_argument('--id', type=int, required=True)
+  d_del.add_argument('--expected-version', type=int, required=True)
+
+  charter = sub.add_parser('charter', help='deprecated aliases; use memory --scope charter --tier <tier>')
   actions = charter.add_subparsers(dest='action', required=True)
   show = actions.add_parser('show', help='read the text and its updated_at revision')
   edit = actions.add_parser('edit', help='replace one field of the revision you read')
@@ -185,14 +320,14 @@ def main(argv=None):
   s.add_argument('handle', nargs='?')
   s.add_argument('--to', required=True)
   s.add_argument('--stdin', action='store_true')
-  s.add_argument('--image', action='append', default=[], metavar='PATH')
+  s.add_argument('--image', '--file', dest='attachments', action=AttachmentArgument, metavar='PATH')
   s.add_argument('--mode', choices=('queue', 'jump'), default='queue')
 
   r = sub.add_parser('reply', help='reply to a message')
   r.add_argument('handle', nargs='?')
   r.add_argument('--to', required=True, type=int)
   r.add_argument('--stdin', action='store_true')
-  r.add_argument('--image', action='append', default=[], metavar='PATH')
+  r.add_argument('--image', '--file', dest='attachments', action=AttachmentArgument, metavar='PATH')
   r.add_argument('--mode', choices=('queue', 'jump'))
 
   ao = sub.add_parser('ask-owner', help='send evidence and an owner-only question card as one message')
@@ -244,6 +379,44 @@ def main(argv=None):
   ck.add_argument('handle')
   ck.add_argument('action', choices=('pause', 'resume'))
 
+  acct = sub.add_parser('account', help='configure account pool reporting for a joined handle')
+  acct.add_argument('handle', nargs='?')
+  toggle = acct.add_mutually_exclusive_group()
+  toggle.add_argument('--off', dest='enabled', action='store_false', default=None,
+                      help='disable account reporting')
+  toggle.add_argument('--on', dest='enabled', action='store_true', default=None,
+                      help='enable account reporting')
+  acct.add_argument('--account-label', help='override the detected account pool label (1-64 safe UTF-8 chars)')
+  acct_id = acct.add_mutually_exclusive_group()
+  acct_id.add_argument('--account-id', help='set an explicit account id (hashed in memory; requires account_secret)')
+  acct_id.add_argument('--clear-account-id', action='store_true',
+                       help='clear an explicit account key override and revert to local detection')
+  acct.add_argument('--runtime', help='set the configured runtime string (e.g. claude-code, codex-cli, gemini-cli)')
+
+  te = sub.add_parser('task-event', help='record a structured execution timeline event on a task')
+  te.add_argument('task_id', type=int)
+  te.add_argument('summary')
+  te.add_argument('--handle', help='linked identity (defaults to this session)')
+  te.add_argument('--kind', choices=('milestone', 'status', 'note'), default='milestone')
+  te.add_argument('--stage', choices=('request', 'spec', 'kickoff', 'build', 'review', 'rework',
+                                      'qa', 'release', 'blocked', 'note'))
+  te.add_argument('--verdict', choices=('approved', 'changes_requested', 'passed', 'failed',
+                                        'shipped', 'rolled_back', 'blocked', 'unblocked', 'cancelled'))
+  te.add_argument('--detail')
+  te.add_argument('--msg', dest='msg', type=int, help='evidence source_message_id')
+  te.add_argument('--commit', help='7-40 hex commit SHA')
+  te.add_argument('--branch', help='git branch name')
+  te.add_argument('--tag', help='release tag name')
+  te.add_argument('--attachment', dest='attachments', action='append', type=int, default=[],
+                  help='evidence attachment ID (repeatable)')
+  te.add_argument('--handoff', help='new active worker handle, @handle, principal ID, or "none" to clear')
+  te.add_argument('--visibility', choices=('shared', 'internal'))
+  te.add_argument('--idem', dest='idem', help='idempotency key for retry-safe posting')
+
+  tt = sub.add_parser('task-timeline', help='read structured task timeline and audit metrics')
+  tt.add_argument('task_id', type=int)
+  tt.add_argument('--handle', help='linked identity (defaults to this session)')
+
   sub.add_parser('hook', help='Claude Code hook entry (reads hook JSON on stdin)')
 
   e = sub.add_parser('echo-agent', help='scripted queue-only agent for tests')
@@ -255,17 +428,39 @@ def main(argv=None):
 
   a = p.parse_args(argv)
   try:
+    marker = store.state_root() / store.LEGATUS_MARKER
+    if marker.exists():
+      if a.cmd in ('join', 'link', 'stream', 'daemon', 'echo-agent'):
+        raise ValueError('Legatus owns delivery in this state directory')
+      if hasattr(a, 'handle'):
+        owned = store.memory_handle((store.read_json(marker) or {}).get('handle') or '')
+        if a.handle and a.handle != owned:
+          raise ValueError('this CLI state belongs to a different handle')
+        a.handle = owned
     if a.cmd == 'hook':
       activity.handle_hook(sys.stdin.read())
       return 0  # never print: UserPromptSubmit stdout would enter the conversation
     if a.cmd == 'join':
       out(link.join(a.handle, a.server, _invite(a.invite), SCRIPT, display_name=a.display_name,
                     status_file=a.status_file, ca_bundle=a.ca_bundle, modes=a.modes,
-                    supports_images=not a.no_images))
+                    provider=a.provider, runtime=a.runtime,
+                    account_label=a.account_label, account_id=a.account_id,
+                    no_account=a.no_account,
+                    supports_images=not a.no_images, supports_files=not (a.no_images or a.no_files)))
+    elif a.cmd == 'account':
+      out(link.configure_account(_resolve(a.handle), enabled=a.enabled,
+                                 account_label=a.account_label, account_id=a.account_id,
+                                 clear_account_id=a.clear_account_id, runtime=a.runtime))
     elif a.cmd == 'link':
       out(link.link(a.handle, SCRIPT))
+    elif a.cmd == 'withdraw-card':
+      if a.message <= 0 or a.card < 0:
+        raise ValueError('--message must be positive and --card must be non-negative')
+      out(_client(_resolve(a.handle)).withdraw_card(a.message, a.card))
     elif a.cmd == 'memory':
       memory_command(a)
+    elif a.cmd == 'diary':
+      diary_command(a)
     elif a.cmd == 'unlink':
       out(link.unlink(a.handle))
     elif a.cmd == 'check':
@@ -334,6 +529,27 @@ def main(argv=None):
       out(_client(_resolve(a.handle)).react(a.to, a.emoji, remove=a.remove))
     elif a.cmd == 'history':
       out(_client(_resolve(a.handle)).history(a.with_, a.limit))
+    elif a.cmd == 'task-timeline':
+      out(_client(_resolve(a.handle)).task_timeline(a.task_id))
+    elif a.cmd == 'task-event':
+      client, cfg, creds = _client_and_meta(_resolve(a.handle))
+      refs = {}
+      if a.commit is not None:
+        refs['commit'] = a.commit
+      if a.branch is not None:
+        refs['branch'] = a.branch
+      if a.tag is not None:
+        refs['tag'] = a.tag
+      if a.attachments:
+        refs['attachment_ids'] = a.attachments
+      handoff_to = _UNSET
+      if a.handoff is not None:
+        handoff_to = _resolve_handoff_target(client, cfg, creds, a.handoff)
+      out(client.task_event(
+        a.task_id, a.summary, kind=a.kind, stage=a.stage, verdict=a.verdict, detail=a.detail,
+        source_message_id=a.msg, artifact_refs=refs or None, visibility=a.visibility,
+        handoff_to=handoff_to, idempotency_key=a.idem,
+      ))
     elif a.cmd == 'checkins':
       if a.action == 'pause':
         store.touch(store.paused_path(a.handle))

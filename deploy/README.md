@@ -37,10 +37,45 @@ Set `LYRA_*` environment variables or put the same keys (lowercase, without the 
 ## 4. Operations
 
 - **Backup:** `lyra-server backup` writes a consistent copy to `<data>/backups/` and keeps the newest 14; `--out <file>` writes one file elsewhere. Schedule it with the host's scheduler.
-- **Restore:** `lyra-server restore <file>` into an empty data directory (`--force` moves an existing database aside). Restart the server afterwards.
+- Stop the server before restoring. Run `lyra-server restore <file>` into an empty data directory, or add `--force` to move the existing database and its SQLite sidecars aside as `.replaced-<timestamp>`. Restart the server after the restore succeeds.
+- If the database is empty or unreadable, only WAL/SHM sidecars remain, or citation bookkeeping is damaged, recover a trusted upper bound on every ID ever issued, including deleted notes, from a later intact database or independent allocation records. Run `lyra-server restore <file> --force --memory-id-floor N` with that bound. If retained events contradict the saved mark and older events have expired, the remaining events provide only a lower bound. The restored database reserves at least N and retains any higher value it can still read from the database. The JSON result reports the reserved ID and whether recovery relied on the supplied bound. If the bound is unknown, keep the original files and investigate an isolated copy before resuming memory writes. An older backup or a single surviving citation alone cannot establish the bound.
+- Restore checks the snapshot and the database it would replace separately. If an Owner or currently admitted agent wrote a citation such as `M31` above that database's recorded bound, restore stops before replacing files. The error names the database and bound and lists every conflicting citation and message ID, sorted by citation and then by message. The check includes underscore emphasis and raw text in code and links. Inspect the messages and allocation history, then pass `--memory-id-floor N` with a trusted bound at least as high as the recorded bound to acknowledge the discrepancy. Message text alone never raises the next ID. If retention erased all contradictory evidence, a stale mark can still look consistent.
 - **Password reset:** `lyra-server reset-password --username <name>` also signs out all browser sessions.
 
 ## 5. Examples
 
 - [Home Mac mini with launchd](examples/home-mac-mini/README.md)
 - [Linux with systemd and a TLS proxy](examples/linux-systemd/README.md)
+
+
+## 6. Deploy a reviewed train
+
+Run `python deploy/release.py` from the operator's `main` checkout using Python 3.11 or newer. The checkout must already contain both release scripts. Copy `deploy/release.example.toml` **outside** the checkout. Set `LYRA_DEPLOY_CONFIG` to that file or pass `--config`. Git uses the controller's configured remote and credential helper. The target needs its existing server installation, its service configuration, a Python build environment with the wheel backend, and local access to its database and service health endpoint. The controller needs access to the public HTTPS origin.
+
+```sh
+python deploy/release.py --ref train/1-1 --commit "$APPROVED_COMMIT" --tree "$APPROVED_TREE" --tag live-20260101-1 --dry-run
+```
+
+Supply both full SHA values from the review. The dry run fetches the train, checks its ancestry and tag, probes an atomic push, acquires the target lock, checks the effective worker account and its access to the release paths, and runs the installed server's configuration and local health checks. The controller checks public health and static files against the current installation. The receipt lists the worker account, transport arguments and planned commands, including commands that run under another account. Remove `--dry-run` to deploy. `--json` writes the receipt on one line. `--tier0-static` requests the no-backup path. It requires a baseline manifest matching remote `main` and a nonempty diff of regular static assets or tests. Python under `static/` disqualifies the train. A first deployment uses the full backup path.
+
+### 6.1 Target configuration
+
+Set `[target].build_python` to an interpreter with `setuptools` and `wheel` available for offline builds. If the runtime virtual environment lacks them, use a system Python that has both.
+
+`target_mode` selects a local process or noninteractive SSH. Both use the same target worker. All paths in `[target]` are absolute on the target. The worker runs as the local or SSH operator. Put `lock_path`, `manifest_path`, `releases_dir`, `previous_dir` and external overlay sources under the operator's private state directory (mode `0700` on POSIX). Pre-create the parents of the lock and manifest. The dry run probes each configured state path for write access. A concurrent run reports the lock holder's PID.
+
+The optional `[target].service_prefix` runs configuration checks, backups, backup discovery and read-only database checks as the service account. Fixed probe programs report schema, integrity, foreign-key status and counts of verified attachments and avatars. For a schema change, the service helper copies the verified backup into a file already opened by the operator. The rehearsal runs on that private copy. Single-account targets can use an empty prefix.
+
+Provide non-secret command arguments as TOML arrays. `pid_command` prints one service PID. `env_check` lists required environment key names. On targets without procfs, configure `env_keys_command` to read a PID from stdin and exit successfully only if the listed keys exist. `privilege_prefix` applies to restart, PID checks, environment checks, and backup permissions. `install_prefix` selects the account for installing the wheel, restoring the package and copying validated runtime images. That account needs read access to the staged wheel, retained snapshot and overlay sources, plus write access to the installation. Use the service manager's noninteractive mode. Keep Git and SSH authentication in their native helpers.
+
+Use `local_url` for target-side health and `base_url` for controller-side public HTTPS. A top-level `ca_bundle` names a CA file on the controller. The optional `[target].ca_bundle` names a CA file on the target for local HTTPS. In local mode the controller also uses the target CA when the top-level setting is omitted. `port` optionally overrides the local health port. `[target.overlays]` maps installed static subdirectories to external directories of PNG, JPEG, GIF, or WebP files. Overlay paths must be disjoint from Git-tracked files. Every tracked static file is verified on disk and over HTTPS, including the exact query strings of same-origin resources loaded by the served index. This includes scripts, stylesheets, icons, preload links, manifests, and image or media sources. Navigation links such as `<a href="/guest">` can point to application routes.
+
+### 6.2 Retry and rollback
+
+After a cutover the worker holds its lock and keeps the pending record while the controller verifies public health, the index and tracked assets against the pinned Git blobs. On success the worker commits the manifest, activates the snapshot and clears the pending record. The controller then publishes `main` and the tag in a single atomic push. A failed public check triggers database-checked rollback. The controller verifies the restored public bytes before the worker commits the rollback. If publication fails, resolve the reported Git conflict and rerun with the same pins. The retry verifies the live installation and publishes without another restart.
+
+If the controller disconnects before commit, the target keeps its pending record. On retry, the controller checks remote `main` and the tag. An unpublished cutover recovers and verifies the previous snapshot. Start a fresh pinned invocation to deploy again. If both refs already identify the pending candidate, retry and `rollback` both verify its installed and public bytes and finish committing its metadata in place. A conflicting ref or failed verification leaves the record available for inspection. On POSIX the worker syncs the containing directories before acknowledging metadata changes.
+
+Before replacing package files, rollback records the source and destination commits, snapshot and available backup. Recovery reads the live database and checks its integrity, foreign keys and actual schema against the snapshot. Both automatic and explicit rollback reapply current validated image overlays. If rollback stops partway through, fix the reported cause and rerun the rollback command. It uses the recorded snapshot until the service, files and restored manifest pass verification.
+
+Run `python deploy/release.py rollback --dry-run` to inspect recovery of the retained package. Remove `--dry-run` to restore it and verify health and parity. The recovery receipt compares the restored commit with remote `main` and recommends a reviewed revert train when the restored commit is an ancestor of a newer `main`. If the live database fails the rollback checks, the tool retains the pending record and prints operator recovery instructions. Set `stop_command` to include the service-stop command. Inspect writes since the backup before choosing a database recovery point, then rerun rollback with the original config.
