@@ -1,4 +1,5 @@
 """Scripted offline Claude Code CLI (stream-json + control_request) for tests and probes."""
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -123,6 +124,10 @@ class FakeClaudeServer:
         self.flag_settings = {}
         self.trace_path = script.get("trace_file") or os.environ.get("LEGATUS_TEST_CLAUDE_TRACE")
         self.turn_idx = 0
+        self.usage_call_idx = 0
+        self.init_req_id = None
+        self.in_turn = False
+        self.in_switch = False
         self.resume_arg = self._parse_resume_arg(argv)
         self.session_id = script.get("rotate_session_id") or script.get("session_id") or self.resume_arg or "claude-sess-1"
         self.reader_done = threading.Event()
@@ -253,6 +258,10 @@ class FakeClaudeServer:
                         })
                         continue
                 self.in_queue.put(msg)
+                if mtype == "control_request":
+                    creq = msg.get("request") or {}
+                    if creq.get("subtype") == "get_usage" and (self.in_turn or self.in_switch):
+                        self.trace("get_usage_concurrent", {"in_turn": self.in_turn, "in_switch": self.in_switch})
         except Exception:
             pass
         finally:
@@ -307,6 +316,7 @@ class FakeClaudeServer:
         sub = req.get("subtype")
         mutate = self.script.get("probe_mutate")
         if sub == "initialize":
+            self.init_req_id = req_id
             if self.script.get("init_error"):
                 self.emit({
                     "type": "control_response",
@@ -379,27 +389,45 @@ class FakeClaudeServer:
             return
 
         if sub == "set_model":
-            if self.script.get("hang_set_model"):
-                return
-            if self.script.get("fail_set_model"):
+            self.in_switch = True
+            try:
+                if self.script.get("set_model_delay"):
+                    time.sleep(float(self.script["set_model_delay"]))
+                if self.script.get("hang_set_model"):
+                    return
+                if self.script.get("fail_set_model"):
+                    self.emit({
+                        "type": "control_response",
+                        "response": {"subtype": "error", "request_id": req_id, "error": "model error"},
+                    })
+                    return
+                self.current_model = req.get("model") or self.current_model
                 self.emit({
                     "type": "control_response",
-                    "response": {"subtype": "error", "request_id": req_id, "error": "model error"},
+                    "response": {"subtype": "success", "request_id": req_id, "response": {}},
                 })
                 return
-            self.current_model = req.get("model") or self.current_model
-            self.emit({
-                "type": "control_response",
-                "response": {"subtype": "success", "request_id": req_id, "response": {}},
-            })
-            return
+            finally:
+                self.in_switch = False
 
         if sub == "apply_flag_settings":
-            self.flag_settings = dict(req.get("settings") or {})
-            self.emit({
-                "type": "control_response",
-                "response": {"subtype": "success", "request_id": req_id, "response": {}},
-            })
+            self.in_switch = True
+            try:
+                if self.script.get("apply_flag_settings_delay"):
+                    time.sleep(float(self.script["apply_flag_settings_delay"]))
+                if self.script.get("hang_apply_flag_settings"):
+                    return
+                self.flag_settings = dict(req.get("settings") or {})
+                self.emit({
+                    "type": "control_response",
+                    "response": {"subtype": "success", "request_id": req_id, "response": {}},
+                })
+                return
+            finally:
+                self.in_switch = False
+
+        if sub == "get_usage":
+            self._handle_get_usage(req_id)
             return
 
         if sub == "get_context_usage":
@@ -415,6 +443,139 @@ class FakeClaudeServer:
             "type": "control_response",
             "response": {"subtype": "error", "request_id": req_id, "error": f"unknown control subtype: {sub}"},
         })
+
+    def _default_get_usage_response(self, sentinel=None):
+        five_reset = (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat().replace("+00:00", "Z")
+        week_reset = (datetime.now(timezone.utc) + timedelta(days=5)).isoformat().replace("+00:00", "Z")
+        ms_name = f"Opus ({sentinel})" if sentinel else "Claude Opus 4.6"
+        return {
+            "rate_limits_available": True,
+            "subscription_type": "max",
+            "rate_limits": {
+                "five_hour": {
+                    "utilization": 33,
+                    "utilization_precise": 33.4,
+                    "resets_at": five_reset,
+                },
+                "seven_day": {
+                    "utilization": 13,
+                    "utilization_precise": 13.2,
+                    "resets_at": week_reset,
+                },
+                "seven_day_opus": None,
+                "model_scoped": [
+                    {
+                        "display_name": ms_name,
+                        "utilization": 9,
+                        "utilization_precise": 9.1,
+                        "resets_at": week_reset,
+                    }
+                ],
+            },
+            "session": {
+                "cost_usd": 0.0,
+                "duration_ms": 0,
+                "sentinel": sentinel or "sess-internal",
+            },
+            "behaviors": {
+                "session_id": self.session_id,
+                "requests": 0,
+                "recommendations": [sentinel or "keep-idle"],
+            },
+            "extra_usage": {
+                "is_enabled": False,
+                "sentinel": sentinel or "extra-internal",
+            },
+        }
+
+    def _handle_get_usage(self, req_id):
+        idx = self.usage_call_idx
+        self.usage_call_idx += 1
+        seq = self.script.get("get_usage_responses")
+        if isinstance(seq, list) and seq:
+            item = seq[min(idx, len(seq) - 1)]
+            spec = dict(item) if isinstance(item, dict) else {}
+        else:
+            spec = dict(self.script)
+        self.trace("get_usage", {"call_idx": idx, "in_turn": self.in_turn, "in_switch": self.in_switch})
+        if self.in_turn and not self.script.get("allow_usage_in_turn"):
+            sys.stderr.write("FORBIDDEN_RPC:get_usage_during_turn\n")
+            sys.stderr.flush()
+        delay = float(spec.get("delay", spec.get("get_usage_delay", 0)) or 0)
+        hang = bool(spec.get("hang") or spec.get("hang_get_usage"))
+
+        def respond():
+            if hang:
+                return
+            if delay > 0:
+                time.sleep(delay)
+            sentinel = spec.get("usage_sentinel") or self.script.get("usage_sentinel") or os.environ.get("PROBE_SENTINEL")
+            if spec.get("uncorrelated") or spec.get("get_usage_uncorrelated"):
+                self.emit({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": "req_mismatched_9999",
+                        "response": {
+                            "uncorrelatedKey": sentinel or "UNCORRELATED_SECRET",
+                            "nested": {"leaked": sentinel or "UNCORRELATED_SECRET"},
+                        },
+                    },
+                })
+            if (spec.get("reuse_init_id") or spec.get("get_usage_reuse_init_id")) and self.init_req_id:
+                self.emit({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": self.init_req_id,
+                        "response": self._default_get_usage_response(sentinel=sentinel),
+                    },
+                })
+            if (
+                spec.get("unsupported")
+                or spec.get("get_usage_unsupported")
+                or self.script.get("probe_mutate") == "unsupported_usage"
+            ):
+                self.emit({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "error",
+                        "request_id": req_id,
+                        "error": f"unknown control subtype: get_usage {sentinel or ''}".strip(),
+                    },
+                })
+                return
+            if spec.get("error") or spec.get("get_usage_error"):
+                raw_err = spec.get("error") if isinstance(spec.get("error"), str) else spec.get("get_usage_error")
+                err_msg = raw_err if isinstance(raw_err, str) else f"usage fetch failed {sentinel or ''}".strip()
+                self.emit({
+                    "type": "control_response",
+                    "response": {"subtype": "error", "request_id": req_id, "error": err_msg},
+                })
+                return
+            if "payload" in spec:
+                payload = spec["payload"]
+            elif "get_usage_response" in spec:
+                payload = spec["get_usage_response"]
+            elif spec.get("unavailable") or spec.get("get_usage_unavailable"):
+                payload = {
+                    "rate_limits_available": False,
+                    "session": {"sentinel": sentinel or "sess-internal"},
+                }
+            else:
+                payload = self._default_get_usage_response(sentinel=sentinel)
+                extra = spec.get("extra_fields") or spec.get("get_usage_extra_fields")
+                if isinstance(extra, dict):
+                    payload = {**payload, **extra}
+            self.emit({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": req_id, "response": payload},
+            })
+
+        if hang or delay > 0:
+            threading.Thread(target=respond, daemon=True).start()
+        else:
+            respond()
 
     def _run_tool_gate(self, tool_name, tool_input, tool_use_id, parent_tool_use_id=None, *,
                        skip_hook=False, check_can_use_tool=True, respect_bypass=True):
@@ -782,7 +943,11 @@ class FakeClaudeServer:
             if mtype == "control_request":
                 self._handle_control(msg)
             elif mtype == "user":
-                self._handle_turn(msg)
+                self.in_turn = True
+                try:
+                    self._handle_turn(msg)
+                finally:
+                    self.in_turn = False
 
 
 def main():

@@ -475,6 +475,7 @@
       await noCrossing('avatar edit');
     });
     await step('agents: a slow Save never closes or clears a later dialog; the keyboard reaches every field without Tab', async () => {
+      await until(() => agentMain('Claude'), 3000, 'Claude card restored');
       const claude = agentMain('Claude');
       const cid = claude.closest('[data-agent-id]').dataset.agentId;
       const openFor = async (main) => {

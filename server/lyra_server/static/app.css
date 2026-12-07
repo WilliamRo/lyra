@@ -1231,20 +1231,15 @@ mark.hit { color: inherit; background: light-dark(rgba(250, 204, 21, .4), rgba(2
 /* Attach image: a compact paperclip icon with a tooltip that also works when it is disabled. */
 .tip { position: relative; display: inline-flex; }
 .tip > :disabled { pointer-events: none; }
-#lyra-tip { position: fixed; z-index: 70; pointer-events: none; width: max-content;
+#lyra-tip { position: fixed; z-index: 70; pointer-events: none; user-select: none; -webkit-user-select: none; width: max-content;
   max-width: min(260px, calc(100vw - 16px)); box-sizing: border-box; padding: .3rem .55rem;
   border-radius: 7px; background: var(--text); color: var(--card); box-shadow: var(--shadow-float);
   font-size: .76rem; font-weight: 500; line-height: 1.35; overflow-wrap: anywhere;
   --tip-dx: 0px; --tip-dy: 4px; animation: lyra-tip-in 120ms ease-out; }
 #lyra-tip[hidden], #lyra-tip kbd[hidden] { display: none; }
 #lyra-tip > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
-#lyra-tip.full-hint { pointer-events: auto; }
 #lyra-tip.full-hint > span { display: block; white-space: pre-line; overflow-y: auto;
   max-height: calc(var(--tip-room, 100vh) - .6rem); overscroll-behavior: contain; }
-/* Keep the pointer over the hint as it crosses the gap from the button. */
-#lyra-tip.full-hint::before { content: ""; position: absolute; inset-inline: 0; height: 8px; }
-#lyra-tip.full-hint[data-side="above"]::before { top: 100%; }
-#lyra-tip.full-hint[data-side="below"]::before { bottom: 100%; }
 #lyra-tip kbd { margin-inline-start: .35rem; padding: .05rem .28rem; border: 0; border-radius: 4px; font: inherit;
   font-weight: 650; color: inherit; background: color-mix(in srgb, var(--card) 16%, transparent); }
 #lyra-tip::after { content: ""; position: absolute; left: var(--arrow-x); bottom: -4px;
@@ -1253,6 +1248,9 @@ mark.hit { color: inherit; background: light-dark(rgba(250, 204, 21, .4), rgba(2
 #lyra-tip[data-side="below"]::after { top: -4px; bottom: auto; }
 #lyra-tip[data-side="left"] { --tip-dx: 4px; --tip-dy: 0px; }
 #lyra-tip[data-side="left"]::after { left: auto; right: -4px; top: var(--arrow-y); bottom: auto;
+  transform: translateY(-50%) rotate(45deg); }
+#lyra-tip[data-side="right"] { --tip-dx: -4px; --tip-dy: 0px; }
+#lyra-tip[data-side="right"]::after { left: -4px; right: auto; top: var(--arrow-y); bottom: auto;
   transform: translateY(-50%) rotate(45deg); }
 @keyframes lyra-tip-in {
   from { opacity: 0; transform: translate(var(--tip-dx), var(--tip-dy)); }
@@ -2688,7 +2686,7 @@ button.senate-count:hover, .senate-count[aria-expanded="true"] { box-shadow: 0 0
   /* Top bar & navigation tabs */
   .topbar { min-height: 48px; padding-block: .35rem; }
   .tabs { align-items: center; }
-  .tab { height: var(--ctl-h-phone); min-height: var(--ctl-h-phone); padding: 0 .45rem; font-size: .88rem; }
+  .tab { height: var(--ctl-h-phone); min-height: var(--ctl-h-phone); padding: 0 .32rem; gap: .25rem; font-size: .88rem; }
   .topbar .search-trigger,
   #fav-open,
   .fav-btn.icon-btn,

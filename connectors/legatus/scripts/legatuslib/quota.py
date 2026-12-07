@@ -200,14 +200,13 @@ def command(cfg):
 _FRAC_RE = re.compile(r"\.(\d+)(?=(?:[+-]|$))")
 
 
-def _parse_reset_timestamp(raw):
+def parse_iso_epoch_seconds(raw):
+    """Parse a non-empty offset-aware ISO-8601 timestamp into positive epoch seconds."""
     if not isinstance(raw, str):
         return None
     cleaned = raw.strip()
-    if not cleaned:
+    if not cleaned or cleaned.isdigit():
         return None
-    if cleaned.isdigit():
-        return float(int(cleaned))
     if cleaned.endswith(("Z", "z")):
         cleaned = cleaned[:-1] + "+00:00"
     cleaned = _FRAC_RE.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), cleaned, count=1)
@@ -217,7 +216,229 @@ def _parse_reset_timestamp(raw):
         return None
     if dt.tzinfo is None or dt.utcoffset() is None:
         return None
-    return dt.timestamp()
+    try:
+        ts = dt.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+    if not math.isfinite(ts) or ts <= 0:
+        return None
+    return ts
+
+
+def _parse_reset_timestamp(raw):
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if cleaned.isdigit():
+        try:
+            ts = float(int(cleaned))
+        except (OverflowError, ValueError):
+            return None
+        return ts if math.isfinite(ts) else None
+    return parse_iso_epoch_seconds(cleaned)
+
+
+CLAUDE_WINDOW_ORDER = ("5-hour window", "Weekly window", "Overage", "Claude window")
+CLAUDE_MIN_INTERVAL = 300
+CLAUDE_MAX_BACKOFF = 3600
+
+
+@dataclass
+class ClaudeWindowEntry:
+    row: dict
+    measured: float
+    timestamp: float
+    reset_ts: int | None = None
+    source: str = "in_band"
+
+
+@dataclass
+class ClaudeAccountState:
+    windows: dict = field(default_factory=dict)
+    in_flight_owner: object | None = None
+    next_poll_at: float = 0.0
+    last_poll_ok_at: float | None = None
+    consecutive_errors: int = 0
+    revision: int = 0
+
+
+class ClaudeUsageCoordinator:
+    """Host-shared coordinator for Claude idle get_usage and merged in-band windows."""
+
+    def __init__(self, *, clock=time.monotonic, wall=time.time):
+        self.clock = clock
+        self.wall = wall
+        self.lock = threading.Lock()
+        self.accounts = {}
+        self.profiles = {}
+
+    @staticmethod
+    def _entry_live(entry, mono_now, wall_now):
+        if not (0 <= mono_now - entry.measured < MAX_AGE):
+            return False
+        if entry.reset_ts is not None and entry.reset_ts <= wall_now:
+            return False
+        return True
+
+    def _state(self, account_id):
+        key = ("anthropic", account_id)
+        return key, self.accounts.setdefault(key, ClaudeAccountState())
+
+    def _ensure_profile(self, profile_key, account_key, state):
+        if profile_key is None:
+            return None
+        prev = self.profiles.get(profile_key)
+        if prev is None:
+            entry = (account_key, None)
+            self.profiles[profile_key] = entry
+            return entry
+        if prev[0] != account_key:
+            # Mirror §19.3: switching a profile A -> B requires a fresh post-switch sample.
+            entry = (account_key, state.revision)
+            self.profiles[profile_key] = entry
+            return entry
+        return prev
+
+    def note_profile_switch(self, profile_key, account_id):
+        if profile_key is None:
+            return
+        with self.lock:
+            if not account_id:
+                self.profiles[profile_key] = (None, None)
+                return
+            account_key, state = self._state(account_id)
+            self._ensure_profile(profile_key, account_key, state)
+
+    def try_begin_poll(self, account_id, owner, interval, *, profile_key=None):
+        if not account_id or owner is None:
+            return False
+        with self.lock:
+            account_key, state = self._state(account_id)
+            self._ensure_profile(profile_key, account_key, state)
+            if state.in_flight_owner is not None:
+                if getattr(state.in_flight_owner, "closed", False):
+                    state.in_flight_owner = None
+                else:
+                    return False
+            now = self.clock()
+            if (state.last_poll_ok_at is not None or state.consecutive_errors > 0 or state.next_poll_at > 0.0) and now < state.next_poll_at:
+                return False
+            state.in_flight_owner = owner
+            return True
+
+    def reserve_poll(self, account_id, owner, *, interval):
+        if not account_id or owner is None:
+            return self.clock()
+        with self.lock:
+            now = self.clock()
+            _, state = self._state(account_id)
+            if state.in_flight_owner is owner:
+                eff = max(CLAUDE_MIN_INTERVAL, int(interval))
+                state.next_poll_at = max(state.next_poll_at, now + eff)
+            return now
+
+    def release_poll(self, account_id, owner):
+        if not account_id or owner is None:
+            return
+        with self.lock:
+            state = self.accounts.get(("anthropic", account_id))
+            if state is not None and state.in_flight_owner is owner:
+                state.in_flight_owner = None
+
+    def record_poll_success(self, account_id, owner, entries_by_name, *, poll_started_mono, interval, profile_key=None):
+        if not account_id:
+            return
+        with self.lock:
+            account_key, state = self._state(account_id)
+            self._ensure_profile(profile_key, account_key, state)
+            if state.in_flight_owner is owner:
+                state.in_flight_owner = None
+            mono_now = self.clock()
+            wall_now = self.wall()
+            merged = dict(entries_by_name)
+            for name, existing in state.windows.items():
+                if (
+                    existing.source == "in_band"
+                    and existing.measured > poll_started_mono
+                    and self._entry_live(existing, mono_now, wall_now)
+                ):
+                    merged[name] = existing
+            state.windows = merged
+            state.revision += 1
+            state.consecutive_errors = 0
+            state.last_poll_ok_at = mono_now
+            eff = max(CLAUDE_MIN_INTERVAL, int(interval))
+            state.next_poll_at = max(state.next_poll_at, mono_now + eff)
+
+    def record_poll_error(self, account_id, owner, *, interval):
+        if not account_id:
+            return 0.0
+        with self.lock:
+            _, state = self._state(account_id)
+            if state.in_flight_owner is owner:
+                state.in_flight_owner = None
+            state.consecutive_errors = min(state.consecutive_errors + 1, 20)
+            eff = max(CLAUDE_MIN_INTERVAL, int(interval))
+            delay = min(eff * (2 ** state.consecutive_errors), max(eff, CLAUDE_MAX_BACKOFF))
+            now = self.clock()
+            state.next_poll_at = max(state.next_poll_at, now + delay)
+            return float(delay)
+
+    def record_in_band(self, account_id, name, entry, *, interval, profile_key=None):
+        if not account_id:
+            return
+        with self.lock:
+            account_key, state = self._state(account_id)
+            self._ensure_profile(profile_key, account_key, state)
+            state.windows[name] = entry
+            state.revision += 1
+            w5 = state.windows.get("5-hour window")
+            w7 = state.windows.get("Weekly window")
+            if w5 is not None and w7 is not None:
+                mono_now = self.clock()
+                wall_now = self.wall()
+                if self._entry_live(w5, mono_now, wall_now) and self._entry_live(w7, mono_now, wall_now):
+                    eff = max(CLAUDE_MIN_INTERVAL, int(interval))
+                    target = min(w5.measured, w7.measured) + eff
+                    state.next_poll_at = max(state.next_poll_at, target)
+
+    def sample_for(self, account_id, *, profile_key=None):
+        if not account_id:
+            return None
+        with self.lock:
+            account_key = ("anthropic", account_id)
+            state = self.accounts.get(account_key)
+            if state is None:
+                if profile_key is not None:
+                    self._ensure_profile(profile_key, account_key, ClaudeAccountState())
+                return None
+            gen = self._ensure_profile(profile_key, account_key, state)
+            if gen is not None and gen[1] is not None and state.revision <= gen[1]:
+                return None
+            mono_now = self.clock()
+            wall_now = self.wall()
+            surviving = {
+                name: entry
+                for name, entry in state.windows.items()
+                if self._entry_live(entry, mono_now, wall_now)
+            }
+            if len(surviving) != len(state.windows):
+                state.windows = surviving
+            if not surviving:
+                return None
+            ordered = []
+            seen = set()
+            for cname in CLAUDE_WINDOW_ORDER:
+                if cname in surviving:
+                    ordered.append(surviving[cname])
+                    seen.add(cname)
+            for cname in sorted(surviving):
+                if cname not in seen:
+                    ordered.append(surviving[cname])
+            newest = max(ordered, key=lambda e: e.measured)
+            return Sample([dict(e.row) for e in ordered], newest.measured, newest.timestamp, account_id)
 
 
 def _sample_period_ended(sample, wall_now):
@@ -254,6 +475,7 @@ class QuotaCache:
         self.profiles = {}
         self.children = set()
         self.closed = False
+        self.claude_usage = ClaudeUsageCoordinator(clock=self.clock, wall=self.wall)
 
     def close(self):
         with self.lock:

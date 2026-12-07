@@ -54,7 +54,7 @@ CODEX_NAMES = frozenset("""userAgent clientInfo capabilities experimentalApi acc
  """.split())
 WILDCARD_MAPS = frozenset({"env", "headers", "files", "modelUsage"})
 CLAUDE_NAMES = frozenset("""control_request control_response system assistant user stream_event result rate_limit_event
- init compact_boundary initialize interrupt set_model set_permission_mode apply_flag_settings can_use_tool hook_callback
+ init compact_boundary initialize interrupt set_model set_permission_mode apply_flag_settings get_usage can_use_tool hook_callback
  success error error_during_execution error_max_turns error_max_budget_usd error_max_structured_output_retries
  type subtype request_id request response callback_id hook_event_name tool_name tool_input tool_use_id input
  models value displayName description supportsEffort supportedEffortLevels commands name
@@ -89,9 +89,10 @@ READ_PATHS = {
     ),
     "openai_local": ("choices[].delta", "choices[].finish_reason", "usage.prompt_tokens", "usage.completion_tokens"),
 }
-STEPS = ("handshake", "reply", "interrupt_followup", "models", "switch", "compact", "search", "fetch",
+STEPS = ("handshake", "usage", "reply", "interrupt_followup", "models", "switch", "compact", "search", "fetch",
          "permission_owner", "permission_agent", "permission_guest", "permission_settings_isolated")
-REQUIRED = frozenset(STEPS[:4])
+REQUIRED = frozenset(("handshake", "reply", "interrupt_followup", "models"))
+CLAUDE_USAGE_CLOSED_METRICS = frozenset({"5-hour window", "Weekly window"})
 # Optional capabilities are declared by adapter/provider support, never inferred from a failed request.
 CAPABILITIES = {"agy": {"switch", "compact", "search", "permission"},
                 "grok": {"switch", "search", "fetch", "permission"},
@@ -100,7 +101,7 @@ CAPABILITIES = {"agy": {"switch", "compact", "search", "permission"},
                 "kimi-code": {"switch", "compact", "search", "fetch", "permission"},
                 "moonshot": {"switch", "compact", "search", "fetch", "permission"},
                 "codex": {"switch", "compact", "search", "fetch", "permission"},
-                "claude": {"switch", "compact", "search", "fetch", "permission", "permission_settings_isolated"},
+                "claude": {"usage", "switch", "compact", "search", "fetch", "permission", "permission_settings_isolated"},
                 "openai_local": {"switch", "compact", "permission"}}
 
 
@@ -129,6 +130,7 @@ class Shape:
         self.names = PROBE_NAMES[provider_kind]
         self.paths, self.unknown = {}, {}
         self.requests = {}
+        self._seen_requests = set()
         self.errors = set()
         self.methods = set()
         self.tool_markers = {"M_QUERY": 0, "M_URL": 0}
@@ -172,20 +174,45 @@ class Shape:
             req = packet.get("request")
             sub = req.get("subtype") if isinstance(req, dict) else None
             req_id = packet.get("request_id")
-            if isinstance(req_id, str) and req_id and isinstance(sub, str):
-                self.requests[(direction, req_id)] = sub
+            if isinstance(req_id, str) and req_id:
+                key = (direction, req_id)
+                if key in self._seen_requests:
+                    # Duplicate request_id: drop any pending correlation so responses fail closed.
+                    self.requests.pop(key, None)
+                else:
+                    self._seen_requests.add(key)
+                    if isinstance(sub, str):
+                        self.requests[key] = sub
             label = self.safe_name(sub, direction + "/control_request/subtype") if isinstance(sub, str) else "?"
             path = direction + "/control_request/" + label
         elif ftype == "control_response":
             resp = packet.get("response")
             opposite = "in" if direction == "out" else "out"
             req_id = resp.get("request_id") if isinstance(resp, dict) else None
-            orig = self.requests.get((opposite, req_id), "?")
-            orig_label = self.safe_name(orig, direction + "/control_response/request_id") if orig != "?" else "?"
-            path = direction + "/control_response/" + orig_label
-            if isinstance(resp, dict) and resp.get("subtype") == "error":
-                self.errors.add((-1, "control_error"))
-                packet = {**packet, "response": {k: v for k, v in resp.items() if k != "error"}}
+            orig = self.requests.pop((opposite, req_id), None) if isinstance(req_id, str) and req_id else None
+            if direction == "in" and orig == "get_usage":
+                # Never walk get_usage response bodies; usage step records outcome + closed metric names only.
+                return
+            if direction == "in" and orig is None:
+                if isinstance(resp, dict):
+                    safe_resp = {}
+                    sub = resp.get("subtype")
+                    if sub == "error":
+                        self.errors.add((-1, "control_error"))
+                    if sub in ("success", "error"):
+                        safe_resp["subtype"] = sub
+                    if "request_id" in resp:
+                        safe_resp["request_id"] = "" if isinstance(resp["request_id"], str) else None
+                    packet = {"type": "control_response", "response": safe_resp}
+                else:
+                    packet = {"type": "control_response"}
+                path = direction + "/control_response/?"
+            else:
+                orig_label = self.safe_name(orig, direction + "/control_response/request_id") if orig is not None else "?"
+                path = direction + "/control_response/" + orig_label
+                if isinstance(resp, dict) and resp.get("subtype") == "error":
+                    self.errors.add((-1, "control_error"))
+                    packet = {**packet, "response": {k: v for k, v in resp.items() if k != "error"}}
         elif ftype == "system":
             sub = packet.get("subtype")
             label = self.safe_name(sub, direction + ".system.subtype") if isinstance(sub, str) else "?"
@@ -368,9 +395,13 @@ def retain(root, provider):
             path.unlink()
 
 
-def finish(root, provider, run_id, version, steps, shape, provider_kind, fingerprint=None):
+def finish(root, provider, run_id, version, steps, shape, provider_kind, fingerprint=None, usage_metrics=None):
     complete = all(steps[s] == "ok" if s in REQUIRED else steps[s] in ("ok", "unsupported") for s in STEPS)
     run = {"run_id": run_id, "version": version, "complete": complete, "steps": steps, "shape": shape.data()}
+    if usage_metrics is not None:
+        run["usage_metrics"] = sorted(
+            m for m in usage_metrics if isinstance(m, str) and m in CLAUDE_USAGE_CLOSED_METRICS
+        )
     if fingerprint is not None:
         run["provider_fingerprint"] = fingerprint
     run["digest"] = versions.digest(run)
@@ -484,11 +515,45 @@ async def exercise(root, cfg, *, show_unknown=False, timeout=60):
         reply = await adapter.prompt(text)
         if reply.get("stopReason") not in ("end_turn", "max_tokens") or not any(replies[count:]):
             raise TransportError("probe_reply_failed")
+    usage_metrics = None
     try:
         await step("handshake", lambda: adapter.open(isolated["argv"], log_path=None,
                    profile_dir=cfg.get("profile_dir"), profile_arg=cfg.get("profile_arg"), resume_id=None))
         version, _ = await asyncio.to_thread(versions.installed, isolated, adapter)
         if steps["handshake"] == "ok":
+            if "usage" not in caps:
+                steps["usage"] = "unsupported"
+            else:
+                from . import claude
+                try:
+                    sample = await asyncio.wait_for(
+                        adapter.poll_usage_once(timeout=min(timeout, claude.USAGE_POLL_TIMEOUT)),
+                        timeout,
+                    )
+                    names = sorted(
+                        m["name"]
+                        for m in (sample.metrics or ())
+                        if isinstance(m, dict) and isinstance(m.get("name"), str)
+                        and m["name"] in CLAUDE_USAGE_CLOSED_METRICS
+                    )
+                    if not names:
+                        steps["usage"] = "failed"
+                        shape.errors.add((-1, "transport"))
+                    else:
+                        steps["usage"] = "ok"
+                        usage_metrics = names
+                except claude.ClaudeControlError as exc:
+                    if exc.unsupported:
+                        steps["usage"] = "unsupported"
+                    else:
+                        steps["usage"] = "failed"
+                        shape.errors.add((-1, "rpc_error"))
+                except (asyncio.TimeoutError, TimeoutError):
+                    steps["usage"] = "timeout"
+                    shape.errors.add((-1, "timeout"))
+                except Exception:
+                    steps["usage"] = "failed"
+                    shape.errors.add((-1, "transport"))
             await step("reply", lambda: prompt(MARKERS["M_PROMPT"] + ": reply with probe ok."))
             async def interrupt():
                 started = events.count("turn.started")
@@ -689,9 +754,15 @@ async def exercise(root, cfg, *, show_unknown=False, timeout=60):
     fingerprint = await asyncio.to_thread(versions.fingerprint, cfg)
     from .host import exclusive
     with exclusive(root / "canary.lock"):
-        run, diff, code = finish(root, cfg["provider"], run_id, version, steps, shape, cfg.get("kind", "acp"), fingerprint)
+        run, diff, code = finish(
+            root, cfg["provider"], run_id, version, steps, shape, cfg.get("kind", "acp"),
+            fingerprint, usage_metrics=usage_metrics,
+        )
     # Every printed object comes from the shape boundary or fixed host-generated fields.
-    print(json.dumps({"run_id": run_id, "version": version, "complete": run["complete"], "steps": steps, "diff": diff}, sort_keys=True))
+    summary = {"run_id": run_id, "version": version, "complete": run["complete"], "steps": steps, "diff": diff}
+    if "usage_metrics" in run:
+        summary["usage_metrics"] = run["usage_metrics"]
+    print(json.dumps(summary, sort_keys=True))
     if show_unknown:
         for path, names in sorted(shape.unknown.items()):
             for unknown in sorted(names):

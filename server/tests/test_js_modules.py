@@ -406,7 +406,9 @@ class BrowserTests(unittest.TestCase):
 
   def run_page(self, page='browser.html', size='1280,800'):
     cmd = [self.chrome, '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
-           '--disable-extensions', f'--user-data-dir={self.profile}', f'--window-size={size}',
+           '--disable-extensions',
+           '--blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2',
+           f'--user-data-dir={self.profile}', f'--window-size={size}',
            '--virtual-time-budget=15000', '--dump-dom', f'{self.base}/tests/js/{page}?csp=live']
     if sys.platform.startswith('linux'):
       cmd.insert(1, '--no-sandbox')

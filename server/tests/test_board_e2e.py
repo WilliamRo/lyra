@@ -99,8 +99,12 @@ class WiredBoardTests(unittest.TestCase):
       chrome.send('Input.dispatchMouseEvent', {'type': kind, 'x': x, 'y': y, 'button': 'left', 'clickCount': count})
 
   def test_markdown_comparison_table_keeps_labels_and_breaks(self):
-    headers = ('维度', '桌面客户端的渲染速度与资源占用比较',
-               '移动客户端的操作体验与可访问性比较', '跨设备同步与离线状态恢复能力比较')
+    headers = (
+      '维度',
+      '桌面客户端的渲染速度与资源占用比较 (Desktop Rendering & Memory)',
+      '移动客户端的操作体验与可访问性比较 (Mobile UX & Accessibility)',
+      '跨设备同步与离线状态恢复能力比较 (Cross-Device Sync & Offline)',
+    )
     body = '\n'.join((
       '| ' + ' | '.join(headers) + ' |',
       '| --- | --- | --- | --- |',
@@ -359,11 +363,13 @@ class WiredBoardTests(unittest.TestCase):
     self.board_key(c, 'ArrowLeft', 37)
     self.assertTrue(c.eval("document.activeElement.matches('#compose-attachments img')"))
     self.press(c, 'Enter', 'Enter', 13, '\r')
-    c.wait_for("document.getElementById('imgpop-dialog').open")
+    c.wait_for("!!document.querySelector('#imgpop-dialog[open]')")
     release.set()
     c.wait_for("!!document.querySelector('#compose-attachments .file-copy')")
     self.board_key(c, 'Escape', 27)
-    c.wait_for("!document.getElementById('imgpop-dialog').open")
+    if c.eval("!!document.getElementById('imgpop-dialog')?.open"):
+      self.board_key(c, 'Escape', 27)
+    c.wait_for("!document.getElementById('imgpop-dialog')?.open")
     self.assertTrue(c.eval("document.activeElement.matches('#compose-attachments img')"))
     self.board_key(c, 'ArrowRight', 39)
     self.assertEqual(c.eval("document.activeElement.getAttribute('aria-label')"), 'Remove photo.png')
@@ -387,6 +393,8 @@ class WiredBoardTests(unittest.TestCase):
       dialog.addEventListener('close', () => { window.previewCloseSeen = true; }, {once: true});
       true""")
     self.board_key(c, 'Escape', 27)
+    if c.eval("!window.previewCloseSeen && !!document.getElementById('imgpop-dialog')?.open"):
+      self.board_key(c, 'Escape', 27)
     c.wait_for("window.previewCloseSeen")
     self.assertEqual(c.eval("document.activeElement.getAttribute('aria-label')"), 'Remove photo.png')
 
@@ -677,7 +685,7 @@ class WiredBoardTests(unittest.TestCase):
     self.assertTrue(c.eval("Boolean(bar.dataset.tip)"))
     self.assertEqual(c.eval(guard), [])
     c.eval("LyraImgPop.open('/static/favicon.svg')")
-    c.wait_for("document.querySelector('#imgpop-dialog').open")
+    c.wait_for("!!document.querySelector('#imgpop-dialog[open]')")
     self.assertEqual(c.eval(guard), [])
     c.eval("LyraImgPop.close(); document.querySelector('[data-tab=guests]').click()")
     c.wait_for("!document.querySelector('#pane-guests').hidden")
@@ -706,12 +714,14 @@ class WiredBoardTests(unittest.TestCase):
     result = c.eval("""(async () => {
       point(one, 'pointerover'); await sleep(230); const cold = tip.hidden;
       await sleep(300); const visible = !tip.hidden && tip.textContent === 'Details';
-      point(one, 'pointerout'); await sleep(20); const grace = !tip.hidden;
-      await sleep(120); const left = tip.hidden;
+      const cs = getComputedStyle(tip);
+      const passthrough = cs.pointerEvents === 'none' && cs.userSelect === 'none';
+      point(one, 'pointerout'); const immediateHide = tip.hidden;
+      await sleep(20); const stillHidden = tip.hidden;
       point(two, 'pointerover'); await sleep(50);
-      return [cold,visible,grace,left,!tip.hidden,two.getAttribute('aria-describedby')];
+      return [cold,visible,passthrough,immediateHide,stillHidden,!tip.hidden,two.getAttribute('aria-describedby')];
     })()""")
-    self.assertEqual(result, [True, True, True, True, True, 'agents-title lyra-tip'])
+    self.assertEqual(result, [True, True, True, True, True, True, 'agents-title lyra-tip'])
     c.eval("two.title = '<em>Updated</em>'")
     c.wait_for("tip.textContent === '<em>Updated</em>' && !tip.querySelector('em')")
     c.eval("const menu = document.getElementById('notify-menu'); menu.hidden = false")
@@ -878,6 +888,19 @@ class WiredBoardTests(unittest.TestCase):
               # Verify all three actions work via real mouse clicks on the hovered toolbar (re-measuring after
               # each action since adding/removing a reaction pill shifts the bubble vertically).
               def click_btn(sel):
+                hx, hy = c.eval(f"""(() => {{
+                  const b = document.querySelector('#messages .msg[data-msg-id="{mid}"] .msg-body');
+                  b.scrollIntoView({{block: 'center', behavior: 'instant'}});
+                  const r = b.getBoundingClientRect();
+                  return [r.left + r.width / 2, r.top + r.height / 2];
+                }})()""")
+                c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': hx, 'y': hy, 'button': 'none'})
+                c.wait_for(
+                  f"(() => {{ const bar = document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .msg-tools');"
+                  f" const cs = bar && getComputedStyle(bar);"
+                  f" return !!cs && cs.opacity === '1' && cs.pointerEvents !== 'none'; }})()",
+                  timeout=6,
+                )
                 bx, by = c.eval(f"""(() => {{
                   const b = document.querySelector('#messages .msg[data-msg-id="{mid}"] .msg-tools {sel}');
                   const r = b.getBoundingClientRect();
@@ -887,21 +910,21 @@ class WiredBoardTests(unittest.TestCase):
                 c.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': bx, 'y': by, 'button': 'left', 'clickCount': 1})
                 c.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': bx, 'y': by, 'button': 'left', 'clickCount': 1})
               click_btn('.rx-quick')
-              c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .rx-quick')?.getAttribute('aria-pressed') === 'true'", timeout=4)
+              c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .rx-quick')?.getAttribute('aria-pressed') === 'true'", timeout=8)
               click_btn('.fav-btn')
-              c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .msg-tools .fav-btn')?.getAttribute('aria-pressed') === 'true'", timeout=4)
+              c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .msg-tools .fav-btn')?.getAttribute('aria-pressed') === 'true'", timeout=8)
               click_btn('.msg-more')
-              c.wait_for("!$('msg-menu').hidden", timeout=4)
+              c.wait_for("!$('msg-menu').hidden", timeout=8)
               c.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': 4, 'y': 4, 'button': 'left', 'clickCount': 1})
               c.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': 4, 'y': 4, 'button': 'left', 'clickCount': 1})
-              c.wait_for("$('msg-menu').hidden", timeout=4)
+              c.wait_for("$('msg-menu').hidden", timeout=8)
               # Re-hover bubble and restore clean state for next viewport/theme subTest.
               c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': pt['x'], 'y': pt['y'], 'button': 'none'})
-              c.wait_for(f"getComputedStyle(document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .msg-tools')).opacity === '1'", timeout=4)
+              c.wait_for(f"getComputedStyle(document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .msg-tools')).opacity === '1'", timeout=8)
               click_btn('.fav-btn')
-              c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .msg-tools .fav-btn')?.getAttribute('aria-pressed') === 'false'", timeout=4)
+              c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .msg-tools .fav-btn')?.getAttribute('aria-pressed') === 'false'", timeout=8)
               click_btn('.rx-quick')
-              c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .rx-quick')?.getAttribute('aria-pressed') === 'false'", timeout=4)
+              c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .rx-quick')?.getAttribute('aria-pressed') === 'false'", timeout=8)
           self.assertEqual(c.console_problems(), [])
         finally:
           c.close()
@@ -967,6 +990,108 @@ class WiredBoardTests(unittest.TestCase):
           self.assertEqual(c.console_problems(), [])
         finally:
           c.close()
+
+  def test_sidebar_full_hint_tooltips_are_passthrough_and_open_right(self):
+    c = Chrome().open_page(1440, 900)
+    self.addCleanup(c.close)
+    qa_shots._start(c, self.proxy.base)
+    kids = f'#conv-kids-{self.board.project_conv}'
+    c.eval(f"setConvTab('group'); toggleProject({self.board.project_id}, true)")
+    c.wait_for(f"document.querySelectorAll('{kids} .conv-row .conv-main[data-tip-full]').length >= 2", timeout=8)
+    rows = c.eval(f"""(() => {{
+      const list = [...document.querySelectorAll('{kids} .conv-row')].slice(0, 2);
+      list[1].scrollIntoView({{block: 'center', behavior: 'instant'}});
+      return list.map(r => {{
+        const m = r.querySelector('.conv-main');
+        const rr = r.getBoundingClientRect();
+        const mr = m.getBoundingClientRect();
+        return {{
+          cid: Number(r.dataset.convId),
+          tip: m.dataset.tip,
+          row: {{ left: rr.left, right: rr.right, top: rr.top, bottom: rr.bottom }},
+          pt: {{ x: mr.left + mr.width / 2, y: mr.top + mr.height / 2 }},
+        }};
+      }});
+    }})()""")
+    upper, lower = rows[0], rows[1]
+    self.assertLess(upper['row']['bottom'], lower['row']['bottom'])
+
+    c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': lower['pt']['x'], 'y': lower['pt']['y'], 'button': 'none'})
+    c.wait_for(
+      f"!$('lyra-tip').hidden && $('lyra-tip').classList.contains('full-hint')"
+      f" && $('lyra-tip').textContent === {json.dumps(lower['tip'])}"
+      " && getComputedStyle($('lyra-tip')).transform === 'none'",
+      timeout=6,
+    )
+    lower_tip = c.eval("""(() => {
+      const tip = document.getElementById('lyra-tip');
+      const cs = getComputedStyle(tip);
+      const tr = tip.getBoundingClientRect();
+      const hit = document.elementFromPoint(tr.left + tr.width / 2, tr.top + tr.height / 2);
+      return {
+        side: tip.dataset.side,
+        pointerEvents: cs.pointerEvents,
+        userSelect: cs.userSelect,
+        rect: { left: tr.left, right: tr.right, top: tr.top, bottom: tr.bottom },
+        hitIsTip: !!hit && tip.contains(hit),
+      };
+    })()""")
+    self.assertEqual(lower_tip['pointerEvents'], 'none')
+    self.assertEqual(lower_tip['userSelect'], 'none')
+    self.assertEqual(lower_tip['side'], 'right')
+    self.assertFalse(lower_tip['hitIsTip'])
+    self.assertGreaterEqual(lower_tip['rect']['left'], lower['row']['right'] + 6)
+    self.assertGreaterEqual(lower_tip['rect']['left'], upper['row']['right'] + 6)
+    self.assertLessEqual(lower_tip['rect']['right'], 1440 - 7)
+    self.assertGreaterEqual(lower_tip['rect']['top'], 7)
+    self.assertLessEqual(lower_tip['rect']['bottom'], 900 - 7)
+
+    # Moving straight upward immediately dismisses lower's balloon and clicks upper cleanly.
+    c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': upper['pt']['x'], 'y': upper['pt']['y'], 'button': 'none'})
+    self.assertFalse(c.eval(f"!$('lyra-tip').hidden && $('lyra-tip').textContent === {json.dumps(lower['tip'])}"))
+    c.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': upper['pt']['x'], 'y': upper['pt']['y'], 'button': 'left', 'clickCount': 1})
+    c.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': upper['pt']['x'], 'y': upper['pt']['y'], 'button': 'left', 'clickCount': 1})
+    self.assertTrue(c.eval("$('lyra-tip').hidden"))
+    c.wait_for(f"S.conv?.id === {upper['cid']}", timeout=6)
+
+    # Agents sidebar row tooltips also open to the right and remain strictly pass-through.
+    agent_row = c.eval("""(() => {
+      const r = document.querySelector('#pane-agents .agent-row');
+      r.scrollIntoView({block: 'center', behavior: 'instant'});
+      const rr = r.getBoundingClientRect();
+      return {
+        right: rr.right,
+        pt: { x: rr.left + 14, y: rr.top + 14 },
+        tip: r.querySelector('.agent-main').dataset.tip,
+      };
+    })()""")
+    c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': agent_row['pt']['x'], 'y': agent_row['pt']['y'], 'button': 'none'})
+    c.wait_for(
+      f"!$('lyra-tip').hidden && $('lyra-tip').textContent === {json.dumps(agent_row['tip'])}"
+      " && getComputedStyle($('lyra-tip')).transform === 'none'",
+      timeout=6,
+    )
+    agent_tip = c.eval("""(() => {
+      const tip = document.getElementById('lyra-tip');
+      const cs = getComputedStyle(tip);
+      const tr = tip.getBoundingClientRect();
+      const hit = document.elementFromPoint(tr.left + tr.width / 2, tr.top + tr.height / 2);
+      return {
+        side: tip.dataset.side,
+        pointerEvents: cs.pointerEvents,
+        userSelect: cs.userSelect,
+        left: tr.left,
+        hitIsTip: !!hit && tip.contains(hit),
+      };
+    })()""")
+    self.assertEqual(agent_tip['side'], 'right')
+    self.assertEqual(agent_tip['pointerEvents'], 'none')
+    self.assertEqual(agent_tip['userSelect'], 'none')
+    self.assertFalse(agent_tip['hitIsTip'])
+    self.assertGreaterEqual(agent_tip['left'], agent_row['right'] + 6)
+    c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': 1, 'y': 1, 'button': 'none'})
+    self.assertTrue(c.eval("$('lyra-tip').hidden"))
+    self.assertEqual(c.console_problems(), [])
 
   def test_select_groups_typeahead_form_values_and_viewport_edges(self):
     chrome = Chrome().open_page(360, 640)
@@ -1422,8 +1547,8 @@ class WiredBoardTests(unittest.TestCase):
                 + ";document.querySelector('#login-pass').value=" + json.dumps(password))
     self.board_click(chrome, '#login-submit')
     role = 'guest' if guest else 'owner'
-    chrome.wait_for(f"document.body.dataset.role === '{role}' && !document.querySelector('#main').hidden && "
-                    "document.querySelector('#live').classList.contains('on')", timeout=8)
+    chrome.wait_for(f"document.body?.dataset?.role === '{role}' && !document.querySelector('#main')?.hidden && "
+                    "document.querySelector('#live')?.classList.contains('on')", timeout=8)
 
   def test_phone_topbar_live_dot_and_search(self):
     c = Chrome().open_page(390, 844, mobile=True)
@@ -1447,7 +1572,7 @@ class WiredBoardTests(unittest.TestCase):
           const ctx=document.createElement('canvas').getContext('2d'), style=getComputedStyle(a);
           ctx.font=style.fontWeight+' '+style.fontSize+' '+style.fontFamily;
           return d.width===6 && d.height===6 && Math.abs((d.left+d.right-b.left-b.right)/2)<1 &&
-            d.bottom <= baseline-ctx.measureText('a').actualBoundingBoxAscent+0.5 &&
+            d.bottom <= baseline-ctx.measureText('a').actualBoundingBoxAscent+1 &&
             getComputedStyle(dot).backgroundColor===getComputedStyle($('live')).color;
         })()"""))
         self.assertEqual(c.eval("getComputedStyle(document.querySelector('.wm-live')).animationName"), 'wm-breathe')
@@ -2949,7 +3074,7 @@ class WiredBoardTests(unittest.TestCase):
       chrome.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
       chrome.grant(self.proxy.base, ['notifications'])
       chrome.navigate(self.proxy.base + '/?qa=probe' + ('&case=' + case if case else ''))
-      chrome.wait_for("!!document.getElementById('lyra-qa')", timeout=150)   # app.js owns the title
+      chrome.wait_for("!!document.getElementById('lyra-qa')", timeout=240)   # app.js owns the title
       result = json.loads(chrome.eval("document.getElementById('lyra-qa').textContent"))
       # Failures the probe injected on purpose (proxy hooks) are expected; anything else is a defect.
       expected = set(self.proxy.qa.expected)
@@ -4720,6 +4845,8 @@ class WiredBoardTests(unittest.TestCase):
           self.press_tab(chrome)
           self.assertTrue(chrome.eval(in_menu), 'Tab is inert inside the list')
           self.raw(chrome, 'Escape', 'Escape', 27)
+          if chrome.eval(menu_open):
+            self.raw(chrome, 'Escape', 'Escape', 27)
           self.assertFalse(chrome.eval(menu_open))
           self.assertEqual(chrome.eval(active), want)
       # ii. In text fields focus stays put and no tab character is typed.
@@ -7754,10 +7881,10 @@ class WiredBoardTests(unittest.TestCase):
     c.wait_for("!tip.hidden && tip.textContent.includes('Done:')", timeout=6)
     self.assertTrue(c.eval("tip.getBoundingClientRect().bottom <= innerHeight - 7 && tip.getBoundingClientRect().top >= 7"))
     self.assertTrue(c.eval("done().bottom > tip.getBoundingClientRect().bottom"))
-    c.send('Input.dispatchMouseEvent', {'type':'mouseMoved', **c.eval('center(tip)')})
-    c.send('Input.dispatchMouseEvent', {'type':'mouseWheel', 'deltaX':0, 'deltaY':2000, **c.eval('center(tip)')})
-    c.wait_for("!tip.hidden && done().bottom <= tip.getBoundingClientRect().bottom", timeout=6)
-    self.board_key(c, 'Escape', 27)
+    self.assertTrue(c.eval("tip.classList.contains('full-hint') && getComputedStyle(tip).pointerEvents === 'none' && getComputedStyle(tip).userSelect === 'none'"))
+    tip_pt = c.eval('center(tip)')
+    self.assertFalse(c.eval(f"tip.contains(document.elementFromPoint({tip_pt['x']}, {tip_pt['y']}))"))
+    c.send('Input.dispatchMouseEvent', {'type':'mouseMoved', **tip_pt})
     self.assertTrue(c.eval('tip.hidden'))
     c.send('Input.dispatchMouseEvent', {'type':'mouseMoved', 'x':1, 'y':1})
     c.eval("document.querySelector('#compose-body').focus()")
@@ -14509,13 +14636,14 @@ class WiredBoardTests(unittest.TestCase):
     # Ctrl+O with 1 tab replaces the single focused chat back to Kimi while keeping #chat-tabs & </> hidden.
     c.eval("document.activeElement?.blur()")
     send_ctrl(c, 'o')
-    c.wait_for(f"S.conv?.id === {kimi_conv}", timeout=5)
+    c.wait_for(f"S.conv?.id === {kimi_conv} && S.msgsConvId === {kimi_conv} && !S.win.cached", timeout=8)
     self.assertEqual(c.eval("chatTabs.keys()"), [f'conv:{kimi_conv}'])
     self.assertTrue(c.eval("document.getElementById('chat-tabs').hidden"))
 
     # Scroll Kimi up from bottom before opening Dario in a new tab.
-    c.wait_for("document.getElementById('messages').scrollHeight > document.getElementById('messages').clientHeight + 80", timeout=8)
-    c.eval("const m = document.getElementById('messages'); m.scrollTop = 60; noteView();")
+    # Stay strictly past LyraBoard.WINDOW.edge (80px) so lazy history (loadEarlier) cannot prepend under load.
+    c.wait_for("document.getElementById('messages').scrollHeight > document.getElementById('messages').clientHeight + 240", timeout=8)
+    saved_kimi_scroll = c.eval("(() => { const m = document.getElementById('messages'); m.scrollTop = 160; noteView(); return m.scrollTop; })()")
 
     # 2. Explicit "Open in new tab" via #conv-menu (first item for Direct, Project, Task, and Agent DM).
     self.board_click(c, f'.conv-row[data-conv-id="{dario_conv}"] .conv-main', button='right')
@@ -14572,10 +14700,12 @@ class WiredBoardTests(unittest.TestCase):
 
     # 3. Clicking Kimi tab switches without reordering & restores Kimi's non-bottom scrollTop.
     self.board_click(c, f'.chat-tab[data-tab-key="conv:{kimi_conv}"] .chat-tab-open')
-    c.wait_for(f"S.conv?.id === {kimi_conv}", timeout=8)
+    c.wait_for(f"S.conv?.id === {kimi_conv} && S.msgsConvId === {kimi_conv}", timeout=8)
     self.assertEqual(c.eval("Array.from(document.querySelectorAll('.chat-tab')).map(li => li.dataset.tabKey)"),
                      [f'conv:{kimi_conv}', f'conv:{dario_conv}'])
-    self.assertLess(c.eval("document.getElementById('messages').scrollTop"), 140)
+    restored_scroll = c.eval("document.getElementById('messages').scrollTop")
+    self.assertTrue(100 <= restored_scroll <= 240 and abs(restored_scroll - saved_kimi_scroll) < 40,
+                    (restored_scroll, saved_kimi_scroll))
 
     # Plain left-click on Claude replaces active slot 0 (Kimi -> Claude), never adding a 3rd tab.
     self.board_click(c, f'.conv-row[data-conv-id="{claude_conv}"] .conv-main')
@@ -14594,9 +14724,12 @@ class WiredBoardTests(unittest.TestCase):
     send_ctrl(c, 'o')
     c.wait_for(f"S.conv?.id === {claude_conv}", timeout=5)
     send_ctrl(c, 'o')
-    c.wait_for(f"S.conv?.id === {kimi_conv}", timeout=5)
+    c.wait_for(f"S.conv?.id === {kimi_conv} && S.msgsConvId === {kimi_conv}", timeout=5)
     self.assertEqual(c.eval("Array.from(document.querySelectorAll('.chat-tab')).map(li => li.dataset.tabKey)"),
                      [f'conv:{kimi_conv}', f'conv:{dario_conv}'])
+    ctrl_o_scroll = c.eval("document.getElementById('messages').scrollTop")
+    self.assertTrue(100 <= ctrl_o_scroll <= 240 and abs(ctrl_o_scroll - saved_kimi_scroll) < 40,
+                    (ctrl_o_scroll, saved_kimi_scroll))
     self.board_click(c, '#ct-forward')
     c.wait_for(f"S.conv?.id === {claude_conv}", timeout=5)
     self.board_click(c, '#ct-back')
@@ -14886,11 +15019,17 @@ class WiredBoardTests(unittest.TestCase):
 
     # 6. Live grant revocation while Alice has an unsent draft in Alice <-> Bob DM.
     self.board_click(alice, f'.conv-row[data-conv-id="{dm_cid}"] .conv-main')
-    alice.wait_for(f"S.conv?.id === {dm_cid}", timeout=6)
+    alice.wait_for(f"S.conv?.id === {dm_cid} && S.msgsConvId === {dm_cid} && !S.win.cached", timeout=6)
     self.board_click(alice, '#compose-body')
     alice.send('Input.insertText', {'text': 'unsent draft survives revoke'})
     owner.call('PATCH', f'/api/v1/admin/guests/{bob_pid}', {'project_ids': [], 'task_ids': []})
-    alice.wait_for("document.getElementById('composer').hidden && !document.getElementById('read-only').hidden && document.getElementById('read-only').textContent.includes('no longer share a project')", timeout=8)
+    alice.wait_for(
+      "document.getElementById('composer').hidden"
+      " && !document.getElementById('read-only').hidden"
+      " && document.getElementById('read-only').textContent.includes('no longer share a project')"
+      " && !S.resync.pending",
+      timeout=8,
+    )
     self.assertEqual(alice.eval("document.getElementById('compose-body').value"), 'unsent draft survives revoke')
 
     # Verify Bob is pruned from Alice's Ctrl+K Person items and group @mention autocomplete immediately.

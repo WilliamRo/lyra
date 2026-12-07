@@ -4122,6 +4122,8 @@ function wakeButton(a, cls) {
 
 async function wakeAgent(a, btn) {
   const label = btn ? btn.querySelector('span') : null;
+  const hadFocus = !!btn && document.activeElement === btn;
+  const controlRowId = btn?.closest?.('#senate-control .control-row')?.dataset?.agentId || null;
   if (btn) { btn.disabled = true; if (label) label.textContent = 'Waking…'; }
   try {
     const r = await api('POST', `/api/v1/consul/agents/${a.id}/wake`, { reason: 'woken by the owner from the board' });
@@ -4131,7 +4133,18 @@ async function wakeAgent(a, btn) {
   } catch (e) {
     if (e.name !== 'AbortError') toast(`Could not wake ${a.display_name}: ${e.message}`, 'bad');
   } finally {
-    if (btn) { btn.disabled = false; if (label) label.textContent = 'Wake'; }
+    if (btn) {
+      btn.disabled = false;
+      if (label) label.textContent = 'Wake';
+      // Disabling a focused button clears activeElement to <body> (HTML focus-fixup); restore it for keyboard continuity.
+      if (hadFocus && (!document.activeElement || document.activeElement === document.body)) {
+        if (btn.isConnected) btn.focus({ preventScroll: true });
+        else if (controlRowId) {
+          const nextBtn = $('senate-control')?.querySelector(`.control-row[data-agent-id="${CSS.escape(controlRowId)}"] .wake-btn`);
+          if (nextBtn) nextBtn.focus({ preventScroll: true });
+        }
+      }
+    }
   }
 }
 

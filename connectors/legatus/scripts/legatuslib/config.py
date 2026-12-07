@@ -801,9 +801,24 @@ def validate(cfg, *, allow_empty=False):
         if quota_cmd is not None and (not isinstance(quota_cmd, list) or not quota_cmd or
                                       not all(isinstance(arg, str) and arg and "\x00" not in arg for arg in quota_cmd)):
             raise ValueError("quota_cmd must be a nonempty argv list")
-        interval = provider.get("quota_interval_seconds", cfg.get("quota_interval_seconds", 180))
-        if type(interval) is not int or interval < 60:
-            raise ValueError("quota_interval_seconds must be an integer of at least 60")
+        if kind == "claude":
+            if quota_cmd is not None:
+                raise ValueError("Claude Code uses native idle get_usage polling; do not set quota_cmd")
+            if "quota_interval_seconds" in provider:
+                interval = provider["quota_interval_seconds"]
+                if type(interval) is not int or interval < 300:
+                    raise ValueError("Claude quota_interval_seconds must be an integer of at least 300")
+            elif "quota_interval_seconds" in cfg:
+                host_interval = cfg["quota_interval_seconds"]
+                if type(host_interval) is not int or host_interval < 60:
+                    raise ValueError("quota_interval_seconds must be an integer of at least 60")
+                interval = max(300, host_interval)
+            else:
+                interval = 300
+        else:
+            interval = provider.get("quota_interval_seconds", cfg.get("quota_interval_seconds", 180))
+            if type(interval) is not int or interval < 60:
+                raise ValueError("quota_interval_seconds must be an integer of at least 60")
         if quota_cmd and profile and not (profile_arg or profile_env):
             raise ValueError("a profile-scoped quota_cmd requires profile_arg or profile_env")
         account_report = row.get("account_report", False)

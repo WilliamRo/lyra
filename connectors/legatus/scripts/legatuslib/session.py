@@ -37,7 +37,7 @@ from .local_pool import SHARED_LOCAL_POOL_CACHE, attach as attach_local_pool
 from .jsonrpc import RpcError, TransportError
 from .versions import Incompatible, Refusal
 from .models import ModelChoices, _canonical_effort, _fallback_effort
-from .pool import PoolReporting, _client_checkin
+from .pool import PoolReporting, _accepts_kwarg, _client_checkin
 from .quota import QuotaCache
 
 
@@ -51,6 +51,7 @@ ACK_TIMEOUT = 3
 CANCEL_TIMEOUT = 25
 HEARTBEAT_CHECKIN_TIMEOUT = 8
 HEARTBEAT_RETRY_DELAY = 2.0
+BOARD_RETRY_DELAYS = (1, 2, 4, 5)
 HEARTBEAT_WARN_INTERVAL = 60.0
 HEARTBEAT_TRANSIENT_ERRORS = (LyraError, HTTPException, OSError, TimeoutError, asyncio.TimeoutError, ValueError)
 TRUNCATED = "(truncated)"
@@ -274,6 +275,8 @@ class Session:
                 "teammate_unrestricted": bool(cfg.get("teammate_unrestricted", False)),
                 "attachments_dir": (self.directory / "attachments") if is_host else None,
                 "host_workspace_claimed": self.host_workspace_claimed,
+                "quota_cache": self.pool.cache,
+                "quota_interval_seconds": cfg.get("quota_interval_seconds", 300),
             }
         elif provider is AcpSession:
             extra_kwargs = {"compact_mode": cfg.get("compact_mode", "sync")}
@@ -352,6 +355,7 @@ class Session:
         old_workspace = self.cfg["workspace"]
         fresh = config.validate(config.read_host())[self.handle]
         self.cfg = fresh
+        self.pool.cfg = fresh
         self.argv = config.expand_argv(fresh["argv"], self.directory)
         self.identity = _session_identity(fresh, self.argv)
         is_host = self._is_host_claude()
@@ -375,6 +379,7 @@ class Session:
             self.adapter.protected_dirs = () if is_host else ((fresh["profile_dir"],) if fresh.get("profile_dir") else ())
             self.adapter.host_workspace_claimed = self.host_workspace_claimed
             self.adapter.unrestricted_turn = False
+            self.adapter.quota_interval_seconds = max(300, int(fresh.get("quota_interval_seconds", 300)))
         elif isinstance(self.adapter, AcpSession):
             self.adapter.compact_mode = fresh.get("compact_mode", "sync")
             self.adapter.required_mode = "default" if config.is_kimi(fresh) else None
@@ -1236,9 +1241,14 @@ class Session:
             native = await self.adapter.usage_for_checkin() if payload["status"]["attached"] else None
             if connection is not self.adapter.connection or connection is None or connection.closed:
                 native = None
+            poll_state = (
+                getattr(self.adapter, "usage_poll_state", None)
+                if payload["status"]["attached"] and native is None
+                else None
+            )
             answer = await self._run_heartbeat_io(
                 self._exchange_checkin, payload, refresh_metrics, checkin_timeout=timeout,
-                in_band=native, provider_connection=connection,
+                in_band=native, provider_connection=connection, native_poll_state=poll_state,
             )
         else:
             answer = await self._run_heartbeat_io(
@@ -1381,6 +1391,12 @@ class Session:
         if await self.checkin_model(busy, checkin_timeout=checkin_timeout):
             # Publish the settled selection before returning from the opening heartbeat.
             await self.checkin_model(busy, checkin_timeout=checkin_timeout)
+
+    async def _beat_idle(self):
+        if _accepts_kwarg(self.beat, "checkin_timeout"):
+            await self.beat(False, checkin_timeout=HEARTBEAT_CHECKIN_TIMEOUT)
+        else:
+            await self.beat(False)
 
     async def checkin_model(self, busy, *, checkin_timeout=None):
         await self._drain_after_checkin()
@@ -2031,7 +2047,7 @@ class Session:
             if conn is None or conn.closed:
                 raise TransportError("agent_exited")
             if refresh or time.monotonic() >= self.next_beat or conn is not self.catalog_connection or self.awaiting_reconciliation:
-                await self.beat(False)
+                await self._beat_idle()
             if wake.is_set():
                 return False  # Forced maintenance shutdown can deliberately close the ACP child.
             if self.adapter.connection is None or self.adapter.connection.closed:
@@ -2183,6 +2199,17 @@ class Session:
             return True
         return False
 
+    async def board_retry_delay(self, failures):
+        """Sleep briefly between idle transient board errors so recovery stays well inside checkin_ttl_sec."""
+        try:
+            await asyncio.wait_for(
+                self.stop.wait(),
+                timeout=BOARD_RETRY_DELAYS[min(failures, len(BOARD_RETRY_DELAYS) - 1)],
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            return True
+        return False
+
     async def disconnect(self):
         await self._drain_after_checkin()
         await self.adapter.close()
@@ -2210,6 +2237,7 @@ class Session:
             self.save(phase="offline", message_id=None, last_error=f"workspace preparation: {type(exc).__name__}")
             return False
         failures = 0
+        board_failures = 0
         try:
             while not self.stop.is_set():
                 try:
@@ -2229,8 +2257,10 @@ class Session:
                         self.save(last_error=recovery_error)
                     if self.adapter.connection is None:
                         await self.connect(recovery_error)
+                        board_failures = 0
                     else:
-                        await self.beat(False)
+                        await self._beat_idle()
+                        board_failures = 0
                         self.save(phase="idle", message_id=None, last_error=recovery_error)
                     while not self.stop.is_set():
                         if self.restart_requested.is_set():
@@ -2238,6 +2268,7 @@ class Session:
                         if getattr(self.adapter, "incompatible", None):
                             raise Incompatible(self.adapter.incompatible)
                         handled = await self.step(once)
+                        board_failures = 0
                         if handled:
                             failures = 0
                         if once:
@@ -2258,6 +2289,10 @@ class Session:
                     self.save(phase="board unavailable", last_error=exc.code)
                     if once or self.stop.is_set() or exc.status in (401, 403):
                         return False
+                    if transient_board_error(exc):
+                        if await self.board_retry_delay(board_failures):
+                            board_failures += 1
+                        continue
                 except (RpcError, TransportError, asyncio.TimeoutError, TimeoutError,
                         OSError, ValueError, KeyError) as exc:
                     from . import canary

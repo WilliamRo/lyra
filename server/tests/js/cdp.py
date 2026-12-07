@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -102,20 +103,87 @@ def remove_profile(profile):
   shutil.rmtree(profile, ignore_errors=True)
 
 
+class _SpawnedProcess:
+  """Minimal Popen-compatible wrapper for a PID launched via os.posix_spawnp."""
+
+  def __init__(self, pid, cmd):
+    self.pid = pid
+    self.returncode = None
+    self._cmd = cmd
+    self._lock = threading.Lock()
+
+  def _reap_locked(self):
+    if self.returncode is not None:
+      return self.returncode
+    try:
+      wpid, status = os.waitpid(self.pid, os.WNOHANG)
+    except ChildProcessError:
+      self.returncode = 0
+      return self.returncode
+    if wpid:
+      self.returncode = os.waitstatus_to_exitcode(status)
+    return self.returncode
+
+  def poll(self):
+    with self._lock:
+      return self._reap_locked()
+
+  def wait(self, timeout=None):
+    deadline = None if timeout is None else time.monotonic() + timeout
+    delay = 0.005
+    while True:
+      rc = self.poll()
+      if rc is not None:
+        return rc
+      if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+          raise subprocess.TimeoutExpired(self._cmd, timeout)
+        time.sleep(min(delay, remaining))
+      else:
+        time.sleep(delay)
+      delay = min(delay * 2, 0.05)
+
+  def _signal(self, sig):
+    with self._lock:
+      if self._reap_locked() is not None:
+        return
+      try:
+        os.kill(self.pid, sig)
+      except ProcessLookupError:
+        pass
+
+  def terminate(self):
+    self._signal(signal.SIGTERM)
+
+  def kill(self):
+    self._signal(signal.SIGKILL)
+
+
 class _PipeTransport:
   def __init__(self, args):
     to_chrome_r, self._w = os.pipe()
     self._r, from_chrome_w = os.pipe()
-    # Chrome reads commands from fd 3 and writes replies to fd 4. Move the child ends above 10
-    # first so the shell redirections below can never clobber each other.
-    cr = fcntl.fcntl(to_chrome_r, fcntl.F_DUPFD, 10)
-    cw = fcntl.fcntl(from_chrome_w, fcntl.F_DUPFD, 10)
+    # Chrome reads commands from fd 3 and writes replies to fd 4. Move the child ends >= 10
+    # first so posix_spawnp dup2 file_actions for 3 and 4 can never clobber each other,
+    # without invoking /bin/sh (dash rejects multi-digit fd redirections >= 10).
+    dup_flag = getattr(fcntl, 'F_DUPFD_CLOEXEC', fcntl.F_DUPFD)
+    cr = fcntl.fcntl(to_chrome_r, dup_flag, 10)
+    cw = fcntl.fcntl(from_chrome_w, dup_flag, 10)
     os.close(to_chrome_r)
     os.close(from_chrome_w)
     try:
-      self.proc = subprocess.Popen(
-        ['/bin/sh', '-c', f'exec "$0" "$@" 3<&{cr} 4>&{cw} {cr}<&- {cw}>&-'] + args,
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=(cr, cw))
+      actions = [
+        (os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
+        (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0),
+        (os.POSIX_SPAWN_OPEN, 2, os.devnull, os.O_WRONLY, 0),
+        (os.POSIX_SPAWN_DUP2, cr, 3),
+        (os.POSIX_SPAWN_DUP2, cw, 4),
+        (os.POSIX_SPAWN_CLOSE, cr),
+        (os.POSIX_SPAWN_CLOSE, cw),
+      ]
+      pid = os.posix_spawnp(args[0], args, os.environ, file_actions=actions)
+      self.proc = _SpawnedProcess(pid, args)
     except OSError:
       os.close(self._r)
       os.close(self._w)
@@ -394,6 +462,53 @@ class _BrowserProcess:
       raise CDPError(f"{method}: {got['error'].get('message')}")
     return got.get('result', {})
 
+  def send_batch(self, commands, session_id=None, timeout=30):
+    """Send multiple CDP commands back-to-back before awaiting their replies."""
+    if not commands:
+      return []
+    slots = []
+    with self._lock:
+      if self._closed or self._unhealthy:
+        raise CDPError(f'{commands[0][0]}: browser closed')
+      frames = []
+      for method, params in commands:
+        self._id += 1
+        mid = self._id
+        slot = {'method': method, 'ev': threading.Event(), 'msg': None}
+        self._pending[mid] = slot
+        slots.append((mid, slot))
+        msg = {'id': mid, 'method': method, 'params': params or {}}
+        if session_id:
+          msg['sessionId'] = session_id
+        frames.append(json.dumps(msg).encode())
+      try:
+        for frame in frames:
+          self._transport.send(frame)
+      except OSError:
+        for mid, _ in slots:
+          self._pending.pop(mid, None)
+        self._unhealthy = True
+        raise CDPError(f'{commands[0][0]}: browser closed')
+    results = []
+    try:
+      deadline = time.monotonic() + timeout
+      for _mid, slot in slots:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not slot['ev'].wait(remaining):
+          raise CDPError(f"{slot['method']} timed out")
+        got = slot['msg']
+        if got is None:
+          self._unhealthy = True
+          raise CDPError(f"{slot['method']}: browser closed")
+        if 'error' in got:
+          raise CDPError(f"{slot['method']}: {got['error'].get('message')}")
+        results.append(got.get('result', {}))
+      return results
+    finally:
+      with self._lock:
+        for mid, _ in slots:
+          self._pending.pop(mid, None)
+
   def close(self):
     with self._lock:
       if self._closed:
@@ -619,11 +734,16 @@ class Chrome:
     raise CDPError('timed out waiting for ' + expr + self._navigation_diagnostics())
 
   def tap(self, x, y):
-    if os.name == 'nt':
-      # Headless Chrome on Windows can emit touch events without the subsequent click
-      # for synthesizeTapGesture. An explicit touch sequence generates both.
-      self.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y}]})
-      self.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+    if os.name == 'nt' or sys.platform.startswith('linux'):
+      # Headless Chrome on Windows and Linux (--headless=new) can emit touch/pointer events
+      # without the subsequent click for synthesizeTapGesture. Pipeline touchStart+touchEnd
+      # back-to-back so IPC latency under load never stretches a tap into a long press.
+      if self._closed or self._browser is None:
+        raise CDPError('Input.dispatchTouchEvent: browser closed')
+      self._browser.send_batch([
+        ('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y}]}),
+        ('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []}),
+      ], session_id=self.session)
       return
     # Chromium dispatches both ends immediately at duration 0. A positive duration
     # waits for another compositor tick, which can turn a short tap into a long press under load.

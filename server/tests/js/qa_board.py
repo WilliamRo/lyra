@@ -111,7 +111,9 @@ class SeededBoard:
 
   def __init__(self):
     self.dir = tempfile.mkdtemp(prefix='lyra-qa-', dir=os.environ.get('LYRA_TEST_TMP'))
-    env = {'LYRA_DATA_DIR': self.dir, 'LYRA_PORT': '0'}
+    # Long QA probes on slower hosts can exceed the 60s consumer-staleness default without claiming;
+    # Iris stays detached via status.attached=False regardless of consumer_stale_sec.
+    env = {'LYRA_DATA_DIR': self.dir, 'LYRA_PORT': '0', 'LYRA_CONSUMER_STALE_SEC': '600'}
     self.settings = config.validate(config.load(env=env))
     self.app = Lyra(self.settings)
     self.app.init_admin('owner', PASSWORD, display_name='Owner')

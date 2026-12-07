@@ -25,7 +25,15 @@ from .guardrails import calibrated_context_pct
 from .jsonrpc import MAX_LINE, RpcError, TransportError
 from .models import ModelChoices
 from .policy import permission_choice
-from .quota import MAX_AGE, Sample, anthropic_identity
+from .quota import (
+    CLAUDE_MIN_INTERVAL,
+    ClaudeUsageCoordinator,
+    ClaudeWindowEntry,
+    MAX_AGE,
+    Sample,
+    anthropic_identity,
+    parse_iso_epoch_seconds,
+)
 from .versions import Incompatible
 
 
@@ -94,22 +102,97 @@ RATE_LIMIT_LABELS = {
     "5h": "5-hour window",
     "session": "5-hour window",
     "seven_day": "Weekly window",
-    "seven_day_opus": "Weekly window",
-    "seven_day_sonnet": "Weekly window",
-    "seven_day_oauth_apps": "Weekly window",
-    "seven_day_cowork": "Weekly window",
     "weekly": "Weekly window",
     "7d": "Weekly window",
     "overage": "Overage",
 }
+IGNORED_IN_BAND_RATE_LIMIT_TYPES = frozenset({
+    "seven_day_opus",
+    "seven_day_sonnet",
+    "seven_day_oauth_apps",
+    "seven_day_cowork",
+})
+CLAUDE_USAGE_WINDOWS = (("five_hour", "5-hour window"), ("seven_day", "Weekly window"))
+USAGE_POLL_TIMEOUT = 10
+UNSUPPORTED_CONTROL_RE = re.compile(
+    r"(?i)(?:(?:unknown|unsupported|unrecognized|not\s+implemented|not\s+supported)\s+"
+    r"(?:(?:control|request)[_\s]+)*(?:subtype|request|command|method|get_usage)"
+    r"|(?:subtype|method|command|control|get_usage)\s+(?:is\s+)?(?:unsupported|not\s+supported|not\s+implemented|unrecognized|unknown)"
+    r"|^unsupported(?::|$))"
+)
+_UNSET = object()
+
+
+def _finite_float(value):
+    if type(value) not in (int, float):
+        return None
+    try:
+        num = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def parse_claude_usage(payload, *, wall_now=None):
+    """Fail-closed allow-list parser for get_usage v1 main windows (5-hour + Weekly)."""
+    if not isinstance(payload, dict) or payload.get("rate_limits_available") is not True:
+        return None
+    limits = payload.get("rate_limits")
+    if not isinstance(limits, dict):
+        return None
+    now = time.time() if wall_now is None else wall_now
+    parsed = []
+    for key, canonical in CLAUDE_USAGE_WINDOWS:
+        if key not in limits or limits[key] is None:
+            continue
+        win = limits[key]
+        if not isinstance(win, dict):
+            return None
+        if "utilization_precise" in win and win["utilization_precise"] is not None:
+            raw_util = win["utilization_precise"]
+        elif "utilization" in win:
+            raw_util = win["utilization"]
+        else:
+            return None
+        pct = _finite_float(raw_util)
+        if pct is None or not 0.0 <= pct <= 100.0:
+            return None
+        used = round(pct, 1)
+        row = {"name": canonical, "used_pct": used, "remaining_pct": round(100.0 - used, 1)}
+        reset_ts = None
+        if "resets_at" in win and win["resets_at"] is not None:
+            parsed_ts = parse_iso_epoch_seconds(win["resets_at"])
+            if parsed_ts is None:
+                return None
+            try:
+                reset_ts = int(parsed_ts)
+            except (OverflowError, TypeError, ValueError):
+                return None
+            if reset_ts <= now:
+                continue
+            row["resets_at"] = str(reset_ts)
+        parsed.append((canonical, row, reset_ts))
+    return parsed or None
 
 
 class ClaudeControlError(RpcError):
     """Sanitized control_response error; never exposes raw CLI text."""
 
-    def __init__(self, *, resume_rejected=False):
+    def __init__(self, *, resume_rejected=False, unsupported=False):
         self.resume_rejected = bool(resume_rejected)
+        self.unsupported = bool(unsupported)
         super().__init__("control_error")
+
+
+class _UsageLease:
+    """Per-poll dedup token so cancelled tasks cannot release a newer poll's lease."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    @property
+    def closed(self):
+        return self.conn.closed
 
 
 def _contains_disallowed_key(value, *, top_level=False):
@@ -982,7 +1065,7 @@ class ClaudeConnection:
         except Exception:
             pass
 
-    async def write(self, frame):
+    async def write(self, frame, *, on_write=None):
         if self.observer is not None:
             self.observer("out", frame)
         if self._error is not None:
@@ -990,26 +1073,50 @@ class ClaudeConnection:
         encoded = json.dumps(frame, ensure_ascii=False, allow_nan=False).encode("utf-8") + b"\n"
         try:
             self.process.stdin.write(encoded)
+            if on_write is not None:
+                on_write()
             await self.process.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, OSError):
             raise TransportError("agent_exited") from None
 
-    async def control_request(self, request, timeout=30):
+    async def control_request(self, request, timeout=30, *, on_write=None):
         req_id = f"req_{self._next_req}"
         self._next_req += 1
         future = asyncio.get_running_loop().create_future()
         self._pending[req_id] = future
+        if not hasattr(self, "_pending_subtypes"):
+            self._pending_subtypes = {}
+        subtype = request.get("subtype") if isinstance(request, dict) else None
+        if isinstance(subtype, str):
+            self._pending_subtypes[req_id] = subtype
         try:
             async def exchange():
-                await self.write({"type": "control_request", "request_id": req_id, "request": request})
+                if future.cancelled():
+                    raise asyncio.CancelledError
+                await self.write(
+                    {"type": "control_request", "request_id": req_id, "request": request},
+                    on_write=on_write,
+                )
                 return await future
             return await asyncio.wait_for(exchange(), timeout)
         finally:
             self._pending.pop(req_id, None)
+            self._pending_subtypes.pop(req_id, None)
             if not future.done():
                 future.cancel()
             elif not future.cancelled():
                 future.exception()
+
+    def cancel_pending_subtype(self, subtype):
+        subtypes = getattr(self, "_pending_subtypes", None)
+        if not subtypes:
+            return
+        matching = [req_id for req_id, sub in list(subtypes.items()) if sub == subtype]
+        for req_id in matching:
+            subtypes.pop(req_id, None)
+            future = self._pending.pop(req_id, None)
+            if future is not None and not future.done():
+                future.cancel()
 
     async def _handle_control_request(self, msg):
         req_id = msg.get("request_id")
@@ -1051,7 +1158,8 @@ class ClaudeConnection:
         if resp.get("subtype") == "error":
             err = resp.get("error")
             rejected = isinstance(err, str) and bool(RESUME_REJECT_RE.search(err))
-            future.set_exception(ClaudeControlError(resume_rejected=rejected))
+            unsupported = isinstance(err, str) and bool(UNSUPPORTED_CONTROL_RE.search(err))
+            future.set_exception(ClaudeControlError(resume_rejected=rejected, unsupported=unsupported))
         elif resp.get("subtype") == "success":
             payload = resp.get("response")
             future.set_result(payload if isinstance(payload, dict) else {})
@@ -1299,6 +1407,8 @@ class ClaudeSession:
         teammate_unrestricted=False,
         attachments_dir=None,
         host_workspace_claimed=False,
+        quota_cache=None,
+        quota_interval_seconds=CLAUDE_MIN_INTERVAL,
     ):
         self.workspace = Path(workspace).resolve()
         self.on_event = on_event
@@ -1316,6 +1426,15 @@ class ClaudeSession:
         self.teammate_unrestricted = bool(teammate_unrestricted)
         self.attachments_dir = Path(attachments_dir) if attachments_dir is not None else None
         self.host_workspace_claimed = bool(host_workspace_claimed)
+        self._owns_usage_coordinator = quota_cache is None
+        self._usage_coordinator = (
+            quota_cache.claude_usage
+            if hasattr(quota_cache, "claude_usage")
+            else quota_cache
+            if quota_cache is not None
+            else ClaudeUsageCoordinator(clock=lambda: time.monotonic(), wall=lambda: time.time())
+        )
+        self.quota_interval_seconds = max(CLAUDE_MIN_INTERVAL, int(quota_interval_seconds))
         self.unrestricted_turn = False
         self.connection = None
         self.session_id = None
@@ -1327,6 +1446,12 @@ class ClaudeSession:
         self.enforces_read_permission = False
         self.profile_dir = None
         self._quota_identity = None
+        self._rate_limit_windows = {}
+        self._usage_task = None
+        self._usage_lease = None
+        self._usage_epoch = 0
+        self._usage_unsupported = False
+        self._control_busy = False
         self.models = {}
         self.config_options = []
         self.choices = ClaudeChoices([])
@@ -1370,7 +1495,13 @@ class ClaudeSession:
         if isinstance(argv, (str, bytes)) or len(argv) != 1 or not isinstance(argv[0], str) or not argv[0]:
             raise ValueError("Claude Code requires a single binary in command")
         self.profile_dir = None if self.host_mode else (profile_dir or (self.env or {}).get("CLAUDE_CONFIG_DIR"))
+        self._cancel_usage_poll()
         self._quota_identity = self.sample = None
+        self._rate_limit_windows = {}
+        self._usage_unsupported = False
+        self._control_busy = False
+        if self._owns_usage_coordinator:
+            self._usage_coordinator = ClaudeUsageCoordinator(clock=lambda: time.monotonic(), wall=lambda: time.time())
         self.incompatible = None
         self.enforces_read_permission = False
         self.choices = ClaudeChoices([])
@@ -1539,6 +1670,7 @@ class ClaudeSession:
     def _on_conn_close(self, conn, reason):
         if conn is not self.connection:
             return
+        self._cancel_usage_poll(conn)
         if self.terminal is not None and not self.terminal.done():
             self.terminal.set_exception(TransportError(reason))
 
@@ -1785,21 +1917,39 @@ class ClaudeSession:
             identity = conn.connection_identity
             if not identity:
                 return
-            util = info.get("utilization")
-            if type(util) not in (int, float) or not math.isfinite(util):
-                return
-            pct = float(util) * 100.0 if 0.0 <= float(util) <= 1.0 else float(util)
-            if not 0.0 <= pct <= 100.0:
-                return
             rtype = info.get("rateLimitType")
             key = rtype.strip().lower() if isinstance(rtype, str) else ""
+            if key in IGNORED_IN_BAND_RATE_LIMIT_TYPES or key.startswith("seven_day_"):
+                return
+            util = _finite_float(info.get("utilization"))
+            if util is None:
+                return
+            pct = util * 100.0 if 0.0 <= util <= 1.0 else util
+            if not 0.0 <= pct <= 100.0:
+                return
             name = RATE_LIMIT_LABELS.get(key, "Claude window")
-            row = {"name": name, "used_pct": round(pct, 1), "remaining_pct": round(100.0 - pct, 1)}
-            reset = info.get("resetsAt")
-            if type(reset) in (int, float) and math.isfinite(reset) and reset > 0:
-                row["resets_at"] = str(int(reset / 1000 if reset > 1e11 else reset))
+            used = round(pct, 1)
+            row = {"name": name, "used_pct": used, "remaining_pct": round(100.0 - used, 1)}
+            wall_now = self._usage_coordinator.wall()
+            mono_now = self._usage_coordinator.clock()
+            reset_ts = None
+            reset = _finite_float(info.get("resetsAt"))
+            if reset is not None and reset > 0:
+                reset_ts = int(reset / 1000 if reset > 1e11 else reset)
+                if reset_ts <= wall_now:
+                    return
+                row["resets_at"] = str(reset_ts)
+            entry = ClaudeWindowEntry(row, mono_now, wall_now, reset_ts, source="in_band")
+            self._rate_limit_windows[name] = entry
             self._quota_identity = identity
-            self.sample = Sample([row], time.monotonic(), time.time(), identity)
+            self._usage_coordinator.record_in_band(
+                identity,
+                name,
+                entry,
+                interval=self.quota_interval_seconds,
+                profile_key=self._profile_key(),
+            )
+            self.sample = self._usage_coordinator.sample_for(identity, profile_key=self._profile_key())
             return
 
         if ftype == "result":
@@ -1936,63 +2086,311 @@ class ClaudeSession:
 
         conn.unknown_frames += 1
 
+    def _profile_key(self):
+        if self.host_mode:
+            return ("claude", "host")
+        if self.profile_dir:
+            try:
+                return ("claude", str(Path(self.profile_dir).resolve()))
+            except OSError:
+                return ("claude", str(self.profile_dir))
+        return None
+
+    @property
+    def usage_poll_state(self):
+        return "unsupported" if self._usage_unsupported else None
+
+    @staticmethod
+    def _log_usage_error(token):
+        logging.getLogger(__name__).warning("Claude quota poll: %s", token)
+
+    def _sync_and_sample(self, current):
+        conn = self.connection
+        profile_key = self._profile_key()
+        if conn is None or conn.closed:
+            return None
+        if not current or not conn.connection_identity or current != conn.connection_identity:
+            self._usage_coordinator.note_profile_switch(profile_key, current)
+            self._quota_identity = self.sample = None
+            self._rate_limit_windows = {}
+            return None
+        sample = self._usage_coordinator.sample_for(current, profile_key=profile_key)
+        self.sample = sample
+        return sample
+
+    def _cancel_usage_poll(self, target_conn=None):
+        self._usage_epoch += 1
+        task = self._usage_task
+        lease = self._usage_lease
+        self._usage_task = None
+        self._usage_lease = None
+        if task is not None and not task.done():
+            task.cancel()
+        conn = self.connection if target_conn is None else target_conn
+        if conn is not None:
+            conn.cancel_pending_subtype("get_usage")
+            if conn.connection_identity and lease is not None:
+                self._usage_coordinator.release_poll(conn.connection_identity, lease)
+
+    def _eligible_for_usage_poll(self, conn, expected_identity, started_epoch=None):
+        if conn is None or conn is not self.connection or conn.closed:
+            return False
+        if self.operation is not None or self._control_busy:
+            return False
+        if self._usage_unsupported or self.incompatible:
+            return False
+        if started_epoch is not None and self._usage_epoch != started_epoch:
+            return False
+        return bool(expected_identity) and expected_identity == conn.connection_identity
+
+    async def _refresh_usage(self, conn, expected_identity, started_epoch, lease):
+        current_task = asyncio.current_task()
+        try:
+            before = await asyncio.to_thread(anthropic_identity, "" if self.host_mode else self.profile_dir)
+            if not before or before != expected_identity or not self._eligible_for_usage_poll(conn, expected_identity, started_epoch):
+                if before != expected_identity:
+                    self._sync_and_sample(before)
+                return
+            poll_started = [None]
+            def _reserve_on_write():
+                poll_started[0] = self._usage_coordinator.reserve_poll(
+                    expected_identity, lease, interval=self.quota_interval_seconds
+                )
+            timeout = min(self.control_timeout, USAGE_POLL_TIMEOUT)
+            try:
+                payload = await conn.control_request(
+                    {"subtype": "get_usage"}, timeout, on_write=_reserve_on_write
+                )
+            except ClaudeControlError as exc:
+                if not self._eligible_for_usage_poll(conn, expected_identity, started_epoch):
+                    return
+                if exc.unsupported:
+                    self._usage_unsupported = True
+                    return
+                self._log_usage_error("control_error")
+                self._usage_coordinator.record_poll_error(expected_identity, lease, interval=self.quota_interval_seconds)
+                return
+            except (asyncio.TimeoutError, TimeoutError):
+                if not self._eligible_for_usage_poll(conn, expected_identity, started_epoch):
+                    return
+                self._log_usage_error("timeout")
+                self._usage_coordinator.record_poll_error(expected_identity, lease, interval=self.quota_interval_seconds)
+                return
+            except (TransportError, OSError):
+                if not self._eligible_for_usage_poll(conn, expected_identity, started_epoch):
+                    return
+                self._log_usage_error("unavailable")
+                self._usage_coordinator.record_poll_error(expected_identity, lease, interval=self.quota_interval_seconds)
+                return
+
+            if not self._eligible_for_usage_poll(conn, expected_identity, started_epoch):
+                return
+            after = await asyncio.to_thread(anthropic_identity, "" if self.host_mode else self.profile_dir)
+            if not self._eligible_for_usage_poll(conn, expected_identity, started_epoch):
+                return
+            if not after or after != expected_identity or after != conn.connection_identity:
+                self._sync_and_sample(after)
+                self._log_usage_error("identity_changed")
+                return
+
+            wall_now = self._usage_coordinator.wall()
+            mono_now = self._usage_coordinator.clock()
+            try:
+                parsed = parse_claude_usage(payload, wall_now=wall_now)
+            except (OverflowError, TypeError, ValueError):
+                parsed = None
+            if not parsed:
+                err_token = (
+                    "rate_limits_unavailable"
+                    if isinstance(payload, dict) and payload.get("rate_limits_available") is False
+                    else "invalid_usage_payload"
+                )
+                self._log_usage_error(err_token)
+                self._usage_coordinator.record_poll_error(expected_identity, lease, interval=self.quota_interval_seconds)
+                return
+
+            entries = {
+                name: ClaudeWindowEntry(row, mono_now, wall_now, reset_ts, source="poll")
+                for name, row, reset_ts in parsed
+            }
+            self._rate_limit_windows = dict(entries)
+            self._quota_identity = expected_identity
+            poll_started_mono = self._usage_coordinator.clock() if poll_started[0] is None else poll_started[0]
+            self._usage_coordinator.record_poll_success(
+                expected_identity,
+                lease,
+                entries,
+                poll_started_mono=poll_started_mono,
+                interval=self.quota_interval_seconds,
+                profile_key=self._profile_key(),
+            )
+            self.sample = self._usage_coordinator.sample_for(expected_identity, profile_key=self._profile_key())
+        finally:
+            self._usage_coordinator.release_poll(expected_identity, lease)
+            if self._usage_task is current_task:
+                self._usage_task = None
+                if self._usage_lease is lease:
+                    self._usage_lease = None
+
+    def schedule_usage_refresh(self, *, current_identity=_UNSET):
+        conn = self.connection
+        if current_identity is _UNSET:
+            current_identity = anthropic_identity("" if self.host_mode else self.profile_dir)
+        if self._usage_task is not None and not self._usage_task.done():
+            return
+        if not self._eligible_for_usage_poll(conn, current_identity):
+            return
+        lease = _UsageLease(conn)
+        if not self._usage_coordinator.try_begin_poll(
+            current_identity, lease, self.quota_interval_seconds, profile_key=self._profile_key()
+        ):
+            return
+        self._usage_lease = lease
+        epoch = self._usage_epoch
+        try:
+            self._usage_task = asyncio.create_task(self._refresh_usage(conn, current_identity, epoch, lease))
+        except BaseException:
+            if self._usage_lease is lease:
+                self._usage_lease = None
+            self._usage_coordinator.release_poll(current_identity, lease)
+            raise
+
+    async def poll_usage_once(self, *, timeout=USAGE_POLL_TIMEOUT):
+        """Deterministic one-shot idle get_usage RPC for probe and tests."""
+        conn = self.connection
+        if conn is None or conn.closed:
+            raise TransportError("agent_exited")
+        if self.operation is not None or self._control_busy:
+            raise RuntimeError("provider is busy")
+        if self._usage_unsupported:
+            raise ClaudeControlError(unsupported=True)
+        self._cancel_usage_poll()
+        started_epoch = self._usage_epoch
+        expected_identity = conn.connection_identity
+        if expected_identity:
+            before = await asyncio.to_thread(anthropic_identity, "" if self.host_mode else self.profile_dir)
+            if not before or conn is not self.connection or conn.closed or before != expected_identity:
+                raise TransportError("identity_changed")
+        if self.operation is not None or self._control_busy or self._usage_epoch != started_epoch:
+            raise TransportError("poll_preempted")
+        poll_started_mono = self._usage_coordinator.clock()
+        try:
+            payload = await conn.control_request({"subtype": "get_usage"}, min(self.control_timeout, timeout))
+        except ClaudeControlError as exc:
+            if exc.unsupported:
+                self._usage_unsupported = True
+            raise
+        if (
+            conn is not self.connection
+            or conn.closed
+            or self.operation is not None
+            or self._control_busy
+            or self._usage_epoch != started_epoch
+        ):
+            raise TransportError("poll_preempted")
+        if expected_identity:
+            after = await asyncio.to_thread(anthropic_identity, "" if self.host_mode else self.profile_dir)
+            if not after or after != expected_identity or after != conn.connection_identity:
+                self._sync_and_sample(after)
+                raise TransportError("identity_changed")
+        wall_now = self._usage_coordinator.wall()
+        mono_now = self._usage_coordinator.clock()
+        try:
+            parsed = parse_claude_usage(payload, wall_now=wall_now)
+        except (OverflowError, TypeError, ValueError):
+            parsed = None
+        if not parsed:
+            raise ValueError("invalid_usage_payload")
+        if not expected_identity:
+            return Sample([dict(row) for _, row, _ in parsed], mono_now, wall_now, None)
+        entries = {
+            name: ClaudeWindowEntry(row, mono_now, wall_now, reset_ts, source="poll")
+            for name, row, reset_ts in parsed
+        }
+        self._rate_limit_windows = dict(entries)
+        self._quota_identity = expected_identity
+        self._usage_coordinator.record_poll_success(
+            expected_identity,
+            _UsageLease(conn),
+            entries,
+            poll_started_mono=poll_started_mono,
+            interval=self.quota_interval_seconds,
+            profile_key=self._profile_key(),
+        )
+        sample = self._usage_coordinator.sample_for(expected_identity, profile_key=self._profile_key())
+        self.sample = sample
+        if sample is None:
+            raise ValueError("invalid_usage_payload")
+        return sample
+
     async def usage_for_checkin(self):
-        return await asyncio.to_thread(self.rate_limits_usage)
+        current = await asyncio.to_thread(anthropic_identity, "" if self.host_mode else self.profile_dir)
+        sample = self._sync_and_sample(current)
+        self.schedule_usage_refresh(current_identity=current)
+        return sample
 
     def rate_limits_usage(self):
         conn = self.connection
-        if conn is None or conn.closed or self.sample is None:
+        if conn is None or conn.closed:
             return None
         current = anthropic_identity("" if self.host_mode else self.profile_dir)
-        if not current or self.sample.account_id != conn.connection_identity or current != conn.connection_identity:
-            self._quota_identity = self.sample = None
-            return None
-        if time.monotonic() - self.sample.measured >= MAX_AGE:
-            return None
-        return self.sample
+        return self._sync_and_sample(current)
 
     async def set_model(self, target):
         if self.operation or target not in self.choices.by_raw:
             raise TransportError("unsupported")
+        if self._control_busy:
+            raise RuntimeError("model switch requires an idle session")
         if self.connection is None or self.connection.closed:
             raise TransportError("agent_exited")
         new_model, new_effort = self.choices.by_raw[target]
-        await self.connection.control_request({"subtype": "set_model", "model": new_model}, self.control_timeout)
-        if new_effort is not None or "effortLevel" in self.active_flag_settings:
-            settings = dict(self.active_flag_settings)
-            if new_effort is not None:
-                settings["effortLevel"] = new_effort
-            else:
-                settings.pop("effortLevel", None)
-            await self.connection.control_request(
-                {"subtype": "apply_flag_settings", "settings": settings},
-                self.control_timeout,
-            )
-            self.active_flag_settings = settings
-        self.model, self.effort = new_model, new_effort
-        self.models["currentModelId"] = self.choices.key(self.model, self.effort)
+        self._control_busy = True
+        self._cancel_usage_poll()
+        try:
+            await self.connection.control_request({"subtype": "set_model", "model": new_model}, self.control_timeout)
+            if new_effort is not None or "effortLevel" in self.active_flag_settings:
+                settings = dict(self.active_flag_settings)
+                if new_effort is not None:
+                    settings["effortLevel"] = new_effort
+                else:
+                    settings.pop("effortLevel", None)
+                await self.connection.control_request(
+                    {"subtype": "apply_flag_settings", "settings": settings},
+                    self.control_timeout,
+                )
+                self.active_flag_settings = settings
+            self.model, self.effort = new_model, new_effort
+            self.models["currentModelId"] = self.choices.key(self.model, self.effort)
+        finally:
+            self._control_busy = False
 
     async def apply_flag_settings(self, settings):
-        if self.operation:
+        if self.operation or self._control_busy:
             raise RuntimeError("flag settings switch requires an idle session")
         if self.connection is None or self.connection.closed:
             raise TransportError("agent_exited")
         merged = {**self.active_flag_settings, **settings}
-        await self.connection.control_request(
-            {"subtype": "apply_flag_settings", "settings": merged},
-            self.control_timeout,
-        )
-        self.active_flag_settings = merged
-        if "effortLevel" in merged and self.model:
-            self.effort = merged["effortLevel"]
-            self.models["currentModelId"] = self.choices.key(self.model, self.effort)
+        self._control_busy = True
+        self._cancel_usage_poll()
+        try:
+            await self.connection.control_request(
+                {"subtype": "apply_flag_settings", "settings": merged},
+                self.control_timeout,
+            )
+            self.active_flag_settings = merged
+            if "effortLevel" in merged and self.model:
+                self.effort = merged["effortLevel"]
+                self.models["currentModelId"] = self.choices.key(self.model, self.effort)
+        finally:
+            self._control_busy = False
 
     def _begin(self, operation):
         if not self.connection or self.connection.closed:
             raise TransportError("agent_exited")
-        if self.operation:
+        if self.operation or self._control_busy:
             raise RuntimeError("provider is busy")
         self.operation = operation
+        self._cancel_usage_poll()
         self.terminal = asyncio.get_running_loop().create_future()
         self.last_update = time.monotonic()
         self._stop_requested = False
@@ -2167,8 +2565,11 @@ class ClaudeSession:
 
     async def close(self):
         conn = self.connection
+        self._cancel_usage_poll(conn)
         self.connection = None
         self.enforces_read_permission = False
         if conn is not None:
             await conn.close()
+        self._rate_limit_windows = {}
+        self._quota_identity = None
         self.session_id = self.sample = None

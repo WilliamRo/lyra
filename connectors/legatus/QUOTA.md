@@ -49,3 +49,24 @@ Grok defaults to `profile_env: "GROK_HOME"` (`profile_arg: null`, falling back t
 ```
 
 (Or invoke the configured Legatus entrypoint with `["legatus", "grok-quota"]`.) The helper reads the latest unexpired `https://auth.x.ai::*` JWT from `<GROK_HOME>/auth.json` (or `~/.grok/auth.json` when unset) without refreshing tokens or reading refresh tokens, user IDs, team IDs, or emails, and queries `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits` with redirects disabled and a 64 KiB cap. It emits a single window metric (`"Weekly window"`, `"Monthly window"`, `"Daily window"`, or `"5-hour window"`) when `isUnifiedBillingUser` is true and the current period has not ended; `QuotaCache.latest()` drops any cached sample once its `resets_at` passes. Every grok session attaches its latest `usage` on check-in and the server keeps only the pool reporter's.
+
+## Claude Code (Anthropic) idle zero-token quota
+
+Claude Code (`kind: "claude"`, in both isolated `profile_dir` and single-user `profile: "host"` modes) uses **native in-connection quota reporting** (`native_quota = True`), with **no external `quota_cmd`**, **no credential file or OS Keychain reads**, and **zero model turns**. Configure the polling cadence on the Claude provider in `host.json`:
+
+```json
+{
+  "kind": "claude",
+  "command": ["claude"],
+  "profile_dir": "/path/to/claude-profile",
+  "quota_interval_seconds": 300
+}
+```
+
+Single-user host-setup mode (§22.13) uses `"profile": "host"` instead of `"profile_dir"`. `quota_interval_seconds` defaults to `300` with a minimum of `300` seconds (host-level `quota_interval_seconds` below `300` floors to `300` when omitted on the Claude provider); setting `quota_cmd` or an explicit Claude `quota_interval_seconds < 300` is refused at config load.
+
+While a Claude session is **idle**, Legatus sends an in-connection `control_request` (`subtype: "get_usage"`) over the attached `ClaudeConnection` at most once per `quota_interval_seconds` (deduplicated per local Anthropic account identity from `<profile_dir>/.claude.json` or host `~/.claude.json`, with exponential backoff on transient errors capped at `3600` s). During an active model turn, `get_usage` is never sent (and any in-flight poll is cancelled when a turn starts) while Legatus continues consuming in-band `rate_limit_event` frames; `get_usage` never starts a model turn.
+
+Allow-list parsing in v1 reads only the two main windows rendered on the board card: `rate_limits.five_hour` (`"5-hour window"`) and `rate_limits.seven_day` (`"Weekly window"`), preferring `utilization_precise`, falling back to `utilization`, and converting ISO-8601 `resets_at` to integer epoch seconds. `model_scoped`, `session`, `behaviors`, `extra_usage`, and raw responses are ignored/dropped immediately without logging. `rate_limits_available: false`, errors, timeouts, or malformed fields fail closed (never emitting a guessed sample), and expired windows (`resets_at <= now` or age `>= 600` s) are pruned individually rather than overwritten.
+
+Because `get_usage` is undocumented, an explicit unsupported response is treated as a clean non-refusal no-sample state (`INFO ... quota unsupported` in `status` / `doctor`, no `Incompatible` refusal or restart, while in-band `rate_limit_event` reporting stays active), and CLI upgrades are gated through `legatus probe claude` alongside existing §23 version pinning and daily `legatus watch` (§23, §25). Follow the staged cutover rule above: start with `"account_report": false` until the board accepts a fresh native sample for the Anthropic pool; every Claude session attaches its latest verified `usage` on check-in and the server keeps only the pool reporter's.

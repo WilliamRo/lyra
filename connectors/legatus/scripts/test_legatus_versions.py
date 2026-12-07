@@ -247,8 +247,13 @@ class ProbeProcessTests(Private):
                 self.assertEqual(code, 2, printed)
                 self.assertTrue(printed["complete"])
                 self.assertEqual(printed["steps"]["permission_settings_isolated"], "unsupported", printed)
+                self.assertEqual(printed["steps"]["usage"], "unsupported", printed)
                 self.assertTrue(
-                    all(outcome == "ok" for name, outcome in printed["steps"].items() if name != "permission_settings_isolated"),
+                    all(
+                        outcome == "ok"
+                        for name, outcome in printed["steps"].items()
+                        if name not in ("permission_settings_isolated", "usage")
+                    ),
                     printed,
                 )
                 run = store.read_json(probe.run_path(self.root, cfg["provider"], printed["run_id"]))
@@ -829,23 +834,38 @@ class ClaudeProbeTests(Private):
         self.assertTrue(printed["complete"], printed)
         self.assertEqual(printed["version"], "2.1.284")
         self.assertEqual(printed["steps"]["permission_settings_isolated"], "ok", printed["steps"])
+        self.assertEqual(printed["steps"]["usage"], "ok", printed["steps"])
+        self.assertEqual(printed["usage_metrics"], ["5-hour window", "Weekly window"])
         self.assertTrue(all(v == "ok" for v in printed["steps"].values()), printed["steps"])
         run_file = probe.run_path(self.root, cfg["provider"], printed["run_id"])
         run_data = store.read_json(run_file)
         self.assertEqual(run_data["steps"]["permission_settings_isolated"], "ok")
+        self.assertEqual(run_data["steps"]["usage"], "ok")
+        self.assertEqual(run_data["usage_metrics"], ["5-hour window", "Weekly window"])
         for req_path in ("out/control_request/initialize", "in/control_response/initialize",
+                         "out/control_request/get_usage",
                          "in/control_request/hook_callback", "out/control_response/hook_callback",
                          "in/control_request/can_use_tool", "out/control_response/can_use_tool",
                          "in/system/init", "in/system/compact_boundary", "in/assistant", "in/user",
                          "in/stream_event", "in/result", "in/result.modelUsage.*.contextWindow"):
             self.assertIn(req_path, run_data["shape"]["paths"])
-        self.assertNotIn("CLAUDE_PROBE_SECRET_771", run_file.read_text(encoding="utf-8"))
+        self.assertNotIn("in/control_response/get_usage", run_data["shape"]["paths"])
+        raw_run = run_file.read_text(encoding="utf-8")
+        for forbidden in (
+            "CLAUDE_PROBE_SECRET_771", "rate_limits_available", "five_hour", "seven_day",
+            "model_scoped", "utilization_precise", "resets_at", "behaviors", "extra_usage",
+        ):
+            self.assertNotIn(forbidden, raw_run)
         self.assertEqual(list((self.root / "probes" / "tmp").iterdir()), [])
         self.assertEqual(probe.command(self.root, cfg, accept_id=printed["run_id"]), 0)
 
         out2 = StringIO()
+        ecfg = {**cfg, "env": {
+            "LEGATUS_TEST_CLAUDE": json.dumps({"get_usage_extra_fields": {"newExperimentalField": {"x": 1}}}),
+            "PROBE_SENTINEL": "CLAUDE_PROBE_SECRET_771",
+        }}
         with self._isolated_managed_check(), redirect_stdout(out2), redirect_stderr(StringIO()):
-            code2 = asyncio.run(probe.exercise(self.root, cfg, timeout=5))
+            code2 = asyncio.run(probe.exercise(self.root, ecfg, timeout=5))
         rep2 = json.loads(out2.getvalue())
         self.assertEqual(code2, 0, rep2)
         self.assertEqual(rep2["diff"], [])
@@ -875,6 +895,204 @@ class ClaudeProbeTests(Private):
                         self.assertRaises(versions.Incompatible) as ctx2:
                     asyncio.run(probe.exercise(self.root, tcfg, timeout=5))
                 self.assertEqual(ctx2.exception.kind, "claude_managed_eligible")
+
+    def test_claude_probe_usage_uncorrelated_precedence_and_no_v1_watch(self):
+        # 1. John's negative test: mismatched control_response request_id + get_usage sentinels never enter shape/--show-unknown.
+        cfg, _, _, _ = self._setup_claude()
+        uncorr_cfg = {**cfg, "provider": "claude-uncorr", "env": {
+            "LEGATUS_TEST_CLAUDE": json.dumps({"get_usage_uncorrelated": True}),
+            "PROBE_SENTINEL": "UNCORR_SECRET_999",
+        }}
+        uout, uerr = StringIO(), StringIO()
+        with self._isolated_managed_check(), \
+                patch.object(sys.stdout, "isatty", return_value=True), \
+                patch.object(sys.stderr, "isatty", return_value=True), \
+                redirect_stdout(uout), redirect_stderr(uerr):
+            ucode = asyncio.run(probe.exercise(self.root, uncorr_cfg, show_unknown=True, timeout=5))
+        self.assertEqual(ucode, 2, uout.getvalue())
+        self.assertNotIn("UNCORR_SECRET_999", uout.getvalue() + uerr.getvalue())
+        self.assertNotIn("uncorrelatedKey", uout.getvalue())
+        uprint = json.loads(uout.getvalue().splitlines()[0])
+        self.assertEqual(uprint["usage_metrics"], ["5-hour window", "Weekly window"])
+        urun = store.read_json(probe.run_path(self.root, uncorr_cfg["provider"], uprint["run_id"]))
+        self.assertNotIn("UNCORR_SECRET_999", json.dumps(urun))
+        self.assertNotIn("uncorrelatedKey", json.dumps(urun))
+
+        # Verify unit-level Shape._packet_claude drops uncorrelated control_response payload,
+        # arbitrary subtype values, and extra top-level keys directly.
+        sh = probe.Shape("claude")
+        sh.packet("in", {
+            "type": "control_response",
+            "extraTopKey": "TOP_KEY_LEAK",
+            "response": {
+                "subtype": "SUBTYPE_SENTINEL",
+                "request_id": "req_unknown_42",
+                "response": {"secretKey": "LEAK_VAL", "nested": {"x": 1}},
+                "error": "RAW_ERR_LEAK",
+            },
+        })
+        sh_data = sh.data()
+        for leak in ("secretKey", "LEAK_VAL", "RAW_ERR_LEAK", "SUBTYPE_SENTINEL", "extraTopKey", "TOP_KEY_LEAK"):
+            self.assertNotIn(leak, json.dumps(sh.unknown))
+            self.assertNotIn(leak, json.dumps(sh_data))
+        self.assertFalse(any("secretKey" in p or "nested" in p or "extraTopKey" in p for p in sh_data["paths"]), sh_data["paths"])
+
+        # Completed / duplicate request_id correlations are consumed once and fail closed.
+        sh2 = probe.Shape("claude")
+        sh2.packet("out", {"type": "control_request", "request_id": "req_1", "request": {"subtype": "initialize"}})
+        sh2.packet("in", {"type": "control_response", "response": {
+            "subtype": "success", "request_id": "req_1", "response": {"hooks_applied": True},
+        }})
+        sh2.packet("out", {"type": "control_request", "request_id": "req_2", "request": {"subtype": "get_usage"}})
+        sh2.packet("in", {"type": "control_response", "response": {
+            "subtype": "success",
+            "request_id": "req_1",
+            "response": {
+                "rate_limits_available": True,
+                "session": {"sentinel": "REUSED_INIT_SECRET"},
+                "behaviors": {"tips": ["REUSED_BEHAVIOR"]},
+                "extra_usage": {"sentinel": "REUSED_EXTRA"},
+            },
+        }})
+        sh2.packet("in", {"type": "control_response", "response": {
+            "subtype": "success", "request_id": "req_2", "response": {"rate_limits_available": True},
+        }})
+        sh2.packet("in", {"type": "control_response", "response": {
+            "subtype": "success", "request_id": "req_2", "response": {"dupRespKey": "DUP_RESP_SECRET"},
+        }})
+        sh2.packet("out", {"type": "control_request", "request_id": "req_1", "request": {"subtype": "initialize"}})
+        sh2.packet("in", {"type": "control_response", "response": {
+            "subtype": "success", "request_id": "req_1", "response": {"dupReqKey": "DUP_REQ_SECRET"},
+        }})
+        sh2.packet("out", {"type": "control_request", "request_id": "req_3", "request": {"subtype": "initialize"}})
+        sh2.packet("out", {"type": "control_request", "request_id": "req_3", "request": {"subtype": "initialize"}})
+        sh2.packet("in", {"type": "control_response", "response": {
+            "subtype": "success", "request_id": "req_3", "response": {"pendingDupKey": "PENDING_DUP_SECRET"},
+        }})
+        sh2_data = sh2.data()
+        for leak in (
+            "REUSED_INIT_SECRET", "REUSED_BEHAVIOR", "REUSED_EXTRA", "session", "behaviors", "extra_usage",
+            "dupRespKey", "DUP_RESP_SECRET", "dupReqKey", "DUP_REQ_SECRET", "pendingDupKey", "PENDING_DUP_SECRET",
+        ):
+            self.assertNotIn(leak, json.dumps(sh2.unknown))
+            self.assertNotIn(leak, json.dumps(sh2_data))
+        self.assertIn("in/control_response/initialize.response.response.hooks_applied", sh2_data["paths"])
+        self.assertNotIn("in/control_response/initialize.response.response.session", sh2_data["paths"])
+
+        # End-to-end probe: get_usage response reusing completed initialize request_id never leaks into run/--show-unknown.
+        reuse_cfg = {**cfg, "provider": "claude-reuse", "env": {
+            "LEGATUS_TEST_CLAUDE": json.dumps({"get_usage_reuse_init_id": True}),
+            "PROBE_SENTINEL": "REUSED_INIT_PROBE_SECRET",
+        }}
+        rout, rerr = StringIO(), StringIO()
+        with self._isolated_managed_check(), \
+                patch.object(sys.stdout, "isatty", return_value=True), \
+                patch.object(sys.stderr, "isatty", return_value=True), \
+                redirect_stdout(rout), redirect_stderr(rerr):
+            rcode = asyncio.run(probe.exercise(self.root, reuse_cfg, show_unknown=True, timeout=5))
+        self.assertEqual(rcode, 2, rout.getvalue())
+        rprint = json.loads(rout.getvalue().splitlines()[0])
+        self.assertEqual(rprint["usage_metrics"], ["5-hour window", "Weekly window"])
+        rrun = store.read_json(probe.run_path(self.root, reuse_cfg["provider"], rprint["run_id"]))
+        combined_reuse = rout.getvalue() + rerr.getvalue() + json.dumps(rrun)
+        for leak in (
+            "REUSED_INIT_PROBE_SECRET", "sess-internal", "keep-idle", "extra-internal",
+            "behaviors", "extra_usage", "model_scoped", "rate_limits_available", "utilization_precise",
+        ):
+            self.assertNotIn(leak, combined_reuse)
+        self.assertFalse(
+            any(".session" in p and "session_id" not in p for p in rrun["shape"]["paths"]),
+            rrun["shape"]["paths"],
+        )
+
+        # 2. Precedence: unavailable / malformed / transient error / timeout -> failed or timeout, complete=False, exit 3, un-acceptable.
+        from legatuslib import claude as claude_mod
+        bad_cases = [
+            ("unavailable", {"get_usage_unavailable": True}, "failed", None),
+            ("malformed_bool", {"get_usage_response": {"rate_limits_available": True, "rate_limits": {"five_hour": {"utilization": True}}}}, "failed", None),
+            ("malformed_bad_iso", {"get_usage_response": {"rate_limits_available": True, "rate_limits": {"five_hour": {"utilization": 10, "resets_at": "2026-12-07T12:00:00"}}}}, "failed", None),
+            ("overflow_int", {"get_usage_response": {"rate_limits_available": True, "rate_limits": {"five_hour": {"utilization": 10**400}}}}, "failed", None),
+            ("transient_error", {"get_usage_error": "RAW_CONTROL_ERR_SENTINEL"}, "failed", None),
+            ("timeout", {"hang_get_usage": True}, "timeout", 0.25),
+        ]
+        for label, sc, exp_step, usage_to in bad_cases:
+            with self.subTest(bad=label):
+                bcfg = {**cfg, "provider": "claude-bad-" + label, "env": {"LEGATUS_TEST_CLAUDE": json.dumps(sc)}}
+                bout = StringIO()
+                cm_to = (
+                    patch.object(claude_mod, "USAGE_POLL_TIMEOUT", usage_to)
+                    if usage_to is not None
+                    else patch.object(claude_mod, "USAGE_POLL_TIMEOUT", 10)
+                )
+                with self._isolated_managed_check(), cm_to, redirect_stdout(bout), redirect_stderr(StringIO()):
+                    bcode = asyncio.run(probe.exercise(self.root, bcfg, timeout=5))
+                bprint = json.loads(bout.getvalue())
+                self.assertEqual(bcode, 3, (label, bprint))
+                self.assertFalse(bprint["complete"], bprint)
+                self.assertEqual(bprint["steps"]["usage"], exp_step, bprint["steps"])
+                with self.assertRaises(ValueError):
+                    probe.command(self.root, bcfg, accept_id=bprint["run_id"])
+                if label == "transient_error":
+                    brun = store.read_json(probe.run_path(self.root, bcfg["provider"], bprint["run_id"]))
+                    self.assertNotIn("RAW_CONTROL_ERR_SENTINEL", json.dumps(brun))
+
+        # 3. Standalone unsupported -> complete=True, exit 2 (can accept); accepted ok -> unsupported -> breaking exit 1.
+        solo_cfg = {**cfg, "provider": "claude-solo-unsup", "env": {"LEGATUS_TEST_CLAUDE": json.dumps({"get_usage_unsupported": True})}}
+        sout = StringIO()
+        with self._isolated_managed_check(), redirect_stdout(sout), redirect_stderr(StringIO()):
+            scode = asyncio.run(probe.exercise(self.root, solo_cfg, timeout=5))
+        sprint = json.loads(sout.getvalue())
+        self.assertEqual(scode, 2, sprint)
+        self.assertTrue(sprint["complete"], sprint)
+        self.assertEqual(sprint["steps"]["usage"], "unsupported", sprint["steps"])
+        self.assertNotIn("usage_metrics", sprint)
+        self.assertEqual(probe.command(self.root, solo_cfg, accept_id=sprint["run_id"]), 0)
+
+        # Baseline ok -> unsupported -> breaking diff exit 1, and watch.run emits zero v1 usage_unsupported alerts.
+        ok_cfg = {**cfg, "provider": "claude-reg"}
+        o1 = StringIO()
+        with self._isolated_managed_check(), redirect_stdout(o1), redirect_stderr(StringIO()):
+            self.assertEqual(asyncio.run(probe.exercise(self.root, ok_cfg, timeout=5)), 2)
+        op1 = json.loads(o1.getvalue())
+        self.assertEqual(probe.command(self.root, ok_cfg, accept_id=op1["run_id"]), 0)
+
+        ucfg = {**ok_cfg, "env": {"LEGATUS_TEST_CLAUDE": json.dumps({"probe_mutate": "unsupported_usage"})}}
+        o2 = StringIO()
+        with self._isolated_managed_check(), redirect_stdout(o2), redirect_stderr(StringIO()):
+            ucode2 = asyncio.run(probe.exercise(self.root, ucfg, timeout=5))
+        up2 = json.loads(o2.getvalue())
+        self.assertEqual(ucode2, 1, up2)
+        self.assertTrue(up2["complete"], up2)
+        self.assertEqual(up2["steps"]["usage"], "unsupported")
+        self.assertTrue(
+            any(d["path"] == "step/usage" and d["class"] == "breaking" for d in up2["diff"]),
+            up2["diff"],
+        )
+
+        # No new v1 watch condition when a live status reports pool_reporting.quota == "unsupported".
+        from legatuslib import watch
+        sess_dir = self.root / "sessions" / "c1"
+        store.write_json(sess_dir / "status.json", {
+            "phase": "idle",
+            "provider_fingerprint": versions.fingerprint(ok_cfg),
+            "pool_reporting": {"account": "verified", "quota": "unsupported"},
+        })
+        doc = {
+            "server": "http://127.0.0.1:9999",
+            "watch_handle": "c1",
+            "watch_to": "owner",
+            "providers": {"claude-reg": {
+                "command": ok_cfg["argv"],
+                "latest_cmd": [sys.executable, "-c", "print('2.1.284')"],
+            }},
+        }
+        sent = []
+        with patch.object(versions, "current", return_value=("2.1.284", "version_cmd")):
+            rc = watch.run(self.root, doc, {"c1": {**ok_cfg, "handle": "c1"}},
+                           send=lambda occ: sent.append(occ),
+                           lookup=lambda _argv, _c: "2.1.284")
+        self.assertEqual(rc, 0)
+        self.assertEqual(sent, [])
 
 
 if __name__ == "__main__":

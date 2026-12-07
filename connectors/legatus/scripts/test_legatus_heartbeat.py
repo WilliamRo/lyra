@@ -11,9 +11,10 @@ import unittest
 from unittest.mock import patch
 
 from test_legatus_host import Isolated
-from legatuslib import claude, config, jsonrpc, pool, quota
+from legatuslib import canary, claude, config, jsonrpc, pool, quota
 from legatuslib.connector import LyraError, model_adapter, store
 from legatuslib.session import (
+    BOARD_RETRY_DELAYS,
     HEARTBEAT_CHECKIN_TIMEOUT,
     HEARTBEAT_RETRY_DELAY,
     Session,
@@ -29,9 +30,14 @@ class _DummyConn:
 
 class _FakeBoard:
     def __init__(self):
+        self.token = "fixture"
+        self.base = ""
         self.checkins = []
         self.checkin_timeouts = []
         self.me_calls = []
+        self.me_fail_sequence = []
+        self.claim_calls = 0
+        self.claim_fail_sequence = []
         self.catalog_calls = 0
         self.ack_calls = 0
         self.fail_sequence = []
@@ -46,9 +52,21 @@ class _FakeBoard:
         self.checkins.append(payload)
         return {"ok": True, "checkin_interval_sec": self.interval}
 
+    def claim(self, wait=20, limit=1, coalesce_conv=False):
+        self.claim_calls += 1
+        if self.claim_fail_sequence:
+            exc = self.claim_fail_sequence.pop(0)
+            if exc is not None:
+                raise exc
+        return {}
+
     def me(self, *, timeout=None, retries=2):
         self.me_calls.append((timeout, retries))
-        return {"principal": {"handle": "agy-test", "pool_id": 1, "pool_kind": "cloud", "is_pool_reporter": True}}
+        if self.me_fail_sequence:
+            exc = self.me_fail_sequence.pop(0)
+            if exc is not None:
+                raise exc
+        return {"principal": {"id": 1, "handle": "agy-test", "pool_id": 1, "pool_kind": "cloud", "is_pool_reporter": True}}
 
     def ack(self, lease, outcome, reason=None):
         self.ack_calls += 1
@@ -79,6 +97,7 @@ class HeartbeatTests(Isolated, unittest.IsolatedAsyncioTestCase):
             private_acl=True,
         )
         self.board = _FakeBoard()
+        self.board.base = self.row["server"]
         self.worker = Session(self.row, asyncio.Event())
         self.worker.client = self.board
         self.worker.adapter.connection = _DummyConn()
@@ -418,6 +437,495 @@ class HeartbeatTests(Isolated, unittest.IsolatedAsyncioTestCase):
                 os.utime(claude_json, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
                 self.assertEqual(quota.anthropic_identity(cfg_dir), "acc-22/org-22")
                 self.assertEqual(len(calls), 2, "modified file must invalidate identity cache")
+
+    def _record_run_delays(self, w, *, max_sleeps=20):
+        board_delays = []
+        crash_delays = []
+
+        async def rec_board(failures):
+            if w.stop.is_set():
+                return False
+            board_delays.append(BOARD_RETRY_DELAYS[min(failures, len(BOARD_RETRY_DELAYS) - 1)])
+            if len(board_delays) + len(crash_delays) >= max_sleeps:
+                w.stop.set()
+                return False
+            return True
+
+        async def rec_crash(failures, wake=None):
+            if (wake or w.stop).is_set():
+                return False
+            crash_delays.append((1, 2, 4, 30)[min(failures, 3)])
+            if len(board_delays) + len(crash_delays) >= max_sleeps:
+                w.stop.set()
+                return False
+            return True
+
+        return (
+            board_delays,
+            crash_delays,
+            patch.object(w, "board_retry_delay", side_effect=rec_board),
+            patch.object(w, "retry_delay", side_effect=rec_crash),
+        )
+
+    async def test_t1_idle_transient_blips_do_not_latch_backoff(self):
+        w = self.worker
+        self.board.interval = 60  # keep ready_for_turn idle between claims
+        blips = [
+            LyraError(0, "unreachable", "timeout"),
+            LyraError(503, "unavailable", "bad gateway"),
+            LyraError(429, "rate_limited", "slow down"),
+            LyraError(408, "timeout", "request timeout"),
+        ]
+        # Alternate: idle checkin fails -> retry checkin ok -> claim ok (idle) -> next blip via claim.
+        self.board.fail_sequence = [blips[0], None, None]
+        self.board.claim_fail_sequence = [
+            None,       # healthy cycle 1
+            blips[1],   # blip 2
+            None,       # healthy cycle 2
+            blips[2],   # blip 3
+            None,       # healthy cycle 3
+            blips[3],   # blip 4
+        ]
+        orig_claim = self.board.claim
+        healthy_claims = [0]
+
+        def tracked_claim(*a, **kw):
+            res = orig_claim(*a, **kw)
+            healthy_claims[0] += 1
+            if healthy_claims[0] >= 4:
+                w.stop.set()
+            return res
+
+        self.board.claim = tracked_claim
+        board_delays, crash_delays, p_board, p_crash = self._record_run_delays(w)
+        with p_board, p_crash:
+            await asyncio.wait_for(w.run(), timeout=3.0)
+        self.assertEqual(board_delays, [1, 1, 1, 1])
+        self.assertEqual(crash_delays, [])
+
+    async def test_t2_consecutive_transient_board_errors_cap_at_5s(self):
+        w = self.worker
+        self.board.fail_sequence = [
+            LyraError(0, "unreachable", "drop 1"),
+            LyraError(502, "bad_gateway", "drop 2"),
+            LyraError(503, "unavailable", "drop 3"),
+            LyraError(429, "rate_limited", "drop 4"),
+            LyraError(504, "gateway_timeout", "drop 5"),
+        ]
+        orig_claim = self.board.claim
+
+        def stop_on_idle(*a, **kw):
+            w.stop.set()
+            return orig_claim(*a, **kw)
+
+        self.board.claim = stop_on_idle
+        board_delays, crash_delays, p_board, p_crash = self._record_run_delays(w)
+        with p_board, p_crash:
+            await asyncio.wait_for(w.run(), timeout=3.0)
+        self.assertEqual(board_delays, [1, 2, 4, 5, 5])
+        self.assertEqual(crash_delays, [])
+
+        # Verify real board_retry_delay passes (1, 2, 4, 5, 5) to asyncio.wait_for.
+        seen_timeouts = []
+
+        async def fake_wait_for(coro, timeout=None):
+            coro.close()
+            seen_timeouts.append(timeout)
+            raise asyncio.TimeoutError
+
+        w.stop.clear()
+        with patch("legatuslib.session.asyncio.wait_for", side_effect=fake_wait_for):
+            for idx in range(5):
+                self.assertTrue(await w.board_retry_delay(idx))
+        self.assertEqual(seen_timeouts, [1, 2, 4, 5, 5])
+
+    async def test_t3_board_failures_reset_at_connect_top_beat_and_step(self):
+        # (a) Reset after connect() returns.
+        w = self.worker
+        w.adapter.connection = None
+        w.catalog_connection = None
+        self.board.interval = 60
+        self.board.me_fail_sequence = [
+            LyraError(503, "unavailable", "down 1"),
+            LyraError(503, "unavailable", "down 2"),
+            None,
+        ]
+        self.board.claim_fail_sequence = [LyraError(503, "unavailable", "claim after connect"), None]
+        orig_claim = self.board.claim
+
+        def stop_when_idle_a(*a, **kw):
+            res = orig_claim(*a, **kw)
+            w.stop.set()
+            return res
+
+        async def fake_open():
+            w.adapter.connection = _DummyConn()
+            w.adapter.models = {"currentModelId": "m1", "availableModels": [{"modelId": "m1", "name": "M1"}]}
+            w.catalog_connection = None
+
+        self.board.claim = stop_when_idle_a
+        board_delays_a, crash_delays_a, p_board_a, p_crash_a = self._record_run_delays(w)
+        with patch.object(w, "open_adapter", side_effect=fake_open), p_board_a, p_crash_a:
+            await asyncio.wait_for(w.run(), timeout=3.0)
+        self.assertEqual(board_delays_a, [1, 2, 1])
+        self.assertEqual(crash_delays_a, [])
+
+        # (b) Reset after top-of-loop _beat_idle() returns.
+        w2 = Session(self.row, asyncio.Event())
+        w2.client = self.board
+        w2.adapter.connection = _DummyConn()
+        w2.catalog_connection = w2.adapter.connection
+        w2.models = self.worker.models
+        self.board.me_fail_sequence = []
+        self.board.fail_sequence = [
+            LyraError(503, "unavailable", "top 1"),
+            LyraError(503, "unavailable", "top 2"),
+            None,
+            None,
+        ]
+        self.board.claim_fail_sequence = [LyraError(503, "unavailable", "claim after top beat"), None]
+        orig_claim2 = _FakeBoard.claim
+
+        def stop_when_idle_b(wait=20, limit=1, coalesce_conv=False):
+            res = orig_claim2(self.board, wait=wait, limit=limit, coalesce_conv=coalesce_conv)
+            w2.stop.set()
+            return res
+
+        self.board.claim = stop_when_idle_b
+        board_delays_b, crash_delays_b, p_board_b, p_crash_b = self._record_run_delays(w2)
+        with p_board_b, p_crash_b:
+            await asyncio.wait_for(w2.run(), timeout=3.0)
+        self.assertEqual(board_delays_b, [1, 2, 1])
+        self.assertEqual(crash_delays_b, [])
+
+        # (c) Reset after step(once) returns cleanly (idle claim, handled=False) -> next blip starts at 1s.
+        w3 = Session(self.row, asyncio.Event())
+        w3.client = self.board
+        w3.adapter.connection = _DummyConn()
+        w3.catalog_connection = w3.adapter.connection
+        w3.models = self.worker.models
+        self.board.fail_sequence = []
+        self.board.claim_fail_sequence = [
+            None,
+            LyraError(503, "unavailable", "blip after idle step"),
+            None,
+        ]
+        seen_claims_c = [0]
+
+        def claim_c(wait=20, limit=1, coalesce_conv=False):
+            seen_claims_c[0] += 1
+            res = orig_claim2(self.board, wait=wait, limit=limit, coalesce_conv=coalesce_conv)
+            if seen_claims_c[0] >= 3:
+                w3.stop.set()
+            return res
+
+        self.board.claim = claim_c
+        board_delays_c, crash_delays_c, p_board_c, p_crash_c = self._record_run_delays(w3)
+        with p_board_c, p_crash_c:
+            await asyncio.wait_for(w3.run(), timeout=3.0)
+        self.assertEqual(board_delays_c, [1])
+        self.assertEqual(crash_delays_c, [])
+
+    async def test_t4_provider_crash_backoff_canary_and_crash_loop_unchanged(self):
+        # Part 1: consecutive RpcError / TransportError crashes keep (1, 2, 4, 30), canary failure, disconnect().
+        w = self.worker
+        self.board.fail_sequence = []
+        open_errs = [
+            jsonrpc.RpcError(-32000),
+            jsonrpc.TransportError("closed 1"),
+            jsonrpc.RpcError(-32001),
+            jsonrpc.TransportError("closed 2"),
+        ]
+        disc_calls = [0]
+        orig_disc = w.disconnect
+
+        async def track_disc():
+            disc_calls[0] += 1
+            return await orig_disc()
+
+        async def open_or_fail():
+            if open_errs:
+                raise open_errs.pop(0)
+            w.adapter.connection = _DummyConn()
+            w.adapter.models = {"currentModelId": "m1", "availableModels": [{"modelId": "m1", "name": "M1"}]}
+            w.catalog_connection = None
+
+        w.adapter.connection = None
+        w.catalog_connection = None
+        self.board.claim = lambda *a, **kw: (w.stop.set(), {})[1]
+        board_delays, crash_delays, p_board, p_crash = self._record_run_delays(w)
+        with (
+            patch.object(w, "open_adapter", side_effect=open_or_fail),
+            patch.object(w, "disconnect", side_effect=track_disc),
+            patch.object(canary, "outcome") as mock_canary,
+            p_board,
+            p_crash,
+        ):
+            await asyncio.wait_for(w.run(), timeout=3.0)
+        self.assertEqual(crash_delays, [1, 2, 4, 30])
+        self.assertEqual(board_delays, [])
+        self.assertEqual(mock_canary.call_count, 4)
+        self.assertTrue(all(call.kwargs.get("failed") is True for call in mock_canary.call_args_list))
+        self.assertGreaterEqual(disc_calls[0], 4)
+
+        # Part 2: crash loop where connect() succeeds every time before step() raises -> still 1, 2, 4, 30.
+        w2 = Session(self.row, asyncio.Event())
+        w2.client = self.board
+        w2.adapter.connection = None
+        w2.catalog_connection = None
+        w2.models = self.worker.models
+        self.board.claim_fail_sequence = [
+            jsonrpc.TransportError("step crash 1"),
+            jsonrpc.RpcError(-32000),
+            jsonrpc.TransportError("step crash 3"),
+            jsonrpc.RpcError(-32000),
+        ]
+        orig_claim2 = _FakeBoard.claim
+        connect_calls = [0]
+
+        async def open_ok():
+            connect_calls[0] += 1
+            w2.adapter.connection = _DummyConn()
+            w2.adapter.models = {"currentModelId": "m1", "availableModels": [{"modelId": "m1", "name": "M1"}]}
+            w2.catalog_connection = None
+
+        def claim_crash(wait=20, limit=1, coalesce_conv=False):
+            res = orig_claim2(self.board, wait=wait, limit=limit, coalesce_conv=coalesce_conv)
+            w2.stop.set()
+            return res
+
+        self.board.claim = claim_crash
+        board_delays2, crash_delays2, p_board2, p_crash2 = self._record_run_delays(w2)
+        with (
+            patch.object(w2, "open_adapter", side_effect=open_ok),
+            patch.object(canary, "outcome") as mock_canary2,
+            p_board2,
+            p_crash2,
+        ):
+            await asyncio.wait_for(w2.run(), timeout=3.0)
+        self.assertEqual(connect_calls[0], 5)
+        self.assertEqual(crash_delays2, [1, 2, 4, 30])
+        self.assertEqual(board_delays2, [])
+        self.assertEqual(mock_canary2.call_count, 4)
+
+    async def test_t5_board_failures_and_provider_failures_are_independent(self):
+        # Transient board blips do not advance failures; next provider crash starts at 1s.
+        w = self.worker
+        self.board.fail_sequence = [
+            LyraError(503, "unavailable", "b1"),
+            LyraError(503, "unavailable", "b2"),
+            LyraError(503, "unavailable", "b3"),
+            None,
+        ]
+        self.board.claim_fail_sequence = [jsonrpc.TransportError("provider crash")]
+
+        async def open_ok():
+            w.adapter.connection = _DummyConn()
+            w.adapter.models = {"currentModelId": "m1", "availableModels": [{"modelId": "m1", "name": "M1"}]}
+            w.catalog_connection = None
+
+        def claim_then_stop(wait=20, limit=1, coalesce_conv=False):
+            res = _FakeBoard.claim(self.board, wait=wait, limit=limit, coalesce_conv=coalesce_conv)
+            w.stop.set()
+            return res
+
+        self.board.claim = claim_then_stop
+        board_delays, crash_delays, p_board, p_crash = self._record_run_delays(w)
+        with patch.object(w, "open_adapter", side_effect=open_ok), p_board, p_crash:
+            await asyncio.wait_for(w.run(), timeout=3.0)
+        self.assertEqual(board_delays, [1, 2, 4])
+        self.assertEqual(crash_delays, [1])
+
+        # Provider crashes do not advance board_failures; next transient board blip starts at 1s.
+        w2 = Session(self.row, asyncio.Event())
+        w2.client = self.board
+        w2.adapter.connection = _DummyConn()
+        w2.catalog_connection = w2.adapter.connection
+        w2.models = self.worker.models
+        self.board.fail_sequence = []
+        self.board.claim_fail_sequence = [
+            jsonrpc.TransportError("c1"),
+            jsonrpc.TransportError("c2"),
+            jsonrpc.TransportError("c3"),
+            LyraError(503, "unavailable", "board blip after crashes"),
+        ]
+        open_count = [0]
+
+        async def open_ok2():
+            open_count[0] += 1
+            w2.adapter.connection = _DummyConn()
+            w2.adapter.models = {"currentModelId": "m1", "availableModels": [{"modelId": "m1", "name": "M1"}]}
+            w2.catalog_connection = None
+
+        def claim_crashes(wait=20, limit=1, coalesce_conv=False):
+            res = _FakeBoard.claim(self.board, wait=wait, limit=limit, coalesce_conv=coalesce_conv)
+            w2.stop.set()
+            return res
+
+        self.board.claim = claim_crashes
+        board_delays2, crash_delays2, p_board2, p_crash2 = self._record_run_delays(w2)
+        with patch.object(w2, "open_adapter", side_effect=open_ok2), p_board2, p_crash2:
+            await asyncio.wait_for(w2.run(), timeout=3.0)
+        self.assertEqual(crash_delays2, [1, 2, 4])
+        self.assertEqual(board_delays2, [1])
+        self.assertGreaterEqual(open_count[0], 3)
+
+    async def test_t6_fail_fast_auth_once_and_stop_during_board_wait(self):
+        # 401 and 403 fail fast with zero sleeps.
+        for status_code, code in ((401, "unauthorized"), (403, "forbidden")):
+            w = Session(self.row, asyncio.Event())
+            w.client = self.board
+            w.adapter.connection = _DummyConn()
+            w.catalog_connection = w.adapter.connection
+            w.models = self.worker.models
+            self.board.fail_sequence = [LyraError(status_code, code, "denied")]
+            board_delays, crash_delays, p_board, p_crash = self._record_run_delays(w)
+            with p_board, p_crash:
+                ok = await asyncio.wait_for(w.run(), timeout=2.0)
+            self.assertFalse(ok)
+            self.assertEqual(board_delays, [])
+            self.assertEqual(crash_delays, [])
+            self.assertEqual(w.status["last_error"], code)
+
+        # once=True with LyraError(503) returns False with zero sleeps.
+        w_once = Session(self.row, asyncio.Event())
+        w_once.client = self.board
+        w_once.adapter.connection = _DummyConn()
+        w_once.catalog_connection = w_once.adapter.connection
+        w_once.models = self.worker.models
+        self.board.fail_sequence = [LyraError(503, "unavailable", "busy")]
+        board_delays_o, crash_delays_o, p_board_o, p_crash_o = self._record_run_delays(w_once)
+        with p_board_o, p_crash_o:
+            ok = await asyncio.wait_for(w_once.run(once=True), timeout=2.0)
+        self.assertFalse(ok)
+        self.assertEqual(board_delays_o, [])
+        self.assertEqual(crash_delays_o, [])
+
+        # Setting stop during real board_retry_delay exits promptly and does not increment board_failures.
+        w_stop = Session(self.row, asyncio.Event())
+        w_stop.client = self.board
+        w_stop.adapter.connection = _DummyConn()
+        w_stop.catalog_connection = w_stop.adapter.connection
+        w_stop.models = self.worker.models
+        self.board.fail_sequence = [LyraError(503, "unavailable", "stop me")]
+        entered_wait = asyncio.Event()
+        wait_results = []
+        orig_board_wait = w_stop.board_retry_delay
+
+        async def wrapped_board_wait(failures):
+            entered_wait.set()
+            res = await orig_board_wait(failures)
+            wait_results.append((failures, res))
+            return res
+
+        t0 = time.monotonic()
+        with patch.object(w_stop, "board_retry_delay", side_effect=wrapped_board_wait):
+            task = asyncio.create_task(w_stop.run())
+            await asyncio.wait_for(entered_wait.wait(), timeout=2.0)
+            w_stop.stop.set()
+            await asyncio.wait_for(task, timeout=1.0)
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertEqual(wait_results, [(0, False)])
+
+    async def test_t7_non_transient_lyra_error_keeps_legacy_failures_backoff(self):
+        w = self.worker
+        self.board.fail_sequence = [
+            LyraError(404, "not_found", "missing 1"),
+            LyraError(404, "not_found", "missing 2"),
+            LyraError(404, "not_found", "missing 3"),
+            LyraError(404, "not_found", "missing 4"),
+            None,
+        ]
+        self.board.claim = lambda *a, **kw: (w.stop.set(), {})[1]
+        board_delays, crash_delays, p_board, p_crash = self._record_run_delays(w)
+        with p_board, p_crash:
+            await asyncio.wait_for(w.run(), timeout=3.0)
+        self.assertEqual(crash_delays, [1, 2, 4, 30])
+        self.assertEqual(board_delays, [])
+
+    async def test_t8_board_blip_preserves_child_connection_and_restores_idle_phase(self):
+        w = self.worker
+        conn = w.adapter.connection
+        self.board.fail_sequence = [LyraError(0, "unreachable", "blip"), None]
+        status_during_blip = {}
+        status_after_recovery = {}
+        orig_board_wait = self._record_run_delays(w)
+        board_delays, crash_delays, p_board, p_crash = orig_board_wait
+
+        async def inspect_during_wait(failures):
+            status_during_blip["phase"] = w.status["phase"]
+            status_during_blip["last_error"] = w.status["last_error"]
+            status_during_blip["conn"] = w.adapter.connection
+            status_during_blip["closed"] = w.adapter.connection.closed
+            board_delays.append(BOARD_RETRY_DELAYS[min(failures, len(BOARD_RETRY_DELAYS) - 1)])
+            return True
+
+        def capture_idle_claim(wait=20, limit=1, coalesce_conv=False):
+            status_after_recovery["phase"] = w.status["phase"]
+            status_after_recovery["last_error"] = w.status["last_error"]
+            status_after_recovery["conn"] = w.adapter.connection
+            status_after_recovery["closed"] = w.adapter.connection.closed
+            w.stop.set()
+            return {}
+
+        self.board.claim = capture_idle_claim
+        with (
+            patch.object(w, "open_adapter", side_effect=AssertionError("child must not reopen")),
+            patch.object(w, "board_retry_delay", side_effect=inspect_during_wait),
+            p_crash,
+        ):
+            await asyncio.wait_for(w.run(), timeout=3.0)
+        self.assertEqual(board_delays, [1])
+        self.assertEqual(crash_delays, [])
+        self.assertEqual(status_during_blip["phase"], "board unavailable")
+        self.assertEqual(status_during_blip["last_error"], "unreachable")
+        self.assertIs(status_during_blip["conn"], conn)
+        self.assertFalse(status_during_blip["closed"])
+        self.assertEqual(status_after_recovery["phase"], "idle")
+        self.assertIsNone(status_after_recovery["last_error"])
+        self.assertIs(status_after_recovery["conn"], conn)
+        self.assertFalse(status_after_recovery["closed"])
+
+    async def test_t9_idle_beats_use_heartbeat_checkin_timeout(self):
+        # Verify connect() retains 15s default while ready_for_turn() and run() top-of-loop use 8s.
+        w = self.worker
+        w.adapter.connection = None
+        w.catalog_connection = None
+        self.board.interval = 1
+
+        async def fake_open():
+            w.adapter.connection = _DummyConn()
+            w.adapter.models = {"currentModelId": "m1", "availableModels": [{"modelId": "m1", "name": "M1"}]}
+            w.catalog_connection = None
+
+        claims = [0]
+
+        def drive_idle_beats(wait=20, limit=1, coalesce_conv=False):
+            claims[0] += 1
+            if claims[0] == 1:
+                w.next_beat = 0  # Force ready_for_turn() inside step() #2 to run _beat_idle().
+            else:
+                w.stop.set()
+            return {}
+
+        self.board.claim = drive_idle_beats
+        with patch.object(w, "open_adapter", side_effect=fake_open):
+            await asyncio.wait_for(w.run(), timeout=3.0)
+        # checkin_timeouts: [0] connect()=15, [1] ready_for_turn()=8, [2] disconnect()=8
+        self.assertEqual(self.board.checkin_timeouts[0], 15)
+        self.assertEqual(self.board.checkin_timeouts[1], HEARTBEAT_CHECKIN_TIMEOUT)
+        self.assertEqual(self.board.checkin_timeouts[-1], HEARTBEAT_CHECKIN_TIMEOUT)
+
+        # Also verify run() top-of-loop _beat_idle() passes HEARTBEAT_CHECKIN_TIMEOUT (8).
+        w2 = Session(self.row, asyncio.Event())
+        w2.client = self.board
+        w2.adapter.connection = _DummyConn()
+        w2.catalog_connection = w2.adapter.connection
+        w2.models = self.worker.models
+        self.board.checkin_timeouts.clear()
+        self.board.claim = lambda *a, **kw: (w2.stop.set(), {})[1]
+        await asyncio.wait_for(w2.run(), timeout=3.0)
+        self.assertEqual(self.board.checkin_timeouts[0], HEARTBEAT_CHECKIN_TIMEOUT)
 
 
 if __name__ == "__main__":

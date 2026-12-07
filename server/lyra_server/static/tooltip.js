@@ -7,7 +7,6 @@
   const noHover = matchMedia('(hover: none)');
   const tip = doc.createElement('div');
   const content = doc.createElement('span');
-  content.tabIndex = -1;  // Scrolling a long hint keeps the button as the keyboard tab stop.
   const text = doc.createElement('span');
   const key = doc.createElement('kbd');
   tip.id = 'lyra-tip';
@@ -17,7 +16,7 @@
   tip.append(content);
   doc.body.append(tip);
 
-  let anchor, described, focusTarget, showTimer, leaveTimer, touch = false;
+  let anchor, described, focusTarget, showTimer, touch = false;
   let lastVisible = -Infinity, frame = 0;
 
   function nameOf(el) {
@@ -55,31 +54,42 @@
   }
   function hide() {
     clearTimeout(showTimer);
-    clearTimeout(leaveTimer);
     cancelAnimationFrame(frame);
     if (!tip.hidden) lastVisible = performance.now();
     tip.hidden = true;
+    tip.style.left = tip.style.top = '';
     text.textContent = key.textContent = '';
     describe(null);
     activeChanges.disconnect();
     anchor = focusTarget = null;
   }
   const clamp = (n, lo, hi) => Math.max(lo, Math.min(n, hi));
-  function position(box, bar) {
+  function position(box, bar, sideBox) {
     const ref = bar || box;
     const root = doc.documentElement;
-    if (tip.classList.contains('full-hint')) {
-      const room = Math.max(ref.top, root.clientHeight - ref.bottom) - 16;
+    const full = tip.classList.contains('full-hint');
+    if (full) {
+      const room = (sideBox ? root.clientHeight : Math.max(ref.top, root.clientHeight - ref.bottom)) - 16;
       tip.style.setProperty('--tip-room', Math.max(0, Math.floor(room)) + 'px');
     }
-    const {width: w, height: h} = tip.getBoundingClientRect();
+    let {width: w, height: h} = tip.getBoundingClientRect();
     const cx = box.left + box.width / 2, cy = box.top + box.height / 2;
-    let x = cx - w / 2, y = ref.top - h - 8, side = 'above';
-    if (y < 8) {
-      if (bar && bar.left >= w + 16) {
-        x = bar.left - w - 8; y = bar.top + (bar.height - h) / 2; side = 'left';
-      } else {
-        y = ref.bottom + 8; side = 'below';
+    let x, y, side;
+    if (sideBox && sideBox.right + 8 + w <= root.clientWidth - 8) {
+      x = sideBox.right + 8; y = cy - h / 2; side = 'right';
+    } else {
+      if (full && sideBox) {
+        const room = Math.max(ref.top, root.clientHeight - ref.bottom) - 16;
+        tip.style.setProperty('--tip-room', Math.max(0, Math.floor(room)) + 'px');
+        ({width: w, height: h} = tip.getBoundingClientRect());
+      }
+      x = cx - w / 2; y = ref.top - h - 8; side = 'above';
+      if (y < 8) {
+        if (bar && bar.left >= w + 16) {
+          x = bar.left - w - 8; y = bar.top + (bar.height - h) / 2; side = 'left';
+        } else {
+          y = ref.bottom + 8; side = 'below';
+        }
       }
     }
     x = clamp(x, 8, root.clientWidth - w - 8);
@@ -120,11 +130,13 @@
     cancelAnimationFrame(frame);
     // Images, fonts and live rows can move the trigger even when nobody scrolls.
     const toolbar = anchor.closest('.msg-tools');
+    const sidebar = toolbar ? null : anchor.closest('.conv-list-wrap, #pane-agents');
+    const sideTarget = sidebar ? (anchor.closest('.conv-row, .needs-item, .agent-row') || anchor) : null;
     let previous = '';
     function follow() {
-      const box = anchor.getBoundingClientRect(), bar = toolbar?.getBoundingClientRect();
-      const bounds = [box.x, box.y, box.width, box.height, bar?.x, bar?.y, bar?.width, bar?.height].join();
-      if (bounds !== previous) { previous = bounds; position(box, bar); }
+      const box = anchor.getBoundingClientRect(), bar = toolbar?.getBoundingClientRect(), sideBox = sideTarget?.getBoundingClientRect();
+      const bounds = [box.x, box.y, box.width, box.height, bar?.x, bar?.y, bar?.width, bar?.height, sideBox?.right].join();
+      if (bounds !== previous) { previous = bounds; position(box, bar, sideBox); }
       if (!tip.hidden) frame = requestAnimationFrame(follow);
     }
     follow();
@@ -136,7 +148,6 @@
   });
   function schedule(node, focused) {
     if (!node || noHover.matches || touch) { hide(); return; }
-    clearTimeout(leaveTimer);
     if (node === anchor && focused === focusTarget) return;
     hide();
     anchor = node;
@@ -163,26 +174,22 @@
 
   doc.addEventListener('pointerover', e => {
     touch = e.pointerType === 'touch';
-    if (tip.contains(e.target)) { clearTimeout(leaveTimer); return; }
     schedule(trigger(e.target), null);
   });
   doc.addEventListener('pointerout', e => {
-    if (!anchor || anchor.contains(e.relatedTarget) || tip.contains(e.relatedTarget)) return;
-    clearTimeout(leaveTimer);
-    if (tip.hidden) { hide(); return; }
-    leaveTimer = setTimeout(hide, 80);
+    if (!anchor || anchor.contains(e.relatedTarget)) return;
+    hide();
   });
   doc.addEventListener('focusin', e => {
-    if (!tip.contains(e.target) && e.target.matches(':focus-visible')) schedule(trigger(e.target), e.target);
+    if (e.target.matches(':focus-visible')) schedule(trigger(e.target), e.target);
   });
   doc.addEventListener('focusout', e => {
-    if ((focusTarget === e.target || tip.contains(e.target)) && !tip.contains(e.relatedTarget)) hide();
+    if (focusTarget === e.target) hide();
   });
   doc.addEventListener('keydown', e => {
     touch = false;
     if (e.key === 'Escape' && anchor) {
       const visible = !tip.hidden;
-      if (tip.contains(doc.activeElement)) anchor.focus({preventScroll:true});
       hide();
       if (visible) { e.preventDefault(); e.stopImmediatePropagation(); }
     }
@@ -196,10 +203,9 @@
       content.scrollTop = top;
     }
   }, true);
-  function hideOutside(e) { if (!tip.contains(e.target)) hide(); }
-  doc.addEventListener('pointerdown', e => { touch = e.pointerType === 'touch'; hideOutside(e); }, true);
-  doc.addEventListener('click', hideOutside, true);
-  doc.addEventListener('scroll', hideOutside, true);
+  doc.addEventListener('pointerdown', e => { touch = e.pointerType === 'touch'; hide(); }, true);
+  doc.addEventListener('click', hide, true);
+  doc.addEventListener('scroll', e => { if (e.target !== content) hide(); }, true);
   window.addEventListener('resize', hide);
   window.addEventListener('blur', hide);
   noHover.addEventListener('change', hide);

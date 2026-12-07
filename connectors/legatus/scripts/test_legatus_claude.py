@@ -1141,16 +1141,19 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                          [{"kind": "usage", "usage": {"unknown": True}}])
 
     async def test_rate_limit_type_maps_known_labels_and_drops_unknown_text(self):
-        # Finding #2: only fixed labels are emitted; unknown strings collapse to "Claude window".
+        # Finding #2 & §25.3: only fixed labels are emitted; unknown strings collapse to "Claude window",
+        # and model/app-scoped seven_day_* events are dropped cleanly without overwriting "Weekly window".
         ad = self.make_adapter()
         with _isolated_managed_check():
             await ad.open([str(self.wrapper)], log_path=None, profile_dir=self.profile)
         conn = ad.connection
         cases = [
             ("five_hour", "5-hour window"),
+            ("5h", "5-hour window"),
+            ("session", "5-hour window"),
             ("seven_day", "Weekly window"),
-            ("seven_day_opus", "Weekly window"),
-            ("seven_day_sonnet", "Weekly window"),
+            ("weekly", "Weekly window"),
+            ("7d", "Weekly window"),
             ("overage", "Overage"),
             ("leak-sentinel@example.test", "Claude window"),
             ("weekly-leak@example.test", "Claude window"),
@@ -1160,12 +1163,30 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         ]
         for rtype, expected in cases:
             with self.subTest(rtype=rtype):
+                ad._usage_coordinator.accounts.clear()
+                ad._rate_limit_windows.clear()
+                ad.sample = None
                 ad._on_frame(conn, {"type": "rate_limit_event",
                                     "rate_limit_info": {"rateLimitType": rtype, "utilization": 0.25}})
                 sample = ad.rate_limits_usage()
                 self.assertIsNotNone(sample)
                 self.assertEqual(sample.metrics[0]["name"], expected)
                 self.assertNotIn("sentinel", json.dumps(sample.metrics).lower())
+
+        for scoped in ("seven_day_opus", "seven_day_sonnet", "seven_day_oauth_apps", "seven_day_cowork", "seven_day_haiku"):
+            with self.subTest(scoped=scoped):
+                ad._usage_coordinator.accounts.clear()
+                ad._rate_limit_windows.clear()
+                ad.sample = None
+                ad._on_frame(conn, {"type": "rate_limit_event",
+                                    "rate_limit_info": {"rateLimitType": "seven_day", "utilization": 0.42}})
+                ad._on_frame(conn, {"type": "rate_limit_event",
+                                    "rate_limit_info": {"rateLimitType": scoped, "utilization": 0.99}})
+                sample = ad.rate_limits_usage()
+                self.assertIsNotNone(sample)
+                self.assertEqual(len(sample.metrics), 1)
+                self.assertEqual(sample.metrics[0]["name"], "Weekly window")
+                self.assertEqual(sample.metrics[0]["used_pct"], 42.0)
 
 
 class BoardSessionIntegrationTests(Isolated, fixture.ServerCase):
@@ -1355,6 +1376,7 @@ class BoardSessionIntegrationTests(Isolated, fixture.ServerCase):
         self.cfg_row["env"]["LEGATUS_TEST_CLAUDE"] = json.dumps({
             "trace_file": str(self.trace),
             "init_rate_limit": {"rateLimitType": sentinel, "utilization": 0.37, "resetsAt": 1900000000},
+            "get_usage_unsupported": True,
         })
         pid = self.seed_legacy_pool("anthropic", "ClaudePoolSanitized",
                                     reporter_principal_id=self.pid, member_pids=[self.pid])

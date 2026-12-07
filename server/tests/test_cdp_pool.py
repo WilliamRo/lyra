@@ -95,6 +95,31 @@ class PoolUnitTests(unittest.TestCase):
     chrome.send('Runtime.evaluate', {'expression': '1+1'})
     self.assertEqual(fake.calls[-1][:3], ('Runtime.evaluate', {'expression': '1+1'}, 'sess-1'))
 
+  @unittest.skipIf(os.name == 'nt', 'POSIX pipe transport only')
+  def test_pipe_transport_wires_fds_3_and_4_without_shell(self):
+    # Hold >=10 dummy fds open so cr/cw exceed fd 9; verifies fd 3/4 wiring without /bin/sh (dash).
+    held = [os.open(os.devnull, os.O_RDONLY) for _ in range(12)]
+    transport = None
+    try:
+      transport = cdp._PipeTransport([
+        sys.executable, '-c',
+        'import os; d = os.read(3, 64).split(b"\\0", 1)[0]; os.write(4, d.upper() + b"\\0")',
+      ])
+      self.assertGreater(transport.proc.pid, 0)
+      transport.send(b'ping')
+      reply = next(transport.messages())
+      self.assertEqual(reply, b'PING')
+      self.assertEqual(transport.proc.wait(timeout=5), 0)
+      self.assertEqual(transport.proc.poll(), 0)
+    finally:
+      if transport is not None:
+        if transport.proc.poll() is None:
+          transport.proc.kill()
+          transport.proc.wait(timeout=2)
+        transport.close()
+      for fd in held:
+        os.close(fd)
+
 
 class _BlankHandler(BaseHTTPRequestHandler):
   def do_GET(self):
@@ -356,6 +381,41 @@ class PoolBrowserTests(unittest.TestCase):
       })
     finally:
       desktop2.close()
+
+  def test_mobile_tap_dispatches_click(self):
+    c = cdp.Chrome().open_page(390, 844, mobile=True, dpr=2)
+    try:
+      c.navigate(self.base + '/')
+      pt = c.eval("""(() => {
+        window.__tapEvents = [];
+        const btn = document.createElement('button');
+        btn.id = 'tap-probe';
+        btn.textContent = 'Tap';
+        btn.style.cssText = 'position:fixed;inset:20px;width:200px;height:60px;';
+        btn.addEventListener('pointerdown', ev => window.__tapEvents.push('pointerdown:' + ev.pointerType));
+        btn.addEventListener('click', () => window.__tapEvents.push('click'));
+        document.body.append(btn);
+        const r = btn.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()""")
+      c.tap(pt['x'], pt['y'])
+      c.wait_for("window.__tapEvents.includes('click')", timeout=5)
+      events = c.eval("window.__tapEvents.slice()")
+      self.assertIn('pointerdown:touch', events)
+      self.assertIn('click', events)
+
+      # Also exercise the pipelined touchStart+touchEnd send_batch path on all platforms (Linux/Windows tap()).
+      c.eval("window.__tapEvents = []; true")
+      c._browser.send_batch([
+        ('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': pt['x'], 'y': pt['y']}]}),
+        ('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []}),
+      ], session_id=c.session)
+      c.wait_for("window.__tapEvents.includes('click')", timeout=5)
+      batch_events = c.eval("window.__tapEvents.slice()")
+      self.assertIn('pointerdown:touch', batch_events)
+      self.assertIn('click', batch_events)
+    finally:
+      c.close()
 
 
 if __name__ == '__main__':

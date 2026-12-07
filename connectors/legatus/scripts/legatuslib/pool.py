@@ -10,7 +10,7 @@ from http.client import HTTPException
 from .config import check_private
 from .connector import LyraError, account, store
 from .identity import private_json, secret_field
-from .quota import MAX_AGE, local_identity
+from .quota import MAX_AGE, _sample_period_ended, local_identity
 
 
 REPORTER_READ_TIMEOUT = 5
@@ -252,7 +252,7 @@ class PoolReporting:
         return self.state["phase"], {"provider": provider, "key": key}
 
     def exchange(self, client, payload, *, in_band=None, provider_connection=None, after_local_exit=False,
-                 checkin_timeout=None):
+                 checkin_timeout=None, native_poll_state=None):
         if isinstance(payload.get("local_pool"), dict):
             answer = _client_checkin(client, payload, timeout=checkin_timeout)
             self.remember_secret(answer)
@@ -275,9 +275,10 @@ class PoolReporting:
             sample = in_band
             binding_ready = restored or not self.state or reason in ("verified", "pending", "disabled", "admitting", "local_exit")
             if (not binding_ready or not latest_id or not sample or sample.account_id != latest_id
-                    or not 0 <= self.cache.clock() - sample.measured < MAX_AGE):
+                    or not 0 <= self.cache.clock() - sample.measured < MAX_AGE
+                    or _sample_period_ended(sample, self.cache.wall())):
                 sample = None
-            poll_state = "ready" if sample else "waiting"
+            poll_state = "ready" if sample else (native_poll_state or "waiting")
         else:
             sample, poll_state = self.cache.latest(self.cfg, latest_id)
         if reason == "identity changed":

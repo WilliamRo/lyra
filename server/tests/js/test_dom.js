@@ -1064,9 +1064,13 @@
     // Inline flow: chips never make their line taller than the same text without them.
     var line = 'Run 17 matches #11; table in #15.';
     var withChips = stage();
+    withChips.style.fontSize = '15px';
+    withChips.style.lineHeight = '1.45';
     M.renderInto(withChips, line, { onJumpMessage: function () {} });
     var h1 = withChips.querySelector('p').getBoundingClientRect().height;
     var plainText = stage();
+    plainText.style.fontSize = '15px';
+    plainText.style.lineHeight = '1.45';
     M.renderInto(plainText, line);
     var h2 = plainText.querySelector('p').getBoundingClientRect().height;
     assert.ok(h1 <= h2 + 1, 'line height with chips ' + h1 + ' vs ' + h2);
