@@ -958,6 +958,19 @@
     assert.ok(getComputedStyle(dot).backgroundColor !== getComputedStyle(on.querySelector('.avatar-status')).backgroundColor);
   });
 
+  test('dom avatar: on-demand has a distinct hollow ring', function () {
+    var el = stage();
+    function dot(status) {
+      var face = A.el({ handle: 'example-client' }, 'md', { status: status });
+      el.appendChild(face);
+      return getComputedStyle(face.querySelector('.avatar-status'));
+    }
+    var remote = dot('on-demand');
+    assert.ok(remote.boxShadow.includes('inset'));
+    assert.ok(remote.boxShadow !== dot('detached').boxShadow);
+    assert.ok(remote.backgroundColor !== dot('off').backgroundColor);
+  });
+
   test('dom worldmap: offline SVG, pins as positioned buttons, select, hover and mark', function () {
     var el = stage();
     var picked = [];

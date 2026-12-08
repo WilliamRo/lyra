@@ -206,6 +206,14 @@ def _clip(value, limit):
   return str(value).strip()[:limit] or None
 
 
+def clean_mcp_runtime(label):
+  if label is None:
+    return None
+  if not isinstance(label, str) or len(label) > 64 or any(unicodedata.category(ch) == 'Cc' for ch in label):
+    raise ApiError(422, 'bad_runtime', 'use up to 64 characters without control characters')
+  return label.strip() or None
+
+
 def clean_avatar(value):
   if value is None:
     return None
@@ -1290,11 +1298,26 @@ class RegistryMixin(CompactionMixin):
     self.delivery_cv_notify()
     return {'revoked': True, 'failed_messages': len(failed) + len(failed_deliv)}
 
-  def update_principal(self, pid, data):
-    if 'pool_id' in data:
-      raise ApiError(422, 'pool_read_only', 'pools are detected from check-ins and cannot be edited on agents')
+  def update_principal(self, pid, data, *, mcp_only=False, actor=None, is_admin=False):
     with self.db.tx() as c:
+      if mcp_only:
+        self._require_model_operator(c, actor, is_admin)
+        if not data or set(data) - {'provider', 'runtime'}:
+          raise ApiError(422, 'invalid_fields', 'supply provider or runtime')
+      if 'pool_id' in data:
+        raise ApiError(422, 'pool_read_only', 'pools are detected from check-ins and cannot be edited on agents')
       p = c.execute('SELECT * FROM principals WHERE id=?', (pid,)).fetchone()
+      if p and ('provider' in data or 'runtime' in data):
+        seat = c.execute('SELECT connector FROM presence WHERE principal_id=?', (pid,)).fetchone()
+        if not seat or seat['connector'] != 'mcp':
+          raise ApiError(422, 'mcp_only_field', 'provider and runtime are editable only for Remote MCP')
+        if 'provider' in data:
+          provider = data['provider']
+          if not isinstance(provider, str) or not HANDLE_RE.fullmatch(provider):
+            raise ApiError(422, 'bad_provider', 'use a lowercase provider slug of up to 32 characters')
+          c.execute('UPDATE presence SET provider=? WHERE principal_id=?', (provider, pid))
+        if 'runtime' in data:
+          c.execute('UPDATE presence SET runtime=? WHERE principal_id=?', (clean_mcp_runtime(data['runtime']), pid))
       if not p or (p['kind'] != 'agent' and set(data) != {'avatar'}):
         raise ApiError(404, 'no_principal', 'unknown agent')
       if 'avatar' in data:
@@ -1499,49 +1522,29 @@ class RegistryMixin(CompactionMixin):
     ).fetchone() is not None
 
   def touch_mcp_presence(self, pid):
-    """Record authenticated /mcp activity for connector='mcp' seats (on-demand -> online)."""
-    now = self.now()
-    ttl = self.settings.checkin_ttl_sec
-    changed = False
+    """Record a call without advertising a connected consumer."""
     with self.db.tx() as c:
+      now = self.now()
       row = c.execute(
-        "SELECT pr.online, pr.derived_status, pr.activity_since, pr.last_activity_at "
-        "FROM presence pr JOIN principals p ON p.id=pr.principal_id "
-        "WHERE pr.principal_id=? AND pr.connector='mcp' AND p.status='admitted'",
-        (pid,),
-      ).fetchone()
+        "SELECT s.last_activity_at, s.derived_status, s.online FROM presence s JOIN principals p ON p.id=s.principal_id "
+        "WHERE p.id=? AND p.status='admitted' AND s.connector='mcp'", (pid,)).fetchone()
       if not row:
         return
-      last_act = row['last_activity_at']
-      was_online = (
-        bool(row['online'])
-        and row['derived_status'] == 'online'
-        and isinstance(last_act, (int, float))
-        and (now - last_act) <= ttl
-      )
-      since = row['activity_since'] if was_online and isinstance(row['activity_since'], (int, float)) else now
-      c.execute(
-        "UPDATE presence SET online=1, last_activity_at=?, activity_since=?, derived_status='online' "
-        "WHERE principal_id=? AND connector='mcp'",
-        (now, since, pid),
-      )
-      if not was_online:
-        changed = True
-        self.events.append(c, 'presence', id=pid, online=True, changed=True,
-                           effective_status='online', since=now)
-    if changed:
-      self.events.notify()
+      c.execute("UPDATE presence SET online=0, derived_status='on-demand', last_activity_at=? WHERE principal_id=?",
+                (now, pid))
+      # Keep every call's exact timestamp, but coalesce board invalidations within each five-second window.
+      last = row['last_activity_at']
+      if last is not None and last // 5 == now // 5 and row['derived_status'] == 'on-demand' and not row['online']:
+        return
+      self.events.append(c, 'presence', id=pid, online=False, changed=True,
+                         effective_status='on-demand', last_activity_at=now, since=now)
+    self.events.notify()
 
   def _is_presence_online(self, r, now, active_row=None):
     if r['connector'] == 'mcp':
       if r['derived_status'] == 'offline':
         return False, None
-      last_act = r['last_activity_at']
-      ttl = self.settings.checkin_ttl_sec
-      if isinstance(last_act, (int, float)) and (now - last_act) <= ttl:
-        return True, None
-      since = (last_act + ttl) if isinstance(last_act, (int, float)) else r['activity_since']
-      return False, since
+      return False, r['last_activity_at'] or r['activity_since']
     last_at = r['last_checkin_at']
     ttl = self.settings.checkin_ttl_sec
     if not r['online'] or last_at is None:
@@ -1572,10 +1575,7 @@ class RegistryMixin(CompactionMixin):
     if r['connector'] == 'mcp':
       if r['derived_status'] == 'offline':
         return False, 'offline', None
-      online, since = self._is_presence_online(r, now, active_row)
-      if online:
-        return True, 'online', r['activity_since'] or r['last_activity_at']
-      return False, 'on-demand', since
+      return False, 'on-demand', r['last_activity_at'] or r['activity_since']
     last_at = r['last_checkin_at']
     online, off_since = self._is_presence_online(r, now, active_row)
     if not online:
@@ -2084,7 +2084,7 @@ class RegistryMixin(CompactionMixin):
       r = self.db.conn.execute('SELECT * FROM presence WHERE principal_id=?', (pid,)).fetchone()
       if not r:
         return {'online': False, 'effective_status': 'offline', 'effective_since': None,
-                'last_checkin_at': None, 'modes': ['queue'], 'status': {},
+                'last_checkin_at': None, 'last_activity_at': None, 'modes': ['queue'], 'status': {},
                 'capabilities': clean_capabilities(None), 'host_metrics': {},
                 'consumer_active': self.is_consumer_active(pid, now),
                 'last_claim_at': self._last_claim_ts(pid), 'model_catalog': None}
@@ -2093,7 +2093,7 @@ class RegistryMixin(CompactionMixin):
     online, eff, eff_since = self._derive_presence(r, now, active, stale_waiting=stale_waiting)
     return {
       'online': online, 'effective_status': eff, 'effective_since': eff_since,
-      'last_checkin_at': r['last_checkin_at'], 'instance_id': r['instance_id'],
+      'last_checkin_at': r['last_checkin_at'], 'last_activity_at': r['last_activity_at'], 'instance_id': r['instance_id'],
       'host': r['host'], 'provider': r['provider'], 'runtime': r['runtime'],
       'connector': r['connector'], 'modes': loads(r['modes'], ['queue']),
       'status': loads(r['status'], {}), 'host_metrics': loads(r['host_metrics'], {}),

@@ -135,18 +135,19 @@
 
   function isLocalPool(pool) { return Boolean(pool && pool.pool_kind === 'local'); }
 
-  function providerPoolCountText(pools, activeCount) {
+  function providerPoolCountText(pools, activeCount, mcpCount) {
     var list = pools || [];
     var localCount = list.filter(isLocalPool).length;
     var cloudCount = list.length - localCount;
     var parts = [];
-    if (cloudCount > 0 || localCount === 0) {
+    if (cloudCount > 0 || (!localCount && !mcpCount)) {
       parts.push(cloudCount + ' account' + (cloudCount === 1 ? '' : 's'));
     }
     if (localCount > 0) {
       parts.push(localCount + ' local');
     }
-    return parts.join(' · ') + ', ' + activeCount + ' online';
+    if (mcpCount) parts.push(mcpCount + ' MCP');
+    return parts.join(' · ') + (mcpCount && !list.length && !activeCount ? ' · on-demand' : ', ' + activeCount + ' online');
   }
 
   // The pool card shows the primary (weekly, else first) window and, when present, the short window,

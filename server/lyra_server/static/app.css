@@ -227,7 +227,8 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 /* Detached (Stage 4B): amber outline with a hollow dot, echoing the avatar ring; never a filled
    green "online" or the grey "offline". */
 .pill.detached { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 55%, transparent); background: transparent; }
-.pill.detached::before { content: ""; flex: none; width: .5em; height: .5em; border-radius: 50%;
+.pill.on-demand { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: transparent; }
+.pill.detached::before, .pill.on-demand::before { content: ""; flex: none; width: .5em; height: .5em; border-radius: 50%;
   box-shadow: inset 0 0 0 1.5px currentColor; }
 .chip { display: inline-flex; align-items: center; gap: .3rem; font-size: .8rem; padding: .15rem .6rem; border-radius: var(--r-pill);
   border: 1px solid var(--line); color: var(--muted); background: var(--card); }

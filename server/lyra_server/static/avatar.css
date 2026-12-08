@@ -28,6 +28,8 @@
 /* Detached: a hollow amber ring on the card colour, so it never reads as online (green) or offline (grey). */
 .avatar-status.is-detached { background: var(--card, #fff);
   box-shadow: 0 0 0 2px var(--card, #fff), inset 0 0 0 2px var(--warn, #a35a00); }
+.avatar-status.is-on-demand { background: var(--card, #fff);
+  box-shadow: 0 0 0 2px var(--card, #fff), inset 0 0 0 2px var(--accent, #405d92); }
 .avatar-xs .avatar-status { width: 8px; height: 8px; }
 
 /* Task #27: the role mark, a small coin on the top-left corner (the presence dot keeps the bottom-right):

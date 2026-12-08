@@ -34,6 +34,7 @@ RESULT_RE = re.compile(r'<pre id="lyra-result">(.*?)</pre>', re.S)
 sys.path.insert(0, str(SERVER))
 sys.path.insert(0, str(JS))
 import cdp  # noqa: E402
+from lyra_server.mcp import MCP_PROVIDERS  # noqa: E402
 from lyra_server.web import CSP  # noqa: E402  (read-only: the CSP the server sends)
 
 CHROMES = cdp.CHROME_CANDIDATES
@@ -368,6 +369,12 @@ class EngineTests(unittest.TestCase):
                        '  assert.deep(ids, row[1]);\n});\n});', encoding='utf-8')
       command = engine_command()
       command.insert(-1, str(probe))
+      brands = Path(tmp) / 'oauth_providers.js'
+      brands.write_text('test("OAuth providers have board marks", function () {\n'
+                        + json.dumps([key for key in MCP_PROVIDERS if key != 'mcp'])
+                        + '.forEach(key => assert.ok(LyraBrand.PROVIDERS.includes(key), key));\n'
+                        'assert.eq(LyraBrand.providerName("mcp"), "Remote MCP");\n});', encoding='utf-8')
+      command.insert(-1, str(brands))
       out = subprocess.run(command, capture_output=True, text=True, timeout=120)
     result = parse_result(out.stdout + out.stderr)
     self.assertGreater(result['total'], 20)

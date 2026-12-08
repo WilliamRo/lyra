@@ -249,7 +249,7 @@
     }
     // Retired agents never render a live presence dot.
     // 'detached': checking in, but no consumer takes its messages (a hollow amber ring, never green).
-    if (!retired && (o.status === 'on' || o.status === 'off' || o.status === 'detached')) {
+    if (!retired && ['on', 'off', 'detached', 'on-demand'].includes(o.status)) {
       var dot = doc.createElement('span');
       dot.className = 'avatar-status is-' + o.status;
       n.appendChild(dot);

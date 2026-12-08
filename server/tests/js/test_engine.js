@@ -467,6 +467,8 @@
     assert.eq(LB.providerPoolCountText([{ pool_kind: 'cloud' }, { pool_kind: 'cloud' }, localPool], 4), '2 accounts · 1 local, 4 online');
     assert.eq(LB.providerPoolCountText([{ pool_kind: 'cloud' }], 1), '1 account, 1 online');
     assert.eq(LB.providerPoolCountText([], 0), '0 accounts, 0 online');
+    assert.eq(LB.providerPoolCountText([], 0, 1), '1 MCP · on-demand');
+    assert.eq(LB.providerPoolCountText([{}, {}], 6, 1), '2 accounts · 1 MCP, 6 online');
   });
 
   test('board: conversation groups, hidden DMs, agent DM paging and owner-only unread', function () {

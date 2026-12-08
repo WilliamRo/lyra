@@ -586,6 +586,7 @@ const STATUS = {
   working: { label: 'working', cls: 'info', rank: 4 },
   unknown: { label: 'unknown', cls: '', rank: 5, title: 'Online, activity not reported' },
   idle: { label: 'idle', cls: 'ok', rank: 6 },
+  'on-demand': { label: 'on-demand', cls: 'on-demand', rank: 6.5, title: 'Pull-only remote MCP client; responds when invoked' },
   offline: { label: 'offline', cls: '', rank: 7 },
 };
 
@@ -931,10 +932,13 @@ function convProject(c) {
   return projectById(c.project_id) || { id: c.project_id, name: c.title || 'Project', avatar: null };
 }
 
-// Presence dot for an agent: detached (hollow amber) is never shown as online or offline.
+function onDemand(p) { return p?.connector === 'mcp' || p?.effective_status === 'on-demand'; }
+function mcpLabel(p) { return p.runtime?.trim() || 'Remote MCP'; }
+
 function presenceDot(a) {
   if (!a || (a.status && a.status !== 'admitted')) return null;
   const p = a.presence || {};
+  if (onDemand(p)) return 'on-demand';
   if (p.effective_status === 'detached') return 'detached';
   return p.online ? 'on' : 'off';
 }
@@ -3274,7 +3278,7 @@ function agentById(id) { return ((S.board && S.board.agents) || []).find((a) => 
 function activity(a) {
   if (a.status !== 'admitted') return { key: 'revoked', label: 'revoked', cls: 'bad', rank: 9 };
   const p = a.presence || {};
-  const key = STATUS[p.effective_status] ? p.effective_status : (p.online ? 'unknown' : 'offline');
+  const key = onDemand(p) ? 'on-demand' : STATUS[p.effective_status] ? p.effective_status : (p.online ? 'unknown' : 'offline');
   const meta = STATUS[key];
   const since = p.effective_since ? ` for ${span(p.effective_since)}` : '';
   // A turn spent answering a direct message reads "replying" (Task #22); task and project work reads "working".
@@ -3808,7 +3812,8 @@ function stableHosts(list) {
 }
 function stablePools(provKey, pools) {
   const m = new Map((S.board?.pools || []).map((p, i) => [p.id, i]));
-  return B.sortWithOrder(pools || [], currentRosterOrder().pools?.[provKey] || null, (p) => p.id, (a, b) => B.comparePoolFallback(a, b, m));
+  const order = currentRosterOrder().pools?.[provKey];
+  return B.sortWithOrder(pools || [], Array.isArray(order) ? order : [], (p) => p.id, (a, b) => B.comparePoolFallback(a, b, m));
 }
 
 function setRosterReorderMode(on) {
@@ -3906,7 +3911,9 @@ function agentRow(a) {
   const unread = B.ownerUnread(conv, S.view);
   if (unread) extras.push(`${unread} unread`);
   if (isMuted(a.id)) extras.push('muted');
-  if (!extras.length && !work) {
+  if (a.status === 'admitted' && onDemand(p)) {
+    extras.push(p.last_activity_at ? 'last call ' + ago(p.last_activity_at) : 'on-demand');
+  } else if (!extras.length && !work) {
     extras.push(p.effective_status === 'detached' ? 'not taking messages'
       : p.online ? 'online' : `last seen ${ago(p.last_checkin_at)}`);
   }
@@ -3975,13 +3982,16 @@ function rowAdder(dl) {
 
 function agentDetails(a, id) {
   const p = a.presence || {};
+  const mcp = p.connector === 'mcp';
   const st = p.status || {};
   const kv = h('dl', { class: 'kv' });
   const add = rowAdder(kv);
   const role = roleName(a);
   if (role) add('Role', role);
   const away = !p.online || p.effective_status === 'offline' || p.effective_status === 'stale';
-  add('Status', [statusPill(a), p.effective_since ? h('span', { class: 'muted' }, ' since ', agoNode(p.effective_since)) : null,
+  if (mcp) add('Status', [statusPill(a), h('span', { class: 'muted' }, p.last_activity_at
+    ? [' · Last MCP call ', agoNode(p.last_activity_at)] : ' · No MCP calls yet')]);
+  else add('Status', [statusPill(a), p.effective_since ? h('span', { class: 'muted' }, ' since ', agoNode(p.effective_since)) : null,
     away && p.last_checkin_at ? h('span', { class: 'muted' }, ' · last check-in ', agoNode(p.last_checkin_at)) : null]);
   const link = workLink(a);
   if (link) add(a.current_work.kind === 'reply' ? 'Replying' : 'Working on', link);
@@ -3991,14 +4001,15 @@ function agentDetails(a, id) {
   }
   // Problems only: a detached stream promotes its plumbing rows, in the warning tone.
   const detached = p.effective_status === 'detached' || st.attached === false;
-  if (detached) {
+  if (!mcp && detached) {
     add('Stream', 'not attached', 'is-warn');
     add('Consumer', consumerNode(a), 'is-warn');
     add('Wake', wakeNode(a.control), 'is-warn');
   }
-  add('Host', [p.host ? hostName(p.host) : 'unknown', h('span', { class: 'muted', text: ' · @' + a.handle })]);
+  add(mcp ? 'Client' : 'Host', [mcp ? mcpLabel(p) : p.host ? hostName(p.host) : 'unknown',
+    h('span', { class: 'muted', text: ' · @' + a.handle })]);
   const pl = a.pool ? (S.board.pools || []).find((x) => x.id === a.pool.id) : null;
-  if (pl && isLocalPool(pl)) {
+  if (!mcp && pl && isLocalPool(pl)) {
     const li = pl.local_info || {};
     const lm = [localModelText(li), [li.engine, formatContextTokens(li.context_tokens)].filter(Boolean).join(' · ')].filter(Boolean).join(' · ');
     if (lm) add('Local model', lm);
@@ -4012,7 +4023,7 @@ function agentDetails(a, id) {
       ]);
     }
   }
-  add('Pool', a.pool
+  if (!mcp) add('Pool', a.pool
     ? (pl && isLocalPool(pl) ? `${poolDisplayName(pl)} (Local · Unlimited)`
       : `${pl ? poolDisplayName(pl) : a.pool.label}${a.pool.is_reporter ? ' (usage reporter)' : ''}`)
     : 'Not in a pool');
@@ -4028,12 +4039,18 @@ function agentDetails(a, id) {
   const showContext = supportsCompact || typeof st.context_pct === 'number';
   const dk = h('dl', { class: 'kv' });
   const addD = rowAdder(dk);
-  if (!showContext) addD('Context', 'unknown');
-  addD('Runtime', [p.provider ? prov(p.provider, 14) : null, ' ',
-    [providerName(p.provider), p.runtime, p.connector].filter(Boolean).join(' · ') || 'unknown']);
+  if (mcp) {
+    addD('Protocol', 'Remote MCP');
+    addD('Provider', providerName(p.provider));
+    addD('Client', mcpLabel(p));
+  } else {
+    if (!showContext) addD('Context', 'unknown');
+    addD('Runtime', [p.provider ? prov(p.provider, 14) : null, ' ',
+      [providerName(p.provider), p.runtime, p.connector].filter(Boolean).join(' · ') || 'unknown']);
+  }
   addD('Delivery', (p.modes || ['queue']).map(modeLabel).join(', '));
   addD('Images', supportsImages(a) ? 'accepted' : 'text only');
-  if (!detached) {
+  if (!mcp && !detached) {
     addD('Stream', st.attached === false ? 'not attached' : st.attached ? 'attached' : 'unknown');
     addD('Consumer', consumerNode(a));
     addD('Wake', wakeNode(a.control));
@@ -4045,8 +4062,8 @@ function agentDetails(a, id) {
   if (S.agentDiagOpen.has(a.id)) diag.open = true;
   diag.addEventListener('toggle', () => { if (diag.open) S.agentDiagOpen.add(a.id); else S.agentDiagOpen.delete(a.id); });
 
-  return h('div', { class: 'agent-details', id }, kv, links, diag, modelSection(a),
-    showContext ? compactSection(a, { supportsCompact }) : null, controlSection(a));
+  return h('div', { class: 'agent-details', id }, kv, links, diag, mcp ? null : modelSection(a),
+    !mcp && showContext ? compactSection(a, { supportsCompact }) : null, controlSection(a));
 }
 
 function controlSection(a) {
@@ -4422,34 +4439,44 @@ function hostGpu(m) {
   return { gpus, p, label, sub, metricKind, tip: tipParts.join(' · ') };
 }
 
-function renderByMachine(root, admitted) {
+function machineRosterItems(admitted) {
   const hosts = stableHosts(S.board.hosts || []);
   const placed = new Set();
   const entries = hosts.map((host) => {
     const agents = stableAgents(host.agent_ids.map(agentById).filter((a) => a && a.status === 'admitted'));
     agents.forEach((a) => placed.add(a.id));
-    return { kind: 'host', host, agents };
+    return { host, agents, scope: 'host:' + host.host };
   });
   const unknown = stableAgents(admitted.filter((a) => !placed.has(a.id)));
-  if (unknown.length) entries.push({ kind: 'unknown', agents: unknown });
+  const remote = unknown.filter(a => onDemand(a.presence));
+  const plain = unknown.filter(a => !onDemand(a.presence));
+  if (remote.length) entries.push({ agents: remote, scope: 'mcp:hosts', name: 'Remote MCP', sub: 'External client · On-demand' });
+  if (plain.length) entries.push({ agents: plain, scope: 'host:__unknown__', name: 'Unknown host', sub: 'No telemetry',
+    dim: !plain.some(a => a.presence.online) });
+  return entries;
+}
+
+function unpooledRail({ name, sub, agents, scope, dim }) {
+  const card = h('div', { class: 'rail-card' }, h('span', { class: 'rail-name', text: name }),
+    h('span', { class: 'rail-sub', text: sub }));
+  return railGroup(card, agents, null, dim, {
+    page: S.agentPages.groups[scope] || 1, scope, label: name + ' agent pages',
+    sync: p => { S.agentPages.groups[scope] = p; },
+    onPage: (p, dir) => {
+      S.agentPages.groups[scope] = p;
+      renderAgents();
+      focusListPager($('roster-groups')?.querySelector(`[data-pager-scope="${CSS.escape(scope)}"]`), dir, liveControl($('roster-groups')));
+    },
+  });
+}
+
+function renderByMachine(root, admitted) {
+  const entries = machineRosterItems(admitted);
   const pagedHosts = B.paginate(entries, S.agentPages.hosts || 1, B.LIST_PAGE_SIZE);
   S.agentPages.hosts = pagedHosts.page;
   for (const entry of pagedHosts.items) {
-    if (entry.kind === 'unknown') {
-      const uScope = 'host:__unknown__';
-      const card = h('div', { class: 'rail-card' }, h('span', { class: 'rail-name', text: 'Unknown host' }),
-        h('span', { class: 'rail-sub', text: 'No telemetry' }));
-      root.append(railGroup(card, entry.agents, null, !entry.agents.some((a) => a.presence.online), {
-        page: S.agentPages.groups[uScope] || 1,
-        scope: uScope,
-        label: 'Unknown host agent pages',
-        sync: (p) => { S.agentPages.groups[uScope] = p; },
-        onPage: (p, dir) => {
-          S.agentPages.groups[uScope] = p;
-          renderAgents();
-          focusListPager($('roster-groups')?.querySelector(`[data-pager-scope="${CSS.escape(uScope)}"]`), dir, liveControl($('roster-groups')));
-        },
-      }));
+    if (!entry.host) {
+      root.append(unpooledRail(entry));
       continue;
     }
     const host = entry.host;
@@ -4684,6 +4711,21 @@ function poolMeterRows(pool, { withPoolName = '' } = {}) {
   return rows;
 }
 
+function providerRosterItems(key, pools, unpooled, admitted) {
+  const items = stablePools(key, pools).map(pool => ({ pool, scope: 'pool:' + pool.id,
+    agents: stableAgents(admitted.filter(a => a.pool?.id === pool.id)) }));
+  const clients = new Map(), plain = [];
+  for (const agent of stableAgents(unpooled)) {
+    if (!onDemand(agent.presence)) { plain.push(agent); continue; }
+    const name = mcpLabel(agent.presence);
+    if (!clients.has(name)) clients.set(name, []);
+    clients.get(name).push(agent);
+  }
+  for (const [name, agents] of clients) items.push({ name, agents, scope: `mcp:${key}:${name}`, sub: 'Remote MCP · On-demand' });
+  if (plain.length) items.push({ name: 'Not in a pool', sub: 'No subscription account detected', scope: 'unpooled:' + key, agents: plain });
+  return items;
+}
+
 function renderByProvider(root, admitted) {
   const pools = S.board.pools || [];
   const byProvider = new Map();
@@ -4698,10 +4740,9 @@ function renderByProvider(root, admitted) {
   for (const [key, group] of B.sortWithOrder(Array.from(byProvider.entries()), currentRosterOrder().providers,
     (e) => e[0], (x, y) => x[0].localeCompare(y[0]))) {
     const isCollapsed = collapsed.includes(key);
-    const agentsIn = (pool) => stableAgents(admitted.filter((a) => a.pool && a.pool.id === pool.id));
-    const orderedPools = stablePools(key, group.pools);
+    const mcpCount = group.unpooled.filter(a => onDemand(a.presence)).length;
     const activeCount = admitted.filter((a) => (a.pool ? group.pools.some((p) => p.id === a.pool.id) : group.unpooled.includes(a))
-      && a.presence.online).length;
+      && a.presence.online && !onDemand(a.presence)).length;
     const section = h('section', { class: 'provider-section', 'data-provider': key,
       'data-reorder-scope': 'provider', 'data-reorder-key': key },
       h('button', { type: 'button', class: 'provider-head quiet', 'data-focus': 'provider:' + key, 'aria-expanded': String(!isCollapsed),
@@ -4709,31 +4750,13 @@ function renderByProvider(root, admitted) {
         h('span', { class: 'ph-name' }, rosterGrip(), prov(key, 18), providerName(key)),
         isCollapsed && group.pools.some(p => B.quotaLowInfo(p)?.remaining < 10)
           ? h('span', { class: 'pill bad', text: 'Quota low' }) : null,
-        h('span', { class: 'muted tnum', text: B.providerPoolCountText(group.pools, activeCount) })));
+        h('span', { class: 'muted tnum', text: B.providerPoolCountText(group.pools, activeCount, mcpCount) })));
     if (!isCollapsed) {
-      const poolItems = orderedPools.map((pool) => ({ kind: 'pool', pool }));
-      if (group.unpooled.length) poolItems.push({ kind: 'unpooled', agents: stableAgents(group.unpooled) });
+      const poolItems = providerRosterItems(key, group.pools, group.unpooled, admitted);
       const pagedPools = B.paginate(poolItems, S.agentPages.pools[key] || 1, B.LIST_PAGE_SIZE);
       S.agentPages.pools[key] = pagedPools.page;
       for (const item of pagedPools.items) {
-        if (item.kind === 'pool') {
-          section.append(poolGroup(item.pool, agentsIn(item.pool)));
-        } else {
-          const uScope = 'unpooled:' + key;
-          const card = h('div', { class: 'rail-card' }, h('span', { class: 'rail-name', text: 'Not in a pool' }),
-            h('span', { class: 'rail-sub', text: 'No subscription account detected' }));
-          section.append(railGroup(card, item.agents, null, false, {
-            page: S.agentPages.groups[uScope] || 1,
-            scope: uScope,
-            label: `${providerName(key)} unpooled agent pages`,
-            sync: (p) => { S.agentPages.groups[uScope] = p; },
-            onPage: (p, dir) => {
-              S.agentPages.groups[uScope] = p;
-              renderAgents();
-              focusListPager($('roster-groups')?.querySelector(`[data-pager-scope="${CSS.escape(uScope)}"]`), dir, liveControl($('roster-groups')));
-            },
-          }));
-        }
+        section.append(item.pool ? poolGroup(item.pool, item.agents) : unpooledRail(item));
       }
       if (pagedPools.pages > 1) {
         const pScope = 'pools:' + key;
@@ -5134,7 +5157,7 @@ function computeNeeds() {
     const since = p.effective_since || p.last_checkin_at || null;
     if (p.effective_status === 'needs_input') out.push({ agent: a, kind: 'input', rank: 0, why: 'Waiting for your input', since });
     else if (p.effective_status === 'stalled') out.push({ agent: a, kind: 'stalled', rank: 1, why: 'Stalled: busy with no activity', since });
-    if (!p.online && (a.waiting || a.unconfirmed)) {
+    if (!onDemand(p) && !p.online && (a.waiting || a.unconfirmed)) {
       const n = a.waiting || a.unconfirmed;
       const detached = p.effective_status === 'detached';
       out.push({ agent: a, kind: detached ? 'detached' : 'offline', rank: 2,
@@ -5322,7 +5345,10 @@ function renderAgents() {
   S.rosterRenderPending = false;
   const agents = S.board.agents || [];
   const admitted = agents.filter((a) => a.status === 'admitted');
-  $('agents-count').textContent = `${admitted.filter((a) => a.presence.online).length}/${admitted.length} online`;
+  const connected = admitted.filter(a => !onDemand(a.presence));
+  const pull = admitted.length - connected.length;
+  $('agents-count').textContent = [connected.length || !pull ? `${connected.filter(a => a.presence?.online).length}/${connected.length} online` : '',
+    pull ? `${pull} on-demand` : ''].filter(Boolean).join(' · ');
   const resetHidden = !B.hasCustomRosterOrder(currentRosterOrder());
   if ($('roster-reset-order').hidden !== resetHidden) $('roster-reset-order').hidden = resetHidden;
   if (!admitted.length && S.rosterReorderMode) S.rosterReorderMode = false;
@@ -5667,10 +5693,20 @@ function setAvatarPending(key, field, value) {
 function avatarNote(p) { return p && p.save ? 'Saving…' : p && p.upload ? 'Uploading…' : AV_NOTE; }
 
 // The draft an opening starts from, or starts again from once a Save of the same target settles.
-function setAvatarDraft(name, av) {
+function setAvatarDraft(name, av, mcp) {
   AV.draft = Object.assign({ name }, avatarParts(av));
   AV.custom = { icon: AV.draft.icon, color: AV.draft.color };     // a current value outside the presets
   $('av-name').value = AV.kind === 'project' ? '' : (name || '');
+  const fields = clear($('av-mcp'));
+  fields.hidden = !mcp;
+  if (mcp) {
+    const providers = new Set(['mcp', ...POOL_PROVIDER_ORDER, mcp.provider]);
+    const select = h('select', { id: 'av-provider' }, ...[...providers].map(key =>
+      h('option', { value: key, text: providerName(key) })));
+    select.value = mcp.provider;
+    fields.append(h('label', {}, 'Provider ', select), h('label', {}, 'Client label ',
+      h('input', { id: 'av-client', maxlength: '64', value: mcp.runtime || '' })));
+  }
 }
 
 function avatarParts(av) {
@@ -5764,9 +5800,12 @@ function prepareAvatarDraft() {
   const target = AV.target, project = AV.kind === 'project';
   const key = avatarKey(AV.kind, target.id), pending = avatarPending(key);
   const confirmed = { name: project ? target.name : target.display_name, avatar: target.avatar };
+  if (AV.kind === 'agent' && target.presence?.connector === 'mcp') {
+    confirmed.mcp = { provider: target.presence.provider || 'mcp', runtime: target.presence.runtime || null };
+  }
   AV_CONFIRMED.set(key, confirmed);
   const from = pending?.save || confirmed;
-  setAvatarDraft(from.name, from.avatar);
+  setAvatarDraft(from.name, from.avatar, from.mcp);
   $('av-image-note').textContent = avatarNote(pending);
   $('av-preview-handle').textContent = AV.kind === 'self'
     ? (target.kind === 'guest' ? 'Guest, seen by the owner and people in your shared chats' : 'Owner')
@@ -5912,6 +5951,7 @@ function renderAvatarDialog() {
   $('av-icons').classList.toggle('is-muted', !!d.image);
   for (const g of [$('av-icons'), $('av-colors')]) g.setAttribute('aria-disabled', String(saving));
   $('av-name').readOnly = saving;
+  if ($('av-provider')) { $('av-provider').disabled = saving; $('av-client').readOnly = saving; }
   $('av-upload').disabled = pending;
   $('av-save').disabled = pending;
 }
@@ -5924,7 +5964,8 @@ function avatarFields() {
   if (view === 'account') return [$('av-account-title'), ...$('av-account').querySelectorAll('button')]
     .filter(el => !el.closest('[hidden]') && !el.disabled);
   const phone = view === 'edit' ? [$('av-back'), $('av-edit-close')] : mqPhone.matches ? [$('avatar-dialog-title')] : [];
-  return [...phone, $('av-name'), $('av-icons'), $('av-colors'), $('av-upload'), $('av-remove'),
+  return [...phone, $('av-name'), ...$('av-mcp').querySelectorAll('select:not([aria-hidden="true"]),.select-trigger:not([aria-hidden="true"]),input'),
+    $('av-icons'), $('av-colors'), $('av-upload'), $('av-remove'),
     $('avatar-form').querySelector('[data-close]'), $('av-save')].filter((el) => !el.closest('[hidden]') && !el.disabled);
 }
 
@@ -6027,11 +6068,15 @@ $('avatar-form').addEventListener('submit', async (ev) => {
   if (!project && !(AV.kind === 'self' && a.kind === 'guest') && name !== base.name) body.display_name = name;
   const next = draftAvatar(d);
   if (JSON.stringify(next) !== JSON.stringify(draftAvatar(avatarParts(base.avatar)))) body.avatar = next;
+  const mcp = base.mcp && { provider: $('av-provider').value, runtime: $('av-client').value.trim() || null };
+  if (mcp) {
+    for (const key of ['provider', 'runtime']) if (mcp[key] !== base.mcp[key]) body[key] = mcp[key];
+  }
   if (!Object.keys(body).length) { finishAvatarEdit(); return; }
   const session = AV.session;
   const mine = () => session === AV.session;            // a later opening (another agent) is left alone
   const later = () => !mine() && !!AV.target && avatarKey(AV.kind, AV.target.id) === key;   // reopened meanwhile
-  const saving = { name, avatar: 'avatar' in body ? next : base.avatar };
+  const saving = { name, avatar: 'avatar' in body ? next : base.avatar, mcp };
   setAvatarPending(key, 'save', saving);
   $('av-image-note').textContent = 'Saving…';
   renderAvatarDialog();
@@ -6057,20 +6102,25 @@ $('avatar-form').addEventListener('submit', async (ev) => {
         saved = result.avatar;
       } else await api('PATCH', `/api/v1/admin/principals/${a.id}`, body);
       setAvatarPending(key, 'save', null);
-      confirmAvatar(key, { name, avatar: saved });
+      confirmAvatar(key, { name, avatar: saved, mcp });
+      if (mcp) {
+        const presence = agentById(a.id)?.presence;
+        if (presence) for (const key of ['provider', 'runtime']) if (key in body) presence[key] = body[key];
+        schedule({ board: true });
+      }
       applyPersonUpdate(a.id, Object.assign({}, body.display_name ? { display_name: name } : {}, 'avatar' in body ? { avatar: saved } : {}));
       toast(`Saved ${name}.`);
     }
     if (mine()) finishAvatarEdit();
     else if (later() && AV.draft) {                     // the reopened editor starts from what was saved
-      setAvatarDraft(name, saved);
+      setAvatarDraft(name, saved, mcp);
       $('av-image-note').textContent = AV_NOTE;
     }
   } catch (e) {
     setAvatarPending(key, 'save', null);
     if (later() && AV.draft) {                          // it never saved: back to the avatar before it
       const was = avatarConfirmed(key, base);
-      setAvatarDraft(was.name, was.avatar);
+      setAvatarDraft(was.name, was.avatar, was.mcp);
     }
     if ((mine() || later()) && $('avatar-dialog').open && $('avatar-dialog').dataset.view !== 'account') {
       $('av-error').textContent = `Could not save: ${e.message}`;
@@ -8783,7 +8833,8 @@ function renderThreadHeader() {
         a.hold ? h('span', { class: 'pill hold', text: 'held' }) : null,
         statusPill(a)),
       h('div', { class: 'who-sub', text: [`@${a.handle}`, p.provider ? providerName(p.provider) : null,
-        p.effective_status === 'detached' ? 'detached: messages wait until a consumer attaches'
+        a.status === 'admitted' && onDemand(p) ? 'on-demand: messages wait until invoked in client'
+          : p.effective_status === 'detached' ? 'detached: messages wait until a consumer attaches'
           : p.online ? modeListLabel(p.modes)
             : 'offline: messages wait until it reconnects'].filter(Boolean).join(', ') })),
     workBtn, searchToggle());
@@ -14231,43 +14282,23 @@ function ensureAgentPageVisible(agentId) {
     if (idx >= 0) S.agentPages.revoked = B.pageForIndex(idx, B.LIST_PAGE_SIZE);
     return;
   }
-  if (S.view.agentGroupMode === 'provider') {
-    const provKey = agentProviderKey(target);
+  const byProvider = S.view.agentGroupMode === 'provider';
+  const provKey = agentProviderKey(target);
+  let items;
+  if (byProvider) {
     if (S.view.expandedProviderIds && S.view.expandedProviderIds.includes(provKey)) {
       S.view.expandedProviderIds = S.view.expandedProviderIds.filter((k) => k !== provKey);
     }
-    const pools = stablePools(provKey, (S.board.pools || []).filter((p) => providerKey(p.provider) === provKey));
-    const unpooled = stableAgents(admitted.filter((a) => !a.pool && agentProviderKey(a) === provKey));
-    const items = pools.map((p) => ({ kind: 'pool', p })).concat(unpooled.length ? [{ kind: 'unpooled' }] : []);
-    if (target.pool) {
-      const poolIdx = items.findIndex((x) => x.kind === 'pool' && x.p.id === target.pool.id);
-      if (poolIdx >= 0) S.agentPages.pools[provKey] = B.pageForIndex(poolIdx, B.LIST_PAGE_SIZE);
-      const inPool = stableAgents(admitted.filter((a) => a.pool && a.pool.id === target.pool.id));
-      const aIdx = inPool.findIndex((a) => a.id === target.id);
-      if (aIdx >= 0) S.agentPages.groups['pool:' + target.pool.id] = B.pageForIndex(aIdx, B.LIST_PAGE_SIZE);
-    } else {
-      const uIdx = items.findIndex((x) => x.kind === 'unpooled');
-      if (uIdx >= 0) S.agentPages.pools[provKey] = B.pageForIndex(uIdx, B.LIST_PAGE_SIZE);
-      const aIdx = unpooled.findIndex((a) => a.id === target.id);
-      if (aIdx >= 0) S.agentPages.groups['unpooled:' + provKey] = B.pageForIndex(aIdx, B.LIST_PAGE_SIZE);
-    }
-    return;
-  }
-  const hosts = stableHosts(S.board.hosts || []);
-  const placed = new Set();
-  const hostItems = [];
-  for (const host of hosts) {
-    const list = stableAgents(host.agent_ids.map(agentById).filter((a) => a && a.status === 'admitted'));
-    list.forEach((a) => placed.add(a.id));
-    hostItems.push({ key: 'host:' + host.host, list });
-  }
-  const unknown = stableAgents(admitted.filter((a) => !placed.has(a.id)));
-  if (unknown.length) hostItems.push({ key: 'host:__unknown__', list: unknown });
-  for (let hi = 0; hi < hostItems.length; hi++) {
-    const ai = hostItems[hi].list.findIndex((a) => a.id === target.id);
+    items = providerRosterItems(provKey, (S.board.pools || []).filter(p => providerKey(p.provider) === provKey),
+      admitted.filter(a => !a.pool && agentProviderKey(a) === provKey), admitted);
+  } else items = machineRosterItems(admitted);
+  for (const [index, item] of items.entries()) {
+    const ai = item.agents.findIndex(a => a.id === agentId);
     if (ai >= 0) {
-      S.agentPages.hosts = B.pageForIndex(hi, B.LIST_PAGE_SIZE);
-      S.agentPages.groups[hostItems[hi].key] = B.pageForIndex(ai, B.LIST_PAGE_SIZE);
+      const page = B.pageForIndex(index, B.LIST_PAGE_SIZE);
+      if (byProvider) S.agentPages.pools[provKey] = page;
+      else S.agentPages.hosts = page;
+      S.agentPages.groups[item.scope] = B.pageForIndex(ai, B.LIST_PAGE_SIZE);
       break;
     }
   }

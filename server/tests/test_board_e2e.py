@@ -7279,6 +7279,69 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_remote_mcp_roster_details_and_profile_edit(self):
+    board = self.board
+
+    def remote(handle, provider, label):
+      seat = board.join(handle, handle, '', provider, checkin=False)
+      with board.app.db.tx() as db:
+        db.execute("UPDATE presence SET connector='mcp',host=NULL,runtime=?,online=0,derived_status='on-demand',"
+                   "last_checkin_at=NULL,last_activity_at=NULL WHERE principal_id=?", (label, seat.pid))
+      return seat
+
+    seat = remote('remote-seat', 'deepseek', 'Example client')
+    partner = remote('remote-peer', 'deepseek', 'Example client')
+    legacy = remote('remote-legacy', 'mcp', None)
+    ordinary = board.join('local-seat', 'Local seat', '', 'deepseek', checkin=False)
+    pid = seat.pid
+    board.owner.call('POST', '/api/v1/messages', {'to': seat.handle, 'body': 'Queued for next call'})
+    for width, height in [(1440, 900), (390, 844)]:
+      with self.subTest(width=width):
+        board.owner.call('PATCH', f'/api/v1/admin/principals/{pid}', {'provider': 'deepseek', 'runtime': 'Example client'})
+        c = Chrome().open_page(width, height, mobile=width < 600)
+        try:
+          qa_shots._start(c, self.proxy.base)
+          c.eval(f"""window.showSeat = () => openRosterAgent({pid});
+            window.seatRow = () => document.querySelector('.agent[data-agent-id="{pid}"]');
+            window.rail = () => seatRow()?.closest('.rail-group'); __qa.group('machine'); showSeat()""")
+          c.wait_for("rail()?.querySelector('.rail-sub')?.textContent === 'External client · On-demand'")
+          self.assertEqual(c.eval("rail().querySelector('.rail-name').textContent"), 'Remote MCP')
+          c.eval("__qa.group('provider'); showSeat()")
+          c.wait_for("rail()?.querySelector('.rail-name')?.textContent === 'Example client'")
+          self.assertEqual(c.eval("rail().closest('.provider-section').dataset.provider"), 'deepseek')
+          self.assertEqual(c.eval("rail().querySelector('.rail-sub').textContent"), 'Remote MCP · On-demand')
+          self.assertFalse(c.eval("rail().classList.contains('is-offline')"))
+          self.assertIn('2 MCP', c.eval("rail().closest('.provider-section').querySelector('.provider-head').textContent"))
+          self.assertTrue(c.eval(f"!!rail().querySelector('.agent[data-agent-id=\"{partner.pid}\"]')"))
+          self.assertEqual(c.eval(f"document.querySelector('.agent[data-agent-id=\"{ordinary.pid}\"]').closest('.rail-group')"
+                                  ".querySelector('.rail-name').textContent"), 'Not in a pool')
+          self.assertEqual(c.eval(f"document.querySelector('.agent[data-agent-id=\"{legacy.pid}\"]').closest('.rail-group')"
+                                  ".querySelector('.rail-name').textContent"), 'Remote MCP')
+          self.assertIn('3 on-demand', c.eval("document.getElementById('agents-count').textContent"))
+          self.assertTrue(c.eval("!!seatRow().querySelector('.avatar-status.is-on-demand') && !!seatRow().querySelector('.pill.on-demand')"))
+          self.assertFalse(c.eval(f"computeNeeds().some(n => n.agent.id === {pid} && n.kinds.includes('offline'))"))
+          self.assertEqual(c.eval("[...seatRow().querySelectorAll('.agent-diag dt')].map(el => el.textContent)"),
+                           ['Protocol', 'Provider', 'Client', 'Delivery', 'Images', 'Address'])
+          self.assertFalse(c.eval("!!seatRow().querySelector('.model-ctl:not(.control-ctl)')"))
+          for expected in ['Queue', 'Memory & diary', 'Hold delivery', 'Revoke']:
+            self.assertIn(expected, c.eval("seatRow().textContent"))
+          if width == 1440:
+            self.assertIn('No MCP calls yet', c.eval("seatRow().textContent"))
+          board.app.touch_mcp_presence(pid)
+          c.wait_for("seatRow()?.textContent.includes('Last MCP call') && seatRow()?.querySelector('.agent-extra').textContent.includes('last call')")
+          c.eval("seatRow().querySelector('[data-act=edit-avatar]').click()")
+          c.wait_for("document.querySelector('#avatar-dialog[open] #av-client')?.value === 'Example client'")
+          c.eval("document.querySelector('#av-provider').value = 'xai'; document.querySelector('#av-client').value = 'Alternate client'; "
+                 "document.querySelector('#av-save').click()")
+          c.wait_for("!document.querySelector('#avatar-dialog[open]') && rail()?.closest('.provider-section').dataset.provider === 'xai'")
+          self.assertEqual(c.eval("rail().querySelector('.rail-name').textContent"), 'Alternate client')
+          self.assertEqual(board.app.presence_view(pid)['runtime'], 'Alternate client')
+          c.eval(f"openWith(agentById({pid}))")
+          c.wait_for("document.querySelector('#conv-header .who-sub')?.textContent.includes('on-demand: messages wait until invoked in client')")
+          self.assertEqual(c.console_problems(), [])
+        finally:
+          c.close()
+
   def test_quota_alert_queue_recovery_and_provider_rail(self):
     board = self.board
     pools = board.owner.call('GET', '/api/v1/board')['pools']

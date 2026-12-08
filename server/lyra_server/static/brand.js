@@ -32,19 +32,20 @@
                   muse: 'meta', 'meta-ai': 'meta', metaai: 'meta',
                   kimi: 'moonshot', moonshotai: 'moonshot', grok: 'xai',
                   'qwen-code': 'qwen', qwen4: 'qwen', tongyi: 'qwen', 'alibaba-qwen': 'qwen' };
-  var NAMES = { mistral: 'Mistral', lyra: 'Lyra', other: 'Other' };
+  var NAMES = { mistral: 'Mistral', lyra: 'Lyra', mcp: 'Remote MCP', other: 'Other' };
   // Fallback for providers without a mark: a neutral hexagon with a core.
   var FALLBACK = 'M12 2.5l8.25 4.75v9.5L12 21.5l-8.25-4.75v-9.5L12 2.5zm0 6.25a3.25 3.25 0 100 6.5 3.25 3.25 0 000-6.5z';
 
   function key(name) {
     var k = String(name || '').trim().toLowerCase();
-    return MARKS[k] ? k : (ALIASES[k] || k || 'other');
+    if (Object.hasOwn(MARKS, k)) return k;
+    return Object.hasOwn(ALIASES, k) ? ALIASES[k] : k || 'other';
   }
 
   function providerName(name) {
     var k = key(name);
-    if (MARKS[k]) return MARKS[k].name;
-    if (NAMES[k]) return NAMES[k];
+    if (Object.hasOwn(MARKS, k)) return MARKS[k].name;
+    if (Object.hasOwn(NAMES, k)) return NAMES[k];
     var s = String(name || 'Other');
     return s.charAt(0).toUpperCase() + s.slice(1);
   }
@@ -79,7 +80,7 @@
     var o = options || {};
     var doc = o.document || root.document;
     var k = key(name);
-    var mark = MARKS[k];
+    var mark = Object.hasOwn(MARKS, k) && MARKS[k];
     var wrap = doc.createElement('span');
     wrap.className = 'prov prov-' + (mark ? k : 'other');
     var el = svg(doc, '0 0 24 24', size || 16);

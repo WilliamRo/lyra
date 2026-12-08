@@ -17,10 +17,32 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from . import __version__, security
 from .db import dumps, loads
 from .events import ApiError
-from .registry import HANDLE_RE, RESERVED_HANDLES, clean_capabilities, _clip
+from .registry import HANDLE_RE, RESERVED_HANDLES, clean_capabilities, clean_mcp_runtime, _clip
 
 
 MCP_PROTOCOL_VERSION = '2025-06-18'
+MCP_PROVIDERS = {
+  'openai': ('OpenAI', ('chatgpt.com', 'openai.com'), ('chatgpt', 'openai')),
+  'anthropic': ('Anthropic', ('claude.ai', 'anthropic.com'), ('claude', 'anthropic')),
+  'xai': ('xAI', ('grok.com', 'x.ai'), ('grok', 'xai')),
+  'google': ('Google', ('google.com',), ('gemini', 'google')),
+  'meta': ('Meta', ('meta.ai', 'meta.com'), ('meta',)),
+  'moonshot': ('Moonshot AI', ('moonshot.ai', 'moonshot.cn', 'kimi.com'), ('moonshot', 'kimi')),
+  'deepseek': ('DeepSeek', ('deepseek.com',), ('deepseek',)),
+  'qwen': ('Qwen', ('qwen.ai',), ('qwen',)),
+  'mcp': ('Remote MCP', (), ()),
+}
+
+
+def _infer_mcp_provider(client_name, redirect_uri):
+  host = (urlsplit(redirect_uri).hostname or '').lower().rstrip('.')
+  for key, (_, domains, _) in MCP_PROVIDERS.items():
+    if any(host == domain or host.endswith('.' + domain) for domain in domains):
+      return key
+  words = set(re.findall('[a-z]+', client_name.lower()))
+  return next((key for key, (_, _, names) in MCP_PROVIDERS.items() if words.intersection(names)), 'mcp')
+
+
 PKCE_CHALLENGE_RE = re.compile(r'^[A-Za-z0-9_-]{43,128}$')
 PKCE_VERIFIER_RE = re.compile(r'^[A-Za-z0-9._~-]{43,128}$')
 HANDLE_SLUG_RE = re.compile(r'[^a-z0-9_-]+')
@@ -323,7 +345,7 @@ def _render_oauth_page(title, body_html):
     'h1{font-size:1.15rem;margin:0 0 .75rem}'
     'p{margin:.5rem 0;line-height:1.45;font-size:.94rem}'
     'label{display:block;font-size:.86rem;font-weight:600;margin-top:.85rem}'
-    'input{width:100%;box-sizing:border-box;padding:.55rem .65rem;margin-top:.25rem;'
+    'input,select{width:100%;box-sizing:border-box;padding:.55rem .65rem;margin-top:.25rem;'
     'border:1px solid #cbd5e1;border-radius:8px;font-size:.95rem}'
     '.row{display:flex;gap:.6rem;margin-top:1.1rem}'
     'button,a.btn{display:inline-block;padding:.55rem .95rem;border-radius:8px;border:1px solid #cbd5e1;'
@@ -599,6 +621,10 @@ class McpMixin:
 
     safe_csrf = html.escape(csrf_token)
     safe_origin = html.escape(redirect_origin)
+    provider = _infer_mcp_provider(pending['client_name'], pending['redirect_uri'])
+    options = ''.join(f'<option value="{key}"{" selected" if key == provider else ""}>{name}</option>'
+                      for key, (name, _, _) in MCP_PROVIDERS.items())
+    label = html.escape(pending['client_name'][:64])
     body = (
       f'<div class="meta"><strong>Client:</strong> {client_label}<br>'
       f'<strong>Redirect:</strong> {safe_origin}<br>'
@@ -608,6 +634,8 @@ class McpMixin:
       '<input type="hidden" name="action" value="consent">'
       f'<input type="hidden" name="csrf_token" value="{safe_csrf}">'
       f'<label>Agent display name<input type="text" name="display_name" maxlength="64" value="{client_label}"></label>'
+      f'<label>Provider<select name="provider">{options}</select></label>'
+      f'<label>Client label<input type="text" name="client_label" maxlength="64" value="{label}"></label>'
       '<label>Agent handle (optional)<input type="text" name="handle" maxlength="32" placeholder="auto-generated if blank"></label>'
       '<div class="row">'
       '<button type="submit" name="decision" value="approve" class="primary">Approve &amp; Connect</button>'
@@ -676,6 +704,13 @@ class McpMixin:
       return ('redirect', loc, csp)
 
     display_name = _clip(form.get('display_name'), 64) or _clip(pending['client_name'], 64) or 'MCP Bot'
+    provider = form.get('provider') or _infer_mcp_provider(pending['client_name'], pending['redirect_uri'])
+    if provider not in MCP_PROVIDERS:
+      return ('html', 422, _render_oauth_page('Invalid Provider', '<p>Select a listed provider.</p>'), base_csp)
+    try:
+      runtime = clean_mcp_runtime(_clip(form.get('client_label', pending['client_name']), 64))
+    except ApiError:
+      return ('html', 422, _render_oauth_page('Invalid Client Label', '<p>Remove control characters from the label.</p>'), base_csp)
     explicit_handle = (form.get('handle') or '').strip().lower()
     if explicit_handle:
       if not HANDLE_RE.match(explicit_handle) or explicit_handle in RESERVED_HANDLES:
@@ -729,8 +764,8 @@ class McpMixin:
         c.execute(
           'INSERT INTO presence(principal_id, instance_id, host, provider, runtime, connector, modes, '
           'status, capabilities, host_metrics, last_checkin_at, online, activity_state, activity_since, '
-          "last_activity_at, turn_started_at, derived_status) VALUES (?, NULL, NULL, 'mcp', NULL, 'mcp', ?, ?, ?, ?, NULL, 0, NULL, ?, NULL, NULL, 'on-demand')",
-          (pid, dumps(['queue']), dumps({}), dumps(clean_capabilities(None)), dumps({}), now),
+          "last_activity_at, turn_started_at, derived_status) VALUES (?, NULL, NULL, ?, ?, 'mcp', ?, ?, ?, ?, NULL, 0, NULL, ?, NULL, NULL, 'on-demand')",
+          (pid, provider, runtime, dumps(['queue']), dumps({}), dumps(clean_capabilities(None)), dumps({}), now),
         )
         c.execute(
           'UPDATE oauth_clients SET consented_at=COALESCE(consented_at, ?) WHERE client_id=?',

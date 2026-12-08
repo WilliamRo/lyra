@@ -27,6 +27,7 @@ for _p in (str(ROOT), str(TESTS_DIR)):
 from lyra_server import backup, config, security  # noqa: E402
 from lyra_server.core import Lyra  # noqa: E402
 from lyra_server.db import Database, SCHEMA_VERSION  # noqa: E402
+from lyra_server.mcp import _infer_mcp_provider  # noqa: E402
 from lyra_server.web import LyraHTTPServer  # noqa: E402
 from test_server import Clock, Client, PASSWORD, tmpdir  # noqa: E402
 
@@ -139,7 +140,7 @@ class McpPhase1Tests(unittest.TestCase):
     return joined['token'], joined['principal']
 
   def _dcr_to_token(self, base, app, settings, *, owner_jar=None, redirect_uri=DEFAULT_REDIRECT,
-                    client_name='ChatGPT Dot', display_name='ChatGPT Dot', handle='', state='st_1'):
+                    client_name='Example Client', display_name='Example Agent', handle='', state='st_1'):
     if owner_jar is None:
       owner_jar, _ = self._login_owner(base, settings)
     st_d, _rh_d, client = self._json_req(
@@ -439,6 +440,8 @@ class McpPhase1Tests(unittest.TestCase):
     csps_c = rh_c.get_all('Content-Security-Policy')
     self.assertEqual(len(csps_c), 1, csps_c)
     self.assertTrue(csps_c[0].endswith("form-action 'self' https://chatgpt.com"), csps_c[0])
+    self.assertIn(b'<option value="openai" selected>', raw_c)
+    self.assertIn(b'name="client_label" maxlength="64" value="', raw_c)
     csrf1 = re.search(r'name="csrf_token"\s+value="([^"]+)"', raw_c.decode('utf-8')).group(1)
 
     # Cross-session CSRF attack: owner session jar1 submits csrf1 from jar_login -> 403!
@@ -466,10 +469,16 @@ class McpPhase1Tests(unittest.TestCase):
     )
     self.assertEqual(st_rb, 403)
 
+    invalid = urllib.parse.urlencode({'action': 'consent', 'pending_id': pending_id, 'csrf_token': csrf1,
+                                      'decision': 'approve', 'provider': 'unlisted'}).encode()
+    self.assertEqual(self._http(base, 'POST', '/oauth/authorize', body=invalid, jar=jar_login,
+                                headers={'Content-Type': 'application/x-www-form-urlencoded', 'Origin': PUBLIC_URL})[0], 422)
+
     # Approve via matching Owner session -> creates ONE ordinary role=NULL seat with unreturned 32-byte client_key_hash.
     ok_form = urllib.parse.urlencode({
       'action': 'consent', 'pending_id': pending_id, 'csrf_token': csrf1,
       'display_name': 'Grok Companion', 'handle': 'grok-mcp', 'decision': 'approve',
+      'provider': 'xai', 'client_label': 'Example web client',
     }).encode('utf-8')
     st_ok, rh_ok, _ = self._http(
       base, 'POST', '/oauth/authorize',
@@ -485,6 +494,8 @@ class McpPhase1Tests(unittest.TestCase):
     self.assertTrue(csps_ok[0].endswith("form-action 'self' https://chatgpt.com"), csps_ok[0])
 
     seat = app.db.one("SELECT * FROM principals WHERE handle='grok-mcp'")
+    presence = app.presence_view(seat['id'])
+    self.assertEqual((presence['provider'], presence['runtime']), ('xai', 'Example web client'))
     self.assertEqual((seat['kind'], seat['status'], seat['role']), ('agent', 'admitted', None))
     inv_row = app.db.one('SELECT * FROM invites WHERE redeemed_principal_id=?', (seat['id'],))
     self.assertEqual(inv_row['reason'], 'oauth_mcp')
@@ -714,6 +725,8 @@ class McpPhase1Tests(unittest.TestCase):
     self.assertIsNone(app.db.one('SELECT 1 FROM oauth_auth_codes WHERE principal_id=? AND used_at IS NULL', (seat4['id'],)))
     self.assertIsNone(app.db.one('SELECT 1 FROM oauth_refresh_tokens WHERE principal_id=? AND revoked_at IS NULL', (seat4['id'],)))
     pv4 = app.presence_view(seat4['id'])
+    app.touch_mcp_presence(seat4['id'])
+    self.assertEqual(app.presence_view(seat4['id']), pv4)
     self.assertFalse(pv4['online'])
     self.assertEqual(pv4['effective_status'], 'offline')
 
@@ -961,6 +974,58 @@ class McpPhase1Tests(unittest.TestCase):
     st_att2, _, d_att2 = self._call_tool(base, bearer, 'reply_message', {'message_id': 1, 'body': 'x', 'attachment_ids': [1]})
     self.assertEqual(d_att2['error']['code'], -32602)
 
+  def test_provider_inference_uses_callback_host_then_client_name(self):
+    for name, url, expected in (
+      ('Example', 'https://accounts.openai.com/cb', 'openai'),
+      ('ChatGPT', 'https://claude.ai/cb', 'anthropic'),
+      ('Example', 'https://auth.x.ai/cb', 'xai'),
+      ('Example Gemini Client', 'https://example.test/cb', 'google'),
+      ('Meta client', 'https://example.test/cb', 'meta'),
+      ('Kimi', 'https://example.test/cb', 'moonshot'),
+      ('DeepSeek', 'https://example.test/cb', 'deepseek'),
+      ('Qwen3', 'https://example.test/cb', 'qwen'),
+      ('Example', 'https://openai.com.example.test/claude.ai', 'mcp'),
+    ):
+      with self.subTest(name=name, url=url):
+        self.assertEqual(_infer_mcp_provider(name, url), expected)
+
+  def test_owner_and_consul_edit_only_mcp_metadata(self):
+    _, settings, _, app, base = self._boot()
+    owner, _ = self._login_owner(base, settings)
+    _, _, seat = self._dcr_to_token(base, app, settings, owner_jar=owner)
+    token, normal = self._join_agent(base, owner, PUBLIC_URL)
+    pid = seat['id']
+    admin = f'/api/v1/admin/principals/{pid}'
+    consul = f'/api/v1/consul/agents/{pid}/mcp'
+
+    def patch(path, data, bearer=None):
+      headers = {'Authorization': 'Bearer ' + bearer} if bearer else {'Origin': PUBLIC_URL}
+      st, _, result = self._json_req(base, 'PATCH', path, data, headers=headers, jar=None if bearer else owner)
+      return st, result.get('error')
+
+    self.assertEqual(patch(consul, {'provider': 'custom-lab'}, token), (403, 'consul_required'))
+    guest, _, _ = self._enroll_guest(base, owner, PUBLIC_URL)
+    self.assertEqual(self._json_req(base, 'PATCH', consul, {'runtime': 'Example'},
+                                    headers={'Origin': PUBLIC_URL}, jar=guest)[0], 403)
+    app.appoint_consul(normal['id'])
+    self.assertEqual(patch(consul, {'display_name': 'Different'}, token), (422, 'invalid_fields'))
+    for path, auth in [(admin, None), (consul, token)]:
+      with self.subTest(path=path):
+        self.assertEqual(patch(path.replace(f'/{pid}', '/' + str(normal['id'])),
+                               {'runtime': 'Example'}, auth), (422, 'mcp_only_field'))
+        self.assertEqual(patch(path, {'provider': 'custom-lab', 'runtime': ' Example desktop '}, auth), (200, None))
+        for value in ['UPPER', '', 'x/y', 'a' * 33, None]:
+          self.assertEqual(patch(path, {'provider': value}, auth), (422, 'bad_provider'))
+        for value in ['a' * 65, 'A\nB', 12]:
+          self.assertEqual(patch(path, {'provider': 'other', 'runtime': value}, auth), (422, 'bad_runtime'))
+        presence = app.presence_view(pid)
+        self.assertEqual((presence['provider'], presence['runtime']), ('custom-lab', 'Example desktop'))
+        for empty in ['', None]:
+          self.assertEqual(patch(path, {'runtime': empty}, auth), (200, None))
+          self.assertIsNone(app.presence_view(pid)['runtime'])
+    app.dismiss_consul(normal['id'])
+    self.assertEqual(patch(consul, {'provider': 'other'}, token), (403, 'consul_required'))
+
   # --- 6. 9 tools, Senator isolation, leases, waiters, honest presence ----
 
   def test_mcp_9_tools_senator_isolation_leases_waiters_and_presence(self):
@@ -980,22 +1045,29 @@ class McpPhase1Tests(unittest.TestCase):
     bb = tok_b['access_token']
     bc = tok_c['access_token']
 
-    # Fresh OAuth consent starts 'on-demand' with runtime=NULL/last_checkin_at=NULL, then moves to 'online' on /mcp call.
+    # The registered client label and callback's provider are the defaults when consent omits both fields.
     pv_c0 = app.presence_view(bot_c['id'])
     self.assertFalse(pv_c0['online'], pv_c0)
     self.assertEqual(pv_c0['effective_status'], 'on-demand', pv_c0)
-    self.assertIsNone(pv_c0['runtime'])
+    self.assertEqual((pv_c0['provider'], pv_c0['runtime']), ('openai', 'Meta C'))
+    self.assertIsNone(pv_c0['last_activity_at'])
     self.assertIsNone(pv_c0['last_checkin_at'])
     self.assertEqual(pv_c0['connector'], 'mcp')
     ev_c0 = app.db.one("SELECT payload FROM events WHERE type='presence' ORDER BY id DESC LIMIT 1")
     self.assertEqual(json.loads(ev_c0['payload'])['effective_status'], 'on-demand')
 
+    clock.advance(5 - clock() % 5)
     self.assertEqual(self._rpc(base, bc, {'jsonrpc': '2.0', 'id': 'p_c0', 'method': 'ping'})[0], 200)
     pv_c1 = app.presence_view(bot_c['id'])
-    self.assertTrue(pv_c1['online'], pv_c1)
-    self.assertEqual(pv_c1['effective_status'], 'online', pv_c1)
-    self.assertIsNone(pv_c1['runtime'])
+    self.assertFalse(pv_c1['online'], pv_c1)
+    self.assertEqual(pv_c1['effective_status'], 'on-demand', pv_c1)
+    self.assertEqual(pv_c1['last_activity_at'], clock())
     self.assertIsNone(pv_c1['last_checkin_at'])
+    latest = app.db.one("SELECT MAX(id) FROM events WHERE type='presence'")[0]
+    clock.advance(0.25)
+    self.assertEqual(self._rpc(base, bc, {'jsonrpc': '2.0', 'id': 'p_c1', 'method': 'ping'})[0], 200)
+    self.assertEqual(app.presence_view(bot_c['id'])['last_activity_at'], clock())
+    self.assertEqual(app.db.one("SELECT MAX(id) FROM events WHERE type='presence'")[0], latest)
 
     # Promote bot_a to Senator — MCP must STILL enforce zero Senator read-all!
     st_sen, _, _ = self._json_req(base, 'POST', '/api/v1/senate/senators', {'principal_id': bot_a['id']},
@@ -1186,11 +1258,8 @@ class McpPhase1Tests(unittest.TestCase):
       self.assertEqual(p_rem['remaining_waiting'], exp_rem)
       self._call_tool(base, ba, 'ack_message', {'lease_id': p_rem['messages'][0]['lease_id'], 'outcome': 'delivered'})
 
-    # Honest MCP presence: currently online, transitions to on-demand on sweep_once past TTL (never offline/detached),
-    # emits presence event, and returns to online on next /mcp call.
-    pv_online = app.presence_view(bot_a['id'])
-    self.assertTrue(pv_online['online'], pv_online)
-    self.assertEqual(pv_online['effective_status'], 'online', pv_online)
+    # Neither a long silence nor a new call changes the pull-only delivery mode.
+    last_call = app.presence_view(bot_a['id'])['last_activity_at']
 
     self._json_req(base, 'POST', '/api/v1/messages', {'to': 'dota', 'body': 'Waiting while on-demand'},
                    headers={'Origin': PUBLIC_URL}, jar=jar)
@@ -1200,21 +1269,22 @@ class McpPhase1Tests(unittest.TestCase):
     pv = app.presence_view(bot_a['id'])
     self.assertFalse(pv['online'], pv)
     self.assertEqual(pv['effective_status'], 'on-demand', pv)
-    self.assertIsNone(pv['runtime'])
+    self.assertEqual(pv['last_activity_at'], last_call)
     self.assertIsNone(pv['last_checkin_at'])
+    self.assertEqual(self._rpc(base, ba, {'jsonrpc': '2.0', 'id': 'p_re', 'method': 'ping'})[0], 200)
     pres_evs = [
       json.loads(r['payload'])
       for r in app.db.all("SELECT payload FROM events WHERE id > ? AND type='presence'", (last_ev_id,))
     ]
     self.assertTrue(
       any(e.get('id') == bot_a['id'] and e.get('online') is False and e.get('effective_status') == 'on-demand'
-          for e in pres_evs),
+          and e.get('last_activity_at') == clock() for e in pres_evs),
       pres_evs,
     )
-    self.assertEqual(self._rpc(base, ba, {'jsonrpc': '2.0', 'id': 'p_re', 'method': 'ping'})[0], 200)
     pv_back = app.presence_view(bot_a['id'])
-    self.assertTrue(pv_back['online'], pv_back)
-    self.assertEqual(pv_back['effective_status'], 'online', pv_back)
+    self.assertFalse(pv_back['online'], pv_back)
+    self.assertEqual(pv_back['effective_status'], 'on-demand', pv_back)
+    self.assertGreater(pv_back['last_activity_at'], last_call)
 
     # Clean waiting queues for bot_a and bot_b before waiter concurrency tests
     for tok_drain in (ba, bb):

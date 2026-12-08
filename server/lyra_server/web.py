@@ -672,6 +672,9 @@ def h_principal_patch(ctx, pid):
     data['avatar'] = b['avatar']
   if b.get('display_name'):
     data['display_name'] = b['display_name']
+  for key in ('provider', 'runtime'):
+    if key in b:
+      data[key] = b[key]
   return ctx.app.update_principal(int(pid), data)
 
 
@@ -704,6 +707,12 @@ def _model_pid(raw):
   if not digits or len(digits) > 19 or int(digits) >= 2**63:
     raise ApiError(404, 'no_principal', 'unknown agent')
   return int(digits)
+
+
+@route('PATCH', r'/api/v1/consul/agents/([0-9]+)/mcp', EITHER)
+def h_consul_mcp(ctx, pid):
+  return ctx.app.update_principal(_model_pid(pid), ctx.body(), mcp_only=True,
+                                  actor=ctx.principal, is_admin=ctx.is_admin)
 
 
 @route('GET', r'/api/v1/consul/agents/([0-9]+)/model-config', EITHER)
