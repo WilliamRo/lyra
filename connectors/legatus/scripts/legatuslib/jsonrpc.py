@@ -6,6 +6,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 
@@ -17,6 +18,51 @@ _LOG = logging.getLogger(__name__)
 
 
 _FRAME_YIELD_EVERY = 16
+_THREAD_ID_TOK = (
+    r'(?:\'[^\'\s]{1,80}\'|"[^"\s]{1,80}"|`[^`\s]{1,80}`'
+    r'|(?=[a-z0-9_-]*\d)[a-z0-9_-]{1,80})'
+)
+_ROLLOUT_ID_TOK = (
+    r'(?:\'[^\'\s]{1,80}\'|"[^"\s]{1,80}"|`[^`\s]{1,80}`'
+    r'|[a-z0-9][a-z0-9_-]{0,79})'
+)
+_WORD_START = r'(?<![./\\-])\b'
+_CLAUSE_START = (
+    r'(?:(?:^|(?<=[:;(\[\n]))\s*|(?:(?<=[.,!?])|(?<=\s-)|(?<=\bbecause))\s+)'
+)
+_CLAUSE_END = r'(?=$|\.(?=$|\s|[)\]])|\)(?=$|[.,;:!?](?=$|\s)))'
+_COLON_OR_END = r'(?=$|:(?=$|\s)|\.(?=$|\s|[)\]])|\)(?=$|[.,;:!?](?=$|\s)))'
+_THREAD_FAULT_RE = re.compile(
+    r'(?:'
+    + _WORD_START + r'thread_not_found' + _COLON_OR_END
+    + r'|' + _WORD_START + r'(?:no\s+rollout\s+found|rollout\s+not\s+found)\s+for\s+thread'
+    r'(?:'
+    r'[\s_-]?id(?:(?::\s*|\s+)' + _ROLLOUT_ID_TOK + r')?' + _CLAUSE_END
+    + r'|(?::\s*|\s+)' + _THREAD_ID_TOK + _CLAUSE_END
+    + r'|' + _CLAUSE_END
+    + r')'
+    + r'|' + _WORD_START + r'(?:unknown|invalid|expired|closed|corrupt(?:ed)?|no\s+such)\s+thread(?:[\s_-]?id)?'
+    r'(?:(?::\s*|\s+)' + _THREAD_ID_TOK + r')?' + _CLAUSE_END
+    + r'|' + _WORD_START + r'(?:unknown|invalid|missing|expired|closed|corrupt(?:ed)?|no\s+such)\s+thread\s+rollout'
+    + _CLAUSE_END
+    + r'|' + _CLAUSE_START +
+    r'(?:(?:the|this|that)\s+)?'
+    r'(?:(?:requested|specified|target|given|supplied|saved|resumed)\s+)?'
+    r'(?:'
+    r'thread(?:\s+' + _THREAD_ID_TOK + r')?'
+    r'\s+(?:(?:is|was|has(?:\s+been)?|already)\s+)?'
+    r'(?:(?:not\s+found|does\s+not\s+exist)' + _COLON_OR_END
+    + r'|(?:unknown|invalid|missing|expired|closed|corrupt(?:ed)?)' + _CLAUSE_END + r')'
+    + r'|thread(?:[\s_-]?id|\s+rollout)'
+    r'(?:\s+' + _THREAD_ID_TOK + r')?'
+    r'\s+(?:(?:is|was|has(?:\s+been)?|already)\s+)?'
+    r'(?:not\s+found|does\s+not\s+exist|unknown|invalid|expired|closed|corrupt(?:ed)?)' + _CLAUSE_END
+    + r'|thread\s+rollout'
+    r'(?:\s+' + _THREAD_ID_TOK + r')?'
+    r'\s+(?:(?:is|was|has(?:\s+been)?|already)\s+)?missing' + _CLAUSE_END
+    + r')'
+    + r')'
+)
 
 
 async def _frames(stream):
@@ -50,9 +96,11 @@ async def _frames(stream):
 
 
 class RpcError(Exception):
-  def __init__(self, code, *, thinking_disabled=False):
+  def __init__(self, code, *, thinking_disabled=False, thread_fault=False, structured_non_thread_fault=False):
     self.code = code
     self.thinking_disabled = bool(thinking_disabled)
+    self.thread_fault = bool(thread_fault)
+    self.structured_non_thread_fault = bool(structured_non_thread_fault)
     super().__init__('RPC error ' + str(code))
 
 
@@ -200,11 +248,36 @@ class Connection:
       err = msg['error']
       code = err.get('code') if isinstance(err, dict) else -32603
       detail = err.get('message') if isinstance(err, dict) else None
+      data = err.get('data') if isinstance(err, dict) else None
+      lower = detail.lower() if isinstance(detail, str) else ''
       thinking_disabled = (
-        code == -32602 and isinstance(detail, str)
-        and 'thinking' in detail.lower() and 'disabled' in detail.lower()
+        code == -32602 and 'thinking' in lower and 'disabled' in lower
       )
-      future.set_exception(RpcError(code, thinking_disabled=thinking_disabled))
+      data_info = data.get('codexErrorInfo') if isinstance(data, dict) else None
+      if isinstance(data_info, dict):
+        data_info = next(iter(data_info), None)
+      data_code = data.get('code') if isinstance(data, dict) else None
+      data_code_norm = data_code.strip().lower() if isinstance(data_code, str) and data_code.strip() else None
+      structured_present = (isinstance(data_info, str) and bool(data_info)) or (data_code_norm is not None)
+      structured_thread_fault = (data_info == 'threadNotFound' or data_code_norm == 'thread_not_found')
+      if code not in (-32600, -32602):
+        thread_fault = False
+        structured_non_thread_fault = False
+      elif structured_thread_fault:
+        thread_fault = True
+        structured_non_thread_fault = False
+      elif structured_present:
+        thread_fault = False
+        structured_non_thread_fault = True
+      else:
+        thread_fault = bool(_THREAD_FAULT_RE.search(lower))
+        structured_non_thread_fault = False
+      future.set_exception(RpcError(
+        code,
+        thinking_disabled=thinking_disabled,
+        thread_fault=thread_fault,
+        structured_non_thread_fault=structured_non_thread_fault,
+      ))
     else:
       self.last_response_seq = self.inbound_seq
       future.set_result(msg['result'])

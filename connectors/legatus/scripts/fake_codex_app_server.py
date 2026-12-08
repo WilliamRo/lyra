@@ -7,6 +7,7 @@ import subprocess
 
 thread = "fixture-thread"
 catalog_requests = 0
+thread_starts = 0
 sequence = 0
 prompt_turns = 0
 turn = None
@@ -50,8 +51,11 @@ for raw in sys.stdin:
     request_id, params = msg["id"], msg.get("params", {})
     def result(value):
         emit({"id": request_id, "result": value})
-    def fail(code):
-        emit({"id": request_id, "error": {"code": code, "message": "RAW_PRIVATE_ERROR"}})
+    def fail(code, message="RAW_PRIVATE_ERROR", data=None):
+        err = {"code": code, "message": message}
+        if data is not None:
+            err["data"] = data
+        emit({"id": request_id, "error": err})
     if "jsonrpc" in msg:
         fail(-32600)
     elif method == "initialize":
@@ -96,19 +100,38 @@ for raw in sys.stdin:
                 "primary": {"usedPercent": 17.2, "windowDurationMins": 10080, "resetsAt": 1800000000}, "secondary": None}})
     elif method in ("thread/resume", "thread/start"):
         if method == "thread/resume" and script.get("reject_resume"):
-            fail(-32602)
+            reject = script["reject_resume"]
+            if isinstance(reject, dict):
+                fail(reject.get("code", -32602), reject.get("message", "RAW_PRIVATE_ERROR"), reject.get("data"))
+            elif type(reject) is int:
+                fail(reject)
+            else:
+                fail(-32602, "thread not found: RAW_PRIVATE_ERROR")
         else:
+            if method == "thread/start":
+                fail_after = script.get("fail_thread_start")
+                if fail_after is True or (type(fail_after) is int and thread_starts >= fail_after):
+                    fail(-32603)
+                    continue
+                thread_ids = script.get("thread_ids")
+                if isinstance(thread_ids, list) and thread_starts < len(thread_ids):
+                    thread = thread_ids[thread_starts]
+                elif script.get("unique_threads") and thread_starts > 0:
+                    thread = f"fixture-thread-{thread_starts + 1}"
+                thread_starts += 1
+            elif script.get("echo_resume_id") and isinstance(params.get("threadId"), str):
+                thread = params["threadId"]
             result({"thread": {} if script.get("missing_thread") == method else {"id": thread}, "model": "fixture", "reasoningEffort": "low"})
     elif method in ("turn/start", "thread/compact/start"):
         sequence += 1
         turn = str(sequence)
         compact = method == "thread/compact/start"
-        if compact and script.get("compact") == "unsupported":
-            fail(-32601)
-            continue
-        result({} if compact else {"turn": {} if script.get("missing_turn") else {"id": turn}})
-        note("turn/started", turn={"id": turn})
         if compact:
+            if script.get("compact") == "unsupported":
+                fail(-32601)
+                continue
+            result({})
+            note("turn/started", turn={"id": turn})
             behavior = script.get("compact", "completed")
             if behavior != "missing_item":
                 item("contextCompaction", "compact")
@@ -121,6 +144,15 @@ for raw in sys.stdin:
             override = turns[prompt_turns] if prompt_turns < len(turns) else (turns[-1] if turns else {})
             turn_script = {**script, **override}
             prompt_turns += 1
+        if "rpc_error" in turn_script:
+            fail(
+                turn_script["rpc_error"],
+                turn_script.get("rpc_error_message", "RAW_PRIVATE_ERROR"),
+                turn_script.get("rpc_error_data"),
+            )
+            continue
+        result({"turn": {} if script.get("missing_turn") else {"id": turn}})
+        note("turn/started", turn={"id": turn})
         if turn_script.get("crash"):
             sys.exit(2)
         probe_text = "".join(entry.get("text", "") for entry in params.get("input", []) if isinstance(entry, dict)) if script.get("probe") else ""
@@ -153,13 +185,16 @@ for raw in sys.stdin:
             item("fileChange", "edit", changes=[{"path": "sample.txt", "diff": "PRIVATE_DIFF"}], status="completed")
             item("webSearch", "search", query="PRIVATE_QUERY", status="completed")
             note("turn/plan/updated", turnId=turn, plan=[{"step": "Check the result", "status": "completed"}])
-        note("thread/tokenUsage/updated", turnId=turn, tokenUsage={"last": {"totalTokens": 21}, "modelContextWindow": 100})
+        if not turn_script.get("skip_usage"):
+            note("thread/tokenUsage/updated", turnId=turn, tokenUsage={"last": {"totalTokens": 21}, "modelContextWindow": 100})
         if turn_script.get("permission"):
             emit({"id": "permission", "method": "item/permissions/requestApproval",
                   "params": {"threadId": thread, "turnId": turn, "itemId": "perm"}})
         text = "lyra probe weather paris" if script.get("probe_query_shape") == "answer_only" and "Use web search" in probe_text else turn_script.get("text", "OK")
         item("agentMessage", "final", text=text, phase="final_answer")
-        if "error" in turn_script:
+        if "error_payload" in turn_script:
+            end("failed", turn_script["error_payload"])
+        elif "error" in turn_script:
             end("failed", {"codexErrorInfo": turn_script["error"], "message": "PRIVATE_ERROR"})
         else:
             end("completed")

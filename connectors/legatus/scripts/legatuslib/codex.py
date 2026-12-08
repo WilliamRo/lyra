@@ -1,6 +1,7 @@
 """Codex app-server over stdio. Each operation owns one thread and one turn."""
 import asyncio
 import json
+import logging
 import math
 import re
 import time
@@ -11,6 +12,85 @@ from .events import ThoughtHeadline, normalize
 from .jsonrpc import Connection, RpcError, TransportError
 from .models import ModelChoices
 from .quota import MAX_AGE, Sample, openai_identity
+
+
+LOG = logging.getLogger(__name__)
+_TRANSIENT_ERROR_KINDS = frozenset({"quota", "auth_required", "upstream"})
+_UPSTREAM_ERROR_INFO = frozenset({
+    "serverOverloaded",
+    "httpConnectionFailed",
+    "internalServerError",
+    "responseTooManyFailedAttempts",
+})
+_ALLOWED_CODEX_ERROR_INFO = frozenset({
+    "contextWindowExceeded",
+    "usageLimitExceeded",
+    "rateLimitExceeded",
+    "httpConnectionFailed",
+    "responseStreamConnectionFailed",
+    "responseStreamDisconnected",
+    "responseTooManyFailedAttempts",
+    "badRequest",
+    "unauthorized",
+    "sandboxError",
+    "internalServerError",
+    "serverOverloaded",
+    "threadRollbackFailed",
+    "invalidRequest",
+    "modelNotFound",
+    "unsupportedModel",
+    "threadNotFound",
+    "other",
+})
+_ALLOWED_ERROR_CODES = frozenset({
+    "bad_request",
+    "invalid_request_error",
+    "model_not_found",
+    "unsupported_model",
+    "context_length_exceeded",
+    "rate_limit_exceeded",
+    "insufficient_quota",
+    "authentication_error",
+    "invalid_api_key",
+    "permission_error",
+    "not_found_error",
+    "thread_not_found",
+    "server_error",
+    "service_unavailable",
+    "overloaded",
+})
+_DIAG_MAX_LEN = 64
+_PUBLIC_MODELS = {
+    m: m for m in (
+        "gpt-4o", "gpt-4o-mini",
+        "gpt-4.1", "gpt-4.1-mini", "gpt-4.1-nano",
+        "gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5-pro", "gpt-5-codex",
+        "gpt-5.1", "gpt-5.1-codex", "gpt-5.1-codex-mini", "gpt-5.1-codex-max",
+        "gpt-5.2", "gpt-5.2-codex", "gpt-5.2-pro",
+        "gpt-5.3-codex", "gpt-5.3-codex-spark",
+        "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.4-pro", "gpt-5.4-codex",
+        "gpt-5.5",
+        "gpt-6.1-sol", "gpt-6.2-astra",
+        "gpt-oss-20b", "gpt-oss-120b",
+        "o1", "o1-mini", "o1-pro", "o3", "o3-mini", "o3-pro", "o4-mini", "o4-mini-high",
+        "codex-1", "codex-mini", "codex-mini-latest",
+    )
+}
+_PUBLIC_EFFORTS = {
+    e: e for e in ("none", "off", "default", "on", "minimal", "low", "medium", "high", "xhigh", "max")
+}
+
+
+def _safe_model_tag(value):
+    if not isinstance(value, str) or not value:
+        return "-"
+    return _PUBLIC_MODELS.get(value, "custom")
+
+
+def _safe_effort_tag(value):
+    if not isinstance(value, str) or not value:
+        return "-"
+    return _PUBLIC_EFFORTS.get(value.lower(), "custom")
 
 
 def rate_metrics(payload):
@@ -42,19 +122,85 @@ def rate_metrics(payload):
     return []
 
 
+def _parse_error(error):
+    if not isinstance(error, dict):
+        return None, None, None, None
+    info_raw = error.get("codexErrorInfo")
+    info_key = None
+    info_payload = None
+    if isinstance(info_raw, str):
+        info_key = info_raw
+    elif isinstance(info_raw, dict) and info_raw:
+        info_key = next(iter(info_raw))
+        info_payload = info_raw.get(info_key)
+
+    status = None
+    for src in (info_payload, error):
+        if isinstance(src, dict):
+            cand = src.get("httpStatusCode")
+            if type(cand) is int and 100 <= cand <= 599:
+                status = cand
+                break
+
+    code_token = None
+    for src in (info_payload, error):
+        if not isinstance(src, dict):
+            continue
+        for key in ("code", "type"):
+            val = src.get(key)
+            if isinstance(val, str):
+                norm = val.strip().lower()
+                if norm in _ALLOWED_ERROR_CODES:
+                    code_token = norm
+                    break
+        if code_token:
+            break
+    return info_key, info_payload, status, code_token
+
+
 def error_kind(error):
-    info = (error or {}).get("codexErrorInfo")
-    if isinstance(info, dict):
-        info = next(iter(info), None)
+    info, _payload, status, code_token = _parse_error(error)
     if info in ("usageLimitExceeded", "rateLimitExceeded"):
         return "quota"
-    if info == "unauthorized":
+    if info in ("unauthorized", "invalid_api_key"):
         return "auth_required"
     if info == "contextWindowExceeded":
         return "context_full"
-    if isinstance(info, str) and (info in ("serverOverloaded", "httpConnectionFailed") or info.startswith("responseStream")):
+    if isinstance(info, str) and (info in _UPSTREAM_ERROR_INFO or info.startswith("responseStream")):
         return "upstream"
+    if status == 429 or code_token in ("rate_limit_exceeded", "insufficient_quota"):
+        return "quota"
+    if status == 401 or code_token in ("authentication_error", "invalid_api_key"):
+        return "auth_required"
+    if (status is not None and 500 <= status <= 599) or code_token in ("server_error", "service_unavailable", "overloaded"):
+        return "upstream"
+    if code_token == "context_length_exceeded":
+        return "context_full"
     return "model_error"
+
+
+def error_diagnostic(error):
+    """Extract a bounded, allow-listed, non-PII diagnostic token from Codex turn.error."""
+    kind = error_kind(error)
+    if error is None:
+        return f"codex:{kind}:missing"
+    if not isinstance(error, dict):
+        return f"codex:{kind}:malformed"
+
+    info_key, _payload, status, code_token = _parse_error(error)
+    if info_key is None:
+        info_token = "missing"
+    elif isinstance(info_key, str) and info_key in _ALLOWED_CODEX_ERROR_INFO:
+        info_token = info_key
+    else:
+        info_token = "unlisted"
+
+    parts = ["codex", kind, info_token]
+    if status is not None:
+        parts.append(f"http_{status}")
+    elif code_token and code_token != info_token.lower():
+        parts.append(code_token)
+    return ":".join(parts)[:_DIAG_MAX_LEN]
 
 
 class CodexChoices(ModelChoices):
@@ -144,6 +290,10 @@ class CodexSession:
     native_choices = True
     native_quota = True
     CANCEL_GRACE = 10
+    POISONED_FAILURE_THRESHOLD = 2
+    MAX_ROTATIONS_PER_WINDOW = 2
+    ROTATION_WINDOW_SECONDS = 300.0
+    _MAX_DISCARDED_THREADS = 16
 
     def __init__(self, workspace, on_event, *, policy="read_only", prepare_prompt=None, hide_tag=None,
                  env=None, show_program_names=True, work_steps=None, control_timeout=30, auth_mode="subscription"):
@@ -168,11 +318,81 @@ class CodexSession:
         self.choices = CodexChoices([], False)
         self.compact_advertised = False
         self.context_pct = None
+        self.last_error = None
+        self.resume_cleared = False
+        self.cleared_thread_id = None
+        self._resumed_thread = False
+        self._thread_turns_ok = 0
+        self._consecutive_turn_failures = 0
+        self._turn_denied = False
+        self._discarded_threads = []
+        self._rotation_times = []
         self.operation = self.turn_id = self.terminal = None
         self.last_update = 0
         self.model = self.effort = None
         self._started = asyncio.Event()
         self._stop_requested = False
+
+    def _remember_discarded_thread(self, tid):
+        if isinstance(tid, str) and tid and tid not in self._discarded_threads:
+            self._discarded_threads.append(tid)
+            if len(self._discarded_threads) > self._MAX_DISCARDED_THREADS:
+                del self._discarded_threads[:-self._MAX_DISCARDED_THREADS]
+
+    def _prune_rotations(self, now):
+        cutoff = now - self.ROTATION_WINDOW_SECONDS
+        self._rotation_times = [t for t in self._rotation_times if t >= cutoff]
+
+    def _can_rotate_thread(self, now):
+        self._prune_rotations(now)
+        return len(self._rotation_times) < self.MAX_ROTATIONS_PER_WINDOW
+
+    async def _rotate_thread(self, diag, kind):
+        old_tid = self.session_id
+        args = dict(cwd=str(self.workspace), sandbox="read-only", approvalPolicy="on-request", ephemeral=False)
+        self._remember_discarded_thread(old_tid)
+        try:
+            info = await self.rpc("thread/start", args)
+            new_tid = required_field(info, "thread.id", str)
+        except Incompatible:
+            raise
+        except (RpcError, TransportError, OSError, asyncio.TimeoutError) as exc:
+            self.resume_cleared = True
+            self.cleared_thread_id = old_tid
+            self.context_pct = None
+            self.session_id = None
+            self._resumed_thread = False
+            self._thread_turns_ok = 0
+            self._consecutive_turn_failures = 0
+            LOG.warning(
+                "Codex poisoned-thread rotation failed (diag=%s, error_kind=%s, reason=%s); closing connection",
+                diag, kind, type(exc).__name__,
+            )
+            self.on_event({"kind": "usage", "usage": {"unknown": True}})
+            self.on_event({"kind": "session.cleared"})
+            await self.close()
+            return False
+        if new_tid == old_tid and new_tid in self._discarded_threads:
+            self._discarded_threads.remove(new_tid)
+        self.session_id = new_tid
+        self.cleared_thread_id = None
+        if self.model is None:
+            self.model = info.get("model")
+            self.effort = info.get("reasoningEffort")
+        self.models = {"currentModelId": self.choices.key(self.model, self.effort)}
+        self.context_pct = None
+        self.resume_cleared = True
+        self._resumed_thread = False
+        self._thread_turns_ok = 0
+        self._consecutive_turn_failures = 0
+        LOG.warning(
+            "Codex rotated poisoned thread (diag=%s, error_kind=%s, model=%s, effort=%s, rotations=%d/%d)",
+            diag, kind, _safe_model_tag(self.model), _safe_effort_tag(self.effort),
+            len(self._rotation_times), self.MAX_ROTATIONS_PER_WINDOW,
+        )
+        self.on_event({"kind": "usage", "usage": {"unknown": True}})
+        self.on_event({"kind": "session.opened", "resumed": False})
+        return True
 
     async def rpc(self, method, params):
         if self.incompatible:
@@ -189,6 +409,13 @@ class CodexSession:
         self._quota_requested_for = None
         self.incompatible = None
         self.version = None
+        self.last_error = None
+        self.resume_cleared = False
+        self.cleared_thread_id = None
+        self._resumed_thread = False
+        self._thread_turns_ok = 0
+        self._consecutive_turn_failures = 0
+        self._turn_denied = False
         self.choices = CodexChoices([], False)
         self._catalog_rows = []
         self._catalog_cursor = None
@@ -221,17 +448,48 @@ class CodexSession:
             # No claimed human sender exists at startup or during resume.
             args = dict(cwd=str(self.workspace), sandbox="read-only", approvalPolicy="on-request")
             resumed = False
+            if resume_id and resume_id in self._discarded_threads:
+                self.resume_cleared = True
+                self.cleared_thread_id = resume_id
+                resume_id = None
             if resume_id:
                 try:
                     info = await self.rpc("thread/resume", dict(args, threadId=resume_id))
                     resumed = required_field(info, "thread.id", str) == resume_id
                     if not resumed:
                         raise TransportError("thread_resume_mismatch")
-                except RpcError:
-                    pass
+                except RpcError as exc:
+                    if not getattr(exc, "thread_fault", False):
+                        code_val = exc.code if type(exc.code) is int else "unknown"
+                        self.last_error = f"codex:rpc_error:{code_val}"[:_DIAG_MAX_LEN]
+                        LOG.warning(
+                            "Codex thread/resume failed without thread fault (diag=%s); preserving saved thread",
+                            self.last_error,
+                        )
+                        raise
+                    now = time.monotonic()
+                    if not self._can_rotate_thread(now):
+                        LOG.warning(
+                            "Codex resume replacement suppressed by anti-thrash limit (rotations=%d/%d)",
+                            len(self._rotation_times), self.MAX_ROTATIONS_PER_WINDOW,
+                        )
+                        raise
+                    self._rotation_times.append(now)
+                    self._remember_discarded_thread(resume_id)
+                    self.resume_cleared = True
+                    self.cleared_thread_id = resume_id
             if not resumed:
-                info = await self.rpc("thread/start", dict(args, ephemeral=False))
+                try:
+                    info = await self.rpc("thread/start", dict(args, ephemeral=False))
+                except (RpcError, TransportError, OSError, asyncio.TimeoutError):
+                    if self.cleared_thread_id:
+                        self.on_event({"kind": "session.cleared"})
+                    raise
             self.session_id = required_field(info, "thread.id", str)
+            self.cleared_thread_id = None
+            self._resumed_thread = resumed
+            self._thread_turns_ok = 0
+            self._consecutive_turn_failures = 0
             self.model = info.get("model")
             self.effort = info.get("reasoningEffort")
             self.models = {"currentModelId": self.choices.key(self.model, self.effort)}
@@ -367,6 +625,7 @@ class CodexSession:
             raise TransportError("unsupported")
         self.model, self.effort = self.choices.by_raw[target]
         self.models["currentModelId"] = target
+        self._consecutive_turn_failures = 0
 
     def approval(self, method, params):
         tools = {"item/commandExecution/requestApproval": "execute", "item/fileChange/requestApproval": "edit",
@@ -376,6 +635,8 @@ class CodexSession:
                       and params.get("turnId") == self.turn_id and params.get("threadId") == self.session_id)
             accept = active and method != "item/permissions/requestApproval" and self.policy in ("allow_all", "full_access")
             if active:
+                if not accept:
+                    self._turn_denied = True
                 self.on_event({"kind": "approval.decided", "id": params.get("itemId", ""),
                                "tool": tools[method], "denied": not accept, "policy": self.policy})
             if method == "item/permissions/requestApproval":
@@ -522,6 +783,8 @@ class CodexSession:
         if sandbox is None:
             raise TransportError("unknown_permission_policy")
         self._begin("prompt")
+        self.last_error = None
+        self._turn_denied = False
         self.last_answer = ""
         self.final_answer = None
         self.phases = {}
@@ -551,9 +814,48 @@ class CodexSession:
             if turn.get("status") not in ("completed", "interrupted", "failed"):
                 raise TransportError("invalid_turn_status")
             if turn.get("status") == "failed" and not cancelled:
-                self.on_event({"kind": "error", "error_kind": error_kind(turn.get("error"))})
+                err = turn.get("error")
+                kind = error_kind(err)
+                diag = error_diagnostic(err)
+                self.last_error = diag
+                non_transient = kind not in _TRANSIENT_ERROR_KINDS and not self._turn_denied
+                if non_transient:
+                    self._consecutive_turn_failures += 1
+                else:
+                    self._consecutive_turn_failures = 0
+                LOG.warning(
+                    "Codex turn failed (diag=%s, error_kind=%s, model=%s, effort=%s, "
+                    "resumed=%s, turns_ok=%d, fail_streak=%d)",
+                    diag, kind, _safe_model_tag(self.model), _safe_effort_tag(self.effort),
+                    self._resumed_thread, self._thread_turns_ok, self._consecutive_turn_failures,
+                )
+                self.on_event({"kind": "error", "error_kind": kind})
+                poisoned = non_transient and (
+                    (self._resumed_thread and self._thread_turns_ok == 0)
+                    or self._consecutive_turn_failures >= self.POISONED_FAILURE_THRESHOLD
+                )
+                if poisoned:
+                    now = time.monotonic()
+                    if self._can_rotate_thread(now):
+                        self._rotation_times.append(now)
+                        await self._rotate_thread(diag, kind)
+                    else:
+                        LOG.warning(
+                            "Codex poisoned-thread rotation suppressed by anti-thrash limit "
+                            "(diag=%s, error_kind=%s, rotations=%d/%d)",
+                            diag, kind, len(self._rotation_times), self.MAX_ROTATIONS_PER_WINDOW,
+                        )
                 return {"stopReason": "failed"}
             reason = "cancelled" if cancelled or turn.get("status") == "interrupted" else "end_turn"
+            if reason == "end_turn":
+                self._thread_turns_ok += 1
+                self._consecutive_turn_failures = 0
+                self._resumed_thread = False
+                self.resume_cleared = False
+                self.cleared_thread_id = None
+                self.last_error = None
+            elif reason == "cancelled":
+                self._consecutive_turn_failures = 0
             self.on_event({"kind": "message.final", "text": self.last_answer if self.final_answer is None else self.final_answer,
                            "independent_final": True})
             self.on_event({"kind": "turn.finished", "stop_reason": reason,
@@ -565,6 +867,43 @@ class CodexSession:
                 self.on_event({"kind": "turn.finished", "stop_reason": "cancelled", "cancel_reason": "interrupt"})
                 await self.close()
                 return {"stopReason": "cancelled"}
+            if isinstance(exc, RpcError):
+                code_val = exc.code if type(exc.code) is int else "unknown"
+                diag = f"codex:rpc_error:{code_val}"[:_DIAG_MAX_LEN]
+                self.last_error = diag
+                LOG.warning(
+                    "Codex RPC failed during prompt (diag=%s, model=%s, effort=%s, resumed=%s, turns_ok=%d)",
+                    diag, _safe_model_tag(self.model), _safe_effort_tag(self.effort),
+                    self._resumed_thread, self._thread_turns_ok,
+                )
+                if getattr(exc, "thread_fault", False) and self.turn_id is None and self.session_id and not self._turn_denied:
+                    self._consecutive_turn_failures += 1
+                    if (
+                        (self._resumed_thread and self._thread_turns_ok == 0)
+                        or self._consecutive_turn_failures >= self.POISONED_FAILURE_THRESHOLD
+                    ):
+                        now = time.monotonic()
+                        if self._can_rotate_thread(now):
+                            old_tid = self.session_id
+                            self._rotation_times.append(now)
+                            self._remember_discarded_thread(old_tid)
+                            self.resume_cleared = True
+                            self.cleared_thread_id = old_tid
+                            self.context_pct = None
+                            self.session_id = None
+                            self._resumed_thread = False
+                            self._thread_turns_ok = 0
+                            self._consecutive_turn_failures = 0
+                            self.on_event({"kind": "usage", "usage": {"unknown": True}})
+                            self.on_event({"kind": "session.cleared"})
+                        else:
+                            LOG.warning(
+                                "Codex poisoned-thread rotation suppressed by anti-thrash limit "
+                                "(diag=%s, error_kind=%s, rotations=%d/%d)",
+                                diag, "rpc_error", len(self._rotation_times), self.MAX_ROTATIONS_PER_WINDOW,
+                            )
+                else:
+                    self._consecutive_turn_failures = 0
             self.on_event({"kind": "error", "error_kind": getattr(exc, "kind", "model_error")})
             await self.close()
             raise

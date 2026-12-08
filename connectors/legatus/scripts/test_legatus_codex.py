@@ -12,10 +12,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from legatuslib import config
-from legatuslib.codex import CodexSession, error_kind, rate_metrics
+from legatuslib.codex import CodexSession, _safe_effort_tag, _safe_model_tag, error_diagnostic, error_kind, rate_metrics
 from legatuslib.events import Summary
 from legatuslib.connector import store
-from legatuslib.jsonrpc import RpcError, TransportError
+from legatuslib.jsonrpc import _THREAD_FAULT_RE, RpcError, TransportError
 from legatuslib.session import Session, turn_policy
 from test_legatus_host import Isolated, fixture
 
@@ -201,6 +201,347 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["stopReason"], "failed")
         self.assertEqual(self.summary.reply, "The provider is temporarily unavailable.")
         self.assertNotIn("PRIVATE_ERROR", json.dumps(self.events))
+
+    async def test_failed_turn_logs_sanitized_diagnostic_and_preserves_privacy(self):
+        payload = {
+            "codexErrorInfo": {"badRequest": {"httpStatusCode": 400, "code": "unsupported_model"}},
+            "message": "PRIVATE_PROMPT C:/PRIVATE_PATH/secret PRIVATE_BEARER_TOKEN",
+            "additionalDetails": "PRIVATE_ADDITIONAL_DETAILS",
+        }
+        secret_model = "/opt/private/models/secret-weights"
+        await self.open(catalog_model=secret_model, error_payload=payload)
+        await self.client.set_model(self.client.choices.resolve(secret_model, "ultra", None))
+        with self.assertLogs("legatuslib.codex", level="WARNING") as logs:
+            result = await self.client.prompt("test")
+        self.assertEqual(result["stopReason"], "failed")
+        self.assertEqual(self.summary.reply, "The agent could not complete this turn.")
+        self.assertEqual(self.client.last_error, "codex:model_error:badRequest:http_400")
+        joined = "\n".join(logs.output)
+        self.assertIn("diag=codex:model_error:badRequest:http_400", joined)
+        self.assertIn("error_kind=model_error", joined)
+        self.assertIn("model=custom", joined)
+        self.assertIn("effort=custom", joined)
+        self.assertNotIn("ultra", joined)
+        for secret in (
+            secret_model,
+            "secret-weights",
+            "PRIVATE_PROMPT",
+            "C:/PRIVATE_PATH/secret",
+            "PRIVATE_BEARER_TOKEN",
+            "PRIVATE_ADDITIONAL_DETAILS",
+        ):
+            self.assertNotIn(secret, joined)
+            self.assertNotIn(secret, json.dumps(self.events))
+        await self.client.close()
+
+        # Token-shaped custom model strings are also mapped to fixed "custom".
+        self.client = CodexSession(self.root, self.event, env=self.env, work_steps=lambda: self.summary.steps,
+                                   control_timeout=4)
+        self.addAsyncCleanup(self.client.close)
+        token_model = "gpt-5-tok-secret999"
+        await self.open(catalog_model=token_model, error_payload=payload)
+        await self.client.set_model(self.client.choices.resolve(token_model, "low", None))
+        with self.assertLogs("legatuslib.codex", level="WARNING") as logs:
+            res_tok = await self.client.prompt("test token model")
+        self.assertEqual(res_tok["stopReason"], "failed")
+        tok_joined = "\n".join(logs.output)
+        self.assertIn("model=custom", tok_joined)
+        self.assertIn("effort=low", tok_joined)
+        self.assertNotIn("secret999", tok_joined)
+        self.assertNotIn(token_model, tok_joined)
+        await self.client.close()
+
+        # Public model and effort names are preserved cleanly in failure logs.
+        self.client = CodexSession(self.root, self.event, env=self.env, work_steps=lambda: self.summary.steps,
+                                   control_timeout=4)
+        self.addAsyncCleanup(self.client.close)
+        await self.open(catalog_model="gpt-6.2-astra", error_payload=payload)
+        await self.client.set_model(self.client.choices.resolve("gpt-6.2-astra", "low", None))
+        with self.assertLogs("legatuslib.codex", level="WARNING") as logs:
+            res_public = await self.client.prompt("test public")
+        self.assertEqual(res_public["stopReason"], "failed")
+        pub_joined = "\n".join(logs.output)
+        self.assertIn("model=gpt-6.2-astra", pub_joined)
+        self.assertIn("effort=low", pub_joined)
+
+    async def test_poisoned_resumed_thread_rotates_on_first_non_transient_failure(self):
+        await self.open(
+            "poisoned-old-thread",
+            echo_resume_id=True,
+            catalog_model="gpt-6.2-astra",
+            thread_ids=["fresh-thread-2"],
+            turns=[
+                {"error_payload": {"codexErrorInfo": {"badRequest": {"httpStatusCode": 400}}, "message": "RAW_ERR"}, "skip_usage": True},
+                {"text": "OK"},
+            ],
+        )
+        await self.client.set_model(self.client.choices.resolve("gpt-6.2-astra", "ultra", None))
+        with self.assertLogs("legatuslib.codex", level="WARNING") as logs:
+            res1 = await self.client.prompt("turn 1 on poisoned thread")
+        self.assertEqual(res1["stopReason"], "failed")
+        self.assertEqual(self.summary.reply, "The agent could not complete this turn.")
+        self.assertEqual(self.client.session_id, "fresh-thread-2")
+        self.assertIsNone(self.client.context_pct)
+        self.assertTrue(self.client.resume_cleared)
+        self.assertEqual((self.client.model, self.client.effort), ("gpt-6.2-astra", "ultra"))
+        self.assertIn("Codex rotated poisoned thread", "\n".join(logs.output))
+
+        res2 = await self.client.prompt("turn 2 on fresh thread")
+        self.assertEqual(res2["stopReason"], "end_turn")
+        self.assertEqual(self.summary.reply, "OK")
+        self.assertIsNone(self.client.last_error)
+        self.assertEqual(self.client.context_pct, 21)
+
+        trace = self.trace()
+        starts = [m["params"] for m in trace if m.get("method") == "turn/start"]
+        self.assertEqual([s["threadId"] for s in starts], ["poisoned-old-thread", "fresh-thread-2"])
+        self.assertEqual([s.get("model") for s in starts], ["gpt-6.2-astra", "gpt-6.2-astra"])
+        self.assertEqual([s.get("effort") for s in starts], ["ultra", "ultra"])
+        self.assertEqual([m["method"] for m in trace].count("thread/start"), 1)
+
+    async def test_live_thread_rotates_after_consecutive_non_transient_failures_only(self):
+        await self.open(
+            unique_threads=True,
+            turns=[
+                {"text": "OK-1"},
+                {"error_payload": {"codexErrorInfo": "badRequest"}, "skip_usage": True},
+                {"text": "OK-2"},
+                {"error_payload": {"codexErrorInfo": "badRequest"}, "skip_usage": True},
+                {"error": "usageLimitExceeded", "skip_usage": True},
+                {"error_payload": {"codexErrorInfo": "badRequest"}, "skip_usage": True},
+                {"request_approval": "item/commandExecution/requestApproval",
+                 "error_payload": {"codexErrorInfo": "badRequest"}, "skip_usage": True},
+                {"error_payload": {"codexErrorInfo": "badRequest"}, "skip_usage": True},
+                {"error_payload": {"codexErrorInfo": "badRequest"}, "skip_usage": True},
+                {"text": "OK-3"},
+            ],
+        )
+        t1 = self.client.session_id
+        self.assertEqual(t1, "fixture-thread")
+
+        self.assertEqual((await self.client.prompt("1"))["stopReason"], "end_turn")
+        self.assertEqual(self.client.context_pct, 21)
+
+        # Single failure on an already healthy live thread does not rotate yet.
+        self.assertEqual((await self.client.prompt("2"))["stopReason"], "failed")
+        self.assertEqual(self.client.session_id, t1)
+        self.assertFalse(self.client.resume_cleared)
+
+        # A successful turn resets the consecutive failure streak.
+        self.assertEqual((await self.client.prompt("3"))["stopReason"], "end_turn")
+        self.assertEqual(self.client.session_id, t1)
+
+        # Failure -> transient quota -> failure: intervening quota resets streak so thread stays t1.
+        self.assertEqual((await self.client.prompt("4"))["stopReason"], "failed")
+        self.assertEqual(self.client.session_id, t1)
+        with self.assertLogs("legatuslib.codex", level="WARNING") as logs:
+            self.assertEqual((await self.client.prompt("5-quota"))["stopReason"], "failed")
+        self.assertIn("fail_streak=0", "\n".join(logs.output))
+        self.assertEqual(self.client.session_id, t1)
+        self.assertEqual((await self.client.prompt("6"))["stopReason"], "failed")
+        self.assertEqual(self.client.session_id, t1)
+        self.assertFalse(self.client.resume_cleared)
+
+        # Failure -> permission-denied turn -> failure: denial resets streak so thread stays t1.
+        with self.assertLogs("legatuslib.codex", level="WARNING") as logs:
+            self.assertEqual((await self.client.prompt("7-denied"))["stopReason"], "failed")
+        self.assertIn("fail_streak=0", "\n".join(logs.output))
+        self.assertEqual(self.client.session_id, t1)
+        self.assertEqual((await self.client.prompt("8"))["stopReason"], "failed")
+        self.assertEqual(self.client.session_id, t1)
+        self.assertFalse(self.client.resume_cleared)
+
+        # Second truly consecutive non-transient failure rotates to a fresh thread and resets context_pct.
+        with self.assertLogs("legatuslib.codex", level="WARNING"):
+            self.assertEqual((await self.client.prompt("9"))["stopReason"], "failed")
+        self.assertEqual(self.client.session_id, "fixture-thread-2")
+        self.assertTrue(self.client.resume_cleared)
+        self.assertIsNone(self.client.context_pct)
+
+        self.assertEqual((await self.client.prompt("10"))["stopReason"], "end_turn")
+        self.assertEqual(self.summary.reply, "OK-3")
+        starts = [m["params"]["threadId"] for m in self.trace() if m.get("method") == "turn/start"]
+        self.assertEqual(starts[-1], "fixture-thread-2")
+
+    async def test_transient_errors_never_rotate_and_anti_thrash_caps_rotations(self):
+        # Part A: quota / auth_required / upstream errors (including 503, 429+code, invalid_api_key) never rotate.
+        await self.open(
+            "keep-thread-on-transient",
+            echo_resume_id=True,
+            turns=[
+                {"error_payload": {"codexErrorInfo": {"internalServerError": {"httpStatusCode": 503}}, "message": "upstream 503"}},
+                {"error_payload": {"httpStatusCode": 429, "code": "rate_limit_exceeded", "message": "429"}},
+                {"error_payload": {"codexErrorInfo": "badRequest", "httpStatusCode": 429, "code": "rate_limit_exceeded"}},
+                {"error_payload": {"code": "invalid_api_key"}},
+                {"error": "internalServerError"},
+                {"error": "responseTooManyFailedAttempts"},
+                {"error": "usageLimitExceeded"},
+                {"error": "unauthorized"},
+                {"error": "serverOverloaded"},
+                {"error": {"httpConnectionFailed": {"httpStatusCode": 502}}},
+            ],
+        )
+        for i in range(10):
+            with self.assertLogs("legatuslib.codex", level="WARNING") as logs:
+                res = await self.client.prompt(f"transient-{i}")
+            self.assertEqual(res["stopReason"], "failed")
+            self.assertEqual(self.client.session_id, "keep-thread-on-transient")
+            self.assertFalse(self.client.resume_cleared)
+            joined = "\n".join(logs.output)
+            self.assertIn("fail_streak=0", joined)
+            if i == 0:
+                self.assertIn("diag=codex:upstream:internalServerError:http_503", joined)
+                self.assertIn("error_kind=upstream", joined)
+            elif i == 1:
+                self.assertIn("diag=codex:quota:missing:http_429", joined)
+                self.assertIn("error_kind=quota", joined)
+            elif i == 3:
+                self.assertIn("diag=codex:auth_required:missing:invalid_api_key", joined)
+                self.assertIn("error_kind=auth_required", joined)
+        self.assertEqual([m["method"] for m in self.trace()].count("thread/start"), 0)
+        await self.client.close()
+
+        # Part B: repeated poisoned failures are capped at MAX_ROTATIONS_PER_WINDOW.
+        self.client = CodexSession(self.root, self.event, env=self.env, work_steps=lambda: self.summary.steps,
+                                   control_timeout=4)
+        self.addAsyncCleanup(self.client.close)
+        (self.root / "trace").write_text("", encoding="utf-8")
+        await self.open(
+            "poisoned-0",
+            echo_resume_id=True,
+            thread_ids=["poisoned-1", "poisoned-2", "poisoned-3", "poisoned-4"],
+            turns=[{"error_payload": {"codexErrorInfo": "modelNotFound"}, "skip_usage": True}],
+        )
+        with self.assertLogs("legatuslib.codex", level="WARNING") as logs:
+            for i in range(7):
+                res = await self.client.prompt(f"fail-{i}")
+                self.assertEqual(res["stopReason"], "failed")
+        self.assertIn("anti-thrash limit", "\n".join(logs.output))
+        self.assertEqual([m["method"] for m in self.trace()].count("thread/start"), CodexSession.MAX_ROTATIONS_PER_WINDOW)
+        self.assertEqual(self.client.session_id, "poisoned-2")
+        await self.client.close()
+
+        # Part C: failed thread/start during rotation closes connection and discards poisoned thread across reopen().
+        self.client = CodexSession(self.root, self.event, env=self.env, work_steps=lambda: self.summary.steps,
+                                   control_timeout=4)
+        self.addAsyncCleanup(self.client.close)
+        (self.root / "trace").write_text("", encoding="utf-8")
+        await self.open(
+            "poisoned-fail-start",
+            echo_resume_id=True,
+            fail_thread_start=True,
+            error_payload={"codexErrorInfo": "badRequest"},
+        )
+        with self.assertLogs("legatuslib.codex", level="WARNING") as logs:
+            res = await self.client.prompt("trigger rotation failure")
+        self.assertEqual(res["stopReason"], "failed")
+        self.assertIsNone(self.client.session_id)
+        self.assertTrue(self.client.resume_cleared)
+        self.assertIn("rotation failed", "\n".join(logs.output))
+
+        (self.root / "trace").write_text("", encoding="utf-8")
+        await self.open("poisoned-fail-start", echo_resume_id=True, thread_ids=["clean-reopened-thread"])
+        trace = self.trace()
+        self.assertNotIn("thread/resume", [m["method"] for m in trace])
+        self.assertEqual(self.client.session_id, "clean-reopened-thread")
+
+    async def test_resume_rpc_errors_preserve_transient_and_cap_confirmed_faults(self):
+        # Transient (-32001) on thread/resume must neither issue thread/start nor count as rotation.
+        for reject in (
+            -32001,
+            {"code": -32001, "message": "no rollout found for thread id"},
+        ):
+            with self.subTest(reject=reject):
+                (self.root / "trace").write_text("", encoding="utf-8")
+                with self.assertLogs("legatuslib.codex", level="WARNING") as logs, \
+                        self.assertRaises(RpcError) as err:
+                    await self.open("keep-on-resume-32001", reject_resume=reject)
+                self.assertEqual(err.exception.code, -32001)
+                self.assertFalse(err.exception.thread_fault)
+                self.assertFalse(self.client.resume_cleared)
+                self.assertIsNone(self.client.cleared_thread_id)
+                self.assertEqual(len(self.client._rotation_times), 0)
+                self.assertIn("preserving saved thread", "\n".join(logs.output))
+                self.assertNotIn("thread/start", [m["method"] for m in self.trace()])
+
+        # Unstructured -32602/-32600 parameter errors without thread fault keep saved thread too.
+        for code, msg in (
+            (-32602, "Invalid sandbox policy for this thread"),
+            (-32602, "Thread is missing required parameter 'model'"),
+            (-32602, "Missing thread ID in request parameters"),
+            (-32602, "Invalid thread.model: expected a string"),
+            (-32600, "Invalid sandbox policy for this thread"),
+            (-32600, "Thread is missing required parameter 'model'"),
+            (-32600, "Invalid thread rollout configuration: unsupported encoding"),
+            (-32600, "Invalid thread.rollout: unsupported encoding"),
+            (-32600, "RAW_PRIVATE_ERROR"),
+        ):
+            with self.subTest(code=code, msg=msg):
+                (self.root / "trace").write_text("", encoding="utf-8")
+                with self.assertLogs("legatuslib.codex", level="WARNING"), \
+                        self.assertRaises(RpcError) as err:
+                    await self.open(
+                        "keep-on-resume-param",
+                        reject_resume={"code": code, "message": msg},
+                    )
+                self.assertEqual(err.exception.code, code)
+                self.assertFalse(err.exception.thread_fault)
+                self.assertFalse(self.client.resume_cleared)
+                self.assertIsNone(self.client.cleared_thread_id)
+                self.assertEqual(len(self.client._rotation_times), 0)
+                self.assertNotIn("thread/start", [m["method"] for m in self.trace()])
+
+        # Structured non-thread-fault data overrides message text on both -32602 and -32600.
+        for code, msg in (
+            (-32602, "Invalid model for this thread; thread not found"),
+            (-32600, "no rollout found for thread id"),
+        ):
+            with self.subTest(code=code, msg=msg):
+                (self.root / "trace").write_text("", encoding="utf-8")
+                with self.assertLogs("legatuslib.codex", level="WARNING"), \
+                        self.assertRaises(RpcError) as err:
+                    await self.open(
+                        "keep-on-resume-struct",
+                        reject_resume={
+                            "code": code,
+                            "message": msg,
+                            "data": {"code": "unsupported_model"},
+                        },
+                    )
+                self.assertEqual(err.exception.code, code)
+                self.assertTrue(err.exception.structured_non_thread_fault)
+                self.assertFalse(err.exception.thread_fault)
+                self.assertFalse(self.client.resume_cleared)
+                self.assertEqual(len(self.client._rotation_times), 0)
+                self.assertNotIn("thread/start", [m["method"] for m in self.trace()])
+
+        # Confirmed resume faults (-32600 missing rollout and -32602 thread not found) count toward cap.
+        for i, reject in enumerate((
+            {"code": -32600, "message": "no rollout found for thread id dead-resume-0"},
+            {"code": -32602, "message": "thread not found"},
+        )):
+            (self.root / "trace").write_text("", encoding="utf-8")
+            await self.open(
+                f"dead-resume-{i}",
+                thread_ids=[f"fresh-resume-{i + 1}"] * (i + 1),
+                reject_resume=reject,
+            )
+            self.assertTrue(self.client.resume_cleared)
+            self.assertIn("thread/start", [m["method"] for m in self.trace()])
+            await self.client.close()
+
+        (self.root / "trace").write_text("", encoding="utf-8")
+        with self.assertLogs("legatuslib.codex", level="WARNING") as logs, \
+                self.assertRaises(RpcError) as err:
+            await self.open(
+                "dead-resume-2",
+                thread_ids=["should-not-start"],
+                reject_resume={"code": -32600, "message": "no rollout found for thread id dead-resume-2"},
+            )
+        self.assertEqual(err.exception.code, -32600)
+        self.assertTrue(err.exception.thread_fault)
+        self.assertIn("anti-thrash limit", "\n".join(logs.output))
+        self.assertNotIn("thread/start", [m["method"] for m in self.trace()])
 
     async def test_crash_and_new_connection(self):
         await self.open(crash=True)
@@ -1250,6 +1591,689 @@ class BoardIntegration(Isolated, fixture.ServerCase):
         self.assertEqual(policy_after, "read_only")
         self.assertIn("stop_reason=failed", "\n".join(logs.output))
 
+    def test_failed_turn_status_last_error_and_poisoned_thread_persistence(self):
+        self.cfg_row["env"] = {
+            "LEGATUS_TEST_TRACE": str(self.trace),
+            "LEGATUS_TEST_CODEX": json.dumps({
+                "echo_resume_id": True,
+                "thread_ids": ["fresh-board-thread-2"],
+                "turns": [
+                    {
+                        "error_payload": {
+                            "codexErrorInfo": {"badRequest": {"httpStatusCode": 400}},
+                            "message": "PRIVATE_SECRET_BODY",
+                        },
+                        "skip_usage": True,
+                    },
+                    {"text": "OK"},
+                ],
+            }),
+        }
+
+        async def check():
+            worker = Session(self.cfg_row, asyncio.Event())
+            try:
+                state = {
+                    "identity": worker.identity,
+                    "introduced": True,
+                    "introduction_version": 1,
+                    "header_tag": "prior-header-tag",
+                    "id": "poisoned-board-thread-1",
+                    "thread_id": "poisoned-board-thread-1",
+                }
+                store.atomic_write_bytes(worker.state_path, json.dumps(state).encode(), private_acl=True)
+
+                await worker.connect()
+                self.assertEqual(worker.adapter.session_id, "poisoned-board-thread-1")
+
+                _, sent1 = self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "msg 1"})
+                mid1 = sent1["message"]["id"]
+                with self.assertLogs("legatuslib.codex", level="WARNING") as logs:
+                    await worker.step(True)
+
+                _, page1 = self.o.call("GET", f"/api/v1/conversations/{sent1['message']['conversation_id']}/messages")
+                replies1 = [m["body"] for m in page1["messages"] if (m.get("reply_to") or {}).get("id") == mid1]
+                self.assertEqual(replies1, ["The agent could not complete this turn."])
+                self.assertNotIn("PRIVATE_SECRET_BODY", "\n".join(logs.output))
+
+                status1 = store.read_json(worker.status_path)
+                self.assertEqual(status1["stop_reason"], "failed")
+                self.assertEqual(status1["last_error"], "codex:model_error:badRequest:http_400")
+                self.assertEqual(worker.adapter.session_id, "fresh-board-thread-2")
+                self.assertIsNone(worker.context_pct)
+
+                saved1 = store.read_json(worker.state_path)
+                self.assertEqual(saved1["thread_id"], "fresh-board-thread-2")
+                self.assertEqual(saved1["id"], "fresh-board-thread-2")
+                self.assertFalse(saved1["introduced"])
+
+                _, sent2 = self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "msg 2"})
+                mid2 = sent2["message"]["id"]
+                await worker.step(True)
+
+                _, page2 = self.o.call("GET", f"/api/v1/conversations/{sent2['message']['conversation_id']}/messages")
+                replies2 = [m["body"] for m in page2["messages"] if (m.get("reply_to") or {}).get("id") == mid2]
+                self.assertEqual(replies2, ["OK"])
+
+                status2 = store.read_json(worker.status_path)
+                self.assertEqual(status2["stop_reason"], "end_turn")
+                self.assertIsNone(status2["last_error"])
+
+                trace = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines() if line.strip()]
+                starts = [m["params"]["threadId"] for m in trace if m.get("method") == "turn/start"]
+                self.assertEqual(starts, ["poisoned-board-thread-1", "fresh-board-thread-2"])
+            finally:
+                await worker.disconnect()
+
+        asyncio.run(check())
+
+    def test_failed_rotation_persists_discard_across_fresh_worker(self):
+        async def check():
+            # Worker 1 resumes poisoned-disk-thread, fails non-transiently, and fails replacement thread/start.
+            self.cfg_row["env"] = {
+                "LEGATUS_TEST_TRACE": str(self.trace),
+                "LEGATUS_TEST_CODEX": json.dumps({
+                    "echo_resume_id": True,
+                    "fail_thread_start": True,
+                    "turns": [
+                        {
+                            "error_payload": {"codexErrorInfo": {"badRequest": {"httpStatusCode": 400}}, "message": "RAW"},
+                            "skip_usage": True,
+                        },
+                    ],
+                }),
+            }
+            worker1 = Session(self.cfg_row, asyncio.Event())
+            try:
+                state = {
+                    "identity": worker1.identity,
+                    "introduced": True,
+                    "introduction_version": 1,
+                    "header_tag": "prior-header-tag",
+                    "id": "poisoned-disk-thread",
+                    "thread_id": "poisoned-disk-thread",
+                }
+                store.atomic_write_bytes(worker1.state_path, json.dumps(state).encode(), private_acl=True)
+                await worker1.connect()
+                self.assertEqual(worker1.adapter.session_id, "poisoned-disk-thread")
+
+                _, sent1 = self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "msg 1"})
+                mid1 = sent1["message"]["id"]
+                with self.assertLogs("legatuslib.codex", level="WARNING"):
+                    await worker1.step(True)
+
+                _, page1 = self.o.call("GET", f"/api/v1/conversations/{sent1['message']['conversation_id']}/messages")
+                replies1 = [m["body"] for m in page1["messages"] if (m.get("reply_to") or {}).get("id") == mid1]
+                self.assertEqual(replies1, ["The agent could not complete this turn."])
+
+                status1 = store.read_json(worker1.status_path)
+                self.assertEqual(status1["stop_reason"], "failed")
+                self.assertEqual(status1["last_error"], "codex:model_error:badRequest:http_400")
+
+                cleared = store.read_json(worker1.state_path)
+                self.assertNotIn("id", cleared)
+                self.assertNotIn("thread_id", cleared)
+                self.assertFalse(cleared["introduced"])
+            finally:
+                await worker1.disconnect()
+
+            # A brand-new Session constructed from disk must NOT resume poisoned-disk-thread.
+            self.trace.write_text("", encoding="utf-8")
+            self.cfg_row["env"] = {
+                "LEGATUS_TEST_TRACE": str(self.trace),
+                "LEGATUS_TEST_CODEX": json.dumps({
+                    "echo_resume_id": True,
+                    "thread_ids": ["fresh-worker-thread-2"],
+                    "turns": [{"text": "OK"}],
+                }),
+            }
+            worker2 = Session(self.cfg_row, asyncio.Event())
+            try:
+                await worker2.connect()
+                self.assertEqual(worker2.adapter.session_id, "fresh-worker-thread-2")
+
+                _, sent2 = self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "msg 2"})
+                mid2 = sent2["message"]["id"]
+                await worker2.step(True)
+
+                _, page2 = self.o.call("GET", f"/api/v1/conversations/{sent2['message']['conversation_id']}/messages")
+                replies2 = [m["body"] for m in page2["messages"] if (m.get("reply_to") or {}).get("id") == mid2]
+                self.assertEqual(replies2, ["OK"])
+
+                saved2 = store.read_json(worker2.state_path)
+                self.assertEqual(saved2["id"], "fresh-worker-thread-2")
+                self.assertEqual(saved2["thread_id"], "fresh-worker-thread-2")
+                trace2 = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertNotIn("thread/resume", [m["method"] for m in trace2])
+                self.assertIn("thread/start", [m["method"] for m in trace2])
+            finally:
+                await worker2.disconnect()
+
+        asyncio.run(check())
+
+    def test_pre_turn_rpc_error_preserves_status_last_error_and_generic_reply(self):
+        async def check():
+            # Subcase A: transient/server RpcError(-32001) preserves last_error without discarding resumed thread.
+            self.cfg_row["env"] = {
+                "LEGATUS_TEST_TRACE": str(self.trace),
+                "LEGATUS_TEST_CODEX": json.dumps({"echo_resume_id": True, "rpc_error": -32001}),
+            }
+            worker1 = Session(self.cfg_row, asyncio.Event())
+            try:
+                state = {
+                    "identity": worker1.identity,
+                    "introduced": True,
+                    "introduction_version": 1,
+                    "header_tag": "prior-header-tag",
+                    "id": "keep-on-rpc-32001",
+                    "thread_id": "keep-on-rpc-32001",
+                }
+                store.atomic_write_bytes(worker1.state_path, json.dumps(state).encode(), private_acl=True)
+                await worker1.connect()
+                _, sent1 = self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "rpc -32001"})
+                mid1 = sent1["message"]["id"]
+                with self.assertLogs("legatuslib.codex", level="WARNING") as logs1:
+                    await worker1.step(True)
+
+                _, page1 = self.o.call("GET", f"/api/v1/conversations/{sent1['message']['conversation_id']}/messages")
+                replies1 = [m["body"] for m in page1["messages"] if (m.get("reply_to") or {}).get("id") == mid1]
+                self.assertEqual(replies1, ["The agent could not complete this turn."])
+                self.assertNotIn("-32001", replies1[0])
+                self.assertIn("diag=codex:rpc_error:-32001", "\n".join(logs1.output))
+                self.assertFalse(worker1.adapter.resume_cleared)
+
+                status1 = store.read_json(worker1.status_path)
+                self.assertEqual(status1["phase"], "idle")
+                self.assertEqual(status1["stop_reason"], "error")
+                self.assertEqual(status1["last_error"], "codex:rpc_error:-32001")
+
+                saved1 = store.read_json(worker1.state_path)
+                self.assertEqual(saved1["thread_id"], "keep-on-rpc-32001")
+                self.assertEqual(saved1["id"], "keep-on-rpc-32001")
+            finally:
+                await worker1.disconnect()
+
+            # Fresh worker still resumes keep-on-rpc-32001 cleanly.
+            self.trace.write_text("", encoding="utf-8")
+            self.cfg_row["env"] = {
+                "LEGATUS_TEST_TRACE": str(self.trace),
+                "LEGATUS_TEST_CODEX": json.dumps({"echo_resume_id": True, "turns": [{"text": "OK"}]}),
+            }
+            worker1b = Session(self.cfg_row, asyncio.Event())
+            try:
+                await worker1b.connect()
+                self.assertEqual(worker1b.adapter.session_id, "keep-on-rpc-32001")
+                _, sent1b = self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "recover after 32001"})
+                mid1b = sent1b["message"]["id"]
+                await worker1b.step(True)
+                _, page1b = self.o.call("GET", f"/api/v1/conversations/{sent1b['message']['conversation_id']}/messages")
+                self.assertEqual([m["body"] for m in page1b["messages"] if (m.get("reply_to") or {}).get("id") == mid1b], ["OK"])
+                trace1b = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertIn("thread/resume", [m["method"] for m in trace1b])
+            finally:
+                await worker1b.disconnect()
+
+            # Subcase B: generic RpcError(-32602) without thread-fault evidence keeps thread while persisting last_error.
+            self.trace.write_text("", encoding="utf-8")
+            self.cfg_row["env"] = {
+                "LEGATUS_TEST_TRACE": str(self.trace),
+                "LEGATUS_TEST_CODEX": json.dumps({"echo_resume_id": True, "rpc_error": -32602}),
+            }
+            worker2 = Session(self.cfg_row, asyncio.Event())
+            try:
+                await worker2.connect()
+                _, sent2 = self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "pre-turn rpc -32602"})
+                mid2 = sent2["message"]["id"]
+                with self.assertLogs("legatuslib.codex", level="WARNING") as logs2:
+                    await worker2.step(True)
+
+                _, page2 = self.o.call("GET", f"/api/v1/conversations/{sent2['message']['conversation_id']}/messages")
+                replies2 = [m["body"] for m in page2["messages"] if (m.get("reply_to") or {}).get("id") == mid2]
+                self.assertEqual(replies2, ["The agent could not complete this turn."])
+                self.assertNotIn("RAW_PRIVATE_ERROR", replies2[0])
+                self.assertNotIn("-32602", replies2[0])
+
+                joined2 = "\n".join(logs2.output)
+                self.assertIn("diag=codex:rpc_error:-32602", joined2)
+                self.assertIn("model=custom", joined2)
+                self.assertIn("effort=low", joined2)
+                self.assertNotIn("RAW_PRIVATE_ERROR", joined2)
+                self.assertFalse(worker2.adapter.resume_cleared)
+
+                status2 = store.read_json(worker2.status_path)
+                self.assertEqual(status2["phase"], "idle")
+                self.assertEqual(status2["stop_reason"], "error")
+                self.assertEqual(status2["last_error"], "codex:rpc_error:-32602")
+                self.assertEqual(store.read_json(worker2.state_path)["thread_id"], "keep-on-rpc-32001")
+            finally:
+                await worker2.disconnect()
+
+            # Subcase B2: parameter/effort RpcError(-32602) mentioning "Invalid ... on this thread." keeps resumed thread.
+            self.trace.write_text("", encoding="utf-8")
+            self.cfg_row["env"] = {
+                "LEGATUS_TEST_TRACE": str(self.trace),
+                "LEGATUS_TEST_CODEX": json.dumps({
+                    "echo_resume_id": True,
+                    "rpc_error": -32602,
+                    "rpc_error_message": "Invalid reasoning effort for the requested model on this thread.",
+                }),
+            }
+            worker2b = Session(self.cfg_row, asyncio.Event())
+            try:
+                await worker2b.connect()
+                _, sent2b = self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "bad effort on thread"})
+                mid2b = sent2b["message"]["id"]
+                with self.assertLogs("legatuslib.codex", level="WARNING"):
+                    await worker2b.step(True)
+
+                _, page2b = self.o.call("GET", f"/api/v1/conversations/{sent2b['message']['conversation_id']}/messages")
+                replies2b = [m["body"] for m in page2b["messages"] if (m.get("reply_to") or {}).get("id") == mid2b]
+                self.assertEqual(replies2b, ["The agent could not complete this turn."])
+                self.assertFalse(worker2b.adapter.resume_cleared)
+
+                status2b = store.read_json(worker2b.status_path)
+                self.assertEqual(status2b["stop_reason"], "error")
+                self.assertEqual(status2b["last_error"], "codex:rpc_error:-32602")
+
+                saved2b = store.read_json(worker2b.state_path)
+                self.assertEqual(saved2b["id"], "keep-on-rpc-32001")
+                self.assertEqual(saved2b["thread_id"], "keep-on-rpc-32001")
+            finally:
+                await worker2b.disconnect()
+
+            # Subcase B2b: "Invalid thread configuration: ..." compound noun phrase keeps resumed thread.
+            self.trace.write_text("", encoding="utf-8")
+            self.cfg_row["env"] = {
+                "LEGATUS_TEST_TRACE": str(self.trace),
+                "LEGATUS_TEST_CODEX": json.dumps({
+                    "echo_resume_id": True,
+                    "rpc_error": -32602,
+                    "rpc_error_message": "Invalid thread configuration: unsupported reasoning effort",
+                }),
+            }
+            worker2b2 = Session(self.cfg_row, asyncio.Event())
+            try:
+                await worker2b2.connect()
+                _, sent2b2 = self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "bad thread cfg"})
+                mid2b2 = sent2b2["message"]["id"]
+                with self.assertLogs("legatuslib.codex", level="WARNING"):
+                    await worker2b2.step(True)
+
+                _, page2b2 = self.o.call("GET", f"/api/v1/conversations/{sent2b2['message']['conversation_id']}/messages")
+                self.assertEqual([m["body"] for m in page2b2["messages"] if (m.get("reply_to") or {}).get("id") == mid2b2],
+                                 ["The agent could not complete this turn."])
+                self.assertFalse(worker2b2.adapter.resume_cleared)
+                self.assertIsNone(worker2b2.adapter.cleared_thread_id)
+
+                status2b2 = store.read_json(worker2b2.status_path)
+                self.assertEqual(status2b2["stop_reason"], "error")
+                self.assertEqual(status2b2["last_error"], "codex:rpc_error:-32602")
+
+                saved2b2 = store.read_json(worker2b2.state_path)
+                self.assertEqual(saved2b2["id"], "keep-on-rpc-32001")
+                self.assertEqual(saved2b2["thread_id"], "keep-on-rpc-32001")
+            finally:
+                await worker2b2.disconnect()
+
+            self.trace.write_text("", encoding="utf-8")
+            self.cfg_row["env"] = {
+                "LEGATUS_TEST_TRACE": str(self.trace),
+                "LEGATUS_TEST_CODEX": json.dumps({"echo_resume_id": True, "turns": [{"text": "OK"}]}),
+            }
+            worker2c = Session(self.cfg_row, asyncio.Event())
+            try:
+                await worker2c.connect()
+                self.assertEqual(worker2c.adapter.session_id, "keep-on-rpc-32001")
+                _, sent2c = self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "resume after bad effort"})
+                mid2c = sent2c["message"]["id"]
+                await worker2c.step(True)
+                _, page2c = self.o.call("GET", f"/api/v1/conversations/{sent2c['message']['conversation_id']}/messages")
+                self.assertEqual([m["body"] for m in page2c["messages"] if (m.get("reply_to") or {}).get("id") == mid2c], ["OK"])
+                trace2c = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertIn("thread/resume", [m["method"] for m in trace2c])
+            finally:
+                await worker2c.disconnect()
+
+            # Subcase B3: structured data.code="unsupported_model" takes precedence over text on turn/start.
+            self.trace.write_text("", encoding="utf-8")
+            self.cfg_row["env"] = {
+                "LEGATUS_TEST_TRACE": str(self.trace),
+                "LEGATUS_TEST_CODEX": json.dumps({
+                    "echo_resume_id": True,
+                    "rpc_error": -32602,
+                    "rpc_error_message": "Invalid model for this thread; thread not found",
+                    "rpc_error_data": {"code": "unsupported_model"},
+                }),
+            }
+            worker2d = Session(self.cfg_row, asyncio.Event())
+            try:
+                await worker2d.connect()
+                _, sent2d = self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "structured unsupported"})
+                mid2d = sent2d["message"]["id"]
+                with self.assertLogs("legatuslib.codex", level="WARNING"):
+                    await worker2d.step(True)
+
+                _, page2d = self.o.call("GET", f"/api/v1/conversations/{sent2d['message']['conversation_id']}/messages")
+                self.assertEqual([m["body"] for m in page2d["messages"] if (m.get("reply_to") or {}).get("id") == mid2d],
+                                 ["The agent could not complete this turn."])
+                self.assertFalse(worker2d.adapter.resume_cleared)
+                self.assertIsNone(worker2d.adapter.cleared_thread_id)
+                self.assertEqual(store.read_json(worker2d.status_path)["last_error"], "codex:rpc_error:-32602")
+                self.assertEqual(store.read_json(worker2d.state_path)["thread_id"], "keep-on-rpc-32001")
+            finally:
+                await worker2d.disconnect()
+
+            # Subcase C: thread-fault RpcError(-32602, "thread not found ...") discards disk thread for fresh worker.
+            self.trace.write_text("", encoding="utf-8")
+            self.cfg_row["env"] = {
+                "LEGATUS_TEST_TRACE": str(self.trace),
+                "LEGATUS_TEST_CODEX": json.dumps({
+                    "echo_resume_id": True,
+                    "rpc_error": -32602,
+                    "rpc_error_message": "thread not found: dead-rpc-thread PRIVATE_RAW",
+                }),
+            }
+            worker3 = Session(self.cfg_row, asyncio.Event())
+            try:
+                state3 = {
+                    "identity": worker3.identity,
+                    "introduced": True,
+                    "introduction_version": 1,
+                    "header_tag": "prior-header-tag",
+                    "id": "dead-rpc-thread",
+                    "thread_id": "dead-rpc-thread",
+                }
+                store.atomic_write_bytes(worker3.state_path, json.dumps(state3).encode(), private_acl=True)
+                await worker3.connect()
+                _, sent3 = self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "dead thread rpc"})
+                mid3 = sent3["message"]["id"]
+                with self.assertLogs("legatuslib.codex", level="WARNING") as logs3:
+                    await worker3.step(True)
+
+                _, page3 = self.o.call("GET", f"/api/v1/conversations/{sent3['message']['conversation_id']}/messages")
+                replies3 = [m["body"] for m in page3["messages"] if (m.get("reply_to") or {}).get("id") == mid3]
+                self.assertEqual(replies3, ["The agent could not complete this turn."])
+                self.assertNotIn("PRIVATE_RAW", replies3[0])
+                self.assertNotIn("PRIVATE_RAW", "\n".join(logs3.output))
+                self.assertTrue(worker3.adapter.resume_cleared)
+
+                status3 = store.read_json(worker3.status_path)
+                self.assertEqual(status3["stop_reason"], "error")
+                self.assertEqual(status3["last_error"], "codex:rpc_error:-32602")
+
+                saved3 = store.read_json(worker3.state_path)
+                self.assertNotIn("id", saved3)
+                self.assertNotIn("thread_id", saved3)
+            finally:
+                await worker3.disconnect()
+
+            self.trace.write_text("", encoding="utf-8")
+            self.cfg_row["env"] = {
+                "LEGATUS_TEST_TRACE": str(self.trace),
+                "LEGATUS_TEST_CODEX": json.dumps({
+                    "echo_resume_id": True,
+                    "thread_ids": ["fresh-after-dead-rpc"],
+                    "turns": [{"text": "OK"}],
+                }),
+            }
+            worker4 = Session(self.cfg_row, asyncio.Event())
+            try:
+                await worker4.connect()
+                self.assertEqual(worker4.adapter.session_id, "fresh-after-dead-rpc")
+                trace4 = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertNotIn("thread/resume", [m["method"] for m in trace4])
+                self.assertIn("thread/start", [m["method"] for m in trace4])
+            finally:
+                await worker4.disconnect()
+
+        asyncio.run(check())
+
+    def test_replacement_thread_survives_later_rpc_error(self):
+        async def check():
+            # Thread A rotates to healthy B, B completes a turn and persists, then B hits -32001.
+            self.cfg_row["env"] = {
+                "LEGATUS_TEST_TRACE": str(self.trace),
+                "LEGATUS_TEST_CODEX": json.dumps({
+                    "echo_resume_id": True,
+                    "thread_ids": ["healthy-thread-b"],
+                    "turns": [
+                        {"error_payload": {"codexErrorInfo": {"badRequest": {"httpStatusCode": 400}}}, "skip_usage": True},
+                        {"text": "OK-on-B"},
+                        {"rpc_error": -32001},
+                    ],
+                }),
+            }
+            worker1 = Session(self.cfg_row, asyncio.Event())
+            try:
+                state = {
+                    "identity": worker1.identity,
+                    "introduced": True,
+                    "introduction_version": 1,
+                    "header_tag": "prior-header-tag",
+                    "id": "old-thread-a",
+                    "thread_id": "old-thread-a",
+                }
+                store.atomic_write_bytes(worker1.state_path, json.dumps(state).encode(), private_acl=True)
+                await worker1.connect()
+
+                # Turn 1: poisoned old-thread-a rotates to healthy-thread-b (resume_cleared stays True until OK).
+                self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "rotate a to b"})
+                await worker1.step(True)
+                self.assertEqual(worker1.adapter.session_id, "healthy-thread-b")
+                self.assertEqual(store.read_json(worker1.state_path)["thread_id"], "healthy-thread-b")
+
+                # Turn 2: healthy-thread-b succeeds; Turn 3: transient -32001 closes connection.
+                self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "succeed on b"})
+                await worker1.step(True)
+
+                _, sent3 = self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "rpc -32001 on b"})
+                mid3 = sent3["message"]["id"]
+                with self.assertLogs("legatuslib.codex", level="WARNING"):
+                    await worker1.step(True)
+
+                _, page3 = self.o.call("GET", f"/api/v1/conversations/{sent3['message']['conversation_id']}/messages")
+                self.assertEqual([m["body"] for m in page3["messages"] if (m.get("reply_to") or {}).get("id") == mid3],
+                                 ["The agent could not complete this turn."])
+                self.assertEqual(store.read_json(worker1.status_path)["last_error"], "codex:rpc_error:-32001")
+
+                saved_after = store.read_json(worker1.state_path)
+                self.assertEqual(saved_after["id"], "healthy-thread-b")
+                self.assertEqual(saved_after["thread_id"], "healthy-thread-b")
+            finally:
+                await worker1.disconnect()
+
+            # Also verify a transient -32001 on thread/resume keeps healthy-thread-b intact on disk.
+            self.trace.write_text("", encoding="utf-8")
+            self.cfg_row["env"] = {
+                "LEGATUS_TEST_TRACE": str(self.trace),
+                "LEGATUS_TEST_CODEX": json.dumps({"echo_resume_id": True, "reject_resume": -32001}),
+            }
+            worker_resume_err = Session(self.cfg_row, asyncio.Event())
+            try:
+                with self.assertLogs("legatuslib.codex", level="WARNING"), self.assertRaises(RpcError):
+                    await worker_resume_err.connect()
+                self.assertEqual(store.read_json(worker_resume_err.state_path)["thread_id"], "healthy-thread-b")
+            finally:
+                await worker_resume_err.disconnect()
+
+            # Unstructured -32602/-32600 parameter errors on thread/resume keep healthy-thread-b without thread/start.
+            for code, msg in (
+                (-32602, "Invalid sandbox policy for this thread"),
+                (-32602, "Thread is missing required parameter 'model'"),
+                (-32602, "Missing thread ID in request parameters"),
+                (-32602, "Invalid thread.model: expected a string"),
+                (-32600, "Invalid sandbox policy for this thread"),
+                (-32600, "Thread is missing required parameter 'model'"),
+                (-32600, "Invalid thread rollout configuration: unsupported encoding"),
+                (-32600, "Invalid thread.rollout: unsupported encoding"),
+            ):
+                self.trace.write_text("", encoding="utf-8")
+                self.cfg_row["env"] = {
+                    "LEGATUS_TEST_TRACE": str(self.trace),
+                    "LEGATUS_TEST_CODEX": json.dumps({
+                        "echo_resume_id": True,
+                        "reject_resume": {"code": code, "message": msg},
+                    }),
+                }
+                worker_resume_param = Session(self.cfg_row, asyncio.Event())
+                try:
+                    with self.assertLogs("legatuslib.codex", level="WARNING"), self.assertRaises(RpcError) as err:
+                        await worker_resume_param.connect()
+                    self.assertEqual(err.exception.code, code)
+                    self.assertFalse(err.exception.thread_fault)
+                    self.assertFalse(worker_resume_param.adapter.resume_cleared)
+                    self.assertIsNone(worker_resume_param.adapter.cleared_thread_id)
+                    trace_param = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines() if line.strip()]
+                    self.assertIn("thread/resume", [m["method"] for m in trace_param])
+                    self.assertNotIn("thread/start", [m["method"] for m in trace_param])
+                    saved_param = store.read_json(worker_resume_param.state_path)
+                    self.assertEqual(saved_param["id"], "healthy-thread-b")
+                    self.assertEqual(saved_param["thread_id"], "healthy-thread-b")
+                finally:
+                    await worker_resume_param.disconnect()
+
+            # Fresh worker still resumes healthy-thread-b cleanly without issuing thread/start.
+            self.trace.write_text("", encoding="utf-8")
+            self.cfg_row["env"] = {
+                "LEGATUS_TEST_TRACE": str(self.trace),
+                "LEGATUS_TEST_CODEX": json.dumps({"echo_resume_id": True, "turns": [{"text": "OK-after-32001"}]}),
+            }
+            worker2 = Session(self.cfg_row, asyncio.Event())
+            try:
+                await worker2.connect()
+                self.assertEqual(worker2.adapter.session_id, "healthy-thread-b")
+                _, sent4 = self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "resume b"})
+                mid4 = sent4["message"]["id"]
+                await worker2.step(True)
+                _, page4 = self.o.call("GET", f"/api/v1/conversations/{sent4['message']['conversation_id']}/messages")
+                self.assertEqual([m["body"] for m in page4["messages"] if (m.get("reply_to") or {}).get("id") == mid4],
+                                 ["OK-after-32001"])
+                trace2 = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertIn("thread/resume", [m["method"] for m in trace2])
+                self.assertNotIn("thread/start", [m["method"] for m in trace2])
+            finally:
+                await worker2.disconnect()
+
+            # Positive control: confirmed "thread not found" on thread/resume replaces both saved IDs.
+            self.trace.write_text("", encoding="utf-8")
+            self.cfg_row["env"] = {
+                "LEGATUS_TEST_TRACE": str(self.trace),
+                "LEGATUS_TEST_CODEX": json.dumps({
+                    "echo_resume_id": True,
+                    "thread_ids": ["replacement-thread-c"],
+                    "reject_resume": {"code": -32602, "message": "thread not found"},
+                }),
+            }
+            worker_resume_control = Session(self.cfg_row, asyncio.Event())
+            try:
+                await worker_resume_control.connect()
+                self.assertTrue(worker_resume_control.adapter.resume_cleared)
+                self.assertEqual(worker_resume_control.adapter.session_id, "replacement-thread-c")
+                trace_ctl = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertIn("thread/resume", [m["method"] for m in trace_ctl])
+                self.assertIn("thread/start", [m["method"] for m in trace_ctl])
+                saved_ctl = store.read_json(worker_resume_control.state_path)
+                self.assertEqual(saved_ctl["id"], "replacement-thread-c")
+                self.assertEqual(saved_ctl["thread_id"], "replacement-thread-c")
+            finally:
+                await worker_resume_control.disconnect()
+
+            # Windows Codex native -32600 "no rollout found for thread id" also recovers and persists replacement.
+            self.trace.write_text("", encoding="utf-8")
+            self.cfg_row["env"] = {
+                "LEGATUS_TEST_TRACE": str(self.trace),
+                "LEGATUS_TEST_CODEX": json.dumps({
+                    "echo_resume_id": True,
+                    "thread_ids": ["replacement-thread-d"],
+                    "reject_resume": {
+                        "code": -32600,
+                        "message": "no rollout found for thread id replacement-thread-c",
+                    },
+                }),
+            }
+            worker_resume_rollout = Session(self.cfg_row, asyncio.Event())
+            try:
+                await worker_resume_rollout.connect()
+                self.assertTrue(worker_resume_rollout.adapter.resume_cleared)
+                self.assertEqual(worker_resume_rollout.adapter.session_id, "replacement-thread-d")
+                trace_rollout = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertIn("thread/resume", [m["method"] for m in trace_rollout])
+                self.assertIn("thread/start", [m["method"] for m in trace_rollout])
+                saved_rollout = store.read_json(worker_resume_rollout.state_path)
+                self.assertEqual(saved_rollout["id"], "replacement-thread-d")
+                self.assertEqual(saved_rollout["thread_id"], "replacement-thread-d")
+            finally:
+                await worker_resume_rollout.disconnect()
+
+            self.trace.write_text("", encoding="utf-8")
+            self.cfg_row["env"] = {
+                "LEGATUS_TEST_TRACE": str(self.trace),
+                "LEGATUS_TEST_CODEX": json.dumps({"echo_resume_id": True, "turns": [{"text": "OK-after-rollout"}]}),
+            }
+            worker_after_rollout = Session(self.cfg_row, asyncio.Event())
+            try:
+                await worker_after_rollout.connect()
+                self.assertEqual(worker_after_rollout.adapter.session_id, "replacement-thread-d")
+                _, sent5 = self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "resume d"})
+                mid5 = sent5["message"]["id"]
+                await worker_after_rollout.step(True)
+                _, page5 = self.o.call("GET", f"/api/v1/conversations/{sent5['message']['conversation_id']}/messages")
+                self.assertEqual([m["body"] for m in page5["messages"] if (m.get("reply_to") or {}).get("id") == mid5],
+                                 ["OK-after-rollout"])
+                trace_after = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines() if line.strip()]
+                resume_req = next(m for m in trace_after if m["method"] == "thread/resume")
+                self.assertEqual(resume_req["params"]["threadId"], "replacement-thread-d")
+                self.assertNotIn("thread/start", [m["method"] for m in trace_after])
+            finally:
+                await worker_after_rollout.disconnect()
+
+        asyncio.run(check())
+
+    def test_graceful_drain_preserves_failed_turn_diagnostic(self):
+        self.cfg_row["env"] = {
+            "LEGATUS_TEST_TRACE": str(self.trace),
+            "LEGATUS_TEST_CODEX": json.dumps({
+                "turns": [{
+                    "error_payload": {"codexErrorInfo": {"badRequest": {"httpStatusCode": 400}}, "message": "DRAIN_RAW"},
+                    "skip_usage": True,
+                }],
+            }),
+        }
+
+        async def check():
+            stop = asyncio.Event()
+            worker = Session(self.cfg_row, stop)
+            try:
+                await worker.connect()
+                orig_on_event = worker.adapter.on_event
+
+                def trigger_drain(event):
+                    if event.get("kind") == "turn.started":
+                        stop.set()
+                    return orig_on_event(event)
+
+                worker.adapter.on_event = trigger_drain
+                _, sent = self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "fail while draining"})
+                mid = sent["message"]["id"]
+                with self.assertLogs("legatuslib.codex", level="WARNING") as logs:
+                    await worker.turn(sent["message"])
+
+                _, page = self.o.call("GET", f"/api/v1/conversations/{sent['message']['conversation_id']}/messages")
+                replies = [m["body"] for m in page["messages"] if (m.get("reply_to") or {}).get("id") == mid]
+                self.assertEqual(replies, ["The agent could not complete this turn."])
+                joined = "\n".join(logs.output)
+                self.assertIn("diag=codex:model_error:badRequest:http_400", joined)
+                self.assertNotIn("DRAIN_RAW", joined)
+
+                status = store.read_json(worker.status_path)
+                self.assertEqual(status["phase"], "draining")
+                self.assertEqual(status["stop_reason"], "failed")
+                self.assertEqual(status["last_error"], "codex:model_error:badRequest:http_400")
+            finally:
+                await worker.disconnect()
+
+        asyncio.run(check())
+
 
 class Contract(unittest.TestCase):
     def test_reconnect_pool_evidence_distinguishes_reassignment_from_omitted_fields(self):
@@ -1425,9 +2449,220 @@ class Contract(unittest.TestCase):
 
     def test_errors(self):
         for error, kind in [("usageLimitExceeded", "quota"), ("rateLimitExceeded","quota"), ("unauthorized","auth_required"),
+                            ("invalid_api_key", "auth_required"),
                             ("contextWindowExceeded","context_full"), ("serverOverloaded","upstream"),
+                            ("internalServerError", "upstream"),
+                            ({"internalServerError": {"httpStatusCode": 503}}, "upstream"),
+                            ("responseTooManyFailedAttempts", "upstream"),
                             ({"responseStreamDisconnected": {}}, "upstream"), ("unknown", "model_error")]:
             self.assertEqual(error_kind({"codexErrorInfo": error}), kind)
+        self.assertEqual(error_kind({"codexErrorInfo": "internalServerError", "httpStatusCode": 503}), "upstream")
+        self.assertEqual(error_kind({"codexErrorInfo": "other", "httpStatusCode": 503}), "upstream")
+        self.assertEqual(error_kind({"codexErrorInfo": "other", "code": "service_unavailable"}), "upstream")
+        self.assertEqual(error_kind({"httpStatusCode": 429, "code": "rate_limit_exceeded"}), "quota")
+        self.assertEqual(error_kind({"codexErrorInfo": "other", "httpStatusCode": 429, "code": "rate_limit_exceeded"}), "quota")
+        self.assertEqual(error_kind({"codexErrorInfo": "badRequest", "httpStatusCode": 429, "code": "rate_limit_exceeded"}), "quota")
+        self.assertEqual(error_kind({"code": "invalid_api_key"}), "auth_required")
+        self.assertEqual(error_kind({"codexErrorInfo": "other", "httpStatusCode": 401}), "auth_required")
+        self.assertEqual(error_kind({"codexErrorInfo": "other", "code": "context_length_exceeded"}), "context_full")
+
+    def test_error_diagnostic_allowlist_and_sanitization(self):
+        cases = [
+            (None, "codex:model_error:missing"),
+            ("raw secret string /etc/passwd", "codex:model_error:malformed"),
+            ({}, "codex:model_error:missing"),
+            ({"codexErrorInfo": "usageLimitExceeded", "message": "RAW_PROMPT"}, "codex:quota:usageLimitExceeded"),
+            ({"codexErrorInfo": "unauthorized", "code": "invalid_api_key"}, "codex:auth_required:unauthorized:invalid_api_key"),
+            ({"code": "invalid_api_key"}, "codex:auth_required:missing:invalid_api_key"),
+            ({"httpStatusCode": 429, "code": "rate_limit_exceeded"}, "codex:quota:missing:http_429"),
+            ({"codexErrorInfo": "badRequest", "httpStatusCode": 429, "code": "rate_limit_exceeded"},
+             "codex:quota:badRequest:http_429"),
+            ({"codexErrorInfo": "other", "httpStatusCode": 401}, "codex:auth_required:other:http_401"),
+            ({"codexErrorInfo": "other", "code": "context_length_exceeded"}, "codex:context_full:other:context_length_exceeded"),
+            ({"codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 502}}, "additionalDetails": "C:/PRIVATE_PATH"},
+             "codex:upstream:httpConnectionFailed:http_502"),
+            ({"codexErrorInfo": {"internalServerError": {"httpStatusCode": 503}}, "message": "RAW_503"},
+             "codex:upstream:internalServerError:http_503"),
+            ({"codexErrorInfo": "internalServerError", "httpStatusCode": 503},
+             "codex:upstream:internalServerError:http_503"),
+            ({"codexErrorInfo": "other", "httpStatusCode": 503},
+             "codex:upstream:other:http_503"),
+            ({"codexErrorInfo": "other", "code": "service_unavailable"},
+             "codex:upstream:other:service_unavailable"),
+            ({"codexErrorInfo": {"badRequest": {"httpStatusCode": 400, "code": "model_not_found"}},
+              "message": "model gpt-6.1-sol rejected for user prompt"},
+             "codex:model_error:badRequest:http_400"),
+            ({"codexErrorInfo": "other", "code": "UNSUPPORTED_MODEL", "message": "secret"},
+             "codex:model_error:other:unsupported_model"),
+            ({"codexErrorInfo": "customUnlistedLeak/PRIVATE_TOKEN", "code": "custom_leak", "httpStatusCode": 999},
+             "codex:model_error:unlisted"),
+            ({"codexErrorInfo": "other", "httpStatusCode": True, "code": "bad_request"},
+             "codex:model_error:other:bad_request"),
+        ]
+        for payload, expected in cases:
+            with self.subTest(payload=payload):
+                diag = error_diagnostic(payload)
+                self.assertEqual(diag, expected)
+                self.assertLessEqual(len(diag), 64)
+                self.assertRegex(diag, r"^[A-Za-z0-9._:/-]+$")
+                for secret in ("RAW_PROMPT", "RAW_503", "/etc/passwd", "C:/PRIVATE_PATH", "PRIVATE_TOKEN", "customUnlistedLeak", "custom_leak"):
+                    self.assertNotIn(secret, diag)
+
+    def test_log_model_and_effort_tags_reject_paths_and_custom_values(self):
+        for model in ("gpt-6.1-sol", "gpt-6.2-astra", "gpt-5.4", "gpt-5.3-codex", "o3", "o4-mini", "codex-mini-latest"):
+            self.assertEqual(_safe_model_tag(model), model)
+        for bad_model in ("/opt/private/models/secret-weights", "C:/PRIVATE_DIR/models/local", "../models/gpt-5",
+                          "fixture", "ft:gpt-4o:org:secret:1", "gpt-5/secret", "gpt-5.4.internal",
+                          "gpt-5-tok-9876543210", "gpt-5-secret-host", "tok_custom_987654", "org/model/token"):
+            self.assertEqual(_safe_model_tag(bad_model), "custom")
+        self.assertEqual(_safe_model_tag(None), "-")
+        self.assertEqual(_safe_model_tag(""), "-")
+
+        for effort, expected in [("none", "none"), ("off", "off"), ("default", "default"), ("on", "on"),
+                                 ("minimal", "minimal"), ("low", "low"), ("medium", "medium"),
+                                 ("high", "high"), ("xhigh", "xhigh"), ("max", "max"), ("XHigh", "xhigh")]:
+            self.assertEqual(_safe_effort_tag(effort), expected)
+        for bad_effort in ("ultra", "/opt/private/effort"):
+            self.assertEqual(_safe_effort_tag(bad_effort), "custom")
+        self.assertEqual(_safe_effort_tag(None), "-")
+        self.assertEqual(_safe_effort_tag(""), "-")
+
+    def test_rpc_thread_fault_message_classifier(self):
+        non_thread_params = (
+            "Invalid reasoning effort for the requested model on this thread.",
+            "Invalid sandbox policy for this thread",
+            "Invalid thread configuration: unsupported reasoning effort",
+            "Invalid thread settings",
+            "Invalid thread parameter: reasoningEffort",
+            "Missing thread input",
+            "thread configuration is invalid",
+            "Invalid model for this thread",
+            "Unknown model on thread",
+            "Missing input parameter for thread",
+            "Model not found for thread",
+            "Invalid thread/start parameters",
+            "thread effort is invalid",
+            "Cannot change sandbox policy on this thread: invalid value",
+            "Session token expired while updating thread",
+            "Thread is missing required parameter 'model'",
+            "Thread rollout is missing field 'model'",
+            "Thread missing sandbox",
+            "Thread 'thr_123' is missing required parameter 'model'",
+            "Thread is missing: required parameter 'model'",
+            "Thread closed the connection",
+            "Thread corrupted request payload",
+            "Thread invalid parameter",
+            "Model for this thread is invalid.",
+            "Reasoning effort for this thread is unknown.",
+            "Parameter 'model' on this thread is missing.",
+            "Model for this thread not found",
+            "Approval policy on this thread does not exist",
+            "config.thread is invalid",
+            "Invalid thread: unsupported reasoning effort",
+            "Invalid thread: unsupported_model",
+            "Invalid thread 'model' parameter",
+            "Invalid thread v2 parameter",
+            "Failed to resume: thread is missing required parameter 'model'",
+            "Missing thread ID in request parameters",
+            "Missing thread ID",
+            "Thread ID is missing",
+            "Thread ID is missing in request parameters",
+            "Thread ID not found in request parameters",
+            "Invalid thread rollout configuration: unsupported encoding",
+            "Invalid thread rollout: unsupported encoding",
+            "Invalid thread rollout, unsupported encoding",
+            "Invalid thread ID in request parameters",
+            "Invalid thread ID parameter: expected uuid",
+            "Invalid thread ID format",
+            "Invalid thread ID supplied",
+            "Invalid thread, unsupported model",
+            "no rollout found for thread id in request parameters",
+            "no rollout found for thread id configuration: unsupported encoding",
+            "no rollout found for thread configuration",
+            "thread_not_found policy is invalid",
+            "Invalid thread.model: expected a string",
+            "Invalid thread.model",
+            "Invalid thread.0: expected object",
+            "Invalid thread.id: expected uuid",
+            "Invalid thread.config.reasoningEffort",
+            "Invalid thread_id.format: expected uuid",
+            "Invalid thread id.format",
+            "Invalid thread rollout.encoding: unsupported",
+            "Invalid thread.rollout: unsupported encoding",
+            "Unknown thread.sandbox: invalid value",
+            "Invalid thread[0].model: expected a string",
+            "Invalid thread/model: expected a string",
+            "Invalid thread::model: expected a string",
+            "Invalid thread v2.model",
+            "Invalid thread 0.model: expected string",
+            "Invalid thread_not_found.policy: expected bool",
+            "config.thread_not_found",
+            "schema.invalid thread",
+            "non-invalid thread",
+            "Thread not found.model: expected string",
+            "Thread not found::model",
+            "Thread ID not found: missing required field 'model'",
+            "Thread rollout not found: unsupported encoding",
+            "Thread is invalid.model",
+            "Thread is missing.model",
+            "no rollout found for thread.model",
+            "no rollout found for thread id.format",
+            "no rollout found for thread id foo.bar",
+            "(invalid thread) parameter",
+            "(invalid thread).model",
+        )
+        for msg in non_thread_params:
+            with self.subTest(non_thread=msg):
+                self.assertIsNone(_THREAD_FAULT_RE.search(msg.lower()))
+
+        real_thread_faults = (
+            "thread not found",
+            "thread not found.",
+            "thread not found: dead-rpc-thread",
+            "thread not found: dead-rpc-thread PRIVATE_RAW",
+            "thread 'dead-rpc-thread' not found",
+            "thread thr_123 does not exist",
+            "thread does not exist: dead-rpc-thread",
+            "invalid thread",
+            "invalid thread.",
+            "invalid thread. Please start a new conversation.",
+            "invalid thread: thr_123",
+            "unknown thread 'thr_123'",
+            "unknown thread: 'thr_123'",
+            "invalid thread id",
+            "invalid thread id: thr_123",
+            "unknown thread id 'thr_123'",
+            "corrupt thread rollout",
+            "missing thread rollout",
+            "unknown thread",
+            "no such thread",
+            "thread has expired",
+            "thread is closed",
+            "thread rollout is corrupted",
+            "thread rollout is missing",
+            "thread is missing",
+            "thread is missing.",
+            "thread 'thr_123' is invalid",
+            "failed to resume: thread not found",
+            "resume failed: the thread has expired",
+            "cannot resume (thread 'thr_123' does not exist)",
+            "cannot resume (thread 'thr_123' does not exist).",
+            "cannot resume (thread expired): start a new one",
+            "rpc error: saved thread rollout is corrupted",
+            "failed because thread thr_123 was not found",
+            "no rollout found for thread id",
+            "no rollout found for thread id 0195a3c4-7f12-7000-8000-000000000001",
+            "no rollout found for thread id 0195a3c4-7f12-7000-8000-000000000001.",
+            "no rollout found for thread id healthy-thread-b",
+            "failed to resume: no rollout found for thread id 0195a3c4-7f12-7000-8000-000000000001",
+            "rollout not found for thread id 0195a3c4-7f12-7000-8000-000000000001",
+            "no rollout found for thread 'thr_123'",
+            "thread_not_found",
+            "thread_not_found: dead-rpc-thread",
+        )
+        for msg in real_thread_faults:
+            with self.subTest(thread_fault=msg):
+                self.assertIsNotNone(_THREAD_FAULT_RE.search(msg.lower()))
 
     def test_host_policy_is_selected_by_authenticated_kind(self):
         # Default (full_access_senders omitted or ["owner"]) caps agent at workspace_write.

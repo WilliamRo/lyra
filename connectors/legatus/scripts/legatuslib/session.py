@@ -496,8 +496,21 @@ class Session:
             self.restart_timer = None
 
     def save(self, **fields):
-        if self.stop.is_set() and fields.get("phase") not in (None, "stopped", "offline", "incompatible"):
+        orig_phase = fields.get("phase")
+        if self.stop.is_set() and orig_phase not in (None, "stopped", "offline", "incompatible"):
             fields["phase"] = "draining"
+        err = fields.get("last_error")
+        stop_reason = fields.get("stop_reason")
+        prev_phase = self.status.get("phase")
+        prev_failed = prev_phase in ("reply_pending", "draining") and self.status.get("stop_reason") == "failed"
+        prev_error = prev_phase in ("reply_pending", "draining") and self.status.get("stop_reason") == "error"
+        if (
+            (err is None and ((orig_phase == "reply_pending" and stop_reason == "failed") or (orig_phase == "idle" and prev_failed)))
+            or (err == "agent_error" and ((orig_phase == "reply_pending" and stop_reason == "error") or (orig_phase == "idle" and prev_error)))
+        ):
+            adapter_err = getattr(self.adapter, "last_error", None)
+            if isinstance(adapter_err, str) and adapter_err:
+                fields["last_error"] = adapter_err
         self.status.update(fields)
         store.write_json(self.status_path, self.status)
 
@@ -527,6 +540,21 @@ class Session:
                 state["thread_id"] = sid
             store.atomic_write_bytes(self.state_path, json.dumps(state).encode(), private_acl=True)
             self.saved_id = marker
+        elif not sid and getattr(self.adapter, "cleared_thread_id", None):
+            cleared_tid = self.adapter.cleared_thread_id
+            self.adapter.cleared_thread_id = None
+            previous = store.read_json(self.state_path) or {}
+            if previous.get("id") == cleared_tid or previous.get("thread_id") == cleared_tid:
+                cleaned = dict(previous)
+                cleaned.pop("id", None)
+                cleaned.pop("thread_id", None)
+                cleaned["introduced"] = False
+                cleaned["introduction_version"] = 0
+                cleaned["compaction"] = compact_state
+                if claimed:
+                    cleaned["host_workspace_claimed"] = True
+                store.atomic_write_bytes(self.state_path, json.dumps(cleaned).encode(), private_acl=True)
+                self.saved_id = None
 
     def _active_summary(self):
         return self._recovery_summary if self._recovery_summary is not None else self.summary
@@ -603,6 +631,12 @@ class Session:
             self.introduction_pending = False
             if self._is_host_claude() and getattr(self.adapter, "host_workspace_claimed", False):
                 self.host_workspace_claimed = True
+        elif kind == "session.cleared":
+            self.context_pct = None
+            self.introduction_version = 0
+            self.introduction_pending = False
+            self.persist_session()
+            return
         elif self.introduction_pending and (
             kind in ("message.delta", "message.final", "plan", "tool.started", "approval.decided")
             or (kind == "usage" and event["usage"].get("unknown") is not True)
