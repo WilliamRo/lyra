@@ -506,7 +506,13 @@ class ProjectsMixin:
       return {'candidates': self._intake_candidates(c, project['id'], exclude_principal_ids=excluded,
                                                      **_intake_options(options))}
 
-  def _project_access(self, c, actor, admin, project, action, task_id=None):
+  def _project_access(self, c, actor, admin, project, action, task_id=None, *, allow_read_all=True):
+    if not allow_read_all and not admin:
+      if not project or not c.execute(
+          'SELECT 1 FROM project_members WHERE project_id=? AND principal_id=?',
+          (project['id'], actor['id']),
+      ).fetchone():
+        raise ApiError(403, 'project_forbidden', 'project membership required')
     if admin or c.execute("SELECT 1 FROM principals WHERE id=? AND role IN ('senator','consul') AND status='admitted'",
                           (actor['id'],)).fetchone():
       return
@@ -722,9 +728,18 @@ class ProjectsMixin:
     return {'message_id': row['id'], 'conversation_id': row['conversation_id'],
             'created_at': row['created_at'], 'actor': actor}
 
-  def _scrub_agent_timeline(self, c, viewer, entries, origin=None, task_meta=None):
+  def _scrub_agent_timeline(self, c, viewer, entries, origin=None, task_meta=None, *, allow_read_all=True):
     if not viewer or viewer['kind'] != 'agent':
       return origin, entries
+    can_chat_cache = {}
+
+    def _can_read_conv(cid):
+      if cid is None:
+        return False
+      if cid not in can_chat_cache:
+        can_chat_cache[cid] = self._can_chat(c, cid, viewer)
+      return can_chat_cache[cid]
+
     conv_ids = [e.get('source_conversation_id') for e in entries if e.get('source_conversation_id') is not None]
     if origin and origin.get('conversation_id') is not None:
       conv_ids.append(origin['conversation_id'])
@@ -733,10 +748,13 @@ class ProjectsMixin:
     if uniq:
       rows = c.execute(f"SELECT id, kind FROM conversations WHERE id IN ({','.join('?' * len(uniq))})", uniq).fetchall()
       conv_kinds = {r['id']: r['kind'] for r in rows}
-    if origin and conv_kinds.get(origin.get('conversation_id')) == 'human_dm':
+    if origin and (conv_kinds.get(origin.get('conversation_id')) == 'human_dm'
+                   or (not allow_read_all and not _can_read_conv(origin.get('conversation_id')))):
       origin = None
       if task_meta is not None:
         task_meta['origin_message_id'] = None
+    elif origin is None and not allow_read_all and task_meta is not None:
+      task_meta['origin_message_id'] = None
     aids = set()
     for e in entries:
       art = e.get('artifact_refs')
@@ -766,12 +784,17 @@ class ProjectsMixin:
           if group[0]['uploader_id'] == viewer['id']:
             allowed_att.add(aid)
         elif all(r['conv_kind'] != 'human_dm' for r in attached):
-          allowed_att.add(aid)
+          if allow_read_all or any(_can_read_conv(r['conversation_id']) for r in attached):
+            allowed_att.add(aid)
     out = []
     for e in entries:
       src_cid = e.get('source_conversation_id')
       src_mid = e.get('source_message_id')
-      if src_cid is not None and conv_kinds.get(src_cid) == 'human_dm':
+      if not allow_read_all:
+        if (src_cid is not None or src_mid is not None) and not _can_read_conv(src_cid):
+          src_cid = None
+          src_mid = None
+      elif src_cid is not None and conv_kinds.get(src_cid) == 'human_dm':
         src_cid = None
         src_mid = None
       art = e.get('artifact_refs')
@@ -790,31 +813,47 @@ class ProjectsMixin:
         out.append(e)
     return origin, out
 
-  def _scrub_agent_task_views(self, c, viewer, tasks):
-    """Strip human_dm origin/current_work metadata from task summaries for agent viewers."""
+  def _scrub_agent_task_views(self, c, viewer, tasks, *, allow_read_all=True):
+    """Strip hidden origin/current_work metadata from task summaries for agent viewers."""
     if not viewer or viewer['kind'] != 'agent' or not tasks:
       return tasks
     origin_ids = tuple(dict.fromkeys(
       t['origin_message_id'] for t in tasks if type(t.get('origin_message_id')) is int
     ))
-    dm_origins = set()
+    blocked_origins = set()
+    readable_origins = set()
     if origin_ids:
       rows = c.execute(
-        f'SELECT m.id FROM messages m JOIN conversations cv ON cv.id=m.conversation_id '
-        f"WHERE cv.kind='human_dm' AND m.id IN ({','.join('?' * len(origin_ids))})",
+        f'SELECT m.id, m.conversation_id, cv.kind FROM messages m JOIN conversations cv ON cv.id=m.conversation_id '
+        f"WHERE m.id IN ({','.join('?' * len(origin_ids))})",
         origin_ids,
       ).fetchall()
-      dm_origins = {r['id'] for r in rows}
+      if allow_read_all:
+        blocked_origins = {r['id'] for r in rows if r['kind'] == 'human_dm'}
+      else:
+        can_chat_cache = {}
+        for r in rows:
+          if r['kind'] == 'human_dm':
+            continue
+          cid = r['conversation_id']
+          if cid not in can_chat_cache:
+            can_chat_cache[cid] = self._can_chat(c, cid, viewer)
+          if can_chat_cache[cid]:
+            readable_origins.add(r['id'])
     for t in tasks:
-      if t.get('origin_message_id') in dm_origins:
+      oid = t.get('origin_message_id')
+      if allow_read_all:
+        if oid in blocked_origins:
+          t['origin_message_id'] = None
+      elif type(oid) is int and oid not in readable_origins:
         t['origin_message_id'] = None
       cw = t.get('current_work')
       if isinstance(cw, dict):
-        _, [scrubbed] = self._scrub_agent_timeline(c, viewer, [cw])
+        _, [scrubbed] = self._scrub_agent_timeline(c, viewer, [cw], allow_read_all=allow_read_all)
         t['current_work'] = scrubbed
     return tasks
 
-  def task_timeline(self, tid, viewer=None):
+  def task_timeline(self, tid, viewer=None, *, require_membership=False, allow_read_all=True):
     """Structured execution timeline, phase durations, and audit metrics for one task."""
     with self.db.lock:
       c = self.db.conn
@@ -827,6 +866,12 @@ class ProjectsMixin:
       ).fetchone()
       if not row:
         raise ApiError(404, 'no_task', 'unknown task')
+      if require_membership and (
+        viewer is None
+        or c.execute('SELECT 1 FROM project_members WHERE project_id=? AND principal_id=?',
+                     (row['project_id'], viewer['id'])).fetchone() is None
+      ):
+        raise ApiError(403, 'project_forbidden', 'project membership required')
       task_meta = {
         'id': row['id'], 'project_id': row['project_id'], 'project_name': row['project_name'],
         'title': row['title'], 'status': row['status'], 'priority': row['priority'],
@@ -838,15 +883,26 @@ class ProjectsMixin:
       origin = self._origin_view(c, row['origin_message_id'])
       rows = c.execute(HISTORY_SELECT + ' WHERE h.task_id=? ORDER BY h.id', (tid,)).fetchall()
       entries = _entries(c, rows, attachments_root=self.settings.attachments_path, structured=True)
-      origin, entries = self._scrub_agent_timeline(c, viewer, entries, origin=origin, task_meta=task_meta)
+      origin, entries = self._scrub_agent_timeline(
+        c, viewer, entries, origin=origin, task_meta=task_meta, allow_read_all=allow_read_all,
+      )
       now = self.now()
       metrics = compute_timeline_metrics(task_meta, origin, entries, now)
-      viewer_scope = f"agent:{viewer['id']}" if (viewer and viewer['kind'] == 'agent') else 'owner'
+      if viewer and viewer['kind'] == 'agent':
+        viewer_scope = f"{'agent' if allow_read_all else 'mcp-agent'}:{viewer['id']}"
+      else:
+        viewer_scope = 'owner'
+      can_read_task_chat = (
+        allow_read_all
+        or (viewer is not None and row['conversation_id'] is not None
+            and self._can_chat(c, row['conversation_id'], viewer))
+      )
+      gantt_conv_id = row['conversation_id'] if can_read_task_chat else None
       gantt = load_gantt_timeline(
         c, task_meta, origin, entries, metrics, now,
-        conversation_id=row['conversation_id'],
+        conversation_id=gantt_conv_id,
         viewer_scope=viewer_scope,
-        cache_ns=getattr(self.db, 'cache_token', None),
+        cache_ns=getattr(self.db, 'cache_token', None) if allow_read_all else None,
         allow_release_ref=True,
       )
       return {
@@ -858,7 +914,7 @@ class ProjectsMixin:
         'people': _all_people(c),
       }
 
-  def add_task_history(self, actor, admin, tid, data):
+  def add_task_history(self, actor, admin, tid, data, *, allow_read_all=True):
     """A milestone (or status or note) line posted by someone who may edit the task."""
     now = self.now()
     with self.db.tx() as c:
@@ -867,7 +923,7 @@ class ProjectsMixin:
         raise ApiError(404, 'no_task', 'unknown task')
       pid = task['project_id']
       project = c.execute('SELECT * FROM projects WHERE id=?', (pid,)).fetchone()
-      self._project_access(c, actor, admin, project, 'edit_task', tid)
+      self._project_access(c, actor, admin, project, 'edit_task', tid, allow_read_all=allow_read_all)
       if not isinstance(data, dict):
         raise ApiError(422, 'bad_body', 'expected a JSON object')
       idem_key = validate_idempotency_key(data.get('idempotency_key'))
@@ -876,8 +932,12 @@ class ProjectsMixin:
         if existing:
           entry = _entries(c, [existing])[0]
           t_entry = _entries(c, [existing], attachments_root=self.settings.attachments_path, structured=True)[0]
-          _, [t_entry] = self._scrub_agent_timeline(c, actor, [t_entry])
-          view = next(t for t in self.projects_view(pid, actor=actor, admin=admin)[0]['tasks'] if t['id'] == tid)
+          _, [t_entry] = self._scrub_agent_timeline(c, actor, [t_entry], allow_read_all=allow_read_all)
+          view = next(t for t in self.projects_view(
+            pid, actor=actor, admin=admin, allow_read_all=allow_read_all,
+          )[0]['tasks'] if t['id'] == tid)
+          if not allow_read_all:
+            self._scrub_agent_task_views(c, actor, [view], allow_read_all=False)
           return {'entry': entry, 'timeline_entry': t_entry, 'task': view, 'idempotent': True}
       summary = _history_text(data.get('summary'), 'summary', SUMMARY_MAX, required=True)
       detail = _history_text(data.get('detail'), 'detail', DETAIL_MAX)
@@ -890,7 +950,9 @@ class ProjectsMixin:
       stage = validate_stage(data.get('stage'))
       verdict = validate_verdict(data.get('verdict'))
       visibility = validate_visibility(data.get('visibility'))
-      source_message_id = validate_message_ref(c, self, actor, admin, data.get('source_message_id'), 'source_message_id')
+      source_message_id = validate_message_ref(
+        c, self, actor, admin, data.get('source_message_id'), 'source_message_id', allow_read_all=allow_read_all,
+      )
       artifact_refs = validate_artifact_refs(c, self, actor, admin, data.get('artifact_refs'))
       allowed_assignees = {r[0] for r in c.execute('SELECT principal_id FROM task_assignees WHERE task_id=?', (tid,))}
       workers = None
@@ -918,11 +980,17 @@ class ProjectsMixin:
       row = c.execute(HISTORY_SELECT + ' WHERE h.id=?', (hid,)).fetchone()
       entry = _entries(c, [row])[0]
       t_entry = _entries(c, [row], attachments_root=self.settings.attachments_path, structured=True)[0]
-      view = next(t for t in self.projects_view(pid, actor=actor, admin=admin)[0]['tasks'] if t['id'] == tid)
+      if not allow_read_all:
+        _, [t_entry] = self._scrub_agent_timeline(c, actor, [t_entry], allow_read_all=False)
+      view = next(t for t in self.projects_view(
+        pid, actor=actor, admin=admin, allow_read_all=allow_read_all,
+      )[0]['tasks'] if t['id'] == tid)
+      if not allow_read_all:
+        self._scrub_agent_task_views(c, actor, [view], allow_read_all=False)
     self.events.notify()
     return {'entry': entry, 'timeline_entry': t_entry, 'task': view}
 
-  def save_task(self, actor, admin, data, pid=None, tid=None):
+  def save_task(self, actor, admin, data, pid=None, tid=None, *, allow_read_all=True):
     now = self.now()
     with self.db.tx() as c:
       old = c.execute('SELECT * FROM tasks WHERE id=?', (tid,)).fetchone() if tid is not None else None
@@ -932,7 +1000,8 @@ class ProjectsMixin:
       project = c.execute('SELECT * FROM projects WHERE id=?', (pid,)).fetchone()
       if not project:
         raise ApiError(404, 'no_project', 'unknown project')
-      self._project_access(c, actor, admin, project, 'edit_task' if old else 'create_task', tid)
+      self._project_access(c, actor, admin, project, 'edit_task' if old else 'create_task', tid,
+                           allow_read_all=allow_read_all)
       if not isinstance(data, dict):
         raise ApiError(422, 'bad_body', 'expected a JSON object')
       if 'auto_assign' in data and (old or 'assignee_ids' in data or data.get('leader_principal_id') is not None):
@@ -954,13 +1023,17 @@ class ProjectsMixin:
       note = _history_text(data.get(note_key), note_key, SUMMARY_MAX)
       note_detail = _history_text(data.get('history_detail'), 'history_detail', DETAIL_MAX)
       if 'origin_message_id' in data:
-        origin_message_id = validate_message_ref(c, self, actor, admin, data.get('origin_message_id'), 'origin_message_id')
+        origin_message_id = validate_message_ref(
+          c, self, actor, admin, data.get('origin_message_id'), 'origin_message_id', allow_read_all=allow_read_all,
+        )
       else:
         origin_message_id = old['origin_message_id'] if old else None
       ev_stage = validate_stage(data.get('stage'))
       ev_verdict = validate_verdict(data.get('verdict'))
       ev_vis = validate_visibility(data.get('visibility'))
-      ev_src_msg = validate_message_ref(c, self, actor, admin, data.get('source_message_id'), 'source_message_id')
+      ev_src_msg = validate_message_ref(
+        c, self, actor, admin, data.get('source_message_id'), 'source_message_id', allow_read_all=allow_read_all,
+      )
       ev_art = validate_artifact_refs(c, self, actor, admin, data.get('artifact_refs'))
       ev_idem = validate_idempotency_key(data.get('idempotency_key'))
       raw_reason = data['blocked_reason'] if 'blocked_reason' in data else data.get('reason')
@@ -1073,7 +1146,9 @@ class ProjectsMixin:
                            **({'action': 'task_history', 'visibility': ev_vis} if history_id else {}))
       self._questions_touch(c, project_id=pid)
       self.events.append(c, 'conversation', id=cid, conversation_id=cid, project_id=pid, task_id=tid)
-      pv = self.projects_view(pid, actor=actor, admin=admin)[0]
+      pv = self.projects_view(pid, actor=actor, admin=admin, allow_read_all=allow_read_all)[0]
       task = next(t for t in pv['tasks'] if t['id'] == tid)
+      if not allow_read_all:
+        self._scrub_agent_task_views(c, actor, [task], allow_read_all=False)
     self.events.notify()
     return {'task': task}

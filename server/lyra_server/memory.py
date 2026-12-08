@@ -581,7 +581,7 @@ class MemoryMixin:
       raise ApiError(403, 'memory_forbidden', 'agents may only access their own agent memory')
     return who['id']
 
-  def _memory_roles(self, c, actor, admin, scope, scope_id, tier=None):
+  def _memory_roles(self, c, actor, admin, scope, scope_id, tier=None, *, allow_read_all=True):
     """(read, write, curate) for this actor on one notebook. Raises 404 for an unknown project."""
     if actor is None:
       return False, False, False
@@ -613,6 +613,8 @@ class MemoryMixin:
       raise ApiError(404, 'no_project', 'unknown project')
     member = c.execute('SELECT 1 FROM project_members WHERE project_id=? AND principal_id=?',
                        (scope_id, who['id'])).fetchone() is not None
+    if not allow_read_all and not owner and not member:
+      return False, False, False
     curate = owner or senator or project['pm_principal_id'] == who['id']
     return curate or member, curate or (agent and member), curate
 
@@ -779,14 +781,14 @@ class MemoryMixin:
         people[p['id']] = p
     return [self._memory_view(r, people) for r in rows]
 
-  def memory_list(self, actor, admin, kind, scope_id=None, tier=None, agent_id=None):
+  def memory_list(self, actor, admin, kind, scope_id=None, tier=None, agent_id=None, *, allow_read_all=True):
     self._ensure_not_guest(actor)
     scope, sid, t = _scope(kind, scope_id, tier, agent_id)
     with self.db.lock:
       c = self.db.conn
       if scope == 'agent':
         sid = self._resolve_agent_scope(c, actor, admin, sid)
-      read, write, curate = self._memory_roles(c, actor, admin, scope, sid, t)
+      read, write, curate = self._memory_roles(c, actor, admin, scope, sid, t, allow_read_all=allow_read_all)
       if not read:
         raise ApiError(403, 'memory_forbidden', 'you cannot read this notebook')
       entries = self._memory_rows(c, actor, scope, sid, t, curate)
@@ -822,7 +824,7 @@ class MemoryMixin:
       charter_entries = [self._memory_view(r, people) for r in charter_rows]
       return {'project_entries': projects, 'org_entries': org_entries, 'charter_entries': charter_entries}
 
-  def memory_snapshot(self, actor, admin):
+  def memory_snapshot(self, actor, admin, *, allow_read_all=True):
     """The caller's frozen reading at session start: SPQR (`org`), member project notebooks
     (all of them for Owner and Senators), unified Senator memory when applicable, and for agents
     their personal Agent Memory (never Agent Diary), active notes only."""
@@ -835,7 +837,7 @@ class MemoryMixin:
       if not who:
         raise ApiError(403, 'memory_forbidden', 'team memory requires an admitted account')
       senator = is_senator(who)
-      if admin or who['kind'] == 'owner' or senator:
+      if admin or who['kind'] == 'owner' or (senator and allow_read_all):
         projects = c.execute('SELECT id, name FROM projects ORDER BY id').fetchall()
       else:
         projects = c.execute('SELECT p.id, p.name FROM projects p JOIN project_members m ON m.project_id=p.id '
@@ -904,14 +906,14 @@ class MemoryMixin:
     c.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('memory_id_high',?)", (str(high),))
     return high
 
-  def memory_add(self, actor, admin, data):
+  def memory_add(self, actor, admin, data, *, allow_read_all=True):
     self._ensure_not_guest(actor)
     scope, sid, tier = _scope(data.get('scope'), data.get('project_id'), data.get('tier'), data.get('agent_id'))
     now = self.now()
     with self.db.tx() as c:
       if scope == 'agent':
         sid = self._resolve_agent_scope(c, actor, admin, sid)
-      read, write, curate = self._memory_roles(c, actor, admin, scope, sid, tier)
+      read, write, curate = self._memory_roles(c, actor, admin, scope, sid, tier, allow_read_all=allow_read_all)
       if not write:
         raise ApiError(403, 'memory_forbidden', 'you cannot write to this notebook')
       body = clean_body(data.get('body'))
@@ -935,20 +937,21 @@ class MemoryMixin:
     self.events.notify()
     return {'entry': view}
 
-  def _memory_editable(self, c, actor, admin, row):
-    read, write, curate = self._memory_roles(c, actor, admin, row['scope'], row['scope_id'], row['tier'])
+  def _memory_editable(self, c, actor, admin, row, *, allow_read_all=True):
+    read, write, curate = self._memory_roles(c, actor, admin, row['scope'], row['scope_id'], row['tier'],
+                                             allow_read_all=allow_read_all)
     own = row['author_id'] == actor['id'] and write
     if curate or (own and (row['scope'] in ('project', 'agent') or row['status'] == 'proposed')):
       return curate
     raise ApiError(403, 'memory_forbidden', 'you cannot change this note')
 
-  def memory_patch(self, actor, admin, eid, data):
+  def memory_patch(self, actor, admin, eid, data, *, allow_read_all=True):
     self._ensure_not_guest(actor)
     body = clean_body(data.get('body'))
     now = self.now()
     with self.db.tx() as c:
       row = self._memory_entry(c, eid)
-      self._memory_editable(c, actor, admin, row)
+      self._memory_editable(c, actor, admin, row, allow_read_all=allow_read_all)
       self._memory_check_version(row, data.get('expected_version'))
       if body == row['body']:
         return {'entry': self._memory_entry_view(c, row)}
@@ -967,11 +970,11 @@ class MemoryMixin:
     self.events.notify()
     return {'entry': view}
 
-  def memory_remove(self, actor, admin, eid, expected_version):
+  def memory_remove(self, actor, admin, eid, expected_version, *, allow_read_all=True):
     self._ensure_not_guest(actor)
     with self.db.tx() as c:
       row = self._memory_entry(c, eid)
-      self._memory_editable(c, actor, admin, row)
+      self._memory_editable(c, actor, admin, row, allow_read_all=allow_read_all)
       self._memory_check_version(row, expected_version)
       self._track_memory_ids(c)
       c.execute('DELETE FROM memories WHERE id=?', (eid,))
@@ -979,12 +982,13 @@ class MemoryMixin:
     self.events.notify()
     return {'removed': True}
 
-  def memory_decide(self, actor, admin, eid, approve, expected_version=None):
+  def memory_decide(self, actor, admin, eid, approve, expected_version=None, *, allow_read_all=True):
     self._ensure_not_guest(actor)
     now = self.now()
     with self.db.tx() as c:
       row = self._memory_entry(c, eid)
-      read, write, curate = self._memory_roles(c, actor, admin, row['scope'], row['scope_id'], row['tier'])
+      read, write, curate = self._memory_roles(c, actor, admin, row['scope'], row['scope_id'], row['tier'],
+                                               allow_read_all=allow_read_all)
       if not curate:                      # permission first, so status never leaks to non-curators
         raise ApiError(403, 'memory_forbidden', 'only a curator can decide proposals')
       if row['status'] != 'proposed':

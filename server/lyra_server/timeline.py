@@ -65,7 +65,7 @@ def validate_idempotency_key(value):
   return cleaned
 
 
-def validate_message_ref(c, app, caller, admin, value, field='source_message_id'):
+def validate_message_ref(c, app, caller, admin, value, field='source_message_id', *, allow_read_all=True):
   if value is None:
     return None
   if type(value) is not int or not 0 < value < 2**63:
@@ -80,7 +80,7 @@ def validate_message_ref(c, app, caller, admin, value, field='source_message_id'
   if row['kind'] == 'human_dm':
     if caller['kind'] == 'agent' or not app._can_chat(c, row['conversation_id'], caller):
       raise ApiError(403, 'not_member', 'message is outside your conversations')
-  elif not (can_read_all(caller, admin) or app._can_chat(c, row['conversation_id'], caller)):
+  elif not ((allow_read_all and can_read_all(caller, admin)) or app._can_chat(c, row['conversation_id'], caller)):
     raise ApiError(403, 'not_member', 'message is outside your conversations')
   return row['id']
 
@@ -1845,6 +1845,11 @@ def load_gantt_timeline(
             (pid, sig_map[pid].get('role'), sig_map[pid].get('avatar'), *_extract_worker_meta(sig_map[pid]))
             for pid in sorted(sig_map)
           )
+      origin_sig = (
+        (origin.get('message_id'), origin.get('conversation_id'), origin.get('created_at'))
+        if isinstance(origin, dict) else None
+      )
+      entry_ref_sig = tuple((e.get('id'), e.get('source_message_id')) for e in (entries or ()))
       cache_key = (
         GANTT_SCHEMA_VERSION,
         cache_ns,
@@ -1853,6 +1858,9 @@ def load_gantt_timeline(
         task_meta.get('updated_at'),
         task_meta.get('title'),
         task_meta.get('project_name'),
+        task_meta.get('origin_message_id'),
+        origin_sig,
+        entry_ref_sig,
         sig_msg,
         max_history_id,
         len(entries),

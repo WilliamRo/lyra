@@ -1,0 +1,1297 @@
+# =============================================================================
+# mcp_tools.py: 38-tool schema registry & isolated dispatch for /mcp (Task #237).
+# =============================================================================
+
+import json
+import math
+import re
+
+from .diary import DIARY_ENTRY_MAX, DIARY_MAX_TAGS
+from .events import ApiError
+from .questions import Q_MAX, _clip, card_specs, parse_question_spec
+from .registry import is_local_pool_row
+
+
+FORBIDDEN_TOOL_ARGS = frozenset({
+  'principal_id', 'agent_id', 'admin', 'is_admin', 'role', 'include_all',
+  'actor_id', 'sender_id', 'viewer_id', 'can_read_all',
+})
+
+_QUESTION_KEYS = ('id', 'label', 'type', 'options', 'allow_other', 'default', 'placeholder', 'required')
+_OPEN_FENCE_RE = re.compile(r'^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)[^`]*$')
+_FENCE_LINE_RE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
+_QUESTION_FENCE_RE = re.compile(r'^ {0,3}(?:`{3,}|~{3,})\s*lyra-questions(?:$|\s)', re.I | re.M)
+
+_ME_PRESENCE_KEYS = (
+  'online', 'effective_status', 'effective_since', 'last_checkin_at',
+  'provider', 'runtime', 'connector', 'modes', 'status', 'capabilities',
+  'consumer_active', 'last_claim_at',
+)
+
+
+class JsonRpcError(Exception):
+  """JSON-RPC 2.0 protocol error."""
+
+  def __init__(self, http_status, code, message, rpc_id=None, headers=None):
+    super().__init__(message)
+    self.http_status = http_status
+    self.code = code
+    self.message = message
+    self.rpc_id = rpc_id
+    self.headers = dict(headers or {})
+
+  def payload(self):
+    return {
+      'jsonrpc': '2.0',
+      'id': self.rpc_id,
+      'error': {'code': self.code, 'message': self.message},
+    }
+
+
+def _tool_ok(data):
+  text = json.dumps(data, ensure_ascii=False)
+  res = {'content': [{'type': 'text', 'text': text}], 'isError': False}
+  if isinstance(data, dict):
+    res['structuredContent'] = data
+  return res
+
+
+def _tool_err(code, message, *, status=None, **extra):
+  payload = ({'status': status} if status is not None else {}) | {'error': code, 'message': message, **extra}
+  return {
+    'content': [{'type': 'text', 'text': json.dumps(payload, ensure_ascii=False)}],
+    'structuredContent': payload,
+    'isError': True,
+  }
+
+
+def _req_int(args, key, *, minimum=1, maximum=2**63 - 1):
+  val = args.get(key)
+  if type(val) is not int or not (minimum <= val <= maximum):
+    label = 'positive integer' if minimum == 1 and maximum == 2**63 - 1 else f'integer between {minimum} and {maximum}'
+    raise JsonRpcError(200, -32602, f'{key} must be a {label}')
+  return val
+
+
+def _opt_int(args, key, *, minimum=0, maximum=2**63 - 1):
+  if key not in args or args[key] is None:
+    return None
+  return _req_int(args, key, minimum=minimum, maximum=maximum)
+
+
+def _req_str(args, key):
+  val = args.get(key)
+  if not isinstance(val, str):
+    raise JsonRpcError(200, -32602, f'{key} must be a string')
+  return val
+
+
+def _opt_str(args, key):
+  if key not in args or args[key] is None:
+    return None
+  val = args[key]
+  if not isinstance(val, str):
+    raise JsonRpcError(200, -32602, f'{key} must be a string')
+  return val
+
+
+def _opt_bool(args, key, default):
+  if key not in args or args[key] is None:
+    return default
+  val = args[key]
+  if type(val) is not bool:
+    raise JsonRpcError(200, -32602, f'{key} must be a boolean')
+  return val
+
+
+def _opt_str_list(args, key):
+  if key not in args or args[key] is None:
+    return None
+  val = args[key]
+  if not isinstance(val, list) or any(not isinstance(item, str) for item in val):
+    raise JsonRpcError(200, -32602, f'{key} must be an array of strings')
+  return val
+
+
+def _opt_int_list(args, key, *, minimum=1, maximum=2**63 - 1):
+  if key not in args or args[key] is None:
+    return None
+  val = args[key]
+  if not isinstance(val, list) or any(type(v) is not int or not (minimum <= v <= maximum) for v in val):
+    raise JsonRpcError(200, -32602, f'{key} must be an array of integers >= {minimum}')
+  return val
+
+
+def _opt_date_bound(args, key):
+  if key not in args or args[key] is None:
+    return None
+  val = args[key]
+  if isinstance(val, bool) or not isinstance(val, (str, int, float)):
+    raise JsonRpcError(200, -32602, f'{key} must be a string or finite number')
+  if isinstance(val, (int, float)) and not math.isfinite(val):
+    raise JsonRpcError(200, -32602, f'{key} must be a finite number')
+  return val
+
+
+def _check_allowed_args(name, args, allowed):
+  extra = set(args.keys()) - allowed
+  if extra:
+    raise JsonRpcError(200, -32602, f'unexpected argument(s) for {name}: {", ".join(sorted(extra))}')
+
+
+def _reject_attachments(name, args):
+  if 'attachment_ids' in args:
+    raise JsonRpcError(200, -32602, f'attachment_ids is not supported on {name}')
+
+
+def _unclosed_fence(evidence):
+  open_mark = None
+  for line in evidence.splitlines():
+    if open_mark is None:
+      match = _OPEN_FENCE_RE.match(line)
+      if match:
+        marks = match.group(1)
+        open_mark = (marks[0], len(marks))
+      continue
+    match = _FENCE_LINE_RE.match(line)
+    if not match:
+      continue
+    marks, rest = match.group(1), match.group(2)
+    char, length = open_mark
+    if marks[0] == char and len(marks) >= length and not rest.strip():
+      open_mark = None
+  return open_mark
+
+
+def _build_ask_owner_body(args):
+  title_raw = _req_str(args, 'title')
+  evidence = _req_str(args, 'evidence')
+  raw_questions = args.get('questions')
+  if not isinstance(raw_questions, list):
+    raise JsonRpcError(200, -32602, 'questions must be an array of question objects')
+  for q in raw_questions:
+    if not isinstance(q, dict):
+      raise JsonRpcError(200, -32602, 'each item in questions must be an object')
+
+  title = _clip(title_raw, 160)
+  if not title:
+    raise ApiError(422, 'bad_question_card', 'a non-empty title is required')
+  clean_ev = evidence.strip()
+  if not clean_ev:
+    raise ApiError(422, 'bad_question_card', 'non-empty evidence is required')
+  if _QUESTION_FENCE_RE.search(evidence):
+    raise ApiError(422, 'bad_question_card', 'evidence must not contain a lyra-questions fence')
+  if _unclosed_fence(evidence):
+    raise ApiError(422, 'bad_question_card', 'evidence has an unclosed code fence')
+  if not raw_questions or len(raw_questions) > Q_MAX:
+    raise ApiError(422, 'bad_question_card', f'questions must contain 1 to {Q_MAX} items')
+
+  card_questions = [{k: q[k] for k in _QUESTION_KEYS if k in q} for q in raw_questions]
+  card = {'title': title, 'questions': card_questions, 'can_answer': 'owner'}
+  try:
+    encoded = json.dumps(card, ensure_ascii=False, allow_nan=False)
+  except (TypeError, ValueError) as exc:
+    raise ApiError(422, 'bad_question_card', 'questions contains unsupported values') from exc
+  if parse_question_spec(encoded) is None:
+    raise ApiError(
+      422, 'bad_question_card',
+      'invalid question card spec: check labels, types (choice/multi/text), 1-12 questions, '
+      '1-12 options each, and that choice/multi questions have options or allow_other=true',
+    )
+  pretty = json.dumps(card, ensure_ascii=False, indent=1)
+  max_ticks = max((len(m.group(0)) for m in re.finditer(r'`+', pretty)), default=0)
+  fence = '`' * max(3, max_ticks + 1)
+  body = f'{clean_ev}\n\n{fence}lyra-questions\n{pretty}\n{fence}'
+  if len(list(card_specs(body))) != 1:
+    raise ApiError(422, 'bad_question_card', 'rendered message must contain exactly one valid question card')
+  return body
+
+
+def _pos_int_schema():
+  return {'type': 'integer', 'minimum': 1}
+
+
+MCP_TOOLS = (
+  # --- Core conversations, delivery queue & tasks (9) ----------------------
+  {
+    'name': 'list_conversations',
+    'description': 'List conversations this agent belongs to.',
+    'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
+  },
+  {
+    'name': 'read_conversation',
+    'description': 'Read messages from a conversation this agent belongs to (after, before, or around a message).',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'conversation_id': _pos_int_schema(),
+        'after': {'type': 'integer', 'minimum': 0},
+        'before': _pos_int_schema(),
+        'around': _pos_int_schema(),
+        'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100, 'default': 50},
+      },
+      'required': ['conversation_id'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'get_pending_messages',
+    'description': 'Claim waiting deliveries for this agent, optionally long-polling up to 55 seconds.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'wait': {'type': 'number', 'minimum': 0, 'maximum': 55, 'default': 0},
+        'limit': {'type': 'integer', 'minimum': 1, 'maximum': 10, 'default': 1},
+        'coalesce_conv': {'type': 'boolean', 'default': False},
+      },
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'send_message',
+    'description': 'Send a message to a recipient handle/address or existing conversation.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'to': {'type': 'string'},
+        'conversation_id': _pos_int_schema(),
+        'body': {'type': 'string'},
+        'mode': {'type': 'string', 'enum': ['queue', 'jump']},
+        'client_msg_id': {'type': 'string'},
+      },
+      'required': ['body'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'reply_message',
+    'description': 'Reply to an existing message in a conversation.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'message_id': _pos_int_schema(),
+        'body': {'type': 'string'},
+        'mode': {'type': 'string', 'enum': ['queue', 'jump']},
+        'client_msg_id': {'type': 'string'},
+      },
+      'required': ['message_id', 'body'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'react_message',
+    'description': 'Add or remove an emoji reaction on a message in a joined conversation.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'message_id': _pos_int_schema(),
+        'emoji': {'type': 'string'},
+        'add': {'type': 'boolean', 'default': True},
+      },
+      'required': ['message_id', 'emoji'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'ack_message',
+    'description': 'Acknowledge a claimed message delivery lease.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'lease_id': {'type': 'string'},
+        'outcome': {'type': 'string', 'enum': ['delivered', 'unconfirmed', 'failed'], 'default': 'delivered'},
+        'reason': {'type': 'string'},
+      },
+      'required': ['lease_id'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'list_tasks',
+    'description': 'List project tasks visible on the board with sanitized metadata.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'project_id': _pos_int_schema(),
+        'status': {'type': 'string'},
+        'assigned_to_me': {'type': 'boolean', 'default': False},
+      },
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'get_task',
+    'description': 'Get details for one project task by ID with sanitized metadata.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {'task_id': _pos_int_schema()},
+      'required': ['task_id'],
+      'additionalProperties': False,
+    },
+  },
+
+  # --- Self-only Agent Diary CRUD (4) --------------------------------------
+  {
+    'name': 'read_diary',
+    'description': "Read and filter this agent's own private Agent Diary entries.",
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'q': {'type': 'string'},
+        'tag': {'type': 'string'},
+        'task_id': _pos_int_schema(),
+        'since': {'oneOf': [{'type': 'string'}, {'type': 'number'}]},
+        'until': {'oneOf': [{'type': 'string'}, {'type': 'number'}]},
+        'page': _pos_int_schema(),
+        'limit': {'type': 'integer', 'minimum': 1, 'maximum': 10},
+      },
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'write_diary',
+    'description': (
+      "Write a private entry to this agent's own Agent Diary "
+      '(self-only; visible to self and workspace Owner, never posted to chats or DMs).'
+    ),
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'body': {
+          'type': 'string',
+          'minLength': 1,
+          'maxLength': DIARY_ENTRY_MAX,
+          'description': 'Plain-text reflection entry (1 to 1500 characters; secrets are rejected).',
+        },
+        'tags': {
+          'type': 'array',
+          'items': {'type': 'string'},
+          'maxItems': DIARY_MAX_TAGS,
+          'description': 'Optional list of up to 5 lowercase tags (1 to 24 chars of a-z, 0-9, _ or -).',
+        },
+        'task_id': _pos_int_schema(),
+        'message_id': _pos_int_schema(),
+      },
+      'required': ['body'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'edit_diary',
+    'description': "Edit one of this agent's own Agent Diary entries with optimistic version locking.",
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'entry_id': _pos_int_schema(),
+        'expected_version': {'type': 'integer', 'minimum': 0},
+        'body': {'type': 'string', 'minLength': 1, 'maxLength': DIARY_ENTRY_MAX},
+        'tags': {'type': 'array', 'items': {'type': 'string'}, 'maxItems': DIARY_MAX_TAGS},
+        'task_id': {'type': ['integer', 'null'], 'minimum': 1},
+        'message_id': {'type': ['integer', 'null'], 'minimum': 1},
+      },
+      'required': ['entry_id', 'expected_version'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'delete_diary',
+    'description': "Delete one of this agent's own Agent Diary entries with optimistic version locking.",
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'entry_id': _pos_int_schema(),
+        'expected_version': {'type': 'integer', 'minimum': 0},
+      },
+      'required': ['entry_id', 'expected_version'],
+      'additionalProperties': False,
+    },
+  },
+
+  # --- Multi-layer Memory CRUD & Proposals (7) -----------------------------
+  {
+    'name': 'get_memory_snapshot',
+    'description': (
+      'Read session memory snapshot (SPQR, member projects, Senator charter if eligible, '
+      'and self Agent Memory; never Agent Diary).'
+    ),
+    'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
+  },
+  {
+    'name': 'ack_memory_read',
+    'description': 'Confirm having read the current SPQR (org) notebook revision.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'revision': {'type': 'integer', 'minimum': 0},
+        'scope': {'type': 'string', 'default': 'org'},
+      },
+      'required': ['revision'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'list_memory',
+    'description': 'List entries in an accessible memory notebook (org, member project, charter, or self agent).',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'scope': {'type': 'string', 'enum': ['org', 'project', 'charter', 'agent']},
+        'project_id': _pos_int_schema(),
+        'tier': {'type': 'string'},
+      },
+      'required': ['scope'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'add_memory',
+    'description': 'Add an active note or proposal to an accessible memory notebook.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'scope': {'type': 'string', 'enum': ['org', 'project', 'charter', 'agent']},
+        'body': {'type': 'string', 'minLength': 1},
+        'project_id': _pos_int_schema(),
+        'tier': {'type': 'string'},
+      },
+      'required': ['scope', 'body'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'edit_memory',
+    'description': 'Edit a memory note (or own proposal) with optimistic version locking.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'entry_id': _pos_int_schema(),
+        'body': {'type': 'string', 'minLength': 1},
+        'expected_version': {'type': 'integer', 'minimum': 0},
+      },
+      'required': ['entry_id', 'body', 'expected_version'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'delete_memory',
+    'description': 'Delete a memory note (or own proposal) with optimistic version locking.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'entry_id': _pos_int_schema(),
+        'expected_version': {'type': 'integer', 'minimum': 0},
+      },
+      'required': ['entry_id', 'expected_version'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'review_memory_proposal',
+    'description': 'Approve or reject a proposed memory entry when acting as a curator.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'entry_id': _pos_int_schema(),
+        'decision': {'type': 'string', 'enum': ['approve', 'reject']},
+        'expected_version': {'type': 'integer', 'minimum': 0},
+      },
+      'required': ['entry_id', 'decision'],
+      'additionalProperties': False,
+    },
+  },
+
+  # --- Search, Pins, Comment Threads & Question Cards (13) -----------------
+  {
+    'name': 'search_messages',
+    'description': 'Search messages across conversations this agent belongs to.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'query': {'type': 'string'},
+        'conversation_id': _pos_int_schema(),
+        'before': _pos_int_schema(),
+        'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100, 'default': 30},
+      },
+      'required': ['query'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'get_message_location',
+    'description': 'Locate a message in joined conversations (conversation_id and optional comment_thread_id).',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {'message_id': _pos_int_schema()},
+      'required': ['message_id'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'get_dm_history',
+    'description': 'Read recent direct-message history between this agent and another handle (or owner).',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'with_handle': {'type': 'string', 'minLength': 1},
+        'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100, 'default': 20},
+      },
+      'required': ['with_handle'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'mark_conversation_read',
+    'description': 'Advance the read cursor for a joined conversation.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'conversation_id': _pos_int_schema(),
+        'last_read_message_id': {'type': 'integer', 'minimum': 0},
+      },
+      'required': ['conversation_id', 'last_read_message_id'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'cancel_message',
+    'description': 'Cancel a waiting message sent by this agent before delivery completes.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'message_id': _pos_int_schema(),
+        'reason': {'type': 'string'},
+      },
+      'required': ['message_id'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'list_pins',
+    'description': 'List pinned messages in a conversation this agent belongs to.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {'conversation_id': _pos_int_schema()},
+      'required': ['conversation_id'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'pin_message',
+    'description': 'Pin or unpin a top-level message in a conversation this agent belongs to.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'conversation_id': _pos_int_schema(),
+        'message_id': _pos_int_schema(),
+        'pinned': {'type': 'boolean', 'default': True},
+      },
+      'required': ['conversation_id', 'message_id'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'create_comment_thread',
+    'description': 'Start an inline quote-anchored comment thread on a message in a joined conversation.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'message_id': _pos_int_schema(),
+        'quote_text': {'type': 'string'},
+        'body': {'type': 'string'},
+        'anchor_kind': {'type': 'string', 'enum': ['body', 'question_card']},
+        'target_principal_id': _pos_int_schema(),
+      },
+      'required': ['message_id', 'quote_text', 'body'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'get_comment_thread',
+    'description': 'Read a comment thread summary and its messages in a joined conversation.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {'thread_id': _pos_int_schema()},
+      'required': ['thread_id'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'reply_comment_thread',
+    'description': 'Post a reply inside an existing comment thread in a joined conversation.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'thread_id': _pos_int_schema(),
+        'body': {'type': 'string'},
+        'target_principal_id': _pos_int_schema(),
+      },
+      'required': ['thread_id', 'body'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'dismiss_comment_thread',
+    'description': 'Dismiss or reopen a comment thread in a joined conversation.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'thread_id': _pos_int_schema(),
+        'dismissed': {'type': 'boolean', 'default': True},
+      },
+      'required': ['thread_id'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'ask_owner',
+    'description': 'Send a structured owner-only lyra-questions decision card via DM, conversation, or reply.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'title': {'type': 'string', 'minLength': 1},
+        'evidence': {'type': 'string', 'minLength': 1},
+        'questions': {
+          'type': 'array',
+          'items': {'type': 'object'},
+          'minItems': 1,
+          'maxItems': Q_MAX,
+        },
+        'to': {'type': 'string'},
+        'conversation_id': _pos_int_schema(),
+        'reply_to_message_id': _pos_int_schema(),
+      },
+      'required': ['title', 'evidence', 'questions'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'withdraw_question_card',
+    'description': 'Withdraw an open question card previously sent by this agent.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'message_id': _pos_int_schema(),
+        'card_index': {'type': 'integer', 'minimum': 0, 'default': 0},
+      },
+      'required': ['message_id'],
+      'additionalProperties': False,
+    },
+  },
+
+  # --- Identity, Roster & Task Execution (5) -------------------------------
+  {
+    'name': 'get_me',
+    'description': 'Return sanitized identity, presence, effective role tier, charters, and role policies for this seat.',
+    'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
+  },
+  {
+    'name': 'list_teammates',
+    'description': 'List admitted teammates with live availability and workload (LAN hostnames stripped).',
+    'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
+  },
+  {
+    'name': 'get_task_timeline',
+    'description': 'Get structured execution timeline, metrics, and scrubbed origin for a task in a member project.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {'task_id': _pos_int_schema()},
+      'required': ['task_id'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'add_task_event',
+    'description': 'Post a structured timeline milestone/status/note (and optional handoff) on an authorized task.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'task_id': _pos_int_schema(),
+        'summary': {'type': 'string'},
+        'kind': {'type': 'string'},
+        'detail': {'type': 'string'},
+        'stage': {'type': 'string'},
+        'verdict': {'type': 'string'},
+        'visibility': {'type': 'string'},
+        'source_message_id': _pos_int_schema(),
+        'worker_ids': {'type': 'array', 'items': _pos_int_schema()},
+        'handoff_to': {'type': ['integer', 'null'], 'minimum': 1},
+        'idempotency_key': {'type': 'string'},
+      },
+      'required': ['task_id', 'summary'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'update_task',
+    'description': 'Update task status, active worker, or notes with optimistic version locking and scrubbed output.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'task_id': _pos_int_schema(),
+        'expected_version': {'type': 'integer', 'minimum': 0},
+        'status': {'type': 'string'},
+        'active_worker_id': {'type': ['integer', 'null'], 'minimum': 1},
+        'history_note': {'type': 'string'},
+        'history_detail': {'type': 'string'},
+        'blocked_reason': {'type': ['string', 'null']},
+        'stage': {'type': 'string'},
+        'verdict': {'type': 'string'},
+      },
+      'required': ['task_id', 'expected_version'],
+      'additionalProperties': False,
+    },
+  },
+)
+MCP_TOOL_NAMES = frozenset(t['name'] for t in MCP_TOOLS)
+
+
+# --- Tool handlers ---------------------------------------------------------
+
+
+def _h_list_conversations(app, principal, args):
+  _check_allowed_args('list_conversations', args, frozenset())
+  return 200, {}, _tool_ok({'conversations': app.conversations_for(principal, include_all=False)})
+
+
+def _h_read_conversation(app, principal, args):
+  _check_allowed_args('read_conversation', args, frozenset({'conversation_id', 'after', 'before', 'around', 'limit'}))
+  cid = _req_int(args, 'conversation_id')
+  after = _opt_int(args, 'after', minimum=0)
+  before = _opt_int(args, 'before', minimum=1)
+  around = _opt_int(args, 'around', minimum=1)
+  limit = _opt_int(args, 'limit', minimum=1, maximum=100)
+  data = app.conversation_messages(
+    principal, cid,
+    after=0 if after is None else after,
+    before=before,
+    around=around,
+    limit=50 if limit is None else min(limit, 100),
+    include_all=False,
+  )
+  return 200, {}, _tool_ok(data)
+
+
+def _h_get_pending_messages(app, principal, args):
+  _check_allowed_args('get_pending_messages', args, frozenset({'wait', 'limit', 'coalesce_conv'}))
+  raw_wait = args.get('wait', 0)
+  if isinstance(raw_wait, bool) or not isinstance(raw_wait, (int, float)) or not math.isfinite(raw_wait) or raw_wait < 0:
+    raise JsonRpcError(200, -32602, 'wait must be a finite non-negative number')
+  capped_wait = min(float(raw_wait), 55.0)
+  limit = _opt_int(args, 'limit', minimum=1, maximum=10)
+  limit = 1 if limit is None else limit
+  coalesce = _opt_bool(args, 'coalesce_conv', False)
+
+  if capped_wait > 0:
+    if not app._mcp_acquire_waiter(principal['id']):
+      return 429, {'Retry-After': '5'}, _tool_err(
+        'too_many_waiters', 'concurrent get_pending_messages waiter limit reached',
+        status=429, retry_after=5,
+      )
+    try:
+      res = app.claim(principal, wait=capped_wait, limit=limit, coalesce_conv=coalesce, always_batch=True)
+    finally:
+      app._mcp_release_waiter(principal['id'])
+  else:
+    res = app.claim(principal, wait=0, limit=limit, coalesce_conv=coalesce, always_batch=True)
+
+  if res.get('reason') == 'held':
+    return 200, {}, _tool_ok({
+      'held': True, 'reason': 'held', 'messages': [], 'remaining_waiting': 0,
+      'retry_after_ms': res.get('retry_after_ms', 5000),
+    })
+  items = res.get('items') or []
+  return 200, {}, _tool_ok({
+    'held': False,
+    **({'reason': res['reason']} if not items and res.get('reason') else {}),
+    'messages': items,
+    'remaining_waiting': res.get('remaining_waiting', 0),
+  })
+
+
+def _h_send_message(app, principal, args):
+  _reject_attachments('send_message', args)
+  _check_allowed_args('send_message', args, frozenset({'to', 'conversation_id', 'body', 'mode', 'client_msg_id'}))
+  body = _req_str(args, 'body')
+  to = _opt_str(args, 'to')
+  cid = _opt_int(args, 'conversation_id', minimum=1)
+  if not to and cid is None:
+    raise JsonRpcError(200, -32602, 'to or conversation_id is required')
+  mode = _opt_str(args, 'mode')
+  client_msg_id = _opt_str(args, 'client_msg_id')
+  res = app.send(principal, to=to, body=body, mode=mode, client_msg_id=client_msg_id, conversation_id=cid)
+  return 200, {}, _tool_ok(res)
+
+
+def _h_reply_message(app, principal, args):
+  _reject_attachments('reply_message', args)
+  _check_allowed_args('reply_message', args, frozenset({'message_id', 'body', 'mode', 'client_msg_id'}))
+  mid = _req_int(args, 'message_id')
+  body = _req_str(args, 'body')
+  mode = _opt_str(args, 'mode')
+  client_msg_id = _opt_str(args, 'client_msg_id')
+  return 200, {}, _tool_ok(app.reply(principal, mid, body, mode=mode, client_msg_id=client_msg_id))
+
+
+def _h_react_message(app, principal, args):
+  _check_allowed_args('react_message', args, frozenset({'message_id', 'emoji', 'add'}))
+  mid = _req_int(args, 'message_id')
+  emoji = _req_str(args, 'emoji')
+  if not emoji:
+    raise JsonRpcError(200, -32602, 'emoji must be a non-empty string')
+  add = _opt_bool(args, 'add', True)
+  return 200, {}, _tool_ok(app.react(principal, mid, emoji, add=add))
+
+
+def _h_ack_message(app, principal, args):
+  _check_allowed_args('ack_message', args, frozenset({'lease_id', 'outcome', 'reason'}))
+  lease_id = _req_str(args, 'lease_id').strip()
+  if not lease_id:
+    raise JsonRpcError(200, -32602, 'lease_id must be a non-empty string')
+  outcome = _opt_str(args, 'outcome')
+  outcome = 'delivered' if outcome is None else outcome
+  reason = _opt_str(args, 'reason')
+  return 200, {}, _tool_ok(app.ack(principal, lease_id, outcome, reason=reason))
+
+
+def _h_list_tasks(app, principal, args):
+  _check_allowed_args('list_tasks', args, frozenset({'project_id', 'status', 'assigned_to_me'}))
+  pid = _opt_int(args, 'project_id', minimum=1)
+  status = _opt_str(args, 'status')
+  assigned_to_me = _opt_bool(args, 'assigned_to_me', False)
+  with app.db.lock:
+    projects = app.projects_view(project_id=pid, actor=principal, admin=False, allow_read_all=False)
+    tasks = [{**t, 'project_name': proj['name']} for proj in projects for t in (proj.get('tasks') or ())]
+    app._scrub_agent_task_views(app.db.conn, principal, tasks, allow_read_all=False)
+  if status is not None:
+    tasks = [t for t in tasks if t.get('status') == status]
+  if assigned_to_me:
+    tasks = [t for t in tasks if any(a.get('id') == principal['id'] for a in (t.get('assignees') or ()))]
+  return 200, {}, _tool_ok({'tasks': tasks})
+
+
+def _h_get_task(app, principal, args):
+  _check_allowed_args('get_task', args, frozenset({'task_id'}))
+  tid = _req_int(args, 'task_id')
+  with app.db.lock:
+    trow = app.db.conn.execute('SELECT project_id FROM tasks WHERE id=?', (tid,)).fetchone()
+    if not trow:
+      return 200, {}, _tool_err('no_task', 'unknown task', status=404)
+    projects = app.projects_view(project_id=trow['project_id'], actor=principal, admin=False, allow_read_all=False)
+    found = None
+    for proj in projects:
+      for t in proj.get('tasks') or ():
+        if t.get('id') == tid:
+          found = {**t, 'project_name': proj['name']}
+          break
+      if found:
+        break
+    if not found:
+      return 200, {}, _tool_err('no_task', 'unknown task', status=404)
+    app._scrub_agent_task_views(app.db.conn, principal, [found], allow_read_all=False)
+  return 200, {}, _tool_ok({'task': found})
+
+
+# --- Agent Diary handlers (4) ----------------------------------------------
+
+
+def _h_read_diary(app, principal, args):
+  _check_allowed_args('read_diary', args, frozenset({'q', 'tag', 'task_id', 'since', 'until', 'page', 'limit'}))
+  q = _opt_str(args, 'q')
+  tag = _opt_str(args, 'tag')
+  task_id = _opt_int(args, 'task_id', minimum=1)
+  since = _opt_date_bound(args, 'since')
+  until = _opt_date_bound(args, 'until')
+  page = _opt_int(args, 'page', minimum=1)
+  limit = _opt_int(args, 'limit', minimum=1, maximum=10)
+  res = app.diary_list(
+    principal, False,
+    q=q, tag=tag, task_id=task_id, since=since, until=until,
+    page=1 if page is None else page,
+    limit=10 if limit is None else limit,
+    allow_read_all=False,
+  )
+  return 200, {}, _tool_ok(res)
+
+
+def _h_write_diary(app, principal, args):
+  _check_allowed_args('write_diary', args, frozenset({'body', 'tags', 'task_id', 'message_id'}))
+  payload = {
+    'body': _req_str(args, 'body'),
+    'tags': _opt_str_list(args, 'tags'),
+  }
+  task_id = _opt_int(args, 'task_id', minimum=1)
+  if task_id is not None:
+    payload['task_id'] = task_id
+  message_id = _opt_int(args, 'message_id', minimum=1)
+  if message_id is not None:
+    payload['message_id'] = message_id
+  res = app.diary_add(principal, False, payload, allow_read_all=False)
+  entry = res['entry']
+  return 200, {}, _tool_ok({'id': entry['id'], 'ref': entry['ref'], 'entry': entry})
+
+
+def _h_edit_diary(app, principal, args):
+  _check_allowed_args(
+    'edit_diary', args,
+    frozenset({'entry_id', 'expected_version', 'body', 'tags', 'task_id', 'message_id'}),
+  )
+  eid = _req_int(args, 'entry_id')
+  payload = {'expected_version': _req_int(args, 'expected_version', minimum=0)}
+  if 'body' in args:
+    payload['body'] = _req_str(args, 'body')
+  if 'tags' in args:
+    payload['tags'] = _opt_str_list(args, 'tags')
+  if 'task_id' in args:
+    payload['task_id'] = _opt_int(args, 'task_id', minimum=1)
+  if 'message_id' in args:
+    payload['message_id'] = _opt_int(args, 'message_id', minimum=1)
+  res = app.diary_patch(principal, False, eid, payload, allow_read_all=False)
+  entry = res['entry']
+  return 200, {}, _tool_ok({'id': entry['id'], 'ref': entry['ref'], 'version': entry['version'], 'entry': entry})
+
+
+def _h_delete_diary(app, principal, args):
+  _check_allowed_args('delete_diary', args, frozenset({'entry_id', 'expected_version'}))
+  eid = _req_int(args, 'entry_id')
+  expected = _req_int(args, 'expected_version', minimum=0)
+  app.diary_delete(principal, False, eid, expected)
+  return 200, {}, _tool_ok({'removed': True, 'id': eid})
+
+
+# --- Memory handlers (7) ---------------------------------------------------
+
+
+def _h_get_memory_snapshot(app, principal, args):
+  _check_allowed_args('get_memory_snapshot', args, frozenset())
+  return 200, {}, _tool_ok(app.memory_snapshot(principal, False, allow_read_all=False))
+
+
+def _h_ack_memory_read(app, principal, args):
+  _check_allowed_args('ack_memory_read', args, frozenset({'revision', 'scope'}))
+  revision = _req_int(args, 'revision', minimum=0)
+  scope = _opt_str(args, 'scope')
+  scope = 'org' if scope is None else scope
+  return 200, {}, _tool_ok(app.memory_read_ack(principal, {'revision': revision, 'scope': scope}))
+
+
+def _h_list_memory(app, principal, args):
+  _check_allowed_args('list_memory', args, frozenset({'scope', 'project_id', 'tier'}))
+  scope = _req_str(args, 'scope')
+  project_id = _opt_int(args, 'project_id', minimum=1)
+  tier = _opt_str(args, 'tier')
+  if project_id is not None and scope != 'project':
+    raise ApiError(422, 'bad_scope', 'project_id only applies to project scope')
+  res = app.memory_list(principal, False, scope, scope_id=project_id, tier=tier, allow_read_all=False)
+  return 200, {}, _tool_ok(res)
+
+
+def _h_add_memory(app, principal, args):
+  _check_allowed_args('add_memory', args, frozenset({'scope', 'body', 'project_id', 'tier'}))
+  scope = _req_str(args, 'scope')
+  body = _req_str(args, 'body')
+  project_id = _opt_int(args, 'project_id', minimum=1)
+  tier = _opt_str(args, 'tier')
+  if project_id is not None and scope != 'project':
+    raise ApiError(422, 'bad_scope', 'project_id only applies to project scope')
+  res = app.memory_add(
+    principal, False,
+    {'scope': scope, 'body': body, 'project_id': project_id, 'tier': tier},
+    allow_read_all=False,
+  )
+  return 200, {}, _tool_ok(res)
+
+
+def _h_edit_memory(app, principal, args):
+  _check_allowed_args('edit_memory', args, frozenset({'entry_id', 'body', 'expected_version'}))
+  eid = _req_int(args, 'entry_id')
+  body = _req_str(args, 'body')
+  expected = _req_int(args, 'expected_version', minimum=0)
+  res = app.memory_patch(principal, False, eid, {'body': body, 'expected_version': expected}, allow_read_all=False)
+  return 200, {}, _tool_ok(res)
+
+
+def _h_delete_memory(app, principal, args):
+  _check_allowed_args('delete_memory', args, frozenset({'entry_id', 'expected_version'}))
+  eid = _req_int(args, 'entry_id')
+  expected = _req_int(args, 'expected_version', minimum=0)
+  return 200, {}, _tool_ok(app.memory_remove(principal, False, eid, expected, allow_read_all=False))
+
+
+def _h_review_memory_proposal(app, principal, args):
+  _check_allowed_args('review_memory_proposal', args, frozenset({'entry_id', 'decision', 'expected_version'}))
+  eid = _req_int(args, 'entry_id')
+  decision = _req_str(args, 'decision')
+  if decision not in ('approve', 'reject'):
+    raise JsonRpcError(200, -32602, "decision must be 'approve' or 'reject'")
+  expected = _opt_int(args, 'expected_version', minimum=0)
+  res = app.memory_decide(
+    principal, False, eid, decision == 'approve', expected_version=expected, allow_read_all=False,
+  )
+  return 200, {}, _tool_ok(res)
+
+
+# --- Search, Pins, Comments & Question Cards (13) --------------------------
+
+
+def _h_search_messages(app, principal, args):
+  _check_allowed_args('search_messages', args, frozenset({'query', 'conversation_id', 'before', 'limit'}))
+  query = _req_str(args, 'query')
+  cid = _opt_int(args, 'conversation_id', minimum=1)
+  before = _opt_int(args, 'before', minimum=1)
+  limit = _opt_int(args, 'limit', minimum=1, maximum=100)
+  res = app.search_messages(
+    principal, query, conversation_id=cid, limit=30 if limit is None else limit, include_all=False, before=before,
+  )
+  return 200, {}, _tool_ok(res)
+
+
+def _h_get_message_location(app, principal, args):
+  _check_allowed_args('get_message_location', args, frozenset({'message_id'}))
+  mid = _req_int(args, 'message_id')
+  return 200, {}, _tool_ok(app.message_location(principal, mid, include_all=False))
+
+
+def _h_get_dm_history(app, principal, args):
+  _check_allowed_args('get_dm_history', args, frozenset({'with_handle', 'limit'}))
+  raw = _req_str(args, 'with_handle').strip().removeprefix('@').lower()
+  if not raw:
+    raise JsonRpcError(200, -32602, 'with_handle must be a non-empty string')
+  limit = _opt_int(args, 'limit', minimum=1, maximum=100)
+  return 200, {}, _tool_ok(app.history_with(principal, raw, limit=20 if limit is None else limit))
+
+
+def _h_mark_conversation_read(app, principal, args):
+  _check_allowed_args('mark_conversation_read', args, frozenset({'conversation_id', 'last_read_message_id'}))
+  cid = _req_int(args, 'conversation_id')
+  mid = _req_int(args, 'last_read_message_id', minimum=0)
+  return 200, {}, _tool_ok(app.mark_read(principal, cid, mid, admin=False))
+
+
+def _h_cancel_message(app, principal, args):
+  _check_allowed_args('cancel_message', args, frozenset({'message_id', 'reason'}))
+  mid = _req_int(args, 'message_id')
+  reason = _opt_str(args, 'reason')
+  return 200, {}, _tool_ok(app.cancel_message(principal, mid, reason=reason, admin=False))
+
+
+def _h_list_pins(app, principal, args):
+  _check_allowed_args('list_pins', args, frozenset({'conversation_id'}))
+  cid = _req_int(args, 'conversation_id')
+  return 200, {}, _tool_ok(app.conversation_pins(principal, cid, include_all=False))
+
+
+def _h_pin_message(app, principal, args):
+  _check_allowed_args('pin_message', args, frozenset({'conversation_id', 'message_id', 'pinned'}))
+  cid = _req_int(args, 'conversation_id')
+  mid = _req_int(args, 'message_id')
+  pinned = _opt_bool(args, 'pinned', True)
+  res = app.pin_message(principal, cid, mid) if pinned else app.unpin_message(principal, cid, mid)
+  return 200, {}, _tool_ok(res)
+
+
+def _h_create_comment_thread(app, principal, args):
+  _reject_attachments('create_comment_thread', args)
+  _check_allowed_args(
+    'create_comment_thread', args,
+    frozenset({'message_id', 'quote_text', 'body', 'anchor_kind', 'target_principal_id'}),
+  )
+  mid = _req_int(args, 'message_id')
+  payload = {
+    'quote_text': _req_str(args, 'quote_text'),
+    'body': _req_str(args, 'body'),
+  }
+  anchor_kind = _opt_str(args, 'anchor_kind')
+  if anchor_kind is not None:
+    payload['anchor_kind'] = anchor_kind
+  target_pid = _opt_int(args, 'target_principal_id', minimum=1)
+  if target_pid is not None:
+    payload['target_principal_id'] = target_pid
+  return 200, {}, _tool_ok(app.create_comment_thread(principal, mid, payload))
+
+
+def _h_get_comment_thread(app, principal, args):
+  _check_allowed_args('get_comment_thread', args, frozenset({'thread_id'}))
+  tid = _req_int(args, 'thread_id')
+  return 200, {}, _tool_ok(app.get_comment_thread(principal, tid))
+
+
+def _h_reply_comment_thread(app, principal, args):
+  _reject_attachments('reply_comment_thread', args)
+  _check_allowed_args('reply_comment_thread', args, frozenset({'thread_id', 'body', 'target_principal_id'}))
+  tid = _req_int(args, 'thread_id')
+  payload = {'body': _req_str(args, 'body')}
+  target_pid = _opt_int(args, 'target_principal_id', minimum=1)
+  if target_pid is not None:
+    payload['target_principal_id'] = target_pid
+  return 200, {}, _tool_ok(app.post_comment_message(principal, tid, payload))
+
+
+def _h_dismiss_comment_thread(app, principal, args):
+  _check_allowed_args('dismiss_comment_thread', args, frozenset({'thread_id', 'dismissed'}))
+  tid = _req_int(args, 'thread_id')
+  dismissed = _opt_bool(args, 'dismissed', True)
+  return 200, {}, _tool_ok(app.set_comment_thread_dismissed(principal, tid, dismissed))
+
+
+def _h_ask_owner(app, principal, args):
+  _check_allowed_args(
+    'ask_owner', args,
+    frozenset({'title', 'evidence', 'questions', 'to', 'conversation_id', 'reply_to_message_id'}),
+  )
+  to = _opt_str(args, 'to')
+  if to is not None:
+    to = to.strip()
+    if not to:
+      raise JsonRpcError(200, -32602, 'to must be a non-empty string')
+  cid = _opt_int(args, 'conversation_id', minimum=1)
+  reply_mid = _opt_int(args, 'reply_to_message_id', minimum=1)
+  if (to is not None) + (cid is not None) + (reply_mid is not None) != 1:
+    raise JsonRpcError(200, -32602, 'provide exactly one of to, conversation_id, or reply_to_message_id')
+  body = _build_ask_owner_body(args)
+  if reply_mid is not None:
+    res = app.reply(principal, reply_mid, body)
+  else:
+    res = app.send(principal, to=to, body=body, conversation_id=cid)
+  return 200, {}, _tool_ok(res)
+
+
+def _h_withdraw_question_card(app, principal, args):
+  _check_allowed_args('withdraw_question_card', args, frozenset({'message_id', 'card_index'}))
+  mid = _req_int(args, 'message_id')
+  card_index = _opt_int(args, 'card_index', minimum=0)
+  return 200, {}, _tool_ok(app.withdraw_question(principal, mid, 0 if card_index is None else card_index))
+
+
+# --- Identity, Roster & Task Execution (5) ---------------------------------
+
+
+def _h_get_me(app, principal, args):
+  _check_allowed_args('get_me', args, frozenset())
+  pool_row = app.db.one(
+    'SELECT id, account_key, usage FROM pools WHERE id=?',
+    (principal['pool_id'],),
+  ) if principal['pool_id'] is not None else None
+  pool_kind = ('local' if is_local_pool_row(pool_row) else 'cloud') if pool_row else None
+  pres_full = app.presence_view(principal['id'])
+  pres = {k: pres_full[k] for k in _ME_PRESENCE_KEYS if k in pres_full}
+  return 200, {}, _tool_ok({
+    'principal': {
+      'id': principal['id'],
+      'handle': principal['handle'],
+      'display_name': principal['display_name'],
+      'kind': principal['kind'],
+      'address': principal['address'],
+      'role': principal['role'],
+      'pool_id': principal['pool_id'],
+      'pool_kind': pool_kind,
+    },
+    'presence': pres,
+    **app.my_roles(principal, False),
+  })
+
+
+def _h_list_teammates(app, principal, args):
+  _check_allowed_args('list_teammates', args, frozenset())
+  rows = [{k: v for k, v in row.items() if k != 'host'} for row in app.teammates(principal)]
+  return 200, {}, _tool_ok({'teammates': rows})
+
+
+def _h_get_task_timeline(app, principal, args):
+  _check_allowed_args('get_task_timeline', args, frozenset({'task_id'}))
+  tid = _req_int(args, 'task_id')
+  return 200, {}, _tool_ok(app.task_timeline(tid, viewer=principal, require_membership=True, allow_read_all=False))
+
+
+def _h_add_task_event(app, principal, args):
+  _check_allowed_args(
+    'add_task_event', args,
+    frozenset({
+      'task_id', 'summary', 'kind', 'detail', 'stage', 'verdict',
+      'visibility', 'source_message_id', 'worker_ids', 'handoff_to', 'idempotency_key',
+    }),
+  )
+  tid = _req_int(args, 'task_id')
+  payload = {'summary': _req_str(args, 'summary')}
+  for key in ('kind', 'detail', 'stage', 'verdict', 'visibility', 'idempotency_key'):
+    val = _opt_str(args, key)
+    if val is not None:
+      payload[key] = val
+  src_mid = _opt_int(args, 'source_message_id', minimum=1)
+  if src_mid is not None:
+    payload['source_message_id'] = src_mid
+  wids = _opt_int_list(args, 'worker_ids', minimum=1)
+  if wids is not None:
+    payload['worker_ids'] = wids
+  if 'handoff_to' in args:
+    payload['handoff_to'] = _opt_int(args, 'handoff_to', minimum=1)
+  return 200, {}, _tool_ok(app.add_task_history(principal, False, tid, payload, allow_read_all=False))
+
+
+def _h_update_task(app, principal, args):
+  _check_allowed_args(
+    'update_task', args,
+    frozenset({
+      'task_id', 'expected_version', 'status', 'active_worker_id',
+      'history_note', 'history_detail', 'blocked_reason', 'stage', 'verdict',
+    }),
+  )
+  tid = _req_int(args, 'task_id')
+  payload = {'expected_version': _req_int(args, 'expected_version', minimum=0)}
+  for key in ('status', 'history_note', 'history_detail', 'stage', 'verdict'):
+    val = _opt_str(args, key)
+    if val is not None:
+      payload[key] = val
+  if 'active_worker_id' in args:
+    payload['active_worker_id'] = _opt_int(args, 'active_worker_id', minimum=1)
+  if 'blocked_reason' in args:
+    payload['blocked_reason'] = _opt_str(args, 'blocked_reason')
+  return 200, {}, _tool_ok(app.save_task(principal, False, payload, tid=tid, allow_read_all=False))
+
+
+_HANDLERS = {
+  'list_conversations': _h_list_conversations,
+  'read_conversation': _h_read_conversation,
+  'get_pending_messages': _h_get_pending_messages,
+  'send_message': _h_send_message,
+  'reply_message': _h_reply_message,
+  'react_message': _h_react_message,
+  'ack_message': _h_ack_message,
+  'list_tasks': _h_list_tasks,
+  'get_task': _h_get_task,
+  'read_diary': _h_read_diary,
+  'write_diary': _h_write_diary,
+  'edit_diary': _h_edit_diary,
+  'delete_diary': _h_delete_diary,
+  'get_memory_snapshot': _h_get_memory_snapshot,
+  'ack_memory_read': _h_ack_memory_read,
+  'list_memory': _h_list_memory,
+  'add_memory': _h_add_memory,
+  'edit_memory': _h_edit_memory,
+  'delete_memory': _h_delete_memory,
+  'review_memory_proposal': _h_review_memory_proposal,
+  'search_messages': _h_search_messages,
+  'get_message_location': _h_get_message_location,
+  'get_dm_history': _h_get_dm_history,
+  'mark_conversation_read': _h_mark_conversation_read,
+  'cancel_message': _h_cancel_message,
+  'list_pins': _h_list_pins,
+  'pin_message': _h_pin_message,
+  'create_comment_thread': _h_create_comment_thread,
+  'get_comment_thread': _h_get_comment_thread,
+  'reply_comment_thread': _h_reply_comment_thread,
+  'dismiss_comment_thread': _h_dismiss_comment_thread,
+  'ask_owner': _h_ask_owner,
+  'withdraw_question_card': _h_withdraw_question_card,
+  'get_me': _h_get_me,
+  'list_teammates': _h_list_teammates,
+  'get_task_timeline': _h_get_task_timeline,
+  'add_task_event': _h_add_task_event,
+  'update_task': _h_update_task,
+}
+
+
+def call_mcp_tool(app, principal, name, args):
+  handler = _HANDLERS.get(name)
+  if handler is None:
+    raise JsonRpcError(200, -32602, f'Unknown tool: {name!r}')
+  return handler(app, principal, args)

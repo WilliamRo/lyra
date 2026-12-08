@@ -115,13 +115,13 @@ def _track_diary_ids(c, *, allocate=False):
   return high
 
 
-def _validate_diary_refs(c, who, task_id, message_id):
+def _validate_diary_refs(c, who, task_id, message_id, *, allow_read_all=True):
   if task_id is not None:
     if type(task_id) is not int or task_id <= 0:
       raise ApiError(422, 'bad_ref', 'task_id must be a positive integer')
     task = c.execute('SELECT id, project_id FROM tasks WHERE id=?', (task_id,)).fetchone()
     visible = task and (
-      is_senator(who)
+      (allow_read_all and is_senator(who))
       or c.execute('SELECT 1 FROM project_members WHERE project_id=? AND principal_id=?',
                    (task['project_id'], who['id'])).fetchone() is not None
     )
@@ -135,10 +135,10 @@ def _validate_diary_refs(c, who, task_id, message_id):
       'JOIN conversations cv ON cv.id=m.conversation_id WHERE m.id=?',
       (message_id,),
     ).fetchone()
-    visible = msg and (
+    visible = msg and msg['kind'] != 'human_dm' and (
       c.execute('SELECT 1 FROM conversation_members WHERE conversation_id=? AND principal_id=?',
                 (msg['conv_id'], who['id'])).fetchone() is not None
-      or (is_senator(who) and msg['kind'] != 'human_dm')
+      or (allow_read_all and is_senator(who))
     )
     if not visible:
       raise ApiError(404, 'no_message', 'unknown message')
@@ -155,40 +155,61 @@ class DiaryMixin:
       raise ApiError(403, 'diary_forbidden', 'agent diary is unavailable')
     return who
 
-  def _diary_views(self, c, rows):
+  def _diary_views(self, c, rows, *, viewer=None, allow_read_all=True):
     if not rows:
       return []
+    restrict = bool(not allow_read_all and viewer is not None and viewer['kind'] == 'agent')
     task_ids = sorted({r['task_id'] for r in rows if r['task_id'] is not None})
     msg_ids = sorted({r['message_id'] for r in rows if r['message_id'] is not None})
     tasks_by_id = {}
     if task_ids:
       marks = ','.join('?' * len(task_ids))
+      member_projs = None
+      if restrict:
+        member_projs = {
+          p['project_id'] for p in c.execute(
+            'SELECT project_id FROM project_members WHERE principal_id=?', (viewer['id'],),
+          )
+        }
       for t in c.execute(
-        f'SELECT t.id, t.title, cv.id AS conversation_id '
-        f'FROM tasks t LEFT JOIN conversations cv ON cv.task_id=t.id AND cv.kind=\'task\' '
+        f'SELECT t.id, t.project_id, t.title, cv.id AS conversation_id '
+        f"FROM tasks t LEFT JOIN conversations cv ON cv.task_id=t.id AND cv.kind='task' "
         f'WHERE t.id IN ({marks})',
         task_ids,
       ):
-        tasks_by_id[t['id']] = {'title': t['title'], 'conversation_id': t['conversation_id']}
+        if restrict and t['project_id'] not in member_projs:
+          continue
+        tcid = t['conversation_id']
+        if restrict and tcid is not None and not self._can_chat(c, tcid, viewer):
+          tcid = None
+        tasks_by_id[t['id']] = {'title': t['title'], 'conversation_id': tcid}
     msgs_by_id = {}
     if msg_ids:
       marks = ','.join('?' * len(msg_ids))
-      for m in c.execute(f'SELECT id, conversation_id FROM messages WHERE id IN ({marks})', msg_ids):
+      for m in c.execute(
+        f'SELECT m.id, m.conversation_id, cv.kind FROM messages m '
+        f'JOIN conversations cv ON cv.id=m.conversation_id WHERE m.id IN ({marks})',
+        msg_ids,
+      ):
+        if restrict and (m['kind'] == 'human_dm' or not self._can_chat(c, m['conversation_id'], viewer)):
+          continue
         msgs_by_id[m['id']] = m['conversation_id']
     out = []
     for r in rows:
-      tinfo = tasks_by_id.get(r['task_id']) or {}
+      vis_tid = r['task_id'] if (not restrict or r['task_id'] in tasks_by_id) else None
+      tinfo = tasks_by_id.get(vis_tid) or {}
+      vis_mid = r['message_id'] if (not restrict or r['message_id'] in msgs_by_id) else None
       out.append({
         'id': r['id'],
         'ref': f"D{r['id']}",
         'principal_id': r['principal_id'],
         'body': r['body'],
         'tags': loads(r['tags'], []),
-        'task_id': r['task_id'],
+        'task_id': vis_tid,
         'task_title': tinfo.get('title'),
         'task_conversation_id': tinfo.get('conversation_id'),
-        'message_id': r['message_id'],
-        'message_conversation_id': msgs_by_id.get(r['message_id']),
+        'message_id': vis_mid,
+        'message_conversation_id': msgs_by_id.get(vis_mid),
         'version': r['version'],
         'created_at': r['created_at'],
         'updated_at': r['updated_at'],
@@ -196,7 +217,7 @@ class DiaryMixin:
     return out
 
   def diary_list(self, actor, admin, *, agent_id=None, q=None, tag=None, task_id=None,
-                 since=None, until=None, page=1, limit=DIARY_PAGE_MAX):
+                 since=None, until=None, page=1, limit=DIARY_PAGE_MAX, allow_read_all=True):
     with self.db.lock:
       c = self.db.conn
       who = self._diary_actor(c, actor)
@@ -244,6 +265,13 @@ class DiaryMixin:
       sql = ['SELECT * FROM agent_diary WHERE principal_id=?']
       args = [target_id]
       if task_id is not None:
+        if not allow_read_all and who['kind'] == 'agent':
+          trow = c.execute('SELECT project_id FROM tasks WHERE id=?', (task_id,)).fetchone()
+          if not trow or not c.execute(
+              'SELECT 1 FROM project_members WHERE project_id=? AND principal_id=?',
+              (trow['project_id'], who['id']),
+          ).fetchone():
+            sql.append('AND 1=0')
         sql.append('AND task_id=?')
         args.append(task_id)
       if since_ts is not None:
@@ -276,7 +304,7 @@ class DiaryMixin:
       page_rows = rows[offset:offset + page_limit]
       return {
         'agent_id': target_id,
-        'entries': self._diary_views(c, page_rows),
+        'entries': self._diary_views(c, page_rows, viewer=who, allow_read_all=allow_read_all),
         'page': cur_page,
         'limit': page_limit,
         'pages': pages,
@@ -288,7 +316,7 @@ class DiaryMixin:
         'can_delete': True,
       }
 
-  def diary_add(self, actor, admin, data):
+  def diary_add(self, actor, admin, data, *, allow_read_all=True):
     now = self.now()
     with self.db.tx() as c:
       who = self._diary_actor(c, actor)
@@ -303,7 +331,7 @@ class DiaryMixin:
       tags = clean_diary_tags(data.get('tags'))
       task_id = data.get('task_id')
       message_id = data.get('message_id')
-      _validate_diary_refs(c, who, task_id, message_id)
+      _validate_diary_refs(c, who, task_id, message_id, allow_read_all=allow_read_all)
 
       did = _track_diary_ids(c, allocate=True)
       c.execute(
@@ -313,11 +341,11 @@ class DiaryMixin:
       )
       row = c.execute('SELECT * FROM agent_diary WHERE id=?', (did,)).fetchone()
       self.events.append(c, 'diary', id=did, principal_id=who['id'], action='added', version=1)
-      view = self._diary_views(c, [row])[0]
+      view = self._diary_views(c, [row], viewer=who, allow_read_all=allow_read_all)[0]
     self.events.notify()
     return {'entry': view}
 
-  def diary_patch(self, actor, admin, eid, data):
+  def diary_patch(self, actor, admin, eid, data, *, allow_read_all=True):
     now = self.now()
     with self.db.tx() as c:
       who = self._diary_actor(c, actor)
@@ -347,11 +375,12 @@ class DiaryMixin:
       new_tags = dumps(clean_diary_tags(data.get('tags'))) if has_tags else row['tags']
       new_task = data.get('task_id') if has_task else row['task_id']
       new_msg = data.get('message_id') if has_msg else row['message_id']
-      _validate_diary_refs(c, who, new_task if has_task else None, new_msg if has_msg else None)
+      _validate_diary_refs(c, who, new_task if has_task else None, new_msg if has_msg else None,
+                           allow_read_all=allow_read_all)
 
       if (new_body == row['body'] and new_tags == row['tags']
           and new_task == row['task_id'] and new_msg == row['message_id']):
-        return {'entry': self._diary_views(c, [row])[0]}
+        return {'entry': self._diary_views(c, [row], viewer=who, allow_read_all=allow_read_all)[0]}
 
       c.execute(
         'UPDATE agent_diary SET body=?, tags=?, task_id=?, message_id=?, version=version+1, updated_at=? WHERE id=?',
@@ -360,7 +389,7 @@ class DiaryMixin:
       updated = c.execute('SELECT * FROM agent_diary WHERE id=?', (eid,)).fetchone()
       self.events.append(c, 'diary', id=eid, principal_id=updated['principal_id'],
                          action='updated', version=updated['version'])
-      view = self._diary_views(c, [updated])[0]
+      view = self._diary_views(c, [updated], viewer=who, allow_read_all=allow_read_all)[0]
     self.events.notify()
     return {'entry': view}
 

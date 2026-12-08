@@ -8,7 +8,6 @@ import hmac
 import html
 import ipaddress
 import json
-import math
 import re
 import secrets
 import threading
@@ -17,6 +16,10 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from . import __version__, security
 from .db import dumps, loads
 from .events import ApiError
+from .mcp_tools import (
+  FORBIDDEN_TOOL_ARGS, JsonRpcError, MCP_TOOL_NAMES, MCP_TOOLS,
+  _tool_err, _tool_ok, call_mcp_tool,
+)
 from .registry import HANDLE_RE, RESERVED_HANDLES, clean_capabilities, clean_mcp_runtime, _clip
 
 
@@ -50,136 +53,6 @@ HOSTNAME_RE = re.compile(
   r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$'
 )
 
-FORBIDDEN_TOOL_ARGS = frozenset({
-  'principal_id', 'admin', 'is_admin', 'role', 'include_all',
-  'actor_id', 'sender_id', 'viewer_id', 'can_read_all',
-})
-
-MCP_TOOLS = (
-  {
-    'name': 'list_conversations',
-    'description': 'List conversations this agent belongs to.',
-    'inputSchema': {
-      'type': 'object',
-      'properties': {},
-      'additionalProperties': False,
-    },
-  },
-  {
-    'name': 'read_conversation',
-    'description': 'Read recent messages from a conversation this agent belongs to.',
-    'inputSchema': {
-      'type': 'object',
-      'properties': {
-        'conversation_id': {'type': 'integer', 'minimum': 1},
-        'after': {'type': 'integer', 'minimum': 0},
-        'before': {'type': 'integer', 'minimum': 1},
-        'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100, 'default': 50},
-      },
-      'required': ['conversation_id'],
-      'additionalProperties': False,
-    },
-  },
-  {
-    'name': 'get_pending_messages',
-    'description': 'Claim waiting deliveries for this agent, optionally long-polling up to 55 seconds.',
-    'inputSchema': {
-      'type': 'object',
-      'properties': {
-        'wait': {'type': 'number', 'minimum': 0, 'maximum': 55, 'default': 0},
-        'limit': {'type': 'integer', 'minimum': 1, 'maximum': 10, 'default': 1},
-        'coalesce_conv': {'type': 'boolean', 'default': False},
-      },
-      'additionalProperties': False,
-    },
-  },
-  {
-    'name': 'send_message',
-    'description': 'Send a message to a recipient handle/address or existing conversation.',
-    'inputSchema': {
-      'type': 'object',
-      'properties': {
-        'to': {'type': 'string'},
-        'conversation_id': {'type': 'integer', 'minimum': 1},
-        'body': {'type': 'string'},
-        'mode': {'type': 'string', 'enum': ['queue', 'jump']},
-        'client_msg_id': {'type': 'string'},
-      },
-      'required': ['body'],
-      'additionalProperties': False,
-    },
-  },
-  {
-    'name': 'reply_message',
-    'description': 'Reply to an existing message in a conversation.',
-    'inputSchema': {
-      'type': 'object',
-      'properties': {
-        'message_id': {'type': 'integer', 'minimum': 1},
-        'body': {'type': 'string'},
-        'mode': {'type': 'string', 'enum': ['queue', 'jump']},
-        'client_msg_id': {'type': 'string'},
-      },
-      'required': ['message_id', 'body'],
-      'additionalProperties': False,
-    },
-  },
-  {
-    'name': 'react_message',
-    'description': 'Add or remove an emoji reaction on a message in a joined conversation.',
-    'inputSchema': {
-      'type': 'object',
-      'properties': {
-        'message_id': {'type': 'integer', 'minimum': 1},
-        'emoji': {'type': 'string'},
-        'add': {'type': 'boolean', 'default': True},
-      },
-      'required': ['message_id', 'emoji'],
-      'additionalProperties': False,
-    },
-  },
-  {
-    'name': 'ack_message',
-    'description': 'Acknowledge a claimed message delivery lease.',
-    'inputSchema': {
-      'type': 'object',
-      'properties': {
-        'lease_id': {'type': 'string'},
-        'outcome': {'type': 'string', 'enum': ['delivered', 'unconfirmed', 'failed'], 'default': 'delivered'},
-        'reason': {'type': 'string'},
-      },
-      'required': ['lease_id'],
-      'additionalProperties': False,
-    },
-  },
-  {
-    'name': 'list_tasks',
-    'description': 'List project tasks visible on the board with sanitized metadata.',
-    'inputSchema': {
-      'type': 'object',
-      'properties': {
-        'project_id': {'type': 'integer', 'minimum': 1},
-        'status': {'type': 'string'},
-        'assigned_to_me': {'type': 'boolean', 'default': False},
-      },
-      'additionalProperties': False,
-    },
-  },
-  {
-    'name': 'get_task',
-    'description': 'Get details for one project task by ID with sanitized metadata.',
-    'inputSchema': {
-      'type': 'object',
-      'properties': {
-        'task_id': {'type': 'integer', 'minimum': 1},
-      },
-      'required': ['task_id'],
-      'additionalProperties': False,
-    },
-  },
-)
-MCP_TOOL_NAMES = frozenset(t['name'] for t in MCP_TOOLS)
-
 
 class OAuthError(Exception):
   """RFC 6749 OAuth endpoint error with JSON payload."""
@@ -193,25 +66,6 @@ class OAuthError(Exception):
 
   def body(self):
     return {'error': self.error, 'error_description': self.description}
-
-
-class JsonRpcError(Exception):
-  """JSON-RPC 2.0 protocol error."""
-
-  def __init__(self, http_status, code, message, rpc_id=None, headers=None):
-    super().__init__(message)
-    self.http_status = http_status
-    self.code = code
-    self.message = message
-    self.rpc_id = rpc_id
-    self.headers = dict(headers or {})
-
-  def payload(self):
-    return {
-      'jsonrpc': '2.0',
-      'id': self.rpc_id,
-      'error': {'code': self.code, 'message': self.message},
-    }
 
 
 def validate_redirect_uri(uri):
@@ -296,39 +150,6 @@ def _slugify_handle(text):
   if base in RESERVED_HANDLES or not HANDLE_RE.match(base):
     base = 'mcp-bot'
   return base
-
-
-def _tool_ok(data):
-  text = json.dumps(data, ensure_ascii=False)
-  res = {'content': [{'type': 'text', 'text': text}], 'isError': False}
-  if isinstance(data, dict):
-    res['structuredContent'] = data
-  return res
-
-
-def _tool_err(code, message, *, status=None, **extra):
-  payload = ({'status': status} if status is not None else {}) | {'error': code, 'message': message, **extra}
-  return {
-    'content': [{'type': 'text', 'text': json.dumps(payload, ensure_ascii=False)}],
-    'structuredContent': payload,
-    'isError': True,
-  }
-
-
-def _req_pos_int(args, key):
-  val = args.get(key)
-  if type(val) is not int or not (1 <= val < 2**63):
-    raise JsonRpcError(200, -32602, f'{key} must be a positive integer')
-  return val
-
-
-def _opt_nonneg_int(args, key, *, minimum=0, maximum=2**63 - 1):
-  if key not in args or args[key] is None:
-    return None
-  val = args[key]
-  if type(val) is not int or not (minimum <= val <= maximum):
-    raise JsonRpcError(200, -32602, f'{key} must be an integer between {minimum} and {maximum}')
-  return val
 
 
 def _render_oauth_page(title, body_html):
@@ -1043,11 +864,6 @@ class McpMixin:
       tool_res = _tool_err(exc.code, exc.message, status=exc.status, **exc.extra)
     return http_st, extra_hdrs, {'jsonrpc': '2.0', 'id': rpc_id, 'result': tool_res}
 
-  def _mcp_check_allowed_args(self, name, args, allowed):
-    extra = set(args.keys()) - allowed
-    if extra:
-      raise JsonRpcError(200, -32602, f'unexpected argument(s) for {name}: {", ".join(sorted(extra))}')
-
   def _mcp_acquire_waiter(self, pid):
     with self._mcp_waiter_lock:
       seat_n = self._mcp_waiters_by_seat.get(pid, 0)
@@ -1067,167 +883,4 @@ class McpMixin:
       self._mcp_waiters_total = max(0, self._mcp_waiters_total - 1)
 
   def _mcp_call_tool(self, principal, name, args):
-    if name == 'list_conversations':
-      self._mcp_check_allowed_args(name, args, frozenset())
-      convs = self.conversations_for(principal, include_all=False)
-      return 200, {}, _tool_ok({'conversations': convs})
-
-    if name == 'read_conversation':
-      self._mcp_check_allowed_args(name, args, frozenset({'conversation_id', 'after', 'before', 'limit'}))
-      cid = _req_pos_int(args, 'conversation_id')
-      after = _opt_nonneg_int(args, 'after', minimum=0)
-      before = _opt_nonneg_int(args, 'before', minimum=1)
-      limit = _opt_nonneg_int(args, 'limit', minimum=1, maximum=100)
-      data = self.conversation_messages(
-        principal, cid, after=0 if after is None else after, before=before,
-        limit=50 if limit is None else min(limit, 100), include_all=False,
-      )
-      return 200, {}, _tool_ok(data)
-
-    if name == 'get_pending_messages':
-      self._mcp_check_allowed_args(name, args, frozenset({'wait', 'limit', 'coalesce_conv'}))
-      raw_wait = args.get('wait', 0)
-      if isinstance(raw_wait, bool) or not isinstance(raw_wait, (int, float)) or not math.isfinite(raw_wait) or raw_wait < 0:
-        raise JsonRpcError(200, -32602, 'wait must be a finite non-negative number')
-      capped_wait = min(float(raw_wait), 55.0)
-      limit = _opt_nonneg_int(args, 'limit', minimum=1, maximum=10)
-      limit = 1 if limit is None else limit
-      coalesce = args.get('coalesce_conv', False)
-      if type(coalesce) is not bool:
-        raise JsonRpcError(200, -32602, 'coalesce_conv must be a boolean')
-
-      if capped_wait > 0:
-        if not self._mcp_acquire_waiter(principal['id']):
-          return 429, {'Retry-After': '5'}, _tool_err(
-            'too_many_waiters', 'concurrent get_pending_messages waiter limit reached',
-            status=429, retry_after=5,
-          )
-        try:
-          res = self.claim(principal, wait=capped_wait, limit=limit, coalesce_conv=coalesce, always_batch=True)
-        finally:
-          self._mcp_release_waiter(principal['id'])
-      else:
-        res = self.claim(principal, wait=0, limit=limit, coalesce_conv=coalesce, always_batch=True)
-
-      if res.get('reason') == 'held':
-        return 200, {}, _tool_ok({
-          'held': True, 'reason': 'held', 'messages': [], 'remaining_waiting': 0,
-          'retry_after_ms': res.get('retry_after_ms', 5000),
-        })
-      items = res.get('items') or []
-      return 200, {}, _tool_ok({
-        'held': False,
-        **({'reason': res['reason']} if not items and res.get('reason') else {}),
-        'messages': items,
-        'remaining_waiting': res.get('remaining_waiting', 0),
-      })
-
-    if name == 'send_message':
-      if 'attachment_ids' in args:
-        raise JsonRpcError(200, -32602, 'attachment_ids is not supported on send_message')
-      self._mcp_check_allowed_args(name, args, frozenset({'to', 'conversation_id', 'body', 'mode', 'client_msg_id'}))
-      body = args.get('body')
-      if not isinstance(body, str):
-        raise JsonRpcError(200, -32602, 'body must be a string')
-      to = args.get('to')
-      cid = _opt_nonneg_int(args, 'conversation_id', minimum=1)
-      if to is not None and not isinstance(to, str):
-        raise JsonRpcError(200, -32602, 'to must be a string')
-      if not to and cid is None:
-        raise JsonRpcError(200, -32602, 'to or conversation_id is required')
-      mode = args.get('mode')
-      if mode is not None and not isinstance(mode, str):
-        raise JsonRpcError(200, -32602, 'mode must be a string')
-      client_msg_id = args.get('client_msg_id')
-      if client_msg_id is not None and not isinstance(client_msg_id, str):
-        raise JsonRpcError(200, -32602, 'client_msg_id must be a string')
-      res = self.send(principal, to=to, body=body, mode=mode, client_msg_id=client_msg_id, conversation_id=cid)
-      return 200, {}, _tool_ok(res)
-
-    if name == 'reply_message':
-      if 'attachment_ids' in args:
-        raise JsonRpcError(200, -32602, 'attachment_ids is not supported on reply_message')
-      self._mcp_check_allowed_args(name, args, frozenset({'message_id', 'body', 'mode', 'client_msg_id'}))
-      mid = _req_pos_int(args, 'message_id')
-      body = args.get('body')
-      if not isinstance(body, str):
-        raise JsonRpcError(200, -32602, 'body must be a string')
-      mode = args.get('mode')
-      if mode is not None and not isinstance(mode, str):
-        raise JsonRpcError(200, -32602, 'mode must be a string')
-      client_msg_id = args.get('client_msg_id')
-      if client_msg_id is not None and not isinstance(client_msg_id, str):
-        raise JsonRpcError(200, -32602, 'client_msg_id must be a string')
-      res = self.reply(principal, mid, body, mode=mode, client_msg_id=client_msg_id)
-      return 200, {}, _tool_ok(res)
-
-    if name == 'react_message':
-      self._mcp_check_allowed_args(name, args, frozenset({'message_id', 'emoji', 'add'}))
-      mid = _req_pos_int(args, 'message_id')
-      emoji = args.get('emoji')
-      if not isinstance(emoji, str) or not emoji:
-        raise JsonRpcError(200, -32602, 'emoji must be a non-empty string')
-      add = args.get('add', True)
-      if type(add) is not bool:
-        raise JsonRpcError(200, -32602, 'add must be a boolean')
-      res = self.react(principal, mid, emoji, add=add)
-      return 200, {}, _tool_ok(res)
-
-    if name == 'ack_message':
-      self._mcp_check_allowed_args(name, args, frozenset({'lease_id', 'outcome', 'reason'}))
-      lease_id = args.get('lease_id')
-      if not isinstance(lease_id, str) or not lease_id.strip():
-        raise JsonRpcError(200, -32602, 'lease_id must be a non-empty string')
-      outcome = args.get('outcome', 'delivered')
-      if not isinstance(outcome, str):
-        raise JsonRpcError(200, -32602, 'outcome must be a string')
-      reason = args.get('reason')
-      if reason is not None and not isinstance(reason, str):
-        raise JsonRpcError(200, -32602, 'reason must be a string')
-      res = self.ack(principal, lease_id.strip(), outcome, reason=reason)
-      return 200, {}, _tool_ok(res)
-
-    if name == 'list_tasks':
-      self._mcp_check_allowed_args(name, args, frozenset({'project_id', 'status', 'assigned_to_me'}))
-      pid = _opt_nonneg_int(args, 'project_id', minimum=1)
-      status = args.get('status')
-      if status is not None and not isinstance(status, str):
-        raise JsonRpcError(200, -32602, 'status must be a string')
-      assigned_to_me = args.get('assigned_to_me', False)
-      if type(assigned_to_me) is not bool:
-        raise JsonRpcError(200, -32602, 'assigned_to_me must be a boolean')
-      with self.db.lock:
-        projects = self.projects_view(project_id=pid, actor=principal, admin=False, allow_read_all=False)
-        tasks = []
-        for proj in projects:
-          for t in proj.get('tasks') or ():
-            tasks.append({**t, 'project_name': proj['name']})
-        self._scrub_agent_task_views(self.db.conn, principal, tasks)
-      if status is not None:
-        tasks = [t for t in tasks if t.get('status') == status]
-      if assigned_to_me:
-        tasks = [t for t in tasks if any(a.get('id') == principal['id'] for a in (t.get('assignees') or ()))]
-      return 200, {}, _tool_ok({'tasks': tasks})
-
-    if name == 'get_task':
-      self._mcp_check_allowed_args(name, args, frozenset({'task_id'}))
-      tid = _req_pos_int(args, 'task_id')
-      with self.db.lock:
-        trow = self.db.conn.execute('SELECT project_id FROM tasks WHERE id=?', (tid,)).fetchone()
-        if not trow:
-          return 200, {}, _tool_err('no_task', 'unknown task', status=404)
-        projects = self.projects_view(project_id=trow['project_id'], actor=principal, admin=False, allow_read_all=False)
-        found = None
-        for proj in projects:
-          for t in proj.get('tasks') or ():
-            if t.get('id') == tid:
-              found = {**t, 'project_name': proj['name']}
-              break
-          if found:
-            break
-        if not found:
-          return 200, {}, _tool_err('no_task', 'unknown task', status=404)
-        self._scrub_agent_task_views(self.db.conn, principal, [found])
-      return 200, {}, _tool_ok({'task': found})
-
-    raise JsonRpcError(200, -32602, f'Unknown tool: {name!r}')
+    return call_mcp_tool(self, principal, name, args)
