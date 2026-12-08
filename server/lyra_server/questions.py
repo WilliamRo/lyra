@@ -41,7 +41,11 @@ def _is_number(value):
 
 def _option(value):
   if _is_number(value):
-    if not math.isfinite(value):
+    try:
+      finite = math.isfinite(value)
+    except OverflowError:
+      return None
+    if not finite:
       return None
     return str(int(value)) if float(value).is_integer() else repr(float(value))
   return _clip(value, 300) if isinstance(value, str) else None

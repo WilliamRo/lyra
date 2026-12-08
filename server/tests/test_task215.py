@@ -36,7 +36,7 @@ class Task215Tests(ServerCase):
   def test_v29_to_v30_migration_and_backup_parity(self):
     for tbl in ('agent_steer', 'owner_work_detail'):
       self.assertIn(tbl, backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 31)
+    self.assertEqual(SCHEMA_VERSION, 32)
 
     data_dir = Path(tmpdir())
     self.addCleanup(shutil.rmtree, data_dir, True)
@@ -57,7 +57,7 @@ class Task215Tests(ServerCase):
 
     db = Database(db_path)
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '31')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '32')
       for tbl in ('agent_steer', 'owner_work_detail'):
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)))
     finally:

@@ -395,3 +395,26 @@ Each conversation can have up to **20** pinned top-level messages (`pinned_messa
 | `DELETE` | `/api/v1/conversations/{id}/pins/{message_id}` | Same as `PUT` | Unpins `{message_id}` from `{id}`. Unpinning an unpinned message succeeds as an idempotent no-op. Cross-conversation or unknown messages return `404`. |
 
 `GET /api/v1/conversations/{id}/messages` includes `pins`, `pin_limit` (`20`), and `can_pin` so initial conversation loads render pinned chrome immediately. Pin and unpin mutations emit a scoped `pin` stream event (`{action, conversation_id, message_id}`) filtered by guest conversation grants and `human_dm` membership.
+
+## Outbound policy hooks (schema v32)
+
+Owner sessions and admitted Consuls may use these endpoints. Rules apply to agent messages after conversation authorization, including sends, replies, and comment threads. An org rule applies across projects. A project rule applies to that project's chat and its task chats.
+
+| Method and path | Result |
+|---|---|
+| GET /api/v1/hooks | Rules, observation start time, and per-rule warning counts over the preceding 24 hours |
+| POST /api/v1/hooks | Create a rule and return its definition and version |
+| PATCH /api/v1/hooks/{id} | Update a rule. An optional integer `expected_version` rejects stale writes with 409 |
+| DELETE /api/v1/hooks/{id} | Delete a rule. Supports the `expected_version` query parameter |
+| POST /api/v1/hooks/test | Evaluate enabled rules against `body`, `chat_kind`, optional `project_id`, `comment` and `awaiting_owner`. Returns match metadata without writing a message |
+| POST /api/v1/hooks/needs-you/{message_id}/dismiss | Owner dismisses a wait reminder for that message |
+
+Collection-level PATCH also accepts the integer rule_id in its JSON body. Collection-level DELETE accepts rule_id in its query string.
+
+A rule requires a short display `name` and a `kind`. The five seeded kinds are `valid_question_card`, `awaiting_owner_requires_card`, `no_chat_secrets`, `no_local_paths`, and `no_private_ips`. All start enabled in `warn` for the 24-hour shadow observation. Review the warning counts and false positives before manually promoting a rule. Restarting preserves edits and deletions.
+
+Optional fields include `scope` (org by default), `project_id` (required for project scope), `enabled`, `action`, `chat_kinds`, `ignore_code_blocks`, and `config_json`. Chat kinds are `owner_agent`, `agent_agent`, `project`, and `task`. The `forbid_terms` kind takes literal `terms` and `mode` of `word` (ASCII word boundaries) or `substring` (including Chinese prose). A curated hostname list sets `hostnames` to true and uses `word`. Privacy rules scan fenced code. Only privacy rules and curated hostname lists accept `hard_block`. Each administrative change records the actor, version, and operation in the policy audit table.
+
+Send and reply bodies can set `awaiting_owner: true` to require a valid top-level Owner card. Rejections return HTTP 422 with `error` set to `policy_rejected` and the fields `rule_id`, `rule_name`, `action`, and `hint`. Accepted matches appear under `message.hook_warnings`. Legatus final replies use their reserved client message IDs. Blocking requires a current matching Legatus presence with `capabilities.hook_repair: true`. An older host receives a warning. Following a repairable rejection a capable host can send `hook_fallback: true` to publish a marked answer. Hard blocks still reject that fallback.
+
+The Owner's full Board and activity slice expose dismissible `needs_you` records with the message, conversation, and optional task ID. A record requires the latest non-system message to be from an agent in an Owner DM or to mention the Owner in a planning task. It must have a warning or end in a question mark, and the conversation must have no open Owner-visible card. Dismissal applies to that message across restarts.

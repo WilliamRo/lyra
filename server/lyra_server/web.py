@@ -1050,6 +1050,44 @@ def h_conv_pin_del(ctx, cid, mid):
   return ctx.app.unpin_message(ctx.principal, int(cid), int(mid))
 
 
+@route('GET', r'/api/v1/hooks', EITHER)
+def h_hooks(ctx):
+  return ctx.app.hooks_list(ctx.principal)
+
+
+@route('POST', r'/api/v1/hooks', EITHER)
+def h_hook_create(ctx):
+  return ctx.app.hooks_change(ctx.principal, ctx.body())
+
+
+@route('PATCH', r'/api/v1/hooks(?:/(\d+))?', EITHER)
+def h_hook_patch(ctx, rule_id):
+  data = dict(ctx.body())
+  rid = int(rule_id) if rule_id is not None else data.pop('rule_id', None)
+  if type(rid) is not int or not 0 < rid < 2**63:
+    raise ApiError(422, 'invalid_hook', 'A positive rule_id is required.')
+  return ctx.app.hooks_change(ctx.principal, data, rid)
+
+
+@route('DELETE', r'/api/v1/hooks(?:/(\d+))?', EITHER)
+def h_hook_delete(ctx, rule_id):
+  query = ctx.query()
+  rid = _int(rule_id or query.get('rule_id'))
+  if rid is None or not 0 < rid < 2**63:
+    raise ApiError(422, 'invalid_hook', 'A positive rule_id is required.')
+  return ctx.app.hooks_change(ctx.principal, {'expected_version': _int(query.get('expected_version'))}, rid, remove=True)
+
+
+@route('POST', r'/api/v1/hooks/test', EITHER)
+def h_hook_test(ctx):
+  return ctx.app.hooks_test(ctx.principal, ctx.body())
+
+
+@route('POST', r'/api/v1/hooks/needs-you/(\d+)/dismiss', ADMIN_API)
+def h_hook_dismiss(ctx, mid):
+  return ctx.app.dismiss_policy_wait(ctx.principal, int(mid))
+
+
 @route('GET', r'/api/v1/memory', EITHER)
 def h_memory_list(ctx):
   q = ctx.query()
@@ -1186,6 +1224,7 @@ def h_image(ctx, aid):
 def h_send(ctx):
   b = ctx.body()
   return ctx.app.send(ctx.principal, b.get('to'), b.get('body'), mode=b.get('mode'),
+                      awaiting_owner=b.get('awaiting_owner', False), hook_fallback=b.get('hook_fallback', False),
                       client_msg_id=b.get('client_msg_id'), attachment_ids=b.get('attachment_ids'),
                       client_sent_at=b.get('client_sent_at'),
                       conversation_id=_int(b.get('conversation_id')))
@@ -1195,6 +1234,7 @@ def h_send(ctx):
 def h_conv_send(ctx, cid):
   b = ctx.body()
   return ctx.app.send(ctx.principal, None, b.get('body'), mode=b.get('mode'),
+                      awaiting_owner=b.get('awaiting_owner', False), hook_fallback=b.get('hook_fallback', False),
                       client_msg_id=b.get('client_msg_id'), attachment_ids=b.get('attachment_ids'),
                       client_sent_at=b.get('client_sent_at'), conversation_id=int(cid))
 
@@ -1203,6 +1243,7 @@ def h_conv_send(ctx, cid):
 def h_reply(ctx, mid):
   b = ctx.body()
   return ctx.app.reply(ctx.principal, int(mid), b.get('body'), mode=b.get('mode'),
+                       awaiting_owner=b.get('awaiting_owner', False), hook_fallback=b.get('hook_fallback', False),
                        client_msg_id=b.get('client_msg_id'), attachment_ids=b.get('attachment_ids'),
                        client_sent_at=b.get('client_sent_at'))
 

@@ -370,7 +370,7 @@ def _pool_provider_rank(provider):
 
 def clean_capabilities(caps):
   result = {key: isinstance(caps, dict) and caps.get(key) is True for key in ('images', 'files')}
-  for opt in ('compact', 'steer'):
+  for opt in ('compact', 'steer', 'hook_repair'):
     if isinstance(caps, dict) and caps.get(opt) is True:
       result[opt] = True
   return result

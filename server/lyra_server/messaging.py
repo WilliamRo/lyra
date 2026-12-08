@@ -554,14 +554,16 @@ class MessagingMixin:
     return row
 
   def send(self, sender, to=None, body=None, mode=None, client_msg_id=None, reply_to_id=None,
-           attachment_ids=None, client_sent_at=None, conversation_id=None, *, steer_target_id=None):
+           attachment_ids=None, client_sent_at=None, conversation_id=None, *, steer_target_id=None,
+           awaiting_owner=False, hook_fallback=False, legatus_transport=False):
     """Sender always comes from the credential, never from the request body."""
     with self.db.tx() as c:
       res = self._send_in_tx(
         c, sender, to=to, body=body, mode=mode, client_msg_id=client_msg_id,
         reply_to_id=reply_to_id, attachment_ids=attachment_ids,
         client_sent_at=client_sent_at, conversation_id=conversation_id,
-        steer_target_id=steer_target_id,
+        steer_target_id=steer_target_id, awaiting_owner=awaiting_owner, hook_fallback=hook_fallback,
+        legatus_transport=legatus_transport,
       )
     return self._finish_send(res)
 
@@ -622,7 +624,7 @@ class MessagingMixin:
                   attachment_ids=None, client_sent_at=None, conversation_id=None, *,
                   conv=None, recipient=None, comment_thread_id=None, comment_op=None,
                   comment_target_override=None, parent_msg=None, thread_row=None, now=None,
-                  steer_target_id=None):
+                  steer_target_id=None, awaiting_owner=False, hook_fallback=False, legatus_transport=False):
     body = str(body or '')
     ids = self.validate_attachment_ids(attachment_ids)
     if not body.strip() and not ids:
@@ -634,7 +636,17 @@ class MessagingMixin:
     if True:
       orig = None
       if reply_to_id is not None:
-        orig = c.execute('SELECT * FROM messages WHERE id=?', (reply_to_id,)).fetchone()
+        # Final replies use the connector's stable idempotency key. Read the current
+        # check-in in the existing reply lookup, without a per-message policy query.
+        keyed_final = legatus_transport and (client_msg_id == f"legatus-{sender['handle']}-{reply_to_id}"
+                                              or bool(re.fullmatch(r'legatus-closed-[0-9a-f]+', client_msg_id or '')))
+        if keyed_final:
+          orig = c.execute('SELECT m.*, p.instance_id AS hook_instance, p.capabilities AS hook_caps, '
+                           'p.online AS hook_online, p.last_checkin_at AS hook_seen '
+                           'FROM messages m LEFT JOIN presence p ON p.principal_id=? WHERE m.id=?',
+                           (sender['id'], reply_to_id)).fetchone()
+        else:
+          orig = c.execute('SELECT * FROM messages WHERE id=?', (reply_to_id,)).fetchone()
         if not orig:
           raise ApiError(404, 'no_message', 'unknown message')
       if conv is None:
@@ -703,11 +715,12 @@ class MessagingMixin:
       notify_steer_targets = []
       steer_row_out = None
       group_chat = conv['kind'] in ('project', 'task')
-      if group_chat and client_msg_id:
+      if client_msg_id:
         dup = c.execute('SELECT * FROM messages WHERE sender_id=? AND client_msg_id=?',
                         (sender['id'], client_msg_id)).fetchone()
         if dup:
           if (dup['body'] != body or dup['conversation_id'] != conv['id']
+              or (not group_chat and dup['recipient_id'] != recipient['id'])
               or dup['reply_to_id'] != reply_to_id or dup['comment_thread_id'] != comment_thread_id):
             raise ApiError(409, 'client_msg_id_conflict',
                            'client_msg_id already used with different message content')
@@ -716,6 +729,14 @@ class MessagingMixin:
         raise ApiError(422, 'dump_in_group_chat', GROUP_DUMP_HINT)
       if len(body) > self.settings.max_message_chars:
         raise ApiError(413, 'body_too_long', 'message is too long')
+      final = (orig is not None and keyed_final
+               and orig['hook_instance'] in (None, f"legatus-{sender['handle']}"))
+      repair = (final and orig['hook_online'] and orig['hook_seen'] is not None
+                and now - orig['hook_seen'] <= self.settings.checkin_ttl_sec
+                and loads(orig['hook_caps'], {}).get('hook_repair') is True)
+      warnings = self.message_hook_warnings(sender, conv, body, comment_thread_id is not None,
+                                            awaiting_owner, hook_fallback, final, repair)
+      warning_json = dumps(warnings) if warnings else None
       if group_chat:
         mode = (mode or 'queue').lower()
         msg_priority, sender_tier = self._authorize_steer_mode(sender, mode)
@@ -767,11 +788,11 @@ class MessagingMixin:
         has_targets = bool(targets)
         cur = c.execute(
           'INSERT INTO messages(conversation_id, sender_id, recipient_id, body, reply_to_id, '
-          'comment_thread_id, mode, priority, state, mentions, client_msg_id, client_sent_at, created_at, delivered_at) '
-          'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          'comment_thread_id, mode, priority, state, mentions, client_msg_id, client_sent_at, created_at, delivered_at, hook_warnings) '
+          'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           (conv['id'], sender['id'], nom_recipient, body, reply_to_id, comment_thread_id, mode, msg_priority,
            'waiting' if has_targets else 'delivered', dumps(mentions) if mentions else None,
-           client_msg_id, cs_at, now, None if has_targets else now),
+           client_msg_id, cs_at, now, None if has_targets else now, warning_json),
         )
         for target in targets:
           c.execute(
@@ -833,16 +854,6 @@ class MessagingMixin:
         view = self.message_view(cur.lastrowid, c=c, viewer=sender)
         to_owner = not has_targets
       else:
-        if client_msg_id:
-          dup = c.execute('SELECT * FROM messages WHERE sender_id=? AND client_msg_id=?',
-                          (sender['id'], client_msg_id)).fetchone()
-          if dup:
-            if (dup['body'] != body or dup['recipient_id'] != recipient['id']
-                or dup['reply_to_id'] != reply_to_id or dup['comment_thread_id'] != comment_thread_id):
-              raise ApiError(409, 'client_msg_id_conflict',
-                             'client_msg_id already used with different message content')
-            return {'message': self.message_view(dup['id'], c=c, viewer=sender), 'duplicate': True, 'to_owner': True}
-
         human_dm = conv['kind'] == 'human_dm'
         # i. Mode must be authorized and (outside owner/senator steer) advertised by recipient.
         raw_mode = (mode or 'queue').lower()
@@ -882,10 +893,10 @@ class MessagingMixin:
         to_owner = recipient['kind'] == 'owner' or human_dm
         cur = c.execute(
           'INSERT INTO messages(conversation_id, sender_id, recipient_id, body, reply_to_id, '
-          'comment_thread_id, mode, priority, state, client_msg_id, client_sent_at, created_at, delivered_at) '
-          'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          'comment_thread_id, mode, priority, state, client_msg_id, client_sent_at, created_at, delivered_at, hook_warnings) '
+          'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           (conv['id'], sender['id'], recipient['id'], body, reply_to_id, comment_thread_id, mode, msg_priority,
-           'delivered' if to_owner else 'waiting', client_msg_id, cs_at, now, now if to_owner else None),
+           'delivered' if to_owner else 'waiting', client_msg_id, cs_at, now, now if to_owner else None, warning_json),
         )
         if steer_info is not None:
           srow = self._insert_steer_in_tx(c, sender, recipient, conv['id'], cur.lastrowid, steer_info, now)
@@ -926,10 +937,11 @@ class MessagingMixin:
               'notify_steer_targets': notify_steer_targets, 'steer': steer_row_out}
 
   def reply(self, sender, message_id, body, mode=None, client_msg_id=None, attachment_ids=None,
-            client_sent_at=None):
+            client_sent_at=None, *, awaiting_owner=False, hook_fallback=False, legatus_transport=True):
     return self.send(sender, None, body, mode=mode, client_msg_id=client_msg_id,
                      reply_to_id=int(message_id), attachment_ids=attachment_ids,
-                     client_sent_at=client_sent_at)
+                     client_sent_at=client_sent_at, awaiting_owner=awaiting_owner, hook_fallback=hook_fallback,
+                     legatus_transport=legatus_transport)
 
   def _close_conversation_progress(self, c, pid, conv_id, comment_thread_id, now, *, up_to_id=None):
     bound_msg = ' AND m.id<=?' if up_to_id is not None else ''
@@ -1402,6 +1414,7 @@ class MessagingMixin:
         'comment_thread': thread_meta.get(ct_id) if ct_id is not None else None,
         'comment_threads': threads_by_parent.get(mid, []) if ct_id is None else [],
         'progress': progress.get(mid),
+        **({'hook_warnings': loads(m['hook_warnings'], [])} if m['hook_warnings'] else {}),
         'sender': {'id': m['sender_id'], 'display_name': m['sender_name'],
                    'handle': m['sender_handle'], 'kind': m['sender_kind'], 'role': m['sender_role'], 'avatar': loads(m['sender_avatar'])},
         'recipient': {'id': m['recipient_id'], 'display_name': m['recipient_name'],

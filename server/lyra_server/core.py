@@ -20,6 +20,7 @@ from .registry import RegistryMixin, ROLE_TIERS
 from .projects import ProjectsMixin
 from .comments import CommentsMixin
 from .pins import PinsMixin
+from .policy_hooks import PolicyHooksMixin
 from .diary import DiaryMixin
 from .questions import QuestionsMixin
 from .memory import MemoryMixin
@@ -30,7 +31,7 @@ from .work_inspector import WorkInspectorMixin
 log = logging.getLogger('lyra')
 
 
-class Lyra(CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin, DiaryMixin, AccountsMixin, GuestsMixin,
+class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin, DiaryMixin, AccountsMixin, GuestsMixin,
            RegistryMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
@@ -40,6 +41,7 @@ class Lyra(CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin
     self.db = Database(settings.db_path)
     self.events = EventLog(self.db, clock)
     self.throttle = LoginThrottle(settings.login_max_failures, settings.login_window_sec, clock)
+    self._policy_hooks = self._compiled_hooks(self.db.conn)
     self._init_messaging()
     self._init_registry()
     self._init_questions()
@@ -267,6 +269,7 @@ class Lyra(CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin
       role_badges = self.role_badges()
       projects = self.projects_view(board_agents={a['id']: a['current_work'] for a in agents})
       pools = [pool for provider in self.usage_view(include_account_label=False) for pool in provider['pools']]
+      needs_you = self.policy_needs_you(owner) if owner else []
       comment_needs = self.owner_comment_needs(self.db.conn, owner['id']) if owner else []
       roster_order = self.roster_order_view(self.db.conn)
       last_event_id = self.events.latest_id()
@@ -282,7 +285,7 @@ class Lyra(CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin
       'invites': [i for i in all_invites if i['state'] == 'open'],
       'senate_invites': [i for i in all_invites if i.get('issued_by') and i['issued_by']['kind'] == 'agent'],
       'pools': pools,
-      'comment_needs': comment_needs,
+      'comment_needs': comment_needs, 'needs_you': needs_you,
       'roster_order': roster_order,
       'server_storage': self.storage_view() if include_storage else None,
       'settings': {'question_legacy_cutoff_id': self.settings.question_legacy_cutoff_id,
@@ -394,6 +397,7 @@ class Lyra(CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin
       }
       live = self.task_now(task_convs, board_agents=board_agents)
       task_work = {str(tid): {'now': workers} for tid, workers in live.items() if workers}
+      needs_you = self.policy_needs_you(owner) if owner else []
       comment_needs = self.owner_comment_needs(self.db.conn, owner['id']) if owner else []
       if slice_name == 'presence':
         aliases = {r['host']: r['display_name'] for r in self.db.all('SELECT host, display_name FROM host_aliases')}
@@ -404,7 +408,7 @@ class Lyra(CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin
       'slice': slice_name,
       'agents': agents_map,
       'task_work': task_work,
-      'comment_needs': comment_needs,
+      'comment_needs': comment_needs, 'needs_you': needs_you,
       'last_event_id': last_event_id,
     }
     if slice_name == 'presence':

@@ -57,7 +57,11 @@ def _tool_ok(data):
 
 
 def _tool_err(code, message, *, status=None, **extra):
-  payload = ({'status': status} if status is not None else {}) | {'error': code, 'message': message, **extra}
+  payload = {'error': code, **extra}
+  if code != 'policy_rejected':
+    payload['message'] = message
+    if status is not None:
+      payload['status'] = status
   return {
     'content': [{'type': 'text', 'text': json.dumps(payload, ensure_ascii=False)}],
     'structuredContent': payload,
@@ -253,6 +257,7 @@ MCP_TOOLS = (
     'inputSchema': {
       'type': 'object',
       'properties': {
+        'awaiting_owner': {'type': 'boolean'},
         'to': {'type': 'string'},
         'conversation_id': _pos_int_schema(),
         'body': {'type': 'string'},
@@ -269,6 +274,7 @@ MCP_TOOLS = (
     'inputSchema': {
       'type': 'object',
       'properties': {
+        'awaiting_owner': {'type': 'boolean'},
         'message_id': _pos_int_schema(),
         'body': {'type': 'string'},
         'mode': {'type': 'string', 'enum': ['queue', 'jump']},
@@ -595,6 +601,7 @@ MCP_TOOLS = (
     'inputSchema': {
       'type': 'object',
       'properties': {
+        'awaiting_owner': {'type': 'boolean'},
         'message_id': _pos_int_schema(),
         'quote_text': {'type': 'string'},
         'body': {'type': 'string'},
@@ -621,6 +628,7 @@ MCP_TOOLS = (
     'inputSchema': {
       'type': 'object',
       'properties': {
+        'awaiting_owner': {'type': 'boolean'},
         'thread_id': _pos_int_schema(),
         'body': {'type': 'string'},
         'target_principal_id': _pos_int_schema(),
@@ -811,7 +819,7 @@ def _h_get_pending_messages(app, principal, args):
 
 def _h_send_message(app, principal, args):
   _reject_attachments('send_message', args)
-  _check_allowed_args('send_message', args, frozenset({'to', 'conversation_id', 'body', 'mode', 'client_msg_id'}))
+  _check_allowed_args('send_message', args, frozenset({'awaiting_owner', 'to', 'conversation_id', 'body', 'mode', 'client_msg_id'}))
   body = _req_str(args, 'body')
   to = _opt_str(args, 'to')
   cid = _opt_int(args, 'conversation_id', minimum=1)
@@ -819,18 +827,21 @@ def _h_send_message(app, principal, args):
     raise JsonRpcError(200, -32602, 'to or conversation_id is required')
   mode = _opt_str(args, 'mode')
   client_msg_id = _opt_str(args, 'client_msg_id')
-  res = app.send(principal, to=to, body=body, mode=mode, client_msg_id=client_msg_id, conversation_id=cid)
+  res = app.send(principal, to=to, body=body, mode=mode, awaiting_owner=_opt_bool(args, 'awaiting_owner', False),
+                 legatus_transport=False, client_msg_id=client_msg_id, conversation_id=cid)
   return 200, {}, _tool_ok(res)
 
 
 def _h_reply_message(app, principal, args):
   _reject_attachments('reply_message', args)
-  _check_allowed_args('reply_message', args, frozenset({'message_id', 'body', 'mode', 'client_msg_id'}))
+  _check_allowed_args('reply_message', args, frozenset({'awaiting_owner', 'message_id', 'body', 'mode', 'client_msg_id'}))
   mid = _req_int(args, 'message_id')
   body = _req_str(args, 'body')
   mode = _opt_str(args, 'mode')
   client_msg_id = _opt_str(args, 'client_msg_id')
-  return 200, {}, _tool_ok(app.reply(principal, mid, body, mode=mode, client_msg_id=client_msg_id))
+  res = app.reply(principal, mid, body, mode=mode, client_msg_id=client_msg_id,
+                  awaiting_owner=_opt_bool(args, 'awaiting_owner', False), legatus_transport=False)
+  return 200, {}, _tool_ok(res)
 
 
 def _h_react_message(app, principal, args):
@@ -1094,13 +1105,14 @@ def _h_create_comment_thread(app, principal, args):
   _reject_attachments('create_comment_thread', args)
   _check_allowed_args(
     'create_comment_thread', args,
-    frozenset({'message_id', 'quote_text', 'body', 'anchor_kind', 'target_principal_id'}),
+    frozenset({'awaiting_owner', 'message_id', 'quote_text', 'body', 'anchor_kind', 'target_principal_id'}),
   )
   mid = _req_int(args, 'message_id')
   payload = {
     'quote_text': _req_str(args, 'quote_text'),
     'body': _req_str(args, 'body'),
   }
+  payload['awaiting_owner'] = _opt_bool(args, 'awaiting_owner', False)
   anchor_kind = _opt_str(args, 'anchor_kind')
   if anchor_kind is not None:
     payload['anchor_kind'] = anchor_kind
@@ -1118,9 +1130,10 @@ def _h_get_comment_thread(app, principal, args):
 
 def _h_reply_comment_thread(app, principal, args):
   _reject_attachments('reply_comment_thread', args)
-  _check_allowed_args('reply_comment_thread', args, frozenset({'thread_id', 'body', 'target_principal_id'}))
+  _check_allowed_args('reply_comment_thread', args, frozenset({'awaiting_owner', 'thread_id', 'body', 'target_principal_id'}))
   tid = _req_int(args, 'thread_id')
   payload = {'body': _req_str(args, 'body')}
+  payload['awaiting_owner'] = _opt_bool(args, 'awaiting_owner', False)
   target_pid = _opt_int(args, 'target_principal_id', minimum=1)
   if target_pid is not None:
     payload['target_principal_id'] = target_pid

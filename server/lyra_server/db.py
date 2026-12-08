@@ -14,7 +14,7 @@ import threading
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 31
+SCHEMA_VERSION = 32
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
   'ON pools(provider, account_key) WHERE account_key IS NOT NULL'
@@ -166,6 +166,20 @@ OWNER_PREFS_V31_STMTS = (
 )
 
 
+def _seed_hooks_sql():
+  defaults = ('valid_question_card', 'awaiting_owner_requires_card', 'no_chat_secrets',
+              'no_local_paths', 'no_private_ips')
+  now = "CAST(strftime('%s','now') AS REAL)"
+  return ''.join(
+    "INSERT INTO policy_hooks(scope,name,kind,action,created_at,updated_at) "
+    f"SELECT 'org','{kind}','{kind}','warn',{now},{now} "
+    f"WHERE NOT EXISTS(SELECT 1 FROM policy_hooks WHERE scope='org' AND name='{kind}');"
+    for kind in defaults
+  ) + ("INSERT OR IGNORE INTO policy_hook_audit(rule_id,version,operation,updated_at,definition) "
+       "SELECT id,version,'seed',updated_at,'{\"scope\":\"org\",\"action\":\"warn\",\"kind\":\"' || kind || '\"}' "
+       "FROM policy_hooks WHERE updated_by IS NULL;")
+
+
 def _schema_sql():
   return resources.files('lyra_server').joinpath('schema.sql').read_text('utf-8')
 
@@ -216,7 +230,7 @@ class Database:
         self.conn.executescript(
           'BEGIN;' + _schema_sql() + POOLS_ACCOUNT_KEY_INDEX_SQL + ';' +
           DELIVERY_ATTEMPTS_MSG_INDEX_SQL + ';' +
-          MESSAGES_COMMENT_INDEXES_SQL +
+          MESSAGES_COMMENT_INDEXES_SQL + _seed_hooks_sql() +
           f"INSERT INTO meta VALUES ('schema_version', '{SCHEMA_VERSION}'); COMMIT;"
         )
         with self.tx() as c:
@@ -670,6 +684,15 @@ COMMIT;""")
             c.execute(stmt)
           c.execute("UPDATE meta SET value='31' WHERE key='schema_version'")
         v = 31
+      if v == 31:
+        ddl = _schema_sql().split('-- Policy hooks v32 begin', 1)[1].split('-- Policy hooks v32 end', 1)[0]
+        cols = {r[1] for r in self.conn.execute('PRAGMA table_info(messages)')}
+        add = '' if 'hook_warnings' in cols else 'ALTER TABLE messages ADD COLUMN hook_warnings TEXT;'
+        self.conn.executescript(
+          'BEGIN IMMEDIATE;' + ddl + add + _seed_hooks_sql() +
+          "UPDATE meta SET value='32' WHERE key='schema_version'; COMMIT;"
+        )
+        v = 32
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(

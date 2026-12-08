@@ -211,6 +211,7 @@ CREATE TABLE IF NOT EXISTS messages (
   lease_id TEXT,
   lease_until REAL,
   client_msg_id TEXT,
+  hook_warnings TEXT,
   client_sent_at REAL,
   mentions TEXT,
   created_at REAL NOT NULL,
@@ -689,3 +690,38 @@ CREATE TABLE IF NOT EXISTS owner_prefs (
   value TEXT NOT NULL,
   updated_at REAL NOT NULL
 );
+
+-- Policy hooks v32 begin
+CREATE TABLE IF NOT EXISTS policy_hooks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope TEXT NOT NULL CHECK (scope IN ('org','project')),
+  project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  config_json TEXT NOT NULL DEFAULT '{}',
+  action TEXT NOT NULL CHECK (action IN ('warn','repair_or_mark','hard_block')),
+  enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+  chat_kinds TEXT NOT NULL DEFAULT '["owner_agent","agent_agent","project","task"]',
+  ignore_code_blocks INTEGER NOT NULL DEFAULT 0 CHECK(ignore_code_blocks IN (0,1)),
+  version INTEGER NOT NULL DEFAULT 1,
+  updated_by INTEGER REFERENCES principals(id),
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  CHECK ((scope='org' AND project_id IS NULL) OR (scope='project' AND project_id IS NOT NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_policy_scope_name ON policy_hooks(scope,COALESCE(project_id,0),name);
+CREATE TABLE IF NOT EXISTS policy_hook_audit (
+  id INTEGER PRIMARY KEY,
+  rule_id INTEGER NOT NULL,
+  version INTEGER NOT NULL,
+  operation TEXT NOT NULL,
+  updated_by INTEGER REFERENCES principals(id),
+  updated_at REAL NOT NULL,
+  definition TEXT NOT NULL,
+  UNIQUE(rule_id,version)
+);
+CREATE TABLE IF NOT EXISTS policy_wait_dismissals (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  dismissed_at REAL NOT NULL
+);
+-- Policy hooks v32 end

@@ -401,6 +401,7 @@ class CommentsMixin:
       res = self._send_in_tx(
         c, actor, body=body, mode=data.get('mode'), client_msg_id=client_msg_id,
         attachment_ids=attachment_ids, client_sent_at=data.get('client_sent_at'),
+        awaiting_owner=data.get('awaiting_owner', False),
         conv=conv, comment_thread_id=tid, comment_op='thread_created',
         comment_target_override=target_override, parent_msg=parent_msg, thread_row=thread_row, now=now,
       )
@@ -452,6 +453,7 @@ class CommentsMixin:
         c, actor, body=body, mode=data.get('mode'), client_msg_id=data.get('client_msg_id'),
         reply_to_id=raw_reply, attachment_ids=data.get('attachment_ids'),
         client_sent_at=data.get('client_sent_at'),
+        awaiting_owner=data.get('awaiting_owner', False),
         conv=conv, comment_thread_id=tid, comment_op='message',
         comment_target_override=target_override, parent_msg=parent_msg, thread_row=thread_row, now=now,
       )

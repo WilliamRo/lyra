@@ -81,7 +81,7 @@ class PinsTests(ServerCase):
 
   def test_v26_to_v27_migration_backup_and_restart_persistence(self):
     self.assertIn('pinned_messages', backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 31)
+    self.assertEqual(SCHEMA_VERSION, 32)
     data_dir = Path(tmpdir())
     try:
       clock = Clock()
