@@ -401,6 +401,498 @@ class Step:
     return bool(self.detail) or self.kind not in ('execute', 'other') or (self.command_checked and not self.parse_failed)
 
 
+MAX_BULLET_FULL_TEXT = 2000
+MAX_PACKET_FULL_TEXT = 8000
+MAX_BULLET_SUMMARY = 120
+_SETUP_COMMANDS = frozenset(('cd', 'pushd', 'popd', 'export', 'set', 'unset', 'true', ':'))
+_CMD_WRAPPERS = frozenset(('env', 'sudo', 'time', 'command', 'nohup', 'nice', 'timeout'))
+_PIPE_OPS = frozenset(('|', '||', '>', '>>', '1>', '1>>', '2>', '2>>', '&>', '2>&1', '1>&2', '<', '<<', '<<<'))
+_GENERIC_SUMMARIES = frozenset(('Ran a command', 'Used a tool', 'Searched files', 'Read a file', 'Edited a file'))
+
+
+def _clip_summary(text, limit=MAX_BULLET_SUMMARY):
+  if not isinstance(text, str) or not text:
+    return ''
+  cleaned = re.sub(r'[\r\n\t]+', ' ', text)
+  cleaned = ''.join(ch for ch in cleaned if unicodedata.category(ch) != 'Cc')
+  cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+  if not cleaned or not WORD_RE.search(cleaned):
+    return ''
+  if len(cleaned) > limit:
+    return (cleaned[:limit - 1].rstrip() + '…') if limit >= 1 else ''
+  return cleaned
+
+
+def _clean_arg(arg):
+  if not isinstance(arg, str) or not arg or arg.startswith('-') or '…' in arg or '://' in arg or len(arg) > 120:
+    return False
+  return not any(unicodedata.category(ch) == 'Cc' for ch in arg)
+
+
+def _short_path(arg):
+  if not _clean_arg(arg) or '<' in arg or '>' in arg:
+    return ''
+  trimmed = arg.rstrip('/\\')
+  base = trimmed.rsplit('/', 1)[-1].rsplit('\\', 1)[-1]
+  if not base or base in ('.', '..', '…') or len(base) > 48:
+    return ''
+  return base
+
+
+def _short_token(arg, max_len=36):
+  if not _clean_arg(arg) or '<' in arg or '>' in arg or any(ch.isspace() for ch in arg) or len(arg) > max_len:
+    return ''
+  return arg
+
+
+def _split_shell_segments(detail):
+  segments = []
+  buf = []
+  in_sq = in_dq = escape = False
+  i = 0
+  n = len(detail)
+  while i < n:
+    ch = detail[i]
+    if escape:
+      if ch != '\n':
+        buf.append('\\')
+        buf.append(ch)
+      else:
+        buf.append(' ')
+      escape = False
+      i += 1
+      continue
+    if ch == '\\' and not in_sq:
+      escape = True
+      i += 1
+      continue
+    if ch == "'" and not in_dq:
+      in_sq = not in_sq
+      buf.append(ch)
+      i += 1
+      continue
+    if ch == '"' and not in_sq:
+      in_dq = not in_dq
+      buf.append(ch)
+      i += 1
+      continue
+    if not in_sq and not in_dq:
+      if ch in ('\n', ';'):
+        seg = ''.join(buf).strip()
+        if seg:
+          segments.append(seg)
+        buf.clear()
+        i += 1
+        continue
+      if ch == '&' and i + 1 < n and detail[i + 1] == '&':
+        seg = ''.join(buf).strip()
+        if seg:
+          segments.append(seg)
+        buf.clear()
+        i += 2
+        continue
+    buf.append(ch)
+    i += 1
+  if escape:
+    buf.append('\\')
+  tail = ''.join(buf).strip()
+  if tail:
+    segments.append(tail)
+  return segments
+
+
+def _grep_summary(args):
+  val_flags = frozenset(('-e', '--regexp', '-f', '--file', '-m', '--max-count', '-A', '-B', '-C',
+                         '-g', '--glob', '--iglob', '-t', '--type', '-T', '--type-not',
+                         '--include', '--exclude', '--exclude-dir', '--color', '-j', '--threads'))
+  pattern = ''
+  target = ''
+  skip_next = False
+  take_pattern = False
+  after_ddash = False
+  for arg in args:
+    if take_pattern:
+      pattern = arg
+      take_pattern = False
+      continue
+    if skip_next:
+      skip_next = False
+      continue
+    if arg == '--' and not after_ddash:
+      after_ddash = True
+      continue
+    if not after_ddash and arg.startswith('-'):
+      if arg in ('-e', '--regexp'):
+        take_pattern = True
+      elif arg.startswith('--regexp='):
+        pattern = arg.split('=', 1)[1]
+      elif arg in val_flags:
+        skip_next = True
+      continue
+    if not pattern:
+      pattern = arg
+    elif not target:
+      target = arg
+      break
+  pat = re.sub(r'\s+', ' ', pattern).strip()
+  if not pat or '…' in pat or '://' in pat or len(pat) > 40 or not WORD_RE.search(pat):
+    return ''
+  short_tgt = _short_path(target) if target else ''
+  return f'Search {pat} in {short_tgt}' if short_tgt else f'Search {pat}'
+
+
+def _git_summary(args):
+  global_val = frozenset(('-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env'))
+  i = 0
+  sub = ''
+  while i < len(args):
+    arg = args[i]
+    if arg in global_val:
+      i += 2
+      continue
+    if arg.startswith('-'):
+      i += 1
+      continue
+    sub = arg
+    i += 1
+    break
+  if not sub:
+    return ''
+  rest = args[i:]
+  if sub == 'status':
+    return 'git status'
+  if sub == 'grep':
+    return _grep_summary(rest)
+  if sub in ('diff', 'log', 'show', 'add'):
+    sub_val = frozenset(('-n', '--max-count', '-L', '-S', '-G', '-O', '-C', '-M', '-U', '--unified', '--since', '--until'))
+    tgt = ''
+    skip = False
+    for tok in rest:
+      if skip:
+        skip = False
+        continue
+      if tok == '--':
+        continue
+      if tok in sub_val:
+        skip = True
+        continue
+      if tok.startswith('-'):
+        continue
+      sp = _short_path(tok)
+      if sp and ('.' in sp or '/' in tok or '\\' in tok):
+        tgt = sp
+        break
+      if not tgt and '..' not in tok and _short_token(tok, 28):
+        tgt = tok
+        break
+    return f'git {sub} {tgt}' if tgt else f'git {sub}'
+  if sub == 'bundle':
+    act = next((t for t in rest if t in ('create', 'verify', 'list-heads', 'unbundle')), '')
+    return f'git bundle {act}' if act else 'git bundle'
+  if sub in ('branch', 'checkout', 'switch', 'commit', 'push', 'pull', 'fetch',
+             'rebase', 'merge', 'stash', 'reset', 'tag', 'apply', 'rev-parse',
+             'cherry-pick', 'bisect', 'worktree', 'clean', 'restore'):
+    return f'git {sub}'
+  return ''
+
+
+def _pytest_target(arg):
+  if not _clean_arg(arg):
+    return ''
+  if '::' in arg:
+    path_part, _, node_part = arg.partition('::')
+    base = _short_path(path_part)
+    node = node_part.split('::')[-1]
+    if base and node and '…' not in node and len(base) + len(node) + 2 <= 44:
+      return f'{base}::{node}'
+    return base
+  return _short_path(arg)
+
+
+def _pytest_summary(args):
+  val_flags = frozenset(('-k', '-m', '-c', '--rootdir', '-o', '-W', '--tb', '--maxfail', '--junitxml', '-n'))
+  targets = []
+  k_expr = ''
+  skip = False
+  want_k = False
+  for arg in args:
+    if want_k:
+      k_expr = _short_token(arg, 32)
+      want_k = False
+      continue
+    if skip:
+      skip = False
+      continue
+    if arg == '-k':
+      want_k = True
+      continue
+    if arg in val_flags:
+      skip = True
+      continue
+    if arg.startswith('-'):
+      continue
+    t = _pytest_target(arg)
+    if t:
+      targets.append(t)
+  if targets:
+    suffix = ', '.join(targets[:2]) + (' …' if len(targets) > 2 else '')
+    return f'pytest {suffix}'
+  if k_expr:
+    return f'pytest -k {k_expr}'
+  return 'Run pytest'
+
+
+def _unittest_summary(args):
+  targets = []
+  skip = False
+  for arg in args:
+    if skip:
+      skip = False
+      continue
+    if arg in ('-k', '-p', '-s', '-t'):
+      skip = True
+      continue
+    if arg.startswith('-'):
+      continue
+    if arg == 'discover' and not targets:
+      return 'unittest discover'
+    if '…' in arg or not _clean_arg(arg):
+      continue
+    sp = _short_path(arg) if ('/' in arg or '\\' in arg or arg.endswith('.py')) else _short_token(arg, 40)
+    if sp:
+      targets.append(sp)
+  if targets:
+    suffix = ', '.join(targets[:2]) + (' …' if len(targets) > 2 else '')
+    return f'unittest {suffix}'
+  return 'Run unittest'
+
+
+def _command_semantic_summary(detail):
+  if not isinstance(detail, str) or not detail.strip():
+    return ''
+  for seg in _split_shell_segments(detail):
+    stripped = seg.lstrip()
+    if not stripped or stripped.startswith('#'):
+      continue
+    try:
+      tokens = shlex.split(stripped)
+    except ValueError:
+      tokens = stripped.split()
+    for idx, tok in enumerate(tokens):
+      if tok in _PIPE_OPS:
+        tokens = tokens[:idx]
+        break
+    while tokens and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', tokens[0]):
+      tokens = tokens[1:]
+    while tokens:
+      head_prog = PureWindowsPath(tokens[0]).name.lower().removesuffix('.exe')
+      if head_prog not in _CMD_WRAPPERS:
+        break
+      tokens = tokens[1:]
+      if head_prog == 'env':
+        while tokens and (tokens[0].startswith('-') or re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', tokens[0])):
+          if tokens[0] in ('-u', '-C', '-S') and len(tokens) > 1:
+            tokens = tokens[2:]
+          else:
+            tokens = tokens[1:]
+      elif head_prog == 'timeout':
+        while tokens and tokens[0].startswith('-'):
+          tokens = tokens[2:] if tokens[0] in ('-s', '-k', '--signal', '--kill-after') else tokens[1:]
+        if tokens and re.fullmatch(r'\d+(?:\.\d+)?[smhd]?', tokens[0]):
+          tokens = tokens[1:]
+      else:
+        while tokens and tokens[0].startswith('-'):
+          tokens = tokens[1:]
+    if not tokens:
+      continue
+    raw_prog = PureWindowsPath(tokens[0]).name.lower().removesuffix('.exe')
+    if raw_prog in _SETUP_COMMANDS:
+      continue
+    prog = 'python' if (raw_prog == 'py' or re.fullmatch(r'python(?:\d+(?:\.\d+)*)?', raw_prog)) else raw_prog
+    args = tokens[1:]
+    if prog == 'git':
+      return _git_summary(args)
+    if prog == 'pytest':
+      return _pytest_summary(args)
+    if prog == 'unittest':
+      return _unittest_summary(args)
+    if prog == 'python':
+      i = 0
+      while i < len(args):
+        a = args[i]
+        if a in ('-W', '-X', '--check-hash-based-pycs'):
+          i += 2
+          continue
+        if a == '-m' and i + 1 < len(args):
+          mod = args[i + 1]
+          rest = args[i + 2:]
+          if mod == 'pytest':
+            return _pytest_summary(rest)
+          if mod == 'unittest':
+            return _unittest_summary(rest)
+          if re.fullmatch(r'[A-Za-z0-9._-]+', mod) and '…' not in mod:
+            return f'python -m {mod}'
+          return ''
+        if a == '-c':
+          return ''
+        if a.startswith('-'):
+          i += 1
+          continue
+        sp = _short_path(a)
+        return f'Run {sp}' if sp and sp.endswith('.py') else ''
+      return ''
+    if prog == 'node':
+      check = False
+      for a in args:
+        if a in ('-e', '--eval', '-p', '--print'):
+          return ''
+        if a in ('-c', '--check'):
+          check = True
+          continue
+        if a.startswith('-'):
+          continue
+        sp = _short_path(a)
+        if sp and sp.endswith(('.js', '.mjs', '.cjs', '.ts')):
+          return f'Check {sp}' if check else f'Run {sp}'
+        return ''
+      return ''
+    if prog in ('npm', 'pnpm', 'yarn', 'bun'):
+      for i, a in enumerate(args):
+        if a.startswith('-'):
+          continue
+        if a == 'test' or (prog == 'npm' and a == 't'):
+          return f'{prog} test'
+        if a == 'run' and i + 1 < len(args):
+          scr = _short_token(args[i + 1], 32)
+          return f'{prog} run {scr}' if scr else f'{prog} run'
+        return ''
+      return ''
+    if prog in ('cargo', 'go'):
+      sub = next((a for a in args if not a.startswith('-')), '')
+      return f'{prog} {sub}' if sub in ('test', 'build', 'check', 'clippy', 'vet', 'run') else ''
+    if prog == 'make':
+      skip = False
+      for a in args:
+        if skip:
+          skip = False
+          continue
+        if a in ('-C', '-f', '-I', '-o', '-W'):
+          skip = True
+          continue
+        if a.startswith('-') or '=' in a:
+          continue
+        tgt = _short_token(a, 32)
+        if tgt:
+          return f'make {tgt}'
+      return ''
+    if prog in ('grep', 'egrep', 'fgrep', 'rg'):
+      return _grep_summary(args)
+    if prog in ('cat', 'head', 'tail', 'nl', 'less', 'wc'):
+      skip = False
+      for a in args:
+        if skip:
+          skip = False
+          continue
+        if a in ('-n', '-c', '-b', '-s', '--lines', '--bytes'):
+          skip = True
+          continue
+        if a.startswith('-'):
+          continue
+        sp = _short_path(a)
+        if sp:
+          return f'Read {sp}'
+      return ''
+    if prog == 'sed':
+      has_script = False
+      skipped_expr = False
+      skip = False
+      for a in args:
+        if skip:
+          skip = False
+          continue
+        if a in ('-e', '-f', '--expression', '--file'):
+          has_script = True
+          skip = True
+          continue
+        if a.startswith('-'):
+          continue
+        if not has_script and not skipped_expr:
+          skipped_expr = True
+          continue
+        sp = _short_path(a)
+        if sp:
+          return f'Read {sp}'
+      return ''
+    if prog == 'find':
+      root_dir = ''
+      name_pat = ''
+      skip = False
+      want_name = False
+      for a in args:
+        if want_name:
+          if '…' not in a and len(a) <= 32:
+            name_pat = a
+          want_name = False
+          continue
+        if skip:
+          skip = False
+          continue
+        if a in ('-name', '-iname', '-path'):
+          want_name = True
+          continue
+        if a in ('-maxdepth', '-mindepth', '-type', '-size', '-mtime', '-perm', '-exec'):
+          skip = True
+          continue
+        if a.startswith('-') or a in ('(', ')', '!', '-o', '-a'):
+          continue
+        if not root_dir and a != '.':
+          root_dir = _short_path(a)
+      if name_pat and root_dir:
+        return f'Find {name_pat} in {root_dir}'
+      if name_pat:
+        return f'Find {name_pat}'
+      if root_dir:
+        return f'Find in {root_dir}'
+      return ''
+    return ''
+  return ''
+
+
+def _local_search_summary(detail):
+  if not isinstance(detail, str) or not detail.strip():
+    return ''
+  if ' — ' in detail:
+    query, target = detail.split(' — ', 1)
+  else:
+    query, target = detail, ''
+  query = re.sub(r'\s+', ' ', query).strip()
+  if not query or '…' in query or not WORD_RE.search(query):
+    return ''
+  if len(query) > 40:
+    query = query[:39].rstrip() + '…'
+  short_tgt = _short_path(target.strip()) if target else ''
+  return f'Search {query} in {short_tgt}' if short_tgt else f'Search {query}'
+
+
+def apply_full_text_budget(rows, max_total=MAX_PACKET_FULL_TEXT):
+  """Enforce packet-wide full_text budget, keeping recent active then done steps."""
+  if not rows:
+    return rows
+  active = [i for i in range(len(rows) - 1, -1, -1) if (rows[i].get('state') or rows[i].get('status')) == 'active']
+  done = [i for i in range(len(rows) - 1, -1, -1) if (rows[i].get('state') or rows[i].get('status')) == 'done']
+  rest = [i for i in range(len(rows) - 1, -1, -1) if (rows[i].get('state') or rows[i].get('status')) not in ('active', 'done')]
+  used = 0
+  for idx in active + done + rest:
+    ft = rows[idx].get('full_text')
+    if not isinstance(ft, str) or not ft:
+      continue
+    if used + len(ft) <= max_total:
+      used += len(ft)
+    else:
+      rows[idx].pop('full_text', None)
+  return rows
+
+
 @dataclass
 class Bullet:
   kind: str
@@ -411,6 +903,8 @@ class Bullet:
   denied: bool = False
   web_detail: bool = False
   failed: bool = False
+  full_text: str | None = None
+  summary: str | None = None
 
   def as_dict(self, *, tagged=True, limit=80):
     suffix = f' ×{self.count}' if self.count > 1 else ''
@@ -419,10 +913,26 @@ class Bullet:
     text = self.text
     if self.web_detail and not tagged:
       text = websteps.PREFIXES[self.kind] + text
-    clipped = text.encode('utf-16-le', errors='replace')[:2*(limit-len(suffix))].decode('utf-16-le', errors='ignore')
-    row = {'state': self.state, 'text': clipped.rstrip() + suffix}
+    budget = max(0, limit - len(suffix))
+    raw = text.encode('utf-16-le', errors='replace')
+    was_clipped = len(raw) > 2 * budget
+    if was_clipped:
+      shown = (raw[:2 * (budget - 1)].decode('utf-16-le', errors='ignore').rstrip() + '…') if budget >= 1 else ''
+    else:
+      shown = text.rstrip()
+    row = {'state': self.state, 'text': shown + suffix}
     if self.tag and tagged:
       row['tag'] = self.tag
+    if self.summary:
+      sm = _clip_summary(self.summary)
+      if sm:
+        row['summary'] = sm
+    if self.full_text:
+      ft = self.full_text
+      if len(ft) > MAX_BULLET_FULL_TEXT:
+        ft = ft[:MAX_BULLET_FULL_TEXT - 1].rstrip() + '…'
+      if ft and ft != shown and (was_clipped or ft != self.text):
+        row['full_text'] = ft
     return row
 
 
@@ -431,7 +941,8 @@ def append_bullet(rows, row, *, outside=False):
   # outcomes distinct even when their visible text or tool kind matches.
   if rows and (rows[-1].denied, rows[-1].failed, rows[-1].web_detail) == (row.denied, row.failed, row.web_detail):
     last = rows[-1]
-    same = (last.tag, last.text, last.state) == (row.tag, row.text, row.state)
+    same = (last.tag, last.text, last.state, last.full_text, last.summary) == (
+      row.tag, row.text, row.state, row.full_text, row.summary)
     if same or (outside and last.kind == row.kind):
       last.count += row.count
       last.state = row.state
@@ -633,7 +1144,13 @@ class WorkSteps:
     # Redact before the bullet is stored. A later secret still applies on replay.
     # Keep the full sanitized source. safe() is only the clipped display copy.
     if step.intent:
-      step.intent = self.filter.sanitize(step.intent)
+      if self.filter.rich:
+        scrubbed_intent = private_progress.scrub(step.intent, self.filter)
+        if scrubbed_intent and self.filter.web_values:
+          scrubbed_intent = websteps.redact_values(scrubbed_intent, self.filter.web_values)
+        step.intent = scrubbed_intent
+      else:
+        step.intent = self.filter.sanitize(step.intent)
     if step.plan:
       step.plan = self.filter.sanitize(step.plan)
     if step.command_label:
@@ -644,8 +1161,9 @@ class WorkSteps:
         return tool, f'Permission denied ({policy})', ''
       return None, 'Permission denied', ''
     if self.filter.rich:
-      detail = private_progress.scrub(step.detail, self.filter)
-      step.detail = detail
+      full_detail = private_progress.scrub(step.detail, self.filter, keep_newlines=True)
+      step.detail = full_detail
+      detail = re.sub(r'[\r\n\t]+', ' ', full_detail).strip()
       if detail:
         tag = None if step.kind == 'other' else 'search' if step.kind == 'local_search' else step.kind
         if step.kind == 'execute':
@@ -683,13 +1201,33 @@ class WorkSteps:
       tag = None
     return tag, label, abstract
 
+  def _rich_summary(self, step):
+    if step.intent:
+      cand = step.intent
+    elif step.kind == 'execute' and step.detail:
+      if not self.filter.show_program_names:
+        return None
+      cand = private_progress.scrub(_command_semantic_summary(step.detail), self.filter)
+    elif step.kind == 'local_search' and step.detail:
+      cand = private_progress.scrub(_local_search_summary(step.detail), self.filter)
+    else:
+      return None
+    if cand and self.filter.web_values:
+      cand = websteps.redact_values(cand, self.filter.web_values)
+    sm = _clip_summary(cand)
+    return sm if sm and sm not in _GENERIC_SUMMARIES else None
+
   def append_step(self, rows, step, count):
     tag, label, abstract = self.describe(step)
     state = 'active' if step.status == 'active' else 'done'
     location_only = step.status in ('active', 'done') and step.target == '<outside workspace>' and not abstract
+    rich_ok = self.filter.rich and not self.guest and not self.filter.opaque and step.status != 'denied' and not step.withheld and bool(abstract)
+    full_text = step.detail if (rich_ok and step.detail) else None
+    summary = self._rich_summary(step) if rich_ok else None
     append_bullet(rows, Bullet(step.kind, tag, label, state, count, denied=step.status == 'denied',
-                              failed=step.status == 'failed', web_detail=bool(tag and not step.denial and
-                              (step.web_value or (self.filter.rich and step.kind in websteps.LABELS and abstract)))),
+                               failed=step.status == 'failed', web_detail=bool(tag and not step.denial and
+                               (step.web_value or (self.filter.rich and step.kind in websteps.LABELS and abstract))),
+                               full_text=full_text, summary=summary),
                   outside=location_only)
     return abstract
 
@@ -727,8 +1265,9 @@ class WorkSteps:
     else:
       rows = plan + list(steps)[-(12 - len(plan)):]
       header = '' if self.fixed_header else self.web_header() or ('' if self.guest else self._header())
-    return {'phase': 'working', 'summary': header or 'Working',
-            'bullets': [row.as_dict(tagged=tagged, limit=200 if self.filter.rich else 80) for row in rows]}
+    bullets = [row.as_dict(tagged=tagged, limit=200 if self.filter.rich else 80) for row in rows]
+    apply_full_text_budget(bullets)
+    return {'phase': 'working', 'summary': header or 'Working', 'bullets': bullets}
 
   def ordered_runs(self):
     active = ((step, 1) for step in self.active.values())
@@ -749,7 +1288,8 @@ class WorkSteps:
         continue
       target = step.target if step.kind in ('read', 'edit') and not step.target.endswith('…') else ''
       plan = '' if self.unresolved_commands else step.plan
-      for source in (step.intent, target, plan):
+      sources = (target, plan) if self.filter.rich else (step.intent, target, plan)
+      for source in sources:
         abstract = self.filter.safe(source)
         if abstract:
           return abstract

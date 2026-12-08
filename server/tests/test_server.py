@@ -1889,6 +1889,100 @@ class StageOneTests(ServerCase):
     self.assertEqual(update(bullets[1:])['progress']['bullets'], bullets[1:])
     self.assertEqual(self.api(owner, 'GET', history)['messages'][0]['progress']['bullets'], bullets[1:])
 
+  def test_set_progress_dedups_identical_heartbeat_events_on_both_tables(self):
+    owner = self.owner()
+    worker = self.agent(owner, 'dedup-worker')
+    before_state_keys = set(self.app._progress_emit_state)
+    before_at_keys = set(self.app._progress_emit_at)
+    # 1. DM uses message_progress table: identical heartbeat refreshes updated_at with 0 event append,
+    #    while a previously throttled change still catches up after >= 2s.
+    mid = self.api(owner, 'POST', 'messages', {'to': worker.pid, 'body': 'Check dedup'})['message']['id']
+    lease = self.claim(worker)
+    self.api(worker, 'POST', f"deliveries/{lease['lease_id']}/delivered")
+    payload1 = {'phase': 'working', 'summary': 'Step 1', 'bullets': [{'state': 'active', 'text': 'cmd1'}]}
+    self.api(worker, 'PUT', f'messages/{mid}/progress', payload1)
+    t1 = self.app.db.one('SELECT updated_at FROM message_progress WHERE message_id=?', (mid,))[0]
+    ev_before = self.app.events.latest_id()
+    self.clock.advance(5)
+    self.api(worker, 'PUT', f'messages/{mid}/progress', payload1)
+    t2 = self.app.db.one('SELECT updated_at FROM message_progress WHERE message_id=?', (mid,))[0]
+    self.assertGreater(t2, t1)
+    self.assertEqual([e for e in self.app.events.since(ev_before) if e['type'] == 'message_progress'], [])
+
+    # Throttled change within 2s -> DB updated, event suppressed; subsequent retry at +2.5s emits once, next at +3s emits 0.
+    payload1b = {'phase': 'working', 'summary': 'Step 1b', 'bullets': [{'state': 'active', 'text': 'cmd1b', 'summary': 'Intent 1b'}]}
+    self.clock.advance(2.5)
+    self.api(worker, 'PUT', f'messages/{mid}/progress', payload1b)
+    ev_after_1b = self.app.events.latest_id()
+    payload2 = {'phase': 'working', 'summary': 'Step 2', 'bullets': [{'state': 'active', 'text': 'cmd2', 'summary': 'Intent 2', 'full_text': 'cmd2\nline2'}]}
+    self.clock.advance(0.5)
+    self.api(worker, 'PUT', f'messages/{mid}/progress', payload2)
+    self.assertEqual([e for e in self.app.events.since(ev_after_1b) if e['type'] == 'message_progress'], [])
+    self.clock.advance(2.5)
+    self.api(worker, 'PUT', f'messages/{mid}/progress', payload2)
+    evs_catchup = [e for e in self.app.events.since(ev_after_1b) if e['type'] == 'message_progress']
+    self.assertEqual([e['payload']['summary'] for e in evs_catchup], ['Step 2'])
+    ev_after_catchup = self.app.events.latest_id()
+    self.clock.advance(3.0)
+    self.api(worker, 'PUT', f'messages/{mid}/progress', payload2)
+    self.assertEqual([e for e in self.app.events.since(ev_after_catchup) if e['type'] == 'message_progress'], [])
+    # Changing bullet summary alone breaks dedup and emits; identical repeat dedups cleanly.
+    self.clock.advance(3.0)
+    payload2b = {'phase': 'working', 'summary': 'Step 2', 'bullets': [{'state': 'active', 'text': 'cmd2', 'summary': 'Intent 2b', 'full_text': 'cmd2\nline2'}]}
+    self.api(worker, 'PUT', f'messages/{mid}/progress', payload2b)
+    self.assertEqual([e['payload']['bullets'][0]['summary'] for e in self.app.events.since(ev_after_catchup) if e['type'] == 'message_progress'], ['Intent 2b'])
+    ev_after_2b = self.app.events.latest_id()
+    # Active cache stores compact 32-byte digests (never full raw text), and clears completely on done / reply!
+    self.assertTrue(self.app._progress_emit_state)
+    self.assertTrue(all(isinstance(v, bytes) and len(v) == 32 for v in self.app._progress_emit_state.values()))
+    # Phase change still emits and clears emit cache even if auto-closed or throttled.
+    self.api(worker, 'PUT', f'messages/{mid}/progress', {'phase': 'done'})
+    self.assertEqual([e['payload']['phase'] for e in self.app.events.since(ev_after_2b) if e['type'] == 'message_progress'], ['done'])
+    self.assertNotIn(mid, self.app._progress_emit_state)
+    self.assertNotIn(mid, self.app._progress_emit_at)
+
+    # 2. Task chat uses delivery_progress table: identical heartbeat also appends 0 events;
+    #    reply / throttled done clears cache completely across 5 max-budget messages (0 retained entries).
+    proj = self.api(owner, 'POST', 'projects', {'name': 'DedupProj', 'member_ids': [worker.pid]})['project']
+    task = self.api(owner, 'POST', f"projects/{proj['id']}/tasks", {'title': 'DedupTask', 'assignee_ids': [worker.pid]})['task']
+    tmid = self.api(owner, 'POST', f"conversations/{task['conversation_id']}/messages", {'body': '@dedup-worker go'})['message']['id']
+    tlease = self.claim(worker)
+    self.api(worker, 'POST', f"deliveries/{tlease['lease_id']}/delivered")
+    self.api(worker, 'PUT', f'messages/{tmid}/progress', payload1)
+    dt1 = self.app.db.one('SELECT updated_at FROM delivery_progress WHERE message_id=? AND recipient_id=?', (tmid, worker.pid))[0]
+    tev_before = self.app.events.latest_id()
+    self.clock.advance(5)
+    self.api(worker, 'PUT', f'messages/{tmid}/progress', payload1)
+    dt2 = self.app.db.one('SELECT updated_at FROM delivery_progress WHERE message_id=? AND recipient_id=?', (tmid, worker.pid))[0]
+    self.assertGreater(dt2, dt1)
+    self.assertEqual([e for e in self.app.events.since(tev_before) if e['type'] == 'message_progress'], [])
+    self.api(worker, 'POST', f'messages/{tmid}/reply', {'body': 'Done task'})
+    self.assertNotIn((tmid, worker.pid), self.app._progress_emit_state)
+    self.assertNotIn((tmid, worker.pid), self.app._progress_emit_at)
+
+    # 3. Messages filled with 8,000-char full_text: ordinary replies + silent_ack (<no-reply>)
+    #    leave 0 new entries in emit cache even across immediate throttled done.
+    big_mids = []
+    for n in range(5):
+      m_big = self.api(owner, 'POST', 'messages', {'to': worker.pid, 'body': f'Big #{n}'})['message']['id']
+      big_mids.append(m_big)
+      lb = self.claim(worker)
+      self.api(worker, 'POST', f"deliveries/{lb['lease_id']}/delivered")
+      big_buls = [{'state': 'done', 'text': f's{k}', 'full_text': f'b{n}_{k}_' + ('q' * 1950)} for k in range(4)]
+      self.api(worker, 'PUT', f'messages/{m_big}/progress', {'phase': 'working', 'summary': f'Big {n}', 'bullets': big_buls})
+      self.assertIn(m_big, self.app._progress_emit_state)
+      if n == 0:
+        ack = self.api(worker, 'POST', f'messages/{m_big}/reply', {'body': '<no-reply>'})
+        self.assertTrue(ack['silent_ack'])
+      else:
+        self.api(worker, 'POST', f'messages/{m_big}/reply', {'body': f'Reply {n}'})
+      self.api(worker, 'PUT', f'messages/{m_big}/progress', {'phase': 'done'})
+    for mb in big_mids:
+      self.assertNotIn(mb, self.app._progress_emit_state)
+      self.assertNotIn(mb, self.app._progress_emit_at)
+    self.assertLessEqual(set(self.app._progress_emit_state), before_state_keys)
+    self.assertLessEqual(set(self.app._progress_emit_at), before_at_keys)
+
   def test_peer_progress_is_isolated_and_ack_preserves_explicit_updates(self):
     owner = self.owner()
     a, b, c = (self.agent(owner, h) for h in ('peerask', 'peerwork', 'peerother'))

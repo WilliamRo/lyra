@@ -1,16 +1,5 @@
 // Lyra lifecycle.js v3: compact delivery receipts under the owner's messages, and the live
 // agent-side bubble (thinking, working, input required) shown at the bottom of a thread.
-//
-//   LyraLifecycle.receipt(msg, ctx)                 -> { kind, checks, label, tone, actions[] }
-//   LyraLifecycle.renderReceipt(msg, ctx, handlers) -> <div class="receipt"> (DOM)
-//   LyraLifecycle.updateReceipt(el, msg, ctx, handlers) re-renders in place
-//   LyraLifecycle.live(msg, ctx)                    -> null, or { phase, label, stale, note, bullets, since }
-//   LyraLifecycle.renderLive(msg, ctx) / updateLive(el, msg, ctx)
-//   LyraLifecycle.getProgressMode() / setProgressMode(mode) / toggleLiveMode(doc)
-//   LyraLifecycle.hasRichBullets(bullets) / summarizeBullet(b) / summarizeBullets(bullets)
-//   LyraLifecycle.replied(msg, msgs), cleanProgress(p), clock(seconds), quietNote(updatedAt, now, staleSec)
-// ctx: { now, replied, agentStatus, staleSec, document }. msg.local is 'sending' or 'send_failed' for
-// optimistic entries. handlers: { onCancel, onRetryDelivery, onRetrySend, onDiscard, onDetails }.
 (function (root) {
   'use strict';
 
@@ -24,7 +13,20 @@
   var COARSE_TEXT_RE = /^(?:Ran a command|Read a file|Edited a file|Deleted a file|Moved a file|Used a tool|Searched files|Searched the web|Fetched a page|Plan|Thinking|Permission denied)(?: \(failed\))?(?: \u00d7[1-9][0-9]{0,5})?$/;
   var COUNT_SUFFIX_RE = / \u00d7([1-9][0-9]{0,5})$/;
   var FAILED_SUFFIX_RE = / \(failed\)$/;
-  var LIVE_STATE = typeof WeakMap === 'function' ? new WeakMap() : null;
+  var WM = typeof WeakMap === 'function' ? WeakMap : null;
+  var LIVE_STATE = WM && new WM(), FULL_META = WM && new WM(), POP_BOOT = WM && new WM();
+
+  function clipTxt(s, n) { return s.length > n ? s.slice(0, n - 1).replace(/\s+$/, '') + '\u2026' : s; }
+  function cleanFull(raw, inline) {
+    if (typeof raw !== 'string') return '';
+    var s = clipTxt(raw.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, ''), 2000);
+    return s.trim() && s !== inline ? s : '';
+  }
+  function cleanSummary(raw) {
+    if (typeof raw !== 'string') return '';
+    var s = raw.replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1f\x7f-\x9f]/g, '').replace(/\s+/g, ' ').trim();
+    return s ? clipTxt(s, 120) : '';
+  }
 
   function normalizeMode(mode) {
     return mode === 'summary' ? 'summary' : 'detail';
@@ -61,8 +63,13 @@
       bullets: bullets.filter(function (b) { return b && typeof b.text === 'string' && b.text.trim(); })
         .map(function (b) {
           var st = b.status || b.state;                    // the server sends `state`
-          var bullet = { text: b.text.slice(0, 200), status: BULLET_STATES.indexOf(st) !== -1 ? st : 'pending' };
+          var text = b.text.slice(0, 200);
+          var bullet = { text: text, status: BULLET_STATES.indexOf(st) !== -1 ? st : 'pending' };
           if (typeof b.tag === 'string' && /^[A-Za-z0-9._+-]{1,32}$/.test(b.tag)) bullet.tag = b.tag;
+          var sm = cleanSummary(b.summary);
+          if (sm) bullet.summary = sm;
+          var ft = cleanFull(b.full_text, text);
+          if (ft) bullet.full_text = ft;
           return bullet;
         }),
       updated_at: typeof p.updated_at === 'number' ? p.updated_at : null,
@@ -96,7 +103,6 @@
     return m < 60 ? m + ' min' : Math.round(m / 60) + ' h';
   }
 
-  // 0:42, 3:05, 1:02:10
   function clock(sec) {
     var s = Math.max(0, Math.floor(sec || 0));
     var h = Math.floor(s / 3600);
@@ -105,8 +111,6 @@
     var pad = function (n) { return (n < 10 ? '0' : '') + n; };
     return h ? h + ':' + pad(m) + ':' + pad(r) : m + ':' + pad(r);
   }
-
-  // --- owner receipts ---------------------------------------------------------
 
   function receipt(msg, ctx) {
     var m = msg || {};
@@ -137,10 +141,11 @@
     }
   }
 
-  function node(doc, tag, cls, text) {
+  function node(doc, tag, cls, text, attrs) {
     var n = doc.createElement(tag);
     if (cls) n.className = cls;
     if (text != null) n.textContent = text;
+    if (attrs) for (var k in attrs) n.setAttribute(k, attrs[k]);
     return n;
   }
 
@@ -207,27 +212,18 @@
     return el;
   }
 
-  // --- live agent-side bubble ---------------------------------------------------
-
   function live(msg, ctx) {
     var m = msg || {};
     var c = ctx || {};
     if (m.local || m.state !== 'delivered' || c.replied) return null;
     var prog = cleanProgress(m.progress);
     if (!prog) return null;
-    // An agent that reports idle has stopped: leftover progress on an older message is not live work.
-    // A pending question stays (presence says needs_input while it waits, but never hide one).
     if (c.agentStatus === 'idle' && prog.phase !== 'input_required') return null;
     var now = typeof c.now === 'number' ? c.now : Date.now() / 1000;
     var since = typeof m.delivered_at === 'number' ? m.delivered_at : (prog.updated_at || now);
     var stalled = c.agentStatus === 'stalled';
-    // Presence folds in the session's own activity telemetry (hooks, turn start), while the per-message
-    // progress flag only knows when the agent last called progress. When presence says the agent is
-    // working, quiet progress is not a warning: the bubble stays calm and notes the last update instead.
     var fresh = FRESH.indexOf(c.agentStatus) !== -1;
     var stale = stalled || c.agentStatus === 'stale' || (prog.stale && !fresh);
-    // The calm note keys off the progress record's own age, not the server's stale flag (which may stay
-    // false while other activity is fresh). staleSec is the server's progress_stale_sec (120 s by default).
     var staleSec = typeof c.staleSec === 'number' && c.staleSec > 0 ? c.staleSec : 120;
     var label;
     if (prog.phase === 'input_required') label = 'Needs your input' + (prog.summary ? ': ' + prog.summary : '');
@@ -242,8 +238,6 @@
              note: !stale && prog.phase !== 'input_required' ? quietNote(prog.updated_at, now, staleSec) : '' };
   }
 
-  // "Last update 6 min ago" once the progress record is older than staleSec, else ''. Also used by the
-  // board's one-second timer, so an open chat shows the note as soon as the work goes quiet.
   function quietNote(updatedAt, now, staleSec) {
     if (typeof updatedAt !== 'number' || !isFinite(updatedAt)) return '';
     var limit = typeof staleSec === 'number' && staleSec > 0 ? staleSec : 120;
@@ -266,7 +260,7 @@
     for (var i = 0; i < bullets.length; i++) {
       var b = bullets[i];
       if (!b) continue;
-      if (b.tag || !COARSE_TEXT_RE.test(b.text)) return true;
+      if (b.tag || b.summary || b.full_text || !COARSE_TEXT_RE.test(b.text)) return true;
     }
     return false;
   }
@@ -300,10 +294,13 @@
       if (cm) { count = Number(cm[1]) || 1; core = core.slice(0, cm.index).trim(); }
       if (FAILED_SUFFIX_RE.test(core)) { failed = true; core = core.slice(0, -9).trim(); }
     }
+    var sm = b && cleanSummary(b.summary);
     var tag = b && b.tag;
     var text;
     if (/^Permission denied\b/i.test(core)) {
       text = 'Permission denied';
+    } else if (sm) {
+      text = sm;
     } else if (tag === 'read') {
       var rb = basenameFromPath(core, false);
       text = rb ? 'Read ' + rb : 'Read a file';
@@ -340,7 +337,10 @@
       var oneLine = core.replace(/\s+/g, ' ').trim();
       text = oneLine ? (oneLine.length > 48 ? oneLine.slice(0, 47) + '\u2026' : oneLine) : 'Used a tool';
     }
-    return { text: text, status: (b && b.status) || 'pending', failed: failed, count: count };
+    var res = { text: text, status: (b && b.status) || 'pending', failed: failed, count: count };
+    var ft = b && cleanFull(b.full_text, core);
+    if (ft) res.full_text = ft;
+    return res;
   }
 
   function summarizeBullets(bullets) {
@@ -351,14 +351,142 @@
       var prev = collapsed.length ? collapsed[collapsed.length - 1] : null;
       if (prev && prev.text === cur.text && prev.status === cur.status && prev.failed === cur.failed) {
         prev.count += cur.count;
+        if (cur.full_text) prev.full_text = cur.full_text;
       } else {
         collapsed.push(cur);
       }
     }
     return collapsed.map(function (row) {
       var suffix = (row.failed ? ' (failed)' : '') + (row.count > 1 ? ' \u00d7' + row.count : '');
-      return { text: row.text + suffix, status: row.status };
+      var out = { text: row.text + suffix, status: row.status };
+      if (row.full_text) out.full_text = row.full_text;
+      return out;
     });
+  }
+
+  function popReady(doc) {
+    var st = doc && POP_BOOT ? POP_BOOT.get(doc) : null;
+    return !!(root.LyraWorkPop && (st ? st.d : !(doc && doc.querySelector && doc.querySelector('link[data-lyra-lazy-pending][href*="work-pop"]'))));
+  }
+
+  function bootWorkPop(doc) {
+    var wp = root.LyraWorkPop;
+    if (popReady(doc)) return wp.ensure && wp.ensure(doc);
+    var ld = root.LyraLazy && root.LyraLazy.load ? root.LyraLazy : null;
+    if (!ld || !doc || !POP_BOOT || !doc.addEventListener) return;
+    var st = POP_BOOT.get(doc);
+    function loadPop() {
+      if (st.l || st.d) return;
+      st.l = true;
+      Promise.resolve(ld.load('work-pop')).then(function () {
+        st.l = false;
+        var w = root.LyraWorkPop;
+        if (!w) return;
+        st.d = true;
+        w.ensure(doc);
+        var p = st.p; st.p = null;
+        if (p && p.r && p.r.isConnected && (!p.r.getClientRects || p.r.getClientRects().length)) w.open(p.r, p.pin);
+      }, function () { st.l = false; });
+    }
+    if (!st) {
+      st = { p: null, l: false, k: null, d: false, e: 0 };
+      POP_BOOT.set(doc, st);
+      var on = function (t, f, c) { doc.addEventListener(t, f, c); };
+      var stop = function (e) { e.preventDefault(); e.stopPropagation(); };
+      var hit = function (t) {
+        var r = t && t.closest ? t.closest('.has-full') : null;
+        return r && r.ownerDocument === doc && FULL_META && FULL_META.get(r) ? r : null;
+      };
+      var kick = function (r, pin) {
+        if (st.d || (!pin && st.p && st.p.pin)) return;
+        var m = FULL_META.get(r), sc = m && m.scope || r.parentElement;
+        st.p = { r: r, pin: !!(pin || (st.p && st.p.r === r && st.p.pin)), sc: sc, t: captureFullTarget(sc, r) };
+        loadPop();
+      };
+      on('mouseover', function (e) { var r = hit(e.target); if (r && (!e.relatedTarget || !r.contains(e.relatedTarget))) kick(r, false); });
+      on('focusin', function (e) {
+        var r = hit(e.target);
+        if (r) { if (st.k !== r) kick(r, false); }
+        else if (!st.d && st.p && !st.p.pin) st.p = null;
+      });
+      on('mouseout', function (e) { if (!st.d && st.p && !st.p.pin && hit(e.target) === st.p.r && (!e.relatedTarget || !st.p.r.contains(e.relatedTarget))) st.p = null; });
+      on('click', function (e) { var r = hit(e.target); if (r) kick(r, true); });
+      on('keydown', function (e) {
+        if (st.d) return;
+        if (e.key === 'Escape') {
+          if (st.p) { stop(e); st.e = Date.now(); st.p = null; return; }
+          st.e = 0;
+        }
+        var r = hit(e.target);
+        if (r && (e.key === 'Enter' || e.key === ' ')) { stop(e); kick(r, true); }
+      }, true);
+      on('cancel', function (e) {
+        if (e.target && e.target.tagName === 'DIALOG' && ((!st.d && st.p) || Date.now() - st.e < 120)) {
+          stop(e); st.p = null;
+        }
+      }, true);
+      on('pointerdown', function (e) { if (!st.d && st.p && !hit(e.target)) st.p = null; }, true);
+    }
+    loadPop();
+  }
+
+  function attachFullText(li, fullText, scopeEl, key, x) {
+    var doc = li && li.ownerDocument, ft = cleanFull(fullText, '');
+    if (!doc || !ft) return;
+    bootWorkPop(doc);
+    li.classList.add('has-full');
+    li.tabIndex = 0;
+    li.setAttribute('aria-haspopup', 'dialog');
+    li.setAttribute('aria-expanded', 'false');
+    li.appendChild(node(doc, 'span', 'work-full-hint', 'Full', { 'aria-hidden': 'true' }));
+    if (FULL_META) {
+      x = x || {};
+      FULL_META.set(li, {
+        ft: ft, scope: scopeEl || li.parentElement, key: key || ft,
+        idx: typeof x.idx === 'number' ? x.idx : null,
+        tag: x.tag ? String(x.tag) : '', txt: x.txt ? String(x.txt) : '',
+        sm: x.sm ? String(x.sm) : '', mode: x.mode ? String(x.mode) : '',
+      });
+    }
+  }
+
+  function captureFullTarget(sc, row) {
+    var wp = root.LyraWorkPop;
+    return wp && wp.captureTarget ? wp.captureTarget(sc, row) : (row && FULL_META ? FULL_META.get(row) || null : null);
+  }
+
+  function matchFullRow(sc, t) {
+    var wp = root.LyraWorkPop;
+    if (wp && wp.matchRow) return wp.matchRow(sc, t);
+    if (!sc || !t || !FULL_META || !sc.querySelectorAll) return null;
+    var rows = sc.querySelectorAll('.has-full'), uniq = null, n = 0;
+    for (var i = 0; i < rows.length; i++) {
+      var m = FULL_META.get(rows[i]);
+      if (!m || m.ft !== t.ft || (t.sm && m.sm && t.sm !== m.sm)) continue;
+      if (t.idx == null || m.idx === t.idx) return rows[i];
+      uniq = n++ ? null : rows[i];
+    }
+    return uniq;
+  }
+
+  function restoreFullFocus(sc, t) {
+    var r = matchFullRow(sc, t), wp = root.LyraWorkPop;
+    if (!r || !r.isConnected) return;
+    var doc = r.ownerDocument;
+    if (popReady(doc) && wp && wp.focusAnchor) return wp.focusAnchor(r);
+    var st = doc && POP_BOOT ? POP_BOOT.get(doc) : null;
+    if (st) st.k = r;
+    try { if (r.focus) r.focus({ preventScroll: true }); } finally { if (st) st.k = null; }
+  }
+
+  function syncPopovers(sc, opts) {
+    var doc = sc && sc.ownerDocument, wp = root.LyraWorkPop;
+    if (popReady(doc) && wp && wp.sync) return wp.sync(sc, opts);
+    var st = doc && POP_BOOT ? POP_BOOT.get(doc) : null;
+    if (!st || !st.p || st.p.sc !== sc) return;
+    if (opts && opts.hidden) { st.p = null; return; }
+    var nx = matchFullRow(sc, st.p.t);
+    if (nx && nx.isConnected) { st.p.r = nx; st.p.t = captureFullTarget(sc, nx); } else st.p = null;
   }
 
   function toggleLiveMode(doc) {
@@ -378,12 +506,16 @@
     var keepWi = !!(el.classList && el.classList.contains('wi-live-card'));
     var wasToggleFocused = !!(doc.activeElement && el.contains(doc.activeElement) &&
       doc.activeElement.classList && doc.activeElement.classList.contains('live-mode-toggle'));
+    var activeRow = (!wasToggleFocused && doc.activeElement && el.contains(doc.activeElement) && doc.activeElement.closest)
+      ? doc.activeElement.closest('.has-full') : null;
+    var focusedMeta = activeRow ? captureFullTarget(el, activeRow) : null;
     var info = live(msg, ctx);
     while (el.firstChild) el.removeChild(el.firstChild);
     if (!info) {
       if (LIVE_STATE) LIVE_STATE.set(el, { msg: msg, ctx: ctx || {} });
       el.hidden = true;
       el.removeAttribute('data-live-mode');
+      syncPopovers(el, { hidden: true });
       return null;
     }
     var toggleable = info.phase !== 'thinking' && hasRichBullets(info.bullets);
@@ -425,7 +557,6 @@
     timer.setAttribute('data-tip', 'Time since the agent picked this up');
     head.appendChild(timer);
     el.appendChild(head);
-    // Calm work keeps a (possibly empty) note that the timer fills in when the progress goes quiet.
     if (!info.stale && info.phase !== 'input_required' && typeof info.updatedAt === 'number') {
       var note = node(doc, 'div', 'live-note', info.note);
       note.setAttribute('data-updated', String(info.updatedAt));
@@ -434,12 +565,13 @@
       el.appendChild(note);
     }
     if (info.bullets.length && info.phase !== 'thinking') {
-      var shownBullets = (toggleable && mode === 'summary') ? summarizeBullets(info.bullets) : info.bullets;
+      var isSummary = !!(toggleable && mode === 'summary');
+      var shownBullets = isSummary ? summarizeBullets(info.bullets) : info.bullets;
       var card = node(doc, 'div', 'work-card');
       var win = visibleWindow(shownBullets, ctx && ctx.maxBullets);
       if (win.start > 0) card.appendChild(node(doc, 'div', 'work-more', win.start + ' earlier steps done'));
       var ul = node(doc, 'ul', 'work-bullets');
-      shownBullets.slice(win.start, win.end).forEach(function (b) {
+      shownBullets.slice(win.start, win.end).forEach(function (b, bi) {
         var li = node(doc, 'li', 'work-bullet is-' + b.status);
         var mark = node(doc, 'span', 'work-mark');
         mark.setAttribute('aria-hidden', 'true');
@@ -449,6 +581,10 @@
           li.appendChild(node(doc, 'span', 'lc-sr', ', '));
         }
         li.appendChild(node(doc, 'span', 'work-text', b.text));
+        if (b.full_text) {
+          var smLabel = isSummary ? String(b.text || '').replace(/(?:\s+\u00d7\d+|\s+\(failed\))+$/g, '') : (b.summary || '');
+          attachFullText(li, b.full_text, el, null, { idx: win.start + bi, tag: b.tag || '', txt: b.text, sm: smLabel, mode: isSummary ? 's' : 'd' });
+        }
         li.appendChild(node(doc, 'span', 'lc-sr', b.status === 'done' ? ' (done)' : b.status === 'active' ? ' (in progress)' : ' (pending)'));
         ul.appendChild(li);
       });
@@ -456,9 +592,12 @@
       if (win.end < shownBullets.length) card.appendChild(node(doc, 'div', 'work-more', '+' + (shownBullets.length - win.end) + ' more'));
       el.appendChild(card);
     }
+    syncPopovers(el, { hidden: false });
     if (wasToggleFocused) {
       var rebuiltBtn = el.querySelector('.live-mode-toggle');
       if (rebuiltBtn && typeof rebuiltBtn.focus === 'function') rebuiltBtn.focus({ preventScroll: true });
+    } else if (focusedMeta) {
+      restoreFullFocus(el, focusedMeta);
     }
     return info;
   }
@@ -486,6 +625,12 @@
     summarizeBullets: summarizeBullets,
     replied: replied,
     cleanProgress: cleanProgress,
+    getFullMeta: function (el) { return FULL_META && el ? FULL_META.get(el) || null : null; },
+    attachFullText: attachFullText,
+    captureFullTarget: captureFullTarget,
+    matchFullRow: matchFullRow,
+    restoreFullFocus: restoreFullFocus,
+    syncPopovers: syncPopovers,
     clock: clock,
     quietNote: quietNote,
   };

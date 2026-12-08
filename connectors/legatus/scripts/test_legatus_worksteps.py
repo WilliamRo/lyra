@@ -832,3 +832,99 @@ class WorkStepTests(unittest.TestCase):
       with self.assertRaises(LyraError):
         session.publish_progress(7,'Checking',bullets)
       self.assertEqual(session.client.progress.call_count,count)
+
+  def test_full_text_emission_truncation_packet_budget_and_audience_rules(self):
+    from legatuslib.worksteps import MAX_BULLET_FULL_TEXT, MAX_PACKET_FULL_TEXT
+
+    # 1. Rich mode: short single-line command (even repeated & failed) omits full_text and ellipsis.
+    rich = Summary(audience='private', tagged=True)
+    for ident in ('s1', 's2'):
+      for ev in normalize({'sessionUpdate': 'tool_call', 'toolCallId': ident, 'kind': 'execute',
+                           'rawInput': {'command': 'git status --short'}}, Path.cwd(), steps=rich.steps):
+        rich.consume(ev)
+      for ev in normalize({'sessionUpdate': 'tool_call_update', 'toolCallId': ident, 'status': 'failed'},
+                          Path.cwd(), steps=rich.steps):
+        rich.consume(ev)
+    p = rich.steps.packet()
+    self.assertEqual(p['bullets'][0]['text'], 'git status --short (failed) ×2')
+    self.assertNotIn('…', p['bullets'][0]['text'])
+    self.assertNotIn('full_text', p['bullets'][0])
+
+    # 2. Rich mode: short multiline -> single-line text + newline-preserved full_text.
+    rich = Summary(audience='private', tagged=True)
+    for ev in normalize({'sessionUpdate': 'tool_call', 'toolCallId': 'ml', 'kind': 'execute',
+                         'rawInput': {'command': 'echo line1\necho line2'}}, Path.cwd(), steps=rich.steps):
+      rich.consume(ev)
+    b_ml = rich.steps.packet()['bullets'][0]
+    self.assertEqual(b_ml['text'], 'echo line1 echo line2')
+    self.assertEqual(b_ml['full_text'], 'echo line1\necho line2')
+
+    # 3. Distinct long commands with identical 200-char prefix stay separate and clip inline with '…'.
+    rich = Summary(audience='private', tagged=True)
+    prefix = 'python3 -c "' + 'a' * 205
+    cmd1 = prefix + '11111"'
+    cmd2 = prefix + '22222"'
+    for ident, cmd in (('l1', cmd1), ('l2', cmd2)):
+      for ev in normalize({'sessionUpdate': 'tool_call', 'toolCallId': ident, 'kind': 'execute',
+                           'rawInput': {'command': cmd}}, Path.cwd(), steps=rich.steps):
+        rich.consume(ev)
+    long_rows = rich.steps.packet()['bullets']
+    self.assertEqual(len(long_rows), 2)
+    for r, full in zip(long_rows, (cmd1, cmd2)):
+      self.assertLessEqual(len(r['text']), 200)
+      self.assertTrue(r['text'].endswith('…'))
+      self.assertEqual(r['full_text'], full)
+
+    # 4. Commands > 2000 chars clip full_text at 2000 with trailing '…'; 8000-char packet total prioritizes active & newest done.
+    rich = Summary(audience='private', tagged=True)
+    very_long = 'echo ' + 'z' * 2500
+    for ev in normalize({'sessionUpdate': 'tool_call', 'toolCallId': 'vl', 'kind': 'execute',
+                         'rawInput': {'command': very_long}}, Path.cwd(), steps=rich.steps):
+      rich.consume(ev)
+    vl_row = rich.steps.packet()['bullets'][0]
+    self.assertLessEqual(len(vl_row['full_text']), MAX_BULLET_FULL_TEXT)
+    self.assertTrue(vl_row['full_text'].endswith('…'))
+
+    rich = Summary(audience='private', tagged=True)
+    for i in range(6):
+      cmd = f'echo step{i}-' + 'm' * 1850
+      status = 'in_progress' if i == 5 else 'completed'
+      for ev in normalize({'sessionUpdate': 'tool_call', 'toolCallId': f'b{i}', 'kind': 'execute',
+                           'status': status, 'rawInput': {'command': cmd}}, Path.cwd(), steps=rich.steps):
+        rich.consume(ev)
+      if i < 5:
+        for ev in normalize({'sessionUpdate': 'tool_call_update', 'toolCallId': f'b{i}', 'status': 'completed'},
+                            Path.cwd(), steps=rich.steps):
+          rich.consume(ev)
+    budgeted = rich.steps.packet()['bullets']
+    total_ft = sum(len(b.get('full_text', '')) for b in budgeted)
+    self.assertLessEqual(total_ft, MAX_PACKET_FULL_TEXT)
+    # 4 steps * ~1861 chars fit inside 8000 (newest 3 done + 1 active = 4); earliest 2 done steps drop full_text only.
+    self.assertIn('full_text', budgeted[-1])
+    self.assertIn('full_text', budgeted[-2])
+    self.assertNotIn('full_text', budgeted[0])
+    self.assertNotIn('full_text', budgeted[1])
+    self.assertTrue(budgeted[0]['text'].endswith('…'))
+
+    # 5. Non-rich and Guest never emit full_text or summary.
+    for audience, is_guest in ((None, False), ('coarse', True)):
+      s = Summary(audience=audience, tagged=True, guest=is_guest)
+      for ev in normalize({'sessionUpdate': 'tool_call', 'toolCallId': 'x', 'kind': 'execute',
+                           'rawInput': {'command': 'echo one\necho two', 'toolSummary': 'Inspect lines'}},
+                          Path.cwd(), steps=s.steps):
+        s.consume(ev)
+      pkt = str(s.steps.packet())
+      self.assertNotIn('full_text', pkt)
+      self.assertNotIn('summary', s.steps.packet()['bullets'][0])
+
+    # 6. publish_progress 422 retries once stripping full_text and summary even when untagged.
+    session = Session.__new__(Session)
+    session.summary = rich
+    session.client = Mock()
+    rich_items = [{'state': 'active', 'text': 'echo one echo two', 'summary': 'Run two echoes', 'full_text': 'echo one\necho two'}]
+    session.client.progress.side_effect = [LyraError(422, 'bad_progress'), {}]
+    with self.assertLogs('legatuslib.session', level='WARNING'):
+      session.publish_progress(8, 'Working', rich_items, rebuild=lambda: {'summary': 'Working', 'bullets': rich_items})
+    self.assertEqual(session.client.progress.call_count, 2)
+    self.assertEqual(session.client.progress.call_args_list[1].args,
+                     (8, 'working', 'Working', [{'state': 'active', 'text': 'echo one echo two'}]))

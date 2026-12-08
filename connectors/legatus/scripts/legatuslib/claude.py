@@ -1999,7 +1999,13 @@ class ClaudeSession:
                 update["locations"] = locs
             update["rawInput"] = raw
         elif tool == "execute":
-            update["rawInput"] = {"command": raw.get("command")} if raw.get("command") is not None else raw
+            if raw.get("command") is not None:
+                payload = {"command": raw.get("command")}
+                if isinstance(raw.get("description"), str) and raw["description"].strip():
+                    payload["description"] = raw["description"]
+                update["rawInput"] = payload
+            else:
+                update["rawInput"] = raw
         elif tool == "search":
             query = raw.get("query")
             update["rawInput"] = {"query": query} if query is not None else raw

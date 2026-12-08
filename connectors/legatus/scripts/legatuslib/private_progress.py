@@ -228,12 +228,23 @@ def _curl_options(value):
   # Advance through the command separators once, even with many -u options.
   for match in CURL_OPTION.finditer(value):
     while boundary and boundary.start() < match.start():
-      segment_start = boundary.end()
+      pos = boundary.start()
+      continued = False
+      if boundary.group() in ('\r', '\n'):
+        check = pos - 1 if (boundary.group() == '\n' and pos > 0 and value[pos - 1] == '\r') else pos
+        bs = 0
+        while check - bs > 0 and value[check - 1 - bs] == '\\':
+          bs += 1
+        continued = (bs % 2) == 1
+      if not continued:
+        segment_start = boundary.end()
+        is_curl = None
       boundary = next(separators, None)
-      is_curl = None
     if is_curl is None:
       program = FIRST.match(value, segment_start, match.start())
       name = next((word for word in program.groups() if word), '') if program else ''
+      if name.endswith('\\'):
+        name = name.rstrip('\\')
       is_curl = PureWindowsPath(name).name.lower() in ('curl', 'curl.exe')
     if is_curl:
       yield match
@@ -324,7 +335,7 @@ def _scan_oversized(value, purpose):
       return
 
 
-def scrub(value, purpose, *, oversized=False):
+def scrub(value, purpose, *, oversized=False, keep_newlines=False):
   """Sanitize a private display field, returning '' above MAX_DETAIL.
 
   The limit applies to every caller, including commands, paths, tool titles,
@@ -349,10 +360,12 @@ def scrub(value, purpose, *, oversized=False):
       value = checked
   if purpose.opaque:
     return ''
+  if keep_newlines:
+    return value.replace('\r\n', '\n').replace('\r', '\n').strip()
   return re.sub(r'[\r\n\t]+', ' ', value).strip()
 
 
-def command(raw, purpose):
+def command(raw, purpose, *, keep_newlines=False):
   if purpose.opaque:
     return ''
   cmd = raw.get('command', raw.get('CommandLine', raw.get('argv')))
@@ -366,7 +379,7 @@ def command(raw, purpose):
     line = cmd
     match = FIRST.match(cmd)
     if not match:
-      return scrub(cmd, purpose)
+      return scrub(cmd, purpose, keep_newlines=keep_newlines)
     program = next(word for word in match.groups() if word)
     body = cmd[match.end():]
   else:
@@ -388,13 +401,13 @@ def command(raw, purpose):
       # Only unwrap an argv payload if it is exactly one argument after the switch.
       prefix = wrapper.group().split()
       if len(cmd) == len(prefix) + 2:
-        return scrub(cmd[-1], purpose, oversized=oversized)
+        return scrub(cmd[-1], purpose, oversized=oversized, keep_newlines=keep_newlines)
     else:
       body = body[wrapper.end():].strip()
       if len(body) >= 2 and body[0] in "'\"" and body[-1] == body[0]:
         body = body[1:-1]
-      return scrub(body, purpose, oversized=oversized)
-  return scrub(line, purpose)
+      return scrub(body, purpose, oversized=oversized, keep_newlines=keep_newlines)
+  return scrub(line, purpose, keep_newlines=keep_newlines)
 
 
 def paths(update, args, workspace, purpose):

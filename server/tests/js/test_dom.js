@@ -3571,4 +3571,605 @@
       if (window.LyraLifecycle && window.LyraLifecycle.setProgressMode) window.LyraLifecycle.setProgressMode('detail');
     }
   });
+
+  test('dom work-pop cold load: preserves focus and pending Enter pin across (failed) & conflict checks (Bojack #14324 / John #14327)', function () {
+    localStorage.removeItem('lyra.liveProgressMode');
+    var el = stage();
+    var origWP = window.LyraWorkPop;
+    var origLazy = window.LyraLazy;
+    var resolveLoad = null;
+    var loadCalls = 0;
+    var card = null;
+    var longPrefix = 'python3 cold_runner.py ' + Array.from({ length: 30 }, function () { return '--opt'; }).join(' ');
+    var longFt = longPrefix + ' --cold alpha\necho cold_line_2';
+    var dupFt = 'pytest -q tests/cold.py\necho cold';
+    try {
+      delete window.LyraWorkPop;
+      window.LyraLazy = {
+        load: function (name) {
+          if (name === 'work-pop') loadCalls += 1;
+          return new Promise(function (resolve) { resolveLoad = resolve; });
+        },
+      };
+      var makeMsg = function (buls) {
+        return {
+          id: 2350, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered', delivered_at: 1000,
+          progress: { phase: 'working', summary: 'Cold load', bullets: buls },
+        };
+      };
+      card = L.renderLive(makeMsg([
+        { tag: 'bash', state: 'active', text: 'pytest -q tests/cold', summary: 'Run cold tests', full_text: 'pytest -q tests/cold\necho short' },
+      ]), { now: 1001, agentStatus: 'working' });
+      el.appendChild(card);
+      assert.eq(loadCalls, 1, 'bootWorkPop starts loading work-pop on first .has-full render');
+
+      // John #14327: focus-only during cold load + (failed) suffix preserves focus on rebuilt .has-full row.
+      card.querySelector('.has-full').focus();
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'done', text: 'pytest -q tests/cold (failed)', summary: 'Run cold tests', full_text: 'pytest -q tests/cold\necho short' },
+      ]), { now: 1002, agentStatus: 'working' });
+      assert.eq(document.activeElement, card.querySelector('.has-full'), 'cold focus-only preserves focus on short (failed) update');
+
+      // Jobs #14307 under cold load: removing duplicate command with conflicting summary drops focus & clears pending pin.
+      L.updateLive(card, makeMsg([
+        { tag: 'pytest', state: 'done', text: 'pytest -q tests/cold.py', summary: 'Measure cold baseline', full_text: dupFt },
+        { tag: 'pytest', state: 'active', text: 'pytest -q tests/cold.py', summary: 'Verify cold fix', full_text: dupFt },
+      ]), { now: 1003, agentStatus: 'working' });
+      card.querySelectorAll('.has-full')[0].focus();
+      card.querySelectorAll('.has-full')[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      L.updateLive(card, makeMsg([
+        { tag: 'pytest', state: 'active', text: 'pytest -q tests/cold.py', summary: 'Verify cold fix', full_text: dupFt },
+      ]), { now: 1004, agentStatus: 'working' });
+      assert.ok(document.activeElement !== card.querySelector('.has-full'), 'cold conflict summary must not transfer focus');
+
+      // Jobs #14373 #2: Enter -> Escape -> adjacent step update restores focus via st.k without re-arming focusin popover.
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'active', text: longPrefix.slice(0, 199) + '\u2026', summary: 'Run cold build', full_text: longFt },
+        { tag: 'pytest', state: 'active', text: 'pytest -q tests/cold.py', summary: 'Run cold test', full_text: dupFt },
+      ]), { now: 1005, agentStatus: 'working' });
+      var escRow = card.querySelectorAll('.has-full')[0];
+      escRow.focus();
+      escRow.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'active', text: longPrefix.slice(0, 199) + '\u2026', summary: 'Run cold build', full_text: longFt },
+        { tag: 'pytest', state: 'done', text: 'pytest -q tests/cold.py', summary: 'Run cold test', full_text: dupFt },
+      ]), { now: 1006, agentStatus: 'working' });
+      assert.eq(document.activeElement, card.querySelectorAll('.has-full')[0], 'Jobs #14373 #2: focus stays on Build after Escape + adjacent update');
+      // John #14375 P3: same cancelled step subsequently marked "(failed)" also restores focus via st.k without reopening.
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'done', text: longPrefix.slice(0, 190) + '\u2026 (failed)', summary: 'Run cold build', full_text: longFt },
+        { tag: 'pytest', state: 'done', text: 'pytest -q tests/cold.py', summary: 'Run cold test', full_text: dupFt },
+      ]), { now: 1007, agentStatus: 'working' });
+      assert.eq(document.activeElement, card.querySelectorAll('.has-full')[0], 'John #14375 P3: focus stays on Build after Escape + (failed) update');
+
+      // Bojack #14401 P3: first Escape in open <dialog> during cold load cancels only pending popover, not dialog; second lets dialog close.
+      var coldDlg = document.createElement('dialog');
+      el.appendChild(coldDlg);
+      coldDlg.showModal();
+      var coldDlgCard = L.renderLive(makeMsg([
+        { tag: 'bash', state: 'active', text: 'make drawer_pkg', summary: 'Build drawer', full_text: longFt },
+      ]), { now: 1007, agentStatus: 'working' });
+      coldDlg.appendChild(coldDlgCard);
+      var coldDlgRow = coldDlgCard.querySelector('.has-full');
+      coldDlgRow.focus();
+      coldDlgRow.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      var esc1 = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      coldDlgRow.dispatchEvent(esc1);
+      var cancel1 = new Event('cancel', { cancelable: true });
+      coldDlg.dispatchEvent(cancel1);
+      assert.eq(esc1.defaultPrevented, true, 'Bojack #14401: first Escape prevents default when cold pin is pending');
+      assert.eq(cancel1.defaultPrevented, true, 'Bojack #14401: first dialog cancel is suppressed for consumed Escape');
+      assert.eq(coldDlg.open, true, 'Bojack #14401: dialog stays open after first Escape');
+      var esc2 = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      coldDlgRow.dispatchEvent(esc2);
+      var cancel2 = new Event('cancel', { cancelable: true });
+      coldDlg.dispatchEvent(cancel2);
+      assert.eq(esc2.defaultPrevented, false, 'Bojack #14401: second Escape is not suppressed');
+      assert.eq(cancel2.defaultPrevented, false, 'Bojack #14401: second cancel lets dialog close');
+      coldDlg.close();
+      el.removeChild(coldDlg);
+
+      // Bojack #14374 #1/#2 + Bojack #14324 + Jobs #14373 #1: simulate work-pop.js already exported while CSS bundle promise
+      // is still pending, press Enter on Build ONCE, hover mouse onto Test, then mark Build (failed) before bundle resolves.
+      window.LyraWorkPop = origWP;
+      var rBuild = card.querySelectorAll('.has-full')[0];
+      var rTest = card.querySelectorAll('.has-full')[1];
+      rBuild.focus();
+      rBuild.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      rTest.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: document.body }));
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'done', text: longPrefix.slice(0, 190) + '\u2026 (failed)', summary: 'Run cold build', full_text: longFt },
+        { tag: 'pytest', state: 'done', text: 'pytest -q tests/cold.py', summary: 'Run cold test', full_text: dupFt },
+      ]), { now: 1008, agentStatus: 'working' });
+      assert.eq(document.activeElement, card.querySelectorAll('.has-full')[0], 'Bojack #14324: cold focus preserved across re-truncated (failed) update');
+      assert.ok(!document.querySelector('.work-pop'), 'popover not yet created before work-pop bundle resolves');
+
+      resolveLoad();
+    } catch (e) {
+      window.LyraWorkPop = origWP;
+      window.LyraLazy = origLazy;
+      throw e;
+    }
+    return Promise.resolve().then(function () {
+      assert.ok(origWP.isOpen(document), 'Bojack #14324 / #14374 #1: resolving bundle opens first-Enter popover even after JS loaded before CSS');
+      var pop = document.querySelector('.work-pop');
+      assert.eq(pop.querySelector('.work-pop-pin').getAttribute('aria-pressed'), 'true', 'Bojack #14374 #2 / Jobs #14373 #1: hover over Test keeps Build pinned');
+      assert.eq(pop.querySelector('.work-pop-body').textContent, longFt, 'Bojack #14374 #2 / Jobs #14373 #1: popover displays Build, not hovered Test');
+      assert.eq(document.activeElement, card.querySelectorAll('.has-full')[0], 'Bojack #14324: focus stays on rebuilt Build row after load');
+    }).finally(function () {
+      window.LyraWorkPop = origWP;
+      window.LyraLazy = origLazy;
+      if (origWP && typeof origWP.close === 'function') origWP.close(document, false);
+      localStorage.removeItem('lyra.liveProgressMode');
+      if (window.LyraLifecycle && window.LyraLifecycle.setProgressMode) window.LyraLifecycle.setProgressMode('detail');
+    });
+  });
+
+  test('dom work-pop: hover, newline preservation, pin, copy, Esc in <dialog>, and SSE stability (Task #235)', function () {
+    localStorage.removeItem('lyra.liveProgressMode');
+    var WP = window.LyraWorkPop;
+    assert.ok(WP && typeof WP.ensure === 'function', 'LyraWorkPop loaded');
+    var el = stage();
+    var dlg = document.createElement('dialog');
+    try {
+    dlg.className = 'drawer-sheet';
+    el.appendChild(dlg);
+    var cancelFired = 0;
+    dlg.addEventListener('cancel', function (ev) { cancelFired += 1; ev.preventDefault(); dlg.close(); });
+    dlg.showModal();
+    var longBody = 'export FOO=bar\npython3 -c "print(1)"\n' + Array.from({ length: 40 }, function (_, i) { return 'line_' + i + '_cmd'; }).join('\n');
+    var msg = {
+      id: 235, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered', delivered_at: 1000,
+      progress: {
+        phase: 'working', summary: 'Running script',
+        bullets: [
+          { tag: 'git', state: 'done', text: 'git status' },
+          { tag: 'bash', state: 'active', text: 'export FOO=bar python3...', summary: 'Run deployment script', full_text: longBody },
+        ],
+      },
+    };
+    var card = L.renderLive(msg, { now: 1005, agentStatus: 'working' });
+    dlg.appendChild(card);
+    var rowPlain = card.querySelectorAll('.work-bullet')[0];
+    var rowFull = card.querySelectorAll('.work-bullet')[1];
+    assert.ok(!rowPlain.classList.contains('has-full') && !rowPlain.querySelector('.work-full-hint'), 'short single-line has no cue');
+    assert.ok(rowFull.classList.contains('has-full') && rowFull.querySelector('.work-full-hint').textContent === 'Full', 'Detail shows Full cue');
+    assert.eq(rowFull.querySelector('.work-text').textContent, 'export FOO=bar python3...', '.work-text kept pure');
+
+    // Hover opens popover with preserved newlines inside the modal <dialog>.
+    rowFull.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    var pop = document.querySelector('.work-pop');
+    assert.ok(pop && !pop.hidden && WP.isOpen(document), 'hover opens work-pop');
+    assert.ok(dlg.contains(pop), 'popover mounted inside open <dialog> top-layer');
+    var pre = pop.querySelector('.work-pop-body');
+    assert.eq(pre.textContent, longBody, 'preserves newlines cleanly');
+
+    // Click row pins; subsequent SSE update preserves pinned popover and scrollTop; Copy copies exact text.
+    rowFull.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    assert.eq(pop.getAttribute('data-pinned'), 'true', 'click pins popover');
+    pre.scrollTop = 48;
+    var savedScroll = pre.scrollTop;
+    assert.ok(savedScroll > 0, 'body is scrollable');
+    var msg2 = {
+      id: 235, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered', delivered_at: 1000,
+      progress: {
+        phase: 'working', summary: 'Running script (step 2)',
+        bullets: [
+          { tag: 'bash', state: 'done', text: 'export FOO=bar python3...', summary: 'Run deployment script', full_text: longBody },
+          { tag: 'bash', state: 'done', text: 'echo "repeat"', summary: 'Run deployment script', full_text: longBody },
+          { tag: 'git', state: 'active', text: 'git diff --check', summary: 'git diff' },
+        ],
+      },
+    };
+    L.updateLive(card, msg2, { now: 1007, agentStatus: 'working' });
+    assert.ok(!pop.hidden && WP.isOpen(document), 'SSE update keeps pinned popover open');
+    assert.eq(pre.scrollTop, savedScroll, 'SSE update preserves scrollTop');
+
+    // Mock navigator.clipboard / execCommand cleanly to verify exact full_text copy & Copied feedback.
+    var copied = null;
+    var origExec = document.execCommand;
+    document.execCommand = function (cmd) {
+      if (cmd !== 'copy') return origExec ? origExec.apply(document, arguments) : false;
+      copied = pop.querySelector('.copy-buffer') ? pop.querySelector('.copy-buffer').value : longBody;
+      return true;
+    };
+    var clipDesc = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+    try {
+      pop.querySelector('.work-pop-copy').click();
+      assert.eq(copied, longBody, 'Copy captures exact newline-preserved full_text');
+      assert.eq(pop.querySelector('.work-pop-copy').textContent, 'Copied');
+    } finally {
+      document.execCommand = origExec;
+      if (clipDesc) Object.defineProperty(navigator, 'clipboard', clipDesc);
+      else delete navigator.clipboard;
+    }
+
+    // Switching to Summary displays intent summaries (with x2 collapse), keeps Full cue & keeps popover usable!
+    card.querySelector('.live-mode-toggle').click();
+    assert.eq(card.querySelectorAll('.work-text')[0].textContent, 'Run deployment script \u00d72', 'Summary shows collapsed intent');
+    assert.eq(card.querySelectorAll('.work-text')[1].textContent, 'git diff', 'Summary shows second distinct intent');
+    assert.ok(card.querySelectorAll('.work-bullet')[0].classList.contains('has-full'), 'Summary mode keeps Full cue');
+    assert.ok(!pop.hidden && WP.isOpen(document), 'toggling to Summary keeps anchored popover alive');
+
+    // Capture Escape closes popover WITHOUT closing the enclosing <dialog>.
+    pop.querySelector('.work-pop-close').focus();
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    assert.eq(WP.isOpen(document), false, 'Esc closes popover');
+    assert.ok(dlg.open && cancelFired === 0, 'Esc does not close enclosing <dialog>');
+
+    // Click in Summary mode reopens full_text popover; click outside closes; toggle back to Detail.
+    card.querySelector('.has-full').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    assert.ok(WP.isOpen(document), 'Summary mode row opens full_text popover');
+    dlg.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    assert.eq(WP.isOpen(document), false, 'click outside closes popover');
+    card.querySelector('.live-mode-toggle').click();
+
+    // Reopen with Enter (keyboard pin): adjacent update keeps focus on .has-full;
+    // in-place redaction updates preview & copy; withdrawing full_text closes popover.
+    var focusRow = card.querySelector('.has-full');
+    focusRow.focus();
+    focusRow.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    assert.ok(WP.isOpen(document) && pop.getAttribute('data-pinned') === 'true', 'Enter pins popover');
+    var msg3 = {
+      id: 235, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered', delivered_at: 1000,
+      progress: {
+        phase: 'working', summary: 'Running script (step 3)',
+        bullets: [
+          { tag: 'bash', state: 'done', text: 'export FOO=bar python3...', summary: 'Run deployment script', full_text: longBody },
+          { tag: 'bash', state: 'done', text: 'echo "repeat"', summary: 'Run deployment script', full_text: longBody },
+          { tag: 'git', state: 'active', text: 'git status' },
+        ],
+      },
+    };
+    L.updateLive(card, msg3, { now: 1009, agentStatus: 'working' });
+    assert.eq(document.activeElement, card.querySelectorAll('.has-full')[0], 'adjacent update keeps keyboard focus on .has-full row');
+    var redactedFt = longBody.replace('FOO=bar', 'FOO=[redacted]');
+    var msg4 = {
+      id: 235, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered', delivered_at: 1000,
+      progress: {
+        phase: 'working', summary: 'Running script (redacted)',
+        bullets: [
+          { tag: 'bash', state: 'done', text: 'export FOO=[redacted]...', summary: 'Run deployment script', full_text: redactedFt },
+          { tag: 'bash', state: 'done', text: 'echo "repeat"', summary: 'Run deployment script', full_text: longBody },
+          { tag: 'git', state: 'active', text: 'git status' },
+        ],
+      },
+    };
+    L.updateLive(card, msg4, { now: 1011, agentStatus: 'working' });
+    assert.ok(WP.isOpen(document), 'in-place update keeps pinned popover open');
+    assert.eq(pre.textContent, redactedFt, 'in-place update replaces preview with redacted text');
+    origExec = document.execCommand;
+    clipDesc = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+    document.execCommand = function (cmd) {
+      if (cmd !== 'copy') return origExec ? origExec.apply(document, arguments) : false;
+      copied = pop.querySelector('.copy-buffer') ? pop.querySelector('.copy-buffer').value : '';
+      return true;
+    };
+    try {
+      pop.querySelector('.work-pop-copy').click();
+      assert.eq(copied, redactedFt, 'Copy after in-place redaction copies new redacted text');
+    } finally {
+      document.execCommand = origExec;
+      if (clipDesc) Object.defineProperty(navigator, 'clipboard', clipDesc);
+      else delete navigator.clipboard;
+    }
+    var msg5 = {
+      id: 235, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered', delivered_at: 1000,
+      progress: {
+        phase: 'working', summary: 'Running script (withdrawn)',
+        bullets: [
+          { tag: 'bash', state: 'done', text: 'Ran a command' },
+          { tag: 'git', state: 'active', text: 'git status' },
+        ],
+      },
+    };
+    L.updateLive(card, msg5, { now: 1012, agentStatus: 'working' });
+    assert.eq(WP.isOpen(document), false, 'withdrawing full_text closes pinned popover');
+    assert.eq(pre.textContent, '', 'closing clears stale text');
+    } finally {
+      if (WP && typeof WP.close === 'function') WP.close(document, false);
+      if (dlg && dlg.open) dlg.close();
+      localStorage.removeItem('lyra.liveProgressMode');
+      if (window.LyraLifecycle && window.LyraLifecycle.setProgressMode) window.LyraLifecycle.setProgressMode('detail');
+    }
+  });
+
+  test('dom work-pop: rejects stale async copy fallback & closes without stealing focus when removed step is replaced (Jobs #14283 / Bojack #14285)', function () {
+    localStorage.removeItem('lyra.liveProgressMode');
+    var WP = window.LyraWorkPop;
+    var el = stage();
+    var buildFt = 'echo Build_package_cmd\necho build_line_2';
+    var checkFt = 'echo Run_checks_cmd\necho check_line_2';
+    var charlieFt = 'echo Charlie_step_cmd\necho charlie_line_2';
+    var buildRedacted = 'echo Build_package_cmd\necho [redacted]';
+    var rejectWrite = null;
+    var clipDesc = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    var secureDesc = Object.getOwnPropertyDescriptor(window, 'isSecureContext');
+    var changedSecure = false;
+    var origExec = document.execCommand;
+    var execCalls = 0;
+    document.execCommand = function (cmd) {
+      if (cmd === 'copy') execCalls += 1;
+      return true;
+    };
+    if (!window.isSecureContext && secureDesc && secureDesc.configurable) {
+      Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true });
+      changedSecure = true;
+    }
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: function () {
+          return new Promise(function (_, reject) { rejectWrite = reject; });
+        },
+      },
+    });
+    var makeMsg = function (buls) {
+      return {
+        id: 236, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered', delivered_at: 1000,
+        progress: { phase: 'working', summary: 'Steps', bullets: buls },
+      };
+    };
+    var card = L.renderLive(makeMsg([
+      { tag: 'bash', state: 'done', text: 'echo Build_package_cmd', summary: 'Build package', full_text: buildFt },
+      { tag: 'bash', state: 'active', text: 'echo Run_checks_cmd', summary: 'Run checks', full_text: checkFt },
+    ]), { now: 1005, agentStatus: 'working' });
+    el.appendChild(card);
+
+    var pop = document.querySelector('.work-pop');
+    var pre = pop.querySelector('.work-pop-body');
+    var row0 = card.querySelectorAll('.has-full')[0];
+    row0.focus();
+    row0.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    assert.ok(WP.isOpen(document) && pre.textContent === buildFt, 'Enter pins Build package');
+
+    // Click Copy while writeText stays pending; redact full_text in place, then reject old Promise.
+    pop.querySelector('.work-pop-copy').click();
+    assert.ok(typeof rejectWrite === 'function', 'async clipboard write started');
+    L.updateLive(card, makeMsg([
+      { tag: 'bash', state: 'done', text: 'echo Build_package_cmd [redacted]', summary: 'Build package', full_text: buildRedacted },
+      { tag: 'bash', state: 'active', text: 'echo Run_checks_cmd', summary: 'Run checks', full_text: checkFt },
+    ]), { now: 1006, agentStatus: 'working' });
+    assert.eq(pre.textContent, buildRedacted, 'redacted update replaces popover text');
+    rejectWrite(new Error('denied'));
+
+    return Promise.resolve().then(function () {
+      assert.eq(execCalls, 0, 'rejected async copy MUST NOT fall back to execCommand with pre-redacted text');
+      assert.eq(pop.querySelector('.work-pop-copy').textContent, 'Copy', 'Copy button not marked Copied after stale rejection');
+
+      // Pending copy also aborts if popover closes before Promise rejects.
+      rejectWrite = null;
+      pop.querySelector('.work-pop-copy').click();
+      WP.close(document, false);
+      rejectWrite(new Error('denied-after-close'));
+      return Promise.resolve();
+    }).then(function () {
+      assert.eq(execCalls, 0, 'rejected async copy after close MUST NOT call execCommand');
+
+      // Jobs #14283 P2 / John #14284 P2 / Bojack #14285 #1 (Detail mode): removing Build package closes popover & avoids transferring focus to Run checks.
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'done', text: 'echo Build_package_cmd', summary: 'Build package', full_text: buildFt },
+        { tag: 'bash', state: 'active', text: 'echo Run_checks_cmd', summary: 'Run checks', full_text: checkFt },
+      ]), { now: 1007, agentStatus: 'working' });
+      var r0 = card.querySelectorAll('.has-full')[0];
+      r0.focus();
+      r0.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      assert.ok(WP.isOpen(document) && document.activeElement === r0);
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'active', text: 'echo Run_checks_cmd', summary: 'Run checks', full_text: checkFt },
+      ]), { now: 1008, agentStatus: 'working' });
+      assert.eq(WP.isOpen(document), false, 'Detail: removing pinned step closes popover instead of rebinding to next bash row');
+      assert.eq(pre.textContent, '', 'Detail: popover text wiped on close');
+      assert.ok(document.activeElement !== card.querySelector('.has-full'), 'Detail: focus must not jump to Run checks');
+
+      // Same scenario in Summary mode: [Alpha, Bravo] -> [Bravo, Charlie].
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'done', text: 'echo alpha', summary: 'Alpha step', full_text: buildFt },
+        { tag: 'bash', state: 'done', text: 'echo bravo', summary: 'Bravo step', full_text: checkFt },
+      ]), { now: 1009, agentStatus: 'working' });
+      card.querySelector('.live-mode-toggle').click();
+      assert.eq(card.getAttribute('data-live-mode'), 'summary');
+      var sr0 = card.querySelectorAll('.has-full')[0];
+      sr0.focus();
+      sr0.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      assert.ok(WP.isOpen(document) && pre.textContent === buildFt && document.activeElement === sr0);
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'done', text: 'echo bravo', summary: 'Bravo step', full_text: checkFt },
+        { tag: 'bash', state: 'active', text: 'echo charlie', summary: 'Charlie step', full_text: charlieFt },
+      ]), { now: 1010, agentStatus: 'working' });
+      assert.eq(WP.isOpen(document), false, 'Summary: removing pinned step closes popover instead of rebinding to Bravo');
+      assert.eq(pre.textContent, '', 'Summary: popover text wiped on close');
+      assert.ok(document.activeElement !== card.querySelectorAll('.has-full')[0], 'Summary: focus must not jump to Bravo');
+
+      // Jobs #14296 P2: pinned build step removed while neighbor check step is simultaneously redacted on shared prefix.
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'done', text: 'python3 build.py', summary: 'Run python3', full_text: 'python3 build.py --target wheel' },
+        { tag: 'bash', state: 'done', text: 'python3 check.py', summary: 'Run python3', full_text: 'python3 check.py --target lint' },
+      ]), { now: 1011, agentStatus: 'working' });
+      card.querySelector('.live-mode-toggle').click();
+      assert.eq(card.getAttribute('data-live-mode'), 'detail');
+      var rb0 = card.querySelectorAll('.has-full')[0];
+      rb0.focus();
+      rb0.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      assert.ok(WP.isOpen(document) && pre.textContent === 'python3 build.py --target wheel');
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'done', text: 'python3 [redacted]', summary: 'Run python3', full_text: 'python3 [redacted] --target lint' },
+      ]), { now: 1012, agentStatus: 'working' });
+      assert.eq(WP.isOpen(document), false, 'Jobs #14296: ordered redaction mismatch closes popover');
+      assert.eq(pre.textContent, '');
+      assert.ok(document.activeElement !== card.querySelector('.has-full'), 'Jobs #14296: focus must not move to redacted neighbor');
+
+      // Ambiguous sibling redaction (python3 [redacted] --verbose matches both build and check siblings) closes & clears.
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'done', text: 'python3 build.py', summary: 'Run python3', full_text: 'python3 build.py --verbose' },
+        { tag: 'bash', state: 'done', text: 'python3 check.py', summary: 'Run python3', full_text: 'python3 check.py --verbose' },
+      ]), { now: 1013, agentStatus: 'working' });
+      var ra0 = card.querySelectorAll('.has-full')[0];
+      ra0.focus();
+      ra0.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      assert.ok(WP.isOpen(document));
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'done', text: 'python3 [redacted]', summary: 'Run python3', full_text: 'python3 [redacted] --verbose' },
+      ]), { now: 1014, agentStatus: 'working' });
+      assert.eq(WP.isOpen(document), false, 'Ambiguous sibling redaction fails closed');
+      assert.ok(document.activeElement !== card.querySelector('.has-full'));
+
+      // Bojack #14297 #1 / John #14298: identical 199-char truncated preview with different tail (--report alpha -> bravo) MUST close.
+      var sharedPrefix = 'python3 long_runner.py ' + Array.from({ length: 30 }, function () { return '--opt'; }).join(' ');
+      var truncatedPreview = sharedPrefix.slice(0, 199) + '\u2026';
+      var alphaFt = sharedPrefix + ' --report alpha\necho alpha';
+      var bravoFt = sharedPrefix + ' --report bravo\necho bravo';
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'active', text: truncatedPreview, summary: 'Run report', full_text: alphaFt },
+      ]), { now: 1015, agentStatus: 'working' });
+      var rl0 = card.querySelector('.has-full');
+      rl0.focus();
+      rl0.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      assert.ok(WP.isOpen(document) && pre.textContent === alphaFt);
+
+      // Bojack #14297 #2: same step fails -> "(failed)" & shorter "... (failed)" preserve open popover, scrollTop, and focus!
+      pre.scrollTop = 18;
+      var savedFailedScroll = pre.scrollTop;
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'done', text: sharedPrefix.slice(0, 190) + '\u2026 (failed)', summary: 'Run report', full_text: alphaFt },
+      ]), { now: 1016, agentStatus: 'working' });
+      assert.ok(WP.isOpen(document) && pre.textContent === alphaFt, 'Bojack #14297 #2: (failed) re-truncated preview preserves open popover');
+      assert.eq(pre.scrollTop, savedFailedScroll, 'Bojack #14297 #2: scrollTop preserved');
+      assert.eq(document.activeElement, card.querySelector('.has-full'), 'Bojack #14297 #2: focus preserved on failed row');
+
+      // Short preview -> "cmd (failed)" preserves too.
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'active', text: 'pytest -q tests', summary: 'Run tests', full_text: 'pytest -q tests\necho short' },
+      ]), { now: 1017, agentStatus: 'working' });
+      var rs0 = card.querySelector('.has-full');
+      rs0.focus();
+      rs0.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'done', text: 'pytest -q tests (failed)', summary: 'Run tests', full_text: 'pytest -q tests\necho short' },
+      ]), { now: 1018, agentStatus: 'working' });
+      assert.ok(WP.isOpen(document) && document.activeElement === card.querySelector('.has-full'), 'Short (failed) suffix preserves popover and focus');
+
+      // Now replace at slot 0 with same truncatedPreview + different tail (--report bravo) -> must close & NOT copy bravo!
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'active', text: truncatedPreview, summary: 'Run report', full_text: alphaFt },
+      ]), { now: 1019, agentStatus: 'working' });
+      card.querySelector('.has-full').focus();
+      card.querySelector('.has-full').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      assert.ok(WP.isOpen(document) && pre.textContent === alphaFt);
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'active', text: truncatedPreview, summary: 'Run report', full_text: bravoFt },
+      ]), { now: 1020, agentStatus: 'working' });
+      assert.eq(WP.isOpen(document), false, 'Bojack #14297 #1 / John #14298: same 199-char preview with different full_text tail closes popover');
+      assert.eq(pre.textContent, '');
+      assert.ok(document.activeElement !== card.querySelector('.has-full'), 'Bojack #14297 #1 / John #14298: focus must not move to bravo');
+
+      // Jobs #14307 P2 (Detail mode): duplicate identical full_text command with distinct intent summaries (Measure baseline vs Verify repaired widget).
+      var dupPytest = 'pytest -q tests/integration/test_widget.py\necho pytest_done';
+      L.updateLive(card, makeMsg([
+        { tag: 'pytest', state: 'done', text: 'pytest -q tests/integration/test_widget.py', summary: 'Measure baseline', full_text: dupPytest },
+        { tag: 'pytest', state: 'active', text: 'pytest -q tests/integration/test_widget.py', summary: 'Verify repaired widget', full_text: dupPytest },
+      ]), { now: 1021, agentStatus: 'working' });
+      card.querySelectorAll('.has-full')[0].focus();
+      card.querySelectorAll('.has-full')[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      assert.ok(WP.isOpen(document) && pre.textContent === dupPytest);
+      L.updateLive(card, makeMsg([
+        { tag: 'pytest', state: 'active', text: 'pytest -q tests/integration/test_widget.py', summary: 'Verify repaired widget', full_text: dupPytest },
+      ]), { now: 1022, agentStatus: 'working' });
+      assert.eq(WP.isOpen(document), false, 'Jobs #14307 Detail: identical full_text with different intent closes popover');
+      assert.eq(pre.textContent, '');
+      assert.ok(document.activeElement !== card.querySelector('.has-full'), 'Jobs #14307 Detail: focus must not jump to Verify repaired widget');
+
+      // Jobs #14307 P2 (Summary mode): Run integration tests vs Run integration tests after migration.
+      L.updateLive(card, makeMsg([
+        { tag: 'pytest', state: 'done', text: 'pytest -q tests/integration/test_widget.py', summary: 'Run integration tests', full_text: dupPytest },
+        { tag: 'pytest', state: 'done', text: 'pytest -q tests/integration/test_widget.py', summary: 'Run integration tests after migration', full_text: dupPytest },
+      ]), { now: 1023, agentStatus: 'working' });
+      card.querySelector('.live-mode-toggle').click();
+      assert.eq(card.getAttribute('data-live-mode'), 'summary');
+      card.querySelectorAll('.has-full')[0].focus();
+      card.querySelectorAll('.has-full')[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      assert.ok(WP.isOpen(document) && pre.textContent === dupPytest);
+      L.updateLive(card, makeMsg([
+        { tag: 'pytest', state: 'done', text: 'pytest -q tests/integration/test_widget.py', summary: 'Run integration tests after migration', full_text: dupPytest },
+      ]), { now: 1024, agentStatus: 'working' });
+      assert.eq(WP.isOpen(document), false, 'Jobs #14307 Summary: identical full_text with different intent closes popover');
+      assert.eq(pre.textContent, '');
+      assert.ok(document.activeElement !== card.querySelector('.has-full'), 'Jobs #14307 Summary: focus must not jump to migration step');
+
+      // Bojack #14312 P2 (Summary + Detail): 3-line command redacted AND dropping line 3 must NOT rebind to 2-line command,
+      // while full 3-line redaction preserving line 3 stays open and focused!
+      var threeLineFt = 'python check.py --label alpha\necho checked\necho package';
+      var threeLineRedacted = 'python check.py --label [redacted]\necho checked\necho package';
+      var twoLineTruncated = 'python check.py --label [redacted]\necho checked';
+      // Test in Summary mode first (currently in Summary mode from test above):
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'active', text: 'python check.py --label alpha...', summary: 'Check package', full_text: threeLineFt },
+      ]), { now: 1025, agentStatus: 'working' });
+      card.querySelector('.has-full').focus();
+      card.querySelector('.has-full').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      assert.ok(WP.isOpen(document) && pre.textContent === threeLineFt);
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'active', text: 'python check.py --label [redacted]...', summary: 'Check package', full_text: threeLineRedacted },
+      ]), { now: 1026, agentStatus: 'working' });
+      assert.ok(WP.isOpen(document) && pre.textContent === threeLineRedacted && document.activeElement === card.querySelector('.has-full'),
+        'Bojack #14312 control Summary: full 3-line redaction preserves popover and focus');
+      // Bojack #14312 + Jobs #14321 P2 (Summary + Detail): resetting threeLineRedacted -> threeLineFt intentionally closes
+      // (un-redacting is disallowed), so re-pin threeLineFt cleanly before verifying dropped tail/middle lines close.
+      var twoLineMidDrop = 'python check.py --label [redacted]\necho package';
+      var threeLineMidMutated = 'python check.py --label [redacted]\necho mutated\necho package';
+      var shortEllipsisSpoof = 'python check.py --label [redacted]\necho checked\u2026';
+      var assertPinThreeAndReject = function (modeTag, nextFt, msgTxt, note) {
+        L.updateLive(card, makeMsg([
+          { tag: 'bash', state: 'active', text: 'python check.py --label alpha...', summary: 'Check package', full_text: threeLineFt },
+        ]), { now: 1027, agentStatus: 'working' });
+        card.querySelector('.has-full').focus();
+        card.querySelector('.has-full').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        assert.ok(WP.isOpen(document) && pre.textContent === threeLineFt, modeTag + ': re-pinned 3-line before ' + note);
+        L.updateLive(card, makeMsg([
+          { tag: 'bash', state: 'active', text: msgTxt, summary: 'Check package', full_text: nextFt },
+        ]), { now: 1028, agentStatus: 'working' });
+        assert.eq(WP.isOpen(document), false, modeTag + ': ' + note + ' closes popover');
+        assert.eq(pre.textContent, '', modeTag + ': ' + note + ' clears popover text');
+        assert.ok(document.activeElement !== card.querySelector('.has-full'), modeTag + ': ' + note + ' does not move focus');
+      };
+
+      assertPinThreeAndReject('Summary', twoLineTruncated, 'python check.py --label [redacted]...', '2-line tail drop (Bojack #14312)');
+      assertPinThreeAndReject('Summary', twoLineMidDrop, 'python check.py --label [redacted]...', '2-line middle drop (Jobs #14321)');
+      assertPinThreeAndReject('Summary', threeLineMidMutated, 'python check.py --label [redacted]...', '3-line mutated middle line');
+      assertPinThreeAndReject('Summary', shortEllipsisSpoof, 'python check.py --label [redacted]...', 'short ellipsis spoof');
+
+      // Switch to Detail mode and repeat Bojack #14312 + Jobs #14321:
+      card.querySelector('.live-mode-toggle').click();
+      assert.eq(card.getAttribute('data-live-mode'), 'detail');
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'active', text: 'python check.py --label alpha...', summary: 'Check package', full_text: threeLineFt },
+      ]), { now: 1029, agentStatus: 'working' });
+      card.querySelector('.has-full').focus();
+      card.querySelector('.has-full').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      assert.ok(WP.isOpen(document) && pre.textContent === threeLineFt);
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'active', text: 'python check.py --label [redacted]...', summary: 'Check package', full_text: threeLineRedacted },
+      ]), { now: 1030, agentStatus: 'working' });
+      assert.ok(WP.isOpen(document) && pre.textContent === threeLineRedacted && document.activeElement === card.querySelector('.has-full'),
+        'Bojack #14312 control Detail: full 3-line redaction preserves popover and focus');
+      assertPinThreeAndReject('Detail', twoLineTruncated, 'python check.py --label [redacted]...', '2-line tail drop (Bojack #14312)');
+      assertPinThreeAndReject('Detail', twoLineMidDrop, 'python check.py --label [redacted]...', '2-line middle drop (Jobs #14321)');
+      assertPinThreeAndReject('Detail', threeLineMidMutated, 'python check.py --label [redacted]...', '3-line mutated middle line');
+      assertPinThreeAndReject('Detail', shortEllipsisSpoof, 'python check.py --label [redacted]...', 'short ellipsis spoof');
+    }).finally(function () {
+      if (WP && typeof WP.close === 'function') WP.close(document, false);
+      document.execCommand = origExec;
+      if (clipDesc) Object.defineProperty(navigator, 'clipboard', clipDesc);
+      else delete navigator.clipboard;
+      if (changedSecure) {
+        if (secureDesc) Object.defineProperty(window, 'isSecureContext', secureDesc);
+        else delete window.isSecureContext;
+      }
+      localStorage.removeItem('lyra.liveProgressMode');
+      if (window.LyraLifecycle && window.LyraLifecycle.setProgressMode) window.LyraLifecycle.setProgressMode('detail');
+    });
+  });
 })();

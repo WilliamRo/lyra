@@ -110,12 +110,20 @@
       if (s.abort) { try { s.abort.abort(); } catch (_e) { /* ignore */ } s.abort = null; }
     }
 
+    function closeNowPopovers(s) {
+      var lc = root.LyraLifecycle;
+      if (!s || !lc || typeof lc.syncPopovers !== 'function') return;
+      if (s.liveEl) lc.syncPopovers(s.liveEl, { hidden: true });
+      if (s.extCardEl) lc.syncPopovers(s.extCardEl, { hidden: true });
+    }
+
     function finalizeClose() {
       if (dialog.open) return;
       dialog.classList.remove('closing');
       var s = state;
       if (!s) return;
       state = null;
+      closeNowPopovers(s);
       stopTimers(s);
       if (deps.onStateChange) deps.onStateChange(s.agentId, false);
       if (s.navigating) return;
@@ -133,6 +141,7 @@
       var s = state;
       if (!s || !dialog.open) return;
       if (opts && opts.navigating) s.navigating = true;
+      closeNowPopovers(s);
       stopTimers(s);
       if (reducedMotion.matches || (opts && opts.immediate)) {
         dialog.classList.remove('closing');
@@ -361,12 +370,18 @@
     }
 
     function syncExtCard(card, ext) {
+      var lc = root.LyraLifecycle;
+      var activeRow = (doc.activeElement && card.contains(doc.activeElement) && doc.activeElement.closest)
+        ? doc.activeElement.closest('.has-full') : null;
+      var focusedMeta = activeRow && lc
+        ? (typeof lc.captureFullTarget === 'function' ? lc.captureFullTarget(card, activeRow)
+          : (typeof lc.getFullMeta === 'function' ? lc.getFullMeta(activeRow) : null))
+        : null;
       clear(card);
       var head = el(doc, 'div', 'wi-ext-head');
       head.appendChild(el(doc, 'span', 'wi-ext-badge is-' + (ext.kind || 'unknown_external'), extKindLabel(ext.kind)));
       head.appendChild(el(doc, 'span', 'wi-ext-text', ext.summary || 'Working outside a board message'));
       if (typeof ext.started_at === 'number' && isFinite(ext.started_at)) {
-        var lc = root.LyraLifecycle;
         var timer = el(doc, 'span', 'live-timer wi-ext-timer', lc ? lc.clock(serverNow() - ext.started_at) : '');
         timer.setAttribute('data-since', String(ext.started_at));
         head.appendChild(timer);
@@ -374,13 +389,23 @@
       card.appendChild(head);
       if (Array.isArray(ext.bullets) && ext.bullets.length) {
         var list = el(doc, 'ul', 'wi-step-list');
+        var occMap = {};
         for (var i = 0; i < ext.bullets.length; i++) {
           var b = ext.bullets[i];
           if (!b || !b.text) continue;
-          list.appendChild(el(doc, 'li', 'wi-step-item is-' + (b.status || b.state || 'pending'), b.text));
+          var li = el(doc, 'li', 'wi-step-item is-' + (b.status || b.state || 'pending'));
+          li.appendChild(el(doc, 'span', 'wi-step-text', b.text));
+          if (typeof b.full_text === 'string' && b.full_text && lc && typeof lc.attachFullText === 'function') {
+            var occ = occMap[b.full_text] || 0;
+            occMap[b.full_text] = occ + 1;
+            lc.attachFullText(li, b.full_text, card, b.full_text + '\0' + occ, { idx: i, tag: b.tag || '', txt: b.text, sm: b.summary || '', mode: 'd' });
+          }
+          list.appendChild(li);
         }
         if (list.firstChild) card.appendChild(list);
       }
+      if (lc && typeof lc.syncPopovers === 'function') lc.syncPopovers(card, { hidden: false });
+      if (focusedMeta && lc && typeof lc.restoreFullFocus === 'function') lc.restoreFullFocus(card, focusedMeta);
     }
 
     function renderNowSection(s, data) {
@@ -401,6 +426,7 @@
       } : null));
 
       if (!nowWork && !extWork) {
+        closeNowPopovers(s);
         s.nowMsgId = null;
         s.nowExtKey = null;
         s.liveEl = null;
@@ -419,12 +445,14 @@
           syncExtCard(s.extCardEl, extWork);
           return sec;
         }
+        closeNowPopovers(s);
         s.nowMsgId = null;
         s.nowExtKey = extKey;
         s.liveEl = null;
         s.nowBadgesEl = null;
         s.nowReceiptEl = null;
         s.nowBatchEl = null;
+        s.extCardEl = null;
         clear(s.nowContent);
         var card = el(doc, 'div', 'wi-ext-card');
         syncExtCard(card, extWork);
@@ -433,9 +461,12 @@
         return sec;
       }
 
+      var lc = root.LyraLifecycle;
+      if (s.extCardEl && lc && typeof lc.syncPopovers === 'function') {
+        lc.syncPopovers(s.extCardEl, { hidden: true });
+      }
       s.nowExtKey = null;
       s.extCardEl = null;
-      var lc = root.LyraLifecycle;
       var pair = liveMsgAndCtx(data);
       // Same message still active: patch the single live card & inline status in place without tearing down the DOM.
       if (s.nowMsgId === nowWork.message_id && s.liveEl && s.liveEl.isConnected && lc) {
@@ -443,6 +474,9 @@
         s.liveEl.classList.add('wi-live-card');
         syncNowActiveExtras(s, data);
         return sec;
+      }
+      if (s.liveEl && lc && typeof lc.syncPopovers === 'function') {
+        lc.syncPopovers(s.liveEl, { hidden: true });
       }
       s.nowMsgId = nowWork.message_id;
       clear(s.nowContent);
@@ -802,7 +836,10 @@
       if (deps.isGuest && deps.isGuest()) return;
       var aid = Number(agentId);
       if (!Number.isInteger(aid) || aid <= 0) return;
-      if (state) stopTimers(state);
+      if (state) {
+        closeNowPopovers(state);
+        stopTimers(state);
+      }
       clear(bodyEl);
       if (liveSr) liveSr.textContent = '';
 

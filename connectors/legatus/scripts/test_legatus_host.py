@@ -1785,7 +1785,7 @@ class Loopback(Isolated, fixture.ServerCase):
             self.cli("run", "--once")
         self.assertEqual(self.answers(msg), ["All clear."])
         view = next(p for p in payloads if p.get("summary") == "Review results")
-        row = {"state":"done", "text":"/usr/bin/git log --oneline"}
+        row = {"state":"done", "text":"/usr/bin/git log --oneline", "summary":"git log"}
         if self.progress_bullet_tag:
             row["tag"] = "git"
         self.assertEqual(view["bullets"], [row])

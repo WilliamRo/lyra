@@ -22,6 +22,7 @@ from .favorites import favorite_audience
 from .mcp import JsonRpcError, OAuthError
 from .security import token_hash
 from .guests import guest_person
+from .progress import strip_owner_bullet_fields
 from .registry import AVATAR_HASHED_RE, ROLE_TIERS, can_read_all
 from .snapshots import CompactSnapshot, json_bytes
 
@@ -1990,7 +1991,11 @@ class Handler(BaseHTTPRequestHandler):
           if favorite_audience(ev, ctx.principal['id']):
             if ev['type'] == 'favorite' and not app.user_for_cookie(ctx.cookie(), touch=False):
               return None
-            self._write_event(ev)
+            out_ev = ev
+            if (ev.get('type') == 'message_progress' and ctx.principal['kind'] != 'owner'
+                and isinstance(payload.get('bullets'), list)):
+              out_ev = dict(ev, payload=dict(payload, bullets=strip_owner_bullet_fields(payload['bullets'])))
+            self._write_event(out_ev)
         if replay_target is not None and (not batch or last >= replay_target):
           done_id = max(last, replay_target)
           last = done_id

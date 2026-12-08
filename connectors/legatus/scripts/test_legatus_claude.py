@@ -1337,6 +1337,25 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sample.metrics[0]["name"], "Weekly window")
                 self.assertEqual(sample.metrics[0]["used_pct"], 42.0)
 
+    async def test_bash_tool_preserves_description_for_rich_summary(self):
+        self.summary = Summary(workspace=self.workspace, audience="private", tagged=True)
+        ad = self.make_adapter({
+            "turns": [{
+                "tools": [
+                    {"name": "Bash", "input": {"command": "python3 -c 'print(1)'", "description": "Check config loader"},
+                     "check_can_use_tool": True},
+                ],
+                "reply_text": "Done checking config.",
+            }]
+        }, policy="allow_all", allow_bypass=False)
+        with _isolated_managed_check():
+            await ad.open([str(self.wrapper)], log_path=None, profile_dir=self.profile)
+        await ad.prompt("check")
+        pkt = self.summary.steps.packet()
+        await ad.close()
+        self.assertEqual(pkt["bullets"][0]["tag"], "python3")
+        self.assertEqual(pkt["bullets"][0]["summary"], "Check config loader")
+
 
 class BoardSessionIntegrationTests(Isolated, fixture.ServerCase):
     def setUp(self):

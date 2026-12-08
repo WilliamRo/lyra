@@ -414,6 +414,15 @@ class ThoughtHeadline:
     return safe_title(title[1]) if title else ''
 
 
+_GENERIC_RICH_TITLES = frozenset((
+  'read', 'edit', 'write', 'delete', 'move', 'execute', 'search', 'fetch',
+  'think', 'plan', 'bash', 'shell', 'terminal', 'grep', 'glob',
+  'read a file', 'read file', 'edited a file', 'edit file', 'deleted a file',
+  'moved a file', 'ran a command', 'run command', 'used a tool',
+  'searched files', 'search files', 'searched the web', 'fetched a page', 'thinking',
+))
+
+
 def _tool_kind(top_kind, nested_kind):
   # A nested x.ai/tool kind wins over a generic top-level kind. agy has no such meta.
   if nested_kind == 'web_fetch':
@@ -608,12 +617,48 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
             details['detail'] = value
       elif tool_kind == 'execute' and args:
         if any(key in args for key in ('command', 'CommandLine', 'argv')):
-          details['detail'] = private_progress.command(args, purpose)
+          details['detail'] = private_progress.command(args, purpose, keep_newlines=True)
           details['command_checked'] = True
       elif tool_kind in (None, 'other'):
         value = private_progress.tool(update, args, provider_tool, purpose)
         if value:
           details['detail'] = value
+      name_key = _tool_name_key(provider_tool.get('name'))
+      if name_key:
+        details['provider_name_key'] = name_key
+      elif previous is not None:
+        name_key = previous.provider_name_key
+      if not details.get('withheld') and not (previous and previous.withheld):
+        raw_intent = ''
+        for key in ('toolSummary', 'description'):
+          val = args.get(key)
+          if isinstance(val, str) and val.strip():
+            raw_intent = val
+            break
+        from_title = False
+        if not raw_intent and tool_kind in TOOL_KINDS and tool_kind not in ('execute', 'other', 'search', 'fetch'):
+          title = update.get('title')
+          if isinstance(title, str):
+            stripped_title = title.strip()
+            has_bare_path = (' ' not in stripped_title and ('/' in stripped_title or '\\' in stripped_title))
+            if (stripped_title
+                and (not name_key or _tool_name_key(stripped_title) != name_key)
+                and not re.fullmatch(r'[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+', stripped_title)
+                and len(stripped_title.split()) >= 2
+                and stripped_title.lower() not in _GENERIC_RICH_TITLES
+                and not stripped_title.startswith(('/', '~', './', '../'))
+                and not PureWindowsPath(stripped_title).drive
+                and not has_bare_path):
+              raw_intent = stripped_title
+              from_title = True
+        if raw_intent:
+          scrubbed_intent = private_progress.scrub(raw_intent, purpose)
+          if scrubbed_intent and purpose.web_values:
+            scrubbed_intent = websteps.redact_values(scrubbed_intent, purpose.web_values)
+          min_words = 2 if from_title else 1
+          if (scrubbed_intent and len(re.findall(r'[^\W_]+', scrubbed_intent)) >= min_words
+              and (not from_title or (len(scrubbed_intent.split()) >= 2 and purpose._field_ok(scrubbed_intent)))):
+            details['intent'] = scrubbed_intent
     elif steps is not None and not steps.guest:
       purposes = steps.filter
       # Unstructured input can supply rejection tokens, but does not identify an execute command.

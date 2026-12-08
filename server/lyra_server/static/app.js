@@ -477,7 +477,9 @@ function closeTransientMenusForZoom() {
   const mm = $('memory-menu');
   if (mm && !mm.hidden) { try { mm.hidePopover?.(); } catch (_e) {} mm.hidden = true; }
   if (pinsUI && pinsUI.isOpen && pinsUI.isOpen()) pinsUI.closePopover(false);
+  closeWorkPop();
 }
+const closeWorkPop = () => window.LyraWorkPop?.close(document, false);
 
 let viewportZoomUI = null;
 let viewportZoomLoad = null;
@@ -1020,6 +1022,7 @@ function showLogin(ended = false) {
   if (S.me) previousPrincipal = S.me.principal_id;
   if (guest) history.replaceState(null, '', '/guest');
   for (const d of document.querySelectorAll('dialog[open]')) d.close();
+  closeWorkPop();
   if (S.me) clearQuestionDrafts();
   S.role = null; S.me = null; delete document.body.dataset.role;
   S.lastEventId = S.seenEventId = S.convsEventId = null; S.board = S.conv = S.msgsConvId = S.replyTo = null;
@@ -1458,6 +1461,7 @@ function currentTab() {
 function setTab(tab, readThread = false) {
   if (isGuest() && !['chats','projects'].includes(tab)) return;
   if (tab !== 'chats' && pinsUI) pinsUI.closePopover(false);
+  if (tab !== 'chats') closeWorkPop();
   if (!mqDesktop.matches && tab !== 'agents' && S.rosterReorderMode) setRosterReorderMode(false);
   S.view.activeTab = tab;
   saveView();
@@ -7576,6 +7580,7 @@ function leaveConv() {
   cancelComposerFocus();
   closeRefChoiceMenu(false);
   closeTaskPriorityMenu(false);
+  closeWorkPop();
   $('conv-header').querySelector('#chat-task-status')?.dispatchEvent(new Event('lyra-select-dismiss', { bubbles: true }));
   cacheTail();
   saveConvScroll();
@@ -7831,6 +7836,7 @@ function clearSelectedThread() {
   closeMsgMenu(false);
   closeRefChoiceMenu(false);
   closeTaskPriorityMenu(false);
+  closeWorkPop();
   if (pinsUI) pinsUI.reset();
   renderConvList();
   renderThread();
@@ -8624,6 +8630,7 @@ function memberHandles() {
 
 function goBackToList() {
   if (pinsUI) pinsUI.closePopover(false);
+  closeWorkPop();
   S.view.mobileChatView = 'list';
   saveView();
   renderTabs();
@@ -9717,20 +9724,23 @@ function closeMsgMenu(restoreFocus) {
 }
 
 // Placeholder response from the agent: avatar, animated status, steps and elapsed time.
-function liveNode(m, ctx) {
+function liveNode(m, ctx, previous) {
   if (!MOD.life) return null;
   const agent = agentById(m.recipient.id) || m.recipient;
   const lctx = { replied: MOD.life.replied(m, ctx.msgs), agentStatus: agent.presence && agent.presence.effective_status,
     staleSec: S.board && S.board.settings ? S.board.settings.progress_stale_sec : undefined };
   const info = MOD.life.live(m, lctx);
-  if (!info) return null;
-  const body = MOD.life.renderLive(m, lctx);
-  return h('div', { class: `msg live is-${info.phase}${info.stale ? ' is-stale' : ''}`, 'data-live-for': m.id },
+  const prevBody = previous && previous.dataset.liveAgent === String(agent.id) && previous.querySelector('.live-status');
+  if (!info) { if (prevBody) MOD.life.syncPopovers?.(prevBody, { hidden: true }); return null; }
+  const body = prevBody || MOD.life.renderLive(m, lctx);
+  if (prevBody) MOD.life.updateLive(prevBody, m, lctx);
+  const row = prevBody ? previous : h('div', { 'data-live-for': m.id, 'data-live-agent': agent.id },
     avatar(agent, 'sm'),
     h('div', { class: 'bubble', 'aria-label': `${agent.display_name} is responding` },
-      h('div', { class: 'msg-head' }, h('strong', { text: agent.display_name }),
-        h('span', { class: 'live-tag', text: info.phase === 'input_required' ? 'waiting for you' : 'live' })),
-      body));
+      h('div', { class: 'msg-head' }, h('strong', { text: agent.display_name }), h('span', { class: 'live-tag' })), body));
+  row.className = `msg live is-${info.phase}${info.stale ? ' is-stale' : ''}`;
+  row.querySelector('.live-tag').textContent = info.phase === 'input_required' ? 'waiting for you' : 'live';
+  return row;
 }
 
 // An image in a posted message: click zooms; where this chat can be written to, a middle-click puts
@@ -10206,6 +10216,7 @@ function renderMessages(opts) {
   const rowMark = rowFocusMark(box);
   const focused = document.activeElement;
   const existing = new Map(Array.from(box.children, node => [node.dataset.msgId, node]));
+  const existingLive = new Map(Array.from(box.children).filter(n => n.dataset.liveFor).map(n => [n.dataset.liveFor, n]));
   if (!S.conv) {
     clear(box);
     hashChips.syncMenu();
@@ -10248,14 +10259,20 @@ function renderMessages(opts) {
   if (S.conv.kind === 'owner_agent' && tail) {
     for (const m of S.msgs) {
       if (m.recipient && m.recipient.kind === 'agent' && m.progress) {
-        const n = liveNode(m, ctx);
+        const n = liveNode(m, ctx, existingLive.get(String(m.id)));
         if (n) nodes.push(n);
       }
     }
   }
   if (all.length) {
     const keep = new Set(nodes);
-    for (const node of Array.from(box.children)) if (!keep.has(node)) node.remove();
+    for (const node of Array.from(box.children)) {
+      if (!keep.has(node)) {
+        const lb = node.dataset?.liveFor && node.querySelector('.live-status');
+        if (lb) MOD.life?.syncPopovers?.(lb, { hidden: true });
+        node.remove();
+      }
+    }
     nodes.forEach((node, index) => {
       const current = box.children[index];
       if (node !== current) box.insertBefore(node, current || null);

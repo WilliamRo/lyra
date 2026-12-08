@@ -6,6 +6,9 @@ import re
 
 from .db import loads
 from .events import ApiError
+from .progress import (
+  clean_bullet_full_text, clean_bullet_summary, enforce_packet_full_text_budget,
+)
 from .registry import WORKING_STATUSES
 
 
@@ -60,8 +63,14 @@ def _normalize_bullets(raw):
     entry = {'text': b['text'][:200], 'status': st}
     if isinstance(b.get('tag'), str) and b['tag']:
       entry['tag'] = b['tag']
+    sm = clean_bullet_summary(b.get('summary'))
+    if isinstance(sm, str):
+      entry['summary'] = sm
+    ft = clean_bullet_full_text(b.get('full_text'), entry['text'])
+    if isinstance(ft, str):
+      entry['full_text'] = ft
     out.append(entry)
-  return out
+  return enforce_packet_full_text_budget(out)
 
 
 class WorkInspectorMixin:

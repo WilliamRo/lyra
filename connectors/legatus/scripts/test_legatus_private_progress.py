@@ -138,9 +138,9 @@ class PrivateProgress(unittest.TestCase):
         self.assertFalse(self.s.steps.filter.opaque)
         self.assertEqual(self.s.steps.packet()['summary'], 'Checking project changes')
         self.assertEqual(self.rows(), [
-          {'state':'done', 'text':'git status --short', 'tag':'git'},
+          {'state':'done', 'text':'git status --short', 'tag':'git', 'summary':'git status'},
           {'state':'active', 'text':'Ran a command'},
-          {'state':'active', 'text':'git diff --stat', 'tag':'git'},
+          {'state':'active', 'text':'git diff --stat', 'tag':'git', 'summary':'git diff'},
         ])
 
   def test_oversized_command_redacts_credentials_on_replay_and_later_steps(self):
@@ -405,3 +405,137 @@ class PrivateProgress(unittest.TestCase):
       update(self.s, 'execute', completed=True, rawInput={'command':'git branch private-name'})
       self.assertEqual(self.rows(), [{'state':'done','text':'Ran a command'}])
     asyncio.run(run())
+
+  def test_multiline_full_text_redacts_secrets_across_lines_and_respects_max_detail(self):
+    script = (
+      'export API_KEY=EnvLineSecret99\n'
+      'echo "step ok"\n'
+      'curl -H "Authorization: Bearer HeaderLineSecret99" \\\n'
+      '  -u CurlLineUser:CurlLinePass \\\n'
+      '  "https://UrlUser99:UrlPass99@example.com/v1?token=QueryLineSecret99&ok=1" \\\n'
+      '  --password ArgLineSecret99\n'
+      'echo HeaderLineSecret99 CurlLinePass ArgLineSecret99'
+    )
+    update(self.s, 'execute', 'multi', rawInput={'command': script})
+    row = self.rows()[-1]
+    self.assertIn('full_text', row)
+    self.assertIn('\n', row['full_text'])
+    self.assertNotIn('\n', row['text'])
+    self.assertTrue(row['text'].endswith('…'))
+    self.assertLessEqual(len(row['text']), 200)
+    secrets = ('EnvLineSecret99', 'HeaderLineSecret99', 'CurlLineUser', 'CurlLinePass',
+               'UrlUser99', 'UrlPass99', 'QueryLineSecret99', 'ArgLineSecret99')
+    for secret in secrets:
+      self.assertNotIn(secret, row['text'])
+      self.assertNotIn(secret, row['full_text'])
+      self.assertNotIn(secret, self.s.steps.find('multi').detail)
+    self.assertIn('https://example.com/v1?ok=1', row['full_text'])
+
+    # Secret revealed LATER in the turn retroactively redacts cached detail & replayed full_text.
+    self.setUp()
+    early = 'echo "line one SharedLateSecret"\necho "line two"'
+    update(self.s, 'execute', 'early', rawInput={'command': early})
+    self.assertIn('SharedLateSecret', self.rows()[-1]['full_text'])
+    update(self.s, 'execute', 'reveal', rawInput={'command': 'curl --token=SharedLateSecret https://example.com'})
+    replayed = self.rows()[0]
+    self.assertNotIn('SharedLateSecret', replayed['text'])
+    self.assertNotIn('SharedLateSecret', replayed['full_text'])
+    self.assertNotIn('SharedLateSecret', self.s.steps.find('early').detail)
+    self.assertIn('\n', replayed['full_text'])
+
+    # Oversized multiline command (> MAX_DETAIL = 16_384) still fails locally with no full_text and harvests secrets.
+    self.setUp()
+    oversized = 'export TOP_TOKEN=OversizedMultiSecret\n' + ('echo ' + 'a' * 100 + '\n') * 170
+    self.assertGreater(len(oversized), private_progress.MAX_DETAIL)
+    update(self.s, 'execute', 'big', rawInput={'command': oversized})
+    big_row = self.rows()[-1]
+    self.assertEqual(big_row, {'state': 'active', 'text': 'Ran a command'})
+    self.assertNotIn('full_text', big_row)
+    update(self.s, 'execute', 'leak', rawInput={'command': 'echo OversizedMultiSecret'})
+    self.assertNotIn('OversizedMultiSecret', str(self.rows()))
+
+  def test_rich_summary_priorities_codex_fallbacks_scrubbing_and_merge_isolation(self):
+    self.s.text.header_tag = 'synthetic-summary-session-tag'
+    # 1. Tier 1: AGY toolSummary / Claude description / meaningful non-generic title (ignoring generic/path titles).
+    update(self.s, 'execute', 'agy', rawInput={
+      'command': 'python3 -c "print(1)"', 'toolSummary': 'Inspect parser behavior',
+    })
+    update(self.s, 'execute', 'claude', rawInput={
+      'command': 'pytest server/tests/test_a.py', 'description': 'Run server unit suite',
+    })
+    update(self.s, 'read', 't_ok', title='Read release manifest', rawInput={'path': '/tmp/manifest.json'})
+    update(self.s, 'read', 't_gen', title='Read a file', rawInput={'path': '/tmp/plain.txt'})
+    update(self.s, 'read', 't_path', title='/tmp/just_path.py', rawInput={'path': '/tmp/just_path.py'})
+
+    # 2. Tier 2: Codex-like execute/search commands without native description use semantic fallback;
+    #    pure scripts/echo without intent omit summary (Tier 3) for frontend fallback.
+    update(self.s, 'execute', 'pyt', rawInput={'command': 'pytest server/tests/test_server.py::TestCls::test_one'})
+    update(self.s, 'execute', 'uni', rawInput={'command': 'python3.11 -m unittest test_progress_audience test_work_inspector'})
+    update(self.s, 'execute', 'grp', rawInput={'command': 'cd /repo && rg -n "clean_bullet" server/lyra_server/progress.py'})
+    update(self.s, 'execute', 'catf', rawInput={'command': 'sed -n "1,20p" server/lyra_server/web.py'})
+    update(self.s, 'execute', 'rawp', rawInput={'command': 'python3 -c "print(42)"'})
+    update(self.s, 'search', 'loc', rawInput={'pattern': 'SummaryMode', 'path': '/code/static'})
+
+    rows = self.rows()
+    by_text = {r['text']: r for r in rows}
+    self.assertEqual(by_text['python3 -c "print(1)"'].get('summary'), 'Inspect parser behavior')
+    self.assertEqual(by_text['pytest server/tests/test_a.py'].get('summary'), 'Run server unit suite')
+    self.assertEqual(by_text['/tmp/manifest.json'].get('summary'), 'Read release manifest')
+    self.assertNotIn('summary', by_text['/tmp/plain.txt'])
+    self.assertNotIn('summary', by_text['/tmp/just_path.py'])
+    self.assertEqual(by_text['pytest server/tests/test_server.py::TestCls::test_one'].get('summary'),
+                     'pytest test_server.py::test_one')
+    self.assertEqual(by_text['python3.11 -m unittest test_progress_audience test_work_inspector'].get('summary'),
+                     'unittest test_progress_audience, test_work_inspector')
+    self.assertEqual(by_text['cd /repo && rg -n "clean_bullet" server/lyra_server/progress.py'].get('summary'),
+                     'Search clean_bullet in progress.py')
+    self.assertEqual(by_text['sed -n "1,20p" server/lyra_server/web.py'].get('summary'), 'Read web.py')
+    self.assertNotIn('summary', by_text['python3 -c "print(42)"'])
+    self.assertEqual(by_text['SummaryMode — /code/static'].get('summary'), 'Search SummaryMode in static')
+
+    # 3. Distinct intents do NOT merge in append_bullet, while identical intents still collapse with x2;
+    #    secrets inside intent/toolSummary are redacted immediately and retroactively; >120 chars clips with '…'.
+    self.setUp()
+    self.s.text.header_tag = 'synthetic-summary-session-tag'
+    update(self.s, 'execute', 'd1', completed=True, rawInput={
+      'command': 'python3 -c "a"', 'toolSummary': 'Intent Alpha',
+    })
+    update(self.s, 'read', 't_raw', title='RAW_TITLE', rawInput={'path': '/tmp/raw.txt'})
+    update(self.s, 'read', 't_pipe', title='PRIVATE_TITLE | read', rawInput={'path': '/tmp/pipe.txt'})
+    update(self.s, 'execute', 'd2', completed=True, rawInput={
+      'command': 'python3 -c "a"', 'toolSummary': 'Intent Beta',
+    })
+    update(self.s, 'execute', 'd3', completed=True, rawInput={
+      'command': 'python3 -c "a"', 'toolSummary': 'Intent Beta',
+    })
+    update(self.s, 'execute', 'd4', rawInput={
+      'command': 'git status',
+      'toolSummary': 'Check https://user:IntentUrlPW@api.example/v1 ' + self.s.text.header_tag + ' ' + 'w' * 120,
+    })
+    update(self.s, 'execute', 'late_i', rawInput={
+      'command': 'echo step', 'toolSummary': 'Verify LateIntentSecret99 token',
+    })
+    self.assertIn('LateIntentSecret99', self.rows()[-1].get('summary', ''))
+    update(self.s, 'execute', 'reveal_i', rawInput={
+      'command': 'curl --token LateIntentSecret99 https://example.com',
+    })
+    rows2 = self.rows()
+    by_text2 = {r['text']: r for r in rows2}
+    self.assertNotIn('summary', by_text2['/tmp/raw.txt'])
+    self.assertNotIn('summary', by_text2['/tmp/pipe.txt'])
+    self.assertEqual(rows2[0]['summary'], 'Intent Alpha')
+    self.assertEqual(rows2[3]['text'], 'python3 -c "a" ×2')
+    self.assertEqual(rows2[3]['summary'], 'Intent Beta')
+    self.assertLessEqual(len(rows2[4]['summary']), 120)
+    self.assertTrue(rows2[4]['summary'].endswith('…'))
+    for secret in ('IntentUrlPW', 'LateIntentSecret99', self.s.text.header_tag):
+      self.assertNotIn(secret, str(rows2))
+
+    # 4. Rich owner-only intent MUST NOT promote into top-level packet['summary'] (non-Owner visible).
+    self.setUp()
+    update(self.s, 'execute', 'hdr', rawInput={
+      'command': 'git status --short', 'toolSummary': 'Verify release notes',
+    })
+    pkt_hdr = self.s.steps.packet(tagged=True)
+    self.assertEqual(pkt_hdr['summary'], 'Working')
+    self.assertEqual(pkt_hdr['bullets'][0]['summary'], 'Verify release notes')

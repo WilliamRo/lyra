@@ -2,6 +2,7 @@
 # messaging.py: Conversations, messages, reactions, and the delivery queue.
 # =============================================================================
 
+import hashlib
 import json
 import math
 import re
@@ -17,7 +18,10 @@ from .guests import (
   GUEST_CHATS, GUEST_CONVS, can_see_person, guest_chat_allowed,
   guest_conv_allowed, human_dm_peer_status, is_active_human,
 )
-from .progress import GRANTED_CHATS, audience, coarse_progress
+from .progress import (
+  GRANTED_CHATS, audience, clean_bullet_full_text, clean_bullet_summary,
+  coarse_progress, enforce_packet_full_text_budget, strip_owner_bullet_fields,
+)
 from .pins import MAX_PINS_PER_CONVERSATION
 from .message_dumps import GROUP_DUMP_HINT, contains_group_dump
 from .registry import HANDLE_RE, is_senator, progress_left_over
@@ -258,10 +262,19 @@ class MessagingMixin:
   def _init_messaging(self):
     self.delivery_cv = threading.Condition()
     self._progress_emit_at = {}
+    self._progress_emit_state = {}
 
   def delivery_cv_notify(self):
     with self.delivery_cv:
       self.delivery_cv.notify_all()
+
+  @staticmethod
+  def _progress_digest(phase, summary, bullets):
+    return hashlib.sha256(dumps([phase, summary, bullets]).encode('utf-8')).digest()
+
+  def _clear_progress_emit_cache(self, key):
+    self._progress_emit_state.pop(key, None)
+    self._progress_emit_at.pop(key, None)
 
   # --- conversations -------------------------------------------------------
 
@@ -934,6 +947,7 @@ class MessagingMixin:
       self.events.append(c, 'message_progress', id=row[0], message_id=row[0], conversation_id=conv_id,
                          recipient_id=pid, phase='done', summary=None, bullets=None, updated_at=now,
                          **cmeta)
+      self._clear_progress_emit_cache((row[0], pid))
     active = c.execute(
       f"""SELECT p.message_id FROM message_progress p JOIN messages m ON m.id=p.message_id
           WHERE m.conversation_id=? AND m.comment_thread_id IS ? AND m.recipient_id=? AND p.phase!='done'
@@ -946,6 +960,7 @@ class MessagingMixin:
       self.events.append(c, 'message_progress', id=row[0], message_id=row[0], conversation_id=conv_id,
                          recipient_id=pid, phase='done', summary=None, bullets=None, updated_at=now,
                          **cmeta)
+      self._clear_progress_emit_cache(row[0])
     c.execute(
       "UPDATE owner_work_detail SET owner_progress_message_id=NULL, owner_progress_phase=NULL, "
       "owner_progress_summary=NULL, owner_progress_bullets=NULL, owner_progress_updated_at=NULL "
@@ -974,7 +989,20 @@ class MessagingMixin:
           if not isinstance(b['tag'], str) or not PROGRESS_TAG_RE.fullmatch(b['tag']):
             raise ApiError(422, 'bad_progress', 'invalid progress tag')
           bullet['tag'] = b['tag']
+        if 'summary' in b and b['summary'] is not None:
+          sm = clean_bullet_summary(b['summary'])
+          if sm is False:
+            raise ApiError(422, 'bad_progress', 'invalid progress summary')
+          if sm is not None:
+            bullet['summary'] = sm
+        if 'full_text' in b and b['full_text'] is not None:
+          ft = clean_bullet_full_text(b['full_text'], bullet['text'])
+          if ft is False:
+            raise ApiError(422, 'bad_progress', 'invalid progress full_text')
+          if ft is not None:
+            bullet['full_text'] = ft
         cleaned.append(bullet)
+      enforce_packet_full_text_budget(cleaned)
       bullets = cleaned
     return summary, bullets
 
@@ -1050,12 +1078,12 @@ class MessagingMixin:
         if not c.execute('SELECT 1 FROM message_deliveries WHERE message_id=? AND recipient_id=?',
                          (mid, actor['id'])).fetchone():
           raise ApiError(403, 'not_recipient', 'only the recipient can update progress')
-        prev = c.execute('SELECT phase, summary FROM delivery_progress WHERE message_id=? AND recipient_id=?',
+        prev = c.execute('SELECT phase, summary, bullets FROM delivery_progress WHERE message_id=? AND recipient_id=?',
                          (mid, actor['id'])).fetchone()
       else:
         if m['recipient_id'] != actor['id']:
           raise ApiError(403, 'not_recipient', 'only the recipient can update progress')
-        prev = c.execute('SELECT phase, summary FROM message_progress WHERE message_id=?', (mid,)).fetchone()
+        prev = c.execute('SELECT phase, summary, bullets FROM message_progress WHERE message_id=?', (mid,)).fetchone()
       visibility = audience(c, m['conversation_id'], m['sender_kind'])
       raw_summary, raw_bullets = summary, bullets
       if visibility == 'coarse':
@@ -1076,30 +1104,36 @@ class MessagingMixin:
             (m['conversation_id'], mid, m['comment_thread_id'], mid, actor['id'])).fetchone():
           return {'ok': True, 'progress': None, 'progress_audience': visibility}
       cmeta = self._comment_ev_meta(c, m['comment_thread_id'])
+      throttle_key = (mid, actor['id']) if has_deliv_tbl else mid
+      last_emit = self._progress_emit_at.get(throttle_key, 0.0)
+      cur_digest = self._progress_digest(phase, summary, bullets)
+      db_same = (
+        prev is not None
+        and prev['phase'] == phase
+        and prev['summary'] == summary
+        and loads(prev['bullets']) == bullets
+      )
+      emitted_same = (throttle_key not in self._progress_emit_state) or (self._progress_emit_state[throttle_key] == cur_digest)
+      unchanged = db_same and emitted_same
+      should_emit = (not unchanged) and (prev is None or prev['phase'] != phase or break_in_transition or (now - last_emit) >= 2.0)
       if has_deliv_tbl:
         c.execute("""INSERT INTO delivery_progress VALUES (?,?,?,?,?,?) ON CONFLICT(message_id, recipient_id) DO UPDATE SET
             phase=excluded.phase, summary=excluded.summary, bullets=excluded.bullets, updated_at=excluded.updated_at""",
                   (mid, actor['id'], phase, summary, dumps(bullets) if bullets is not None else None, now))
-        throttle_key = (mid, actor['id'])
-        last_emit = self._progress_emit_at.get(throttle_key, 0.0)
-        if prev is None or prev['phase'] != phase or break_in_transition or (now - last_emit) >= 2.0:
-          self.events.append(c, 'message_progress', id=mid, message_id=mid, conversation_id=m['conversation_id'],
-                             recipient_id=actor['id'], phase=phase, summary=summary, bullets=bullets, updated_at=now,
-                             **cmeta)
-          self._progress_emit_at[throttle_key] = now
-          emit = True
       else:
         c.execute("""INSERT INTO message_progress VALUES (?,?,?,?,?) ON CONFLICT(message_id) DO UPDATE SET
             phase=excluded.phase, summary=excluded.summary, bullets=excluded.bullets, updated_at=excluded.updated_at""",
                   (mid, phase, summary, dumps(bullets) if bullets is not None else None, now))
-        last_emit = self._progress_emit_at.get(mid, 0.0)
-        if prev is None or prev['phase'] != phase or break_in_transition or (now - last_emit) >= 2.0:
-          self.events.append(c, 'message_progress', id=mid, message_id=mid, conversation_id=m['conversation_id'],
-                             recipient_id=actor['id'], phase=phase, summary=summary, bullets=bullets, updated_at=now,
-                             **cmeta)
-          self._progress_emit_at[mid] = now
-          emit = True
+      if should_emit:
+        self.events.append(c, 'message_progress', id=mid, message_id=mid, conversation_id=m['conversation_id'],
+                           recipient_id=actor['id'], phase=phase, summary=summary, bullets=bullets, updated_at=now,
+                           **cmeta)
+        if phase != 'done':
+          self._progress_emit_at[throttle_key] = now
+          self._progress_emit_state[throttle_key] = cur_digest
+        emit = True
       if phase == 'done':
+        self._clear_progress_emit_cache(throttle_key)
         c.execute(
           'UPDATE owner_work_detail SET owner_progress_message_id=NULL, owner_progress_phase=NULL, '
           'owner_progress_summary=NULL, owner_progress_bullets=NULL, owner_progress_updated_at=NULL '
@@ -1434,6 +1468,7 @@ class MessagingMixin:
                          conversation_id=r['conversation_id'], recipient_id=pid,
                          phase='done', summary=None, bullets=None, updated_at=now,
                          **self._comment_ev_meta(c, r['comment_thread_id']))
+      self._clear_progress_emit_cache(r['message_id'])
     drows = c.execute("""
       SELECT dp.message_id, m.conversation_id, m.comment_thread_id FROM delivery_progress dp
       JOIN messages m ON m.id = dp.message_id
@@ -1446,6 +1481,7 @@ class MessagingMixin:
                          conversation_id=r['conversation_id'], recipient_id=pid,
                          phase='done', summary=None, bullets=None, updated_at=now,
                          **self._comment_ev_meta(c, r['comment_thread_id']))
+      self._clear_progress_emit_cache((r['message_id'], pid))
     closed_mids = [r['message_id'] for r in rows] + [r['message_id'] for r in drows]
     if closed_mids:
       marks = ','.join('?' for _ in closed_mids)
@@ -1509,6 +1545,8 @@ class MessagingMixin:
       if rows[mid]['sender_kind'] not in ('owner', 'agent') or (
           rows[mid]['conversation_id'] in shared and not viewer_is_owner):
         summary, bullets = coarse_progress(r['phase'], bullets)
+      elif not viewer_is_owner and isinstance(bullets, list):
+        bullets = strip_owner_bullet_fields(bullets)
       out[mid] = {'phase': r['phase'], 'summary': summary, 'bullets': bullets,
                   'updated_at': r['updated_at'], 'stale': bool(now - ref > stale_sec)}
     return out
@@ -2851,6 +2889,7 @@ class MessagingMixin:
       self.events.append(c, 'message_progress', id=r['message_id'], message_id=r['message_id'],
                          conversation_id=r['conversation_id'], recipient_id=r['recipient_id'],
                          phase='done', summary=None, bullets=None, updated_at=now)
+      self._clear_progress_emit_cache(r['message_id'])
     drows = c.execute("""
       SELECT dp.message_id, dp.recipient_id, m.conversation_id
       FROM delivery_progress dp
@@ -2870,6 +2909,7 @@ class MessagingMixin:
       self.events.append(c, 'message_progress', id=r['message_id'], message_id=r['message_id'],
                          conversation_id=r['conversation_id'], recipient_id=r['recipient_id'],
                          phase='done', summary=None, bullets=None, updated_at=now)
+      self._clear_progress_emit_cache((r['message_id'], r['recipient_id']))
     return len(rows) + len(drows)
 
   def waiting_counts(self, pid):

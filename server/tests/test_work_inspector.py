@@ -331,3 +331,44 @@ class WorkInspectorTests(ServerCase):
     self.assertIsNotNone(idle['idle_since'])
     self.assertIsNotNone(idle['last_conversation'])
     self.assertEqual(idle['last_conversation']['kind'], 'task')
+
+    # 6. Work Inspector preserves full_text + summary with 120/2000/8000 limits across now.progress, now.owner_progress, and external_work.
+    m_ft = self.api(owner, 'POST', 'messages', {'to': worker.pid, 'body': 'Check inspector full_text'})['message']['id']
+    l_ft = self.claim(worker)
+    self.api(worker, 'POST', f"deliveries/{l_ft['lease_id']}/delivered")
+    self.checkin(worker, active_message_id=m_ft, status={'busy': True, 'activity': {'state': 'busy', 'turn_started_at': self.clock()}})
+    op_bullets = [
+      {'tag': 'bash', 'state': 'done', 'text': f'd{i} ' + 'k' * 190, 'summary': f'Step d{i}', 'full_text': f'd{i}\n' + 'k' * 1850}
+      for i in range(5)
+    ] + [
+      {'tag': 'bash', 'state': 'active', 'text': 'a0 ' + 'z' * 190, 'summary': 'Run final step', 'full_text': 'a0\n' + 'z' * 2200},
+    ]
+    self.api(worker, 'PUT', f'messages/{m_ft}/progress', {
+      'phase': 'working',
+      'summary': 'Inspecting multiline commands',
+      'bullets': op_bullets,
+      'owner_progress': {'summary': 'Owner multiline commands', 'bullets': op_bullets},
+    })
+    wi_ft = self.api(owner, 'GET', f'admin/principals/{worker.pid}/work')
+    for src in (wi_ft['now']['progress']['bullets'], wi_ft['now']['owner_progress']['bullets']):
+      self.assertLessEqual(sum(len(b.get('full_text', '')) for b in src), 8000)
+      self.assertLessEqual(len(src[-1]['full_text']), 2000)
+      self.assertTrue(src[-1]['full_text'].endswith('…'))
+      self.assertEqual(src[-1]['summary'], 'Run final step')
+      self.assertNotIn('full_text', src[0])
+
+    self.api(worker, 'POST', f'messages/{m_ft}/reply', {'body': 'Done ft'})
+    self.clock.advance(2)
+    self.checkin(
+      worker,
+      active_message_id=None,
+      status={'busy': True, 'activity': {'state': 'busy', 'turn_started_at': self.clock()}},
+      owner_activity={'kind': 'local_turn', 'summary': 'Local shell', 'bullets': op_bullets, 'since': self.clock()},
+    )
+    wi_ext = self.api(owner, 'GET', f'admin/principals/{worker.pid}/work')
+    ext_bul = wi_ext['external_work']['bullets']
+    self.assertLessEqual(sum(len(b.get('full_text', '')) for b in ext_bul), 8000)
+    self.assertLessEqual(len(ext_bul[-1]['full_text']), 2000)
+    self.assertEqual(ext_bul[-1]['summary'], 'Run final step')
+    self.assertIn('\n', ext_bul[-1]['full_text'])
+    self.assertNotIn('full_text', ext_bul[0])

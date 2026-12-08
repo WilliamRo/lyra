@@ -1009,6 +1009,30 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
                 self.assertIn("edit", LOCAL_ACTIVITY_TAGS)
                 self.assertNotIn("tag", oa["bullets"][1])
                 self.assertNotIn(str(self.root), json.dumps(oa))
+
+                # 3. owner_activity.bullets supports redacted full_text with 2000/8000 caps & secret parity.
+                many_bullets = [
+                    {"text": f"echo act-{i} " + "k" * 1850, "status": "done", "tag": "bash"}
+                    for i in range(5)
+                ] + [
+                    {"text": "short single line", "full_text": "short\n--token=HiddenActivitySecret\nline", "status": "active", "tag": "bash"},
+                    {"text": "echo overflow " + "w" * 2400, "status": "active", "tag": "bash"},
+                ]
+                w_on.adapter.local_activity = lambda: {
+                    "kind": "local_turn",
+                    "summary": "Running local batch",
+                    "bullets": many_bullets,
+                    "since": self.clock(),
+                }
+                oa_ft = w_on.presence(True, False)["owner_activity"]
+                self.assertNotIn("HiddenActivitySecret", json.dumps(oa_ft))
+                self.assertTrue(oa_ft["bullets"][-1]["text"].endswith("…"))
+                self.assertLessEqual(len(oa_ft["bullets"][-1]["full_text"]), 2000)
+                self.assertTrue(oa_ft["bullets"][-1]["full_text"].endswith("…"))
+                self.assertIn("\n", oa_ft["bullets"][-2]["full_text"])
+                total_oa_ft = sum(len(b.get("full_text", "")) for b in oa_ft["bullets"])
+                self.assertLessEqual(total_oa_ft, 8000)
+                self.assertNotIn("full_text", oa_ft["bullets"][0])
             finally:
                 await w_on.adapter.close()
                 await w_on.disconnect()

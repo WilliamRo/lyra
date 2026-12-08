@@ -1,8 +1,9 @@
 """Visibility changes after a delivery was claimed must apply to writes and history."""
 
 import json
+import urllib.error
 
-from lyra_server.progress import coarse_progress
+from lyra_server.progress import coarse_progress, strip_owner_bullet_fields
 from test_server import Client, PASSWORD, ServerCase
 
 
@@ -69,12 +70,24 @@ class ProgressAudienceTests(ServerCase):
     self.assertEqual((peer_legacy['summary'], peer_legacy['bullets']), ('Working', coarse))
     self.assertNotIn('progress', self.api(guest, 'GET', path)['messages'][-1])
 
-    # Subsequent PUT /progress on an owner turn stays 'private' for host, rich in Owner SSE, ZERO in Guest SSE.
+    # Repeated identical PUT /progress refreshes updated_at without duplicating message_progress events;
+    # changing content stays 'private' for host, rich in Owner SSE, ZERO in Guest SSE.
+    prev_ts = self.app.db.one('SELECT updated_at FROM delivery_progress WHERE message_id=?', (mid,))[0]
+    before_dup_ev = self.app.events.latest_id()
+    self.clock.advance(3)
+    self.api(worker, 'PUT', route, packet)
+    self.assertGreater(self.app.db.one('SELECT updated_at FROM delivery_progress WHERE message_id=?', (mid,))[0], prev_ts)
+    self.assertEqual([e for e in self.app.events.since(before_dup_ev) if e['type'] == 'message_progress'], [])
+
     before_ev = self.app.events.latest_id()
     self.clock.advance(3)
-    reply = self.api(worker, 'PUT', route, packet)
+    packet_v2 = {
+      'phase': 'working', 'summary': 'private summary v2',
+      'bullets': [{'tag': 'private-tool', 'state': 'active', 'text': 'private detail', 'full_text': 'private\ndetail full'}],
+    }
+    reply = self.api(worker, 'PUT', route, packet_v2)
     self.assertEqual((reply['progress_audience'], reply['progress']['summary'], reply['progress']['bullets']),
-                     ('private', 'private summary', packet['bullets']))
+                     ('private', 'private summary v2', packet_v2['bullets']))
     prog_evs = [e for e in self.app.events.since(before_ev) if e['type'] == 'message_progress']
     self.assertEqual(len(prog_evs), 1)
     self.assertFalse(self.app.guest_event_visible(guest_row, prog_evs[0]))
@@ -93,6 +106,7 @@ class ProgressAudienceTests(ServerCase):
     self.assertNotIn('message_progress', joined_guest_sse)
     self.assertNotIn('private summary', joined_guest_sse)
     self.assertNotIn('private detail', joined_guest_sse)
+    self.assertNotIn('full_text', joined_guest_sse)
 
     # Comment threads on guest-shared tasks follow the same strict viewer isolation.
     thread_res = self.api(owner, 'POST', f'messages/{mid}/comments', {
@@ -130,3 +144,124 @@ class ProgressAudienceTests(ServerCase):
     self.assertEqual(self.api(owner, 'GET', path)['messages'][-1]['progress']['bullets'], coarse)
     self.assertEqual(coarse_progress('working', packet['bullets']), ('Working', coarse))
     send_claim(owner, path, 'private')
+
+  def test_full_text_validation_budget_and_non_owner_isolation(self):
+    owner = self.owner()
+    worker, peer = (self.agent(owner, name) for name in ('ft-worker', 'ft-peer'))
+    priv_proj = self.api(owner, 'POST', 'projects', {'name': 'FTPriv', 'member_ids': [worker.pid, peer.pid]})['project']
+    priv_task = self.api(owner, 'POST', f"projects/{priv_proj['id']}/tasks",
+                         {'title': 'FTTask', 'assignee_ids': [worker.pid, peer.pid]})['task']
+    priv_path = f"conversations/{priv_task['conversation_id']}/messages"
+    mid = self.api(owner, 'POST', priv_path, {'body': '@ft-worker inspect'})['message']['id']
+    c1 = self.claim(worker)
+    self.api(worker, 'POST', f"deliveries/{c1['lease_id']}/delivered")
+
+    # 1. Invalid non-string full_text or summary -> 422; omitted / None / empty / control-only / equal-to-text -> omitted;
+    #    summary normalized single-line & clipped at 120 with '…'; full_text >2000 clipped with '…'; >8000 packet total capped.
+    self.api(worker, 'PUT', f'messages/{mid}/progress', {
+      'phase': 'working',
+      'bullets': [{'state': 'active', 'text': 'cmd', 'full_text': 123}],
+    }, 422)
+    self.api(worker, 'PUT', f'messages/{mid}/progress', {
+      'phase': 'working',
+      'bullets': [{'state': 'active', 'text': 'cmd', 'full_text': ['bad']}],
+    }, 422)
+    self.api(worker, 'PUT', f'messages/{mid}/progress', {
+      'phase': 'working',
+      'bullets': [{'state': 'active', 'text': 'cmd', 'summary': 123}],
+    }, 422)
+
+    long_script = 'echo\t1\x00\x07\x1b\x7f\n' + 'x' * 2200
+    long_summary = 'Verify\r\n\tbuild\x07 ' + 's' * 130
+    bullets_in = [
+      {'tag': 'bash', 'state': 'done', 'text': 'step0 ' + 'a' * 190 + '…', 'full_text': 'step0 ' + 'a' * 1850,
+       'summary': 'Check\tfirst\nstep'},
+      {'tag': 'bash', 'state': 'done', 'text': 'step1 ' + 'b' * 190 + '…', 'full_text': 'step1 ' + 'b' * 1850},
+      {'tag': 'bash', 'state': 'done', 'text': 'step2 ' + 'c' * 190 + '…', 'full_text': 'step2 ' + 'c' * 1850},
+      {'tag': 'bash', 'state': 'done', 'text': 'step3 ' + 'd' * 190 + '…', 'full_text': 'step3 ' + 'd' * 1850},
+      {'tag': 'bash', 'state': 'active', 'text': 'step4', 'full_text': long_script, 'summary': long_summary},
+      {'tag': 'git', 'state': 'done', 'text': 'git status', 'full_text': 'git status', 'summary': '\x00\x07 \n\t'},
+      {'tag': 'git', 'state': 'done', 'text': 'git diff', 'full_text': '\x00\x07   \n', 'summary': None},
+      {'tag': 'read', 'state': 'done', 'text': 'README.md', 'full_text': None},
+    ]
+    before_ev = self.app.events.latest_id()
+    res = self.api(worker, 'PUT', f'messages/{mid}/progress', {
+      'phase': 'working', 'summary': 'Running steps', 'bullets': bullets_in,
+    })
+    saved = res['progress']['bullets']
+    self.assertLessEqual(len(saved[4]['full_text']), 2000)
+    self.assertTrue(saved[4]['full_text'].endswith('…'))
+    self.assertIn('\n', saved[4]['full_text'])
+    self.assertIn('\t', saved[4]['full_text'])
+    for bad in ('\x00', '\x07', '\x1b', '\x7f'):
+      self.assertNotIn(bad, saved[4]['full_text'])
+    self.assertEqual(saved[0]['summary'], 'Check first step')
+    self.assertLessEqual(len(saved[4]['summary']), 120)
+    self.assertTrue(saved[4]['summary'].endswith('…'))
+    self.assertNotIn('\n', saved[4]['summary'])
+    self.assertNotIn('summary', saved[5])
+    self.assertNotIn('summary', saved[6])
+    total_ft = sum(len(b.get('full_text', '')) for b in saved)
+    self.assertLessEqual(total_ft, 8000)
+    self.assertIn('full_text', saved[4])
+    self.assertIn('full_text', saved[3])
+    self.assertNotIn('full_text', saved[0])
+    self.assertNotIn('full_text', saved[5])
+    self.assertNotIn('full_text', saved[6])
+    self.assertNotIn('full_text', saved[7])
+
+    # 2. Owner GET + SSE include summary + full_text; Peer GET + coarse_progress + strip_owner_bullet_fields strip BOTH;
+    #    agents cannot subscribe to BROWSER /api/v1/events (401).
+    owner_buls = self.api(owner, 'GET', priv_path)['messages'][-1]['progress']['bullets']
+    peer_buls = self.api(peer, 'GET', priv_path)['messages'][-1]['progress']['bullets']
+    self.assertIn('full_text', owner_buls[4])
+    self.assertIn('summary', owner_buls[4])
+    self.assertTrue(all('full_text' not in b and 'summary' not in b for b in peer_buls))
+
+    with self.assertRaises(urllib.error.HTTPError) as exc:
+      peer.opener.open(self.base + f'/api/v1/events?last={before_ev}&resume=2', timeout=5)
+    self.assertEqual(exc.exception.code, 401)
+    stripped_buls = strip_owner_bullet_fields(owner_buls)
+    self.assertTrue(all('full_text' not in b and 'summary' not in b for b in stripped_buls))
+
+    with owner.opener.open(self.base + f'/api/v1/events?last={before_ev}&resume=2', timeout=5) as ostream:
+      owner_sse = []
+      for _ in range(40):
+        line = ostream.readline().decode('utf-8', 'replace')
+        if not line or 'event: replay_end' in line:
+          break
+        owner_sse.append(line)
+    joined_owner_sse = ''.join(owner_sse)
+    self.assertIn('full_text', joined_owner_sse)
+    self.assertIn('Check first step', joined_owner_sse)
+
+    # 3. coarse_progress strips both summary and full_text too.
+    _, coarse_out = coarse_progress('working', saved)
+    self.assertTrue(all('full_text' not in b and 'summary' not in b for b in coarse_out))
+
+    # 4. End-to-end provider event -> Server progress: owner-only intent never leaks into top-level summary or Peer view.
+    from pathlib import Path
+    import sys
+    leg_dir = str(Path(__file__).resolve().parents[2] / 'connectors' / 'legatus' / 'scripts')
+    if leg_dir not in sys.path:
+      sys.path.insert(0, leg_dir)
+    from legatuslib.events import Summary, normalize
+
+    summ = Summary(audience='private', tagged=True)
+    for ev in normalize({'sessionUpdate': 'tool_call', 'toolCallId': 'p1', 'kind': 'execute',
+                         'rawInput': {'command': 'git status --short', 'description': 'Verify release notes'}},
+                        Path.cwd(), steps=summ.steps):
+      summ.consume(ev)
+    pkt = summ.steps.packet(tagged=True)
+    self.assertEqual(pkt['summary'], 'Working')
+    self.assertEqual(pkt['bullets'][0]['summary'], 'Verify release notes')
+    mid2 = self.api(owner, 'POST', priv_path, {'body': '@ft-worker e2e event'})['message']['id']
+    c2 = self.claim(worker)
+    self.api(worker, 'POST', f"deliveries/{c2['lease_id']}/delivered")
+    self.api(worker, 'PUT', f'messages/{mid2}/progress', pkt)
+    owner_prog2 = self.api(owner, 'GET', priv_path)['messages'][-1]['progress']
+    peer_prog2 = self.api(peer, 'GET', priv_path)['messages'][-1]['progress']
+    self.assertEqual(owner_prog2['summary'], 'Working')
+    self.assertEqual(owner_prog2['bullets'][0]['summary'], 'Verify release notes')
+    self.assertEqual(peer_prog2['summary'], 'Working')
+    self.assertNotIn('Verify release notes', json.dumps(peer_prog2))

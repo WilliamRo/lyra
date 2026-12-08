@@ -21,6 +21,9 @@ from .attachments import image_type
 from .compaction import CompactionMixin, valid_percentage
 from .db import dumps, loads
 from .events import ApiError
+from .progress import (
+  clean_bullet_full_text, clean_bullet_summary, enforce_packet_full_text_budget,
+)
 
 log = logging.getLogger(__name__)
 
@@ -1679,8 +1682,14 @@ class RegistryMixin(CompactionMixin):
       tag = item.get('tag')
       if isinstance(tag, str) and re.fullmatch(r'[A-Za-z0-9._+-]{1,32}', tag):
         entry['tag'] = tag
+      sm = clean_bullet_summary(item.get('summary'))
+      if isinstance(sm, str):
+        entry['summary'] = sm
+      ft = clean_bullet_full_text(item.get('full_text'), txt)
+      if isinstance(ft, str):
+        entry['full_text'] = ft
       out.append(entry)
-    return out
+    return enforce_packet_full_text_budget(out)
 
   @staticmethod
   def _verify_delivered_msg_ids(c, pid, raw_ids):

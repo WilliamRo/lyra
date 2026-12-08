@@ -34,7 +34,10 @@ from .watchdog import (
     DEFAULT_TRIAGE_AFTER_SECONDS, DEFAULT_TRIAGE_TIMEOUT_SECONDS, MAX_TRIAGES_PER_TURN,
     WatchdogCoordinator, is_triage_message, run_triage, should_enable_triage,
 )
-from .worksteps import PurposeFilter, TOOL_KINDS
+from .worksteps import (
+    MAX_BULLET_FULL_TEXT, MAX_BULLET_SUMMARY, PurposeFilter, TOOL_KINDS,
+    apply_full_text_budget,
+)
 from .host_metrics import (
     SHARED_CACHE, attach as attach_host_metrics, host_name as local_host_name,
     should_refresh as should_refresh_metrics,
@@ -1390,14 +1393,22 @@ class Session:
             self._local_activity_since = None
             return None
 
-        def _clean_local(raw, limit):
+        def _clean_local(raw, limit, *, keep_newlines=False):
             if not isinstance(raw, str) or not raw.strip():
                 return None
-            scrubbed = private_progress.scrub(raw, purpose)
+            scrubbed = private_progress.scrub(raw, purpose, keep_newlines=keep_newlines)
             if not scrubbed:
                 return None
             cleaned = purpose.redact_cleaned(self.summary.text.clean(scrubbed)).strip()
-            return cleaned[:limit] if cleaned else None
+            if not cleaned:
+                return None
+            if keep_newlines:
+                if len(cleaned) > limit:
+                    return (cleaned[:limit - 1].rstrip() + '…') if limit >= 1 else ''
+                return cleaned
+            if len(cleaned) > limit:
+                return cleaned[:limit - 1].rstrip() + '…' if limit >= 1 else ''
+            return cleaned
 
         clean_summary = _clean_local(summary, 240)
         clean_bullets = None
@@ -1406,6 +1417,8 @@ class Session:
             for item in bullets[:12]:
                 if not isinstance(item, dict):
                     continue
+                raw_full = item.get("full_text") if isinstance(item.get("full_text"), str) and item.get("full_text").strip() else None
+                ft = _clean_local(raw_full or item.get("text"), MAX_BULLET_FULL_TEXT, keep_newlines=True)
                 txt = _clean_local(item.get("text"), 200)
                 if not txt:
                     continue
@@ -1416,9 +1429,14 @@ class Session:
                 tag = item.get("tag")
                 if isinstance(tag, str) and tag in LOCAL_ACTIVITY_TAGS:
                     entry["tag"] = tag
+                sm = _clean_local(item.get("summary"), MAX_BULLET_SUMMARY)
+                if sm:
+                    entry["summary"] = sm
+                if ft and ft != txt:
+                    entry["full_text"] = ft
                 out_bullets.append(entry)
             if out_bullets:
-                clean_bullets = out_bullets
+                clean_bullets = apply_full_text_budget(out_bullets)
         if not clean_summary and not clean_bullets:
             self._local_activity_since = None
             return None
@@ -2551,12 +2569,13 @@ class Session:
                 return self.client.progress(mid, "working", note, bullets, owner_progress=owner_progress)
             return self.client.progress(mid, "working", note, bullets)
         except LyraError as exc:
-            has_tags = any("tag" in b for b in bullets or ()) or any(
-                "tag" in b for b in ((owner_progress or {}).get("bullets") or ())
-            )
-            if exc.status != 422 or exc.code != "bad_progress" or (not has_tags and not use_owner_prog):
+            all_bullets = list(bullets or ()) + list((owner_progress or {}).get("bullets") or ())
+            has_tags = any(isinstance(b, dict) and "tag" in b for b in all_bullets)
+            has_full = any(isinstance(b, dict) and "full_text" in b for b in all_bullets)
+            has_summary = any(isinstance(b, dict) and "summary" in b for b in all_bullets)
+            if exc.status != 422 or exc.code != "bad_progress" or (not has_tags and not has_full and not has_summary and not use_owner_prog):
                 raise
-            if use_owner_prog and not has_tags:
+            if use_owner_prog and not has_tags and not has_full and not has_summary:
                 return self.client.progress(mid, "working", note, bullets)
         logging.getLogger(__name__).warning("Retrying rejected tagged progress without tags for message %s", mid)
         if rebuild is not None:
@@ -2566,19 +2585,21 @@ class Session:
         else:
             return
         if packet is not None:
+            plain_bullets = [{k: v for k, v in b.items() if k not in ("full_text", "summary")} for b in (packet.get("bullets") or [])]
             clean_owner = None
             if use_owner_prog and isinstance(owner_progress, dict):
                 clean_owner = {
                     "summary": owner_progress.get("summary"),
-                    "bullets": [{k: v for k, v in b.items() if k != "tag"} for b in (owner_progress.get("bullets") or [])],
+                    "bullets": [{k: v for k, v in b.items() if k not in ("tag", "full_text", "summary")}
+                                for b in (owner_progress.get("bullets") or [])],
                 }
             if clean_owner is not None:
                 try:
-                    return self.client.progress(mid, "working", packet["summary"], packet["bullets"], owner_progress=clean_owner)
+                    return self.client.progress(mid, "working", packet["summary"], plain_bullets, owner_progress=clean_owner)
                 except LyraError as exc:
                     if exc.status != 422 or exc.code != "bad_progress":
                         raise
-            return self.client.progress(mid, "working", packet["summary"], packet["bullets"])
+            return self.client.progress(mid, "working", packet["summary"], plain_bullets)
 
     def working_in_flight(self, mid):
         with self.progress_lock:

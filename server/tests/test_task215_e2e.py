@@ -664,6 +664,966 @@ class Task215E2ETests(unittest.TestCase):
     c.wait_for("!document.querySelector('#work-body .wi-live-card')", timeout=8)
     self.assertEqual(c.console_problems(), [])
 
+  def test_full_text_popover_pin_copy_sse_and_work_inspector_e2e(self):
+    fixture = self.board.seed_guests()
+    guest_client = fixture['people']['alice'][0]
+    task_conv = fixture['task']['conversation_id']
+    gem = self.board.agents['gem']
+    bot = self.board.join('t235-e2e', 'FullPopBot', 'qa-host', 'anthropic')
+    bot.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-t235-e2e',
+      'modes': ['queue', 'jump', 'steer'],
+      'capabilities': {'images': True, 'files': True, 'steer': True},
+      'status': {'busy': False},
+    })
+
+    multiline_cmd = 'export TEST_FLAG=on\n' + '\n'.join(f'echo step_line_{i}_payload' for i in range(36))
+    inline_cmd = multiline_cmd.replace('\n', ' ')[:199] + '…'
+
+    mid = self.board.owner.call('POST', '/api/v1/messages', {'to': bot.pid, 'body': 'Run full_text script'})['message']['id']
+    claim = bot.call('POST', '/api/v1/deliveries/claim?wait=0')
+    self.assertEqual(claim['message']['id'], mid)
+    bot.call('POST', f"/api/v1/deliveries/{claim['lease_id']}/delivered")
+    bot.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-t235-e2e',
+      'modes': ['queue', 'jump', 'steer'],
+      'capabilities': {'steer': True},
+      'active_message_id': mid,
+      'status': {'busy': True, 'activity': {'state': 'busy', 'turn_started_at': time.time() - 2}},
+    })
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Executing script',
+      'bullets': [
+        {'tag': 'git', 'state': 'done', 'text': 'git status', 'summary': 'git status'},
+        {'tag': 'bash', 'state': 'active', 'text': inline_cmd, 'summary': 'Deploy build script', 'full_text': multiline_cmd},
+      ],
+    })
+
+    # 1. Desktop (1280x800): hover open, hover bridge into popover, pin, scroll + SSE + 1s timer stability,
+    #    one-click Copy, Esc close, click-outside close, and Work Inspector <dialog> top-layer.
+    c = Chrome().open_page(1280, 800)
+    self.addCleanup(c.close)
+    qa_shots._start(c, self.proxy.base)
+    c.send('Browser.grantPermissions', {
+      'origin': self.proxy.base,
+      'permissions': ['clipboardReadWrite', 'clipboardSanitizedWrite'],
+    })
+    self.assertTrue(c.eval("__qa.open('FullPopBot')"))
+    c.wait_for(f"!!document.querySelector('[data-live-for=\"{mid}\"] .has-full')", timeout=8)
+    c.wait_for("!!window.LyraWorkPop", timeout=8)
+
+    pt = c.eval(f"""(() => {{
+      const r = document.querySelector('[data-live-for="{mid}"] .has-full').getBoundingClientRect();
+      return {{ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }};
+    }})()""")
+    c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': pt['x'], 'y': pt['y'], 'button': 'none'})
+    c.wait_for("!!document.querySelector('.work-pop') && !document.querySelector('.work-pop').hidden", timeout=5)
+    self.assertEqual(c.eval("document.querySelector('.work-pop-body').textContent"), multiline_cmd)
+
+    # Hover bridge into .work-pop keeps unpinned popover open past 180ms hide timer.
+    pop_pt = c.eval("""(() => {
+      const r = document.querySelector('.work-pop').getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()""")
+    c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': pop_pt['x'], 'y': pop_pt['y'], 'button': 'none'})
+    time.sleep(0.28)
+    self.assertFalse(c.eval("document.querySelector('.work-pop').hidden"))
+
+    # Pin via Pin button, scroll body, wait >1.2s for 1s timer & push live SSE update -> stays open & keeps scrollTop!
+    c.eval("document.querySelector('.work-pop-pin').click()")
+    self.assertEqual(c.eval("document.querySelector('.work-pop').getAttribute('data-pinned')"), 'true')
+    saved_scroll = c.eval("(() => { const b = document.querySelector('.work-pop-body'); b.scrollTop = 72; return b.scrollTop; })()")
+    self.assertGreater(saved_scroll, 0)
+    c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': 12, 'y': 12, 'button': 'none'})
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Checking results',
+      'bullets': [
+        {'tag': 'bash', 'state': 'done', 'text': inline_cmd, 'full_text': multiline_cmd},
+        {'tag': 'git', 'state': 'active', 'text': 'git diff --check'},
+      ],
+    })
+    c.wait_for(f"(document.querySelector('[data-live-for=\"{mid}\"]')?.textContent || '').includes('git diff --check')", timeout=8)
+    self.assertFalse(c.eval("document.querySelector('.work-pop').hidden"))
+    self.assertEqual(c.eval("document.querySelector('.work-pop-body').scrollTop"), saved_scroll)
+
+    # One-click Copy writes exact newline-preserved text & shows Copied.
+    c.eval("document.querySelector('.work-pop-copy').click()")
+    c.wait_for("document.querySelector('.work-pop-copy').textContent === 'Copied'", timeout=5)
+    c.wait_for(f"navigator.clipboard.readText().then(t => t.replace(/\\r\\n/g, '\\n') === {json.dumps(multiline_cmd)})", timeout=5)
+
+    # Esc closes popover; click-to-pin on row + click outside closes popover.
+    _send_key(c, 'Escape', 'Escape', 27)
+    c.wait_for("document.querySelector('.work-pop').hidden", timeout=5)
+    row_pt = c.eval(f"""(() => {{
+      const r = document.querySelector('[data-live-for="{mid}"] .has-full').getBoundingClientRect();
+      return {{ x: Math.round(r.left + 20), y: Math.round(r.top + r.height / 2) }};
+    }})()""")
+    c.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': row_pt['x'], 'y': row_pt['y'], 'button': 'left', 'clickCount': 1})
+    c.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': row_pt['x'], 'y': row_pt['y'], 'button': 'left', 'clickCount': 1})
+    c.wait_for("!document.querySelector('.work-pop').hidden", timeout=5)
+    c.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': 12, 'y': 12, 'button': 'left', 'clickCount': 1})
+    c.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': 12, 'y': 12, 'button': 'left', 'clickCount': 1})
+    c.wait_for("document.querySelector('.work-pop').hidden", timeout=5)
+
+    # 1b. Toggle to Summary mode: displays intent summaries with x2 collapse AND preserves full_text hover/click/copy!
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Checking results',
+      'bullets': [
+        {'tag': 'bash', 'state': 'done', 'text': inline_cmd + ' 1', 'summary': 'Deploy build script', 'full_text': multiline_cmd},
+        {'tag': 'bash', 'state': 'done', 'text': inline_cmd + ' 2', 'summary': 'Deploy build script', 'full_text': multiline_cmd},
+        {'tag': 'git', 'state': 'active', 'text': 'git diff --stat', 'summary': 'git diff'},
+      ],
+    })
+    c.wait_for(f"document.querySelectorAll('[data-live-for=\"{mid}\"] .work-bullet').length === 3 && "
+               f"(document.querySelector('[data-live-for=\"{mid}\"]')?.textContent || '').includes('git diff --stat')", timeout=8)
+    c.eval(f"document.querySelector('[data-live-for=\"{mid}\"] .live-mode-toggle').click()")
+    c.wait_for(f"document.querySelector('[data-live-for=\"{mid}\"] .live-status.is-summary') && !!document.querySelector('[data-live-for=\"{mid}\"] .has-full')", timeout=8)
+    sum_texts = c.eval(f"Array.from(document.querySelectorAll('[data-live-for=\"{mid}\"] .work-text')).map(n => n.textContent)")
+    self.assertEqual(sum_texts, ['Deploy build script ×2', 'git diff'])
+    c.eval(f"document.querySelector('[data-live-for=\"{mid}\"] .has-full').click()")
+    c.wait_for("!document.querySelector('.work-pop').hidden", timeout=5)
+    self.assertEqual(c.eval("document.querySelector('.work-pop-body').textContent"), multiline_cmd)
+    c.eval("document.querySelector('.work-pop-copy').click()")
+    c.wait_for("document.querySelector('.work-pop-copy').textContent === 'Copied'", timeout=5)
+    _send_key(c, 'Escape', 'Escape', 27)
+    c.wait_for("document.querySelector('.work-pop').hidden", timeout=5)
+    c.eval(f"document.querySelector('[data-live-for=\"{mid}\"] .live-mode-toggle').click()")
+    c.wait_for(f"!document.querySelector('[data-live-for=\"{mid}\"] .live-status.is-summary')", timeout=5)
+
+    # 1c. Enter pin keeps keyboard focus across adjacent SSE update; in-place redaction updates preview & copy;
+    #     withdrawing full_text closes the pinned popover and clears stale text.
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Focus check',
+      'bullets': [
+        {'tag': 'bash', 'state': 'active', 'text': inline_cmd, 'full_text': multiline_cmd},
+        {'tag': 'read', 'state': 'pending', 'text': 'pending.txt'},
+      ],
+    })
+    c.wait_for(f"(document.querySelector('[data-live-for=\"{mid}\"]')?.textContent || '').includes('pending.txt')", timeout=8)
+    c.eval(f"document.querySelector('[data-live-for=\"{mid}\"] .has-full').focus()")
+    _send_key(c, 'Enter', 'Enter', 13)
+    c.wait_for("!document.querySelector('.work-pop').hidden && document.querySelector('.work-pop').getAttribute('data-pinned') === 'true'", timeout=5)
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Focus check',
+      'bullets': [
+        {'tag': 'bash', 'state': 'active', 'text': inline_cmd, 'full_text': multiline_cmd},
+        {'tag': 'read', 'state': 'pending', 'text': 'adjacent_step_ok.txt'},
+      ],
+    })
+    c.wait_for(f"(document.querySelector('[data-live-for=\"{mid}\"]')?.textContent || '').includes('adjacent_step_ok.txt')", timeout=8)
+    self.assertTrue(
+      c.eval(f"document.activeElement === document.querySelector('[data-live-for=\"{mid}\"] .has-full')"),
+      'Keyboard focus must remain on rebuilt .has-full row across adjacent step SSE updates',
+    )
+    redacted_cmd = multiline_cmd.replace('TEST_FLAG=on', 'TEST_FLAG=[redacted]')
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Redacted step',
+      'bullets': [
+        {'tag': 'bash', 'state': 'active', 'text': 'export TEST_FLAG=[redacted]...', 'full_text': redacted_cmd},
+        {'tag': 'read', 'state': 'pending', 'text': 'adjacent_step_ok.txt'},
+      ],
+    })
+    c.wait_for(f"document.querySelector('.work-pop-body')?.textContent === {json.dumps(redacted_cmd)}", timeout=8)
+    c.eval("document.querySelector('.work-pop-copy').click()")
+    c.wait_for(f"navigator.clipboard.readText().then(t => t.replace(/\\r\\n/g, '\\n') === {json.dumps(redacted_cmd)})", timeout=5)
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Withdrawn step',
+      'bullets': [
+        {'tag': 'bash', 'state': 'done', 'text': 'bash step redacted'},
+        {'tag': 'read', 'state': 'active', 'text': 'adjacent_step_ok.txt'},
+      ],
+    })
+    c.wait_for("document.querySelector('.work-pop').hidden && document.querySelector('.work-pop-body').textContent === ''", timeout=8)
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Pre-redacted async copy',
+      'bullets': [
+        {'tag': 'bash', 'state': 'active', 'text': inline_cmd, 'full_text': multiline_cmd},
+        {'tag': 'read', 'state': 'pending', 'text': 'adjacent_step_ok.txt'},
+      ],
+    })
+    c.wait_for(f"!!document.querySelector('[data-live-for=\"{mid}\"] .has-full')", timeout=8)
+    c.eval(f"document.querySelector('[data-live-for=\"{mid}\"] .has-full').click()")
+    c.wait_for("!document.querySelector('.work-pop').hidden", timeout=5)
+    # P1 (Jobs #14283): if Copy is clicked BEFORE redaction and async clipboard writeText rejects AFTER
+    # SSE replaces full_text with [redacted], fallback must NOT write pre-redacted text to clipboard!
+    c.eval("""navigator.clipboard.writeText('sentinel_before')""")
+    c.eval("""(() => {
+      window.__origWriteText = navigator.clipboard.writeText.bind(navigator.clipboard);
+      navigator.clipboard.writeText = () => new Promise((_, reject) => { window.__rejectStaleCopy = reject; });
+    })()""")
+    c.eval("document.querySelector('.work-pop-copy').click()")
+    c.wait_for("typeof window.__rejectStaleCopy === 'function'", timeout=5)
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Redacted step',
+      'bullets': [
+        {'tag': 'bash', 'state': 'active', 'text': 'export TEST_FLAG=[redacted]...', 'full_text': redacted_cmd},
+        {'tag': 'read', 'state': 'pending', 'text': 'adjacent_step_ok.txt'},
+      ],
+    })
+    c.wait_for(f"document.querySelector('.work-pop-body')?.textContent === {json.dumps(redacted_cmd)}", timeout=8)
+    try:
+      c.eval("window.__rejectStaleCopy(new Error('denied'))")
+      time.sleep(0.15)
+    finally:
+      c.eval("if (window.__origWriteText) { navigator.clipboard.writeText = window.__origWriteText; delete window.__origWriteText; } delete window.__rejectStaleCopy;")
+    c.wait_for("navigator.clipboard.readText().then(t => t.replace(/\\r\\n/g, '\\n') === 'sentinel_before')", timeout=5)
+    self.assertEqual(c.eval("document.querySelector('.work-pop-copy').textContent"), 'Copy')
+    c.eval("document.querySelector('.work-pop-copy').click()")
+    c.wait_for(f"navigator.clipboard.readText().then(t => t.replace(/\\r\\n/g, '\\n') === {json.dumps(redacted_cmd)})", timeout=5)
+    _send_key(c, 'Escape', 'Escape', 27)
+    c.wait_for("document.querySelector('.work-pop').hidden", timeout=5)
+
+    # P2 (Jobs #14283 / John #14284 / Bojack #14285): when pinned bash step disappears and another bash step
+    # shifts into its slot (both Detail and Summary modes), popover MUST close & clear without transferring focus.
+    build_ft = 'echo Build_package_step\necho build_arg_2'
+    checks_ft = 'echo Run_checks_step\necho check_arg_2'
+    charlie_ft = 'echo Charlie_step\necho charlie_arg_2'
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Two bash steps',
+      'bullets': [
+        {'tag': 'bash', 'state': 'done', 'text': 'echo Build_package_step', 'summary': 'Build package', 'full_text': build_ft},
+        {'tag': 'bash', 'state': 'active', 'text': 'echo Run_checks_step', 'summary': 'Run checks', 'full_text': checks_ft},
+      ],
+    })
+    c.wait_for(f"document.querySelectorAll('[data-live-for=\"{mid}\"] .has-full').length === 2", timeout=8)
+    c.eval(f"document.querySelectorAll('[data-live-for=\"{mid}\"] .has-full')[0].focus()")
+    _send_key(c, 'Enter', 'Enter', 13)
+    c.wait_for(f"document.querySelector('.work-pop-body')?.textContent === {json.dumps(build_ft)}", timeout=5)
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'First bash step removed',
+      'bullets': [
+        {'tag': 'bash', 'state': 'active', 'text': 'echo Run_checks_step', 'summary': 'Run checks', 'full_text': checks_ft},
+        {'tag': 'read', 'state': 'pending', 'text': 'Verify outputs'},
+      ],
+    })
+    c.wait_for(f"(document.querySelector('[data-live-for=\"{mid}\"]')?.textContent || '').includes('Verify outputs')", timeout=8)
+    c.wait_for("document.querySelector('.work-pop').hidden && document.querySelector('.work-pop-body').textContent === ''", timeout=5)
+    self.assertFalse(
+      c.eval(f"document.activeElement === document.querySelector('[data-live-for=\"{mid}\"] .has-full')"),
+      'Focus must NOT jump to shifting Run checks step after pinned Build package disappeared (Detail mode)',
+    )
+
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Summary two bash steps',
+      'bullets': [
+        {'tag': 'bash', 'state': 'done', 'text': 'echo Build_package_step', 'summary': 'Alpha step', 'full_text': build_ft},
+        {'tag': 'bash', 'state': 'done', 'text': 'echo Run_checks_step', 'summary': 'Bravo step', 'full_text': checks_ft},
+      ],
+    })
+    c.wait_for(f"(document.querySelector('[data-live-for=\"{mid}\"]')?.textContent || '').includes('echo Build_package_step')", timeout=8)
+    c.eval(f"document.querySelector('[data-live-for=\"{mid}\"] .live-mode-toggle').click()")
+    c.wait_for(f"document.querySelector('[data-live-for=\"{mid}\"] .live-status.is-summary') && document.querySelectorAll('[data-live-for=\"{mid}\"] .has-full').length === 2", timeout=8)
+    c.eval(f"document.querySelectorAll('[data-live-for=\"{mid}\"] .has-full')[0].focus()")
+    _send_key(c, 'Enter', 'Enter', 13)
+    c.wait_for(f"document.querySelector('.work-pop-body')?.textContent === {json.dumps(build_ft)}", timeout=5)
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Summary alpha removed',
+      'bullets': [
+        {'tag': 'bash', 'state': 'done', 'text': 'echo Run_checks_step', 'summary': 'Bravo step', 'full_text': checks_ft},
+        {'tag': 'bash', 'state': 'active', 'text': 'echo Charlie_step', 'summary': 'Charlie step', 'full_text': charlie_ft},
+      ],
+    })
+    c.wait_for(f"(document.querySelector('[data-live-for=\"{mid}\"]')?.textContent || '').includes('Charlie step')", timeout=8)
+    c.wait_for("document.querySelector('.work-pop').hidden && document.querySelector('.work-pop-body').textContent === ''", timeout=5)
+    self.assertFalse(
+      c.eval(f"document.activeElement === document.querySelectorAll('[data-live-for=\"{mid}\"] .has-full')[0]"),
+      'Focus must NOT jump to Bravo step after pinned Alpha disappeared (Summary mode)',
+    )
+    c.eval(f"document.querySelector('[data-live-for=\"{mid}\"] .live-mode-toggle').click()")
+    c.wait_for(f"!document.querySelector('[data-live-for=\"{mid}\"] .live-status.is-summary')", timeout=5)
+
+    # P2 (Jobs #14296): removing build step while neighboring check step redacts on shared prefix -> closes & does not move focus.
+    wheel_ft = 'python3 build.py --target wheel\necho build_step_tail'
+    lint_ft = 'python3 check.py --target lint\necho check_step_tail'
+    lint_redacted = 'python3 [redacted] --target lint\necho check_step_tail'
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Python build and lint',
+      'bullets': [
+        {'tag': 'python3', 'state': 'done', 'text': 'python3 build.py --target wheel', 'summary': 'Run python3', 'full_text': wheel_ft},
+        {'tag': 'python3', 'state': 'active', 'text': 'python3 check.py --target lint', 'summary': 'Run python3', 'full_text': lint_ft},
+      ],
+    })
+    c.wait_for(f"document.querySelectorAll('[data-live-for=\"{mid}\"] .has-full').length === 2 && "
+               f"(document.querySelector('[data-live-for=\"{mid}\"]')?.textContent || '').includes('python3 build.py')", timeout=8)
+    c.eval(f"document.querySelectorAll('[data-live-for=\"{mid}\"] .has-full')[0].focus()")
+    _send_key(c, 'Enter', 'Enter', 13)
+    c.wait_for(f"document.querySelector('.work-pop-body')?.textContent === {json.dumps(wheel_ft)}", timeout=5)
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Python lint redacted',
+      'bullets': [
+        {'tag': 'python3', 'state': 'active', 'text': 'python3 [redacted] --target lint', 'summary': 'Run python3', 'full_text': lint_redacted},
+      ],
+    })
+    c.wait_for(f"(document.querySelector('[data-live-for=\"{mid}\"]')?.textContent || '').includes('python3 [redacted]')", timeout=8)
+    c.wait_for("document.querySelector('.work-pop').hidden && document.querySelector('.work-pop-body').textContent === ''", timeout=5)
+    self.assertFalse(
+      c.eval(f"document.activeElement === document.querySelector('[data-live-for=\"{mid}\"] .has-full')"),
+      'Focus must NOT move to redacted sibling after pinned wheel build step disappeared (Jobs #14296)',
+    )
+
+    # P2 (Bojack #14297 #1 & #2, John #14298):
+    #  - Marking active step (failed) with truncated "… (failed)" preserves open popover, scrollTop, and focus;
+    #  - Replacing >200-char step with same 199-char prefix & different tail (--report alpha -> bravo) MUST close!
+    long_prefix = 'python3 run_audit.py ' + ' '.join(['--flag-arg'] * 30)
+    long_preview = long_prefix[:199] + '…'
+    long_failed_preview = long_prefix[:190] + '… (failed)'
+    alpha_full = long_prefix + ' --report alpha\n' + '\n'.join(f'echo alpha_line_{i}' for i in range(18))
+    bravo_full = long_prefix + ' --report bravo\n' + '\n'.join(f'echo bravo_line_{i}' for i in range(18))
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Long report alpha',
+      'bullets': [{'tag': 'bash', 'state': 'active', 'text': long_preview, 'summary': 'Generate report', 'full_text': alpha_full}],
+    })
+    c.wait_for(f"(document.querySelector('[data-live-for=\"{mid}\"]')?.textContent || '').includes('--flag-arg')", timeout=8)
+    c.eval(f"document.querySelector('[data-live-for=\"{mid}\"] .has-full').focus()")
+    _send_key(c, 'Enter', 'Enter', 13)
+    c.wait_for(f"document.querySelector('.work-pop-body')?.textContent === {json.dumps(alpha_full)}", timeout=5)
+    fail_scroll = c.eval("(() => { const b = document.querySelector('.work-pop-body'); b.scrollTop = 48; return b.scrollTop; })()")
+    self.assertGreater(fail_scroll, 0)
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Report step failed',
+      'bullets': [{'tag': 'bash', 'state': 'done', 'text': long_failed_preview, 'summary': 'Generate report', 'full_text': alpha_full}],
+    })
+    c.wait_for(f"(document.querySelector('[data-live-for=\"{mid}\"]')?.textContent || '').includes('(failed)')", timeout=8)
+    self.assertFalse(c.eval("document.querySelector('.work-pop').hidden"))
+    self.assertEqual(c.eval("document.querySelector('.work-pop-body').scrollTop"), fail_scroll)
+    self.assertTrue(
+      c.eval(f"document.activeElement === document.querySelector('[data-live-for=\"{mid}\"] .has-full')"),
+      'Keyboard focus & pinned popover must survive (failed) suffix & re-truncation (Bojack #14297 #2)',
+    )
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Long report bravo',
+      'bullets': [{'tag': 'bash', 'state': 'active', 'text': long_preview, 'summary': 'Generate report', 'full_text': bravo_full}],
+    })
+    c.wait_for(f"(document.querySelector('[data-live-for=\"{mid}\"] .live-label')?.textContent || '').includes('Long report bravo')", timeout=8)
+    c.wait_for("document.querySelector('.work-pop').hidden && document.querySelector('.work-pop-body').textContent === ''", timeout=5)
+    self.assertFalse(
+      c.eval(f"document.activeElement === document.querySelector('[data-live-for=\"{mid}\"] .has-full')"),
+      'Identical 199-char preview with different full_text tail MUST close & not transfer focus (Bojack #14297 #1 / John #14298)',
+    )
+
+    # P2 (Jobs #14307): duplicate identical command with distinct intent summaries (both Detail & Summary modes)
+    # MUST close popover and NOT transfer focus when the pinned first step is removed!
+    dup_pytest = 'pytest -q tests/integration/test_widget.py\necho pytest_done'
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Duplicate Detail intents',
+      'bullets': [
+        {'tag': 'pytest', 'state': 'done', 'text': 'pytest -q tests/integration/test_widget.py', 'summary': 'Measure baseline', 'full_text': dup_pytest},
+        {'tag': 'pytest', 'state': 'active', 'text': 'pytest -q tests/integration/test_widget.py', 'summary': 'Verify repaired widget', 'full_text': dup_pytest},
+      ],
+    })
+    c.wait_for(f"document.querySelectorAll('[data-live-for=\"{mid}\"] .has-full').length === 2 && "
+               f"(document.querySelector('[data-live-for=\"{mid}\"] .live-label')?.textContent || '').includes('Duplicate Detail intents')", timeout=8)
+    c.eval(f"document.querySelectorAll('[data-live-for=\"{mid}\"] .has-full')[0].focus()")
+    _send_key(c, 'Enter', 'Enter', 13)
+    c.wait_for(f"document.querySelector('.work-pop-body')?.textContent === {json.dumps(dup_pytest)}", timeout=5)
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Duplicate Detail first removed',
+      'bullets': [
+        {'tag': 'pytest', 'state': 'active', 'text': 'pytest -q tests/integration/test_widget.py', 'summary': 'Verify repaired widget', 'full_text': dup_pytest},
+      ],
+    })
+    c.wait_for(f"(document.querySelector('[data-live-for=\"{mid}\"] .live-label')?.textContent || '').includes('Duplicate Detail first removed')", timeout=8)
+    c.wait_for("document.querySelector('.work-pop').hidden && document.querySelector('.work-pop-body').textContent === ''", timeout=5)
+    self.assertFalse(
+      c.eval(f"document.activeElement === document.querySelector('[data-live-for=\"{mid}\"] .has-full')"),
+      'Focus must NOT jump to Verify repaired widget when pinned Measure baseline disappears (Jobs #14307 Detail)',
+    )
+
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Duplicate Summary intents',
+      'bullets': [
+        {'tag': 'pytest', 'state': 'done', 'text': 'pytest -q tests/integration/test_widget.py', 'summary': 'Run integration tests', 'full_text': dup_pytest},
+        {'tag': 'pytest', 'state': 'done', 'text': 'pytest -q tests/integration/test_widget.py', 'summary': 'Run integration tests after migration', 'full_text': dup_pytest},
+      ],
+    })
+    c.wait_for(f"(document.querySelector('[data-live-for=\"{mid}\"] .live-label')?.textContent || '').includes('Duplicate Summary intents')", timeout=8)
+    c.eval(f"document.querySelector('[data-live-for=\"{mid}\"] .live-mode-toggle').click()")
+    c.wait_for(f"document.querySelector('[data-live-for=\"{mid}\"] .live-status.is-summary') && document.querySelectorAll('[data-live-for=\"{mid}\"] .has-full').length === 2", timeout=8)
+    c.eval(f"document.querySelectorAll('[data-live-for=\"{mid}\"] .has-full')[0].focus()")
+    _send_key(c, 'Enter', 'Enter', 13)
+    c.wait_for(f"document.querySelector('.work-pop-body')?.textContent === {json.dumps(dup_pytest)}", timeout=5)
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Duplicate Summary first removed',
+      'bullets': [
+        {'tag': 'pytest', 'state': 'done', 'text': 'pytest -q tests/integration/test_widget.py', 'summary': 'Run integration tests after migration', 'full_text': dup_pytest},
+      ],
+    })
+    c.wait_for(f"(document.querySelector('[data-live-for=\"{mid}\"] .live-label')?.textContent || '').includes('Duplicate Summary first removed')", timeout=8)
+    c.wait_for("document.querySelector('.work-pop').hidden && document.querySelector('.work-pop-body').textContent === ''", timeout=5)
+    self.assertFalse(
+      c.eval(f"document.activeElement === document.querySelector('[data-live-for=\"{mid}\"] .has-full')"),
+      'Focus must NOT jump to migration step when pinned integration tests disappears (Jobs #14307 Summary)',
+    )
+    c.eval(f"document.querySelector('[data-live-for=\"{mid}\"] .live-mode-toggle').click()")
+    c.wait_for(f"!document.querySelector('[data-live-for=\"{mid}\"] .live-status.is-summary')", timeout=5)
+
+    # P2 (Bojack #14312 & Jobs #14321): 3-line command redacted on line 1 while dropping line 3 OR dropping middle line 2
+    # MUST close & clear in BOTH Detail and Summary modes, while keeping all 3 lines stays anchored and copyable!
+    three_line_ft = 'python check.py --label alpha\necho checked\necho package'
+    three_line_red = 'python check.py --label [redacted]\necho checked\necho package'
+    two_line_trunc = 'python check.py --label [redacted]\necho checked'
+    two_line_mid_drop = 'python check.py --label [redacted]\necho package'
+    for mode_name in ('Detail', 'Summary'):
+      if mode_name == 'Summary':
+        c.eval(f"document.querySelector('[data-live-for=\"{mid}\"] .live-mode-toggle').click()")
+        c.wait_for(f"!!document.querySelector('[data-live-for=\"{mid}\"] .live-status.is-summary')", timeout=5)
+      time.sleep(2.1)
+      bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+        'phase': 'working',
+        'summary': f'Bojack {mode_name} 3-line',
+        'bullets': [{'tag': 'bash', 'state': 'active', 'text': 'python check.py --label alpha...', 'summary': 'Check package', 'full_text': three_line_ft}],
+      })
+      c.wait_for(f"(document.querySelector('[data-live-for=\"{mid}\"] .live-label')?.textContent || '').includes('Bojack {mode_name} 3-line')", timeout=8)
+      c.eval(f"document.querySelector('[data-live-for=\"{mid}\"] .has-full').focus()")
+      _send_key(c, 'Enter', 'Enter', 13)
+      c.wait_for(f"document.querySelector('.work-pop-body')?.textContent === {json.dumps(three_line_ft)}", timeout=5)
+      time.sleep(2.1)
+      bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+        'phase': 'working',
+        'summary': f'Bojack {mode_name} full red',
+        'bullets': [{'tag': 'bash', 'state': 'active', 'text': 'python check.py --label [redacted]...', 'summary': 'Check package', 'full_text': three_line_red}],
+      })
+      c.wait_for(f"document.querySelector('.work-pop-body')?.textContent === {json.dumps(three_line_red)}", timeout=8)
+      self.assertTrue(
+        c.eval(f"document.activeElement === document.querySelector('[data-live-for=\"{mid}\"] .has-full')"),
+        f'Control full 3-line redaction must preserve focus ({mode_name})',
+      )
+      for label_tag, next_ft in (
+        ('2-line', two_line_trunc),
+        ('mid-drop', two_line_mid_drop),
+      ):
+        time.sleep(2.1)
+        bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+          'phase': 'working',
+          'summary': f'Bojack {mode_name} reset {label_tag}',
+          'bullets': [{'tag': 'bash', 'state': 'active', 'text': 'python check.py --label alpha...', 'summary': 'Check package', 'full_text': three_line_ft}],
+        })
+        c.wait_for(f"(document.querySelector('[data-live-for=\"{mid}\"] .live-label')?.textContent || '').includes('Bojack {mode_name} reset {label_tag}')", timeout=8)
+        # Re-pin 3-line command before testing line drop/truncation (un-redacting closes popover intentionally).
+        c.eval(f"document.querySelector('[data-live-for=\"{mid}\"] .has-full').focus()")
+        _send_key(c, 'Enter', 'Enter', 13)
+        c.wait_for(f"document.querySelector('.work-pop-body')?.textContent === {json.dumps(three_line_ft)}", timeout=5)
+        time.sleep(2.1)
+        bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+          'phase': 'working',
+          'summary': f'Case {mode_name} {label_tag}',
+          'bullets': [{'tag': 'bash', 'state': 'active', 'text': 'python check.py --label [redacted]...', 'summary': 'Check package', 'full_text': next_ft}],
+        })
+        c.wait_for(f"(document.querySelector('[data-live-for=\"{mid}\"] .live-label')?.textContent || '').includes('Case {mode_name} {label_tag}')", timeout=8)
+        c.wait_for("document.querySelector('.work-pop').hidden && document.querySelector('.work-pop-body').textContent === ''", timeout=5)
+        self.assertFalse(
+          c.eval(f"document.activeElement === document.querySelector('[data-live-for=\"{mid}\"] .has-full')"),
+          f'{label_tag} MUST close popover and NOT move focus ({mode_name}, Bojack #14312 / Jobs #14321)',
+        )
+    c.eval(f"document.querySelector('[data-live-for=\"{mid}\"] .live-mode-toggle').click()")
+    c.wait_for(f"!document.querySelector('[data-live-for=\"{mid}\"] .live-status.is-summary')", timeout=5)
+
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Executing script',
+      'bullets': [
+        {'tag': 'git', 'state': 'done', 'text': 'git status'},
+        {'tag': 'bash', 'state': 'active', 'text': inline_cmd, 'full_text': multiline_cmd},
+      ],
+    })
+    c.wait_for(f"!!document.querySelector('[data-live-for=\"{mid}\"] .has-full')", timeout=8)
+
+    # 2. Work Inspector <dialog>: top-layer hit-testable, SSE scrollTop stability, 1st Esc closes pop only, 2nd Esc closes drawer,
+    #    and switching cards (nowWork <-> extWork in BOTH directions) closes & wipes pinned popover (Bojack #14285 #2).
+    c.eval(f"openWorkInspector({bot.pid})")
+    c.wait_for("document.getElementById('work-drawer').open && !!document.querySelector('#work-body .wi-live-card .has-full')", timeout=8)
+    c.eval("document.querySelector('#work-body .wi-live-card .has-full').click()")
+    c.wait_for("!document.querySelector('.work-pop').hidden", timeout=5)
+    hit_ok = c.eval("""(() => {
+      const btn = document.querySelector('.work-pop-copy');
+      const r = btn.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return !!hit && (hit === btn || btn.contains(hit)) && r.width > 0 && r.height > 0;
+    })()""")
+    self.assertTrue(hit_ok, 'work-pop must be top-layer hit-testable inside modal #work-drawer')
+    wi_scroll = c.eval("(() => { const b = document.querySelector('.work-pop-body'); b.scrollTop = 64; return b.scrollTop; })()")
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
+      'phase': 'working',
+      'summary': 'Inspecting step 3',
+      'bullets': [
+        {'tag': 'bash', 'state': 'done', 'text': inline_cmd, 'full_text': multiline_cmd},
+        {'tag': 'read', 'state': 'active', 'text': 'README.md'},
+      ],
+    })
+    c.wait_for("(document.querySelector('#work-body .wi-live-card')?.textContent || '').includes('README.md')", timeout=8)
+    self.assertFalse(c.eval("document.querySelector('.work-pop').hidden"))
+    self.assertEqual(c.eval("document.querySelector('.work-pop-body').scrollTop"), wi_scroll)
+    _send_key(c, 'Escape', 'Escape', 27)
+    c.wait_for("document.querySelector('.work-pop').hidden", timeout=5)
+    self.assertTrue(c.eval("document.getElementById('work-drawer').open"), 'First Esc closes popover only, leaving #work-drawer open')
+    _send_key(c, 'Escape', 'Escape', 27)
+    c.wait_for("!document.getElementById('work-drawer').open", timeout=5)
+
+    # 3. Card switch nowWork -> extWork -> nowWork inside open #work-drawer MUST close & wipe pinned .work-pop.
+    c.eval(f"openWorkInspector({bot.pid})")
+    c.wait_for("document.getElementById('work-drawer').open && !!document.querySelector('#work-body .wi-live-card .has-full')", timeout=8)
+    c.eval("document.querySelector('#work-body .wi-live-card .has-full').click()")
+    c.wait_for("!document.querySelector('.work-pop').hidden", timeout=5)
+    bot.call('POST', f'/api/v1/messages/{mid}/reply', {'body': 'Done board message.'})
+    bot.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-t235-e2e',
+      'modes': ['queue', 'jump', 'steer'],
+      'capabilities': {'steer': True},
+      'active_message_id': None,
+      'status': {
+        'busy': True,
+        'activity': {'state': 'busy', 'turn_started_at': time.time() - 1},
+      },
+      'owner_activity': {
+        'kind': 'local_turn', 'summary': 'Local shell turn',
+        'bullets': [{'tag': 'bash', 'status': 'active', 'text': inline_cmd, 'summary': 'Local script', 'full_text': multiline_cmd}],
+        'since': time.time() - 1,
+      },
+    })
+    c.wait_for("!!document.querySelector('#work-body .wi-ext-card .has-full') && !document.querySelector('#work-body .wi-live-card')", timeout=8)
+    c.wait_for("document.querySelector('.work-pop').hidden && document.querySelector('.work-pop-body').textContent === ''", timeout=5)
+
+    c.eval("document.querySelector('#work-body .wi-ext-card .has-full').click()")
+    c.wait_for("!document.querySelector('.work-pop').hidden", timeout=5)
+    self.assertEqual(c.eval("document.querySelector('.work-pop-body').textContent"), multiline_cmd)
+    m_sw = self.board.owner.call('POST', '/api/v1/messages', {'to': bot.pid, 'body': 'Resume board work'})['message']['id']
+    c_sw = bot.call('POST', '/api/v1/deliveries/claim?wait=0')
+    bot.call('POST', f"/api/v1/deliveries/{c_sw['lease_id']}/delivered")
+    bot.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-t235-e2e',
+      'modes': ['queue', 'jump', 'steer'],
+      'capabilities': {'steer': True},
+      'active_message_id': m_sw,
+      'owner_activity': None,
+      'status': {'busy': True, 'activity': {'state': 'busy', 'turn_started_at': time.time() - 1}},
+    })
+    bot.call('PUT', f'/api/v1/messages/{m_sw}/progress', {
+      'phase': 'working',
+      'summary': 'Resumed message step',
+      'bullets': [{'tag': 'git', 'state': 'active', 'text': 'git status'}],
+    })
+    c.wait_for("!!document.querySelector('#work-body .wi-live-card') && !document.querySelector('#work-body .wi-ext-card')", timeout=8)
+    c.wait_for("document.querySelector('.work-pop').hidden && document.querySelector('.work-pop-body').textContent === ''", timeout=5)
+    bot.call('POST', f'/api/v1/messages/{m_sw}/reply', {'body': 'Done resumed message.'})
+    c.eval("document.getElementById('work-close').click()")
+
+    # 4. Guest isolation on shared task: zero full_text and zero bullet summary in DOM/API.
+    while True:
+      drain = gem.call('POST', '/api/v1/deliveries/claim?wait=0')
+      if not drain.get('lease_id'):
+        break
+      gem.call('POST', f"/api/v1/deliveries/{drain['lease_id']}/delivered")
+    m_shared = self.board.owner.call('POST', f'/api/v1/conversations/{task_conv}/messages', {
+      'body': '@gem inspect guest task',
+    })['message']['id']
+    c_sh = gem.call('POST', '/api/v1/deliveries/claim?wait=0')
+    self.assertEqual(c_sh['message']['id'], m_shared)
+    gem.call('POST', f"/api/v1/deliveries/{c_sh['lease_id']}/delivered")
+    gem.call('PUT', f'/api/v1/messages/{m_shared}/progress', {
+      'phase': 'working',
+      'summary': 'Shared secret script',
+      'bullets': [{'tag': 'bash', 'state': 'active', 'text': 'secret cmd',
+                   'summary': 'Secret intent phrase', 'full_text': 'secret line1\nsecret line2'}],
+    })
+    guest_msgs = guest_client.call('GET', f'/api/v1/conversations/{task_conv}/messages')['messages']
+    self.assertNotIn('secret line1', json.dumps(guest_msgs))
+    self.assertNotIn('Secret intent phrase', json.dumps(guest_msgs))
+    self.assertNotIn('full_text', json.dumps(guest_msgs))
+    guest_board = guest_client.call('GET', '/api/v1/board')
+    self.assertNotIn('Secret intent phrase', json.dumps(guest_board))
+    self.assertNotIn('secret line1', json.dumps(guest_board))
+    self.assertNotIn('full_text', json.dumps(guest_board))
+    gem.call('POST', f'/api/v1/messages/{m_shared}/reply', {'body': 'Shared done.'})
+
+    # 4b. Delayed lazy-load window (Bojack #14324 & John #14327): hold /static/work-pop.js in fresh browser contexts
+    #     while updating a focused/Enter-pinned step to (failed); focus + deferred Enter MUST carry over.
+    bot.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-t235-e2e',
+      'modes': ['queue', 'jump', 'steer'],
+      'capabilities': {'steer': True},
+      'active_message_id': None,
+      'owner_activity': None,
+      'status': {'busy': True, 'activity': {'state': 'busy', 'turn_started_at': time.time() - 1}},
+    })
+    rel1 = self.proxy.qa.hold_next('/static/work-pop.js', timeout=20)
+    self.addCleanup(rel1.set)
+    cc1 = Chrome().open_page(1280, 800)
+    self.addCleanup(cc1.close)
+    qa_shots._start(cc1, self.proxy.base)
+    self.assertTrue(cc1.eval("__qa.open('FullPopBot')"))
+    self.assertFalse(cc1.eval("!!window.LyraWorkPop"))
+    cold_ft = long_prefix + ' --cold alpha\necho cold_line_2'
+    test_cold_ft = 'pytest -q tests/cold_suite.py\necho cold_test_done'
+    m_cold1 = self.board.owner.call('POST', '/api/v1/messages', {'to': bot.pid, 'body': 'Cold pin test'})['message']['id']
+    c_cold1 = bot.call('POST', '/api/v1/deliveries/claim?wait=0')
+    self.assertEqual(c_cold1['message']['id'], m_cold1)
+    bot.call('POST', f"/api/v1/deliveries/{c_cold1['lease_id']}/delivered")
+    bot.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-t235-e2e',
+      'modes': ['queue', 'jump', 'steer'],
+      'capabilities': {'steer': True},
+      'active_message_id': m_cold1,
+      'owner_activity': None,
+      'status': {'busy': True, 'activity': {'state': 'busy', 'turn_started_at': time.time() - 1}},
+    })
+    bot.call('PUT', f'/api/v1/messages/{m_cold1}/progress', {
+      'phase': 'working',
+      'summary': 'Cold active step',
+      'bullets': [
+        {'tag': 'bash', 'state': 'active', 'text': long_prefix[:199] + '…', 'summary': 'Run cold check', 'full_text': cold_ft},
+        {'tag': 'pytest', 'state': 'pending', 'text': 'pytest -q tests/cold_suite.py', 'summary': 'Run cold test', 'full_text': test_cold_ft},
+      ],
+    })
+    cc1.wait_for(f"document.querySelectorAll('[data-live-for=\"{m_cold1}\"] .has-full').length === 2", timeout=8)
+    self.assertFalse(cc1.eval("!!window.LyraWorkPop"))
+    cc1.eval(f"document.querySelectorAll('[data-live-for=\"{m_cold1}\"] .has-full')[0].focus()")
+    _send_key(cc1, 'Enter', 'Enter', 13)
+    # Jobs #14373 #1 / Bojack #14374 #2: hovering onto Test without clicking must NOT overwrite pinned Build target!
+    xy1 = cc1.eval(f"(() => {{ const r = document.querySelectorAll('[data-live-for=\"{m_cold1}\"] .has-full')[1].getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()")
+    cc1.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': xy1[0], 'y': xy1[1]})
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{m_cold1}/progress', {
+      'phase': 'working',
+      'summary': 'Cold failed step',
+      'bullets': [
+        {'tag': 'bash', 'state': 'done', 'text': long_prefix[:190] + '… (failed)', 'summary': 'Run cold check', 'full_text': cold_ft},
+        {'tag': 'pytest', 'state': 'pending', 'text': 'pytest -q tests/cold_suite.py', 'summary': 'Run cold test', 'full_text': test_cold_ft},
+      ],
+    })
+    cc1.wait_for(f"(document.querySelector('[data-live-for=\"{m_cold1}\"] .live-label')?.textContent || '').includes('Cold failed step')", timeout=8)
+    self.assertFalse(cc1.eval("!!window.LyraWorkPop"))
+    self.assertTrue(
+      cc1.eval(f"document.activeElement === document.querySelectorAll('[data-live-for=\"{m_cold1}\"] .has-full')[0]"),
+      'Bojack #14324: focus must stay on rebuilt failed row while work-pop.js is still loading',
+    )
+    rel1.set()
+    cc1.wait_for(f"!!window.LyraWorkPop && !document.querySelector('.work-pop')?.hidden && document.querySelector('.work-pop-body')?.textContent === {json.dumps(cold_ft)}", timeout=8)
+    self.assertEqual(cc1.eval("document.querySelector('.work-pop-pin').getAttribute('aria-pressed')"), 'true')
+    self.assertTrue(cc1.eval(f"document.activeElement === document.querySelectorAll('[data-live-for=\"{m_cold1}\"] .has-full')[0]"))
+    self.assertEqual([e for e in cc1.console_problems() if not expected_login_401(e)], [])
+    bot.call('POST', f'/api/v1/messages/{m_cold1}/reply', {'body': 'Done cold1.'})
+
+    # John #14327: focus-only (no Enter) during held work-pop.js load + (failed) suffix preserves focus & opens unpinned.
+    rel2 = self.proxy.qa.hold_next('/static/work-pop.js', timeout=20)
+    self.addCleanup(rel2.set)
+    cc2 = Chrome().open_page(1280, 800)
+    self.addCleanup(cc2.close)
+    qa_shots._start(cc2, self.proxy.base)
+    self.assertTrue(cc2.eval("__qa.open('FullPopBot')"))
+    self.assertFalse(cc2.eval("!!window.LyraWorkPop"))
+    short_cold_ft = 'echo cold_focus_cmd\necho line_two'
+    m_cold2 = self.board.owner.call('POST', '/api/v1/messages', {'to': bot.pid, 'body': 'Cold focus test'})['message']['id']
+    c_cold2 = bot.call('POST', '/api/v1/deliveries/claim?wait=0')
+    self.assertEqual(c_cold2['message']['id'], m_cold2)
+    bot.call('POST', f"/api/v1/deliveries/{c_cold2['lease_id']}/delivered")
+    bot.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-t235-e2e',
+      'modes': ['queue', 'jump', 'steer'],
+      'capabilities': {'steer': True},
+      'active_message_id': m_cold2,
+      'owner_activity': None,
+      'status': {'busy': True, 'activity': {'state': 'busy', 'turn_started_at': time.time() - 1}},
+    })
+    bot.call('PUT', f'/api/v1/messages/{m_cold2}/progress', {
+      'phase': 'working',
+      'summary': 'Cold focus active',
+      'bullets': [{'tag': 'bash', 'state': 'active', 'text': 'echo cold_focus_cmd', 'summary': 'Run cold focus', 'full_text': short_cold_ft}],
+    })
+    cc2.wait_for(f"!!document.querySelector('[data-live-for=\"{m_cold2}\"] .has-full')", timeout=8)
+    self.assertFalse(cc2.eval("!!window.LyraWorkPop"))
+    cc2.eval(f"document.querySelector('[data-live-for=\"{m_cold2}\"] .has-full').focus()")
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{m_cold2}/progress', {
+      'phase': 'working',
+      'summary': 'Cold focus failed',
+      'bullets': [{'tag': 'bash', 'state': 'done', 'text': 'echo cold_focus_cmd (failed)', 'summary': 'Run cold focus', 'full_text': short_cold_ft}],
+    })
+    cc2.wait_for(f"(document.querySelector('[data-live-for=\"{m_cold2}\"] .live-label')?.textContent || '').includes('Cold focus failed')", timeout=8)
+    self.assertFalse(cc2.eval("!!window.LyraWorkPop"))
+    self.assertTrue(
+      cc2.eval(f"document.activeElement === document.querySelector('[data-live-for=\"{m_cold2}\"] .has-full')"),
+      'John #14327: focus must stay on rebuilt failed row while work-pop.js is still loading',
+    )
+    rel2.set()
+    cc2.wait_for(f"!!window.LyraWorkPop && !document.querySelector('.work-pop')?.hidden && document.querySelector('.work-pop-body')?.textContent === {json.dumps(short_cold_ft)}", timeout=8)
+    self.assertEqual(cc2.eval("document.querySelector('.work-pop-pin').getAttribute('aria-pressed')"), 'false')
+    self.assertTrue(cc2.eval(f"document.activeElement === document.querySelector('[data-live-for=\"{m_cold2}\"] .has-full')"))
+    self.assertEqual([e for e in cc2.console_problems() if not expected_login_401(e)], [])
+    bot.call('POST', f'/api/v1/messages/{m_cold2}/reply', {'body': 'Done cold2.'})
+
+    # Bojack #14374 #1 & #2: work-pop.js already loaded while work-pop.css is held pending!
+    # First Enter on Build MUST NOT be dropped, and hovering onto Test must NOT overwrite Build.
+    rel3 = self.proxy.qa.hold_next('/static/work-pop.css', timeout=20)
+    self.addCleanup(rel3.set)
+    cc3 = Chrome().open_page(1280, 800)
+    self.addCleanup(cc3.close)
+    qa_shots._start(cc3, self.proxy.base)
+    self.assertTrue(cc3.eval("__qa.open('FullPopBot')"))
+    build_css_ft = 'make build TARGET=release\necho build_css_done'
+    m_cold3 = self.board.owner.call('POST', '/api/v1/messages', {'to': bot.pid, 'body': 'Cold css test'})['message']['id']
+    c_cold3 = bot.call('POST', '/api/v1/deliveries/claim?wait=0')
+    self.assertEqual(c_cold3['message']['id'], m_cold3)
+    bot.call('POST', f"/api/v1/deliveries/{c_cold3['lease_id']}/delivered")
+    bot.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-t235-e2e',
+      'modes': ['queue', 'jump', 'steer'],
+      'capabilities': {'steer': True},
+      'active_message_id': m_cold3,
+      'owner_activity': None,
+      'status': {'busy': True, 'activity': {'state': 'busy', 'turn_started_at': time.time() - 1}},
+    })
+    bot.call('PUT', f'/api/v1/messages/{m_cold3}/progress', {
+      'phase': 'working',
+      'summary': 'Cold css split',
+      'bullets': [
+        {'tag': 'bash', 'state': 'done', 'text': 'make build TARGET=release', 'summary': 'Build app', 'full_text': build_css_ft},
+        {'tag': 'pytest', 'state': 'active', 'text': 'pytest -q tests/cold_suite.py', 'summary': 'Run cold test', 'full_text': test_cold_ft},
+      ],
+    })
+    cc3.wait_for(
+      f"document.querySelectorAll('[data-live-for=\"{m_cold3}\"] .has-full').length === 2 && "
+      f"!!window.LyraWorkPop && !!document.querySelector('link[data-lyra-lazy-pending][href*=\"work-pop\"]')",
+      timeout=8,
+    )
+    self.assertFalse(cc3.eval("!!document.querySelector('.work-pop')"))
+    cc3.eval(f"document.querySelectorAll('[data-live-for=\"{m_cold3}\"] .has-full')[0].focus()")
+    _send_key(cc3, 'Enter', 'Enter', 13)
+    xy3 = cc3.eval(f"(() => {{ const r = document.querySelectorAll('[data-live-for=\"{m_cold3}\"] .has-full')[1].getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()")
+    cc3.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': xy3[0], 'y': xy3[1]})
+    rel3.set()
+    cc3.wait_for(f"!document.querySelector('.work-pop')?.hidden && document.querySelector('.work-pop-body')?.textContent === {json.dumps(build_css_ft)}", timeout=8)
+    self.assertEqual(cc3.eval("document.querySelector('.work-pop-pin').getAttribute('aria-pressed')"), 'true')
+    self.assertTrue(cc3.eval(f"document.activeElement === document.querySelectorAll('[data-live-for=\"{m_cold3}\"] .has-full')[0]"))
+    self.assertEqual([e for e in cc3.console_problems() if not expected_login_401(e)], [])
+    bot.call('POST', f'/api/v1/messages/{m_cold3}/reply', {'body': 'Done cold3.'})
+
+    # Jobs #14373 #2: Enter -> Escape -> adjacent SSE update while /static/work-pop.js is held MUST NOT reopen unpinned!
+    rel4 = self.proxy.qa.hold_next('/static/work-pop.js', timeout=20)
+    self.addCleanup(rel4.set)
+    cc4 = Chrome().open_page(1280, 800)
+    self.addCleanup(cc4.close)
+    qa_shots._start(cc4, self.proxy.base)
+    self.assertTrue(cc4.eval("__qa.open('FullPopBot')"))
+    self.assertFalse(cc4.eval("!!window.LyraWorkPop"))
+    build_esc_ft = 'make build TARGET=escape\necho build_esc_done'
+    m_cold4 = self.board.owner.call('POST', '/api/v1/messages', {'to': bot.pid, 'body': 'Cold esc test'})['message']['id']
+    c_cold4 = bot.call('POST', '/api/v1/deliveries/claim?wait=0')
+    self.assertEqual(c_cold4['message']['id'], m_cold4)
+    bot.call('POST', f"/api/v1/deliveries/{c_cold4['lease_id']}/delivered")
+    bot.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-t235-e2e',
+      'modes': ['queue', 'jump', 'steer'],
+      'capabilities': {'steer': True},
+      'active_message_id': m_cold4,
+      'owner_activity': None,
+      'status': {'busy': True, 'activity': {'state': 'busy', 'turn_started_at': time.time() - 1}},
+    })
+    bot.call('PUT', f'/api/v1/messages/{m_cold4}/progress', {
+      'phase': 'working',
+      'summary': 'Cold esc step1',
+      'bullets': [
+        {'tag': 'bash', 'state': 'done', 'text': 'make build TARGET=escape', 'summary': 'Build escape', 'full_text': build_esc_ft},
+        {'tag': 'pytest', 'state': 'active', 'text': 'pytest -q tests/cold_suite.py', 'summary': 'Run cold test', 'full_text': test_cold_ft},
+      ],
+    })
+    cc4.wait_for(f"document.querySelectorAll('[data-live-for=\"{m_cold4}\"] .has-full').length === 2", timeout=8)
+    self.assertFalse(cc4.eval("!!window.LyraWorkPop"))
+    cc4.eval(f"document.querySelectorAll('[data-live-for=\"{m_cold4}\"] .has-full')[0].focus()")
+    _send_key(cc4, 'Enter', 'Enter', 13)
+    _send_key(cc4, 'Escape', 'Escape', 27)
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{m_cold4}/progress', {
+      'phase': 'working',
+      'summary': 'Cold esc adjacent',
+      'bullets': [
+        {'tag': 'bash', 'state': 'done', 'text': 'make build TARGET=escape', 'summary': 'Build escape', 'full_text': build_esc_ft},
+        {'tag': 'pytest', 'state': 'done', 'text': 'pytest -q tests/cold_suite.py --passed', 'summary': 'Run cold test', 'full_text': test_cold_ft},
+      ],
+    })
+    cc4.wait_for(f"(document.querySelector('[data-live-for=\"{m_cold4}\"] .live-label')?.textContent || '').includes('Cold esc adjacent')", timeout=8)
+    self.assertFalse(cc4.eval("!!window.LyraWorkPop"))
+    self.assertTrue(cc4.eval(f"document.activeElement === document.querySelectorAll('[data-live-for=\"{m_cold4}\"] .has-full')[0]"))
+    # John #14375 P3: marking Build (failed) after Escape must also keep focus without re-arming popover.
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{m_cold4}/progress', {
+      'phase': 'working',
+      'summary': 'Cold esc failed',
+      'bullets': [
+        {'tag': 'bash', 'state': 'done', 'text': 'make build TARGET=escape (failed)', 'summary': 'Build escape', 'full_text': build_esc_ft},
+        {'tag': 'pytest', 'state': 'done', 'text': 'pytest -q tests/cold_suite.py --passed', 'summary': 'Run cold test', 'full_text': test_cold_ft},
+      ],
+    })
+    cc4.wait_for(f"(document.querySelector('[data-live-for=\"{m_cold4}\"] .live-label')?.textContent || '').includes('Cold esc failed')", timeout=8)
+    self.assertFalse(cc4.eval("!!window.LyraWorkPop"))
+    self.assertTrue(cc4.eval(f"document.activeElement === document.querySelectorAll('[data-live-for=\"{m_cold4}\"] .has-full')[0]"))
+    rel4.set()
+    cc4.wait_for("!!window.LyraWorkPop", timeout=8)
+    time.sleep(0.3)
+    self.assertTrue(cc4.eval("!document.querySelector('.work-pop') || document.querySelector('.work-pop').hidden"),
+                    'Jobs #14373 #2 / John #14375: cancelled popover must NOT reopen after Escape + adjacent/(failed) SSE updates')
+    self.assertTrue(cc4.eval(f"document.activeElement === document.querySelectorAll('[data-live-for=\"{m_cold4}\"] .has-full')[0]"))
+    self.assertEqual([e for e in cc4.console_problems() if not expected_login_401(e)], [])
+    bot.call('POST', f'/api/v1/messages/{m_cold4}/reply', {'body': 'Done cold4.'})
+
+    # Bojack #14401 P3: Work Inspector <dialog> open while work-pop.js is held -> Enter -> first Escape cancels
+    # pending popover ONLY (keeping #work-drawer open), second Escape closes #work-drawer, delayed JS stays closed!
+    rel5 = self.proxy.qa.hold_next('/static/work-pop.js', timeout=20)
+    self.addCleanup(rel5.set)
+    cc5 = Chrome().open_page(1280, 800)
+    self.addCleanup(cc5.close)
+    qa_shots._start(cc5, self.proxy.base)
+    drawer_cold_ft = 'make package TARGET=drawer\necho drawer_cold_done'
+    m_cold5 = self.board.owner.call('POST', '/api/v1/messages', {'to': bot.pid, 'body': 'Cold drawer Esc test'})['message']['id']
+    c_cold5 = bot.call('POST', '/api/v1/deliveries/claim?wait=0')
+    self.assertEqual(c_cold5['message']['id'], m_cold5)
+    bot.call('POST', f"/api/v1/deliveries/{c_cold5['lease_id']}/delivered")
+    bot.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-t235-e2e',
+      'modes': ['queue', 'jump', 'steer'],
+      'capabilities': {'steer': True},
+      'active_message_id': m_cold5,
+      'owner_activity': None,
+      'status': {'busy': True, 'activity': {'state': 'busy', 'turn_started_at': time.time() - 1}},
+    })
+    bot.call('PUT', f'/api/v1/messages/{m_cold5}/progress', {
+      'phase': 'working',
+      'summary': 'Cold drawer step',
+      'bullets': [
+        {'tag': 'bash', 'state': 'active', 'text': 'make package TARGET=drawer', 'summary': 'Package drawer', 'full_text': drawer_cold_ft},
+      ],
+    })
+    cc5.eval(f"openWorkInspector({bot.pid})")
+    cc5.wait_for("document.getElementById('work-drawer').open && !!document.querySelector('#work-body .wi-live-card .has-full')", timeout=8)
+    self.assertFalse(cc5.eval("!!window.LyraWorkPop"))
+    cc5.eval("document.querySelector('#work-body .wi-live-card .has-full').focus()")
+    _send_key(cc5, 'Enter', 'Enter', 13)
+    _send_key(cc5, 'Escape', 'Escape', 27)
+    time.sleep(0.15)
+    self.assertTrue(cc5.eval("document.getElementById('work-drawer').open"),
+                    'Bojack #14401 P3: first Escape MUST cancel pending cold popover only, leaving #work-drawer open')
+    _send_key(cc5, 'Escape', 'Escape', 27)
+    cc5.wait_for("!document.getElementById('work-drawer').open", timeout=5)
+    rel5.set()
+    cc5.wait_for("!!window.LyraWorkPop", timeout=8)
+    time.sleep(0.3)
+    self.assertTrue(cc5.eval("!document.querySelector('.work-pop') || document.querySelector('.work-pop').hidden"),
+                    'Bojack #14401 P3: cancelled cold popover MUST stay closed after delayed load')
+    self.assertEqual([e for e in cc5.console_problems() if not expected_login_401(e)], [])
+    bot.call('POST', f'/api/v1/messages/{m_cold5}/reply', {'body': 'Done cold5.'})
+
+    # 5. Phone (390x844): no horizontal overflow on bullet cue & popover fits viewport cleanly.
+    bot.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-t235-e2e',
+      'modes': ['queue', 'jump', 'steer'],
+      'capabilities': {'steer': True},
+      'active_message_id': None,
+      'owner_activity': None,
+      'status': {'busy': True, 'activity': {'state': 'busy', 'turn_started_at': time.time() - 1}},
+    })
+    m_mob = self.board.owner.call('POST', '/api/v1/messages', {'to': bot.pid, 'body': 'Mobile popover check'})['message']['id']
+    cm = bot.call('POST', '/api/v1/deliveries/claim?wait=0')
+    bot.call('POST', f"/api/v1/deliveries/{cm['lease_id']}/delivered")
+    bot.call('PUT', f'/api/v1/messages/{m_mob}/progress', {
+      'phase': 'working',
+      'summary': 'Mobile step',
+      'bullets': [{'tag': 'bash', 'state': 'active', 'text': inline_cmd, 'full_text': multiline_cmd}],
+    })
+    cmob = Chrome().open_page(390, 844, mobile=True)
+    self.addCleanup(cmob.close)
+    qa_shots._start(cmob, self.proxy.base)
+    self.assertTrue(cmob.eval("__qa.open('FullPopBot')"))
+    cmob.wait_for(f"!!document.querySelector('[data-live-for=\"{m_mob}\"] .has-full') && !!window.LyraWorkPop", timeout=8)
+    overflow = cmob.eval("""(() => {
+      const c = document.querySelector('#messages .work-card');
+      return c.scrollWidth - c.clientWidth;
+    })()""")
+    self.assertLessEqual(overflow, 1)
+    cmob.eval(f"document.querySelector('[data-live-for=\"{m_mob}\"] .has-full').click()")
+    cmob.wait_for("!document.querySelector('.work-pop').hidden", timeout=5)
+    geom = cmob.eval("""(() => {
+      const r = document.querySelector('.work-pop').getBoundingClientRect();
+      return { left: r.left, right: r.right, vw: window.innerWidth };
+    })()""")
+    self.assertGreaterEqual(geom['left'], 7)
+    self.assertLessEqual(geom['right'], geom['vw'] - 7)
+    # Going back to conversation list on mobile closes pinned popover and clears command text.
+    cmob.eval("document.querySelector('#conv-header .conv-back').click()")
+    cmob.wait_for("document.querySelector('.work-pop').hidden && document.querySelector('.work-pop-body').textContent === ''", timeout=5)
+    self.assertEqual([e for e in cmob.console_problems() if not expected_login_401(e)], [])
+
+    # 6. Tab switch, conversation switch, and in-app sign-out (401 / showLogin) must close & wipe pinned .work-pop.
+    c.wait_for(f"!!document.querySelector('[data-live-for=\"{m_mob}\"] .has-full')", timeout=8)
+    c.eval(f"document.querySelector('[data-live-for=\"{m_mob}\"] .has-full').click()")
+    c.wait_for("!document.querySelector('.work-pop').hidden", timeout=5)
+    self.assertEqual(c.eval("document.querySelector('.work-pop-body').textContent"), multiline_cmd)
+    c.eval('document.querySelector(\'.tab[data-tab="projects"]\').click()')
+    c.wait_for("document.querySelector('.work-pop').hidden && document.querySelector('.work-pop-body').textContent === ''", timeout=5)
+    c.eval('document.querySelector(\'.tab[data-tab="chats"]\').click()')
+
+    c.wait_for(f"!!document.querySelector('[data-live-for=\"{m_mob}\"] .has-full')", timeout=8)
+    c.eval(f"document.querySelector('[data-live-for=\"{m_mob}\"] .has-full').click()")
+    c.wait_for("!document.querySelector('.work-pop').hidden", timeout=5)
+    self.assertTrue(c.eval("__qa.open('Gem')"))
+    c.wait_for("document.querySelector('.work-pop').hidden && document.querySelector('.work-pop-body').textContent === ''", timeout=5)
+
+    self.assertTrue(c.eval("__qa.open('FullPopBot')"))
+    c.wait_for(f"!!document.querySelector('[data-live-for=\"{m_mob}\"] .has-full')", timeout=8)
+    c.eval(f"document.querySelector('[data-live-for=\"{m_mob}\"] .has-full').click()")
+    c.wait_for("!document.querySelector('.work-pop').hidden", timeout=5)
+    self.assertEqual(c.eval("document.querySelector('.work-pop-body').textContent"), multiline_cmd)
+    c.eval("document.getElementById('logout').click()")
+    c.wait_for("!document.getElementById('login').hidden && document.getElementById('main').hidden", timeout=8)
+    c.wait_for("document.querySelector('.work-pop').hidden && document.querySelector('.work-pop-body').textContent === ''", timeout=5)
+    self.assertEqual(c.eval("fetch('/api/v1/auth/me').then(r => r.status)"), 401)
+    self.assertTrue(c.eval("document.querySelector('.work-pop').hidden"))
+    self.assertEqual(c.eval("document.querySelector('.work-pop-body').textContent"), '')
+    self.assertEqual([e for e in c.console_problems() if not expected_login_401(e)], [])
+
 
 if __name__ == '__main__':
   unittest.main()

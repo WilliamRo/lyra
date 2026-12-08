@@ -588,6 +588,28 @@
     var c = L.cleanProgress({ phase: 'working', summary: 's', bullets: [{ text: 'x', status: 'weird' }, { text: '' }, 3] });
     assert.deep(c.bullets, [{ text: 'x', status: 'pending' }]);
     assert.eq(L.cleanProgress({ phase: 'hacking' }), null);
+    // Optional full_text: keep newlines & tabs, strip other control chars, clip at 2000 with ellipsis, omit when empty or equal to text.
+    var over = 'echo start\n\t' + 'a'.repeat(2050);
+    var longSum = 'Inspect build output for ' + 'x'.repeat(120);
+    var cleanedFt = L.cleanProgress({
+      phase: 'working',
+      bullets: [
+        { text: 'echo a', state: 'done', full_text: 'echo\x00\x07\x1b a' },
+        { text: 'empty', state: 'done', full_text: '  \x07\n  ' },
+        { text: 'echo multi', state: 'done', full_text: 'echo\r\n\tmulti\x0bline', summary: 'Run\r\n\tmulti\x07  summary' },
+        { text: 'long cmd', state: 'active', full_text: over, summary: longSum },
+        { text: 'blank sum', state: 'done', summary: '   \x07\n  ' },
+      ],
+    });
+    assert.eq(cleanedFt.bullets[0].full_text, undefined, 'equal after control-char scrub is omitted');
+    assert.eq(cleanedFt.bullets[1].full_text, undefined, 'control/whitespace-only full_text is omitted');
+    assert.eq(cleanedFt.bullets[2].full_text, 'echo\n\tmultiline', 'preserves newline and tab cleanly');
+    assert.eq(cleanedFt.bullets[2].summary, 'Run multi summary', 'normalizes summary to single line without control chars');
+    assert.eq(cleanedFt.bullets[3].full_text.length, 2000);
+    assert.ok(cleanedFt.bullets[3].full_text.endsWith('\u2026'), 'clips >2000 full_text with trailing ellipsis');
+    assert.eq(cleanedFt.bullets[3].summary.length, 120);
+    assert.ok(cleanedFt.bullets[3].summary.endsWith('\u2026'), 'clips >120 summary with trailing ellipsis');
+    assert.eq(cleanedFt.bullets[4].summary, undefined, 'whitespace/control-only summary is omitted');
   });
 
   test('lifecycle: server progress (bullet state, stale flag)', function () {
@@ -693,6 +715,21 @@
       assert.eq(L.summarizeBullet(d).text, 'Permission denied', d.tag + ': denied stays Permission denied');
     });
     assert.deep(L.summarizeBullets(denied), [{ text: 'Permission denied \u00d77', status: 'done' }]);
+
+    // Summary mode prefers bullet.summary over generic Ran <program>, preserves full_text & xN collapse,
+    // and keeps Permission denied precedent over summary.
+    var intentBullets = [
+      { tag: 'python3', status: 'done', text: 'python3 -c "print(1)"', summary: 'Verify config parser', full_text: 'python3 -c\n"print(1)"' },
+      { tag: 'python3', status: 'done', text: 'python3 -c "print(2)"', summary: 'Verify config parser', full_text: 'python3 -c\n"print(2)"' },
+      { tag: 'bash', status: 'done', text: 'curl -s https://example.com (failed)', summary: 'Check health endpoint' },
+      { tag: 'bash', status: 'done', text: 'Permission denied (read_only)', summary: 'Ignored denied intent' },
+    ];
+    assert.deep(L.summarizeBullets(intentBullets), [
+      { text: 'Verify config parser \u00d72', status: 'done', full_text: 'python3 -c\n"print(2)"' },
+      { text: 'Check health endpoint (failed)', status: 'done' },
+      { text: 'Permission denied', status: 'done' },
+    ]);
+    assert.eq(L.hasRichBullets([{ text: 'Ran a command', status: 'done', summary: 'Inspect repo' }]), true);
   });
 
   // ---------------------------------------------------------------------------
