@@ -95,6 +95,8 @@ def anthropic_identity(profile):
 
 
 def local_identity(cfg):
+    if cfg.get("auth_mode") == "api_key":
+        return None
     profile = profile_directory(cfg)
     if cfg.get("kind") == "codex" or (cfg["lyra_provider"] == "openai" and cfg.get("account_report")):
         return openai_identity(profile)

@@ -186,6 +186,9 @@ class LocalPoolConfigTests(unittest.TestCase):
                 ws_root.mkdir()
                 doc = json.loads(json.dumps(raw))
                 doc["workspaces"] = [str(ws_root)]
+                for name, provider in doc["providers"].items():
+                    if provider.get("profile_dir"):
+                        provider["profile_dir"] = str(config.private_directory(tmp_root / name))
                 for row in doc["sessions"]:
                     ws = ws_root / row["handle"]
                     ws.mkdir(exist_ok=True)
@@ -193,10 +196,11 @@ class LocalPoolConfigTests(unittest.TestCase):
 
                 fake_win_which = (
                     mock.patch("shutil.which", return_value=sys.executable)
-                    if os.name == "nt" and path.name == "host.codex.json"
+                    if os.name == "nt" and any(p.get("kind") == "codex" for p in doc["providers"].values())
                     else mock.patch("os.getpid", wraps=os.getpid)
                 )
-                with fake_win_which:
+                host_home = mock.patch.object(Path, "home", return_value=tmp_root)
+                with fake_win_which, host_home:
                     validated = config.validate(doc)
                 self.assertEqual(len(validated), len(doc["sessions"]))
 
@@ -206,7 +210,7 @@ class LocalPoolConfigTests(unittest.TestCase):
                     cfg_file, (json.dumps(doc, indent=2) + "\n").encode("utf-8"), private_acl=True
                 )
                 state_dir = tmp_root / "state"
-                with fake_win_which, mock.patch.dict(
+                with fake_win_which, host_home, mock.patch.dict(
                     "os.environ",
                     {"LYRA_LEGATUS_CONFIG": str(cfg_file), "LYRA_LEGATUS_STATE_DIR": str(state_dir)},
                 ):

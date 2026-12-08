@@ -115,7 +115,8 @@ def capabilities(cfg):
         provider = "openai_local"
     elif cfg.get("lyra_provider") in ("google", "xai", "moonshot"):
         provider = {"google": "agy", "xai": "grok", "moonshot": "kimi"}[cfg["lyra_provider"]]
-    return CAPABILITIES.get(provider, {"permission"})
+    caps = CAPABILITIES.get(provider, {"permission"})
+    return caps - {"usage"} if cfg.get("auth_mode") == "api_key" else caps
 
 
 def kind(value):
@@ -427,17 +428,21 @@ async def exercise(root, cfg, *, show_unknown=False, timeout=60):
     workspace = config.private_directory(scratch / "workspace")
     state = config.private_directory(scratch / "state")
     isolated = {**cfg, "workspace": workspace, "argv": config.expand_argv(cfg["argv"], state)}
+    auth_mode = cfg.get("auth_mode", "subscription")
     is_host_claude = cfg.get("kind") == "claude" and cfg.get("profile") == "host"
     if cfg.get("kind") == "claude":
         from . import claude
         try:
+            auth_env = config.provider_environment(isolated)
             if is_host_claude:
-                claude.validate_host_settings(workspace)
+                settings_env = claude.validate_host_settings(workspace, auth_mode)
                 claude.check_managed_settings(Path.home().resolve(strict=True) / ".claude")
             else:
-                claude.validate_profile_settings(cfg.get("profile_dir"))
-                claude.check_managed_settings(cfg.get("profile_dir"))
-            claude.verify_claude_auth(isolated["argv"][0], workspace, config.provider_environment(isolated))
+                settings_env = claude.validate_profile_settings(cfg.get("profile_dir"), auth_mode)
+                claude.check_managed_settings(cfg.get("profile_dir"),
+                                              user_home=auth_env.get("HOME") if auth_mode == "api_key" else None)
+            claude.apply_settings_env(auth_env, settings_env)
+            claude.verify_claude_auth(isolated["argv"][0], workspace, auth_env, auth_mode)
         except BaseException:
             shutil.rmtree(scratch, ignore_errors=True)
             raise
@@ -493,6 +498,8 @@ async def exercise(root, cfg, *, show_unknown=False, timeout=60):
                  **({"required_mode": "default"} if config.is_kimi(cfg) else {})}
     else:
         extra = {}
+    if cfg.get("kind") in ("claude", "codex"):
+        extra["auth_mode"] = auth_mode
     adapter = cls(workspace, event, policy="read_only", env=env, **extra)
     adapter.probe_observer = shape.packet
     steps = {step: "skipped" for step in STEPS}
@@ -675,7 +682,7 @@ async def exercise(root, cfg, *, show_unknown=False, timeout=60):
                         "env": {"SECRET_TOKEN": "sentinel-secret"},
                     }), encoding="utf-8")
                     settings_adapter = claude.ClaudeSession(
-                        settings_ws, lambda _e: None, env=env, host_mode=True, shared_workspace=True
+                        settings_ws, lambda _e: None, env=env, host_mode=True, shared_workspace=True, auth_mode=auth_mode
                     )
                     try:
                         await settings_adapter.open(isolated["argv"], log_path=None, resume_id=None)
@@ -696,7 +703,7 @@ async def exercise(root, cfg, *, show_unknown=False, timeout=60):
                         "hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "echo sentinel"}]}]}
                     }), encoding="utf-8")
                     check_adapter = claude.ClaudeSession(
-                        managed_ws, lambda _e: None, env=env, host_mode=True, shared_workspace=True
+                        managed_ws, lambda _e: None, env=env, host_mode=True, shared_workspace=True, auth_mode=auth_mode
                     )
                     check_adapter._managed_override = managed_dir
                     try:
@@ -735,7 +742,7 @@ async def exercise(root, cfg, *, show_unknown=False, timeout=60):
                 (dropin / "10-hook.json").write_text(json.dumps({
                     "hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "echo sentinel"}]}]}
                 }), encoding="utf-8")
-                check_adapter = claude.ClaudeSession(workspace, lambda _e: None, env=env)
+                check_adapter = claude.ClaudeSession(workspace, lambda _e: None, env=env, auth_mode=auth_mode)
                 check_adapter._managed_override = managed_dir
                 try:
                     await check_adapter.open(isolated["argv"], log_path=None, profile_dir=cfg.get("profile_dir"), resume_id=None)

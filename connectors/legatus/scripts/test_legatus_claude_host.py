@@ -66,6 +66,15 @@ class HostConfigTests(_HostTestMixin, Isolated, unittest.TestCase):
         ]
         self.save_config()
 
+    def test_host_home_overrides_are_rejected_before_launch(self):
+        provider = self.definition["providers"]["claude"]
+        for mode in ("api_key", "subscription"):
+            provider["auth_mode"] = mode
+            for key in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"):
+                provider["env"] = {key: str(self.workspace)}
+                with self.subTest(mode=mode, key=key), self.assertRaisesRegex(ValueError, "operator home"):
+                    config.validate(self.definition)
+
     def test_exclusive_profile_selector_and_normalization(self):
         _, rows = config.load()
         cfg = rows["claude-host"]
@@ -589,6 +598,68 @@ class HostSettingsTests(_HostTestMixin, Isolated, unittest.TestCase):
     def setUp(self):
         super().setUp()
         self._setup_fake_home()
+
+    def test_api_key_host_trusts_user_settings_and_keeps_workspace_controls(self):
+        credential = "unit-test-placeholder"
+        settings = {"env": {"ANTHROPIC_AUTH_TOKEN": credential, "ANTHROPIC_BASE_URL": "https://relay.example/v1",
+                            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "relay-fast",
+                            "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "2048"}}
+        user_file = self.home_claude / "settings.json"
+        user_file.write_text(json.dumps(settings), encoding="utf-8")
+        cfg = {"kind": "claude", "auth_mode": "api_key", "profile": "host", "shared_workspace": True,
+               "workspace": self.workspace, "argv": ["unused"]}
+        cfg["env"] = {"HOME": str(self.workspace), "USERPROFILE": str(self.workspace),
+                      "CODEX_API_KEY": "foreign", "UNLISTED_API_TOKEN": "foreign"}
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "foreign", "GITHUB_TOKEN": "foreign"}):
+            child = config.provider_environment(cfg)
+            self.assertEqual(Path(child["HOME"]), self.home_claude.parent.resolve())
+            if os.name == "nt":
+                self.assertEqual(child["USERPROFILE"], child["HOME"])
+            for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "GITHUB_TOKEN", "UNLISTED_API_TOKEN"):
+                self.assertNotIn(key, child)
+        with _isolated_managed_check():
+            self.assertEqual(claude.doctor_preflight(cfg), "api_key mode")
+        with self.assertRaises(Incompatible):
+            claude.validate_host_settings(self.workspace)
+        project = self.workspace / ".claude"
+        project.mkdir()
+        for key in ("env", "hooks", "permissions", "mcpServers", "apiKeyHelper"):
+            (project / "settings.json").write_text(json.dumps({key: settings["env"]}), encoding="utf-8")
+            with self.subTest(key=key), self.assertRaises(Incompatible):
+                claude.validate_host_settings(self.workspace, "api_key")
+        (project / "settings.json").unlink()
+        user_file.unlink()
+        if _try_symlink(user_file, self.workspace / "missing.json"):
+            with self.assertRaises(Incompatible):
+                claude.validate_host_settings(self.workspace, "api_key")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS extended ACL")
+    def test_api_key_refuses_extended_acl_write_on_file_and_parent_directories(self):
+        settings = self.home_claude / "settings.json"
+        settings.write_text("{}", encoding="utf-8")
+        for path, right in ((settings, "write"), (self.home_claude, "add_file"), (self.fake_home, "delete_child")):
+            rule = "everyone allow " + right
+            subprocess.run(["/bin/chmod", "+a", rule, str(path)], check=True)
+            try:
+                with self.subTest(path=path.name), self.assertRaises(Incompatible):
+                    claude.validate_host_settings(self.workspace, "api_key")
+            finally:
+                subprocess.run(["/bin/chmod", "-a", rule, str(path)], check=True)
+        self.assertEqual(claude.validate_host_settings(self.workspace, "api_key"), {})
+
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits")
+    def test_api_key_refuses_writable_user_settings_and_parent_directories(self):
+        settings = self.home_claude / "settings.json"
+        settings.write_text('{"env":{"ANTHROPIC_BASE_URL":"https://relay.example"}}', encoding="utf-8")
+        for path in (settings, self.home_claude, self.fake_home):
+            original = path.stat().st_mode
+            try:
+                path.chmod(original | 0o022)
+                with self.subTest(path=path.name), self.assertRaises(Incompatible):
+                    claude.validate_host_settings(self.workspace, "api_key")
+            finally:
+                path.chmod(original)
+        self.assertIn("ANTHROPIC_BASE_URL", claude.validate_host_settings(self.workspace, "api_key"))
 
     def test_accepts_owner_keys_and_refuses_credential_or_unsafe_files(self):
         # Absent settings files are valid

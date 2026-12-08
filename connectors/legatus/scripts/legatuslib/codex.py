@@ -146,7 +146,8 @@ class CodexSession:
     CANCEL_GRACE = 10
 
     def __init__(self, workspace, on_event, *, policy="read_only", prepare_prompt=None, hide_tag=None,
-                 env=None, show_program_names=True, work_steps=None, control_timeout=30):
+                 env=None, show_program_names=True, work_steps=None, control_timeout=30, auth_mode="subscription"):
+        self.auth_mode = auth_mode
         self.workspace = Path(workspace).resolve()
         self.on_event, self.policy, self.prepare_prompt = on_event, policy, prepare_prompt
         self.hide_tag, self.env = hide_tag, env
@@ -194,6 +195,9 @@ class CodexSession:
         self._catalog_seen = set()
         self.next_catalog_retry = 0
         self.catalog_backoff = 1
+        # Relay errors on stderr may include authorization headers.
+        if self.auth_mode == "api_key":
+            log_path = None
         self.connection = await Connection.open([*argv, "--listen", "stdio://"], self.workspace, log_path,
                                                self.notify, self.approval, env=self.env, envelope="lite", observer=self.probe_observer)
         try:
@@ -205,6 +209,10 @@ class CodexSession:
             self.version = token(user_agent.split("/", 1)[1]) if isinstance(user_agent, str) and "/" in user_agent else None
             await self.connection.notify("initialized", {})
             auth = await self.rpc("account/read", {})
+            if self.auth_mode == "api_key" and auth.get("requiresOpenaiAuth") is not False:
+                account = auth.get("account")
+                if not isinstance(account, dict) or account.get("type") != "apiKey":
+                    raise TransportError("auth_required")
             if auth.get("account") is None and auth.get("requiresOpenaiAuth"):
                 raise TransportError("auth_required")
             self.schedule_discovery()
@@ -302,8 +310,11 @@ class CodexSession:
         if rows:
             self.sample = Sample(rows, time.monotonic(), time.time(), identity)
 
+    def _account_identity(self):
+        return None if self.auth_mode == "api_key" else openai_identity(self.profile_dir)
+
     async def refresh_usage(self):
-        before = openai_identity(self.profile_dir)
+        before = self._account_identity()
         if before != self._quota_identity:
             self._quota_identity = self.sample = None
         if not before or self._quota_unsupported:
@@ -317,13 +328,13 @@ class CodexSession:
             return
         except (TransportError, OSError, asyncio.TimeoutError):
             return
-        if before != openai_identity(self.profile_dir):
+        if before != self._account_identity():
             self._quota_identity = self.sample = None
             return
         self._usage(result, before)
 
     def schedule_usage_refresh(self, *, force=False):
-        current = openai_identity(self.profile_dir)
+        current = self._account_identity()
         if self._quota_identity != current:
             self._quota_identity = self.sample = None
         if (not current or not self.connection or self.connection.closed or self._quota_unsupported
@@ -338,11 +349,15 @@ class CodexSession:
 
     async def usage_for_checkin(self):
         """Return the current sample without waiting for the optional provider RPC."""
-        await asyncio.to_thread(openai_identity, self.profile_dir)
+        if self.auth_mode == "api_key":
+            return None
+        await asyncio.to_thread(self._account_identity)
         self.schedule_usage_refresh()
         return self.rate_limits_usage()
 
     def rate_limits_usage(self):
+        if self.auth_mode == "api_key":
+            return None
         if self.sample and time.monotonic() - self.sample.measured < MAX_AGE:
             return self.sample
         return None
@@ -375,7 +390,7 @@ class CodexSession:
     def notify(self, method, params):
         if method == "account/rateLimits/updated":
             # An unsolicited notification carries no verified local profile identity.
-            current = openai_identity(self.profile_dir)
+            current = self._account_identity()
             if current != self._quota_identity:
                 self._quota_identity = self.sample = None
             elif current and (self._quota_task is None or self._quota_task.done()):

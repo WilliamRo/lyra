@@ -86,10 +86,10 @@ def _write_claude_account(profile_dir, *, acc_uuid="acc-1", org_uuid="org-1",
 def _isolated_managed_check():
     real_check = claude.check_managed_settings
 
-    def wrapper(profile_dir=None, *, _override_root=None, _platform=None):
+    def wrapper(profile_dir=None, *, user_home=None, _override_root=None, _platform=None):
         if _override_root is not None:
-            return real_check(profile_dir, _override_root=_override_root, _platform=_platform)
-        return real_check(profile_dir, _platform="isolated-test")
+            return real_check(profile_dir, user_home=user_home, _override_root=_override_root, _platform=_platform)
+        return real_check(profile_dir, user_home=user_home, _platform="isolated-test")
 
     return patch.object(claude, "check_managed_settings", side_effect=wrapper)
 
@@ -209,6 +209,136 @@ class ConfigAndLaunchTests(Isolated, unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "disjoint"):
                 config.validate(doc)
 
+    def test_api_mode_config_precedence_and_pool_guard(self):
+        provider = self.definition["providers"]["claude"]
+        row = self.definition["sessions"][0]
+        provider.update(auth_mode="api_key", lyra_provider="deepseek")
+        cfg = config.validate(self.definition)[row["handle"]]
+        self.assertEqual((cfg["auth_mode"], cfg["lyra_provider"]), ("api_key", "deepseek"))
+        self.assertIsNone(quota.local_identity(cfg))
+        row["account_report"] = True
+        with self.assertRaisesRegex(ValueError, "account_report"):
+            config.validate(self.definition)
+        row["auth_mode"] = "subscription"
+        self.assertEqual(config.validate(self.definition)[row["handle"]]["auth_mode"], "subscription")
+        for bad in (None, False, "apikey"):
+            provider["auth_mode"] = bad
+            with self.assertRaisesRegex(ValueError, "auth_mode"):
+                config.validate(self.definition)
+        provider.update(kind="acp", auth_mode="subscription")
+        with self.assertRaisesRegex(ValueError, "auth_mode"):
+            config.validate(self.definition)
+        del provider["auth_mode"]
+        with self.assertRaisesRegex(ValueError, "auth_mode"):
+            config.validate(self.definition)
+
+    def test_api_key_profile_settings_doctor_and_environment(self):
+        cfg = config.validate(self.definition)["agy-test"]
+        credential = "test-value-not-a-credential"
+        allowed = {"ANTHROPIC_AUTH_TOKEN": credential, "ANTHROPIC_BASE_URL": "https://relay.example/anthropic",
+                   "ANTHROPIC_DEFAULT_SONNET_MODEL": "relay-chat", "ANTHROPIC_SMALL_FAST_MODEL": "relay-fast",
+                   "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "API_TIMEOUT_MS": "30000"}
+        settings = _private_write(self.profile / "settings.json", json.dumps({"env": allowed}))
+        cfg.update(auth_mode="api_key", env={"CLAUDE_CODE_OAUTH_TOKEN": credential, "CLAUDE_CONFIG_DIR": "wrong",
+                                            "ANTHROPIC_PROFILE": "other", "ANTHROPIC_OTHER": "drop",
+                                            "CLAUDECODE": "1", "GIT_TERMINAL_PROMPT": "1"})
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": ""}):
+            with _isolated_managed_check():
+                self.assertEqual(claude.doctor_preflight(cfg), "api_key mode")
+            env = config.provider_environment(cfg)
+            for key in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_OTHER", "CLAUDECODE"):
+                self.assertNotIn(key, env)
+            self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(self.profile))
+            self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+            for key in ("DISABLE_UPDATES", "DISABLE_AUTOUPDATER", "DISABLE_AUTO_COMPACT"):
+                self.assertEqual(env[key], "1")
+            for key in ("hooks", "permissions", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport",
+                        "otelHeadersHelper", "mcpServers", "statusLine", "fileSuggestion"):
+                _private_write(settings, json.dumps({"env": allowed, key: {}}))
+                with self.subTest(key=key), self.assertRaises(Incompatible):
+                    claude.doctor_preflight(cfg)
+            for bad_env in ([], {"ANTHROPIC_API_KEY": {}}, {"UNKNOWN": credential},
+                            {"CLAUDE_CODE_OAUTH_TOKEN": credential}):
+                _private_write(settings, json.dumps({"env": bad_env}))
+                with self.assertRaises(Incompatible) as rejected:
+                    claude.doctor_preflight(cfg)
+                self.assertNotIn(credential, str(rejected.exception))
+            for url in ("http://private.example", "ftp://localhost/x", "https://",
+                        "https://a.example/ x", "https://a.example/\\tx", "http://[::1]extra", "http://localhost:99999"):
+                _private_write(settings, json.dumps({"env": {**allowed, "ANTHROPIC_BASE_URL": url}}))
+                with self.subTest(url=url), self.assertRaises(Incompatible):
+                    claude.doctor_preflight(cfg)
+            _private_write(settings, '{"env": {}}')
+            with _isolated_managed_check(), self.assertRaises(TransportError) as missing:
+                claude.doctor_preflight(cfg)
+            self.assertEqual(missing.exception.kind, "auth_required")
+            cfg["env"].update(ANTHROPIC_API_KEY=credential, ANTHROPIC_BASE_URL="http://[::1]:8080/anthropic")
+            with _isolated_managed_check():
+                self.assertEqual(claude.doctor_preflight(cfg), "api_key mode")
+
+    def test_api_settings_conflict_transport_overrides_and_absent_process_home(self):
+        cfg = config.validate(self.definition)["agy-test"]
+        marker = "fixture-auth-value"
+        cfg.update(auth_mode="api_key", env={"ANTHROPIC_API_KEY": marker,
+                   "ANTHROPIC_BASE_URL": "https://one.example/api", "HTTPS_PROXY": "http://proxy.example",
+                   "NODE_EXTRA_CA_CERTS": "private-ca.pem"})
+        with patch.dict(os.environ, {}, clear=True), patch.object(Path, "home", side_effect=RuntimeError):
+            child = config.provider_environment(cfg)
+            self.assertEqual(child["HTTPS_PROXY"], cfg["env"]["HTTPS_PROXY"])
+            self.assertEqual(child["NODE_EXTRA_CA_CERTS"], "private-ca.pem")
+            self.assertEqual(child["CLAUDE_CONFIG_DIR"], str(self.profile))
+        for conflict in ({"ANTHROPIC_BASE_URL": "https://other.example"}, {"ANTHROPIC_API_KEY": ""}):
+            _private_write(self.profile / "settings.json", json.dumps({"env": conflict}))
+            with _isolated_managed_check(), self.assertRaisesRegex(Incompatible, "claude_settings") as exc:
+                claude.doctor_preflight(cfg)
+            self.assertNotIn(marker, str(exc.exception))
+
+    def test_macos_managed_preferences_without_login_home_across_api_entry_points(self):
+        from legatuslib import probe
+        cfg = config.validate(self.definition)["agy-test"]
+        cfg.update(auth_mode="api_key", env={"ANTHROPIC_AUTH_TOKEN": "fixture-token"})
+        config.private_directory(self.state / "probes")
+        real_check = claude.check_managed_settings
+
+        def mac_check(profile_dir=None, **kwargs):
+            return real_check(profile_dir, **{**kwargs, "_platform": "darwin"})
+
+        with patch.dict(os.environ), patch.object(Path, "home", side_effect=RuntimeError), \
+                patch.object(claude, "check_managed_settings", side_effect=mac_check), \
+                patch.object(claude, "_macos_defaults_present", return_value=False):
+            os.environ.pop("HOME", None)
+            env = config.provider_environment(cfg)
+            self.assertEqual(env["HOME"], str(self.profile))
+            adapter = claude.ClaudeSession(self.workspace, lambda _e: None, env=env, auth_mode="api_key")
+            calls = (lambda: claude.doctor_preflight(cfg),
+                     lambda: asyncio.run(probe.exercise(self.state, cfg)),
+                     lambda: asyncio.run(adapter.open(cfg["argv"], log_path=None, profile_dir=self.profile)))
+            for source in (self.profile / "Library/Preferences/com.anthropic.claudecode.plist",
+                           Path("/Library/Managed Preferences/com.anthropic.claudecode.plist")):
+                with patch.object(claude, "_probe_lexists", side_effect=lambda p: p == source):
+                    for call in calls:
+                        with self.assertRaisesRegex(Incompatible, "claude_managed_settings"):
+                            call()
+            with patch.object(claude, "_probe_lexists", return_value=False):
+                self.assertEqual(calls[0](), "api_key mode")
+                # Stop both execution paths once preflight reaches credential verification.
+                with patch.object(claude, "verify_claude_auth", side_effect=TransportError("preflight_complete")):
+                    for call in calls[1:]:
+                        with self.assertRaisesRegex(TransportError, "preflight_complete"):
+                            call()
+
+    def test_api_invalid_profile_and_inherited_endpoint_report_config_errors(self):
+        provider = self.definition["providers"]["claude"]
+        provider["auth_mode"] = "api_key"
+        with patch.dict(os.environ, {"ANTHROPIC_BASE_URL": "https://foo_bar"}), self.assertRaises(ValueError):
+            config.validate(self.definition)
+        for bad in ("https://example.org?", "https://example.org#", "https://...", "https://-invalid"):
+            self.assertFalse(config.valid_api_endpoint(bad))
+        for bad in (17, str(self.root / "absent-profile")):
+            provider["profile_dir"] = bad
+            with self.assertRaisesRegex(ValueError, "profile directory"):
+                config.validate(self.definition)
+
     def test_provider_environment_strips_all_secret_and_nested_vars(self):
         with patch.dict(os.environ, {
             "ANTHROPIC_API_KEY": "sk-ant-leak",
@@ -218,6 +348,7 @@ class ConfigAndLaunchTests(Isolated, unittest.TestCase):
             "CLAUDECODE": "1",
             "CLAUDE_CODE_OAUTH_TOKEN": "oauth-leak",
             "claude_code_custom": "x",
+            "OPENAI_API_KEY": "foreign", "CODEX_API_KEY": "foreign",
             "LYRA_LEGATUS_STATE_DIR": str(self.state),
             "DISABLE_UPDATES": "0",
             "DISABLE_AUTOUPDATER": "0",
@@ -227,7 +358,7 @@ class ConfigAndLaunchTests(Isolated, unittest.TestCase):
             env = config.provider_environment(cfg)
         for forbidden in ("ANTHROPIC_API_KEY", "anthropic_auth_token", "ANTHROPIC_PROFILE",
                           "ANTHROPIC_CONFIG_DIR", "CLAUDECODE", "CLAUDE_CODE_OAUTH_TOKEN",
-                          "claude_code_custom", "LYRA_LEGATUS_STATE_DIR"):
+                          "claude_code_custom", "LYRA_LEGATUS_STATE_DIR", "OPENAI_API_KEY", "CODEX_API_KEY"):
             self.assertNotIn(forbidden, env)
         self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(self.profile.resolve()))
         self.assertEqual(env["DISABLE_UPDATES"], "1")
@@ -489,6 +620,24 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         for ad in self.adapters:
             await ad.close()
+
+    async def test_api_key_open_uses_validated_settings_without_subscription(self):
+        marker = "fixture-credential-233"
+        _private_write(self.profile / "settings.json", json.dumps({"env": {"ANTHROPIC_API_KEY": marker}}))
+        adapter = self.make_adapter({"allow_stripped_env": True, "auth_exit_code": 1})
+        adapter.auth_mode = "api_key"
+        with _isolated_managed_check(), patch.object(claude, "anthropic_identity",
+                                                     side_effect=AssertionError("subscription access")):
+            await adapter.open([str(self.wrapper)], log_path=None, profile_dir=self.profile)
+            self.assertEqual((await adapter.prompt("hello"))["stopReason"], "end_turn")
+            self.assertIsNone(await adapter.usage_for_checkin())
+            self.assertIsNone(adapter.rate_limits_usage())
+            with self.assertRaises(claude.ClaudeControlError):
+                await adapter.poll_usage_once()
+            self.assertIsNone(adapter.connection.connection_identity)
+        trace = self.trace_path.read_text(encoding="utf-8")
+        self.assertNotIn(marker, trace + json.dumps(self.events))
+        self.assertNotIn('"subtype": "get_usage"', trace)
 
     def make_adapter(self, script=None, *, policy="read_only", allow_bypass=False,
                      control_timeout=4, protected_dirs=None):
@@ -1209,6 +1358,65 @@ class BoardSessionIntegrationTests(Isolated, fixture.ServerCase):
         self.cfg_row = config.load()[1][self.h]
         self.cfg_row["env"]["LEGATUS_TEST_CLAUDE"] = json.dumps({"trace_file": str(self.trace)})
         self.pid = store.read_json(store.creds_path(self.h))["principal_id"]
+
+    def test_api_key_refuses_existing_subscription_reporter_before_provider_start(self):
+        pool_id = self.seed_legacy_pool("anthropic", "Previous plan",
+                                        reporter_principal_id=self.pid, member_pids=[self.pid])
+        self.cfg_row.update(auth_mode="api_key", lyra_provider="deepseek")
+
+        async def check():
+            worker = Session(self.cfg_row, asyncio.Event())
+            try:
+                principal = worker.client.me()["principal"]
+                self.assertEqual(principal["pool_id"], pool_id)
+                self.assertTrue(principal["is_pool_reporter"])
+                with patch.object(worker, "open_adapter") as start, patch.object(worker.client, "checkin") as beat:
+                    with self.assertRaisesRegex(Incompatible, "api_key_requires_unpooled_handle"):
+                        await worker.connect()
+                    start.assert_not_called()
+                    beat.assert_not_called()
+                reason = "api_key_requires_unpooled_handle"
+                worker.refusal.block(reason)
+                self.assertFalse(worker.refusal.ready())
+                worker.refusal.cfg = {**worker.refusal.cfg, "auth_mode": "subscription"}
+                self.assertTrue(worker.refusal.ready())
+                # Migrate a latch written by the previous connector build.
+                store.write_json(worker.refusal.path, {"error": reason, "fingerprint": "old"})
+                fresh = type(worker.refusal)(worker.refusal.path, self.cfg_row, time.monotonic)
+                self.assertTrue(fresh.ready())
+            finally:
+                await worker.disconnect()
+
+        asyncio.run(check())
+
+    def test_api_key_session_keeps_credential_out_of_board_and_status(self):
+        marker = "fixture-only-233-secret"
+        self.cfg_row.update(auth_mode="api_key", lyra_provider="deepseek")
+        self.cfg_row["env"]["ANTHROPIC_API_KEY"] = marker
+        fixture = json.dumps({
+            "allow_stripped_env": True, "noisy_stderr": True, "stderr_sentinel": marker, "auth_exit_code": 1,
+            "reply_text": "relay fixture ok",
+        })
+
+        async def check():
+            worker = Session(self.cfg_row, asyncio.Event())
+            worker.adapter.env["LEGATUS_TEST_CLAUDE"] = fixture
+            try:
+                with _isolated_managed_check():
+                    await worker.connect()
+                _, sent = self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "fixture"})
+                await worker.step(True)
+                conv = sent["message"]["conversation_id"]
+                _, page = self.o.call("GET", f"/api/v1/conversations/{conv}/messages")
+                self.assertEqual(page["messages"][-1]["body"], "relay fixture ok")
+                self.assertEqual(worker.pool.view["quota"], "disabled")
+                for data in (page, worker.presence(False, False), store.read_json(worker.status_path),
+                             store.read_json(worker.state_path), worker.summary.progress()):
+                    self.assertNotIn(marker, json.dumps(data))
+            finally:
+                await worker.disconnect()
+
+        asyncio.run(check())
 
     def test_claude_session_model_restore_deny_all_and_resume_clearing(self):
         self.cfg_row["env"]["LEGATUS_TEST_CLAUDE"] = json.dumps({

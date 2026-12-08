@@ -1,0 +1,29 @@
+{
+  "server": "http://127.0.0.1:8740",
+  "permission_policy": "workspace_write",
+  "teammate_policy": "read_only",
+  "guest_policy": "deny_all",
+  "workspaces": [
+    "~/legatus-workspaces"
+  ],
+  "providers": {
+    "relay": {
+      "kind": "codex",
+      "lyra_provider": "relay",
+      "command": [
+        "codex",
+        "app-server"
+      ],
+      "auth_mode": "api_key",
+      "profile_dir": "~/legatus-profiles/codex-relay"
+    }
+  },
+  "sessions": [
+    {
+      "handle": "relay-agent",
+      "provider": "relay",
+      "workspace": "~/legatus-workspaces/relay-agent",
+      "max_turn_seconds": 1800
+    }
+  ]
+}

@@ -258,6 +258,11 @@ class PoolReporting:
             self.remember_secret(answer)
             self.view = dict(account="local", quota="disabled")
             return answer
+        if self.cfg.get("auth_mode") == "api_key":
+            clean = {k: v for k, v in payload.items()
+                     if k not in ("account", "usage", "native_sample_at", "native_sample_age_seconds")}
+            self.view = dict(account="disabled", quota="disabled")
+            return _client_checkin(client, clean, timeout=checkin_timeout)
         if after_local_exit:
             self.allow_unassigned_admission = True
         native_in_band = self.cfg.get("kind") in ("codex", "claude")

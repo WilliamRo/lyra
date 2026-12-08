@@ -176,7 +176,10 @@ def fingerprint(cfg):
         elif index == 0:
             records.append([str(path), None])
     # Only a parsed token is retained; arbitrary banners never reach disk.
-    return digest([records, command_token(version_command(cfg), cfg, output_fingerprint=True)])
+    fields = [records, command_token(version_command(cfg), cfg, output_fingerprint=True)]
+    if cfg.get("auth_mode") == "api_key":
+        fields.append("api_key")
+    return digest(fields)
 
 
 class Refusal:
@@ -186,6 +189,10 @@ class Refusal:
         self.state = store.read_json(path) or {}
 
     def block(self, error):
+        if error == "api_key_requires_unpooled_handle":
+            self.state = {"error": error}
+            self.next_check = self.clock() + 60
+            return
         self.state = {"error": error, "fingerprint": fingerprint(self.cfg)}
         write(self.path, self.state)
         self.next_check = self.clock() + 600
@@ -193,6 +200,11 @@ class Refusal:
     def ready(self, explicit=False):
         if not self.state:
             return True
+        if self.state.get("error") == "api_key_requires_unpooled_handle":
+            if explicit or self.cfg.get("auth_mode") != "api_key" or self.clock() >= self.next_check:
+                self.clear()
+                return True
+            return False
         if explicit:
             self.clear()
             return True

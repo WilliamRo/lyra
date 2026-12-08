@@ -119,6 +119,24 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
         finally:
             api.CloseHandle(child)
 
+    async def test_api_key_turn_and_external_auth_skip_all_subscription_reads(self):
+        from legatuslib.quota import local_identity
+        self.client.auth_mode = "api_key"
+        self.account.side_effect = AssertionError("read subscription profile")
+        for response in ({"requiresOpenaiAuth": True, "account": {"type": "apiKey"}},
+                         {"requiresOpenaiAuth": False, "account": None}):
+            with self.subTest(response=response):
+                await self.open(auth_response=response)
+                self.assertEqual((await self.client.prompt("fixture"))["stopReason"], "end_turn")
+                self.client.notify("account/rateLimits/updated", {"rateLimits": {}})
+                self.assertIsNone(await self.client.usage_for_checkin())
+                self.assertIsNone(local_identity({"auth_mode": "api_key"}))
+                self.assertNotIn("account/rateLimits/read", [m.get("method") for m in self.trace()])
+                self.assertFalse((self.root / "stderr").exists())
+                await self.client.close()
+        with self.assertRaisesRegex(TransportError, "auth_required"):
+            await self.open()  # Fixture defaults to a signed-in ChatGPT subscription.
+
     async def test_auth_required(self):
         with self.assertRaisesRegex(TransportError, "auth_required"):
             await self.open(signed_out=True)
@@ -1246,6 +1264,29 @@ class Contract(unittest.TestCase):
                     pool.view = {"restored_reporter": True}
                     self.assertEqual(pool.observe_membership(principal), revoked)
                     self.assertEqual(bool(pool.view.get("restored_reporter")), not revoked)
+
+    def test_api_key_environment_and_pool_checkin(self):
+        from legatuslib.pool import PoolReporting
+        cfg = {"handle": "trial", "kind": "codex", "env": {"CODEX_API_KEY": "fixture-codex"}}
+        foreign = {"ANTHROPIC_API_KEY": "foreign", "ANTHROPIC_AUTH_TOKEN": "foreign", "CLAUDE_CODE_OAUTH_TOKEN": "foreign"}
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-openai", "LYRA_LEGATUS_CONFIG": "private", **foreign}):
+            self.assertFalse(foreign.keys() & config.provider_environment(cfg).keys())
+            self.assertNotIn("OPENAI_API_KEY", config.provider_environment(cfg))
+            self.assertNotIn("CODEX_API_KEY", config.provider_environment(cfg))
+            cfg["auth_mode"] = "api_key"
+            env = config.provider_environment(cfg)
+            self.assertFalse(foreign.keys() & env.keys())
+            self.assertEqual((env["OPENAI_API_KEY"], env["CODEX_API_KEY"]), ("fixture-openai", "fixture-codex"))
+            adapter = CodexSession(Path.cwd(), lambda _e: None, auth_mode="api_key")
+            adapter.sample = Mock(measured=time.monotonic())
+            self.assertIsNone(adapter.rate_limits_usage())
+            self.assertNotIn("LYRA_LEGATUS_CONFIG", env)
+        with tempfile.TemporaryDirectory() as root:
+            board = Mock()
+            reporter = PoolReporting(cfg, Path(root), {}, Mock())
+            reporter.exchange(board, {"status": {}, "account": {}, "usage": {}, "native_sample_at": 42})
+            self.assertEqual(board.checkin.call_args.args[0], {"status": {}})
+            self.assertEqual(reporter.view, {"account": "disabled", "quota": "disabled"})
 
     def test_private_openai_identity_parity(self):
         import base64

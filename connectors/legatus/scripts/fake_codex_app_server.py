@@ -57,8 +57,8 @@ for raw in sys.stdin:
     elif method == "initialize":
         result({} if script.get("missing_user_agent") else {"userAgent": "Codex Desktop/0.171.0-alpha.13.2 (PRIVATE_HOST)"})
     elif method == "account/read":
-        result({"requiresOpenaiAuth": True, "account": None if script.get("signed_out") else
-                {"type": "chatgpt", "email": "private@example.test", "planType": "team"}})
+        result(script.get("auth_response", {"requiresOpenaiAuth": True, "account": None if script.get("signed_out") else
+                {"type": "chatgpt", "email": "private@example.test", "planType": "team"}}))
     elif method == "model/list":
         catalog_requests += 1
         model = script.get("catalog_model", "fixture")

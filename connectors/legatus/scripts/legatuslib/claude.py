@@ -214,14 +214,38 @@ def _contains_disallowed_key(value, *, top_level=False):
     return False
 
 
-def validate_profile_settings(profile_dir):
+def _api_settings_env(data):
+    """Extract the only settings env allowed in key mode. Errors must never echo its values."""
+    env = data.pop("env", {})
+    if not isinstance(env, dict) or any(
+        not config.claude_api_variable(k) or not isinstance(v, str) or "\x00" in v
+        for k, v in env.items()
+    ):
+        raise Incompatible("claude_settings")
+    if "ANTHROPIC_BASE_URL" in env and not config.valid_api_endpoint(env["ANTHROPIC_BASE_URL"]):
+        raise Incompatible("claude_settings")
+    return env
+
+
+def apply_settings_env(env, settings_env):
+    # Claude reads the same user settings again during startup. Reject ambiguity
+    # before launching, even if a particular CLI version picks one value first.
+    for key, value in (settings_env or {}).items():
+        if env.get(key) and env[key] != value:
+            raise Incompatible("claude_settings")
+        env[key] = value
+
+
+def validate_profile_settings(profile_dir, auth_mode="subscription"):
     """Fail closed if <profile_dir>/settings.json or sibling files violate §22.2."""
     if not profile_dir:
         raise Incompatible("claude_settings")
     profile = Path(profile_dir)
     try:
-        config.check_private(profile, directory=True)
-    except (OSError, ValueError):
+        if auth_mode == "api_key" and _is_reparse_or_link(profile.lstat()):
+            raise Incompatible("claude_settings")
+        config.check_private(profile, directory=True, check_extended_acl=auth_mode == "api_key")
+    except (OSError, ValueError, subprocess.SubprocessError):
         raise Incompatible("claude_settings") from None
     for forbidden in ("settings.local.json", ".mcp.json"):
         target = profile / forbidden
@@ -239,16 +263,20 @@ def validate_profile_settings(profile_dir):
         return
     except OSError:
         raise Incompatible("claude_settings") from None
-    if stat.S_ISLNK(info.st_mode):
+    if _is_reparse_or_link(info) or not stat.S_ISREG(info.st_mode):
         raise Incompatible("claude_settings")
     try:
-        config.check_private(settings_path)
+        config.check_private(settings_path, check_extended_acl=auth_mode == "api_key")
         raw = settings_path.read_text(encoding="utf-8")
         data = json.loads(raw)
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError, subprocess.SubprocessError):
         raise Incompatible("claude_settings") from None
-    if not isinstance(data, dict) or _contains_disallowed_key(data, top_level=True):
+    if not isinstance(data, dict):
         raise Incompatible("claude_settings")
+    env = _api_settings_env(data) if auth_mode == "api_key" else {}
+    if _contains_disallowed_key(data, top_level=True):
+        raise Incompatible("claude_settings")
+    return env
 
 
 def _is_reparse_or_link(info):
@@ -274,7 +302,7 @@ def _contains_host_disallowed_key(value):
     return False
 
 
-def validate_host_settings(workspace):
+def validate_host_settings(workspace, auth_mode="subscription"):
     """Fail closed if host user/project/local Claude settings use refused keys or unsafe files."""
     try:
         home = Path.home().resolve(strict=True)
@@ -296,6 +324,17 @@ def validate_host_settings(workspace):
         if _is_reparse_or_link(ws_claude_info) or not stat.S_ISDIR(ws_claude_info.st_mode):
             raise Incompatible("claude_settings")
         check_ws_files = True
+    api_key = auth_mode == "api_key"
+    settings_env = {}
+    if api_key:
+        try:
+            config.check_private(home, directory=True, allow_public_read=True)
+            if os.path.lexists(home_claude):
+                if _is_reparse_or_link(home_claude.lstat()):
+                    raise Incompatible("claude_settings")
+                config.check_private(home_claude, directory=True, allow_public_read=True)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise Incompatible("claude_settings") from None
     targets = [home_claude / "settings.json"]
     if check_ws_files:
         targets.extend([ws_claude / "settings.json", ws_claude / "settings.local.json"])
@@ -313,12 +352,23 @@ def validate_host_settings(workspace):
         if _is_reparse_or_link(info) or not stat.S_ISREG(info.st_mode):
             raise Incompatible("claude_settings")
         try:
+            if api_key and path == home_claude / "settings.json":
+                config.check_private(path, allow_public_read=True)
             raw = path.read_text(encoding="utf-8")
             data = json.loads(raw)
-        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError, subprocess.SubprocessError):
             raise Incompatible("claude_settings") from None
-        if not isinstance(data, dict) or _contains_host_disallowed_key(data):
+        if not isinstance(data, dict):
             raise Incompatible("claude_settings")
+        if api_key:
+            # Only the operator's user settings may select a credential or its destination.
+            if path == home_claude / "settings.json":
+                settings_env = _api_settings_env(data)
+            if _contains_disallowed_key(data, top_level=True):
+                raise Incompatible("claude_settings")
+        if _contains_host_disallowed_key(data):
+            raise Incompatible("claude_settings")
+    return settings_env
 
 
 def _js_hash_base36(text):
@@ -547,7 +597,7 @@ def _winreg_policy_present():
     return False
 
 
-def managed_source_class(profile_dir=None, *, _override_root=None, _platform=None):
+def managed_source_class(profile_dir=None, *, user_home=None, _override_root=None, _platform=None):
     """Return fixed source class tag if any documented OS/server managed source exists."""
     if profile_dir is not None and _probe_lexists(Path(profile_dir) / "remote-settings.json"):
         return "remote_settings_cache"
@@ -569,8 +619,15 @@ def managed_source_class(profile_dir=None, *, _override_root=None, _platform=Non
             (Path("/Library/Application Support/ClaudeCode/managed-mcp.json"), "macos_managed_mcp"),
             (Path("/Library/Managed Preferences/com.anthropic.claudecode.plist"), "macos_managed_preferences"),
             (Path("/Library/Preferences/com.anthropic.claudecode.plist"), "macos_managed_preferences"),
-            (Path.home() / "Library" / "Preferences" / "com.anthropic.claudecode.plist", "macos_managed_preferences"),
         ]
+        homes = {Path(user_home)} if user_home else set()
+        try:
+            homes.add(Path.home())
+        except RuntimeError:
+            if not homes:
+                raise Incompatible("claude_settings") from None
+        for home in homes:
+            checks.append((home / "Library/Preferences/com.anthropic.claudecode.plist", "macos_managed_preferences"))
         user = _current_username()
         if user:
             checks.append((Path("/Library/Managed Preferences") / user / "com.anthropic.claudecode.plist",
@@ -607,9 +664,9 @@ def managed_source_class(profile_dir=None, *, _override_root=None, _platform=Non
     return None
 
 
-def check_managed_settings(profile_dir=None, *, _override_root=None, _platform=None):
+def check_managed_settings(profile_dir=None, *, user_home=None, _override_root=None, _platform=None):
     """Refuse launch/doctor/probe whenever any documented managed source exists."""
-    cls = managed_source_class(profile_dir, _override_root=_override_root, _platform=_platform)
+    cls = managed_source_class(profile_dir, user_home=user_home, _override_root=_override_root, _platform=_platform)
     if cls is not None:
         logging.getLogger(__name__).warning("Claude managed settings detected: %s", cls)
         raise Incompatible("claude_managed_settings")
@@ -635,8 +692,12 @@ def _wait_pgid_empty_sync(pgid, timeout=2.0):
         time.sleep(0.02)
 
 
-def verify_claude_auth(binary, workspace, env, *, timeout=10):
-    """Run `[binary, auth, status]` without persisting output; enforce individual plans."""
+def verify_claude_auth(binary, workspace, env, auth_mode="subscription", *, timeout=10):
+    """Verify the selected credential source without logging credentials or CLI output."""
+    if auth_mode == "api_key":
+        if not any(env.get(name, "").strip() for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")):
+            raise TransportError("auth_required")
+        return
     captured = bytearray()
     child = None
     reader = None
@@ -774,8 +835,9 @@ def verify_claude_auth(binary, workspace, env, *, timeout=10):
 
 def doctor_preflight(cfg, *, _override_root=None, _platform=None, host_workspace_claimed=False, has_saved_session=False):
     """Read-only doctor preflight for Claude profile settings, managed sources, and eligibility."""
+    mode = cfg.get("auth_mode", "subscription")
     if cfg.get("profile") == "host":
-        validate_host_settings(cfg["workspace"])
+        settings_env = validate_host_settings(cfg["workspace"], mode)
         try:
             home = Path.home().resolve(strict=True)
         except (OSError, RuntimeError):
@@ -783,14 +845,15 @@ def doctor_preflight(cfg, *, _override_root=None, _platform=None, host_workspace
         check_managed_settings(home / ".claude", _override_root=_override_root, _platform=_platform)
         if not cfg.get("shared_workspace") and not has_saved_session and not host_workspace_claimed:
             check_host_workspace_fresh(cfg["workspace"])
-        env = config.provider_environment(cfg)
-        verify_claude_auth(cfg["argv"][0], cfg["workspace"], env)
-        return "first-party individual plan verified"
-    validate_profile_settings(cfg.get("profile_dir"))
-    check_managed_settings(cfg.get("profile_dir"), _override_root=_override_root, _platform=_platform)
+    else:
+        settings_env = validate_profile_settings(cfg.get("profile_dir"), mode)
     env = config.provider_environment(cfg)
-    verify_claude_auth(cfg["argv"][0], cfg["workspace"], env)
-    return "first-party individual plan verified"
+    if cfg.get("profile") != "host":
+        check_managed_settings(cfg.get("profile_dir"), user_home=env.get("HOME") if mode == "api_key" else None,
+                               _override_root=_override_root, _platform=_platform)
+    apply_settings_env(env, settings_env)
+    verify_claude_auth(cfg["argv"][0], cfg["workspace"], env, mode)
+    return "api_key mode" if mode == "api_key" else "first-party individual plan verified"
 
 
 def error_kind(payload, *, fallback_assistant=None):
@@ -1410,7 +1473,9 @@ class ClaudeSession:
         host_workspace_claimed=False,
         quota_cache=None,
         quota_interval_seconds=CLAUDE_MIN_INTERVAL,
+        auth_mode="subscription",
     ):
+        self.auth_mode = auth_mode
         self.workspace = Path(workspace).resolve()
         self.on_event = on_event
         self.policy = policy
@@ -1516,23 +1581,29 @@ class ClaudeSession:
         self._context_windows = {}
         auth_env = dict(self.env) if self.env is not None else config.noninteractive_git_env()
         if self.host_mode:
-            await asyncio.to_thread(validate_host_settings, self.workspace)
+            settings_env = await asyncio.to_thread(validate_host_settings, self.workspace, self.auth_mode)
             try:
                 home = await asyncio.to_thread(lambda: Path.home().resolve(strict=True))
             except (OSError, RuntimeError):
                 raise Incompatible("claude_settings") from None
+            auth_env["HOME"] = str(home)
+            if os.name == "nt":
+                auth_env["USERPROFILE"] = str(home)
             await asyncio.to_thread(check_managed_settings, home / ".claude", _override_root=self._managed_override)
             if not self.shared_workspace and not (isinstance(resume_id, str) and resume_id) and not self.host_workspace_claimed:
                 await asyncio.to_thread(check_host_workspace_fresh, self.workspace)
-            await asyncio.to_thread(verify_claude_auth, argv[0], self.workspace, auth_env)
-            frozen_identity = await asyncio.to_thread(anthropic_identity, "")
+            profile = ""
         else:
             if not self.protected_dirs and self.profile_dir:
                 self.protected_dirs = (self.profile_dir,)
-            await asyncio.to_thread(validate_profile_settings, self.profile_dir)
-            await asyncio.to_thread(check_managed_settings, self.profile_dir, _override_root=self._managed_override)
-            await asyncio.to_thread(verify_claude_auth, argv[0], self.workspace, auth_env)
-            frozen_identity = await asyncio.to_thread(anthropic_identity, self.profile_dir)
+            settings_env = await asyncio.to_thread(validate_profile_settings, self.profile_dir, self.auth_mode)
+            await asyncio.to_thread(check_managed_settings, self.profile_dir,
+                                    user_home=auth_env.get("HOME", self.profile_dir) if self.auth_mode == "api_key" else None,
+                                    _override_root=self._managed_override)
+            profile = self.profile_dir
+        apply_settings_env(auth_env, settings_env)
+        await asyncio.to_thread(verify_claude_auth, argv[0], self.workspace, auth_env, self.auth_mode)
+        frozen_identity = None if self.auth_mode == "api_key" else await asyncio.to_thread(anthropic_identity, profile)
 
         resumed = False
         self.resume_cleared = False
@@ -1550,7 +1621,7 @@ class ClaudeSession:
                 "--include-partial-messages",
                 "--permission-prompt-tool", "stdio",
             ]
-            if not self.host_mode:
+            if not self.host_mode or self.auth_mode == "api_key":
                 launch_argv.extend(["--setting-sources", "user", "--strict-mcp-config"])
             if self.allow_bypass:
                 launch_argv.append("--allow-dangerously-skip-permissions")
@@ -2330,6 +2401,8 @@ class ClaudeSession:
                     self._usage_lease = None
 
     def schedule_usage_refresh(self, *, current_identity=_UNSET):
+        if self.auth_mode == "api_key":
+            return
         conn = self.connection
         if current_identity is _UNSET:
             current_identity = anthropic_identity("" if self.host_mode else self.profile_dir)
@@ -2359,7 +2432,7 @@ class ClaudeSession:
             raise TransportError("agent_exited")
         if self.operation is not None or self._control_busy:
             raise RuntimeError("provider is busy")
-        if self._usage_unsupported:
+        if self.auth_mode == "api_key" or self._usage_unsupported:
             raise ClaudeControlError(unsupported=True)
         self._cancel_usage_poll()
         started_epoch = self._usage_epoch
@@ -2421,12 +2494,16 @@ class ClaudeSession:
         return sample
 
     async def usage_for_checkin(self):
+        if self.auth_mode == "api_key":
+            return None
         current = await asyncio.to_thread(anthropic_identity, "" if self.host_mode else self.profile_dir)
         sample = self._sync_and_sample(current)
         self.schedule_usage_refresh(current_identity=current)
         return sample
 
     def rate_limits_usage(self):
+        if self.auth_mode == "api_key":
+            return None
         conn = self.connection
         if conn is None or conn.closed:
             return None

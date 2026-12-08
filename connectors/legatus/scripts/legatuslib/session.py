@@ -179,6 +179,8 @@ def _profile_identity(cfg):
 
 def _session_identity(cfg, argv):
     base = [cfg["provider"], argv, _profile_identity(cfg), str(cfg["workspace"])]
+    if cfg.get("auth_mode") == "api_key":
+        base.append("api_key")
     if cfg.get("kind") == "openai_local":
         base.append(cfg.get("base_url"))
     return base
@@ -369,6 +371,8 @@ class Session:
                 "attachments_dir": att_dir,
                 "protected_dirs": local_tools.default_protected_dirs(cfg["workspace"], session_dir=self.directory),
             }
+        if provider in (ClaudeSession, CodexSession):
+            extra_kwargs["auth_mode"] = cfg.get("auth_mode", "subscription")
         self.adapter = provider(cfg["workspace"], self.on_event, policy="read_only",
                                 prepare_prompt=self.introduce,
                                 hide_tag=lambda text: self._active_summary().text.hide_tag(text),
@@ -438,6 +442,8 @@ class Session:
         if fresh["workspace"] != old_workspace:
             self.summary = Summary(workspace=fresh["workspace"], audience="coarse")
             self.summary.text.header_tag = self.header_tag
+        if isinstance(self.adapter, (ClaudeSession, CodexSession)):
+            self.adapter.auth_mode = fresh.get("auth_mode", "subscription")
         self.adapter.env = config.provider_environment(fresh)
         self.adapter.env["LYRA_LINK_STATE_DIR"] = str(identity.cli_root(self.handle))
         if isinstance(self.adapter, ClaudeSession):
@@ -1282,6 +1288,14 @@ class Session:
         self.principal = me["principal"]
         if self.principal["handle"] != self.handle:
             raise ValueError("authenticated handle differs from configured handle")
+        if self.cfg.get("auth_mode") == "api_key" and (
+            "pool_id" not in self.principal or
+            (self.principal.get("pool_kind") != "local" and
+             (self.principal["pool_id"] is not None or self.principal.get("is_pool_reporter")))
+        ):
+            # Omitting account/usage cannot release a cloud reporter on this server.
+            # Refuse before starting a provider or publishing API-key presence.
+            raise Incompatible("api_key_requires_unpooled_handle")
         async with self.presence_lock:
             if self.pool.observe_membership(self.principal):
                 self.save(pool_reporting=self.pool.view)

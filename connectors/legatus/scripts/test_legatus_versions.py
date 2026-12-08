@@ -718,10 +718,10 @@ class ClaudeProbeTests(Private):
     def _isolated_managed_check(self):
         from legatuslib import claude as claude_mod
         real_check = claude_mod.check_managed_settings
-        def wrapper(profile_dir=None, *, _override_root=None, _platform=None):
+        def wrapper(profile_dir=None, *, user_home=None, _override_root=None, _platform=None):
             if _override_root is not None:
-                return real_check(profile_dir, _override_root=_override_root, _platform=_platform)
-            return real_check(profile_dir, _platform="isolated-test")
+                return real_check(profile_dir, user_home=user_home, _override_root=_override_root, _platform=_platform)
+            return real_check(profile_dir, user_home=user_home, _platform="isolated-test")
         return patch.object(claude_mod, "check_managed_settings", side_effect=wrapper)
 
     def test_claude_version_cmd_and_protocol(self):

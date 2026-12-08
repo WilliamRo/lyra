@@ -386,6 +386,8 @@ def doctor():
                 print(f"INFO\t{handle}\tCodex version\t{cell(status.get('codex_version'))}")
             if status.get("model_warning"):
                 print(f"WARN\t{handle}\tmodel selection\t{cell(status['model_warning'])}")
+        if row.get("auth_mode") == "api_key":
+            print(f"INFO\t{handle}\tprovider authentication\tapi_key mode")
         check(handle, "provider sign-in", lambda: profile_check(row, raw, live))
         if row.get("kind") == "claude":
             def claude_check():
@@ -393,12 +395,8 @@ def doctor():
                 from .jsonrpc import TransportError
                 try:
                     saved = store.read_json(directory / config.session_filename(row)) or {}
-                    expected_identity = [
-                        row["provider"],
-                        config.expand_argv(row["argv"], directory),
-                        "host" if row.get("profile") == "host" else str(row.get("profile_dir") or ""),
-                        str(row["workspace"]),
-                    ]
+                    from .session import _session_identity
+                    expected_identity = _session_identity(row, config.expand_argv(row["argv"], directory))
                     same_identity = saved.get("identity") == expected_identity
                     has_saved = bool(same_identity and isinstance(saved.get("id"), str) and saved.get("id"))
                     claimed = bool(same_identity and saved.get("host_workspace_claimed") is True)

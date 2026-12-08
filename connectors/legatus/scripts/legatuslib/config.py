@@ -1,4 +1,5 @@
 """Load host-owned settings and put connector state in the Legatus namespace."""
+import ipaddress
 import json
 import math
 import os
@@ -8,6 +9,7 @@ import stat
 import shutil
 import subprocess
 import sys
+from urllib.parse import urlsplit
 
 from .connector import check_url, store
 from .events import DEFAULT_SHOW_PROGRAM_NAMES
@@ -80,6 +82,58 @@ def is_kimi(cfg_or_provider, lyra_provider=None):
     return provider in KIMI_PROVIDERS or lyra_provider == "moonshot"
 
 
+CLAUDE_API_ENV = frozenset({
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL", "API_TIMEOUT_MS", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+})
+
+
+# Native CLI runtime variables may come from the host. Credentials and endpoint
+# settings have their own allowlist and may also be supplied by the operator.
+_CLAUDE_RUNTIME_ENV = frozenset({
+    "PATH", "PATHEXT", "SHELL", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC",
+    "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+    "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ",
+    "USER", "USERNAME", "LOGNAME", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "PYTHONUTF8",
+})
+
+
+_CLAUDE_TRANSPORT_ENV = frozenset({
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+})
+_HOME_ENV = frozenset({"HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"})
+
+
+def claude_api_variable(key):
+    return key in CLAUDE_API_ENV or re.fullmatch(r"ANTHROPIC_DEFAULT_[A-Z0-9_]+_MODEL", key) is not None
+
+
+def valid_api_endpoint(value):
+    if not value or not value.isprintable() or any(c.isspace() for c in value) or any(c in value for c in "\\?#"):
+        return False
+    try:
+        url = urlsplit(value)
+        host = url.hostname
+        if not host or url.username is not None or url.password is not None or url.query or url.fragment:
+            return False
+        # Reject ambiguous authorities (including trailing text after an IPv6 literal).
+        if not re.fullmatch(r"(?:\[[0-9a-fA-F:.]+\]|[\w.-]+)(?::[0-9]+)?", url.netloc) or url.port == 0:
+            return False
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            dns = host.removesuffix(".").encode("idna").decode("ascii")
+            if len(dns) > 253 or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label, re.I)
+                                          for label in dns.split(".")):
+                return False
+            addr = None
+        return url.scheme == "https" or (url.scheme == "http" and (host == "localhost" or bool(addr and addr.is_loopback)))
+    except ValueError:
+        return False
+
+
 def provider_environment(cfg):
     """Use the same profile and environment precedence for ACP, Codex, and quota subprocesses."""
     env = noninteractive_git_env()
@@ -99,27 +153,60 @@ def provider_environment(cfg):
         env["KIMI_CODE_NO_AUTO_UPDATE"] = "1"
         env["KIMI_CLI_NO_AUTO_UPDATE"] = "1"
     excluded = RESERVED_ENV
+    api_key = cfg.get("auth_mode") == "api_key"
     if cfg.get("kind") == "codex":
-        excluded = excluded | {"OPENAI_API_KEY", "CODEX_API_KEY"}
+        excluded = excluded | {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"}
+        env = {k: v for k, v in env.items() if not k.upper().startswith("CLAUDE_CODE_")}
+        if not api_key:
+            excluded = excluded | {"OPENAI_API_KEY", "CODEX_API_KEY"}
         if cfg.get("profile_dir"):
             env["CODEX_HOME"] = str(cfg["profile_dir"])
     elif cfg.get("kind") == "claude":
         excluded = excluded | {
             "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_CONFIG_DIR",
-            "CLAUDECODE",
+            "CLAUDECODE", "OPENAI_API_KEY", "CODEX_API_KEY",
         }
-        result = {
-            k: v for k, v in env.items()
-            if k.upper() not in excluded and not k.upper().startswith("CLAUDE_CODE_")
-            and k.upper() not in ("CLAUDE_CONFIG_DIR", "DISABLE_UPDATES", "DISABLE_AUTOUPDATER", "DISABLE_AUTO_COMPACT")
-        }
+        if api_key:
+            result = {k: v for k, v in os.environ.items() if k.upper() in _CLAUDE_RUNTIME_ENV}
+            # Claude and pathlib can prefer different home variables on Windows.
+            # Always launch against exactly the operator home used by preflight.
+            if cfg.get("profile") != "host":
+                for key in ("HOME", "USERPROFILE"):
+                    if key in os.environ:
+                        result[key] = os.environ[key]
+                if not result.get("HOME") and cfg.get("profile_dir"):
+                    result["HOME"] = str(cfg["profile_dir"])
+        else:
+            result = {}
+        for key, value in env.items():
+            upper = key.upper()
+            if api_key:
+                if upper in _CLAUDE_TRANSPORT_ENV:
+                    result[key] = value
+                    continue
+                if not claude_api_variable(upper):
+                    continue
+                if upper == "ANTHROPIC_BASE_URL" and not valid_api_endpoint(value):
+                    raise ValueError("invalid ANTHROPIC_BASE_URL")
+                key = upper
+            elif upper in excluded or upper.startswith("CLAUDE_CODE_"):
+                continue
+            if upper not in ("CLAUDE_CONFIG_DIR", "DISABLE_UPDATES", "DISABLE_AUTOUPDATER", "DISABLE_AUTO_COMPACT"):
+                result[key] = value
+        if cfg.get("profile") == "host":
+            home = str(Path.home().resolve())
+            result = {k: v for k, v in result.items() if k.upper() not in _HOME_ENV}
+            result["HOME"] = home
+            if os.name == "nt":
+                result["USERPROFILE"] = home
         if cfg.get("profile_dir"):
             result["CLAUDE_CONFIG_DIR"] = str(cfg["profile_dir"])
         result["DISABLE_UPDATES"] = "1"
         result["DISABLE_AUTOUPDATER"] = "1"
         result["DISABLE_AUTO_COMPACT"] = "1"
-        return result
-    return {k: v for k, v in env.items() if k.upper() not in excluded}
+        return noninteractive_git_env(result) if api_key else result
+    result = {k: v for k, v in env.items() if k.upper() not in excluded}
+    return noninteractive_git_env(result) if api_key else result
 
 
 def _reject_kimi_auto_flags(tokens):
@@ -317,14 +404,48 @@ def workspace_path(value):
     return Path(value).expanduser().resolve()
 
 
-def check_private(path, directory=False, control_socket=False):
+def _check_macos_acl(path, owner_uid, allow_read):
+    import ctypes
+    import uuid
+    # Apple's ls emits one numbered ACE per line with -e. Escape filenames
+    # and keep the child locale fixed so untrusted names never become records.
+    listing = subprocess.run(["/bin/ls", "-ldneb", str(path)], env={"LC_ALL": "C"},
+                             capture_output=True, timeout=5)
+    rows = listing.stdout.splitlines()
+    if listing.returncode or listing.stderr or not rows or (b"+" in rows[0][:11] and len(rows) == 1):
+        raise ValueError("unable to verify Claude settings ACL")
+    if len(rows) == 1:
+        return
+    # -n prints UUIDs, avoiding ambiguous names in an ACL entry.
+    trusted = set()
+    uid_to_uuid = ctypes.CDLL("/usr/lib/libSystem.B.dylib").mbr_uid_to_uuid
+    for uid in (owner_uid, 0):
+        identifier = (ctypes.c_ubyte * 16)()
+        if uid_to_uuid(ctypes.c_uint32(uid), identifier) != 0:
+            raise ValueError("unable to verify Claude ACL identity")
+        trusted.add(str(uuid.UUID(bytes=bytes(identifier))).encode("ascii"))
+    read_rights = {b"read", b"list", b"execute", b"search", b"readattr", b"readextattr", b"readsecurity",
+                   b"file_inherit", b"directory_inherit", b"limit_inherit", b"only_inherit"}
+    for row in rows[1:]:
+        ace = re.fullmatch(rb"\s*\d+: ([a-fA-F0-9-]{36}) (?:inherited )?(allow|deny) (.*)", row)
+        if not ace:
+            raise ValueError("unrecognized Claude settings ACL")
+        subject, action, rights = ace.groups()
+        if action == b"allow" and subject.lower() not in trusted:
+            if not allow_read or not set(rights.split(b",")).issubset(read_rights):
+                raise ValueError("unsafe Claude settings ACL")
+
+
+def check_private(path, directory=False, control_socket=False, *, allow_public_read=False, check_extended_acl=False):
     info = path.lstat()
     expected = stat.S_ISDIR if directory else stat.S_ISSOCK if control_socket else stat.S_ISREG
     if not expected(info.st_mode):
         raise ValueError(f"unexpected file type: {path}")
     if os.name != "nt":
-        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & (0o022 if allow_public_read else 0o077):
             raise ValueError(f"expected owner-only permissions: {path}")
+        if sys.platform == "darwin" and (allow_public_read or check_extended_acl):
+            _check_macos_acl(path, info.st_uid, allow_public_read)
         return
     # Windows mode bits do not represent permissions. Inspect SIDs through .NET.
     script = """
@@ -335,11 +456,16 @@ $me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $trusted=@($me,'S-1-5-18','S-1-5-32-544')
 if ($trusted -notcontains $a.GetOwner([Security.Principal.SecurityIdentifier]).Value) { exit 1 }
 foreach ($r in $a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
-  if ($r.AccessControlType -eq 'Allow' -and $trusted -notcontains $r.IdentityReference.Value) { exit 1 }
+  if ($r.AccessControlType -eq 'Allow' -and $trusted -notcontains $r.IdentityReference.Value) {
+    if ($env:LEGATUS_ACL_PUBLIC_READ -ne '1') { exit 1 }
+    $writes=[Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
+    if ([int64]$r.FileSystemRights -band ([int64]$writes -bor 0x50000000)) { exit 1 }
+  }
 }
 """
     result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                            env={**os.environ, "LEGATUS_ACL_PATH": str(path)}, capture_output=True,
+                            env={**os.environ, "LEGATUS_ACL_PATH": str(path),
+                                 "LEGATUS_ACL_PUBLIC_READ": "1" if allow_public_read else "0"}, capture_output=True,
                             timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
     if result.returncode:
         raise ValueError(f"expected a private owner ACL: {path}")
@@ -615,6 +741,9 @@ def _validate_openai_local(row, provider):
 def validate(cfg, *, allow_empty=False):
     from .layout import session_handle
 
+    if "auth_mode" in cfg:
+        raise ValueError("set auth_mode on a provider or session")
+
     drain = drain_seconds(cfg)
     compact_timeout = cfg.get("compact_timeout_seconds", 300)
     host_min_turns = _min_turns(cfg.get("auto_compact_min_turns"))
@@ -660,7 +789,16 @@ def validate(cfg, *, allow_empty=False):
             for item in extra or ():
                 disjoint_dirs.append(local_path(item).resolve())
     add_extra_dirs(cfg)
+    def auth_mode(settings, kind, default="subscription"):
+        if "auth_mode" in settings and kind not in ("claude", "codex"):
+            raise ValueError("auth_mode requires Claude Code or Codex")
+        mode = settings.get("auth_mode", default)
+        if mode not in ("subscription", "api_key"):
+            raise ValueError("auth_mode must be subscription or api_key")
+        return mode
+
     for provider in cfg["providers"].values():
+        auth_mode(provider, provider.get("kind", "acp"))
         add_extra_dirs(provider)
         if "teammate_unrestricted" in provider and type(provider["teammate_unrestricted"]) is not bool:
             raise ValueError("teammate_unrestricted must be a boolean")
@@ -677,6 +815,7 @@ def validate(cfg, *, allow_empty=False):
         provider_name(provider_key)
         provider = cfg["providers"][provider_key]
         kind = provider.get("kind", "acp")
+        session_auth = auth_mode(row, kind, provider.get("auth_mode", "subscription"))
         if kind not in ("acp", "codex", "claude", "openai_local"):
             raise ValueError("unknown provider kind")
         if "profile" in provider or "profile" in row:
@@ -764,7 +903,22 @@ def validate(cfg, *, allow_empty=False):
         if not isinstance(env, dict) or not all(isinstance(k, str) and k and "=" not in k and isinstance(v, str)
                                                and "\x00" not in k + v for k, v in env.items()):
             raise ValueError("provider env must contain environment variable names and string values")
+        if kind == "claude" and has_host_profile and any(k.upper() in _HOME_ENV for k in env):
+            raise ValueError("Claude host mode uses the operator home")
+        if kind == "claude" and session_auth == "api_key":
+            child_api_env = {k.upper(): v for k, v in {**os.environ, **env}.items()}
+            if "ANTHROPIC_BASE_URL" in child_api_env and not valid_api_endpoint(child_api_env["ANTHROPIC_BASE_URL"]):
+                raise ValueError("invalid ANTHROPIC_BASE_URL")
         profile_dir = row.get("profile_dir", provider.get("profile_dir"))
+        if kind == "claude" and session_auth == "api_key" and profile_dir:
+            if not isinstance(profile_dir, (str, os.PathLike)):
+                raise ValueError("invalid Claude API profile directory")
+            try:
+                info = Path(profile_dir).expanduser().lstat()
+            except (OSError, RuntimeError, ValueError):
+                raise ValueError("invalid Claude API profile directory") from None
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+                raise ValueError("Claude API profile directory must not be redirected")
         profile = local_path(profile_dir) if profile_dir else None
         if kind == "openai_local":
             profile_arg, profile_env = None, None
@@ -862,6 +1016,8 @@ def validate(cfg, *, allow_empty=False):
         account_report = row.get("account_report", False)
         if type(account_report) is not bool:
             raise ValueError("account_report must be a per-session boolean")
+        if session_auth == "api_key" and (account_report or provider.get("account_report") is True):
+            raise ValueError("api_key sessions cannot enable account_report")
         capabilities = {k: row.get(k, cfg.get(k)) for k in ("images", "files") if k in row or k in cfg}
         if any(type(v) is not bool for v in capabilities.values()):
             raise ValueError("images and files must be booleans")
@@ -948,7 +1104,7 @@ def validate(cfg, *, allow_empty=False):
             prov_local_activity if prov_local_activity is not None else
             host_report_local_activity if host_report_local_activity is not None else False
         )
-        sessions[handle] = dict(kind=kind, handle=handle, drain_seconds=drain, provider=provider_key, lyra_provider=lyra_provider,
+        sessions[handle] = dict(kind=kind, auth_mode=session_auth, handle=handle, drain_seconds=drain, provider=provider_key, lyra_provider=lyra_provider,
                                 compact=allow_compact, compact_mode=compact_mode, auto_compact_pct=compact_pct,
                                 auto_compact_revision=row.get("auto_compact_revision"),
                                 auto_compact_min_turns=session_min_turns, compact_timeout_seconds=compact_timeout,
