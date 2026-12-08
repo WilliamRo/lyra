@@ -317,10 +317,11 @@ class Client:
                         {'to': to, 'body': body, 'mode': mode, 'client_msg_id': client_msg_id,
                          'attachment_ids': attachment_ids or []})
 
-  def reply(self, mid, body, mode=None, client_msg_id=None, attachment_ids=None):
-    return self.request('POST', f'/api/v1/messages/{int(mid)}/reply',
-                        {'body': body, 'mode': mode, 'client_msg_id': client_msg_id,
-                         'attachment_ids': attachment_ids or []})
+  def reply(self, mid, body, mode=None, client_msg_id=None, attachment_ids=None, *, hook_fallback=False):
+    payload = {'body': body, 'mode': mode, 'client_msg_id': client_msg_id, 'attachment_ids': attachment_ids or []}
+    if hook_fallback:
+      payload['hook_fallback'] = True
+    return self.request('POST', f'/api/v1/messages/{int(mid)}/reply', payload)
 
   def conversation_send(self, conversation_id, body, mode=None, client_msg_id=None, attachment_ids=None):
     return self.request('POST', f'/api/v1/conversations/{int(conversation_id)}/messages',

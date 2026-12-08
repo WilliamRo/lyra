@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 from legatuslib import config
 from legatuslib.codex import CodexSession, _safe_effort_tag, _safe_model_tag, error_diagnostic, error_kind, rate_metrics
 from legatuslib.events import Summary
-from legatuslib.connector import store
+from legatuslib.connector import LyraError, store
 from legatuslib.jsonrpc import _THREAD_FAULT_RE, RpcError, TransportError
 from legatuslib.session import Session, turn_policy
 from test_legatus_host import Isolated, fixture
@@ -1497,6 +1497,102 @@ class BoardIntegration(Isolated, fixture.ServerCase):
             finally:
                 await worker.disconnect()
         asyncio.run(check())
+
+    def prepare_hook_message(self, action):
+        draft = "Report for hook-fixture.invalid"
+        status, data = self.o.call("POST", "/api/v1/hooks", {
+            "name": "Review policy", "kind": "forbid_terms", "action": action,
+            "config_json": {"terms": ["hook-fixture.invalid"], "hostnames": action == "hard_block"},
+        })
+        self.assertEqual(status, 200, data)
+        self.addCleanup(self.o.call, "DELETE", f"/api/v1/hooks/{data['hook']['id']}")
+        self.cfg_row["env"]["LEGATUS_TEST_CODEX"] = json.dumps({"turns": [
+            {"text": draft, "skip_tools": True}, {"text": "Unexpected repair", "skip_tools": True},
+        ]})
+        status, data = self.o.call("POST", "/api/v1/messages", {"to": self.pid, "body": "Send the report"})
+        self.assertEqual(status, 200, data)
+        return data["message"], draft
+
+    def test_hookblock_posts_placeholder_without_starting_codex_repair(self):
+        msg, draft = self.prepare_hook_message("hard_block")
+        mid = msg["id"]
+
+        async def go():
+            worker = Session(self.cfg_row, asyncio.Event())
+            try:
+                await worker.connect()
+                with patch.object(worker.client, "reply", wraps=worker.client.reply) as posted:
+                    await worker.step(True)
+                    return posted.call_args_list
+            finally:
+                await worker.disconnect()
+
+        posts = asyncio.run(go())
+        packets = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(sum(p.get("method") == "turn/start" for p in packets), 1)
+        self.assertEqual([call.kwargs for call in posts], [{"client_msg_id": f"legatus-{self.h}-{mid}"}] * 2)
+        self.assertEqual(posts[0].args[1], draft)
+        _, page = self.o.call("GET", f"/api/v1/conversations/{msg['conversation_id']}/messages")
+        replies = [m["body"] for m in page["messages"] if (m.get("reply_to") or {}).get("id") == mid]
+        self.assertEqual(replies, [posts[1].args[1]])
+        self.assertIn("Review policy", replies[0])
+        self.assertIn("Work Inspector", replies[0])
+        self.assertNotIn(draft, replies[0])
+        record = store.ledger_get(self.h, mid)
+        self.assertEqual((record["state"], record["hook_repair_attempts"]), ("acked", 0))
+
+    def test_hookhard_codex_replay_before_provider_start(self):
+        self.check_hook_rejected_on_replay("hard_block")
+
+    def test_hookmark_codex_replay_before_provider_start(self):
+        self.check_hook_rejected_on_replay("repair_or_mark")
+
+    def check_hook_rejected_on_replay(self, action):
+        msg, draft = self.prepare_hook_message(action)
+        mid = msg["id"]
+        key = f"legatus-{self.h}-{mid}"
+        attempts = []
+        state_at_open = []
+
+        async def run():
+            original = Session(self.cfg_row, asyncio.Event())
+            try:
+                await original.connect()
+                with patch.object(original.client, "reply", side_effect=LyraError(0, "unreachable")) as offline:
+                    with self.assertRaises(LyraError):
+                        await original.step(True)
+                    self.assertEqual(offline.call_args.args[1], draft)
+                    self.assertEqual(offline.call_args.kwargs, {"client_msg_id": key})
+            finally:
+                await original.disconnect()
+            pending = store.ledger_get(self.h, mid)
+            self.assertEqual(pending["state"], "reply_pending")
+            self.assertFalse(pending.get("hook_prompt"))
+
+            for _ in range(2):
+                worker = Session(self.cfg_row, asyncio.Event())
+                async def unavailable():
+                    state_at_open.append(store.ledger_get(self.h, mid)["state"])
+                    raise OSError("fixture provider unavailable")
+
+                with patch.object(worker, "open_adapter", unavailable), \
+                        patch.object(worker.client, "reply", wraps=worker.client.reply) as post:
+                    self.assertFalse(await worker.run(once=True))
+                    attempts.extend(post.call_args_list)
+
+        asyncio.run(run())
+        self.assertEqual(state_at_open, ["acked", "acked"])
+        self.assertEqual([call.kwargs for call in attempts], [{"client_msg_id": key}] * 2)
+        self.assertEqual(attempts[0].args[1], draft)
+        notice = attempts[1].args[1]
+        self.assertIn("Review policy", notice)
+        self.assertIn("Work Inspector", notice)
+        self.assertNotIn(draft, notice)
+        _, page = self.o.call("GET", f"/api/v1/conversations/{msg['conversation_id']}/messages")
+        self.assertEqual([m["body"] for m in page["messages"] if (m.get("reply_to") or {}).get("id") == mid], [notice])
+        self.assertEqual(store.ledger_get(self.h, mid)["hook_repair_attempts"], 0)
+        packets = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(sum(p.get("method") == "turn/start" for p in packets), 1)
 
     def test_empty_reply_recovery_codex(self):
         from legatuslib.session import EMPTY_REPLY_RECOVERY_PROMPT, NO_TEXT

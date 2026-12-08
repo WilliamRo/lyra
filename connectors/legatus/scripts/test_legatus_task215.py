@@ -230,7 +230,7 @@ class SilentAckAndReceiptTests(_IsolatedEnv, unittest.TestCase):
                 store.ledger_set(worker.handle, 12, state="handed")
                 rec3 = worker.record_outcome(12, "Do not emit NO_REPLY mid-sentence.")
                 self.assertEqual(rec3["state"], "reply_pending")
-                self.assertEqual(rec3["reply"], "Do not emit NO_REPLY mid-sentence.")
+                self.assertEqual(worker.drafts.read(rec3), "Do not emit NO_REPLY mid-sentence.")
 
                 # Denial precedence beats NO_REPLY / <no-reply>.
                 store.ledger_set(worker.handle, 13, state="handed")

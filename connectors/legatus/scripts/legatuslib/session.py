@@ -48,6 +48,7 @@ from .versions import Incompatible, Refusal
 from .models import ModelChoices, _canonical_effort, _fallback_effort
 from .pool import PoolReporting, _accepts_kwarg, _client_checkin
 from .quota import QuotaCache
+from .reply_hooks import HookNotice, PendingDrafts
 
 
 # Fallback sizes for an explicit server rejection when the server supplies no limit.
@@ -230,6 +231,7 @@ class Session:
     _turn_token = 0
     _active_turn_token = None
     _local_activity_since = None
+    _hook_mid = None
 
     def _is_host_claude(self):
         return self.cfg.get("kind") == "claude" and self.cfg.get("profile") == "host"
@@ -277,6 +279,7 @@ class Session:
         self.close_after_working = {}
         self.handle = cfg["handle"]
         self.directory = store.hdir(self.handle)
+        self.drafts = PendingDrafts(self.directory)
         credentials = store.creds_path(self.handle)
         if not credentials.exists():
             raise ValueError(f"join {self.handle} first")
@@ -318,6 +321,7 @@ class Session:
         self.local_pool_persisted = had_local_pool
         self.pending_local_pool_opt_out = had_local_pool and not has_local_pool
         self.status = dict(mode=cfg["permission_policy"], phase="starting", message_id=None, model=None, effort=None, last_error=previous.get("last_error"),
+                           last_provider_mid=previous.get("last_provider_mid"),
                            restart_token=previous.get("restart_token"),
                            stop_reason=previous.get("stop_reason"),
                            **({"local_pool_active": True} if has_local_pool or had_local_pool else {}))
@@ -1324,6 +1328,10 @@ class Session:
         self.persist_session()
 
     async def connect(self, recovery_error=None):
+        await self._authenticate_board()
+        await self._attach_provider(recovery_error)
+
+    async def _authenticate_board(self):
         self.pool.check_membership = True
         me = await asyncio.to_thread(self.client.me)
         self.compaction.observe(me)
@@ -1351,9 +1359,21 @@ class Session:
                 raise ValueError("credentials changed during startup")
             creds["principal_id"] = principal_id
             store.atomic_write_bytes(credentials, json.dumps(creds).encode(), private_acl=True)
-        await asyncio.to_thread(identity.prepare_cli, self.cfg, self.client.token, self.principal,
-                                self.ca_bundle, self.capabilities)
-        await self.open_adapter()
+
+    async def _attach_provider(self, recovery_error=None, *, recovered_hooks=()):
+        try:
+            await asyncio.to_thread(identity.prepare_cli, self.cfg, self.client.token, self.principal,
+                                    self.ca_bundle, self.capabilities)
+            await self.open_adapter()
+        except Exception:
+            if recovered_hooks:
+                try:
+                    await asyncio.to_thread(self._post_saved_placeholders, recovered_hooks)
+                except LyraError as exc:
+                    if not transient_board_error(exc):
+                        raise
+                    logging.getLogger(__name__).warning("Saved hook notices pending delivery (HTTP %s)", exc.status)
+            raise
         self.models = model_adapter.ModelControl(self.handle, {}, discover=self.catalog, apply=self.switch,
                                                  require_target_id=True)
         await self.beat(False)
@@ -1469,6 +1489,7 @@ class Session:
         if attached and self.context_pct is not None:
             status["context_pct"] = self.context_pct
         capabilities = dict(self.capabilities)
+        capabilities["hook_repair"] = True
         if self.compaction.capable:
             capabilities["compact"] = True
         steer_ready = bool(attached and not draining and self.supports_steer())
@@ -1777,6 +1798,7 @@ class Session:
             )
             turn_open = (
                 (rec is not None and rec.get("state") in ("handing", "handed"))
+                or (bound_mid is not None and self._hook_mid == bound_mid)
                 or (rec is None and (self.turn_active or self.claim_cancel is not None))
             )
             if not (same_turn and turn_open):
@@ -1805,6 +1827,7 @@ class Session:
             still_higher = int(req.get("priority") or 0) > self.active_turn_priority
             still_open = (
                 (rec_now is not None and rec_now.get("state") in ("handing", "handed"))
+                or (bound_mid is not None and self._hook_mid == bound_mid)
                 or (rec_now is None and (self.turn_active or self.claim_cancel is not None))
             )
             if not (same_turn_now and still_higher and still_open):
@@ -2081,13 +2104,13 @@ class Session:
         reply_text = None if silent else cancel_reply(reason, steer=steer_meta)
         if self.active_mid is not None:
             record = store.ledger_get(self.handle, self.active_mid)
-            if record and record["state"] not in ("handing", "handed"):
+            if record and record["state"] not in ("handing", "handed") and self._hook_mid != self.active_mid:
                 return False
             # If this process dies while cancelling, recovery must use the same reason.
             fields = {"cancel_reason": reason}
             if steer_meta is not None:
                 fields["cancel_steer"] = steer_meta
-            if record and record["state"] == "handed":
+            if record and (record["state"] == "handed" or self._hook_mid == self.active_mid):
                 if silent:
                     fields.update(state="steer_paused_pending", reply=None, outcome="steer_paused")
                 else:
@@ -2142,14 +2165,17 @@ class Session:
         if done_ev is not None:
             done_ev.wait(timeout=WORKING_PUT_TIMEOUT)
 
+    @staticmethod
+    def _reply_needs_replay(rec):
+        state = rec.get("state")
+        return state == "reply_pending" or (
+            state == "reply_unconfirmed" and bool(rec.get("reply")) and rec.get("reply_error") == "retry_limit"
+        )
+
     def _coerce_silent_cancel(self, mid, rec):
         if not isinstance(rec, dict) or not is_silent_cancel(rec.get("cancel_reason")):
             return rec
-        state = rec.get("state")
-        unconfirmed_retry = (
-            state == "reply_unconfirmed" and rec.get("reply") and rec.get("reply_error") == "retry_limit"
-        )
-        if state == "reply_pending" or unconfirmed_retry:
+        if self._reply_needs_replay(rec):
             return store.ledger_set(
                 self.handle, mid, state="steer_paused_pending", reply=None, outcome="steer_paused",
             )
@@ -2184,7 +2210,7 @@ class Session:
                                     cancel_reason=self.cancel_reason, **extra)
         elif is_no_reply(body) and self.summary.last_denial is None:
             return store.ledger_set(self.handle, mid, state="no_reply_pending", reply=None, outcome="no_reply")
-        return store.ledger_set(self.handle, mid, state="reply_pending", reply=strip_no_reply(body))
+        return self.drafts.save(self.handle, mid, strip_no_reply(body), hook_session_id=self.adapter.session_id)
 
     def ack_accepted_reply(self, mid, record):
         # Older pending records can lack a lease. A duplicate claim is acknowledged in step().
@@ -2217,6 +2243,7 @@ class Session:
                 "batch_member_ids": None,
                 "batch_role": None,
                 "closed_notice_only": False,
+                "pending_draft": None,
                 "reply_client_msg_id": None,
             }
             if updates:
@@ -2225,34 +2252,59 @@ class Session:
             else:
                 store.ledger_set(self.handle, mid, **anchor_fields)
         elif updates:
-            updates[mid] = {"state": "acked", "reply": None}
+            updates[mid] = {"state": "acked", "reply": None, "pending_draft": None}
             store.ledger_set_many(self.handle, updates)
         else:
-            store.ledger_set(self.handle, mid, state="acked", reply=None)
+            store.ledger_set(self.handle, mid, state="acked", reply=None, pending_draft=None)
         if record.get("progress_done_pending"):
             self.close_progress(mid, replied=True)
 
     def deliver(self, mid, record):
+        if record.get("hook_prompt"):
+            return HookNotice(**record["hook_prompt"])
         key = record.get("reply_client_msg_id") or f"legatus-{self.handle}-{mid}"
         # An older host may have persisted an unfiltered pending reply before upgrading.
-        body = self.summary.text.clean(record["reply"])
+        original = self.drafts.read(record)
+        body = self.summary.text.clean(original)
         if not body or not body.strip():
             body = NO_TEXT
         attempts = record.get("reply_attempts", 0)
         fallback_used = record.get("reply_fallback", False)
+        if body != original or (not record.get("pending_draft") and not record.get("hook_placeholder")
+                                and body not in CANCEL_REPLIES.values()):
+            record = self.drafts.save(self.handle, mid, body)
         while True:
-            store.ledger_set(self.handle, mid, state="reply_pending", reply=body,
-                             reply_attempts=attempts, reply_fallback=fallback_used)
             try:
-                self.client.reply(mid, body, client_msg_id=key)
+                flags = {"hook_fallback": True} if record.get("hook_fallback") else {}
+                self.client.reply(mid, body, client_msg_id=key, **flags)
             except LyraError as exc:
                 if exc.status == 409 and exc.code == "client_msg_id_conflict":
                     # This worker owns the deterministic key, including for older unfiltered replies.
-                    pending = store.ledger_set(self.handle, mid, state="reply_ack_pending", reply=None)
+                    pending = store.ledger_set(self.handle, mid, state="reply_ack_pending", reply=None, pending_draft=None)
+                    self.drafts.discard(record.get("pending_draft"))
                     self.ack_accepted_reply(mid, pending)
                     return
                 if transient_board_error(exc) or exc.status == 401 or (exc.status == 403 and exc.code != "not_member"):
                     raise
+                if (exc.status == 422 and exc.code == "policy_rejected" and not record.get("hook_placeholder")
+                        and not record.get("cancel_reason") and body not in CANCEL_REPLIES.values()):
+                    notice = HookNotice.from_response(exc.body, body)
+                    if not record.get("hook_repair_attempts"):
+                        body = notice.placeholder()
+                        prompt = vars(notice) if record.get("hook_session_id") else None
+                        record = self.drafts.save(self.handle, mid, body, notice=True, hook_prompt=prompt,
+                                                  hook_placeholder=True, hook_rule_id=notice.rule_id, hook_fallback=False)
+                        if prompt:
+                            return notice
+                        continue
+                    if notice.action == "hard_block":
+                        body = notice.placeholder()
+                        record = self.drafts.save(self.handle, mid, body, notice=True, hook_placeholder=True,
+                                                  hook_rule_id=notice.rule_id, hook_fallback=False)
+                        continue
+                    if not record.get("hook_fallback"):
+                        record = store.ledger_set(self.handle, mid, hook_fallback=True, hook_rule_id=notice.rule_id)
+                        continue
                 attempts += 1
                 size_rejected = exc.status == 413 or (exc.status == 422 and exc.code in
                     ("body_too_long", "body_too_large", "message_too_long"))
@@ -2263,12 +2315,94 @@ class Session:
                     if fallback != body:
                         body = fallback
                         fallback_used = True
+                        record = self.drafts.save(self.handle, mid, body, reply_attempts=attempts, reply_fallback=True)
                         continue
-                store.ledger_set(self.handle, mid, state="reply_failed", reply=None,
+                store.ledger_set(self.handle, mid, state="reply_failed", reply=None, pending_draft=None,
                                  reply_status=exc.status, reply_error=exc.code)
+                self.drafts.discard(record.get("pending_draft"))
                 return f"reply_failed: message {mid}, {exc.status} {exc.code}"
             self.finish_reply(mid, record)
+            self.drafts.discard(record.get("pending_draft"))
             return
+
+    def _can_enforce_deny_all(self):
+        return (self.cfg.get("enforces_read_permission") is True
+                or getattr(self.adapter, "enforces_read_permission", False) is True)
+
+    @staticmethod
+    def _awaiting_hook_repair(record):
+        return (record and record.get("state") == "reply_pending" and record.get("hook_prompt")
+                and not record.get("hook_repair_attempts"))
+
+    def _post_saved_placeholders(self, recovered_hooks):
+        # Finalize every saved notice before sending the first. A lost response can then only replay a notice.
+        with store._LEDGER_LOCK:
+            ledger = store.ledger_read(self.handle)
+            records = store.ledger_set_many(self.handle, {
+                mid: {"hook_prompt": None, "hook_repair_attempts": 0}
+                for mid, _ in recovered_hooks if self._awaiting_hook_repair(ledger.get(str(mid)))
+            })
+        for mid, record in records.items():
+            self.deliver(mid, record)
+
+    async def _repair_final(self, mid, notice):
+        # A reserved turn that dies in the adapter leaves a replayable safe
+        # notice. Never inject an old repair into a different conversation.
+        with store._LEDGER_LOCK:
+            current = store.ledger_get(self.handle, mid)
+            if not self._awaiting_hook_repair(current):
+                return
+            conn = self.adapter.connection
+            can_prompt = (self._can_enforce_deny_all() and self.status.get("last_provider_mid") == mid
+                          and current.get("hook_session_id") == self.adapter.session_id
+                          and conn is not None and not conn.closed and not self.cancel_reason
+                          and not self.force_due() and not self.stop.is_set())
+            record = store.ledger_set(self.handle, mid, hook_prompt=None, hook_repair_attempts=int(can_prompt))
+        if not can_prompt:
+            return await asyncio.to_thread(self.deliver, mid, record)
+
+        old_mid, self.active_mid = self.active_mid, mid
+        self._hook_mid = mid
+        self.adapter.policy = "deny_all"
+        if isinstance(self.adapter, ClaudeSession):
+            self.adapter.unrestricted_turn = False
+        summary = Summary(workspace=self.cfg["workspace"], guest=self.summary.guest,
+                          tagged=self.summary.tagged, audience=self.summary.audience)
+        summary.text.header_tag = self.header_tag
+        self._recovery_summary = summary
+        try:
+            async with self._busy_heartbeat():
+                task = asyncio.create_task(self.adapter.prompt(notice.prompt()))
+                try:
+                    while not task.done():
+                        await asyncio.wait((task,), timeout=0.2)
+                        if self.force_due() and not task.done():
+                            await self.interrupt("shutdown")
+                        if self._heartbeat_fatal is not None:
+                            raise self._heartbeat_fatal
+                    body, ok = self._recovery_outcome(summary, task.result()["stopReason"])
+                except (TransportError, RpcError, OSError, asyncio.TimeoutError):
+                    body, ok = None, False
+                finally:
+                    if not task.done():
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+        finally:
+            self._recovery_summary = None
+            self.adapter.policy = "read_only"
+            self._hook_mid, self.active_mid, self.turn_active = None, old_mid, False
+        if self.cancel_reason:
+            if is_silent_cancel(self.cancel_reason):
+                record = store.ledger_set(self.handle, mid, state="steer_paused_pending", reply=None,
+                                          outcome="steer_paused", cancel_reason=self.cancel_reason)
+            else:
+                record = store.ledger_set(self.handle, mid, reply=cancel_reply(self.cancel_reason),
+                                          cancel_reason=self.cancel_reason)
+        elif ok and is_no_reply(body):
+            record = store.ledger_set(self.handle, mid, state="no_reply_pending", reply=None, outcome="no_reply")
+        elif ok:
+            record = self.drafts.save(self.handle, mid, body, hook_placeholder=False)
+        return await asyncio.to_thread(self._settle_method(record), mid, record)
 
     def finish_no_reply(self, mid, record):
         # handle_claim already acknowledged the lease before starting ACP. Both
@@ -2364,6 +2498,15 @@ class Session:
             return self.client.ack_batch(leases, anchor_lease_id=anchor_lease_id)
         return self.client.ack_batch(leases)
 
+    def _has_pending_recovery(self):
+        ledger = store.ledger_read(self.handle)
+        return isinstance(ledger, dict) and any(
+            self._reply_needs_replay(rec) or rec.get("state") in (
+                "no_reply_pending", "reply_ack_pending", "steer_paused_pending", "handing", "handed",
+            ) or (rec.get("state") == "acked" and rec.get("progress_done_pending"))
+            for rec in ledger.values()
+        )
+
     def recover(self):
         path = store.ledger_path(self.handle)
         lock = getattr(store, "_LEDGER_LOCK", None) or nullcontext()
@@ -2371,7 +2514,19 @@ class Session:
             if path.exists() and not isinstance(store.read_json(path), dict):
                 raise ValueError(f"unreadable delivery ledger: {path}")
         last_error = None
+        self._recovered_hooks = []
+
+        def replay_reply(mid, record):
+            if self._hook_mid == int(mid):
+                return None
+            result = self.deliver(mid, record)
+            if isinstance(result, HookNotice):
+                self._recovered_hooks.append((int(mid), result))
+                return None
+            return result
+
         ledger = store.ledger_read(self.handle)
+        self.drafts.prune(self.handle)
         batch_confirmed_mids = set()
         if callable(getattr(self.client, "ack_batch", None)):
             handing_batches = {}
@@ -2500,8 +2655,8 @@ class Session:
                         last_error = self.finish_steer_pause(smid, rec) or last_error
                     elif rec.get("state") == "no_reply_pending":
                         last_error = self.finish_no_reply(smid, rec) or last_error
-                    elif rec.get("state") == "reply_pending" or (rec.get("state") == "reply_unconfirmed" and rec.get("reply") and rec.get("reply_error") == "retry_limit"):
-                        last_error = self.deliver(smid, rec) or last_error
+                    elif self._reply_needs_replay(rec):
+                        last_error = replay_reply(smid, rec) or last_error
                 for _, smid, _ in surviving:
                     handled_batch_mids.add(smid)
                 continue
@@ -2556,9 +2711,8 @@ class Session:
             rec = self._coerce_silent_cancel(mid, rec)
             if rec.get("state") == "steer_paused_pending":
                 last_error = self.finish_steer_pause(mid, rec) or last_error
-            elif rec.get("state") == "reply_pending" or (state == "reply_unconfirmed" and rec.get("reply") and
-                                                         rec.get("reply_error") == "retry_limit"):
-                last_error = self.deliver(mid, rec) or last_error
+            elif self._reply_needs_replay(rec):
+                last_error = replay_reply(mid, rec) or last_error
         return last_error
 
     def publish_progress(self, mid, note, bullets, rebuild=None, *, owner_progress=None):
@@ -2731,7 +2885,7 @@ class Session:
         mid = msg["id"]
         turn_msgs = msgs or [msg]
         cancelled = self.claim_cancel = self.claim_cancel or threading.Event()
-        self.save(phase="working", message_id=mid, last_error=None, stop_reason=None)
+        self.save(phase="working", message_id=mid, last_provider_mid=mid, last_error=None, stop_reason=None)
         has_guest = any(m["sender"]["kind"] == "guest" for m in turn_msgs)
         all_owner = all(m["sender"]["kind"] == "owner" for m in turn_msgs)
         all_owner_or_agent = all(m["sender"]["kind"] in ("owner", "agent") for m in turn_msgs)
@@ -3077,6 +3231,8 @@ class Session:
                 deliver = self._settle_method(rec)
                 self.save(phase="reply_pending", stop_reason=reason, last_error=error)
                 delivery_error = await asyncio.to_thread(deliver, mid, rec)
+                if isinstance(delivery_error, HookNotice):
+                    delivery_error = await self._repair_final(mid, delivery_error)
                 self.save(phase="idle", message_id=None, last_error=delivery_error or error)
             finally:
                 triage_stop.set()
@@ -3499,8 +3655,8 @@ class Session:
         self.active_turn_priority = max((self._msg_priority(m) for m in msgs), default=0)
         try:
             async with self._busy_heartbeat():
-                if not self.cancel_reason and not self.force_due() and policy == "deny_all" and not (
-                        self.cfg.get("enforces_read_permission") is True or getattr(self.adapter, "enforces_read_permission", False) is True):
+                if (not self.cancel_reason and not self.force_due() and policy == "deny_all"
+                        and not self._can_enforce_deny_all()):
                     # Deny before reconciliation, attachments or any provider prompt.
                     extra = {"batch_anchor_id": mid, "batch_member_ids": [m["id"] for m in msgs], "batch_role": "anchor"} if len(msgs) > 1 else {}
                     rec = store.ledger_set(self.handle, mid, state="reply_pending", reply=guest_denial(policy),
@@ -3648,7 +3804,24 @@ class Session:
                 try:
                     if self.restart_requested.is_set():
                         await self.restart_provider()
-                    if not await asyncio.to_thread(self.refusal.ready):
+                    ready = await asyncio.to_thread(self.refusal.ready)
+                    # Board settlement needs fresh presence even when the model cannot open.
+                    # API-key pool admission still gates every check-in for that identity.
+                    detached_replay = (self.adapter.connection is None
+                                       and (ready or self.refusal.state.get("error") != "api_key_requires_unpooled_handle")
+                                       and await asyncio.to_thread(self._has_pending_recovery))
+                    if detached_replay:
+                        await self._authenticate_board()
+                        async with self.presence_lock:
+                            await self.checkin(self.presence(False, False))
+                        recovery_error = await asyncio.to_thread(self.recover)
+                        # Codex and ACP permissions are known before launch. Claude can attest at startup.
+                        cannot_repair = (isinstance(self.adapter, (CodexSession, AcpSession))
+                                         and not self._can_enforce_deny_all())
+                        if self._recovered_hooks and (not ready or cannot_repair):
+                            await asyncio.to_thread(self._post_saved_placeholders, self._recovered_hooks)
+                            self._recovered_hooks.clear()
+                    if not ready:
                         self.save(phase="incompatible", last_error=self.refusal.state["error"], message_id=None)
                         if once:
                             return False
@@ -3657,16 +3830,21 @@ class Session:
                         except asyncio.TimeoutError:
                             pass
                         continue
-                    recovery_error = await asyncio.to_thread(self.recover)
-                    if recovery_error:
-                        self.save(last_error=recovery_error)
-                    if self.adapter.connection is None:
-                        await self.connect(recovery_error)
-                        board_failures = 0
+                    if detached_replay:
+                        await self._attach_provider(recovery_error, recovered_hooks=self._recovered_hooks)
+                    elif self.adapter.connection is None:
+                        await self.connect()
                     else:
                         await self._beat_idle()
-                        board_failures = 0
-                        self.save(phase="idle", message_id=None, last_error=recovery_error)
+                    if not detached_replay:
+                        recovery_error = await asyncio.to_thread(self.recover)
+                    board_failures = 0
+                    self.save(phase="idle", message_id=None, last_error=recovery_error)
+                    for mid, notice in self._recovered_hooks:
+                        error = await self._repair_final(mid, notice)
+                        if error:
+                            recovery_error = error
+                            self.save(last_error=error)
                     while not self.stop.is_set():
                         if self.restart_requested.is_set():
                             break

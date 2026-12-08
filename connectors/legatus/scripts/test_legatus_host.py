@@ -1206,6 +1206,429 @@ class Loopback(Isolated, fixture.ServerCase):
                 else:
                     self.assertEqual(self.answers(message), [expected])
 
+    def hook_exchange(self, kind, action, drafts, *, initial_outage=False, enforces_reads=True):
+        self.definition["providers"]["agy"]["enforces_read_permission"] = enforces_reads
+        self.save_config()
+        status, data = self.owner_client.call("POST", "/api/v1/hooks", {
+            "name": "Review rule", "kind": kind, "action": action,
+        })
+        self.assertEqual(status, 200, data)
+        rule = data["hook"]
+        self.addCleanup(self.owner_client.call, "DELETE", f"/api/v1/hooks/{rule['id']}")
+        turns = [[{"update": {"sessionUpdate": "agent_message_chunk",
+                  "content": {"type": "text", "text": body}}}] for body in drafts]
+        self.script.write_text(json.dumps({"turns": turns}), encoding="utf-8")
+        msg = self.send("Please give the final result")
+        mid = msg["id"]
+        attempts = []
+
+        async def go():
+            worker = self.session()
+            await worker.connect()
+            if initial_outage:
+                try:
+                    with patch.object(worker.client, "reply", side_effect=LyraError(0, "unreachable")):
+                        with self.assertRaises(LyraError):
+                            await worker.step(True)
+                finally:
+                    await worker.disconnect()
+                self.fake(turns[1])
+                worker = self.session()
+            post = worker.client.reply
+            prompt = worker.adapter.prompt
+
+            async def checked_prompt(text):
+                if attempts:
+                    self.assertEqual(worker.adapter.policy, "deny_all")
+                    self.assertEqual(store.ledger_get(self.h, mid)["hook_repair_attempts"], 1)
+                    self.assertIn(rule["name"], text)
+                    self.assertIn(action, text)
+                    self.assertNotIn(drafts[0], text)
+                return await prompt(text)
+
+            def checked_reply(message_id, body, **opts):
+                self.assertEqual(int(message_id), mid)
+                self.assertEqual(opts["client_msg_id"], f"legatus-{self.h}-{mid}")
+                attempts.append((body, opts.get("hook_fallback")))
+                for path in (store.ledger_path(self.h), worker.status_path):
+                    self.assertNotIn(drafts[0], path.read_text(encoding="utf-8"))
+                return post(message_id, body, **opts)
+            try:
+                self.assertTrue(worker.presence(True, True)["capabilities"]["hook_repair"])
+                with patch.object(worker.client, "reply", checked_reply), patch.object(worker.adapter, "prompt", checked_prompt):
+                    if initial_outage:
+                        self.assertTrue(await worker.run(once=True))
+                    else:
+                        await worker.step(True)
+            finally:
+                await worker.disconnect()
+
+        asyncio.run(go())
+        self.assertEqual(self.prompt_count(), len(drafts))
+        record = store.ledger_get(self.h, mid)
+        self.assertEqual(record["state"], "acked")
+        self.assertFalse(list((store.hdir(self.h) / "pending-reply-pads").glob("*")))
+        _, page = self.owner_client.call("GET", f"/api/v1/conversations/{msg['conversation_id']}/messages")
+        replies = [m for m in page["messages"] if (m.get("reply_to") or {}).get("id") == mid]
+        return attempts, replies, record
+
+    def test_hookrepair_succeeds_without_echoing_rejected_text(self):
+        original = "ghp_" + "fixtureOnly" * 3
+        sent, replies, record = self.hook_exchange("no_chat_secrets", "hard_block", [original, "All done."])
+        self.assertEqual(sent, [(original, None), ("All done.", None)])
+        self.assertEqual([m["body"] for m in replies], ["All done."])
+        self.assertEqual(record["hook_repair_attempts"], 1)
+
+    def test_hookblock_posts_safe_notice(self):
+        original = "ghp_" + "fixtureOnly" * 3
+        sent, replies, record = self.hook_exchange("no_chat_secrets", "hard_block", [original, original])
+        self.assertEqual([flag for _, flag in sent], [None, None, None])
+        self.assertEqual([m["body"] for m in replies], [sent[-1][0]])
+        self.assertNotIn(original, sent[-1][0])
+        self.assertIn("Review rule", sent[-1][0])
+        self.assertIn("Work Inspector", sent[-1][0])
+        self.assertEqual(record["hook_repair_attempts"], 1)
+
+    def test_hookunverified_acp_settles_without_a_repair_turn(self):
+        broken = "```lyra-questions\n{}\n```"
+        sent, replies, record = self.hook_exchange("valid_question_card", "repair_or_mark",
+                                                   [broken], enforces_reads=False)
+        self.assertEqual([flag for _, flag in sent], [None, None])
+        self.assertEqual([m["body"] for m in replies], [sent[-1][0]])
+        self.assertIn("Work Inspector", replies[0]["body"])
+        self.assertNotIn(broken, replies[0]["body"])
+        self.assertEqual(record["hook_repair_attempts"], 0)
+
+    def test_hookresume_repairs_after_board_outage_and_host_restart(self):
+        original = "ghp_" + "pendingFixture" * 3
+        sent, replies, record = self.hook_exchange("no_chat_secrets", "hard_block", [original, "Recovered."],
+                                                  initial_outage=True)
+        self.assertEqual(sent, [(original, None), ("Recovered.", None)])
+        self.assertEqual([m["body"] for m in replies], ["Recovered."])
+        self.assertEqual(record["hook_repair_attempts"], 1)
+
+    def test_hookmark_posts_only_revised_body_with_warning(self):
+        broken = "```lyra-questions\n{}\n```"
+        revised = "Updated\n" + broken
+        sent, replies, record = self.hook_exchange("valid_question_card", "repair_or_mark", [broken, revised])
+        self.assertEqual(sent, [(broken, None), (revised, None), (revised, True)])
+        self.assertEqual([m["body"] for m in replies], [revised])
+        self.assertIn("repair_fallback", [w.get("reason") for w in replies[0]["hook_warnings"]])
+        self.assertEqual(record["hook_repair_attempts"], 1)
+
+    def test_hooksilent_repair_can_finish_without_a_reply(self):
+        original = "ghp_" + "fixtureOnly" * 3
+        sent, replies, record = self.hook_exchange("no_chat_secrets", "hard_block", [original, "<no-reply>"])
+        self.assertEqual((sent, replies, record["outcome"]), ([(original, None)], [], "no_reply"))
+
+    def test_hookexempt_sentinel_skips_policy(self):
+        sent, replies, record = self.hook_exchange("no_chat_secrets", "hard_block", ["<no-reply>"])
+        self.assertEqual((sent, replies, record["outcome"]), ([], [], "no_reply"))
+        self.assertNotIn("hook_repair_attempts", record)
+
+    def test_hookreplay_reserves_repair_before_prompt_and_reuses_custom_key(self):
+        self.definition["providers"]["agy"]["enforces_read_permission"] = True
+        self.save_config()
+        original = "fixture rejected body"
+        hard = LyraError(422, "policy_rejected", body={
+            "rule_id": 101, "rule_name": "Privacy", "action": "hard_block",
+            "hint": "Remove the credential before sending.", "debug": original,
+        })
+        async def go():
+            worker = self.session()
+            await worker.connect()
+            mid = 10001
+            key = f"legatus-{self.h}-{mid}-closed"
+            worker.save(last_provider_mid=mid)
+            record = worker.drafts.save(self.h, mid, original, hook_session_id=worker.adapter.session_id,
+                                        reply_client_msg_id=key)
+            try:
+                with patch.object(worker.client, "reply", side_effect=hard):
+                    notice = worker.deliver(mid, record)
+                queued = store.ledger_get(self.h, mid)
+                self.assertNotIn(original, json.dumps(queued))
+                self.assertNotIn(original, notice.prompt())
+                self.assertNotIn("debug", notice.prompt())
+                with patch.object(worker.adapter, "prompt", side_effect=RuntimeError("simulated process stop")):
+                    with self.assertRaisesRegex(RuntimeError, "simulated process stop"):
+                        await worker._repair_final(mid, notice)
+                self.assertEqual(store.ledger_get(self.h, mid)["hook_repair_attempts"], 1)
+            finally:
+                await worker.disconnect()
+            other = self.session()
+            with patch.object(other.client, "reply", return_value={}) as posted:
+                other.recover()
+                other.recover()
+            posted.assert_called_once_with(str(mid), notice.placeholder(), client_msg_id=key)
+            self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
+            self.assertEqual(other._recovered_hooks, [])
+        asyncio.run(go())
+
+    def test_hookretry_preserves_marked_body_and_handles_new_hard_block(self):
+        mid = 10002
+        revised = "Revised candidate"
+        def rejection(action):
+            return LyraError(422, "policy_rejected", body={
+                "rule_id": 102, "rule_name": "Review", "action": action, "hint": "Revise the reply.",
+            })
+        async def go():
+            worker = self.session()
+            rec = worker.drafts.save(self.h, mid, revised, hook_repair_attempts=1)
+            with patch.object(worker.client, "reply", side_effect=[
+                    rejection("repair_or_mark"), LyraError(0, "unreachable")]) as sender:
+                with self.assertRaises(LyraError):
+                    worker.deliver(mid, rec)
+            self.assertTrue(sender.call_args.kwargs["hook_fallback"])
+            other = self.session()
+            key = f"legatus-{self.h}-{mid}"
+            with patch.object(other.client, "reply", side_effect=[rejection("hard_block"), {}]) as sender:
+                other.recover()
+            first, second = sender.call_args_list
+            self.assertEqual((first.args[1], first.kwargs), (revised, {"client_msg_id": key, "hook_fallback": True}))
+            self.assertEqual(second.kwargs, {"client_msg_id": key})
+            self.assertNotIn(revised, second.args[1])
+            self.assertIn("Work Inspector", second.args[1])
+            self.assertEqual(store.ledger_get(self.h, mid)["hook_repair_attempts"], 1)
+        asyncio.run(go())
+
+    def test_hookstartup_requires_fresh_presence_before_replaying_marked_reply(self):
+        term = "replay-fixture.invalid"
+        rule = self.api(self.owner_client, "POST", "hooks", {
+            "name": "Replay policy", "kind": "forbid_terms", "action": "repair_or_mark",
+            "config_json": {"terms": [term]},
+        })["hook"]
+        path = f"hooks/{rule['id']}"
+        self.addCleanup(self.owner_client.call, "DELETE", "/api/v1/" + path)
+        msg = self.send("Resume the pending reply.")
+        mid = msg["id"]
+        claim = self.claim(self.agent_client, wait=0)
+        self.assertEqual(claim["message"]["id"], mid)
+        self.api(self.agent_client, "POST", f"deliveries/{claim['lease_id']}/delivered", {})
+
+        async def go():
+            old = self.session()
+            await old.connect()
+            try:
+                pending = old.drafts.save(self.h, mid, f"Report for {term}.", hook_repair_attempts=1,
+                                          hook_fallback=True, hook_rule_id=rule["id"])
+            finally:
+                await old.disconnect()
+            self.clock.advance(self.settings.checkin_ttl_sec + 1)
+            self.api(self.owner_client, "PATCH", path, {"expected_version": rule["version"],
+                     "action": "hard_block", "config_json": {"terms": [term], "hostnames": True}})
+
+            offline = self.session()
+            with patch.object(offline.client, "checkin", side_effect=LyraError(503, "unavailable")), \
+                    patch.object(offline.client, "reply") as reply:
+                self.assertFalse(await offline.run(once=True))
+                reply.assert_not_called()
+            self.assertEqual(store.ledger_get(self.h, mid), pending)
+            self.assertEqual(self.answers(msg), [])
+
+            worker = self.session()
+            checkin, reply = worker.client.checkin, worker.client.reply
+            registered = False
+            sent = []
+
+            def register(payload, **kwargs):
+                nonlocal registered
+                result = checkin(payload, **kwargs)
+                registered = result["ok"] and payload["capabilities"].get("hook_repair") is True
+                return result
+
+            def send(message_id, body, **kwargs):
+                self.assertTrue(registered, "recovery requires a successful capability check-in")
+                self.assertEqual(kwargs["client_msg_id"], f"legatus-{self.h}-{mid}")
+                sent.append(bool(kwargs.get("hook_fallback")))
+                return reply(message_id, body, **kwargs)
+
+            with patch.object(worker.client, "checkin", register), patch.object(worker.client, "reply", send):
+                self.assertTrue(await worker.run(once=True))
+            self.assertEqual(sent, [True, False])
+
+        asyncio.run(go())
+        answers = self.answers(msg)
+        self.assertEqual(len(answers), 1)
+        self.assertIn("Replay policy", answers[0])
+        self.assertIn("Work Inspector", answers[0])
+        self.assertNotIn(term, answers[0])
+        self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
+        self.assertEqual(self.prompt_count(), 0)
+
+    def test_hookdetached_settles_final_notice_before_provider_startup(self):
+        msg = self.send("Resume the final notice.")
+        mid = msg["id"]
+        claim = self.claim(self.agent_client, wait=0)
+        self.assertEqual(claim["message"]["id"], mid)
+        self.api(self.agent_client, "POST", f"deliveries/{claim['lease_id']}/delivered", {})
+        body = "Review policy blocked the reply. See Work Inspector."
+        key = f"legatus-{self.h}-{mid}"
+        store.ledger_set(self.h, mid, state="reply_pending", reply=body, hook_placeholder=True,
+                         hook_repair_attempts=1, reply_client_msg_id=key)
+
+        async def go():
+            worker = self.session()
+            checkin, reply = worker.client.checkin, worker.client.reply
+            events = []
+
+            def register(payload, **kwargs):
+                answer = checkin(payload, **kwargs)
+                self.assertTrue(answer["ok"])
+                self.assertTrue(payload["capabilities"]["hook_repair"])
+                self.assertFalse(payload["status"]["attached"])
+                events.append("checkin")
+                return answer
+
+            def post(message_id, text, **kwargs):
+                self.assertEqual((int(message_id), text, kwargs), (mid, body, {"client_msg_id": key}))
+                events.append("reply")
+                return reply(message_id, text, **kwargs)
+
+            async def unavailable():
+                events.append("open")
+                raise OSError("fixture provider unavailable")
+
+            with patch.object(worker.client, "checkin", register), patch.object(worker.client, "reply", post), \
+                    patch.object(worker, "open_adapter", unavailable):
+                self.assertFalse(await worker.run(once=True))
+            self.assertEqual(events, ["checkin", "reply", "open"])
+        asyncio.run(go())
+        self.assertEqual(self.answers(msg), [body])
+        self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
+
+    def failed_provider_starts(self, mid):
+        states = []
+
+        async def restart_twice():
+            for _ in range(2):
+                worker = self.session()
+                at_open = None
+
+                async def unavailable():
+                    nonlocal at_open
+                    at_open = store.ledger_get(self.h, mid)["state"]
+                    raise OSError("fixture provider unavailable")
+
+                with patch.object(worker, "open_adapter", unavailable), patch.object(worker.adapter, "prompt") as prompt:
+                    self.assertFalse(await worker.run(once=True))
+                    prompt.assert_not_awaited()
+                states.append((at_open, store.ledger_get(self.h, mid)["state"]))
+        asyncio.run(restart_twice())
+        return states
+
+    def test_hookunavailable_posts_saved_notice_when_repair_provider_fails(self):
+        self.check_saved_notice_after_failed_start(lose_response=False)
+
+    def test_hooklost_retries_only_the_saved_notice_after_losing_its_response(self):
+        self.check_saved_notice_after_failed_start(lose_response=True)
+
+    def check_saved_notice_after_failed_start(self, *, lose_response):
+        self.definition["providers"]["agy"]["enforces_read_permission"] = True
+        self.save_config()
+        rule = self.api(self.owner_client, "POST", "hooks", {
+            "name": "Card review", "kind": "valid_question_card", "action": "repair_or_mark",
+        })["hook"]
+        self.addCleanup(self.owner_client.call, "DELETE", f"/api/v1/hooks/{rule['id']}")
+        msg = self.send("Send the result.")
+        mid = msg["id"]
+        key = f"legatus-{self.h}-{mid}"
+        claim = self.claim(self.agent_client, wait=0)
+        self.api(self.agent_client, "POST", f"deliveries/{claim['lease_id']}/delivered", {})
+
+        async def rejected_draft():
+            worker = self.session()
+            try:
+                await worker.connect()
+                worker.save(last_provider_mid=mid)
+                rec = worker.drafts.save(self.h, mid, "```lyra-questions\n{}\n```",
+                                         hook_session_id=worker.adapter.session_id, reply_client_msg_id=key)
+                notice = await asyncio.to_thread(worker.deliver, mid, rec)
+                self.assertTrue(store.ledger_get(self.h, mid)["hook_prompt"])
+                return notice.placeholder()
+            finally:
+                await worker.disconnect()
+
+        body = asyncio.run(rejected_draft())
+        reply = self.app.reply
+        posts = []
+
+        def accept(*args, **kwargs):
+            posts.append((args[2], kwargs["client_msg_id"], kwargs.get("hook_fallback", False)))
+            result = reply(*args, **kwargs)
+            if lose_response and len(posts) == 1:
+                raise fixture.web.ApiError(503, "unavailable", "response lost")
+            return result
+
+        with patch.object(self.app, "reply", side_effect=accept):
+            states = self.failed_provider_starts(mid)
+        self.assertEqual(states, [("reply_pending", "reply_pending" if lose_response else "acked"), ("acked", "acked")])
+        self.assertEqual(posts, [(body, key, False)] * (2 if lose_response else 1))
+        self.assertEqual(self.answers(msg), [body])
+        record = store.ledger_get(self.h, mid)
+        self.assertEqual((record["state"], record["hook_prompt"], record["hook_repair_attempts"]), ("acked", None, 0))
+
+    def test_hookreaction_settles_before_failed_provider_start(self):
+        msg = self.send("FYI")
+        mid = msg["id"]
+        claim = self.claim(self.agent_client, wait=0)
+        self.api(self.agent_client, "POST", f"deliveries/{claim['lease_id']}/delivered", {})
+        store.ledger_set(self.h, mid, state="no_reply_pending", outcome="no_reply")
+        with patch.object(self.app, "react", wraps=self.app.react) as react:
+            self.assertEqual(self.failed_provider_starts(mid), [("acked", "acked")] * 2)
+        react.assert_called_once()
+        self.assertEqual([(r["by"], r["emoji"]) for r in self.app.message_view(mid)["reactions"]], [(self.pid, "👍")])
+        self.assertEqual(self.answers(msg), [])
+
+    def test_hookaccepted_confirms_existing_reply_before_failed_provider_start(self):
+        msg = self.send("Confirm receipt.")
+        mid = msg["id"]
+        lease = self.claim(self.agent_client, wait=0)["lease_id"]
+        self.api(self.agent_client, "POST", f"messages/{mid}/reply", {
+            "body": "Already posted.", "client_msg_id": f"legatus-{self.h}-{mid}",
+        })
+        store.ledger_set(self.h, mid, state="reply_ack_pending", lease_id=lease)
+        with patch.object(self.app, "ack", wraps=self.app.ack) as ack, \
+                patch.object(self.app, "reply", wraps=self.app.reply) as post:
+            self.assertEqual(self.failed_provider_starts(mid), [("acked", "acked")] * 2)
+        ack.assert_called_once()
+        post.assert_not_called()
+        self.assertEqual(self.app.message_view(mid)["state"], "delivered")
+        self.assertEqual(self.answers(msg), ["Already posted."])
+
+    def test_hooklatched_settles_legacy_final_without_opening_provider(self):
+        msg = self.send("Resume delivery.")
+        mid = msg["id"]
+        claim = self.claim(self.agent_client, wait=0)
+        self.assertEqual(claim["message"]["id"], mid)
+        self.api(self.agent_client, "POST", f"deliveries/{claim['lease_id']}/delivered", {})
+        store.ledger_set(self.h, mid, state="reply_unconfirmed", reply_error="retry_limit", reply="Final notice.")
+
+        async def go():
+            worker = self.session()
+            worker.refusal.block("fixture_version")
+            with patch.object(worker, "open_adapter") as open_adapter, \
+                    patch.object(worker.client, "checkin", wraps=worker.client.checkin) as checkin:
+                self.assertFalse(await worker.run(once=True))
+                open_adapter.assert_not_awaited()
+                checkin.assert_called_once()
+                payload = checkin.call_args.args[0]
+                self.assertFalse(payload["status"]["attached"])
+                self.assertTrue(payload["capabilities"]["hook_repair"])
+        asyncio.run(go())
+        self.assertEqual(self.answers(msg), ["Final notice."])
+        self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
+
+    def test_hookcancel_system_notice_never_prompts_on_422(self):
+        async def go():
+            worker = self.session()
+            mid = 10003
+            record = store.ledger_set(self.h, mid, state="reply_pending", reply=RESTARTED)
+            with patch.object(worker.client, "reply", side_effect=LyraError(422, "policy_rejected")) as post:
+                self.assertIsInstance(worker.deliver(mid, record), str)
+            post.assert_called_once()
+            self.assertNotIn("hook_repair_attempts", store.ledger_get(self.h, mid))
+        asyncio.run(go())
+
     def test_empty_reply_recovery_acp(self):
         from legatuslib.session import EMPTY_REPLY_RECOVERY_PROMPT
         def text(value):
@@ -2041,7 +2464,7 @@ class Loopback(Isolated, fixture.ServerCase):
                     try:
                         await asyncio.wait_for(completed.wait(), 10)
                         record = store.ledger_get(self.h, msg["id"])
-                        self.assertEqual((record["state"], record["reply"]), ("reply_pending", expected))
+                        self.assertEqual((record["state"], worker.drafts.read(record)), ("reply_pending", expected))
                         self.assertEqual(record["cancel_reason"], "shutdown" if late else None)
                         self.assertFalse(await worker.interrupt("shutdown"))
                     finally:
@@ -3120,14 +3543,18 @@ class Loopback(Isolated, fixture.ServerCase):
             request = worker.client.request
             calls = []
             down_since = None
+            failed_checkins = 0
             lost_response = False
             recovered = threading.Event()
             async def short_backoff(failures, wake=None):
                 await asyncio.sleep(0.5)
                 return not worker.stop.is_set()
             def board(method, path, *args, **kwargs):
+                nonlocal failed_checkins
                 if down_since is not None and time.monotonic() - down_since < 60:
-                    raise LyraError((0, 408, 429, 503)[len(calls) % 4], "board_unavailable")
+                    if path == "/api/v1/checkin":
+                        failed_checkins += 1
+                    raise LyraError((0, 408, 429, 503)[failed_checkins % 4], "board_unavailable")
                 return request(method, path, *args, **kwargs)
             def outage(mid, body, *, client_msg_id):
                 nonlocal down_since, lost_response
@@ -3145,18 +3572,20 @@ class Loopback(Isolated, fixture.ServerCase):
                     patch.object(worker.client, "reply", side_effect=outage), patch.object(worker, "retry_delay", short_backoff):
                 task = asyncio.create_task(worker.run())
                 try:
-                    async def wait_for_outage():
-                        while len(calls) < REPLY_ATTEMPTS + 1:
+                    async def wait_for_checkin_retries():
+                        while failed_checkins < 2:
                             await asyncio.sleep(0.1)
-                    await asyncio.wait_for(wait_for_outage(), 20)
+                    await asyncio.wait_for(wait_for_checkin_retries(), 20)
+                    self.assertEqual(len(calls), 1)
                     self.assertEqual(self.answers(msg), [])
                     self.assertEqual(store.ledger_get(self.h, msg["id"])["state"], "reply_pending")
                     self.assertTrue(await asyncio.to_thread(recovered.wait, 80))
                 finally:
                     worker.stop.set()
                     await asyncio.wait_for(task, 12)
-            self.assertGreater(len(calls), REPLY_ATTEMPTS)
-            self.assertGreaterEqual(calls[-1][0] - calls[0][0], 60)
+            # First send fails offline, the next commits but loses its response, and the last confirms it.
+            self.assertEqual(len(calls), 3)
+            self.assertGreaterEqual(calls[1][0] - calls[0][0], 60)
             self.assertEqual(len({call[1:] for call in calls}), 1)
             self.assertEqual(store.ledger_get(self.h, msg["id"])["state"], "acked")
             self.assertEqual(self.prompt_count(), 1)

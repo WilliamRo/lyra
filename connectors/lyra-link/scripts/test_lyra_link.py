@@ -1558,6 +1558,9 @@ foreach ($acl in @([IO.File]::GetAccessControl($p), [IO.Directory]::GetAccessCon
     c.reply(23, 'caption', attachment_ids=[6])
     self.assertEqual(c.request.call_args.args[1:3], ('/api/v1/messages/23/reply',
                      {'body': 'caption', 'mode': None, 'client_msg_id': None, 'attachment_ids': [6]}))
+    c.reply(23, 'revised', client_msg_id='legatus-example-23', hook_fallback=True)
+    self.assertEqual(c.request.call_args.args[2], {'body': 'revised', 'mode': None,
+                     'client_msg_id': 'legatus-example-23', 'attachment_ids': [], 'hook_fallback': True})
 
   def test_cli_repeated_images_and_reply_keys(self):
     c = Mock()
