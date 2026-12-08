@@ -118,6 +118,7 @@
     }
     switch (m.state) {
       case 'waiting': {
+        if (c.isMcp) return { kind: 'server', checks: 1, label: 'Unread', tone: 'muted', actions: ['cancel'] };
         var q = typeof m.queue_position === 'number' && m.queue_position > 1 ? m.queue_position : null;
         return { kind: 'server', checks: 1, label: 'Server' + (q ? ', #' + q + ' in queue' : ''), tone: 'muted',
                  actions: ['cancel'] };
@@ -130,7 +131,7 @@
       case 'cancelled':
         return { kind: 'cancelled', checks: 0, label: 'Cancelled', tone: 'muted', actions: ['details'] };
       case 'delivered':
-        return { kind: c.replied ? 'replied' : 'read', checks: 2, label: 'Agent read', tone: 'ok', actions: ['details'] };
+        return { kind: c.replied ? 'replied' : 'read', checks: 2, label: c.isMcp ? 'Read' : 'Agent read', tone: 'ok', actions: ['details'] };
       default:
         return { kind: 'server', checks: 1, label: 'Server', tone: 'muted', actions: [] };
     }

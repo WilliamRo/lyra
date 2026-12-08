@@ -767,6 +767,7 @@ def _h_read_conversation(app, principal, args):
     around=around,
     limit=50 if limit is None else min(limit, 100),
     include_all=False,
+    settle_mcp=True,
   )
   return 200, {}, _tool_ok(data)
 

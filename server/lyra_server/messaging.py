@@ -682,6 +682,7 @@ class MessagingMixin:
                          'Standalone NO_REPLY / <no-reply> sentinels cannot be posted as chat messages.')
         if orig['sender_id'] != sender['id'] and self._insert_reaction(c, orig['id'], sender['id'], '👍', now):
           self.events.append(c, 'reaction', message_id=orig['id'], conversation_id=conv['id'])
+        self._settle_mcp_deliveries_in_tx(c, sender['id'], conv['id'], orig['id'], now)
         self._close_conversation_progress(c, sender['id'], conv['id'], comment_thread_id, now, up_to_id=orig['id'])
         return {'message': None, 'duplicate': False, 'suppressed': True, 'silent_ack': True,
                 'reason': 'no_reply_sentinel', 'to_owner': True}
@@ -906,6 +907,8 @@ class MessagingMixin:
                              state='delivered' if to_owner else 'waiting', sender_id=sender['id'],
                              recipient_id=recipient['id'], **dm_extra)
         view = self.message_view(cur.lastrowid, c=c, viewer=sender)
+      if sender['kind'] == 'agent':
+        self._settle_mcp_deliveries_in_tx(c, sender['id'], conv['id'], view['id'] - 1, now)
       return {'message': view, 'duplicate': False, 'to_owner': to_owner,
               'notify_steer_targets': notify_steer_targets, 'steer': steer_row_out}
 
@@ -1191,6 +1194,8 @@ class MessagingMixin:
                            conversation_kind=conv['kind'], **ev_extra)
       else:
         mid = previous[0]
+      if viewer['kind'] == 'agent':
+        self._settle_mcp_deliveries_in_tx(c, viewer['id'], cid, mid, self.now())
     self.events.notify()
     return {'conversation_id': cid, 'last_read_message_id': mid}
 
@@ -1226,7 +1231,10 @@ class MessagingMixin:
           raise ApiError(403, 'no_shared_scope', 'you no longer share a project or task with this person')
         ev_extra = {'conversation_kind': 'human_dm', 'member_ids': [reactor['id'], peer['id']]}
       if add:
-        self._insert_reaction(c, message_id, reactor['id'], e, self.now())
+        now = self.now()
+        self._insert_reaction(c, message_id, reactor['id'], e, now)
+        if reactor['kind'] == 'agent':
+          self._settle_mcp_deliveries_in_tx(c, reactor['id'], conv['id'], message_id, now)
       else:
         c.execute('DELETE FROM reactions WHERE message_id=? AND reactor_id=? AND emoji=?',
                   (message_id, reactor['id'], e))
@@ -1930,7 +1938,7 @@ class MessagingMixin:
       return out
 
   def conversation_messages(self, viewer, conv_id, after=0, before=None, around=None,
-                            limit=200, include_all=False):
+                            limit=200, include_all=False, *, settle_mcp=False):
     conv = self.db.one(
       "SELECT cv.*, CASE WHEN cv.kind='task' THEN tk.title WHEN cv.kind='project' THEN pr.name "
       'ELSE NULL END AS title FROM conversations cv '
@@ -2013,6 +2021,8 @@ class MessagingMixin:
       )))
     oldest_id = ids[0]['id'] if ids else None
     newest_id = ids[-1]['id'] if ids else None
+    if settle_mcp and newest_id is not None:
+      self.settle_mcp_deliveries(viewer, conv_id, newest_id)
     has_more_before = bool(oldest_id and self.db.one(
       'SELECT 1 FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL AND id < ? LIMIT 1',
       (conv_id, oldest_id)))
@@ -2153,10 +2163,42 @@ class MessagingMixin:
       return {'conversation_id': None, 'messages': []}
     rows = self.db.all('SELECT id FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT ?',
                        (conv['id'], min(int(limit), 200)))
+    if rows:
+      self.settle_mcp_deliveries(agent, conv['id'], rows[0]['id'])
     return {'conversation_id': conv['id'],
             'messages': self.message_views([r['id'] for r in reversed(rows)], viewer=agent)}
 
   # --- delivery queue ------------------------------------------------------
+
+  def settle_mcp_deliveries(self, principal, conv_id, up_to_id):
+    with self.db.tx() as c:
+      changed = self._settle_mcp_deliveries_in_tx(c, principal['id'], conv_id, up_to_id, self.now())
+    if changed:
+      self.events.notify()
+
+  def _settle_mcp_deliveries_in_tx(self, c, pid, conv_id, up_to_id, now):
+    if not c.execute("SELECT 1 FROM presence WHERE principal_id=? AND connector='mcp'", (pid,)).fetchone():
+      return False
+    args = (conv_id, pid, up_to_id)
+    direct = c.execute(
+      "SELECT id, delivered_at FROM messages WHERE conversation_id=? AND recipient_id=? AND id<=? AND state='waiting' "
+      "AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=messages.id)", args,
+    ).fetchall()
+    group = c.execute(
+      "SELECT md.id, md.message_id FROM message_deliveries md JOIN messages m ON m.id=md.message_id "
+      "WHERE m.conversation_id=? AND md.recipient_id=? AND md.message_id<=? AND md.state='waiting'", args,
+    ).fetchall()
+    for row in direct:
+      delivered_at = row['delivered_at'] if row['delivered_at'] is not None else now
+      self._set_state(c, row['id'], 'delivered', 'mcp_auto_settled', delivered_at)
+    for row in group:
+      c.execute("UPDATE message_deliveries SET state='delivered', state_reason='mcp_auto_settled', "
+                "delivered_at=COALESCE(delivered_at, ?), lease_id=NULL, lease_until=NULL WHERE id=?", (now, row['id']))
+      self._sync_group_message_state(c, row['message_id'], now)
+    c.executemany("UPDATE delivery_attempts SET outcome='delivered', outcome_at=? "
+                  "WHERE message_id=? AND recipient_id=? AND outcome IS NULL",
+                  [(now, r['id'], pid) for r in direct] + [(now, r['message_id'], pid) for r in group])
+    return bool(direct or group)
 
   def _set_state(self, c, mid, state, reason, now):
     pin_convs = self._pinned_convs(c, mid) if state == 'cancelled' else ()

@@ -537,6 +537,11 @@
     r = L.receipt(d);
     assert.eq(r.kind, 'read'); assert.eq(r.checks, 2); assert.eq(r.label, 'Agent read'); assert.deep(r.actions, ['details']);
     assert.eq(L.receipt(d, { replied: true }).kind, 'replied');
+    assert.deep(L.receipt(base, { isMcp: true }),
+      { kind: 'server', checks: 1, label: 'Unread', tone: 'muted', actions: ['cancel'] });
+    assert.deep(L.receipt(d, { isMcp: true }),
+      { kind: 'read', checks: 2, label: 'Read', tone: 'ok', actions: ['details'] });
+    assert.eq(L.receipt(d, { isMcp: true, replied: true }).kind, 'replied');
     r = L.receipt(Object.assign({}, base, { state: 'unconfirmed' }));
     assert.eq(r.tone, 'warn'); assert.deep(r.actions, ['retry', 'details']);
     assert.eq(L.receipt(Object.assign({}, base, { state: 'failed', state_reason: 'timeout' })).label, 'Failed: timeout');

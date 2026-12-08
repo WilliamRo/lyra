@@ -374,6 +374,14 @@
     L.updateReceipt(rc, Object.assign({ state: 'unconfirmed' }, base), {}, { onRetryDelivery: function (m) { calls.push('retry:' + m.id); } });
     rc.querySelector('.rc-btn').click();
     assert.deep(calls, ['cancel:3', 'details:3', 'retry:3']);
+    var mcpCtx = { isMcp: true };
+    var hooks = { onCancel: function () {}, onDetails: function () {} };
+    L.updateReceipt(rc, { state: 'waiting', queue_position: 3 }, mcpCtx, hooks);
+    assert.eq(rc.querySelector('.rc-label').textContent, 'Unread');
+    assert.eq(rc.querySelector('.rc-btn').textContent, 'Cancel');
+    L.updateReceipt(rc, { state: 'delivered' }, mcpCtx, hooks);
+    assert.eq(rc.querySelector('.rc-label').textContent, 'Read');
+    assert.eq(rc.querySelector('.rc-btn').textContent, 'Details');
     var bullets = [];
     for (var i = 0; i < 9; i++) bullets.push({ text: 'Step ' + i, state: i < 5 ? 'done' : i === 5 ? 'active' : 'pending' });
     bullets[5].text = 'git diff -- /' + 'directory/'.repeat(17) + 'report.html';

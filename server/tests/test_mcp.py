@@ -1091,6 +1091,110 @@ class McpPhase1Tests(unittest.TestCase):
 
   # --- 6. 9 tools, Senator isolation, leases, waiters, honest presence ----
 
+  def _receipt_fixture(self):
+    _, settings, _, app, base = self._boot()
+    jar, _ = self._login_owner(base, settings)
+    _, tokens, bot = self._dcr_to_token(base, app, settings, owner_jar=jar, handle='reader')
+    owner = app.db.one("SELECT * FROM principals WHERE kind='owner'")
+
+    def call(name, **args):
+      response = self._call_tool(base, tokens['access_token'], name, args)[2]['result']
+      self.assertFalse(response['isError'], response)
+      return response['structuredContent']
+
+    return app, owner, bot, call, jar, base
+
+  def test_mcp_auto_settlement_respects_page_and_existing_leases(self):
+    app, owner, bot, call, _, _ = self._receipt_fixture()
+    first, second = (app.send(owner, bot['id'], body)['message'] for body in ('earlier', 'later'))
+    cid = first['conversation_id']
+    lease = call('get_pending_messages')['messages'][0]['lease_id']
+    self.assertFalse(call('read_conversation', conversation_id=cid, before=first['id'])['messages'])
+    self.assertEqual(app.waiting_counts(bot['id'])['waiting'], 2)
+    page = call('read_conversation', conversation_id=cid, before=second['id'], limit=1)
+    self.assertEqual([(m['id'], m['state']) for m in page['messages']], [(first['id'], 'delivered')])
+    self.assertEqual(app.waiting_counts(bot['id'])['waiting'], 1)
+    m = app.db.one('SELECT * FROM messages WHERE id=?', (first['id'],))
+    self.assertEqual(m['state_reason'], 'mcp_auto_settled')
+    self.assertIsNotNone(m['delivered_at'])
+    self.assertIsNone(m['lease_id'])
+    self.assertIsNone(m['lease_until'])
+    attempt = app.db.one('SELECT outcome, outcome_at FROM delivery_attempts WHERE lease_id=?', (lease,))
+    self.assertEqual(tuple(attempt), ('delivered', m['delivered_at']))
+    self.assertTrue(call('ack_message', lease_id=lease, outcome='delivered')['idempotent'])
+    before = app.db.one("SELECT COUNT(*) FROM events WHERE type='message_state'")[0]
+    call('read_conversation', conversation_id=cid, before=second['id'])
+    self.assertEqual(app.db.one("SELECT COUNT(*) FROM events WHERE type='message_state'")[0], before)
+    self.assertEqual(app.history_with(bot, 'owner', 1)['messages'][0]['state'], 'delivered')
+    self.assertEqual(app.waiting_counts(bot['id'])['waiting'], 0)
+    self.assertIsNone(app.db.one('SELECT 1 FROM message_progress'))
+
+  def test_mcp_send_reply_reaction_and_read_cursor_settle_only_their_conversation(self):
+    app, owner, bot, call, jar, base = self._receipt_fixture()
+    _, legacy = self._join_agent(base, jar, PUBLIC_URL)
+    legacy = app.principal_for_id_active(legacy['id'])
+    elsewhere = app.send(legacy, bot['id'], 'different conversation')['message']
+
+    def send():
+      return app.send(owner, bot['id'], 'read this')['message']
+
+    def state(msg):
+      return app.db.one('SELECT state FROM messages WHERE id=?', (msg['id'],))[0]
+
+    first, later = send(), send()
+    call('react_message', message_id=first['id'], emoji='👍', add=False)
+    self.assertEqual(state(first), 'waiting')
+    call('react_message', message_id=first['id'], emoji='👍')
+    self.assertEqual((state(first), state(later)), ('delivered', 'waiting'))
+    call('send_message', to='owner', body='acknowledged')
+    self.assertEqual(state(later), 'delivered')
+    call('send_message', to='owner', body='same response', client_msg_id='repeat-response')
+    earlier, latest = send(), send()
+    call('send_message', to='owner', body='same response', client_msg_id='repeat-response')
+    self.assertEqual(state(latest), 'waiting')
+    call('reply_message', message_id=earlier['id'], body='reply')
+    self.assertEqual((state(earlier), state(latest)), ('delivered', 'delivered'))
+    cursor, following = send(), send()
+    app.mark_read(bot, cursor['conversation_id'], cursor['id'])
+    self.assertEqual((state(cursor), state(following)), ('delivered', 'waiting'))
+    self.assertEqual(state(elsewhere), 'waiting')
+    target = app.send(owner, legacy['id'], 'legacy')['message']
+    app.history_with(legacy, 'owner')
+    app.mark_read(legacy, target['conversation_id'], target['id'])
+    app.react(legacy, target['id'], '👍')
+    app.reply(legacy, target['id'], 'explicit lease required')
+    self.assertEqual(state(target), 'waiting')
+    self.assertIsNone(app.db.one('SELECT 1 FROM message_progress'))
+
+  def test_mcp_group_read_settles_only_its_delivery_and_attempt(self):
+    app, owner, bot, call, jar, base = self._receipt_fixture()
+    _, other = self._join_agent(base, jar, PUBLIC_URL)
+    project = self._json_req(base, 'POST', '/api/v1/projects', {
+      'name': 'Read receipts', 'pm_principal_id': bot['id'], 'member_ids': [bot['id'], other['id']],
+    }, headers={'Origin': PUBLIC_URL}, jar=jar)[2]['project']
+    msg = app.send(owner, conversation_id=project['conversation_id'], body='@reader @legacybot please review')['message']
+    mid, cid = msg['id'], msg['conversation_id']
+    lease = call('get_pending_messages')['messages'][0]['lease_id']
+    peer_lease = app.claim(other, wait=0)['lease_id']
+    returned = call('read_conversation', conversation_id=cid)['messages'][-1]
+    self.assertEqual((returned['id'], returned['state']), (mid, 'waiting'))
+    delivery = app.db.one('SELECT * FROM message_deliveries WHERE message_id=? AND recipient_id=?', (mid, bot['id']))
+    self.assertEqual((delivery['state'], delivery['state_reason']), ('delivered', 'mcp_auto_settled'))
+    self.assertIsNotNone(delivery['delivered_at'])
+    self.assertIsNone(delivery['lease_id'])
+    self.assertIsNone(delivery['lease_until'])
+    self.assertTrue(call('ack_message', lease_id=lease, outcome='delivered')['idempotent'])
+    self.assertIsNone(app.db.one('SELECT outcome FROM delivery_attempts WHERE lease_id=?', (peer_lease,))[0])
+    self.assertEqual((app.waiting_counts(bot['id'])['waiting'], app.waiting_counts(other['id'])['waiting']), (0, 1))
+    self.assertIsNone(app.db.one('SELECT 1 FROM delivery_progress'))
+    single = app.send(owner, conversation_id=cid, body='@reader follow up')['message']
+    call('react_message', message_id=single['id'], emoji='👍')
+    self.assertEqual(app.message_view(single['id'])['state'], 'delivered')
+    self.assertEqual(app.message_view(mid)['state'], 'waiting')
+    self.assertIsNone(app.db.one('SELECT 1 FROM delivery_progress'))
+    app.ack(other, peer_lease, 'delivered')
+    self.assertEqual(app.message_view(mid)['state'], 'delivered')
+
   def test_mcp_9_tools_senator_isolation_leases_waiters_and_presence(self):
     _d, settings, clock, app, base = self._boot(
       LYRA_MCP_MAX_WAITERS_PER_SEAT='1',

@@ -7323,7 +7323,9 @@ class WiredBoardTests(unittest.TestCase):
           self.assertEqual(c.eval("[...seatRow().querySelectorAll('.agent-diag dt')].map(el => el.textContent)"),
                            ['Protocol', 'Provider', 'Client', 'Delivery', 'Images', 'Address'])
           self.assertFalse(c.eval("!!seatRow().querySelector('.model-ctl:not(.control-ctl)')"))
-          for expected in ['Queue', 'Memory & diary', 'Hold delivery', 'Revoke']:
+          self.assertEqual(c.eval("[...seatRow().querySelectorAll('.agent-links button')].map(b => b.textContent)"),
+                           ['Memory & diary'])
+          for expected in ['Hold delivery', 'Revoke']:
             self.assertIn(expected, c.eval("seatRow().textContent"))
           if width == 1440:
             self.assertIn('No MCP calls yet', c.eval("seatRow().textContent"))
@@ -7338,6 +7340,25 @@ class WiredBoardTests(unittest.TestCase):
           self.assertEqual(board.app.presence_view(pid)['runtime'], 'Alternate client')
           c.eval(f"openWith(agentById({pid}))")
           c.wait_for("document.querySelector('#conv-header .who-sub')?.textContent.includes('on-demand: messages wait until invoked in client')")
+          self.assertFalse(c.eval("!!document.querySelector('#conv-header [data-act=work-inspector]')"))
+          marker = f'receipt at {width}'
+          c.eval(f"document.querySelector('#compose-body').value={json.dumps(marker)};"
+                 "document.querySelector('#compose-body').dispatchEvent(new Event('input'));"
+                 "document.querySelector('#compose-send').click()")
+          c.wait_for(f"S.msgs.some(m => m.body === {json.dumps(marker)} && m.id > 0)")
+          mid = c.eval(f"S.msgs.find(m => m.body === {json.dumps(marker)}).id")
+          c.eval(f"""window.receipt = () => document.querySelector('.msg[data-msg-id="{mid}"] .receipt')""")
+          c.wait_for("receipt()?.querySelector('.rc-label')?.textContent === 'Unread'")
+          self.assertEqual(c.eval("receipt().querySelector('.rc-btn').textContent"), 'Cancel')
+          if width == 1440:
+            tool, args = 'read_conversation', {'conversation_id': c.eval('S.conv.id')}
+          else:
+            tool, args = 'reply_message', {'message_id': mid, 'body': 'received'}
+          status, _, result = board.app._mcp_call_tool(board.app.principal_for_id_active(pid), tool, args)
+          self.assertEqual(status, 200)
+          self.assertFalse(result['isError'])
+          c.wait_for("receipt()?.querySelector('.rc-label')?.textContent === 'Read'")
+          self.assertEqual(c.eval("receipt().querySelector('.rc-btn').textContent"), 'Details')
           self.assertEqual(c.console_problems(), [])
         finally:
           c.close()

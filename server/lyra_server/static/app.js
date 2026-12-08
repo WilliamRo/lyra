@@ -4029,7 +4029,7 @@ function agentDetails(a, id) {
     : 'Not in a pool');
 
   const links = h('div', { class: 'agent-links' },
-    h('button', { type: 'button', class: 'work-link', 'data-act': 'work-inspector', 'data-tip': 'Inspect live work and waiting queue',
+    mcp ? null : h('button', { type: 'button', class: 'work-link', 'data-act': 'work-inspector', 'data-tip': 'Inspect live work and waiting queue',
       onclick: (ev) => openWorkInspector(a.id, ev.currentTarget) },
     'Queue', h('span', { class: 'muted', text: ` · ${a.waiting || 0} waiting${a.unconfirmed ? `, ${a.unconfirmed} unconfirmed` : ''}` })),
     h('button', { type: 'button', class: 'work-link', 'data-act': 'agent-memory', 'data-tip': 'Inspect agent memory and private diary',
@@ -5552,9 +5552,6 @@ function openAgentMenu(ev, a, anchor) {
       S.conv.pendingTo?.id === a.id || (S.conv.members || []).some((m) => m.id === a.id)
     );
   const items = [
-    h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'work-inspector',
-      onclick: () => { const trigger = S.agentMenu?.back; leave(); openWorkInspector(a.id, trigger); } },
-    ctxIcon('activity'), h('span', { class: 'ctx-label', text: 'Work and queue…' })),
     h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'agent-memory',
       onclick: () => { const trigger = S.agentMenu?.back; leave(); openAgentMemoryDrawer(a.id, { trigger }); } },
     ctxIcon('txt'), h('span', { class: 'ctx-label', text: 'Memory & diary\u2026' })),
@@ -5562,6 +5559,11 @@ function openAgentMenu(ev, a, anchor) {
       onclick: () => { leave(); openAvatarDialog(a); } },
     ctxIcon('edit'), h('span', { class: 'ctx-label', text: 'Edit name & avatar…' })),
   ];
+  if (agentById(a.id)?.presence?.connector !== 'mcp') {
+    items.unshift(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'work-inspector',
+      onclick: () => { const trigger = S.agentMenu?.back; leave(); openWorkInspector(a.id, trigger); } },
+    ctxIcon('activity'), h('span', { class: 'ctx-label', text: 'Work and queue…' })));
+  }
   if (!inSameDm) {
     items.push(
       h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'message',
@@ -8837,7 +8839,7 @@ function renderThreadHeader() {
           : p.effective_status === 'detached' ? 'detached: messages wait until a consumer attaches'
           : p.online ? modeListLabel(p.modes)
             : 'offline: messages wait until it reconnects'].filter(Boolean).join(', ') })),
-    workBtn, searchToggle());
+    ...(workBtn ? [workBtn] : []), searchToggle());
   if (workBtn && focusedWork === String(a.id) && workBtn !== document.activeElement) {
     workBtn.focus({ preventScroll: true });
   }
@@ -9196,7 +9198,7 @@ function messageNode(m, ctx, questions) {
       text: 'Posted, no agent notified' }));
   } else if (mine && m.recipient && m.recipient.kind === 'agent' && MOD.life) {
     const handlers = receiptHandlers(m);
-    const rc = MOD.life.renderReceipt(m, { replied: MOD.life.replied(m, ctx.msgs) }, handlers);
+    const rc = MOD.life.renderReceipt(m, { replied: MOD.life.replied(m, ctx.msgs), isMcp: ctx.isMcp }, handlers);
     if (m.id != null) S.receiptNodes.set(m.id, { el: rc, handlers });
     foot.append(rc);
   } else if (team && m.state && m.state !== 'delivered') {
@@ -10239,7 +10241,8 @@ function renderMessages(opts) {
   }
   const edge = all.length ? historyEdge() : null;
   const nodes = edge ? [edge] : [];
-  const ctx = { msgs: S.msgs, memoryKey: memoryIndexKey(), viewKey: JSON.stringify([S.conv.id, S.conv.kind, !!S.conv.read_only, viewer(),
+  const isMcp = recipientAgent()?.presence?.connector === 'mcp';
+  const ctx = { msgs: S.msgs, isMcp, memoryKey: memoryIndexKey(), viewKey: JSON.stringify([S.conv.id, S.conv.kind, !!S.conv.read_only, viewer(), isMcp,
     B.isGroup(S.conv) ? memberHandles() : null, S.board?.role_badges]) };
   for (const m of all) nodes.push(transcriptRow(m, ctx, existing.get(String(m.id))));
   if (S.conv.kind === 'owner_agent' && tail) {
@@ -15652,7 +15655,7 @@ initDrawerResize();
 });
 
 function workInspectorTrigger(a) {
-  if (isGuest() || !a) return null;
+  if (isGuest() || !a || a.presence?.connector === 'mcp') return null;
   const waiting = Number(a.waiting || 0);
   const open = !!(workInspector && workInspector.isOpen() && workInspector.currentAgentId() === a.id);
   return h('button', {
