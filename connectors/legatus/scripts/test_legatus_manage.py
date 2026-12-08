@@ -365,6 +365,38 @@ class Roster(Isolated, unittest.TestCase):
         self.assertIn("first", config.load()[1])
         self.assertTrue(workspace.is_dir())
 
+    def test_bootstrap_and_readd_synced_workspace(self):
+        self.cfg.unlink()
+        synced_ws = self.root / "Dropbox" / "team-workspace"
+        synced_ws.mkdir(parents=True)
+        other_ws = self.root / "Dropbox" / "other-workspace"
+        other_ws.mkdir(parents=True)
+
+        self.cli("add", "first", "--server", self.definition["server"], "--workspace", str(synced_ws))
+        root, rows = config.load()
+        self.assertEqual(root, self.state)
+        self.assertEqual(rows["first"]["workspace"], synced_ws.resolve())
+        self.assertEqual(config.read_host()["workspaces"], [str(synced_ws.resolve())])
+
+        self.cli("add", "first", "--workspace", str(synced_ws / "."))
+
+        diff = self.cli("add", "first", "--workspace", str(other_ws), check=False)
+        self.assertNotEqual(diff.returncode, 0)
+        self.assertIn("different workspace", diff.stderr)
+
+        inside_state = self.state / "nested-ws"
+        inside_state.mkdir(parents=True)
+        overlap = self.cli("add", "overlap", "--workspace", str(inside_state), check=False)
+        self.assertNotEqual(overlap.returncode, 0)
+        self.assertIn("workspace and Legatus state must be separate", overlap.stderr)
+
+        synced_home = self.root / "Dropbox" / "synced-home"
+        synced_home.mkdir()
+        with patch.dict(os.environ, {"HOME": str(synced_home), "USERPROFILE": str(synced_home)}):
+            default_res = self.cli("add", "default-synced", check=False)
+            self.assertNotEqual(default_res.returncode, 0)
+            self.assertIn("synced", default_res.stderr)
+
     def test_legacy_layout_moves_marker_and_refuses_two_destinations(self):
         root = config.private_directory(self.state)
         name = "agy-test"

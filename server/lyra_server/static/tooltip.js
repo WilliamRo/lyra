@@ -207,6 +207,7 @@
   doc.addEventListener('click', hide, true);
   doc.addEventListener('scroll', e => { if (e.target !== content) hide(); }, true);
   window.addEventListener('resize', hide);
+  window.addEventListener('lyra:zoom-change', hide);
   window.addEventListener('blur', hide);
   noHover.addEventListener('change', hide);
 })();

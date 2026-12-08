@@ -34,6 +34,11 @@ LOCAL_TPS_SOURCES = ('measured', 'configured', 'unavailable')
 WIN_DRIVE_RE = re.compile(r'^[A-Za-z]:')
 ACCOUNT_TEXT_MAX_LEN = 64
 ACCOUNT_TEXT_FORBIDDEN = ('@', '/', '\\')
+ROSTER_ORDER_KEY = 'roster_order'
+ROSTER_ORDER_MAX_ITEMS = 500
+ROSTER_ORDER_MAX_PROVIDERS = 100
+ROSTER_ORDER_SAFE_INT_MAX = (1 << 53) - 1
+ROSTER_ORDER_KEYS = frozenset({'version', 'agents', 'hosts', 'providers', 'pools'})
 PROVIDER_DEFAULT_LABELS = {
   'anthropic': 'Claude',
   'openai': 'ChatGPT',
@@ -513,6 +518,80 @@ def _find_model(catalog, ident):
     return None
   return (next((m for m in models if m.get('id') == ident), None) or
           next((m for m in models if m.get('label') == ident), None))
+
+
+def _default_roster_order():
+  return {'version': 1, 'agents': [], 'hosts': [], 'providers': [], 'pools': {}}
+
+
+def _validate_roster_int_list(raw_list, field_name):
+  if not isinstance(raw_list, list):
+    raise ApiError(422, 'bad_roster_order', f'{field_name} must be a list')
+  if len(raw_list) > ROSTER_ORDER_MAX_ITEMS:
+    raise ApiError(422, 'bad_roster_order', f'{field_name} exceeds {ROSTER_ORDER_MAX_ITEMS} items')
+  out, seen = [], set()
+  for item in raw_list:
+    if type(item) is not int or item <= 0 or item > ROSTER_ORDER_SAFE_INT_MAX:
+      raise ApiError(422, 'bad_roster_order', f'{field_name} must contain positive safe integers')
+    if item not in seen:
+      seen.add(item)
+      out.append(item)
+  return out
+
+
+def _validate_roster_str_key(item, field_name, *, max_len, lower=False, forbidden=()):
+  if not isinstance(item, str) or not _is_valid_utf8(item):
+    raise ApiError(422, 'bad_roster_order', f'{field_name} entries must be valid strings')
+  text = item.strip()
+  if lower:
+    text = text.lower()
+  if (not text or len(text) > max_len or text in forbidden or
+      any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) == 'Cc' for ch in text)):
+    raise ApiError(422, 'bad_roster_order', f'invalid entry in {field_name}')
+  return text
+
+
+def _validate_roster_str_list(raw_list, field_name, *, max_len, lower=False, forbidden=()):
+  if not isinstance(raw_list, list):
+    raise ApiError(422, 'bad_roster_order', f'{field_name} must be a list')
+  if len(raw_list) > ROSTER_ORDER_MAX_ITEMS:
+    raise ApiError(422, 'bad_roster_order', f'{field_name} exceeds {ROSTER_ORDER_MAX_ITEMS} items')
+  out, seen = [], set()
+  for item in raw_list:
+    text = _validate_roster_str_key(item, field_name, max_len=max_len, lower=lower, forbidden=forbidden)
+    if text not in seen:
+      seen.add(text)
+      out.append(text)
+  return out
+
+
+def _validate_roster_order(raw):
+  if not isinstance(raw, dict):
+    raise ApiError(422, 'bad_roster_order', 'roster order payload must be an object')
+  unknown = set(raw.keys()) - ROSTER_ORDER_KEYS
+  if unknown:
+    raise ApiError(422, 'bad_roster_order', f'unsupported keys: {sorted(unknown)[0]}')
+  version = raw.get('version', 1)
+  if type(version) is not int or version != 1:
+    raise ApiError(422, 'bad_roster_order', 'version must be 1')
+  agents = _validate_roster_int_list(raw.get('agents', []), 'agents')
+  hosts = _validate_roster_str_list(raw.get('hosts', []), 'hosts', max_len=128, forbidden=('__unknown__',))
+  providers = _validate_roster_str_list(raw.get('providers', []), 'providers', max_len=64, lower=True)
+  raw_pools = raw.get('pools', {})
+  if not isinstance(raw_pools, dict):
+    raise ApiError(422, 'bad_roster_order', 'pools must be an object')
+  if len(raw_pools) > ROSTER_ORDER_MAX_PROVIDERS:
+    raise ApiError(422, 'bad_roster_order', f'pools exceeds {ROSTER_ORDER_MAX_PROVIDERS} providers')
+  pools, seen_providers = {}, set()
+  for k, v in raw_pools.items():
+    pk = _validate_roster_str_key(k, 'pools key', max_len=64, lower=True, forbidden=('__proto__', 'constructor', 'prototype'))
+    if pk in seen_providers:
+      raise ApiError(422, 'bad_roster_order', f'duplicate pools provider {pk}')
+    seen_providers.add(pk)
+    cleaned = _validate_roster_int_list(v, f'pools.{pk}')
+    if cleaned:
+      pools[pk] = cleaned
+  return {'version': 1, 'agents': agents, 'hosts': hosts, 'providers': providers, 'pools': pools}
 
 
 class RegistryMixin(CompactionMixin):
@@ -2394,6 +2473,34 @@ class RegistryMixin(CompactionMixin):
       self.events.append(c, 'host', host=host, display_name=alias or host)
     self.events.notify()
     return {'host': host, 'display_name': alias or host}
+
+  def roster_order_view(self, conn=None):
+    row = (conn.execute('SELECT value FROM owner_prefs WHERE key=?', (ROSTER_ORDER_KEY,)).fetchone()
+           if conn is not None else
+           self.db.one('SELECT value FROM owner_prefs WHERE key=?', (ROSTER_ORDER_KEY,)))
+    if not row or not row['value']:
+      return _default_roster_order()
+    parsed = loads(row['value'])
+    if not isinstance(parsed, dict):
+      return _default_roster_order()
+    try:
+      return _validate_roster_order(parsed)
+    except ApiError:
+      return _default_roster_order()
+
+  def set_roster_order(self, body):
+    order = _validate_roster_order(body)
+    now = self.now()
+    encoded = dumps(order)
+    with self.db.tx() as c:
+      c.execute(
+        'INSERT INTO owner_prefs(key, value, updated_at) VALUES (?, ?, ?) '
+        'ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at',
+        (ROSTER_ORDER_KEY, encoded, now),
+      )
+      self.events.append(c, 'roster_order', roster_order=order)
+    self.events.notify()
+    return {'roster_order': order}
 
   def recipient_supports_images(self, pid):
     return self.presence_view(pid)['capabilities']['images']

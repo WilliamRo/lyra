@@ -3086,7 +3086,7 @@ class SenateAndConsulTests(ServerCase):
       self.assertEqual(int(ver), SCHEMA_VERSION)
       self.assertIn('worker_ids', [r['name'] for r in db.all('PRAGMA table_info(task_history)')])
       self.assertIn('active_worker_principal_id', [r['name'] for r in db.all('PRAGMA table_info(tasks)')])
-      self.assertEqual(SCHEMA_VERSION, 30)
+      self.assertEqual(SCHEMA_VERSION, 31)
       self.assertIn('name', [r['name'] for r in db.all('PRAGMA table_info(pools)')])
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_memory_revisions'"))
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_diary'"))
@@ -6159,7 +6159,7 @@ class ProjectAvatarTests(ServerCase):
       self.assertEqual(v9['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 30)
+        self.assertEqual(SCHEMA_VERSION, 31)
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_mentions'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_message_mentions_principal'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_guest_projects_project'"))
@@ -8876,7 +8876,7 @@ class AccountPoolRenameTests(ServerCase):
       self.assertEqual(pre['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 30)
+        self.assertEqual(SCHEMA_VERSION, 31)
         self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), SCHEMA_VERSION)
         cols = [r['name'] for r in db.all('PRAGMA table_info(pools)')]
         self.assertIn('name', cols)
@@ -9042,6 +9042,213 @@ class AccountPoolRenameTests(ServerCase):
     self.api(o, 'POST', f'admin/principals/{consul.pid}/revoke', {})
     st_rev, _ = consul.call('PATCH', f'/api/v1/consul/pools/{cloud_id}', {'name': 'AfterRevoke'})
     self.assertIn(st_rev, (401, 403))
+
+
+class RosterOrderTests(ServerCase):
+
+  def test_v30_to_v31_migration_owner_prefs_and_backup(self):
+    from lyra_server.db import Database
+
+    self.assertEqual(SCHEMA_VERSION, 31)
+    self.assertIn('owner_prefs', backup.TABLES)
+
+    data_dir = Path(tmpdir())
+    self.addCleanup(shutil.rmtree, data_dir, True)
+    db_path = data_dir / 'legacy_v30.sqlite'
+    schema_sql = (ROOT / 'lyra_server' / 'schema.sql').read_text(encoding='utf-8')
+    v30_sql = schema_sql.split('-- Task #213:')[0]
+    conn = sqlite3.connect(str(db_path))
+    try:
+      conn.executescript(v30_sql)
+      conn.executescript(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '30');"
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('account_secret', "
+        "'00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff');"
+      )
+      conn.commit()
+    finally:
+      conn.close()
+
+    c_check = sqlite3.connect(str(db_path))
+    try:
+      self.assertIsNone(
+        c_check.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_prefs'").fetchone()
+      )
+    finally:
+      c_check.close()
+
+    db = Database(db_path)
+    try:
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '31')
+      self.assertIsNotNone(
+        db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_prefs'")
+      )
+    finally:
+      db.close()
+
+    # Re-opening migrated DB is idempotent
+    db_again = Database(db_path)
+    try:
+      self.assertEqual(db_again.one("SELECT value FROM meta WHERE key='schema_version'")[0], '31')
+    finally:
+      db_again.close()
+
+    # Save custom order on live server and verify backup preserves owner_prefs row
+    o = self.owner()
+    payload = {'version': 1, 'agents': [7, 3], 'hosts': ['mac-a'], 'providers': ['openai'], 'pools': {'openai': [11]}}
+    res = self.api(o, 'PUT', 'admin/roster-order', payload)
+    self.assertEqual(res['roster_order'], payload)
+
+    snap_dir = Path(tmpdir())
+    self.addCleanup(shutil.rmtree, snap_dir, True)
+    snap = snap_dir / 'roster_snap.sqlite'
+    restored = snap_dir / 'roster_restored.sqlite'
+    info = backup.backup(self.settings.db_path, out=str(snap))
+    self.assertEqual(info['integrity'], 'ok')
+    res_restore = backup.restore(snap, restored)
+    self.assertEqual(res_restore['rows'], info['rows'])
+    self.assertGreaterEqual(res_restore['rows']['owner_prefs'], 1)
+    c_rest = sqlite3.connect(str(restored))
+    try:
+      raw_val = c_rest.execute("SELECT value FROM owner_prefs WHERE key='roster_order'").fetchone()
+      self.assertIsNotNone(raw_val)
+      self.assertEqual(json.loads(raw_val[0]), payload)
+    finally:
+      c_rest.close()
+
+  def test_roster_order_api_validation_sse_and_guest_isolation(self):
+    from lyra_server.events import ApiError
+
+    # Reset owner_prefs to clean default if previous test wrote to shared class DB
+    o = self.owner()
+    self.api(o, 'PUT', 'admin/roster-order', {'version': 1, 'agents': [], 'hosts': [], 'providers': [], 'pools': {}})
+
+    a = self.agent(o, 'roster-agent')
+    proj = self.api(o, 'POST', 'projects', {'name': 'Roster Scope', 'member_ids': [a.pid]})['project']
+    task = self.api(o, 'POST', f"projects/{proj['id']}/tasks", {'title': 'Guest sentinel', 'assignee_ids': [a.pid]})['task']
+    st_inv, inv = o.call('POST', '/api/v1/admin/guests/invites', {'label': 'RosterGuest', 'task_ids': [task['id']]})
+    self.assertEqual(st_inv, 200, inv)
+    guest = Client(self.base)
+    st_sg, _ = guest.call('POST', '/api/v1/auth/guest/signup', {
+      'code': inv['code'], 'username': 'roster-guest', 'password': PASSWORD, 'remember': True,
+    })
+    self.assertEqual(st_sg, 200)
+
+    # Owner board includes default roster_order; guest board omits it
+    b_owner = self.api(o, 'GET', 'board')
+    self.assertEqual(b_owner['roster_order'], {'version': 1, 'agents': [], 'hosts': [], 'providers': [], 'pools': {}})
+    b_guest = self.api(guest, 'GET', 'board')
+    self.assertNotIn('roster_order', b_guest)
+
+    # Only owner/admin may PUT /api/v1/admin/roster-order (403 for guest session, 401 for agent token & unauthenticated)
+    sample = {'version': 1, 'agents': [a.pid], 'hosts': ['testhost'], 'providers': ['openai'], 'pools': {'openai': [1]}}
+    anon = Client(self.base)
+    self.assertEqual(guest.call('PUT', '/api/v1/admin/roster-order', sample)[0], 403)
+    self.assertEqual(a.call('PUT', '/api/v1/admin/roster-order', sample)[0], 401)
+    self.assertEqual(anon.call('PUT', '/api/v1/admin/roster-order', sample)[0], 401)
+
+    # Valid PUT: lowercases provider keys, dedups, preserves absent IDs, drops empty pools, emits SSE to owner only
+    before = self.app.events.latest_id()
+    valid_req = {
+      'agents': [9999, a.pid, 9999, 8888],
+      'hosts': ['  mac-alpha  ', 'mac-alpha', 'mac-absent'],
+      'providers': ['OpenAI', 'anthropic', 'OPENAI'],
+      'pools': {'OpenAI': [42, 42, 99], 'emptyProv': []},
+    }
+    res = self.api(o, 'PUT', 'admin/roster-order', valid_req)
+    expected = {
+      'version': 1,
+      'agents': [9999, a.pid, 8888],
+      'hosts': ['mac-alpha', 'mac-absent'],
+      'providers': ['openai', 'anthropic'],
+      'pools': {'openai': [42, 99]},
+    }
+    self.assertEqual(res['roster_order'], expected)
+    self.assertEqual(self.api(o, 'GET', 'board')['roster_order'], expected)
+    self.assertNotIn('roster_order', self.api(guest, 'GET', 'board'))
+
+    # Owner SSE receives roster_order
+    def next_frame(stream):
+      frame = {}
+      while True:
+        line = stream.readline()
+        if not line:
+          return None if not frame else frame
+        if line == b'\n':
+          return frame
+        k, _, v = line.decode('utf-8').rstrip('\r\n').partition(': ')
+        frame[k] = v
+
+    with o.opener.open(f'{self.base}/api/v1/events?last={before}', timeout=8) as owner_stream:
+      found_ro = None
+      deadline = time.monotonic() + 5
+      while time.monotonic() < deadline:
+        fr = next_frame(owner_stream)
+        if fr is None:
+          break
+        if fr.get('event') == 'roster_order':
+          found_ro = json.loads(fr['data'])
+          break
+      self.assertIsNotNone(found_ro)
+      self.assertEqual(found_ro['roster_order'], expected)
+
+    # Emit a task message visible to guest right after PUT and verify guest SSE never gets roster_order
+    self.api(o, 'POST', f"conversations/{task['conversation_id']}/messages", {'body': 'guest-sentinel'})
+    with guest.opener.open(f'{self.base}/api/v1/events?last={before}', timeout=8) as guest_stream:
+      saw_events = []
+      deadline = time.monotonic() + 5
+      while time.monotonic() < deadline:
+        fr = next_frame(guest_stream)
+        if fr is None:
+          break
+        ev_name = fr.get('event')
+        if ev_name:
+          saw_events.append(ev_name)
+          if ev_name == 'message':
+            break
+      self.assertIn('message', saw_events)
+      self.assertNotIn('roster_order', saw_events)
+
+    # Invalid payloads: non-dict HTTP body returns 400 (web.py ctx.body), direct validator returns 422 bad_roster_order
+    st_list, err_list = o.call('PUT', '/api/v1/admin/roster-order', [])
+    self.assertEqual((st_list, err_list['error']), (400, 'bad_json'))
+    with self.assertRaises(ApiError) as cm_list:
+      registry._validate_roster_order([])
+    self.assertEqual((cm_list.exception.status, cm_list.exception.code), (422, 'bad_roster_order'))
+
+    # Duplicate case-folded pool keys check directly via validator (JSON object keys check)
+    with self.assertRaises(ApiError) as cm_dup:
+      registry._validate_roster_order({'pools': {'OpenAI': [1], 'openai': [2]}})
+    self.assertEqual((cm_dup.exception.status, cm_dup.exception.code), (422, 'bad_roster_order'))
+
+    bad_payloads = [
+      {'extra': 1},
+      {'version': 2},
+      {'version': True},
+      {'agents': 'nope'},
+      {'agents': [True]},
+      {'agents': [0]},
+      {'agents': [-3]},
+      {'agents': ['1']},
+      {'agents': list(range(1, 502))},
+      {'hosts': ['__unknown__']},
+      {'hosts': ['bad\nhost']},
+      {'hosts': ['x' * 129]},
+      {'hosts': [f'h{i}' for i in range(501)]},
+      {'providers': ['']},
+      {'providers': ['bad\x07']},
+      {'providers': ['p' * 65]},
+      {'providers': [f'p{i}' for i in range(501)]},
+      {'pools': []},
+      {'pools': {f'p{i}': [1] for i in range(101)}},
+      {'pools': {'openai': list(range(1, 502))}},
+      {'pools': {'__proto__': [1]}},
+      {'pools': {'constructor': [1]}},
+      {'pools': {'prototype': [1]}},
+    ]
+    for bad in bad_payloads:
+      st_bad, err_bad = o.call('PUT', '/api/v1/admin/roster-order', bad)
+      self.assertEqual((st_bad, err_bad.get('error')), (422, 'bad_roster_order'), bad)
 
 
 if __name__ == '__main__':

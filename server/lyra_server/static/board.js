@@ -1847,6 +1847,56 @@
       .sort(function (a, b) { return b.created_at - a.created_at || a.item_type.localeCompare(b.item_type) || a.item_id - b.item_id; });
   }
 
+  var ROSTER_ORDER_MAX = 500;
+  function sanitizeRosterOrder(raw) {
+    var fn = root.LyraStore && root.LyraStore.sanitizeRosterOrder;
+    return fn ? fn(raw) : { version: 1, agents: [], hosts: [], providers: [], pools: {} };
+  }
+  function hasCustomRosterOrder(o) {
+    var pools = (o = o || {}).pools || {};
+    return !!(o.agents?.length || o.hosts?.length || o.providers?.length
+      || Object.values(pools).some(function (a) { return a && a.length; }));
+  }
+  function isSameRosterOrder(a, b) { return JSON.stringify(sanitizeRosterOrder(a)) === JSON.stringify(sanitizeRosterOrder(b)); }
+  function cmpName(a, b) { return a.toLowerCase().localeCompare(b.toLowerCase()) || a.localeCompare(b); }
+  function compareAgentFallback(a, b) {
+    return cmpName(String(a && a.display_name || ''), String(b && b.display_name || '')) || (Number(a && a.id) - Number(b && b.id));
+  }
+  function compareHostFallback(a, b) {
+    return cmpName(String(a && (a.display_name || a.host) || ''), String(b && (b.display_name || b.host) || ''))
+      || String(a && a.host || '').localeCompare(String(b && b.host || ''));
+  }
+  function comparePoolFallback(a, b, indexMap) {
+    var ai = indexMap && indexMap.has(a.id) ? indexMap.get(a.id) : Infinity;
+    var bi = indexMap && indexMap.has(b.id) ? indexMap.get(b.id) : Infinity;
+    return (ai - bi) || (Number(a && a.id) - Number(b && b.id));
+  }
+  function sortWithOrder(items, customKeys, keyFn, fallbackCmp) {
+    var rank = new Map();
+    (customKeys || []).forEach(function (k, i) { if (!rank.has(String(k))) rank.set(String(k), i); });
+    return (items || []).map(function (item, idx) { return { item: item, idx: idx, key: String(keyFn(item)) }; })
+      .sort(function (a, b) {
+        var ra = rank.has(a.key) ? rank.get(a.key) : Infinity;
+        var rb = rank.has(b.key) ? rank.get(b.key) : Infinity;
+        return ra !== rb ? ra - rb : ((fallbackCmp && fallbackCmp(a.item, b.item)) || (a.idx - b.idx));
+      }).map(function (e) { return e.item; });
+  }
+  function commitRosterMove(customKeys, presentOrderedKeys, movedKey, targetKey, place, cap) {
+    var limit = cap > 0 ? cap : ROSTER_ORDER_MAX, list = [], seen = new Set();
+    var push = function (k) {
+      if (k != null && list.length < limit && !seen.has(String(k))) { seen.add(String(k)); list.push(k); }
+    };
+    (customKeys || []).forEach(push);
+    (presentOrderedKeys || []).forEach(push);
+    var mStr = String(movedKey), tStr = String(targetKey);
+    var find = function (s) { return list.findIndex(function (x) { return String(x) === s; }); };
+    var mi = find(mStr);
+    if (mi === -1 || mStr === tStr || find(tStr) === -1) return list;
+    var moved = list.splice(mi, 1)[0], ti = find(tStr);
+    if (ti !== -1) list.splice(place === 'after' ? ti + 1 : ti, 0, moved);
+    return list;
+  }
+
   root.LyraBoard = {
     shortTime: shortTime,
     favoriteKey: favoriteKey,
@@ -1992,5 +2042,14 @@
     growTextarea: growTextarea,
     attachmentLimit: attachmentLimit,
     mbLabel: mbLabel,
+    ROSTER_ORDER_MAX: ROSTER_ORDER_MAX,
+    sanitizeRosterOrder: sanitizeRosterOrder,
+    hasCustomRosterOrder: hasCustomRosterOrder,
+    isSameRosterOrder: isSameRosterOrder,
+    compareAgentFallback: compareAgentFallback,
+    compareHostFallback: compareHostFallback,
+    comparePoolFallback: comparePoolFallback,
+    sortWithOrder: sortWithOrder,
+    commitRosterMove: commitRosterMove,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -293,6 +293,11 @@ def local_path(value):
     return path
 
 
+def workspace_path(value):
+    """Resolve an owner-configured workspace path without forbidding synced directories."""
+    return Path(value).expanduser().resolve()
+
+
 def check_private(path, directory=False, control_socket=False):
     info = path.lstat()
     expected = stat.S_ISDIR if directory else stat.S_ISSOCK if control_socket else stat.S_ISREG
@@ -615,7 +620,7 @@ def validate(cfg, *, allow_empty=False):
     if policy not in full_policies or teammate_policy not in full_policies or guest_policy not in policies:
         raise ValueError("unknown permission_policy, teammate_policy or guest_policy")
     host_full_access_senders = _full_access_senders(cfg.get("full_access_senders", ["owner"]))
-    roots = [Path(p).expanduser().resolve(strict=True) for p in cfg["workspaces"]]
+    roots = [workspace_path(p).resolve(strict=True) for p in cfg["workspaces"]]
     disjoint_dirs = list(roots)
     def add_extra_dirs(container):
         if not isinstance(container, dict):
@@ -677,7 +682,7 @@ def validate(cfg, *, allow_empty=False):
         shared_workspace = row["shared_workspace"] if "shared_workspace" in row else provider.get("shared_workspace", False)
         if (shared_workspace or provider.get("shared_workspace") is True or row.get("shared_workspace") is True) and not host_mode:
             raise ValueError("shared_workspace is only supported in Claude host mode")
-        workspace = (Path(row["workspace"]).expanduser() if host_mode else local_path(row["workspace"])).resolve(strict=True)
+        workspace = workspace_path(row["workspace"]).resolve(strict=True)
         if not workspace.is_dir() or not any(workspace.is_relative_to(root) for root in roots):
             raise ValueError("workspace outside configured roots")
         disjoint_dirs.append(workspace)

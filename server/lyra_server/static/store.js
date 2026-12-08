@@ -29,6 +29,9 @@
   var MAX_DRAFT = 20000;
   var MAX_IDS = 200;
   var MAX_ATTACHMENTS = 8;
+  var MAX_ROSTER_ORDER = 500;
+  var MAX_ROSTER_PROVIDERS = 100;
+  var CTRL_RE = /[\x00-\x1f\x7f]/;
 
   function memoryStorage() {
     var data = new Map();
@@ -99,6 +102,47 @@
     return function (id) { return set.has(String(id)); };
   }
 
+  function rosterList(v, clean) {
+    if (!Array.isArray(v)) return [];
+    var out = [], seen = new Set();
+    for (var i = 0; i < v.length && out.length < MAX_ROSTER_ORDER; i++) {
+      var x = clean(v[i]);
+      if (x != null && !seen.has(x)) { seen.add(x); out.push(x); }
+    }
+    return out;
+  }
+
+  function cleanRosterInt(id) {
+    return typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? id : null;
+  }
+
+  function cleanRosterStr(v, maxLen, lower, forbidden) {
+    if (typeof v !== 'string') return null;
+    var s = lower ? v.trim().toLowerCase() : v.trim();
+    return s && s.length <= maxLen && s !== forbidden && !CTRL_RE.test(s) ? s : null;
+  }
+
+  function sanitizeRosterOrder(raw) {
+    var r = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    var out = {
+      version: 1,
+      agents: rosterList(r.agents, cleanRosterInt),
+      hosts: rosterList(r.hosts, function (x) { return cleanRosterStr(x, 128, false, '__unknown__'); }),
+      providers: rosterList(r.providers, function (x) { return cleanRosterStr(x, 64, true, null); }),
+      pools: {},
+    };
+    if (r.pools && typeof r.pools === 'object' && !Array.isArray(r.pools)) {
+      var keys = Object.keys(r.pools), pCount = 0;
+      for (var i = 0; i < keys.length && pCount < MAX_ROSTER_PROVIDERS; i++) {
+        var pk = cleanRosterStr(keys[i], 64, true, null);
+        if (!pk || pk === '__proto__' || pk === 'constructor' || pk === 'prototype' || Object.prototype.hasOwnProperty.call(out.pools, pk)) continue;
+        var vals = rosterList(r.pools[keys[i]], cleanRosterInt);
+        if (vals.length) { pCount++; out.pools[pk] = vals; }
+      }
+    }
+    return out;
+  }
+
   function defaults() {
     return {
       activeTab: 'chats', selectedConvId: null, pendingAgentId: null, pendingHumanId: null, agentGroupMode: 'machine',
@@ -109,6 +153,7 @@
       notify: false, quotaAlertDismissed: [], quotaAlertReportTimes: {}, mutedAgentIds: [], groupMentionsOnly: true, groupNotificationOverrides: {},
       collapsedConvGroups: DEFAULT_COLLAPSED.slice(), hiddenConvIds: [],
       expandedProjectIds: [], convTab: 'dm', senateTab: 'governance',
+      rosterOrder: sanitizeRosterOrder(null),
     };
   }
 
@@ -195,6 +240,7 @@
     out.expandedProjectIds = idList(r.expandedProjectIds, has(c.projectIds));   // projects showing their task chats
     if (CONV_TABS.indexOf(r.convTab) !== -1) out.convTab = r.convTab;
     if (SENATE_TABS.indexOf(r.senateTab) !== -1) out.senateTab = r.senateTab;
+    out.rosterOrder = sanitizeRosterOrder(r.rosterOrder);
     return out;
   }
 
@@ -290,6 +336,7 @@
     DRAFT_PREFIX: DRAFT_PREFIX,
     create: create,
     memoryStorage: memoryStorage,
+    sanitizeRosterOrder: sanitizeRosterOrder,
     sanitizeView: sanitizeView,
     sanitizeDraft: sanitizeDraft,
   };

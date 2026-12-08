@@ -164,7 +164,8 @@ class ConfigTests(_IsolatedEnv, unittest.TestCase):
 
 class SilentAckAndReceiptTests(_IsolatedEnv, unittest.TestCase):
     def test_silent_ack_aliases_standalone_only_and_denial_precedence(self):
-        for token in (NO_REPLY, "<NO-REPLY>", "  <No-Reply>\n", "NO_REPLY", "no_reply", "  No_Reply \t"):
+        for token in (NO_REPLY, "<NO-REPLY>", "  <No-Reply>\n", "NO_REPLY", "no_reply", "  No_Reply \t",
+                      "no-reply", "NO-REPLY", "\t No-Reply \n"):
             with self.subTest(token=token):
                 self.assertTrue(is_no_reply(token))
                 self.assertEqual(strip_no_reply(token), "")
@@ -174,6 +175,7 @@ class SilentAckAndReceiptTests(_IsolatedEnv, unittest.TestCase):
             "Confirmed NO_REPLY works",
             "Prefix before <no-reply>",
             "<no-reply> followed by text",
+            "The no-reply alias is supported.",
             "Regular reply",
         ):
             with self.subTest(prose=prose):

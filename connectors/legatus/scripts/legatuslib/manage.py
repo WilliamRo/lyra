@@ -54,22 +54,10 @@ def bootstrap(args, handle):
         server = link.get("server_url")
     if not server:
         raise ValueError("supply --server or --from when adding the first session on a new host")
-    root = config.local_path("~/legatus")
-    workspace = config.local_path(args.workspace) if args.workspace else root
+    workspace = config.workspace_path(args.workspace) if args.workspace else config.local_path("~/legatus")
     return {"server": check_url(server), "providers": {"agy": {"command": ["agy", "acp"],
             "quota_cmd": ["agy", "-p", "/quota", "--output-format", "json"], "profile_arg": "--gemini-dir"}},
             "workspaces": [str(workspace)], "sessions": []}
-
-
-def _is_host_claude_entry(doc, provider_key, row=None):
-    provider = (doc.get("providers") or {}).get(provider_key) or {}
-    if provider.get("kind") != "claude":
-        return False
-    return provider.get("profile") == "host" or (isinstance(row, dict) and row.get("profile") == "host")
-
-
-def _workspace_path(raw_path, *, allow_synced):
-    return Path(raw_path).expanduser().resolve() if allow_synced else config.local_path(raw_path)
 
 
 def add(root, args):
@@ -79,8 +67,7 @@ def add(root, args):
         raise ValueError("server differs from host configuration")
     previous = next((row for row in doc["sessions"] if row["handle"] == h), None)
     if previous:
-        allow_synced = _is_host_claude_entry(doc, previous["provider"], previous)
-        if args.workspace and _workspace_path(args.workspace, allow_synced=allow_synced) != _workspace_path(previous["workspace"], allow_synced=allow_synced):
+        if args.workspace and config.workspace_path(args.workspace) != config.workspace_path(previous["workspace"]):
             raise ValueError("session already has a different workspace")
         if args.provider and args.provider != previous["provider"]:
             raise ValueError("session already has a different provider")
@@ -91,13 +78,12 @@ def add(root, args):
             provider = next(iter(providers))
         if provider not in providers:
             raise ValueError("select a configured provider with --provider")
-        allow_synced = _is_host_claude_entry(doc, provider)
-        workspace = _workspace_path(args.workspace, allow_synced=allow_synced) if args.workspace else config.local_path("~/legatus") / h
+        workspace = config.workspace_path(args.workspace) if args.workspace else config.local_path("~/legatus") / h
         if workspace != workspace.resolve():
             raise ValueError("redirected default workspace")
         if workspace.is_relative_to(root) or root.is_relative_to(workspace):
             raise ValueError("workspace and Legatus state must be separate")
-        if not args.workspace and not any(workspace.is_relative_to(Path(p).expanduser().resolve()) for p in doc["workspaces"]):
+        if not args.workspace and not any(workspace.is_relative_to(config.workspace_path(p)) for p in doc["workspaces"]):
             doc["workspaces"] = [*doc["workspaces"], str(workspace)]
         if not args.workspace:
             workspace.mkdir(mode=0o700, parents=True, exist_ok=True)

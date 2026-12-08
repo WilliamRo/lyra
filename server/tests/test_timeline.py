@@ -55,7 +55,7 @@ class TimelineTests(ServerCase):
     return proj, pm, dev, qa
 
   def test_v25_to_v26_migration_and_restart_idempotency(self):
-    self.assertEqual(SCHEMA_VERSION, 30)
+    self.assertEqual(SCHEMA_VERSION, 31)
     data_dir = Path(tmpdir())
     try:
       clock = Clock()

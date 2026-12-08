@@ -405,12 +405,7 @@ class CommentsMixin:
         comment_target_override=target_override, parent_msg=parent_msg, thread_row=thread_row, now=now,
       )
       summary = self.comment_thread_summary(c, tid)
-    self.events.notify()
-    if not res['to_owner']:
-      self.delivery_cv_notify()
-    for pid in res.get('notify_steer_targets', ()):
-      self._notify_control_waiters(pid)
-    return {'thread': summary, 'message': res['message'], 'duplicate': False}
+    return {'thread': summary, **self._finish_send(res)}
 
   def get_comment_thread(self, actor, tid):
     with self.db.lock:
@@ -461,12 +456,8 @@ class CommentsMixin:
         comment_target_override=target_override, parent_msg=parent_msg, thread_row=thread_row, now=now,
       )
       summary = self.comment_thread_summary(c, tid)
-    self.events.notify()
-    if not res['to_owner']:
-      self.delivery_cv_notify()
-    for tid_notify in res.get('notify_steer_targets', ()):
-      self._notify_control_waiters(tid_notify)
-    return {'thread': summary, 'message': res['message'], 'duplicate': res['duplicate']}
+    result = self._finish_send(res)
+    return result if result.get('suppressed') else {'thread': summary, **result}
 
   def set_comment_thread_dismissed(self, actor, tid, dismissed):
     if type(dismissed) is not bool:

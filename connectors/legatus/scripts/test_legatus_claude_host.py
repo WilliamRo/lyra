@@ -234,6 +234,7 @@ class HostConfigTests(_HostTestMixin, Isolated, unittest.TestCase):
         onedrive_root = self.root / "SyncedCustomRoot"
         onedrive_ws = onedrive_root / "ws"
         onedrive_ws.mkdir(parents=True)
+        prof = _private_dir(self.root / "iso-prof")
 
         with patch.dict(os.environ, {"OneDrive": str(onedrive_root)}):
             for ws in (dropbox_ws, cloud_ws, onedrive_ws):
@@ -243,18 +244,41 @@ class HostConfigTests(_HostTestMixin, Isolated, unittest.TestCase):
                 cfg = config.validate(doc)["claude-host"]
                 self.assertEqual(cfg["workspace"], ws.resolve())
 
-                # Non-host profile_dir session still refuses synced workspace!
-                prof = _private_dir(self.root / "iso-prof")
-                non_host_doc = json.loads(json.dumps(doc))
-                non_host_doc["providers"]["claude"].pop("profile")
-                non_host_doc["providers"]["claude"]["profile_dir"] = str(prof)
-                with self.assertRaisesRegex(ValueError, "synced"):
-                    config.validate(non_host_doc)
+                # Unified owner-selected workspace policy also allows profile_dir & ACP synced workspaces
+                # while keeping shared_workspace exclusive to Claude host mode.
+                iso_doc = json.loads(json.dumps(doc))
+                iso_doc["providers"]["claude"].pop("profile")
+                iso_doc["providers"]["claude"]["profile_dir"] = str(prof)
+                iso_cfg = config.validate(iso_doc)["claude-host"]
+                self.assertEqual(iso_cfg["workspace"], ws.resolve())
+                iso_doc["sessions"][0]["shared_workspace"] = True
+                with self.assertRaisesRegex(ValueError, "shared_workspace"):
+                    config.validate(iso_doc)
 
-            # LYRA_LEGATUS_STATE_DIR still refuses synced paths!
+                acp_doc = {
+                    "server": doc["server"],
+                    "providers": {"acp": {"kind": "acp", "command": [sys.executable]}},
+                    "workspaces": [str(ws)],
+                    "sessions": [{"handle": "acp-sync", "provider": "acp", "workspace": str(ws)}],
+                }
+                self.assertEqual(config.validate(acp_doc)["acp-sync"]["workspace"], ws.resolve())
+                acp_doc["sessions"][0]["shared_workspace"] = True
+                with self.assertRaisesRegex(ValueError, "shared_workspace"):
+                    config.validate(acp_doc)
+
+                bad_prof_doc = json.loads(json.dumps(doc))
+                bad_prof_doc["providers"]["claude"].pop("profile")
+                bad_prof_doc["providers"]["claude"]["profile_dir"] = str(ws / "prof")
+                with self.assertRaisesRegex(ValueError, "synced"):
+                    config.validate(bad_prof_doc)
+
+            # LYRA_LEGATUS_STATE_DIR and LYRA_LEGATUS_CONFIG still refuse synced paths!
             with patch.dict(os.environ, {"LYRA_LEGATUS_STATE_DIR": str(dropbox_ws / "state")}):
                 with self.assertRaisesRegex(ValueError, "synced"):
                     config.state_dir()
+            with patch.dict(os.environ, {"LYRA_LEGATUS_CONFIG": str(dropbox_ws / "host.json")}):
+                with self.assertRaisesRegex(ValueError, "synced"):
+                    config.config_path()
 
 
 class HostLaunchAndWorkspaceTests(_HostTestMixin, Isolated, fixture.ServerCase):

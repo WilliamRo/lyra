@@ -19216,7 +19216,7 @@ class WiredBoardTests(unittest.TestCase):
         loaded = c.eval("performance.getEntriesByType('resource').map(e => new URL(e.name).pathname)")
         for idle_path in ('/static/members.js', '/static/task-load.js', '/static/imgpop.js', '/static/comments.js',
                           '/static/memory-citations.js', '/static/pins.js', '/static/longpress.js',
-                          '/static/senate.js'):
+                          '/static/senate.js', '/static/viewport-zoom.js'):
           self.assertNotIn(idle_path, loaded, f'{idle_path} must stay unloaded when saveData=true')
         yield c
         self.assertEqual(c.console_problems(), [])
@@ -19333,6 +19333,14 @@ class WiredBoardTests(unittest.TestCase):
       self.assertEqual(c.eval("window.__noReload"), 1)
       self.assertEqual(c.eval("location.search"), '')
       self.assertTrue(c.eval("$('invite-code').hidden"))
+
+    # 16. viewport-zoom (isolated under Save-Data on cold Alt+Wheel)
+    with isolated_page() as c:
+      self.assertFalse(c.eval("!!window.LyraViewportZoom"))
+      c.send('Input.dispatchMouseEvent', {
+        'type': 'mouseWheel', 'x': 720, 'y': 450, 'deltaX': 0, 'deltaY': -120, 'modifiers': 1,
+      })
+      c.wait_for("!!window.LyraViewportZoom && viewportScale() > 1 && !$('zoom-hud').hidden", timeout=8)
 
   def test_phase1a_lazy_pins_longpress_and_task188_interplay(self):
     # Task #189 (#11450): verify lazy pins with Save-Data on, first phone long-press while longpress.js is
@@ -20285,6 +20293,660 @@ class WiredBoardTests(unittest.TestCase):
     c_fresh2.wait_for("S.convArchive.loadedGroups.has('group') && !S.convArchive.loadingGroups.has('group')", timeout=8)
     self.assertEqual(snap_2, self._phase2a_snapshot(c_fresh2, None, guest=False, tail_limit=25, expanded_projects=expanded_2))
     self.assertEqual(c.console_problems(), [])
+
+  def test_task213_stable_roster_order_and_desktop_drag_keyboard_sync(self):
+    def mouse_drag(ch, sx, sy, ex, ey, steps=10, release=True):
+      ch.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': sx, 'y': sy, 'button': 'left', 'clickCount': 1})
+      for i in range(1, steps + 1):
+        nx = sx + (ex - sx) * i / steps
+        ny = sy + (ey - sy) * i / steps
+        ch.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': nx, 'y': ny, 'button': 'left', 'buttons': 1})
+        time.sleep(0.01)
+      if release:
+        ch.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': ex, 'y': ey, 'button': 'left', 'clickCount': 1})
+
+    c = Chrome().open_page(1440, 900)
+    self.addCleanup(c.close)
+    qa_shots._start(c, self.proxy.base)
+    c.wait_for("document.querySelector('.topbar .brand')?.dataset.live === 'on' && !!window.LyraRosterReorder", timeout=10)
+
+    # 1. Fine-pointer desktop hides mobile Reorder toggle; default order hides Reset button
+    hdr = c.eval("""(() => {
+      const r = $('roster-reorder-toggle'), x = $('roster-reset-order');
+      return { toggleHidden: getComputedStyle(r).display === 'none', resetHidden: !!x.hidden };
+    })()""")
+    self.assertTrue(hdr['toggleHidden'])
+    self.assertTrue(hdr['resetHidden'])
+
+    # 2. Fallback order ignores status/busy transitions (Sage busy does NOT jump ahead of Claude/Dario)
+    mac_ids_before = c.eval("""[...document.querySelectorAll('.rail-group[data-reorder-key="mac-mini.local"] .agent')].map(e => Number(e.dataset.reorderKey))""")
+    self.assertEqual(mac_ids_before, [self.board.ids['claude'], self.board.ids['dario'], self.board.ids['sage']])
+    self.board.checkin('sage', status={'busy': True})
+    c.wait_for(f"S.board?.agents?.find(a => a.id === {self.board.ids['sage']})?.presence?.status?.busy === true", timeout=6)
+    mac_ids_after_busy = c.eval("""[...document.querySelectorAll('.rail-group[data-reorder-key="mac-mini.local"] .agent')].map(e => Number(e.dataset.reorderKey))""")
+    self.assertEqual(mac_ids_after_busy, mac_ids_before, 'busy transition must not auto-reorder agents')
+
+    # 3. Escape cancels active drag + defers live board/needs renders until drag ends
+    sage_id = self.board.ids['sage']
+    claude_id = self.board.ids['claude']
+    m_defer = self.board.owner.call('POST', '/api/v1/messages', {'to': sage_id, 'body': 'Mid-drag defer probe'})['message']
+    self.board.deliver('sage')
+    sage_pt = self.board_point(c, f'.agent[data-reorder-key="{sage_id}"] .agent-main')
+    claude_box = c.eval(f"(() => {{ const r = document.querySelector('.agent[data-reorder-key=\"{claude_id}\"]').getBoundingClientRect(); return {{x: r.x + r.width / 2, y: r.top + 8}}; }})()")
+    mouse_drag(c, sage_pt[0], sage_pt[1], claude_box['x'], claude_box['y'], release=False)
+    c.wait_for("S.rosterDrag?.active === true && document.body.classList.contains('is-roster-dragging')", timeout=4)
+
+    # Trigger a real live server update while holding active drag -> renderAgents & renderNeeds must defer
+    self.board.checkin('sage', status={'busy': False})
+    self.board.agents['sage'].call('PUT', f"/api/v1/messages/{m_defer['id']}/progress", {'phase': 'input_required', 'summary': 'Mid drag defer check'})
+    c.wait_for(f"S.rosterRenderPending === true && S.board?.agents?.find(a => a.id === {sage_id})?.presence?.effective_status === 'needs_input'", timeout=6)
+    self.assertEqual(
+      c.eval("""[...document.querySelectorAll('.rail-group[data-reorder-key="mac-mini.local"] .agent')].map(e => Number(e.dataset.reorderKey))"""),
+      mac_ids_before,
+      'active drag must freeze DOM order until drag ends',
+    )
+    self.assertFalse(c.eval(f"!!document.querySelector('#needs .needs-item[data-agent-id=\"{sage_id}\"]')"))
+
+    # Cancel drag via Escape -> releases drag, flushes deferred renders, does NOT save order
+    self.board_key(c, 'Escape', 27)
+    c.wait_for("!S.rosterDrag?.active && !document.body.classList.contains('is-roster-dragging') && S.rosterRenderPending === false", timeout=4)
+    c.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': claude_box['x'], 'y': claude_box['y'], 'button': 'left', 'clickCount': 1})
+    self.assertTrue(c.eval("$('roster-reset-order').hidden"))
+    self.assertEqual(self.board.owner.call('GET', '/api/v1/board')['roster_order']['agents'], [])
+    # Deferred needs render should now have landed in #needs
+    c.wait_for(f"!!document.querySelector('#needs .needs-item[data-agent-id=\"{sage_id}\"]')", timeout=6)
+
+    # 4. Real CDP mouse drag commits Agent reorder (Sage before Claude), shared across By machine & By provider & Senate Control
+    sage_pt = self.board_point(c, f'.agent[data-reorder-key="{sage_id}"] .agent-main')
+    claude_box = c.eval(f"(() => {{ const r = document.querySelector('.agent[data-reorder-key=\"{claude_id}\"]').getBoundingClientRect(); return {{x: r.x + r.width / 2, y: r.top + 8}}; }})()")
+    mouse_drag(c, sage_pt[0], sage_pt[1], claude_box['x'], claude_box['y'], release=True)
+    c.wait_for(f"!S.rosterOrderSaving && !$('roster-reset-order').hidden && (S.board?.roster_order?.agents || []).indexOf({sage_id}) < (S.board?.roster_order?.agents || []).indexOf({claude_id})", timeout=6)
+    self.assertEqual(
+      c.eval("""[...document.querySelectorAll('.rail-group[data-reorder-key="mac-mini.local"] .agent')].map(e => Number(e.dataset.reorderKey))"""),
+      [sage_id, claude_id, self.board.ids['dario']],
+    )
+
+    # Senate Control uses the exact same custom agent order
+    self.board_click(c, '.tab[data-tab="senate"]')
+    c.wait_for("currentTab() === 'senate' && !!document.querySelector('#senate-control .control-row')", timeout=6)
+    senate_ids = c.eval("[...document.querySelectorAll('#senate-control .control-row')].map(e => Number(e.dataset.agentId))")
+    self.assertLess(senate_ids.index(sage_id), senate_ids.index(claude_id))
+
+    # Reorder machine panels in By machine (studio-linux above build-box)
+    sl_pt = self.board_point(c, '.rail-group[data-reorder-key="studio-linux"] .rail-card[data-host]')
+    bb_box = c.eval("(() => { const g = document.querySelector('.rail-group[data-reorder-key=\"build-box\"]').getBoundingClientRect(); const sl = document.querySelector('.rail-group[data-reorder-key=\"studio-linux\"] .rail-card[data-host]').getBoundingClientRect(); return {x: sl.x + sl.width / 2, y: g.top + sl.height / 2}; })()")
+    mouse_drag(c, sl_pt[0], sl_pt[1], bb_box['x'], bb_box['y'], release=True)
+    c.wait_for("!S.rosterOrderSaving && (S.board?.roster_order?.hosts || []).includes('studio-linux')", timeout=6)
+    host_keys = c.eval("[...document.querySelectorAll('#roster-groups > .rail-group[data-reorder-scope=\"host\"]')].map(e => e.dataset.reorderKey)")
+    self.assertLess(host_keys.index('studio-linux'), host_keys.index('build-box'))
+
+    # Switch to By provider: verify Sage is still before Claude inside Claude Pro pool
+    self.board_click(c, '#pane-agents .seg-btn[data-group="provider"]')
+    c.wait_for("S.view.agentGroupMode === 'provider' && !!document.querySelector('.provider-section[data-provider=\"anthropic\"] .pool-card')", timeout=6)
+    pb_agents = c.eval("""(() => {
+      const grp = [...document.querySelectorAll('.rail-group[data-reorder-scope="pool"][data-reorder-provider="anthropic"]')].find(g => g.querySelector('.rail-name')?.textContent === 'Claude Pro');
+      return [...grp.querySelectorAll('.agent')].map(e => Number(e.dataset.reorderKey));
+    })()""")
+    self.assertEqual(pb_agents, [sage_id, claude_id])
+
+    # Reorder sub-pools inside multi-pool anthropic (Claude Pro above Claude Max)
+    pa_id, pb_id = c.eval("""(() => {
+      const ps = [...document.querySelectorAll('.rail-group[data-reorder-scope="pool"][data-reorder-provider="anthropic"]')];
+      const max = ps.find(g => g.querySelector('.rail-name')?.textContent === 'Claude Max');
+      const pro = ps.find(g => g.querySelector('.rail-name')?.textContent === 'Claude Pro');
+      return [Number(max.dataset.reorderKey), Number(pro.dataset.reorderKey)];
+    })()""")
+    pb_pt = self.board_point(c, f'.rail-group[data-reorder-key="{pb_id}"] .pool-card')
+    pa_box = c.eval(f"(() => {{ const g = document.querySelector('.rail-group[data-reorder-key=\"{pa_id}\"]').getBoundingClientRect(); const p = document.querySelector('.rail-group[data-reorder-key=\"{pb_id}\"] .pool-card').getBoundingClientRect(); return {{x: p.x + p.width / 2, y: g.top + p.height / 2}}; }})()")
+    mouse_drag(c, pb_pt[0], pb_pt[1], pa_box['x'], pa_box['y'], release=True)
+    c.wait_for("!S.rosterOrderSaving && (S.board?.roster_order?.pools?.anthropic || []).length >= 2", timeout=6)
+    pool_dom = c.eval("[...document.querySelectorAll('.rail-group[data-reorder-scope=\"pool\"][data-reorder-provider=\"anthropic\"]')].map(e => Number(e.dataset.reorderKey))")
+    self.assertEqual(pool_dom, [pb_id, pa_id])
+
+    # Reorder provider panels (moonshot above google)
+    ms_pt = self.board_point(c, '.provider-section[data-reorder-key="moonshot"] .provider-head')
+    gg_box = c.eval("(() => { const g = document.querySelector('.provider-section[data-reorder-key=\"google\"]').getBoundingClientRect(); const p = document.querySelector('.provider-section[data-reorder-key=\"moonshot\"] .provider-head').getBoundingClientRect(); return {x: p.x + p.width / 2, y: g.top + p.height / 2}; })()")
+    mouse_drag(c, ms_pt[0], ms_pt[1], gg_box['x'], gg_box['y'], release=True)
+    c.wait_for("!S.rosterOrderSaving && (S.board?.roster_order?.providers || []).indexOf('moonshot') < (S.board?.roster_order?.providers || []).indexOf('google')", timeout=6)
+
+    # 5. Keyboard Alt+Shift+ArrowDown/Up moves agent and preserves focus + updates ARIA live status
+    self.board_click(c, '#pane-agents .seg-btn[data-group="machine"]')
+    c.wait_for(f"S.view.agentGroupMode === 'machine' && !!document.querySelector('.agent-main[data-focus=\"agent-{sage_id}\"]')", timeout=5)
+    c.eval(f"document.querySelector('.agent-main[data-focus=\"agent-{sage_id}\"]').focus()")
+    self.board_key(c, 'ArrowDown', 40, modifiers=9)
+    c.wait_for(f"!S.rosterOrderSaving && document.activeElement?.dataset?.focus === 'agent-{sage_id}' && $('roster-order-status')?.textContent?.includes('moved to position')", timeout=6)
+    self.assertEqual(
+      c.eval("""[...document.querySelectorAll('.rail-group[data-reorder-key="mac-mini.local"] .agent')].map(e => Number(e.dataset.reorderKey))"""),
+      [claude_id, sage_id, self.board.ids['dario']],
+    )
+    self.board_key(c, 'ArrowUp', 38, modifiers=9)
+    c.wait_for(f"!S.rosterOrderSaving && [ ...document.querySelectorAll('.rail-group[data-reorder-key=\"mac-mini.local\"] .agent') ].map(e => Number(e.dataset.reorderKey))[0] === {sage_id}", timeout=6)
+
+    # 6. Fresh tab inherits server order, and Reset broadcasts live via SSE to second owner tab
+    c2 = Chrome().open_page(1440, 900)
+    self.addCleanup(c2.close)
+    qa_shots._start(c2, self.proxy.base)
+    c2.wait_for("document.querySelector('.topbar .brand')?.dataset.live === 'on'", timeout=10)
+    self.assertEqual(
+      c2.eval("""[...document.querySelectorAll('.rail-group[data-reorder-key="mac-mini.local"] .agent')].map(e => Number(e.dataset.reorderKey))"""),
+      [sage_id, claude_id, self.board.ids['dario']],
+    )
+    self.board_click(c, '#roster-reset-order')
+    c.wait_for("!S.rosterOrderSaving && $('roster-reset-order').hidden", timeout=6)
+    c2.wait_for("$('roster-reset-order').hidden && !S.board?.roster_order?.agents?.length", timeout=6)
+    self.assertEqual(
+      c2.eval("""[...document.querySelectorAll('.rail-group[data-reorder-key="mac-mini.local"] .agent')].map(e => Number(e.dataset.reorderKey))"""),
+      mac_ids_before,
+    )
+    self.assertEqual(c.console_problems(), [])
+    self.assertEqual(c2.console_problems(), [])
+
+  def test_task213_mobile_touch_reorder_mode_and_gesture_isolation(self):
+    def touch_tap(ch, x, y):
+      ch.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y}]})
+      ch.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+
+    def touch_drag(ch, sx, sy, ex, ey, steps=10):
+      ch.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': sx, 'y': sy}]})
+      for i in range(1, steps + 1):
+        nx = sx + (ex - sx) * i / steps
+        ny = sy + (ey - sy) * i / steps
+        ch.send('Input.dispatchTouchEvent', {'type': 'touchMove', 'touchPoints': [{'x': nx, 'y': ny}]})
+        time.sleep(0.015)
+      ch.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+
+    c = Chrome().open_page(390, 844, mobile=True, dpr=2)
+    self.addCleanup(c.close)
+    qa_shots._start(c, self.proxy.base)
+    c.wait_for("document.querySelector('.topbar .brand')?.dataset.live === 'on'", timeout=10)
+    self.board_click(c, '.tab[data-tab="agents"]')
+    c.wait_for("currentTab() === 'agents' && !!window.LyraRosterReorder && !!document.querySelector('#roster-reorder-toggle')", timeout=8)
+
+    # 1. At rest: toggle reads "Reorder", .roster-grip hidden, header single-line zero overflow, normal tap works
+    rest = c.eval("""(() => {
+      const t = $('roster-reorder-toggle'), row = document.querySelector('#pane-agents .pane-title-row');
+      const grip = document.querySelector('#roster .roster-grip');
+      return {
+        text: t.textContent.trim(), hidden: t.hidden, pressed: t.getAttribute('aria-pressed'),
+        gripDisplay: getComputedStyle(grip).display,
+        rowFits: row.scrollWidth <= row.clientWidth + 1 && row.getBoundingClientRect().height < 52,
+        pageFits: document.documentElement.scrollWidth <= innerWidth + 1,
+      };
+    })()""")
+    self.assertEqual((rest['text'], rest['hidden'], rest['pressed'], rest['gripDisplay']), ('Reorder', False, 'false', 'none'))
+    self.assertTrue(rest['rowFits'] and rest['pageFits'], rest)
+
+    sage_id = self.board.ids['sage']
+    claude_id = self.board.ids['claude']
+    # Normal tap opens details on agent row when NOT in Reorder mode
+    sx, sy = self.board_point(c, f'.agent[data-reorder-key="{sage_id}"] .agent-main')
+    touch_tap(c, sx, sy)
+    c.wait_for(f"document.querySelector('.agent[data-reorder-key=\"{sage_id}\"] .agent-main')?.getAttribute('aria-expanded') === 'true'", timeout=4)
+    touch_tap(c, sx, sy)
+    c.wait_for(f"document.querySelector('.agent[data-reorder-key=\"{sage_id}\"] .agent-main')?.getAttribute('aria-expanded') === 'false'", timeout=4)
+
+    # 2. Tap "Reorder" -> enters .is-reorder-mode, grips >= 44x44px, zero container crossing
+    rx, ry = self.board_point(c, '#roster-reorder-toggle')
+    touch_tap(c, rx, ry)
+    c.wait_for("$('pane-agents').classList.contains('is-reorder-mode') && $('roster-reorder-toggle').textContent.trim() === 'Done'", timeout=4)
+    rmode = c.eval("""(() => {
+      const grips = [...document.querySelectorAll('#roster [data-reorder-scope="agent"] .roster-grip')];
+      const bigEnough = grips.length > 0 && grips.every(g => { const r = g.getBoundingClientRect(); return r.width >= 43.5 && r.height >= 43.5; });
+      const inside = [...document.querySelectorAll('#roster .agent-row, #roster .rail-card')].every(box => {
+        const br = box.getBoundingClientRect();
+        return br.right <= innerWidth + 1 && [...box.querySelectorAll('.roster-grip')].every(g => { const gr = g.getBoundingClientRect(); return gr.left >= br.left - 1 && gr.right <= br.right + 1; });
+      });
+      return { bigEnough, inside, pageFits: document.documentElement.scrollWidth <= innerWidth + 1 };
+    })()""")
+    self.assertTrue(rmode['bigEnough'] and rmode['inside'] and rmode['pageFits'], rmode)
+
+    # 3. Gesture isolation inside Reorder mode:
+    # (a) Tapping .agent-main body (outside .roster-grip) does NOT toggle aria-expanded
+    ax, ay = self.board_point(c, f'.agent[data-reorder-key="{sage_id}"] .agent-main')
+    touch_tap(c, ax, ay)
+    time.sleep(0.15)
+    self.assertEqual(c.eval(f"document.querySelector('.agent[data-reorder-key=\"{sage_id}\"] .agent-main').getAttribute('aria-expanded')"), 'false')
+
+    # (b) Long-press on .roster-grip does NOT open #agent-menu
+    gx, gy = self.board_point(c, f'.agent[data-reorder-key="{sage_id}"] .roster-grip')
+    c.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': gx, 'y': gy}]})
+    time.sleep(0.65)
+    c.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+    self.assertTrue(c.eval("$('agent-menu').hidden"))
+
+    # (c) Touch drag starting outside .roster-grip does NOT reorder
+    claude_top = c.eval(f"document.querySelector('.agent[data-reorder-key=\"{claude_id}\"]').getBoundingClientRect().top + 8")
+    touch_drag(c, ax, ay, ax, claude_top)
+    time.sleep(0.15)
+    before_ids = c.eval("""[...document.querySelectorAll('.rail-group[data-reorder-key="mac-mini.local"] .agent')].map(e => Number(e.dataset.reorderKey))""")
+    self.assertEqual(before_ids, [claude_id, self.board.ids['dario'], sage_id])
+
+    # (d) Real touch drag ON .roster-grip reorders Sage before Claude and persists
+    gx, gy = self.board_point(c, f'.agent[data-reorder-key="{sage_id}"] .roster-grip')
+    claude_top = c.eval(f"document.querySelector('.agent[data-reorder-key=\"{claude_id}\"]').getBoundingClientRect().top + 8")
+    touch_drag(c, gx, gy, gx, claude_top)
+    c.wait_for(f"!S.rosterOrderSaving && (S.board?.roster_order?.agents || []).indexOf({sage_id}) < (S.board?.roster_order?.agents || []).indexOf({claude_id})", timeout=6)
+    self.assertEqual(
+      c.eval("""[...document.querySelectorAll('.rail-group[data-reorder-key="mac-mini.local"] .agent')].map(e => Number(e.dataset.reorderKey))"""),
+      [sage_id, claude_id, self.board.ids['dario']],
+    )
+
+    # 4. Tap "Done" exits Reorder mode cleanly on the FIRST tap and restores normal tapping
+    dx, dy = self.board_point(c, '#roster-reorder-toggle')
+    touch_tap(c, dx, dy)
+    c.wait_for("!$('pane-agents').classList.contains('is-reorder-mode') && $('roster-reorder-toggle').textContent.trim() === 'Reorder'", timeout=4)
+
+    # Repeat: re-enter Reorder, perform another grip drag, and immediately tap "Done" with c.tap (synthesizeTapGesture path)
+    rx, ry = self.board_point(c, '#roster-reorder-toggle')
+    c.tap(rx, ry)
+    c.wait_for("$('pane-agents').classList.contains('is-reorder-mode')", timeout=4)
+    gx2, gy2 = self.board_point(c, f'.agent[data-reorder-key="{claude_id}"] .roster-grip')
+    sage_top = c.eval(f"document.querySelector('.agent[data-reorder-key=\"{sage_id}\"]').getBoundingClientRect().top + 8")
+    touch_drag(c, gx2, gy2, gx2, sage_top)
+    c.wait_for(f"!S.rosterOrderSaving && (S.board?.roster_order?.agents || []).indexOf({claude_id}) < (S.board?.roster_order?.agents || []).indexOf({sage_id})", timeout=6)
+    dx2, dy2 = self.board_point(c, '#roster-reorder-toggle')
+    touch_tap(c, dx2, dy2)
+    c.wait_for("!$('pane-agents').classList.contains('is-reorder-mode') && $('roster-reorder-toggle').textContent.trim() === 'Reorder'", timeout=4)
+
+    sx, sy = self.board_point(c, f'.agent[data-reorder-key="{claude_id}"] .agent-main')
+    touch_tap(c, sx, sy)
+    c.wait_for(f"document.querySelector('.agent[data-reorder-key=\"{claude_id}\"] .agent-main')?.getAttribute('aria-expanded') === 'true'", timeout=4)
+
+    # 5. Leaving Agents tab auto-exits Reorder mode
+    rx, ry = self.board_point(c, '#roster-reorder-toggle')
+    touch_tap(c, rx, ry)
+    c.wait_for("$('pane-agents').classList.contains('is-reorder-mode')", timeout=4)
+    self.board_click(c, '.tab[data-tab="chats"]')
+    c.wait_for("currentTab() === 'chats' && !$('pane-agents').classList.contains('is-reorder-mode')", timeout=4)
+    self.assertEqual(c.console_problems(), [])
+
+  def test_task213_tablet_and_savedata_cold_reorder_isolation(self):
+    def touch_tap(ch, x, y):
+      ch.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y}]})
+      ch.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+
+    def touch_drag(ch, sx, sy, ex, ey, steps=10):
+      ch.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': sx, 'y': sy}]})
+      for i in range(1, steps + 1):
+        nx = sx + (ex - sx) * i / steps
+        ny = sy + (ey - sy) * i / steps
+        ch.send('Input.dispatchTouchEvent', {'type': 'touchMove', 'touchPoints': [{'x': nx, 'y': ny}]})
+        time.sleep(0.015)
+      ch.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+
+    sage_id = self.board.ids['sage']
+    claude_id = self.board.ids['claude']
+
+    # 1. Landscape tablet (>= 960px width + coarse pointer / hover: none): Reorder button & 44px grips must work
+    ct = Chrome().open_page(1024, 768, mobile=True, dpr=2)
+    self.addCleanup(ct.close)
+    qa_shots._start(ct, self.proxy.base)
+    ct.wait_for("document.querySelector('.topbar .brand')?.dataset.live === 'on' && !!window.LyraRosterReorder", timeout=10)
+    tablet_info = ct.eval("""(() => {
+      const t = $('roster-reorder-toggle'), g = document.querySelector('#roster .roster-grip');
+      return {
+        w: innerWidth,
+        desktopMq: matchMedia('(min-width: 960px)').matches,
+        touchMq: matchMedia('(max-width: 959px), (hover: none), (pointer: coarse)').matches,
+        toggleDisplay: getComputedStyle(t).display,
+        gripDisplay: getComputedStyle(g).display,
+      };
+    })()""")
+    self.assertTrue(tablet_info['w'] >= 960 and tablet_info['desktopMq'] and tablet_info['touchMq'], tablet_info)
+    self.assertNotEqual(tablet_info['toggleDisplay'], 'none')
+    self.assertEqual(tablet_info['gripDisplay'], 'none')
+
+    tx, ty = self.board_point(ct, '#roster-reorder-toggle')
+    touch_tap(ct, tx, ty)
+    ct.wait_for("$('pane-agents').classList.contains('is-reorder-mode') && $('roster-reorder-toggle').textContent.trim() === 'Done'", timeout=4)
+    tablet_grips = ct.eval("""(() => {
+      const grips = [...document.querySelectorAll('#roster [data-reorder-scope="agent"] .roster-grip')];
+      return {
+        big: grips.length > 0 && grips.every(g => { const r = g.getBoundingClientRect(); return r.width >= 43.5 && r.height >= 43.5; }),
+        fits: document.documentElement.scrollWidth <= innerWidth + 1,
+      };
+    })()""")
+    self.assertTrue(tablet_grips['big'] and tablet_grips['fits'], tablet_grips)
+
+    gx, gy = self.board_point(ct, f'.agent[data-reorder-key="{sage_id}"] .roster-grip')
+    claude_top = ct.eval(f"document.querySelector('.agent[data-reorder-key=\"{claude_id}\"]').getBoundingClientRect().top + 8")
+    touch_drag(ct, gx, gy, gx, claude_top)
+    ct.wait_for(f"!S.rosterOrderSaving && (S.board?.roster_order?.agents || []).indexOf({sage_id}) < (S.board?.roster_order?.agents || []).indexOf({claude_id})", timeout=6)
+    dx, dy = self.board_point(ct, '#roster-reorder-toggle')
+    touch_tap(ct, dx, dy)
+    ct.wait_for("!$('pane-agents').classList.contains('is-reorder-mode') && $('roster-reorder-toggle').textContent.trim() === 'Reorder'", timeout=4)
+    self.assertEqual(ct.console_problems(), [])
+
+    # Reset server order before Save-Data check
+    self.board.owner.call('PUT', '/api/v1/admin/roster-order', {'version': 1, 'agents': [], 'hosts': [], 'providers': [], 'pools': {}})
+
+    # 2. Cold mobile Save-Data with delayed roster-reorder.js: Reorder mode isolates taps & contextmenu before bundle arrives
+    cs = Chrome().open_page(390, 844, mobile=True, dpr=2)
+    self.addCleanup(cs.close)
+    cs.send('Page.addScriptToEvaluateOnNewDocument', {
+      'source': "Object.defineProperty(navigator, 'connection', { value: { saveData: true }, configurable: true });",
+    })
+    qa_shots._start(cs, self.proxy.base)
+    cs.wait_for("document.querySelector('.topbar .brand')?.dataset.live === 'on'", timeout=10)
+    self.board_click(cs, '.tab[data-tab="agents"]')
+    cs.wait_for("currentTab() === 'agents' && !!document.querySelector('#roster-reorder-toggle')", timeout=6)
+    self.assertIsNone(cs.eval("window.LyraRosterReorder || null"))
+
+    log_at = len(self.proxy.qa.log)
+    hold_js = self.proxy.qa.hold_next('/static/roster-reorder.js')
+    self.addCleanup(hold_js.set)
+    rx, ry = self.board_point(cs, '#roster-reorder-toggle')
+    touch_tap(cs, rx, ry)
+    cs.wait_for("$('pane-agents').classList.contains('is-reorder-mode')", timeout=4)
+    deadline = time.monotonic() + 6
+    while not any(e['path'] == '/static/roster-reorder.js' and e.get('held') for e in self.proxy.qa.log[log_at:]):
+      self.assertLess(time.monotonic(), deadline, '/static/roster-reorder.js did not start loading on Reorder toggle')
+    self.assertIsNone(cs.eval("window.LyraRosterReorder || null"))
+
+    # Tapping .agent-main body or dispatching contextmenu while bundle is held must be completely isolated
+    ax, ay = self.board_point(cs, f'.agent[data-reorder-key="{sage_id}"] .agent-main')
+    touch_tap(cs, ax, ay)
+    time.sleep(0.15)
+    self.assertEqual(cs.eval(f"document.querySelector('.agent[data-reorder-key=\"{sage_id}\"] .agent-main').getAttribute('aria-expanded')"), 'false')
+    ctx_blocked = cs.eval(f"""(() => {{
+      const main = document.querySelector('.agent[data-reorder-key="{sage_id}"] .agent-main');
+      const grip = document.querySelector('.agent[data-reorder-key="{sage_id}"] .roster-grip');
+      const e1 = new MouseEvent('contextmenu', {{ bubbles: true, cancelable: true }});
+      const e2 = new MouseEvent('contextmenu', {{ bubbles: true, cancelable: true }});
+      main.dispatchEvent(e1); grip.dispatchEvent(e2);
+      return {{ m: e1.defaultPrevented, g: e2.defaultPrevented, menuHidden: $('agent-menu').hidden }};
+    }})()""")
+    self.assertTrue(ctx_blocked['m'] and ctx_blocked['g'] and ctx_blocked['menuHidden'], ctx_blocked)
+
+    # Release bundle -> finishes attaching -> grip drag succeeds -> Done exits on first tap
+    hold_js.set()
+    cs.wait_for("!!window.LyraRosterReorder", timeout=6)
+    gx, gy = self.board_point(cs, f'.agent[data-reorder-key="{sage_id}"] .roster-grip')
+    claude_top = cs.eval(f"document.querySelector('.agent[data-reorder-key=\"{claude_id}\"]').getBoundingClientRect().top + 8")
+    touch_drag(cs, gx, gy, gx, claude_top)
+    cs.wait_for(f"!S.rosterOrderSaving && (S.board?.roster_order?.agents || []).indexOf({sage_id}) < (S.board?.roster_order?.agents || []).indexOf({claude_id})", timeout=6)
+    dx, dy = self.board_point(cs, '#roster-reorder-toggle')
+    touch_tap(cs, dx, dy)
+    cs.wait_for("!$('pane-agents').classList.contains('is-reorder-mode')", timeout=4)
+    self.assertEqual(cs.console_problems(), [])
+
+  def test_task213_serialized_saves_and_confirmed_rollback(self):
+    sage_id = self.board.ids['sage']
+    claude_id = self.board.ids['claude']
+    dario_id = self.board.ids['dario']
+    mac_order_js = "[...document.querySelectorAll('.rail-group[data-reorder-key=\"mac-mini.local\"] .agent')].map(e => Number(e.dataset.reorderKey))"
+
+    c = Chrome().open_page(1440, 900)
+    self.addCleanup(c.close)
+    qa_shots._start(c, self.proxy.base)
+    c.wait_for("document.querySelector('.topbar .brand')?.dataset.live === 'on' && !!window.LyraRosterReorder", timeout=10)
+    self.assertEqual(c.eval(mac_order_js), [claude_id, dario_id, sage_id])
+
+    # Schedule A (Freud #13670): 3rd -> 2nd (PUT #1 succeeds) then 2nd -> 1st (PUT #2 fails) -> rolls back to confirmed 2nd, never stale 3rd
+    log_a = len(self.proxy.qa.log)
+    hold1 = self.proxy.qa.hold_next('/api/v1/admin/roster-order', method='PUT')
+    self.addCleanup(hold1.set)
+    c.eval(f"document.querySelector('.agent-main[data-focus=\"agent-{sage_id}\"]').focus()")
+    self.board_key(c, 'ArrowUp', 38, modifiers=9)
+    c.wait_for("S.rosterOrderSaving === 1", timeout=4)
+    deadline = time.monotonic() + 6
+    while not any(e['path'] == '/api/v1/admin/roster-order' and e['method'] == 'PUT' and e.get('held') for e in self.proxy.qa.log[log_a:]):
+      self.assertLess(time.monotonic(), deadline, 'PUT #1 did not reach proxy')
+    self.assertEqual(c.eval(mac_order_js), [claude_id, sage_id, dario_id])
+
+    # Second rapid move while PUT #1 is still held + arm fail2 for PUT #2
+    fail2 = self.proxy.qa.fail_held('/api/v1/admin/roster-order', status=503, method='PUT')
+    self.addCleanup(fail2.set)
+    c.eval(f"document.querySelector('.agent-main[data-focus=\"agent-{sage_id}\"]').focus()")
+    self.board_key(c, 'ArrowUp', 38, modifiers=9)
+    c.wait_for("!!S.rosterOrderPending", timeout=4)
+    self.assertEqual(c.eval(mac_order_js), [sage_id, claude_id, dario_id])
+    self.assertEqual(len([e for e in self.proxy.qa.log[log_a:] if e['path'] == '/api/v1/admin/roster-order' and e['method'] == 'PUT']), 1)
+
+    hold1.set()
+    deadline = time.monotonic() + 6
+    while len([e for e in self.proxy.qa.log[log_a:] if e['path'] == '/api/v1/admin/roster-order' and e['method'] == 'PUT']) < 2:
+      self.assertLess(time.monotonic(), deadline, 'serialized PUT #2 did not start after PUT #1')
+    fail2.set()
+    c.wait_for("!S.rosterOrderSaving && !S.rosterOrderPending", timeout=6)
+    self.assertEqual(c.eval(mac_order_js), [claude_id, sage_id, dario_id], 'active tab must restore confirmed 2nd baseline, not stale 3rd')
+
+    c_fresh1 = Chrome().open_page(1440, 900)
+    self.addCleanup(c_fresh1.close)
+    qa_shots._start(c_fresh1, self.proxy.base)
+    c_fresh1.wait_for("document.querySelector('.topbar .brand')?.dataset.live === 'on'", timeout=10)
+    self.assertEqual(c_fresh1.eval(mac_order_js), [claude_id, sage_id, dario_id])
+
+    # Schedule B (Freud #13670): 1st PUT delayed behind 2nd move; serialized writes keep final server order at 1st
+    self.board_click(c, '#roster-reset-order')
+    c.wait_for("!S.rosterOrderSaving && !S.rosterOrderPending && !S.board?.roster_order?.agents?.length", timeout=6)
+    self.assertEqual(c.eval(mac_order_js), [claude_id, dario_id, sage_id])
+
+    log_b = len(self.proxy.qa.log)
+    hold_b1 = self.proxy.qa.hold_next('/api/v1/admin/roster-order', method='PUT')
+    self.addCleanup(hold_b1.set)
+    c.eval(f"document.querySelector('.agent-main[data-focus=\"agent-{sage_id}\"]').focus()")
+    self.board_key(c, 'ArrowUp', 38, modifiers=9)
+    deadline = time.monotonic() + 6
+    while not any(e['path'] == '/api/v1/admin/roster-order' and e['method'] == 'PUT' and e.get('held') for e in self.proxy.qa.log[log_b:]):
+      self.assertLess(time.monotonic(), deadline, 'Schedule B PUT #1 did not reach proxy')
+    c.eval(f"document.querySelector('.agent-main[data-focus=\"agent-{sage_id}\"]').focus()")
+    self.board_key(c, 'ArrowUp', 38, modifiers=9)
+    c.wait_for("!!S.rosterOrderPending", timeout=4)
+    time.sleep(0.15)
+    self.assertEqual(len([e for e in self.proxy.qa.log[log_b:] if e['path'] == '/api/v1/admin/roster-order' and e['method'] == 'PUT']), 1)
+
+    hold_b1.set()
+    c.wait_for("!S.rosterOrderSaving && !S.rosterOrderPending", timeout=6)
+    puts_b = [e for e in self.proxy.qa.log[log_b:] if e['path'] == '/api/v1/admin/roster-order' and e['method'] == 'PUT']
+    self.assertEqual(len(puts_b), 2)
+    self.assertTrue(all(e.get('status') == 200 for e in puts_b), puts_b)
+    self.assertEqual(c.eval(mac_order_js), [sage_id, claude_id, dario_id])
+    server_agents = self.board.owner.call('GET', '/api/v1/board')['roster_order']['agents']
+    self.assertLess(server_agents.index(sage_id), server_agents.index(claude_id))
+
+    c_fresh2 = Chrome().open_page(1440, 900)
+    self.addCleanup(c_fresh2.close)
+    qa_shots._start(c_fresh2, self.proxy.base)
+    c_fresh2.wait_for("document.querySelector('.topbar .brand')?.dataset.live === 'on'", timeout=10)
+    self.assertEqual(c_fresh2.eval(mac_order_js), [sage_id, claude_id, dario_id])
+
+    unexpected = [e for e in c.console_problems() if not ('503' in e and '/api/v1/admin/roster-order' in e)]
+    self.assertEqual(unexpected, [])
+    self.assertEqual(c_fresh1.console_problems(), [])
+    self.assertEqual(c_fresh2.console_problems(), [])
+
+  def test_task223_viewport_zoom_pan_hud_overlays_and_reset(self):
+    c = Chrome().open_page(1440, 900)
+    self.addCleanup(c.close)
+    qa_shots._start(c, self.proxy.base)
+    c.wait_for("document.querySelector('.topbar .brand')?.dataset.live === 'on' && !!window.LyraViewportZoom", timeout=10)
+
+    # Initial unzoomed state
+    init_state = c.eval("""(() => ({
+      scale: viewportScale(),
+      mainTransform: getComputedStyle($('main')).transform,
+      appTransform: getComputedStyle($('app')).transform,
+      hudHidden: $('zoom-hud').hidden,
+      htmlZoomed: document.documentElement.classList.contains('is-viewport-zoomed'),
+    }))()""")
+    self.assertEqual(init_state, {
+      'scale': 1, 'mainTransform': 'none', 'appTransform': 'none', 'hudHidden': True, 'htmlZoomed': False,
+    })
+
+    # Ctrl+Wheel must NOT hijack browser zoom
+    c.send('Input.dispatchMouseEvent', {
+      'type': 'mouseWheel', 'x': 720, 'y': 450, 'deltaX': 0, 'deltaY': -120, 'modifiers': 2,
+    })
+    time.sleep(0.1)
+    self.assertEqual(c.eval("viewportScale()"), 1)
+    self.assertTrue(c.eval("$('zoom-hud').hidden"))
+
+    # Alt+Wheel zooms #main at cursor anchor while leaving #app untransformed, then settles to crisp 2D translate()
+    claude_conv = self.board.conv['claude']
+    dario_conv = self.board.conv['dario']
+    dario_sel = "document.querySelector(`.agent[data-agent-id=\"${S.board.agents.find(a => a.handle === 'dario').id}\"] .agent-main`)"
+    c.eval(f"(() => {{ const el = {dario_sel}; el.scrollIntoView({{ block: 'center', behavior: 'instant' }}); return true; }})()")
+    before_anchor = c.eval(f"(() => {{ const r = {dario_sel}.getBoundingClientRect(); return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }}; }})()")
+    for _ in range(2):
+      c.send('Input.dispatchMouseEvent', {
+        'type': 'mouseWheel',
+        'x': before_anchor['x'], 'y': before_anchor['y'],
+        'deltaX': 0, 'deltaY': -140, 'modifiers': 1,
+      })
+    c.wait_for("viewportScale() > 1.5 && !$('zoom-hud').hidden", timeout=4)
+    # Wait past 120ms settle timeout so Chromium re-rasterizes at crisp 2D translate(...) scale(...)
+    c.wait_for("$('main').style.transform.startsWith('translate(')", timeout=3)
+
+    zoomed = c.eval(f"""(() => {{
+      const r = {dario_sel}.getBoundingClientRect();
+      const hud = $('zoom-hud').getBoundingClientRect();
+      return {{
+        scale: viewportScale(),
+        mainStyle: $('main').style.transform,
+        mainComputed: getComputedStyle($('main')).transform,
+        appComputed: getComputedStyle($('app')).transform,
+        hudHidden: $('zoom-hud').hidden,
+        hudText: $('zoom-hud-pct').textContent,
+        hudRect: {{ top: hud.top, right: hud.right }},
+        anchorAfter: {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }},
+        htmlZoomed: document.documentElement.classList.contains('is-viewport-zoomed'),
+        htmlOverflow: getComputedStyle(document.documentElement).overflow,
+      }};
+    }})()""")
+    self.assertGreater(zoomed['scale'], 1.5)
+    self.assertLessEqual(zoomed['scale'], 3.0)
+    self.assertTrue(zoomed['mainStyle'].startswith('translate('), zoomed)
+    self.assertNotIn('translate3d', zoomed['mainStyle'])
+    self.assertEqual(zoomed['appComputed'], 'none')
+    self.assertFalse(zoomed['hudHidden'])
+    self.assertEqual(zoomed['hudText'], f"{round(zoomed['scale'] * 100)}%")
+    self.assertTrue(56 <= zoomed['hudRect']['top'] <= 80 and zoomed['hudRect']['right'] <= 1440, zoomed)
+    self.assertTrue(zoomed['htmlZoomed'] and zoomed['htmlOverflow'] == 'hidden', zoomed)
+    self.assertLess(abs(zoomed['anchorAfter']['x'] - before_anchor['x']), 2.0, zoomed)
+    self.assertLess(abs(zoomed['anchorAfter']['y'] - before_anchor['y']), 2.0, zoomed)
+
+    # Focus an initial chat (Claude), then test >=5px middle-drag pan vs <5px stationary middle-click on Dario
+    c.eval("__qa.open('Claude')")
+    c.wait_for(f"S.conv?.id === {claude_conv}", timeout=4)
+    dario_pt = zoomed['anchorAfter']
+    tx_before = c.eval("getComputedStyle($('main')).transform")
+    c.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': dario_pt['x'], 'y': dario_pt['y'], 'button': 'middle', 'buttons': 4, 'clickCount': 1})
+    for step in range(1, 5):
+      c.send('Input.dispatchMouseEvent', {
+        'type': 'mouseMoved',
+        'x': dario_pt['x'] - 12 * step, 'y': dario_pt['y'] - 8 * step,
+        'button': 'middle', 'buttons': 4,
+      })
+    c.send('Input.dispatchMouseEvent', {
+      'type': 'mouseReleased',
+      'x': dario_pt['x'] - 48, 'y': dario_pt['y'] - 32,
+      'button': 'middle', 'clickCount': 1,
+    })
+    c.wait_for("!document.body.classList.contains('is-viewport-panning') && $('main').style.transform.startsWith('translate(')", timeout=3)
+    self.assertNotEqual(c.eval("getComputedStyle($('main')).transform"), tx_before)
+    # >=5px pan suppressed auxclick so Claude DM stayed open
+    self.assertEqual(c.eval("S.conv?.id"), claude_conv)
+
+    # Re-locate Dario visually after pan and verify <5px stationary middle-click still opens Dario's DM
+    dario_after_pt = c.eval(f"""(() => {{
+      const el = {dario_sel};
+      const r = el.getBoundingClientRect();
+      return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }};
+    }})()""")
+    self.assertTrue(0 < dario_after_pt['x'] < 1440 and 0 < dario_after_pt['y'] < 900, dario_after_pt)
+    c.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': dario_after_pt['x'], 'y': dario_after_pt['y'], 'button': 'middle', 'buttons': 4, 'clickCount': 1})
+    c.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': dario_after_pt['x'], 'y': dario_after_pt['y'], 'button': 'middle', 'clickCount': 1})
+    c.wait_for(f"S.conv?.id === {dario_conv}", timeout=4)
+
+    # Sidebar resizer drag compensates delta by / viewportScale() when zoomed
+    resizer_info = c.eval("""(() => {
+      const r = $('sidebar-resizer').getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: Math.max(80, Math.min(820, r.top + r.height / 2)), w: S.view.sidebarWidth };
+    })()""")
+    if 0 < resizer_info['x'] < 1400:
+      c.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': resizer_info['x'], 'y': resizer_info['y'], 'button': 'left', 'buttons': 1, 'clickCount': 1})
+      c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': resizer_info['x'] + 60, 'y': resizer_info['y'], 'button': 'left', 'buttons': 1})
+      c.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': resizer_info['x'] + 60, 'y': resizer_info['y'], 'button': 'left', 'clickCount': 1})
+      expected_w = resizer_info['w'] + round(60 / zoomed['scale'])
+      self.assertLessEqual(abs(c.eval("S.view.sidebarWidth") - expected_w), 2)
+
+    # Context menu (#agent-menu) stays viewport-aligned & crisp at 1x while zoomed
+    c.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': dario_after_pt['x'], 'y': dario_after_pt['y'], 'button': 'right', 'clickCount': 1})
+    c.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': dario_after_pt['x'], 'y': dario_after_pt['y'], 'button': 'right', 'clickCount': 1})
+    c.wait_for("!$('agent-menu').hidden", timeout=3)
+    menu_check = c.eval("""(() => {
+      const r = $('agent-menu').getBoundingClientRect();
+      return { transform: getComputedStyle($('agent-menu')).transform, left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+    })()""")
+    self.assertEqual(menu_check['transform'], 'none')
+    self.assertTrue(0 <= menu_check['left'] and menu_check['right'] <= 1440 and 0 <= menu_check['top'] and menu_check['bottom'] <= 900, menu_check)
+    c.eval("closeAgentMenu(false); true")
+
+    # <dialog[open]> blocks viewport magnifier wheel/reset and keeps existing help entries intact
+    c.eval("$('help-dialog').showModal(); true")
+    c.wait_for("$('help-dialog').open", timeout=3)
+    help_text = c.eval("$('help-dialog').textContent")
+    self.assertIn('Zoom the board', help_text)
+    frozen_before = c.eval("[viewportScale(), $('main').style.transform]")
+    c.send('Input.dispatchMouseEvent', {'type': 'mouseWheel', 'x': 720, 'y': 450, 'deltaX': 0, 'deltaY': -120, 'modifiers': 1})
+    c.send('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': '0', 'code': 'Digit0', 'windowsVirtualKeyCode': 48, 'modifiers': 1})
+    c.send('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': '0', 'code': 'Digit0', 'windowsVirtualKeyCode': 48, 'modifiers': 1})
+    time.sleep(0.08)
+    self.assertEqual(c.eval("[viewportScale(), $('main').style.transform]"), frozen_before)
+    c.eval("$('help-dialog').close(); true")
+    c.wait_for("!$('help-dialog').open", timeout=3)
+
+    # Alt+0 resets cleanly to 100%
+    c.send('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': '0', 'code': 'Digit0', 'windowsVirtualKeyCode': 48, 'modifiers': 1})
+    c.send('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': '0', 'code': 'Digit0', 'windowsVirtualKeyCode': 48, 'modifiers': 1})
+    c.wait_for("viewportScale() === 1 && $('zoom-hud').hidden && getComputedStyle($('main')).transform === 'none'", timeout=4)
+    self.assertFalse(c.eval("document.documentElement.classList.contains('is-viewport-zoomed')"))
+
+    # Zoom again (using Cmd+Wheel on macOS / Alt+Wheel elsewhere) and reset via HUD Reset button
+    zoom_mod = 4 if sys.platform == 'darwin' else 1
+    c.send('Input.dispatchMouseEvent', {'type': 'mouseWheel', 'x': 720, 'y': 450, 'deltaX': 0, 'deltaY': -140, 'modifiers': zoom_mod})
+    c.wait_for("viewportScale() > 1.2 && !$('zoom-hud').hidden", timeout=4)
+    self.board_click(c, '#zoom-hud-reset')
+    c.wait_for("viewportScale() === 1 && $('zoom-hud').hidden && getComputedStyle($('main')).transform === 'none'", timeout=4)
+    self.assertIn('Viewport zoom reset to 100%', c.eval("$('zoom-hud-status').textContent"))
+    self.assertEqual(c.console_problems(), [])
+
+  def test_task223_viewport_zoom_desktop_only_and_login_reset(self):
+    # Phone (390x844) and coarse tablet (1024x768 mobile=True) never activate viewport magnifier
+    for width, height in ((390, 844), (1024, 768)):
+      with self.subTest(width=width, height=height):
+        cm = Chrome().open_page(width, height, mobile=True)
+        try:
+          qa_shots._start(cm, self.proxy.base)
+          cm.wait_for("document.querySelector('.topbar .brand')?.dataset.live === 'on'", timeout=10)
+          for mod in (1, 4):
+            cm.send('Input.dispatchMouseEvent', {'type': 'mouseWheel', 'x': 200, 'y': 300, 'deltaX': 0, 'deltaY': -140, 'modifiers': mod})
+          time.sleep(0.1)
+          self.assertEqual(cm.eval("viewportScale()"), 1)
+          self.assertEqual(cm.eval("getComputedStyle($('main')).transform"), 'none')
+          self.assertTrue(cm.eval("$('zoom-hud').hidden"))
+          self.assertEqual(cm.console_problems(), [])
+        finally:
+          cm.close()
+
+    # Shrinking desktop viewport below 960px or calling showLogin() automatically resets to 100%
+    cd = Chrome().open_page(1440, 900)
+    self.addCleanup(cd.close)
+    qa_shots._start(cd, self.proxy.base)
+    cd.wait_for("document.querySelector('.topbar .brand')?.dataset.live === 'on' && !!window.LyraViewportZoom", timeout=10)
+    cd.send('Input.dispatchMouseEvent', {'type': 'mouseWheel', 'x': 600, 'y': 400, 'deltaX': 0, 'deltaY': -140, 'modifiers': 1})
+    cd.wait_for("viewportScale() > 1 && !$('zoom-hud').hidden", timeout=4)
+    cd.send('Emulation.setDeviceMetricsOverride', {'width': 700, 'height': 800, 'deviceScaleFactor': 1, 'mobile': False})
+    cd.wait_for("viewportScale() === 1 && $('zoom-hud').hidden && getComputedStyle($('main')).transform === 'none'", timeout=4)
+
+    cd.send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+    cd.wait_for("window.matchMedia('(min-width: 960px) and (hover: hover) and (pointer: fine)').matches", timeout=4)
+    cd.send('Input.dispatchMouseEvent', {'type': 'mouseWheel', 'x': 600, 'y': 400, 'deltaX': 0, 'deltaY': -140, 'modifiers': 1})
+    cd.wait_for("viewportScale() > 1 && !$('zoom-hud').hidden", timeout=4)
+    cd.eval("showLogin(false); true")
+    cd.wait_for("viewportScale() === 1 && $('zoom-hud').hidden && $('main').style.transform === ''", timeout=4)
+    self.assertEqual(cd.console_problems(), [])
 
 
 class QAProxyKeepAliveTests(unittest.TestCase):

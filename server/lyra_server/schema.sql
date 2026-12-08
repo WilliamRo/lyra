@@ -682,3 +682,10 @@ CREATE TABLE IF NOT EXISTS owner_work_detail (
   turn_started_at REAL,
   updated_at REAL NOT NULL
 );
+
+-- Task #213: Server-synced Owner UI preferences such as stable roster order (v31).
+CREATE TABLE IF NOT EXISTS owner_prefs (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at REAL NOT NULL
+);

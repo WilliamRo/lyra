@@ -14,7 +14,7 @@ import threading
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 30
+SCHEMA_VERSION = 31
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
   'ON pools(provider, account_key) WHERE account_key IS NOT NULL'
@@ -154,6 +154,13 @@ TASK215_V30_STMTS = (
     owner_progress_bullets TEXT,
     owner_progress_updated_at REAL,
     turn_started_at REAL,
+    updated_at REAL NOT NULL
+  )""",
+)
+OWNER_PREFS_V31_STMTS = (
+  """CREATE TABLE IF NOT EXISTS owner_prefs (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
     updated_at REAL NOT NULL
   )""",
 )
@@ -657,6 +664,12 @@ COMMIT;""")
             c.execute(stmt)
           c.execute("UPDATE meta SET value='30' WHERE key='schema_version'")
         v = 30
+      if v == 30:
+        with self.tx() as c:
+          for stmt in OWNER_PREFS_V31_STMTS:
+            c.execute(stmt)
+          c.execute("UPDATE meta SET value='31' WHERE key='schema_version'")
+        v = 31
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(

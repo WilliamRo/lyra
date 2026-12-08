@@ -117,7 +117,7 @@ class MemoryLayerMigrationTests(unittest.TestCase):
       db = Database(db_path)
       try:
         self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], str(SCHEMA_VERSION))
-        self.assertEqual(SCHEMA_VERSION, 30)
+        self.assertEqual(SCHEMA_VERSION, 31)
 
         org_rows = [dict(r) for r in db.all("SELECT * FROM memories WHERE scope='org' ORDER BY id")]
         self.assertEqual([(r['id'], r['body'], r['status']) for r in org_rows], [

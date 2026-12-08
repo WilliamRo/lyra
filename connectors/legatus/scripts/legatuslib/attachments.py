@@ -92,6 +92,38 @@ def _prune_attachments_root(root):
             pass  # Another session may still have attachments here.
 
 
+def exclude_from_git(workspace):
+    """Exclude .lyra/ in Git when workspace belongs to a real repository."""
+    workspace = Path(workspace)
+    if not any(os.path.lexists(parent / ".git") for parent in (workspace, *workspace.parents)):
+        return
+    result = subprocess.run(
+        ["git", "-C", str(workspace), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True, text=True, encoding="utf-8", errors="surrogateescape",
+        env={**config.noninteractive_git_env(), "LC_ALL": "C"},
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if result.returncode:
+        stderr = result.stderr or ""
+        # Tolerate non-repo search exhaustion (including across mount points),
+        # but keep explicit broken .git gitdir links and other Git errors failing closed.
+        if stderr.startswith((
+            "fatal: not a git repository (or any of the parent directories)",
+            "fatal: not a git repository (or any parent up to mount point",
+        )):
+            return
+        result.check_returncode()
+    info = Path(result.stdout.strip()) / "info"
+    info.mkdir(exist_ok=True)
+    exclude = info / "exclude"
+    if redirected(info) or (os.path.lexists(exclude) and (redirected(exclude) or not exclude.is_file())):
+        raise ValueError("invalid Git exclude path")
+    with exclude.open("a+b") as f:
+        f.seek(0)
+        if b".lyra/" not in f.read().splitlines():
+            f.write(b"\n.lyra/\n")
+
+
 def prepare_workspace(workspace, handle, *, state_dir=None):
     if state_dir is not None:
         try:
@@ -100,19 +132,7 @@ def prepare_workspace(workspace, handle, *, state_dir=None):
             return
         _prune_attachments_root(root)
         return
-    if any(os.path.lexists(parent / ".git") for parent in (workspace, *workspace.parents)):
-        result = subprocess.run(["git", "-C", str(workspace), "rev-parse", "--path-format=absolute",
-                                 "--git-common-dir"], capture_output=True, text=True, check=True,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        info = Path(result.stdout.strip()) / "info"
-        info.mkdir(exist_ok=True)
-        exclude = info / "exclude"
-        if redirected(info) or (os.path.lexists(exclude) and (redirected(exclude) or not exclude.is_file())):
-            raise ValueError("invalid Git exclude path")
-        with exclude.open("a+b") as f:
-            f.seek(0)
-            if b".lyra/" not in f.read().splitlines():
-                f.write(b"\n.lyra/\n")
+    exclude_from_git(workspace)
     try:
         root = directory(workspace, handle)
     except FileNotFoundError:

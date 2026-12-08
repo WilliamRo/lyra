@@ -13,20 +13,20 @@
 <link rel="stylesheet" href="/static/avatar.css?v=291b62d6">
 <link rel="stylesheet" href="/static/lifecycle.css?v=0e32a265">
 <link rel="stylesheet" href="/static/reactions.css?v=f3b1bdec">
-<link rel="stylesheet" href="/static/app.css?v=c0f137bc">
-<script src="/static/lazy.js?v=7589df51" defer></script>
+<link rel="stylesheet" href="/static/app.css?v=6295f4d4">
+<script src="/static/lazy.js?v=c9f36bd1" defer></script>
 <script src="/static/markdown.js?v=720332e4" defer></script>
-<script src="/static/store.js?v=70040ddc" defer></script>
+<script src="/static/store.js?v=910884ae" defer></script>
 <script src="/static/avatar.js?v=adbfd8de" defer></script>
 <script src="/static/lifecycle.js?v=2ed65cce" defer></script>
-<script src="/static/board.js?v=ad80d725" defer></script>
+<script src="/static/board.js?v=921af28d" defer></script>
 <script src="/static/reactions.js?v=0fac4c55" defer></script>
 <script src="/static/favorites.js?v=c2681cd5" defer></script>
 <script src="/static/select.js?v=edf9e639" defer></script>
 <script src="/static/hash-chips.js?v=ad895ae6" defer></script>
 <script src="/static/recent-views.js?v=447f96e6" defer></script>
-<script src="/static/tooltip.js?v=40464ea3" defer></script>
-<script src="/static/app.js?v=9cabcc70" defer></script>
+<script src="/static/tooltip.js?v=167d92b3" defer></script>
+<script src="/static/app.js?v=13d41f6d" defer></script>
 </head>
 <body>
 <div id="app">
@@ -129,7 +129,11 @@ To use the board from other devices on your LAN or the web later, follow deploy/
         <div class="pane-head">
           <div class="pane-title-row">
             <h2 id="agents-title" class="pane-title">Agents</h2>
-            <span id="agents-count" class="muted tnum"></span>
+            <div class="pane-head-actions">
+              <button id="roster-reset-order" type="button" class="quiet roster-head-btn" aria-label="Reset roster order" data-tip="Reset custom roster order" hidden>Reset</button>
+              <button id="roster-reorder-toggle" type="button" class="quiet roster-head-btn roster-reorder-btn" aria-pressed="false" hidden>Reorder</button>
+              <span id="agents-count" class="muted tnum"></span>
+            </div>
           </div>
           <div class="seg" role="radiogroup" aria-label="Group agents by">
             <button type="button" role="radio" class="seg-btn" data-group="machine">By machine</button>
@@ -141,6 +145,7 @@ To use the board from other devices on your LAN or the web later, follow deploy/
           <section id="needs" class="needs" aria-labelledby="needs-title" hidden></section>
           <div id="roster-groups" class="roster-groups"></div>
         </div>
+        <span id="roster-order-status" class="sr-only" role="status" aria-live="polite"></span>
         <div id="sidebar-resizer" class="resizer" role="separator" aria-orientation="vertical" tabindex="0"
              aria-controls="pane-agents" aria-label="Resize agents sidebar" aria-valuemin="280" aria-valuemax="560"
              aria-valuenow="360" data-tip="Drag to resize, double-click to reset"></div>
@@ -395,6 +400,11 @@ To use the board from other devices on your LAN or the web later, follow deploy/
   </section>
 
   <div id="toasts" class="toasts" aria-live="polite"></div>
+  <div id="zoom-hud" class="zoom-hud" role="group" aria-label="Viewport zoom" hidden>
+    <span id="zoom-hud-pct" class="zoom-hud-pct tnum">100%</span>
+    <button id="zoom-hud-reset" type="button" class="zoom-hud-reset" data-tip="Reset viewport zoom (Alt+0 / Cmd+0)">Reset</button>
+  </div>
+  <span id="zoom-hud-status" class="sr-only" role="status" aria-live="polite"></span>
 
   <div id="notify-menu" class="ctx-menu" role="menu" aria-label="Notifications" hidden>
     <button type="button" class="ctx-item notify-item" role="menuitemcheckbox" id="desktopNotify" aria-checked="false"><span class="ctx-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" focusable="false"><path d="M6 16V11a6 6 0 0112 0v5l1.5 2h-15L6 16zM10 20.5a2.2 2.2 0 004 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="ctx-label">Desktop notifications<small></small></span><span class="notify-switch" aria-hidden="true"></span></button>
@@ -450,6 +460,7 @@ To use the board from other devices on your LAN or the web later, follow deploy/
       <dt><kbd>Ctrl</kbd> <kbd>K</kbd></dt><dd>Search agents, conversations, sections and messages</dd>
       <dt><kbd>F</kbd></dt><dd>Search the open chat</dd>
       <dt><kbd>Alt</kbd> <kbd>↑</kbd> / <kbd>↓</kbd></dt><dd>Previous or next conversation</dd>
+      <dt><kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>↑</kbd> / <kbd>↓</kbd></dt><dd>Reorder the focused agent, machine, provider or pool</dd>
       <dt><kbd>N</kbd> / <kbd>Shift</kbd> <kbd>N</kbd></dt><dd>Next or previous agent that needs you</dd>
       <dt><kbd>X</kbd></dt><dd>Next unread conversation</dd>
       <dt><kbd>M</kbd></dt><dd>Show or close members and roles in a group chat</dd>
@@ -461,6 +472,8 @@ To use the board from other devices on your LAN or the web later, follow deploy/
       <dt><kbd>@</kbd></dt><dd>Mention an agent in a project or task chat (arrows, Tab or Enter to pick)</dd>
       <dt><kbd>Tab</kbd></dt><dd>Unread chats (also: click Chats again); it never moves focus, and in the message box it only picks an @mention</dd>
       <dt><kbd>Esc</kbd></dt><dd>Leave the message box, or close a dialog or menu</dd>
+      <dt><kbd>Alt</kbd> / <kbd>Cmd</kbd> + Wheel</dt><dd>Zoom the board (100%–300%) and middle-drag to pan (desktop)</dd>
+      <dt><kbd>Alt</kbd> / <kbd>Cmd</kbd> <kbd>0</kbd></dt><dd>Reset board zoom to 100%</dd>
       <dt><kbd>?</kbd></dt><dd>Show this list</dd>
     </dl>
     <form method="dialog"><button class="ghost">Close</button></form>

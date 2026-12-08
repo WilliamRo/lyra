@@ -9,11 +9,11 @@
   var VERSIONS = {
     "agent-memory.css": "daab3fb6",
     "agent-memory.js": "97bf55eb",
-    "app.css": "c0f137bc",
-    "app.js": "9cabcc70",
+    "app.css": "6295f4d4",
+    "app.js": "13d41f6d",
     "avatar.css": "291b62d6",
     "avatar.js": "adbfd8de",
-    "board.js": "ad80d725",
+    "board.js": "921af28d",
     "brand.js": "965eafbd",
     "comments.css": "29ef6d4f",
     "comments.js": "2e220639",
@@ -27,7 +27,7 @@
     "imgpop.js": "5738b760",
     "lifecycle.css": "0e32a265",
     "lifecycle.js": "2ed65cce",
-    "longpress.js": "91c6579d",
+    "longpress.js": "342acc6b",
     "markdown.css": "6685266a",
     "markdown.js": "720332e4",
     "members.css": "0db338ec",
@@ -38,17 +38,19 @@
     "reactions.css": "f3b1bdec",
     "reactions.js": "0fac4c55",
     "recent-views.js": "447f96e6",
+    "roster-reorder.js": "5988a56b",
     "select.js": "edf9e639",
-    "senate.js": "4eb0e575",
-    "store.js": "70040ddc",
+    "senate.js": "a61e7642",
+    "store.js": "910884ae",
     "task-gantt.css": "7212ef3a",
     "task-gantt.js": "4dc79b21",
     "task-load.js": "d7cd7f05",
     "task-timeline.css": "9b68696e",
     "task-timeline.js": "21e2ccde",
-    "tooltip.js": "40464ea3",
+    "tooltip.js": "167d92b3",
     "vendor/katex/katex.min.css": "717bc9ae",
     "vendor/katex/katex.min.js": "e6bfe5de",
+    "viewport-zoom.js": "5b17c32c",
     "work-inspector.css": "778106b0",
     "work-inspector.js": "604e34f1",
     "worldmap.js": "50f87631"
@@ -141,9 +143,19 @@
       js: ['senate.js'],
       check: function () { return !!root.LyraSenate; },
     },
+    'roster-reorder': {
+      css: [],
+      js: ['roster-reorder.js'],
+      check: function () { return !!root.LyraRosterReorder; },
+    },
+    'viewport-zoom': {
+      css: [],
+      js: ['viewport-zoom.js'],
+      check: function () { return !!root.LyraViewportZoom; },
+    },
   };
 
-  var IDLE_PREFETCH = ['members', 'imgpop', 'comments', 'memory-citations', 'pins'];
+  var IDLE_PREFETCH = ['members', 'imgpop', 'comments', 'memory-citations', 'pins', 'roster-reorder', 'viewport-zoom'];
 
   // Canonical stylesheet cascade order matching original index.html (katex & imgpop before app.css).
   var CSS_ORDER = [

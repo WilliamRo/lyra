@@ -279,6 +279,83 @@ class AttachmentStorage(Isolated, unittest.TestCase):
         self.assertEqual(subprocess.run(["git", "-C", str(self.workspace), "check-ignore", "-q",
                                         current.relative_to(self.workspace)]).returncode, 0)
 
+    def test_plain_workspace_with_exclude_metadata(self):
+        info = self.workspace / ".git" / "info"
+        info.mkdir(parents=True)
+        exclude = info / "exclude"
+        exclude.write_bytes(b"*.tmp\n")
+        nested = self.workspace / "nested"
+        nested.mkdir()
+        directory = attachments.directory(self.workspace, "test", 1, create=True)
+        old, current = directory / "1.bundle", directory / "2.patch"
+        old.write_bytes(b"old")
+        current.write_bytes(b"new")
+        stamp = time.time() - attachments.MAX_AGE - 1
+        os.utime(old, (stamp, stamp))
+
+        attachments.exclude_from_git(self.workspace)
+        attachments.exclude_from_git(nested)
+        attachments.prepare_workspace(self.workspace, "test")
+
+        self.assertEqual(exclude.read_bytes(), b"*.tmp\n")
+        self.assertFalse(old.exists())
+        self.assertTrue(current.exists())
+
+        mount_err = subprocess.CompletedProcess(
+            ["git"], 128, "",
+            "fatal: not a git repository (or any parent up to mount point /Volumes/Sync)\n"
+            "Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n",
+        )
+        with patch("legatuslib.attachments.subprocess.run", return_value=mount_err):
+            attachments.exclude_from_git(self.workspace)
+            attachments.prepare_workspace(self.workspace, "test")
+
+    def test_git_discovery_errors_are_not_ignored(self):
+        (self.workspace / ".git").mkdir()
+        err = subprocess.CompletedProcess(
+            ["git"], 128, "", "fatal: detected dubious ownership in repository at '/example'\n"
+        )
+        with patch("legatuslib.attachments.subprocess.run", return_value=err) as mock_run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                attachments.exclude_from_git(self.workspace)
+            self.assertEqual(mock_run.call_args.kwargs["env"]["LC_ALL"], "C")
+            self.assertEqual(mock_run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+            self.assertEqual(mock_run.call_args.kwargs["env"]["GCM_INTERACTIVE"], "never")
+            self.assertFalse(mock_run.call_args.kwargs.get("check"))
+            with self.assertRaises(subprocess.CalledProcessError):
+                attachments.prepare_workspace(self.workspace, "test")
+
+        gitfile_ws = self.root / "broken-gitfile"
+        gitfile_ws.mkdir()
+        (gitfile_ws / ".git").write_text("gitdir: missing-repository", encoding="utf-8")
+        with self.assertRaises(subprocess.CalledProcessError):
+            attachments.exclude_from_git(gitfile_ws)
+        with self.assertRaises(subprocess.CalledProcessError):
+            attachments.prepare_workspace(gitfile_ws, "test")
+
+    def test_unicode_synced_git_workspace_uses_utf8_encoding(self):
+        unicode_ws = self.root / "Dropbox" / "中文工作区"
+        unicode_ws.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(unicode_ws)], check=True)
+        directory = attachments.directory(unicode_ws, "test", 1, create=True)
+        sample = directory / "1.patch"
+        sample.write_bytes(b"diff")
+
+        real_run = subprocess.run
+        with patch("legatuslib.attachments.subprocess.run", wraps=real_run) as mock_run:
+            attachments.prepare_workspace(unicode_ws, "test")
+        self.assertEqual(mock_run.call_args.kwargs.get("encoding"), "utf-8")
+        self.assertEqual(mock_run.call_args.kwargs.get("errors"), "surrogateescape")
+
+        excluded = (unicode_ws / ".git" / "info" / "exclude").read_bytes().splitlines()
+        self.assertEqual(excluded.count(b".lyra/"), 1)
+        self.assertEqual(
+            subprocess.run(
+                ["git", "-C", str(unicode_ws), "check-ignore", "-q", sample.relative_to(unicode_ws)]
+            ).returncode,
+            0,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

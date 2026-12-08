@@ -27,7 +27,7 @@
     '.proj-mem-row[data-memory-id]',
   ].join(', ');
 
-  var EXCLUDED_SELECTOR = 'input, textarea, select, [contenteditable], [contenteditable="true"], a[href], img';
+  var EXCLUDED_SELECTOR = 'input, textarea, select, [contenteditable], [contenteditable="true"], a[href], img, .roster-grip, #pane-agents.is-reorder-mode, #pane-agents.is-reorder-mode *';
 
   function hasTextSelection(win) {
     var sel = win && win.getSelection && win.getSelection();

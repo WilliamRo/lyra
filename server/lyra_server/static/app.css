@@ -420,7 +420,15 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
    ============================================================================ */
 .pane-agents { background: var(--card); border: 1px solid var(--line); border-radius: var(--r-card); }
 .pane-head { flex: none; padding: .75rem .8rem .55rem; border-bottom: 1px solid var(--line); display: grid; gap: .55rem; }
-.pane-title-row { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; }
+.pane-title-row { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+.pane-head-actions { display: inline-flex; align-items: center; gap: .35rem; flex: none; min-width: 0; }
+.roster-head-btn { padding: .15rem .45rem; font-size: .76rem; min-height: 26px; white-space: nowrap; flex: none; border-radius: 7px; }
+.roster-head-btn[hidden] { display: none; }
+.roster-reorder-btn[aria-pressed="true"] { background: var(--info-wash); color: var(--accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent); }
+@media (min-width: 960px) and (hover: hover) and (pointer: fine) {
+  .roster-reorder-btn { display: none; }
+}
 .seg { display: grid; grid-template-columns: 1fr 1fr; padding: 3px; border-radius: 10px; background: var(--bg-2);
   border: 1px solid var(--line); }
 .seg-btn { min-height: 30px; padding: .2rem .5rem; font-size: .85rem; color: var(--muted); border-radius: 7px; }
@@ -3086,3 +3094,44 @@ button.model-refresh:hover { color: var(--text); background: var(--hover); }
 .lazy-error { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; padding: .75rem .9rem;
   border: 1px solid var(--line); border-radius: var(--r-card); background: var(--card); color: var(--muted); font-size: .88rem; }
 .lazy-error button { flex: none; }
+
+/* Task #213: Stable roster order grips, Mobile Reorder mode & vertical drag transitions. */
+.roster-grip { flex: none; display: inline-grid; place-items: center; width: 14px; height: 22px; color: var(--muted);
+  opacity: 0; cursor: grab; touch-action: none; position: relative; z-index: 2; border-radius: 4px;
+  transition: opacity .12s ease, color .12s ease, background .12s ease; }
+.roster-grip svg { pointer-events: none; width: 12px; height: 12px; }
+:is(.agent-row:hover, .agent-row:focus-within, .rail-card:hover, .rail-card:focus-visible, .provider-head:hover, .provider-head:focus-visible) > .roster-grip,
+:is(.rail-card:hover, .rail-card:focus-visible, .provider-head:hover, .provider-head:focus-visible) > :is(.rail-title, .ph-name) > .roster-grip { opacity: .78; }
+@media (max-width: 959px), (hover: none), (pointer: coarse) {
+  #pane-agents:not(.is-reorder-mode) .roster-grip { display: none; }
+}
+#pane-agents.is-reorder-mode .roster-grip { display: inline-grid; width: 44px; min-width: 44px; height: 44px;
+  min-height: 44px; opacity: 1; background: color-mix(in srgb, var(--hover) 70%, transparent); color: var(--text); }
+#pane-agents.is-reorder-mode .roster-grip svg { width: 15px; height: 15px; }
+#pane-agents.is-reorder-mode .rail-group:not(.single) { grid-template-columns: clamp(124px, 38%, 190px) minmax(0, 1fr); }
+#pane-agents.is-reorder-mode .agent-row { padding-left: .35rem; }
+#pane-agents.is-reorder-mode .agent-face { padding-right: 1.15rem; }
+.rail-group.is-reordering-agents { overflow: visible; }
+.is-reordering > [data-reorder-scope] { transition: transform .15s cubic-bezier(.2, 0, 0, 1); }
+.is-reordering > [data-reorder-scope].is-dragging { position: relative; z-index: 4; transition: none;
+  background: var(--card); box-shadow: var(--shadow-float); cursor: grabbing; }
+.is-reordering > [data-reorder-scope].is-dragging .roster-grip { opacity: 1; color: var(--accent); cursor: grabbing; }
+body.is-roster-dragging { user-select: none; cursor: grabbing; }
+body.is-roster-dragging #lyra-tip { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .is-reordering > [data-reorder-scope], .roster-grip { transition: none; }
+}
+
+/* Task #223: Desktop viewport magnifier zoom & middle-drag ROI pan HUD. */
+html.is-viewport-zoomed, html.is-viewport-zoomed body { overflow: hidden; overscroll-behavior: none; }
+body.is-viewport-panning, body.is-viewport-panning * { cursor: grabbing !important; }
+body.is-viewport-panning { user-select: none; -webkit-user-select: none; }
+body.is-viewport-panning #lyra-tip { display: none; }
+.zoom-hud { position: fixed; top: 64px; right: 16px; z-index: 55; display: inline-flex; align-items: center; gap: .45rem;
+  padding: .25rem .32rem .25rem .65rem; border-radius: var(--r-pill); border: 1px solid var(--line-strong);
+  background: color-mix(in srgb, var(--card) 92%, transparent); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  box-shadow: var(--shadow-float); font-size: .8rem; line-height: 1; color: var(--text); }
+.zoom-hud-pct { font-weight: 600; min-width: 3.1ch; text-align: right; color: var(--text); }
+.zoom-hud-reset { min-height: 24px; padding: .2rem .55rem; border: 1px solid var(--line); border-radius: var(--r-pill);
+  background: var(--bg); color: var(--text); font: inherit; font-weight: 500; cursor: pointer; }
+.zoom-hud-reset:hover, .zoom-hud-reset:focus-visible { background: var(--hover); border-color: var(--line-strong); }

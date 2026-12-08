@@ -454,6 +454,54 @@ function ensureLongPress() {
   return MOD.lazy ? MOD.lazy.load('longpress') : Promise.resolve();
 }
 
+let rosterReorderUI = null;
+let rosterReorderLoad = null;
+function ensureRosterReorder() {
+  if (rosterReorderUI || window.LyraRosterReorder) return Promise.resolve(rosterReorderUI || (rosterReorderUI = window.LyraRosterReorder.create({ board: B, rosterGroups: $('roster-groups'), getRoster: () => $('roster'), getStore: () => store, getScale: viewportScale })));
+  return MOD.lazy ? (rosterReorderLoad ||= MOD.lazy.load('roster-reorder').then(() => ensureRosterReorder()).finally(() => { rosterReorderLoad = null; })) : Promise.resolve(null);
+}
+
+function viewportScale() { return S.zoomScale || 1; }
+
+function closeTransientMenusForZoom() {
+  closeAgentMenu(false);
+  closeHostMenu(false);
+  closeConvMenu(false);
+  closeMsgMenu(false);
+  closeNotifyMenu(false);
+  if ($('unread-menu') && !$('unread-menu').hidden) closeUnreadMenu(false);
+  closeRefChoiceMenu(false);
+  closeTaskPriorityMenu(false);
+  const hm = $('hash-menu');
+  if (hm && !hm.hidden) hm.hidden = true;
+  const mm = $('memory-menu');
+  if (mm && !mm.hidden) { try { mm.hidePopover?.(); } catch (_e) {} mm.hidden = true; }
+  if (pinsUI && pinsUI.isOpen && pinsUI.isOpen()) pinsUI.closePopover(false);
+}
+
+let viewportZoomUI = null;
+let viewportZoomLoad = null;
+function ensureViewportZoom() {
+  if (viewportZoomUI || window.LyraViewportZoom) {
+    if (!viewportZoomUI) {
+      viewportZoomUI = window.LyraViewportZoom.create({
+        target: $('main'),
+        hud: $('zoom-hud'),
+        pctEl: $('zoom-hud-pct'),
+        resetBtn: $('zoom-hud-reset'),
+        statusEl: $('zoom-hud-status'),
+        isEnabled: () => mqViewportZoom.matches,
+        isBlocked: () => $('main').hidden || anyDialogOpen(),
+        onScaleChange: (s) => { S.zoomScale = s; },
+        onInteractionStart: closeTransientMenusForZoom,
+      });
+      teardownColdViewportZoom();
+    }
+    return Promise.resolve(viewportZoomUI);
+  }
+  return MOD.lazy ? (viewportZoomLoad ||= MOD.lazy.load('viewport-zoom').then(() => ensureViewportZoom()).finally(() => { viewportZoomLoad = null; })) : Promise.resolve(null);
+}
+
 function pinnedInfoFor(mid) {
   if (pinsUI) return pinsUI.byMessageId(mid);
   const c = S.conv && S.conv.id != null ? S.pinsCache.get(S.conv.id) : null;
@@ -475,8 +523,10 @@ let chatTabDrag = null;
 let chatTabsRenderPending = false;
 let suppressChatTabClickUntil = 0;
 const mqDesktop = window.matchMedia('(min-width: 960px)');
+const mqTouchReorder = window.matchMedia('(max-width: 959px), (hover: none), (pointer: coarse)');
 const mqWide = window.matchMedia('(min-width: 1200px)');
 const mqChatTabs = window.matchMedia('(min-width: 960px) and (hover: hover)');
+const mqViewportZoom = window.matchMedia('(min-width: 960px) and (hover: hover) and (pointer: fine)');
 const mqDark = window.matchMedia('(prefers-color-scheme: dark)');
 function canUseChatTabs() {
   return mqChatTabs.matches && document.documentElement.dataset.kbFit !== 'minimal';
@@ -485,6 +535,37 @@ const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent)
 if (/^win/i.test(navigator.userAgentData?.platform || navigator.platform || '')) {
   document.documentElement.classList.add('os-win');
 }
+const isMacViewport = IS_MAC || /mac|iphone|ipad|ipod/i.test(navigator.userAgentData?.platform || '');
+const pendingZoomWheels = [];
+let coldAltZoomed = false;
+function onColdZoomWheel(ev) {
+  if (viewportZoomUI || !mqViewportZoom.matches || $('main').hidden || anyDialogOpen()) return;
+  if (ev.ctrlKey || ev.shiftKey || !ev.deltaY) return;
+  const modOk = isMacViewport ? ((ev.metaKey && !ev.altKey) || (ev.altKey && !ev.metaKey)) : (ev.altKey && !ev.metaKey);
+  if (!modOk) return;
+  if (ev.target && ev.target.closest && ev.target.closest('#imgpop-dialog, #th-gantt, .tg-root')) return;
+  ev.preventDefault();
+  if (ev.altKey) coldAltZoomed = true;
+  pendingZoomWheels.push({ deltaY: ev.deltaY, deltaMode: ev.deltaMode, clientX: ev.clientX, clientY: ev.clientY, altKey: ev.altKey });
+  ensureViewportZoom().then((u) => {
+    if (!u) return;
+    const q = pendingZoomWheels.splice(0);
+    for (const w of q) u.adoptWheel(w);
+  }).catch(() => { pendingZoomWheels.length = 0; });
+}
+function onColdZoomKeyUp(ev) {
+  if (coldAltZoomed && ev.key === 'Alt') { coldAltZoomed = false; ev.preventDefault(); }
+}
+function teardownColdViewportZoom() {
+  window.removeEventListener('wheel', onColdZoomWheel, true);
+  window.removeEventListener('keyup', onColdZoomKeyUp, true);
+  coldAltZoomed = false;
+}
+window.addEventListener('wheel', onColdZoomWheel, { passive: false, capture: true });
+window.addEventListener('keyup', onColdZoomKeyUp, true);
+mqViewportZoom.addEventListener('change', () => {
+  if (!mqViewportZoom.matches) viewportZoomUI?.reset({ silent: true });
+});
 const TASK_STATES = [['open', 'Open'], ['planning', 'Planning'], ['in_progress', 'In progress'], ['in_review', 'In review'],
   ['blocked', 'Blocked'], ['done', 'Done'], ['cancelled', 'Cancelled']];
 const PROJECT_STATES = [['active', 'Active'], ['paused', 'Paused'], ['completed', 'Completed'], ['archived', 'Archived']];
@@ -550,6 +631,8 @@ const S = {
   mention: { open: false, items: [], sel: 0, q: null },
   dmPage: 1, pinnedPage: 1, teamPage: 1, groupPage: 1, taskPages: {}, controlPage: 1, projectsPage: 1, needsPage: 1,
   poolsPage: 1, poolsLoosePage: 1, poolMemberPages: {}, pendingProjectPageId: null, revokedAdminPage: 1, agentPages: { hosts: 1, groups: {}, pools: {}, revoked: 1 },
+  rosterDrag: { active: false }, rosterRenderPending: false, rosterReorderMode: false, rosterOrderSaving: 0, rosterOrderPending: null, rosterOrderGen: 0, rosterOrderConfirmed: null, pendingRosterFocusKey: null,
+  zoomScale: 1,
   // Senate Servers tab (GET /api/v1/servers; hidden on 403).
   servers: { list: [], loaded: false, forbidden: false, seq: 0, text: '', status: 'all', page: 1, selectedId: null, hoverId: null,
     error: '', timer: null },
@@ -656,6 +739,7 @@ const ICONS = {
   image: 'M4 5.5h16a1.5 1.5 0 011.5 1.5v10a1.5 1.5 0 01-1.5 1.5H4A1.5 1.5 0 012.5 17V7A1.5 1.5 0 014 5.5zM8.5 10a1.25 1.25 0 100-2.5 1.25 1.25 0 000 2.5zM3 16l4.8-4.5 3.6 3.3 3-2.6L21 17',
   expand: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7',
   insert: 'M10 4h4M12 4v16M10 20h4',
+  grip: 'M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01',
 };
 function icon(name, size) {
   const svg = document.createElementNS(SVG_NS, 'svg');
@@ -674,6 +758,10 @@ function icon(name, size) {
   svg.append(p);
   return svg;
 }
+function rosterGrip() {
+  return h('span', { class: 'roster-grip', 'aria-hidden': 'true' }, icon('grip', 12));
+}
+
 function ctxIcon(name, opts) {
   const svg = icon(name, 15);
   if (opts && opts.filled && svg.firstChild) svg.firstChild.setAttribute('fill', 'currentColor');
@@ -949,6 +1037,10 @@ function showLogin(ended = false) {
   favorites.reset();
   S.focusedAgentId = null;
   S.lastEditable = null;
+  rosterReorderUI?.cancelDrag();
+  viewportZoomUI?.reset({ silent: true }); S.zoomScale = 1;
+  Object.assign(S, { rosterDrag: { active: false }, rosterRenderPending: false, rosterReorderMode: false, rosterOrderSaving: 0, rosterOrderPending: null, rosterOrderGen: (S.rosterOrderGen || 0) + 1, rosterOrderConfirmed: null, pendingRosterFocusKey: null });
+  $('pane-agents')?.classList.remove('is-reorder-mode');
   S.dmPage = 1; S.pinnedPage = 1; S.teamPage = 1; S.groupPage = 1; S.taskPages = {};
   S.controlPage = 1; S.projectsPage = 1; S.needsPage = 1;
   S.poolsPage = 1; S.poolsLoosePage = 1; S.poolMemberPages = {}; S.pendingProjectPageId = null; S.revokedAdminPage = 1;
@@ -1318,7 +1410,7 @@ function saveView() {
   if (!store || !S.view) return;
   // These preferences have independent writers. A navigation save in an older tab must leave them alone.
   const { notify, groupMentionsOnly, groupNotificationOverrides, quotaAlertDismissed, quotaAlertReportTimes,
-    sidebarCollapsed, sidebarWidth, convListWidth, projectListWidth, revokedExpanded, ...changes } = S.view;
+    sidebarCollapsed, sidebarWidth, convListWidth, projectListWidth, revokedExpanded, rosterOrder, ...changes } = S.view;
   store.view.patch(changes);
 }
 
@@ -1362,10 +1454,12 @@ function currentTab() {
 function setTab(tab, readThread = false) {
   if (isGuest() && !['chats','projects'].includes(tab)) return;
   if (tab !== 'chats' && pinsUI) pinsUI.closePopover(false);
+  if (!mqDesktop.matches && tab !== 'agents' && S.rosterReorderMode) setRosterReorderMode(false);
   S.view.activeTab = tab;
   saveView();
   renderTabs();
   trackRecentView();
+  if (tab === 'agents' && !isGuest() && !MOD.lazy?.isSaveData?.()) ensureRosterReorder().catch(() => {});
   if (tab === 'guests') openGuestAdmin();
   if (tab === 'projects') renderProjects(true);
   if (tab === 'chats') {
@@ -1410,7 +1504,14 @@ document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () 
   }
   setTab(b.dataset.tab, true);
 }));
-mqDesktop.addEventListener('change', () => { renderTabs(); autoGrow(); if (commentsUI) commentsUI.growVisibleInputs(); });
+mqDesktop.addEventListener('change', () => {
+  renderTabs();
+  autoGrow();
+  if (commentsUI) commentsUI.growVisibleInputs();
+});
+mqTouchReorder.addEventListener('change', () => {
+  if (!mqTouchReorder.matches && S.rosterReorderMode) setRosterReorderMode(false);
+});
 mqWide.addEventListener('change', () => { renderTabs(); maybeMarkRead(); });
 
 // --- collapsible and resizable sidebar ---------------------------------------
@@ -1511,7 +1612,7 @@ function setProjWidth(width, persist) {
 
 function wireResizer(r, { current, set, initial }) {
   let startX = 0; let startW = 0;
-  const move = (ev) => set(startW + (ev.clientX - startX), false);
+  const move = (ev) => set(startW + (ev.clientX - startX) / viewportScale(), false);
   const up = (ev) => {
     try { r.releasePointerCapture(ev.pointerId); } catch (_e) { /* ignore */ }
     r.classList.remove('is-dragging');
@@ -1654,6 +1755,9 @@ function commitBoard(board, seq, questionSeq, dismissedBeforeRead) {
   v.committed = seq;
   const prevProjectIds = new Set((S.board?.projects || []).map(p => p.id));
   S.board = board;
+  if (!isGuest() && board.roster_order && !S.rosterOrderSaving && !S.rosterOrderPending) applyRosterOrder(board.roster_order, { render: false });
+  if (!isGuest() && !MOD.lazy?.isSaveData?.() && (mqDesktop.matches || currentTab() === 'agents')) ensureRosterReorder().catch(() => {});
+  if (!MOD.lazy?.isSaveData?.() && mqViewportZoom.matches) ensureViewportZoom().catch(() => {});
   commitPeople(board.people, seq);
   const nextProjects = board.projects || [];
   const projectsChanged = prevProjectIds.size !== nextProjects.length
@@ -2291,7 +2395,7 @@ function invalidate(flags) {
 
 // --- SSE: snapshot cursor, reset reloads, tick watchdog, reconnect banner -----------------
 
-const EVENT_TYPES = ['favorite', 'presence', 'principal', 'guest_scope', 'invite', 'pool', 'host', 'project', 'message', 'message_state',
+const EVENT_TYPES = ['favorite', 'presence', 'principal', 'guest_scope', 'invite', 'pool', 'host', 'roster_order', 'project', 'message', 'message_state',
   'message_progress', 'queue_reordered', 'reaction', 'question', 'comment', 'pin', 'conversation', 'server', 'role_badge', 'memory', 'memory_read',
   'diary', 'consul_wake', 'task_work', 'replay_end', 'reset', 'tick'];
 
@@ -2592,6 +2696,9 @@ function onEvent(type, ev) {
     case 'host':
       invalidate({ presence: !isGuest() });
       break;
+    case 'roster_order':
+      if (!isGuest() && d.roster_order) applyRosterOrder(d.roster_order, { render: true, confirm: true });
+      break;
     case 'comment':
       if (isGuest() && (d.op === 'thread_created' || d.op === 'message')) {
         queueMessageNotice({ ...d, id: d.message_id });
@@ -2803,6 +2910,9 @@ window.addEventListener('storage', ev => {
   if (!isGuest() && JSON.stringify(next.quotaAlertDismissed) !== JSON.stringify(S.view.quotaAlertDismissed)) {
     S.view.quotaAlertDismissed = next.quotaAlertDismissed;
     if (S.board) renderQuotaAlert();
+  }
+  if (!isGuest() && next.rosterOrder && !S.rosterOrderSaving && !S.rosterOrderPending && !B.isSameRosterOrder(next.rosterOrder, S.view.rosterOrder)) {
+    applyRosterOrder(next.rosterOrder, { render: true, fromStorage: true });
   }
   if (next.groupMentionsOnly === S.view.groupMentionsOnly &&
       JSON.stringify(next.groupNotificationOverrides) === JSON.stringify(S.view.groupNotificationOverrides)) return;
@@ -3667,12 +3777,46 @@ function statusPill(a) {
   return h('span', { class: 'pill ' + act.cls, 'data-tip': act.title, 'data-status': act.key, text: act.label });
 }
 
-function attentionSort(list) {
-  return list.slice().sort((x, y) => {
-    const ax = x.unconfirmed > 0 ? -1 : activity(x).rank;
-    const ay = y.unconfirmed > 0 ? -1 : activity(y).rank;
-    return ax - ay || x.display_name.localeCompare(y.display_name);
-  });
+function applyRosterOrder(raw, opts) {
+  const order = B.sanitizeRosterOrder(raw);
+  const o = opts || {};
+  const prevDisplayed = currentRosterOrder();
+  S.rosterOrderConfirmed = order;
+  if (o.confirm && (S.rosterOrderSaving || S.rosterOrderPending)) return;
+  if (S.view) S.view.rosterOrder = order;
+  if (S.board) S.board.roster_order = order;
+  if (!o.fromStorage && store) store.view.patch({ rosterOrder: order });
+  if (o.render && S.board && !B.isSameRosterOrder(prevDisplayed, order)) {
+    renderAgents();
+    if (MOD.senate?.renderControl && currentTab() === 'senate') MOD.senate.renderControl();
+  }
+}
+
+function providerKey(raw) {
+  return MOD.brand ? MOD.brand.key(raw) : String(raw || 'other').toLowerCase();
+}
+
+function currentRosterOrder() {
+  return B.sanitizeRosterOrder((S.view && S.view.rosterOrder) || (S.board && S.board.roster_order) || null);
+}
+
+function stableAgents(list, def) {
+  return B.sortWithOrder(list || [], def ? null : currentRosterOrder().agents, (a) => a.id, B.compareAgentFallback);
+}
+function stableHosts(list) {
+  return B.sortWithOrder(list || [], currentRosterOrder().hosts, (x) => x.host, B.compareHostFallback);
+}
+function stablePools(provKey, pools) {
+  const m = new Map((S.board?.pools || []).map((p, i) => [p.id, i]));
+  return B.sortWithOrder(pools || [], currentRosterOrder().pools?.[provKey] || null, (p) => p.id, (a, b) => B.comparePoolFallback(a, b, m));
+}
+
+function setRosterReorderMode(on) {
+  const next = !!on && !isGuest() && mqTouchReorder.matches;
+  if (rosterReorderUI) rosterReorderUI.cancelDrag();
+  S.rosterReorderMode = next;
+  if (next) ensureRosterReorder().catch(() => {});
+  if (S.board) renderAgents();
 }
 
 function convWithAgent(id) {
@@ -3773,7 +3917,8 @@ function agentRow(a) {
   // the visible face sits on top and lets clicks through, except the work label, which is its own link.
   const role = roleName(a);
   const main = h('button', { type: 'button', class: 'agent-main', 'aria-expanded': String(expanded),
-    'aria-controls': detailsId, 'aria-label': `${a.display_name}${role ? ', ' + role : ''}, details`,
+    'aria-controls': detailsId, 'data-focus': admitted ? 'agent-' + a.id : null,
+    'aria-label': `${a.display_name}${role ? ', ' + role : ''}, details`,
     'data-tip': admitted ? 'Click for details · Middle-click to chat' : 'Click for details',
     onclick: () => {
       toggleIn(S.view.expandedAgentIds, a.id);
@@ -3813,8 +3958,13 @@ function agentRow(a) {
 
   // Chat is a gesture, not chrome: middle-click the row (the drawer keeps "Message" for keyboard and touch).
   if (admitted) B.bindMiddleClick(main, () => openWith(a));
-  const row = h('div', { class: 'agent-row' + (expanded ? ' is-open' : '') }, main, face);
-  const wrap = h('div', { class: 'agent' + (consul ? ' is-consul' : '') + (a.hold ? ' is-held' : ''), 'data-agent-id': a.id }, row);
+  const grip = admitted ? rosterGrip() : null;
+  if (grip) grip.oncontextmenu = (ev) => openAgentMenu(ev, a, main);
+  const row = h('div', { class: 'agent-row' + (expanded ? ' is-open' : '') }, grip, main, face);
+  const wrap = h('div', { class: 'agent' + (consul ? ' is-consul' : '') + (a.hold ? ' is-held' : ''),
+    'data-agent-id': a.id,
+    'data-reorder-scope': admitted ? 'agent' : null,
+    'data-reorder-key': admitted ? String(a.id) : null }, row);
   if (expanded) wrap.append(agentDetails(a, detailsId));
   return wrap;
 }
@@ -4273,15 +4423,14 @@ function hostGpu(m) {
 }
 
 function renderByMachine(root, admitted) {
-  const hosts = (S.board.hosts || []).slice().sort((x, y) =>
-    (y.online_count > 0) - (x.online_count > 0) || String(x.display_name || x.host).localeCompare(String(y.display_name || y.host)));
+  const hosts = stableHosts(S.board.hosts || []);
   const placed = new Set();
   const entries = hosts.map((host) => {
-    const agents = attentionSort(host.agent_ids.map(agentById).filter((a) => a && a.status === 'admitted'));
+    const agents = stableAgents(host.agent_ids.map(agentById).filter((a) => a && a.status === 'admitted'));
     agents.forEach((a) => placed.add(a.id));
     return { kind: 'host', host, agents };
   });
-  const unknown = attentionSort(admitted.filter((a) => !placed.has(a.id)));
+  const unknown = stableAgents(admitted.filter((a) => !placed.has(a.id)));
   if (unknown.length) entries.push({ kind: 'unknown', agents: unknown });
   const pagedHosts = B.paginate(entries, S.agentPages.hosts || 1, B.LIST_PAGE_SIZE);
   S.agentPages.hosts = pagedHosts.page;
@@ -4314,14 +4463,14 @@ function renderByMachine(root, admitted) {
     const aliased = name !== host.host;
     const detailsId = 'host-details-' + host.host.replace(/[^a-zA-Z0-9_-]/g, '_');
     const card = h('button', { type: 'button', class: 'rail-card', 'aria-expanded': String(expanded),
-      'aria-controls': detailsId, 'data-host': host.host, 'aria-haspopup': 'menu',
+      'aria-controls': detailsId, 'data-host': host.host, 'data-focus': 'host:' + host.host, 'aria-haspopup': 'menu',
       'data-tip': aliased ? `${name} (${host.host}). Right-click to rename.` : `${host.host}. Right-click to rename.`,
       onclick: () => { toggleIn(S.view.expandedMachineIds, host.host); renderAgents(); },
       oncontextmenu: (ev) => openHostMenu(ev, host),
       onkeydown: (ev) => {
         if (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10')) openHostMenu(ev, host);
       } },
-      h('span', { class: 'rail-title' }, h('span', { class: 'rail-name', text: aliased ? name : name.replace(/\.local$/, '') }),
+      h('span', { class: 'rail-title' }, rosterGrip(), h('span', { class: 'rail-name', text: aliased ? name : name.replace(/\.local$/, '') }),
         railChev(expanded)),
       h('span', { class: 'rail-sub', text: `${host.online_count} of ${agents.length} online` }),
       m.os ? h('span', { class: 'rail-sub', text: [m.os, m.arch].filter(Boolean).join(' ') }) : null,
@@ -4383,7 +4532,7 @@ function renderByMachine(root, admitted) {
     }
     const hScope = 'host:' + host.host;
     const hShort = aliased ? name : name.replace(/\.local$/, '');
-    root.append(railGroup(card, agents, details, host.online_count === 0, {
+    const hGroup = railGroup(card, agents, details, host.online_count === 0, {
       page: S.agentPages.groups[hScope] || 1,
       scope: hScope,
       label: `${hShort} agent pages`,
@@ -4393,7 +4542,10 @@ function renderByMachine(root, admitted) {
         renderAgents();
         focusListPager($('roster-groups')?.querySelector(`[data-pager-scope="${CSS.escape(hScope)}"]`), dir, liveControl($('roster-groups')));
       },
-    }));
+    });
+    hGroup.setAttribute('data-reorder-scope', 'host');
+    hGroup.setAttribute('data-reorder-key', host.host);
+    root.append(hGroup);
   }
   if (pagedHosts.pages > 1) {
     root.append(h('div', { 'data-pager-scope': 'hosts' },
@@ -4536,28 +4688,31 @@ function renderByProvider(root, admitted) {
   const pools = S.board.pools || [];
   const byProvider = new Map();
   const ensure = (key) => {
-    const k = MOD.brand ? MOD.brand.key(key) : String(key || 'other').toLowerCase();
+    const k = providerKey(key);
     if (!byProvider.has(k)) byProvider.set(k, { pools: [], unpooled: [] });
     return byProvider.get(k);
   };
   pools.forEach((p) => ensure(p.provider).pools.push(p));
   admitted.filter((a) => !a.pool).forEach((a) => ensure(a.presence && a.presence.provider).unpooled.push(a));
   const collapsed = S.view.expandedProviderIds;   // stores collapsed provider keys
-  for (const [key, group] of Array.from(byProvider.entries()).sort((x, y) => x[0].localeCompare(y[0]))) {
+  for (const [key, group] of B.sortWithOrder(Array.from(byProvider.entries()), currentRosterOrder().providers,
+    (e) => e[0], (x, y) => x[0].localeCompare(y[0]))) {
     const isCollapsed = collapsed.includes(key);
-    const agentsIn = (pool) => attentionSort(admitted.filter((a) => a.pool && a.pool.id === pool.id));
+    const agentsIn = (pool) => stableAgents(admitted.filter((a) => a.pool && a.pool.id === pool.id));
+    const orderedPools = stablePools(key, group.pools);
     const activeCount = admitted.filter((a) => (a.pool ? group.pools.some((p) => p.id === a.pool.id) : group.unpooled.includes(a))
       && a.presence.online).length;
-    const section = h('section', { class: 'provider-section', 'data-provider': key },
-      h('button', { type: 'button', class: 'provider-head quiet', 'aria-expanded': String(!isCollapsed),
+    const section = h('section', { class: 'provider-section', 'data-provider': key,
+      'data-reorder-scope': 'provider', 'data-reorder-key': key },
+      h('button', { type: 'button', class: 'provider-head quiet', 'data-focus': 'provider:' + key, 'aria-expanded': String(!isCollapsed),
         onclick: () => { toggleIn(S.view.expandedProviderIds, key); renderAgents(); } },
-        h('span', { class: 'ph-name' }, prov(key, 18), providerName(key)),
+        h('span', { class: 'ph-name' }, rosterGrip(), prov(key, 18), providerName(key)),
         isCollapsed && group.pools.some(p => B.quotaLowInfo(p)?.remaining < 10)
           ? h('span', { class: 'pill bad', text: 'Quota low' }) : null,
         h('span', { class: 'muted tnum', text: B.providerPoolCountText(group.pools, activeCount) })));
     if (!isCollapsed) {
-      const poolItems = group.pools.map((pool) => ({ kind: 'pool', pool }));
-      if (group.unpooled.length) poolItems.push({ kind: 'unpooled', agents: attentionSort(group.unpooled) });
+      const poolItems = orderedPools.map((pool) => ({ kind: 'pool', pool }));
+      if (group.unpooled.length) poolItems.push({ kind: 'unpooled', agents: stableAgents(group.unpooled) });
       const pagedPools = B.paginate(poolItems, S.agentPages.pools[key] || 1, B.LIST_PAGE_SIZE);
       S.agentPages.pools[key] = pagedPools.page;
       for (const item of pagedPools.items) {
@@ -4790,7 +4945,7 @@ function poolGroup(pool, agents) {
     'data-pool-id': pool.id, 'data-focus': 'pool-' + pool.id, 'data-tip': tipParts.filter(Boolean)
       .filter((v, i, arr) => arr.findIndex((x) => norm(x) === norm(v)) === i).join(', '),
     onclick: () => { toggleIn(S.view.expandedPoolIds, pool.id); renderAgents(); } },
-    h('span', { class: 'rail-title' }, h('span', { class: 'rail-name', text: displayName }),
+    h('span', { class: 'rail-title' }, rosterGrip(), h('span', { class: 'rail-name', text: displayName }),
       railChev(expanded)),
     runtimeSub ? h('span', { class: 'rail-sub', text: runtimeSub }) : null,
     local ? h('span', { class: 'pill ok local-badge', text: 'Local · Unlimited' })
@@ -4843,6 +4998,9 @@ function poolGroup(pool, agents) {
       focusListPager($('roster-groups')?.querySelector(`[data-pager-scope="${CSS.escape(pScope)}"]`), dir, liveControl($('roster-groups')));
     },
   });
+  rail.setAttribute('data-reorder-scope', 'pool');
+  rail.setAttribute('data-reorder-provider', providerKey(pool.provider));
+  rail.setAttribute('data-reorder-key', String(pool.id));
   if (S.poolJump && S.poolJump.id === pool.id && Date.now() < S.poolJump.started + JUMP_MS) {
     rail.classList.add('is-jump-target');
     rail.style.animationDelay = (S.poolJump.started - Date.now()) + 'ms';
@@ -4893,8 +5051,11 @@ function showQuotaPool(pool) {
   S.poolJump = jump;
   S.view.agentGroupMode = 'provider';
   if (!S.view.expandedPoolIds.includes(pool.id)) S.view.expandedPoolIds.push(pool.id);
-  const key = MOD.brand ? MOD.brand.key(pool.provider) : String(pool.provider).toLowerCase();
+  const key = providerKey(pool.provider);
   S.view.expandedProviderIds = S.view.expandedProviderIds.filter(k => k !== key);
+  const provPools = stablePools(key, (S.board?.pools || []).filter((p) => providerKey(p.provider) === key));
+  const poolIdx = provPools.findIndex((p) => p.id === pool.id);
+  if (poolIdx >= 0) S.agentPages.pools[key] = B.pageForIndex(poolIdx, B.LIST_PAGE_SIZE);
   saveView(); renderAgents();
   if (!mqDesktop.matches) setTab('agents');
   const card = document.querySelector('.pool-card[data-pool-id="' + pool.id + '"]');
@@ -5002,6 +5163,10 @@ function mentionNeeds() {
 
 function renderNeeds() {
   const guest = isGuest();
+  if (!guest && S.rosterDrag && S.rosterDrag.active) {
+    S.rosterRenderPending = true;
+    return;
+  }
   const box = $(guest ? 'guest-needs' : 'needs');
   if (!box) return;
   const ae = document.activeElement;
@@ -5150,9 +5315,25 @@ function renderNeeds() {
 function renderAgents() {
   if (isGuest()) return;
   if (!S.board) return;
+  if (S.rosterDrag && S.rosterDrag.active) {
+    S.rosterRenderPending = true;
+    return;
+  }
+  S.rosterRenderPending = false;
   const agents = S.board.agents || [];
   const admitted = agents.filter((a) => a.status === 'admitted');
   $('agents-count').textContent = `${admitted.filter((a) => a.presence.online).length}/${admitted.length} online`;
+  const resetHidden = !B.hasCustomRosterOrder(currentRosterOrder());
+  if ($('roster-reset-order').hidden !== resetHidden) $('roster-reset-order').hidden = resetHidden;
+  if (!admitted.length && S.rosterReorderMode) S.rosterReorderMode = false;
+  const rb = $('roster-reorder-toggle');
+  const rbHidden = !admitted.length;
+  if (rb.hidden !== rbHidden) rb.hidden = rbHidden;
+  const rbPressed = String(!!S.rosterReorderMode);
+  if (rb.getAttribute('aria-pressed') !== rbPressed) rb.setAttribute('aria-pressed', rbPressed);
+  const rbLabel = S.rosterReorderMode ? 'Done' : 'Reorder';
+  if (rb.textContent !== rbLabel) rb.textContent = rbLabel;
+  $('pane-agents').classList.toggle('is-reorder-mode', !!S.rosterReorderMode && admitted.length > 0 && mqTouchReorder.matches);
   document.querySelectorAll('.seg-btn[data-group]').forEach((b) => {     // the grouping control only
     const on = b.dataset.group === S.view.agentGroupMode;
     b.setAttribute('aria-checked', String(on));
@@ -5162,17 +5343,20 @@ function renderAgents() {
   S.needs = computeNeeds();
   notifyNeeds(S.needs);
   const roster = $('roster');
-  let focusKey = null;
+  let focusKey = S.pendingRosterFocusKey || null;
+  S.pendingRosterFocusKey = null;
   let pagerScope = null;
   let pagerDir = null;
   B.preserveScroll(roster, () => {
     renderNeeds();
     // A re-render (an event, a refresh) keeps keyboard focus on the same control (data-focus key).
-    const ae = document.activeElement;
-    focusKey = ae && roster.contains(ae) && ae.dataset ? ae.dataset.focus : null;
-    if (!focusKey && ae && roster.contains(ae)) {
-      pagerScope = ae.closest('[data-pager-scope]')?.dataset.pagerScope || null;
-      pagerDir = pagerScope ? ae.dataset.pagerDir : null;
+    if (!focusKey) {
+      const ae = document.activeElement;
+      focusKey = ae && roster.contains(ae) && ae.dataset ? ae.dataset.focus : null;
+      if (!focusKey && ae && roster.contains(ae)) {
+        pagerScope = ae.closest('[data-pager-scope]')?.dataset.pagerScope || null;
+        pagerDir = pagerScope ? ae.dataset.pagerDir : null;
+      }
     }
     const frag = document.createDocumentFragment();
     if (!agents.length) {
@@ -5180,7 +5364,7 @@ function renderAgents() {
     } else {
       if (S.view.agentGroupMode === 'provider') renderByProvider(frag, admitted);
       else renderByMachine(frag, admitted);
-      const revoked = agents.filter((a) => a.status !== 'admitted');
+      const revoked = stableAgents(agents.filter((a) => a.status !== 'admitted'), true);
       if (revoked.length) {
         const open = S.view.revokedExpanded;
         const pagedRev = B.paginate(revoked, S.agentPages.revoked || 1, B.LIST_PAGE_SIZE);
@@ -5215,6 +5399,7 @@ function renderAgents() {
 }
 
 document.querySelectorAll('.seg-btn[data-group]').forEach((b) => b.addEventListener('click', () => {
+  if (rosterReorderUI) rosterReorderUI.cancelDrag();
   S.view.agentGroupMode = b.dataset.group;
   saveView();
   renderAgents();
@@ -5222,11 +5407,80 @@ document.querySelectorAll('.seg-btn[data-group]').forEach((b) => b.addEventListe
 document.querySelector('.seg-btn[data-group]').parentElement.addEventListener('keydown', (ev) => {
   if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(ev.key)) return;
   ev.preventDefault();
+  if (rosterReorderUI) rosterReorderUI.cancelDrag();
   S.view.agentGroupMode = S.view.agentGroupMode === 'machine' ? 'provider' : 'machine';
   saveView();
   renderAgents();
   document.querySelector(`.seg-btn[data-group="${S.view.agentGroupMode}"]`).focus();
 });
+{
+  const rbt = $('roster-reorder-toggle');
+  let rtTap = null, rtTouchAt = 0;
+  rbt.addEventListener('pointerdown', (ev) => {
+    if (ev.pointerType !== 'mouse' && ev.isPrimary !== false) rtTap = { id: ev.pointerId, x: ev.clientX, y: ev.clientY };
+  });
+  rbt.addEventListener('pointercancel', () => { rtTap = null; });
+  rbt.addEventListener('pointerup', (ev) => {
+    if (!rtTap || ev.pointerId !== rtTap.id) return;
+    const ok = Math.hypot(ev.clientX - rtTap.x, ev.clientY - rtTap.y) < 12;
+    rtTap = null;
+    if (ok) { rtTouchAt = Date.now(); setRosterReorderMode(!S.rosterReorderMode); }
+  });
+  rbt.onclick = (ev) => {
+    if (ev.detail !== 0 && Date.now() - rtTouchAt < 400) return;
+    setRosterReorderMode(!S.rosterReorderMode);
+  };
+}
+$('roster-reset-order').onclick = () => ensureRosterReorder().then((u) => u?.resetOrder()).catch(() => {});
+{
+  let ac = null;
+  const rg = $('roster-groups'), rb = $('roster');
+  const onClick = (ev) => {
+    if (rosterReorderUI) { rg.removeEventListener('click', onClick, true); return; }
+    if (ev.target?.closest?.('.roster-grip')) { ev.preventDefault(); ev.stopPropagation(); return; }
+    if (S.rosterReorderMode && !ev.target?.closest?.('.list-pager, .quiet-disclosure') &&
+        ev.target?.closest?.('.agent-main, .agent-work, .rail-card[data-host], .rail-card.pool-card, .provider-head')) {
+      ev.preventDefault(); ev.stopPropagation();
+    }
+  };
+  const onCtx = (ev) => {
+    if (rosterReorderUI) { rg.removeEventListener('contextmenu', onCtx, true); return; }
+    if (S.rosterReorderMode) { ev.preventDefault(); ev.stopPropagation(); }
+  };
+  rg?.addEventListener('click', onClick, true);
+  rg?.addEventListener('contextmenu', onCtx, true);
+  const onDown = (ev) => {
+    if (rosterReorderUI) { rg.removeEventListener('pointerdown', onDown, true); return; }
+    if (isGuest() || (ev.pointerType === 'mouse' && ev.button !== 0) || ev.isPrimary === false) return;
+    const g = ev.target?.closest?.('.roster-grip');
+    if ((ev.pointerType && ev.pointerType !== 'mouse') ? !g : !ev.target?.closest?.('[data-reorder-scope]')) return;
+    if (g && ev.pointerType !== 'mouse') try { g.setPointerCapture(ev.pointerId); } catch (_e) {}
+    if (ac) ac.abort();
+    const cur = ac = new AbortController(), opt = { capture: true, signal: cur.signal };
+    const buf = { pointerId: ev.pointerId, pointerType: ev.pointerType || 'mouse', target: ev.target, startY: ev.clientY, lastY: ev.clientY };
+    const mv = (e) => { if (e.pointerId === buf.pointerId) buf.lastY = e.clientY; };
+    const up = (e) => { if (e.pointerId === buf.pointerId) { buf.lastY = e.clientY; buf.released = true; cur.abort(); } };
+    const cn = (e) => { if (!e.pointerId || e.pointerId === buf.pointerId) { buf.cancelled = true; cur.abort(); } };
+    window.addEventListener('pointermove', mv, opt); window.addEventListener('pointerup', up, opt);
+    window.addEventListener('pointercancel', cn, opt); window.addEventListener('blur', cn, opt);
+    document.addEventListener('touchstart', (e) => { if (e.touches?.length > 1) { buf.cancelled = true; cur.abort(); } }, { capture: true, passive: true, signal: cur.signal });
+    ensureRosterReorder().then((u) => {
+      cur.abort(); if (ac === cur) ac = null;
+      if (u) { rg.removeEventListener('pointerdown', onDown, true); if (!buf.cancelled) u.adoptPointer(buf); }
+    }).catch(() => { buf.cancelled = true; cur.abort(); if (ac === cur) ac = null; });
+  };
+  const onKey = (ev) => {
+    if (rosterReorderUI) { rb.removeEventListener('keydown', onKey, true); return; }
+    if (!isGuest() && ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) {
+      const fk = ev.target?.dataset?.focus || ev.target?.closest?.('[data-reorder-scope]')?.querySelector('[data-focus]')?.dataset?.focus;
+      if (!fk) return;
+      ev.preventDefault(); ev.stopPropagation();
+      ensureRosterReorder().then((u) => { if (u) { rb.removeEventListener('keydown', onKey, true); u.keyboardReorder(ev.key, fk); } }).catch(() => {});
+    }
+  };
+  rg?.addEventListener('pointerdown', onDown, true);
+  rb?.addEventListener('keydown', onKey, true);
+}
 
 async function revoke(a) {
   if (!window.confirm(`Revoke ${a.display_name}? Its waiting messages will fail.`)) return;
@@ -12998,7 +13252,7 @@ function renderSenate(passive = false) {
   const storage = board.server_storage || storageSnapshot?.data || null;
   const signature = JSON.stringify([viewer(), board.owner, board.agents, board.consul, board.consuls, board.senators,
     board.senate_invites, board.role_badges, board.charter_revisions, board.charter_counts,
-    board.charter_migration_notice, board.invites, board.pools, storage,
+    board.charter_migration_notice, board.invites, board.pools, currentRosterOrder(), storage,
     S.view.senateTab, Math.floor(now() / 60)]);
   if (passive && paneRenderKeys.get(pane) === signature) {
     syncSenateNotebooks();
@@ -13962,7 +14216,7 @@ function openRecentTask(projectId, taskId) {
 function agentProviderKey(a) {
   const pool = a.pool && (S.board?.pools || []).find((p) => p.id === a.pool.id);
   const raw = (pool && pool.provider) || (a.pool && a.pool.provider) || (a.presence && a.presence.provider);
-  return MOD.brand ? MOD.brand.key(raw) : String(raw || 'other').toLowerCase();
+  return providerKey(raw);
 }
 
 function ensureAgentPageVisible(agentId) {
@@ -13972,7 +14226,7 @@ function ensureAgentPageVisible(agentId) {
   if (!target) return;
   const admitted = agents.filter((a) => a.status === 'admitted');
   if (target.status !== 'admitted') {
-    const revoked = agents.filter((a) => a.status !== 'admitted');
+    const revoked = stableAgents(agents.filter((a) => a.status !== 'admitted'), true);
     const idx = revoked.findIndex((a) => a.id === target.id);
     if (idx >= 0) S.agentPages.revoked = B.pageForIndex(idx, B.LIST_PAGE_SIZE);
     return;
@@ -13982,13 +14236,13 @@ function ensureAgentPageVisible(agentId) {
     if (S.view.expandedProviderIds && S.view.expandedProviderIds.includes(provKey)) {
       S.view.expandedProviderIds = S.view.expandedProviderIds.filter((k) => k !== provKey);
     }
-    const pools = (S.board.pools || []).filter((p) => (MOD.brand ? MOD.brand.key(p.provider) : String(p.provider || 'other').toLowerCase()) === provKey);
-    const unpooled = attentionSort(admitted.filter((a) => !a.pool && agentProviderKey(a) === provKey));
+    const pools = stablePools(provKey, (S.board.pools || []).filter((p) => providerKey(p.provider) === provKey));
+    const unpooled = stableAgents(admitted.filter((a) => !a.pool && agentProviderKey(a) === provKey));
     const items = pools.map((p) => ({ kind: 'pool', p })).concat(unpooled.length ? [{ kind: 'unpooled' }] : []);
     if (target.pool) {
       const poolIdx = items.findIndex((x) => x.kind === 'pool' && x.p.id === target.pool.id);
       if (poolIdx >= 0) S.agentPages.pools[provKey] = B.pageForIndex(poolIdx, B.LIST_PAGE_SIZE);
-      const inPool = attentionSort(admitted.filter((a) => a.pool && a.pool.id === target.pool.id));
+      const inPool = stableAgents(admitted.filter((a) => a.pool && a.pool.id === target.pool.id));
       const aIdx = inPool.findIndex((a) => a.id === target.id);
       if (aIdx >= 0) S.agentPages.groups['pool:' + target.pool.id] = B.pageForIndex(aIdx, B.LIST_PAGE_SIZE);
     } else {
@@ -13999,16 +14253,15 @@ function ensureAgentPageVisible(agentId) {
     }
     return;
   }
-  const hosts = (S.board.hosts || []).slice().sort((x, y) =>
-    (y.online_count > 0) - (x.online_count > 0) || String(x.display_name || x.host).localeCompare(String(y.display_name || y.host)));
+  const hosts = stableHosts(S.board.hosts || []);
   const placed = new Set();
   const hostItems = [];
   for (const host of hosts) {
-    const list = attentionSort(host.agent_ids.map(agentById).filter((a) => a && a.status === 'admitted'));
+    const list = stableAgents(host.agent_ids.map(agentById).filter((a) => a && a.status === 'admitted'));
     list.forEach((a) => placed.add(a.id));
     hostItems.push({ key: 'host:' + host.host, list });
   }
-  const unknown = attentionSort(admitted.filter((a) => !placed.has(a.id)));
+  const unknown = stableAgents(admitted.filter((a) => !placed.has(a.id)));
   if (unknown.length) hostItems.push({ key: 'host:__unknown__', list: unknown });
   for (let hi = 0; hi < hostItems.length; hi++) {
     const ai = hostItems[hi].list.findIndex((a) => a.id === target.id);
@@ -14501,7 +14754,7 @@ function cancelChatTabDrag(rerender = true) {
 function updateChatTabDragLayout(drag) {
   const listEl = $('chat-tabs-list');
   if (!listEl || !drag.active) return;
-  const deltaX = (drag.lastX - drag.startX) + (listEl.scrollLeft - drag.startScrollLeft);
+  const deltaX = (drag.lastX - drag.startX) / (drag.scale || viewportScale()) + (listEl.scrollLeft - drag.startScrollLeft);
   const clamped = Math.max(drag.minDelta, Math.min(drag.maxDelta, deltaX));
   drag.li.style.transform = `translate3d(${clamped}px, 0, 0)`;
   const dragLeft = drag.origLeft + clamped;
@@ -14573,9 +14826,11 @@ function onChatTabDragMove(ev) {
     const origIdx = nodes.indexOf(drag.li);
     if (origIdx === -1 || nodes.length < 2) { cancelChatTabDrag(false); return; }
     const scrollLeft = listEl.scrollLeft;
+    const sc = viewportScale();
+    drag.scale = sc;
     drag.items = nodes.map((el) => {
       const r = el.getBoundingClientRect();
-      return { el, key: el.dataset.tabKey, left: r.left + scrollLeft, width: r.width };
+      return { el, key: el.dataset.tabKey, left: r.left / sc + scrollLeft, width: r.width / sc };
     });
     const gap = drag.items.length > 1 ? Math.max(0, drag.items[1].left - (drag.items[0].left + drag.items[0].width)) : 4;
     drag.origIdx = origIdx;
@@ -15042,7 +15297,7 @@ document.addEventListener('keydown', (ev) => {
     return;
   }
   if (anyDialogOpen()) return;
-  if (ev.altKey && (key === 'ArrowUp' || key === 'ArrowDown')) {
+  if (ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey && (key === 'ArrowUp' || key === 'ArrowDown')) {
     ev.preventDefault();
     stepConversation(key === 'ArrowUp' ? -1 : 1);
     return;
@@ -15451,6 +15706,7 @@ if (typeof document !== 'undefined') {
       return;
     }
     if (ev.pointerType !== 'touch' || !ev.isPrimary) return;
+    if (ev.target && ev.target.closest && ev.target.closest('.roster-grip, #pane-agents.is-reorder-mode')) return;
     const p = {
       pointerType: 'touch',
       isPrimary: true,

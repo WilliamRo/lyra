@@ -269,7 +269,7 @@
     const keep = ae && $('senate-control').contains(ae) && ae.closest('.control-row')
       ? ae.closest('.control-row').dataset.agentId : null;
     const box = clear($('senate-control'));
-    const agents = attentionSort((S.board.agents || []).filter((a) => a.status === 'admitted'));
+    const agents = stableAgents((S.board.agents || []).filter((a) => a.status === 'admitted'));
     if (!agents.length) {
       S.controlPage = 1;
       renderPagerSlot('senate-control-pager', 1, 1, 0, B.LIST_PAGE_SIZE, 'Agent control pages', () => {});
@@ -467,14 +467,16 @@
     if (!POP.open || !POP.anchor) return;
     const el = popEl(POP.open);
     const host = $('senate-title').closest('section');
+    const sc = typeof viewportScale === 'function' ? viewportScale() : 1;
     const hr = host.getBoundingClientRect(), ar = POP.anchor.getBoundingClientRect();
-    const narrow = hr.width < 560;
+    const hostW = hr.width / sc;
+    const narrow = hostW < 560;
     el.style.right = narrow ? '8px' : '';                   // CSSOM, never a style attribute string (CSP)
     const width = el.offsetWidth;
-    let left = narrow ? 8 : ar.left + ar.width / 2 - width / 2 - hr.left;
-    left = Math.max(8, Math.min(left, hr.width - width - 8));
+    let left = narrow ? 8 : (ar.left - hr.left) / sc + (ar.width / sc) / 2 - width / 2;
+    left = Math.max(8, Math.min(left, hostW - width - 8));
     el.style.left = `${Math.round(left)}px`;
-    el.style.top = `${Math.round(ar.bottom - hr.top + 8)}px`;
+    el.style.top = `${Math.round((ar.bottom - hr.top) / sc + 8)}px`;
   }
 
   function openPop(kind, anchor) {
@@ -1400,6 +1402,7 @@
   root.LyraSenate = {
     init,
     renderBody,
+    renderControl,
     renderRoleBadges,
     isPopoverOpen: () => !!POP.open,
     resetSession,

@@ -799,6 +799,11 @@ def h_host_alias(ctx, host):
   return ctx.app.set_host_alias(unquote(host), ctx.body().get('display_name'))
 
 
+@route('PUT', r'/api/v1/admin/roster-order', ADMIN)
+def h_roster_order(ctx):
+  return ctx.app.set_roster_order(ctx.body())
+
+
 @route('GET', r'/api/v1/admin/storage', ADMIN)
 def h_storage(ctx):
   return {'storage': ctx.app.storage_view()}

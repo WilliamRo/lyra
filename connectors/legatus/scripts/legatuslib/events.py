@@ -22,7 +22,7 @@ except ImportError:  # Windows has no Unix account database.
 TAG_REDACTION = '<redacted>'
 NO_TEXT = 'The turn produced no text.'
 NO_REPLY = '<no-reply>'
-_NO_REPLY_STANDALONE_RE = re.compile(r'^\s*(?:<no-reply>|no_reply)\s*$', re.IGNORECASE)
+_NO_REPLY_STANDALONE_RE = re.compile(r'^\s*(?:<no-reply>|no_reply|no-reply)\s*$', re.IGNORECASE)
 STEP_END = 'Ended after a tool step, without a final answer.'
 CANCEL_REPLIES = {
   'interrupt': 'Stopped on request.',

@@ -480,6 +480,108 @@ class UnitTests(Isolated, unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "control.sock"):
                 host.request(self.state, "stop")
 
+    def test_synced_workspace_keeps_local_state_and_root_boundaries(self):
+        dropbox_ws = self.root / "Dropbox" / "hub"
+        dropbox_ws.mkdir(parents=True)
+        cloud_ws = self.root / "CloudStorage" / "SyncDrive" / "hub"
+        cloud_ws.mkdir(parents=True)
+        sync_root = self.root / "SyncDrive"
+        sync_ws = sync_root / "hub"
+        sync_ws.mkdir(parents=True)
+        outside_ws = self.root / "Dropbox" / "outside"
+        outside_ws.mkdir(parents=True)
+        ws_file = self.root / "Dropbox" / "not-a-dir.txt"
+        ws_file.write_text("x", encoding="utf-8")
+        claude_profile = config.private_directory(self.root / "claude-profile")
+
+        providers = {
+            "acp": {"kind": "acp", "command": [sys.executable, "-B", str(SCRIPTS / "fake_acp_agent.py")]},
+            "codex": {"kind": "codex", "command": [sys.executable, "app-server"]},
+            "claude": {"kind": "claude", "command": [sys.executable], "profile_dir": str(claude_profile)},
+            "openai_local": {"kind": "openai_local", "base_url": "http://127.0.0.1:18080/v1"},
+        }
+        with patch.dict(os.environ, {"OneDrive": str(sync_root)}):
+            for ws in (dropbox_ws, cloud_ws, sync_ws):
+                self.assertEqual(config.workspace_path(ws), ws.resolve())
+            for kind, prov in providers.items():
+                for ws in (dropbox_ws, cloud_ws, sync_ws):
+                    doc = {
+                        "server": self.definition["server"],
+                        "providers": {kind: prov},
+                        "workspaces": [str(ws.parent)],
+                        "sessions": [{"handle": f"{kind}-sync", "provider": kind, "workspace": str(ws)}],
+                    }
+                    self.definition = doc
+                    self.save_config()
+                    state, rows = config.load()
+                    self.assertEqual(state, self.state)
+                    self.assertEqual(rows[f"{kind}-sync"]["workspace"], ws.resolve())
+                    bad_shared = json.loads(json.dumps(doc))
+                    bad_shared["sessions"][0]["shared_workspace"] = True
+                    with self.assertRaisesRegex(ValueError, "shared_workspace"):
+                        config.validate(bad_shared)
+
+            outside_doc = {
+                "server": self.definition["server"],
+                "providers": {"acp": providers["acp"]},
+                "workspaces": [str(dropbox_ws)],
+                "sessions": [{"handle": "acp-sync", "provider": "acp", "workspace": str(outside_ws)}],
+            }
+            with self.assertRaisesRegex(ValueError, "outside"):
+                config.validate(outside_doc)
+
+            parent_root_doc = json.loads(json.dumps(outside_doc))
+            parent_root_doc["workspaces"] = [str(dropbox_ws.parent)]
+            parent_root_doc["sessions"][0]["workspace"] = str(ws_file)
+            with self.assertRaisesRegex(ValueError, "outside"):
+                config.validate(parent_root_doc)
+
+            parent_root_doc["sessions"][0]["workspace"] = str(dropbox_ws / "missing")
+            with self.assertRaises(FileNotFoundError):
+                config.validate(parent_root_doc)
+
+    def test_synced_state_settings_and_profiles_remain_refused(self):
+        dropbox_dir = self.root / "Dropbox"
+        dropbox_dir.mkdir(parents=True)
+        cloud_dir = self.root / "CloudStorage" / "SyncDrive"
+        cloud_dir.mkdir(parents=True)
+        sync_root = self.root / "SyncDrive"
+        sync_sub = sync_root / "sub"
+        sync_sub.mkdir(parents=True)
+
+        with patch.dict(os.environ, {"OneDrive": str(sync_root)}):
+            for synced in (dropbox_dir, cloud_dir, sync_sub):
+                with patch.dict(os.environ, {"LYRA_LEGATUS_STATE_DIR": str(synced / "state")}):
+                    with self.assertRaisesRegex(ValueError, "synced"):
+                        config.state_dir()
+                with patch.dict(os.environ, {"LYRA_LEGATUS_CONFIG": str(synced / "host.json")}):
+                    with self.assertRaisesRegex(ValueError, "synced"):
+                        config.config_path()
+                prof_doc = json.loads(json.dumps(self.definition))
+                prof_doc["providers"]["agy"]["profile_dir"] = str(synced / "profile")
+                with self.assertRaisesRegex(ValueError, "synced"):
+                    config.validate(prof_doc)
+                sess_prof_doc = json.loads(json.dumps(self.definition))
+                sess_prof_doc["sessions"][0]["profile_dir"] = str(synced / "session-profile")
+                with self.assertRaisesRegex(ValueError, "synced"):
+                    config.validate(sess_prof_doc)
+                for key in ("additional_dirs", "extra_dirs"):
+                    extra_doc = json.loads(json.dumps(self.definition))
+                    extra_doc["sessions"][0][key] = [str(synced / "extra")]
+                    with self.assertRaisesRegex(ValueError, "synced"):
+                        config.validate(extra_doc)
+                perm_doc = json.loads(json.dumps(self.definition))
+                perm_doc["sessions"][0]["permissions"] = {"additionalDirectories": [str(synced / "extra")]}
+                with self.assertRaisesRegex(ValueError, "synced"):
+                    config.validate(perm_doc)
+
+            synced_home = dropbox_dir / "home"
+            synced_home.mkdir()
+            with patch.dict(os.environ, {"HOME": str(synced_home), "USERPROFILE": str(synced_home)}):
+                result = self.cli("add", "default-synced", check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("synced", result.stderr)
+
 
 class Loopback(Isolated, fixture.ServerCase):
     def setUp(self):

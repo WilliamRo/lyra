@@ -52,6 +52,7 @@ PROGRESS_TAG_RE = re.compile(r'[A-Za-z0-9._+-]{1,32}')
 FINAL_STATES = ('delivered', 'failed', 'cancelled')
 VIEW_BATCH = 400  # keys per IN (...) query, well under SQLite's parameter limit
 MENTION_RE = re.compile(r'(?<![A-Za-z0-9_.-])@([a-z0-9][a-z0-9_-]{0,31})')
+_NO_REPLY_SENTINEL_RE = re.compile(r'^\s*(?:<no-reply>|no_reply|no-reply)\s*$', re.IGNORECASE)
 
 
 QUESTION_FENCE = re.compile(r"^ {0,3}(`{3,}(?!`)|~{3,}(?!~))(?=[^`]*$)\s*([^\s`]*)")
@@ -228,6 +229,10 @@ def _outside_code_spans(text):
       yield text[start:token.start()]
       start = i = closers[token.start()]
   yield text[start:]
+
+
+def is_silent_sentinel(body):
+  return isinstance(body, str) and bool(_NO_REPLY_SENTINEL_RE.fullmatch(body))
 
 
 def _extract_mentions(body):
@@ -545,11 +550,16 @@ class MessagingMixin:
         client_sent_at=client_sent_at, conversation_id=conversation_id,
         steer_target_id=steer_target_id,
       )
+    return self._finish_send(res)
+
+  def _finish_send(self, res):
     self.events.notify()
     if not res['to_owner']:
       self.delivery_cv_notify()
     for pid in res.get('notify_steer_targets', ()):
       self._notify_control_waiters(pid)
+    if res.get('suppressed'):
+      return res
     return {'message': res['message'], 'duplicate': res['duplicate']}
 
   def admin_steer(self, owner, pid, data):
@@ -610,11 +620,12 @@ class MessagingMixin:
     now = now if now is not None else self.now()
     if True:
       orig = None
+      if reply_to_id is not None:
+        orig = c.execute('SELECT * FROM messages WHERE id=?', (reply_to_id,)).fetchone()
+        if not orig:
+          raise ApiError(404, 'no_message', 'unknown message')
       if conv is None:
-        if reply_to_id is not None:
-          orig = c.execute('SELECT * FROM messages WHERE id=?', (reply_to_id,)).fetchone()
-          if not orig:
-            raise ApiError(404, 'no_message', 'unknown message')
+        if orig is not None:
           if conversation_id is not None and orig['conversation_id'] != int(conversation_id):
             raise ApiError(422, 'bad_reply_target', 'reply_to_id does not belong to this conversation')
           conv = c.execute('SELECT * FROM conversations WHERE id=?',
@@ -664,6 +675,16 @@ class MessagingMixin:
 
       if sender['kind'] == 'owner' and conv['kind'] == 'agent_agent':
         raise ApiError(403, 'read_only', 'agent-to-agent conversations are read-only for the owner')
+
+      if sender['kind'] == 'agent' and not ids and is_silent_sentinel(body):
+        if orig is None:
+          raise ApiError(422, 'no_reply_sentinel_rejected',
+                         'Standalone NO_REPLY / <no-reply> sentinels cannot be posted as chat messages.')
+        if orig['sender_id'] != sender['id'] and self._insert_reaction(c, orig['id'], sender['id'], '👍', now):
+          self.events.append(c, 'reaction', message_id=orig['id'], conversation_id=conv['id'])
+        self._close_conversation_progress(c, sender['id'], conv['id'], comment_thread_id, now)
+        return {'message': None, 'duplicate': False, 'suppressed': True, 'silent_ack': True,
+                'reason': 'no_reply_sentinel', 'to_owner': True}
 
       notify_steer_targets = []
       steer_row_out = None
@@ -771,39 +792,7 @@ class MessagingMixin:
         if comment_thread_id is None:
           self._questions_on_insert(c, cur.lastrowid)       # Task #67: open, answer or supersede cards
         if sender['kind'] == 'agent':
-          active_dp = c.execute(
-            """SELECT dp.message_id FROM delivery_progress dp JOIN messages m ON m.id=dp.message_id
-               WHERE m.conversation_id=? AND m.comment_thread_id IS ? AND dp.recipient_id=? AND dp.phase!='done'""",
-            (conv['id'], comment_thread_id, sender['id']),
-          ).fetchall()
-          cmeta = self._comment_ev_meta(c, comment_thread_id)
-          for row in active_dp:
-            c.execute("UPDATE delivery_progress SET phase='done', updated_at=? WHERE message_id=? AND recipient_id=?",
-                      (now, row[0], sender['id']))
-            self.events.append(c, 'message_progress', id=row[0], message_id=row[0], conversation_id=conv['id'],
-                               recipient_id=sender['id'], phase='done', summary=None, bullets=None, updated_at=now,
-                               **cmeta)
-          active = c.execute(
-            """SELECT p.message_id FROM message_progress p JOIN messages m ON m.id=p.message_id
-               WHERE m.conversation_id=? AND m.comment_thread_id IS ? AND m.recipient_id=? AND p.phase!='done'
-                 AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id)""",
-            (conv['id'], comment_thread_id, sender['id']),
-          ).fetchall()
-          for row in active:
-            c.execute("UPDATE message_progress SET phase='done', updated_at=? WHERE message_id=?",
-                      (now, row[0]))
-            self.events.append(c, 'message_progress', id=row[0], message_id=row[0], conversation_id=conv['id'],
-                               recipient_id=sender['id'], phase='done', summary=None, bullets=None, updated_at=now,
-                               **cmeta)
-          c.execute(
-            "UPDATE owner_work_detail SET owner_progress_message_id=NULL, owner_progress_phase=NULL, "
-            "owner_progress_summary=NULL, owner_progress_bullets=NULL, owner_progress_updated_at=NULL "
-            "WHERE principal_id=? AND owner_progress_message_id IN ("
-            "  SELECT id FROM messages WHERE conversation_id=? AND comment_thread_id IS ?)",
-            (sender['id'], conv['id'], comment_thread_id),
-          )
-          self._close_running_steer(c, sender['id'], now, conversation_id=conv['id'],
-                                    comment_thread_id=comment_thread_id)
+          self._close_conversation_progress(c, sender['id'], conv['id'], comment_thread_id, now)
         if comment_thread_id is not None:
           c.execute('UPDATE comment_threads SET updated_at=?, dismissed_at=NULL, dismissed_by=NULL WHERE id=?',
                     (now, comment_thread_id))
@@ -893,24 +882,7 @@ class MessagingMixin:
         if not human_dm and comment_thread_id is None:
           self._questions_on_insert(c, cur.lastrowid)       # Task #67: open, answer or supersede cards
         if sender['kind'] == 'agent' and (reply_to_id is not None or to_owner):
-          active = c.execute("""SELECT p.message_id FROM message_progress p JOIN messages m
-              ON m.id=p.message_id WHERE m.conversation_id=? AND m.comment_thread_id IS ? AND m.recipient_id=? AND p.phase!='done'""",
-                             (conv['id'], comment_thread_id, sender['id'])).fetchall()
-          cmeta = self._comment_ev_meta(c, comment_thread_id)
-          for row in active:
-            c.execute("UPDATE message_progress SET phase='done', updated_at=? WHERE message_id=?", (now, row[0]))
-            self.events.append(c, 'message_progress', id=row[0], message_id=row[0], conversation_id=conv['id'],
-                               recipient_id=sender['id'], phase='done', summary=None, bullets=None, updated_at=now,
-                               **cmeta)
-          c.execute(
-            "UPDATE owner_work_detail SET owner_progress_message_id=NULL, owner_progress_phase=NULL, "
-            "owner_progress_summary=NULL, owner_progress_bullets=NULL, owner_progress_updated_at=NULL "
-            "WHERE principal_id=? AND owner_progress_message_id IN ("
-            "  SELECT id FROM messages WHERE conversation_id=? AND comment_thread_id IS ?)",
-            (sender['id'], conv['id'], comment_thread_id),
-          )
-          self._close_running_steer(c, sender['id'], now, conversation_id=conv['id'],
-                                    comment_thread_id=comment_thread_id)
+          self._close_conversation_progress(c, sender['id'], conv['id'], comment_thread_id, now)
         ev_extra = {'conversation_kind': 'human_dm', 'member_ids': [sender['id'], recipient['id']]} if human_dm else {'conversation_kind': conv['kind']}
         if comment_thread_id is not None:
           c.execute('UPDATE comment_threads SET updated_at=?, dismissed_at=NULL, dismissed_by=NULL WHERE id=?',
@@ -942,6 +914,41 @@ class MessagingMixin:
     return self.send(sender, None, body, mode=mode, client_msg_id=client_msg_id,
                      reply_to_id=int(message_id), attachment_ids=attachment_ids,
                      client_sent_at=client_sent_at)
+
+  def _close_conversation_progress(self, c, pid, conv_id, comment_thread_id, now):
+    active_dp = c.execute(
+      """SELECT dp.message_id FROM delivery_progress dp JOIN messages m ON m.id=dp.message_id
+         WHERE m.conversation_id=? AND m.comment_thread_id IS ? AND dp.recipient_id=? AND dp.phase!='done'""",
+      (conv_id, comment_thread_id, pid),
+    ).fetchall()
+    cmeta = self._comment_ev_meta(c, comment_thread_id)
+    for row in active_dp:
+      c.execute("UPDATE delivery_progress SET phase='done', updated_at=? WHERE message_id=? AND recipient_id=?",
+                (now, row[0], pid))
+      self.events.append(c, 'message_progress', id=row[0], message_id=row[0], conversation_id=conv_id,
+                         recipient_id=pid, phase='done', summary=None, bullets=None, updated_at=now,
+                         **cmeta)
+    active = c.execute(
+      """SELECT p.message_id FROM message_progress p JOIN messages m ON m.id=p.message_id
+         WHERE m.conversation_id=? AND m.comment_thread_id IS ? AND m.recipient_id=? AND p.phase!='done'
+           AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id)""",
+      (conv_id, comment_thread_id, pid),
+    ).fetchall()
+    for row in active:
+      c.execute("UPDATE message_progress SET phase='done', updated_at=? WHERE message_id=?",
+                (now, row[0]))
+      self.events.append(c, 'message_progress', id=row[0], message_id=row[0], conversation_id=conv_id,
+                         recipient_id=pid, phase='done', summary=None, bullets=None, updated_at=now,
+                         **cmeta)
+    c.execute(
+      "UPDATE owner_work_detail SET owner_progress_message_id=NULL, owner_progress_phase=NULL, "
+      "owner_progress_summary=NULL, owner_progress_bullets=NULL, owner_progress_updated_at=NULL "
+      "WHERE principal_id=? AND owner_progress_message_id IN ("
+      "  SELECT id FROM messages WHERE conversation_id=? AND comment_thread_id IS ?)",
+      (pid, conv_id, comment_thread_id),
+    )
+    self._close_running_steer(c, pid, now, conversation_id=conv_id,
+                              comment_thread_id=comment_thread_id)
 
   @staticmethod
   def _parse_progress_fields(summary, bullets):
@@ -1134,6 +1141,11 @@ class MessagingMixin:
 
   # --- reactions -----------------------------------------------------------
 
+  @staticmethod
+  def _insert_reaction(c, message_id, reactor_id, emoji, now):
+    return c.execute('INSERT OR IGNORE INTO reactions(message_id, reactor_id, emoji, created_at) '
+                     'VALUES (?, ?, ?, ?)', (message_id, reactor_id, emoji, now)).rowcount == 1
+
   def react(self, reactor, message_id, emoji, add=True):
     e = valid_emoji(emoji)
     if not e:
@@ -1159,8 +1171,7 @@ class MessagingMixin:
           raise ApiError(403, 'no_shared_scope', 'you no longer share a project or task with this person')
         ev_extra = {'conversation_kind': 'human_dm', 'member_ids': [reactor['id'], peer['id']]}
       if add:
-        c.execute('INSERT OR IGNORE INTO reactions(message_id, reactor_id, emoji, created_at) '
-                  'VALUES (?, ?, ?, ?)', (message_id, reactor['id'], e, self.now()))
+        self._insert_reaction(c, message_id, reactor['id'], e, self.now())
       else:
         c.execute('DELETE FROM reactions WHERE message_id=? AND reactor_id=? AND emoji=?',
                   (message_id, reactor['id'], e))

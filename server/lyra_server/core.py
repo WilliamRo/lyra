@@ -268,6 +268,7 @@ class Lyra(CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin
       projects = self.projects_view(board_agents={a['id']: a['current_work'] for a in agents})
       pools = [pool for provider in self.usage_view(include_account_label=False) for pool in provider['pools']]
       comment_needs = self.owner_comment_needs(self.db.conn, owner['id']) if owner else []
+      roster_order = self.roster_order_view(self.db.conn)
       last_event_id = self.events.latest_id()
     hosts = self._hosts_view(agents, aliases)
     return {
@@ -282,6 +283,7 @@ class Lyra(CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin
       'senate_invites': [i for i in all_invites if i.get('issued_by') and i['issued_by']['kind'] == 'agent'],
       'pools': pools,
       'comment_needs': comment_needs,
+      'roster_order': roster_order,
       'server_storage': self.storage_view() if include_storage else None,
       'settings': {'question_legacy_cutoff_id': self.settings.question_legacy_cutoff_id,
                    'max_attachment_bytes': self.settings.max_attachment_bytes,

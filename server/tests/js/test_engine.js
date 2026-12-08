@@ -3316,4 +3316,232 @@
     assert.eq(exportSvg.indexOf('var(--'), -1);
     assert.eq(exportSvg.indexOf('light-dark('), -1);
   });
+
+  // ---------------------------------------------------------------------------
+  // Task #213: rosterOrder store sanitization & board ordering/commit helpers
+  // ---------------------------------------------------------------------------
+
+  test('store: rosterOrder sanitizeView soft retention, dedup, bounds and prototype guard', function () {
+    assert.deep(S.sanitizeView({}).rosterOrder, { version: 1, agents: [], hosts: [], providers: [], pools: {} });
+
+    var longHost = new Array(131).join('h');
+    var longProv = new Array(67).join('p');
+    var poolsRaw = JSON.parse('{"OpenAI":[11,0,11,12],"__proto__":[99],"constructor":[88],"prototype":[77],"empty":[],"anthropic":["bad",-5,21]}');
+    var rawPayload = {
+      rosterOrder: {
+        version: 1,
+        agents: [3, 0, -1, 3, '9', 5],
+        hosts: ['mac1', '', 'mac1', 'bad\x01', longHost, '__unknown__', 'mac2'],
+        providers: ['OpenAI', '', 'bad\x07', longProv, 'anthropic', 'openai'],
+        pools: poolsRaw,
+      },
+    };
+    var v = S.sanitizeView(rawPayload, { agentIds: [3], hostNames: ['mac1'], providers: ['openai'] });
+    assert.deep(v.rosterOrder.agents, [3, 5], 'soft retention keeps absent agent 5');
+    assert.deep(v.rosterOrder.hosts, ['mac1', 'mac2'], 'soft retention keeps absent host and drops __unknown__/control/overlong');
+    assert.deep(v.rosterOrder.providers, ['openai', 'anthropic'], 'lowercases, dedups and soft-retains providers');
+    assert.deep(Object.keys(v.rosterOrder.pools).sort(), ['anthropic', 'openai']);
+    assert.deep(v.rosterOrder.pools.openai, [11, 12]);
+    assert.deep(v.rosterOrder.pools.anthropic, [21]);
+    assert.eq(Object.prototype.hasOwnProperty.call(v.rosterOrder.pools, '__proto__'), false);
+    assert.eq(Object.prototype.hasOwnProperty.call(v.rosterOrder.pools, 'constructor'), false);
+    assert.eq(Object.prototype.hasOwnProperty.call(v.rosterOrder.pools, 'prototype'), false);
+
+    // Bounds enforcement (agents <= 500, hosts <= 500, providers <= 500, pools keys <= 100, pool lists <= 500)
+    var manyAgents = [];
+    var manyHosts = [];
+    var manyProvs = [];
+    var manyPools = {};
+    for (var i = 1; i <= 525; i++) {
+      manyAgents.push(i);
+      manyHosts.push('host-' + i);
+      manyProvs.push('prov-' + i);
+    }
+    for (var j = 1; j <= 115; j++) manyPools['prov-' + j] = manyAgents.slice();
+    var bounded = S.sanitizeRosterOrder({ version: 1, agents: manyAgents, hosts: manyHosts, providers: manyProvs, pools: manyPools });
+    assert.eq(bounded.agents.length, 500);
+    assert.eq(bounded.hosts.length, 500);
+    assert.eq(bounded.providers.length, 500);
+    assert.eq(Object.keys(bounded.pools).length, 100);
+    assert.eq(bounded.pools['prov-1'].length, 500);
+
+    var mem = S.create(S.memoryStorage());
+    var saved = mem.view.patch({ rosterOrder: v.rosterOrder });
+    assert.deep(saved.rosterOrder, v.rosterOrder);
+    assert.deep(mem.view.load({ agentIds: [] }).rosterOrder, v.rosterOrder);
+  });
+
+  test('board: sortWithOrder deterministic fallback across agents, hosts and pools', function () {
+    assert.eq(LB.ROSTER_ORDER_MAX, 500);
+    assert.eq(LB.hasCustomRosterOrder({ version: 1, agents: [], hosts: [], providers: [], pools: {} }), false);
+    assert.eq(LB.hasCustomRosterOrder({ version: 1, agents: [2], hosts: [], providers: [], pools: {} }), true);
+    assert.eq(
+      LB.isSameRosterOrder(
+        { version: 1, agents: [2, 1], hosts: ['b'], providers: ['openai'], pools: { openai: [5] } },
+        { version: 1, agents: [2, 1], hosts: ['b'], providers: ['openai'], pools: { openai: [5] } }
+      ),
+      true
+    );
+    assert.eq(
+      LB.isSameRosterOrder(
+        { version: 1, agents: [2, 1], hosts: [], providers: [], pools: {} },
+        { version: 1, agents: [1, 2], hosts: [], providers: [], pools: {} }
+      ),
+      false
+    );
+
+    // Offline/online status flips never change fallback agent order
+    var a1 = { id: 1, handle: 'alpha', display_name: 'Alpha', online: false, status: 'offline' };
+    var a2 = { id: 2, handle: 'beta', display_name: 'Beta', online: true, status: 'busy' };
+    var a3 = { id: 3, handle: 'gamma', display_name: 'Gamma', online: true, status: 'online' };
+    var flipped = [
+      Object.assign({}, a3, { online: false }),
+      Object.assign({}, a1, { online: true }),
+      Object.assign({}, a2, { online: false }),
+    ];
+    var ordered1 = LB.sortWithOrder([a3, a1, a2], [], function (a) { return a.id; }, LB.compareAgentFallback);
+    var ordered2 = LB.sortWithOrder(flipped, [], function (a) { return a.id; }, LB.compareAgentFallback);
+    assert.deep(ordered1.map(function (a) { return a.id; }), [1, 2, 3]);
+    assert.deep(ordered2.map(function (a) { return a.id; }), [1, 2, 3]);
+
+    // Custom list pins known items first, then deterministic fallback for new/unlisted items
+    var customSorted = LB.sortWithOrder([a1, a2, a3], [99, 3], function (a) { return a.id; }, LB.compareAgentFallback);
+    assert.deep(customSorted.map(function (a) { return a.id; }), [3, 1, 2]);
+
+    // Host fallback ignores online_count, sorts by display_name || host case-insensitively then host
+    var h1 = { host: 'mac-2', display_name: 'AlphaBox', online_count: 0 };
+    var h2 = { host: 'mac-1', display_name: 'alphabox', online_count: 9 };
+    var h3 = { host: 'mac-3', online_count: 15 };
+    var hostsSorted = LB.sortWithOrder([h3, h1, h2], [], function (h) { return h.host; }, LB.compareHostFallback);
+    assert.deep(hostsSorted.map(function (h) { return h.host; }), ['mac-1', 'mac-2', 'mac-3']);
+    var hostsFlipped = LB.sortWithOrder(
+      [{ host: 'mac-3', online_count: 0 }, { host: 'mac-2', display_name: 'AlphaBox', online_count: 5 }, { host: 'mac-1', display_name: 'alphabox', online_count: 0 }],
+      [],
+      function (h) { return h.host; },
+      LB.compareHostFallback
+    );
+    assert.deep(hostsFlipped.map(function (h) { return h.host; }), ['mac-1', 'mac-2', 'mac-3']);
+
+    // Pool fallback uses server index map then numeric id
+    var poolIdx = new Map([[20, 0], [10, 1]]);
+    var pools = [{ id: 30 }, { id: 10 }, { id: 20 }];
+    var poolsSorted = LB.sortWithOrder(pools, [], function (p) { return p.id; }, function (x, y) { return LB.comparePoolFallback(x, y, poolIdx); });
+    assert.deep(poolsSorted.map(function (p) { return p.id; }), [20, 10, 30]);
+  });
+
+  test('board: universal commitRosterMove across all 4 scopes, absent retention, partial append, and 500 cap', function () {
+    // 1. Agents scope: retains temporarily absent IDs 99 and 88 while splicing moved key adjacent to target
+    var agentsRes = LB.commitRosterMove([99, 30, 10, 88], [30, 10, 20], 20, 30, 'before');
+    assert.deep(agentsRes.slice(0, 5), [99, 20, 30, 10, 88], 'absent 99/88 preserved and 20 placed immediately before 30');
+
+    // Moving after target
+    var afterRes = LB.commitRosterMove([99, 10, 30], [10, 30, 20], 20, 10, 'after');
+    assert.eq(afterRes.indexOf(20), afterRes.indexOf(10) + 1);
+    assert.ok(afterRes.indexOf(99) !== -1, 'absent ID retained on after move');
+
+    // 2. Hosts scope
+    var hostsRes = LB.commitRosterMove(['mac-offline', 'mac-a', 'mac-b'], ['mac-a', 'mac-b', 'mac-c'], 'mac-c', 'mac-a', 'before');
+    assert.eq(hostsRes.indexOf('mac-c') < hostsRes.indexOf('mac-a'), true);
+    assert.ok(hostsRes.indexOf('mac-offline') !== -1, 'absent host retained');
+
+    // 3. Providers scope
+    var provRes = LB.commitRosterMove(['deepseek', 'anthropic', 'openai'], ['anthropic', 'openai', 'gemini'], 'gemini', 'anthropic', 'after');
+    assert.eq(provRes.indexOf('gemini'), provRes.indexOf('anthropic') + 1);
+    assert.ok(provRes.indexOf('deepseek') !== -1, 'absent provider retained');
+
+    // 4. Pools scope: partial saved list + server-ordered new pool appended without dropping absent 599
+    var poolRes = LB.commitRosterMove([599, 501], [501, 502, 503], 503, 501, 'before');
+    assert.ok(poolRes.indexOf(503) < poolRes.indexOf(501));
+    assert.ok(poolRes.indexOf(502) !== -1, 'remaining present pool 502 materialized in list');
+    assert.ok(poolRes.indexOf(599) !== -1, 'absent pool 599 retained');
+    assert.ok(poolRes.indexOf(501) < poolRes.indexOf(502), 'unmoved present pool follows in fallback/server index order');
+
+    // 5. 500-item cap (#12630/#12631 lock): keep every saved ID (including absent IDs) and never append past 500
+    var full = [];
+    for (var k = 1; k <= 500; k++) full.push(k);
+    var capNewIgnored = LB.commitRosterMove(full, [499, 500, 501], 501, 500, 'before', LB.ROSTER_ORDER_MAX);
+    assert.deep(capNewIgnored, full, 'unsaved 501 is not appended once saved list is already 500');
+    var capSavedMove = LB.commitRosterMove(full, [499, 500, 501], 500, 499, 'before', LB.ROSTER_ORDER_MAX);
+    assert.eq(capSavedMove.length, 500);
+    assert.eq(capSavedMove[498], 500, 'saved 500 splices before saved 499 while retaining absent 1..498');
+    assert.eq(capSavedMove[499], 499);
+    assert.eq(capSavedMove[497], 498, 'absent ID 498 retained intact');
+
+    // Full-present 500-item list: never drops move target or tail
+    var presentPlusOne = full.concat([501]);
+    assert.deep(LB.commitRosterMove(full, presentPlusOne, 501, 500, 'before', LB.ROSTER_ORDER_MAX), full);
+    var fullPresentMove = LB.commitRosterMove(full, presentPlusOne, 500, 1, 'before', LB.ROSTER_ORDER_MAX);
+    assert.eq(fullPresentMove.length, 500);
+    assert.eq(fullPresentMove[0], 500);
+    assert.eq(fullPresentMove[499], 499, 'zero saved IDs dropped from full present list');
+
+    // 499 saved items + present [499, 500, 501]: appends 500 to reach 500 cap, ignores 501, then splices
+    var almostFull = full.slice(0, 499);
+    var roomForOne = LB.commitRosterMove(almostFull, [499, 500, 501], 500, 499, 'before', LB.ROSTER_ORDER_MAX);
+    assert.eq(roomForOne.length, 500);
+    assert.eq(roomForOne.indexOf(501), -1);
+    assert.eq(roomForOne[498], 500);
+    assert.eq(roomForOne[499], 499);
+  });
+
+  test('viewport-zoom: pure math anchor invariance, clamp, snap, pan, and shortcuts', function () {
+    var VZ = g.LyraViewportZoom && g.LyraViewportZoom.math;
+    assert.ok(VZ, 'LyraViewportZoom.math exported');
+
+    function approx(a, b, tol) {
+      assert.ok(Math.abs(a - b) <= (tol || 1e-6), 'expected ' + a + ' ~= ' + b);
+    }
+
+    var st0 = VZ.initial();
+    assert.deep(st0, { scale: 1, tx: 0, ty: 0 });
+    assert.eq(VZ.formatPercent(1.504), '150%');
+
+    // Cursor-anchored zoom keeps world point invariant when unclamped
+    var st1 = VZ.zoomAt(st0, 1.8, 480, 320, 1440, 900);
+    approx(st1.scale, 1.8);
+    approx((480 - st1.tx) / st1.scale, 480, 1e-4);
+    approx((320 - st1.ty) / st1.scale, 320, 1e-4);
+
+    var st2 = VZ.zoomAt(st1, 2.6, 620, 410, 1440, 900);
+    approx(st2.scale, 2.6);
+    var wxBefore = (620 - st1.tx) / st1.scale;
+    var wyBefore = (410 - st1.ty) / st1.scale;
+    approx((620 - st2.tx) / st2.scale, wxBefore, 1e-4);
+    approx((410 - st2.ty) / st2.scale, wyBefore, 1e-4);
+
+    // Clamp scale [1, 3] and snap out <= 1.02 back to exact {1, 0, 0}
+    var maxZoom = VZ.zoomAt(st2, 4.5, 720, 450, 1440, 900);
+    approx(maxZoom.scale, 3);
+    assert.ok(maxZoom.tx <= 0 && maxZoom.tx >= 1440 * (1 - 3));
+    assert.ok(maxZoom.ty <= 0 && maxZoom.ty >= 900 * (1 - 3));
+    assert.deep(VZ.zoomAt(st1, 1.015, 480, 320, 1440, 900), { scale: 1, tx: 0, ty: 0 });
+
+    // Pan dormant at 100%, strictly clamped across all 4 edges when zoomed
+    assert.deep(VZ.panBy(st0, 100, -100, 1440, 900), { scale: 1, tx: 0, ty: 0 });
+    var panTL = VZ.panBy({ scale: 2, tx: -300, ty: -200 }, 9999, 9999, 1440, 900);
+    assert.deep(panTL, { scale: 2, tx: 0, ty: 0 });
+    var panBR = VZ.panBy({ scale: 2, tx: -300, ty: -200 }, -9999, -9999, 1440, 900);
+    assert.deep(panBR, { scale: 2, tx: -1440, ty: -900 });
+
+    // wheelDelta normalization & clamp
+    assert.eq(VZ.wheelDelta({ deltaY: 120, deltaMode: 0 }), 120);
+    assert.eq(VZ.wheelDelta({ deltaY: 3, deltaMode: 1 }), 48);
+    assert.eq(VZ.wheelDelta({ deltaY: -1, deltaMode: 2 }), -240);
+    assert.eq(VZ.wheelDelta({ deltaY: 5000, deltaMode: 0 }), 240);
+
+    // Cross-platform wheel & reset key predicates (Option+0 on macOS yields key 'º' with code 'Digit0')
+    assert.eq(VZ.isZoomWheel({ altKey: true, metaKey: false, ctrlKey: false, shiftKey: false }, false), true);
+    assert.eq(VZ.isZoomWheel({ altKey: false, metaKey: true, ctrlKey: false, shiftKey: false }, false), false);
+    assert.eq(VZ.isZoomWheel({ altKey: true, metaKey: false, ctrlKey: true, shiftKey: false }, false), false);
+    assert.eq(VZ.isZoomWheel({ altKey: false, metaKey: true, ctrlKey: false, shiftKey: false }, true), true);
+    assert.eq(VZ.isZoomWheel({ altKey: true, metaKey: false, ctrlKey: false, shiftKey: false }, true), true);
+    assert.eq(VZ.isZoomWheel({ altKey: true, metaKey: true, ctrlKey: false, shiftKey: false }, true), false);
+
+    assert.eq(VZ.isResetKey({ altKey: true, key: '0', code: 'Digit0' }, false), true);
+    assert.eq(VZ.isResetKey({ altKey: true, key: '0', code: 'Numpad0' }, false), true);
+    assert.eq(VZ.isResetKey({ metaKey: true, key: '0', code: 'Digit0' }, false), false);
+    assert.eq(VZ.isResetKey({ metaKey: true, key: '0', code: 'Digit0' }, true), true);
+    assert.eq(VZ.isResetKey({ altKey: true, key: '\u00ba', code: 'Digit0' }, true), true);
+    assert.eq(VZ.isResetKey({ ctrlKey: true, altKey: true, key: '0', code: 'Digit0' }, true), false);
+  });
 })(typeof window !== 'undefined' ? window : globalThis);
