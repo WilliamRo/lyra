@@ -393,6 +393,11 @@
   // board.js
   // ---------------------------------------------------------------------------
 
+  test('board: only Owner and Consul roles can manage policy hooks', function () {
+    ['admin', 'owner', 'consul'].forEach(role => assert.ok(LB.canManageHooks(role)));
+    ['guest', 'senator', 'agent', null].forEach(role => assert.eq(LB.canManageHooks(role), false));
+  });
+
   test('board: pool cards show the primary and the 5 h window as remaining-quota bars', function () {
     var bars = LB.quotaBars({ usage: { metrics: [{ name: '5-hour window', used_pct: 82 }, { name: 'Weekly window', used_pct: 40 }] } });
     assert.deep(bars.map(function (b) { return [b.label, b.remaining, b.cls, b.short]; }),

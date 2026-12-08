@@ -1136,6 +1136,10 @@ html[data-kb="1"] .task-strip { display: none; }
 .msg-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: .2rem .5rem; margin-top: .2rem;
   font-size: .75rem; }
 .msg-foot:empty { display: none; }
+.hook-warning { max-width: 100%; overflow-wrap: anywhere; }
+.hook-warning summary { color: var(--muted); cursor: pointer; border: 1px solid var(--line); border-radius: var(--r-pill); padding: .15rem .6rem; }
+.hook-wait { display: flex; align-items: center; gap: .35rem; }
+.hook-wait .needs-item { grid-template-columns: minmax(0,1fr); }
 .msg:not(.mine) .msg-foot { justify-content: flex-start; }
 .msg-foot .quiet { font-size: .76rem; min-height: 26px; padding: .1rem .35rem; }
 .msg-foot .receipt { margin-top: 0; }

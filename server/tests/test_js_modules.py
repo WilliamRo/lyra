@@ -215,6 +215,7 @@ class StaticHygieneTests(unittest.TestCase):
 
     # Explicitly wired runtime cross-bundle dependencies (loaded together via app.js / openOrgMemory).
     allowed_cross = {
+      ('senate.js', 'hooks-admin.js'): {'LyraHooksAdmin'},  # accessed after await MOD.lazy.load('hooks-admin')
       ('agent-memory.js', 'memory-notebook.js'): {'LyraMemoryNotebook'},
       ('memory-citations.js', 'memory-notebook.js'): {'LyraMemoryNotebook'},
       ('memory-citations.js', 'longpress.js'): {'LyraLongPress'},  # optional EXCLUDED_SELECTOR with inline fallback

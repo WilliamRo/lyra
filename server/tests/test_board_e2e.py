@@ -7279,6 +7279,88 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
+  def test_policy_hook_warning_wait_and_governance_editor(self):
+    agent = self.board.join('policy-seat', 'Policy seat', '', 'example')
+    for width, height in ((1440, 900), (390, 844)):
+      with self.subTest(width=width):
+        message = agent.call('POST', '/api/v1/messages', {
+          'to': 'owner', 'body': 'Ready for a decision?', 'awaiting_owner': True})['message']
+        mid = message['id']
+        name = f'Example term {width}'
+        wait_sel = f'.hook-wait [data-needs-key="w:{mid}"]'
+        chrome = Chrome().open_page(width, height, mobile=width < 600)
+        try:
+          chrome.send('Emulation.setEmulatedMedia', {'features': [
+            {'name': 'prefers-color-scheme', 'value': 'dark' if width < 600 else 'light'}]})
+          qa_shots._start(chrome, self.proxy.base)
+          chrome.eval("setTab('agents')")
+          chrome.wait_for(f"!!document.querySelector('{wait_sel}')")
+          self.board_click(chrome, wait_sel)
+          chrome.wait_for(f"S.conv?.id === {message['conversation_id']} && !!msgNode({mid})?.querySelector('.hook-warning')")
+          self.board_click(chrome, f'.msg[data-msg-id="{mid}"] .hook-warning summary')
+          self.assertIn('Include a valid Owner decision card',
+                        chrome.eval(f"msgNode({mid}).querySelector('.hook-warning[open]').innerText"))
+          self.assertFalse(chrome.eval("!!window.LyraHooksAdmin"))
+          chrome.eval("setTab('agents')")
+          chrome.eval(f"document.querySelector('{wait_sel}').parentElement.querySelector('.quiet').click()")
+          chrome.wait_for(f"!document.querySelector('{wait_sel}')")
+          qa_shots._start(chrome, self.proxy.base)
+          self.assertFalse(chrome.eval(f"S.board.needs_you.some(w => w.message_id === {mid})"))
+          chrome.eval("setTab('senate'); setSenateTab('governance')")
+          chrome.wait_for("document.querySelector('#manage-hooks')?.getClientRects().length")
+          self.assertFalse(chrome.eval("performance.getEntriesByType('resource').some(e => e.name.includes('/hooks-admin.'))"))
+          self.board_click(chrome, '#manage-hooks')
+          chrome.wait_for("!!document.querySelector('.hooks-dialog[open] .hooks-rule')")
+          chrome.eval("""window.hookDialog = document.querySelector('.hooks-dialog');
+            window.hookButton = text => [...hookDialog.querySelectorAll('button')].find(el => el.textContent === text);
+            window.hookInput = key => hookDialog.querySelector('[name="' + key + '"]');
+            window.hookRule = name => [...hookDialog.querySelectorAll('.hooks-rule')].find(el => el.querySelector('strong').textContent === name);""")
+          self.assertIn('Warnings in the last 24 hours', chrome.eval('hookDialog.innerText'))
+          self.assertLessEqual(chrome.eval('hookDialog.scrollWidth - hookDialog.clientWidth'), 1)
+          chrome.eval("hookButton('Add rule').click()")
+          chrome.eval(f"""hookInput('name').value = {json.dumps(name)}; hookInput('kind').value = 'forbid_terms';
+            hookInput('kind').dispatchEvent(new Event('change')); hookInput('terms').value = 'sampleword';
+            hookButton('Save rule').click()""")
+          rule = f'hookRule({json.dumps(name)})'
+          chrome.wait_for('!!' + rule)
+          chrome.eval("hookDialog.querySelector('summary').click(); hookInput('body').value = 'sampleword'; hookButton('Test message').click()")
+          chrome.wait_for(f"hookDialog.querySelector('.hooks-result').textContent.includes({json.dumps(name)})")
+          chrome.eval(f"{rule}.querySelector('button').click()")
+          endpoint = '/api/v1/hooks'
+          item = next(r for r in self.board.owner.call('GET', endpoint)['hooks'] if r['name'] == name)
+          rid = item['id']
+          self.board.owner.call('PATCH', f'{endpoint}/{rid}', {'enabled': False, 'expected_version': item['version']})
+          chrome.eval("hookButton('Save rule').click()")
+          chrome.wait_for("!!hookButton('Reload rules')")
+          chrome.eval("hookButton('Reload rules').click()")
+          chrome.wait_for(f"{rule}?.textContent.includes('Disabled')")
+          chrome.eval(f"{rule}.querySelector('button').click(); hookInput('enabled').click(); hookButton('Save rule').click()")
+          chrome.wait_for(f"{rule}?.textContent.includes('Warn')")
+          chrome.eval(f"{rule}.querySelector('button').click(); hookButton('Delete rule').click(); hookButton('Confirm delete').click()")
+          chrome.wait_for(f"hookButton('Add rule') && !{rule}")
+          self.assertFalse(any(r['id'] == rid for r in self.board.owner.call('GET', endpoint)['hooks']))
+          self.board_key(chrome, 'Escape', 27)
+          chrome.wait_for("!document.querySelector('.hooks-dialog')")
+          # Chrome logs the intentional stale-version response as a resource error.
+          self.assertEqual([p for p in chrome.console_problems() if '409' not in str(p)], [])
+        finally:
+          chrome.close()
+
+  def test_guest_chat_omits_policy_controls_and_warnings(self):
+    self.board.seed_guests()
+    conv = self.board.project_conv
+    msg = self.board.agents['gem'].call('POST', f'/api/v1/conversations/{conv}/messages',
+                                        {'body': 'Please confirm?', 'awaiting_owner': True})['message']
+    self.assertTrue(msg['hook_warnings'])
+    proxy = QAProxy(self.board, browser_auth=True)
+    self.addCleanup(proxy.close)
+    chrome = self.guest_browser(proxy.base, 390, 844, 'dark')
+    self.board_signin(chrome, 'alice')
+    chrome.eval(f"openConv({conv}, {{ user: true, around: {msg['id']} }})")
+    chrome.wait_for(f"!!msgNode({msg['id']})")
+    self.assertFalse(chrome.eval("!!document.querySelector('.hook-warning, .hook-wait, #manage-hooks')"))
+    self.assertFalse(chrome.eval("!!window.LyraHooksAdmin"))
+
   def test_remote_mcp_roster_details_and_profile_edit(self):
     board = self.board
 

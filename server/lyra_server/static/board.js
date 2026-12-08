@@ -2021,6 +2021,7 @@
     questionWaitText: questionWaitText,
     questionRowLabel: questionRowLabel,
     questionNotifyContent: questionNotifyContent,
+    canManageHooks: (role) => ['admin', 'owner', 'consul'].includes(role),
     nextNeedsKey: nextNeedsKey,
     newQuestionItems: newQuestionItems,
     paginate: paginate,

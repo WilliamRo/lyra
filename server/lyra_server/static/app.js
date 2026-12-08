@@ -1899,6 +1899,7 @@ async function loadBoardSlice(kind = 'activity', passive = true) {
       t.now = entry ? (entry.now || []).map((w) => ({ ...w, agent: person(w.agent_id) })) : [];
     }
   }
+  if (Array.isArray(data.needs_you)) S.board.needs_you = data.needs_you;
   if (Array.isArray(data.comment_needs)) S.board.comment_needs = data.comment_needs;
   if (sliceKind === 'presence') {
     if (Array.isArray(data.hosts)) S.board.hosts = data.hosts;
@@ -2746,6 +2747,7 @@ function onEvent(type, ev) {
       invalidate({ board: true });
       break;
     case 'question':
+      if (!d.op && d.message_id && !isGuest()) invalidate({ activity: true });
       if (!inConv && d.conversation_id != null) S.cache.delete(d.conversation_id);
       if (inConv && d.op === 'closed' && d.reason === 'withdrawn') showWithdrawnCard(d.message_id, d.card_index);
       if (inConv && d.op === 'open' && Number.isSafeInteger(d.message_id) && Number.isSafeInteger(d.card_index)) {
@@ -5188,6 +5190,27 @@ function mentionNeeds() {
     .sort((a, b) => B.byActivity(a, b));
 }
 
+function policyWaits() {
+  if (!['admin', 'owner'].includes(S.me?.role)) return [];
+  return (S.board?.needs_you || []).map(c => ({ kind: 'wait', key: 'w:' + c.message_id, c }));
+}
+
+function openPolicyWait(entry) {
+  S.needsKey = entry.key;
+  S.currentQuestionKey = null;
+  return openConv(entry.c.conversation_id, { user: true, around: entry.c.message_id });
+}
+
+async function dismissPolicyWait(id) {
+  try {
+    await api('POST', `/api/v1/hooks/needs-you/${id}/dismiss`, {});
+  } catch (err) {
+    if (err.name === 'AbortError') return;
+    if (err.status !== 404) { toast(err.message, 'bad'); return; }
+  }
+  invalidate({ activity: true });
+}
+
 function renderNeeds() {
   const guest = isGuest();
   if (!guest && S.rosterDrag && S.rosterDrag.active) {
@@ -5206,7 +5229,8 @@ function renderNeeds() {
   const mItems = guest ? mentionNeeds() : [];
   const cItems = guest ? [] : (S.board?.comment_needs || []);
   const aItems = guest ? [] : (S.needs || []);
-  const total = qItems.length + mItems.length + cItems.length + aItems.length;
+  const waits = policyWaits();
+  const total = qItems.length + mItems.length + cItems.length + aItems.length + waits.length;
   if (!guest && qItems.length <= 3) S.questionsExpanded = false;
   B.preserveScroll($(guest ? 'conv-list' : 'roster'), () => {
     box.hidden = !total;
@@ -5225,6 +5249,7 @@ function renderNeeds() {
     shownQ.forEach((q, idx) => rows.push({ kind: 'question', q, lastShownQ: idx === shownQ.length - 1 }));
     for (const c of mItems) rows.push({ kind: 'mention', c });
     for (const c of cItems) rows.push({ kind: 'comment', c });
+    rows.push(...waits);
     for (const n of aItems) rows.push({ kind: 'agent', n });
     const paged = B.paginate(rows, S.needsPage || 1, B.LIST_PAGE_SIZE);
     S.needsPage = paged.page;
@@ -5273,6 +5298,15 @@ function renderNeeds() {
             h('span', { class: 'needs-name', text: title }),
             h('span', { class: 'needs-why', text: why })),
           c.last?.created_at ? agoNode(c.last.created_at) : null));
+      } else if (entry.kind === 'wait') {
+        const id = entry.c.message_id, title = S.convs.find(c => c.id === entry.c.conversation_id);
+        frag.append(h('div', { class: 'hook-wait' },
+          h('button', { type: 'button', class: 'needs-item', 'data-needs-key': entry.key,
+            onclick: () => openPolicyWait(entry) }, h('span', { class: 'needs-text' },
+            h('span', { class: 'needs-name', text: title ? convTitle(title) : 'Message #' + id }),
+            h('span', { class: 'needs-why', text: 'May need your reply · #' + id }))),
+          h('button', { type: 'button', class: 'quiet', 'aria-label': 'Dismiss reminder for #' + id,
+            onclick: () => dismissPolicyWait(id) }, 'Dismiss')));
       } else if (entry.kind === 'comment') {
         const c = entry.c;
         const key = `c:${c.thread_id}`;
@@ -9038,9 +9072,16 @@ function singleDeliveryPill(m) {
   return h('span', { class: 'dlv-row', role: 'list', 'aria-label': 'Delivery status' }, makeDlvPillNode(badge));
 }
 
+function appendHookWarning(row, m) {
+  if (!B.canManageHooks(S.me?.role) || !m.hook_warnings?.length) return;
+  row.append(h('details', { class: 'hook-warning' }, h('summary', {}, 'Hook warning'),
+    m.hook_warnings.map(w => h('div', {}, h('strong', {}, w.rule_name), ' · ', w.hint))));
+}
+
 function renderCommentDeliveries(cm) {
   if (!cm) return null;
   const row = h('div', { class: 'comment-msg-status' });
+  appendHookWarning(row, cm);
   const active = !!(cm.progress && cm.progress.phase && cm.progress.phase !== 'done');
   if (active) {
     const isWarn = cm.progress.phase === 'input_required';
@@ -9189,6 +9230,7 @@ function messageNode(m, ctx, questions) {
     h('div', { class: 'file-list' }, (m.attachments || []).filter(isFileAttachment).map((f) => fileChip(f))),
     h('div', { class: 'image-strip' }, (m.attachments || []).filter((a) => !isFileAttachment(a)).map(postedThumb)));
   const foot = h('div', { class: 'msg-foot' });
+  appendHookWarning(foot, m);
   if (group) {
     if (m.local) foot.append(localState(m));
     else if (!isGuest() && (m.deliveries || []).length) {
@@ -13403,9 +13445,6 @@ document.querySelector('.senate-tabs').addEventListener('keydown', (ev) => {
 });
 
 
-// Task #36: up to two Co-Consuls, the longest-serving first. A server before schema v12 sends one `consul` and no
-// `consuls`: then it is one seat, and appointing replaces the holder as it always did there.
-const CONSUL_SEATS = 2;
 function boardConsuls() {
   if (Array.isArray(S.board.consuls)) return S.board.consuls;
   return S.board.consul ? [S.board.consul] : [];
@@ -15258,12 +15297,13 @@ function stepConversation(dir) {
   if (next) openConv(next.id, { user: true });
 }
 
-// n / N: next or previous Needs you item (open questions oldest first, then agent rows; or guest mentions).
+// Step through Needs you in display order.
 function stepNeeds(dir) {
   const items = isGuest()
     ? mentionNeeds().map((c) => ({ key: `m:${c.id}`, kind: 'mention', c }))
     : (S.questions || []).map((q) => ({ key: B.questionKey(q), kind: 'question', q }))
         .concat((S.board?.comment_needs || []).map((c) => ({ key: `c:${c.thread_id}`, kind: 'comment', c })))
+        .concat(policyWaits())
         .concat(S.needs.map((n) => ({ key: `a:${n.agent.id}`, kind: 'agent', n })));
   const nextKey = B.nextNeedsKey(items.map((x) => x.key), S.needsKey, dir);
   if (!nextKey) return;
@@ -15287,6 +15327,7 @@ function stepNeeds(dir) {
     openConv(next.c.id, { user: true });
     return;
   }
+  if (next.kind === 'wait') { openPolicyWait(next); return; }
   if (next.kind === 'comment') {
     renderNeeds();
     openConv(next.c.conversation_id, { user: true, around: next.c.message_id,

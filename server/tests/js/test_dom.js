@@ -3199,6 +3199,14 @@
     assert.eq(plain.querySelectorAll('button').length, 0, 'without onOpenAttachment, citation stays plain text');
   });
 
+  test('dom: hook editor assets are versioned and stay off the idle path', function () {
+    const lazy = window.LyraLazy;
+    assert.ok(lazy.BUNDLES.includes('hooks-admin'));
+    assert.ok(lazy.CSS_ORDER.includes('hooks-admin.css'));
+    assert.eq(lazy.IDLE_PREFETCH.includes('hooks-admin'), false);
+    ['hooks-admin.js', 'hooks-admin.css'].forEach(file => assert.ok(lazy.assetUrl(file).includes('?v=')));
+  });
+
   test('dom lazy + katex upgradeMath: CSP-safe version-skew guard and in-place math upgrade', function () {
     var LZ = window.LyraLazy;
     var MD = window.LyraMarkdown;

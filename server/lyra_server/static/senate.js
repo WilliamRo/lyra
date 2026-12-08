@@ -4,6 +4,9 @@
 (function (root) {
   'use strict';
 
+  // The single-consul response predates the two-seat Senate.
+  const CONSUL_SEATS = 2;
+
   function listRow(...kids) { return h('div', { class: 'list-row' }, ...kids); }
 
   // Task #77 §4, §11: the scene's SVGs and columns are built ONCE per page load and reused by every re-render, so the
@@ -1228,6 +1231,13 @@
   function init() {
     if (initialized) return;
     initialized = true;
+    $('manage-hooks').addEventListener('click', async () => {
+      const session = S.session;
+      try {
+        await MOD.lazy.load('hooks-admin');
+        if (session === S.session && B.canManageHooks(S.me?.role)) root.LyraHooksAdmin.open();
+      } catch (err) { if (session === S.session) toast(err.message, 'bad'); }
+    });
     $('badge-role').addEventListener('change', () => {
       $('badge-feedback').textContent = '';
       renderRoleBadges();
@@ -1368,6 +1378,7 @@
   }
 
   function renderBody(storage) {
+    $('manage-hooks').closest('section').hidden = !B.canManageHooks(S.me?.role);
     buildSenateScene();
     renderRoleBadges();
     syncGovNav();
