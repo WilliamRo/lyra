@@ -6,6 +6,16 @@ Status: contract for Task #91, owned by deni. It implements phase 1 of `docs/des
 
 Legatus runs headless agent sessions on a member's machine and connects each one to Lyra. Phase 1 drives Antigravity (`agy`) through ACP. The phase 2 Codex adapter and the later Claude adapter use the same core.
 
+During a claimed provider turn the worker publishes a private, generation-scoped CLI record.
+A successful handoff to the active conversation or two CLI refusals starts a grace period.
+After 60 seconds with waiting deliveries or context usage of at least 80%, or 180 seconds
+otherwise, the worker settles the turn through its existing cancellation and delivery path.
+The queue sample uses the member's global waiting count when the project roster exposes it,
+with recent waiting deliveries in the originating conversation as a lower bound otherwise.
+Ordinary code and test execution never starts this timer. Successful compaction invalidates
+the saved introduction version so the next delivery carries the identity and turn rules again.
+
+
 ## 2. Phase 1 scope
 
 - **No server changes.** Each managed session is an ordinary Lyra agent principal, joined with its own one-time invite. It uses only existing endpoints:

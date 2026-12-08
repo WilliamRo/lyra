@@ -25,6 +25,29 @@ class FakeClock:
         return self.t
 
 
+class SideChannelTests(unittest.TestCase):
+    def test_normal_turns_have_no_deadline_even_at_high_pressure(self):
+        clock = FakeClock()
+        guard = guardrails.SideChannelGuardrail(clock)
+        for state in (None, {"blocks": 0}, {"blocks": 1}, {"blocks": 0, "reserved": True}):
+            clock.advance(86400)
+            self.assertIsNone(guard.check(state, waiting=35, context_pct=99))
+        self.assertIsNone(guard.since)
+
+    def test_grace_runs_from_first_observed_signal(self):
+        for signal in ({"blocks": 2}, {"blocks": 0, "side_channel_post_at": 123}):
+            for waiting, pct, grace in ((3, 40, 60), (0, 84, 60), (0, None, 180)):
+                clock = FakeClock()
+                guard = guardrails.SideChannelGuardrail(clock)
+                clock.advance(8000)
+                self.assertIsNone(guard.check(signal, waiting=waiting, context_pct=pct))
+                clock.advance(grace - 1)
+                self.assertIsNone(guard.check(signal, waiting=waiting, context_pct=pct))
+                clock.advance(1)
+                self.assertEqual(guard.check(signal, waiting=waiting, context_pct=pct),
+                                 "watchdog_sidechannel_loop")
+
+
 class GuardrailCalibrationTests(unittest.TestCase):
     def test_effective_context_size_and_calibrated_pct(self):
         # Inflated Qwen4 1M window clamped to real 65536 llama-server slot -> 91% (not 6%).
@@ -317,8 +340,9 @@ class SessionGuardrailIntegrationTests(unittest.IsolatedAsyncioTestCase):
         work.mkdir(exist_ok=True)
         state = Path(td) / "state"
         state.mkdir(exist_ok=True)
-        self.addCleanup(patch.dict("os.environ", {"LYRA_LINK_STATE_DIR": str(state)}).stop)
-        patch.dict("os.environ", {"LYRA_LINK_STATE_DIR": str(state)}).start()
+        environment = patch.dict("os.environ", {"LYRA_LINK_STATE_DIR": str(state.resolve())})
+        environment.start()
+        self.addCleanup(environment.stop)
         hdir = store.hdir("qwen-local")
         hdir.mkdir(parents=True, exist_ok=True)
         identity.private_json(store.creds_path("qwen-local"), {
@@ -365,7 +389,8 @@ class SessionGuardrailIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_reply_routing_and_crash_recovery_preserve_watchdog_reasons(self):
         with tempfile.TemporaryDirectory() as td:
             sess = self._make_session(td)
-            for idx, reason in enumerate(("watchdog_loop", "watchdog_stall", "watchdog_triage", "watchdog_timeout"), 1):
+            for idx, reason in enumerate(("watchdog_loop", "watchdog_stall", "watchdog_triage", "watchdog_timeout",
+                                          "watchdog_sidechannel_loop"), 1):
                 mid = 100 + idx
                 store.ledger_set(sess.handle, mid, state="handed", lease_id=f"L{mid}", cancel_reason=reason)
             sess.recover()
@@ -374,6 +399,7 @@ class SessionGuardrailIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(delivered[102], events.CANCEL_REPLIES["watchdog_stall"])
             self.assertEqual(delivered[103], events.CANCEL_REPLIES["watchdog_triage"])
             self.assertEqual(delivered[104], events.CANCEL_REPLIES["watchdog_timeout"])
+            self.assertEqual(delivered[105], events.CANCEL_REPLIES["watchdog_sidechannel_loop"])
 
     async def test_provider_turn_watchdog_loop_cancels_and_delivers_static_reply(self):
         with tempfile.TemporaryDirectory() as td:
@@ -388,6 +414,52 @@ class SessionGuardrailIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await sess._provider_turn(msg, "workspace_write")
             self.assertTrue(adapter.cancelled)
             self.assertEqual(sess.client.replies, [(501, events.CANCEL_REPLIES["watchdog_loop"])])
+
+    async def test_managed_turn_cancels_after_handoff_without_local_model_guardrails(self):
+        with tempfile.TemporaryDirectory() as td:
+            sess = self._make_session(td, guardrails_on=False)
+            adapter = FakeLoopingAdapter(sess.on_event)
+            sess.adapter = adapter
+            sess.principal = {"id": 11}
+            sess.active_mid = 501
+            msg = {"id": 501, "body": "handoff", "sender": {"display_name": "Owner", "handle": "owner", "kind": "owner"},
+                   "conversation_id": 7, "conversation_kind": "owner_agent", "project_id": 2}
+            store.ledger_set(sess.handle, 501, state="handed", lease_id="L501")
+            root = identity.cli_root(sess.handle)
+            try:
+                async with identity.cli_turn(sess.handle, msg, [msg]) as sess._cli_turn_id:
+                    access = identity.turnstate.cli_access(root, sess.handle)
+                    access.account("post")
+                    access.finish(sent=True)
+                    sess.client.request = lambda *args, **kwargs: {"candidates": [{"id": 11, "waiting": 3}]}
+                    ticks = iter((0.0, 61.0))
+                    guard = guardrails.SideChannelGuardrail(lambda: next(ticks))
+                    with patch("legatuslib.session.SideChannelGuardrail", return_value=guard):
+                        await asyncio.wait_for(sess._provider_turn(msg, "workspace_write"), timeout=10)
+                    self.assertTrue(adapter.cancelled)
+                    self.assertEqual(sess.client.replies, [(501, events.CANCEL_REPLIES["watchdog_sidechannel_loop"])])
+            finally:
+                self.assertIsNone(identity.turnstate.snapshot(root))
+
+    async def test_end_cancel_and_stale_start_cleanup(self):
+        with tempfile.TemporaryDirectory() as td:
+            sess = self._make_session(td)
+            root = identity.cli_root(sess.handle)
+            msg = {"id": 502, "conversation_id": 7}
+            root.mkdir(parents=True, mode=0o700, exist_ok=True)
+            store.atomic_write_bytes(root / store.LEGATUS_MARKER,
+                                     ('{"handle":"' + sess.handle + '"}').encode(), private_acl=True)
+            id1 = identity.turnstate.start(root, sess.handle, msg, [msg])
+            # Startup cleanup uses the same private, validated CLI root as prepare_cli.
+            with patch("legatuslib.identity.config.check_private") as checked:
+                identity.clear_stale_cli_turn(sess.handle)
+                self.assertEqual(checked.call_count, 2)
+            self.assertIsNone(identity.turnstate.snapshot(root))
+            with self.assertRaises(asyncio.CancelledError):
+                async with identity.cli_turn(sess.handle, msg, [msg]) as id2:
+                    self.assertNotEqual(id1, id2)
+                    raise asyncio.CancelledError()
+            self.assertIsNone(identity.turnstate.snapshot(root))
 
     async def test_interrupt_recycles_wedged_subprocess_on_cancel_timeout(self):
         with tempfile.TemporaryDirectory() as td:

@@ -673,6 +673,8 @@ class CodexSession:
         elif self.operation == "compact":
             if method == "item/completed" and item.get("type") == "contextCompaction":
                 self.compacted = True
+        elif method == "item/completed" and item.get("type") == "contextCompaction":
+            self.on_event({"kind": "session.compacted"})
         elif method in ("item/started", "item/completed"):
             self.item(method == "item/completed", item)
         elif method == "item/agentMessage/delta":

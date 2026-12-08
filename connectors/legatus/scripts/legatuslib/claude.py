@@ -2067,6 +2067,8 @@ class ClaudeSession:
                 return
             if subtype == "compact_boundary":
                 self._compacted = True
+                if self.operation == "prompt":
+                    self.on_event({"kind": "session.compacted"})
                 meta = msg.get("compact_metadata")
                 if isinstance(meta, dict):
                     post = meta.get("post_tokens")

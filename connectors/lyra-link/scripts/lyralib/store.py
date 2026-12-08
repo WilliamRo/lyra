@@ -14,6 +14,7 @@ import time
 
 LEDGER_LIMIT = 500
 LEGATUS_MARKER = '.legatus-owned'
+LEGATUS_TURN_FILE = '.legatus-turn.json'
 
 
 def state_root():

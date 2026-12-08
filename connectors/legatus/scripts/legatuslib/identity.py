@@ -1,10 +1,12 @@
 """Adopt a verified identity and prepare its private lyra-link CLI state."""
+import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
 
 from . import config, layout
-from .connector import Client, LyraError, account, store
+from .connector import Client, LyraError, account, store, turnstate
 
 
 CLI = Path(__file__).resolve().parents[3] / "lyra-link" / "scripts" / "lyra_link.py"
@@ -12,6 +14,32 @@ CLI = Path(__file__).resolve().parents[3] / "lyra-link" / "scripts" / "lyra_link
 
 def cli_root(handle):
     return store.state_root() / store.memory_handle(handle) / "cli"
+
+
+@asynccontextmanager
+async def cli_turn(handle, anchor, messages):
+    root = cli_root(handle)
+    opening = asyncio.create_task(asyncio.to_thread(turnstate.start, root, handle, anchor, messages))
+    try:
+        yield await asyncio.shield(opening)
+    finally:
+        # Cancellation during a private-file write must wait for the publisher before cleanup.
+        turn_id = await opening
+        await asyncio.to_thread(turnstate.clear, root, turn_id)
+
+
+def clear_stale_cli_turn(handle):
+    root = cli_root(handle)
+    marker = root / store.LEGATUS_MARKER
+    if not marker.exists() or not os.path.lexists(root / store.LEGATUS_TURN_FILE):
+        return
+    if root.resolve() != root or marker.resolve() != marker:
+        raise ValueError("redirected managed CLI state")
+    config.check_private(root, directory=True)
+    config.check_private(marker)
+    if (store.read_json(marker) or {}).get("handle") != handle:
+        raise ValueError("managed CLI identity mismatch")
+    turnstate.clear(root)
 
 
 def private_json(path, value):

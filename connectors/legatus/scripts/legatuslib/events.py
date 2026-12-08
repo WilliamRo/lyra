@@ -31,6 +31,7 @@ CANCEL_REPLIES = {
   'watchdog_loop': 'Stopped automatically: detected a repeated tool or context loop without progress. Please retry or narrow the request.',
   'watchdog_stall': 'Stopped automatically: the local agent stopped making progress while the inference server was idle. Please retry.',
   'watchdog_triage': 'Stopped automatically after anomaly review confirmed the turn was stuck. Please retry or narrow the request.',
+  'watchdog_sidechannel_loop': 'Ended the turn after repeated board reads or a handoff so queued messages can be delivered.',
   'watchdog_timeout': 'Stopped automatically: the turn exceeded the configured maximum duration. Please retry or break the request into smaller steps.',
 }
 SILENT_CANCEL_REASONS = frozenset(('steer',))

@@ -89,10 +89,16 @@ def turn_lock(pid, wait=0.0):
   while the gate is held. On POSIX the lock follows the open file description, so a switch
   runner that inherited it keeps it until the runner exits, even if the daemon dies.
   """
+  with file_lock(turn_lock_path(pid), wait) as gate:
+    yield gate
+
+
+@contextlib.contextmanager
+def file_lock(path, wait):
+  """Lock a stable file across processes; the OS releases it on exit."""
   fd = None
   if locking_supported():
     try:
-      path = turn_lock_path(pid)
       path.parent.mkdir(parents=True, exist_ok=True)
       fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
     except OSError:

@@ -58,6 +58,24 @@ def _tool_hash(tool_kind, target, program, intent, outcome):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
+class SideChannelGuardrail:
+    """Independent of local-model loop heuristics. Time from observing actual CLI activity."""
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.since = None
+
+    def check(self, state, *, waiting=0, context_pct=None):
+        if not state or not (state.get("side_channel_post_at") is not None or state["blocks"] >= 2):
+            return None
+        now = self.clock()
+        if self.since is None:
+            self.since = now
+        grace = 60 if waiting > 0 or (context_pct is not None and context_pct >= 80) else 180
+        if now - self.since >= grace:
+            return "watchdog_sidechannel_loop"
+        return None
+
+
 class TurnGuardrail:
     """Deterministic behavior-based loop and stall detector for one active turn."""
 

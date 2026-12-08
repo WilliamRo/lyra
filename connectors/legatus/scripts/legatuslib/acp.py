@@ -3,6 +3,7 @@
 import asyncio
 from collections import Counter
 from pathlib import Path
+import re
 import time
 
 from .events import DEFAULT_SHOW_PROGRAM_NAMES, ThoughtHeadline, cancel_reply, normalize
@@ -30,6 +31,10 @@ COMPACT_SUPPRESS_PREFIXES = (
     COMPACT_BLOCKED_PREFIX,
     COMPACT_AUTO_PREFIX,
 )
+COMPACT_STAT_PREFIXES = tuple(newline + '- ' + label + ': '
+                              for newline in ('', '\n', '\r\n')
+                              for label in ('Messages compacted', 'Tokens before', 'Tokens after'))
+COMPACT_STAT_ROW = re.compile('(?:' + '|'.join(map(re.escape, COMPACT_STAT_PREFIXES)) + ')[0-9]+')
 
 
 class AcpSession:
@@ -87,6 +92,9 @@ class AcpSession:
     self._replaying_history = False
     self._tool_calls = {}
     self._compacting = False
+    self._pending_notice = ''
+    self._stat_prefix = None
+    self._in_stat_count = False
     self._compact_ack_chunks = None
     self._compact_buf = ''
     self._compact_result = None
@@ -315,6 +323,7 @@ class AcpSession:
       raise RpcError(-32601)
     if not self._active or params.get('sessionId') != self.session_id:
       return {'outcome': {'outcome': 'cancelled'}}
+    self._flush_reply_text()
     raw_call = params.get('toolCall', {})
     call = dict(raw_call) if isinstance(raw_call, dict) else {}
     ident = call.get('toolCallId')
@@ -405,15 +414,20 @@ class AcpSession:
       return
     if not self._active:
       return  # History replayed during session/load belongs to an earlier turn.
+    self.last_update = time.monotonic()
     if self.compact_mode == 'async' and kind == 'agent_message_chunk':
       content = update.get('content')
       text = content.get('text') if isinstance(content, dict) and content.get('type') == 'text' else None
-      if isinstance(text, str) and text.lstrip().startswith(COMPACT_SUPPRESS_PREFIXES):
-        self.last_update = time.monotonic()
+      if isinstance(text, str):
+        self._async_reply_chunk(text)
         return
+    # Metadata and usage updates returned above. A substantive step ends the current text run.
+    self._flush_reply_text()
     if kind in ('tool_call', 'tool_call_update'):
       self._cache_tool_call(update)
-    self.last_update = time.monotonic()
+    self._dispatch_update(update)
+
+  def _dispatch_update(self, update):
     for event in normalize(update, self.workspace, hide_tag=self.hide_tag, thought=self._thought,
                            show_program_names=self.show_program_names,
                            steps=self.work_steps() if self.work_steps else None):
@@ -422,6 +436,66 @@ class AcpSession:
       if event['kind'] == 'usage':
         self._usage = event['usage']
       self.on_event(event)
+
+  def _async_reply_chunk(self, text):
+    if self._stat_prefix is not None:
+      text = self._strip_compact_stats(text)
+    while text:
+      combined = self._pending_notice + text
+      candidate = combined.lstrip()
+      if candidate.startswith(COMPACT_DONE_PREFIX):
+        self._pending_notice = ''
+        self.on_event({'kind': 'session.compacted'})
+        self._stat_prefix = ''
+        text = self._strip_compact_stats(candidate[len(COMPACT_DONE_PREFIX):])
+      elif candidate.startswith(COMPACT_SUPPRESS_PREFIXES):
+        self._pending_notice = ''
+        return
+      elif candidate and any(prefix.startswith(candidate) for prefix in COMPACT_SUPPRESS_PREFIXES):
+        self._pending_notice = combined
+        return
+      elif self._pending_notice:
+        self._emit_reply_text(self._pending_notice)
+        self._pending_notice = ''
+      else:
+        self._emit_reply_text(text)
+        return
+
+  def _strip_compact_stats(self, text):
+    """After a completion, consume only known numeric rows. Return unmatched reply text verbatim."""
+    text = self._stat_prefix + text
+    self._stat_prefix = ''
+    if self._in_stat_count:
+      text = text.lstrip('0123456789')
+      if not text:
+        return ''
+      self._in_stat_count = False
+    pos = 0
+    while match := COMPACT_STAT_ROW.match(text, pos):
+      pos = match.end()
+      if pos == len(text):
+        # The next chunk can continue this number. No need to store any of its digits.
+        self._in_stat_count = True
+        return ''
+    tail = text[pos:]
+    if any(prefix.startswith(tail) for prefix in COMPACT_STAT_PREFIXES):
+      self._stat_prefix = tail
+      return ''
+    self._stat_prefix = None
+    return tail
+
+  def _emit_reply_text(self, text):
+    self._dispatch_update({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': text}})
+
+  def _flush_reply_text(self):
+    # An incomplete label belongs to the current step. A confirmed count ends here as well.
+    if self._pending_notice:
+      self._emit_reply_text(self._pending_notice)
+    if self._stat_prefix and self._stat_prefix.strip('\r\n'):
+      self._emit_reply_text(self._stat_prefix)
+    self._pending_notice = ''
+    self._stat_prefix = None
+    self._in_stat_count = False
 
   def _context_window(self):
     model_id = self._active_model_id()
@@ -474,6 +548,7 @@ class AcpSession:
       reply = cancel_reply(cancel_reason)
       reason = 'cancelled'
     else:
+      self._flush_reply_text()
       reply = ''.join(self._chunks)
     self.on_event({'kind': 'message.final', 'text': reply})
     self.on_event({'kind': 'turn.finished', 'stop_reason': reason, 'usage': self._usage,
@@ -660,6 +735,9 @@ class AcpSession:
       if self._active and self.compact_advertised is None:
         self.compact_advertised = False
       self._active = False
+      self._pending_notice = ''
+      self._stat_prefix = None
+      self._in_stat_count = False
       self._chunks = None
       self._turn_done = self._local_stop = None
       done.set()

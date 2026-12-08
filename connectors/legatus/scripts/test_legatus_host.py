@@ -2744,6 +2744,9 @@ class Loopback(Isolated, fixture.ServerCase):
     def test_legacy_introduction_upgrades_once_on_load(self):
         self.check_introduction_upgrade({})
 
+    def test_v3_introduction_upgrades_once_on_load(self):
+        self.check_introduction_upgrade({"introduction_version": 3})
+
     def test_v2_introduction_upgrades_once_on_load(self):
         self.check_introduction_upgrade({"introduction_version": 2})
 
@@ -2766,7 +2769,7 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual([r["params"]["sessionId"] for r in rows if r.get("method") == "session/load"], [sid] * 3)
         self.assertFalse(any(r.get("method") == "session/new" for r in rows))
         prompts = [r["params"]["prompt"][0]["text"] for r in rows if r.get("method") == "session/prompt"]
-        self.assertEqual(INTRODUCTION_VERSION, 3)
+        self.assertEqual(["Do not poll history" in prompt for prompt in prompts], [True, False])
         guidance = ("If a message needs no answer (a pure acknowledgement, thanks or FYI), end your turn with exactly "
                     "`<no-reply>`; Legatus will react 👍 instead of replying. Never use it for a question, a request or a decision.")
         self.assertEqual([guidance in prompt for prompt in prompts], [True, False])

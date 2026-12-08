@@ -17,7 +17,7 @@ import threading
 import unicodedata
 import time
 
-from .connector import Client, LyraError, model_adapter, store
+from .connector import Client, LyraError, model_adapter, store, turnstate
 from . import attachments, config, identity, local_tools
 from .acp import AcpSession
 from .claude import ClaudeSession
@@ -28,7 +28,7 @@ from .events import (
     cancel_reply, guest_denial, is_no_reply, is_silent_cancel, private_progress,
     steer_progress_label, strip_no_reply,
 )
-from .guardrails import TurnGuardrail, calibrated_context_pct
+from .guardrails import SideChannelGuardrail, TurnGuardrail, calibrated_context_pct
 from .openai_local import OpenAILocalSession
 from .watchdog import (
     DEFAULT_TRIAGE_AFTER_SECONDS, DEFAULT_TRIAGE_TIMEOUT_SECONDS, MAX_TRIAGES_PER_TURN,
@@ -67,7 +67,7 @@ TRUNCATED = "(truncated)"
 RESTARTED = CANCEL_REPLIES["shutdown"]
 INTERRUPTED = CANCEL_REPLIES["interrupt"]
 # Version 1 predates the CLI guidance and was stored as introduced=True.
-INTRODUCTION_VERSION = 3
+INTRODUCTION_VERSION = 4
 EMPTY_REPLY_RECOVERY_PROMPT = (
     "Your previous response ended with no visible text output. "
     "Do not call any tools. Reply now with your final answer to the user's message "
@@ -382,6 +382,7 @@ class Session:
         self.summary.text.header_tag = self.header_tag
         self.turn_active = False
         self._guardrail = None
+        self._cli_turn_id = None
         self.claim_cancel = None
         self.catalog_connection = None
         self.choices = ModelChoices([])
@@ -631,7 +632,7 @@ class Session:
             self.introduction_pending = False
             if self._is_host_claude() and getattr(self.adapter, "host_workspace_claimed", False):
                 self.host_workspace_claimed = True
-        elif kind == "session.cleared":
+        elif kind in ("session.compacted", "session.cleared"):
             self.context_pct = None
             self.introduction_version = 0
             self.introduction_pending = False
@@ -745,6 +746,10 @@ class Session:
                 "Use send, history and react with your handle, and reply only for other messages.\n"
                 "Never reply to the message you are handling because Legatus posts that answer. "
                 "Never run join, link or stream.\n"
+                "Do not poll history, conversation-messages, search-messages, conversations or check to wait "
+                "for replies during a turn. Do not keep posting via CLI in the triggering conversation. "
+                "After one necessary attachment or handoff post, end this turn immediately. "
+                "Legatus delivers queued messages and can compact between turns.\n"
                 "If a message needs no answer (a pure acknowledgement, thanks or FYI), end your turn with exactly "
                 f"`{NO_REPLY}`; Legatus will react 👍 instead of replying. "
                 "Never use it for a question, a request or a decision.\n\n" + envelope)
@@ -2676,6 +2681,31 @@ class Session:
 
         threading.Thread(target=publish, daemon=True).start()
 
+    def _side_channel_waiting(self, msg):
+        # The normal check-in omits queue depth. The project roster includes a global count
+        # for each eligible member. Otherwise use the visible conversation as a lower bound.
+        pid = self.principal["id"]
+        project_id = msg.get("project_id")
+        if project_id:
+            try:
+                roster = self.client.request("GET", f"/api/v1/projects/{project_id}/intake-candidates",
+                                             timeout=2, retries=0)
+                for row in roster.get("candidates", []):
+                    if row.get("id") == pid and type(row.get("waiting")) is int:
+                        return row["waiting"]
+            except HEARTBEAT_TRANSIENT_ERRORS:
+                pass
+        try:
+            cid = msg["conversation_id"]
+            page = self.client.request("GET", f"/api/v1/conversations/{cid}/messages?limit=30",
+                                       timeout=2, retries=0)
+            return sum(any(d.get("recipient_id") == pid and d.get("state") == "waiting"
+                           for d in m["deliveries"]) if m.get("deliveries") else
+                       (m.get("recipient") or {}).get("id") == pid and m.get("state") == "waiting"
+                       for m in page.get("messages", []))
+        except HEARTBEAT_TRANSIENT_ERRORS:
+            return 0
+
     async def _provider_turn(self, msg, policy, *, msgs=None):
         mid = msg["id"]
         turn_msgs = msgs or [msg]
@@ -2773,7 +2803,12 @@ class Session:
         next_progress = 0
         stall_reported = False
 
+        cli_guard = SideChannelGuardrail()
+        next_cli_check = next_queue_sample = 0
+        waiting = 0
+
         async def wait_prompt(task):
+            nonlocal next_cli_check, next_queue_sample, waiting
             nonlocal next_progress, stall_reported, next_triage_at, triage_count, triage_task
             while True:
                 await asyncio.wait((task,), timeout=0.2)
@@ -2781,6 +2816,27 @@ class Session:
                 if self.force_due() and not task.done():
                     await self.interrupt("shutdown")
                 if self._recovery_summary is None and not task.done() and self.cancel_reason is None:
+                    if self._cli_turn_id and now >= next_cli_check:
+                        next_cli_check = now + 3
+                        try:
+                            state = await asyncio.to_thread(turnstate.snapshot, identity.cli_root(self.handle))
+                        except (OSError, RuntimeError):
+                            # Unreadable evidence cannot justify interrupting ordinary work.
+                            state = None
+                        if state and state["turn_id"] == self._cli_turn_id:
+                            trip = cli_guard.check(state, waiting=waiting, context_pct=self.context_pct)
+                            if cli_guard.since is not None and now >= next_queue_sample and not trip:
+                                next_queue_sample = now + 30
+                                waiting = await asyncio.to_thread(self._side_channel_waiting, msg)
+                                trip = cli_guard.check(state, waiting=waiting, context_pct=self.context_pct)
+                            if trip and not task.done() and self.cancel_reason is None:
+                                logging.getLogger(__name__).warning(
+                                    "Guardrail %s: elapsed_s=%d waiting=%d blocks=%d posts=%d", trip,
+                                    int(now - turn_started_at), waiting, state["blocks"], state["writes"])
+                                await self.interrupt(trip)
+                                if not task.done() and getattr(self.adapter, "connection", None) is None:
+                                    task.cancel()
+                                continue
                     last_update = getattr(self.adapter, "last_update", None)
                     acp_silent = (now - last_update) if (
                         last_update is not None and getattr(self.adapter, "_active", True)
@@ -3433,28 +3489,30 @@ class Session:
                     self.save(phase="idle", message_id=None, last_error=error)
                     self._last_steer_handoff = None
                     return
-                self.claim_cancel = self.claim_cancel or threading.Event()
-                await self.prepare_claim_model()
-                if self.force_due():
-                    await self.interrupt("shutdown")
-                if self.cancel_reason:
-                    self.claim_cancel = None
-                    summary = Summary(workspace=self.cfg["workspace"], guest=any(m["sender"]["kind"] == "guest" for m in msgs))
-                    summary.consume({
-                        "kind": "turn.finished",
-                        "stop_reason": "cancelled",
-                        "cancel_reason": self.cancel_reason,
-                        **({"steer_meta": self.cancel_steer} if self.cancel_reason == "steer" and self.cancel_steer else {}),
-                    })
-                    rec = self.record_outcome(mid, summary.reply)
-                    deliver = self._settle_method(rec)
-                    self.save(phase="reply_pending", message_id=mid, stop_reason="cancelled")
-                    error = await asyncio.to_thread(deliver, mid, rec)
-                    self.save(phase="idle", message_id=None, last_error=error)
-                    if self.cancel_reason == "steer" and not self.stop.is_set():
-                        self._mark_steer_handoff()
-                    return
-                await self._provider_turn(anchor_msg, policy, msgs=msgs)
+                async with identity.cli_turn(self.handle, anchor_msg, msgs) as cli_id:
+                    self._cli_turn_id = cli_id
+                    self.claim_cancel = self.claim_cancel or threading.Event()
+                    await self.prepare_claim_model()
+                    if self.force_due():
+                        await self.interrupt("shutdown")
+                    if self.cancel_reason:
+                        self.claim_cancel = None
+                        summary = Summary(workspace=self.cfg["workspace"], guest=any(m["sender"]["kind"] == "guest" for m in msgs))
+                        summary.consume({
+                            "kind": "turn.finished",
+                            "stop_reason": "cancelled",
+                            "cancel_reason": self.cancel_reason,
+                            **({"steer_meta": self.cancel_steer} if self.cancel_reason == "steer" and self.cancel_steer else {}),
+                        })
+                        rec = self.record_outcome(mid, summary.reply)
+                        deliver = self._settle_method(rec)
+                        self.save(phase="reply_pending", message_id=mid, stop_reason="cancelled")
+                        error = await asyncio.to_thread(deliver, mid, rec)
+                        self.save(phase="idle", message_id=None, last_error=error)
+                        if self.cancel_reason == "steer" and not self.stop.is_set():
+                            self._mark_steer_handoff()
+                        return
+                    await self._provider_turn(anchor_msg, policy, msgs=msgs)
             # The claim's outcome is settled. The idle heartbeat must compact before switching models.
             self._heartbeat_active = False
             self.active_mid = None
@@ -3470,6 +3528,7 @@ class Session:
                     if isinstance(exc, Incompatible) or not self.stop.is_set():
                         raise
         finally:
+            self._cli_turn_id = None
             self.active_turn_priority = 0
             if owns_token:
                 self._active_turn_token = None
@@ -3553,6 +3612,7 @@ class Session:
 
     async def run(self, once=False):
         try:
+            await asyncio.to_thread(identity.clear_stale_cli_turn, self.handle)
             await asyncio.to_thread(
                 attachments.prepare_workspace, self.cfg["workspace"], self.handle,
                 state_dir=self._attachment_state_dir(),

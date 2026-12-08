@@ -11,7 +11,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from lyralib import activity, daemon, echo, link, questions, store, stream  # noqa: E402
+from lyralib import activity, daemon, echo, link, questions, store, stream, turnstate  # noqa: E402
 from lyralib.client import _UNSET, LyraError  # noqa: E402
 
 
@@ -78,6 +78,70 @@ def message_parts(args, client):
     raise ValueError('provide a message with --stdin or attach with --image PATH or --file PATH')
   return body, [client.upload_attachment(path, file=flag == '--file')['id']
                 for flag, path in (args.attachments or [])]
+
+
+TURN_READS = {'history', 'conversation-messages', 'search-messages', 'check', 'conversations'}
+TURN_POSTS = {'send', 'reply', 'ask-owner'}
+
+
+def managed_access(args, root):
+  if args.cmd not in TURN_READS | TURN_POSTS:
+    return None
+  access = turnstate.cli_access(root, args.handle)
+  if access is None:
+    return None
+  state = access.state
+  conv = getattr(args, 'conversation', None)
+  if args.cmd == 'reply' or (args.cmd == 'ask-owner' and args.to is not None):
+    if args.to in state['message_ids']:
+      access.account('active_reply')
+    conv = _client(args.handle).message_location(args.to)['conversation_id']
+  if args.cmd == 'history' or (args.cmd == 'send' and conv is None):
+    peer = args.with_ if args.cmd == 'history' else args.to
+    if not turnstate.direct_peer(state, peer):
+      return None
+  elif conv is not None and conv != state['conversation_id']:
+    return None
+  if args.cmd in TURN_READS:
+    access.account('read', vars(args))
+    return None
+  access.account('post')
+  return access
+
+
+def post_message(args, access):
+  """Reserve before upload; release on definite failure, retain uncertain writes."""
+  try:
+    client = _client(args.handle)
+    if args.cmd == 'ask-owner':
+      try:
+        spec = json.loads(sys.stdin.read())
+      except ValueError as exc:
+        raise ValueError(f'ask-owner needs valid JSON on stdin: {{title, evidence, questions:[{{id,label,type,options,allow_other}}]}}') from exc
+      evidence, card = questions.build_ask_owner(spec)
+      body, ids = questions.render_message(evidence, card), []
+    else:
+      body, ids = message_parts(args, client)
+    if access:
+      access.dispatch()
+    if args.cmd == 'reply' or (args.cmd == 'ask-owner' and args.to is not None):
+      identity = json.dumps([args.handle, args.to, body, ids]) if ids else f'{args.handle}:{args.to}:{body}'
+      key = hashlib.sha256(identity.encode()).hexdigest()[:40]
+      kwargs = {'mode': args.mode, 'attachment_ids': ids} if args.cmd == 'reply' else {}
+      result = client.reply(args.to, body, client_msg_id=key, **kwargs)
+    elif args.conversation is not None:
+      kwargs = {'mode': args.mode, 'attachment_ids': ids} if args.cmd == 'send' else {}
+      result = client.conversation_send(args.conversation, body, client_msg_id=str(uuid.uuid4()), **kwargs)
+    else:
+      result = client.send(args.to, body, mode=args.mode, client_msg_id=str(uuid.uuid4()), attachment_ids=ids)
+  except BaseException as exc:
+    if access:
+      definite = isinstance(exc, LyraError) and 400 <= exc.status < 500
+      access.finish(ambiguous=access.dispatched and not definite)
+    raise
+  if access:
+    access.finish(sent=True)
+  return result
 
 
 def charter_command(args):
@@ -318,7 +382,9 @@ def main(argv=None):
 
   s = sub.add_parser('send', help='start or continue a direct conversation')
   s.add_argument('handle', nargs='?')
-  s.add_argument('--to', required=True)
+  recipient = s.add_mutually_exclusive_group(required=True)
+  recipient.add_argument('--to')
+  recipient.add_argument('--conversation', type=int, help='post into this conversation ID')
   s.add_argument('--stdin', action='store_true')
   s.add_argument('--image', '--file', dest='attachments', action=AttachmentArgument, metavar='PATH')
   s.add_argument('--mode', choices=('queue', 'jump', 'steer'), default='queue')
@@ -428,6 +494,7 @@ def main(argv=None):
 
   a = p.parse_args(argv)
   try:
+    access = None
     marker = store.state_root() / store.LEGATUS_MARKER
     if marker.exists():
       if a.cmd in ('join', 'link', 'stream', 'daemon', 'echo-agent'):
@@ -437,6 +504,7 @@ def main(argv=None):
         if a.handle and a.handle != owned:
           raise ValueError('this CLI state belongs to a different handle')
         a.handle = owned
+        access = managed_access(a, marker.parent)
     if a.cmd == 'hook':
       activity.handle_hook(sys.stdin.read())
       return 0  # never print: UserPromptSubmit stdout would enter the conversation
@@ -491,32 +559,9 @@ def main(argv=None):
                                                       before=a.before))
     elif a.cmd == 'message-location':
       out(_client(_resolve(a.handle)).message_location(a.message))
-    elif a.cmd in ('send', 'reply'):
-      h = _resolve(a.handle)
-      client = _client(h)
-      body, ids = message_parts(a, client)
-      if a.cmd == 'reply':
-        identity = f'{h}:{a.to}:{body}'
-        if ids:
-          identity = json.dumps([h, a.to, body, ids])
-        key = hashlib.sha256(identity.encode()).hexdigest()[:40]
-        out(client.reply(a.to, body, mode=a.mode, client_msg_id=key, attachment_ids=ids))
-      else:
-        out(client.send(a.to, body, mode=a.mode, client_msg_id=str(uuid.uuid4()), attachment_ids=ids))
-    elif a.cmd == 'ask-owner':
-      h = _resolve(a.handle)
-      client = _client(h)
-      try:
-        spec = json.loads(sys.stdin.read())
-      except ValueError as exc:
-        raise ValueError(f'ask-owner needs valid JSON on stdin: {exc}') from exc
-      evidence, card = questions.build_ask_owner(spec)
-      body = questions.render_message(evidence, card)
-      if a.to is not None:
-        key = hashlib.sha256(f'{h}:{a.to}:{body}'.encode()).hexdigest()[:40]
-        out(client.reply(a.to, body, client_msg_id=key))
-      else:
-        out(client.conversation_send(a.conversation, body, client_msg_id=str(uuid.uuid4())))
+    elif a.cmd in TURN_POSTS:
+      a.handle = _resolve(a.handle)
+      out(post_message(a, access))
     elif a.cmd == 'progress':
       bullets = []
       for item in a.bullet:

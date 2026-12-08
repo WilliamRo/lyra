@@ -860,6 +860,7 @@ class AcpModePermissionAndUsageTests(KimiIsolatedMixin, unittest.TestCase):
         self.assertEqual(res_async["stopReason"], "end_turn")
         deltas_async = [e["text"] for e in evs_async if e.get("kind") == "message.delta"]
         self.assertEqual(deltas_async, ["Start answer. ", "Note: Compaction completed. is a status line. ", "End answer."])
+        self.assertEqual(sum(e.get("kind") == "session.compacted" for e in evs_async), 1)
         finals_async = [e["text"] for e in evs_async if e.get("kind") == "message.final"]
         self.assertEqual(finals_async, ["Start answer. Note: Compaction completed. is a status line. End answer."])
 

@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 from test_legatus_host import Isolated, fixture
 from legatuslib import config, host
 from legatuslib.connector import store, LyraError
+from legatuslib.events import NO_TEXT, STEP_END, Summary
 from legatuslib.session import Session, INTRODUCTION_VERSION
 
 
@@ -121,7 +122,154 @@ class ProviderTests(Isolated, unittest.IsolatedAsyncioTestCase):
         self.assertFalse((w.directory / "ledger.json").exists())
         await w.adapter.prompt("[message]\nbody")
         self.assertTrue(self.prompts()[-1].startswith("Lyra session identity:"))
+        self.assertIn("Do not poll history", self.prompts()[-1])
+        self.assertIn("end this turn immediately", self.prompts()[-1])
         self.assertEqual((w.compaction.turns, w.compaction.last["after_pct"], w.context_pct), (1, 21, 21))
+
+    async def test_split_acp_notice_reintroduces_rules_for_one_delivery(self):
+        def chunks(*parts):
+            return [{"update": {**TEXT, "content": {"type": "text", "text": part}}} for part in parts]
+
+        w = self.worker
+        w.adapter.compact_mode = "async"
+        self.fake([], turns=[chunks("Before. ", "Compaction ", "completed.", "After."),
+                             chunks("Compaction ", "can take time. ", "Compaction "),
+                             chunks("completed.")])
+        await w.open_adapter()
+        w.introduction_version = INTRODUCTION_VERSION
+        w.persist_session()
+        with patch.object(w.adapter, "on_event", wraps=w.on_event) as events:
+            await w.adapter.prompt("[first]\nbody")
+            self.assertEqual(store.read_json(w.state_path)["introduction_version"], 0)
+            await w.adapter.prompt("[second]\nbody")
+            await w.adapter.prompt("[third]\nbody")
+        seen = [call.args[0] for call in events.call_args_list]
+        self.assertEqual(sum(event["kind"] == "session.compacted" for event in seen), 1)
+        self.assertEqual([event["text"] for event in seen if event["kind"] == "message.final"],
+                         ["Before. After.", "Compaction can take time. Compaction ", "completed."])
+        self.assertEqual(["Do not poll history" in prompt for prompt in self.prompts()], [False, True, False])
+        self.assertEqual(store.read_json(w.state_path)["introduction_version"], INTRODUCTION_VERSION)
+
+    async def test_acp_compaction_statistics_stay_out_of_streamed_replies(self):
+        marker = "Compaction completed."
+        stats = "\n- Messages compacted: 4\n- Tokens before: 2000\n- Tokens after: 400"
+        answer = "\n- Tokens after deployment: unchanged."
+        cases = [
+            ([marker + stats, answer], answer),
+            ([marker, stats, answer], answer),
+            ([marker + stats + answer], answer),
+            (list(marker + stats) + [answer], answer),
+            ([marker, "\r", "\n- Messages com", "pacted: 4", "\r\n- Tokens after: ", "4", "00", "Next"], "Next"),
+            ([marker, "\n- Tokens before: ", "review"], "\n- Tokens before: review"),
+            ([marker, "\n- Tokens be"], "\n- Tokens be"),
+            ([marker, stats, "\n"], ""),
+            ([stats], stats),  # These labels are ordinary text outside a completion notice.
+        ]
+        turns = [[{"update": {**TEXT, "content": {"type": "text", "text": part}}}
+                  for part in parts] for parts, _ in cases]
+        self.worker.adapter.compact_mode = "async"
+        self.fake([], turns=turns)
+        await self.worker.open_adapter()
+        for index, (parts, expected) in enumerate(cases):
+            with self.subTest(index=index), patch.object(self.worker.adapter, "on_event",
+                                                        wraps=self.worker.on_event) as events:
+                await self.worker.adapter.prompt("[message]\nbody")
+                seen = [call.args[0] for call in events.call_args_list]
+                self.assertEqual([e["text"] for e in seen if e["kind"] == "message.final"], [expected])
+                self.assertEqual("".join(e["text"] for e in seen if e["kind"] == "message.delta"), expected)
+                self.assertEqual(sum(e["kind"] == "session.compacted" for e in seen), "".join(parts).count(marker))
+
+    async def test_async_first_reply_chunk_changes_owner_progress_from_thinking_to_working(self):
+        w = self.worker
+        w.adapter.compact_mode = "async"
+        thought = {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Considering it."}}
+        answer = {**TEXT, "content": {"type": "text", "text": "answer begins"}}
+        self.fake([{"update": thought}, {"update": answer}])
+        # Give each frame a progress tick outside the three-second reporting throttle.
+        w.owner_summary = Summary(clock=iter((0, 4)).__next__, workspace=w.cfg["workspace"], audience="private")
+        w.summary.set_owner_sink(w.owner_summary)
+        progress = []
+        dispatch = w.adapter._notification
+
+        def observe(method, params):
+            dispatch(method, params)
+            update = params.get("update", {})
+            if update.get("sessionUpdate") in ("agent_thought_chunk", "agent_message_chunk"):
+                packet = w.owner_summary.progress()
+                progress.append(packet["summary"] if packet else None)
+
+        with patch.object(w.adapter, "_notification", side_effect=observe):
+            await w.open_adapter()
+            await w.adapter.prompt("[message]\nbody")
+        self.assertEqual(progress, ["Thinking", "Working"])
+        self.assertEqual(w.owner_summary.reply, "answer begins")
+
+    async def test_async_reply_fragments_keep_their_step_in_both_summaries(self):
+        def text(value):
+            return {"update": {**TEXT, "content": {"type": "text", "text": value}}}
+
+        call = {"update": {"sessionUpdate": "tool_call", "toolCallId": "t", "kind": "read"}}
+        done = {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed"}}
+        plan = {"update": {"sessionUpdate": "plan", "entries": []}}
+        denied = {"permission": {"toolCall": {"toolCallId": "t", "kind": "execute"},
+                                 "options": [{"kind": "reject_once", "optionId": "r"}]}}
+        notice = {"update": {"sessionUpdate": "notice", "title": "Starting work"}}
+        thought = {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Next."}}}
+        denial = ("Stopped: this host's read-only setting doesn't allow running commands. "
+                  "Ask the host owner for more access, or ask again without that step.")
+        cases = [
+            ([text("Checking. "), text("A"), call, done, text("Fix is ready.")], "Fix is ready.", True),
+            ([text("Context"), call, done], "Context\n" + STEP_END, False),
+            ([text("Compaction "), text("can take time."), call, text("Done.")], "Done.", True),
+            ([call, text("/"), done, text("A")], "A", True),
+            ([text("A"), denied], "A\n" + denial, False),
+            ([text("Compaction "), plan, text("completed.")], "completed.", True),
+            ([text("Compaction "), notice, text("completed.")], "Compaction completed.", True),
+            ([text("Compaction "), thought, text("completed.")], "Compaction completed.", True),
+            ([text("Compaction completed.\n- Tokens be"), call, text("Done.")], "Done.", True),
+            ([text("Compaction completed.\n- Tokens after: 4"), call, text("12 items.")], "12 items.", True),
+            ([text("Compaction "), {"update": USAGE}, text("completed."), call, done], NO_TEXT, False),
+        ]
+        w = self.worker
+        w.adapter.compact_mode = "async"
+        w.adapter.policy = "read_only"
+        w.owner_summary = Summary(workspace=w.cfg["workspace"], audience="private")
+        w.summary.set_owner_sink(w.owner_summary)
+        self.fake([], turns=[steps for steps, _, _ in cases])
+        await w.open_adapter()
+        for index, (_, expected, has_answer) in enumerate(cases):
+            with self.subTest(index=index):
+                await w.adapter.prompt("[message]\nbody")
+                for summary in (w.summary, w.owner_summary):
+                    self.assertEqual((summary.reply, summary._has_final_answer), (expected, has_answer))
+                self.assertEqual(w.summary._step_offsets, w.owner_summary._step_offsets)
+                self.assertEqual(w._can_recover_empty_reply("end_turn"), expected == NO_TEXT)
+
+    async def test_provider_in_turn_compaction_persists_next_introduction(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from legatuslib.codex import CodexSession
+        from legatuslib.claude import ClaudeSession
+        from legatuslib.connector import store
+
+        w = self.worker
+        await self.open()
+        for kind in ("claude", "codex"):
+            w.introduction_version = INTRODUCTION_VERSION
+            w.introduction_pending = True
+            w.persist_session()
+            if kind == "claude":
+                conn = object()
+                adapter = SimpleNamespace(connection=conn, operation="prompt", on_event=w.on_event)
+                ClaudeSession._on_frame(adapter, conn, {"type": "system", "subtype": "compact_boundary"})
+            else:
+                adapter = SimpleNamespace(operation="prompt", session_id="s", turn_id="t",
+                                          terminal=Mock(done=lambda: False), on_event=w.on_event)
+                CodexSession.notify(adapter, "item/completed", {"threadId": "s", "turnId": "t",
+                                    "item": {"type": "contextCompaction"}})
+            self.assertFalse(w.introduction_pending)
+            self.assertEqual(store.read_json(w.state_path)["introduction_version"], 0)
+            self.assertIn("end this turn immediately", w.introduce("[message]"))
 
     async def test_replay_before_and_after_load_and_capability_withdrawal(self):
         w = self.worker

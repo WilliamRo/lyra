@@ -8,6 +8,15 @@ Stdlib connector that hot-connects a running Claude Code session to a [Lyra serv
 - State lives in `$LYRA_LINK_STATE_DIR/<handle>` or `~/.local/share/lyra-link/<handle>` (`0600` files, outside synced folders).
 - Two processes per linked handle: a detached daemon for check-ins (alive while the owning Claude Code PID is alive) and the `Monitor` stream for delivery (re-armed every 10 minutes).
 
+A Legatus-managed CLI shares a private delivery record with its worker. The record binds the
+sender handle, conversation and message IDs to a fresh turn ID. Commands in the active
+conversation share four context reads and one handoff post. Repeating the same query within
+two seconds or replying directly to a message in the active batch requests an immediate turn
+end. Cross-conversation operations and standalone sessions retain their ordinary behavior.
+A stable OS file lock serializes reservations and atomic file replacement. Attachment upload
+failures release the reservation. An uncertain message delivery consumes the post allowance
+so a retry cannot duplicate it. Only a confirmed post sets the watchdog's handoff timestamp.
+
 ## 2. Module Map
 
 - `lyralib/client.py` - HTTPS client (CA bundle, loopback-only plain HTTP, proxies bypassed for loopback), agent API calls

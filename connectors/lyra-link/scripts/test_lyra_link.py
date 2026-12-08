@@ -41,6 +41,139 @@ class Base(unittest.TestCase):
     os.environ.pop('LYRA_LINK_STATE_DIR', None)
 
 
+class ManagedTurnTests(Base):
+  def setUp(self):
+    super().setUp()
+    self.addCleanup(shutil.rmtree, self.tmp, True)
+    self.root = Path(self.tmp)
+    self.guard = lyra_link.turnstate
+    self.handle = 'worker'
+    self.msg = dict(id=17, conversation_id=4, conversation_kind='owner_agent',
+                    sender=dict(kind='owner', handle='owner', id=1))
+    store.write_json(self.root / store.LEGATUS_MARKER, {'handle': self.handle})
+    self.start()
+    self.client = Mock()
+    self.client.message_location.side_effect = lambda mid: {'conversation_id': 4 if mid == 19 else 5}
+    self.client.upload_attachment.return_value = {'id': 12}
+
+  def start(self):
+    return self.guard.start(self.root, self.handle, self.msg, [dict(id=16), self.msg])
+
+  def call(self, cmd, *args):
+    with patch.object(lyra_link, '_client', return_value=self.client), patch.object(lyra_link, 'out'), \
+         patch.object(sys, 'stdin', io.StringIO('handoff')):
+      return lyra_link.main([cmd, self.handle, *args])
+
+  def test_scope_batch_reply_and_one_handoff(self):
+    for mid in (16, 17):
+      self.assertEqual(self.call('reply', '--to', str(mid), '--file', 'unused'), 1)
+    self.client.message_location.assert_not_called()
+    self.client.upload_attachment.assert_not_called()
+    for _ in range(5):
+      self.assertEqual(self.call('reply', '--to', '20', '--stdin'), 0)
+      self.assertEqual(self.call('send', '--to', 'other', '--stdin'), 0)
+      self.assertEqual(self.call('history', '--with', 'other'), 0)
+    self.assertEqual(self.call('reply', '--to', '19', '--file', 'fixture'), 0)
+    self.assertEqual(self.call('send', '--conversation', '4', '--file', 'unused'), 1)
+    self.assertEqual(self.call('send', '--to', '01', '--stdin'), 1)
+    self.client.upload_attachment.assert_called_once()
+    state = self.guard.snapshot(self.root)
+    self.assertEqual((state['reads'], state['writes'], state['blocks']), (0, 1, 4))
+    self.assertIsNotNone(state['side_channel_post_at'])
+
+  def test_dm_handle_and_id_share_one_handoff_even_with_mixed_case(self):
+    self.msg.update(conversation_kind='agent_agent', sender=dict(kind='agent', handle='  PeEr  ', id=23))
+    self.start()
+    self.assertEqual(self.call('send', '--to', '@pEeR', '--stdin'), 0)
+    self.assertEqual(self.call('send', '--to', '023', '--stdin'), 1)
+    self.assertEqual(self.call('send', '--to', 'another', '--stdin'), 0)
+
+    for handle in (None, '', '  '):
+      with self.subTest(handle=handle):
+        self.msg['sender']['handle'] = handle
+        self.start()
+        state = self.guard.snapshot(self.root)
+        self.assertEqual(state['peer_aliases'], ['23'])
+        self.assertFalse(self.guard.direct_peer(state, ''))
+
+  def test_read_budgets_across_commands_and_standalone(self):
+    self.assertEqual(self.call('conversation-messages', '--conversation', '4'), 0)
+    self.assertEqual(self.call('conversation-messages', '--conversation', '4'), 1)
+    self.assertEqual(self.call('conversation-messages', '--conversation', '5'), 0)
+    self.assertEqual(self.call('history', '--with', '@OWNER'), 0)
+    self.assertEqual(self.call('search-messages', '--query', 'fixture'), 0)
+    self.assertEqual(self.call('conversations'), 0)
+    self.assertEqual(self.call('check'), 1)
+    self.assertEqual(self.call('search-messages', '--conversation', '5', '--query', 'fixture'), 0)
+    (self.root / store.LEGATUS_MARKER).unlink()
+    for _ in range(5):
+      self.assertEqual(self.call('reply', '--to', '17', '--stdin'), 0)
+      self.assertEqual(self.call('conversation-messages', '--conversation', '4'), 0)
+    self.assertEqual(self.guard.snapshot(self.root)['reads'], 4)
+
+  def test_interleaved_reads_observe_each_query_window_and_shared_limit(self):
+    with patch.object(self.guard, 'time', wraps=time) as clock:
+      for elapsed, query, status in (
+          (0, 'alpha', 0), (.5, 'beta', 0), (1, 'alpha', 1),
+          (2, 'alpha', 0), (2.25, 'beta', 1), (2.5, 'beta', 0), (6, 'gamma', 1)):
+        with self.subTest(elapsed=elapsed, query=query):
+          clock.time.return_value = 100 + elapsed
+          self.assertEqual(self.call('search-messages', '--conversation', '4', '--query', query), status)
+    calls = self.client.search_messages.call_args_list
+    self.assertEqual([call.args[0] for call in calls], ['alpha', 'beta', 'alpha', 'beta'])
+    state = self.guard.snapshot(self.root)
+    self.assertEqual((state['reads'], state['blocks']), (4, 3))
+
+  def test_legacy_last_read_survives_an_intervening_query(self):
+    signature = {'query': 'alpha'}
+    digest = hashlib.sha256(json.dumps(signature).encode()).hexdigest()
+    state = self.guard.snapshot(self.root)
+    state.update(last_query=digest, last_read_at=100, reads=1)
+    self.guard._save(self.root, state)
+    access = self.guard.cli_access(self.root, self.handle)
+    with patch.object(self.guard, 'time', wraps=time) as clock:
+      clock.time.return_value = 100.5
+      access.account('read', {'query': 'beta'})
+      clock.time.return_value = 101
+      with self.assertRaisesRegex(RuntimeError, 'read limit'):
+        access.account('read', signature)
+    self.assertEqual(self.guard.snapshot(self.root)['reads'], 2)
+
+  def test_failed_post_and_generation_safe_cleanup(self):
+    self.client.upload_attachment.side_effect = ValueError('bad attachment')
+    self.assertEqual(self.call('send', '--to', 'owner', '--file', 'fixture'), 1)
+    self.assertEqual(self.call('send', '--to', 'owner', '--stdin'), 0)
+    old = self.guard.cli_access(self.root, self.handle)
+    fresh = self.start()
+    with self.assertRaisesRegex(RuntimeError, 'ended'):
+      old.account('post')
+    self.guard.clear(self.root, old.turn_id)
+    self.assertEqual(self.guard.snapshot(self.root)['turn_id'], fresh)
+    self.guard.clear(self.root, fresh)
+    self.assertIsNone(self.guard.cli_access(self.root, self.handle))
+
+  def test_processes_share_one_private_atomic_reservation(self):
+    script = ("from lyralib import store, turnstate; "
+              "a=turnstate.cli_access(store.state_root(),'worker'); a.account('post'); a.finish(sent=True)")
+    workers = [subprocess.Popen([sys.executable, '-B', '-c', script],
+                                cwd=Path(lyra_link.__file__).parent, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE) for _ in range(4)]
+    for worker in workers:
+      worker.communicate(timeout=30)
+    self.assertEqual(sorted(w.returncode for w in workers), [0, 1, 1, 1])
+    self.assertEqual(self.guard.snapshot(self.root)['blocks'], 3)
+    path = self.root / store.LEGATUS_TURN_FILE
+    if os.name == 'nt':
+      acl_cmd = ("$a=Get-Acl -LiteralPath $env:TEST_TURN_FILE; "
+                 "$s=$a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]); "
+                 "if (!$a.AreAccessRulesProtected -or @($s).Count -ne 1 -or "
+                 "$s[0].IdentityReference -ne [Security.Principal.WindowsIdentity]::GetCurrent().User) {exit 1}")
+      subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', acl_cmd],
+                     env={**os.environ, 'TEST_TURN_FILE': str(path)}, check=True, timeout=20)
+    else:
+      self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+
 class ActivityTests(Base):
 
   def hook(self, event, now):
