@@ -184,6 +184,14 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
   container-name: gantt;
 }
 
+.tg-root,
+.tg-root svg,
+.tg-root svg text {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
 .tg-root[hidden] {
   display: none;
 }
@@ -883,6 +891,17 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
   display: flex;
   flex-direction: column;
   gap: .6rem;
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+.tg-sheet-card .tg-sheet-title,
+.tg-sheet-card .tg-sheet-main,
+.tg-sheet-card .tg-sheet-sub {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
 }
 
 .tg-sheet-head {

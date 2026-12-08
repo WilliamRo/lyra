@@ -24,7 +24,7 @@ if str(REPO_ROOT / "server" / "tests") not in sys.path:
 
 import fake_openai_local_server as fake_srv  # noqa: E402
 import test_server as board_fixture  # noqa: E402
-from legatuslib import config, guardrails, health, local_tools, probe, versions  # noqa: E402
+from legatuslib import attachments, config, guardrails, health, local_tools, probe, versions  # noqa: E402
 from legatuslib.connector import store  # noqa: E402
 from legatuslib.events import Summary  # noqa: E402
 from legatuslib.jsonrpc import TransportError  # noqa: E402
@@ -788,6 +788,294 @@ class ToolsAndPolicyMatrixTests(_EnvFixture, unittest.TestCase):
             local_tools.authorize_tool_call(
                 "write_file", {"path": "x.txt", "content": "a"}, policy="full_access",
                 workspace=self.workspace, guest_turn=True,
+            )[0]
+        )
+
+    def test_attachments_dir_read_only_under_protected_dirs(self):
+        session_dir = _private_dir(self.state / "sessions" / "qwen-synced")
+        att_dir = _private_dir(session_dir / "attachments")
+        mid_dir = _private_dir(att_dir / "42")
+        note = mid_dir / "note.txt"
+        note.write_text("line1\nattachment-secret-line\n", encoding="utf-8")
+        creds = session_dir / "credentials.json"
+        creds.write_text('{"token":"top-secret"}\n', encoding="utf-8")
+
+        sibling_att = _private_dir(self.state / "sessions" / "other-agent" / "attachments" / "42")
+        sibling_note = sibling_att / "secret.txt"
+        sibling_note.write_text("other-agent-secret\n", encoding="utf-8")
+        esc_link = mid_dir / "escape.txt"
+        has_link = _try_symlink(esc_link, creds)
+        outside_file = self.outside / "att_outside_secret.txt"
+        outside_file.write_text("outside-secret-line\n", encoding="utf-8")
+        ext_link = mid_dir / "ext_link.txt"
+        has_ext_link = _try_symlink(ext_link, outside_file)
+        same_link = mid_dir / "same_link.txt"
+        has_same_link = _try_symlink(same_link, note)
+        reparse_file = mid_dir / "reparse.txt"
+        reparse_file.write_text("reparse-secret-line\n", encoding="utf-8")
+        junc_dir = _private_dir(att_dir / "88")
+        junc_note = junc_dir / "junc.txt"
+        junc_note.write_text("junc-secret-line\n", encoding="utf-8")
+
+        pdirs = local_tools.default_protected_dirs(self.workspace, session_dir=session_dir)
+
+        for pol in ("read_only", "workspace_write", "allow_all", "full_access"):
+            for name, args in (
+                ("read_file", {"path": str(note)}),
+                ("list_dir", {"path": str(att_dir)}),
+                ("list_dir", {"path": str(mid_dir)}),
+                ("grep", {"path": str(att_dir), "pattern": "attachment-secret-line"}),
+                ("grep", {"path": str(note), "pattern": "attachment-secret-line"}),
+            ):
+                ok_auth, _, _, reason = local_tools.authorize_tool_call(
+                    name, args, policy=pol, workspace=self.workspace,
+                    protected_dirs=pdirs, attachments_dir=att_dir,
+                )
+                self.assertTrue(ok_auth, (pol, name, args, reason))
+                ok_exec, out = local_tools.execute_tool(
+                    name, args, policy=pol, workspace=self.workspace,
+                    protected_dirs=pdirs, attachments_dir=att_dir,
+                )
+                self.assertTrue(ok_exec, (pol, name, args, out))
+                if name in ("read_file", "grep"):
+                    self.assertIn("attachment-secret-line", out)
+                else:
+                    self.assertNotIn("top-secret", out)
+                    self.assertNotIn("credentials.json", out)
+
+            for denied_name, denied_args in (
+                ("edit_file", {"path": str(note), "old_string": "line1", "new_string": "pwn"}),
+                ("write_file", {"path": str(mid_dir / "evil.txt"), "content": "pwn"}),
+                ("run_command", {"command": "echo hi", "cwd": str(att_dir)}),
+                ("run_command", {"command": "echo hi", "cwd": str(mid_dir)}),
+            ):
+                ok_auth, *_ = local_tools.authorize_tool_call(
+                    denied_name, denied_args, policy=pol, workspace=self.workspace,
+                    protected_dirs=pdirs, attachments_dir=att_dir,
+                )
+                self.assertFalse(ok_auth, (pol, denied_name, denied_args))
+                ok_exec, _ = local_tools.execute_tool(
+                    denied_name, denied_args, policy=pol, workspace=self.workspace,
+                    protected_dirs=pdirs, attachments_dir=att_dir,
+                )
+                self.assertFalse(ok_exec, (pol, denied_name, denied_args))
+
+            for blocked_name, blocked_args in (
+                ("read_file", {"path": str(creds)}),
+                ("read_file", {"path": str(att_dir / ".." / "credentials.json")}),
+                ("read_file", {"path": str(sibling_note)}),
+                ("list_dir", {"path": str(session_dir)}),
+                ("grep", {"path": str(att_dir / ".."), "pattern": "top-secret"}),
+                ("grep", {"path": str(sibling_att), "pattern": "other-agent-secret"}),
+            ):
+                ok_auth, *_ = local_tools.authorize_tool_call(
+                    blocked_name, blocked_args, policy=pol, workspace=self.workspace,
+                    protected_dirs=pdirs, attachments_dir=att_dir,
+                )
+                self.assertFalse(ok_auth, (pol, blocked_name, blocked_args))
+                ok_exec, _ = local_tools.execute_tool(
+                    blocked_name, blocked_args, policy=pol, workspace=self.workspace,
+                    protected_dirs=pdirs, attachments_dir=att_dir,
+                )
+                self.assertFalse(ok_exec, (pol, blocked_name, blocked_args))
+
+            if has_link:
+                self.assertFalse(
+                    local_tools.authorize_tool_call(
+                        "read_file", {"path": str(esc_link)}, policy=pol,
+                        workspace=self.workspace, protected_dirs=pdirs, attachments_dir=att_dir,
+                    )[0]
+                )
+                self.assertFalse(
+                    local_tools.execute_tool(
+                        "read_file", {"path": str(esc_link)}, policy=pol,
+                        workspace=self.workspace, protected_dirs=pdirs, attachments_dir=att_dir,
+                    )[0]
+                )
+                ok_g, g_out = local_tools.execute_tool(
+                    "grep", {"path": str(att_dir), "pattern": "top-secret"}, policy=pol,
+                    workspace=self.workspace, protected_dirs=pdirs, attachments_dir=att_dir,
+                )
+                self.assertEqual((ok_g, g_out), (True, "(no matches)"), (pol, "esc_link grep", g_out))
+
+            if has_ext_link:
+                self.assertFalse(
+                    local_tools.authorize_tool_call(
+                        "read_file", {"path": str(ext_link)}, policy=pol,
+                        workspace=self.workspace, protected_dirs=pdirs, attachments_dir=att_dir,
+                    )[0],
+                    (pol, "ext_link auth"),
+                )
+                self.assertFalse(
+                    local_tools.execute_tool(
+                        "read_file", {"path": str(ext_link)}, policy=pol,
+                        workspace=self.workspace, protected_dirs=pdirs, attachments_dir=att_dir,
+                    )[0],
+                    (pol, "ext_link exec"),
+                )
+                ok_g, g_out = local_tools.execute_tool(
+                    "grep", {"path": str(att_dir), "pattern": "outside-secret-line"}, policy=pol,
+                    workspace=self.workspace, protected_dirs=pdirs, attachments_dir=att_dir,
+                )
+                self.assertEqual((ok_g, g_out), (True, "(no matches)"), (pol, "ext_link grep", g_out))
+
+            if has_same_link:
+                self.assertFalse(
+                    local_tools.authorize_tool_call(
+                        "read_file", {"path": str(same_link)}, policy=pol,
+                        workspace=self.workspace, protected_dirs=pdirs, attachments_dir=att_dir,
+                    )[0],
+                    (pol, "same_link auth"),
+                )
+                self.assertFalse(
+                    local_tools.execute_tool(
+                        "read_file", {"path": str(same_link)}, policy=pol,
+                        workspace=self.workspace, protected_dirs=pdirs, attachments_dir=att_dir,
+                    )[0],
+                    (pol, "same_link exec"),
+                )
+                ok_g, g_out = local_tools.execute_tool(
+                    "grep", {"path": str(att_dir), "pattern": "attachment-secret-line", "glob": "same_link.txt"}, policy=pol,
+                    workspace=self.workspace, protected_dirs=pdirs, attachments_dir=att_dir,
+                )
+                self.assertEqual((ok_g, g_out), (True, "(no matches)"), (pol, "same_link grep", g_out))
+
+            # Simulated Windows file-level reparse point and directory junction inside valid att_dir
+            real_redirected = attachments.redirected
+            reparse_targets = {reparse_file, reparse_file.resolve(), junc_dir, junc_dir.resolve()}
+
+            def fake_redirected(p):
+                if Path(p) in reparse_targets:
+                    return True
+                return real_redirected(p)
+
+            with patch.object(attachments, "redirected", side_effect=fake_redirected):
+                for denied_tool, denied_args in (
+                    ("read_file", {"path": str(reparse_file)}),
+                    ("grep", {"path": str(reparse_file), "pattern": "reparse-secret-line"}),
+                ):
+                    self.assertFalse(
+                        local_tools.authorize_tool_call(
+                            denied_tool, denied_args, policy=pol, workspace=self.workspace,
+                            protected_dirs=pdirs, attachments_dir=att_dir,
+                        )[0],
+                        (pol, denied_tool, "reparse file auth"),
+                    )
+                    self.assertFalse(
+                        local_tools.execute_tool(
+                            denied_tool, denied_args, policy=pol, workspace=self.workspace,
+                            protected_dirs=pdirs, attachments_dir=att_dir,
+                        )[0],
+                        (pol, denied_tool, "reparse file exec"),
+                    )
+
+                for pat in ("reparse-secret-line", "junc-secret-line"):
+                    self.assertTrue(
+                        local_tools.authorize_tool_call(
+                            "grep", {"path": str(att_dir), "pattern": pat}, policy=pol,
+                            workspace=self.workspace, protected_dirs=pdirs, attachments_dir=att_dir,
+                        )[0],
+                        (pol, pat, "reparse grep auth"),
+                    )
+                    ok_g, g_out = local_tools.execute_tool(
+                        "grep", {"path": str(att_dir), "pattern": pat}, policy=pol,
+                        workspace=self.workspace, protected_dirs=pdirs, attachments_dir=att_dir,
+                    )
+                    self.assertEqual((ok_g, g_out), (True, "(no matches)"), (pol, pat, "reparse grep exec", g_out))
+
+                ok_valid, valid_out = local_tools.execute_tool(
+                    "grep", {"path": str(att_dir), "pattern": "attachment-secret-line"}, policy=pol,
+                    workspace=self.workspace, protected_dirs=pdirs, attachments_dir=att_dir,
+                )
+                self.assertTrue(ok_valid, (pol, "valid grep alongside reparse", valid_out))
+                self.assertIn("attachment-secret-line", valid_out)
+
+                ok_list, list_out = local_tools.execute_tool(
+                    "list_dir", {"path": str(mid_dir)}, policy=pol,
+                    workspace=self.workspace, protected_dirs=pdirs, attachments_dir=att_dir,
+                )
+                self.assertTrue(ok_list, (pol, "list_dir alongside reparse", list_out))
+                self.assertIn("note.txt", list_out)
+                self.assertNotIn("reparse.txt", list_out)
+
+            # Simulated reparse-point / junction on att_dir root itself must refuse read/list/grep under all policies
+            with patch.object(attachments, "redirected", side_effect=lambda p: Path(p) == att_dir):
+                for tool_name, tool_args in (
+                    ("read_file", {"path": str(note)}),
+                    ("list_dir", {"path": str(att_dir)}),
+                    ("grep", {"path": str(att_dir), "pattern": "attachment-secret-line"}),
+                ):
+                    self.assertFalse(
+                        local_tools.authorize_tool_call(
+                            tool_name, tool_args, policy=pol, workspace=self.workspace,
+                            protected_dirs=pdirs, attachments_dir=att_dir,
+                        )[0],
+                        (pol, tool_name, "reparse root"),
+                    )
+                    self.assertFalse(
+                        local_tools.execute_tool(
+                            tool_name, tool_args, policy=pol, workspace=self.workspace,
+                            protected_dirs=pdirs, attachments_dir=att_dir,
+                        )[0],
+                        (pol, tool_name, "reparse root exec"),
+                    )
+
+        # Real symlinked subdir inside att_dir AND real symlinked att_dir root itself refused at auth & I/O time
+        bad_mid = att_dir / "99"
+        if _try_symlink(bad_mid, session_dir, target_is_directory=True):
+            for pol in ("read_only", "workspace_write", "allow_all", "full_access"):
+                for tool_name, tool_args in (
+                    ("read_file", {"path": str(bad_mid / "credentials.json")}),
+                    ("list_dir", {"path": str(bad_mid)}),
+                    ("grep", {"path": str(bad_mid), "pattern": "top-secret"}),
+                ):
+                    self.assertFalse(
+                        local_tools.authorize_tool_call(
+                            tool_name, tool_args, policy=pol, workspace=self.workspace,
+                            protected_dirs=pdirs, attachments_dir=att_dir,
+                        )[0],
+                        (pol, tool_name, "bad_mid"),
+                    )
+                    self.assertFalse(
+                        local_tools.execute_tool(
+                            tool_name, tool_args, policy=pol, workspace=self.workspace,
+                            protected_dirs=pdirs, attachments_dir=att_dir,
+                        )[0],
+                        (pol, tool_name, "bad_mid exec"),
+                    )
+
+        sym_session = _private_dir(self.state / "sessions" / "qwen-symroot")
+        sym_creds = sym_session / "credentials.json"
+        sym_creds.write_text('{"token":"sym-secret"}\n', encoding="utf-8")
+        sym_att_dir = sym_session / "attachments"
+        sym_pdirs = local_tools.default_protected_dirs(self.workspace, session_dir=sym_session)
+        if _try_symlink(sym_att_dir, sym_session, target_is_directory=True):
+            for pol in ("read_only", "workspace_write", "allow_all", "full_access"):
+                for tool_name, tool_args in (
+                    ("read_file", {"path": str(sym_att_dir / "credentials.json")}),
+                    ("list_dir", {"path": str(sym_att_dir)}),
+                    ("grep", {"path": str(sym_att_dir), "pattern": "sym-secret"}),
+                ):
+                    self.assertFalse(
+                        local_tools.authorize_tool_call(
+                            tool_name, tool_args, policy=pol, workspace=self.workspace,
+                            protected_dirs=sym_pdirs, attachments_dir=sym_att_dir,
+                        )[0],
+                        (pol, tool_name, "sym_att_dir"),
+                    )
+                    self.assertFalse(
+                        local_tools.execute_tool(
+                            tool_name, tool_args, policy=pol, workspace=self.workspace,
+                            protected_dirs=sym_pdirs, attachments_dir=sym_att_dir,
+                        )[0],
+                        (pol, tool_name, "sym_att_dir exec"),
+                    )
+
+        # deny_all denies even valid attachment reads
+        self.assertFalse(
+            local_tools.authorize_tool_call(
+                "read_file", {"path": str(note)}, policy="deny_all",
+                workspace=self.workspace, protected_dirs=pdirs, attachments_dir=att_dir,
             )[0]
         )
 

@@ -10,7 +10,7 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.request import Request
 
-from . import config
+from . import config, policy
 from .connector import LyraError, store
 
 
@@ -21,6 +21,71 @@ MAX_AGE = 7 * 24 * 3600
 def redirected(path):
     info = path.lstat()
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def validated_root(attachments_dir):
+    """Return (lexical_path, resolved_path) for an existing, non-redirected attachments root, or None."""
+    if attachments_dir is None:
+        return None
+    try:
+        raw = Path(attachments_dir)
+        if not os.path.lexists(raw) or redirected(raw) or not raw.is_dir():
+            return None
+        parent = raw.parent
+        if not os.path.lexists(parent) or redirected(parent) or not parent.is_dir():
+            return None
+        abs_p = raw if raw.is_absolute() else Path(os.path.abspath(str(raw)))
+        lex = Path(os.path.normpath(str(abs_p)))
+        res = raw.resolve(strict=True)
+        parent_res = parent.resolve(strict=True)
+        if res != parent_res / raw.name:
+            return None
+        return (lex, res)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def is_within_validated_root(raw_path, ws_root, attachments_dir, *, case_insensitive=False):
+    """Verify raw_path stays inside a live, non-redirected attachments_dir with no symlink/reparse segments."""
+    if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path or raw_path.startswith("~"):
+        return False
+    att_roots = validated_root(attachments_dir)
+    if att_roots is None:
+        return False
+    att_lex, att_res = att_roots
+    try:
+        cand = Path(raw_path)
+        if not cand.is_absolute():
+            if ws_root is None:
+                return False
+            lexical = Path(os.path.normpath(str(ws_root / cand)))
+            resolved = (ws_root / cand).resolve()
+        else:
+            lexical = Path(os.path.normpath(str(cand)))
+            resolved = cand.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if not (
+        policy._path_matches_entry(lexical, att_lex, case_insensitive=case_insensitive)
+        or policy._path_matches_entry(lexical, att_res, case_insensitive=case_insensitive)
+    ):
+        return False
+    if not policy._path_matches_entry(resolved, att_res, case_insensitive=case_insensitive):
+        return False
+    rel = policy._relative_parts(lexical, att_res, case_insensitive=case_insensitive)
+    if rel is None:
+        rel = policy._relative_parts(lexical, att_lex, case_insensitive=case_insensitive)
+    if rel is None:
+        return False
+    cur = att_res
+    try:
+        for part in rel:
+            cur = cur / part
+            if os.path.lexists(cur) and redirected(cur):
+                return False
+    except OSError:
+        return False
+    return True
 
 
 def _ensure_private_dir(path, *, create):

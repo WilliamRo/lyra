@@ -7,9 +7,9 @@
 
   /* LYRA_ASSET_VERSIONS_START */
   var VERSIONS = {
-    "agent-memory.css": "daab3fb6",
-    "agent-memory.js": "97bf55eb",
-    "app.css": "6295f4d4",
+    "agent-memory.css": "e0fae078",
+    "agent-memory.js": "fad955b9",
+    "app.css": "f548bdab",
     "app.js": "13d41f6d",
     "avatar.css": "291b62d6",
     "avatar.js": "adbfd8de",
@@ -17,7 +17,7 @@
     "brand.js": "965eafbd",
     "comments.css": "29ef6d4f",
     "comments.js": "2e220639",
-    "connect-prompt.js": "6bd180e0",
+    "connect-prompt.js": "59985c98",
     "favicon.svg": "8fdc0856",
     "favorites.js": "c2681cd5",
     "guest-admin.js": "d8b0e8d3",
@@ -26,7 +26,7 @@
     "imgpop.css": "b7468ec4",
     "imgpop.js": "5738b760",
     "lifecycle.css": "0e32a265",
-    "lifecycle.js": "2ed65cce",
+    "lifecycle.js": "703b6ee5",
     "longpress.js": "342acc6b",
     "markdown.css": "6685266a",
     "markdown.js": "720332e4",
@@ -42,7 +42,7 @@
     "select.js": "edf9e639",
     "senate.js": "a61e7642",
     "store.js": "910884ae",
-    "task-gantt.css": "7212ef3a",
+    "task-gantt.css": "ec1ff598",
     "task-gantt.js": "4dc79b21",
     "task-load.js": "d7cd7f05",
     "task-timeline.css": "9b68696e",
@@ -51,8 +51,8 @@
     "vendor/katex/katex.min.css": "717bc9ae",
     "vendor/katex/katex.min.js": "e6bfe5de",
     "viewport-zoom.js": "5b17c32c",
-    "work-inspector.css": "778106b0",
-    "work-inspector.js": "604e34f1",
+    "work-inspector.css": "c81284de",
+    "work-inspector.js": "a3c048d0",
     "worldmap.js": "50f87631"
   };
   /* LYRA_ASSET_VERSIONS_END */

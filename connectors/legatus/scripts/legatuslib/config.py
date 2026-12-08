@@ -281,15 +281,34 @@ def _explicit_token(provider, key):
     return value, True
 
 
+_SYNCED_DIR_PARTS = frozenset({
+    "google drive", "icloud drive", "iclouddrive", "mobile documents", "cloudstorage",
+})
+
+
+def _synced_path_reason(path):
+    if any("dropbox" in s.lower() or s.lower().startswith(("onedrive", "googledrive"))
+           or s.lower() in _SYNCED_DIR_PARTS for s in path.parts):
+        return "host configuration and state require a non-synced directory"
+    for key in ("OneDrive", "OneDriveCommercial", "OneDriveConsumer"):
+        raw = os.environ.get(key)
+        if raw:
+            base = Path(raw).expanduser().resolve()
+            if path.is_relative_to(base):
+                return "synced host directory"
+    return None
+
+
+def is_synced_path(value):
+    """Return True when value resolves inside a cloud-synced directory (Dropbox/OneDrive/iCloud/Google Drive)."""
+    return _synced_path_reason(Path(value).expanduser().resolve()) is not None
+
+
 def local_path(value):
     path = Path(value).expanduser().resolve()
-    cloud = {"google drive", "icloud drive", "iclouddrive", "mobile documents", "cloudstorage"}
-    if any("dropbox" in s.lower() or s.lower().startswith(("onedrive", "googledrive"))
-           or s.lower() in cloud for s in path.parts):
-        raise ValueError("host configuration and state require a non-synced directory")
-    for key in ("OneDrive", "OneDriveCommercial", "OneDriveConsumer"):
-        if os.environ.get(key) and path.is_relative_to(Path(os.environ[key]).resolve()):
-            raise ValueError("synced host directory")
+    reason = _synced_path_reason(path)
+    if reason is not None:
+        raise ValueError(reason)
     return path
 
 

@@ -493,145 +493,6 @@
       return sec;
     }
 
-    function submitSteer(s) {
-      var text = String(s.steerDraft || '').trim();
-      if (!text || s.steerBusy) return;
-      s.steerBusy = true;
-      s.steerError = '';
-      if (s.data) renderSteerSection(s, s.data);
-      deps.api('POST', '/api/v1/admin/principals/' + s.agentId + '/steer', { body: text })
-        .then(function (res) {
-          if (state !== s) return;
-          s.steerBusy = false;
-          s.steerDraft = '';
-          s.steerOpen = false;
-          var st = res && res.steer;
-          var didInt = !!(st && st.did_interrupt !== false && st.status !== 'fallback_queued');
-          s.steerFeedback = didInt
-            ? 'Break-in sent.'
-            : 'Queued next (did not interrupt active turn).';
-          if (liveSr) liveSr.textContent = s.steerFeedback;
-          fetchSnapshot(s);
-          if (s.steerTrigger && s.steerTrigger.isConnected) s.steerTrigger.focus();
-        })
-        .catch(function (err) {
-          if (state !== s) return;
-          s.steerBusy = false;
-          s.steerError = (err && (err.message || err.error)) || 'Could not send break-in.';
-          if (s.data) renderSteerSection(s, s.data);
-        });
-    }
-
-    function renderSteerSection(s, data) {
-      var caps = data && data.capabilities;
-      if (!caps || !caps.can_steer) {
-        if (s.steerSection && s.steerSection.parentNode) s.steerSection.parentNode.removeChild(s.steerSection);
-        s.steerSection = null;
-        return null;
-      }
-      var eff = data.agent ? data.agent.effective_status : 'offline';
-      var activeWork = !!(data.now || data.external_work || WORKING_STATUSES[eff]);
-      var canInterrupt = !!(caps.supports_live_interrupt && activeWork);
-      var triggerLabel = canInterrupt ? 'Break in…' : 'Send next…';
-
-      if (!s.steerSection) {
-        s.steerSection = el(doc, 'section', 'wi-section wi-steer');
-        s.steerSection.setAttribute('aria-label', 'Break-in steering');
-      }
-      var sec = s.steerSection;
-
-      if (!s.steerOpen) {
-        s.steerInput = null;
-        clear(sec);
-        var row = el(doc, 'div', 'wi-steer-collapsed');
-        var trig = el(doc, 'button', 'wi-steer-trigger' + (canInterrupt ? ' is-interrupt' : ''), triggerLabel);
-        trig.type = 'button';
-        trig.setAttribute('aria-expanded', 'false');
-        trig.addEventListener('click', function () {
-          s.steerOpen = true;
-          s.steerError = '';
-          s.steerFeedback = '';
-          renderSteerSection(s, s.data || data);
-          if (s.steerInput) s.steerInput.focus();
-        });
-        s.steerTrigger = trig;
-        row.appendChild(trig);
-        if (s.steerFeedback) {
-          row.appendChild(el(doc, 'span', 'wi-steer-feedback muted', s.steerFeedback));
-        }
-        sec.appendChild(row);
-        return sec;
-      }
-
-      // Preserve live <textarea> across 150ms SSE refetches so unsent draft & focus never jump.
-      if (s.steerInput && s.steerInput.isConnected && sec.querySelector('.wi-steer-form')) {
-        if (s.steerSubLabel) {
-          s.steerSubLabel.textContent = canInterrupt
-            ? 'Cancels current turn immediately and delivers ahead of queue.'
-            : 'Live interrupt unavailable; delivers next ahead of queued work.';
-        }
-        if (s.steerSubmitBtn) {
-          s.steerSubmitBtn.textContent = canInterrupt ? 'Break in & send' : 'Send next';
-          s.steerSubmitBtn.className = canInterrupt ? 'wi-steer-submit is-interrupt' : 'wi-steer-submit';
-          s.steerSubmitBtn.disabled = s.steerBusy || !String(s.steerDraft || '').trim();
-        }
-        if (s.steerErrEl) {
-          s.steerErrEl.textContent = s.steerError || '';
-          s.steerErrEl.hidden = !s.steerError;
-        }
-        return sec;
-      }
-
-      clear(sec);
-      var form = el(doc, 'form', 'wi-steer-form');
-      var sub = el(doc, 'p', 'wi-steer-sub muted', canInterrupt
-        ? 'Cancels current turn immediately and delivers ahead of queue.'
-        : 'Live interrupt unavailable; delivers next ahead of queued work.');
-      var ta = doc.createElement('textarea');
-      ta.className = 'wi-steer-input';
-      ta.rows = 2;
-      ta.placeholder = canInterrupt ? 'Instruction to interrupt with…' : 'Message to deliver next…';
-      ta.value = s.steerDraft || '';
-      ta.addEventListener('input', function () {
-        s.steerDraft = ta.value;
-        if (s.steerSubmitBtn) s.steerSubmitBtn.disabled = s.steerBusy || !ta.value.trim();
-      });
-      var errEl = el(doc, 'p', 'wi-steer-error', s.steerError || '');
-      errEl.setAttribute('role', 'alert');
-      errEl.hidden = !s.steerError;
-
-      var actions = el(doc, 'div', 'wi-steer-actions');
-      var cancelBtn = el(doc, 'button', 'wi-steer-cancel', 'Cancel');
-      cancelBtn.type = 'button';
-      cancelBtn.addEventListener('click', function () {
-        s.steerOpen = false;
-        s.steerError = '';
-        renderSteerSection(s, s.data || data);
-        if (s.steerTrigger && s.steerTrigger.isConnected) s.steerTrigger.focus();
-      });
-      var submitBtn = el(doc, 'button', canInterrupt ? 'wi-steer-submit is-interrupt' : 'wi-steer-submit',
-        canInterrupt ? 'Break in & send' : 'Send next');
-      submitBtn.type = 'submit';
-      submitBtn.disabled = s.steerBusy || !String(s.steerDraft || '').trim();
-
-      form.addEventListener('submit', function (ev) {
-        ev.preventDefault();
-        submitSteer(s);
-      });
-      actions.appendChild(cancelBtn);
-      actions.appendChild(submitBtn);
-      form.appendChild(sub);
-      form.appendChild(ta);
-      form.appendChild(errEl);
-      form.appendChild(actions);
-      sec.appendChild(form);
-      s.steerInput = ta;
-      s.steerSubLabel = sub;
-      s.steerSubmitBtn = submitBtn;
-      s.steerErrEl = errEl;
-      return sec;
-    }
-
     function renderHoldBanner(s, data) {
       var held = !!(data && data.agent && data.agent.hold);
       if (!held) {
@@ -883,12 +744,10 @@
       }
       renderHeader(data.agent);
       var nowSec = renderNowSection(s, data);
-      var steerEl = renderSteerSection(s, data);
       var holdEl = renderHoldBanner(s, data);
       var queueSec = renderQueueSection(s, data);
 
       var wanted = [nowSec];
-      if (steerEl) wanted.push(steerEl);
       if (holdEl) wanted.push(holdEl);
       wanted.push(queueSec);
       for (var i = 0; i < wanted.length; i++) {
@@ -970,17 +829,6 @@
         liveEl: null,
         nowSection: null,
         nowContent: null,
-        steerOpen: false,
-        steerDraft: '',
-        steerBusy: false,
-        steerError: '',
-        steerFeedback: '',
-        steerSection: null,
-        steerTrigger: null,
-        steerInput: null,
-        steerSubLabel: null,
-        steerSubmitBtn: null,
-        steerErrEl: null,
         holdEl: null,
         queueSection: null,
         queueTitle: null,

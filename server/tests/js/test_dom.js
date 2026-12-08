@@ -2812,12 +2812,14 @@
           if (p.q && e.body.toLowerCase().indexOf(p.q.toLowerCase()) === -1) return false;
           return true;
         });
+        var tc = {};
+        diaryAll.forEach(function (e) { e.tags.forEach(function (t) { tc[t] = (tc[t] || 0) + 1; }); });
         var pg = Number(p.page || 1);
         var pgs = Math.max(1, Math.ceil(list.length / 10));
         return Promise.resolve({
           agent_id: 9, entries: list.slice((pg - 1) * 10, pg * 10),
           page: pg, limit: 10, pages: pgs, total: list.length, total_all: diaryAll.length,
-          available_tags: ['ops', 'retro'], can_write: false, can_delete: true,
+          available_tags: Object.keys(tc).sort(), tag_counts: tc, can_write: false, can_delete: true,
         });
       }
       if (method === 'DELETE' && path.indexOf('/api/v1/diary/') === 0) {
@@ -2866,11 +2868,105 @@
       // Task #184 link click jumps cleanly.
       var taskBtn = pDiary.querySelector('.am-diary-link.is-task');
       assert.ok(taskBtn && taskBtn.textContent === 'Task #184');
-      // Tag filter + search + clear.
-      pDiary.querySelector('#am-diary-tags [data-tag="retro"]').click();
+      // Custom date-range picker (no native <input type="date">), searchable tag popover, and Escape closes popover without closing dialog.
+      assert.eq(pDiary.querySelector('input[type="date"]'), null, 'no native date input');
+      pDiary.querySelector('#am-diary-from').click();
+      assert.ok(!pDiary.querySelector('#am-date-popover').hidden, 'date range popover opened');
+      dlg.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      assert.ok(pDiary.querySelector('#am-date-popover').hidden && dlg.open, 'Escape closes date popover while keeping dialog open');
+
+      pDiary.querySelector('#am-diary-from').click();
+      pDiary.querySelector('#am-date-popover [data-preset="7d"]').click();
       return new Promise(function (r) { setTimeout(r, 20); });
     }).then(function () {
-      assert.eq(pDiary.querySelectorAll('.am-diary-card').length, 6, 'tag=retro filters to 6 entries');
+      var lastUrl = calls[calls.length - 1][1];
+      assert.ok(lastUrl.indexOf('from=') !== -1 && lastUrl.indexOf('to=') !== -1, '7d preset passed from/to params: ' + lastUrl);
+      assert.ok(!pDiary.querySelector('#am-diary-date-clear').hidden, 'inline date clear visible');
+      pDiary.querySelector('#am-diary-date-clear').click();
+      return new Promise(function (r) { setTimeout(r, 20); });
+    }).then(function () {
+      assert.ok(pDiary.querySelector('#am-diary-date-clear').hidden, 'inline date clear resets dates');
+      // One-sided from-only filter via Apply must NOT set to=.
+      pDiary.querySelector('#am-diary-from').click();
+      var dayFrom = pDiary.querySelector('#am-date-popover .am-cal-day:not(.is-outside)');
+      var isoFrom = dayFrom.getAttribute('data-date');
+      dayFrom.click();
+      assert.ok(!pDiary.querySelector('#am-cal-apply').disabled, 'Apply enabled after picking single start date');
+      pDiary.querySelector('#am-cal-apply').click();
+      return new Promise(function (r) { setTimeout(r, 20); }).then(function () {
+        var reqFrom = calls[calls.length - 1][1];
+        assert.ok(pDiary.querySelector('#am-date-popover').hidden, 'Apply closes date popover');
+        assert.ok(reqFrom.indexOf('from=' + encodeURIComponent(isoFrom)) !== -1 && reqFrom.indexOf('to=') === -1,
+          'one-sided from-only query: ' + reqFrom);
+        assert.eq(pDiary.querySelector('#am-diary-to').textContent, 'To', 'To trigger remains placeholder');
+        pDiary.querySelector('#am-diary-date-clear').click();
+        return new Promise(function (r) { setTimeout(r, 20); });
+      });
+    }).then(function () {
+      // One-sided to-only filter via Apply must NOT set from=.
+      pDiary.querySelector('#am-diary-to').click();
+      var calDays = pDiary.querySelectorAll('#am-date-popover .am-cal-day:not(.is-outside)');
+      var isoTo = calDays[1].getAttribute('data-date');
+      calDays[1].click();
+      assert.ok(!pDiary.querySelector('#am-cal-apply').disabled, 'Apply enabled after picking single end date');
+      assert.ok(pDiary.querySelector('#am-date-popover .am-cal-hint').textContent.indexOf('Through ') === 0,
+        'hint reflects through-date mode');
+      pDiary.querySelector('#am-cal-apply').click();
+      return new Promise(function (r) { setTimeout(r, 20); }).then(function () {
+        var reqTo = calls[calls.length - 1][1];
+        assert.ok(pDiary.querySelector('#am-date-popover').hidden, 'Apply closes to-only popover');
+        assert.ok(reqTo.indexOf('to=' + encodeURIComponent(isoTo)) !== -1 && reqTo.indexOf('from=') === -1,
+          'one-sided to-only query: ' + reqTo);
+        assert.eq(pDiary.querySelector('#am-diary-from').textContent, 'From', 'From trigger remains placeholder');
+        pDiary.querySelector('#am-diary-date-clear').click();
+        return new Promise(function (r) { setTimeout(r, 20); });
+      });
+    }).then(function () {
+      // Two-click reversed range starting from To normalizes chronologically.
+      pDiary.querySelector('#am-diary-to').click();
+      var revDays = pDiary.querySelectorAll('#am-date-popover .am-cal-day:not(.is-outside)');
+      var isoEarly = revDays[0].getAttribute('data-date');
+      var isoLate = revDays[2].getAttribute('data-date');
+      revDays[0].click();
+      revDays[2].click();
+      return new Promise(function (r) { setTimeout(r, 20); }).then(function () {
+        var reqRange = calls[calls.length - 1][1];
+        assert.ok(pDiary.querySelector('#am-date-popover').hidden, '2nd click commits normalized range');
+        assert.ok(reqRange.indexOf('from=' + encodeURIComponent(isoEarly)) !== -1
+          && reqRange.indexOf('to=' + encodeURIComponent(isoLate)) !== -1,
+          '2-click range normalized regardless of To entry: ' + reqRange);
+        pDiary.querySelector('#am-diary-date-clear').click();
+        return new Promise(function (r) { setTimeout(r, 20); });
+      });
+    }).then(function () {
+      // Single backdrop click while either popover is open closes only the popover, keeping drawer open.
+      var rDlg = dlg.getBoundingClientRect();
+      var bx = rDlg.left - 20;
+      var by = rDlg.top + 20;
+      pDiary.querySelector('#am-diary-from').click();
+      assert.ok(!pDiary.querySelector('#am-date-popover').hidden, 'date popover open before backdrop gesture');
+      dlg.dispatchEvent(new PointerEvent('pointerdown', { clientX: bx, clientY: by, bubbles: true }));
+      dlg.dispatchEvent(new MouseEvent('click', { clientX: bx, clientY: by, bubbles: true }));
+      assert.ok(pDiary.querySelector('#am-date-popover').hidden && dlg.open && !dlg.classList.contains('closing'),
+        'first backdrop click closes date popover only');
+
+      pDiary.querySelector('#am-tags-more').click();
+      assert.ok(!pDiary.querySelector('#am-tag-popover').hidden, 'tag popover open before backdrop gesture');
+      dlg.dispatchEvent(new PointerEvent('pointerdown', { clientX: bx, clientY: by, bubbles: true }));
+      dlg.dispatchEvent(new MouseEvent('click', { clientX: bx, clientY: by, bubbles: true }));
+      assert.ok(pDiary.querySelector('#am-tag-popover').hidden && dlg.open && !dlg.classList.contains('closing'),
+        'first backdrop click closes tag popover only');
+
+      pDiary.querySelector('#am-tags-more').click();
+      assert.ok(!pDiary.querySelector('#am-tag-popover').hidden, 'tag popover opened');
+      var tagSearch = pDiary.querySelector('#am-tag-search');
+      tagSearch.value = 'ret';
+      tagSearch.dispatchEvent(new Event('input', { bubbles: true }));
+      assert.eq(pDiary.querySelectorAll('#am-tag-pop-list .am-tag-pop-item').length, 1, 'tag search filters popover rows');
+      pDiary.querySelector('#am-tag-pop-list [data-tag="retro"]').click();
+      return new Promise(function (r) { setTimeout(r, 20); });
+    }).then(function () {
+      assert.eq(pDiary.querySelectorAll('.am-diary-card').length, 6, 'tag=retro from popover filters to 6 entries');
       var search = pDiary.querySelector('#am-diary-search');
       search.value = 'Postmortem';
       search.dispatchEvent(new Event('input', { bubbles: true }));
@@ -2917,6 +3013,17 @@
       return new Promise(function (r) { setTimeout(r, 20); });
     }).then(function () {
       assert.ok(dlg.open && pDiary.querySelectorAll('.am-diary-card').length === 1);
+      // Subsequent backdrop click when no popover is open closes the drawer.
+      var rDlg2 = dlg.getBoundingClientRect();
+      dlg.dispatchEvent(new PointerEvent('pointerdown', { clientX: rDlg2.left - 20, clientY: rDlg2.top + 20, bubbles: true }));
+      dlg.dispatchEvent(new MouseEvent('click', { clientX: rDlg2.left - 20, clientY: rDlg2.top + 20, bubbles: true }));
+      return new Promise(function (r) { setTimeout(r, 220); });
+    }).then(function () {
+      assert.ok(!dlg.open, 'subsequent backdrop click closes drawer when no popover is open');
+      drawer.open(10, { tab: 'diary' });
+      return new Promise(function (r) { setTimeout(r, 20); });
+    }).then(function () {
+      assert.ok(dlg.open);
       drawer.reset();
       assert.ok(!dlg.open, 'reset closes dialog on session teardown');
       assert.eq(hTitle.textContent, '', 'reset clears agent heading');
@@ -3322,26 +3429,19 @@
       assert.ok(collapsedToggle && collapsedToggle.textContent === 'Details' && collapsedToggle.getAttribute('aria-expanded') === 'false', 'native toggle switched to Summary view');
       assert.ok(body.querySelector('.wi-live-card').classList.contains('is-summary'));
 
-      // Expand Break in form, enter draft, trigger SSE refetch -> draft, focus & Summary mode survive!
-      var trig = body.querySelector('.wi-steer-trigger');
-      assert.eq(trig.textContent, 'Break in…');
-      trig.click();
-      var ta = body.querySelector('.wi-steer-input');
-      ta.value = 'Stop and pivot';
-      ta.dispatchEvent(new Event('input', { bubbles: true }));
-      ta.focus();
+      assert.eq(body.querySelector('.wi-steer'), null, 'Task #227 Item 4 removed .wi-steer section');
+      assert.eq(body.querySelector('.wi-steer-trigger'), null, 'Task #227 Item 4 removed .wi-steer-trigger');
+      assert.eq(body.querySelector('.wi-steer-input'), null, 'Task #227 Item 4 removed .wi-steer-input');
+      assert.eq(body.querySelector('.wi-steer-form'), null, 'Task #227 Item 4 removed .wi-steer-form');
+
+      // Native Summary toggle survives SSE refetch and non-interrupting steer status badges still render cleanly.
       insp.onEvent('principal', { id: 9, action: 'steer_updated' });
       return new Promise(function (resolve) { setTimeout(resolve, 220); });
     }).then(function () {
       assert.ok(body.querySelector('.wi-live-card').classList.contains('is-summary'), 'native Summary mode survived SSE refetch');
       body.querySelector('.wi-live-card .live-mode-toggle').click();
       assert.eq(body.querySelector('.wi-live-card .live-mode-toggle').textContent, 'Summary', 'native toggle switches back to full Details');
-      assert.eq(body.querySelector('.wi-steer-input').value, 'Stop and pivot', 'Steer draft survived SSE refetch');
-      assert.eq(document.activeElement, body.querySelector('.wi-steer-input'), 'Steer textarea kept focus');
-      body.querySelector('.wi-steer-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-      return new Promise(function (resolve) { setTimeout(resolve, 10); });
-    }).then(function () {
-      assert.ok(postedSteer && postedSteer.url.indexOf('/admin/principals/9/steer') !== -1 && postedSteer.payload.body === 'Stop and pivot');
+      assert.eq(postedSteer, null, 'no steer POST triggered from WorkInspector');
 
       // Non-interrupting steer & single message (batch null): "Queued next", ZERO "Owner break-in"/"Paused for", no extra batch links.
       snap = Object.assign({}, snap, {
@@ -3410,5 +3510,44 @@
       insp.close({ immediate: true });
       dlg.remove();
     });
+  });
+
+  test('dom lifecycle: out-of-order reply preserves Break in live bubble in detail and summary modes (Task #228)', function () {
+    localStorage.removeItem('lyra.liveProgressMode');
+    var el = stage();
+    try {
+      var older = { id: 100, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered' };
+      var activeBreakIn = {
+        id: 101, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered', delivered_at: 1000,
+        progress: {
+          phase: 'working',
+          summary: 'Break in',
+          bullets: [
+            { state: 'done', text: 'Break in' },
+            { tag: 'read', state: 'active', text: '/repo/static/lifecycle.js' },
+          ],
+        },
+      };
+      var olderReply = { id: 102, conversation_id: 1, sender: { id: 2 }, reply_to: { id: 100 } };
+      var msgs = [older, activeBreakIn, olderReply];
+      var isReplied = L.replied(activeBreakIn, msgs);
+      assert.eq(isReplied, false, 'out-of-order reply to older message does not mark break-in turn replied');
+      var liveEl = L.renderLive(activeBreakIn, { now: 1012, agentStatus: 'working', replied: isReplied });
+      assert.ok(liveEl && !liveEl.hidden, 'live bubble stays visible');
+      el.appendChild(liveEl);
+      var rows = Array.prototype.slice.call(liveEl.querySelectorAll('.work-text')).map(function (x) { return x.textContent; });
+      assert.deep(rows, ['Break in', '/repo/static/lifecycle.js']);
+      liveEl.querySelector('.live-mode-toggle').click();
+      assert.eq(liveEl.getAttribute('data-live-mode'), 'summary');
+      var sumRows = Array.prototype.slice.call(liveEl.querySelectorAll('.work-text')).map(function (x) { return x.textContent; });
+      assert.deep(sumRows, ['Break in', 'Read lifecycle.js']);
+      var afterBreakInReply = msgs.concat([{ id: 103, conversation_id: 1, sender: { id: 2 }, reply_to: { id: 101 } }]);
+      assert.eq(L.replied(activeBreakIn, afterBreakInReply), true);
+      L.updateLive(liveEl, activeBreakIn, { now: 1015, agentStatus: 'working', replied: true });
+      assert.eq(liveEl.hidden, true, 'live bubble hides once the break-in turn itself replies');
+    } finally {
+      localStorage.removeItem('lyra.liveProgressMode');
+      if (window.LyraLifecycle && window.LyraLifecycle.setProgressMode) window.LyraLifecycle.setProgressMode('detail');
+    }
   });
 })();

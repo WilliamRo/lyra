@@ -619,7 +619,7 @@ class RegistryMixin(CompactionMixin):
     c.execute('DELETE FROM owner_work_detail WHERE principal_id=?', (pid,))
 
   @staticmethod
-  def _close_running_steer(c, pid, now, *, message_id=None, conversation_id=None, comment_thread_id=None):
+  def _close_running_steer(c, pid, now, *, message_id=None, conversation_id=None, comment_thread_id=None, up_to_id=None):
     if message_id is not None:
       c.execute(
         "UPDATE agent_steer SET status='applied', updated_at=? WHERE principal_id=? AND message_id=? "
@@ -628,10 +628,12 @@ class RegistryMixin(CompactionMixin):
       )
       return
     if conversation_id is not None:
+      bound = ' AND s.message_id<=?' if up_to_id is not None else ''
+      cap_args = (int(up_to_id),) if up_to_id is not None else ()
       rows = c.execute(
-        "SELECT s.id FROM agent_steer s JOIN messages m ON m.id=s.message_id "
-        "WHERE s.principal_id=? AND s.conversation_id=? AND m.comment_thread_id IS ? AND s.status='running'",
-        (pid, conversation_id, comment_thread_id),
+        f"SELECT s.id FROM agent_steer s JOIN messages m ON m.id=s.message_id "
+        f"WHERE s.principal_id=? AND s.conversation_id=? AND m.comment_thread_id IS ? AND s.status='running'{bound}",
+        (pid, conversation_id, comment_thread_id, *cap_args),
       ).fetchall()
       for r in rows:
         c.execute("UPDATE agent_steer SET status='applied', updated_at=? WHERE id=?", (now, r['id']))
@@ -2024,13 +2026,15 @@ class RegistryMixin(CompactionMixin):
       "  WHERE m.recipient_id=? AND mp.phase != 'done' AND mp.updated_at >= ?"
       '   AND NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.message_id = m.id)'
       '   AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.conversation_id = m.conversation_id'
-      '                   AND r.sender_id = m.recipient_id AND r.id > m.id AND r.created_at >= mp.updated_at)'
+      '                   AND r.sender_id = m.recipient_id AND r.id > m.id AND r.created_at >= mp.updated_at'
+      '                   AND (r.reply_to_id IS NULL OR r.reply_to_id >= m.id))'
       ' UNION ALL'
       ' SELECT dp.message_id AS mid, dp.updated_at AS at FROM delivery_progress dp'
       '  JOIN messages m ON m.id = dp.message_id'
       "  WHERE dp.recipient_id=? AND dp.phase != 'done' AND dp.updated_at >= ?"
       '   AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.conversation_id = m.conversation_id'
-      '                   AND r.sender_id = dp.recipient_id AND r.id > m.id AND r.created_at >= dp.updated_at)'
+      '                   AND r.sender_id = dp.recipient_id AND r.id > m.id AND r.created_at >= dp.updated_at'
+      '                   AND (r.reply_to_id IS NULL OR r.reply_to_id >= m.id))'
       ' UNION ALL'
       # A handoff already finished does not count: its progress was closed (a reply or an explicit stop
       # marks it done) or the agent has posted in that conversation since it was handed over.
@@ -2040,14 +2044,16 @@ class RegistryMixin(CompactionMixin):
       "   AND NOT EXISTS (SELECT 1 FROM delivery_progress d2 WHERE d2.message_id = md.message_id"
       "                   AND d2.recipient_id = md.recipient_id AND d2.phase = 'done')"
       '   AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.conversation_id = m.conversation_id'
-      '                   AND r.sender_id = md.recipient_id AND r.id > m.id AND r.created_at >= md.delivered_at)'
+      '                   AND r.sender_id = md.recipient_id AND r.id > m.id AND r.created_at >= md.delivered_at'
+      '                   AND (r.reply_to_id IS NULL OR r.reply_to_id >= m.id))'
       ' UNION ALL'
       ' SELECT m.id AS mid, m.delivered_at AS at FROM messages m'
       '  WHERE m.recipient_id=? AND m.delivered_at >= ?'
       '   AND NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.message_id = m.id)'
       "   AND NOT EXISTS (SELECT 1 FROM message_progress p2 WHERE p2.message_id = m.id AND p2.phase = 'done')"
       '   AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.conversation_id = m.conversation_id'
-      '                   AND r.sender_id = m.recipient_id AND r.id > m.id AND r.created_at >= m.delivered_at)'
+      '                   AND r.sender_id = m.recipient_id AND r.id > m.id AND r.created_at >= m.delivered_at'
+      '                   AND (r.reply_to_id IS NULL OR r.reply_to_id >= m.id))'
       ') ORDER BY at DESC, mid DESC LIMIT 1', (pid, since) * 4).fetchone()
     if not hit:
       return None

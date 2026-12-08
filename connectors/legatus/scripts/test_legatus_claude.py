@@ -17,7 +17,7 @@ import unittest
 from unittest.mock import patch
 import zlib
 
-from legatuslib import claude, config, health, pool, quota
+from legatuslib import attachments, claude, config, health, pool, quota
 from legatuslib.connector import account, store
 from legatuslib.events import Summary
 from legatuslib.jsonrpc import RpcError, TransportError
@@ -1496,6 +1496,146 @@ class BoardSessionIntegrationTests(Isolated, fixture.ServerCase):
                     worker.cfg["auto_compact_pct"] = 10
                     worker.compaction.turns = 20
                     self.assertFalse(worker.compaction.due())
+                finally:
+                    await worker.disconnect()
+
+        asyncio.run(run_check())
+
+    def test_synced_profile_mode_permission_hook_initial_and_after_restart(self):
+        synced_ws = self.root / "Dropbox" / "hub"
+        local_ws = self.workspace
+        synced_ws.mkdir(parents=True)
+        (synced_ws / "note.md").write_text("workspace note\n", encoding="utf-8")
+        (local_ws / "app.py").write_text("print(1)\n", encoding="utf-8")
+
+        session_dir = self.state / "sessions" / self.h
+        att_dir = _private_dir(session_dir / "attachments")
+        mid_dir = _private_dir(att_dir / "91")
+        staged = _private_write(mid_dir / "shot.txt", "attachment payload\n")
+        creds = store.creds_path(self.h)
+        sess_meta = _private_write(session_dir / "claude-session.json", '{"id":"s1"}\n')
+        sibling_att = _private_write(
+            _private_dir(self.state / "sessions" / "other-agent" / "attachments" / "9") / "secret.txt",
+            "sibling\n",
+        )
+        esc_link = mid_dir / "escape.txt"
+        has_esc = _try_symlink(esc_link, creds)
+        bad_mid = att_dir / "99"
+        has_bad_mid = _try_symlink(bad_mid, session_dir, target_is_directory=True)
+        ws_root_link = synced_ws / "link_to_root"
+        has_root_link = _try_symlink(ws_root_link, self.root, target_is_directory=True)
+
+        self.definition["providers"]["claude"] = {
+            "kind": "claude",
+            "command": [str(self.wrapper)],
+            "profile_dir": str(self.profile),
+            "env": {"LEGATUS_TEST_CLAUDE": json.dumps({"trace_file": str(self.trace)})},
+        }
+        self.definition["workspaces"] = [str(synced_ws), str(local_ws)]
+        self.definition["sessions"][0]["workspace"] = str(synced_ws)
+        self.save_config()
+
+        def assert_boundary(worker, label):
+            def hook(policy, tool_name, tool_input):
+                worker.adapter.policy = policy
+                worker.adapter.operation = "prompt"
+                worker.adapter.terminal = asyncio.get_running_loop().create_future()
+                try:
+                    resp = worker.adapter._on_control(worker.adapter.connection, "hook_callback", {
+                        "input": {"tool_name": tool_name, "tool_input": tool_input},
+                    })
+                    return resp["hookSpecificOutput"]["permissionDecision"]
+                finally:
+                    worker.adapter._end()
+
+            for pol in ("read_only", "workspace_write", "allow_all"):
+                self.assertEqual(hook(pol, "Read", {"file_path": str(staged)}), "allow", (label, pol, "read staged"))
+                self.assertEqual(hook(pol, "Glob", {"pattern": "*.txt", "path": str(att_dir)}), "allow", (label, pol, "glob att"))
+                self.assertEqual(hook(pol, "Grep", {"pattern": "attachment", "path": str(mid_dir)}), "allow", (label, pol, "grep att"))
+                self.assertEqual(hook(pol, "Read", {"file_path": "note.md"}), "allow", (label, pol, "read ws"))
+                self.assertEqual(hook(pol, "Glob", {"pattern": "*.md"}), "allow", (label, pol, "glob ws default"))
+                self.assertEqual(hook(pol, "Glob", {"pattern": "*.md", "path": str(synced_ws)}), "allow", (label, pol, "glob ws"))
+                self.assertEqual(hook(pol, "Grep", {"pattern": "workspace"}), "allow", (label, pol, "grep ws default"))
+                self.assertEqual(hook(pol, "Grep", {"pattern": "workspace", "path": str(synced_ws)}), "allow", (label, pol, "grep ws"))
+
+                bad_reads = [
+                    ("Read", {"file_path": str(creds)}),
+                    ("Read", {"file_path": str(att_dir / ".." / "credentials.json")}),
+                    ("Read", {"file_path": str(sess_meta)}),
+                    ("Read", {"file_path": str(sibling_att)}),
+                    ("Glob", {"pattern": "../credentials.json", "path": str(att_dir)}),
+                    ("Glob", {"pattern": f"../../state/sessions/{self.h}/credentials.json"}),
+                    ("Grep", {"pattern": "token", "path": str(session_dir)}),
+                    ("Grep", {"pattern": "secret", "path": str(sibling_att.parent)}),
+                    # Recursive search roots containing protected state must be rejected even under allow_all
+                    ("Glob", {"pattern": "**/*.json", "path": str(self.state.parent)}),
+                    ("Grep", {"pattern": "token", "path": str(self.state.parent)}),
+                    ("Glob", {"pattern": "**/credentials.json", "path": str(self.state)}),
+                    ("Grep", {"pattern": "token", "path": str(self.state)}),
+                    ("Glob", {"pattern": "**/*.json", "path": str(config.config_path().parent)}),
+                    ("Grep", {"pattern": "token", "path": str(config.config_path().parent)}),
+                    ("Glob", {"pattern": "*.json", "path": str(Path(self.state.anchor))}),
+                    ("Grep", {"pattern": "token", "path": str(Path(self.state.anchor))}),
+                    ("Glob", {"pattern": "**/*.json", "path": "../.."}),
+                    ("Grep", {"pattern": "token", "path": "../.."}),
+                    ("Glob", {"pattern": "*.txt", "path": str(att_dir / "..")}),
+                    ("Grep", {"pattern": "attachment", "path": str(att_dir / "..")}),
+                ]
+                if has_root_link:
+                    bad_reads.extend((
+                        ("Glob", {"pattern": "**/*.json", "path": "link_to_root"}),
+                        ("Grep", {"pattern": "token", "path": "link_to_root"}),
+                    ))
+                for bad_read_tool, bad_input in bad_reads:
+                    self.assertEqual(hook(pol, bad_read_tool, bad_input), "deny", (label, pol, bad_read_tool, bad_input))
+
+                if has_esc:
+                    self.assertEqual(hook(pol, "Read", {"file_path": str(esc_link)}), "deny", (label, pol, "esc_link"))
+                if has_bad_mid:
+                    self.assertEqual(hook(pol, "Read", {"file_path": str(bad_mid / "credentials.json")}), "deny", (label, pol, "bad_mid"))
+
+                with patch.object(attachments, "redirected", side_effect=lambda p: Path(p) == att_dir):
+                    self.assertEqual(hook(pol, "Read", {"file_path": str(staged)}), "deny", (label, pol, "redirected att root"))
+                    self.assertEqual(hook(pol, "Glob", {"pattern": "*.txt", "path": str(att_dir)}), "deny", (label, pol, "redirected att glob"))
+                    self.assertEqual(hook(pol, "Grep", {"pattern": "attachment", "path": str(mid_dir)}), "deny", (label, pol, "redirected att grep"))
+
+                for edit_tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+                    key = "notebook_path" if edit_tool == "NotebookEdit" else "file_path"
+                    for target in (staged, mid_dir / "evil.txt", creds, self.profile / "settings.json"):
+                        tinput = (
+                            {key: str(target), "edits": [{"old_string": "a", "new_string": "b"}]}
+                            if edit_tool == "MultiEdit"
+                            else {key: str(target), "content": "{}"}
+                        )
+                        self.assertEqual(hook(pol, edit_tool, tinput), "deny", (label, pol, edit_tool, target))
+
+            self.assertEqual(hook("workspace_write", "Write", {"file_path": "ws-ok.txt", "content": "ok"}), "allow")
+            self.assertEqual(hook("deny_all", "Read", {"file_path": str(staged)}), "deny")
+
+        async def run_check():
+            with _isolated_managed_check():
+                worker = Session(config.load()[1][self.h], asyncio.Event())
+                try:
+                    await asyncio.wait_for(worker.connect(), 10)
+                    self.assertEqual(worker.adapter.attachments_dir, att_dir)
+                    self.assertTrue(worker.adapter.state_protected_dirs)
+                    assert_boundary(worker, "initial")
+
+                    # Switch synced -> local on restart_provider(): clears attachments_dir & state_protected_dirs
+                    self.definition["sessions"][0]["workspace"] = str(local_ws)
+                    self.save_config()
+                    await asyncio.wait_for(worker.restart_provider(), 10)
+                    self.assertIsNone(worker.adapter.attachments_dir)
+                    self.assertEqual(worker.adapter.state_protected_dirs, ())
+
+                    # Switch local -> synced on restart_provider(): re-arms boundary and hook enforcement
+                    self.definition["sessions"][0]["workspace"] = str(synced_ws)
+                    self.save_config()
+                    await asyncio.wait_for(worker.restart_provider(), 10)
+                    await asyncio.wait_for(worker.connect(), 10)
+                    self.assertEqual(worker.adapter.attachments_dir, att_dir)
+                    self.assertTrue(worker.adapter.state_protected_dirs)
+                    assert_boundary(worker, "after_restart")
                 finally:
                     await worker.disconnect()
 

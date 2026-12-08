@@ -456,6 +456,7 @@ class WorkSteps:
     self.latest_thought = False
     self.local_names = None
     self.has_web = False
+    self.break_in_label = None
 
   def checked_purpose(self, source):
     # Shared text has no tool ID. Finishing a call does not reveal its command.
@@ -717,8 +718,15 @@ class WorkSteps:
         append_bullet(plan, Bullet('plan', None if self.guest else 'plan', label, state))
     for step, count in self.ordered_runs():
       self.append_step(steps, step, count)
-    rows = plan + list(steps)[-(12 - len(plan)):]
-    header = '' if self.fixed_header else self.web_header() or ('' if self.guest else self._header())
+    if self.break_in_label and not self.guest:
+      has_work = bool(plan or steps)
+      prefix = [Bullet('steer', None, self.break_in_label, 'done' if has_work else 'active')]
+      max_steps = max(0, 11 - len(plan))
+      rows = prefix + plan + (list(steps)[-max_steps:] if max_steps else [])
+      header = '' if self.fixed_header else (self.web_header() or self._header() or 'Break in')
+    else:
+      rows = plan + list(steps)[-(12 - len(plan)):]
+      header = '' if self.fixed_header else self.web_header() or ('' if self.guest else self._header())
     return {'phase': 'working', 'summary': header or 'Working',
             'bullets': [row.as_dict(tagged=tagged, limit=200 if self.filter.rich else 80) for row in rows]}
 

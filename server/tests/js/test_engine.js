@@ -564,6 +564,17 @@
     assert.eq(L.replied(sent, [sent, { id: 11, conversation_id: 1, sender: { id: 2 } }]), true);
     assert.eq(L.replied(sent, [sent, { id: 12, conversation_id: 1, sender: { id: 1 }, reply_to: { id: 10 } }]), true);
     assert.eq(L.replied(sent, [{ id: 9, conversation_id: 1, sender: { id: 2 } }, sent]), false);
+    // Out-of-order reply targeting an earlier message (< msg.id) MUST NOT mark a newer turn as replied!
+    var olderTurn = { id: 9, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 } };
+    var lateOldReply = { id: 13, conversation_id: 1, sender: { id: 2 }, reply_to: { id: 9 } };
+    var workingNew = { id: 10, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered',
+                       progress: { phase: 'working', summary: 'Break in' } };
+    assert.eq(L.replied(sent, [olderTurn, sent, lateOldReply]), false, 'explicit reply to older message must not mark newer message replied');
+    assert.eq(L.replied(olderTurn, [olderTurn, sent, lateOldReply]), true, 'explicit reply_to still marks its own target replied');
+    assert.ok(L.live(workingNew, { replied: L.replied(workingNew, [olderTurn, workingNew, lateOldReply]), agentStatus: 'working' }) !== null,
+      'live bubble stays visible while break-in turn executes');
+    // Coalesced batch anchor reply (reply_to.id > msg.id) still counts as replied for earlier batch members.
+    assert.eq(L.replied(sent, [sent, { id: 11, conversation_id: 1, sender: { id: 1 } }, { id: 14, conversation_id: 1, sender: { id: 2 }, reply_to: { id: 11 } }]), true);
     assert.eq(L.replied(Object.assign({}, sent, { reactions: [{ by: 1, emoji: '👍' }] }), [sent]), false);
     assert.eq(L.replied(Object.assign({}, sent, { recipient: { id: 1 }, reactions: [{ by: 1, emoji: '👍' }] }), [sent]), false);
     assert.eq(L.replied(Object.assign({}, sent, { reactions: [{ by: 2, emoji: '👍' }] }), [sent]), true);
@@ -2340,8 +2351,10 @@
   test('connect-prompt: legatus is the default mode and matches QUICK_CONNECT Prompt B', function () {
     assert.ok(CP, 'LyraConnectPrompt loaded');
     assert.eq(CP.DEFAULT_MODE, 'legatus');
+    assert.eq(CP.MODES.length, 3);
     assert.eq(CP.MODES[0].id, 'legatus');
     assert.eq(CP.MODES[1].id, 'local');
+    assert.eq(CP.MODES[2].id, 'relay');
     var p = CP.buildInviteConnectPrompt({ serverUrl: 'https://board.example.com', code: 'CODE123', handle: 'dario' });
     assert.ok(cpHas(p, 'https://board.example.com'), 'board origin substituted');
     assert.ok(cpHas(p, 'CODE123'), 'one-time code substituted');
@@ -2350,6 +2363,8 @@
     assert.ok(cpHas(p, 'connectors/legatus/examples/host.codex.json'), 'references Codex starter template');
     assert.ok(cpHas(p, 'connectors/legatus/examples/host.agy.json'), 'references AGY starter template');
     assert.ok(cpHas(p, 'connectors/legatus/examples/host.acp.json'), 'references ACP starter template');
+    assert.ok(cpHas(p, 'claude.ai'), 'mentions first-party Claude Code requirement');
+    assert.ok(cpHas(p, 'OPENAI_API_KEY') && cpHas(p, 'env_key') && cpHas(p, 'requires_openai_auth = false'), 'warns about Codex env stripping');
     assert.ok(cpHas(p, 'codex.exe'), 'mentions native Windows codex.exe requirement');
     assert.ok(cpHas(p, 'icacls'), 'mentions Windows ACL lock');
     assert.ok(cpHas(p, 'full_access'), 'mentions Windows Codex full_access policy');
@@ -2374,10 +2389,36 @@
     assert.ok(cpHas(q, 'local_pool'), 'mentions local_pool');
     assert.ok(cpHas(q, 'probe_url'), 'mentions loopback probe_url');
     assert.ok(cpHas(q, 'connectors/legatus/examples/host.qwen-local.json'), 'references local Qwen template');
+    assert.ok(cpHas(q, 'connectors/legatus/examples/host.openai-local.json'), 'references openai_local template');
     assert.ok(cpHas(q, 'python3 -B connectors/legatus/scripts/legatus.py join qwen-local --invite -'), 'Legatus stdin join command');
     assert.ok(cpHas(q, 'legatus.py doctor') && cpHas(q, 'legatus.py run'), 'mentions doctor and run');
     assert.ok(q.indexOf('legatus.py join') < q.indexOf('legatus.py run'), 'local join precedes run');
     assert.ok(q.indexOf('legatus.py run') < q.indexOf('legatus.py doctor'), 'local run precedes doctor');
+  });
+
+  test('connect-prompt: relay mode matches QUICK_CONNECT Prompt D for Codex relay and DeepSeek-Claude', function () {
+    var r = CP.buildInviteConnectPrompt({
+      mode: 'relay', serverUrl: 'https://board.example.com', code: 'RLY88', handle: 'ds-claude', displayName: 'DeepSeek Claude',
+    });
+    assert.ok(cpHas(r, 'DeepSeek Claude (@ds-claude)'), 'display name and handle included');
+    assert.ok(cpHas(r, 'https://board.example.com'), 'board origin substituted');
+    assert.ok(cpHas(r, 'RLY88'), 'one-time code substituted');
+    assert.ok(cpHas(r, 'OPENAI_API_KEY') && cpHas(r, 'CODEX_API_KEY'), 'explains Codex env stripping');
+    assert.ok(cpHas(r, 'model_provider = "<relay>"') && cpHas(r, 'wire_api = "responses"'), 'selects top-level model_provider and wire_api for relay');
+    assert.ok(cpHas(r, 'RELAY_CODEX_API_KEY') && cpHas(r, 'requires_openai_auth = false'), 'explains custom env_key setup');
+    assert.ok(cpHas(r, 'codex login --with-api-key'), 'mentions codex auth.json alternative');
+    assert.ok(cpHas(r, '"compact": false') && cpHas(r, '"auto_compact_pct": null') && cpHas(r, '"account_report": false'), 'disables unsupported relay compaction/account');
+    assert.ok(cpHas(r, 'ANTHROPIC_API_KEY') && cpHas(r, 'ANTHROPIC_AUTH_TOKEN'), 'explains Claude env stripping');
+    assert.ok(cpHas(r, 'firstParty') && cpHas(r, 'claude.ai'), 'explains why Legatus claude is first-party only');
+    assert.ok(cpHas(r, 'https://api.deepseek.com/anthropic'), 'includes full HTTPS DeepSeek endpoint example');
+    assert.ok(!cpHas(r, 'printf'), 'never embeds invite code in a piped shell command');
+    assert.eq(r.split('RLY88').length - 1, 1, 'invite code appears once on header line only');
+    assert.ok(cpHas(r, 'python3 -B scripts/export_claude_skill.py <workspace>'), 'exports lyra-link skill');
+    assert.ok(cpHas(r, '\n   python3 -B .claude/skills/lyra-link/scripts/lyra_link.py join ds-claude --server https://board.example.com --provider deepseek --runtime claude-code --no-account --invite -\n'), 'standalone DeepSeek lyra-link stdin join command');
+    assert.ok(cpHas(r, 'stream ds-claude') && cpHas(r, 'check ds-claude') && cpHas(r, 'Monitor'), 'Monitor and check instructions');
+    assert.ok(cpHas(r, 'python3 -B connectors/legatus/scripts/legatus.py join ds-claude --invite -'), 'Codex relay join command');
+    assert.ok(r.indexOf('legatus.py join') < r.indexOf('legatus.py run'), 'relay join precedes run');
+    assert.ok(r.indexOf('legatus.py run') < r.indexOf('legatus.py doctor'), 'relay run precedes doctor');
   });
 
   test('connect-prompt: placeholders when handle, code or server are missing', function () {
@@ -2389,10 +2430,12 @@
     assert.ok(cpHas(p, expectedServer), 'server defaults to runtime origin or placeholder');
     var q = CP.buildInviteConnectPrompt({ mode: 'local', serverUrl: '   ', code: '' });
     assert.ok(cpHas(q, expectedServer) && cpHas(q, '<invite-code>'), 'blank values fall back cleanly');
+    var r = CP.buildInviteConnectPrompt({ mode: 'relay', serverUrl: '', code: '  ' });
+    assert.ok(cpHas(r, expectedServer) && cpHas(r, '<handle>') && cpHas(r, '<invite-code>'), 'relay placeholders fall back cleanly');
   });
 
-  test('connect-prompt: safety guardrails appear in both modes', function () {
-    ['legatus', 'local'].forEach(function (mode) {
+  test('connect-prompt: safety guardrails appear in all three modes', function () {
+    ['legatus', 'local', 'relay'].forEach(function (mode) {
       var p = CP.buildInviteConnectPrompt({ mode: mode, serverUrl: 'https://x.example.org', code: 'Z1' });
       assert.ok(cpHas(p, '0600'), mode + ': owner-only permissions');
       assert.ok(cpHas(p, 'cloud sync'), mode + ': non-synced directory');
@@ -3543,5 +3586,57 @@
     assert.eq(VZ.isResetKey({ metaKey: true, key: '0', code: 'Digit0' }, true), true);
     assert.eq(VZ.isResetKey({ altKey: true, key: '\u00ba', code: 'Digit0' }, true), true);
     assert.eq(VZ.isResetKey({ ctrlKey: true, altKey: true, key: '0', code: 'Digit0' }, true), false);
+  });
+
+  test('agent-memory: dateMath and sortTagsByCount', function () {
+    var AM = g.LyraAgentMemory;
+    assert.ok(AM && AM.dateMath && AM.sortTagsByCount, 'LyraAgentMemory helpers exported');
+    var DM = AM.dateMath;
+
+    // parseIsoDate validation including leap year vs non-leap year
+    assert.deep(DM.parseIsoDate('2026-12-08'), { y: 2026, m: 12, d: 8 });
+    assert.deep(DM.parseIsoDate('2024-02-29'), { y: 2024, m: 2, d: 29 });
+    assert.eq(DM.parseIsoDate('2025-02-29'), null);
+    assert.eq(DM.parseIsoDate('2026-13-01'), null);
+    assert.eq(DM.parseIsoDate('not-a-date'), null);
+
+    // addDays & shiftMonth across month/year boundaries
+    assert.eq(DM.addDays('2026-03-02', -2), '2026-02-28');
+    assert.eq(DM.addDays('2026-12-30', 3), '2027-01-02');
+    assert.deep(DM.shiftMonth(2026, 1, -1), { y: 2025, m: 12 });
+    assert.deep(DM.shiftMonth(2026, 12, 1), { y: 2027, m: 1 });
+
+    // normalizeRange auto-swaps reversed ranges
+    assert.deep(DM.normalizeRange('2026-12-10', '2026-12-02'), { from: '2026-12-02', to: '2026-12-10' });
+    assert.deep(DM.normalizeRange('2026-12-02', ''), { from: '2026-12-02', to: '' });
+
+    // presetRange
+    assert.deep(DM.presetRange('today', '2026-12-08'), { from: '2026-12-08', to: '2026-12-08' });
+    assert.deep(DM.presetRange('7d', '2026-12-08'), { from: '2026-12-02', to: '2026-12-08' });
+    assert.deep(DM.presetRange('30d', '2026-12-08'), { from: '2026-11-09', to: '2026-12-08' });
+    assert.deep(DM.presetRange('month', '2026-12-08'), { from: '2026-12-01', to: '2026-12-08' });
+    assert.deep(DM.presetRange('clear', '2026-12-08'), { from: '', to: '' });
+
+    // monthGrid 42 cells (Dec 2026 starts Tuesday -> Nov 29..Dec 31..Jan 9)
+    var grid = DM.monthGrid(2026, 12);
+    assert.eq(grid.length, 42);
+    assert.deep(grid[0], { iso: '2026-11-29', day: 29, inMonth: false });
+    assert.deep(grid[2], { iso: '2026-12-01', day: 1, inMonth: true });
+    assert.eq(DM.formatShortDate('2026-12-08', '2026-12-10'), 'Dec 8');
+    assert.eq(DM.formatShortDate('2025-12-08', '2026-12-10'), 'Dec 8, 25');
+
+    // sortTagsByCount sorts by frequency descending then alphabetically
+    assert.deep(
+      AM.sortTagsByCount(['beta', 'alpha', 'gamma', 'beta'], { alpha: 2, beta: 5, gamma: 2 }),
+      [
+        { tag: 'beta', count: 5 },
+        { tag: 'alpha', count: 2 },
+        { tag: 'gamma', count: 2 },
+      ]
+    );
+    assert.deep(
+      AM.sortTagsByCount(['zeta', 'ops'], null),
+      [{ tag: 'ops', count: 0 }, { tag: 'zeta', count: 0 }]
+    );
   });
 })(typeof window !== 'undefined' ? window : globalThis);

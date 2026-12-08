@@ -18,7 +18,7 @@ try:
 except ImportError:  # Windows has no Unix passwd database.
     pwd = None
 
-from . import config
+from . import attachments, config, policy as policy_mod
 from .connector import model_adapter
 from .events import DEFAULT_SHOW_PROGRAM_NAMES, ThoughtHeadline, cancel_reply, normalize
 from .guardrails import calibrated_context_pct
@@ -1402,6 +1402,7 @@ class ClaudeSession:
         control_timeout=30,
         allow_bypass=False,
         protected_dirs=(),
+        state_protected_dirs=(),
         host_mode=False,
         shared_workspace=False,
         teammate_unrestricted=False,
@@ -1421,6 +1422,7 @@ class ClaudeSession:
         self.control_timeout = control_timeout
         self.allow_bypass = bool(allow_bypass)
         self.protected_dirs = tuple(protected_dirs)
+        self.state_protected_dirs = tuple(state_protected_dirs)
         self.host_mode = bool(host_mode)
         self.shared_workspace = bool(shared_workspace)
         self.teammate_unrestricted = bool(teammate_unrestricted)
@@ -1687,9 +1689,97 @@ class ClaudeSession:
             home / ".claude" / "commands",
             home / ".claude" / "plugins",
         ]
-        if self.attachments_dir is not None:
-            roots.append(self.attachments_dir)
+        att_roots = attachments.validated_root(self.attachments_dir)
+        if att_roots is not None:
+            roots.append(att_roots[1])
         return tuple(roots)
+
+    def _effective_state_protected_dirs(self):
+        if self.host_mode:
+            return ()
+        entries = list(self.state_protected_dirs)
+        if self.attachments_dir is not None:
+            entries.append(self.attachments_dir)
+            if not self.state_protected_dirs:
+                entries.append(self.attachments_dir.parent)
+        out = []
+        ws_root = self.workspace
+        for cand in entries:
+            if cand is None:
+                continue
+            try:
+                resolved = Path(cand).resolve()
+            except (OSError, RuntimeError, ValueError):
+                out.append(Path(cand))
+                continue
+            if ws_root == resolved or ws_root.is_relative_to(resolved):
+                continue
+            out.append(Path(cand))
+        return tuple(out)
+
+    def _allows_state_read(self, descriptor, tool_name, state_pdirs):
+        raw = descriptor.get("rawInput") if isinstance(descriptor, dict) else None
+        if raw is not None and not isinstance(raw, dict):
+            return False
+        raw = raw or {}
+        if tool_name in ("Glob", "Grep") and "path" in raw and raw["path"] is not None:
+            if not isinstance(raw["path"], str) or not raw["path"]:
+                return False
+        if tool_name == "Glob" and not policy_mod._is_safe_glob_pattern(raw.get("pattern")):
+            return False
+        if tool_name == "Grep" and raw.get("glob") is not None and not policy_mod._is_safe_glob_pattern(raw.get("glob")):
+            return False
+        paths = policy_mod._extract_paths(
+            descriptor, raw, ignore_none_path=(tool_name in ("Glob", "Grep"))
+        )
+        if paths is None:
+            return False
+        if not paths:
+            if tool_name in ("Glob", "Grep"):
+                paths = [str(self.workspace)]
+            else:
+                return False
+        case_ins = sys.platform in ("darwin", "win32")
+        state_entries = []
+        for entry in state_pdirs:
+            try:
+                expanded = Path(entry).expanduser()
+                abs_e = expanded if expanded.is_absolute() else Path(os.path.abspath(str(expanded)))
+                state_entries.extend((
+                    Path(os.path.normpath(str(abs_e))),
+                    expanded.parent.resolve() / expanded.name,
+                    expanded.resolve(),
+                ))
+            except (OSError, RuntimeError, ValueError):
+                return False
+        ws_root = self.workspace
+        recursive = tool_name in ("Glob", "Grep")
+        for path in paths:
+            if not isinstance(path, str) or not path or "\x00" in path or path.startswith("~"):
+                return False
+            try:
+                cand = Path(path).expanduser()
+                if str(cand).startswith("~") or (path.startswith("~") and not cand.is_absolute()):
+                    return False
+                if not cand.is_absolute():
+                    lexical_cands = [Path(os.path.normpath(str(ws_root / cand)))]
+                    target = (ws_root / cand).resolve()
+                else:
+                    lexical_cands = [Path(os.path.normpath(str(cand)))]
+                    target = cand.resolve()
+            except (OSError, RuntimeError, ValueError):
+                return False
+            hits_state = any(
+                policy_mod._path_matches_entry(c, entry, case_insensitive=case_ins)
+                or (recursive and policy_mod._path_matches_entry(entry, c, case_insensitive=case_ins))
+                for c in (*lexical_cands, target)
+                for entry in state_entries
+            )
+            if hits_state and not attachments.is_within_validated_root(
+                path, ws_root, self.attachments_dir, case_insensitive=case_ins
+            ):
+                return False
+        return True
 
     def _tool_descriptor(self, tool_name, tool_input):
         kind = TOOL_MAP.get(tool_name, "other")
@@ -1745,6 +1835,7 @@ class ClaudeSession:
             host_ws_protect = False
             read_roots = None
             pdirs = self.protected_dirs
+            state_pdirs = ()
             home_ok = True
             if self.host_mode:
                 if self.unrestricted_turn:
@@ -1756,6 +1847,10 @@ class ClaudeSession:
                     except (OSError, RuntimeError, ValueError):
                         home_ok = False
                     host_ws_protect = True
+            else:
+                state_pdirs = self._effective_state_protected_dirs()
+                if state_pdirs:
+                    pdirs = (*self.protected_dirs, *state_pdirs)
             if not home_ok:
                 granted = False
             else:
@@ -1769,6 +1864,8 @@ class ClaudeSession:
                     allowed_read_roots=read_roots,
                     tool_name=tool_name,
                 )
+                if granted and state_pdirs and kind == "read":
+                    granted = self._allows_state_read(descriptor, tool_name, state_pdirs)
             ev = {
                 "kind": "approval.decided",
                 "id": ident if isinstance(ident, str) else "",

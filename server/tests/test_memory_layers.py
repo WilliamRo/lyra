@@ -356,6 +356,7 @@ class MemoryLayersApiTests(ServerCase):
     p2_st, p2 = m1.call('GET', '/api/v1/diary?page=2&limit=10')
     self.assertEqual((p2_st, len(p2['entries'])), (200, 2))
     self.assertIn('linked', p1['available_tags'])
+    self.assertEqual(p1['tag_counts'], {'daily': 7, 'linked': 1, 'qa': 1, 'retro': 2, 'scale': 4})
 
     # Search `q`, `D<id>`, `tag`, `task_id`, and `from`/`to` date filters.
     by_ref = m1.call('GET', f'/api/v1/diary?q=D{linked_did}')[1]

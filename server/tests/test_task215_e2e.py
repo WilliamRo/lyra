@@ -340,34 +340,20 @@ class Task215E2ETests(unittest.TestCase):
     })()""")
     self.assertTrue(reach['intersects'], reach)
 
-    # Collapsible Break in... composer inside #work-drawer preserves draft across SSE refetch & submits.
-    cm.eval("document.querySelector('#work-body .wi-steer-trigger').click()")
-    cm.wait_for("!!document.querySelector('#work-body .wi-steer-input')", timeout=4)
-    cm.eval("const ta = document.querySelector('#work-body .wi-steer-input'); ta.focus(); "
-            "ta.value = 'Pivot from drawer'; ta.dispatchEvent(new Event('input', {bubbles:true}));")
+    # Task #227 Item 4: redundant .wi-steer trigger/form removed from #work-drawer (1:1 DM composer owns Break in),
+    # while live capabilities/NOW/WAITING panels and contrast stay clean across light/dark SSE refetches.
     worker.call('POST', '/api/v1/checkin', {
       'instance_id': 'qa-t215-wi', 'modes': ['queue', 'jump', 'steer'],
       'capabilities': {'steer': True}, 'active_message_id': m_now,
       'status': {'busy': True, 'model': 'gpt-5', 'effort': 'high', 'context_pct': 62, 'activity': {'state': 'busy', 'turn_started_at': time.time() - 3}},
     })
     time.sleep(0.35)
-    self.assertEqual(cm.eval("document.querySelector('#work-body .wi-steer-input')?.value"), 'Pivot from drawer')
-    for theme in ('light', 'dark'):
-      cm.send('Emulation.setEmulatedMedia', {'features': [
-        {'name': 'prefers-color-scheme', 'value': theme},
-        {'name': 'prefers-reduced-motion', 'value': 'reduce'},
-      ]})
-      cm.wait_for(f"effectiveTheme() === '{theme}'", timeout=4)
-      sc = cm.eval("""(() => {
-        const b = document.querySelector('#work-body .wi-steer-submit.is-interrupt');
-        const st = getComputedStyle(b);
-        return { fg: st.color, bg: st.backgroundColor };
-      })()""")
-      self.assertGreaterEqual(_contrast_ratio(sc['fg'], sc['bg']), 4.5, (theme, sc))
-    cm.send('Emulation.setEmulatedMedia', {'features': []})
-    cm.eval("document.querySelector('#work-body .wi-steer-submit').click()")
-    cm.wait_for("document.querySelector('#work-body .wi-steer-feedback')?.textContent.includes('Break-in sent.')", timeout=8)
-    self.assertIsNone(cm.eval("document.querySelector('#work-body .wi-steer-input')"))
+    self.assertEqual(cm.eval("""(() => ({
+      section: !!document.querySelector('#work-body .wi-steer'),
+      trigger: !!document.querySelector('#work-body .wi-steer-trigger'),
+      input: !!document.querySelector('#work-body .wi-steer-input'),
+      form: !!document.querySelector('#work-body .wi-steer-form'),
+    }))()"""), {'section': False, 'trigger': False, 'input': False, 'form': False})
     self.assertEqual(cm.console_problems(), [])
 
     # Switch agent to Working outside a board message -> ONE compact .wi-ext-card & timer, zero empty disclosure box!
@@ -438,7 +424,6 @@ class Task215E2ETests(unittest.TestCase):
     self.assertNotIn('/owner-secret/private-key.pem', g_body)
     self.assertNotIn('/chat-owner/secret.txt', g_body)
     self.assertNotIn('owner_progress', g_body)
-    self.assertNotIn('Pivot from drawer', g_body)
     g_board = cg.eval("fetch('/api/v1/board').then(r => r.text())")
     self.assertNotIn('/chat-owner/secret.txt', g_board)
     self.assertNotIn('/owner-secret/private-key.pem', g_board)
@@ -515,6 +500,168 @@ class Task215E2ETests(unittest.TestCase):
     c.wait_for("[...document.querySelectorAll('#messages .msg.mine .pill.info')].some(p => p.textContent === 'Queued next')", timeout=8)
     self.assertEqual(c.eval("document.querySelectorAll('#messages .msg.mine .pill.warn').length"), 0)
     self.assertEqual(self.board.owner.call('GET', f'/api/v1/admin/principals/{bot.pid}/work')['steer_events'], [])
+    self.assertEqual(c.console_problems(), [])
+
+  def test_silent_breakin_and_out_of_order_reply_preserves_live_detail(self):
+    bot = self.board.join('t228-e2e', 'BreakInLiveBot', 'qa-host', 'anthropic')
+    bot.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-t228-e2e',
+      'modes': ['queue', 'jump', 'steer'],
+      'capabilities': {'images': True, 'files': True, 'steer': True},
+      'status': {'busy': False},
+    })
+
+    # 1. Start old turn m_old, interrupt via Break in (m_new), close m_old silently (no synthetic reply).
+    m_old = self.board.owner.call('POST', '/api/v1/messages', {'to': bot.pid, 'body': 'Old slow task'})['message']['id']
+    c_old = bot.call('POST', '/api/v1/deliveries/claim?wait=0')
+    self.assertEqual(c_old['message']['id'], m_old)
+    bot.call('POST', f"/api/v1/deliveries/{c_old['lease_id']}/delivered")
+    bot.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-t228-e2e',
+      'modes': ['queue', 'jump', 'steer'],
+      'capabilities': {'steer': True},
+      'active_message_id': m_old,
+      'status': {'busy': True, 'activity': {'state': 'busy', 'turn_started_at': time.time() - 4}},
+    })
+    bot.call('PUT', f'/api/v1/messages/{m_old}/progress', {
+      'phase': 'working',
+      'summary': 'Reading old logs',
+      'bullets': [{'tag': 'read', 'state': 'active', 'text': 'old.log'}],
+    })
+    st = self.board.owner.call('POST', f'/api/v1/admin/principals/{bot.pid}/steer', {'body': 'Urgent break-in check'})
+    m_new = st['message']['id']
+    rid = st['steer']['request_id']
+    bot.call('POST', '/api/v1/me/steer/ack', {'request_id': rid, 'status': 'interrupting'})
+    bot.call('PUT', f'/api/v1/messages/{m_old}/progress', {'phase': 'done'})
+
+    # 2. Claim m_new cleanly and stream Break in working detail.
+    c_new = bot.call('POST', '/api/v1/deliveries/claim?wait=0')
+    self.assertEqual(c_new['message']['id'], m_new)
+    bot.call('POST', f"/api/v1/deliveries/{c_new['lease_id']}/delivered")
+    bot.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-t228-e2e',
+      'modes': ['queue', 'jump', 'steer'],
+      'capabilities': {'steer': True},
+      'active_message_id': m_new,
+      'status': {'busy': True, 'activity': {'state': 'busy', 'turn_started_at': time.time() - 1}},
+    })
+    bot.call('PUT', f'/api/v1/messages/{m_new}/progress', {
+      'phase': 'working',
+      'summary': 'Break in',
+      'bullets': [
+        {'state': 'done', 'text': 'Break in'},
+        {'tag': 'read', 'state': 'active', 'text': '/repo/lifecycle.js'},
+      ],
+    })
+
+    c = Chrome().open_page(1280, 800)
+    self.addCleanup(c.close)
+    qa_shots._start(c, self.proxy.base)
+    self.assertTrue(c.eval("__qa.open('BreakInLiveBot')"))
+    c.wait_for(f"!!document.querySelector('#messages [data-live-for=\"{m_new}\"]')", timeout=8)
+    transcript = c.eval("document.getElementById('messages').textContent")
+    self.assertNotIn('Paused for', transcript)
+    live_txt = c.eval(f"document.querySelector('#messages [data-live-for=\"{m_new}\"]').textContent")
+    self.assertIn('Break in', live_txt)
+    self.assertIn('lifecycle.js', live_txt)
+
+    # 3. Late out-of-order reply targeting m_old (< m_new) MUST NOT hide [data-live-for="<m_new>"]!
+    late_reply = bot.call('POST', f'/api/v1/messages/{m_old}/reply', {'body': 'Late closure from older turn.'})['message']
+    self.assertGreater(late_reply['id'], m_new)
+    c.wait_for(f"document.getElementById('messages').textContent.includes('Late closure from older turn.')", timeout=8)
+    time.sleep(0.25)
+    self.assertTrue(c.eval(f"!!document.querySelector('#messages [data-live-for=\"{m_new}\"]')"))
+
+    # 4. Subsequent live updates continue rendering dynamically until m_new itself replies.
+    time.sleep(2.1)
+    bot.call('PUT', f'/api/v1/messages/{m_new}/progress', {
+      'phase': 'working',
+      'summary': 'Checking tests',
+      'bullets': [
+        {'state': 'done', 'text': 'Break in'},
+        {'tag': 'read', 'state': 'done', 'text': '/repo/lifecycle.js'},
+        {'tag': 'pytest', 'state': 'active', 'text': 'Running test suite'},
+      ],
+    })
+    c.wait_for(
+      f"(document.querySelector('#messages [data-live-for=\"{m_new}\"]')?.textContent || '').includes('Running test suite')",
+      timeout=8,
+    )
+    bot.call('POST', f'/api/v1/messages/{m_new}/reply', {'body': 'Break-in completed.'})
+    bot.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-t228-e2e',
+      'modes': ['queue', 'jump', 'steer'],
+      'capabilities': {'steer': True},
+      'status': {'busy': False},
+    })
+    c.wait_for(f"!document.querySelector('#messages [data-live-for=\"{m_new}\"]')", timeout=8)
+    self.assertTrue(c.eval("document.getElementById('messages').textContent.includes('Break-in completed.')"))
+
+    # 5. Delayed older Break in arriving 1.1s AFTER active new turn still preserves Chrome Work Inspector detail.
+    m_old2 = self.board.owner.call('POST', '/api/v1/messages', {'to': bot.pid, 'body': 'Slow turn before inspector test'})['message']['id']
+    c_old2 = bot.call('POST', '/api/v1/deliveries/claim?wait=0')
+    self.assertEqual(c_old2['message']['id'], m_old2)
+    bot.call('POST', f"/api/v1/deliveries/{c_old2['lease_id']}/delivered")
+    bot.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-t228-e2e', 'modes': ['queue', 'jump', 'steer'],
+      'capabilities': {'steer': True}, 'active_message_id': m_old2,
+      'status': {'busy': True, 'activity': {'state': 'busy', 'turn_started_at': time.time() - 3}},
+    })
+    bot.call('PUT', f'/api/v1/messages/{m_old2}/progress', {'phase': 'working', 'summary': 'Old working'})
+    st2 = self.board.owner.call('POST', f'/api/v1/admin/principals/{bot.pid}/steer', {'body': 'Break in inspector detail check'})
+    m_new2 = st2['message']['id']
+    bot.call('POST', '/api/v1/me/steer/ack', {'request_id': st2['steer']['request_id'], 'status': 'interrupting'})
+    c_new2 = bot.call('POST', '/api/v1/deliveries/claim?wait=0')
+    self.assertEqual(c_new2['message']['id'], m_new2)
+    bot.call('POST', f"/api/v1/deliveries/{c_new2['lease_id']}/delivered")
+    bot.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-t228-e2e', 'modes': ['queue', 'jump', 'steer'],
+      'capabilities': {'steer': True}, 'active_message_id': m_new2,
+      'status': {'busy': True, 'activity': {'state': 'busy', 'turn_started_at': time.time() - 1}},
+    })
+    bot.call('PUT', f'/api/v1/messages/{m_new2}/progress', {
+      'phase': 'working',
+      'summary': 'Live new turn inspector detail',
+      'bullets': [{'tag': 'edit', 'state': 'active', 'text': '/repo/inspector.js'}],
+      'owner_progress': {
+        'summary': 'Live new turn inspector detail',
+        'bullets': [{'tag': 'edit', 'state': 'active', 'text': '/repo/inspector.js'}],
+      },
+    })
+    time.sleep(1.1)
+    bot.call('PUT', f'/api/v1/messages/{m_old2}/progress', {
+      'phase': 'working',
+      'summary': 'Break in',
+      'unless_done': True,
+      'owner_progress': {'summary': 'Break in', 'bullets': [{'state': 'active', 'text': 'Break in old'}]},
+    })
+    w_mid = self.board.owner.call('GET', f'/api/v1/admin/principals/{bot.pid}/work')
+    self.assertEqual(w_mid['now']['message_id'], m_new2)
+    self.assertEqual((w_mid['now']['owner_progress'] or {}).get('summary'), 'Live new turn inspector detail')
+
+    c.eval(f"openWorkInspector({bot.pid})")
+    c.wait_for(
+      "document.getElementById('work-drawer').open && "
+      "(document.querySelector('#work-body .wi-live-card')?.textContent || '').includes('Live new turn inspector detail')",
+      timeout=8,
+    )
+    self.assertNotIn('Break in old', c.eval("document.querySelector('#work-body .wi-live-card').textContent"))
+
+    bot.call('PUT', f'/api/v1/messages/{m_old2}/progress', {'phase': 'done'})
+    w_done = self.board.owner.call('GET', f'/api/v1/admin/principals/{bot.pid}/work')
+    self.assertEqual(w_done['now']['message_id'], m_new2)
+    self.assertEqual((w_done['now']['owner_progress'] or {}).get('summary'), 'Live new turn inspector detail')
+    time.sleep(0.2)
+    self.assertIn(
+      'Live new turn inspector detail',
+      c.eval("document.querySelector('#work-body .wi-live-card')?.textContent || ''"),
+    )
+    bot.call('POST', f'/api/v1/messages/{m_new2}/reply', {'body': 'Inspector detail preserved.'})
+    bot.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-t228-e2e', 'modes': ['queue', 'jump', 'steer'],
+      'capabilities': {'steer': True}, 'status': {'busy': False},
+    })
+    c.wait_for("!document.querySelector('#work-body .wi-live-card')", timeout=8)
     self.assertEqual(c.console_problems(), [])
 
 

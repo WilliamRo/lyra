@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import threading
 import time
 
 
@@ -205,8 +206,12 @@ def stamp_age(path):
 
 # --- delivery ledger (write-ahead: handing -> handed -> acked) -----------------
 
+_LEDGER_LOCK = threading.RLock()
+
+
 def ledger_read(h):
-  return read_json(ledger_path(h), {}) or {}
+  with _LEDGER_LOCK:
+    return read_json(ledger_path(h), {}) or {}
 
 
 def _trim_ledger(led):
@@ -216,33 +221,35 @@ def _trim_ledger(led):
 
 
 def ledger_set(h, mid, **fields):
-  led = ledger_read(h)
-  rec = led.get(str(mid), {})
-  rec.update(fields)
-  rec['ts'] = time.time()
-  led[str(mid)] = rec
-  _trim_ledger(led)
-  write_json(ledger_path(h), led)
-  return rec
+  with _LEDGER_LOCK:
+    led = ledger_read(h)
+    rec = led.get(str(mid), {})
+    rec.update(fields)
+    rec['ts'] = time.time()
+    led[str(mid)] = rec
+    _trim_ledger(led)
+    write_json(ledger_path(h), led)
+    return rec
 
 
 def ledger_set_many(h, updates):
   """Persist multiple message ledger updates in a single atomic file write."""
   if not updates:
     return {}
-  led = ledger_read(h)
-  now = time.time()
-  written = {}
-  items = updates.items() if isinstance(updates, dict) else updates
-  for mid, fields in items:
-    rec = led.get(str(mid), {})
-    rec.update(fields)
-    rec['ts'] = now
-    led[str(mid)] = rec
-    written[str(mid)] = rec
-  _trim_ledger(led)
-  write_json(ledger_path(h), led)
-  return written
+  with _LEDGER_LOCK:
+    led = ledger_read(h)
+    now = time.time()
+    written = {}
+    items = updates.items() if isinstance(updates, dict) else updates
+    for mid, fields in items:
+      rec = led.get(str(mid), {})
+      rec.update(fields)
+      rec['ts'] = now
+      led[str(mid)] = rec
+      written[str(mid)] = rec
+    _trim_ledger(led)
+    write_json(ledger_path(h), led)
+    return written
 
 
 def ledger_get(h, mid):

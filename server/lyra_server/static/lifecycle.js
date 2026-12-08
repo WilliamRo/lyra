@@ -83,6 +83,8 @@
       var m = msgs[i];
       if (!m || m.id === msg.id) continue;
       if (m.reply_to && m.reply_to.id === msg.id) return true;
+      var replyTarget = m.reply_to && typeof m.reply_to.id === 'number' ? m.reply_to.id : null;
+      if (replyTarget !== null && replyTarget < msg.id) continue;
       if (to != null && m.sender && m.sender.id === to && m.id > msg.id &&
           m.conversation_id === msg.conversation_id) return true;
     }

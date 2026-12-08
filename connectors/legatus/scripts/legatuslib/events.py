@@ -26,13 +26,18 @@ _NO_REPLY_STANDALONE_RE = re.compile(r'^\s*(?:<no-reply>|no_reply|no-reply)\s*$'
 STEP_END = 'Ended after a tool step, without a final answer.'
 CANCEL_REPLIES = {
   'interrupt': 'Stopped on request.',
-  'steer': 'Paused for Owner break-in.',
+  'steer': '',
   'shutdown': 'The host restarted before the turn could finish. Please send it again.',
   'watchdog_loop': 'Stopped automatically: detected a repeated tool or context loop without progress. Please retry or narrow the request.',
   'watchdog_stall': 'Stopped automatically: the local agent stopped making progress while the inference server was idle. Please retry.',
   'watchdog_triage': 'Stopped automatically after anomaly review confirmed the turn was stuck. Please retry or narrow the request.',
   'watchdog_timeout': 'Stopped automatically: the turn exceeded the configured maximum duration. Please retry or break the request into smaller steps.',
 }
+SILENT_CANCEL_REASONS = frozenset(('steer',))
+
+
+def is_silent_cancel(cause):
+  return cause in SILENT_CANCEL_REASONS
 
 
 def is_no_reply(text):
@@ -45,16 +50,19 @@ def strip_no_reply(text):
   return '' if is_no_reply(text) else text
 
 
-def steer_cancel_reply(sender_tier, steer_message_id):
-  who = 'Senator' if sender_tier == 'senator' else 'Owner'
-  return f'Paused for {who} break-in (#{int(steer_message_id)}).'
+def steer_progress_label(steer=None, *, include_ref=False):
+  """Return a privacy-safe live progress label for a preemptive break-in."""
+  if include_ref and isinstance(steer, dict) and type(steer.get('message_id')) is int:
+    who = 'Senator' if steer.get('sender_tier') == 'senator' else 'Owner'
+    return f'Break in — {who} (#{int(steer["message_id"])})'
+  return 'Break in'
 
 
 def cancel_reply(cause, *, steer=None):
   if cause not in CANCEL_REPLIES:
     raise ValueError('unknown cancel cause')
-  if cause == 'steer' and isinstance(steer, dict) and type(steer.get('message_id')) is int:
-    return steer_cancel_reply(steer.get('sender_tier'), steer['message_id'])
+  if cause in SILENT_CANCEL_REASONS:
+    return ''
   return CANCEL_REPLIES[cause]
 DENIED_ACTIONS = {'execute': 'running commands', 'edit': 'editing files', 'delete': 'deleting files',
                   'move': 'moving files', 'fetch': 'fetching web pages'}
@@ -691,15 +699,23 @@ class Summary:
     self.clock = clock
     self.text = OutboundText(workspace if workspace is not None else Path.cwd())
     self._owner_sink = None
+    self._break_in_label = None
     self._reset()
 
   def set_owner_sink(self, owner_summary):
     self._owner_sink = (owner_summary, ThoughtHeadline()) if owner_summary is not None else None
     self.steps._owner_sink = self._owner_sink
 
+  def mark_break_in(self, label='Break in'):
+    """Mark this turn as a live break-in so progress starts with Break in."""
+    self._break_in_label = label
+    self.steps.break_in_label = label
+    self._dirty = True
+
   def _reset(self):
     self.steps = WorkSteps(self.text, self.guest or self.audience == 'coarse',
                            rich=self.audience == 'private', fixed_header=self.audience == 'coarse')
+    self.steps.break_in_label = self._break_in_label
     if self._owner_sink is not None:
       self._owner_sink = (self._owner_sink[0], ThoughtHeadline())
       self.steps._owner_sink = self._owner_sink
@@ -716,7 +732,8 @@ class Summary:
     self._final_progress = None
     self._has_final_answer = False
     self.reply = self._last = self._sent = None
-    self._dirty = self._closed = self._closed_by_error = False
+    self._dirty = bool(self._break_in_label)
+    self._closed = self._closed_by_error = False
 
   def restrict_progress(self):
     """Drop private display state, preserving active call identities for later completions."""
@@ -724,7 +741,9 @@ class Summary:
       return
     old = self.steps
     self.audience = 'coarse'
+    self._break_in_label = None
     self.steps = WorkSteps(self.text, True, fixed_header=True)
+    self.steps.break_in_label = None
     if self._owner_sink is not None:
       self.steps._owner_sink = self._owner_sink
     for ident, step in sorted((*old.recently_finished.items(), *old.active.items()), key=lambda pair: pair[1].order):

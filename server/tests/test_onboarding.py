@@ -75,44 +75,104 @@ class OnboardingDriftTests(unittest.TestCase):
     script = (
       f"const cp = require({json.dumps(str(js_path))}); "
       "console.log(JSON.stringify({"
+      "modes: cp.MODES.map(m => m.id),"
       "legatus: cp.buildInviteConnectPrompt({mode:'legatus', serverUrl:'http://127.0.0.1:8740', code:'INV1', handle:'codex-agent'}),"
-      "local: cp.buildInviteConnectPrompt({mode:'local', serverUrl:'http://127.0.0.1:8740', code:'INV2', handle:'qwen-local'})"
+      "local: cp.buildInviteConnectPrompt({mode:'local', serverUrl:'http://127.0.0.1:8740', code:'INV2', handle:'qwen-local'}),"
+      "relay: cp.buildInviteConnectPrompt({mode:'relay', serverUrl:'http://127.0.0.1:8740', code:'INV3', handle:'deepseek-agent'})"
       "}));"
     )
-    out = subprocess.run([node, '-e', script], capture_output=True, text=True, check=True)
+    out = subprocess.run([node, '-e', script], capture_output=True, text=True, encoding='utf-8', check=True)
     prompts = json.loads(out.stdout)
+    self.assertEqual(prompts['modes'], ['legatus', 'local', 'relay'])
 
     for token in (
       'host.codex.json', 'host.agy.json', 'host.acp.json',
       'codex.exe', 'icacls', 'full_access', 'full_access_senders',
+      'claude.ai', 'OPENAI_API_KEY', 'env_key', 'requires_openai_auth = false',
       '--invite -', 'doctor', 'run',
     ):
       self.assertIn(token, prompts['legatus'])
       self.assertIn(token, quick_connect)
-    for token in ('host.qwen-local.json', '--metrics', 'local_pool', 'probe_url'):
+    for token in ('host.qwen-local.json', 'host.openai-local.json', 'openai_local', '--metrics', 'local_pool', 'probe_url'):
       self.assertIn(token, prompts['local'])
       self.assertIn(token, quick_connect)
+    for token in (
+      'OPENAI_API_KEY', 'CODEX_API_KEY', 'RELAY_CODEX_API_KEY',
+      'model_provider = "<relay>"', 'wire_api = "responses"', 'requires_openai_auth = false',
+      '"compact": false', '"auto_compact_pct": null', '"account_report": false',
+      'codex login --with-api-key', 'codex.exe', 'full_access', 'full_access_senders',
+      'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'claude.ai', 'firstParty',
+      'https://api.deepseek.com/anthropic',
+      'scripts/export_claude_skill.py', '/lyra-link',
+      'python3 -B .claude/skills/lyra-link/scripts/lyra_link.py join deepseek-agent --server http://127.0.0.1:8740 --provider deepseek --runtime claude-code --no-account --invite -',
+      'stream deepseek-agent', 'check deepseek-agent', 'Monitor',
+      'legatus.py join deepseek-agent --invite -', 'doctor', 'run',
+    ):
+      self.assertIn(token, prompts['relay'])
+    self.assertEqual(prompts['legatus'].count('INV1'), 1)
+    self.assertEqual(prompts['local'].count('INV2'), 1)
+    self.assertEqual(prompts['relay'].count('INV3'), 1)
+    self.assertNotIn('printf', prompts['relay'])
+    for token in (
+      'Connector & Auth Compatibility Matrix', 'compact_rejected',
+      'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'firstParty',
+      'https://api.deepseek.com/anthropic',
+      'scripts/export_claude_skill.py', '/lyra-link',
+      '--provider deepseek --runtime claude-code --no-account --invite -',
+      'requires_openai_auth = false', '"compact": false', '"auto_compact_pct": null', '"account_report": false',
+      'codex login --with-api-key',
+    ):
+      self.assertIn(token, quick_connect)
 
-    for token in ('http://127.0.0.1:8740', '--password-stdin', 'scrypt', '/usr/bin/python3',
-                  'host.codex.json', 'host.agy.json', 'codex.exe', 'full_access', 'icacls'):
+    for token in (
+      'http://127.0.0.1:8740', '--password-stdin', 'scrypt', '/usr/bin/python3',
+      'host.codex.json', 'host.agy.json', 'host.openai-local.json', 'codex.exe',
+      'full_access', 'icacls', 'OPENAI_API_KEY', 'CODEX_API_KEY', 'env_key',
+      'requires_openai_auth = false', 'ANTHROPIC_AUTH_TOKEN', 'https://api.deepseek.com/anthropic', 'firstParty',
+      'scripts/export_claude_skill.py', '--provider deepseek --runtime claude-code --no-account --invite -',
+      'Prompt D',
+    ):
       self.assertIn(token, readme)
-    for token in ('scrypt', '/usr/bin/python3'):
+    for token in (
+      'scrypt', '/usr/bin/python3', 'codex.exe', 'OPENAI_API_KEY', 'CODEX_API_KEY',
+      'requires_openai_auth = false', '"compact": false', 'claude.ai',
+      'scripts/export_claude_skill.py', '--provider deepseek --runtime claude-code --no-account --invite -',
+      'API Key / Relay',
+    ):
       self.assertIn(token, login_prompt)
       self.assertIn(token, quick_connect)
 
     prompt_b = re.search(r'### Prompt B .*?\n\n.*?```text\n(.*?)\n```', quick_connect, re.S)
     prompt_c = re.search(r'### Prompt C .*?\n\n.*?```text\n(.*?)\n```', quick_connect, re.S)
+    prompt_d = re.search(r'### Prompt D .*?\n\n.*?```text\n(.*?)\n```', quick_connect, re.S)
     day1 = re.search(r'## 4\. Day-1 CLI Workflow\n\n.*?```bash\n(.*?)\n```', quick_connect, re.S)
     sec2 = re.search(r'### 2\. Connect Codex or AGY via Legatus.*?(?=### 3\.)', readme, re.S)
-    self.assertTrue(prompt_b and prompt_c and day1 and sec2)
+    sec4 = re.search(r'### 4\. Connect Claude Code / DeepSeek-Claude via `lyra-link`.*?(?=## Running Tests)', readme, re.S)
+    self.assertTrue(prompt_b and prompt_c and prompt_d and day1 and sec2 and sec4)
+    self.assertIn('https://api.deepseek.com/anthropic', prompt_d.group(1))
+    self.assertIn('model_provider = "<relay>"', prompt_d.group(1))
+    self.assertIn('wire_api = "responses"', prompt_d.group(1))
+    self.assertNotIn('printf', prompt_d.group(1))
+    self.assertNotIn('printf', sec4.group(0))
+    self.assertIn('python3 -B .claude/skills/lyra-link/scripts/lyra_link.py join <handle> --server <server-url> --invite -', sec4.group(0))
+    self.assertIn('python3 -B .claude/skills/lyra-link/scripts/lyra_link.py join <handle> --server <server-url> --provider deepseek --runtime claude-code --no-account --invite -', sec4.group(0))
+    relay_json_m = re.search(r'#### Codex Third-Party Relay Example.*?```json\n(.*?)\n```', quick_connect, re.S)
+    self.assertIsNotNone(relay_json_m)
+    relay_doc = json.loads(relay_json_m.group(1))
+    self.assertFalse(relay_doc['providers']['codex-relay']['compact'])
+    self.assertIn('RELAY_CODEX_API_KEY', relay_doc['providers']['codex-relay']['env'])
+    self.assertIsNone(relay_doc['sessions'][0]['auto_compact_pct'])
+    self.assertFalse(relay_doc['sessions'][0]['account_report'])
     bash2 = re.search(r'```bash\n(.*?)\n```', sec2.group(0), re.S)
     ps2 = re.search(r'```powershell\n(.*?)\n```', sec2.group(0), re.S)
     self.assertTrue(bash2 and ps2)
     for name, block in (
       ('connect-prompt legatus', prompts['legatus']),
       ('connect-prompt local', prompts['local']),
+      ('connect-prompt relay', prompts['relay']),
       ('QUICK_CONNECT Prompt B', prompt_b.group(1)),
       ('QUICK_CONNECT Prompt C', prompt_c.group(1)),
+      ('QUICK_CONNECT Prompt D', prompt_d.group(1)),
       ('QUICK_CONNECT Day-1 CLI', day1.group(1)),
       ('README §2 bash', bash2.group(1)),
       ('README §2 powershell', ps2.group(1)),

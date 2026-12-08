@@ -1195,6 +1195,10 @@ class HostAttachmentsTests(_HostTestMixin, Isolated, fixture.ServerCase):
                     self.assertEqual(ad._on_control(ad.connection, "hook_callback", {
                         "input": {"tool_name": forbidden_tool, "tool_input": {"file_path": forbidden_path}}
                     })["hookSpecificOutput"]["permissionDecision"], "deny", (forbidden_tool, forbidden_path))
+                with patch.object(attachments, "redirected", side_effect=lambda p: Path(p) == att_root):
+                    self.assertEqual(ad._on_control(ad.connection, "hook_callback", {
+                        "input": {"tool_name": "Read", "tool_input": {"file_path": str(stored)}}
+                    })["hookSpecificOutput"]["permissionDecision"], "deny")
             finally:
                 ad._end()
                 await ad.close()

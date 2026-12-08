@@ -243,11 +243,18 @@ class WorkInspectorMixin:
       now_msg = None
       now_deliv = None
       now_prog = None
-      active_mid = work['message_id'] if work else None
-      if active_mid is None and eff in WORKING_STATUSES and owd and owd['active_message_id']:
+      active_mid = None
+      verified_active_mid = None
+      if eff in WORKING_STATUSES and owd and owd['active_message_id']:
         verified_mid = self._verify_delivered_msg_ids(c, pid, [owd['active_message_id']])
         if verified_mid:
-          active_mid = verified_mid[0]
+          verified_active_mid = verified_mid[0]
+          if not self._msg_progress_is_done(c, pid, verified_active_mid):
+            active_mid = verified_active_mid
+      if active_mid is None and work:
+        active_mid = work['message_id']
+      if active_mid is None and verified_active_mid is not None:
+        active_mid = verified_active_mid
       if active_mid is not None:
         now_msg = c.execute(
           'SELECT id, conversation_id, sender_id, body, mode, created_at, delivered_at FROM messages WHERE id=?',

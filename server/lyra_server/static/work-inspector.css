@@ -395,110 +395,6 @@
   outline-offset: 2px;
 }
 
-.wi-steer-collapsed {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: .5rem;
-}
-.wi-steer-trigger {
-  min-height: 44px;
-  padding: .45rem .85rem;
-  border-radius: 10px;
-  border: 1px solid var(--line);
-  background: var(--raised);
-  color: var(--text);
-  font: inherit;
-  font-size: .84rem;
-  font-weight: 600;
-  cursor: pointer;
-}
-.wi-steer-trigger.is-interrupt {
-  color: var(--bad);
-  background: var(--bad-wash);
-  border-color: color-mix(in srgb, var(--bad) 35%, transparent);
-}
-.wi-steer-trigger:hover {
-  filter: brightness(.97);
-}
-.wi-steer-trigger:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-.wi-steer-feedback {
-  font-size: .8rem;
-  overflow-wrap: anywhere;
-}
-.wi-steer-form {
-  display: flex;
-  flex-direction: column;
-  gap: .45rem;
-  padding: .65rem .75rem;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--card);
-}
-.wi-steer-sub {
-  margin: 0;
-  font-size: .78rem;
-}
-.wi-steer-input {
-  width: 100%;
-  box-sizing: border-box;
-  font: inherit;
-  font-size: .85rem;
-  padding: .45rem .55rem;
-  border-radius: 8px;
-  border: 1px solid var(--line-strong);
-  background: var(--bg);
-  color: var(--text);
-  resize: vertical;
-}
-.wi-steer-error {
-  margin: 0;
-  font-size: .8rem;
-  color: var(--bad);
-}
-.wi-steer-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: .45rem;
-}
-.wi-steer-cancel,
-.wi-steer-submit {
-  min-height: 36px;
-  padding: .3rem .75rem;
-  border-radius: 999px;
-  font: inherit;
-  font-size: .82rem;
-  font-weight: 600;
-  cursor: pointer;
-}
-.wi-steer-cancel {
-  border: 1px solid var(--line);
-  background: transparent;
-  color: var(--muted);
-}
-.wi-steer-submit {
-  border: 1px solid var(--accent);
-  background: var(--btn-solid-bg, var(--accent));
-  color: var(--btn-solid-text, #fff);
-}
-.wi-steer-submit.is-interrupt {
-  border-color: var(--btn-bad-bg, #c5221f);
-  background: var(--btn-bad-bg, #c5221f);
-  color: var(--btn-bad-text, #fff);
-}
-.wi-steer-submit.is-interrupt:hover:not(:disabled) {
-  border-color: var(--btn-bad-bg-hover, #a91d1a);
-  background: var(--btn-bad-bg-hover, #a91d1a);
-}
-.wi-steer-submit:disabled {
-  opacity: .5;
-  cursor: not-allowed;
-}
-
 .wi-next-batch {
   display: flex;
   align-items: center;
@@ -525,10 +421,6 @@
   .wi-batch-link {
     min-height: 36px;
     padding: .2rem .55rem;
-  }
-  .wi-steer-cancel,
-  .wi-steer-submit {
-    min-height: 44px;
   }
 }
 .wi-age {

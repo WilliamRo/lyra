@@ -31,7 +31,8 @@ from legatuslib.events import (  # noqa: E402
     cancel_reply,
     guest_denial,
     is_no_reply,
-    steer_cancel_reply,
+    is_silent_cancel,
+    steer_progress_label,
     strip_no_reply,
 )
 from legatuslib.openai_local import OpenAILocalSession  # noqa: E402
@@ -188,11 +189,20 @@ class SilentAckAndReceiptTests(_IsolatedEnv, unittest.TestCase):
         self.assertEqual(strip_no_reply("<No-Reply> followed by text"), "<No-Reply> followed by text")
         self.assertEqual(strip_no_reply("  <No-Reply>  "), "")
 
-        self.assertEqual(steer_cancel_reply("owner", 123), "Paused for Owner break-in (#123).")
-        self.assertEqual(steer_cancel_reply("senator", 456), "Paused for Senator break-in (#456).")
+        self.assertTrue(is_silent_cancel("steer"))
+        self.assertFalse(is_silent_cancel("interrupt"))
+        self.assertEqual(steer_progress_label({"sender_tier": "owner", "message_id": 123}), "Break in")
+        self.assertEqual(
+            steer_progress_label({"sender_tier": "owner", "message_id": 123}, include_ref=True),
+            "Break in — Owner (#123)",
+        )
+        self.assertEqual(
+            steer_progress_label({"sender_tier": "senator", "message_id": 456}, include_ref=True),
+            "Break in — Senator (#456)",
+        )
         self.assertEqual(
             cancel_reply("steer", steer={"sender_tier": "senator", "message_id": 88}),
-            "Paused for Senator break-in (#88).",
+            "",
         )
 
         # Verify Session.record_outcome() with real Summary & ledger state.
@@ -237,6 +247,28 @@ class SilentAckAndReceiptTests(_IsolatedEnv, unittest.TestCase):
                 worker.summary.consume({"kind": "message.delta", "text": "<no-reply>"})
                 worker.summary.consume({"kind": "turn.finished", "stop_reason": "end_turn"})
                 self.assertEqual(worker.summary.reply, guest_denial("read_only"))
+
+                # Steer cancellation settles silently in the ledger (zero reply, zero 👍).
+                store.ledger_set(worker.handle, 14, state="handed")
+                worker.cancel_reason = "steer"
+                worker.cancel_steer = {"request_id": "st_rec_14", "message_id": 99, "sender_tier": "owner"}
+                rec_steer = worker.record_outcome(14, "partial text")
+                self.assertEqual(rec_steer["state"], "steer_paused_pending")
+                self.assertEqual(rec_steer["outcome"], "steer_paused")
+                self.assertIsNone(rec_steer["reply"])
+                worker.cancel_reason = None
+                worker.cancel_steer = None
+
+                # Summary.mark_break_in survives turn.started and clears on restrict_progress().
+                s_priv = Summary(workspace=self.workspace, audience="private")
+                s_priv.mark_break_in("Break in")
+                s_priv.consume({"kind": "turn.started"})
+                pkt = s_priv.progress()
+                self.assertEqual(pkt["summary"], "Break in")
+                self.assertEqual(pkt["bullets"], [{"state": "active", "text": "Break in"}])
+                s_priv.restrict_progress()
+                self.assertEqual(s_priv.steps.packet()["summary"], "Working")
+                self.assertEqual(s_priv.steps.packet()["bullets"], [])
             finally:
                 if worker._owns_heartbeat_executor:
                     worker._heartbeat_executor.shutdown(wait=False)
@@ -673,11 +705,12 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
         )
         self.assertEqual(st_st, 200, steer_res)
         m_steer = steer_res["message"]
-        self.wait_for(lambda: self.answers(m_slow) and self.answers(m_steer), timeout=8)
+        self.wait_for(lambda: self.answers(m_steer), timeout=8)
+        self.wait_for(lambda: self.app.message_view(m_slow["id"]).get("progress") is None, timeout=4)
         elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 4.0)
-        self.assertEqual(self.answers(m_slow), [f"Paused for Owner break-in (#{m_steer['id']})."])
-        self.assertNotIn("CONFIDENTIAL STEER PAYLOAD NOW", "".join(self.answers(m_slow)))
+        self.assertEqual(self.answers(m_slow), [])
+        self.assertEqual(self.app.message_view(m_slow["id"])["reactions"], [])
         self.assertEqual(self.answers(m_steer), ["steer handled"])
         steer_row = self.app.db.one("SELECT status, did_interrupt FROM agent_steer WHERE message_id=?", (m_steer["id"],))
         self.assertEqual(steer_row["status"], "applied")
@@ -691,8 +724,10 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
         )
         self.assertEqual(st_sen_m, 200, sen_msg_res)
         m_sen = sen_msg_res["message"]
-        self.wait_for(lambda: self.answers(m_slow2) and self.answers(m_sen), timeout=8)
-        self.assertEqual(self.answers(m_slow2), [f"Paused for Senator break-in (#{m_sen['id']})."])
+        self.wait_for(lambda: self.answers(m_sen), timeout=8)
+        self.wait_for(lambda: self.app.message_view(m_slow2["id"]).get("progress") is None, timeout=4)
+        self.assertEqual(self.answers(m_slow2), [])
+        self.assertEqual(self.app.message_view(m_slow2["id"])["reactions"], [])
         self.assertEqual(self.answers(m_sen), ["senator steer ok"])
 
         subprocess.run([sys.executable, "-B", str(SCRIPTS / "legatus.py"), "stop"], capture_output=True, timeout=5)
@@ -726,7 +761,9 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
                     # Deliver steer_control through checkin() (via beat(True))!
                     await w.beat(True)
                     self.assertTrue(await asyncio.wait_for(task, timeout=8))
-                    self.assertEqual(self.answers(m_fb), [f"Paused for Owner break-in (#{m_o['id']})."])
+                    self.assertEqual(self.answers(m_fb), [])
+                    self.assertEqual(self.app.message_view(m_fb["id"])["reactions"], [])
+                    self.assertIsNone(self.app.message_view(m_fb["id"])["progress"])
                     # Claim m_o so queue is clear.
                     cl_o = self.claim(self.agent_client, wait=0)
                     self.agent_client.call("POST", f"/api/v1/deliveries/{cl_o['lease_id']}/delivered")
@@ -1137,7 +1174,9 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
                     release2.set()
                     self.assertTrue(await asyncio.wait_for(task2, timeout=8))
 
-                self.assertEqual(self.answers(m_sen), [f"Paused for Owner break-in (#{m_hi['id']})."])
+                self.assertEqual(self.answers(m_sen), [])
+                self.assertEqual(self.app.message_view(m_sen["id"])["reactions"], [])
+                self.assertIsNone(self.app.message_view(m_sen["id"])["progress"])
                 self.assertTrue(await w.step(once=True))
                 self.assertEqual(self.answers(m_hi), ["hello world"])
                 self.assertEqual(w.active_turn_priority, 0)
@@ -1912,6 +1951,1132 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
                 await w.disconnect()
 
         asyncio.run(verify())
+
+    def test_live_break_in_progress_fallback_isolation_and_idle_flush(self):
+        secret_file = self.workspace / "notes.txt"
+        secret_file.write_text("ok\n", encoding="utf-8")
+        # Turn 1 (interrupted): wait for steer.
+        # Turn 2 (break-in): read notes.txt so Break in step transitions active -> done, then reply.
+        # Turn 3 (fallback_queued): regular reply — must NEVER emit Break in.
+        self.fake(
+            [],
+            turns=[
+                [
+                    {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "slow initial"}}},
+                    {"wait_cancel": True},
+                ],
+                [
+                    {"delay": 0.25},
+                    {
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "read-t228",
+                            "title": "Read notes.txt",
+                            "kind": "read",
+                            "status": "in_progress",
+                            "locations": [{"path": str(secret_file)}],
+                        }
+                    },
+                    {"delay": 0.25},
+                    {
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "read-t228",
+                            "status": "completed",
+                            "rawOutput": "ok\n",
+                        }
+                    },
+                    {"delay": 3.2},
+                    {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "break-in done"}}},
+                ],
+                [
+                    {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "queued ok"}}},
+                ],
+            ],
+        )
+
+        recorded_progress = []
+
+        async def verify():
+            w = self.session()
+            orig_progress = w.client.progress
+
+            def spy_progress(mid, phase, summary=None, bullets=None, *, owner_progress=None):
+                recorded_progress.append((mid, phase, summary, bullets, owner_progress))
+                if owner_progress is not None:
+                    return orig_progress(mid, phase, summary, bullets, owner_progress=owner_progress)
+                return orig_progress(mid, phase, summary, bullets)
+
+            w.client.progress = spy_progress
+            beat_calls = []
+            orig_beat = w.beat
+
+            async def spy_beat(busy, *, checkin_timeout=None):
+                beat_calls.append(busy)
+                return await orig_beat(busy, checkin_timeout=checkin_timeout)
+
+            w.beat = spy_beat
+            await w.connect()
+            try:
+                m_slow = self.send("slow baseline")
+                task1 = asyncio.create_task(w.step(once=True))
+                deadline = time.monotonic() + 5.0
+                while not (w.turn_active and w.active_mid == m_slow["id"]):
+                    if time.monotonic() >= deadline:
+                        self.fail("timed out awaiting turn 1")
+                    await asyncio.sleep(0.02)
+                await w.beat(True)
+
+                st_st, steer_res = self.owner_client.call(
+                    "POST", f"/api/v1/admin/principals/{self.pid}/steer", {"body": "urgent break-in"}
+                )
+                self.assertEqual(st_st, 200, steer_res)
+                m_steer = steer_res["message"]
+                await w.beat(True)
+                beats_at_steer = len(beat_calls)
+                self.assertTrue(await asyncio.wait_for(task1, timeout=8))
+
+                # Steer exit must NOT flip presence back to idle before claiming the break-in turn!
+                self.assertNotIn(False, beat_calls[beats_at_steer:])
+                self.assertTrue(w._steer_keep_busy)
+                self.assertEqual(self.answers(m_slow), [])
+                self.assertEqual(self.app.message_view(m_slow["id"])["reactions"], [])
+                self.assertIsNone(self.app.message_view(m_slow["id"])["progress"])
+                # While interrupting m_slow, working detail emitted Break in before closing m_slow.
+                slow_updates = [p for p in recorded_progress if p[0] == m_slow["id"]]
+                self.assertTrue(any(p[1] == "working" and p[2] == "Break in" for p in slow_updates), slow_updates)
+                self.assertEqual(slow_updates[-1][:2], (m_slow["id"], "done"))
+
+                # Turn 2 claims m_steer immediately cleanly without idle beat!
+                beats_before_turn2 = len(beat_calls)
+                self.assertTrue(await asyncio.wait_for(w.step(once=True), timeout=10))
+                self.assertEqual(self.answers(m_steer), ["break-in done"])
+                steer_updates = [p for p in recorded_progress if p[0] == m_steer["id"] and p[1] == "working"]
+                self.assertTrue(steer_updates, recorded_progress)
+                self.assertEqual(steer_updates[0][2], "Break in")
+                self.assertEqual(steer_updates[0][3], [{"state": "active", "text": "Break in"}])
+                self.assertTrue(
+                    any(
+                        isinstance(p[3], list)
+                        and len(p[3]) >= 2
+                        and p[3][0] == {"state": "done", "text": "Break in"}
+                        for p in steer_updates
+                    ),
+                    steer_updates,
+                )
+                # Ending a normal turn beats False cleanly.
+                self.assertIs(beat_calls[-1], False)
+                self.assertGreater(len(beat_calls), beats_before_turn2)
+
+                # Turn 3: fallback_queued (did_interrupt=0, mode='steer') while busy -> MUST NOT show Break in!
+                st_fb, fb_res = self.owner_client.call("POST", "/api/v1/messages", {"to": self.pid, "body": "queued steer", "mode": "steer"})
+                self.assertEqual(st_fb, 200, fb_res)
+                m_fb = fb_res["message"]
+                row_fb = self.app.db.one("SELECT status, did_interrupt FROM agent_steer WHERE message_id=?", (m_fb["id"],))
+                self.assertEqual(row_fb["status"], "fallback_queued")
+                self.assertEqual(row_fb["did_interrupt"], 0)
+                self.assertTrue(await asyncio.wait_for(w.step(once=True), timeout=8))
+                self.assertEqual(self.answers(m_fb), ["queued ok"])
+                fb_updates = [p for p in recorded_progress if p[0] == m_fb["id"]]
+                self.assertNotIn("Break in", json.dumps(fb_updates))
+
+                # If steer preempts something and NO message is claimed next, step() flushes beat(False)!
+                w._steer_keep_busy = True
+                w._last_steer_handoff = {"sender_tier": "owner", "message_id": 999999}
+                beat_calls.clear()
+                self.assertFalse(await w.step(once=True))
+                self.assertEqual(beat_calls, [False])
+                self.assertFalse(w._steer_keep_busy)
+                self.assertIsNone(w._last_steer_handoff)
+            finally:
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify())
+
+    def test_cross_chat_guest_privacy_and_crash_recovery(self):
+        self.definition["sessions"][0]["guest_policy"] = "read_only"
+        self.definition["providers"]["agy"]["enforces_read_permission"] = True
+        self.save_config()
+
+        pr = self.owner_client.call("POST", "/api/v1/projects", {"name": "BreakInPrivProj", "member_ids": [self.pid]})[1]["project"]
+        task = self.owner_client.call(
+            "POST", f"/api/v1/projects/{pr['id']}/tasks", {"title": "BreakInPrivTask", "assignee_ids": [self.pid]}
+        )[1]["task"]
+        code = self.owner_client.call("POST", "/api/v1/admin/guests/invites", {"label": "G2", "task_ids": [task["id"]]})[1]["code"]
+        guest = fixture.Client(self.base)
+        self.assertEqual(
+            guest.call("POST", "/api/v1/auth/guest/signup", {"code": code, "username": "guest_priv", "password": fixture.PASSWORD})[0],
+            200,
+        )
+
+        self.fake(
+            [],
+            turns=[
+                [
+                    {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "working guest"}}},
+                    {"wait_cancel": True},
+                ],
+                [
+                    {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "private steer answer"}}},
+                ],
+            ],
+        )
+
+        recorded_progress = []
+
+        async def verify():
+            w = self.session()
+            orig_progress = w.client.progress
+
+            def spy_progress(mid, phase, summary=None, bullets=None, *, owner_progress=None):
+                recorded_progress.append((mid, phase, summary, bullets, owner_progress))
+                if owner_progress is not None:
+                    return orig_progress(mid, phase, summary, bullets, owner_progress=owner_progress)
+                return orig_progress(mid, phase, summary, bullets)
+
+            w.client.progress = spy_progress
+            await w.connect()
+            try:
+                st_g, g_res = guest.call(
+                    "POST", f"/api/v1/conversations/{task['conversation_id']}/messages", {"body": f"@{self.h} work slowly"}
+                )
+                self.assertEqual(st_g, 200, g_res)
+                m_guest = g_res["message"]
+
+                task1 = asyncio.create_task(w.step(once=True))
+                deadline = time.monotonic() + 5.0
+                while not (w.turn_active and w.active_mid == m_guest["id"]):
+                    if time.monotonic() >= deadline:
+                        self.fail("timed out awaiting guest turn")
+                    await asyncio.sleep(0.02)
+                await w.beat(True)
+
+                # Owner cross-chat DM break-in with confidential snippet.
+                st_st, st_res = self.owner_client.call(
+                    "POST", f"/api/v1/admin/principals/{self.pid}/steer", {"body": "SECRET_DM_TOKEN_42 handle now"}
+                )
+                self.assertEqual(st_st, 200, st_res)
+                m_dm_steer = st_res["message"]
+                await w.beat(True)
+                self.assertTrue(await asyncio.wait_for(task1, timeout=8))
+
+                # Interrupted guest turn has ZERO synthetic reply, ZERO 👍, closed progress, and zero leak!
+                self.assertEqual(self.answers(m_guest), [])
+                self.assertEqual(self.app.message_view(m_guest["id"])["reactions"], [])
+                self.assertIsNone(self.app.message_view(m_guest["id"])["progress"])
+                guest_msgs = self.conv_messages(task["conversation_id"], client=guest)
+                self.assertNotIn("SECRET_DM_TOKEN_42", json.dumps(guest_msgs))
+                self.assertNotIn(f"#{m_dm_steer['id']}", json.dumps(guest_msgs))
+                guest_prog = [p for p in recorded_progress if p[0] == m_guest["id"] and p[1] == "working"]
+                for _, _, note, bullets, op in guest_prog:
+                    self.assertNotIn("Break in", note or "")
+                    self.assertNotIn(str(m_dm_steer["id"]), json.dumps({"note": note, "bullets": bullets}))
+                self.assertTrue(
+                    any(
+                        op and op.get("summary") == "Break in"
+                        and op.get("bullets") == [{"state": "active", "text": f"Break in — Owner (#{m_dm_steer['id']})"}]
+                        for _, _, _, _, op in guest_prog
+                    ),
+                    guest_prog,
+                )
+
+                # Next turn runs the Owner DM steer and replies cleanly.
+                self.assertTrue(await asyncio.wait_for(w.step(once=True), timeout=8))
+                self.assertEqual(self.answers(m_dm_steer), ["private steer answer"])
+                dm_prog = [p for p in recorded_progress if p[0] == m_dm_steer["id"] and p[1] == "working"]
+                self.assertTrue(any(p[2] == "Break in" for p in dm_prog), dm_prog)
+            finally:
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify())
+
+        # Crash recovery for single & coalesced-batch steer records (steer_paused_pending & handed with cancel_reason='steer').
+        m_s1 = self.send("crash single steer")
+        c1 = self.claim(self.agent_client, wait=0)
+        self.agent_client.call("POST", f"/api/v1/deliveries/{c1['lease_id']}/delivered")
+
+        m_b1 = self.send("crash batch member")
+        m_b2 = self.send("crash batch anchor")
+        st_cb, cb = self.agent_client.call("POST", "/api/v1/deliveries/claim?wait=0&limit=5&coalesce_conv=1")
+        self.assertEqual(st_cb, 200, cb)
+        self.assertEqual(len(cb["items"]), 2)
+        self.agent_client.call("POST", "/api/v1/deliveries/ack_batch", {"leases": [{"lease_id": it["lease_id"], "outcome": "delivered"} for it in cb["items"]]})
+
+        m_pend = self.send("crash already steer_paused_pending")
+        cp = self.claim(self.agent_client, wait=0)
+        self.agent_client.call("POST", f"/api/v1/deliveries/{cp['lease_id']}/delivered")
+
+        store.ledger_set(self.h, m_s1["id"], state="handed", cancel_reason="steer", cancel_steer={"sender_tier": "owner", "message_id": 777})
+        store.ledger_set_many(self.h, {
+            m_b1["id"]: {"state": "handed", "batch_anchor_id": m_b2["id"], "batch_member_ids": [m_b1["id"], m_b2["id"]], "batch_role": "member"},
+            m_b2["id"]: {"state": "handed", "cancel_reason": "steer", "cancel_steer": {"sender_tier": "senator", "message_id": 888}, "batch_anchor_id": m_b2["id"], "batch_member_ids": [m_b1["id"], m_b2["id"]], "batch_role": "anchor"},
+            m_pend["id"]: {"state": "steer_paused_pending", "outcome": "steer_paused", "cancel_reason": "steer"},
+        })
+
+        async def run_recover():
+            rec_w = self.session()
+            try:
+                return rec_w.recover()
+            finally:
+                if rec_w._owns_heartbeat_executor:
+                    rec_w._heartbeat_executor.shutdown(wait=False)
+
+        self.assertIsNone(asyncio.run(run_recover()))
+
+        for mid in (m_s1["id"], m_b1["id"], m_b2["id"], m_pend["id"]):
+            rec = store.ledger_get(self.h, mid)
+            self.assertEqual(rec["state"], "acked", rec)
+            self.assertIsNone(rec.get("reply"))
+            self.assertIsNone(self.app.message_view(mid)["progress"])
+            self.assertEqual(self.app.message_view(mid)["reactions"], [])
+        self.assertEqual(self.answers(m_s1), [])
+        self.assertEqual(self.answers(m_b2), [])
+        self.assertEqual(self.answers(m_pend), [])
+
+    def test_real_handoff_preserves_busy_checkins_across_prepare_claim_model(self):
+        self.fake(
+            [],
+            turns=[
+                [
+                    {
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "slow-call",
+                            "kind": "execute",
+                            "title": "Running long work",
+                        }
+                    },
+                    {"wait_cancel": True},
+                ],
+                [
+                    {
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "fast-steer-call",
+                            "kind": "read",
+                            "title": "Reading break-in target",
+                        }
+                    },
+                    {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "handoff complete"}}},
+                ],
+            ],
+        )
+
+        checkins = []
+
+        async def verify():
+            w = self.session()
+            orig_checkin = w.client.checkin
+            orig_prepare = w.prepare_claim_model
+
+            def spy_checkin(payload, **kwargs):
+                checkins.append(
+                    {
+                        "busy": payload["status"]["busy"],
+                        "active_message_id": payload.get("active_message_id"),
+                        "has_active_key": "active_message_id" in payload,
+                    }
+                )
+                return orig_checkin(payload, **kwargs)
+
+            async def spy_prepare():
+                # Ensure prepare_claim_model() hits ready_for_turn(refresh=True) on turn 2 too.
+                w.next_beat = 0
+                return await orig_prepare()
+
+            w.client.checkin = spy_checkin
+            w.prepare_claim_model = spy_prepare
+            await w.connect()
+            try:
+                m_old = self.send("old turn work")
+                t1 = asyncio.create_task(w.step(once=True))
+                deadline = time.monotonic() + 5.0
+                while not (w.turn_active and w.active_mid == m_old["id"]):
+                    if time.monotonic() >= deadline:
+                        self.fail("timed out awaiting active old turn")
+                    await asyncio.sleep(0.02)
+                w.next_beat = 0
+                await w.beat(True)
+
+                st_s, sres = self.owner_client.call(
+                    "POST", f"/api/v1/admin/principals/{self.pid}/steer", {"body": "urgent steer turn"}
+                )
+                self.assertEqual(st_s, 200, sres)
+                m_new = sres["message"]
+                await w.beat(True)
+                self.assertTrue(await asyncio.wait_for(t1, timeout=8))
+
+                # Force ready_for_turn() inside next step() AND prepare_claim_model() to emit check-ins.
+                w.next_beat = 0
+                self.assertTrue(await asyncio.wait_for(w.step(once=True), timeout=10))
+                self.assertEqual(self.answers(m_new), ["handoff complete"])
+
+                old_busy_idx = next(
+                    i for i, c in enumerate(checkins) if c["busy"] and c["active_message_id"] == m_old["id"]
+                )
+                new_busy_idx = next(
+                    i for i, c in enumerate(checkins) if c["busy"] and c["active_message_id"] == m_new["id"]
+                )
+                handoff_window = checkins[old_busy_idx : new_busy_idx + 1]
+                self.assertTrue(all(c["busy"] is True for c in handoff_window), checkins)
+                self.assertFalse(
+                    any(c["has_active_key"] and c["active_message_id"] is None for c in handoff_window),
+                    checkins,
+                )
+                self.assertFalse(checkins[-1]["busy"])
+            finally:
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify())
+
+    def test_inflight_working_put_orders_break_in_before_done_on_sse_stream(self):
+        self.fake([{"wait_cancel": True}])
+        self.agent_client.call("POST", "/api/v1/me/checkins", {"status": {"busy": False}})
+
+        sse_events = []
+        sse_done = threading.Event()
+        before_ev = self.app.events.latest_id()
+        m_slow = self.send("slow progress message")
+
+        def read_sse():
+            with self.owner_client.opener.open(self.base + f"/api/v1/events?last={before_ev}", timeout=6) as stream:
+                for _ in range(120):
+                    line = stream.readline()
+                    if not line:
+                        break
+                    if not line.startswith(b"data:"):
+                        continue
+                    try:
+                        ev = json.loads(line[5:].decode("utf-8"))
+                    except ValueError:
+                        continue
+                    if ev.get("message_id") == m_slow["id"] and "phase" in ev:
+                        sse_events.append((ev.get("phase"), ev.get("summary")))
+                        if ev.get("phase") == "done":
+                            sse_done.set()
+                            return
+
+        reader = threading.Thread(target=read_sse, daemon=True)
+        reader.start()
+
+        async def verify():
+            w = self.session()
+            orig_progress = w.client.progress
+            first_working_entered = threading.Event()
+            release_first_working = threading.Event()
+            gate_armed = [True]
+
+            def gated_progress(mid, phase, summary=None, bullets=None, *, owner_progress=None):
+                if gate_armed[0] and mid == m_slow["id"] and phase == "working" and summary == "Running tool":
+                    gate_armed[0] = False
+                    first_working_entered.set()
+                    if not release_first_working.wait(timeout=5.0):
+                        raise TimeoutError("first progress gate timed out")
+                if owner_progress is not None:
+                    return orig_progress(mid, phase, summary, bullets, owner_progress=owner_progress)
+                return orig_progress(mid, phase, summary, bullets)
+
+            w.client.progress = gated_progress
+            await w.connect()
+            try:
+                t1 = asyncio.create_task(w.step(once=True))
+                deadline = time.monotonic() + 5.0
+                while not (w.turn_active and w.active_mid == m_slow["id"]):
+                    if time.monotonic() >= deadline:
+                        self.fail("timed out awaiting active turn")
+                    await asyncio.sleep(0.02)
+
+                # Start in-flight working PUT ("Running tool") and hold it mid-request.
+                w.report_working(m_slow["id"], "Running tool", [{"state": "active", "text": "Running tool"}])
+                self.assertTrue(
+                    await asyncio.to_thread(first_working_entered.wait, 5.0),
+                    "first working PUT never started",
+                )
+
+                # While the first PUT is in flight AND inside the 2s throttle window, interrupt with steer.
+                await w.interrupt(
+                    "steer",
+                    steer={"request_id": "req-sse", "message_id": 9901, "sender_tier": "owner"},
+                )
+                self.assertIn(m_slow["id"], w._pending_steer_progress)
+                release_first_working.set()
+                self.assertTrue(await asyncio.wait_for(t1, timeout=8))
+            finally:
+                release_first_working.set()
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify())
+        self.assertTrue(sse_done.wait(timeout=5.0), f"missing done on SSE: {sse_events}")
+        reader.join(timeout=2.0)
+        self.assertIn(("working", "Running tool"), sse_events)
+        self.assertIn(("working", "Break in"), sse_events)
+        self.assertEqual(sse_events[-1], ("done", None))
+        self.assertLess(sse_events.index(("working", "Running tool")), sse_events.index(("working", "Break in")))
+        self.assertLess(sse_events.index(("working", "Break in")), len(sse_events) - 1)
+
+    def test_pre_upgrade_reply_pending_steer_ledger_coerced_on_recover(self):
+        self.agent_client.call("POST", "/api/v1/me/checkins", {"status": {"busy": False}})
+
+        m_single = self.send("pre-upgrade single steer")
+        c_s = self.claim(self.agent_client, wait=0)
+        self.agent_client.call("POST", f"/api/v1/deliveries/{c_s['lease_id']}/delivered")
+
+        m_b1 = self.send("pre-upgrade batch member")
+        m_b2 = self.send("pre-upgrade batch anchor")
+        st_b, cb = self.agent_client.call("POST", "/api/v1/deliveries/claim?wait=0&limit=5&coalesce_conv=1")
+        self.assertEqual(st_b, 200, cb)
+        self.assertEqual(len(cb["items"]), 2)
+        self.agent_client.call(
+            "POST",
+            "/api/v1/deliveries/ack_batch",
+            {"leases": [{"lease_id": it["lease_id"], "outcome": "delivered"} for it in cb["items"]]},
+        )
+
+        m_unconf = self.send("pre-upgrade unconfirmed retry-limit steer")
+        c_u = self.claim(self.agent_client, wait=0)
+        self.agent_client.call("POST", f"/api/v1/deliveries/{c_u['lease_id']}/delivered")
+
+        store.ledger_set(
+            self.h,
+            m_single["id"],
+            state="reply_pending",
+            reply="Paused for Owner break-in (#55).",
+            cancel_reason="steer",
+            cancel_steer={"sender_tier": "owner", "message_id": 55},
+        )
+        store.ledger_set_many(
+            self.h,
+            {
+                m_b1["id"]: {
+                    "state": "handed",
+                    "batch_anchor_id": m_b2["id"],
+                    "batch_member_ids": [m_b1["id"], m_b2["id"]],
+                    "batch_role": "member",
+                },
+                m_b2["id"]: {
+                    "state": "reply_pending",
+                    "reply": "Paused for Owner break-in (#77).",
+                    "cancel_reason": "steer",
+                    "cancel_steer": {"sender_tier": "owner", "message_id": 77},
+                    "batch_anchor_id": m_b2["id"],
+                    "batch_member_ids": [m_b1["id"], m_b2["id"]],
+                    "batch_role": "anchor",
+                },
+            },
+        )
+        store.ledger_set(
+            self.h,
+            m_unconf["id"],
+            state="reply_unconfirmed",
+            reply="Paused for Owner break-in (#88).",
+            reply_error="retry_limit",
+            cancel_reason="steer",
+        )
+
+        async def run_recover():
+            rec_w = self.session()
+            try:
+                return rec_w.recover()
+            finally:
+                if rec_w._owns_heartbeat_executor:
+                    rec_w._heartbeat_executor.shutdown(wait=False)
+
+        self.assertIsNone(asyncio.run(run_recover()))
+
+        for mid in (m_single["id"], m_b1["id"], m_b2["id"], m_unconf["id"]):
+            rec = store.ledger_get(self.h, mid)
+            self.assertEqual(rec["state"], "acked", rec)
+            self.assertIsNone(rec.get("reply"))
+            self.assertIsNone(self.app.message_view(mid)["progress"])
+            self.assertEqual(self.app.message_view(mid)["reactions"], [])
+        self.assertEqual(store.ledger_get(self.h, m_single["id"]).get("outcome"), "steer_paused")
+        self.assertEqual(store.ledger_get(self.h, m_b2["id"]).get("outcome"), "steer_paused")
+        self.assertEqual(store.ledger_get(self.h, m_unconf["id"]).get("outcome"), "steer_paused")
+        self.assertEqual(self.answers(m_single), [])
+        self.assertEqual(self.answers(m_b2), [])
+        self.assertEqual(self.answers(m_unconf), [])
+
+    def test_slow_inflight_and_break_in_exceeding_wait_budget_still_order_before_done(self):
+        from legatuslib import session as session_mod
+
+        self.fake([{"wait_cancel": True}])
+        self.agent_client.call("POST", "/api/v1/me/checkins", {"status": {"busy": False}})
+
+        sse_events = []
+        sse_done = threading.Event()
+        before_ev = self.app.events.latest_id()
+        m_slow = self.send("slow budget overflow message")
+
+        def read_sse():
+            with self.owner_client.opener.open(self.base + f"/api/v1/events?last={before_ev}", timeout=8) as stream:
+                for _ in range(160):
+                    line = stream.readline()
+                    if not line:
+                        break
+                    if not line.startswith(b"data:"):
+                        continue
+                    try:
+                        ev = json.loads(line[5:].decode("utf-8"))
+                    except ValueError:
+                        continue
+                    if ev.get("message_id") == m_slow["id"] and "phase" in ev:
+                        sse_events.append((ev.get("phase"), ev.get("summary")))
+                        if ev.get("phase") == "done":
+                            sse_done.set()
+                            return
+
+        reader = threading.Thread(target=read_sse, daemon=True)
+        reader.start()
+
+        async def verify():
+            w = self.session()
+            orig_progress = w.client.progress
+            first_working_entered = threading.Event()
+            release_first_working = threading.Event()
+            post_step_rec = {}
+
+            def slow_progress(mid, phase, summary=None, bullets=None, *, owner_progress=None):
+                if mid == m_slow["id"] and phase == "working":
+                    if summary == "Running tool":
+                        first_working_entered.set()
+                        if not release_first_working.wait(timeout=5.0):
+                            raise TimeoutError("first working gate timed out")
+                        time.sleep(0.4)
+                    elif summary == "Break in":
+                        time.sleep(0.4)
+                if owner_progress is not None:
+                    return orig_progress(mid, phase, summary, bullets, owner_progress=owner_progress)
+                return orig_progress(mid, phase, summary, bullets)
+
+            w.client.progress = slow_progress
+            await w.connect()
+            try:
+                t1 = asyncio.create_task(w.step(once=True))
+                deadline = time.monotonic() + 5.0
+                while not (w.turn_active and w.active_mid == m_slow["id"]):
+                    if time.monotonic() >= deadline:
+                        self.fail("timed out awaiting active turn")
+                    await asyncio.sleep(0.02)
+
+                with patch.object(session_mod, "WORKING_PUT_TIMEOUT", 0.6):
+                    w.report_working(m_slow["id"], "Running tool", [{"state": "active", "text": "Running tool"}])
+                    self.assertTrue(
+                        await asyncio.to_thread(first_working_entered.wait, 5.0),
+                        "first working PUT never entered",
+                    )
+                    await w.interrupt(
+                        "steer",
+                        steer={"request_id": "req-slow-budget", "message_id": 9902, "sender_tier": "owner"},
+                    )
+                    self.assertIn(m_slow["id"], w._pending_steer_progress)
+                    release_first_working.set()
+                    self.assertTrue(await asyncio.wait_for(t1, timeout=8))
+
+                # Wait budget (0.6s) expired while Break in was still running (~0.8s total):
+                # done must be deferred to the writer thread and progress_done_pending kept True.
+                post_step_rec.update(store.ledger_get(self.h, m_slow["id"]) or {})
+                self.assertEqual(post_step_rec.get("state"), "acked", post_step_rec)
+                self.assertEqual(post_step_rec.get("outcome"), "steer_paused", post_step_rec)
+                self.assertIsNone(post_step_rec.get("reply"))
+                self.assertTrue(post_step_rec.get("progress_done_pending"), post_step_rec)
+            finally:
+                release_first_working.set()
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify())
+        self.assertTrue(sse_done.wait(timeout=5.0), f"missing done on SSE: {sse_events}")
+        reader.join(timeout=2.0)
+        clear_deadline = time.monotonic() + 2.0
+        while time.monotonic() < clear_deadline:
+            if (store.ledger_get(self.h, m_slow["id"]) or {}).get("progress_done_pending") is False:
+                break
+            time.sleep(0.02)
+        self.assertIs((store.ledger_get(self.h, m_slow["id"]) or {}).get("progress_done_pending"), False)
+        self.assertIn(("working", "Running tool"), sse_events)
+        self.assertIn(("working", "Break in"), sse_events)
+        self.assertEqual(sse_events[-1], ("done", None))
+        self.assertLess(sse_events.index(("working", "Running tool")), sse_events.index(("working", "Break in")))
+        self.assertLess(sse_events.index(("working", "Break in")), len(sse_events) - 1)
+        self.assertIsNone(self.app.message_view(m_slow["id"])["progress"])
+        self.assertEqual(self.answers(m_slow), [])
+        self.assertEqual(self.app.message_view(m_slow["id"])["reactions"], [])
+
+    def test_same_process_recover_after_503_claim_preserves_inflight_break_in_and_clears_pending(self):
+        from legatuslib import session as session_mod
+
+        self.fake([{"wait_cancel": True}])
+        self.agent_client.call("POST", "/api/v1/me/checkins", {"status": {"busy": False}})
+
+        sse_events = []
+        sse_done = threading.Event()
+        before_ev = self.app.events.latest_id()
+        m_slow = self.send("same-process 503 recovery message")
+
+        def read_sse():
+            with self.owner_client.opener.open(self.base + f"/api/v1/events?last={before_ev}", timeout=10) as stream:
+                for _ in range(180):
+                    line = stream.readline()
+                    if not line:
+                        break
+                    if not line.startswith(b"data:"):
+                        continue
+                    try:
+                        ev = json.loads(line[5:].decode("utf-8"))
+                    except ValueError:
+                        continue
+                    if ev.get("message_id") == m_slow["id"] and "phase" in ev:
+                        sse_events.append((ev.get("phase"), ev.get("summary")))
+                        if ev.get("phase") == "done":
+                            sse_done.set()
+                            return
+
+        reader = threading.Thread(target=read_sse, daemon=True)
+        reader.start()
+
+        cb_lock = threading.Lock()
+        done_calls = 0
+
+        async def verify():
+            nonlocal done_calls
+            w = self.session()
+            orig_progress = w.client.progress
+            orig_claim = w.client.claim
+            orig_recover = w.recover
+            first_working_entered = threading.Event()
+            release_first_working = threading.Event()
+            break_in_entered = threading.Event()
+            release_break_in = threading.Event()
+            recover_during_break_in = threading.Event()
+            stop_claims = threading.Event()
+            claim_count = 0
+
+            def slow_progress(mid, phase, summary=None, bullets=None, *, owner_progress=None):
+                nonlocal done_calls
+                if int(mid) == m_slow["id"] and phase == "working":
+                    if summary == "Running tool":
+                        first_working_entered.set()
+                        if not release_first_working.wait(timeout=5.0):
+                            raise TimeoutError("first working gate timed out")
+                    elif summary == "Break in":
+                        break_in_entered.set()
+                        if not release_break_in.wait(timeout=5.0):
+                            raise TimeoutError("break-in gate timed out")
+                elif int(mid) == m_slow["id"] and phase == "done":
+                    with cb_lock:
+                        done_calls += 1
+                if owner_progress is not None:
+                    return orig_progress(mid, phase, summary, bullets, owner_progress=owner_progress)
+                return orig_progress(mid, phase, summary, bullets)
+
+            def scripted_claim(*args, **kwargs):
+                nonlocal claim_count
+                with cb_lock:
+                    claim_count += 1
+                    idx = claim_count
+                if idx == 2:
+                    raise LyraError(503, "unavailable")
+                if idx >= 3:
+                    if stop_claims.is_set():
+                        return {}
+                    kw = dict(kwargs)
+                    kw["wait"] = 0
+                    res = orig_claim(*args, **kw)
+                    if not res or (not res.get("message") and not res.get("items")):
+                        stop_claims.wait(0.05)
+                    return res
+                return orig_claim(*args, **kwargs)
+
+            def wrapped_recover():
+                res = orig_recover()
+                if break_in_entered.is_set() and not release_break_in.is_set():
+                    recover_during_break_in.set()
+                return res
+
+            w.client.progress = slow_progress
+            w.client.claim = scripted_claim
+            w.recover = wrapped_recover
+
+            with patch.object(session_mod, "WORKING_PUT_TIMEOUT", 0.2), \
+                 patch.object(session_mod, "BOARD_RETRY_DELAYS", (0.05,)):
+                run_task = asyncio.create_task(w.run(once=False))
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while not (w.turn_active and w.active_mid == m_slow["id"]):
+                        if run_task.done():
+                            run_task.result()
+                            self.fail("run() exited unexpectedly before active turn")
+                        if time.monotonic() >= deadline:
+                            self.fail("timed out awaiting active turn")
+                        await asyncio.sleep(0.02)
+
+                    w.report_working(m_slow["id"], "Running tool", [{"state": "active", "text": "Running tool"}])
+                    self.assertTrue(
+                        await asyncio.to_thread(first_working_entered.wait, 5.0),
+                        "first working PUT never entered",
+                    )
+                    await w.interrupt(
+                        "steer",
+                        steer={"request_id": "req-503-recover", "message_id": 9903, "sender_tier": "owner"},
+                    )
+                    self.assertIn(m_slow["id"], w._pending_steer_progress)
+                    release_first_working.set()
+                    self.assertTrue(
+                        await asyncio.to_thread(break_in_entered.wait, 5.0),
+                        "queued Break in PUT never entered",
+                    )
+                    self.assertTrue(
+                        await asyncio.to_thread(recover_during_break_in.wait, 5.0),
+                        "same-process recover() did not run while Break in remained in flight",
+                    )
+                    with cb_lock:
+                        self.assertEqual(done_calls, 0)
+                    rec_mid = store.ledger_get(self.h, m_slow["id"]) or {}
+                    self.assertEqual(rec_mid.get("outcome"), "steer_paused", rec_mid)
+                    self.assertTrue(rec_mid.get("progress_done_pending"), rec_mid)
+
+                    release_break_in.set()
+                    self.assertTrue(
+                        await asyncio.to_thread(sse_done.wait, 5.0),
+                        f"missing done on SSE: {sse_events}",
+                    )
+                    clear_deadline = time.monotonic() + 2.0
+                    while time.monotonic() < clear_deadline:
+                        if (store.ledger_get(self.h, m_slow["id"]) or {}).get("progress_done_pending") is False:
+                            break
+                        await asyncio.sleep(0.02)
+                    self.assertIs(
+                        (store.ledger_get(self.h, m_slow["id"]) or {}).get("progress_done_pending"),
+                        False,
+                    )
+                    stop_claims.set()
+                    w.stop.set()
+                    await asyncio.wait_for(run_task, timeout=5.0)
+                    with cb_lock:
+                        self.assertEqual(done_calls, 1)
+                    self.assertIsNone(await asyncio.to_thread(orig_recover))
+                    with cb_lock:
+                        self.assertEqual(done_calls, 1)
+                finally:
+                    release_first_working.set()
+                    release_break_in.set()
+                    stop_claims.set()
+                    w.stop.set()
+                    if not run_task.done():
+                        try:
+                            await asyncio.wait_for(run_task, timeout=5.0)
+                        except asyncio.TimeoutError:
+                            run_task.cancel()
+                            await asyncio.gather(run_task, return_exceptions=True)
+
+        asyncio.run(verify())
+        reader.join(timeout=2.0)
+        self.assertIn(("thinking", None), sse_events)
+        self.assertIn(("working", "Running tool"), sse_events)
+        self.assertIn(("working", "Break in"), sse_events)
+        self.assertEqual(sse_events[-1], ("done", None))
+        self.assertLess(sse_events.index(("thinking", None)), sse_events.index(("working", "Running tool")))
+        self.assertLess(sse_events.index(("working", "Running tool")), sse_events.index(("working", "Break in")))
+        self.assertLess(sse_events.index(("working", "Break in")), len(sse_events) - 1)
+        self.assertIsNone(self.app.message_view(m_slow["id"])["progress"])
+        self.assertEqual(self.answers(m_slow), [])
+        self.assertEqual(self.app.message_view(m_slow["id"])["reactions"], [])
+
+    def test_deferred_done_failure_retains_progress_done_pending_for_recovery(self):
+        from legatuslib import session as session_mod
+
+        self.fake([{"wait_cancel": True}])
+        self.agent_client.call("POST", "/api/v1/me/checkins", {"status": {"busy": False}})
+
+        sse_events = []
+        sse_done = threading.Event()
+        before_ev = self.app.events.latest_id()
+        m_slow = self.send("deferred done failure message")
+
+        def read_sse():
+            with self.owner_client.opener.open(self.base + f"/api/v1/events?last={before_ev}", timeout=10) as stream:
+                for _ in range(180):
+                    line = stream.readline()
+                    if not line:
+                        break
+                    if not line.startswith(b"data:"):
+                        continue
+                    try:
+                        ev = json.loads(line[5:].decode("utf-8"))
+                    except ValueError:
+                        continue
+                    if ev.get("message_id") == m_slow["id"] and "phase" in ev:
+                        sse_events.append((ev.get("phase"), ev.get("summary")))
+                        if ev.get("phase") == "done":
+                            sse_done.set()
+                            return
+
+        reader = threading.Thread(target=read_sse, daemon=True)
+        reader.start()
+
+        cb_lock = threading.Lock()
+        done_calls = 0
+
+        async def verify():
+            nonlocal done_calls
+            w = self.session()
+            orig_progress = w.client.progress
+            first_working_entered = threading.Event()
+            release_first_working = threading.Event()
+            break_in_entered = threading.Event()
+            release_break_in = threading.Event()
+            failed_done_attempted = threading.Event()
+            fail_next_done = True
+
+            def slow_progress(mid, phase, summary=None, bullets=None, *, owner_progress=None):
+                nonlocal done_calls, fail_next_done
+                if int(mid) == m_slow["id"] and phase == "working":
+                    if summary == "Running tool":
+                        first_working_entered.set()
+                        if not release_first_working.wait(timeout=5.0):
+                            raise TimeoutError("first working gate timed out")
+                    elif summary == "Break in":
+                        break_in_entered.set()
+                        if not release_break_in.wait(timeout=5.0):
+                            raise TimeoutError("break-in gate timed out")
+                elif int(mid) == m_slow["id"] and phase == "done":
+                    with cb_lock:
+                        done_calls += 1
+                        should_fail = fail_next_done
+                        fail_next_done = False
+                    if should_fail:
+                        failed_done_attempted.set()
+                        raise LyraError(503, "unavailable")
+                if owner_progress is not None:
+                    return orig_progress(mid, phase, summary, bullets, owner_progress=owner_progress)
+                return orig_progress(mid, phase, summary, bullets)
+
+            w.client.progress = slow_progress
+            await w.connect()
+            try:
+                t1 = asyncio.create_task(w.step(once=True))
+                deadline = time.monotonic() + 5.0
+                while not (w.turn_active and w.active_mid == m_slow["id"]):
+                    if time.monotonic() >= deadline:
+                        self.fail("timed out awaiting active turn")
+                    await asyncio.sleep(0.02)
+
+                with patch.object(session_mod, "WORKING_PUT_TIMEOUT", 0.2):
+                    w.report_working(m_slow["id"], "Running tool", [{"state": "active", "text": "Running tool"}])
+                    self.assertTrue(
+                        await asyncio.to_thread(first_working_entered.wait, 5.0),
+                        "first working PUT never entered",
+                    )
+                    await w.interrupt(
+                        "steer",
+                        steer={"request_id": "req-fail-done", "message_id": 9904, "sender_tier": "owner"},
+                    )
+                    self.assertIn(m_slow["id"], w._pending_steer_progress)
+                    release_first_working.set()
+                    self.assertTrue(
+                        await asyncio.to_thread(break_in_entered.wait, 5.0),
+                        "queued Break in PUT never entered",
+                    )
+                    self.assertTrue(await asyncio.wait_for(t1, timeout=8))
+
+                release_break_in.set()
+                self.assertTrue(
+                    await asyncio.to_thread(failed_done_attempted.wait, 5.0),
+                    "deferred done was not attempted by writer thread",
+                )
+                # Allow writer thread exception handling to complete and confirm progress_done_pending stayed True.
+                await asyncio.sleep(0.05)
+                self.assertFalse(w.working_in_flight(m_slow["id"]))
+                rec_failed = store.ledger_get(self.h, m_slow["id"]) or {}
+                self.assertTrue(rec_failed.get("progress_done_pending"), rec_failed)
+                prog_now = self.app.message_view(m_slow["id"])["progress"]
+                self.assertIsNotNone(prog_now)
+                self.assertEqual(prog_now.get("summary"), "Break in")
+
+                self.assertIsNone(await asyncio.to_thread(w.recover))
+                rec_recovered = store.ledger_get(self.h, m_slow["id"]) or {}
+                self.assertIs(rec_recovered.get("progress_done_pending"), False, rec_recovered)
+                with cb_lock:
+                    self.assertEqual(done_calls, 2)
+            finally:
+                release_first_working.set()
+                release_break_in.set()
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify())
+        self.assertTrue(sse_done.wait(timeout=5.0), f"missing done on SSE: {sse_events}")
+        reader.join(timeout=2.0)
+        self.assertIn(("working", "Running tool"), sse_events)
+        self.assertIn(("working", "Break in"), sse_events)
+        self.assertEqual(sse_events[-1], ("done", None))
+        self.assertLess(sse_events.index(("working", "Running tool")), sse_events.index(("working", "Break in")))
+        self.assertLess(sse_events.index(("working", "Break in")), len(sse_events) - 1)
+        self.assertIsNone(self.app.message_view(m_slow["id"])["progress"])
+        self.assertEqual(self.answers(m_slow), [])
+        self.assertEqual(self.app.message_view(m_slow["id"])["reactions"], [])
+
+    def test_recover_while_deferred_done_in_flight_sends_single_done(self):
+        from legatuslib import session as session_mod
+
+        self.fake([], turns=[[{"wait_cancel": True}]])
+        self.agent_client.call("POST", "/api/v1/me/checkins", {"status": {"busy": False}})
+
+        sse_events = []
+        sse_done = threading.Event()
+        before_ev = self.app.events.latest_id()
+        m_slow = self.send("slow turn for in-flight done recover test")
+
+        def read_sse():
+            with self.owner_client.opener.open(self.base + f"/api/v1/events?last={before_ev}", timeout=12) as stream:
+                for _ in range(200):
+                    line = stream.readline()
+                    if not line:
+                        break
+                    if not line.startswith(b"data:"):
+                        continue
+                    try:
+                        ev = json.loads(line[5:].decode("utf-8"))
+                    except ValueError:
+                        continue
+                    if ev.get("message_id") == m_slow["id"] and "phase" in ev:
+                        sse_events.append((ev.get("phase"), ev.get("summary")))
+                        if ev.get("phase") == "done":
+                            sse_done.set()
+                            return
+
+        reader = threading.Thread(target=read_sse, daemon=True)
+        reader.start()
+
+        cb_lock = threading.Lock()
+        done_calls = 0
+
+        async def verify():
+            nonlocal done_calls
+            w = self.session()
+            orig_progress = w.client.progress
+            first_working_entered = threading.Event()
+            release_first_working = threading.Event()
+            break_in_entered = threading.Event()
+            release_break_in = threading.Event()
+            done_before_http = threading.Event()
+            release_done_before_http = threading.Event()
+            done_after_http = threading.Event()
+            release_done_after_http = threading.Event()
+
+            def slow_progress(mid, phase, summary=None, bullets=None, *, owner_progress=None):
+                nonlocal done_calls
+                if int(mid) == m_slow["id"] and phase == "working":
+                    if summary == "Running tool":
+                        first_working_entered.set()
+                        if not release_first_working.wait(timeout=5.0):
+                            raise TimeoutError("first working gate timed out")
+                    elif summary == "Break in":
+                        break_in_entered.set()
+                        if not release_break_in.wait(timeout=5.0):
+                            raise TimeoutError("break-in gate timed out")
+                elif int(mid) == m_slow["id"] and phase == "done":
+                    with cb_lock:
+                        done_calls += 1
+                    done_before_http.set()
+                    if not release_done_before_http.wait(timeout=5.0):
+                        raise TimeoutError("done Gate 1 timed out")
+                    res = (
+                        orig_progress(mid, phase, summary, bullets, owner_progress=owner_progress)
+                        if owner_progress is not None
+                        else orig_progress(mid, phase, summary, bullets)
+                    )
+                    done_after_http.set()
+                    if not release_done_after_http.wait(timeout=5.0):
+                        raise TimeoutError("done Gate 2 timed out")
+                    return res
+                if owner_progress is not None:
+                    return orig_progress(mid, phase, summary, bullets, owner_progress=owner_progress)
+                return orig_progress(mid, phase, summary, bullets)
+
+            w.client.progress = slow_progress
+            await w.connect()
+            try:
+                t1 = asyncio.create_task(w.step(once=True))
+                deadline = time.monotonic() + 5.0
+                while not (w.turn_active and w.active_mid == m_slow["id"]):
+                    if time.monotonic() >= deadline:
+                        self.fail("timed out awaiting active turn")
+                    await asyncio.sleep(0.02)
+
+                with patch.object(session_mod, "WORKING_PUT_TIMEOUT", 0.2):
+                    w.report_working(m_slow["id"], "Running tool", [{"state": "active", "text": "Running tool"}])
+                    self.assertTrue(
+                        await asyncio.to_thread(first_working_entered.wait, 5.0),
+                        "first working PUT never entered",
+                    )
+                    await w.interrupt(
+                        "steer",
+                        steer={"request_id": "req-inflight-done", "message_id": 9906, "sender_tier": "owner"},
+                    )
+                    self.assertIn(m_slow["id"], w._pending_steer_progress)
+                    release_first_working.set()
+                    self.assertTrue(
+                        await asyncio.to_thread(break_in_entered.wait, 5.0),
+                        "queued Break in PUT never entered",
+                    )
+                    self.assertTrue(await asyncio.wait_for(t1, timeout=8))
+
+                # Release Break in; writer now pops close_after_working and holds at Gate 1 (before done HTTP).
+                release_break_in.set()
+                self.assertTrue(await asyncio.to_thread(done_before_http.wait, 5.0), "done Gate 1 never entered")
+                self.assertFalse(w.working_in_flight(m_slow["id"]))
+                self.assertIn(m_slow["id"], w._closing_progress_mids)
+                self.assertIs((store.ledger_get(self.h, m_slow["id"]) or {}).get("progress_done_pending"), True)
+                self.assertIsNone(await asyncio.to_thread(w.recover))
+                with cb_lock:
+                    self.assertEqual(done_calls, 1)
+
+                # Release Gate 1 so HTTP done hits server, hold Gate 2 BEFORE _clear_progress_done_pending runs.
+                release_done_before_http.set()
+                self.assertTrue(await asyncio.to_thread(done_after_http.wait, 5.0), "done Gate 2 never entered")
+                self.assertIn(m_slow["id"], w._closing_progress_mids)
+                self.assertIs((store.ledger_get(self.h, m_slow["id"]) or {}).get("progress_done_pending"), True)
+                self.assertIsNone(await asyncio.to_thread(w.recover))
+                with cb_lock:
+                    self.assertEqual(done_calls, 1)
+
+                # Release Gate 2 and verify _closing_progress_mids & progress_done_pending clear cleanly.
+                release_done_after_http.set()
+                clear_deadline = time.monotonic() + 3.0
+                while m_slow["id"] in (w._closing_progress_mids or ()):
+                    if time.monotonic() >= clear_deadline:
+                        self.fail("_closing_progress_mids never cleared")
+                    await asyncio.sleep(0.01)
+                self.assertEqual(w._closing_progress_mids, set())
+                self.assertIs((store.ledger_get(self.h, m_slow["id"]) or {}).get("progress_done_pending"), False)
+                self.assertIsNone(await asyncio.to_thread(w.recover))
+                with cb_lock:
+                    self.assertEqual(done_calls, 1)
+            finally:
+                release_first_working.set()
+                release_break_in.set()
+                release_done_before_http.set()
+                release_done_after_http.set()
+                await w.adapter.close()
+                await w.disconnect()
+
+        asyncio.run(verify())
+        self.assertTrue(sse_done.wait(timeout=5.0), f"missing done on SSE: {sse_events}")
+        reader.join(timeout=2.0)
+        self.assertIn(("working", "Running tool"), sse_events)
+        self.assertIn(("working", "Break in"), sse_events)
+        self.assertEqual(sse_events[-1], ("done", None))
+        self.assertEqual(sse_events.count(("done", None)), 1)
+        self.assertLess(sse_events.index(("working", "Running tool")), sse_events.index(("working", "Break in")))
+        self.assertLess(sse_events.index(("working", "Break in")), len(sse_events) - 1)
+        self.assertIsNone(self.app.message_view(m_slow["id"])["progress"])
+        self.assertEqual(self.answers(m_slow), [])
+        self.assertEqual(self.app.message_view(m_slow["id"])["reactions"], [])
 
 
 if __name__ == "__main__":

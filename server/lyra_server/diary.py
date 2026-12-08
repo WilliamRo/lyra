@@ -234,7 +234,12 @@ class DiaryMixin:
 
       all_tag_rows = c.execute('SELECT tags FROM agent_diary WHERE principal_id=?', (target_id,)).fetchall()
       total_all = len(all_tag_rows)
-      available_tags = sorted({t for r in all_tag_rows for t in (loads(r['tags'], []) or []) if isinstance(t, str)})
+      tag_counts = {}
+      for r in all_tag_rows:
+        for t in (loads(r['tags'], []) or []):
+          if isinstance(t, str):
+            tag_counts[t] = tag_counts.get(t, 0) + 1
+      available_tags = sorted(tag_counts)
 
       sql = ['SELECT * FROM agent_diary WHERE principal_id=?']
       args = [target_id]
@@ -278,6 +283,7 @@ class DiaryMixin:
         'total': total,
         'total_all': total_all,
         'available_tags': available_tags,
+        'tag_counts': tag_counts,
         'can_write': not is_owner,
         'can_delete': True,
       }

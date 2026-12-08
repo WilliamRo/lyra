@@ -682,7 +682,7 @@ class MessagingMixin:
                          'Standalone NO_REPLY / <no-reply> sentinels cannot be posted as chat messages.')
         if orig['sender_id'] != sender['id'] and self._insert_reaction(c, orig['id'], sender['id'], '👍', now):
           self.events.append(c, 'reaction', message_id=orig['id'], conversation_id=conv['id'])
-        self._close_conversation_progress(c, sender['id'], conv['id'], comment_thread_id, now)
+        self._close_conversation_progress(c, sender['id'], conv['id'], comment_thread_id, now, up_to_id=orig['id'])
         return {'message': None, 'duplicate': False, 'suppressed': True, 'silent_ack': True,
                 'reason': 'no_reply_sentinel', 'to_owner': True}
 
@@ -792,7 +792,7 @@ class MessagingMixin:
         if comment_thread_id is None:
           self._questions_on_insert(c, cur.lastrowid)       # Task #67: open, answer or supersede cards
         if sender['kind'] == 'agent':
-          self._close_conversation_progress(c, sender['id'], conv['id'], comment_thread_id, now)
+          self._close_conversation_progress(c, sender['id'], conv['id'], comment_thread_id, now, up_to_id=reply_to_id)
         if comment_thread_id is not None:
           c.execute('UPDATE comment_threads SET updated_at=?, dismissed_at=NULL, dismissed_by=NULL WHERE id=?',
                     (now, comment_thread_id))
@@ -882,7 +882,7 @@ class MessagingMixin:
         if not human_dm and comment_thread_id is None:
           self._questions_on_insert(c, cur.lastrowid)       # Task #67: open, answer or supersede cards
         if sender['kind'] == 'agent' and (reply_to_id is not None or to_owner):
-          self._close_conversation_progress(c, sender['id'], conv['id'], comment_thread_id, now)
+          self._close_conversation_progress(c, sender['id'], conv['id'], comment_thread_id, now, up_to_id=reply_to_id)
         ev_extra = {'conversation_kind': 'human_dm', 'member_ids': [sender['id'], recipient['id']]} if human_dm else {'conversation_kind': conv['kind']}
         if comment_thread_id is not None:
           c.execute('UPDATE comment_threads SET updated_at=?, dismissed_at=NULL, dismissed_by=NULL WHERE id=?',
@@ -915,11 +915,14 @@ class MessagingMixin:
                      reply_to_id=int(message_id), attachment_ids=attachment_ids,
                      client_sent_at=client_sent_at)
 
-  def _close_conversation_progress(self, c, pid, conv_id, comment_thread_id, now):
+  def _close_conversation_progress(self, c, pid, conv_id, comment_thread_id, now, *, up_to_id=None):
+    bound_msg = ' AND m.id<=?' if up_to_id is not None else ''
+    bound_id = ' AND id<=?' if up_to_id is not None else ''
+    cap_args = (int(up_to_id),) if up_to_id is not None else ()
     active_dp = c.execute(
-      """SELECT dp.message_id FROM delivery_progress dp JOIN messages m ON m.id=dp.message_id
-         WHERE m.conversation_id=? AND m.comment_thread_id IS ? AND dp.recipient_id=? AND dp.phase!='done'""",
-      (conv_id, comment_thread_id, pid),
+      f"""SELECT dp.message_id FROM delivery_progress dp JOIN messages m ON m.id=dp.message_id
+          WHERE m.conversation_id=? AND m.comment_thread_id IS ? AND dp.recipient_id=? AND dp.phase!='done'{bound_msg}""",
+      (conv_id, comment_thread_id, pid, *cap_args),
     ).fetchall()
     cmeta = self._comment_ev_meta(c, comment_thread_id)
     for row in active_dp:
@@ -929,10 +932,10 @@ class MessagingMixin:
                          recipient_id=pid, phase='done', summary=None, bullets=None, updated_at=now,
                          **cmeta)
     active = c.execute(
-      """SELECT p.message_id FROM message_progress p JOIN messages m ON m.id=p.message_id
-         WHERE m.conversation_id=? AND m.comment_thread_id IS ? AND m.recipient_id=? AND p.phase!='done'
-           AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id)""",
-      (conv_id, comment_thread_id, pid),
+      f"""SELECT p.message_id FROM message_progress p JOIN messages m ON m.id=p.message_id
+          WHERE m.conversation_id=? AND m.comment_thread_id IS ? AND m.recipient_id=? AND p.phase!='done'
+            AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id){bound_msg}""",
+      (conv_id, comment_thread_id, pid, *cap_args),
     ).fetchall()
     for row in active:
       c.execute("UPDATE message_progress SET phase='done', updated_at=? WHERE message_id=?",
@@ -944,11 +947,11 @@ class MessagingMixin:
       "UPDATE owner_work_detail SET owner_progress_message_id=NULL, owner_progress_phase=NULL, "
       "owner_progress_summary=NULL, owner_progress_bullets=NULL, owner_progress_updated_at=NULL "
       "WHERE principal_id=? AND owner_progress_message_id IN ("
-      "  SELECT id FROM messages WHERE conversation_id=? AND comment_thread_id IS ?)",
-      (pid, conv_id, comment_thread_id),
+      f"  SELECT id FROM messages WHERE conversation_id=? AND comment_thread_id IS ?{bound_id})",
+      (pid, conv_id, comment_thread_id, *cap_args),
     )
     self._close_running_steer(c, pid, now, conversation_id=conv_id,
-                              comment_thread_id=comment_thread_id)
+                              comment_thread_id=comment_thread_id, up_to_id=up_to_id)
 
   @staticmethod
   def _parse_progress_fields(summary, bullets):
@@ -971,6 +974,52 @@ class MessagingMixin:
         cleaned.append(bullet)
       bullets = cleaned
     return summary, bullets
+
+  @staticmethod
+  def _msg_delivered_at(c, pid, mid):
+    row = c.execute(
+      'SELECT delivered_at FROM message_deliveries WHERE message_id=? AND recipient_id=?',
+      (mid, pid),
+    ).fetchone()
+    if row is not None:
+      return row['delivered_at']
+    row = c.execute('SELECT delivered_at FROM messages WHERE id=?', (mid,)).fetchone()
+    return row['delivered_at'] if row is not None else None
+
+  @staticmethod
+  def _msg_progress_is_done(c, pid, mid):
+    row = c.execute(
+      'SELECT phase FROM delivery_progress WHERE message_id=? AND recipient_id=?',
+      (mid, pid),
+    ).fetchone()
+    if row is not None:
+      return row['phase'] == 'done'
+    row = c.execute('SELECT phase FROM message_progress WHERE message_id=?', (mid,)).fetchone()
+    return row is not None and row['phase'] == 'done'
+
+  @classmethod
+  def _is_newer_turn(cls, c, pid, candidate_mid, other_mid):
+    cand_at = cls._msg_delivered_at(c, pid, candidate_mid)
+    other_at = cls._msg_delivered_at(c, pid, other_mid)
+    if cand_at is not None and other_at is not None:
+      return cand_at > other_at or (cand_at == other_at and candidate_mid > other_mid)
+    return candidate_mid > other_mid
+
+  @classmethod
+  def _can_update_owner_progress(cls, c, pid, mid):
+    owd = c.execute(
+      'SELECT active_message_id, owner_progress_message_id FROM owner_work_detail WHERE principal_id=?',
+      (pid,),
+    ).fetchone()
+    if owd is None:
+      return True
+    active_mid = owd['active_message_id']
+    if active_mid is not None and not cls._msg_progress_is_done(c, pid, active_mid):
+      return mid == active_mid
+    owner_mid = owd['owner_progress_message_id']
+    if owner_mid is None or owner_mid == mid or cls._msg_progress_is_done(c, pid, owner_mid):
+      return True
+    return not cls._is_newer_turn(c, pid, owner_mid, mid)
 
   def set_progress(self, actor, mid, data):
     phase = data.get('phase')
@@ -998,16 +1047,21 @@ class MessagingMixin:
         if not c.execute('SELECT 1 FROM message_deliveries WHERE message_id=? AND recipient_id=?',
                          (mid, actor['id'])).fetchone():
           raise ApiError(403, 'not_recipient', 'only the recipient can update progress')
-        prev = c.execute('SELECT phase FROM delivery_progress WHERE message_id=? AND recipient_id=?',
+        prev = c.execute('SELECT phase, summary FROM delivery_progress WHERE message_id=? AND recipient_id=?',
                          (mid, actor['id'])).fetchone()
       else:
         if m['recipient_id'] != actor['id']:
           raise ApiError(403, 'not_recipient', 'only the recipient can update progress')
-        prev = c.execute('SELECT phase FROM message_progress WHERE message_id=?', (mid,)).fetchone()
+        prev = c.execute('SELECT phase, summary FROM message_progress WHERE message_id=?', (mid,)).fetchone()
       visibility = audience(c, m['conversation_id'], m['sender_kind'])
       raw_summary, raw_bullets = summary, bullets
       if visibility == 'coarse':
         summary, bullets = coarse_progress(phase, bullets)
+      break_in_transition = (
+        phase == 'working'
+        and summary == 'Break in'
+        and (prev is None or prev['summary'] != 'Break in')
+      )
       if phase != 'done' and data.get('unless_done') is True:
         # A request may outlive its client. Check terminal state in the same
         # transaction as the write, after checking the recipient's permission.
@@ -1025,7 +1079,7 @@ class MessagingMixin:
                   (mid, actor['id'], phase, summary, dumps(bullets) if bullets is not None else None, now))
         throttle_key = (mid, actor['id'])
         last_emit = self._progress_emit_at.get(throttle_key, 0.0)
-        if prev is None or prev['phase'] != phase or (now - last_emit) >= 2.0:
+        if prev is None or prev['phase'] != phase or break_in_transition or (now - last_emit) >= 2.0:
           self.events.append(c, 'message_progress', id=mid, message_id=mid, conversation_id=m['conversation_id'],
                              recipient_id=actor['id'], phase=phase, summary=summary, bullets=bullets, updated_at=now,
                              **cmeta)
@@ -1036,7 +1090,7 @@ class MessagingMixin:
             phase=excluded.phase, summary=excluded.summary, bullets=excluded.bullets, updated_at=excluded.updated_at""",
                   (mid, phase, summary, dumps(bullets) if bullets is not None else None, now))
         last_emit = self._progress_emit_at.get(mid, 0.0)
-        if prev is None or prev['phase'] != phase or (now - last_emit) >= 2.0:
+        if prev is None or prev['phase'] != phase or break_in_transition or (now - last_emit) >= 2.0:
           self.events.append(c, 'message_progress', id=mid, message_id=mid, conversation_id=m['conversation_id'],
                              recipient_id=actor['id'], phase=phase, summary=summary, bullets=bullets, updated_at=now,
                              **cmeta)
@@ -1057,20 +1111,21 @@ class MessagingMixin:
         elif visibility == 'coarse' and (raw_summary is not None or raw_bullets is not None):
           op_sum, op_bul = raw_summary, raw_bullets
         if op_sum is not None or op_bul is not None:
-          c.execute(
-            """INSERT INTO owner_work_detail(
-                 principal_id, owner_progress_message_id, owner_progress_phase,
-                 owner_progress_summary, owner_progress_bullets, owner_progress_updated_at, updated_at
-               ) VALUES (?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(principal_id) DO UPDATE SET
-                 owner_progress_message_id=excluded.owner_progress_message_id,
-                 owner_progress_phase=excluded.owner_progress_phase,
-                 owner_progress_summary=excluded.owner_progress_summary,
-                 owner_progress_bullets=excluded.owner_progress_bullets,
-                 owner_progress_updated_at=excluded.owner_progress_updated_at,
-                 updated_at=excluded.updated_at""",
-            (actor['id'], mid, phase, op_sum, dumps(op_bul) if op_bul is not None else None, now, now),
-          )
+          if self._can_update_owner_progress(c, actor['id'], mid):
+            c.execute(
+              """INSERT INTO owner_work_detail(
+                   principal_id, owner_progress_message_id, owner_progress_phase,
+                   owner_progress_summary, owner_progress_bullets, owner_progress_updated_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(principal_id) DO UPDATE SET
+                   owner_progress_message_id=excluded.owner_progress_message_id,
+                   owner_progress_phase=excluded.owner_progress_phase,
+                   owner_progress_summary=excluded.owner_progress_summary,
+                   owner_progress_bullets=excluded.owner_progress_bullets,
+                   owner_progress_updated_at=excluded.owner_progress_updated_at,
+                   updated_at=excluded.updated_at""",
+              (actor['id'], mid, phase, op_sum, dumps(op_bul) if op_bul is not None else None, now, now),
+            )
         elif visibility == 'private':
           c.execute(
             'UPDATE owner_work_detail SET owner_progress_message_id=NULL, owner_progress_phase=NULL, '
@@ -2420,9 +2475,10 @@ class MessagingMixin:
         reply = c.execute(
           'SELECT id, created_at, delivered_at FROM messages WHERE conversation_id=? AND id>? AND comment_thread_id IS ? '
           'AND (reply_to_id=? OR (sender_id IN (SELECT recipient_id FROM message_deliveries WHERE message_id=?) '
+          'AND (reply_to_id IS NULL OR reply_to_id>=?) '
           'AND (? IS NULL OR created_at < ?))) '
           'ORDER BY id LIMIT 1',
-          (m['conversation_id'], mid, m['comment_thread_id'], mid, mid, reacted_at, reacted_at),
+          (m['conversation_id'], mid, m['comment_thread_id'], mid, mid, mid, reacted_at, reacted_at),
         ).fetchone()
       else:
         prog = c.execute('SELECT phase, updated_at FROM message_progress WHERE message_id=?',
@@ -2435,9 +2491,10 @@ class MessagingMixin:
         reacted_at = reaction['created_at'] if reaction else None
         reply = c.execute(
           'SELECT id, created_at, delivered_at FROM messages WHERE conversation_id=? AND id>? AND comment_thread_id IS ? '
-          'AND (reply_to_id=? OR (sender_id=? AND (? IS NULL OR created_at < ?))) '
+          'AND (reply_to_id=? OR (sender_id=? AND (reply_to_id IS NULL OR reply_to_id>=?) '
+          'AND (? IS NULL OR created_at < ?))) '
           'ORDER BY id LIMIT 1',
-          (m['conversation_id'], mid, m['comment_thread_id'], mid, m['recipient_id'], reacted_at, reacted_at),
+          (m['conversation_id'], mid, m['comment_thread_id'], mid, m['recipient_id'], mid, reacted_at, reacted_at),
         ).fetchone()
     def _ms(start, end):
       if start is None or end is None:
@@ -2481,8 +2538,14 @@ class MessagingMixin:
       return
     answered = c.execute("""SELECT 1 FROM messages WHERE conversation_id=? AND sender_id=? AND id>?
         AND comment_thread_id IS ?
-        AND (reply_to_id=? OR recipient_id IN (SELECT id FROM principals WHERE kind='owner')) LIMIT 1""",
-                         (m['conversation_id'], agent['id'], m['id'], m['comment_thread_id'], m['id'])).fetchone()
+        AND (
+          reply_to_id=?
+          OR (
+            recipient_id IN (SELECT id FROM principals WHERE kind='owner')
+            AND (reply_to_id IS NULL OR reply_to_id>=?)
+          )
+        ) LIMIT 1""",
+                         (m['conversation_id'], agent['id'], m['id'], m['comment_thread_id'], m['id'], m['id'])).fetchone()
     if answered:
       return
     if is_deliv:

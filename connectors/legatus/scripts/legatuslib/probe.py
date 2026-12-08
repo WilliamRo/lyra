@@ -457,14 +457,17 @@ async def exercise(root, cfg, *, show_unknown=False, timeout=60):
     env = config.provider_environment(isolated)
     env["LYRA_LEGATUS_STATE_DIR"] = str(state)
     env["LYRA_LINK_STATE_DIR"] = str(state)
+    use_state_attachments = is_host_claude or config.is_synced_path(cfg["workspace"])
+    probe_att_dir = config.private_directory(state / "attachments") if use_state_attachments else None
     if cfg.get("kind") == "claude":
         extra = {
             "allow_bypass": False,
             "protected_dirs": () if is_host_claude else ((cfg["profile_dir"],) if cfg.get("profile_dir") else ()),
+            "state_protected_dirs": (state,) if (not is_host_claude and probe_att_dir is not None) else (),
             "host_mode": is_host_claude,
             "shared_workspace": bool(cfg.get("shared_workspace", False)),
             "teammate_unrestricted": bool(cfg.get("teammate_unrestricted", False)),
-            "attachments_dir": config.private_directory(state / "attachments") if is_host_claude else None,
+            "attachments_dir": probe_att_dir,
         }
     elif cls is OpenAILocalSession:
         extra = {
@@ -482,6 +485,7 @@ async def exercise(root, cfg, *, show_unknown=False, timeout=60):
             "shell_tool": cfg.get("shell_tool", True),
             "command_timeout_seconds": cfg.get("command_timeout_seconds", 60),
             "history_path": state / "openai-local-history.json",
+            "attachments_dir": probe_att_dir,
             "protected_dirs": (state, scratch),
         }
     elif cls is AcpSession:

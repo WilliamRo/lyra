@@ -104,6 +104,8 @@ class StaticHygieneTests(unittest.TestCase):
 
   # The sign-in page names the open-source repository: a link and prompt text, never a request.
   REPO_URL = 'https://github.com/WilliamRo/lyra'
+  # The connect prompt builder shows only the documented DeepSeek Anthropic base URL example as plain text.
+  DEEPSEEK_ANTHROPIC_URL = 'https://api.deepseek.com/anthropic'
 
   def test_static_files_make_no_external_requests(self):
     for p in self.shipped():
@@ -118,6 +120,13 @@ class StaticHygieneTests(unittest.TestCase):
             self.assertIn('rel="noopener noreferrer"', m.group(0))
             self.assertIn('target="_blank"', m.group(0))
           self.assertNotRegex(src, r'(?:src|srcset|action|poster|data)="https?://')   # links only
+      elif p.name == 'connect-prompt.js':
+        allowed.add('api.deepseek.com')
+        with self.subTest(file=p.name, check='deepseek example url'):
+          found = [m.group(0) for m in re.finditer(r"https?://[^\s'\"`),`]+", src)]
+          self.assertTrue(found)
+          for u in found:
+            self.assertEqual(u, self.DEEPSEEK_ANTHROPIC_URL)
       hosts = {m.group(1).lower() for m in self.URL_RE.finditer(src)} - allowed
       with self.subTest(file=p.name):
         self.assertEqual(hosts, set())

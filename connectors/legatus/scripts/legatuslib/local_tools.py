@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 
-from . import config, policy as policy_mod
+from . import attachments, config, policy as policy_mod
 
 
 READ_OUTPUT_CAP_BYTES = 32 * 1024
@@ -230,6 +230,30 @@ def _resolved_in_roots(resolved, roots):
     return any(policy_mod._path_matches_entry(resolved, r, case_insensitive=case_ins) for r in roots)
 
 
+def _norm_attachments_roots(attachments_dir):
+    return attachments.validated_root(attachments_dir)
+
+
+def _in_attachments_dir(raw_path, ws_root, attachments_dir):
+    return attachments.is_within_validated_root(
+        raw_path,
+        ws_root,
+        attachments_dir,
+        case_insensitive=sys.platform in ("darwin", "win32"),
+    )
+
+
+def _is_attachment_subpath(entry_path, att_roots):
+    if att_roots is None:
+        return False
+    try:
+        if attachments.redirected(entry_path):
+            return False
+        return _resolved_in_roots(entry_path, att_roots) and _resolved_in_roots(entry_path.resolve(), (att_roots[1],))
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _has_escaping_symlink_prefix(raw_path, ws_root):
     """Fail closed if any existing path component redirects outside ws_root."""
     cand = Path(raw_path)
@@ -319,7 +343,9 @@ def authorize_tool_call(
         p = args.get("path")
         if not isinstance(p, str) or not p or "\x00" in p or p.startswith("~"):
             return False, policy_kind, descriptor, "denied: invalid or outside path"
-        if _matches_protected(p, ws_root, protected_entries):
+        if _matches_protected(p, ws_root, protected_entries) and not (
+            name == "read_file" and _in_attachments_dir(p, ws_root, attachments_dir)
+        ):
             return False, policy_kind, descriptor, "denied: protected path"
     elif name in ("list_dir", "grep"):
         p = args.get("path", ".")
@@ -327,7 +353,9 @@ def authorize_tool_call(
             p = "."
         if not isinstance(p, str) or not p or "\x00" in p or p.startswith("~"):
             return False, policy_kind, descriptor, "denied: invalid or outside path"
-        if _matches_protected(p, ws_root, protected_entries):
+        if _matches_protected(p, ws_root, protected_entries) and not _in_attachments_dir(
+            p, ws_root, attachments_dir
+        ):
             return False, policy_kind, descriptor, "denied: protected path"
         if name == "grep" and args.get("glob") is not None:
             if not policy_mod._is_safe_glob_pattern(args.get("glob")):
@@ -350,11 +378,9 @@ def authorize_tool_call(
     read_roots = None
     if policy in ("read_only", "workspace_write") or guest_turn:
         roots = [ws_root]
-        if attachments_dir is not None:
-            try:
-                roots.append(Path(attachments_dir).resolve())
-            except (OSError, RuntimeError, ValueError):
-                return False, policy_kind, descriptor, "denied by host policy"
+        att_roots = _norm_attachments_roots(attachments_dir)
+        if att_roots is not None:
+            roots.append(att_roots[1])
         read_roots = tuple(roots)
 
     perm_descriptor = {
@@ -414,11 +440,13 @@ def _format_exec_output(data, cap=EXEC_OUTPUT_CAP_BYTES):
     return text, True
 
 
-def _verify_io_target(raw_path, ws_root, protected_entries, *, roots=None, is_write=False):
+def _verify_io_target(raw_path, ws_root, protected_entries, *, roots=None, is_write=False, attachments_dir=None):
     lexical, resolved = _resolve_user_path(raw_path, ws_root)
     if lexical is None or resolved is None:
         return None, "Error: invalid path"
-    if _matches_protected(raw_path, ws_root, protected_entries):
+    if _matches_protected(raw_path, ws_root, protected_entries) and not (
+        not is_write and _in_attachments_dir(raw_path, ws_root, attachments_dir)
+    ):
         return None, "Error: path targets protected directory"
     if roots is not None and not _resolved_in_roots(resolved, roots):
         return None, "Error: path escapes allowed workspace roots"
@@ -433,8 +461,9 @@ def _verify_io_target(raw_path, ws_root, protected_entries, *, roots=None, is_wr
 def _read_roots(ws_root, attachments_dir, policy, guest_turn):
     if policy in ("read_only", "workspace_write") or guest_turn:
         roots = [ws_root]
-        if attachments_dir is not None:
-            roots.append(Path(attachments_dir).resolve())
+        att_roots = _norm_attachments_roots(attachments_dir)
+        if att_roots is not None:
+            roots.append(att_roots[1])
         return tuple(roots)
     return None
 
@@ -451,9 +480,11 @@ def _clamp_int(val, default, lo, hi):
     return default
 
 
-def _exec_read_file(args, ws_root, protected_entries, roots):
+def _exec_read_file(args, ws_root, protected_entries, roots, *, attachments_dir=None):
     raw_path = args.get("path")
-    target, err = _verify_io_target(raw_path, ws_root, protected_entries, roots=roots)
+    target, err = _verify_io_target(
+        raw_path, ws_root, protected_entries, roots=roots, attachments_dir=attachments_dir
+    )
     if err:
         return False, err
     if not target.exists():
@@ -510,11 +541,13 @@ def _exec_read_file(args, ws_root, protected_entries, roots):
         return False, f"Error reading {raw_path}: {type(exc).__name__}"
 
 
-def _exec_list_dir(args, ws_root, protected_entries, roots):
+def _exec_list_dir(args, ws_root, protected_entries, roots, *, attachments_dir=None):
     raw_path = args.get("path", ".")
     if raw_path is None:
         raw_path = "."
-    target, err = _verify_io_target(raw_path, ws_root, protected_entries, roots=roots)
+    target, err = _verify_io_target(
+        raw_path, ws_root, protected_entries, roots=roots, attachments_dir=attachments_dir
+    )
     if err:
         return False, err
     if not target.exists():
@@ -525,6 +558,9 @@ def _exec_list_dir(args, ws_root, protected_entries, roots):
     max_entries = _clamp_int(args.get("max_entries"), 200, 1, 500)
     entries = []
     truncated = False
+    case_ins = sys.platform in ("darwin", "win32")
+    att_roots = _norm_attachments_roots(attachments_dir)
+    is_att_search = _in_attachments_dir(raw_path, ws_root, attachments_dir)
 
     def walk(cur_dir, rel_prefix, cur_depth):
         nonlocal truncated
@@ -541,11 +577,22 @@ def _exec_list_dir(args, ws_root, protected_entries, roots):
                 return
             name = entry.name
             entry_path = Path(entry.path)
-            if any(policy_mod._path_matches_entry(entry_path, p, case_insensitive=sys.platform in ("darwin", "win32"))
-                   for p in protected_entries):
+            try:
+                is_redir = attachments.redirected(entry_path)
+            except OSError:
                 continue
+            if is_att_search:
+                if is_redir or not _in_attachments_dir(str(entry_path), ws_root, attachments_dir):
+                    continue
+            else:
+                is_att = not is_redir and _is_attachment_subpath(entry_path, att_roots)
+                if not is_att and any(
+                    policy_mod._path_matches_entry(entry_path, p, case_insensitive=case_ins)
+                    for p in protected_entries
+                ):
+                    continue
             rel = f"{rel_prefix}{name}"
-            if entry.is_symlink():
+            if is_redir:
                 entries.append(f"{rel} -> [symlink]")
                 continue
             is_dir = False
@@ -600,7 +647,7 @@ def _match_glob(rel_posix, filename, patterns):
     return False
 
 
-def _exec_grep(args, ws_root, protected_entries, roots, cancel_event):
+def _exec_grep(args, ws_root, protected_entries, roots, cancel_event, *, attachments_dir=None):
     pattern = args.get("pattern")
     if not isinstance(pattern, str) or not pattern:
         return False, "Error: pattern must be a nonempty string"
@@ -621,7 +668,9 @@ def _exec_grep(args, ws_root, protected_entries, roots, cancel_event):
     raw_path = args.get("path", ".")
     if raw_path is None:
         raw_path = "."
-    target, err = _verify_io_target(raw_path, ws_root, protected_entries, roots=roots)
+    target, err = _verify_io_target(
+        raw_path, ws_root, protected_entries, roots=roots, attachments_dir=attachments_dir
+    )
     if err:
         return False, err
     if not target.exists():
@@ -631,22 +680,34 @@ def _exec_grep(args, ws_root, protected_entries, roots, cancel_event):
     matches = []
     total_bytes = 0
     truncated = False
+    case_ins = sys.platform in ("darwin", "win32")
+    att_roots = _norm_attachments_roots(attachments_dir)
+    is_att_search = _in_attachments_dir(raw_path, ws_root, attachments_dir)
 
     def search_file(file_path, display_path):
         nonlocal total_bytes, truncated
         if cancel_event is not None and cancel_event.is_set():
             return
         try:
-            st = os.lstat(file_path)
-            if not os.path.isfile(file_path) or st.st_size > GREP_MAX_FILE_BYTES:
-                return
-            if file_path.is_symlink():
+            is_redir = attachments.redirected(file_path)
+            if is_att_search:
+                if is_redir or not _in_attachments_dir(str(file_path), ws_root, attachments_dir):
+                    return
+            elif _matches_protected(str(file_path), ws_root, protected_entries):
+                if is_redir or not _in_attachments_dir(str(file_path), ws_root, attachments_dir):
+                    return
+            elif is_redir:
                 res = file_path.resolve()
-                if any(policy_mod._path_matches_entry(res, p, case_insensitive=sys.platform in ("darwin", "win32"))
-                       for p in protected_entries):
+                if any(
+                    policy_mod._path_matches_entry(res, p, case_insensitive=case_ins)
+                    for p in protected_entries
+                ):
                     return
                 if roots is not None and not _resolved_in_roots(res, roots):
                     return
+            st = os.lstat(file_path)
+            if not os.path.isfile(file_path) or st.st_size > GREP_MAX_FILE_BYTES:
+                return
             with file_path.open("rb") as fh:
                 head = fh.read(BINARY_SNIFF_BYTES)
                 if b"\x00" in head:
@@ -689,10 +750,18 @@ def _exec_grep(args, ws_root, protected_entries, roots, cancel_event):
                 if d in SKIP_DIRS:
                     continue
                 dp = cur_path / d
-                if dp.is_symlink():
+                try:
+                    if attachments.redirected(dp):
+                        continue
+                except OSError:
                     continue
-                if any(policy_mod._path_matches_entry(dp, p, case_insensitive=sys.platform in ("darwin", "win32"))
-                       for p in protected_entries):
+                if is_att_search:
+                    if not _in_attachments_dir(str(dp), ws_root, attachments_dir):
+                        continue
+                elif not _is_attachment_subpath(dp, att_roots) and any(
+                    policy_mod._path_matches_entry(dp, p, case_insensitive=case_ins)
+                    for p in protected_entries
+                ):
                     continue
                 kept_dirs.append(d)
             dirs[:] = kept_dirs
@@ -1109,11 +1178,11 @@ def execute_tool(
     write_roots = _write_roots(ws_root, policy, guest_turn)
 
     if name == "read_file":
-        return _exec_read_file(args, ws_root, protected_entries, read_roots)
+        return _exec_read_file(args, ws_root, protected_entries, read_roots, attachments_dir=attachments_dir)
     if name == "list_dir":
-        return _exec_list_dir(args, ws_root, protected_entries, read_roots)
+        return _exec_list_dir(args, ws_root, protected_entries, read_roots, attachments_dir=attachments_dir)
     if name == "grep":
-        return _exec_grep(args, ws_root, protected_entries, read_roots, cancel_event)
+        return _exec_grep(args, ws_root, protected_entries, read_roots, cancel_event, attachments_dir=attachments_dir)
     if name == "edit_file":
         return _exec_edit_file(args, ws_root, protected_entries, write_roots)
     if name == "write_file":

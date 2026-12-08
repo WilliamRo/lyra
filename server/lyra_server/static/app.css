@@ -2895,7 +2895,7 @@ button.senate-count:hover, .senate-count[aria-expanded="true"] { box-shadow: 0 0
    and one-click copy actions. Mirrors .mode-seg and inherits Task #139 phone
    button heights (34px actions, 30px .seg pills).
    ============================================================================= */
-.code-card .invite-mode { display: inline-grid; grid-template-columns: auto auto; gap: 2px; padding: 2px;
+.code-card .invite-mode { display: inline-grid; grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: max-content; gap: 2px; padding: 2px;
   max-width: 100%; border-radius: var(--r-pill); background: var(--bg); border-color: var(--line); justify-self: start; }
 .code-card .invite-mode .seg-btn { min-width: 0; min-height: 30px; padding: .2rem .7rem; font-size: .82rem;
   border-radius: var(--r-pill); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -2909,6 +2909,7 @@ button.senate-count:hover, .senate-count[aria-expanded="true"] { box-shadow: 0 0
 .code-card .invite-status { font-size: .8rem; color: var(--muted); }
 .code-card .invite-status.is-ok { color: var(--accent); }
 @media (width < 640px) {
+  .code-card .invite-mode .seg-btn { padding: .2rem .5rem; font-size: .74rem; }
   .connect-prompt { max-height: 9rem; font-size: .75rem; }
   .code-card .invite-actions { gap: .4rem .5rem; }
 }

@@ -1,10 +1,12 @@
 import asyncio
+from contextlib import redirect_stdout
 from http.client import HTTPResponse, IncompleteRead
 from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -581,6 +583,161 @@ class UnitTests(Isolated, unittest.TestCase):
                 result = self.cli("add", "default-synced", check=False)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("synced", result.stderr)
+
+    def test_is_synced_path_and_local_path_heuristics(self):
+        dropbox_ws = self.root / "Dropbox" / "hub"
+        dropbox_team_ws = self.root / "Dropbox-Team" / "hub"
+        cloud_ws = self.root / "CloudStorage" / "MyDrive" / "hub"
+        gdrive_ws = self.root / "Google Drive" / "hub"
+        gdrive_compact = self.root / "GoogleDrive" / "hub"
+        icloud_ws = self.root / "iCloud Drive" / "hub"
+        icloud_compact = self.root / "iCloudDrive" / "hub"
+        mobile_ws = self.root / "Mobile Documents" / "hub"
+        local_ws = self.root / "local-projects" / "repo"
+        od_root = self.root / "CustomSyncRoot"
+        od_ws = od_root / "team"
+        for p in (
+            dropbox_ws, dropbox_team_ws, cloud_ws, gdrive_ws, gdrive_compact,
+            icloud_ws, icloud_compact, mobile_ws, local_ws, od_ws,
+        ):
+            p.mkdir(parents=True)
+
+        self.assertFalse(config.is_synced_path(local_ws))
+        self.assertFalse(config.is_synced_path(self.workspace))
+        self.assertEqual(config.local_path(local_ws), local_ws.resolve())
+
+        for p in (dropbox_ws, dropbox_team_ws, cloud_ws, gdrive_ws, gdrive_compact, icloud_ws, icloud_compact, mobile_ws):
+            self.assertTrue(config.is_synced_path(p), p)
+            with self.assertRaisesRegex(ValueError, "non-synced directory"):
+                config.local_path(p)
+
+        sym_ws = self.root / "symlink-into-dropbox"
+        try:
+            sym_ws.symlink_to(dropbox_ws, target_is_directory=True)
+        except OSError:
+            sym_ws = None
+        if sym_ws is not None:
+            self.assertTrue(config.is_synced_path(sym_ws))
+
+        for env_key in ("OneDrive", "OneDriveCommercial", "OneDriveConsumer"):
+            with patch.dict(os.environ, {env_key: str(od_root)}):
+                self.assertTrue(config.is_synced_path(od_ws), env_key)
+                self.assertFalse(config.is_synced_path(local_ws), env_key)
+                with self.assertRaisesRegex(ValueError, "synced host directory"):
+                    config.local_path(od_ws)
+
+    def test_synced_workspace_adapter_attachments_dir_and_restart_provider(self):
+        from legatuslib import claude, openai_local, probe, session as session_mod
+
+        dropbox_ws = self.root / "Dropbox" / "hub"
+        local_ws = self.root / "local-repo"
+        dropbox_ws.mkdir(parents=True)
+        local_ws.mkdir(parents=True)
+        claude_profile = config.private_directory(self.root / "claude-prof")
+
+        providers = {
+            "acp": {"kind": "acp", "command": [sys.executable, "-B", str(SCRIPTS / "fake_acp_agent.py")]},
+            "codex": {"kind": "codex", "command": [sys.executable, "app-server"]},
+            "claude": {"kind": "claude", "command": [sys.executable], "profile_dir": str(claude_profile)},
+            "openai_local": {"kind": "openai_local", "base_url": "http://127.0.0.1:18080/v1"},
+        }
+        self.definition = {
+            "server": self.definition["server"],
+            "providers": providers,
+            "workspaces": [str(self.root / "Dropbox"), str(local_ws)],
+            "sessions": [
+                {"handle": f"{kind}-s", "provider": kind, "workspace": str(dropbox_ws)}
+                for kind in providers
+            ],
+        }
+        self.save_config()
+        _, rows = config.load()
+
+        for handle, row in rows.items():
+            hdir = store.hdir(handle)
+            store.atomic_write_bytes(
+                store.creds_path(handle),
+                json.dumps({"server": self.definition["server"], "token": "tok"}).encode(),
+                private_acl=True,
+            )
+
+            async def check_kind():
+                worker = Session(row, asyncio.Event())
+                try:
+                    self.assertEqual(worker._attachment_state_dir(), worker.directory)
+                    if isinstance(worker.adapter, (claude.ClaudeSession, openai_local.OpenAILocalSession)):
+                        self.assertEqual(worker.adapter.attachments_dir, hdir / "attachments")
+
+                    # Flip workspace from synced -> local on restart_provider()
+                    for s in self.definition["sessions"]:
+                        if s["handle"] == handle:
+                            s["workspace"] = str(local_ws)
+                    self.save_config()
+                    await worker.restart_provider()
+                    self.assertIsNone(worker._attachment_state_dir())
+                    if isinstance(worker.adapter, (claude.ClaudeSession, openai_local.OpenAILocalSession)):
+                        self.assertIsNone(worker.adapter.attachments_dir)
+
+                    # Flip workspace from local -> synced on restart_provider()
+                    for s in self.definition["sessions"]:
+                        if s["handle"] == handle:
+                            s["workspace"] = str(dropbox_ws)
+                    self.save_config()
+                    await worker.restart_provider()
+                    self.assertEqual(worker._attachment_state_dir(), worker.directory)
+                    if isinstance(worker.adapter, (claude.ClaudeSession, openai_local.OpenAILocalSession)):
+                        self.assertEqual(worker.adapter.attachments_dir, hdir / "attachments")
+                finally:
+                    if worker._owns_heartbeat_executor and worker._heartbeat_executor is not None:
+                        worker._heartbeat_executor.shutdown(wait=False)
+            asyncio.run(check_kind())
+
+        # probe.exercise forwards attachments_dir to Claude/OpenAILocal when configured workspace is synced.
+        seen_probe_att = []
+
+        class _StubAdapter:
+            def __init__(self, *args, attachments_dir=None, **kwargs):
+                seen_probe_att.append(attachments_dir)
+                self.probe_observer = None
+                self.version = "stub"
+
+            async def open(self, *args, **kwargs):
+                return "stub-sid"
+
+            async def close(self):
+                return None
+
+        for target_cls, row_key in ((claude.ClaudeSession, "claude-s"), (openai_local.OpenAILocalSession, "openai_local-s")):
+            seen_probe_att.clear()
+            target_patch = (
+                patch.object(claude, "ClaudeSession", _StubAdapter)
+                if target_cls is claude.ClaudeSession
+                else patch.object(openai_local, "OpenAILocalSession", _StubAdapter)
+            )
+            mod_patch = (
+                patch.multiple(claude, validate_profile_settings=lambda *a, **k: None,
+                               check_managed_settings=lambda *a, **k: None,
+                               verify_claude_auth=lambda *a, **k: None)
+                if target_cls is claude.ClaudeSession
+                else patch.object(probe, "capabilities", return_value=probe.capabilities(rows[row_key]))
+            )
+            with target_patch, mod_patch, patch.object(session_mod, "adapter_class", return_value=_StubAdapter):
+                try:
+                    with redirect_stdout(StringIO()):
+                        asyncio.run(probe.exercise(self.state, dict(rows[row_key], workspace=dropbox_ws), timeout=2))
+                except Exception:
+                    pass
+                self.assertEqual(len(seen_probe_att), 1)
+                self.assertIsNotNone(seen_probe_att[0])
+                self.assertEqual(Path(seen_probe_att[0]).name, "attachments")
+
+                seen_probe_att.clear()
+                try:
+                    with redirect_stdout(StringIO()):
+                        asyncio.run(probe.exercise(self.state, dict(rows[row_key], workspace=local_ws), timeout=2))
+                except Exception:
+                    pass
+                self.assertEqual(seen_probe_att, [None])
 
 
 class Loopback(Isolated, fixture.ServerCase):
@@ -2495,6 +2652,94 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertFalse(any(r.get("method") == "session/cancel" for r in rows))
         self.assertEqual(store.ledger_get(self.h, slow["id"])["state"], "acked")
         self.assertEqual(list(attachments.directory(self.workspace, self.h, slow["id"]).iterdir()), [])
+
+    def test_synced_workspace_stages_attachments_in_state_dir(self):
+        payload = b"\x89PNG\r\n\x1a\n" + b"synced-attachment-bytes"
+        status, up1 = self.owner_client.call("POST", "/api/v1/attachments", payload,
+            {"Content-Type": "application/octet-stream", "X-Filename": "shot.png"})
+        self.assertEqual(status, 200, up1)
+        status2, up2 = self.owner_client.call("POST", "/api/v1/attachments", payload,
+            {"Content-Type": "application/octet-stream", "X-Filename": "shot-local.png"})
+        self.assertEqual(status2, 200, up2)
+        att, att2 = up1["attachment"], up2["attachment"]
+
+        async def run_turn(body, att_id):
+            worker = self.session()
+            task = asyncio.create_task(worker.run())
+            try:
+                await asyncio.to_thread(
+                    self.wait_for,
+                    lambda: (store.read_json(self.state / "sessions" / self.h / "status.json") or {}).get("phase") == "idle",
+                )
+                st_m, sent = self.owner_client.call(
+                    "POST", "/api/v1/messages",
+                    {"to": self.h, "body": body, "attachment_ids": [att_id]},
+                )
+                self.assertEqual(st_m, 200, sent)
+                self.assertEqual(
+                    await asyncio.to_thread(self.wait_for, lambda: self.answers(sent["message"])),
+                    ["hello world"],
+                )
+                return sent["message"]
+            finally:
+                worker.stop.set()
+                worker.cancel_wakeup.set()
+                await asyncio.wait_for(task, timeout=15)
+
+        # 1. Cloud-synced git checkout: prune only state_dir, skip .lyra/ and .git/info/exclude, deliver absolute path
+        synced_ws = self.root / "Dropbox" / "hub"
+        synced_ws.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(synced_ws)], check=True)
+        session_dir = self.state / "sessions" / self.h
+        expired_dir = config.private_directory(session_dir / "attachments" / "77")
+        expired_file = expired_dir / "5.png"
+        expired_file.write_bytes(b"expired")
+        old_ts = time.time() - attachments.MAX_AGE - 60
+        os.utime(expired_file, (old_ts, old_ts))
+
+        sibling_file = config.private_directory(self.state / "sessions" / "other-agent" / "attachments" / "9") / "1.txt"
+        sibling_file.write_bytes(b"sibling")
+
+        self.definition["workspaces"].append(str(synced_ws))
+        self.definition["sessions"][0]["workspace"] = str(synced_ws)
+        self.save_config()
+
+        sent_sync = asyncio.run(run_turn("check synced attachment", att["id"]))
+        sync_mid = sent_sync["id"]
+        self.assertFalse(expired_file.exists())
+        self.assertFalse(expired_dir.exists())
+        self.assertTrue(sibling_file.exists())
+        self.assertFalse((synced_ws / ".lyra").exists())
+        exclude_synced = synced_ws / ".git" / "info" / "exclude"
+        if exclude_synced.exists():
+            self.assertNotIn(b".lyra/", exclude_synced.read_bytes())
+
+        stored = attachments.directory(synced_ws, self.h, sync_mid, state_dir=session_dir) / f"{att['id']}.png"
+        self.assertTrue(stored.exists())
+        self.assertEqual(stored.read_bytes(), payload)
+        self.assertFalse(stored.is_relative_to(synced_ws))
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(stored.parent.lstat().st_mode), 0o700)
+
+        rows = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()]
+        prompts = [r["params"]["prompt"][0]["text"] for r in rows if r.get("method") == "session/prompt"]
+        self.assertIn(str(stored.resolve()), prompts[-1])
+
+        # 2. Non-synced local git checkout keeps <workspace>/.lyra/attachments/<handle>/<mid>/ unchanged
+        subprocess.run(["git", "init", "-q", str(self.workspace)], check=True)
+        self.definition["sessions"][0]["workspace"] = str(self.workspace)
+        self.save_config()
+
+        sent_local = asyncio.run(run_turn("check local attachment", att2["id"]))
+        local_mid = sent_local["id"]
+        rel_expected = f".lyra/attachments/{self.h}/{local_mid}/{att2['id']}.png"
+        local_stored = self.workspace / rel_expected
+        self.assertTrue(local_stored.exists())
+        self.assertEqual(local_stored.read_bytes(), payload)
+        self.assertIn(b".lyra/", (self.workspace / ".git" / "info" / "exclude").read_bytes().splitlines())
+        rows2 = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()]
+        prompts2 = [r["params"]["prompt"][0]["text"] for r in rows2 if r.get("method") == "session/prompt"]
+        self.assertIn(rel_expected, prompts2[-1])
 
     def test_legacy_introduction_upgrades_once_on_load(self):
         self.check_introduction_upgrade({})

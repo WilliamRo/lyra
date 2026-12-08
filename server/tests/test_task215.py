@@ -631,6 +631,408 @@ class Task215Tests(ServerCase):
     self.assertIsNone(w_idle['now'])
     self.assertIsNone(w_idle['external_work'])
 
+  def test_out_of_order_reply_to_older_message_preserves_newer_progress_and_steer(self):
+    owner = self.owner()
+    worker = self.agent(owner, 't228srv')
+    self.checkin(worker, modes=['queue', 'jump', 'steer'], capabilities={'steer': True}, status={'busy': False})
+    m_old = self.api(owner, 'POST', 'messages', {'to': worker.pid, 'body': 'older task'})['message']['id']
+    cl_old = self.api(worker, 'POST', 'deliveries/claim?wait=0')
+    self.api(worker, 'POST', f"deliveries/{cl_old['lease_id']}/delivered")
+    self.api(worker, 'PUT', f'messages/{m_old}/progress', {
+      'phase': 'working',
+      'summary': 'Old turn working',
+    })
+    self.checkin(worker, modes=['queue', 'jump', 'steer'], capabilities={'steer': True},
+                 active_message_id=m_old, status={'busy': True})
+
+    st = self.api(owner, 'POST', f'admin/principals/{worker.pid}/steer', {'body': 'newer break-in'})
+    m_new = st['message']['id']
+    rid = st['steer']['request_id']
+    self.api(worker, 'POST', 'me/steer/ack', {'request_id': rid, 'status': 'interrupting'})
+    self.api(worker, 'PUT', f'messages/{m_old}/progress', {'phase': 'done'})
+    cl_new = self.api(worker, 'POST', 'deliveries/claim?wait=0')
+    self.assertEqual(cl_new['message']['id'], m_new)
+    self.api(worker, 'POST', f"deliveries/{cl_new['lease_id']}/delivered")
+    self.api(worker, 'PUT', f'messages/{m_new}/progress', {
+      'phase': 'working',
+      'summary': 'Break in',
+      'bullets': [{'state': 'active', 'text': 'Break in'}],
+      'owner_progress': {
+        'summary': 'Break in',
+        'bullets': [{'state': 'active', 'text': f'Break in — Owner (#{m_new})'}],
+      },
+    })
+    self.checkin(worker, modes=['queue', 'jump', 'steer'], capabilities={'steer': True},
+                 active_message_id=m_new, status={'busy': True})
+
+    # An out-of-order reply targeting m_old (< m_new) MUST NOT wipe m_new's progress, owner_work_detail, or running steer!
+    self.clock.advance(1)
+    self.api(worker, 'POST', f'messages/{m_old}/reply', {'body': 'late reply to older turn'})
+    conv_id = self.app.db.one('SELECT conversation_id FROM messages WHERE id=?', (m_new,))['conversation_id']
+    msgs = {m['id']: m for m in self.api(owner, 'GET', f'conversations/{conv_id}/messages')['messages']}
+    self.assertEqual(msgs[m_new]['progress']['summary'], 'Break in')
+    st_row = self.app.db.one('SELECT status FROM agent_steer WHERE message_id=?', (m_new,))
+    self.assertEqual(st_row['status'], 'running')
+    owd = self.app.db.one('SELECT owner_progress_message_id, owner_progress_summary FROM owner_work_detail WHERE principal_id=?',
+                          (worker.pid,))
+    self.assertEqual(owd['owner_progress_message_id'], m_new)
+    self.assertEqual(owd['owner_progress_summary'], 'Break in')
+    work = self.api(owner, 'GET', f'admin/principals/{worker.pid}/work')
+    self.assertEqual(work['now']['message_id'], m_new)
+
+    # Clear active_message_id mismatch and test Fallback active-work lookup when message_progress row is still 'thinking'.
+    self.checkin(worker, modes=['queue', 'jump', 'steer'], capabilities={'steer': True}, status={'busy': True})
+    work_fallback = self.api(owner, 'GET', f'admin/principals/{worker.pid}/work')
+    self.assertEqual(work_fallback['now']['message_id'], m_new)
+
+    # Replying to m_new itself closes m_new cleanly.
+    self.api(worker, 'POST', f'messages/{m_new}/reply', {'body': 'done break-in'})
+    msgs_after = {m['id']: m for m in self.api(owner, 'GET', f'conversations/{conv_id}/messages')['messages']}
+    self.assertIsNone(msgs_after[m_new]['progress'])
+    self.assertEqual(self.app.db.one('SELECT status FROM agent_steer WHERE message_id=?', (m_new,))['status'], 'applied')
+
+  def test_break_in_transition_bypasses_progress_throttle_for_sse_subscribers(self):
+    owner = self.owner()
+    worker = self.agent(owner, 't228thr')
+    pr = self.api(owner, 'POST', 'projects', {'name': 'ThrottleProj', 'member_ids': [worker.pid]})['project']
+    task = self.api(owner, 'POST', f"projects/{pr['id']}/tasks",
+                    {'title': 'ThrottleTask', 'assignee_ids': [worker.pid]})['task']
+    code = self.api(owner, 'POST', 'admin/guests/invites', {'label': 'G', 'task_ids': [task['id']]})['code']
+    guest = Client(self.base)
+    self.api(guest, 'POST', 'auth/guest/signup', {'code': code, 'username': 'thr_guest', 'password': PASSWORD})
+
+    self.checkin(worker, modes=['queue', 'steer'], capabilities={'steer': True}, status={'busy': False})
+    before_ev = self.app.events.latest_id()
+
+    # 1. Owner private DM (message_progress branch): inside 2s window, Break in emits and repeated Break in throttles.
+    m_dm = self.api(owner, 'POST', 'messages', {'to': worker.pid, 'body': 'dm job'})['message']['id']
+    c_dm = self.claim(worker, wait=0)
+    self.api(worker, 'POST', f"deliveries/{c_dm['lease_id']}/delivered")
+    self.api(worker, 'PUT', f'messages/{m_dm}/progress', {'phase': 'working', 'summary': 'Running tool'})
+    self.clock.advance(0.2)
+    self.api(worker, 'PUT', f'messages/{m_dm}/progress', {'phase': 'working', 'summary': 'Break in'})
+    self.clock.advance(0.1)
+    self.api(worker, 'PUT', f'messages/{m_dm}/progress', {'phase': 'working', 'summary': 'Break in'})
+    self.clock.advance(0.1)
+    self.api(worker, 'PUT', f'messages/{m_dm}/progress', {'phase': 'done'})
+
+    # 2. Private non-guest group/task (delivery_progress branch, visibility='private'): Break in bypasses 2s throttle!
+    pr_priv = self.api(owner, 'POST', 'projects', {'name': 'ThrottlePrivProj', 'member_ids': [worker.pid]})['project']
+    task_priv = self.api(owner, 'POST', f"projects/{pr_priv['id']}/tasks",
+                         {'title': 'ThrottlePrivTask', 'assignee_ids': [worker.pid]})['task']
+    m_grp_priv = self.api(owner, 'POST', f"conversations/{task_priv['conversation_id']}/messages",
+                          {'body': '@t228thr priv group job'})['message']['id']
+    c_grp_priv = self.claim(worker, wait=0)
+    self.api(worker, 'POST', f"deliveries/{c_grp_priv['lease_id']}/delivered")
+    self.api(worker, 'PUT', f'messages/{m_grp_priv}/progress', {'phase': 'working', 'summary': 'Running tool'})
+    self.clock.advance(0.2)
+    self.api(worker, 'PUT', f'messages/{m_grp_priv}/progress', {'phase': 'working', 'summary': 'Break in'})
+    self.clock.advance(0.1)
+    self.api(worker, 'PUT', f'messages/{m_grp_priv}/progress', {'phase': 'working', 'summary': 'Break in'})
+    self.clock.advance(0.1)
+    self.api(worker, 'PUT', f'messages/{m_grp_priv}/progress', {'phase': 'done'})
+
+    # 3. Shared guest task (delivery_progress branch): coarse_progress maps working -> 'Working', so Break in never leaks.
+    m_grp = self.api(guest, 'POST', f"conversations/{task['conversation_id']}/messages",
+                     {'body': '@t228thr group job'})['message']['id']
+    c_grp = self.claim(worker, wait=0)
+    self.api(worker, 'POST', f"deliveries/{c_grp['lease_id']}/delivered")
+    self.api(worker, 'PUT', f'messages/{m_grp}/progress', {'phase': 'working', 'summary': 'Running tool'})
+    self.clock.advance(0.2)
+    self.api(worker, 'PUT', f'messages/{m_grp}/progress', {'phase': 'working', 'summary': 'Break in'})
+    self.clock.advance(0.1)
+    self.api(worker, 'PUT', f'messages/{m_grp}/progress', {'phase': 'done'})
+
+    # Live SSE replay stream delivers exact DM & private group order without dropping Break in, and zero Break in in coarse/group stream.
+    seen_dm = []
+    seen_grp_priv = []
+    seen_grp = []
+    with owner.opener.open(self.base + f'/api/v1/events?last={before_ev}&resume=2', timeout=5) as stream:
+      cur_event = None
+      for _ in range(160):
+        line = stream.readline()
+        if not line:
+          break
+        text = line.decode('utf-8', 'replace').strip()
+        if text.startswith('event:'):
+          cur_event = text[6:].strip()
+          if cur_event == 'replay_end':
+            break
+        elif text.startswith('data:'):
+          payload = json.loads(text[5:])
+          if payload.get('message_id') == m_dm and 'phase' in payload:
+            seen_dm.append((payload.get('phase'), payload.get('summary')))
+          elif payload.get('message_id') == m_grp_priv and 'phase' in payload:
+            seen_grp_priv.append((payload.get('phase'), payload.get('summary')))
+          elif payload.get('message_id') == m_grp and 'phase' in payload:
+            seen_grp.append((payload.get('phase'), payload.get('summary')))
+
+    self.assertEqual(seen_dm, [('thinking', None), ('working', 'Running tool'), ('working', 'Break in'), ('done', None)])
+    self.assertEqual(seen_grp_priv, [('thinking', None), ('working', 'Running tool'), ('working', 'Break in'), ('done', None)])
+    self.assertEqual(seen_grp, [('thinking', None), ('working', 'Working'), ('done', 'Done')])
+
+  def test_early_out_of_order_reply_before_ack_preserves_initial_thinking(self):
+    owner = self.owner()
+    worker = self.agent(owner, 't228early')
+    self.checkin(worker, modes=['queue', 'steer'], capabilities={'steer': True}, status={'busy': False})
+
+    m_old = self.api(owner, 'POST', 'messages', {'to': worker.pid, 'body': 'first dm task'})['message']['id']
+    cl_old = self.claim(worker, wait=0)
+    self.api(worker, 'POST', f"deliveries/{cl_old['lease_id']}/delivered")
+    self.checkin(worker, modes=['queue', 'steer'], capabilities={'steer': True},
+                 active_message_id=m_old, status={'busy': True})
+
+    # New steer message is enqueued BEFORE the old turn posts its reply.
+    self.clock.advance(1)
+    st_new = self.api(owner, 'POST', f'admin/principals/{worker.pid}/steer', {'body': 'new break-in dm'})
+    m_new = st_new['message']['id']
+    conv_id = st_new['message']['conversation_id']
+
+    # Old turn posts explicit reply targeting m_old BEFORE m_new is claimed or acked.
+    self.clock.advance(1)
+    r_old = self.api(worker, 'POST', f'messages/{m_old}/reply', {'body': 'old reply finished early'})['message']
+
+    # Now worker claims and acks m_new -> m_new MUST start in 'thinking', and timeline must not count r_old!
+    cl_new = self.claim(worker, wait=0)
+    self.assertEqual(cl_new['message']['id'], m_new)
+    self.api(worker, 'POST', f"deliveries/{cl_new['lease_id']}/delivered")
+    msgs = {m['id']: m for m in self.api(owner, 'GET', f'conversations/{conv_id}/messages')['messages']}
+    self.assertIsNotNone(msgs[m_new]['progress'])
+    self.assertEqual(msgs[m_new]['progress']['phase'], 'thinking')
+    tl = self.api(owner, 'GET', f'messages/{m_new}/lifecycle')
+    self.assertEqual(tl['progress_phase'], 'thinking')
+    self.assertIsNone(tl['reply_message_id'])
+
+    # By contrast, an unthreaded (reply_to_id=None) Owner DM message after m_plain before ack still counts as answering it.
+    self.clock.advance(1)
+    self.api(worker, 'POST', f'messages/{m_new}/reply', {'body': 'handled new break-in'})
+    m_plain = self.api(owner, 'POST', 'messages', {'to': worker.pid, 'body': 'plain owner ask'})['message']['id']
+    self.clock.advance(1)
+    self.api(worker, 'POST', f'conversations/{conv_id}/messages', {'body': 'unthreaded answer'})
+    cl_plain = self.claim(worker, wait=0)
+    self.assertEqual(cl_plain['message']['id'], m_plain)
+    self.api(worker, 'POST', f"deliveries/{cl_plain['lease_id']}/delivered")
+    msgs_after = {m['id']: m for m in self.api(owner, 'GET', f'conversations/{conv_id}/messages')['messages']}
+    self.assertIsNone(msgs_after[m_plain]['progress'])
+    self.assertNotEqual(r_old['id'], m_new)
+
+  def test_delayed_old_break_in_preserves_newer_owner_work_detail_and_inspector(self):
+    owner = self.owner()
+    worker = self.agent(owner, 't228det')
+    pr = self.api(owner, 'POST', 'projects', {'name': 'DetailGuardProj', 'member_ids': [worker.pid]})['project']
+    task = self.api(owner, 'POST', f"projects/{pr['id']}/tasks",
+                    {'title': 'DetailGuardTask', 'assignee_ids': [worker.pid]})['task']
+    code = self.api(owner, 'POST', 'admin/guests/invites', {'label': 'G', 'task_ids': [task['id']]})['code']
+    guest = Client(self.base)
+    self.api(guest, 'POST', 'auth/guest/signup', {'code': code, 'username': 't228det_guest', 'password': PASSWORD})
+
+    self.checkin(worker, modes=['queue', 'jump', 'steer'], capabilities={'steer': True}, status={'busy': False})
+
+    def drain_events(cursor):
+      out = {}
+      with owner.opener.open(self.base + f'/api/v1/events?last={cursor}&resume=2', timeout=5) as stream:
+        for _ in range(200):
+          line = stream.readline()
+          if not line:
+            break
+          text = line.decode('utf-8', 'replace').strip()
+          if text.startswith('event:') and text[6:].strip() == 'replay_end':
+            break
+          if text.startswith('data:'):
+            payload = json.loads(text[5:])
+            if 'phase' in payload and 'message_id' in payload:
+              out.setdefault(payload['message_id'], []).append((payload.get('phase'), payload.get('summary')))
+      return out
+
+    # 1. Private DM: m_new is active and reported detail; 1.5s later, delayed m_old Break in
+    #    emits its own SSE event WITHOUT shifting /work away from m_new or clearing owner_work_detail.
+    before_dm = self.app.events.latest_id()
+    m_old = self.api(owner, 'POST', 'messages', {'to': worker.pid, 'body': 'slow dm turn'})['message']['id']
+    c_old = self.claim(worker, wait=0)
+    self.api(worker, 'POST', f"deliveries/{c_old['lease_id']}/delivered")
+    self.api(worker, 'PUT', f'messages/{m_old}/progress', {
+      'phase': 'working',
+      'summary': 'Running old tool',
+      'owner_progress': {'summary': 'Running old tool', 'bullets': [{'state': 'active', 'text': 'old step'}]},
+    })
+    self.checkin(worker, modes=['queue', 'jump', 'steer'], capabilities={'steer': True},
+                 active_message_id=m_old, status={'busy': True})
+
+    st = self.api(owner, 'POST', f'admin/principals/{worker.pid}/steer', {'body': 'new dm break-in'})
+    self.assertTrue(st['steer']['did_interrupt'])
+    m_new = st['message']['id']
+    self.api(worker, 'POST', 'me/steer/ack', {'request_id': st['steer']['request_id'], 'status': 'interrupting'})
+    c_new = self.claim(worker, wait=0)
+    self.assertEqual(c_new['message']['id'], m_new)
+    self.api(worker, 'POST', f"deliveries/{c_new['lease_id']}/delivered")
+    self.checkin(worker, modes=['queue', 'jump', 'steer'], capabilities={'steer': True},
+                 active_message_id=m_new, status={'busy': True})
+    self.api(worker, 'PUT', f'messages/{m_new}/progress', {
+      'phase': 'working',
+      'summary': 'New DM detail',
+      'bullets': [{'state': 'active', 'text': 'New DM step'}],
+      'owner_progress': {'summary': 'New DM detail', 'bullets': [{'state': 'active', 'text': 'New DM step'}]},
+    })
+
+    # Delayed Break in from m_old arrives 1.5s AFTER m_new reported progress.
+    self.clock.advance(1.5)
+    bi_old = self.api(worker, 'PUT', f'messages/{m_old}/progress', {
+      'phase': 'working',
+      'summary': 'Break in',
+      'unless_done': True,
+      'owner_progress': {'summary': 'Break in', 'bullets': [{'state': 'active', 'text': 'Break in old'}]},
+    })
+    self.assertEqual((bi_old.get('progress') or {}).get('summary'), 'Break in')
+    work_mid = self.api(owner, 'GET', f'admin/principals/{worker.pid}/work')
+    self.assertEqual(work_mid['now']['message_id'], m_new)
+    self.assertEqual((work_mid['now']['owner_progress'] or {}).get('summary'), 'New DM detail')
+
+    self.clock.advance(0.1)
+    self.api(worker, 'PUT', f'messages/{m_old}/progress', {'phase': 'done'})
+    work_after_done = self.api(owner, 'GET', f'admin/principals/{worker.pid}/work')
+    self.assertEqual(work_after_done['now']['message_id'], m_new)
+    self.assertEqual((work_after_done['now']['owner_progress'] or {}).get('summary'), 'New DM detail')
+    self.assertEqual(drain_events(before_dm).get(m_old),
+                     [('thinking', None), ('working', 'Running old tool'), ('working', 'Break in'), ('done', None)])
+
+    # Fast new-turn reply in same conversation cleanly closes superseded m_old (Consul #13983/#13991).
+    m_old_fast = self.api(owner, 'POST', 'messages', {'to': worker.pid, 'body': 'fast close old'})['message']['id']
+    # Finish m_new first so m_old_fast can run, then interrupt m_old_fast with m_new_fast.
+    self.api(worker, 'POST', f'messages/{m_new}/reply', {'body': 'dm new done'})
+    cf_old = self.claim(worker, wait=0)
+    self.assertEqual(cf_old['message']['id'], m_old_fast)
+    self.api(worker, 'POST', f"deliveries/{cf_old['lease_id']}/delivered")
+    self.api(worker, 'PUT', f'messages/{m_old_fast}/progress', {'phase': 'working', 'summary': 'Working fast old'})
+    self.checkin(worker, modes=['queue', 'jump', 'steer'], capabilities={'steer': True},
+                 active_message_id=m_old_fast, status={'busy': True})
+    st_fast = self.api(owner, 'POST', f'admin/principals/{worker.pid}/steer', {'body': 'fast reply supersedes'})
+    m_new_fast = st_fast['message']['id']
+    cf_new = self.claim(worker, wait=0)
+    self.assertEqual(cf_new['message']['id'], m_new_fast)
+    self.api(worker, 'POST', f"deliveries/{cf_new['lease_id']}/delivered")
+    self.checkin(worker, modes=['queue', 'jump', 'steer'], capabilities={'steer': True},
+                 active_message_id=m_new_fast, status={'busy': True})
+    self.api(worker, 'POST', f'messages/{m_new_fast}/reply', {'body': 'fast reply closes old'})
+    self.assertIsNone(self.app.message_view(m_old_fast)['progress'])
+
+    # 2. Priority inversion (#13990 P2-b): guest message m_guest queued earlier (smaller ID),
+    #    jumped ahead by m_jump + interrupted by m_steer (> m_guest), then worker picks up m_guest.
+    #    Delayed Break in from higher-ID m_jump must NEVER overwrite m_guest's active /work or owner_progress!
+    self.clock.advance(2)
+    self.checkin(worker, modes=['queue', 'jump', 'steer'], capabilities={'steer': True}, status={'busy': False})
+    m_guest = self.api(guest, 'POST', f"conversations/{task['conversation_id']}/messages",
+                       {'body': '@t228det queued guest task'})['message']['id']
+    m_jump = self.api(owner, 'POST', f"conversations/{task['conversation_id']}/messages",
+                      {'body': '@t228det urgent jump task', 'mode': 'jump'})['message']['id']
+    self.assertLess(m_guest, m_jump)
+
+    cj = self.claim(worker, wait=0)
+    self.assertEqual(cj['message']['id'], m_jump)
+    self.api(worker, 'POST', f"deliveries/{cj['lease_id']}/delivered")
+    self.api(worker, 'PUT', f'messages/{m_jump}/progress', {
+      'phase': 'working',
+      'summary': 'Working jump',
+      'owner_progress': {'summary': 'Working jump', 'bullets': [{'state': 'active', 'text': 'jump step'}]},
+    })
+    self.checkin(worker, modes=['queue', 'jump', 'steer'], capabilities={'steer': True},
+                 active_message_id=m_jump, status={'busy': True})
+
+    stg = self.api(owner, 'POST', f"conversations/{task['conversation_id']}/messages",
+                   {'body': '@t228det urgent steer over jump', 'mode': 'steer'})
+    self.assertTrue(stg['message']['steer_interrupted'])
+    m_steer = stg['message']['id']
+    self.assertGreater(m_steer, m_jump)
+    stg_row = self.app.db.one('SELECT request_id FROM agent_steer WHERE message_id=?', (m_steer,))
+    self.api(worker, 'POST', 'me/steer/ack', {'request_id': stg_row['request_id'], 'status': 'interrupting'})
+    cs = self.claim(worker, wait=0)
+    self.assertEqual(cs['message']['id'], m_steer)
+    self.api(worker, 'POST', f"deliveries/{cs['lease_id']}/delivered")
+    self.checkin(worker, modes=['queue', 'jump', 'steer'], capabilities={'steer': True},
+                 active_message_id=m_steer, status={'busy': True})
+    self.api(worker, 'POST', f'messages/{m_steer}/reply', {'body': 'steer handled'})
+
+    # Now worker pulls older queued guest message (m_guest < m_jump), even before m_jump settles Break in -> done!
+    cg = self.claim(worker, wait=0)
+    self.assertEqual(cg['message']['id'], m_guest)
+    self.api(worker, 'POST', f"deliveries/{cg['lease_id']}/delivered")
+    self.checkin(worker, modes=['queue', 'jump', 'steer'], capabilities={'steer': True},
+                 active_message_id=m_guest, status={'busy': True})
+    before_g_ev = self.app.events.latest_id()
+    self.api(worker, 'PUT', f'messages/{m_guest}/progress', {
+      'phase': 'working',
+      'summary': 'Inspecting guest task secret',
+      'bullets': [{'tag': 'read', 'state': 'active', 'text': 'Read /secret/guest_plan.md'}],
+    })
+
+    # Delayed Break in from higher-ID m_jump arrives 1.5s AFTER smaller-ID m_guest!
+    self.clock.advance(1.5)
+    self.api(worker, 'PUT', f'messages/{m_jump}/progress', {
+      'phase': 'working',
+      'summary': 'Break in',
+      'unless_done': True,
+      'owner_progress': {'summary': 'Break in', 'bullets': [{'state': 'active', 'text': 'Break in stale jump'}]},
+    })
+    w_guest_bi = self.api(owner, 'GET', f'admin/principals/{worker.pid}/work')
+    self.assertEqual(w_guest_bi['now']['message_id'], m_guest)
+    self.assertEqual(w_guest_bi['now']['progress']['summary'], 'Working')
+    self.assertEqual((w_guest_bi['now']['owner_progress'] or {}).get('summary'), 'Inspecting guest task secret')
+
+    self.clock.advance(0.1)
+    self.api(worker, 'PUT', f'messages/{m_jump}/progress', {'phase': 'done'})
+    w_guest_done = self.api(owner, 'GET', f'admin/principals/{worker.pid}/work')
+    self.assertEqual(w_guest_done['now']['message_id'], m_guest)
+    self.assertEqual(w_guest_done['now']['progress']['summary'], 'Working')
+    self.assertEqual((w_guest_done['now']['owner_progress'] or {}).get('summary'), 'Inspecting guest task secret')
+
+    # Guest isolation remains intact: never leaks Owner detail or internal Break in label.
+    self.assertNotIn('Inspecting guest task secret', json.dumps(self.api(guest, 'GET', f"conversations/{task['conversation_id']}/messages")))
+    self.assertNotIn('Inspecting guest task secret', json.dumps(self.api(guest, 'GET', 'board')))
+    g_evs = [e for e in self.app.events.since(before_g_ev) if e.get('message_id') in (m_guest, m_jump)]
+    self.assertNotIn('Inspecting guest task secret', json.dumps(g_evs))
+
+    self.api(worker, 'POST', f'messages/{m_guest}/reply', {'body': 'guest check done'})
+
+    # 3. Active m_new before its first owner_progress (NULL) + active_message_id NULL monotonic fallback.
+    self.clock.advance(2)
+    m_pre_old = self.api(owner, 'POST', 'messages', {'to': worker.pid, 'body': 'pre old'})['message']['id']
+    cp_old = self.claim(worker, wait=0)
+    self.api(worker, 'POST', f"deliveries/{cp_old['lease_id']}/delivered")
+    self.api(worker, 'PUT', f'messages/{m_pre_old}/progress', {'phase': 'working', 'summary': 'Old pre'})
+    self.checkin(worker, modes=['queue', 'jump', 'steer'], capabilities={'steer': True},
+                 active_message_id=m_pre_old, status={'busy': True})
+    st_pre = self.api(owner, 'POST', f'admin/principals/{worker.pid}/steer', {'body': 'pre new'})
+    m_pre_new = st_pre['message']['id']
+    cp_new = self.claim(worker, wait=0)
+    self.api(worker, 'POST', f"deliveries/{cp_new['lease_id']}/delivered")
+    self.checkin(worker, modes=['queue', 'jump', 'steer'], capabilities={'steer': True},
+                 active_message_id=m_pre_new, status={'busy': True})
+    # m_pre_new has checked in as active_message_id before sending any working progress; delayed m_pre_old Break in is ignored.
+    self.api(worker, 'PUT', f'messages/{m_pre_old}/progress', {
+      'phase': 'working', 'summary': 'Break in', 'unless_done': True,
+      'owner_progress': {'summary': 'Break in', 'bullets': [{'state': 'active', 'text': 'Stale old'}]},
+    })
+    owd_pre = self.app.db.one('SELECT active_message_id, owner_progress_message_id FROM owner_work_detail WHERE principal_id=?',
+                              (worker.pid,))
+    self.assertEqual((owd_pre['active_message_id'], owd_pre['owner_progress_message_id']), (m_pre_new, None))
+
+    # Clear active_message_id -> fallback preserves monotonic owner_progress_message_id.
+    self.api(worker, 'PUT', f'messages/{m_pre_new}/progress', {
+      'phase': 'working', 'summary': 'New active detail',
+      'owner_progress': {'summary': 'New active detail', 'bullets': [{'state': 'active', 'text': 'New step'}]},
+    })
+    self.checkin(worker, modes=['queue', 'jump', 'steer'], capabilities={'steer': True}, status={'busy': True})
+    self.clock.advance(1.5)
+    self.api(worker, 'PUT', f'messages/{m_pre_old}/progress', {
+      'phase': 'working', 'summary': 'Break in', 'unless_done': True,
+      'owner_progress': {'summary': 'Break in', 'bullets': [{'state': 'active', 'text': 'Stale old 2'}]},
+    })
+    owd_fallback = self.app.db.one('SELECT owner_progress_message_id, owner_progress_summary FROM owner_work_detail WHERE principal_id=?',
+                                   (worker.pid,))
+    self.assertEqual((owd_fallback['owner_progress_message_id'], owd_fallback['owner_progress_summary']),
+                     (m_pre_new, 'New active detail'))
+    self.api(worker, 'PUT', f'messages/{m_pre_old}/progress', {'phase': 'done'})
+    self.api(worker, 'POST', f'messages/{m_pre_new}/reply', {'body': 'done pre'})
+
 
 if __name__ == '__main__':
   unittest.main()

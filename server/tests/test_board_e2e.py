@@ -5470,12 +5470,18 @@ class WiredBoardTests(unittest.TestCase):
             })()""")
             self.assertEqual(wordmark[:3], brand[:3], 'the self-host wordmark matches the sign-in brand')
             self.assertEqual(wordmark[3], heading_size, 'the wordmark inherits the self-host heading size')
+        selfhost_text = chrome.eval("document.querySelector('.selfhost-text').textContent")
+        self.assertIn('Claude Code', selfhost_text)
+        self.assertIn('DeepSeek', selfhost_text)
         prompt = chrome.eval("document.getElementById('selfhost-prompt').textContent")
         for part in ('https://github.com/WilliamRo/lyra', 'PowerShell', 'scrypt', '/usr/bin/python3',
                      'LYRA_DATA_DIR', 'http://127.0.0.1:8740',
                      'http://127.0.0.1:8740/healthz', 'lyra-server init-admin', '--password-stdin',
                      'lyra-server reset-password', 'lyra-server check-config', 'lyra-server serve',
-                     'Senate -> Invites', 'lyra-questions', 'deploy/README.md'):
+                     'Senate -> Invites', 'API Key / Relay', 'codex.exe', 'OPENAI_API_KEY',
+                     'requires_openai_auth = false', '"compact": false',
+                     'scripts/export_claude_skill.py', '--provider deepseek --runtime claude-code --no-account --invite -',
+                     'lyra-questions', 'deploy/README.md'):
           self.assertIn(part, prompt)
         # No instance, host or path of anyone's own: only the repo URL and local loopback URLs appear.
         urls = {u.rstrip('.,)') for u in re.findall(r'https?://[^\s"]+', prompt)}
@@ -13809,10 +13815,10 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(d.console_problems(), [])
 
   def test_senate_invite_copy_connect_prompt_and_mobile(self):
-    # Task #150: Senate -> Invites result card shows 2-way Legatus / Local Qwen toggle (with arrow-key
-    # radiogroup support), prefilled connect prompt matching docs/QUICK_CONNECT.md, Copy connect prompt +
-    # Copy code via copyText, and crisp mobile (< 640px) button heights & layout.
-    d = Chrome().open_page(1280, 860, mobile=False)
+    # Task #150 / #232: Senate -> Invites result card shows 3-way Legatus / Local Model / API Key & Relay
+    # toggle (with arrow-key radiogroup support, single-row layout at 1440px and 390px), prefilled connect
+    # prompts matching docs/QUICK_CONNECT.md, Copy connect prompt + Copy code via copyText, and crisp mobile heights.
+    d = Chrome().open_page(1440, 900, mobile=False)
     self.addCleanup(d.close)
     qa_shots._start(d, self.proxy.base)
     d.wait_for("document.querySelector('.topbar .brand').dataset.live === 'on'")
@@ -13828,27 +13834,42 @@ class WiredBoardTests(unittest.TestCase):
 
     initial = d.eval("""(() => {
       const box = $('invite-code');
-      const radios = Array.from(box.querySelectorAll('.invite-mode [role="radio"]'));
+      const toggle = box.querySelector('.invite-mode');
+      const radios = Array.from(toggle.querySelectorAll('[role="radio"]'));
       return {
         code: box.querySelector('code').textContent,
         origin: window.location.origin,
         prompt: box.querySelector('.connect-prompt').textContent,
-        modes: radios.map(r => ({ id: r.dataset.inviteMode, checked: r.getAttribute('aria-checked'), tabIndex: r.tabIndex })),
+        modes: radios.map(r => ({
+          id: r.dataset.inviteMode,
+          checked: r.getAttribute('aria-checked'),
+          tabIndex: r.tabIndex,
+          top: Math.round(r.getBoundingClientRect().top),
+          clipped: r.scrollWidth > r.clientWidth + 1,
+        })),
+        toggleClipped: toggle.scrollWidth > toggle.clientWidth + 1,
         buttons: Array.from(box.querySelectorAll('.invite-actions button')).map(b => b.textContent),
       };
     })()""")
     self.assertTrue(initial['code'])
     self.assertEqual(initial['buttons'], ['Copy connect prompt', 'Copy code'])
-    self.assertEqual(initial['modes'][0], {'id': 'legatus', 'checked': 'true', 'tabIndex': 0})
-    self.assertEqual(initial['modes'][1], {'id': 'local', 'checked': 'false', 'tabIndex': -1})
+    self.assertEqual([{'id': m['id'], 'checked': m['checked'], 'tabIndex': m['tabIndex']} for m in initial['modes']], [
+      {'id': 'legatus', 'checked': 'true', 'tabIndex': 0},
+      {'id': 'local', 'checked': 'false', 'tabIndex': -1},
+      {'id': 'relay', 'checked': 'false', 'tabIndex': -1},
+    ])
+    self.assertEqual(len({m['top'] for m in initial['modes']}), 1, initial['modes'])
+    self.assertFalse(initial['toggleClipped'])
+    self.assertTrue(all(not m['clipped'] for m in initial['modes']), initial['modes'])
     self.assertIn(initial['origin'], initial['prompt'])
     self.assertIn(initial['code'], initial['prompt'])
     self.assertIn('legatus.py join qwen-local --invite -', initial['prompt'])
     self.assertIn('host.codex.json', initial['prompt'])
     self.assertIn('host.agy.json', initial['prompt'])
     self.assertIn('host.acp.json', initial['prompt'])
+    self.assertIn('claude.ai', initial['prompt'])
 
-    # ArrowRight on radiogroup switches to Local Qwen / llama.cpp and moves roving focus.
+    # ArrowRight on radiogroup switches to Local Model and moves roving focus.
     d.eval("document.querySelector('#invite-code .invite-mode [aria-checked=\"true\"]').focus()")
     self.board_key(d, 'ArrowRight', 39)
     local_state = d.eval("""(() => {
@@ -13865,14 +13886,37 @@ class WiredBoardTests(unittest.TestCase):
     self.assertIn('llama.cpp', local_state['prompt'])
     self.assertIn('--metrics', local_state['prompt'])
     self.assertIn('qwen --acp', local_state['prompt'])
+    self.assertIn('host.openai-local.json', local_state['prompt'])
     self.assertIn('local_pool', local_state['prompt'])
     self.assertIn(initial['code'], local_state['prompt'])
 
-    # ArrowLeft returns to Legatus / Cloud CLI.
-    self.board_key(d, 'ArrowLeft', 37)
-    self.assertEqual(d.eval("document.querySelector('#invite-code .invite-mode [aria-checked=\"true\"]').dataset.inviteMode"), 'legatus')
+    # Second ArrowRight switches to API Key / Relay (Prompt D) and substitutes origin/handle/code cleanly.
+    self.board_key(d, 'ArrowRight', 39)
+    relay_state = d.eval("""(() => {
+      const box = $('invite-code');
+      const active = document.activeElement;
+      return {
+        activeMode: active?.dataset?.inviteMode || null,
+        checked: box.querySelector('.invite-mode [aria-checked="true"]')?.dataset?.inviteMode || null,
+        prompt: box.querySelector('.connect-prompt').textContent,
+      };
+    })()""")
+    self.assertEqual(relay_state['activeMode'], 'relay')
+    self.assertEqual(relay_state['checked'], 'relay')
+    self.assertIn(initial['origin'], relay_state['prompt'])
+    self.assertIn(initial['code'], relay_state['prompt'])
+    self.assertIn('RELAY_CODEX_API_KEY', relay_state['prompt'])
+    self.assertIn('model_provider = "<relay>"', relay_state['prompt'])
+    self.assertIn('requires_openai_auth = false', relay_state['prompt'])
+    self.assertIn('"compact": false', relay_state['prompt'])
+    self.assertIn('scripts/export_claude_skill.py', relay_state['prompt'])
+    self.assertIn('https://api.deepseek.com/anthropic', relay_state['prompt'])
+    self.assertNotIn('printf', relay_state['prompt'])
+    self.assertEqual(relay_state['prompt'].count(initial['code']), 1)
+    self.assertIn('--provider deepseek --runtime claude-code --no-account --invite -', relay_state['prompt'])
+    self.assertIn('stream qwen-local', relay_state['prompt'])
 
-    # Clicking Copy connect prompt and Copy code invokes copyText and updates status feedback.
+    # Clicking Copy connect prompt on Relay mode and Copy code invokes copyText with active prompt & code.
     d.eval("""(() => {
       window.__copied150 = [];
       window.copyText = async (t) => { window.__copied150.push(t); return true; };
@@ -13882,11 +13926,19 @@ class WiredBoardTests(unittest.TestCase):
     self.board_click(d, '#invite-code .invite-actions button.ghost')
     d.wait_for("window.__copied150.length === 2", timeout=3)
     copied = d.eval("window.__copied150")
-    self.assertIn('legatus.py join qwen-local --invite -', copied[0])
+    self.assertIn('RELAY_CODEX_API_KEY', copied[0])
+    self.assertIn('--provider deepseek --runtime claude-code --no-account --invite -', copied[0])
     self.assertEqual(copied[1], initial['code'])
+
+    # ArrowLeft moves back through Local Model -> Legatus / Cloud.
+    d.eval("document.querySelector('#invite-code .invite-mode [aria-checked=\"true\"]').focus()")
+    self.board_key(d, 'ArrowLeft', 37)
+    self.assertEqual(d.eval("document.querySelector('#invite-code .invite-mode [aria-checked=\"true\"]').dataset.inviteMode"), 'local')
+    self.board_key(d, 'ArrowLeft', 37)
+    self.assertEqual(d.eval("document.querySelector('#invite-code .invite-mode [aria-checked=\"true\"]').dataset.inviteMode"), 'legatus')
     self.assertEqual(d.console_problems(), [])
 
-    # Mobile (< 640px, 390x844): Task #139 button heights (34px actions, 30px .seg pills), zero horizontal overflow.
+    # Mobile (< 640px, 390x844): 3 single-row tabs without wrap/overflow, Task #139 button heights (34px / 30px).
     m = Chrome().open_page(390, 844, mobile=True, dpr=2)
     self.addCleanup(m.close)
     qa_shots._start(m, self.proxy.base)
@@ -13897,19 +13949,40 @@ class WiredBoardTests(unittest.TestCase):
     m.wait_for("!$('invite-code').hidden && !!$('invite-code').querySelector('.connect-prompt')")
     mob = m.eval("""(() => {
       const box = $('invite-code');
-      const segs = Array.from(box.querySelectorAll('.invite-mode .seg-btn')).map(b => Math.round(b.getBoundingClientRect().height));
+      const toggle = box.querySelector('.invite-mode');
+      const segBtns = Array.from(toggle.querySelectorAll('.seg-btn'));
+      const segs = segBtns.map(b => Math.round(b.getBoundingClientRect().height));
+      const tops = segBtns.map(b => Math.round(b.getBoundingClientRect().top));
+      const clipped = segBtns.some(b => b.scrollWidth > b.clientWidth + 1);
       const acts = Array.from(box.querySelectorAll('.invite-actions button')).map(b => Math.round(b.getBoundingClientRect().height));
       return {
-        segs, acts,
+        segs, tops, clipped, acts,
+        toggleRight: toggle.getBoundingClientRect().right,
         overflow: document.documentElement.scrollWidth > innerWidth,
         cardRight: box.getBoundingClientRect().right,
         innerWidth,
       };
     })()""")
-    self.assertEqual(mob['segs'], [30, 30])
+    self.assertEqual(mob['segs'], [30, 30, 30])
+    self.assertEqual(len(set(mob['tops'])), 1, mob['tops'])
+    self.assertFalse(mob['clipped'])
     self.assertEqual(mob['acts'], [34, 34])
     self.assertFalse(mob['overflow'])
+    self.assertLessEqual(mob['toggleRight'], mob['cardRight'] + 1)
     self.assertLessEqual(mob['cardRight'], mob['innerWidth'] + 1)
+    self.board_click(m, '#invite-code .invite-mode [data-invite-mode="relay"]')
+    mob_relay = m.eval("""(() => ({
+      checked: document.querySelector('#invite-code .invite-mode [aria-checked="true"]')?.dataset?.inviteMode || null,
+      prompt: document.querySelector('#invite-code .connect-prompt').textContent,
+      overflow: document.documentElement.scrollWidth > innerWidth,
+    }))()""")
+    self.assertEqual(mob_relay['checked'], 'relay')
+    self.assertIn('https://api.deepseek.com/anthropic', mob_relay['prompt'])
+    self.assertNotIn('printf', mob_relay['prompt'])
+    self.assertEqual(mob_relay['prompt'].count('INV-MOBILE-150'), 1)
+    self.assertIn('--provider deepseek --runtime claude-code --no-account --invite -', mob_relay['prompt'])
+    self.assertIn('INV-MOBILE-150', mob_relay['prompt'])
+    self.assertFalse(mob_relay['overflow'])
     self.assertEqual(m.console_problems(), [])
 
   def test_by_machine_multi_volume_disk_and_gpu_telemetry(self):
@@ -20947,6 +21020,332 @@ class WiredBoardTests(unittest.TestCase):
     cd.eval("showLogin(false); true")
     cd.wait_for("viewportScale() === 1 && $('zoom-hud').hidden && $('main').style.transform === ''", timeout=4)
     self.assertEqual(cd.console_problems(), [])
+
+  def test_task227_ui_micro_polish_gantt_diary_and_work_inspector(self):
+    self.require_senate()
+    owner = self.board.owner
+    claude = self.board.agents['claude']
+    seeded_diary = []
+    # Seed 8 distinct tags with clear frequency differences: ops(5) > deploy(3) > qa(2) > alpha..epsilon(1 each)
+    tag_batches = [
+      ['ops', 'deploy'], ['ops', 'deploy'], ['ops', 'deploy'], ['ops', 'qa'], ['ops', 'qa'],
+      ['alpha'], ['beta'], ['gamma'], ['delta'], ['epsilon'],
+    ]
+    proj = owner.call('POST', '/api/v1/projects', {'name': 'T227 Gantt & Diary Proj', 'pm_principal_id': claude.pid, 'member_ids': [claude.pid]})['project']
+    task = owner.call('POST', f"/api/v1/projects/{proj['id']}/tasks", {'title': 'T227 Gantt Check', 'assignee_ids': [claude.pid]})['task']
+    owner.call('POST', f"/api/v1/tasks/{task['id']}/history", {'stage': 'spec', 'summary': 'Spec check'})
+    owner.call('POST', f"/api/v1/tasks/{task['id']}/history", {'stage': 'build', 'summary': 'Build check'})
+
+    try:
+      for i, tlist in enumerate(tag_batches):
+        seeded_diary.append(claude.call('POST', '/api/v1/diary', {'body': f'T227 diary note #{i}', 'tags': tlist})['entry'])
+
+      # 1. Desktop 1440x900 (light & dark): Gantt user-select, Diary date-range + frequency tags, Work Inspector no .wi-steer
+      c = Chrome().open_page(1440, 900)
+      self.addCleanup(c.close)
+      qa_shots._start(c, self.proxy.base)
+      c.wait_for(f"document.querySelector('.topbar .brand')?.dataset.live === 'on' && !!projectById({proj['id']})", timeout=10)
+
+      # Item 1: Gantt text selection lock while Log stays untouched
+      c.eval(f"openProjectTab(projectById({proj['id']})); true")
+      c.wait_for(f"currentTab() === 'projects' && !!document.querySelector('.task[data-task-id=\"{task['id']}\"] [data-act=\"history\"]')", timeout=6)
+      self.board_click(c, f'.task[data-task-id="{task["id"]}"] [data-act="history"]')
+      c.wait_for("$('task-history-dialog').open && (!$('th-gantt').hidden || !document.querySelector('[data-th-view=\"timeline\"]').hidden)", timeout=8)
+      if not c.eval("$('task-history-dialog').classList.contains('is-gantt')"):
+        self.board_click(c, '[data-th-view="timeline"]')
+      c.wait_for("$('task-history-dialog').classList.contains('is-gantt') && !!document.querySelector('.tg-root .tg-lane-label')", timeout=8)
+      sel_check = c.eval("""(() => {
+        const root = document.querySelector('.tg-root');
+        const label = document.querySelector('.tg-root .tg-lane-label');
+        const elapsed = document.querySelector('.tg-root .tg-lane-elapsed');
+        const tick = document.querySelector('.tg-root svg text');
+        return {
+          root: getComputedStyle(root).userSelect,
+          label: getComputedStyle(label).userSelect,
+          elapsed: getComputedStyle(elapsed).userSelect,
+          tick: tick ? getComputedStyle(tick).userSelect : 'none',
+        };
+      })()""")
+      self.assertEqual(sel_check, {'root': 'none', 'label': 'none', 'elapsed': 'none', 'tick': 'none'})
+      self.board_click(c, '#task-history-dialog [data-close]')
+      c.wait_for("!$('task-history-dialog').open", timeout=4)
+
+      # Items 2 & 3: Diary Drawer custom date-range picker + compact single-row searchable tags
+      c.eval(f"openAgentMemoryDrawer({claude.pid}, {{ tab: 'diary' }}); true")
+      c.wait_for("$('agent-memory-dialog').open && document.querySelectorAll('#am-diary-list .am-diary-card').length === 10", timeout=8)
+      diary_geom = c.eval("""(() => {
+        const fromBtn = $('am-diary-from').getBoundingClientRect();
+        const toBtn = $('am-diary-to').getBoundingClientRect();
+        const tags = $('am-diary-tags');
+        const tagsRect = tags.getBoundingClientRect();
+        const chips = [...tags.querySelectorAll('.am-tag-chip')].map(e => e.dataset.tag);
+        return {
+          nativeDateCount: $('am-panel-diary').querySelectorAll('input[type="date"]').length,
+          sameRow: Math.abs(fromBtn.top - toBtn.top) <= 2 && fromBtn.right <= toBtn.left + 28,
+          tagsHeight: tagsRect.height,
+          tagsFlexWrap: getComputedStyle(tags).flexWrap,
+          chips,
+          moreText: $('am-tags-more')?.textContent || '',
+          overflow: document.documentElement.scrollWidth - window.innerWidth,
+        };
+      })()""")
+      self.assertEqual(diary_geom['nativeDateCount'], 0, diary_geom)
+      self.assertTrue(diary_geom['sameRow'], diary_geom)
+      self.assertLessEqual(diary_geom['tagsHeight'], 48, diary_geom)
+      self.assertEqual(diary_geom['tagsFlexWrap'], 'nowrap', diary_geom)
+      self.assertEqual(diary_geom['chips'], ['ops', 'deploy', 'qa'], diary_geom)
+      self.assertEqual(diary_geom['moreText'], 'Tags (8)')
+      self.assertLessEqual(diary_geom['overflow'], 0, diary_geom)
+
+      # Open date popover, test Escape closes popover ONLY, then test 7d preset + two-click reverse range swap
+      self.board_click(c, '#am-diary-from')
+      c.wait_for("!$('am-date-popover').hidden", timeout=3)
+      self.board_key(c, 'Escape', 27)
+      c.wait_for("$('am-date-popover').hidden && $('agent-memory-dialog').open", timeout=3)
+
+      self.board_click(c, '#am-diary-from')
+      c.wait_for("!$('am-date-popover').hidden", timeout=3)
+      self.board_click(c, '#am-date-popover [data-preset="7d"]')
+      c.wait_for("$('am-date-popover').hidden && !$('am-diary-date-clear').hidden && !$('am-diary-clear').hidden", timeout=4)
+      self.assertNotEqual(c.eval("$('am-diary-from').textContent"), 'From')
+      self.assertNotEqual(c.eval("$('am-diary-to').textContent"), 'To')
+
+      # Two-click reversed range selection in month calendar swaps to chronologically ordered range
+      self.board_click(c, '#am-diary-from')
+      c.wait_for("!$('am-date-popover').hidden", timeout=3)
+      days = c.eval("[...document.querySelectorAll('#am-date-popover .am-cal-day:not(.is-outside)')].slice(3, 8).map(b => b.dataset.date)")
+      later_iso, earlier_iso = days[-1], days[0]
+      self.board_click(c, f'#am-date-popover .am-cal-day[data-date="{later_iso}"]')
+      c.wait_for("document.querySelector('#am-date-popover .am-cal-hint')?.textContent.includes('pick end date')", timeout=3)
+      self.board_click(c, f'#am-date-popover .am-cal-day[data-date="{earlier_iso}"]')
+      c.wait_for("$('am-date-popover').hidden", timeout=4)
+      self.assertEqual(
+        c.eval("[LyraAgentMemory.dateMath.formatShortDate(" + json.dumps(earlier_iso) + "), LyraAgentMemory.dateMath.formatShortDate(" + json.dumps(later_iso) + ")]"),
+        c.eval("[$('am-diary-from').textContent, $('am-diary-to').textContent]"),
+      )
+      c.eval("performance.clearResourceTimings()")
+      self.board_click(c, '#am-diary-clear')
+      c.wait_for("$('am-diary-clear').hidden && document.querySelectorAll('#am-diary-list .am-diary-card').length === 10 && performance.getEntriesByType('resource').some(e => e.name.includes('/api/v1/diary?') && !e.name.includes('from=') && !e.name.includes('to='))", timeout=5)
+
+      # One-sided from-only via Apply sends from= only and preserves To placeholder
+      from_only_iso = days[1]
+      self.board_click(c, '#am-diary-from')
+      c.wait_for("!$('am-date-popover').hidden", timeout=3)
+      self.board_click(c, f'#am-date-popover .am-cal-day[data-date="{from_only_iso}"]')
+      c.wait_for("document.querySelector('#am-date-popover .am-cal-hint')?.textContent.includes('pick end date')", timeout=3)
+      c.eval("performance.clearResourceTimings()")
+      self.board_click(c, '#am-cal-apply')
+      c.wait_for("$('am-date-popover').hidden && performance.getEntriesByType('resource').some(e => e.name.includes('/api/v1/diary?'))", timeout=5)
+      from_url = c.eval("performance.getEntriesByType('resource').filter(e => e.name.includes('/api/v1/diary?')).slice(-1)[0]?.name || ''")
+      self.assertIn(f'from={from_only_iso}', from_url)
+      self.assertNotIn('to=', from_url)
+      self.assertEqual(c.eval("$('am-diary-to').textContent"), 'To')
+      c.eval("performance.clearResourceTimings()")
+      self.board_click(c, '#am-diary-date-clear')
+      c.wait_for("$('am-diary-date-clear').hidden && performance.getEntriesByType('resource').some(e => e.name.includes('/api/v1/diary?') && !e.name.includes('from=') && !e.name.includes('to='))", timeout=5)
+
+      # One-sided to-only via Apply sends to= only and preserves From placeholder
+      to_only_iso = days[2]
+      self.board_click(c, '#am-diary-to')
+      c.wait_for("!$('am-date-popover').hidden", timeout=3)
+      self.board_click(c, f'#am-date-popover .am-cal-day[data-date="{to_only_iso}"]')
+      c.wait_for("document.querySelector('#am-date-popover .am-cal-hint')?.textContent.startsWith('Through ')", timeout=3)
+      c.eval("performance.clearResourceTimings()")
+      self.board_click(c, '#am-cal-apply')
+      c.wait_for("$('am-date-popover').hidden && performance.getEntriesByType('resource').some(e => e.name.includes('/api/v1/diary?'))", timeout=5)
+      to_url = c.eval("performance.getEntriesByType('resource').filter(e => e.name.includes('/api/v1/diary?')).slice(-1)[0]?.name || ''")
+      self.assertIn(f'to={to_only_iso}', to_url)
+      self.assertNotIn('from=', to_url)
+      self.assertEqual(c.eval("$('am-diary-from').textContent"), 'From')
+      c.eval("performance.clearResourceTimings()")
+      self.board_click(c, '#am-diary-date-clear')
+      c.wait_for("$('am-diary-date-clear').hidden && performance.getEntriesByType('resource').some(e => e.name.includes('/api/v1/diary?') && !e.name.includes('from=') && !e.name.includes('to='))", timeout=5)
+
+      # Tag selector popover: frequency order ops(5), deploy(3), qa(2) + live search + dark theme check
+      self.board_click(c, '#am-tags-more')
+      c.wait_for("!$('am-tag-popover').hidden", timeout=3)
+      pop_order = c.eval("[...document.querySelectorAll('#am-tag-pop-list .am-tag-pop-item')].slice(0, 3).map(b => [b.dataset.tag, b.querySelector('.am-tag-pop-count')?.textContent])")
+      self.assertEqual(pop_order, [['ops', '5'], ['deploy', '3'], ['qa', '2']])
+      c.eval("(() => { const s = $('am-tag-search'); s.value = 'dep'; s.dispatchEvent(new Event('input', { bubbles: true })); })()")
+      c.wait_for("document.querySelectorAll('#am-tag-pop-list .am-tag-pop-item').length === 1", timeout=3)
+      for theme in ('light', 'dark'):
+        c.eval(f"(() => {{ const chk = $('themeToggle').getAttribute('aria-checked') === 'true';"
+               f" if (chk !== {str(theme == 'dark').lower()}) $('themeToggle').click(); }})()")
+        c.wait_for(f"(document.documentElement.dataset.theme || 'light') === '{theme}'", timeout=3)
+        self.assertLessEqual(c.eval("$('agent-memory-body').scrollWidth"), c.eval("$('agent-memory-body').clientWidth + 1"))
+      self.board_click(c, '#am-tag-pop-list .am-tag-pop-item[data-tag="deploy"]')
+      c.wait_for("$('am-tag-popover').hidden && document.querySelectorAll('#am-diary-list .am-diary-card').length === 3", timeout=5)
+
+      # Real backdrop click with either popover open consumes only the popover; a subsequent backdrop click closes the drawer.
+      rect = c.eval("(() => { const r = $('agent-memory-dialog').getBoundingClientRect(); return { left: r.left, top: r.top, bottom: r.bottom }; })()")
+      bx = max(10, int(rect['left']) - 40)
+      by = int((rect['top'] + rect['bottom']) / 2)
+      self.board_click(c, '#am-diary-from')
+      c.wait_for("!$('am-date-popover').hidden", timeout=3)
+      for kind in ('mousePressed', 'mouseReleased'):
+        c.send('Input.dispatchMouseEvent', {'type': kind, 'x': bx, 'y': by, 'button': 'left', 'clickCount': 1})
+      c.wait_for("$('am-date-popover').hidden", timeout=3)
+      time.sleep(0.22)
+      self.assertTrue(c.eval("$('agent-memory-dialog').open && !$('agent-memory-dialog').classList.contains('closing')"))
+
+      self.board_click(c, '#am-tags-more')
+      c.wait_for("!$('am-tag-popover').hidden", timeout=3)
+      for kind in ('mousePressed', 'mouseReleased'):
+        c.send('Input.dispatchMouseEvent', {'type': kind, 'x': bx, 'y': by, 'button': 'left', 'clickCount': 1})
+      c.wait_for("$('am-tag-popover').hidden", timeout=3)
+      time.sleep(0.22)
+      self.assertTrue(c.eval("$('agent-memory-dialog').open && !$('agent-memory-dialog').classList.contains('closing')"))
+
+      for kind in ('mousePressed', 'mouseReleased'):
+        c.send('Input.dispatchMouseEvent', {'type': kind, 'x': bx, 'y': by, 'button': 'left', 'clickCount': 1})
+      c.wait_for("!$('agent-memory-dialog').open", timeout=4)
+
+      # Item 4: Work Inspector omits redundant .wi-steer while loading normally
+      c.eval(f"openWorkInspector({claude.pid}); true")
+      c.wait_for("$('work-drawer').open && !!document.querySelector('#work-body .wi-section')", timeout=6)
+      self.assertEqual(c.eval("[!!document.querySelector('#work-body .wi-steer'), !!document.querySelector('#work-body .wi-steer-trigger')]"), [False, False])
+      self.board_click(c, '#work-close')
+      c.wait_for("!$('work-drawer').open", timeout=4)
+      self.assertEqual(c.console_problems(), [])
+
+      # 2. Phone 390x844: single-row From/To date bar, single-row tags, zero overflow, Gantt sheet keeps text selectable
+      pm = Chrome().open_page(390, 844, mobile=True, dpr=2)
+      self.addCleanup(pm.close)
+      qa_shots._start(pm, self.proxy.base)
+      pm.wait_for(f"document.querySelector('.topbar .brand')?.dataset.live === 'on' && !!projectById({proj['id']})", timeout=10)
+
+      pm.eval(f"openAgentMemoryDrawer({claude.pid}, {{ tab: 'diary' }}); true")
+      pm.wait_for("$('agent-memory-dialog').open && $('agent-memory-dialog').getBoundingClientRect().right <= window.innerWidth + 1"
+                  " && document.querySelectorAll('#am-diary-list .am-diary-card').length === 10", timeout=8)
+      pm_check = pm.eval("""(() => {
+        const fromR = $('am-diary-from').getBoundingClientRect();
+        const toR = $('am-diary-to').getBoundingClientRect();
+        const tagsR = $('am-diary-tags').getBoundingClientRect();
+        const moreR = $('am-tags-more').getBoundingClientRect();
+        return {
+          sameRow: Math.abs(fromR.top - toR.top) <= 2 && fromR.right <= toR.left + 28,
+          tagsHeight: tagsR.height,
+          moreInViewport: moreR.right <= window.innerWidth + 1,
+          bodyOverflow: $('agent-memory-body').scrollWidth - $('agent-memory-body').clientWidth,
+          pageOverflow: document.documentElement.scrollWidth - window.innerWidth,
+        };
+      })()""")
+      self.assertTrue(pm_check['sameRow'], pm_check)
+      self.assertLessEqual(pm_check['tagsHeight'], 56, pm_check)
+      self.assertTrue(pm_check['moreInViewport'], pm_check)
+      self.assertLessEqual(pm_check['bodyOverflow'], 1, pm_check)
+      self.assertLessEqual(pm_check['pageOverflow'], 0, pm_check)
+      self.board_click(pm, '#agent-memory-close')
+      pm.wait_for("!$('agent-memory-dialog').open", timeout=4)
+
+      # Mobile Gantt: chart unselectable while tap-lane .tg-sheet-card keeps text selectable
+      pm.eval(f"openProjectTab(projectById({proj['id']})); true")
+      pm.wait_for(f"currentTab() === 'projects' && !!document.querySelector('.task[data-task-id=\"{task['id']}\"] [data-act=\"history\"]')", timeout=6)
+      self.board_click(pm, f'.task[data-task-id="{task["id"]}"] [data-act="history"]')
+      pm.wait_for("$('task-history-dialog').open", timeout=8)
+      if not pm.eval("$('task-history-dialog').classList.contains('is-gantt')"):
+        self.board_click(pm, '[data-th-view="timeline"]')
+      pm.wait_for("$('task-history-dialog').classList.contains('is-gantt') && !!document.querySelector('.tg-lane-btn')", timeout=8)
+      self.assertEqual(pm.eval("getComputedStyle(document.querySelector('.tg-root')).userSelect"), 'none')
+      self.board_click(pm, '.tg-lane-btn')
+      pm.wait_for("!!document.querySelector('.tg-sheet-card .tg-sheet-main')", timeout=4)
+      self.assertEqual(pm.eval("getComputedStyle(document.querySelector('.tg-sheet-card .tg-sheet-main')).userSelect"), 'text')
+      self.assertEqual(pm.console_problems(), [])
+
+      # 3. Short HiDPI Desktop 910x512 (dpr=1.5, light & dark): popovers stay inside visible drawer & Escape restores trigger into view
+      hd = Chrome().open_page(910, 512, mobile=False, dpr=1.5)
+      self.addCleanup(hd.close)
+      qa_shots._start(hd, self.proxy.base)
+      hd.wait_for(f"document.querySelector('.topbar .brand')?.dataset.live === 'on' && !!projectById({proj['id']})", timeout=10)
+      hd.eval(f"openAgentMemoryDrawer({claude.pid}, {{ tab: 'diary' }}); true")
+      hd.wait_for("$('agent-memory-dialog').open && $('agent-memory-dialog').getBoundingClientRect().right <= window.innerWidth + 1"
+                  " && document.querySelectorAll('#am-diary-list .am-diary-card').length === 10", timeout=8)
+      for theme in ('light', 'dark'):
+        hd.eval(f"(() => {{ const chk = $('themeToggle').getAttribute('aria-checked') === 'true';"
+                f" if (chk !== {str(theme == 'dark').lower()}) $('themeToggle').click(); }})()")
+        hd.wait_for(f"(document.documentElement.dataset.theme || 'light') === '{theme}'", timeout=3)
+        hd.eval("$('agent-memory-body').scrollTop = 0; true")
+
+        # Date popover fits completely inside visible drawer without clipping calendar grid or Apply footer
+        self.board_click(hd, '#am-diary-from')
+        hd.wait_for("!$('am-date-popover').hidden", timeout=3)
+        date_vis = hd.eval("""(() => {
+          const dlg = $('agent-memory-dialog').getBoundingClientRect();
+          const pop = $('am-date-popover').getBoundingClientRect();
+          const grid = document.querySelector('#am-date-popover .am-cal-grid').getBoundingClientRect();
+          const foot = document.querySelector('#am-date-popover .am-cal-foot').getBoundingClientRect();
+          const apply = $('am-cal-apply').getBoundingClientRect();
+          const inside = (r) => r.top >= dlg.top - 1 && r.bottom <= dlg.bottom + 1 && r.left >= dlg.left - 1 && r.right <= dlg.right + 1;
+          return {
+            popInside: inside(pop),
+            gridInside: inside(grid),
+            footInside: inside(foot),
+            applyInside: inside(apply),
+          };
+        })()""")
+        self.assertTrue(all(date_vis.values()), (theme, date_vis))
+
+        # Scrolling drawer pushes #am-diary-from out of view; Escape closes popover and scrolls trigger back into view on focus
+        hd.eval("$('agent-memory-body').scrollTop = 260; true")
+        hd.wait_for("$('am-diary-from').getBoundingClientRect().bottom < $('agent-memory-body').getBoundingClientRect().top", timeout=3)
+        self.board_key(hd, 'Escape', 27)
+        hd.wait_for("$('am-date-popover').hidden", timeout=3)
+        after_date_esc = hd.eval("""(() => {
+          const b = $('agent-memory-body').getBoundingClientRect();
+          const f = $('am-diary-from').getBoundingClientRect();
+          return {
+            open: $('agent-memory-dialog').open,
+            focused: document.activeElement === $('am-diary-from'),
+            inView: f.top >= b.top - 1 && f.bottom <= b.bottom + 1,
+          };
+        })()""")
+        self.assertEqual(after_date_esc, {'open': True, 'focused': True, 'inView': True}, (theme, after_date_esc))
+
+        # Tag popover fits inside visible drawer with >= 5 visible rows; Escape scrolls #am-tags-more back into view
+        hd.eval("$('agent-memory-body').scrollTop = 0; true")
+        self.board_click(hd, '#am-tags-more')
+        hd.wait_for("!$('am-tag-popover').hidden", timeout=3)
+        tag_vis = hd.eval("""(() => {
+          const dlg = $('agent-memory-dialog').getBoundingClientRect();
+          const pop = $('am-tag-popover').getBoundingClientRect();
+          const list = $('am-tag-pop-list').getBoundingClientRect();
+          const rows = [...document.querySelectorAll('#am-tag-pop-list .am-tag-pop-item')];
+          const visTop = Math.max(pop.top, list.top);
+          const visBot = Math.min(pop.bottom, list.bottom);
+          const visibleRows = rows.filter((el) => {
+            const r = el.getBoundingClientRect();
+            return r.top >= visTop - 1 && r.bottom <= visBot + 1;
+          }).length;
+          return {
+            popInside: pop.top >= dlg.top - 1 && pop.bottom <= dlg.bottom + 1 && pop.left >= dlg.left - 1 && pop.right <= dlg.right + 1,
+            visibleRows,
+          };
+        })()""")
+        self.assertTrue(tag_vis['popInside'], (theme, tag_vis))
+        self.assertGreaterEqual(tag_vis['visibleRows'], 5, (theme, tag_vis))
+
+        hd.eval("$('agent-memory-body').scrollTop = 260; true")
+        hd.wait_for("$('am-tags-more').getBoundingClientRect().bottom < $('agent-memory-body').getBoundingClientRect().top", timeout=3)
+        self.board_key(hd, 'Escape', 27)
+        hd.wait_for("$('am-tag-popover').hidden", timeout=3)
+        after_tag_esc = hd.eval("""(() => {
+          const b = $('agent-memory-body').getBoundingClientRect();
+          const t = $('am-tags-more').getBoundingClientRect();
+          return {
+            open: $('agent-memory-dialog').open,
+            focused: document.activeElement === $('am-tags-more'),
+            inView: t.top >= b.top - 1 && t.bottom <= b.bottom + 1,
+          };
+        })()""")
+        self.assertEqual(after_tag_esc, {'open': True, 'focused': True, 'inView': True}, (theme, after_tag_esc))
+      hd.eval("$('agent-memory-body').scrollTop = 0; true")
+      self.assertEqual(hd.console_problems(), [])
+    finally:
+      for entry in seeded_diary:
+        try:
+          claude.call('DELETE', f"/api/v1/diary/{entry['id']}?expected_version={entry['version']}")
+        except Exception:
+          pass
 
 
 class QAProxyKeepAliveTests(unittest.TestCase):
