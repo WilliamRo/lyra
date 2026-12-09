@@ -200,7 +200,7 @@ Status: locked contract for Task #101 (Wave 2, Owner #5358, #5547, #5579, #5705,
 
 ### 12.3 Wire protocol (`jsonrpc.py`)
 
-- **Framing:** NDJSON over stdio (`\n`-delimited UTF-8, 8 MiB line cap, §11 bidirectional request handling and `-32601` for unknown agent requests).
+- **Framing:** NDJSON over stdio (`\n`-delimited UTF-8, normally capped at 8 MiB, with the saved-thread resume exception below). See §11 for bidirectional request handling and `-32601` for unknown agent requests.
 - **`envelope="lite"` option on `jsonrpc.Connection`:** `codex app-server` neither sends nor expects `"jsonrpc": "2.0"` (verified #9391). With `envelope="lite"`:
   - outbound messages omit `"jsonrpc"`;
   - inbound messages may omit `"jsonrpc"` (and still accept it if present).
@@ -216,7 +216,9 @@ Status: locked contract for Task #101 (Wave 2, Owner #5358, #5547, #5579, #5705,
   3. `account/read`: if `account` is null and `requiresOpenaiAuth` is true, fail with `error{kind: "auth_required"}` and record a sign-in hint in `status.json`. Only account `type` and `planType` may be stored locally in `status.json`; `email`, `userId` and `accountId` are never stored, logged or sent.
   4. `model/list {includeHidden: false}` (follow `nextCursor` for at most 5 pages per discovery attempt). Discovery runs alongside thread startup and heartbeats, with one task per connection. Each batch retains its rows and continuation cursor. Further pages, a pending switch, or an explicit board refresh resume incomplete discovery with 1–30 seconds of backoff. A `-32601` response disables hot switching for that connection.
 - **Thread open / resume:** persisted in `sessions/<handle>/codex-session.json` (owner-only): `thread_id`, `header_tag` (§13.11), `introduction_version` (§13.6, §15.2), `identity`, confirmed model/effort `selection` (§20.1), and compaction state.
-  - On restart with a saved `thread_id` matching `identity`, call `thread/resume {threadId, cwd, sandbox, approvalPolicy}`. On resume failure, fall back to `thread/start {cwd, sandbox, approvalPolicy, ephemeral: false}` and re-issue the session introduction.
+  - On restart with a saved `thread_id` matching `identity`, call `thread/resume {threadId, cwd, sandbox, approvalPolicy, excludeTurns: true}`. The 0.174.0-alpha.17 stable protocol supports this metadata-only reply. With older providers, retry the same ID once without the option only if the provider explicitly rejects that field (0.139.0 requires the experimental API for it). A provider may also ignore the option and include its rollout.
+  - Even with turns excluded, a long first message can produce a large `thread.preview`. Read all frames in 64 KiB chunks with an 8 MiB limit. At the first chunk over the limit, inspect at most the first 4 KiB for the app-server's top-level response ID and result/error field. Fail the identified pending request immediately and discard the rest through the newline. If the response ID follows the result, drain nested values while collecting a bounded outer JSON envelope and correlate the reply at the newline. Unidentified frames are logged and skipped.
+  - A confirmed oversized resume success raises `codex_resume_frame_too_large`. Like a confirmed missing thread, it can start a replacement. The seat allows two automatic rotations per five minutes, with an additional limit of one oversized-resume rotation per ten minutes. A single atomic seat-state write records the reservation, retires the old ID and resets the introduction while retaining selection and compaction policy. A restarted worker can finish creating the replacement. Large errors, unrelated frames and plain transport timeouts preserve the saved thread.
 - **Turn:** uses the existing `prepare_prompt` header, tag, attachment list and v3 introduction (§13.6, §13.11, §15.2).
   - Calls `turn/start` (30 s control timeout) with `threadId`, `input: [{type: "text", text}]`, explicit `sandboxPolicy` and `approvalPolicy` for the turn's sender tier (§12.6), and optional `model` and `effort` overrides (omitted when unset, never `null`).
   - Waiting for `turn/completed` has no request timeout; §5 stall detection (10 minutes without updates) applies.
@@ -330,7 +332,7 @@ Codex starts and resumes threads read-only (`sandbox: "read-only"`, `approvalPol
 - **Updated:** `jsonrpc.py` (`envelope="lite"`), `config.py` (`kind`, Codex command/Windows `.exe` validation, optional `CODEX_HOME` `profile_dir`, `OPENAI_API_KEY`/`CODEX_API_KEY` stripping, `full_access` & `full_access_senders`), `policy.py` (`workspace_write` & `full_access` tiers for ACP parity), `quota.py` (`openai` `local_identity`), `session.py` (shared adapter interface, `turn_policy` sender tiers, `codex-session.json`, in-band quota & `codex-app-server` runtime), `manage.py`/`health.py`/`host.py` (`MODE` column in `status`, `codex --version`, `doctor` checks).
 - **Required tests (fake app-server + unit + loopback integration):**
   - lite envelope both ways while ACP stays strict 2.0;
-  - handshake (`initialize`, `initialized`, `account/read`, `model/list`, `thread/start`, background `account/rateLimits/read`) with `experimentalApi: false` and zero experimental methods/fields sent;
+  - handshake (`initialize`, `initialized`, `account/read`, `model/list`, `thread/start`, background `account/rateLimits/read`) with `experimentalApi: false`; verify the optional resume field and older-provider fallback above;
   - `auth_required` when signed out;
   - normal turn (`commentary` + `final_answer` selection, `<no-reply>` → 👍, `commandExecution` §17.8 safe label + secret redaction, `fileChange` relative/outside paths, `webSearch`, `plan`, `thread/tokenUsage/updated` `context_pct`);
   - every server-initiated request row in §12.6 + `-32601` unknown request;

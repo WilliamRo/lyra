@@ -15,7 +15,8 @@ from legatuslib import config
 from legatuslib.codex import CodexSession, _safe_effort_tag, _safe_model_tag, error_diagnostic, error_kind, rate_metrics
 from legatuslib.events import Summary
 from legatuslib.connector import LyraError, store
-from legatuslib.jsonrpc import _THREAD_FAULT_RE, RpcError, TransportError
+from legatuslib import jsonrpc
+from legatuslib.jsonrpc import _THREAD_FAULT_RE, ResumeFrameTooLarge, RpcError, TransportError
 from legatuslib.session import Session, turn_policy
 from test_legatus_host import Isolated, fixture
 
@@ -74,6 +75,152 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
 
     def trace(self):
         return [json.loads(x) for x in (self.root / "trace").read_text().splitlines()]
+
+    async def test_slim_resume_and_explicit_legacy_fallback(self):
+        for rejection in (None, "thread/resume.excludeTurns requires experimentalApi capability",
+                          "unknown field 'excludeTurns', expected threadId"):
+            with self.subTest(rejection=rejection):
+                (self.root / "trace").write_text("", encoding="utf-8")
+                await self.open("saved", echo_resume_id=True, honor_exclude_turns=True,
+                                resume_bytes=4096, reject_exclude_turns=rejection)
+                methods = self.trace()
+                self.assertFalse(methods[0]["params"]["capabilities"]["experimentalApi"])
+                requests = [m["params"] for m in methods if m["method"] == "thread/resume"]
+                self.assertEqual([p.get("excludeTurns") for p in requests], [True, None] if rejection else [True])
+                self.assertTrue(all(p["threadId"] == "saved" for p in requests))
+                self.assertEqual(self.client.session_id, "saved")
+                self.assertNotIn("thread/start", [m["method"] for m in methods])
+                await self.client.close()
+
+    async def test_oversized_resume_rotates_once_and_delivers_surrounding_notifications(self):
+        saved = "00000000-0000-4000-8000-000000000001"
+        for mib in (9, 50):
+            with self.subTest(mib=mib):
+                (self.root / "trace").write_text("", encoding="utf-8")
+                self.client = CodexSession(self.root, self.event, env=self.env, control_timeout=4)
+                self.addAsyncCleanup(self.client.close)
+                seen = []
+                self.client.probe_observer = lambda direction, msg: seen.append(msg.get("method")) if direction == "in" else None
+                with self.assertLogs("legatuslib.codex", level="WARNING") as logs, \
+                        self.assertLogs("legatuslib.jsonrpc", level="WARNING") as framing:
+                    await self.open(saved, resume_bytes=mib << 20, large_preview=(mib == 9), id_last=(mib == 9),
+                                    surround_resume=True, thread_ids=["fresh"])
+                self.assertEqual(self.client.session_id, "fresh")
+                self.assertEqual([m for m in seen if m in ("fixture/before", "fixture/after")],
+                                 ["fixture/before", "fixture/after"])
+                self.assertIn("thread=" + saved + " reason=codex_resume_frame_too_large frame_bytes_at_detection=",
+                              "\n".join(logs.output))
+                self.assertRegex("\n".join(framing.output), "thread=" + saved + r" bytes=\d+ reason=codex_resume_frame_too_large")
+                self.assertEqual((await self.client.prompt("smoke"))["stopReason"], "end_turn")
+                await self.client.close()
+                with self.assertRaises(ResumeFrameTooLarge) as caught:
+                    await self.open("fresh", resume_bytes=mib << 20)
+                self.assertGreater(caught.exception.frame_bytes, jsonrpc.MAX_LINE)
+                self.assertLessEqual(caught.exception.frame_bytes, jsonrpc.MAX_LINE + 65536)
+                with self.assertRaises(ResumeFrameTooLarge):
+                    await self.open(saved, resume_bytes=mib << 20)
+                self.assertEqual([m["params"]["threadId"] for m in self.trace() if m["method"] == "thread/resume"],
+                                 [saved, "fresh", "fresh"])
+                self.assertEqual([m["method"] for m in self.trace()].count("thread/start"), 1)
+
+    async def test_oversized_notification_and_error_preserve_saved_thread(self):
+        await self.open("saved", noise_bytes=jsonrpc.MAX_LINE, echo_resume_id=True)
+        self.assertEqual(self.client.session_id, "saved")
+        await self.client.close()
+        with self.assertRaises(TransportError) as caught:
+            await self.open("saved", resume_bytes=jsonrpc.MAX_LINE, large_error=True, id_last=True)
+        self.assertEqual(caught.exception.kind, "rpc_frame_too_large")
+        self.assertFalse(self.client.rotation_state())
+        self.assertNotIn("thread/start", [m["method"] for m in self.trace()])
+
+    async def test_limit_rejects_before_newline_and_resumes_framing(self):
+        stream = asyncio.StreamReader()
+        rejected = asyncio.Event()
+        def reject(ident, success, size):
+            self.assertEqual((ident, success), (8, True))
+            self.assertGreater(size, 256)
+            rejected.set()
+        async def read():
+            return [line async for line in jsonrpc._frames(stream, reject)]
+        with patch.object(jsonrpc, "MAX_LINE", 256):
+            reader = asyncio.create_task(read())
+            try:
+                stream.feed_data(b'{"id":8,"result":{"thread":{"turns":["' + b'x' * 256)
+                await asyncio.wait_for(rejected.wait(), 1)
+                stream.feed_data(b'"]}}}\n{"id":9,"result":{}}\n')
+            finally:
+                stream.feed_eof()
+                frames = await reader
+        self.assertEqual(frames, [b'{"id":9,"result":{}}'])
+
+    async def test_exact_frame_limit_and_unidentified_header(self):
+        stream = asyncio.StreamReader()
+        limit = 8192
+        normal = b'{"id":8,"result":"ok"}'.ljust(limit)
+        late_id = b'{"result":{"id":81,"data":"' + b'x' * limit + b'"},"id":8}'
+        note = b'{"params":{"id":8,"result":"' + b'x' * limit + b'"},"method":"note"}'
+        stream.feed_data(b'\n'.join((normal, late_id, note, normal)) + b'\n')
+        stream.feed_eof()
+        reject = Mock(return_value=None)
+        with patch.object(jsonrpc, "MAX_LINE", limit), self.assertLogs("legatuslib.jsonrpc") as logs:
+            frames = [line async for line in jsonrpc._frames(stream, reject)]
+        self.assertEqual(frames, [normal, normal])
+        reject.assert_called_once_with(8, True, len(late_id))
+        self.assertIn("no identifiable response id", "\n".join(logs.output))
+
+    def test_late_id_envelope_handles_escaped_chunk_boundaries(self):
+        data = {"text": '"}]} , "id": 99' + chr(92) * 3, "id": 91, "result": [{"id": 92}]}
+        for field in ("result", "error"):
+            wire = json.dumps({field: data, "jsonrpc": "2.0", "id": 8}).encode()
+            for split in range(len(wire) + 1):
+                env = jsonrpc._ResponseEnvelope()
+                env.feed(wire[:split])
+                env.feed(wire[split:])
+                self.assertEqual(env.response(), (8, field == "result"))
+
+    def test_rotation_guard_reopens_at_ten_minutes(self):
+        reason = "codex_resume_frame_too_large"
+        with patch("legatuslib.codex.time.time", return_value=2000), \
+                patch("legatuslib.codex.time.monotonic", return_value=100) as clock:
+            self.client.restore_rotation_guard({"last_rotation_at": 1990})
+            clock.return_value = 689.999
+            self.assertFalse(self.client._reserve_rotation("saved", reason))
+            self.assertTrue(self.client._reserve_rotation("missing", "thread_fault"))
+            clock.return_value = 690
+            self.assertTrue(self.client._reserve_rotation("saved", reason))
+            self.assertFalse(self.client._reserve_rotation("next", reason))
+            self.assertFalse(self.client._reserve_rotation("also-missing", "thread_fault"))
+
+    async def test_reader_memory_bound_for_oversized_resume(self):
+        import tracemalloc
+        class Stream:
+            def __init__(self, size, id_last):
+                self.remaining = size
+                self.header = b'{"result":{"preview":"' if id_last else b'{"id":8,"result":{"preview":"'
+                self.trailer = b'"},"id":8}\n' if id_last else b'"}}\n'
+            async def read(self, n):
+                if self.header:
+                    header, self.header = self.header, b""
+                    return header
+                if self.remaining:
+                    size = min(n, self.remaining)
+                    self.remaining -= size
+                    return b"x" * size
+                end, self.trailer = self.trailer, b""
+                return end
+        for mib, id_last in ((9, False), (50, False), (9, True), (50, True)):
+            calls = []
+            tracemalloc.start()
+            try:
+                frames = [frame async for frame in jsonrpc._frames(
+                    Stream(mib << 20, id_last), lambda *args: calls.append(args))]
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(frames, [])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][:2], (8, True))
+            self.assertLess(peak, 10 << 20)
 
     async def test_roundtrip_and_privacy(self):
         await self.open(quota_account="fixture-account")
@@ -144,7 +291,7 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
 
     async def test_resume_fallback_and_selected_effort(self):
         await self.open("old", reject_resume=True)
-        self.assertFalse(self.events[0]["resumed"])
+        self.assertEqual([e["resumed"] for e in self.events if e["kind"] == "session.opened"], [False])
         self.assertIn("thread/resume", [m["method"] for m in self.trace()])
         choices = self.client.choices
         self.assertEqual(choices.rows[0]["efforts"], ["low", "ultra"])
@@ -401,7 +548,7 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m["method"] for m in self.trace()].count("thread/start"), 0)
         await self.client.close()
 
-        # Part B: repeated poisoned failures are capped at MAX_ROTATIONS_PER_WINDOW.
+        # Part B: repeated ordinary poison faults retain their two-per-five-minute allowance.
         self.client = CodexSession(self.root, self.event, env=self.env, work_steps=lambda: self.summary.steps,
                                    control_timeout=4)
         self.addAsyncCleanup(self.client.close)
@@ -417,7 +564,7 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
                 res = await self.client.prompt(f"fail-{i}")
                 self.assertEqual(res["stopReason"], "failed")
         self.assertIn("anti-thrash limit", "\n".join(logs.output))
-        self.assertEqual([m["method"] for m in self.trace()].count("thread/start"), CodexSession.MAX_ROTATIONS_PER_WINDOW)
+        self.assertEqual([m["method"] for m in self.trace()].count("thread/start"), 2)
         self.assertEqual(self.client.session_id, "poisoned-2")
         await self.client.close()
 
@@ -460,7 +607,7 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(err.exception.thread_fault)
                 self.assertFalse(self.client.resume_cleared)
                 self.assertIsNone(self.client.cleared_thread_id)
-                self.assertEqual(len(self.client._rotation_times), 0)
+                self.assertFalse(self.client.rotation_state())
                 self.assertIn("preserving saved thread", "\n".join(logs.output))
                 self.assertNotIn("thread/start", [m["method"] for m in self.trace()])
 
@@ -488,7 +635,7 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(err.exception.thread_fault)
                 self.assertFalse(self.client.resume_cleared)
                 self.assertIsNone(self.client.cleared_thread_id)
-                self.assertEqual(len(self.client._rotation_times), 0)
+                self.assertFalse(self.client.rotation_state())
                 self.assertNotIn("thread/start", [m["method"] for m in self.trace()])
 
         # Structured non-thread-fault data overrides message text on both -32602 and -32600.
@@ -512,23 +659,16 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(err.exception.structured_non_thread_fault)
                 self.assertFalse(err.exception.thread_fault)
                 self.assertFalse(self.client.resume_cleared)
-                self.assertEqual(len(self.client._rotation_times), 0)
+                self.assertFalse(self.client.rotation_state())
                 self.assertNotIn("thread/start", [m["method"] for m in self.trace()])
 
         # Confirmed resume faults (-32600 missing rollout and -32602 thread not found) count toward cap.
-        for i, reject in enumerate((
-            {"code": -32600, "message": "no rollout found for thread id dead-resume-0"},
-            {"code": -32602, "message": "thread not found"},
-        )):
-            (self.root / "trace").write_text("", encoding="utf-8")
-            await self.open(
-                f"dead-resume-{i}",
-                thread_ids=[f"fresh-resume-{i + 1}"] * (i + 1),
-                reject_resume=reject,
-            )
+        for saved, replacement in (("dead-resume-0", "fresh-resume-1"), ("fresh-resume-1", "fresh-resume-2")):
+            await self.open(saved, thread_ids=[replacement], reject_resume={"code": -32602, "message": "thread not found"})
             self.assertTrue(self.client.resume_cleared)
-            self.assertIn("thread/start", [m["method"] for m in self.trace()])
+            self.assertEqual(self.client.session_id, replacement)
             await self.client.close()
+        self.assertEqual([m["method"] for m in self.trace()].count("thread/start"), 2)
 
         (self.root / "trace").write_text("", encoding="utf-8")
         with self.assertLogs("legatuslib.codex", level="WARNING") as logs, \
@@ -2124,6 +2264,145 @@ class BoardIntegration(Isolated, fixture.ServerCase):
 
         asyncio.run(check())
 
+    def test_large_resume_replacement_survives_host_restart(self):
+        async def check(failed_start):
+            self.cfg_row.update(auto_compact_pct=77, auto_compact_revision=2)
+            initial = Session(self.cfg_row, asyncio.Event())
+            selection = {"model": "fixture", "effort": "ultra", "target_id": '["fixture","ultra"]'}
+            policy = [77, 2]
+            saved = {"identity": initial.identity, "id": "oversized", "thread_id": "oversized",
+                     "selection": selection, "selection_mode": "native", "compaction": {"policy": policy},
+                     "introduced": True, "introduction_version": 1, "header_tag": "a" * 32}
+            store.atomic_write_bytes(initial.state_path, json.dumps(saved).encode(), private_acl=True)
+            await initial.disconnect()
+            self.cfg_row["env"]["LEGATUS_TEST_CODEX"] = json.dumps({
+                "resume_bytes": jsonrpc.MAX_LINE + 65536, "thread_ids": ["replacement"], "fail_thread_start": failed_start,
+            })
+            worker = Session(self.cfg_row, asyncio.Event())
+            try:
+                if failed_start:
+                    with self.assertRaises(RpcError):
+                        await worker.connect()
+                else:
+                    await worker.connect()
+                state = store.read_json(worker.state_path)
+                expected_id = None if failed_start else "replacement"
+                self.assertEqual((state.get("id"), state.get("thread_id")), (expected_id, expected_id))
+                self.assertEqual((state["introduced"], state["introduction_version"]), (False, 0))
+                self.assertEqual((state["selection"], state["compaction"]["policy"]), (selection, policy))
+            finally:
+                await worker.disconnect()
+            if not failed_start:
+                blocked = Session(self.cfg_row, asyncio.Event())
+                try:
+                    with self.assertRaises(ResumeFrameTooLarge):
+                        await blocked.connect()
+                    self.assertEqual(store.read_json(worker.state_path)["thread_id"], "replacement")
+                    packets = [json.loads(line) for line in self.trace.read_text().splitlines()]
+                    self.assertEqual(sum(p["method"] == "thread/start" for p in packets), 1)
+                finally:
+                    await blocked.disconnect()
+            self.cfg_row["env"]["LEGATUS_TEST_CODEX"] = json.dumps({"echo_resume_id": True, "thread_ids": ["replacement"]})
+            next_worker = Session(self.cfg_row, asyncio.Event())
+            try:
+                await next_worker.connect()
+                self.assertEqual(next_worker.adapter.session_id, "replacement")
+                packets = [json.loads(line) for line in self.trace.read_text().splitlines()]
+                self.assertEqual([p["params"]["threadId"] for p in packets if p["method"] == "thread/resume"],
+                                 ["oversized"] if failed_start else ["oversized", "replacement", "replacement"])
+                self.assertEqual(sum(p["method"] == "thread/start" for p in packets), 2 if failed_start else 1)
+            finally:
+                await next_worker.disconnect()
+        for failed_start in (False, True):
+            with self.subTest(failed_start=failed_start):
+                self.trace.write_text("", encoding="utf-8")
+                asyncio.run(check(failed_start))
+
+    def test_two_missing_thread_rotations_survive_cold_start_and_third_is_suppressed(self):
+        async def check():
+            self.cfg_row["env"]["LEGATUS_TEST_CODEX"] = json.dumps({"thread_ids": ["saved-a"]})
+            first = Session(self.cfg_row, asyncio.Event())
+            try:
+                await first.connect()
+            finally:
+                await first.disconnect()
+            self.trace.write_text("")
+            for replacement in ("saved-b", "saved-c", None):
+                self.cfg_row["env"]["LEGATUS_TEST_CODEX"] = json.dumps({
+                    "reject_resume": {"code": -32602, "message": "thread not found"},
+                    "thread_ids": [replacement or "should-not-start"],
+                })
+                worker = Session(self.cfg_row, asyncio.Event())
+                try:
+                    if replacement is not None:
+                        await worker.connect()
+                        self.assertEqual(worker.adapter.session_id, replacement)
+                    else:
+                        with self.assertRaises(RpcError):
+                            await worker.connect()
+                        state = store.read_json(worker.state_path)
+                        self.assertEqual(state["thread_id"], "saved-c")
+                        self.assertEqual(len(state["rotation_times"]), 2)
+                        self.assertNotIn("last_oversized_rotation_at", state)
+                finally:
+                    await worker.disconnect()
+            packets = [json.loads(line) for line in self.trace.read_text().splitlines()]
+            self.assertEqual([p["params"]["threadId"] for p in packets if p["method"] == "thread/resume"],
+                             ["saved-a", "saved-b", "saved-c"])
+            self.assertEqual(sum(p["method"] == "thread/start" for p in packets), 2)
+        asyncio.run(check())
+
+    def test_precommit_interruption_leaves_original_thread(self):
+        self._check_interrupted_rotation(False)
+
+    def test_committed_interruption_starts_replacement(self):
+        self._check_interrupted_rotation(True)
+
+    def _check_interrupted_rotation(self, committed):
+        class Interrupted(Exception):
+            pass
+
+        async def check():
+            self.cfg_row["env"]["LEGATUS_TEST_CODEX"] = json.dumps({
+                "resume_bytes": 9 << 20, "id_last": True, "thread_ids": ["replacement"],
+            })
+            worker = Session(self.cfg_row, asyncio.Event())
+            saved = {"identity": worker.identity, "id": "old", "thread_id": "old",
+                     "introduced": True, "introduction_version": 1}
+            write = store.atomic_write_bytes
+            write(worker.state_path, json.dumps(saved).encode(), private_acl=True)
+            def interrupt(path, data, *args, **kwargs):
+                if path == worker.state_path and "rotation_times" in json.loads(data):
+                    if committed:
+                        write(path, data, *args, **kwargs)
+                    raise Interrupted()
+                return write(path, data, *args, **kwargs)
+
+            try:
+                with patch.object(store, "atomic_write_bytes", side_effect=interrupt), self.assertRaises(Interrupted):
+                    await worker.connect()
+                on_disk = store.read_json(worker.state_path)
+                if committed:
+                    self.assertNotIn("thread_id", on_disk)
+                    self.assertNotIn("id", on_disk)
+                    self.assertEqual(on_disk["rotation_times"], [on_disk["last_oversized_rotation_at"]])
+                    self.assertEqual((on_disk["introduced"], on_disk["introduction_version"]), (False, 0))
+                else:
+                    self.assertEqual(on_disk, saved)
+            finally:
+                await worker.disconnect()
+            fresh = Session(self.cfg_row, asyncio.Event())
+            try:
+                await fresh.connect()
+                self.assertEqual(store.read_json(fresh.state_path)["thread_id"], "replacement")
+                requests = [json.loads(line)["method"] for line in self.trace.read_text().splitlines()]
+                self.assertEqual(requests.count("thread/start"), 1)
+                self.assertEqual(requests.count("thread/resume"), 1 if committed else 2)
+            finally:
+                await fresh.disconnect()
+
+        asyncio.run(check())
+
     def test_replacement_thread_survives_later_rpc_error(self):
         async def check():
             # Thread A rotates to healthy B, B completes a turn and persists, then B hits -32001.
@@ -2260,7 +2539,9 @@ class BoardIntegration(Isolated, fixture.ServerCase):
                     "reject_resume": {"code": -32602, "message": "thread not found"},
                 }),
             }
-            worker_resume_control = Session(self.cfg_row, asyncio.Event())
+            # Advance the cold-start clock past this seat's previous automatic rotation.
+            with patch("legatuslib.codex.time.time", return_value=time.time() + 601):
+                worker_resume_control = Session(self.cfg_row, asyncio.Event())
             try:
                 await worker_resume_control.connect()
                 self.assertTrue(worker_resume_control.adapter.resume_cleared)
@@ -2287,7 +2568,9 @@ class BoardIntegration(Isolated, fixture.ServerCase):
                     },
                 }),
             }
-            worker_resume_rollout = Session(self.cfg_row, asyncio.Event())
+            # Advance the cold-start clock past this seat's previous automatic rotation.
+            with patch("legatuslib.codex.time.time", return_value=time.time() + 601):
+                worker_resume_rollout = Session(self.cfg_row, asyncio.Event())
             try:
                 await worker_resume_rollout.connect()
                 self.assertTrue(worker_resume_rollout.adapter.resume_cleared)

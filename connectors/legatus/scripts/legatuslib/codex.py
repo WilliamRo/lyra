@@ -10,7 +10,7 @@ from pathlib import Path
 from . import private_progress
 from .connector import model_adapter
 from .events import ThoughtHeadline, normalize
-from .jsonrpc import Connection, RpcError, TransportError
+from .jsonrpc import Connection, ResumeFrameTooLarge, RpcError, TransportError, thread_log_id
 from .models import ModelChoices
 from .quota import MAX_AGE, Sample, openai_identity
 
@@ -294,6 +294,7 @@ class CodexSession:
     POISONED_FAILURE_THRESHOLD = 2
     MAX_ROTATIONS_PER_WINDOW = 2
     ROTATION_WINDOW_SECONDS = 300.0
+    OVERSIZED_COOLDOWN_SECONDS = 600.0
     _MAX_DISCARDED_THREADS = 16
 
     def __init__(self, workspace, on_event, *, policy="read_only", prepare_prompt=None, hide_tag=None,
@@ -326,8 +327,10 @@ class CodexSession:
         self._thread_turns_ok = 0
         self._consecutive_turn_failures = 0
         self._turn_denied = False
-        self._discarded_threads = []
-        self._rotation_times = []
+        self._discarded_threads = {}
+        self.last_oversized_rotation_at = None
+        self._oversized_after = 0.0
+        self._rotations = []  # (monotonic expiry, wall-clock reservation time)
         self.operation = self.turn_id = self.terminal = None
         self.phases = {}
         self._message_id = None
@@ -339,45 +342,85 @@ class CodexSession:
 
     def _remember_discarded_thread(self, tid):
         if isinstance(tid, str) and tid and tid not in self._discarded_threads:
-            self._discarded_threads.append(tid)
+            self._discarded_threads[tid] = None
             if len(self._discarded_threads) > self._MAX_DISCARDED_THREADS:
-                del self._discarded_threads[:-self._MAX_DISCARDED_THREADS]
+                del self._discarded_threads[next(iter(self._discarded_threads))]
 
-    def _prune_rotations(self, now):
-        cutoff = now - self.ROTATION_WINDOW_SECONDS
-        self._rotation_times = [t for t in self._rotation_times if t >= cutoff]
+    def _remember_replacement(self, new_id):
+        # A caller may reconnect with its stale copy of the original thread id.
+        # Resume the replacement in that case, even if several old ids point to it.
+        self._discarded_threads.pop(new_id, None)
+        for retired in self._discarded_threads:
+            self._discarded_threads[retired] = new_id
 
-    def _can_rotate_thread(self, now):
-        self._prune_rotations(now)
-        return len(self._rotation_times) < self.MAX_ROTATIONS_PER_WINDOW
+    def restore_rotation_guard(self, state):
+        wall, now = time.time(), time.monotonic()
+        # Earlier candidates recorded one timestamp without a cause.
+        oversized = state.get("last_oversized_rotation_at", state.get("last_rotation_at"))
+        def expiry(stamp, window):
+            if type(stamp) in (int, float) and 0 < stamp < 1e12:
+                return now + window - max(0.0, wall - stamp)
+            return 0.0
+        self._oversized_after = expiry(oversized, self.OVERSIZED_COOLDOWN_SECONDS)
+        if self._oversized_after > now:
+            self.last_oversized_rotation_at = oversized
+        recent = state.get("rotation_times", [oversized])
+        if isinstance(recent, list):
+            for stamp in recent[-self.MAX_ROTATIONS_PER_WINDOW:]:
+                end = expiry(stamp, self.ROTATION_WINDOW_SECONDS)
+                if end > now:
+                    self._rotations.append((end, stamp))
+
+    def rotation_state(self):
+        state = {}
+        if self._rotations:
+            state["rotation_times"] = [stamp for _, stamp in self._rotations]
+        if self.last_oversized_rotation_at is not None:
+            state["last_oversized_rotation_at"] = self.last_oversized_rotation_at
+        return state
+
+    def _reserve_rotation(self, thread_id, reason, frame_bytes=None):
+        now = time.monotonic()
+        oversized = reason == "codex_resume_frame_too_large"
+        self._rotations = [(end, stamp) for end, stamp in self._rotations if end > now]
+        log_id = thread_log_id(thread_id)
+        if (len(self._rotations) >= self.MAX_ROTATIONS_PER_WINDOW
+                or oversized and now < self._oversized_after):
+            LOG.warning("Codex rotation suppressed by anti-thrash limit (thread=%s reason=%s)", log_id, reason)
+            return False
+        wall = time.time()
+        self._rotations.append((now + self.ROTATION_WINDOW_SECONDS, wall))
+        if oversized:
+            self._oversized_after = now + self.OVERSIZED_COOLDOWN_SECONDS
+            self.last_oversized_rotation_at = wall
+        self._remember_discarded_thread(thread_id)
+        self.resume_cleared = True
+        self.cleared_thread_id = thread_id
+        self.session_id = self.context_pct = None
+        self._resumed_thread = False
+        self._thread_turns_ok = self._consecutive_turn_failures = 0
+        # The host commits both the guard and the retired id in one replacement of the seat ledger.
+        self.on_event({"kind": "session.cleared"})
+        LOG.warning("Codex replacing thread=%s reason=%s frame_bytes_at_detection=%s",
+                    log_id, reason, frame_bytes if frame_bytes is not None else "unknown")
+        return True
 
     async def _rotate_thread(self, diag, kind):
-        old_tid = self.session_id
         args = dict(cwd=str(self.workspace), sandbox="read-only", approvalPolicy="on-request", ephemeral=False)
-        self._remember_discarded_thread(old_tid)
         try:
             info = await self.rpc("thread/start", args)
             new_tid = required_field(info, "thread.id", str)
         except Incompatible:
             raise
         except (RpcError, TransportError, OSError, asyncio.TimeoutError) as exc:
-            self.resume_cleared = True
-            self.cleared_thread_id = old_tid
-            self.context_pct = None
-            self.session_id = None
-            self._resumed_thread = False
-            self._thread_turns_ok = 0
-            self._consecutive_turn_failures = 0
             LOG.warning(
                 "Codex poisoned-thread rotation failed (diag=%s, error_kind=%s, reason=%s); closing connection",
                 diag, kind, type(exc).__name__,
             )
             self.on_event({"kind": "usage", "usage": {"unknown": True}})
-            self.on_event({"kind": "session.cleared"})
             await self.close()
             return False
-        if new_tid == old_tid and new_tid in self._discarded_threads:
-            self._discarded_threads.remove(new_tid)
+        self._remember_replacement(new_tid)
         self.session_id = new_tid
         self.cleared_thread_id = None
         if self.model is None:
@@ -390,9 +433,8 @@ class CodexSession:
         self._thread_turns_ok = 0
         self._consecutive_turn_failures = 0
         LOG.warning(
-            "Codex rotated poisoned thread (diag=%s, error_kind=%s, model=%s, effort=%s, rotations=%d/%d)",
+            "Codex rotated poisoned thread (diag=%s, error_kind=%s, model=%s, effort=%s)",
             diag, kind, _safe_model_tag(self.model), _safe_effort_tag(self.effort),
-            len(self._rotation_times), self.MAX_ROTATIONS_PER_WINDOW,
         )
         self.on_event({"kind": "usage", "usage": {"unknown": True}})
         self.on_event({"kind": "session.opened", "resumed": False})
@@ -402,6 +444,17 @@ class CodexSession:
         if self.incompatible:
             raise Incompatible(self.incompatible)
         return await self.connection.request(method, params, self.control_timeout)
+
+    async def _resume_thread(self, args, thread_id):
+        params = dict(args, threadId=thread_id)
+        try:
+            return await self.rpc("thread/resume", dict(params, excludeTurns=True))
+        except RpcError as exc:
+            if not exc.exclude_turns_unsupported:
+                raise
+        # Older stable handshakes can explicitly reject the optional field.
+        # Retry the same saved thread once; never enable experimental permissions.
+        return await self.rpc("thread/resume", params)
 
     async def open(self, argv, *, log_path, profile_dir=None, profile_arg=None, resume_id=None):
         if self.connection:
@@ -455,15 +508,20 @@ class CodexSession:
             if resume_id and resume_id in self._discarded_threads:
                 self.resume_cleared = True
                 self.cleared_thread_id = resume_id
-                resume_id = None
+                resume_id = self._discarded_threads[resume_id]
+                if resume_id is None:
+                    # A prior ledger write could have failed before the replacement start.
+                    self.on_event({"kind": "session.cleared"})
             if resume_id:
                 try:
-                    info = await self.rpc("thread/resume", dict(args, threadId=resume_id))
+                    info = await self._resume_thread(args, resume_id)
                     resumed = required_field(info, "thread.id", str) == resume_id
                     if not resumed:
                         raise TransportError("thread_resume_mismatch")
-                except RpcError as exc:
-                    if not getattr(exc, "thread_fault", False):
+                except (RpcError, ResumeFrameTooLarge) as exc:
+                    if isinstance(exc, ResumeFrameTooLarge):
+                        self.last_error = exc.kind
+                    elif not exc.thread_fault:
                         code_val = exc.code if type(exc.code) is int else "unknown"
                         self.last_error = f"codex:rpc_error:{code_val}"[:_DIAG_MAX_LEN]
                         LOG.warning(
@@ -471,25 +529,14 @@ class CodexSession:
                             self.last_error,
                         )
                         raise
-                    now = time.monotonic()
-                    if not self._can_rotate_thread(now):
-                        LOG.warning(
-                            "Codex resume replacement suppressed by anti-thrash limit (rotations=%d/%d)",
-                            len(self._rotation_times), self.MAX_ROTATIONS_PER_WINDOW,
-                        )
+                    reason = exc.kind if isinstance(exc, ResumeFrameTooLarge) else "thread_fault"
+                    if not self._reserve_rotation(resume_id, reason, exc.frame_bytes):
                         raise
-                    self._rotation_times.append(now)
-                    self._remember_discarded_thread(resume_id)
-                    self.resume_cleared = True
-                    self.cleared_thread_id = resume_id
             if not resumed:
-                try:
-                    info = await self.rpc("thread/start", dict(args, ephemeral=False))
-                except (RpcError, TransportError, OSError, asyncio.TimeoutError):
-                    if self.cleared_thread_id:
-                        self.on_event({"kind": "session.cleared"})
-                    raise
+                info = await self.rpc("thread/start", dict(args, ephemeral=False))
             self.session_id = required_field(info, "thread.id", str)
+            if not resumed:
+                self._remember_replacement(self.session_id)
             self.cleared_thread_id = None
             self._resumed_thread = resumed
             self._thread_turns_ok = 0
@@ -859,17 +906,8 @@ class CodexSession:
                     (self._resumed_thread and self._thread_turns_ok == 0)
                     or self._consecutive_turn_failures >= self.POISONED_FAILURE_THRESHOLD
                 )
-                if poisoned:
-                    now = time.monotonic()
-                    if self._can_rotate_thread(now):
-                        self._rotation_times.append(now)
-                        await self._rotate_thread(diag, kind)
-                    else:
-                        LOG.warning(
-                            "Codex poisoned-thread rotation suppressed by anti-thrash limit "
-                            "(diag=%s, error_kind=%s, rotations=%d/%d)",
-                            diag, kind, len(self._rotation_times), self.MAX_ROTATIONS_PER_WINDOW,
-                        )
+                if poisoned and self._reserve_rotation(self.session_id, diag):
+                    await self._rotate_thread(diag, kind)
                 return {"stopReason": "failed"}
             reason = "cancelled" if cancelled or turn.get("status") == "interrupted" else "end_turn"
             if reason == "end_turn":
@@ -907,26 +945,8 @@ class CodexSession:
                         (self._resumed_thread and self._thread_turns_ok == 0)
                         or self._consecutive_turn_failures >= self.POISONED_FAILURE_THRESHOLD
                     ):
-                        now = time.monotonic()
-                        if self._can_rotate_thread(now):
-                            old_tid = self.session_id
-                            self._rotation_times.append(now)
-                            self._remember_discarded_thread(old_tid)
-                            self.resume_cleared = True
-                            self.cleared_thread_id = old_tid
-                            self.context_pct = None
-                            self.session_id = None
-                            self._resumed_thread = False
-                            self._thread_turns_ok = 0
-                            self._consecutive_turn_failures = 0
+                        if self._reserve_rotation(self.session_id, diag, exc.frame_bytes):
                             self.on_event({"kind": "usage", "usage": {"unknown": True}})
-                            self.on_event({"kind": "session.cleared"})
-                        else:
-                            LOG.warning(
-                                "Codex poisoned-thread rotation suppressed by anti-thrash limit "
-                                "(diag=%s, error_kind=%s, rotations=%d/%d)",
-                                diag, "rpc_error", len(self._rotation_times), self.MAX_ROTATIONS_PER_WINDOW,
-                            )
                 else:
                     self._consecutive_turn_failures = 0
             self.on_event({"kind": "error", "error_kind": getattr(exc, "kind", "model_error")})

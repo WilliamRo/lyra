@@ -385,6 +385,8 @@ class Session:
                                 hide_tag=lambda text: self._active_summary().text.hide_tag(text),
                                 env=env, show_program_names=cfg["show_program_names"],
                                 work_steps=lambda: self._active_summary().steps, **extra_kwargs)
+        if isinstance(self.adapter, CodexSession):
+            self.adapter.restore_rotation_guard(saved)
         self.summary = Summary(workspace=self.cfg["workspace"], audience="coarse")
         self.summary.text.header_tag = self.header_tag
         self.turn_active = False
@@ -544,13 +546,14 @@ class Session:
                 state["id"] = sid
             if claimed:
                 state["host_workspace_claimed"] = True
+            if isinstance(self.adapter, CodexSession):
+                state.update(self.adapter.rotation_state())
             if self.cfg.get("kind") == "codex" and sid:
                 state["thread_id"] = sid
             store.atomic_write_bytes(self.state_path, json.dumps(state).encode(), private_acl=True)
             self.saved_id = marker
         elif not sid and getattr(self.adapter, "cleared_thread_id", None):
             cleared_tid = self.adapter.cleared_thread_id
-            self.adapter.cleared_thread_id = None
             previous = store.read_json(self.state_path) or {}
             if previous.get("id") == cleared_tid or previous.get("thread_id") == cleared_tid:
                 cleaned = dict(previous)
@@ -559,10 +562,14 @@ class Session:
                 cleaned["introduced"] = False
                 cleaned["introduction_version"] = 0
                 cleaned["compaction"] = compact_state
+                if isinstance(self.adapter, CodexSession):
+                    cleaned.pop("last_rotation_at", None)
+                    cleaned.update(self.adapter.rotation_state())
                 if claimed:
                     cleaned["host_workspace_claimed"] = True
                 store.atomic_write_bytes(self.state_path, json.dumps(cleaned).encode(), private_acl=True)
                 self.saved_id = None
+            self.adapter.cleared_thread_id = None
 
     def _active_summary(self):
         return self._recovery_summary if self._recovery_summary is not None else self.summary

@@ -26,6 +26,19 @@ def emit(data):
     print(json.dumps(data), flush=True)
 
 
+def padded_frame(message, size):
+    before, after = json.dumps(message).split("FIXTURE_PADDING")
+    out = sys.stdout.buffer
+    out.write(before.encode())
+    block = b"x" * 65536
+    while size:
+        count = min(size, len(block))
+        out.write(block[:count])
+        size -= count
+    out.write(after.encode() + b"\n")
+    out.flush()
+
+
 def note(method, **params):
     emit({"method": method, "params": {"threadId": thread, **params}})
 
@@ -99,6 +112,29 @@ for raw in sys.stdin:
         result({**({"accountId": script["quota_account"]} if "quota_account" in script else {}), "rateLimits": {"limitId": "codex",
                 "primary": {"usedPercent": 17.2, "windowDurationMins": 10080, "resetsAt": 1800000000}, "secondary": None}})
     elif method in ("thread/resume", "thread/start"):
+        slim_request = method == "thread/resume" and params.get("excludeTurns") is True
+        if slim_request and script.get("reject_exclude_turns"):
+            fail(-32600, script["reject_exclude_turns"])
+            continue
+        if method == "thread/resume" and script.get("noise_bytes"):
+            padded_frame({"method": "fixture/noise", "params": {"id": request_id, "result": "FIXTURE_PADDING"}},
+                         script["noise_bytes"])
+        if method == "thread/resume" and script.get("resume_bytes") and not (slim_request and script.get("honor_exclude_turns")):
+            if script.get("large_error"):
+                frame = {"error": {"code": -32001, "message": "FIXTURE_PADDING"}}
+            else:
+                thread = params["threadId"]
+                info = ({"id": thread, "turns": [], "preview": "FIXTURE_PADDING"} if script.get("large_preview")
+                        else {"id": thread, "turns": [{"text": "FIXTURE_PADDING"}]})
+                frame = {"result": {"thread": info,
+                                    "model": "fixture", "reasoningEffort": "low"}}
+            if script.get("surround_resume"):
+                note("fixture/before")
+            packet = {**frame, "id": request_id} if script.get("id_last") else {"id": request_id, **frame}
+            padded_frame(packet, script["resume_bytes"])
+            if script.get("surround_resume"):
+                note("fixture/after")
+            continue
         if method == "thread/resume" and script.get("reject_resume"):
             reject = script["reject_resume"]
             if isinstance(reject, dict):

@@ -691,13 +691,14 @@ class FilterTests(IsolatedHome, unittest.TestCase):
 
 
 class AdapterTests(IsolatedHome, unittest.IsolatedAsyncioTestCase):
-  async def start(self, script, *, resume=None, policy='read_only'):
+  async def start(self, script, *, resume=None, policy='read_only', observer=None):
     self.events = []
     self.trace = self.home / 'trace.jsonl'
     self.log = self.home / 'state' / 'child.log'
     spec = self.home / 'script.json'
     spec.write_text(json.dumps(script), encoding='utf-8')
     client = AcpSession(self.workspace, self.events.append, policy=policy)
+    client.probe_observer = observer
     argv = [sys.executable, '-B', str(FAKE), '--script', str(spec), '--trace', str(self.trace)]
     self.addAsyncCleanup(client.close)
     await client.open(argv, log_path=self.log, profile_dir=self.home / 'unused-profile', resume_id=resume)
@@ -1116,12 +1117,22 @@ sys.stdin.buffer.read()
           session_payload = {'models': models}
           if session_opts is not None:
             session_payload['configOptions'] = session_opts
+          update_received = asyncio.Event()
+
+          def observe(direction, msg):
+            if (direction == 'in' and msg.get('method') == 'session/update'
+                and msg['params']['update'].get('sessionUpdate') == 'config_option_update'):
+              update_received.set()
+
           client = await self.start({
             'session': session_payload,
             'handshake': {method: {phase: [
               {'update': {'sessionUpdate': 'config_option_update', 'configOptions': update_opts}}
             ]}},
-          }, resume=resume_id)
+          }, resume=resume_id, observer=observe)
+          if phase == 'after':
+            # The peer flushes the reply and update separately. open() can finish between them.
+            await asyncio.wait_for(update_received.wait(), 4)
           if expected is None:
             self.assertEqual(client.config_options, [])
           else:

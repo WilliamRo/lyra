@@ -1,6 +1,7 @@
 """Bidirectional newline-delimited JSON-RPC 2.0 for an ACP child process."""
 
 import asyncio
+import hashlib
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -14,6 +15,7 @@ from .config import noninteractive_git_env
 
 
 MAX_LINE = 8 * 1024 * 1024
+FRAME_HEAD_BYTES = 4096
 _LOG = logging.getLogger(__name__)
 
 
@@ -65,42 +67,157 @@ _THREAD_FAULT_RE = re.compile(
 )
 
 
-async def _frames(stream):
+# Match only the app-server's top-level response prefix. A request or notification
+# can contain arbitrary nested ids, none of which identifies a pending response.
+_RESPONSE_HEAD = re.compile(
+    rb'^\s*\{\s*(?:"jsonrpc"\s*:\s*"2\.0"\s*,\s*)?"id"\s*:\s*'
+    rb'(\d{1,18})\s*,\s*"(result|error)"\s*:'
+)
+
+
+class _ResponseEnvelope:
+  """Collect outer JSON fields while discarding nested values, even across reads."""
+  _outside = re.compile(rb'["{}\[\]]')
+  _inside = re.compile(rb'["\\]')
+
+  def __init__(self):
+    self.header = bytearray()
+    self.closers = []
+    self.quoted = self.escaped = False
+
+  def _keep(self, data, start, end):
+    if len(self.header) + end - start > FRAME_HEAD_BYTES:
+      self.header = None
+    else:
+      self.header.extend(data[start:end])
+
+  def feed(self, data):
+    if self.header is None or not data:
+      return
+    pos = int(self.escaped)
+    self.escaped = False
+    start = 0 if len(self.closers) <= 1 else None
+    while pos < len(data):
+      token = (self._inside if self.quoted else self._outside).search(data, pos)
+      if token is None:
+        break
+      i, pos = token.start(), token.end()
+      ch = data[i]
+      if ch == ord('"'):
+        self.quoted = not self.quoted
+      elif self.quoted:
+        self.escaped = pos == len(data)
+        pos += 1  # Skip the escaped byte, including when it starts the next chunk.
+      elif ch in b'{[':
+        if len(self.closers) == 1:
+          self._keep(data, start, pos)
+          if self.header is None:
+            return
+          start = None
+        if len(self.closers) >= 256:
+          self.header = None
+          return
+        self.closers.append(ord('}') if ch == ord('{') else ord(']'))
+      else:
+        if not self.closers or self.closers.pop() != ch:
+          self.header = None
+          return
+        if len(self.closers) == 1:
+          start = i
+    if start is not None:
+      self._keep(data, start, len(data))
+
+  def response(self):
+    if self.header is None or self.closers or self.quoted:
+      return None
+    try:
+      msg = json.loads(self.header)
+    except (ValueError, RecursionError):
+      return None
+    if (isinstance(msg, dict) and type(msg.get('id')) is int and 'method' not in msg
+        and msg.get('jsonrpc', '2.0') == '2.0' and ('result' in msg) != ('error' in msg)):
+      return msg['id'], 'result' in msg
+    return None
+
+
+def thread_log_id(thread_id):
+  # Only UUIDs are logged verbatim. Other ids may contain provider text.
+  if not isinstance(thread_id, str):
+    return "unknown"
+  if re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", thread_id):
+    return thread_id
+  return "sha256-" + hashlib.sha256(thread_id.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+async def _frames(stream, reject=None):
   pending = bytearray()
-  skipping = False
+  skipped = 0
+  dropped_thread = None
+  envelope = None
   emitted = 0
   while True:
     chunk = await stream.read(65536)
     if not chunk:
-      if pending:
+      if pending or skipped:
         _LOG.warning('Dropped unterminated ACP frame')
       return
     pieces = chunk.split(b'\n')
     for index, piece in enumerate(pieces):
       complete = index < len(pieces) - 1
-      if not skipping:
-        if len(pending) + len(piece) > MAX_LINE:
-          _LOG.warning('Dropped oversized ACP frame')
-          pending.clear()
-          skipping = True
-        else:
-          pending.extend(piece)
+      if skipped:
+        skipped += len(piece)
+        if envelope is not None:
+          envelope.feed(piece)
+      elif len(pending) + len(piece) > MAX_LINE:
+        skipped = len(pending) + len(piece)
+        if reject is not None:
+          head = pending[:FRAME_HEAD_BYTES]
+          head.extend(piece[:FRAME_HEAD_BYTES - len(head)])
+          match = _RESPONSE_HEAD.match(head)
+          if match:
+            dropped_thread = reject(int(match[1]), match[2] == b'result', skipped)
+          else:
+            envelope = _ResponseEnvelope()
+            envelope.feed(pending)
+            envelope.feed(piece)
+        pending.clear()
+      else:
+        pending.extend(piece)
       if complete:
-        if not skipping and pending.strip():
-          yield bytes(pending)
+        if skipped:
+          if envelope is not None:
+            response = envelope.response()
+            if response is not None:
+              dropped_thread = reject(*response, skipped)
+            else:
+              _LOG.warning('Oversized frame has no identifiable response id')
+            envelope = None
+          if dropped_thread:
+            _LOG.warning('Dropped oversized Codex resume thread=%s bytes=%d reason=codex_resume_frame_too_large',
+                         dropped_thread, skipped)
+            dropped_thread = None
+          else:
+            _LOG.warning('Dropped oversized ACP frame (%d bytes)', skipped)
+          skipped = 0
+        elif pending and not pending.isspace():
+          frame, pending = pending, bytearray()
+          yield frame
+          del frame
           emitted += 1
           if emitted % _FRAME_YIELD_EVERY == 0:
             await asyncio.sleep(0)
         pending.clear()
-        skipping = False
 
 
 class RpcError(Exception):
-  def __init__(self, code, *, thinking_disabled=False, thread_fault=False, structured_non_thread_fault=False):
+  def __init__(self, code, *, thinking_disabled=False, thread_fault=False, structured_non_thread_fault=False,
+               exclude_turns_unsupported=False, frame_bytes=None):
     self.code = code
     self.thinking_disabled = bool(thinking_disabled)
     self.thread_fault = bool(thread_fault)
     self.structured_non_thread_fault = bool(structured_non_thread_fault)
+    self.exclude_turns_unsupported = exclude_turns_unsupported
+    self.frame_bytes = frame_bytes
     super().__init__('RPC error ' + str(code))
 
 
@@ -108,6 +225,13 @@ class TransportError(Exception):
   def __init__(self, kind):
     self.kind = kind
     super().__init__(kind)
+
+
+class ResumeFrameTooLarge(TransportError):
+  def __init__(self, request_id, frame_bytes):
+    self.request_id = request_id
+    self.frame_bytes = frame_bytes  # Lower bound when the line is still arriving.
+    super().__init__('codex_resume_frame_too_large')
 
 
 class Connection:
@@ -119,6 +243,7 @@ class Connection:
     self.on_notification = on_notification
     self.on_request = on_request
     self._pending = {}
+    self._resuming_threads = {}
     self._next_id = 1
     self.inbound_seq = 0
     self.last_response_seq = 0
@@ -200,6 +325,8 @@ class Connection:
     self._next_id += 1
     future = asyncio.get_running_loop().create_future()
     self._pending[ident] = future
+    if self.envelope == 'lite' and method == 'thread/resume':
+      self._resuming_threads[ident] = params.get("threadId")
     try:
       async def exchange():
         await self._write({'id': ident, 'method': method, 'params': params})
@@ -207,6 +334,7 @@ class Connection:
       return await asyncio.wait_for(exchange(), timeout)
     finally:
       self._pending.pop(ident, None)
+      self._resuming_threads.pop(ident, None)
       if not future.done():
         future.cancel()
       elif not future.cancelled():
@@ -215,7 +343,7 @@ class Connection:
   async def notify(self, method, params):
     await self._write({'method': method, 'params': params})
 
-  async def _dispatch(self, msg):
+  async def _dispatch(self, msg, frame_bytes=None):
     if self.observer and isinstance(msg, dict):
       self.observer("in", msg)
     if not isinstance(msg, dict) or msg.get('jsonrpc', '2.0' if self.envelope == 'lite' else None) != '2.0':
@@ -253,6 +381,10 @@ class Connection:
       thinking_disabled = (
         code == -32602 and 'thinking' in lower and 'disabled' in lower
       )
+      exclude_turns_unsupported = code in (-32600, -32602) and (
+        lower == 'thread/resume.excludeturns requires experimentalapi capability'
+        or re.search(r"""\bunknown field ["'`]excludeturns["'`]""", lower) is not None
+      )
       data_info = data.get('codexErrorInfo') if isinstance(data, dict) else None
       if isinstance(data_info, dict):
         data_info = next(iter(data_info), None)
@@ -277,19 +409,37 @@ class Connection:
         thinking_disabled=thinking_disabled,
         thread_fault=thread_fault,
         structured_non_thread_fault=structured_non_thread_fault,
+        exclude_turns_unsupported=exclude_turns_unsupported, frame_bytes=frame_bytes,
       ))
     else:
       self.last_response_seq = self.inbound_seq
       future.set_result(msg['result'])
 
+  def _reject_large(self, ident, success, size):
+    future = self._pending.get(ident)
+    if future is None or future.done():
+      return
+    if ident in self._resuming_threads and success:
+      future.set_exception(ResumeFrameTooLarge(ident, size))
+      return thread_log_id(self._resuming_threads[ident])
+    # An oversized error or a reply to a different RPC cannot retire the thread.
+    future.set_exception(TransportError('rpc_frame_too_large'))
+
   async def _read(self):
     reason = 'agent_exited'
     try:
-      async for frame in _frames(self.process.stdout):
+      reject = self._reject_large if self.envelope == 'lite' else None
+      async for frame in _frames(self.process.stdout, reject):
         try:
-          await self._dispatch(json.loads(frame.decode('utf-8')))
+          msg = json.loads(frame.decode('utf-8'))
+          await self._dispatch(msg, len(frame))
+          del msg
         except (ValueError, RecursionError):
           _LOG.warning('Dropped malformed ACP frame')
+        finally:
+          del frame
+    except TransportError as exc:
+      reason = exc.kind
     except Exception:
       reason = 'protocol_error'
     finally:
