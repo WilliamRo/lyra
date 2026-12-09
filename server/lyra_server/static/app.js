@@ -646,13 +646,7 @@ const S = {
   taskJump: null,
   // In-thread search ("Search chat").
   ts: { open: false, q: '', results: [], sel: 0, page: 1, seq: 0, timer: null, loading: false, error: '', shown: false, abort: null },
-  // Stage 5E reactions, per message id: writes (Map emoji -> { desired, sent, settled }: one request in
-  // flight per emoji, coalesced), a sequence per single-message re-read so only the newest commits, the
-  // newest re-read's list (latest: { at, reactions }, so an older transcript read never undoes it), and
-  // the message whose actions a tap opened.
-  // shown: per message, the start and list of the newest read already shown (single-message or transcript);
-  // inflight: start times of reads still out (Map start -> count), so no record they need is pruned;
-  // keepMs: how long records are kept otherwise (tests shorten it).
+  // Reactions state per message id: writes, latest read, shown reads, in-flight read counts, and tapped id.
   rx: { writes: new Map(), probe: new Map(), shown: new Map(), inflight: new Map(), keepMs: 120000, tapped: null },
   pinsCache: new Map(),
   pinsSeq: 0,
@@ -1014,6 +1008,41 @@ async function api(method, path, body, headers = {}, extra = {}) {
 
 function isGuest() { return S.role === 'guest'; }
 
+const _zapClear = (ids, hide) => ids.forEach((id) => { const el = $(id); if (el) { clear(el); if (hide) el.hidden = true; } });
+const _zapVal = (ids) => ids.forEach((id) => { if ($(id)) $(id).value = ''; });
+const _zapText = (ids, hide) => ids.forEach((id) => { const el = $(id); if (el) { el.textContent = ''; if (hide) el.hidden = true; } });
+const _zapHide = (ids) => ids.forEach((id) => { if ($(id)) $(id).hidden = true; });
+
+function resetProjectDialog() {
+  if (typeof projectDialogSeq !== 'undefined') projectDialogSeq += 1;
+  if (typeof editingProject !== 'undefined') editingProject = null;
+  $('project-form')?.reset();
+  _zapVal(['pf-name', 'pf-desc']);
+  _zapClear(['pf-status', 'pf-members', 'pf-avatar-face']);
+  if (typeof memberPickers !== 'undefined') memberPickers.delete('pf-members');
+  _zapHide(['pf-avatar-row']);
+  $('pf-avatar')?.removeAttribute('aria-label');
+  _zapText(['pf-error']);
+}
+
+function resetTaskDialog() {
+  if (typeof taskDialogSeq !== 'undefined') taskDialogSeq += 1;
+  if (typeof taskDialogOpenSeq !== 'undefined') taskDialogOpenSeq = null;
+  if (typeof pendingTaskEdit !== 'undefined') pendingTaskEdit = null;
+  if (typeof editingTask !== 'undefined') editingTask = null;
+  if (typeof editingTaskVersion !== 'undefined') editingTaskVersion = null;
+  if (typeof taskProject !== 'undefined') taskProject = null;
+  if (typeof conflictTask !== 'undefined') conflictTask = null;
+  if (typeof taskSavingSeq !== 'undefined') taskSavingSeq = null;
+  if (typeof stopTaskAssignment === 'function') stopTaskAssignment();
+  $('task-form')?.reset();
+  _zapVal(['tf-title', 'tf-desc', 'tf-blocked']);
+  _zapClear(['tf-status', 'tf-priority', 'tf-assignees', 'tf-conflict-fields']);
+  if (typeof memberPickers !== 'undefined') memberPickers.delete('tf-assignees');
+  _zapHide(['tf-blocked-wrap', 'tf-conflict']);
+  _zapText(['tf-project', 'tf-error']);
+}
+
 let previousPrincipal = null, signingOut = null;
 function showLogin(ended = false) {
   const guest = isGuest();
@@ -1021,8 +1050,17 @@ function showLogin(ended = false) {
   signingOut = null;
   if (S.me) previousPrincipal = S.me.principal_id;
   if (guest) history.replaceState(null, '', '/guest');
+  workInspector?.reset?.();
+  window.LyraImgPop?.reset?.();
   for (const d of document.querySelectorAll('dialog[open]')) d.close();
   closeWorkPop();
+  document.querySelectorAll('select').forEach((sel) => sel.dispatchEvent(new Event('lyra-select-dismiss', { bubbles: true })));
+  resetProjectDialog();
+  resetTaskDialog();
+  closeThreadSearch(false, true);
+  cancelDetails();
+  if (typeof clearMemberSettings === 'function') clearMemberSettings();
+  if (typeof memberDrawer !== 'undefined') memberDrawer = null;
   if (S.me) clearQuestionDrafts();
   S.role = null; S.me = null; delete document.body.dataset.role;
   S.lastEventId = S.seenEventId = S.convsEventId = null; S.board = S.conv = S.msgsConvId = S.replyTo = null;
@@ -1033,13 +1071,22 @@ function showLogin(ended = false) {
   S.questions = []; S.questionKeys = null; S.questionFetch.noticeKeys = null; S.questionsExpanded = false; S.currentQuestionKey = null;
   closeResolvedQuestionNotices(new Set());
   cancelComposerFocus(); S.navigation++; S.win = freshWindow(S.win.gen + 1); S.qcards.clear(); resetNoticeStream(); S.noticeWatermarks.clear();
-  for (const id of ['messages','conv-list','projects','roster-groups','conv-header','guest-identity']) clear($(id));
+  _zapClear(['messages', 'conv-list', 'projects', 'roster-groups', 'conv-header', 'guest-identity']);
   renderTaskStrip(null);
-  $('compose-body').value = '';
-  // Drafts and view state stay in localStorage, so the same thread returns after sign-in.
+  _zapVal(['compose-body', 'compose-files', 'qs-input', 'members-filter', 'av-name', 'av-file']);
+  setComposeError('');
+  _zapText(['compose-fit', 'compose-route', 'compose-image-note'], true);
+  if ($('compose-route')) { delete $('compose-route').dataset.tip; delete $('compose-route').dataset.route; }
+  // Drafts and view state stay in localStorage (namespaced per account), so the same account restores cleanly.
   // The ended session's work stops: no resync retries, no requests still in flight.
   stopEvents();
-  closeNotifyMenu(false);
+  closeTransientMenusForZoom();
+  _zapClear(['compose-attachments', 'conv-menu', 'agent-menu', 'msg-menu', 'ref-choice-menu', 'task-prio-menu', 'unread-menu', 'toasts', 'org-memory-host', 'sv-kind', 'sv-status', 'lifecycle-body', 'members-heading', 'members-subtitle', 'members-options', 'members-notice', 'members-body', 'av-preview-face']);
+  _zapClear(['reply-to', 'guest-needs', 'needs', 'pinned-bar', 'pinned-popover', 'qs-pager', 'qs-list', 'av-mcp'], true);
+  if ($('qs-list')) $('qs-list').hidden = false;
+  _zapHide(['pinned-backdrop', 'members-add-tray']);
+  $('hash-menu')?.querySelectorAll('.hash-menu-header span, .hash-menu-header code').forEach((n) => { n.textContent = ''; });
+  _zapText(['unread-note', 'sv-error', 'host-dialog-host', 'host-error', 'pool-dialog-detected', 'pool-dialog-error', 'av-preview-name', 'av-preview-handle', 'av-error']);
   if (window.LyraGuestAdmin && document.getElementById('guest-admin-content')) window.LyraGuestAdmin.clear();
   favorites.reset();
   S.focusedAgentId = null;
@@ -1053,12 +1100,27 @@ function showLogin(ended = false) {
   S.poolsPage = 1; S.poolsLoosePage = 1; S.poolMemberPages = {}; S.pendingProjectPageId = null; S.revokedAdminPage = 1;
   S.agentPages = { hosts: 1, groups: {}, pools: {}, revoked: 1 };
   S.qs.page = 1; S.qs.sel = 0;
+  S.qs.msgSeq = (S.qs.msgSeq || 0) + 1;
+  clearTimeout(S.qs.msgTimer);
+  if (S.qs.msgAbort) { S.qs.msgAbort.abort(); S.qs.msgAbort = null; }
+  S.qs.msgs = []; S.qs.msgQ = '';
   S.servers.page = 1; S.servers.loaded = S.servers.loading = false; S.servers.seq += 1;
-  S.ts.page = 1; S.ts.sel = 0;
   senateLoadSeq += 1;
   senateLoading = false;
   senateCharterSeq += 1;
+  showCodeSeq += 1;
+  orgMemoryOpenSeq += 1;
   if (MOD.senate) MOD.senate.resetSession();
+  else {
+    _zapClear(['invite-code'], true);
+    if ($('senate-status')) {
+      clear($('senate-status'));
+      delete $('senate-status').dataset.shape;
+      $('senate-status').classList.remove('has-consul');
+    }
+    _zapClear(['invites', 'storage', 'servers-list', 'servers-detail']);
+    _zapText(['invites-count', 'servers-error']);
+  }
   paneRenderKeys.delete($('pane-senate'));
   if (typeof TH !== 'undefined') { TH.page = null; }
   if (recentViews) recentViews.seed(null);
@@ -1071,10 +1133,11 @@ function showLogin(ended = false) {
   renderChatTabs();
   clearProjectMemory();
   projectDetails = null;
-  pendingTaskEdit = null;
   storageSnapshot = null;
   clearSenateNotebooks();
   safeResetMemoryCitations();
+  const omToasts = $('org-memory-dialog')?.querySelector('.toasts');
+  if (omToasts) clear(omToasts);
   window.LyraMemoryNotebook?.clearAllDrafts();
   resetRefTipCaches();
   closeRefChoiceMenu(false);
@@ -1094,9 +1157,16 @@ function showLogin(ended = false) {
   S.session.abort();
   S.pendingUploads.clear();
   S.session = new AbortController();
-  if ($('avatar-dialog').open) $('avatar-dialog').close();
+  editingServer = editingHost = null;
+  $('server-form')?.reset();
+  $('host-form')?.reset();
+  $('pool-rename-form')?.reset();
+  $('avatar-form')?.reset();
+  if ($('lifecycle-body')) delete $('lifecycle-body').dataset.messageId;
+  if ($('avatar-dialog')?.open) $('avatar-dialog').close();
   if ($('pool-dialog') && $('pool-dialog').open) $('pool-dialog').close();
-  if (workInspector && workInspector.isOpen()) workInspector.close({ immediate: true });
+  if (typeof AV_PENDING !== 'undefined') AV_PENDING.clear();
+  if (typeof AV_CONFIRMED !== 'undefined') AV_CONFIRMED.clear();
   if (agentMemoryDrawer) agentMemoryDrawer.reset();
   S.agentDiagOpen.clear();
   AV.session += 1;
@@ -2444,8 +2514,8 @@ function connectEvents() {
     }
   };
   es.onerror = () => dropConnection(es);      // also covers failures before the stream ever opened
+  es.addEventListener('signed-out', () => { if (es === S.es) showLogin(isGuest()); });
   if (isGuest()) {
-    es.addEventListener('signed-out', () => { if (es === S.es) showLogin(true); });
     es.addEventListener('workspace', (ev) => {
       if (es !== S.es) return;
       S.conn.lastBeat = Date.now();
@@ -2474,10 +2544,10 @@ function dropConnection(es) {
   }
   setConn(false);
   planReconnect();          // the banner shows now and the retry is scheduled no matter what follows
-  // Only the guest session that started this check can be expired by its response.
+  // Only the session that started this check can be expired by its response.
   const session = S.session;
   api('GET', passiveRead('/api/v1/auth/me'), undefined, {}, { timeoutMs: 5000 }).catch(e => {
-    if (e.status === 401 && session === S.session && isGuest()) showLogin(true);
+    if (e.status === 401 && session === S.session) showLogin(isGuest());
   });
 }
 
@@ -5670,12 +5740,7 @@ $('agent-menu').addEventListener('keydown', (ev) => {
   else if (ev.key === 'ArrowUp') { ev.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
 });
 document.addEventListener('pointerdown', (ev) => { if (!ev.target.closest('#agent-menu')) closeAgentMenu(false); });
-// Right-click (or a long press) on an agent's avatar anywhere opens the same agent menu as its card: "Message <name>"
-// opens the DM. Capture phase, so a sender's avatar in a thread opens the agent menu, not the message menu. The card
-// keeps its own handler. Inside a form dialog (.form-sheet: the project and task forms, the avatar editor, host and
-// server forms) the avatar keeps the browser's menu, since leaving for a DM would drop the form's unsaved edits.
-// Read-only dialogs (Task history, the quick switcher) get the menu. A revoked or unknown agent's avatar also keeps
-// the browser's menu, and the message row's own menu stays out of it. An avatar that isn't an agent's is ignored.
+// Right-click on an admitted non-form agent avatar opens its agent menu (excluding row/picker/form dialogs).
 document.addEventListener('contextmenu', (ev) => {
   const el = ev.target.closest && ev.target.closest('[data-agent-avatar-id]');
   if (!el || el.closest('.agent-row, .proj-mem-row, dialog.form-sheet')) return;
@@ -5687,30 +5752,10 @@ document.addEventListener('contextmenu', (ev) => {
   openAgentMenu(ev, a, el);
 }, true);
 
-// The dialog edits a draft; the preview is the real avatar renderer on the draft. Pictures upload at
-// once (the server stores them and answers with their URL; no local data: or blob: preview, so the
-// page keeps img-src 'self'), while the name, icon and color are saved together with Save.
-// session: bumped on every open, so a late Save or upload from an earlier opening never touches the
-// dialog of a later one (it still updates the agent it was for).
-// Task #24: the same editor serves projects (kind 'project', opened from Edit project): no name field
-// (the project dialog has one), a rounded-square preview and swatches, uploads to the project route, and
-// Save patches the project's avatar only.
-// AV_PENDING: the writes still in flight per target ('agent:7', 'project:3'), not per opening, so Escape
-// and reopening the same agent or project still sees them (Sama's review and rechecks):
-// - upload (true while a picture uploads): the server sets the picture before it answers, so a Save sent
-//   meanwhile (its draft has no picture yet) would drop it. When it settles, the picture lands in whichever
-//   draft is open for that target, beside the icon and color chosen meanwhile; a failure only clears it.
-// - save ({name, avatar} while a Save is in flight): an opening meanwhile starts from that value, reads
-//   "Saving…" and takes no changes; once the Save settles it starts again from the saved avatar, or from
-//   the previous one with the error.
-// Either keeps Save, Enter, Upload and "Use icon instead" waiting, so two writes never cross.
+// Shared agent/project avatar editor draft; AV_PENDING serializes in-flight uploads/saves per target.
 const AV = { kind: 'agent', target: null, draft: null, session: 0, mobileView: 'account' };
 const AV_PENDING = new Map();
-// AV_CONFIRMED: per target, the avatar (and agent name) the server last confirmed to this editor: read from
-// the board when an editor opens, then moved by every upload or Save that succeeds, whichever opening sent
-// it. Save compares the draft with it, never with the object captured at open time: a board refresh (any
-// incoming message) replaces that object, so an upload's picture never reached it and "Use icon instead"
-// after an upload looked like no change, and nothing was sent (Dennis's QA).
+// Server-confirmed avatar baseline per target key (survives board refreshes across uploads).
 const AV_CONFIRMED = new Map();
 
 function avatarConfirmed(key, fallback) { return AV_CONFIRMED.get(key) || fallback; }
@@ -7194,11 +7239,7 @@ $('conv-menu').addEventListener('keydown', (ev) => {
 document.addEventListener('pointerdown', (ev) => { if (!ev.target.closest('#conv-menu')) closeConvMenu(false); });
 
 // --- Unread quick list (Task #26) -----------------------------------------------------------
-// William (#1248, #1251): Tab (not typing, no dialog), or a click on the Chats tab while on Chats, opens a
-// menu under the Chats tab with every chat that has unread messages for the owner (the badge rule, so
-// agent-to-agent chatter never counts): mentions of the owner first, then the newest message. A row opens
-// the chat like a list click, at the first unread mention (#20). Escape, or a click outside, closes it and
-// gives focus back. With nothing unread, a brief "No unread chats" note in a polite live region.
+// Tab (not typing, no open dialog/menu) or clicking active Chats opens the unread menu under Chats.
 
 function chatsTab() { return document.querySelector('.tab[data-tab="chats"]'); }
 
@@ -7364,14 +7405,7 @@ document.addEventListener('pointerdown', (ev) => {
   if (hadFocus) refocusAfterOutsideClick(m.back || chatsTab(), ev.pointerId);
 });
 
-// QA (Dennis #1356, #1401): the click's own focus change comes after this pointerdown, and on touch only
-// after the finger lifts (the compatibility mousedown, however long the press). So nothing settles while the
-// gesture lasts: after its pointerup, the click (or, without one, a short wait for touch's mouse events)
-// settles it; a pointercancel (a scroll) sends no mouse events and settles at once. Then focus left on <body>
-// or on the hidden row goes back to the opener; a field, button or message the gesture focused keeps it.
-// There is no time limit while the finger is down, however long the press (QA round 3, Dennis #1425: a 15 s
-// cap used to settle mid-press). Only the latest outside click counts: a new one, the next click anywhere, or
-// the list opening again ends the one still waiting, so nothing lingers.
+// Defer outside-click refocus until pointerup/compatibility mousedown completes (canceling prior pending refocus).
 function cancelOutsideRefocus() {
   if (S.unreadRefocus) S.unreadRefocus.cancel();
   S.unreadRefocus = null;
@@ -8608,7 +8642,7 @@ function openWithHuman(person, opts) {
   const full = personById(person.id) || person;
   S.conv = { id: null, kind: 'human_dm', pendingTo: full, members: [full],
     shared: full.shared || [],
-    audit_notice: !!(isGuest() && full.kind === 'guest') };
+    audit_notice: false };
   S.msgs = [];
   S.view.selectedConvId = null;
   S.view.pendingAgentId = null;
@@ -8797,14 +8831,11 @@ function renderThreadHeader() {
   if (S.conv.kind === 'human_dm') {
     const peer = convHumanPeer(S.conv);
     if (!peer) { head.append(h('span', { class: 'muted conv-who', text: 'Direct message' }), searchToggle()); return; }
-    const audit = (S.conv.audit_notice || (isGuest() && peer.kind === 'guest'))
-      ? 'Visible to the workspace owner for audit' : null;
     const subParts = [peer.handle ? '@' + peer.handle : null, humanSharedText(S.conv, peer)].filter(Boolean);
     head.append(avatar(peer, 'md', { status: null }),
       h('div', { class: 'conv-who' },
         h('div', { class: 'who-name' }, h('span', { text: peer.display_name }), humanRolePill(peer)),
-        h('div', { class: 'who-sub', text: subParts.join(' · ') }),
-        audit ? h('div', { class: 'who-audit', text: audit }) : null),
+        h('div', { class: 'who-sub', text: subParts.join(' · ') })),
       searchToggle());
     return;
   }
@@ -10601,12 +10632,7 @@ $('compose-send').addEventListener('pointerdown', (ev) => {
 });
 
 // --- Stage 5G: the soft keyboard on iOS Safari --------------------------------------------------
-// iOS keeps the layout viewport (and 100dvh) at full height when the keyboard opens and scrolls the page
-// instead, so the header slides off the top and a dark gap opens under the composer. On touch devices
-// whose visual viewport becomes much shorter than the layout viewport (not a pinch zoom), the app follows
-// the visual viewport: --app-h and --app-top on <html> (CSSOM, never a style attribute) and data-kb="1",
-// which the stylesheet turns into a fixed, keyboard-tall shell. Android Chrome resizes the layout itself
-// (interactive-widget=resizes-content) and desktops never shrink, so neither ever enters this state.
+// Follow shortened visual viewport on touch devices (--app-h/--app-top on <html>, data-kb="1") for fixed shell height.
 
 function syncKeyboard() {
   KB.frame = 0;
@@ -11005,6 +11031,10 @@ async function checkRestoredAttachment(item, img) {
   } catch (_e) { /* leave the staged attachment intact */ }
   item.checking = false;
   if (signal.aborted || item.removed || !S.staged.includes(item)) return;
+  if (status === 401 && S.me) {
+    showLogin(isGuest());
+    return;
+  }
   if (status === 404 || status === 410) {
     item.removed = true;
     S.staged.splice(S.staged.indexOf(item), 1);
@@ -12218,13 +12248,13 @@ async function openProjectDialog(p) {
   $('pf-error').textContent = '';
   if (typeof setMemberPicker !== 'function') {
     try { await ensureMembers(); } catch (err) {
-      if (seq !== projectDialogSeq) return;
+      if (seq !== projectDialogSeq || !S.me || $('main').hidden) return;
       const box = $('pf-members');
       if (box) renderLazyError(box, () => openProjectDialog(p), err);
       if (!$('project-dialog').open) $('project-dialog').showModal();
       return;
     }
-    if (seq !== projectDialogSeq) return;
+    if (seq !== projectDialogSeq || !S.me || $('main').hidden) return;
   }
   setMemberPicker('pf-members', agents, p?.members || [], p?.pm_principal_id, false);
   if (!$('project-dialog').open) $('project-dialog').showModal();
@@ -12442,7 +12472,7 @@ async function openTaskDialog(p, t, preset) {
   const request = { origin: taskEditOrigin() };
   pendingTaskEdit = request;
   const isCurrent = () => request === pendingTaskEdit && seq === taskDialogSeq
-    && !$('main').hidden && request.origin === taskEditOrigin();
+    && !!S.me && !$('main').hidden && request.origin === taskEditOrigin();
   try {
     if (t && !('description' in t)) {
       try {
@@ -13700,9 +13730,10 @@ async function showCode(code, who, handle) {
       if (seq === showCodeSeq) renderLazyError(box, () => showCode(code, who, handle), err);
       return;
     }
-    if (seq !== showCodeSeq || !window.LyraConnectPrompt) return;
+    if (seq !== showCodeSeq || !S.me || $('main').hidden || !window.LyraConnectPrompt) return;
     clear(box);
   }
+  if (seq !== showCodeSeq || !S.me || $('main').hidden) return;
   const CP = window.LyraConnectPrompt;
   let mode = CP.DEFAULT_MODE;
   let flashTimer = null;
@@ -15361,12 +15392,7 @@ function nextUnread() {
   }
 }
 
-// Owner rule (Stage 4F, Design Constitution): Tab never moves focus between the board's controls,
-// tabs, buttons, cards or fields. The open @mention list keeps Tab (the composer's own handler
-// picks the handle); in a text field focus simply stays put. Task #26: anywhere else (not typing, no
-// menu or dialog open, no modifier) a plain Tab opens the Unread quick list. Capture phase, so it runs first.
-// Task #77 (chris #4714): the Senate popovers and the open Appoint Senator form follow the dialog route, so Tab
-// in them keeps focus in place and leaves Unread closed.
+// Tab never moves focus between controls; in-mention picks handle, plain idle Tab opens unread menu.
 document.addEventListener('keydown', (ev) => {
   if (ev.key !== 'Tab' || ev.isComposing) return;
   const t = ev.target && ev.target.closest ? ev.target : null;

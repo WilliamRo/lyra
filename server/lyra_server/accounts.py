@@ -54,6 +54,7 @@ class AccountsMixin:
       c.execute('UPDATE users SET password_hash=? WHERE id=?',
                 (security.hash_password(password), row['id']))
       c.execute('DELETE FROM web_sessions WHERE user_id=?', (row['id'],))
+    self.events.notify_sessions()
     return {'username': username, 'sessions_cleared': True}
 
   # --- sign-in -------------------------------------------------------------
@@ -104,6 +105,7 @@ class AccountsMixin:
     if token:
       with self.db.tx() as c:
         c.execute('DELETE FROM web_sessions WHERE id_hash=?', (security.token_hash(token),))
+      self.events.notify_sessions()
 
   def user_for_cookie(self, token, *, touch=True):
     """Validate a session. Passive callers leave the idle deadline unchanged."""

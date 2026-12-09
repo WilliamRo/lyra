@@ -514,6 +514,8 @@ class GuestsMixin:
     payload = event['payload']
     kind = event['type']
     if kind == 'principal':
+      if payload.get('action') not in (None, 'updated', 'admitted', 'revoked'):
+        return False
       return self.db.one(GUEST_VISIBLE_PEOPLE + 'SELECT 1 FROM visible WHERE id=?',
                          (guest['id'], guest['id'], guest['id'], payload.get('id'))) is not None
     if kind == 'guest_scope':
@@ -589,11 +591,7 @@ class GuestsMixin:
         'SELECT avatar FROM principals WHERE id IN (SELECT id FROM visible) '
         'UNION ALL SELECT avatar FROM projects WHERE id IN (SELECT project_id FROM granted)',
         (guest['id'], guest['id'], guest['id']))
-      for row in avatars:
-        avatar = loads(row['avatar'])
-        if isinstance(avatar, dict) and avatar.get('image') == '/api/v1/avatars/' + name:
-          return self.read_avatar(name)
-    raise ApiError(404, 'no_avatar', 'unknown avatar')
+      return self._read_scoped_avatar(avatars, name)
 
   def _guest_expiry(self, data):
     now = self.now()

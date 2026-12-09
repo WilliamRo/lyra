@@ -72,8 +72,9 @@ class PinsMixin:
     if conv is None:
       raise ApiError(404, 'no_conversation', 'unknown conversation')
     if not write:
-      if conv['kind'] == 'human_dm' and viewer['kind'] == 'agent':
-        raise ApiError(403, 'not_member', 'you are not in this conversation')
+      if conv['kind'] == 'human_dm':
+        if viewer['kind'] not in ('owner', 'guest') or not self._is_member(c, conv_id, viewer['id']):
+          raise ApiError(403, 'not_member', 'you are not in this conversation')
       member = self._can_chat(c, conv_id, viewer)
       if not member and not include_all:
         raise ApiError(403, 'not_member', 'you are not in this conversation')

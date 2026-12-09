@@ -447,11 +447,25 @@
     return rootEl;
   }
 
+  function resetViewer() {
+    trigger = null;
+    natural = { w: 0, h: 0 };
+    if (ui) {
+      ui.img.setAttribute('alt', '');
+      ui.open.removeAttribute('href');
+      ui.open.hidden = true;
+      ui.error.hidden = true;
+      if (ui.dialog.open) ui.dialog.close();
+    }
+    onClosed();
+  }
+
   root.LyraImgPop = {
     version: '2.0.0',
     math: math,
     open: open,
     close: closeViewer,
+    reset: resetViewer,
     bind: bind,
     enhance: enhance,
     isOpen: function () { return !!(ui && ui.dialog.open); },

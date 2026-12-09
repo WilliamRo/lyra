@@ -6,6 +6,7 @@ from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 from importlib import resources
+import ipaddress
 import json
 import logging
 from pathlib import PurePosixPath
@@ -694,7 +695,12 @@ def h_project_avatar(ctx, pid):
 @route('GET', r'/api/v1/avatars/([^/]+)', SHARED)
 def h_avatar(ctx, name):
   name = unquote(name)
-  mime, raw = ctx.app.guest_avatar(ctx.principal, name) if ctx.is_guest else ctx.app.read_avatar(name)
+  if ctx.is_guest:
+    mime, raw = ctx.app.guest_avatar(ctx.principal, name)
+  elif ctx.principal['kind'] == 'agent':
+    mime, raw = ctx.app.agent_avatar(ctx.principal, name)
+  else:
+    mime, raw = ctx.app.read_avatar(name)
   # i. Signed-in reads only, so private: shared caches must not hand them to other sessions.
   #    Uploads are content-hashed, so their URL never changes meaning; operator-placed names may.
   cache = ('private, max-age=31536000, immutable' if AVATAR_HASHED_RE.fullmatch(name)
@@ -891,12 +897,14 @@ def h_edit_task(ctx, tid):
 
 @route('GET', r'/api/v1/tasks/(\d+)/history', SHARED)
 def h_task_history(ctx, tid):
-  return ctx.app.guest_task_history(ctx.principal, int(tid)) if ctx.is_guest else ctx.app.task_history(int(tid))
+  return (ctx.app.guest_task_history(ctx.principal, int(tid)) if ctx.is_guest
+          else ctx.app.task_history(int(tid), viewer=ctx.principal))
 
 
 @route('GET', r'/api/v1/tasks/(\d+)/timeline', SHARED)
 def h_task_timeline(ctx, tid):
-  return ctx.app.guest_task_timeline(ctx.principal, int(tid)) if ctx.is_guest else ctx.app.task_timeline(int(tid), viewer=ctx.principal)
+  return (ctx.app.guest_task_timeline(ctx.principal, int(tid)) if ctx.is_guest
+          else ctx.app.task_timeline(int(tid), viewer=ctx.principal, include_all=ctx.can_read_all))
 
 
 @route('POST', r'/api/v1/tasks/(\d+)/history', EITHER)
@@ -1258,7 +1266,7 @@ def h_comment_create(ctx, mid):
 
 @route('GET', r'/api/v1/comments/(\d+)', SHARED)
 def h_comment_get(ctx, tid):
-  res = ctx.app.get_comment_thread(ctx.principal, int(tid))
+  res = ctx.app.get_comment_thread(ctx.principal, int(tid), include_all=ctx.can_read_all)
   if ctx.is_guest:
     res = {'thread': guest_comment_thread(res['thread']),
            'messages': [guest_message(m) for m in res['messages']]}
@@ -1541,11 +1549,7 @@ class Ctx:
     return ip
 
   def request_scheme(self):
-    if self.settings.trust_proxy_headers and is_loopback(self.h.client_address[0]):
-      proto = self.h.headers.get('X-Forwarded-Proto')
-      if proto in ('http', 'https'):
-        return proto
-    return self.settings.scheme
+    return self.h._request_scheme()
 
   def cookie(self):
     raw = self.h.headers.get('Cookie') or ''
@@ -1642,16 +1646,71 @@ class Handler(BaseHTTPRequestHandler):
   def log_message(self, fmt, *args):
     log.info('%s %s', self.address_string(), fmt % args)
 
+  def _request_scheme(self):
+    if isinstance(self.request, ssl.SSLSocket) or self.server.app.settings.tls:
+      return 'https'
+    settings = self.server.app.settings
+    hdrs = getattr(self, 'headers', None)
+    if hdrs is not None and settings.trust_proxy_headers and is_loopback(self.client_address[0]):
+      protos = hdrs.get_all('X-Forwarded-Proto', [])
+      if len(protos) == 1 and ',' not in protos[0]:
+        val = protos[0].strip().lower()
+        if val in ('http', 'https'):
+          return val
+    return settings.scheme
+
+  def _hsts_header(self):
+    max_age = self.server.app.settings.hsts_max_age
+    if max_age <= 0 or self._request_scheme() != 'https':
+      return None
+    hdrs = getattr(self, 'headers', None)
+    if hdrs is None:
+      return None
+    raw_host = (hdrs.get('Host') or '').strip()
+    if not raw_host or any(ch in raw_host for ch in '/\\@?# \t\r\n'):
+      return None
+    try:
+      parsed = urlsplit(f'//{raw_host}')
+      hostname = parsed.hostname
+      _ = parsed.port
+    except ValueError:
+      return None
+    if not hostname:
+      return None
+    clean_host = hostname.rstrip('.').lower()
+    if clean_host == 'localhost' or clean_host.endswith('.localhost') or is_loopback(hostname):
+      return None
+    try:
+      ipaddress.ip_address(hostname)
+      return None
+    except ValueError:
+      pass
+    # Strictly host-scoped policy; subdomain coverage (includeSubDomains) is assessed separately.
+    return f'max-age={max_age}'
+
   def _has_unread_body(self):
     ctx = getattr(self, '_ctx', None)
     if ctx is not None and ctx._body_read:
       return False
-    if self.headers.get('Transfer-Encoding'):
+    hdrs = getattr(self, 'headers', None)
+    if hdrs is None:
+      return False
+    if hdrs.get('Transfer-Encoding'):
       return True
-    lengths = self.headers.get_all('Content-Length', [])
+    lengths = hdrs.get_all('Content-Length', [])
     if len(lengths) > 1:
       return True
     return bool(lengths and lengths[0].strip() != '0')
+
+  def send_error(self, code, message=None, explain=None):
+    self.close_connection = True
+    try:
+      if getattr(self, 'command', '') == 'HEAD':
+        self._headers(code, 'application/json; charset=utf-8', 0)
+      else:
+        self._json(code, {'error': 'http_error', 'message': message or ''})
+    except OSError:
+      pass
 
   def _headers(self, status, ctype, length, extra=None, cache='no-store', csp=CSP, referrer_policy='no-referrer'):
     if self._has_unread_body():
@@ -1659,6 +1718,7 @@ class Handler(BaseHTTPRequestHandler):
     extra_hdrs = dict(extra or {})
     if self.close_connection and not any(k.lower() == 'connection' for k in extra_hdrs):
       extra_hdrs['Connection'] = 'close'
+    hsts = None if any(k.lower() == 'strict-transport-security' for k in extra_hdrs) else self._hsts_header()
     self.send_response(status)
     self.send_header('Content-Type', ctype)
     if length is not None:
@@ -1669,6 +1729,8 @@ class Handler(BaseHTTPRequestHandler):
     self.send_header('Referrer-Policy', referrer_policy)
     self.send_header('X-Frame-Options', 'DENY')
     self.send_header('X-Lyra-Build', static_build_id())
+    if hsts is not None:
+      self.send_header('Strict-Transport-Security', hsts)
     for k, v in extra_hdrs.items():
       self.send_header(k, v)
     self.end_headers()
@@ -1919,6 +1981,7 @@ class Handler(BaseHTTPRequestHandler):
           replay_target = latest
       self.wfile.flush()
       while not self.server.stopping:
+        s_seq = getattr(app.events, 'session_seq', None)
         with app.db.lock:
           active = app.user_for_cookie(token, touch=False)
           if active:
@@ -1976,7 +2039,7 @@ class Handler(BaseHTTPRequestHandler):
           replay_target = None
           self._write_replay_end(done_id)
           self.wfile.flush()
-        elif not app.events.wait(last, 10):
+        elif not app.events.wait(last, 10, session_seq=s_seq):
           if self.server.stopping or getattr(app.events, 'closed', False) is True:
             return
           tick_data = json.dumps({'ts': round(app.now(), 3)})
@@ -2020,6 +2083,11 @@ class Handler(BaseHTTPRequestHandler):
           replay_target = latest
       self.wfile.flush()
       while not self.server.stopping:
+        s_seq = getattr(app.events, 'session_seq', None)
+        if not app.user_for_cookie(ctx.cookie(), touch=False):
+          self.wfile.write(b'event: signed-out\ndata: {}\n\n')
+          self.wfile.flush()
+          return None
         batch = app.events.since(last, max_id=replay_target) if replay_target is not None else app.events.since(last)
         for ev in batch:
           last = ev['id']
@@ -2047,14 +2115,16 @@ class Handler(BaseHTTPRequestHandler):
         if batch:
           self.wfile.flush()
           continue
-        if not app.events.wait(last, 15.0):
+        if not app.events.wait(last, 15.0, session_seq=s_seq):
           if self.server.stopping or getattr(app.events, 'closed', False) is True:
+            return None
+          if not app.user_for_cookie(ctx.cookie(), touch=False):
+            self.wfile.write(b'event: signed-out\ndata: {}\n\n')
+            self.wfile.flush()
             return None
           tick_data = json.dumps({'ts': round(app.now(), 3)})
           self.wfile.write(f'event: tick\ndata: {tick_data}\n\n'.encode('utf-8'))
           self.wfile.flush()
-          if not app.user_for_cookie(ctx.cookie()):
-            return None
     except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
       return None
     except Exception:  # noqa: BLE001 - e.g. database closed during shutdown

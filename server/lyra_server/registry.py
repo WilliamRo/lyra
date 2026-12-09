@@ -1446,6 +1446,26 @@ class RegistryMixin(CompactionMixin):
       raise ApiError(404, 'no_avatar', 'unknown avatar')
     return mime, data
 
+  def _read_scoped_avatar(self, rows, name):
+    target = '/api/v1/avatars/' + name
+    for row in rows:
+      avatar = loads(row['avatar'])
+      if isinstance(avatar, dict) and avatar.get('image') == target:
+        return self.read_avatar(name)
+    raise ApiError(404, 'no_avatar', 'unknown avatar')
+
+  def agent_avatar(self, viewer, name):
+    """Serve avatars of non-guests, projects, or shared admitted guests; block unshared/revoked guest avatars."""
+    from .progress import AGENT_SHARED_GUESTS
+    with self.db.lock:
+      rows = self.db.all(
+        "SELECT avatar FROM principals WHERE kind != 'guest' "
+        'UNION ALL SELECT avatar FROM projects '
+        'UNION ALL SELECT avatar FROM principals WHERE id IN (' + AGENT_SHARED_GUESTS + ')',
+        (viewer['id'],),
+      )
+      return self._read_scoped_avatar(rows, name)
+
   # --- check-ins and presence ----------------------------------------------
 
   def _upsert_presence(self, c, pid, data, now, online):

@@ -226,7 +226,7 @@ class HumanDmAndMentionsTests(ServerCase):
     # Unread count drops on mark_read.
     convs_b = {c['id']: c for c in guest_b.call('GET', '/api/v1/conversations')[1]['conversations']}
     self.assertGreater(convs_b[cid]['unread_count'], 0)
-    self.assertIs(convs_b[cid]['audit_notice'], True)
+    self.assertIs(convs_b[cid]['audit_notice'], False)
     self.assertEqual(guest_b.call('POST', f'/api/v1/conversations/{cid}/read', {'last_read_message_id': mid_att})[0], 200)
     convs_b_after = {c['id']: c for c in guest_b.call('GET', '/api/v1/conversations')[1]['conversations']}
     self.assertEqual(convs_b_after[cid]['unread_count'], 0)

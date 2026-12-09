@@ -1793,6 +1793,10 @@ def load_gantt_timeline(
     rx_rows = ()
     principals = _fetch_principals_map(entry_pids)
     msg_truncated = False
+    sig_msg = 0
+    sig_deliv = (0, 0, 0, 0, 0, 0)
+    sig_prog = (0, 0)
+    sig_rx = 0
     has_active_live = False
   else:
     sig_msg = c.execute(
@@ -1820,62 +1824,79 @@ def load_gantt_timeline(
     ).fetchone()[0]
     has_active_live = bool((sig_deliv[2] or 0) > 0 or (sig_prog[0] or 0) > 0)
 
-    if cache_ns is not None and not has_active_live:
-      worker_sig = ()
+  if cache_ns is not None and not has_active_live:
+    sig_pids = set(entry_pids)
+    if origin and origin.get('actor') and origin['actor'].get('id') is not None:
+      sig_pids.add(int(origin['actor']['id']))
+    if conversation_id is not None:
+      cm_rows = c.execute(
+        'SELECT principal_id FROM conversation_members WHERE conversation_id=?',
+        (conversation_id,),
+      ).fetchall()
+      for cm in cm_rows:
+        if cm[0] is not None:
+          sig_pids.add(int(cm[0]))
+      msg_pids = c.execute(
+        'SELECT DISTINCT sender_id FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL AND sender_id IS NOT NULL '
+        'UNION SELECT DISTINCT recipient_id FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL AND recipient_id IS NOT NULL',
+        (conversation_id, conversation_id),
+      ).fetchall()
+      for mp in msg_pids:
+        if mp[0] is not None:
+          sig_pids.add(int(mp[0]))
+    if visible_people_ids is not None:
+      sig_pids |= {int(i) for i in visible_people_ids if i is not None}
+    person_sig = ()
+    if sig_pids:
+      sig_map = _fetch_principals_map(sig_pids)
       if allow_worker_meta:
-        sig_pids = set(entry_pids)
-        cm_rows = c.execute(
-          'SELECT principal_id FROM conversation_members WHERE conversation_id=?',
-          (conversation_id,),
-        ).fetchall()
-        for cm in cm_rows:
-          if cm[0] is not None:
-            sig_pids.add(int(cm[0]))
-        msg_pids = c.execute(
-          'SELECT DISTINCT sender_id FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL AND sender_id IS NOT NULL '
-          'UNION SELECT DISTINCT recipient_id FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL AND recipient_id IS NOT NULL',
-          (conversation_id, conversation_id),
-        ).fetchall()
-        for mp in msg_pids:
-          if mp[0] is not None:
-            sig_pids.add(int(mp[0]))
-        if sig_pids:
-          sig_map = _fetch_principals_map(sig_pids)
-          worker_sig = tuple(
-            (pid, sig_map[pid].get('role'), sig_map[pid].get('avatar'), *_extract_worker_meta(sig_map[pid]))
-            for pid in sorted(sig_map)
-          )
-      origin_sig = (
-        (origin.get('message_id'), origin.get('conversation_id'), origin.get('created_at'))
-        if isinstance(origin, dict) else None
-      )
-      entry_ref_sig = tuple((e.get('id'), e.get('source_message_id')) for e in (entries or ()))
-      cache_key = (
-        GANTT_SCHEMA_VERSION,
-        cache_ns,
-        task_meta['id'],
-        viewer_scope,
-        task_meta.get('updated_at'),
-        task_meta.get('title'),
-        task_meta.get('project_name'),
-        task_meta.get('origin_message_id'),
-        origin_sig,
-        entry_ref_sig,
-        sig_msg,
-        max_history_id,
-        len(entries),
-        tuple(sig_deliv),
-        sig_prog[1],
-        sig_rx,
-        worker_sig,
-      )
-      with _GANTT_CACHE_LOCK:
-        cached = _GANTT_CACHE.get(cache_key)
-        if cached is not None:
-          cached_at, cached_live, cached_val = cached
-          if not cached_live and (now_ts - cached_at) < GANTT_CACHE_TTL_SEC:
-            return copy.deepcopy(cached_val)
+        person_sig = tuple(
+          (pid, sig_map[pid].get('display_name'), sig_map[pid].get('handle'),
+           sig_map[pid].get('status'), sig_map[pid].get('role'), sig_map[pid].get('avatar'),
+           *_extract_worker_meta(sig_map[pid]))
+          for pid in sorted(sig_map)
+        )
+      else:
+        person_sig = tuple(
+          (pid, sig_map[pid].get('display_name'), sig_map[pid].get('handle'),
+           sig_map[pid].get('status'), sig_map[pid].get('avatar'))
+          for pid in sorted(sig_map)
+        )
+    origin_sig = (
+      (origin.get('message_id'), origin.get('conversation_id'), origin.get('created_at'))
+      if isinstance(origin, dict) else None
+    )
+    entry_ref_sig = tuple((e.get('id'), e.get('source_message_id')) for e in (entries or ()))
+    vis_sig = tuple(sorted(visible_people_ids)) if visible_people_ids is not None else None
+    cache_key = (
+      GANTT_SCHEMA_VERSION,
+      cache_ns,
+      task_meta['id'],
+      conversation_id,
+      viewer_scope,
+      task_meta.get('updated_at'),
+      task_meta.get('title'),
+      task_meta.get('project_name'),
+      task_meta.get('origin_message_id'),
+      origin_sig,
+      entry_ref_sig,
+      sig_msg,
+      max_history_id,
+      len(entries),
+      tuple(sig_deliv),
+      sig_prog[1],
+      sig_rx,
+      vis_sig,
+      person_sig,
+    )
+    with _GANTT_CACHE_LOCK:
+      cached = _GANTT_CACHE.get(cache_key)
+      if cached is not None:
+        cached_at, cached_live, cached_val = cached
+        if not cached_live and (now_ts - cached_at) < GANTT_CACHE_TTL_SEC:
+          return copy.deepcopy(cached_val)
 
+  if conversation_id is not None:
     raw_msgs = c.execute(
       'SELECT id, sender_id, recipient_id, body, reply_to_id, created_at '
       'FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL '

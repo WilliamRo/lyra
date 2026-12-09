@@ -30,10 +30,16 @@ class EventLog:
     self.clock = clock
     self.cv = threading.Condition()
     self._closed = False
+    self._session_seq = 0
 
   @property
   def closed(self):
     return self._closed
+
+  @property
+  def session_seq(self):
+    with self.cv:
+      return self._session_seq
 
   def close(self):
     """Wake idle SSE readers during server shutdown."""
@@ -49,6 +55,12 @@ class EventLog:
 
   def notify(self):
     with self.cv:
+      self.cv.notify_all()
+
+  def notify_sessions(self):
+    """Wake SSE readers immediately to re-check session validity without writing an event row."""
+    with self.cv:
+      self._session_seq += 1
       self.cv.notify_all()
 
   def latest_id(self):
@@ -73,12 +85,14 @@ class EventLog:
     return [{'id': r['id'], 'ts': r['ts'], 'type': r['type'], 'payload': loads(r['payload'], {})}
             for r in rows]
 
-  def wait(self, last_id, timeout):
-    """Block until an event newer than last_id exists, close() runs, or timeout passes."""
+  def wait(self, last_id, timeout, *, session_seq=None):
+    """Block until an event newer than last_id exists, session state changes, close() runs, or timeout passes."""
     deadline = time.monotonic() + max(0.0, timeout)
     with self.cv:
       while not self._closed:
         if self.latest_id() > last_id:
+          return True
+        if session_seq is not None and self._session_seq != session_seq:
           return True
         remaining = deadline - time.monotonic()
         if remaining <= 0:

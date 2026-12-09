@@ -209,8 +209,15 @@ window.LyraFavorites = function mountFavorites(options) {
     ++reads; undo.clear(); items.clear(); list.replaceChildren(); opener.focus({preventScroll:true});
   });
   function reset() {
-    ++session; ++reads; active.clear(); pending.clear(); undo.clear(); items.clear();
-    if (dialog.open) dialog.close(); paint();
+    ++session; ++reads; filter = 'all'; page = 1;
+    active.clear(); pending.clear(); undo.clear(); items.clear();
+    if (dialog.open) dialog.close();
+    list.replaceChildren();
+    const pagerHost = byId('fav-pager');
+    if (pagerHost) { pagerHost.replaceChildren(); pagerHost.hidden = true; }
+    const hint = byId('fav-empty');
+    if (hint) { hint.textContent = ''; hint.hidden = true; }
+    paint();
   }
   return {button,foot,snapshot,refresh,paint,toggle,reset,has:(type,id) => isOn(key(type,id))};
 };

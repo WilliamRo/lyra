@@ -17,6 +17,15 @@ GRANTED_CHATS = """SELECT cv.id,cv.project_id,cv.task_id,cv.kind FROM conversati
     OR (cv.kind='task' AND EXISTS (SELECT 1 FROM guest_tasks gt
       WHERE gt.invite_id=i.id AND gt.task_id=cv.task_id)))"""
 GUEST_CHATS = GRANTED_CHATS + ' AND i.guest_id=?'
+AGENT_SHARED_GUESTS = """SELECT DISTINCT p.id FROM principals p
+  JOIN users u ON u.principal_id=p.id AND u.role='guest' AND u.status='active'
+  JOIN guest_invites i ON i.guest_id=p.id
+  JOIN conversations cv ON cv.kind IN ('project','task')
+  JOIN conversation_members cm ON cm.conversation_id=cv.id AND cm.principal_id=?
+  WHERE p.kind='guest' AND p.status='admitted' AND (
+    EXISTS (SELECT 1 FROM guest_projects gp WHERE gp.invite_id=i.id AND gp.project_id=cv.project_id)
+    OR (cv.kind='task' AND EXISTS (SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i.id AND gt.task_id=cv.task_id))
+  )"""
 PHASE_LABELS = {'thinking': 'Thinking', 'working': 'Working', 'input_required': 'Needs input', 'done': 'Done'}
 ACTION = re.compile(r'(Ran a command|Read a file|Edited a file|Deleted a file|Moved a file|Used a tool|'
                     r'Searched the web|Fetched a page|Plan|Thinking|Permission denied)(?: \(failed\))?(?: ×[1-9][0-9]{0,5})?')

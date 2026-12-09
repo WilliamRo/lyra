@@ -64,7 +64,7 @@ def _clean_anchor_kind(raw):
 class CommentsMixin:
   """Backend CRUD, routing, unread tracking, and hydration for inline comment threads."""
 
-  def _require_comment_conv(self, c, actor, conv, *, write=False):
+  def _require_comment_conv(self, c, actor, conv, *, write=False, include_all=False):
     if conv is None:
       raise ApiError(404, 'no_conversation', 'unknown conversation')
     if not write:
@@ -72,7 +72,7 @@ class CommentsMixin:
         if actor['kind'] not in ('owner', 'guest') or not self._is_member(c, conv['id'], actor['id']):
           raise ApiError(403, 'forbidden', 'you do not have access to this conversation')
         return
-      if actor['kind'] == 'owner':
+      if actor['kind'] == 'owner' or include_all:
         return
       if not self._can_chat(c, conv['id'], actor):
         raise ApiError(403, 'forbidden', 'you do not have access to this conversation')
@@ -408,14 +408,14 @@ class CommentsMixin:
       summary = self.comment_thread_summary(c, tid)
     return {'thread': summary, **self._finish_send(res)}
 
-  def get_comment_thread(self, actor, tid):
+  def get_comment_thread(self, actor, tid, *, include_all=False):
     with self.db.lock:
       c = self.db.conn
       thread_row = c.execute('SELECT * FROM comment_threads WHERE id=?', (tid,)).fetchone()
       if not thread_row:
         raise ApiError(404, 'no_comment_thread', 'unknown comment thread')
       conv = c.execute('SELECT * FROM conversations WHERE id=?', (thread_row['conversation_id'],)).fetchone()
-      self._require_comment_conv(c, actor, conv, write=False)
+      self._require_comment_conv(c, actor, conv, write=False, include_all=include_all)
       summary = self.comment_thread_summary(c, tid)
       mids = [r[0] for r in c.execute('SELECT id FROM messages WHERE comment_thread_id=? ORDER BY id ASC',
                                       (tid,)).fetchall()]

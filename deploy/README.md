@@ -22,6 +22,7 @@ Set `LYRA_*` environment variables or put the same keys (lowercase, without the 
 | `LYRA_TLS_CERT`, `LYRA_TLS_KEY` | unset | Built-in TLS (TLS 1.2+). |
 | `LYRA_TRUST_PROXY_HEADERS` | `0` | Honor `X-Forwarded-Proto` and `X-Forwarded-For` from a loopback proxy only. |
 | `LYRA_COOKIE_SECURE` | `auto` | `auto` sets `Secure` whenever TLS or an `https` public URL is configured. |
+| `LYRA_HSTS_MAX_AGE` | `31536000` | Host-scoped `Strict-Transport-Security: max-age=...` emitted only on verified HTTPS non-loopback hostname responses; `0` disables. |
 | `LYRA_ALLOW_PLAINTEXT_BIND` | `0` | Only for a private container network where TLS terminates at a proxy; never between machines. |
 | `LYRA_CHECKIN_INTERVAL_SEC`, `LYRA_CHECKIN_TTL_SEC` | `15`, `45` | Presence. |
 | `LYRA_MESSAGE_TTL_SEC` | `86400` | Undelivered messages fail after 24 hours. |
@@ -31,7 +32,8 @@ Set `LYRA_*` environment variables or put the same keys (lowercase, without the 
 ## 3. Transport Patterns
 
 - **Built-in TLS:** set `LYRA_BIND` to the host address, `LYRA_TLS_CERT` and `LYRA_TLS_KEY`, and `LYRA_PUBLIC_URL=https://<name>:<port>`. Connectors with a private CA use `--ca-bundle`.
-- **TLS reverse proxy on the same host** (Caddy, nginx, a tunnel or a VPN's HTTPS front end): keep `LYRA_BIND=127.0.0.1`, set `LYRA_PUBLIC_URL` to the public `https` origin and `LYRA_TRUST_PROXY_HEADERS=1`. Disable response buffering for `/api/v1/events` (SSE).
+- **TLS reverse proxy on the same host** (Caddy, nginx, a tunnel or a VPN's HTTPS front end): keep `LYRA_BIND=127.0.0.1`, set `LYRA_PUBLIC_URL` to the public `https` origin and `LYRA_TRUST_PROXY_HEADERS=1`, and pass `X-Forwarded-Proto` (`proxy_set_header X-Forwarded-Proto $scheme;` in nginx). Disable response buffering for `/api/v1/events` (SSE).
+  - **HSTS policy:** When a request arrives over built-in TLS or a trusted loopback proxy with a single `X-Forwarded-Proto: https` header on a non-loopback, non-IP hostname, `lyra-server` emits host-scoped `Strict-Transport-Security: max-age=31536000` (omitting `includeSubDomains` and `preload` so sibling or self-hosted subdomains can be assessed separately, and keeping plain HTTP / `localhost` development unaffected). To avoid duplicate `Strict-Transport-Security` headers when nginx/Caddy injects its own header (including on proxy `502`/`503` pages), either omit `add_header Strict-Transport-Security` in the proxy or set `LYRA_HSTS_MAX_AGE=0`.
 - **Loopback only:** for tests; reach it remotely with an SSH tunnel and set `LYRA_PUBLIC_URL` to the tunnel origin if it differs from the bind address.
 
 ## 4. Operations

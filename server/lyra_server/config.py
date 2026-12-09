@@ -72,7 +72,10 @@ def is_loopback(host):
   if host in ('localhost', ''):
     return True
   try:
-    return ipaddress.ip_address(host).is_loopback
+    ip = ipaddress.ip_address(host)
+    if ip.is_loopback:
+      return True
+    return isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None and ip.ipv4_mapped.is_loopback
   except ValueError:
     return False
 
@@ -91,6 +94,7 @@ class Settings:
   tls_key: str = ''
   trust_proxy_headers: bool = False
   cookie_secure: str = 'auto'
+  hsts_max_age: int = 31536000
   allow_plaintext_bind: bool = False
   checkin_interval_sec: int = 15
   checkin_ttl_sec: int = 45
@@ -262,6 +266,8 @@ def validate(s):
       problems.append('LYRA_PUBLIC_URL must look like https://host[:port]')
     elif u.scheme == 'http' and not is_loopback(u.hostname or ''):
       problems.append('LYRA_PUBLIC_URL must use https off loopback')
+  if s.hsts_max_age < 0:
+    problems.append('LYRA_HSTS_MAX_AGE must be a nonnegative integer')
   if s.checkin_ttl_sec <= s.checkin_interval_sec:
     problems.append('LYRA_CHECKIN_TTL_SEC must exceed LYRA_CHECKIN_INTERVAL_SEC')
   if s.checkin_busy_grace_sec < s.checkin_ttl_sec:
@@ -305,6 +311,7 @@ def describe(s):
     'allowed_origins': sorted(s.allowed_origins()),
     'secure_cookies': s.secure_cookies(),
     'trust_proxy_headers': s.trust_proxy_headers,
+    'hsts_max_age': s.hsts_max_age,
     'checkin_interval_sec': s.checkin_interval_sec,
     'checkin_ttl_sec': s.checkin_ttl_sec,
     'checkin_busy_grace_sec': s.checkin_busy_grace_sec,

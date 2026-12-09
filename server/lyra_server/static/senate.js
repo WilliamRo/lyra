@@ -1398,12 +1398,51 @@
     INV.openPage = 1;
     INV.closedPage = 1;
     INV.closedOpen = false;
+    if (GOV.io) { GOV.io.disconnect(); GOV.io = null; }
+    GOV.links = [];
+    GOV.key = '';
+    GOV.pinned = null;
+    GOV.current = null;
+    dropSeatPop();
     closePop(false);
     clearAllPoolNotices();
     editingPool = null;
     badgeDrafts.clear();
     badgeFormKey = '';
     savingBadge = false;
+    const statusBox = $('senate-status');
+    if (statusBox) {
+      clear(statusBox);
+      delete statusBox.dataset.shape;
+      statusBox.classList.remove('has-consul');
+    }
+    const sens = $('senators');
+    const senForm = $('senator-form');
+    if (sens) {
+      for (const kid of [...sens.children]) if (kid !== senForm) kid.remove();
+    }
+    if (senForm) senForm.hidden = true;
+    for (const id of [
+      'gov-nav-list', 'senators-pager', 'senator-agent', 'senate-control', 'senate-control-pager',
+      'invites', 'revoked', 'pools', 'pools-pager', 'storage',
+      'servers-map', 'servers-status', 'servers-list', 'servers-pager', 'servers-detail',
+    ]) {
+      const node = $(id);
+      if (node) clear(node);
+    }
+    for (const id of [
+      'senate-error', 'senator-error', 'senate-seats', 'invites-count', 'admin-error',
+      'pool-status', 'pool-error', 'storage-result', 'storage-error',
+      'servers-count', 'servers-error', 'badge-feedback',
+    ]) {
+      const node = $(id);
+      if (node) node.textContent = '';
+    }
+    $('invite-form')?.reset();
+    const codeBox = $('invite-code');
+    if (codeBox) { clear(codeBox); codeBox.hidden = true; }
+    const sFilter = $('servers-filter');
+    if (sFilter) sFilter.value = '';
   }
 
   root.renderConsul = renderConsul;

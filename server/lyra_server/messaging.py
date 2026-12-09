@@ -1715,7 +1715,7 @@ class MessagingMixin:
       if is_human_dm:
         entry['read_only_reason'] = ro_reason
         entry['shared'] = shared_scopes.get(peer['id'], []) if peer and not ro else []
-        entry['audit_notice'] = bool(viewer['kind'] == 'guest' and peer and peer['kind'] == 'guest')
+        entry['audit_notice'] = False
       out.append(entry)
     out.sort(key=lambda x: (not x['pinned'], -(x['pinned_at'] or 0) if x['pinned'] else
                             -(x['last']['created_at'] if x['last'] else 0), -x['id']))
@@ -1903,7 +1903,7 @@ class MessagingMixin:
             cid = payload.get('id')
           if isinstance(cid, int):
             dirty_cids.add(cid)
-            if kind == 'conversation':
+            if kind == 'conversation' and viewer['id'] in (payload.get('removed_member_ids') or ()):
               membership_cids.add(cid)
         elif kind == 'question':
           if payload.get('op') == 'refresh':
@@ -1938,7 +1938,6 @@ class MessagingMixin:
             if is_guest and not guest_conv_allowed(self.db.conn, viewer['id'], cid):
               continue
             dirty_cids.add(cid)
-            membership_cids.add(cid)
 
       convs = (self.guest_conversations(viewer, conv_ids=dirty_cids) if is_guest
                else self.conversations_for(viewer, include_all=include_all, conv_ids=dirty_cids))
@@ -2002,22 +2001,19 @@ class MessagingMixin:
     read_only_reason = None
     audit_notice = False
     with self.db.lock:
-      if conv['kind'] == 'human_dm' and viewer['kind'] == 'agent':
-        raise ApiError(403, 'not_member', 'you are not in this conversation')
+      if conv['kind'] == 'human_dm':
+        if viewer['kind'] not in ('owner', 'guest') or not self._is_member(self.db.conn, conv_id, viewer['id']):
+          raise ApiError(403, 'not_member', 'you are not in this conversation')
       member = self._can_chat(self.db.conn, conv_id, viewer)
       if not member and not include_all:
         raise ApiError(403, 'not_member', 'you are not in this conversation')
       read_only = not member
       if conv['kind'] == 'human_dm':
-        if not member:
-          read_only = True
-        else:
-          other = self.db.one('SELECT principal_id FROM conversation_members WHERE conversation_id=? AND principal_id != ?',
-                              (conv_id, viewer['id']))
-          peer = self._principal(self.db.conn, other['principal_id']) if other else None
-          ok, read_only_reason = human_dm_peer_status(self.db.conn, viewer, peer)
-          read_only = not ok
-          audit_notice = bool(viewer['kind'] == 'guest' and peer and peer['kind'] == 'guest')
+        other = self.db.one('SELECT principal_id FROM conversation_members WHERE conversation_id=? AND principal_id != ?',
+                            (conv_id, viewer['id']))
+        peer = self._principal(self.db.conn, other['principal_id']) if other else None
+        ok, read_only_reason = human_dm_peer_status(self.db.conn, viewer, peer)
+        read_only = not ok
       can_pin, _, _ = self._can_pin_in_conv(self.db.conn, conv, viewer)
       pins = self._conversation_pins(self.db.conn, conv_id)
     lim = max(1, min(int(limit or 200), 500))
@@ -2104,8 +2100,9 @@ class MessagingMixin:
       if not conv:
         raise ApiError(404, 'no_conversation', 'unknown conversation')
       with self.db.lock:
-        if conv['kind'] == 'human_dm' and viewer['kind'] == 'agent':
-          raise ApiError(403, 'not_member', 'you are not in this conversation')
+        if conv['kind'] == 'human_dm':
+          if viewer['kind'] not in ('owner', 'guest') or not self._is_member(self.db.conn, cid, viewer['id']):
+            raise ApiError(403, 'not_member', 'you are not in this conversation')
         if not include_all and not self._can_chat(self.db.conn, cid, viewer):
           raise ApiError(403, 'not_member', 'you are not in this conversation')
       where.append('m.conversation_id = ?')
@@ -2503,6 +2500,10 @@ class MessagingMixin:
       m = c.execute('SELECT * FROM messages WHERE id=?', (mid,)).fetchone()
       if not m:
         raise ApiError(404, 'no_message', 'unknown message')
+      conv_row = c.execute('SELECT kind FROM conversations WHERE id=?', (m['conversation_id'],)).fetchone()
+      if conv_row and conv_row['kind'] == 'human_dm' and (
+          actor['kind'] not in ('owner', 'guest') or not self._is_member(c, m['conversation_id'], actor['id'])):
+        raise ApiError(403, 'not_member', 'you are not in this conversation')
       if not admin and not self._is_member(c, m['conversation_id'], actor['id']):
         raise ApiError(403, 'not_member', 'you are not in this conversation')
       if not admin and m['sender_id'] != actor['id']:

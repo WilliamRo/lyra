@@ -1359,10 +1359,27 @@
     function closeMobileSheet() {
       var sheet = root.document && root.document.getElementById('comment-sheet');
       if (!sheet) return;
+      var quoteEl = sheet.querySelector('#comment-sheet-quote');
+      var targetWrap = sheet.querySelector('#comment-sheet-target-wrap');
+      var targetSel = sheet.querySelector('#comment-sheet-target');
       var ta = sheet.querySelector('#comment-sheet-body');
-      if (ta && ta.style) {
-        ta.style.height = '';
-        ta.style.overflowY = '';
+      var errEl = sheet.querySelector('#comment-sheet-error');
+      if (quoteEl) quoteEl.textContent = '';
+      if (targetWrap) targetWrap.hidden = true;
+      if (targetSel) {
+        targetSel.onchange = null;
+        targetSel.replaceChildren();
+      }
+      if (ta) {
+        ta.value = '';
+        if (ta.style) {
+          ta.style.height = '';
+          ta.style.overflowY = '';
+        }
+      }
+      if (errEl) {
+        errEl.textContent = '';
+        errEl.hidden = true;
       }
       if (typeof sheet.close === 'function') {
         if (sheet.open) sheet.close();

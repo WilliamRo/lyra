@@ -15731,8 +15731,7 @@ class WiredBoardTests(unittest.TestCase):
       .find(b => b.getAttribute('aria-label') === 'Message Bob').click()""")
     alice.wait_for("S.conv?.kind === 'human_dm' && !document.getElementById('composer').hidden", timeout=6)
     alice.wait_for(f"!!document.querySelector('#chat-tabs .chat-tab[data-tab-key=\"human:{bob_pid}\"]')", timeout=5)
-    self.assertEqual(alice.eval("document.querySelector('#conv-header .who-audit')?.textContent"),
-                     'Visible to the workspace owner for audit')
+    self.assertIsNone(alice.eval("document.querySelector('#conv-header .who-audit')"))
     self.assertFalse(alice.eval("!!document.querySelector('#compose-mode-static:not([hidden]), #compose-mode:not([hidden])')"))
 
     # Typing @gem in human_dm shows "Agents can't see this chat" hint and stays plain text.
@@ -15755,7 +15754,8 @@ class WiredBoardTests(unittest.TestCase):
     })()""")
     self.assertTrue(dm_before_proj, 'Guests should see Direct section above Project & task chats')
     self.board_click(bob, f'.conv-row[data-conv-id="{dm_cid}"] .conv-main')
-    bob.wait_for("document.querySelector('#messages')?.textContent.includes('Hello Bob @gem') && document.querySelector('#conv-header .who-audit')?.textContent === 'Visible to the workspace owner for audit'", timeout=8)
+    bob.wait_for("document.querySelector('#messages')?.textContent.includes('Hello Bob @gem')", timeout=8)
+    self.assertIsNone(bob.eval("document.querySelector('#conv-header .who-audit')"))
     self.assertIn('Guest', bob.eval("document.querySelector('#conv-header .dm-role-pill')?.textContent || ''"))
     # Verify Owner's Direct Chats rail & S.convs omit Guest<->Guest DM.
     self.assertIsNone(own_b.eval(f"document.querySelector('.conv-row[data-conv-id=\"{dm_cid}\"]')"))
@@ -15882,12 +15882,11 @@ class WiredBoardTests(unittest.TestCase):
       .find(b => b.getAttribute('aria-label') === 'Message Bob').getBoundingClientRect().height)""")
     self.assertGreaterEqual(btn_h, 44, f'Phone drawer Message button height too small: {btn_h}px')
 
-    # Open DM via drawer Message button, send message, verify zero overflow & audit note.
+    # Open DM via drawer Message button, send message, verify zero overflow & no audit note.
     phone.eval("""[...document.querySelectorAll('#members-body .drawer-row.is-human .member-msg-btn')]
       .find(b => b.getAttribute('aria-label') === 'Message Bob').click()""")
     phone.wait_for("S.conv?.kind === 'human_dm' && !document.getElementById('composer').hidden", timeout=6)
-    self.assertEqual(phone.eval("document.querySelector('#conv-header .who-audit')?.textContent"),
-                     'Visible to the workspace owner for audit')
+    self.assertIsNone(phone.eval("document.querySelector('#conv-header .who-audit')"))
     self.board_click(phone, '#compose-body')
     phone.send('Input.insertText', {'text': 'Phone DM hello'})
     self.board_click(phone, '#compose-send')
@@ -21512,6 +21511,316 @@ class WiredBoardTests(unittest.TestCase):
           claude.call('DELETE', f"/api/v1/diary/{entry['id']}?expected_version={entry['version']}")
         except Exception:
           pass
+
+  def _seed_security_isolation(self):
+    owner = self.board.owner
+    alpha_proj = owner.call('POST', '/api/v1/projects', {
+      'name': 'Alpha Project', 'member_ids': [self.board.ids['dario']],
+    })['project']
+    alpha_task = owner.call('POST', f"/api/v1/projects/{alpha_proj['id']}/tasks", {
+      'title': 'Alpha Task', 'assignee_ids': [self.board.ids['dario']],
+    })['task']
+    owner.call('POST', f"/api/v1/conversations/{alpha_task['conversation_id']}/messages", {
+      'body': 'Alpha secret token 236',
+    })
+    beta_proj = owner.call('POST', '/api/v1/projects', {
+      'name': 'Beta Project', 'member_ids': [self.board.ids['gem']],
+    })['project']
+    beta_task = owner.call('POST', f"/api/v1/projects/{beta_proj['id']}/tasks", {
+      'title': 'Beta Task', 'assignee_ids': [self.board.ids['gem']],
+    })['task']
+    owner.call('POST', f"/api/v1/conversations/{beta_task['conversation_id']}/messages", {
+      'body': 'Beta secret token 236',
+    })
+    guests = {}
+    for handle, pid in (('sec-alpha', alpha_proj['id']), ('sec-beta', beta_proj['id'])):
+      inv = owner.call('POST', '/api/v1/admin/guests/invites', {'label': handle, 'project_ids': [pid]})
+      g = Http(self.base if hasattr(self, 'base') else self.board.base)
+      user = g.call('POST', '/api/v1/auth/guest/signup', {
+        'code': inv['code'], 'username': handle, 'password': PASSWORD,
+      })['user']
+      guests[handle] = (g, user)
+    return {
+      'alpha_proj': alpha_proj, 'alpha_task': alpha_task,
+      'beta_proj': beta_proj, 'beta_task': beta_task,
+      'guests': guests,
+    }
+
+  def test_security_logout_clears_dialogs_forms_composer_search_and_senate(self):
+    sec = self._seed_security_isolation()
+    proxy = QAProxy(self.board, browser_auth=True)
+    self.addCleanup(proxy.close)
+    c = self.guest_browser(proxy.base, 1440, 900, 'light', '/')
+    self.board_signin(c, 'owner', guest=False)
+    c.wait_for("!!document.querySelector('.proj-card') && !!document.querySelector('.conv-row')", timeout=8)
+
+    # Open Dario chat, stage an image + reply-to + draft body in composer.
+    dario_cid = self.board.owner.call('POST', '/api/v1/messages', {
+      'to': self.board.ids['dario'], 'body': 'Owner composer seed 236',
+    })['message']['conversation_id']
+    c.wait_for(f"!!document.querySelector('.conv-row[data-conv-id=\"{dario_cid}\"] .conv-main')", timeout=8)
+    self.board_click(c, f'.conv-row[data-conv-id="{dario_cid}"] .conv-main')
+    c.wait_for("!document.querySelector('#composer').hidden && document.querySelectorAll('#messages .msg').length > 0", timeout=8)
+    c.eval("S.replyTo = S.msgs[0]; renderComposer(); true")
+    c.wait_for("!document.getElementById('reply-to').hidden", timeout=4)
+    with tempfile.TemporaryDirectory() as tmp:
+      image = Path(tmp) / 'sec-stage.png'
+      image.write_bytes(png_bytes(24, 24))
+      doc = c.send('DOM.getDocument', {})['root']['nodeId']
+      node = c.send('DOM.querySelector', {'nodeId': doc, 'selector': '#compose-files'})['nodeId']
+      c.send('DOM.setFileInputFiles', {'nodeId': node, 'files': [str(image)]})
+      c.wait_for("!!document.querySelector('#compose-attachments img') && !document.querySelector('.staged-uploading')", timeout=8)
+    self.board_click(c, '#compose-body')
+    c.send('Input.insertText', {'text': 'Sensitive owner composer draft 236'})
+
+    # Populate Quick Switcher list and close it so hidden #qs-input/#qs-list remain testable.
+    self.board_click(c, '#qs-open')
+    c.wait_for("document.getElementById('qs-dialog').open", timeout=4)
+    c.send('Input.insertText', {'text': 'Alpha'})
+    c.wait_for("document.querySelectorAll('#qs-list > *').length > 0", timeout=5)
+    self.board_click(c, '#qs-close')
+    c.wait_for("!document.getElementById('qs-dialog').open", timeout=4)
+
+    # Open Senate and create a synthetic invite card so #invite-code & #senate-status are populated.
+    self.board_click(c, '[data-tab=senate]')
+    c.wait_for("!!document.querySelector('#senate-status.has-consul') && !!document.getElementById('invite-form')", timeout=10)
+    c.eval("document.getElementById('inv-name').value='Synthetic Invite';"
+           "document.getElementById('inv-handle').value='syn-inv';"
+           "document.querySelector('#invite-form button[type=submit]').click(); true")
+    c.wait_for("!document.getElementById('invite-code').hidden && document.getElementById('invite-code').childElementCount > 0", timeout=8)
+
+    # Populate #project-dialog, #task-dialog, and #work-drawer, then close dialogs before clicking #logout.
+    alpha_proj = sec['alpha_proj']
+    alpha_task = sec['alpha_task']
+    c.eval(f"openProjectDialog(projectById({alpha_proj['id']})); true")
+    c.wait_for("document.getElementById('project-dialog').open", timeout=5)
+    c.eval("$('pf-name').value = 'Sensitive Owner Project';"
+           "$('pf-desc').value = 'Confidential project details';"
+           "$('project-dialog').close(); true")
+    c.eval(f"openTaskDialog(projectById({alpha_proj['id']}), projectById({alpha_proj['id']}).tasks.find(t=>t.id==={alpha_task['id']})); true")
+    c.wait_for("document.getElementById('task-dialog').open", timeout=5)
+    c.eval("$('tf-title').value = 'Sensitive Task Title';"
+           "$('tf-desc').value = 'Confidential task body';"
+           "$('task-dialog').close(); true")
+    c.eval(f"openWorkInspector({self.board.ids['dario']}); true")
+    c.wait_for("document.getElementById('work-drawer').open && document.getElementById('work-body').childElementCount > 0", timeout=6)
+    c.eval("document.getElementById('work-close').click(); true")
+    c.wait_for("!document.getElementById('work-drawer').open", timeout=4)
+
+    # Explicit sign-out must wipe rendered and hidden DOM completely.
+    self.board_click(c, '#logout')
+    c.wait_for("!document.getElementById('login').hidden && document.getElementById('main').hidden", timeout=8)
+    wiped = c.eval("""(() => ({
+      openDialogs: document.querySelectorAll('dialog[open]').length,
+      pfName: $('pf-name').value,
+      pfDesc: $('pf-desc').value,
+      pfMembers: $('pf-members').childElementCount,
+      pfStatus: $('pf-status').childElementCount,
+      tfTitle: $('tf-title').value,
+      tfDesc: $('tf-desc').value,
+      tfAssignees: $('tf-assignees').childElementCount,
+      tfStatus: $('tf-status').childElementCount,
+      composeBody: $('compose-body').value,
+      composeAtt: $('compose-attachments').childElementCount,
+      composeRouteTip: $('compose-route')?.dataset?.tip || '',
+      composeRouteAttr: $('compose-route')?.dataset?.route || '',
+      replyHidden: $('reply-to').hidden,
+      replyCount: $('reply-to').childElementCount,
+      qsInput: $('qs-input').value,
+      qsList: $('qs-list').childElementCount,
+      workBody: $('work-body').childElementCount,
+      inviteHidden: $('invite-code').hidden,
+      inviteCount: $('invite-code').childElementCount,
+      invitesCount: $('invites').childElementCount,
+      senateStatusCount: $('senate-status').childElementCount,
+      senatorRows: document.querySelectorAll('#senators .list-row').length,
+      hasSenatorForm: !!$('senator-form') && $('senator-form').hidden,
+      msgsCount: $('messages').childElementCount,
+      projsCount: $('projects').childElementCount,
+      convsCount: $('conv-list').childElementCount,
+      toastsText: $('toasts')?.textContent || '',
+    }))()""")
+    self.assertEqual(wiped['openDialogs'], 0, wiped)
+    self.assertEqual(wiped['pfName'], '', wiped)
+    self.assertEqual(wiped['pfDesc'], '', wiped)
+    self.assertEqual(wiped['pfMembers'], 0, wiped)
+    self.assertEqual(wiped['pfStatus'], 0, wiped)
+    self.assertEqual(wiped['tfTitle'], '', wiped)
+    self.assertEqual(wiped['tfDesc'], '', wiped)
+    self.assertEqual(wiped['tfAssignees'], 0, wiped)
+    self.assertEqual(wiped['tfStatus'], 0, wiped)
+    self.assertEqual(wiped['composeBody'], '', wiped)
+    self.assertEqual(wiped['composeAtt'], 0, wiped)
+    self.assertEqual(wiped['composeRouteTip'], '', wiped)
+    self.assertEqual(wiped['composeRouteAttr'], '', wiped)
+    self.assertTrue(wiped['replyHidden'] and wiped['replyCount'] == 0, wiped)
+    self.assertEqual(wiped['qsInput'], '', wiped)
+    self.assertEqual(wiped['qsList'], 0, wiped)
+    self.assertEqual(wiped['workBody'], 0, wiped)
+    self.assertTrue(wiped['inviteHidden'] and wiped['inviteCount'] == 0, wiped)
+    self.assertEqual(wiped['invitesCount'], 0, wiped)
+    self.assertEqual(wiped['senateStatusCount'], 0, wiped)
+    self.assertEqual(wiped['senatorRows'], 0, wiped)
+    self.assertTrue(wiped['hasSenatorForm'], wiped)
+    self.assertEqual(wiped['msgsCount'], 0, wiped)
+    self.assertEqual(wiped['projsCount'], 0, wiped)
+    self.assertEqual(wiped['convsCount'], 0, wiped)
+    self.assertNotIn('The selected option is no longer available.', wiped['toastsText'])
+    self.assertEqual([err for err in c.console_problems() if not expected_login_401(err)], [])
+
+  def test_security_session_expiry_wipes_dom_and_drops_late_responses(self):
+    sec = self._seed_security_isolation()
+    proxy = QAProxy(self.board, browser_auth=True)
+    self.addCleanup(proxy.close)
+
+    # 1. Owner session expiry while dialogs and async read are active.
+    c = self.guest_browser(proxy.base, 1440, 900, 'light', '/')
+    self.board_signin(c, 'owner', guest=False)
+    alpha_proj = sec['alpha_proj']
+    alpha_task = sec['alpha_task']
+    c.eval(f"openWorkInspector({self.board.ids['dario']}); true")
+    c.wait_for("document.getElementById('work-drawer').open && document.getElementById('work-body').childElementCount > 0", timeout=6)
+    c.eval(f"openProjectDialog(projectById({alpha_proj['id']})); true")
+    c.wait_for("document.getElementById('project-dialog').open", timeout=5)
+    c.eval("""$('pf-name').value = 'Secret Owner Dialog';
+      $('pf-desc').value = 'Confidential expiry test';
+      const realFetch = window.fetch;
+      window.fetch = async (url, opts) => {
+        if (String(url).includes('/api/v1/board?slow-sec=1')) {
+          await new Promise(resolve => { window.releaseLateRead = resolve; });
+        }
+        return realFetch(url, opts);
+      };
+      window.lateRead = api('GET', '/api/v1/board?slow-sec=1').then(() => 'resolved', e => e.name || 'err');
+      true""")
+
+    # Invalidate Owner's DB session and notify SSE immediately.
+    with self.board.app.db.tx() as conn:
+      conn.execute('DELETE FROM web_sessions')
+    self.board.app.events.notify_sessions()
+
+    c.wait_for("!document.getElementById('login').hidden && document.getElementById('main').hidden", timeout=8)
+    late_outcome = c.eval("(async () => { if (window.releaseLateRead) window.releaseLateRead(); return await window.lateRead; })()")
+    self.assertEqual(late_outcome, 'AbortError')
+    owner_after = c.eval("""(() => ({
+      loginVisible: !$('login').hidden && $('main').hidden,
+      openDialogs: document.querySelectorAll('dialog[open]').length,
+      pfName: $('pf-name').value,
+      pfDesc: $('pf-desc').value,
+      workBody: $('work-body').childElementCount,
+      mainText: $('main').textContent,
+    }))()""")
+    self.assertTrue(owner_after['loginVisible'], owner_after)
+    self.assertEqual(owner_after['openDialogs'], 0, owner_after)
+    self.assertEqual(owner_after['pfName'], '', owner_after)
+    self.assertEqual(owner_after['pfDesc'], '', owner_after)
+    self.assertEqual(owner_after['workBody'], 0, owner_after)
+    self.assertNotIn('Alpha secret token 236', owner_after['mainText'])
+    self.assertNotIn('Beta secret token 236', owner_after['mainText'])
+    self.assertEqual([err for err in c.console_problems() if not expected_login_401(err)], [])
+
+    # 2. Guest session expiry clears transcript, projects, and composer DOM.
+    g = self.guest_browser(proxy.base, 1440, 900, 'light', '/guest')
+    self.board_signin(g, 'sec-alpha', guest=True)
+    self.board_click(g, '[data-tab=projects]')
+    g.wait_for("document.querySelector('#projects').textContent.includes('Alpha Project')", timeout=6)
+    self.board_click(g, f'.proj-card[data-project-id="{alpha_proj["id"]}"] .proj-card-main')
+    self.board_click(g, f'.proj-detail .task-chat[data-conv-id="{alpha_task["conversation_id"]}"]')
+    g.wait_for("document.querySelector('#messages').textContent.includes('Alpha secret token 236')", timeout=6)
+
+    with self.board.app.db.tx() as conn:
+      conn.execute('DELETE FROM web_sessions')
+    self.board.app.events.notify_sessions()
+
+    g.wait_for("!document.getElementById('login').hidden && document.getElementById('main').hidden", timeout=8)
+    guest_after = g.eval("""(() => ({
+      msgsCount: $('messages').childElementCount,
+      projsCount: $('projects').childElementCount,
+      convsCount: $('conv-list').childElementCount,
+      composeBody: $('compose-body').value,
+      mainText: $('main').textContent,
+    }))()""")
+    self.assertEqual(guest_after['msgsCount'], 0, guest_after)
+    self.assertEqual(guest_after['projsCount'], 0, guest_after)
+    self.assertEqual(guest_after['convsCount'], 0, guest_after)
+    self.assertEqual(guest_after['composeBody'], '', guest_after)
+    self.assertNotIn('Alpha secret token 236', guest_after['mainText'])
+    self.assertEqual([err for err in g.console_problems() if not expected_login_401(err)], [])
+
+  def test_security_same_tab_account_switching_isolates_data_and_preserves_own_draft(self):
+    sec = self._seed_security_isolation()
+    alpha_proj = sec['alpha_proj']
+    alpha_task = sec['alpha_task']
+    beta_proj = sec['beta_proj']
+    beta_task = sec['beta_task']
+    proxy = QAProxy(self.board, browser_auth=True)
+    self.addCleanup(proxy.close)
+
+    # Single browser tab throughout: Owner -> sec-alpha [draft] -> sec-beta -> sec-alpha.
+    c = self.guest_browser(proxy.base, 1440, 900, 'light', '/')
+    self.board_signin(c, 'owner', guest=False)
+    c.eval(f"openProjectDialog(projectById({beta_proj['id']})); true")
+    c.wait_for("document.getElementById('project-dialog').open", timeout=5)
+    c.eval("$('pf-name').value = 'Owner Only Form Leak Check'; $('project-dialog').close(); true")
+    c.eval(f"openTaskDialog(projectById({beta_proj['id']}), projectById({beta_proj['id']}).tasks[0]); true")
+    c.wait_for("document.getElementById('task-dialog').open", timeout=5)
+    c.eval("$('tf-title').value = 'Owner Only Task Form Leak Check'; $('task-dialog').close(); true")
+
+    self.board_click(c, '#logout')
+    c.wait_for("!document.getElementById('login').hidden && document.getElementById('main').hidden", timeout=8)
+    self.assertEqual(c.eval("[$('pf-name').value, $('tf-title').value, $('projects').childElementCount]"), ['', '', 0])
+
+    # Switch to Guest sec-alpha on the same tab.
+    self.board_click(c, '[data-login-role="guest"]')
+    c.wait_for("document.querySelector('[data-login-role=\"guest\"]').getAttribute('aria-checked') === 'true'", timeout=4)
+    self.board_signin(c, 'sec-alpha', guest=True)
+    c.wait_for("!!document.querySelector('#projects') || !!document.querySelector('.shared-project-title')", timeout=8)
+    self.board_click(c, '[data-tab=projects]')
+    c.wait_for("document.querySelector('#projects').textContent.includes('Alpha Project')", timeout=6)
+    alpha_dom = c.eval("({ pfName: $('pf-name').value, tfTitle: $('tf-title').value, main: $('main').textContent })")
+    self.assertEqual(alpha_dom['pfName'], '')
+    self.assertEqual(alpha_dom['tfTitle'], '')
+    self.assertNotIn('Beta Project', alpha_dom['main'])
+    self.assertNotIn('Beta secret token 236', alpha_dom['main'])
+
+    # Type an intentional unsent draft as sec-alpha in Alpha Task chat.
+    self.board_click(c, f'.proj-card[data-project-id="{alpha_proj["id"]}"] .proj-card-main')
+    self.board_click(c, f'.proj-detail .task-chat[data-conv-id="{alpha_task["conversation_id"]}"]')
+    c.wait_for("document.querySelector('#messages').textContent.includes('Alpha secret token 236')", timeout=6)
+    self.board_click(c, '#compose-body')
+    c.send('Input.insertText', {'text': 'Alpha private draft 236'})
+    self.assertEqual(c.eval("$('compose-body').value"), 'Alpha private draft 236')
+
+    # Switch same tab to sec-beta: zero Alpha data or draft leaks into sec-beta.
+    self.board_click(c, '#logout')
+    c.wait_for("!document.getElementById('login').hidden", timeout=8)
+    self.assertEqual(c.eval("[$('compose-body').value, $('messages').childElementCount]"), ['', 0])
+    self.board_signin(c, 'sec-beta', guest=True)
+    self.board_click(c, '[data-tab=projects]')
+    c.wait_for("document.querySelector('#projects').textContent.includes('Beta Project')", timeout=6)
+    self.board_click(c, f'.proj-card[data-project-id="{beta_proj["id"]}"] .proj-card-main')
+    self.board_click(c, f'.proj-detail .task-chat[data-conv-id="{beta_task["conversation_id"]}"]')
+    c.wait_for("document.querySelector('#messages').textContent.includes('Beta secret token 236')", timeout=6)
+    beta_dom = c.eval("({ compose: $('compose-body').value, body: document.body.textContent })")
+    self.assertEqual(beta_dom['compose'], '')
+    self.assertNotIn('Alpha Project', beta_dom['body'])
+    self.assertNotIn('Alpha secret token 236', beta_dom['body'])
+    self.assertNotIn('Alpha private draft 236', beta_dom['body'])
+
+    # Switch back to sec-alpha: same-account draft restores cleanly with zero Beta data.
+    self.board_click(c, '#logout')
+    c.wait_for("!document.getElementById('login').hidden", timeout=8)
+    self.board_signin(c, 'sec-alpha', guest=True)
+    self.board_click(c, '[data-tab=projects]')
+    c.wait_for("document.querySelector('#projects').textContent.includes('Alpha Project')", timeout=6)
+    self.board_click(c, f'.proj-card[data-project-id="{alpha_proj["id"]}"] .proj-card-main')
+    self.board_click(c, f'.proj-detail .task-chat[data-conv-id="{alpha_task["conversation_id"]}"]')
+    c.wait_for("document.querySelector('#messages').textContent.includes('Alpha secret token 236')", timeout=6)
+    c.wait_for("$('compose-body').value === 'Alpha private draft 236'", timeout=6)
+    alpha_back = c.eval("document.body.textContent")
+    self.assertNotIn('Beta Project', alpha_back)
+    self.assertNotIn('Beta secret token 236', alpha_back)
+    self.assertEqual([err for err in c.console_problems() if not expected_login_401(err)], [])
 
 
 class QAProxyKeepAliveTests(unittest.TestCase):

@@ -4180,4 +4180,134 @@
       if (window.LyraLifecycle && window.LyraLifecycle.setProgressMode) window.LyraLifecycle.setProgressMode('detail');
     });
   });
+
+  test('Task #236 DOM: session teardown resets WorkInspector, ImgPop, and Comments mobile sheet', async function () {
+    var root = stage();
+    var dlg = document.createElement('dialog');
+    dlg.id = 'wi-t236-reset';
+    var h = document.createElement('header');
+    var av = document.createElement('span'); av.id = 'work-avatar';
+    var hd = document.createElement('h2'); hd.id = 'work-heading'; hd.textContent = 'Work and queue';
+    var st = document.createElement('span'); st.id = 'work-status';
+    var cl = document.createElement('button'); cl.id = 'work-close'; cl.type = 'button';
+    h.append(av, hd, st, cl);
+    var body = document.createElement('div'); body.id = 'work-body';
+    var sr = document.createElement('p'); sr.id = 'work-live';
+    dlg.append(h, body, sr);
+    document.body.appendChild(dlg);
+
+    var stateChanges = [];
+    var resolveDeferred = null;
+    var callNum = 0;
+    var insp = window.LyraWorkInspector.create({
+      dialog: dlg,
+      api: function () {
+        callNum += 1;
+        if (callNum === 1) {
+          return Promise.resolve({
+            server_now: 3000,
+            agent: { id: 9, handle: 'alpha-agent', display_name: 'Alpha Agent', effective_status: 'idle', online: true, hold: false },
+            now: null, external_work: null, idle_since: 2990, last_conversation: null,
+            delivering: [], waiting: [], waiting_total: 0, next_batch: null, steer_events: [],
+          });
+        }
+        return new Promise(function (resolve) { resolveDeferred = resolve; });
+      },
+      getAgent: function () { return { id: 9, handle: 'alpha-agent', display_name: 'Alpha Agent', presence: { online: true, effective_status: 'idle' } }; },
+      isGuest: function () { return false; },
+      staleSec: function () { return 120; },
+      onStateChange: function (aid, open) { stateChanges.push([aid, open]); },
+    });
+
+    // Seed ImgPop viewer & Comments mobile sheet DOM.
+    var triggerBtn = document.createElement('button');
+    triggerBtn.type = 'button';
+    triggerBtn.textContent = 'Preview';
+    root.appendChild(triggerBtn);
+    I.open(testImage(320, 180), {
+      alt: 'Private preview',
+      href: '/api/v1/attachments/1',
+      trigger: triggerBtn,
+    });
+
+    var sheet = document.createElement('dialog');
+    sheet.id = 'comment-sheet';
+    var quoteEl = Object.assign(document.createElement('div'), { id: 'comment-sheet-quote', textContent: 'Secret quote' });
+    var targetWrap = Object.assign(document.createElement('div'), { id: 'comment-sheet-target-wrap', hidden: false });
+    var targetSel = document.createElement('select');
+    targetSel.id = 'comment-sheet-target';
+    targetSel.appendChild(Object.assign(document.createElement('option'), { value: '1', textContent: 'Thread 1' }));
+    targetWrap.appendChild(targetSel);
+    var sheetBody = Object.assign(document.createElement('textarea'), { id: 'comment-sheet-body', value: 'Sensitive draft reply' });
+    var sheetErr = Object.assign(document.createElement('p'), { id: 'comment-sheet-error', textContent: 'Temporary error', hidden: false });
+    sheet.append(quoteEl, targetWrap, sheetBody, sheetErr);
+    document.body.appendChild(sheet);
+    if (typeof sheet.showModal === 'function') sheet.showModal();
+
+    var commentsUI = window.LyraComments.create({
+      api: function () { return Promise.resolve({}); },
+      getConv: function () { return null; },
+      getConvMeta: function () { return null; },
+      getViewer: function () { return { id: 1, kind: 'owner' }; },
+      getMsg: function () { return null; },
+      renderMsg: function () {},
+    });
+
+    try {
+      insp.open(9);
+      await wait(20);
+      assert.eq(insp.isOpen(), true);
+      assert.eq(insp.currentAgentId(), 9);
+      assert.ok(body.childElementCount > 0, 'WorkInspector rendered body');
+
+      // Start an overlapping refresh that must be suppressed after reset().
+      insp.open(9);
+      await wait(10);
+      insp.reset();
+      assert.eq(insp.isOpen(), false);
+      assert.eq(insp.currentAgentId(), null);
+      assert.eq(hd.textContent, 'Work and queue');
+      assert.eq(body.childElementCount, 0);
+      assert.eq(av.childElementCount, 0);
+      assert.eq(st.childElementCount, 0);
+      assert.eq(sr.textContent, '');
+      assert.deep(stateChanges[stateChanges.length - 1], [9, false]);
+
+      if (resolveDeferred) {
+        resolveDeferred({
+          server_now: 3005,
+          agent: { id: 9, handle: 'alpha-agent', display_name: 'Alpha Agent', effective_status: 'working', online: true },
+          now: null, external_work: null, idle_since: 2990, waiting: [], waiting_total: 0, steer_events: [],
+        });
+        await wait(20);
+      }
+      assert.eq(insp.isOpen(), false, 'deferred response cannot reopen after reset');
+      assert.eq(body.childElementCount, 0, 'deferred response cannot repopulate after reset');
+
+      assert.eq(I.isOpen(), true, 'ImgPop open before reset');
+      I.reset();
+      assert.eq(I.isOpen(), false, 'ImgPop closed by reset');
+      var imgDlg = document.getElementById('imgpop-dialog');
+      if (imgDlg) {
+        assert.eq(imgDlg.querySelector('.lyra-imgpop-img').getAttribute('alt'), '');
+        assert.eq(imgDlg.querySelector('.lyra-imgpop-img').hasAttribute('src'), false);
+        assert.eq(imgDlg.querySelector('.lyra-imgpop-bar a.lyra-imgpop-btn').hasAttribute('href'), false);
+        assert.eq(imgDlg.querySelector('.lyra-imgpop-bar a.lyra-imgpop-btn').hidden, true);
+      }
+
+      commentsUI.resetConv();
+      assert.eq(sheet.open, false, 'comment sheet closed on resetConv');
+      assert.eq(quoteEl.textContent, '');
+      assert.eq(targetWrap.hidden, true);
+      assert.eq(targetSel.childElementCount, 0);
+      assert.eq(sheetBody.value, '');
+      assert.eq(sheetErr.textContent, '');
+      assert.eq(sheetErr.hidden, true);
+    } finally {
+      insp.reset();
+      I.reset();
+      dlg.remove();
+      sheet.remove();
+    }
+  });
 })();

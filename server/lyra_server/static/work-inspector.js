@@ -943,6 +943,23 @@
       }
     }
 
+    function reset() {
+      var s = state;
+      if (s) {
+        s.navigating = true;
+        stopTimers(s);
+      }
+      state = null;
+      dialog.classList.remove('closing');
+      if (dialog.open) dialog.close();
+      clear(headAvatar);
+      if (headTitle) headTitle.textContent = 'Work and queue';
+      clear(headStatus);
+      clear(bodyEl);
+      if (liveSr) liveSr.textContent = '';
+      if (s && deps.onStateChange) deps.onStateChange(s.agentId, false);
+    }
+
     if (closeBtn) closeBtn.addEventListener('click', function () { dismiss(); });
     dialog.addEventListener('click', function (ev) {
       if (ev.target !== dialog) return;
@@ -958,6 +975,7 @@
     return {
       open: open,
       close: dismiss,
+      reset: reset,
       onEvent: onEvent,
       isOpen: function () { return !!(state && dialog.open); },
       currentAgentId: function () { return state && dialog.open ? state.agentId : null; },
