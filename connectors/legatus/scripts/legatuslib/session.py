@@ -3262,8 +3262,9 @@ class Session:
         wake = self.cancel_wakeup if self.claim_cancel is not None else self.stop
         # Run any compaction deferred by the previous claim before polling for another.
         refresh = refresh or (self.active_mid is None and self.compaction.due())
-        handoff_busy = bool(
+        presence_busy = bool(
             keep_busy
+            or self.active_mid is not None
             or self._steer_keep_busy
             or (
                 self._in_prepare_claim
@@ -3280,7 +3281,7 @@ class Session:
             if conn is None or conn.closed:
                 raise TransportError("agent_exited")
             if refresh or time.monotonic() >= self.next_beat or conn is not self.catalog_connection or self.awaiting_reconciliation:
-                if handoff_busy and _accepts_kwarg(self._beat_idle, "presence_busy"):
+                if presence_busy and _accepts_kwarg(self._beat_idle, "presence_busy"):
                     await self._beat_idle(presence_busy=True)
                 else:
                     await self._beat_idle()

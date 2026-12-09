@@ -1009,6 +1009,47 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
         self.assertEqual(self.prompt_count(), 0)
 
+    def test_claim_model_refresh_keeps_working_progress_until_turn_finishes(self):
+        msg = self.send("check active progress")
+        mid = msg["id"]
+
+        async def exercise():
+            worker = self.session()
+            await worker.connect()
+            prepare = worker.prepare_claim_model
+
+            async def check_preparation():
+                self.assertEqual(worker.active_mid, mid)
+                self.assertEqual(store.ledger_get(self.h, mid)["state"], "handed")
+                worker.client.progress(mid, "working", "Preparing")
+                # An idle check-in after this heartbeat would close the older progress row.
+                self.clock.advance(1)
+                await worker.beat(True)
+                with patch.object(worker, "checkin", wraps=worker.checkin) as checkin:
+                    await prepare()
+                worker.client.progress(mid, "working", "Running")
+                progress = self.app.message_view(mid)["progress"] or {}
+                self.assertEqual((progress.get("phase"), progress.get("summary")), ("working", "Running"))
+                self.assertTrue(checkin.await_args_list)
+                for call in checkin.await_args_list:
+                    payload = call.args[0]
+                    self.assertIs(payload["status"]["busy"], True)
+                    self.assertEqual(payload["active_message_id"], mid)
+
+            try:
+                with patch.object(worker, "prepare_claim_model", side_effect=check_preparation) as preparation:
+                    self.assertTrue(await worker.step(once=True))
+                    preparation.assert_awaited_once()
+                self.assertIsNone(worker.active_mid)
+                with patch.object(worker, "checkin", wraps=worker.checkin) as idle:
+                    await worker.ready_for_turn(refresh=True)
+                self.assertIs(idle.await_args.args[0]["status"]["busy"], False)
+            finally:
+                await worker.adapter.close()
+
+        asyncio.run(exercise())
+        self.assertEqual(self.answers(msg), ["hello world"])
+
     def test_transient_post_claim_checkin_retries_same_lease(self):
         msg = self.send("transient check-in failure")
         mid = msg["id"]
