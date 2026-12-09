@@ -510,7 +510,6 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .rail-sub { font-size: .74rem; color: var(--muted); line-height: 1.3; overflow-wrap: normal; }
 .rail-gb { font-size: .68rem; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
-/* Same chevron as agent rows: rotates a quarter turn when the card is expanded. */
 .rail-chev { margin-left: auto; flex: none; display: inline-grid; place-items: center; color: var(--muted); }
 .rail-chev svg { transition: transform .12s ease-out; }
 .rail-card[aria-expanded="true"] .rail-chev svg { transform: rotate(90deg); }
@@ -528,6 +527,8 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .qbar-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .qbar-val { text-align: right; white-space: nowrap; }
 .rail-agents { min-width: 0; display: grid; align-content: start; container-type: inline-size; }
+.rail-agents, .agent-details, .model-ctl { grid-template-columns: minmax(0, 1fr); }
+.agent, .agent-details, .agent-details > *, .model-ctl, .model-ctl > * { min-width: 0; }
 @container (max-width: 300px) {
   .agent-model { display: none; }    /* names and pills need the room; the model is in the drawer */
 }
@@ -1140,6 +1141,7 @@ html[data-kb="1"] .task-strip { display: none; }
 .hook-warning summary { color: var(--muted); cursor: pointer; border: 1px solid var(--line); border-radius: var(--r-pill); padding: .15rem .6rem; }
 .hook-wait { display: flex; align-items: center; gap: .35rem; }
 .hook-wait .needs-item { grid-template-columns: minmax(0,1fr); }
+.hook-wait .needs-item:has(> .avatar) { grid-template-columns: auto minmax(0,1fr); }
 .msg:not(.mine) .msg-foot { justify-content: flex-start; }
 .msg-foot .quiet { font-size: .76rem; min-height: 26px; padding: .1rem .35rem; }
 .msg-foot .receipt { margin-top: 0; }
@@ -1229,10 +1231,10 @@ mark.hit { color: inherit; background: light-dark(rgba(250, 204, 21, .4), rgba(2
 .composer-row { display: flex; align-items: center; gap: .5rem; }
 .composer-left { display: flex; align-items: center; gap: .45rem; min-width: 0; flex-wrap: wrap; }
 .composer-right { margin-left: auto; display: flex; align-items: center; gap: .6rem; }
-/* Delivery mode: segmented toggle in the composer (Queue / Jump queue / Break in). */
 .mode-seg { display: inline-grid; grid-auto-flow: column; grid-auto-columns: auto; gap: 2px; padding: 2px;
   border-radius: var(--r-pill); background: var(--bg); border-color: var(--line); flex: none; max-width: 100%; }
 .mode-seg .seg-btn { min-height: 30px; padding: .2rem .7rem; font-size: .82rem; border-radius: var(--r-pill); white-space: nowrap; }
+.mode-seg:has(> .is-steer:nth-child(2):last-child) .seg-btn { min-height: 36px; }
 .mode-seg .seg-btn:hover:not([aria-checked="true"]) { color: var(--text); background: var(--hover); }
 .mode-seg .seg-btn.is-jump[aria-checked="true"] { color: var(--accent); background: var(--info-wash);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent); }
@@ -1296,9 +1298,9 @@ mark.hit { color: inherit; background: light-dark(rgba(250, 204, 21, .4), rgba(2
 .composer-row { min-height: 36px; }
 #compose-send { border-radius: var(--r-pill); padding-left: 1.1rem; padding-right: 1.1rem; }
 
-/* Stage 5G: the phone composer. One toolbar row (paperclip, delivery toggle or routing hint, Send) down
-   to 360 px; "Draft saved" leaves the row on phones (the draft is still saved). */
 @media (max-width: 640px) {
+  #pane-agents .pane-title-row, #pane-agents .pane-head-actions { flex-wrap: wrap; }
+  #pane-agents .pane-head-actions { max-width: 100%; margin-left: auto; }
   .composer { padding: .45rem .55rem; padding-bottom: max(.45rem, env(safe-area-inset-bottom)); gap: .35rem; }
   .composer-row { flex-wrap: nowrap; gap: .4rem; }
   .composer-left { flex: 1 1 auto; flex-wrap: nowrap; align-items: center; gap: .35rem; min-width: 0; }
@@ -1308,18 +1310,11 @@ mark.hit { color: inherit; background: light-dark(rgba(250, 204, 21, .4), rgba(2
   .route-hint { flex: 1 1 auto; min-width: 0; text-overflow: ellipsis; }
   .draft-hint { display: none; }
   #compose-send { padding-left: .95rem; padding-right: .95rem; }
-  .composer-row.has-steer { flex-wrap: wrap; row-gap: .35rem; }
-  .composer-row.has-steer .composer-left { flex-wrap: wrap; }
-  .composer-row.has-steer .composer-right { margin-left: auto; }
-  .mode-seg.has-steer { display: inline-grid; grid-auto-flow: column; grid-auto-columns: auto; }
-  .mode-seg.has-steer .seg-btn { min-height: 36px; height: auto; padding: .25rem .52rem; font-size: .8rem; }
+  .mode-seg.has-steer .seg-btn { min-height: 36px; padding: .25rem .3rem; font-size: .8rem; }
   .mode-seg.has-steer .seg-btn.is-steer { margin-left: 4px; }
 }
 
-/* Stage 5G: iOS Safari keeps the layout viewport (and 100dvh) at full height while the soft keyboard is
-   open, so the app follows the visual viewport instead (app.js sets --app-h / --app-top and data-kb on
-   <html>, only on touch devices whose visual viewport shrinks well below the layout height). The header
-   stays on screen, the thread scrolls, and the composer sits flush on the keyboard with no safe-area pad. */
+/* iOS keeps the layout viewport tall while typing. Follow the visual viewport. */
 html[data-kb="1"], html[data-kb="1"] body { overflow: hidden; overscroll-behavior: none; }
 html[data-kb="1"] #app { position: fixed; left: 0; right: 0; top: var(--app-top, 0px); height: var(--app-h, 100dvh); }
 html[data-kb="1"] #main:not([hidden]) { height: 100%; }
@@ -2122,7 +2117,6 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
 .av-image-row { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .6rem; }
 .av-image-row .note { flex-basis: 100%; }
 
-/* Stage 5D: model and effort, from the agent's own catalog. A quiet block in the agent drawer. */
 .model-ctl { display: grid; gap: .45rem; margin: .2rem 0 .6rem; padding: .6rem .65rem; border: 1px solid var(--line);
   border-radius: 10px; background: var(--bg); }
 .model-ctl-head { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .5rem; }
@@ -2136,7 +2130,6 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
 .model-ctl-error { margin: 0; font-size: .8rem; }
 .model-ctl select { min-height: 32px; padding: .28rem 1.8rem .28rem .55rem; font-size: .86rem; }
 .model-ctl-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
-/* A change on its way: a small accent dot that breathes next to the agent's name. */
 .model-pending { display: inline-grid; place-items: center; width: 14px; height: 14px; flex: none; }
 .model-pending-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent);
   animation: lyra-model-pulse 1.4s ease-in-out infinite; }
@@ -2389,6 +2382,8 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
   .composer-row .seg-btn { min-height: 30px; padding: 0 .65rem; font-size: .8rem; }
   .composer-row #compose-send { min-height: 34px; padding: 0 1rem; font-size: .9rem; }
   .composer-row .attach-btn { width: 44px; height: 34px; min-height: 34px; }
+  .composer-row.has-steer :is(.attach-btn, #compose-send) { min-height: 36px; }
+  .composer-row.has-steer #compose-send { padding-inline: .75rem; }
   .composer-row :where(.seg-btn, #compose-send, .attach-btn)::after { content: ""; position: absolute; inset: -6px 0; }
   .composer-row .seg-btn::after { inset-block: -8px; }
 }
@@ -3048,7 +3043,7 @@ html[data-kb-fit="minimal"] .pinned-bar { display: none; }
 html[data-kb="1"] dialog.qs .qs-foot { padding: .15rem .5rem; }
 html[data-kb="1"] dialog.qs .qs-foot .pager-btn { width: 30px; min-width: 30px; height: 30px; min-height: 30px; }
 
-/* Task #197: compact expanded agent roster card (look B: hairline sections + aligned disclosure chevron). */
+/* Expanded agent details */
 .agent-details { gap: .45rem; padding-top: .15rem; padding-bottom: .6rem; }
 .agent-details .model-ctl { margin: 0; gap: .32rem; border: 0; border-top: 1px solid var(--line);
   border-radius: 0; background: none; padding: .5rem 0 0; }
@@ -3058,6 +3053,15 @@ html[data-kb="1"] dialog.qs .qs-foot .pager-btn { width: 30px; min-width: 30px; 
 
 .agent-links { display: flex; flex-wrap: wrap; align-items: center; gap: .2rem 1rem; font-size: .8rem; }
 .agent-links .work-link > span { white-space: pre; }
+
+@media (min-width: 960px) {
+  @container (max-width: 260px) {
+    .agent-details { row-gap: 0; }
+    .rail-agents .agent-details .kv { grid-template-columns: fit-content(5.4rem) minmax(0, 1fr); column-gap: .3rem; }
+    .agent-links { column-gap: .4rem; }
+    .agent-details .model-ctl { gap: .1rem; padding-block: .15rem; }
+  }
+}
 
 .agent-diag { font-size: .8rem; }
 .agent-diag > summary { display: flex; align-items: center; gap: .45rem; min-height: 24px; cursor: pointer;

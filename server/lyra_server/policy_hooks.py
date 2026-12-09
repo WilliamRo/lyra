@@ -11,6 +11,7 @@ from .messaging import QUESTION_FENCE
 from .questions import parse_question_spec
 
 CHAT_KINDS = ('owner_agent', 'agent_agent', 'project', 'task')
+POLICY_WAIT_LOOKBACK_SECONDS = 24 * 3600
 HINTS = {
   'valid_question_card': 'Use a valid top-level question card in the main conversation.',
   'awaiting_owner_requires_card': 'Include a valid Owner decision card or clear awaiting_owner.',
@@ -346,12 +347,12 @@ class PolicyHooksMixin:
           ORDER BY last.id DESC LIMIT 1)
         JOIN principals p ON p.id=m.sender_id AND p.kind='agent' AND p.status='admitted'
         LEFT JOIN policy_wait_dismissals d ON d.message_id=m.id
-        WHERE d.message_id IS NULL AND
+        WHERE d.message_id IS NULL AND m.created_at >= ? AND
           ((cv.kind='owner_agent' AND m.recipient_id=?) OR
            (cv.kind='task' AND t.status='planning' AND EXISTS
              (SELECT 1 FROM message_mentions mm WHERE mm.message_id=m.id AND mm.principal_id=?)))
         ORDER BY m.id DESC
-      """, (*SYSTEM_NOTICES, owner['id'], owner['id']))
+      """, (*SYSTEM_NOTICES, self.now() - POLICY_WAIT_LOOKBACK_SECONDS, owner['id'], owner['id']))
       return [{'kind': 'possible_uncarded_wait', 'conversation_id': r['conversation_id'],
                'task_id': r['task_id'], 'message_id': r['id']} for r in rows
               if r['conversation_id'] not in open_chats and

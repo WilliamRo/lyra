@@ -250,3 +250,23 @@ class PolicyHookTests(ServerCase):
     self.api(self.o, 'POST', 'messages', {'to': a.handle, 'body': 'Monday.'})
     self.assertNotIn(dm['id'], ids())
     self.assertNotIn(post(cid, 'All done.'), ids())
+
+  def test_needs_you_24h_cutoff_includes_boundary_and_recent_warning(self):
+    def send(handle, body, **fields):
+      agent = self.agent(self.o, handle)
+      return self.api(agent, 'POST', 'messages', dict(to='owner', body=body, **fields))['message']
+
+    expired = send('oldwait', 'Still needed?')
+    boundary = send('edgewait', 'Proceed?')
+    recent = send('warnwait', 'Waiting for a decision.', awaiting_owner=True)
+    self.assertTrue(recent['hook_warnings'])
+    cutoff = self.app.now() - 24 * 3600
+    with self.app.db.tx() as db:
+      db.executemany('UPDATE messages SET created_at=? WHERE id=?',
+                     [(cutoff - 1, expired['id']), (cutoff, boundary['id']), (cutoff + 1, recent['id'])])
+
+    def waits():
+      return {w['message_id'] for w in self.api(self.o, 'GET', 'board?slice=activity')['needs_you']}
+    self.assertEqual(waits() & {expired['id'], boundary['id'], recent['id']}, {boundary['id'], recent['id']})
+    self.api(self.o, 'POST', f"hooks/needs-you/{recent['id']}/dismiss", {})
+    self.assertNotIn(recent['id'], waits())

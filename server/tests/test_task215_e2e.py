@@ -4,6 +4,7 @@
 - Next batch preview header + collapsible Break in... composer in #work-drawer on 390x844 mobile.
 """
 
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -82,6 +83,25 @@ class Task215E2ETests(unittest.TestCase):
     self.proxy = QAProxy(self.board)
     self.addCleanup(self.proxy.close)
 
+  def assert_composer_row(self, chrome, width, controls):
+    geom = chrome.eval("""(() => {
+      const left = document.querySelector('.composer-left');
+      const boxes = [...document.querySelectorAll('#compose-attach, #compose-mode button, #compose-send')]
+        .map(b => b.getBoundingClientRect().toJSON());
+      return {boxes, docOverflow:document.documentElement.scrollWidth-innerWidth, leftOverflow:left.scrollWidth-left.clientWidth};
+    })()""")
+    self.assertLessEqual(geom['docOverflow'], 0, geom)
+    self.assertLessEqual(geom['leftOverflow'], 0, geom)
+    boxes = geom['boxes']
+    self.assertEqual(len(boxes), controls)
+    self.assertGreaterEqual(boxes[0]['left'], 0)
+    self.assertLessEqual(boxes[-1]['right'], width)
+    for box in boxes:
+      self.assertGreaterEqual(box['height'], 36, boxes)
+      self.assertAlmostEqual(box['top'], boxes[0]['top'], delta=4, msg=boxes)
+    for a, b in zip(boxes, boxes[1:]):
+      self.assertLessEqual(a['right'], b['left'], boxes)
+
   def test_dm_3way_mode_selector_keyboard_oneshot_and_phone_geometry(self):
     for h in ('dario', 'gem'):
       self.board.agents[h].call('POST', '/api/v1/checkin', {
@@ -132,6 +152,14 @@ class Task215E2ETests(unittest.TestCase):
     self.assertEqual(c.eval("document.querySelector('#compose-mode [aria-checked=\"true\"]').dataset.mode"), 'steer')
     self.assertEqual(c.eval("document.getElementById('compose-send').textContent"), 'Break in & send')
     self.assertTrue(c.eval("document.getElementById('compose-send').classList.contains('is-steer-send')"))
+
+    # Resize the same armed composer across the inclusive breakpoint in both directions.
+    for width, expected, send in ((640, 'Queue|Jump|Break', '⚡ Send'), (641, labels, 'Break in & send')):
+      c.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': 844, 'deviceScaleFactor': 1, 'mobile': False})
+      c.wait_for(f"[...document.querySelectorAll('#compose-mode button')].map(b => b.textContent).join('|') === '{expected}'"
+                 f" && document.getElementById('compose-send').textContent === '{send}'")
+      self.assertEqual(c.eval("document.querySelector('#compose-mode [aria-checked=true]').dataset.mode"), 'steer')
+    c.send('Emulation.clearDeviceMetricsOverride')
 
     # R1: draft NEVER persists 'steer' in localStorage.
     c.eval("const b = document.getElementById('compose-body'); b.focus(); b.value = 'urgent interrupt'; "
@@ -204,7 +232,7 @@ class Task215E2ETests(unittest.TestCase):
     self.assertEqual(delivery_txt, 'Queue, Jump queue, Break in')
     self.assertEqual(c.console_problems(), [])
 
-    # 2. Phone viewports (390x844 and 360x640): zero overflow, >= 36px segment height, "Break in & send" fits cleanly.
+    # Portrait toolbar geometry with the keyboard closed, open and in short-viewport mode.
     for width, height in ((390, 844), (360, 640)):
       with self.subTest(viewport=(width, height)):
         cm = Chrome().open_page(width, height, mobile=True, dpr=2)
@@ -214,30 +242,148 @@ class Task215E2ETests(unittest.TestCase):
           cm.eval("[...document.querySelectorAll('.conv-row')].find(r => r.querySelector('.conv-title span')?.textContent === 'Dario').querySelector('.conv-main').click()")
           cm.wait_for("document.querySelector('.chats').dataset.view === 'thread' && document.querySelectorAll('#compose-mode .seg-btn').length === 3", timeout=8)
           cm.eval("document.querySelector('#compose-mode [data-mode=\"steer\"]').click()")
-          geom = cm.eval("""(() => {
-            const comp = document.getElementById('composer');
-            const left = comp.querySelector('.composer-left');
-            const btns = [...comp.querySelectorAll('#compose-mode .seg-btn')].map(b => {
-              const r = b.getBoundingClientRect();
-              return { mode: b.dataset.mode, h: r.height, left: r.left, right: r.right, top: r.top };
-            });
-            const sendBtn = document.getElementById('compose-send');
-            return {
-              docOverflow: document.documentElement.scrollWidth - window.innerWidth,
-              leftOverflow: left.scrollWidth - left.clientWidth,
-              sendLabel: sendBtn.textContent,
-              sendRight: sendBtn.getBoundingClientRect().right,
-              btns,
-            };
-          })()""")
-          self.assertLessEqual(geom['docOverflow'], 0, geom)
-          self.assertLessEqual(geom['leftOverflow'], 0, geom)
-          self.assertLessEqual(geom['sendRight'], width, geom)
-          self.assertEqual(geom['sendLabel'], 'Break in & send')
-          self.assertEqual(len({round(b['top']) for b in geom['btns']}), 1, (width, geom['btns']))
-          for b in geom['btns']:
-            self.assertGreaterEqual(b['h'], 36, (width, b))
+          self.assertEqual(cm.eval("[...document.querySelectorAll('#compose-mode button')].map(b => b.textContent)"),
+                           ['Queue', 'Jump', 'Break'])
+          self.assertEqual(cm.eval("[...document.querySelectorAll('#compose-mode button')].map(b => b.ariaLabel)"),
+                           ['Queue', 'Jump queue', 'Break in'])
+          self.assertEqual(cm.eval("document.querySelector('#compose-send.is-steer-send').textContent"), '⚡ Send')
+          self.assertEqual(cm.eval("document.querySelector('#compose-send').dataset.tip"), 'Break in & send (Ctrl+Enter)')
+          cm.eval("document.getElementById('compose-body').focus()")
+          for visible, fit in ((height, ''), (height - 280, ''), (230, 'compact')):
+            if visible < height:
+              cm.eval(f"Object.defineProperty(visualViewport, 'height', {{configurable:true, get:()=>{visible}}});"
+                      "visualViewport.dispatchEvent(new Event('resize'))")
+              cm.wait_for(f"document.documentElement.dataset.kb === '1' && (document.documentElement.dataset.kbFit || '') === '{fit}'")
+            self.assert_composer_row(cm, width, controls=5)
           self.assertEqual(cm.console_problems(), [])
+        finally:
+          cm.close()
+
+  def test_queue_and_steer_composer_keeps_full_labels(self):
+    self.board.agents['dario'].call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-dario', 'modes': ['queue', 'steer'], 'capabilities': {'steer': True},
+    })
+    for width, height in ((360, 640), (390, 844), (1280, 800)):
+      with self.subTest(width=width), closing(Chrome().open_page(width, height, mobile=width <= 640)) as c:
+        qa_shots._start(c, self.proxy.base)
+        c.eval("__qa.open('Dario')")
+        c.wait_for("!!document.querySelector('#compose-mode [data-mode=steer]')")
+        c.eval("document.querySelector('#compose-mode [data-mode=steer]').click()")
+        self.assertEqual(c.eval("[...document.querySelectorAll('#compose-mode button')].map(b => b.textContent)"),
+                         ['Queue', 'Break in'])
+        self.assertEqual(c.eval("document.querySelector('#compose-send.is-steer-send').textContent"),
+                         '⚡ Send' if width <= 640 else 'Break in & send')
+        self.assert_composer_row(c, width, controls=4)
+
+  def test_wait_row_avatar_aligns_with_text_only_in_direct_messages(self):
+    agent = self.board.agents['dario']
+    task = self.board.owner.call('POST', f'/api/v1/projects/{self.board.project_id}/tasks',
+                                 {'title': 'Review window', 'assignee_ids': [agent.pid], 'status': 'planning'})['task']
+    task_mid = agent.call('POST', f"/api/v1/conversations/{task['conversation_id']}/messages",
+                          {'body': '@owner Ready to proceed?'})['message']['id']
+    dm_mid = agent.call('POST', '/api/v1/messages', {'to': 'owner', 'body': 'Which window?'})['message']['id']
+    for width, height in ((360, 640), (390, 844), (1280, 800)):
+      with self.subTest(width=width), closing(Chrome().open_page(width, height, mobile=width <= 640)) as c:
+        qa_shots._start(c, self.proxy.base)
+        if width <= 640:
+          c.eval("__qa.tab('agents')")
+        for mid, columns in ((dm_mid, 2), (task_mid, 1)):
+          selector = f'.hook-wait [data-needs-key="w:{mid}"]'
+          c.wait_for(f"document.querySelector('{selector}')?.offsetWidth > 0")
+          layout = c.eval(f"""(() => {{
+            const row = document.querySelector('{selector}');
+            return {{columns:getComputedStyle(row).gridTemplateColumns.split(' ').length,
+              avatar:row.querySelector('.avatar')?.getBoundingClientRect().toJSON() || null,
+              text:row.querySelector('.needs-text').getBoundingClientRect().toJSON()}};
+          }})()""")
+          self.assertEqual(layout['columns'], columns, layout)
+          if mid == task_mid:
+            self.assertIsNone(layout['avatar'])
+          else:
+            av, txt = layout['avatar'], layout['text']
+            self.assertIsNotNone(av)
+            self.assertLessEqual(av['right'], txt['left'] + 1, layout)
+            self.assertAlmostEqual(av['y'] + av['height'] / 2, txt['y'] + txt['height'] / 2, delta=4, msg=layout)
+
+  def test_mobile_agents_header_with_custom_order_and_on_demand_seat(self):
+    seat = self.board.join('pull-seat', 'Pull seat', '', 'example', checkin=False)
+    with self.board.app.db.tx() as db:
+      db.execute("UPDATE presence SET connector='mcp' WHERE principal_id=?", (seat.pid,))
+    self.board.owner.call('PUT', '/api/v1/admin/roster-order',
+                          {'version': 1, 'agents': [seat.pid], 'hosts': [], 'providers': [], 'pools': {}})
+    mid = seat.call('POST', '/api/v1/messages', {'to': 'owner', 'body': 'Ready to proceed?'})['message']['id']
+    for width, height in ((390, 844), (360, 640)):
+      with self.subTest(width=width):
+        cm = Chrome().open_page(width, height, mobile=True, dpr=2)
+        try:
+          qa_shots._start(cm, self.proxy.base)
+          cm.eval("document.querySelector('.tab[data-tab=agents]').click()")
+          cm.wait_for("!document.getElementById('roster-reset-order').hidden && "
+                      "document.getElementById('agents-count').textContent.includes('1 on-demand')")
+          cm.wait_for(f"!!document.querySelector('.hook-wait [data-needs-key=\"w:{mid}\"] .avatar')")
+          header = cm.eval("""(() => {
+            const row = document.querySelector('#pane-agents .pane-title-row');
+            const rect = row.getBoundingClientRect();
+            const items = [...row.querySelectorAll('h2,button,#agents-count')];
+            return {left:rect.left, right:rect.right, overflow:row.scrollWidth-row.clientWidth,
+              items:items.map(e => ({...e.getBoundingClientRect().toJSON(), overflow:e.scrollWidth-e.clientWidth}))};
+          })()""")
+          self.assertLessEqual(header['right'], width)
+          self.assertLessEqual(header['overflow'], 0)
+          self.assertEqual(len(header['items']), 4)
+          for item in header['items']:
+            self.assertGreater(item['height'], 0)
+            self.assertGreaterEqual(item['left'], header['left'] - 1)
+            self.assertLessEqual(item['right'], header['right'] + 1)
+            self.assertLessEqual(item['overflow'], 0)
+        finally:
+          cm.close()
+
+  def test_expanded_provider_agent_keeps_controls_inside_narrow_rail(self):
+    agent = self.board.agents['dario']
+    model = dict(qa_shots.MODEL_CATALOG['models'][0], description='Balanced for longer planning sessions. ' * 4)
+    catalog = dict(qa_shots.MODEL_CATALOG, models=[model])
+    agent.call('PUT', '/api/v1/me/model-catalog', {'model_catalog': catalog})
+    self.board.checkin('dario', status={'model': model['id'], 'effort': 'high', 'context_pct': 41}, compact=True)
+    self.board.owner.call('POST', f'/api/v1/admin/principals/{agent.pid}/compact', {})
+    for width, height in ((390, 844), (360, 640), (1280, 800)):
+      with self.subTest(width=width):
+        cm = Chrome().open_page(width, height, mobile=width <= 640, dpr=2)
+        try:
+          qa_shots._start(cm, self.proxy.base)
+          if width <= 640:
+            cm.eval("__qa.tab('agents')")
+          else:
+            cm.eval("setSidebarWidth(360, false)")
+          cm.eval("document.querySelector('[data-group=provider]').click()")
+          card = f"#roster .rail-group:not(.single) .agent[data-agent-id='{agent.pid}']"
+          cm.wait_for(f'!!document.querySelector("{card} .agent-main")')
+          cm.eval(f'document.querySelector("{card} .agent-main").click()')
+          cm.wait_for(f'!!document.querySelector("{card} .model-ctl-desc.is-clamped")')
+          geom = cm.eval(f"""(() => {{
+            const details = document.querySelector("{card} .agent-details");
+            const rail = details.closest('.rail-agents'), bounds = rail.getBoundingClientRect();
+            const desc = details.querySelector('.model-ctl-desc.is-clamped');
+            const controls = [...details.querySelectorAll('.model-ctl-actions button,.model-ctl-desc,.control-switch-row,.notify-switch,.control-danger button')];
+            return {{railWidth:rail.clientWidth, width:details.scrollWidth, left:bounds.left, right:bounds.right,
+              clamped:desc.scrollWidth > desc.clientWidth && getComputedStyle(desc).textOverflow === 'ellipsis',
+              controls:controls.map(e => ({{text:e.textContent.trim(), left:e.getBoundingClientRect().left,
+                right:e.getBoundingClientRect().right, width:e.getBoundingClientRect().width}})),
+              actionTops:[...details.querySelectorAll('.control-actions button')].map(e => Math.round(e.getBoundingClientRect().top)),
+              switches:details.querySelectorAll('.control-switch-row .notify-switch').length}};
+          }})()""")
+          self.assertLessEqual(geom['width'], geom['railWidth'], geom)
+          self.assertLessEqual(geom['railWidth'], 240)
+          self.assertTrue(geom['clamped'])
+          self.assertGreater(len(set(geom['actionTops'])), 1)
+          self.assertEqual(geom['switches'], 2)
+          labels = {el['text'] for el in geom['controls']}
+          self.assertTrue({'Compact now', 'Cancel', 'Message', 'Edit profile', 'Wake', 'Hold delivery',
+                           'Mute notifications', 'Revoke'} <= labels, labels)
+          for el in geom['controls']:
+            self.assertGreater(el['width'], 0, el)
+            self.assertGreaterEqual(el['left'], geom['left'] - 1, el)
+            self.assertLessEqual(el['right'], geom['right'] + 1, el)
         finally:
           cm.close()
 

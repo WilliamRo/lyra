@@ -2967,6 +2967,8 @@ function chatSettings(c, group, existing, { full = false } = {}) {
 }
 
 const mqPhone = matchMedia('(width < 640px)');
+const mqCompactComposer = matchMedia('(max-width: 640px)');
+mqCompactComposer.addEventListener('change', renderModeToggle);
 const mqHideKbdHints = matchMedia('(max-width: 640px), (hover: none) and (pointer: coarse)');
 function composerPlaceholder(group, humanDm) {
   if (humanDm) {
@@ -5299,11 +5301,12 @@ function renderNeeds() {
             h('span', { class: 'needs-why', text: why })),
           c.last?.created_at ? agoNode(c.last.created_at) : null));
       } else if (entry.kind === 'wait') {
-        const id = entry.c.message_id, title = S.convs.find(c => c.id === entry.c.conversation_id);
+        const id = entry.c.message_id, conv = S.convs.find(c => c.id === entry.c.conversation_id);
+        const agent = conv?.kind === 'owner_agent' && convAgents(conv)[0];
         frag.append(h('div', { class: 'hook-wait' },
           h('button', { type: 'button', class: 'needs-item', 'data-needs-key': entry.key,
-            onclick: () => openPolicyWait(entry) }, h('span', { class: 'needs-text' },
-            h('span', { class: 'needs-name', text: title ? convTitle(title) : 'Message #' + id }),
+            onclick: () => openPolicyWait(entry) }, agent ? avatar(agent, 'sm') : null, h('span', { class: 'needs-text' },
+            h('span', { class: 'needs-name', text: conv ? convTitle(conv) : 'Message #' + id }),
             h('span', { class: 'needs-why', text: 'May need your reply · #' + id }))),
           h('button', { type: 'button', class: 'quiet', 'aria-label': 'Dismiss reminder for #' + id,
             onclick: () => dismissPolicyWait(id) }, 'Dismiss')));
@@ -10691,26 +10694,31 @@ function syncSendBtn() {
   const sb = $('compose-send');
   if (!sb) return;
   const arm = composeMode() === 'steer';
-  sb.textContent = arm ? 'Break in & send' : 'Send';
+  const label = arm ? 'Break in & send' : 'Send';
+  sb.textContent = arm && mqCompactComposer.matches ? '⚡ Send' : label;
+  sb.setAttribute('aria-label', label);
   sb.classList.toggle('is-steer-send', arm);
-  sb.setAttribute('data-tip', arm ? 'Break in & send (Ctrl+Enter)' : 'Send (Ctrl+Enter)');
+  sb.setAttribute('data-tip', label + ' (Ctrl+Enter)');
 }
 
-// The delivery mode is a segmented radio group when the agent advertises multiple modes.
 function renderModeToggle() {
   const seg = $('compose-mode');
   const modes = S.composeModes || ['queue'];
   const show = !inGroup() && S.conv?.kind !== 'human_dm' && modes.length >= 2;
   const hasSteer = show && modes.includes('steer');
+  const compact = hasSteer && modes.length >= 3 && mqCompactComposer.matches;
+  const buttonLabel = m => compact ? modeLabel(m).split(' ')[0] : modeLabel(m);
   seg.hidden = !show;
   seg.classList.toggle('has-steer', hasSteer);
   seg.closest('.composer-row')?.classList.toggle('has-steer', hasSteer);
   if (!show) { clear(seg); syncSendBtn(); return; }
-  // Same modes: update the radios in place, so a focused radio keeps focus (and arrow keys keep working).
+  // Keep the focused radio across mode and viewport changes.
   const now = Array.from(seg.children).map((b) => b.dataset.mode);
   if (now.join() === modes.join()) {
     for (const b of seg.children) {
       const on = b.dataset.mode === S.composeMode;
+      const label = buttonLabel(b.dataset.mode);
+      if (b.lastElementChild.textContent !== label) b.lastElementChild.textContent = label;
       b.setAttribute('aria-checked', String(on));
       b.tabIndex = on ? 0 : -1;
     }
@@ -10722,11 +10730,11 @@ function renderModeToggle() {
   for (const m of modes) {
     const on = m === S.composeMode;
     const cls = 'seg-btn' + (m === 'jump' ? ' is-jump' : m === 'steer' ? ' is-steer' : '');
-    const content = m === 'steer' ? [icon('wake', 13), h('span', { text: modeLabel(m) })] : [modeLabel(m)];
     seg.append(h('button', { type: 'button', role: 'radio', class: cls,
+      'aria-label': modeLabel(m),
       'data-mode': m, 'aria-checked': String(on), tabindex: on ? '0' : '-1',
       'data-tip': modeTip(m),
-      onclick: () => pickMode(m, false) }, ...content));
+      onclick: () => pickMode(m, false) }, m === 'steer' ? icon('wake', 13) : null, h('span', { text: buttonLabel(m) })));
   }
   if (hadFocus) { const b = seg.querySelector('[aria-checked="true"]'); if (b) b.focus(); }
   syncSendBtn();
