@@ -1342,7 +1342,7 @@
       try {
         const r = await api('POST', '/api/v1/admin/invites', { display_name: who || null,
           handle: handle || null });
-        showCode(r.code, who, handle);
+        showInviteCode(r.code, who, handle);
         $('inv-name').value = ''; $('inv-handle').value = '';
         schedule({ board: true });
       } catch (e) { $('admin-error').textContent = e.message; }

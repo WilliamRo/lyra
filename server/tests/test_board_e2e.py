@@ -1062,6 +1062,11 @@ class WiredBoardTests(unittest.TestCase):
       new MutationObserver(rs => { probeHidden += rs.length; })
         .observe(probeTip, {attributes: true, attributeFilter: ['hidden']});
       probeTip.addEventListener('animationstart', e => { if (e.animationName === 'lyra-tip-in') probeStarts++; });
+      let probeRenders = 0;                     // Task #246: unchanged rows are kept, so count renders instead
+      for (const name of ['renderAgents', 'renderConvList']) {
+        const real = window[name];
+        window[name] = function () { probeRenders++; return real.apply(this, arguments); };
+      }
       const probePosition = () => {
         const r = probeTip.getBoundingClientRect();
         return [r.left, r.top];
@@ -1101,9 +1106,9 @@ class WiredBoardTests(unittest.TestCase):
         self.assertGreater(scroll_top, 0)
       c.eval("probeHidden = probeStarts = 0")
       for i in range(3):
-        c.eval("probeAnchor = probeNode()")
+        c.eval("probeAnchor = probeNode(); probeRenders = 0")
         refresh(i)
-        c.wait_for("!probeAnchor.isConnected && !!probeNode()", timeout=8)
+        c.wait_for("probeRenders > 0 && !!probeNode()", timeout=8)
         after = c.eval("""(async () => {
           await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
           return {position: probePosition(), hidden: probeTip.hidden, flips: probeHidden, starts: probeStarts,
@@ -1204,6 +1209,8 @@ class WiredBoardTests(unittest.TestCase):
         tip: r.querySelector('.agent-main').dataset.tip,
       };
     })()""")
+    # Let scrollIntoView's scroll event land first (it hides the tip); rows are no longer rebuilt under the pointer.
+    c.eval("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
     c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': agent_row['pt']['x'], 'y': agent_row['pt']['y'], 'button': 'none'})
     c.wait_for(
       f"!$('lyra-tip').hidden && $('lyra-tip').textContent === {json.dumps(agent_row['tip'])}"
@@ -13282,6 +13289,8 @@ class WiredBoardTests(unittest.TestCase):
       const maxTop = r.scrollHeight - r.clientHeight;
       r.scrollTop = Math.min(maxTop, Math.max(200, Math.floor(maxTop * 0.75)));
       window.__oldFocus143 = document.activeElement;
+      window.__renders143 = 0;                     // Task #246: rows are reconciled, so count renders instead
+      if (!window.__countRenders143) { const real = renderAgents; renderAgents = function () { window.__renders143++; return real.apply(this, arguments); }; window.__countRenders143 = true; }
       return { top: r.scrollTop, maxTop, focusKey: target.dataset.focus,
                offscreenAbove: target.getBoundingClientRect().bottom < r.getBoundingClientRect().top };
     })()""")
@@ -13289,7 +13298,7 @@ class WiredBoardTests(unittest.TestCase):
     self.assertTrue(before['offscreenAbove'], f'expected focused control above viewport: {before}')
     board.agents['kimi'].call('POST', '/api/v1/messages', {'to': 'owner', 'body': 'live update provider 143'})
     c.wait_for(
-      f"document.activeElement && document.activeElement !== window.__oldFocus143"
+      f"window.__renders143 > 0 && document.activeElement"
       f" && document.activeElement.dataset.focus === {json.dumps(before['focusKey'])}",
       timeout=8,
     )
@@ -13313,6 +13322,8 @@ class WiredBoardTests(unittest.TestCase):
       const maxTop = r.scrollHeight - r.clientHeight;
       r.scrollTop = Math.min(maxTop, Math.max(200, Math.floor(maxTop * 0.75)));
       window.__oldFocus143m = document.activeElement;
+      window.__renders143 = 0;                     // Task #246: rows are reconciled, so count renders instead
+      if (!window.__countRenders143) { const real = renderAgents; renderAgents = function () { window.__renders143++; return real.apply(this, arguments); }; window.__countRenders143 = true; }
       return { top: r.scrollTop, maxTop, focusKey: target.dataset.focus,
                offscreenAbove: target.getBoundingClientRect().bottom < r.getBoundingClientRect().top };
     })()""")
@@ -13320,7 +13331,7 @@ class WiredBoardTests(unittest.TestCase):
     self.assertTrue(before_m['offscreenAbove'], f'expected focused machine control above viewport: {before_m}')
     board.agents['kimi'].call('POST', '/api/v1/messages', {'to': 'owner', 'body': 'live update machine 143'})
     c.wait_for(
-      f"document.activeElement && document.activeElement !== window.__oldFocus143m"
+      f"window.__renders143 > 0 && document.activeElement"
       f" && document.activeElement.dataset.focus === {json.dumps(before_m['focusKey'])}",
       timeout=8,
     )
@@ -13351,12 +13362,16 @@ class WiredBoardTests(unittest.TestCase):
       const maxTop = r.scrollHeight - r.clientHeight;
       r.scrollTop = Math.min(maxTop, Math.max(150, Math.floor(maxTop * 0.75)));
       window.__oldFocus143mob = document.activeElement;
+      window.__renders143 = 0;
+      if (!window.__countRenders143) { const real = renderAgents; renderAgents = function () { window.__renders143++; return real.apply(this, arguments); }; window.__countRenders143 = true; }
+      window.__renders143 = 0;
+      if (!window.__countRenders143) { const real = renderAgents; renderAgents = function () { window.__renders143++; return real.apply(this, arguments); }; window.__countRenders143 = true; }
       return { top: r.scrollTop, maxTop, focusKey: target.dataset.focus };
     })()""")
     self.assertGreater(mob_before['top'], 100)
     board.agents['kimi'].call('POST', '/api/v1/messages', {'to': 'owner', 'body': 'live update mobile 143'})
     cm.wait_for(
-      f"document.activeElement && document.activeElement !== window.__oldFocus143mob"
+      f"window.__renders143 > 0 && document.activeElement"
       f" && document.activeElement.dataset.focus === {json.dumps(mob_before['focusKey'])}",
       timeout=8,
     )
@@ -14306,7 +14321,8 @@ class WiredBoardTests(unittest.TestCase):
     m.wait_for("document.querySelector('.topbar .brand').dataset.live === 'on'")
     m.eval("setTab('senate')")
     m.wait_for("currentTab() === 'senate'")
-    m.eval("showCode('INV-MOBILE-150', 'Qwen Mobile', 'qwen-m')")
+    m.wait_for("typeof showInviteCode === 'function'")      # senate-panel.js arrives with the Senate bundle
+    m.eval("showInviteCode('INV-MOBILE-150', 'Qwen Mobile', 'qwen-m')")
     m.wait_for("!$('invite-code').hidden && !!$('invite-code').querySelector('.connect-prompt')")
     mob = m.eval("""(() => {
       const box = $('invite-code');
@@ -19685,7 +19701,7 @@ class WiredBoardTests(unittest.TestCase):
 
     # 6. connect-prompt (isolated)
     with isolated_page() as c:
-      c.eval("showCode('TEST-CODE-189', 'Helper', 'helper')")
+      c.eval("ensureSenate().then(() => showInviteCode('TEST-CODE-189', 'Helper', 'helper'))")
       c.wait_for("!!window.LyraConnectPrompt && !$('invite-code').hidden && !!$('invite-code').querySelector('.connect-prompt')", timeout=8)
 
     # 7. work-inspector (isolated)
@@ -22017,6 +22033,143 @@ class WiredBoardTests(unittest.TestCase):
     self.assertNotIn('Beta secret token 236', alpha_back)
     self.assertEqual([err for err in c.console_problems() if not expected_login_401(err)], [])
 
+
+  def test_sidebar_reconcile_keeps_nodes_refreshes_data_and_survives_mode_switches(self):
+    # Task #246: re-rendering the roster, Needs you and the conversation list from a fresh but identical board
+    # keeps every live node (===) and writes nothing; a kept row's handlers read the refreshed datum; a real
+    # change replaces only the rows it touches; switching grouping modes leaves no duplicate or detached rows.
+    for width, height in ((1440, 900), (390, 844)):
+      with self.subTest(width=width):
+        c = Chrome().open_page(width, height, mobile=width < 600)
+        try:
+          qa_shots._start(c, self.proxy.base)
+          c.wait_for("document.querySelectorAll('#roster-groups .agent').length >= 3"
+                     " && document.querySelectorAll('#conv-list .conv-row').length >= 3 && !$('needs').hidden")
+          same = c.eval(r"""(() => {
+            const t = now(); const realNow = now; now = () => t;        // relative times stay put across renders
+            renderAgents();                                               // warm-up at the frozen clock
+            renderConvList();
+            const boxes = ['roster-groups', 'needs', 'conv-list'].map((id) => $(id));
+            const nodes = () => boxes.map((b) => [...b.querySelectorAll('*')]);
+            const before = nodes();
+            const mo = new MutationObserver(() => {});
+            boxes.forEach((b) => mo.observe(b, { subtree: true, childList: true, attributes: true, characterData: true }));
+            for (let i = 0; i < 3; i++) {
+              S.board = JSON.parse(JSON.stringify(S.board));              // a fresh snapshot with identical data
+              S.convs = JSON.parse(JSON.stringify(S.convs));
+              renderAgents();                                             // also renders Needs you
+              renderConvList();
+            }
+            const records = mo.takeRecords();
+            mo.disconnect();
+            now = realNow;
+            const after = nodes();
+            return { counts: before.map((l) => l.length),
+              identical: before.map((l, i) => l.length === after[i].length && l.every((n, j) => n === after[i][j])),
+              mutations: records.map((r) => r.type + ' ' + (r.target.getAttribute?.('class') || r.target.nodeName)) };
+          })()""")
+          self.assertTrue(all(n > 0 for n in same['counts']), same)
+          self.assertEqual(same['identical'], [True, True, True], same)
+          self.assertEqual(same['mutations'], [], same)
+
+          fresh = c.eval(r"""(() => {
+            const row = [...document.querySelectorAll('#roster-groups .agent[data-agent-id]')]
+              .find((el) => el.querySelector('.agent-main') && S.board.agents.some((a) => a.id === Number(el.dataset.agentId) && a.status === 'admitted'));
+            const id = Number(row.dataset.agentId);
+            const snap = JSON.parse(JSON.stringify(S.board));
+            snap.agents.find((a) => a.id === id).probe246 = 'fresh';     // not rendered: the row must be kept
+            S.board = snap;
+            renderAgents();
+            const kept = document.querySelector(`#roster-groups .agent[data-agent-id="${id}"]`) === row;
+            let got = null;
+            const realOpen = openWith;
+            openWith = (a) => { got = a; };
+            row.querySelector('.agent-main').dispatchEvent(new MouseEvent('auxclick', { button: 1, bubbles: true }));
+            openWith = realOpen;
+            return { kept, probe: got && got.probe246, sameObject: got === row._d };
+          })()""")
+          self.assertEqual(fresh, {'kept': True, 'probe': 'fresh', 'sameObject': True})
+
+          changed = c.eval(r"""(() => {
+            const t = now(); const realNow = now; now = () => t;
+            renderAgents();
+            renderConvList();
+            const rows = [...document.querySelectorAll('#roster-groups .agent[data-agent-id]')];
+            const convs = [...document.querySelectorAll('#conv-list .conv-row[data-conv-id]')];
+            const id = Number(rows[0].dataset.agentId);
+            const snap = JSON.parse(JSON.stringify(S.board));
+            snap.agents.find((a) => a.id === id).display_name = 'Renamed 246';
+            S.board = snap;
+            const cid = Number(convs[0].dataset.convId);
+            S.convs = JSON.parse(JSON.stringify(S.convs));
+            const conv = S.convs.find((x) => x.id === cid);
+            conv.title = 'Retitled 246';
+            if (conv.peer) conv.peer.display_name = 'Retitled 246';
+            renderAgents();
+            renderConvList();
+            const rowsAfter = [...document.querySelectorAll('#roster-groups .agent[data-agent-id]')];
+            const convsAfter = [...document.querySelectorAll('#conv-list .conv-row[data-conv-id]')];
+            now = realNow;
+            return { agent: String(id),
+              replacedAgents: rowsAfter.filter((el) => !rows.includes(el)).map((el) => el.dataset.agentId),
+              renamed: rowsAfter.find((el) => el.dataset.agentId === String(id)).textContent.includes('Renamed 246'),
+              conv: String(cid),
+              replacedConvs: convsAfter.filter((el) => !convs.includes(el)).map((el) => el.dataset.convId) };
+          })()""")
+          self.assertEqual(changed['replacedAgents'], [changed['agent']], changed)
+          self.assertTrue(changed['renamed'], changed)
+          self.assertLessEqual(set(changed['replacedConvs']), {changed['conv']}, changed)
+
+          # Elon #15461: handler leaves without a datum must not drift between machines. Two expanded machines
+          # swap order on a fresh snapshot with new aliases; each Rename opens its own machine with the new alias.
+          swap = c.eval(r"""(() => {
+            document.querySelector('.seg-btn[data-group="machine"]').click();
+            S.view.expandedMachineIds = ['build-box', 'studio-linux'];
+            const t = now(); const realNow = now; now = () => t;
+            renderAgents();
+            const order = () => [...document.querySelectorAll('#roster-groups .rail-group[data-reorder-scope="host"]')].map((g) => g.dataset.reorderKey);
+            const before = order();
+            const snap = JSON.parse(JSON.stringify(S.board));
+            snap.hosts.find((x) => x.host === 'build-box').display_name = 'zzz Build';
+            snap.hosts.find((x) => x.host === 'studio-linux').display_name = 'aaa Studio';
+            S.board = snap;
+            renderAgents();
+            const after = order();
+            const realOpen = openHostDialog;
+            const opened = {};
+            openHostDialog = (host) => { opened[host.host] = host.display_name; };
+            for (const g of document.querySelectorAll('#roster-groups .rail-group[data-reorder-scope="host"]')) {
+              const btn = [...g.querySelectorAll('.rail-actions button')].find((b) => b.textContent === 'Rename machine');
+              if (btn) { btn.click(); opened[g.dataset.reorderKey + ':group'] = true; }
+            }
+            openHostDialog = realOpen;
+            now = realNow;
+            S.view.expandedMachineIds = [];
+            document.querySelector('.seg-btn[data-group="provider"]').click();
+            return { before, after, opened };
+          })()""")
+          self.assertNotEqual(swap['before'], swap['after'], swap)
+          self.assertEqual(swap['opened'].get('build-box'), 'zzz Build', swap)
+          self.assertEqual(swap['opened'].get('studio-linux'), 'aaa Studio', swap)
+
+          modes = c.eval(r"""(() => {
+            const out = [];
+            for (const mode of ['machine', 'provider', 'machine', 'provider']) {
+              document.querySelector(`.seg-btn[data-group="${mode}"]`).click();
+              const rows = [...document.querySelectorAll('#roster-groups .agent[data-agent-id]')];
+              const ids = rows.map((el) => el.dataset.agentId);
+              out.push({ mode, rows: rows.length, unique: new Set(ids).size === ids.length,
+                connected: rows.every((el) => el.isConnected && $('roster-groups').contains(el)) });
+            }
+            return out;
+          })()""")
+          for m in modes:
+            self.assertTrue(m['rows'] > 0 and m['unique'] and m['connected'], modes)
+          self.assertEqual(modes[0]['rows'], modes[2]['rows'], modes)
+          self.assertEqual(modes[1]['rows'], modes[3]['rows'], modes)
+          self.assertEqual(c.console_problems(), [])
+        finally:
+          c.close()
 
 class QAProxyKeepAliveTests(unittest.TestCase):
   """Guard against HTTP/1.1 keep-alive response smuggling on QAProxy /__qa/* hooks."""

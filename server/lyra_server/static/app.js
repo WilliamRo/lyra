@@ -681,9 +681,10 @@ function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v === null || v === undefined || v === false) continue;
-    if (k === 'class') el.className = v;
+    if (k === '_d') el._d = v;                      // reconcile(): the datum the handlers close over
+    else if (k === 'class') el.className = v;
     else if (k === 'text') el.textContent = v;
-    else if (k.startsWith('on')) { if (typeof v === 'function') el.addEventListener(k.slice(2), v); }
+    else if (k.startsWith('on')) { if (typeof v === 'function') { el.addEventListener(k.slice(2), v); el._on = true; } }
     else el.setAttribute(k, v === true ? '' : String(v));
   }
   for (const kid of kids.flat()) {
@@ -694,6 +695,64 @@ function h(tag, attrs, ...kids) {
 }
 
 function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); return el; }
+
+// Task #246: keyed reconciliation for the sidebar lists (agents, Needs you, conversations). A re-render still
+// builds fresh nodes with h(); reconcile() keeps every live node whose rendering is unchanged, so focus, hover,
+// tooltips and scroll position survive SSE ticks and nothing is rebuilt when nothing changed.
+// - Leaves are nodes with h() handlers (_on) or a datum (_d, keyed by _k): a live leaf is kept only when its
+//   markup is identical, and then its datum object is refreshed in place, so the kept handlers (closures over
+//   that object) read the current data instead of a stale snapshot. A changed leaf is replaced whole.
+// - Containers are kept: their attributes are synced and their children reconciled, by _k where set and
+//   otherwise by position among siblings of the same tag and base class.
+const RK_SKIP = 'aria-describedby';                  // tooltip.js marks the hovered anchor; it is not rendering
+function rkSig(el) {
+  if (el.nodeType !== 1) return el.nodeType + ':' + el.nodeValue;
+  let s = '<' + el.nodeName;
+  for (const a of [...el.attributes].sort((x, y) => (x.name < y.name ? -1 : 1))) if (a.name !== RK_SKIP) s += ` ${a.name}=${a.value}`;
+  for (const c of el.childNodes) s += rkSig(c);
+  return s + '>';
+}
+// _k is set by agentRow/convRow; Needs you rows already carry a unique data-needs-key.
+function rkKey(el) { return el._k != null ? el._k : (el.dataset?.needsKey || null); }
+function rkKind(el) { return el.nodeType === 1 ? el.nodeName + ' ' + (el.getAttribute('class') || '').split(' ')[0] : String(el.nodeType); }
+function refreshDatum(to, from) {
+  if (!to || !from || to === from || typeof to !== 'object' || typeof from !== 'object') return;
+  for (const k of Object.keys(to)) if (!(k in from)) delete to[k];
+  Object.assign(to, from);
+}
+function rkAdopt(o, n) {
+  if (o.nodeType !== 1) { if (o.nodeValue !== n.nodeValue) o.nodeValue = n.nodeValue; return o; }
+  if (n._on || n._d !== undefined) {
+    if (rkSig(o) !== rkSig(n)) return n;
+    refreshDatum(o._d, n._d);
+    return o;
+  }
+  for (const a of [...o.attributes]) if (a.name !== RK_SKIP && !n.hasAttribute(a.name)) o.removeAttribute(a.name);
+  for (const a of n.attributes) if (o.getAttribute(a.name) !== a.value) o.setAttribute(a.name, a.value);
+  reconcile(o, n.childNodes);
+  return o;
+}
+function reconcile(parent, next) {
+  next = [...next];
+  const keyed = new Map();
+  const loose = new Map();
+  for (const el of parent.childNodes) {
+    const key = rkKey(el);
+    if (key != null) keyed.set(key, el);
+    else { const kind = rkKind(el); if (!loose.has(kind)) loose.set(kind, []); loose.get(kind).push(el); }
+  }
+  const out = next.map((n) => {
+    let o = null;
+    const key = rkKey(n);
+    if (key != null) { o = keyed.get(key) || null; keyed.delete(key); }
+    else o = loose.get(rkKind(n))?.shift() || null;
+    return o && rkKind(o) === rkKind(n) ? rkAdopt(o, n) : n;
+  });
+  const keep = new Set(out);
+  for (const el of [...parent.childNodes]) if (!keep.has(el)) el.remove();
+  out.forEach((el, i) => { if (parent.childNodes[i] !== el) parent.insertBefore(el, parent.childNodes[i] || null); });
+  return parent;
+}
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICONS = {
@@ -1144,7 +1203,7 @@ function showLogin(ended = false) {
   clearProjectMemory();
   projectDetails = null;
   storageSnapshot = null;
-  clearSenateNotebooks();
+  window.clearSenateNotebooks?.();             // senate-panel.js, only once the Senate bundle has loaded
   safeResetMemoryCitations();
   const omToasts = $('org-memory-dialog')?.querySelector('.toasts');
   if (omToasts) clear(omToasts);
@@ -1579,7 +1638,7 @@ function renderTabs() {
     if (S.board) renderSenate(true);
   }
   syncProjectMemory();
-  syncSenateNotebooks();
+  window.syncSenateNotebooks?.();
 }
 
 // Task #26: a click (or tap, or Enter) on the Chats tab while already on Chats opens the Unread quick list;
@@ -2651,8 +2710,8 @@ async function startResync(latest, opts) {
   S.pinsCache.clear();
   invalidateProjectMemory();
   if (!isGuest()) {
-    invalidateOrgNotebooks();
-    invalidateCharterNotebooks();
+    window.invalidateOrgNotebooks?.();
+    window.invalidateCharterNotebooks?.();
   }
   safeRefreshMemoryCitations();
   setConn(S.conn.up);
@@ -2812,8 +2871,8 @@ function onEvent(type, ev) {
       }
       safeRefreshMemoryCitations();
       if (d.scope === 'project') invalidateProjectMemory(d.scope_id);
-      if (d.scope === 'org') invalidateOrgNotebooks();
-      if (d.scope === 'charter') invalidateCharterNotebooks(d.tier);
+      if (d.scope === 'org') window.invalidateOrgNotebooks?.();
+      if (d.scope === 'charter') window.invalidateCharterNotebooks?.(d.tier);
       if ((d.scope === 'org' || d.scope === 'charter') && Number.isInteger(d.revision)) invalidate({ board: true });
       break;
     case 'diary':
@@ -2871,8 +2930,8 @@ function onEvent(type, ev) {
       break;
     case 'principal': {
       invalidateProjectMemory();
-      invalidateOrgNotebooks();
-      invalidateCharterNotebooks();
+      window.invalidateOrgNotebooks?.();
+      window.invalidateCharterNotebooks?.();
       safeRefreshMemoryCitations();
       S.cache.clear();
       const hasPins = Boolean(S.conv && S.conv.id != null && (pinsUI ? pinsUI.count() : (S.pinsCache.get(S.conv.id)?.pins?.length || 0)));
@@ -4061,6 +4120,8 @@ function agentRow(a) {
     'data-reorder-scope': admitted ? 'agent' : null,
     'data-reorder-key': admitted ? String(a.id) : null }, row);
   if (expanded) wrap.append(agentDetails(a, detailsId));
+  wrap._d = a;                                    // reconcile(): live datum and key
+  wrap._k = 'a' + a.id;
   return wrap;
 }
 
@@ -4547,7 +4608,7 @@ function machineRosterItems(admitted) {
 function unpooledRail({ name, sub, agents, scope, dim }) {
   const card = h('div', { class: 'rail-card' }, h('span', { class: 'rail-name', text: name }),
     h('span', { class: 'rail-sub', text: sub }));
-  return railGroup(card, agents, null, dim, {
+  const rail = railGroup(card, agents, null, dim, {
     page: S.agentPages.groups[scope] || 1, scope, label: name + ' agent pages',
     sync: p => { S.agentPages.groups[scope] = p; },
     onPage: (p, dir) => {
@@ -4556,6 +4617,8 @@ function unpooledRail({ name, sub, agents, scope, dim }) {
       focusListPager($('roster-groups')?.querySelector(`[data-pager-scope="${CSS.escape(scope)}"]`), dir, liveControl($('roster-groups')));
     },
   });
+  rail._k = 'scope:' + scope;                     // reconcile() matches groups by entity, never by position
+  return rail;
 }
 
 function renderByMachine(root, admitted) {
@@ -4584,7 +4647,7 @@ function renderByMachine(root, admitted) {
       oncontextmenu: (ev) => openHostMenu(ev, host),
       onkeydown: (ev) => {
         if (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10')) openHostMenu(ev, host);
-      } },
+      }, _d: host },
       h('span', { class: 'rail-title' }, rosterGrip(), h('span', { class: 'rail-name', text: aliased ? name : name.replace(/\.local$/, '') }),
         railChev(expanded)),
       h('span', { class: 'rail-sub', text: `${host.online_count} of ${agents.length} online` }),
@@ -4642,8 +4705,8 @@ function renderByMachine(root, admitted) {
       }
       if (!Object.keys(m).length) details.append(h('p', { class: 'muted', text: 'No telemetry reported for this host yet.' }));
       details.append(h('div', { class: 'rail-actions' },
-        h('button', { type: 'button', class: 'ghost', onclick: () => openHostDialog(host) }, 'Rename machine'),
-        aliased ? h('button', { type: 'button', class: 'quiet', onclick: () => saveHostAlias(host.host, null) }, 'Use the host name') : null));
+        h('button', { type: 'button', class: 'ghost', onclick: () => openHostDialog(host), _d: host }, 'Rename machine'),
+        aliased ? h('button', { type: 'button', class: 'quiet', onclick: () => saveHostAlias(host.host, null), _d: host }, 'Use the host name') : null));
     }
     const hScope = 'host:' + host.host;
     const hShort = aliased ? name : name.replace(/\.local$/, '');
@@ -4660,6 +4723,7 @@ function renderByMachine(root, admitted) {
     });
     hGroup.setAttribute('data-reorder-scope', 'host');
     hGroup.setAttribute('data-reorder-key', host.host);
+    hGroup._k = hScope;
     root.append(hGroup);
   }
   if (pagedHosts.pages > 1) {
@@ -4857,6 +4921,7 @@ function renderByProvider(root, admitted) {
             }, { compact: true })));
       }
     }
+    section._k = 'prov:' + key;
     root.append(section);
   }
   if (!byProvider.size) root.append(h('p', { class: 'list-empty', text: 'No account pools yet.' }));
@@ -5112,6 +5177,7 @@ function poolGroup(pool, agents) {
   rail.setAttribute('data-reorder-scope', 'pool');
   rail.setAttribute('data-reorder-provider', providerKey(pool.provider));
   rail.setAttribute('data-reorder-key', String(pool.id));
+  rail._k = pScope;
   if (S.poolJump && S.poolJump.id === pool.id && Date.now() < S.poolJump.started + JUMP_MS) {
     rail.classList.add('is-jump-target');
     rail.style.animationDelay = (S.poolJump.started - Date.now()) + 'ms';
@@ -5345,7 +5411,7 @@ function renderNeeds() {
         frag.append(h('button', { type: 'button', class: 'needs-item needs-question',
           'data-needs-key': key, 'data-message-id': q.message_id, 'data-card-index': q.card_index,
           'aria-current': current ? 'true' : null, 'aria-label': label, 'data-tip': label,
-          onclick: () => jumpToQuestion(q) },
+          onclick: () => jumpToQuestion(q), _d: q },
           h('span', { class: 'needs-q-disc', 'aria-hidden': 'true', text: '?' }),
           h('span', { class: 'needs-text' },
             h('span', { class: 'needs-name', text: q.title || 'Questions' }),
@@ -5374,7 +5440,7 @@ function renderNeeds() {
             S.currentQuestionKey = null;
             renderNeeds();
             openConv(c.id, { user: true, around: c.first_unread_mention_id, mentionId: c.first_unread_mention_id });
-          } },
+          }, _d: c },
           h('span', { class: 'needs-m-disc', 'aria-hidden': 'true', text: '@' }),
           h('span', { class: 'needs-text' },
             h('span', { class: 'needs-name', text: title }),
@@ -5383,13 +5449,15 @@ function renderNeeds() {
       } else if (entry.kind === 'wait') {
         const id = entry.c.message_id, conv = S.convs.find(c => c.id === entry.c.conversation_id);
         const agent = conv?.kind === 'owner_agent' && convAgents(conv)[0];
-        frag.append(h('div', { class: 'hook-wait' },
+        const waitRow = h('div', { class: 'hook-wait' },
           h('button', { type: 'button', class: 'needs-item', 'data-needs-key': entry.key,
-            onclick: () => openPolicyWait(entry) }, agent ? avatar(agent, 'sm') : null, h('span', { class: 'needs-text' },
+            onclick: () => openPolicyWait(entry), _d: entry }, agent ? avatar(agent, 'sm') : null, h('span', { class: 'needs-text' },
             h('span', { class: 'needs-name', text: conv ? convTitle(conv) : 'Message #' + id }),
             h('span', { class: 'needs-why', text: 'May need your reply · #' + id }))),
           h('button', { type: 'button', class: 'quiet', 'aria-label': 'Dismiss reminder for #' + id,
-            onclick: () => dismissPolicyWait(id) }, 'Dismiss')));
+            onclick: () => dismissPolicyWait(id) }, 'Dismiss'));
+        waitRow._k = 'w:' + entry.key;
+        frag.append(waitRow);
       } else if (entry.kind === 'comment') {
         const c = entry.c;
         const key = `c:${c.thread_id}`;
@@ -5407,7 +5475,7 @@ function renderNeeds() {
             renderNeeds();
             openConv(c.conversation_id, { user: true, around: c.message_id,
               commentThreadId: c.thread_id, commentMessageId: c.message_id });
-          } },
+          }, _d: c },
           h('span', { class: 'needs-c-disc', 'aria-hidden': 'true', text: 'C' }),
           h('span', { class: 'needs-text' },
             h('span', { class: 'needs-name', text: title }),
@@ -5419,7 +5487,7 @@ function renderNeeds() {
         frag.append(h('button', { type: 'button', class: 'needs-item',
           'data-needs-key': key, 'data-agent-id': n.agent.id, 'data-kind': n.kind,
           'data-kinds': n.kinds.join(' '), 'data-tip': `${n.agent.display_name}: ${n.why}`,
-          onclick: () => { S.needsKey = key; S.currentQuestionKey = null; renderNeeds(); openWith(n.agent); } },
+          onclick: () => { S.needsKey = key; S.currentQuestionKey = null; renderNeeds(); openWith(n.agent); }, _d: n },
           avatar(n.agent, 'sm'),
           h('span', { class: 'needs-text' }, h('span', { class: 'needs-name', text: n.agent.display_name }),
             h('span', { class: 'needs-why', text: n.why })),
@@ -5434,7 +5502,7 @@ function renderNeeds() {
           focusListPager(box.querySelector('.list-pager'), dir, box.querySelector('.needs-item'));
         }, { compact: true }));
     }
-    box.replaceChildren(frag);
+    reconcile(box, frag.childNodes);
   });
   if (hadFocus) {
     if (!total) {
@@ -5534,7 +5602,7 @@ function renderAgents() {
                 }, { compact: true }) : null) : null));
       }
     }
-    $('roster-groups').replaceChildren(frag);
+    reconcile($('roster-groups'), frag.childNodes);
   });
   if (focusKey) {
     const back = roster.querySelector(`[data-focus="${CSS.escape(focusKey)}"]`);
@@ -5639,7 +5707,8 @@ async function readmit(a) {
   try {
     const r = await api('POST', '/api/v1/admin/invites', { target_principal_id: a.id });
     setTab('senate');
-    showCode(r.code, a.display_name, a.handle);
+    await ensureSenate();
+    showInviteCode(r.code, a.display_name, a.handle);
     schedule({ board: true });
   } catch (e) { window.alert(e.message); }
 }
@@ -6766,9 +6835,12 @@ function convRow(c, opts) {
     if (canUseChatTabs()) openConvInNewTab(c.id, { background: true });
     else if (node) toggleProject(node.project.id);
   });
-  return h('div', { class: 'conv-row' + (active ? ' active' : '') + (unread ? ' unread' : '') + (consul ? ' is-consul' : '')
+  const row = h('div', { class: 'conv-row' + (active ? ' active' : '') + (unread ? ' unread' : '') + (consul ? ' is-consul' : '')
     + (group ? ' is-group' : '') + (quiet ? ' quiet-unread' : '') + (o.child ? ' is-child' : '') + (node ? ' has-kids' : ''),
     'data-conv-id': c.id, 'data-kind': c.kind }, main, node ? expandToggle(node) : null, pin);
+  row._d = c;                                     // reconcile(): live datum and key
+  row._k = 'c' + c.id;
+  return row;
 }
 
 function convGroupsNow(extra) {
@@ -6964,9 +7036,11 @@ function pager(page, pages, label, go) {
 
 function listPagerFor(page, pages, total, pageSize, label, go, opts) {
   if (!pages || pages <= 1) return null;
-  return B.buildListPager(document, Object.assign({
+  const el = B.buildListPager(document, Object.assign({
     page, pages, total, pageSize: pageSize || B.LIST_PAGE_SIZE, label, icon, onPage: go,
   }, opts || {}));
+  if (el) el._on = true;              // its buttons close over this page: reconcile() keeps it only when identical
+  return el;
 }
 
 function renderPagerSlot(slotId, page, pages, total, pageSize, label, go, opts) {
@@ -6990,9 +7064,11 @@ function renderConvList(pagerFocus) {
     if (project) pagerFocus = { project, direction: focused.matches(':last-child') ? 1 : 0 };
     else if (convGroup) pagerFocus = { group: convGroup, dir: focused.dataset.pagerDir || (focused.matches(':last-child') ? 'next' : 'prev') };
   }
-  const root = clear($('conv-list'));
+  const live = $('conv-list');
+  const root = document.createElement('div');       // built detached, then reconciled into the live list
   if (isGuest() && !S.convs.length && !(S.convArchive && S.convArchive.archived_count > 0)) {
     root.append(h('p',{class:'list-empty',text:'No chats are shared with you yet. The owner can add you to a project or task.'}));
+    reconcile(live, root.childNodes);
     return;
   }
   const g = convGroupsNow();
@@ -7118,14 +7194,15 @@ function renderConvList(pagerFocus) {
   if (!S.convs.length && !(S.convArchive && S.convArchive.archived_count > 0)) {
     root.append(h('p', { class: 'conv-empty', text: 'No conversations yet. Middle-click an agent, or open it and choose Message.' }));
   }
+  reconcile(live, root.childNodes);
   if (pagerFocus?.project != null) {
-    const kids = root.querySelector(`[data-task-project="${CSS.escape(String(pagerFocus.project))}"]`);
+    const kids = live.querySelector(`[data-task-project="${CSS.escape(String(pagerFocus.project))}"]`);
     const preferred = kids?.querySelectorAll('.pager-btn')[pagerFocus.direction];
     // At a page boundary use the other arrow. If only one page remains, focus its first chat.
     const target = preferred && !preferred.disabled ? preferred : kids?.querySelector('.pager-btn:enabled') || kids?.querySelector('.conv-main');
     target?.focus({ preventScroll: true });
   } else if (pagerFocus?.group) {
-    const grp = root.querySelector(`.conv-group[data-group="${CSS.escape(String(pagerFocus.group))}"]`);
+    const grp = live.querySelector(`.conv-group[data-group="${CSS.escape(String(pagerFocus.group))}"]`);
     focusListPager(grp, pagerFocus.dir, grp?.querySelector('.conv-main'));
   }
   if (S.unreadMenu) renderUnreadMenu();             // the open Unread quick list follows new and read messages
@@ -12785,7 +12862,15 @@ $('task-strip').addEventListener('keydown', ev => {
   if (first) focusRow(first); else focusComposer();
 });
 
-function openTaskHistory(p, t, fromChat = false) {
+async function openTaskHistory(p, t, fromChat = false) {
+  if (!window.renderTaskHistory) {                 // first opening: fetch the lazy bundle (later ones stay synchronous)
+    try {
+      await ensureTaskTimeline();
+    } catch (e) {
+      toast(`Couldn't open the timeline: ${e.message || 'network error'}`, 'bad');
+      return;
+    }
+  }
   if (TH.abort) TH.abort.abort();
   clearTimeout(TH.liveTimer);
   TH.load += 1;
@@ -12842,329 +12927,11 @@ async function loadTaskHistory(passive = false) {
   if (!TH.error) syncOpenHistory(false);                // the board moved on while this read was out
 }
 
-async function copyFromTimeline(text, okMessage) {
-  if (!text) return;
-  const ok = await copyText(text);
-  toast(ok ? (okMessage || 'Copied to clipboard') : 'Could not copy automatically', ok ? 'ok' : 'bad');
-}
-
-async function jumpFromTimeline(mid, convId) {
-  if (mid == null) return;
-  const cid = convId != null ? Number(convId) : null;
-  if (cid != null && !S.convs.some((c) => c.id === cid)) {
-    toast(`Message #${mid} is in a conversation that is not on your list.`, 'bad');
-    return;
-  }
-  TH.jumping = true;
-  if ($('task-history-dialog').open) $('task-history-dialog').close();
-  if (cid != null) {
-    await openConv(cid, { user: true, around: Number(mid) });
-  } else {
-    if (currentTab() !== 'chats') setTab('chats');
-    await jumpToMessage(mid);
-  }
-}
-
-function personRetired(p) { return MOD.av ? MOD.av.isRetired(p) : !!(p && p.status === 'revoked'); }
-
 function personLabel(p) { return (p && (p.display_name || p.handle)) || ''; }
 
-function historyPeopleState() {
-  const entryList = [];
-  for (const e of TH.entries) {
-    const ppl = B.entryPeople(e);
-    entryList.push(...ppl.workers);
-    if (ppl.poster) entryList.push(ppl.poster);
-    if (e.handoff && e.handoff.from) entryList.push(e.handoff.from);
-    if (e.handoff && e.handoff.to) entryList.push(e.handoff.to);
-  }
-  return B.mergeHistoryPeople((S.board && S.board.agents) || [], S.board && S.board.owner, TH.people, entryList);
-}
-
-function inlinePersonChip(p, text) {
-  const retired = personRetired(p);
-  const who = personLabel(p) || text;
-  return h('span', { class: 'th-inline-person' + (retired ? ' is-retired' : ''),
-    'data-tip': retired ? `${who} (Retired)` : null },
-  avatar(p, '2xs', { inline: true, retired }),
-  h('span', { class: 'th-inline-name', text }));
-}
-
-function renderHistoryText(text, peopleList) {
-  const parts = B.historyTextParts(text, peopleList);
-  if (!parts.length) return [String(text || '')];
-  return parts.map((part) => (part.type === 'person' ? inlinePersonChip(part.person, part.text) : part.text));
-}
-
-function renderHandoffNodes(ho, fresh) {
-  const end = (p) => {
-    if (!p) return 'nobody';
-    const cur = fresh(p);
-    return inlinePersonChip(cur, personLabel(cur) || 'Someone');
-  };
-  return ['Handoff: ', end(ho.from), ' \u2192 ', end(ho.to)];
-}
-
-function renderWorkerNames(workers) {
-  const names = workers.map((w) => ({ text: personLabel(w), retired: personRetired(w) })).filter((x) => x.text);
-  const out = [];
-  names.forEach((n, i) => {
-    if (i > 0) out.push(i === names.length - 1 ? ' and ' : ', ');
-    out.push(n.retired
-      ? h('span', { class: 'is-retired', 'data-tip': `${n.text} (Retired)`, 'aria-label': `${n.text}, Retired`, text: n.text })
-      : n.text);
-  });
-  return out;
-}
-
-// Visual summary + paginated chronological rail OR Gantt view. Preserves focus and scroll position.
-function renderTaskHistory() {
-  const tl = MOD.timeline;
-  const gm = MOD.gantt || window.LyraTaskGantt || null;
-  const dlg = $('task-history-dialog');
-  const hasGantt = !!(TH.timeline && TH.timeline.gantt);
-  const prevView = TH.view;
-  const nextView = hasGantt && gm ? gm.defaultViewMode(TH.timeline.gantt, TH.viewPref) : 'log';
-  const isGantt = nextView === 'timeline';
-  TH.view = nextView;
-
-  dlg.classList.toggle('is-gantt', isGantt);
-  const viewBar = $('th-view-bar');
-  if (viewBar) {
-    viewBar.hidden = !(hasGantt && gm);
-    for (const tab of viewBar.querySelectorAll('[data-th-view]')) {
-      const sel = tab.dataset.thView === nextView;
-      tab.setAttribute('aria-selected', sel ? 'true' : 'false');
-    }
-  }
-
-  const dlBtn = $('th-download-svg');
-  const ganttHost = $('th-gantt');
-  const sumBox = $('th-summary');
-  const originHost = $('th-origin');
-  const copyBtn = $('th-copy-m21');
-  const box = $('th-list');
-  const pagerBox = $('th-pager');
-
-  if (isGantt && gm && ganttHost) {
-    if (sumBox) sumBox.hidden = true;
-    if (originHost) originHost.hidden = true;
-    if (box) box.hidden = true;
-    if (pagerBox) pagerBox.hidden = true;
-    if (copyBtn) copyBtn.hidden = true;
-    if (dlBtn) dlBtn.hidden = false;
-    ganttHost.hidden = false;
-    gm.updateDialogHeader(document, TH.timeline, 'timeline');
-
-    const curW = ganttHost.clientWidth || 0;
-    const isCompact = () => {
-      const w = ganttHost.clientWidth || 0;
-      return w > 0 ? w < 640 : window.innerWidth < 640;
-    };
-    const isPhone = isCompact();
-    // A refresh that brought the same gantt data repaints nothing (quiet refresh; scroll and zoom stay put).
-    const ganttSig = JSON.stringify([TH.timeline?.task?.id, TH.timeline?.task?.conversation_id, TH.timeline?.gantt]);
-    const sameGantt = prevView === 'timeline' && TH.ganttRendered
-      && (TH.ganttRendered.timeline === TH.timeline || TH.ganttRendered.sig === ganttSig)
-      && TH.ganttRendered.phone === isPhone && Math.abs((TH.ganttRendered.width || 0) - curW) <= 1
-      && ganttHost.childNodes.length > 0;
-    if (sameGantt) {
-      TH.ganttRendered.timeline = TH.timeline;
-      $('th-status').textContent = TH.error || '';
-      return;
-    }
-
-    const aeG = document.activeElement;
-    let gFocus = null;
-    if (aeG && ganttHost.contains(aeG)) {
-      if (aeG.closest && aeG.closest('.tg-sheet')) {
-        gFocus = { kind: 'sheet' };
-      } else if (aeG.classList.contains('tg-bar')) {
-        gFocus = { kind: 'bar', lane: aeG.getAttribute('data-lane'), span: aeG.getAttribute('data-span') };
-      } else if (aeG.classList.contains('tg-lane-btn')) {
-        const btns = [...ganttHost.querySelectorAll('.tg-lane-btn')];
-        gFocus = { kind: 'lane', idx: btns.indexOf(aeG) };
-      }
-    }
-    const openSheetLane = ganttHost.dataset.openSheetLane || null;
-    const closeBtn = dlg.querySelector('.sheet-actions [data-close]') || dlg.querySelector('[data-close]');
-    const tlTab = viewBar ? viewBar.querySelector('[data-th-view="timeline"]') : null;
-    gm.renderGantt(document, ganttHost, TH.timeline, {
-      onJump: jumpFromTimeline,
-      onFocusClose: () => { if (closeBtn) closeBtn.focus(); },
-      onFocusTabs: () => { const tb = $('th-view-bar')?.querySelector('[aria-selected="true"]'); if (tb) tb.focus(); },
-      renderAvatar: (p) => avatar(p, 'xs', { status: null, inline: true }),
-      renderProviderIcon: (provider, size) => prov(provider, size || 12, null),
-      isPhone: isCompact,
-      openSheetLane,
-    });
-    TH.ganttRendered = { timeline: TH.timeline, sig: ganttSig, phone: isPhone, width: ganttHost.clientWidth || 0 };
-    $('th-status').textContent = TH.error || '';
-    if (gFocus) {
-      let nextG = null;
-      if (gFocus.kind === 'sheet') {
-        nextG = ganttHost.querySelector('.tg-sheet .tg-sheet-close') || ganttHost.querySelector('.tg-lane-btn');
-      } else if (gFocus.kind === 'bar') {
-        nextG = ganttHost.querySelector(`.tg-bar[data-lane="${gFocus.lane}"][data-span="${gFocus.span}"]`) || ganttHost.querySelector('.tg-bar');
-      } else if (gFocus.kind === 'lane') {
-        const btns = ganttHost.querySelectorAll('.tg-lane-btn');
-        nextG = btns[gFocus.idx] || btns[0];
-      }
-      if (nextG && nextG.focus) nextG.focus({ preventScroll: true });
-    } else if (prevView !== 'timeline' && (document.activeElement === box || document.activeElement === document.body)) {
-      if (tlTab && tlTab.focus) tlTab.focus({ preventScroll: true });
-    }
-    return;
-  }
-
-  TH.ganttRendered = null;
-  if (dlBtn) dlBtn.hidden = true;
-  if (ganttHost) { delete ganttHost.dataset.openSheetLane; clear(ganttHost); ganttHost.hidden = true; }
-  if (gm) gm.updateDialogHeader(document, TH.timeline, 'log');
-  $('th-title').textContent = 'Execution timeline';
-  $('th-task').hidden = false;
-  if (TH.title) $('th-task').textContent = TH.projectName ? `${TH.title} · ${TH.projectName}` : TH.title;
-  if (sumBox) sumBox.hidden = false;
-  if (box) box.hidden = false;
-
-  if (sumBox) {
-    const aeSum = document.activeElement;
-    let sumFocus = null;
-    if (aeSum && sumBox.contains(aeSum)) {
-      if (aeSum.classList.contains('tl-seg') && aeSum.dataset.stage) {
-        sumFocus = { kind: 'seg', stage: aeSum.dataset.stage };
-      } else if (aeSum.classList.contains('tl-leg-btn') && aeSum.dataset.stage) {
-        sumFocus = { kind: 'leg', stage: aeSum.dataset.stage };
-      } else if (aeSum.classList.contains('tl-leg-reset')) {
-        sumFocus = { kind: 'reset' };
-      }
-    }
-    clear(sumBox);
-    if (tl && TH.timeline) {
-      sumBox.append(tl.renderKpiStrip(document, TH.timeline));
-      const bar = tl.renderPhaseBar(document, TH.timeline, TH.stageFilter, (stage) => {
-        TH.stageFilter = stage || 'all';
-        TH.page = null;
-        renderTaskHistory();
-      });
-      if (bar.childNodes.length) sumBox.append(bar);
-    }
-    if (sumFocus) {
-      let nextFocus = null;
-      if (sumFocus.kind === 'seg') {
-        nextFocus = sumBox.querySelector(`.tl-seg[data-stage="${CSS.escape(sumFocus.stage)}"]`);
-      } else if (sumFocus.kind === 'leg') {
-        nextFocus = sumBox.querySelector(`.tl-leg-btn[data-stage="${CSS.escape(sumFocus.stage)}"]`);
-      } else if (sumFocus.kind === 'reset') {
-        nextFocus = sumBox.querySelector('.tl-leg-reset') || sumBox.querySelector('.tl-leg-btn');
-      }
-      if (nextFocus) nextFocus.focus({ preventScroll: true });
-    }
-  }
-  if (originHost) {
-    clear(originHost);
-    const originNode = tl && TH.timeline ? tl.renderOriginAnchor(document, TH.timeline, {
-      onJumpMessage: jumpFromTimeline,
-      formatTime: fullTime,
-    }) : null;
-    originHost.hidden = !originNode;
-    if (originNode) originHost.append(originNode);
-  }
-  if (copyBtn) copyBtn.hidden = isGuest() || !TH.timeline || !TH.entries.length;
-
-  const ae = document.activeElement;
-  const pagerDir = ae && pagerBox && pagerBox.contains(ae) ? ae.dataset.pagerDir : null;
-  const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
-  const top = box.scrollTop;
-  clear(box);
-  const allItems = B.timeline(TH.entries);
-  const items = TH.stageFilter && TH.stageFilter !== 'all'
-    ? allItems.filter((it) => it.entry.stage === TH.stageFilter)
-    : allItems;
-  const totalPages = Math.max(1, Math.ceil(items.length / B.LIST_PAGE_SIZE));
-  const wantPage = TH.page == null ? totalPages : Math.max(1, Math.min(TH.page, totalPages));
-  const paged = B.paginate(items, wantPage, B.LIST_PAGE_SIZE);
-  const merged = historyPeopleState();
-  const fresh = (p) => (p && p.id != null && merged.byId.get(String(p.id))) || agentById(p && p.id) || p;
-  box.setAttribute('aria-busy', TH.loading && !items.length ? 'true' : 'false');
-  if (!items.length) {
-    if (!TH.loading && TH.lazyErr) {
-      const li = h('li', { class: 'th-empty' });
-      renderLazyError(li, () => loadTaskHistory(false), TH.lazyErr);
-      box.append(li);
-    } else {
-      box.append(h('li', { class: 'th-empty', text: TH.loading ? 'Loading the timeline…' : TH.error ? ''
-        : TH.stageFilter !== 'all' ? 'No timeline events match this stage filter.'
-        : 'No history yet. This task predates the timeline; changes and milestones from now on appear here.' }));
-    }
-  }
-  for (const { entry: e, current } of paged.items) {
-    const ppl = B.entryPeople(e);
-    const workers = ppl.workers.map(fresh);
-    const poster = ppl.poster ? fresh(ppl.poster) : null;
-    const posterRetired = poster ? personRetired(poster) : false;
-    const st = e.stage || 'note';
-    const stagePill = tl ? h('span', { class: 'pill th-stage-pill is-' + st, text: tl.stageLabel(st) }) : null;
-    const verdictPill = tl && e.verdict
-      ? h('span', { class: 'pill th-verdict-pill is-' + tl.verdictTone(e.verdict), text: tl.verdictLabel(e.verdict) })
-      : null;
-    const showDelta = tl && e.delta_sec != null && (e.delta_sec > 0 || (TH.timeline && TH.timeline.origin));
-    const deltaNode = showDelta
-      ? h('span', { class: 'th-delta tnum', 'aria-label': `${tl.formatDurationAria(e.delta_sec)} after previous step`,
-        text: tl.formatDelta(e.delta_sec) })
-      : null;
-    const detailText = e.detail ? String(e.detail) : '';
-    const detailNode = detailText
-      ? ((detailText.length > 280 || detailText.split('\n').length > 4)
-        ? h('details', { class: 'th-detail-fold' },
-          h('summary', { text: 'Details' }),
-          h('p', { class: 'th-detail' }, ...renderHistoryText(detailText, merged.list)))
-        : h('p', { class: 'th-detail' }, ...renderHistoryText(detailText, merged.list)))
-      : null;
-    const evidenceNode = tl ? tl.renderEvidenceChips(document, e, {
-      guest: isGuest(),
-      onJumpMessage: jumpFromTimeline,
-      onCopyText: copyFromTimeline,
-      enhanceImage: (img) => { if (MOD.pop) MOD.pop.enhance(img); },
-    }) : null;
-    box.append(h('li', { class: 'th-item is-' + e.kind + ' is-stage-' + st + (current ? ' is-current' : ''),
-      'data-history-id': e.id, 'data-stage': st, 'aria-current': current ? 'step' : null },
-    h('span', { class: 'th-who' + (workers.length > 1 ? ' is-many' : ''), 'aria-hidden': 'true' },
-      workers.length ? workers.slice(0, 3).map((w) => avatar(w, 'sm', { retired: personRetired(w) })) : h('span', { class: 'th-dot' })),
-    h('div', { class: 'th-body' },
-      h('div', { class: 'th-meta' },
-        current ? h('span', { class: 'pill info th-current', text: 'Current' }) : null,
-        stagePill,
-        verdictPill,
-        h('span', { class: 'pill th-kind-pill', text: B.historyKindLabel(e.kind) }),
-        e.status ? h('span', { class: 'th-status', text: stateLabel(TASK_STATES, e.status) }) : null,
-        h('time', { datetime: new Date((e.created_at || 0) * 1000).toISOString(), 'data-tip': fullTime(e.created_at),
-          text: fullTime(e.created_at) }),
-        deltaNode),
-      h('p', { class: 'th-summary' }, ...renderHistoryText(e.summary, merged.list)),
-      B.handoffLine(e) ? h('p', { class: 'th-handoff' }, ...renderHandoffNodes(e.handoff, fresh)) : null,
-      detailNode,
-      evidenceNode,
-      workers.length || (ppl.showPoster && poster) ? h('div', { class: 'th-byline' },
-        workers.length ? h('span', { class: 'th-workers' }, ...renderWorkerNames(workers)) : null,
-        ppl.showPoster && poster ? h('span', { class: 'th-posted' + (posterRetired ? ' is-retired' : ''),
-          'data-tip': posterRetired ? `${personLabel(poster)} (Retired)` : null },
-        h('span', { class: 'th-posted-label', text: 'Posted by' }),
-        avatar(poster, 'xs', { retired: posterRetired }),
-        h('span', { class: 'th-poster-name', text: personLabel(poster) })) : null)
-        : null)));
-  }
-  renderPagerSlot('th-pager', paged.page, paged.pages, items.length, B.LIST_PAGE_SIZE, 'Timeline pages',
-    (p, dir) => {
-      TH.page = p === paged.pages ? null : p;
-      renderTaskHistory();
-      focusListPager($('th-pager'), dir, box);
-    });
-  if (pagerDir) focusListPager(pagerBox, pagerDir, box);
-  $('th-status').textContent = TH.error || (TH.loading && items.length ? 'Refreshing…' : '');
-  box.scrollTop = !TH.loadedOnce || atEnd ? box.scrollHeight : top;
-  if (items.length) TH.loadedOnce = true;
-}
+// The history list and Gantt rendering, its dialog listeners and the Gantt resize hook live in the
+// lazy task-timeline bundle (task-history.js, Task #246). openTaskHistory loads it before the dialog opens,
+// and every other renderTaskHistory() caller runs only while that dialog is open.
 
 // The board shows a newer row (or more rows) for the open task than the dialog has, from any path (an
 // event without a task id, a resync, a POST answer): re-read the timeline. It converges: a read brings
@@ -13199,136 +12966,6 @@ function historyActivityEvent(d) {
   clearTimeout(TH.liveTimer);
   TH.liveTimer = setTimeout(() => { TH.liveTimer = null; loadTaskHistory(true); }, 1500);
 }
-
-$('th-view-bar')?.addEventListener('click', (ev) => {
-  const btn = ev.target && ev.target.closest ? ev.target.closest('[data-th-view]') : null;
-  if (!btn) return;
-  const next = btn.dataset.thView;
-  if (next !== 'timeline' && next !== 'log') return;
-  TH.viewPref = next;
-  renderTaskHistory();
-});
-
-$('th-download-svg')?.addEventListener('click', () => {
-  const gm = MOD.gantt || window.LyraTaskGantt || null;
-  if (gm && TH.timeline) gm.downloadSvg(document, TH.timeline);
-});
-
-function scheduleGanttResize() {
-  if (TH.taskId == null || !$('task-history-dialog').open || TH.view !== 'timeline') return;
-  clearTimeout(TH.resizeTimer);
-  TH.resizeTimer = setTimeout(() => { TH.resizeTimer = null; renderTaskHistory(); }, 120);
-}
-
-window.addEventListener('resize', scheduleGanttResize);
-if (typeof ResizeObserver === 'function' && $('th-gantt')) {
-  new ResizeObserver(() => {
-    const host = $('th-gantt');
-    if (!host || host.hidden || !TH.ganttRendered) return;
-    const w = host.clientWidth || 0;
-    if (w > 0 && Math.abs((TH.ganttRendered.width || 0) - w) > 1) scheduleGanttResize();
-  }).observe($('th-gantt'));
-}
-
-$('th-copy-m21')?.addEventListener('click', () => {
-  if (!MOD.timeline || !TH.timeline || isGuest()) return;
-  const text = MOD.timeline.formatM21Timeline(TH.timeline, { guest: isGuest() });
-  copyFromTimeline(text, 'Copied M21 timeline');
-});
-
-$('task-history-dialog').addEventListener('close', () => {
-  // The close event is queued: when the dialog was already reopened (another task's History right after
-  // Escape), this event belongs to the previous opening and must not touch the new one.
-  if ($('task-history-dialog').open) return;
-  const tid = TH.taskId;
-  const jumping = TH.jumping;
-  if (TH.abort) TH.abort.abort();
-  TH.load += 1;
-  clearTimeout(TH.timer);
-  clearTimeout(TH.liveTimer);
-  clearTimeout(TH.resizeTimer);
-  $('task-history-dialog').classList.remove('is-gantt');
-  const ganttHost = $('th-gantt');
-  if (ganttHost) delete ganttHost.dataset.openSheetLane;
-  Object.assign(TH, { taskId: null, projectId: null, projectName: '', timeline: null, abort: null, loading: false,
-    lazyErr: null, liveTimer: null, resizeTimer: null, ganttRendered: null, loadedOnce: false, stageFilter: 'all', jumping: false });
-  if (tid != null && S.board && !$('main').hidden) trackRecentView();
-  // Back to the card's History button (unless closing to jump directly to a timeline evidence message).
-  if (!jumping) {
-    const back = TH.fromChat ? (tid != null && $('task-strip').dataset.taskId === String(tid) ? $('task-strip') : null)
-      : tid != null ? document.querySelector(`.task[data-task-id="${tid}"] [data-act="history"]`) : null;
-    if (back) back.focus();
-  }
-});
-
-$('task-history-dialog').addEventListener('cancel', (ev) => {
-  const sheetClose = $('th-gantt')?.querySelector('.tg-sheet .tg-sheet-close');
-  if (sheetClose) {
-    ev.preventDefault();
-    sheetClose.click();
-  }
-});
-
-// Keyboard route (Tab never moves focus on this board): in Log mode, arrows scroll #th-list and move
-// between #th-list and Close; in Timeline mode, chart handles arrows/Enter and Close Up returns to chart.
-$('task-history-dialog').addEventListener('keydown', (ev) => {
-  if (ev.key === 'Escape') {
-    const sheetClose = $('th-gantt')?.querySelector('.tg-sheet .tg-sheet-close');
-    if (sheetClose) {
-      ev.preventDefault();
-      ev.stopPropagation();
-      sheetClose.click();
-    }
-    return;
-  }
-  if (ev.key === 'Tab' && TH.view === 'timeline') {
-    ev.preventDefault();
-    return;
-  }
-  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing) return;
-  const tabBtn = ev.target && ev.target.closest ? ev.target.closest('#th-view-bar .tg-tab') : null;
-  if (tabBtn) {
-    if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
-      ev.preventDefault();
-      const next = tabBtn.dataset.thView === 'timeline' ? 'log' : 'timeline';
-      TH.viewPref = next;
-      renderTaskHistory();
-      const sel = $('th-view-bar')?.querySelector(`[data-th-view="${next}"]`);
-      if (sel) sel.focus();
-      return;
-    }
-    if (ev.key === 'ArrowDown') {
-      ev.preventDefault();
-      if (TH.view === 'timeline') {
-        const firstTarget = $('th-gantt')?.querySelector('.tg-bar, .tg-lane-btn') || $('th-gantt');
-        if (firstTarget) firstTarget.focus();
-      } else {
-        $('th-list').focus();
-      }
-      return;
-    }
-  }
-  if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return;
-  const dlg = $('task-history-dialog');
-  const close = dlg.querySelector('.sheet-actions [data-close]') || dlg.querySelector('[data-close]');
-  if (TH.view === 'timeline') {
-    if (ev.target === close && ev.key === 'ArrowUp') {
-      ev.preventDefault();
-      const bars = $('th-gantt')?.querySelectorAll('.tg-bar, .tg-lane-btn');
-      const last = bars && bars.length ? bars[bars.length - 1] : ($('th-view-bar')?.querySelector('[aria-selected="true"]') || $('th-gantt'));
-      if (last) last.focus();
-    }
-    return;
-  }
-  const list = $('th-list');
-  if (ev.target === list && ev.key === 'ArrowDown' && list.scrollHeight - list.scrollTop - list.clientHeight < 2) {
-    ev.preventDefault();
-    close.focus();
-  } else if (ev.target === close && ev.key === 'ArrowUp') {
-    ev.preventDefault();
-    list.focus();
-  }
-});
 
 // Someone else saved first: show their version next to the owner's unsaved edits. Saving again
 // is then a deliberate overwrite of exactly that version.
@@ -13431,7 +13068,6 @@ function renderSenate(passive = false) {
           if (statusHost) renderLazyError(statusHost, () => renderSenate(false), err);
         });
       }
-      syncSenateNotebooks();
       return;
     }
   }
@@ -13442,17 +13078,18 @@ function renderSenate(passive = false) {
     board.charter_migration_notice, board.invites, board.pools, currentRosterOrder(), storage,
     S.view.senateTab, Math.floor(now() / 60)]);
   if (passive && paneRenderKeys.get(pane) === signature) {
-    syncSenateNotebooks();
+    window.syncSenateNotebooks?.();
     return;
   }
   B.preserveScroll(pane, () => {
     MOD.senate.renderBody(storage);
   });
   paneRenderKeys.set(pane, signature);
-  syncSenateNotebooks();
+  window.syncSenateNotebooks?.();
 }
 
-const LAZY_SENATE_FORMS = new Set(['senate-form', 'role-badge-form', 'senator-form', 'pool-rename-form', 'invite-form']);
+const LAZY_SENATE_FORMS = new Set(['senate-form', 'role-badge-form', 'senator-form', 'pool-rename-form', 'invite-form',
+  'server-form']);
 document.addEventListener('submit', (ev) => {
   if (!MOD.senate && LAZY_SENATE_FORMS.has(ev.target?.id)) { ev.preventDefault(); ensureSenate().catch(() => {}); }
 }, true);
@@ -13477,7 +13114,9 @@ function renderSenateTabs(force) {
   });
   $('senate-governance').hidden = tab !== 'governance';
   $('senate-servers').hidden = tab !== 'servers';
-  if (tab === 'servers' && (wasHidden || force)) renderServers();
+  if (tab !== 'servers' || !(wasHidden || force)) return;
+  if (window.renderServers) renderServers();
+  else ensureSenate().then(() => { if (senateTab() === 'servers') renderServers(); }, () => {});
 }
 
 function openSenateSubtab(subtab) {
@@ -13532,221 +13171,27 @@ function liveControl(root) {
     && el.tabIndex >= 0 && !el.closest('[aria-hidden="true"]') && el.getClientRects().length > 0) || null;
 }
 
-// --- Task #175 / Task #184: Unified MemoryNotebook for Senate SPQR Memory and Senator Memory ----
-
-const CHARTER_DISMISSED_KEY = 'lyra.charterMigrationDismissed';
-const SENATE_NB = {
-  org: null,
-  orgDirty: true,
-  orgData: null,
-  charter: null,
-  charterCache: new Map(),
-  charterDirty: new Set(B.ROLE_TIERS),
-  tier: 'senator',
-  charterJump: null,
-};
-
-function clearSenateNotebooks() {
-  if (SENATE_NB.org) { SENATE_NB.org.destroy(); SENATE_NB.org = null; }
-  if (SENATE_NB.charter) { SENATE_NB.charter.destroy(); SENATE_NB.charter = null; }
-  SENATE_NB.orgDirty = true;
-  SENATE_NB.orgData = null;
-  SENATE_NB.charterCache.clear();
-  SENATE_NB.charterDirty = new Set(B.ROLE_TIERS);
-  SENATE_NB.charterJump = null;
-}
-
-function ensureSenateOrgNotebook() {
-  const host = $('senate-org-memory-host');
-  if (!host || !window.LyraMemoryNotebook) return null;
-  if (SENATE_NB.org && host.firstElementChild === SENATE_NB.org.el) return SENATE_NB.org;
-  SENATE_NB.org = window.LyraMemoryNotebook.mountNotebook(host, {
-    ...nbSharedAdapters(),
-    scope: 'org',
-    title: 'SPQR notes',
-    mode: 'curate',
-    emptyText: 'No SPQR notes yet.',
-    loadingText: 'Loading SPQR memory\u2026',
-    onData: (res) => {
-      if (res) {
-        SENATE_NB.orgData = res;
-        SENATE_NB.orgDirty = false;
-      }
-    },
-    onMutate: () => {
-      safeRefreshMemoryCitations();
-      if (typeof refreshOpenOrgDialog === 'function') refreshOpenOrgDialog();
-      schedule({ board: true });
-    },
-  });
-  if (SENATE_NB.orgData) SENATE_NB.org.setData(SENATE_NB.orgData);
-  return SENATE_NB.org;
-}
-
-function renderSenateOrgMemory() {
-  const sec = $('senate-org-memory-section');
-  if (!sec) return;
-  const visible = !isGuest() && !!S.board;
-  sec.hidden = !visible;
-  if (!visible) return;
-  ensureSenateOrgNotebook();
-}
-
-function invalidateOrgNotebooks(opts) {
-  SENATE_NB.orgDirty = true;
-  if (SENATE_NB.org && currentTab() === 'senate' && senateTab() === 'governance' && !$('senate-governance')?.hidden) {
-    SENATE_NB.orgDirty = false;
-    SENATE_NB.org.refresh();
-  }
-  if (!opts?.skipDialog && typeof refreshOpenOrgDialog === 'function') refreshOpenOrgDialog();
-}
-
-function ensureCharterNotebook() {
-  const host = $('role-charter-panel');
-  if (!host || !window.LyraMemoryNotebook) return null;
-  if (SENATE_NB.charter && host.firstElementChild === SENATE_NB.charter.el) return SENATE_NB.charter;
-  const tier = 'senator';
-  SENATE_NB.charter = window.LyraMemoryNotebook.mountNotebook(host, {
-    ...nbSharedAdapters(),
-    scope: 'charter',
-    tier,
-    title: 'Senator notes',
-    mode: 'curate',
-    emptyText: 'No Senator memory entries yet.',
-    loadingText: 'Loading Senator memory\u2026',
-    onData: (res) => {
-      if (!res || !res.tier) return;
-      SENATE_NB.charterCache.set(res.tier, res);
-      SENATE_NB.charterDirty.delete(res.tier);
-      if (S.board?.charter_counts?.[res.tier]) {
-        const active = (res.entries || []).filter((e) => e.status === 'active').length;
-        const proposed = (res.entries || []).filter((e) => e.status === 'proposed').length;
-        S.board.charter_counts[res.tier] = { active, proposed };
-      }
-      finishCharterJump();
-    },
-    onMutate: () => {
-      safeRefreshMemoryCitations();
-      schedule({ board: true });
-    },
-  });
-  const cached = SENATE_NB.charterCache.get(tier);
-  if (cached) SENATE_NB.charter.setData(cached);
-  return SENATE_NB.charter;
-}
-
-function invalidateCharterNotebooks(tier) {
-  const target = tier || 'senator';
-  if (!B.ROLE_TIERS.includes(target)) return;
-  SENATE_NB.charterDirty.add(target);
-  if (SENATE_NB.charter
-      && currentTab() === 'senate' && senateTab() === 'governance' && !$('senate-governance')?.hidden) {
-    SENATE_NB.charterDirty.delete(target);
-    SENATE_NB.charter.refresh();
-  }
-}
-
-let senateNbLoading = false;
-function loadSenateNotebooksLazy() {
-  if (window.LyraMemoryNotebook && typeof nbSharedAdapters === 'function') return;
-  if (senateNbLoading) return;
-  senateNbLoading = true;
-  const orgHost = $('senate-org-memory-host');
-  const chHost = $('role-charter-panel');
-  if (orgHost && !orgHost.childElementCount) orgHost.append(h('p', { class: 'muted', text: 'Loading SPQR memory\u2026' }));
-  if (chHost && !chHost.childElementCount) chHost.append(h('p', { class: 'muted', text: 'Loading Senator memory\u2026' }));
-  ensureMemoryNotebook().then(() => {
-    senateNbLoading = false;
-    if (orgHost && !SENATE_NB.org) clear(orgHost);
-    if (chHost && !SENATE_NB.charter) clear(chHost);
-    renderSenateOrgMemory();
-    renderRoles();
-    syncSenateNotebooks();
-  }, (err) => {
-    senateNbLoading = false;
-    if (orgHost) renderLazyError(orgHost, () => syncSenateNotebooks(), err);
-    if (chHost) renderLazyError(chHost, () => syncSenateNotebooks(), err);
-  });
-}
-
-function syncSenateNotebooks() {
-  if (isGuest() || !S.board || currentTab() !== 'senate' || senateTab() !== 'governance' || $('senate-governance')?.hidden) return;
-  if (!window.LyraMemoryNotebook || typeof nbSharedAdapters !== 'function') {
-    loadSenateNotebooksLazy();
-    return;
-  }
-  const orgNb = ensureSenateOrgNotebook();
-  if (orgNb && SENATE_NB.orgDirty) {
-    SENATE_NB.orgDirty = false;
-    orgNb.refresh();
-  }
-  const chNb = ensureCharterNotebook();
-  if (chNb && SENATE_NB.charterDirty.has('senator')) {
-    SENATE_NB.charterDirty.delete('senator');
-    chNb.refresh();
-  }
-}
-
-function finishCharterJump() {
-  const jump = SENATE_NB.charterJump;
-  if (!jump || jump.tier !== 'senator' || !SENATE_NB.charter) return;
-  if (SENATE_NB.charter.highlightRow(jump.id)) SENATE_NB.charterJump = null;
-}
+// --- Task #175 / Task #184: SPQR and Senator memory notebooks, the invite code and the Servers UI live in
+// the lazy Senate bundle (senate-panel.js, loaded with senate.js by ensureSenate). app.js keeps the state
+// that sign-out resets and calls them through window.* only after the bundle has loaded.
 
 let senateCharterSeq = 0;
+// Charter citations jump here from any tab; the notebooks live in the lazy Senate bundle (senate-panel.js).
 async function openSenateCharter(_tier, entryId) {
   if (S.role !== 'owner') return;
   const seq = ++senateCharterSeq;
-  SENATE_NB.charterJump = entryId != null ? { tier: 'senator', id: entryId } : null;
   S.view.activeTab = 'senate';
   S.view.senateTab = 'governance';
   saveView();
   renderTabs();
   renderSenate();
-  if (!MOD.senate) {
-    try {
-      await ensureSenate();
-    } catch (_err) {
-      return;
-    }
-    if (seq !== senateCharterSeq || isGuest() || currentTab() !== 'senate') return;
-    renderSenate(false);
+  try {
+    await ensureSenate();
+  } catch (_err) {
+    return;
   }
-  const sec = $('role-charters-section');
-  if (sec) sec.scrollIntoView({ block: 'start', behavior: mqReduceMotion.matches ? 'auto' : 'smooth' });
-  const chNb = ensureCharterNotebook();
-  if (chNb && entryId != null) chNb.setJumpTarget(entryId);
-}
-
-function isMigrationDismissed() {
-  try { return localStorage.getItem(CHARTER_DISMISSED_KEY) === '1'; } catch (_e) { return false; }
-}
-
-function renderCharterMigrationBanner() {
-  const banner = $('charter-migration-banner');
-  if (!banner) return;
-  const notice = S.board?.charter_migration_notice;
-  const show = S.role === 'owner' && !!(notice && notice.imported_count > 0) && !isMigrationDismissed();
-  banner.hidden = !show;
-  if (show) {
-    const n = notice.imported_count;
-    $('charter-migration-text').textContent =
-      `Imported ${n} entr${n === 1 ? 'y' : 'ies'} from legacy Info and Charter texts: please review the entry split.`;
-  }
-}
-
-$('charter-migration-dismiss')?.addEventListener('click', () => {
-  try { localStorage.setItem(CHARTER_DISMISSED_KEY, '1'); } catch (_e) {}
-  renderCharterMigrationBanner();
-});
-
-function renderRoles() {
-  const sec = $('role-charters-section');
-  const supported = !!(S.board && (S.board.charter_revisions || S.board.charter_counts));
-  if (sec) sec.hidden = !supported;
-  if (!supported) return;
-  renderCharterMigrationBanner();
-  ensureCharterNotebook();
+  if (seq !== senateCharterSeq || isGuest() || currentTab() !== 'senate') return;
+  senateJumpToCharter(entryId);
 }
 
 window.addEventListener('beforeunload', (ev) => {
@@ -13754,100 +13199,6 @@ window.addEventListener('beforeunload', (ev) => {
 });
 
 let showCodeSeq = 0;
-async function showCode(code, who, handle) {
-  const seq = ++showCodeSeq;
-  const box = clear($('invite-code'));
-  box.hidden = false;
-  if (!window.LyraConnectPrompt) {
-    box.append(h('p', { class: 'muted', text: 'Loading connect prompt\u2026' }));
-    try {
-      await ensureConnectPrompt();
-    } catch (err) {
-      if (seq === showCodeSeq) renderLazyError(box, () => showCode(code, who, handle), err);
-      return;
-    }
-    if (seq !== showCodeSeq || !S.me || $('main').hidden || !window.LyraConnectPrompt) return;
-    clear(box);
-  }
-  if (seq !== showCodeSeq || !S.me || $('main').hidden) return;
-  const CP = window.LyraConnectPrompt;
-  let mode = CP.DEFAULT_MODE;
-  let flashTimer = null;
-  const status = h('span', { class: 'invite-status', role: 'status', 'aria-live': 'polite' });
-
-  const promptText = (m) => CP.buildInviteConnectPrompt({ mode: m, code: code, handle: handle || '', displayName: who || '' });
-  const pre = h('pre', { class: 'connect-prompt', tabindex: '0', 'aria-label': 'Connect prompt', text: promptText(mode) });
-  const codeNode = h('code', { text: code });
-
-  const modeEntries = [];
-  const toggle = h('div', { class: 'seg invite-mode', role: 'radiogroup', 'aria-label': 'Connect prompt style' });
-  CP.MODES.forEach((m) => {
-    const on = m.id === mode;
-    const btn = h('button', {
-      type: 'button', class: 'seg-btn', role: 'radio', 'data-invite-mode': m.id,
-      'aria-checked': String(on), tabindex: on ? '0' : '-1',
-      onclick: () => setMode(m.id, false),
-    }, m.label);
-    modeEntries.push({ id: m.id, btn });
-    toggle.append(btn);
-  });
-  function setMode(next, focus) {
-    if (next !== mode) {
-      mode = next;
-      modeEntries.forEach((e) => {
-        const on = e.id === mode;
-        e.btn.setAttribute('aria-checked', String(on));
-        e.btn.tabIndex = on ? 0 : -1;
-      });
-      pre.textContent = promptText(mode);
-    }
-    if (focus) {
-      const active = modeEntries.find((e) => e.id === mode);
-      if (active) active.btn.focus();
-    }
-  }
-  toggle.addEventListener('keydown', (ev) => {
-    if (ev.isComposing || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
-    let idx = modeEntries.findIndex((e) => e.id === mode);
-    if (ev.key === 'ArrowRight' || ev.key === 'ArrowDown') idx = (idx + 1) % modeEntries.length;
-    else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowUp') idx = (idx - 1 + modeEntries.length) % modeEntries.length;
-    else if (ev.key === 'Home') idx = 0;
-    else if (ev.key === 'End') idx = modeEntries.length - 1;
-    else return;
-    ev.preventDefault();
-    setMode(modeEntries[idx].id, true);
-  });
-
-  const say = (text, ok) => {
-    clearTimeout(flashTimer);
-    status.textContent = text;
-    status.classList.toggle('is-ok', !!ok);
-    flashTimer = setTimeout(() => { status.textContent = ''; status.classList.remove('is-ok'); }, 2400);
-  };
-  const copyOrFail = async (text, selectNode) => {
-    // Use async Clipboard API when available, or hidden textarea fallback on plain-HTTP LANs.
-    const ok = await copyText(text);
-    say(ok ? 'Copied' : 'Select the text and copy it', ok);
-    if (!ok && selectNode) {
-      const range = document.createRange();
-      range.selectNodeContents(selectNode);
-      const sel = window.getSelection();
-      sel.removeAllRanges();
-      sel.addRange(range);
-    }
-  };
-
-  box.append(
-    h('strong', { text: `One-time invite${who ? ` for ${who}` : ''} (shown once, expires in 24 hours)` }),
-    codeNode,
-    toggle, pre,
-    h('div', { class: 'invite-actions' },
-      h('button', { type: 'button', class: 'primary', onclick: () => copyOrFail(promptText(mode), pre) }, 'Copy connect prompt'),
-      h('button', { type: 'button', class: 'ghost', onclick: () => copyOrFail(code, codeNode) }, 'Copy code'),
-      status),
-    h('span', { class: 'muted', text: 'Paste into an AI agent on the target host to connect via Legatus (recommended; see docs/QUICK_CONNECT.md). For an open Claude Code session, /lyra-link join also works.' }));
-  box.scrollIntoView({ block: 'nearest' });
-}
 
 // --- Senate Servers: offline world map, filterable node list, add, edit and delete ---------
 
@@ -13883,239 +13234,7 @@ function scheduleServers() {
   S.servers.timer = setTimeout(() => loadServers().catch(() => {}), 200);
 }
 
-function fmtCoord(lat, lon) {
-  if (lat == null || lon == null) return null;
-  const f = (v, pos, neg) => `${fmtNum(Math.abs(v), 2)}° ${v >= 0 ? pos : neg}`;
-  return `${f(lat, 'N', 'S')}, ${f(lon, 'E', 'W')}`;
-}
-
-function serverWhere(n) { return [n.city, n.region].filter(Boolean).join(', '); }
-
-function serverPill(status) {
-  const cls = { active: 'ok', maintenance: 'warn', offline: 'bad' }[status] || '';
-  return h('span', { class: 'pill ' + cls, text: SERVER_STATUS_LABEL[status] || status });
-}
-
-function renderServers() {
-  const sv = S.servers;
-  const ae = document.activeElement;
-  const pagerBox = $('servers-pager');
-  const pagerDir = ae && pagerBox && pagerBox.contains(ae) ? ae.dataset.pagerDir : null;
-  const counts = B.serverCounts(sv.list);
-  $('servers-count').textContent = !sv.loaded ? 'Loading…'
-    : `${counts.total} node${counts.total === 1 ? '' : 's'}, ${counts.active} active`;
-  $('servers-error').textContent = sv.error;
-  const chips = clear($('servers-status'));
-  [['all', 'All', counts.total]].concat(B.SERVER_STATUSES.map((s) => [s, SERVER_STATUS_LABEL[s], counts[s]])).forEach(([k, label, n]) =>
-    chips.append(h('button', { type: 'button', class: 'filter', 'aria-pressed': String(sv.status === k), 'data-status': k,
-      onclick: () => { sv.status = k; sv.page = 1; renderServers(); } },
-    k === 'all' ? null : h('span', { class: 'sv-dot is-' + k, 'aria-hidden': 'true' }), label,
-    h('span', { class: 'filter-n tnum', text: String(n) }))));
-  const shown = B.filterServers(sv.list, { text: sv.text, status: sv.status });
-  const unplaced = MOD.map ? shown.filter((n) => !MOD.map.project(n.lat, n.lon)).length : 0;
-
-  const mapBox = clear($('servers-map'));
-  if (MOD.map) {
-    mapBox.append(MOD.map.render(document, { nodes: shown, selectedId: sv.selectedId, hoverId: sv.hoverId,
-      label: `Server locations, ${shown.length - unplaced} on the map`,
-      onSelect: (n) => selectServer(n.id, { fromMap: true }), onHover: (n) => hoverServer(n ? n.id : null) }));
-  } else if (sv.mapErr) {
-    renderLazyError(mapBox, () => { sv.mapErr = null; renderServers(); }, sv.mapErr);
-  } else {
-    mapBox.append(h('p', { class: 'muted', text: 'Loading map\u2026' }));
-    if (!sv.mapLoading) {
-      sv.mapLoading = true;
-      ensureWorldMap().then(() => {
-        sv.mapLoading = false;
-        sv.mapErr = null;
-        renderServers();
-      }, (err) => {
-        sv.mapLoading = false;
-        sv.mapErr = err;
-        renderServers();
-      });
-    }
-  }
-  if (unplaced) {
-    mapBox.append(h('p', { class: 'muted note servers-unplaced',
-      text: `${unplaced} node${unplaced === 1 ? ' has' : 's have'} no coordinates and ${unplaced === 1 ? 'is' : 'are'} listed only.` }));
-  }
-
-  const paged = B.paginate(shown, sv.page || 1, B.LIST_PAGE_SIZE);
-  sv.page = paged.page;
-  const list = clear($('servers-list'));
-  if (!shown.length) {
-    list.append(h('p', { class: 'list-empty', text: !sv.loaded ? 'Loading servers…'
-      : sv.list.length ? 'No servers match this filter.' : 'No servers yet. Add the first one.' }));
-  }
-  for (const n of paged.items) {
-    const sel = n.id === sv.selectedId;
-    const row = h('button', { type: 'button', class: 'server-row' + (sel ? ' is-selected' : '') + (n.id === sv.hoverId ? ' is-hover' : ''),
-      'aria-pressed': String(sel), 'data-id': n.id,
-      onclick: () => selectServer(n.id, {}),
-      onpointerenter: () => hoverServer(n.id), onpointerleave: () => hoverServer(null) },
-    h('span', { class: 'sv-dot is-' + n.status, 'aria-hidden': 'true' }),
-    h('span', { class: 'sv-name' }, h('strong', { class: 'clip', text: n.name || n.slug }),
-      h('span', { class: 'muted clip sv-slug', text: n.slug })),
-    h('span', { class: 'sv-status', text: SERVER_STATUS_LABEL[n.status] || n.status }),
-    h('span', { class: 'sv-where clip', text: serverWhere(n) || 'No location' }),
-    h('span', { class: 'sv-addr clip', text: n.address || '' }));
-    list.append(h('div', { role: 'listitem', class: 'server-item' }, row));
-  }
-  renderPagerSlot('servers-pager', paged.page, paged.pages, shown.length, B.LIST_PAGE_SIZE, 'Server pages',
-    (p, dir) => {
-      sv.page = p;
-      renderServers();
-      focusListPager($('servers-pager'), dir, list.querySelector('.server-row'));
-    });
-  if (pagerDir) focusListPager(pagerBox, pagerDir, list.querySelector('.server-row'));
-  renderServerDetail();
-}
-
-function renderServerDetail() {
-  const sv = S.servers;
-  const box = clear($('servers-detail'));
-  const n = sv.list.find((x) => x.id === sv.selectedId);
-  if (!n) {
-    box.append(h('p', { class: 'muted servers-hint', text: sv.list.length
-      ? 'Select a server on the map or in the list to see its details.' : 'Servers you add appear on the map and here.' }));
-    return;
-  }
-  const kv = h('dl', { class: 'kv' });
-  const add = (k, v) => { if (v != null && v !== '') kv.append(h('dt', { text: k }), h('dd', {}, v)); };
-  add('Slug', h('code', { class: 'sv-code', text: n.slug }));
-  add('Kind', SERVER_KIND_LABEL[n.kind] || n.kind);
-  add('Provider', n.provider);
-  add('Location', serverWhere(n));
-  add('Coordinates', fmtCoord(n.lat, n.lon) || 'not set');
-  add('Address', n.address ? h('code', { class: 'sv-code', text: n.address }) : null);
-  add('Lyra host', n.host_ref ? (hostRow(n.host_ref) ? `${hostName(n.host_ref)} (${n.host_ref})` : n.host_ref) : null);
-  add('Purpose', n.purpose);
-  add('Notes', n.notes);
-  add('Updated', n.updated_at ? agoNode(n.updated_at) : null);
-  box.append(h('div', { class: 'sv-detail-head' }, h('span', { class: 'sv-dot is-' + n.status, 'aria-hidden': 'true' }),
-    h('h3', { class: 'sv-detail-name', text: n.name || n.slug }), serverPill(n.status)),
-  kv,
-  h('div', { class: 'rail-actions' },
-    h('button', { type: 'button', class: 'ghost', onclick: () => openServerDialog(n) }, 'Edit server'),
-    h('button', { type: 'button', class: 'danger', onclick: () => deleteServer(n) }, 'Delete')));
-}
-
-function selectServer(id, opts) {
-  const sv = S.servers;
-  sv.selectedId = sv.selectedId === id && !(opts && opts.fromMap) ? null : id;
-  if (opts && opts.fromMap) {
-    const shown = B.filterServers(sv.list, { text: sv.text, status: sv.status });
-    const idx = shown.findIndex((x) => x.id === id);
-    if (idx >= 0) {
-      const wantPage = B.pageForIndex(idx, B.LIST_PAGE_SIZE);
-      if (wantPage !== (sv.page || 1)) {
-        sv.page = wantPage;
-        renderServers();
-      }
-    }
-  }
-  const map = document.querySelector('#servers-map .wmap');
-  if (map && MOD.map) MOD.map.mark(map, { selectedId: sv.selectedId, hoverId: sv.hoverId });
-  document.querySelectorAll('.server-row').forEach((r) => {
-    const sel = sv.selectedId != null && r.dataset.id === String(sv.selectedId);
-    r.classList.toggle('is-selected', sel);
-    r.setAttribute('aria-pressed', String(sel));
-  });
-  renderServerDetail();
-  const row = document.querySelector(`.server-row[data-id="${id}"]`);
-  if (row && opts && opts.fromMap) row.scrollIntoView({ block: 'nearest' });
-}
-
-// Hover links a pin and its row without rebuilding either.
-function hoverServer(id) {
-  const sv = S.servers;
-  if (sv.hoverId === id) return;
-  sv.hoverId = id;
-  const map = document.querySelector('#servers-map .wmap');
-  if (map && MOD.map) MOD.map.mark(map, { selectedId: sv.selectedId, hoverId: id });
-  document.querySelectorAll('.server-row').forEach((r) => r.classList.toggle('is-hover', id != null && r.dataset.id === String(id)));
-}
-
-$('servers-filter').addEventListener('input', (ev) => { S.servers.text = ev.target.value; S.servers.page = 1; renderServers(); });
-$('server-add').addEventListener('click', () => openServerDialog(null));
-
-const SERVER_FIELDS = { name: 'sv-name', slug: 'sv-slug', kind: 'sv-kind', status: 'sv-status', provider: 'sv-provider',
-  city: 'sv-city', region: 'sv-region', lat: 'sv-lat', lon: 'sv-lon', address: 'sv-address', host_ref: 'sv-host',
-  purpose: 'sv-purpose', notes: 'sv-notes' };
 let editingServer = null;
-
-function openServerDialog(n) {
-  editingServer = n;
-  $('server-dialog-title').textContent = n ? 'Edit server' : 'Add server';
-  $('sv-submit').textContent = n ? 'Save server' : 'Add server';
-  const kind = clear($('sv-kind'));
-  B.SERVER_KINDS.forEach((k) => kind.append(h('option', { value: k, text: SERVER_KIND_LABEL[k] || k })));
-  const status = clear($('sv-status'));
-  B.SERVER_STATUSES.forEach((k) => status.append(h('option', { value: k, text: SERVER_STATUS_LABEL[k] || k })));
-  for (const [key, id] of Object.entries(SERVER_FIELDS)) {
-    const v = n ? n[key] : (key === 'kind' ? 'server' : key === 'status' ? 'active' : '');
-    $(id).value = v == null ? '' : String(v);
-    $(id).removeAttribute('aria-invalid');
-  }
-  $('sv-error').textContent = '';
-  $('server-dialog').showModal();
-  $('sv-name').focus();
-}
-
-function readServerForm() {
-  const out = {};
-  for (const [key, id] of Object.entries(SERVER_FIELDS)) out[key] = $(id).value.trim();
-  out.slug = out.slug.toLowerCase();
-  return out;
-}
-
-$('server-form').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  const f = readServerForm();
-  const errs = B.serverErrors(f);
-  for (const [key, id] of Object.entries(SERVER_FIELDS)) {
-    if (errs[key]) $(id).setAttribute('aria-invalid', 'true'); else $(id).removeAttribute('aria-invalid');
-  }
-  const keys = Object.keys(SERVER_FIELDS).filter((k) => errs[k]);
-  if (keys.length) {
-    $('sv-error').textContent = keys.map((k) => errs[k]).join(' ');
-    $(SERVER_FIELDS[keys[0]]).focus();
-    return;
-  }
-  const opt = (v) => (v === '' ? null : v);
-  const body = { slug: f.slug, name: f.name, kind: f.kind || 'server', status: f.status || 'active',
-    provider: opt(f.provider), city: opt(f.city), region: opt(f.region), address: opt(f.address), host_ref: opt(f.host_ref),
-    purpose: opt(f.purpose), notes: opt(f.notes),
-    lat: f.lat === '' ? null : Number(f.lat), lon: f.lon === '' ? null : Number(f.lon) };
-  const was = editingServer;
-  $('sv-submit').disabled = true;
-  try {
-    const r = was ? await api('PATCH', `/api/v1/servers/${was.id}`, body) : await api('POST', '/api/v1/servers', body);
-    $('server-dialog').close();
-    S.servers.selectedId = r.server.id;
-    toast(`${was ? 'Saved' : 'Added'} ${r.server.name}.`, 'ok');
-    await loadServers();
-  } catch (e) {
-    $('sv-error').textContent = e.data && e.data.error === 'server_exists'
-      ? 'A server with this slug already exists. Choose another slug.' : e.message;
-    if (e.data && e.data.error === 'server_exists') { $('sv-slug').setAttribute('aria-invalid', 'true'); $('sv-slug').focus(); }
-  } finally {
-    $('sv-submit').disabled = false;
-  }
-});
-
-async function deleteServer(n) {
-  if (!window.confirm(`Delete ${n.name}? It leaves the map and the list.`)) return;
-  try {
-    await api('DELETE', `/api/v1/servers/${n.id}`);
-    if (S.servers.selectedId === n.id) S.servers.selectedId = null;
-    toast(`Deleted ${n.name}.`, 'ok');
-    await loadServers();
-  } catch (e) {
-    toast(`Could not delete ${n.name}: ${e.message}`, 'bad');
-  }
-}
 
 // =============================================================================
 // Message search: "Search chat" in the thread header, and messages in the quick switcher

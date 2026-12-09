@@ -221,6 +221,12 @@ class StaticHygieneTests(unittest.TestCase):
       ('memory-citations.js', 'longpress.js'): {'LyraLongPress'},  # optional EXCLUDED_SELECTOR with inline fallback
       ('roster-reorder.js', 'longpress.js'): {'LyraLongPress'},  # optional EXCLUDED_SELECTOR with inline fallback
       ('members.js', 'memory-citations.js'): {'openOrgMemory'},  # guarded via lazyOpenOrgMemory fallback
+      # Task #246: the Senate notebooks moved into the lazy senate bundle; the call is typeof-guarded (no-op unloaded).
+      ('memory-citations.js', 'senate-panel.js'): {'invalidateOrgNotebooks'},
+      ('senate-panel.js', 'connect-prompt.js'): {'LyraConnectPrompt'},  # awaited via ensureConnectPrompt()
+      # typeof-guarded, and ensureMemoryNotebook() loads memory-citations before the notebooks mount
+      ('senate-panel.js', 'memory-citations.js'): {'nbSharedAdapters', 'refreshOpenOrgDialog'},
+      ('senate-panel.js', 'memory-notebook.js'): {'LyraMemoryNotebook'},
     }
     for bname, bfiles in bundles.items():
       bset = set(bfiles)

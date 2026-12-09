@@ -9,7 +9,7 @@
     "agent-memory.css": "e0fae078",
     "agent-memory.js": "fad955b9",
     "app.css": "9297d059",
-    "app.js": "3cf75dc5",
+    "app.js": "93cd832b",
     "avatar.css": "dc1b801d",
     "avatar.js": "54edd38d",
     "board.js": "aa080d63",
@@ -41,10 +41,12 @@
     "recent-views.js": "447f96e6",
     "roster-reorder.js": "5988a56b",
     "select.js": "edf9e639",
-    "senate.js": "f5b06596",
+    "senate-panel.js": "0aad3309",
+    "senate.js": "fb5c4c4e",
     "store.js": "910884ae",
     "task-gantt.css": "ec1ff598",
     "task-gantt.js": "4dc79b21",
+    "task-history.js": "d353ca94",
     "task-load.js": "d7cd7f05",
     "task-timeline.css": "9b68696e",
     "task-timeline.js": "21e2ccde",
@@ -98,7 +100,7 @@
     },
     'task-timeline': {
       css: ['task-timeline.css'],
-      js: ['task-timeline.js'],
+      js: ['task-timeline.js', 'task-history.js'],
       check: function () { return !!root.LyraTaskTimeline; },
     },
     'task-gantt': {
@@ -148,7 +150,7 @@
     },
     'senate': {
       css: [],
-      js: ['senate.js'],
+      js: ['senate-panel.js', 'senate.js'],
       check: function () { return !!root.LyraSenate; },
     },
     'roster-reorder': {

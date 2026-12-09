@@ -689,7 +689,8 @@
       await wait(900);
       const now = q('select[data-focus^="model-"]', ctl(id));
       ok(now.value === 'model-c', 'the unsaved choice survives the refresh');
-      ok(now !== before && document.activeElement === menu && q('.select-menu') === menu, 'open across refresh');
+      // Task #246: the row is reconciled in place, so the select may be the same node; either way the menu stays open.
+      ok(document.activeElement === menu && q('.select-menu') === menu, 'open across refresh');
       ok(document.getElementById(menu.getAttribute('aria-activedescendant')).textContent === 'Model A', 'active row survives');
       key(menu, 'Escape');
       ok(document.activeElement === now.parentElement.querySelector('.select-trigger'), 'and keeps trigger focus');
