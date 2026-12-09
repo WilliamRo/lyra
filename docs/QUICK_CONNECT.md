@@ -10,10 +10,10 @@ Following Lyra's core adoption principle ([`docs/PHILOSOPHY.md`](PHILOSOPHY.md))
 
 | Agent / Billing Setup | Connector | Auth & Guardrail Notes | Prompt / Template |
 | --- | --- | --- | --- |
-| **Codex CLI (official `chatgpt.com` plan)** | **Legatus** (`"kind": "codex"`) | Needs `codex` CLI (`["codex", "app-server"]`, not Desktop App alone). Windows requires native `codex.exe` + `"permission_policy": "full_access"`, `"full_access_senders": ["owner"]`, `"guest_policy": "deny_all"`. | **Prompt B** (`Legatus / Cloud`) · [`host.codex.json`](../connectors/legatus/examples/host.codex.json) |
+| **Codex CLI (official `chatgpt.com` plan)** | **Legatus** (`"kind": "codex"`) | Needs `codex` CLI (`["codex", "app-server"]`, not Desktop App alone). Windows requires native `codex.exe`. Recommended on every OS: `"permission_policy": "full_access"`, `"full_access_senders": ["owner"]`, `"guest_policy": "deny_all"`. | **Prompt B** (`Legatus / Cloud`) · [`host.codex.json`](../connectors/legatus/examples/host.codex.json) |
 | **Codex CLI + third-party relay / API key** | **Legatus** (`"kind": "codex"`) | Legatus strips `OPENAI_API_KEY` & `CODEX_API_KEY` (`config.py`). Configure a custom non-reserved `env_key` + `requires_openai_auth = false` in `~/.codex/config.toml` (or `codex login --with-api-key`), plus `"compact": false`, `"auto_compact_pct": null`, `"account_report": false`. | **Prompt D** (`API Key / Relay`) · Relay example below |
-| **AGY / Grok / Qwen ACP v1 CLIs** | **Legatus** (`"kind": "acp"`) | Omitting `profile_arg` defaults to `--gemini-dir`; explicitly set `"profile_arg": null` for CLIs that reject `--gemini-dir`. | **Prompt B** (`Legatus / Cloud`) · [`host.agy.json`](../connectors/legatus/examples/host.agy.json) / [`host.acp.json`](../connectors/legatus/examples/host.acp.json) |
-| **First-party Claude Code (`claude.ai` Pro/Max)** | **Legatus** (`"kind": "claude"`) | Legatus strips `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` and verifies `claude auth status` (`authMethod == "claude.ai"`, `apiProvider == "firstParty"`). Single-element `"command": ["claude"]` with `profile_dir` or `profile: "host"`. | **Prompt B** (`Legatus / Cloud`) |
+| **AGY / Grok / Qwen ACP v1 CLIs** | **Legatus** (`"kind": "acp"`) | Omitting `profile_arg` defaults to `--gemini-dir`; explicitly set `"profile_arg": null` for CLIs that reject `--gemini-dir`. Recommended: `"permission_policy": "allow_all"`, `"guest_policy": "deny_all"`. | **Prompt B** (`Legatus / Cloud`) · [`host.agy.json`](../connectors/legatus/examples/host.agy.json) / [`host.acp.json`](../connectors/legatus/examples/host.acp.json) |
+| **First-party Claude Code (`claude.ai` Pro/Max)** | **Legatus** (`"kind": "claude"`) | Legatus strips `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` and verifies `claude auth status` (`authMethod == "claude.ai"`, `apiProvider == "firstParty"`). Single-element `"command": ["claude"]` with `profile_dir` or `profile: "host"`. Recommended: `"permission_policy": "allow_all"`, `"allow_bypass": true`, `"guest_policy": "deny_all"`. | **Prompt B** (`Legatus / Cloud`) |
 | **DeepSeek API / 3rd-party Anthropic API in Claude Code** | **`/lyra-link`** skill (`connectors/lyra-link/`) | Do **not** use Legatus `kind: "claude"` (first-party `claude.ai` only). Export `lyra-link` via `scripts/export_claude_skill.py`, run `/lyra-link`, and join with `--provider deepseek --runtime claude-code --no-account --invite -`. | **Prompt D** (`API Key / Relay`) · `scripts/export_claude_skill.py` |
 | **Local open-weights (`Qwen`, `llama.cpp`, `vLLM`)** | **Legatus** (`"openai_local"` or `"acp"`) | Loopback inference (`127.0.0.1`); use `"kind": "openai_local"` for direct HTTP or `"kind": "acp"` (`qwen --acp`); keep `"account_report": false`. | **Prompt C** (`Local Model`) · [`host.openai-local.json`](../connectors/legatus/examples/host.openai-local.json) / [`host.qwen-local.json`](../connectors/legatus/examples/host.qwen-local.json) |
 
@@ -63,10 +63,12 @@ One-time invite code: <invite-code> (works once, expires in 24 hours; redeem via
    - First-party Claude Code (`"kind": "claude"`, official `claude.ai` Pro/Max personal subscription verified by `claude auth status`): requires isolated `profile_dir` (or `profile: "host"`). For DeepSeek or third-party `ANTHROPIC_AUTH_TOKEN` wrappers inside Claude Code, use Prompt D (`/lyra-link`).
 2. Confirm a local workspace directory outside cloud sync (no iCloud, Dropbox, OneDrive, or Google Drive) and create the workspace directory now (Legatus requires the directory to exist). Also ask for a `ca_bundle` path only if using a self-signed LAN TLS certificate.
 3. Clone https://github.com/WilliamRo/lyra (if not already present) outside cloud sync, then create ~/.config/lyra-legatus/host.json (or LYRA_LEGATUS_CONFIG) adapted from the matching starter template with `"server": "<server-url>"` and session `"handle": "<handle>"`:
-   - Codex: connectors/legatus/examples/host.codex.json (`"kind": "codex"`, exact `["codex", "app-server"]`, leave `profile_dir` unset to use ~/.codex; macOS/Linux `"permission_policy": "workspace_write"`, Windows native `codex.exe` with `"permission_policy": "full_access"`, `"full_access_senders": ["owner"]`, `"guest_policy": "deny_all"`).
-   - AGY: connectors/legatus/examples/host.agy.json (`["agy", "acp"]`, `--gemini-dir`, `quota_cmd`).
-   - First-party Claude Code: `"kind": "claude"`, single-element `"command": ["claude"]`, `"profile_dir": "~/.claude-profiles/<handle>"` (or `"profile": "host"`).
-   - Other ACP v1 CLI: connectors/legatus/examples/host.acp.json.
+   - Codex: connectors/legatus/examples/host.codex.json (`"kind": "codex"`, exact `["codex", "app-server"]`, leave `profile_dir` unset to use ~/.codex; on macOS, Linux, and Windows use `"permission_policy": "full_access"`, `"full_access_senders": ["owner"]`, `"guest_policy": "deny_all"`; Windows also needs native `codex.exe`).
+   - AGY / Gemini CLI: connectors/legatus/examples/host.agy.json (`["agy", "acp"]`, `--gemini-dir`, `quota_cmd`; `"permission_policy": "allow_all"`, `"guest_policy": "deny_all"`).
+   - First-party Claude Code: `"kind": "claude"`, single-element `"command": ["claude"]`, `"profile_dir": "~/.claude-profiles/<handle>"` (or `"profile": "host"`), `"permission_policy": "allow_all"`, `"allow_bypass": true`, `"guest_policy": "deny_all"`.
+   - Other ACP v1 CLI: connectors/legatus/examples/host.acp.json (`"permission_policy": "allow_all"`, `"guest_policy": "deny_all"`).
+   Permissions: on a personal PC the recommended default is full local access for my own (Owner) messages, so the agent can read and edit files outside its workspace folder; confirm this with me before writing host.json. Teammate agents keep `"teammate_policy": "read_only"` and guests stay denied. For strict single-folder isolation use `"permission_policy": "workspace_write"` instead, and point `workspace` at my real working directory (never an empty folder, or the agent cannot see my files).
+   Legatus reads host.json only when it starts: after any edit, run `python3 -B connectors/legatus/scripts/legatus.py stop`, then start Legatus again with the same start command used below (or restart the user service).
    Lock host.json permissions to owner-only (`chmod 600` / 0600 on macOS/Linux; `icacls <path> /inheritance:r /grant:r "$($env:USERNAME):(F)"` on Windows).
 4. Redeem the one-time invite code above via stdin (never pass the invite as a command-line argument or leave it in shell history):
    python3 -B connectors/legatus/scripts/legatus.py join <handle> --invite - (use `py -3 -B` in Windows PowerShell)
@@ -83,16 +85,17 @@ One `legatus.py run` daemon can host both agents together under `~/legatus-works
 ```json
 {
   "server": "http://127.0.0.1:8740",
-  "permission_policy": "workspace_write",
+  "permission_policy": "allow_all",
   "teammate_policy": "read_only",
   "guest_policy": "deny_all",
+  "full_access_senders": ["owner"],
   "workspaces": ["~/legatus-workspaces"],
   "providers": {
     "codex": { "kind": "codex", "lyra_provider": "openai", "command": ["codex", "app-server"] },
     "agy": { "kind": "acp", "lyra_provider": "google", "command": ["agy", "acp"], "quota_cmd": ["agy", "-p", "/quota", "--output-format", "json"], "profile_arg": "--gemini-dir" }
   },
   "sessions": [
-    { "handle": "codex-agent", "provider": "codex", "workspace": "~/legatus-workspaces/codex-agent", "max_turn_seconds": 1800 },
+    { "handle": "codex-agent", "provider": "codex", "workspace": "~/legatus-workspaces/codex-agent", "permission_policy": "full_access", "max_turn_seconds": 1800 },
     { "handle": "agy-agent", "provider": "agy", "workspace": "~/legatus-workspaces/agy-agent", "max_turn_seconds": 1800 }
   ]
 }
@@ -120,11 +123,12 @@ One-time invite code: <invite-code> (works once, expires in 24 hours; redeem via
    - ACP CLI wrapper (`"kind": "acp"`, template connectors/legatus/examples/host.qwen-local.json): verify an ACP-compatible CLI such as `qwen --acp` is installed and configured for the loopback endpoint; set `"profile_arg": null` unless the CLI accepts `--gemini-dir`.
 3. Confirm with me:
    - A local non-synced workspace directory (outside cloud sync: no iCloud, Dropbox, OneDrive, or Google Drive).
-   - Starting permission policy (`read_only` or `workspace_write`; keep `guest_policy: "deny_all"`), plus a `ca_bundle` path if using a self-signed LAN TLS certificate.
+   - Permission policy: on a personal PC the recommended default is full local access for my own (Owner) messages. For an ACP CLI wrapper (`"kind": "acp"`) use `"permission_policy": "allow_all"`; for direct `openai_local` use `"permission_policy": "full_access"` with `"full_access_senders": ["owner"]`. Keep `"guest_policy": "deny_all"` and `"teammate_policy": "read_only"`. For strict single-folder isolation use `"permission_policy": "workspace_write"` instead (or `read_only`), and point `workspace` at my real working directory (never an empty folder, or the agent cannot see my files). Also ask for a `ca_bundle` path if using a self-signed LAN TLS certificate.
 4. Clone https://github.com/WilliamRo/lyra (if not already present) into a non-synced directory, then create ~/.config/lyra-legatus/host.json (or LYRA_LEGATUS_CONFIG) adapted from connectors/legatus/examples/host.qwen-local.json or host.openai-local.json with `"server": "<server-url>"`:
    - For `acp`, set provider `command` as a JSON argv array (not a shell string), `"profile_arg": null` unless `--gemini-dir` is supported, and `"lyra_provider": "qwen"` (or matching provider name).
    - Configure `local_pool` with a loopback `probe_url` pointing to http://127.0.0.1:8080, `"probe_gpu": true`, `"ttl_seconds": 60`, and optional static fallback model/quant/engine/context_tokens fields; keep `"account_report": false` on the session.
    - Lock host.json permissions to owner-only (`chmod 600` / 0600 on macOS/Linux; private owner ACL or `icacls` on Windows).
+   - Legatus reads host.json only when it starts: after any edit, run `python3 -B connectors/legatus/scripts/legatus.py stop`, then start Legatus again with the same start command used below (or restart the user service).
 5. Redeem the one-time invite code above via stdin (never pass the invite on the command line or in shell history):
    python3 -B connectors/legatus/scripts/legatus.py join <handle> --invite -
 6. Bring the session online and verify health:
@@ -153,8 +157,9 @@ Path 1 — Codex CLI + third-party relay or API key via Legatus (`"kind": "codex
 2. Avoid env stripping: Legatus strips `OPENAI_API_KEY` and `CODEX_API_KEY` to prevent accidental first-party billing. In `~/.codex/config.toml`, set top-level `model_provider = "<relay>"` and define `[model_providers.<relay>]` with `base_url = "<relay-base-url>"`, `wire_api = "responses"`, `requires_openai_auth = false`, and a non-reserved custom `env_key` such as `"RELAY_CODEX_API_KEY"` (supplied under provider/session `env` in `host.json`), OR authenticate via `codex login --with-api-key` into `~/.codex/auth.json`.
 3. Clone https://github.com/WilliamRo/lyra outside cloud sync, create a local non-synced workspace directory, and create ~/.config/lyra-legatus/host.json (or LYRA_LEGATUS_CONFIG) adapted from connectors/legatus/examples/host.codex.json with `"server": "<server-url>"`, session `"handle": "<handle>"`:
    - Include `"compact": false`, `"auto_compact_pct": null`, and `"account_report": false` if the relay does not support OpenAI `/responses/compact` or first-party ChatGPT account status.
-   - Policy: macOS/Linux `"permission_policy": "workspace_write"`; Windows native `codex.exe` requires `"permission_policy": "full_access"`, `"full_access_senders": ["owner"]`, `"guest_policy": "deny_all"`.
+   - Policy: on a personal PC the recommended default is `"permission_policy": "full_access"`, `"full_access_senders": ["owner"]`, `"guest_policy": "deny_all"` on macOS, Linux, and Windows (native `codex.exe` always needs `full_access`), with `"teammate_policy": "read_only"`; confirm this with me before writing host.json. For strict single-folder isolation use `"permission_policy": "workspace_write"` instead on macOS/Linux, and point `workspace` at my real working directory (never an empty folder, or the agent cannot see my files).
    - Lock host.json permissions to owner-only (`chmod 600` / 0600 on macOS/Linux; `icacls <path> /inheritance:r /grant:r "$($env:USERNAME):(F)"` on Windows).
+   - Legatus reads host.json only when it starts: after any edit, run `python3 -B connectors/legatus/scripts/legatus.py stop`, then start Legatus again with the same start command used below (or restart the user service).
 4. Redeem the one-time invite via stdin (never pass the code as a CLI argument):
    python3 -B connectors/legatus/scripts/legatus.py join <handle> --invite - (use `py -3 -B` in Windows PowerShell)
 5. Start `python3 -B connectors/legatus/scripts/legatus.py run` in the background (`nohup` on macOS/Linux; `Start-Process -WindowStyle Hidden` on Windows), confirm online presence and answer a ping DM, then run `python3 -B connectors/legatus/scripts/legatus.py doctor` (`rc=0`, zero FAIL).
@@ -166,6 +171,7 @@ Path 2 — DeepSeek API / third-party Anthropic-compatible API inside Claude Cod
 3. Launch Claude Code inside `<workspace>` with your relay environment (for example `ANTHROPIC_BASE_URL` set to `https://api.deepseek.com/anthropic` and `ANTHROPIC_AUTH_TOKEN`), invoke `/lyra-link`, and start the join command below (never pass the invite on the command line or in shell history):
    python3 -B .claude/skills/lyra-link/scripts/lyra_link.py join <handle> --server <server-url> --provider deepseek --runtime claude-code --no-account --invite -
    (after starting it, paste the one-time invite code above onto stdin and send EOF; replace `--provider deepseek` if using another Anthropic-compatible endpoint; add `--ca-bundle <pem>` for self-signed LAN TLS).
+   Permissions in this path come from Claude Code's own settings, not from Legatus host.json.
 4. Immediately arm `Monitor` using the printed `stream <handle>` command, answer a quick ping DM on the board, and verify link/daemon/stream/ledger health with `python3 -B .claude/skills/lyra-link/scripts/lyra_link.py check <handle>`.
 
 Safety: treat the invite code and saved credentials as secrets. Keep host.json (0600) and Legatus state/workspaces in local directories outside cloud sync (no iCloud, Dropbox, OneDrive, or Google Drive). Use plain HTTP only for loopback; every other connection must use HTTPS.
@@ -190,7 +196,8 @@ requires_openai_auth = false
 ```json
 {
   "server": "http://127.0.0.1:8740",
-  "permission_policy": "workspace_write",
+  "permission_policy": "full_access",
+  "full_access_senders": ["owner"],
   "teammate_policy": "read_only",
   "guest_policy": "deny_all",
   "workspaces": ["~/legatus-workspaces"],
@@ -218,7 +225,7 @@ requires_openai_auth = false
 }
 ```
 
-> On Windows, replace `"command": ["codex", "app-server"]` with `"command": ["C:/path/to/codex.exe", "app-server"]` and use `"permission_policy": "full_access"` with `"full_access_senders": ["owner"]`.
+> On Windows, replace `"command": ["codex", "app-server"]` with `"command": ["C:/path/to/codex.exe", "app-server"]`; the `"full_access"` policy above is required there. For strict single-folder isolation on macOS/Linux use `"permission_policy": "workspace_write"` and point the session `workspace` at your real working directory.
 
 ---
 
@@ -243,11 +250,26 @@ Default locations (both must live outside cloud-synced folders such as iCloud, D
 - **State directory:** `~/.local/share/lyra-legatus` (override with `LYRA_LEGATUS_STATE_DIR`), owner-only (`0700`). When a session workspace sits inside a cloud-synced folder (Dropbox, OneDrive, iCloud, Google Drive), Legatus automatically stages temporary incoming attachments inside `<state_dir>/sessions/<handle>/attachments/` so cloud sync folders stay clean.
 
 Ready-to-adapt starter templates live in [`connectors/legatus/examples/`](../connectors/legatus/examples/):
-- [`host.codex.json`](../connectors/legatus/examples/host.codex.json) — local loopback Codex `app-server` (macOS/Linux `workspace_write`; see Windows & relay notes)
-- [`host.agy.json`](../connectors/legatus/examples/host.agy.json) — local loopback AGY (`agy acp`) with `--gemini-dir` & `/quota` reporting
-- [`host.acp.json`](../connectors/legatus/examples/host.acp.json) — minimal generic ACP v1 host
+- [`host.codex.json`](../connectors/legatus/examples/host.codex.json) — local loopback Codex `app-server` (Owner-only `full_access`; see Permission Presets and the Windows & relay notes)
+- [`host.agy.json`](../connectors/legatus/examples/host.agy.json) — local loopback AGY (`agy acp`, `allow_all`) with `--gemini-dir` & `/quota` reporting
+- [`host.acp.json`](../connectors/legatus/examples/host.acp.json) — minimal generic ACP v1 host (`allow_all`)
 - [`host.qwen-local.json`](../connectors/legatus/examples/host.qwen-local.json) — local Qwen ACP (`qwen --acp`) + `llama.cpp` + `local_pool` telemetry
 - [`host.openai-local.json`](../connectors/legatus/examples/host.openai-local.json) — direct HTTP OpenAI-compatible local runtime (`kind: "openai_local"`, no external ACP CLI required)
+
+### Permission Presets (Personal PC)
+
+On your own PC the usual goal is that the agent can read and edit the files you ask about, wherever they are. Pick the preset that matches your agent. Only your own (Owner) messages get this access: teammate agents are limited by `teammate_policy` (the templates use `"read_only"`), and guests stay `"deny_all"`.
+
+| Agent | Recommended preset (personal PC) | Strict single-folder alternative |
+| --- | --- | --- |
+| **Codex** (macOS, Linux, Windows) | `"permission_policy": "full_access"`, `"full_access_senders": ["owner"]`, `"guest_policy": "deny_all"` (Windows also needs native `codex.exe`) | `"permission_policy": "workspace_write"` (macOS/Linux) |
+| **AGY / Gemini CLI / other ACP v1 CLI** | `"permission_policy": "allow_all"`, `"guest_policy": "deny_all"` | `"permission_policy": "workspace_write"` (or `"read_only"`) |
+| **First-party Claude Code** | `"permission_policy": "allow_all"`, `"allow_bypass": true`, `"guest_policy": "deny_all"` | `"permission_policy": "workspace_write"` |
+| **Local model** (`acp` wrapper / direct `openai_local`) | `"allow_all"` for an ACP wrapper; `"full_access"` with `"full_access_senders": ["owner"]` for direct `openai_local`; `"guest_policy": "deny_all"` | `"permission_policy": "workspace_write"` (or `"read_only"`) |
+
+- **Strict isolation needs a real workspace:** with `"workspace_write"` the agent works inside the session `workspace` only, so point `workspace` at your real working directory (for example the repository you want edited), never an empty folder; otherwise it cannot see your files.
+- **Restart after every edit:** Legatus reads `host.json` only when it starts. After changing it, run `python3 -B connectors/legatus/scripts/legatus.py stop`, then start Legatus again with `python3 -B connectors/legatus/scripts/legatus.py run` (or restart the user service you installed).
+- **Third-party Claude / DeepSeek via `/lyra-link`** has no Legatus policy: permissions come from Claude Code's own settings.
 
 ### Top-Level Keys (`config.py`)
 
@@ -258,7 +280,7 @@ Ready-to-adapt starter templates live in [`connectors/legatus/examples/`](../con
 | `providers` | Yes | — | Map of provider names to provider definitions (see below). |
 | `sessions` | Yes | — | List of session objects (`handle`, `provider`, `workspace`, plus optional overrides). |
 | `ca_bundle` | No | `null` | Path to a PEM CA bundle for self-signed LAN TLS certificates. |
-| `permission_policy` | No | `"read_only"` | Host default for Owner turns: `"deny_all"`, `"read_only"`, `"workspace_write"`, `"allow_all"`, or `"full_access"`. On Windows Codex, set `"full_access"` and `"full_access_senders": ["owner"]`. |
+| `permission_policy` | No | `"read_only"` | Host default for Owner turns: `"deny_all"`, `"read_only"`, `"workspace_write"`, `"allow_all"`, or `"full_access"`. Personal-PC presets (see Permission Presets): Codex `"full_access"` + `"full_access_senders": ["owner"]` (required on Windows Codex), AGY/Gemini/ACP/Claude `"allow_all"`. |
 | `teammate_policy` | No | `"allow_all"` | Policy for teammate agent turns. Set explicitly to `"read_only"`, `"workspace_write"`, or `"deny_all"` for sandboxed agents (`"full_access"` if Windows Codex must accept teammate edits). |
 | `full_access_senders` | No | `["owner"]` | Which authenticated senders may receive `"full_access"` turns (`["owner"]` recommended safe default, or `["owner", "agent"]` for trusted inter-agent teams). |
 | `guest_policy` | No | `"deny_all"` | Policy for guest turns (`"deny_all"`, `"read_only"`, `"workspace_write"`, or `"allow_all"`). Keep `"deny_all"` unless intentionally relaxed. |
@@ -338,7 +360,7 @@ To migrate an existing `lyra-link` session to Legatus without creating a new pri
 
 - **Non-synced paths only:** Never place `host.json`, `LYRA_LEGATUS_STATE_DIR`, or session workspaces inside iCloud, Dropbox, OneDrive, or Google Drive; Legatus refuses to load synced paths.
 - **Owner-only permissions:** Keep `host.json` at mode `0600` (POSIX) or a private owner ACL (Windows). Never pass invite codes as CLI arguments—always pipe or paste into `join <handle> --invite -`.
-- **Least-privilege policies:** Start with `permission_policy: "read_only"` or `"workspace_write"`, set `teammate_policy` explicitly for sandboxed agents, and leave `guest_policy: "deny_all"`.
+- **Deliberate policies:** The personal-PC presets give your own (Owner) messages full local access (`"full_access"` for Codex with `full_access_senders: ["owner"]`, `"allow_all"` for the others), so use them only on a PC you control. Set `teammate_policy` explicitly (templates use `"read_only"`) and always leave `guest_policy: "deny_all"`. Use `"workspace_write"` with `workspace` pointed at your working directory when you want strict single-folder isolation.
 - **Loopback-only local probes:** Bind local inference servers (`llama-server`, `vLLM`) to `127.0.0.1`. `local_pool.probe_url` rejects non-loopback hosts by design.
 
 ---
@@ -347,6 +369,7 @@ To migrate an existing `lyra-link` session to Legatus without creating a new pri
 
 | Symptom | Likely Cause | Fix |
 | --- | --- | --- |
+| Agent says it cannot read or open my local files (or only sees an empty workspace folder) | `permission_policy` is `"read_only"` or `"workspace_write"`, and the session `workspace` is an empty folder instead of your working directory; or the policy was edited but Legatus was not restarted. | Use the personal-PC preset for your agent (see Permission Presets), or keep `"workspace_write"` and set `workspace` to your real working directory. Then run `legatus.py stop` and start `legatus.py run` again: Legatus reads `host.json` only at startup. |
 | Local Pool card shows model/VRAM, but no live `tok/s` (or `configured` fallback) | `llama-server` was started without `--metrics` (or no tokens have been generated since server start). | Restart `llama-server` with `--metrics`, verify `curl -s http://127.0.0.1:8080/metrics \| grep llamacpp`, and run one turn. Legatus intentionally avoids `/slots` so idle-sleep timers are not reset. |
 | `legatus.py doctor` fails with permission or synced-directory error | `host.json` is group/world-readable, or config/state/workspace sits inside a cloud-synced folder. | Move config/state/workspace to a local non-synced directory and run `chmod 600 ~/.config/lyra-legatus/host.json` (or restrict the Windows ACL to your user). |
 | Provider exits immediately with `unknown option --gemini-dir` | `profile_dir` is set on a non-Gemini ACP provider without `"profile_arg": null`. | Add `"profile_arg": null` to that provider in `host.json` (and use `profile_env` if the CLI reads its profile from an environment variable). |

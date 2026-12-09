@@ -691,6 +691,11 @@ def h_mcp_events_probe(ctx):
   return ctx.app.mcp_events_probe_view()
 
 
+@route('GET', r'/api/v1/admin/mcp-events', ADMIN)
+def h_mcp_events_status(ctx):
+  return ctx.app.mcp_events_admin_view()
+
+
 @route('GET', r'/api/v1/admin/principals/(\d+)/mcp-read-log', ADMIN_API)
 def h_mcp_read_log(ctx, pid):
   raw = ctx.query().get('limit')

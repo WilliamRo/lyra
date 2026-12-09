@@ -89,11 +89,13 @@ class OnboardingDriftTests(unittest.TestCase):
       'host.codex.json', 'host.agy.json', 'host.acp.json',
       'codex.exe', 'icacls', 'full_access', 'full_access_senders',
       'claude.ai', 'OPENAI_API_KEY', 'env_key', 'requires_openai_auth = false',
+      'allow_all', 'allow_bypass', 'workspace_write', 'reads host.json only when it starts',
       '--invite -', 'doctor', 'run',
     ):
       self.assertIn(token, prompts['legatus'])
       self.assertIn(token, quick_connect)
-    for token in ('host.qwen-local.json', 'host.openai-local.json', 'openai_local', '--metrics', 'local_pool', 'probe_url'):
+    for token in ('host.qwen-local.json', 'host.openai-local.json', 'openai_local', '--metrics', 'local_pool', 'probe_url',
+                  'allow_all', 'full_access', 'workspace_write', 'reads host.json only when it starts'):
       self.assertIn(token, prompts['local'])
       self.assertIn(token, quick_connect)
     for token in (
@@ -107,6 +109,7 @@ class OnboardingDriftTests(unittest.TestCase):
       'python3 -B .claude/skills/lyra-link/scripts/lyra_link.py join deepseek-agent --server http://127.0.0.1:8740 --provider deepseek --runtime claude-code --no-account --invite -',
       'stream deepseek-agent', 'check deepseek-agent', 'Monitor',
       'legatus.py join deepseek-agent --invite -', 'doctor', 'run',
+      'workspace_write', 'reads host.json only when it starts', "Claude Code's own settings",
     ):
       self.assertIn(token, prompts['relay'])
     self.assertEqual(prompts['legatus'].count('INV1'), 1)
@@ -121,6 +124,7 @@ class OnboardingDriftTests(unittest.TestCase):
       '--provider deepseek --runtime claude-code --no-account --invite -',
       'requires_openai_auth = false', '"compact": false', '"auto_compact_pct": null', '"account_report": false',
       'codex login --with-api-key',
+      'Permission Presets', 'cannot read or open my local files', 'allow_bypass',
     ):
       self.assertIn(token, quick_connect)
 

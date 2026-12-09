@@ -1533,7 +1533,7 @@ class McpPhase1Tests(unittest.TestCase):
   def test_v28_to_v29_migration_and_backup_allowlist(self):
     for tbl in ('oauth_clients', 'oauth_pending_authorizations', 'oauth_auth_codes', 'oauth_refresh_tokens'):
       self.assertIn(tbl, backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 33)
+    self.assertEqual(SCHEMA_VERSION, 34)
 
     data_dir = Path(tmpdir())
     self.addCleanup(shutil.rmtree, data_dir, True)

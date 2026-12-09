@@ -740,3 +740,50 @@ CREATE TABLE IF NOT EXISTS mcp_read_all_audit (
   last_at REAL NOT NULL,
   PRIMARY KEY (principal_id, conversation_id, hour, tool)
 );
+
+-- MCP Events v34 begin
+-- Task #251 (v34): MCP Events subscriptions and their signed-webhook outbox. Signing secrets are stored sealed
+-- (secret_box), never in clear; an inactive subscription keeps no secret.
+CREATE TABLE IF NOT EXISTS mcp_event_subscriptions (
+  id TEXT PRIMARY KEY,
+  principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  event_name TEXT NOT NULL,
+  conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  arguments TEXT NOT NULL,
+  callback_url TEXT NOT NULL,
+  secret_box TEXT NOT NULL DEFAULT '',
+  prev_secret_box TEXT,
+  prev_secret_until REAL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'inactive')),
+  inactive_reason TEXT,
+  created_at REAL NOT NULL,
+  refreshed_at REAL NOT NULL,
+  expires_at REAL NOT NULL,
+  verified_at REAL,
+  last_success_at REAL,
+  last_failure_at REAL,
+  failed_events INTEGER NOT NULL DEFAULT 0,
+  generation INTEGER NOT NULL DEFAULT 1       -- bumped when a subscription switches off, comes back or changes secret
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_event_subs_conv ON mcp_event_subscriptions(conversation_id, status);
+CREATE INDEX IF NOT EXISTS idx_mcp_event_subs_principal ON mcp_event_subscriptions(principal_id, status);
+CREATE TABLE IF NOT EXISTS mcp_event_outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id TEXT NOT NULL UNIQUE,
+  subscription_id TEXT NOT NULL REFERENCES mcp_event_subscriptions(id) ON DELETE CASCADE,
+  message_id INTEGER NOT NULL,
+  conversation_id INTEGER NOT NULL,
+  occurred_at REAL NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'delivered', 'failed', 'dropped')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at REAL NOT NULL,
+  leased_until REAL,
+  lease_token TEXT,
+  last_status INTEGER,
+  last_error TEXT,
+  created_at REAL NOT NULL,
+  completed_at REAL,
+  UNIQUE (subscription_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_event_outbox_due ON mcp_event_outbox(state, next_attempt_at);
+-- MCP Events v34 end

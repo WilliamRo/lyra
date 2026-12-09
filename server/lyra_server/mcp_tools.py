@@ -32,19 +32,23 @@ _ME_PRESENCE_KEYS = (
 class JsonRpcError(Exception):
   """JSON-RPC 2.0 protocol error."""
 
-  def __init__(self, http_status, code, message, rpc_id=None, headers=None):
+  def __init__(self, http_status, code, message, rpc_id=None, headers=None, data=None):
     super().__init__(message)
     self.http_status = http_status
     self.code = code
     self.message = message
     self.rpc_id = rpc_id
     self.headers = dict(headers or {})
+    self.data = data
 
   def payload(self):
+    err = {'code': self.code, 'message': self.message}
+    if self.data is not None:
+      err['data'] = self.data
     return {
       'jsonrpc': '2.0',
       'id': self.rpc_id,
-      'error': {'code': self.code, 'message': self.message},
+      'error': err,
     }
 
 

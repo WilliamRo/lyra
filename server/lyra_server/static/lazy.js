@@ -16,7 +16,7 @@
     "brand.js": "a07e9e19",
     "comments.css": "29ef6d4f",
     "comments.js": "3144fd71",
-    "connect-prompt.js": "59985c98",
+    "connect-prompt.js": "3ce256a5",
     "favicon.svg": "8fdc0856",
     "favorites.js": "a8656b02",
     "guest-admin.js": "d8b0e8d3",

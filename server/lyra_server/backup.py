@@ -27,7 +27,8 @@ TABLES = ('users', 'principals', 'credentials', 'invites', 'pools', 'presence', 
           'question_withdrawals', 'comment_threads', 'pinned_messages',
           'oauth_clients', 'oauth_pending_authorizations', 'oauth_auth_codes', 'oauth_refresh_tokens',
           'agent_steer', 'owner_work_detail', 'owner_prefs',
-          'policy_hooks', 'policy_hook_audit', 'policy_wait_dismissals', 'mcp_read_all_audit')
+          'policy_hooks', 'policy_hook_audit', 'policy_wait_dismissals', 'mcp_read_all_audit',
+          'mcp_event_subscriptions', 'mcp_event_outbox')
 
 
 def row_counts(path):

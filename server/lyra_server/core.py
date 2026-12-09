@@ -15,6 +15,7 @@ from .events import ApiError, EventLog
 from .favorites import FavoritesMixin
 from .guests import GuestsMixin
 from .mcp import McpMixin
+from .mcp_events import McpEventsMixin
 from .messaging import MessagingMixin
 from .registry import RegistryMixin, ROLE_TIERS
 from .projects import ProjectsMixin
@@ -32,7 +33,7 @@ log = logging.getLogger('lyra')
 
 
 class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin, DiaryMixin, AccountsMixin, GuestsMixin,
-           RegistryMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin):
+           RegistryMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
   def __init__(self, settings, clock=time.time):
@@ -46,6 +47,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Questions
     self._init_registry()
     self._init_questions()
     self._init_mcp()
+    self._init_mcp_events()
     self._sync_servers_file()
     self._started_at = self.now()
     self._stop = threading.Event()
@@ -64,6 +66,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Questions
       self.prune_sessions(c, now)
       self.sweep_orphan_attachments(c, now)
       self.sweep_oauth(c, now)
+      self.sweep_mcp_events(c, now)
     if went_offline or expired or reaped_progress or derived_changed:
       self.events.notify()
     # i. Lapsed leases become claimable again; wake long-pollers to retry.
@@ -80,9 +83,11 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Questions
           log.exception('sweep failed')
     self._sweeper = threading.Thread(target=loop, name='lyra-sweeper', daemon=True)
     self._sweeper.start()
+    self.start_mcp_events_workers()
 
   def stop(self):
     self._stop.set()
+    self.stop_mcp_events_workers()
     self.events.close()
     self.delivery_cv_notify()
     self._notify_control_waiters()

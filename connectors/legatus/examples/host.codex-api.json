@@ -1,6 +1,9 @@
 {
   "server": "http://127.0.0.1:8740",
-  "permission_policy": "workspace_write",
+  "permission_policy": "full_access",
+  "full_access_senders": [
+    "owner"
+  ],
   "teammate_policy": "read_only",
   "guest_policy": "deny_all",
   "workspaces": [

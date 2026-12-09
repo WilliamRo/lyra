@@ -1,6 +1,5 @@
-"""MCP Events probe: advertise the capability and one event, record what a client sends to events/subscribe
-(only constants, protocol field names and bounded numbers kept: no secret, callback path, host or other string), and refuse to pretend
-it subscribed."""
+"""MCP Events capture log: record what a client sends to the events methods (only constants, protocol field names
+and bounded numbers kept: no secret, callback path, host or other string), whatever the real handler then answers."""
 import base64
 import json
 import sys
@@ -56,11 +55,11 @@ class McpEventsProbeTests(unittest.TestCase):
     self.assertEqual(sorted(ev['payloadSchema']['properties']), ['conversation_id', 'message_id'])
     self.assertNotIn('body', json.dumps(ev['payloadSchema']))        # ids only, never message text
 
-  def test_subscribe_is_recorded_without_the_secret_and_refused(self):
+  def test_subscribe_attempt_is_recorded_without_the_secret(self):
     res = self._call('events/subscribe', {
       'name': 'lyra.dm.received', 'arguments': {'conversation_id': 7},
       'delivery': {'mode': 'webhook', 'url': CALLBACK, 'secret': SECRET}, 'cursor': None})
-    self.assertEqual(res['error']['code'], -32000)
+    self.assertEqual(res['error']['code'], -32602)           # conversation 7 is not this seat's chat: refused, recorded
     self.assertNotIn('result', res)
     st, view = self._json_req(self.base, 'GET', '/api/v1/admin/mcp-events-probe',
                               headers={'Origin': PUBLIC_URL}, jar=self.jar)[::2]
@@ -198,7 +197,9 @@ class McpEventsProbeTests(unittest.TestCase):
     self.assertNotIn('plain-secret-value', json.dumps(view))
 
   def test_unsubscribe_is_idempotent_and_the_log_is_owner_only_and_bounded(self):
-    self.assertEqual(self._call('events/unsubscribe', {'name': 'lyra.dm.received'})['result'], {})
+    self.assertEqual(self._call('events/unsubscribe', {
+      'name': 'lyra.dm.received', 'arguments': {'conversation_id': 7},
+      'delivery': {'mode': 'webhook', 'url': CALLBACK}})['result'], {})
     for i in range(60):
       self._call('events/list', rpc_id=100 + i)
     self.assertEqual(len(self.app.mcp_events_probe_view()['captures']), 50)

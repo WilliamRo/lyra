@@ -1,6 +1,6 @@
 {
   "server": "https://lyra.example",
-  "permission_policy": "workspace_write",
+  "permission_policy": "allow_all",
   "teammate_policy": "read_only",
   "guest_policy": "deny_all",
   "workspaces": [

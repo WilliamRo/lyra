@@ -14,7 +14,7 @@ import threading
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 33
+SCHEMA_VERSION = 34
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
   'ON pools(provider, account_key) WHERE account_key IS NOT NULL'
@@ -718,6 +718,10 @@ COMMIT;""")
           c.execute(TASK242_V33_TABLE)
           c.execute("UPDATE meta SET value='33' WHERE key='schema_version'")
         v = 33
+      if v == 33:
+        ddl = _schema_sql().split('-- MCP Events v34 begin', 1)[1].split('-- MCP Events v34 end', 1)[0]
+        self.conn.executescript('BEGIN IMMEDIATE;' + ddl + "UPDATE meta SET value='34' WHERE key='schema_version'; COMMIT;")
+        v = 34
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(

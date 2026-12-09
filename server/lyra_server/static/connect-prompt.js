@@ -26,6 +26,10 @@
 
   function str(v) { return typeof v === 'string' ? v.trim() : ''; }
 
+  // Permission wording shared by every Legatus prompt. Mirrors docs/QUICK_CONNECT.md ("Permission presets").
+  var RESTART_NOTE = 'Legatus reads host.json only when it starts: after any edit, run `python3 -B connectors/legatus/scripts/legatus.py stop`, then start Legatus again with the same start command used below (or restart the user service).';
+  var STRICT_NOTE = 'For strict single-folder isolation use `"permission_policy": "workspace_write"` instead, and point `workspace` at my real working directory (never an empty folder, or the agent cannot see my files).';
+
   function serverUrlOf(opts) {
     var url = str(opts.serverUrl);
     if (url) return url;
@@ -61,11 +65,12 @@
       lines.push('   - ACP CLI wrapper (`"kind": "acp"`, template connectors/legatus/examples/host.qwen-local.json): verify an ACP-compatible CLI such as `qwen --acp` is installed and configured for the loopback endpoint; set `"profile_arg": null` unless the CLI accepts `--gemini-dir`.');
       lines.push('3. Confirm with me:');
       lines.push('   - A local non-synced workspace directory (outside cloud sync: no iCloud, Dropbox, OneDrive, or Google Drive).');
-      lines.push('   - Starting permission policy (`read_only` or `workspace_write`; keep `guest_policy: "deny_all"`), plus a `ca_bundle` path if using a self-signed LAN TLS certificate.');
+      lines.push('   - Permission policy: on a personal PC the recommended default is full local access for my own (Owner) messages. For an ACP CLI wrapper (`"kind": "acp"`) use `"permission_policy": "allow_all"`; for direct `openai_local` use `"permission_policy": "full_access"` with `"full_access_senders": ["owner"]`. Keep `"guest_policy": "deny_all"` and `"teammate_policy": "read_only"`. ' + STRICT_NOTE.replace('instead, and', 'instead (or `read_only`), and') + ' Also ask for a `ca_bundle` path if using a self-signed LAN TLS certificate.');
       lines.push('4. Clone github.com/WilliamRo/lyra (if not already present) into a non-synced directory, then create ~/.config/lyra-legatus/host.json (or LYRA_LEGATUS_CONFIG) adapted from connectors/legatus/examples/host.qwen-local.json or host.openai-local.json with `"server": "' + server + '"`:');
       lines.push('   - For `acp`, set provider `command` as a JSON argv array (not a shell string), `"profile_arg": null` unless `--gemini-dir` is supported, and `"lyra_provider": "qwen"` (or matching provider name).');
       lines.push('   - Configure `local_pool` with a loopback `probe_url` pointing to 127.0.0.1:8080, `"probe_gpu": true`, `"ttl_seconds": 60`, and optional static fallback model/quant/engine/context_tokens fields; keep `"account_report": false` on the session.');
       lines.push('   - Lock host.json permissions to owner-only (`chmod 600` / 0600 on macOS/Linux; private owner ACL or `icacls` on Windows).');
+      lines.push('   - ' + RESTART_NOTE);
       lines.push('5. Redeem the one-time invite code above via stdin (never pass the invite on the command line or in shell history):');
       lines.push('   ' + joinCmd);
       lines.push('6. Bring the session online and verify health:');
@@ -84,8 +89,9 @@
       lines.push('2. Avoid env stripping: Legatus strips `OPENAI_API_KEY` and `CODEX_API_KEY` to prevent accidental first-party billing. In `~/.codex/config.toml`, set top-level `model_provider = "<relay>"` and define `[model_providers.<relay>]` with `base_url = "<relay-base-url>"`, `wire_api = "responses"`, `requires_openai_auth = false`, and a non-reserved custom `env_key` such as `"RELAY_CODEX_API_KEY"` (supplied under provider/session `env` in `host.json`), OR authenticate via `codex login --with-api-key` into `~/.codex/auth.json`.');
       lines.push('3. Clone github.com/WilliamRo/lyra outside cloud sync, create a local non-synced workspace directory, and create ~/.config/lyra-legatus/host.json (or LYRA_LEGATUS_CONFIG) adapted from connectors/legatus/examples/host.codex.json with `"server": "' + server + '"`, session `"handle": "' + handle + '"`:');
       lines.push('   - Include `"compact": false`, `"auto_compact_pct": null`, and `"account_report": false` if the relay does not support OpenAI `/responses/compact` or first-party ChatGPT account status.');
-      lines.push('   - Policy: macOS/Linux `"permission_policy": "workspace_write"`; Windows native `codex.exe` requires `"permission_policy": "full_access"`, `"full_access_senders": ["owner"]`, `"guest_policy": "deny_all"`.');
+      lines.push('   - Policy: on a personal PC the recommended default is `"permission_policy": "full_access"`, `"full_access_senders": ["owner"]`, `"guest_policy": "deny_all"` on macOS, Linux, and Windows (native `codex.exe` always needs `full_access`), with `"teammate_policy": "read_only"`; confirm this with me before writing host.json. ' + STRICT_NOTE.replace('instead, and', 'instead on macOS/Linux, and'));
       lines.push('   - Lock host.json permissions to owner-only (`chmod 600` / 0600 on macOS/Linux; `icacls <path> /inheritance:r /grant:r "$($env:USERNAME):(F)"` on Windows).');
+      lines.push('   - ' + RESTART_NOTE);
       lines.push('4. Redeem the one-time invite via stdin (never pass the code as a CLI argument):');
       lines.push('   ' + joinCmd + ' (use `py -3 -B` in Windows PowerShell)');
       lines.push('5. Start `python3 -B connectors/legatus/scripts/legatus.py run` in the background (`nohup` on macOS/Linux; `Start-Process -WindowStyle Hidden` on Windows), confirm online presence and answer a ping DM, then run `python3 -B connectors/legatus/scripts/legatus.py doctor` (`rc=0`, zero FAIL).');
@@ -97,6 +103,7 @@
       lines.push('3. Launch Claude Code inside `<workspace>` with your relay environment (for example `ANTHROPIC_BASE_URL` set to `https://api.deepseek.com/anthropic` and `ANTHROPIC_AUTH_TOKEN`), invoke `/lyra-link`, and start the join command below (never pass the invite on the command line or in shell history):');
       lines.push('   python3 -B .claude/skills/lyra-link/scripts/lyra_link.py join ' + handle + ' --server ' + server + ' --provider deepseek --runtime claude-code --no-account --invite -');
       lines.push('   (after starting it, paste the one-time invite code above onto stdin and send EOF; replace `--provider deepseek` if using another Anthropic-compatible endpoint; add `--ca-bundle <pem>` for self-signed LAN TLS).');
+      lines.push('   Permissions in this path come from Claude Code\'s own settings, not from Legatus host.json.');
       lines.push('4. Immediately arm `Monitor` using the printed `stream ' + handle + '` command, answer a quick ping DM on the board, and verify link/daemon/stream/ledger health with `python3 -B .claude/skills/lyra-link/scripts/lyra_link.py check ' + handle + '`.');
     } else {
       lines.push('Help me connect my Codex, AGY, first-party Claude Code, or other ACP v1 CLI agent to my Lyra board using Legatus (github.com/WilliamRo/lyra). Use commands appropriate for my operating system (bash/zsh on macOS/Linux, PowerShell on Windows), explain each step briefly, and ask before changing anything outside the Lyra workspace and Legatus config/state directories.');
@@ -111,10 +118,12 @@
       lines.push('   - First-party Claude Code (`"kind": "claude"`, official `claude.ai` Pro/Max personal subscription verified by `claude auth status`): requires isolated `profile_dir` (or `profile: "host"`). For DeepSeek or third-party `ANTHROPIC_AUTH_TOKEN` wrappers inside Claude Code, switch to the "API Key / Relay" tab (`/lyra-link`).');
       lines.push('2. Confirm a local workspace directory outside cloud sync (no iCloud, Dropbox, OneDrive, or Google Drive) and create the workspace directory now (Legatus requires the directory to exist). Also ask for a `ca_bundle` path only if using a self-signed LAN TLS certificate.');
       lines.push('3. Clone github.com/WilliamRo/lyra (if not already present) outside cloud sync, then create ~/.config/lyra-legatus/host.json (or LYRA_LEGATUS_CONFIG) adapted from the matching starter template with `"server": "' + server + '"` and session `"handle": "' + handle + '"`:');
-      lines.push('   - Codex: connectors/legatus/examples/host.codex.json (`"kind": "codex"`, exact `["codex", "app-server"]`, leave `profile_dir` unset to use ~/.codex; macOS/Linux `"permission_policy": "workspace_write"`, Windows native `codex.exe` with `"permission_policy": "full_access"`, `"full_access_senders": ["owner"]`, `"guest_policy": "deny_all"`).');
-      lines.push('   - AGY: connectors/legatus/examples/host.agy.json (`["agy", "acp"]`, `--gemini-dir`, `quota_cmd`).');
-      lines.push('   - First-party Claude Code: `"kind": "claude"`, single-element `"command": ["claude"]`, `"profile_dir": "~/.claude-profiles/<handle>"` (or `"profile": "host"`).');
-      lines.push('   - Other ACP v1 CLI: connectors/legatus/examples/host.acp.json.');
+      lines.push('   - Codex: connectors/legatus/examples/host.codex.json (`"kind": "codex"`, exact `["codex", "app-server"]`, leave `profile_dir` unset to use ~/.codex; on macOS, Linux, and Windows use `"permission_policy": "full_access"`, `"full_access_senders": ["owner"]`, `"guest_policy": "deny_all"`; Windows also needs native `codex.exe`).');
+      lines.push('   - AGY / Gemini CLI: connectors/legatus/examples/host.agy.json (`["agy", "acp"]`, `--gemini-dir`, `quota_cmd`; `"permission_policy": "allow_all"`, `"guest_policy": "deny_all"`).');
+      lines.push('   - First-party Claude Code: `"kind": "claude"`, single-element `"command": ["claude"]`, `"profile_dir": "~/.claude-profiles/<handle>"` (or `"profile": "host"`), `"permission_policy": "allow_all"`, `"allow_bypass": true`, `"guest_policy": "deny_all"`.');
+      lines.push('   - Other ACP v1 CLI: connectors/legatus/examples/host.acp.json (`"permission_policy": "allow_all"`, `"guest_policy": "deny_all"`).');
+      lines.push('   Permissions: on a personal PC the recommended default is full local access for my own (Owner) messages, so the agent can read and edit files outside its workspace folder; confirm this with me before writing host.json. Teammate agents keep `"teammate_policy": "read_only"` and guests stay denied. ' + STRICT_NOTE);
+      lines.push('   ' + RESTART_NOTE);
       lines.push('   Lock host.json permissions to owner-only (`chmod 600` / 0600 on macOS/Linux; `icacls <path> /inheritance:r /grant:r "$($env:USERNAME):(F)"` on Windows).');
       lines.push('4. Redeem the one-time invite code above via stdin (never pass the invite as a command-line argument or leave it in shell history):');
       lines.push('   ' + joinCmd + ' (use `py -3 -B` in Windows PowerShell)');

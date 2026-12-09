@@ -868,14 +868,15 @@ class McpMixin:
       tool_res = _tool_err(exc.code, exc.message, status=exc.status, **exc.extra)
     return http_st, extra_hdrs, {'jsonrpc': '2.0', 'id': rpc_id, 'result': tool_res}
 
-  # --- MCP Events probe (no storage, no delivery): learns what a client really sends ----------
+  # --- MCP Events: the capture log (what clients really send, redacted) in front of the real handlers in mcp_events.py ----------
 
   MCP_EVENT_DM = {
     'name': 'lyra.dm.received',
     'description': 'A new message arrived in a conversation this seat is a member of. The payload carries only '
                    'ids; read the message with the read_conversation tool.',
     'delivery': ['webhook'],
-    'inputSchema': {'type': 'object', 'properties': {'conversation_id': {'type': 'integer', 'minimum': 1}},
+    'inputSchema': {'type': 'object', 'required': ['conversation_id'],
+                    'properties': {'conversation_id': {'type': 'integer', 'minimum': 1}},
                     'additionalProperties': False},
     'payloadSchema': {'type': 'object', 'required': ['conversation_id', 'message_id'],
                       'properties': {'conversation_id': {'type': 'integer'}, 'message_id': {'type': 'integer'}},
@@ -1004,12 +1005,7 @@ class McpMixin:
       'at': self.now(), 'method': method, 'principal_id': principal['id'], 'handle': principal['handle'],
       'request': request,
     })
-    if method == 'events/list':
-      return 200, {}, {'jsonrpc': '2.0', 'id': rpc_id, 'result': {'events': [dict(self.MCP_EVENT_DM)]}}
-    if method == 'events/unsubscribe':
-      return 200, {}, {'jsonrpc': '2.0', 'id': rpc_id, 'result': {}}
-    # A probe stores nothing and delivers nothing, so it must not pretend to subscribe.
-    raise JsonRpcError(200, -32000, 'Event subscriptions are not enabled on this server yet', rpc_id)
+    return self.mcp_events_rpc(principal, rpc_id, method, params)
 
   def mcp_events_probe_view(self):
     return {'captures': list(self._mcp_events_probe)}

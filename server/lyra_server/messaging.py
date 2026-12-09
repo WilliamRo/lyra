@@ -826,6 +826,7 @@ class MessagingMixin:
         self.bind_attachments(c, ids, cur.lastrowid, sender['id'])
         if comment_thread_id is None:
           self._questions_on_insert(c, cur.lastrowid)       # Task #67: open, answer or supersede cards
+        self._mcp_events_enqueue(c, conv['id'], cur.lastrowid, sender['id'], now, comment_thread_id)
         if sender['kind'] == 'agent':
           self._close_conversation_progress(c, sender['id'], conv['id'], comment_thread_id, now, up_to_id=reply_to_id)
         if comment_thread_id is not None:
@@ -906,6 +907,7 @@ class MessagingMixin:
         self.bind_attachments(c, ids, cur.lastrowid, sender['id'])
         if not human_dm and comment_thread_id is None:
           self._questions_on_insert(c, cur.lastrowid)       # Task #67: open, answer or supersede cards
+        self._mcp_events_enqueue(c, conv['id'], cur.lastrowid, sender['id'], now, comment_thread_id)
         if sender['kind'] == 'agent' and (reply_to_id is not None or to_owner):
           self._close_conversation_progress(c, sender['id'], conv['id'], comment_thread_id, now, up_to_id=reply_to_id)
         ev_extra = {'conversation_kind': 'human_dm', 'member_ids': [sender['id'], recipient['id']]} if human_dm else {'conversation_kind': conv['kind']}

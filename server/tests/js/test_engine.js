@@ -2418,6 +2418,10 @@
     assert.ok(cpHas(p, 'icacls'), 'mentions Windows ACL lock');
     assert.ok(cpHas(p, 'full_access'), 'mentions Windows Codex full_access policy');
     assert.ok(cpHas(p, 'full_access_senders'), 'mentions owner-only full_access_senders');
+    assert.ok(cpHas(p, '"permission_policy": "allow_all"') && cpHas(p, '"allow_bypass": true'), 'AGY/ACP and Claude Code presets');
+    assert.ok(cpHas(p, '"full_access_senders": ["owner"]') && cpHas(p, '"guest_policy": "deny_all"'), 'full access is Owner-only and guests stay denied');
+    assert.ok(cpHas(p, 'workspace_write') && cpHas(p, 'never an empty folder'), 'strict alternative points workspace at the working directory');
+    assert.ok(cpHas(p, 'legatus.py stop'), 'restart note names the stop command');
     assert.ok(cpHas(p, 'legatus.py doctor'), 'mentions doctor');
     assert.ok(cpHas(p, 'legatus.py run'), 'mentions run');
     assert.ok(p.indexOf('legatus.py join') < p.indexOf('legatus.py run'), 'join precedes run');
@@ -2441,6 +2445,8 @@
     assert.ok(cpHas(q, 'connectors/legatus/examples/host.openai-local.json'), 'references openai_local template');
     assert.ok(cpHas(q, 'python3 -B connectors/legatus/scripts/legatus.py join qwen-local --invite -'), 'Legatus stdin join command');
     assert.ok(cpHas(q, 'legatus.py doctor') && cpHas(q, 'legatus.py run'), 'mentions doctor and run');
+    assert.ok(cpHas(q, '"permission_policy": "allow_all"') && cpHas(q, '"permission_policy": "full_access"'), 'ACP wrapper and direct openai_local presets');
+    assert.ok(cpHas(q, 'workspace_write') && cpHas(q, 'never an empty folder'), 'strict alternative points workspace at the working directory');
     assert.ok(q.indexOf('legatus.py join') < q.indexOf('legatus.py run'), 'local join precedes run');
     assert.ok(q.indexOf('legatus.py run') < q.indexOf('legatus.py doctor'), 'local run precedes doctor');
   });
@@ -2466,6 +2472,9 @@
     assert.ok(cpHas(r, '\n   python3 -B .claude/skills/lyra-link/scripts/lyra_link.py join ds-claude --server https://board.example.com --provider deepseek --runtime claude-code --no-account --invite -\n'), 'standalone DeepSeek lyra-link stdin join command');
     assert.ok(cpHas(r, 'stream ds-claude') && cpHas(r, 'check ds-claude') && cpHas(r, 'Monitor'), 'Monitor and check instructions');
     assert.ok(cpHas(r, 'python3 -B connectors/legatus/scripts/legatus.py join ds-claude --invite -'), 'Codex relay join command');
+    assert.ok(cpHas(r, '"permission_policy": "full_access"') && cpHas(r, '"full_access_senders": ["owner"]'), 'Codex relay uses Owner-only full access on every OS');
+    assert.ok(cpHas(r, 'workspace_write') && cpHas(r, 'never an empty folder'), 'strict alternative points workspace at the working directory');
+    assert.ok(cpHas(r, "Claude Code's own settings"), 'lyra-link path says permissions come from Claude Code');
     assert.ok(r.indexOf('legatus.py join') < r.indexOf('legatus.py run'), 'relay join precedes run');
     assert.ok(r.indexOf('legatus.py run') < r.indexOf('legatus.py doctor'), 'relay run precedes doctor');
   });
@@ -2491,6 +2500,7 @@
       assert.ok(cpHas(p, 'loopback'), mode + ': loopback-only plain HTTP rule');
       assert.ok(cpHas(p, '24 hours'), mode + ': one-time expiry');
       assert.ok(cpHas(p, '--invite -'), mode + ': stdin invite redemption');
+      assert.ok(cpHas(p, 'reads host.json only when it starts'), mode + ': host.json changes need a Legatus restart');
     });
   });
 

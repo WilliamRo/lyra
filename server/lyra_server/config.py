@@ -152,6 +152,21 @@ class Settings:
   mcp_pending_window_sec: int = 600
   mcp_token_max_failures: int = 20
   mcp_token_window_sec: int = 900
+  # MCP Events (Task #251): webhook subscriptions for lyra.dm.received. The signing-secret key lives in a 0600 file
+  # beside the database unless LYRA_MCP_EVENTS_KEY (64+ hex characters) is set.
+  mcp_events_key: str = ''
+  mcp_events_default_ttl_sec: int = 86400
+  mcp_events_min_ttl_sec: int = 300
+  mcp_events_max_ttl_sec: int = 7 * 86400
+  mcp_events_max_per_seat: int = 25
+  mcp_events_max_total: int = 500
+  mcp_events_max_attempts: int = 5
+  mcp_events_workers: int = 2
+  mcp_events_pending_cap: int = 200
+  mcp_events_event_ttl_sec: int = 86400
+  mcp_events_max_failed_events: int = 5
+  mcp_events_verify_cache_sec: int = 600
+  mcp_events_subscribe_max_per_window: int = 30
   extra: dict = field(default_factory=dict)
 
   # --- derived -------------------------------------------------------------

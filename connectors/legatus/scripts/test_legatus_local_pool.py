@@ -226,7 +226,8 @@ class LocalPoolConfigTests(unittest.TestCase):
                     if os.name != "nt":
                         self.assertEqual(sess["argv"], ["codex", "app-server"])
                     self.assertIsNone(sess.get("profile_dir"))
-                    self.assertEqual(sess["permission_policy"], "workspace_write")
+                    self.assertEqual(sess["permission_policy"], "full_access")
+                    self.assertEqual(list(sess["full_access_senders"]), ["owner"])
                     self.assertEqual(sess["guest_policy"], "deny_all")
                 elif path.name == "host.agy.json":
                     sess = loaded["agy-agent"]
@@ -235,7 +236,7 @@ class LocalPoolConfigTests(unittest.TestCase):
                     self.assertEqual(sess["lyra_provider"], "google")
                     self.assertEqual(sess["argv"], ["agy", "acp"])
                     self.assertEqual(sess["profile_arg"], "--gemini-dir")
-                    self.assertEqual(sess["permission_policy"], "workspace_write")
+                    self.assertEqual(sess["permission_policy"], "allow_all")
                     self.assertEqual(sess["guest_policy"], "deny_all")
                 elif path.name == "host.qwen-local.json":
                     sess = loaded["qwen-local"]
@@ -250,7 +251,7 @@ class LocalPoolConfigTests(unittest.TestCase):
                     sess = loaded["acp-agent"]
                     self.assertEqual(sess["server"], "http://127.0.0.1:8740")
                     self.assertEqual(sess["kind"], "acp")
-                    self.assertEqual(sess["permission_policy"], "read_only")
+                    self.assertEqual(sess["permission_policy"], "allow_all")
                     self.assertEqual(sess["guest_policy"], "deny_all")
 
 
