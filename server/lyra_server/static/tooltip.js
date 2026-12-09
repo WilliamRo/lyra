@@ -16,7 +16,7 @@
   tip.append(content);
   doc.body.append(tip);
 
-  let anchor, described, focusTarget, showTimer, touch = false;
+  let anchor, described, focusTarget, showTimer, x, y, touch = false;
   let lastVisible = -Infinity, frame = 0;
 
   function nameOf(el) {
@@ -124,9 +124,10 @@
     key.textContent = shortcut;
     const target = focusTarget || anchor;
     describe(shortcut || text.textContent !== nameOf(target) ? target : null);
-    const opening = tip.hidden;
-    tip.hidden = false;
-    if (opening) content.scrollTop = 0;
+    if (tip.hidden) {
+      tip.hidden = false;
+      content.scrollTop = 0;
+    }
     cancelAnimationFrame(frame);
     // Images, fonts and live rows can move the trigger even when nobody scrolls.
     const toolbar = anchor.closest('.msg-tools');
@@ -141,21 +142,34 @@
     }
     follow();
   }
-  // Only watch menu visibility and the current hint for the life of an interaction.
+  // Watch overlay visibility and the current hint.
   const activeChanges = new MutationObserver(records => {
-    if (blocked()) hide();
+    if (blocked()) reanchor();
     else if (!tip.hidden && records.some(r => r.target === anchor)) show();
   });
+  function watch() {
+    activeChanges.disconnect();
+    activeChanges.observe(doc.body, {subtree: true, attributes: true, attributeFilter: ['open', 'hidden']});
+    activeChanges.observe(anchor, {attributes: true, attributeFilter: ['data-tip', 'data-tip-full', 'aria-keyshortcuts', 'hidden']});
+  }
+  function reanchor() {
+    if (tip.hidden || anchor.isConnected) return hide();
+    anchor = trigger(focusTarget ? (focusTarget = doc.activeElement)
+      : typeof doc.elementFromPoint === 'function' && doc.elementFromPoint(x, y));
+    if (!anchor) return hide();
+    watch();
+    show();
+  }
   function schedule(node, focused) {
     if (!node || noHover.matches || touch) { hide(); return; }
     if (node === anchor && focused === focusTarget) return;
     hide();
     anchor = node;
     focusTarget = focused;
-    if (blocked()) { hide(); return; }
-    activeChanges.observe(doc.body, {subtree: true, attributes: true, attributeFilter: ['open', 'hidden']});
-    activeChanges.observe(anchor, {attributes: true, attributeFilter: ['data-tip', 'data-tip-full', 'aria-keyshortcuts', 'hidden']});
+    if (blocked()) return hide();
+    watch();
     const delay = focused ? 150 : performance.now() - lastVisible < 800 ? 0 : 450;
+    tip.classList.toggle('is-warm', delay === 0);
     showTimer = setTimeout(show, delay);
   }
 
@@ -169,15 +183,18 @@
         n.querySelectorAll('[title]').forEach(migrate);
       }
     }
-    if (anchor && blocked()) hide();
+    if (anchor && blocked()) reanchor();
   }).observe(doc.body, {subtree: true, childList: true, attributes: true, attributeFilter: ['title']});
 
+  function trackPointer(e) { x = e.clientX; y = e.clientY; }
+  doc.addEventListener('pointermove', trackPointer, {passive: true});
   doc.addEventListener('pointerover', e => {
+    trackPointer(e);
     touch = e.pointerType === 'touch';
     schedule(trigger(e.target), null);
-  });
+  }, {passive: true});
   doc.addEventListener('pointerout', e => {
-    if (!anchor || anchor.contains(e.relatedTarget)) return;
+    if (!anchor || !anchor.contains(e.target) || anchor.contains(e.relatedTarget)) return;
     hide();
   });
   doc.addEventListener('focusin', e => {

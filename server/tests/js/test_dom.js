@@ -27,6 +27,85 @@
   }
   function allElements(root) { return Array.prototype.slice.call(root.querySelectorAll('*')); }
 
+  test('dom tooltip: replacement keeps the tip open and warm hover skips the animation', async function () {
+    const frame = document.createElement('iframe');
+    frame.style.cssText = 'position:fixed;inset:0 auto auto 0;width:480px;height:260px;border:0';
+    stage().append(frame);
+    const win = frame.contentWindow, doc = frame.contentDocument;
+    function load(el) {
+      return new Promise((resolve, reject) => {
+        el.onload = resolve;
+        el.onerror = reject;
+        doc.head.append(el);
+      });
+    }
+    function button(label, left) {
+      const node = doc.createElement('button');
+      node.textContent = 'Details';
+      node.dataset.tip = label;
+      node.style.cssText = 'position:absolute;top:100px;width:100px;height:28px;left:' + left + 'px';
+      return node;
+    }
+    function point(node, type, relatedTarget = null) {
+      const rect = node.getBoundingClientRect();
+      node.dispatchEvent(new win.PointerEvent(type, {bubbles: true, pointerType: 'mouse', relatedTarget,
+        clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2}));
+    }
+    try {
+      const css = doc.createElement('link'), script = doc.createElement('script');
+      css.rel = 'stylesheet';
+      css.href = '/lyra_server/static/app.css';
+      script.src = '/lyra_server/static/tooltip.js';
+      await load(css);
+      await load(script);
+      const tip = doc.getElementById('lyra-tip'), first = button('Original', 30), second = button('Neighbor', 170);
+      doc.body.append(first, second);
+      let flips = 0, starts = 0;
+      const observer = new win.MutationObserver(records => { flips += records.length; });
+      tip.addEventListener('animationstart', e => { if (e.animationName === 'lyra-tip-in') starts++; });
+      point(first, 'pointerover');
+      await until(() => !tip.hidden);
+      assert.eq(win.getComputedStyle(tip).animationName, 'lyra-tip-in');
+      await wait(180);
+      const coldStarts = starts;
+      assert.eq(tip.textContent, 'Original');
+      observer.observe(tip, {attributes: true, attributeFilter: ['hidden']});
+      const next = button('Replacement', 30);
+      first.replaceWith(next);
+      await until(() => tip.textContent === 'Replacement');
+      assert.ok(!tip.hidden);
+      assert.eq(flips, 0);
+      assert.eq(starts, coldStarts);
+      assert.eq(first.getAttribute('aria-describedby'), null);
+      assert.eq(next.getAttribute('aria-describedby'), tip.id);
+
+      // Dispatch the old target's late event via the document after putting it elsewhere.
+      first.style.left = '310px';
+      doc.body.append(first);
+      point(first, 'pointerout');
+      assert.ok(!tip.hidden);
+      next.remove();
+      await until(() => tip.hidden);
+
+      point(first, 'pointerover');
+      await until(() => !tip.hidden);
+      point(first, 'pointerout', second);
+      point(second, 'pointerover');
+      await until(() => !tip.hidden && tip.textContent === 'Neighbor');
+      assert.ok(tip.classList.contains('is-warm'));
+      assert.eq(win.getComputedStyle(tip).animationName, 'none');
+      assert.eq(starts, coldStarts);
+
+      doc.elementFromPoint = undefined;
+      second.replaceWith(button('Unreachable hit target', 170));
+      await until(() => tip.hidden);
+      assert.eq(second.getAttribute('aria-describedby'), null);
+      observer.disconnect();
+    } finally {
+      frame.remove();
+    }
+  });
+
   // ---------------------------------------------------------------------------
   // markdown.js render stage
   // ---------------------------------------------------------------------------

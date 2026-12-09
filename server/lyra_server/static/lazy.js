@@ -8,7 +8,7 @@
   var VERSIONS = {
     "agent-memory.css": "e0fae078",
     "agent-memory.js": "fad955b9",
-    "app.css": "e1d8f016",
+    "app.css": "9297d059",
     "app.js": "3cf75dc5",
     "avatar.css": "dc1b801d",
     "avatar.js": "54edd38d",
@@ -48,7 +48,7 @@
     "task-load.js": "d7cd7f05",
     "task-timeline.css": "9b68696e",
     "task-timeline.js": "21e2ccde",
-    "tooltip.js": "167d92b3",
+    "tooltip.js": "df057a5b",
     "vendor/katex/katex.min.css": "717bc9ae",
     "vendor/katex/katex.min.js": "e6bfe5de",
     "viewport-zoom.js": "d3b72242",

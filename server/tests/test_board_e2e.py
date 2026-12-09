@@ -1045,6 +1045,91 @@ class WiredBoardTests(unittest.TestCase):
         finally:
           c.close()
 
+  def test_sidebar_tooltips_stay_visible_across_live_row_replacement(self):
+    board = self.board
+    dario = board.agents['dario']
+    spec = {'title': 'Tooltip refresh', 'questions': [{'label': 'Proceed?'}]}
+    mid = board.agents['gem'].call('POST', f'/api/v1/conversations/{board.project_conv}/messages',
+                                  {'body': '```lyra-questions\n' + json.dumps(spec) + '\n```'})['message']['id']
+    c = Chrome().open_page(1440, 420)
+    self.addCleanup(c.close)
+    qa_shots._start(c, self.proxy.base)
+    c.wait_for("S.conn.up", timeout=8)
+    c.eval("""const probeTip = document.getElementById('lyra-tip');
+      const probeRoster = document.getElementById('roster');
+      let probeAnchor, probeSelector, probeHidden = 0, probeStarts = 0;
+      const probeNode = () => document.querySelector(probeSelector);
+      new MutationObserver(rs => { probeHidden += rs.length; })
+        .observe(probeTip, {attributes: true, attributeFilter: ['hidden']});
+      probeTip.addEventListener('animationstart', e => { if (e.animationName === 'lyra-tip-in') probeStarts++; });
+      const probePosition = () => {
+        const r = probeTip.getBoundingClientRect();
+        return [r.left, r.top];
+      };""")
+    def presence(_):
+      live = board.live['dario']
+      board.checkin('dario', **dict(live, files=not live['files']))
+
+    def principal(i):
+      board.owner.call('PATCH', f"/api/v1/admin/principals/{board.ids['sage']}",
+                       {'display_name': f'Refresh {i}'})
+
+    def move(x, y):
+      c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y})
+
+    def check(selector, refresh, *, scrolled_roster=False):
+      c.eval(f'probeSelector = {json.dumps(selector)}')
+      c.wait_for("!!probeNode()", timeout=8)
+      c.eval("(async () => { probeNode().scrollIntoView({block: 'center', behavior: 'instant'});"
+             " await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); })()")
+      point = c.eval("""(() => {
+        const node = probeNode(), r = node.getBoundingClientRect();
+        for (const y of [r.top + 14, r.top + r.height / 2]) {
+          for (const x of [r.left + 14, r.right - 14, r.left + r.width / 2]) {
+            if (document.elementFromPoint(x, y)?.closest('[data-tip]') === node) return [x, y];
+          }
+        }
+        return null;
+      })()""")
+      self.assertIsNotNone(point, selector)
+      move(*point)
+      c.wait_for("!probeTip.hidden && probeTip.textContent === probeNode().dataset.tip && !probeTip.getAnimations().length",
+                 timeout=8)
+      start = c.eval("probePosition()")
+      scroll_top = c.eval("probeRoster.scrollTop")
+      if scrolled_roster:
+        self.assertGreater(scroll_top, 0)
+      c.eval("probeHidden = probeStarts = 0")
+      for i in range(3):
+        c.eval("probeAnchor = probeNode()")
+        refresh(i)
+        c.wait_for("!probeAnchor.isConnected && !!probeNode()", timeout=8)
+        after = c.eval("""(async () => {
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          return {position: probePosition(), hidden: probeTip.hidden, flips: probeHidden, starts: probeStarts,
+                  follows: probeTip.textContent === probeNode().dataset.tip,
+                  scrollTop: probeRoster.scrollTop};
+        })()""")
+        self.assertFalse(after['hidden'], after)
+        self.assertEqual((after['flips'], after['starts']), (0, 0), after)
+        self.assertTrue(after['follows'], after)
+        self.assertTrue(all(abs(a - b) <= 1 for a, b in zip(start, after['position'])), (start, after))
+        if scrolled_roster:
+          self.assertGreater(after['scrollTop'], 0)
+          self.assertLessEqual(abs(after['scrollTop'] - scroll_top), 1)
+      move(1, 1)
+      c.wait_for("probeTip.hidden", timeout=8)
+      return point
+
+    check(f'.agent[data-agent-id="{dario.pid}"] .agent-main', presence, scrolled_roster=True)
+    check(f'#needs .needs-question[data-message-id="{mid}"]', presence)
+    c.eval(f"setConvTab('group'); toggleProject({board.project_id}, true)")
+    point = check(f'.conv-row[data-conv-id="{board.task_conv}"] .conv-main[data-tip]', principal)
+    move(*point)
+    c.wait_for("!probeTip.hidden", timeout=8)
+    c.eval("const probeDialog = document.createElement('dialog'); document.body.append(probeDialog); probeDialog.showModal()")
+    c.wait_for("probeTip.hidden", timeout=8)
+
   def test_sidebar_full_hint_tooltips_are_passthrough_and_open_right(self):
     c = Chrome().open_page(1440, 900)
     self.addCleanup(c.close)
