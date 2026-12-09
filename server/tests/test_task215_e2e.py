@@ -846,9 +846,9 @@ class Task215E2ETests(unittest.TestCase):
       ],
     })
 
-    # 1. Desktop (1280x800): hover open, hover bridge into popover, pin, scroll + SSE + 1s timer stability,
+    # 1. Desktop (1440x900): modifier preview, hover bridge into popover, pin, scroll + SSE + 1s timer stability,
     #    one-click Copy, Esc close, click-outside close, and Work Inspector <dialog> top-layer.
-    c = Chrome().open_page(1280, 800)
+    c = Chrome().open_page(1440, 900)
     self.addCleanup(c.close)
     qa_shots._start(c, self.proxy.base)
     c.send('Browser.grantPermissions', {
@@ -864,20 +864,91 @@ class Task215E2ETests(unittest.TestCase):
       return {{ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }};
     }})()""")
     c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': pt['x'], 'y': pt['y'], 'button': 'none'})
-    c.wait_for("!!document.querySelector('.work-pop') && !document.querySelector('.work-pop').hidden", timeout=5)
+    self.assertFalse(c.eval("LyraWorkPop.isOpen(document)"))
+    mac = c.eval("/Mac|iP(hone|ad|od)/i.test(navigator.userAgentData?.platform || navigator.platform)")
+    modifier = {'key': 'Meta' if mac else 'Alt', 'code': 'MetaLeft' if mac else 'AltLeft',
+                'windowsVirtualKeyCode': 91 if mac else 18}
+    c.send('Input.dispatchKeyEvent', dict(modifier, type='rawKeyDown', modifiers=4 if mac else 1))
+    c.wait_for("LyraWorkPop.isOpen(document)", timeout=5)
     self.assertEqual(c.eval("document.querySelector('.work-pop-body').textContent"), multiline_cmd)
+    desktop_head = c.eval("document.querySelector('.work-pop-head').getBoundingClientRect().height")
+
+    c.send('Input.dispatchKeyEvent', dict(modifier, type='keyUp', modifiers=0))
+    c.wait_for("!LyraWorkPop.isOpen(document)", timeout=5)
+    c.send('Input.dispatchKeyEvent', dict(modifier, type='rawKeyDown', modifiers=4 if mac else 1))
+    c.wait_for("LyraWorkPop.isOpen(document)", timeout=5)
+
+    # Measure with Chrome's real clock. The JS harness also runs fixtures under virtual time.
+    timings = c.eval("""(() => {
+      const pre = document.createElement('pre'), samples = [], worst = [];
+      const source = 'git status --short # check\\n'.repeat(80).slice(0, 2000);
+      function measure(text) {
+        const start = performance.now(); LyraWorkPop.paint(pre, text, 'execute');
+        return performance.now() - start;
+      }
+      for (let i = 0; i < 11; i++) samples.push(measure(source));
+      for (const text of ['"'.padEnd(2000, 'x'), String.fromCharCode(92).repeat(2000), '<<'.repeat(1000)]) {
+        worst.push(measure(text));
+      }
+      return [samples.sort((a,b) => a-b)[5], Math.max(...worst)];
+    })()""")
+    self.assertLess(timings[0], 5)
+    self.assertLess(timings[1], 50)
+
+    # Resolve the token colours against the actual board theme and diff washes.
+    contrast = c.eval("""(() => {
+      const p = document.querySelector('.work-pop'), sample = document.createElement('span');
+      const canvas = document.createElement('canvas').getContext('2d', {willReadFrequently: true});
+      function luminance(css) {
+        canvas.fillStyle = css;
+        canvas.fillRect(0, 0, 1, 1);
+        const rgb = Array.from(canvas.getImageData(0, 0, 1, 1).data).slice(0, 3).map(v => {
+          const s = v / 255;
+          return s <= .04045 ? s / 12.92 : ((s + .055) / 1.055) ** 2.4;
+        });
+        return rgb[0] * .2126 + rgb[1] * .7152 + rgb[2] * .0722;
+      }
+      const ratios = [];
+      p.appendChild(sample);
+      try {
+        for (const theme of ['light', 'dark']) {
+          p.style.colorScheme = theme;
+          for (const kind of ['kw','name','str','var','flag','comment','redacted','add','del','hunk']) {
+            sample.className = 'wh-' + kind;
+            const style = getComputedStyle(sample);
+            const a = luminance(style.color);
+            const b = luminance(style.backgroundColor === 'rgba(0, 0, 0, 0)' ?
+              getComputedStyle(p).backgroundColor : style.backgroundColor);
+            ratios.push((Math.max(a,b) + .05) / (Math.min(a,b) + .05));
+          }
+        }
+      } finally { sample.remove(); p.style.removeProperty('color-scheme'); }
+      return Math.min(...ratios);
+    })()""")
+    self.assertGreaterEqual(contrast, 4.88)
 
     # Hover bridge into .work-pop keeps unpinned popover open past 180ms hide timer.
     pop_pt = c.eval("""(() => {
       const r = document.querySelector('.work-pop').getBoundingClientRect();
       return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
     })()""")
-    c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': pop_pt['x'], 'y': pop_pt['y'], 'button': 'none'})
+    c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': pop_pt['x'], 'y': pop_pt['y'], 'button': 'none', 'modifiers': 4 if mac else 1})
+    c.send('Input.dispatchKeyEvent', dict(modifier, type='keyUp', modifiers=0))
     time.sleep(0.28)
     self.assertFalse(c.eval("document.querySelector('.work-pop').hidden"))
 
     # Pin via Pin button, scroll body, wait >1.2s for 1s timer & push live SSE update -> stays open & keeps scrollTop!
-    c.eval("document.querySelector('.work-pop-pin').click()")
+    def activate_button(selector, key, code, vk, text):
+      c.eval(f"document.querySelector('{selector}').focus()")
+      self.assertTrue(c.eval(f"document.activeElement.matches('{selector}')"))
+      event = {'key': key, 'code': code, 'windowsVirtualKeyCode': vk}
+      c.send('Input.dispatchKeyEvent', dict(event, type='keyDown', text=text))
+      c.send('Input.dispatchKeyEvent', dict(event, type='keyUp'))
+
+    activate_button('.work-pop-pin', ' ', 'Space', 32, ' ')
+    self.assertTrue(c.eval("""document.activeElement.matches('.work-pop-pin:focus-visible') &&
+      getComputedStyle(document.activeElement).outlineStyle === 'solid'"""))
+    self.assertTrue(c.eval("""!!document.querySelector('.work-pop-pin[aria-pressed="true"][aria-label="Pin"][data-tip="Unpin"] svg')"""))
     self.assertEqual(c.eval("document.querySelector('.work-pop').getAttribute('data-pinned')"), 'true')
     saved_scroll = c.eval("(() => { const b = document.querySelector('.work-pop-body'); b.scrollTop = 72; return b.scrollTop; })()")
     self.assertGreater(saved_scroll, 0)
@@ -895,12 +966,27 @@ class Task215E2ETests(unittest.TestCase):
     self.assertFalse(c.eval("document.querySelector('.work-pop').hidden"))
     self.assertEqual(c.eval("document.querySelector('.work-pop-body').scrollTop"), saved_scroll)
 
-    # One-click Copy writes exact newline-preserved text & shows Copied.
-    c.eval("document.querySelector('.work-pop-copy').click()")
-    c.wait_for("document.querySelector('.work-pop-copy').textContent === 'Copied'", timeout=5)
+    # The same focused button changes glyph and accessible name during copy feedback.
+    def copy_state(button, path):
+      selector = f'.work-pop-copy{button} svg[aria-hidden="true"] path[d="{path}"]'
+      return f'!!document.querySelector({json.dumps(selector)})'
+
+    copied_icon = copy_state('.is-copied[aria-label="Copied"][data-tip="Copied"]', 'M5 12.5l4.5 4.5L19 7.5')
+    copy_icon = copy_state(':not(.is-copied)[aria-label="Copy"][data-tip="Copy"]', 'M9 9h10.5v10.5H9zM5 15V4.5h10.5')
+    self.assertTrue(c.eval(copy_icon))
+    activate_button('.work-pop-copy', 'Enter', 'Enter', 13, '\r')
+    c.wait_for(copied_icon, timeout=5)
     c.wait_for(f"navigator.clipboard.readText().then(t => t.replace(/\\r\\n/g, '\\n') === {json.dumps(multiline_cmd)})", timeout=5)
 
-    # Esc closes popover; click-to-pin on row + click outside closes popover.
+    c.wait_for(copy_icon, timeout=3)
+    self.assertTrue(c.eval("document.activeElement.matches('.work-pop-copy')"))
+    # Escape on a toolbar control still closes the popover when its tooltip is visible.
+    copy_pt = c.eval("""(() => {
+      const r = document.querySelector('.work-pop-copy').getBoundingClientRect();
+      return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+    })()""")
+    c.send('Input.dispatchMouseEvent', dict(type='mouseMoved', button='none', **copy_pt))
+    c.wait_for("!document.getElementById('lyra-tip').hidden", timeout=3)
     _send_key(c, 'Escape', 'Escape', 27)
     c.wait_for("document.querySelector('.work-pop').hidden", timeout=5)
     row_pt = c.eval(f"""(() => {{
@@ -935,7 +1021,7 @@ class Task215E2ETests(unittest.TestCase):
     c.wait_for("!document.querySelector('.work-pop').hidden", timeout=5)
     self.assertEqual(c.eval("document.querySelector('.work-pop-body').textContent"), multiline_cmd)
     c.eval("document.querySelector('.work-pop-copy').click()")
-    c.wait_for("document.querySelector('.work-pop-copy').textContent === 'Copied'", timeout=5)
+    c.wait_for(copied_icon, timeout=5)
     _send_key(c, 'Escape', 'Escape', 27)
     c.wait_for("document.querySelector('.work-pop').hidden", timeout=5)
     c.eval(f"document.querySelector('[data-live-for=\"{mid}\"] .live-mode-toggle').click()")
@@ -1030,7 +1116,7 @@ class Task215E2ETests(unittest.TestCase):
     finally:
       c.eval("if (window.__origWriteText) { navigator.clipboard.writeText = window.__origWriteText; delete window.__origWriteText; } delete window.__rejectStaleCopy;")
     c.wait_for("navigator.clipboard.readText().then(t => t.replace(/\\r\\n/g, '\\n') === 'sentinel_before')", timeout=5)
-    self.assertEqual(c.eval("document.querySelector('.work-pop-copy').textContent"), 'Copy')
+    self.assertTrue(c.eval(copy_icon))
     c.eval("document.querySelector('.work-pop-copy').click()")
     c.wait_for(f"navigator.clipboard.readText().then(t => t.replace(/\\r\\n/g, '\\n') === {json.dumps(redacted_cmd)})", timeout=5)
     _send_key(c, 'Escape', 'Escape', 27)
@@ -1494,7 +1580,7 @@ class Task215E2ETests(unittest.TestCase):
     self.assertEqual([e for e in cc1.console_problems() if not expected_login_401(e)], [])
     bot.call('POST', f'/api/v1/messages/{m_cold1}/reply', {'body': 'Done cold1.'})
 
-    # John #14327: focus-only (no Enter) during held work-pop.js load + (failed) suffix preserves focus & opens unpinned.
+    # John #14327: focus-only (no Enter) during held work-pop.js load + (failed) suffix preserves focus without opening.
     rel2 = self.proxy.qa.hold_next('/static/work-pop.js', timeout=20)
     self.addCleanup(rel2.set)
     cc2 = Chrome().open_page(1280, 800)
@@ -1536,8 +1622,7 @@ class Task215E2ETests(unittest.TestCase):
       'John #14327: focus must stay on rebuilt failed row while work-pop.js is still loading',
     )
     rel2.set()
-    cc2.wait_for(f"!!window.LyraWorkPop && !document.querySelector('.work-pop')?.hidden && document.querySelector('.work-pop-body')?.textContent === {json.dumps(short_cold_ft)}", timeout=8)
-    self.assertEqual(cc2.eval("document.querySelector('.work-pop-pin').getAttribute('aria-pressed')"), 'false')
+    cc2.wait_for("!!window.LyraWorkPop && !LyraWorkPop.isOpen(document)", timeout=8)
     self.assertTrue(cc2.eval(f"document.activeElement === document.querySelector('[data-live-for=\"{m_cold2}\"] .has-full')"))
     self.assertEqual([e for e in cc2.console_problems() if not expected_login_401(e)], [])
     bot.call('POST', f'/api/v1/messages/{m_cold2}/reply', {'body': 'Done cold2.'})
@@ -1737,6 +1822,65 @@ class Task215E2ETests(unittest.TestCase):
     })()""")
     self.assertGreaterEqual(geom['left'], 7)
     self.assertLessEqual(geom['right'], geom['vw'] - 7)
+    self.assertTrue(cmob.eval("matchMedia('(pointer: coarse)').matches"))
+    controls = cmob.eval("""Array.from(document.querySelectorAll('.work-pop-actions button'), button => {
+      const tile = button.getBoundingClientRect();
+      const icon = button.querySelector('svg').getBoundingClientRect();
+      const ext = getComputedStyle(button, '::before');
+      const left = tile.left + parseFloat(ext.left), right = tile.right - parseFloat(ext.right);
+      const top = tile.top + parseFloat(ext.top), bottom = tile.bottom - parseFloat(ext.bottom);
+      const head = document.querySelector('.work-pop-head').getBoundingClientRect();
+      const pop = document.querySelector('.work-pop').getBoundingClientRect();
+      return {tile: [tile.width, tile.height], icon: [icon.width, icon.height], left, right, top, bottom,
+        target: [right - left, bottom - top], headTop: head.top, popTop: pop.top, popBottom: pop.bottom,
+        points: [[left + 1, top + 1], [right - 1, top + 1], [left + 1, bottom - 1], [right - 1, bottom - 1]]};
+    })""")
+    # The phone header row stays about as tall as on desktop; the 44 px hit area is not layout padding.
+    phone_head = cmob.eval("document.querySelector('.work-pop-head').getBoundingClientRect().height")
+    self.assertLessEqual(abs(phone_head - desktop_head), 4, (phone_head, desktop_head))
+    self.assertEqual(len(controls), 3)
+    for control in controls:
+      self.assertEqual(control['tile'], [30, 30])
+      self.assertEqual(control['icon'], [15, 15])
+      self.assertGreaterEqual(min(control['target']), 44)
+      # The whole 44 px target starts inside the header (not on the popover border) and stays inside the popover.
+      self.assertGreaterEqual(control['top'], control['headTop'], control)
+      self.assertGreaterEqual(control['top'], control['popTop'], control)
+      self.assertLessEqual(control['bottom'], control['popBottom'], control)
+    for a, b in zip(controls, controls[1:]):
+      self.assertLessEqual(a['right'], b['left'])
+    # Touch may synthesize :hover. Only the pressed pin may retain a background.
+    cmob.grant(self.proxy.base, ['clipboardReadWrite', 'clipboardSanitizedWrite'])
+    for action, state in [('pin', '[aria-pressed="false"][aria-label="Pin"][data-tip="Pin"]'), ('copy', '.is-copied')]:
+      button = f'.work-pop-{action}'
+      point = cmob.eval(f"""(() => {{ const r = document.querySelector('{button}').getBoundingClientRect();
+        return [r.left - 5, r.top + r.height / 2]; }})()""")
+      cmob.tap(*point)
+      cmob.wait_for(f"""(() => {{ const b = document.querySelector('{button}{state}');
+        return b && getComputedStyle(b).backgroundColor === 'rgba(0, 0, 0, 0)' &&
+          !b.matches(':focus-visible'); }})()""", timeout=3)
+    # Real touch taps 1 px inside all four corners of each 44 px target must act (Chrome hands a tap on the
+    # popover border to .work-pop, so geometry alone is not enough).
+    reopen = f"""(() => {{ const r = document.querySelector('[data-live-for="{m_mob}"] .has-full').getBoundingClientRect();
+      return [r.left + r.width / 2, r.top + r.height / 2]; }})()"""
+    names = ['pin', 'copy', 'close']
+    for name, control in zip(names, controls):
+      for x, y in control['points']:
+        label = f'{name} corner ({x:.1f}, {y:.1f})'
+        if name == 'pin':
+          before = cmob.eval("document.querySelector('.work-pop-pin').getAttribute('aria-pressed')")
+          cmob.tap(x, y)
+          cmob.wait_for(f"document.querySelector('.work-pop-pin').getAttribute('aria-pressed') !== '{before}'", timeout=3)
+        elif name == 'copy':
+          cmob.tap(x, y)
+          cmob.wait_for("document.querySelector('.work-pop-copy').classList.contains('is-copied')", timeout=3)
+          cmob.wait_for("!document.querySelector('.work-pop-copy').classList.contains('is-copied')", timeout=4)
+        else:
+          cmob.tap(x, y)
+          cmob.wait_for("document.querySelector('.work-pop').hidden", timeout=3)
+          cmob.tap(*cmob.eval(reopen))
+          cmob.wait_for("!document.querySelector('.work-pop').hidden", timeout=3)
+      self.assertTrue(cmob.eval("!document.querySelector('.work-pop').hidden"), name)
     # Going back to conversation list on mobile closes pinned popover and clears command text.
     cmob.eval("document.querySelector('#conv-header .conv-back').click()")
     cmob.wait_for("document.querySelector('.work-pop').hidden && document.querySelector('.work-pop-body').textContent === ''", timeout=5)

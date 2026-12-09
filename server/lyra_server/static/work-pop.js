@@ -1,4 +1,4 @@
-// Lyra work-pop.js: lazy hover/focus popover with pin, newline preservation, and copy.
+// Full-command preview, pin and copy.
 (function (root) {
   'use strict';
 
@@ -39,11 +39,51 @@
     } catch (_) {}
   }
 
+  var icons = {
+    pin: 'M9 4h6l-1 5 3 3H7l3-3-1-5zM12 15v5',
+    copy: 'M9 9h10.5v10.5H9zM5 15V4.5h10.5',
+    check: 'M5 12.5l4.5 4.5L19 7.5',
+    close: 'M5 5l14 14M19 5L5 19',
+  };
+
+  function labelButton(button, label) {
+    button.title = label;
+    button.setAttribute('aria-label', label);
+  }
+
+  function iconButton(doc, name, label) {
+    var button = node(doc, 'button', 'work-pop-btn work-pop-' + name, null, { type: 'button' });
+    var ns = 'http://www.w3.org/2000/svg';
+    var svg = doc.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '15');
+    svg.setAttribute('height', '15');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.8');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    var path = doc.createElementNS(ns, 'path');
+    path.setAttribute('d', icons[name]);
+    svg.appendChild(path);
+    button.appendChild(svg);
+    labelButton(button, label);
+    return button;
+  }
+
+  function setCopied(s, copied) {
+    s.copy.classList.toggle('is-copied', copied);
+    labelButton(s.copy, copied ? 'Copied' : 'Copy');
+    s.copyPath.setAttribute('d', copied ? icons.check : icons.copy);
+  }
+
   function setPin(s, v) {
     s.pinOn = !!v;
     s.p.setAttribute('data-pinned', s.pinOn ? 'true' : 'false');
     s.pin.setAttribute('aria-pressed', s.pinOn ? 'true' : 'false');
-    s.pin.textContent = s.pinOn ? 'Pinned' : 'Pin';
+    s.pin.title = s.pinOn ? 'Unpin' : 'Pin';
   }
 
   function setExp(el, v) {
@@ -81,11 +121,12 @@
 
   function closePop(s, refocus) {
     if (!s) return;
+    clearTimeout(s.peekTimer);
     clearTimeout(s.ht);
     clearTimeout(s.ct);
     s.ht = s.ct = null;
     var prev = s.a;
-    var foc = !!(refocus && s.p.contains(s.doc.activeElement) && prev && prev.isConnected && typeof prev.focus === 'function');
+    var foc = !!(refocus && prev && prev.isConnected && typeof prev.focus === 'function');
     setExp(prev, false);
     natPop(s.p, false);
     s.p.hidden = true;
@@ -93,17 +134,14 @@
       s.doc.body.appendChild(s.p);
       s.host = s.doc.body;
     }
+    s.inside = false;
     s.open = false;
     setPin(s, false);
     s.gen += 1;
     s.a = s.scope = s.ref = null;
     s.ft = s.pre.textContent = '';
-    s.copy.textContent = 'Copy';
-    s.copy.classList.remove('is-copied');
-    if (foc) {
-      s.skip = prev;
-      try { prev.focus({ preventScroll: true }); } finally { s.skip = null; }
-    }
+    setCopied(s, false);
+    if (foc) prev.focus({ preventScroll: true });
   }
 
   function captureTarget(scopeEl, row) {
@@ -242,6 +280,199 @@
     };
   }
 
+  function language(text, tag) {
+    var head = text.trimStart();
+    if (/^(?:diff --git |--- |\+\+\+ |@@|\*\*\* Begin Patch)/.test(head)) return 'diff';
+    if (/^(?:\{\s*(?:"|\}|$)|\[\s*(?:["\[\]{}0-9-]|true|false|null|$))/.test(head)) return 'json';
+    if (/^(?:SELECT|WITH|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|EXPLAIN|BEGIN|PRAGMA)\b/i.test(head)) return 'sql';
+    if (/^(?:(?:const|let|var|function|interface|type|async function)\b|export (?:default|const|function)\b|import\s*(?:[{*]|\w+\s+from\s+)|console\.)/.test(head)) return 'js';
+    if (/^(?:(?:from|def|async def|import)\s+|class\s+\w+\s*[:(]|print\s*\(|#![^\n]*python)/.test(head)) return 'python';
+    if (/^(?:(?:pwsh|powershell)(?:\.exe)?\b|\$env:|[A-Za-z]+-[A-Za-z]+\b)/i.test(head) ||
+        /^(?:pwsh|powershell)(?:\.exe)?$/i.test(tag)) return 'ps';
+    if (/^(?:execute|bash|sh|zsh|shell|terminal|cmd|run_command|command)$/i.test(tag) ||
+        /^(?:git|rg|grep|sed|cat|echo|export|curl|python[0-9.]*|node|bash|sh|zsh|psql|npm|npx|pytest|go|cargo|make|docker|ls)\b/.test(head) ||
+        (/^[\w.-]+$/.test(tag) && head.split(/[\s;]/, 1)[0] === tag)) return 'shell';
+    return 'plain';
+  }
+
+  var keywords = {
+    shell: /^(?:if|then|else|elif|fi|do|done|for|in|while|case|esac|export|local|function|return)$/,
+    ps: /^(?:if|else|elseif|foreach|in|while|function|param|return|try|catch|throw|true|false|null)$/i,
+    python: /^(?:import|from|as|def|class|async|await|return|yield|for|in|if|elif|else|while|with|try|except|finally|raise|lambda|pass|and|or|not|None|True|False)$/,
+    js: /^(?:import|export|from|default|const|let|var|function|class|interface|type|new|return|if|else|for|of|while|async|await|try|catch|throw|true|false|null|undefined)$/,
+    sql: /^(?:SELECT|FROM|WHERE|WITH|AS|JOIN|ON|IN|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|ALTER|DROP|ORDER|BY|GROUP|LIMIT|AND|OR|IS|NOT|NULL|TRUE|FALSE|BEGIN|END|EXPLAIN|PRAGMA)$/i,
+    json: /^(?:true|false|null)$/,
+  };
+
+  function interpreter(program) {
+    if (/^python(?:[23](?:\.\d+)?)?$/.test(program)) return 'python';
+    if (/^(?:node|nodejs|deno|bun)$/.test(program)) return 'js';
+    if (/^(?:sh|zsh|bash)$/.test(program)) return 'shell';
+    if (/^(?:pwsh|powershell)$/.test(program)) return 'ps';
+    if (/^(?:psql|sqlite3|mysql)$/.test(program)) return 'sql';
+    return '';
+  }
+
+  function inlineLanguage(program, flag) {
+    if (program === 'curl' && /^(?:-d|--data[\w-]*|--json)$/.test(flag)) return 'json';
+    var lang = interpreter(program);
+    if ((flag === '-c' && /^(?:python|sql|shell)$/.test(lang)) ||
+        (flag === '-lc' && lang === 'shell') || (flag === '-e' && lang === 'js') ||
+        (/^-command$/i.test(flag) && lang === 'ps')) return lang;
+    return '';
+  }
+
+  // Bound the outer quote first. Only this quoted operand is passed to the inner lexer.
+  function quoteEnd(src, start, quote, lang) {
+    for (var i = start + 1; i < src.length; i++) {
+      var c = src[i];
+      if (c === quote) {
+        if ((lang === 'sql' || lang === 'ps') && src[i + 1] === quote) { i++; continue; }
+        return i;
+      }
+      if ((c === '\\' && lang !== 'ps' && !(lang === 'shell' && quote === "'")) ||
+          (c === '\x60' && lang === 'ps' && quote === '"')) i++;
+    }
+    return src.length;
+  }
+
+  function quotedCode(body, quote, language, depth, emit) {
+    if (quote !== '"' || body.indexOf('\\') < 0) { lex(body, language, depth, emit); return; }
+    // Lex the inner quotes while mapping each token back to the original escaped spelling.
+    var decoded = '', ends = [0], at = 0;
+    for (var i = 0; i < body.length; i++) {
+      if (body[i] === '\\' && (body[i + 1] === '"' || body[i + 1] === '\\')) i++;
+      decoded += body[i];
+      ends.push(i + 1);
+    }
+    lex(decoded, language, depth, function (kind, token) {
+      emit(kind, body.slice(ends[at], ends[at + token.length]));
+      at += token.length;
+    });
+  }
+
+  function lineEnd(src, start) {
+    var end = src.indexOf('\n', start);
+    return end < 0 ? src.length : end;
+  }
+
+  function lex(src, lang, depth, emit) {
+    if (lang === 'plain') { emit('', src); return; }
+    var shell = lang === 'shell' || lang === 'ps';
+    var word = shell ? /[\w./:-]+/y : /[a-zA-Z_]\w*/y;
+    var number = /(?:0x[\da-f]+|\d+(?:\.\d+)?(?:e[+-]?\d+)?)/iy;
+    var variable = /\$(?:\{[\w:.-]+\}|[\w:]+|[?#@!])/y;
+    var flag = /--?[a-zA-Z][\w-]*/y;
+    var here = /<<(-?)[ \t]*(?:(['"])([\w]+)\2|([\w]+))/y;
+    var program = '', atCommand = true, embedded = '', heredoc = null;
+    for (var i = 0; i < src.length;) {
+      var start = i, c = src[i], kind = '', end, token;
+      here.lastIndex = variable.lastIndex = flag.lastIndex = number.lastIndex = word.lastIndex = i;
+      if (lang === 'diff') {
+        end = lineEnd(src, i);
+        token = src.slice(i, end);
+        kind = /^[+]/.test(token) ? 'add' : /^-/.test(token) ? 'del' :
+          /^(?:@@|diff |\*\*\*)/.test(token) ? 'hunk' : '';
+        i = end < src.length ? end + 1 : end;
+      } else if (c === '\n') {
+        emit('', c); i++;
+        if (heredoc) {
+          var body = i;
+          while (i < src.length) {
+            end = lineEnd(src, i);
+            var line = src.slice(i, end).replace(/\r$/, '');
+            if (heredoc.tabs) line = line.replace(/^\t+/, '');
+            if (line === heredoc.stop) break;
+            i = Math.min(end + 1, src.length);
+          }
+          lex(src.slice(body, i), heredoc.lang, depth + 1, emit);
+          if (i < src.length) { emit('str', src.slice(i, end)); i = end; }
+          heredoc = null;
+        }
+        atCommand = true; program = embedded = '';
+        continue;
+      } else if (/\s/.test(c)) {
+        while (++i < src.length && src[i] !== '\n' && /\s/.test(src[i])) {}
+      } else if ((c === '#' && (shell || lang === 'python')) ||
+          (src.startsWith('//', i) && lang === 'js') || (src.startsWith('--', i) && lang === 'sql')) {
+        i = lineEnd(src, i); kind = 'comment';
+      } else if (c === "'" || c === '"' || (c === '\x60' && lang === 'js')) {
+        end = quoteEnd(src, i, c, lang);
+        i = Math.min(end + 1, src.length);
+        if (embedded && depth < 2) {
+          var source = src.slice(start + 1, end);
+          if (embedded !== 'json' || /^\s*[\[{]/.test(source)) {
+            emit('str', c);
+            quotedCode(source, c, embedded, depth + 1, emit);
+            if (end < i) emit('str', c);
+            embedded = ''; continue;
+          }
+        }
+        var after = i;
+        if (lang === 'json') while (after < src.length && /\s/.test(src[after])) after++;
+        kind = lang === 'json' && src[after] === ':' ? 'name' : 'str';
+        embedded = '';
+      } else if (shell && depth < 2 && src.startsWith('<<', i) &&
+          (token = here.exec(src))) {
+        heredoc = { stop: token[3] || token[4], tabs: !!token[1], lang: interpreter(program) || 'plain' };
+        i = here.lastIndex; kind = 'flag';
+      } else if (shell && c === '$' && variable.test(src)) {
+        i = variable.lastIndex; kind = 'var'; embedded = '';
+      } else if (shell && c === '-' && flag.test(src)) {
+        i = flag.lastIndex; kind = 'flag';
+        embedded = inlineLanguage(program, src.slice(start, i));
+      } else if (/\d/.test(c) && number.test(src)) {
+        i = number.lastIndex; kind = 'flag'; embedded = '';
+      } else if ((token = word.exec(src))) {
+        i = word.lastIndex; token = token[0];
+        if (keywords[lang].test(token)) kind = 'kw';
+        else if (shell && atCommand) {
+          program = token.toLowerCase().split('/').pop().replace(/\.exe$/, '');
+          kind = 'name';
+        } else if (src[i] === '(') kind = 'name';
+        atCommand = false; embedded = '';
+      } else {
+        i++;
+        if (shell && /[|;&]/.test(c)) { atCommand = true; program = ''; }
+        if (c !== '=') embedded = '';
+      }
+      emit(kind, src.slice(start, i));
+    }
+  }
+
+  function paint(pre, ft, tag) {
+    if (ft.length > 2000) { pre.textContent = ft; return; }
+    try {
+      var doc = pre.ownerDocument, fragment = doc.createDocumentFragment();
+      var markers = [], offset = 0, nextMarker = 0, spans = 0;
+      // Mask markers before lexing. Their offsets take precedence even inside a string or diff line.
+      var masked = ft.replace(/\[redacted\]|<redacted>|<outside workspace>|\u2026/gi, function (value, at) {
+        markers.push([at, at + value.length]);
+        return ' '.repeat(value.length);
+      });
+      function append(kind, value) {
+        if (!value) return;
+        if (!kind) { fragment.appendChild(doc.createTextNode(value)); return; }
+        if (++spans > 1200) throw new RangeError('Token limit');
+        fragment.appendChild(node(doc, 'span', 'wh-' + kind, value));
+      }
+      lex(masked, language(masked, tag), 0, function (kind, token) {
+        var end = offset + token.length;
+        while (offset < end) {
+          var mark = markers[nextMarker];
+          if (!mark || end <= mark[0]) { append(kind, ft.slice(offset, end)); break; }
+          if (offset < mark[0]) append(kind, ft.slice(offset, mark[0]));
+          if (offset <= mark[0]) append('redacted', ft.slice(mark[0], mark[1]));
+          offset = Math.min(end, mark[1]);
+          if (offset === mark[1]) nextMarker++;
+        }
+        offset = end;
+      });
+      if (fragment.textContent === ft) { pre.replaceChildren(fragment); return; }
+    } catch (_) { /* Clipped or overly complex input can always be shown verbatim. */ }
+    pre.textContent = ft;
+  }
+
   function openPop(s, row, pin) {
     var m = metaOf(row);
     var d = s && s.doc;
@@ -266,13 +497,12 @@
       host.appendChild(s.p);
     }
     s.host = host;
-    if (!s.open || s.ft !== m.ft) {
+    if (!s.open || s.ft !== m.ft || s.ref.tag !== m.tag) {
       s.gen += 1;
-      s.pre.textContent = m.ft;
+      paint(s.pre, m.ft, m.tag);
       s.pre.scrollTop = 0;
       clearTimeout(s.ct);
-      s.copy.textContent = 'Copy';
-      s.copy.classList.remove('is-copied');
+      setCopied(s, false);
     }
     s.a = row;
     s.scope = m.scope;
@@ -286,13 +516,6 @@
     placePop(s);
   }
 
-  function leavePop(s, row, to) {
-    if (!s.open || s.pinOn || (row && row !== s.a)) return;
-    if (to && (s.p.contains(to) || (s.a && s.a.contains(to)))) return;
-    clearTimeout(s.ht);
-    s.ht = setTimeout(function () { if (s.open && !s.pinOn) closePop(s, false); }, 180);
-  }
-
   function copyPop(s) {
     if (!s.open || !s.ft) return;
     var d = s.doc;
@@ -304,12 +527,8 @@
     var done = function (ok) {
       if (!ok || !alive()) return;
       clearTimeout(s.ct);
-      b.textContent = 'Copied';
-      b.classList.add('is-copied');
-      s.ct = setTimeout(function () {
-        b.textContent = 'Copy';
-        b.classList.remove('is-copied');
-      }, 1500);
+      setCopied(s, true);
+      s.ct = setTimeout(function () { setCopied(s, false); }, 1500);
     };
     var fb = function () {
       if (!alive()) return false;
@@ -347,9 +566,10 @@
     var p = node(d, 'div', 'work-pop', null, { role: 'dialog', 'aria-label': 'Full command', 'data-pinned': 'false' });
     if (typeof p.showPopover === 'function') p.setAttribute('popover', 'manual');
     p.hidden = true;
-    var pin = node(d, 'button', 'work-pop-btn work-pop-pin', 'Pin', { type: 'button', 'aria-pressed': 'false' });
-    var copy = node(d, 'button', 'work-pop-btn work-pop-copy', 'Copy', { type: 'button' });
-    var cls = node(d, 'button', 'work-pop-btn work-pop-close', '\u00d7', { type: 'button', 'aria-label': 'Close' });
+    var pin = iconButton(d, 'pin', 'Pin');
+    pin.setAttribute('aria-pressed', 'false');
+    var copy = iconButton(d, 'copy', 'Copy');
+    var cls = iconButton(d, 'close', 'Close');
     var act = node(d, 'div', 'work-pop-actions');
     act.appendChild(pin);
     act.appendChild(copy);
@@ -361,51 +581,107 @@
     p.appendChild(head);
     p.appendChild(pre);
     var s = {
-      doc: d, p: p, host: null, pre: pre, pin: pin, copy: copy,
+      doc: d, p: p, host: null, pre: pre, pin: pin, copy: copy, copyPath: copy.querySelector('path'),
       open: false, pinOn: false, a: null, scope: null, ref: null, ft: '', gen: 0,
-      ht: null, ct: null, skip: null, esc: 0,
+      ht: null, ct: null, esc: 0, peekTimer: null, inside: false,
     };
     DOC_POPS.set(d, s);
     var tog = function (row) {
       if (s.open && s.pinOn && s.a === row) closePop(s, false);
       else openPop(s, row, true);
     };
-    var ent = function (ev) {
-      var row = fullHit(d, ev.target);
-      if (!row || (ev.type === 'mouseover' ? (ev.relatedTarget && row.contains(ev.relatedTarget)) : s.skip === row)) return;
-      clearTimeout(s.ht);
-      if (!s.open || !s.pinOn || s.a === row) openPop(s, row, s.pinOn && s.a === row);
-    };
-    on(p, 'mouseenter mouseover focusin', function () { clearTimeout(s.ht); });
-    on(p, 'mouseout focusout', function (ev) { leavePop(s, null, ev.relatedTarget); });
+    var win = d.defaultView || root;
+    var nav = win.navigator;
+    var mac = /Mac|iP(hone|ad|od)/i.test((nav.userAgentData && nav.userAgentData.platform) || nav.platform);
+    var modifier = mac ? 'Meta' : 'Alt';
+    var hovered = null, used = false, chord = false, released = false;
+    function modified(ev) {
+      return !ev.ctrlKey && !ev.shiftKey && (mac ? ev.metaKey && !ev.altKey : ev.altKey && !ev.metaKey) &&
+        !(ev.getModifierState && ev.getModifierState('AltGraph'));
+    }
+    function interacting() {
+      var sel = win.getSelection();
+      return s.inside || p.contains(d.activeElement) ||
+        (sel && !sel.isCollapsed && (p.contains(sel.anchorNode) || p.contains(sel.focusNode)));
+    }
+    function dismissPeek(force) {
+      clearTimeout(s.peekTimer);
+      if (s.open && !s.pinOn && (force || !interacting())) closePop(s, false);
+    }
+    function resetInput() {
+      hovered = null;
+      used = chord = false;
+      dismissPeek(true);
+    }
+    function preview() {
+      if (!hovered || !hovered.isConnected || !hovered.getClientRects().length || chord || s.pinOn) return;
+      released = false;
+      openPop(s, hovered, false);
+      used = true;
+    }
+    on(d, 'pointerover', function (ev) {
+      if (ev.pointerType !== 'mouse' && ev.pointerType !== 'pen') return;
+      s.inside = p.contains(ev.target);
+      if (s.inside) { clearTimeout(s.ht); return; }
+      hovered = fullHit(d, ev.target);
+      if (hovered && modified(ev) && !chord) preview();
+    });
+    on(d, 'pointerout focusout', function (ev) {
+      var to = ev.relatedTarget;
+      if (ev.type === 'pointerout') {
+        if (ev.pointerType !== 'mouse' && ev.pointerType !== 'pen') return;
+        hovered = fullHit(d, to);
+        s.inside = p.contains(to);
+        clearTimeout(s.peekTimer);
+      }
+      if (s.open && !s.pinOn && !s.inside && (released || !(s.a && s.a.contains(to)))) {
+        clearTimeout(s.ht);
+        s.ht = setTimeout(function () { dismissPeek(false); }, 180);
+      }
+    });
+    on(d, 'selectionchange', function () {
+      if ((released || !hovered) && !s.inside && !s.pinOn && s.open && !interacting()) dismissPeek(false);
+    });
+    on(d, 'wheel', function (ev) { if (modified(ev)) chord = true; dismissPeek(false); }, true);
     on(pin, 'click', function (ev) { ev.stopPropagation(); if (s.open) setPin(s, !s.pinOn); });
     on(copy, 'click', function (ev) { ev.stopPropagation(); copyPop(s); });
     on(cls, 'click', function (ev) { ev.stopPropagation(); closePop(s, true); });
-    on(d, 'mouseover focusin', ent);
-    on(d, 'mouseout focusout', function (ev) {
-      var row = fullHit(d, ev.target);
-      if (row) leavePop(s, row, ev.relatedTarget);
-    });
     on(d, 'click', function (ev) {
       var row = fullHit(d, ev.target);
-      if (!row) return;
+      if (!row || ((ev.metaKey || ev.ctrlKey || ev.shiftKey) && ev.target.closest('a'))) return;
       var win = d.defaultView || root;
       var sel = win.getSelection ? win.getSelection() : null;
       if (sel && String(sel) && row.contains(sel.anchorNode)) return;
       ev.stopPropagation();
       tog(row);
     });
+    // A toolbar tooltip also handles Escape at document capture. Close its popover first.
+    on(win, 'keydown', function (ev) {
+      if (ev.key !== 'Escape') return;
+      if (!s.open) { s.esc = 0; return; }
+      ev.preventDefault();
+      ev.stopPropagation();
+      s.esc = Date.now();
+      closePop(s, true);
+    }, true);
     on(d, 'keydown', function (ev) {
-      if (ev.key === 'Escape') {
-        if (s.open) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          s.esc = Date.now();
-          closePop(s, true);
-          return;
+      if (ev.key === modifier) {
+        if (!ev.repeat) {
+          chord = !modified(ev);
+          if (!chord && hovered && !s.pinOn) {
+            clearTimeout(s.peekTimer);
+            s.peekTimer = setTimeout(preview, 120);
+          }
         }
-        s.esc = 0;
+        return;
       }
+      if (ev.key !== 'Escape' && (ev.altKey || ev.metaKey || ev.ctrlKey)) {
+        chord = true;
+        used = false;
+        dismissPeek(false);
+        return;
+      }
+      clearTimeout(s.peekTimer);
       var row = fullHit(d, ev.target);
       if (row && (ev.key === 'Enter' || ev.key === ' ')) {
         ev.preventDefault();
@@ -413,7 +689,18 @@
         tog(row);
       }
     }, true);
+    on(d, 'keyup', function (ev) {
+      if (ev.key !== modifier) return;
+      if (!mac && used && !chord && !ev.ctrlKey) ev.preventDefault();
+      chord = used = false;
+      released = true;
+      dismissPeek(false);
+    }, true);
+    on(win, 'blur', resetInput);
+    on(d, 'visibilitychange', function () { if (d.hidden) resetInput(); });
     on(d, 'pointerdown', function (ev) {
+      clearTimeout(s.peekTimer);
+      if (ev.pointerType === 'touch') hovered = null;
       if (s.open && !p.contains(ev.target) && !fullHit(d, ev.target)) closePop(s, false);
     }, true);
     on(d, 'scroll', function (ev) {
@@ -433,12 +720,16 @@
 
   function close(doc, refocus) {
     var s = doc && DOC_POPS ? DOC_POPS.get(doc) : null;
-    if (s && (s.open || s.ft || s.pre.textContent)) closePop(s, !!refocus);
+    if (!s) return;
+    clearTimeout(s.peekTimer);
+    if (s.open || s.ft || s.pre.textContent) closePop(s, !!refocus);
   }
 
   function sync(scopeEl, opts) {
     var s = scopeEl && scopeEl.ownerDocument && DOC_POPS ? DOC_POPS.get(scopeEl.ownerDocument) : null;
-    if (!s || !s.open || s.scope !== scopeEl) return;
+    if (!s) return;
+    if (opts && (opts.hidden || opts.forceClose)) clearTimeout(s.peekTimer);
+    if (!s.open || s.scope !== scopeEl) return;
     var o = opts || {};
     if (o.forceClose || o.hidden) return closePop(s, false);
     var target = matchRow(scopeEl, s.ref);
@@ -448,13 +739,12 @@
       var tm = metaOf(target);
       if (s.a && s.a !== target) setExp(s.a, false);
       s.a = target;
-      if (tm.ft !== s.ft) {
+      if (tm.ft !== s.ft || tm.tag !== s.ref.tag) {
         s.gen += 1;
         s.ft = tm.ft;
-        s.pre.textContent = tm.ft;
+        paint(s.pre, tm.ft, tm.tag);
         clearTimeout(s.ct);
-        s.copy.textContent = 'Copy';
-        s.copy.classList.remove('is-copied');
+        setCopied(s, false);
       }
       s.ref = snapOf(scopeEl, target, tm);
       setExp(target, true);
@@ -466,10 +756,7 @@
 
   function focusAnchor(row) {
     if (!row || !row.isConnected || typeof row.focus !== 'function') return;
-    var doc = row.ownerDocument;
-    var s = doc && DOC_POPS ? DOC_POPS.get(doc) : null;
-    if (s) s.skip = row;
-    try { row.focus({ preventScroll: true }); } finally { if (s) s.skip = null; }
+    row.focus({ preventScroll: true });
   }
 
   function isOpen(doc) {
@@ -479,6 +766,7 @@
 
   root.LyraWorkPop = {
     ensure: ensure,
+    paint: paint,
     open: open,
     close: close,
     sync: sync,

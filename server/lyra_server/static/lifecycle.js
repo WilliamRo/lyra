@@ -385,11 +385,11 @@
         st.d = true;
         w.ensure(doc);
         var p = st.p; st.p = null;
-        if (p && p.r && p.r.isConnected && (!p.r.getClientRects || p.r.getClientRects().length)) w.open(p.r, p.pin);
+        if (p && p.r && p.r.isConnected && (!p.r.getClientRects || p.r.getClientRects().length)) w.open(p.r, true);
       }, function () { st.l = false; });
     }
     if (!st) {
-      st = { p: null, l: false, k: null, d: false, e: 0 };
+      st = { p: null, l: false, d: false, e: 0 };
       POP_BOOT.set(doc, st);
       var on = function (t, f, c) { doc.addEventListener(t, f, c); };
       var stop = function (e) { e.preventDefault(); e.stopPropagation(); };
@@ -397,20 +397,16 @@
         var r = t && t.closest ? t.closest('.has-full') : null;
         return r && r.ownerDocument === doc && FULL_META && FULL_META.get(r) ? r : null;
       };
-      var kick = function (r, pin) {
-        if (st.d || (!pin && st.p && st.p.pin)) return;
-        var m = FULL_META.get(r), sc = m && m.scope || r.parentElement;
-        st.p = { r: r, pin: !!(pin || (st.p && st.p.r === r && st.p.pin)), sc: sc, t: captureFullTarget(sc, r) };
+      var kick = function (r) {
+        if (st.d) return;
+        var m = FULL_META.get(r), sc = m.scope || r.parentElement;
+        st.p = st.p && st.p.r === r ? null : { r: r, sc: sc, t: captureFullTarget(sc, r) };
         loadPop();
       };
-      on('mouseover', function (e) { var r = hit(e.target); if (r && (!e.relatedTarget || !r.contains(e.relatedTarget))) kick(r, false); });
-      on('focusin', function (e) {
+      on('click', function (e) {
         var r = hit(e.target);
-        if (r) { if (st.k !== r) kick(r, false); }
-        else if (!st.d && st.p && !st.p.pin) st.p = null;
+        if (r && !((e.metaKey || e.ctrlKey || e.shiftKey) && e.target.closest('a'))) kick(r);
       });
-      on('mouseout', function (e) { if (!st.d && st.p && !st.p.pin && hit(e.target) === st.p.r && (!e.relatedTarget || !st.p.r.contains(e.relatedTarget))) st.p = null; });
-      on('click', function (e) { var r = hit(e.target); if (r) kick(r, true); });
       on('keydown', function (e) {
         if (st.d) return;
         if (e.key === 'Escape') {
@@ -418,7 +414,7 @@
           st.e = 0;
         }
         var r = hit(e.target);
-        if (r && (e.key === 'Enter' || e.key === ' ')) { stop(e); kick(r, true); }
+        if (r && (e.key === 'Enter' || e.key === ' ')) { stop(e); kick(r); }
       }, true);
       on('cancel', function (e) {
         if (e.target && e.target.tagName === 'DIALOG' && ((!st.d && st.p) || Date.now() - st.e < 120)) {
@@ -438,7 +434,7 @@
     li.tabIndex = 0;
     li.setAttribute('aria-haspopup', 'dialog');
     li.setAttribute('aria-expanded', 'false');
-    li.appendChild(node(doc, 'span', 'work-full-hint', 'Full', { 'aria-hidden': 'true' }));
+    li.appendChild(node(doc, 'span', 'work-full-hint', 'Full', { 'aria-hidden': 'true', 'data-tip': 'Hold ' + (/Mac|iP(hone|ad|od)/i.test(root.navigator.userAgentData?.platform || root.navigator.platform) ? '⌘' : 'Alt') + ' and hover to preview · Click to pin' }));
     if (FULL_META) {
       x = x || {};
       FULL_META.set(li, {
@@ -474,9 +470,7 @@
     if (!r || !r.isConnected) return;
     var doc = r.ownerDocument;
     if (popReady(doc) && wp && wp.focusAnchor) return wp.focusAnchor(r);
-    var st = doc && POP_BOOT ? POP_BOOT.get(doc) : null;
-    if (st) st.k = r;
-    try { if (r.focus) r.focus({ preventScroll: true }); } finally { if (st) st.k = null; }
+    r.focus({ preventScroll: true });
   }
 
   function syncPopovers(sc, opts) {

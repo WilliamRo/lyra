@@ -1,5 +1,4 @@
-// Lyra lazy.js: CSP-safe same-origin lazy asset loader, content-hash version map,
-// idle prefetch (respecting Save-Data), and X-Lyra-Build version-skew guard.
+// Same-origin lazy assets, Save-Data-aware prefetch and X-Lyra-Build checks.
 (function (root) {
   'use strict';
 
@@ -10,7 +9,7 @@
     "agent-memory.css": "e0fae078",
     "agent-memory.js": "fad955b9",
     "app.css": "e1d8f016",
-    "app.js": "66344ac2",
+    "app.js": "3cf75dc5",
     "avatar.css": "dc1b801d",
     "avatar.js": "54edd38d",
     "board.js": "aa080d63",
@@ -28,7 +27,7 @@
     "imgpop.css": "b7468ec4",
     "imgpop.js": "eaf35f7d",
     "lifecycle.css": "09ee7b18",
-    "lifecycle.js": "04692723",
+    "lifecycle.js": "7648e028",
     "longpress.js": "342acc6b",
     "markdown.css": "6685266a",
     "markdown.js": "720332e4",
@@ -52,11 +51,11 @@
     "tooltip.js": "167d92b3",
     "vendor/katex/katex.min.css": "717bc9ae",
     "vendor/katex/katex.min.js": "e6bfe5de",
-    "viewport-zoom.js": "5b17c32c",
+    "viewport-zoom.js": "d3b72242",
     "work-inspector.css": "acf72df7",
     "work-inspector.js": "1b6ad0ba",
-    "work-pop.css": "2e641d3b",
-    "work-pop.js": "4f741881",
+    "work-pop.css": "560ad55f",
+    "work-pop.js": "f4868ede",
     "worldmap.js": "50f87631"
   };
   /* LYRA_ASSET_VERSIONS_END */

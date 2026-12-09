@@ -861,6 +861,11 @@
       };
       var coarseLive = L.renderLive(coarseMsg, { now: 1010 });
       el.appendChild(coarseLive);
+      assert.eq(coarseLive.querySelector('.has-full, .work-full-hint'), null);
+      coarseLive.querySelector('.work-card').dispatchEvent(new PointerEvent('pointerover', {
+        bubbles: true, pointerType: 'mouse', altKey: true,
+      }));
+      assert.eq(window.LyraWorkPop.isOpen(document), false);
       assert.eq(coarseLive.hasAttribute('data-live-mode'), false);
       assert.eq(coarseLive.querySelector('.live-mode-toggle'), null);
       coarseLive.querySelector('.work-card').click();
@@ -3714,6 +3719,171 @@
     });
   });
 
+  test('dom work-pop: syntax colours preserve exact scrubbed text', function () {
+    const pre = document.createElement('pre'), paint = window.LyraWorkPop.paint;
+    const fixtures = [
+      ['execute', 'git diff --stat # note', 'flag', '--stat'],
+      ['execute', 'Get-Item $env:USERPROFILE', 'var', '$env:USERPROFILE'],
+      ['', '{"a":true,"b":12}', 'name', '"a"'],
+      ['', 'from math import sqrt\nprint(sqrt(4))', 'kw', 'import'],
+      ['', 'const message = "Hi";', 'str', '"Hi"'],
+      ['', 'interface Result { count: number }', 'kw', 'interface'],
+      ['', 'SELECT count(*) FROM jobs;', 'kw', 'FROM'],
+      ['', 'diff --git a b\n@@ -1 +1 @@\n-old\n+new', 'hunk', '@@ -1 +1 @@\n'],
+      ['bash', 'python3 -c "print(\\"two words\\")"', 'str', '\\"two words\\"'],
+      ['bash', "node -e 'const a = 1'", 'kw', 'const'],
+      ['bash', "bash -lc 'if true; then echo ok; fi'", 'kw', 'then'],
+      ['bash', "pwsh -Command 'Get-Date $env:TEMP'", 'var', '$env:TEMP'],
+      ['execute', "psql -c 'SELECT 12'", 'kw', 'SELECT'],
+      ['bash', "curl --data-raw '{\"job\":42}'", 'name', '"job"'],
+      ['bash', "python - <<'PY'\r\nimport math\r\nPY\r\n", 'kw', 'import'],
+      ['bash', 'node <<JS\nconst n=1\nJS\n', 'kw', 'const'],
+      ['bash', 'psql <<SQL\nSELECT 1', 'kw', 'SELECT'],
+      ['bash', "sh -c 'node -e \"const n=12\"'", 'kw', 'const'],
+    ];
+    for (const [tag, source, kind, expected] of fixtures) {
+      const ft = source.padEnd(2000, ' ');
+      paint(pre, ft, tag); assert.eq(pre.textContent, ft);
+      assert.ok(Array.from(pre.getElementsByClassName('wh-' + kind)).some(el => el.textContent === expected), source);
+    }
+    const marks = ['[redacted]', '<redacted>', '<outside workspace>', '…'];
+    const markup = '<img onerror> </pre> 🦦\t' + marks.join(' ') + '\r\n';
+    for (const prefix of ['echo "', 'SELECT ', '{"x":"', '+', 'unknown prose: ']) {
+      const ft = prefix + markup;
+      paint(pre, ft, ''); assert.eq(pre.textContent, ft);
+      assert.deep(Array.from(pre.querySelectorAll('.wh-redacted'), el => el.textContent), marks);
+      assert.ok(Array.from(pre.querySelectorAll('*')).every(el =>
+        el.tagName === 'SPAN' && el.getAttributeNames().join() === 'class'));
+    }
+    paint(pre, 'ordinary prose without a language signal', '');
+    assert.eq(pre.childElementCount, 0);
+    paint(pre, 'git status'.padEnd(2001, 'x'), 'bash');
+    assert.eq(pre.childElementCount, 0, 'over budget falls back to plain text');
+    const dense = "const " + "0''".repeat(660);
+    paint(pre, dense, ''); assert.eq(pre.textContent, dense);
+    assert.eq(pre.childElementCount, 0, 'more than 1,200 spans falls back to plain text');
+    let seed = 243;
+    const alphabet = 'z\\\'"\t\r\n$-[]#<>\u0000\ud800\udc00…🚲';
+    for (let n = 0; n < 40; n++) {
+      let ft = '';
+      while (ft.length < 2000) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        ft += alphabet[seed % alphabet.length];
+      }
+      paint(pre, ft, 'execute'); assert.eq(pre.textContent, ft);
+      assert.ok(pre.childElementCount <= 1200);
+    }
+    const typical = 'git status --short # check\n'.repeat(80).slice(0, 2000), samples = [];
+    for (let i = 0; i < 11; i++) {
+      const start = performance.now(); paint(pre, typical, 'bash');
+      samples.push(performance.now() - start);
+    }
+    assert.ok(samples.sort((a, b) => a - b)[5] < 5, 'median 2,000-character command below 5 ms');
+    for (const ft of ['"' + 'x'.repeat(1999), '\\'.repeat(2000), '<<'.repeat(1000), '0 '.repeat(1000)]) {
+      const start = performance.now(); paint(pre, ft, 'execute');
+      assert.ok(performance.now() - start < 50, 'adversarial input below 50 ms');
+      assert.eq(pre.textContent, ft);
+    }
+  });
+
+  test('dom work-pop: per-pointer modifiers, shortcut chords and touch on Windows, Linux and Mac', async function () {
+    for (const platform of ['Win32', 'Linux x86_64', 'MacIntel']) {
+      const frame = document.createElement('iframe');
+      stage().appendChild(frame);
+      try {
+        const w = frame.contentWindow, doc = w.document;
+        Object.defineProperty(w.navigator, 'userAgentData', { value: { platform } });
+        const card = L.renderLive({
+          id: 243, state: 'delivered', recipient: { id: 2 }, sender: { id: 1 },
+          progress: { phase: 'working', bullets: [
+            { tag: 'bash', text: 'one', full_text: 'echo one' },
+            { tag: 'bash', text: 'two', full_text: 'echo two' },
+          ] },
+        }, { document: doc, agentStatus: 'working' });
+        doc.body.appendChild(card);
+        const [row, other] = card.querySelectorAll('.has-full');
+        const pop = doc.querySelector('.work-pop'), mac = platform === 'MacIntel';
+        const mod = mac ? 'Meta' : 'Alt', held = mac ? { metaKey: true } : { altKey: true };
+        function key(name, type, options) {
+          const ev = new w.KeyboardEvent(type, Object.assign({ key: name, bubbles: true, cancelable: true }, options));
+          (doc.activeElement || row).dispatchEvent(ev);
+          return ev;
+        }
+        function over(target, options, pointerType) {
+          target.dispatchEvent(new w.PointerEvent('pointerover', Object.assign({ pointerType: pointerType || 'mouse', bubbles: true }, options)));
+        }
+        row.focus();
+        over(row);
+        assert.ok(pop.hidden);
+        over(row, { altKey: true, ctrlKey: true });
+        over(row, mac ? { altKey: true } : { metaKey: true });
+        assert.ok(pop.hidden, 'AltGr and the other platform modifier pass through');
+        key(mod, 'keydown', held);
+        window.LyraWorkPop.close(doc);
+        await wait(160);
+        assert.ok(pop.hidden, 'navigation cancels pending preview');
+        key(mod, 'keyup');
+        key(mod, 'keydown', held);
+        key('d', 'keydown', held);
+        await wait(160);
+        assert.ok(pop.hidden, 'quick shortcut never flashes a preview');
+        assert.ok(!key(mod, 'keyup').defaultPrevented);
+        key(mod, 'keydown', held);
+        await wait(160);
+        assert.ok(!pop.hidden && pop.dataset.pinned === 'false', 'resting pointer reveals after hold');
+        over(other, held, 'pen');
+        assert.eq(pop.querySelector('pre').textContent, 'echo two');
+        assert.eq(key(mod, 'keyup').defaultPrevented, !mac);
+        assert.ok(pop.hidden);
+        over(row, held);
+        assert.ok(!key('d', 'keydown', held).defaultPrevented && pop.hidden, 'shortcut dismisses without interception');
+        assert.ok(!key(mod, 'keyup').defaultPrevented);
+        over(row, held);
+        over(pop.querySelector('pre'), held);
+        const range = doc.createRange(), selection = w.getSelection();
+        range.selectNodeContents(pop.querySelector('pre')); selection.addRange(range);
+        assert.ok(!key('c', 'keydown', held).defaultPrevented && !pop.hidden, 'selection shortcut passes through');
+        key(mod, 'keyup');
+        assert.ok(!pop.hidden, 'release inside keeps preview');
+        selection.removeAllRanges();
+        pop.dispatchEvent(new w.PointerEvent('pointerout', { pointerType: 'mouse', bubbles: true, relatedTarget: doc.body }));
+        await wait(220);
+        assert.ok(pop.hidden);
+        over(row, held);
+        row.dispatchEvent(new w.WheelEvent('wheel', Object.assign({ bubbles: true }, held)));
+        assert.ok(pop.hidden);
+        key(mod, 'keyup');
+        over(row, held);
+        w.dispatchEvent(new w.Event('blur'));
+        assert.ok(pop.hidden);
+        over(row, held, 'touch');
+        assert.ok(pop.hidden);
+        row.click();
+        key(mod, 'keyup');
+        assert.eq(pop.dataset.pinned, 'true', 'tap pins on a hybrid device');
+        row.click();
+        assert.ok(pop.hidden);
+        key('Enter', 'keydown');
+        assert.eq(pop.dataset.pinned, 'true');
+        key('Escape', 'keydown');
+        assert.ok(pop.hidden && doc.activeElement === row);
+      } finally { frame.remove(); }
+    }
+  });
+
+  function checkWorkButton(pop, name, label, path, tooltip) {
+    var button = pop.querySelector('.work-pop-' + name);
+    assert.eq(button.getAttribute('aria-label'), label);
+    assert.eq(button.title, tooltip || label);
+    assert.eq(button.textContent, '');
+    var svg = button.querySelector('svg');
+    assert.eq(svg.namespaceURI, 'http://www.w3.org/2000/svg');
+    assert.eq(svg.getAttribute('aria-hidden'), 'true');
+    assert.eq(svg.getAttribute('viewBox'), '0 0 24 24');
+    assert.eq(svg.querySelector('path').getAttribute('d'), path);
+    return button;
+  }
+
   test('dom work-pop: hover, newline preservation, pin, copy, Esc in <dialog>, and SSE stability (Task #235)', function () {
     localStorage.removeItem('lyra.liveProgressMode');
     var WP = window.LyraWorkPop;
@@ -3745,17 +3915,25 @@
     assert.ok(rowFull.classList.contains('has-full') && rowFull.querySelector('.work-full-hint').textContent === 'Full', 'Detail shows Full cue');
     assert.eq(rowFull.querySelector('.work-text').textContent, 'export FOO=bar python3...', '.work-text kept pure');
 
-    // Hover opens popover with preserved newlines inside the modal <dialog>.
-    rowFull.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    rowFull.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+    rowFull.focus();
+    assert.ok(!WP.isOpen(document), 'bare hover and focus leave the popover closed');
+    var mac = /Mac|iP(hone|ad|od)/i.test(navigator.userAgentData?.platform || navigator.platform);
+    rowFull.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse', metaKey: mac, altKey: !mac }));
     var pop = document.querySelector('.work-pop');
-    assert.ok(pop && !pop.hidden && WP.isOpen(document), 'hover opens work-pop');
+    assert.ok(pop && !pop.hidden && WP.isOpen(document), 'modifier-hover opens work-pop');
     assert.ok(dlg.contains(pop), 'popover mounted inside open <dialog> top-layer');
+    var pinPath = 'M9 4h6l-1 5 3 3H7l3-3-1-5zM12 15v5';
+    assert.eq(checkWorkButton(pop, 'pin', 'Pin', pinPath).getAttribute('aria-pressed'), 'false');
+    checkWorkButton(pop, 'copy', 'Copy', 'M9 9h10.5v10.5H9zM5 15V4.5h10.5');
+    checkWorkButton(pop, 'close', 'Close', 'M5 5l14 14M19 5L5 19');
     var pre = pop.querySelector('.work-pop-body');
     assert.eq(pre.textContent, longBody, 'preserves newlines cleanly');
 
     // Click row pins; subsequent SSE update preserves pinned popover and scrollTop; Copy copies exact text.
     rowFull.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     assert.eq(pop.getAttribute('data-pinned'), 'true', 'click pins popover');
+    assert.eq(checkWorkButton(pop, 'pin', 'Pin', pinPath, 'Unpin').getAttribute('aria-pressed'), 'true');
     pre.scrollTop = 48;
     var savedScroll = pre.scrollTop;
     assert.ok(savedScroll > 0, 'body is scrollable');
@@ -3787,7 +3965,8 @@
     try {
       pop.querySelector('.work-pop-copy').click();
       assert.eq(copied, longBody, 'Copy captures exact newline-preserved full_text');
-      assert.eq(pop.querySelector('.work-pop-copy').textContent, 'Copied');
+      var check = checkWorkButton(pop, 'copy', 'Copied', 'M5 12.5l4.5 4.5L19 7.5');
+      assert.ok(check.classList.contains('is-copied'));
     } finally {
       document.execCommand = origExec;
       if (clipDesc) Object.defineProperty(navigator, 'clipboard', clipDesc);
@@ -3946,7 +4125,8 @@
 
     return Promise.resolve().then(function () {
       assert.eq(execCalls, 0, 'rejected async copy MUST NOT fall back to execCommand with pre-redacted text');
-      assert.eq(pop.querySelector('.work-pop-copy').textContent, 'Copy', 'Copy button not marked Copied after stale rejection');
+      var copy = checkWorkButton(pop, 'copy', 'Copy', 'M9 9h10.5v10.5H9zM5 15V4.5h10.5');
+      assert.ok(!copy.classList.contains('is-copied'), 'stale rejection leaves Copy ready');
 
       // Pending copy also aborts if popover closes before Promise rejects.
       rejectWrite = null;

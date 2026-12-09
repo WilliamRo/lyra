@@ -84,7 +84,7 @@
   };
 
   function isExcludedTarget(el) {
-    return !!(el && el.closest && el.closest('#imgpop-dialog, #th-gantt, .tg-root'));
+    return !!(el && el.closest && el.closest('#imgpop-dialog, #th-gantt, .tg-root, .work-pop'));
   }
 
   function create(opts) {

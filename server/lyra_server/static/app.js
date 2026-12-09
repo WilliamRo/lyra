@@ -545,7 +545,7 @@ function onColdZoomWheel(ev) {
   if (ev.ctrlKey || ev.shiftKey || !ev.deltaY) return;
   const modOk = isMacViewport ? ((ev.metaKey && !ev.altKey) || (ev.altKey && !ev.metaKey)) : (ev.altKey && !ev.metaKey);
   if (!modOk) return;
-  if (ev.target && ev.target.closest && ev.target.closest('#imgpop-dialog, #th-gantt, .tg-root')) return;
+  if (ev.target && ev.target.closest && ev.target.closest('#imgpop-dialog, #th-gantt, .tg-root, .work-pop')) return;
   ev.preventDefault();
   if (ev.altKey) coldAltZoomed = true;
   pendingZoomWheels.push({ deltaY: ev.deltaY, deltaMode: ev.deltaMode, clientX: ev.clientX, clientY: ev.clientY, altKey: ev.altKey });

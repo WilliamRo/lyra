@@ -16,7 +16,8 @@ class ProgressAudienceTests(ServerCase):
         'title':'Inspect', 'assignee_ids':[worker.pid, peer.pid]})['task']
     path = f"conversations/{task['conversation_id']}/messages"
     packet = {'phase':'working', 'summary':'private summary',
-              'bullets':[{'tag':'private-tool','state':'active','text':'private detail'}]}
+              'bullets':[{'tag':'private-tool','state':'active','text':'private detail',
+                          'summary':'owner intent sentinel', 'full_text':'owner command sentinel'}]}
     coarse = [{'state':'active','text':'Used a tool'}]
 
     def send_claim(sender, route, visibility):
@@ -83,7 +84,7 @@ class ProgressAudienceTests(ServerCase):
     self.clock.advance(3)
     packet_v2 = {
       'phase': 'working', 'summary': 'private summary v2',
-      'bullets': [{'tag': 'private-tool', 'state': 'active', 'text': 'private detail', 'full_text': 'private\ndetail full'}],
+      'bullets': [{'tag': 'private-tool', 'state': 'active', 'text': 'private detail', 'full_text': 'private\ndetail full', 'summary': 'owner intent sentinel'}],
     }
     reply = self.api(worker, 'PUT', route, packet_v2)
     self.assertEqual((reply['progress_audience'], reply['progress']['summary'], reply['progress']['bullets']),
@@ -107,6 +108,39 @@ class ProgressAudienceTests(ServerCase):
     self.assertNotIn('private summary', joined_guest_sse)
     self.assertNotIn('private detail', joined_guest_sse)
     self.assertNotIn('full_text', joined_guest_sse)
+
+    # Attach before the next write for live delivery, then reconnect from the same cursor for replay.
+    # The visible checkpoint bounds both negative guest assertions without a timeout.
+    cursor = self.app.events.latest_id()
+    url = self.base + f'/api/v1/events?last={cursor}&resume=2'
+
+    def through(stream, event):
+      lines = []
+      for _ in range(120):
+        line = stream.readline().decode('utf-8')
+        self.assertTrue(line, 'SSE ended before checkpoint')
+        lines.append(line)
+        if line == '\n' and any(x == f'event: {event}\n' for x in lines[-4:]):
+          return ''.join(lines)
+      self.fail(f'missing {event} in SSE stream')
+
+    def check_views(owner_stream, guest_stream):
+      visible = through(owner_stream, 'message_progress')
+      self.assertIn('owner intent sentinel', visible)
+      self.assertIn('owner command sentinel', visible)
+      safe = through(guest_stream, 'message')
+      for field in ('message_progress', 'full_text', 'owner intent sentinel', 'owner command sentinel'):
+        self.assertNotIn(field, safe)
+
+    with owner.opener.open(url, timeout=5) as os_live, guest.opener.open(url, timeout=5) as gs_live:
+      for stream in (os_live, gs_live):
+        through(stream, 'replay_end')
+      self.clock.advance(3)
+      self.api(worker, 'PUT', route, packet)
+      self.api(owner, 'POST', path, {'body': 'Stream checkpoint'})
+      check_views(os_live, gs_live)
+    with owner.opener.open(url, timeout=5) as os_replay, guest.opener.open(url, timeout=5) as gs_replay:
+      check_views(os_replay, gs_replay)
 
     # Comment threads on guest-shared tasks follow the same strict viewer isolation.
     thread_res = self.api(owner, 'POST', f'messages/{mid}/comments', {
