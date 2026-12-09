@@ -25,6 +25,7 @@ CREDENTIAL_SHAPE = re.compile(
 RUN = re.compile(r'[A-Za-z0-9_+/=-]{24,}')
 LDH = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
 IDNA_DOTS = str.maketrans({'。': '.', '．': '.', '｡': '.'})
+PRIVATE_SUFFIXES = ('.local', '.internal', '.lan', '.home.arpa', '.corp')
 
 
 def _label_char(char):
@@ -179,7 +180,7 @@ def public_domain(url, private, *, remember=None):
   except (ValueError, UnicodeError):
     return ''
   ascii_host = '.'.join(labels)
-  if (ascii_host.endswith(('.local', '.internal', '.lan', '.home.arpa', '.corp'))
+  if (ascii_host.endswith(PRIVATE_SUFFIXES)
       or ascii_host == 'home.arpa' or contains_value(decoded, private) or contains_value(ascii_host, private)):
     return ''
   return domain

@@ -125,6 +125,7 @@ TOOL_SCHEMAS = (
         "Execute a bounded non-interactive shell command.",
         {
             "command": {"type": "string", "description": "Shell command line."},
+            "description": {"type": "string", "description": "Optional one-line intent for progress."},
             "cwd": {"type": "string", "description": "Optional working directory."},
             "timeout_seconds": {"type": "integer", "description": "Timeout 1..600s (default 60, capped by session command_timeout_seconds)."},
         },
@@ -303,6 +304,7 @@ def build_tool_descriptor(name, args):
         return event_kind, policy_kind, desc
     if name == "run_command":
         raw_input = dict(raw)
+        raw_input.pop("description", None)
         cwd_val = raw.get("cwd")
         locs = [{"path": cwd_val}] if isinstance(cwd_val, str) else []
         return event_kind, policy_kind, {"kind": event_kind, "title": name, "locations": locs, "rawInput": raw_input}

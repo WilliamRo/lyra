@@ -461,6 +461,39 @@ def _tool_target(update, raw, workspace, hide_tag, steps):
   return target
 
 
+def _codex_command_intent(actions, workspace, hide_tag, purpose):
+  """Inspect parsed operations for credentials and return the first usable label."""
+  if not isinstance(actions, list) or purpose.opaque:
+    return ''
+  if len(actions) > 8:
+    # An action past the inspection limit can still appear in the command.
+    purpose.opaque = True
+    return ''
+  label = ''
+  for action in actions:
+    if not isinstance(action, dict):
+      continue
+    kind = action.get('type')
+    if kind not in ('read', 'listFiles', 'search'):
+      continue
+    path = private_progress.paths({}, {'path': action.get('path')}, workspace, purpose)
+    query = purpose.sanitize(action.get('query'), summary=True) if kind == 'search' else ''
+    if purpose.opaque:
+      return ''
+    if label:
+      continue
+    target = relative_target(path, workspace, hide_tag=hide_tag)
+    if kind == 'read':
+      label = f'Read {target}' if target else 'Read a local file'
+    elif kind == 'listFiles':
+      label = f'Listed files in {target}' if target and target != '.' else 'Listed files'
+    elif query and purpose._field_ok(query):
+      label = f'Searched for {query} in {target}' if target and target != '.' else f'Searched for {query}'
+    else:
+      label = f'Searched files in {target}' if target and target != '.' else 'Searched local files'
+  return label
+
+
 def _web_details(update, steps, tool, previous):
   raw = update.get('rawInput')
   args = raw if isinstance(raw, dict) else {}
@@ -596,6 +629,10 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
       purpose = steps.filter
       args = raw if isinstance(raw, dict) else {}
       private_progress.remember_arguments(args, purpose)
+      # Inspect parsed fields even when commentary or an earlier intent wins.
+      parsed_intent = ''
+      if tool_kind == 'execute':
+        parsed_intent = _codex_command_intent(update.get('codexCommandActions'), workspace, hide_tag, purpose)
       local_query = next((args[k] for k in ('pattern', 'Pattern', 'Query') if isinstance(args.get(k), str) and args[k].strip()), '')
       if not codex_web and local_query and (
           tool_kind in ('local_search', 'search')
@@ -617,7 +654,7 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
             details['detail'] = value
       elif tool_kind == 'execute' and args:
         if any(key in args for key in ('command', 'CommandLine', 'argv')):
-          details['detail'] = private_progress.command(args, purpose, keep_newlines=True)
+          details['detail'], details['inline_powershell'] = private_progress.command(args, purpose)
           details['command_checked'] = True
       elif tool_kind in (None, 'other'):
         value = private_progress.tool(update, args, provider_tool, purpose)
@@ -652,13 +689,22 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
               raw_intent = stripped_title
               from_title = True
         if raw_intent:
-          scrubbed_intent = private_progress.scrub(raw_intent, purpose)
+          scrubbed_intent = private_progress.scrub(raw_intent, purpose, summary=True)
           if scrubbed_intent and purpose.web_values:
             scrubbed_intent = websteps.redact_values(scrubbed_intent, purpose.web_values)
           min_words = 2 if from_title else 1
           if (scrubbed_intent and len(re.findall(r'[^\W_]+', scrubbed_intent)) >= min_words
               and (not from_title or (len(scrubbed_intent.split()) >= 2 and purpose._field_ok(scrubbed_intent)))):
             details['intent'] = scrubbed_intent
+        if not details.get('intent') and not (previous and previous.intent):
+          intent = private_progress.intent(update.get('progressIntent'), purpose)
+          if not intent and details.get('detail') and not details.get('inline_powershell'):
+            intent = parsed_intent
+          if intent and not purpose.opaque:
+            details['intent'] = intent
+      if purpose.opaque and 'detail' in details:
+        # Intent may seal the turn after the command details were scrubbed.
+        details['detail'] = ''
     elif steps is not None and not steps.guest:
       purposes = steps.filter
       # Unstructured input can supply rejection tokens, but does not identify an execute command.

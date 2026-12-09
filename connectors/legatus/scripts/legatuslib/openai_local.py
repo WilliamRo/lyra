@@ -1325,6 +1325,8 @@ class OpenAILocalSession:
 
                     tool_results = []
                     for cid, fname, parsed_args, _, granted, policy_kind, descriptor, _ in auth_decisions:
+                        if fname == "run_command" and not self.guest_turn:
+                            descriptor["progressIntent"] = parsed_args.get("description")
                         self._emit_normalized({"sessionUpdate": "tool_call", "toolCallId": cid, **descriptor})
                         event_tool = descriptor.get("kind") or "other"
                         self._tool_kinds[cid] = event_tool

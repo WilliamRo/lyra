@@ -928,3 +928,40 @@ class WorkStepTests(unittest.TestCase):
     self.assertEqual(session.client.progress.call_count, 2)
     self.assertEqual(session.client.progress.call_args_list[1].args,
                      (8, 'working', 'Working', [{'state': 'active', 'text': 'echo one echo two'}]))
+
+  def test_provider_intents_respect_private_audience_and_redaction_gates(self):
+    secret = 'FixtureAccess901'
+    host = 'private.relay.invalid'
+    home = (Path.home() / 'fixture-private').as_posix()
+    intent = f'Check the fixture at {home} using https://{host}/?token={secret}'
+    cases = (
+      ('agy', {'toolSummary': intent}, {}),
+      ('grok', {'description': intent}, {'_meta': {'x.ai/tool': {'kind': 'execute', 'name': 'Shell'}}}),
+      ('claude', {'description': intent}, {}),
+      ('local', {}, {'progressIntent': intent}),
+    )
+    for adapter, args, fields in cases:
+      for visibility in ('private', 'guest', 'denied', 'opaque', 'withheld'):
+        with self.subTest(adapter=adapter, visibility=visibility):
+          summary = Summary(workspace=self.workspace, audience='private', guest=visibility == 'guest')
+          call = dict(sessionUpdate='tool_call', toolCallId='call', kind='execute',
+                      rawInput={'command': 'echo fixture', **args}, **fields)
+          if visibility == 'opaque':
+            summary.steps.filter.opaque = True
+          if visibility == 'withheld':
+            call.update(kind='search', rawInput={'query': f'lookup TOKEN={secret}', **args})
+            call.pop('_meta', None)
+          for event in normalize(call, self.workspace, steps=summary.steps):
+            summary.consume(event)
+          if visibility == 'denied':
+            summary.consume({'kind': 'approval.decided', 'id': 'call', 'tool': 'execute',
+                             'denied': True, 'policy': 'read_only'})
+          for tagged in (True, False):
+            row = summary.steps.packet(tagged=tagged)['bullets'][0]
+            if visibility == 'private':
+              self.assertTrue(row['summary'].startswith('Check the fixture'))
+            else:
+              self.assertNotIn('summary', row)
+              self.assertNotIn('full_text', row)
+            for marker in (secret, host, home):
+              self.assertNotIn(marker, str(row))

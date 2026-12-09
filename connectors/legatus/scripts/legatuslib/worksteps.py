@@ -304,10 +304,10 @@ class PurposeFilter:
       return ''
     return text
 
-  def sanitize(self, value, *, web_detail=False):
+  def sanitize(self, value, *, web_detail=False, summary=False):
     """Redact before a caller clips or caches. Field rejection stays in safe()."""
     if self.rich:
-      value = private_progress.scrub(value, self)
+      value = private_progress.scrub(value, self, summary=summary)
     if self.opaque or not isinstance(value, str) or not value or len(value) > 4096:
       return ''
     if any(unicodedata.category(c) in ('Cc', 'Cf', 'Cs', 'Zl', 'Zp') for c in value):
@@ -396,6 +396,7 @@ class Step:
   withheld: bool = False
   grok_search: bool = field(default=False, compare=False)
   detail: str = ''
+  inline_powershell: bool = False
 
   def source_ready(self):
     return bool(self.detail) or self.kind not in ('execute', 'other') or (self.command_checked and not self.parse_failed)
@@ -408,6 +409,20 @@ _SETUP_COMMANDS = frozenset(('cd', 'pushd', 'popd', 'export', 'set', 'unset', 't
 _CMD_WRAPPERS = frozenset(('env', 'sudo', 'time', 'command', 'nohup', 'nice', 'timeout'))
 _PIPE_OPS = frozenset(('|', '||', '>', '>>', '1>', '1>>', '2>', '2>>', '&>', '2>&1', '1>&2', '<', '<<', '<<<'))
 _GENERIC_SUMMARIES = frozenset(('Ran a command', 'Used a tool', 'Searched files', 'Read a file', 'Edited a file'))
+_PYTHON_PROGRAM = re.compile(r'python(?:\d+(?:\.\d+)*)?')
+_HEREDOC = re.compile(r'''^([\w.+-]+)(?:[ \t]+-)?[ \t]*<<(-?)[ \t]*(['"]?)(\w+)\3[ \t]*$''')
+_SCRIPT_LANGUAGES = {'python': 'Python', 'node': 'JavaScript', 'bash': 'shell',
+                     'sh': 'shell', 'zsh': 'shell', 'psql': 'SQL'}
+_HTTP_METHODS = frozenset(('GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'TRACE', 'CONNECT'))
+_CURL_DATA = frozenset(('--data', '--data-raw', '--data-binary', '--data-ascii', '--data-urlencode',
+                        '--json', '--form', '--form-string'))
+_CURL_SHORT_VALUE = {
+  'X': '--request', 'd': '--data', 'F': '--form', 'T': '--upload-file',
+  'H': '--header', 'u': '--user', 'o': '--output', 'A': '--user-agent', 'b': '--cookie',
+  'C': '--continue-at', 'm': '--max-time', 'w': '--write-out', 'x': '--proxy',
+}
+_CURL_SHORT_FLAG = frozenset('46BfGgIiJkLlNnOqRSsVv')
+_CURL_VALUE = _CURL_DATA | frozenset(_CURL_SHORT_VALUE.values())
 
 
 def _clip_summary(text, limit=MAX_BULLET_SUMMARY):
@@ -667,9 +682,68 @@ def _unittest_summary(args):
   return 'Run unittest'
 
 
+def _script_label(language, lines):
+  return f'Ran an inline {language} script ({lines} {"line" if lines == 1 else "lines"})'
+
+
+def _heredoc_summary(detail):
+  header, _, body = detail.partition('\n')
+  match = _HEREDOC.fullmatch(header)
+  if not match:
+    return ''
+  program, strip_tabs, _, delimiter = match.groups()
+  language = _SCRIPT_LANGUAGES.get('python' if _PYTHON_PROGRAM.fullmatch(program) else program)
+  if not language:
+    return ''
+  for count, line in enumerate(body.split('\n')):
+    if (line.lstrip('\t') if strip_tabs else line) == delimiter:
+      return _script_label(language, count)
+  return ''
+
+
+def _curl_summary(args):
+  method = ''
+  data = upload = head = get = False
+  options = iter(args)
+  for arg in options:
+    if arg == '--':
+      break
+    if arg.startswith('--'):
+      name, equals, value = arg.partition('=')
+      if name in _CURL_VALUE and not equals:
+        value = next(options, '')
+    elif arg.startswith('-') and len(arg) > 1:
+      name, value = '', ''
+      for index, flag in enumerate(arg[1:], 2):
+        if flag in _CURL_SHORT_VALUE:
+          name = _CURL_SHORT_VALUE[flag]
+          value = arg[index:] or next(options, '')
+          break
+        if flag not in _CURL_SHORT_FLAG:
+          return 'Sent an HTTP request'
+        head |= flag == 'I'
+        get |= flag == 'G'
+    else:
+      continue
+    if name == '--request':
+      method = value.upper() or 'request'
+    head |= name == '--head'
+    get |= name == '--get'
+    data |= name in _CURL_DATA
+    upload |= name == '--upload-file'
+  method = method or ('HEAD' if head else 'GET' if get else 'POST' if data else 'PUT' if upload
+                      else 'request' if '…' in args else 'GET')
+  return 'Sent an HTTP ' + (method if method in _HTTP_METHODS else 'request')
+
+
 def _command_semantic_summary(detail):
   if not isinstance(detail, str) or not detail.strip():
     return ''
+  heredoc = _heredoc_summary(detail)
+  if heredoc:
+    return heredoc
+  if re.match(r'(?i)(?:(?:Get|Set|Write|Read|Select|Where|ForEach|Out|New|Test)-[A-Z]|\$[\w:]+\s*=)', detail):
+    return _script_label('PowerShell', detail.count('\n') + 1)
   for seg in _split_shell_segments(detail):
     stripped = seg.lstrip()
     if not stripped or stripped.startswith('#'):
@@ -708,8 +782,14 @@ def _command_semantic_summary(detail):
     raw_prog = PureWindowsPath(tokens[0]).name.lower().removesuffix('.exe')
     if raw_prog in _SETUP_COMMANDS:
       continue
-    prog = 'python' if (raw_prog == 'py' or re.fullmatch(r'python(?:\d+(?:\.\d+)*)?', raw_prog)) else raw_prog
+    prog = 'python' if raw_prog == 'py' or _PYTHON_PROGRAM.fullmatch(raw_prog) else raw_prog
     args = tokens[1:]
+    if prog == 'curl':
+      return _curl_summary(args)
+    if prog in ('powershell', 'pwsh'):
+      for i, arg in enumerate(args[:-1]):
+        if arg.lower() in ('-command', '-c'):
+          return _script_label('PowerShell', ' '.join(args[i + 1:]).count('\n') + 1)
     if prog == 'git':
       return _git_summary(args)
     if prog == 'pytest':
@@ -733,8 +813,8 @@ def _command_semantic_summary(detail):
           if re.fullmatch(r'[A-Za-z0-9._-]+', mod) and '…' not in mod:
             return f'python -m {mod}'
           return ''
-        if a == '-c':
-          return ''
+        if a == '-c' and i + 1 < len(args):
+          return _script_label('Python', args[i + 1].count('\n') + 1)
         if a.startswith('-'):
           i += 1
           continue
@@ -743,9 +823,9 @@ def _command_semantic_summary(detail):
       return ''
     if prog == 'node':
       check = False
-      for a in args:
-        if a in ('-e', '--eval', '-p', '--print'):
-          return ''
+      for i, a in enumerate(args):
+        if a in ('-e', '--eval', '-p', '--print') and i + 1 < len(args):
+          return _script_label('JavaScript', args[i + 1].count('\n') + 1)
         if a in ('-c', '--check'):
           check = True
           continue
@@ -927,11 +1007,11 @@ class Bullet:
       sm = _clip_summary(self.summary)
       if sm:
         row['summary'] = sm
-    if self.full_text:
-      ft = self.full_text
+    if self.full_text and (was_clipped or self.full_text != self.text):
+      ft = private_progress.shorten_home(self.full_text)
       if len(ft) > MAX_BULLET_FULL_TEXT:
         ft = ft[:MAX_BULLET_FULL_TEXT - 1].rstrip() + '…'
-      if ft and ft != shown and (was_clipped or ft != self.text):
+      if ft and ft != shown:
         row['full_text'] = ft
     return row
 
@@ -1117,6 +1197,7 @@ class WorkSteps:
       if step is not None and (kind.startswith('tool.') or kind == 'approval.decided'):
         if 'detail' in event and not self.guest:
           step.detail = event['detail']
+          step.inline_powershell = event.get('inline_powershell', False)
         if 'web_kind' in event:
           step.kind = event['web_kind']
         if 'step_kind' in event:
@@ -1145,7 +1226,7 @@ class WorkSteps:
     # Keep the full sanitized source. safe() is only the clipped display copy.
     if step.intent:
       if self.filter.rich:
-        scrubbed_intent = private_progress.scrub(step.intent, self.filter)
+        scrubbed_intent = private_progress.scrub(step.intent, self.filter, summary=True)
         if scrubbed_intent and self.filter.web_values:
           scrubbed_intent = websteps.redact_values(scrubbed_intent, self.filter.web_values)
         step.intent = scrubbed_intent
@@ -1207,14 +1288,15 @@ class WorkSteps:
     elif step.kind == 'execute' and step.detail:
       if not self.filter.show_program_names:
         return None
-      cand = private_progress.scrub(_command_semantic_summary(step.detail), self.filter)
+      if step.inline_powershell:
+        cand = _script_label('PowerShell', step.detail.count('\n') + 1)
+      else:
+        cand = _command_semantic_summary(step.detail)
     elif step.kind == 'local_search' and step.detail:
-      cand = private_progress.scrub(_local_search_summary(step.detail), self.filter)
+      cand = _local_search_summary(step.detail)
     else:
       return None
-    if cand and self.filter.web_values:
-      cand = websteps.redact_values(cand, self.filter.web_values)
-    sm = _clip_summary(cand)
+    sm = _clip_summary(self.filter.sanitize(cand, summary=True))
     return sm if sm and sm not in _GENERIC_SUMMARIES else None
 
   def append_step(self, rows, step, count):
@@ -1222,7 +1304,7 @@ class WorkSteps:
     state = 'active' if step.status == 'active' else 'done'
     location_only = step.status in ('active', 'done') and step.target == '<outside workspace>' and not abstract
     rich_ok = self.filter.rich and not self.guest and not self.filter.opaque and step.status != 'denied' and not step.withheld and bool(abstract)
-    full_text = step.detail if (rich_ok and step.detail) else None
+    full_text = step.detail if rich_ok and step.detail else None
     summary = self._rich_summary(step) if rich_ok else None
     append_bullet(rows, Bullet(step.kind, tag, label, state, count, denied=step.status == 'denied',
                                failed=step.status == 'failed', web_detail=bool(tag and not step.denial and
@@ -1244,7 +1326,7 @@ class WorkSteps:
         cleaned.append((state, label))
     self.plan = cleaned
 
-  def packet(self, *, tagged=True):
+  def _packet_rows(self):
     if not self.guest:
       self._resanitize()
     plan = []
@@ -1265,6 +1347,21 @@ class WorkSteps:
     else:
       rows = plan + list(steps)[-(12 - len(plan)):]
       header = '' if self.fixed_header else self.web_header() or ('' if self.guest else self._header())
+    return rows, header
+
+  def packet(self, *, tagged=True):
+    purpose = self.filter
+    for _ in range(2):
+      # Both sets only grow until the turn is sealed. A derived summary can
+      # learn a credential after an earlier row, or its own detail, was built.
+      before = purpose.opaque, len(purpose.secrets), len(purpose.web_values)
+      rows, header = self._packet_rows()
+      if before == (purpose.opaque, len(purpose.secrets), len(purpose.web_values)):
+        break
+    else:
+      # If rebuilding still changes the filter, publish fixed labels.
+      purpose.opaque = True
+      rows, header = self._packet_rows()
     bullets = [row.as_dict(tagged=tagged, limit=200 if self.filter.rich else 80) for row in rows]
     apply_full_text_budget(bullets)
     return {'phase': 'working', 'summary': header or 'Working', 'bullets': bullets}

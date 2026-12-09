@@ -7,6 +7,7 @@ import re
 import time
 from pathlib import Path
 
+from . import private_progress
 from .connector import model_adapter
 from .events import ThoughtHeadline, normalize
 from .jsonrpc import Connection, RpcError, TransportError
@@ -328,6 +329,9 @@ class CodexSession:
         self._discarded_threads = []
         self._rotation_times = []
         self.operation = self.turn_id = self.terminal = None
+        self.phases = {}
+        self._message_id = None
+        self._commentary = ""
         self.last_update = 0
         self.model = self.effort = None
         self._started = asyncio.Event()
@@ -669,6 +673,7 @@ class CodexSession:
         self.last_update = time.monotonic()
         item = params.get("item") or {}
         if method == "turn/completed":
+            self._commentary = ""
             self.terminal.set_result(turn)
         elif self.operation == "compact":
             if method == "item/completed" and item.get("type") == "contextCompaction":
@@ -694,17 +699,26 @@ class CodexSession:
 
     def item(self, completed, item):
         kind, ident = item.get("type"), item.get("id")
+        steps = self.work_steps() if self.work_steps else None
         if kind == "agentMessage":
-            self.phases[ident] = item.get("phase")
+            phase = item.get("phase")
+            if not completed or ident not in self.phases:
+                self._message_id = ident
+                self._commentary = ""
+            if ident == self._message_id and phase != self.phases.get(ident):
+                self._commentary = ""
+            self.phases[ident] = phase
             if completed and isinstance(item.get("text"), str):
                 self.last_answer = item["text"]
-                if item.get("phase") == "final_answer":
+                if phase == "final_answer":
                     self.final_answer = item["text"]
+                elif (phase == "commentary" and ident == self._message_id and steps is not None
+                      and steps.filter.rich and not steps.guest):
+                    self._commentary = private_progress.intent(item["text"], steps.filter)
             return
         tool = {"commandExecution": "execute", "fileChange": "edit", "webSearch": "search",
                 "mcpToolCall": "other", "dynamicToolCall": "other", "collabAgentToolCall": "other",
                 "imageGeneration": "other"}.get(kind)
-        steps = self.work_steps() if self.work_steps else None
         if kind == "reasoning" and completed and steps is not None:
             summary = item.get("summary")
             if isinstance(summary, list) and summary and isinstance(summary[0], str):
@@ -728,10 +742,11 @@ class CodexSession:
                     if not isinstance(query, str) or not query.strip():
                         query = item.get("query")
                     update["rawInput"] = {"query": query}
-            if steps is not None and steps.filter.rich and tool == "other":
+            if steps is not None and steps.filter.rich and not steps.guest and tool == "other":
                 if kind in ("mcpToolCall", "dynamicToolCall"):
                     update["toolServer"] = item.get("server") or item.get("namespace")
-                    update["toolName"] = item.get("tool")
+                    update["toolName"] = item.get("tool") or "Extension"
+                    update["progressIntent"] = "Used an extension tool"
                     args = item.get("arguments")
                     if isinstance(args, dict):
                         update["rawInput"] = args
@@ -741,13 +756,19 @@ class CodexSession:
                     if isinstance(targets, list):
                         update["rawInput"] = {"target": ", ".join(t for t in targets if isinstance(t, str))}
                 else:
-                    update["toolName"] = "imageGeneration"
-                    if isinstance(item.get("savedPath"), str):
-                        update["rawInput"] = {"target": item["savedPath"]}
-            if tool == "execute" and item.get("command") is not None and not (steps and steps.guest):
-                update["rawInput"] = {"command": item.get("command")}
+                    update["toolName"] = kind
+                    update["progressIntent"] = "Generated an image"
+                    path = item.get("savedPath")
+                    if isinstance(path, str):
+                        update["rawInput"] = {"target": path}
+            if tool == "execute" and not (steps and steps.guest):
+                if item.get("command") is not None:
+                    update["rawInput"] = {"command": item["command"]}
+                update["codexCommandActions"] = item.get("commandActions")
             if tool == "edit" and not (steps and steps.guest):
                 update["locations"] = item.get("changes") or []
+            if not completed and self._commentary and steps is not None and not steps.guest:
+                update["progressIntent"] = self._commentary
         else:
             return
         for event in normalize(update, self.workspace, hide_tag=self.hide_tag, thought=self.thought,
@@ -768,6 +789,8 @@ class CodexSession:
 
     def _end(self):
         self.operation = None
+        self._message_id = None
+        self._commentary = ""
         self._started.set()
         if self.terminal and not self.terminal.done():
             self.terminal.cancel()

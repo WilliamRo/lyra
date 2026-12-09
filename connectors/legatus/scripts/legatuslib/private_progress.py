@@ -19,6 +19,24 @@ KEY_SUFFIX = r'(?:token|secret|password|passwd|credential|api[_-]?key|signature)
 BARE_KEY = r'(?:pwd|key|sig|invite|cookie|auth|authorization)'
 KEY = rf'(?:[\w.-]*{KEY_SUFFIX}|{BARE_KEY})'
 ASSIGNED = re.compile(rf'''(?i)(?:(?<![\w.-])[\w.-]*{KEY_SUFFIX}|(?<![\w-])(?:--?)?{BARE_KEY})["']?\s*[:=]\s*({VALUE})''')
+# Keep the emphasis prefix bounded because identifiers can also start with underscores.
+_PROSE_KEY = r'_{0,2}(?:[\w.-]*(?:password|passwd|token|secret|credentials?|api[_-]?key)|(?:api|access)[ \t]+key|pwd)'
+PROSE_CREDENTIAL = re.compile(
+  rf'(?i)(?<![\w.-]){_PROSE_KEY}'
+  r'''["'`*_~]*\s+(is|was|for|of|on|in)\b''')
+PROSE_CREDENTIAL_USE = re.compile(
+  r'(?i)\b(?:use|using|with|via|provide|supply|send|enter)\s+'
+  r'(?:(?:the|a|an|our|your|this|that)\s+)?'
+  r'(?:(?:access|refresh|session|auth|bearer|test|current|existing)\s+)*'
+  rf'''["'`*~]*(?=\w){_PROSE_KEY}["'`*_~]*\s+(?=[^\s:=])''')
+PROSE_ASSERTION = re.compile(r'(?i)\b(?:is|was)\b')
+PROSE_VALUE = re.compile(
+  r'(?i)\s+(?:(?:set|equal)\s+to\s+)?'
+  rf'''(`[^`\r\n]+`|“[^”\r\n]+”|‘[^’\r\n]+’|{VALUE})([.!?]?)\s*\Z''')
+_HOST_SUFFIXES = '|'.join(re.escape(suffix[1:]) for suffix in websteps.PRIVATE_SUFFIXES)
+PRIVATE_HOST = re.compile(
+  rf'(?i)(?<![\w.-])(?:(?:[\w-]{{1,63}}\.)+(?:{_HOST_SUFFIXES}|localhost)|home\.arpa|localhost)'
+  r'(?![\w-]|\.[\w-])')
 OPTION = re.compile(rf'(?i)(?<!\w)--(?:{KEY}|user|proxy-user)(?:=|\s+)({VALUE})')
 OPTION_WORD = re.compile(r'[\w.-]+')
 OPTION_START = re.compile(r'(?<!\w)--')
@@ -203,6 +221,45 @@ def _remember_match(match, purpose):
   return prefix + '…'
 
 
+def _prose_declaration(value):
+  declaration = PROSE_CREDENTIAL.search(value)
+  if declaration and (declaration[1].lower() in ('is', 'was') or PROSE_ASSERTION.search(value, declaration.end())):
+    return declaration
+  return None
+
+
+def _redact_prose(value, purpose, *, harvest=False):
+  if PROSE_CREDENTIAL_USE.search(value):
+    # A usage phrase has no delimiter between the credential name and value.
+    purpose.opaque = True
+    return ''
+  declaration = _prose_declaration(value)
+  if not declaration:
+    return value
+  if harvest:
+    # Learn structured credentials in the original before replacing prose.
+    _harvest_fields(value, purpose)
+  if declaration[1].lower() not in ('is', 'was'):
+    # A qualified credential name can span arbitrary prose. Do not guess where
+    # its value begins, or let a command fallback publish a possible echo.
+    purpose.opaque = True
+    return ''
+  # Only a standalone value has a reliable boundary. Modifiers and trailing
+  # prose can hide the actual credential after what looks like the first value.
+  match = PROSE_VALUE.match(value, declaration.end())
+  if not match:
+    purpose.opaque = True
+    return ''
+  secret = match[1].strip("'\"`“”‘’")
+  bare = secret.rstrip('.,!?)]}')
+  if bare == '…':
+    return value
+  _remember(purpose, secret)
+  if match[1] == secret:
+    _remember(purpose, bare)
+  return value[:match.start(1)] + '…' + match[2]
+
+
 def _option_matches(value):
   # Examine each flag name once instead of restarting inside runs of punctuation.
   offset = 0
@@ -275,7 +332,9 @@ def _remember_shapes(value, purpose):
       _remember(purpose, secret)
 
 
-def _scrub_fields(value, purpose):
+def _scrub_fields(value, purpose, *, summary=False):
+  if summary:
+    value = _redact_prose(value, purpose, harvest=True)
   if '://' in value:
     value = URL_CANDIDATE.sub(lambda candidate: _url_candidate(candidate, purpose), value)
   value = _headers(value, purpose)
@@ -288,6 +347,9 @@ def _scrub_fields(value, purpose):
     value = pattern.sub(mask, value)
   value = _replace_matches(value, _curl_options(value), mask)
   _remember_shapes(value, purpose)
+  if summary:
+    # Normalize IDNA separators for matching only. Each replaces one character.
+    value = _replace_matches(value, PRIVATE_HOST.finditer(value.translate(websteps.IDNA_DOTS)), lambda _: '…')
   return websteps.redact_values(value, purpose.secrets)
 
 
@@ -315,7 +377,7 @@ def _reject(value, purpose):
   return False
 
 
-def _scan_oversized(value, purpose):
+def _scan_oversized(value, purpose, *, summary=False):
   decoded = unquote(value) if '%' in value else value
   if decoded != value and _reject(decoded, purpose):
     return
@@ -331,11 +393,13 @@ def _scan_oversized(value, purpose):
     # The input is bounded. Scan complete structures to retain context across
     # arbitrarily long header parameters, URL authorities and curl options.
     _harvest_fields(text, purpose)
+    if summary and not purpose.opaque:
+      _redact_prose(text, purpose)
     if purpose.opaque:
       return
 
 
-def scrub(value, purpose, *, oversized=False, keep_newlines=False):
+def scrub(value, purpose, *, oversized=False, keep_newlines=False, summary=False):
   """Sanitize a private display field, returning '' above MAX_DETAIL.
 
   The limit applies to every caller, including commands, paths, tool titles,
@@ -348,15 +412,19 @@ def scrub(value, purpose, *, oversized=False, keep_newlines=False):
   if purpose.text.header_tag:
     _remember(purpose, purpose.text.header_tag)
   if oversized or len(value) > MAX_DETAIL:
-    _scan_oversized(value, purpose)
+    _scan_oversized(value, purpose, summary=summary)
     return ''
   if any(unicodedata.category(c) in ('Cf', 'Cs') or (ord(c) < 32 and c not in '\r\n\t') for c in value):
     return ''
-  value = _scrub_fields(value, purpose)
-  decoded = unquote(value)
-  if decoded != value:
-    checked = _scrub_fields(decoded, purpose)
-    if checked != decoded:
+  # Retain the input for summary scanning so a first-pass mask cannot hide an
+  # encoded suffix or stop us learning the decoded spelling of a credential.
+  source = value
+  value = _scrub_fields(value, purpose, summary=summary)
+  encoded = source if summary else value
+  decoded = unquote(encoded)
+  if decoded != encoded:
+    checked = _scrub_fields(decoded, purpose, summary=summary)
+    if checked != decoded and (value or not summary):
       value = checked
   if purpose.opaque:
     return ''
@@ -365,35 +433,41 @@ def scrub(value, purpose, *, oversized=False, keep_newlines=False):
   return re.sub(r'[\r\n\t]+', ' ', value).strip()
 
 
-def command(raw, purpose, *, keep_newlines=False):
+def command(raw, purpose):
+  """Return scrubbed details and whether they came from a PowerShell script."""
   if purpose.opaque:
-    return ''
+    return '', False
   cmd = raw.get('command', raw.get('CommandLine', raw.get('argv')))
   if isinstance(cmd, list):
     if not cmd or not all(isinstance(arg, str) for arg in cmd):
-      return ''
+      return '', False
     program = cmd[0]
     body = shlex.join(cmd[1:])
     line = ' '.join((shlex.quote(program), body)) if body else shlex.quote(program)
   elif isinstance(cmd, str):
     line = cmd
     match = FIRST.match(cmd)
-    if not match:
-      return scrub(cmd, purpose, keep_newlines=keep_newlines)
-    program = next(word for word in match.groups() if word)
-    body = cmd[match.end():]
+    program = next(word for word in match.groups() if word) if match else ''
+    body = cmd[match.end():] if match else ''
   else:
-    return ''
+    return '', False
   # Encoded commands and shell wrappers can return before the ordinary scrub.
   if _reject(line, purpose):
-    return ''
+    return '', False
+  # Command quoting and shell operators make prose value boundaries uncertain.
+  # Seal before unwrapping or selecting details that might echo the value.
+  forms = (line, unquote(line)) if '%' in line else (line,)
+  if any(PROSE_CREDENTIAL_USE.search(text) or _prose_declaration(text) for text in forms):
+    purpose.opaque = True
+    return '', False
   shell = PureWindowsPath(program).name.lower().removesuffix('.exe')
   oversized = len(line) > MAX_DETAIL
-  if shell in ('powershell', 'pwsh') and not oversized:
+  powershell = shell in ('powershell', 'pwsh')
+  if powershell and not oversized:
     encoded = ENCODED.search(body)
     if encoded:
       _remember(purpose, encoded[1].strip("'\""))
-      return '' if purpose.opaque else '<encoded command>'
+      return ('' if purpose.opaque else '<encoded command>'), False
   options = SWITCHES.get(shell)
   wrapper = re.match(options, body, re.I) if options else None
   if wrapper:
@@ -401,13 +475,35 @@ def command(raw, purpose, *, keep_newlines=False):
       # Only unwrap an argv payload if it is exactly one argument after the switch.
       prefix = wrapper.group().split()
       if len(cmd) == len(prefix) + 2:
-        return scrub(cmd[-1], purpose, oversized=oversized, keep_newlines=keep_newlines)
+        return scrub(cmd[-1], purpose, oversized=oversized, keep_newlines=True), powershell
     else:
       body = body[wrapper.end():].strip()
       if len(body) >= 2 and body[0] in "'\"" and body[-1] == body[0]:
         body = body[1:-1]
-      return scrub(body, purpose, oversized=oversized, keep_newlines=keep_newlines)
-  return scrub(line, purpose, keep_newlines=keep_newlines)
+      return scrub(body, purpose, oversized=oversized, keep_newlines=True), powershell
+  return scrub(line, purpose, keep_newlines=True), powershell and bool(wrapper)
+
+
+def shorten_home(text, home=None):
+  """Shorten the local home prefix in already-scrubbed full command text."""
+  try:
+    home = str(Path.home() if home is None else home).rstrip('/\\')
+  except RuntimeError:
+    return text
+  windows = PureWindowsPath(home).is_absolute()
+  if not home or not (home.startswith('/') or windows):
+    return text
+  prefix = r'[/\\]'.join(map(re.escape, re.split(r'[/\\]', home))) if windows else re.escape(home)
+  left = r'(?<![\w./\\:~-])' if windows else r'(?<![\w./\\~-])'
+  right = r'''(?=$|[/\\\s"';&|,)])''' if windows else r'''(?=$|[/\\\s"';&|,):])'''
+  return re.sub(left + prefix + right,
+                '~', text, flags=re.IGNORECASE if windows else 0)
+
+
+def intent(value, purpose):
+  """Validate free-form provider prose before it becomes an Owner summary."""
+  line = purpose.sanitize(value, summary=True).replace('<outside workspace>', '…')
+  return purpose.useful(line) if purpose._field_ok(line) else ''
 
 
 def paths(update, args, workspace, purpose):

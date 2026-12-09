@@ -4,12 +4,13 @@ import asyncio
 import base64
 import hmac
 from pathlib import Path
+import runpy
 import shlex
 import subprocess
 import sys
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from legatuslib import private_progress
 from legatuslib.codex import CodexSession
@@ -56,12 +57,289 @@ class PrivateProgress(unittest.TestCase):
     for n, (item, label) in enumerate(cases):
       codex.item(False, dict(item, id=str(n), result='DO_NOT_EMIT'))
       self.assertEqual(self.rows()[-1]['text'], label)
+    self.assertEqual([r.get('summary') for r in self.rows()],
+                     ['Used an extension tool', 'Used an extension tool', None, 'Generated an image'])
     update(self.s, 'other', title='read_index', rawInput={'target':'guide', 'body':'DO_NOT_EMIT'})
     self.assertEqual(self.rows()[-1]['text'], 'read_index — guide')
     self.assertNotIn('tag', self.rows()[-1])
     update(self.s, 'other', 'grok', _meta={'x.ai/tool':{'name':'get_summary'}}, rawOutput={'text':'DO_NOT_EMIT'})
     self.assertEqual(self.rows()[-1]['text'], 'get_summary')
     self.assertNotIn('DO_NOT_EMIT', str(self.rows()))
+
+  def test_codex_commentary_is_private_and_scoped_to_its_message_burst(self):
+    for audience in ('private', 'coarse', 'guest'):
+      with self.subTest(audience=audience):
+        summary = Summary(audience=audience, guest=audience == 'guest', tagged=True)
+        codex = CodexSession(Path.cwd(), summary.consume, work_steps=lambda: summary.steps)
+        codex.thought = None
+        secret = 'IntentPassword299'
+        prose_secret = 'CommentaryPassword171'
+        host = 'lab.local'
+        home = Path.home() / 'private-notes'
+        commentary = f'Check the startup report at {host}, inspect {home.as_posix()} with TOKEN={secret} '
+        commentary += 'and verify the expected change ' * 7
+        commentary += f'the password is {prose_secret}.'
+        first = {'id': 'message-a', 'type': 'agentMessage', 'phase': 'commentary', 'text': commentary}
+        second = {'id': 'message-b', 'type': 'agentMessage', 'phase': 'final_answer'}
+        codex.item(False, first)
+        codex.item(True, first)
+        codex.item(False, {'id': 'a', 'type': 'commandExecution', 'command': 'git status'})
+        codex.item(False, second)
+        codex.item(True, first)  # Late completion must not reattach the previous message.
+        codex.item(True, {'id': 'a', 'type': 'commandExecution', 'command': 'git status'})
+        codex.item(False, {'id': 'b', 'type': 'commandExecution', 'command': 'git diff --stat'})
+        codex.item(True, {'id': 'third', 'type': 'agentMessage', 'phase': 'commentary',
+                          'text': 'Check the follow-up result'})
+        codex.item(True, {'id': 'third', 'type': 'agentMessage', 'phase': 'final_answer', 'text': 'Done'})
+        codex.item(False, {'id': 'c', 'type': 'commandExecution', 'command': 'git status --short'})
+        codex.item(True, {'id': 'last', 'type': 'agentMessage', 'phase': 'commentary',
+                          'text': 'Follow through on status'})
+        codex._end()
+        codex.item(False, {'id': 'd', 'type': 'commandExecution', 'command': 'git log -1'})
+        for tagged in (True, False):
+          rows = summary.steps.packet(tagged=tagged)['bullets']
+          if audience == 'private':
+            first_summary = rows[0]['summary']
+            self.assertTrue(first_summary.startswith('Check the startup report'))
+            self.assertLessEqual(len(first_summary), 120)
+            self.assertTrue(first_summary.endswith('…'))
+            for row in rows[1:]:
+              self.assertNotIn('startup report', row.get('summary', ''))
+              self.assertNotIn('follow-up result', row.get('summary', ''))
+              self.assertNotIn('Follow through', row.get('summary', ''))
+          else:
+            self.assertTrue(all('summary' not in row and 'full_text' not in row for row in rows))
+          for marker in (secret, prose_secret, host, home.as_posix()):
+            self.assertNotIn(marker, str(rows))
+
+  def test_codex_recorded_command_actions_only_use_scrubbed_fields(self):
+    workspace = Path.cwd()
+    codex = CodexSession(workspace, self.s.consume, work_steps=lambda: self.s.steps)
+    codex.thought = None
+    outer = str(workspace.parent / 'outside-fixture.txt')
+    secret = 'SearchQuerySecret411'
+    host = 'search.lan'
+    cases = [
+      ('read', 'echo read', {'path': outer, 'name': 'UntrustedName'}, 'Read <outside workspace>'),
+      ('listFiles', 'echo list', {'path': str(workspace)}, 'Listed files'),
+      ('search', 'echo search', {'query': f'query TOKEN={secret} on {host}', 'path': str(workspace)},
+       'Searched for query TOKEN=… on …'),
+    ]
+    for kind, command, fields, expected in cases:
+      codex.item(False, {'id': kind, 'type': 'commandExecution', 'command': command,
+                         'commandActions': [{'type': kind, 'command': 'UntrustedCommand', **fields}]})
+      row = self.rows()[-1]
+      self.assertEqual(row.get('summary'), expected)
+      self.assertEqual(row['text'], command)
+    for tagged in (True, False):
+      packet = str(self.s.steps.packet(tagged=tagged))
+      for marker in (secret, host, outer, 'Untrusted'):
+        self.assertNotIn(marker, packet)
+
+  def test_private_intent_masks_prose_values_before_caching(self):
+    secret = 'FixtureProseKey509'
+    suffixes = ('local', 'internal', 'lan', 'corp', 'home.arpa')
+    for suffix in suffixes:
+      with self.subTest(suffix=suffix):
+        self.setUp()
+        hostname = f'fixture.{suffix}'
+        update(self.s, 'execute', 'intent', rawInput={
+          'command': 'git status',
+          'description': f'Inspect {hostname} and verify the API key was set to “{secret}”.',
+        })
+        update(self.s, 'execute', 'echo', rawInput={'command': f'git show {secret}'})
+        for tagged in (True, False):
+          packet = self.s.steps.packet(tagged=tagged)
+          self.assertEqual(packet['bullets'][0]['summary'], 'Inspect … and verify the API key was set to ….')
+          self.assertNotIn(secret, str(packet))
+          self.assertNotIn(hostname, str(packet))
+        self.assertNotIn(secret, self.s.steps.find('intent').intent)
+        self.assertNotIn(hostname, self.s.steps.find('intent').intent)
+
+  def test_ambiguous_prose_is_withheld_in_codex_packets(self):
+    secret = 'FixtureAmbiguousValue278'
+    declarations = ('the password is now', 'the password for the test account is', 'using the access token',
+                    'using the _API key_', 'using the __API key__', '_API key_ is now', '__API key__ is now',
+                    'using the _pwd_', 'using the __pwd__')
+    for declaration in declarations:
+      for source in ('commentary', 'parsed search'):
+        with self.subTest(declaration=declaration, source=source):
+          self.setUp()
+          codex = CodexSession(Path.cwd(), self.s.consume, work_steps=lambda: self.s.steps)
+          codex.thought = None
+          phrase = f'{declaration} {secret}'
+          query = secret
+          if source == 'commentary':
+            codex.item(True, {'id': 'message', 'type': 'agentMessage', 'phase': 'commentary',
+                              'text': f'Check the synthetic fixture where {phrase}.'})
+          else:
+            query = phrase
+          item = {'id': 'search', 'type': 'commandExecution', 'command': f'rg {secret} docs',
+                  'commandActions': [{'type': 'search', 'query': query}]}
+          codex.item(False, item)
+          self.assertTrue(self.s.steps.filter.opaque)
+          for tagged in (True, False):
+            packet = self.s.steps.packet(tagged=tagged)
+            self.assertNotIn(secret, str(packet))
+            self.assertEqual(packet['bullets'][0]['text'], 'Ran a command')
+          codex.item(True, item)
+          codex.item(False, {'id': 'next-message', 'type': 'agentMessage', 'phase': 'final_answer'})
+          codex.item(False, {'id': 'later-search', 'type': 'commandExecution', 'command': f'rg {secret} tests'})
+          for tagged in (True, False):
+            packet = self.s.steps.packet(tagged=tagged)
+            self.assertNotIn(secret, str(packet))
+            self.assertEqual(len(packet['bullets']), 2)
+            for row in packet['bullets']:
+              self.assertEqual(row['text'], 'Ran a command')
+              self.assertTrue({'tag', 'summary', 'full_text'}.isdisjoint(row))
+
+  def test_packet_rebuilds_when_a_derived_summary_seals_the_turn(self):
+    secret = 'FixtureKey029'
+    for tagged in (True, False):
+      with self.subTest(tagged=tagged):
+        self.setUp()
+        update(self.s, 'execute', 'before', rawInput={'command': f'rg {secret} docs'})
+        # Supply reducer detail directly to exercise discovery at render time.
+        self.s.consume({'kind': 'tool.started', 'id': 'declaration', 'name': 'execute',
+                        'tool_kind': 'execute', 'detail': f"rg 'password is now {secret}' docs"})
+        self.assertFalse(self.s.steps.filter.opaque)
+        packet = self.s.steps.packet(tagged=tagged)
+        self.assertTrue(self.s.steps.filter.opaque)
+        self.assertNotIn(secret, str(packet))
+        self.assertTrue(all(row['text'].startswith('Ran a command') for row in packet['bullets']))
+
+  def test_codex_checks_parsed_search_before_selecting_commentary(self):
+    server_progress = Path(__file__).resolve().parents[3] / 'server' / 'lyra_server' / 'progress.py'
+    project_for_member = runpy.run_path(str(server_progress))['strip_owner_bullet_fields']
+    secret = 'FixtureParsedValue718'
+    query = f'the password is now {secret}'
+    for tagged in (True, False):
+      for commentary in (False, True):
+        for earlier_actions in (0, 1, 8):
+          with self.subTest(tagged=tagged, commentary=commentary, earlier_actions=earlier_actions):
+            self.setUp()
+            codex = CodexSession(Path.cwd(), self.s.consume, work_steps=lambda: self.s.steps)
+            codex.thought = None
+            if commentary:
+              codex.item(True, {'id': 'message', 'type': 'agentMessage', 'phase': 'commentary',
+                                'text': 'Check the fixture files'})
+            actions = [{'type': 'read', 'path': 'docs/fixture.txt'}] * earlier_actions
+            actions.append({'type': 'search', 'query': query})
+            item = {'id': 'search', 'type': 'commandExecution',
+                    'command': f'rg {shlex.quote(query)} docs', 'commandActions': actions}
+            codex.item(False, item)
+            first = self.s.steps.packet(tagged=tagged)
+            self.assertEqual(project_for_member(first['bullets']),
+                             [{'state': 'active', 'text': 'Ran a command'}])
+            self.assertNotIn(secret, str(first))
+            codex.item(True, item)
+            codex.item(False, {'id': 'later', 'type': 'commandExecution', 'command': f'rg {secret} docs'})
+            later = self.s.steps.packet(tagged=tagged)
+            self.assertNotIn(secret, str(later))
+            self.assertTrue(all('summary' not in row and 'full_text' not in row for row in later['bullets']))
+
+  def test_first_packet_rebuilds_after_learning_a_credential_from_a_summary(self):
+    secret = 'FixtureKey029'
+    for tagged in (True, False):
+      with self.subTest(tagged=tagged):
+        self.setUp()
+        update(self.s, 'execute', 'before', rawInput={'command': f'rg {secret} docs'})
+        self.s.consume({'kind': 'tool.started', 'id': 'declaration', 'name': 'execute',
+                        'tool_kind': 'execute', 'detail': f"rg 'password is {secret}'"})
+        self.assertNotIn(secret.casefold(), self.s.steps.filter.secrets)
+        packet = self.s.steps.packet(tagged=tagged)
+        self.assertIn(secret.casefold(), self.s.steps.filter.secrets)
+        self.assertFalse(self.s.steps.filter.opaque)
+        self.assertNotIn(secret, str(packet))
+        self.assertIn('rg … docs', packet['bullets'][0]['text'])
+
+  def test_codex_checks_command_prose_with_or_without_commentary(self):
+    server_progress = Path(__file__).resolve().parents[3] / 'server' / 'lyra_server' / 'progress.py'
+    project_for_member = runpy.run_path(str(server_progress))['strip_owner_bullet_fields']
+    secret = 'FixtureCommandValue541'
+    for tagged in (True, False):
+      for commentary in (False, True):
+        for parsed in (None, [], [{'type': 'unknown'}]):
+          with self.subTest(tagged=tagged, commentary=commentary, parsed=parsed):
+            self.setUp()
+            codex = CodexSession(Path.cwd(), self.s.consume, work_steps=lambda: self.s.steps)
+            codex.thought = None
+            if commentary:
+              codex.item(True, {'id': 'message', 'type': 'agentMessage', 'phase': 'commentary',
+                                'text': 'Check the fixture files'})
+            item = {'id': 'search', 'type': 'commandExecution',
+                    'command': f"rg 'the password is now {secret}' docs"}
+            if parsed is not None:
+              item['commandActions'] = parsed
+            codex.item(False, item)
+            first = self.s.steps.packet(tagged=tagged)
+            self.assertEqual(project_for_member(first['bullets']),
+                             [{'state': 'active', 'text': 'Ran a command'}])
+            self.assertNotIn(secret, str(first))
+            codex.item(True, item)
+            codex.item(False, {'id': 'later', 'type': 'commandExecution', 'command': f'rg {secret} docs'})
+            later = self.s.steps.packet(tagged=tagged)
+            self.assertNotIn(secret, str(later))
+            self.assertTrue(all('summary' not in row and 'full_text' not in row for row in later['bullets']))
+
+  def test_full_text_shortens_only_the_matching_home_prefix(self):
+    pairs = (
+      ('/fixture/profile', '/fixture/profile', '/fixture/profile-old'),
+      (r'X:\Fixture\Example Profile', 'x:/fixture/example profile', 'x:/fixture/example profile-old'),
+    )
+    for home, command_home, sibling in pairs:
+      with self.subTest(home=home):
+        self.setUp()
+        command = f'echo "{command_home}/notes"\necho "{sibling}/notes"'
+        update(self.s, 'execute', rawInput={'command': command})
+        with patch.object(Path, 'home', return_value=home):
+          row = self.rows()[0]
+        self.assertEqual(row['full_text'], f'echo "~/notes"\necho "{sibling}/notes"')
+        self.assertIn(command_home, row['text'])
+        self.assertEqual(private_progress.shorten_home(command_home, home), '~')
+        self.setUp()
+        update(self.s, 'execute', rawInput={'command': f'echo "{command_home}/notes"'})
+        with patch.object(Path, 'home', return_value=home):
+          self.assertNotIn('full_text', self.rows()[0])
+
+    home = '/fixture/profile'
+    self.assertEqual(private_progress.shorten_home(f'PATH={home}/bin:{home}:{home}/.local/bin:/usr/bin', home),
+                     'PATH=~/bin:~:~/.local/bin:/usr/bin')
+
+  def test_inline_script_summaries_use_only_language_counts_and_http_methods(self):
+    secret = 'CurlHeaderSecret171'
+    host = 'private.service.invalid'
+    cases = (
+      ("python3 -c 'print(42)\nprint(43)'", 'Ran an inline Python script (2 lines)'),
+      ("python3 - <<'PY'\nprint(42)\n\nPY", 'Ran an inline Python script (2 lines)'),
+      ("node -e 'console.log(42)'", 'Ran an inline JavaScript script (1 line)'),
+      (['pwsh', '-Command', 'Write-Output "one"\nWrite-Output "two"'], 'Ran an inline PowerShell script (2 lines)'),
+      (f"curl -H 'Authorization: Bearer {secret}' -d '{{\"key\":\"{secret}\"}}' https://{host}/api",
+       'Sent an HTTP POST'),
+      (f'curl --request={secret} https://{host}/api', 'Sent an HTTP request'),
+      (f'curl -sI https://{host}/api', 'Sent an HTTP HEAD'),
+      (f'curl -sX POST https://{host}/api', 'Sent an HTTP POST'),
+      (f'curl -sXPATCH https://{host}/api', 'Sent an HTTP PATCH'),
+      (f'curl -sH "-XDELETE" -d \'{{}}\' https://{host}/api', 'Sent an HTTP POST'),
+    )
+    for command, expected in cases:
+      with self.subTest(expected=expected):
+        self.setUp()
+        update(self.s, 'execute', rawInput={'command': command})
+        self.assertEqual(self.rows()[0].get('summary'), expected)
+
+  def test_multiline_powershell_summary_does_not_classify_script_body(self):
+    body = 'rg FixtureSearchWord docs\nWrite-Output complete'
+    for command in (['pwsh', '-Command', body],
+                    f'powershell.exe -NoProfile -Command "{body}"',
+                    ['bash', '-lc', shlex.join(['pwsh', '-c', body])]):
+      with self.subTest(command=command):
+        self.setUp()
+        update(self.s, 'execute', rawInput={'command': command})
+        for tagged in (True, False):
+          row = self.s.steps.packet(tagged=tagged)['bullets'][0]
+          self.assertEqual(row['summary'], 'Ran an inline PowerShell script (2 lines)')
+          self.assertIn(body, row['full_text'])
 
   def test_agy_qwen_codex_paths_and_web(self):
     for ident, kind, args in [('agy','read',{'AbsolutePath':'/outside/a file'}),
@@ -468,7 +746,7 @@ class PrivateProgress(unittest.TestCase):
     update(self.s, 'read', 't_path', title='/tmp/just_path.py', rawInput={'path': '/tmp/just_path.py'})
 
     # 2. Tier 2: Codex-like execute/search commands without native description use semantic fallback;
-    #    pure scripts/echo without intent omit summary (Tier 3) for frontend fallback.
+    #    inline scripts get a language and line count when there is no native intent.
     update(self.s, 'execute', 'pyt', rawInput={'command': 'pytest server/tests/test_server.py::TestCls::test_one'})
     update(self.s, 'execute', 'uni', rawInput={'command': 'python3.11 -m unittest test_progress_audience test_work_inspector'})
     update(self.s, 'execute', 'grp', rawInput={'command': 'cd /repo && rg -n "clean_bullet" server/lyra_server/progress.py'})
@@ -490,7 +768,7 @@ class PrivateProgress(unittest.TestCase):
     self.assertEqual(by_text['cd /repo && rg -n "clean_bullet" server/lyra_server/progress.py'].get('summary'),
                      'Search clean_bullet in progress.py')
     self.assertEqual(by_text['sed -n "1,20p" server/lyra_server/web.py'].get('summary'), 'Read web.py')
-    self.assertNotIn('summary', by_text['python3 -c "print(42)"'])
+    self.assertEqual(by_text['python3 -c "print(42)"']['summary'], 'Ran an inline Python script (1 line)')
     self.assertEqual(by_text['SummaryMode — /code/static'].get('summary'), 'Search SummaryMode in static')
 
     # 3. Distinct intents do NOT merge in append_bullet, while identical intents still collapse with x2;

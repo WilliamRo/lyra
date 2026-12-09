@@ -24,6 +24,7 @@ if str(REPO_ROOT / "server" / "tests") not in sys.path:
 
 import fake_openai_local_server as fake_srv  # noqa: E402
 import test_server as board_fixture  # noqa: E402
+from lyra_server.progress import strip_owner_bullet_fields  # noqa: E402
 from legatuslib import attachments, config, guardrails, health, local_tools, probe, versions  # noqa: E402
 from legatuslib.connector import store  # noqa: E402
 from legatuslib.events import Summary  # noqa: E402
@@ -552,6 +553,112 @@ class StreamingAndThinkingTests(_EnvFixture, unittest.TestCase):
 
 
 class ToolsAndPolicyMatrixTests(_EnvFixture, unittest.TestCase):
+    def test_run_command_description_is_private_and_requires_authorization(self):
+        schema = next(t["function"]["parameters"] for t in local_tools.static_tools()
+                      if t["function"]["name"] == "run_command")
+        self.assertEqual(schema["properties"]["description"]["type"], "string")
+        self.assertNotIn("description", schema["required"])
+        secret = "LocalIntentSecret579"
+        hostname = "local-fixture.internal"
+
+        for policy, guest, allowed, declaration in (
+            ("allow_all", False, True, "the password is"),
+            ("allow_all", False, True, "the password is now"),
+            ("allow_all", False, True, "the password for the test account is"),
+            ("allow_all", False, True, "using the access token"),
+            ("read_only", False, False, "the password is now"),
+            ("allow_all", True, False, "the password is now"),
+        ):
+            with self.subTest(policy=policy, guest=guest, declaration=declaration):
+                ambiguous = declaration != "the password is"
+                summary = Summary(workspace=self.workspace, audience="private", guest=guest)
+                events = []
+                adapter = self.make_adapter(events, policy=policy, work_steps=lambda: summary.steps)
+                adapter.guest_turn = guest
+
+                def consume(event):
+                    events.append(event)
+                    summary.consume(event)
+
+                adapter.on_event = consume
+
+                async def run():
+                    await adapter.open([], log_path=None)
+                    try:
+                        self.server.push({"tool_calls": [{
+                            "id": "intent-command", "name": "run_command", "arguments": {
+                                "command": f"rg {secret} docs" if ambiguous and allowed else "echo progress fixture",
+                                "description": f"Check the local fixture at {hostname}, where {declaration} {secret}.",
+                            },
+                        }]})
+                        if allowed:
+                            self.server.push({"content": "Inspected."})
+                        return await adapter.prompt("Check the fixture")
+                    finally:
+                        await adapter.close()
+
+                result = asyncio.run(run())
+                self.assertEqual(result["stopReason"], "end_turn" if allowed else "refusal")
+                self.assertEqual(summary.steps.filter.opaque, ambiguous and allowed)
+                for tagged in (True, False):
+                    row = summary.steps.packet(tagged=tagged)["bullets"][0]
+                    if allowed and not ambiguous:
+                        self.assertTrue(row["summary"].startswith("Check the local fixture"))
+                    else:
+                        self.assertNotIn("summary", row)
+                        self.assertNotIn("Check the local fixture", str(events))
+                    for marker in (secret, hostname):
+                        self.assertNotIn(marker, str(events) + str(row))
+
+    def test_run_command_checks_prose_with_or_without_description(self):
+        secret = "FixtureCommandValue541"
+        command = f"rg 'the password is now {secret}' docs"
+        cases = [
+            ("command only", {"command": command}),
+            ("command and description", {"command": command, "description": "Check the fixture files"}),
+        ]
+        for name in ("_API key_", "__API key__", "_pwd_", "__pwd__"):
+            cases.append((name, {
+                "command": f"rg {secret} docs",
+                "description": f"Check the fixture files using the {name} {secret}.",
+            }))
+        for tagged in (True, False):
+            for source, first in cases:
+                with self.subTest(tagged=tagged, source=source):
+                    summary = Summary(workspace=self.workspace, audience="private")
+                    adapter = self.make_adapter([], policy="allow_all", work_steps=lambda: summary.steps)
+                    packets = []
+
+                    def consume(event):
+                        summary.consume(event)
+                        if event.get("kind") == "tool.started":
+                            packets.append(summary.steps.packet(tagged=tagged))
+
+                    adapter.on_event = consume
+
+                    async def run():
+                        await adapter.open([], log_path=None)
+                        try:
+                            self.server.push({"tool_calls": [{
+                                "id": "first-search", "name": "run_command", "arguments": first,
+                            }]})
+                            self.server.push({"tool_calls": [{
+                                "id": "later-search", "name": "run_command",
+                                "arguments": {"command": f"rg {secret} tests"},
+                            }]})
+                            self.server.push({"content": "Inspected."})
+                            return await adapter.prompt("Check the fixture")
+                        finally:
+                            await adapter.close()
+
+                    self.assertEqual(asyncio.run(run())["stopReason"], "end_turn")
+                    self.assertEqual(len(packets), 2)
+                    self.assertEqual(strip_owner_bullet_fields(packets[0]["bullets"]),
+                                     [{"state": "active", "text": "Ran a command"}])
+                    self.assertNotIn(secret, str(packets))
+                    self.assertTrue(all("summary" not in row and "full_text" not in row
+                                        for row in packets[1]["bullets"]))
+
     def test_all_six_tools_happy_paths_and_guardrail_non_denial(self):
         (self.workspace / "alpha.txt").write_text("line1\nmatch_me here\nline3\n", encoding="utf-8")
         sub = self.workspace / "sub"
