@@ -753,12 +753,79 @@ MCP_TOOLS = (
 MCP_TOOL_NAMES = frozenset(t['name'] for t in MCP_TOOLS)
 
 
+# --- Task #242: Owner opt-in read-all for Remote MCP Senator seats ----------
+
+
+def _read_all(app, principal):
+  """Evaluated live from the database on every call, never from the token, so a revoke applies at once."""
+  return app.mcp_read_all_effective(principal['id'])
+
+
+def _note_reads(app, principal, read_all, conversation_ids, tool):
+  """Log every unjoined chat represented in a response (per seat, chat, tool and hour).
+
+  Callers hold app.db.lock across the read and this call, so membership is judged in the same state that
+  authorized the read. Joined chats are not logged.
+  """
+  if not read_all:
+    return
+  unjoined = [cid for cid in dict.fromkeys(c for c in conversation_ids if isinstance(c, int))
+              if not app._can_chat(app.db.conn, cid, principal)]
+  app.note_mcp_read_all(principal['id'], unjoined, tool)
+
+
+def _message_convs(app, message_ids):
+  ids = [m for m in dict.fromkeys(message_ids) if isinstance(m, int)]
+  if not ids:
+    return []
+  marks = ','.join('?' * len(ids))
+  return [r[0] for r in app.db.conn.execute(f'SELECT DISTINCT conversation_id FROM messages WHERE id IN ({marks})', ids)]
+
+
+def _task_refs(app, tasks):
+  """Chats a task summary draws on: live work in its chat, its current or blocked update's source, its origin."""
+  cids, origins = [], []
+  for t in tasks:
+    if t.get('now'):
+      cids.append(t.get('conversation_id'))
+    for key in ('current_work', 'blocked_update'):
+      item = t.get(key)
+      if isinstance(item, dict):
+        cids.append(item.get('source_conversation_id'))
+        origins.append(item.get('source_message_id'))
+    origins.append(t.get('origin_message_id'))
+  return cids + _message_convs(app, origins)
+
+
+def _timeline_refs(app, res):
+  """Chats a task timeline draws on: its task chat (Gantt), origin, entry sources and attachments."""
+  cids = [(res.get('task') or {}).get('conversation_id'), (res.get('origin') or {}).get('conversation_id')]
+  att_ids, src_mids = [], []
+  for e in res.get('entries') or ():
+    cids.append(e.get('source_conversation_id'))
+    src_mids.append(e.get('source_message_id'))
+    refs = e.get('artifact_refs')
+    if isinstance(refs, dict):
+      att_ids.extend(a.get('id') for a in refs.get('attachments') or () if isinstance(a, dict))
+  att_ids = [a for a in dict.fromkeys(att_ids) if isinstance(a, int)]
+  if att_ids:
+    marks = ','.join('?' * len(att_ids))
+    cids.extend(r[0] for r in app.db.conn.execute(
+      'SELECT DISTINCT m.conversation_id FROM message_attachments ma JOIN messages m ON m.id=ma.message_id '
+      f'WHERE ma.attachment_id IN ({marks})', att_ids))
+  return cids + _message_convs(app, src_mids)
+
+
 # --- Tool handlers ---------------------------------------------------------
 
 
 def _h_list_conversations(app, principal, args):
   _check_allowed_args('list_conversations', args, frozenset())
-  return 200, {}, _tool_ok({'conversations': app.conversations_for(principal, include_all=False)})
+  with app.db.lock:  # one boundary: eligibility, the read and its audit (Task #242)
+    ra = _read_all(app, principal)
+    convs = app.conversations_for(principal, include_all=ra)
+    _note_reads(app, principal, ra, [c.get('id') for c in convs], 'list_conversations')
+  return 200, {}, _tool_ok({'conversations': convs})
 
 
 def _h_read_conversation(app, principal, args):
@@ -768,15 +835,25 @@ def _h_read_conversation(app, principal, args):
   before = _opt_int(args, 'before', minimum=1)
   around = _opt_int(args, 'around', minimum=1)
   limit = _opt_int(args, 'limit', minimum=1, maximum=100)
-  data = app.conversation_messages(
-    principal, cid,
-    after=0 if after is None else after,
-    before=before,
-    around=around,
-    limit=50 if limit is None else min(limit, 100),
-    include_all=False,
-    settle_mcp=True,
-  )
+  with app.db.lock:  # one boundary: eligibility, the read and its audit (Task #242)
+    ra = _read_all(app, principal)
+    member = app._can_chat(app.db.conn, cid, principal) if ra else True
+    settled = []
+    data = app.conversation_messages(
+      principal, cid,
+      after=0 if after is None else after,
+      before=before,
+      around=around,
+      limit=50 if limit is None else min(limit, 100),
+      include_all=ra,
+      settle_mcp=bool(member),  # a read-all look into another chat settles nothing
+      settled_out=settled,
+    )
+    _note_reads(app, principal, ra, [cid], 'read_conversation')
+  # Notify only after the database lock is released: event waiters take the event lock and then the database
+  # lock, so notifying under the database lock could deadlock.
+  if any(settled):
+    app.events.notify()
   return 200, {}, _tool_ok(data)
 
 
@@ -870,25 +947,28 @@ def _h_list_tasks(app, principal, args):
   pid = _opt_int(args, 'project_id', minimum=1)
   status = _opt_str(args, 'status')
   assigned_to_me = _opt_bool(args, 'assigned_to_me', False)
-  with app.db.lock:
-    projects = app.projects_view(project_id=pid, actor=principal, admin=False, allow_read_all=False)
+  with app.db.lock:  # one boundary: eligibility, the read and its audit (Task #242)
+    ra = _read_all(app, principal)
+    projects = app.projects_view(project_id=pid, actor=principal, admin=False, allow_read_all=ra)
     tasks = [{**t, 'project_name': proj['name']} for proj in projects for t in (proj.get('tasks') or ())]
-    app._scrub_agent_task_views(app.db.conn, principal, tasks, allow_read_all=False)
-  if status is not None:
-    tasks = [t for t in tasks if t.get('status') == status]
-  if assigned_to_me:
-    tasks = [t for t in tasks if any(a.get('id') == principal['id'] for a in (t.get('assignees') or ()))]
+    app._scrub_agent_task_views(app.db.conn, principal, tasks, allow_read_all=ra)
+    if status is not None:
+      tasks = [t for t in tasks if t.get('status') == status]
+    if assigned_to_me:
+      tasks = [t for t in tasks if any(a.get('id') == principal['id'] for a in (t.get('assignees') or ()))]
+    _note_reads(app, principal, ra, _task_refs(app, tasks) if ra else (), 'list_tasks')
   return 200, {}, _tool_ok({'tasks': tasks})
 
 
 def _h_get_task(app, principal, args):
   _check_allowed_args('get_task', args, frozenset({'task_id'}))
   tid = _req_int(args, 'task_id')
-  with app.db.lock:
+  with app.db.lock:  # one boundary: eligibility, the read and its audit (Task #242)
+    ra = _read_all(app, principal)
     trow = app.db.conn.execute('SELECT project_id FROM tasks WHERE id=?', (tid,)).fetchone()
     if not trow:
       return 200, {}, _tool_err('no_task', 'unknown task', status=404)
-    projects = app.projects_view(project_id=trow['project_id'], actor=principal, admin=False, allow_read_all=False)
+    projects = app.projects_view(project_id=trow['project_id'], actor=principal, admin=False, allow_read_all=ra)
     found = None
     for proj in projects:
       for t in proj.get('tasks') or ():
@@ -899,7 +979,8 @@ def _h_get_task(app, principal, args):
         break
     if not found:
       return 200, {}, _tool_err('no_task', 'unknown task', status=404)
-    app._scrub_agent_task_views(app.db.conn, principal, [found], allow_read_all=False)
+    app._scrub_agent_task_views(app.db.conn, principal, [found], allow_read_all=ra)
+    _note_reads(app, principal, ra, _task_refs(app, [found]) if ra else (), 'get_task')
   return 200, {}, _tool_ok({'task': found})
 
 
@@ -975,7 +1056,9 @@ def _h_delete_diary(app, principal, args):
 
 def _h_get_memory_snapshot(app, principal, args):
   _check_allowed_args('get_memory_snapshot', args, frozenset())
-  return 200, {}, _tool_ok(app.memory_snapshot(principal, False, allow_read_all=False))
+  with app.db.lock:
+    snap = app.memory_snapshot(principal, False, allow_read_all=_read_all(app, principal))
+  return 200, {}, _tool_ok(snap)
 
 
 def _h_ack_memory_read(app, principal, args):
@@ -993,7 +1076,9 @@ def _h_list_memory(app, principal, args):
   tier = _opt_str(args, 'tier')
   if project_id is not None and scope != 'project':
     raise ApiError(422, 'bad_scope', 'project_id only applies to project scope')
-  res = app.memory_list(principal, False, scope, scope_id=project_id, tier=tier, allow_read_all=False)
+  with app.db.lock:
+    res = app.memory_list(principal, False, scope, scope_id=project_id, tier=tier,
+                          allow_read_all=_read_all(app, principal))
   return 200, {}, _tool_ok(res)
 
 
@@ -1051,16 +1136,27 @@ def _h_search_messages(app, principal, args):
   cid = _opt_int(args, 'conversation_id', minimum=1)
   before = _opt_int(args, 'before', minimum=1)
   limit = _opt_int(args, 'limit', minimum=1, maximum=100)
-  res = app.search_messages(
-    principal, query, conversation_id=cid, limit=30 if limit is None else limit, include_all=False, before=before,
-  )
+  with app.db.lock:  # one boundary: eligibility, the read and its audit (Task #242)
+    ra = _read_all(app, principal)
+    res = app.search_messages(
+      principal, query, conversation_id=cid, limit=30 if limit is None else limit, include_all=ra, before=before,
+    )
+    # A scoped search into an unjoined chat is logged even with zero hits: the scope itself was read. A blank
+    # query returns before the scope is checked, so it logs nothing.
+    scoped = [cid] if cid is not None and str(query or '').strip() else []
+    _note_reads(app, principal, ra, scoped + [r.get('conversation_id') for r in res.get('results') or ()],
+                'search_messages')
   return 200, {}, _tool_ok(res)
 
 
 def _h_get_message_location(app, principal, args):
   _check_allowed_args('get_message_location', args, frozenset({'message_id'}))
   mid = _req_int(args, 'message_id')
-  return 200, {}, _tool_ok(app.message_location(principal, mid, include_all=False))
+  with app.db.lock:  # one boundary: eligibility, the read and its audit (Task #242)
+    ra = _read_all(app, principal)
+    res = app.message_location(principal, mid, include_all=ra)
+    _note_reads(app, principal, ra, [res.get('conversation_id')], 'get_message_location')
+  return 200, {}, _tool_ok(res)
 
 
 def _h_get_dm_history(app, principal, args):
@@ -1089,7 +1185,13 @@ def _h_cancel_message(app, principal, args):
 def _h_list_pins(app, principal, args):
   _check_allowed_args('list_pins', args, frozenset({'conversation_id'}))
   cid = _req_int(args, 'conversation_id')
-  return 200, {}, _tool_ok(app.conversation_pins(principal, cid, include_all=False))
+  with app.db.lock:  # one boundary: eligibility, the read and its audit (Task #242)
+    ra = _read_all(app, principal)
+    res = app.conversation_pins(principal, cid, include_all=ra)
+    pin_mids = [(p.get('message') or {}).get('id', p.get('message_id')) for p in res.get('pins') or ()
+                if isinstance(p, dict)] if ra else []
+    _note_reads(app, principal, ra, [cid] + _message_convs(app, pin_mids), 'list_pins')
+  return 200, {}, _tool_ok(res)
 
 
 def _h_pin_message(app, principal, args):
@@ -1125,7 +1227,12 @@ def _h_create_comment_thread(app, principal, args):
 def _h_get_comment_thread(app, principal, args):
   _check_allowed_args('get_comment_thread', args, frozenset({'thread_id'}))
   tid = _req_int(args, 'thread_id')
-  return 200, {}, _tool_ok(app.get_comment_thread(principal, tid))
+  with app.db.lock:  # one boundary: eligibility, the read and its audit (Task #242)
+    ra = _read_all(app, principal)
+    res = app.get_comment_thread(principal, tid, include_all=ra)
+    row = app.db.conn.execute('SELECT conversation_id FROM comment_threads WHERE id=?', (tid,)).fetchone() if ra else None
+    _note_reads(app, principal, ra, [row['conversation_id']] if row else [], 'get_comment_thread')
+  return 200, {}, _tool_ok(res)
 
 
 def _h_reply_comment_thread(app, principal, args):
@@ -1198,6 +1305,7 @@ def _h_get_me(app, principal, args):
       'role': principal['role'],
       'pool_id': principal['pool_id'],
       'pool_kind': pool_kind,
+      'mcp_read_all': _read_all(app, principal),
     },
     'presence': pres,
     **app.my_roles(principal, False),
@@ -1213,7 +1321,13 @@ def _h_list_teammates(app, principal, args):
 def _h_get_task_timeline(app, principal, args):
   _check_allowed_args('get_task_timeline', args, frozenset({'task_id'}))
   tid = _req_int(args, 'task_id')
-  return 200, {}, _tool_ok(app.task_timeline(tid, viewer=principal, require_membership=True, allow_read_all=False))
+  with app.db.lock:  # one boundary: eligibility, the read and its audit (Task #242)
+    ra = _read_all(app, principal)
+    if not ra:
+      return 200, {}, _tool_ok(app.task_timeline(tid, viewer=principal, require_membership=True, allow_read_all=False))
+    res = app.task_timeline(tid, viewer=principal, require_membership=False, allow_read_all=False, mcp_read_all=True)
+    _note_reads(app, principal, ra, _timeline_refs(app, res), 'get_task_timeline')
+  return 200, {}, _tool_ok(res)
 
 
 def _h_add_task_event(app, principal, args):

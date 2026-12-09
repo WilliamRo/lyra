@@ -889,7 +889,8 @@ class ProjectsMixin:
         t['current_work'] = scrubbed
     return tasks
 
-  def task_timeline(self, tid, viewer=None, *, include_all=None, require_membership=False, allow_read_all=True):
+  def task_timeline(self, tid, viewer=None, *, include_all=None, require_membership=False, allow_read_all=True,
+                    mcp_read_all=False):
     """Structured execution timeline, phase durations, and audit metrics for one task."""
     with self.db.lock:
       c = self.db.conn
@@ -919,18 +920,20 @@ class ProjectsMixin:
       origin = self._origin_view(c, row['origin_message_id'])
       rows = c.execute(HISTORY_SELECT + ' WHERE h.task_id=? ORDER BY h.id', (tid,)).fetchall()
       entries = _entries(c, rows, attachments_root=self.settings.attachments_path, structured=True)
-      eff_read_all = (
+      # Task #242: an opted-in Remote MCP Senator reads like a local Senator, but never through the shared cache.
+      scrub_allow = allow_read_all or mcp_read_all
+      eff_read_all = True if mcp_read_all else (
         False if not allow_read_all
         else (can_read_all(viewer, False) if include_all is None else bool(include_all))
       )
       origin, entries = self._scrub_agent_timeline(
         c, viewer, entries, origin=origin, task_meta=task_meta,
-        include_all=eff_read_all, allow_read_all=allow_read_all,
+        include_all=eff_read_all, allow_read_all=scrub_allow,
       )
       now = self.now()
       metrics = compute_timeline_metrics(task_meta, origin, entries, now)
       if viewer and viewer['kind'] == 'agent':
-        viewer_scope = f"{'agent' if allow_read_all else 'mcp-agent'}:{viewer['id']}"
+        viewer_scope = f"{'agent' if allow_read_all and not mcp_read_all else 'mcp-agent'}:{viewer['id']}"
       else:
         viewer_scope = 'owner'
       people = self._people_for_task_viewer(c, viewer)
@@ -939,13 +942,13 @@ class ProjectsMixin:
       gantt_cid = row['conversation_id']
       if viewer and viewer['kind'] == 'agent' and gantt_cid is not None:
         if not self._agent_can_view_conv(
-            c, viewer, gantt_cid, 'task', include_all=eff_read_all, allow_read_all=allow_read_all):
+            c, viewer, gantt_cid, 'task', include_all=eff_read_all, allow_read_all=scrub_allow):
           gantt_cid = None
       gantt = load_gantt_timeline(
         c, task_meta, origin, entries, metrics, now,
         conversation_id=gantt_cid,
         viewer_scope=viewer_scope,
-        cache_ns=getattr(self.db, 'cache_token', None) if allow_read_all else None,
+        cache_ns=getattr(self.db, 'cache_token', None) if allow_read_all and not mcp_read_all else None,
         visible_people_ids=visible_people_ids,
         allow_release_ref=True,
       )

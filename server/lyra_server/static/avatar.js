@@ -147,9 +147,10 @@
     var cfg = badge || {};
     var glyph = Object.prototype.hasOwnProperty.call(BADGE_PATHS, cfg.glyph) ? cfg.glyph : ROLES[role].glyph;
     mark.querySelector('path').setAttribute('d', BADGE_PATHS[glyph]);
+    var bronze = mark.classList.contains('is-bronze');
     ['face', 'ink', 'rim'].forEach(function (key) {
       var prop = '--role-' + key;
-      if (typeof cfg[key] === 'string' && HEX_RE.test(cfg[key])) mark.style.setProperty(prop, cfg[key]);
+      if (!bronze && typeof cfg[key] === 'string' && HEX_RE.test(cfg[key])) mark.style.setProperty(prop, cfg[key]);
       else mark.style.removeProperty(prop);
     });
   }
@@ -164,10 +165,10 @@
     });
   }
 
-  function roleMark(doc, role, preview) {
+  function roleMark(doc, role, preview, bronze) {
     var mark = doc.createElement('span');
-    mark.className = 'avatar-role is-' + role;
-    mark.dataset.tip = ROLES[role].label;
+    mark.className = 'avatar-role is-' + role + (bronze ? ' is-bronze' : '');
+    mark.dataset.tip = ROLES[role].label + (bronze ? ' · reads only its own chats' : '');
     var svg = doc.createElementNS(SVG_NS, 'svg');
     svg.setAttribute('viewBox', '0 0 12 12');
     svg.setAttribute('aria-hidden', 'true');
@@ -256,7 +257,7 @@
     }
     if (role) {
       n.setAttribute('data-role', role);
-      n.appendChild(roleMark(doc, role, o.badgePreview));
+      n.appendChild(roleMark(doc, role, o.badgePreview, !!o.bronze && (role === 'senator' || role === 'consul')));
     }
     var who = String((principal && (principal.display_name || principal.handle)) || '').trim();
     if (retired) n.dataset.tip = o.title || (who ? who + ' (Retired)' : 'Retired');
@@ -281,7 +282,8 @@
     var shown = (principals || []).slice(0, 2);
     var roles = [];
     shown.forEach(function (p) {
-      var face = el(p, size || 'xs', { document: doc });
+      var extra = typeof o.optsFor === 'function' ? o.optsFor(p) : null;
+      var face = el(p, size || 'xs', extra ? Object.assign({ document: doc }, extra) : { document: doc });
       face.setAttribute('aria-hidden', 'true');               // named once on the stack, below
       face.removeAttribute('role');
       face.removeAttribute('aria-label');

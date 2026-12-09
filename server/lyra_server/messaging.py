@@ -1988,7 +1988,7 @@ class MessagingMixin:
       return out
 
   def conversation_messages(self, viewer, conv_id, after=0, before=None, around=None,
-                            limit=200, include_all=False, *, settle_mcp=False):
+                            limit=200, include_all=False, *, settle_mcp=False, settled_out=None):
     conv = self.db.one(
       "SELECT cv.*, CASE WHEN cv.kind='task' THEN tk.title WHEN cv.kind='project' THEN pr.name "
       'ELSE NULL END AS title FROM conversations cv '
@@ -2069,7 +2069,10 @@ class MessagingMixin:
     oldest_id = ids[0]['id'] if ids else None
     newest_id = ids[-1]['id'] if ids else None
     if settle_mcp and newest_id is not None:
-      self.settle_mcp_deliveries(viewer, conv_id, newest_id)
+      # settled_out: the caller notifies after releasing the database lock (Task #242).
+      changed = self.settle_mcp_deliveries(viewer, conv_id, newest_id, notify=settled_out is None)
+      if settled_out is not None:
+        settled_out.append(changed)
     has_more_before = bool(oldest_id and self.db.one(
       'SELECT 1 FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL AND id < ? LIMIT 1',
       (conv_id, oldest_id)))
@@ -2218,11 +2221,14 @@ class MessagingMixin:
 
   # --- delivery queue ------------------------------------------------------
 
-  def settle_mcp_deliveries(self, principal, conv_id, up_to_id):
+  def settle_mcp_deliveries(self, principal, conv_id, up_to_id, *, notify=True):
+    """Settle, then wake event waiters unless the caller will (a caller holding the database lock must not
+    notify: waiters take the event lock and then the database lock)."""
     with self.db.tx() as c:
       changed = self._settle_mcp_deliveries_in_tx(c, principal['id'], conv_id, up_to_id, self.now())
-    if changed:
+    if changed and notify:
       self.events.notify()
+    return changed
 
   def _settle_mcp_deliveries_in_tx(self, c, pid, conv_id, up_to_id, now):
     if not c.execute("SELECT 1 FROM presence WHERE principal_id=? AND connector='mcp'", (pid,)).fetchone():

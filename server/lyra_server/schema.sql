@@ -58,7 +58,10 @@ CREATE TABLE IF NOT EXISTS principals (
   hold_since REAL,
   created_at REAL NOT NULL,
   admitted_at REAL,
-  revoked_at REAL
+  revoked_at REAL,
+  mcp_read_all INTEGER NOT NULL DEFAULT 0 CHECK (mcp_read_all IN (0, 1)),  -- Task #242 (v33): Owner opt-in
+  mcp_read_all_granted_at REAL,
+  mcp_read_all_granted_by INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_principal_active_address
   ON principals(address) WHERE status = 'admitted' AND address IS NOT NULL;
@@ -725,3 +728,15 @@ CREATE TABLE IF NOT EXISTS policy_wait_dismissals (
   dismissed_at REAL NOT NULL
 );
 -- Policy hooks v32 end
+
+-- Task #242 (v33): what an opted-in Remote MCP Senator read outside its own chats, per seat, chat, tool and hour.
+CREATE TABLE IF NOT EXISTS mcp_read_all_audit (
+  principal_id INTEGER NOT NULL,
+  conversation_id INTEGER NOT NULL,
+  hour REAL NOT NULL,
+  tool TEXT NOT NULL,
+  reads INTEGER NOT NULL DEFAULT 0,
+  first_at REAL NOT NULL,
+  last_at REAL NOT NULL,
+  PRIMARY KEY (principal_id, conversation_id, hour, tool)
+);

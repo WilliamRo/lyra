@@ -875,7 +875,17 @@ function tagAgentAvatar(el, p) {
   return el;
 }
 
+// Task #242: bronze coin for read-own MCP seats
+let readOwnSet = null, readOwnSrc = null;
+function readsOwnOnly(p) {
+  const ids = S.board && S.board.read_own_ids;
+  if (!ids || !p || p.id == null) return false;
+  if (readOwnSrc !== ids) { readOwnSrc = ids; readOwnSet = new Set(ids); }
+  return readOwnSet.has(p.id);
+}
+
 function avatar(p, size, opts) {
+  if (!(opts && 'bronze' in opts) && readsOwnOnly(p)) opts = Object.assign({}, opts, { bronze: true });
   const square = !!(opts && opts.shape === 'square');
   const el = MOD.av ? MOD.av.el(p, size, opts || {})
     : h('span', { class: 'avatar avatar-' + (size || 'md') + (square ? ' is-square' : ''),
@@ -885,7 +895,7 @@ function avatar(p, size, opts) {
 
 // LyraAvatar.stack() draws the first two people in order; tag each, so either one opens its own agent menu.
 function avatarStack(people, size) {
-  const wrap = MOD.av.stack(people, size);
+  const wrap = MOD.av.stack(people, size, { optsFor: p => (readsOwnOnly(p) ? { bronze: true } : null) });
   Array.from(wrap.children).forEach((c, i) => tagAgentAvatar(c, (people || [])[i]));
   return wrap;
 }
@@ -5794,6 +5804,18 @@ function setAvatarDraft(name, av, mcp) {
     select.value = mcp.provider;
     fields.append(h('label', {}, 'Provider ', select), h('label', {}, 'Client label ',
       h('input', { id: 'av-client', maxlength: '64', value: mcp.runtime || '' })));
+    if (mcp.eligible) {
+      const note = h('p', { id: 'av-readall-note', class: 'av-readall-note', hidden: !mcp.read_all },
+        'This seat can then read every chat it is not in, including guest-shared chats and attachment details, '
+        + 'and what it reads leaves the board for its cloud provider. Person-to-person DMs stay private.');
+      const sw = h('button', { type: 'button', role: 'switch', id: 'av-readall', class: 'control-switch-row av-readall',
+        'aria-checked': String(!!mcp.read_all), 'aria-describedby': 'av-readall-note',
+        onclick: () => { const on = sw.getAttribute('aria-checked') !== 'true'; sw.setAttribute('aria-checked', String(on)); note.hidden = !on; renderAvatarDialog(); } },
+      h('span', { class: 'control-switch-text' }, h('span', { text: 'Read all chats' }),
+        h('small', { text: 'Senator and Consul seats only. Applies on Save.' })),
+      h('span', { class: 'notify-switch', 'aria-hidden': 'true' }));
+      fields.append(sw, note);
+    }
   }
 }
 
@@ -5889,7 +5911,8 @@ function prepareAvatarDraft() {
   const key = avatarKey(AV.kind, target.id), pending = avatarPending(key);
   const confirmed = { name: project ? target.name : target.display_name, avatar: target.avatar };
   if (AV.kind === 'agent' && target.presence?.connector === 'mcp') {
-    confirmed.mcp = { provider: target.presence.provider || 'mcp', runtime: target.presence.runtime || null };
+    confirmed.mcp = { provider: target.presence.provider || 'mcp', runtime: target.presence.runtime || null,
+      read_all: !!target.mcp_read_all, eligible: target.role === 'senator' || target.role === 'consul' };
   }
   AV_CONFIRMED.set(key, confirmed);
   const from = pending?.save || confirmed;
@@ -5999,6 +6022,8 @@ function renderAvatarDialog() {
   if (!a || !d) return;
   const draft = avatarDraftFace();
   const shape = AV.kind === 'project' ? { shape: 'square' } : {};
+  const ra = $('av-readall');
+  if (ra) shape.bronze = ra.getAttribute('aria-checked') !== 'true';
   clear($('av-preview-face')).append(avatar(draft, 'lg', shape));
   $('av-preview-name').textContent = draft.display_name;
   const L = MOD.av;
@@ -6040,6 +6065,7 @@ function renderAvatarDialog() {
   for (const g of [$('av-icons'), $('av-colors')]) g.setAttribute('aria-disabled', String(saving));
   $('av-name').readOnly = saving;
   if ($('av-provider')) { $('av-provider').disabled = saving; $('av-client').readOnly = saving; }
+  if ($('av-readall')) $('av-readall').disabled = saving;
   $('av-upload').disabled = pending;
   $('av-save').disabled = pending;
 }
@@ -6052,7 +6078,7 @@ function avatarFields() {
   if (view === 'account') return [$('av-account-title'), ...$('av-account').querySelectorAll('button')]
     .filter(el => !el.closest('[hidden]') && !el.disabled);
   const phone = view === 'edit' ? [$('av-back'), $('av-edit-close')] : mqPhone.matches ? [$('avatar-dialog-title')] : [];
-  return [...phone, $('av-name'), ...$('av-mcp').querySelectorAll('select:not([aria-hidden="true"]),.select-trigger:not([aria-hidden="true"]),input'),
+  return [...phone, $('av-name'), ...$('av-mcp').querySelectorAll('select:not([aria-hidden="true"]),.select-trigger:not([aria-hidden="true"]),input,#av-readall'),
     $('av-icons'), $('av-colors'), $('av-upload'), $('av-remove'),
     $('avatar-form').querySelector('[data-close]'), $('av-save')].filter((el) => !el.closest('[hidden]') && !el.disabled);
 }
@@ -6156,9 +6182,12 @@ $('avatar-form').addEventListener('submit', async (ev) => {
   if (!project && !(AV.kind === 'self' && a.kind === 'guest') && name !== base.name) body.display_name = name;
   const next = draftAvatar(d);
   if (JSON.stringify(next) !== JSON.stringify(draftAvatar(avatarParts(base.avatar)))) body.avatar = next;
-  const mcp = base.mcp && { provider: $('av-provider').value, runtime: $('av-client').value.trim() || null };
+  const ra = $('av-readall');
+  const mcp = base.mcp && { provider: $('av-provider').value, runtime: $('av-client').value.trim() || null,
+    read_all: ra ? ra.getAttribute('aria-checked') === 'true' : !!base.mcp.read_all, eligible: !!base.mcp.eligible };
   if (mcp) {
     for (const key of ['provider', 'runtime']) if (mcp[key] !== base.mcp[key]) body[key] = mcp[key];
+    if (mcp.read_all !== !!base.mcp.read_all) body.mcp_read_all = mcp.read_all;
   }
   if (!Object.keys(body).length) { finishAvatarEdit(); return; }
   const session = AV.session;
@@ -6194,6 +6223,12 @@ $('avatar-form').addEventListener('submit', async (ev) => {
       if (mcp) {
         const presence = agentById(a.id)?.presence;
         if (presence) for (const key of ['provider', 'runtime']) if (key in body) presence[key] = body[key];
+        if ('mcp_read_all' in body && agentById(a.id)) {
+          agentById(a.id).mcp_read_all = body.mcp_read_all;
+          const own = new Set(S.board?.read_own_ids || []);
+          if (body.mcp_read_all) own.delete(a.id); else own.add(a.id);
+          if (S.board) S.board.read_own_ids = [...own];
+        }
         schedule({ board: true });
       }
       applyPersonUpdate(a.id, Object.assign({}, body.display_name ? { display_name: name } : {}, 'avatar' in body ? { avatar: saved } : {}));
@@ -9380,6 +9415,7 @@ function commentSenderSignature(resolved) {
     resolved.status || '',
     resolved.avatar || null,
     S.board?.role_badges || null,
+    readsOwnOnly(resolved),
   ];
 }
 
@@ -10330,7 +10366,7 @@ function renderMessages(opts) {
   const nodes = edge ? [edge] : [];
   const isMcp = recipientAgent()?.presence?.connector === 'mcp';
   const ctx = { msgs: S.msgs, isMcp, memoryKey: memoryIndexKey(), viewKey: JSON.stringify([S.conv.id, S.conv.kind, !!S.conv.read_only, viewer(), isMcp,
-    B.isGroup(S.conv) ? memberHandles() : null, S.board?.role_badges]) };
+    B.isGroup(S.conv) ? memberHandles() : null, S.board?.role_badges, S.board?.read_own_ids]) };
   for (const m of all) nodes.push(transcriptRow(m, ctx, existing.get(String(m.id))));
   if (S.conv.kind === 'owner_agent' && tail) {
     for (const m of S.msgs) {
@@ -11961,7 +11997,7 @@ function renderProjects(passive = false) {
   const taskDetails = projectDetailsFor(p);
   const signature = JSON.stringify([viewer(), projects, S.view.activeProjectId, filter, S.view.taskStatusFilter,
     taskDetails?.key, taskDetails?.tasks ? Array.from(taskDetails.tasks.keys()) : null, taskDetails?.error,
-    S.view.projectView, S.board.favorites, S.board.role_badges,
+    S.view.projectView, S.board.favorites, S.board.role_badges, S.board.read_own_ids,
     S.convs.filter(B.isGroup).map(conv => [conv.id, B.ownerUnread(conv, S.view), conv.last?.created_at])]);
   const pageKey = () => signature + ':' + (S.view.taskPage?.page || 1) + ':' + (S.projectsPage || 1);
   if (passive && root.firstElementChild && paneRenderKeys.get(root) === pageKey()) {
@@ -13402,7 +13438,7 @@ function renderSenate(passive = false) {
   const board = S.board;
   const storage = board.server_storage || storageSnapshot?.data || null;
   const signature = JSON.stringify([viewer(), board.owner, board.agents, board.consul, board.consuls, board.senators,
-    board.senate_invites, board.role_badges, board.charter_revisions, board.charter_counts,
+    board.senate_invites, board.role_badges, board.read_own_ids, board.charter_revisions, board.charter_counts,
     board.charter_migration_notice, board.invites, board.pools, currentRosterOrder(), storage,
     S.view.senateTab, Math.floor(now() / 60)]);
   if (passive && paneRenderKeys.get(pane) === signature) {

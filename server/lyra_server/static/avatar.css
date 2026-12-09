@@ -47,6 +47,8 @@
 .avatar-role.is-guest { --role-face: #dbeafe; --role-rim: #155ec4; --role-ink: #155ec4; }
 .avatar-role.is-senator { --role-face: var(--senator-coin, #e2e8f0); --role-rim: var(--senator-coin-rim, #7b8595);
   --role-ink: var(--senator-coin-ink, #334155); }
+.avatar-role.is-senator.is-bronze, .avatar-role.is-consul.is-bronze { --role-face: light-dark(#e3b083, #cf955f);
+  --role-rim: light-dark(#93582a, #9b6a3f); --role-ink: light-dark(#432508, #1a0d03); }
 @container lyra-avatar (max-width: 20px) { .avatar-role { display: none; } }
 
 .avatar-stack { display: inline-flex; flex: none; }

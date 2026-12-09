@@ -7445,6 +7445,116 @@ class WiredBoardTests(unittest.TestCase):
         finally:
           c.close()
 
+  def test_remote_mcp_read_all_switch_and_bronze_coin(self):
+    """Task #242 v2: the Owner's read-all switch in the Remote MCP editor with its amber note, and the role coin:
+    bronze while a Senator or Consul MCP seat reads only its own chats, the normal coin once read-all is on."""
+    board = self.board
+
+    def remote(handle, provider):
+      seat = board.join(handle, handle, '', provider, checkin=False)
+      with board.app.db.tx() as db:
+        db.execute("UPDATE presence SET connector='mcp',host=NULL,runtime='Example client',online=0,"
+                   "derived_status='on-demand',last_checkin_at=NULL,last_activity_at=NULL WHERE principal_id=?",
+                   (seat.pid,))
+      return seat
+
+    seat = remote('ra-seat', 'openai')
+    cons = remote('ra-consul', 'openai')
+    plain = remote('ra-plain', 'openai')
+    board.owner.call('POST', '/api/v1/senate/senators', {'principal_id': seat.pid})
+    board.owner.call('POST', '/api/v1/senate/senators', {'principal_id': cons.pid})
+    board.owner.call('POST', '/api/v1/senate/consuls', {'principal_id': cons.pid})
+    shot_dir = os.environ.get('LYRA_TASK242_SHOTS')
+    coin_js = """(pid => { const m = document.querySelector(`.agent[data-agent-id="${pid}"] .avatar-role`);
+      if (!m) return null; const r = m.getBoundingClientRect(), cs = getComputedStyle(m);
+      return { cls: m.className, w: r.width, h: r.height, face: cs.backgroundColor, ink: cs.color,
+               tip: m.dataset.tip }; })"""
+    for width, height in [(1440, 900), (390, 844)]:
+      for theme in ('light', 'dark'):
+        with self.subTest(width=width, theme=theme):
+          for pid in (seat.pid, cons.pid):
+            board.owner.call('PATCH', f'/api/v1/admin/principals/{pid}', {'mcp_read_all': False})
+          c = Chrome().open_page(width, height, mobile=width < 600)
+          try:
+            qa_shots._start(c, self.proxy.base)
+            c.eval(f"LyraBrand.applyTheme({json.dumps(theme)})")
+            c.eval(f"window.coin = {coin_js}")
+            # Read-all off: bronze coins for both roles, each with its own glyph; no pill anywhere.
+            for pid, role in ((seat.pid, 'senator'), (cons.pid, 'consul')):
+              c.eval(f"openRosterAgent({pid})")
+              c.wait_for(f"!!coin({pid})")
+              off = c.eval(f"coin({pid})")
+              self.assertIn(f'is-{role}', off['cls'], off)
+              self.assertIn('is-bronze', off['cls'], off)
+              self.assertIn('reads only its own chats', off['tip'], off)
+            self.assertFalse(c.eval("!!document.querySelector('.agent .pill.warn')"))
+            # Stacked avatars (group chat rows) wear the same bronze coins.
+            self.assertEqual(c.eval(f"avatarStack([agentById({seat.pid}), agentById({cons.pid})], 'md')"
+                                    ".querySelectorAll('.avatar-role.is-bronze').length"), 2)
+            light_face = 'rgb(227, 176, 131)' if theme == 'light' else 'rgb(207, 149, 95)'
+            self.assertEqual(c.eval(f"coin({seat.pid}).face"), light_face)
+            # A non-Senator Remote MCP seat has no switch and no coin.
+            c.eval(f"openRosterAgent({plain.pid})")
+            c.wait_for(f"!!document.querySelector('.agent[data-agent-id=\"{plain.pid}\"] [data-act=edit-avatar]')")
+            self.assertIsNone(c.eval(f"coin({plain.pid})"))
+            c.eval(f"document.querySelector('.agent[data-agent-id=\"{plain.pid}\"] [data-act=edit-avatar]').click()")
+            c.wait_for("document.querySelector('#avatar-dialog[open] #av-client')?.value === 'Example client'")
+            self.assertFalse(c.eval("!!document.querySelector('#av-readall')"))
+            c.eval("document.querySelector('#avatar-dialog [data-close]').click()")
+            c.wait_for("!document.querySelector('#avatar-dialog[open]')")
+            for pid, role in ((seat.pid, 'senator'), (cons.pid, 'consul')):
+              row = f".agent[data-agent-id=\"{pid}\"]"
+              c.eval(f"openRosterAgent({pid})")
+              c.wait_for(f"!!document.querySelector('{row} [data-act=edit-avatar]')")
+              before = c.eval(f"coin({pid})")
+              c.eval(f"document.querySelector('{row} [data-act=edit-avatar]').click()")
+              c.wait_for("!!document.querySelector('#avatar-dialog[open] #av-readall')")
+              prev = "document.querySelector('#av-preview-face .avatar-role')"
+              self.assertIn('is-bronze', c.eval(f"{prev}.className"))
+              self.assertTrue(c.eval("document.querySelector('#av-readall-note').hidden"))
+              c.eval("document.querySelector('#av-readall').click()")
+              # The preview coin swaps live, before Save.
+              self.assertNotIn('is-bronze', c.eval(f"{prev}.className"))
+              self.assertIn(f'is-{role}', c.eval(f"{prev}.className"))
+              geom = c.eval("""(() => {
+                const sw = document.querySelector('#av-readall'), note = document.querySelector('#av-readall-note');
+                const box = document.querySelector('#av-mcp').getBoundingClientRect();
+                const dlg = document.querySelector('#avatar-dialog');
+                const r = sw.getBoundingClientRect(), n = note.getBoundingClientRect();
+                return { checked: sw.getAttribute('aria-checked'), noteHidden: note.hidden, swW: r.width, boxW: box.width,
+                  swL: r.left - box.left, noteW: n.width, noteTop: n.top, swBottom: r.bottom, swH: r.height,
+                  overflow: dlg.scrollWidth - dlg.clientWidth, noteText: note.textContent };
+              })()""")
+              self.assertEqual(geom['checked'], 'true', geom)
+              self.assertFalse(geom['noteHidden'], geom)
+              self.assertLessEqual(abs(geom['swW'] - geom['boxW']), 1, geom)
+              self.assertLessEqual(abs(geom['swL']), 1, geom)
+              self.assertLessEqual(abs(geom['noteW'] - geom['boxW']), 1, geom)
+              self.assertGreaterEqual(geom['noteTop'], geom['swBottom'] - 1, geom)
+              self.assertGreaterEqual(geom['swH'], 33.5, geom)
+              self.assertLessEqual(geom['overflow'], 0, geom)
+              self.assertIn('guest-shared chats and attachment details', geom['noteText'])
+              if shot_dir and role == 'senator':
+                c.screenshot(os.path.join(shot_dir, f'task242v2-dialog-{width}-{theme}.png'))
+              c.eval("document.querySelector('#av-save').click()")
+              c.wait_for("!document.querySelector('#avatar-dialog[open]')")
+              c.wait_for(f"!!coin({pid}) && !coin({pid}).cls.includes('is-bronze')")
+              after = c.eval(f"coin({pid})")
+              self.assertIn(f'is-{role}', after['cls'], after)
+              self.assertNotEqual(after['face'], before['face'], (before, after))
+              # Same coin geometry either way: only the colours change.
+              self.assertLessEqual(abs(after['w'] - before['w']), 0.5, (before, after))
+              self.assertLessEqual(abs(after['h'] - before['h']), 0.5, (before, after))
+              self.assertEqual(board.app.db.one('SELECT mcp_read_all FROM principals WHERE id=?', (pid,))[0], 1)
+            if shot_dir:
+              board.owner.call('PATCH', f'/api/v1/admin/principals/{cons.pid}', {'mcp_read_all': False})
+              c.wait_for(f"!!coin({cons.pid}) && coin({cons.pid}).cls.includes('is-bronze')", timeout=8)
+              c.eval("S.view.expandedAgentIds.length = 0; renderAgents()")
+              c.eval(f"document.querySelector('.agent[data-agent-id=\"{seat.pid}\"]').scrollIntoView({{ block: 'center' }})")
+              c.screenshot(os.path.join(shot_dir, f'task242v2-roster-{width}-{theme}.png'))
+          finally:
+            c.close()
+
   def test_quota_alert_queue_recovery_and_provider_rail(self):
     board = self.board
     pools = board.owner.call('GET', '/api/v1/board')['pools']

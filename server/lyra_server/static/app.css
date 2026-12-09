@@ -627,6 +627,8 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .control-switch-row:hover { background: var(--hover); }
 .control-switch-row[aria-checked="true"] .notify-switch { background: var(--accent); justify-content: flex-end; }
 .control-switch-row.is-hold[aria-checked="true"] .notify-switch { background: var(--hold); }
+.av-readall { grid-column: 1 / -1; }
+.av-readall-note { grid-column: 1 / -1; margin: 0; padding: .45rem .6rem; border-radius: 8px; font-size: .8rem; color: var(--warn); background: var(--warn-wash); }
 .control-switch-text { display: grid; min-width: 0; }
 .hold-inline-note { font-size: .74rem; color: var(--hold); font-weight: 400; margin-top: 1px; }
 .control-danger { padding-top: .45rem; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: .4rem; }

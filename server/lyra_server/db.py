@@ -14,7 +14,7 @@ import threading
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 32
+SCHEMA_VERSION = 33
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
   'ON pools(provider, account_key) WHERE account_key IS NOT NULL'
@@ -164,6 +164,18 @@ OWNER_PREFS_V31_STMTS = (
     updated_at REAL NOT NULL
   )""",
 )
+
+
+TASK242_V33_TABLE = """CREATE TABLE IF NOT EXISTS mcp_read_all_audit (
+  principal_id INTEGER NOT NULL,
+  conversation_id INTEGER NOT NULL,
+  hour REAL NOT NULL,
+  tool TEXT NOT NULL,
+  reads INTEGER NOT NULL DEFAULT 0,
+  first_at REAL NOT NULL,
+  last_at REAL NOT NULL,
+  PRIMARY KEY (principal_id, conversation_id, hour, tool)
+)"""
 
 
 def _seed_hooks_sql():
@@ -693,6 +705,19 @@ COMMIT;""")
           "UPDATE meta SET value='32' WHERE key='schema_version'; COMMIT;"
         )
         v = 32
+      if v == 32:
+        with self.tx() as c:
+          p_cols = {r[1] for r in c.execute('PRAGMA table_info(principals)')}
+          if 'mcp_read_all' not in p_cols:
+            c.execute('ALTER TABLE principals ADD COLUMN mcp_read_all INTEGER NOT NULL DEFAULT 0 '
+                      'CHECK (mcp_read_all IN (0, 1))')
+          if 'mcp_read_all_granted_at' not in p_cols:
+            c.execute('ALTER TABLE principals ADD COLUMN mcp_read_all_granted_at REAL')
+          if 'mcp_read_all_granted_by' not in p_cols:
+            c.execute('ALTER TABLE principals ADD COLUMN mcp_read_all_granted_by INTEGER')
+          c.execute(TASK242_V33_TABLE)
+          c.execute("UPDATE meta SET value='33' WHERE key='schema_version'")
+        v = 33
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(

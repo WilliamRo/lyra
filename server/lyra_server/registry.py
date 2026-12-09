@@ -921,6 +921,93 @@ class RegistryMixin(CompactionMixin):
     return {'role_badges': result}
 
 
+  # --- Task #242: Owner opt-in read-all for Remote MCP Senator seats ----------
+
+  def _clear_mcp_read_all(self, c, pid, reason):
+    """Fail closed: a seat that stops being an admitted Senator or Consul loses read-all at once."""
+    if c.execute('UPDATE principals SET mcp_read_all=0, mcp_read_all_granted_at=NULL, mcp_read_all_granted_by=NULL '
+                 'WHERE id=? AND mcp_read_all=1', (pid,)).rowcount:
+      self.events.append(c, 'principal', id=pid, action='mcp_read_all', enabled=False, reason=reason)
+
+  def mcp_read_all_effective(self, pid, c=None):
+    """Live check on every /mcp call: flag set, admitted Senator or Consul, and still a Remote MCP seat."""
+    sql = ("SELECT p.mcp_read_all, p.status, p.kind, p.role, pr.connector FROM principals p "
+           'LEFT JOIN presence pr ON pr.principal_id=p.id WHERE p.id=?')
+    row = c.execute(sql, (pid,)).fetchone() if c is not None else self.db.one(sql, (pid,))
+    return bool(row and row['mcp_read_all'] == 1 and row['status'] == 'admitted' and row['kind'] == 'agent'
+                and row['role'] in ('senator', 'consul') and row['connector'] == 'mcp')
+
+  def set_mcp_read_all(self, pid, enabled, actor):
+    """Owner-only (the route is ADMIN_API). Enabling needs an admitted Remote MCP Senator or Consul seat."""
+    with self.db.tx() as c:
+      out = self._apply_mcp_read_all(c, pid, enabled, actor)
+    self.events.notify()
+    return out
+
+  def _apply_mcp_read_all(self, c, pid, enabled, actor):
+    """Validate and apply inside the caller's transaction, so a failed save never leaves read-all on."""
+    if not isinstance(enabled, bool):
+      raise ApiError(422, 'bad_mcp_read_all', 'mcp_read_all must be true or false')
+    p = c.execute("SELECT id, kind, status, role, mcp_read_all FROM principals WHERE id=?", (pid,)).fetchone()
+    if not p or p['kind'] != 'agent':
+      raise ApiError(404, 'no_principal', 'unknown agent')
+    if enabled:
+      seat = c.execute('SELECT connector FROM presence WHERE principal_id=?', (pid,)).fetchone()
+      if not seat or seat['connector'] != 'mcp':
+        raise ApiError(422, 'not_mcp_seat', 'read-all is only available for Remote MCP seats')
+      if p['status'] != 'admitted' or p['role'] not in ('senator', 'consul'):
+        raise ApiError(422, 'not_senator', 'read-all needs an admitted Senator or Consul seat')
+    if bool(p['mcp_read_all']) != enabled:
+      if enabled:
+        c.execute('UPDATE principals SET mcp_read_all=1, mcp_read_all_granted_at=?, mcp_read_all_granted_by=? '
+                  'WHERE id=?', (self.now(), actor['id'] if actor else None, pid))
+      else:
+        c.execute('UPDATE principals SET mcp_read_all=0, mcp_read_all_granted_at=NULL, '
+                  'mcp_read_all_granted_by=NULL WHERE id=?', (pid,))
+      self.events.append(c, 'principal', id=pid, action='mcp_read_all', enabled=enabled,
+                         by=actor['id'] if actor else None)
+    row = c.execute('SELECT mcp_read_all, mcp_read_all_granted_at, mcp_read_all_granted_by FROM principals '
+                    'WHERE id=?', (pid,)).fetchone()
+    return {'id': pid, 'mcp_read_all': bool(row['mcp_read_all']),
+            'mcp_read_all_granted_at': row['mcp_read_all_granted_at'],
+            'mcp_read_all_granted_by': row['mcp_read_all_granted_by']}
+
+  def note_mcp_read_all(self, pid, conversation_ids, tool):
+    """Record reads of chats the seat is not in, aggregated per seat, chat, tool and hour. The caller passes
+    only the chats it judged unjoined at read time, under the same lock as the read."""
+    cids = sorted({int(x) for x in conversation_ids if isinstance(x, int)})
+    if not cids:
+      return 0
+    now = self.now()
+    hour = float(int(now // 3600) * 3600)
+    with self.db.tx() as c:
+      noted = 0
+      for cid in cids:
+        c.execute('INSERT INTO mcp_read_all_audit(principal_id, conversation_id, hour, tool, reads, first_at, last_at) '
+                  'VALUES (?,?,?,?,1,?,?) ON CONFLICT(principal_id, conversation_id, hour, tool) '
+                  'DO UPDATE SET reads=reads+1, last_at=excluded.last_at', (pid, cid, hour, tool, now, now))
+        noted += 1
+    return noted
+
+  def mcp_read_own_ids(self):
+    """Remote MCP Senator/Consul seats with read-all off: the board draws their coin in bronze (Task #242 v2).
+    Only for viewers who see Senate coins, so never in a guest's board."""
+    return [r[0] for r in self.db.all(
+      "SELECT p.id FROM principals p JOIN presence pr ON pr.principal_id=p.id WHERE p.kind='agent' "
+      "AND p.status='admitted' AND p.role IN ('senator','consul') AND pr.connector='mcp' AND p.mcp_read_all=0 "
+      'ORDER BY p.id')]
+
+  def mcp_read_all_log(self, pid, limit=200):
+    """Owner view of what a seat read outside its own chats, newest hour first."""
+    lim = max(1, min(int(limit or 200), 1000))
+    rows = self.db.all(
+      "SELECT a.conversation_id, cv.kind, CASE WHEN cv.kind='task' THEN tk.title WHEN cv.kind='project' THEN pr.name "
+      'ELSE NULL END AS title, a.hour, a.tool, a.reads, a.first_at, a.last_at FROM mcp_read_all_audit a '
+      'LEFT JOIN conversations cv ON cv.id=a.conversation_id LEFT JOIN projects pr ON pr.id=cv.project_id '
+      'LEFT JOIN tasks tk ON tk.id=cv.task_id WHERE a.principal_id=? ORDER BY a.hour DESC, a.conversation_id LIMIT ?',
+      (pid, lim))
+    return {'principal_id': pid, 'reads': [dict(r) for r in rows]}
+
   def senators_view(self):
     return [self.agent_view(p) for p in self.db.all(
       "SELECT * FROM principals WHERE kind='agent' AND status='admitted' AND role IN ('senator','consul') "
@@ -938,6 +1025,8 @@ class RegistryMixin(CompactionMixin):
       role = 'senator' if appoint else None
       if agent['role'] != 'consul' and agent['role'] != role:
         c.execute('UPDATE principals SET role=? WHERE id=?', (role, pid))
+        if role is None:
+          self._clear_mcp_read_all(c, pid, 'senator_removed')
         self.events.append(c, 'principal', id=pid, action='senator_appointed' if appoint else 'senator_removed')
       result = self.senators_view()
     self.events.notify()
@@ -1254,6 +1343,7 @@ class RegistryMixin(CompactionMixin):
         raise ApiError(409, 'not_admitted', 'agent is not admitted')
       c.execute("UPDATE principals SET status='revoked', role=NULL, consul_since=NULL, "
                 'revoked_at=?, pool_account_key=NULL WHERE id=?', (now, pid))
+      self._clear_mcp_read_all(c, pid, 'revoked')
       if p['role'] == 'consul':
         self._cancel_departing_consul_requests(c, pid, now)
       if c.execute("UPDATE agent_compact SET status='cancelled',updated_at=? WHERE principal_id=? "
@@ -1302,6 +1392,10 @@ class RegistryMixin(CompactionMixin):
     return {'revoked': True, 'failed_messages': len(failed) + len(failed_deliv)}
 
   def update_principal(self, pid, data, *, mcp_only=False, actor=None, is_admin=False):
+    data = dict(data)
+    read_all = data.pop('mcp_read_all', None) if 'mcp_read_all' in data else ...
+    if mcp_only and read_all is not ...:
+      raise ApiError(403, 'owner_only', 'only the Owner can grant or revoke read-all')
     with self.db.tx() as c:
       if mcp_only:
         self._require_model_operator(c, actor, is_admin)
@@ -1328,9 +1422,11 @@ class RegistryMixin(CompactionMixin):
       if data.get('display_name'):
         c.execute('UPDATE principals SET display_name=? WHERE id=?',
                   (_clip(data['display_name'], 64), pid))
-      self.events.append(c, 'principal', id=pid, action='updated')
+      extra = self._apply_mcp_read_all(c, pid, read_all, actor) if read_all is not ... else {}
+      if data:
+        self.events.append(c, 'principal', id=pid, action='updated')
     self.events.notify()
-    return {'updated': True}
+    return {'updated': True, **{k: v for k, v in extra.items() if k != 'id'}}
 
   @staticmethod
   def check_self_avatar_fields(principal, data):

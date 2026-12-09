@@ -419,6 +419,8 @@ def board_view(ctx, compact=False):
   board = ctx.app.guest_board(ctx.principal) if ctx.is_guest else ctx.app.board(include_storage=not compact)
   board['favorites'] = ctx.app.favorites(ctx.principal['id'], compact=True)
   board['questions_open'] = ctx.app.open_questions(ctx.principal)
+  if not ctx.is_guest:            # guests never see Senate coins, so they get no read-all state either
+    board['read_own_ids'] = ctx.app.mcp_read_own_ids()
   return board
 
 
@@ -664,7 +666,7 @@ def h_revoke(ctx, pid):
   return ctx.app.revoke(int(pid))
 
 
-@route('PATCH', r'/api/v1/admin/principals/(\d+)', ADMIN)
+@route('PATCH', r'/api/v1/admin/principals/(\d+)', ADMIN_API)
 def h_principal_patch(ctx, pid):
   b = ctx.body()
   data = {}
@@ -677,7 +679,18 @@ def h_principal_patch(ctx, pid):
   for key in ('provider', 'runtime'):
     if key in b:
       data[key] = b[key]
-  return ctx.app.update_principal(int(pid), data)
+  # Task #242: Owner-only read-all (ADMIN_API: any agent bearer, a Consul included, gets 403). It is validated
+  # and committed in the same transaction as the other fields, so a failed save never leaves it on.
+  if 'mcp_read_all' in b:
+    data['mcp_read_all'] = b['mcp_read_all']
+  return ctx.app.update_principal(int(pid), data, actor=ctx.principal, is_admin=ctx.is_admin)
+
+
+@route('GET', r'/api/v1/admin/principals/(\d+)/mcp-read-log', ADMIN_API)
+def h_mcp_read_log(ctx, pid):
+  raw = ctx.query().get('limit')
+  limit = int(raw) if isinstance(raw, str) and raw.isdigit() else 200
+  return ctx.app.mcp_read_all_log(int(pid), limit=limit)
 
 
 @route('POST', r'/api/v1/admin/principals/(\d+)/avatar', ADMIN)

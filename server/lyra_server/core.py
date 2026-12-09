@@ -123,6 +123,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Questions
     active_tasks = active_tasks_map.get(p['id'], 0) if active_tasks_map is not None else self.active_task_counts(p['id'])
     return {
       'id': p['id'], 'kind': p['kind'], 'handle': p['handle'], 'role': p['role'],
+      'mcp_read_all': bool(dict(p).get('mcp_read_all')),
       'display_name': p['display_name'], 'avatar': loads(p['avatar']), 'address': p['address'], 'status': p['status'],
       'hold': ({'reason': p['hold_reason'], 'since': p['hold_since']} if p['hold_since'] is not None else None),
       'admitted_at': p['admitted_at'], 'revoked_at': p['revoked_at'],
