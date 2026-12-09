@@ -3,6 +3,7 @@
 # =============================================================================
 
 import base64
+import collections
 import hashlib
 import hmac
 import html
@@ -187,6 +188,7 @@ class McpMixin:
     self._mcp_waiter_lock = threading.Lock()
     self._mcp_waiters_by_seat = {}
     self._mcp_waiters_total = 0
+    self._mcp_events_probe = collections.deque(maxlen=50)
     s = self.settings
     self._mcp_dcr_rl = security.LoginThrottle(s.mcp_dcr_max_per_ip, s.mcp_dcr_window_sec, self.now)
     self._mcp_pending_rl = security.LoginThrottle(s.mcp_pending_max_per_ip, s.mcp_pending_window_sec, self.now)
@@ -830,7 +832,7 @@ class McpMixin:
         'id': rpc_id,
         'result': {
           'protocolVersion': MCP_PROTOCOL_VERSION,
-          'capabilities': {'tools': {'listChanged': False}},
+          'capabilities': {'tools': {'listChanged': False}, 'events': {}},
           'serverInfo': {'name': 'lyra', 'version': __version__},
         },
       }
@@ -838,6 +840,8 @@ class McpMixin:
       return 200, {}, {'jsonrpc': '2.0', 'id': rpc_id, 'result': {}}
     if method == 'tools/list':
       return 200, {}, {'jsonrpc': '2.0', 'id': rpc_id, 'result': {'tools': list(MCP_TOOLS)}}
+    if method in ('events/list', 'events/subscribe', 'events/unsubscribe'):
+      return self._mcp_events_probe_rpc(principal, rpc_id, method, params)
     if method != 'tools/call':
       raise JsonRpcError(200, -32601, f'Method not found: {method}', rpc_id)
 
@@ -863,6 +867,152 @@ class McpMixin:
       http_st, extra_hdrs = 200, {}
       tool_res = _tool_err(exc.code, exc.message, status=exc.status, **exc.extra)
     return http_st, extra_hdrs, {'jsonrpc': '2.0', 'id': rpc_id, 'result': tool_res}
+
+  # --- MCP Events probe (no storage, no delivery): learns what a client really sends ----------
+
+  MCP_EVENT_DM = {
+    'name': 'lyra.dm.received',
+    'description': 'A new message arrived in a conversation this seat is a member of. The payload carries only '
+                   'ids; read the message with the read_conversation tool.',
+    'delivery': ['webhook'],
+    'inputSchema': {'type': 'object', 'properties': {'conversation_id': {'type': 'integer', 'minimum': 1}},
+                    'additionalProperties': False},
+    'payloadSchema': {'type': 'object', 'required': ['conversation_id', 'message_id'],
+                      'properties': {'conversation_id': {'type': 'integer'}, 'message_id': {'type': 'integer'}},
+                      'additionalProperties': False},
+  }
+
+  # The probe keeps only what is safe by construction: fixed constants, bounded integers, protocol field names from
+  # the MCP Events draft, and "type + length" for everything else. Client-chosen strings (secrets, callback tokens,
+  # host names, unknown key names, cursors, lone surrogates) are never copied into the capture.
+  PROBE_EVENT_NAMES = frozenset({'lyra.dm.received'})
+  PROBE_MODES = frozenset({'webhook', 'poll', 'stream', 'push'})
+  PROBE_TOP_KEYS = frozenset({'name', 'arguments', 'delivery', 'cursor', 'ttlMs', 'maxAgeMs'})
+  PROBE_DELIVERY_KEYS = frozenset({'mode', 'url', 'secret', 'ttlMs'})
+  PROBE_ARG_KEYS = frozenset({'conversation_id'})
+  PROBE_HOST_DOMAINS = ('chatgpt.com', 'openai.com')           # a literal domain is kept; its subdomains never are
+  PROBE_INT_MAX = 2 ** 53
+  PROBE_MAX_KEYS = 16
+  _PROBE_HOST_KEY = secrets.token_bytes(16)                     # per process: ids compare hosts, they do not reveal them
+
+  @staticmethod
+  def _probe_shape(value):
+    if isinstance(value, str):
+      return {'type': 'str', 'len': len(value)}
+    if isinstance(value, (list, dict)):
+      return {'type': type(value).__name__, 'n': len(value)}
+    return type(value).__name__
+
+  @classmethod
+  def _probe_keys(cls, mapping, known):
+    """Protocol field names are listed; any other key is only counted, with its length."""
+    listed = sorted(k for k in mapping if isinstance(k, str) and k in known)
+    other = sorted(len(k) if isinstance(k, str) else -1 for k in mapping if not (isinstance(k, str) and k in known))
+    return {'known': listed, 'unknown': len(other), 'unknown_lens': other[:cls.PROBE_MAX_KEYS]}
+
+  @classmethod
+  def _probe_int(cls, value, low=-PROBE_INT_MAX, high=PROBE_INT_MAX):
+    return value if type(value) is int and low <= value <= high else cls._probe_shape(value)
+
+  @classmethod
+  def _probe_redact(cls, params):
+    """The shape of an events request. The secret, the callback path and every free-form string stay out."""
+    shape = cls._probe_shape
+    out = {'keys': cls._probe_keys(params, cls.PROBE_TOP_KEYS)}
+    if 'name' in params:
+      name = params['name']
+      out['name'] = name if isinstance(name, str) and name in cls.PROBE_EVENT_NAMES else shape(name)
+    if 'cursor' in params:
+      out['cursor'] = shape(params['cursor'])
+    for key in ('ttlMs', 'maxAgeMs'):
+      if key in params:
+        out[key] = cls._probe_int(params[key])
+    if 'arguments' in params:
+      args = params['arguments']
+      if isinstance(args, dict):
+        a = {'keys': cls._probe_keys(args, cls.PROBE_ARG_KEYS)}
+        if 'conversation_id' in args:
+          a['conversation_id'] = cls._probe_int(args['conversation_id'], 1)
+        out['arguments'] = a
+      else:
+        out['arguments'] = shape(args)
+    if 'delivery' in params:
+      delivery = params['delivery']
+      if not isinstance(delivery, dict):
+        out['delivery'] = shape(delivery)
+        return out
+      d = {'keys': cls._probe_keys(delivery, cls.PROBE_DELIVERY_KEYS)}
+      if 'mode' in delivery:
+        mode = delivery['mode']
+        d['mode'] = mode if isinstance(mode, str) and mode in cls.PROBE_MODES else shape(mode)
+      if 'ttlMs' in delivery:
+        d['ttlMs'] = cls._probe_int(delivery['ttlMs'])
+      if 'url' in delivery:
+        url = delivery['url']
+        d['url'] = cls._probe_url(url) if isinstance(url, str) else shape(url)
+      if 'secret' in delivery:
+        secret = delivery['secret']
+        if isinstance(secret, str):
+          body = secret[len('whsec_'):] if secret.startswith('whsec_') else None
+          try:
+            decoded = len(base64.b64decode(body, validate=True)) if body is not None else None
+          except ValueError:
+            decoded = 'invalid_base64'
+          d['secret'] = {'prefix_ok': body is not None, 'decoded_bytes': decoded}   # never the secret itself
+        else:
+          d['secret'] = shape(secret)
+      out['delivery'] = d
+    return out
+
+  @classmethod
+  def _probe_host(cls, host):
+    """What kind of host, never which one: a callback host can carry a routing token in a subdomain."""
+    try:
+      ip = ipaddress.ip_address(host)
+    except ValueError:
+      ip = None
+    if ip is not None:
+      return {'ip': 'loopback' if ip.is_loopback else 'private' if ip.is_private else 'public', 'v': ip.version}
+    for domain in cls.PROBE_HOST_DOMAINS:
+      if host == domain:
+        return {'domain': domain, 'subdomain_labels': 0}
+      if host.endswith('.' + domain):
+        sub = host[:-len(domain) - 1]
+        return {'domain': domain, 'subdomain_labels': sub.count('.') + 1, 'subdomain_len': len(sub)}
+    digest = hmac.new(cls._PROBE_HOST_KEY, host.encode('utf-8', 'surrogatepass'), hashlib.sha256).hexdigest()
+    return {'type': 'str', 'len': len(host), 'labels': host.count('.') + 1, 'host_id': digest[:8]}
+
+  @classmethod
+  def _probe_url(cls, url):
+    """Scheme, host class, port and the path's size only: a callback path may be the bearer token."""
+    try:
+      u = urlsplit(url)
+      host, port = u.hostname or '', u.port
+    except ValueError:
+      return {'parse_error': True, 'len': len(url)}
+    return {'scheme': u.scheme if u.scheme in ('http', 'https') else cls._probe_shape(u.scheme),
+            'host': cls._probe_host(host), 'port': port, 'path_len': len(u.path),
+            'path_segments': u.path.count('/'), 'has_query': bool(u.query), 'has_fragment': bool(u.fragment),
+            'has_userinfo': bool(u.username or u.password)}
+
+  def _mcp_events_probe_rpc(self, principal, rpc_id, method, params):
+    try:
+      request = self._probe_redact(params)
+    except Exception as exc:   # a capture problem must never change what the client sees
+      request = {'redaction_error': type(exc).__name__}
+    self._mcp_events_probe.append({
+      'at': self.now(), 'method': method, 'principal_id': principal['id'], 'handle': principal['handle'],
+      'request': request,
+    })
+    if method == 'events/list':
+      return 200, {}, {'jsonrpc': '2.0', 'id': rpc_id, 'result': {'events': [dict(self.MCP_EVENT_DM)]}}
+    if method == 'events/unsubscribe':
+      return 200, {}, {'jsonrpc': '2.0', 'id': rpc_id, 'result': {}}
+    # A probe stores nothing and delivers nothing, so it must not pretend to subscribe.
+    raise JsonRpcError(200, -32000, 'Event subscriptions are not enabled on this server yet', rpc_id)
+
+  def mcp_events_probe_view(self):
+    return {'captures': list(self._mcp_events_probe)}
 
   def _mcp_acquire_waiter(self, pid):
     with self._mcp_waiter_lock:

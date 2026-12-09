@@ -686,6 +686,11 @@ def h_principal_patch(ctx, pid):
   return ctx.app.update_principal(int(pid), data, actor=ctx.principal, is_admin=ctx.is_admin)
 
 
+@route('GET', r'/api/v1/admin/mcp-events-probe', ADMIN)
+def h_mcp_events_probe(ctx):
+  return ctx.app.mcp_events_probe_view()
+
+
 @route('GET', r'/api/v1/admin/principals/(\d+)/mcp-read-log', ADMIN_API)
 def h_mcp_read_log(ctx, pid):
   raw = ctx.query().get('limit')
