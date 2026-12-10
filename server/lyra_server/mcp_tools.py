@@ -1,11 +1,14 @@
 # =============================================================================
-# mcp_tools.py: 38-tool schema registry & isolated dispatch for /mcp (Task #237).
+# mcp_tools.py: 40-tool schema registry & isolated dispatch for /mcp (Task #237; attachments Task #253).
 # =============================================================================
 
+import base64
+import binascii
 import json
 import math
 import re
 
+from .attachments import FILE_TYPES, file_extension
 from .diary import DIARY_ENTRY_MAX, DIARY_MAX_TAGS
 from .events import ApiError
 from .questions import Q_MAX, _clip, card_specs, parse_question_spec
@@ -147,9 +150,20 @@ def _check_allowed_args(name, args, allowed):
     raise JsonRpcError(200, -32602, f'unexpected argument(s) for {name}: {", ".join(sorted(extra))}')
 
 
-def _reject_attachments(name, args):
-  if 'attachment_ids' in args:
-    raise JsonRpcError(200, -32602, f'attachment_ids is not supported on {name}')
+def _opt_attachment_ids(args):
+  """attachment_ids, or None. Ownership, count and binding are enforced by the application, as for the board."""
+  ids = args.get('attachment_ids')
+  if ids is None:
+    return None
+  if not isinstance(ids, list) or any(type(i) is not int for i in ids):
+    raise JsonRpcError(200, -32602, 'attachment_ids must be a list of integers')
+  return ids
+
+
+def _tool_ok_blocks(data, blocks):
+  """A structured result plus extra MCP content blocks (an image, or a file's text)."""
+  return {'content': [{'type': 'text', 'text': json.dumps(data, ensure_ascii=False)}] + list(blocks),
+          'isError': False, 'structuredContent': data}
 
 
 def _unclosed_fence(evidence):
@@ -215,6 +229,11 @@ def _build_ask_owner_body(args):
   return body
 
 
+def _attachment_ids_schema():
+  return {'type': 'array', 'items': {'type': 'integer', 'minimum': 1}, 'maxItems': 8, 'uniqueItems': True,
+          'description': 'Ids returned by upload_attachment. body may be an empty string when attachments are sent.'}
+
+
 def _pos_int_schema():
   return {'type': 'integer', 'minimum': 1}
 
@@ -243,6 +262,40 @@ MCP_TOOLS = (
     },
   },
   {
+    'name': 'read_attachment',
+    'description': 'Read one attachment of a message in a conversation this agent belongs to. Images come back as '
+                   'image content (a small preview if the original is too large to send inline); .txt and .patch '
+                   'files as UTF-8 text up to max_bytes; other files (.bundle) as metadata with a SHA-256 only. '
+                   'Attachment ids appear on the messages read_conversation and get_pending_messages return.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'attachment_id': _pos_int_schema(),
+        'max_bytes': {'type': 'integer', 'minimum': 1, 'maximum': 262144, 'default': 65536},
+      },
+      'required': ['attachment_id'],
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'upload_attachment',
+    'description': 'Stage an image (PNG, JPEG, GIF or WebP) or a .txt, .patch or .bundle file, then send it by passing '
+                   'the returned id in attachment_ids of send_message, reply_message, create_comment_thread or '
+                   'reply_comment_thread. Give the content as data_base64, or as text for .txt and .patch. Uploads '
+                   'that are not sent within an hour are removed.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'filename': {'type': 'string', 'maxLength': 255},
+        'data_base64': {'type': 'string'},
+        'text': {'type': 'string'},
+        'conversation_id': _pos_int_schema(),
+      },
+      'required': ['filename'],
+      'additionalProperties': False,
+    },
+  },
+  {
     'name': 'get_pending_messages',
     'description': 'Claim waiting deliveries for this agent, optionally long-polling up to 55 seconds.',
     'inputSchema': {
@@ -267,6 +320,7 @@ MCP_TOOLS = (
         'body': {'type': 'string'},
         'mode': {'type': 'string', 'enum': ['queue', 'jump']},
         'client_msg_id': {'type': 'string'},
+        'attachment_ids': _attachment_ids_schema(),
       },
       'required': ['body'],
       'additionalProperties': False,
@@ -283,6 +337,7 @@ MCP_TOOLS = (
         'body': {'type': 'string'},
         'mode': {'type': 'string', 'enum': ['queue', 'jump']},
         'client_msg_id': {'type': 'string'},
+        'attachment_ids': _attachment_ids_schema(),
       },
       'required': ['message_id', 'body'],
       'additionalProperties': False,
@@ -611,6 +666,7 @@ MCP_TOOLS = (
         'body': {'type': 'string'},
         'anchor_kind': {'type': 'string', 'enum': ['body', 'question_card']},
         'target_principal_id': _pos_int_schema(),
+        'attachment_ids': _attachment_ids_schema(),
       },
       'required': ['message_id', 'quote_text', 'body'],
       'additionalProperties': False,
@@ -636,6 +692,7 @@ MCP_TOOLS = (
         'thread_id': _pos_int_schema(),
         'body': {'type': 'string'},
         'target_principal_id': _pos_int_schema(),
+        'attachment_ids': _attachment_ids_schema(),
       },
       'required': ['thread_id', 'body'],
       'additionalProperties': False,
@@ -861,6 +918,84 @@ def _h_read_conversation(app, principal, args):
   return 200, {}, _tool_ok(data)
 
 
+_IMAGE_MIMES = frozenset({'image/png', 'image/jpeg', 'image/gif', 'image/webp'})
+_TEXT_MIMES = frozenset({'text/plain', 'text/x-patch'})
+READ_ATTACHMENT_DEFAULT_BYTES = 64 * 1024
+
+
+def _h_read_attachment(app, principal, args):
+  _check_allowed_args('read_attachment', args, frozenset({'attachment_id', 'max_bytes'}))
+  aid = _req_int(args, 'attachment_id')
+  max_bytes = _opt_int(args, 'max_bytes', minimum=1, maximum=262144) or READ_ATTACHMENT_DEFAULT_BYTES
+  inline_cap = app.settings.mcp_inline_attachment_bytes
+  with app.db.lock:  # one boundary: eligibility, the read and its audit, as for read_conversation (Task #242)
+    ra = _read_all(app, principal)
+    row, data = app.read_attachment(principal, aid, include_all=ra)
+    _note_reads(app, principal, ra, [row['conversation_id']], 'read_attachment')
+    thumb = None
+    if row['mime_type'] in _IMAGE_MIMES and len(data) > inline_cap:
+      _row, thumb_bytes, is_thumb = app.read_attachment_thumbnail(principal, aid, include_all=ra)
+      thumb = thumb_bytes if is_thumb and len(thumb_bytes) <= inline_cap else None
+  meta = {'id': row['id'], 'filename': row['filename'], 'mime_type': row['mime_type'], 'size_bytes': row['size_bytes'],
+          'sha256': row['sha256'], 'conversation_id': row['conversation_id'], 'created_at': row['created_at']}
+  mime = row['mime_type']
+  if mime in _IMAGE_MIMES:
+    if len(data) <= inline_cap:
+      meta.update(kind='image', inline=True)
+      return 200, {}, _tool_ok_blocks(meta, [{'type': 'image', 'data': base64.b64encode(data).decode('ascii'),
+                                              'mimeType': mime}])
+    if thumb is not None:
+      meta.update(kind='image', inline=True, preview=True,
+                  note='the original is larger than the inline limit; this is a small preview')
+      return 200, {}, _tool_ok_blocks(meta, [{'type': 'image', 'data': base64.b64encode(thumb).decode('ascii'),
+                                              'mimeType': 'image/webp'}])
+    meta.update(kind='image', inline=False, note='the image is larger than the inline limit and cannot be shown here')
+    return 200, {}, _tool_ok_blocks(meta, [])
+  if mime in _TEXT_MIMES:
+    clipped = data[:max_bytes].decode('utf-8', errors='ignore')
+    meta.update(kind='text', truncated=len(data) > max_bytes, returned_bytes=len(clipped.encode('utf-8')), text=clipped)
+    return 200, {}, _tool_ok_blocks(meta, [{'type': 'text', 'text': clipped}])
+  meta.update(kind='binary', inline=False, note='binary file: content is not sent inline; verify it by its SHA-256')
+  return 200, {}, _tool_ok_blocks(meta, [])
+
+
+def _h_upload_attachment(app, principal, args):
+  _check_allowed_args('upload_attachment', args, frozenset({'filename', 'data_base64', 'text', 'conversation_id'}))
+  filename = _req_str(args, 'filename')
+  cid = _opt_int(args, 'conversation_id', minimum=1)
+  if (args.get('data_base64') is None) == (args.get('text') is None):
+    raise JsonRpcError(200, -32602, 'give exactly one of data_base64 or text')
+  limit = app.settings.mcp_upload_max_bytes
+  if args.get('data_base64') is not None:
+    encoded = args['data_base64']
+    if not isinstance(encoded, str):
+      raise JsonRpcError(200, -32602, 'data_base64 must be a string')
+    if len(encoded) > (limit * 4) // 3 + 8:
+      raise ApiError(413, 'attachment_too_large', f'attachment exceeds the {limit} byte limit for uploads over MCP')
+    try:
+      data = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+      raise JsonRpcError(200, -32602, 'data_base64 is not valid base64') from None
+  else:
+    text = args['text']
+    if not isinstance(text, str):
+      raise JsonRpcError(200, -32602, 'text must be a string')
+    try:
+      data = text.encode('utf-8')
+    except UnicodeEncodeError:                    # a lone surrogate from a JSON \ud800 escape
+      raise JsonRpcError(200, -32602, 'text must be valid Unicode') from None
+  if len(data) > limit:
+    raise ApiError(413, 'attachment_too_large', f'attachment exceeds the {limit} byte limit for uploads over MCP')
+  wait = app._mcp_upload_rl.retry_after([principal['id']])
+  if wait:
+    raise ApiError(429, 'rate_limited', f'too many uploads; retry in {wait}s')
+  app._mcp_upload_rl.fail([principal['id']])
+  # Files are typed by extension (.bundle, .patch, .txt); anything else must be an image, judged by its magic bytes.
+  declared = FILE_TYPES.get(file_extension(filename))
+  view = app.upload_attachment(principal, data, filename=filename, conversation_id=cid, declared_type=declared)
+  return 200, {}, _tool_ok(view)
+
+
 def _h_get_pending_messages(app, principal, args):
   _check_allowed_args('get_pending_messages', args, frozenset({'wait', 'limit', 'coalesce_conv'}))
   raw_wait = args.get('wait', 0)
@@ -899,8 +1034,9 @@ def _h_get_pending_messages(app, principal, args):
 
 
 def _h_send_message(app, principal, args):
-  _reject_attachments('send_message', args)
-  _check_allowed_args('send_message', args, frozenset({'awaiting_owner', 'to', 'conversation_id', 'body', 'mode', 'client_msg_id'}))
+  _check_allowed_args('send_message', args, frozenset({'awaiting_owner', 'to', 'conversation_id', 'body', 'mode',
+                                                       'client_msg_id', 'attachment_ids'}))
+  attachment_ids = _opt_attachment_ids(args)
   body = _req_str(args, 'body')
   to = _opt_str(args, 'to')
   cid = _opt_int(args, 'conversation_id', minimum=1)
@@ -909,18 +1045,20 @@ def _h_send_message(app, principal, args):
   mode = _opt_str(args, 'mode')
   client_msg_id = _opt_str(args, 'client_msg_id')
   res = app.send(principal, to=to, body=body, mode=mode, awaiting_owner=_opt_bool(args, 'awaiting_owner', False),
-                 legatus_transport=False, client_msg_id=client_msg_id, conversation_id=cid)
+                 legatus_transport=False, client_msg_id=client_msg_id, conversation_id=cid,
+                 attachment_ids=attachment_ids)
   return 200, {}, _tool_ok(res)
 
 
 def _h_reply_message(app, principal, args):
-  _reject_attachments('reply_message', args)
-  _check_allowed_args('reply_message', args, frozenset({'awaiting_owner', 'message_id', 'body', 'mode', 'client_msg_id'}))
+  _check_allowed_args('reply_message', args, frozenset({'awaiting_owner', 'message_id', 'body', 'mode', 'client_msg_id',
+                                                        'attachment_ids'}))
+  attachment_ids = _opt_attachment_ids(args)
   mid = _req_int(args, 'message_id')
   body = _req_str(args, 'body')
   mode = _opt_str(args, 'mode')
   client_msg_id = _opt_str(args, 'client_msg_id')
-  res = app.reply(principal, mid, body, mode=mode, client_msg_id=client_msg_id,
+  res = app.reply(principal, mid, body, mode=mode, client_msg_id=client_msg_id, attachment_ids=attachment_ids,
                   awaiting_owner=_opt_bool(args, 'awaiting_owner', False), legatus_transport=False)
   return 200, {}, _tool_ok(res)
 
@@ -1208,11 +1346,12 @@ def _h_pin_message(app, principal, args):
 
 
 def _h_create_comment_thread(app, principal, args):
-  _reject_attachments('create_comment_thread', args)
   _check_allowed_args(
     'create_comment_thread', args,
-    frozenset({'awaiting_owner', 'message_id', 'quote_text', 'body', 'anchor_kind', 'target_principal_id'}),
+    frozenset({'awaiting_owner', 'message_id', 'quote_text', 'body', 'anchor_kind', 'target_principal_id',
+               'attachment_ids'}),
   )
+  attachment_ids = _opt_attachment_ids(args)
   mid = _req_int(args, 'message_id')
   payload = {
     'quote_text': _req_str(args, 'quote_text'),
@@ -1225,6 +1364,8 @@ def _h_create_comment_thread(app, principal, args):
   target_pid = _opt_int(args, 'target_principal_id', minimum=1)
   if target_pid is not None:
     payload['target_principal_id'] = target_pid
+  if attachment_ids is not None:
+    payload['attachment_ids'] = attachment_ids
   return 200, {}, _tool_ok(app.create_comment_thread(principal, mid, payload))
 
 
@@ -1240,14 +1381,17 @@ def _h_get_comment_thread(app, principal, args):
 
 
 def _h_reply_comment_thread(app, principal, args):
-  _reject_attachments('reply_comment_thread', args)
-  _check_allowed_args('reply_comment_thread', args, frozenset({'awaiting_owner', 'thread_id', 'body', 'target_principal_id'}))
+  _check_allowed_args('reply_comment_thread', args, frozenset({'awaiting_owner', 'thread_id', 'body',
+                                                               'target_principal_id', 'attachment_ids'}))
+  attachment_ids = _opt_attachment_ids(args)
   tid = _req_int(args, 'thread_id')
   payload = {'body': _req_str(args, 'body')}
   payload['awaiting_owner'] = _opt_bool(args, 'awaiting_owner', False)
   target_pid = _opt_int(args, 'target_principal_id', minimum=1)
   if target_pid is not None:
     payload['target_principal_id'] = target_pid
+  if attachment_ids is not None:
+    payload['attachment_ids'] = attachment_ids
   return 200, {}, _tool_ok(app.post_comment_message(principal, tid, payload))
 
 
@@ -1383,6 +1527,8 @@ def _h_update_task(app, principal, args):
 _HANDLERS = {
   'list_conversations': _h_list_conversations,
   'read_conversation': _h_read_conversation,
+  'read_attachment': _h_read_attachment,
+  'upload_attachment': _h_upload_attachment,
   'get_pending_messages': _h_get_pending_messages,
   'send_message': _h_send_message,
   'reply_message': _h_reply_message,

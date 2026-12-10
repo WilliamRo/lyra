@@ -1,11 +1,12 @@
 """Task #242: Owner opt-in read-all for Remote MCP Senator seats.
 
-Covers the grant rules (Owner only, Remote MCP Senator/Consul seats only), the 38-tool classification,
+Covers the grant rules (Owner only, Remote MCP Senator/Consul seats only), the 40-tool classification,
 behaviour with the flag off and on, the locks that stay in place (person-to-person DMs, other agents'
 diaries, every write), zero unread/receipt side effects, the hourly read log, and fail-closed
 clearing on demotion and revocation.
 """
 import http.cookiejar
+import base64
 import json
 import sqlite3
 import sys
@@ -25,6 +26,7 @@ from lyra_server.mcp_tools import _HANDLERS  # noqa: E402
 import test_mcp as _tm  # noqa: E402
 
 PUBLIC_URL = _tm.PUBLIC_URL
+PNG_1X1 = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==')
 
 # Every MCP tool, classified. 'read_all' tools widen to unjoined chats when the flag is on; 'own' tools
 # keep their member/own scope whatever the flag says. A new tool must be added here deliberately.
@@ -39,6 +41,7 @@ TOOL_SCOPE = {
   'review_memory_proposal': 'own', 'get_dm_history': 'own', 'mark_conversation_read': 'own',
   'cancel_message': 'own', 'pin_message': 'own', 'create_comment_thread': 'own', 'reply_comment_thread': 'own',
   'dismiss_comment_thread': 'own', 'ask_owner': 'own', 'withdraw_question_card': 'own',
+  'read_attachment': 'read_all', 'upload_attachment': 'own',
   'list_teammates': 'own', 'add_task_event': 'own', 'update_task': 'own',
 }
 
@@ -109,6 +112,11 @@ class McpReadAllTests(unittest.TestCase):
     st, m = self._owner('POST', f'/api/v1/conversations/{self.proj_cid}/messages', {'body': 'PROJ_SECRET_TEXT alpha'})
     self.assertEqual(st, 200, m)
     self.proj_msg = m['message']
+    up = self.app.upload_attachment(self.app.owner_principal(), PNG_1X1, filename='secret.png', declared_type='image/png')
+    with self.app.db.tx() as c:          # bound straight to the message: the chat's legacy agents cannot take images
+      c.execute('INSERT INTO message_attachments(message_id, attachment_id, position) VALUES (?, ?, 0)',
+                (self.proj_msg['id'], up['id']))
+    self.proj_att = up
     self.assertEqual(self._owner('POST', f'/api/v1/conversations/{self.proj_cid}/pins',
                                  {'message_id': self.proj_msg['id']})[0], 200)
     st, th = self._owner('POST', f"/api/v1/messages/{self.proj_msg['id']}/comments",
@@ -149,12 +157,12 @@ class McpReadAllTests(unittest.TestCase):
 
   # --- tests -----------------------------------------------------------------
 
-  def test_all_38_tools_are_classified(self):
-    self.assertEqual(len(_HANDLERS), 38)
+  def test_all_40_tools_are_classified(self):
+    self.assertEqual(len(_HANDLERS), 40)
     self.assertEqual(set(TOOL_SCOPE), set(_HANDLERS))
 
   def test_schema_v33_migration_and_backup_allowlist(self):
-    self.assertEqual(SCHEMA_VERSION, 34)
+    self.assertEqual(SCHEMA_VERSION, 35)
     self.assertIn('mcp_read_all_audit', backup.TABLES)
     cols = {r[1] for r in self.app.db.conn.execute('PRAGMA table_info(principals)')}
     self.assertTrue({'mcp_read_all', 'mcp_read_all_granted_at', 'mcp_read_all_granted_by'} <= cols)
@@ -169,7 +177,7 @@ class McpReadAllTests(unittest.TestCase):
     conn.close()
     db = Database(path)
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '34')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '35')
       self.assertIsNotNone(db.one("SELECT name FROM sqlite_master WHERE name='mcp_read_all_audit'"))
     finally:
       db.close()
@@ -232,7 +240,7 @@ class McpReadAllTests(unittest.TestCase):
       self.assertNotIn(word, text)
 
   def test_every_tool_with_flag_off_and_on(self):
-    """Each of the 38 tools is called with the flag off and on. Read-all tools reveal the hidden project only when
+    """Each of the 40 tools is called with the flag off and on. Read-all tools reveal the hidden project only when
     it is on; every other tool gives the same outcome either way."""
     self._appoint()
     sec = {
@@ -250,6 +258,7 @@ class McpReadAllTests(unittest.TestCase):
                       lambda r: 'PROJECT_NOTE_SECRET' in json.dumps(r)),
       'get_memory_snapshot': ({}, lambda r: 'PROJECT_NOTE_SECRET' in json.dumps(r)),
       'get_me': ({}, lambda r: r['principal']['mcp_read_all'] is True),
+      'read_attachment': ({'attachment_id': self.proj_att['id']}, lambda r: r['id'] == self.proj_att['id']),
     }
     own = {
       'get_pending_messages': {'wait': 0}, 'send_message': {'conversation_id': self.proj_cid, 'body': 'own-1'},
@@ -274,7 +283,7 @@ class McpReadAllTests(unittest.TestCase):
       'ask_owner': {'conversation_id': self.proj_cid, 'title': 'Q', 'evidence': 'e',
                     'questions': [{'label': 'Pick?', 'type': 'choice', 'options': ['A', 'B']}]},
       'withdraw_question_card': {'message_id': self.proj_msg['id'], 'card_index': 0},
-      'list_teammates': {},
+      'list_teammates': {}, 'upload_attachment': {'filename': 'note.txt', 'text': 'hello'},
       'add_task_event': {'task_id': self.task['id'], 'summary': 'own-8'},
       'update_task': {'task_id': self.task['id'], 'status': 'done', 'expected_version': self.task.get('version', 1)},
     }
@@ -308,6 +317,20 @@ class McpReadAllTests(unittest.TestCase):
     self.assertIsNone(self.app.db.one("SELECT 1 FROM messages WHERE body LIKE 'own-%'"))
     self.assertEqual(self.app.db.one('SELECT status FROM tasks WHERE id=?', (self.task['id'],))[0],
                      self.task['status'])
+
+  def test_read_attachment_is_audited_beyond_membership_and_never_opens_a_people_chat(self):
+    self._appoint()
+    self.assertEqual(self._err('read_attachment', {'attachment_id': self.proj_att['id']})['error'], 'attachment_forbidden')
+    self.assertEqual(self._grant(True)[0], 200)
+    self.assertEqual(self._ok('read_attachment', {'attachment_id': self.proj_att['id']})['kind'], 'image')
+    logged = self.app.db.one("SELECT reads FROM mcp_read_all_audit WHERE tool='read_attachment' AND conversation_id=?",
+                             (self.proj_cid,))
+    self.assertEqual(logged[0], 1)                                                  # reaching beyond membership is logged
+    mid = self.app.db.one('SELECT id FROM messages WHERE conversation_id=? LIMIT 1', (self.hdm_cid,))[0]
+    secret = self.app.upload_attachment(self.app.owner_principal(), PNG_1X1, filename='dm.png', declared_type='image/png')
+    with self.app.db.tx() as c:
+      c.execute('INSERT INTO message_attachments(message_id, attachment_id, position) VALUES (?, ?, 0)', (mid, secret['id']))
+    self._denied('read_attachment', {'attachment_id': secret['id']})                # read-all never opens a people-to-people chat
 
   def test_flag_off_keeps_member_scope_then_on_opens_reads(self):
     self._appoint()

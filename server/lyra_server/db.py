@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from importlib import resources
 import json
 import logging
+import re
 import os
 from pathlib import Path
 import secrets
@@ -14,7 +15,7 @@ import threading
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 34
+SCHEMA_VERSION = 35
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
   'ON pools(provider, account_key) WHERE account_key IS NOT NULL'
@@ -722,6 +723,9 @@ COMMIT;""")
         ddl = _schema_sql().split('-- MCP Events v34 begin', 1)[1].split('-- MCP Events v34 end', 1)[0]
         self.conn.executescript('BEGIN IMMEDIATE;' + ddl + "UPDATE meta SET value='34' WHERE key='schema_version'; COMMIT;")
         v = 34
+      if v == 34:
+        self._migrate_v35()
+        v = 35
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -744,6 +748,51 @@ COMMIT;""")
           )
       if v > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {v} is newer than this server ({SCHEMA_VERSION})')
+
+  def _migrate_v35(self):
+    """Task #253: nullable subscription chat, outbox thread/coalescing columns, MCP seats advertise attachments.
+
+    SQLite cannot drop NOT NULL, so a v34 subscriptions table is rebuilt. Foreign keys stay OFF for the rebuild (dropping
+    the old table would otherwise cascade-delete the outbox rows that point at it) and are checked afterwards.
+    """
+    ddl = _schema_sql().split('-- MCP Events v34 begin', 1)[1].split('-- MCP Events v34 end', 1)[0]
+    # i. Seat capabilities first, in a transaction of their own and idempotent: the version number below is bumped only
+    # after this has committed, so a failure here is simply retried at the next start and never skipped.
+    with self.tx() as c:
+      for r in c.execute("SELECT principal_id, capabilities FROM presence WHERE connector='mcp'").fetchall():
+        caps = loads(r['capabilities'], {}) or {}
+        if caps.get('images') is not True or caps.get('files') is not True:
+          caps.update(images=True, files=True)
+          c.execute('UPDATE presence SET capabilities=? WHERE principal_id=?', (dumps(caps), r['principal_id']))
+    # ii. The table changes and the version bump are one transaction.
+    subs_cols = {r[1]: r for r in self.conn.execute('PRAGMA table_info(mcp_event_subscriptions)')}
+    needs_rebuild = bool(subs_cols) and bool(subs_cols['conversation_id'][3])           # notnull flag
+    out_cols = {r[1] for r in self.conn.execute('PRAGMA table_info(mcp_event_outbox)')}
+    self.conn.execute('PRAGMA foreign_keys=OFF')
+    try:
+      steps = ['BEGIN IMMEDIATE;']
+      if needs_rebuild:
+        keep = ', '.join(c for c in subs_cols)
+        table = re.search(r'CREATE TABLE IF NOT EXISTS mcp_event_subscriptions \(.*?\n\);', ddl, re.S).group(0)
+        # SQLite's own recipe: build the new table under another name, copy, drop the old one, then rename. Renaming
+        # the OLD table first would rewrite the outbox's foreign key to point at the doomed copy.
+        steps.append(table.replace('mcp_event_subscriptions', 'mcp_event_subscriptions_new', 1) + ';')
+        steps.append(f'INSERT INTO mcp_event_subscriptions_new({keep}) SELECT {keep} FROM mcp_event_subscriptions;')
+        steps.append('DROP TABLE mcp_event_subscriptions;')
+        steps.append('ALTER TABLE mcp_event_subscriptions_new RENAME TO mcp_event_subscriptions;')
+      for col in ('comment_thread_id', 'coalesced_into', 'payload_message_id', 'payload_count'):
+        if col not in out_cols:
+          steps.append(f'ALTER TABLE mcp_event_outbox ADD COLUMN {col} INTEGER;')
+      steps.append(ddl)                                                                # indexes and anything still missing
+      steps.append("UPDATE meta SET value='35' WHERE key='schema_version'; COMMIT;")
+      self.conn.executescript(''.join(steps))
+      # Only the tables rebuilt here: a database may carry older, unrelated violations that must not block a start.
+      bad = (self.conn.execute('PRAGMA foreign_key_check(mcp_event_subscriptions)').fetchall()
+             + self.conn.execute('PRAGMA foreign_key_check(mcp_event_outbox)').fetchall())
+      if bad:
+        log.warning('v35 migration: %d MCP Events row(s) point at missing parents', len(bad))
+    finally:
+      self.conn.execute('PRAGMA foreign_keys=ON')
 
   # --- access --------------------------------------------------------------
 

@@ -1,4 +1,4 @@
-# MCP Events design (Task #251)
+# MCP Events design (Task #251, extended by Task #253)
 
 ## 1. Purpose
 
@@ -17,12 +17,19 @@ Polling, streaming and replay are not offered.
 - `server/lyra_server/mcp.py`: advertises `events` in `initialize`, keeps the redacted capture log
   (`/api/v1/admin/mcp-events-probe`) in front of the real handlers, and defines the event.
 - `server/lyra_server/messaging.py`: two call sites of `_mcp_events_enqueue`, inside the message transaction.
-- Schema v34 (`schema.sql`, marker `-- MCP Events v34`): `mcp_event_subscriptions`, `mcp_event_outbox`.
+- Schema v34 (`schema.sql`, marker `-- MCP Events v34`): `mcp_event_subscriptions`, `mcp_event_outbox`. Schema v35 (Task #253)
+  reshapes them: `conversation_id` is nullable (all chats), the outbox gains `comment_thread_id` and `coalesced_into`, and
+  `db.py:_migrate_v35` first gives existing MCP seats image and file capabilities (its own, idempotent transaction, so a
+  failure is retried at the next start), then rebuilds a v34 table with SQLite's create, copy, drop, rename recipe and bumps
+  the version in one transaction (foreign keys off during the rebuild, a warning if `foreign_key_check` finds rows).
 
 ## 3. Protocol
 
-- `events/list` returns one event, `lyra.dm.received`. Input `{conversation_id}` (required integer). Payload ids only:
-  `{conversation_id, message_id}`. Message text and attachments never leave Lyra.
+- `events/list` returns two events. `lyra.dm.received`: input `{conversation_id}` (required), fires for every message another
+  member writes in that chat. `lyra.mention.received` (Task #253): input `{}` (every chat the seat belongs to) or
+  `{conversation_id}`, fires only when the message mentions the seat's `@handle`, top-level or in a comment thread. Payload
+  ids only: `{conversation_id, message_id}`, plus `comment_thread_id` for a mention inside a comment thread and
+  `coalesced_count` for a burst. Message text and attachments never leave Lyra.
 - `events/subscribe` params: `name`, `arguments`, `delivery {mode: "webhook", url, secret}`, optional `cursor`, optional
   `ttlMs` (top level or inside `delivery`). Result `{id, refreshBefore, cursor: null, truncated}`.
   - `id` is deterministic: `sub_` plus a SHA-256 prefix of principal id, event name, canonical arguments and the
@@ -119,7 +126,53 @@ Polling, streaming and replay are not offered.
 - Settings (all `LYRA_*` env or TOML): `mcp_events_default_ttl_sec`, `mcp_events_min_ttl_sec`, `mcp_events_max_ttl_sec`,
   `mcp_events_max_per_seat`, `mcp_events_max_total`, `mcp_events_max_attempts`, `mcp_events_workers` (0 turns delivery
   off), `mcp_events_pending_cap`, `mcp_events_event_ttl_sec`, `mcp_events_max_failed_events`,
-  `mcp_events_verify_cache_sec`, `mcp_events_subscribe_max_per_window`, `mcp_events_key`.
-- Rollback from schema 34 to 33: restore the pre-deploy database backup. The two new tables are additive, and an older
+  `mcp_events_verify_cache_sec`, `mcp_events_subscribe_max_per_window`, `mcp_events_key`, `mcp_events_coalesce_sec`,
+  `mcp_upload_max_bytes`, `mcp_inline_attachment_bytes`, `mcp_max_body_bytes`, `mcp_upload_max_per_window`.
+- Rollback from schema 35 to 34 (or 34 to 33): restore the pre-deploy database backup. The two new tables are additive, and an older
   server that opens a v34 database refuses to start (`database schema 34 is newer`), so a code-only rollback needs the
   backup too. Nothing else in the schema changed.
+
+## 9. lyra.mention.received (Task #253)
+
+- A message fires it when its body mentions the seat's handle (outside code spans, the same parser as the board). Any
+  sender who may post in the chat counts. It never fires for a people-to-people chat, for the seat's own messages, or for a
+  chat the seat is not in: membership is checked at subscribe (when a chat is named), at queueing and before every attempt,
+  and `mcp_read_all` never widens it. Losing one chat drops that wake only: an all-chats subscription stays on, a
+  chat-bound one switches off as before.
+- One wake per seat and message. When the seat also holds a `lyra.dm.received` subscription for that chat, the DM subscription
+  carries the wake and the mention one stays quiet; two mention subscriptions with the same callback also wake once.
+- Subscription identity includes the event name and canonical arguments, so `{}` and `{conversation_id: X}` are two
+  subscriptions. `arguments` may be left out for `{}`. Limits, verification, signing, retries and fencing are the same.
+
+## 10. Bursts and the attempt log (Task #253)
+
+- Coalescing (`mcp_events_coalesce_sec`, default 2 s, 0 turns it off): a new event is due after that debounce window. When a
+  worker claims a fresh row it attaches every other fresh pending row of the same burst (same subscription, chat and comment
+  thread, `coalesced_into`), and one webhook announces the newest message with `coalesced_count`. The head row's `eventId`
+  and lease carry the delivery; riders end with it (`dropped` as `coalesced` on success, `failed` or `dropped` with it
+  otherwise) and wait attached while it retries. A row that is already retrying never absorbs or is absorbed.
+  A burst is only what arrived within the window after its first message (`created_at`), however late the worker gets to
+  it, so messages a minute apart never merge. Riders whose head is evicted or expires are released back to ordinary rows
+  in the same transaction (and again at every claim), so nothing stays attached to a delivery that will not happen.
+- An announcement keeps its `eventId` only while it says the same thing. The first attempt records the newest message id
+  and the count (`payload_message_id`, `payload_count`); if a message dropped out before a retry, the rebuilt announcement
+  gets a fresh `eventId`.
+- The Owner page lists the last 50 subscribe and unsubscribe attempts (`attempts`, newest first): time, seat, method, event,
+  chat, outcome, a reason (`verified`, `cached`, `removed`, `challenge_failed`, `timeout`, `not_member`, `bad_secret`,
+  `rate_limited`, `seat_limit`, `internal`, ...), the callback's HTTP status and the time taken. Never a URL or a secret.
+
+## 11. Attachments over MCP (Task #253)
+
+- Remote MCP seats advertise `images` and `files` (set when the seat is created, backfilled by the v35 migration, and
+  `presence_view` now reads them for MCP seats even though they are never "online"), so people and agents can attach to
+  messages for them.
+- `read_attachment {attachment_id, max_bytes}`: the board's access rule (`read_attachment`: chat membership, people-to-people
+  chats closed to agents, a staged upload readable by its uploader), inside the same lock as `mcp_read_all` and its audit
+  row. Images come back as MCP image content (a small WebP preview if the original exceeds `mcp_inline_attachment_bytes`
+  and Pillow is installed, otherwise a note); `.txt` and `.patch` as UTF-8 up to `max_bytes` (default 64 KiB, at most
+  256 KiB, cut on a character boundary, `truncated`); `.bundle` as metadata and SHA-256 only.
+- `upload_attachment {filename, data_base64 | text, conversation_id?}`: strict base64, at most `mcp_upload_max_bytes`
+  (2 MiB) decoded, the board's validation (magic bytes for images, `.txt`/`.patch` UTF-8, `.bundle` header), 20 uploads per
+  seat per 10 minutes. The id goes into `attachment_ids` of `send_message`, `reply_message`, `create_comment_thread` or
+  `reply_comment_thread`; only the uploader can send it, once. Unsent uploads are swept after an hour.
+- `/mcp` request bodies may be up to `mcp_max_body_bytes` (3 MiB plus 64 KiB), read only after the bearer is verified.

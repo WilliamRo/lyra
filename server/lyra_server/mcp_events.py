@@ -13,6 +13,7 @@
 # Lock discipline: no network call is ever made while holding the database lock.
 
 import base64
+import collections
 import hashlib
 import hmac
 import json
@@ -21,14 +22,18 @@ import os
 import secrets
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 
 from . import egress, security
 from .mcp_tools import JsonRpcError
+from .messaging import _extract_mentions
 
 log = logging.getLogger('lyra')
 
 EVENT_NAME = 'lyra.dm.received'
+EVENT_MENTION = 'lyra.mention.received'
+EVENT_NAMES = (EVENT_NAME, EVENT_MENTION)
 SUBSCRIBE_PARAM_KEYS = ('name', 'arguments', 'delivery', 'cursor', 'ttlMs')
 BACKOFF_SEC = (10, 60, 300, 1800)
 ROTATION_WINDOW_SEC = 300
@@ -104,8 +109,16 @@ class _CacheStale(Exception):
   """Raised inside the subscribe transaction when a cached verification no longer holds."""
 
 
-def _bad(rpc_id, message):
-  return JsonRpcError(200, -32602, message, rpc_id)
+def _bad(rpc_id, message, tag='invalid_params'):
+  exc = JsonRpcError(200, -32602, message, rpc_id)
+  exc.diag = tag                      # for the Owner's attempt log only; never sent to the client
+  return exc
+
+
+def _limit(rpc_id, message, tag):
+  exc = JsonRpcError(200, -32000, message, rpc_id)
+  exc.diag = tag
+  return exc
 
 
 def _is_int(v):
@@ -126,6 +139,8 @@ class McpEventsMixin:
     self._mcp_events_stop = threading.Event()
     self._mcp_events_threads = []
     self._mcp_events_post = self._mcp_events_post_default      # tests replace this with a fake transport
+    self._mcp_events_attempts = collections.deque(maxlen=50)   # Owner-only, redacted: no URLs, no secrets
+    self._mcp_events_tls = threading.local()
 
   def _mcp_events_secret_box(self):
     with self._mcp_events_box_lock:
@@ -166,34 +181,39 @@ class McpEventsMixin:
   # --- events/list -----------------------------------------------------------------------------------------------
 
   def _mcp_events_list(self, rpc_id):
-    return 200, {}, {'jsonrpc': '2.0', 'id': rpc_id, 'result': {'events': [dict(self.MCP_EVENT_DM)]}}
+    return 200, {}, {'jsonrpc': '2.0', 'id': rpc_id, 'result': {
+      'events': [dict(self.MCP_EVENT_DM), dict(self.MCP_EVENT_MENTION)]}}
 
   # --- events/subscribe --------------------------------------------------------------------------------------------
 
   def _mcp_events_parse(self, params, rpc_id, *, need_secret):
     """Validate the wire shape. Raises JsonRpcError(-32602); returns plain values."""
     name = params.get('name')
-    if not isinstance(name, str) or name != EVENT_NAME:
-      raise _bad(rpc_id, f'unknown event; supported: {EVENT_NAME}')
+    if not isinstance(name, str) or name not in EVENT_NAMES:
+      raise _bad(rpc_id, f'unknown event; supported: {", ".join(EVENT_NAMES)}', 'unknown_event')
     args = params.get('arguments')
-    if not isinstance(args, dict) or set(args) != {'conversation_id'} or not _is_int(args['conversation_id']) \
-        or not 1 <= args['conversation_id'] <= 2 ** 53:
-      raise _bad(rpc_id, 'arguments must be {"conversation_id": <positive integer>}')
+    if name == EVENT_MENTION and args is None:
+      args = {}
+    if not isinstance(args, dict) or not set(args) <= {'conversation_id'} \
+        or (name == EVENT_NAME and set(args) != {'conversation_id'}) \
+        or ('conversation_id' in args and (not _is_int(args['conversation_id']) or not 1 <= args['conversation_id'] <= 2 ** 53)):
+      raise _bad(rpc_id, 'arguments must be {"conversation_id": <positive integer>}' if name == EVENT_NAME
+                 else 'arguments must be {} or {"conversation_id": <positive integer>}', 'bad_arguments')
     delivery = params.get('delivery')
     if not isinstance(delivery, dict):
-      raise _bad(rpc_id, 'delivery must be an object')
+      raise _bad(rpc_id, 'delivery must be an object', 'bad_delivery')
     if delivery.get('mode') != 'webhook':
-      raise _bad(rpc_id, 'delivery.mode must be "webhook"')
+      raise _bad(rpc_id, 'delivery.mode must be "webhook"', 'bad_delivery')
     try:
       parsed = egress.parse_callback_url(delivery.get('url'))
     except egress.EgressError as exc:
-      raise _bad(rpc_id, f'delivery.url rejected: {exc.reason}') from None
+      raise _bad(rpc_id, f'delivery.url rejected: {exc.reason}', 'bad_url_' + exc.reason) from None
     key = None
     if need_secret:
       try:
         key = egress.parse_secret(delivery.get('secret'))
       except ValueError:
-        raise _bad(rpc_id, 'delivery.secret must be whsec_ plus base64 that decodes to 24-64 bytes') from None
+        raise _bad(rpc_id, 'delivery.secret must be whsec_ plus base64 that decodes to 24-64 bytes', 'bad_secret') from None
     ttl = 'default'
     for holder in (params, delivery):
       if 'ttlMs' in holder:
@@ -203,10 +223,9 @@ class McpEventsMixin:
         elif _is_int(raw) and raw > 0:
           ttl = raw                                   # integer milliseconds; never converted before it is bounded
         else:
-          raise _bad(rpc_id, 'ttlMs must be a positive integer or null')
-    return {'conversation_id': args['conversation_id'], 'url': parsed.canonical, 'key': key, 'ttl': ttl,
-            'arguments_json': canonical_json({'conversation_id': args['conversation_id']}),
-            'cursor': params.get('cursor')}
+          raise _bad(rpc_id, 'ttlMs must be a positive integer or null', 'bad_ttl')
+    return {'event': name, 'conversation_id': args.get('conversation_id'), 'url': parsed.canonical, 'key': key,
+            'ttl': ttl, 'arguments_json': canonical_json(args), 'cursor': params.get('cursor')}
 
   def _mcp_events_grant_sec(self, ttl):
     s = self.settings
@@ -221,9 +240,9 @@ class McpEventsMixin:
     """The seat must be an admitted agent and a live member of the chat; the same test runs again at delivery."""
     p = c.execute('SELECT * FROM principals WHERE id=?', (principal['id'],)).fetchone()
     if not p or p['kind'] != 'agent' or p['status'] != 'admitted':
-      raise _bad(rpc_id, 'this seat is not admitted')
-    if not self._can_chat(c, conversation_id, p):
-      raise _bad(rpc_id, 'conversation_id: this seat is not a member of that conversation')
+      raise _bad(rpc_id, 'this seat is not admitted', 'seat_not_admitted')
+    if conversation_id is not None and not self._can_chat(c, conversation_id, p):
+      raise _bad(rpc_id, 'conversation_id: this seat is not a member of that conversation', 'not_member')
     return p
 
   def _mcp_events_check_caps(self, c, principal_id, sub_id, now, rpc_id):
@@ -235,15 +254,15 @@ class McpEventsMixin:
     total = c.execute("SELECT COUNT(*) FROM mcp_event_subscriptions WHERE status='active' AND expires_at>? AND id!=?",
                       (now, sub_id)).fetchone()[0]
     if here >= s.mcp_events_max_per_seat:
-      raise JsonRpcError(200, -32000, f'subscription limit reached ({s.mcp_events_max_per_seat} per seat); '
-                                      'unsubscribe from one first', rpc_id)
+      raise _limit(rpc_id, f'subscription limit reached ({s.mcp_events_max_per_seat} per seat); '
+                           'unsubscribe from one first', 'seat_limit')
     if total >= s.mcp_events_max_total:
-      raise JsonRpcError(200, -32000, 'this server has reached its subscription limit', rpc_id)
+      raise _limit(rpc_id, 'this server has reached its subscription limit', 'server_limit')
 
   def _mcp_events_subscribe(self, principal, rpc_id, params):
     wait = self._mcp_events_rl.retry_after([('sub', principal['id'])])
     if wait:
-      raise JsonRpcError(200, -32000, f'too many subscribe calls; retry in {wait}s', rpc_id)
+      raise _limit(rpc_id, f'too many subscribe calls; retry in {wait}s', 'rate_limited')
     self._mcp_events_rl.fail([('sub', principal['id'])])
     req = self._mcp_events_parse(params, rpc_id, need_secret=True)
     try:
@@ -253,7 +272,7 @@ class McpEventsMixin:
       return self._mcp_events_subscribe_once(principal, rpc_id, req, allow_cache=False)
 
   def _mcp_events_subscribe_once(self, principal, rpc_id, req, *, allow_cache):
-    sub_id = subscription_id(principal['id'], EVENT_NAME, req['arguments_json'], req['url'])
+    sub_id = subscription_id(principal['id'], req['event'], req['arguments_json'], req['url'])
     s = self.settings
     now = self.now()
     box = self._mcp_events_secret_box()
@@ -274,6 +293,9 @@ class McpEventsMixin:
       existing = c.execute('SELECT * FROM mcp_event_subscriptions WHERE id=?', (sub_id,)).fetchone()
       self._mcp_events_check_caps(c, principal['id'], sub_id, now, rpc_id)       # cheap early refusal, before any network
     cached = allow_cache and proof_holds(existing, now)
+    diag = getattr(self._mcp_events_tls, 'diag', None)
+    if diag is not None:
+      diag['ok_reason'] = 'cached' if cached else 'verified'
     if not cached:
       self._mcp_events_verify(sub_id, req['url'], req['key'], rpc_id)
     granted = self._mcp_events_grant_sec(req['ttl'])
@@ -292,7 +314,7 @@ class McpEventsMixin:
           'INSERT INTO mcp_event_subscriptions(id, principal_id, event_name, conversation_id, arguments, callback_url, '
           "secret_box, status, created_at, refreshed_at, expires_at, verified_at, generation) "
           "VALUES (?,?,?,?,?,?,?,'active',?,?,?,?,?)",
-          (sub_id, principal['id'], EVENT_NAME, req['conversation_id'], req['arguments_json'], req['url'], new_box,
+          (sub_id, principal['id'], req['event'], req['conversation_id'], req['arguments_json'], req['url'], new_box,
            now, now, expires, now, rev))
       else:
         live = row['status'] == 'active' and row['expires_at'] > now
@@ -337,6 +359,9 @@ class McpEventsMixin:
         fail({'dns': 'dns_failed', 'resolver_busy': 'busy'}.get(exc.reason, exc.reason))
     finally:
       self._mcp_events_verify_slots.release()
+    diag = getattr(self._mcp_events_tls, 'diag', None)
+    if diag is not None:
+      diag['callback_status'] = res.status
     if 300 <= res.status < 400:
       fail('redirect_not_followed', status=res.status)
     if not 200 <= res.status < 300:
@@ -354,60 +379,109 @@ class McpEventsMixin:
 
   def _mcp_events_unsubscribe(self, principal, rpc_id, params):
     req = self._mcp_events_parse(params, rpc_id, need_secret=False)
-    sub_id = subscription_id(principal['id'], EVENT_NAME, req['arguments_json'], req['url'])
+    sub_id = subscription_id(principal['id'], req['event'], req['arguments_json'], req['url'])
     with self.db.tx() as c:
-      c.execute('DELETE FROM mcp_event_subscriptions WHERE id=? AND principal_id=?', (sub_id, principal['id']))
+      gone = c.execute('DELETE FROM mcp_event_subscriptions WHERE id=? AND principal_id=?', (sub_id, principal['id']))
+    diag = getattr(self._mcp_events_tls, 'diag', None)
+    if diag is not None:
+      diag['ok_reason'] = 'removed' if gone.rowcount else 'not_found'
     return 200, {}, {'jsonrpc': '2.0', 'id': rpc_id, 'result': {}}
 
   def mcp_events_rpc(self, principal, rpc_id, method, params):
+    started = time.monotonic()
+    diag = self._mcp_events_tls.diag = {'callback_status': None, 'ok_reason': 'ok'}
     try:
       if method == 'events/list':
         return self._mcp_events_list(rpc_id)
       if method == 'events/subscribe':
-        return self._mcp_events_subscribe(principal, rpc_id, params)
-      return self._mcp_events_unsubscribe(principal, rpc_id, params)
-    except JsonRpcError:
+        result = self._mcp_events_subscribe(principal, rpc_id, params)
+      else:
+        result = self._mcp_events_unsubscribe(principal, rpc_id, params)
+      self._mcp_events_note_attempt(principal, method, params, started, 'ok', diag['ok_reason'], diag)
+      return result
+    except JsonRpcError as exc:
+      reason = getattr(exc, 'diag', None) or (exc.data or {}).get('reason') or {
+        -32015: 'callback_error', -32000: 'limit', -32602: 'invalid_params', -32603: 'internal'}.get(exc.code, str(exc.code))
+      self._mcp_events_note_attempt(principal, method, params, started, 'error', reason, diag)
       raise
     except Exception:  # noqa: BLE001 - a bad client value must never become an HTTP 500
       log.exception('mcp events: %s failed', method)
+      self._mcp_events_note_attempt(principal, method, params, started, 'error', 'internal', diag)
       raise JsonRpcError(200, -32603, 'internal error', rpc_id) from None
+    finally:
+      self._mcp_events_tls.diag = None
+
+  def _mcp_events_note_attempt(self, principal, method, params, started, outcome, reason, diag):
+    """Owner-only record of a subscribe or unsubscribe: what happened and why, never a URL or a secret."""
+    name = params.get('name') if isinstance(params, dict) else None
+    args = params.get('arguments') if isinstance(params, dict) else None
+    cid = args.get('conversation_id') if isinstance(args, dict) else None
+    self._mcp_events_attempts.append({
+      'at': self.now(), 'principal_id': principal['id'], 'handle': principal['handle'], 'method': method,
+      'event_name': name if name in EVENT_NAMES else None,
+      'conversation_id': cid if _is_int(cid) and 0 < cid <= 2 ** 53 else None,
+      'outcome': outcome, 'reason': str(reason)[:48], 'callback_status': diag.get('callback_status'),
+      'elapsed_ms': int((time.monotonic() - started) * 1000),
+    })
 
   # --- enqueue (inside the message transaction) ----------------------------------------------------------------
 
   def _mcp_events_enqueue(self, c, conversation_id, message_id, sender_id, now, comment_thread_id):
-    """Queue one event per live subscriber of this chat; called from the same transaction as the message insert.
+    """Queue wake-ups for the live subscribers of this chat; called from the same transaction as the message insert.
 
     A savepoint isolates the feature: if queueing fails, the message is still sent.
     """
-    if comment_thread_id is not None:
-      return
     c.execute('SAVEPOINT mcp_events_enqueue')
     try:
-      self._mcp_events_enqueue_rows(c, conversation_id, message_id, sender_id, now)
+      self._mcp_events_enqueue_rows(c, conversation_id, message_id, sender_id, now, comment_thread_id)
     except sqlite3.Error:
       c.execute('ROLLBACK TO mcp_events_enqueue')
       log.exception('mcp events: could not queue deliveries for message %s', message_id)
     finally:
       c.execute('RELEASE mcp_events_enqueue')
 
-  def _mcp_events_enqueue_rows(self, c, conversation_id, message_id, sender_id, now):
+  def _mcp_events_enqueue_rows(self, c, conversation_id, message_id, sender_id, now, comment_thread_id=None):
+    conv = c.execute('SELECT kind FROM conversations WHERE id=?', (conversation_id,)).fetchone()
+    if conv is None or conv['kind'] == 'human_dm':           # people's private chats never wake an agent
+      return
     subs = c.execute(
-      'SELECT s.id FROM mcp_event_subscriptions s '
+      'SELECT s.id, s.principal_id, s.event_name, s.callback_url, p.handle FROM mcp_event_subscriptions s '
       "JOIN principals p ON p.id=s.principal_id AND p.kind='agent' AND p.status='admitted' "
-      'JOIN conversation_members m ON m.conversation_id=s.conversation_id AND m.principal_id=s.principal_id '
-      "WHERE s.conversation_id=? AND s.status='active' AND s.expires_at>? AND s.principal_id!=?",
-      (conversation_id, now, sender_id)).fetchall()
+      'JOIN conversation_members m ON m.conversation_id=? AND m.principal_id=s.principal_id '
+      "WHERE s.status='active' AND s.expires_at>? AND s.principal_id!=? AND "
+      '((s.event_name=? AND s.conversation_id=?) OR (s.event_name=? AND (s.conversation_id IS NULL OR s.conversation_id=?)))'
+      ' ORDER BY s.event_name, s.id',
+      (conversation_id, now, sender_id, EVENT_NAME, conversation_id, EVENT_MENTION, conversation_id)).fetchall()
+    chosen, woken, seen_urls = [], set(), set()
+    for sub in subs:                                          # lyra.dm.received: every message from someone else
+      if sub['event_name'] == EVENT_NAME and comment_thread_id is None:
+        chosen.append(sub)
+        woken.add(sub['principal_id'])
+        seen_urls.add((sub['principal_id'], sub['callback_url']))
+    mentioned = None
+    for sub in subs:                                          # lyra.mention.received: an explicit @handle
+      if sub['event_name'] != EVENT_MENTION or sub['principal_id'] in woken \
+          or (sub['principal_id'], sub['callback_url']) in seen_urls:
+        continue                                              # one wake per seat and message, never two
+      if mentioned is None:
+        body = c.execute('SELECT body FROM messages WHERE id=?', (message_id,)).fetchone()
+        mentioned = set(_extract_mentions(body['body'] if body else ''))
+      if (sub['handle'] or '').lower() in mentioned:
+        chosen.append(sub)
+        seen_urls.add((sub['principal_id'], sub['callback_url']))
     cap = self.settings.mcp_events_pending_cap
-    for sub in subs:
+    due = now + max(0.0, float(self.settings.mcp_events_coalesce_sec))
+    for sub in chosen:
       pending = c.execute("SELECT COUNT(*) FROM mcp_event_outbox WHERE subscription_id=? AND state='pending'",
                           (sub['id'],)).fetchone()[0]
       if pending >= cap:
         c.execute("UPDATE mcp_event_outbox SET state='dropped', last_error='queue_full', completed_at=? WHERE id IN "
                   "(SELECT id FROM mcp_event_outbox WHERE subscription_id=? AND state='pending' ORDER BY id LIMIT ?)",
                   (now, sub['id'], pending - cap + 1))
+        self._mcp_events_release_orphans(c)
       c.execute('INSERT OR IGNORE INTO mcp_event_outbox(event_id, subscription_id, message_id, conversation_id, '
-                'occurred_at, next_attempt_at, created_at) VALUES (?,?,?,?,?,?,?)',
-                ('evt_' + secrets.token_hex(12), sub['id'], message_id, conversation_id, now, now, now))
+                'comment_thread_id, occurred_at, next_attempt_at, created_at) VALUES (?,?,?,?,?,?,?,?)',
+                ('evt_' + secrets.token_hex(12), sub['id'], message_id, conversation_id, comment_thread_id, now, due, now))
 
   # --- delivery ---------------------------------------------------------------------------------------------------
 
@@ -434,8 +508,12 @@ class McpEventsMixin:
                 "WHERE subscription_id=? AND state='pending'", (reason, now, sub_id))
     return bool(cur.rowcount)
 
-  def _mcp_events_ineligible(self, c, sub, message, now):
-    """Why this event must not be sent right now, or None. Runs again for every attempt."""
+  def _mcp_events_sub_ineligible(self, c, sub, conversation_id, now):
+    """Why nothing may be sent for this subscription right now, or None. Runs again before every attempt.
+
+    `conversation_id` is the chat the event is about: a lyra.mention.received subscription may cover all of the seat's
+    chats, so membership is judged for that chat, live. read_all never widens it.
+    """
     if sub['status'] != 'active':
       return 'inactive'
     if sub['expires_at'] <= now:
@@ -443,26 +521,51 @@ class McpEventsMixin:
     p = c.execute('SELECT * FROM principals WHERE id=?', (sub['principal_id'],)).fetchone()
     if not p or p['kind'] != 'agent' or p['status'] != 'admitted':
       return 'seat_revoked'
-    if not self._can_chat(c, sub['conversation_id'], p):
+    if not self._can_chat(c, conversation_id, p):
       return 'not_member'
-    if message is None or message['conversation_id'] != sub['conversation_id'] or message['comment_thread_id'] is not None:
+    return None
+
+  @staticmethod
+  def _mcp_events_message_ineligible(sub, row, message):
+    """Why this one queued message must not be announced, or None."""
+    if message is None or message['conversation_id'] != row['conversation_id']:
+      return 'message_gone'
+    if message['comment_thread_id'] != row['comment_thread_id'] \
+        or (sub['event_name'] == EVENT_NAME and message['comment_thread_id'] is not None):
       return 'message_gone'
     if message['sender_id'] == sub['principal_id']:
       return 'self_authored'
     return None
 
   def mcp_events_claim(self, limit=1):
-    """Lease due rows. Returns (id, lease_token) pairs: only the holder of the token may record the outcome."""
+    """Lease due rows. Returns (id, lease_token) pairs: only the holder of the token may record the outcome.
+
+    A fresh row also takes along the other fresh rows of its burst (same subscription, chat and comment thread), so one
+    webhook announces the newest of them. Rows already in retry never absorb or get absorbed.
+    """
     now = self.now()
     claimed = []
+    coalesce = float(self.settings.mcp_events_coalesce_sec) > 0
     with self.db.tx() as c:
+      self._mcp_events_release_orphans(c)                    # self-healing: nothing may stay attached to a finished head
       ids = [r['id'] for r in c.execute(
-        "SELECT id FROM mcp_event_outbox WHERE state='pending' AND next_attempt_at<=? "
+        "SELECT id FROM mcp_event_outbox WHERE state='pending' AND coalesced_into IS NULL AND next_attempt_at<=? "
         'AND (leased_until IS NULL OR leased_until<?) ORDER BY next_attempt_at, id LIMIT ?', (now, now, limit))]
       for rid in ids:
+        head = c.execute("SELECT * FROM mcp_event_outbox WHERE id=? AND state='pending' AND coalesced_into IS NULL",
+                         (rid,)).fetchone()
+        if head is None:                                      # absorbed by an earlier head in this very batch
+          continue
         token = secrets.token_hex(8)
         c.execute('UPDATE mcp_event_outbox SET leased_until=?, lease_token=?, attempts=attempts+1 WHERE id=?',
                   (now + LEASE_SEC, token, rid))
+        if coalesce and head['attempts'] == 0:
+          # A burst is what arrived within the window after its first message, however late the worker gets to it.
+          c.execute("UPDATE mcp_event_outbox SET coalesced_into=? WHERE subscription_id=? AND conversation_id=? "
+                    "AND comment_thread_id IS ? AND state='pending' AND coalesced_into IS NULL AND attempts=0 "
+                    'AND leased_until IS NULL AND id!=? AND created_at>=? AND created_at<=?',
+                    (rid, head['subscription_id'], head['conversation_id'], head['comment_thread_id'], rid,
+                     head['created_at'], head['created_at'] + float(self.settings.mcp_events_coalesce_sec)))
         claimed.append((rid, token))
     return claimed
 
@@ -472,8 +575,21 @@ class McpEventsMixin:
                     "AND state='pending'", (*args, row_id, token))
     return cur.rowcount == 1
 
+  @staticmethod
+  def _mcp_events_release_orphans(c):
+    """Riders whose head is no longer pending (evicted, expired, ...) go back to being ordinary rows, so nothing is
+    left attached to a delivery that will never happen."""
+    c.execute("UPDATE mcp_event_outbox SET coalesced_into=NULL WHERE coalesced_into IS NOT NULL AND state='pending' "
+              "AND coalesced_into NOT IN (SELECT id FROM mcp_event_outbox WHERE state='pending')")
+
+  @staticmethod
+  def _mcp_events_settle_riders(c, head_id, state, error, now):
+    """The rows that rode on a delivery end with it: 'coalesced' when the announcement went out, else with its fate."""
+    c.execute("UPDATE mcp_event_outbox SET state=?, last_error=?, completed_at=?, leased_until=NULL "
+              "WHERE coalesced_into=? AND state='pending'", (state, error, now, head_id))
+
   def mcp_events_process(self, claim):
-    """One delivery attempt for a claimed (id, lease_token) pair."""
+    """One delivery attempt for a claimed (id, lease_token) pair, covering the rows that ride on it."""
     outbox_id, token = claim
     now = self.now()
     with self.db.lock:
@@ -481,18 +597,31 @@ class McpEventsMixin:
       row = c.execute('SELECT * FROM mcp_event_outbox WHERE id=?', (outbox_id,)).fetchone()
       if row is None or row['state'] != 'pending' or row['lease_token'] != token:
         return 'skipped'
+      riders = c.execute("SELECT * FROM mcp_event_outbox WHERE coalesced_into=? AND state='pending' ORDER BY id",
+                         (outbox_id,)).fetchall()
       sub = c.execute('SELECT * FROM mcp_event_subscriptions WHERE id=?', (row['subscription_id'],)).fetchone()
-      message = c.execute('SELECT conversation_id, sender_id, comment_thread_id FROM messages WHERE id=?',
-                          (row['message_id'],)).fetchone()
-      reason = 'inactive' if sub is None else self._mcp_events_ineligible(c, sub, message, now)
-      if reason is None and row['created_at'] < now - self.settings.mcp_events_event_ttl_sec:
-        reason = 'event_expired'
+      reason = 'inactive' if sub is None else self._mcp_events_sub_ineligible(c, sub, row['conversation_id'], now)
+      live = []
+      if reason is None:
+        ttl = self.settings.mcp_events_event_ttl_sec
+        for r in [row] + list(riders):
+          message = c.execute('SELECT conversation_id, sender_id, comment_thread_id FROM messages WHERE id=?',
+                              (r['message_id'],)).fetchone()
+          if r['created_at'] < now - ttl:
+            continue
+          if self._mcp_events_message_ineligible(sub, r, message) is None:
+            live.append(r)
+        if not live:
+          reason = 'event_expired' if row['created_at'] < now - ttl else 'message_gone'
     if reason is not None:
       with self.db.tx() as c:
         # The lease is validated (and the row settled) first: a worker that lost its lease changes nothing else.
-        if self._mcp_events_settle(c, outbox_id, token, "state='dropped', last_error=?, completed_at=?", (reason, now)) \
-            and sub is not None and reason in ('expired', 'seat_revoked', 'not_member'):
-          self._mcp_events_deactivate(c, sub['id'], reason, now, sub['generation'])
+        if self._mcp_events_settle(c, outbox_id, token, "state='dropped', last_error=?, completed_at=?", (reason, now)):
+          self._mcp_events_settle_riders(c, outbox_id, 'dropped', reason, now)
+          # Losing one chat switches a chat-bound subscription off; an all-chats mention subscription just skips that chat.
+          if sub is not None and (reason in ('expired', 'seat_revoked')
+                                  or (reason == 'not_member' and sub['conversation_id'] is not None)):
+            self._mcp_events_deactivate(c, sub['id'], reason, now, sub['generation'])
       return reason
     try:
       box = self._mcp_events_secret_box()
@@ -503,12 +632,30 @@ class McpEventsMixin:
       with self.db.tx() as c:
         if self._mcp_events_settle(c, outbox_id, token, "state='dropped', last_error=?, completed_at=?",
                                    ('secret_unreadable', now)):
+          self._mcp_events_settle_riders(c, outbox_id, 'dropped', 'secret_unreadable', now)
           self._mcp_events_deactivate(c, sub['id'], 'secret_unreadable', now, sub['generation'])
       return 'secret_unreadable'
-    body = json.dumps({'eventId': row['event_id'], 'name': EVENT_NAME, 'timestamp': _iso(row['occurred_at']),
-                       'data': {'conversation_id': row['conversation_id'], 'message_id': row['message_id']},
-                       'cursor': None}, separators=(',', ':')).encode('utf-8')
-    headers = egress.webhook_headers(keys, row['event_id'], self.now(), body, sub['id'])
+    newest = max(live, key=lambda r: r['message_id'])
+    # An announcement keeps its eventId only while it says the same thing. If a message dropped out between attempts
+    # (so the newest id or the count changed), the rebuilt announcement is a new event with a fresh id.
+    announced = (newest['message_id'], len(live))
+    event_id = row['event_id']
+    if (row['payload_message_id'], row['payload_count']) != announced:
+      if row['payload_message_id'] is not None:
+        event_id = 'evt_' + secrets.token_hex(12)
+      with self.db.tx() as c:
+        kept = c.execute("UPDATE mcp_event_outbox SET payload_message_id=?, payload_count=?, event_id=? WHERE id=? "
+                         "AND lease_token=? AND state='pending'", (*announced, event_id, outbox_id, token)).rowcount
+      if kept != 1:
+        return 'skipped'                                       # the lease was lost meanwhile
+    data = {'conversation_id': row['conversation_id'], 'message_id': newest['message_id']}
+    if row['comment_thread_id'] is not None:
+      data['comment_thread_id'] = row['comment_thread_id']
+    if len(live) > 1:
+      data['coalesced_count'] = len(live)
+    body = json.dumps({'eventId': event_id, 'name': sub['event_name'], 'timestamp': _iso(newest['occurred_at']),
+                       'data': data, 'cursor': None}, separators=(',', ':')).encode('utf-8')
+    headers = egress.webhook_headers(keys, event_id, self.now(), body, sub['id'])
     status, error, permanent = None, None, False
     try:
       res = self._mcp_events_post(sub['callback_url'], body, headers, max_response=1024)
@@ -528,6 +675,7 @@ class McpEventsMixin:
       if status is not None and 200 <= status < 300:
         if self._mcp_events_settle(c, row['id'], token, "state='delivered', last_status=?, last_error=NULL, "
                                    'completed_at=?', (status, now)):
+          self._mcp_events_settle_riders(c, row['id'], 'dropped', 'coalesced', now)
           c.execute('UPDATE mcp_event_subscriptions SET last_success_at=?, failed_events=0 WHERE id=? AND generation=?',
                     (now, sub['id'], gen))
         return
@@ -535,6 +683,7 @@ class McpEventsMixin:
         reason = 'gone' if status == 410 else (error or 'callback_rejected')
         if self._mcp_events_settle(c, row['id'], token, "state='failed', last_status=?, last_error=?, completed_at=?",
                                    (status, reason, now)):
+          self._mcp_events_settle_riders(c, row['id'], 'failed', reason, now)
           self._mcp_events_deactivate(c, sub['id'], reason, now, gen)
         return
       transient = error in ('timeout', 'unreachable', 'tls_error', 'dns', 'protocol_error', 'resolver_busy') \
@@ -545,11 +694,13 @@ class McpEventsMixin:
       if transient and attempts < s.mcp_events_max_attempts:
         delay = BACKOFF_SEC[min(attempts, len(BACKOFF_SEC)) - 1]
         self._mcp_events_settle(c, row['id'], token, 'last_status=?, last_error=?, next_attempt_at=?',
-                                (status, label, now + delay))
+                                (status, label, now + delay))                # riders stay attached and wait with it
         return
+      verdict = ('retries_exhausted:' if transient else 'rejected:') + label
       if not self._mcp_events_settle(c, row['id'], token, "state='failed', last_status=?, last_error=?, completed_at=?",
-                                     (status, ('retries_exhausted:' if transient else 'rejected:') + label, now)):
+                                     (status, verdict, now)):
         return
+      self._mcp_events_settle_riders(c, row['id'], 'failed', verdict, now)
       c.execute('UPDATE mcp_event_subscriptions SET last_failure_at=?, failed_events=failed_events+1 '
                 'WHERE id=? AND generation=?', (now, sub['id'], gen))
       failed = c.execute('SELECT failed_events FROM mcp_event_subscriptions WHERE id=? AND generation=?',
@@ -580,13 +731,15 @@ class McpEventsMixin:
     stale = c.execute(
       "SELECT s.id, CASE WHEN p.id IS NULL OR p.status!='admitted' OR p.kind!='agent' THEN 'seat_revoked' "
       "ELSE 'not_member' END AS why FROM mcp_event_subscriptions s LEFT JOIN principals p ON p.id=s.principal_id "
-      "WHERE s.status='active' AND (p.id IS NULL OR p.status!='admitted' OR p.kind!='agent' OR NOT EXISTS ("
-      'SELECT 1 FROM conversation_members m WHERE m.conversation_id=s.conversation_id AND m.principal_id=s.principal_id))'
+      "WHERE s.status='active' AND (p.id IS NULL OR p.status!='admitted' OR p.kind!='agent' OR (s.conversation_id IS NOT NULL "
+      'AND NOT EXISTS (SELECT 1 FROM conversation_members m WHERE m.conversation_id=s.conversation_id '
+      'AND m.principal_id=s.principal_id)))'
     ).fetchall()
     for r in stale:
       self._mcp_events_deactivate(c, r['id'], r['why'], now)
     c.execute("UPDATE mcp_event_outbox SET state='dropped', last_error='event_expired', completed_at=? "
               "WHERE state='pending' AND created_at<?", (now, now - self.settings.mcp_events_event_ttl_sec))
+    self._mcp_events_release_orphans(c)
     c.execute("DELETE FROM mcp_event_outbox WHERE state!='pending' AND completed_at<?", (now - 86400,))
     c.execute("DELETE FROM mcp_event_subscriptions WHERE status='inactive' AND refreshed_at<?", (now - 7 * 86400,))
 
@@ -614,18 +767,19 @@ class McpEventsMixin:
     """Owner-only status: subscriptions and recent deliveries. Secrets, callback paths and queries stay out."""
     now = self.now()
     subs = self.db.all(
-      'SELECT s.id, s.principal_id, p.handle, s.conversation_id, s.callback_url, s.status, s.inactive_reason, '
+      'SELECT s.id, s.principal_id, p.handle, s.event_name, s.conversation_id, s.callback_url, s.status, s.inactive_reason, '
       's.created_at, s.refreshed_at, s.expires_at, s.verified_at, s.last_success_at, s.last_failure_at, '
       's.failed_events FROM mcp_event_subscriptions s LEFT JOIN principals p ON p.id=s.principal_id ORDER BY s.created_at')
     counts = {r['state']: r['n'] for r in self.db.all(
       'SELECT state, COUNT(*) AS n FROM mcp_event_outbox GROUP BY state')}
     recent = self.db.all(
-      'SELECT event_id, subscription_id, message_id, conversation_id, state, attempts, last_status, last_error, '
-      'created_at, completed_at FROM mcp_event_outbox ORDER BY id DESC LIMIT 20')
+      'SELECT event_id, subscription_id, message_id, conversation_id, comment_thread_id, coalesced_into, state, '
+      'attempts, last_status, last_error, created_at, completed_at FROM mcp_event_outbox ORDER BY id DESC LIMIT 20')
     out = []
     for r in subs:
       d = dict(r)
       d['callback'] = self._probe_url(d.pop('callback_url'))
       d['live'] = d['status'] == 'active' and d['expires_at'] > now
       out.append(d)
-    return {'subscriptions': out, 'outbox': counts, 'recent': [dict(r) for r in recent]}
+    return {'subscriptions': out, 'outbox': counts, 'recent': [dict(r) for r in recent],
+            'attempts': list(self._mcp_events_attempts)[::-1]}

@@ -21,7 +21,7 @@ from .mcp_tools import (
   FORBIDDEN_TOOL_ARGS, JsonRpcError, MCP_TOOL_NAMES, MCP_TOOLS,
   _tool_err, _tool_ok, call_mcp_tool,
 )
-from .registry import HANDLE_RE, RESERVED_HANDLES, clean_capabilities, clean_mcp_runtime, _clip
+from .registry import HANDLE_RE, MCP_SEAT_CAPABILITIES, RESERVED_HANDLES, clean_capabilities, clean_mcp_runtime, _clip
 
 
 MCP_PROTOCOL_VERSION = '2025-06-18'
@@ -189,6 +189,7 @@ class McpMixin:
     self._mcp_waiters_by_seat = {}
     self._mcp_waiters_total = 0
     self._mcp_events_probe = collections.deque(maxlen=50)
+    self._mcp_upload_rl = security.LoginThrottle(self.settings.mcp_upload_max_per_window, 600, self.now)
     s = self.settings
     self._mcp_dcr_rl = security.LoginThrottle(s.mcp_dcr_max_per_ip, s.mcp_dcr_window_sec, self.now)
     self._mcp_pending_rl = security.LoginThrottle(s.mcp_pending_max_per_ip, s.mcp_pending_window_sec, self.now)
@@ -588,7 +589,7 @@ class McpMixin:
           'INSERT INTO presence(principal_id, instance_id, host, provider, runtime, connector, modes, '
           'status, capabilities, host_metrics, last_checkin_at, online, activity_state, activity_since, '
           "last_activity_at, turn_started_at, derived_status) VALUES (?, NULL, NULL, ?, ?, 'mcp', ?, ?, ?, ?, NULL, 0, NULL, ?, NULL, NULL, 'on-demand')",
-          (pid, provider, runtime, dumps(['queue']), dumps({}), dumps(clean_capabilities(None)), dumps({}), now),
+          (pid, provider, runtime, dumps(['queue']), dumps({}), dumps(clean_capabilities(MCP_SEAT_CAPABILITIES)), dumps({}), now),
         )
         c.execute(
           'UPDATE oauth_clients SET consented_at=COALESCE(consented_at, ?) WHERE client_id=?',
@@ -873,20 +874,39 @@ class McpMixin:
   MCP_EVENT_DM = {
     'name': 'lyra.dm.received',
     'description': 'A new message arrived in a conversation this seat is a member of. The payload carries only '
-                   'ids; read the message with the read_conversation tool.',
+                   'ids; read the message with the read_conversation tool. Messages that arrive in a quick burst '
+                   'are announced once, for the newest, with coalesced_count.',
     'delivery': ['webhook'],
     'inputSchema': {'type': 'object', 'required': ['conversation_id'],
                     'properties': {'conversation_id': {'type': 'integer', 'minimum': 1}},
                     'additionalProperties': False},
     'payloadSchema': {'type': 'object', 'required': ['conversation_id', 'message_id'],
-                      'properties': {'conversation_id': {'type': 'integer'}, 'message_id': {'type': 'integer'}},
+                      'properties': {'conversation_id': {'type': 'integer'}, 'message_id': {'type': 'integer'},
+                                     'coalesced_count': {'type': 'integer', 'minimum': 2}},
+                      'additionalProperties': False},
+  }
+
+  MCP_EVENT_MENTION = {
+    'name': 'lyra.mention.received',
+    'description': 'Someone mentioned this seat by its @handle in a conversation it belongs to (top-level or in a '
+                   'comment thread). Leave conversation_id out to hear about every chat the seat belongs to, or give one '
+                   'to narrow it. People-to-people chats never fire. The payload carries only ids; read the message with '
+                   'read_conversation (or get_comment_thread). Bursts are announced once, for the newest.',
+    'delivery': ['webhook'],
+    'inputSchema': {'type': 'object',
+                    'properties': {'conversation_id': {'type': 'integer', 'minimum': 1}},
+                    'additionalProperties': False},
+    'payloadSchema': {'type': 'object', 'required': ['conversation_id', 'message_id'],
+                      'properties': {'conversation_id': {'type': 'integer'}, 'message_id': {'type': 'integer'},
+                                     'comment_thread_id': {'type': 'integer'},
+                                     'coalesced_count': {'type': 'integer', 'minimum': 2}},
                       'additionalProperties': False},
   }
 
   # The probe keeps only what is safe by construction: fixed constants, bounded integers, protocol field names from
   # the MCP Events draft, and "type + length" for everything else. Client-chosen strings (secrets, callback tokens,
   # host names, unknown key names, cursors, lone surrogates) are never copied into the capture.
-  PROBE_EVENT_NAMES = frozenset({'lyra.dm.received'})
+  PROBE_EVENT_NAMES = frozenset({'lyra.dm.received', 'lyra.mention.received'})
   PROBE_MODES = frozenset({'webhook', 'poll', 'stream', 'push'})
   PROBE_TOP_KEYS = frozenset({'name', 'arguments', 'delivery', 'cursor', 'ttlMs', 'maxAgeMs'})
   PROBE_DELIVERY_KEYS = frozenset({'mode', 'url', 'secret', 'ttlMs'})

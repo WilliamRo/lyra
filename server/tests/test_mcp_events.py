@@ -34,6 +34,7 @@ SECRET = 'whsec_' + base64.b64encode(KEY_BYTES).decode()
 SECRET2 = 'whsec_' + base64.b64encode(bytes(range(64, 96))).decode()
 URL = 'https://hooks.example.test/mcp-events/callback_TOKENPATH_123'
 EVENT = 'lyra.dm.received'
+MENTION = 'lyra.mention.received'
 
 
 def v4(*parts):
@@ -79,6 +80,7 @@ class McpEventsBase(unittest.TestCase):
   def setUp(self):
     self.data_dir, self.settings, self.clock, self.app, self.base = self._boot()
     self.settings.mcp_access_token_ttl_sec = 60 * 86400          # tests move the clock by days
+    self.settings.mcp_events_coalesce_sec = 0.0                  # no debounce, no burst merging, unless a test turns it on
     self.jar, _ = self._login_owner(self.base, self.settings)
     _cid, tok, self.seat = self._dcr_to_token(self.base, self.app, self.settings, owner_jar=self.jar,
                                               display_name='Dot Seat', handle='dot')
@@ -593,9 +595,12 @@ class SubscribeTests(McpEventsBase):
                                     'clientInfo': {'name': 'dot', 'version': '1'}})
     self.assertEqual(init['result']['capabilities']['events'], {})
     ev = self.call('events/list')['result']['events']
-    self.assertEqual([e['name'] for e in ev], [EVENT])
+    self.assertEqual([e['name'] for e in ev], [EVENT, MENTION])
     self.assertEqual(ev[0]['inputSchema']['required'], ['conversation_id'])
-    self.assertEqual(sorted(ev[0]['payloadSchema']['properties']), ['conversation_id', 'message_id'])
+    self.assertEqual(sorted(ev[0]['payloadSchema']['properties']), ['coalesced_count', 'conversation_id', 'message_id'])
+    self.assertNotIn('required', ev[1]['inputSchema'])                      # lyra.mention.received: {} means every chat
+    self.assertEqual(sorted(ev[1]['payloadSchema']['properties']),
+                     ['coalesced_count', 'comment_thread_id', 'conversation_id', 'message_id'])
 
   def test_subscribe_verifies_stores_a_sealed_secret_and_is_idempotent(self):
     res = self.subscribe()['result']
@@ -1086,13 +1091,13 @@ class DeliveryTests(McpEventsBase):
     with self.app.db.tx() as c:
       c.execute('DELETE FROM conversation_members WHERE conversation_id=? AND principal_id=?', (self.cid, self.seat['id']))
     [(rid, token)] = self.app.mcp_events_claim(1)
-    original = self.app._mcp_events_ineligible
+    original = self.app._mcp_events_sub_ineligible
 
-    def lose_the_lease(c, sub, message, now):                    # the lease is taken over after the worker's first read
+    def lose_the_lease(c, sub, conversation_id, now):             # the lease is taken over after the worker's first read
       with self.app.db.tx() as c2:
         c2.execute("UPDATE mcp_event_outbox SET lease_token='another-worker' WHERE id=?", (rid,))
-      return original(c, sub, message, now)
-    self.app._mcp_events_ineligible = lose_the_lease
+      return original(c, sub, conversation_id, now)
+    self.app._mcp_events_sub_ineligible = lose_the_lease
     self.assertEqual(self.app.mcp_events_process((rid, token)), 'not_member')
     self.assertEqual(self.row(self.sub_id)['status'], 'active')                  # nothing was changed by the stale worker
     self.assertEqual(self.outbox()[0]['state'], 'pending')
@@ -1229,7 +1234,7 @@ class StatusAndMigrationTests(McpEventsBase):
     self.assertIn(st, (401, 403))
 
   def test_v33_database_migrates_to_v34_and_keeps_its_rows(self):
-    self.assertEqual(SCHEMA_VERSION, 34)
+    self.assertEqual(SCHEMA_VERSION, 35)
     path = self.data_dir / 'v33.sqlite'
     schema = (ROOT / 'lyra_server' / 'schema.sql').read_text(encoding='utf-8')
     v33 = schema.split('-- MCP Events v34 begin')[0]
@@ -1244,7 +1249,7 @@ class StatusAndMigrationTests(McpEventsBase):
       conn.close()
     db = Database(path)
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '34')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '35')
       for table in ('mcp_event_subscriptions', 'mcp_event_outbox'):
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)))
       cols = {r[1] for r in db.conn.execute('PRAGMA table_info(mcp_event_subscriptions)')}

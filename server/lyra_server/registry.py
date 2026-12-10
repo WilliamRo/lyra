@@ -368,6 +368,9 @@ def _pool_provider_rank(provider):
     return (len(POOL_PROVIDER_ORDER), p)
 
 
+MCP_SEAT_CAPABILITIES = {'images': True, 'files': True}   # Remote MCP seats can read attachments through read_attachment
+
+
 def clean_capabilities(caps):
   result = {key: isinstance(caps, dict) and caps.get(key) is True for key in ('images', 'files')}
   for opt in ('compact', 'steer', 'hook_repair'):
@@ -2222,7 +2225,9 @@ class RegistryMixin(CompactionMixin):
       'host': r['host'], 'provider': r['provider'], 'runtime': r['runtime'],
       'connector': r['connector'], 'modes': loads(r['modes'], ['queue']),
       'status': loads(r['status'], {}), 'host_metrics': loads(r['host_metrics'], {}),
-      'capabilities': clean_capabilities(loads(r['capabilities']) if online else
+      # A Remote MCP seat is never "online" (it only calls in), but what it can receive is fixed, so its stored
+      # capabilities always apply (Task #253).
+      'capabilities': clean_capabilities(loads(r['capabilities']) if online or r['connector'] == 'mcp' else
                                          {'compact': loads(r['capabilities'], {}).get('compact')}),
       'consumer_active': self.is_consumer_active(pid, now),
       'last_claim_at': self._last_claim_ts(pid),

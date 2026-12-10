@@ -49,10 +49,10 @@ class McpEventsProbeTests(unittest.TestCase):
     self.assertEqual(caps['events'], {})
     self.assertIn('tools', caps)
     events = self._call('events/list')['result']['events']
-    self.assertEqual([e['name'] for e in events], ['lyra.dm.received'])
+    self.assertEqual([e['name'] for e in events], ['lyra.dm.received', 'lyra.mention.received'])
     ev = events[0]
     self.assertEqual(ev['delivery'], ['webhook'])
-    self.assertEqual(sorted(ev['payloadSchema']['properties']), ['conversation_id', 'message_id'])
+    self.assertEqual(sorted(ev['payloadSchema']['properties']), ['coalesced_count', 'conversation_id', 'message_id'])
     self.assertNotIn('body', json.dumps(ev['payloadSchema']))        # ids only, never message text
 
   def test_subscribe_attempt_is_recorded_without_the_secret(self):

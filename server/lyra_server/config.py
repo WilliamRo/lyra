@@ -167,6 +167,12 @@ class Settings:
   mcp_events_max_failed_events: int = 5
   mcp_events_verify_cache_sec: int = 600
   mcp_events_subscribe_max_per_window: int = 30
+  mcp_events_coalesce_sec: float = 2.0
+  # Task #253: attachments over MCP. Sizes are decoded bytes; the request body cap must hold the base64 of an upload.
+  mcp_upload_max_bytes: int = 2 * 1024 * 1024
+  mcp_inline_attachment_bytes: int = 3 * 1024 * 1024
+  mcp_max_body_bytes: int = 3 * 1024 * 1024 + 65536
+  mcp_upload_max_per_window: int = 20
   extra: dict = field(default_factory=dict)
 
   # --- derived -------------------------------------------------------------

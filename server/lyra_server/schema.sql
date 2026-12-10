@@ -742,13 +742,15 @@ CREATE TABLE IF NOT EXISTS mcp_read_all_audit (
 );
 
 -- MCP Events v34 begin
--- Task #251 (v34): MCP Events subscriptions and their signed-webhook outbox. Signing secrets are stored sealed
--- (secret_box), never in clear; an inactive subscription keeps no secret.
+-- Task #251 (v34), reshaped by Task #253 (v35): MCP Events subscriptions and their signed-webhook outbox. Signing
+-- secrets are stored sealed (secret_box), never in clear; an inactive subscription keeps no secret. A NULL
+-- conversation_id (lyra.mention.received only) means every chat the seat belongs to. The v34 -> v35 migration rebuilds
+-- a v34 table into this shape; keep this block and that migration (db.py) in step.
 CREATE TABLE IF NOT EXISTS mcp_event_subscriptions (
   id TEXT PRIMARY KEY,
   principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
   event_name TEXT NOT NULL,
-  conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  conversation_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE,
   arguments TEXT NOT NULL,
   callback_url TEXT NOT NULL,
   secret_box TEXT NOT NULL DEFAULT '',
@@ -773,6 +775,10 @@ CREATE TABLE IF NOT EXISTS mcp_event_outbox (
   subscription_id TEXT NOT NULL REFERENCES mcp_event_subscriptions(id) ON DELETE CASCADE,
   message_id INTEGER NOT NULL,
   conversation_id INTEGER NOT NULL,
+  comment_thread_id INTEGER,
+  coalesced_into INTEGER,                     -- a newer burst member that rides on another row's delivery
+  payload_message_id INTEGER,                 -- what the first attempt announced: the newest message and how many ...
+  payload_count INTEGER,                      -- ... so a rebuilt announcement gets a new eventId
   occurred_at REAL NOT NULL,
   state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'delivered', 'failed', 'dropped')),
   attempts INTEGER NOT NULL DEFAULT 0,
@@ -786,4 +792,6 @@ CREATE TABLE IF NOT EXISTS mcp_event_outbox (
   UNIQUE (subscription_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_mcp_event_outbox_due ON mcp_event_outbox(state, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_mcp_event_outbox_riders ON mcp_event_outbox(coalesced_into);
+CREATE INDEX IF NOT EXISTS idx_mcp_event_outbox_bucket ON mcp_event_outbox(subscription_id, conversation_id, comment_thread_id, state);
 -- MCP Events v34 end

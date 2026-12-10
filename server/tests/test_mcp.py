@@ -917,7 +917,7 @@ class McpPhase1Tests(unittest.TestCase):
     self.assertIsNone(att_unacked['outcome'])
     self.assertEqual(app.db.one('SELECT state FROM messages WHERE id=?', (m_not_lease['id'],))['state'], 'waiting')
 
-    # tools/list -> exact 38 tools (including schema invariants and re-export on lyra_server.mcp)
+    # tools/list -> exact 40 tools (including schema invariants and re-export on lyra_server.mcp)
     st_tl, _, d_tl = self._rpc(base, bearer, {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
     self.assertEqual(st_tl, 200)
     tools_by_name = {t['name']: t for t in d_tl['result']['tools']}
@@ -933,9 +933,10 @@ class McpPhase1Tests(unittest.TestCase):
       'create_comment_thread', 'get_comment_thread', 'reply_comment_thread',
       'dismiss_comment_thread', 'ask_owner', 'withdraw_question_card',
       'get_me', 'list_teammates', 'get_task_timeline', 'add_task_event', 'update_task',
+      'read_attachment', 'upload_attachment',
     }
-    self.assertEqual(len(expected_tools), 38)
-    self.assertEqual(len(d_tl['result']['tools']), 38)
+    self.assertEqual(len(expected_tools), 40)
+    self.assertEqual(len(d_tl['result']['tools']), 40)
     self.assertEqual(set(tools_by_name), expected_tools)
     for tname, tdef in tools_by_name.items():
       self.assertIs(tdef['inputSchema']['additionalProperties'], False, tname)
@@ -967,13 +968,21 @@ class McpPhase1Tests(unittest.TestCase):
     self.assertEqual(st_j, 400)
     self.assertEqual(json.loads(raw_j)['error']['code'], -32700)
 
-    big_body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'ping', 'pad': 'x' * 70000}).encode('utf-8')
-    st_413, _, _ = self._http(base, 'POST', '/mcp', body=big_body,
-                              headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {bearer}'})
-    self.assertEqual(st_413, 413)
+    # Over the MCP body cap (Task #253: 3 MiB, to carry a base64 upload): refused from the declared length, unread.
+    port = app.settings.port
+    over = app.settings.mcp_max_body_bytes + 1000
+    with socket.create_connection(('127.0.0.1', port), timeout=5) as sock:
+      sock.sendall((f'POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {bearer}\r\n'
+                    f'Content-Type: application/json\r\nContent-Length: {over}\r\nConnection: close\r\n\r\n{{}}').encode('ascii'))
+      resp = sock.recv(4096).decode('utf-8', 'replace')
+    self.assertTrue(resp.startswith('HTTP/1.1 413 '), resp)
+    # An ordinary 100 KB request is fine now that /mcp carries uploads.
+    st_ok, _, _ = self._http(base, 'POST', '/mcp', body=json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'ping',
+                                                                    'pad': 'x' * 100000}).encode('utf-8'),
+                             headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {bearer}'})
+    self.assertEqual(st_ok, 200)
 
     # Raw socket: Transfer-Encoding: chunked -> 400; dual Content-Length -> 400
-    port = app.settings.port
     for raw_req in (
       f'POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {bearer}\r\n'
       'Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n',
@@ -1027,15 +1036,17 @@ class McpPhase1Tests(unittest.TestCase):
     finally:
       conn.close()
 
-    # Forbidden parameter injection and attachment_ids rejection -> -32602
+    # Forbidden parameter injection and malformed attachment_ids -> -32602 (real ids are accepted since Task #253)
     for bad_arg in ({'principal_id': 1}, {'agent_id': 1}, {'admin': True}, {'role': 'consul'}, {'include_all': True}):
       st_inj, _, d_inj = self._call_tool(base, bearer, 'list_conversations', bad_arg)
       self.assertEqual(st_inj, 200)
       self.assertEqual(d_inj['error']['code'], -32602)
-    st_att1, _, d_att1 = self._call_tool(base, bearer, 'send_message', {'to': 'owner', 'body': 'x', 'attachment_ids': [1]})
+    st_att1, _, d_att1 = self._call_tool(base, bearer, 'send_message', {'to': 'owner', 'body': 'x', 'attachment_ids': 'x'})
     self.assertEqual(d_att1['error']['code'], -32602)
-    st_att2, _, d_att2 = self._call_tool(base, bearer, 'reply_message', {'message_id': 1, 'body': 'x', 'attachment_ids': [1]})
+    st_att2, _, d_att2 = self._call_tool(base, bearer, 'reply_message', {'message_id': 1, 'body': 'x', 'attachment_ids': [True]})
     self.assertEqual(d_att2['error']['code'], -32602)
+    st_att3, _, d_att3 = self._call_tool(base, bearer, 'send_message', {'to': 'owner', 'body': 'x', 'attachment_ids': [987654]})
+    self.assertEqual(d_att3['result']['structuredContent']['error'], 'no_attachment')   # a well-formed id that is not theirs
 
   def test_provider_inference_uses_callback_host_then_client_name(self):
     for name, url, expected in (
@@ -1533,7 +1544,7 @@ class McpPhase1Tests(unittest.TestCase):
   def test_v28_to_v29_migration_and_backup_allowlist(self):
     for tbl in ('oauth_clients', 'oauth_pending_authorizations', 'oauth_auth_codes', 'oauth_refresh_tokens'):
       self.assertIn(tbl, backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 34)
+    self.assertEqual(SCHEMA_VERSION, 35)
 
     data_dir = Path(tmpdir())
     self.addCleanup(shutil.rmtree, data_dir, True)
@@ -2025,9 +2036,9 @@ class McpPhase1Tests(unittest.TestCase):
     self.assertFalse(unpin_res['pinned'])
     self.assertEqual(self._call_tool(base, ba, 'list_pins', {'conversation_id': secret_m['conversation_id']})[2]['result']['structuredContent']['status'], 403)
 
-    # Comment threads: create -> get -> reply -> dismiss -> reopen + attachment_ids -32602 + non-member 403
+    # Comment threads: create -> get -> reply -> dismiss -> reopen + malformed attachment_ids -32602 + non-member 403
     self.assertEqual(self._call_tool(base, ba, 'create_comment_thread', {
-      'message_id': m1['id'], 'quote_text': 'first', 'body': 'x', 'attachment_ids': [1],
+      'message_id': m1['id'], 'quote_text': 'first', 'body': 'x', 'attachment_ids': 'nope',
     })[2]['error']['code'], -32602)
     ct = self._call_tool(base, ba, 'create_comment_thread', {
       'message_id': m1['id'], 'quote_text': 'NEEDLE first', 'body': 'Check this clause',

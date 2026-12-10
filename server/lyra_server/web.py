@@ -1879,7 +1879,7 @@ class Handler(BaseHTTPRequestHandler):
         401, {'error': 'unauthorized', 'message': 'valid agent bearer token required'},
         extra={'WWW-Authenticate': www},
       )
-    raw = ctx.read_bytes(ctx.settings.max_body_bytes, 'body_too_large')
+    raw = ctx.read_bytes(ctx.settings.mcp_max_body_bytes, 'body_too_large')    # only after the bearer is checked
     if not raw:
       return self._json(400, {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32700, 'message': 'Parse error'}})
     try:
