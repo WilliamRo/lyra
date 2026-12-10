@@ -416,6 +416,90 @@ class MentionEventTests(Task253Base):
 
 
 # =============================================================================================================
+class DirectChatWakeTests(Task253Base):
+  """Task #254: a one-to-one chat needs no @handle to wake a lyra.mention.received subscriber."""
+
+  def sub_mention(self, args=None, url='https://mentions.example.test/m1'):
+    return self.call('events/subscribe', {'name': MENTION, 'arguments': args if args is not None else {}, 'cursor': None,
+                                          'delivery': {'mode': 'webhook', 'url': url, 'secret': SECRET}})['result']['id']
+
+  def seat_row(self, seat):
+    return self.app.db.one('SELECT * FROM principals WHERE id=?', (seat['id'],))
+
+  def test_an_unmentioned_owner_dm_wakes_a_mention_only_subscriber(self):
+    sub = self.sub_mention()
+    msg = self.dm('good morning, no mention here')
+    self.assertEqual([(r['subscription_id'], r['message_id']) for r in self.outbox()], [(sub, msg['id'])])
+    self.assertEqual(self.app.mcp_events_run_once(), ['delivered'])
+    call = self.hook.events()[-1]['json']
+    self.assertEqual((call['name'], call['data']), (MENTION, {'conversation_id': self.cid, 'message_id': msg['id']}))
+    self.assertNotIn(b'good morning', self.hook.events()[-1]['body'])
+
+  def test_an_unmentioned_message_from_a_peer_agent_wakes_it_too(self):
+    sub = self.sub_mention()
+    _tok, cat = self.second_seat()
+    msg = self.app.send(self.seat_row(cat), self.seat['id'], 'plain note from cat')['message']
+    rows = [r for r in self.outbox() if r['message_id'] == msg['id']]
+    self.assertEqual([r['subscription_id'] for r in rows], [sub])
+    # A subscription narrowed to that one chat behaves the same.
+    narrowed = self.sub_mention({'conversation_id': msg['conversation_id']}, url='https://mentions.example.test/narrow')
+    again = self.app.send(self.seat_row(cat), self.seat['id'], 'another plain note')['message']
+    rows = [r for r in self.outbox() if r['message_id'] == again['id']]
+    self.assertEqual(len(rows), 1)                                                # one wake, even with two matching subscriptions
+    self.assertIn(rows[0]['subscription_id'], (sub, narrowed))
+
+  def test_group_chats_task_chats_and_comment_threads_still_need_a_mention(self):
+    self.sub_mention()
+    proj = self.project_chat()
+    plain = self.say(proj, 'nobody is addressed here')
+    self.assertEqual([r for r in self.outbox() if r['message_id'] == plain['id']], [])
+    explicit = self.say(proj, 'now @dot is')
+    self.assertEqual(len([r for r in self.outbox() if r['message_id'] == explicit['id']]), 1)
+    parent = self.dm('a direct message to hang a thread on')
+    self.app.mcp_events_run_once(8)
+    before = len(self.outbox())
+    self.app.create_comment_thread(self.owner, parent['id'], {'quote_text': 'direct message', 'body': 'a side note, no mention'})
+    self.assertEqual(len(self.outbox()), before)                                  # a comment thread in a DM is not a direct wake
+    self.app.create_comment_thread(self.owner, parent['id'], {'quote_text': 'hang a thread', 'body': 'this one says @dot'})
+    self.assertEqual(len(self.outbox()), before + 1)
+
+  def test_a_seat_with_both_events_or_two_mention_subscriptions_wakes_once(self):
+    dm_sub = self.subscribe()['result']['id']
+    self.sub_mention()
+    self.sub_mention(url='https://mentions.example.test/other')
+    msg = self.dm('unmentioned, three subscriptions match')
+    rows = [r for r in self.outbox() if r['message_id'] == msg['id']]
+    self.assertEqual([r['subscription_id'] for r in rows], [dm_sub])              # the DM subscription carries it
+    self.hook.calls.clear()
+    self.call('events/unsubscribe', {'name': EVENT, 'arguments': {'conversation_id': self.cid},
+                                     'delivery': {'mode': 'webhook', 'url': URL}})
+    msg2 = self.dm('unmentioned, two mention subscriptions with different callbacks')
+    rows2 = [r for r in self.outbox() if r['message_id'] == msg2['id']]
+    self.assertEqual(len(rows2), 1)
+
+  def test_the_seats_own_messages_and_people_to_people_chats_never_wake_it(self):
+    self.sub_mention()
+    self.app.send(self.seat_row(self.seat), self.owner['id'], 'my own reply')
+    self.assertEqual(self.outbox(), [])
+    with self.app.db.tx() as c:
+      hdm = c.execute("INSERT INTO conversations(kind, dm_pair_key, created_at) VALUES ('human_dm', 'human:direct', ?)",
+                      (self.clock.t,)).lastrowid
+      c.execute('INSERT INTO conversation_members(conversation_id, principal_id) VALUES (?, ?)', (hdm, self.owner['id']))
+      c.execute('INSERT INTO conversation_members(conversation_id, principal_id) VALUES (?, ?)', (hdm, self.seat['id']))
+      mid = c.execute('INSERT INTO messages(conversation_id, sender_id, recipient_id, body, mode, priority, state, created_at) '
+                      "VALUES (?, ?, ?, 'private', 'queue', 0, 'delivered', ?)",
+                      (hdm, self.owner['id'], self.owner['id'], self.clock.t)).lastrowid
+      self.app._mcp_events_enqueue(c, hdm, mid, self.owner['id'], self.clock.t, None)
+    self.assertEqual(self.outbox(), [])
+
+  def test_a_chat_the_seat_is_not_in_never_wakes_it(self):
+    self.sub_mention()
+    _tok, cat = self.second_seat()
+    other = self.app.send(self.owner, cat['id'], 'for cat only')['message']
+    self.assertEqual([r for r in self.outbox() if r['message_id'] == other['id']], [])
+
+
+# =============================================================================================================
 class CoalescingTests(Task253Base):
   def setUp(self):
     super().setUp()
@@ -572,6 +656,167 @@ class CoalescingTests(Task253Base):
     self.assertEqual(rebuilt['data'], {'conversation_id': self.cid, 'message_id': ids[1], 'coalesced_count': 2})
     row = [r for r in self.outbox() if r['event_id'] == rebuilt['eventId']]
     self.assertEqual(len(row), 1)
+
+
+# =============================================================================================================
+class BodyInclusionTests(Task253Base):
+  """Task #255: the sender and message text in the webhook are opt-in, bounded and read only after every check."""
+
+  def setUp(self):
+    super().setUp()
+    self.sub_id = self.subscribe()['result']['id']
+    self.hook.calls.clear()
+
+  def delivered(self):
+    self.assertEqual(self.app.mcp_events_run_once(8)[:1], ['delivered'])
+    return self.hook.events()[-1]
+
+  def test_the_switch_and_limit_come_from_the_environment(self):
+    from lyra_server import config
+    self.assertFalse(config.load(env={}).mcp_events_include_body)
+    loaded = config.load(env={'LYRA_MCP_EVENTS_INCLUDE_BODY': 'true', 'LYRA_MCP_EVENTS_BODY_MAX_BYTES': '2048',
+                              'LYRA_MCP_EVENTS_COALESCE_SEC': '0.5'})
+    self.assertEqual((loaded.mcp_events_include_body, loaded.mcp_events_body_max_bytes, loaded.mcp_events_coalesce_sec),
+                     (True, 2048, 0.5))
+    self.assertEqual(config.load(env={'LYRA_MCP_EVENTS_INCLUDE_BODY': '0'}).mcp_events_include_body, False)
+
+  def test_the_default_is_ids_only_byte_for_byte(self):
+    self.assertFalse(self.settings.mcp_events_include_body)
+    msg = self.dm('a private sentence that must not leave')
+    call = self.delivered()
+    self.assertEqual(call['json']['data'], {'conversation_id': self.cid, 'message_id': msg['id']})
+    self.assertNotIn(b'private sentence', call['body'])
+    self.assertNotIn(b'sender', call['body'])
+    self.assertNotIn('body', json.dumps(self.call('events/list')['result']['events'][0]['payloadSchema']))
+
+  def test_enabled_a_single_message_carries_sender_text_and_attachment_metadata(self):
+    self.settings.mcp_events_include_body = True
+    img = self.app.upload_attachment(self.owner, PNG, filename='shot.png', declared_type='image/png')
+    msg = self.app.send(self.owner, self.seat['id'], 'look at this', attachment_ids=[img['id']])['message']
+    data = self.delivered()['json']['data']
+    self.assertEqual(data['conversation_id'], self.cid)
+    self.assertEqual((data['message_id'], data['body'], data['sender_handle']), (msg['id'], 'look at this', 'owner'))
+    self.assertEqual(data['sender_name'], self.owner['display_name'])
+    self.assertEqual(data['attachments'], [{'id': img['id'], 'filename': 'shot.png', 'mime_type': 'image/png',
+                                            'size_bytes': len(PNG)}])
+    self.assertNotIn('body_truncated', data)
+    self.assertNotIn(base64.b64encode(PNG).decode(), json.dumps(data))             # metadata only, never the bytes
+    schema = self.call('events/list')['result']['events'][0]['payloadSchema']['properties']
+    self.assertTrue({'body', 'sender_handle', 'sender_name', 'attachments', 'messages'} <= set(schema))
+
+  def test_text_is_cut_on_a_character_boundary_and_the_limit_is_kept_in_range(self):
+    self.settings.mcp_events_include_body = True
+    self.settings.mcp_events_body_max_bytes = 1000
+    self.dm('\u20ac' * 3000)                                                        # three bytes per character
+    data = self.delivered()['json']['data']
+    self.assertEqual((data['body'], data['body_truncated']), ('\u20ac' * 333, True))
+    self.assertLessEqual(len(data['body'].encode('utf-8')), 1000)
+    self.settings.mcp_events_body_max_bytes = 10                                    # below the floor: 256
+    self.dm('x' * 1000)
+    self.assertEqual(len(self.delivered()['json']['data']['body']), 256)
+    self.settings.mcp_events_body_max_bytes = 10 ** 9                               # above the ceiling: 16 KiB
+    self.settings.max_message_chars = 40000
+    self.dm('y' * 40000)
+    self.assertEqual(len(self.delivered()['json']['data']['body']), 16384)
+
+  def test_a_burst_lists_its_messages_within_one_budget_and_never_loses_the_newest(self):
+    self.settings.mcp_events_include_body = True
+    self.settings.mcp_events_coalesce_sec = 2.0
+    self.settings.mcp_events_body_max_bytes = 256
+    ids = [self.dm(ch * 200)['id'] for ch in 'abc']
+    self.clock.advance(2.1)
+    data = self.delivered()['json']['data']
+    self.assertEqual((data['message_id'], data['coalesced_count']), (ids[-1], 3))
+    self.assertNotIn('body', data)                                                  # a burst reads from `messages`
+    self.assertEqual(data['sender_handle'], 'owner')
+    listed = data['messages']
+    self.assertEqual([m['message_id'] for m in listed], ids)                         # oldest first
+    self.assertEqual(listed[-1]['body'], 'c' * 200)                                  # the newest spends the budget first
+    self.assertNotIn('body_truncated', listed[-1])
+    self.assertEqual(listed[1]['body'], 'b' * 56)
+    self.assertTrue(listed[1]['body_truncated'])
+    self.assertEqual((listed[0]['body'], listed[0]['body_truncated']), ('', True))
+    self.assertLessEqual(sum(len(m['body'].encode('utf-8')) for m in listed), 256)
+
+  def test_a_long_burst_lists_only_its_newest_messages(self):
+    self.settings.mcp_events_include_body = True
+    self.settings.mcp_events_coalesce_sec = 2.0
+    self.settings.mcp_events_pending_cap = 200
+    ids = [self.dm(f'm{n}')['id'] for n in range(25)]
+    self.clock.advance(2.1)
+    data = self.delivered()['json']['data']
+    self.assertEqual(data['coalesced_count'], 25)
+    self.assertEqual([m['message_id'] for m in data['messages']], ids[-20:])
+    self.assertEqual(data['omitted_count'], 5)
+
+  def test_no_text_is_read_for_a_seat_or_message_that_fails_a_check(self):
+    self.settings.mcp_events_include_body = True
+    reads = []
+    original = self.app._mcp_events_message_detail
+    self.app._mcp_events_message_detail = staticmethod(lambda c, mid: reads.append(mid) or original(c, mid))
+    # i. a revoked seat
+    self.dm('for a seat that is about to be revoked')
+    with self.app.db.tx() as c:
+      c.execute("UPDATE principals SET status='revoked' WHERE id=?", (self.seat['id'],))
+    self.assertEqual(self.app.mcp_events_run_once(), ['seat_revoked'])
+    with self.app.db.tx() as c:
+      c.execute("UPDATE principals SET status='admitted' WHERE id=?", (self.seat['id'],))
+    # ii. a removed member (a fresh subscription, since the revoke switched the first one off)
+    self.sub_id = self.subscribe()['result']['id']
+    self.dm('for a seat that has just been removed')
+    with self.app.db.tx() as c:
+      c.execute('DELETE FROM conversation_members WHERE conversation_id=? AND principal_id=?', (self.cid, self.seat['id']))
+    self.assertEqual(self.app.mcp_events_run_once(), ['not_member'])
+    with self.app.db.tx() as c:
+      c.execute('INSERT INTO conversation_members(conversation_id, principal_id) VALUES (?, ?)', (self.cid, self.seat['id']))
+    # iii. a message that no longer qualifies (it became the seat's own)
+    self.sub_id = self.subscribe()['result']['id']
+    gone = self.dm('a message that stops being eligible')
+    with self.app.db.tx() as c:
+      c.execute('UPDATE messages SET sender_id=? WHERE id=?', (self.seat['id'], gone['id']))
+    self.assertEqual(self.app.mcp_events_run_once(), ['message_gone'])
+    # iv. an expired subscription
+    self.sub_id = self.subscribe()['result']['id']
+    self.dm('queued, then the subscription lapses')
+    self.clock.advance(self.settings.mcp_events_default_ttl_sec + 5)
+    self.assertEqual(self.app.mcp_events_run_once(), ['expired'])
+    self.assertEqual((reads, self.hook.events()), ([], []))
+    # v. a people-to-people chat is never queued at all, and if one were it would not be read
+    with self.app.db.tx() as c:
+      hdm = c.execute("INSERT INTO conversations(kind, dm_pair_key, created_at) VALUES ('human_dm', 'human:body', ?)",
+                      (self.clock.t,)).lastrowid
+      mid = c.execute('INSERT INTO messages(conversation_id, sender_id, recipient_id, body, mode, priority, state, created_at) '
+                      "VALUES (?, ?, ?, 'private', 'queue', 0, 'delivered', ?)",
+                      (hdm, self.owner['id'], self.owner['id'], self.clock.t)).lastrowid
+      self.app._mcp_events_enqueue(c, hdm, mid, self.owner['id'], self.clock.t, None)
+      self.assertEqual([r for r in self.outbox() if r['conversation_id'] == hdm], [])
+    self.assertEqual(reads, [])
+
+  def test_a_retry_reads_the_text_again_so_an_edit_is_never_sent_stale(self):
+    self.settings.mcp_events_include_body = True
+    msg = self.dm('first wording')
+    self.hook.script.append(egress.EgressResult(503, b'', False))
+    self.assertEqual(self.app.mcp_events_run_once(), ['http_503'])
+    with self.app.db.tx() as c:
+      c.execute("UPDATE messages SET body='second wording' WHERE id=?", (msg['id'],))
+    self.clock.advance(11)
+    self.assertEqual(self.app.mcp_events_run_once(), ['delivered'])
+    first, second = self.hook.events()
+    self.assertEqual((first['json']['data']['body'], second['json']['data']['body']), ('first wording', 'second wording'))
+    self.assertEqual(first['json']['eventId'], second['json']['eventId'])           # same message, same announcement
+
+  def test_mention_events_carry_the_text_of_their_comment_thread_message(self):
+    self.settings.mcp_events_include_body = True
+    mention = self.call('events/subscribe', {'name': MENTION, 'arguments': {}, 'delivery': {
+      'mode': 'webhook', 'url': 'https://mentions.example.test/m1', 'secret': SECRET}})['result']['id']
+    proj = self.project_chat()
+    parent = self.say(proj, 'the parent text')
+    self.app.create_comment_thread(self.owner, parent['id'], {'quote_text': 'parent', 'body': '@dot thread text'})
+    self.app.mcp_events_run_once(8)
+    event = [c for c in self.hook.events() if c['json']['name'] == MENTION][-1]['json']
+    self.assertEqual((event['data']['body'], event['data']['sender_handle']), ('@dot thread text', 'owner'))
+    self.assertIn('comment_thread_id', event['data'])
+    self.assertTrue(mention)
 
 
 # =============================================================================================================

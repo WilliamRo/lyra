@@ -888,10 +888,12 @@ class McpMixin:
 
   MCP_EVENT_MENTION = {
     'name': 'lyra.mention.received',
-    'description': 'Someone mentioned this seat by its @handle in a conversation it belongs to (top-level or in a '
-                   'comment thread). Leave conversation_id out to hear about every chat the seat belongs to, or give one '
-                   'to narrow it. People-to-people chats never fire. The payload carries only ids; read the message with '
-                   'read_conversation (or get_comment_thread). Bursts are announced once, for the newest.',
+    'description': 'Someone is addressing this seat: any message in a one-to-one chat with the owner or another '
+                   'agent, or an explicit @handle mention in a project or task chat or in a comment thread. Leave '
+                   'conversation_id out to hear about every chat the seat belongs to, or give one to narrow it. '
+                   'People-to-people chats never fire, nor do the seat\'s own messages. The payload carries only ids; '
+                   'read the message with read_conversation (or get_comment_thread). Bursts are announced once, for '
+                   'the newest.',
     'delivery': ['webhook'],
     'inputSchema': {'type': 'object',
                     'properties': {'conversation_id': {'type': 'integer', 'minimum': 1}},

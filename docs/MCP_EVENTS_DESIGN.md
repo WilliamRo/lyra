@@ -27,9 +27,10 @@ Polling, streaming and replay are not offered.
 
 - `events/list` returns two events. `lyra.dm.received`: input `{conversation_id}` (required), fires for every message another
   member writes in that chat. `lyra.mention.received` (Task #253): input `{}` (every chat the seat belongs to) or
-  `{conversation_id}`, fires only when the message mentions the seat's `@handle`, top-level or in a comment thread. Payload
+  `{conversation_id}`, fires when the message mentions the seat's `@handle` (top-level or in a comment thread) and, since
+  Task #254, on any top-level message in a one-to-one chat with the owner or another agent. Payload
   ids only: `{conversation_id, message_id}`, plus `comment_thread_id` for a mention inside a comment thread and
-  `coalesced_count` for a burst. Message text and attachments never leave Lyra.
+  `coalesced_count` for a burst. Message text and attachments never leave Lyra, unless the Owner turns on `mcp_events_include_body` (section 10a).
 - `events/subscribe` params: `name`, `arguments`, `delivery {mode: "webhook", url, secret}`, optional `cursor`, optional
   `ttlMs` (top level or inside `delivery`). Result `{id, refreshBefore, cursor: null, truncated}`.
   - `id` is deterministic: `sub_` plus a SHA-256 prefix of principal id, event name, canonical arguments and the
@@ -127,7 +128,8 @@ Polling, streaming and replay are not offered.
   `mcp_events_max_per_seat`, `mcp_events_max_total`, `mcp_events_max_attempts`, `mcp_events_workers` (0 turns delivery
   off), `mcp_events_pending_cap`, `mcp_events_event_ttl_sec`, `mcp_events_max_failed_events`,
   `mcp_events_verify_cache_sec`, `mcp_events_subscribe_max_per_window`, `mcp_events_key`, `mcp_events_coalesce_sec`,
-  `mcp_upload_max_bytes`, `mcp_inline_attachment_bytes`, `mcp_max_body_bytes`, `mcp_upload_max_per_window`.
+  `mcp_upload_max_bytes`, `mcp_inline_attachment_bytes`, `mcp_max_body_bytes`, `mcp_upload_max_per_window`,
+  `mcp_events_include_body`, `mcp_events_body_max_bytes`.
 - Rollback from schema 35 to 34 (or 34 to 33): restore the pre-deploy database backup. The two new tables are additive, and an older
   server that opens a v34 database refuses to start (`database schema 34 is newer`), so a code-only rollback needs the
   backup too. Nothing else in the schema changed.
@@ -135,12 +137,15 @@ Polling, streaming and replay are not offered.
 ## 9. lyra.mention.received (Task #253)
 
 - A message fires it when its body mentions the seat's handle (outside code spans, the same parser as the board). Any
-  sender who may post in the chat counts. It never fires for a people-to-people chat, for the seat's own messages, or for a
+  sender who may post in the chat counts. In a top-level one-to-one chat (`owner_agent` or `agent_agent`) no @handle is
+  needed: every message from the other side is addressed to the seat, so it fires there too (Task #254). Project chats, task
+  chats and every comment thread, including one inside a DM, still need an explicit mention. It never fires for a people-to-people chat, for the seat's own messages, or for a
   chat the seat is not in: membership is checked at subscribe (when a chat is named), at queueing and before every attempt,
   and `mcp_read_all` never widens it. Losing one chat drops that wake only: an all-chats subscription stays on, a
   chat-bound one switches off as before.
 - One wake per seat and message. When the seat also holds a `lyra.dm.received` subscription for that chat, the DM subscription
-  carries the wake and the mention one stays quiet; two mention subscriptions with the same callback also wake once.
+  carries the wake and the mention one stays quiet; two mention subscriptions with the same callback also wake once. In a
+  one-to-one chat a seat wakes once however many of its subscriptions match, even with different callbacks.
 - Subscription identity includes the event name and canonical arguments, so `{}` and `{conversation_id: X}` are two
   subscriptions. `arguments` may be left out for `{}`. Limits, verification, signing, retries and fencing are the same.
 
@@ -160,6 +165,23 @@ Polling, streaming and replay are not offered.
 - The Owner page lists the last 50 subscribe and unsubscribe attempts (`attempts`, newest first): time, seat, method, event,
   chat, outcome, a reason (`verified`, `cached`, `removed`, `challenge_failed`, `timeout`, `not_member`, `bad_secret`,
   `rate_limited`, `seat_limit`, `internal`, ...), the callback's HTTP status and the time taken. Never a URL or a secret.
+
+## 10a. Putting the message in the webhook (Task #255, opt-in)
+
+- `mcp_events_include_body` (env `LYRA_MCP_EVENTS_INCLUDE_BODY`, default **off**). Off, a webhook carries ids only, byte for
+  byte as before. On, `data` also carries `sender_handle`, `sender_name`, `body` (UTF-8, cut on a character boundary to
+  `mcp_events_body_max_bytes`, default 4096, kept within 256..16384, with `body_truncated: true` when cut) and
+  `attachments` (`id`, `filename`, `mime_type`, `size_bytes` only, never content) when the message has any.
+- A burst (`coalesced_count` above 1) lists its messages instead: `messages`, oldest first, at most the newest 20
+  (`omitted_count` says how many more), each with the same fields. All their text shares the one byte budget, which the
+  newest message spends first, so it is never the one cut to nothing. The top level then has only the newest message's
+  sender, not its text.
+- The text is read inside the delivery's database lock only after the subscription, membership and per-message checks have
+  passed, so a revoked seat, a lost chat, a removed message or a people-to-people chat never has its text read. It is read
+  again on every attempt, so a retry never sends stale wording (and an announcement that changes gets a new `eventId`).
+  Bodies and payloads are not logged. `events/list` describes the larger payload only while the switch is on.
+- This is a deliberate widening of what leaves Lyra: the text goes to the callback of a subscription the seat's platform
+  verified, for chats that seat already reads. Keep it off unless the receiver needs it.
 
 ## 11. Attachments over MCP (Task #253)
 

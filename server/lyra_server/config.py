@@ -168,6 +168,10 @@ class Settings:
   mcp_events_verify_cache_sec: int = 600
   mcp_events_subscribe_max_per_window: int = 30
   mcp_events_coalesce_sec: float = 2.0
+  # Task #255: opt-in. Off (the default) a webhook carries ids only. On, it also carries the sender, the message text
+  # cut to mcp_events_body_max_bytes (kept within 256..16384) and attachment metadata, for chats the seat belongs to.
+  mcp_events_include_body: bool = False
+  mcp_events_body_max_bytes: int = 4096
   # Task #253: attachments over MCP. Sizes are decoded bytes; the request body cap must hold the base64 of an upload.
   mcp_upload_max_bytes: int = 2 * 1024 * 1024
   mcp_inline_attachment_bytes: int = 3 * 1024 * 1024

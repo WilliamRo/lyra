@@ -40,6 +40,8 @@ ROTATION_WINDOW_SEC = 300
 CALLBACK_ERROR = -32015
 VERIFY_BODY_MAX = 4096
 LEASE_SEC = 45
+BODY_MAX_LOW, BODY_MAX_HIGH = 256, 16384
+BURST_MESSAGES_MAX = 20            # a burst's webhook lists at most this many of its newest messages
 
 
 # === 1. Sealed secrets (stdlib only) ===
@@ -89,6 +91,14 @@ class SecretBox:
     if version != self.VERSION or len(nonce) != 16 or not hmac.compare_digest(tag, self._tag(aad.encode(), nonce, ct)):
       raise ValueError('sealed secret did not verify')
     return bytes(a ^ b for a, b in zip(ct, self._stream(nonce, len(ct))))
+
+
+def clip_utf8(text, max_bytes):
+  """(text cut to at most max_bytes of UTF-8 without splitting a character, whether anything was cut)."""
+  raw = str(text or '').encode('utf-8', 'replace')
+  if len(raw) <= max_bytes:
+    return raw.decode('utf-8'), False
+  return raw[:max(0, max_bytes)].decode('utf-8', 'ignore'), True
 
 
 def _iso(ts):
@@ -180,9 +190,25 @@ class McpEventsMixin:
 
   # --- events/list -----------------------------------------------------------------------------------------------
 
+  def _mcp_events_body_budget(self):
+    return max(BODY_MAX_LOW, min(BODY_MAX_HIGH, int(self.settings.mcp_events_body_max_bytes)))
+
   def _mcp_events_list(self, rpc_id):
-    return 200, {}, {'jsonrpc': '2.0', 'id': rpc_id, 'result': {
-      'events': [dict(self.MCP_EVENT_DM), dict(self.MCP_EVENT_MENTION)]}}
+    events = [dict(self.MCP_EVENT_DM), dict(self.MCP_EVENT_MENTION)]
+    if self.settings.mcp_events_include_body:
+      # The advertised contract says what the webhook really carries, so a strict receiver accepts it.
+      message = {'type': 'object', 'additionalProperties': False, 'required': ['message_id'], 'properties': {
+        'message_id': {'type': 'integer'}, 'sender_handle': {'type': 'string'}, 'sender_name': {'type': 'string'},
+        'body': {'type': 'string'}, 'body_truncated': {'type': 'boolean'},
+        'attachments': {'type': 'array', 'items': {'type': 'object'}}}}
+      extra = {'sender_handle': {'type': 'string'}, 'sender_name': {'type': 'string'}, 'body': {'type': 'string'},
+               'body_truncated': {'type': 'boolean'}, 'attachments': {'type': 'array', 'items': {'type': 'object'}},
+               'messages': {'type': 'array', 'items': message}, 'omitted_count': {'type': 'integer'}}
+      for ev in events:
+        ev['payloadSchema'] = {**ev['payloadSchema'], 'properties': {**ev['payloadSchema']['properties'], **extra}}
+        ev['description'] += (' This server also puts the sender and a bounded copy of the message text, and attachment '
+                              'names and sizes, in the payload (a burst lists its newest messages in `messages`).')
+    return 200, {}, {'jsonrpc': '2.0', 'id': rpc_id, 'result': {'events': events}}
 
   # --- events/subscribe --------------------------------------------------------------------------------------------
 
@@ -458,11 +484,19 @@ class McpEventsMixin:
         chosen.append(sub)
         woken.add(sub['principal_id'])
         seen_urls.add((sub['principal_id'], sub['callback_url']))
+    # In a one-to-one chat (owner or agent, top level) every message from the other side is addressed to the seat, so a
+    # mention subscription needs no @handle there. Group chats, task chats and every comment thread still need one.
+    direct_dm = conv['kind'] in ('owner_agent', 'agent_agent') and comment_thread_id is None
     mentioned = None
-    for sub in subs:                                          # lyra.mention.received: an explicit @handle
+    for sub in subs:                                          # lyra.mention.received: an explicit @handle, or a direct chat
       if sub['event_name'] != EVENT_MENTION or sub['principal_id'] in woken \
           or (sub['principal_id'], sub['callback_url']) in seen_urls:
         continue                                              # one wake per seat and message, never two
+      if direct_dm:
+        chosen.append(sub)
+        woken.add(sub['principal_id'])                        # a seat holding several matching subscriptions wakes once
+        seen_urls.add((sub['principal_id'], sub['callback_url']))
+        continue
       if mentioned is None:
         body = c.execute('SELECT body FROM messages WHERE id=?', (message_id,)).fetchone()
         mentioned = set(_extract_mentions(body['body'] if body else ''))
@@ -536,6 +570,48 @@ class McpEventsMixin:
     if message['sender_id'] == sub['principal_id']:
       return 'self_authored'
     return None
+
+  @staticmethod
+  def _mcp_events_message_detail(c, message_id):
+    m = c.execute('SELECT m.body, p.handle, p.display_name FROM messages m JOIN principals p ON p.id=m.sender_id '
+                  'WHERE m.id=?', (message_id,)).fetchone()
+    if m is None:
+      return None
+    atts = c.execute('SELECT a.id, a.filename, a.mime_type, a.size_bytes FROM message_attachments ma '
+                     'JOIN attachments a ON a.id=ma.attachment_id WHERE ma.message_id=? ORDER BY ma.position',
+                     (message_id,)).fetchall()
+    return {'sender_handle': m['handle'], 'sender_name': m['display_name'], 'text': m['body'] or '',
+            'attachments': [{'id': a['id'], 'filename': a['filename'], 'mime_type': a['mime_type'],
+                             'size_bytes': a['size_bytes']} for a in atts]}
+
+  def _mcp_events_body_fields(self, live, newest, details):
+    """The optional text fields of a webhook. One message: its fields. A burst: the sender of the newest, and `messages`
+    (oldest first) whose text shares one byte budget that the newest message spends first, so it is never the one dropped."""
+    budget = self._mcp_events_body_budget()
+    newest_detail = details.get(newest['message_id'])
+    if newest_detail is None:
+      return {}
+    def fields(detail, text, cut):
+      out = {'sender_handle': detail['sender_handle'], 'sender_name': detail['sender_name'], 'body': text}
+      if cut:
+        out['body_truncated'] = True
+      if detail['attachments']:
+        out['attachments'] = detail['attachments']
+      return out
+    if len(live) == 1:
+      text, cut = clip_utf8(newest_detail['text'], budget)
+      return fields(newest_detail, text, cut)
+    ordered = sorted(details)                                   # message ids, oldest first, at most BURST_MESSAGES_MAX
+    left, listed = budget, {}
+    for mid in reversed(ordered):                                # newest first spends the budget
+      text, cut = clip_utf8(details[mid]['text'], left)
+      left -= len(text.encode('utf-8'))
+      listed[mid] = {'message_id': mid, **fields(details[mid], text, cut)}
+    out = {'sender_handle': newest_detail['sender_handle'], 'sender_name': newest_detail['sender_name'],
+           'messages': [listed[mid] for mid in ordered]}
+    if len(live) > len(ordered):
+      out['omitted_count'] = len(live) - len(ordered)
+    return out
 
   def mcp_events_claim(self, limit=1):
     """Lease due rows. Returns (id, lease_token) pairs: only the holder of the token may record the outcome.
@@ -613,6 +689,14 @@ class McpEventsMixin:
             live.append(r)
         if not live:
           reason = 'event_expired' if row['created_at'] < now - ttl else 'message_gone'
+      details = {}
+      if reason is None and self.settings.mcp_events_include_body:
+        # Only here: the subscription, membership and message checks above have all passed, so a revoked seat, a lost
+        # chat, a removed message or a people-to-people chat never has its text read, let alone sent.
+        chat = c.execute('SELECT kind FROM conversations WHERE id=?', (row['conversation_id'],)).fetchone()
+        if chat is not None and chat['kind'] != 'human_dm':
+          for r in sorted(live, key=lambda x: x['message_id'])[-BURST_MESSAGES_MAX:]:
+            details[r['message_id']] = self._mcp_events_message_detail(c, r['message_id'])
     if reason is not None:
       with self.db.tx() as c:
         # The lease is validated (and the row settled) first: a worker that lost its lease changes nothing else.
@@ -653,6 +737,7 @@ class McpEventsMixin:
       data['comment_thread_id'] = row['comment_thread_id']
     if len(live) > 1:
       data['coalesced_count'] = len(live)
+    data.update(self._mcp_events_body_fields(live, newest, details))
     body = json.dumps({'eventId': event_id, 'name': sub['event_name'], 'timestamp': _iso(newest['occurred_at']),
                        'data': data, 'cursor': None}, separators=(',', ':')).encode('utf-8')
     headers = egress.webhook_headers(keys, event_id, self.now(), body, sub['id'])
