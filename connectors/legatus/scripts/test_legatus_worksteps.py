@@ -538,6 +538,29 @@ class WorkStepTests(unittest.TestCase):
     self.assertTrue(overflow.opaque)
     self.assertEqual(overflow.secrets, set())
 
+  def test_reply_ignores_inferred_command_values_and_masks_confirmed_values(self):
+    commit = 'abcdef0123' * 4
+    purpose = self.s.steps.filter
+    self.assertTrue(purpose.command({'command': f'git checkout --detach {commit}'}))
+    self.assertEqual(purpose.redact(f'Pin {commit}'), 'Pin …')
+    self.assertEqual(self.s.clean_reply(f'Pin {commit}'), f'Pin {commit}')
+    self.assertTrue(purpose.command({'command': f'example --token={commit.upper()}'}))
+    self.assertEqual(self.s.clean_reply(f'Pin {commit}'), 'Pin …')
+
+  def test_progress_capacity_and_reply_credential_capacity_are_independent(self):
+    purpose = self.s.steps.filter
+    purpose.remember_secrets({f'Inferred{i:05d}' for i in range(2049)}, inferred=True)
+    purpose._seal()
+    self.assertTrue(purpose.opaque)
+    self.assertFalse(purpose.reply_opaque)
+    self.assertFalse(purpose.command({'command': 'example --token=FixtureExplicitValue417'}))
+    self.assertEqual(self.s.clean_reply('Known value FixtureExplicitValue417.'), 'Known value ….')
+    purpose.remember_secrets({f'Explicit{i:05d}' for i in range(2049)})
+    purpose._seal()
+    self.assertTrue(purpose.reply_opaque)
+    self.assertFalse(purpose.reply_secrets)
+    self.assertEqual(self.s.clean_reply('Known value FixtureExplicitValue417.'), '')
+
   def test_redaction_precedes_the_length_cap(self):
     secret = 'SuperSecretValue'
     self.tool('x', 'execute', rawInput={'command': f'echo --token={secret}'})
@@ -770,9 +793,10 @@ class WorkStepTests(unittest.TestCase):
             for view in (mid, replay):
               self.assertTrue(all('tag' not in bullet for bullet in view['bullets']))
               self.assertNotIn(credential, view.get('summary', ''))
-          self.s.consume({'kind': 'message.final', 'text': f'Answer keeps {credential}.'})
+          self.s.consume({'kind': 'message.final', 'text': f'Answer repeats {credential}.'})
           self.s.consume({'kind': 'turn.finished', 'stop_reason': 'end_turn', 'cancel_reason': None})
-          self.assertIn(credential, self.s.reply)
+          self.assertTrue(self.s.reply.startswith('Answer repeats ….'))
+          self.assertNotIn(credential, self.s.reply)
 
   def test_known_value_is_absent_from_target_caches_on_arrival(self):
     credential = 'MarkerCredentialValue'
@@ -960,8 +984,10 @@ class WorkStepTests(unittest.TestCase):
             row = summary.steps.packet(tagged=tagged)['bullets'][0]
             if visibility == 'private':
               self.assertTrue(row['summary'].startswith('Check the fixture'))
+              self.assertIn(home, row['summary'])
             else:
               self.assertNotIn('summary', row)
               self.assertNotIn('full_text', row)
-            for marker in (secret, host, home):
+              self.assertNotIn(home, str(row))
+            for marker in (secret, host):
               self.assertNotIn(marker, str(row))

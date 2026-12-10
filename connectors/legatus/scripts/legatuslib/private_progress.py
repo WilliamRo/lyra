@@ -2,11 +2,10 @@
 
 from pathlib import Path, PureWindowsPath
 import keyword
-import posixpath
 import re
 import shlex
 import unicodedata
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 from . import websteps
 
@@ -64,6 +63,8 @@ PS_SWITCH = re.compile(rf'''(?i)(?<![\w-])[-/\u2010-\u2015\u2212\uff0d]([a-z]+)(
 URL = re.compile(r'''(?i)\b[a-z][a-z0-9+.-]*://[^\s<>"']+''')
 URL_CANDIDATE = re.compile(r'''(?i)(?<![a-z0-9+.-])[a-z0-9+.-]+://[^\s<>"']+''')
 OPAQUE_WORD = re.compile(r'[A-Za-z0-9_+=-]{24,}')
+BOARD_TOKEN = re.compile(r'(?<![A-Za-z0-9_])(?:lyra_[a-z0-9]{1,16}_|gh[urs]_)[A-Za-z0-9_-]{12,}')
+PEM_MARKER = re.compile(r'-----(BEGIN|END)(?: ([A-Z0-9]+(?:[ -][A-Z0-9]+)*)-----)?')
 FIRST = re.compile(r'''\s*(?:"([^"]+)"|'([^']+)'|([^\s"']+))\s+''')
 SHELL_SEPARATOR = re.compile(r'[;&|\r\n]')
 SWITCHES = {
@@ -76,21 +77,20 @@ SWITCHES = {
 }
 
 
-def _remember(purpose, value):
+def _remember(purpose, value, *, inferred=False):
   if len(value) > MAX_DETAIL:
     # A recognized credential is unsafe to discard from the turn's filter.
     purpose.opaque = True
-  elif not purpose.opaque and len(value) >= 5:
-    purpose.secrets.add(unicodedata.normalize('NFC', value).casefold())
+    if not inferred:
+      purpose.reply_opaque = True
+  elif len(value) >= 5:
+    purpose.remember_secrets((unicodedata.normalize('NFC', value).casefold(),), inferred=inferred)
     purpose._seal()
 
 
 def _remember_argument(value, purpose):
-  if len(value) > MAX_DETAIL:
-    # A named credential cannot be safely remembered when it exceeds the cap.
-    purpose.opaque = True
-    return
-  scrub(value, purpose)
+  if len(value) <= MAX_DETAIL:
+    scrub(value, purpose)
   _remember(purpose, value)
 
 
@@ -113,12 +113,13 @@ def _url_matches(value):
       yield match
 
 
-def _url(match, purpose, *, render=True):
+def _url(match, purpose, *, render=True, infer_opaque=True):
   raw = match.group()
   try:
     parts = urlsplit(raw)
     if render:
-      if not parts.hostname or '\\' in raw or '%' in parts.netloc.rsplit('@', 1)[-1]:
+      if ((not parts.hostname and not (parts.scheme == 'file' and not parts.netloc))
+          or '\\' in raw or '%' in parts.netloc.rsplit('@', 1)[-1]):
         return '…'
       parts.port  # Validate the authority before displaying it.
     for value in (parts.username, parts.password):
@@ -139,12 +140,15 @@ def _url(match, purpose, *, render=True):
         for credential in (nested.username, nested.password):
           if credential:
             _remember(purpose, unquote(credential))
-        for credential in websteps.query_credentials(decoded):
-          _remember(purpose, credential)
+        _remember_query(decoded, purpose, infer_opaque=infer_opaque)
       elif render and param:
         kept.append(param)
     if render:
-      return urlunsplit((parts.scheme, parts.netloc.rsplit('@', 1)[-1], parts.path, '&'.join(kept), parts.fragment))
+      authority = parts.netloc.rsplit('@', 1)[-1]
+      query = '&'.join(kept)
+      if authority == parts.netloc and query == parts.query:
+        return raw
+      return urlunsplit((parts.scheme, authority, parts.path, query, parts.fragment))
   except (UnicodeError, ValueError):
     if render:
       return '…'
@@ -229,19 +233,17 @@ def _prose_declaration(value):
 
 
 def _redact_prose(value, purpose, *, harvest=False):
-  if PROSE_CREDENTIAL_USE.search(value):
-    # A usage phrase has no delimiter between the credential name and value.
-    purpose.opaque = True
-    return ''
+  usage = PROSE_CREDENTIAL_USE.search(value)
   declaration = _prose_declaration(value)
-  if not declaration:
+  if not usage and not declaration:
     return value
   if harvest:
-    # Learn structured credentials in the original before replacing prose.
-    _harvest_fields(value, purpose)
-  if declaration[1].lower() not in ('is', 'was'):
-    # A qualified credential name can span arbitrary prose. Do not guess where
-    # its value begins, or let a command fallback publish a possible echo.
+    # Preserve explicit fields. A usage phrase such as "using bearer token"
+    # names a credential type, so it cannot teach the word "token" as its value.
+    structured = value[:usage.start()] + ' ' + value[usage.end():] if usage else value
+    _harvest_fields(structured, purpose)
+  if usage or declaration[1].lower() not in ('is', 'was'):
+    # Ambiguous prose has no reliable boundary for a credential value.
     purpose.opaque = True
     return ''
   # Only a standalone value has a reliable boundary. Modifiers and trailing
@@ -315,28 +317,37 @@ def _replace_matches(value, matches, mask):
   return ''.join(parts) + value[offset:] if parts else value
 
 
-def _url_candidate(candidate, purpose):
+def _url_candidate(candidate, purpose, *, infer_opaque):
   # Test for the scheme delimiter once per candidate, even in long dotted runs.
-  return URL.sub(lambda match: _url(match, purpose), candidate.group(), count=1)
+  return URL.sub(lambda match: _url(match, purpose, infer_opaque=infer_opaque), candidate.group(), count=1)
 
 
-def _remember_shapes(value, purpose):
-  for match in websteps.CREDENTIAL_SHAPE.finditer(value):
-    _remember(purpose, match.group())
+def _remember_query(value, purpose, *, infer_opaque):
+  for secret in websteps.query_credentials(value):
+    _remember(purpose, secret)
+  if infer_opaque:
+    for candidate in websteps.opaque_credentials(value):
+      _remember(purpose, candidate, inferred=True)
+
+
+def _remember_shapes(value, purpose, *, infer_opaque=True):
+  for pattern in (websteps.CREDENTIAL_SHAPE, BOARD_TOKEN):
+    for match in pattern.finditer(value):
+      _remember(purpose, match.group())
   # Build IDs and Darwin temporary roots are ordinary path components. Explicit
   # credential shapes, named assignments and previously discovered secrets still apply.
   for token in OPAQUE_WORD.finditer(value):
     if value[token.start()-1:token.start()] in ('/', '\\') or value[token.end():token.end()+1] in ('/', '\\'):
       continue
-    for secret in websteps.query_credentials(token.group()):
-      _remember(purpose, secret)
+    _remember_query(token.group(), purpose, infer_opaque=infer_opaque)
 
 
-def _scrub_fields(value, purpose, *, summary=False):
+def _scrub_fields(value, purpose, *, summary=False, keep_paths=False, infer_opaque=True):
   if summary:
     value = _redact_prose(value, purpose, harvest=True)
   if '://' in value:
-    value = URL_CANDIDATE.sub(lambda candidate: _url_candidate(candidate, purpose), value)
+    value = URL_CANDIDATE.sub(
+      lambda candidate: _url_candidate(candidate, purpose, infer_opaque=infer_opaque), value)
   value = _headers(value, purpose)
   def mask(match):
     return _remember_match(match, purpose)
@@ -346,33 +357,31 @@ def _scrub_fields(value, purpose, *, summary=False):
   for pattern in (CURL_USER, ASSIGNED):
     value = pattern.sub(mask, value)
   value = _replace_matches(value, _curl_options(value), mask)
-  _remember_shapes(value, purpose)
-  if summary:
-    # Normalize IDNA separators for matching only. Each replaces one character.
-    value = _replace_matches(value, PRIVATE_HOST.finditer(value.translate(websteps.IDNA_DOTS)), lambda _: '…')
-  return websteps.redact_values(value, purpose.secrets)
+  _remember_shapes(value, purpose, infer_opaque=infer_opaque)
+  if summary and not keep_paths:
+    value = redact_host(value)
+  return websteps.redact_values(value, purpose.secrets if infer_opaque else purpose.reply_secrets)
 
 
 def _harvest_fields(value, purpose):
   for match in _url_matches(value):
-    _url(match, purpose, render=False)
-    if purpose.opaque:
-      return
+    _url(match, purpose, render=False, infer_opaque=not purpose.opaque)
   _headers(value, purpose, render=False)
-  if purpose.opaque:
-    return
   # In a discarded field, header masking must not hide a later named credential.
-  for find in (AUTH.finditer, _option_matches, CURL_USER.finditer, ASSIGNED.finditer, _curl_options):
+  for find in (AUTH.finditer, NESTED_ENCODED.finditer, _option_matches, CURL_USER.finditer,
+               ASSIGNED.finditer, _curl_options):
     for match in find(value):
       _remember_match(match, purpose)
-      if purpose.opaque:
-        return
-  _remember_shapes(value, purpose)
+  _remember_shapes(value, purpose, infer_opaque=not purpose.opaque)
 
 
 def _reject(value, purpose):
-  if '-----BEGIN' in value or '-----END' in value or len(value) > MAX_OVERSIZED_SCAN:
+  if len(value) > MAX_OVERSIZED_SCAN:
     purpose.opaque = True
+    return True
+  if '-----BEGIN' in value or '-----END' in value:
+    purpose.opaque = True
+    _harvest_fields(_mask_pem(value, purpose), purpose)
     return True
   return False
 
@@ -389,23 +398,21 @@ def _scan_oversized(value, purpose, *, summary=False):
         name = switch[1].lower()
         if name == 'ec' or 'encodedcommand'.startswith(name):
           purpose.opaque = True
-          return
+          break
     # The input is bounded. Scan complete structures to retain context across
     # arbitrarily long header parameters, URL authorities and curl options.
     _harvest_fields(text, purpose)
     if summary and not purpose.opaque:
       _redact_prose(text, purpose)
-    if purpose.opaque:
-      return
 
 
-def scrub(value, purpose, *, oversized=False, keep_newlines=False, summary=False):
+def scrub(value, purpose, *, oversized=False, keep_newlines=False, summary=False, keep_paths=False):
   """Sanitize a private display field, returning '' above MAX_DETAIL.
 
   The limit applies to every caller, including commands, paths, tool titles,
   queries and sanitize.
   """
-  if purpose.opaque or not isinstance(value, str) or not value:
+  if not isinstance(value, str) or not value or (purpose.opaque and purpose.reply_opaque):
     return ''
   if _reject(value, purpose):
     return ''
@@ -419,23 +426,75 @@ def scrub(value, purpose, *, oversized=False, keep_newlines=False, summary=False
   # Retain the input for summary scanning so a first-pass mask cannot hide an
   # encoded suffix or stop us learning the decoded spelling of a credential.
   source = value
-  value = _scrub_fields(value, purpose, summary=summary)
+  value = _scrub_fields(value, purpose, summary=summary, keep_paths=keep_paths, infer_opaque=not purpose.opaque)
   encoded = source if summary else value
   decoded = unquote(encoded)
   if decoded != encoded:
-    checked = _scrub_fields(decoded, purpose, summary=summary)
+    checked = _scrub_fields(decoded, purpose, summary=summary, keep_paths=keep_paths, infer_opaque=not purpose.opaque)
     if checked != decoded and (value or not summary):
       value = checked
   if purpose.opaque:
     return ''
+  if summary and keep_paths:
+    value = purpose.text.clean(value, keep_paths=True, prose_filter=redact_host)
   if keep_newlines:
     return value.replace('\r\n', '\n').replace('\r', '\n').strip()
   return re.sub(r'[\r\n\t]+', ' ', value).strip()
 
 
+def _mask_pem(value, purpose):
+  """Mask PEM blocks, including material after an unmatched opening boundary."""
+  parts, offset, label = [], 0, None
+  for marker in PEM_MARKER.finditer(value):
+    if label is not None:
+      if marker[1] == 'END' and marker[2] == label:
+        _remember(purpose, value[offset:marker.start()].strip())
+        offset, label = marker.end(), None
+      continue
+    parts.extend((value[offset:marker.start()], '…'))
+    offset = marker.end()
+    if marker[1] == 'BEGIN':
+      label = marker[2]
+  if label is not None:
+    _remember(purpose, value[offset:].strip())
+  return ''.join(parts) + (value[offset:] if label is None else '')
+
+
+def reply_text(value, purpose):
+  """Apply the credential filter to an admitted chat reply or pending draft."""
+  if not isinstance(value, str) or not value or purpose.reply_opaque or len(value) > MAX_OVERSIZED_SCAN:
+    return ''
+  if purpose.text.header_tag:
+    _remember(purpose, purpose.text.header_tag)
+  source = _mask_pem(purpose.text.hide_tag(value), purpose)
+  # Release handoffs include commit hashes and digests. Mask explicit and
+  # previously learned credentials without treating every opaque word as one.
+  cleaned = _scrub_fields(source, purpose, keep_paths=True, infer_opaque=False)
+  decoded = unquote(source)
+  if decoded != source:
+    checked = _scrub_fields(_mask_pem(decoded, purpose), purpose, keep_paths=True, infer_opaque=False)
+    if checked != decoded:
+      # Mask the encoded form too, preserving the original spelling of unrelated paths.
+      for secret in tuple(purpose.reply_secrets):
+        _remember(purpose, quote(secret, safe=''))
+      cleaned = websteps.redact_values(cleaned, purpose.reply_secrets)
+      decoded_cleaned = unquote(cleaned)
+      if _scrub_fields(_mask_pem(decoded_cleaned, purpose), purpose, keep_paths=True,
+                      infer_opaque=False) != decoded_cleaned:
+        return ''
+  if purpose.reply_opaque:
+    return ''
+  return purpose.text.clean(cleaned, keep_paths=True, prose_filter=redact_host)
+
+
+def redact_host(value):
+  # Normalize IDNA separators for matching only. Each replaces one character.
+  return _replace_matches(value, PRIVATE_HOST.finditer(value.translate(websteps.IDNA_DOTS)), lambda _: '…')
+
+
 def command(raw, purpose):
   """Return scrubbed details and whether they came from a PowerShell script."""
-  if purpose.opaque:
+  if purpose.opaque and purpose.reply_opaque:
     return '', False
   cmd = raw.get('command', raw.get('CommandLine', raw.get('argv')))
   if isinstance(cmd, list):
@@ -459,7 +518,6 @@ def command(raw, purpose):
   forms = (line, unquote(line)) if '%' in line else (line,)
   if any(PROSE_CREDENTIAL_USE.search(text) or _prose_declaration(text) for text in forms):
     purpose.opaque = True
-    return '', False
   shell = PureWindowsPath(program).name.lower().removesuffix('.exe')
   oversized = len(line) > MAX_DETAIL
   powershell = shell in ('powershell', 'pwsh')
@@ -478,56 +536,55 @@ def command(raw, purpose):
         return scrub(cmd[-1], purpose, oversized=oversized, keep_newlines=True), powershell
     else:
       body = body[wrapper.end():].strip()
-      if len(body) >= 2 and body[0] in "'\"" and body[-1] == body[0]:
+      if body.startswith("'") and not oversized:
+        try:
+          words = shlex.split(body)
+        except ValueError:
+          words = []
+        if len(words) == 1 and shlex.quote(words[0]) == body:
+          body = words[0]
+      elif len(body) >= 2 and body[0] == body[-1] == '"':
         body = body[1:-1]
+      if PROSE_CREDENTIAL_USE.search(body) or _prose_declaration(body):
+        purpose.opaque = True
       return scrub(body, purpose, oversized=oversized, keep_newlines=True), powershell
   return scrub(line, purpose, keep_newlines=True), powershell and bool(wrapper)
 
 
-def shorten_home(text, home=None):
-  """Shorten the local home prefix in already-scrubbed full command text."""
-  try:
-    home = str(Path.home() if home is None else home).rstrip('/\\')
-  except RuntimeError:
-    return text
-  windows = PureWindowsPath(home).is_absolute()
-  if not home or not (home.startswith('/') or windows):
-    return text
-  prefix = r'[/\\]'.join(map(re.escape, re.split(r'[/\\]', home))) if windows else re.escape(home)
-  left = r'(?<![\w./\\:~-])' if windows else r'(?<![\w./\\~-])'
-  right = r'''(?=$|[/\\\s"';&|,)])''' if windows else r'''(?=$|[/\\\s"';&|,):])'''
-  return re.sub(left + prefix + right,
-                '~', text, flags=re.IGNORECASE if windows else 0)
-
-
 def intent(value, purpose):
   """Validate free-form provider prose before it becomes an Owner summary."""
-  line = purpose.sanitize(value, summary=True).replace('<outside workspace>', '…')
+  line = purpose.sanitize(value, summary=True)
   return purpose.useful(line) if purpose._field_ok(line) else ''
 
 
-def paths(update, args, workspace, purpose):
-  values = []
+PATH_KEYS = ('path', 'file_path', 'filepath', 'target_file', 'filename', 'absolutepath', 'targetfile')
+MOVE_KEYS = ('source', 'source_path', 'destination', 'destination_path', 'new_path')
+
+
+def path_values(update, args, *, moves=False):
   locations = update.get('locations')
   for row in locations if isinstance(locations, list) else ():
     if isinstance(row, dict):
-      values.append(row.get('path'))
+      for key, value in row.items():
+        if isinstance(key, str) and key.casefold() == 'path':
+          yield value
       change = row.get('kind')
-      if isinstance(change, dict):
-        values.append(change.get('move_path') or change.get('movePath'))
-  for key in ('path', 'file_path', 'filePath', 'target_file', 'filename', 'AbsolutePath', 'TargetFile',
-              'source', 'source_path', 'destination', 'destination_path', 'new_path'):
-    values.append(args.get(key))
+      if moves and isinstance(change, dict):
+        yield change.get('move_path') or change.get('movePath')
+  fields = {key.casefold(): value for key, value in args.items() if isinstance(key, str)}
+  for key in PATH_KEYS + (MOVE_KEYS if moves else ()):
+    yield fields.get(key)
+
+
+def paths(update, args, workspace, purpose):
   names = []
-  for value in values:
-    if not isinstance(value, str) or not value or '://' in value or any(ord(c) < 32 for c in value):
+  for value in path_values(update, args, moves=True):
+    if not isinstance(value, str) or not value or any(ord(c) < 32 for c in value):
       continue
-    windows = PureWindowsPath(value)
-    if windows.is_absolute():
-      value = str(windows)
-    elif value.startswith('/'):
-      value = posixpath.normpath(value)
-    else:
+    if '://' in value:
+      if not value.lower().startswith(('file://', 'smb://', 'nfs://')):
+        continue
+    elif not (value.startswith(('/', '\\', '~')) or PureWindowsPath(value).drive):
       value = str(Path(workspace) / value)
     name = scrub(value, purpose)
     if name and name not in names:

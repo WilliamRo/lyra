@@ -910,9 +910,13 @@
       assert.eq(live1.querySelector('.live-mode-toggle').getAttribute('aria-expanded'), 'false');
       assert.eq(live1.querySelectorAll('.work-tag').length, 0);
       assert.deep(Array.prototype.slice.call(live1.querySelectorAll('.work-text')).map(function (x) { return x.textContent; }),
-        ['Read app.js \u00d72', 'Ran git']);
+        ['Read app.js', 'Ran git']);
+      // Task #257: a repeated step reads once, with its run count and any failure in a chip beside it.
+      assert.eq(live1.querySelector('.work-steps').textContent, '2 steps');
       assert.eq(live2.getAttribute('data-live-mode'), 'summary', 'second rich bubble synced');
-      assert.eq(live2.querySelector('.work-text').textContent, 'Ran pytest (failed)');
+      assert.eq(live2.querySelector('.work-text').textContent, 'Ran pytest');
+      assert.eq(live2.querySelector('.work-steps').textContent, 'failed');
+      assert.ok(live2.querySelector('.work-bullet').classList.contains('is-failed'), 'a single failed step has a red mark');
 
       // Subsequent updateLive keeps persisted Summary mode.
       L.updateLive(live1, richMsg1, { now: 1020 });
@@ -3786,7 +3790,7 @@
     return Promise.resolve().then(function () {
       assert.ok(origWP.isOpen(document), 'Bojack #14324 / #14374 #1: resolving bundle opens first-Enter popover even after JS loaded before CSS');
       var pop = document.querySelector('.work-pop');
-      assert.eq(pop.querySelector('.work-pop-pin').getAttribute('aria-pressed'), 'true', 'Bojack #14374 #2 / Jobs #14373 #1: hover over Test keeps Build pinned');
+      assert.eq(pop.querySelector('.work-pop-pin'), null, 'Task #257: no Pin; hovering Test after the first Enter changes nothing');
       assert.eq(pop.querySelector('.work-pop-body').textContent, longFt, 'Bojack #14374 #2 / Jobs #14373 #1: popover displays Build, not hovered Test');
       assert.eq(document.activeElement, card.querySelectorAll('.has-full')[0], 'Bojack #14324: focus stays on rebuilt Build row after load');
     }).finally(function () {
@@ -3819,6 +3823,21 @@
       ['bash', 'node <<JS\nconst n=1\nJS\n', 'kw', 'const'],
       ['bash', 'psql <<SQL\nSELECT 1', 'kw', 'SELECT'],
       ['bash', "sh -c 'node -e \"const n=12\"'", 'kw', 'const'],
+      // Task #257: scripts that open with an assignment, comments or a VAR= prefix.
+      ['', "$cli = Join-Path $PSScriptRoot 'tools\\check.py'\nif ($LASTEXITCODE -ne 0) { exit 2 }", 'name', 'Join-Path'],
+      ['', "$cli = Join-Path $PSScriptRoot 'tools\\check.py'\nif ($LASTEXITCODE -ne 0) { exit 2 }", 'kw', '-ne'],
+      ['', "$cli = Join-Path $PSScriptRoot 'tools\\check.py'", 'var', '$PSScriptRoot'],
+      ['execute', "# probe\n$items = Get-ChildItem . | Where-Object { $_.Length -gt 0 }", 'name', 'Where-Object'],
+      ['', "try {\n  Get-Item .\\x\n} catch {\n  Write-Error $_\n} finally { exit 1 }", 'kw', 'finally'],
+      ['', "$s = @'\nraw 'text'\n'@\n[System.IO.Path]::Combine($a, $b)", 'str', "@'\nraw 'text'\n'@"],
+      ['', "[System.IO.Path]::Combine($a, $b)\n$x = 1", 'name', '[System.IO.Path]'],
+      ['', "<# notes #>\n$x = Get-Date", 'comment', '<# notes #>'],
+      ['', "$q = 'it'\"'\"'s'\nWrite-Output $q", 'name', 'Write-Output'],
+      ['', 'FOO=1 BAR=two python3 run.py', 'var', 'FOO'],
+      ['', 'FOO=1 BAR=two python3 run.py', 'name', 'python3'],
+      ['', '# setup\nset -euo pipefail\nmake build', 'flag', '-euo'],
+      ['', '# helper\nimport os\nprint(os.getcwd())', 'kw', 'import'],
+      ['execute', 'git-lfs pull', 'name', 'git-lfs'],
     ];
     for (const [tag, source, kind, expected] of fixtures) {
       const ft = source.padEnd(2000, ' ');
@@ -3865,7 +3884,7 @@
     }
   });
 
-  test('dom work-pop: per-pointer modifiers, shortcut chords and touch on Windows, Linux and Mac', async function () {
+  test('dom work-pop: click-only on Windows, Linux and Mac; hover and modifier keys never open it (Task #257)', async function () {
     for (const platform of ['Win32', 'Linux x86_64', 'MacIntel']) {
       const frame = document.createElement('iframe');
       stage().appendChild(frame);
@@ -3881,72 +3900,283 @@
         }, { document: doc, agentStatus: 'working' });
         doc.body.appendChild(card);
         const [row, other] = card.querySelectorAll('.has-full');
-        const pop = doc.querySelector('.work-pop'), mac = platform === 'MacIntel';
-        const mod = mac ? 'Meta' : 'Alt', held = mac ? { metaKey: true } : { altKey: true };
-        function key(name, type, options) {
-          const ev = new w.KeyboardEvent(type, Object.assign({ key: name, bubbles: true, cancelable: true }, options));
+        const pop = doc.querySelector('.work-pop');
+        const held = platform === 'MacIntel' ? { metaKey: true } : { altKey: true };
+        function key(name, options) {
+          const ev = new w.KeyboardEvent('keydown', Object.assign({ key: name, bubbles: true, cancelable: true }, options));
           (doc.activeElement || row).dispatchEvent(ev);
           return ev;
         }
         function over(target, options, pointerType) {
           target.dispatchEvent(new w.PointerEvent('pointerover', Object.assign({ pointerType: pointerType || 'mouse', bubbles: true }, options)));
         }
+        assert.eq(pop.querySelector('.work-pop-pin'), null, 'no Pin button');
+        assert.ok(!pop.hasAttribute('data-pinned'));
+        assert.eq(row.querySelector('.work-full-hint').dataset.tip, 'Show full command');
         row.focus();
         over(row);
-        assert.ok(pop.hidden);
-        over(row, { altKey: true, ctrlKey: true });
-        over(row, mac ? { altKey: true } : { metaKey: true });
-        assert.ok(pop.hidden, 'AltGr and the other platform modifier pass through');
-        key(mod, 'keydown', held);
-        window.LyraWorkPop.close(doc);
-        await wait(160);
-        assert.ok(pop.hidden, 'navigation cancels pending preview');
-        key(mod, 'keyup');
-        key(mod, 'keydown', held);
-        key('d', 'keydown', held);
-        await wait(160);
-        assert.ok(pop.hidden, 'quick shortcut never flashes a preview');
-        assert.ok(!key(mod, 'keyup').defaultPrevented);
-        key(mod, 'keydown', held);
-        await wait(160);
-        assert.ok(!pop.hidden && pop.dataset.pinned === 'false', 'resting pointer reveals after hold');
+        over(row, held);
+        key(held.metaKey ? 'Meta' : 'Alt', held);
+        await wait(200);
+        assert.ok(pop.hidden, 'hover and a held modifier never preview');
+        assert.ok(!key('Enter', held).defaultPrevented && pop.hidden, 'a modified Enter passes through');
+        row.click();
+        assert.ok(!pop.hidden && pop.querySelector('pre').textContent === 'echo one', 'click opens');
         over(other, held, 'pen');
-        assert.eq(pop.querySelector('pre').textContent, 'echo two');
-        assert.eq(key(mod, 'keyup').defaultPrevented, !mac);
-        assert.ok(pop.hidden);
-        over(row, held);
-        assert.ok(!key('d', 'keydown', held).defaultPrevented && pop.hidden, 'shortcut dismisses without interception');
-        assert.ok(!key(mod, 'keyup').defaultPrevented);
-        over(row, held);
-        over(pop.querySelector('pre'), held);
-        const range = doc.createRange(), selection = w.getSelection();
-        range.selectNodeContents(pop.querySelector('pre')); selection.addRange(range);
-        assert.ok(!key('c', 'keydown', held).defaultPrevented && !pop.hidden, 'selection shortcut passes through');
-        key(mod, 'keyup');
-        assert.ok(!pop.hidden, 'release inside keeps preview');
-        selection.removeAllRanges();
         pop.dispatchEvent(new w.PointerEvent('pointerout', { pointerType: 'mouse', bubbles: true, relatedTarget: doc.body }));
         await wait(220);
-        assert.ok(pop.hidden);
-        over(row, held);
-        row.dispatchEvent(new w.WheelEvent('wheel', Object.assign({ bubbles: true }, held)));
-        assert.ok(pop.hidden);
-        key(mod, 'keyup');
-        over(row, held);
-        w.dispatchEvent(new w.Event('blur'));
-        assert.ok(pop.hidden);
-        over(row, held, 'touch');
-        assert.ok(pop.hidden);
+        assert.ok(!pop.hidden, 'the pointer leaving never closes an open popover');
+        other.click();
+        assert.eq(pop.querySelector('pre').textContent, 'echo two', 'clicking another row moves the popover');
+        other.click();
+        assert.ok(pop.hidden, 'clicking its row again closes');
+        over(row, {}, 'touch');
         row.click();
-        key(mod, 'keyup');
-        assert.eq(pop.dataset.pinned, 'true', 'tap pins on a hybrid device');
-        row.click();
-        assert.ok(pop.hidden);
-        key('Enter', 'keydown');
-        assert.eq(pop.dataset.pinned, 'true');
-        key('Escape', 'keydown');
-        assert.ok(pop.hidden && doc.activeElement === row);
+        assert.ok(!pop.hidden, 'a tap opens');
+        doc.body.dispatchEvent(new w.PointerEvent('pointerdown', { bubbles: true }));
+        assert.ok(pop.hidden, 'an outside press closes');
+        row.focus();
+        key('Enter');
+        assert.ok(!pop.hidden, 'Enter opens');
+        key(' ');
+        assert.ok(pop.hidden, 'Space closes');
+        key(' ');
+        assert.ok(!pop.hidden, 'Space opens');
+        key('Escape');
+        assert.ok(pop.hidden && doc.activeElement === row, 'Escape closes and returns focus');
       } finally { frame.remove(); }
+    }
+  });
+
+  test('dom lifecycle: Summary groups a shared intent with a step chip and pages through its commands; Detail shows it once (Task #257)', function () {
+    localStorage.removeItem('lyra.liveProgressMode');
+    var WP = window.LyraWorkPop, el = stage();
+    var I1 = 'Check the screenshot helper, run the smoke test and confirm the exit codes', I2 = 'Rerun the board check';
+    var ps = "$cli = Join-Path $PSScriptRoot 'tools\\check.py'\nif ($LASTEXITCODE -ne 0) { exit 2 }";
+    var steps = [
+      { tag: 'pwsh', state: 'done', text: 'Get-Content .\\tools\\check.py', summary: I1, full_text: 'Get-Content .\\tools\\check.py -TotalCount 40' },
+      { tag: 'pwsh', state: 'done', text: 'Test-Path .\\shots (failed)', summary: I1 },
+      { tag: 'python', state: 'done', text: 'python tools\\check.py --dark', summary: I1, full_text: 'python tools\\check.py --dark\n' },
+      { tag: 'pwsh', state: 'done', text: '$cli = Join-Path $PSScriptRoot \u2026 (failed)', summary: I1, full_text: ps },
+      { tag: 'pwsh', state: 'done', text: 'Get-Content .\\shots\\run.log', summary: I1, full_text: 'Get-Content .\\shots\\run.log -Tail 20' },
+      { tag: 'pwsh', state: 'done', text: 'Remove-Item .\\shots\\*.png', summary: I2, full_text: 'Remove-Item .\\shots\\*.png -ErrorAction SilentlyContinue' },
+      { tag: 'python', state: 'active', text: 'python tools\\check.py --baseline', summary: I2, full_text: 'python tools\\check.py --baseline\n' },
+    ];
+    var msg = function (buls) {
+      return { id: 257, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered', delivered_at: 1000,
+               progress: { phase: 'working', summary: 'Working', bullets: buls } };
+    };
+    var texts = function (root, sel) { return Array.from(root.querySelectorAll(sel), function (n) { return n.textContent; }); };
+    var click = function (n) { n.dispatchEvent(new MouseEvent('click', { bubbles: true })); };
+    var ctx = function (mode, now) { return { now: now || 1005, agentStatus: 'working', mode: mode, maxBullets: 20 }; };
+    try {
+      var card = L.renderLive(msg(steps), ctx('summary'));
+      el.appendChild(card);
+      assert.deep(texts(card, '.work-text'), [I1, I2], 'one row per shared intent, passes and failures alike');
+      assert.deep(texts(card, '.work-steps'), ['5 steps \u00b7 2 failed', '2 steps']);
+      assert.eq(card.querySelector('.work-steps .is-bad').textContent, '2 failed');
+      var rows = card.querySelectorAll('.work-bullet');
+      assert.ok(rows[0].classList.contains('is-done') && rows[1].classList.contains('is-active'));
+      var t0 = rows[0].querySelector('.work-text');
+      assert.ok(t0.dataset.tip === I1 && t0.hasAttribute('data-tip-clip') && t0.hasAttribute('data-tip-full'));
+      assert.eq(t0.querySelector('.work-steps, .work-full-hint'), null, 'the chip and Full sit outside the clamped text');
+      assert.deep(L.groupBullets(L.cleanProgress(msg(steps).progress).bullets).map(function (g) {
+        return [g.runs, g.failed, g.steps.length, g.sel];
+      }), [[5, 2, 5, 4], [2, 0, 2, 1]]);
+
+      // The popover pages through the group: title, count, tag and state; a step without a command shows its row text.
+      click(rows[0]);
+      var pop = document.querySelector('.work-pop'), pre = pop.querySelector('.work-pop-body');
+      var bar = pop.querySelector('.work-pop-steps'), count = bar.querySelector('.work-pop-count');
+      assert.ok(WP.isOpen(document) && !bar.hidden);
+      assert.eq(pop.querySelector('.work-pop-title').textContent, I1);
+      assert.eq(count.textContent, '5 / 5', 'opens on the latest step when none is running');
+      assert.eq(pre.textContent, 'Get-Content .\\shots\\run.log -Tail 20');
+      assert.eq(pop.querySelector('.work-pop-next').getAttribute('aria-disabled'), 'true');
+      rows[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      assert.eq(count.textContent, '4 / 5', 'Left steps back');
+      assert.eq(pre.textContent, ps);
+      assert.ok(Array.from(pre.querySelectorAll('.wh-name')).some(function (n) { return n.textContent === 'Join-Path'; }), 'coloured as PowerShell');
+      assert.eq(bar.querySelector('.work-pop-tag').textContent, 'pwsh');
+      assert.eq(bar.querySelector('.work-pop-state').textContent, 'failed');
+      assert.ok(bar.querySelector('.work-pop-state').classList.contains('is-bad'));
+      pop.querySelector('.work-pop-prev').click();
+      pop.querySelector('.work-pop-prev').click();
+      assert.eq(count.textContent, '2 / 5');
+      assert.eq(pre.textContent, 'Test-Path .\\shots (failed)', 'a step without a command shows its row text');
+      assert.eq(pre.childElementCount, 0, 'as plain text');
+      pop.querySelector('.work-pop-prev').click();
+      assert.eq(pop.querySelector('.work-pop-prev').getAttribute('aria-disabled'), 'true');
+      pop.querySelector('.work-pop-prev').click();
+      assert.eq(count.textContent, '1 / 5', 'stops at the first step');
+
+      // A live update adds a running step: the reader stays on step 1 while the chip and the count grow.
+      var more = steps.slice(0, 5).concat([{ tag: 'pwsh', state: 'active', text: 'Get-Item .\\shots', summary: I1,
+                                            full_text: 'Get-Item .\\shots | Format-List' }], steps.slice(5));
+      L.updateLive(card, msg(more), ctx('summary', 1006));
+      assert.ok(WP.isOpen(document), 'stays open across the update');
+      assert.eq(count.textContent, '1 / 6');
+      assert.eq(pre.textContent, 'Get-Content .\\tools\\check.py -TotalCount 40');
+      assert.deep(texts(card, '.work-steps'), ['6 steps \u00b7 2 failed', '2 steps']);
+      assert.ok(card.querySelectorAll('.work-bullet')[0].classList.contains('is-pop-open'));
+      var red = more.map(function (b, i) {
+        return i ? b : Object.assign({}, b, { full_text: 'Get-Content .\\tools\\[redacted] -TotalCount 40' });
+      });
+      L.updateLive(card, msg(red), ctx('summary', 1007));
+      assert.eq(pre.textContent, 'Get-Content .\\tools\\[redacted] -TotalCount 40', 'a redaction of the viewed step replaces it in place');
+      assert.eq(count.textContent, '1 / 6');
+
+      // Switching modes keeps the command on screen: Summary step 4 -> its Detail row -> back to step 4 of the group.
+      L.updateLive(card, msg(steps), ctx('summary', 1007));
+      click(card.querySelectorAll('.has-full')[0]);
+      click(card.querySelectorAll('.has-full')[0]);
+      assert.ok(WP.isOpen(document));
+      rows = card.querySelectorAll('.work-bullet');
+      rows[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      assert.eq(pre.textContent, ps);
+      L.updateLive(card, msg(steps), ctx('detail', 1007));
+      assert.ok(WP.isOpen(document), 'stays open into Detail');
+      assert.eq(pre.textContent, ps, 'on the same command');
+      assert.ok(card.querySelectorAll('.has-full')[2].classList.contains('is-pop-open'), 'anchored to that command\'s row');
+      L.updateLive(card, msg(steps), ctx('summary', 1007));
+      assert.ok(WP.isOpen(document) && pre.textContent === ps, 'and back into Summary');
+      assert.eq(count.textContent, '4 / 5');
+
+      // A pre-collapsed x3 step is one entry; the bar also counts runs.
+      L.updateLive(card, msg([
+        { tag: 'bash', state: 'done', text: 'npm test \u00d73', summary: 'Run the tests', full_text: 'npm test -- --ci' },
+        { tag: 'bash', state: 'active', text: 'npm run lint', summary: 'Run the tests', full_text: 'npm run lint\n' },
+      ]), ctx('summary', 1008));
+      assert.ok(!WP.isOpen(document), 'its group gone, the popover closes');
+      assert.eq(card.querySelector('.work-steps').textContent, '4 steps');
+      click(card.querySelector('.has-full'));
+      assert.eq(count.textContent, '2 / 2 \u00b7 4 runs', 'opens on the running step');
+      pop.querySelector('.work-pop-prev').click();
+      assert.eq(bar.querySelector('.work-pop-tag').textContent, 'bash \u00d73');
+      WP.close(document, false);
+
+      // Detail: every step keeps its row and its own Full, under its shared intent shown once.
+      var detail = L.renderLive(msg(steps), ctx('detail'));
+      el.appendChild(detail);
+      assert.deep(texts(detail, '.work-intent'), [I1, I2], 'Detail shows each shared intent once');
+      var head = detail.querySelector('.work-intent');
+      assert.ok(head.dataset.tip === I1 && head.hasAttribute('data-tip-clip') && head.hasAttribute('data-tip-full'));
+      assert.eq(detail.querySelectorAll('.work-group .work-bullet').length, 7);
+      assert.eq(detail.querySelectorAll('.work-bullet.is-failed').length, 2, 'failed steps have a red mark');
+      assert.eq(detail.querySelectorAll('.has-full').length, 6, 'each command keeps its own Full');
+      click(detail.querySelectorAll('.has-full')[0]);
+      assert.eq(pop.querySelector('.work-pop-title').textContent, I1, 'the popover title carries the intent');
+      assert.ok(bar.hidden, 'a single command has no step bar');
+      WP.close(document, false);
+      var flat = L.renderLive(msg([{ tag: 'bash', state: 'active', text: 'make', summary: 'Build', full_text: 'make all\n' }]), ctx('detail'));
+      assert.eq(flat.querySelector('.work-intent'), null, 'an intent with one step stays flat');
+    } finally {
+      if (WP) WP.close(document, false);
+      localStorage.removeItem('lyra.liveProgressMode');
+      L.setProgressMode('detail');
+    }
+  });
+
+  test('dom lifecycle: image reads name the image and provider placeholders fall back (Task #257)', function () {
+    var S = function (b) { return L.summarizeBullet(b).text; };
+    assert.eq(S({ tag: 'read', text: 'docs/1288.png', status: 'active' }), 'Inspecting image 1288.png');
+    assert.eq(S({ tag: 'read', text: 'docs/1288.PNG', status: 'done' }), 'Inspected image 1288.PNG');
+    assert.eq(S({ tag: 'read', text: 'C:\\tmp\\shot.webp', status: 'done' }), 'Inspected image shot.webp');
+    assert.eq(S({ tag: 'read', text: 'docs/ROADMAP.md', status: 'active' }), 'Read ROADMAP.md');
+    assert.eq(S({ tag: 'read', text: 'File ...', full_text: '/srv/attachments/1288.png', status: 'active' }), 'Inspecting image 1288.png',
+      'the full path, which only the Owner receives, names it');
+    assert.eq(S({ tag: 'read', text: '<outside workspace>', status: 'done' }), 'Read a file');
+    assert.eq(S({ text: 'File ...', status: 'active' }), 'Read a file');
+    assert.eq(S({ text: 'File \u2026', summary: 'File \u2026', status: 'active' }), 'Read a file');
+    assert.eq(S({ tag: 'read', text: 'a.png', summary: 'File ...', status: 'done' }), 'Inspected image a.png', 'a placeholder summary never wins');
+    var m = { id: 258, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered', delivered_at: 1000,
+              progress: { phase: 'working', bullets: [
+                { tag: 'read', state: 'done', text: 'ROADMAP.md' },
+                { tag: 'read', state: 'active', text: 'File ...', full_text: '/srv/attachments/1288.png' },
+              ] } };
+    try {
+      var texts = function (root) { return Array.from(root.querySelectorAll('.work-text'), function (n) { return n.textContent; }); };
+      var sum = L.renderLive(m, { now: 1001, agentStatus: 'working', mode: 'summary' });
+      assert.deep(texts(sum), ['Read ROADMAP.md', 'Inspecting image 1288.png']);
+      m.progress.bullets[1].state = 'done';
+      L.updateLive(sum, m, { now: 1002, agentStatus: 'working', mode: 'summary' });
+      assert.eq(texts(sum)[1], 'Inspected image 1288.png', 'the verb follows the step');
+      var det = L.renderLive(m, { now: 1002, agentStatus: 'working', mode: 'detail' });
+      assert.eq(texts(det)[1], 'Inspected image 1288.png', 'Detail never shows a bare placeholder');
+
+      // Elon #15669: a popover open on a running image read stays open as the read finishes; its title follows.
+      var WP = window.LyraWorkPop;
+      m.progress.bullets[1].state = 'active';
+      L.updateLive(sum, m, { now: 1003, agentStatus: 'working', mode: 'summary' });
+      stage().appendChild(sum);
+      sum.querySelectorAll('.has-full')[0].dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      var pop = document.querySelector('.work-pop');
+      assert.ok(WP.isOpen(document) && pop.querySelector('.work-pop-title').textContent === 'Inspecting image 1288.png');
+      m.progress.bullets[1].state = 'done';
+      L.updateLive(sum, m, { now: 1004, agentStatus: 'working', mode: 'summary' });
+      assert.ok(WP.isOpen(document), 'stays open when the read finishes');
+      assert.eq(pop.querySelector('.work-pop-title').textContent, 'Inspected image 1288.png');
+      assert.eq(pop.querySelector('.work-pop-body').textContent, '/srv/attachments/1288.png');
+      assert.ok(sum.querySelector('.has-full').classList.contains('is-pop-open'));
+    } finally {
+      if (window.LyraWorkPop) window.LyraWorkPop.close(document, false);
+      L.setProgressMode('detail');
+    }
+  });
+
+  test('dom tooltip: a clipped intent shows its whole text; an unclipped one or an open row shows none (Task #257)', async function () {
+    const frame = document.createElement('iframe');
+    frame.style.cssText = 'position:fixed;inset:0 auto auto 0;width:480px;height:320px;border:0';
+    stage().append(frame);
+    const win = frame.contentWindow, doc = frame.contentDocument;
+    function load(el) {
+      return new Promise((resolve, reject) => { el.onload = resolve; el.onerror = reject; doc.head.append(el); });
+    }
+    function point(node, type, relatedTarget = null) {
+      const rect = node.getBoundingClientRect();
+      node.dispatchEvent(new win.PointerEvent(type, {bubbles: true, pointerType: 'mouse', relatedTarget,
+        clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2}));
+    }
+    try {
+      for (const href of ['/lyra_server/static/app.css', '/lyra_server/static/lifecycle.css']) {
+        const css = doc.createElement('link');
+        css.rel = 'stylesheet';
+        css.href = href;
+        await load(css);
+      }
+      const script = doc.createElement('script');
+      script.src = '/lyra_server/static/tooltip.js';
+      await load(script);
+      const tip = doc.getElementById('lyra-tip');
+      const long = 'Now rerun the board check with the fixed shots folder, compare the phone and desktop captures against ' +
+        'the baseline, and only then update the task chat, because the last run failed on the dark-mode capture.';
+      const card = L.renderLive({ id: 259, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered', delivered_at: 1000,
+        progress: { phase: 'working', bullets: [
+          { tag: 'bash', state: 'done', text: 'ls', summary: 'Look around', full_text: 'ls -la\n' },
+          { tag: 'bash', state: 'active', text: 'make check', summary: long, full_text: 'make check\n' },
+        ] } }, { document: doc, agentStatus: 'working', mode: 'summary' });
+      card.style.width = '300px';
+      doc.body.append(card);
+      const [shortText, longText] = card.querySelectorAll('.work-text');
+      assert.ok(longText.scrollHeight > longText.clientHeight + 1, 'the long intent is clamped to two lines');
+      point(shortText, 'pointerover');
+      await wait(650);
+      assert.ok(tip.hidden, 'an unclipped intent shows no balloon');
+      point(longText, 'pointerover');
+      await until(() => !tip.hidden);
+      assert.eq(tip.textContent, long);
+      assert.ok(tip.classList.contains('clip-hint') && tip.classList.contains('full-hint'));
+      assert.ok(tip.getBoundingClientRect().width <= 361, 'the balloon wraps at 360 px');
+      point(longText, 'pointerout', doc.body);
+      point(shortText, 'pointerover');
+      longText.closest('.work-bullet').classList.add('is-pop-open');
+      point(longText, 'pointerover');
+      await wait(650);
+      assert.ok(tip.hidden, 'no balloon over a row whose popover is open');
+    } finally {
+      if (window.LyraWorkPop) window.LyraWorkPop.close(doc, false);
+      L.setProgressMode('detail');
+      frame.remove();
     }
   });
 
@@ -3996,23 +4226,20 @@
 
     rowFull.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
     rowFull.focus();
-    assert.ok(!WP.isOpen(document), 'bare hover and focus leave the popover closed');
     var mac = /Mac|iP(hone|ad|od)/i.test(navigator.userAgentData?.platform || navigator.platform);
     rowFull.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse', metaKey: mac, altKey: !mac }));
+    assert.ok(!WP.isOpen(document), 'hover, modifier-hover and focus leave the popover closed (Task #257)');
+
+    // Click opens; a later SSE update keeps it open with its scrollTop; Copy copies exact text.
+    rowFull.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     var pop = document.querySelector('.work-pop');
-    assert.ok(pop && !pop.hidden && WP.isOpen(document), 'modifier-hover opens work-pop');
+    assert.ok(pop && !pop.hidden && WP.isOpen(document), 'click opens work-pop');
     assert.ok(dlg.contains(pop), 'popover mounted inside open <dialog> top-layer');
-    var pinPath = 'M9 4h6l-1 5 3 3H7l3-3-1-5zM12 15v5';
-    assert.eq(checkWorkButton(pop, 'pin', 'Pin', pinPath).getAttribute('aria-pressed'), 'false');
+    assert.eq(pop.querySelector('.work-pop-pin'), null, 'no Pin button (Task #257)');
     checkWorkButton(pop, 'copy', 'Copy', 'M9 9h10.5v10.5H9zM5 15V4.5h10.5');
     checkWorkButton(pop, 'close', 'Close', 'M5 5l14 14M19 5L5 19');
     var pre = pop.querySelector('.work-pop-body');
     assert.eq(pre.textContent, longBody, 'preserves newlines cleanly');
-
-    // Click row pins; subsequent SSE update preserves pinned popover and scrollTop; Copy copies exact text.
-    rowFull.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    assert.eq(pop.getAttribute('data-pinned'), 'true', 'click pins popover');
-    assert.eq(checkWorkButton(pop, 'pin', 'Pin', pinPath, 'Unpin').getAttribute('aria-pressed'), 'true');
     pre.scrollTop = 48;
     var savedScroll = pre.scrollTop;
     assert.ok(savedScroll > 0, 'body is scrollable');
@@ -4054,7 +4281,8 @@
 
     // Switching to Summary displays intent summaries (with x2 collapse), keeps Full cue & keeps popover usable!
     card.querySelector('.live-mode-toggle').click();
-    assert.eq(card.querySelectorAll('.work-text')[0].textContent, 'Run deployment script \u00d72', 'Summary shows collapsed intent');
+    assert.eq(card.querySelectorAll('.work-text')[0].textContent, 'Run deployment script', 'Summary shows the intent once (Task #257)');
+    assert.eq(card.querySelector('.work-steps').textContent, '2 steps', 'with a step chip');
     assert.eq(card.querySelectorAll('.work-text')[1].textContent, 'git diff', 'Summary shows second distinct intent');
     assert.ok(card.querySelectorAll('.work-bullet')[0].classList.contains('has-full'), 'Summary mode keeps Full cue');
     assert.ok(!pop.hidden && WP.isOpen(document), 'toggling to Summary keeps anchored popover alive');
@@ -4077,7 +4305,7 @@
     var focusRow = card.querySelector('.has-full');
     focusRow.focus();
     focusRow.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-    assert.ok(WP.isOpen(document) && pop.getAttribute('data-pinned') === 'true', 'Enter pins popover');
+    assert.ok(WP.isOpen(document), 'Enter opens popover');
     var msg3 = {
       id: 235, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered', delivered_at: 1000,
       progress: {

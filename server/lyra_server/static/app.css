@@ -676,6 +676,7 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
   color: var(--text); overflow-wrap: anywhere; -webkit-user-select: all; user-select: all; -webkit-touch-callout: default; }
 #lyra-tip.hash-hint { max-width: min(350px, calc(100vw - 16px)); font-family: var(--font-mono); overflow-wrap: anywhere; }
 #lyra-tip.ref-hint { max-width: min(360px, calc(100vw - 16px)); }
+#lyra-tip.clip-hint { max-width: min(360px, calc(100vw - 16px)); }
 .ctx-section { display: grid; gap: 1px; min-width: 0; }
 .ctx-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .25rem .4rem .25rem .65rem;
   font-size: .74rem; font-weight: 600; color: var(--muted); }

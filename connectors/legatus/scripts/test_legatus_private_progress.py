@@ -2,8 +2,9 @@
 
 import asyncio
 import base64
+import hashlib
 import hmac
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import runpy
 import shlex
 import subprocess
@@ -16,6 +17,10 @@ from legatuslib import private_progress
 from legatuslib.codex import CodexSession
 from legatuslib.events import Summary, normalize
 from legatuslib.session import Session
+
+
+POSIX_FIXTURE_HOME = PurePosixPath("/home", "fixture-user")
+WINDOWS_FIXTURE_HOME = PureWindowsPath("C:/", "Users", "fixture-user")
 
 
 def update(summary, kind, ident='call', *, completed=False, **fields):
@@ -44,6 +49,212 @@ class PrivateProgress(unittest.TestCase):
         update(self.s, 'execute', rawInput={'command': command})
         self.assertEqual(self.rows()[0]['text'], 'git status --short')
         self.assertEqual(self.rows()[0]['tag'], 'git')
+
+  def test_codex_windows_power_shell_unquotes_the_whole_script_then_scrubs(self):
+    script = f"""$path = '{WINDOWS_FIXTURE_HOME / "two words.ps1"}'
+Get-Content -LiteralPath $path
+curl.exe --token 'FixtureDecodedToken125' https://example.test/read"""
+    command = 'powershell.exe -NoProfile -Command ' + shlex.quote(script)
+    self.assertIn("""'"'"'""", command)
+    codex = CodexSession(Path.cwd(), self.s.consume, work_steps=lambda: self.s.steps)
+    codex.thought = None
+    codex.item(False, {'id': 'win', 'type': 'commandExecution', 'command': command})
+    for tagged in (True, False):
+      row = self.s.steps.packet(tagged=tagged)['bullets'][0]
+      self.assertEqual(row['summary'], 'Ran an inline PowerShell script (3 lines)')
+      self.assertIn(script.splitlines()[0], row['full_text'])
+      self.assertNotIn("""'"'"'""", str(row))
+      self.assertNotIn('FixtureDecodedToken125', str(row))
+    detail, _ = private_progress.command(
+      {'CommandLine': "pwsh -Command 'word one' 'word two'"}, self.s.steps.filter)
+    self.assertEqual(detail, "'word one' 'word two'")
+    # The native app-server probe used this command against a synthetic file.
+    native_script = "Get-Content -LiteralPath 'path fixture.txt'"
+    codex.item(False, {'id': 'native-win', 'type': 'commandExecution',
+                       'command': f'powershell.exe -NoProfile -Command "{native_script}"'})
+    self.assertEqual(self.rows()[-1]['text'], native_script)
+
+  def test_case_insensitive_agy_image_path_and_coarse_action(self):
+    filename = 'Panel 1.PNG'
+    path = str(WINDOWS_FIXTURE_HOME / 'review' / filename)
+    for audience in ('private', 'coarse'):
+      with self.subTest(audience=audience):
+        summary = Summary(audience=audience)
+        args = {'Path': path}
+        update(summary, 'read', title='File ...', rawInput=args)
+        for done in (False, True):
+          if done:
+            update(summary, 'read', completed=True)
+          row = summary.steps.packet()['bullets'][0]
+          self.assertNotIn('File ...', str(row))
+          if audience == 'private':
+            self.assertEqual(row['text'], ('Inspected' if done else 'Inspecting') + ' image ' + filename)
+            self.assertEqual(row['full_text'], path)
+          else:
+            self.assertEqual(row['text'], 'Read a file')
+            self.assertNotIn(filename, str(row))
+
+  def test_chat_paths_preserve_spelling_while_redacting_private_values(self):
+    paths = (
+      str(POSIX_FIXTURE_HOME / 'screens' / 'two words.png'),
+      str(WINDOWS_FIXTURE_HOME / 'screens' / 'two words.png'),
+      r'\\fixture-host.local\share\fixture-user\file.png',
+      'smb://fixture-host.local/share/fixture-user/some%20file.png',
+      'smb://[2001:db8::15]:445/share/case.PNG',
+      (POSIX_FIXTURE_HOME / 'screens' / 'file.png').as_uri(),
+      '~/fixture-user/readme.md',
+    )
+    token = 'FixturePathToken125'
+    tag = 'FixtureHiddenHeaderTag432'
+    url_secret = 'FixtureUrlPass123'
+    with patch('legatuslib.events._local_identities',
+               return_value={'fixture-user', 'fixture-host.local'}):
+      for audience, guest in (('private', False), ('coarse', False), ('coarse', True)):
+        with self.subTest(audience=audience, guest=guest):
+          summary = Summary(audience=audience, guest=guest)
+          summary.text.header_tag = tag
+          for n, path in enumerate(paths):
+            update(summary, 'read', str(n), rawInput={'PATH': path})
+          progress = summary.steps.packet()['bullets']
+          for path in paths:
+            if audience == 'private':
+              self.assertIn(path, str(progress).replace('\\\\', '\\'))
+            else:
+              self.assertNotIn(path, str(progress))
+          body = '\n'.join(f'Open "{path}".' for path in paths)
+          body += ('\nTCP fixture-host.local on account fixture-user.\n'
+                   f'Bearer {token}\nOpen {POSIX_FIXTURE_HOME / token / "log.txt"}.\n'
+                   f'Open {POSIX_FIXTURE_HOME / tag / "log.txt"}.\n'
+                   f'smb://alias:{url_secret}@fixture-host.local/share/log.txt\n'
+                   'powershell -EncodedCommand FixtureEncodedBlob125')
+          summary.consume({'kind': 'message.final', 'text': body})
+          summary.consume({'kind': 'turn.finished'})
+          for path in paths:
+            self.assertIn(path, summary.reply)
+          for secret in (token, tag, url_secret, 'FixtureEncodedBlob125', 'alias:'):
+            self.assertNotIn(secret, summary.reply)
+          self.assertIn('TCP <redacted> on account <redacted>.', summary.reply)
+          self.assertIn('smb://fixture-host.local/share/log.txt', summary.reply)
+
+  def test_file_target_titles_do_not_override_image_read_status(self):
+    filename = '1288.png'
+    posix_path = str(POSIX_FIXTURE_HOME / 'review captures' / filename)
+    windows_path = str(WINDOWS_FIXTURE_HOME / 'review captures' / filename)
+    cases = (
+      ('read', f'File {posix_path}', posix_path),
+      ('read', f'Read "{windows_path}"', windows_path),
+      ('read', f'File {filename}', posix_path),
+      ('edit', f'Edit {posix_path}', posix_path),
+      ('delete', f'Delete {filename}', windows_path),
+      ('move', f'Moving {windows_path}', windows_path),
+    )
+    for kind, title, path in cases:
+      with self.subTest(kind=kind, title=title):
+        summary = Summary(audience='private', tagged=True)
+        packet = {'sessionUpdate': 'tool_call', 'toolCallId': 'image', 'kind': kind,
+                  'title': title, 'rawInput': {'Path': path}}
+        start, = normalize(packet, Path.cwd(), steps=summary.steps)
+        self.assertFalse(start.get('intent'))
+        self.assertEqual(start['detail'], path)
+        summary.consume(start)
+        if kind == 'read':
+          row, = summary.steps.packet()['bullets']
+          self.assertEqual(row['text'], f'Inspecting image {filename}')
+          self.assertNotIn('summary', row)
+          self.assertEqual(row['full_text'], path)
+          update(summary, 'read', 'image', completed=True)
+          row, = summary.steps.packet()['bullets']
+          self.assertEqual(row['text'], f'Inspected image {filename}')
+          self.assertNotIn('summary', row)
+
+    update(self.s, 'read', title=f'File {posix_path}',
+           rawInput={'Path': posix_path, 'description': 'Compare against the prior review capture'})
+    self.assertEqual(self.rows()[0]['summary'], 'Compare against the prior review capture')
+
+  def test_intent_between_old_and_new_caps_is_not_clipped(self):
+    intent = 'Verify ' + 'x' * 193
+    update(self.s, 'execute', rawInput={'command': 'git status', 'description': intent})
+    self.assertEqual(self.rows()[0]['summary'], intent)
+
+  def test_final_reply_preserves_hashes_and_masks_explicit_credentials(self):
+    commit = hashlib.sha1(b'fixture commit').hexdigest()
+    tree = hashlib.sha1(b'fixture tree').hexdigest()
+    digest = hashlib.sha256(b'fixture bundle').hexdigest()
+    identifiers = f'commit {commit} and tree {tree}\nsha256:{digest}\nlive-fixture {commit}'
+    credentials = (
+      'ghp_' + 'FixtureGitHub123456789',
+      'lyra_' + 'fixture_' + 'SyntheticBoardKey1234',
+      'AK' + 'IA' + '0A1B2C3D4E5F6G7H',
+      'ey' + 'JmaXh0dXJlIjoxfQ.eyJzdWIiOiJ0ZXN0In0.fixtureSignature',
+    )
+    named = 'FixtureNamedSecret125'
+    learned = 'FixtureKnownSecret432'
+    private_progress.remember_arguments({'token': learned}, self.s.steps.filter)
+    body = f'{identifiers}\n{" ".join(credentials)}\nTOKEN={named}\nRepeat {learned}'
+    self.s.consume({'kind': 'message.final', 'text': body})
+    self.s.consume({'kind': 'turn.finished'})
+    self.assertEqual(self.s.reply, identifiers + '\n… … … …\nTOKEN=…\nRepeat …')
+
+  def test_final_reply_keeps_hashes_inferred_from_progress(self):
+    commit = hashlib.sha1(b'review commit').hexdigest()
+    tree = hashlib.sha1(b'review tree').hexdigest()
+    digest = hashlib.sha256(b'review bundle').hexdigest()
+    lookup = hashlib.sha1(b'web query').hexdigest()
+    secret = hashlib.sha1(b'review credential').hexdigest()
+    board_key = 'lyra_' + 'fixture_' + 'ReviewedBoardValue123'
+    purpose = self.s.steps.filter
+    command, _ = private_progress.command({'command': f'git checkout --detach {commit}'}, purpose)
+    self.assertEqual(command, 'git checkout --detach …')
+    self.assertEqual(private_progress.scrub(f'git diff {commit} {tree}', purpose), 'git diff … …')
+    self.assertEqual(
+      private_progress.scrub(f'Reviewing digest {digest}', purpose, summary=True), 'Reviewing digest …')
+    update(self.s, 'search', 'lookup', rawInput={'query': lookup})
+    self.assertNotIn(lookup, str(self.rows()))
+    self.assertEqual(private_progress.scrub(f'git show {secret}', purpose), 'git show …')
+    update(self.s, 'execute', 'credential', rawInput={'command': f'example --token={secret} {board_key}'})
+    identifiers = f'Pin {commit}, tree {tree}, sha256:{digest}\nLookup {lookup}'
+    self.s.consume({'kind': 'message.final', 'text': f'{identifiers}\nValues {secret} and {board_key}'})
+    self.s.consume({'kind': 'turn.finished'})
+    self.assertEqual(self.s.reply, identifiers + '\nValues … and …')
+
+  def test_opaque_progress_keeps_normal_replies_and_masks_explicit_secrets(self):
+    first = 'FixtureBeforeOpaque142'
+    later = 'FixtureAfterOpaque372'
+    url_secret = 'FixtureUrlAfterOpaque573'
+    assigned = 'FixtureAssignedOpaque482'
+    board_key = 'ghp_' + 'OpaqueProgressFixture123'
+    pem = ('-----BEGIN ' + 'PRIVATE KEY-----\n'
+           'FixturePemPayload984\n-----END ' + 'PRIVATE KEY-----')
+    for source in ('command', 'commentary'):
+      with self.subTest(source=source):
+        summary = Summary(audience='private')
+        purpose = summary.steps.filter
+        private_progress.command({'command': f'example --token={first}'}, purpose)
+        if source == 'command':
+          private_progress.command({'command': 'echo "the password is rotated monthly"'}, purpose)
+        else:
+          private_progress.scrub('Using bearer token for auth', purpose, summary=True)
+        self.assertTrue(purpose.opaque)
+        self.assertEqual(summary.clean_reply('The verification finished.'), 'The verification finished.')
+        self.assertEqual(private_progress.command({'command': f'export API_TOKEN={later}'}, purpose), ('', False))
+        private_progress.scrub(f'https://fixture:{url_secret}@example.test/report', purpose)
+        body = (f'Finished verification.\nValues {first}, {later}, {url_secret}, {board_key}\n'
+                f'export API_TOKEN={assigned}\nPEM {pem} removed.\n'
+                'Markers -----BEGIN and -----END removed.')
+        summary.consume({'kind': 'message.final', 'text': body})
+        summary.consume({'kind': 'turn.finished'})
+        self.assertEqual(summary.reply, 'Finished verification.\nValues …, …, …, …\n'
+                         'export API_TOKEN=…\nPEM … removed.\nMarkers … and … removed.')
+
+  def test_unterminated_pem_hides_payload_and_preserves_preceding_reply(self):
+    value = 'Verification ran.\n-----BEGIN ' + 'PRIVATE KEY-----\nFixturePemPayload817'
+    self.assertEqual(self.s.clean_reply(value), 'Verification ran.\n…')
+
+  def test_pem_payload_learned_in_progress_is_masked_without_markers(self):
+    payload = 'FixturePemLine18\nFixturePemLine19'
+    pem = '-----BEGIN ' + f'PRIVATE KEY-----\n{payload}\n-----END ' + 'PRIVATE KEY-----'
+    self.assertEqual(private_progress.scrub(pem, self.s.steps.filter), '')
+    self.assertEqual(self.s.clean_reply(f'Key checked.\n{payload}\nContinuing.'), 'Key checked.\n…\nContinuing.')
 
   def test_provider_tool_names_and_allowlisted_targets(self):
     codex = CodexSession(Path.cwd(), self.s.consume, work_steps=lambda: self.s.steps)
@@ -101,7 +312,7 @@ class PrivateProgress(unittest.TestCase):
           if audience == 'private':
             first_summary = rows[0]['summary']
             self.assertTrue(first_summary.startswith('Check the startup report'))
-            self.assertLessEqual(len(first_summary), 120)
+            self.assertLessEqual(len(first_summary), 240)
             self.assertTrue(first_summary.endswith('…'))
             for row in rows[1:]:
               self.assertNotIn('startup report', row.get('summary', ''))
@@ -109,7 +320,9 @@ class PrivateProgress(unittest.TestCase):
               self.assertNotIn('Follow through', row.get('summary', ''))
           else:
             self.assertTrue(all('summary' not in row and 'full_text' not in row for row in rows))
-          for marker in (secret, prose_secret, host, home.as_posix()):
+          if audience == 'private':
+            self.assertIn(home.as_posix(), first_summary)
+          for marker in (secret, prose_secret, host):
             self.assertNotIn(marker, str(rows))
 
   def test_codex_recorded_command_actions_only_use_scrubbed_fields(self):
@@ -120,10 +333,10 @@ class PrivateProgress(unittest.TestCase):
     secret = 'SearchQuerySecret411'
     host = 'search.lan'
     cases = [
-      ('read', 'echo read', {'path': outer, 'name': 'UntrustedName'}, 'Read <outside workspace>'),
-      ('listFiles', 'echo list', {'path': str(workspace)}, 'Listed files'),
+      ('read', 'echo read', {'path': outer, 'name': 'UntrustedName'}, f'Read {outer}'),
+      ('listFiles', 'echo list', {'path': str(workspace)}, f'Listed files in {workspace}'),
       ('search', 'echo search', {'query': f'query TOKEN={secret} on {host}', 'path': str(workspace)},
-       'Searched for query TOKEN=… on …'),
+       f'Searched for query TOKEN=… on … in {workspace}'),
     ]
     for kind, command, fields, expected in cases:
       codex.item(False, {'id': kind, 'type': 'commandExecution', 'command': command,
@@ -133,7 +346,7 @@ class PrivateProgress(unittest.TestCase):
       self.assertEqual(row['text'], command)
     for tagged in (True, False):
       packet = str(self.s.steps.packet(tagged=tagged))
-      for marker in (secret, host, outer, 'Untrusted'):
+      for marker in (secret, host, 'Untrusted'):
         self.assertNotIn(marker, packet)
 
   def test_private_intent_masks_prose_values_before_caching(self):
@@ -282,7 +495,7 @@ class PrivateProgress(unittest.TestCase):
             self.assertNotIn(secret, str(later))
             self.assertTrue(all('summary' not in row and 'full_text' not in row for row in later['bullets']))
 
-  def test_full_text_shortens_only_the_matching_home_prefix(self):
+  def test_full_text_preserves_home_prefix_and_separator_spelling(self):
     pairs = (
       ('/fixture/profile', '/fixture/profile', '/fixture/profile-old'),
       (r'X:\Fixture\Example Profile', 'x:/fixture/example profile', 'x:/fixture/example profile-old'),
@@ -294,17 +507,12 @@ class PrivateProgress(unittest.TestCase):
         update(self.s, 'execute', rawInput={'command': command})
         with patch.object(Path, 'home', return_value=home):
           row = self.rows()[0]
-        self.assertEqual(row['full_text'], f'echo "~/notes"\necho "{sibling}/notes"')
+        self.assertEqual(row['full_text'], command)
         self.assertIn(command_home, row['text'])
-        self.assertEqual(private_progress.shorten_home(command_home, home), '~')
         self.setUp()
         update(self.s, 'execute', rawInput={'command': f'echo "{command_home}/notes"'})
         with patch.object(Path, 'home', return_value=home):
           self.assertNotIn('full_text', self.rows()[0])
-
-    home = '/fixture/profile'
-    self.assertEqual(private_progress.shorten_home(f'PATH={home}/bin:{home}:{home}/.local/bin:/usr/bin', home),
-                     'PATH=~/bin:~:~/.local/bin:/usr/bin')
 
   def test_inline_script_summaries_use_only_language_counts_and_http_methods(self):
     secret = 'CurlHeaderSecret171'
@@ -772,7 +980,7 @@ class PrivateProgress(unittest.TestCase):
     self.assertEqual(by_text['SummaryMode — /code/static'].get('summary'), 'Search SummaryMode in static')
 
     # 3. Distinct intents do NOT merge in append_bullet, while identical intents still collapse with x2;
-    #    secrets inside intent/toolSummary are redacted immediately and retroactively; >120 chars clips with '…'.
+    #    secrets inside intent/toolSummary are redacted immediately and retroactively; >240 chars clips with '…'.
     self.setUp()
     self.s.text.header_tag = 'synthetic-summary-session-tag'
     update(self.s, 'execute', 'd1', completed=True, rawInput={
@@ -788,7 +996,7 @@ class PrivateProgress(unittest.TestCase):
     })
     update(self.s, 'execute', 'd4', rawInput={
       'command': 'git status',
-      'toolSummary': 'Check https://user:IntentUrlPW@api.example/v1 ' + self.s.text.header_tag + ' ' + 'w' * 120,
+      'toolSummary': 'Check https://user:IntentUrlPW@api.example/v1 ' + self.s.text.header_tag + ' ' + 'w' * 240,
     })
     update(self.s, 'execute', 'late_i', rawInput={
       'command': 'echo step', 'toolSummary': 'Verify LateIntentSecret99 token',
@@ -804,7 +1012,7 @@ class PrivateProgress(unittest.TestCase):
     self.assertEqual(rows2[0]['summary'], 'Intent Alpha')
     self.assertEqual(rows2[3]['text'], 'python3 -c "a" ×2')
     self.assertEqual(rows2[3]['summary'], 'Intent Beta')
-    self.assertLessEqual(len(rows2[4]['summary']), 120)
+    self.assertLessEqual(len(rows2[4]['summary']), 240)
     self.assertTrue(rows2[4]['summary'].endswith('…'))
     for secret in ('IntentUrlPW', 'LateIntentSecret99', self.s.text.header_tag):
       self.assertNotIn(secret, str(rows2))

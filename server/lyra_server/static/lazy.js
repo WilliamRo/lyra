@@ -8,7 +8,7 @@
   var VERSIONS = {
     "agent-memory.css": "e0fae078",
     "agent-memory.js": "fad955b9",
-    "app.css": "c5b48377",
+    "app.css": "bfeba6a5",
     "app.js": "8c16c971",
     "avatar.css": "dc1b801d",
     "avatar.js": "54edd38d",
@@ -26,8 +26,8 @@
     "hooks-admin.js": "d56ae6c6",
     "imgpop.css": "b7468ec4",
     "imgpop.js": "eaf35f7d",
-    "lifecycle.css": "09ee7b18",
-    "lifecycle.js": "7648e028",
+    "lifecycle.css": "bdd0d6ad",
+    "lifecycle.js": "1096abe9",
     "longpress.js": "342acc6b",
     "markdown.css": "6685266a",
     "markdown.js": "720332e4",
@@ -50,14 +50,14 @@
     "task-load.js": "d7cd7f05",
     "task-timeline.css": "9b68696e",
     "task-timeline.js": "21e2ccde",
-    "tooltip.js": "df057a5b",
+    "tooltip.js": "1edeaf7a",
     "vendor/katex/katex.min.css": "717bc9ae",
     "vendor/katex/katex.min.js": "e6bfe5de",
     "viewport-zoom.js": "d3b72242",
     "work-inspector.css": "acf72df7",
     "work-inspector.js": "1b6ad0ba",
-    "work-pop.css": "560ad55f",
-    "work-pop.js": "f4868ede",
+    "work-pop.css": "1c1c2d1f",
+    "work-pop.js": "3acc2af2",
     "worldmap.js": "50f87631"
   };
   /* LYRA_ASSET_VERSIONS_END */

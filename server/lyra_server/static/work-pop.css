@@ -23,7 +23,17 @@
 .work-pop::before { content: ""; position: absolute; inset: -8px; z-index: -1; }
 .work-pop-head, .work-pop-actions { display: flex; align-items: center; gap: .25rem; }
 .work-pop-head { justify-content: space-between; padding: .35rem .55rem; border-bottom: 1px solid var(--line); }
-.work-pop-title { font-size: .74rem; font-weight: 600; color: var(--muted); }
+.work-pop-title { flex: 1 1 auto; min-width: 0; font-size: .74rem; font-weight: 600; color: var(--muted); overflow-wrap: anywhere; }
+.work-pop-title.is-intent { font-size: .78rem; line-height: 1.4; font-weight: 550; color: var(--text); }
+/* Task #257: a grouped row's steps, one at a time. */
+.work-pop-steps { display: flex; align-items: center; gap: .3rem; padding: .2rem .55rem; border-bottom: 1px solid var(--line);
+  font-size: .74rem; color: var(--muted); }
+.work-pop-steps[hidden] { display: none; }
+.work-pop-count { min-width: 2.6em; text-align: center; font-variant-numeric: tabular-nums; font-weight: 600; color: var(--text); }
+.work-pop-tag { margin-left: .35rem; padding: 0 .35em; border-radius: 4px; font: 500 .7rem/1.5 var(--font-mono); background: var(--code); }
+.work-pop-tag:empty { display: none; }
+.work-pop-state.is-bad { color: var(--bad); font-weight: 600; }
+.work-pop-btn[aria-disabled="true"] { opacity: .35; cursor: default; }
 .work-pop-btn { display: inline-flex; align-items: center; justify-content: center;
   width: 28px; height: 28px; min-height: 0; padding: 0; border: 0; border-radius: 6px;
   color: var(--muted); background: transparent; }
@@ -32,9 +42,6 @@
 }
 .work-pop-btn:active { box-shadow: inset 0 0 0 1px currentColor; }
 .work-pop-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
-.work-pop-pin[aria-pressed="true"] { color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 14%, transparent); }
-.work-pop-pin[aria-pressed="true"] svg { fill: color-mix(in srgb, currentColor 22%, transparent); }
 .work-pop-copy.is-copied { color: var(--ok); }
 @media (pointer: coarse) {
   .work-pop-actions { gap: 16px; padding: 0 7px; }

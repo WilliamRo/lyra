@@ -107,14 +107,20 @@
     tip.style.setProperty('--arrow-y', clamp(cy - y, 10, h - 10) + 'px');
     tip.dataset.side = side;
   }
+  // data-tip-clip: only while the text is clipped, and never over a row whose popover is open (Task #257).
+  function unclipped(el) {
+    return el.hasAttribute('data-tip-clip') && (!!el.closest('.is-pop-open') ||
+      (el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1));
+  }
   function blocked() {
-    return !anchor?.isConnected || !anchor.dataset.tip || !anchor.getClientRects().length ||
-      noHover.matches || Array.from(doc.querySelectorAll(overlays)).some(el => el.getClientRects().length && !el.contains(anchor));
+    return !anchor?.isConnected || !anchor.dataset.tip || !anchor.getClientRects().length || noHover.matches ||
+      unclipped(anchor) || Array.from(doc.querySelectorAll(overlays)).some(el => el.getClientRects().length && !el.contains(anchor));
   }
   function show() {
     if (blocked()) { hide(); return; }
     const label = anchor.dataset.tip.trim();
     tip.classList.toggle('full-hint', anchor.hasAttribute('data-tip-full'));
+    tip.classList.toggle('clip-hint', anchor.hasAttribute('data-tip-clip'));
     tip.classList.toggle('hash-hint', anchor.matches('.md-hash'));
     tip.classList.toggle('ref-hint', anchor.matches('.md-msg-ref'));
     const shortcut = anchor.getAttribute('aria-keyshortcuts') || '';

@@ -4,7 +4,7 @@ from http.client import HTTPResponse, IncompleteRead
 from io import BytesIO, StringIO
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import socket
 import stat
 import subprocess
@@ -1314,15 +1314,15 @@ class Loopback(Isolated, fixture.ServerCase):
         return attempts, replies, record
 
     def test_hookrepair_succeeds_without_echoing_rejected_text(self):
-        original = "ghp_" + "fixtureOnly" * 3
-        sent, replies, record = self.hook_exchange("no_chat_secrets", "hard_block", [original, "All done."])
+        original = f"Open {PurePosixPath('/home', 'fixture-user', 'notes.md')}."
+        sent, replies, record = self.hook_exchange("no_local_paths", "hard_block", [original, "All done."])
         self.assertEqual(sent, [(original, None), ("All done.", None)])
         self.assertEqual([m["body"] for m in replies], ["All done."])
         self.assertEqual(record["hook_repair_attempts"], 1)
 
     def test_hookblock_posts_safe_notice(self):
-        original = "ghp_" + "fixtureOnly" * 3
-        sent, replies, record = self.hook_exchange("no_chat_secrets", "hard_block", [original, original])
+        original = f"Open {PurePosixPath('/home', 'fixture-user', 'notes.md')}."
+        sent, replies, record = self.hook_exchange("no_local_paths", "hard_block", [original, original])
         self.assertEqual([flag for _, flag in sent], [None, None, None])
         self.assertEqual([m["body"] for m in replies], [sent[-1][0]])
         self.assertNotIn(original, sent[-1][0])
@@ -1341,8 +1341,8 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(record["hook_repair_attempts"], 0)
 
     def test_hookresume_repairs_after_board_outage_and_host_restart(self):
-        original = "ghp_" + "pendingFixture" * 3
-        sent, replies, record = self.hook_exchange("no_chat_secrets", "hard_block", [original, "Recovered."],
+        original = f"Open {PurePosixPath('/home', 'fixture-user', 'notes.md')}."
+        sent, replies, record = self.hook_exchange("no_local_paths", "hard_block", [original, "Recovered."],
                                                   initial_outage=True)
         self.assertEqual(sent, [(original, None), ("Recovered.", None)])
         self.assertEqual([m["body"] for m in replies], ["Recovered."])
@@ -1358,8 +1358,8 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(record["hook_repair_attempts"], 1)
 
     def test_hooksilent_repair_can_finish_without_a_reply(self):
-        original = "ghp_" + "fixtureOnly" * 3
-        sent, replies, record = self.hook_exchange("no_chat_secrets", "hard_block", [original, "<no-reply>"])
+        original = f"Open {PurePosixPath('/home', 'fixture-user', 'notes.md')}."
+        sent, replies, record = self.hook_exchange("no_local_paths", "hard_block", [original, "<no-reply>"])
         self.assertEqual((sent, replies, record["outcome"]), ([(original, None)], [], "no_reply"))
 
     def test_hookexempt_sentinel_skips_policy(self):
@@ -2292,20 +2292,19 @@ class Loopback(Isolated, fixture.ServerCase):
             replay = self.send("replay")
             got = self.claim(self.agent_client, wait=0)
             self.agent_client.call("POST", f"/api/v1/deliveries/{got['lease_id']}/delivered", {})
-            store.ledger_set(self.h, replay["id"], state="reply_pending", reply=f"Recovered {outside}.")
+            store.ledger_set(self.h, replay["id"], state="reply_pending",
+                             reply=f"Recovered {outside}.\nBearer FixtureReplaySecret176")
             self.cli("run", "--once")
-        self.assertEqual(self.answers(msg), ["Read inside.md and <outside workspace> as <redacted> on <redacted>.\n"
+        self.assertEqual(self.answers(msg), [f"Read {work_file} and {outside} as <redacted> on <redacted>.\n"
             "Stopped: this host's read-only setting doesn't allow running commands. "
             "Ask the host owner for more access, or ask again without that step."])
-        self.assertEqual(self.answers(replay), ["Recovered <outside workspace>."])
-        view = next(p for p in payloads if p.get("phase") == "working" and p.get("summary"))
-        self.assertEqual(view["summary"], "Working")
+        self.assertEqual(self.answers(replay), [f"Recovered {outside}.\nBearer …"])
         row = {"state":"done", "text":"Permission denied (read-only)"}
         if self.progress_bullet_tag:
             row["tag"] = "execute"
-        self.assertEqual(view["bullets"], [row])
+        self.assertTrue(any(p.get("phase") == "working" and row in p.get("bullets", []) for p in payloads))
         wire = str(payloads).casefold()
-        for secret in (str(self.root), "private-key", "synthetic-login", "imaginary-host", sensitive):
+        for secret in ("synthetic-login", "imaginary-host", sensitive, "FixtureReplaySecret176"):
             self.assertNotIn(secret.casefold(), wire)
 
     def test_clean_start_clears_previous_agent_error(self):
@@ -3890,7 +3889,8 @@ class Loopback(Isolated, fixture.ServerCase):
         mid = msg["id"]
         key = f"legatus-{self.h}-{mid}"
         lease = self.claim(self.agent_client, wait=0)["lease_id"]
-        legacy = f"Read {self.workspace / 'inside.txt'}."
+        path = self.workspace / "inside.txt"
+        legacy = f"Read {path}.\nBearer FixtureLegacySecret215"
         st, result = self.agent_client.call("POST", f"/api/v1/messages/{mid}/reply",
                                             {"body": legacy, "client_msg_id": key})
         self.assertEqual(st, 200, result)
@@ -3902,13 +3902,56 @@ class Loopback(Isolated, fixture.ServerCase):
             self.cli("run", "--once")
             self.cli("run", "--once")
         replay.assert_called_once()
-        self.assertEqual(replay.call_args.args[2], "Read inside.txt.")
+        self.assertEqual(replay.call_args.args[2], f"Read {path}.\nBearer …")
         self.assertEqual(replay.call_args.kwargs["client_msg_id"], key)
         self.assertEqual(self.answers(msg), [legacy])
         self.assertEqual(self.app.message_view(mid)["state"], "delivered")
         self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
         self.assertIsNone(store.read_json(self.state / "sessions" / self.h / "status.json")["last_error"])
         self.assertEqual(self.prompt_count(), 0)
+
+    def test_guest_task_reply_preserves_paths_with_coarse_progress(self):
+        self.definition["sessions"][0]["guest_policy"] = "read_only"
+        self.definition["providers"]["agy"]["enforces_read_permission"] = True
+        self.save_config()
+        project = self.owner_client.call("POST", "/api/v1/projects", {
+            "name": "Path fixture project", "member_ids": [self.pid]})[1]["project"]
+        task = self.owner_client.call("POST", f"/api/v1/projects/{project['id']}/tasks", {
+            "title": "Path fixture task", "assignee_ids": [self.pid]})[1]["task"]
+        code = self.owner_client.call("POST", "/api/v1/admin/guests/invites", {
+            "label": "Path fixture guest", "task_ids": [task["id"]]})[1]["code"]
+        guest = fixture.Client(self.base)
+        self.assertEqual(guest.call("POST", "/api/v1/auth/guest/signup", {
+            "code": code, "username": "path_fixture_guest", "password": fixture.PASSWORD})[0], 200)
+        conversation = f"/api/v1/conversations/{task['conversation_id']}/messages"
+        status, data = guest.call("POST", conversation, {"body": f"@{self.h} check the screenshot"})
+        self.assertEqual(status, 200, data)
+        path = str(PurePosixPath("/home", "fixture-user", "report.png"))
+        secret = "FixtureGuestPathSecret201"
+        self.fake([{"update": {"sessionUpdate": "tool_call", "toolCallId": "image", "kind": "read",
+                               "title": "File ...", "status": "completed", "rawInput": {"Path": path}}},
+                   {"update": {"sessionUpdate": "agent_message_chunk",
+                               "content": {"type": "text", "text": f"Open {path}.\nBearer {secret}"}}}])
+        progress = []
+        original = fixture.web.Ctx.body
+
+        def spy(ctx, *args):
+            payload = original(ctx, *args)
+            if ctx.h.path.endswith("/progress") and payload.get("phase") == "working":
+                progress.append(payload)
+            return payload
+
+        with patch.object(fixture.web.Ctx, "body", spy):
+            self.cli("run", "--once")
+        page = guest.call("GET", conversation)[1]
+        replies = [msg["body"] for msg in page["messages"]
+                   if (msg.get("reply_to") or {}).get("id") == data["message"]["id"]]
+        self.assertEqual(replies, [f"Open {path}.\nBearer …"])
+        self.assertTrue(progress)
+        seen = [{"summary": payload.get("summary"), "bullets": payload.get("bullets")} for payload in progress]
+        self.assertIn("Read a file", str(seen))
+        self.assertNotIn(path, str(seen))
+        self.assertNotIn(secret, str(progress))
 
     def test_oneshot_reports_permanent_failure_and_persistent_worker_continues(self):
         first = self.send("one-shot failure")

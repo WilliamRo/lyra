@@ -1,4 +1,4 @@
-// Full-command preview, pin and copy.
+// Full-command popover: click to open, copy, step through grouped commands.
 (function (root) {
   'use strict';
 
@@ -40,10 +40,11 @@
   }
 
   var icons = {
-    pin: 'M9 4h6l-1 5 3 3H7l3-3-1-5zM12 15v5',
     copy: 'M9 9h10.5v10.5H9zM5 15V4.5h10.5',
     check: 'M5 12.5l4.5 4.5L19 7.5',
     close: 'M5 5l14 14M19 5L5 19',
+    prev: 'M15 5l-7 7 7 7',
+    next: 'M9 5l7 7-7 7',
   };
 
   function labelButton(button, label) {
@@ -79,11 +80,78 @@
     s.copyPath.setAttribute('d', copied ? icons.check : icons.copy);
   }
 
-  function setPin(s, v) {
-    s.pinOn = !!v;
-    s.p.setAttribute('data-pinned', s.pinOn ? 'true' : 'false');
-    s.pin.setAttribute('aria-pressed', s.pinOn ? 'true' : 'false');
-    s.pin.title = s.pinOn ? 'Unpin' : 'Pin';
+  // A grouped Summary row pages through its steps (Task #257). A step without a command shows its row text.
+  function stepView(m, steps, k) {
+    var e = steps ? steps[k] : null;
+    return e ? { ft: e.ft || e.txt || '', tag: e.tag || '', plain: !e.ft } : { ft: m.ft, tag: m.tag, plain: false };
+  }
+
+  function renderBar(s) {
+    var steps = s.steps;
+    s.bar.hidden = !steps;
+    if (!steps) return;
+    var e = steps[s.k], runs = 0;
+    steps.forEach(function (x) { runs += x.n || 1; });
+    s.count.textContent = (s.k + 1) + ' / ' + steps.length + (runs !== steps.length ? ' \u00b7 ' + runs + ' runs' : '');
+    s.stag.textContent = (e.tag || '') + (e.n > 1 ? ' \u00d7' + e.n : '');
+    s.sst.textContent = e.failed ? 'failed' : e.st === 'active' ? 'running' : e.st === 'pending' ? 'pending' : 'done';
+    s.sst.classList.toggle('is-bad', !!e.failed);
+    s.prev.setAttribute('aria-disabled', s.k <= 0 ? 'true' : 'false');
+    s.next.setAttribute('aria-disabled', s.k >= steps.length - 1 ? 'true' : 'false');
+  }
+
+  function show(s, m, steps, k, force) {
+    var v = stepView(m, steps, k);
+    s.steps = steps;
+    s.k = steps ? k : -1;
+    s.m = m;
+    s.title.textContent = m.title || 'Full command';
+    s.title.classList.toggle('is-intent', !!m.title);
+    renderBar(s);
+    var changed = !!force || v.ft !== s.ft || v.tag !== s.tag || v.plain !== s.plain;
+    if (changed) {
+      s.gen += 1;
+      if (v.plain) s.pre.textContent = v.ft;
+      else paint(s.pre, v.ft, v.tag);
+      clearTimeout(s.ct);
+      setCopied(s, false);
+    }
+    s.ft = v.ft;
+    s.tag = v.tag;
+    s.plain = v.plain;
+    return changed;
+  }
+
+  // Keep the step the reader is on while a live update adds, finishes or redacts steps.
+  function pickStep(m, ref) {
+    var steps = m.steps && m.steps.length > 1 ? m.steps : null;
+    if (!steps) return -1;
+    var want = ref.kft || ref.ft, k = typeof ref.k === 'number' ? ref.k : -1;
+    var at = function (j) { return steps[j] ? steps[j].ft || steps[j].txt : null; };
+    if (k >= 0 && at(k) === want) return k;
+    for (var j = 0; j < steps.length; j++) if (at(j) === want) return j;
+    if (k >= 0 && steps[k] && steps[k].ft && isRedactedUpdate(want, steps[k].ft)) return k;
+    if (k >= 0) return Math.min(k, steps.length - 1);
+    return typeof m.sel === 'number' ? m.sel : steps.length - 1;
+  }
+
+  function refOf(s, scopeEl, row, m) {
+    var r = snapOf(scopeEl, row, m);
+    r.grp = !!s.steps;
+    r.k = s.k;
+    r.kft = s.steps ? s.ft : '';
+    // Across a Summary/Detail switch the popover follows the command on screen, not the group's default.
+    if (s.steps && !s.plain) { r.ft = s.ft; r.tag = s.tag; }
+    return r;
+  }
+
+  function step(s, dir) {
+    if (!s.open || !s.steps) return;
+    var k = Math.max(0, Math.min(s.steps.length - 1, s.k + dir));
+    if (k === s.k) return;
+    if (show(s, s.m, s.steps, k, false)) s.pre.scrollTop = 0;
+    s.ref = refOf(s, s.scope, s.a, s.m);
+    placePop(s);
   }
 
   function setExp(el, v) {
@@ -121,10 +189,8 @@
 
   function closePop(s, refocus) {
     if (!s) return;
-    clearTimeout(s.peekTimer);
-    clearTimeout(s.ht);
     clearTimeout(s.ct);
-    s.ht = s.ct = null;
+    s.ct = null;
     var prev = s.a;
     var foc = !!(refocus && prev && prev.isConnected && typeof prev.focus === 'function');
     setExp(prev, false);
@@ -134,12 +200,15 @@
       s.doc.body.appendChild(s.p);
       s.host = s.doc.body;
     }
-    s.inside = false;
     s.open = false;
-    setPin(s, false);
     s.gen += 1;
-    s.a = s.scope = s.ref = null;
-    s.ft = s.pre.textContent = '';
+    s.a = s.scope = s.ref = s.m = s.steps = null;
+    s.k = -1;
+    s.plain = false;
+    s.ft = s.tag = s.pre.textContent = '';
+    s.bar.hidden = true;
+    s.title.textContent = 'Full command';
+    s.title.classList.remove('is-intent');
     setCopied(s, false);
     if (foc) prev.focus({ preventScroll: true });
   }
@@ -247,6 +316,17 @@
   function matchRow(scopeEl, target) {
     if (!scopeEl || !target || typeof scopeEl.querySelectorAll !== 'function') return null;
     var rows = scopeEl.querySelectorAll('.has-full');
+    // A grouped Summary row keeps its popover while steps join it, finish or fail (Task #257).
+    if (target.sm && target.mode === 's') {
+      var grp = null;
+      for (var g = 0; g < rows.length; g++) {
+        var gm = metaOf(rows[g]);
+        if (!gm || gm.mode !== 's' || gm.sm !== target.sm || !(target.grp || gm.steps)) continue;
+        if (gm.idx === target.idx) return rows[g];
+        grp = grp || rows[g];
+      }
+      if (grp) return grp;
+    }
     var exact = null, shifted = null, inPlace = null, modeToggle = null;
     var other = Array.isArray(target.otherFts) ? target.otherFts : [];
     for (var i = 0; i < rows.length; i++) {
@@ -268,7 +348,15 @@
         if (!ambig) inPlace = rows[i];
       }
     }
-    return exact || shifted || inPlace || modeToggle;
+    var hit = exact || shifted || inPlace || modeToggle;
+    if (hit || !target.ft || target.mode !== 'd') return hit;
+    // From Detail into Summary: the grouped row of the same intent that now holds the same command.
+    var want = String(target.sm || '').replace(/\s+/g, ' ').trim();
+    for (var h = 0; h < rows.length; h++) {
+      var hm = metaOf(rows[h]);
+      if (hm && hm.steps && (!want || want === hm.sm) && hm.steps.some(function (st) { return st.ft === target.ft; })) return rows[h];
+    }
+    return null;
   }
 
   function snapOf(scopeEl, row, m) {
@@ -280,24 +368,57 @@
     };
   }
 
+  // PowerShell approved verbs, so a hyphenated word such as git-lfs stays out of PowerShell.
+  var PS_VERBS = '(?:Add|Clear|Compare|ConvertFrom|ConvertTo|Copy|Disable|Enable|Expand|Export|Find|Format|Get|Import|' +
+    'Invoke|Join|Measure|Move|New|Out|Read|Register|Remove|Rename|Resolve|Restart|Select|Set|Sort|Split|Start|Stop|' +
+    'Test|Update|Wait|Where|ForEach|Write)-[A-Za-z][A-Za-z0-9]*';
+  var PS_CMDLET = new RegExp('^' + PS_VERBS + '$', 'i');
+  var PS_HEAD = new RegExp('^(?:(?:pwsh|powershell)(?:\\.exe)?\\b|\\$env:|' + PS_VERBS + '\\b)', 'i');
+  var PS_LINE = new RegExp('^\\s*(?:\\$[A-Za-z_][\\w:]*\\s*[+-]?=|' + PS_VERBS + '\\b|(?:try|finally)\\s*\\{|\\}?\\s*catch\\b|' +
+    'param\\s*\\()|\\$(?:env:|LASTEXITCODE\\b|PSScriptRoot\\b|_[.\\s)}])|\\|\\s*(?:Where|ForEach|Select)-Object\\b|' +
+    '\\s-ErrorAction\\s', 'i');
+  var PS_OP = /^-[ic]?(?:eq|ne|gt|ge|lt|le|like|notlike|match|notmatch|contains|notcontains|in|notin|replace|split|join|and|or|not|xor|is|isnot|as|f)$/i;
+  var PY_LINE = /^\s*(?:import \w|from [\w.]+ import\b|def \w+\(|class \w+[:(]|if __name__ ==|[a-z_]\w* = [^=])/;
+  var SHELL_LINE = /^\s*(?:[A-Za-z_]\w*=\S|set -[euxo]|(?:cd|source|\.|export) \S|if \[|for \w+ in\b)|\$\(|&&/;
+
   function language(text, tag) {
-    var head = text.trimStart();
+    // Leading blank and comment lines carry no signal. A first-line #! still names the interpreter.
+    var lines = text.split('\n', 48), at = 0, bang = '';
+    for (; at < lines.length; at++) {
+      var ln = lines[at].trim();
+      if (!at && ln.indexOf('#!') === 0) { bang = ln; continue; }
+      if (ln.indexOf('<#') === 0) {
+        while (at < lines.length && lines[at].indexOf('#>') < 0) at++;
+        continue;
+      }
+      if (ln && ln.charAt(0) !== '#') break;
+    }
+    if (bang) {
+      var by = /python/.test(bang) ? 'python' : /\b(?:node|deno|bun)\b/.test(bang) ? 'js' :
+        /\b(?:pwsh|powershell)\b/.test(bang) ? 'ps' : /\b(?:ba|z|da)?sh\b/.test(bang) ? 'shell' : '';
+      if (by) return by;
+    }
+    var rest = lines.slice(at), head = rest.join('\n').trimStart();
     if (/^(?:diff --git |--- |\+\+\+ |@@|\*\*\* Begin Patch)/.test(head)) return 'diff';
     if (/^(?:\{\s*(?:"|\}|$)|\[\s*(?:["\[\]{}0-9-]|true|false|null|$))/.test(head)) return 'json';
     if (/^(?:SELECT|WITH|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|EXPLAIN|BEGIN|PRAGMA)\b/i.test(head)) return 'sql';
     if (/^(?:(?:const|let|var|function|interface|type|async function)\b|export (?:default|const|function)\b|import\s*(?:[{*]|\w+\s+from\s+)|console\.)/.test(head)) return 'js';
     if (/^(?:(?:from|def|async def|import)\s+|class\s+\w+\s*[:(]|print\s*\(|#![^\n]*python)/.test(head)) return 'python';
-    if (/^(?:(?:pwsh|powershell)(?:\.exe)?\b|\$env:|[A-Za-z]+-[A-Za-z]+\b)/i.test(head) ||
-        /^(?:pwsh|powershell)(?:\.exe)?$/i.test(tag)) return 'ps';
+    // Scripts often open with an assignment such as $cli = Join-Path …, so look past the first token.
+    var probe = rest.slice(0, 8);
+    var any = function (re) { return probe.some(function (l) { return re.test(l); }); };
+    if (PS_HEAD.test(head) || /^(?:pwsh|powershell)(?:\.exe)?$/i.test(tag) || any(PS_LINE)) return 'ps';
     if (/^(?:execute|bash|sh|zsh|shell|terminal|cmd|run_command|command)$/i.test(tag) ||
         /^(?:git|rg|grep|sed|cat|echo|export|curl|python[0-9.]*|node|bash|sh|zsh|psql|npm|npx|pytest|go|cargo|make|docker|ls)\b/.test(head) ||
         (/^[\w.-]+$/.test(tag) && head.split(/[\s;]/, 1)[0] === tag)) return 'shell';
+    if (any(PY_LINE)) return 'python';
+    if (any(SHELL_LINE)) return 'shell';
     return 'plain';
   }
 
   var keywords = {
     shell: /^(?:if|then|else|elif|fi|do|done|for|in|while|case|esac|export|local|function|return)$/,
-    ps: /^(?:if|else|elseif|foreach|in|while|function|param|return|try|catch|throw|true|false|null)$/i,
+    ps: /^(?:if|else|elseif|foreach|in|while|for|do|until|switch|break|continue|function|filter|param|begin|process|end|return|exit|try|catch|finally|throw|trap|true|false|null)$/i,
     python: /^(?:import|from|as|def|class|async|await|return|yield|for|in|if|elif|else|while|with|try|except|finally|raise|lambda|pass|and|or|not|None|True|False)$/,
     js: /^(?:import|export|from|default|const|let|var|function|class|interface|type|new|return|if|else|for|of|while|async|await|try|catch|throw|true|false|null|undefined)$/,
     sql: /^(?:SELECT|FROM|WHERE|WITH|AS|JOIN|ON|IN|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|ALTER|DROP|ORDER|BY|GROUP|LIMIT|AND|OR|IS|NOT|NULL|TRUE|FALSE|BEGIN|END|EXPLAIN|PRAGMA)$/i,
@@ -364,10 +485,11 @@
     var variable = /\$(?:\{[\w:.-]+\}|[\w:]+|[?#@!])/y;
     var flag = /--?[a-zA-Z][\w-]*/y;
     var here = /<<(-?)[ \t]*(?:(['"])([\w]+)\2|([\w]+))/y;
-    var program = '', atCommand = true, embedded = '', heredoc = null;
+    var psType = /\[[A-Za-z][\w.]*(?:\[\])?\]/y;
+    var program = '', atCommand = true, embedded = '', heredoc = null, assign = false;
     for (var i = 0; i < src.length;) {
       var start = i, c = src[i], kind = '', end, token;
-      here.lastIndex = variable.lastIndex = flag.lastIndex = number.lastIndex = word.lastIndex = i;
+      here.lastIndex = variable.lastIndex = flag.lastIndex = number.lastIndex = word.lastIndex = psType.lastIndex = i;
       if (lang === 'diff') {
         end = lineEnd(src, i);
         token = src.slice(i, end);
@@ -389,10 +511,17 @@
           if (i < src.length) { emit('str', src.slice(i, end)); i = end; }
           heredoc = null;
         }
-        atCommand = true; program = embedded = '';
+        atCommand = true; program = embedded = ''; assign = false;
         continue;
       } else if (/\s/.test(c)) {
         while (++i < src.length && src[i] !== '\n' && /\s/.test(src[i])) {}
+        assign = false;
+      } else if (lang === 'ps' && src.startsWith('<#', i)) {
+        end = src.indexOf('#>', i + 2);
+        i = end < 0 ? src.length : end + 2; kind = 'comment';
+      } else if (lang === 'ps' && c === '@' && (src[i + 1] === "'" || src[i + 1] === '"') && /^[ \t]*\r?\n/.test(src.slice(i + 2, i + 5))) {
+        end = src.indexOf('\n' + src[i + 1] + '@', i + 2);
+        i = end < 0 ? src.length : end + 3; kind = 'str';
       } else if ((c === '#' && (shell || lang === 'python')) ||
           (src.startsWith('//', i) && lang === 'js') || (src.startsWith('--', i) && lang === 'sql')) {
         i = lineEnd(src, i); kind = 'comment';
@@ -419,22 +548,30 @@
       } else if (shell && c === '$' && variable.test(src)) {
         i = variable.lastIndex; kind = 'var'; embedded = '';
       } else if (shell && c === '-' && flag.test(src)) {
-        i = flag.lastIndex; kind = 'flag';
+        i = flag.lastIndex; kind = lang === 'ps' && PS_OP.test(src.slice(start, i)) ? 'kw' : 'flag';
         embedded = inlineLanguage(program, src.slice(start, i));
+      } else if (lang === 'ps' && c === '[' && psType.test(src)) {
+        i = psType.lastIndex; kind = 'name'; embedded = '';
       } else if (/\d/.test(c) && number.test(src)) {
         i = number.lastIndex; kind = 'flag'; embedded = '';
       } else if ((token = word.exec(src))) {
         i = word.lastIndex; token = token[0];
-        if (keywords[lang].test(token)) kind = 'kw';
+        var keep = assign;
+        if (assign) assign = false;                  // the value of a VAR=value prefix
+        else if (keywords[lang].test(token)) kind = 'kw';
+        else if (lang === 'shell' && atCommand && src[i] === '=' && /^[A-Za-z_]\w*$/.test(token)) {
+          kind = 'var'; keep = assign = true;
+        } else if (lang === 'ps' && PS_CMDLET.test(token)) kind = 'name';
         else if (shell && atCommand) {
           program = token.toLowerCase().split('/').pop().replace(/\.exe$/, '');
           kind = 'name';
         } else if (src[i] === '(') kind = 'name';
-        atCommand = false; embedded = '';
+        if (!keep) atCommand = false;
+        embedded = '';
       } else {
         i++;
-        if (shell && /[|;&]/.test(c)) { atCommand = true; program = ''; }
-        if (c !== '=') embedded = '';
+        if ((shell && /[|;&]/.test(c)) || (lang === 'ps' && /[=({]/.test(c))) { atCommand = true; program = ''; }
+        if (c !== '=') { embedded = ''; assign = false; }
       }
       emit(kind, src.slice(start, i));
     }
@@ -473,12 +610,10 @@
     pre.textContent = ft;
   }
 
-  function openPop(s, row, pin) {
+  function openPop(s, row) {
     var m = metaOf(row);
     var d = s && s.doc;
     if (!m || !d || !d.body) return;
-    clearTimeout(s.ht);
-    s.ht = null;
     if (s.a && s.a !== row) setExp(s.a, false);
     var dlg = row.closest ? row.closest('dialog[open]') : null;
     var host = dlg || d.body;
@@ -497,20 +632,15 @@
       host.appendChild(s.p);
     }
     s.host = host;
-    if (!s.open || s.ft !== m.ft || s.ref.tag !== m.tag) {
-      s.gen += 1;
-      paint(s.pre, m.ft, m.tag);
-      s.pre.scrollTop = 0;
-      clearTimeout(s.ct);
-      setCopied(s, false);
-    }
+    var steps = m.steps && m.steps.length > 1 ? m.steps : null;
+    var k = !steps ? -1 : s.open && s.a === row && s.steps ? Math.min(s.k, steps.length - 1) :
+      (typeof m.sel === 'number' ? m.sel : steps.length - 1);
+    if (show(s, m, steps, k, !s.open)) s.pre.scrollTop = 0;
     s.a = row;
     s.scope = m.scope;
-    s.ft = m.ft;
-    s.ref = snapOf(m.scope, row, m);
+    s.ref = refOf(s, m.scope, row, m);
     s.open = true;
     setExp(row, true);
-    setPin(s, pin);
     s.p.hidden = false;
     natPop(s.p, true);
     placePop(s);
@@ -563,93 +693,50 @@
       }
       return old;
     }
-    var p = node(d, 'div', 'work-pop', null, { role: 'dialog', 'aria-label': 'Full command', 'data-pinned': 'false' });
+    var p = node(d, 'div', 'work-pop', null, { role: 'dialog', 'aria-label': 'Full command' });
     if (typeof p.showPopover === 'function') p.setAttribute('popover', 'manual');
     p.hidden = true;
-    var pin = iconButton(d, 'pin', 'Pin');
-    pin.setAttribute('aria-pressed', 'false');
     var copy = iconButton(d, 'copy', 'Copy');
     var cls = iconButton(d, 'close', 'Close');
     var act = node(d, 'div', 'work-pop-actions');
-    act.appendChild(pin);
     act.appendChild(copy);
     act.appendChild(cls);
     var head = node(d, 'div', 'work-pop-head');
-    head.appendChild(node(d, 'span', 'work-pop-title', 'Full command'));
+    var title = node(d, 'span', 'work-pop-title', 'Full command');
+    head.appendChild(title);
     head.appendChild(act);
+    var bar = node(d, 'div', 'work-pop-steps');
+    bar.hidden = true;
+    var prev = iconButton(d, 'prev', 'Previous step');
+    var next = iconButton(d, 'next', 'Next step');
+    var count = node(d, 'span', 'work-pop-count');
+    var stag = node(d, 'span', 'work-pop-tag');
+    var sst = node(d, 'span', 'work-pop-state');
+    [prev, count, next, stag, sst].forEach(function (n) { bar.appendChild(n); });
     var pre = node(d, 'pre', 'work-pop-body');
     p.appendChild(head);
+    p.appendChild(bar);
     p.appendChild(pre);
     var s = {
-      doc: d, p: p, host: null, pre: pre, pin: pin, copy: copy, copyPath: copy.querySelector('path'),
-      open: false, pinOn: false, a: null, scope: null, ref: null, ft: '', gen: 0,
-      ht: null, ct: null, esc: 0, peekTimer: null, inside: false,
+      doc: d, p: p, host: null, pre: pre, copy: copy, copyPath: copy.querySelector('path'),
+      title: title, bar: bar, prev: prev, next: next, count: count, stag: stag, sst: sst,
+      open: false, a: null, scope: null, ref: null, m: null, steps: null, k: -1,
+      ft: '', tag: '', plain: false, gen: 0, ct: null, esc: 0,
     };
     DOC_POPS.set(d, s);
+    // Click-only (Task #257): an open popover stays until Esc, Close, an outside press or its row again.
     var tog = function (row) {
-      if (s.open && s.pinOn && s.a === row) closePop(s, false);
-      else openPop(s, row, true);
+      if (s.open && s.a === row) closePop(s, false);
+      else openPop(s, row);
     };
     var win = d.defaultView || root;
-    var nav = win.navigator;
-    var mac = /Mac|iP(hone|ad|od)/i.test((nav.userAgentData && nav.userAgentData.platform) || nav.platform);
-    var modifier = mac ? 'Meta' : 'Alt';
-    var hovered = null, used = false, chord = false, released = false;
-    function modified(ev) {
-      return !ev.ctrlKey && !ev.shiftKey && (mac ? ev.metaKey && !ev.altKey : ev.altKey && !ev.metaKey) &&
-        !(ev.getModifierState && ev.getModifierState('AltGraph'));
-    }
-    function interacting() {
-      var sel = win.getSelection();
-      return s.inside || p.contains(d.activeElement) ||
-        (sel && !sel.isCollapsed && (p.contains(sel.anchorNode) || p.contains(sel.focusNode)));
-    }
-    function dismissPeek(force) {
-      clearTimeout(s.peekTimer);
-      if (s.open && !s.pinOn && (force || !interacting())) closePop(s, false);
-    }
-    function resetInput() {
-      hovered = null;
-      used = chord = false;
-      dismissPeek(true);
-    }
-    function preview() {
-      if (!hovered || !hovered.isConnected || !hovered.getClientRects().length || chord || s.pinOn) return;
-      released = false;
-      openPop(s, hovered, false);
-      used = true;
-    }
-    on(d, 'pointerover', function (ev) {
-      if (ev.pointerType !== 'mouse' && ev.pointerType !== 'pen') return;
-      s.inside = p.contains(ev.target);
-      if (s.inside) { clearTimeout(s.ht); return; }
-      hovered = fullHit(d, ev.target);
-      if (hovered && modified(ev) && !chord) preview();
-    });
-    on(d, 'pointerout focusout', function (ev) {
-      var to = ev.relatedTarget;
-      if (ev.type === 'pointerout') {
-        if (ev.pointerType !== 'mouse' && ev.pointerType !== 'pen') return;
-        hovered = fullHit(d, to);
-        s.inside = p.contains(to);
-        clearTimeout(s.peekTimer);
-      }
-      if (s.open && !s.pinOn && !s.inside && (released || !(s.a && s.a.contains(to)))) {
-        clearTimeout(s.ht);
-        s.ht = setTimeout(function () { dismissPeek(false); }, 180);
-      }
-    });
-    on(d, 'selectionchange', function () {
-      if ((released || !hovered) && !s.inside && !s.pinOn && s.open && !interacting()) dismissPeek(false);
-    });
-    on(d, 'wheel', function (ev) { if (modified(ev)) chord = true; dismissPeek(false); }, true);
-    on(pin, 'click', function (ev) { ev.stopPropagation(); if (s.open) setPin(s, !s.pinOn); });
     on(copy, 'click', function (ev) { ev.stopPropagation(); copyPop(s); });
     on(cls, 'click', function (ev) { ev.stopPropagation(); closePop(s, true); });
+    on(prev, 'click', function (ev) { ev.stopPropagation(); step(s, -1); });
+    on(next, 'click', function (ev) { ev.stopPropagation(); step(s, 1); });
     on(d, 'click', function (ev) {
       var row = fullHit(d, ev.target);
       if (!row || ((ev.metaKey || ev.ctrlKey || ev.shiftKey) && ev.target.closest('a'))) return;
-      var win = d.defaultView || root;
       var sel = win.getSelection ? win.getSelection() : null;
       if (sel && String(sel) && row.contains(sel.anchorNode)) return;
       ev.stopPropagation();
@@ -665,23 +752,14 @@
       closePop(s, true);
     }, true);
     on(d, 'keydown', function (ev) {
-      if (ev.key === modifier) {
-        if (!ev.repeat) {
-          chord = !modified(ev);
-          if (!chord && hovered && !s.pinOn) {
-            clearTimeout(s.peekTimer);
-            s.peekTimer = setTimeout(preview, 120);
-          }
-        }
+      if (ev.altKey || ev.metaKey || ev.ctrlKey) return;
+      if (s.open && s.steps && !ev.shiftKey && (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') &&
+          (p.contains(ev.target) || ev.target === s.a)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        step(s, ev.key === 'ArrowLeft' ? -1 : 1);
         return;
       }
-      if (ev.key !== 'Escape' && (ev.altKey || ev.metaKey || ev.ctrlKey)) {
-        chord = true;
-        used = false;
-        dismissPeek(false);
-        return;
-      }
-      clearTimeout(s.peekTimer);
       var row = fullHit(d, ev.target);
       if (row && (ev.key === 'Enter' || ev.key === ' ')) {
         ev.preventDefault();
@@ -689,18 +767,7 @@
         tog(row);
       }
     }, true);
-    on(d, 'keyup', function (ev) {
-      if (ev.key !== modifier) return;
-      if (!mac && used && !chord && !ev.ctrlKey) ev.preventDefault();
-      chord = used = false;
-      released = true;
-      dismissPeek(false);
-    }, true);
-    on(win, 'blur', resetInput);
-    on(d, 'visibilitychange', function () { if (d.hidden) resetInput(); });
     on(d, 'pointerdown', function (ev) {
-      clearTimeout(s.peekTimer);
-      if (ev.pointerType === 'touch') hovered = null;
       if (s.open && !p.contains(ev.target) && !fullHit(d, ev.target)) closePop(s, false);
     }, true);
     on(d, 'scroll', function (ev) {
@@ -712,41 +779,30 @@
     return s;
   }
 
-  function open(row, pinned) {
+  function open(row) {
     var doc = row && row.ownerDocument;
     var s = doc ? ensure(doc) : null;
-    if (s) openPop(s, row, pinned);
+    if (s) openPop(s, row);
   }
 
   function close(doc, refocus) {
     var s = doc && DOC_POPS ? DOC_POPS.get(doc) : null;
     if (!s) return;
-    clearTimeout(s.peekTimer);
     if (s.open || s.ft || s.pre.textContent) closePop(s, !!refocus);
   }
 
   function sync(scopeEl, opts) {
     var s = scopeEl && scopeEl.ownerDocument && DOC_POPS ? DOC_POPS.get(scopeEl.ownerDocument) : null;
-    if (!s) return;
-    if (opts && (opts.hidden || opts.forceClose)) clearTimeout(s.peekTimer);
-    if (!s.open || s.scope !== scopeEl) return;
+    if (!s || !s.open || s.scope !== scopeEl) return;
     var o = opts || {};
     if (o.forceClose || o.hidden) return closePop(s, false);
     var target = matchRow(scopeEl, s.ref);
     if (target) {
-      clearTimeout(s.ht);
-      s.ht = null;
       var tm = metaOf(target);
       if (s.a && s.a !== target) setExp(s.a, false);
       s.a = target;
-      if (tm.ft !== s.ft || tm.tag !== s.ref.tag) {
-        s.gen += 1;
-        s.ft = tm.ft;
-        paint(s.pre, tm.ft, tm.tag);
-        clearTimeout(s.ct);
-        setCopied(s, false);
-      }
-      s.ref = snapOf(scopeEl, target, tm);
+      show(s, tm, tm.steps && tm.steps.length > 1 ? tm.steps : null, pickStep(tm, s.ref), false);
+      s.ref = refOf(s, scopeEl, target, tm);
       setExp(target, true);
       placePop(s);
     } else {

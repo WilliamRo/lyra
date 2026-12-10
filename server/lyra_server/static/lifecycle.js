@@ -13,6 +13,9 @@
   var COARSE_TEXT_RE = /^(?:Ran a command|Read a file|Edited a file|Deleted a file|Moved a file|Used a tool|Searched files|Searched the web|Fetched a page|Plan|Thinking|Permission denied)(?: \(failed\))?(?: \u00d7[1-9][0-9]{0,5})?$/;
   var COUNT_SUFFIX_RE = / \u00d7([1-9][0-9]{0,5})$/;
   var FAILED_SUFFIX_RE = / \(failed\)$/;
+  var IMAGE_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|heic|avif|tiff?)$/i;
+  // Some providers title a step with its kind alone ("File ...", "Read …"). It names nothing (Task #257).
+  var PLACEHOLDER_RE = /^(?:file|read|image|view|edit|write|tool)(?:\s*(?:\.{3}|\u2026|<outside workspace>))?$/i;
   var WM = typeof WeakMap === 'function' ? WeakMap : null;
   var LIVE_STATE = WM && new WM(), FULL_META = WM && new WM(), POP_BOOT = WM && new WM();
 
@@ -25,7 +28,7 @@
   function cleanSummary(raw) {
     if (typeof raw !== 'string') return '';
     var s = raw.replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1f\x7f-\x9f]/g, '').replace(/\s+/g, ' ').trim();
-    return s ? clipTxt(s, 120) : '';
+    return s ? clipTxt(s, 240) : '';
   }
 
   function normalizeMode(mode) {
@@ -284,6 +287,15 @@
     return base.length > 64 ? base.slice(0, 63) + '\u2026' : base;
   }
 
+  function placeholder(s) { return PLACEHOLDER_RE.test(String(s || '').trim()); }
+
+  // The file a read step touched: its own text, or the first line of the full path only the Owner receives.
+  function readName(core, b) {
+    var name = basenameFromPath(core, false);
+    if (!name && b && typeof b.full_text === 'string') name = basenameFromPath(b.full_text.split('\n', 1)[0].trim(), false);
+    return name;
+  }
+
   function summarizeBullet(b) {
     var raw = String((b && b.text) || '').trim();
     var core = raw;
@@ -295,6 +307,7 @@
       if (FAILED_SUFFIX_RE.test(core)) { failed = true; core = core.slice(0, -9).trim(); }
     }
     var sm = b && cleanSummary(b.summary);
+    if (sm && placeholder(sm)) sm = '';
     var tag = b && b.tag;
     var text;
     if (/^Permission denied\b/i.test(core)) {
@@ -302,8 +315,9 @@
     } else if (sm) {
       text = sm;
     } else if (tag === 'read') {
-      var rb = basenameFromPath(core, false);
-      text = rb ? 'Read ' + rb : 'Read a file';
+      var rb = readName(core, b);
+      text = !rb ? 'Read a file' : !IMAGE_RE.test(rb) ? 'Read ' + rb :
+        ((b.status === 'active' ? 'Inspecting image ' : 'Inspected image ') + rb);
     } else if (tag === 'edit') {
       var eb = basenameFromPath(core, false);
       text = eb ? 'Edited ' + eb : 'Edited a file';
@@ -331,6 +345,8 @@
       text = 'Ran ' + tag;
     } else if (COARSE_TEXT_RE.test(core)) {
       text = core;
+    } else if (placeholder(core)) {
+      text = 'Read a file';
     } else if (core.indexOf(' \u2014 ') !== -1) {
       text = core.split(' \u2014 ')[0].trim() || core;
     } else {
@@ -364,6 +380,97 @@
     });
   }
 
+  // Summary rows (Task #257): consecutive steps with one label share a row, whatever their status or outcome.
+  // A row counts the runs it covers (a step reading ×3 is three runs) and keeps every step for the popover.
+  function groupBullets(bullets) {
+    if (!Array.isArray(bullets) || !bullets.length) return [];
+    var groups = [];
+    for (var i = 0; i < bullets.length; i++) {
+      var b = bullets[i], one = summarizeBullet(b);
+      var key = summarizeBullet(Object.assign({}, b, { status: 'done' })).text;
+      var g = groups[groups.length - 1];
+      if (!g || g.key !== key) groups.push(g = { key: key, b: b, steps: [] });
+      g.steps.push({ ft: one.full_text || '', txt: String(b.text || ''), tag: b.tag || '', st: one.status,
+                     n: one.count, failed: one.failed });
+    }
+    return groups.map(function (g) {
+      var runs = 0, failed = 0, active = -1;
+      g.steps.forEach(function (s, k) {
+        runs += s.n;
+        if (s.failed) failed += s.n;
+        if (s.st === 'active' && active < 0) active = k;
+      });
+      var status = active >= 0 ? 'active' : g.steps[g.steps.length - 1].st;
+      return { text: summarizeBullet(Object.assign({}, g.b, { status: status })).text, key: g.key, status: status,
+               runs: runs, failed: failed, steps: g.steps, sel: active >= 0 ? active : g.steps.length - 1 };
+    });
+  }
+
+  function chipText(g) {
+    var many = g.runs > 1 ? g.runs + ' steps' : '';
+    if (!g.failed) return many ? [many, ''] : null;
+    return [many ? many + ' \u00b7 ' : '', many ? g.failed + ' failed' : 'failed'];
+  }
+
+  function groupRow(doc, g, scope, idx) {
+    var single = g.steps.length === 1 ? g.steps[0] : null;
+    var li = node(doc, 'li', 'work-bullet is-' + g.status + (single && single.failed ? ' is-failed' : ''));
+    var mark = node(doc, 'span', 'work-mark');
+    mark.setAttribute('aria-hidden', 'true');
+    li.appendChild(mark);
+    // The balloon shows the whole label only while the 2-line clamp hides part of it.
+    li.appendChild(node(doc, 'span', 'work-text', g.text, { 'data-tip': g.text, 'data-tip-clip': '', 'data-tip-full': '' }));
+    var chip = chipText(g);
+    if (chip) {
+      var c = node(doc, 'span', 'work-steps', chip[0]);
+      if (chip[1]) c.appendChild(node(doc, 'span', 'is-bad', chip[1]));
+      li.appendChild(c);
+    }
+    var pick = g.steps[g.sel].ft ? g.sel : -1;
+    for (var k = g.steps.length - 1; pick < 0 && k >= 0; k--) if (g.steps[k].ft) pick = k;
+    if (pick >= 0) {
+      var many = g.steps.length > 1;
+      // Match on the status-free label: an image read turns "Inspecting" into "Inspected" as it finishes.
+      attachFullText(li, g.steps[pick].ft, scope, null, {
+        idx: idx, tag: g.steps[pick].tag, txt: g.text, sm: g.key, mode: 's', title: g.text,
+        steps: many ? g.steps : null, sel: many ? g.sel : null,
+      });
+    }
+    li.appendChild(node(doc, 'span', 'lc-sr', g.status === 'done' ? ' (done)' : g.status === 'active' ? ' (in progress)' : ' (pending)'));
+    return li;
+  }
+
+  // Detail rows that share an intent sit under it once, with the same 2-line clamp and clipped-only balloon.
+  function sharedIntent(bullets, i) {
+    var sm = cleanSummary(bullets[i] && bullets[i].summary);
+    if (!sm || placeholder(sm)) return '';
+    var near = [bullets[i - 1], bullets[i + 1]];
+    for (var n = 0; n < near.length; n++) if (near[n] && cleanSummary(near[n].summary) === sm) return sm;
+    return '';
+  }
+
+  function detailRow(doc, b, scope, idx) {
+    var core = String(b.text || '').replace(/(?:\s+\u00d7\d+|\s+\(failed\))+$/, '');
+    var failed = /\(failed\)(?:\s+\u00d7\d+)?$/.test(b.text || '');
+    var text = placeholder(core) ? summarizeBullet(b).text + (failed ? ' (failed)' : '') : b.text;
+    var li = node(doc, 'li', 'work-bullet is-' + b.status + (failed ? ' is-failed' : ''));
+    var mark = node(doc, 'span', 'work-mark');
+    mark.setAttribute('aria-hidden', 'true');
+    li.appendChild(mark);
+    if (b.tag) {
+      li.appendChild(node(doc, 'span', 'work-tag', b.tag));
+      li.appendChild(node(doc, 'span', 'lc-sr', ', '));
+    }
+    li.appendChild(node(doc, 'span', 'work-text', text));
+    if (b.full_text) {
+      var intent = cleanSummary(b.summary);
+      attachFullText(li, b.full_text, scope, null, { idx: idx, tag: b.tag || '', txt: b.text, sm: b.summary || '', mode: 'd',
+                                                    title: intent && !placeholder(intent) ? intent : '' });
+    }
+    li.appendChild(node(doc, 'span', 'lc-sr', b.status === 'done' ? ' (done)' : b.status === 'active' ? ' (in progress)' : ' (pending)'));
+    return li;
+  }
+
   function popReady(doc) {
     var st = doc && POP_BOOT ? POP_BOOT.get(doc) : null;
     return !!(root.LyraWorkPop && (st ? st.d : !(doc && doc.querySelector && doc.querySelector('link[data-lyra-lazy-pending][href*="work-pop"]'))));
@@ -385,7 +492,7 @@
         st.d = true;
         w.ensure(doc);
         var p = st.p; st.p = null;
-        if (p && p.r && p.r.isConnected && (!p.r.getClientRects || p.r.getClientRects().length)) w.open(p.r, true);
+        if (p && p.r && p.r.isConnected && (!p.r.getClientRects || p.r.getClientRects().length)) w.open(p.r);
       }, function () { st.l = false; });
     }
     if (!st) {
@@ -434,14 +541,15 @@
     li.tabIndex = 0;
     li.setAttribute('aria-haspopup', 'dialog');
     li.setAttribute('aria-expanded', 'false');
-    li.appendChild(node(doc, 'span', 'work-full-hint', 'Full', { 'aria-hidden': 'true', 'data-tip': 'Hold ' + (/Mac|iP(hone|ad|od)/i.test(root.navigator.userAgentData?.platform || root.navigator.platform) ? '⌘' : 'Alt') + ' and hover to preview · Click to pin' }));
+    li.appendChild(node(doc, 'span', 'work-full-hint', 'Full', { 'aria-hidden': 'true', 'data-tip': 'Show full command' }));
     if (FULL_META) {
       x = x || {};
       FULL_META.set(li, {
         ft: ft, scope: scopeEl || li.parentElement, key: key || ft,
         idx: typeof x.idx === 'number' ? x.idx : null,
         tag: x.tag ? String(x.tag) : '', txt: x.txt ? String(x.txt) : '',
-        sm: x.sm ? String(x.sm) : '', mode: x.mode ? String(x.mode) : '',
+        sm: x.sm ? String(x.sm) : '', mode: x.mode ? String(x.mode) : '', title: x.title ? String(x.title) : '',
+        steps: Array.isArray(x.steps) && x.steps.length > 1 ? x.steps : null, sel: typeof x.sel === 'number' ? x.sel : null,
       });
     }
   }
@@ -560,30 +668,28 @@
     }
     if (info.bullets.length && info.phase !== 'thinking') {
       var isSummary = !!(toggleable && mode === 'summary');
-      var shownBullets = isSummary ? summarizeBullets(info.bullets) : info.bullets;
+      var shown = isSummary ? groupBullets(info.bullets) : info.bullets;
       var card = node(doc, 'div', 'work-card');
-      var win = visibleWindow(shownBullets, ctx && ctx.maxBullets);
-      if (win.start > 0) card.appendChild(node(doc, 'div', 'work-more', win.start + ' earlier steps done'));
-      var ul = node(doc, 'ul', 'work-bullets');
-      shownBullets.slice(win.start, win.end).forEach(function (b, bi) {
-        var li = node(doc, 'li', 'work-bullet is-' + b.status);
-        var mark = node(doc, 'span', 'work-mark');
-        mark.setAttribute('aria-hidden', 'true');
-        li.appendChild(mark);
-        if (b.tag) {
-          li.appendChild(node(doc, 'span', 'work-tag', b.tag));
-          li.appendChild(node(doc, 'span', 'lc-sr', ', '));
+      var win = visibleWindow(shown, ctx && ctx.maxBullets);
+      var steps = function (rows) { return rows.reduce(function (n, r) { return n + (isSummary ? r.runs : 1); }, 0); };
+      if (win.start > 0) card.appendChild(node(doc, 'div', 'work-more', steps(shown.slice(0, win.start)) + ' earlier steps done'));
+      var ul = node(doc, 'ul', 'work-bullets'), sub = null, subIntent = '';
+      for (var bi = win.start; bi < win.end; bi++) {
+        if (isSummary) { ul.appendChild(groupRow(doc, shown[bi], el, bi)); continue; }
+        var intent = sharedIntent(shown, bi);
+        if (!intent) { sub = null; subIntent = ''; ul.appendChild(detailRow(doc, shown[bi], el, bi)); continue; }
+        if (!sub || intent !== subIntent) {
+          var group = node(doc, 'li', 'work-group');
+          group.appendChild(node(doc, 'div', 'work-intent', intent, { 'data-tip': intent, 'data-tip-clip': '', 'data-tip-full': '' }));
+          sub = node(doc, 'ul', 'work-sub');
+          group.appendChild(sub);
+          ul.appendChild(group);
+          subIntent = intent;
         }
-        li.appendChild(node(doc, 'span', 'work-text', b.text));
-        if (b.full_text) {
-          var smLabel = isSummary ? String(b.text || '').replace(/(?:\s+\u00d7\d+|\s+\(failed\))+$/g, '') : (b.summary || '');
-          attachFullText(li, b.full_text, el, null, { idx: win.start + bi, tag: b.tag || '', txt: b.text, sm: smLabel, mode: isSummary ? 's' : 'd' });
-        }
-        li.appendChild(node(doc, 'span', 'lc-sr', b.status === 'done' ? ' (done)' : b.status === 'active' ? ' (in progress)' : ' (pending)'));
-        ul.appendChild(li);
-      });
+        sub.appendChild(detailRow(doc, shown[bi], el, bi));
+      }
       card.appendChild(ul);
-      if (win.end < shownBullets.length) card.appendChild(node(doc, 'div', 'work-more', '+' + (shownBullets.length - win.end) + ' more'));
+      if (win.end < shown.length) card.appendChild(node(doc, 'div', 'work-more', '+' + steps(shown.slice(win.end)) + ' more'));
       el.appendChild(card);
     }
     syncPopovers(el, { hidden: false });
@@ -604,7 +710,7 @@
   }
 
   root.LyraLifecycle = {
-    version: '3.3.0',
+    version: '3.4.0',
     receipt: receipt,
     renderReceipt: renderReceipt,
     updateReceipt: updateReceipt,
@@ -617,6 +723,7 @@
     hasRichBullets: hasRichBullets,
     summarizeBullet: summarizeBullet,
     summarizeBullets: summarizeBullets,
+    groupBullets: groupBullets,
     replied: replied,
     cleanProgress: cleanProgress,
     getFullMeta: function (el) { return FULL_META && el ? FULL_META.get(el) || null : null; },

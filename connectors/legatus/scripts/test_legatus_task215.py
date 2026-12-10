@@ -1008,7 +1008,8 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
                 self.assertEqual(oa["bullets"][0]["tag"], "edit")
                 self.assertIn("edit", LOCAL_ACTIVITY_TAGS)
                 self.assertNotIn("tag", oa["bullets"][1])
-                self.assertNotIn(str(self.root), json.dumps(oa))
+                self.assertNotIn(str(self.root), oa["summary"])
+                self.assertEqual(oa["bullets"][0]["text"], "Edited <outside workspace>")
 
                 # 3. owner_activity.bullets supports redacted full_text with 2000/8000 caps & secret parity.
                 many_bullets = [

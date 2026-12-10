@@ -98,21 +98,27 @@ def private_domain(host, private):
 
 
 def query_credentials(text):
+  """Recognize credential shapes and explicit credential fields."""
   credentials = set(CREDENTIAL_SHAPE.findall(text))
   for pattern in (ASSIGNMENT, AUTHORIZATION, FLAG):
     for match in pattern.finditer(text):
       credentials.add(match[0])
       value = match[1].strip('\'"')
       credentials.add(value)
+  credentials.update(value.rstrip('.,:!?)]}') for value in tuple(credentials))
+  credentials.discard('')
+  return credentials
+
+
+def opaque_credentials(text):
+  inferred = set()
   for run in RUN.findall(text):
     if not (any(c.isdigit() for c in run) and any(c.isalpha() for c in run)):
       continue
     size = len(run)
     if sum(n / size * log2(size / n) for n in Counter(run).values()) >= 3.5:
-      credentials.add(run)
-  credentials.update(value.rstrip('.,:!?)]}') for value in tuple(credentials))
-  credentials.discard('')
-  return credentials
+      inferred.add(run)
+  return inferred
 
 
 @lru_cache(maxsize=1)

@@ -810,6 +810,141 @@ class Task215E2ETests(unittest.TestCase):
     c.wait_for("!document.querySelector('#work-body .wi-live-card')", timeout=8)
     self.assertEqual(c.console_problems(), [])
 
+  def test_intent_groups_step_bar_detail_header_and_image_reads_e2e(self):
+    """Task #257 at 1440 and 390, light and dark: one Summary row per shared intent with a step chip, a step bar
+    in the Full popover, a balloon only for a clipped intent, intent headers in Detail, and named image reads."""
+    bot = self.board.join('t257-e2e', 'GroupBot', 'qa-host', 'openai')
+    bot.call('POST', '/api/v1/checkin', {'instance_id': 'qa-t257-e2e', 'modes': ['queue', 'jump', 'steer'],
+                                         'capabilities': {'steer': True}, 'status': {'busy': False}})
+    intent1 = ("I'll check the screenshot helper first, then run the Windows smoke test and confirm the exit codes "
+               "before I report back.")
+    intent2 = "Now I'll rerun the board check with the fixed shots folder and compare the phone captures."
+    ps = ("$cli = Join-Path $PSScriptRoot 'tools\\board_check.py'\n"
+          "$py = (Get-Command python -ErrorAction SilentlyContinue).Source\n"
+          "if ($LASTEXITCODE -ne 0) {\n  Write-Host \"Board check failed: exit $LASTEXITCODE\"\n  exit 2\n}")
+    bullets = [
+      {'tag': 'pwsh', 'state': 'done', 'text': 'Get-Content .\\tools\\board_check.py -TotalCount 40', 'summary': intent1,
+       'full_text': 'Get-Content .\\tools\\board_check.py -TotalCount 40\n'},
+      {'tag': 'pwsh', 'state': 'done', 'text': 'Test-Path .\\shots\\phone-dark.png (failed)', 'summary': intent1},
+      {'tag': 'python', 'state': 'done', 'text': 'python tools\\board_check.py --phone --dark', 'summary': intent1,
+       'full_text': 'python tools\\board_check.py --phone --dark\n'},
+      {'tag': 'pwsh', 'state': 'done', 'text': ' '.join(ps.split())[:150] + '… (failed)', 'summary': intent1, 'full_text': ps},
+      {'tag': 'pwsh', 'state': 'done', 'text': 'Get-Content .\\shots\\run.log -Tail 20', 'summary': intent1,
+       'full_text': 'Get-Content .\\shots\\run.log -Tail 20\n'},
+      {'tag': 'read', 'state': 'done', 'text': 'File ...', 'full_text': '/srv/attachments/1288.png'},
+      {'tag': 'pwsh', 'state': 'done', 'text': 'Remove-Item .\\shots\\*.png', 'summary': intent2,
+       'full_text': 'Remove-Item .\\shots\\*.png -ErrorAction SilentlyContinue\n'},
+      {'tag': 'python', 'state': 'active', 'text': 'python tools\\board_check.py --baseline .\\baseline', 'summary': intent2,
+       'full_text': 'python tools\\board_check.py --phone --dark --baseline .\\baseline\n'},
+    ]
+    mid = self.board.owner.call('POST', '/api/v1/messages', {'to': bot.pid, 'body': 'Check the smoke test'})['message']['id']
+    claim = bot.call('POST', '/api/v1/deliveries/claim?wait=0')
+    bot.call('POST', f"/api/v1/deliveries/{claim['lease_id']}/delivered")
+    bot.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-t257-e2e', 'modes': ['queue', 'jump', 'steer'], 'capabilities': {'steer': True},
+      'active_message_id': mid, 'status': {'busy': True, 'activity': {'state': 'busy', 'turn_started_at': time.time() - 2}},
+    })
+    bot.call('PUT', f'/api/v1/messages/{mid}/progress', {'phase': 'working', 'summary': 'Working', 'bullets': bullets})
+    shots = os.environ.get('LYRA_QA_SHOTS')
+    live = f'[data-live-for="{mid}"]'
+
+    def shot(c, name):
+      if shots:
+        c.screenshot(str(Path(shots) / f't257-{name}.png'))
+
+    for width, height, mobile in ((1440, 900, False), (390, 844, True)):
+      for theme in ('light', 'dark'):
+        c = Chrome().open_page(width, height, mobile=mobile, dpr=2 if mobile else 1)
+        try:
+          qa_shots._start(c, self.proxy.base)
+          c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
+          self.assertTrue(c.eval("__qa.open('GroupBot')"))
+          c.wait_for(f"!!document.querySelector('{live} .live-mode-toggle') && !!window.LyraWorkPop", timeout=8)
+          c.eval(f"""(() => {{ const s = document.querySelector('{live} .live-status');
+            if (s.dataset.liveMode !== 'summary') s.querySelector('.live-mode-toggle').click(); return true; }})()""")
+          c.wait_for(f"!!document.querySelector('{live} .live-status.is-summary')", timeout=5)
+          rows = c.eval(f"""(() => {{
+            const card = document.querySelector('{live} .work-card'), cr = card.getBoundingClientRect();
+            return [...card.querySelectorAll('.work-bullet')].map(r => {{
+              const t = r.querySelector('.work-text'), tr = t.getBoundingClientRect(), cs = getComputedStyle(t);
+              const lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.5;
+              const side = [r.querySelector('.work-steps'), r.querySelector('.work-full-hint')].filter(Boolean);
+              return {{ text: t.textContent, chip: r.querySelector('.work-steps')?.textContent ?? null, twoLines: t.clientHeight <= lh * 2 + 1,
+                inline: side.every(n => n.getBoundingClientRect().left >= tr.right - 0.5 && n.getBoundingClientRect().right <= cr.right + 0.5),
+                clipped: t.scrollHeight > t.clientHeight + 1 }};
+            }});
+          }})()""")
+          self.assertEqual([r['text'] for r in rows], [intent1, 'Inspected image 1288.png', intent2], (width, theme))
+          self.assertEqual([r['chip'] for r in rows], ['5 steps · 2 failed', None, '2 steps'])
+          for r in rows:
+            self.assertTrue(r['twoLines'] and r['inline'], (width, theme, r))
+          self.assertTrue(rows[0]['clipped'], 'the step chip and Full leave the long intent two lines')
+          self.assertLessEqual(c.eval(f"(() => {{ const c = document.querySelector('{live} .work-card'); return c.scrollWidth - c.clientWidth; }})()"), 1)
+          shot(c, f'{width}-{theme}-summary')
+          if not mobile:
+            # A balloon carries the clipped intent; the unclipped image row has none.
+            pt = c.eval(f"""(() => {{ const r = document.querySelectorAll('{live} .work-text')[0].getBoundingClientRect();
+              return [r.left + 30, r.top + r.height / 2]; }})()""")
+            c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': pt[0], 'y': pt[1], 'button': 'none'})
+            c.wait_for(f"!document.getElementById('lyra-tip').hidden && document.getElementById('lyra-tip').textContent === {json.dumps(intent1)}", timeout=5)
+            self.assertTrue(c.eval("document.getElementById('lyra-tip').classList.contains('clip-hint')"))
+            shot(c, f'{width}-{theme}-balloon')
+            pt = c.eval(f"""(() => {{ const r = document.querySelectorAll('{live} .work-text')[1].getBoundingClientRect();
+              return [r.left + 10, r.top + r.height / 2]; }})()""")
+            c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': pt[0], 'y': pt[1], 'button': 'none'})
+            time.sleep(0.7)
+            self.assertTrue(c.eval("document.getElementById('lyra-tip').hidden"))
+          # The Full popover pages through the group, one step at a time.
+          pt = c.eval(f"""(() => {{ const r = document.querySelector('{live} .has-full').getBoundingClientRect();
+            return [r.left + 20, r.top + r.height / 2]; }})()""")
+          if mobile:
+            c.tap(*pt)
+          else:
+            c.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': pt[0], 'y': pt[1], 'button': 'left', 'clickCount': 1})
+            c.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': pt[0], 'y': pt[1], 'button': 'left', 'clickCount': 1})
+          c.wait_for("LyraWorkPop.isOpen(document)", timeout=5)
+          self.assertEqual(c.eval("document.querySelector('.work-pop-title').textContent"), intent1)
+          self.assertEqual(c.eval("document.querySelector('.work-pop-count').textContent"), '5 / 5')
+          self.assertTrue(c.eval("document.getElementById('lyra-tip').hidden"), 'no balloon while the popover is open')
+          if mobile:
+            prev = c.eval("""(() => { const r = document.querySelector('.work-pop-prev').getBoundingClientRect();
+              return [r.left + r.width / 2, r.top + r.height / 2]; })()""")
+            c.tap(*prev)
+          else:
+            c.eval("document.querySelector('.work-pop-prev').focus()")
+            _send_key(c, 'ArrowLeft', 'ArrowLeft', 37)
+          c.wait_for("document.querySelector('.work-pop-count').textContent === '4 / 5'", timeout=3)
+          self.assertEqual(c.eval("document.querySelector('.work-pop-body').textContent"), ps)
+          self.assertEqual(c.eval("document.querySelector('.work-pop-state').textContent"), 'failed')
+          self.assertTrue(c.eval("""[...document.querySelectorAll('.work-pop-body .wh-name')].some(n => n.textContent === 'Join-Path')
+            && [...document.querySelectorAll('.work-pop-body .wh-kw')].some(n => n.textContent === '-ne')"""))
+          geom = c.eval("""(() => { const r = document.querySelector('.work-pop').getBoundingClientRect();
+            return [r.left, r.right, innerWidth]; })()""")
+          self.assertGreaterEqual(geom[0], 7)
+          self.assertLessEqual(geom[1], geom[2] - 7)
+          shot(c, f'{width}-{theme}-popover')
+          _send_key(c, 'Escape', 'Escape', 27)
+          c.wait_for("!LyraWorkPop.isOpen(document)", timeout=3)
+          # Detail: the shared intents once, each step under its own row, failures marked.
+          c.eval(f"document.querySelector('{live} .live-mode-toggle').click()")
+          c.wait_for(f"!document.querySelector('{live} .live-status.is-summary')", timeout=5)
+          detail = c.eval(f"""(() => {{ const card = document.querySelector('{live} .work-card');
+            return {{ intents: [...card.querySelectorAll('.work-intent')].map(n => n.textContent),
+              failed: card.querySelectorAll('.work-bullet.is-failed').length,
+              more: card.querySelector('.work-more')?.textContent ?? null,
+              image: [...card.querySelectorAll('.work-text')].map(n => n.textContent).includes('Inspected image 1288.png'),
+              overflow: card.scrollWidth - card.clientWidth }}; }})()""")
+          self.assertEqual(detail['intents'], [intent1, intent2])
+          # Detail keeps its six-step window: the first failure sits in the two earlier steps.
+          self.assertEqual(detail['more'], '2 earlier steps done')
+          self.assertEqual(detail['failed'], 1)
+          self.assertTrue(detail['image'])
+          self.assertLessEqual(detail['overflow'], 1)
+          shot(c, f'{width}-{theme}-detail')
+          self.assertEqual([e for e in c.console_problems() if not expected_login_401(e)], [])
+        finally:
+          c.close()
+
   def test_full_text_popover_pin_copy_sse_and_work_inspector_e2e(self):
     fixture = self.board.seed_guests()
     guest_client = fixture['people']['alice'][0]
@@ -864,19 +999,20 @@ class Task215E2ETests(unittest.TestCase):
       return {{ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }};
     }})()""")
     c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': pt['x'], 'y': pt['y'], 'button': 'none'})
-    self.assertFalse(c.eval("LyraWorkPop.isOpen(document)"))
     mac = c.eval("/Mac|iP(hone|ad|od)/i.test(navigator.userAgentData?.platform || navigator.platform)")
     modifier = {'key': 'Meta' if mac else 'Alt', 'code': 'MetaLeft' if mac else 'AltLeft',
                 'windowsVirtualKeyCode': 91 if mac else 18}
+    # Task #257: hover and a held Alt/Cmd never open the popover; a click does, with no Pin control.
     c.send('Input.dispatchKeyEvent', dict(modifier, type='rawKeyDown', modifiers=4 if mac else 1))
+    time.sleep(0.3)
+    self.assertFalse(c.eval("LyraWorkPop.isOpen(document)"))
+    c.send('Input.dispatchKeyEvent', dict(modifier, type='keyUp', modifiers=0))
+    c.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': pt['x'], 'y': pt['y'], 'button': 'left', 'clickCount': 1})
+    c.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': pt['x'], 'y': pt['y'], 'button': 'left', 'clickCount': 1})
     c.wait_for("LyraWorkPop.isOpen(document)", timeout=5)
     self.assertEqual(c.eval("document.querySelector('.work-pop-body').textContent"), multiline_cmd)
+    self.assertFalse(c.eval("!!document.querySelector('.work-pop-pin, .work-pop[data-pinned]')"))
     desktop_head = c.eval("document.querySelector('.work-pop-head').getBoundingClientRect().height")
-
-    c.send('Input.dispatchKeyEvent', dict(modifier, type='keyUp', modifiers=0))
-    c.wait_for("!LyraWorkPop.isOpen(document)", timeout=5)
-    c.send('Input.dispatchKeyEvent', dict(modifier, type='rawKeyDown', modifiers=4 if mac else 1))
-    c.wait_for("LyraWorkPop.isOpen(document)", timeout=5)
 
     # Measure with Chrome's real clock. The JS harness also runs fixtures under virtual time.
     timings = c.eval("""(() => {
@@ -927,17 +1063,12 @@ class Task215E2ETests(unittest.TestCase):
     })()""")
     self.assertGreaterEqual(contrast, 4.88)
 
-    # Hover bridge into .work-pop keeps unpinned popover open past 180ms hide timer.
-    pop_pt = c.eval("""(() => {
-      const r = document.querySelector('.work-pop').getBoundingClientRect();
-      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
-    })()""")
-    c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': pop_pt['x'], 'y': pop_pt['y'], 'button': 'none', 'modifiers': 4 if mac else 1})
-    c.send('Input.dispatchKeyEvent', dict(modifier, type='keyUp', modifiers=0))
+    # Moving the pointer away never closes an open popover.
+    c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': 12, 'y': 12, 'button': 'none'})
     time.sleep(0.28)
     self.assertFalse(c.eval("document.querySelector('.work-pop').hidden"))
 
-    # Pin via Pin button, scroll body, wait >1.2s for 1s timer & push live SSE update -> stays open & keeps scrollTop!
+    # Scroll the body, wait >1.2s for the 1s timer and push a live SSE update: it stays open and keeps scrollTop.
     def activate_button(selector, key, code, vk, text):
       c.eval(f"document.querySelector('{selector}').focus()")
       self.assertTrue(c.eval(f"document.activeElement.matches('{selector}')"))
@@ -945,11 +1076,6 @@ class Task215E2ETests(unittest.TestCase):
       c.send('Input.dispatchKeyEvent', dict(event, type='keyDown', text=text))
       c.send('Input.dispatchKeyEvent', dict(event, type='keyUp'))
 
-    activate_button('.work-pop-pin', ' ', 'Space', 32, ' ')
-    self.assertTrue(c.eval("""document.activeElement.matches('.work-pop-pin:focus-visible') &&
-      getComputedStyle(document.activeElement).outlineStyle === 'solid'"""))
-    self.assertTrue(c.eval("""!!document.querySelector('.work-pop-pin[aria-pressed="true"][aria-label="Pin"][data-tip="Unpin"] svg')"""))
-    self.assertEqual(c.eval("document.querySelector('.work-pop').getAttribute('data-pinned')"), 'true')
     saved_scroll = c.eval("(() => { const b = document.querySelector('.work-pop-body'); b.scrollTop = 72; return b.scrollTop; })()")
     self.assertGreater(saved_scroll, 0)
     c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': 12, 'y': 12, 'button': 'none'})
@@ -1016,7 +1142,8 @@ class Task215E2ETests(unittest.TestCase):
     c.eval(f"document.querySelector('[data-live-for=\"{mid}\"] .live-mode-toggle').click()")
     c.wait_for(f"document.querySelector('[data-live-for=\"{mid}\"] .live-status.is-summary') && !!document.querySelector('[data-live-for=\"{mid}\"] .has-full')", timeout=8)
     sum_texts = c.eval(f"Array.from(document.querySelectorAll('[data-live-for=\"{mid}\"] .work-text')).map(n => n.textContent)")
-    self.assertEqual(sum_texts, ['Deploy build script ×2', 'git diff'])
+    self.assertEqual(sum_texts, ['Deploy build script', 'git diff'])
+    self.assertEqual(c.eval(f"document.querySelector('[data-live-for=\"{mid}\"] .work-steps')?.textContent"), '2 steps')
     c.eval(f"document.querySelector('[data-live-for=\"{mid}\"] .has-full').click()")
     c.wait_for("!document.querySelector('.work-pop').hidden", timeout=5)
     self.assertEqual(c.eval("document.querySelector('.work-pop-body').textContent"), multiline_cmd)
@@ -1041,7 +1168,7 @@ class Task215E2ETests(unittest.TestCase):
     c.wait_for(f"(document.querySelector('[data-live-for=\"{mid}\"]')?.textContent || '').includes('pending.txt')", timeout=8)
     c.eval(f"document.querySelector('[data-live-for=\"{mid}\"] .has-full').focus()")
     _send_key(c, 'Enter', 'Enter', 13)
-    c.wait_for("!document.querySelector('.work-pop').hidden && document.querySelector('.work-pop').getAttribute('data-pinned') === 'true'", timeout=5)
+    c.wait_for("!document.querySelector('.work-pop').hidden", timeout=5)
     time.sleep(2.1)
     bot.call('PUT', f'/api/v1/messages/{mid}/progress', {
       'phase': 'working',
@@ -1575,7 +1702,7 @@ class Task215E2ETests(unittest.TestCase):
     )
     rel1.set()
     cc1.wait_for(f"!!window.LyraWorkPop && !document.querySelector('.work-pop')?.hidden && document.querySelector('.work-pop-body')?.textContent === {json.dumps(cold_ft)}", timeout=8)
-    self.assertEqual(cc1.eval("document.querySelector('.work-pop-pin').getAttribute('aria-pressed')"), 'true')
+    self.assertFalse(cc1.eval("!!document.querySelector('.work-pop-pin')"))
     self.assertTrue(cc1.eval(f"document.activeElement === document.querySelectorAll('[data-live-for=\"{m_cold1}\"] .has-full')[0]"))
     self.assertEqual([e for e in cc1.console_problems() if not expected_login_401(e)], [])
     bot.call('POST', f'/api/v1/messages/{m_cold1}/reply', {'body': 'Done cold1.'})
@@ -1668,7 +1795,7 @@ class Task215E2ETests(unittest.TestCase):
     cc3.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': xy3[0], 'y': xy3[1]})
     rel3.set()
     cc3.wait_for(f"!document.querySelector('.work-pop')?.hidden && document.querySelector('.work-pop-body')?.textContent === {json.dumps(build_css_ft)}", timeout=8)
-    self.assertEqual(cc3.eval("document.querySelector('.work-pop-pin').getAttribute('aria-pressed')"), 'true')
+    self.assertFalse(cc3.eval("!!document.querySelector('.work-pop-pin')"))
     self.assertTrue(cc3.eval(f"document.activeElement === document.querySelectorAll('[data-live-for=\"{m_cold3}\"] .has-full')[0]"))
     self.assertEqual([e for e in cc3.console_problems() if not expected_login_401(e)], [])
     bot.call('POST', f'/api/v1/messages/{m_cold3}/reply', {'body': 'Done cold3.'})
@@ -1838,7 +1965,7 @@ class Task215E2ETests(unittest.TestCase):
     # The phone header row stays about as tall as on desktop; the 44 px hit area is not layout padding.
     phone_head = cmob.eval("document.querySelector('.work-pop-head').getBoundingClientRect().height")
     self.assertLessEqual(abs(phone_head - desktop_head), 4, (phone_head, desktop_head))
-    self.assertEqual(len(controls), 3)
+    self.assertEqual(len(controls), 2)
     for control in controls:
       self.assertEqual(control['tile'], [30, 30])
       self.assertEqual(control['icon'], [15, 15])
@@ -1849,9 +1976,9 @@ class Task215E2ETests(unittest.TestCase):
       self.assertLessEqual(control['bottom'], control['popBottom'], control)
     for a, b in zip(controls, controls[1:]):
       self.assertLessEqual(a['right'], b['left'])
-    # Touch may synthesize :hover. Only the pressed pin may retain a background.
+    # Touch may synthesize :hover. A tapped control keeps no background.
     cmob.grant(self.proxy.base, ['clipboardReadWrite', 'clipboardSanitizedWrite'])
-    for action, state in [('pin', '[aria-pressed="false"][aria-label="Pin"][data-tip="Pin"]'), ('copy', '.is-copied')]:
+    for action, state in [('copy', '.is-copied')]:
       button = f'.work-pop-{action}'
       point = cmob.eval(f"""(() => {{ const r = document.querySelector('{button}').getBoundingClientRect();
         return [r.left - 5, r.top + r.height / 2]; }})()""")
@@ -1863,15 +1990,11 @@ class Task215E2ETests(unittest.TestCase):
     # popover border to .work-pop, so geometry alone is not enough).
     reopen = f"""(() => {{ const r = document.querySelector('[data-live-for="{m_mob}"] .has-full').getBoundingClientRect();
       return [r.left + r.width / 2, r.top + r.height / 2]; }})()"""
-    names = ['pin', 'copy', 'close']
+    names = ['copy', 'close']
     for name, control in zip(names, controls):
       for x, y in control['points']:
         label = f'{name} corner ({x:.1f}, {y:.1f})'
-        if name == 'pin':
-          before = cmob.eval("document.querySelector('.work-pop-pin').getAttribute('aria-pressed')")
-          cmob.tap(x, y)
-          cmob.wait_for(f"document.querySelector('.work-pop-pin').getAttribute('aria-pressed') !== '{before}'", timeout=3)
-        elif name == 'copy':
+        if name == 'copy':
           cmob.tap(x, y)
           cmob.wait_for("document.querySelector('.work-pop-copy').classList.contains('is-copied')", timeout=3)
           cmob.wait_for("!document.querySelector('.work-pop-copy').classList.contains('is-copied')", timeout=4)

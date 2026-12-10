@@ -14940,6 +14940,7 @@ class WiredBoardTests(unittest.TestCase):
             expanded: t.getAttribute('aria-expanded'),
             tags: s.querySelectorAll('.work-tag').length,
             rows: [...s.querySelectorAll('.work-text')].map(n => n.textContent),
+            chips: [...s.querySelectorAll('.work-bullet')].map(r => r.querySelector('.work-steps')?.textContent ?? ''),
           }};
         }})()""")
         self.assertEqual(after_sum['fetches'], 0)
@@ -14947,14 +14948,16 @@ class WiredBoardTests(unittest.TestCase):
         self.assertEqual(after_sum['btnText'], 'Details')
         self.assertEqual(after_sum['expanded'], 'false')
         self.assertEqual(after_sum['tags'], 0)
+        # Task #257: a repeated step reads once; its run count and any failure sit in a chip beside it.
         self.assertEqual(after_sum['rows'], [
-          'Read app.js \u00d72',
+          'Read app.js',
           'Edited lifecycle.js',
-          'Ran git \u00d72',
-          'Ran pytest (failed)',
+          'Ran git',
+          'Ran pytest',
           'Ran Get-Date',
           'github / list_prs',
         ])
+        self.assertEqual(after_sum['chips'], ['2 steps', '', '2 steps', 'failed', '', ''])
         self.assertEqual(c.console_problems(), [])
 
     # 2. SSE live progress update preserves Summary mode, page reload persists, and Enter/Space toggle cleanly.

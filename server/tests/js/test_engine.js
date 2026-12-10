@@ -595,7 +595,7 @@
     assert.eq(L.cleanProgress({ phase: 'hacking' }), null);
     // Optional full_text: keep newlines & tabs, strip other control chars, clip at 2000 with ellipsis, omit when empty or equal to text.
     var over = 'echo start\n\t' + 'a'.repeat(2050);
-    var longSum = 'Inspect build output for ' + 'x'.repeat(120);
+    var longSum = 'Inspect build output for ' + 'x'.repeat(240);
     var cleanedFt = L.cleanProgress({
       phase: 'working',
       bullets: [
@@ -612,8 +612,8 @@
     assert.eq(cleanedFt.bullets[2].summary, 'Run multi summary', 'normalizes summary to single line without control chars');
     assert.eq(cleanedFt.bullets[3].full_text.length, 2000);
     assert.ok(cleanedFt.bullets[3].full_text.endsWith('\u2026'), 'clips >2000 full_text with trailing ellipsis');
-    assert.eq(cleanedFt.bullets[3].summary.length, 120);
-    assert.ok(cleanedFt.bullets[3].summary.endsWith('\u2026'), 'clips >120 summary with trailing ellipsis');
+    assert.eq(cleanedFt.bullets[3].summary.length, 240, 'Task #257: two lines of intent, up to 240 characters');
+    assert.ok(cleanedFt.bullets[3].summary.endsWith('\u2026'), 'clips >240 summary with trailing ellipsis');
     assert.eq(cleanedFt.bullets[4].summary, undefined, 'whitespace/control-only summary is omitted');
   });
 

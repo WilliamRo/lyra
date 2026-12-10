@@ -109,7 +109,7 @@ def _local_identities(*, prose=False):
 
 
 class OutboundText:
-  """Render agent-authored prose without local absolute paths or machine identities."""
+  """Recognize filesystem paths and redact local identities in outbound text."""
 
   def __init__(self, workspace):
     self.root = Path(workspace).resolve()
@@ -119,7 +119,8 @@ class OutboundText:
     prefixes = [re.escape(p) for p in sorted(roots, key=len, reverse=True) if len(p) > 1]
     # A bare slash is punctuation and a single slash token can be a command. Local roots,
     # drive/UNC paths, file URIs and home paths are unambiguous without another segment.
-    explicit = [*prefixes, r'(?i:file://)', r'~(?:[\w.-]+)?[/\\]', r'[A-Za-z]:[/\\]', r'\\\\', r'//(?=[^/])']
+    filesystem_uri = r'(?i:(?:file|smb|nfs)://)(?:\[[\w.:%-]{1,128}\](?::\d+)?)?'
+    explicit = [*prefixes, filesystem_uri, r'~(?:[\w.-]+)?[/\\]', r'[A-Za-z]:[/\\]', r'\\\\', r'//(?=[^/])']
     word = r"""[^\s"'`<>()\[\]{},;!?]"""
     known = '|'.join(explicit)
     quoted = '|'.join([rf'(?P<quoted_known>{known})', r"""/(?=[^/\s"'`][^/"'`\r\n]*/)"""])
@@ -185,7 +186,7 @@ class OutboundText:
       mapped.append(offset - removed)
     return redacted, mapped
 
-  def clean(self, text, *, partial=False):
+  def clean(self, text, *, partial=False, keep_paths=False, prose_filter=None):
     if not text:
       return ''
     text = self.hide_tag(text)
@@ -205,15 +206,22 @@ class OutboundText:
             text = text[:-space.end()]
             folded = text.casefold()
 
+    def prose(value):
+      for name in self._names:
+        pattern = r'(?<![A-Za-z0-9])' + re.escape(name) + r'(?![A-Za-z0-9])'
+        value = re.sub(pattern, '<redacted>', value, flags=re.IGNORECASE)
+      return prose_filter(value) if prose_filter is not None else value
+
     parts = []
     cursor = 0
     for match in self.paths.finditer(text):
       if match.start() < cursor or match['url']:
         continue
-      parts.append(text[cursor:match.start()])
+      gap = text[cursor:match.start()]
+      parts.append(prose(gap) if keep_paths else gap)
       cursor = match.end()
       if match['quote']:
-        path = self._render_path(match['quoted'], explicit=bool(match['quoted_known']))
+        path = match['quoted'] if keep_paths else self._render_path(match['quoted'], explicit=bool(match['quoted_known']))
         parts.append(match['quote'] + path + match['quote'])
         continue
       raw = match['bare']
@@ -224,33 +232,32 @@ class OutboundText:
       # or filename, stopping at punctuation or the start of a separate absolute path.
       scanned = cursor
       token = raw
-      while not token.endswith(('.', ':')):
+      while not token.endswith(('.', ':')) and not (keep_paths and re.search(r'\.\w+$', token)):
         following = self.next_word.match(text, scanned)
         if not following:
           break
         token = following[1]
         scanned = following.end()
         component = token.rstrip('.:')
-        if '/' in component or '\\' in component or re.search(r'\.\w+$', component):
+        if ('/' in component or '\\' in component
+            or (re.search(r'\.\w+$', component) and not (keep_paths and '.' in component.partition('.')[2]))):
           cursor = scanned
       raw = text[match.start():cursor]
       path = raw.rstrip('.:')
-      known_path = match['known'] or '/' in path[1:]
+      known_path = match['known'] or '/' in path[1:] or (keep_paths and path[1:].casefold() in UNIX_ROOTS)
       # A one-segment slash token can still become a multiword absolute path in the next chunk.
       unfinished = partial and not text[scanned:].strip() and not token.endswith(('.', ':'))
       if known_path:
-        parts.append(self._render_path(path or raw, explicit=bool(match['known'])) + raw[len(path or raw):])
+        parts.append(raw if keep_paths else
+                     self._render_path(path or raw, explicit=bool(match['known'])) + raw[len(path or raw):])
       elif not unfinished:
-        parts.append(raw)
+        parts.append(prose(raw) if keep_paths else raw)
       if unfinished:
         cursor = len(text)
         break
-    parts.append(text[cursor:])
-    text = ''.join(parts)
-    for name in self._names:
-      pattern = r'(?<![A-Za-z0-9])' + re.escape(name) + r'(?![A-Za-z0-9])'
-      text = re.sub(pattern, '<redacted>', text, flags=re.IGNORECASE)
-    return text
+    parts.append(prose(text[cursor:]) if keep_paths else text[cursor:])
+    rendered = ''.join(parts)
+    return rendered if keep_paths else prose(rendered)
 
 
 def relative_target(raw, workspace, *, hide_tag=None):
@@ -420,7 +427,22 @@ _GENERIC_RICH_TITLES = frozenset((
   'read a file', 'read file', 'edited a file', 'edit file', 'deleted a file',
   'moved a file', 'ran a command', 'run command', 'used a tool',
   'searched files', 'search files', 'searched the web', 'fetched a page', 'thinking',
+  'file', 'file read', 'file edit', 'file write', 'file delete', 'file move',
 ))
+_FILE_PLACEHOLDER = re.compile(r'(?i)(?:file|read|edit|write|delete|move)(?:\s+(?:a\s+)?file)?\s*(?:\.{3,}|…|<[^>]+>)')
+_FILE_ACTION_TITLE = re.compile(
+  r'(?i)(?:file|read|reading|edit|editing|write|writing|delete|deleting|move|moving)\s+')
+
+
+def _file_target_title(title, update, args):
+  """Recognize titles that only repeat the tool's structured file target."""
+  prefix = _FILE_ACTION_TITLE.match(title)
+  if not prefix:
+    return False
+  target = title[prefix.end():].strip("'\"`").replace('\\', '/')
+  return any(target in (path.replace('\\', '/'), PureWindowsPath(path).name)
+             for path in private_progress.path_values(update, args, moves=True)
+             if isinstance(path, str) and path)
 
 
 def _tool_kind(top_kind, nested_kind):
@@ -443,25 +465,17 @@ def _tool_name_key(name):
 
 def _tool_target(update, raw, workspace, hide_tag, steps):
   """None means this update omitted the target; an empty string means the supplied path was rejected."""
-  locations = update.get('locations')
-  first = locations[0] if isinstance(locations, list) and locations else None
-  path = first.get('path') if isinstance(first, dict) else None
-  if not isinstance(path, str) or not path:
-    if not isinstance(raw, dict):
-      return None
-    for key in ('path', 'file_path', 'filePath', 'target_file', 'filename'):
-      path = raw.get(key)
-      if isinstance(path, str) and path:
-        break
-    else:
-      return None
+  path = next((value for value in private_progress.path_values(update, raw if isinstance(raw, dict) else {})
+               if isinstance(value, str) and value), None)
+  if path is None:
+    return None
   target = relative_target(path, workspace, hide_tag=hide_tag)
   if steps is not None and target and target != '<outside workspace>':
     target = steps.filter.redact_cleaned(target)
   return target
 
 
-def _codex_command_intent(actions, workspace, hide_tag, purpose):
+def _codex_command_intent(actions, workspace, purpose):
   """Inspect parsed operations for credentials and return the first usable label."""
   if not isinstance(actions, list) or purpose.opaque:
     return ''
@@ -476,13 +490,12 @@ def _codex_command_intent(actions, workspace, hide_tag, purpose):
     kind = action.get('type')
     if kind not in ('read', 'listFiles', 'search'):
       continue
-    path = private_progress.paths({}, {'path': action.get('path')}, workspace, purpose)
+    target = private_progress.paths({}, {'path': action.get('path')}, workspace, purpose)
     query = purpose.sanitize(action.get('query'), summary=True) if kind == 'search' else ''
     if purpose.opaque:
       return ''
     if label:
       continue
-    target = relative_target(path, workspace, hide_tag=hide_tag)
     if kind == 'read':
       label = f'Read {target}' if target else 'Read a local file'
     elif kind == 'listFiles':
@@ -532,17 +545,19 @@ def _web_details(update, steps, tool, previous):
     return {}
   if purposes.rich:
     value = private_progress.scrub(query, purposes)
-    credentials = websteps.query_credentials(query) if len(query) <= 4096 else set()
-    withheld = not value or value != query.strip() or bool(credentials) or bool(previous and previous.withheld)
     if len(query) <= 4096:
+      credentials = websteps.query_credentials(query)
+      inferred = websteps.opaque_credentials(query)
+      withheld = bool(not value or value != query.strip() or credentials or inferred or
+                      (previous and previous.withheld))
       purposes.remember_web(query)
+      if withheld:
+        purposes.remember_secrets({query} | {v.casefold() for v in inferred if len(v) >= 5}, inferred=True)
+        purposes.remember_secrets({v.casefold() for v in credentials if len(v) >= 5})
+        purposes._seal()
     else:
       purposes.opaque = True
       withheld = True
-    if withheld and len(query) <= 4096:
-      purposes.secrets.add(query)
-      purposes.secrets.update(secret.casefold() for secret in credentials if len(secret) >= 5)
-      purposes._seal()
     return {'detail': '' if withheld else value, 'withheld': withheld}
   value, withheld = purposes.query(query, withheld=bool(previous and previous.withheld))
   return {'web_value': value, 'withheld': withheld}
@@ -632,7 +647,7 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
       # Inspect parsed fields even when commentary or an earlier intent wins.
       parsed_intent = ''
       if tool_kind == 'execute':
-        parsed_intent = _codex_command_intent(update.get('codexCommandActions'), workspace, hide_tag, purpose)
+        parsed_intent = _codex_command_intent(update.get('codexCommandActions'), workspace, purpose)
       local_query = next((args[k] for k in ('pattern', 'Pattern', 'Query') if isinstance(args.get(k), str) and args[k].strip()), '')
       if not codex_web and local_query and (
           tool_kind in ('local_search', 'search')
@@ -683,13 +698,16 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
                 and not re.fullmatch(r'[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+', stripped_title)
                 and len(stripped_title.split()) >= 2
                 and stripped_title.lower() not in _GENERIC_RICH_TITLES
+                and not _FILE_PLACEHOLDER.fullmatch(stripped_title)
+                and not (tool_kind in ('read', 'edit', 'delete', 'move')
+                         and _file_target_title(stripped_title, update, args))
                 and not stripped_title.startswith(('/', '~', './', '../'))
                 and not PureWindowsPath(stripped_title).drive
                 and not has_bare_path):
               raw_intent = stripped_title
               from_title = True
-        if raw_intent:
-          scrubbed_intent = private_progress.scrub(raw_intent, purpose, summary=True)
+        if raw_intent and not _FILE_PLACEHOLDER.fullmatch(raw_intent.strip()):
+          scrubbed_intent = private_progress.scrub(raw_intent, purpose, summary=True, keep_paths=True)
           if scrubbed_intent and purpose.web_values:
             scrubbed_intent = websteps.redact_values(scrubbed_intent, purpose.web_values)
           min_words = 2 if from_title else 1
@@ -729,6 +747,7 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
       if not intent and tool_kind in TOOL_KINDS and tool_kind not in ('execute', 'other', 'search', 'fetch'):
         title = update.get('title')
         if (isinstance(title, str) and (not name_key or _tool_name_key(title) != name_key)
+            and title.strip().lower() not in _GENERIC_RICH_TITLES and not _FILE_PLACEHOLDER.fullmatch(title.strip())
             and not re.fullmatch(r'[a-z]+(?:_[a-z]+)+', title.strip())):
           intent = purposes.validated(title)
       if intent:
@@ -875,8 +894,12 @@ class Summary:
       segment = transcript[offsets[step]:offsets[step + 1]]
       substantive = strip_no_reply(segment) if ignore_no_reply else segment
       if substantive.strip():
-        return self.text.clean(segment).rstrip()
+        return self.clean_reply(segment).rstrip()
     return ''
+
+  def clean_reply(self, value):
+    source = self._owner_sink[0] if self._owner_sink else self
+    return private_progress.reply_text(value, source.steps.filter)
 
   def _resolve_reply(self, transcript, *, cancel_reason=None, stop_reason=None, steer=None):
     # One decision order for all providers: recorded cancel reason, then recorded denial,
@@ -892,7 +915,7 @@ class Summary:
       ending = self._denial_reply()
       return narration + '\n' + ending if narration else ending
     end = offsets[-1]
-    answer = self.text.clean(transcript[end:]) if end else self._final_progress
+    answer = self.clean_reply(transcript[end:])
     self._has_final_answer = bool(answer.strip())
     if self._has_final_answer:
       if stop_reason == 'max_turn_requests':

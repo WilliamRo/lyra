@@ -57,8 +57,10 @@ class PurposeFilter:
     self.text = text
     self.rich = rich
     self.secrets = set()
+    self.reply_secrets = set()
     self.web_values = set()
     self.opaque = False
+    self.reply_opaque = False
     self.pending = None
     self.pending_id = None
     self.show_program_names = True
@@ -69,19 +71,29 @@ class PurposeFilter:
       self.opaque = True
       self.secrets.clear()
       self.web_values.clear()
+    if len(self.reply_secrets) > 2048:
+      self.reply_opaque = True
+      self.reply_secrets.clear()
 
   def remember_web(self, value):
     if value and not self.opaque:
       self.web_values.update(websteps.value_forms(value))
       self._seal()
 
-  def _take_secret(self, value):
+  def remember_secrets(self, values, *, inferred=False):
+    """Progress masks all candidates. Replies mask credentials learned from explicit signals."""
+    if not self.opaque:
+      self.secrets.update(values)
+    if not inferred and not self.reply_opaque:
+      self.reply_secrets.update(unicodedata.normalize('NFC', value).casefold() for value in values)
+
+  def _take_secret(self, value, *, inferred=False):
     if not isinstance(value, str):
       return
     value = value.strip().strip('\'"')
     if not value or value.startswith('-') or len(value) > 4096:
       return
-    self.secrets.add(value)
+    self.remember_secrets((value,), inferred=inferred)
 
   def _authorization_at(self, words, index):
     """Store the credential from an Authorization header. Return the last word used."""
@@ -149,7 +161,7 @@ class PurposeFilter:
         if env and SECRET_NAME.search(env.group(1)):
           self._take_secret(env.group(2))
       if _random_token(word):
-        self._take_secret(word)
+        self._take_secret(word, inferred=True)
       index += 1
 
   def _relative_target(self, word):
@@ -209,7 +221,7 @@ class PurposeFilter:
     """Record secrets from one call. A parse failure does not blank the rest of the turn."""
     self.pending = None
     self.pending_id = None
-    if self.opaque:
+    if self.opaque and self.reply_opaque:
       return False
     cmd = raw.get('command', raw.get('CommandLine', raw.get('argv'))) if isinstance(raw, dict) else raw
     if cmd is None:
@@ -234,9 +246,11 @@ class PurposeFilter:
       self.opaque = True
       return False
     self._harvest(words)
-    self.pending = {'failed': False, 'label': self._command_label(words)}
     self._seal()
-    return not self.opaque
+    if self.opaque:
+      return False
+    self.pending = {'failed': False, 'label': self._command_label(words)}
+    return True
 
   def _workspace_file(self, word):
     """True only for a real file that resolves inside the workspace."""
@@ -269,7 +283,7 @@ class PurposeFilter:
     scrubbed = self.redact_cleaned(cleaned)
     return token if scrubbed == token else ''
 
-  def _scrub(self, line):
+  def _scrub_prose(self, line):
     line = URL_RE.sub('…', line)
     line = USER_HOST_RE.sub('…', line)
     line = IPV4_RE.sub('…', line)
@@ -277,7 +291,13 @@ class PurposeFilter:
     def keep_workspace_name(match):
       word = match.group(0)
       return word if self._workspace_file(word) else '…'
-    line = HOST_RE.sub(keep_workspace_name, line)
+    return HOST_RE.sub(keep_workspace_name, line)
+
+  def _scrub(self, line):
+    if self.rich:
+      return self.text.clean(line, keep_paths=True,
+                             prose_filter=lambda part: self._scrub_prose(private_progress.redact_host(part)))
+    line = self._scrub_prose(line)
     def replace(match):
       word = match.group(0)
       return word if self._path_ok(word) else '…'
@@ -307,14 +327,14 @@ class PurposeFilter:
   def sanitize(self, value, *, web_detail=False, summary=False):
     """Redact before a caller clips or caches. Field rejection stays in safe()."""
     if self.rich:
-      value = private_progress.scrub(value, self, summary=summary)
+      value = private_progress.scrub(value, self, summary=summary, keep_paths=True)
     if self.opaque or not isinstance(value, str) or not value or len(value) > 4096:
       return ''
     if any(unicodedata.category(c) in ('Cc', 'Cf', 'Cs', 'Zl', 'Zp') for c in value):
       return ''
     if not web_detail:
       value = websteps.redact_values(value, self.web_values)
-    line = self.text.clean(value).strip()
+    line = value.strip() if self.rich else self.text.clean(value).strip()
     if not line:
       return ''
     line = self._scrub(self.redact(line)).strip()
@@ -331,7 +351,8 @@ class PurposeFilter:
     """Display checks for a whole field. They do not clip."""
     if not line or line.startswith(':') or any(c in line for c in '|;&$<>`'):
       return False
-    if (not allow_flags and FLAG_RE.search(line)) or re.search(r'(?:^|[^\w])(?:[A-Za-z]:|\w+:/{1,2})', line):
+    if ((not allow_flags and FLAG_RE.search(line))
+        or (not self.rich and re.search(r'(?:^|[^\w])(?:[A-Za-z]:|\w+:/{1,2})', line))):
       return False
     return True
 
@@ -345,11 +366,11 @@ class PurposeFilter:
     if self.opaque:
       return '', True
     credentials = websteps.query_credentials(value)
-    if withheld or credentials or websteps.contains_value(value, self.secrets):
-      for secret in credentials | {value}:
+    inferred = websteps.opaque_credentials(value)
+    if withheld or credentials or inferred or websteps.contains_value(value, self.secrets):
+      for secret in credentials | inferred | {value}:
         forms = websteps.value_forms(secret)
-        self.secrets.add(secret)
-        self.secrets.update(forms)
+        self.remember_secrets(forms | {secret}, inferred=secret not in credentials)
         self.web_values.update(forms)
       self._seal()
       return '', True
@@ -404,7 +425,8 @@ class Step:
 
 MAX_BULLET_FULL_TEXT = 2000
 MAX_PACKET_FULL_TEXT = 8000
-MAX_BULLET_SUMMARY = 120
+MAX_BULLET_SUMMARY = 240
+IMAGE_SUFFIX = re.compile(r'\.(?:png|jpe?g|gif|webp|svg|bmp|heic|avif|tiff?)$', re.I)
 _SETUP_COMMANDS = frozenset(('cd', 'pushd', 'popd', 'export', 'set', 'unset', 'true', ':'))
 _CMD_WRAPPERS = frozenset(('env', 'sudo', 'time', 'command', 'nohup', 'nice', 'timeout'))
 _PIPE_OPS = frozenset(('|', '||', '>', '>>', '1>', '1>>', '2>', '2>>', '&>', '2>&1', '1>&2', '<', '<<', '<<<'))
@@ -1008,7 +1030,7 @@ class Bullet:
       if sm:
         row['summary'] = sm
     if self.full_text and (was_clipped or self.full_text != self.text):
-      ft = private_progress.shorten_home(self.full_text)
+      ft = self.full_text
       if len(ft) > MAX_BULLET_FULL_TEXT:
         ft = ft[:MAX_BULLET_FULL_TEXT - 1].rstrip() + '…'
       if ft and ft != shown:
@@ -1226,7 +1248,7 @@ class WorkSteps:
     # Keep the full sanitized source. safe() is only the clipped display copy.
     if step.intent:
       if self.filter.rich:
-        scrubbed_intent = private_progress.scrub(step.intent, self.filter, summary=True)
+        scrubbed_intent = private_progress.scrub(step.intent, self.filter, summary=True, keep_paths=True)
         if scrubbed_intent and self.filter.web_values:
           scrubbed_intent = websteps.redact_values(scrubbed_intent, self.filter.web_values)
         step.intent = scrubbed_intent
@@ -1249,6 +1271,10 @@ class WorkSteps:
         tag = None if step.kind == 'other' else 'search' if step.kind == 'local_search' else step.kind
         if step.kind == 'execute':
           tag = self.filter.visible_token(step.program) if self.filter.show_program_names else None
+        if step.kind == 'read' and ' → ' not in detail and IMAGE_SUFFIX.search(detail):
+          image = re.split(r'[/\\]', detail)[-1]
+          verb = 'Inspected' if step.status == 'done' else 'Inspecting'
+          return tag, f'{verb} image {image}', detail
         return tag, detail, detail
       return None, 'Searched files' if step.kind == 'local_search' else COARSE.get(step.kind, 'Used a tool'), ''
     if step.kind in websteps.LABELS:

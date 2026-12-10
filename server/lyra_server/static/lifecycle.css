@@ -73,7 +73,20 @@
   border-color: color-mix(in srgb, var(--accent, #1a73e8) 32%, var(--line, #e3e5e8)); }
 .live-status.is-summary .work-card { padding: .35rem .55rem; }
 .live-status.is-summary .work-bullets { gap: .15rem; }
-.live-status.is-summary .work-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Task #257: a Summary row shows up to two lines; its step chip and Full cue never clip. */
+.live-status.is-summary .work-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.live-status.is-summary .work-full-hint { align-self: center; }
+.work-steps { flex: none; align-self: center; font-size: .7rem; line-height: 1.5; white-space: nowrap;
+  color: var(--muted, #5f6368); background: var(--code, #f1f3f4); border-radius: 999px; padding: 0 .45rem; }
+.work-steps .is-bad { color: var(--bad, #c5221f); font-weight: 600; }
+.work-bullet.is-failed .work-mark { background: var(--bad, #c5221f); border-color: var(--bad, #c5221f); }
+/* Detail: steps that share an intent sit under it once. */
+.work-group { display: grid; grid-template-columns: minmax(0, 1fr); gap: .15rem; min-width: 0; }
+.work-group + .work-group, .work-group + .work-bullet, .work-bullet + .work-group { margin-top: .2rem; }
+.work-intent { font-size: .78rem; font-weight: 600; color: var(--text, #1f2328); overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.work-sub { margin: 0 0 0 3px; padding: 0 0 0 .8rem; list-style: none; border-left: 2px solid var(--line, #e3e5e8);
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: .2rem; min-width: 0; }
 
 .lc-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
