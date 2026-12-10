@@ -1337,6 +1337,44 @@
     assert.eq(plain.textContent, 'Project #1 / #2 and Conv #10');
   });
 
+  test('dom markdown: Conv #N chips gate on canJumpConv, carry the two-bubble icon and click/middle-click (Task #258 R1)', function () {
+    var el = stage();
+    var left = [], mid = [], msgs = [];
+    M.renderInto(el, 'See Conv #10, #11 and Conversation #333; Chat #5 too. Then #42.\n\n`Conv #10`', {
+      onJumpMessage: function (id) { msgs.push(id); },
+      canJumpConv: function (id) { return id === 10 || id === 333; },
+      onJumpConv: function (id) { left.push(id); },
+      onMiddleJumpConv: function (id) { mid.push(id); },
+      convTip: function (id) {
+        return { tip: 'Conv #' + id + ' \u00b7 Route audit\nProject chat \u00b7 3 members', ariaLabel: 'Conv #' + id + ': Route audit', fullTip: true };
+      },
+    });
+    var chips = Array.prototype.slice.call(el.querySelectorAll('.md-conv-ref'));
+    assert.deep(chips.map(function (c) { return c.getAttribute('data-conv-id'); }), ['10', '333']);
+    assert.deep(chips.map(function (c) { return c.querySelector('.md-msg-ref-id').textContent; }), ['Conv #10', 'Conversation #333']);
+    chips.forEach(function (c) {
+      assert.eq(c.tagName, 'BUTTON');
+      assert.ok(!c.hasAttribute('data-msg-id'), 'a conv chip is not a message chip');
+      assert.ok(c.querySelector('svg.md-conv-ref-icon[aria-hidden="true"]'), 'two-bubble icon');
+      assert.ok(c.hasAttribute('data-tip-full'));
+    });
+    assert.eq(chips[0].getAttribute('aria-label'), 'Conv #10: Route audit');
+    // #11 and Chat #5 are not allowed: plain text, never message chips. Only #42 is a message chip.
+    assert.ok(el.textContent.indexOf('#11') !== -1 && el.textContent.indexOf('Chat #5') !== -1);
+    assert.deep(Array.prototype.map.call(el.querySelectorAll('.md-msg-ref[data-msg-id]'), function (c) { return c.dataset.msgId; }), ['42']);
+    assert.eq(el.querySelector('code.md-code').textContent, 'Conv #10', 'code spans stay plain');
+    chips[1].click();
+    var down = new MouseEvent('mousedown', { button: 1, bubbles: true, cancelable: true });
+    chips[0].dispatchEvent(down);
+    assert.ok(down.defaultPrevented, 'middle mousedown prevents autoscroll');
+    chips[0].dispatchEvent(new MouseEvent('auxclick', { button: 1, bubbles: true, cancelable: true }));
+    assert.deep([left, mid, msgs], [[333], [10], []]);
+    // renderInline (the diary body) gives the same chips.
+    var inline = stage();
+    inline.appendChild(M.renderInline('Follow-ups stay in Conv #10.', { canJumpConv: function () { return true; }, onJumpConv: function () {} }));
+    assert.eq(inline.querySelectorAll('.md-conv-ref[data-conv-id="10"]').length, 1);
+  });
+
   test('dom markdown: without onJumpMessage, "#id" stays plain text (previews, excerpts)', function () {
     var el = stage();
     M.renderInto(el, 'see #11 and @dario', { mentions: ['dario'] });

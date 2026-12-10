@@ -3055,10 +3055,16 @@
       ok(q('#storage .storage-used').textContent.indexOf('used of 10 GB') !== -1, 'quota ' + q('#storage .storage-used').textContent);
       const stats = qa('#storage .stat dt').map((d) => d.textContent);
       ['Database', 'Attachments', 'Orphaned uploads', 'Backups', 'Events', 'Messages', 'Host disk'].forEach((s) => ok(stats.includes(s), 'stat ' + s));
+      // Task #258 R6: one result card per run (Compacted the WAL, or Already clean when nothing shrank).
+      const settled = (action) => { const c = q('#cleanup-card'); return !!c && c.dataset.action === action && !c.hasAttribute('aria-busy'); };
       qa('[data-cleanup]').find((b) => b.dataset.cleanup === 'vacuum_wal').click();
-      await until(() => q('#storage-result').textContent === 'Done: WAL compacted.', 4000, 'cleanup result');
+      await until(() => settled('vacuum_wal'), 4000, 'cleanup result');
+      const walTitle = q('#cleanup-card .cleanup-title').textContent;
+      ok(walTitle === 'Compacted the WAL' || walTitle === 'Already clean', 'WAL card ' + walTitle);
       qa('[data-cleanup]').find((b) => b.dataset.cleanup === 'all').click();
-      await until(() => q('#storage-result').textContent.indexOf('Done: 0 orphaned uploads removed') === 0, 4000, 'full cleanup');
+      await until(() => settled('all'), 4000, 'full cleanup');
+      ok(q('#cleanup-card').getAttribute('role') === 'status', 'full cleanup card role ' + q('#cleanup-card').getAttribute('role'));
+      ok(!qa('[data-cleanup]').some((b) => b.disabled), 'cleanup buttons enabled again');
     });
     await wave2Desktop();
     await stage4fDesktop();

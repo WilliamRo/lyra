@@ -207,6 +207,9 @@ ol.md-list > li::marker { font-weight: 600; font-variant-numeric: tabular-nums; 
   border-color: light-dark(rgba(109, 40, 217, .45), rgba(196, 181, 253, .48)); }
 .md-msg-ref.md-memory-ref .md-ref-icon { opacity: .88; }
 
+.md-msg-ref.md-conv-ref { margin: 0 .06em; padding: 0 .32em 0 .26em;
+  background: color-mix(in srgb, var(--link, var(--accent, #155ec4)) 7%, transparent);
+  border-color: color-mix(in srgb, var(--link, var(--accent, #155ec4)) 22%, transparent); }
 .md-msg-ref.md-att-ref { margin: 0 .06em; padding: 0 .34em 0 .28em; font-size: .9em; font-weight: 560;
   text-decoration: none; border-radius: 6px;
   color: light-dark(#334155, #cbd5e1);

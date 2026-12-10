@@ -3690,6 +3690,35 @@ class Stage4BackendTests(ServerCase):
 # Stage 5B backend: working-state presence, progress liveness, page speed, cleanup
 # =============================================================================
 
+  def test_id_search_puts_the_exact_message_first_and_pages_without_repeats(self):
+    # Task #258 B: "#N" leads with message N (when the viewer can see it), then newest first; later pages skip it.
+    o = self.owner()
+    a, b = self.agent(o, 'idx-a'), self.agent(o, 'idx-b')
+    target = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': 'the exact one'})['message']
+    n = target['id']
+    mentions = [self.api(o, 'POST', 'messages', {'to': a.pid, 'body': f'see #{n} part {i}'})['message']['id'] for i in range(7)]
+    hidden = self.api(a, 'POST', 'messages', {'to': b.pid, 'body': f'agents only #{n}'})['message']['id']
+    newest = list(reversed(mentions + [hidden]))    # the Owner can read agent-to-agent chats too
+
+    page = self.api(o, 'GET', f'messages/search?q=%23{n}&limit=3')
+    self.assertEqual([r['id'] for r in page['results']], [n] + newest[:2])
+    seen = [r['id'] for r in page['results']]
+    while page['next_before'] is not None:
+      page = self.api(o, 'GET', f"messages/search?q=%23{n}&limit=3&before={page['next_before']}")
+      seen += [r['id'] for r in page['results']]
+    self.assertEqual(seen, [n] + newest, 'every match once, the exact message first')
+    # A bare number works the same way; a one-row page keeps plain newest-first order so paging never skips.
+    self.assertEqual([r['id'] for r in self.api(o, 'GET', f'messages/search?q={n}&limit=3')['results']], [n] + newest[:2])
+    one = self.api(o, 'GET', f'messages/search?q=%23{n}&limit=1')
+    self.assertEqual([r['id'] for r in one['results']], newest[:1])
+    self.assertEqual([r['id'] for r in self.api(o, 'GET', f"messages/search?q=%23{n}&limit=1&before={one['next_before']}")['results']],
+                     newest[1:2])
+    # A viewer who cannot see message N gets only the mentions they can see, newest first.
+    self.assertEqual([r['id'] for r in self.api(b, 'GET', f'messages/search?q=%23{n}')['results']], [hidden])
+    # Text queries keep newest-first order.
+    self.assertEqual([r['id'] for r in self.api(o, 'GET', 'messages/search?q=part&limit=3')['results']], newest[1:4])
+
+
 class StageFiveBackendTests(ServerCase):
   png = b'\x89PNG\r\n\x1a\n' + bytes(64)
 

@@ -41,15 +41,7 @@ function initCommentsUI() {
     renderMarkdown: (text, cm) => renderBody(text, {
       mentions: cm && cm.mentions && inGroup() ? memberHandles().filter((h) => cm.mentions.includes(h)) : null,
       onJumpMessage: (id, ev) => handleMessageRefClick(id, ev),
-      onJumpTask: openTaskChatById,
-      onMiddleJumpTask: jumpToTaskId,
-      taskTip: taskChipInfo,
-      canJumpProject,
-      onJumpProject: openProjectById,
-      onMiddleJumpProject: openProjectChatById,
-      projectTip: projectChipInfo,
-      canJumpMemory: S.role === 'owner' ? safeCanJumpMemory : null,
-      onJumpMemory: safeJumpToMemory,
+      ...chipCtx(),
       onOpenAttachment: openAttachmentCitation,
       attachmentInfo: resolveAttachmentMeta,
     }),
@@ -796,6 +788,8 @@ const ICONS = {
   expand: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7',
   insert: 'M10 4h4M12 4v16M10 20h4',
   grip: 'M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01',
+  tray: 'M3.5 13h5l1.5 2.5h4l1.5-2.5h5M6 5.5h12l2.5 7.5v5a1.5 1.5 0 01-1.5 1.5H5A1.5 1.5 0 013.5 18v-5z',
+  book: 'M6 4.5h12v15H6zM9.5 4.5v15M12.5 9h3',
 };
 function icon(name, size) {
   const svg = document.createElementNS(SVG_NS, 'svg');
@@ -1303,7 +1297,7 @@ async function boot(fromSignin = false) {
     recentViews = isGuest() && MOD.recent ? MOD.recent.create(null, { namespace: 'guest-' + S.me.principal_id }) : ownerRecent;
     chatTabs = isGuest() && MOD.recent && MOD.recent.createChatTabs
       ? MOD.recent.createChatTabs(null, { namespace: 'guest-' + S.me.principal_id, maxTabs: 8 }) : ownerChatTabs;
-    $('qs-input').placeholder = isGuest() ? 'Jump to a chat, section or message…' : 'Jump to an agent, chat, section or message…';
+    $('qs-input').placeholder = isGuest() ? 'Search, or # for an ID' : 'Search, # for an ID, / for commands';
     $('qs-input').setAttribute('aria-label', isGuest() ? 'Search conversations, sections and messages' : 'Search agents, conversations, sections and messages');
     renderIdentityChip();
     if (isGuest()) {
@@ -3549,6 +3543,99 @@ function projectChipInfo(projectId) {
   return { tip: `${head}\n${stats}\n${hint}`, ariaLabel: `Project #${p.id}: ${p.name} (${status})`, fullTip: true };
 }
 
+// The task, project, conv and memory chip callbacks for chat, comments and the diary. `before` runs first
+// (the diary closes its drawer before it navigates, Task #258 R5).
+function chipCtx(before) {
+  const go = (fn) => (before ? (id, ev) => { before(); fn(id, ev); } : fn);
+  return {
+    onJumpTask: go(openTaskChatById), onMiddleJumpTask: go(jumpToTaskId), taskTip: taskChipInfo,
+    canJumpProject, onJumpProject: go(openProjectById), onMiddleJumpProject: go(openProjectChatById), projectTip: projectChipInfo,
+    canJumpConv, onJumpConv: go(openConvRef), onMiddleJumpConv: (id) => openConvRefInNewTab(id, before), convTip: convChipInfo,
+    canJumpMemory: S.role === 'owner' ? safeCanJumpMemory : null, onJumpMemory: go(safeJumpToMemory),
+  };
+}
+
+// Task #258 R1: "Conv #N" chips. A guest gets chips only for chats on their board, so no request can tell them a
+// chat exists; the Owner gets one for every Conv #N, and an older or archived chat resolves on hover. A missing
+// and a forbidden chat look the same.
+function canJumpConv(id) { return isGuest() ? S.convs.some((c) => c.id === id) : true; }
+
+function convKindText(c) {
+  return c.kind === 'task' ? 'Task chat' : c.kind === 'project' ? 'Project chat'
+    : c.kind === 'agent_agent' ? 'Agent-to-agent chat' : 'Direct message';
+}
+
+function convMembersText(c) {
+  const n = (c.members || []).length;
+  return `${n} ${n === 1 ? 'member' : 'members'}`;
+}
+
+function knownConv(id) {
+  return S.convs.find((c) => c.id === id) || (isGuest() ? null : refTip.convCache.get(id)) || null;
+}
+
+function convChipInfo(id) {
+  const c = knownConv(id);
+  if (c && c.denied) return { tip: `Conv #${id}\nNot available to you`, ariaLabel: `Conv #${id}, not available`, fullTip: true };
+  if (!c) return { tip: `Conv #${id}`, ariaLabel: `Open conversation #${id}`, fullTip: false };
+  const hint = !isPhoneViewport() && canUseChatTabs() ? 'Click: open · Middle-click: new tab' : 'Click: open';
+  return { tip: `Conv #${id} · ${convTitle(c)}\n${convKindText(c)} · ${convMembersText(c)}\n${hint}`,
+    ariaLabel: `Conv #${id}: ${convTitle(c)}`, fullTip: true };
+}
+
+// The Owner's lookup for a chat that is not on the board: one request per id, cached (null on a network error).
+function resolveConv(id) {
+  const known = knownConv(id);
+  if (known || isGuest()) return Promise.resolve(known);
+  let p = refTip.convFetch.get(id);
+  if (!p) {
+    const ver = refTip.convVersion;
+    p = api('GET', `/api/v1/conversations/${id}?compact=1`)
+      .then((r) => (r && r.conversation ? hydrateConvs([r.conversation], r.principals)[0] : { id, denied: true }),
+        (e) => (e && (e.status === 403 || e.status === 404) ? { id, denied: true } : null))
+      .then((row) => {
+        if (row && ver === refTip.convVersion) {
+          refTip.convCache.set(id, row);
+          while (refTip.convCache.size > REF_TIP_CACHE_MAX) refTip.convCache.delete(refTip.convCache.keys().next().value);
+        }
+        return row;
+      })
+      .finally(() => refTip.convFetch.delete(id));
+    refTip.convFetch.set(id, p);
+  }
+  return p;
+}
+
+function syncConvChipTip(chip, allowFetch) {
+  const id = Number(chip.dataset.convId);
+  if (!Number.isSafeInteger(id) || id <= 0) return;
+  const apply = () => {
+    const info = convChipInfo(id);
+    applyChipTip(chip, info);
+    chip.setAttribute('aria-label', info.ariaLabel);
+  };
+  apply();
+  if (allowFetch && !knownConv(id)) resolveConv(id).then(() => { if (chip.isConnected) apply(); });
+}
+
+function convUnavailable(id) { toast(`Conv #${id} is not available to you.`, 'bad'); }
+
+function openConvRef(id) {
+  openConv(id, { user: true, onOpenFailed: () => convUnavailable(id) });
+}
+
+function openConvRefInNewTab(id, before) {
+  if (isPhoneViewport() || !canUseChatTabs()) {
+    if (before) before();
+    openConvRef(id);
+    return;
+  }
+  resolveConv(id).then((c) => {
+    if (!c || c.denied) convUnavailable(id);
+    else openConvInNewTab(id, { background: true });
+  });
+}
+
 function syncProjectChipTip(chip) {
   if (!chip || !chip.dataset) return;
   const id = Number(chip.dataset.projectId);
@@ -3587,15 +3674,15 @@ function openProjectChatById(projectId) {
 // once on desktop hover/focus for unloaded messages or project memory notes (with stale-hover abort).
 const REF_TIP_CACHE_MAX = 200;
 const refTip = {
-  msgCache: new Map(), memCache: new Map(),
-  msgVersion: 0, memVersion: 0,
+  msgCache: new Map(), memCache: new Map(), convCache: new Map(), convFetch: new Map(),
+  msgVersion: 0, memVersion: 0, convVersion: 0,
   timer: null, inFlight: null, chip: null,
 };
 
 function abortRefTipFetch(prefix) {
   if (!prefix || (refTip.chip && (
     (prefix === 'mem:' && refTip.chip.matches('.md-memory-ref')) ||
-    (prefix === 'msg:' && refTip.chip.matches('.md-msg-ref:not(.md-task-ref):not(.md-project-ref):not(.md-memory-ref)'))
+    (prefix === 'msg:' && refTip.chip.matches('.md-msg-ref[data-msg-id]'))
   ))) {
     clearTimeout(refTip.timer);
     refTip.timer = null;
@@ -3657,9 +3744,11 @@ function syncRefTipMsgVisibility(prevIds, allowedIds) {
 function resetRefTipCaches() {
   refTip.msgVersion += 1;
   refTip.memVersion += 1;
+  refTip.convVersion += 1;
   abortRefTipFetch();
   refTip.msgCache.clear();
   refTip.memCache.clear();
+  refTip.convCache.clear();
 }
 
 function trimTipText(raw, maxLen) {
@@ -3881,6 +3970,8 @@ for (const evName of ['pointerover', 'focusin']) {
     if (taskChip) { syncTaskChipTip(taskChip); return; }
     const projectChip = t.closest('.md-project-ref[data-project-id]');
     if (projectChip) { syncProjectChipTip(projectChip); return; }
+    const convChip = t.closest('.md-conv-ref[data-conv-id]');
+    if (convChip) { syncConvChipTip(convChip, allowFetch); return; }
     const memChip = t.closest('.md-memory-ref[data-memory-id]');
     if (memChip) { syncMemoryChipTip(memChip, allowFetch); return; }
     const msgChip = t.closest('.md-msg-ref[data-msg-id]');
@@ -6639,7 +6730,7 @@ convPanel.addEventListener('keydown', ev => {
   if (ev.target.closest('.conv-kids-foot')) Object.assign(keys, { ArrowLeft: -1, ArrowRight: 1 });
   stepBoardControl(ev, convPanel, '.conv-seg .seg-btn[tabindex="0"], .conv-group-toggle, .conv-main, .conv-kids-foot button, #conv-resizer', keys);
   if (ev.target.id === 'conv-resizer' && ev.key === 'ArrowDown' && !ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
-    const next = $('conv-header').querySelector('#chat-notify-toggle, .conv-work-btn') || $('conv-header').querySelector('.conv-search-btn');
+    const next = $('conv-header').querySelector('#chat-notify-toggle, .conv-work-btn, .conv-mem-btn') || $('conv-header').querySelector('.conv-search-btn');
     if (next) { ev.preventDefault(); next.focus(); }
   }
 });
@@ -6650,7 +6741,7 @@ $('conv-header').addEventListener('keydown', ev => {
     stepBoardControl(ev, ev.currentTarget, 'button', { ArrowLeft: -1, ArrowRight: 1 });
     return;
   }
-  if ($('conv-header').querySelector('.hdr-ctl, .conv-work-btn')) {
+  if ($('conv-header').querySelector('.hdr-ctl, .conv-work-btn, .conv-mem-btn')) {
     if (ev.target.id === 'chat-notify-toggle' && ev.key === 'ArrowDown' && !ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
       ev.preventDefault();
       if ($('task-strip').getClientRects().length) $('task-strip').focus();
@@ -8972,6 +9063,7 @@ window.addEventListener('resize', () => closeTaskPriorityMenu(false));
 function renderThreadHeader() {
   const focusedGroup = document.activeElement?.closest('#conv-header [aria-controls="members-drawer"]')?.dataset.convId;
   const focusedWork = document.activeElement?.closest('#conv-header [aria-controls="work-drawer"]')?.dataset.agentId;
+  const focusedMem = document.activeElement?.closest('#conv-header [aria-controls="agent-memory-dialog"]')?.dataset.agentId;
   const head = $('conv-header');
   const group = B.isGroup(S.conv) ? groupInfo() : null;
   if (!group || head.querySelector('.gs-btn')?.dataset.convId !== String(S.conv.id)) clear(head);
@@ -9068,6 +9160,7 @@ function renderThreadHeader() {
   if (a.role === 'consul') head.classList.add('is-consul');
   const p = a.presence || {};
   const workBtn = workInspectorTrigger(a);
+  const memBtn = agentMemoryTrigger(a);
   head.append(avatar(a, 'md', { status: presenceDot(a) }),
     h('div', { class: 'conv-who' },
       h('div', { class: 'who-name' }, h('span', { text: a.display_name }),
@@ -9078,10 +9171,9 @@ function renderThreadHeader() {
           : p.effective_status === 'detached' ? 'detached: messages wait until a consumer attaches'
           : p.online ? modeListLabel(p.modes)
             : 'offline: messages wait until it reconnects'].filter(Boolean).join(', ') })),
-    ...(workBtn ? [workBtn] : []), searchToggle());
-  if (workBtn && focusedWork === String(a.id) && workBtn !== document.activeElement) {
-    workBtn.focus({ preventScroll: true });
-  }
+    ...[workBtn, memBtn].filter(Boolean), searchToggle());
+  const refocus = focusedWork === String(a.id) ? workBtn : focusedMem === String(a.id) ? memBtn : null;
+  if (refocus && refocus !== document.activeElement) refocus.focus({ preventScroll: true });
 }
 
 function nearBottom(box) { return box.scrollHeight - box.scrollTop - box.clientHeight <= 48; }
@@ -9419,11 +9511,7 @@ function messageNode(m, ctx, questions) {
     m.body ? h('div', { class: 'msg-body' }, renderBody(m.body, {
       mentions: mentions.length ? memberHandles().filter(handle => mentions.includes(handle)) : null,
       questions, renderHash: (value, index) => hashChips.chip(m.id, index, value),
-      onJumpMessage: (id, ev) => handleMessageRefClick(id, ev), onJumpTask: openTaskChatById,
-      onMiddleJumpTask: jumpToTaskId, taskTip: taskChipInfo,
-      canJumpProject, onJumpProject: openProjectById, onMiddleJumpProject: openProjectChatById,
-      projectTip: projectChipInfo,
-      canJumpMemory: S.role === 'owner' ? safeCanJumpMemory : null, onJumpMemory: safeJumpToMemory,
+      onJumpMessage: (id, ev) => handleMessageRefClick(id, ev), ...chipCtx(),
       onOpenAttachment: openAttachmentCitation, attachmentInfo: resolveAttachmentMeta })) : null,
     h('div', { class: 'file-list' }, (m.attachments || []).filter(isFileAttachment).map((f) => fileChip(f))),
     h('div', { class: 'image-strip' }, (m.attachments || []).filter((a) => !isFileAttachment(a)).map(postedThumb)));
@@ -10924,7 +11012,7 @@ function renderModeToggle() {
     seg.append(h('button', { type: 'button', role: 'radio', class: cls,
       'aria-label': modeLabel(m),
       'data-mode': m, 'aria-checked': String(on), tabindex: on ? '0' : '-1',
-      'data-tip': modeTip(m),
+      'data-tip': `${modeTip(m).replace(/\.$/, '')} (Tab to switch)`,
       onclick: () => pickMode(m, false) }, m === 'steer' ? icon('wake', 13) : null, h('span', { text: buttonLabel(m) })));
   }
   if (hadFocus) { const b = seg.querySelector('[aria-checked="true"]'); if (b) b.focus(); }
@@ -10938,6 +11026,20 @@ function pickMode(m, focus) {
   saveDraft();
   renderModeToggle();
   if (focus) { const b = $('compose-mode').querySelector(`[data-mode="${m}"]`); if (b) b.focus(); }
+}
+
+// Task #258 R4: on desktop, Tab / Shift+Tab in the composer cycles the delivery mode (wrapping); focus and caret stay.
+function canTabSwitchMode() {
+  return !isPhoneViewport() && (S.composeModes || []).length >= 2 && !$('compose-mode').hidden;
+}
+
+function cycleComposeMode(step) {
+  const modes = S.composeModes || [];
+  if (modes.length < 2) return;
+  const at = Math.max(0, modes.indexOf(composeMode()));
+  const next = modes[(at + step + modes.length) % modes.length];
+  pickMode(next, false);
+  $('compose-mode-status').textContent = `Delivery: ${modeLabel(next)}`;
 }
 
 // The mode a send from this composer uses: group chats and human DMs always queue.
@@ -13477,7 +13579,7 @@ function scheduleQuickMessages() {
   const qs = S.qs;
   clearTimeout(qs.msgTimer);
   const q = $('qs-input').value.trim();
-  if (!B.searchable(q, 2)) {
+  if (quickMode(q) === 'cmd' || !B.searchable(q, 2)) {
     qs.msgSeq = (qs.msgSeq || 0) + 1;
     if (qs.msgAbort) { qs.msgAbort.abort(); qs.msgAbort = null; }
     qs.msgs = []; qs.msgQ = '';
@@ -13512,7 +13614,7 @@ function quickMessageItems() {
   return qs.msgs.map((r) => {
     const who = senderLabel(r.sender);
     const where = quickConvLabel(r);
-    return { kind: shortTime(r.created_at), message: r, query: q,
+    return { key: 'msg:' + r.id, kind: shortTime(r.created_at), message: r, query: q,
       label: who === where ? who : `${who} in ${where}`, sub: B.plainExcerpt(r.snippet || r.excerpt || ''),
       avatar: r.sender && r.sender.kind === 'agent' ? (agentById(r.sender.id) || r.sender) : null,
       run: () => jumpToMessage(r.id, { convId: r.conversation_id }) };
@@ -14422,11 +14524,34 @@ function quickRecentItems(all) {
   return out;
 }
 
+// Task #258 R3: "#N" (exact IDs) and "/" (Senate commands, never for guests) come from the lazy quick-refs.js.
+// Until the user moves, the highlight stays on row 0 so a late Message #N becomes the Enter target; after arrows,
+// paging or a hover it follows its item.
+let quickRefs = null;
+
+function quickMode(q) {
+  if (q.startsWith('/') && !isGuest()) return 'cmd';
+  return /^#[0-9]*$/.test(q) ? 'id' : null;
+}
+
+function ensureQuickRefs() {
+  quickRefs = quickRefs || window.LyraQuickRefs || null;
+  if (quickRefs || !MOD.lazy) return Promise.resolve(quickRefs);
+  return MOD.lazy.load('quick-refs').then(() => (quickRefs = window.LyraQuickRefs || null));
+}
+
 function renderQuick() {
   const q = $('qs-input').value.trim();
+  const mode = quickMode(q);
   let recent = [];
   let local = [];
-  if (!q) {
+  let found = null;
+  if (mode) {
+    const ids = !quickRefs ? null : mode === 'cmd' ? { exact: quickRefs.commands(q), mentions: [] } : quickRefs.ids(q);
+    if (!ids) ensureQuickRefs().then(() => { if ($('qs-dialog').open) renderQuick(); }, () => {});
+    local = ids ? ids.exact : [];
+    found = ids ? ids.mentions : [];
+  } else if (!q) {
     recent = quickRecentItems(S.qs.all);
     const seen = new Set(recent.map((it) => it.key));
     const rest = S.qs.all.filter((it) => !seen.has(it.key));
@@ -14436,10 +14561,13 @@ function renderQuick() {
       .sort((a, b) => b.s - a.s || a.i - b.i);
     local = scored.map((x) => x.it);
   }
-  const found = quickMessageItems();
-  S.qs.items = local.concat(found);
+  S.qs.items = local.concat(found || quickMessageItems());
   const total = S.qs.items.length;
+  const kept = S.qs.userMoved && S.qs.selKey ? S.qs.items.findIndex((it) => it.key === S.qs.selKey) : -1;
+  S.qs.sel = kept >= 0 ? kept : S.qs.userMoved ? S.qs.sel : 0;
   S.qs.sel = total ? Math.max(0, Math.min(S.qs.sel, total - 1)) : 0;
+  if (kept >= 0) S.qs.page = B.pageForIndex(S.qs.sel, B.LIST_PAGE_SIZE);
+  $('qs-dialog').querySelector('.qs-hint').textContent = (mode && quickRefs?.hint[mode]) || 'Enter to open, arrows to move, Esc to close';
   const paged = B.paginate(S.qs.items, S.qs.page || 1, B.LIST_PAGE_SIZE);
   S.qs.page = paged.page;
   const start = (paged.page - 1) * B.LIST_PAGE_SIZE;
@@ -14450,31 +14578,38 @@ function renderQuick() {
   let lastSec = null;
   paged.items.forEach((it, offset) => {
     const i = start + offset;
-    const sec = it.message ? 'messages' : (!q && recent.length ? (i < recent.length ? 'recent' : 'all') : null);
+    const sec = it.sec || (it.message ? 'messages' : (!q && recent.length ? (i < recent.length ? 'recent' : 'all') : null));
     if (sec && sec !== lastSec) {
       list.append(h('li', { class: 'qs-section', role: 'presentation', id: 'qs-' + sec,
-        text: sec === 'recent' ? 'Recent' : sec === 'all' ? 'All' : 'Messages' }));
+        text: { recent: 'Recent', all: 'All', exact: 'Exact ID', mentions: `Messages mentioning ${q}`, commands: 'Senate' }[sec]
+          || 'Messages' }));
       lastSec = sec;
     }
     const li = h('li', { class: 'qs-item' + (it.message ? ' is-message' : ''), role: 'option', id: 'qs-opt-' + i,
       'aria-selected': String(i === S.qs.sel), 'data-msg-id': it.message ? it.message.id : null,
       'data-qs-key': it.key || null,
-      onclick: () => runQuick(i), onmousemove: () => { if (S.qs.sel !== i) { S.qs.sel = i; renderQuick(); } } },
+      onclick: () => runQuick(i), onmousemove: () => { if (S.qs.sel !== i) quickMoveTo(i); } },
       it.avatar ? avatar(it.avatar, 'sm') : h('span', { class: 'qs-icon', 'aria-hidden': 'true',
-        text: it.message ? '#' : it.kind[0] }),
+        text: it.glyph || (it.message ? '#' : it.kind[0]) }),
       h('span', { class: 'conv-text' }, h('span', { class: 'conv-title', text: it.label }),
         it.sub ? (it.message ? snippetNode(it.sub, it.query, 'conv-excerpt') : h('span', { class: 'conv-excerpt', text: it.sub })) : null),
-      h('span', { class: 'qs-kind', text: it.kind }));
+      h('span', { class: it.code ? 'qs-kind is-cmd' : 'qs-kind', text: it.kind }));
     list.append(li);
   });
-  if (!total) list.append(h('li', { class: 'list-empty', text: 'No matches' }));
+  if (!total) {
+    list.append(h('li', { class: 'list-empty',
+      text: q === '#' ? 'Type a number after # to open that message, task, chat or project' : 'No matches' }));
+  }
   renderPagerSlot('qs-pager', paged.page, paged.pages, total, B.LIST_PAGE_SIZE, 'Quick switcher pages',
     (p) => {
       S.qs.page = p;
       S.qs.sel = (p - 1) * B.LIST_PAGE_SIZE;
+      S.qs.userMoved = true;
+      S.qs.selKey = S.qs.items[S.qs.sel]?.key || null;
       renderQuick();
       $('qs-input').focus({ preventScroll: true });
     }, { compact: true, keepFocus: true });
+  S.qs.selKey = total ? S.qs.items[S.qs.sel].key || null : null;
   $('qs-input').setAttribute('aria-activedescendant', total ? 'qs-opt-' + S.qs.sel : '');
   const active = $('qs-opt-' + S.qs.sel);
   if (active) active.scrollIntoView({ block: 'nearest' });
@@ -14487,6 +14622,8 @@ function openQuick() {
   S.qs.all = quickItems();
   S.qs.sel = 0;
   S.qs.page = 1;
+  S.qs.userMoved = false;
+  ensureQuickRefs().catch(() => {});
   $('qs-input').value = '';
   scheduleQuickMessages();
   renderQuick();
@@ -14510,27 +14647,25 @@ $('qs-dialog').addEventListener('click', (ev) => {
     d.close();
   }
 });
-$('qs-input').addEventListener('input', () => { S.qs.sel = 0; S.qs.page = 1; scheduleQuickMessages(); renderQuick(); });
-$('qs-input').addEventListener('keydown', (ev) => {
+$('qs-input').addEventListener('input', () => { S.qs.sel = 0; S.qs.page = 1; S.qs.userMoved = false; scheduleQuickMessages(); renderQuick(); });
+// A user move: from now on the highlight follows this item when results change (Task #258 R3).
+function quickMoveTo(i) {
   const total = S.qs.items.length;
-  if (ev.key === 'ArrowDown') {
-    ev.preventDefault();
-    if (total) { S.qs.sel = Math.min(total - 1, S.qs.sel + 1); S.qs.page = B.pageForIndex(S.qs.sel, B.LIST_PAGE_SIZE); }
-    renderQuick();
-  } else if (ev.key === 'ArrowUp') {
-    ev.preventDefault();
-    if (total) { S.qs.sel = Math.max(0, S.qs.sel - 1); S.qs.page = B.pageForIndex(S.qs.sel, B.LIST_PAGE_SIZE); }
-    renderQuick();
-  } else if (ev.key === 'PageDown' && total) {
-    ev.preventDefault();
-    S.qs.sel = Math.min(total - 1, S.qs.sel + B.LIST_PAGE_SIZE);
+  if (total) {
+    S.qs.sel = Math.max(0, Math.min(total - 1, i));
     S.qs.page = B.pageForIndex(S.qs.sel, B.LIST_PAGE_SIZE);
-    renderQuick();
-  } else if (ev.key === 'PageUp' && total) {
+    S.qs.userMoved = true;
+    S.qs.selKey = S.qs.items[S.qs.sel].key || null;
+  }
+  renderQuick();
+}
+
+$('qs-input').addEventListener('keydown', (ev) => {
+  const step = { ArrowDown: 1, ArrowUp: -1, PageDown: B.LIST_PAGE_SIZE, PageUp: -B.LIST_PAGE_SIZE }[ev.key];
+  if (step) {
+    if (!S.qs.items.length && ev.key.startsWith('Page')) return;
     ev.preventDefault();
-    S.qs.sel = Math.max(0, S.qs.sel - B.LIST_PAGE_SIZE);
-    S.qs.page = B.pageForIndex(S.qs.sel, B.LIST_PAGE_SIZE);
-    renderQuick();
+    quickMoveTo(S.qs.sel + step);
   } else if (ev.key === 'Enter') { ev.preventDefault(); runQuick(S.qs.sel); }
 });
 $('qs-kbd').textContent = IS_MAC ? '⌘ K' : 'Ctrl K';
@@ -14601,14 +14736,15 @@ function nextUnread() {
 
 // Tab never moves focus between controls; in-mention picks handle, plain idle Tab opens unread menu.
 document.addEventListener('keydown', (ev) => {
-  if (ev.key !== 'Tab' || ev.isComposing) return;
+  if (ev.key !== 'Tab' || ev.isComposing || ev.keyCode === 229) return;
   const t = ev.target && ev.target.closest ? ev.target : null;
   const action = B.tabAction({ mentionOpen: S.mention.open || !!(commentsUI && commentsUI.isMentionOpen()), inComposer: ev.target === $('compose-body'), shift: ev.shiftKey,
     typing: isTyping(ev.target), inMenu: !!(t && t.closest('[role="menu"], [role="listbox"]')),
     dialogOpen: anyDialogOpen() || !!(MOD.senate && MOD.senate.isPopoverOpen()) || !!(t && t.closest('#senator-form')) || !!(pinsUI && pinsUI.isOpen()),
-    modifier: ev.ctrlKey || ev.metaKey || ev.altKey });
+    modifier: ev.ctrlKey || ev.metaKey || ev.altKey, modeSwitch: canTabSwitchMode() });
   if (action === 'mention') return;
   ev.preventDefault();
+  if (action === 'mode') { cycleComposeMode(ev.shiftKey ? -1 : 1); return; }
   if (action === 'unread' && !$('main').hidden && !ev.repeat) openUnreadMenu({ back: document.activeElement });
 }, true);
 
@@ -14900,8 +15036,18 @@ function initAgentMemoryDrawer() {
     toast,
     jumpToTask: (tid) => jumpToTaskId(tid),
     jumpToMessage: (mid, opts) => jumpToMessage(mid, opts),
-    onStateChange: () => { if (drawerResize) drawerResize.syncAria(); },
-    onCloseFocusFallback: (aid) => {
+    // Task #258 R5: the diary body gets chat's chips; each one closes the drawer (before) and then jumps.
+    renderRefs: (text, before) => (MOD.md ? MOD.md.renderInline(text, {
+      ...chipCtx(before), onJumpMessage: (id) => { before(); jumpToMessage(id); } }) : null),
+    onStateChange: () => syncAgentMemoryTriggers(),
+    onCloseFocusFallback: (aid, trigger) => {
+      if (trigger && trigger.matches && trigger.matches('[aria-controls="agent-memory-dialog"]')) {
+        const liveHeaderBtn = $('conv-header').querySelector(`[aria-controls="agent-memory-dialog"][data-agent-id="${CSS.escape(String(aid))}"]`);
+        if (liveHeaderBtn && liveHeaderBtn.getClientRects().length) {
+          liveHeaderBtn.focus({ preventScroll: true });
+          return;
+        }
+      }
       const row = Array.from(document.querySelectorAll('.agent-main')).find((b) => {
         const card = b.closest('[data-agent-id]');
         return card && card.dataset.agentId === String(aid);
@@ -14957,20 +15103,48 @@ function workInspectorTrigger(a) {
   if (isGuest() || !a || a.presence?.connector === 'mcp') return null;
   const waiting = Number(a.waiting || 0);
   const open = !!(workInspector && workInspector.isOpen() && workInspector.currentAgentId() === a.id);
+  const label = waiting > 0 ? `Work and queue, ${waiting} waiting` : 'Work and queue';
+  const badge = waiting > 99 ? '99+' : String(waiting);
   return h('button', {
     type: 'button',
-    class: 'conv-work-btn',
+    class: 'icon-btn conv-work-btn',
     'data-act': 'work-inspector',
     'data-agent-id': String(a.id),
+    'data-badge': waiting > 0 ? String(badge.length) : null,
     'aria-haspopup': 'dialog',
     'aria-controls': 'work-drawer',
     'aria-expanded': String(open),
-    'aria-label': waiting > 0 ? `Work and queue, ${waiting} waiting` : 'Work and queue',
-    'data-tip': 'Inspect live work and waiting queue',
+    'aria-label': label,
+    'data-tip': label,
     onclick: (ev) => openWorkInspector(a.id, ev.currentTarget),
-  },
-  h('span', { class: 'conv-work-label' }, 'Work', h('span', { class: 'conv-work-rest', text: ' and queue' })),
-  waiting > 0 ? h('span', { class: 'count-badge tnum conv-work-badge', 'aria-hidden': 'true', text: String(waiting) }) : null);
+  }, icon('tray', 17),
+  waiting > 0 ? h('span', { class: 'count-badge tnum conv-work-badge', 'aria-hidden': 'true', text: badge }) : null);
+}
+
+// Task #258 R2: Memory and diary sits between Work and queue and Search; MCP seats get it too, guests never.
+function agentMemoryTrigger(a) {
+  if (isGuest() || !a) return null;
+  const open = !!(agentMemoryDrawer && agentMemoryDrawer.isOpen() && agentMemoryDrawer.currentAgentId() === a.id);
+  return h('button', {
+    type: 'button',
+    class: 'icon-btn conv-mem-btn',
+    'data-act': 'agent-memory',
+    'data-agent-id': String(a.id),
+    'aria-haspopup': 'dialog',
+    'aria-controls': 'agent-memory-dialog',
+    'aria-expanded': String(open),
+    'aria-label': 'Memory and diary',
+    'data-tip': 'Memory and diary',
+    onclick: (ev) => openAgentMemoryDrawer(a.id, ev.currentTarget),
+  }, icon('book', 17));
+}
+
+function syncAgentMemoryTriggers() {
+  const openId = agentMemoryDrawer && agentMemoryDrawer.isOpen() ? agentMemoryDrawer.currentAgentId() : null;
+  document.querySelectorAll('#conv-header [aria-controls="agent-memory-dialog"]').forEach((el) => {
+    el.setAttribute('aria-expanded', String(openId != null && el.dataset.agentId === String(openId)));
+  });
+  if (drawerResize) drawerResize.syncAria();
 }
 
 function syncWorkDrawerTriggers() {

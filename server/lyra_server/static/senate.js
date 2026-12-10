@@ -251,6 +251,14 @@
     }
   }
 
+  // Ctrl+K "/" commands (Task #258 R3): jump to a Governance section by its heading id.
+  function goToSection(id) {
+    syncGovNav();
+    const entry = GOV.links.find((l) => l.h2.id === id);
+    if (entry) goToGovSection(entry);
+    return !!entry;
+  }
+
   function goToGovSection(entry) {
     GOV.pinned = entry;
     entry.sec.scrollIntoView({ block: 'start', behavior: mqReduceMotion.matches ? 'auto' : 'smooth' });
@@ -1193,6 +1201,7 @@
   // --- Lyra Server Storage ------------------------------------------------------
 
   function renderStorage(st) {
+    shownStorage = st || null;
     const box = clear($('storage'));
     if (!st) { box.append(h('p', { class: 'muted', text: 'Storage information is not available.' })); return; }
     const used = pct(st.used_pct);
@@ -1224,6 +1233,148 @@
     prune_backups: 'Delete all but the 5 newest backups?',
     all: 'Run every cleanup step: remove orphaned uploads, prune events older than 7 days, keep the 5 newest backups and compact the WAL?',
   };
+
+  // --- Task #258 R6: one cleanup card under the buttons, built from the storage shown before the run, r.storage and
+  //     r.cleaned (no backend change). It stays until dismissed or the next run.
+  let shownStorage = null;
+  let cleanupSeq = 0;
+  const CLEANUP_STEPS = { sweep_orphans: ['orphans'], prune_events: ['events'], prune_backups: ['backups'],
+    vacuum_wal: ['wal'], all: ['backups', 'events', 'orphans', 'wal'] };
+  const CLEANUP_RUNNING = {
+    sweep_orphans: ['Cleaning orphaned uploads…', 'Removing uploads that no message uses.'],
+    prune_events: ['Pruning old events…', 'Deleting server events older than 7 days.'],
+    prune_backups: ['Pruning old backups…', 'Keeping the 5 newest backups.'],
+    vacuum_wal: ['Compacting the WAL…', 'Folding the write-ahead log back into the database.'],
+    all: ['Running full cleanup…', 'Removing orphaned uploads, pruning events and backups, then compacting the WAL.'],
+  };
+  const CLEANUP_DONE = { sweep_orphans: 'Orphan cleanup', prune_events: 'Event pruning', prune_backups: 'Backup pruning',
+    vacuum_wal: 'WAL compaction', all: 'Full cleanup' };
+  const CLEAN_NOTE = { orphans: 'no orphaned uploads', events: 'no events older than 7 days', backups: 'no backups beyond the newest 5' };
+  const CARD_ICON = { ok: 'M12 21a9 9 0 100-18 9 9 0 000 18zM8.5 12.5l2.5 2.5 4.5-5',
+    clean: 'M12 21a9 9 0 100-18 9 9 0 000 18zM8.5 12.5l2.5 2.5 4.5-5',
+    bad: 'M12 21a9 9 0 100-18 9 9 0 000 18zM12 7.5v5.5M12 16.5h.01', spin: 'M12 3a9 9 0 109 9' };
+  const plural = (n, one, many) => `${fmtNum(n)} ${n === 1 ? one : many}`;
+
+  function cardIcon(kind) {
+    const svg = icon('check', 18);
+    svg.firstChild.setAttribute('d', CARD_ICON[kind]);
+    svg.classList.add('cleanup-ico', 'is-' + kind);
+    return svg;
+  }
+
+  // One row per step the run covered: { step, n (count, null for the WAL), label, bytes (floored at 0), head }.
+  function cleanupRows(action, c, before, after) {
+    const delta = (f) => (before && after ? Math.max(0, f(before) - f(after)) : 0);
+    return CLEANUP_STEPS[action].map((step) => {
+      if (step === 'backups') return { step, n: c.backups_removed || 0, label: c.backups_removed === 1 ? 'old backup removed' : 'old backups removed',
+        bytes: delta((x) => x.backups_bytes || 0), head: (n) => `Removed ${plural(n, 'old backup', 'old backups')}` };
+      if (step === 'events') return { step, n: c.events_deleted || 0, label: c.events_deleted === 1 ? 'old event deleted' : 'old events deleted',
+        bytes: 0, head: (n) => `Deleted ${plural(n, 'old event', 'old events')}` };
+      if (step === 'orphans') return { step, n: c.orphans_removed || 0, label: c.orphans_removed === 1 ? 'orphaned upload' : 'orphaned uploads',
+        bytes: delta((x) => (x.attachments_bytes || 0) + (x.thumbs_bytes || 0)), head: (n) => `Removed ${plural(n, 'orphaned upload', 'orphaned uploads')}` };
+      return { step, n: null, label: 'compacted', bytes: delta((x) => x.db_bytes || 0), head: () => 'Compacted the WAL' };
+    });
+  }
+
+  function cleanupCard(kind, action, parts) {
+    const card = h('div', { id: 'cleanup-card', class: 'cleanup-card is-' + kind, 'data-action': action,
+      role: kind === 'bad' ? 'alert' : 'status', 'aria-busy': kind === 'run' ? 'true' : null }, ...parts);
+    if (kind !== 'run') {
+      card.append(h('button', { type: 'button', class: 'icon-btn cleanup-x', 'aria-label': 'Dismiss cleanup result',
+        'data-tip': 'Dismiss', onclick: () => dismissCleanupCard(action) }, icon('close', 14)));
+    }
+    return card;
+  }
+
+  function cardHead(kind, title, sub) {
+    return [h('div', { class: 'cleanup-head' }, cardIcon(kind === 'run' ? 'spin' : kind), h('span', { class: 'cleanup-title', text: title })),
+      sub ? h('p', { class: 'cleanup-sub', text: sub }) : null];
+  }
+
+  function showCleanupCard(card) {
+    const slot = $('storage-result');
+    const old = slot.querySelector('#cleanup-card');
+    // Keep a status card in place while its content changes, so the polite live region is announced reliably.
+    if (old && old.getAttribute('role') === 'status' && card.getAttribute('role') === 'status') {
+      old.className = card.className;
+      old.dataset.action = card.dataset.action;
+      if (card.hasAttribute('aria-busy')) old.setAttribute('aria-busy', 'true'); else old.removeAttribute('aria-busy');
+      old.replaceChildren(...card.childNodes);
+      return old;
+    }
+    slot.replaceChildren(card);
+    return card;
+  }
+
+  function dismissCleanupCard(action) {
+    clear($('storage-result'));
+    const back = document.querySelector(`[data-cleanup="${CSS.escape(action)}"]`);
+    if (back && back.getClientRects().length) back.focus({ preventScroll: true });
+  }
+
+  function cleanupResultCard(action, r, before) {
+    const c = r.cleaned || {};
+    const after = r.storage || null;
+    const rows = cleanupRows(action, c, before, after);
+    const freed = before && after ? Math.max(0, (before.total_bytes || 0) - (after.total_bytes || 0)) : 0;
+    const counted = rows.filter((x) => x.n > 0);
+    if (!counted.length && freed <= 0) {
+      const notes = ['orphans', 'events', 'backups'].filter((k) => CLEANUP_STEPS[action].includes(k)).map((k) => CLEAN_NOTE[k]);
+      const list = notes.length > 1 ? `${notes.slice(0, -1).join(', ')} and ${notes[notes.length - 1]}` : notes[0];
+      const sub = list ? `${list[0].toUpperCase()}${list.slice(1)}. Nothing was removed.` : 'The WAL had nothing to compact. Nothing was removed.';
+      return cleanupCard('clean', action, cardHead('clean', 'Already clean', sub));
+    }
+    const single = action !== 'all';
+    const title = !single && freed > 0 ? `Freed ${fmtBytes(freed)}` : (single ? rows[0] : counted[0] || rows[0]).head(single ? rows[0].n : (counted[0] || rows[0]).n);
+    const went = before && after && freed > 0 ? ` Storage went from ${fmtBytes(before.total_bytes)} to ${fmtBytes(after.total_bytes)}.` : '';
+    const sub = `${CLEANUP_DONE[action]} finished just now.${single && freed > 0 ? ` Freed ${fmtBytes(freed)}.` : ''}${went}`;
+    const parts = cardHead('ok', title, sub);
+    if (freed > 0) {
+      const kept = Math.max(0, Math.min(100, 100 * (after.total_bytes || 0) / Math.max(1, before.total_bytes || 0)));
+      const keptEl = h('span', { class: 'cleanup-kept' });
+      const freedEl = h('span', { class: 'cleanup-freed' });
+      keptEl.style.width = kept + '%';
+      freedEl.style.width = (100 - kept) + '%';
+      parts.push(h('div', { class: 'cleanup-bar', role: 'img',
+        'aria-label': `Storage went from ${fmtBytes(before.total_bytes)} to ${fmtBytes(after.total_bytes)}` }, keptEl, freedEl));
+    }
+    parts.push(h('ul', { class: 'cleanup-steps' }, rows.map((x) => h('li', { class: x.n === 0 ? 'is-zero' : null, 'data-step': x.step },
+      h('span', {}, x.n == null ? h('b', { text: 'WAL' }) : h('b', { class: 'tnum', text: fmtNum(x.n) }), ' ', x.label),
+      x.bytes > 0 ? h('span', { class: 'cleanup-bytes tnum', text: fmtBytes(x.bytes) }) : null))));
+    return cleanupCard('ok', action, parts);
+  }
+
+  async function runCleanup(action, trigger) {
+    const seq = ++cleanupSeq;
+    const before = shownStorage;
+    const buttons = document.querySelectorAll('[data-cleanup]');
+    buttons.forEach((x) => { x.disabled = true; });
+    const [title, sub] = CLEANUP_RUNNING[action];
+    showCleanupCard(cleanupCard('run', action, cardHead('run', title, sub)));
+    let card = null;
+    try {
+      const r = await api('POST', '/api/v1/admin/cleanup', { action });
+      if (seq !== cleanupSeq) return;
+      card = cleanupResultCard(action, r, before);
+      if (r.storage) {
+        storageSnapshot = { data: r.storage, readAt: Date.now() };
+        renderStorage(r.storage);
+      }
+      schedule({ board: true });
+    } catch (e) {
+      if (seq !== cleanupSeq) return;
+      card = cleanupCard('bad', action, [...cardHead('bad', 'Cleanup stopped', e.message),
+        h('button', { type: 'button', class: 'ghost cleanup-retry', onclick: () => runCleanup(action, trigger) }, 'Try again')]);
+    } finally {
+      // The buttons stay disabled for the whole run, so no second run can overlap this one.
+      buttons.forEach((x) => { x.disabled = false; });
+    }
+    if (!card) return;
+    showCleanupCard(card);
+    // Disabling the button dropped its focus; give it back so the keyboard user keeps their place.
+    const ae = document.activeElement;
+    if ((!ae || ae === document.body) && trigger && trigger.isConnected) trigger.focus({ preventScroll: true });
+  }
 
 
 
@@ -1347,33 +1498,10 @@
         schedule({ board: true });
       } catch (e) { $('admin-error').textContent = e.message; }
     });
-    document.querySelectorAll('[data-cleanup]').forEach((b) => b.addEventListener('click', async () => {
+    document.querySelectorAll('[data-cleanup]').forEach((b) => b.addEventListener('click', () => {
       const action = b.dataset.cleanup;
       if (CLEANUP_CONFIRM[action] && !window.confirm(CLEANUP_CONFIRM[action])) return;
-      $('storage-error').textContent = '';
-      const buttons = document.querySelectorAll('[data-cleanup]');
-      buttons.forEach((x) => { x.disabled = true; });
-      $('storage-result').textContent = 'Cleaning up…';
-      try {
-        const r = await api('POST', '/api/v1/admin/cleanup', { action });
-        const c = r.cleaned || {};
-        const parts = [];
-        if (action === 'all' || action === 'sweep_orphans') parts.push(`${c.orphans_removed || 0} orphaned uploads removed`);
-        if (action === 'all' || action === 'prune_events') parts.push(`${c.events_deleted || 0} old events deleted`);
-        if (action === 'all' || action === 'prune_backups') parts.push(`${c.backups_removed || 0} old backups removed`);
-        if (c.wal_checkpointed) parts.push('WAL compacted');
-        $('storage-result').textContent = `Done: ${parts.join(', ')}.`;
-        if (r.storage) {
-          storageSnapshot = { data: r.storage, readAt: Date.now() };
-          renderStorage(r.storage);
-        }
-        schedule({ board: true });
-      } catch (e) {
-        $('storage-result').textContent = '';
-        $('storage-error').textContent = e.message;
-      } finally {
-        buttons.forEach((x) => { x.disabled = false; });
-      }
+      runCleanup(action, b);
     }));
   }
 
@@ -1392,6 +1520,8 @@
   }
 
   function resetSession() {
+    cleanupSeq++;
+    shownStorage = null;
     SB.page = 1;
     SB.q = '';
     SB.open = false;
@@ -1432,7 +1562,7 @@
     }
     for (const id of [
       'senate-error', 'senator-error', 'senate-seats', 'invites-count', 'admin-error',
-      'pool-status', 'pool-error', 'storage-result', 'storage-error',
+      'pool-status', 'pool-error', 'storage-result',
       'servers-count', 'servers-error', 'badge-feedback',
     ]) {
       const node = $(id);
@@ -1455,6 +1585,7 @@
     renderControl,
     renderRoleBadges,
     isPopoverOpen: () => !!POP.open,
+    goToSection,
     resetSession,
   };
 })(window);

@@ -33,7 +33,13 @@
 //     authorized projects render as warm amber chips (<button class="md-msg-ref md-project-ref"
 //     data-project-id>); unknown or unauthorized IDs render strictly as plain text.
 //   - "Conv #10" / "Conversation #333" / "Chat #5" / CJK session head (\u4f1a\u8bdd #10) and
-//     contiguous list/range runs stay plain text so conversation IDs never render as message chips.
+//     contiguous list/range runs never render as message chips.
+//
+// Task #258 R1:
+//   - Those conversation IDs parse into { t: 'convref', id } tokens. With render(text, { canJumpConv,
+//     onJumpConv }) the ones canJumpConv(id) allows become chips with a two-bubble icon
+//     (<button class="md-msg-ref md-conv-ref" data-conv-id>); otherwise they stay plain text. convTip(id)
+//     and onMiddleJumpConv(id, event) work like the project chip's.
 (function (root) {
   'use strict';
 
@@ -67,7 +73,7 @@
   var TASK_REF_ZH_RE = /^\u4efb\u52a1[^\S\r\n\v\f\u2028\u2029]*#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/;
   var PROJECT_REF_RE = /^projects?[^\S\r\n\v\f\u2028\u2029]+#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/i;
   var PROJECT_REF_ZH_RE = /^\u9879\u76ee[^\S\r\n\v\f\u2028\u2029]*#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/;
-  // Conversation ID guards: "Conv #10", "Conversation #333", "Chat #5", CJK session head (\u4f1a\u8bdd #10).
+  // Conversation references (Task #258 R1): "Conv #10", "Conversation #333", "Chat #5", CJK session head (\u4f1a\u8bdd #10).
   // Consumed as plain literal text (with any contiguous list/range run) so they never become message chips.
   var CONV_GUARD_RE = /^(?:conv(?:ersation)?s?|chats?)[^\S\r\n\v\f\u2028\u2029]+#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/i;
   var CONV_GUARD_ZH_RE = /^\u4f1a\u8bdd[^\S\r\n\v\f\u2028\u2029]*#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/;
@@ -666,8 +672,8 @@
         continue;
       }
 
-      // vi-c. Conversation ID guards: consume "Conv #10" / "Conversation #333" / "Chat #5" / CJK session head
-      // (and any contiguous list/range run) as plain text so they never parse as message refs.
+      // vi-c. Conversation references: "Conv #10" / "Conversation #333" / "Chat #5" / CJK session head, plus
+      // contiguous list/range runs, so they never parse as message refs (Task #258 R1: convref tokens).
       var rcg = null;
       if ((ch === 'C' || ch === 'c') && !(i > 0 && TASK_REF_BEFORE.test(s[i - 1]))) {
         runEnd = lineEnd(s, i);
@@ -677,12 +683,13 @@
         rcg = CONV_GUARD_ZH_RE.exec(s.slice(i, runEnd));
       }
       if (rcg) {
-        buf += rcg[0];
+        push({ t: 'convref', id: Number(rcg[1]), v: rcg[0] });
         i += rcg[0].length;
         while (i < runEnd) {
           var rcgc = TASK_RUN_CONT_RE.exec(s.slice(i, runEnd));
           if (!rcgc) break;
-          buf += rcgc[0];
+          buf += rcgc[1];
+          push({ t: 'convref', id: Number(rcgc[3]), v: rcgc[2] });
           i += rcgc[0].length;
         }
         continue;
@@ -1059,6 +1066,7 @@
   var REF_TASK_ICON = 'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM9 12l2 2 4-4';
   var REF_PROJECT_ICON = 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z';
   var REF_MEMORY_ICON = 'M6 4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18l-6-4-6 4V4z';
+  var REF_CONV_ICON = 'M3 5h12v8H8l-5 4zM18 9h3v8l-3-2.5h-6V13';
   var REF_IMAGE_ICON = 'M4 5.5h16a1.5 1.5 0 011.5 1.5v10a1.5 1.5 0 01-1.5 1.5H4A1.5 1.5 0 012.5 17V7A1.5 1.5 0 014 5.5zM8.5 10a1.25 1.25 0 100-2.5 1.25 1.25 0 000 2.5zM3 16l4.8-4.5 3.6 3.3 3-2.6L21 17';
   var REF_FILE_ICON = 'M6.5 3.5h7.5l4 4v13h-11.5zM14 3.5v4h4';
 
@@ -1136,7 +1144,8 @@
     btn.setAttribute('data-tip', tip);
     if (o.fullTip) btn.setAttribute('data-tip-full', '');
     if (doc.createElementNS) {
-      var iconPath = o.iconPath || (kind === 'task' ? REF_TASK_ICON : kind === 'project' ? REF_PROJECT_ICON : REF_MEMORY_ICON);
+      var iconPath = o.iconPath || (kind === 'task' ? REF_TASK_ICON : kind === 'project' ? REF_PROJECT_ICON
+        : kind === 'conv' ? REF_CONV_ICON : REF_MEMORY_ICON);
       var icon = svgIcon(doc, iconPath, 11);
       icon.setAttribute('class', 'md-ref-icon md-' + kind + '-ref-icon');
       btn.appendChild(icon);
@@ -1256,6 +1265,18 @@
               if (pInfo.fullTip !== false) pOpts.fullTip = true;
             }
             parent.appendChild(entityChip(tok, ctx, 'project', pLabel, ctx.onJumpProject, pOpts));
+          } else appendText(parent, tok.v, ctx);
+          break;
+        case 'convref':
+          if (!ctx.noRefs && ctx.canJumpConv && ctx.onJumpConv && ctx.canJumpConv(tok.id)) {
+            var cInfo = ctx.convTip ? ctx.convTip(tok.id) : null;
+            var cOpts = { onMiddle: ctx.onMiddleJumpConv || null };
+            if (cInfo && typeof cInfo === 'object') {
+              if (cInfo.tip) cOpts.tip = cInfo.tip;
+              if (cInfo.ariaLabel) cOpts.ariaLabel = cInfo.ariaLabel;
+              if (cInfo.fullTip) cOpts.fullTip = true;
+            }
+            parent.appendChild(entityChip(tok, ctx, 'conv', 'Open conversation #' + tok.id, ctx.onJumpConv, cOpts));
           } else appendText(parent, tok.v, ctx);
           break;
         case 'taskref':
@@ -1799,6 +1820,10 @@
       onJumpProject: typeof o.onJumpProject === 'function' ? o.onJumpProject : null,
       onMiddleJumpProject: typeof o.onMiddleJumpProject === 'function' ? o.onMiddleJumpProject : null,
       projectTip: typeof o.projectTip === 'function' ? o.projectTip : null,
+      canJumpConv: typeof o.canJumpConv === 'function' ? o.canJumpConv : null,
+      onJumpConv: typeof o.onJumpConv === 'function' ? o.onJumpConv : null,
+      onMiddleJumpConv: typeof o.onMiddleJumpConv === 'function' ? o.onMiddleJumpConv : null,
+      convTip: typeof o.convTip === 'function' ? o.convTip : null,
       onJumpTask: typeof o.onJumpTask === 'function' ? o.onJumpTask : null,
       onMiddleJumpTask: typeof o.onMiddleJumpTask === 'function' ? o.onMiddleJumpTask : null,
       taskTip: typeof o.taskTip === 'function' ? o.taskTip : null,

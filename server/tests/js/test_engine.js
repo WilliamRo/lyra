@@ -1290,6 +1290,26 @@
     assert.deep(allRefsOf('Conv #10 see #5705'), ['ref:5705:#5705']);
     assert.deep(allRefsOf('@conv #10'), ['ref:10:#10']);
     assert.deep(allRefsOf('my-chat #5'), ['ref:5:#5']);
+    // Task #258 R1: those conversation IDs are convref tokens (the "#" stays required, so "chat 5 times" is text).
+    function convRefsOf(src) {
+      var out = [];
+      (function walk(toks) {
+        (toks || []).forEach(function (t) {
+          if (t.t === 'convref') out.push(t.id + ':' + t.v);
+          else if (t.children) walk(t.children);
+        });
+      })(M.parse(src)[0].children);
+      return out;
+    }
+    assert.deep(convRefsOf('Conv #10'), ['10:Conv #10']);
+    assert.deep(convRefsOf('Convs #10, #11 and #12'), ['10:Convs #10', '11:#11', '12:#12']);
+    assert.deep(convRefsOf('Conversation #333 / #334'), ['333:Conversation #333', '334:#334']);
+    assert.deep(convRefsOf('Chat #5, #6'), ['5:Chat #5', '6:#6']);
+    assert.deep(convRefsOf('\u4f1a\u8bdd #10\u3001#11 \u548c #12'), ['10:\u4f1a\u8bdd #10', '11:#11', '12:#12']);
+    assert.deep(convRefsOf('Conv #10 see #5705'), ['10:Conv #10']);
+    assert.deep(convRefsOf('chat 5 times, conv 2 and Conversation 3'), [], 'no # means plain text');
+    assert.deep(convRefsOf('@conv #10 and my-chat #5'), [], 'handles and compound words stay out');
+    assert.deep(convRefsOf('Conv #1234567'), [], '7-digit conversation ID stays plain text');
     // messageRefs() strictly excludes projectref, taskref, guarded conv refs, code, links, and headings.
     assert.deep(
       M.messageRefs('Project #1 / #2; \u9879\u76ee #3; Conv #10, #11; Conversation #333; Chat #5; \u4f1a\u8bdd #12; see #42 and `Project #9` [Project #8](https://example.com)'),
@@ -1809,6 +1829,15 @@
     assert.eq(LB.tabAction({ inMenu: true }), 'block', 'inert inside a menu');
     assert.eq(LB.tabAction({ dialogOpen: true }), 'block', 'inert with a dialog open');
     assert.eq(LB.tabAction({ modifier: true }), 'block');
+    // Task #258 R4: in the desktop composer with two or more modes, Tab and Shift+Tab switch the delivery mode.
+    assert.eq(LB.tabAction({ inComposer: true, modeSwitch: true }), 'mode');
+    assert.eq(LB.tabAction({ inComposer: true, modeSwitch: true, shift: true }), 'mode', 'Shift+Tab cycles backwards');
+    assert.eq(LB.tabAction({ inComposer: true, modeSwitch: true, typing: true }), 'mode', 'the composer is a text field');
+    assert.eq(LB.tabAction({ mentionOpen: true, inComposer: true, modeSwitch: true }), 'mention', 'the open @ list keeps Tab');
+    assert.eq(LB.tabAction({ mentionOpen: true, inComposer: true, modeSwitch: true, shift: true }), 'block');
+    assert.eq(LB.tabAction({ inComposer: true, modeSwitch: true, modifier: true }), 'block', 'Ctrl/Alt/Meta+Tab stay inert');
+    assert.eq(LB.tabAction({ inComposer: true, modeSwitch: false }), 'block', 'fewer than two modes, or a phone: inert');
+    assert.eq(LB.tabAction({ modeSwitch: true }), 'unread', 'only the composer switches the mode');
   });
 
   test('board: reaction pills group by emoji, mark the viewer and toggle optimistically', function () {

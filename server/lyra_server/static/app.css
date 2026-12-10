@@ -1054,17 +1054,15 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .conv-header .who-name { display: flex; align-items: center; gap: .4rem; font-weight: 650; font-size: 1.02rem; min-width: 0; }
 .conv-header .who-name span:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .conv-header .who-sub { font-size: .78rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.conv-work-btn { flex: none; display: inline-flex; align-items: center; gap: .35rem; padding: .28rem .6rem;
-  border-radius: var(--r-pill); border: 1px solid var(--line); background: transparent; color: var(--text);
-  font: inherit; font-size: .8rem; font-weight: 500; line-height: 1.25; white-space: nowrap; cursor: pointer; }
-.conv-work-btn:hover { background: var(--hover); border-color: var(--line-strong); }
-.conv-work-btn[aria-expanded="true"] { background: var(--selected); border-color: var(--accent); color: var(--accent); }
-.conv-work-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.conv-work-btn .conv-work-badge { min-width: 16px; height: 16px; font-size: .68rem; padding: 0 4px; }
-@media (max-width: 479px) {
-  .conv-work-btn { padding: .24rem .48rem; font-size: .75rem; gap: .25rem; }
-  .conv-work-rest { display: none; }
-}
+/* Task #258 R2: Work and queue, Memory and diary as icon buttons; the badge sits on the tray's corner and
+   the button reserves 4 / 10 / 16 px to its right for a 1 / 2 / 3 character count. */
+.conv-work-btn { position: relative; }
+.conv-work-btn[aria-expanded="true"], .conv-mem-btn[aria-expanded="true"] { background: var(--selected); color: var(--accent); }
+.conv-work-btn .conv-work-badge { position: absolute; top: 1px; left: calc(50% + 1px); min-width: 16px; height: 16px;
+  padding: 0 4px; font-size: .64rem; pointer-events: none; }
+.conv-work-btn[data-badge="1"] { margin-right: 4px; }
+.conv-work-btn[data-badge="2"] { margin-right: 10px; }
+.conv-work-btn[data-badge="3"] { margin-right: 16px; }
 .conv-header.is-consul { box-shadow: inset 0 -2px 0 var(--consul-gold); }
 .task-strip.task-now { display: grid; grid-template-columns: max-content minmax(0, 1fr) auto auto;
   grid-area: auto; flex: none; align-items: center; gap: .2rem .75rem; min-width: 0; width: 100%;
@@ -1267,7 +1265,7 @@ mark.hit { color: inherit; background: light-dark(rgba(250, 204, 21, .4), rgba(2
 /* Attach image: a compact paperclip icon with a tooltip that also works when it is disabled. */
 .tip { position: relative; display: inline-flex; }
 .tip > :disabled { pointer-events: none; }
-#lyra-tip { position: fixed; z-index: 70; pointer-events: none; user-select: none; -webkit-user-select: none; width: max-content;
+#lyra-tip { position: fixed; inset: auto; margin: 0; border: 0; overflow: visible; z-index: 70; pointer-events: none; user-select: none; -webkit-user-select: none; width: max-content;
   max-width: min(260px, calc(100vw - 16px)); box-sizing: border-box; padding: .3rem .55rem;
   border-radius: 7px; background: var(--text); color: var(--card); box-shadow: var(--shadow-float);
   font-size: .76rem; font-weight: 500; line-height: 1.35; overflow-wrap: anywhere;
@@ -1771,6 +1769,8 @@ html[data-kb="1"] dialog.qs .qs-list { flex: 1 1 auto; min-height: 0; max-height
 .qs-item { display: flex; align-items: center; gap: .6rem; padding: .45rem .55rem; border-radius: 8px; cursor: pointer; }
 .qs-item[aria-selected="true"] { background: var(--selected); }
 .qs-kind { margin-left: auto; font-size: .72rem; color: var(--muted); }
+.qs-kind.is-cmd { flex: none; padding: .05rem .35rem; border: 1px solid var(--line-strong); border-radius: 5px;
+  font-family: var(--font-mono); color: var(--link); }
 .qs-icon { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: var(--code); color: var(--muted);
   font-size: .8rem; flex: none; }
 .qs-hint { font-size: .75rem; padding: .4rem .9rem .6rem; }
@@ -2877,8 +2877,8 @@ button.senate-count:hover, .senate-count[aria-expanded="true"] { box-shadow: 0 0
   .badge-color input[type="color"] { width: 24px; height: 24px; }
   .file-copy::after { inset: -5px 0; }
   /* Preserve subtle 44px vertical touch comfort via invisible hit area without horizontal bleed */
-  :where(.topbar .search-trigger, #fav-open, .qs-close, .conv-back, .conv-work-btn, .conv-search-btn) { position: relative; }
-  :where(.topbar .search-trigger, #fav-open, .qs-close, .conv-back, .conv-work-btn, .conv-search-btn)::after {
+  :where(.topbar .search-trigger, #fav-open, .qs-close, .conv-back, .conv-work-btn, .conv-mem-btn, .conv-search-btn) { position: relative; }
+  :where(.topbar .search-trigger, #fav-open, .qs-close, .conv-back, .conv-work-btn, .conv-mem-btn, .conv-search-btn)::after {
     content: ""; position: absolute; inset: -5px 0;
   }
   @media (hover: none), (pointer: coarse) {

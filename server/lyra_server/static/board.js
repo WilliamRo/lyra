@@ -37,9 +37,10 @@
 //   LyraBoard.atTop(box, edge) / atBottom(box, edge) -> scroll edges for lazy loading (80 px)
 //   LyraBoard.jumpPlan(id, loadedIds, convId, knownConvId) -> 'scroll' | 'around' | 'open' | 'locate'
 //   LyraBoard.searchPath(q, { convId, limit }) / searchable(q, min) / highlightParts(text, q)
-//   LyraBoard.tabAction({ mentionOpen, inComposer, shift, typing, inMenu, dialogOpen, modifier })
-//     -> 'mention' (Tab picks the @handle), 'unread' (Tab opens the Unread quick list, Task #26: plain Tab
-//     outside text fields, menus and dialogs) or 'block'; Tab never moves focus
+//   LyraBoard.tabAction({ mentionOpen, inComposer, shift, typing, inMenu, dialogOpen, modifier, modeSwitch })
+//     -> 'mention' (Tab picks the @handle), 'mode' (Task #258 R4: in the desktop composer with two or more
+//     delivery modes, Tab / Shift+Tab cycles the mode), 'unread' (Tab opens the Unread quick list, Task #26:
+//     plain Tab outside text fields, menus and dialogs) or 'block'; Tab never moves focus
 //   LyraBoard.unreadQuickList(convs)     -> the chats for the Unread quick list (Task #26): ownerUnread > 0 (the
 //     badge rule), those with unread mentions of the owner first, then the newest message first
 //   LyraBoard.unreadRowLabel(title, unread, mentions) -> "Route audit, 3 unread, 1 mention of you"
@@ -1297,6 +1298,7 @@
   function tabAction(opts) {
     var o = opts || {};
     if (o.mentionOpen && o.inComposer && !o.shift) return 'mention';
+    if (o.inComposer && o.modeSwitch && !o.mentionOpen && !o.modifier) return 'mode';
     if (!o.shift && !o.typing && !o.inComposer && !o.inMenu && !o.dialogOpen && !o.modifier) return 'unread';
     return 'block';
   }

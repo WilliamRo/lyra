@@ -1177,7 +1177,12 @@
           actionsEl
         );
 
-        var bodyNode = el(doc, 'div', { class: 'am-diary-body', text: entry.body || '' });
+        // Task #258 R5: message, task, project and conv refs are chat's chips; a click closes the drawer first.
+        var refs = deps.renderRefs ? deps.renderRefs(entry.body || '', function () {
+          dismiss({ navigating: true, immediate: true });
+        }) : null;
+        var bodyNode = refs ? el(doc, 'div', { class: 'am-diary-body' }, refs)
+          : el(doc, 'div', { class: 'am-diary-body', text: entry.body || '' });
 
         var card = el(doc, 'article', {
           class: 'am-diary-card',

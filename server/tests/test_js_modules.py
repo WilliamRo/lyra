@@ -284,7 +284,7 @@ class StaticHygieneTests(unittest.TestCase):
     self.assertLess(css_order.index('vendor/katex/katex.min.css'), app_idx)
     self.assertLess(css_order.index('imgpop.css'), app_idx)
     for after in ('guest.css', 'members.css', 'work-inspector.css', 'agent-memory.css',
-                  'comments.css', 'task-timeline.css', 'task-gantt.css'):
+                  'comments.css', 'task-timeline.css', 'task-gantt.css', 'senate.css'):
       self.assertGreater(css_order.index(after), app_idx)
 
   def test_lazy_bundle_form_submits_have_eager_guards(self):

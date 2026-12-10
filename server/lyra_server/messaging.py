@@ -2139,9 +2139,18 @@ class MessagingMixin:
     escaped = q.lower().replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
     like_pat = f'%{escaped}%'
     id_hit = re.fullmatch(r'#?(\d{1,9})', q)
+    order, order_args = 'm.id DESC', ()
     if id_hit:
+      exact = int(id_hit.group(1))
       where.append("(LOWER(m.body) LIKE ? ESCAPE '\\' OR m.id = ?)")
-      args.extend((like_pat, int(id_hit.group(1))))
+      args.extend((like_pat, exact))
+      # Task #258 B: the exact message leads the first page (Ctrl+K "#N"), so later pages leave it out. A page
+      # needs room for one more row: next_before then always comes from a row after it.
+      if lim > 1 and before is None:
+        order, order_args = '(m.id = ?) DESC, m.id DESC', (exact,)
+      elif lim > 1:
+        where.append('m.id != ?')
+        args.append(exact)
     else:
       where.append("LOWER(m.body) LIKE ? ESCAPE '\\'")
       args.append(like_pat)
@@ -2158,9 +2167,9 @@ class MessagingMixin:
       'JOIN conversations cv ON cv.id = m.conversation_id '
       'LEFT JOIN projects pr ON pr.id = cv.project_id '
       'LEFT JOIN tasks tk ON tk.id = cv.task_id '
-      f"WHERE {' AND '.join(where)} ORDER BY m.id DESC LIMIT ?"
+      f"WHERE {' AND '.join(where)} ORDER BY {order} LIMIT ?"
     )
-    rows = self.db.all(sql, (*args, lim))
+    rows = self.db.all(sql, (*args, *order_args, lim))
     ql = q.lower()
     results = []
     for r in rows:

@@ -5141,13 +5141,20 @@ class WiredBoardTests(unittest.TestCase):
             self.raw(chrome, 'Escape', 'Escape', 27)
           self.assertFalse(chrome.eval(menu_open))
           self.assertEqual(chrome.eval(active), want)
-      # ii. In text fields focus stays put and no tab character is typed.
+      # ii. In text fields focus stays put and no tab character is typed. In this two-mode agent DM, Tab and
+      #     Shift+Tab switch the delivery mode instead (Task #258 R4) and the caret stays where it was.
+      mode = "document.querySelector('#compose-mode [aria-checked=\"true\"]').dataset.mode"
       chrome.eval("(() => { const b = document.getElementById('compose-body'); b.focus(); b.value = 'draft';"
                   " b.setSelectionRange(5, 5); return true; })()")
+      self.assertEqual(chrome.eval(mode), 'queue')
       self.press_tab(chrome)
+      self.assertEqual(chrome.eval(mode), 'jump')
+      self.assertEqual(chrome.eval(active), 'compose-body')
       self.press_tab(chrome, True)
+      self.assertEqual(chrome.eval(mode), 'queue')
       self.assertEqual(chrome.eval(active), 'compose-body')
       self.assertEqual(chrome.eval("document.getElementById('compose-body').value"), 'draft')
+      self.assertEqual(chrome.eval("document.getElementById('compose-body').selectionStart"), 5)
       chrome.eval("(() => { const b = document.getElementById('compose-body'); b.value = ''; b.dispatchEvent(new Event('input')); return true; })()")
       # iii. The open @mention list still takes Tab: it inserts the highlighted handle.
       chrome.eval("document.querySelector('.conv-seg [data-conv-tab=\"group\"]')?.click(), true")
@@ -14679,7 +14686,8 @@ class WiredBoardTests(unittest.TestCase):
           const row = document.querySelector('[data-msg-id="{mid}"]');
           const pchips = Array.from(row.querySelectorAll('.md-project-ref'));
           const tchips = Array.from(row.querySelectorAll('.md-task-ref'));
-          const mchips = Array.from(row.querySelectorAll('.md-msg-ref:not(.md-project-ref):not(.md-task-ref):not(.md-memory-ref)'));
+          const mchips = Array.from(row.querySelectorAll('.md-msg-ref[data-msg-id]'));
+          const cchips = Array.from(row.querySelectorAll('.md-conv-ref'));
           const ps = getComputedStyle(pchips[0]);
           const ts = getComputedStyle(tchips[0]);
           const ms = getComputedStyle(mchips[0]);
@@ -14689,6 +14697,7 @@ class WiredBoardTests(unittest.TestCase):
             projHasIcon: pchips.every(b => !!b.querySelector('svg.md-project-ref-icon')),
             taskIds: tchips.map(b => b.dataset.taskId),
             msgIds: mchips.map(b => b.dataset.msgId),
+            convIds: cchips.map(b => b.dataset.convId),
             projColor: ps.color, projBg: ps.backgroundColor, projBorder: ps.borderTopColor,
             taskColor: ts.color, taskBg: ts.backgroundColor, taskBorder: ts.borderTopColor,
             msgColor: ms.color, msgBg: ms.backgroundColor, msgBorder: ms.borderTopColor,
@@ -14703,8 +14712,10 @@ class WiredBoardTests(unittest.TestCase):
         self.assertEqual(info['projLabels'][4], f'#{secret_id}')
         self.assertTrue(info['projHasIcon'])
         self.assertEqual(info['taskIds'], [str(t1)])
-        # Only the real message ref becomes a message chip; #999 and all Conv/Conversation/Chat/CJK session refs stay plain text.
+        # Only the real message ref becomes a message chip; #999 stays plain text. Conv/Conversation/Chat/CJK session
+        # refs are never message chips: for the Owner each one is a conv chip (Task #258 R1).
         self.assertEqual(info['msgIds'], [str(local_msg['id'])])
+        self.assertEqual(info['convIds'], [str(p1_conv), '333', '5', '10'])
         self.assertIn('#999', info['text'])
         self.assertIn(f'Conv #{p1_conv}', info['text'])
         self.assertIn('Conversation #333', info['text'])
@@ -14775,16 +14786,20 @@ class WiredBoardTests(unittest.TestCase):
     ginfo = cg.eval(f"""(() => {{
       const row = document.querySelector('[data-msg-id="{mid}"]');
       const pchips = Array.from(row.querySelectorAll('.md-project-ref'));
-      const mchips = Array.from(row.querySelectorAll('.md-msg-ref:not(.md-project-ref):not(.md-task-ref):not(.md-memory-ref)'));
+      const mchips = Array.from(row.querySelectorAll('.md-msg-ref[data-msg-id]'));
       return {{
         projIds: pchips.map(b => b.dataset.projectId),
         msgIds: mchips.map(b => b.dataset.msgId),
+        convIds: Array.from(row.querySelectorAll('.md-conv-ref')).map(b => Number(b.dataset.convId)),
+        guestConvs: [{p1_conv}, 333, 5, 10].filter(id => S.convs.some(c => c.id === id)),
         bodyText: document.body.textContent,
         tips: pchips.map(b => b.dataset.tip || ''),
       }};
     }})()""")
     self.assertEqual(ginfo['projIds'], [str(p1), str(p1), str(p1)])
     self.assertEqual(ginfo['msgIds'], [str(local_msg['id'])])
+    # A guest gets a conv chip only for a chat on their board (Task #258 R1).
+    self.assertEqual(ginfo['convIds'], ginfo['guestConvs'])
     self.assertNotIn('Top Secret Vault', ginfo['bodyText'])
     self.assertFalse(any('Top Secret Vault' in t for t in ginfo['tips']))
     # Guest clicking granted Project #p1 opens it in Projects tab.
@@ -17048,37 +17063,45 @@ class WiredBoardTests(unittest.TestCase):
     c.wait_for(f"S.conv?.id === {aa_conv}", timeout=6)
     self.assertIsNone(c.eval("document.querySelector('#conv-header [data-act=\"work-inspector\"]')"))
 
-    # Owner-to-Agent DM header shows "Work and queue" directly to the left of searchToggle().
+    # Owner-to-Agent DM header: Work and queue (tray icon), then Memory and diary, then searchToggle() (Task #258 R2).
     c.eval(f"openConv({kimi_conv}, {{user: true}})")
     c.wait_for(f"S.conv?.id === {kimi_conv} && !!document.querySelector('#conv-header [data-act=\"work-inspector\"]')", timeout=8)
     hdr_info = c.eval("""(() => {
       const btn = document.querySelector('#conv-header [data-act="work-inspector"]');
+      const mem = document.querySelector('#conv-header [data-act="agent-memory"]');
       const search = document.querySelector('#conv-header .conv-search-btn');
       return {
-        text: btn.querySelector('.conv-work-label')?.textContent?.trim() || '',
+        icon: btn.classList.contains('icon-btn') && !!btn.querySelector('svg'),
+        text: [...btn.childNodes].filter(n => !n.classList?.contains('conv-work-badge')).map(n => n.textContent).join('').trim(),
         badge: btn.querySelector('.conv-work-badge')?.textContent?.trim() || null,
         ariaLabel: btn.getAttribute('aria-label') || '',
         controls: btn.getAttribute('aria-controls'),
         expanded: btn.getAttribute('aria-expanded'),
         tip: btn.dataset.tip,
-        leftOfSearch: btn.nextElementSibling === search,
+        order: btn.nextElementSibling === mem && mem.nextElementSibling === search,
         agentId: btn.dataset.agentId,
       };
     })()""")
-    self.assertEqual(hdr_info['text'], 'Work and queue')
+    self.assertTrue(hdr_info['icon'], hdr_info)
+    self.assertEqual(hdr_info['text'], '', 'the label lives in the tooltip and the accessible name')
     if hdr_info['badge'] is not None:
       self.assertTrue(hdr_info['badge'].isdigit() and int(hdr_info['badge']) > 0, hdr_info)
       self.assertIn(f"{hdr_info['badge']} waiting", hdr_info['ariaLabel'])
+    else:
+      self.assertEqual(hdr_info['ariaLabel'], 'Work and queue')
     self.assertEqual(hdr_info['controls'], 'work-drawer')
     self.assertEqual(hdr_info['expanded'], 'false')
-    self.assertEqual(hdr_info['tip'], 'Inspect live work and waiting queue')
-    self.assertTrue(hdr_info['leftOfSearch'])
+    self.assertEqual(hdr_info['tip'], hdr_info['ariaLabel'])
+    self.assertTrue(hdr_info['order'])
     self.assertEqual(hdr_info['agentId'], str(kimi_pid))
 
-    # ArrowRight/ArrowLeft inside #conv-header steps seamlessly between Work and queue and Search.
+    # ArrowRight/ArrowLeft inside #conv-header steps between Work and queue, Memory and diary and Search.
     c.eval("document.querySelector('#conv-header [data-act=\"work-inspector\"]').focus()")
     self.board_key(c, 'ArrowRight', 39)
+    self.assertTrue(c.eval("document.activeElement?.dataset.act === 'agent-memory'"))
+    self.board_key(c, 'ArrowRight', 39)
     self.assertTrue(c.eval("document.activeElement?.classList.contains('conv-search-btn')"))
+    self.board_key(c, 'ArrowLeft', 37)
     self.board_key(c, 'ArrowLeft', 37)
     self.assertTrue(c.eval("document.activeElement?.dataset.act === 'work-inspector'"))
 
@@ -17171,6 +17194,7 @@ class WiredBoardTests(unittest.TestCase):
     self.board_click(cg, f'.conv-row[data-conv-id="{self.board.project_conv}"] .conv-main')
     cg.wait_for(f"S.conv?.id === {self.board.project_conv}", timeout=6)
     self.assertIsNone(cg.eval("document.querySelector('#conv-header [data-act=\"work-inspector\"]')"))
+    self.assertIsNone(cg.eval("document.querySelector('#conv-header [data-act=\"agent-memory\"]')"))
     self.assertEqual([e for e in cg.console_problems() if not expected_login_401(e)], [])
 
   def test_inline_comments_autogrow_and_sender_avatars_desktop_phone_guest(self):

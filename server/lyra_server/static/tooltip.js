@@ -12,6 +12,10 @@
   tip.id = 'lyra-tip';
   tip.setAttribute('role', 'tooltip');
   tip.hidden = true;
+  // Task #258 R5: a modal dialog sits in the top layer, above anything in the body. The tip is a manual popover,
+  // shown last so it is on top; without popover support it moves into the open dialog that holds its anchor.
+  const layered = typeof tip.showPopover === 'function';
+  if (layered) tip.popover = 'manual';
   content.append(text, key);
   tip.append(content);
   doc.body.append(tip);
@@ -57,6 +61,7 @@
     cancelAnimationFrame(frame);
     if (!tip.hidden) lastVisible = performance.now();
     tip.hidden = true;
+    if (layered && tip.matches(':popover-open')) tip.hidePopover();
     tip.style.left = tip.style.top = '';
     text.textContent = key.textContent = '';
     describe(null);
@@ -132,6 +137,11 @@
     describe(shortcut || text.textContent !== nameOf(target) ? target : null);
     if (tip.hidden) {
       tip.hidden = false;
+      if (layered) tip.showPopover();
+      else {
+        const host = anchor.closest('dialog[open]') || doc.body;
+        if (tip.parentNode !== host) host.append(tip);
+      }
       content.scrollTop = 0;
     }
     cancelAnimationFrame(frame);
