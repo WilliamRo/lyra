@@ -332,7 +332,7 @@ class WorkInspectorTests(ServerCase):
     self.assertIsNotNone(idle['last_conversation'])
     self.assertEqual(idle['last_conversation']['kind'], 'task')
 
-    # 6. Work Inspector preserves full_text + summary with 120/2000/8000 limits across now.progress, now.owner_progress, and external_work.
+    # 6. Work Inspector preserves full_text + summary with 240/2000/8000 limits across now.progress, now.owner_progress, and external_work.
     m_ft = self.api(owner, 'POST', 'messages', {'to': worker.pid, 'body': 'Check inspector full_text'})['message']['id']
     l_ft = self.claim(worker)
     self.api(worker, 'POST', f"deliveries/{l_ft['lease_id']}/delivered")

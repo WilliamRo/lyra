@@ -5,7 +5,7 @@ import unicodedata
 
 MAX_BULLET_FULL_TEXT = 2000
 MAX_PACKET_FULL_TEXT = 8000
-MAX_BULLET_SUMMARY = 120
+MAX_BULLET_SUMMARY = 240
 OWNER_ONLY_BULLET_FIELDS = frozenset(('full_text', 'summary'))
 
 
@@ -56,7 +56,7 @@ def clean_bullet_summary(raw):
   Returns:
     - None if omitted or empty/whitespace-only
     - False if raw is a non-None, non-str value
-    - sanitized single-line str (<= 120 chars with trailing '…' if clipped) otherwise.
+    - sanitized single-line str (<= 240 chars with trailing '…' if clipped) otherwise.
   """
   if raw is None:
     return None
