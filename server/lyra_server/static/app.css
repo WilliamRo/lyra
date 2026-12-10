@@ -1144,6 +1144,7 @@ html[data-kb="1"] .task-strip { display: none; }
 .hook-wait { display: flex; align-items: center; gap: .35rem; }
 .hook-wait .needs-item { grid-template-columns: minmax(0,1fr); }
 .hook-wait .needs-item:has(> .avatar) { grid-template-columns: auto minmax(0,1fr); }
+.needs-failed-row .needs-item:has(> .avatar) { grid-template-columns: auto minmax(0,1fr) auto; }   /* avatar, text and age on one line */
 .msg:not(.mine) .msg-foot { justify-content: flex-start; }
 .msg-foot .quiet { font-size: .76rem; min-height: 26px; padding: .1rem .35rem; }
 .msg-foot .receipt { margin-top: 0; }

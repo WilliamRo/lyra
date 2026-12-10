@@ -28,6 +28,8 @@ from .registry import HANDLE_RE, is_senator, progress_left_over
 
 
 PRIORITY = {'queue': 0, 'jump': 1}
+# The TTL sweep fails rows with 'not delivered within <label>'; an MCP seat's read settles them again (Task #256).
+_TTL_FAILED_SQL = "{col} LIKE 'not delivered within %'"
 COALESCE_MAX_ITEMS = 10
 COALESCE_MAX_BODY_BYTES = 32 * 1024
 _WAITING_CANDIDATES_SQL = """
@@ -2236,20 +2238,25 @@ class MessagingMixin:
     if not c.execute("SELECT 1 FROM presence WHERE principal_id=? AND connector='mcp'", (pid,)).fetchone():
       return False
     args = (conv_id, pid, up_to_id)
+    # A seat that reads is current, so a row the TTL failed while it was away settles with the waiting ones.
+    # Only the TTL reason qualifies: a revoked recipient or exhausted attempts stays failed.
     direct = c.execute(
-      "SELECT id, delivered_at FROM messages WHERE conversation_id=? AND recipient_id=? AND id<=? AND state='waiting' "
+      "SELECT id, delivered_at FROM messages WHERE conversation_id=? AND recipient_id=? AND id<=? "
+      f"AND (state='waiting' OR (state='failed' AND {_TTL_FAILED_SQL.format(col='state_reason')})) "
       "AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=messages.id)", args,
     ).fetchall()
     group = c.execute(
       "SELECT md.id, md.message_id FROM message_deliveries md JOIN messages m ON m.id=md.message_id "
-      "WHERE m.conversation_id=? AND md.recipient_id=? AND md.message_id<=? AND md.state='waiting'", args,
+      "WHERE m.conversation_id=? AND md.recipient_id=? AND md.message_id<=? "
+      f"AND (md.state='waiting' OR (md.state='failed' AND {_TTL_FAILED_SQL.format(col='md.state_reason')}))", args,
     ).fetchall()
     for row in direct:
       delivered_at = row['delivered_at'] if row['delivered_at'] is not None else now
       self._set_state(c, row['id'], 'delivered', 'mcp_auto_settled', delivered_at)
     for row in group:
       c.execute("UPDATE message_deliveries SET state='delivered', state_reason='mcp_auto_settled', "
-                "delivered_at=COALESCE(delivered_at, ?), lease_id=NULL, lease_until=NULL WHERE id=?", (now, row['id']))
+                "delivered_at=COALESCE(delivered_at, ?), failed_at=NULL, lease_id=NULL, lease_until=NULL WHERE id=?",
+                (now, row['id']))
       self._sync_group_message_state(c, row['message_id'], now)
     c.executemany("UPDATE delivery_attempts SET outcome='delivered', outcome_at=? "
                   "WHERE message_id=? AND recipient_id=? AND outcome IS NULL",
@@ -2259,7 +2266,7 @@ class MessagingMixin:
   def _set_state(self, c, mid, state, reason, now):
     pin_convs = self._pinned_convs(c, mid) if state == 'cancelled' else ()
     if state == 'delivered':
-      c.execute("UPDATE messages SET state='delivered', state_reason=?, delivered_at=?, "
+      c.execute("UPDATE messages SET state='delivered', state_reason=?, delivered_at=?, failed_at=NULL, "
                 'lease_id=NULL, lease_until=NULL WHERE id=?', (reason, now, mid))
     elif state == 'failed':
       c.execute("UPDATE messages SET state='failed', state_reason=?, failed_at=?, lease_id=NULL, "
@@ -2297,8 +2304,8 @@ class MessagingMixin:
     pin_convs = self._pinned_convs(c, mid) if new_state == 'cancelled' else ()
     if cur['state'] != new_state or cur['state_reason'] != reason:
       if new_state == 'delivered':
-        c.execute("UPDATE messages SET state='delivered', state_reason=NULL, delivered_at=COALESCE(delivered_at, ?) WHERE id=?",
-                  (now, mid))
+        c.execute("UPDATE messages SET state='delivered', state_reason=NULL, delivered_at=COALESCE(delivered_at, ?), "
+                  'failed_at=NULL WHERE id=?', (now, mid))
       elif new_state == 'failed':
         c.execute("UPDATE messages SET state='failed', state_reason=?, failed_at=COALESCE(failed_at, ?) WHERE id=?",
                   (reason, now, mid))
@@ -2856,7 +2863,9 @@ class MessagingMixin:
     ttl = self.settings.message_ttl_sec
     rows = c.execute(
       "SELECT id FROM messages m WHERE m.state='waiting' AND m.created_at < ? "
-      'AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id)',
+      'AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id) '
+      # An on-demand MCP seat polls when it wakes, so a long wait is not a failure.
+      "AND NOT EXISTS (SELECT 1 FROM presence pr WHERE pr.principal_id=m.recipient_id AND pr.connector='mcp')",
       (now - ttl,),
     ).fetchall()
     hours = ttl / 3600
@@ -2866,7 +2875,9 @@ class MessagingMixin:
       self._expire_open_steers_for_msg(c, r['id'], now, status='expired',
                                        reason=f'not delivered within {label}')
     drows = c.execute(
-      "SELECT id, message_id FROM message_deliveries WHERE state='waiting' AND created_at < ?",
+      "SELECT id, message_id FROM message_deliveries WHERE state='waiting' AND created_at < ? "
+      "AND NOT EXISTS (SELECT 1 FROM presence pr WHERE pr.principal_id=message_deliveries.recipient_id "
+      "AND pr.connector='mcp')",
       (now - ttl,),
     ).fetchall()
     for d in drows:

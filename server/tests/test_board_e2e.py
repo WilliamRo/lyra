@@ -7537,6 +7537,66 @@ class WiredBoardTests(unittest.TestCase):
         finally:
           c.close()
 
+  def test_needs_you_failed_delivery_auto_clears_and_can_be_dismissed(self):
+    """Task #256: a failed delivery leaves Needs you when a newer one lands or the agent replies, and the owner can
+    dismiss it; a newer failure shows again. The row keeps one line with its Dismiss button at 1440 and 390."""
+    board = self.board
+    seat = board.join('failed-seat', 'Failed seat', '', 'deepseek', checkin=False)
+    pid = seat.pid
+    for width, height in [(1440, 900), (390, 844)]:
+      with self.subTest(width=width):
+        c = Chrome().open_page(width, height, mobile=width < 600)
+        try:
+          qa_shots._start(c, self.proxy.base)
+          c.eval(f"""window.pid = {pid};
+            window.failedRow = () => document.querySelector('.needs-failed-row [data-agent-id="{pid}"]')?.closest('.needs-failed-row');
+            window.hasFailed = () => computeNeeds().some(n => n.agent.id === pid && n.kinds.includes('failed'));
+            window.refreshNeeds = () => {{ S.needs = computeNeeds(); renderNeeds(); renderTitle(); }};
+            S.failed.clear(); localStorage.removeItem(failedDismissKey()); S.dismissedFailed = null;
+            noteFailed(null, pid); refreshNeeds()""")
+          c.wait_for("!!failedRow()")
+          # One line: the avatar, text and age share a row, the Dismiss button sits to their right, nothing overflows.
+          geo = c.eval("""(() => {
+            const w = failedRow(), item = w.querySelector('.needs-item'), btn = w.querySelector('button.quiet');
+            const text = item.querySelector('.needs-text').getBoundingClientRect(), ago = item.querySelector('.ago').getBoundingClientRect();
+            const box = document.getElementById('needs').getBoundingClientRect(), wr = w.getBoundingClientRect();
+            return { sameLine: Math.abs(text.top + text.height / 2 - (ago.top + ago.height / 2)) < 14,
+                     inside: wr.right <= box.right + 1 && wr.left >= box.left - 1,
+                     btnRight: btn.getBoundingClientRect().left >= item.getBoundingClientRect().right - 1,
+                     noScroll: item.scrollWidth <= item.clientWidth + 1, label: btn.getAttribute('aria-label') };
+          })()""")
+          self.assertTrue(all(geo[k] for k in ('sameLine', 'inside', 'btnRight', 'noScroll')), geo)
+          self.assertIn('Failed seat', geo['label'])
+          badge = c.eval("document.getElementById('tab-needs').textContent")
+          # Dismiss hides it, updates the Agents badge and survives a reload of the state.
+          c.eval("failedRow().querySelector('button.quiet').click()")
+          c.wait_for("!failedRow() && !hasFailed()")
+          self.assertNotEqual(c.eval("document.getElementById('tab-needs').hidden ? '0' : document.getElementById('tab-needs').textContent"), badge)
+          self.assertIn(str(pid), c.eval("localStorage.getItem(failedDismissKey())"))
+          c.eval("S.dismissedFailed = null; refreshNeeds()")
+          self.assertFalse(c.eval("hasFailed()"))
+          # An older failed message in a loaded chat stays hidden; a newer failure shows again.
+          c.eval("noteLoaded([{ id: 1, state: 'failed', failed_at: now() - 100, recipient: { id: pid, kind: 'agent' } }], null); refreshNeeds()")
+          self.assertFalse(c.eval("hasFailed()"))
+          c.eval("noteFailed(null, pid); refreshNeeds()")
+          c.wait_for("hasFailed() && !!failedRow()")
+          # A newer delivery to the agent clears it; an older one does not.
+          c.eval("noteLoaded([{ id: 2, state: 'delivered', delivered_at: now() - 500, created_at: now() - 500, recipient: { id: pid, kind: 'agent' } }], null)")
+          self.assertTrue(c.eval("hasFailed()"))
+          c.eval("noteLoaded([{ id: 3, state: 'delivered', delivered_at: now() + 5, created_at: now() + 5, recipient: { id: pid, kind: 'agent' } }], null); refreshNeeds()")
+          self.assertFalse(c.eval("hasFailed()"))
+          self.assertFalse(c.eval("S.failed.has(pid)"))
+          # A reply from the agent clears it too, and a delivery event for it clears it live.
+          c.eval("localStorage.removeItem(failedDismissKey()); S.dismissedFailed = null; noteFailed(null, pid); refreshNeeds()")
+          c.wait_for("hasFailed()")
+          c.eval("noteLoaded([{ id: 4, state: 'delivered', created_at: now() + 9, sender: { id: pid, kind: 'agent' }, recipient: { id: 1, kind: 'owner' } }], null); refreshNeeds()")
+          self.assertFalse(c.eval("hasFailed()"))
+          c.eval("noteFailed(null, pid); clearFailed(failedAgentId(null, pid)); refreshNeeds()")
+          self.assertFalse(c.eval("hasFailed()"))
+          self.assertEqual(c.console_problems(), [])
+        finally:
+          c.close()
+
   def test_remote_mcp_read_all_switch_and_bronze_coin(self):
     """Task #242 v2: the Owner's read-all switch in the Remote MCP editor with its amber note, and the role coin:
     bronze while a Senator or Consul MCP seat reads only its own chats, the normal coin once read-all is on."""

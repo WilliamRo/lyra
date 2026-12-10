@@ -618,7 +618,7 @@ const S = {
   poolNotices: new Map(),
   agentDiagOpen: new Set(),
   pending: { dirty: emptyDirty(), timer: null }, receiptNodes: new Map(),
-  qs: { items: [], all: [], sel: 0, page: 1 }, needs: [], needsKeys: null, needsKey: null, failed: new Map(), notifyConvs: new Map(),
+  qs: { items: [], all: [], sel: 0, page: 1 }, needs: [], needsKeys: null, needsKey: null, failed: new Map(), dismissedFailed: null, notifyConvs: new Map(),
   noticeWatermarks: new Map(), noticeEpoch: 0, noticeSeeded: false, noticeDrain: Promise.resolve(),
   questions: [], questionKeys: null, questionsExpanded: false, currentQuestionKey: null,
   questionFetch: { seq: 0, committed: 0, timer: null, pendingOpens: new Set(), noticeKeys: null },
@@ -1135,6 +1135,7 @@ function showLogin(ended = false) {
   S.lastEventId = S.seenEventId = S.convsEventId = null; S.board = S.conv = S.msgsConvId = S.replyTo = null;
   S.conn.downSince = null; S.conn.replayEnds = 0;
   S.msgs = []; S.convs = []; S.people = []; S.staged = []; S.optimistic = []; S.needs = []; S.needsKeys = null; S.needsKey = null;
+  S.failed = new Map(); S.dismissedFailed = null;
   S.convArchive = freshConvArchive(); S.convFetches.clear();
   S.readInFlight = {};
   S.questions = []; S.questionKeys = null; S.questionFetch.noticeKeys = null; S.questionsExpanded = false; S.currentQuestionKey = null;
@@ -2804,12 +2805,14 @@ function onEvent(type, ev) {
   switch (type) {
     case 'message':
       queueMessageNotice(d);
+      if (!inReplay) clearFailed(d.sender_id);      // an agent that replies is reachable
       if (!inConv && d.conversation_id != null) S.cache.delete(d.conversation_id);
       invalidate({ convs: true, activity: !isGuest(), convAppend: inConv });
       historyActivityEvent(d);
       break;
     case 'message_state':
-      if (d.state === 'failed') noteFailed(d.conversation_id);
+      if (d.state === 'failed') noteFailed(d.conversation_id, d.recipient_id);
+      else if (d.state === 'delivered' && !inReplay) clearFailed(failedAgentId(d.conversation_id, d.recipient_id));
       if (!inConv && d.conversation_id != null) S.cache.delete(d.conversation_id);
       if (inConv && d.state === 'cancelled' && d.id != null && pinnedInfoFor(d.id)) {
         S.pinsCache.delete(d.conversation_id);
@@ -5296,10 +5299,48 @@ function renderQuotaAlert() {
 
 // --- Needs you ----------------------------------------------------------------
 
-function noteFailed(convId) {
+// The agent a delivery event is about: its recipient, or the agent of a direct chat when the event names none.
+function failedAgentId(convId, recipientId) {
+  if (recipientId != null) return ((S.board && S.board.agents) || []).some((x) => x.id === recipientId) ? recipientId : null;
   const c = S.convs.find((x) => x.id === convId);
   const a = c && c.kind === 'owner_agent' ? convAgents(c)[0] : null;
-  if (a) S.failed.set(a.id, { at: now(), convId });
+  return a ? a.id : null;
+}
+
+function noteFailed(convId, recipientId) {
+  const id = failedAgentId(convId, recipientId);
+  if (id != null) S.failed.set(id, { at: now(), convId });
+}
+
+// A newer delivery to the agent, or a reply from it, ends an older "a message to it failed" (Task #256).
+function clearFailed(agentId, since) {
+  const f = agentId != null ? S.failed.get(agentId) : null;
+  if (f && (since == null || since > f.at)) S.failed.delete(agentId);
+}
+
+const failedDismissKey = () => `lyra.ui.v2.failed-dismissed:${S.me ? S.me.principal_id : ''}`;
+
+// Dismissed failures, { agentId: failedAt }: a failure at or before that time stays hidden, a newer one shows.
+function dismissedFailed() {
+  if (!S.dismissedFailed) {
+    let o = {};
+    try { o = JSON.parse(localStorage.getItem(failedDismissKey()) || '{}') || {}; } catch (_e) { o = {}; }
+    const t = now();
+    for (const k of Object.keys(o)) if (typeof o[k] !== 'number' || t - o[k] > FAILED_WINDOW) delete o[k];
+    S.dismissedFailed = o;
+  }
+  return S.dismissedFailed;
+}
+
+function dismissFailed(agentId) {
+  const f = S.failed.get(agentId);
+  if (!f) return;
+  const d = dismissedFailed();
+  d[agentId] = Math.max(f.at, d[agentId] || 0);
+  try { localStorage.setItem(failedDismissKey(), JSON.stringify(d)); } catch (_e) { /* private mode: dismissed for this session */ }
+  S.needs = computeNeeds();
+  renderNeeds();
+  renderTitle();
 }
 
 function computeNeeds() {
@@ -5321,7 +5362,7 @@ function computeNeeds() {
       out.push({ agent: a, kind: 'unconfirmed', rank: 2, why: 'Delivery unconfirmed: check and retry', since });
     }
     const f = S.failed.get(a.id);
-    if (f) out.push({ agent: a, kind: 'failed', rank: 3, why: 'A message to it failed', since: f.at });
+    if (f && f.at > (dismissedFailed()[a.id] || 0)) out.push({ agent: a, kind: 'failed', rank: 3, why: 'A message to it failed', since: f.at });
   }
   // One entry per agent: the most urgent reason leads, the others follow.
   const byAgent = new Map();
@@ -5484,14 +5525,21 @@ function renderNeeds() {
       } else {
         const n = entry.n;
         const key = `a:${n.agent.id}`;
-        frag.append(h('button', { type: 'button', class: 'needs-item',
+        const row = h('button', { type: 'button', class: 'needs-item',
           'data-needs-key': key, 'data-agent-id': n.agent.id, 'data-kind': n.kind,
           'data-kinds': n.kinds.join(' '), 'data-tip': `${n.agent.display_name}: ${n.why}`,
           onclick: () => { S.needsKey = key; S.currentQuestionKey = null; renderNeeds(); openWith(n.agent); }, _d: n },
           avatar(n.agent, 'sm'),
           h('span', { class: 'needs-text' }, h('span', { class: 'needs-name', text: n.agent.display_name }),
             h('span', { class: 'needs-why', text: n.why })),
-          n.since ? agoNode(n.since) : null));
+          n.since ? agoNode(n.since) : null);
+        if (n.kinds.includes('failed')) {       // a failed delivery has no state to resolve, so the owner can clear it
+          const wrap = h('div', { class: 'hook-wait needs-failed-row' }, row,
+            h('button', { type: 'button', class: 'quiet', 'aria-label': `Dismiss failed message to ${n.agent.display_name}`,
+              onclick: () => dismissFailed(n.agent.id) }, 'Dismiss'));
+          wrap._k = key;
+          frag.append(wrap);
+        } else frag.append(row);
       }
     }
     if (paged.pages > 1) {
@@ -7988,8 +8036,12 @@ function applyConvMeta(r, id) {
 function noteLoaded(list, id) {
   S.optimistic = S.optimistic.filter((o) => !list.some((m) => m.client_msg_id && m.client_msg_id === o.client_msg_id));
   for (const m of list) {
-    if (m.state === 'failed' && m.recipient && m.recipient.kind === 'agent' && m.failed_at && now() - m.failed_at < FAILED_WINDOW
-      && !S.failed.has(m.recipient.id)) S.failed.set(m.recipient.id, { at: m.failed_at, convId: id });
+    const r = m.recipient;
+    if (m.state === 'failed' && r && r.kind === 'agent' && m.failed_at && now() - m.failed_at < FAILED_WINDOW) {
+      const f = S.failed.get(r.id);
+      if (!f || m.failed_at > f.at) S.failed.set(r.id, { at: m.failed_at, convId: id });
+    } else if (m.state === 'delivered' && r && r.kind === 'agent') clearFailed(r.id, m.delivered_at || m.created_at);
+    if (m.sender && m.sender.kind === 'agent') clearFailed(m.sender.id, m.created_at);
   }
 }
 

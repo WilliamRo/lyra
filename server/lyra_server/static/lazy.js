@@ -8,8 +8,8 @@
   var VERSIONS = {
     "agent-memory.css": "e0fae078",
     "agent-memory.js": "fad955b9",
-    "app.css": "9297d059",
-    "app.js": "93cd832b",
+    "app.css": "c5b48377",
+    "app.js": "8c16c971",
     "avatar.css": "dc1b801d",
     "avatar.js": "54edd38d",
     "board.js": "aa080d63",

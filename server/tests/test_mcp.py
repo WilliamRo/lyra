@@ -1206,6 +1206,74 @@ class McpPhase1Tests(unittest.TestCase):
     app.ack(other, peer_lease, 'delivered')
     self.assertEqual(app.message_view(mid)['state'], 'delivered')
 
+  def _sweep_far_future(self, app):
+    with app.db.tx() as c:
+      app.sweep_messages(c, app.now() + 10 * app.settings.message_ttl_sec)
+
+  def test_mcp_ttl_skips_on_demand_seats_and_a_read_settles_ttl_failures_only(self):
+    # Task #256: a MCP seat that is away is not a failed delivery, and an old TTL failure clears when it reads.
+    app, owner, bot, call, jar, base = self._receipt_fixture()
+    legacy_tok, legacy = self._join_agent(base, jar, PUBLIC_URL, handle='legacyttl', display_name='Legacy TTL')
+    waiting = app.send(owner, bot['id'], 'still waiting')['message']
+    other = app.send(owner, legacy['id'], 'legacy waiting')['message']
+    self._sweep_far_future(app)
+    # The on-demand seat's message stays waiting; a connector seat's message still expires as before.
+    self.assertEqual(app.message_view(waiting['id'])['state'], 'waiting')
+    self.assertEqual(app.message_view(other['id'])['state'], 'failed')
+    self.assertTrue(app.db.one('SELECT state_reason FROM messages WHERE id=?', (other['id'],))[0]
+                    .startswith('not delivered within'))
+    # Rows failed by an earlier sweep: one TTL failure, one permanent failure (a revoked recipient).
+    ttl_failed = app.send(owner, bot['id'], 'expired earlier')['message']
+    permanent = app.send(owner, bot['id'], 'recipient revoked')['message']
+    now = app.now()
+    with app.db.tx() as c:
+      for mid, reason in ((ttl_failed['id'], 'not delivered within 24 hours'), (permanent['id'], 'recipient revoked')):
+        c.execute("UPDATE messages SET state='failed', state_reason=?, failed_at=? WHERE id=?", (reason, now, mid))
+    cid = waiting['conversation_id']
+    call('read_conversation', conversation_id=cid)
+    row = app.db.one('SELECT state, state_reason, failed_at, delivered_at FROM messages WHERE id=?', (ttl_failed['id'],))
+    self.assertEqual((row['state'], row['state_reason'], row['failed_at']), ('delivered', 'mcp_auto_settled', None))
+    self.assertIsNotNone(row['delivered_at'])
+    row = app.db.one('SELECT state, state_reason, failed_at FROM messages WHERE id=?', (permanent['id'],))
+    self.assertEqual((row['state'], row['state_reason']), ('failed', 'recipient revoked'))
+    self.assertIsNotNone(row['failed_at'])
+    self.assertEqual(app.message_view(waiting['id'])['state'], 'delivered')
+
+  def test_mcp_group_ttl_skip_and_settle_clear_failed_at_but_keep_permanent_failures(self):
+    app, owner, bot, call, jar, base = self._receipt_fixture()
+    _, other = self._join_agent(base, jar, PUBLIC_URL)
+    project = self._json_req(base, 'POST', '/api/v1/projects', {
+      'name': 'TTL group', 'pm_principal_id': bot['id'], 'member_ids': [bot['id'], other['id']],
+    }, headers={'Origin': PUBLIC_URL}, jar=jar)[2]['project']
+    cid = project['conversation_id']
+    msg = app.send(owner, conversation_id=cid, body='@reader @legacybot first')['message']
+    self._sweep_far_future(app)
+    states = {r['recipient_id']: r['state'] for r in app.db.all(
+      'SELECT recipient_id, state FROM message_deliveries WHERE message_id=?', (msg['id'],))}
+    # The MCP seat's delivery is skipped; the connector seat's delivery expires.
+    self.assertEqual((states[bot['id']], states[other['id']]), ('waiting', 'failed'))
+    msg2 = app.send(owner, conversation_id=cid, body='@reader @legacybot second')['message']
+    msg3 = app.send(owner, conversation_id=cid, body='@reader @legacybot third')['message']
+    now = app.now()
+    with app.db.tx() as c:
+      for mid, reason in ((msg2['id'], 'not delivered within 24 hours'), (msg3['id'], 'delivery attempts exhausted')):
+        c.execute("UPDATE message_deliveries SET state='failed', state_reason=?, failed_at=? "
+                  "WHERE message_id=? AND recipient_id=?", (reason, now, mid, bot['id']))
+        c.execute("UPDATE message_deliveries SET state='delivered' WHERE message_id=? AND recipient_id=?",
+                  (mid, other['id']))
+        c.execute("UPDATE messages SET state='failed', state_reason='all deliveries failed', failed_at=? WHERE id=?",
+                  (now, mid))
+    call('read_conversation', conversation_id=cid)
+    ttl = app.db.one('SELECT state, state_reason, failed_at FROM message_deliveries WHERE message_id=? AND recipient_id=?',
+                     (msg2['id'], bot['id']))
+    self.assertEqual((ttl['state'], ttl['state_reason'], ttl['failed_at']), ('delivered', 'mcp_auto_settled', None))
+    perm = app.db.one('SELECT state, state_reason FROM message_deliveries WHERE message_id=? AND recipient_id=?',
+                      (msg3['id'], bot['id']))
+    self.assertEqual((perm['state'], perm['state_reason']), ('failed', 'delivery attempts exhausted'))
+    # The group message follows its deliveries, and the stale failure time is gone once it is delivered.
+    parent = app.db.one('SELECT state, failed_at FROM messages WHERE id=?', (msg2['id'],))
+    self.assertEqual((parent['state'], parent['failed_at']), ('delivered', None))
+
   def test_mcp_9_tools_senator_isolation_leases_waiters_and_presence(self):
     _d, settings, clock, app, base = self._boot(
       LYRA_MCP_MAX_WAITERS_PER_SEAT='1',
