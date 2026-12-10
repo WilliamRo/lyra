@@ -12,10 +12,11 @@ from pathlib import Path
 import secrets
 import sqlite3
 import threading
+import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 35
+SCHEMA_VERSION = 36
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
   'ON pools(provider, account_key) WHERE account_key IS NOT NULL'
@@ -193,6 +194,30 @@ def _seed_hooks_sql():
        "FROM policy_hooks WHERE updated_by IS NULL;")
 
 
+HANDOFF_RULE_NAME = 'Hand the baton on'
+
+
+def _seed_handoff_rule_sql():
+  """Task #260: the org rule for unmentioned stage verdicts, seeded in warn mode and only for task chats."""
+  now = "CAST(strftime('%s','now') AS REAL)"
+  return (
+    "INSERT INTO policy_hooks(scope,name,kind,action,chat_kinds,created_at,updated_at) "
+    f"SELECT 'org','{HANDOFF_RULE_NAME}','handoff_requires_mention','warn','[\"task\"]',{now},{now} "
+    "WHERE NOT EXISTS(SELECT 1 FROM policy_hooks WHERE scope='org' AND name='" + HANDOFF_RULE_NAME + "');"
+    "INSERT OR IGNORE INTO policy_hook_audit(rule_id,version,operation,updated_at,definition) "
+    "SELECT id,version,'seed',updated_at,'{\"scope\":\"org\",\"action\":\"warn\",\"kind\":\"handoff_requires_mention\"}' "
+    "FROM policy_hooks WHERE kind='handoff_requires_mention' AND updated_by IS NULL;"
+  )
+
+
+def seed_system_principal(conn, now):
+  """The built-in 'Lyra watchdog' principal (kind 'system'): it can post but never sign in and appears in no list."""
+  if conn.execute("SELECT 1 FROM principals WHERE kind='system'").fetchone():
+    return
+  conn.execute("INSERT INTO principals(kind, handle, display_name, status, created_at, admitted_at) "
+               "VALUES ('system', 'lyra', 'Lyra watchdog', 'admitted', ?, ?)", (now, now))
+
+
 def _schema_sql():
   return resources.files('lyra_server').joinpath('schema.sql').read_text('utf-8')
 
@@ -243,10 +268,13 @@ class Database:
         self.conn.executescript(
           'BEGIN;' + _schema_sql() + POOLS_ACCOUNT_KEY_INDEX_SQL + ';' +
           DELIVERY_ATTEMPTS_MSG_INDEX_SQL + ';' +
-          MESSAGES_COMMENT_INDEXES_SQL + _seed_hooks_sql() +
+          MESSAGES_COMMENT_INDEXES_SQL + _seed_hooks_sql() + _seed_handoff_rule_sql() +
           f"INSERT INTO meta VALUES ('schema_version', '{SCHEMA_VERSION}'); COMMIT;"
         )
         with self.tx() as c:
+          # The Lyra system principal is not created here: on a fresh database it would take id 1, which belongs
+          # to the Owner. The watchdog creates it the first time it has a nudge to post (an upgraded database
+          # gets it in the v36 migration).
           c.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('account_secret', ?)",
                     (secrets.token_hex(32),))
           c.execute(
@@ -726,6 +754,9 @@ COMMIT;""")
       if v == 34:
         self._migrate_v35()
         v = 35
+      if v == 35:
+        self._migrate_v36()
+        v = 36
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -793,6 +824,29 @@ COMMIT;""")
         log.warning('v35 migration: %d MCP Events row(s) point at missing parents', len(bad))
     finally:
       self.conn.execute('PRAGMA foreign_keys=ON')
+
+  def _migrate_v36(self):
+    """Task #260: watchdog columns, the Lyra system principal and the 'Hand the baton on' rule (in warn mode)."""
+    t_cols = {r[1] for r in self.conn.execute('PRAGMA table_info(tasks)')}
+    p_cols = {r[1] for r in self.conn.execute('PRAGMA table_info(projects)')}
+    steps = ['BEGIN IMMEDIATE;']
+    for name, ddl in (
+        ('watchdog_enabled', 'INTEGER NOT NULL DEFAULT 0 CHECK (watchdog_enabled IN (0, 1))'),
+        ('watchdog_idle_sec', 'INTEGER NOT NULL DEFAULT 900 CHECK (watchdog_idle_sec IN (600, 900, 1800, 3600, 7200))'),
+        ('watchdog_nudges', 'INTEGER NOT NULL DEFAULT 0'),
+        ('watchdog_last_nudge_at', 'REAL'),
+        ('watchdog_tripped_at', 'REAL'),
+        ('watchdog_dismissed_at', 'REAL')):
+      if name not in t_cols:
+        steps.append(f'ALTER TABLE tasks ADD COLUMN {name} {ddl};')
+    if 'watchdog_default' not in p_cols:
+      steps.append('ALTER TABLE projects ADD COLUMN watchdog_default INTEGER NOT NULL DEFAULT 0 '
+                   'CHECK (watchdog_default IN (0, 1));')
+    steps.append(_seed_handoff_rule_sql())
+    steps.append("UPDATE meta SET value='36' WHERE key='schema_version'; COMMIT;")
+    self.conn.executescript(''.join(steps))
+    with self.tx() as c:
+      seed_system_principal(c, time.time())
 
   # --- access --------------------------------------------------------------
 

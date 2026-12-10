@@ -920,6 +920,11 @@ def h_edit_task(ctx, tid):
   return ctx.app.save_task(ctx.principal, ctx.is_admin, ctx.body(), tid=int(tid))
 
 
+@route('POST', r'/api/v1/tasks/(\d+)/watchdog/dismiss', EITHER)
+def h_watchdog_dismiss(ctx, tid):
+  return ctx.app.watchdog_dismiss(ctx.principal, ctx.is_admin, int(tid))
+
+
 @route('GET', r'/api/v1/tasks/(\d+)/history', SHARED)
 def h_task_history(ctx, tid):
   return (ctx.app.guest_task_history(ctx.principal, int(tid)) if ctx.is_guest

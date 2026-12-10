@@ -2317,7 +2317,14 @@ class StageOneTests(ServerCase):
     self.api(b, 'PATCH', task, {'status': 'open', 'assignee_ids': [b.pid]})
     view = next(p for p in self.api(outside, 'GET', 'projects')['projects'] if p['id'] == pid)
     self.assertEqual(view['pm']['id'], b.pid)
-    self.assertEqual(view, next(p for p in self.api(o, 'GET', 'board')['projects'] if p['id'] == pid))
+    seen_by_owner = next(p for p in self.api(o, 'GET', 'board')['projects'] if p['id'] == pid)
+    # The Owner (and a Consul or the PM) also see the stall watchdog (Task #260); nobody else does.
+    self.assertNotIn('watchdog_default', view)
+    self.assertTrue(all('watchdog' not in t for t in view['tasks']))
+    self.assertIn('watchdog_default', seen_by_owner)
+    stripped = {**{k: v for k, v in seen_by_owner.items() if k != 'watchdog_default'},
+                'tasks': [{k: v for k, v in t.items() if k != 'watchdog'} for t in seen_by_owner['tasks']]}
+    self.assertEqual(view, stripped)
 
   def test_vendor_files_and_invalid_names(self):
     for name, mime in [('katex.min.css', 'text/css'), ('fonts/KaTeX_Main-Regular.woff2', 'font/woff2')]:
@@ -3184,7 +3191,7 @@ class SenateAndConsulTests(ServerCase):
       self.assertEqual(int(ver), SCHEMA_VERSION)
       self.assertIn('worker_ids', [r['name'] for r in db.all('PRAGMA table_info(task_history)')])
       self.assertIn('active_worker_principal_id', [r['name'] for r in db.all('PRAGMA table_info(tasks)')])
-      self.assertEqual(SCHEMA_VERSION, 35)
+      self.assertEqual(SCHEMA_VERSION, 36)
       self.assertIn('name', [r['name'] for r in db.all('PRAGMA table_info(pools)')])
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_memory_revisions'"))
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_diary'"))
@@ -6286,7 +6293,7 @@ class ProjectAvatarTests(ServerCase):
       self.assertEqual(v9['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 35)
+        self.assertEqual(SCHEMA_VERSION, 36)
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_mentions'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_message_mentions_principal'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_guest_projects_project'"))
@@ -6648,7 +6655,9 @@ class StageFiveHSenateTests(ServerCase):
       tables_sql = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('meta', 'role_policies') ORDER BY name"
 
       def dump(conn):
-        return {t: sorted((tuple(r) for r in conn.execute(f'SELECT * FROM "{t}"')), key=repr)
+        # The v36 upgrade adds one principal, the built-in Lyra watchdog (kind 'system'); every other row must be kept.
+        return {t: sorted((tuple(r) for r in conn.execute(
+                  f'SELECT * FROM "{t}"' + (" WHERE kind != 'system'" if t == 'principals' else ''))), key=repr)
                 for t in [r[0] for r in conn.execute(tables_sql)]}
       conn = sqlite3.connect(str(restored))
       try:
@@ -9003,7 +9012,7 @@ class AccountPoolRenameTests(ServerCase):
       self.assertEqual(pre['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 35)
+        self.assertEqual(SCHEMA_VERSION, 36)
         self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), SCHEMA_VERSION)
         cols = [r['name'] for r in db.all('PRAGMA table_info(pools)')]
         self.assertIn('name', cols)
@@ -9176,7 +9185,7 @@ class RosterOrderTests(ServerCase):
   def test_v30_to_v31_migration_owner_prefs_and_backup(self):
     from lyra_server.db import Database
 
-    self.assertEqual(SCHEMA_VERSION, 35)
+    self.assertEqual(SCHEMA_VERSION, 36)
     self.assertIn('owner_prefs', backup.TABLES)
 
     data_dir = Path(tmpdir())

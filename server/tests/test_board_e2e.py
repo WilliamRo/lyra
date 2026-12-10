@@ -11846,10 +11846,15 @@ class WiredBoardTests(unittest.TestCase):
       down()
     last_row_start = ((5 - 1) // cols) * cols
     self.assertEqual(c.eval("[...document.querySelectorAll('#tf-assignees .member-grid button')].indexOf(document.activeElement)"), last_row_start)
+    down()  # Task #260: the stall watchdog switch sits between the assignees and the actions (Quiet for is disabled while off)
+    self.assertTrue(c.eval("document.activeElement.matches('#tf-watchdog .wd-switch')"))
     down()
     self.assertTrue(c.eval("document.activeElement.matches('#task-dialog [data-close]')"))
     up()
+    self.assertTrue(c.eval("document.activeElement.matches('#tf-watchdog .wd-switch')"))
+    up()
     self.assertEqual(c.eval("[...document.querySelectorAll('#tf-assignees .member-grid button')].indexOf(document.activeElement)"), last_row_start)
+    down()
     down()
     right()
     self.assertEqual(c.eval("document.activeElement.id"), 'tf-submit')
@@ -11878,7 +11883,11 @@ class WiredBoardTests(unittest.TestCase):
     up()
     self.assertEqual(c.eval("document.activeElement.id"), 'tf-use-latest')
     up()
+    self.assertTrue(c.eval("document.activeElement.matches('#tf-watchdog .wd-switch')"))
+    up()
     self.assertTrue(c.eval("document.activeElement.closest('#tf-assignees') !== null"))
+    down()
+    self.assertTrue(c.eval("document.activeElement.matches('#tf-watchdog .wd-switch')"))
     down()
     self.assertEqual(c.eval("document.activeElement.id"), 'tf-use-latest')
     enter()
@@ -11961,7 +11970,9 @@ class WiredBoardTests(unittest.TestCase):
     right()  # How many (2)
     self.assertTrue(c.eval("document.activeElement.matches('.auto-count [value=\"2\"]')"))
     c.wait_for("!$('tf-submit').disabled && !!document.querySelector('.auto-preview .auto-row')", timeout=5)
-    down()  # Skips "Will assign" preview rows -> Cancel
+    down()  # Skips "Will assign" preview rows -> the stall watchdog switch (Task #260)
+    self.assertTrue(c.eval("document.activeElement.matches('#tf-watchdog .wd-switch')"))
+    down()
     self.assertTrue(c.eval("document.activeElement.matches('#task-dialog [data-close]')"))
     right()  # Create task
     self.assertEqual(c.eval("document.activeElement.id"), 'tf-submit')
@@ -11992,8 +12003,11 @@ class WiredBoardTests(unittest.TestCase):
     self.assertTrue(c.eval("document.activeElement.matches('.auto-count [value=\"1\"]')"))
     down()  # Choose members instead
     self.assertTrue(c.eval("document.activeElement.matches('.auto-empty button')"))
-    down()  # Cancel
+    down()  # The stall watchdog switch (Task #260), then Cancel
+    self.assertTrue(c.eval("document.activeElement.matches('#tf-watchdog .wd-switch')"))
+    down()
     self.assertTrue(c.eval("document.activeElement.matches('#task-dialog [data-close]')"))
+    up()
     up()  # Back to Choose members instead
     self.assertTrue(c.eval("document.activeElement.matches('.auto-empty button')"))
     enter()

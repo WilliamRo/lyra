@@ -931,12 +931,12 @@ class SchemaV35Tests(Task253Base):
     return path, saved_subs, saved_out
 
   def test_a_v34_database_upgrades_keeping_its_subscriptions_queue_and_foreign_keys(self):
-    self.assertEqual(SCHEMA_VERSION, 35)
+    self.assertEqual(SCHEMA_VERSION, 36)
     path, subs, out = self.make_v34_copy()
     self.assertTrue(subs and out)
     db = Database(path)
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '35')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '36')
       cols = {r[1]: r for r in db.conn.execute('PRAGMA table_info(mcp_event_subscriptions)')}
       self.assertEqual(cols['conversation_id'][3], 0)                              # nullable now
       out_cols = {r[1] for r in db.conn.execute('PRAGMA table_info(mcp_event_outbox)')}
@@ -959,7 +959,7 @@ class SchemaV35Tests(Task253Base):
       db.close()
     again = Database(path)                                                          # re-opening changes nothing
     try:
-      self.assertEqual(again.one("SELECT value FROM meta WHERE key='schema_version'")[0], '35')
+      self.assertEqual(again.one("SELECT value FROM meta WHERE key='schema_version'")[0], '36')
     finally:
       again.close()
 
@@ -985,7 +985,7 @@ class SchemaV35Tests(Task253Base):
       raw.close()
     db = Database(path)                                                             # the next start finishes the job
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '35')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '36')
       caps = json.loads(db.one("SELECT capabilities FROM presence WHERE connector='mcp' LIMIT 1")[0])
       self.assertTrue(caps['images'] and caps['files'])
     finally:
@@ -1008,7 +1008,7 @@ class SchemaV35Tests(Task253Base):
       conn.close()
     db = Database(path)
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '35')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '36')
       cols = {r[1]: r for r in db.conn.execute('PRAGMA table_info(mcp_event_subscriptions)')}
       self.assertEqual(cols['conversation_id'][3], 0)
     finally:

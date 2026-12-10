@@ -30,7 +30,7 @@ class HookMigrationTests(unittest.TestCase):
         conn.execute("INSERT INTO meta VALUES('schema_version','31')")
         conn.execute("INSERT INTO meta VALUES('account_secret','fixture')")
       db = Database(path)
-      self.assertEqual(db._version(), 35)
+      self.assertEqual(db._version(), 36)
       defaults = db.all('SELECT * FROM policy_hooks ORDER BY id')
       self.assertEqual({r['kind'] for r in defaults}, set(HINTS) - {'forbid_terms'})
       self.assertTrue(all(r['enabled'] and r['action'] == 'warn' for r in defaults))

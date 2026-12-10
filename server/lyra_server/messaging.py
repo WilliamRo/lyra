@@ -737,7 +737,7 @@ class MessagingMixin:
                 and now - orig['hook_seen'] <= self.settings.checkin_ttl_sec
                 and loads(orig['hook_caps'], {}).get('hook_repair') is True)
       warnings = self.message_hook_warnings(sender, conv, body, comment_thread_id is not None,
-                                            awaiting_owner, hook_fallback, final, repair)
+                                            awaiting_owner, hook_fallback, final, repair, c=c)
       warning_json = dumps(warnings) if warnings else None
       if group_chat:
         mode = (mode or 'queue').lower()
@@ -1559,7 +1559,7 @@ class MessagingMixin:
       if isinstance(act, (int, float)) and act > ref:
         ref = act
       summary, bullets = r['summary'], loads(r['bullets'])
-      if rows[mid]['sender_kind'] not in ('owner', 'agent') or (
+      if rows[mid]['sender_kind'] not in ('owner', 'agent', 'system') or (
           rows[mid]['conversation_id'] in shared and not viewer_is_owner):
         summary, bullets = coarse_progress(r['phase'], bullets)
       elif not viewer_is_owner and isinstance(bullets, list):
@@ -2356,6 +2356,12 @@ class MessagingMixin:
                 'VALUES (?, ?, ?, ?, ?)', (cand['msg_id'], lease_id, now, until, agent['id']))
     view = self.message_view(cand['msg_id'], c=c, viewer=agent)
     view['progress_audience'] = audience(c, view['conversation_id'], view['sender']['kind'])
+    if view['sender']['kind'] == 'system':
+      # A host that has not announced `system_sender` knows only owner, agent and guest turns and would refuse an
+      # unknown kind outright. It sees the Lyra watchdog as a teammate, flagged so it can still tell.
+      caps = c.execute('SELECT capabilities FROM presence WHERE principal_id=?', (agent['id'],)).fetchone()
+      if not (caps and loads(caps['capabilities'], {}).get('system_sender') is True):
+        view['sender'] = {**view['sender'], 'kind': 'agent', 'system': True}
     if view['sender']['kind'] == 'guest':
       view['sender_badge'] = 'Guest'
       view['guest_scope'] = ('Share general information for this group only. '

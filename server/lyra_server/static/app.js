@@ -791,6 +791,7 @@ const ICONS = {
   warn: 'M12 3.6L2.6 20h18.8zM12 9.6v4.6M12 16.8v.3',
   tray: 'M3.5 13h5l1.5 2.5h4l1.5-2.5h5M6 5.5h12l2.5 7.5v5a1.5 1.5 0 01-1.5 1.5H5A1.5 1.5 0 013.5 18v-5z',
   book: 'M6 4.5h12v15H6zM9.5 4.5v15M12.5 9h3',
+  clock: 'M12 21a9 9 0 100-18 9 9 0 000 18zM12 7.5V12l3 2',
 };
 function icon(name, size) {
   const svg = document.createElementNS(SVG_NS, 'svg');
@@ -5487,13 +5488,16 @@ function mentionNeeds() {
 
 function policyWaits() {
   if (!['admin', 'owner'].includes(S.me?.role)) return [];
-  return (S.board?.needs_you || []).map(c => ({ kind: 'wait', key: 'w:' + c.message_id, c }));
+  const out = (S.board?.needs_you || []).map(c => ({ kind: 'wait', key: 'w:' + c.message_id, c }));
+  for (const p of S.board.projects || []) for (const s of p.tasks || []) if (s.watchdog?.needs_you) out.push({ kind: 'wait', key: 's:' + s.id, s });
+  return out;
 }
+
 
 function openPolicyWait(entry) {
   S.needsKey = entry.key;
   S.currentQuestionKey = null;
-  return openConv(entry.c.conversation_id, { user: true, around: entry.c.message_id });
+  return entry.s ? openConv(entry.s.conversation_id, { user: true }) : openConv(entry.c.conversation_id, { user: true, around: entry.c.message_id });
 }
 
 async function dismissPolicyWait(id) {
@@ -5594,15 +5598,18 @@ function renderNeeds() {
             h('span', { class: 'needs-why', text: why })),
           c.last?.created_at ? agoNode(c.last.created_at) : null));
       } else if (entry.kind === 'wait') {
-        const id = entry.c.message_id, conv = S.convs.find(c => c.id === entry.c.conversation_id);
+        const s = entry.s, id = s ? 'Task #' + s.id : '#' + entry.c.message_id, conv = !s && S.convs.find(c => c.id === entry.c.conversation_id);
         const agent = conv?.kind === 'owner_agent' && convAgents(conv)[0];
-        const waitRow = h('div', { class: 'hook-wait' },
+        const waitRow = h('div', { class: 'hook-wait' + (s ? ' needs-failed-row' : '') },
           h('button', { type: 'button', class: 'needs-item', 'data-needs-key': entry.key,
-            onclick: () => openPolicyWait(entry), _d: entry }, agent ? avatar(agent, 'sm') : null, h('span', { class: 'needs-text' },
-            h('span', { class: 'needs-name', text: conv ? convTitle(conv) : 'Message #' + id }),
-            h('span', { class: 'needs-why', text: 'May need your reply · #' + id }))),
-          h('button', { type: 'button', class: 'quiet', 'aria-label': 'Dismiss reminder for #' + id,
-            onclick: () => dismissPolicyWait(id) }, 'Dismiss'));
+            onclick: () => openPolicyWait(entry), _d: entry },
+            s ? h('span', { class: 'avatar avatar-sm needs-stall-disc' }, icon('clock', 15)) : agent ? avatar(agent, 'sm') : null,
+            h('span', { class: 'needs-text' },
+              h('span', { class: 'needs-name', text: s ? `${id}: ${s.title}` : conv ? convTitle(conv) : 'Message ' + id }),
+              h('span', { class: 'needs-why', text: s ? 'Lyra stopped nudging' : 'May need your reply · ' + id })),
+            s ? agoNode(s.watchdog.tripped_at) : null),
+          h('button', { type: 'button', class: 'quiet', 'aria-label': 'Dismiss reminder for ' + id,
+            onclick: () => s ? MOD.lazy.load('task-watchdog').then(() => LyraTaskWatchdog.dismiss(s)) : dismissPolicyWait(entry.c.message_id) }, 'Dismiss'));
         waitRow._k = 'w:' + entry.key;
         frag.append(waitRow);
       } else if (entry.kind === 'comment') {
@@ -9498,6 +9505,7 @@ function draftCardConfig(message, spec, index, config) {
 
 function messageNode(m, ctx, questions) {
   const mine = isMine(m);
+  const sys = m.sender?.kind === 'system', last = sys && /^Lyra watchdog, last automatic nudge:/.test(m.body);
   const team = S.conv.kind === 'agent_agent';
   const group = B.isGroup(S.conv);
   const humanSender = !mine && !m.local && m.sender && (m.sender.kind === 'owner' || m.sender.kind === 'guest');
@@ -9535,7 +9543,7 @@ function messageNode(m, ctx, questions) {
     m.reply_to ? h('button', { type: 'button', class: 'quote', 'data-reply-to': m.reply_to.id,
       'data-tip': 'Jump to the message this replies to', 'aria-label': `Jump to the replied message. ${quoted}`,
       onclick: () => jumpToMessage(m.reply_to.id) }, h('span', { class: 'quote-text', text: quoted })) : null,
-    m.body ? h('div', { class: 'msg-body' }, renderBody(m.body, {
+    m.body ? h('div', { class: 'msg-body' }, renderBody(sys ? m.body.replace(/^Lyra watchdog(, last automatic nudge)?:\s*(.)/, (_, l, c) => l ? 'Last automatic nudge: ' + c : c.toUpperCase()) : m.body, {
       mentions: mentions.length ? memberHandles().filter(handle => mentions.includes(handle)) : null,
       questions, renderHash: (value, index) => hashChips.chip(m.id, index, value),
       onJumpMessage: (id, ev) => handleMessageRefClick(id, ev), ...chipCtx(),
@@ -9573,19 +9581,19 @@ function messageNode(m, ctx, questions) {
   }
   const rx = reactionRow(m);
   if (rx) bubble.append(rx);
-  if (m.id && !m.local) foot.append(favorites.foot(m.id));
+  if (m.id && !m.local && !sys) foot.append(favorites.foot(m.id));
   bubble.append(foot);
-  const tools = msgTools(m);
+  const tools = !sys && msgTools(m);
   if (tools) bubble.append(tools);
   const tapped = tools && m.id != null && S.rx.tapped === String(m.id);
-  const node = h('div', { class: 'msg' + (mine ? ' mine' : '') + (m.local ? ' local' : '') + (tapped ? ' is-tools' : ''),
+  const node = h('div', { class: 'msg' + (mine ? ' mine' : '') + (m.local ? ' local' : '') + (tapped ? ' is-tools' : '') + (sys ? ' sys-note' + (last ? ' is-last' : '') : ''),
     'data-msg-id': m.id || '',
     // A row is focusable by script only (the board never moves focus on Tab): see onMsgKey.
     tabindex: m.id != null && !m.local ? '-1' : null,
     oncontextmenu: (ev) => onMsgContextMenu(ev, m),
     onkeydown: (ev) => onMsgKey(ev, m) });
   if (!mine) {
-    const av = avatar(m.sender, 'sm');
+    const av = sys ? icon(last ? 'warn' : 'clock', 16) : avatar(m.sender, 'sm');
     node.append(interactiveSender
       ? h('button', { type: 'button', class: 'msg-avatar-btn', 'aria-haspopup': 'menu',
           'aria-label': `${m.sender.display_name} actions`,
@@ -9602,7 +9610,7 @@ function messageNode(m, ctx, questions) {
 }
 
 function canReply(m) {
-  return !isMine(m) && !!S.conv && !S.conv.read_only && S.conv.kind !== 'agent_agent' && m.id != null && !m.local;
+  return !isMine(m) && m.sender?.kind !== 'system' && !!S.conv && !S.conv.read_only && S.conv.kind !== 'agent_agent' && m.id != null && !m.local;
 }
 
 function startReply(m) {
@@ -12551,6 +12559,7 @@ async function openProjectDialog(p) {
     if (seq !== projectDialogSeq || !S.me || $('main').hidden) return;
   }
   setMemberPicker('pf-members', agents, p?.members || [], p?.pm_principal_id, false);
+  mountWatchdogSlot('pf-watchdog', 'mountProject', p ? 'watchdog_default' in p && { enabled: p.watchdog_default } : !isGuest() && {});
   if (!$('project-dialog').open) $('project-dialog').showModal();
   $('pf-name').focus();
 }
@@ -12724,6 +12733,7 @@ $('project-form').addEventListener('submit', async (ev) => {
   const body = { name: $('pf-name').value.trim(), description: $('pf-desc').value.trim() || null,
     pm_principal_id: lead, member_ids: ids.slice() };
   if (!body.name) { $('pf-error').textContent = 'Enter a project name.'; return; }
+  Object.assign(body, $('pf-watchdog')._wd?.fields());
   try {
     let r;
     if (editingProject) {
@@ -12759,6 +12769,15 @@ let pendingTaskEdit = null;
 function taskEditOrigin() {
   const tab = currentTab();
   return tab === 'projects' ? `projects:${S.view.activeProjectId}:${S.view.projectView}` : `${tab}:${S.navigation}`;
+}
+
+function mountWatchdogSlot(id, kind, st) {
+  const slot = $(id), seq = slot._seq = (slot._seq || 0) + 1;
+  slot._wd = null;
+  slot.replaceChildren();
+  slot.hidden = !st;
+  if (st) MOD.lazy.load('task-watchdog').then(() => { if (seq === slot._seq) slot._wd = LyraTaskWatchdog[kind](slot, st); },
+    (err) => { if (seq === slot._seq) renderLazyError(slot, () => mountWatchdogSlot(id, kind, st), err); });
 }
 
 async function openTaskDialog(p, t, preset) {
@@ -12815,6 +12834,8 @@ async function openTaskDialog(p, t, preset) {
       if (!isCurrent()) return;
     }
     setMemberPicker('tf-assignees', p.members, t?.assignees || [], t ? taskLeaderId(t) : null, !!t);
+    const wp = projectById(p.id) || p;
+    mountWatchdogSlot('tf-watchdog', 'mountTask', t ? t.watchdog : 'watchdog_default' in wp && { enabled: wp.watchdog_default });
     if (!t && typeof mountTaskAssignment === 'function') mountTaskAssignment(p);
     taskDialogOpenSeq = seq;
     if (!$('task-dialog').open) $('task-dialog').showModal();
@@ -12844,6 +12865,7 @@ $('task-form').addEventListener('submit', async (ev) => {
   }
   if (!body.title) { $('tf-error').textContent = 'Enter a task title.'; return; }
   if (body.status === 'blocked') body.blocked_reason = $('tf-blocked').value.trim() || null;
+  Object.assign(body, $('tf-watchdog')._wd?.fields());
   const seq = taskDialogSeq;
   const task = editingTask;
   const project = taskProject;
@@ -12970,7 +12992,8 @@ function renderTaskStrip(task) {
   const note = B.currentWork(task);
   const workers = task?.now || [];
   const blocked = task?.status === 'blocked';
-  strip.hidden = !blocked && !workers.length && !note;
+  const wd = task?.watchdog?.enabled && task.watchdog;
+  strip.hidden = !blocked && !workers.length && !note && !wd;
   if (strip.hidden) {
     delete strip.dataset.tip;
     delete strip.dataset.taskId;
@@ -12985,7 +13008,7 @@ function renderTaskStrip(task) {
     const absolute = [by, at ? fullTime(at) : ''].filter(Boolean).join(' · ');
     tips.push(label + ': ' + tip + (absolute ? ' · ' + absolute : ''));
     name.append(label + ': ' + full, by ? ', ' + by : '', at ? agoNode(at, ', ') : '', '. ');
-    strip.append(h('span', {class: 'strip-label' + (label === 'Blocked' ? ' is-blocked' : ''), text: label}),
+    strip.append(h('span', {class: 'strip-label' + ({Blocked: ' is-blocked', Stalled: ' is-blocked', Nudged: ' is-warn'}[label] || ''), text: label}),
       h('span', {class: 'strip-body'}, body),
       h('span', {class: 'strip-meta'}, by, by && at ? ' · ' : '', at ? agoNode(at) : null));
   }
@@ -13020,6 +13043,12 @@ function renderTaskStrip(task) {
     } else {
       line(task.status === 'in_review' ? 'In review' : 'Waiting', note.summary, note.summary, actor, note.at);
     }
+  }
+  if (wd) {
+    const q = `after ${Math.round(wd.idle_sec / 60)} min of quiet`;
+    const [label, body, at] = wd.state === 'tripped' ? ['Stalled', 'Lyra stopped nudging', wd.tripped_at]
+      : wd.state === 'nudged' ? ['Nudged', `Nudge ${wd.nudges} of 2 sent, next ${q}`, wd.last_nudge_at] : ['Watchdog', 'On, nudges ' + q];
+    line(label, body, body, null, at);
   }
   name.append('Open the task timeline.');
   strip.append(h('span', {class:'strip-chevron', 'aria-hidden':'true', text:'›'}), name);

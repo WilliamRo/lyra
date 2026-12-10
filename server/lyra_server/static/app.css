@@ -1072,6 +1072,7 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .task-strip:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .strip-label { grid-column: 1; font-weight: 600; }
 .strip-label.is-blocked { color: var(--bad); }
+.strip-label.is-warn { color: var(--warn); }
 .strip-body, .strip-meta, .strip-action, .strip-worker > b {
   min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .strip-body { grid-column: 2; }
@@ -1175,6 +1176,16 @@ html[data-kb="1"] .task-strip { display: none; }
   box-shadow: 0 0 0 3px var(--info-wash); }
 .msg.live.is-stale .bubble { border-color: color-mix(in srgb, var(--warn) 55%, var(--line)); }
 .msg.live .msg-head .live-tag { font-size: .7rem; color: var(--accent); font-weight: 600; }
+.msg.sys-note { grid-template-columns: auto minmax(0, 1fr); gap: .55rem; padding: .5rem .75rem; font-size: .88rem;
+  border: 1px dashed color-mix(in srgb, var(--warn) 45%, var(--line)); border-radius: 10px;
+  background: color-mix(in srgb, var(--warn) 5%, transparent); }
+.msg.sys-note.is-last { border-style: solid; }
+.sys-note > svg { color: var(--warn); margin-top: .2rem; }
+.sys-note > .bubble { padding: 0; border: 0; background: none; }
+.msg.sys-note:not(.mine) > .bubble > .msg-head { padding-left: 0; }
+.sys-note .msg-head strong { color: var(--text); }
+.sys-note .msg-body { font-size: inherit; }
+.needs-stall-disc { display: grid; place-items: center; color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); }
 
 .new-pill { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(var(--composer-h, 120px) + 10px);
   z-index: 3; background: var(--accent); color: var(--accent-text); border-radius: var(--r-pill); box-shadow: var(--shadow-float);

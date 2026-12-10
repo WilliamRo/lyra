@@ -7,7 +7,7 @@ from functools import cached_property
 
 from .db import dumps, loads
 from .events import ApiError
-from .messaging import QUESTION_FENCE
+from .messaging import QUESTION_FENCE, _extract_mentions
 from .questions import parse_question_spec
 
 CHAT_KINDS = ('owner_agent', 'agent_agent', 'project', 'task')
@@ -19,6 +19,8 @@ HINTS = {
   'no_local_paths': 'Replace the local path with a relative reference.',
   'no_private_ips': 'Replace the private network address with a public description.',
   'forbid_terms': 'Remove the configured term from this message.',
+  'handoff_requires_mention': "Verdicts hand the baton on: @mention who acts next (builder, reviewer, QA or Consul), "
+                              "or write 'no handoff' if the task ends here.",
 }
 PRIVACY = ('no_chat_secrets', 'no_local_paths', 'no_private_ips')
 NAME = re.compile(r'[^\W\d_][\w -]{0,63}\Z')
@@ -59,6 +61,78 @@ def _private_ip(text):
                                   or (a, b) in ((192, 168), (169, 254)) or a == 100 and 64 <= b <= 127):
       return True
   return False
+
+
+# Task #260: a stage verdict opens the message and must say who acts next. Case-sensitive on purpose: prose that merely
+# uses the words ("we may hold off", "a pass over the code") is not a verdict.
+VERDICT_LINE = re.compile(r'^[ \t]*(?:[-*+\u2022][ \t]+|\d{1,2}[.)][ \t]+)?(?:\*\*|__)?[ \t]*(?:Verdict[ \t]*:[ \t]*)?'
+                          r'(?:\*\*|__)?[ \t]*(?:PASS|HOLD|FAIL|BLOCKED)(?![A-Za-z0-9]|_[A-Za-z0-9])')
+VERDICT_PHRASE = re.compile(r'(?<![A-Za-z0-9_])(?:QA pass(?:ed)?|QA fail|CR PASS|CR HOLD|Deployed live|Released live'
+                            r'|ready for (?:review|CR|QA))(?![A-Za-z0-9_])')
+INLINE_CODE = re.compile(r'(`+)(?:(?!\1).)+?\1')
+VERDICT_LINES = 4
+NO_HANDOFF = 'no handoff'
+
+
+def _verdict_prose(prose):
+  """The first non-empty lines of agent prose, without quotes or inline code (fenced code is already gone)."""
+  lines = []
+  for line in prose.splitlines():
+    prefix = QUOTE_PREFIX.match(line)
+    if prefix and '>' in prefix[0]:
+      continue
+    line = INLINE_CODE.sub(' ', line)
+    if line.strip():
+      lines.append(line)
+    if len(lines) == VERDICT_LINES:
+      break
+  return lines
+
+
+def stage_verdict(prose):
+  """The verdict word or phrase that opens the message, or None."""
+  for line in _verdict_prose(prose):
+    hit = VERDICT_LINE.match(line)
+    if hit:
+      return re.search(r'PASS|HOLD|FAIL|BLOCKED', hit[0])[0]
+    hit = VERDICT_PHRASE.search(line)
+    if hit:
+      return hit[0]
+  return None
+
+
+def has_stage_verdict(prose):
+  return stage_verdict(prose) is not None
+
+
+@dataclass(frozen=True)
+class HookContext:
+  """Facts about the chat a message is posted in. None means "unknown": hooks/test has no chat."""
+  task_status: object = None
+  members: object = None        # lowercase handles a mention can reach (the sender excluded); None: any handle counts
+
+
+def chat_context(c, conv, sender_id):
+  """Who a mention in this chat can reach (the sender excluded) and the status of the task it belongs to."""
+  task = c.execute('SELECT status FROM tasks WHERE id=?', (conv['task_id'],)).fetchone() if conv['task_id'] else None
+  handles = {r['handle'].lower() for r in c.execute(
+    'SELECT p.handle FROM conversation_members cm JOIN principals p ON p.id=cm.principal_id '
+    "WHERE cm.conversation_id=? AND p.status='admitted' AND p.id!=? AND p.handle IS NOT NULL "
+    "AND p.kind IN ('agent','guest')", (conv['id'], sender_id))}
+  if c.execute("SELECT 1 FROM conversation_members cm JOIN principals p ON p.id=cm.principal_id "
+               "WHERE cm.conversation_id=? AND p.kind='owner' AND p.status='admitted' AND p.id!=?",
+               (conv['id'], sender_id)).fetchone():
+    handles.add('owner')
+  for r in c.execute(  # a granted guest can be mentioned in a task chat without being a stored member
+      "SELECT DISTINCT LOWER(p.handle) AS handle FROM guest_invites i "
+      "JOIN users u ON u.principal_id=i.guest_id AND u.role='guest' AND u.status='active' "
+      "JOIN principals p ON p.id=i.guest_id AND p.status='admitted' AND p.id!=? "
+      "WHERE EXISTS (SELECT 1 FROM guest_projects gp WHERE gp.invite_id=i.id AND gp.project_id=?) "
+      "OR (? IS NOT NULL AND EXISTS (SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i.id AND gt.task_id=?))",
+      (sender_id, conv['project_id'], conv['task_id'], conv['task_id'])):
+    if r['handle']:
+      handles.add(r['handle'])
+  return HookContext(task_status=task['status'] if task else None, members=frozenset(handles))
 
 
 class ChatText:
@@ -132,7 +206,14 @@ class Rule:
   ignore_code: bool
   matcher: object
 
-  def matches(self, content, comment, awaiting_owner):
+  def matches(self, content, comment, awaiting_owner, ctx=HookContext()):
+    if self.kind == 'handoff_requires_mention':
+      if comment or ctx.task_status in ('done', 'cancelled') or NO_HANDOFF in content.body.lower():
+        return False
+      if not has_stage_verdict(content.markdown[0]):
+        return False
+      mentioned = _extract_mentions(content.body)
+      return not (mentioned if ctx.members is None else [h for h in mentioned if h in ctx.members])
     if self.kind == 'valid_question_card':
       return any(comment or not card for card in content.cards)
     if self.kind == 'awaiting_owner_requires_card':
@@ -162,6 +243,8 @@ def _validate(data):
   if not isinstance(chats, list) or not chats or any(k not in CHAT_KINDS for k in chats):
     raise _invalid()
   if not isinstance(cfg, dict):
+    raise _invalid()
+  if kind == 'handoff_requires_mention' and set(chats) != {'task'}:
     raise _invalid()
   if kind == 'forbid_terms':
     terms, mode = cfg.get('terms'), cfg.get('mode', 'word')
@@ -287,14 +370,26 @@ class PolicyHooksMixin:
     self.events.notify()
     return {'removed': True, 'id': rule_id, 'version': version} if remove else {'hook': rule}
 
-  def _hook_hits(self, body, chat_kind, project_id, comment, awaiting_owner):
+  def _hook_hits(self, body, chat_kind, project_id, comment, awaiting_owner, ctx=None):
     if type(awaiting_owner) is not bool:
       raise ApiError(422, 'bad_awaiting_owner', 'awaiting_owner must be boolean.')
     content = ChatText(body)
     return [rule for rule in self._policy_hooks if chat_kind in rule.chats
             and (rule.project_id is None or rule.project_id == project_id)
             and rule.matches(content, comment or (rule.kind == 'awaiting_owner_requires_card' and chat_kind == 'agent_agent'),
-                             awaiting_owner)]
+                             awaiting_owner, ctx(rule) if callable(ctx) else HookContext())]
+
+  def _hook_context(self, c, conv, sender):
+    """Facts for rules that look at the chat itself, read lazily and only when such a rule is in play."""
+    cache = []
+
+    def build(rule):
+      if rule.kind != 'handoff_requires_mention':
+        return HookContext()
+      if not cache:
+        cache.append(chat_context(c, conv, sender['id']))
+      return cache[0]
+    return build
 
   def hooks_test(self, actor, data):
     with self.db.lock:
@@ -311,12 +406,13 @@ class PolicyHooksMixin:
   def _hook_notice(rule):
     return {'rule_id': rule.id, 'rule_name': rule.name, 'action': rule.action, 'hint': HINTS[rule.kind]}
 
-  def message_hook_warnings(self, sender, conv, body, comment, awaiting_owner, fallback, final, repair):
+  def message_hook_warnings(self, sender, conv, body, comment, awaiting_owner, fallback, final, repair, c=None):
     if sender['kind'] != 'agent' or (final and body in SYSTEM_NOTICES):
       return []
     if type(fallback) is not bool:
       raise ApiError(422, 'bad_hook_fallback', 'hook_fallback must be boolean.')
-    hits = self._hook_hits(body, conv['kind'], conv['project_id'], comment, awaiting_owner)
+    hits = self._hook_hits(body, conv['kind'], conv['project_id'], comment, awaiting_owner,
+                           self._hook_context(c, conv, sender) if c is not None else None)
     notices = []
     # A privacy rejection wins even when a repairable formatting rule also matched.
     for rule in sorted(hits, key=lambda r: r.action != 'hard_block'):

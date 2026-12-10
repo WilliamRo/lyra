@@ -32,8 +32,11 @@ ACTION = re.compile(r'(Ran a command|Read a file|Edited a file|Deleted a file|Mo
 
 
 def audience(c, cid, sender_kind):
-  """Return 'private' for owner/agent turns so hosts send rich progress directly; keep guest turns 'coarse'."""
-  return 'private' if sender_kind in ('owner', 'agent') else 'coarse'
+  """Return 'private' for owner/agent turns so hosts send rich progress directly; keep guest turns 'coarse'.
+
+  A 'system' turn (the Lyra watchdog's nudge, Task #260) is private like an agent's: it is addressed to an agent in
+  a task chat and carries no guest authority."""
+  return 'private' if sender_kind in ('owner', 'agent', 'system') else 'coarse'
 
 
 def coarse_progress(phase, bullets):

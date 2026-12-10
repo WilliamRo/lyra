@@ -325,7 +325,8 @@ CREATE TABLE IF NOT EXISTS projects (
   pm_principal_id INTEGER REFERENCES principals(id),
   avatar TEXT,                     -- v10: JSON like principals.avatar; NULL: initials and a stable color
   created_at REAL NOT NULL,
-  updated_at REAL NOT NULL
+  updated_at REAL NOT NULL,
+  watchdog_default INTEGER NOT NULL DEFAULT 0 CHECK (watchdog_default IN (0, 1))   -- v36: new tasks start with the watchdog on
 );
 CREATE TABLE IF NOT EXISTS project_members (
   project_id INTEGER NOT NULL REFERENCES projects(id),
@@ -351,7 +352,14 @@ CREATE TABLE IF NOT EXISTS tasks (
   active_worker_principal_id INTEGER REFERENCES principals(id),   -- v9: who is working on it right now
   origin_message_id INTEGER REFERENCES messages(id),            -- v26: optional initiating message anchor
   created_at REAL NOT NULL,
-  updated_at REAL NOT NULL
+  updated_at REAL NOT NULL,
+  -- v36 (Task #260): the opt-in stall watchdog. All state lives here so a restart loses nothing.
+  watchdog_enabled INTEGER NOT NULL DEFAULT 0 CHECK (watchdog_enabled IN (0, 1)),
+  watchdog_idle_sec INTEGER NOT NULL DEFAULT 900 CHECK (watchdog_idle_sec IN (600, 900, 1800, 3600, 7200)),
+  watchdog_nudges INTEGER NOT NULL DEFAULT 0,
+  watchdog_last_nudge_at REAL,
+  watchdog_tripped_at REAL,
+  watchdog_dismissed_at REAL
 );
 CREATE INDEX IF NOT EXISTS ix_tasks_project ON tasks(project_id, id);
 CREATE TABLE IF NOT EXISTS task_assignees (

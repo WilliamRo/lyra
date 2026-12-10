@@ -945,6 +945,162 @@ class Task215E2ETests(unittest.TestCase):
         finally:
           c.close()
 
+  def test_stall_watchdog_strip_nudges_needs_you_and_forms_e2e(self):
+    """Task #260 Batch B at 1440 and 390, light and dark: the strip row, the two nudge notices, the stalled task in
+    Needs you with Dismiss, the task and project form controls, and nothing of it for a guest."""
+    board, app = self.board, self.board.app
+    owner, pid = board.owner, board.project_id
+    agent, consul = board.agents['claude'], board.agents['gem']
+    # Nudge 2 can only reach a Consul in the task chat; an idle one, so its queued nudge counts as a stall.
+    board.checkin('gem', status={'busy': False})
+    task = owner.call('POST', f'/api/v1/projects/{pid}/tasks', {
+      'title': 'Watched migration', 'status': 'in_progress', 'assignee_ids': [agent.pid, consul.pid],
+      'leader_principal_id': agent.pid, 'watchdog_enabled': True, 'watchdog_idle_sec': 600})['task']
+    tid, chat = task['id'], task['conversation_id']
+    owner.call('POST', f'/api/v1/conversations/{chat}/messages', {'body': 'Kick-off: migrate the legacy rows.'})
+    shots = os.environ.get('LYRA_QA_SHOTS')
+    board.settings.watchdog_tick_sec = 0
+    real_now = app.now
+    self.addCleanup(setattr, app, 'now', real_now)
+
+    def advance(seconds):
+      app.now = lambda: real_now() + seconds
+      app.sweep_watchdog()
+      app.events.notify()
+
+    def watchdog():
+      return next(t for p in owner.call('GET', '/api/v1/projects')['projects'] for t in p['tasks'] if t['id'] == tid)['watchdog']
+
+    def strip(c):
+      return c.eval("""[...document.querySelectorAll('#task-strip .strip-label')].map(n => [n.textContent, n.className,
+        n.nextElementSibling ? n.nextElementSibling.textContent : ''])""")
+
+    def shot(c, name):
+      if shots:
+        c.screenshot(str(Path(shots) / f't260-{name}.png'))
+
+    # 1. Desktop dark: on, then nudge 1, nudge 2 and the fuse, live through SSE.
+    c = Chrome().open_page(1440, 900)
+    self.addCleanup(c.close)
+    qa_shots._start(c, self.proxy.base)
+    c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': 'dark'}]})
+    c.eval(f"openConv({chat}, {{user: true}})")
+    c.wait_for("[...document.querySelectorAll('#task-strip .strip-label')].some(n => n.textContent === 'Watchdog')", timeout=8)
+    self.assertIn(['Watchdog', 'strip-label', 'On, nudges after 10 min of quiet'], strip(c))
+    advance(610)
+    self.assertEqual(watchdog()['state'], 'nudged')
+    c.wait_for("!!document.querySelector('#messages .msg.sys-note') && "
+               "[...document.querySelectorAll('#task-strip .strip-label')].some(n => n.textContent === 'Nudged')", timeout=8)
+    first = c.eval("""(() => { const n = document.querySelector('#messages .msg.sys-note'), b = getComputedStyle(n);
+      return { last: n.classList.contains('is-last'), border: b.borderTopStyle, icon: !!n.querySelector(':scope > svg'),
+        text: n.querySelector('.msg-body').textContent, mention: !!n.querySelector('.md-mention'), ref: !!n.querySelector('.md-msg-ref'),
+        name: n.querySelector('.msg-head strong').textContent, reply: [...n.querySelectorAll('button')].some(b => b.textContent === 'Reply'),
+        avatar: !!n.querySelector('.avatar') }; })()""")
+    self.assertEqual(first, {'last': False, 'border': 'dashed', 'icon': True, 'mention': True, 'ref': True, 'name': 'Lyra watchdog',
+                             'reply': False, 'avatar': False, 'text': first['text']})
+    self.assertTrue(first['text'].startswith('Nothing has happened on this task'), first['text'])
+    self.assertIn(['Nudged', 'strip-label is-warn', 'Nudge 1 of 2 sent, next after 10 min of quiet'], strip(c))
+    advance(1220)
+    c.wait_for("!!document.querySelector('#messages .msg.sys-note.is-last')", timeout=8)
+    second = c.eval("""(() => { const n = document.querySelector('#messages .msg.sys-note.is-last');
+      return [getComputedStyle(n).borderTopStyle, n.querySelector('.msg-body').textContent]; })()""")
+    self.assertEqual(second[0], 'solid')
+    self.assertTrue(second[1].startswith('Last automatic nudge: still nothing'), second[1])
+    advance(1830)
+    self.assertEqual(watchdog()['state'], 'tripped')
+    c.wait_for(f"!!document.querySelector('#needs [data-needs-key=\"s:{tid}\"]') && "
+               "[...document.querySelectorAll('#task-strip .strip-label')].some(n => n.textContent === 'Stalled')", timeout=8)
+    self.assertIn(['Stalled', 'strip-label is-blocked', 'Lyra stopped nudging'], strip(c))
+    row = c.eval(f"""(() => {{ const b = document.querySelector('#needs [data-needs-key="s:{tid}"]');
+      return [b.querySelector('.needs-name').textContent, b.querySelector('.needs-why').textContent,
+        b.closest('.hook-wait').querySelector('button.quiet').textContent]; }})()""")
+    self.assertEqual(row, [f'Task #{tid}: Watched migration', 'Lyra stopped nudging', 'Dismiss'])
+    c.eval("document.querySelector('#messages .msg.sys-note').scrollIntoView({block: 'center'})")
+    shot(c, '1440-dark-chat')
+    self.assertEqual([e for e in c.console_problems() if not expected_login_401(e)], [])
+
+    # 2. The same final state at 1440 light and 390 dark and light; the task form stays reachable on a phone.
+    for width, height, mobile, theme in ((1440, 900, False, 'light'), (390, 844, True, 'dark'), (390, 844, True, 'light')):
+      cv = Chrome().open_page(width, height, mobile=mobile, dpr=2 if mobile else 1)
+      try:
+        qa_shots._start(cv, self.proxy.base)
+        cv.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
+        cv.eval(f"openConv({chat}, {{user: true}})")
+        cv.wait_for("document.querySelectorAll('#messages .msg.sys-note').length === 2 && "
+                    "[...document.querySelectorAll('#task-strip .strip-label')].some(n => n.textContent === 'Stalled')", timeout=8)
+        overflow = cv.eval("""(() => { const m = document.getElementById('messages');
+          return Math.max(...[...m.querySelectorAll('.msg.sys-note')].map(n => n.getBoundingClientRect().right)) - m.getBoundingClientRect().right; })()""")
+        self.assertLessEqual(overflow, 1, (width, theme))
+        cv.eval("document.querySelector('#messages .msg.sys-note').scrollIntoView({block: 'center'})")
+        shot(cv, f'{width}-{theme}-chat')
+        if mobile:
+          cv.eval("__qa.tab('agents')")
+        cv.wait_for(f"!!document.querySelector('#needs [data-needs-key=\"s:{tid}\"]')", timeout=8)
+        cv.eval("document.getElementById('needs').scrollIntoView({block: 'start'})")
+        shot(cv, f'{width}-{theme}-needs')
+        cv.eval(f"openTaskDialog(projectById({pid}), projectById({pid}).tasks.find(t => t.id === {tid}))")
+        cv.wait_for("!!document.querySelector('#tf-watchdog:not([hidden]) .wd-switch')", timeout=8)
+        form = cv.eval("""(() => { const s = document.querySelector('#tf-watchdog .wd-switch');
+          return [s.getAttribute('aria-checked'), document.getElementById('tf-wd-idle').value,
+            document.querySelector('#tf-watchdog .wd-chip').textContent]; })()""")
+        self.assertEqual(form, ['true', '600', 'Stalled'])
+        cv.eval("document.getElementById('tf-watchdog').scrollIntoView({block: 'center'})")
+        shot(cv, f'{width}-{theme}-form')
+        reach = cv.eval("""(() => { const b = document.getElementById('tf-submit'); b.scrollIntoView({block: 'nearest'});
+          const r = b.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth; })()""")
+        self.assertTrue(reach, (width, theme))
+        cv.eval("document.getElementById('task-dialog').close()")
+        self.assertEqual([e for e in cv.console_problems() if not expected_login_401(e)], [])
+      finally:
+        cv.close()
+
+    # 3. Dismiss hides the card; the fuse stays and the strip keeps the Stalled row without the Needs you hint.
+    c.eval(f"document.querySelector('#needs [data-needs-key=\"s:{tid}\"]').closest('.hook-wait').querySelector('button.quiet').click()")
+    c.wait_for(f"!document.querySelector('#needs [data-needs-key=\"s:{tid}\"]')", timeout=8)
+    wd = watchdog()
+    self.assertEqual((wd['state'], wd['needs_you']), ('tripped', False))
+    self.assertIsNotNone(wd['dismissed_at'])
+
+    # 4. A guest of the project reads the notices but sees no watchdog row, card or key.
+    board.seed_guests()
+    gproxy = QAProxy(board, browser_auth=True)
+    self.addCleanup(gproxy.close)
+    cg = Chrome().open_page(1280, 800)
+    self.addCleanup(cg.close)
+    cg.navigate(gproxy.base + '/guest')
+    cg.wait_for("!document.querySelector('#login').hidden && !!document.querySelector('#login-user')", timeout=8)
+    cg.eval(f"document.querySelector('#login-user').value='alice';document.querySelector('#login-pass').value={json.dumps(PASSWORD)};"
+            "document.querySelector('#login-submit').click()")
+    cg.wait_for("document.body?.dataset?.role === 'guest' && !document.querySelector('#main')?.hidden", timeout=8)
+    cg.eval(f"openConv({chat}, {{user: true}})")
+    cg.wait_for("document.querySelectorAll('#messages .msg.sys-note').length === 2", timeout=8)
+    self.assertFalse(cg.eval("""[...document.querySelectorAll('#task-strip .strip-label')]
+      .some(n => ['Watchdog', 'Nudged', 'Stalled'].includes(n.textContent))"""))
+    self.assertFalse(cg.eval("!!document.querySelector('[data-needs-key^=\"s:\"]')"))
+    keys = cg.eval("""fetch('/api/v1/board?compact=1').then(r => r.json()).then(b => {
+      const out = [], walk = (v) => { if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) {
+        if (k.startsWith('watchdog')) out.push(k); walk(x); } }; walk(b); return out; })""")
+    self.assertEqual(keys, [])                       # the nudge text may say "Lyra watchdog"; no watchdog field travels
+
+    # 5. Forms: switching it off ends the row and the card; the project default and a new task's quiet period save.
+    c.eval(f"openTaskDialog(projectById({pid}), projectById({pid}).tasks.find(t => t.id === {tid}))")
+    c.wait_for("!!document.querySelector('#tf-watchdog:not([hidden]) .wd-switch')", timeout=8)
+    c.eval("document.querySelector('#tf-watchdog .wd-switch').click(); document.getElementById('tf-submit').click()")
+    c.wait_for("!document.getElementById('task-dialog').open", timeout=8)
+    self.assertFalse(watchdog()['enabled'])
+    c.wait_for("![...document.querySelectorAll('#task-strip .strip-label')].some(n => ['Watchdog', 'Nudged', 'Stalled'].includes(n.textContent))", timeout=8)
+    c.eval(f"openProjectDialog(projectById({pid}))")
+    c.wait_for("!!document.querySelector('#pf-watchdog:not([hidden]) .wd-switch')", timeout=8)
+    self.assertEqual(c.eval("document.querySelector('#pf-watchdog .wd-switch').getAttribute('aria-checked')"), 'false')
+    c.eval("document.querySelector('#pf-watchdog .wd-switch').click(); document.getElementById('pf-submit').click()")
+    c.wait_for("!document.getElementById('project-dialog').open", timeout=8)
+    self.assertTrue(next(p for p in owner.call('GET', '/api/v1/projects')['projects'] if p['id'] == pid)['watchdog_default'])
+    c.wait_for(f"projectById({pid}).watchdog_default === true", timeout=8)
+    c.eval(f"openTaskDialog(projectById({pid}), null)")
+    c.wait_for("!!document.querySelector('#tf-watchdog:not([hidden]) .wd-switch')", timeout=8)
+    self.assertEqual(c.eval("document.querySelector('#tf-watchdog .wd-switch').getAttribute('aria-checked')"), 'true')
+    c.eval("document.getElementById('task-dialog').close()")
+
   def test_full_text_popover_pin_copy_sse_and_work_inspector_e2e(self):
     fixture = self.board.seed_guests()
     guest_client = fixture['people']['alice'][0]

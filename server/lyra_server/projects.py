@@ -8,6 +8,7 @@ import unicodedata
 from .attachments import attachment_view
 from .db import loads
 from .events import ApiError
+from .watchdog import FIELDS as WATCHDOG_FIELDS, clean_watchdog_fields, watchdog_view
 from .progress import AGENT_SHARED_GUESTS, GRANTED_CHATS, PHASE_LABELS
 from .registry import (
   can_read_all, clean_avatar, clean_usage, extract_local_info, is_local_pool_row, pool_usage_stale,
@@ -130,7 +131,7 @@ def _people(c, ids):
 def _all_people(c):
   """All principals (admitted and revoked) with latest avatar and status for timeline lookups."""
   rows = c.execute(
-    "SELECT id, kind, handle, display_name, avatar, role, status FROM principals "
+    "SELECT id, kind, handle, display_name, avatar, role, status FROM principals WHERE kind != 'system' "
     "ORDER BY CASE WHEN status='admitted' THEN 0 ELSE 1 END, "
     "CASE WHEN status='admitted' THEN id ELSE -id END"
   ).fetchall()
@@ -405,6 +406,11 @@ class ProjectsMixin:
             'history_count': history_counts.get(t['id'], 0),
             'active_worker': active.get(t['active_worker_principal_id']),
           })
+        can_watch = actor is None or admin or self.watchdog_manager(c, actor, admin, project)
+        for t in tasks:                       # Task #260: the watchdog is for those who run it, never for guests or members
+          raw = {k: t.pop(k, None) for k in WATCHDOG_FIELDS}
+          if can_watch:
+            t['watchdog'] = watchdog_view(raw)
         counts = {'total': len(tasks), **{s: 0 for s in TASK_STATES}}
         for t in tasks:
           if t['status'] in counts:
@@ -415,8 +421,11 @@ class ProjectsMixin:
             include_all=allow_read_all and can_read_all(actor, admin),
             allow_read_all=allow_read_all,
           )
+        project_row = dict(project)
+        wd_default = bool(project_row.pop('watchdog_default', 0))
         result.append({
-          **dict(project), 'avatar': loads(project['avatar']), 'members': members, 'tasks': tasks, 'task_counts': counts,
+          **project_row, **({'watchdog_default': wd_default} if can_watch else {}),
+          'avatar': loads(project['avatar']), 'members': members, 'tasks': tasks, 'task_counts': counts,
           'conversation_id': proj_convs.get(pid),
           'pm': {k: pm[k] for k in ('id', 'handle', 'display_name', 'role', 'avatar')} if pm else None,
         })
@@ -584,6 +593,10 @@ class ProjectsMixin:
       if pid is not None and not old:
         raise ApiError(404, 'no_project', 'unknown project')
       self._project_access(c, actor, admin, old, 'edit_project')
+      self.watchdog_gate(c, actor, admin, old, data, ('watchdog_default',))
+      if 'watchdog_default' in data and type(data['watchdog_default']) is not bool:
+        raise ApiError(422, 'bad_watchdog', 'watchdog_default must be true or false')
+      wd_default = int(data['watchdog_default']) if 'watchdog_default' in data else (old['watchdog_default'] if old else 0)
       fields = {**(dict(old) if old else {}), **data}
       name = _text(fields.get('name'), 'name', required=True)
       description = _text(fields.get('description'), 'description')
@@ -598,8 +611,8 @@ class ProjectsMixin:
         raise ApiError(422, 'bad_members', 'expected a list of principal IDs')
       avatar = self._project_avatar(admin, old, data)
       if old:
-        c.execute('UPDATE projects SET name=?, description=?, status=?, pm_principal_id=?, avatar=?, updated_at=? '
-                  'WHERE id=?', (name, description, status, pm, avatar, now, pid))
+        c.execute('UPDATE projects SET name=?, description=?, status=?, pm_principal_id=?, avatar=?, watchdog_default=?, '
+                  'updated_at=? WHERE id=?', (name, description, status, pm, avatar, wd_default, now, pid))
       else:
         slug = data.get('slug')
         if slug is None:
@@ -608,8 +621,9 @@ class ProjectsMixin:
           raise ApiError(422, 'bad_slug', 'provide a slug with words separated by hyphens')
         if c.execute('SELECT 1 FROM projects WHERE slug=?', (slug,)).fetchone():
           raise ApiError(409, 'slug_exists', 'project slug already exists')
-        pid = c.execute('INSERT INTO projects(slug,name,description,status,pm_principal_id,avatar,created_at,updated_at) '
-                        'VALUES (?,?,?,?,?,?,?,?)', (slug, name, description, status, pm, avatar, now, now)).lastrowid
+        pid = c.execute('INSERT INTO projects(slug,name,description,status,pm_principal_id,avatar,created_at,updated_at,'
+                        'watchdog_default) VALUES (?,?,?,?,?,?,?,?,?)',
+                        (slug, name, description, status, pm, avatar, now, now, wd_default)).lastrowid
       # Removing members drops them from unfinished tasks and may promote another lead: keep a before
       # picture, so each task whose assignees or lead changed gets an "assignees" timeline row.
       before = {t['id']: ({r[0] for r in c.execute('SELECT principal_id FROM task_assignees WHERE task_id=?', (t['id'],))},
@@ -714,7 +728,7 @@ class ProjectsMixin:
       return _all_people(c)
     rows = c.execute(
       'SELECT id, kind, handle, display_name, avatar, role, status FROM principals '
-      "WHERE kind != 'guest' OR id IN (" + AGENT_SHARED_GUESTS + ') '
+      "WHERE (kind != 'guest' AND kind != 'system') OR id IN (" + AGENT_SHARED_GUESTS + ') '
       "ORDER BY CASE WHEN status='admitted' THEN 0 ELSE 1 END, "
       'CASE WHEN status=\'admitted\' THEN id ELSE -id END',
       (viewer['id'],),
@@ -1050,6 +1064,11 @@ class ProjectsMixin:
                            allow_read_all=allow_read_all)
       if not isinstance(data, dict):
         raise ApiError(422, 'bad_body', 'expected a JSON object')
+      self.watchdog_gate(c, actor, admin, project, data)
+      if old is None and 'watchdog_enabled' not in data:
+        wd_enabled, wd_idle = clean_watchdog_fields({**data, 'watchdog_enabled': project['watchdog_default']})
+      else:
+        wd_enabled, wd_idle = clean_watchdog_fields(data, old)
       if 'auto_assign' in data and (old or 'assignee_ids' in data or data.get('leader_principal_id') is not None):
         raise ApiError(422, 'bad_auto_assign', 'auto_assign is for new tasks without explicit assignments')
       options = _intake_options(data['auto_assign']) if 'auto_assign' in data else None
@@ -1141,20 +1160,25 @@ class ProjectsMixin:
           completed_at = None
         c.execute('UPDATE tasks SET title=?, description=?, status=?, priority=?, leader_principal_id=?, '
                   'blocked_reason=?, status_changed_at=?, started_at=?, completed_at=?, active_worker_principal_id=?, '
-                  'origin_message_id=?, version=version+1, updated_at=? WHERE id=?',
+                  'origin_message_id=?, watchdog_enabled=?, watchdog_idle_sec=?, version=version+1, updated_at=? WHERE id=?',
                   (title, description, status, priority, leader_id, blocked_reason,
-                   status_changed_at, started_at, completed_at, active_id, origin_message_id, now, tid))
+                   status_changed_at, started_at, completed_at, active_id, origin_message_id, wd_enabled, wd_idle, now, tid))
+        if wd_enabled != old['watchdog_enabled'] or wd_idle != old['watchdog_idle_sec']:
+          # Switching it off, on, or changing the quiet period starts the count over.
+          c.execute('UPDATE tasks SET watchdog_nudges=0, watchdog_last_nudge_at=NULL, watchdog_tripped_at=NULL, '
+                    'watchdog_dismissed_at=NULL WHERE id=?', (tid,))
       else:
         status_changed_at = now
         started_at = now if status == 'in_progress' else None
         completed_at = now if status in ('done', 'cancelled') else None
         tid = c.execute('INSERT INTO tasks(project_id,title,description,status,priority,created_by_principal_id,'
                         'leader_principal_id,version,status_changed_at,started_at,completed_at,blocked_reason,'
-                        'active_worker_principal_id,origin_message_id,created_at,updated_at) '
-                        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                        'active_worker_principal_id,origin_message_id,created_at,updated_at,'
+                        'watchdog_enabled,watchdog_idle_sec) '
+                        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                         (pid, title, description, status, priority, actor['id'], leader_id,
                          1, status_changed_at, started_at, completed_at, blocked_reason, active_id,
-                         origin_message_id, now, now)).lastrowid
+                         origin_message_id, now, now, wd_enabled, wd_idle)).lastrowid
       c.executemany('DELETE FROM task_assignees WHERE task_id=? AND principal_id=?',
                     ((tid, p) for p in current - assignees))
       c.executemany('INSERT INTO task_assignees VALUES (?, ?, ?)', ((tid, p, now) for p in assignees - current))
@@ -1199,5 +1223,6 @@ class ProjectsMixin:
       task = next(t for t in pv['tasks'] if t['id'] == tid)
       if not allow_read_all:
         self._scrub_agent_task_views(c, actor, [task], allow_read_all=False)
+    self.watchdog_note_enabled(wd_enabled)
     self.events.notify()
     return {'task': task}

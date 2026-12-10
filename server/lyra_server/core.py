@@ -26,6 +26,7 @@ from .diary import DiaryMixin
 from .questions import QuestionsMixin
 from .memory import MemoryMixin
 from .security import LoginThrottle
+from .watchdog import WatchdogMixin
 from .work_inspector import WorkInspectorMixin
 
 
@@ -33,7 +34,7 @@ log = logging.getLogger('lyra')
 
 
 class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin, DiaryMixin, AccountsMixin, GuestsMixin,
-           RegistryMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin):
+           RegistryMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
   def __init__(self, settings, clock=time.time):
@@ -48,6 +49,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Questions
     self._init_questions()
     self._init_mcp()
     self._init_mcp_events()
+    self._init_watchdog()
     self._sync_servers_file()
     self._started_at = self.now()
     self._stop = threading.Event()
@@ -69,6 +71,10 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Questions
       self.sweep_mcp_events(c, now)
     if went_offline or expired or reaped_progress or derived_changed:
       self.events.notify()
+    try:
+      self.sweep_watchdog()                       # one flag test and nothing else while no task has a watchdog on
+    except Exception:  # noqa: BLE001 - the stall watchdog must never stop the sweeper
+      log.exception('watchdog sweep failed')
     # i. Lapsed leases become claimable again; wake long-pollers to retry.
     self.delivery_cv_notify()
     return {'offline': went_offline, 'expired': expired, 'reaped_progress': reaped_progress,

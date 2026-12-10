@@ -18,7 +18,7 @@ GUEST_VISIBLE_PEOPLE = """WITH granted AS (""" + GUEST_CHATS + """), visible(id)
   UNION SELECT p.id FROM principals p JOIN conversation_members cm ON cm.principal_id=p.id
     JOIN granted ON granted.id=cm.conversation_id WHERE p.kind='agent' AND p.status='admitted'
   UNION SELECT DISTINCT m.sender_id FROM messages m JOIN principals p ON p.id=m.sender_id
-    WHERE p.kind='guest' AND m.conversation_id IN (SELECT id FROM granted)
+    WHERE p.kind IN ('guest', 'system') AND m.conversation_id IN (SELECT id FROM granted)
   UNION SELECT DISTINCT i2.guest_id FROM guest_invites i2
     JOIN users u2 ON u2.principal_id=i2.guest_id AND u2.role='guest' AND u2.status='active'
     JOIN principals p2 ON p2.id=i2.guest_id AND p2.status='admitted'

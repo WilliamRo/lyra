@@ -36,7 +36,7 @@ class Task215Tests(ServerCase):
   def test_v29_to_v30_migration_and_backup_parity(self):
     for tbl in ('agent_steer', 'owner_work_detail'):
       self.assertIn(tbl, backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 35)
+    self.assertEqual(SCHEMA_VERSION, 36)
 
     data_dir = Path(tmpdir())
     self.addCleanup(shutil.rmtree, data_dir, True)

@@ -201,7 +201,7 @@ class Adoption(Isolated, fixture.ServerCase):
         async def inspect():
             session = Session(config.load()[1][self.handle], asyncio.Event())
             self.assertEqual(session.adapter.env["LYRA_LINK_STATE_DIR"], str(identity.cli_root(self.handle)))
-            self.assertEqual(session.presence(True, False)["capabilities"], {"images": True, "files": False, "steer": True, "hook_repair": True})
+            self.assertEqual(session.presence(True, False)["capabilities"], {"images": True, "files": False, "steer": True, "hook_repair": True, "system_sender": True})
         asyncio.run(inspect())
         bad = dict(item, sha256="0" * 64)
         self.assertEqual(attachments.receive(Client(self.base, self.agent_client.token), self.workspace, self.handle,

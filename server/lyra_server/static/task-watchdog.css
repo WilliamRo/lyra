@@ -1,0 +1,21 @@
+/* Lyra task-watchdog.css: the stall watchdog controls in the task and project forms (Task #260, lazy). */
+.wd-section { display: grid; gap: .5rem; padding: .7rem .8rem .75rem; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--raised); }
+#pf-watchdog.wd-section { padding-block: .45rem; }
+.wd-head { display: flex; align-items: center; justify-content: space-between; gap: .6rem; }
+.wd-head h3 { margin: 0; font-size: .92rem; font-weight: 650; }
+.wd-chip { display: inline-flex; align-items: center; font-size: .74rem; font-weight: 600; border-radius: var(--r-pill);
+  padding: .05rem .5rem; color: var(--muted); background: var(--code); }
+.wd-chip.is-on { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+.wd-chip.is-nudged { color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
+.wd-chip.is-tripped { color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); }
+.wd-section .wd-switch { padding: .1rem 0; text-align: start; font: inherit; color: var(--text); background: none; border: 0;
+  min-height: 0; }
+.wd-switch-text { display: grid; gap: .05rem; min-width: 0; }
+.wd-switch-text small { color: var(--muted); font-size: .78rem; font-weight: 400; }
+.wd-section .wd-switch[aria-checked="true"] .notify-switch { background: var(--accent); justify-content: flex-end; }
+.wd-section .wd-switch:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 6px; }
+.wd-after { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; font-size: .86rem; color: var(--text); }
+.wd-after select { width: auto; }
+.wd-after.is-off { color: var(--muted); }
+.wd-note { margin: 0; font-size: .78rem; color: var(--muted); line-height: 1.45; }
