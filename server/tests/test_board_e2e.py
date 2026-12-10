@@ -7339,8 +7339,9 @@ class WiredBoardTests(unittest.TestCase):
     try:
       qa_shots._start(chrome, self.proxy.base)
       stale = chrome.session
-      chrome.wait_for(f"S.conn.up && {quota} === 35")
-      chrome.eval(f"""stopEvents(); window.sawDismissal = false;
+      # A stale tab gets no updates: it gives up the shared stream (Task #259 C) and closes its own.
+      chrome.wait_for(f"S.conn.up && {quota} === 35 && !!S.share")
+      chrome.eval(f"""S.share.stop(); S.share = null; stopEvents(); window.sawDismissal = false;
         addEventListener('storage', e => {{ if (e.key === store.view.key &&
           JSON.parse(e.newValue)?.quotaAlertDismissed.includes({key})) window.sawDismissal = true; }})""")
       # Hold a real healthy board response in the stale tab until after the other tab hides the alert.
@@ -7396,9 +7397,9 @@ class WiredBoardTests(unittest.TestCase):
           chrome.wait_for(f"!!document.querySelector('{wait_sel}')")
           self.board_click(chrome, wait_sel)
           chrome.wait_for(f"S.conv?.id === {message['conversation_id']} && !!msgNode({mid})?.querySelector('.hook-warning')")
-          self.board_click(chrome, f'.msg[data-msg-id="{mid}"] .hook-warning summary')
+          self.board_click(chrome, f'.msg[data-msg-id="{mid}"] .hook-warning')
           self.assertIn('Include a valid Owner decision card',
-                        chrome.eval(f"msgNode({mid}).querySelector('.hook-warning[open]').innerText"))
+                        chrome.eval(f"msgNode({mid}).querySelector('.hook-warning-panel:not([hidden])').innerText"))
           self.assertFalse(chrome.eval("!!window.LyraHooksAdmin"))
           chrome.eval("setTab('agents')")
           chrome.eval(f"document.querySelector('{wait_sel}').parentElement.querySelector('.quiet').click()")

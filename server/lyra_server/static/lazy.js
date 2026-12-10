@@ -8,8 +8,8 @@
   var VERSIONS = {
     "agent-memory.css": "e0fae078",
     "agent-memory.js": "9b365a9a",
-    "app.css": "ee44c754",
-    "app.js": "cdfa004f",
+    "app.css": "12230ce8",
+    "app.js": "8e5c2f3e",
     "avatar.css": "dc1b801d",
     "avatar.js": "54edd38d",
     "board.js": "8b195b78",
@@ -45,6 +45,7 @@
     "senate-panel.js": "0aad3309",
     "senate.css": "4414ae4a",
     "senate.js": "df794427",
+    "sse-share.js": "63192979",
     "store.js": "910884ae",
     "task-gantt.css": "ec1ff598",
     "task-gantt.js": "4dc79b21",
@@ -144,6 +145,11 @@
       css: [],
       js: ['pins.js'],
       check: function () { return !!root.LyraPins; },
+    },
+    'sse-share': {
+      css: [],
+      js: ['sse-share.js'],
+      check: function () { return !!root.LyraSseShare; },
     },
     'quick-refs': {
       css: [],

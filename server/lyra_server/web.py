@@ -22,6 +22,7 @@ from .events import ApiError
 from .favorites import favorite_audience
 from .mcp import JsonRpcError, OAuthError
 from .security import token_hash
+from .guest_stream import GuestStream
 from .guests import guest_person
 from .progress import strip_owner_bullet_fields
 from .registry import AVATAR_HASHED_RE, ROLE_TIERS, can_read_all
@@ -45,6 +46,7 @@ BROWSER = 'browser'    # session identity only; Owner and guest cookie sessions
 # Owner management API distinguishes a valid but insufficient agent token (403) from no login (401).
 ADMIN_API = 'admin_api'
 MAX_REPLAY_EVENTS = 500
+GUEST_TICK_SEC = 25     # Task #259 B: a quiet guest stream ticks this often (clients wait 60 s, proxies idle out at 60 s)
 
 
 def _parse_sse_cursor(raw_last, oldest, latest, *, enforce_cap=False):
@@ -1968,15 +1970,20 @@ class Handler(BaseHTTPRequestHandler):
     self.wfile.write(f'id: {latest}\nevent: replay_end\ndata: {epayload}\n\n'.encode('utf-8'))
 
   def _guest_sse(self, ctx):
-    """Send invalidations only. Browsers refetch content through the scoped REST routes."""
+    """Send invalidations only. Browsers refetch content through the scoped REST routes.
+
+    Task #259 B: GuestStream decides each batch and takes db.lock only when an event can concern this guest,
+    the session is due for a re-check, or the scope changed; a quiet timeout ticks every GUEST_TICK_SEC with no lock.
+    """
     app = ctx.app
     q = ctx.query()
     resume2 = q.get('resume') == '2'
     token = ctx.cookie()
+    stream = GuestStream(app, ctx.principal, token, resume2)
     with app.db.lock:
       latest = app.events.latest_id()
       oldest = app.events.oldest_id() if resume2 else None
-      live_tasks = app.guest_task_now(ctx.principal)
+      stream.prime(getattr(app.events, 'session_seq', None))
     raw = self.headers.get('Last-Event-ID') or q.get('last')
     if resume2:
       last, reset_reason = _parse_sse_cursor(raw, oldest, latest, enforce_cap=True)
@@ -2005,28 +2012,8 @@ class Handler(BaseHTTPRequestHandler):
       self.wfile.flush()
       while not self.server.stopping:
         s_seq = getattr(app.events, 'session_seq', None)
-        with app.db.lock:
-          active = app.user_for_cookie(token, touch=False)
-          if active:
-            batch = app.events.since(last, max_id=replay_target) if replay_target is not None else app.events.since(last)
-            updates = [(event['id'], kind, payload) for event in batch
-                       for kind, payload in app.guest_event_updates(ctx.principal, event)]
-            # Work can leave a shared task for a private chat. Send only an empty refresh,
-            # and only when the guest's own task projection has actually changed.
-            if any(e['type'] in ('presence', 'message', 'message_state', 'message_progress', 'guest_scope',
-                                 'project', 'principal') for e in batch):
-              current = app.guest_task_now(ctx.principal)
-              if current != live_tasks:
-                if resume2:
-                  if not any(kind == 'workspace' for _, kind, _ in updates):
-                    changed_ids = sorted(
-                      tid for tid in (set(live_tasks) | set(current))
-                      if live_tasks.get(tid) != current.get(tid)
-                    )
-                    updates.append((batch[-1]['id'], 'task_work', {'task_ids': changed_ids}))
-                elif not updates:
-                  updates.append((batch[-1]['id'], 'workspace', {}))
-              live_tasks = current
+        batch = app.events.since(last, max_id=replay_target, cached=True)
+        active, updates = stream.process(batch, s_seq)
         if not active:
           self.wfile.write(b'event: signed-out\ndata: {}\n\n')
           self.wfile.flush()
@@ -2062,7 +2049,7 @@ class Handler(BaseHTTPRequestHandler):
           replay_target = None
           self._write_replay_end(done_id)
           self.wfile.flush()
-        elif not app.events.wait(last, 10, session_seq=s_seq):
+        elif not app.events.wait(last, GUEST_TICK_SEC, session_seq=s_seq):
           if self.server.stopping or getattr(app.events, 'closed', False) is True:
             return
           tick_data = json.dumps({'ts': round(app.now(), 3)})
@@ -2111,7 +2098,7 @@ class Handler(BaseHTTPRequestHandler):
           self.wfile.write(b'event: signed-out\ndata: {}\n\n')
           self.wfile.flush()
           return None
-        batch = app.events.since(last, max_id=replay_target) if replay_target is not None else app.events.since(last)
+        batch = app.events.since(last, max_id=replay_target, cached=True)
         for ev in batch:
           last = ev['id']
           payload = ev.get('payload') or {}

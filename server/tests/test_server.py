@@ -1067,7 +1067,9 @@ class GuestAccountTests(ServerCase):
   def test_signed_out_stream_writes_after_releasing_database_lock(self):
     ctx, handler = mock.Mock(), mock.Mock()
     lock = ctx.app.db.lock = threading.Lock()
+    ctx.principal = {'id': 7, 'kind': 'guest'}
     ctx.app.events.latest_id.return_value = 0
+    ctx.app.events.since.return_value = []
     handler.headers = {}
     ctx.query.return_value = {}
     ctx.app.user_for_cookie.return_value = None
@@ -1083,6 +1085,8 @@ class GuestAccountTests(ServerCase):
   def test_guest_sse_keepalive_emits_tick_event(self):
     ctx, handler = mock.Mock(), mock.Mock()
     lock = ctx.app.db.lock = threading.Lock()
+    ctx.principal = {'id': 7, 'kind': 'guest'}
+    ctx.app.db.all.return_value = []
     ctx.app.events.latest_id.return_value = 0
     ctx.app.events.since.return_value = []
     ctx.app.guest_task_now.return_value = {}

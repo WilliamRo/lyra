@@ -567,7 +567,7 @@ const PRIORITIES = [[0, 'Low'], [1, 'Normal'], [2, 'High'], [3, 'Urgent']];
 const CONV_LIST = MOD.store?.CONV_LIST || { min: 240, max: 440, initial: 290 };
 const PROJ_LIST = MOD.store?.PROJ_LIST || { min: 240, max: 440, initial: 300 };
 const SIDEBAR = MOD.store ? MOD.store.SIDEBAR : { min: 280, max: 560, initial: 360 };
-const WATCHDOG_MS = 30000;          // the server sends `event: tick` every 15 s
+const WATCHDOG_MS = 30000;          // the server ticks every 15 s (guests: twice this, Task #259; their ticks may be 25 s apart)
 const FAILED_WINDOW = 86400;        // "recent" failed deliveries for Needs you
 
 // Honest presence chips (schema v5 effective_status). rank orders rows by attention.
@@ -788,6 +788,7 @@ const ICONS = {
   expand: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7',
   insert: 'M10 4h4M12 4v16M10 20h4',
   grip: 'M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01',
+  warn: 'M12 3.6L2.6 20h18.8zM12 9.6v4.6M12 16.8v.3',
   tray: 'M3.5 13h5l1.5 2.5h4l1.5-2.5h5M6 5.5h12l2.5 7.5v5a1.5 1.5 0 01-1.5 1.5H5A1.5 1.5 0 013.5 18v-5z',
   book: 'M6 4.5h12v15H6zM9.5 4.5v15M12.5 9h3',
 };
@@ -1143,6 +1144,8 @@ function showLogin(ended = false) {
   if ($('compose-route')) { delete $('compose-route').dataset.tip; delete $('compose-route').dataset.route; }
   // Drafts and view state stay in localStorage (namespaced per account), so the same account restores cleanly.
   // The ended session's work stops: no resync retries, no requests still in flight.
+  S.share?.stop();
+  S.share = null;
   stopEvents();
   closeTransientMenusForZoom();
   _zapClear(['compose-attachments', 'conv-menu', 'agent-menu', 'msg-menu', 'ref-choice-menu', 'task-prio-menu', 'unread-menu', 'toasts', 'org-memory-host', 'sv-kind', 'sv-status', 'lifecycle-body', 'members-heading', 'members-subtitle', 'members-options', 'members-notice', 'members-body', 'av-preview-face']);
@@ -1325,6 +1328,7 @@ async function boot(fromSignin = false) {
     startResync(null, { initial: true, failedOnce: true });
   }
   connectEvents();
+  ensureShare();
 }
 
 // --- sign-in page: the open-source self-host prompt -----------------------------------------------
@@ -2550,8 +2554,27 @@ function stopEvents() {
   S.resync.replayTimer = null;
 }
 
+// A stream frame: this tab's own, or relayed by the tab that holds the shared stream (Task #259 C, sse-share.js).
+function sseEvent(t, ev) {
+  if (t === 'signed-out') return showLogin(isGuest());
+  if (t !== 'workspace') return onEvent(t === 'task_history' ? 'project' : t, ev);
+  S.conn.lastBeat = Date.now();
+  clearTimeout(S.resync.replayTimer);
+  S.resync.replayTimer = null;
+  startResync(ev.lastEventId || null);
+}
+
+function ensureShare() {
+  if (S.share || !MOD.lazy || !navigator.locks || !window.BroadcastChannel) return;
+  const session = S.session;
+  MOD.lazy.load('sse-share').then(() => {
+    if (session === S.session && S.me && !S.share) S.share = window.LyraSseShare.start(S.me.principal_id);
+  }, () => {});
+}
+
 function connectEvents() {
   stopEvents();
+  if (S.share?.following) return;
   const params = ['resume=2'];
   if (S.lastEventId) params.push('last=' + encodeURIComponent(S.lastEventId));
   const url = '/api/v1/events?' + params.join('&');
@@ -2565,6 +2588,7 @@ function connectEvents() {
     S.conn.wasDown = false;
     S.conn.lastBeat = Date.now();
     setConn(true);
+    S.share?.state(true);
     if (recovered) {
       if (!S.resync.pending) showBanner('Back online. Refreshing…', true);
       const stale = S.conn.downSince != null && Date.now() - S.conn.downSince > 30 * 60 * 1000;
@@ -2578,24 +2602,15 @@ function connectEvents() {
     }
   };
   es.onerror = () => dropConnection(es);      // also covers failures before the stream ever opened
-  es.addEventListener('signed-out', () => { if (es === S.es) showLogin(isGuest()); });
-  if (isGuest()) {
-    es.addEventListener('workspace', (ev) => {
-      if (es !== S.es) return;
-      S.conn.lastBeat = Date.now();
-      clearTimeout(S.resync.replayTimer);
-      S.resync.replayTimer = null;
-      startResync(ev.lastEventId || null);
-    });
-    es.addEventListener('task_history', ev => { if (es === S.es) onEvent('project', ev); });
-  }
-  for (const t of EVENT_TYPES) es.addEventListener(t, (ev) => { if (es === S.es) onEvent(t, ev); });
+  const types = isGuest() ? ['signed-out', 'workspace', 'task_history', ...EVENT_TYPES] : ['signed-out', ...EVENT_TYPES];
+  for (const t of types) es.addEventListener(t, (ev) => { if (es === S.es) { S.share?.relay(t, ev); sseEvent(t, ev); } });
 }
 
 function dropConnection(es) {
   if (!es || es !== S.es) return;
   es.close();
   S.es = null;
+  S.share?.state(false);
   resetNoticeStream();
   S.conn.wasDown = true;
   if (S.conn.downSince == null) S.conn.downSince = Date.now();
@@ -2761,10 +2776,10 @@ function retryResync() {
   r.timer = setTimeout(() => startResync(null), delay * 1000);
 }
 
-// Health watchdog: a silent stream (no tick or event for 30 s) is treated as dead. lastBeat starts
-// when the EventSource is created, so a connect whose response never arrives is caught too.
+// Health watchdog: a silent stream (no tick or event for 30 s, 60 s for a guest) is treated as dead. lastBeat
+// starts when the EventSource is created, so a connect whose response never arrives is caught too.
 setInterval(() => {
-  if (S.es && Date.now() - S.conn.lastBeat > WATCHDOG_MS) dropConnection(S.es);
+  if (S.es && Date.now() - S.conn.lastBeat > WATCHDOG_MS * (isGuest() ? 2 : 1)) dropConnection(S.es);
 }, 5000);
 
 function onEvent(type, ev) {
@@ -9362,10 +9377,22 @@ function singleDeliveryPill(m) {
   return h('span', { class: 'dlv-row', role: 'list', 'aria-label': 'Delivery status' }, makeDlvPillNode(badge));
 }
 
+// Task #259 D-27: a pill beside Reply opens a full-width panel under the footer row (Reply never moves); rule names
+// are code. The open state survives live re-renders.
+const hookOpen = new Set();
+let hookSeq = 0;
 function appendHookWarning(row, m) {
-  if (!B.canManageHooks(S.me?.role) || !m.hook_warnings?.length) return;
-  row.append(h('details', { class: 'hook-warning' }, h('summary', {}, 'Hook warning'),
-    m.hook_warnings.map(w => h('div', {}, h('strong', {}, w.rule_name), ' · ', w.hint))));
+  const ws = B.canManageHooks(S.me?.role) && m.hook_warnings;
+  if (!ws?.length) return;
+  const panel = h('div', { class: 'hook-warning-panel', id: 'hw-' + ++hookSeq, hidden: !hookOpen.has(m.id) },
+    ws.map((w) => h('div', {}, h('code', { text: w.rule_name }), h('div', { class: 'muted', text: w.hint }))));
+  const pill = h('button', { type: 'button', class: 'hook-warning', 'aria-expanded': String(!panel.hidden), 'aria-controls': panel.id,
+    onclick: () => {
+      panel.hidden = !panel.hidden;
+      hookOpen[panel.hidden ? 'delete' : 'add'](m.id);
+      pill.setAttribute('aria-expanded', String(!panel.hidden));
+    } }, icon('warn', 13), ws.length > 1 ? `${ws.length} hook warnings` : 'Hook warning', icon('chevron', 12));
+  row.append(pill, panel);
 }
 
 function renderCommentDeliveries(cm) {

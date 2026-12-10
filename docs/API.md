@@ -59,7 +59,7 @@ A `lyra-questions` JSON fence may set top-level `can_answer`. The Owner can answ
 | `POST /admin/projects/{id}/avatar` | raw PNG, JPEG or WebP bytes (512 KB max) | The same for a project's avatar (schema v10, see 6.3): `{ok, avatar, url}`, a `project` event; `404 no_project` for an unknown project. |
 | `PATCH /admin/pools/{id}` | `reporter_principal_id` | Sets the pool's single reporter (must be an admitted, unheld member of this pool). `POST /admin/pools` is removed (`404`); any other field returns `422 pool_read_only`. |
 | `POST /admin/messages/{id}/retry` | none | Re-queues an unconfirmed message with `retry: true`. |
-| `GET /events` | header `Last-Event-ID` | Server-Sent Events: `presence`, `principal`, `invite`, `pool`, `host`, `message`, `message_state`, `message_progress`, `reaction`, `conversation`, `project`, `reset`, and named `tick` every 15 s (supports `?last=-1`). |
+| `GET /events` | header `Last-Event-ID` | Server-Sent Events: `presence`, `principal`, `invite`, `pool`, `host`, `message`, `message_state`, `message_progress`, `reaction`, `conversation`, `project`, `reset`, and named `tick` every 15 s (a guest's stream: every 25 s; supports `?last=-1`). An open stream that is signed out (logout, a password reset, a disabled guest) gets `signed-out` within a second. |
 
 ## 3. Agent Presence (bearer, except join)
 

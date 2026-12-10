@@ -690,6 +690,7 @@ class GuestsMixin:
       for gid in sorted({guest_id} | before):
         self.events.append(c, 'guest_scope', guest_id=gid)
     self.events.notify()
+    self.events.notify_sessions()       # Task #259 B: open streams re-check the session now
     return {'disabled': True}
 
   def enable_guest(self, guest_id):
@@ -754,19 +755,23 @@ class GuestsMixin:
         c.execute('DELETE FROM web_sessions WHERE user_id=?', (row['id'],))
         self.events.append(c, 'guest_scope', guest_id=row['principal_id'])
         self.throttle.clear('guest-u:' + row['username'].lower())
-        return {'reset': True}
-      if (c.execute('SELECT 1 FROM users WHERE username=? COLLATE NOCASE', (username,)).fetchone()
-          or c.execute('SELECT 1 FROM principals WHERE handle=? COLLATE NOCASE', (username,)).fetchone()):
-        raise ApiError(409, 'username_taken', 'choose another username')
-      pid = c.execute("INSERT INTO principals(kind,handle,display_name,status,created_at,admitted_at) "
-                      "VALUES ('guest',?,?,'admitted',?,?)", (username, username, now, now)).lastrowid
-      uid = c.execute("INSERT INTO users(username,password_hash,role,status,principal_id,created_at) "
-                      "VALUES (?,?,'guest','active',?,?)", (username, password_hash, pid, now)).lastrowid
-      c.execute('UPDATE guest_invites SET guest_id=?,redeemed_at=? WHERE id=?', (pid, now, row['id']))
-      self.events.append(c, 'principal', id=pid, action='admitted')
-      for gid in sorted(self._affected_guest_peers(c, pid)):
-        self.events.append(c, 'guest_scope', guest_id=gid)
-      user = c.execute('SELECT * FROM users WHERE id=?', (uid,)).fetchone()
-      session = self._issue_session(c, user, bool(data.get('remember')))
+      else:
+        if (c.execute('SELECT 1 FROM users WHERE username=? COLLATE NOCASE', (username,)).fetchone()
+            or c.execute('SELECT 1 FROM principals WHERE handle=? COLLATE NOCASE', (username,)).fetchone()):
+          raise ApiError(409, 'username_taken', 'choose another username')
+        pid = c.execute("INSERT INTO principals(kind,handle,display_name,status,created_at,admitted_at) "
+                        "VALUES ('guest',?,?,'admitted',?,?)", (username, username, now, now)).lastrowid
+        uid = c.execute("INSERT INTO users(username,password_hash,role,status,principal_id,created_at) "
+                        "VALUES (?,?,'guest','active',?,?)", (username, password_hash, pid, now)).lastrowid
+        c.execute('UPDATE guest_invites SET guest_id=?,redeemed_at=? WHERE id=?', (pid, now, row['id']))
+        self.events.append(c, 'principal', id=pid, action='admitted')
+        for gid in sorted(self._affected_guest_peers(c, pid)):
+          self.events.append(c, 'guest_scope', guest_id=gid)
+        user = c.execute('SELECT * FROM users WHERE id=?', (uid,)).fetchone()
+        session = self._issue_session(c, user, bool(data.get('remember')))
     self.events.notify()
+    if reset:
+      # Task #259 B: the reset signed this guest out everywhere; open streams re-check the session now.
+      self.events.notify_sessions()
+      return {'reset': True}
     return session

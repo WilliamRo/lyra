@@ -1138,8 +1138,17 @@ html[data-kb="1"] .task-strip { display: none; }
 .msg-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: .2rem .5rem; margin-top: .2rem;
   font-size: .75rem; }
 .msg-foot:empty { display: none; }
-.hook-warning { max-width: 100%; overflow-wrap: anywhere; }
-.hook-warning summary { color: var(--muted); cursor: pointer; border: 1px solid var(--line); border-radius: var(--r-pill); padding: .15rem .6rem; }
+/* Task #259 D-27: the hook warning pill and its full-width panel, ordered after the footer row. */
+.hook-warning { display: inline-flex; align-items: center; gap: .3rem; min-height: 0; padding: .12rem .5rem; font: inherit;
+  font-weight: 600; color: var(--warn); background: var(--warn-wash); border: 1px solid color-mix(in srgb, var(--warn) 55%, transparent);
+  border-radius: var(--r-pill); }
+.hook-warning > svg:last-child { transform: rotate(90deg); }
+.hook-warning[aria-expanded="true"] > svg:last-child { transform: rotate(-90deg); }
+.hook-warning-panel { flex: 1 1 100%; order: 99; display: grid; gap: .4rem; padding: .5rem .7rem; text-align: start;
+  background: var(--warn-wash); border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent); border-left: 3px solid var(--warn);
+  border-radius: 8px; overflow-wrap: anywhere; }
+.hook-warning-panel[hidden] { display: none; }
+.hook-warning-panel code { font-weight: 650; }
 .hook-wait { display: flex; align-items: center; gap: .35rem; }
 .hook-wait .needs-item { grid-template-columns: minmax(0,1fr); }
 .hook-wait .needs-item:has(> .avatar) { grid-template-columns: auto minmax(0,1fr); }
