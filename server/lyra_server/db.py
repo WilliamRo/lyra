@@ -16,7 +16,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 36
+SCHEMA_VERSION = 37
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
   'ON pools(provider, account_key) WHERE account_key IS NOT NULL'
@@ -757,6 +757,9 @@ COMMIT;""")
       if v == 35:
         self._migrate_v36()
         v = 36
+      if v == 36:
+        self._migrate_v37()
+        v = 37
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -847,6 +850,11 @@ COMMIT;""")
     self.conn.executescript(''.join(steps))
     with self.tx() as c:
       seed_system_principal(c, time.time())
+
+  def _migrate_v37(self):
+    """Task #262: the fast-CI tables. Additive and idempotent (CREATE ... IF NOT EXISTS), one transaction with the bump."""
+    ddl = _schema_sql().split('-- CI v37 begin', 1)[1].split('-- CI v37 end', 1)[0]
+    self.conn.executescript('BEGIN IMMEDIATE;' + ddl + "UPDATE meta SET value='37' WHERE key='schema_version'; COMMIT;")
 
   # --- access --------------------------------------------------------------
 

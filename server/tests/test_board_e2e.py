@@ -7854,7 +7854,9 @@ class WiredBoardTests(unittest.TestCase):
       # 2. Rail card & tooltip.
       chrome.eval("document.querySelector('.seg-btn[data-group=\"provider\"]').click(), true")
       chrome.wait_for(f"!!document.querySelector('{card}')", timeout=5)
-      self.assertEqual(chrome.eval(f"document.querySelector('{card} .rail-sub').textContent"), 'Claude Code')
+      # Task #264 (Owner #16135): a collapsed cloud pool has no runtime line; its tooltip names the runtime.
+      self.assertIsNone(chrome.eval(f"document.querySelector('{card} .rail-sub')"))
+      self.assertIn('Claude Code', chrome.eval(f"document.querySelector('{card}').dataset.tip"))
       self.assertNotIn(email, chrome.eval(f"{visible_and_tips}(document.querySelector('{card}'))"))
       # 3. Pool details.
       chrome.eval(f"document.querySelector('{card}').click(), true")
@@ -17944,7 +17946,7 @@ class WiredBoardTests(unittest.TestCase):
       return rep
 
     m1 = owner.call('POST', f'/api/v1/conversations/{tcid}/messages', {'body': '@gem Draft spec'})['message']
-    r_spec = claim_and_reply(gem, m1['id'], 'Spec drafted and locked.', stage='spec', verdict='approved')
+    r_spec = claim_and_reply(gem, m1['id'], 'Spec drafted and locked.', stage='spec')
 
     m2 = owner.call('POST', f'/api/v1/conversations/{tcid}/messages', {'body': '@gem @kimi Build v1 in parallel'})['message']
     cl_gem = gem.call('POST', '/api/v1/deliveries/claim?wait=0')
@@ -17962,18 +17964,20 @@ class WiredBoardTests(unittest.TestCase):
     m4 = owner.call('POST', f'/api/v1/conversations/{tcid}/messages', {'body': '@gem Fix clamp and @kimi re-check'})['message']
     r_fix = claim_and_reply(gem, m4['id'], 'Clamp fixed.', stage='rework')
     # Inferred PASS on review via closed verdict token (no explicit task_history row -> dashed chip)
-    r_cr_pass = claim_and_reply(kimi, m4['id'], 'Verdict: PASS looks clean')
+    r_cr_pass = claim_and_reply(kimi, m4['id'], 'Verdict: PASS looks clean', stage='review')
 
     m5 = owner.call('POST', f'/api/v1/conversations/{tcid}/messages', {'body': '@gem Run final QA'})['message']
-    r_qa = claim_and_reply(gem, m5['id'], 'Phone QA **PASS** all green')
+    r_qa = claim_and_reply(gem, m5['id'], 'All checks are green', stage='qa', verdict='passed')
+    m6 = owner.call('POST', f'/api/v1/conversations/{tcid}/messages', {'body': '@gem Deploy v1.9.4'})['message']
+    r_rel = claim_and_reply(gem, m6['id'], 'Deployed v1.9.4 and checked it.')
 
     # Secret internal row (must be hidden from guest!) + Release shipped with tag.
     owner.call('POST', f'/api/v1/tasks/{tid}/history', {
       'stage': 'review', 'verdict': 'changes_requested', 'summary': 'Internal secret ops hold', 'visibility': 'internal',
     })
     owner.call('POST', f'/api/v1/tasks/{tid}/history', {
-      'stage': 'release', 'verdict': 'shipped', 'summary': 'Shipped release',
-      'source_message_id': r_qa['id'], 'artifact_refs': {'tag': 'v1.9.4', 'commit': 'faceb00c'},
+      'stage': 'release', 'verdict': 'shipped', 'summary': 'Shipped release', 'kind': 'milestone',
+      'source_message_id': r_rel['id'], 'worker_ids': [gem.pid], 'artifact_refs': {'tag': 'v1.9.4', 'commit': 'faceb00c'},
     })
     owner.call('PATCH', f'/api/v1/tasks/{tid}', {'status': 'done'})
 
@@ -17989,6 +17993,7 @@ class WiredBoardTests(unittest.TestCase):
         (m3['id'], t0 + 48000), (r_cr_hold['id'], t0 + 48600),
         (m4['id'], t0 + 48700), (r_fix['id'], t0 + 49500), (r_cr_pass['id'], t0 + 50200),
         (m5['id'], t0 + 50300), (r_qa['id'], t0 + 51900),
+        (m6['id'], t0 + 51920), (r_rel['id'], t0 + 51990),
       ]
       for mid_u, ts_u in updates:
         c.execute('UPDATE messages SET created_at=? WHERE id=?', (ts_u, mid_u))
@@ -18001,6 +18006,7 @@ class WiredBoardTests(unittest.TestCase):
         (m4['id'], gem.pid, t0 + 48700, t0 + 48720),
         (m4['id'], kimi.pid, t0 + 49500, t0 + 49530),
         (m5['id'], gem.pid, t0 + 50300, t0 + 50340),
+        (m6['id'], gem.pid, t0 + 51920, t0 + 51940),
       ]
       for mid_d, rid_d, wc, cl_at in deliv_times:
         c.execute('UPDATE message_deliveries SET created_at=?, delivered_at=? WHERE message_id=? AND recipient_id=?',
@@ -18061,7 +18067,8 @@ class WiredBoardTests(unittest.TestCase):
         self.assertEqual(c.eval("$('th-gantt').querySelectorAll('.tl-kpi').length"), 4)
         self.assertEqual(c.eval("[...document.querySelectorAll('#th-gantt [style]')].filter(e => !e.closest('.avatar, .prov')).map(e => e.outerHTML.slice(0, 160))"), [])
         # Shared avatars and provider icons colour themselves through CSSOM (allowed by the CSP); every other gantt node stays style-free.
-        self.assertGreaterEqual(c.eval("$('th-gantt').querySelectorAll('.tg-lane-label').length"), 6)
+        self.assertGreaterEqual(c.eval("$('th-gantt').querySelectorAll('.tg-lane-label').length"), 6,
+                                c.eval("[...$('th-gantt').querySelectorAll('.tg-lane-label')].map(e => e.textContent)"))
         self.assertGreaterEqual(c.eval("$('th-gantt').querySelectorAll('.tg-chip.is-inferred').length"), 1)
         self.assertGreaterEqual(c.eval("$('th-gantt').querySelectorAll('.tg-fold-rect').length"), 1)
         self.assertGreaterEqual(c.eval("$('th-gantt').querySelectorAll('.tg-owner-dot').length"), 1)
@@ -18093,6 +18100,7 @@ class WiredBoardTests(unittest.TestCase):
           const er = elp.getBoundingClientRect();
           const stems = [...ruler.querySelectorAll('.tg-marker-stem')].map(el => el.getBoundingClientRect().left);
           const guides = [...overlay.querySelectorAll('.tg-marker-guide')].map(el => el.getBoundingClientRect().left);
+          const pillTexts = [...ruler.querySelectorAll('.tg-marker-pill')].map(el => el.textContent.trim());
           const pills = [...ruler.querySelectorAll('.tg-marker-pill rect')].map(el => {
             const r = el.getBoundingClientRect();
             return { left: r.left, right: r.right };
@@ -18115,7 +18123,7 @@ class WiredBoardTests(unittest.TestCase):
             overlayLeft: ov.left, overlayW: ov.width, overlayVbW: overlay.viewBox.baseVal.width,
             labelRight: lr.right, elapsedLeft: er.left,
             laneChecks,
-            stems, guides, pills, tickCount: ticks.length, tickFonts, tipHidden, tipRectW,
+            stems, guides, pills, pillTexts, tickCount: ticks.length, tickFonts, tipHidden, tipRectW,
             activeFocusView: document.activeElement?.dataset?.thView || null,
             metaText: $('th-meta').textContent,
             taskHidden: $('th-task').hidden,
@@ -18148,7 +18156,7 @@ class WiredBoardTests(unittest.TestCase):
           self.assertLessEqual(abs(sx - gx), 2.0, geom)
           self.assertGreaterEqual(gx, pl['left'] - 1.0, (gx, pl))
           self.assertLessEqual(gx, pl['right'] + 1.0, (gx, pl))
-        self.assertTrue(any(lc['stage'] == 'Intake' and lc['people'] for lc in geom['laneChecks']), geom['laneChecks'])
+        self.assertTrue(any(lc['stage'] == 'Plan' and lc['people'] for lc in geom['laneChecks']), geom['laneChecks'])
         for lc in geom['laneChecks']:
           self.assertGreater(lc['gap'], 2.0, lc)
           if lc['people']:
@@ -18162,10 +18170,10 @@ class WiredBoardTests(unittest.TestCase):
         self.assertNotIn('(', geom['metaText'])
         self.assertLessEqual(geom['headAligned'], 16.0, geom)
         self.assertIn('idle', geom['kpiSubs'][0])
-        self.assertRegex(geom['kpiSubs'][1], r'(Spec|Build) \d', geom)  # v2 creation-time phase breakdown
-        self.assertIn('hold', geom['kpiSubs'][2])
-        self.assertIn('Deploy by', geom['kpiSubs'][3])
-        self.assertIn('v1.9.4', geom['kpiSubs'][3])
+        self.assertRegex(geom['kpiSubs'][1], r'\d+ turns?', geom)
+        self.assertIn('change request', geom['kpiSubs'][2])
+        self.assertRegex(geom['kpiSubs'][3], r'^Deploy by \w+ · 1 release$', geom)
+        self.assertTrue(any(t.endswith('Shipped · v1.9.4') for t in geom['pillTexts']), geom['pillTexts'])
         self.assertLessEqual(abs(geom['kpiValPx'] - geom['rootFontPx'] * 1.04), 0.5, geom)
         expected_hold_rgb = 'rgb(226, 188, 125)' if theme == 'dark' else 'rgb(138, 84, 16)'
         self.assertEqual(geom['holdChipFg'], expected_hold_rgb, geom)
@@ -18397,7 +18405,7 @@ class WiredBoardTests(unittest.TestCase):
     p.wait_for(f"!$('task-history-dialog').open && currentTab() === 'chats' && S.conv?.id === {tcid}", timeout=6)
     self.assertEqual(p.console_problems(), [])
 
-    # Live SSE refresh (1.5s debounce on message events in task chat): posting a new owner message adds an Intake dot.
+    # Live SSE refresh (1.5s debounce on message events in task chat): posting a new owner message adds an owner dot.
     dots_before = c.eval("$('th-gantt').querySelectorAll('.tg-owner-dot').length")
     owner.call('POST', f'/api/v1/conversations/{tcid}/messages', {'body': 'Owner post-ship note'})
     c.wait_for(f"$('th-gantt').querySelectorAll('.tg-owner-dot').length === {dots_before + 1}", timeout=6)
@@ -18463,14 +18471,14 @@ class WiredBoardTests(unittest.TestCase):
         'body': reply_body,
       })['message']
       h_res = owner.call('POST', f'/api/v1/tasks/{tid}/history', {
-        'stage': 'kickoff',
+        'stage': 'build',
         'verdict': verdict,
-        'summary': f'kickoff {verdict or "step"}',
+        'summary': f'build {verdict or "step"}',
         'source_message_id': rep['id'],
       })
       return prompt, rep, h_res['timeline_entry']['id']
 
-    # Three turns in the same Intake lane with distinct verdicts so timeline.py preserves 3 overlapping bars.
+    # Three turns in the same Build lane with distinct verdicts so timeline.py preserves 3 overlapping bars.
     p1, r1, h1 = claim_and_reply('@gem Kickoff track A', 'Track A draft.', verdict='changes_requested')
     p2, r2, h2 = claim_and_reply('@gem Kickoff track B', 'Track B ready.', verdict='approved')
     p3, r3, h3 = claim_and_reply('@gem Kickoff track C', 'Track C queued.', verdict=None)
@@ -18483,7 +18491,7 @@ class WiredBoardTests(unittest.TestCase):
     with self.board.app.db.tx() as c_db:
       t0 = 1700080000.0
       c_db.execute('UPDATE tasks SET created_at=?, completed_at=?, updated_at=? WHERE id=?', (t0, t0 + 1500, t0 + 1500, tid))
-      # Remove any incidental delivery for m_dot so only the three agent kickoff turns form Intake bars.
+      # Remove any incidental delivery for m_dot so only the three agent turns form Build bars.
       c_db.execute('DELETE FROM delivery_attempts WHERE message_id=?', (m_dot['id'],))
       c_db.execute('DELETE FROM message_deliveries WHERE message_id=?', (m_dot['id'],))
       msg_times = [
@@ -18562,11 +18570,11 @@ class WiredBoardTests(unittest.TestCase):
     self.assertGreater(geom['dotIdx'], geom['maxPipIdx'], geom)
     self.assertEqual(geom['hitMid'], str(m_dot['id']), geom)
 
-    # Real mouse hover over the overlapped owner dot reveals its Intake tooltip cleanly.
+    # Real mouse hover over the overlapped owner dot reveals its tooltip, named after the lane it sits on, cleanly.
     c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': geom['cx'], 'y': geom['cy'], 'button': 'none'})
     c.wait_for("""(() => {
       const tip = $('th-gantt').querySelector('.tg-tooltip');
-      return !!tip && !tip.hasAttribute('hidden') && tip.textContent.includes('Intake · Owner message');
+      return !!tip && !tip.hasAttribute('hidden') && tip.textContent.includes('Work · Owner message');
     })()""", timeout=4)
     tip_text = c.eval("$('th-gantt').querySelector('.tg-tooltip').textContent")
     self.assertIn(f"#{m_dot['id']}", tip_text)

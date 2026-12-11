@@ -110,8 +110,21 @@
     return null;
   }
 
-  // Remaining quota: under 10% critical, under 30% low, otherwise fine.
-  function remClass(rem) { return rem == null ? '' : rem < 10 ? 'bad' : rem < 30 ? 'warn' : 'ok'; }
+  function resetAt(v) {
+    var n = v == null || v === '' ? 0 : isFinite(v) ? +v : Date.parse(v) / 1e3;
+    return n > 0 ? n : null;
+  }
+  // Task #264 pace: window seconds (server's, else by name) and the % of it still to run (null: unknown or elapsed).
+  function windowSec(m) {
+    var n = m.name;
+    return +m.win || (isShortWindow(n) ? 18e3 : /daily/i.test(n) ? 864e2 : WEEK_RE.test(n) ? 6048e2 : /month/i.test(n) ? 2592e3 : 0);
+  }
+  function paceOf(m, now) {
+    var w = windowSec(m), left = resetAt(m.resets_at) - (now || Date.now() / 1e3);
+    return w && left > 0 && left <= w * 1.05 ? Math.min(100, left / w * 100) : null;
+  }
+  // Under 10% left: critical. Low: 5 points behind the pace, or under 30% with no pace.
+  function remClass(rem, pace) { return rem == null ? '' : rem < 10 ? 'bad' : rem < (pace == null ? 30 : pace - 5) ? 'warn' : 'ok'; }
 
   function shortLabel(name, isShort) {
     if (isShort) return /session/i.test(name) ? 'Session' : '5h';
@@ -120,15 +133,15 @@
     return first.length > 7 ? first.slice(0, 6) + '…' : first;
   }
 
-  function pickWindowBars(metrics, group) {
+  function pickWindowBars(metrics, group, stale) {
     var short = null, primary = null;
     metrics.forEach(function (m) { if (!short && isShortWindow(m.name)) short = m; });
     metrics.forEach(function (m) { if (!primary && m !== short && WEEK_RE.test(m.name)) primary = m; });
     metrics.forEach(function (m) { if (!primary && m !== short) primary = m; });
     return [primary, short].filter(Boolean).map(function (m) {
-      var isShort = m === short;
-      var bar = { name: m.name, label: shortLabel(m.name, isShort), remaining: m.remaining, cls: remClass(m.remaining),
-                  short: isShort, resets_at: m.resets_at };
+      var isShort = m === short, pace = stale ? null : paceOf(m);
+      var bar = { name: m.name, label: shortLabel(m.name, isShort), remaining: m.remaining, cls: remClass(m.remaining, pace),
+                  short: isShort, resets_at: m.resets_at, win: windowSec(m), pace: pace };
       if (group) bar.group = group;
       return bar;
     });
@@ -162,6 +175,7 @@
         group: typeof m.group === 'string' ? m.group.trim() : '',
         remaining: remainingOf(m),
         resets_at: m.resets_at,
+        win: m.win,
       };
     }).filter(function (m) { return m.remaining != null; });
     var order = [], byGroup = Object.create(null);
@@ -170,10 +184,10 @@
       if (!byGroup[m.group]) { byGroup[m.group] = []; order.push(m.group); }
       byGroup[m.group].push(m);
     });
-    if (order.length < 2) return pickWindowBars(metrics, '');
+    if (order.length < 2) return pickWindowBars(metrics, '', pool.stale);
     var out = [];
     order.slice(0, 4).forEach(function (g) {
-      out = out.concat(pickWindowBars(byGroup[g], g));
+      out = out.concat(pickWindowBars(byGroup[g], g, pool.stale));
     });
     return out;
   }
@@ -2009,6 +2023,9 @@
     isShortWindow: isShortWindow,
     remainingOf: remainingOf,
     remClass: remClass,
+    resetAt: resetAt,
+    windowSec: windowSec,
+    paceOf: paceOf,
     quotaBars: quotaBars,
     quotaLowInfo: quotaLowInfo,
     quotaLevels: quotaLevels,

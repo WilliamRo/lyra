@@ -349,6 +349,17 @@ class Client:
   def task_timeline(self, task_id):
     return self.request('GET', f'/api/v1/tasks/{int(task_id)}/timeline')
 
+  def ci_runs(self, task_id=None, branch=None, limit=None):
+    """Fast-CI runs the caller may read (GET /api/v1/ci/runs): the newest per branch plus recent history."""
+    query = []
+    if task_id is not None:
+      query.append(f'task_id={int(task_id)}')
+    if branch is not None:
+      query.append('branch=' + quote(str(branch), safe=''))
+    if limit is not None:
+      query.append(f'limit={int(limit)}')
+    return self.request('GET', '/api/v1/ci/runs' + ('?' + '&'.join(query) if query else ''))
+
   def task_event(self, task_id, summary, *, kind='milestone', stage=None, verdict=None, detail=None,
                  source_message_id=None, artifact_refs=None, visibility=None, handoff_to=_UNSET,
                  worker_ids=None, idempotency_key=None):

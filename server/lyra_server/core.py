@@ -10,6 +10,7 @@ import time
 from . import __version__
 from .accounts import AccountsMixin
 from .attachments import AttachmentMixin
+from .ci import CiMixin
 from .db import Database, loads
 from .events import ApiError, EventLog
 from .favorites import FavoritesMixin
@@ -34,7 +35,7 @@ log = logging.getLogger('lyra')
 
 
 class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin, DiaryMixin, AccountsMixin, GuestsMixin,
-           RegistryMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin):
+           RegistryMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, CiMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
   def __init__(self, settings, clock=time.time):

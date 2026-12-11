@@ -162,7 +162,7 @@ class McpReadAllTests(unittest.TestCase):
     self.assertEqual(set(TOOL_SCOPE), set(_HANDLERS))
 
   def test_schema_v33_migration_and_backup_allowlist(self):
-    self.assertEqual(SCHEMA_VERSION, 36)
+    self.assertEqual(SCHEMA_VERSION, 37)
     self.assertIn('mcp_read_all_audit', backup.TABLES)
     cols = {r[1] for r in self.app.db.conn.execute('PRAGMA table_info(principals)')}
     self.assertTrue({'mcp_read_all', 'mcp_read_all_granted_at', 'mcp_read_all_granted_by'} <= cols)
@@ -177,7 +177,7 @@ class McpReadAllTests(unittest.TestCase):
     conn.close()
     db = Database(path)
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '36')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '37')
       self.assertIsNotNone(db.one("SELECT name FROM sqlite_master WHERE name='mcp_read_all_audit'"))
     finally:
       db.close()

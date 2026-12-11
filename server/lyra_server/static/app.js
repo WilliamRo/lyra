@@ -2545,7 +2545,7 @@ function invalidate(flags) {
 
 const EVENT_TYPES = ['favorite', 'presence', 'principal', 'guest_scope', 'invite', 'pool', 'host', 'roster_order', 'project', 'message', 'message_state',
   'message_progress', 'queue_reordered', 'reaction', 'question', 'comment', 'pin', 'conversation', 'server', 'role_badge', 'memory', 'memory_read',
-  'diary', 'consul_wake', 'task_work', 'replay_end', 'reset', 'tick'];
+  'diary', 'consul_wake', 'task_work', 'ci', 'replay_end', 'reset', 'tick'];
 
 function stopEvents() {
   if (S.es) { S.es.close(); S.es = null; }
@@ -2893,6 +2893,8 @@ function onEvent(type, ev) {
       break;
     case 'consul_wake':
       break;
+    case 'ci':
+      if (!d.task_id) break;
     case 'invite':
     case 'role_badge':
     case 'memory_read':
@@ -4855,14 +4857,21 @@ function uptime(sec) {
   return d ? `${d} d ${hrs} h` : `${hrs} h ${Math.floor((sec % 3600) / 60)} min`;
 }
 
-function remClass(rem) { return rem == null ? '' : rem < 10 ? 'bad' : rem < 30 ? 'warn' : 'ok'; }
+const resetAt = B.resetAt;
+const paceText = (p) => p == null ? '' : ` · ${Math.round(p)}% of time left`;
 
-// A reported reset time (epoch seconds, as a number or a string, or an ISO date) in epoch seconds, else null.
-function resetAt(v) {
-  if (v == null || v === '') return null;
-  const n = Number(v);
-  const ts = Number.isFinite(n) ? n : Date.parse(v) / 1000;
-  return Number.isFinite(ts) && ts > 0 ? ts : null;
+// Task #264 pace tick; paintResetCountdowns() moves it.
+function paceTick(box, pace, rem, win) {
+  if (pace == null) return;
+  box.querySelector('.track').append(h('span', { class: 'pace' }));
+  Object.assign(box.dataset, { rem, win });
+  paintPace(box, pace);
+}
+function paintPace(box, pace) {
+  const t = box.querySelector('.pace');
+  t.hidden = pace == null;
+  if (pace != null) t.style.left = pace + '%';
+  box.querySelector('.fill').className = 'fill ' + B.remClass(+box.dataset.rem, pace);
 }
 
 // "resets 12:50 (in 1 h 34 min)": the reset time and how long until it. A time already passed (a stale
@@ -4886,7 +4895,9 @@ function resetAttrs(prefix, resetsAt) {
 
 function paintResetCountdowns() {
   document.querySelectorAll('[data-reset-at]').forEach((el) => {
-    const text = quotaText(el.getAttribute('data-reset-prefix') || '', Number(el.getAttribute('data-reset-at')));
+    const box = el.closest('[data-win]'), pace = box && B.paceOf({ resets_at: el.dataset.resetAt, win: +box.dataset.win });
+    if (box) paintPace(box, pace);
+    const text = quotaText(el.getAttribute('data-reset-prefix') || '', Number(el.getAttribute('data-reset-at'))) + paceText(pace);
     if (el.classList.contains('qbar')) {
       el.dataset.tip = text;
       const track = el.querySelector('.track');
@@ -4936,10 +4947,6 @@ function poolDisplayName(pool) {
   return poolDisplayNames((S.board && S.board.pools) || []).get(pool.id) || pool.label || '';
 }
 
-function poolDayText(ts) {
-  return new Date(ts * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
-}
-
 function possessive(name) {
   return name + (/s$/i.test(name) ? "'" : "'s");
 }
@@ -4960,13 +4967,15 @@ function poolMeterRows(pool, { withPoolName = '' } = {}) {
     if (remain == null) continue;
     const left = `${Math.round(remain)}% left`;
     const group = String(m.group || '').trim();
-    const label = grouped && group ? group + ', ' + m.name : m.name;
+    const label = grouped && group && !m.name.startsWith(group) ? group + ', ' + m.name : m.name;
     const displayLabel = label.replace(/(\d)-(?=hour\b)/gi, '$1\u2011');
-    const ariaLabel = withPoolName
+    const pace = pool.stale ? null : B.paceOf(m);
+    const ariaLabel = (withPoolName
       ? `${withPoolName}, ${label}: ${quotaText(left, m.resets_at)}${remain < 10 ? ', low' : ''}`
-      : (remain < 10 ? quotaText(label + ': ' + left, m.resets_at) + ', low' : label + ' ' + left);
-    const row = meter(displayLabel, remain, quotaText(left, m.resets_at),
-      { cls: remClass(remain), ariaLabel, valAttrs: resetAttrs(left, m.resets_at), stacked: true });
+      : (remain < 10 ? quotaText(label + ': ' + left, m.resets_at) + ', low' : label + ' ' + left)) + paceText(pace);
+    const row = meter(displayLabel, remain, quotaText(left, m.resets_at) + paceText(pace),
+      { cls: B.remClass(remain, pace), ariaLabel, valAttrs: resetAttrs(left, m.resets_at), stacked: true });
+    paceTick(row, pace, remain, B.windowSec(m));
     row.classList.toggle('is-low', remain < 10);
     rows.push(row);
   }
@@ -5166,15 +5175,17 @@ function quotaBars(pool) {
     const fill = h('span', { class: 'fill ' + b.cls });
     fill.style.width = pct(b.remaining) + '%';
     const prefix = `${b.name}: ${Math.round(b.remaining)}% left`;
-    const text = quotaText(prefix, b.resets_at);
+    const text = quotaText(prefix, b.resets_at) + paceText(b.pace);
     const attrs = Object.assign(
       { class: 'qbar' + (b.short ? ' is-short' : '') + (b.cls === 'bad' ? ' is-low' : ''), 'data-tip': text, 'data-window': b.label },
       resetAttrs(prefix, b.resets_at));
     if (b.group) attrs['data-group'] = b.group;
-    children.push(h('span', attrs,
+    const bar = h('span', attrs,
       h('span', { class: 'qbar-label', text: b.label }),
       h('span', { class: 'track', role: 'img', 'aria-label': text + (b.cls === 'bad' ? ', low' : '') }, fill),
-      h('span', { class: 'qbar-val tnum', text: `${Math.round(b.remaining)}%` })));
+      h('span', { class: 'qbar-val tnum', text: `${Math.round(b.remaining)}%` }));
+    paceTick(bar, b.pace, b.remaining, b.win);
+    children.push(bar);
   }
   return h('span', { class: 'quota-bars' + (grouped ? ' is-grouped' : '') }, children);
 }
@@ -5188,16 +5199,17 @@ const RUNTIME_LABELS = {
   kimi: 'Kimi CLI',
 };
 
-function runtimeLabel(rt) {
-  const k = String(rt || '').trim().toLowerCase();
-  if (!k) return null;
-  return RUNTIME_LABELS[k] || String(rt).trim();
+// Legatus names every ACP client "acp".
+function runtimeLabel(rt, provider) {
+  let k = String(rt || '').trim().toLowerCase();
+  if (k === 'acp') k = { google: 'antigravity', moonshot: 'kimi', xai: 'grok' }[provider] || k;
+  return k ? RUNTIME_LABELS[k] || String(rt).trim() : null;
 }
 
 function poolRuntimeSummary(agents) {
   const out = [];
   for (const a of (agents || [])) {
-    const label = runtimeLabel(a && a.presence && a.presence.runtime);
+    const label = runtimeLabel(a?.presence?.runtime, a?.presence?.provider);
     if (label && !out.includes(label)) out.push(label);
   }
   return out.join(', ');
@@ -5219,7 +5231,7 @@ function poolGroup(pool, agents) {
     return v;
   };
   const runtimeSummary = poolRuntimeSummary(agents);
-  const runtimeSub = local ? distinct(localModelText(li) || runtimeSummary) : distinct(runtimeSummary);
+  const runtimeSub = local ? distinct(localModelText(li) || runtimeSummary) : null;
   const plan = local ? null : distinct(pool.subscription);
   const low = !local && B.quotaLowInfo(pool)?.remaining < 10;
   const localSummary = local ? localRailSummary(li) : null;
@@ -5886,77 +5898,25 @@ async function setHold(a, hold) {
 
 // --- Stage 5C: edit an agent's name and avatar --------------------------------------------------
 
+// Task #264: the menu body is lazy (agent-menu.js). A newer open, any close or a removed anchor drops a pending open.
+let agentMenuSeq = 0;
 function openAgentMenu(ev, a, anchor) {
   if (isGuest()) return;
   ev.preventDefault();
   closeHostMenu(false);
-  const r = (anchor || ev.currentTarget).getBoundingClientRect();
-  const fromKeys = ev.type === 'keydown' || !ev.clientX;
-  const menu = clear($('agent-menu'));
-  // From inside a read-only dialog (Task history, the quick switcher) the menu joins that dialog's top layer, and
-  // either action closes the dialog first. Form dialogs never get here (see the contextmenu handler below).
-  const host = anchor && anchor.closest('dialog[open]');
-  if (host) { host.append(menu); host.addEventListener('close', () => closeAgentMenu(false), { once: true }); }
-  const leave = () => { closeAgentMenu(false); if (host && host.open) host.close(); };
-  const inSameDm = !host && currentTab() === 'chats' && (mqWide.matches || S.view.mobileChatView === 'thread') &&
-    S.conv?.kind === 'owner_agent' && (
-      S.conv.pendingTo?.id === a.id || (S.conv.members || []).some((m) => m.id === a.id)
-    );
-  const items = [
-    h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'agent-memory',
-      onclick: () => { const trigger = S.agentMenu?.back; leave(); openAgentMemoryDrawer(a.id, { trigger }); } },
-    ctxIcon('txt'), h('span', { class: 'ctx-label', text: 'Memory & diary\u2026' })),
-    h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'edit-avatar',
-      onclick: () => { leave(); openAvatarDialog(a); } },
-    ctxIcon('edit'), h('span', { class: 'ctx-label', text: 'Edit name & avatar…' })),
-  ];
-  if (agentById(a.id)?.presence?.connector !== 'mcp') {
-    items.unshift(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'work-inspector',
-      onclick: () => { const trigger = S.agentMenu?.back; leave(); openWorkInspector(a.id, trigger); } },
-    ctxIcon('activity'), h('span', { class: 'ctx-label', text: 'Work and queue…' })));
-  }
-  if (!inSameDm) {
-    items.push(
-      h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'message',
-        onclick: () => { leave(); openWith(a); } },
-      ctxIcon('chat'), h('span', { class: 'ctx-label', text: `Message ${a.display_name}` })));
-    if (canUseChatTabs()) {
-      items.push(
-        h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'message-new-tab',
-          onclick: () => { leave(); openAgentInNewTab(a); } },
-        ctxIcon('newTab'), h('span', { class: 'ctx-label', text: `Message ${a.display_name} in new tab` })));
-    }
-  }
-  menu.append(...items);
-  // Escape returns focus to what opened the menu: its nearest focusable (a message row, a project card), else its
-  // header region (a chat or project header, focusable by script only). The agent's card is the last fallback.
-  let back = anchor?.closest('.drawer-row')?.querySelector('.lead-radio') ||
-    anchor?.closest('button, a[href], input, select, textarea, [tabindex]');
-  // The group pill now wraps the avatars. Escape from an avatar's menu still returns to the
-  // stable chat header when a live update has already rebuilt its children.
-  if (back?.matches('#conv-header [aria-controls="members-drawer"]')) back = null;
-  if (anchor && !back) {
-    back = anchor.closest('#conv-header, .proj-head, dialog');
-    if (back && !back.hasAttribute('tabindex')) back.setAttribute('tabindex', '-1');
-  }
-  S.agentMenu = { agent: a, back: back || null };
-  menu.hidden = false;
-  const x = fromKeys ? r.left + 24 : ev.clientX;
-  const y = fromKeys ? r.top + 24 : ev.clientY;
-  const left = Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8));
-  const top = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8));
-  menu.style.left = left + 'px';
-  menu.style.top = top + 'px';
-  // Inside a dialog, position: fixed may resolve against the dialog box: correct by what actually landed.
-  const got = menu.getBoundingClientRect();
-  if (Math.abs(got.left - left) > 0.5 || Math.abs(got.top - top) > 0.5) {
-    menu.style.left = (2 * left - got.left) + 'px';
-    menu.style.top = (2 * top - got.top) + 'px';
-  }
-  menu.querySelector('[role="menuitem"]').focus();
+  const seq = ++agentMenuSeq;
+  const at = { type: ev.type, clientX: ev.clientX, clientY: ev.clientY, rect: (anchor || ev.currentTarget).getBoundingClientRect() };
+  const go = () => seq === agentMenuSeq && (!anchor || anchor.isConnected) && LyraAgentMenu.open(at, a, anchor);
+  if (window.LyraAgentMenu) return go();
+  MOD.lazy.load('agent-menu').then(go, (e) => {
+    if (seq !== agentMenuSeq) return;
+    if (e?.code === 'version_skew') showBuildSkewBanner();
+    else toast("Couldn't load the agent menu.", 'bad');
+  });
 }
 
 function closeAgentMenu(restoreFocus) {
+  agentMenuSeq++;                                  // drops a pending open too
   const menu = $('agent-menu');
   if (menu.hidden) return;
   menu.hidden = true;
@@ -11876,14 +11836,6 @@ function activeProject() {
   return list.find((p) => p.id === (S.view && S.view.activeProjectId)) || null;
 }
 
-function findTask(id) {
-  for (const p of (S.board.projects || [])) {
-    const t = p.tasks.find((x) => x.id === id);
-    if (t) return t;
-  }
-  return null;
-}
-
 function stateLabel(list, key) { const f = list.find((x) => x[0] === key); return f ? f[1] : key; }
 
 function projectPill(status) {
@@ -12987,13 +12939,21 @@ function historyTask() {
   return p ? (p.tasks || []).find((t) => t.id === TH.taskId) || null : null;
 }
 
+function ciStatus(run) {
+  const left = /^(queued|running)$/.test(run.state) && run.updated_at * 1000 + 600000 - Date.now();
+  return [left < 0 ? 'Timed out' : run.state[0].toUpperCase() + run.state.slice(1), left];
+}
+
+let ciStripTimer;
 function renderTaskStrip(task) {
+  clearTimeout(ciStripTimer);
   const strip = clear($('task-strip'));
   const note = B.currentWork(task);
   const workers = task?.now || [];
   const blocked = task?.status === 'blocked';
   const wd = task?.watchdog?.enabled && task.watchdog;
-  strip.hidden = !blocked && !workers.length && !note && !wd;
+  const ci = !isGuest() && task?.ci;
+  strip.hidden = !blocked && !workers.length && !note && !wd && !ci;
   if (strip.hidden) {
     delete strip.dataset.tip;
     delete strip.dataset.taskId;
@@ -13003,12 +12963,12 @@ function renderTaskStrip(task) {
   strip.dataset.taskId = task.id;
   const name = h('span', { id: 'task-strip-name', class: 'sr-only' });
   const tips = [];
-  function line(label, body, full, author, at, tip = full) {
+  function line(label, body, full, author, at, tip = full, tone) {
     const by = personLabel(author);
     const absolute = [by, at ? fullTime(at) : ''].filter(Boolean).join(' · ');
     tips.push(label + ': ' + tip + (absolute ? ' · ' + absolute : ''));
     name.append(label + ': ' + full, by ? ', ' + by : '', at ? agoNode(at, ', ') : '', '. ');
-    strip.append(h('span', {class: 'strip-label' + ({Blocked: ' is-blocked', Stalled: ' is-blocked', Nudged: ' is-warn'}[label] || ''), text: label}),
+    strip.append(h('span', {class: 'strip-label' + (tone || {Blocked: ' is-blocked', Stalled: ' is-blocked', Nudged: ' is-warn'}[label] || ''), text: label}),
       h('span', {class: 'strip-body'}, body),
       h('span', {class: 'strip-meta'}, by, by && at ? ' · ' : '', at ? agoNode(at) : null));
   }
@@ -13049,6 +13009,14 @@ function renderTaskStrip(task) {
     const [label, body, at] = wd.state === 'tripped' ? ['Stalled', 'Lyra stopped nudging', wd.tripped_at]
       : wd.state === 'nudged' ? ['Nudged', `Nudge ${wd.nudges} of 2 sent, next ${q}`, wd.last_nudge_at] : ['Watchdog', 'On, nudges ' + q];
     line(label, body, body, null, at);
+  }
+  if (ci) {
+    const [status, left] = ciStatus(ci);
+    const {total, passed, failed} = ci.counts;
+    const body = status + ' on ' + ci.commit_sha.slice(0, 7) + (total ? ' · ' + (failed ? failed + ' failed' : passed + '/' + total + ' checks') : '');
+    line('CI', body, body, null, ci.finished_at || ci.updated_at, body,
+      {Passed: ' is-ok', Failed: ' is-blocked', Error: ' is-blocked', 'Timed out': ' is-warn'}[status]);
+    if (left > 0) ciStripTimer = setTimeout(() => renderTaskStrip(task), left + 1);
   }
   name.append('Open the task timeline.');
   strip.append(h('span', {class:'strip-chevron', 'aria-hidden':'true', text:'›'}), name);
@@ -13091,10 +13059,11 @@ async function openTaskHistory(p, t, fromChat = false) {
   $('th-title').textContent = 'Execution timeline';
   $('th-task').hidden = false;
   $('th-task').textContent = `${t.title} · ${p.name}`;
+  prepareHistoryCI(t, fromChat);
   renderTaskHistory();
   $('task-history-dialog').showModal();
   trackRecentView();
-  $('th-list').focus();                                  // the timeline itself: arrows and Page keys scroll it
+  historyPane().focus();
   loadTaskHistory();
 }
 

@@ -15,7 +15,10 @@
 .wh-del { color: var(--wh-deleted); }
 .wh-hunk { color: var(--wh-hunk); }
 .wh-add, .wh-del, .wh-hunk { background: color-mix(in srgb, currentColor 4%, var(--raised)); }
-.work-pop { position: fixed; inset: auto; z-index: 65; margin: 0; padding: 0; display: flex; flex-direction: column;
+/* The browser's own popover style gives a popover overflow: auto. The ::before bridge below sticks out 8px, which made the popover
+   itself a scroller: a second scrollbar around the body's own. overflow: clip keeps the same clipping box (so touch targets at the
+   popover's edge hit-test as they always did) and is no scroll container, so there is nothing to scroll. */
+.work-pop { position: fixed; inset: auto; z-index: 65; margin: 0; padding: 0; display: flex; flex-direction: column; overflow: clip;
   min-width: min(260px, calc(100vw - 16px)); max-width: min(620px, calc(100vw - 16px));
   background: var(--raised); color: var(--text); border: 1px solid var(--line-strong, var(--line));
   border-radius: 10px; box-shadow: var(--shadow-float); }

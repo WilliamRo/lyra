@@ -120,6 +120,7 @@ python3 -B -m unittest discover -s server/tests -p "test_*.py" -v
 python3 -B -m unittest discover -s connectors/legatus/scripts -p "test_*.py" -v
 python3 -B -m unittest discover -s connectors/lyra-link/scripts -p "test_*.py" -v
 python3 -B -m unittest discover -s scripts -p "test_*.py" -v
+python3 -B -m unittest discover -s tools/fast_ci -p "test_*.py" -t tools -v
 ```
 
 To run the browser tests from a clean checkout on Windows, macOS, or Linux, install Chrome or

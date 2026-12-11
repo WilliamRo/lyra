@@ -2529,8 +2529,9 @@
       await until(() => poolCard('Claude Max'), 3000, 'Claude Max card');
       // Seeded resets: the 5-hour window about 1 h 34 min ahead (ISO date), the week about 1 d 20 h ahead (epoch string).
       const titles = qa('.qbar', poolCard('Claude Max')).map((b) => b.dataset.tip);
-      ok(/^Weekly window: 60% left, resets .+ \(in 1 d (19|20) h\)$/.test(titles[0]), 'week bar: ' + titles[0]);
-      ok(/^5-hour window: 18% left, resets .+ \(in 1 h \d+ min\)$/.test(titles[1]), '5 h bar: ' + titles[1]);
+      // Task #264: a bar with a known window and reset ends with its pace ("· N% of time left").
+      ok(/^Weekly window: 60% left, resets .+ \(in 1 d (19|20) h\) · \d+% of time left$/.test(titles[0]), 'week bar: ' + titles[0]);
+      ok(/^5-hour window: 18% left, resets .+ \(in 1 h \d+ min\) · \d+% of time left$/.test(titles[1]), '5 h bar: ' + titles[1]);
       ok(q('.track', qa('.qbar', poolCard('Claude Max'))[1]).getAttribute('aria-label') === titles[1], 'bar aria-label matches');
       // A pool with no reset times reported keeps "N% left" alone and is not ticked.
       ok(qa('.qbar', poolCard('Claude Pro')).every((b) => /% left$/.test(b.dataset.tip) && !b.hasAttribute('data-reset-at')),
@@ -2539,15 +2540,15 @@
       await until(() => poolCard('Claude Max').getAttribute('aria-expanded') === 'true' && q('.rail-details .kv'), 3000, 'Claude Max details');
       const vals = () => qa('.rail-details .meter .val').filter((v) => /% left/.test(v.textContent));
       const texts = vals().map((v) => v.textContent);
-      ok(texts.some((t) => /^18% left, resets .+ \(in 1 h \d+ min\)$/.test(t))
-        && texts.some((t) => /^60% left, resets .+ \(in 1 d (19|20) h\)$/.test(t)), 'details: ' + texts.join(' | '));
+      ok(texts.some((t) => /^18% left, resets .+ \(in 1 h \d+ min\) · \d+% of time left$/.test(t))
+        && texts.some((t) => /^60% left, resets .+ \(in 1 d (19|20) h\) · \d+% of time left$/.test(t)), 'details: ' + texts.join(' | '));
       // The 15-second tick repaints in place: move one reset to about 2 minutes ahead and wait for the new text.
       // (Re-applied on each poll, in case the rail re-renders in between.)
       const target = String(Date.now() / 1000 + 150);
       await until(() => {
         const v = vals().find((x) => /^18% left/.test(x.textContent));
         if (v.getAttribute('data-reset-at') !== target) v.setAttribute('data-reset-at', target);
-        return / \(in 2 min\)$/.test(v.textContent);
+        return / \(in 2 min\) · \d+% of time left$/.test(v.textContent);
       }, 32000, 'countdown repaint');
       poolCard('Claude Max').click();
       q('.seg-btn[data-group="machine"]').click();

@@ -27,7 +27,7 @@ SERVER = Path(__file__).resolve().parents[1]
 STATIC = SERVER / 'lyra_server' / 'static'
 JS = SERVER / 'tests' / 'js'
 MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'work-pop.js', 'board.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'memory-notebook.js', 'agent-memory.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js', 'viewport-zoom.js']
-SCANNED = MODULES + ['favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'app.js', 'guest-admin.js']
+SCANNED = MODULES + ['favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js']
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
 RESULT_RE = re.compile(r'<pre id="lyra-result">(.*?)</pre>', re.S)
 
@@ -87,6 +87,17 @@ class StaticHygieneTests(unittest.TestCase):
       for sink in self.SINKS:
         with self.subTest(module=name, sink=sink):
           self.assertNotIn(sink, src)
+
+  def test_work_pop_overrides_the_browsers_popover_overflow(self):
+    # .work-pop is a popover; the browser's own popover style gives it overflow: auto, and its hover bridge (::before, inset -8px)
+    # then makes the popover itself scroll around the body's own scroll: two vertical scrollbars (Task #263).
+    css = (STATIC / 'work-pop.css').read_text()
+    rule = re.search(r'\.work-pop \{[^}]*position: fixed[^}]*\}', css)
+    self.assertIsNotNone(rule)
+    self.assertIn('overflow: clip', rule.group(0))
+    self.assertNotIn('overflow: auto', rule.group(0))
+    self.assertRegex(css, r'\.work-pop::before \{ content: ""; position: absolute; inset: -8px;')
+    self.assertRegex(css, r'\.work-pop-body \{[^}]*overflow-y: auto')
 
   def test_modules_never_set_event_handler_attributes(self):
     for name in SCANNED:
@@ -157,7 +168,7 @@ class StaticHygieneTests(unittest.TestCase):
                      '/static/members.js', '/static/imgpop.js', '/static/comments.js',
                      '/static/memory-citations.js', '/static/task-load.js', '/static/pins.js',
                      '/static/longpress.js', '/static/senate.js', '/static/roster-reorder.js',
-                     '/static/viewport-zoom.js', '/static/work-pop.js'):
+                     '/static/viewport-zoom.js', '/static/work-pop.js', '/static/agent-menu.js'):
       self.assertNotIn(deferred, stripped, f'{deferred} must be lazy-loaded, not eager in index.html')
 
   def test_static_asset_version_stamps_are_current(self):

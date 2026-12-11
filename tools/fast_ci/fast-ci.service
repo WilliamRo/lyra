@@ -1,0 +1,54 @@
+# Lyra fast CI runner: a hardened systemd unit for a dedicated, non-production build host.
+# Copy to /etc/systemd/system/fast-ci.service, adjust the paths, then: systemctl enable --now fast-ci
+# Do NOT add RestrictNamespaces=, PrivateNetwork= or ProtectKernelTunables=. The runner needs user, network and mount
+# namespaces for its test sandbox (which hides the state folder and the secrets from tests) and needs the network itself to
+# fetch and report. ProtectKernelTunables=yes overmounts paths under /proc, and the kernel then refuses the fresh procfs that
+# `unshare --mount-proc` mounts inside an unprivileged user namespace ("Operation not permitted"); this was found on Ubuntu
+# 24.04. ProtectProc= and ProcSubset= hide parts of /proc the same way (not tried on a host), so leave them out too. The
+# sandbox needs none of them: its own /proc is new, and a test holds no capability to change a kernel setting.
+# StateDirectory= creates /var/lib/fast-ci (the runner's state, Git cache and Git config: never visible to tests) and
+# /var/lib/fast-ci-work (checkouts of runs: visible to tests). Both stay writable under ProtectSystem=strict.
+[Unit]
+Description=Lyra fast CI runner
+Documentation=https://github.com/example/lyra/blob/main/tools/fast_ci/README.md
+After=network-online.target
+Wants=network-online.target
+# A host that fails the sandbox probe stops after five tries in five minutes instead of looping forever.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=fastci
+Group=fastci
+WorkingDirectory=/var/lib/fast-ci
+StateDirectory=fast-ci fast-ci-work
+StateDirectoryMode=0700
+Environment=PYTHONPATH=/opt/fast-ci/install/tools
+ExecStart=/usr/bin/python3 -B -m fast_ci /etc/fast-ci/config.json run
+Restart=always
+RestartSec=10
+KillMode=control-group
+TimeoutStopSec=60
+
+# Least privilege.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+UMask=0077
+
+# Caps for a runaway test run (the sandbox adds per-command limits on top).
+CPUQuota=400%
+MemoryMax=8G
+TasksMax=4096
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

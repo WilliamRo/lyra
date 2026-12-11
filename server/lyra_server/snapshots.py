@@ -9,6 +9,7 @@ TASK_FIELDS = (
   'version', 'created_at', 'updated_at', 'started_at', 'completed_at',
   'status_changed_at', 'blocked_reason', 'history_count',
   'watchdog',             # Task #260: present only for the Owner, a Consul or the project PM (projects.py)
+  'ci',                   # Task #262: the newest fast-CI run; absent when the task has none, and never for guests
 )
 PERSON_FIELDS = ('id', 'handle', 'display_name', 'kind', 'status', 'role', 'avatar')
 

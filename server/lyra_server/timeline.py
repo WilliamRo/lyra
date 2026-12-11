@@ -470,7 +470,7 @@ def compute_timeline_metrics(task, origin, entries, now):
 
 # --- Visual Execution Gantt Timeline (Task #194 / v2 Task #210) ------------
 
-GANTT_SCHEMA_VERSION = 2
+GANTT_SCHEMA_VERSION = 3
 GANTT_MAX_MESSAGES = 500
 GANTT_MAX_LANES = 16
 GANTT_MAX_SPANS_PER_LANE = 60
@@ -484,12 +484,12 @@ GANTT_FOLD_LONG_SEC = 43200.0  # > 7d -> 12 h
 GANTT_CACHE_TTL_SEC = 30.0
 _GANTT_CACHE_MAX = 128
 
-GANTT_LANE_ORDER = ('intake', 'spec', 'build', 'review', 'qa', 'release', 'blocked')
-GANTT_CREATION_STAGES = frozenset({'intake', 'spec', 'build'})
+GANTT_LANE_ORDER = ('spec', 'build', 'review', 'qa', 'release', 'blocked')
 GANTT_REVIEW_STAGES = frozenset({'review', 'qa'})
+GANTT_CI_MAX_RUNS = 40
+GANTT_COORDINATION_MAX = 60
+# Only a stage someone does by hand makes a bar. request, kickoff and note rows are bookkeeping and never do.
 GANTT_STAGE_TO_LANE = {
-  'request': 'intake',
-  'kickoff': 'intake',
   'spec': 'spec',
   'build': 'build',
   'rework': 'build',
@@ -498,146 +498,53 @@ GANTT_STAGE_TO_LANE = {
   'release': 'release',
   'blocked': 'blocked',
 }
+# The task's status at the moment a turn starts. done and cancelled name no stage: a turn after them is an update.
 GANTT_STATUS_TO_LANE = {
-  'open': 'intake',
+  'open': 'spec',
   'proposed': 'spec',
   'todo': 'spec',
   'planning': 'spec',
   'in_progress': 'build',
   'in_review': 'review',
   'blocked': 'blocked',
-  'done': 'release',
-  'cancelled': 'blocked',
 }
-GANTT_LANE_LABELS = {
-  'intake': 'Intake',
-  'spec': 'Spec',
-  'build': 'Build',
-  'review': 'Code review',
-  'qa': 'QA',
-  'release': 'Release',
-  'blocked': 'Blocked',
-  'other': 'Other',
-}
-GANTT_VIEW_PRESETS = {
-  'coding': {
-    'stage_labels': dict(GANTT_LANE_LABELS),
-    'creation_kpi_label': 'Build time',
+# Two label sets, chosen by what the task's own facts show (see _fact_template), never by guessing from its words.
+GANTT_TEMPLATES = {
+  'software': {
+    'stage_labels': {'spec': 'Plan', 'build': 'Build', 'review': 'Review', 'qa': 'Test', 'release': 'Release',
+                     'blocked': 'Blocked', 'other': 'Other'},
+    'build_kpi_label': 'Build time',
+    'review_kpi_label': 'Review & test',
+    'deploy_kpi_label': 'Deploy time',
+    'build_word': 'Build',
+  },
+  'general': {
+    'stage_labels': {'spec': 'Plan', 'build': 'Work', 'review': 'Review', 'blocked': 'Blocked', 'other': 'Other'},
+    'build_kpi_label': 'Work time',
     'review_kpi_label': 'Review time',
     'deploy_kpi_label': 'Deploy time',
-    'done_badge': 'Done',
-    'done_marker': 'Done',
-  },
-  'writing': {
-    'stage_labels': {
-      'intake': 'Topic',
-      'spec': 'Outline',
-      'build': 'Draft',
-      'review': 'Peer review',
-      'qa': 'Verify',
-      'release': 'Submit',
-      'blocked': 'Blocked',
-      'other': 'Notes',
-    },
-    'creation_kpi_label': 'Draft time',
-    'review_kpi_label': 'Review time',
-    'deploy_kpi_label': 'Submission',
-    'done_badge': 'Done',
-    'done_marker': 'Done',
-  },
-  'slides': {
-    'stage_labels': {
-      'intake': 'Brief',
-      'spec': 'Outline',
-      'build': 'Authoring',
-      'review': 'Review',
-      'qa': 'Polish',
-      'release': 'Publish',
-      'blocked': 'Blocked',
-      'other': 'Notes',
-    },
-    'creation_kpi_label': 'Authoring time',
-    'review_kpi_label': 'Review time',
-    'deploy_kpi_label': 'Publish time',
-    'done_badge': 'Done',
-    'done_marker': 'Done',
-  },
-  'study': {
-    'stage_labels': {
-      'intake': 'Question',
-      'spec': 'Plan',
-      'build': 'Research',
-      'review': 'Critique',
-      'qa': 'Check',
-      'release': 'Synthesis',
-      'blocked': 'Blocked',
-      'other': 'Notes',
-    },
-    'creation_kpi_label': 'Research time',
-    'review_kpi_label': 'Review time',
-    'deploy_kpi_label': 'Finalize',
-    'done_badge': 'Done',
-    'done_marker': 'Done',
-  },
-  'ops': {
-    'stage_labels': {
-      'intake': 'Intake',
-      'spec': 'Runbook',
-      'build': 'Execute',
-      'review': 'Peer check',
-      'qa': 'Verify',
-      'release': 'Cutover',
-      'blocked': 'Blocked',
-      'other': 'Other',
-    },
-    'creation_kpi_label': 'Execution time',
-    'review_kpi_label': 'Verify time',
-    'deploy_kpi_label': 'Cutover time',
-    'done_badge': 'Done',
-    'done_marker': 'Done',
-  },
-  'generic': {
-    'stage_labels': {
-      'intake': 'Intake',
-      'spec': 'Plan',
-      'build': 'Work',
-      'review': 'Review',
-      'qa': 'Check',
-      'release': 'Finish',
-      'blocked': 'Blocked',
-      'other': 'Other',
-    },
-    'creation_kpi_label': 'Work time',
-    'review_kpi_label': 'Review time',
-    'deploy_kpi_label': 'Finish time',
-    'done_badge': 'Done',
-    'done_marker': 'Done',
+    'build_word': 'Work',
   },
 }
-_RE_PRESET_SLIDES = re.compile(
-  r'\b(?:slides?|deck|hpt|pptx|keynote|presentation|lecture\s+notes|courseware)\b',
-  re.I,
-)
-_RE_PRESET_WRITING = re.compile(
-  r'\b(?:papers?|manuscripts?|articles?|literature\s+reviews?|systematic\s+reviews?|'
-  r'meta-?analys[ei]s|rebuttals?|arxiv|latex|thesis|dissertations?|whitepapers?|citations?|bibliograph(?:y|ies))\b',
-  re.I,
-)
-_RE_PRESET_STUDY = re.compile(
-  r'\b(?:deep\s+research|surveys?|study|curricul(?:um|a)|syllabus|reading\s+notes|literature\s+search)\b',
-  re.I,
-)
-_RE_PRESET_OPS = re.compile(
-  r'\b(?:infra|dns|ssl|tls|nginx|systemd|backups?|restores?|runbooks?|incidents?|'
-  r'outages?|docker|kubernetes|firewall|bastion|certs?|certificates?)\b',
-  re.I,
-)
-_RE_PRESET_CODING = re.compile(
-  r'\b(?:code\s+review|cr\s+(?:pass|hold)|pull\s+requests?|commits?|branch(?:es)?|refactor(?:ing)?|'
-  r'bugs?|adapters?|endpoints?|apis?|gantt|css|javascript|python|sql|legatus|connectors?|frontend|backend|'
-  r'e2e|unit\s+tests?|server\s+qa|browser\s+qa|phone\s+qa)\b',
-  re.I,
-)
+VERDICT_LABELS = {
+  'approved': 'Approved',
+  'changes_requested': 'Changes requested',
+  'passed': 'Passed',
+  'failed': 'Failed',
+  'shipped': 'Shipped',
+  'rolled_back': 'Rolled back',
+  'blocked': 'Blocked',
+}
+# A row posted by someone (task-event, the release tool) rather than written by a status save. The history read calls a
+# card move and a posted status line both "status", so entries say which it was in `posted`; this set is the fallback
+# for an entry that does not carry the flag.
+POSTED_ROW_KINDS = frozenset({'milestone', 'note', 'status'})
+# The PM, a Consul or the Owner are hands-on for an explicit build, rework or qa row, and for a plan or review row that
+# carries no verdict (they are doing that stage). A row with a verdict is a decision, an approval or a closeout:
+# coordination.
+COORDINATOR_STAGES = frozenset({'build', 'rework', 'qa'})
+COORDINATOR_DECISION_STAGES = frozenset({'spec', 'review'})
+PROVENANCE = ('record', 'ci', 'activity', 'text')
 _GANTT_STATUS_BADGES = {
   'open': ('muted', 'Open'),
   'planning': ('muted', 'Planning'),
@@ -648,50 +555,34 @@ _GANTT_STATUS_BADGES = {
   'cancelled': ('muted', 'Cancelled'),
 }
 
-# Closed verdict/stage patterns matched strictly on reply text when no explicit task_history row exists.
-_RE_CHANGES_REQ = re.compile(
-  r'(?:\*\*CHANGES[\s_]+REQUESTED\*\*|\bVerdict\s*:\s*CHANGES[\s_]+REQUESTED\b|(?-i:\bCHANGES[\s_]+REQUESTED\b))',
-  re.I,
-)
-_RE_ROLLED_BACK = re.compile(
-  r'(?:\*\*ROLLED[\s_]+BACK\*\*|\bVerdict\s*:\s*ROLLED[\s_]+BACK\b|(?-i:\bROLLED[\s_]+BACK\b))',
-  re.I,
-)
-_RE_HOLD = re.compile(
-  r'(?:\*\*HOLD\*\*|\bVerdict\s*:\s*HOLD\b|\b(?:CR|QA)\s+HOLD\b|(?-i:\bHOLD\b)(?:\s*[:—\-*]|$))',
-  re.I | re.M,
-)
-_RE_FAIL = re.compile(
-  r'(?:\*\*FAIL(?:ED)?\*\*|\bVerdict\s*:\s*FAIL(?:ED)?\b|\bQA\s+FAIL(?:ED)?\b|(?-i:\bFAIL(?:ED)?\b)(?:\s*[:—\-*]|$))',
-  re.I | re.M,
-)
-_RE_BLOCKED = re.compile(
-  r'(?:\*\*BLOCKED\*\*|\bVerdict\s*:\s*BLOCKED\b|(?-i:\bBLOCKED\b)(?:\s*[:—\-*]|$))',
-  re.I | re.M,
-)
-_RE_PASS = re.compile(
-  r'(?:\*\*(?:PASS(?:ED)?|APPROVED|GO-?AHEAD)\*\*|'
-  r'\bVerdict\s*:\s*(?:PASS(?:ED)?|APPROVED|GO-?AHEAD)\b|'
-  r'(?-i:\b(?:CR\s+PASS|QA\s+PASS|GO-?AHEAD|APPROVED|PASS(?:ED)?)\b))',
-  re.I,
-)
-_RE_CUE_QA = re.compile(
-  r'\b(?:server\s+qa|browser\s+qa|phone\s+qa|e2e\s+qa|live\s+qa|qa\s+(?:pass|hold|fail|sign-?off|gate))\b',
-  re.I,
-)
-_RE_CUE_RELEASE = re.compile(r'\b(?:release\s+gate|deploy(?:ed)?|live\s+tag|shipped)\b', re.I)
-_RE_CUE_REVIEW = re.compile(
-  r'\b(?:code\s+review|cr\s+(?:pass|hold)|changes[\s_]+requested|review\s+(?:pass|hold)|'
-  r'verdict\s*:\s*(?:pass(?:ed)?|hold|approved|changes[\s_]+requested))\b',
-  re.I,
-)
-_RE_CUE_SPEC = re.compile(
-  r'\b(?:mock-?ups?|locked\s+build\s+spec|plan\s+(?:pass|review)|go-?ahead|spec\s+(?:pass|ready|frozen|locked))\b',
-  re.I,
-)
-_RE_CUE_PHONE_QA = re.compile(r'\bphone\s+qa\b|\b390\s*px\b', re.I)
-_RE_CUE_BROWSER_QA = re.compile(r'\bbrowser\s+qa\b|\be2e\b', re.I)
-_RE_CUE_SERVER_QA = re.compile(r'\bserver\s+qa\b', re.I)
+# Prose is read only for the opening line of a reply, and only for a verdict. Closed list, English, Chinese, Japanese.
+_OPEN_LEAD = (r'^[\s*_`#\[\]()\uff08\uff09\u3010\u3011\u300c\u300d"\']*'
+              r'(?:@[\w.\-]+[\s,:\uff1a\uff0c\u3001]*[*_`]*)*')          # then any number of leading @recipients
+_OPEN_LABEL = (r'(?:(?:verdict|result|status|conclusion|\u7ed3\u8bba|\u7ed3\u679c|\u5224\u5b9a|\u5224\u65ad|\u7d50\u8ad6|\u7d50\u679c)'
+               r'\s*[:\uff1a\-\u2013\u2014]\s*)?[\s*_`#\[\]()\uff08\uff09\u3010\u3011\u300c\u300d]*')
+
+
+def _opening_rx(words):
+  return re.compile(_OPEN_LEAD + _OPEN_LABEL + '(?:' + words + ')', re.I)
+
+
+_OPEN_CHANGES = _opening_rx(
+  r'changes?[\s_]+requested\b|request(?:ed)?[\s_]+changes\b|needs?[\s_]+(?:changes|work|fixes)\b|hold\b|'
+  r'\u9700\u8981\u4fee\u6539|\u8bf7\u4fee\u6539|\u8981\u4fee\u6539|\u9700\u4fee\u6539|\u9000\u56de|'
+  r'\u4fee\u6b63\u304c\u5fc5\u8981|\u4fee\u6b63\u3057\u3066\u304f\u3060\u3055\u3044|\u5dee\u3057\u623b\u3057')
+_OPEN_FAIL = _opening_rx(
+  r'fail(?:ed|s)?\b|\u4e0d\u901a\u8fc7|\u672a\u901a\u8fc7|\u6ca1\u901a\u8fc7|\u4e0d\u5408\u683c|\u5931\u8d25|\u5931\u6557')
+_OPEN_POSITIVE = _opening_rx(
+  r'approved?\b|lgtm\b|pass(?:ed)?\b|\u5df2\u901a\u8fc7|\u5ba1\u6838\u901a\u8fc7|\u901a\u8fc7|\u6279\u51c6|\u540c\u610f|'
+  r'\u627f\u8a8d|\u5408\u683c|\u554f\u984c\u3042\u308a\u307e\u305b\u3093|\u554f\u984c\u306a\u3057')
+_OPEN_TEST_POSITIVE = _opening_rx(
+  r'(?:qa|tests?)[\s_-]*pass(?:ed|es)?\b|\u6d4b\u8bd5(?:\u5df2|\u5168\u90e8)?\u901a\u8fc7|qa\s*\u901a\u8fc7|'
+  r'\u30c6\u30b9\u30c8(?:\u306b)?\u5408\u683c|\u30c6\u30b9\u30c8\u901a\u904e|\u30c6\u30b9\u30c8\u30d1\u30b9|qa\s*\u5408\u683c')
+_OPEN_TEST_NEGATIVE = _opening_rx(
+  r'qa[\s_-]*(?:fail(?:ed|s)?|hold)\b|tests?[\s_-]*fail(?:ed|s)?\b|\u6d4b\u8bd5(?:\u4e0d|\u672a|\u6ca1)\u901a\u8fc7|\u6d4b\u8bd5\u5931\u8d25|'
+  r'qa\s*(?:\u4e0d\u901a\u8fc7|\u672a\u901a\u8fc7|\u5931\u8d25)|\u30c6\u30b9\u30c8(?:\u4e0d\u5408\u683c|\u5931\u6557)|qa\s*\u4e0d\u5408\u683c')
+_OPEN_HANDOFF = re.compile(
+  r'^[\s*_`#\[\]()]*(?:@|hand[\s-]?off\b|handing\s+over\b|\u4ea4\u63a5|\u79fb\u4ea4|\u5f15\u304d\u7d99\u304e)', re.I)
 
 _GANTT_CACHE_LOCK = threading.Lock()
 _GANTT_CACHE = {}
@@ -828,71 +719,82 @@ def _interval_union_sec(intervals):
   return sum(max(0.0, e - s) for s, e in _merge_intervals(intervals))
 
 
-def _infer_stage_verdict_from_text(body):
-  if not body or not isinstance(body, str):
-    return None, None
-  stage_cue = None
-  if _RE_CUE_QA.search(body):
-    stage_cue = 'qa'
-  elif _RE_CUE_RELEASE.search(body):
-    stage_cue = 'release'
-  elif _RE_CUE_REVIEW.search(body):
-    stage_cue = 'review'
-  elif _RE_CUE_SPEC.search(body):
-    stage_cue = 'spec'
-
-  verdict = None
-  if _RE_ROLLED_BACK.search(body):
-    verdict = 'rolled_back'
-  elif _RE_CHANGES_REQ.search(body):
-    verdict = 'changes_requested'
-    stage_cue = stage_cue or 'review'
-  elif _RE_BLOCKED.search(body):
-    verdict = 'blocked'
-    stage_cue = 'blocked'
-  elif _RE_FAIL.search(body):
-    verdict = 'failed'
-    stage_cue = stage_cue or 'qa'
-  elif _RE_HOLD.search(body):
-    verdict = 'failed' if stage_cue == 'qa' else 'changes_requested'
-    stage_cue = stage_cue or 'review'
-  elif _RE_PASS.search(body):
-    verdict = 'passed' if stage_cue == 'qa' else 'approved'
-  return stage_cue, verdict
+def _is_posted(e):
+  """Somebody wrote this row, as opposed to a save (a card move, an assignee change, a handoff) writing it for them."""
+  if 'posted' in e:
+    return bool(e['posted'])
+  return e.get('kind') in POSTED_ROW_KINDS
 
 
-def _detect_timeline_view(task, entries, spans_source, has_release):
-  # Hard evidence of shipping code wins. A bare qa/release stage is only a weak coding hint: a manuscript
-  # or a lecture deck can also be checked and delivered, so the domain cues in the text come first.
-  if has_release:
-    return 'coding'
+def _is_release_record(e, need_ref=True):
+  """A real release: the release tool's milestone (stage release, verdict shipped or rolled_back) naming a tag or a
+  commit. A status save to done also writes stage release and verdict shipped, but it is a status row, not a record.
+  A viewer who is not allowed to see references (a guest) gets those stripped from every entry, so for that viewer
+  the milestone itself has to be enough (need_ref=False)."""
+  art = e.get('artifact_refs')
+  return (e.get('kind') == 'milestone' and e.get('stage') == 'release'
+          and e.get('verdict') in ('shipped', 'rolled_back')
+          and (not need_ref or (isinstance(art, dict) and bool(art.get('tag') or art.get('commit')))))
+
+
+def _fact_template(entries, ci_runs, need_ref=True):
+  """software when the task itself shows software facts (a release record, a commit, branch or tag reference, a CI
+  run); otherwise general. Words in the title or the messages never decide."""
+  if ci_runs:
+    return 'software'
   for e in entries or ():
-    if e.get('verdict') == 'shipped':
-      return 'coding'
+    if _is_release_record(e, need_ref):
+      return 'software'
     art = e.get('artifact_refs')
     if isinstance(art, dict) and any(art.get(k) for k in ('commit', 'branch', 'tag')):
-      return 'coding'
-  parts = [str((task or {}).get('title') or ''), str((task or {}).get('project_name') or '')]
-  for e in entries or ():
-    if e.get('summary'):
-      parts.append(str(e['summary']))
-  for s in spans_source or ():
-    if s.get('msg_body'):
-      parts.append(str(s['msg_body'])[:200])
-  blob = ' '.join(parts)
-  if _RE_PRESET_SLIDES.search(blob):
-    return 'slides'
-  if _RE_PRESET_WRITING.search(blob):
-    return 'writing'
-  if _RE_PRESET_STUDY.search(blob):
-    return 'study'
-  if _RE_PRESET_OPS.search(blob):
-    return 'ops'
-  if _RE_PRESET_CODING.search(blob):
-    return 'coding'
-  weak = any(e.get('stage') in ('qa', 'release') for e in entries or ()) \
-    or any(s.get('stage') in ('qa', 'release') for s in spans_source or ())
-  return 'coding' if weak else 'generic'
+      return 'software'
+  return 'general'
+
+
+def _opening_line(body):
+  """The first non-blank line of a reply, unless it sits in a code fence or a quote."""
+  if not body or not isinstance(body, str):
+    return ''
+  for raw in body.splitlines():
+    line = raw.strip()
+    if not line:
+      continue
+    return '' if line.startswith(('```', '~~~', '>')) else line
+  return ''
+
+
+def _opening_declaration(line):
+  """(lane, verdict) a reply declares at its very start, or None: a test verdict (QA pass, Tests failed, ...) first,
+  then a review verdict (Approved, PASS, HOLD, Changes requested, ...). Never a release."""
+  if not line:
+    return None
+  if _OPEN_TEST_NEGATIVE.match(line):
+    return 'qa', 'failed'
+  if _OPEN_TEST_POSITIVE.match(line):
+    return 'qa', 'passed'
+  if _OPEN_CHANGES.match(line) or _OPEN_FAIL.match(line):
+    return 'review', 'changes_requested'
+  if _OPEN_POSITIVE.match(line):
+    return 'review', 'approved'
+  return None
+
+
+def _opening_verdict(line, lane):
+  """A verdict declared at the very start of a reply, for a turn already known to be in a lane where one means something."""
+  if not line or lane not in ('spec', 'review', 'qa'):
+    return None
+  if lane == 'qa':
+    if _OPEN_TEST_NEGATIVE.match(line):
+      return 'failed'
+    if _OPEN_TEST_POSITIVE.match(line):
+      return 'passed'
+  if _OPEN_CHANGES.match(line):
+    return 'changes_requested' if lane in ('spec', 'review') else 'failed'
+  if _OPEN_FAIL.match(line):
+    return 'changes_requested' if lane in ('spec', 'review') else 'failed'
+  if _OPEN_POSITIVE.match(line):
+    return 'approved' if lane in ('spec', 'review') else 'passed'
+  return None
 
 
 def _fold_threshold_sec(span_sec):
@@ -901,79 +803,6 @@ def _fold_threshold_sec(span_sec):
     if span <= limit:
       return thresh
   return GANTT_FOLD_LONG_SEC
-
-
-def _choose_bar_label(lane_stage, raw_stage, verdict, idx_in_lane, seen_hold_before, msg_body='', preset_key='coding'):
-  if preset_key != 'coding':
-    preset = GANTT_VIEW_PRESETS.get(preset_key, GANTT_VIEW_PRESETS['generic'])
-    slabels = preset['stage_labels']
-    if lane_stage == 'intake':
-      first = slabels.get('intake', 'Intake')
-      return (first, slabels.get('spec', 'Plan'), 'Triage')[min(idx_in_lane, 2)]
-    if lane_stage == 'spec':
-      if verdict in ('approved', 'passed'):
-        return 'Approved'
-      lbl = slabels.get('spec', 'Plan')
-      return lbl if idx_in_lane == 0 else f'{lbl} v{idx_in_lane + 1}'
-    if lane_stage == 'build':
-      lbl = slabels.get('build', 'Work')
-      if raw_stage == 'rework' or seen_hold_before:
-        return 'Revision' if idx_in_lane == 0 else f'Rev v{idx_in_lane + 1}'
-      return lbl if idx_in_lane == 0 else f'{lbl} v{idx_in_lane + 1}'
-    if lane_stage == 'review':
-      if verdict in ('changes_requested', 'failed'):
-        return 'Hold'
-      if verdict in ('approved', 'passed'):
-        return 'Pass'
-      lbl = slabels.get('review', 'Review')
-      return lbl if idx_in_lane == 0 else f'{lbl} v{idx_in_lane + 1}'
-    if lane_stage == 'qa':
-      if verdict == 'failed':
-        return 'Hold'
-      if verdict == 'passed':
-        return 'Pass'
-      lbl = slabels.get('qa', 'Check')
-      return lbl if idx_in_lane == 0 else f'{lbl} v{idx_in_lane + 1}'
-    if lane_stage == 'release':
-      lbl = slabels.get('release', 'Finish')
-      return lbl if idx_in_lane == 0 else f'{lbl} v{idx_in_lane + 1}'
-    if lane_stage == 'blocked':
-      return 'Blocked' if idx_in_lane == 0 else f'Blocked v{idx_in_lane + 1}'
-    return slabels.get('other', 'Work')
-
-  if lane_stage == 'intake':
-    return ('Kickoff', 'Scope', 'Triage')[min(idx_in_lane, 2)]
-  if lane_stage == 'spec':
-    if verdict in ('approved', 'passed'):
-      return 'Go-ahead'
-    return 'Spec' if idx_in_lane == 0 else f'Spec v{idx_in_lane + 1}'
-  if lane_stage == 'build':
-    if raw_stage == 'rework' or seen_hold_before:
-      return 'Fix' if idx_in_lane == 0 else f'Fix v{idx_in_lane + 1}'
-    return f'v{idx_in_lane + 1}'
-  if lane_stage == 'review':
-    if verdict in ('changes_requested', 'failed'):
-      return 'Hold'
-    if verdict in ('approved', 'passed'):
-      return 'Pass'
-    return 'Review' if idx_in_lane == 0 else f'CR v{idx_in_lane + 1}'
-  if lane_stage == 'qa':
-    if verdict == 'failed':
-      return 'QA Hold'
-    if verdict == 'passed':
-      return 'QA Pass'
-    if _RE_CUE_PHONE_QA.search(msg_body or ''):
-      return 'Phone QA'
-    if _RE_CUE_BROWSER_QA.search(msg_body or ''):
-      return 'Browser QA'
-    if _RE_CUE_SERVER_QA.search(msg_body or '') or idx_in_lane == 0:
-      return 'Server QA'
-    return f'QA v{idx_in_lane + 1}'
-  if lane_stage == 'release':
-    return 'Gate' if idx_in_lane == 0 and verdict != 'shipped' else 'Deploy'
-  if lane_stage == 'blocked':
-    return 'Blocked' if idx_in_lane == 0 else f'Blocked v{idx_in_lane + 1}'
-  return 'Work'
 
 
 def _select_winning_attempt(att_list):
@@ -1002,18 +831,26 @@ def _fmt_hhmm_utc(ts):
   return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime('%H:%M')
 
 
-def _extract_release_ref(entries):
-  for e in entries:
-    if e.get('verdict') != 'shipped' and e.get('stage') != 'release':
-      continue
-    art = e.get('artifact_refs')
-    if not isinstance(art, dict):
-      continue
-    if art.get('tag'):
-      return str(art['tag'])[:24]
-    if art.get('commit'):
-      return str(art['commit'])[:7]
-  return None
+def _bar_label(software, lane, verdict, raw_stage, counts, after_hold):
+  """The closed universal vocabulary: a verdict names the bar, otherwise the stage does."""
+  if verdict in VERDICT_LABELS:
+    return VERDICT_LABELS[verdict]
+  if lane == 'spec':
+    base = 'Plan'
+  elif lane == 'build':
+    base = 'Rework' if (raw_stage == 'rework' or after_hold) else ('Build' if software else 'Work')
+  elif lane == 'review':
+    base = 'Review'
+  elif lane == 'qa':
+    base = 'Test'
+  elif lane == 'release':
+    base = 'Release'
+  elif lane == 'blocked':
+    base = 'Blocked'
+  else:
+    base = 'Work'
+  n = counts[(lane, base)] = counts.get((lane, base), 0) + 1
+  return base if n == 1 else f'{base} v{n}'
 
 
 def compute_gantt_timeline(
@@ -1034,10 +871,26 @@ def compute_gantt_timeline(
   visible_people_ids=None,
   allow_release_ref=True,
   allow_worker_meta=True,
+  ci_runs=(),
+  coordinator_ids=(),
 ):
-  """Compute structured Gantt lanes, spans, markers, idle folds, and KPIs."""
+  """Compute structured Gantt lanes, spans, markers, idle folds, and KPIs.
+
+  A bar's stage, verdict and provenance come from the strongest fact there is, in this order: (1) a release record
+  (the release tool's milestone), (2) an explicit stage or verdict row posted by that actor, (3) a CI run (its own
+  bar in Test), (4) the actor's recorded activity or the task status when the turn began, (5) the opening line of the
+  reply, for a verdict only. Prose never makes a Release bar, `Deploy by`, `Deploy time` or `Shipped`.
+  `coordinator_ids` (project PM, Consuls, Owner) are coordinators: their turns without a hands-on record are shown
+  in the separate `coordination` block and never count towards the durations.
+  """
   now_ts = float(now)
   ordered_entries = list(entries or ())
+  ci_runs = list(ci_runs or ())
+  coordinators = {int(i) for i in (coordinator_ids or ()) if i is not None}
+  template = _fact_template(ordered_entries, ci_runs, allow_release_ref)
+  software = template == 'software'
+  tpl = GANTT_TEMPLATES[template]
+  stage_labels = dict(tpl['stage_labels'])
   msg_list = sorted((dict(m) for m in messages), key=lambda m: (float(m.get('created_at') or 0), int(m.get('id') or 0)))
   msg_by_id = {m['id']: m for m in msg_list}
   p_map = {
@@ -1056,7 +909,7 @@ def compute_gantt_timeline(
       return None
     return person_transform(p) if person_transform else p
 
-  # Owner top-level task-chat messages become circle dots on Intake.
+  # Owner top-level task-chat messages become circle dots on the first lane.
   owner_dots = []
   owner_actor = None
   for m in msg_list:
@@ -1066,28 +919,67 @@ def compute_gantt_timeline(
       if owner_actor is None:
         owner_actor = resolve_person(sender['id'])
 
-  # Pre-index history entries for Tier 1 stage attribution and status walk.
-  entry_by_src_mid = {}
-  actor_explicit_counts = {}
-  status_events = []
-  for e in ordered_entries:
-    src_mid = e.get('source_message_id')
-    if src_mid is not None:
-      entry_by_src_mid.setdefault(src_mid, []).append(e)
-    st = e.get('stage')
-    lane_st = GANTT_STAGE_TO_LANE.get(st) if st else None
-    if lane_st:
-      actor_ids = [w['id'] for w in (e.get('workers') or ()) if w and w.get('id') is not None]
-      if not actor_ids and e.get('actor') and e['actor'].get('id') is not None:
-        actor_ids.append(e['actor']['id'])
-      for aid in dict.fromkeys(actor_ids):
-        actor_explicit_counts.setdefault(aid, {})
-        actor_explicit_counts[aid][lane_st] = actor_explicit_counts[aid].get(lane_st, 0) + 1
-    if e.get('created_at') is not None and e.get('status'):
-      status_events.append((float(e['created_at']), e['status']))
-  status_events.sort(key=lambda pair: pair[0])
+  # --- the facts ---------------------------------------------------------------------------------------------
+  def row_ids(e):
+    ids = [w['id'] for w in (e.get('workers') or ()) if w and w.get('id') is not None]
+    if not ids and e.get('actor') and e['actor'].get('id') is not None:
+      ids.append(e['actor']['id'])
+    return list(dict.fromkeys(ids))
 
-  # Index deliveries, attempts, progress, reactions.
+  def counts_for(pid, stage, verdict=None):
+    return (pid not in coordinators or stage in COORDINATOR_STAGES
+            or (stage in COORDINATOR_DECISION_STAGES and verdict is None))
+
+  release_records = sorted((e for e in ordered_entries if _is_release_record(e, allow_release_ref)),
+                           key=lambda e: (float(e.get('created_at') or 0), e.get('id') or 0))
+  hands_rows = []                         # explicit rows a person posted about their own work
+  for e in ordered_entries:
+    if _is_release_record(e, allow_release_ref) or not _is_posted(e) or e.get('created_at') is None:
+      continue
+    stage = None if e.get('stage_inferred') else e.get('stage')
+    lane = GANTT_STAGE_TO_LANE.get(stage) if stage != 'release' else None
+    verdict = e.get('verdict') if e.get('verdict') in VERDICT_LABELS and e.get('verdict') != 'shipped' else None
+    if lane is None and verdict is None:
+      continue
+    hands_rows.append({'e': e, 'lane': lane, 'stage': stage, 'verdict': verdict, 'ids': row_ids(e),
+                       'ts': float(e['created_at']), 'used': False})
+  actor_main = {}                         # the lane a person most often posted explicit rows for
+  for r in hands_rows:
+    if r['lane']:
+      for pid in r['ids']:
+        if counts_for(pid, r['stage'], r['verdict']):
+          actor_main.setdefault(pid, {})
+          actor_main[pid][r['lane']] = actor_main[pid].get(r['lane'], 0) + 1
+  status_events = sorted((float(e['created_at']), e['status']) for e in ordered_entries
+                         if e.get('created_at') is not None and e.get('status'))
+
+  def match_row(rid, start, end, reply_id):
+    """An explicit row belongs to the turn whose reply it cites (whoever posted it), else to its own worker's turn."""
+    best = None
+    for r in hands_rows:
+      if r['used'] or not counts_for(rid, r['stage'], r['verdict']):
+        continue
+      by_src = reply_id is not None and r['e'].get('source_message_id') == reply_id
+      if not (by_src or (rid in r['ids'] and start <= r['ts'] <= end + 60.0)):
+        continue
+      score = (0 if by_src else 1, abs(r['ts'] - end))
+      if best is None or score < best[0]:
+        best = (score, r)
+    return best[1] if best else None
+
+  used_records = set()                    # by object identity: the caller's entries are never written to
+
+  def release_matches(rid, start, end, reply_id):
+    out = []
+    for r in release_records:
+      if id(r) in used_records:
+        continue
+      if (reply_id is not None and r.get('source_message_id') == reply_id) or (
+          rid in row_ids(r) and start <= float(r['created_at']) <= end + 60.0):
+        out.append(r)
+    return out
+
+  # --- the turns: an agent's time from its claim of a message to its reply ----------------------------------------
   att_by_key = {}
   att_by_delivery = {}
   for a in attempts:
@@ -1122,7 +1014,6 @@ def compute_gantt_timeline(
     if m.get('reply_to_id') is not None:
       replies_by_parent_sender.setdefault((m['reply_to_id'], sid), []).append(m)
 
-  # First pass over deliveries: compute start timestamp and sort per recipient for next-claim upper bound.
   deliv_records = []
   for d in deliveries:
     dd = dict(d)
@@ -1139,14 +1030,7 @@ def compute_gantt_timeline(
       continue
     created_at = float(dd['created_at']) if dd.get('created_at') is not None else None
     wait_start = created_at if (created_at is not None and created_at < start) else None
-    deliv_records.append({
-      'd': dd,
-      'mid': mid,
-      'rid': rid,
-      'start': start,
-      'wait_start': wait_start,
-      'created_at': created_at,
-    })
+    deliv_records.append({'d': dd, 'mid': mid, 'rid': rid, 'start': start, 'wait_start': wait_start, 'created_at': created_at})
 
   deliv_records.sort(key=lambda r: (r['rid'], r['start'], r['mid']))
   next_claim_by_idx = {}
@@ -1155,17 +1039,14 @@ def compute_gantt_timeline(
     by_rid.setdefault(rec['rid'], []).append(idx)
   for idx_list in by_rid.values():
     for pos, idx in enumerate(idx_list):
-      if pos + 1 < len(idx_list):
-        next_claim_by_idx[idx] = deliv_records[idx_list[pos + 1]]['start']
-      else:
-        next_claim_by_idx[idx] = None
+      next_claim_by_idx[idx] = deliv_records[idx_list[pos + 1]]['start'] if pos + 1 < len(idx_list) else None
 
-  terminal_task = (
-    task.get('completed_at') is not None
-    or task.get('status') in ('done', 'cancelled')
-    or any(e.get('verdict') == 'shipped' for e in ordered_entries)
-  )
+  # Only the task itself being finished ends a turn that never got a reply; a shipped batch does not.
+  terminal_task = task.get('completed_at') is not None or task.get('status') in ('done', 'cancelled')
   default_initial_status = status_events[0][1] if status_events else (task.get('status') or 'in_progress')
+
+  def lane_at(ts):
+    return GANTT_STATUS_TO_LANE.get(_status_at_time(status_events, ts, default_initial_status))
 
   used_reply_ids = set()
   raw_turns = []
@@ -1177,7 +1058,6 @@ def compute_gantt_timeline(
     next_claim = next_claim_by_idx[idx]
     min_reply_ts = (rec['created_at'] if rec['created_at'] is not None else start) - 5.0
 
-    # End chain (#11608 final): reply -> progress done -> reaction -> fail/cancel -> now (never outcome_at).
     reply_msg = None
     for cand in replies_by_parent_sender.get((mid, rid), ()):
       if cand['id'] in used_reply_ids:
@@ -1224,103 +1104,89 @@ def compute_gantt_timeline(
         to_mid = mid
         live = True
 
-    # 4-tier Stage & Verdict inference.
-    raw_stage = None
-    lane_stage = None
-    verdict = None
-    inferred = False
-
-    # Tier 1: explicit task_history by source_message_id or same actor in [start, end + 60s].
-    matched_entry = None
-    if reply_msg is not None and reply_msg['id'] in entry_by_src_mid:
-      cands = entry_by_src_mid[reply_msg['id']]
-      matched_entry = next((e for e in cands if GANTT_STAGE_TO_LANE.get(e.get('stage'))), cands[0])
-    if matched_entry is None:
-      best_dt = None
-      for e in ordered_entries:
-        ets = float(e.get('created_at') or 0)
-        if not (start <= ets <= end + 60.0):
-          continue
-        e_actor = (e.get('actor') or {}).get('id')
-        w_ids = [w['id'] for w in (e.get('workers') or ()) if w]
-        if rid in w_ids or (not w_ids and e_actor == rid):
-          if GANTT_STAGE_TO_LANE.get(e.get('stage')) or e.get('verdict'):
-            dt = abs(ets - end)
-            if best_dt is None or dt < best_dt:
-              best_dt = dt
-              matched_entry = e
-    if matched_entry is not None:
-      if matched_entry.get('verdict'):
-        verdict = matched_entry['verdict']
-      if GANTT_STAGE_TO_LANE.get(matched_entry.get('stage')):
-        raw_stage = matched_entry['stage']
-        lane_stage = GANTT_STAGE_TO_LANE[raw_stage]
-
-    # Tier 2: closed tokens in reply body.
     reply_body = (reply_msg or {}).get('body') or ''
-    if lane_stage is None or verdict is None:
-      cue_stage, cue_verdict = _infer_stage_verdict_from_text(reply_body)
-      if verdict is None and cue_verdict is not None:
-        verdict = cue_verdict
-        inferred = True
-      if lane_stage is None and cue_stage is not None:
-        lane_stage = cue_stage
-        raw_stage = cue_stage
+    reply_id = reply_msg['id'] if reply_msg is not None else None
+    base = {'actor_id': rid, 'start': start, 'end': max(start, end), 'wait_start': rec['wait_start'], 'inferred': False,
+            'live': live, 'from_mid': mid, 'to_mid': to_mid, 'verdict': None, 'source': 'activity', 'ref': None}
 
-    # Tier 3: actor's most-used explicit stage.
-    if lane_stage is None and rid in actor_explicit_counts:
-      counts = actor_explicit_counts[rid]
-      best_stage = max(
-        counts,
-        key=lambda s: (counts[s], -GANTT_LANE_ORDER.index(s) if s in GANTT_LANE_ORDER else -99),
-      )
-      lane_stage = best_stage
-      raw_stage = best_stage
+    # (1) A release record written during this actor's turn: the bar is the turn up to each record.
+    recs = release_matches(rid, start, end, reply_id)
+    if recs:
+      cursor = start
+      for r in recs:
+        used_records.add(id(r))
+        ts = float(r['created_at'])
+        raw_turns.append({**base, 'lane': 'release', 'raw_stage': 'release', 'start': min(cursor, ts), 'end': max(min(cursor, ts), ts),
+                          'verdict': r['verdict'], 'source': 'record', 'ref': r, 'live': False, 'wait_start': rec['wait_start'] if cursor == start else None})
+        cursor = max(cursor, ts)
+      continue
 
-    # Tier 4: task status at turn start.
-    if lane_stage is None:
-      st_at_start = _status_at_time(status_events, start, default_initial_status)
-      lane_stage = GANTT_STATUS_TO_LANE.get(st_at_start, 'build')
-      raw_stage = lane_stage
+    # (2) An explicit row this actor posted for the turn.
+    row = match_row(rid, start, end, reply_id)
+    lane = raw_stage = verdict = None
+    source, ref, inferred = 'activity', None, False
+    if row is not None:
+      row['used'] = True
+      lane, raw_stage, verdict = row['lane'], row['stage'], row['verdict']
+      source, ref = 'record', f"#{row['e'].get('id')}"
+    # (4) What the actor usually does, else what the task's status said when the turn began.
+    from_status = False
+    if lane is None:
+      main = actor_main.get(rid)
+      if main:
+        lane = max(main, key=lambda k: (main[k], -GANTT_LANE_ORDER.index(k)))
+      else:
+        from_status = row is None and rid not in coordinators
+        lane = None if rid in coordinators else lane_at(start)
+      raw_stage = raw_stage or lane
+      if row is None:
+        source = 'activity'
+    # (5) The opening line may state a verdict. It leaves the lane alone, with one exception: a turn that has no record
+    # of its own and only the task status to go by (a reviewer or tester answering in the chat) is placed by a verdict
+    # it declares first thing: Review for an approval or a hold, Test for a QA or test pass or fail.
+    opening = _opening_line(reply_body)
+    if from_status:
+      decl = _opening_declaration(opening)
+      if decl:
+        lane, verdict = decl
+        raw_stage, inferred, source = lane, True, 'text'
+    if verdict is None and lane is not None:
+      v = _opening_verdict(opening, lane)
+      if v:
+        verdict, inferred, source = v, True, 'text'
+    if lane is None:                      # nothing says what this was: a neutral update, outside the durations
+      base['label_hint'] = 'Handoff' if _OPEN_HANDOFF.match(opening or '') else ('Update' if rid in coordinators else 'Work')
+      raw_turns.append({**base, 'lane': 'coordination', 'raw_stage': None, 'source': 'activity'})
+      continue
+    raw_turns.append({**base, 'lane': lane, 'raw_stage': raw_stage, 'verdict': verdict, 'inferred': inferred,
+                      'source': source, 'ref': ref})
 
-    raw_turns.append({
-      'actor_id': rid,
-      'stage': lane_stage,
-      'raw_stage': raw_stage,
-      'start': start,
-      'end': max(start, end),
-      'wait_start': rec['wait_start'],
-      'verdict': verdict,
-      'inferred': inferred,
-      'live': live,
-      'from_mid': mid,
-      'to_mid': to_mid,
-      'msg_body': reply_body,
-    })
+  # Release records nobody's turn contains (older tasks, another account ran the tool) are points on the lane.
+  for r in release_records:
+    if id(r) in used_records:
+      continue
+    ids = row_ids(r)
+    ts = float(r['created_at'])
+    raw_turns.append({'actor_id': ids[0] if ids else None, 'lane': 'release', 'raw_stage': 'release', 'start': ts, 'end': ts,
+                      'wait_start': None, 'verdict': r['verdict'], 'inferred': False, 'live': False, 'from_mid': r.get('source_message_id'),
+                      'to_mid': r.get('source_message_id'), 'source': 'record', 'ref': r})
 
-  # Merge consecutive turns by the same actor and stage < 90s apart when no verdict changes.
+  # Merge consecutive turns by the same actor, lane, verdict and source less than 90 s apart. Releases never merge.
   merged_turns = []
   by_actor_turns = {}
-  for t in sorted(raw_turns, key=lambda x: (x['actor_id'], x['start'], x['end'])):
+  for t in sorted(raw_turns, key=lambda x: (x['actor_id'] if x['actor_id'] is not None else -1, x['start'], x['end'])):
     by_actor_turns.setdefault(t['actor_id'], []).append(t)
   for t_list in by_actor_turns.values():
     cur = None
     for t in t_list:
-      if (
-        cur is not None
-        and cur['stage'] == t['stage']
-        and (t['start'] - cur['end']) < GANTT_MERGE_GAP_SEC
-        and cur['verdict'] == t['verdict']
-      ):
+      if (cur is not None and t['lane'] != 'release' and cur['lane'] == t['lane'] and cur['verdict'] == t['verdict']
+          and cur['source'] == t['source'] and (t['start'] - cur['end']) < GANTT_MERGE_GAP_SEC):
         cur['end'] = max(cur['end'], t['end'])
         if t['to_mid'] is not None:
           cur['to_mid'] = t['to_mid']
         cur['live'] = cur['live'] or t['live']
-        cur['inferred'] = cur['inferred'] and t['inferred']
-        if t['raw_stage'] == 'rework':
+        if t.get('raw_stage') == 'rework':
           cur['raw_stage'] = 'rework'
-        if not cur['msg_body'] and t['msg_body']:
-          cur['msg_body'] = t['msg_body']
       else:
         if cur is not None:
           merged_turns.append(cur)
@@ -1328,50 +1194,59 @@ def compute_gantt_timeline(
     if cur is not None:
       merged_turns.append(cur)
   merged_turns.sort(key=lambda x: (x['start'], x['end']))
+  spans_source = merged_turns
 
-  # History-only fallback when there are no agent turns from deliveries.
-  if merged_turns:
+  # History-only fallback: no agent turns at all (older tasks). Only hands-on rows and release records speak.
+  if spans_source:
     data_source = 'hybrid'
-    spans_source = merged_turns
   elif ordered_entries:
     data_source = 'history_only'
-    spans_source = []
-    hist_candidates = [e for e in ordered_entries if GANTT_STAGE_TO_LANE.get(e.get('stage'))]
-    if not hist_candidates:
-      hist_candidates = ordered_entries
-    hist_end_bound = float(task['completed_at']) if (terminal_task and task.get('completed_at') is not None) else (
-      float(ordered_entries[-1]['created_at']) if (terminal_task and ordered_entries[-1].get('created_at') is not None) else now_ts
-    )
-    for idx, e in enumerate(hist_candidates):
-      st = GANTT_STAGE_TO_LANE.get(e.get('stage')) or GANTT_STATUS_TO_LANE.get(e.get('status') or task.get('status'), 'build')
-      s_ts = float(e.get('created_at') or task.get('created_at') or now_ts)
-      nxt_ts = float(hist_candidates[idx + 1]['created_at']) if idx + 1 < len(hist_candidates) else max(s_ts, hist_end_bound)
-      e_ts = max(s_ts, nxt_ts)
-      workers = e.get('workers') or ()
-      actor_obj = (workers[0] if workers else e.get('actor')) or {}
-      actor_id = actor_obj.get('id')
-      if actor_id is not None and actor_id not in p_map:
-        p_map[actor_id] = _clean_principal(actor_obj, allow_worker_meta=allow_worker_meta)
-      src_mid = e.get('source_message_id')
-      spans_source.append({
-        'actor_id': actor_id,
-        'stage': st,
-        'raw_stage': e.get('stage') or st,
-        'start': s_ts,
-        'end': e_ts,
-        'wait_start': None,
-        'verdict': e.get('verdict'),
-        'inferred': False,
-        'live': False,
-        'from_mid': src_mid,
-        'to_mid': src_mid,
-        'msg_body': '',
-      })
+    cands = [{'ts': r['ts'], 'row': r} for r in hands_rows if r['lane']] + \
+            [{'ts': float(r['created_at']), 'rec': r} for r in release_records]
+    if not cands:                         # an old task: only its status moves remain, so the phases are all there is
+      last_lane = None
+      for e in sorted((e for e in ordered_entries if e.get('created_at') is not None), key=lambda e: float(e['created_at'])):
+        lane = GANTT_STATUS_TO_LANE.get(e.get('status'))
+        if lane and lane != last_lane:
+          ids = [i for i in row_ids(e) if i not in coordinators]      # the PM who moved the card did not do the work
+          cands.append({'ts': float(e['created_at']), 'row': {'lane': lane, 'stage': lane, 'verdict': None, 'ids': ids, 'e': e}})
+          last_lane = lane
+    cands.sort(key=lambda c: c['ts'])
+    hist_end_bound = float(task['completed_at']) if (terminal_task and task.get('completed_at') is not None) else now_ts
+    for i, cd in enumerate(cands):
+      nxt = cands[i + 1]['ts'] if i + 1 < len(cands) else max(cd['ts'], hist_end_bound)
+      if 'rec' in cd:
+        r = cd['rec']
+        ids = row_ids(r)
+        spans_source.append({'actor_id': ids[0] if ids else None, 'lane': 'release', 'raw_stage': 'release', 'start': cd['ts'], 'end': cd['ts'],
+                             'wait_start': None, 'verdict': r['verdict'], 'inferred': False, 'live': False,
+                             'from_mid': r.get('source_message_id'), 'to_mid': r.get('source_message_id'), 'source': 'record', 'ref': r})
+      else:
+        r = cd['row']
+        ids = [i2 for i2 in r['ids'] if counts_for(i2, r['stage'], r['verdict'])]
+        spans_source.append({'actor_id': ids[0] if ids else None, 'lane': r['lane'], 'raw_stage': r['stage'], 'start': cd['ts'],
+                             'end': max(cd['ts'], nxt), 'wait_start': None, 'verdict': r['verdict'], 'inferred': False, 'live': False,
+                             'from_mid': r['e'].get('source_message_id'), 'to_mid': r['e'].get('source_message_id'),
+                             'source': 'record', 'ref': f"#{r['e'].get('id')}"})
   else:
     data_source = 'empty'
-    spans_source = []
 
-  # Window & marker anchor timestamps.
+  # CI runs are their own bars in Test (software tasks only: a CI run is a software fact).
+  ci_spans = []
+  for r in sorted(ci_runs, key=lambda x: (x.get('started_at') or 0, x.get('id') or 0))[-GANTT_CI_MAX_RUNS:]:
+    state, s0 = r.get('state'), r.get('started_at')
+    if state not in ('passed', 'failed', 'error', 'running') or s0 is None:
+      continue
+    e0 = now_ts if state == 'running' else (r.get('finished_at') if r.get('finished_at') is not None else s0)
+    ci_spans.append({'actor_id': None, 'lane': 'qa', 'raw_stage': 'qa', 'start': float(s0), 'end': max(float(s0), float(e0)),
+                     'wait_start': None, 'verdict': 'passed' if state == 'passed' else ('failed' if state == 'failed' else None),
+                     'inferred': False, 'live': state == 'running', 'from_mid': None, 'to_mid': None, 'source': 'ci',
+                     'ref': f"run #{r.get('id')}", 'label_hint': {'error': 'Error', 'running': 'Running'}.get(state)})
+  spans_source = spans_source + ci_spans
+  if ci_spans and data_source == 'empty':
+    data_source = 'hybrid'
+
+  # Window and marker anchors.
   origin_ts = float(origin['created_at']) if origin and origin.get('created_at') is not None else None
   task_created = float(task.get('created_at') or 0)
   if origin_ts is not None and origin_ts > 0 and (task_created <= 0 or origin_ts < task_created):
@@ -1382,44 +1257,35 @@ def compute_gantt_timeline(
     all_ts = [s['start'] for s in spans_source] + [d['at'] for d in owner_dots]
     open_ts = min(all_ts) if all_ts else now_ts
 
-  live_entry = next((e for e in ordered_entries if e.get('verdict') == 'shipped'), None)
-  is_shipped = bool(live_entry) or task.get('status') == 'done'
-  if live_entry and live_entry.get('created_at') is not None:
-    live_ts = float(live_entry['created_at'])
-  elif is_shipped and task.get('completed_at') is not None:
-    live_ts = float(task['completed_at'])
-  elif is_shipped:
-    live_ts = float(task.get('updated_at') or now_ts)
+  shipped_records = [r for r in release_records if r['verdict'] == 'shipped']
+  n_ship = len(shipped_records)
+  is_done = task.get('status') == 'done'
+  if is_done:
+    done_entry = next((e for e in reversed(ordered_entries) if e.get('status') == 'done' and e.get('created_at') is not None), None)
+    done_ts = float(task['completed_at']) if task.get('completed_at') is not None else (
+      float(done_entry['created_at']) if done_entry else float(task.get('updated_at') or now_ts))
   else:
-    live_ts = None
+    done_ts = None
+  last_ship_ts = max((float(r['created_at']) for r in shipped_records), default=None)
 
-  gate_candidates = [s['start'] for s in spans_source if s['stage'] == 'release']
-  gate_candidates.extend(
-    float(e['created_at']) for e in ordered_entries
-    if e.get('stage') == 'release' and e.get('created_at') is not None
-  )
-  gate_ts = min(gate_candidates) if gate_candidates else None
-
-  # Group spans into fixed-order lanes; split a stage per-person ONLY when two people overlap in it.
+  # --- lanes: stage lanes in fixed order; a stage splits per person ONLY when two people overlap in it ---------
+  coord_turns = [s for s in spans_source if s['lane'] == 'coordination']
+  lane_of = (lambda s: 'review' if (s['lane'] == 'qa' and not software) else s['lane'])
+  hand_spans = [s for s in spans_source if s['lane'] != 'coordination' and (software or s['lane'] != 'release')]
   seen_hold_ts = None
-  for s in spans_source:
+  for s in hand_spans:
     if s.get('verdict') in ('changes_requested', 'failed'):
       seen_hold_ts = s['start'] if seen_hold_ts is None else min(seen_hold_ts, s['start'])
-  for e in ordered_entries:
-    if e.get('verdict') in ('changes_requested', 'failed') and e.get('created_at') is not None:
-      ets = float(e['created_at'])
-      seen_hold_ts = ets if seen_hold_ts is None else min(seen_hold_ts, ets)
 
   raw_lanes = []
   for stage in GANTT_LANE_ORDER:
-    st_spans = [s for s in spans_source if s['stage'] == stage]
-    st_dots = owner_dots if (stage == 'intake' and spans_source) else []
-    if stage == 'blocked' and not st_spans:
+    if stage == 'qa' and not software:
       continue
-    if not st_spans and not st_dots:
+    if stage == 'release' and not software:
       continue
-
-    # Overlap check between distinct actors in the same stage.
+    st_spans = [s for s in hand_spans if lane_of(s) == stage]
+    if not st_spans:
+      continue
     overlap_split = False
     for i, a in enumerate(st_spans):
       if overlap_split:
@@ -1429,36 +1295,24 @@ def compute_gantt_timeline(
           if a['start'] < b['end'] and b['start'] < a['end']:
             overlap_split = True
             break
-
     if overlap_split:
-      actor_groups = {}
+      groups = {}
       for s in st_spans:
-        actor_groups.setdefault(s['actor_id'], []).append(s)
-      sorted_groups = sorted(actor_groups.items(), key=lambda kv: (kv[1][0]['start'], str(kv[0])))
-      for idx_g, (aid, grp) in enumerate(sorted_groups):
+        groups.setdefault(s['actor_id'], []).append(s)
+      for aid, grp in sorted(groups.items(), key=lambda kv: (kv[1][0]['start'], str(kv[0]))):
         person = resolve_person(aid)
-        raw_lanes.append({
-          'stage': stage,
-          'people': [person] if person is not None else [],
-          'spans': grp,
-          'dots': st_dots if idx_g == 0 else [],
-        })
+        raw_lanes.append({'stage': stage, 'people': [person] if person is not None else [], 'spans': grp, 'dots': []})
     else:
       seen_aids = []
       for s in st_spans:
-        aid = s['actor_id']
-        if aid is not None and aid not in seen_aids:
-          seen_aids.append(aid)
-      ppl = [resolve_person(aid) for aid in seen_aids]
-      ppl = [p for p in ppl if p is not None]
-      if st_dots and owner_actor is not None and all(p.get('id') != owner_actor.get('id') for p in ppl):
-        ppl.append(owner_actor)
-      raw_lanes.append({
-        'stage': stage,
-        'people': ppl,
-        'spans': st_spans,
-        'dots': st_dots,
-      })
+        if s['actor_id'] is not None and s['actor_id'] not in seen_aids:
+          seen_aids.append(s['actor_id'])
+      ppl = [p for p in (resolve_person(aid) for aid in seen_aids) if p is not None]
+      raw_lanes.append({'stage': stage, 'people': ppl, 'spans': st_spans, 'dots': []})
+  if raw_lanes and owner_dots:
+    raw_lanes[0]['dots'] = owner_dots
+    if owner_actor is not None and all(p.get('id') != owner_actor.get('id') for p in raw_lanes[0]['people']):
+      raw_lanes[0]['people'] = raw_lanes[0]['people'] + [owner_actor]
 
   truncated = bool(msg_truncated)
   if len(raw_lanes) > GANTT_MAX_LANES:
@@ -1473,79 +1327,79 @@ def compute_gantt_timeline(
     kept.append({'stage': 'other', 'people': [], 'spans': overflow_spans, 'dots': overflow_dots})
     raw_lanes = kept
 
-  rel_ref = _extract_release_ref(ordered_entries) if allow_release_ref else None
-  raw_rel_ref = _extract_release_ref(ordered_entries)
-  # A release-stage entry is not proof of a code shipment (a manuscript is also "submitted"). Only a shipped
-  # verdict or a release ref decides the domain; a bare release stage counts as a release only for coding.
-  release_evidence = bool(live_entry) or bool(raw_rel_ref)
-  is_done = bool(live_entry) or task.get('status') == 'done'
-  preset_key = _detect_timeline_view(task, ordered_entries, spans_source, release_evidence)
-  has_release = release_evidence or (gate_ts is not None and preset_key == 'coding')
-  preset = GANTT_VIEW_PRESETS.get(preset_key, GANTT_VIEW_PRESETS['generic'])
-  stage_labels = dict(preset['stage_labels'])
+  def release_ref_text(r):
+    art = r.get('artifact_refs') or {}
+    if not allow_release_ref:
+      return None
+    if art.get('tag'):
+      return str(art['tag'])[:24]
+    return str(art['commit'])[:7] if art.get('commit') else None
+
+  def out_span(s, label, counts_ref=True):
+    aid = s.get('actor_id')
+    visible_aid = aid if (aid is not None and (visible_people_ids is None or aid in visible_people_ids)) else None
+    ref = s.get('ref')
+    if isinstance(ref, dict):
+      ref = release_ref_text(ref)
+    elif not allow_release_ref:
+      ref = None                                  # guests get no reference of any kind
+    return {
+      'start': s['start'], 'end': s['end'], 'wait_start': s['wait_start'], 'actor_id': visible_aid, 'label': label,
+      'verdict': s['verdict'], 'inferred': bool(s['inferred']), 'live': bool(s['live']), 'from_mid': s['from_mid'],
+      'to_mid': s['to_mid'], 'source': s['source'], 'ref': ref,
+    }
 
   lanes = []
   all_final_spans = []
   for ln in raw_lanes:
+    label_counts = {}
     lane_spans_raw = ln['spans']
     if len(lane_spans_raw) > GANTT_MAX_SPANS_PER_LANE:
       truncated = True
       lane_spans_raw = lane_spans_raw[-GANTT_MAX_SPANS_PER_LANE:]
     out_spans = []
-    for idx_s, s in enumerate(lane_spans_raw):
-      label = _choose_bar_label(
-        ln['stage'],
-        s['raw_stage'],
-        s['verdict'],
-        idx_s,
-        seen_hold_ts is not None and s['start'] > seen_hold_ts,
-        s.get('msg_body', ''),
-        preset_key=preset_key,
-      )
-      aid = s.get('actor_id')
-      visible_aid = aid if (aid is not None and (visible_people_ids is None or aid in visible_people_ids)) else None
-      sp = {
-        'start': s['start'],
-        'end': s['end'],
-        'wait_start': s['wait_start'],
-        'actor_id': visible_aid,
-        'label': label,
-        'verdict': s['verdict'],
-        'inferred': bool(s['inferred']),
-        'live': bool(s['live']),
-        'from_mid': s['from_mid'],
-        'to_mid': s['to_mid'],
-      }
+    for s in sorted(lane_spans_raw, key=lambda x: (x['start'], x['end'])):
+      label = s.get('label_hint') if s['source'] == 'ci' and s.get('label_hint') else None
+      if label is None:
+        label = _bar_label(software, ln['stage'] if ln['stage'] != 'other' else s['lane'], s['verdict'], s.get('raw_stage'),
+                           label_counts, seen_hold_ts is not None and s['start'] > seen_hold_ts)
+      sp = out_span(s, label)
       out_spans.append(sp)
       all_final_spans.append(sp)
     elapsed_sec = round(_interval_union_sec([(sp['start'], sp['end']) for sp in out_spans]))
-    lanes.append({
-      'stage': ln['stage'],
-      'label': stage_labels.get(ln['stage'], 'Other'),
-      'people': ln['people'],
-      'elapsed_sec': elapsed_sec,
-      'spans': out_spans,
-      'dots': ln['dots'],
-    })
+    lanes.append({'stage': ln['stage'], 'label': stage_labels.get(ln['stage'], 'Other'), 'people': ln['people'],
+                  'elapsed_sec': elapsed_sec, 'spans': out_spans, 'dots': ln['dots']})
 
-  # Finalize window bounds and markers.
-  end_candidates = [open_ts + 1.0, float(live_ts) if live_ts is not None else now_ts]
+  coordination = None
+  if coord_turns:
+    coord_out = []
+    for s in sorted(coord_turns, key=lambda x: (x['start'], x['end']))[-GANTT_COORDINATION_MAX:]:
+      coord_out.append(out_span(s, s.get('label_hint') or 'Update'))
+    ids = list(dict.fromkeys(s['actor_id'] for s in coord_turns if s['actor_id'] is not None))
+    coordination = {'people': [p for p in (resolve_person(i) for i in ids) if p is not None], 'count': len(coord_turns),
+                    'spans': coord_out}
+
+  # --- window, markers ----------------------------------------------------------------------------------------
+  end_candidates = [open_ts + 1.0, done_ts if done_ts is not None else now_ts]
   end_candidates.extend(sp['end'] for sp in all_final_spans)
   end_candidates.extend(d['at'] for ln in lanes for d in ln['dots'])
   end_ts = max(end_candidates)
 
   markers = [{'kind': 'open', 'at': open_ts, 'text': 'Open'}]
-  if gate_ts is not None:
-    gate_text = 'Release gate' if has_release else stage_labels.get('release', 'Release')
-    markers.append({'kind': 'gate', 'at': gate_ts, 'text': gate_text})
-  if is_done and has_release and live_ts is not None:
-    markers.append({'kind': 'live', 'at': live_ts, 'text': f'Live · {rel_ref}' if rel_ref else 'Live'})
-  elif is_done and live_ts is not None:
-    markers.append({'kind': 'done', 'at': live_ts, 'text': preset['done_marker']})
+  ship_no = 0
+  for r in release_records:
+    ref_txt = release_ref_text(r)
+    if r['verdict'] == 'shipped':
+      ship_no += 1
+      text = f'Shipped · {ref_txt}' if ref_txt else (f'Shipped {ship_no}' if n_ship > 1 else 'Shipped')
+      markers.append({'kind': 'live', 'at': float(r['created_at']), 'text': text})
+    else:
+      markers.append({'kind': 'gate', 'at': float(r['created_at']), 'text': f'Rolled back · {ref_txt}' if ref_txt else 'Rolled back'})
+  if is_done:
+    markers.append({'kind': 'done', 'at': done_ts, 'text': 'Done'})
   else:
     markers.append({'kind': 'now', 'at': max(open_ts, now_ts), 'text': 'Now'})
 
-  # Adaptive idle folds based on total span duration.
   fold_min_sec = _fold_threshold_sec(end_ts - open_ts)
   busy = [(open_ts, open_ts), (end_ts, end_ts)]
   for sp in all_final_spans:
@@ -1563,148 +1417,64 @@ def compute_gantt_timeline(
   for (_, a_end), (b_start, _) in zip(merged_busy, merged_busy[1:]):
     if (b_start - a_end) > fold_min_sec:
       folds.append({'start': a_end, 'end': b_start})
-  idle_sec = sum(f['end'] - f['start'] for f in folds)
 
-  # Holds (from visible turns + visible entries only -> internal excluded for guests!).
-  hold_events = []
-  hold_stages = []
-  seen_hold_stages = set()
-  def _note_hold_stage(raw_st):
-    lane_st = GANTT_STAGE_TO_LANE.get(raw_st) or (raw_st if raw_st in stage_labels else None)
-    lbl = stage_labels.get(lane_st or '', '')
-    if lbl and lbl not in seen_hold_stages:
-      seen_hold_stages.add(lbl)
-      hold_stages.append(lbl)
-
-  for ln in lanes:
-    for sp in ln['spans']:
-      if sp['verdict'] in ('changes_requested', 'failed'):
-        hold_events.append(sp['end'])
-        _note_hold_stage(ln['stage'])
-  for e in ordered_entries:
-    if e.get('created_at') is None:
-      continue
-    ets = float(e['created_at'])
-    if e.get('verdict') in ('changes_requested', 'failed'):
-      hold_events.append(ets)
-      _note_hold_stage(e.get('stage'))
+  # Changes requested: from the bars and from the explicit rows a person posted.
+  hold_events = [sp['end'] for ln in lanes for sp in ln['spans'] if sp['verdict'] in ('changes_requested', 'failed')]
+  hold_events += [r['ts'] for r in hands_rows if r['verdict'] in ('changes_requested', 'failed')]
   hold_count = len(set(round(h, 2) for h in hold_events))
 
-  release_lane = next((ln for ln in lanes if ln['stage'] == 'release'), None)
-  deployer_person = release_lane['people'][-1] if (release_lane and release_lane.get('people')) else None
-  if deployer_person is None and live_entry is not None:
-    for w in (live_entry.get('workers') or ()):
-      if w and w.get('id') is not None:
-        deployer_person = resolve_person(w['id'])
-        if deployer_person is not None:
-          break
-    if deployer_person is None and live_entry.get('actor') and live_entry['actor'].get('id') is not None:
-      deployer_person = resolve_person(live_entry['actor']['id'])
-  deployer_name = ((deployer_person.get('display_name') or deployer_person.get('handle')) if deployer_person else '') or ''
-
-  # Idle time belongs to the headline span only: a chat message long after the ship must not add idle days.
-  kpi_horizon = ((live_ts if live_ts is not None else end_ts) if is_done else now_ts)
-  idle_sec = sum(
-    max(0.0, min(f['end'], kpi_horizon) - max(f['start'], open_ts)) for f in folds
-  )
-
-  # Disjoint quiet KPI strip (at most 4 metrics; zero 'No holds' / 'No gate recorded' filler).
+  kpi_horizon = (last_ship_ts if (is_done and last_ship_ts is not None) else done_ts) if is_done else now_ts
+  idle_sec = sum(max(0.0, min(f['end'], kpi_horizon) - max(f['start'], open_ts)) for f in folds)
   idle_label = f'{_gantt_fmt_dur(idle_sec)} idle' if idle_sec > 0 else 'Continuous flow'
-  creation_spans = [sp for ln in lanes if ln['stage'] in GANTT_CREATION_STAGES for sp in ln['spans']]
+
+  def lane_union(stages):
+    return round(_interval_union_sec([(sp['start'], sp['end']) for ln in lanes if ln['stage'] in stages for sp in ln['spans']]))
+
+  build_spans = [sp for ln in lanes if ln['stage'] == 'build' for sp in ln['spans']]
   review_spans = [sp for ln in lanes if ln['stage'] in GANTT_REVIEW_STAGES for sp in ln['spans']]
-  creation_sec = round(_interval_union_sec([(sp['start'], sp['end']) for sp in creation_spans]))
-  review_sec = round(_interval_union_sec([(sp['start'], sp['end']) for sp in review_spans]))
-
-  if is_done and has_release:
-    headline_kpi = {
-      'key': 'open_to_live',
-      'label': 'Open to live',
-      'value_sec': round(max(0.0, (live_ts if live_ts is not None else end_ts) - open_ts)),
-      'idle_sec': round(idle_sec),
-      'sub': idle_label,
-    }
+  release_spans = [sp for ln in lanes if ln['stage'] == 'release' for sp in ln['spans']]
+  if is_done and n_ship:
+    headline = {'key': 'open_to_live', 'label': 'Open to live', 'value_sec': round(max(0.0, last_ship_ts - open_ts)),
+                'idle_sec': round(idle_sec), 'sub': idle_label}
   elif is_done:
-    headline_kpi = {
-      'key': 'open_to_done',
-      'label': 'Open to done',
-      'value_sec': round(max(0.0, (live_ts if live_ts is not None else end_ts) - open_ts)),
-      'idle_sec': round(idle_sec),
-      'sub': idle_label,
-    }
+    headline = {'key': 'open_to_done', 'label': 'Open to done', 'value_sec': round(max(0.0, done_ts - open_ts)),
+                'idle_sec': round(idle_sec), 'sub': idle_label}
   else:
-    headline_kpi = {
-      'key': 'open_to_now',
-      'label': 'Open to now',
-      'value_sec': round(max(0.0, now_ts - open_ts)),
-      'idle_sec': round(idle_sec),
-      'sub': idle_label,
-    }
-
-  phase_parts = []
-  for st in ('spec', 'build'):
-    st_sec = round(_interval_union_sec([(sp['start'], sp['end']) for ln in lanes if ln['stage'] == st for sp in ln['spans']]))
-    if st_sec > 0:
-      phase_parts.append(f"{stage_labels.get(st, st.capitalize())} {_gantt_fmt_dur(st_sec)}")
-  n_creation = len(creation_spans)
-  if len(phase_parts) >= 2:
-    creation_sub = ' · '.join(phase_parts)
-  elif n_creation:
-    creation_sub = f'{n_creation} turn{"s" if n_creation != 1 else ""}'
-  else:
-    creation_sub = 'No turns yet'
-
-  kpis = [
-    headline_kpi,
-    {
-      'key': 'creation_work',
-      'label': preset['creation_kpi_label'],
-      'value_sec': creation_sec,
-      'sub': creation_sub,
-    },
-  ]
-
-  if review_spans or hold_count > 0:
+    headline = {'key': 'open_to_now', 'label': 'Open to now', 'value_sec': round(max(0.0, now_ts - open_ts)),
+                'idle_sec': round(idle_sec), 'sub': idle_label}
+  kpis = [headline, {
+    'key': 'creation_work', 'label': tpl['build_kpi_label'], 'value_sec': lane_union({'build'}),
+    'sub': f"{len(build_spans)} turn{'s' if len(build_spans) != 1 else ''}" if build_spans else 'No turns yet',
+  }]
+  if review_spans or hold_count:
     rev_parts = []
-    n_rev = len(review_spans)
-    if n_rev:
-      rev_parts.append(f'{n_rev} turn{"s" if n_rev != 1 else ""}')
-    if hold_count > 0:
-      hold_str = f'{hold_count} hold{"s" if hold_count != 1 else ""}'
-      if not n_rev and hold_stages:
-        hold_str += f' · {", ".join(hold_stages[:2])}'
-      rev_parts.append(hold_str)
-    kpis.append({
-      'key': 'review_time',
-      'label': preset['review_kpi_label'],
-      'value_sec': review_sec,
-      'sub': ' · '.join(rev_parts),
-    })
+    if review_spans:
+      rev_parts.append(f"{len(review_spans)} turn{'s' if len(review_spans) != 1 else ''}")
+    if hold_count:
+      rev_parts.append(f"{hold_count} change request{'s' if hold_count != 1 else ''}")
+    kpis.append({'key': 'review_time', 'label': tpl['review_kpi_label'], 'value_sec': lane_union(GANTT_REVIEW_STAGES),
+                 'sub': ' · '.join(rev_parts)})
+  release_sec = lane_union({'release'})
+  if software and release_sec > 0:
+    names = []
+    for sp in release_spans:
+      p = resolve_person(sp['actor_id']) if sp.get('actor_id') is not None else None
+      nm = (p.get('display_name') or p.get('handle')) if p else None
+      if nm and nm not in names:
+        names.append(nm)
+    shown = ' & '.join(names[:3]) + (f' +{len(names) - 3}' if len(names) > 3 else '')
+    n_rel = len(release_records)
+    sub = (f'Deploy by {shown}' if shown else 'Deployed') + f" · {n_rel} release{'s' if n_rel != 1 else ''}"
+    kpis.append({'key': 'gate_to_live', 'label': tpl['deploy_kpi_label'], 'value_sec': release_sec, 'sub': sub})
 
-  if is_done and has_release and gate_ts is not None and live_ts is not None:
-    if deployer_name and rel_ref:
-      deploy_sub = f'Deploy by {deployer_name} · {rel_ref}'
-    elif deployer_name:
-      deploy_sub = f'Deploy by {deployer_name}'
-    elif rel_ref:
-      deploy_sub = f'Deploy · {rel_ref}'
-    else:
-      deploy_sub = 'Deployed'
-    gate_live_kpi = {
-      'key': 'gate_to_live',
-      'label': preset['deploy_kpi_label'],
-      'value_sec': round(max(0.0, live_ts - gate_ts)),
-      'sub': deploy_sub,
-    }
-    if rel_ref is not None:
-      gate_live_kpi['rel_ref'] = rel_ref
-    kpis.append(gate_live_kpi)
-
-  if is_done and has_release:
+  if is_done and n_ship:
     tone, status_text = 'live', 'Shipped'
   elif is_done:
-    tone, status_text = 'done', preset['done_badge']
+    tone, status_text = 'done', 'Done'
   else:
     tone, status_text = _GANTT_STATUS_BADGES.get(task.get('status') or 'open', ('muted', 'Open'))
+    if n_ship:
+      status_text = f'{status_text} · {n_ship} shipped'
 
   notes = []
   if data_source == 'history_only':
@@ -1714,13 +1484,14 @@ def compute_gantt_timeline(
   elif truncated:
     notes.append('Showing the newest lanes and spans.')
 
-  return {
+  out = {
     'schema_version': GANTT_SCHEMA_VERSION,
     'data_source': data_source,
     'view': {
-      'preset': preset_key,
+      'preset': template,
+      'template': template,
       'stage_labels': stage_labels,
-      'has_release': has_release,
+      'has_release': bool(release_records),
     },
     'window': {
       'start': open_ts,
@@ -1735,6 +1506,20 @@ def compute_gantt_timeline(
     'footnote': ' '.join(notes) if notes else None,
     'truncated': truncated,
   }
+  if coordination is not None:
+    out['coordination'] = coordination
+  return out
+
+
+def _coordinator_ids(c, task_meta):
+  """Who coordinates rather than does the work: the project's PM, every Consul, the Owner."""
+  ids = set()
+  row = c.execute('SELECT pm_principal_id FROM projects WHERE id=?', (task_meta.get('project_id'),)).fetchone()
+  if row is not None and row[0] is not None:
+    ids.add(row[0])
+  for r in c.execute("SELECT id FROM principals WHERE kind='owner' OR role='consul'"):
+    ids.add(r[0])
+  return ids
 
 
 def load_gantt_timeline(
@@ -1752,11 +1537,21 @@ def load_gantt_timeline(
   visible_people_ids=None,
   allow_release_ref=True,
   allow_worker_meta=True,
+  include_ci=False,
 ):
-  """Load task-chat deliveries/attempts from SQLite (with 30s closed cache) and compute Gantt."""
+  """Load task-chat deliveries/attempts from SQLite (with 30s closed cache) and compute Gantt.
+
+  include_ci says the viewer may read this task's CI runs (the Owner, or a member of the project); a guest never does.
+  Without it CI plays no part at all, not even in whether the task counts as a software task.
+  """
   now_ts = float(now)
   max_history_id = entries[-1]['id'] if entries else 0
   cache_key = None
+  coordinator_ids = _coordinator_ids(c, task_meta)
+  ci_sig = None
+  if include_ci:
+    ci_sig = tuple(c.execute('SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(updated_at), 0) FROM ci_runs WHERE task_id=?',
+                             (task_meta['id'],)).fetchone())
   entry_pids = set()
   for e in entries or ():
     act = e.get('actor')
@@ -1888,6 +1683,8 @@ def load_gantt_timeline(
       sig_rx,
       vis_sig,
       person_sig,
+      ci_sig,
+      tuple(sorted(coordinator_ids)),
     )
     with _GANTT_CACHE_LOCK:
       cached = _GANTT_CACHE.get(cache_key)
@@ -1946,12 +1743,17 @@ def load_gantt_timeline(
       rx_rows = ()
       principals = _fetch_principals_map(entry_pids)
 
+  ci_rows = [dict(r) for r in c.execute(
+    'SELECT id, state, started_at, finished_at FROM ci_runs WHERE task_id=? ORDER BY id DESC LIMIT ?',
+    (task_meta['id'], GANTT_CI_MAX_RUNS * 2))] if include_ci else []
   gantt = compute_gantt_timeline(
     task_meta,
     origin,
     entries,
     metrics,
     now_ts,
+    ci_runs=ci_rows,
+    coordinator_ids=coordinator_ids,
     messages=msg_rows,
     deliveries=deliv_rows,
     attempts=att_rows,

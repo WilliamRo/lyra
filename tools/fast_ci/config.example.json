@@ -1,0 +1,22 @@
+{
+  "server_url": "https://lyra.example.org",
+  "reporter_token_file": "/etc/fast-ci/reporter.token",
+  "git_url": "https://lyra.example.org/git/lyra.git",
+  "git_credential_file": "/etc/fast-ci/git-credentials",
+  "install_dir": "/opt/fast-ci/install",
+  "state_dir": "/var/lib/fast-ci",
+  "work_dir": "/var/lib/fast-ci-work",
+  "hidden_paths": ["/etc/fast-ci"],
+  "poll_interval_sec": 20,
+  "step_timeout_sec": 120,
+  "run_timeout_sec": 300,
+  "branch_patterns": ["main", "tasks/*", "train/*"],
+  "network_isolation": "required",
+  "path": "/usr/local/bin:/usr/bin:/bin",
+  "python": "/usr/bin/python3",
+  "cold_gzip_budget": 358400,
+  "shards": {"server": 4, "legatus": 10},
+  "suite_timeout_sec": {"legatus": 200},
+  "known_flaky": [],
+  "seed_on_first_start": true
+}

@@ -1234,7 +1234,7 @@ class StatusAndMigrationTests(McpEventsBase):
     self.assertIn(st, (401, 403))
 
   def test_v33_database_migrates_to_v34_and_keeps_its_rows(self):
-    self.assertEqual(SCHEMA_VERSION, 36)
+    self.assertEqual(SCHEMA_VERSION, 37)
     path = self.data_dir / 'v33.sqlite'
     schema = (ROOT / 'lyra_server' / 'schema.sql').read_text(encoding='utf-8')
     v33 = schema.split('-- MCP Events v34 begin')[0]
@@ -1249,7 +1249,7 @@ class StatusAndMigrationTests(McpEventsBase):
       conn.close()
     db = Database(path)
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '36')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '37')
       for table in ('mcp_event_subscriptions', 'mcp_event_outbox'):
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)))
       cols = {r[1] for r in db.conn.execute('PRAGMA table_info(mcp_event_subscriptions)')}

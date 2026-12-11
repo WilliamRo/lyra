@@ -77,22 +77,149 @@ function renderWorkerNames(workers) {
   return out;
 }
 
-// Visual summary + paginated chronological rail OR Gantt view. Preserves focus and scroll position.
+const ciTab = h('button', { type: 'button', id: 'th-ci-tab', class: 'tg-tab', role: 'tab',
+  'data-th-view': 'ci', 'aria-controls': 'th-ci', text: 'CI', hidden: true });
+const ciPane = h('section', { id: 'th-ci', class: 'th-ci', tabindex: '0', role: 'tabpanel',
+  'aria-labelledby': ciTab.id, hidden: true });
+$('th-view-bar').querySelector('[role="tablist"]').append(ciTab);
+$('th-list').after(ciPane);
+let historyCI;
+
+function resetHistoryCI() {
+  historyCI?.abort?.abort();
+  clearTimeout(historyCI?.timer);
+  historyCI = null;
+  clear(ciPane);
+  ciPane.hidden = true;
+}
+
+function prepareHistoryCI(task, fromChat) {
+  resetHistoryCI();
+  if (!isGuest()) historyCI = { task, selected: fromChat && !!task.ci };
+}
+
+function historyPane() {
+  return TH.view === 'ci' ? ciPane : $('th-list');
+}
+
+function historyCIKey() {
+  if (!historyCI || isGuest()) return null;
+  const summary = (historyTask() || historyCI.task).ci;
+  return summary ? summary.id + ':' + summary.updated_at : null;
+}
+
+async function readHistoryCI(key) {
+  const state = historyCI;
+  state.abort?.abort();
+  const ctl = new AbortController();
+  Object.assign(state, { key, abort: ctl, error: '' });
+  try {
+    const result = await api('GET', '/api/v1/ci/runs?task_id=' + state.task.id, undefined, {}, { signal: ctl.signal });
+    if (state !== historyCI || ctl.signal.aborted || !$('task-history-dialog').open) return;
+    state.result = result;
+    state.emptyKey = !result.latest.length && !result.runs.length ? key : null;
+  } catch (e) {
+    if (state !== historyCI || ctl.signal.aborted || !$('task-history-dialog').open) return;
+    state.error = e.status === 403 ? 'CI results are unavailable for this task.' : 'Could not load CI results.';
+  }
+  state.abort = null;
+  if (state.emptyKey) renderTaskHistory();
+  else if (TH.view === 'ci') renderHistoryCI();
+}
+
+const CI_TONE = { Passed: 'ok', Failed: 'bad', Error: 'bad', Flaky: 'warn', 'Timed out': 'warn' };
+function ciBadge(label) {
+  return h('span', { class: 'pill th-verdict-pill is-' + (CI_TONE[label] || 'muted'), text: label });
+}
+
+function renderCIRun(run) {
+  const [status] = ciStatus(run);
+  const { counts, checks = [] } = run;
+  const ms = run.finished_at != null && run.started_at != null ? (run.finished_at - run.started_at) * 1000 : null;
+  const duration = ms == null ? '' : MOD.timeline.formatDuration(ms / 1000);
+  const pairs = [
+    ['Branch', run.branch, true], ['Commit', run.commit_sha, true], ['Tree', run.tree_sha, true],
+    ['Base main', run.base_main_sha, true],
+    ['Tier 0', run.tier0_eligible == null ? '—' : run.tier0_eligible ? 'Eligible' : 'Ineligible'],
+    ['Cold gzip', run.cold_gzip_bytes == null ? '—' : run.cold_gzip_bytes.toLocaleString() + ' B'],
+    ['Audit findings', run.audit_findings ?? '—'],
+  ];
+  const pins = h('dl', { class: 'ci-pins' }, pairs.flatMap(([label, value, mono]) => [
+    h('dt', { text: label }), h('dd', {}, mono ? h('code', { text: value }) : String(value)),
+  ]));
+  const first = checks.find(c => (c.state === 'failed' || c.state === 'error') && c.excerpt);
+  return h('section', { class: 'ci-run' },
+    h('div', { class: 'ci-run-head' }, ciBadge(status),
+      h('span', { class: 'muted', text: counts.total ? counts.passed + '/' + counts.total + ' passed'
+        + (counts.failed ? ' · ' + counts.failed + ' failed' : '') : '' }),
+      h('span', { class: 'muted' }, duration, run.finished_at ? agoNode(run.finished_at, duration ? ' · Finished ' : 'Finished ') : null)),
+    pins,
+    checks.length ? h('div', { class: 'ci-checks' },
+      h('h3', { text: 'Checks' }),
+      h('ul', {}, checks.map(check => h('li', {},
+        h('span', { text: check.name }), ciBadge(ciStatus(check)[0]),
+        h('span', { class: 'muted tnum', text: check.duration_ms == null ? '—'
+          : check.duration_ms < 1000 ? check.duration_ms + ' ms' : MOD.timeline.formatDuration(check.duration_ms / 1000) }))))) : null,
+    first ? h('div', { class: 'ci-excerpt' },
+      h('h3', { text: first.name + ' · First failure' }), h('pre', { text: first.excerpt })) : null);
+}
+
+function renderHistoryCI() {
+  const state = historyCI;
+  const key = historyCIKey();
+  if (!key) return;
+  if (state.key !== key) readHistoryCI(key);
+  clearTimeout(state.timer);
+  const top = ciPane.scrollTop;
+  clear(ciPane);
+  ciPane.setAttribute('aria-busy', state.abort ? 'true' : 'false');
+  if (state.error) {
+    ciPane.append(h('p', { class: 'muted', role: 'status', text: state.error }));
+  }
+  if (!state.result) {
+    if (!state.error) ciPane.append(h('p', { class: 'muted', role: 'status', text: 'Loading CI results…' }));
+    return;
+  }
+  const { latest, runs } = state.result;
+  const reports = latest.length ? latest : runs.slice(0, 1);
+  const details = new Map(runs.map(run => [run.id, run]));
+  const latestIds = new Set(reports.map(run => run.id));
+  const earlier = runs.filter(run => !latestIds.has(run.id));
+  if (reports.length > 1) ciPane.append(h('h3', { text: 'Latest per branch' }));
+  ciPane.append(...reports.map(run => renderCIRun(details.get(run.id) || run)));
+  if (earlier.length) {
+    ciPane.append(h('h3', { text: 'Earlier runs' }), h('ul', { class: 'ci-earlier' },
+      earlier.map(run => h('li', {}, ciBadge(ciStatus(run)[0]), h('code', { text: run.commit_sha.slice(0, 7) }),
+        h('span', { text: run.branch }), agoNode(run.updated_at)))));
+  }
+  ciPane.scrollTop = top;
+  const next = Math.min(Infinity, ...[...reports, ...earlier].map(run => ciStatus(run)[1]).filter(ms => ms > 0));
+  if (Number.isFinite(next)) state.timer = setTimeout(() => {
+    if (TH.view === 'ci' && $('task-history-dialog').open) renderHistoryCI();
+  }, next + 1);
+}
+
+// Visual summary + paginated chronological rail, Gantt, or CI report.
 function renderTaskHistory() {
   const tl = MOD.timeline;
   const gm = MOD.gantt;                // ensureTaskGanttAssets() is the only loader and always sets it
   const dlg = $('task-history-dialog');
   const hasGantt = !!(TH.timeline && TH.timeline.gantt);
   const prevView = TH.view;
-  const nextView = hasGantt && gm ? gm.defaultViewMode(TH.timeline.gantt, TH.viewPref) : 'log';
+  const ciKey = historyCIKey();
+  const hasCI = !!ciKey && historyCI.emptyKey !== ciKey;
+  const isCI = hasCI && historyCI.selected;
+  const nextView = isCI ? 'ci' : hasGantt && gm ? gm.defaultViewMode(TH.timeline.gantt, TH.viewPref) : 'log';
   const isGantt = nextView === 'timeline';
   TH.view = nextView;
 
   dlg.classList.toggle('is-gantt', isGantt);
   const viewBar = $('th-view-bar');
   if (viewBar) {
-    viewBar.hidden = !(hasGantt && gm);
+    viewBar.hidden = !hasCI && !(hasGantt && gm);
+    ciTab.hidden = !hasCI;
     for (const tab of viewBar.querySelectorAll('[data-th-view]')) {
+      if (tab.dataset.thView === 'timeline') tab.hidden = !(hasGantt && gm);
       const sel = tab.dataset.thView === nextView;
       tab.setAttribute('aria-selected', sel ? 'true' : 'false');
     }
@@ -105,6 +232,7 @@ function renderTaskHistory() {
   const copyBtn = $('th-copy-m21');
   const box = $('th-list');
   const pagerBox = $('th-pager');
+  ciPane.hidden = !isCI;
 
   if (isGantt && gm && ganttHost) {
     if (sumBox) sumBox.hidden = true;
@@ -184,6 +312,12 @@ function renderTaskHistory() {
   $('th-title').textContent = 'Execution timeline';
   $('th-task').hidden = false;
   if (TH.title) $('th-task').textContent = TH.projectName ? `${TH.title} · ${TH.projectName}` : TH.title;
+  if (isCI) {
+    for (const node of [sumBox, originHost, box, pagerBox, copyBtn]) node.hidden = true;
+    $('th-status').textContent = '';
+    renderHistoryCI();
+    return;
+  }
   if (sumBox) sumBox.hidden = false;
   if (box) box.hidden = false;
 
@@ -326,13 +460,16 @@ function renderTaskHistory() {
   if (items.length) TH.loadedOnce = true;
 }
 
+function selectHistoryView(next) {
+  if (historyCI) historyCI.selected = next === 'ci';
+  if (next !== 'ci') TH.viewPref = next;
+  renderTaskHistory();
+}
+
 $('th-view-bar')?.addEventListener('click', (ev) => {
   const btn = ev.target && ev.target.closest ? ev.target.closest('[data-th-view]') : null;
   if (!btn) return;
-  const next = btn.dataset.thView;
-  if (next !== 'timeline' && next !== 'log') return;
-  TH.viewPref = next;
-  renderTaskHistory();
+  selectHistoryView(btn.dataset.thView);
 });
 
 $('th-download-svg')?.addEventListener('click', () => {
@@ -373,6 +510,7 @@ $('task-history-dialog').addEventListener('close', () => {
   clearTimeout(TH.timer);
   clearTimeout(TH.liveTimer);
   clearTimeout(TH.resizeTimer);
+  resetHistoryCI();
   $('task-history-dialog').classList.remove('is-gantt');
   const ganttHost = $('th-gantt');
   if (ganttHost) delete ganttHost.dataset.openSheetLane;
@@ -416,11 +554,11 @@ $('task-history-dialog').addEventListener('keydown', (ev) => {
   if (tabBtn) {
     if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
       ev.preventDefault();
-      const next = tabBtn.dataset.thView === 'timeline' ? 'log' : 'timeline';
-      TH.viewPref = next;
-      renderTaskHistory();
-      const sel = $('th-view-bar')?.querySelector(`[data-th-view="${next}"]`);
-      if (sel) sel.focus();
+      const tabs = [...$('th-view-bar').querySelectorAll('.tg-tab:not([hidden])')];
+      const step = ev.key === 'ArrowRight' ? 1 : -1;
+      const next = tabs[(tabs.indexOf(tabBtn) + step + tabs.length) % tabs.length];
+      selectHistoryView(next.dataset.thView);
+      next.focus();
       return;
     }
     if (ev.key === 'ArrowDown') {
@@ -429,7 +567,7 @@ $('task-history-dialog').addEventListener('keydown', (ev) => {
         const firstTarget = $('th-gantt')?.querySelector('.tg-bar, .tg-lane-btn') || $('th-gantt');
         if (firstTarget) firstTarget.focus();
       } else {
-        $('th-list').focus();
+        historyPane().focus();
       }
       return;
     }
@@ -446,12 +584,15 @@ $('task-history-dialog').addEventListener('keydown', (ev) => {
     }
     return;
   }
-  const list = $('th-list');
+  const list = historyPane();
   if (ev.target === list && ev.key === 'ArrowDown' && list.scrollHeight - list.scrollTop - list.clientHeight < 2) {
     ev.preventDefault();
     close.focus();
   } else if (ev.target === close && ev.key === 'ArrowUp') {
     ev.preventDefault();
     list.focus();
+  } else if (TH.view === 'ci' && ev.target === list && ev.key === 'ArrowUp' && list.scrollTop < 2) {
+    ev.preventDefault();
+    ciTab.focus();
   }
 });

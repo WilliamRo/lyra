@@ -21,6 +21,7 @@ from .config import is_loopback
 from .events import ApiError
 from .favorites import favorite_audience
 from .mcp import JsonRpcError, OAuthError
+from .ci import MAX_BODY_BYTES as CI_MAX_BODY_BYTES
 from .security import token_hash
 from .guest_stream import GuestStream
 from .guests import guest_person
@@ -923,6 +924,47 @@ def h_edit_task(ctx, tid):
 @route('POST', r'/api/v1/tasks/(\d+)/watchdog/dismiss', EITHER)
 def h_watchdog_dismiss(ctx, tid):
   return ctx.app.watchdog_dismiss(ctx.principal, ctx.is_admin, int(tid))
+
+
+@route('POST', r'/api/v1/ci/runs', PUBLIC)
+def h_ci_report(ctx):
+  # Public route, own auth: only an active CI reporter token. It is not a principal credential, so it opens no other route.
+  auth = ctx.h.headers.get('Authorization') or ''
+  body = ctx.body(CI_MAX_BODY_BYTES)
+  out = ctx.app.ci_report(auth[7:].strip() if auth.startswith('Bearer ') else '', body, ctx.client_ip())
+  ctx.h._json(200 if body.get('run_id') is not None else 201, out)
+  return None
+
+
+@route('GET', r'/api/v1/ci/runs', EITHER)
+def h_ci_runs(ctx):
+  q = ctx.query()
+  try:
+    task_id = int(q['task_id']) if q.get('task_id') not in (None, '') else None
+    limit = int(q['limit']) if q.get('limit') not in (None, '') else 20
+  except ValueError:
+    raise ApiError(422, 'bad_query', 'task_id and limit must be integers') from None
+  return ctx.app.ci_runs(ctx.principal, ctx.is_admin, task_id=task_id, branch=q.get('branch') or None, limit=limit)
+
+
+# The Owner or a sitting Consul (EITHER lets an agent bearer in; ci.py refuses every other agent). A CI reporter token is
+# not an agent credential, so it fails authentication here with 401.
+@route('POST', r'/api/v1/admin/ci/reporters', EITHER)
+def h_ci_reporter_create(ctx):
+  b = ctx.body()
+  out = ctx.app.ci_reporter_create(ctx.principal, ctx.is_admin, b.get('name'), b.get('project_id'))
+  ctx.h._json(201, out, extra={'Cache-Control': 'no-store'})
+  return None
+
+
+@route('GET', r'/api/v1/admin/ci/reporters', EITHER)
+def h_ci_reporters(ctx):
+  return ctx.app.ci_reporters(ctx.principal, ctx.is_admin)
+
+
+@route('POST', r'/api/v1/admin/ci/reporters/(\d+)/revoke', EITHER)
+def h_ci_reporter_revoke(ctx, rid):
+  return ctx.app.ci_reporter_revoke(ctx.principal, ctx.is_admin, int(rid))
 
 
 @route('GET', r'/api/v1/tasks/(\d+)/history', SHARED)

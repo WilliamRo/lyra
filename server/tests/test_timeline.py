@@ -1,10 +1,12 @@
 """Comprehensive backend tests for Task #183: Visual Execution Timeline & Phase 1 capture seams."""
 
+import copy
 import json
 from pathlib import Path
 import sqlite3
 import sys
 import threading
+import unittest
 
 TESTS_DIR = Path(__file__).resolve().parent
 ROOT = TESTS_DIR.parent
@@ -15,7 +17,7 @@ for _p in (str(ROOT), str(TESTS_DIR)):
 from lyra_server import backup, config  # noqa: E402
 from lyra_server.core import Lyra  # noqa: E402
 from lyra_server.db import Database, SCHEMA_VERSION  # noqa: E402
-from lyra_server.timeline import clear_gantt_cache, compute_gantt_timeline  # noqa: E402
+from lyra_server.timeline import PROVENANCE, clear_gantt_cache, compute_gantt_timeline  # noqa: E402
 from lyra_server.web import LyraHTTPServer  # noqa: E402
 from test_server import Clock, Client, PASSWORD, ServerCase, tmpdir  # noqa: E402
 
@@ -55,7 +57,7 @@ class TimelineTests(ServerCase):
     return proj, pm, dev, qa
 
   def test_v25_to_v26_migration_and_restart_idempotency(self):
-    self.assertEqual(SCHEMA_VERSION, 36)
+    self.assertEqual(SCHEMA_VERSION, 37)
     data_dir = Path(tmpdir())
     try:
       clock = Clock()
@@ -641,6 +643,9 @@ class TimelineTests(ServerCase):
       {'id': 17, 'sender_id': 3, 'recipient_id': None, 'body': 'Phone QA **PASS** verified', 'reply_to_id': 16, 'created_at': base + 5300},
       # Fallback delivered_at when no attempt row (for review pass).
       {'id': 18, 'sender_id': 1, 'recipient_id': None, 'body': 'Verdict: PASS looks clean', 'reply_to_id': 17, 'created_at': base + 5520},
+      # The release turn: Jobs claims at +11760, ships (the record below is written at +12000), replies at +11990.
+      {'id': 19, 'sender_id': 9, 'recipient_id': None, 'body': 'Deploy now', 'reply_to_id': None, 'created_at': base + 11700},
+      {'id': 20, 'sender_id': 2, 'recipient_id': None, 'body': 'Deployed the build and checked it', 'reply_to_id': 19, 'created_at': base + 11990},
     ]
     deliveries = [
       # Recovery ack: delivered_at=base+225 AFTER reply base+220; claimed_at=base+20!
@@ -654,6 +659,7 @@ class TimelineTests(ServerCase):
       {'id': 105, 'message_id': 16, 'recipient_id': 3, 'state': 'delivered', 'created_at': base + 5000, 'delivered_at': base + 5015},
       # No delivery_attempts row for (15, 1)? Wait (15, 1) had an attempt -> test fallback on another msg (18 -> 1? no, (15 -> 1) reaction, (16 -> 1) fallback delivered_at)
       {'id': 106, 'message_id': 17, 'recipient_id': 1, 'state': 'delivered', 'created_at': base + 5400, 'delivered_at': base + 5410},
+      {'id': 107, 'message_id': 19, 'recipient_id': 2, 'state': 'delivered', 'created_at': base + 11700, 'delivered_at': base + 11760},
     ]
     attempts = [
       {'id': 1, 'message_id': 10, 'recipient_id': 2, 'delivery_id': 100, 'claimed_at': base + 20, 'outcome': 'delivered', 'outcome_at': base + 225},
@@ -662,6 +668,7 @@ class TimelineTests(ServerCase):
       {'id': 4, 'message_id': 15, 'recipient_id': 1, 'delivery_id': 103, 'claimed_at': base + 350, 'outcome': 'delivered', 'outcome_at': base + 351},
       {'id': 5, 'message_id': 16, 'recipient_id': 2, 'delivery_id': 104, 'claimed_at': base + 5010, 'outcome': 'delivered', 'outcome_at': base + 5011},
       {'id': 6, 'message_id': 16, 'recipient_id': 3, 'delivery_id': 105, 'claimed_at': base + 5015, 'outcome': 'delivered', 'outcome_at': base + 5016},
+      {'id': 7, 'message_id': 19, 'recipient_id': 2, 'delivery_id': 107, 'claimed_at': base + 11760, 'outcome': 'delivered', 'outcome_at': base + 11761},
     ]
     progress = [
       {'message_id': 16, 'recipient_id': 2, 'phase': 'done', 'updated_at': base + 5180},
@@ -701,9 +708,9 @@ class TimelineTests(ServerCase):
     self.assertEqual(jobs_lane['spans'][1]['end'], base + 5180)
     # Idle folds capture the >60m gap between 550 and 5000 (and 5520 to 12000)!
     self.assertGreaterEqual(len(g['window']['folds']), 2)
-    # KPIs use real time despite folds (Open to live == 12000), using Gantt v2 model!
-    self.assertEqual(g['schema_version'], 2)
-    self.assertEqual(g['view']['preset'], 'coding')
+    # KPIs use real time despite folds (Open to live == 12000, the time of the last release record).
+    self.assertEqual(g['schema_version'], 3)
+    self.assertEqual(g['view']['preset'], 'software')       # a release record is a software fact
     self.assertEqual(g['window']['fold_min_sec'], 3600)
     kmap = {k['key']: k for k in g['kpis']}
     self.assertEqual(kmap['open_to_live']['value_sec'], 12000)
@@ -713,17 +720,21 @@ class TimelineTests(ServerCase):
     self.assertEqual(kmap['creation_work']['label'], 'Build time')
     self.assertGreater(kmap['creation_work']['value_sec'], 0)
     self.assertIn('turn', kmap['creation_work']['sub'])
-    self.assertIn('Deploy', kmap['gate_to_live']['sub'])
-    self.assertIn('v1.4.0', kmap['gate_to_live']['sub'])
+    # Deploy time is Jobs' own turn up to the release record (+11760 to +12000), nothing else.
+    self.assertEqual(kmap['gate_to_live']['value_sec'], 240)
+    self.assertEqual(kmap['gate_to_live']['sub'], 'Deploy by Jobs · 1 release')
     self.assertNotIn('No holds', json.dumps(g))
-    # Live pill includes tag!
     live_m = next(m for m in g['markers'] if m['kind'] == 'live')
-    self.assertEqual(live_m['text'], 'Live · v1.4.0')
-    # Check QA lane has server/phone/progress done + inferred PASS chip on review/QA!
-    qa_lanes = [ln for ln in g['lanes'] if ln['stage'] == 'qa']
-    self.assertTrue(len(qa_lanes) >= 1)
-    qa_spans = [sp for ln in qa_lanes for sp in ln['spans']]
-    self.assertTrue(any(sp['verdict'] == 'passed' and sp['inferred'] for sp in qa_spans))
+    self.assertEqual(live_m['text'], 'Shipped · v1.4.0')
+    self.assertNotIn('Release gate', {m['text'] for m in g['markers']})
+    release_lane = next(ln for ln in g['lanes'] if ln['stage'] == 'release')
+    self.assertEqual([p['id'] for p in release_lane['people']], [2])
+    self.assertEqual([(sp['label'], sp['source'], sp['ref']) for sp in release_lane['spans']], [('Shipped', 'record', 'v1.4.0')])
+    # Every bar says where it comes from, in the closed vocabulary.
+    self.assertTrue(all(sp['source'] in PROVENANCE for ln in g['lanes'] for sp in ln['spans']))
+    # The pm's own reply opens with a declared verdict: an inferred, dashed Approved on the review lane.
+    review_spans = [sp for ln in g['lanes'] if ln['stage'] == 'review' for sp in ln['spans']]
+    self.assertTrue(any(sp['verdict'] == 'approved' and sp['inferred'] and sp['source'] == 'text' for sp in review_spans))
     # Reaction-only delivery 103 (msg 15 -> pm=1): Wait! Delivery 106 (msg 17 -> pm=1) replied with msg 18 -> PASS;
     # Msg 15 ended at reaction (base+550), NOT outcome_at (base+351)! Let's verify a span ended at 550:
     all_spans = [sp for ln in g['lanes'] for sp in ln['spans']]
@@ -787,27 +798,27 @@ class TimelineTests(ServerCase):
     })
 
     ot = self.api(o, 'GET', f'tasks/{tid}/timeline')
-    self.assertEqual(ot['gantt']['schema_version'], 2)
+    self.assertEqual(ot['gantt']['schema_version'], 3)
     okpis = {k['key']: k for k in ot['gantt']['kpis']}
     self.assertIn('review_time', okpis)  # owner sees the internal hold!
-    self.assertIn('1 hold', okpis['review_time']['sub'])
-    self.assertEqual(next(m['text'] for m in ot['gantt']['markers'] if m['kind'] == 'live'), 'Live · rel-secret-194')
-    self.assertEqual(okpis['gate_to_live'].get('rel_ref'), 'rel-secret-194')
+    self.assertIn('1 change request', okpis['review_time']['sub'])
+    self.assertEqual(next(m['text'] for m in ot['gantt']['markers'] if m['kind'] == 'live'), 'Shipped · rel-secret-194')
+    self.assertEqual(ot['gantt']['view']['template'], 'software')
 
     # Agent sees task-chat bars & release tag, but NOT human_dm origin.
     at = self.api(dev, 'GET', f'tasks/{tid}/timeline')
     self.assertIsNone(at['origin'])
-    self.assertEqual(next(m['text'] for m in at['gantt']['markers'] if m['kind'] == 'live'), 'Live · rel-secret-194')
+    self.assertEqual(next(m['text'] for m in at['gantt']['markers'] if m['kind'] == 'live'), 'Shipped · rel-secret-194')
 
     # Guest sees hybrid bars from admitted task chat ONLY, ZERO internal holds, ZERO release tag/SHA!
     gt = self.api(guest, 'GET', f'tasks/{tid}/timeline')
     self.assertEqual(gt['gantt']['data_source'], 'hybrid')
-    self.assertEqual(gt['gantt']['schema_version'], 2)
+    self.assertEqual(gt['gantt']['schema_version'], 3)
     gkpis = {k['key']: k for k in gt['gantt']['kpis']}
     self.assertNotIn('hold_to_pass', gkpis)
     self.assertNotIn('review_time', gkpis)
-    self.assertIsNone(gkpis['gate_to_live'].get('rel_ref'))
-    self.assertEqual(next(m['text'] for m in gt['gantt']['markers'] if m['kind'] == 'live'), 'Live')
+    self.assertEqual(next(m['text'] for m in gt['gantt']['markers'] if m['kind'] == 'live'), 'Shipped')
+    self.assertTrue(all(sp['ref'] is None for ln in gt['gantt']['lanes'] for sp in ln['spans']), 'a guest gets no reference of any kind')
     gt_dump = json.dumps(gt['gantt'])
     self.assertNotIn('rel-secret-194', gt_dump)
     self.assertNotIn('deadbeef', gt_dump)
@@ -816,14 +827,14 @@ class TimelineTests(ServerCase):
       for p in ln['people']:
         self.assertTrue(set(p.keys()) <= {'id', 'display_name', 'handle', 'kind', 'avatar'})
 
-  def test_gantt_v2_multi_domain_presets_and_adaptive_folds(self):
+  def test_gantt_v3_the_template_comes_from_facts_and_folds_stay_adaptive(self):
     b = 1700000000.0
     principals = {
       1: {'id': 1, 'kind': 'human', 'display_name': 'Owner', 'handle': 'owner'},
       2: {'id': 2, 'kind': 'agent', 'display_name': 'Worker', 'handle': 'worker'},
     }
 
-    def run_case(title, project_name, duration_sec, turns, stage='build'):
+    def run_case(title, project_name, duration_sec, turns, stage='build', extra=(), status='done'):
       msgs = [{'id': 1, 'sender_id': 1, 'created_at': b, 'body': title, 'reply_to_id': None}]
       delivs = []
       entries = []
@@ -839,27 +850,28 @@ class TimelineTests(ServerCase):
         delivs.append({'id': did, 'message_id': req_id, 'recipient_id': 2, 'created_at': b + t0, 'claimed_at': b + t0 + 10, 'delivered_at': b + t0 + 15})
         did += 1
         entries.append({
-          'id': eid, 'task_id': 1, 'kind': 'comment', 'stage': stage, 'verdict': None,
-          'summary': f'Update {eid}', 'created_at': b + t1, 'actor_principal_id': 2, 'source_message_id': rep_id,
+          'id': eid, 'task_id': 1, 'kind': 'milestone', 'stage': stage, 'verdict': None, 'summary': f'Update {eid}',
+          'created_at': b + t1, 'actor': principals[2], 'workers': [principals[2]], 'source_message_id': rep_id,
         })
         eid += 1
       end_ts = b + duration_sec
+      entries.extend(extra)
       return compute_gantt_timeline(
         task={
           'id': 1, 'project_id': 1, 'project_name': project_name, 'title': title,
-          'status': 'done', 'created_at': b, 'completed_at': end_ts, 'updated_at': end_ts,
+          'status': status, 'created_at': b, 'completed_at': end_ts if status == 'done' else None, 'updated_at': end_ts,
           'created_by_principal_id': 1,
         },
         origin=msgs[0], entries=entries, metrics=[], now=end_ts,
         messages=msgs, deliveries=delivs, principals=principals,
       )
 
-    # 1. Writing preset (4 days -> 10800s threshold): 2h gap does NOT fold; 14400s+ tail folds.
+    # 1. A general task (4 days -> 10800s threshold): 2h gap does NOT fold; the long tail folds. Three plain lanes.
     g_w1 = run_case('Write research paper draft', 'Papers', 4 * 86400, [(0, 300), (7500, 7800), (4 * 86400 - 300, 4 * 86400)])
-    self.assertEqual(g_w1['schema_version'], 2)
-    self.assertEqual(g_w1['view']['preset'], 'writing')
-    self.assertEqual(g_w1['view']['stage_labels']['build'], 'Draft')
-    self.assertEqual(g_w1['view']['stage_labels']['review'], 'Peer review')
+    self.assertEqual(g_w1['schema_version'], 3)
+    self.assertEqual(g_w1['view']['template'], 'general')
+    self.assertEqual(g_w1['view']['stage_labels']['build'], 'Work')
+    self.assertEqual(g_w1['view']['stage_labels']['review'], 'Review')
     self.assertEqual(g_w1['window']['fold_min_sec'], 10800)
     self.assertEqual(len(g_w1['window']['folds']), 1)
     self.assertEqual(g_w1['status_badge'], {'tone': 'done', 'text': 'Done'})
@@ -867,53 +879,50 @@ class TimelineTests(ServerCase):
     wk1 = {k['key']: k for k in g_w1['kpis']}
     self.assertIn('open_to_done', wk1)
     self.assertNotIn('gate_to_live', wk1)
-    self.assertEqual(wk1['creation_work']['label'], 'Draft time')
-    self.assertEqual(g_w1['lanes'][0]['label'], 'Draft')
+    self.assertEqual(wk1['creation_work']['label'], 'Work time')
+    self.assertEqual(g_w1['lanes'][0]['label'], 'Work')
     dump_w1 = json.dumps(g_w1)
-    self.assertNotIn('Shipped', dump_w1)
-    self.assertNotIn('No holds', dump_w1)
-    self.assertNotIn('No gate recorded', dump_w1)
+    for banned in ('Shipped', 'No holds', 'No gate recorded', 'Release gate', 'Gate', 'Deploy'):
+      self.assertNotIn(banned, dump_w1)
 
-    # Writing preset boundary check: 7200s (< 10800) does NOT fold, 14400s (>= 10800) DOES fold.
+    # Boundary: 7200s (< 10800) does NOT fold, 14400s (>= 10800) DOES fold.
     g_w2 = run_case('Write research paper draft', 'Papers', 4 * 86400, [(0, 300), (7500, 7800), (22200, 22500)])
     self.assertEqual(g_w2['window']['fold_min_sec'], 10800)
     self.assertFalse(any(f['start'] < b + 7500 for f in g_w2['window']['folds']))
     self.assertTrue(any(abs(f['start'] - (b + 7800)) < 5 and abs(f['end'] - (b + 22200)) < 5 for f in g_w2['window']['folds']))
 
-    # 2. Slides preset
-    g_sl = run_case('Build HPT lecture slides', 'Teaching', 3600, [(0, 300)])
-    self.assertEqual(g_sl['view']['preset'], 'slides')
-    sl_k = {k['key']: k for k in g_sl['kpis']}
-    self.assertEqual(sl_k['creation_work']['label'], 'Authoring time')
-    self.assertEqual(g_sl['status_badge'], {'tone': 'done', 'text': 'Done'})
+    # Words never decide: software-sounding and domain-sounding titles stay general without a software fact.
+    for title in ('Build HPT lecture slides', 'Fix server bug in the Legatus connector', 'Server outage runbook', 'Deep research survey',
+                  'Coordinate team trip'):
+      g = run_case(title, 'Anything', 3600, [(0, 300)])
+      self.assertEqual(g['view']['template'], 'general', title)
+      self.assertEqual({k['key']: k for k in g['kpis']}['creation_work']['label'], 'Work time', title)
+      self.assertEqual(g['status_badge'], {'tone': 'done', 'text': 'Done'}, title)
 
-    # 3. Study preset (> 7d -> 43200s threshold): 6h gap (21600s) must NOT fold.
-    g_st = run_case('Deep research survey', 'Knowledge', 10 * 86400, [(0, 300), (21900, 22200), (10 * 86400 - 300, 10 * 86400)])
-    self.assertEqual(g_st['view']['preset'], 'study')
-    self.assertEqual(g_st['window']['fold_min_sec'], 43200)
-    self.assertEqual(len(g_st['window']['folds']), 1)
-    self.assertGreaterEqual(g_st['window']['folds'][0]['start'], b + 22200 - 1)
-    st_k = {k['key']: k for k in g_st['kpis']}
-    self.assertEqual(st_k['creation_work']['label'], 'Research time')
-
-    # 4. Ops preset
-    g_ops = run_case('Server outage runbook', 'Infra', 3600, [(0, 300)])
-    self.assertEqual(g_ops['view']['preset'], 'ops')
-    self.assertEqual({k['key']: k for k in g_ops['kpis']}['creation_work']['label'], 'Execution time')
-
-    # A bare release or QA stage must not turn a manuscript into a shipped coding task (John, 7818da68).
+    # A bare release or test stage posted by hand is not a software fact and never a shipment.
     for bare_stage in ('release', 'qa'):
       g_bare = run_case('Write manuscript', 'Papers', 3600, [(0, 300)], stage=bare_stage)
-      self.assertEqual(g_bare['view']['preset'], 'writing', bare_stage)
+      self.assertEqual(g_bare['view']['template'], 'general', bare_stage)
       self.assertEqual(g_bare['status_badge'], {'tone': 'done', 'text': 'Done'}, bare_stage)
       dump_bare = json.dumps(g_bare)
-      self.assertNotIn('Shipped', dump_bare)
-      self.assertNotIn('Release gate', dump_bare)
-      self.assertNotIn('Live', dump_bare)
+      for banned in ('Shipped', 'Release gate', 'Live', 'Release', 'Test'):
+        self.assertNotIn(banned, dump_bare, bare_stage)
       self.assertNotIn('gate_to_live', {k['key'] for k in g_bare['kpis']})
-    g_code = run_case('Fix server bug', 'Backend', 3600, [(0, 300)], stage='release')
-    self.assertEqual(g_code['view']['preset'], 'coding')
-    self.assertIn('Release gate', {m['text'] for m in g_code['markers']})
+      if bare_stage == 'release':      # a hand-posted release stage names no bar; the turn is a neutral update
+        self.assertEqual(g_bare['lanes'], [])
+        self.assertEqual(g_bare['coordination']['count'], 1)
+
+    # A commit reference is a software fact: the Plan / Build / Review / Test / Release labels, still not shipped.
+    g_code = run_case('Fix server bug', 'Backend', 3600, [(0, 300)], extra=[{
+      'id': 90, 'kind': 'note', 'stage': 'build', 'verdict': None, 'summary': 'Pushed', 'created_at': b + 310,
+      'actor': principals[2], 'workers': [principals[2]], 'artifact_refs': {'commit': 'abc1234'}}])
+    self.assertEqual(g_code['view']['template'], 'software')
+    self.assertEqual(g_code['view']['stage_labels'], {'spec': 'Plan', 'build': 'Build', 'review': 'Review', 'qa': 'Test',
+                                                       'release': 'Release', 'blocked': 'Blocked', 'other': 'Other'})
+    self.assertEqual(g_code['lanes'][0]['label'], 'Build')
+    self.assertEqual(g_code['status_badge'], {'tone': 'done', 'text': 'Done'})
+    self.assertNotIn('Release gate', {m['text'] for m in g_code['markers']})
+    self.assertFalse(g_code['view']['has_release'])
 
     # Idle time is clamped to the headline span: a message days after completion adds no idle to 'Open to done'.
     g_tail = run_case('Coordinate team trip', 'General', 3600, [(0, 300), (3 * 86400, 3 * 86400 + 300)])
@@ -922,24 +931,29 @@ class TimelineTests(ServerCase):
     self.assertEqual(tail_k['open_to_done']['value_sec'], 3600)
     self.assertLessEqual(tail_k['open_to_done']['idle_sec'], tail_k['open_to_done']['value_sec'])
 
-    # 5. Generic preset
-    g_gen = run_case('Coordinate team trip', 'General', 3600, [(0, 300)])
-    self.assertEqual(g_gen['view']['preset'], 'generic')
-    self.assertEqual({k['key']: k for k in g_gen['kpis']}['creation_work']['label'], 'Work time')
-
-  def test_gantt_v2_domain_cue_beats_a_bare_qa_stage(self):
+  def test_gantt_v3_release_records_and_templates_are_decided_by_facts(self):
     from lyra_server import timeline as T
-    ms = T._detect_timeline_view
-    # A manuscript that has a QA/check step stays a writing timeline (review of a9451e75, P2).
-    self.assertEqual(ms({'title': 'Write manuscript'}, [{'stage': 'qa'}], [], False), 'writing')
-    self.assertEqual(ms({'title': 'Build HPT lecture slides'}, [{'stage': 'release'}], [], False), 'slides')
-    # Hard shipping evidence still means coding, whatever the words say.
-    self.assertEqual(ms({'title': 'Write manuscript'}, [{'artifact_refs': {'commit': 'abc1234'}}], [], False), 'coding')
-    self.assertEqual(ms({'title': 'Write manuscript'}, [{'verdict': 'shipped'}], [], False), 'coding')
-    self.assertEqual(ms({'title': 'Write manuscript'}, [], [], True), 'coding')
-    # No domain words: a QA or release stage is a weak coding hint, otherwise generic.
-    self.assertEqual(ms({'title': 'Coordinate team trip'}, [{'stage': 'qa'}], [], False), 'coding')
-    self.assertEqual(ms({'title': 'Coordinate team trip'}, [], [], False), 'generic')
+    record = {'kind': 'milestone', 'stage': 'release', 'verdict': 'shipped', 'artifact_refs': {'tag': 'live-1', 'commit': 'abc1234'}}
+    self.assertTrue(T._is_release_record(record))
+    self.assertTrue(T._is_release_record({**record, 'verdict': 'rolled_back'}))
+    self.assertTrue(T._is_release_record({**record, 'artifact_refs': {'commit': 'abc1234'}}))
+    # The row a status save to done writes (stage release, verdict shipped) is a status row, not a release.
+    self.assertFalse(T._is_release_record({'kind': 'status_change', 'stage': 'release', 'verdict': 'shipped', 'artifact_refs': None}))
+    self.assertFalse(T._is_release_record({**record, 'kind': 'status_change'}))
+    # Written by hand without a tag or a commit: not a record for a viewer who can see references ...
+    self.assertFalse(T._is_release_record({**record, 'artifact_refs': None}))
+    self.assertFalse(T._is_release_record({**record, 'artifact_refs': {'attachment_ids': [3]}}))
+    # ... but a guest's entries have their references removed, so for them the milestone itself has to do.
+    self.assertTrue(T._is_release_record({**record, 'artifact_refs': None}, need_ref=False))
+    self.assertFalse(T._is_release_record({**record, 'verdict': 'passed'}))
+    self.assertFalse(T._is_release_record({**record, 'stage': 'qa'}))
+    # The template: facts only.
+    self.assertEqual(T._fact_template([], []), 'general')
+    self.assertEqual(T._fact_template([{'kind': 'note', 'artifact_refs': {'attachment_ids': [1]}}], []), 'general')
+    self.assertEqual(T._fact_template([{'kind': 'note', 'artifact_refs': {'branch': 'tasks/1-x'}}], []), 'software')
+    self.assertEqual(T._fact_template([{'kind': 'note', 'artifact_refs': {'tag': 'v1'}}], []), 'software')
+    self.assertEqual(T._fact_template([record], []), 'software')
+    self.assertEqual(T._fact_template([], [{'id': 1, 'state': 'passed'}]), 'software')
 
   def test_gantt_v2_worker_metadata_cache_invalidation_and_guest_redaction(self):
     clear_gantt_cache()
@@ -1033,3 +1047,502 @@ class TimelineTests(ServerCase):
     for ln in gt['gantt']['lanes']:
       for p in ln['people']:
         self.assertTrue(set(p.keys()) <= {'id', 'display_name', 'handle', 'kind', 'avatar'})
+
+
+# --- Task #263 Batch A: facts decide, prose never makes a release -------------------------------------------------------
+
+H = 3600.0
+B263 = 1796900000.0
+
+
+def _person(pid, handle, name=None, kind='agent', role=None):
+  return {'id': pid, 'kind': kind, 'handle': handle, 'display_name': name or handle.title(), 'avatar': None, 'status': 'admitted',
+          'role': role}
+
+
+# A Task #262-shaped history: a planning turn that talks about deploy/release.py and a release gate, builds that talk about a
+# Tier 1 backup before deploy, a code review that mentions the backup, QA, Newton running the two real releases, and the PM
+# coordinating and closing. (hours from the start: trigger, claim, reply)
+P263 = {i: _person(i, h, n, k, r) for i, h, n, k, r in (
+  (9, 'owner', 'Owner', 'owner', None), (2, 'gem', 'Gem', 'agent', 'consul'), (20, 'daniela', None, 'agent', None),
+  (30, 'dennis', None, 'agent', None), (31, 'elon', None, 'agent', None), (32, 'tesla', None, 'agent', None),
+  (40, 'newton', None, 'agent', None))}
+TURNS263 = [
+  (10, 9, 2, 11, 'Assigned the work to Daniela and moved the task to planning.', 0.00, 0.01, 0.10),
+  (12, 2, 20, 13, 'Plan for batches A to C. Release goes through deploy/release.py with a release gate after each batch; '
+                  'Tier 1 changes need a database backup first.', 0.10, 0.11, 1.40),
+  (14, 20, 30, 15, 'Batch A built and pushed. Tier 1: take the database backup before deploy, then run the full E2E.', 1.40, 1.42, 4.00),
+  (16, 30, 31, 17, 'Code review done. Reminder: backup before deploy.', 4.00, 4.02, 5.00),
+  (18, 31, 32, 19, 'Tests are green on the exact tip, ready for the release gate.', 5.00, 5.02, 6.00),
+  (20, 32, 40, 21, 'Deployed live-20261211-262-1 and verified the health check.', 6.00, 6.02, 6.30),
+  (22, 40, 30, 23, 'Batch B built and pushed. Deploy needs no backup, repo only.', 6.30, 6.32, 9.00),
+  (24, 30, 31, 25, 'Ready to deploy.', 9.00, 9.02, 9.60),
+  (26, 31, 32, 27, 'Ready for the release gate.', 9.60, 9.62, 10.20),
+  (28, 32, 40, 29, 'Deployed live-20261211-262-2 after the backup; E2E green.', 10.20, 10.22, 10.55),
+  (30, 40, 2, 31, 'Batch A2 is live. Approved, closing out the stage. Deployed everything through live-20261211-262-4.', 10.55, 10.57, 12.30),
+]
+
+
+def history_262(done=False, closeout_row=False):
+  messages = [{'id': 10, 'sender_id': 9, 'recipient_id': None, 'body': 'Please plan push-triggered fast CI.', 'reply_to_id': None,
+               'created_at': B263}]
+  deliveries, attempts = [], []
+  did = 100
+  for trig, sender, rcpt, rid, text, t_trig, t_claim, t_reply in TURNS263:
+    if trig != 10:
+      messages.append({'id': trig, 'sender_id': sender, 'recipient_id': None, 'body': 'handoff', 'reply_to_id': None,
+                       'created_at': B263 + t_trig * H})
+    messages.append({'id': rid, 'sender_id': rcpt, 'recipient_id': None, 'body': text, 'reply_to_id': trig, 'created_at': B263 + t_reply * H})
+    deliveries.append({'id': did, 'message_id': trig, 'recipient_id': rcpt, 'state': 'delivered', 'created_at': B263 + t_trig * H,
+                       'delivered_at': B263 + t_claim * H})
+    attempts.append({'id': did, 'message_id': trig, 'recipient_id': rcpt, 'delivery_id': did, 'claimed_at': B263 + t_claim * H,
+                     'outcome': 'delivered', 'outcome_at': B263 + t_claim * H})
+    did += 1
+  entries = []
+
+  def row(i, kind, status, stage, verdict, t, actor, workers=None, src=None, refs=None, inferred=False, posted=True):
+    # The shape the history read returns: a card move is kind 'status' like a posted status line, but posted is False and the
+    # save has stored the stage it inferred (so stage_inferred is False too).
+    entries.append({'id': i, 'kind': kind, 'status': status, 'stage': stage, 'verdict': verdict, 'created_at': B263 + t * H,
+                    'source_message_id': src, 'actor': P263[actor], 'workers': [P263[w] for w in (workers or [actor])],
+                    'artifact_refs': refs, 'stage_inferred': inferred, 'posted': posted, 'summary': ''})
+  row(1, 'created', 'planning', 'kickoff', None, 0.0, 2, posted=False)                # the PM created the task
+  row(2, 'status', 'planning', 'spec', None, 0.1, 2, [2], posted=False)               # the PM's card moves
+  row(3, 'status', 'in_progress', 'build', None, 1.4, 2, [2], posted=False)
+  row(4, 'milestone', 'in_review', 'review', 'approved', 4.5, 31, [31], src=17)      # explicit rows the workers posted
+  row(5, 'milestone', 'in_review', 'qa', 'passed', 5.5, 32, [32], src=19)
+  row(6, 'milestone', 'in_progress', 'release', 'shipped', 6.25, 40, [40], refs={'tag': 'live-20261211-262-1', 'commit': 'a1b2c3d4e5f6'})
+  row(7, 'milestone', 'in_progress', 'release', 'shipped', 10.5, 40, [40], refs={'tag': 'live-20261211-262-2', 'commit': 'b2c3d4e5f6a1'})
+  task = {'id': 262, 'project_id': 1, 'title': 'Push-triggered zero-token fast CI', 'status': 'in_progress', 'created_at': B263,
+          'completed_at': None, 'updated_at': B263 + 12.3 * H}
+  if done:
+    task.update(status='done', completed_at=B263 + 12.35 * H, updated_at=B263 + 12.35 * H)
+    row(8, 'status', 'done', 'release', 'shipped', 12.35, 2, [2], posted=False)     # the closeout a status save writes
+  elif closeout_row:
+    row(8, 'status', 'in_progress', 'release', 'shipped', 12.35, 2, [2], posted=False)
+  return task, entries, messages, deliveries, attempts
+
+
+class Task263TimelineFactTests(unittest.TestCase):
+  def gantt(self, **over):
+    task, entries, messages, deliveries, attempts = history_262(**{k: over.pop(k) for k in ('done', 'closeout_row') if k in over})
+    before = copy.deepcopy(entries)
+    g = compute_gantt_timeline(task, None, entries, {}, B263 + 12.4 * H, messages=messages, deliveries=deliveries, attempts=attempts,
+                               principals=P263, coordinator_ids=over.pop('coordinator_ids', {2, 9}), **over)
+    self.assertEqual(entries, before, 'computing the timeline must not write to the entries it was given')
+    return g
+
+  def people(self, lane):
+    return [p['handle'] for p in lane['people']]
+
+  def test_task_262_only_newton_is_in_release_and_deploy_by_and_the_task_is_not_shipped(self):
+    g = self.gantt()
+    lanes = {ln['stage']: ln for ln in g['lanes']}
+    self.assertEqual(g['view']['template'], 'software')
+    self.assertEqual([ln['label'] for ln in g['lanes']], ['Plan', 'Build', 'Review', 'Test', 'Release'])
+    self.assertEqual(self.people(lanes['release']), ['newton'])
+    self.assertEqual([(sp['label'], sp['verdict'], sp['source']) for sp in lanes['release']['spans']],
+                     [('Shipped', 'shipped', 'record')] * 2)
+    self.assertEqual([sp['ref'] for sp in lanes['release']['spans']], ['live-20261211-262-1', 'live-20261211-262-2'])
+    # Planning, building, review and test talk about deploy and the release gate: none of it makes a release bar.
+    self.assertEqual(self.people(lanes['spec']), ['daniela', 'owner'])          # the Owner's messages are dots on the first lane
+    self.assertEqual(self.people(lanes['build']), ['dennis'])
+    self.assertEqual(self.people(lanes['review']), ['elon'])
+    self.assertEqual(self.people(lanes['qa']), ['tesla'])
+    kpis = {k['key']: k for k in g['kpis']}
+    self.assertEqual(kpis['gate_to_live']['sub'], 'Deploy by Newton · 2 releases')
+    # Deploy time: Newton's own turns up to each release record: (6.25 - 6.02) h + (10.5 - 10.22) h = 30 m 36 s.
+    self.assertEqual(kpis['gate_to_live']['value_sec'], round((6.25 - 6.02) * H) + round((10.5 - 10.22) * H))
+    self.assertEqual(g['status_badge'], {'tone': 'active', 'text': 'In progress · 2 shipped'})
+    self.assertIn('open_to_now', kpis)
+    self.assertNotIn('open_to_live', kpis)
+    texts = [m['text'] for m in g['markers']]
+    self.assertNotIn('Release gate', texts)
+    self.assertEqual([m['text'] for m in g['markers'] if m['kind'] == 'live'],
+                     ['Shipped · live-20261211-262-1', 'Shipped · live-20261211-262-2'])
+    self.assertEqual(g['markers'][-1]['kind'], 'now')
+    self.assertTrue(g['view']['has_release'])
+    self.assertTrue(all(sp['source'] in PROVENANCE for ln in g['lanes'] for sp in ln['spans']))
+    # No internal vocabulary anywhere in the payload.
+    dump = json.dumps(g)
+    for banned in ('Gate', 'Go-ahead', 'QA Pass', 'QA Hold', 'Server QA', 'Phone QA', 'Browser QA', 'Kickoff', 'CR v2', 'Deploy ·'):
+      self.assertNotIn(banned, dump)
+
+  def test_task_262_the_pm_is_coordination_and_never_touches_a_duration(self):
+    g = self.gantt()
+    co = g['coordination']
+    self.assertEqual([p['handle'] for p in co['people']], ['gem'])
+    self.assertEqual((co['count'], [sp['label'] for sp in co['spans']]), (2, ['Update', 'Update']))
+    for ln in g['lanes']:
+      self.assertNotIn('gem', self.people(ln))
+      self.assertTrue(all(sp['actor_id'] != 2 for sp in ln['spans']))
+    # Without the coordinator list the same history has no coordination block and puts the PM on a lane (old callers).
+    plain = self.gantt(coordinator_ids=())
+    self.assertNotIn('coordination', plain)
+    # Build time is the builders' own: 2.58 h + 2.68 h, whatever the PM wrote.
+    self.assertEqual({k['key']: k for k in g['kpis']}['creation_work']['value_sec'], round((4.0 - 1.42) * H) + round((9.0 - 6.32) * H))
+
+  def test_task_262_once_done_it_is_shipped_and_an_inferred_closeout_row_alone_is_not(self):
+    g = self.gantt(done=True)
+    self.assertEqual(g['status_badge'], {'tone': 'live', 'text': 'Shipped'})
+    kpis = {k['key']: k for k in g['kpis']}
+    self.assertEqual(kpis['open_to_live']['value_sec'], round(10.5 * H))           # to the last release record
+    self.assertEqual(g['markers'][-1]['kind'], 'done')
+    # An in-progress task whose only "shipped" row is a status save's closeout is not shipped.
+    inferred = self.gantt(closeout_row=True)
+    self.assertEqual(inferred['status_badge'], {'tone': 'active', 'text': 'In progress · 2 shipped'})   # the two real records only
+    task, entries, messages, deliveries, attempts = history_262()
+    only_closeout = [e for e in entries if e['kind'] != 'milestone' or e['stage'] != 'release'] + [
+      {'id': 99, 'kind': 'status', 'posted': False, 'status': 'done', 'stage': 'release', 'verdict': 'shipped', 'created_at': B263 + 12.35 * H,
+       'actor': P263[2], 'workers': [P263[2]], 'artifact_refs': None}]
+    done_task = {**task, 'status': 'done', 'completed_at': B263 + 12.35 * H}
+    g2 = compute_gantt_timeline(done_task, None, only_closeout, {}, B263 + 12.4 * H, messages=messages, deliveries=deliveries,
+                                attempts=attempts, principals=P263, coordinator_ids={2, 9})
+    self.assertEqual(g2['status_badge'], {'tone': 'done', 'text': 'Done'})
+    self.assertNotIn('release', [ln['stage'] for ln in g2['lanes']])
+    self.assertNotIn('gate_to_live', {k['key'] for k in g2['kpis']})
+    self.assertFalse(g2['view']['has_release'])
+
+  def test_coordinators_are_hands_on_for_build_rework_and_test_rows_and_for_verdictless_plan_or_review_rows(self):
+    task, entries, messages, deliveries, attempts = history_262()
+    # The PM approves the plan with a posted row (a decision: coordination) ...
+    approval = {'id': 50, 'kind': 'milestone', 'status': 'planning', 'stage': 'spec', 'verdict': 'approved', 'created_at': B263 + 1.3 * H,
+                'source_message_id': None, 'actor': P263[2], 'workers': [P263[2]], 'artifact_refs': None}
+    def lanes_of(extra):
+      g = compute_gantt_timeline(task, None, entries + [extra], {}, B263 + 12.4 * H, messages=messages, deliveries=deliveries,
+                                 attempts=attempts, principals=P263, coordinator_ids={2, 9})
+      return {ln['stage']: [p['handle'] for p in ln['people']] for ln in g['lanes']}
+    self.assertNotIn('gem', [h for hs in lanes_of(approval).values() for h in hs])
+    # ... a plan row with no verdict means they wrote that plan, and a real build row means they built.
+    self.assertIn('gem', lanes_of({**approval, 'id': 51, 'verdict': None, 'created_at': B263 + 12.0 * H})['spec'])
+    lanes = lanes_of({**approval, 'id': 52, 'stage': 'build', 'verdict': None, 'created_at': B263 + 12.0 * H})
+    self.assertIn('gem', lanes['build'])
+    self.assertNotIn('gem', lanes['release'])
+    # An explicit row cites the reply it is about: it belongs to that reply's author, whoever posted it.
+    by_owner = {'id': 53, 'kind': 'milestone', 'status': 'in_progress', 'stage': 'build', 'verdict': None, 'created_at': B263 + 12.0 * H,
+                'source_message_id': 15, 'actor': P263[9], 'workers': [P263[9]], 'artifact_refs': None}
+    lanes = lanes_of(by_owner)
+    self.assertEqual(lanes['build'], ['dennis'])
+
+  def test_a_card_move_is_not_a_posted_row_whatever_it_is_called_and_a_posted_status_line_is(self):
+    from lyra_server import timeline as T
+    move = {'kind': 'status', 'posted': False, 'stage': 'spec', 'stage_inferred': False, 'verdict': None}
+    self.assertFalse(T._is_posted(move))
+    self.assertTrue(T._is_posted({**move, 'posted': True}))           # the same row, hand-posted as a status line
+    for kind in ('milestone', 'note', 'status'):                       # no flag: the kind decides
+      self.assertTrue(T._is_posted({'kind': kind}))
+    for kind in ('created', 'status_change', 'assignees', 'handoff', 'blocked'):
+      self.assertFalse(T._is_posted({'kind': kind}))
+    # The PM's two card moves carry a stored stage and no inferred flag. As posted rows they would make her hands-on
+    # (Plan, then Work, her usual stage); as card moves they name nobody and her replies stay in coordination.
+    task, entries, messages, deliveries, attempts = history_262()
+    moved = [{**e, 'posted': True} if e['id'] in (2, 3) else e for e in entries]
+    def pm_lane(rows):
+      g = compute_gantt_timeline(task, None, rows, {}, B263 + 12.4 * H, messages=messages, deliveries=deliveries, attempts=attempts,
+                                 principals=P263, coordinator_ids={2, 9})
+      return ('gem' in [p['handle'] for ln in g['lanes'] for p in ln['people']], (g.get('coordination') or {}).get('count', 0))
+    self.assertEqual(pm_lane(entries), (False, 2))                     # card moves: coordination, nobody on a lane
+    self.assertEqual(pm_lane(moved), (True, 0))                        # the same rows posted by hand: hands-on
+
+  def test_opening_line_verdicts_in_three_languages_and_the_neutral_fallback(self):
+    b = 1700000000.0
+    owner, rev, worker, boss = _person(1, 'owner', 'Owner', 'owner'), _person(2, 'rev'), _person(3, 'wrk'), _person(4, 'boss')
+    principals = {p['id']: p for p in (owner, rev, worker, boss)}
+    bodies = [
+      ('Approved. Looks clean.', 'approved', True), ('**PASS** all green', 'approved', True), ('Verdict: CHANGES REQUESTED: fix the clamp', 'changes_requested', True),
+      ('Failed: two checks', 'changes_requested', True), ('通过，没有问题', 'approved', True), ('不通过：需要修改', 'changes_requested', True),
+      ('承認します', 'approved', True), ('修正が必要です', 'changes_requested', True),
+      # Not declarations: a mention of the word further in, a quote, a code fence, a handoff request.
+      ('The plan was approved by someone else.', None, False), ('> Approved earlier', None, False), ('```\nApproved\n```', None, False),
+      ('@boss Ready for review, please take over', None, False), ('Thanks! Approved.', None, False),
+      ('@boss approved by me, please take over', 'approved', True), ('@boss, HOLD on the clamp', 'changes_requested', True),
+    ]
+    messages = [{'id': 1, 'sender_id': 1, 'recipient_id': None, 'body': 'start', 'reply_to_id': None, 'created_at': b}]
+    deliveries, entries, mid = [], [], 10
+    for i, (body, want, _) in enumerate(bodies):
+      t0 = b + 100 + i * 4000
+      messages.append({'id': mid, 'sender_id': 1, 'recipient_id': None, 'body': 'review please', 'reply_to_id': None, 'created_at': t0})
+      messages.append({'id': mid + 1, 'sender_id': 2, 'recipient_id': None, 'body': body, 'reply_to_id': mid, 'created_at': t0 + 600})
+      deliveries.append({'id': 100 + i, 'message_id': mid, 'recipient_id': 2, 'state': 'delivered', 'created_at': t0, 'delivered_at': t0 + 5})
+      mid += 2
+    entries.append({'id': 1, 'kind': 'milestone', 'status': 'in_review', 'stage': 'review', 'verdict': None, 'created_at': b + 50,
+                    'actor': rev, 'workers': [rev], 'source_message_id': None, 'artifact_refs': None})
+    g = compute_gantt_timeline({'id': 5, 'project_id': 1, 'title': 'Review round', 'status': 'in_review', 'created_at': b},
+                               None, entries, {}, b + 100 + len(bodies) * 4000 + 900, messages=messages, deliveries=deliveries,
+                               principals=principals, coordinator_ids={4})
+    spans = sorted((sp for ln in g['lanes'] for sp in ln['spans']), key=lambda sp: sp['start'])
+    self.assertEqual(len(spans), len(bodies))
+    for sp, (body, want, inferred) in zip(spans, bodies):
+      self.assertEqual((sp['verdict'], sp['inferred']), (want, inferred), body)
+      self.assertEqual(sp['source'], 'text' if want else 'activity', body)
+    # Uncertain turns (the task is done, no row, no usual stage) are neutral and sit outside the durations.
+    done = {'id': 6, 'project_id': 1, 'title': 'Closed', 'status': 'done', 'created_at': b, 'completed_at': b + 9000}
+    msgs = [{'id': 1, 'sender_id': 1, 'recipient_id': None, 'body': 'x', 'reply_to_id': None, 'created_at': b}]
+    dl = []
+    for i, (who, body) in enumerate(((3, 'Done, thanks'), (3, '@boss please look at this'), (4, 'Noted'), (3, '交接给 boss'))):
+      t0 = b + 100 + i * 500
+      msgs += [{'id': 10 + 2 * i, 'sender_id': 1, 'recipient_id': None, 'body': 'ping', 'reply_to_id': None, 'created_at': t0},
+               {'id': 11 + 2 * i, 'sender_id': who, 'recipient_id': None, 'body': body, 'reply_to_id': 10 + 2 * i, 'created_at': t0 + 60}]
+      dl.append({'id': 200 + i, 'message_id': 10 + 2 * i, 'recipient_id': who, 'state': 'delivered', 'created_at': t0, 'delivered_at': t0 + 5})
+    g2 = compute_gantt_timeline(done, None, [], {}, b + 9500, messages=msgs, deliveries=dl, principals=principals, coordinator_ids={4})
+    self.assertEqual(g2['lanes'], [])
+    self.assertEqual([sp['label'] for sp in g2['coordination']['spans']], ['Work', 'Handoff', 'Update', 'Handoff'])
+    self.assertEqual(g2['data_source'], 'hybrid')
+
+  def test_chat_only_reviewers_and_testers_are_placed_by_the_verdict_they_open_with(self):
+    b = 1700000000.0
+    P = {i: _person(i, h, kind=k) for i, h, k in ((1, 'owner', 'owner'), (2, 'pm', 'agent'), (30, 'dennis', 'agent'), (31, 'elon', 'agent'),
+                                                   (32, 'tesla', 'agent'), (33, 'rev', 'agent'), (34, 'tj', 'agent'), (35, 'tc', 'agent'),
+                                                   (36, 'rj', 'agent'))}
+    # The card says in progress and nobody posted a stage row: every turn has only the status to go on.
+    moves = [{'id': 1, 'kind': 'status', 'posted': False, 'status': 'planning', 'stage': 'spec', 'stage_inferred': False, 'verdict': None,
+              'created_at': b + 5, 'actor': P[2], 'workers': [P[2]], 'artifact_refs': None},
+             {'id': 2, 'kind': 'status', 'posted': False, 'status': 'in_progress', 'stage': 'build', 'stage_inferred': False, 'verdict': None,
+              'created_at': b + 60, 'actor': P[2], 'workers': [P[2]], 'artifact_refs': None},
+             # a commit reference makes it a software task, so Test is its own lane (as on the real tasks)
+             {'id': 3, 'kind': 'note', 'posted': True, 'status': 'in_progress', 'stage': None, 'stage_inferred': True, 'verdict': None,
+              'created_at': b + 70, 'actor': P[30], 'workers': [P[30]], 'artifact_refs': {'commit': 'abc1234'}}]
+    # (replier, opening of the reply, lane, verdict, source)
+    turns = [
+      (30, 'Batch built and pushed. Ready for review, QA and deploy after the backup.', 'build', None, 'activity'),
+      (31, '@dennis PASS on `abc1234`', 'review', 'approved', 'text'),
+      (31, '@dennis, HOLD on the clamp: it overflows at 390', 'review', 'changes_requested', 'text'),
+      (31, 'Changes requested: the label is cut off', 'review', 'changes_requested', 'text'),
+      (32, '@elon QA pass on the exact tip', 'qa', 'passed', 'text'),
+      (32, 'QA hold on the phone layout', 'qa', 'failed', 'text'),
+      (32, 'Tests passed: 49 of 49', 'qa', 'passed', 'text'),
+      (32, 'Tests failed: two in the guest suite', 'qa', 'failed', 'text'),
+      (33, '通过，可以合并', 'review', 'approved', 'text'),
+      (33, '需要修改：边距不对', 'review', 'changes_requested', 'text'),
+      (35, '测试通过：全部用例', 'qa', 'passed', 'text'),
+      (34, 'テスト不合格です', 'qa', 'failed', 'text'),
+      (36, '承認します', 'review', 'approved', 'text'),
+      # Builders and handoffs stay where the status put them, whatever they say about review, QA or deploy.
+      (30, 'Tests were green. Ready for CR; the deploy needs a backup first.', 'build', None, 'activity'),
+      (30, 'Deploy is approved by Gem, so I am building the next batch.', 'build', None, 'activity'),
+      (30, '@elon ready for review, then QA and deploy', 'build', None, 'activity'),
+      (30, 'Built it and pushed.\nPASS on my own laptop, QA pass next.', 'build', None, 'activity'),
+      (30, 'Deployed to the test host and verified PASS there.', 'build', None, 'activity'),
+    ]
+    messages = [{'id': 1, 'sender_id': 1, 'recipient_id': None, 'body': 'start', 'reply_to_id': None, 'created_at': b}]
+    deliveries, expect = [], {}
+    for i, (who, body, lane, verdict, source) in enumerate(turns):
+      t0, mid = b + 600 + i * 1800, 10 + 2 * i
+      messages += [{'id': mid, 'sender_id': 1, 'recipient_id': None, 'body': 'please', 'reply_to_id': None, 'created_at': t0},
+                   {'id': mid + 1, 'sender_id': who, 'recipient_id': None, 'body': body, 'reply_to_id': mid, 'created_at': t0 + 300}]
+      deliveries.append({'id': 100 + i, 'message_id': mid, 'recipient_id': who, 'state': 'delivered', 'created_at': t0, 'delivered_at': t0 + 5})
+      expect[mid + 1] = (body, lane, verdict, source)
+    # The PM, a coordinator, also opens with a verdict: it is still coordination.
+    pm_mid = 10 + 2 * len(turns)
+    t0 = b + 600 + len(turns) * 1800
+    messages += [{'id': pm_mid, 'sender_id': 1, 'recipient_id': None, 'body': 'please', 'reply_to_id': None, 'created_at': t0},
+                 {'id': pm_mid + 1, 'sender_id': 2, 'recipient_id': None, 'body': '@dennis PASS on the plan', 'reply_to_id': pm_mid, 'created_at': t0 + 300}]
+    deliveries.append({'id': 900, 'message_id': pm_mid, 'recipient_id': 2, 'state': 'delivered', 'created_at': t0, 'delivered_at': t0 + 5})
+    g = compute_gantt_timeline({'id': 7, 'project_id': 1, 'title': 'Chat only', 'status': 'in_progress', 'created_at': b}, None, moves, {},
+                               t0 + 2000, messages=messages, deliveries=deliveries, principals=P, coordinator_ids={2})
+    got = {sp['to_mid']: (ln['stage'], sp['verdict'], sp['source'], sp['inferred']) for ln in g['lanes'] for sp in ln['spans']}
+    for reply_id, (body, lane, verdict, source) in expect.items():
+      self.assertEqual(got[reply_id][:3], (lane, verdict, source), body)
+      self.assertEqual(got[reply_id][3], source == 'text', body)
+    self.assertEqual({sp['to_mid'] for sp in g['coordination']['spans']}, {pm_mid + 1})
+    self.assertNotIn(pm_mid + 1, got)
+    # Nothing in the prose about deploy, release or backup made a release, a deploy time or a shipment.
+    self.assertNotIn('release', [ln['stage'] for ln in g['lanes']])
+    self.assertNotIn('gate_to_live', {k['key'] for k in g['kpis']})
+    self.assertEqual((g['status_badge'], g['view']['has_release']), ({'tone': 'active', 'text': 'In progress'}, False))
+    self.assertEqual({lane for lane in (ln['stage'] for ln in g['lanes'])}, {'build', 'review', 'qa'})
+
+  def test_an_opening_verdict_never_overrides_a_record_or_a_known_lane(self):
+    b = 1700000000.0
+    P = {i: _person(i, h, kind=k) for i, h, k in ((1, 'owner', 'owner'), (31, 'elon', 'agent'), (32, 'tesla', 'agent'), (33, 'sam', 'agent'))}
+    def run(rows, who, body):
+      messages = [{'id': 10, 'sender_id': 1, 'recipient_id': None, 'body': 'please', 'reply_to_id': None, 'created_at': b + 100},
+                  {'id': 11, 'sender_id': who, 'recipient_id': None, 'body': body, 'reply_to_id': 10, 'created_at': b + 400}]
+      deliveries = [{'id': 1, 'message_id': 10, 'recipient_id': who, 'state': 'delivered', 'created_at': b + 100, 'delivered_at': b + 105}]
+      moves = [{'id': 1, 'kind': 'status', 'posted': False, 'status': 'in_progress', 'stage': 'build', 'stage_inferred': False,
+                'verdict': None, 'created_at': b + 5, 'actor': P[1], 'workers': [P[1]], 'artifact_refs': None}]
+      g = compute_gantt_timeline({'id': 8, 'project_id': 1, 'title': 'T', 'status': 'in_progress', 'created_at': b}, None, moves + rows, {},
+                                 b + 900, messages=messages, deliveries=deliveries, principals=P)
+      return [(ln['stage'], sp['verdict'], sp['source']) for ln in g['lanes'] for sp in ln['spans']]
+    def row(stage, verdict, who=31, src=11):
+      return {'id': 5, 'kind': 'milestone', 'posted': True, 'status': 'in_progress', 'stage': stage, 'verdict': verdict, 'stage_inferred': False,
+              'created_at': b + 300, 'source_message_id': src, 'actor': P[who], 'workers': [P[who]], 'artifact_refs': None}
+    # No record: the opening verdict places the turn.
+    self.assertEqual(run([], 31, '@dennis PASS on tip'), [('review', 'approved', 'text')])
+    # A record for the turn wins, in its lane and in its verdict.
+    self.assertEqual(run([row('build', None)], 31, '@dennis PASS on tip'), [('build', None, 'record')])
+    self.assertEqual(run([row('review', 'changes_requested')], 31, '@dennis PASS on tip'), [('review', 'changes_requested', 'record')])
+    self.assertEqual(run([row('review', None)], 32, 'QA pass on tip'), [('review', None, 'record')])
+    # A verdict inside the body, or after a line of builder talk, is not an opening.
+    self.assertEqual(run([], 33, 'Built the fix.\nPASS on tip'), [('build', None, 'activity')])
+    self.assertEqual(run([], 33, 'I think the plan PASS is premature'), [('build', None, 'activity')])
+
+  def test_old_tasks_with_no_history_or_only_status_moves_stay_readable(self):
+    b = 1700000000.0
+    empty = compute_gantt_timeline({'id': 1, 'project_id': 1, 'title': 'Old', 'status': 'open', 'created_at': b}, None, [], {}, b + 60)
+    self.assertEqual((empty['data_source'], empty['lanes'], empty['view']['template']), ('empty', [], 'general'))
+    self.assertNotIn('coordination', empty)
+    self.assertEqual(empty['status_badge'], {'tone': 'muted', 'text': 'Open'})
+    pm, w = _person(1, 'pm'), _person(2, 'w')
+    status_only = [{'id': 1, 'kind': 'status_change', 'status': 'planning', 'stage': 'spec', 'created_at': b + 10, 'actor': pm, 'workers': [pm]},
+                   {'id': 2, 'kind': 'status_change', 'status': 'in_progress', 'stage': 'build', 'created_at': b + 3600, 'actor': w, 'workers': [w]},
+                   {'id': 3, 'kind': 'status_change', 'status': 'done', 'stage': 'release', 'verdict': 'shipped', 'created_at': b + 7200,
+                    'actor': pm, 'workers': [pm]}]
+    g = compute_gantt_timeline({'id': 2, 'project_id': 1, 'title': 'Old', 'status': 'done', 'created_at': b, 'completed_at': b + 7200},
+                               None, status_only, {}, b + 8000, principals={1: pm, 2: w}, coordinator_ids={1})
+    self.assertEqual(g['data_source'], 'history_only')
+    self.assertEqual([(ln['label'], [p['handle'] for p in ln['people']]) for ln in g['lanes']], [('Plan', []), ('Work', ['w'])])
+    self.assertEqual(g['status_badge'], {'tone': 'done', 'text': 'Done'})
+    self.assertIn('older tasks have no handoff times', g['footnote'])
+    # A release record of an old task, nobody's turn contains it: a point on the Release lane, no invented Deploy time.
+    rec = {'id': 4, 'kind': 'milestone', 'status': 'done', 'stage': 'release', 'verdict': 'shipped', 'created_at': b + 7100,
+           'actor': pm, 'workers': [w], 'artifact_refs': {'tag': 'v1'}}
+    g2 = compute_gantt_timeline({'id': 2, 'project_id': 1, 'title': 'Old', 'status': 'done', 'created_at': b, 'completed_at': b + 7200},
+                                None, status_only + [rec], {}, b + 8000, principals={1: pm, 2: w}, coordinator_ids={1})
+    release = next(ln for ln in g2['lanes'] if ln['stage'] == 'release')
+    self.assertEqual([(sp['start'] == sp['end'], sp['source'], sp['ref']) for sp in release['spans']], [(True, 'record', 'v1')])
+    self.assertNotIn('gate_to_live', {k['key'] for k in g2['kpis']})
+    self.assertEqual(g2['status_badge'], {'tone': 'live', 'text': 'Shipped'})
+
+
+class Task263TimelineDatabaseTests(ServerCase):
+  """The same rules through the real routes: CI runs, the cache, guests, and who counts as a coordinator."""
+  admin_guests = TimelineTests.admin_guests
+  auth_guest = TimelineTests.auth_guest
+  setUp = TimelineTests.setUp
+  _enroll_guest = TimelineTests._enroll_guest
+  _setup_project = TimelineTests._setup_project
+
+  def _ci_runner(self, owner, project_id):
+    token = self.api(owner, 'POST', 'admin/ci/reporters', {'name': 'timeline', 'project_id': project_id}, expected=201)['token']
+    runner = Client(self.base, origin=None)
+    runner.token = token
+    return runner
+
+  def _report(self, runner, tid, state, run_id=None, **extra):
+    body = {'state': state, **extra}
+    if run_id is None:
+      body.update(branch=f'tasks/{tid}-ci', commit_sha='a' * 40, tree_sha='b' * 40, base_main_sha='c' * 40)
+    else:
+      body['run_id'] = run_id
+    status, out = runner.call('POST', '/api/v1/ci/runs', body)
+    self.assertIn(status, (200, 201), out)
+    return out['run']
+
+  def test_ci_runs_feed_the_test_lane_invalidate_the_cache_and_stay_away_from_guests(self):
+    clear_gantt_cache()
+    o = self.owner()
+    proj, pm, dev, qa = self._setup_project(o, 'g263ci')
+    guest = self._enroll_guest(o, 'g263guest', project_ids=[proj['id']])
+    task = self.api(o, 'POST', f"projects/{proj['id']}/tasks", {'title': 'CI feeds the timeline', 'assignee_ids': [dev.pid]})['task']
+    tid = task['id']
+    runner = self._ci_runner(o, proj['id'])
+    plain = self.api(o, 'GET', f'tasks/{tid}/timeline')['gantt']
+    self.assertEqual((plain['view']['template'], plain['data_source']), ('general', 'history_only'))     # only its creation row
+
+    run = self._report(runner, tid, 'running')
+    self.clock.advance(30)
+    live = self.api(o, 'GET', f'tasks/{tid}/timeline')['gantt']
+    self.assertEqual(live['view']['template'], 'software')
+    self.assertEqual(live['data_source'], 'history_only')        # the creation row, plus the CI run
+    test_lane = next(ln for ln in live['lanes'] if ln['stage'] == 'qa')
+    self.assertEqual(test_lane['label'], 'Test')
+    self.assertEqual([(sp['label'], sp['source'], sp['ref'], sp['live'], sp['actor_id']) for sp in test_lane['spans']],
+                     [('Running', 'ci', f"run #{run['id']}", True, None)])
+    self._report(runner, tid, 'passed', run_id=run['id'])
+    self.clock.advance(5)
+    done = self.api(o, 'GET', f'tasks/{tid}/timeline')['gantt']
+    self.assertEqual([(sp['label'], sp['verdict'], sp['live']) for ln in done['lanes'] if ln['stage'] == 'qa' for sp in ln['spans']],
+                     [('Passed', 'passed', False)])
+    # A second run changes nothing else, yet a cached copy would hide it: the CI fingerprint is part of the cache key.
+    self.api(o, 'GET', f'tasks/{tid}/timeline')
+    second = self._report(runner, tid, 'running')
+    self._report(runner, tid, 'failed', run_id=second['id'])
+    after = self.api(o, 'GET', f'tasks/{tid}/timeline')['gantt']
+    self.assertEqual([sp['label'] for ln in after['lanes'] if ln['stage'] == 'qa' for sp in ln['spans']], ['Passed', 'Failed'])
+
+    member = self.api(dev, 'GET', f'tasks/{tid}/timeline')['gantt']
+    self.assertEqual([sp['source'] for ln in member['lanes'] if ln['stage'] == 'qa' for sp in ln['spans']], ['ci', 'ci'])
+    # A guest never sees a CI run, not even as a hint that the task is software.
+    gt = self.api(guest, 'GET', f'tasks/{tid}/timeline')['gantt']
+    dump = json.dumps(gt)
+    self.assertEqual(gt['view']['template'], 'general')
+    self.assertNotIn('run #', dump)
+    self.assertNotIn('"ci"', dump)
+    self.assertNotIn('qa', [ln['stage'] for ln in gt['lanes']])
+
+  def _claim(self, agent, mid):
+    while True:
+      cl = self.api(agent, 'POST', 'deliveries/claim?wait=0')
+      self.assertTrue(cl.get('message'), f'message {mid} was never delivered')
+      self.api(agent, 'POST', f"deliveries/{cl['lease_id']}/delivered")
+      if cl['message']['id'] == mid:
+        return
+
+  def test_a_pm_card_move_through_the_save_route_names_nobody_and_her_reply_stays_coordination(self):
+    clear_gantt_cache()
+    o = self.owner()
+    proj, pm, dev, qa = self._setup_project(o, 'g263move')
+    task = self.api(o, 'POST', f"projects/{proj['id']}/tasks", {'title': 'Card moves are not work', 'assignee_ids': [dev.pid]})['task']
+    tid, tcid = task['id'], task['conversation_id']
+    # The PM moves the card twice through the real save route: each stores a status_change row with an inferred stage.
+    t1 = self.api(pm, 'PATCH', f'tasks/{tid}', {'status': 'planning', 'expected_version': task['version']})['task']
+    self.api(pm, 'PATCH', f'tasks/{tid}', {'status': 'in_progress', 'expected_version': t1['version']})
+    stored = [r['kind'] for r in self.app.db.all('SELECT kind FROM task_history WHERE task_id=? ORDER BY id', (tid,))]
+    self.assertEqual(stored.count('status_change'), 2, stored)
+    # The PM answers in the chat; the developer answers and posts a real status line naming their own stage.
+    ask_pm = self.api(o, 'POST', f'conversations/{tcid}/messages', {'body': f'@{pm.handle} where are we?'})['message']
+    self._claim(pm, ask_pm['id'])
+    self.clock.advance(60)
+    self.api(pm, 'POST', f'conversations/{tcid}/messages', {'body': 'Moved to in progress, Dev has it.', 'reply_to_id': ask_pm['id']})
+    ask_dev = self.api(o, 'POST', f'conversations/{tcid}/messages', {'body': f'@{dev.handle} please build it'})['message']
+    self._claim(dev, ask_dev['id'])
+    self.clock.advance(90)
+    reply = self.api(dev, 'POST', f'conversations/{tcid}/messages', {'body': 'Built.', 'reply_to_id': ask_dev['id']})['message']
+    self.api(dev, 'POST', f'tasks/{tid}/history', {'kind': 'status', 'stage': 'build', 'summary': 'Building the thing',
+                                                  'source_message_id': reply['id']})
+    out = self.api(o, 'GET', f'tasks/{tid}/timeline')
+    moves = [e for e in out['entries'] if e['actor'] and e['actor']['id'] == pm.pid and e['summary'].startswith('Status')]
+    self.assertEqual(len(moves), 2)
+    self.assertTrue(all(e['kind'] == 'status' and e['posted'] is False for e in moves), moves)       # read as "status", but not posted
+    posted = next(e for e in out['entries'] if e['summary'] == 'Building the thing')
+    self.assertEqual((posted['kind'], posted['posted']), ('status', True))
+    g = out['gantt']
+    lane_people = {ln['stage']: [p['id'] for p in ln['people']] for ln in g['lanes']}
+    self.assertNotIn(pm.pid, [pid for ids in lane_people.values() for pid in ids], 'a card move names nobody')
+    self.assertIn(dev.pid, lane_people['build'])
+    self.assertEqual([p['id'] for p in g['coordination']['people']], [pm.pid])
+    self.assertGreaterEqual(g['coordination']['count'], 1)
+    self.assertTrue(all(sp['actor_id'] != pm.pid for ln in g['lanes'] for sp in ln['spans']))
+    # The guest copy of the same entries carries the flag too, and shows the same lanes.
+    guest = self._enroll_guest(o, 'g263movegst', project_ids=[proj['id']])
+    gt = self.api(guest, 'GET', f'tasks/{tid}/timeline')
+    self.assertTrue(all(e['posted'] is False for e in gt['entries'] if e['summary'].startswith('Status')))
+    self.assertNotIn(pm.pid, [p['id'] for ln in gt['gantt']['lanes'] for p in ln['people']])
+
+  def test_coordinators_are_the_projects_pm_every_consul_and_the_owner(self):
+    from lyra_server.timeline import _coordinator_ids
+    o = self.owner()
+    proj, pm, dev, qa = self._setup_project(o, 'g263co')
+    with self.app.db.tx() as c:
+      c.execute("UPDATE principals SET role='consul' WHERE id=?", (qa.pid,))
+    self.addCleanup(self._clear_role, qa.pid)
+    with self.app.db.lock:
+      ids = _coordinator_ids(self.app.db.conn, {'project_id': proj['id']})
+    owner_row = self.app.db.one("SELECT id FROM principals WHERE kind='owner'")
+    self.assertEqual(ids & {pm.pid, dev.pid, qa.pid, owner_row['id']}, {pm.pid, qa.pid, owner_row['id']})
+    self.assertNotIn(dev.pid, ids)
+
+  def _clear_role(self, pid):
+    with self.app.db.tx() as c:
+      c.execute("UPDATE principals SET role=NULL WHERE id=?", (pid,))
+
+  def test_a_task_with_no_chat_history_at_all_still_returns_a_payload(self):
+    clear_gantt_cache()
+    o = self.owner()
+    proj, pm, dev, qa = self._setup_project(o, 'g263empty')
+    task = self.api(o, 'POST', f"projects/{proj['id']}/tasks", {'title': 'Nothing yet', 'assignee_ids': [dev.pid]})['task']
+    g = self.api(o, 'GET', f"tasks/{task['id']}/timeline")['gantt']
+    self.assertEqual((g['schema_version'], g['data_source'], [ln['label'] for ln in g['lanes']]), (3, 'history_only', ['Plan']))
+    self.assertEqual([k['key'] for k in g['kpis']][:2], ['open_to_now', 'creation_work'])
+    self.assertEqual(g['status_badge'], {'tone': 'muted', 'text': 'Open'})

@@ -10,22 +10,25 @@
   };
   var STAGE_LABELS = {
     intake: 'Intake',
-    spec: 'Spec',
+    spec: 'Plan',
     build: 'Build',
-    review: 'Code review',
-    qa: 'QA',
+    review: 'Review',
+    qa: 'Test',
     release: 'Release',
     blocked: 'Blocked',
     other: 'Other',
   };
   var VERDICT_CHIPS = {
-    changes_requested: { text: 'HOLD', tone: 'hold', priority: 2 },
-    failed: { text: 'HOLD', tone: 'hold', priority: 2 },
-    blocked: { text: 'BLOCKED', tone: 'blocked', priority: 3 },
-    rolled_back: { text: 'ROLLED BACK', tone: 'hold', priority: 2 },
-    approved: { text: 'PASS', tone: 'pass', priority: 1 },
-    passed: { text: 'PASS', tone: 'pass', priority: 1 },
+    changes_requested: { text: 'Changes requested', tone: 'hold', priority: 2 },
+    failed: { text: 'Failed', tone: 'hold', priority: 2 },
+    blocked: { text: 'Blocked', tone: 'blocked', priority: 3 },
+    rolled_back: { text: 'Rolled back', tone: 'hold', priority: 2 },
+    approved: { text: 'Approved', tone: 'pass', priority: 1 },
+    passed: { text: 'Passed', tone: 'pass', priority: 1 },
+    shipped: { text: 'Shipped', tone: 'pass', priority: 1 },
   };
+  // Where a bar's facts come from (server `source`), in words. Anything else, or no source (a version 2 payload), says nothing.
+  var PROVENANCE_TEXT = { record: 'Recorded', ci: 'CI', activity: 'From activity', text: 'Inferred from message text' };
   var TICK_STEPS = [10, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400, 172800, 604800];
   var AVATAR_PALETTE = [
     '#3f37c9', '#0f6e66', '#b4233c', '#08704f', '#1d4fd8',
@@ -169,7 +172,20 @@
   }
 
   function verdictChipMeta(verdict) {
-    return (verdict && VERDICT_CHIPS[verdict]) || null;
+    return (verdict && Object.prototype.hasOwnProperty.call(VERDICT_CHIPS, verdict) && VERDICT_CHIPS[verdict]) || null;
+  }
+
+  // "Recorded · live-20261211-262-1", "CI · run #118", "Inferred from message text". The reference is data the server chose
+  // (a tag, a run, a row number), never message text; it is clipped and stripped of control characters all the same.
+  function provenanceText(sp) {
+    if (!sp || typeof sp.source !== 'string' || !Object.prototype.hasOwnProperty.call(PROVENANCE_TEXT, sp.source)) return '';
+    var ref = typeof sp.ref === 'string' ? sp.ref.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 40) : '';
+    return PROVENANCE_TEXT[sp.source] + (ref ? ' \u00b7 ' + ref : '');
+  }
+
+  // A bar named after its verdict ("Passed") next to a chip with the same word says it twice: name the bar by its stage then.
+  function repeatsVerdict(label, meta) {
+    return !!(meta && label && String(label).toLowerCase() === meta.text.toLowerCase());
   }
 
   function formatDuration(sec) {
@@ -619,6 +635,10 @@
   // Deterministic two-pass per-lane solver: assigns subtracks only when bars overlap horizontally,
   // seeds fixed occupancy (bars + folds + dots), places priority verdict chips (falling back to a
   // 5px docked pip if tightly bounded), and suppresses colliding outside duration labels cleanly.
+  function stageNameForLane(lane) {
+    return (lane && lane.label) || STAGE_LABELS[normStage(lane && lane.stage)];
+  }
+
   function computeLaneLayout(lane, axis, opts) {
     var cfg = opts || {};
     var trackW = axis.trackW;
@@ -760,6 +780,13 @@
         }
       });
 
+      // A chip that spells the verdict makes the same word inside the bar a repeat: the bar shows its stage instead.
+      rowItems.forEach(function (it) {
+        if (!it.chip || it.chip.mode !== 'chip' || !repeatsVerdict(it.span.label, it.chip.meta)) return;
+        it.lbl = computeBarLabel({ start: it.span.start, end: it.span.end, label: stageNameForLane(lane) },
+          it.barX, it.barW, trackW, { leadPad: it._leadPad || 0, rightLimit: -1 });
+      });
+
       // Outside-right duration labels for remaining narrow bars (zero overlap against occ).
       rowItems.forEach(function (it) {
         if (it.lbl && it.lbl.mode === 'inside') return;
@@ -802,7 +829,7 @@
     return (markers || []).map(function (m) {
       var text = m.text;
       if ((m.kind === 'open' && text === 'Open')
-          || (m.kind === 'live' && text === 'Live')
+          || (m.kind === 'live' && (text === 'Live' || text === 'Shipped'))
           || (m.kind === 'done' && text === 'Done')) {
         text = text + ' ' + formatShortTime(m.at, useUtc);
       }
@@ -977,50 +1004,53 @@
   }
 
   function layoutMarkers(markers, axis, trackW) {
-    var list = (markers || []).map(function (m, idx) {
-      var ax = axis.toX(m.at);
-      var pw = Math.min(trackW - 12, Math.max(40, estimatePillWidth(m.text)));
-      var px;
-      if (m.kind === 'open') {
-        px = Math.max(4, Math.min(trackW - pw - 4, ax));
-      } else {
-        var rightAlignX = ax - pw;
-        px = rightAlignX >= 4 ? rightAlignX : Math.max(4, Math.min(trackW - pw - 4, ax));
-      }
-      return {
-        kind: m.kind,
-        at: m.at,
-        text: m.text,
-        anchorX: ax,
-        pillX: px,
-        pillW: pw,
-        row: 0,
-        idx: idx,
-      };
-    });
+    var source = markers || [];
+    var liveTotal = source.filter(function (m) { return m.kind === 'live'; }).length;
+    var ordinals = [];
+    var seen = 0;
+    source.forEach(function (m) { ordinals.push(m.kind === 'live' ? ++seen : 0); });
 
-    // Terminal markers (open + live/done/now) hold row 0; gate stacks to row 1 if near any row-0 pill.
-    var row0 = [];
-    list.forEach(function (item) {
-      if (item.kind !== 'gate') {
-        var conflict = row0.some(function (other) {
-          return intervalsOverlap(item.pillX - 4, item.pillX + item.pillW + 4, other.pillX, other.pillX + other.pillW);
-        });
-        item.row = conflict ? 1 : 0;
-        if (item.row === 0) row0.push(item);
+    function place(compact) {
+      var list = source.map(function (m, idx) {
+        var text = m.text;
+        // Several releases in one window: the tag moves to the Release bars, the pill keeps "Shipped 2".
+        if (compact && m.kind === 'live') text = liveTotal > 1 ? 'Shipped ' + ordinals[idx] : 'Shipped';
+        var ax = axis.toX(m.at);
+        var pw = Math.min(trackW - 12, Math.max(40, estimatePillWidth(text)));
+        var px;
+        if (m.kind === 'open') {
+          px = Math.max(4, Math.min(trackW - pw - 4, ax));
+        } else {
+          var rightAlignX = ax - pw;
+          px = rightAlignX >= 4 ? rightAlignX : Math.max(4, Math.min(trackW - pw - 4, ax));
+        }
+        return { kind: m.kind, at: m.at, text: text, anchorX: ax, pillX: px, pillW: pw, row: 0, idx: idx };
+      });
+      // Open, ships and the terminal marker first, then gates; each takes the first of the two ruler rows where it clears
+      // every pill already there. Only when neither row is free is the layout not clean.
+      var rows = [[], []];
+      var clean = true;
+      function put(item) {
+        var gap = item.kind === 'gate' ? 6 : 4;
+        var chosen = -1;
+        for (var r = 0; r < rows.length && chosen < 0; r++) {
+          var free = !rows[r].some(function (other) {
+            return intervalsOverlap(item.pillX - gap, item.pillX + item.pillW + gap, other.pillX, other.pillX + other.pillW);
+          });
+          if (free) chosen = r;
+        }
+        if (chosen < 0) { clean = false; chosen = 1; }
+        item.row = chosen;
+        rows[chosen].push(item);
       }
-    });
-    list.forEach(function (item) {
-      if (item.kind === 'gate') {
-        var conflict = row0.some(function (other) {
-          return intervalsOverlap(item.pillX - 6, item.pillX + item.pillW + 6, other.pillX, other.pillX + other.pillW);
-        });
-        item.row = conflict ? 1 : 0;
-        if (item.row === 0) row0.push(item);
-      }
-    });
+      list.filter(function (item) { return item.kind !== 'gate'; }).forEach(put);
+      list.filter(function (item) { return item.kind === 'gate'; }).forEach(put);
+      return { list: list, clean: clean };
+    }
 
-    return list;
+    var full = place(false);
+    if (full.clean || liveTotal < 2) return full.list;
+    return place(true).list;
   }
 
   // Computes Band 2 fold labels cleanly inside the bottom band of the ruler, sharing one
@@ -1120,7 +1150,7 @@
       var tEnd = formatShortTime(sp.end, opts.utc);
       var actorName = it.actor ? (it.actor.display_name || it.actor.handle || '') : '';
       var aria = (sp.label || stageName) + (actorName ? ', ' + actorName : '') + ', ' + tStart + ' to ' + tEnd + ', ' + it.durTxt +
-        (chipMeta ? ', ' + chipMeta.text : '') + (sp.live ? ', live' : '');
+        (chipMeta && !repeatsVerdict(sp.label, chipMeta) ? ', ' + chipMeta.text : '') + (sp.live ? ', live' : '');
 
       var barAttrs = { class: 'tg-bar is-' + stage + (sp.live ? ' is-live' : '') };
       if (opts.interactive) {
@@ -1212,9 +1242,10 @@
       }
 
       if (opts.interactive) {
+        // A CI run has no actor: it is the CI's, not the lane's people.
         var whoForTip = it.actor
           ? formatWorkerTooltip(it.actor, { providerName: opts.providerName })
-          : peopleStr;
+          : (sp.source === 'ci' ? 'CI' : peopleStr);
         if (opts.onInspectSpan) {
           barG.addEventListener('mouseenter', function () {
             opts.onInspectSpan(sp, stageName, whoForTip, x0 + barW / 2, laneIdx, it.slotCenterY);
@@ -1490,16 +1521,18 @@
         var row = htmlEl(doc, 'li', 'tg-sheet-item');
         var info = htmlEl(doc, 'div', 'tg-sheet-info');
         var topLine = htmlEl(doc, 'div', 'tg-sheet-top');
-        topLine.appendChild(htmlEl(doc, 'span', 'tg-sheet-main', sp.label || stageName));
-        var actor = sp.actor_id != null ? peopleById[sp.actor_id] : null;
-        if (actor && (lane.people || []).length > 1) {
-          topLine.appendChild(htmlEl(doc, 'span', 'muted', actor.display_name || actor.handle || ''));
-        }
         var cm = verdictChipMeta(sp.verdict);
+        topLine.appendChild(htmlEl(doc, 'span', 'tg-sheet-main', repeatsVerdict(sp.label, cm) ? stageName : (sp.label || stageName)));
+        var actor = sp.actor_id != null ? peopleById[sp.actor_id] : null;
+        if (actor) {
+          topLine.appendChild(htmlEl(doc, 'span', 'muted tg-sheet-actor', actor.display_name || actor.handle || ''));
+        }
         if (cm) {
           topLine.appendChild(htmlEl(doc, 'span', 'pill tg-sheet-verdict is-' + cm.tone + (sp.inferred ? ' is-inferred' : ''), cm.text));
         }
         info.appendChild(topLine);
+        var prov = provenanceText(sp);
+        if (prov) info.appendChild(htmlEl(doc, 'div', 'tg-sheet-prov is-' + sp.source, prov));
         var waitPart = sp.wait_start != null && sp.wait_start < sp.start
           ? ' · waited ' + formatDuration(sp.start - sp.wait_start) : '';
         var durTxt = formatDuration(Math.max(0, sp.end - sp.start));
@@ -1534,6 +1567,72 @@
     container.appendChild(sheet);
     if (!opts.quiet) closeBtn.focus();
     return dismiss;
+  }
+
+  // The turns that are not work on any lane (the PM's and Consuls' updates, handoffs, turns nothing identifies): one dashed row
+  // that stays collapsed until asked. It never feeds a duration. The state survives a repaint of the same task.
+  function renderCoordination(doc, container, timeline, cb, opts) {
+    var g = timeline && timeline.gantt;
+    var co = g && g.coordination;
+    if (!co || !(Number(co.count) > 0) || !Array.isArray(co.spans) || !co.spans.length) return null;
+    var tid = timeline.task ? timeline.task.id : null;
+    var convId = timeline.task ? timeline.task.conversation_id : null;
+    if (container._tgCoordTask !== tid) {
+      container._tgCoordTask = tid;
+      container._tgCoordOpen = false;
+    }
+    var open = !!container._tgCoordOpen;
+    var names = (co.people || []).map(function (p) { return p && (p.display_name || p.handle); }).filter(Boolean);
+    var peopleById = {};
+    (co.people || []).forEach(function (p) { if (p && p.id != null) peopleById[p.id] = p; });
+    var count = Number(co.count);
+    var row = htmlEl(doc, 'section', 'tg-coord' + (open ? ' is-open' : ''));
+    row.setAttribute('aria-label', 'Coordination');
+    var head = htmlEl(doc, 'div', 'tg-coord-head');
+    head.appendChild(htmlEl(doc, 'span', 'tg-coord-title', 'Coordination'));
+    if (names.length) head.appendChild(htmlEl(doc, 'span', 'tg-coord-who', names.slice(0, 3).join(', ') + (names.length > 3 ? ' +' + (names.length - 3) : '')));
+    head.appendChild(htmlEl(doc, 'span', 'tg-coord-note muted', count + (count === 1 ? ' update' : ' updates') + ' \u00b7 not counted'));
+    var toggle = htmlEl(doc, 'button', 'quiet tg-coord-toggle', open ? 'Hide' : 'Show');
+    toggle.type = 'button';
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    var listId = 'tg-coord-list-' + (tid != null ? tid : '0');
+    toggle.setAttribute('aria-controls', listId);
+    head.appendChild(toggle);
+    row.appendChild(head);
+
+    var list = htmlEl(doc, 'ul', 'tg-coord-list');
+    list.id = listId;
+    list.hidden = !open;
+    co.spans.forEach(function (sp) {
+      var li = htmlEl(doc, 'li', 'tg-coord-item');
+      var info = htmlEl(doc, 'div', 'tg-coord-info');
+      var top = htmlEl(doc, 'div', 'tg-sheet-top');
+      top.appendChild(htmlEl(doc, 'span', 'tg-sheet-main', sp.label || 'Update'));
+      var who = sp.actor_id != null ? peopleById[sp.actor_id] : null;
+      if (who) top.appendChild(htmlEl(doc, 'span', 'muted tg-sheet-actor', who.display_name || who.handle || ''));
+      info.appendChild(top);
+      info.appendChild(htmlEl(doc, 'div', 'tg-sheet-sub muted tnum',
+        formatShortTime(sp.start, opts.utc) + '\u2013' + formatShortTime(sp.end, opts.utc) + ' \u00b7 ' + formatDuration(Math.max(0, sp.end - sp.start))));
+      li.appendChild(info);
+      var jumpMid = sp.to_mid != null ? sp.to_mid : sp.from_mid;
+      if (jumpMid != null) {
+        var jump = htmlEl(doc, 'button', 'primary tg-coord-jump', 'Jump');
+        jump.type = 'button';
+        jump.addEventListener('click', function () { if (cb.onJump) cb.onJump(jumpMid, convId); });
+        li.appendChild(jump);
+      }
+      list.appendChild(li);
+    });
+    row.appendChild(list);
+    toggle.addEventListener('click', function () {
+      var now = list.hidden;                         // hidden means it is about to open
+      container._tgCoordOpen = now;
+      list.hidden = !now;
+      row.classList.toggle('is-open', now);
+      toggle.textContent = now ? 'Hide' : 'Show';
+      toggle.setAttribute('aria-expanded', now ? 'true' : 'false');
+    });
+    return row;
   }
 
   function isCompactWidth(container, doc) {
@@ -1596,6 +1695,8 @@
       var zc0 = doc.getElementById('th-zoom-ctl');
       if (zc0) zc0.hidden = true;
       container.appendChild(htmlEl(doc, 'p', 'tg-empty muted', 'No agent turns in this task chat yet.'));
+      var coordOnly = renderCoordination(doc, container, timeline, cb, { utc: useUtc });
+      if (coordOnly) container.appendChild(coordOnly);
       return;
     }
 
@@ -1986,11 +2087,12 @@
               var midPart = sp.from_mid != null && sp.to_mid != null && sp.from_mid !== sp.to_mid
                 ? '#' + sp.from_mid + ' → #' + sp.to_mid
                 : (sp.to_mid != null ? '#' + sp.to_mid : '');
-              var line3 = (midPart ? midPart + ' · ' : '') + 'click or Enter to jump';
+              var prov = provenanceText(sp);
+              var line3 = (prov || midPart ? (prov || midPart) + ' · ' : '') + 'click or Enter to jump';
               showTooltip(line1, line2, line3, cx, rowOffsetY + slotCenterY);
             },
             onInspectDot: function (dot, dx) {
-              showTooltip('Intake · Owner message', formatShortTime(dot.at, useUtc), '#' + dot.mid + ' · click to jump', dx, rowOffsetY + Math.round(lay.laneH / 2));
+              showTooltip(stageNameForLane(entry.lane) + ' · Owner message', formatShortTime(dot.at, useUtc), '#' + dot.mid + ' · click to jump', dx, rowOffsetY + Math.round(lay.laneH / 2));
             },
             onLeave: hideTooltip,
             onJump: function (mid) {
@@ -2316,6 +2418,9 @@
       });
     }
 
+    var coordRow = renderCoordination(doc, container, timeline, cb, { utc: useUtc });
+    if (coordRow) container.appendChild(coordRow);
+
     // Dynamic footer legend: show only stages present in lanes, plus owner dot / inferred verdict iff present.
     var foot = htmlEl(doc, 'div', 'tg-footer');
     var footRow = htmlEl(doc, 'div', 'tg-foot-row');
@@ -2346,7 +2451,7 @@
     if (hasInferredChip) {
       var infItem = htmlEl(doc, 'span', 'tg-leg-item muted');
       infItem.appendChild(htmlEl(doc, 'span', 'tg-leg-chip'));
-      infItem.appendChild(htmlEl(doc, 'span', '', 'Verdict read from reply'));
+      infItem.appendChild(htmlEl(doc, 'span', '', 'Inferred from message text'));
       leg.appendChild(infItem);
     }
     footRow.appendChild(leg);
@@ -2665,6 +2770,8 @@
     formatPersonList: formatPersonList,
     formatWorkerTooltip: formatWorkerTooltip,
     verdictChipMeta: verdictChipMeta,
+    provenanceText: provenanceText,
+    repeatsVerdict: repeatsVerdict,
     stageLabel: stageLabel,
     defaultViewMode: defaultViewMode,
     computeMaxZoom: computeMaxZoom,

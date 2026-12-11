@@ -398,6 +398,61 @@
     ['guest', 'senator', 'agent', null].forEach(role => assert.eq(LB.canManageHooks(role), false));
   });
 
+  test('board: quota bars pace against the time left in their window (Task #264)', function () {
+    var H = 3600, now = 1796000000;
+    var at = function (h) { return String(now + h * H); };
+    // The window: the server's win first, else a known name.
+    assert.eq(LB.windowSec({ name: 'Weekly window', win: 7200 }), 7200);
+    [['5-hour window', 18000], ['Gemini 5-hour', 18000], ['Claude/GPT 5-hour', 18000], ['5h', 18000], ['Session', 18000],
+     ['Daily window', 86400], ['Weekly window', 604800], ['Gemini Weekly', 604800], ['Monthly window', 2592000],
+     ['Overage', 0], ['Claude window', 0], ['Quota', 0]].forEach(function (c) {
+      assert.eq(LB.windowSec({ name: c[0] }), c[1], c[0]);
+    });
+    // Pace: the share of the window still to run, from an epoch string, a number or an ISO date.
+    assert.eq(Math.round(LB.paceOf({ name: 'Weekly window', resets_at: at(28) }, now)), 17);
+    assert.eq(Math.round(LB.paceOf({ name: 'Gemini 5-hour', resets_at: new Date((now + 3.33 * H) * 1000).toISOString() }, now)), 67);
+    assert.eq(Math.round(LB.paceOf({ name: 'Daily window', resets_at: now + 6 * H }, now)), 25);
+    assert.eq(Math.round(LB.paceOf({ name: 'Monthly window', resets_at: at(24 * 15) }, now)), 50);
+    assert.eq(LB.paceOf({ name: '5-hour window', resets_at: at(5.2) }, now), 100, 'within 5% of a window: clamped to 100');
+    // No pace: unknown window, no reset, an elapsed reset, or one more than a window away.
+    assert.eq(LB.paceOf({ name: 'Overage', resets_at: at(1) }, now), null);
+    assert.eq(LB.paceOf({ name: 'Weekly window' }, now), null);
+    assert.eq(LB.paceOf({ name: 'Weekly window', resets_at: at(0) }, now), null);
+    assert.eq(LB.paceOf({ name: 'Weekly window', resets_at: at(-1) }, now), null);
+    assert.eq(LB.paceOf({ name: '5-hour window', resets_at: at(5.5) }, now), null);
+    assert.eq(LB.paceOf({ name: 'Weekly window', resets_at: 'not a date' }, now), null);
+    // Colour: under 10% red whatever the pace; amber 5 or more points behind the pace; the old 30% line without one.
+    assert.eq(LB.remClass(24, 17), 'ok', 'ahead of the pace: green although under 30%');
+    assert.eq(LB.remClass(48, 67), 'warn', 'behind the pace: amber although over 30%');
+    assert.eq(LB.remClass(62.5, 67), 'ok', 'inside the 5-point grace');
+    assert.eq(LB.remClass(61.9, 67), 'warn');
+    assert.eq(LB.remClass(7, 31), 'bad');
+    assert.eq(LB.remClass(9, 2), 'bad', 'the 10% floor wins even far ahead of the pace');
+    assert.eq(LB.remClass(24, null), 'warn');
+    assert.eq(LB.remClass(31, null), 'ok');
+    assert.eq(LB.remClass(9, null), 'bad');
+    assert.eq(LB.remClass(null, 50), '');
+    // quotaBars carries pace and window; a stale pool keeps the old thresholds and has no pace.
+    var real = Date.now() / 1000;
+    var soon = function (h) { return String(Math.round(real + h * H)); };
+    var pool = { usage: { metrics: [
+      { name: 'Gemini Weekly', group: 'Gemini', remaining_pct: 24, resets_at: soon(28) },
+      { name: 'Gemini 5-hour', group: 'Gemini', remaining_pct: 48, resets_at: soon(3.33) },
+      { name: 'Claude/GPT Weekly', group: 'Claude/GPT', remaining_pct: 7, resets_at: soon(52) },
+      { name: 'Claude/GPT 5-hour', group: 'Claude/GPT', remaining_pct: 100 },
+    ] } };
+    assert.deep(LB.quotaBars(pool).map(function (b) { return [b.label, b.cls, b.pace == null ? null : Math.round(b.pace), b.win]; }),
+                [['Week', 'ok', 17, 604800], ['5h', 'warn', 67, 18000], ['Week', 'bad', 31, 604800], ['5h', 'ok', null, 18000]]);
+    pool.stale = true;
+    assert.deep(LB.quotaBars(pool).map(function (b) { return [b.cls, b.pace]; }), [['warn', null], ['ok', null], ['bad', null], ['ok', null]]);
+    var served = LB.quotaBars({ usage: { metrics: [{ name: 'Weekly window', remaining_pct: 50, win: 86400, resets_at: soon(12) }] } })[0];
+    assert.eq(served.win, 86400, "the server's window wins over the name");
+    assert.eq(Math.round(served.pace), 50);
+    assert.eq(LB.resetAt(''), null);
+    assert.eq(LB.resetAt('1796000000'), 1796000000);
+    assert.eq(LB.resetAt('2026-12-11T00:00:00Z'), Date.parse('2026-12-11T00:00:00Z') / 1000);
+  });
+
   test('board: pool cards show the primary and the 5 h window as remaining-quota bars', function () {
     var bars = LB.quotaBars({ usage: { metrics: [{ name: '5-hour window', used_pct: 82 }, { name: 'Weekly window', used_pct: 40 }] } });
     assert.deep(bars.map(function (b) { return [b.label, b.remaining, b.cls, b.short]; }),
@@ -457,6 +512,11 @@
     }), { remaining: 8, group: null });
     assert.eq(LB.quotaLowInfo({ usage: { metrics: [] } }), null);
     var localPool = {
+      pool_kind: 'local',
+      usage: { metrics: [{ name: '5-hour window', remaining_pct: 1, resets_at: String(Math.round(Date.now() / 1000 + 3600)) }] },
+    };
+    assert.eq(LB.quotaBars(localPool).length, 0, 'local pools never pace');
+    localPool = {
       pool_kind: 'local',
       local_info: { model: 'Qwen4-35B-A3B', quant: 'UD-Q4_K_XL', vram_used_gb: 31.5, vram_total_gb: 31.8 },
       usage: { metrics: [{ name: '5-hour window', remaining_pct: 1 }] },
@@ -2904,7 +2964,8 @@
     assert.eq(TL.formatDelta(74), '+1m 14s');
     assert.eq(TL.formatDelta(null), '');
     assert.eq(TL.formatDurationAria(61), '1 minute 1 second');
-    assert.eq(TL.stageLabel('qa'), 'QA');
+    assert.eq(TL.stageLabel('qa'), 'Test');
+    assert.eq(TL.stageLabel('spec'), 'Plan');
     assert.eq(TL.verdictLabel('changes_requested'), 'Changes requested');
     assert.eq(TL.verdictTone('approved'), 'ok');
     assert.eq(TL.verdictTone('failed'), 'bad');
@@ -3726,5 +3787,83 @@
       AM.sortTagsByCount(['zeta', 'ops'], null),
       [{ tag: 'ops', count: 0 }, { tag: 'zeta', count: 0 }]
     );
+  });
+
+  // ---------------------------------------------------------------------------
+  // Task #263: universal wording, provenance, one verdict word per bar, ships that never overlap
+  // ---------------------------------------------------------------------------
+
+  test('task-gantt Task #263: verdict words, stage fallbacks, provenance text and the repeated-verdict rule', function () {
+    var TG = g.LyraTaskGantt;
+    var words = { approved: 'Approved', changes_requested: 'Changes requested', passed: 'Passed', failed: 'Failed', blocked: 'Blocked',
+                  rolled_back: 'Rolled back', shipped: 'Shipped' };
+    Object.keys(words).forEach(function (k) {
+      assert.eq(TG.verdictChipMeta(k).text, words[k], k);
+      ['HOLD', 'PASS', 'BLOCKED', 'ROLLED BACK'].forEach(function (old) { assert.ok(TG.verdictChipMeta(k).text !== old, k + ' still says ' + old); });
+    });
+    assert.eq(TG.verdictChipMeta('unblocked'), null);
+    assert.eq(TG.verdictChipMeta('constructor'), null, 'a verdict is looked up as data, never as a property of Object');
+    assert.eq(TG.verdictChipMeta(null), null);
+    // Fallback stage names are the universal ones; the server's words win, lane by lane.
+    assert.eq([TG.stageLabel('spec'), TG.stageLabel('build'), TG.stageLabel('review'), TG.stageLabel('qa'), TG.stageLabel('release')].join(','),
+              'Plan,Build,Review,Test,Release');
+    assert.eq(TG.stageLabel('qa', { view: { stage_labels: { qa: 'Verify' } } }), 'Verify');
+    assert.eq(TG.stageLabel('build', { view: { stage_labels: { build: 'Work' } } }), 'Work');
+    assert.eq(TG.stageLabel('nonsense'), 'Other');
+
+    assert.eq(TG.provenanceText({ source: 'record', ref: 'live-20261211-262-1' }), 'Recorded \u00b7 live-20261211-262-1');
+    assert.eq(TG.provenanceText({ source: 'ci', ref: 'run #118' }), 'CI \u00b7 run #118');
+    assert.eq(TG.provenanceText({ source: 'activity', ref: null }), 'From activity');
+    assert.eq(TG.provenanceText({ source: 'text' }), 'Inferred from message text');
+    assert.eq(TG.provenanceText({}), '', 'a version 2 payload has no source');
+    assert.eq(TG.provenanceText(null), '');
+    assert.eq(TG.provenanceText({ source: 'constructor' }), '');
+    assert.eq(TG.provenanceText({ source: 'record', ref: 'a\u0000b\nc' }), 'Recorded \u00b7 abc', 'control characters never reach the tooltip');
+    assert.eq(TG.provenanceText({ source: 'record', ref: 'x'.repeat(100) }).length, 'Recorded \u00b7 '.length + 40);
+    assert.eq(TG.provenanceText({ source: 'record', ref: { tag: 'v1' } }), 'Recorded');
+
+    var passed = TG.verdictChipMeta('passed');
+    assert.ok(TG.repeatsVerdict('Passed', passed));
+    assert.ok(TG.repeatsVerdict('passed', passed));
+    assert.ok(!TG.repeatsVerdict('Test', passed));
+    assert.ok(!TG.repeatsVerdict('Passed', null));
+    assert.ok(!TG.repeatsVerdict('', passed));
+  });
+
+  test('task-gantt Task #263: three releases and the terminal markers clear each other on a desktop and a phone ruler', function () {
+    var TG = g.LyraTaskGantt;
+    var t0 = 1700080000;
+    var win = { start: t0, end: t0 + 12.4 * 3600, folds: [] };
+    [760, 330].forEach(function (width) {
+      var axis = TG.buildFoldAxis(win, width, { phone: width < 400, utc: true });
+      var mks = [
+        { kind: 'open', at: t0, text: 'Open 18:53' },
+        { kind: 'live', at: t0 + 6.25 * 3600, text: 'Shipped \u00b7 live-20261211-262-1' },
+        { kind: 'live', at: t0 + 10.5 * 3600, text: 'Shipped \u00b7 live-20261211-262-2' },
+        { kind: 'live', at: t0 + 11.9 * 3600, text: 'Shipped \u00b7 live-20261211-262-3' },
+        { kind: 'now', at: t0 + 12.4 * 3600, text: 'Now' },
+      ];
+      var lay = TG.layoutMarkers(mks, axis, width);
+      assert.eq(lay.length, 5);
+      for (var r = 0; r < 2; r += 1) {
+        var row = lay.filter(function (m) { return m.row === r; }).sort(function (a, b) { return a.pillX - b.pillX; });
+        for (var i = 1; i < row.length; i += 1) {
+          assert.ok(row[i - 1].pillX + row[i - 1].pillW + 3 <= row[i].pillX,
+            'pills overlap in row ' + r + ' at width ' + width + ': ' + row[i - 1].text + ' / ' + row[i].text);
+        }
+      }
+      lay.forEach(function (m) { assert.ok(m.pillX >= 0 && m.pillX + m.pillW <= width, 'pill leaves the track: ' + m.text); });
+    });
+    // On a phone width the three long ships have to give up their tags: Shipped 1, Shipped 2, Shipped 3 (the tag is on the bar).
+    var phoneAxis = TG.buildFoldAxis(win, 330, { phone: true, utc: true });
+    var phoneLay = TG.layoutMarkers([
+      { kind: 'live', at: t0 + 10.5 * 3600, text: 'Shipped \u00b7 live-20261211-262-2' },
+      { kind: 'live', at: t0 + 11.4 * 3600, text: 'Shipped \u00b7 live-20261211-262-3' },
+      { kind: 'live', at: t0 + 11.9 * 3600, text: 'Shipped \u00b7 live-20261211-262-4' },
+    ], phoneAxis, 330);
+    assert.eq(phoneLay.map(function (m) { return m.text; }).join('|'), 'Shipped 1|Shipped 2|Shipped 3');
+    // One ship keeps its tag; markers that already fit are not touched.
+    var one = TG.layoutMarkers([{ kind: 'live', at: t0 + 6 * 3600, text: 'Shipped \u00b7 live-1' }], phoneAxis, 330);
+    assert.eq(one[0].text, 'Shipped \u00b7 live-1');
   });
 })(typeof window !== 'undefined' ? window : globalThis);

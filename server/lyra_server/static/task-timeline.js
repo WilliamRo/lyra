@@ -7,12 +7,12 @@
   var STAGES = ['request', 'spec', 'kickoff', 'build', 'review', 'rework', 'qa', 'blocked', 'release', 'note'];
   var STAGE_LABELS = {
     request: 'Request',
-    spec: 'Spec',
+    spec: 'Plan',
     kickoff: 'Kickoff',
     build: 'Build',
     review: 'Review',
     rework: 'Rework',
-    qa: 'QA',
+    qa: 'Test',
     blocked: 'Blocked',
     release: 'Release',
     note: 'Note',

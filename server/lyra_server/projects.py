@@ -8,6 +8,7 @@ import unicodedata
 from .attachments import attachment_view
 from .db import loads
 from .events import ApiError
+from .ci import latest_ci_by_task
 from .watchdog import FIELDS as WATCHDOG_FIELDS, clean_watchdog_fields, watchdog_view
 from .progress import AGENT_SHARED_GUESTS, GRANTED_CHATS, PHASE_LABELS
 from .registry import (
@@ -31,7 +32,7 @@ SUMMARY_MAX = 240
 DETAIL_MAX = 2000
 WORKERS_MAX = 8
 HISTORY_SELECT = (
-  "SELECT h.id, h.task_id, CASE WHEN h.kind='status_change' THEN 'status' ELSE h.kind END AS kind, "
+  "SELECT h.id, h.task_id, CASE WHEN h.kind='status_change' THEN 'status' ELSE h.kind END AS kind, h.kind AS stored_kind, "
   'h.summary, h.detail, h.status, h.actor_principal_id, h.created_at, h.worker_ids, h.handoff, '
   "h.stage, h.verdict, h.source_message_id, h.artifact_refs, COALESCE(h.visibility, 'shared') AS visibility, "
   'm_src.conversation_id AS source_conversation_id, '
@@ -199,9 +200,13 @@ def _entry(row, people=None, attachments=None, *, structured=False):
     return out
   raw_stage = row['stage'] if 'stage' in keys else None
   stage, stage_inferred = infer_legacy_stage(row['kind'], row['status'], raw_stage)
+  stored = row['stored_kind'] if 'stored_kind' in keys else row['kind']
   out.update({
     'stage': stage,
     'stage_inferred': stage_inferred,
+    # True for a line somebody posted (milestone, note, or a status line they wrote); False for the rows a save writes
+    # (a card move, an assignee change, a handoff). The kind above hides the difference: both read as "status".
+    'posted': stored in ('milestone', 'note', 'status'),
     'verdict': row['verdict'] if 'verdict' in keys else None,
     'visibility': (row['visibility'] if 'visibility' in keys else None) or 'shared',
     'source_message_id': row['source_message_id'] if 'source_message_id' in keys else None,
@@ -411,6 +416,14 @@ class ProjectsMixin:
           raw = {k: t.pop(k, None) for k in WATCHDOG_FIELDS}
           if can_watch:
             t['watchdog'] = watchdog_view(raw)
+        # Task #262: the newest CI run per task, for the Owner and the project's own agents; a task with no run
+        # carries no `ci` key at all, and guests never reach this code (guest_projects_view).
+        if actor is None or admin or actor['kind'] == 'owner' or (
+            actor['kind'] == 'agent' and any(m['id'] == actor['id'] for m in members)):
+          by_id = {t['id']: t for t in tasks}
+          for tid, summary in latest_ci_by_task(c, pid).items():
+            if tid in by_id:
+              by_id[tid]['ci'] = summary
         counts = {'total': len(tasks), **{s: 0 for s in TASK_STATES}}
         for t in tasks:
           if t['status'] in counts:
@@ -958,6 +971,7 @@ class ProjectsMixin:
         if not self._agent_can_view_conv(
             c, viewer, gantt_cid, 'task', include_all=eff_read_all, allow_read_all=scrub_allow):
           gantt_cid = None
+      ci_projects = self._ci_visible_projects(c, viewer, viewer is None)     # None: the Owner, every project
       gantt = load_gantt_timeline(
         c, task_meta, origin, entries, metrics, now,
         conversation_id=gantt_cid,
@@ -965,6 +979,7 @@ class ProjectsMixin:
         cache_ns=getattr(self.db, 'cache_token', None) if allow_read_all and not mcp_read_all else None,
         visible_people_ids=visible_people_ids,
         allow_release_ref=True,
+        include_ci=ci_projects is None or row['project_id'] in ci_projects,
       )
       return {
         'task': task_meta,

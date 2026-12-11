@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -20,6 +21,48 @@ SCRIPT = Path(__file__).resolve()
 
 def out(obj):
   print(json.dumps(obj, ensure_ascii=False, indent=1))
+
+
+def _ago(ts, now):
+  if not isinstance(ts, (int, float)):
+    return 'unknown time'
+  secs = max(0, int(now - ts))
+  if secs < 90:
+    return f'{secs}s ago'
+  if secs < 5400:
+    return f'{secs // 60}m ago'
+  return f'{secs // 3600}h ago' if secs < 172800 else f'{secs // 86400}d ago'
+
+
+def ci_summary(data, now=None):
+  """A short human reading of GET /api/v1/ci/runs: one line per branch, then the first failure of a red run."""
+  now = time.time() if now is None else now
+  latest = (data or {}).get('latest') or []
+  runs = {r.get('id'): r for r in (data or {}).get('runs') or []}
+  if not latest:
+    return 'No CI runs.'
+  lines = []
+  for r in latest:
+    counts = r.get('counts') or {}
+    line = (f"{r.get('state', '?').upper():9} {r.get('branch')} @ {str(r.get('commit_sha') or '')[:7]}  "
+            f"{counts.get('passed', 0)}/{counts.get('total', 0)} checks passed")
+    if counts.get('failed'):
+      line += f", {counts['failed']} failed"
+    extras = []
+    if r.get('cold_gzip_bytes') is not None:
+      extras.append(f"cold gzip {r['cold_gzip_bytes']}")
+    if r.get('audit_findings') is not None:
+      extras.append(f"audit findings {r['audit_findings']}")
+    if r.get('tier0_eligible') is not None:
+      extras.append('Tier 0 eligible' if r['tier0_eligible'] else 'not Tier 0')
+    line += f"  [{', '.join(extras)}]" if extras else ''
+    lines.append(f"{line}  ({_ago(r.get('updated_at'), now)})")
+    full = runs.get(r.get('id')) or {}
+    bad = next((c for c in full.get('checks') or [] if c.get('state') in ('failed', 'error')), None)
+    if bad:
+      first = (bad.get('excerpt') or '').strip().splitlines()[:1]
+      lines.append(f"    first failure: {bad.get('name')}" + (f" - {first[0][:160]}" if first else ''))
+  return '\n'.join(lines)
 
 
 def _client_and_meta(handle):
@@ -483,6 +526,13 @@ def main(argv=None):
   tt.add_argument('task_id', type=int)
   tt.add_argument('--handle', help='linked identity (defaults to this session)')
 
+  ci = sub.add_parser('ci-status', help='read the fast-CI runs of a task or branch (read-only; no model tokens)')
+  ci.add_argument('--task', type=int, help='task number')
+  ci.add_argument('--branch', help='exact branch name, such as tasks/262-deni or main')
+  ci.add_argument('--limit', type=int, default=5, help='how many recent runs to read (1 to 50, default 5)')
+  ci.add_argument('--json', action='store_true', help='print the server answer as JSON instead of a summary')
+  ci.add_argument('--handle', help='linked identity (defaults to this session)')
+
   sub.add_parser('hook', help='Claude Code hook entry (reads hook JSON on stdin)')
 
   e = sub.add_parser('echo-agent', help='scripted queue-only agent for tests')
@@ -576,6 +626,12 @@ def main(argv=None):
       out(_client(_resolve(a.handle)).history(a.with_, a.limit))
     elif a.cmd == 'task-timeline':
       out(_client(_resolve(a.handle)).task_timeline(a.task_id))
+    elif a.cmd == 'ci-status':
+      data = _client(_resolve(a.handle)).ci_runs(task_id=a.task, branch=a.branch, limit=a.limit)
+      if a.json:
+        out(data)
+      else:
+        print(ci_summary(data))
     elif a.cmd == 'task-event':
       client, cfg, creds = _client_and_meta(_resolve(a.handle))
       refs = {}

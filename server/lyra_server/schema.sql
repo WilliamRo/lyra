@@ -803,3 +803,40 @@ CREATE INDEX IF NOT EXISTS idx_mcp_event_outbox_due ON mcp_event_outbox(state, n
 CREATE INDEX IF NOT EXISTS idx_mcp_event_outbox_riders ON mcp_event_outbox(coalesced_into);
 CREATE INDEX IF NOT EXISTS idx_mcp_event_outbox_bucket ON mcp_event_outbox(subscription_id, conversation_id, comment_thread_id, state);
 -- MCP Events v34 end
+
+-- CI v37 begin
+-- Task #262 (v37): fast-CI run reports. A reporter is a project-bound bearer token that can only POST /api/v1/ci/runs;
+-- only its SHA-256 hash is stored. A run is one push's result: pinned to (branch, commit, tree, base main), the
+-- scrubbed per-check list as JSON, and a few numbers the board shows. task_id resolves from the branch name and only
+-- when that task belongs to the reporter's project. Keep this block and the v37 migration (db.py) in step.
+CREATE TABLE IF NOT EXISTS ci_reporters (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  project_id INTEGER NOT NULL REFERENCES projects(id),
+  token_hash TEXT NOT NULL UNIQUE,
+  created_at REAL NOT NULL,
+  revoked_at REAL,
+  last_used_at REAL
+);
+CREATE TABLE IF NOT EXISTS ci_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  reporter_id INTEGER NOT NULL REFERENCES ci_reporters(id),
+  project_id INTEGER NOT NULL,
+  branch TEXT NOT NULL,
+  commit_sha TEXT NOT NULL,
+  tree_sha TEXT NOT NULL,
+  base_main_sha TEXT NOT NULL,
+  task_id INTEGER,
+  state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'passed', 'failed', 'error', 'cancelled')),
+  checks_json TEXT NOT NULL DEFAULT '[]',
+  cold_gzip_bytes INTEGER,
+  audit_findings INTEGER,
+  tier0_eligible INTEGER CHECK (tier0_eligible IN (0, 1)),
+  started_at REAL,
+  finished_at REAL,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ci_runs_task ON ci_runs(task_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_ci_runs_branch ON ci_runs(branch, updated_at);
+-- CI v37 end

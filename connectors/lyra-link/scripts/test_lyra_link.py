@@ -2850,6 +2850,62 @@ class TelemetryTests(unittest.TestCase):
 
 
 class TaskTimelineCLITests(Base):
+  def test_client_and_cli_ci_status(self):
+    from lyralib.client import Client
+    calls = []
+    run = {'id': 7, 'branch': 'tasks/262-deni', 'commit_sha': 'a' * 40, 'state': 'failed', 'updated_at': 1000.0,
+           'counts': {'total': 3, 'passed': 2, 'failed': 1}, 'cold_gzip_bytes': 357068, 'audit_findings': 0,
+           'tier0_eligible': True}
+    answer = {'latest': [run], 'runs': [{**run, 'checks': [
+      {'name': 'diff check', 'state': 'passed'},
+      {'name': 'server suite', 'state': 'failed', 'excerpt': 'FAIL: test_x (a.B.test_x)\nTraceback...'}]}]}
+
+    def fake_request(method, path, body=None, **_kwargs):
+      calls.append((method, path, body))
+      return answer
+
+    cli = Client('http://127.0.0.1:8740', 'tok')
+    with patch.object(cli, 'request', side_effect=fake_request), patch.object(lyra_link, '_client', return_value=cli):
+      cli.ci_runs()
+      cli.ci_runs(task_id=262)
+      cli.ci_runs(branch='tasks/262-deni', limit=3)
+      cli.ci_runs(task_id=262, branch='main')
+      as_json = io.StringIO()
+      with contextlib.redirect_stdout(as_json):
+        rc_json = lyra_link.main(['ci-status', '--task', '262', '--json', '--handle', 'deni'])
+      human = io.StringIO()
+      with contextlib.redirect_stdout(human):
+        rc_human = lyra_link.main(['ci-status', '--branch', 'tasks/262-deni', '--limit', '2', '--handle', 'deni'])
+    self.assertEqual([c[:2] for c in calls[:4]], [
+      ('GET', '/api/v1/ci/runs'), ('GET', '/api/v1/ci/runs?task_id=262'),
+      ('GET', '/api/v1/ci/runs?branch=tasks%2F262-deni&limit=3'), ('GET', '/api/v1/ci/runs?task_id=262&branch=main')])
+    self.assertEqual(calls[4][1], '/api/v1/ci/runs?task_id=262&limit=5')
+    self.assertEqual(calls[5][1], '/api/v1/ci/runs?branch=tasks%2F262-deni&limit=2')
+    self.assertEqual((rc_json, rc_human), (0, 0))
+    self.assertEqual(json.loads(as_json.getvalue()), answer)
+    text = human.getvalue()
+    self.assertIn('FAILED', text)
+    self.assertIn('tasks/262-deni @ aaaaaaa', text)
+    self.assertIn('2/3 checks passed, 1 failed', text)
+    self.assertIn('cold gzip 357068', text)
+    self.assertIn('Tier 0 eligible', text)
+    self.assertIn('first failure: server suite - FAIL: test_x (a.B.test_x)', text)
+
+  def test_ci_summary_reads_each_state_and_says_when_there_is_nothing(self):
+    self.assertEqual(lyra_link.ci_summary({'latest': [], 'runs': []}), 'No CI runs.')
+    self.assertEqual(lyra_link.ci_summary({}), 'No CI runs.')
+    now = 10_000.0
+    base = {'branch': 'main', 'commit_sha': 'b' * 40, 'counts': {'total': 11, 'passed': 11, 'failed': 0}}
+    for state, updated, ago in (('passed', now - 30, '30s ago'), ('running', now - 600, '10m ago'),
+                                ('cancelled', now - 7200, '2h ago'), ('error', now - 3 * 86400, '3d ago')):
+      line = lyra_link.ci_summary({'latest': [{**base, 'id': 1, 'state': state, 'updated_at': updated}], 'runs': []}, now=now)
+      self.assertIn(state.upper(), line)
+      self.assertIn('11/11 checks passed', line)
+      self.assertNotIn('failed,', line)
+      self.assertIn(ago, line)
+      self.assertNotIn('first failure', line)
+    self.assertIn('unknown time', lyra_link.ci_summary({'latest': [{**base, 'id': 2, 'state': 'queued'}], 'runs': []}, now=now))
+
   def test_client_and_cli_task_event_and_timeline(self):
     from lyralib.client import Client
     calls = []

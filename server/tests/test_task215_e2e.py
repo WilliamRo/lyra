@@ -306,6 +306,7 @@ class Task215E2ETests(unittest.TestCase):
             self.assertAlmostEqual(av['y'] + av['height'] / 2, txt['y'] + txt['height'] / 2, delta=4, msg=layout)
 
   def test_mobile_agents_header_with_custom_order_and_on_demand_seat(self):
+    shots = os.environ.get('LYRA_QA_SHOTS')
     seat = self.board.join('pull-seat', 'Pull seat', '', 'example', checkin=False)
     with self.board.app.db.tx() as db:
       db.execute("UPDATE presence SET connector='mcp' WHERE principal_id=?", (seat.pid,))
@@ -321,21 +322,33 @@ class Task215E2ETests(unittest.TestCase):
           cm.wait_for("!document.getElementById('roster-reset-order').hidden && "
                       "document.getElementById('agents-count').textContent.includes('1 on-demand')")
           cm.wait_for(f"!!document.querySelector('.hook-wait [data-needs-key=\"w:{mid}\"] .avatar')")
-          header = cm.eval("""(() => {
-            const row = document.querySelector('#pane-agents .pane-title-row');
-            const rect = row.getBoundingClientRect();
-            const items = [...row.querySelectorAll('h2,button,#agents-count')];
-            return {left:rect.left, right:rect.right, overflow:row.scrollWidth-row.clientWidth,
-              items:items.map(e => ({...e.getBoundingClientRect().toJSON(), overflow:e.scrollWidth-e.clientWidth}))};
-          })()""")
-          self.assertLessEqual(header['right'], width)
-          self.assertLessEqual(header['overflow'], 0)
-          self.assertEqual(len(header['items']), 4)
-          for item in header['items']:
-            self.assertGreater(item['height'], 0)
-            self.assertGreaterEqual(item['left'], header['left'] - 1)
-            self.assertLessEqual(item['right'], header['right'] + 1)
-            self.assertLessEqual(item['overflow'], 0)
+          self.assertFalse(cm.eval("document.getElementById('roster-reorder-toggle').hidden"))
+          # The seeded count, then a realistic busy board's (M23): one line, nothing wrapped or clipped.
+          for count in (None, '30/30 online \u00b7 1 on-demand'):
+            header = cm.eval(f"""(() => {{
+              const text = {json.dumps(count)};
+              if (text) document.getElementById('agents-count').textContent = text;
+              const row = document.querySelector('#pane-agents .pane-title-row');
+              const rect = row.getBoundingClientRect();
+              const items = [...row.querySelectorAll('h2,button,#agents-count')];
+              return {{left:rect.left, right:rect.right, height:rect.height, overflow:row.scrollWidth-row.clientWidth,
+                items:items.map(e => ({{...e.getBoundingClientRect().toJSON(), overflow:e.scrollWidth-e.clientWidth}}))}};
+            }})()""")
+            self.assertLessEqual(header['right'], width)
+            self.assertLessEqual(header['overflow'], 0)
+            self.assertLess(header['height'], 48, (width, count, header))
+            self.assertEqual(len(header['items']), 4)
+            middle = header['items'][0]['top'] + header['items'][0]['height'] / 2
+            for prev, item in zip([None] + header['items'], header['items']):
+              self.assertGreater(item['height'], 0)
+              self.assertGreaterEqual(item['left'], header['left'] - 1)
+              self.assertLessEqual(item['right'], header['right'] + 1)
+              self.assertLessEqual(item['overflow'], 0, (width, count, item))
+              self.assertAlmostEqual(item['top'] + item['height'] / 2, middle, delta=4, msg=(width, count, header))
+              if prev:
+                self.assertGreaterEqual(item['left'], prev['right'] - 1, (width, count, header))
+          if shots and width == 390:
+            cm.screenshot(str(Path(shots) / 'm23-agents-header-390.png'))
         finally:
           cm.close()
 
