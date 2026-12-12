@@ -113,6 +113,140 @@ IGNORED_IN_BAND_RATE_LIMIT_TYPES = frozenset({
     "seven_day_cowork",
 })
 CLAUDE_USAGE_WINDOWS = (("five_hour", "5-hour window"), ("seven_day", "Weekly window"))
+# Task #264: models with a long-context price tier and the per-request prompt size above which it applies.
+LONG_CONTEXT_THRESHOLDS = {"claude-haiku-5-5": 100000}
+CALL_USAGE_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
+MODEL_USAGE_KEYS = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens")
+
+
+def _counts(values):
+    return all(type(n) is int and 0 <= n <= 10 ** 10 for n in values)
+
+
+def _model_delta(now, prev):
+    if prev is None or not _counts(prev):
+        return None
+    delta = tuple(n - p for n, p in zip(now, prev))
+    return delta if _counts(delta) else None
+
+
+def _billing_model(value):
+    return isinstance(value, str) and value.strip() and value not in ("default", "Default (recommended)")
+
+
+def _call_rows(calls, partial=None):
+    """Group by the response model and per-request price tier, keeping unmeasured output null."""
+    buckets = {}
+    for call in calls:
+        model = call["model"]
+        base = re.sub(r"-\d{8}$", "", re.sub(r"\[[^\]]*\]$", "", model.lower()))
+        limit = LONG_CONTEXT_THRESHOLDS.get(base)
+        prompt = sum(call.get(k, 0) for k in CALL_USAGE_KEYS[:3])
+        key = model, limit is not None and prompt > limit
+        buckets.setdefault(key, []).append(call)
+
+    rows = []
+    for (model, lc), group in buckets.items():
+        def total(key):
+            values = [call[key] for call in group if key in call]
+            return sum(values) if values else None
+
+        if partial is not None and any("output_tokens" not in call for call in group):
+            partial.add((model, lc))
+        rows.append(dict(model=model, long_context=lc, input_tokens=total("input_tokens"),
+                         cache_read_tokens=total("cache_read_input_tokens"),
+                         cache_write_tokens=total("cache_creation_input_tokens"),
+                         output_tokens=total("output_tokens"), thinking_tokens=None, cost_usd=None, cost_verified=False))
+
+    return rows
+
+
+def billing_rows(calls, result=None, seen=None, *, provider="anthropic", resumed=False, partial=None):
+    """Use measured calls first. A result may complete a matching bucket, never add to it."""
+    result = result if isinstance(result, dict) else {}
+    reported = result.get("modelUsage")
+    reported = reported if isinstance(reported, dict) else {}
+    partial = set() if partial is None else partial
+    rows = _call_rows(calls.values(), partial)
+    # result.usage is turn-wide. Do not distribute it across models or price tiers.
+    usage = result.get("usage")
+    if isinstance(usage, dict) and len(rows) <= 1:
+        model = rows[0]["model"] if rows else result.get("model")
+        if not _billing_model(model) and len(reported) == 1:
+            model = next(iter(reported))
+        counted = {m for m, item in reported.items() if isinstance(item, dict) and any(k in item for k in MODEL_USAGE_KEYS)}
+        if (_billing_model(model) and not counted - {model}
+                and _counts([usage.get("input_tokens"), usage.get("output_tokens")])):
+            if not rows:
+                measured = {k: usage[k] for k in CALL_USAGE_KEYS if _counts([usage.get(k)])}
+                rows = _call_rows([dict(measured, model=model)])
+            else:
+                r = rows[0]
+                if all((r[k] or 0) == usage.get(src, 0) for k, src in zip(
+                        ("input_tokens", "cache_read_tokens", "cache_write_tokens"), CALL_USAGE_KEYS[:3])):
+                    if usage["output_tokens"] >= (r["output_tokens"] or 0):
+                        r["output_tokens"] = usage["output_tokens"]
+                        partial.discard((model, r["long_context"]))
+
+    # Some processes return lifetime modelUsage counters, others return this operation.
+    # Resolve the reading against prompt counts, not output (which may still be a stub).
+    by_model = {}
+    for r in rows:
+        by_model.setdefault(r["model"], []).append(r)
+    seen = {} if seen is None else seen
+    extras = []
+    observed = set()
+    has_response_model = bool(set(by_model).intersection(reported))
+    for model, entry in reported.items():
+        if not _billing_model(model) or not isinstance(entry, dict):
+            continue
+        now = tuple(entry.get(k) for k in MODEL_USAGE_KEYS)
+        if not _counts(now):
+            continue
+        observed.add(model)
+        known = model in seen
+        prev = seen.get(model)
+        seen[model] = {k: entry.get(k) for k in MODEL_USAGE_KEYS + ("costUSD",)}
+        delta = _model_delta(now, tuple(prev.get(k) for k in MODEL_USAGE_KEYS) if prev else None)
+        mine = by_model.get(model, [])
+        if not mine:
+            # A background-only model can have no assistant frames. A resumed process's
+            # first total is a baseline. Do not relabel an unmatched response model.
+            counts = delta if known else (None if resumed else now)
+            if counts and any(counts) and (not rows or has_response_model):
+                inp, out, read, write = counts
+                extras.append(dict(model=model, input_tokens=inp, output_tokens=out,
+                                   cache_read_input_tokens=read, cache_creation_input_tokens=write))
+            continue
+        if len(mine) != 1:
+            continue
+        r = mine[0]
+        want = (r["input_tokens"], r["cache_read_tokens"] or 0, r["cache_write_tokens"] or 0)
+        def matches(t):
+            return t and (t[0], t[2], t[3]) == want and t[1] >= (r["output_tokens"] or 0)
+        if matches(delta):
+            cost = entry.get("costUSD")
+            if type(cost) in (int, float) and type(prev.get("costUSD")) in (int, float):
+                cost -= prev["costUSD"]
+            else:
+                cost = None
+            r["output_tokens"] = delta[1]
+        elif matches(now) and (delta is None or any(delta)):
+            cost = entry.get("costUSD")
+            r["output_tokens"] = now[1]
+        else:
+            continue
+        partial.discard((model, r["long_context"]))
+        if provider == "anthropic" and type(cost) in (int, float) and math.isfinite(cost) and cost >= 0:
+            r["cost_usd"] = round(float(cost), 9)
+    # A billed call with no matching aggregate breaks the counter chain.
+    # The next model-only snapshot must not bill the call a second time.
+    for model in by_model.keys() - observed:
+        seen[model] = None
+    rows.extend(_call_rows(extras))
+    return [r for r in rows if any(r[k] for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"))]
+
+
 USAGE_POLL_TIMEOUT = 10
 UNSUPPORTED_CONTROL_RE = re.compile(
     r"(?i)(?:(?:unknown|unsupported|unrecognized|not\s+implemented|not\s+supported)\s+"
@@ -1474,8 +1608,10 @@ class ClaudeSession:
         quota_cache=None,
         quota_interval_seconds=CLAUDE_MIN_INTERVAL,
         auth_mode="subscription",
+        billing_provider="anthropic",
     ):
         self.auth_mode = auth_mode
+        self.billing_provider = billing_provider
         self.workspace = Path(workspace).resolve()
         self.on_event = on_event
         self.policy = policy
@@ -1610,6 +1746,7 @@ class ClaudeSession:
         resumed_from = resume_id if isinstance(resume_id, str) and resume_id else None
         sid_arg = resumed_from
         for attempt in range(2):
+            self._billing_resumed = bool(sid_arg)
             self.session_id = sid_arg
             self._prompt_sent = False
             self._pre_prompt_resume_rejected = False
@@ -2173,14 +2310,27 @@ class ClaudeSession:
         self.last_update = time.monotonic()
         parent_id = msg.get("parent_tool_use_id")
         is_subagent = isinstance(parent_id, str) and bool(parent_id)
+        if ftype == "assistant":
+            self._note_call_usage(msg.get("message"))
 
         if ftype == "stream_event":
-            if is_subagent:
-                return
             ev = msg.get("event")
             if not isinstance(ev, dict):
                 return
             ev_type = ev.get("type")
+            lane = parent_id if is_subagent else None
+            if ev_type == "message_start":
+                message = ev.get("message")
+                self._usage_streams.pop(lane, None)
+                if isinstance(message, dict):
+                    self._usage_streams[lane] = {k: message.get(k) for k in ("id", "model")}
+                    self._note_call_usage(message)
+            elif ev_type == "message_delta" and lane in self._usage_streams:
+                self._note_call_usage({**self._usage_streams[lane], "usage": ev.get("usage")})
+            elif ev_type == "message_stop":
+                self._usage_streams.pop(lane, None)
+            if is_subagent:
+                return
             if ev_type == "message_start":
                 self._msg_has_delta = False
             elif ev_type == "content_block_delta":
@@ -2588,6 +2738,9 @@ class ClaudeSession:
         self._tool_kinds = {}
         self._subagent_parents = {}
         self._thought = ThoughtHeadline()
+        self._usage_calls = {}
+        self._usage_streams = {}
+        self._billing_emitted = False
 
     def _end(self):
         self.operation = None
@@ -2604,12 +2757,48 @@ class ClaudeSession:
             return self.terminal.result()
         raise TransportError("agent_exited")
 
+    def _note_call_usage(self, message):
+        """Task #264: one API call's usage, keyed by message id; later frames of the same call only raise the counts."""
+        if not isinstance(message, dict) or not isinstance(message.get("usage"), dict):
+            return
+        mid, model = message.get("id"), message.get("model")
+        if not isinstance(mid, str) or not mid or not _billing_model(model):
+            return
+        calls = getattr(self, "_usage_calls", None)
+        if calls is None:
+            calls = self._usage_calls = {}
+        seen = calls.setdefault(mid, {"model": model})
+        for key in CALL_USAGE_KEYS:
+            value = message["usage"].get(key)
+            if type(value) is int and value >= 0:
+                seen[key] = max(seen.get(key, 0), value)
+
+    def _emit_billing(self, result):
+        if getattr(self, "_billing_emitted", False):
+            return
+        self._billing_emitted = True
+        operation = getattr(self, "operation", "prompt")
+        calls, self._usage_calls = getattr(self, "_usage_calls", None) or {}, {}
+        if not hasattr(self, "_model_usage_seen") or self._model_usage_conn is not self.connection:
+            self._model_usage_conn, self._model_usage_seen = self.connection, {}      # a new process: a new total
+        partial = set()
+        try:
+            rows = billing_rows(calls, result, self._model_usage_seen, provider=getattr(self, "billing_provider", None),
+                                resumed=getattr(self, "_billing_resumed", False), partial=partial)
+        except (TypeError, ValueError, KeyError, OverflowError):
+            rows = []
+        if rows:
+            self.on_event({"kind": "billing", "rows": rows, "operation": operation})
+        if not rows or partial or any(r["output_tokens"] is None or r["input_tokens"] is None for r in rows):
+            self.on_event({"kind": "billing.missing", "operation": operation})
+
     async def prompt(self, text):
         if self.policy not in ("read_only", "deny_all", "workspace_write", "allow_all", "full_access"):
             raise TransportError("unknown_permission_policy")
         self._begin("prompt")
         self.on_event({"kind": "turn.started"})
         conn = self.connection
+        sent = False
         can_bypass = self.allow_bypass and self.policy in ("allow_all", "full_access") and (
             not self.host_mode or self.unrestricted_turn
         )
@@ -2621,6 +2810,7 @@ class ClaudeSession:
                 return {"stopReason": "cancelled"}
             prepared = self.prepare_prompt(text) if self.prepare_prompt else text
             self._prompt_sent = True
+            sent = True
             await conn.write({
                 "type": "user",
                 "session_id": self.session_id or "",
@@ -2629,6 +2819,7 @@ class ClaudeSession:
             })
             self._started.set()
             result = await self._wait_terminal()
+            self._emit_billing(result)       # Task #264: before the outcome, also for failed and cancelled turns
             cancelled = self._stop_requested
             tokens = self._last_top_tokens
             if tokens is not None:
@@ -2654,10 +2845,14 @@ class ClaudeSession:
             })
             return {"stopReason": reason}
         except Incompatible as exc:
+            if sent:
+                self._emit_billing(None)
             self.incompatible = exc.kind
             await self.close()
             raise
         except (RpcError, TransportError, OSError, asyncio.TimeoutError) as exc:
+            if sent:
+                self._emit_billing(None)     # the calls already made were billed even though the turn broke
             if self._stop_requested:
                 self.on_event({"kind": "turn.finished", "stop_reason": "cancelled", "cancel_reason": "interrupt"})
                 await self.close()
@@ -2666,6 +2861,8 @@ class ClaudeSession:
             await self.close()
             raise
         except asyncio.CancelledError:
+            if sent:
+                self._emit_billing(None)
             await self.close()
             raise
         finally:
@@ -2725,6 +2922,7 @@ class ClaudeSession:
                     "parent_tool_use_id": None,
                 })
                 result = await self._wait_terminal()
+                self._emit_billing(result)
                 if not self._compacted or result.get("is_error") or result.get("subtype") != "success":
                     raise TransportError("compact_rejected")
                 tokens = self._post_compact_tokens if self._post_compact_tokens is not None else self._last_top_tokens
@@ -2739,6 +2937,7 @@ class ClaudeSession:
             await self.close()
             raise
         finally:
+            self._emit_billing(None)
             self._end()
 
     @property

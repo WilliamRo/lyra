@@ -321,14 +321,14 @@ class AttachmentMixin:
       summaries[mid] = (count + 1, first_file)
     return summaries
 
-  def excerpt(self, row, limit, summary=None):
+  def excerpt(self, row, limit, summary=None, mask=None):
     if row['body'].strip():
-      return row['body'][:limit]
+      return (mask.text(row['body']) if mask else row['body'])[:limit]
     if summary is None:
       summary = self.attachment_excerpts([row['id']]).get(row['id'], (0, None))
     count, first_file = summary
     if first_file:
-      return ('[File] ' + first_file)[:limit]
+      return ('[File] ' + (mask.text(first_file) if mask else first_file))[:limit]
     return '[Image]' if count == 1 else f'[Image x{count}]' if count else ''
 
   def attachment_capabilities(self, c, ids, sender_id):

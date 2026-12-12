@@ -16,7 +16,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 37
+SCHEMA_VERSION = 40
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
   'ON pools(provider, account_key) WHERE account_key IS NOT NULL'
@@ -760,6 +760,16 @@ COMMIT;""")
       if v == 36:
         self._migrate_v37()
         v = 37
+      if v == 37:
+        self._migrate_v38()
+        v = 38
+      if v == 38:
+        ddl = _schema_sql().split('-- Gantt corrections v39 begin', 1)[1].split('-- Gantt corrections v39 end', 1)[0]
+        self.conn.executescript('BEGIN IMMEDIATE;' + ddl + "UPDATE meta SET value='39' WHERE key='schema_version'; COMMIT;")
+        v = 39
+      if v == 39:
+        self._migrate_v40()
+        v = 40
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -855,6 +865,55 @@ COMMIT;""")
     """Task #262: the fast-CI tables. Additive and idempotent (CREATE ... IF NOT EXISTS), one transaction with the bump."""
     ddl = _schema_sql().split('-- CI v37 begin', 1)[1].split('-- CI v37 end', 1)[0]
     self.conn.executescript('BEGIN IMMEDIATE;' + ddl + "UPDATE meta SET value='37' WHERE key='schema_version'; COMMIT;")
+
+  def _migrate_v38(self):
+    """Task #264: API spend (usage ledger, price overrides, reconciliations), the soft monthly cap on API pools and the
+    connector release and billing mode on presence. Additive: the new columns are added only when missing, and the
+    columns, tables and version bump are one transaction. scripts/downgrade_v38.py undoes it after exporting the data."""
+    ddl = _schema_sql().split('-- Usage v38 begin', 1)[1].split('-- Usage v38 end', 1)[0]
+    pool_cols = {r[1] for r in self.conn.execute('PRAGMA table_info(pools)')}
+    pres_cols = {r[1] for r in self.conn.execute('PRAGMA table_info(presence)')}
+    steps = ['BEGIN IMMEDIATE;']
+    if 'monthly_cap_nusd' not in pool_cols:
+      steps.append('ALTER TABLE pools ADD COLUMN monthly_cap_nusd INTEGER;')
+    for col in ('connector_release', 'billing_mode'):
+      if col not in pres_cols:
+        steps.append(f'ALTER TABLE presence ADD COLUMN {col} TEXT;')
+    steps.append(ddl)
+    steps.append("UPDATE meta SET value='38' WHERE key='schema_version'; COMMIT;")
+    self.conn.executescript(''.join(steps))
+
+  def _migrate_v40(self):
+    """Keep v39 ledger rows in place. Rebuild only the bill table to allow NULL USD and token fields."""
+    schema = _schema_sql()
+    ddl = schema.split('-- Billing v40 begin', 1)[1].split('-- Billing v40 end', 1)[0]
+    with self.tx() as c:
+      for table, additions in (
+          ('pools', ('monthly_cap_nanos INTEGER', 'monthly_cap_currency TEXT')),
+          ('usage_ledger', ("currency TEXT NOT NULL DEFAULT 'USD'", 'cost_nanos INTEGER', 'cost_amount_nanos INTEGER',
+                            'cost_currency TEXT', 'usage_missing INTEGER NOT NULL DEFAULT 0 CHECK (usage_missing IN (0, 1))',
+                            'usage_source TEXT'))):
+        existing = {r[1] for r in c.execute(f'PRAGMA table_info({table})')}
+        for col in additions:
+          if col.split()[0] not in existing:
+            c.execute(f'ALTER TABLE {table} ADD COLUMN {col}')
+      cols = [r[1] for r in c.execute('PRAGMA table_info(billing_reconciliations)')]
+      if 'official_nanos' not in cols:
+        # Self-references must point at the copy, including chains of corrections.
+        table = re.search(r'CREATE TABLE IF NOT EXISTS billing_reconciliations \(.*?\n\);', schema, re.S).group()
+        c.execute(table.replace('billing_reconciliations', 'bills_v40'))
+        names = ','.join(cols)
+        c.execute(f'INSERT INTO bills_v40({names}) SELECT {names} FROM billing_reconciliations')
+        c.execute('DROP TABLE billing_reconciliations')
+        c.execute('ALTER TABLE bills_v40 RENAME TO billing_reconciliations')
+        c.execute('CREATE INDEX idx_billing_recon_pool ON billing_reconciliations(pool_id, period_end)')
+      for statement in ddl.split(';'):
+        if statement.strip():
+          c.execute(statement)
+      prior_caps = c.execute('SELECT id,monthly_cap_nusd FROM pools WHERE monthly_cap_nusd IS NOT NULL '
+                             'AND NOT EXISTS (SELECT 1 FROM pool_caps WHERE pool_id=pools.id)').fetchall()
+      c.executemany("INSERT INTO pool_caps(pool_id,currency,cap_nanos,effective_from) VALUES (?,'USD',?,0)", prior_caps)
+      c.execute("UPDATE meta SET value='40' WHERE key='schema_version'")
 
   # --- access --------------------------------------------------------------
 

@@ -14,12 +14,13 @@ import unicodedata
 from .attachments import attachment_view
 from .db import dumps, loads
 from .events import ApiError
+from .guest_redact import MASK, for_viewer, mask_credentials, reject_secrets
 from .guests import (
   GUEST_CHATS, GUEST_CONVS, can_see_person, guest_chat_allowed,
   guest_conv_allowed, human_dm_peer_status, is_active_human,
 )
 from .progress import (
-  GRANTED_CHATS, audience, clean_bullet_full_text, clean_bullet_summary,
+  audience, clean_bullet_full_text, clean_bullet_summary,
   coarse_progress, enforce_packet_full_text_budget, strip_owner_bullet_fields,
 )
 from .pins import MAX_PINS_PER_CONVERSATION
@@ -736,9 +737,7 @@ class MessagingMixin:
       repair = (final and orig['hook_online'] and orig['hook_seen'] is not None
                 and now - orig['hook_seen'] <= self.settings.checkin_ttl_sec
                 and loads(orig['hook_caps'], {}).get('hook_repair') is True)
-      warnings = self.message_hook_warnings(sender, conv, body, comment_thread_id is not None,
-                                            awaiting_owner, hook_fallback, final, repair, c=c)
-      warning_json = dumps(warnings) if warnings else None
+      targets = []
       if group_chat:
         mode = (mode or 'queue').lower()
         msg_priority, sender_tier = self._authorize_steer_mode(sender, mode)
@@ -774,6 +773,14 @@ class MessagingMixin:
                              'break-in steering in group chats must target one admitted agent')
             if targets[0]['id'] == sender['id']:
               raise ApiError(422, 'self_steer', 'cannot break in on yourself')
+
+      has_agent_target = any(t['kind'] == 'agent' and t['status'] == 'admitted' for t in targets)
+      warnings = self.message_hook_warnings(sender, conv, body, comment_thread_id is not None,
+                                            awaiting_owner, hook_fallback, final, repair, c=c,
+                                            has_agent_target=has_agent_target)
+      reject_secrets(body)
+      warning_json = dumps(warnings) if warnings else None
+      if group_chat:
         required = self.attachment_capabilities(c, ids, sender['id'])
         for target in targets:
           self.check_attachment_support(target, required)
@@ -991,12 +998,12 @@ class MessagingMixin:
   def _parse_progress_fields(summary, bullets):
     if summary is not None and not isinstance(summary, str):
       raise ApiError(422, 'bad_progress', 'summary must be text')
-    summary = summary[:240] if summary else None
+    summary = mask_credentials(summary)[:240] if summary else None
     if bullets is not None:
       if not isinstance(bullets, list) or len(bullets) > 12:
         raise ApiError(422, 'bad_progress', 'expected at most 12 bullets')
       cleaned = []
-      for b in bullets:
+      for b in mask_credentials(bullets):
         if (not isinstance(b, dict) or not isinstance(b.get('text'), str) or not b['text'].strip()
             or b.get('state') not in ('done', 'active', 'pending')):
           raise ApiError(422, 'bad_progress', 'invalid progress bullet')
@@ -1101,9 +1108,6 @@ class MessagingMixin:
           raise ApiError(403, 'not_recipient', 'only the recipient can update progress')
         prev = c.execute('SELECT phase, summary, bullets FROM message_progress WHERE message_id=?', (mid,)).fetchone()
       visibility = audience(c, m['conversation_id'], m['sender_kind'])
-      raw_summary, raw_bullets = summary, bullets
-      if visibility == 'coarse':
-        summary, bullets = coarse_progress(phase, bullets)
       break_in_transition = (
         phase == 'working'
         and summary == 'Break in'
@@ -1161,8 +1165,8 @@ class MessagingMixin:
         op_sum, op_bul = (None, None)
         if owner_prog is not None:
           op_sum, op_bul = owner_prog
-        elif visibility == 'coarse' and (raw_summary is not None or raw_bullets is not None):
-          op_sum, op_bul = raw_summary, raw_bullets
+        elif visibility == 'coarse':
+          op_sum, op_bul = summary, bullets
         if op_sum is not None or op_bul is not None:
           if self._can_update_owner_progress(c, actor['id'], mid):
             c.execute(
@@ -1398,6 +1402,7 @@ class MessagingMixin:
       for r in batched('SELECT message_id, sender_tier, status, did_interrupt FROM agent_steer WHERE message_id IN ({marks})',
                        steer_ids)
     } if steer_ids else {})
+    mask = for_viewer(self.db, viewer)
     out = []
     for mid in found:
       m = rows[mid]
@@ -1406,7 +1411,7 @@ class MessagingMixin:
       o = quoted.get(m['reply_to_id']) if m['reply_to_id'] else None
       if o and o['conversation_id'] == m['conversation_id']:
         reply_to = {'id': o['id'], 'sender_name': o['display_name'],
-                    'excerpt': self.excerpt(o, 160, summary=summaries.get(o['id'], (0, None)))}
+                    'excerpt': self.excerpt(o, 160, mask=mask, summary=summaries.get(o['id'], (0, None)))}
       ct_id = m['comment_thread_id']
       st_row = steers.get(mid)
       out.append({
@@ -1531,8 +1536,6 @@ class MessagingMixin:
         candidates.setdefault(r['message_id'], []).append((1, r, r['recipient_id']))
     if not candidates:
       return {}
-    chats = {rows[mid]['conversation_id'] for mid in candidates if rows[mid]['conversation_kind'] in ('project', 'task')}
-    shared = {r['id'] for r in batched(GRANTED_CHATS + ' AND cv.id IN ({marks})', chats)} if chats else set()
     owners = list({owner for cands in candidates.values() for _k, _r, owner in cands})
     presence = {r['principal_id']: r for r in batched(
       'SELECT principal_id, status, activity_state, activity_since, last_activity_at FROM presence '
@@ -1559,8 +1562,7 @@ class MessagingMixin:
       if isinstance(act, (int, float)) and act > ref:
         ref = act
       summary, bullets = r['summary'], loads(r['bullets'])
-      if rows[mid]['sender_kind'] not in ('owner', 'agent', 'system') or (
-          rows[mid]['conversation_id'] in shared and not viewer_is_owner):
+      if viewer is not None and 'kind' in viewer.keys() and viewer['kind'] == 'guest':
         summary, bullets = coarse_progress(r['phase'], bullets)
       elif not viewer_is_owner and isinstance(bullets, list):
         bullets = strip_owner_bullet_fields(bullets)
@@ -1676,6 +1678,7 @@ class MessagingMixin:
           last_mentioned = {r[0] for r in self._batched(
             'SELECT message_id FROM message_mentions WHERE principal_id=? AND message_id IN ({marks})',
             last_ids, head=(viewer['id'],))}
+    mask = for_viewer(self.db, viewer)
     out = []
     for cv in rows:
       mem = members.get(cv['id'], [])
@@ -1704,7 +1707,7 @@ class MessagingMixin:
                      'kind': m['kind'], 'status': m['status'], 'role': m['role'],
                      'avatar': loads(m['avatar'])} for m in mem],
         'read_only': ro,
-        'last': ({'id': last['id'], 'excerpt': self.excerpt(last, 120, summary=summaries.get(last['id'], (0, None))),
+        'last': ({'id': last['id'], 'excerpt': self.excerpt(last, 120, mask=mask, summary=summaries.get(last['id'], (0, None))),
                   'created_at': last['created_at'], 'sender_id': last['sender_id'],
                   'mentions_me': last['id'] in last_mentioned} if last else None),
       }
@@ -2019,7 +2022,7 @@ class MessagingMixin:
         ok, read_only_reason = human_dm_peer_status(self.db.conn, viewer, peer)
         read_only = not ok
       can_pin, _, _ = self._can_pin_in_conv(self.db.conn, conv, viewer)
-      pins = self._conversation_pins(self.db.conn, conv_id)
+      pins = self._conversation_pins(self.db.conn, conv_id, for_viewer(self.db, viewer))
     lim = max(1, min(int(limit or 200), 500))
     total_count = int(self.db.one(
       'SELECT COUNT(*) FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL', (conv_id,))[0])
@@ -2167,10 +2170,23 @@ class MessagingMixin:
       'JOIN conversations cv ON cv.id = m.conversation_id '
       'LEFT JOIN projects pr ON pr.id = cv.project_id '
       'LEFT JOIN tasks tk ON tk.id = cv.task_id '
-      f"WHERE {' AND '.join(where)} ORDER BY {order} LIMIT ?"
+      f"WHERE {' AND '.join(where)} ORDER BY {order}"
     )
-    rows = self.db.all(sql, (*args, *order_args, lim))
     ql = q.lower()
+    mask = for_viewer(self.db, viewer)
+    if mask:
+      # LIKE is only a candidate filter. Neither a masked hit nor the replacement marker may consume a
+      # result slot, determine next_before or affect snippet position. Exact message-id navigation still works.
+      rows = []
+      with self.db.lock:
+        for raw in self.db.conn.execute(sql, (*args, *order_args)):
+          visible = mask.text(raw['body'])
+          if (id_hit and raw['id'] == exact) or any(ql in part.lower() for part in visible.split(MASK)):
+            rows.append({**raw, 'body': visible})
+            if len(rows) == lim:
+              break
+    else:
+      rows = self.db.all(sql + ' LIMIT ?', (*args, *order_args, lim))
     results = []
     for r in rows:
       flat = re.sub(r'\s+', ' ', r['body'] or '').strip()
@@ -2180,7 +2196,7 @@ class MessagingMixin:
         end = min(len(flat), pos + len(q) + 90)
         snip = ('...' if start > 0 else '') + flat[start:end] + ('...' if end < len(flat) else '')
       else:
-        snip = self.excerpt(r, 140)
+        snip = self.excerpt(r, 140, mask=mask)
       results.append({
         'id': r['id'],
         'conversation_id': r['conversation_id'],
@@ -2191,11 +2207,13 @@ class MessagingMixin:
         'sender': {'id': r['sender_id'], 'display_name': r['sender_name'],
                    'handle': r['sender_handle'], 'kind': r['sender_kind']},
         'snippet': snip,
-        'excerpt': self.excerpt(r, 120),
+        'excerpt': self.excerpt(r, 120, mask=mask),
         'created_at': r['created_at'],
       })
     more = len(rows) == lim
-    return {'query': q, 'results': results, 'next_before': results[-1]['id'] if more and results else None}
+    # A selectively scrubbed query echo would itself identify a configured term, even with no hits.
+    page = {'query': '' if mask else q, 'results': results, 'next_before': results[-1]['id'] if more and results else None}
+    return mask.project(page) if mask else page
 
   def message_location(self, viewer, mid, include_all=False):
     m = self.db.one('SELECT m.id, m.conversation_id, m.comment_thread_id, ct.parent_message_id, cv.kind '

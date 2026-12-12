@@ -349,12 +349,13 @@ class _BrowserProcess:
     args = [binary, '--headless=new', '--no-first-run', '--no-default-browser-check',
             '--disable-gpu', '--disable-extensions', '--disable-background-networking', '--disable-sync',
             '--hide-scrollbars', '--mute-audio', '--force-color-profile=srgb',
-            # Headless Linux hosts without a physical pointing device default desktop targets to
-            # (hover: none); pin fine+hover defaults while mobile=True touch emulation overrides them.
+            # Model a mouse-only desktop even on touchscreen hosts. Otherwise Windows can
+            # advertise ten touch points alongside a fine pointer and preload touch modules.
+            # mobile=True overrides this profile with five touch points and a coarse pointer.
             # Note: Emulation.setTouchEmulationEnabled(enabled=False) reverts Blink to host OS
             # WebPreferences until the next navigation/reload or fresh target, so tests needing
             # (hover: hover) and (pointer: fine) must navigate/reload or open a new desktop target.
-            '--blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2',
+            '--blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2,maxTouchPoints=0',
             f'--user-data-dir={self.profile}', 'about:blank']
     if scrollbars:            # a browser that draws scrollbars, for tests that measure them (the others hide them)
       args.remove('--hide-scrollbars')

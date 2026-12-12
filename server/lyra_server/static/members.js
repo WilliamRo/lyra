@@ -274,7 +274,8 @@ function drawerPerson(state, ctx, person) {
     const work = workText(a) || (a.waiting ? a.waiting + ' waiting' : '');
     if (pres.provider) line.append(prov(pres.provider, 14, providerName(pres.provider)));
     if (pres.status?.context_pct != null) line.append(ctxRing(pres.status.context_pct));
-    if (pres.status?.model) line.append(h('span', {class:'drawer-model', text:pres.status.model}));
+    const model = pres.status?.model;            // Task #279: by its Model-menu label, as on the Agents row
+    if (model) line.append(h('span', {class:'drawer-model', text:B.findModel(B.modelCatalog(a), model)?.label || model}));
     info.append(h('div', {class:'member-secondary'}, a.hold ? h('span', {class:'pill hold', text:'held'}) : null,
       statusPill(a), work ? h('span', {class:'member-work', 'data-tip':work, text:work}) : null));
     const revision = S.board.org_memory_revision;
@@ -371,7 +372,6 @@ function reconcileMemberNodes(parent, nodes) {
 
 function clearMemberSettings() {
   const band = $('members-settings');
-  band.querySelector('select')?.dispatchEvent(new Event('lyra-select-dismiss', {bubbles:true}));
   band.replaceChildren();
   band.hidden = true;
 }
@@ -726,33 +726,28 @@ async function changeDrawer(action, id, replacement, impact, handoff) {
   }
 }
 
-// At phone width the sheet owns plain arrows on its closed Status picker; select.js
-// leaves ArrowUp/ArrowDown to this listener regardless of lazy load order, while an
-// open listbox keeps its own keys.
+// Move through the drawer's personal switch or editor and its member controls.
 window.addEventListener('keydown', ev => {
   if (!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(ev.key) || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.isComposing) return;
   const dialog = ev.target.closest?.('#members-drawer[open]');
-  if (!dialog || !mqPhone.matches || ev.target.matches('select:is(:open), [role="listbox"]')) return;
+  if (!dialog || !mqPhone.matches) return;
   const band = $('members-settings');
-  const notification = band.querySelector('#chat-notify-toggle');
-  if (!notification) return;
-  const status = liveControl(band.querySelector('.lyra-select'));
+  const setting = band.querySelector('button');
+  if (!setting) return;
   const summary = dialog.querySelector('.drawer-memory-summary');
   const firstRow = $('members-body').querySelector('.member-controls button:not(:disabled)');
   const close = $('members-close'), add = $('members-add');
   const target = ev.target;
   let next;
-  if (target === close && ev.key === 'ArrowDown') next = add.hidden ? notification : add;
-  else if (target === add && ev.key === 'ArrowDown') next = notification;
+  if (target === close && ev.key === 'ArrowDown') next = add.hidden ? setting : add;
+  else if (target === add && ev.key === 'ArrowDown') next = setting;
   else if (band.contains(target)) {
-    if (ev.key === 'ArrowLeft' && target === status) next = notification;
-    if (ev.key === 'ArrowRight' && target === notification) next = status;
     if (ev.key === 'ArrowUp') next = close;
     if (ev.key === 'ArrowDown') next = summary || firstRow || target;
   } else if (target === summary) {
-    if (ev.key === 'ArrowUp') next = notification;
+    if (ev.key === 'ArrowUp') next = setting;
     if (ev.key === 'ArrowDown') next = firstRow;
-  } else if (target === firstRow && ev.key === 'ArrowUp') next = summary || notification;
+  } else if (target === firstRow && ev.key === 'ArrowUp') next = summary || setting;
   if (!next) return;
   ev.preventDefault();
   ev.stopImmediatePropagation();
@@ -847,5 +842,198 @@ function initMemberDrawer() {
         (i + (ev.key === 'ArrowUp' ? -1 : 1) + rows.length) % rows.length;
       const target = controls(rows[j]); target[Math.min(k,target.length-1)].focus();
     }
+  });
+}
+
+function textareaAtEdge(ta, dir) {
+  if (ta.selectionStart !== ta.selectionEnd) return false;
+  const pos = ta.selectionStart, val = ta.value;
+  if (!val) return true;
+  if (dir < 0 && pos === 0) return true;
+  if (dir < 0 && val.lastIndexOf('\n', pos - 1) !== -1) return false;
+  if (dir > 0 && pos === val.length) return true;
+  if (dir > 0 && val.indexOf('\n', pos) !== -1) return false;
+  const cs = getComputedStyle(ta);
+  const mirror = document.createElement('div');
+  const mark = () => h('span', { text: '\u200b' });
+  const first = mark(), caret = mark(), last = mark();
+  const s = mirror.style;
+  s.position = 'fixed'; s.left = '-9999px'; s.top = '0'; s.visibility = 'hidden';
+  s.boxSizing = 'content-box';
+  s.width = Math.max(1, ta.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight)) + 'px';
+  s.font = cs.font; s.letterSpacing = cs.letterSpacing; s.wordSpacing = cs.wordSpacing;
+  s.lineHeight = cs.lineHeight; s.tabSize = cs.tabSize;
+  s.whiteSpace = 'pre-wrap'; s.overflowWrap = 'break-word'; s.wordBreak = cs.wordBreak;
+  mirror.append(first, val.slice(0, pos), caret, val.slice(pos), last);
+  document.body.append(mirror);
+  try {
+    const targetTop = caret.getBoundingClientRect().top;
+    const edgeTop = (dir < 0 ? first : last).getBoundingClientRect().top;
+    return Math.abs(targetTop - edgeTop) < 2;
+  } finally {
+    mirror.remove();
+  }
+}
+
+// Task #100: shared keyboard route for .form-sheet dialogs (Up/Down step fields, Left/Right step rows,
+// Ctrl/Cmd+Enter submits; Tab stays suppressed globally per owner rule).
+function formRoute(dialog) {
+  if (!dialog) return;
+  const visible = el => !!el && !el.disabled && !el.hidden && !el.closest('[hidden]') && el.getClientRects().length > 0;
+  const controlFor = el => {
+    if (el.classList.contains('lyra-select')) {
+      const trigger = el.querySelector(':scope > .select-trigger:not([aria-hidden="true"])');
+      if (visible(trigger)) return trigger;
+      const native = el.querySelector(':scope > select');
+      return visible(native) ? native : null;
+    }
+    return visible(el) ? el : null;
+  };
+  const rowControls = container => {
+    const out = [], seen = new Set();
+    for (const el of container.querySelectorAll('.lyra-select, input:not([type="hidden"]), textarea, select, button')) {
+      if (!el.classList.contains('lyra-select') && el.closest('.lyra-select')) continue;
+      const target = controlFor(el);
+      if (target && !seen.has(target)) { seen.add(target); out.push(target); }
+    }
+    return out;
+  };
+  const formRows = form => {
+    const rows = [];
+    for (const child of form.children) {
+      if (!visible(child)) continue;
+      if (child.matches('.member-picker')) {
+        const modeGroup = child.querySelector(':scope > .assign-mode');
+        if (visible(modeGroup)) rows.push({ kind: 'radiogroup', el: modeGroup });
+        const autoPanel = child.querySelector(':scope > .auto-panel');
+        if (visible(autoPanel)) {
+          const fromEl = autoPanel.querySelector(':scope > .auto-controls .lyra-select') || autoPanel.querySelector('#tf-auto-from');
+          const fromCtrl = fromEl ? controlFor(fromEl) : null;
+          if (fromCtrl) rows.push({ kind: 'row', items: [fromCtrl] });
+          const counts = autoPanel.querySelector(':scope > .auto-controls .auto-count');
+          if (visible(counts)) rows.push({ kind: 'radiogroup', el: counts });
+          const emptyBtn = autoPanel.querySelector(':scope > .auto-preview .auto-empty button');
+          if (visible(emptyBtn)) rows.push({ kind: 'row', items: [emptyBtn] });
+        } else {
+          rows.push({ kind: 'picker', root: child });
+        }
+        continue;
+      }
+      const items = rowControls(child);
+      if (items.length) rows.push({ kind: 'row', items });
+    }
+    return rows;
+  };
+  const focusRow = (entry, dir) => {
+    if (!entry) return;
+    if (entry.kind === 'radiogroup') {
+      (entry.el.querySelector('[aria-checked="true"]') || entry.el.querySelector('[role="radio"]'))?.focus();
+    } else if (entry.kind === 'picker') {
+      const root = entry.root;
+      const strip = root.querySelector('.member-strip');
+      const filter = root.querySelector('input[type="search"]');
+      const grid = root.querySelector('.member-grid');
+      const stripLead = () => strip?.querySelector('.lead-radio[aria-checked="true"]') || strip?.querySelector('.lead-radio');
+      const gridButtons = grid ? [...grid.querySelectorAll('button:not(:disabled)')] : [];
+      if (dir > 0) {
+        (stripLead() || (visible(filter) ? filter : null) || gridButtons[0])?.focus();
+      } else if (gridButtons.length) {
+        const cols = Math.max(1, getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length);
+        gridButtons[Math.floor((gridButtons.length - 1) / cols) * cols]?.focus();
+      } else {
+        ((visible(filter) ? filter : null) || stripLead())?.focus();
+      }
+    } else {
+      entry.items[0]?.focus();
+    }
+  };
+  dialog.addEventListener('keydown', (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
+    const form = dialog.querySelector('form');
+    if (!form) return;
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key === 'Enter') {
+      ev.preventDefault();
+      const submit = form.querySelector('[type="submit"]');
+      if (!submit || !submit.disabled) form.requestSubmit();
+      return;
+    }
+    if (ev.defaultPrevented || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+    if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(ev.key)) return;
+    if (ev.target.closest?.('[role="listbox"], [role="menu"]')) return;
+    const rows = formRows(form);
+    const rowIndex = rows.findIndex(r => r.items ? r.items.includes(ev.target)
+      : r.el ? r.el.contains(ev.target) : r.root.contains(ev.target));
+    if (rowIndex < 0) return;
+    const entry = rows[rowIndex];
+    if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+      if (entry.kind !== 'row' || entry.items.length < 2 || ['INPUT', 'TEXTAREA'].includes(ev.target.tagName)) return;
+      const col = entry.items.indexOf(ev.target);
+      if (col < 0) return;
+      ev.preventDefault();
+      entry.items[col + (ev.key === 'ArrowRight' ? 1 : -1)]?.focus();
+      return;
+    }
+    const dir = ev.key === 'ArrowDown' ? 1 : -1;
+    if (ev.target.tagName === 'TEXTAREA' && !textareaAtEdge(ev.target, dir)) return;
+    ev.preventDefault();
+    if (rows[rowIndex + dir]) focusRow(rows[rowIndex + dir], dir);
+  });
+}
+
+formRoute($('project-dialog'));
+formRoute($('task-dialog'));
+
+// The two editors already need the member picker. Keep their personal preference draft here too.
+function mountChatNotification(prefix, record, opener) {
+  const slot = $(prefix + '-watchdog');
+  const form = slot.closest('form');
+  form._opener = opener;
+  form._notification = null;
+  form.querySelector('.chat-notification')?.remove();
+  if (isGuest() || !record) return;
+  const task = prefix === 'tf';
+  const c = task ? { id: record.conversation_id, kind: 'task' }
+    : S.convs.find(chat => chat.kind === 'project' && chat.id === record.conversation_id);
+  if (c?.id == null) return;
+  const initial = B.groupMentionsOnly(c, S.view);
+  let draft = initial;
+  const mode = h('small', { class: 'muted' });
+  const toggle = h('button', { type:'button', class:'mode-toggle', id:prefix + '-notify', role:'switch',
+    onclick: () => { draft = !draft; paint(); } }, notificationTrack());
+  function paint() {
+    mode.textContent = draft ? 'Mentions only' : 'All messages';
+    toggle.setAttribute('aria-checked', String(!draft));
+  }
+  paint();
+  slot.after(h('label', { class:'chat-notification', for:toggle.id },
+    h('span', {}, 'Notifications for this chat (only you)', mode), toggle));
+
+  // Compare the editable values, ignoring transient controls such as the member filter.
+  const fields = task ? ['title','desc','priority','blocked'] : ['name','desc'];
+  const snapshot = (status = $(prefix + '-status').value) => JSON.stringify([status,
+    fields.map(key => $(prefix + '-' + key).value), memberPickers.get(form.querySelector('.member-picker').id),
+    slot._wd?.fields() || {}]);
+  // A preset such as Blocked is already an edit. Using their version resets only the record baseline.
+  let original = snapshot(record.status);
+  form._notification = {
+    resetRecord() { original = snapshot(); },
+    pending() {
+      if (initial === draft) return null;
+      const mode = draft;
+      return { only: !(task && conflictTask) && snapshot() === original, apply: () => updateGroupSetting(c, mode) };
+    },
+  };
+}
+
+for (const id of ['project-form', 'task-form']) {
+  const form = $(id), dialog = form.closest('dialog');
+  dialog.addEventListener('close', () => {
+    if (dialog.open) return;
+    const key = form._opener?.dataset.focus;
+    form._opener = form._notification = null;
+    form.querySelector('.chat-notification')?.remove();
+    // A preference repaint can replace the Projects opener before native focus restoration.
+    if (key && (document.activeElement === document.body || dialog.contains(document.activeElement)))
+      document.querySelector('[data-focus="' + CSS.escape(key) + '"]')?.focus({preventScroll:true});
   });
 }

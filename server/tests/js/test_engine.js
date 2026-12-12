@@ -1620,6 +1620,21 @@
       { id: '', label: 'nameless' }, { id: 'gpt-x', label: 'duplicate' }] };
     var c = LB.modelCatalog(agent(openai));
     assert.deep(c.models.map(function (m) { return m.id; }), ['gpt-x'], 'models need a unique id');
+    // Task #279: rows name the running model by its Model-menu label, else by the reported id.
+    var acp = { hot_switch: true, models: [{ id: '["deepseek-official","deepseek-flash"]', label: 'DeepSeek-V4.1-Flash', efforts: [] },
+      { id: 'opus', label: 'Opus 5.5', efforts: ['high'] }] };
+    var label = function (model, cat) { var m = LB.findModel(LB.modelCatalog(agent(cat)), model); return m ? m.label : model; };
+    assert.eq(label('["deepseek-official","deepseek-flash"]', acp), 'DeepSeek-V4.1-Flash', 'opaque ACP id');
+    assert.eq(label('opus', acp), 'Opus 5.5', 'shorthand id');
+    assert.eq(label('OPUS', acp), 'Opus 5.5', 'case-insensitive');
+    assert.eq(label('Opus 5.5', acp), 'Opus 5.5', 'already the label');
+    assert.eq(label('gpt-6.3-astra', acp), 'gpt-6.3-astra', 'unmatched: the reported id');
+    assert.eq(label('default', null), 'default', 'no catalog: the reported id');
+    // An exact id wins over an earlier case-insensitive one (the server accepts case-distinct ids).
+    var nova = { hot_switch: true, models: [{ id: 'nova', label: 'Nova Local' }, { id: 'NOVA', label: 'Nova Remote' }] };
+    assert.eq(label('NOVA', nova), 'Nova Remote', 'exact id first');
+    assert.eq(label('nova', nova), 'Nova Local', 'exact id first, lower case');
+    assert.eq(label('Nova', nova), 'Nova Local', 'no exact id: the first case-insensitive one');
     assert.deep(c.models[0].efforts, ['minimal', 'low', 'high'], 'efforts unique and non-empty');
     assert.eq(c.models[0].default_effort, null, 'a default outside the list is ignored');
     assert.eq(LB.modelCatalog(agent(null)), null);
@@ -2553,7 +2568,10 @@
     assert.ok(cpHas(r, 'codex login --with-api-key'), 'mentions codex auth.json alternative');
     assert.ok(cpHas(r, '"compact": false') && cpHas(r, '"auto_compact_pct": null') && cpHas(r, '"account_report": false'), 'disables unsupported relay compaction/account');
     assert.ok(cpHas(r, 'ANTHROPIC_API_KEY') && cpHas(r, 'ANTHROPIC_AUTH_TOKEN'), 'explains Claude env stripping');
-    assert.ok(cpHas(r, 'firstParty') && cpHas(r, 'claude.ai'), 'explains why Legatus claude is first-party only');
+    assert.ok(cpHas(r, 'firstParty') && cpHas(r, 'claude.ai'), 'explains the default subscription-mode check');
+    assert.ok(cpHas(r, '"auth_mode": "api_key"') && cpHas(r, 'connectors/legatus/examples/host.claude-api.json'), 'offers the Legatus API-key seat');
+    assert.ok(cpHas(r, '`"handle": "ds-claude"`') && cpHas(r, '`"server": "https://board.example.com"`'), 'API-key seat uses the invite handle and board');
+    assert.ok(!/do not use legatus|cannot use legatus/i.test(r), 'never says DeepSeek cannot use Legatus');
     assert.ok(cpHas(r, 'https://api.deepseek.com/anthropic'), 'includes full HTTPS DeepSeek endpoint example');
     assert.ok(!cpHas(r, 'printf'), 'never embeds invite code in a piped shell command');
     assert.eq(r.split('RLY88').length - 1, 1, 'invite code appears once on header line only');
@@ -3352,6 +3370,17 @@
       TG.formatWorkerTooltip({ display_name: 'Dev', kind: 'agent', provider: 'openai', model: 'gpt-5.4' }),
       'Dev · OpenAI · gpt-5.4'
     );
+    // Task #279: with a board agent whose catalog knows the model, the tooltip uses its label.
+    var priorAgentById = rootObj.agentById;
+    rootObj.agentById = function (id) {
+      return id === 7 ? { id: 7, presence: { model_catalog: { models: [{ id: 'opus', label: 'Opus 5.5' }] }, status: {} } } : null;
+    };
+    try {
+      assert.eq(TG.formatWorkerTooltip({ id: 7, display_name: 'Dev', kind: 'agent', provider: 'anthropic', model: 'opus', effort: 'high' }),
+        'Dev · Anthropic · Opus 5.5 · effort high');
+      assert.eq(TG.formatWorkerTooltip({ id: 8, display_name: 'Eve', kind: 'agent', provider: 'anthropic', model: 'opus' }),
+        'Eve · Anthropic · opus', 'unknown agent: the reported id');
+    } finally { rootObj.agentById = priorAgentById; }
     assert.eq(
       TG.formatWorkerTooltip({ display_name: 'William', kind: 'human', provider: 'anthropic', model: 'should-hide', effort: 'high' }),
       'William'
@@ -3674,6 +3703,53 @@
     assert.eq(roomForOne.indexOf(501), -1);
     assert.eq(roomForOne[498], 500);
     assert.eq(roomForOne[499], 499);
+  });
+
+  test('chat swipe: direction lock, deliberate distance, flick, reversal and cancellation', function () {
+    const step = g.LyraChatSwipe.step;
+    const at = (type, x, t, y = 0) => ({
+      type, clientX: x, clientY: y, timeStamp: t, pointerType: 'touch', pointerId: 1, isPrimary: true,
+    });
+    const down = at('pointerdown', 0, 0);
+    const start = { ...step(null, down, 1.02), width: 400 };
+    const move = (x, t, y) => step(start, at('pointermove', x, t, y));
+    const lift = (s, t, reduce) => step(s, at('pointerup', s.dx, t), 1, reduce);
+    assert.eq(step(null, down, 1.021), null);
+    for (const pointerType of ['mouse', 'pen']) assert.eq(step(null, { ...down, pointerType }), null);
+    assert.eq(step(null, { ...down, isPrimary: false }), null);
+    assert.eq(move(-10, 20), null);
+    assert.eq(move(15, 20, 10), null);
+    assert.eq(move(16, 20, 10).locked, true);
+    assert.eq(move(9, 20).locked, false);
+    assert.eq(move(10, 400).locked, true);
+    assert.eq(move(10, 401), null);
+    assert.eq(lift(move(39, 30), 31).commit, false);
+    assert.eq(lift(move(40, 80), 90).commit, true);
+    assert.eq(lift(move(60, 70), 220).commit, false);
+    assert.eq(lift(move(60, 180), 181).commit, false);
+    assert.eq(lift(move(139, 350), 351).commit, false);
+    const locked = move(140, 350);
+    const end = lift(locked, 351);
+    assert.ok(end.done && end.commit && end.ms === 180);
+    assert.eq(lift(end, 352), end);
+    assert.eq(lift(locked, 351, true).ms, 0);
+    // A slow 60% swipe on a phone can roll back a few pixels on the last move or the lift.
+    const peak = step({ ...move(30, 80), width: 390 }, at('pointermove', 234, 600));
+    for (const roll of [1, 2, 3, 19]) {
+      assert.eq(lift(step(peak, at('pointermove', 234 - roll, 616)), 617).commit, true);
+      assert.eq(step(peak, at('pointerup', 234 - roll, 601)).commit, true);
+    }
+    assert.eq(lift(step(peak, at('pointermove', 214, 616)), 617).commit, false);
+    const retreat = step(peak, at('pointermove', 120, 640));
+    assert.eq(lift(retreat, 641).commit, false);
+    assert.eq(lift(step(retreat, at('pointermove', 122, 642)), 643).commit, false);
+    const reversed = step(move(240, 100), at('pointermove', 190, 120));
+    assert.eq(lift(reversed, 121).commit, false);
+    for (const type of ['pointercancel', 'touchcancel', 'pointerdown']) {
+      const cancel = step(locked, { type, pointerId: 2 }, 1, true);
+      assert.ok(cancel.done && !cancel.commit && cancel.ms === 0);
+      assert.eq(lift(cancel, 400).commit, false);
+    }
   });
 
   test('viewport-zoom: pure math anchor invariance, clamp, snap, pan, and shortcuts', function () {

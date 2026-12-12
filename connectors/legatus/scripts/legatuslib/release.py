@@ -170,6 +170,30 @@ def announce_serving(root, selection):
         return identity
 
 
+def running_release(root, selection):
+    """Task #264: {tag, legatus_tree, protocol} of the managed release this process runs, sent at check-in so the Owner
+    sees Legatus drift. A source checkout, a missing pin or anything unreadable reports nothing (the board then shows an
+    unknown build, never an alarm)."""
+    try:
+        if not (root / "release/active.json").is_file():
+            return None
+        if selection is None:
+            pointers = read_pointers(root)
+            selection = pointers["active"]["tag"], pointers["active"]["tree"], pointers["activation"]
+        tag = valid_tag(selection[0])
+        base = root / "release" / tag
+        if (base / "connectors/legatus/scripts/legatuslib/release.py").resolve() != Path(__file__).resolve():
+            return None
+        pin = json.loads((base / "pin.json").read_text(encoding="utf-8"))
+        tree = pin.get("legatus_tree")
+        protocol = int((base / PROTOCOL_FILE).read_bytes().strip() or b"0")
+        if not isinstance(tree, str) or not HEX.fullmatch(tree) or protocol < 1:
+            return None
+        return {"tag": tag, "legatus_tree": tree, "protocol": protocol}
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return None
+
+
 def is_serving(root, pointers):
     from lyralib import procwatch
     receipt = store.read_json(root / "serving.json") or {}

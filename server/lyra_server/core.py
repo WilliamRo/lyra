@@ -10,6 +10,7 @@ import time
 from . import __version__
 from .accounts import AccountsMixin
 from .attachments import AttachmentMixin
+from .billing import BillingMixin
 from .ci import CiMixin
 from .db import Database, loads
 from .events import ApiError, EventLog
@@ -35,7 +36,7 @@ log = logging.getLogger('lyra')
 
 
 class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin, DiaryMixin, AccountsMixin, GuestsMixin,
-           RegistryMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, CiMixin):
+           RegistryMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, CiMixin, BillingMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
   def __init__(self, settings, clock=time.time):
@@ -282,6 +283,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Questions
       role_badges = self.role_badges()
       projects = self.projects_view(board_agents={a['id']: a['current_work'] for a in agents})
       pools = [pool for provider in self.usage_view(include_account_label=False) for pool in provider['pools']]
+      self.owner_billing_projection(self.db.conn, agents, pools, now)     # Task #264: the Owner board only
       needs_you = self.policy_needs_you(owner) if owner else []
       comment_needs = self.owner_comment_needs(self.db.conn, owner['id']) if owner else []
       roster_order = self.roster_order_view(self.db.conn)
@@ -416,6 +418,11 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Questions
         aliases = {r['host']: r['display_name'] for r in self.db.all('SELECT host, display_name FROM host_aliases')}
         hosts = self._hosts_view(host_inputs, aliases)
         pools = [pool for provider in self.usage_view(include_account_label=False) for pool in provider['pools']]
+        # Task #264: the same Owner-only spend and Legatus labels as the full board, so a presence refresh keeps them.
+        projected = [dict(entry, id=int(aid)) for aid, entry in agents_map.items()]
+        self.owner_billing_projection(self.db.conn, projected, pools, now)
+        for a in projected:
+          agents_map[str(a['id'])].update({k: a[k] for k in ('spend', 'legatus') if k in a})
       last_event_id = self.events.latest_id()
     out = {
       'slice': slice_name,

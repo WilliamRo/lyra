@@ -22,7 +22,7 @@ import test_server as fixture
 from legatuslib import attachments, config, host
 from legatuslib.acp import AcpSession
 from legatuslib.connector import LyraError, model_adapter, store
-from legatuslib.events import Summary, ThoughtHeadline, guest_denial, normalize
+from legatuslib.events import CANCEL_REPLIES, Summary, ThoughtHeadline, guest_denial, normalize
 from legatuslib.models import ModelChoices
 from legatuslib.jsonrpc import TransportError
 from legatuslib.session import INTRODUCTION_VERSION, NO_TEXT, REPLY_ATTEMPTS, RESTARTED, Session, TRUNCATED
@@ -1009,7 +1009,7 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
         self.assertEqual(self.prompt_count(), 0)
 
-    def test_claim_model_refresh_keeps_working_progress_until_turn_finishes(self):
+    def test_claimrefresh_keeps_working_progress_until_turn_finishes(self):
         msg = self.send("check active progress")
         mid = msg["id"]
 
@@ -1313,6 +1313,10 @@ class Loopback(Isolated, fixture.ServerCase):
         replies = [m for m in page["messages"] if (m.get("reply_to") or {}).get("id") == mid]
         return attempts, replies, record
 
+    @staticmethod
+    def fallback_rules(reply):
+        return [w["rule_id"] for w in reply.get("hook_warnings") or [] if w.get("reason") == "repair_fallback"]
+
     def test_hookrepair_succeeds_without_echoing_rejected_text(self):
         original = f"Open {PurePosixPath('/home', 'fixture-user', 'notes.md')}."
         sent, replies, record = self.hook_exchange("no_local_paths", "hard_block", [original, "All done."])
@@ -1334,11 +1338,11 @@ class Loopback(Isolated, fixture.ServerCase):
         broken = "```lyra-questions\n{}\n```"
         sent, replies, record = self.hook_exchange("valid_question_card", "repair_or_mark",
                                                    [broken], enforces_reads=False)
-        self.assertEqual([flag for _, flag in sent], [None, None])
-        self.assertEqual([m["body"] for m in replies], [sent[-1][0]])
-        self.assertIn("Work Inspector", replies[0]["body"])
-        self.assertNotIn(broken, replies[0]["body"])
-        self.assertEqual(record["hook_repair_attempts"], 0)
+        # Without verified tool denial the original draft goes out marked, never a hard-block notice.
+        self.assertEqual(sent, [(broken, None), (broken, True)])
+        self.assertEqual([m["body"] for m in replies], [broken])
+        self.assertEqual(self.fallback_rules(replies[0]), [record["hook_rule_id"]])
+        self.assertEqual((record["hook_repair_attempts"], record["hook_fallback"]), (0, True))
 
     def test_hookresume_repairs_after_board_outage_and_host_restart(self):
         original = f"Open {PurePosixPath('/home', 'fixture-user', 'notes.md')}."
@@ -1356,6 +1360,28 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual([m["body"] for m in replies], [revised])
         self.assertIn("repair_fallback", [w.get("reason") for w in replies[0]["hook_warnings"]])
         self.assertEqual(record["hook_repair_attempts"], 1)
+
+    def test_hookcleanmark_posts_only_revised_body(self):
+        broken = "```lyra-questions\n{}\n```"
+        sent, replies, record = self.hook_exchange("valid_question_card", "repair_or_mark", [broken, "All done."])
+        self.assertEqual(sent, [(broken, None), ("All done.", None)])
+        self.assertEqual([(m["body"], m.get("hook_warnings") or []) for m in replies], [("All done.", [])])
+        self.assertEqual((record["hook_repair_attempts"], record["hook_fallback"]), (1, False))
+
+    def test_hookfailedmark_resends_original_marked(self):
+        broken = "```lyra-questions\n{}\n```"
+        # A blank revision is not a usable final answer, so the repair turn fails.
+        sent, replies, record = self.hook_exchange("valid_question_card", "repair_or_mark", [broken, "   "])
+        self.assertEqual(sent, [(broken, None), (broken, True)])
+        self.assertEqual([m["body"] for m in replies], [broken])
+        self.assertEqual(self.fallback_rules(replies[0]), [record["hook_rule_id"]])
+        self.assertEqual((record["hook_repair_attempts"], record["hook_fallback"]), (1, True))
+
+    def test_hooksilentmark_discards_original_draft(self):
+        broken = "```lyra-questions\n{}\n```"
+        sent, replies, record = self.hook_exchange("valid_question_card", "repair_or_mark", [broken, "<no-reply>"])
+        self.assertEqual((sent, replies, record["outcome"]), ([(broken, None)], [], "no_reply"))
+        self.assertIsNone(record["pending_draft"])
 
     def test_hooksilent_repair_can_finish_without_a_reply(self):
         original = f"Open {PurePosixPath('/home', 'fixture-user', 'notes.md')}."
@@ -1431,6 +1457,111 @@ class Loopback(Isolated, fixture.ServerCase):
             self.assertIn("Work Inspector", second.args[1])
             self.assertEqual(store.ledger_get(self.h, mid)["hook_repair_attempts"], 1)
         asyncio.run(go())
+
+    @staticmethod
+    def policy_rejection(action):
+        return LyraError(422, "policy_rejected", body={
+            "rule_id": 103, "rule_name": "Review", "action": action, "hint": "Revise the reply.",
+        })
+
+    def assert_no_pending_pads(self):
+        self.assertFalse(list((store.hdir(self.h) / "pending-reply-pads").glob("*")))
+
+    def deliver_without_session(self, mid, original, action):
+        async def go():
+            worker = self.session()
+            rec = worker.drafts.save(self.h, mid, original)
+            with patch.object(worker.client, "reply", side_effect=[self.policy_rejection(action), {}]) as sender:
+                self.assertIsNone(worker.deliver(mid, rec))
+            return sender.call_args_list
+        return asyncio.run(go())
+
+    def test_hooknosessionblock_posts_placeholder(self):
+        mid, original = 10004, "Draft rejected by a privacy rule"
+        key = f"legatus-{self.h}-{mid}"
+        first, second = self.deliver_without_session(mid, original, "hard_block")
+        self.assertEqual((first.args[1], first.kwargs), (original, {"client_msg_id": key}))
+        self.assertEqual(second.kwargs, {"client_msg_id": key})
+        self.assertNotIn(original, second.args[1])
+        self.assertIn("Work Inspector", second.args[1])
+        record = store.ledger_get(self.h, mid)
+        self.assertEqual((record["state"], record["hook_placeholder"], record["hook_fallback"]), ("acked", True, False))
+        self.assert_no_pending_pads()
+
+    def test_hooknosessionmark_resends_original_marked(self):
+        mid, original = 10005, "Draft rejected by a repairable rule"
+        key = f"legatus-{self.h}-{mid}"
+        first, second = self.deliver_without_session(mid, original, "repair_or_mark")
+        self.assertEqual((first.args[1], first.kwargs), (original, {"client_msg_id": key}))
+        self.assertEqual((second.args[1], second.kwargs), (original, {"client_msg_id": key, "hook_fallback": True}))
+        record = store.ledger_get(self.h, mid)
+        self.assertEqual((record["state"], record["hook_fallback"], record["hook_rule_id"]), ("acked", True, 103))
+        self.assertFalse(record.get("hook_placeholder"))
+        self.assert_no_pending_pads()
+
+    def test_hookfallbackblock_posts_placeholder_after_marked_original(self):
+        self.definition["providers"]["agy"]["enforces_read_permission"] = False
+        self.save_config()
+        mid, original = 10006, "Draft rejected by a repairable rule"
+        key = f"legatus-{self.h}-{mid}"
+
+        async def go():
+            worker = self.session()
+            rec = worker.drafts.save(self.h, mid, original, hook_session_id="fixture-session")
+            with patch.object(worker.client, "reply", side_effect=self.policy_rejection("repair_or_mark")):
+                notice = worker.deliver(mid, rec)
+            self.assertEqual(notice.action, "repair_or_mark")
+            # The provider cannot run a repair turn. The marked original then meets a rule now set to hard_block.
+            with patch.object(worker.client, "reply", side_effect=[self.policy_rejection("hard_block"), {}]) as sender, \
+                    patch.object(worker.adapter, "prompt") as prompt:
+                self.assertIsNone(await worker._repair_final(mid, notice))
+                prompt.assert_not_called()
+            return sender.call_args_list
+
+        first, second = asyncio.run(go())
+        self.assertEqual((first.args[1], first.kwargs), (original, {"client_msg_id": key, "hook_fallback": True}))
+        self.assertEqual(second.kwargs, {"client_msg_id": key})
+        self.assertNotIn(original, second.args[1])
+        self.assertIn("Work Inspector", second.args[1])
+        record = store.ledger_get(self.h, mid)
+        self.assertEqual((record["state"], record["hook_prompt"], record["hook_repair_attempts"]), ("acked", None, 0))
+        self.assert_no_pending_pads()
+
+    def test_hookcancelmark_drops_original_draft(self):
+        self.definition["providers"]["agy"]["enforces_read_permission"] = True
+        self.save_config()
+        original = "Draft rejected by a repairable rule"
+
+        async def repair(mid, reason):
+            worker = self.session()
+            await worker.connect()
+            try:
+                worker.save(last_provider_mid=mid)
+                rec = worker.drafts.save(self.h, mid, original, hook_session_id=worker.adapter.session_id)
+                with patch.object(worker.client, "reply", side_effect=self.policy_rejection("repair_or_mark")):
+                    notice = worker.deliver(mid, rec)
+
+                async def cancelled(text):
+                    worker.cancel_reason = reason
+                    return {"stopReason": "cancelled"}
+
+                with patch.object(worker.adapter, "prompt", cancelled), \
+                        patch.object(worker.client, "reply", return_value={}) as posted:
+                    await worker._repair_final(mid, notice)
+                return posted.call_args_list
+            finally:
+                worker.cancel_reason = None
+                await worker.disconnect()
+
+        posts = asyncio.run(repair(10007, "interrupt"))
+        self.assertEqual([(c.args[1], c.kwargs) for c in posts],
+                         [(CANCEL_REPLIES["interrupt"], {"client_msg_id": f"legatus-{self.h}-10007"})])
+        self.assertEqual(store.ledger_get(self.h, 10007)["state"], "acked")
+        self.assertEqual(asyncio.run(repair(10008, "steer")), [])
+        self.assertEqual(store.ledger_get(self.h, 10008)["outcome"], "steer_paused")
+        for mid in (10007, 10008):
+            self.assertIsNone(store.ledger_get(self.h, mid)["pending_draft"])
+        self.assert_no_pending_pads()
 
     def test_hookstartup_requires_fresh_presence_before_replaying_marked_reply(self):
         term = "replay-fixture.invalid"
@@ -1563,11 +1694,21 @@ class Loopback(Isolated, fixture.ServerCase):
     def test_hooklost_retries_only_the_saved_notice_after_losing_its_response(self):
         self.check_saved_notice_after_failed_start(lose_response=True)
 
-    def check_saved_notice_after_failed_start(self, *, lose_response):
+    def test_hookunavailablemark_resends_original_when_repair_provider_fails(self):
+        self.check_saved_notice_after_failed_start(lose_response=False, action="repair_or_mark")
+
+    def test_hooklostmark_retries_only_the_marked_original(self):
+        self.check_saved_notice_after_failed_start(lose_response=True, action="repair_or_mark")
+
+    def check_saved_notice_after_failed_start(self, *, lose_response, action="hard_block"):
         self.definition["providers"]["agy"]["enforces_read_permission"] = True
         self.save_config()
+        if action == "hard_block":
+            kind, draft = "no_local_paths", f"Open {PurePosixPath('/home', 'fixture-user', 'notes.md')}."
+        else:
+            kind, draft = "valid_question_card", "```lyra-questions\n{}\n```"
         rule = self.api(self.owner_client, "POST", "hooks", {
-            "name": "Card review", "kind": "valid_question_card", "action": "repair_or_mark",
+            "name": "Card review", "kind": kind, "action": action,
         })["hook"]
         self.addCleanup(self.owner_client.call, "DELETE", f"/api/v1/hooks/{rule['id']}")
         msg = self.send("Send the result.")
@@ -1581,7 +1722,8 @@ class Loopback(Isolated, fixture.ServerCase):
             try:
                 await worker.connect()
                 worker.save(last_provider_mid=mid)
-                rec = worker.drafts.save(self.h, mid, "```lyra-questions\n{}\n```",
+                # This fixture represents a new Owner DM. A legacy path would be masked before the hook.
+                rec = worker.drafts.save(self.h, mid, draft, owner_dm=True, guest=False, operational_plaintext=True,
                                          hook_session_id=worker.adapter.session_id, reply_client_msg_id=key)
                 notice = await asyncio.to_thread(worker.deliver, mid, rec)
                 self.assertTrue(store.ledger_get(self.h, mid)["hook_prompt"])
@@ -1589,7 +1731,9 @@ class Loopback(Isolated, fixture.ServerCase):
             finally:
                 await worker.disconnect()
 
-        body = asyncio.run(rejected_draft())
+        placeholder = asyncio.run(rejected_draft())
+        # A hard block replays its saved notice. A repairable rule replays the original draft, marked.
+        body, marked = (placeholder, False) if action == "hard_block" else (draft, True)
         reply = self.app.reply
         posts = []
 
@@ -1603,10 +1747,12 @@ class Loopback(Isolated, fixture.ServerCase):
         with patch.object(self.app, "reply", side_effect=accept):
             states = self.failed_provider_starts(mid)
         self.assertEqual(states, [("reply_pending", "reply_pending" if lose_response else "acked"), ("acked", "acked")])
-        self.assertEqual(posts, [(body, key, False)] * (2 if lose_response else 1))
+        self.assertEqual(posts, [(body, key, marked)] * (2 if lose_response else 1))
         self.assertEqual(self.answers(msg), [body])
         record = store.ledger_get(self.h, mid)
         self.assertEqual((record["state"], record["hook_prompt"], record["hook_repair_attempts"]), ("acked", None, 0))
+        self.assertEqual((record["hook_fallback"], record["hook_rule_id"]), (marked, rule["id"]))
+        self.assertFalse(list((store.hdir(self.h) / "pending-reply-pads").glob("*")))
 
     def test_hookreaction_settles_before_failed_provider_start(self):
         msg = self.send("FYI")
@@ -2256,14 +2402,174 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertNotIn("PRIVATE", str(payloads))
         self.assertNotIn("PRIVATE", str(store.ledger_get(self.h, msg["id"])))
 
+    def test_owner_dm_name_survives_prompt_reply_and_restart(self):
+        msg = self.send("Tell me a joke")
+        # Match the Board fixture's Owner display name, including a case difference.
+        self.fake([{"update": {"sessionUpdate": "agent_message_chunk",
+                              "content": {"type": "text", "text": "Good job, Owner! Bearer FixtureSecret142"}}}])
+        expected = "Good job, Owner! Bearer …"
+
+        async def interrupt_delivery():
+            worker = self.session()
+            await worker.connect()
+            try:
+                with patch.object(worker.client, "reply", side_effect=LyraError(503, "unavailable")) as post, \
+                        patch.object(worker.adapter, "prompt", wraps=worker.adapter.prompt) as prompt:
+                    with self.assertRaises(LyraError):
+                        await worker.step(True)
+                label = "from Owner (@owner, kind=owner)"
+                self.assertIn(label, prompt.call_args.args[0])
+                sibling = dict(msg, id=msg["id"] + 1)
+                self.assertEqual(worker.envelope_batch([msg, sibling]).count(label), 3)
+                self.assertNotIn(label, worker.envelope(dict(msg, conversation_kind="task")))
+                self.assertEqual(post.call_args.args[1], expected)
+                record = store.ledger_get(self.h, msg["id"])
+                self.assertEqual(worker.drafts.read(record), expected)
+            finally:
+                await worker.disconnect()
+
+        with patch.dict(os.environ, {"USER": "owner"}):
+            asyncio.run(interrupt_delivery())
+            self.cli("run", "--once")
+        self.assertEqual(self.answers(msg), [expected])
+        self.assertEqual(self.prompt_count(), 1)
+
+    @patch.dict(os.environ, USER="fixture-user")
+    @patch("socket.gethostname", return_value="fixture-host")
+    def test_operational_progress_pending_draft_and_restart(self, _host):
+        project = self.owner_client.call("POST", "/api/v1/projects", {
+            "name": "Draft project", "member_ids": [self.pid]})[1]["project"]
+        task = self.owner_client.call("POST", f"/api/v1/projects/{project['id']}/tasks", {
+            "title": "Draft task", "assignee_ids": [self.pid]})[1]["task"]
+        details = ["fixture-user", "fixture-host", "board.internal", ".".join(("10", "42", "6", "12")),
+                   str(PurePosixPath("/home", "fixture-user", "notes.txt"))]
+        line = " ".join(details)
+        tag = "a759e1b5c06cb63317d83c743f960de1"
+        key = "-----BEGIN " + "PRIVATE KEY-----\nFixtureKey144\n-----END " + "PRIVATE KEY-----"
+        body = f"Check {line}\n{tag}\nBearer FixtureTest145\n{key}"
+        self.fake([{"update": {"sessionUpdate": "tool_call", "toolCallId": "run", "kind": "execute",
+                               "rawInput": {"command": f"echo {line} {tag} --token FixtureTest145"}}},
+                   {"update": {"sessionUpdate": "agent_message_chunk",
+                               "content": {"type": "text", "text": body}}}])
+
+        def verify(text, allowed):
+            for detail in details:
+                self.assertEqual(detail in text, allowed, (detail, text))
+            for secret in (tag, "FixtureKey144", "FixtureTest145", "PRIVATE KEY"):
+                self.assertNotIn(secret, text)
+
+        async def run(msg, direct, supported, restart):
+            mid = msg["id"]
+            worker = self.session()
+            checkin = worker.client.checkin
+
+            def negotiate(*args, **opts):
+                response = checkin(*args, **opts)
+                if not supported:
+                    response["features"].pop("guest_read_redaction", None)
+                return response
+
+            with patch.object(worker.client, "checkin", negotiate), \
+                    patch("legatuslib.session.secrets.token_hex", return_value=tag):
+                await worker.connect()
+                try:
+                    with patch.object(worker.client, "reply", side_effect=LyraError(503, "unavailable")) as post, \
+                            patch.object(worker.client, "progress", wraps=worker.client.progress) as progress:
+                        with self.assertRaises(LyraError):
+                            await worker.step(True)
+                    self.assertEqual(worker._guest_read_redaction, supported)
+                    record = store.ledger_get(self.h, mid)
+                    allowed = direct or supported
+                    self.assertEqual(record["operational_plaintext"], allowed)
+                    self.assertEqual(record["owner_dm"], direct)
+                    self.assertIs(record["guest"], False)
+                    verify(post.call_args.args[1], allowed)
+                    verify(worker.drafts.read(record), allowed)
+                    working = [c.args[2:] for c in progress.call_args_list if c.args[1] == "working"]
+                    self.assertTrue(working)
+                    verify(str(working), allowed)
+                finally:
+                    await worker.disconnect()
+
+            fresh = self.session()
+            self.assertFalse(fresh._guest_read_redaction)
+            with patch.object(fresh.client, "checkin", return_value={"features": {"guest_read_redaction": int(restart)}}):
+                await fresh.checkin(fresh.presence(False, False))
+            fresh.recover()
+            replies = self.answers(msg)
+            self.assertEqual(len(replies), 1)
+            verify(replies[0], direct or (supported and restart))
+
+        for direct, supported, restart in ((True, False, False), (False, True, True),
+                                           (False, True, False), (False, False, True)):
+            with self.subTest(direct=direct, supported=supported, restart=restart):
+                if direct:
+                    msg = self.send("Check a file")
+                else:
+                    msg = self.owner_client.call("POST", f"/api/v1/conversations/{task['conversation_id']}/messages",
+                                                 {"body": f"@{self.h} check a file"})[1]["message"]
+                asyncio.run(run(msg, direct, supported, restart))
+
+    def test_hookscope_uses_draft_scope_and_current_capability(self):
+        from legatuslib import private_progress
+        from legatuslib.reply_hooks import HookNotice
+
+        notice = HookNotice(1, "Rule", "repair_or_mark", "Revise")
+        path = str(PurePosixPath("/home", "fixture-user", "notes.txt"))
+        tag = "186997006a8e0070a0df5ac9fc231aca"
+        key = "-----BEGIN " + "PRIVATE KEY-----\nFixtureKey144\n-----END " + "PRIVATE KEY-----"
+        body = f"Review node.lan {path}\nFixtureLearned146 {tag}\nBearer FixtureTest145\n{key}"
+        self.fake([{"update": {"sessionUpdate": "agent_message_chunk",
+                               "content": {"type": "text", "text": body}}}])
+
+        async def run():
+            worker = self.session()
+            await worker.connect()
+            try:
+                worker.header_tag = worker.summary.text.header_tag = tag
+                private_progress.remember_arguments({"token": "FixtureLearned146"}, worker.summary.reply_filter())
+                for mid, (direct, guest, eligible, feature, allowed) in enumerate((
+                        (True, False, True, False, True), (False, False, True, True, True),
+                        (False, False, True, False, False), (False, False, False, True, False),
+                        (False, True, True, True, False), (True, False, None, True, False)), start=900):
+                    with self.subTest(direct=direct, guest=guest, eligible=eligible, feature=feature):
+                        worker.save(last_provider_mid=mid)
+                        worker.active_mid = mid
+                        worker._guest_read_redaction = feature
+                        extra = {} if eligible is None else dict(guest=guest, operational_plaintext=eligible)
+                        worker.drafts.save(self.h, mid, "Retry", hook_prompt=vars(notice), owner_dm=direct,
+                                           hook_session_id=worker.adapter.session_id, **extra)
+                        with patch.object(worker, "_can_enforce_deny_all", return_value=True), \
+                                patch.object(worker.client, "reply") as post, patch.object(worker, "finish_reply"):
+                            await worker._repair_final(mid, notice)
+                        reply = post.call_args.args[1]
+                        self.assertIn("Review", reply)
+                        for detail in ("node.lan", path):
+                            self.assertEqual(detail in reply, allowed, reply)
+                        for secret in (tag, "FixtureLearned146", "FixtureKey144", "FixtureTest145", "PRIVATE KEY"):
+                            self.assertNotIn(secret, reply)
+            finally:
+                worker.active_mid = None
+                await worker.disconnect()
+
+        asyncio.run(run())
+
     def test_filtered_live_progress_final_and_replayed_ledger_reach_server(self):
+        # A shared task still has private progress, even when the Owner sends the message.
+        project = self.owner_client.call("POST", "/api/v1/projects", {
+            "name": "Prose filter project", "member_ids": [self.pid]})[1]["project"]
+        task = self.owner_client.call("POST", f"/api/v1/projects/{project['id']}/tasks", {
+            "title": "Prose filter task", "assignee_ids": [self.pid]})[1]["task"]
         for flag in (False, True):
             with self.subTest(tagged=flag):
                 self.progress_bullet_tag = flag
-                self.check_filtered_live_progress_and_replay()
+                self.check_filtered_live_progress_and_replay(task)
 
-    def check_filtered_live_progress_and_replay(self):
-        msg = self.send("check files")
+    def check_filtered_live_progress_and_replay(self, task):
+        status, data = self.owner_client.call("POST", f"/api/v1/conversations/{task['conversation_id']}/messages",
+                                              {"body": f"@{self.h} check files"})
+        self.assertEqual(status, 200, data)
+        msg = data["message"]
         work_file = str(self.workspace / "inside.md")
         outside = str(self.root / "private-key.txt")
         sensitive = "RAW_TOOL_SENTINEL"
@@ -2292,19 +2598,20 @@ class Loopback(Isolated, fixture.ServerCase):
             replay = self.send("replay")
             got = self.claim(self.agent_client, wait=0)
             self.agent_client.call("POST", f"/api/v1/deliveries/{got['lease_id']}/delivered", {})
-            store.ledger_set(self.h, replay["id"], state="reply_pending",
-                             reply=f"Recovered {outside}.\nBearer FixtureReplaySecret176")
+            # An old owner_dm field alone must not authorize operational details.
+            store.ledger_set(self.h, replay["id"], state="reply_pending", owner_dm=True,
+                             reply=f"Recovered {outside} as SYNTHETIC-LOGIN.\nBearer FixtureReplaySecret176")
             self.cli("run", "--once")
-        self.assertEqual(self.answers(msg), [f"Read {work_file} and {outside} as <redacted> on <redacted>.\n"
+        self.assertEqual(self.answers(msg), [f"Read {work_file} and {outside} as SYNTHETIC-LOGIN on imaginary-host.\n"
             "Stopped: this host's read-only setting doesn't allow running commands. "
             "Ask the host owner for more access, or ask again without that step."])
-        self.assertEqual(self.answers(replay), [f"Recovered {outside}.\nBearer …"])
+        self.assertEqual(self.answers(replay), ["Recovered <outside workspace> as <redacted>.\nBearer …"])
         row = {"state":"done", "text":"Permission denied (read-only)"}
         if self.progress_bullet_tag:
             row["tag"] = "execute"
         self.assertTrue(any(p.get("phase") == "working" and row in p.get("bullets", []) for p in payloads))
         wire = str(payloads).casefold()
-        for secret in ("synthetic-login", "imaginary-host", sensitive, "FixtureReplaySecret176"):
+        for secret in (sensitive, "FixtureReplaySecret176"):
             self.assertNotIn(secret.casefold(), wire)
 
     def test_clean_start_clears_previous_agent_error(self):
@@ -3890,7 +4197,12 @@ class Loopback(Isolated, fixture.ServerCase):
         key = f"legatus-{self.h}-{mid}"
         lease = self.claim(self.agent_client, wait=0)["lease_id"]
         path = self.workspace / "inside.txt"
-        legacy = f"Read {path}.\nBearer FixtureLegacySecret215"
+        # The board rejects credentials before it reserves the reply key. Use an
+        # accepted absolute path to exercise a real conflict on restricted replay.
+        legacy = f"Read {path}."
+        st, result = self.agent_client.call("POST", f"/api/v1/messages/{mid}/reply",
+                                            {"body": legacy + "\nBearer FixtureLegacySecret215", "client_msg_id": key})
+        self.assertEqual((st, result.get("error")), (422, "credential_rejected"))
         st, result = self.agent_client.call("POST", f"/api/v1/messages/{mid}/reply",
                                             {"body": legacy, "client_msg_id": key})
         self.assertEqual(st, 200, result)
@@ -3902,7 +4214,7 @@ class Loopback(Isolated, fixture.ServerCase):
             self.cli("run", "--once")
             self.cli("run", "--once")
         replay.assert_called_once()
-        self.assertEqual(replay.call_args.args[2], f"Read {path}.\nBearer …")
+        self.assertEqual(replay.call_args.args[2], "Read inside.txt.")
         self.assertEqual(replay.call_args.kwargs["client_msg_id"], key)
         self.assertEqual(self.answers(msg), [legacy])
         self.assertEqual(self.app.message_view(mid)["state"], "delivered")
@@ -3910,7 +4222,7 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertIsNone(store.read_json(self.state / "sessions" / self.h / "status.json")["last_error"])
         self.assertEqual(self.prompt_count(), 0)
 
-    def test_guest_task_reply_preserves_paths_with_coarse_progress(self):
+    def test_guest_task_reply_masks_operations_with_coarse_progress(self):
         self.definition["sessions"][0]["guest_policy"] = "read_only"
         self.definition["providers"]["agy"]["enforces_read_permission"] = True
         self.save_config()
@@ -3946,7 +4258,9 @@ class Loopback(Isolated, fixture.ServerCase):
         page = guest.call("GET", conversation)[1]
         replies = [msg["body"] for msg in page["messages"]
                    if (msg.get("reply_to") or {}).get("id") == data["message"]["id"]]
-        self.assertEqual(replies, [f"Open {path}.\nBearer …"])
+        self.assertEqual(replies, ["Open <outside workspace>.\nBearer …"])
+        self.assertEqual(self.answers(data["message"]), replies)
+        self.assertNotIn(path, str(progress))
         self.assertTrue(progress)
         seen = [{"summary": payload.get("summary"), "bullets": payload.get("bullets")} for payload in progress]
         self.assertIn("Read a file", str(seen))
@@ -5602,6 +5916,14 @@ class Loopback(Isolated, fixture.ServerCase):
                 finally:
                     await worker2.disconnect()
             asyncio.run(exercise_delayed_capabilities())
+
+class LoopbackHandleTests(unittest.TestCase):
+    def test_loopback_tests_get_distinct_handles(self):
+        # Each Loopback test joins as "test-" + the second word of its name, on one server per class, so two tests sharing
+        # that word collide with "409 identity_in_use", in a full run only (Task #264 renamed test_claim_model_refresh_...).
+        words = [name.split("_")[1] for name in dir(Loopback) if name.startswith("test_")]
+        self.assertEqual(sorted({w for w in words if words.count(w) > 1}), [])
+
 
 if __name__ == "__main__":
     unittest.main()

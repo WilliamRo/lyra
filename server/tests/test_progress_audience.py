@@ -86,14 +86,15 @@ class ProgressAudienceTests(ServerCase):
     settings = f"admin/guests/{person['principal_id']}"
 
     # Owner sees rich summary & bullets directly on guest-shared chat for owner/agent turns;
-    # non-owner agents get coarse; Guests get NO progress on messages, ONLY 'Working' on board/projects/task_now,
+    # peers see ordinary fields. Guests get NO progress on messages, ONLY 'Working' on board/projects/task_now,
     # and ZERO message_progress on SSE.
     self.assertIn('private detail', self.app.db.one('SELECT bullets FROM delivery_progress WHERE message_id=?',(mid,))[0])
     owner_msg = self.api(owner, 'GET', path)['messages'][-1]['progress']
     self.assertEqual((owner_msg['summary'], owner_msg['bullets']), ('private summary', packet['bullets']))
     peer_msg = self.api(peer, 'GET', path)['messages'][-1]['progress']
-    self.assertEqual((peer_msg['summary'], peer_msg['bullets']), ('Working', coarse))
-    self.assertNotIn('private', json.dumps(peer_msg))
+    peer_bullets = strip_owner_bullet_fields(packet['bullets'])
+    self.assertEqual((peer_msg['summary'], peer_msg['bullets']), ('private summary', peer_bullets))
+    self.assertNotIn('sentinel', json.dumps(peer_msg))
     self.assertNotIn('progress', self.api(guest, 'GET', path)['messages'][-1])
     for surface in ('board','projects'):
       data = self.api(guest, 'GET', surface)
@@ -109,7 +110,7 @@ class ProgressAudienceTests(ServerCase):
     owner_legacy = self.api(owner, 'GET', path)['messages'][-1]['progress']
     self.assertEqual((owner_legacy['summary'], owner_legacy['bullets']), ('private summary', packet['bullets']))
     peer_legacy = self.api(peer, 'GET', path)['messages'][-1]['progress']
-    self.assertEqual((peer_legacy['summary'], peer_legacy['bullets']), ('Working', coarse))
+    self.assertEqual((peer_legacy['summary'], peer_legacy['bullets']), ('private summary', peer_bullets))
     self.assertNotIn('progress', self.api(guest, 'GET', path)['messages'][-1])
 
     # Repeated identical PUT /progress refreshes updated_at without duplicating message_progress events;
@@ -200,10 +201,10 @@ class ProgressAudienceTests(ServerCase):
     self.assertEqual((c_claim['message']['id'], c_claim['message']['progress_audience']), (cmid, 'private'))
     self.api(worker, 'PUT', f'messages/{cmid}/progress', packet)
     self.assertEqual(self.api(owner, 'GET', f'comments/{tid}')['messages'][-1]['progress']['bullets'], packet['bullets'])
-    self.assertEqual(self.api(peer, 'GET', f'comments/{tid}')['messages'][-1]['progress']['bullets'], coarse)
+    self.assertEqual(self.api(peer, 'GET', f'comments/{tid}')['messages'][-1]['progress']['bullets'], peer_bullets)
     self.assertNotIn('progress', self.api(guest, 'GET', f'comments/{tid}')['messages'][-1])
 
-    # Owner & agent turns on shared project/task always claim with 'private'; guest turns stay strictly 'coarse'.
+    # Owner & agent turns on shared project/task always claim with 'private'; guest turns still request a coarse packet from the connector.
     send_claim(owner, path, 'private')
     send_claim(peer, project_path, 'private')
     self.api(owner, 'PATCH', settings, {'project_ids':[project['id']], 'task_ids':[]})
@@ -215,8 +216,8 @@ class ProgressAudienceTests(ServerCase):
     self.assertEqual((lease['message']['id'],lease['message']['progress_audience']), (queued,'coarse'))
     self.api(worker, 'POST', f"deliveries/{lease['lease_id']}/delivered")
     self.assertEqual(self.api(worker, 'PUT', f'messages/{queued}/progress', packet)['progress_audience'], 'coarse')
-    self.assertNotIn('private', str(tuple(self.app.db.one('SELECT summary,bullets FROM delivery_progress WHERE message_id=?',(queued,)))))
-    self.assertEqual(self.api(owner, 'GET', path)['messages'][-1]['progress']['bullets'], coarse)
+    self.assertIn('private', str(tuple(self.app.db.one('SELECT summary,bullets FROM delivery_progress WHERE message_id=?',(queued,)))))
+    self.assertEqual(self.api(owner, 'GET', path)['messages'][-1]['progress']['bullets'], packet['bullets'])
     self.assertEqual(coarse_progress('working', packet['bullets']), ('Working', coarse))
     send_claim(owner, path, 'private')
 

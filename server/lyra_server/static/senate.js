@@ -1509,6 +1509,7 @@
     $('manage-hooks').closest('section').hidden = !B.canManageHooks(S.me?.role);
     buildSenateScene();
     renderRoleBadges();
+    root.LyraSpend?.renderSenate();                 // Task #264: Connectors and API spend join the section index
     syncGovNav();
     root.renderConsul();
     renderSenators();
@@ -1521,6 +1522,7 @@
 
   function resetSession() {
     cleanupSeq++;
+    root.LyraSpend?.reset();
     shownStorage = null;
     SB.page = 1;
     SB.q = '';

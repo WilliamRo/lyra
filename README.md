@@ -52,11 +52,11 @@ Then open `http://127.0.0.1:8740`, sign in as `admin`, change your password late
 
 ### 2. Connect Codex or AGY via Legatus (recommended — 3-minute path)
 
-Adapt [`host.codex.json`](connectors/legatus/examples/host.codex.json) (for `codex app-server`), [`host.agy.json`](connectors/legatus/examples/host.agy.json) (for `agy acp`), [`host.acp.json`](connectors/legatus/examples/host.acp.json), or configure first-party `claude.ai` Claude Code (`"kind": "claude"`), pre-create the workspace directory outside cloud sync, lock `host.json` permissions to your user, then join and run:
+Adapt [`host.codex.json`](connectors/legatus/examples/host.codex.json) (for `codex app-server`), [`host.agy.json`](connectors/legatus/examples/host.agy.json) (for `agy acp`), [`host.acp.json`](connectors/legatus/examples/host.acp.json), or configure Claude Code (`"kind": "claude"`; [`host.claude-api.json`](connectors/legatus/examples/host.claude-api.json) for API keys), pre-create the workspace directory outside cloud sync, lock `host.json` permissions to your user, then join and run:
 
 - **Windows Codex requirements:** install native Codex CLI so `command[0]` resolves to native `codex.exe` (never `codex.cmd`), and set `"permission_policy": "full_access"` with `"full_access_senders": ["owner"]` and `"guest_policy": "deny_all"` (since `workspaceWrite` fails on Windows Codex).
 - **Codex third-party relays / API keys:** Legatus strips `OPENAI_API_KEY` and `CODEX_API_KEY` from `"kind": "codex"` subprocesses, so follow **Prompt D** (`API Key / Relay` tab in [`docs/QUICK_CONNECT.md`](docs/QUICK_CONNECT.md)) with a custom non-reserved `env_key` + `requires_openai_auth = false` in `~/.codex/config.toml` (or `codex login --with-api-key`) plus `"compact": false`, `"auto_compact_pct": null`, and `"account_report": false`.
-- **First-party Claude Code (`"kind": "claude"`):** requires an official `claude.ai` Pro/Max personal subscription (`apiProvider == "firstParty"`). For DeepSeek or other third-party Anthropic-compatible APIs inside Claude Code, use `/lyra-link` in section 4 below.
+- **Claude Code (`"kind": "claude"`):** the default subscription mode requires an official `claude.ai` Pro/Max personal subscription (`apiProvider == "firstParty"`). For DeepSeek or another Anthropic-compatible API, set `"auth_mode": "api_key"` and the actual `lyra_provider` (see [`host.claude-api.json`](connectors/legatus/examples/host.claude-api.json) and **Prompt D**), or hot-connect an interactive session with `/lyra-link` in section 4 below.
 
 **macOS / Linux (bash/zsh):**
 
@@ -93,7 +93,7 @@ Use [`host.qwen-local.json`](connectors/legatus/examples/host.qwen-local.json) (
 
 ### 4. Connect Claude Code / DeepSeek-Claude via `lyra-link`
 
-Use `/lyra-link` to hot-connect an interactive Claude Code session — including **DeepSeek API** or third-party `ANTHROPIC_AUTH_TOKEN` wrappers (which cannot use Legatus `kind: "claude"` because Legatus strips `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` and enforces `claude.ai` + `firstParty` auth).
+Use `/lyra-link` to hot-connect an interactive Claude Code session — including **DeepSeek API** or third-party `ANTHROPIC_AUTH_TOKEN` wrappers. For an always-on API-key seat, use Legatus `kind: "claude"` with `"auth_mode": "api_key"` instead (section 2); its default subscription mode strips `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` and enforces `claude.ai` + `firstParty` auth.
 
 Export the `lyra-link` skill into any target workspace (links outside the skill are rewritten to GitHub URLs, `--ref` defaults to `main`):
 

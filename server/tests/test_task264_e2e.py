@@ -9,7 +9,12 @@ Batch A: subscription quota bars colour by pace (the share of the window still t
 the old 10% and 30% lines when the reset is unknown, elapsed or the pool is stale, and repaint on the 15-second tick. Pool
 cards show their whole name on up to two lines, no runtime line and no raw "acp"; the model shows with an ellipsis and never
 clips the agent's name; the grip takes room only in Reorder mode. Viewports: 1440x900 desktop and 390x844 phone, light and
-dark."""
+dark.
+
+Batch D: API pool cards show the server's spend label and the soft monthly cap bar, and open the lazy Spend Sheet (periods,
+seats, models, provenance, cap editor, price overrides, reconciliation, board time zone). Owner agent details show Billing and
+the Legatus row; only a seat below the compatibility floor gets the red card pill. The Senate gains Connectors and API spend.
+A guest sees none of it and fetches nothing billing-related."""
 import json
 import os
 from pathlib import Path
@@ -244,6 +249,311 @@ class Task264AgentMenuE2E(unittest.TestCase):
     self.assertTrue(c.eval("document.body.dataset.role === 'guest' && !document.querySelector('#agent-menu:not([hidden])')"))
     self.assertTrue(c.eval("typeof window.LyraAgentMenu === 'undefined'"))
     self.assertEqual([e for e in guest_proxy.qa.log[since:] if e['path'] == MODULE], [])
+
+
+
+KEY_A, KEY_B = 'a' * 32, 'b' * 32
+SPEND_FETCH = ('/api/v1/billing/', '/api/v1/admin/connectors', '/static/spend.js', '/static/senate.js')
+
+
+@unittest.skipUnless(os.environ.get('LYRA_BROWSER_TESTS') == '1', 'set LYRA_BROWSER_TESTS=1 to run Chrome tests')
+class Task264SpendE2E(unittest.TestCase):
+  board_click = board_e2e.WiredBoardTests.board_click
+  board_key = staticmethod(board_e2e.WiredBoardTests.board_key)
+  guest_browser = board_e2e.WiredBoardTests.guest_browser
+  board_signin = board_e2e.WiredBoardTests.board_signin
+  shot = Task264AgentMenuE2E.shot
+
+  @classmethod
+  def setUpClass(cls):
+    if not find_chrome():
+      raise RuntimeError(CHROME_REQUIRED)
+
+  def setUp(self):
+    from unittest import mock
+    from lyra_server import billing
+    b = self.board = SeededBoard()
+    self.addCleanup(b.close)
+    self.proxy = QAProxy(b)
+    self.addCleanup(self.proxy.close)
+    real = billing.legatus_manifest()
+    # Protocol 2 is the floor here, so a protocol-1 host is below it; the target tree is current.
+    patch = mock.patch.object(billing, 'legatus_manifest', return_value={**real, 'min_protocol': 2})
+    patch.start()
+    self.addCleanup(patch.stop)
+    old_tree = next(t for t, i in real['known'].items() if i['epoch'] < real['legatus_epoch'])
+    current = {'tag': real['target_tag'], 'legatus_tree': real['legatus_tree'], 'protocol': 2}
+    seats = [   # handle, name, provider, runtime, api key, connector_release, capabilities
+      ('atlas', 'Atlas', 'anthropic', 'claude', KEY_A, current, {'usage_ledger': True}),
+      ('sol', 'Sol', 'anthropic', 'claude', KEY_A, None, {'usage_ledger': True}),
+      ('lumen', 'Lumen', 'openai', 'codex', KEY_B, {'tag': 'live-20261209-248', 'legatus_tree': old_tree, 'protocol': 2}, {}),
+      ('bare', 'Bare', 'openai', 'codex', None, current, {}),
+      ('orion', 'Orion', 'google', 'acp', None, {'tag': 'live-20261128-212', 'legatus_tree': old_tree, 'protocol': 1}, {}),
+    ]
+    for handle, name, provider, runtime, key, release, caps in seats:
+      inv = b.owner.call('POST', '/api/v1/admin/invites', {'display_name': name, 'handle': handle})
+      a = Http(b.base)
+      j = a.call('POST', '/api/v1/join', {
+        'invite_code': inv['code'], 'client_key': f'qa-{handle}-client-key-0123', 'handle': handle, 'host': 'studio',
+        'provider': provider, 'runtime': runtime, 'connector': 'legatus', 'address': f'{provider}://studio/{handle}',
+        'modes': ['queue', 'jump'], 'capabilities': {'images': True}})
+      a.token, a.pid, a.handle = j['token'], j['principal']['id'], handle
+      b.agents[handle], b.ids[handle] = a, a.pid
+      body = {'instance_id': f'qa-{handle}', 'modes': ['queue', 'jump'], 'connector': 'legatus', 'runtime': runtime,
+              'capabilities': {'images': True, **caps}, 'status': {'model': 'Sonnet 5.5', 'busy': False}, 'host_metrics': {}}
+      if provider != 'google':
+        body['billing_mode'] = 'api'
+      if key:
+        body['api_account'] = {'provider': provider, 'key': key}
+      if release:
+        body['connector_release'] = release
+      a.call('POST', '/api/v1/checkin', body)
+    now = time.time()
+    row = lambda turn, model, **kw: {'turn_id': turn, 'line_no': 0, 'model': model, 'finished_at': now - 120, **kw}
+    b.agents['atlas'].call('POST', '/api/v1/usage/turns', {'rows': [
+      row('a1', 'claude-sonnet-5-5', input_tokens=1_000_000, cache_read_tokens=1_000_000, output_tokens=50_000)]})
+    b.agents['sol'].call('POST', '/api/v1/usage/turns', {'rows': [row('s1', 'claude-haiku-5-5', input_tokens=200_000, output_tokens=10_000)]})
+    b.agents['lumen'].call('POST', '/api/v1/usage/turns', {'rows': [row('l1', 'gpt-5.6-preview', input_tokens=900_000, output_tokens=40_000)]})
+    pools = {p['label']: p['id'] for p in b.owner.call('GET', '/api/v1/board')['pools'] if p.get('pool_kind') == 'api'}
+    self.pa, self.pb = pools['Anthropic API'], pools['OpenAI API']
+    month = b.owner.call('GET', f'/api/v1/billing/usage?period=month&pool={self.pa}')['pools'][0]['month']
+    self.cap = round(month['spend_nusd'] / 0.9 / 1e9, 2)           # about 90% used: the amber "near" state
+    b.owner.call('PATCH', f'/api/v1/billing/pools/{self.pa}', {'monthly_cap_usd': self.cap})
+
+  # --- helpers ----------------------------------------------------------------------------------------------------
+
+  def page(self, width, height, theme='light', proxy=None):
+    c = Chrome().open_page(width, height, mobile=width < 960)
+    self.addCleanup(c.close)
+    c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
+    since = len((proxy or self.proxy).qa.log)
+    c.navigate((proxy or self.proxy).base + '/')
+    c.wait_for("document.querySelectorAll('#roster .agent').length >= 5", timeout=15)
+    return c, since
+
+  def by_provider(self, c, width):
+    if width < 960:
+      self.board_click(c, '.tab[data-tab="agents"]')
+      c.wait_for("currentTab() === 'agents'", timeout=5)
+    c.eval("document.querySelector('.seg-btn[data-group=\"provider\"]').click()")
+    c.wait_for(f"!!document.querySelector('.pool-card[data-pool-id=\"{self.pa}\"] .spend')", timeout=8)
+
+  def fetched(self, since, proxy=None):
+    return [e['path'] + ('?' + e['query'] if e['query'] else '') for e in (proxy or self.proxy).qa.log[since:]
+            if e['path'].startswith(SPEND_FETCH)]
+
+  def details(self, c, handle):
+    pid = self.board.ids[handle]
+    c.eval(f"openRosterAgent({pid})")
+    c.wait_for(f"!!document.querySelector('.agent[data-agent-id=\"{pid}\"] .agent-details')", timeout=5)
+    return c.eval(f"""(() => {{
+      const d = document.querySelector('.agent[data-agent-id="{pid}"] .agent-details .kv'), out = {{}};
+      d.querySelectorAll('dt').forEach((dt) => {{ out[dt.textContent] = dt.nextElementSibling.textContent; }});
+      const pill = [...d.querySelectorAll('dt')].find((dt) => dt.textContent === 'Legatus')?.nextElementSibling.querySelector('.pill');
+      out.pill = pill ? pill.className : null;
+      out.billingLink = !!d.querySelector('button[data-act="spend"]');
+      return out;
+    }})()""")
+
+  def open_sheet(self, c, selector):
+    self.board_click(c, selector)
+    c.wait_for("document.getElementById('spend-dialog')?.open && !!document.querySelector('#spend-dialog .sp-tiles')", timeout=10)
+
+  def sheet(self, c):
+    return c.eval("""(() => {
+      const d = document.getElementById('spend-dialog');
+      return { title: d.querySelector('#spend-title').textContent, tab: d.querySelector('.sp-tab.is-active').textContent,
+        tabs: [...d.querySelectorAll('.sp-tab')].map((t) => t.textContent),
+        tiles: [...d.querySelectorAll('.sp-body > .sp-tiles .sp-tile b')].map((b) => b.textContent),
+        sections: [...d.querySelectorAll('.sp-sec > h3')].map((h) => h.firstChild.textContent),
+        seats: [...d.querySelectorAll('.sp-sec')].find((s) => s.querySelector('h3').textContent === 'Seats')
+          .querySelectorAll('.sp-who b').length,
+        text: d.textContent, inView: (() => { const r = d.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth + 1; })() };
+    })()""")
+
+  # --- tests ------------------------------------------------------------------------------------------------------
+
+  def test_api_pool_cards_cap_bar_billing_and_legatus_rows(self):
+    for width, height in ((1440, 900), (390, 844)):
+      for theme in ('light', 'dark'):
+        with self.subTest(width=width, theme=theme):
+          c, since = self.page(width, height, theme)
+          self.by_provider(c, width)
+          card = c.eval(f"""(() => {{
+            const card = document.querySelector('.pool-card[data-pool-id="{self.pa}"]'), cap = card.querySelector('.cap-bar');
+            return {{ spend: card.querySelector('.spend').firstChild.textContent, chip: card.querySelector('.spend .rail-sub').textContent,
+                     fill: cap.querySelector('.fill').className, tip: cap.dataset.tip, val: cap.querySelector('.qbar-val').textContent,
+                     popup: card.getAttribute('aria-haspopup'), expanded: card.getAttribute('aria-expanded'),
+                     quota: !!card.querySelector('.quota-bars'), fits: card.scrollWidth <= card.clientWidth + 1 }};
+          }})()""")
+          self.assertRegex(card['spend'], r'^Today ~US\$\d+\.\d\d · \d[\d.]*[KM]? tok$')     # Task #281: US$ everywhere
+          self.assertRegex(card['chip'], r'^API Est\. · \d+% cached$')
+          self.assertEqual((card['fill'], card['val'], card['popup'], card['expanded'], card['quota'], card['fits']),
+                           ('fill warn', '90%', 'dialog', None, False, True))
+          self.assertIn(f'of US${self.cap:.2f} cap', card['tip'])
+          self.assertIn('a soft cap, nothing is held', card['tip'])
+          other = c.eval(f"document.querySelector('.pool-card[data-pool-id=\"{self.pb}\"] .spend').textContent")
+          self.assertTrue(other.startswith('Today 940K tok · unpriced'), other)
+          self.assertFalse(c.eval(f"!!document.querySelector('.pool-card[data-pool-id=\"{self.pb}\"] .cap-bar')"))
+          self.shot(c, f'd-pools-{width}-{theme}')
+          atlas = self.details(c, 'atlas')
+          self.assertTrue(atlas['Billing'].startswith('Anthropic API · Today ~US$'), atlas)
+          self.assertTrue(atlas['billingLink'])
+          self.assertNotIn('Pool', atlas)
+          self.assertTrue(atlas['Legatus'].endswith('Current'), atlas)
+          self.assertEqual(atlas['pill'], 'pill ok')
+          self.shot(c, f'd-details-{width}-{theme}')
+          sol = self.details(c, 'sol')
+          self.assertEqual((sol['Legatus'], sol['pill']), ('Version not reported Update available', 'pill warn'))
+          self.assertEqual(self.details(c, 'bare')['Billing'], 'API · No telemetry')
+          lumen = self.details(c, 'lumen')
+          self.assertEqual((lumen['Legatus'], lumen['pill']), ('live-20261209-248 Update available', 'pill warn'))
+          orion = self.details(c, 'orion')
+          self.assertEqual((orion['Legatus'], orion['pill']), ('live-20261128-212 Update required', 'pill bad'))
+          # Only the seat below the floor gets the collapsed card's red pill.
+          pills = c.eval("""[...document.querySelectorAll('#roster .agent')].filter((a) =>
+            [...a.querySelectorAll('.agent-line2 .pill.bad')].some((p) => p.textContent === 'Update Legatus')).map((a) => +a.dataset.agentId)""")
+          self.assertEqual(pills, [self.board.ids['orion']])
+          # Nothing billing-related is fetched until the Owner opens it.
+          self.assertEqual(self.fetched(since), [])
+
+  def test_spend_sheet_loads_lazily_with_its_controls(self):
+    c, since = self.page(1440, 900)
+    self.by_provider(c, 1440)
+    self.assertEqual(self.fetched(since), [])
+    self.assertTrue(c.eval("typeof window.LyraSpend === 'undefined'"))
+    self.open_sheet(c, f'.pool-card[data-pool-id="{self.pa}"]')
+    got = self.sheet(c)
+    self.assertEqual((got['title'], got['tab']), ('Anthropic API', 'Today'))
+    self.assertEqual(got['tabs'], ['Today', '7 days', '30 days', 'Month', 'Task'])
+    self.assertRegex(got['tiles'][0], r'^~US\$\d+\.\d\d$')
+    self.assertEqual(got['seats'], 2)
+    self.assertEqual(got['sections'], ['Seats', 'Models', 'Tokens', 'Pool currency', 'Pricing', 'Monthly cap', 'Adjustments',
+                                       'Reconciliation', 'Board time zone'])
+    self.assertIn('bundled catalog', got['text'])
+    self.assertIn('Near the cap. A soft warning only: nothing is held.', got['text'])
+    paths = self.fetched(since)
+    self.assertIn('/static/spend.js', [p.split('?')[0] for p in paths])
+    self.assertIn(f'/api/v1/billing/usage?period=today&pool={self.pa}', paths)
+    self.shot(c, 'd-sheet-1440-light')
+    # Arrow keys move between the periods; each period is its own request.
+    c.eval("document.querySelector('#spend-dialog .sp-tab.is-active').focus()")
+    self.board_key(c, 'ArrowRight', 39)
+    c.wait_for("document.querySelector('#spend-dialog .sp-tab.is-active')?.textContent === '7 days' && "
+               "!!document.querySelector('#spend-dialog .sp-tiles')", timeout=6)
+    self.assertTrue(c.eval("document.activeElement.classList.contains('sp-tab')"))
+    self.assertIn(f'/api/v1/billing/usage?period=7d&pool={self.pa}', self.fetched(since))
+    # Task: a number first, then that task's turns.
+    self.board_click(c, '#spend-dialog .sp-tab[data-period="task"]')
+    c.wait_for("document.querySelector('#spend-dialog .sp-body')?.textContent.includes('Enter a task number')", timeout=5)
+    c.eval("document.querySelector('#spend-dialog .sp-task input').value = '1'")
+    self.board_click(c, '#spend-dialog .sp-task button[type="submit"]')
+    c.wait_for(f"!!document.querySelector('#spend-dialog .sp-tiles')", timeout=6)
+    self.assertIn(f'/api/v1/billing/usage?period=task&pool={self.pa}&task=1', self.fetched(since))
+    self.board_click(c, '#spend-dialog .sp-tab[data-period="today"]')
+    c.wait_for("!!document.querySelector('#spend-dialog .sp-tiles') && document.querySelector('#spend-dialog .sp-tab.is-active').textContent === 'Today'", timeout=6)
+    # The cap editor: a lower cap puts the pool over it, on the sheet and then on the card (soft only).
+    cap_form = "[...document.querySelectorAll('#spend-dialog .sp-sec')].find((s) => s.querySelector('h3').textContent === 'Monthly cap')"
+    c.eval(f"{cap_form}.querySelector('input').value = '0.01'")
+    self.board_click(c, '#spend-dialog .sp-sec:nth-of-type(6) .sp-task button[type="submit"]')
+    c.wait_for("document.querySelector('#spend-dialog')?.textContent.includes('Over the cap.')", timeout=6)
+    c.wait_for(f"document.querySelector('.pool-card[data-pool-id=\"{self.pa}\"] .cap-bar .fill')?.className === 'fill bad'", timeout=8)
+    self.assertIsNone(self.board.app.db.one('SELECT hold_since FROM principals WHERE id=?', (self.board.ids['atlas'],))[0])
+    # Reconcile an official bill.
+    self.board_click(c, '#spend-dialog .sp-sec:nth-of-type(8) .sp-actions > button')
+    c.eval("document.querySelector('#spend-dialog .sp-sec:nth-of-type(8) input[name=\"official\"]').value = '10'")
+    self.board_click(c, '#spend-dialog .sp-sec:nth-of-type(8) .sp-form button[type="submit"]')
+    c.wait_for("document.querySelector('#spend-dialog')?.textContent.includes('Official billUS$10.00')", timeout=6)
+    self.assertTrue(c.eval("!!document.querySelector('#spend-dialog .sp-sec h3 .pill.ok')"))
+    # The board time zone.
+    c.eval("const s = document.querySelector('#spend-dialog select[name=\"tz\"]'); s.value = 'Asia/Kuala_Lumpur';")
+    self.board_click(c, '#spend-dialog .sp-sec:nth-of-type(9) button[type="submit"]')
+    c.wait_for("document.querySelector('#spend-dialog')?.textContent.includes('Since midnight, Asia/Kuala_Lumpur')", timeout=6)
+    self.assertEqual(self.board.owner.call('GET', '/api/v1/billing/settings')['timezone'], 'Asia/Kuala_Lumpur')
+    # Escape closes it and focus returns to the card.
+    self.board_key(c, 'Escape', 27)
+    c.wait_for(f"!document.getElementById('spend-dialog').open && document.activeElement?.dataset.poolId === '{self.pa}'", timeout=5)
+
+  def test_price_override_prices_and_revoke_from_the_sheet(self):
+    c, since = self.page(1440, 900)
+    self.by_provider(c, 1440)
+    self.open_sheet(c, f'.pool-card[data-pool-id="{self.pb}"]')
+    self.assertEqual(self.sheet(c)['tiles'][0], 'unpriced')
+    self.board_click(c, '#spend-dialog .sp-sec:nth-of-type(5) .sp-actions > button')
+    self.assertEqual(c.eval("document.querySelector('#spend-dialog input[name=\"model\"]').value"), 'gpt-5.6-preview')
+    self.assertEqual(c.eval("document.querySelector('#spend-dialog input[name=\"provider\"]').value"), 'openai')
+    c.eval("""const f = document.querySelector('#spend-dialog .sp-sec:nth-of-type(5) .sp-form');
+      f.elements.input.value = '1'; f.elements.output.value = '4'; f.elements.note.value = 'Preview list price';""")
+    self.board_click(c, '#spend-dialog .sp-sec:nth-of-type(5) .sp-form button[type="submit"]')
+    c.wait_for("document.querySelector('#spend-dialog .sp-body > .sp-tiles .sp-tile b')?.textContent === '~US$1.06'", timeout=6)
+    self.assertIn('rate card', self.sheet(c)['text'])
+    self.board_click(c, '#spend-dialog .sp-overrides button')
+    c.wait_for("!!document.querySelector('#spend-dialog .sp-overrides .pill')", timeout=6)
+    self.assertEqual(c.eval("document.querySelector('#spend-dialog .sp-overrides .pill').textContent"), 'Revoked')
+    self.shot(c, 'd-sheet-override-1440-light')
+
+  def test_sheet_from_agent_details_on_the_phone(self):
+    for theme in ('light', 'dark'):
+      with self.subTest(theme=theme):
+        c, since = self.page(390, 844, theme)
+        self.by_provider(c, 390)
+        self.details(c, 'sol')
+        self.open_sheet(c, f'.agent[data-agent-id="{self.board.ids["sol"]}"] button[data-act="spend"]')
+        got = self.sheet(c)
+        self.assertEqual(got['title'], 'Anthropic API')
+        self.assertTrue(got['inView'])
+        self.assertTrue(c.eval("document.querySelector('#spend-dialog .sp-row.is-focus b')?.textContent === 'Sol'"))
+        self.assertEqual(c.eval("Math.round(document.getElementById('spend-dialog').getBoundingClientRect().width)"), 390)
+        self.shot(c, f'd-sheet-390-{theme}')
+
+  def test_senate_connectors_and_api_spend(self):
+    for width, height, theme in ((1440, 900, 'light'), (1440, 900, 'dark'), (390, 844, 'light')):
+      with self.subTest(width=width, theme=theme):
+        c, since = self.page(width, height, theme)
+        self.board_click(c, '.tab[data-tab="senate"]')
+        c.wait_for("!!document.querySelector('#connectors .conn-row') && !!document.querySelector('#api-spend .spend-row .spend-cell b')"
+                   " && !document.querySelector('#api-spend')?.textContent.includes('…')", timeout=12)
+        got = c.eval("""(() => ({
+          nav: [...document.querySelectorAll('#gov-nav-list .gov-link')].map((a) => a.textContent),
+          hosts: [...document.querySelectorAll('#connectors .conn-row')].map((r) => [r.dataset.state, r.querySelector('.pill').textContent]),
+          note: document.querySelector('#connectors .conn-note')?.textContent || '',
+          cmd: document.querySelector('#connectors .conn-cmd code')?.textContent || '',
+          pools: [...document.querySelectorAll('#api-spend .spend-row')].map((r) => [r.querySelector('.grow b').textContent,
+            [...r.querySelectorAll('.spend-cell small.muted')].map((s) => s.textContent), r.querySelector('.pill')?.textContent || null,
+            [...r.querySelectorAll('.spend-cell .spend-gap')].map((s) => s.textContent)]),
+        }))()""")
+        self.assertLess(got['nav'].index('Connectors'), got['nav'].index('Account pools'))
+        self.assertEqual(got['nav'][got['nav'].index('Connectors') + 1], 'API spend')
+        self.assertEqual(got['hosts'], [['floor', 'Update required']])         # one host; its worst seat decides
+        self.assertIn('Version not reported', got['note'])
+        self.assertRegex(got['cmd'], r'^legatus upgrade --from <checkout> --tag live-\S+ --tree [0-9a-f]+$')
+        self.assertNotIn('/Users/', c.eval("document.getElementById('connectors').textContent"))
+        # Task #281: an unpriced turn is named under every total it leaves out.
+        self.assertEqual(sorted(got['pools']), [['Anthropic API', ['Today', '7 days', '30 days', 'Month'], 'Near cap', []],
+                                                ['OpenAI API', ['Today', '7 days', '30 days', 'Month'], 'Unpriced model',
+                                                 ['1 unpriced'] * 4]])
+        c.eval("LyraSenate.goToSection('connectors-title')")
+        c.eval("new Promise((r) => setTimeout(r, 400))")
+        self.shot(c, f'd-senate-{width}-{theme}')
+        self.board_click(c, f'#api-spend .spend-row[data-pool-id="{self.pb}"] button')
+        c.wait_for("document.getElementById('spend-dialog')?.open && document.querySelector('#spend-title')?.textContent === 'OpenAI API'", timeout=8)
+
+  def test_a_guest_sees_no_spend_and_fetches_nothing(self):
+    inv = self.board.owner.call('POST', '/api/v1/admin/guests/invites', {'label': 'Spend guest'})
+    Http(self.board.base).call('POST', '/api/v1/auth/guest/signup', {'code': inv['code'], 'username': 'spendguest', 'password': PASSWORD})
+    guest_proxy = QAProxy(self.board, browser_auth=True)
+    self.addCleanup(guest_proxy.close)
+    since = len(guest_proxy.qa.log)
+    c = self.guest_browser(guest_proxy.base, 1440, 900, 'light')
+    self.board_signin(c, 'spendguest')
+    time.sleep(0.5)
+    self.assertEqual(c.eval("""JSON.stringify(S.board).match(/"(spend|month|legatus|cap_usd)"/g)"""), None)
+    self.assertEqual(c.eval("document.querySelectorAll('.spend, .cap-bar, [data-act=\"spend\"], #spend-dialog, #connectors, #api-spend').length"), 0)
+    self.assertEqual(c.eval("typeof window.LyraSpend"), 'undefined')
+    c.eval("openSpend({ pool: 1 }, null).catch(() => {})")      # even a direct call opens nothing for a guest
+    time.sleep(0.6)
+    self.assertFalse(c.eval("!!document.getElementById('spend-dialog')?.open"))
+    self.assertEqual(self.fetched(since, guest_proxy), [])
 
 
 if __name__ == '__main__':

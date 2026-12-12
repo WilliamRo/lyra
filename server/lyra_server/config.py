@@ -131,6 +131,9 @@ class Settings:
   # runaway agent loops. 120 is the owner's choice (William, #1094); LYRA_AGENT_RATE_PER_HOUR overrides it.
   agent_rate_per_hour: int = 120
   consumer_stale_sec: int = 60
+  # Task #264: accept API usage rows (POST /api/v1/usage/turns) and advertise features.usage_ledger at check-in.
+  # LYRA_BILLING_INGEST=0 switches ingest off without a code rollback; connectors keep their rows and retry later.
+  billing_ingest: bool = True
   # Project and task chats: stop after this many consecutive agent messages until the owner posts.
   # 0 (the default, the owner's choice) turns the stop off; agent_rate_per_hour still caps each chat.
   group_loop_max_hops: int = 0

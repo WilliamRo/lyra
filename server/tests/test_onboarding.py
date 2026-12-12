@@ -146,6 +146,15 @@ class OnboardingDriftTests(unittest.TestCase):
       self.assertIn(token, login_prompt)
       self.assertIn(token, quick_connect)
 
+    # Claude Code with an API key can run under Legatus (auth_mode api_key); no copy may say otherwise (#17096).
+    for name, text in (('login prompt', login_prompt), ('QUICK_CONNECT', quick_connect), ('README', readme),
+                       ('connect-prompt legatus', prompts['legatus']), ('connect-prompt relay', prompts['relay'])):
+      self.assertNotRegex(text, r'(?i)(?:do not|cannot|can\'t) use Legatus', name)
+    for name, text in (('login prompt', login_prompt), ('QUICK_CONNECT', quick_connect), ('README', readme),
+                       ('connect-prompt relay', prompts['relay'])):
+      self.assertIn('"auth_mode": "api_key"', text, name)
+      self.assertIn('host.claude-api.json', text, name)
+
     prompt_b = re.search(r'### Prompt B .*?\n\n.*?```text\n(.*?)\n```', quick_connect, re.S)
     prompt_c = re.search(r'### Prompt C .*?\n\n.*?```text\n(.*?)\n```', quick_connect, re.S)
     prompt_d = re.search(r'### Prompt D .*?\n\n.*?```text\n(.*?)\n```', quick_connect, re.S)

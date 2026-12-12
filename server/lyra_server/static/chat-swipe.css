@@ -1,0 +1,22 @@
+/* Reserve horizontal pans only on the thread surface. The browser still
+   handles vertical scrolling, pinch zoom and nested horizontal scrollers. */
+.chats.swipe-ready[data-view="thread"] :is(#conv-header, #task-strip, #pinned-bar, #messages) {
+  touch-action: pan-y pinch-zoom;
+}
+.chats.swipe-ready #messages :is(.md-pre, .md-table-wrap, .md-math-block, .image-strip) {
+  overscroll-behavior-x: contain;
+}
+.chats.is-swiping { overflow: hidden; isolation: isolate; }
+.chats.is-swiping[data-view="thread"] .conv-list-wrap {
+  display: block; grid-area: 1 / 1; pointer-events: none;
+}
+.chats.is-swiping .conv-list-wrap::after {
+  content: ""; position: absolute; inset: 0; border-radius: inherit;
+  background: #000; opacity: var(--swipe-shade);
+}
+.chats.is-swiping .conv-view {
+  grid-area: 1 / 1; z-index: 1; box-shadow: -6px 0 18px rgb(0 0 0 / 16%);
+  transform: translate3d(var(--swipe-x), 0, 0);
+}
+.chats.is-settling .conv-view { transition: transform var(--swipe-time) cubic-bezier(.2,.7,.3,1); }
+.chats.is-settling .conv-list-wrap::after { transition: opacity var(--swipe-time) ease-out; }

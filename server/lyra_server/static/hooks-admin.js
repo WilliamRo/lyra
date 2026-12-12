@@ -115,7 +115,7 @@
         busy = true;
         form.inert = true;
         try { await api(method, endpoint, payload); if (dialog.open) await load(); }
-        catch (error) { report(feedback, error); }
+        catch (error) { report(feedback, error); feedback.scrollIntoView({block:'nearest'}); }
         finally { busy = false; form.inert = false; }
       }
       form.addEventListener('submit', ev => {

@@ -161,6 +161,9 @@ html.is-drawer-resizing { user-select: none; cursor: ew-resize; }
 .chip-remove { min-width: 24px; min-height: 28px; }
 .member-grid { display: grid; grid-template-columns: repeat(auto-fill,minmax(min(100%,136px),1fr)); align-content: start;
   grid-auto-rows: max-content; max-height: 152px; gap: .35rem; }
+@media (width < 640px), (pointer: coarse) {
+  .member-grid { max-height: none; overflow: visible; }
+}
 .member-grid .pick { display: grid; grid-template-columns: auto minmax(0,1fr); gap: .2rem .4rem;
   text-align: left; padding: .25rem .4rem; width: 100%; border: 1px solid var(--line); }
 .member-grid .load-badges { grid-column: 1/-1; margin: 0; }
@@ -189,12 +192,8 @@ html.is-drawer-resizing { user-select: none; cursor: ew-resize; }
     height: var(--ctl-h-phone, 34px); padding-block: 0; }
   .member-grid .pick { min-height: var(--ctl-h-phone, 34px); }
   .drawer-settings { padding: .5rem .85rem .6rem; border-bottom: 1px solid var(--line); }
-  .drawer-settings .hdr-ctl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .35rem 1rem; }
-  .drawer-settings .hdr-field { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .2rem .45rem;
-    border: 0; padding: 0; align-content: start; min-width: 0; }
-  .drawer-settings .hdr-cap { position: static; width: auto; height: auto; clip-path: none; grid-column: 1 / -1; }
-  .drawer-settings .hdr-field .lyra-select, .drawer-settings .hdr-field > select { width: 100%; max-width: 15rem; }
-  .drawer-settings .select-trigger, .drawer-settings .hdr-field select:not(.sr-only) { height: var(--ctl-h-phone, 34px); min-height: var(--ctl-h-phone, 34px); }
+  .drawer-settings .hdr-ctl { justify-content: flex-end; }
+  .drawer-settings .hdr-cap { position: static; width: auto; height: auto; clip-path: none; }
   .drawer-settings .mode-toggle { justify-self: start; height: var(--ctl-h-phone, 34px); min-height: var(--ctl-h-phone, 34px); }
   .drawer-row { padding: .25rem .35rem; }
   .drawer-row-top, .drawer-row.passive { gap: .45rem; min-height: 44px; }
@@ -225,3 +224,7 @@ html.is-drawer-resizing { user-select: none; cursor: ew-resize; }
   .member-controls { gap: 0; }
   .drawer-row-top { gap: .3rem; }
 }
+
+.chat-notification { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
+.chat-notification small { display: block; font-weight: 400; }
+.chat-notification .mode-toggle { min-height: 44px; }

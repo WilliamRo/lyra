@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 import time
 
+from .agy_usage import AgyUsage
+from . import dsh_usage
 from .events import DEFAULT_SHOW_PROGRAM_NAMES, ThoughtHeadline, cancel_reply, normalize
 from .jsonrpc import Connection, RpcError, TransportError
 from .policy import is_user_question, permission_choice, reject_choice
@@ -75,6 +77,8 @@ class AcpSession:
     self.last_update = None
     self._chunks = None
     self._usage = {}
+    self._meter = None
+    self._agy_profile = None
     self._live_context_tokens = None
     self._saw_usage_update = False
     self._launch = None
@@ -89,7 +93,7 @@ class AcpSession:
     self._opening_commands = None
     self._opening_config_options = None
     self._opening_mode = None
-    self._replaying_history = False
+    self._awaiting_prompt_after_load = False
     self._tool_calls = {}
     self._compacting = False
     self._pending_notice = ''
@@ -106,6 +110,7 @@ class AcpSession:
     if not isinstance(argv, (list, tuple)) or not argv or not all(isinstance(arg, str) for arg in argv):
       raise ValueError('command must be a nonempty argv')
     command = list(argv)
+    self._agy_profile = profile_dir if profile_arg else (self.env or {}).get('GEMINI_DIR') or profile_dir
     if profile_dir is not None and profile_arg:
       command += [profile_arg, str(Path(profile_dir).expanduser())]
     self._launch = (command, log_path)
@@ -130,7 +135,8 @@ class AcpSession:
     self._opening_commands = {}
     self._opening_config_options = {}
     self._opening_mode = {}
-    self._replaying_history = False
+    self._meter = None
+    self._awaiting_prompt_after_load = False
     self._tool_calls = {}
     self._live_context_tokens = None
     self._saw_usage_update = False
@@ -151,13 +157,16 @@ class AcpSession:
       self.capabilities = init.get('agentCapabilities') or {}
       self.auth_methods = init.get('authMethods') or []
       params = {'cwd': str(self.workspace), 'mcpServers': []}
-      resumed = resume_id is not None and self.capabilities.get('loadSession') is True
+      dsh = isinstance(info, dict) and info.get('name') == dsh_usage.AGENT
+      sessions = self.capabilities.get('sessionCapabilities')
+      can_resume = dsh and isinstance(sessions, dict) and isinstance(sessions.get('resume'), dict)
+      resumed = resume_id is not None and (can_resume or self.capabilities.get('loadSession') is True)
       if resumed:
-        self._replaying_history = True
-        try:
-          info = await self._control('session/load', dict(params, sessionId=resume_id))
-        finally:
-          self._replaying_history = False
+        # Some providers deliver load usage just after the reply. It is still
+        # replay until the client sends the first ordinary prompt.
+        self._awaiting_prompt_after_load = True
+        method = 'session/resume' if can_resume else 'session/load'
+        info = await self._control(method, dict(params, sessionId=resume_id))
         self.session_id = resume_id
       else:
         info = await self._control('session/new', params)
@@ -192,6 +201,13 @@ class AcpSession:
         self._mode_seq = reply_seq
       self._opening_mode = None
       await self._ensure_required_mode()
+      agent = init.get('agentInfo')
+      if isinstance(agent, dict) and agent.get('name') == 'Antigravity ACP Server':
+        self._meter = await asyncio.to_thread(AgyUsage.detect, self.session_id, self._agy_profile, self.env,
+                                              resumed=resumed)
+      elif dsh:
+        self._meter = await asyncio.to_thread(dsh_usage.DshUsage, self.session_id, self.workspace, self.env,
+                                              resumed=resumed)
       self.on_event({'kind': 'session.opened', 'resumed': resumed})
       return self.session_id
     except BaseException:
@@ -395,9 +411,9 @@ class AcpSession:
       self.unknown_updates[kind] += 1
       return
     if kind == 'usage_update':
-      self._saw_usage_update = True
-      if self._replaying_history or self._compacting:
+      if self._awaiting_prompt_after_load or self._compacting:
         return
+      self._saw_usage_update = True
       for event in normalize(update, self.workspace):
         if event['kind'] == 'usage':
           if self._active:
@@ -513,7 +529,7 @@ class AcpSession:
   def _note_live_context(self, params):
     # Grok puts the current window occupancy on every session/update. The prompt
     # result's usage.totalTokens is the sum of every API call in the turn.
-    if self._replaying_history or self._compacting or not self._active or self._saw_usage_update:
+    if self._awaiting_prompt_after_load or self._compacting or not self._active or self._saw_usage_update:
       return
     meta = params.get('_meta') if isinstance(params, dict) else None
     if not isinstance(meta, dict):
@@ -679,6 +695,10 @@ class AcpSession:
     finally:
       self._compacting = False
 
+  @property
+  def supports_billing(self):
+    return self._meter is not None and self._meter.supported
+
   async def prompt(self, text):
     if self._launch is None or self._turn_done is not None or self._compacting:
       raise RuntimeError('prompt requires an open idle session')
@@ -708,12 +728,28 @@ class AcpSession:
         return self._stopped()
       self._tool_calls = {}
       await self._ensure_required_mode()
+      meter = self._meter
+      dsh = isinstance(meter, dsh_usage.DshUsage)
+      route = (self._active_model_id(),) if dsh else ()
+      before = await asyncio.to_thread(meter.start) if meter else None
+      if stop.is_set():
+        return self._stopped()
       self._active = True
       self.last_update = time.monotonic()
       if self.prepare_prompt is not None:
         text = self.prepare_prompt(text)
-      result = await self.connection.request('session/prompt', {
-        'sessionId': self.session_id, 'prompt': [{'type': 'text', 'text': text}]}, timeout=None)
+      self._awaiting_prompt_after_load = False
+      try:
+        result = await self.connection.request('session/prompt', {
+          'sessionId': self.session_id, 'prompt': [{'type': 'text', 'text': text}]}, timeout=None)
+      finally:
+        # One dispatch, one accounting boundary, including errors and cancellation.
+        if meter is not None:
+          rows = await asyncio.to_thread(meter.finish, before, *route)
+          if rows:
+            self.on_event({'kind': 'billing', 'rows': rows})
+          elif dsh:
+            self.on_event({'kind': 'billing.missing', 'operation': 'prompt'})
       reason = result.get('stopReason') if isinstance(result, dict) else None
       if reason not in STOP_REASONS:
         raise TransportError('protocol_error')
@@ -794,14 +830,15 @@ class AcpSession:
     return None
 
   async def _disconnect(self):
+    self._meter = None
     self._tool_calls = {}
-    self._replaying_history = False
     self._opening_commands = None
     self._opening_config_options = None
     self._opening_mode = None
     if self.connection is not None:
       await self.connection.close()
     self.connection = None
+    self._awaiting_prompt_after_load = False
 
   async def close(self):
     self._launch = None

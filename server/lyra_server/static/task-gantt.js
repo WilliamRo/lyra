@@ -154,6 +154,14 @@
     return s.charAt(0).toUpperCase() + s.slice(1);
   }
 
+  // Task #279: a model the agent's catalog knows shows by its Model-menu label, as on the Agents row.
+  function modelName(person) {
+    var B = root.LyraBoard;
+    var agent = person.id != null && typeof root.agentById === 'function' ? root.agentById(person.id) : null;
+    var m = agent && B && B.findModel ? B.findModel(B.modelCatalog(agent), person.model) : null;
+    return m ? m.label : String(person.model);
+  }
+
   function formatWorkerTooltip(person, opts) {
     if (!person) return '';
     var parts = [];
@@ -166,7 +174,7 @@
       ? ((opts && opts.providerName) ? opts.providerName(person.provider) : providerLabel(person.provider))
       : '';
     if (pName) parts.push(pName);
-    if (person.model) parts.push(String(person.model));
+    if (person.model) parts.push(modelName(person));
     if (person.effort) parts.push('effort ' + String(person.effort));
     return parts.join(' · ');
   }
@@ -1665,14 +1673,34 @@
 
   // A refresh re-renders in place within one task: keep the lanes' vertical scroll (the horizontal view is
   // restored from container._tgZoom inside the render) so a quiet refresh never jumps the chart.
+  // A refresh of the same task (new turns, a quiet Gantt correction) rebuilds the nodes. Keyboard focus follows its control:
+  // the same tg- classes, data-lane and position among its likes; else the first of its kind (Task #271).
+  function focusKey(container, el) {
+    if (!el || el === container || !container.contains(el)) return null;
+    var cls = String(el.getAttribute('class') || '').split(/\s+/).filter(function (c) { return /^tg-/.test(c); }).sort();
+    if (!cls.length) return null;
+    var lane = el.getAttribute('data-lane');
+    var sel = el.tagName.toLowerCase() + '.' + cls.join('.') + (lane != null ? '[data-lane="' + lane + '"]' : '');
+    return { sel: sel, idx: Array.prototype.indexOf.call(container.querySelectorAll(sel), el) };
+  }
+
+  function restoreFocus(doc, container, key) {
+    if (!key || (doc.activeElement && doc.activeElement !== doc.body && container.contains(doc.activeElement))) return;
+    var all = container.querySelectorAll(key.sel);
+    var next = all[key.idx] || all[0];
+    if (next && typeof next.focus === 'function') next.focus({ preventScroll: true });
+  }
+
   function renderGantt(doc, container, timeline, callbacks) {
     var tid = timeline && timeline.task ? timeline.task.id : null;
     var sameTask = tid != null && container._tgScrollTask === tid;
     var keepTop = sameTask ? container.scrollTop : 0;
+    var keepFocus = sameTask ? focusKey(container, doc.activeElement) : null;
     if (sameTask && typeof container._tgSnapshot === 'function') container._tgSnapshot();
     renderGanttInner(doc, container, timeline, callbacks);
     container._tgScrollTask = tid;
     if (sameTask && keepTop > 0) container.scrollTop = keepTop;
+    restoreFocus(doc, container, keepFocus);
   }
 
   function renderGanttInner(doc, container, timeline, callbacks) {

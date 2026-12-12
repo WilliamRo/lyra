@@ -1,5 +1,6 @@
 """Select and sanitize display fields for explicitly private progress cards."""
 
+import ipaddress
 from pathlib import Path, PureWindowsPath
 import keyword
 import re
@@ -32,7 +33,7 @@ PROSE_ASSERTION = re.compile(r'(?i)\b(?:is|was)\b')
 PROSE_VALUE = re.compile(
   r'(?i)\s+(?:(?:set|equal)\s+to\s+)?'
   rf'''(`[^`\r\n]+`|“[^”\r\n]+”|‘[^’\r\n]+’|{VALUE})([.!?]?)\s*\Z''')
-_HOST_SUFFIXES = '|'.join(re.escape(suffix[1:]) for suffix in websteps.PRIVATE_SUFFIXES)
+_HOST_SUFFIXES = '|'.join(re.escape(suffix[1:]) for suffix in (*websteps.PRIVATE_SUFFIXES, '.home', '.ts.net'))
 PRIVATE_HOST = re.compile(
   rf'(?i)(?<![\w.-])(?:(?:[\w-]{{1,63}}\.)+(?:{_HOST_SUFFIXES}|localhost)|home\.arpa|localhost)'
   r'(?![\w-]|\.[\w-])')
@@ -358,7 +359,7 @@ def _scrub_fields(value, purpose, *, summary=False, keep_paths=False, infer_opaq
     value = pattern.sub(mask, value)
   value = _replace_matches(value, _curl_options(value), mask)
   _remember_shapes(value, purpose, infer_opaque=infer_opaque)
-  if summary and not keep_paths:
+  if summary and not keep_paths and not purpose.operational:
     value = redact_host(value)
   return websteps.redact_values(value, purpose.secrets if infer_opaque else purpose.reply_secrets)
 
@@ -435,8 +436,10 @@ def scrub(value, purpose, *, oversized=False, keep_newlines=False, summary=False
       value = checked
   if purpose.opaque:
     return ''
-  if summary and keep_paths:
-    value = purpose.text.clean(value, keep_paths=True, prose_filter=redact_host)
+  if purpose.rich and not purpose.operational:
+    value = restricted_text(value, purpose)
+  elif summary and keep_paths:
+    value = purpose.text.hide_tag(value)
   if keep_newlines:
     return value.replace('\r\n', '\n').replace('\r', '\n').strip()
   return re.sub(r'[\r\n\t]+', ' ', value).strip()
@@ -460,7 +463,7 @@ def _mask_pem(value, purpose):
   return ''.join(parts) + (value[offset:] if label is None else '')
 
 
-def reply_text(value, purpose):
+def reply_text(value, purpose, *, operational=False):
   """Apply the credential filter to an admitted chat reply or pending draft."""
   if not isinstance(value, str) or not value or purpose.reply_opaque or len(value) > MAX_OVERSIZED_SCAN:
     return ''
@@ -484,7 +487,23 @@ def reply_text(value, purpose):
         return ''
   if purpose.reply_opaque:
     return ''
-  return purpose.text.clean(cleaned, keep_paths=True, prose_filter=redact_host)
+  return purpose.text.hide_tag(cleaned) if operational else restricted_text(cleaned, purpose)
+
+
+_IP = re.compile(r'(?<![a-zA-Z0-9_:])(?:[a-fA-F0-9]{0,4}:){2,7}[a-fA-F0-9]{0,4}(?![a-zA-Z0-9:])'
+                 r'|(?<![a-zA-Z0-9_])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![a-zA-Z0-9_])')
+
+
+def restricted_text(value, purpose):
+  def mask_ip(match):
+    try:
+      address = ipaddress.ip_address(match[0])
+    except ValueError:
+      return match[0]
+    # Shared address space (including Tailscale) is neither global nor private.
+    return match[0] if address.is_global else '…'
+
+  return purpose.text.clean(value, prose_filter=lambda text: _IP.sub(mask_ip, redact_host(text)))
 
 
 def redact_host(value):

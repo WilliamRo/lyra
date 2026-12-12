@@ -25,6 +25,18 @@ FAKE = Path(__file__).with_name("fake_codex_app_server.py")
 ARGV = [sys.executable, "-B", "-u", str(FAKE)]
 
 
+def usage_total(inp, cached, out, reasoning):
+    """A cumulative tokenUsage.total: input includes cached input, output includes reasoning."""
+    return {"inputTokens": inp, "cachedInputTokens": cached, "outputTokens": out,
+            "reasoningOutputTokens": reasoning, "totalTokens": inp + out}
+
+
+def billing_row(inp, cache_read, out, thinking, model="fixture"):
+    return {"model": model, "input_tokens": inp, "cache_read_tokens": cache_read, "cache_write_tokens": None,
+            "output_tokens": out, "thinking_tokens": thinking, "long_context": False, "cost_usd": None,
+            "cost_verified": False}
+
+
 def run_host_with_stalled_reporter(marker):
     """Isolated process fixture for a transport that never releases its read."""
     from legatuslib import host
@@ -75,6 +87,14 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
 
     def trace(self):
         return [json.loads(x) for x in (self.root / "trace").read_text().splitlines()]
+
+    def billing(self):
+        return [e["rows"] for e in self.events if e["kind"] == "billing"]
+
+    def assert_billed_before(self, ending):
+        kinds = [e["kind"] for e in self.events]
+        self.assertEqual(kinds.count("billing"), 1)
+        self.assertEqual(kinds[kinds.index("billing") + 1], ending)
 
     async def test_slim_resume_and_explicit_legacy_fallback(self):
         for rejection in (None, "thread/resume.excludeTurns requires experimentalApi capability",
@@ -348,6 +368,144 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["stopReason"], "failed")
         self.assertEqual(self.summary.reply, "The provider is temporarily unavailable.")
         self.assertNotIn("PRIVATE_ERROR", json.dumps(self.events))
+
+    async def test_billing_row_normalizes_one_turn(self):
+        await self.open(usage_totals=[usage_total(500, 400, 100, 40), usage_total(1200, 1000, 300, 120)])
+        self.assertEqual((await self.client.prompt("bill"))["stopReason"], "end_turn")
+        # A new thread counts from zero. Cached input and reasoning leave the input and output buckets.
+        self.assertEqual(self.billing(), [[billing_row(200, 1000, 180, 120)]])
+        self.assert_billed_before("turn.finished")
+
+    async def test_billing_counts_each_turn_delta_and_restarts_after_a_drop(self):
+        await self.open(turns=[
+            {"usage_totals": [usage_total(100, 50, 20, 5)]},
+            {"usage_totals": [usage_total(250, 150, 50, 15)]},
+            {"usage_totals": [usage_total(40, 10, 10, 2), usage_total(60, 20, 15, 3)]},
+        ])
+        for text in ("one", "two", "three"):
+            self.assertEqual((await self.client.prompt(text))["stopReason"], "end_turn")
+        # The third turn's first total went down: it becomes the baseline and bills nothing.
+        self.assertEqual(self.billing(), [[billing_row(50, 50, 15, 5)], [billing_row(50, 100, 20, 10)],
+                                          [billing_row(10, 10, 4, 1)]])
+
+    async def test_billing_baseline_resets_on_resume_restart_and_rotation(self):
+        await self.open(usage_totals=[usage_total(100, 40, 30, 10)])
+        await self.client.prompt("fresh thread")
+        self.assertEqual(self.billing(), [[billing_row(60, 40, 20, 10)]])
+        await self.client.close()
+
+        # A restarted provider resumes the thread. Its first total is history and is never billed again.
+        self.events.clear()
+        await self.open("fixture-thread", turns=[
+            {"usage_totals": [usage_total(1000, 800, 200, 50), usage_total(1100, 880, 230, 60)]},
+            {"usage_totals": [usage_total(1150, 900, 240, 62)]},
+        ])
+        self.assertEqual([e["resumed"] for e in self.events if e["kind"] == "session.opened"], [True])
+        await self.client.prompt("first after resume")
+        await self.client.prompt("second after resume")
+        self.assertEqual(self.billing(), [[billing_row(20, 80, 20, 10)], [billing_row(30, 20, 8, 2)]])
+        await self.client.close()
+
+        # A poisoned resumed thread rotates. The replacement thread counts from zero.
+        self.events.clear()
+        await self.open("poisoned", echo_resume_id=True, thread_ids=["fresh"], turns=[
+            {"error_payload": {"codexErrorInfo": "badRequest"}, "usage_totals": [usage_total(5000, 4000, 900, 300)]},
+            {"usage_totals": [usage_total(10, 4, 3, 1)]},
+        ])
+        with self.assertLogs("legatuslib.codex", level="WARNING"):
+            self.assertEqual((await self.client.prompt("poisoned"))["stopReason"], "failed")
+        self.assertEqual(self.client.session_id, "fresh")
+        self.assertEqual((await self.client.prompt("replacement"))["stopReason"], "end_turn")
+        self.assertEqual(self.billing(), [[billing_row(6, 4, 2, 1)]])
+
+    async def test_billing_compaction_growth_lands_on_next_prompt(self):
+        # Elon's #16177 numbers: the compaction's growth is billed with the next prompt, never dropped.
+        await self.open(compact_usage_totals=[usage_total(180, 70, 40, 10)],
+                        turns=[{"usage_totals": [usage_total(100, 40, 20, 5)]},
+                               {"usage_totals": [usage_total(200, 80, 50, 12)]}])
+        await self.client.prompt("before compaction")
+        await self.client.compact(2)
+        self.assertEqual(len(self.billing()), 1)
+        await self.client.prompt("after compaction")
+        self.assertEqual(self.billing(), [[billing_row(60, 40, 15, 5)], [billing_row(60, 40, 23, 7)]])
+
+    async def test_billing_keeps_growth_measured_between_prompts(self):
+        await self.open(turns=[{"usage_totals": [usage_total(100, 40, 20, 5)]},
+                               {"usage_totals": [usage_total(200, 80, 50, 12)]}])
+        await self.client.prompt("one")
+        # A total applied outside a prompt moves the baseline; its growth waits for the next row.
+        self.client._count_tokens(usage_total(180, 70, 40, 10))
+        await self.client.prompt("two")
+        self.assertEqual(self.billing(), [[billing_row(60, 40, 15, 5)], [billing_row(60, 40, 23, 7)]])
+
+    async def test_billing_task_cancellation_bills_counted_tokens(self):
+        await self.open(hang_after_usage=True, usage_totals=[usage_total(300, 100, 80, 30)])
+        waiting = asyncio.create_task(self.client.prompt("cancel the task"))
+        for _ in range(300):
+            if any(e["kind"] == "usage" for e in self.events):
+                break
+            await asyncio.sleep(0.01)
+        waiting.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiting
+        self.assertEqual(self.billing(), [[billing_row(200, 100, 50, 30)]])
+
+    async def test_billing_cancelled_turn_bills_before_finishing(self):
+        await self.open(hang_after_usage=True, usage_totals=[usage_total(300, 100, 80, 30)])
+        waiting = asyncio.create_task(self.client.prompt("stop me"))
+        await asyncio.wait_for(self.client._started.wait(), 3)
+        await self.client.cancel()
+        self.assertEqual((await waiting)["stopReason"], "cancelled")
+        self.assertEqual(self.summary.reply, "Stopped on request.")
+        self.assertEqual(self.billing(), [[billing_row(200, 100, 50, 30)]])
+        self.assert_billed_before("turn.finished")
+        self.assertEqual(self.events[-1]["stop_reason"], "cancelled")
+
+    async def test_billing_failed_or_lost_turn_bills_before_error(self):
+        await self.open(error={"httpConnectionFailed": {"httpStatusCode": 502}}, usage_totals=[usage_total(90, 0, 12, 0)])
+        with self.assertLogs("legatuslib.codex", level="WARNING"):
+            self.assertEqual((await self.client.prompt("fail"))["stopReason"], "failed")
+        self.assertEqual(self.billing(), [[billing_row(90, 0, 12, 0)]])
+        self.assert_billed_before("error")
+        await self.client.close()
+
+        self.events.clear()
+        await self.open(hang_after_usage=True, usage_totals=[usage_total(50, 10, 20, 5)])
+        waiting = asyncio.create_task(self.client.prompt("lose me"))
+        for _ in range(300):
+            if any(e["kind"] == "usage" for e in self.events):
+                break
+            await asyncio.sleep(0.01)
+        await self.client.connection.terminate()
+        with self.assertRaisesRegex(TransportError, "agent_exited"):
+            await waiting
+        self.assertEqual(self.billing(), [[billing_row(40, 10, 15, 5)]])
+        self.assert_billed_before("error")
+
+    async def test_billing_skips_turns_without_measured_tokens(self):
+        base = usage_total(5, 0, 5, 0)
+        await self.open(turns=[
+            {"skip_usage": True},
+            {},  # The update carries no cumulative total.
+            {"usage_totals": [usage_total(0, 0, 0, 0)]},
+            {"usage_totals": [{**base, "inputTokens": -5}, {**base, "outputTokens": "5"}, {**base, "outputTokens": True},
+                              {"inputTokens": 5}]},
+            {"usage_totals": [usage_total(7, 2, 3, 1)]},
+            {"usage_totals": [usage_total(8, 7, 3, 5)]},
+        ])
+        for n in range(6):
+            self.assertEqual((await self.client.prompt(str(n)))["stopReason"], "end_turn")
+        # Only measured spend makes a row. Inconsistent deltas are clamped, never negative.
+        self.assertEqual(self.billing(), [[billing_row(5, 2, 2, 1)], [billing_row(0, 1, 0, 0)]])
+
+    async def test_billing_leaves_context_meter_unchanged(self):
+        await self.open(turns=[{}, {"usage_totals": [usage_total(40, 0, 10, 0), usage_total(80, 20, 20, 5)]}])
+        await self.client.prompt("meter only")
+        await self.client.prompt("meter and bill")
+        self.assertEqual([e for e in self.events if e["kind"] == "usage"],
+                         [{"kind": "usage", "usage": {"used": 21, "size": 100}}] * 3)
+        self.assertEqual(self.client.context_pct, 21)
+        self.assertEqual(self.billing(), [[billing_row(60, 20, 15, 5)]])
 
     async def test_failed_turn_logs_sanitized_diagnostic_and_preserves_privacy(self):
         payload = {
@@ -1722,15 +1880,23 @@ class BoardIntegration(Isolated, fixture.ServerCase):
 
         asyncio.run(run())
         self.assertEqual(state_at_open, ["acked", "acked"])
-        self.assertEqual([call.kwargs for call in attempts], [{"client_msg_id": key}] * 2)
+        self.assertEqual(attempts[0].kwargs, {"client_msg_id": key})
         self.assertEqual(attempts[0].args[1], draft)
-        notice = attempts[1].args[1]
-        self.assertIn("Review policy", notice)
-        self.assertIn("Work Inspector", notice)
-        self.assertNotIn(draft, notice)
+        if action == "hard_block":
+            self.assertEqual(attempts[1].kwargs, {"client_msg_id": key})
+            final = attempts[1].args[1]
+            self.assertIn("Review policy", final)
+            self.assertIn("Work Inspector", final)
+            self.assertNotIn(draft, final)
+        else:
+            # Codex cannot verify tool denial, so the original draft goes out marked.
+            self.assertEqual((attempts[1].args[1], attempts[1].kwargs), (draft, {"client_msg_id": key, "hook_fallback": True}))
+            final = draft
+        self.assertEqual(len(attempts), 2)
         _, page = self.o.call("GET", f"/api/v1/conversations/{msg['conversation_id']}/messages")
-        self.assertEqual([m["body"] for m in page["messages"] if (m.get("reply_to") or {}).get("id") == mid], [notice])
-        self.assertEqual(store.ledger_get(self.h, mid)["hook_repair_attempts"], 0)
+        self.assertEqual([m["body"] for m in page["messages"] if (m.get("reply_to") or {}).get("id") == mid], [final])
+        record = store.ledger_get(self.h, mid)
+        self.assertEqual((record["hook_repair_attempts"], record["hook_fallback"]), (0, action != "hard_block"))
         packets = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(sum(p.get("method") == "turn/start" for p in packets), 1)
 
@@ -2739,6 +2905,7 @@ class Contract(unittest.TestCase):
             self.assertEqual([r["name"] for r in rows], ["Weekly window", "5-hour window"])
             self.assertEqual([r["resets_at"] for r in rows], ["1800000000"] * 2)
             self.assertEqual([r["remaining_pct"] for r in rows], [87.7, 0])
+            self.assertEqual([r["window_sec"] for r in rows], [604800, 18000])      # Task #264: the board paces with it
         self.assertEqual(rate_metrics({"rateLimits": {"primary": {"windowDurationMins": 42}}}), [])
         self.assertEqual(rate_metrics({"rateLimitsByLimitId": {"other": windows}}), [])
 

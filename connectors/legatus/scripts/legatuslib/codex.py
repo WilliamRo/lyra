@@ -61,6 +61,8 @@ _ALLOWED_ERROR_CODES = frozenset({
     "overloaded",
 })
 _DIAG_MAX_LEN = 64
+# Cumulative counters of tokenUsage.total. Input includes cached input, and output includes reasoning.
+_TOKEN_FIELDS = ("inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens")
 _PUBLIC_MODELS = {
     m: m for m in (
         "gpt-4o", "gpt-4o-mini",
@@ -94,6 +96,15 @@ def _safe_effort_tag(value):
     return _PUBLIC_EFFORTS.get(value.lower(), "custom")
 
 
+def _token_total(value):
+    if not isinstance(value, dict):
+        return None
+    total = {key: value.get(key) for key in _TOKEN_FIELDS}
+    if any(type(count) is not int or count < 0 for count in total.values()):
+        return None
+    return total
+
+
 def rate_metrics(payload):
     def metrics(snapshot):
         result = []
@@ -106,7 +117,8 @@ def rate_metrics(payload):
             used = window.get("usedPercent")
             if not name or type(used) not in (float, int) or not math.isfinite(used) or not 0 <= used <= 100:
                 continue
-            row = dict(name=name, used_pct=round(used, 1), remaining_pct=round(100 - used, 1))
+            # Task #264: the window length lets the board pace the bar without guessing from the name.
+            row = dict(name=name, used_pct=round(used, 1), remaining_pct=round(100 - used, 1), window_sec=duration * 60)
             reset = window.get("resetsAt")
             if type(reset) in (int, float) and math.isfinite(reset) and reset > 0:
                 row["resets_at"] = str(int(reset / 1000 if reset > 1e11 else reset))
@@ -320,6 +332,9 @@ class CodexSession:
         self.choices = CodexChoices([], False)
         self.compact_advertised = False
         self.context_pct = None
+        # The last cumulative total seen on this thread (None until known) and the growth not yet billed.
+        # Growth measured between prompts (a compaction, a late update) waits for the next prompt's row.
+        self._token_total = self._turn_tokens = None
         self.last_error = None
         self.resume_cleared = False
         self.cleared_thread_id = None
@@ -396,7 +411,7 @@ class CodexSession:
         self._remember_discarded_thread(thread_id)
         self.resume_cleared = True
         self.cleared_thread_id = thread_id
-        self.session_id = self.context_pct = None
+        self.session_id = self.context_pct = self._token_total = None
         self._resumed_thread = False
         self._thread_turns_ok = self._consecutive_turn_failures = 0
         # The host commits both the guard and the retired id in one replacement of the seat ledger.
@@ -428,6 +443,7 @@ class CodexSession:
             self.effort = info.get("reasoningEffort")
         self.models = {"currentModelId": self.choices.key(self.model, self.effort)}
         self.context_pct = None
+        self._token_total = dict.fromkeys(_TOKEN_FIELDS, 0)
         self.resume_cleared = True
         self._resumed_thread = False
         self._thread_turns_ok = 0
@@ -470,6 +486,8 @@ class CodexSession:
         self.resume_cleared = False
         self.cleared_thread_id = None
         self._resumed_thread = False
+        # Unbilled growth survives a reconnect; only the baseline is unknown again.
+        self._token_total = None
         self._thread_turns_ok = 0
         self._consecutive_turn_failures = 0
         self._turn_denied = False
@@ -539,6 +557,8 @@ class CodexSession:
                 self._remember_replacement(self.session_id)
             self.cleared_thread_id = None
             self._resumed_thread = resumed
+            # A new thread counts from zero. A resumed thread's first total is history, so it only sets the baseline.
+            self._token_total = None if resumed else dict.fromkeys(_TOKEN_FIELDS, 0)
             self._thread_turns_ok = 0
             self._consecutive_turn_failures = 0
             self.model = info.get("model")
@@ -739,10 +759,36 @@ class CodexSession:
                           for e in params.get("plan", []) if isinstance(e, dict)]})
         elif method == "thread/tokenUsage/updated":
             usage = params.get("tokenUsage") or {}
+            self._count_tokens(usage.get("total"))
             used, size = (usage.get("last") or {}).get("totalTokens"), usage.get("modelContextWindow")
             if type(used) is int and type(size) is int and size > 0:
                 self.context_pct = max(0, min(100, round(100 * used / size)))
                 self.on_event({"kind": "usage", "usage": {"used": used, "size": size}})
+
+    def _count_tokens(self, value):
+        total = _token_total(value)
+        if total is None:
+            return
+        previous, self._token_total = self._token_total, total
+        # An unknown baseline or a counter that went down starts a new baseline and bills nothing for this step.
+        if previous is None or any(total[key] < previous[key] for key in _TOKEN_FIELDS):
+            return
+        if self._turn_tokens is None:
+            self._turn_tokens = dict.fromkeys(_TOKEN_FIELDS, 0)
+        for key in _TOKEN_FIELDS:
+            self._turn_tokens[key] += total[key] - previous[key]
+
+    def _emit_billing(self):
+        """Emit the turn's one billing row before its ending event, with mutually exclusive buckets."""
+        delta, self._turn_tokens = self._turn_tokens, None
+        if not delta or not any(delta.values()) or not isinstance(self.model, str) or not self.model:
+            return
+        cached = min(delta["cachedInputTokens"], delta["inputTokens"])
+        thinking = min(delta["reasoningOutputTokens"], delta["outputTokens"])
+        self.on_event({"kind": "billing", "rows": [{
+            "model": self.model, "input_tokens": delta["inputTokens"] - cached, "cache_read_tokens": cached,
+            "cache_write_tokens": None, "output_tokens": delta["outputTokens"] - thinking, "thinking_tokens": thinking,
+            "long_context": False, "cost_usd": None, "cost_verified": False}]})
 
     def item(self, completed, item):
         kind, ident = item.get("type"), item.get("id")
@@ -901,6 +947,7 @@ class CodexSession:
                     diag, kind, _safe_model_tag(self.model), _safe_effort_tag(self.effort),
                     self._resumed_thread, self._thread_turns_ok, self._consecutive_turn_failures,
                 )
+                self._emit_billing()
                 self.on_event({"kind": "error", "error_kind": kind})
                 poisoned = non_transient and (
                     (self._resumed_thread and self._thread_turns_ok == 0)
@@ -921,11 +968,14 @@ class CodexSession:
                 self._consecutive_turn_failures = 0
             self.on_event({"kind": "message.final", "text": self.last_answer if self.final_answer is None else self.final_answer,
                            "independent_final": True})
+            self._emit_billing()
             self.on_event({"kind": "turn.finished", "stop_reason": reason,
                            "cancel_reason": "interrupt" if cancelled else None})
             self.schedule_usage_refresh(force=True)
             return {"stopReason": reason}
         except (RpcError, TransportError, OSError, asyncio.TimeoutError) as exc:
+            # Tokens counted before a lost connection are still spent.
+            self._emit_billing()
             if self._stop_requested:
                 self.on_event({"kind": "turn.finished", "stop_reason": "cancelled", "cancel_reason": "interrupt"})
                 await self.close()
@@ -953,6 +1003,8 @@ class CodexSession:
             await self.close()
             raise
         except asyncio.CancelledError:
+            # A cancelled task still spent what was counted, as with a lost connection.
+            self._emit_billing()
             await self.close()
             raise
         finally:
@@ -1011,4 +1063,4 @@ class CodexSession:
         self._catalog_task = self._quota_task = None
         if self.connection:
             await self.connection.close()
-        self.connection = self.session_id = self.sample = None
+        self.connection = self.session_id = self.sample = self._token_total = None

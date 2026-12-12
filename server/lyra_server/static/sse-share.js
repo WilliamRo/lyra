@@ -8,22 +8,29 @@
 //   - Followers close their own stream and feed relayed frames into sseEvent(); a relay whose previous id is past
 //     their cursor means frames were missed, so they reload (startResync). They queue for the lock.
 //   - Failover: a closing leader releases the lock and the next tab takes it at once, reconnecting with resume=2
-//     from its own cursor. A leader that freezes releases first; a visible follower that hears nothing for 30 s
-//     takes the lock with steal: true, and a leader whose lock was stolen becomes a follower.
+//     from its own cursor. A leader that freezes releases first; a visible follower that hears nothing for 30 s,
+//     or gets no answer within 3 s to the vis it posts on joining or on becoming visible, takes the lock with
+//     steal: true, and a leader whose lock was stolen becomes a follower. Failed lock requests retry after 250 ms.
+//     A follower that hears nothing from the leader for two beats shows offline until the leader speaks again.
+//   - Wake: a leader becoming visible drops a stream that has been silent past the watchdog at once.
 //   - Sleep: tabs report visibility to the leader. With no tab visible for 60 s the leader closes its stream but
 //     keeps the lock (no watchdog runs, no banner shows); the first tab to become visible wakes it, and it
 //     reconnects with resume=2. Browser notifications that are on and allowed keep the stream awake.
+//   - Teardown (Task #278): a pagehide that does not keep the page for back/forward stops sharing for good. An
+//     unloading document's lock requests fail at once (WebKit: AbortError, then InvalidStateError), and retrying
+//     them in a loop stalled Safari reloads. A late grant to a stopped document is returned unused.
 (function (root) {
   'use strict';
 
   function start(pid, ms) {
-    const t = Object.assign({ beat: 10000, steal: 30000, sleep: 60000, check: 5000 }, ms || root.LYRA_SSE_SHARE_MS);
+    const t = Object.assign({ beat: 10000, steal: 30000, answer: 3000, retry: 250, sleep: 60000, check: 5000 },
+      ms || root.LYRA_SSE_SHARE_MS);
     const name = 'lyra-sse:' + pid;
     const tab = Math.random().toString(36).slice(2);
     const ch = new BroadcastChannel(name);
     const tabs = new Map();                  // leader: tab id -> visible
     let leading = false, release = null, queued = null, prev = null, up = false, sleeping = false;
-    let heard = Date.now(), beatAt = 0, hiddenSince = null, stopped = false;
+    let heard = Date.now(), awaiting = false, askTimer = 0, beatAt = 0, hiddenSince = null, stopped = false;
 
     const visible = () => document.visibilityState !== 'hidden';
     const post = (m) => { if (!stopped) ch.postMessage(m); };
@@ -37,6 +44,7 @@
       unqueue();
       tabs.clear();
       if (!S.es && !sleeping) connectEvents();   // a promoted follower opens its own stream from its cursor
+      up = !!S.es && S.es.readyState === 1;      // a boot stream may have opened before sharing started
       post({ k: 'who' });                        // every other tab reports whether it is visible
       status();
       return new Promise((res) => { release = res; });
@@ -48,21 +56,47 @@
       api.following = true;
       sleeping = false;
       stopEvents();
+      setConn(false);                            // the closed stream was ours: live only once the leader says so
       heard = Date.now();
+      ask();
+    }
+
+    // A visible follower's vis is a question: a live leader (even a sleeping one, or one whose own stream is down)
+    // answers at once with st. No answer within t.answer means a frozen or gone leader: say offline, take over.
+    function ask() {
+      clearTimeout(askTimer);
+      awaiting = visible();
+      if (awaiting) {
+        askTimer = setTimeout(() => {
+          if (stopped || !api.following || !visible() || !awaiting) return;
+          setConn(false);
+          take();
+        }, t.answer);
+      }
       post({ k: 'vis', tab, vis: visible() });
+    }
+
+    function take() {
+      heard = Date.now();
+      awaiting = false;
+      claim(true);                               // the leader went quiet (frozen or gone): take over
     }
 
     // Queue for the lock (or take it with steal). A request this tab cancels on purpose ends quietly; a lock
     // taken from this tab makes it follow and queue again.
     function claim(steal) {
+      if (stopped) return;
       let ctl = null;
       if (!steal) { unqueue(); ctl = queued = new AbortController(); }
       // A granted request leaves the queue first, so lead() cancels only another pending one.
-      const granted = () => { if (queued === ctl) queued = null; return lead(); };
+      const granted = () => {
+        if (queued === ctl) queued = null;
+        return stopped ? null : lead();          // returning at once releases the lock again
+      };
       navigator.locks.request(name, steal ? { steal: true } : { signal: ctl.signal }, granted).catch(() => {
         if (stopped || (ctl && ctl.signal.aborted)) return;
         if (leading) follow();
-        claim(false);
+        setTimeout(() => claim(false), t.retry);  // never a tight loop, whatever the rejection
       });
     }
 
@@ -88,7 +122,9 @@
         else if (m.k === 'bye') { tabs.delete(m.tab); sleepOrWake(); }
         return;
       }
+      if (m.k === 'vis' || m.k === 'bye') return;   // another follower: not a sign of a live leader
       heard = Date.now();
+      awaiting = false;
       if (m.k === 'who') {
         post({ k: 'vis', tab, vis: visible() });
       } else if (m.k === 'st' || m.k === 'hb') {
@@ -101,7 +137,12 @@
       }
     };
 
-    const onVis = () => { if (leading) sleepOrWake(); else post({ k: 'vis', tab, vis: visible() }); };
+    const onVis = () => {
+      if (!leading) return ask();
+      // Waking after a suspension: a stream silent past the watchdog is dropped now, not at the next 5 s check.
+      if (visible() && S.es && Date.now() - S.conn.lastBeat > WATCHDOG_MS * (isGuest() ? 2 : 1)) dropConnection(S.es);
+      sleepOrWake();
+    };
     const onFreeze = () => {
       unqueue();
       if (!leading) return;
@@ -111,7 +152,8 @@
       stopEvents();
     };
     const onResume = () => { if (!leading && !api.following) { follow(); claim(false); } };
-    const onHide = () => post({ k: 'bye', tab });
+    // A page kept for back/forward only leaves the visibility map; any other pagehide ends sharing here.
+    const onHide = (ev) => { if (ev && ev.persisted) post({ k: 'bye', tab }); else api.stop(); };
     document.addEventListener('visibilitychange', onVis);
     document.addEventListener('freeze', onFreeze);
     document.addEventListener('resume', onResume);
@@ -121,9 +163,10 @@
       if (leading) {
         if (Date.now() - beatAt >= t.beat) { beatAt = Date.now(); post({ k: 'hb', up, sleeping }); }
         sleepOrWake();
-      } else if (api.following && visible() && Date.now() - heard > t.steal) {
-        heard = Date.now();
-        claim(true);                             // the leader went quiet (frozen or gone): take over
+      } else if (api.following) {
+        // No relay, status or beat for two beats: nothing is flowing, so the dot must not stay green.
+        if (Date.now() - heard > 2 * t.beat) setConn(false);
+        if (visible() && Date.now() - heard > t.steal) take();
       }
     }, Math.min(t.beat, t.check));
 
@@ -143,6 +186,7 @@
         post({ k: 'bye', tab });
         stopped = true;
         clearInterval(timer);
+        clearTimeout(askTimer);
         unqueue();
         if (release) release();
         release = null;
@@ -158,6 +202,7 @@
 
     // A free lock makes this tab the leader (it keeps the stream it opened at boot); a held one makes it a follower.
     navigator.locks.request(name, { ifAvailable: true }, (lock) => {
+      if (stopped) return null;
       if (lock) return lead();
       follow();
       claim(false);
@@ -167,4 +212,4 @@
   }
 
   root.LyraSseShare = { start };
-})(window);
+})(typeof window !== 'undefined' ? window : globalThis);

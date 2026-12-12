@@ -1081,6 +1081,7 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
 /* Coordination: updates that are not work on any lane. Collapsed by default, dashed, never part of a duration. */
 .tg-coord {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);   /* the one-line head never widens the row (Show was clipped at 390 px, Task #271) */
   gap: .4rem;
   margin: .5rem 0 .15rem;
   padding: .4rem .65rem;

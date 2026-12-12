@@ -2,6 +2,63 @@
 
 ## Unreleased
 
+- **Sheet actions and chat editors (Task #277, Tier 0).** Save and Cancel stay visible as the form scrolls.
+  A pencil in a project or task chat opens the same editor as Projects. A personal notification change
+  waits for the record save to succeed, or saves directly if it is the only change. Guests keep
+  their personal switch in the header and phone Members drawer.
+
+- **Gantt corrections (Task #271 Batch A, schema 39).** The Owner, Consuls and the relevant project PM can
+  reclassify a finished task turn or reverse a specific correction. Evidence must come from the task chat
+  and is optional on reversal. Both actions require a reason and both state checks. The timeline includes
+  the effective classification and a filtered audit trail. The new `timeline-correct` command uses the same API.
+  Backup includes the audit table. `scripts/downgrade_v39.py` exports it before returning to schema 38.
+- **Silent Gantt corrections on the board (Task #271 Batch B, Tier 0).** A corrected turn simply sits in its corrected
+  lane and keeps its original provenance; nothing new appears. An open timeline refreshes quietly, now keeps keyboard
+  focus on the same control across a refresh, and the phone Coordination row keeps Show inside the row.
+
+- **API spend on the board, and the Batch C connector promoted (Task #264 Batch D, Tier 1, schema stays 38):**
+  - **API pools reach the connector.** `/api/v1/me`, MCP `get_me` and `teammates` report an `api:<hmac>` pool as `pool_kind: api`, and check-in replies say `features.api_pools: 1`, so a Batch C Legatus joins its key's pool and still passes its start gate. `teammates` carries no billing field.
+  - **Manifest.** `legatus_manifest.json` targets `live-20261212-264-4` (root `3e737ea1`, Legatus subtree `eaac023c`, epoch 60); still protocol 1, nothing required and `usage_ledger` recommended, so older hosts show a soft "Update available", never the floor.
+  - **Legatus row.** Every Legatus seat on the Owner board carries its release and state: Current, Update available (also when the version is not reported, as on releases before Batch C), Update required only below the floor, and no pill for an unpublished build. Only below the floor does the collapsed card show the red "Update Legatus" pill. Hosts with no report are `unreported` in `GET /admin/connectors`.
+  - **Board.** API pool cards show the server's spend label and, with a cap, a soft monthly cap bar (amber from 80%, red over, reset on the 1st, UTC; nothing is held). A pool card or a seat's Billing row opens the Spend Sheet: Today, 7 days, 30 days, Month and Task; seats, models, token buckets and price provenance; the cap editor; price overrides with optional repricing and revoke; reconciliations with late rows shown apart; the board time zone.
+  - **Senate.** New Connectors (hosts by state, missing capabilities, a copyable `legatus upgrade --from <checkout> ...`) and API spend (each API pool's Today, 7 days, 30 days and Month, with cap, reconciled or unpriced pills) sections.
+  - **Cold budget.** The sheet and the Senate sections live in the lazy `senate` bundle (`spend.js`, `spend.css`); the cold board only gains the label rendering. Guests see and fetch none of it.
+
+- **Guest read-time redaction (Task #275 Batch A, server, no schema change).** Guest views mask operational
+  details and search only returns visible matches. The Owner and authorized agents retain ordinary
+  messages and submitted progress. A credential blocks chat submission even on legacy replies.
+  Check-ins and progress updates continue with credential matches masked before storage.
+  The Owner and Consuls can manage extra terms with `GET /guest-redaction` and `PUT /guest-redaction`.
+  Check-in advertises `features.guest_read_redaction`. Connector rollout is separate.
+
+- **Mobile Safari: a rail group shrinks back after a seat's details collapse (Task #265 hotfix, Tier 0):** the rail card fills its row through the grid's default stretch instead of `min-height: 100%`, which WebKit latched at the expanded height once the details were removed ("Not in a pool" stayed 539 px tall instead of 66 px at 390 px wide). A static hygiene guard forbids a percentage `min-height` on rail grid items, and a browser test checks that the group returns to its height.
+
+- **API usage and release reporting, Legatus part (Task #264 Batch C, connector only):** Legatus now reports to the Batch B server.
+  - **Release.** Each managed host sends `connector_release` (tag, Legatus subtree, protocol) from its pin; a source checkout sends none.
+  - **Billing mode.** `billing_mode` (`subscription`, `api`, `local`) can be set per provider or session and defaults to `api` for `auth_mode: api_key`. Seats with `billing_mode: api` drop subscription account and quota reports.
+  - **API key hash.** Such a seat sends an HMAC of its API key under the server's account secret (`api_account`), never the key, and only to a server that says `features.api_pools`. The start gate accepts `api` pools like `local` ones.
+  - **Usage rows.** Claude and Codex seats announce `capabilities.usage_ledger` and emit one billing event per provider turn, cancelled and failed turns included.
+    - Claude: calls keyed by message id with subagents, a separate row above a model's long-context threshold, and the runtime cost only when `modelUsage` reconciles exactly.
+    - Codex: per-turn growth of the thread's cumulative token count, reset on a new, resumed or rotated thread.
+    - ACP seats send no rows (context occupancy is not usage).
+  - **Outbox.** Rows wait in an fsynced `usage-outbox.jsonl` (separate from `ledger.json`, at most 20,000 rows). They drain after a check-in that says `features.usage_ledger`, at most 100 rows per post without splitting a turn. Conflicts and invalid rows go to `usage-rejects.jsonl` and `legatus doctor` warns; a 503 or network failure keeps them and backs off.
+  - **Rollout.** No server change. Hosts pick it up when the connector release is published and rolled.
+
+- **API spend tracking, server part (Task #264 Batch B, schema v38, Tier 1):**
+  - **API pools.** A Legatus seat that reports `billing_mode: api` with an HMAC of its API key (`api_account`) joins that key's API pool (`account_key` `api:<hmac>`, "<Provider> API", renameable, `pool_kind: api`); a seat that stops reporting it leaves.
+  - **Ingest.** Its model turns arrive at `POST /api/v1/usage/turns` (at most 100 rows), idempotent per seat, turn and line: a replay is a duplicate and a changed replay a conflict. The task and chat come from the seat's own message, and `LYRA_BILLING_INGEST=0` switches ingest off.
+  - **Pricing.** Each row is priced on arrival in integer nano-USD (Decimal), in this order:
+    1. The runtime's own cost (a zero only when the provider verified it).
+    2. The newest active Owner or Consul price override from its effective date; saving one can price earlier unpriced rows.
+    3. The bundled `pricing_catalog.json` (Anthropic list prices, as of 2026-11-03).
+    4. Otherwise unpriced.
+  - **Reconciliation.** The Owner or an admitted Consul (never a Senator) reads spend by today (the board time zone), 7 or 30 days, the UTC month or task. They can enter official bills per API pool and UTC period, kept next to the ledger snapshot and its delta, with corrections and late rows shown and raw rows untouched. They can also set a soft monthly cap (a warning only).
+  - **Connector health.** The Owner sees Legatus drift by host at `GET /api/v1/admin/connectors`, against the bundled `legatus_manifest.json` (target subtree `5a294f6f`, 59 known trees, protocol 1, `usage_ledger` recommended) that `scripts/legatus_manifest.py` writes.
+  - **Board fields.** The Owner board and its presence slice carry formatted `pool.spend`, `pool.month`, `agent.spend` and `agent.legatus` labels for Batch D. Presence views, teammates, guests, MCP and the event stream carry none of it.
+  - **Check-in changes.** Check-ins also store `connector_release` and `billing_mode`, give each quota metric its window length (`win`) and answer `features.usage_ledger`.
+  - **Schema v38.** Adds the append-only `usage_ledger`, `price_overrides` and `billing_reconciliations` tables (on the backup list, notes scrubbed), `pools.monthly_cap_nusd`, `presence.connector_release` and `presence.billing_mode`.
+  - **Rollback.** `scripts/downgrade_v38.py` exports all of it to JSON and returns the database to v37 in one transaction, keeping later writes. No static change; the Legatus part is Batch C and the board UI Batch D.
+
 - **Quota bars pace against the clock, and the pool cards are easier to read (Task #264 Batch A, Tier 0):**
   - **Pace colours:** a subscription quota bar now compares what is left with the share of its window still to run: `(reset - now) / window`.
     - Window lengths: 5 hours or a session, 1 day, 1 week or 30 days. They are taken from a server-sent `win` when present (Batch B), else from the window's name.

@@ -1,13 +1,16 @@
 """Per-handle account admission and native quota reporting on serialized check-ins."""
+import hashlib
+import hmac
 import inspect
 import json
+import os
 import re
 import threading
 import time
 from concurrent.futures import Future
 from http.client import HTTPException
 
-from .config import check_private
+from .config import check_private, provider_environment
 from .connector import LyraError, account, store
 from .identity import private_json, secret_field
 from .quota import MAX_AGE, _sample_period_ended, local_identity
@@ -66,6 +69,30 @@ def _client_checkin(client, payload, *, timeout=None):
     return client.checkin(payload)
 
 
+API_KEY_VARS = {"claude": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"), "codex": ("OPENAI_API_KEY", "CODEX_API_KEY")}
+
+
+def api_key_value(cfg):
+    """The API key a billing_mode "api" seat bills against, from its provider environment (an api_key_env names it for
+    other kinds), or None. It is only ever hashed, never sent or stored."""
+    names = ([cfg["api_key_env"]] if isinstance(cfg.get("api_key_env"), str) and cfg["api_key_env"] else []) + list(
+        API_KEY_VARS.get(cfg.get("kind"), ()))
+    try:
+        env = provider_environment(cfg)
+    except (OSError, ValueError, KeyError, TypeError):
+        env = {}
+    for name in names:
+        value = env.get(name) or os.environ.get(name)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def api_account_key(secret, provider, api_key):
+    msg = f"lyra-api-account-v1\n{provider}\n{api_key}".encode("utf-8")
+    return hmac.new(bytes.fromhex(secret), msg, hashlib.sha256).hexdigest()[:32]
+
+
 def current_pool_info(client, handle, *, require_reporter=False):
     try:
         response = _client_me(client, timeout=REPORTER_READ_TIMEOUT, retries=0)
@@ -73,7 +100,7 @@ def current_pool_info(client, handle, *, require_reporter=False):
         if principal["handle"] == handle and "pool_id" in principal:
             value = principal["pool_id"]
             kind = principal.get("pool_kind")
-            if kind not in (None, "local", "cloud"):
+            if kind not in (None, "local", "cloud", "api"):
                 kind = None
             if value is None or type(value) is int and value > 0:
                 if require_reporter:
@@ -113,6 +140,7 @@ class PoolReporting:
         self.handle = cfg["handle"]
         self.creds = directory / "credentials.json"
         self.secret = secret_field(creds).get("account_secret")
+        self.api_pools = False         # Task #264: the server groups API seats by key (features.api_pools at check-in)
         self.path = directory / "account-binding.json"
         self.state = binding(self.path)
         self.check_membership = True
@@ -258,11 +286,19 @@ class PoolReporting:
             self.remember_secret(answer)
             self.view = dict(account="local", quota="disabled")
             return answer
-        if self.cfg.get("auth_mode") == "api_key":
+        if self.cfg.get("auth_mode") == "api_key" or self.cfg.get("billing_mode") == "api":
             clean = {k: v for k, v in payload.items()
                      if k not in ("account", "usage", "native_sample_at", "native_sample_age_seconds")}
+            # Task #264: an HMAC of the API key under this server's account secret, never the key, and only to a
+            # server that groups API seats into API pools (an older one would see a pooled API seat and refuse it).
+            key = api_key_value(self.cfg) if self.api_pools and self.secret else None
+            if key:
+                provider = self.cfg["lyra_provider"]
+                clean["api_account"] = {"provider": provider, "key": api_account_key(self.secret, provider, key)}
             self.view = dict(account="disabled", quota="disabled")
-            return _client_checkin(client, clean, timeout=checkin_timeout)
+            answer = _client_checkin(client, clean, timeout=checkin_timeout)
+            self.remember_secret(answer)
+            return answer
         if after_local_exit:
             self.allow_unassigned_admission = True
         native_in_band = self.cfg.get("kind") in ("codex", "claude")

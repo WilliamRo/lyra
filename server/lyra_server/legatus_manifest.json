@@ -1,0 +1,253 @@
+{
+ "target_tag": "live-20261212-264-4",
+ "root_tree": "3e737ea110e26c06d2a4b304dbd2513951d78870",
+ "legatus_tree": "eaac023cadcbd1602ada099e48e13f6662509fad",
+ "legatus_epoch": 60,
+ "min_protocol": 1,
+ "required_capabilities": [],
+ "recommended_capabilities": [
+  "usage_ledger"
+ ],
+ "known": {
+  "a9cc6192db52fdac6f4b03ba92550bde319ba7e9": {
+   "tag": "live-20261203-91",
+   "epoch": 1
+  },
+  "1dc128f6727f2f5226c872307be5da8fcc1ab5b3": {
+   "tag": "live-20261204-91-3",
+   "epoch": 2
+  },
+  "8640ec77ec7c388a52e4a25b56246396361ad299": {
+   "tag": "live-20261204-91-4",
+   "epoch": 3
+  },
+  "6caa03cf56344a1d15d07b094bafca4c0c13c9b0": {
+   "tag": "live-20261204-91-5",
+   "epoch": 4
+  },
+  "9401822ad8bd53d2f594a64dab9a110991cf3382": {
+   "tag": "live-20261204-91-6",
+   "epoch": 5
+  },
+  "b71741fd935ccc4062d148dcb1fc74a6938f96f0": {
+   "tag": "live-20261204-91-7",
+   "epoch": 6
+  },
+  "9ab26ad52e3fe4954fa34a9bdd8638df98dd5b69": {
+   "tag": "live-20261204-91-9",
+   "epoch": 7
+  },
+  "122b2a3ecaea0f5929472f861e1b0b3aeeece1fa": {
+   "tag": "live-20261204-91-10",
+   "epoch": 8
+  },
+  "1ae470915615f231fd21ff383e39dabc6540a145": {
+   "tag": "live-20261204-91-11",
+   "epoch": 9
+  },
+  "14ecbaadacbcb46ad8a5e1dc373f1c29a571f957": {
+   "tag": "live-20261204-91-12",
+   "epoch": 10
+  },
+  "ecb1c21683e4f8eadd3dabc7640f1588968dc82c": {
+   "tag": "live-20261204-127",
+   "epoch": 11
+  },
+  "b309d6dbc8e3eb406a470c2bd63701682c5142d8": {
+   "tag": "live-20261204-126-127",
+   "epoch": 12
+  },
+  "97027c8a2fc5a04bbb32c935a35899e31b1c114a": {
+   "tag": "live-20261204-128",
+   "epoch": 13
+  },
+  "febaa0db0786ebeaa933837af311843ed85adacd": {
+   "tag": "live-20261205-134",
+   "epoch": 14
+  },
+  "8ec908ff2aac20362812fe75f5a5f50a44d3602f": {
+   "tag": "live-20261205-101",
+   "epoch": 15
+  },
+  "8a2f4791660250e6f5102116211b7c32c75acd93": {
+   "tag": "live-20261205-101-2",
+   "epoch": 16
+  },
+  "7a4d3eabb938b18eb517818359a155f011a061d8": {
+   "tag": "live-20261205-101-3",
+   "epoch": 17
+  },
+  "1fe6cf065cc89197354c5549900076064d370c1e": {
+   "tag": "live-20261205-140",
+   "epoch": 18
+  },
+  "45d1220c3457d2a9a1ef31d71cbd8e746f8b9dfb": {
+   "tag": "live-20261205-101-4",
+   "epoch": 19
+  },
+  "02a6a3416e18184be2d715802950194578c4818d": {
+   "tag": "live-20261205-146",
+   "epoch": 20
+  },
+  "1e84bfab4329473fb98fec94805dad5113088232": {
+   "tag": "live-20261205-145",
+   "epoch": 21
+  },
+  "2ac2fe5b9b9d49c093e1fe39352ed9209cd9f5c1": {
+   "tag": "live-20261205-147",
+   "epoch": 22
+  },
+  "053be8e5c46aba89416725f50a52e455a917ff7a": {
+   "tag": "live-20261205-153",
+   "epoch": 23
+  },
+  "2db1588c71246bcbcbb57bb8a25ac1cc899654de": {
+   "tag": "live-20261205-162",
+   "epoch": 24
+  },
+  "1fe9190353e2dcae5e2e4df55cd1e751ed3fb899": {
+   "tag": "live-20261205-148",
+   "epoch": 25
+  },
+  "5154545a4c829df099634c2d83c328f03cf332bc": {
+   "tag": "live-20261205-162-2",
+   "epoch": 26
+  },
+  "266ce5a0f3930ed6ffc414ba0b6d3bc063577ab2": {
+   "tag": "live-20261205-163",
+   "epoch": 27
+  },
+  "e344d1b96a71960b16cd9f730589d191b3a70cae": {
+   "tag": "live-20261205-163-2",
+   "epoch": 28
+  },
+  "7234bd64b814a05c4791dadd03bcf3e87bb45f30": {
+   "tag": "live-20261205-166",
+   "epoch": 29
+  },
+  "550f88ad0f58b68c1c7b75411904117e92b8353b": {
+   "tag": "live-20261206-172",
+   "epoch": 30
+  },
+  "0e2f732772933a20773b282c0efca143e10b3b7b": {
+   "tag": "live-20261206-144",
+   "epoch": 31
+  },
+  "b90427eb6109502f897062fbe85c06d93def0296": {
+   "tag": "live-20261206-187",
+   "epoch": 32
+  },
+  "e4da5ab033e36af8d4c7cd01ef176f09abdd33a5": {
+   "tag": "live-20261206-186",
+   "epoch": 33
+  },
+  "cec1294e1c70f5562d41fe90f9dcf725b43ea300": {
+   "tag": "live-20261206-186-2",
+   "epoch": 34
+  },
+  "594a647634c65f790996893f535761ebe1c4f3bf": {
+   "tag": "live-20261207-200",
+   "epoch": 35
+  },
+  "b9fba322002ac58fe268a4916a24916e1f3c68d9": {
+   "tag": "live-20261207-193",
+   "epoch": 36
+  },
+  "440ebed43b186f05a9235e7e27a75a22d5fee6d8": {
+   "tag": "live-20261207-201",
+   "epoch": 37
+  },
+  "99b89c27fa194432eb734ac71f2329ef81cb3efd": {
+   "tag": "live-20261207-169",
+   "epoch": 38
+  },
+  "67d1ae2ea923a73337d65f7f193d6aee49da22b1": {
+   "tag": "live-20261207-207",
+   "epoch": 39
+  },
+  "bef62e329d17733f511280755150105410ba88a0": {
+   "tag": "live-20261207-208",
+   "epoch": 40
+  },
+  "af95427d2e8d6565fa8c9167bb1df443d31b6d5f": {
+   "tag": "live-20261207-grok-compact",
+   "epoch": 41
+  },
+  "37d12442561fbfd65729f10a62aa30c6830d9581": {
+   "tag": "live-20261207-215-p2",
+   "epoch": 42
+  },
+  "52e6713cade5a8ccf06d67bfd200b35a0f93bf05": {
+   "tag": "live-20261207-220",
+   "epoch": 43
+  },
+  "0591d169d38f66e12fe80862510570a298d88c48": {
+   "tag": "live-20261208-225",
+   "epoch": 44
+  },
+  "c2bd405927439201946f2155364048e56c6728d6": {
+   "tag": "live-20261208-226",
+   "epoch": 45
+  },
+  "400fdc06764cd19b616d2b90ae22aef6b5241095": {
+   "tag": "live-20261208-227-2",
+   "epoch": 46
+  },
+  "6972e0eae1ad1760e4473bf07a81e7785c62ed5b": {
+   "tag": "live-20261208-228",
+   "epoch": 47
+  },
+  "ab022d86a2d02b63a4e05fab5bb727cd11805688": {
+   "tag": "live-20261208-233",
+   "epoch": 48
+  },
+  "614626d51e3665f2ebdf09f312902aa7a22969b0": {
+   "tag": "live-20261208-230",
+   "epoch": 49
+  },
+  "471116a48b6d37b178d1478d30bf1b510b4f8602": {
+   "tag": "live-20261208-234",
+   "epoch": 50
+  },
+  "56da340a4ba456cdc8a90c76922844d6c513e7f5": {
+   "tag": "live-20261208-235",
+   "epoch": 51
+  },
+  "cf48d224368d58fc53cbe6da5353965374098cf8": {
+   "tag": "live-20261209-229-2",
+   "epoch": 52
+  },
+  "d12c37d7f50f9bd43109f0c050cebd64b268577b": {
+   "tag": "live-20261209-247",
+   "epoch": 53
+  },
+  "a0c949ba53c26e85e60bb74891414a1767cb7250": {
+   "tag": "live-20261209-243L",
+   "epoch": 54
+  },
+  "1e4609d897bfcea87a271c20401f1d19a53246e9": {
+   "tag": "live-20261209-249",
+   "epoch": 55
+  },
+  "73ebcb9ab75a368c43615b638d6c554a0ea2ebda": {
+   "tag": "live-20261209-248",
+   "epoch": 56
+  },
+  "a1e019f19d6c9a6993001d684275c9c7de336233": {
+   "tag": "live-20261209-252",
+   "epoch": 57
+  },
+  "9d31a795e65d2708158ff421e0b5abb60a451467": {
+   "tag": "live-20261210-257-2",
+   "epoch": 58
+  },
+  "5a294f6f5031e07ec33bb9a224271a1991f97411": {
+   "tag": "live-20261211-260-3",
+   "epoch": 59
+  },
+  "eaac023cadcbd1602ada099e48e13f6662509fad": {
+   "tag": "live-20261212-264-4",
+   "epoch": 60
+  }
+ }
+}

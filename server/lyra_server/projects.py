@@ -8,9 +8,10 @@ import unicodedata
 from .attachments import attachment_view
 from .db import loads
 from .events import ApiError
+from .guest_redact import reject_secrets
 from .ci import latest_ci_by_task
 from .watchdog import FIELDS as WATCHDOG_FIELDS, clean_watchdog_fields, watchdog_view
-from .progress import AGENT_SHARED_GUESTS, GRANTED_CHATS, PHASE_LABELS
+from .progress import AGENT_SHARED_GUESTS, PHASE_LABELS
 from .registry import (
   can_read_all, clean_avatar, clean_usage, extract_local_info, is_local_pool_row, pool_usage_stale,
 )
@@ -56,6 +57,7 @@ def _text(value, field, required=False):
     return None
   if not isinstance(value, str) or (required and not value.strip()):
     raise ApiError(422, 'bad_' + field, 'invalid ' + field)
+  reject_secrets(value)
   return value.strip()
 
 
@@ -110,6 +112,7 @@ def _history_text(value, field, limit, required=False):
     return None
   if not isinstance(value, str):
     raise ApiError(422, 'bad_' + field, field + ' must be a string')
+  reject_secrets(value)
   value = value.strip()
   if len(value) > limit:
     raise ApiError(422, 'bad_' + field, f'{field} must be at most {limit} characters')
@@ -313,8 +316,6 @@ class ProjectsMixin:
   def task_now(self, task_chats, board_agents=None, *, guest=False):
     """Project live, message-specific work into just the requested task chats."""
     c = self.db.conn
-    shared = set(task_chats.values()) if guest else {
-      r['id'] for r in self._batched(GRANTED_CHATS + ' AND cv.id IN ({marks})', task_chats.values(), c=c)}
     members = {}
     for row in self._batched(
         "SELECT cm.conversation_id,p.id,p.handle,p.display_name,p.avatar FROM conversation_members cm "
@@ -341,7 +342,7 @@ class ProjectsMixin:
         "AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id)", (mid, pid, mid, pid)).fetchone()
       summary = progress['summary'] if progress and (progress['summary'] or '').strip() else None
       sender = work.get('from')
-      if progress and (cid in shared or (sender or {}).get('kind') not in ('owner', 'agent')):
+      if progress and guest:
         summary = PHASE_LABELS[progress['phase']]
       replying_to = {'display_name': sender['display_name'] or sender['handle']} if sender and not summary else None
       result.setdefault(tid, []).append({'agent': person, 'summary': summary, 'since': work['since'], 'replying_to': replying_to})
@@ -917,7 +918,7 @@ class ProjectsMixin:
     return tasks
 
   def task_timeline(self, tid, viewer=None, *, include_all=None, require_membership=False, allow_read_all=True,
-                    mcp_read_all=False):
+                    mcp_read_all=False, _turns=None):
     """Structured execution timeline, phase durations, and audit metrics for one task."""
     with self.db.lock:
       c = self.db.conn
@@ -980,7 +981,20 @@ class ProjectsMixin:
         visible_people_ids=visible_people_ids,
         allow_release_ref=True,
         include_ci=ci_projects is None or row['project_id'] in ci_projects,
+        turn_sink=_turns,
       )
+      # Check evidence against current membership even on a cache hit. Span marks never contain evidence.
+      if viewer and viewer['kind'] == 'agent' and gantt.get('corrections'):
+        permitted = set()
+        for e in c.execute('SELECT DISTINCT m.id, m.conversation_id, cv.kind FROM task_gantt_corrections gc '
+                           'JOIN messages m ON m.id=gc.evidence_message_id JOIN conversations cv ON cv.id=m.conversation_id '
+                           'WHERE gc.task_id=?', (tid,)):
+          if self._agent_can_view_conv(c, viewer, e['conversation_id'], e['kind'],
+                                       include_all=eff_read_all, allow_read_all=scrub_allow):
+            permitted.add(e['id'])
+        for entry in gantt['corrections']:
+          if entry.get('evidence_message_id') not in permitted:
+            entry.pop('evidence_message_id', None)
       return {
         'task': task_meta,
         'origin': origin,

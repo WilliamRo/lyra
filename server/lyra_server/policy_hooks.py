@@ -19,8 +19,8 @@ HINTS = {
   'no_local_paths': 'Replace the local path with a relative reference.',
   'no_private_ips': 'Replace the private network address with a public description.',
   'forbid_terms': 'Remove the configured term from this message.',
-  'handoff_requires_mention': "Verdicts hand the baton on: @mention who acts next (builder, reviewer, QA or Consul), "
-                              "or write 'no handoff' if the task ends here.",
+  'handoff_requires_mention': "Verdicts hand the baton on. @mention who acts next, reply directly to an agent in "
+                              "this task, or write 'no handoff' if the task ends here.",
 }
 PRIVACY = ('no_chat_secrets', 'no_local_paths', 'no_private_ips')
 NAME = re.compile(r'[^\W\d_][\w -]{0,63}\Z')
@@ -37,14 +37,26 @@ SYSTEM_NOTICES = (
 QUOTE_PREFIX = re.compile(r'(?: {0,3}> ?)+')
 HOST = re.compile(r'(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
                   r'(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\Z')
-SECRET = re.compile(
-  r'-----BEGIN (?:[A-Z0-9 -]{1,40} )?PRIVATE KEY-----'
-  r'|(?<![A-Za-z0-9_])(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}'
+_KEY_START = r'-----BEGIN (?:[A-Z0-9 -]{1,40} )?PRIVATE KEY-----'
+_PREFIXED = (
+  r'(?<![A-Za-z0-9_])(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}'
   r'|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[A-Z0-9]{16}'
   r'|AIza[A-Za-z0-9_-]{30,}|lyra_[a-z0-9]{1,16}_[A-Za-z0-9_-]{12,})'
+)
+# The advisory hook and Guest reads deliberately match more broadly than the mandatory write check.
+SECRET = re.compile(
+  _KEY_START + '|' + _PREFIXED +
   r'|(?i:\bBearer[ \t]+[A-Za-z0-9._~+/=-]{8,}'
   r'|\bAuthorization[ \t]*:[ \t]*(?:(?:Basic|Token|ApiKey)[ \t]+[A-Za-z0-9._~+/=-]{4,}'
   r'|[A-Za-z0-9._~+/=-]{16,}))'
+)
+# Consume the whole key when masking live text, including an unfinished block at the end of a packet.
+# An auth scheme in prose is common. Require a JWT shape or a long token containing a letter and digit.
+CREDENTIAL = re.compile(
+  _KEY_START + r'[\s\S]*?(?:-----END (?:[A-Z0-9 -]{1,40} )?PRIVATE KEY-----|\Z)|' + _PREFIXED +
+  r'|(?i:\bBearer[ \t]+|\bAuthorization[ \t]*:[ \t]*(?:(?:Bearer|Basic|Token|ApiKey)[ \t]+)?)'
+  r'(?:eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+'
+  r'|(?=[A-Za-z._~+/=-]*[0-9])(?=[0-9._~+/=-]*[A-Za-z])[A-Za-z0-9._~+/=-]{20,})'
 )
 LOCAL_PATH = re.compile(r'(?<![A-Za-z0-9_/])(?:[A-Za-z]:[\\/]|/(?:Users|home)/[^/\s]+|/root(?:/|\b)|'
                         r'\\\\[a-zA-Z0-9_-]+\\[^\\\s]+)')
@@ -109,30 +121,7 @@ def has_stage_verdict(prose):
 class HookContext:
   """Facts about the chat a message is posted in. None means "unknown": hooks/test has no chat."""
   task_status: object = None
-  members: object = None        # lowercase handles a mention can reach (the sender excluded); None: any handle counts
-
-
-def chat_context(c, conv, sender_id):
-  """Who a mention in this chat can reach (the sender excluded) and the status of the task it belongs to."""
-  task = c.execute('SELECT status FROM tasks WHERE id=?', (conv['task_id'],)).fetchone() if conv['task_id'] else None
-  handles = {r['handle'].lower() for r in c.execute(
-    'SELECT p.handle FROM conversation_members cm JOIN principals p ON p.id=cm.principal_id '
-    "WHERE cm.conversation_id=? AND p.status='admitted' AND p.id!=? AND p.handle IS NOT NULL "
-    "AND p.kind IN ('agent','guest')", (conv['id'], sender_id))}
-  if c.execute("SELECT 1 FROM conversation_members cm JOIN principals p ON p.id=cm.principal_id "
-               "WHERE cm.conversation_id=? AND p.kind='owner' AND p.status='admitted' AND p.id!=?",
-               (conv['id'], sender_id)).fetchone():
-    handles.add('owner')
-  for r in c.execute(  # a granted guest can be mentioned in a task chat without being a stored member
-      "SELECT DISTINCT LOWER(p.handle) AS handle FROM guest_invites i "
-      "JOIN users u ON u.principal_id=i.guest_id AND u.role='guest' AND u.status='active' "
-      "JOIN principals p ON p.id=i.guest_id AND p.status='admitted' AND p.id!=? "
-      "WHERE EXISTS (SELECT 1 FROM guest_projects gp WHERE gp.invite_id=i.id AND gp.project_id=?) "
-      "OR (? IS NOT NULL AND EXISTS (SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i.id AND gt.task_id=?))",
-      (sender_id, conv['project_id'], conv['task_id'], conv['task_id'])):
-    if r['handle']:
-      handles.add(r['handle'])
-  return HookContext(task_status=task['status'] if task else None, members=frozenset(handles))
+  has_agent_target: object = None
 
 
 class ChatText:
@@ -212,8 +201,9 @@ class Rule:
         return False
       if not has_stage_verdict(content.markdown[0]):
         return False
-      mentioned = _extract_mentions(content.body)
-      return not (mentioned if ctx.members is None else [h for h in mentioned if h in ctx.members])
+      if ctx.has_agent_target is not None:
+        return not ctx.has_agent_target
+      return not _extract_mentions(content.body)
     if self.kind == 'valid_question_card':
       return any(comment or not card for card in content.cards)
     if self.kind == 'awaiting_owner_requires_card':
@@ -379,7 +369,7 @@ class PolicyHooksMixin:
             and rule.matches(content, comment or (rule.kind == 'awaiting_owner_requires_card' and chat_kind == 'agent_agent'),
                              awaiting_owner, ctx(rule) if callable(ctx) else HookContext())]
 
-  def _hook_context(self, c, conv, sender):
+  def _hook_context(self, c, conv, has_agent_target):
     """Facts for rules that look at the chat itself, read lazily and only when such a rule is in play."""
     cache = []
 
@@ -387,7 +377,8 @@ class PolicyHooksMixin:
       if rule.kind != 'handoff_requires_mention':
         return HookContext()
       if not cache:
-        cache.append(chat_context(c, conv, sender['id']))
+        task = c.execute('SELECT status FROM tasks WHERE id=?', (conv['task_id'],)).fetchone()
+        cache.append(HookContext(task_status=task['status'] if task else None, has_agent_target=has_agent_target))
       return cache[0]
     return build
 
@@ -406,13 +397,14 @@ class PolicyHooksMixin:
   def _hook_notice(rule):
     return {'rule_id': rule.id, 'rule_name': rule.name, 'action': rule.action, 'hint': HINTS[rule.kind]}
 
-  def message_hook_warnings(self, sender, conv, body, comment, awaiting_owner, fallback, final, repair, c=None):
+  def message_hook_warnings(self, sender, conv, body, comment, awaiting_owner, fallback, final, repair, *,
+                            c, has_agent_target):
     if sender['kind'] != 'agent' or (final and body in SYSTEM_NOTICES):
       return []
     if type(fallback) is not bool:
       raise ApiError(422, 'bad_hook_fallback', 'hook_fallback must be boolean.')
     hits = self._hook_hits(body, conv['kind'], conv['project_id'], comment, awaiting_owner,
-                           self._hook_context(c, conv, sender) if c is not None else None)
+                           self._hook_context(c, conv, has_agent_target))
     notices = []
     # A privacy rejection wins even when a repairable formatting rule also matched.
     for rule in sorted(hits, key=lambda r: r.action != 'hard_block'):

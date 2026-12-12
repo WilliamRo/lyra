@@ -245,7 +245,7 @@ class FakeAgent:
       if self.agent_info is not None:
         init_payload['agentInfo'] = self.agent_info
       self.result(ident, init_payload)
-    elif method in ('session/new', 'session/load'):
+    elif method in ('session/new', 'session/load', 'session/resume'):
       self.sid = params.get('sessionId', 'fake-session')
       session = dict(self.script.get('session', {}), sessionId=self.sid)
       if self.modes:

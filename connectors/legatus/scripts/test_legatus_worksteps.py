@@ -967,7 +967,8 @@ class WorkStepTests(unittest.TestCase):
     for adapter, args, fields in cases:
       for visibility in ('private', 'guest', 'denied', 'opaque', 'withheld'):
         with self.subTest(adapter=adapter, visibility=visibility):
-          summary = Summary(workspace=self.workspace, audience='private', guest=visibility == 'guest')
+          summary = Summary(workspace=self.workspace, audience='private', guest=visibility == 'guest',
+                            operational=True)
           call = dict(sessionUpdate='tool_call', toolCallId='call', kind='execute',
                       rawInput={'command': 'echo fixture', **args}, **fields)
           if visibility == 'opaque':
@@ -985,9 +986,10 @@ class WorkStepTests(unittest.TestCase):
             if visibility == 'private':
               self.assertTrue(row['summary'].startswith('Check the fixture'))
               self.assertIn(home, row['summary'])
+              self.assertIn(host, row['summary'])
             else:
               self.assertNotIn('summary', row)
               self.assertNotIn('full_text', row)
               self.assertNotIn(home, str(row))
-            for marker in (secret, host):
-              self.assertNotIn(marker, str(row))
+              self.assertNotIn(host, str(row))
+            self.assertNotIn(secret, str(row))

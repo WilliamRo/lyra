@@ -2,6 +2,7 @@
 
 from .db import loads
 from .events import ApiError
+from .guest_redact import for_viewer
 from .guests import human_dm_peer_status
 
 MAX_PINS_PER_CONVERSATION = 20
@@ -84,7 +85,7 @@ class PinsMixin:
       raise ApiError(403, code, msg)
     return conv
 
-  def _conversation_pins(self, c, conv_id):
+  def _conversation_pins(self, c, conv_id, mask=None):
     rows = c.execute(
       """SELECT pm.conversation_id, pm.message_id, pm.pinned_at,
                 m.body AS msg_body, m.created_at AS msg_created_at,
@@ -109,7 +110,7 @@ class PinsMixin:
       mid = row['message_id']
       excerpt = self.excerpt(
         {'id': mid, 'body': row['msg_body']},
-        PIN_EXCERPT_LIMIT,
+        PIN_EXCERPT_LIMIT, mask=mask,
         summary=summaries.get(mid, (0, None)),
       )
       pins.append({
@@ -132,7 +133,7 @@ class PinsMixin:
       c = self.db.conn
       conv = self._require_pin_conv(c, conv_id, viewer, write=False, include_all=include_all)
       can_pin, _, _ = self._can_pin_in_conv(c, conv, viewer)
-      pins = self._conversation_pins(c, conv_id)
+      pins = self._conversation_pins(c, conv_id, for_viewer(self.db, viewer))
     return {
       'conversation_id': conv_id,
       'pins': pins,

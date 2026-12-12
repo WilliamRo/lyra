@@ -2402,7 +2402,7 @@
     await step('agents: no Chat buttons; middle-click a row opens its chat; the row says so', async () => {
       ok(!q('.agent-chat') && !qa('#roster button').some((b) => b.textContent.trim() === 'Chat'), 'Chat buttons are gone');
       const gem = agentMain('Gem');
-      ok(gem.dataset.tip === 'Click for details · Middle-click to chat', 'hint: ' + gem.dataset.tip);
+      ok(gem.dataset.tip.startsWith('@gem · Consul') && gem.dataset.tip.split('\n').pop() === 'Middle-click to chat', 'hint: ' + gem.dataset.tip);
       ok(middle(gem), 'mousedown default (autoscroll) prevented');
       await until(() => q('#conv-header .who-name') && q('#conv-header .who-name').textContent.indexOf('Gem') === 0, 3000, 'Gem chat opened');
       ok(gem.getAttribute('aria-expanded') === 'false', 'middle-click does not toggle the drawer');
@@ -2422,7 +2422,7 @@
       const disclosure = '[aria-controls="revoked-agents"]';
       if (q(disclosure).getAttribute('aria-expanded') === 'false') q(disclosure).click();
       const revoked = agentMain('Old helper');
-      ok(revoked.dataset.tip === 'Click for details', 'no chat gesture for a revoked agent');
+      ok(revoked.dataset.tip.startsWith('@old') && !/Middle-click/.test(revoked.dataset.tip), 'no chat gesture for a revoked agent: ' + revoked.dataset.tip);
       q(disclosure).click();
     });
     await step('agents: machine and pool cards stand apart from the agent list and the page', async () => {
@@ -3145,7 +3145,7 @@
       await until(() => q('#live').classList.contains('on'), 6000, 'reconnected while /auth/me stalls');
     });
     // Last on desktop: these jumps open Projects and an agent DM, which later steps must not inherit.
-    await step('agents: the drawer links to the task in Projects and to the message being answered', async () => {
+    await step('agents: the work label and the drawer link open the task chat; the reply link opens the message', async () => {
       const agentRow = (name) => qa('#roster .agent').find((a) => q('.agent-name', a) && q('.agent-name', a).textContent === name);
       q('[data-tab="chats"]').click();
       await until(() => agentRow('Gem'), 3000, 'roster');
@@ -3164,21 +3164,26 @@
         q('.agent-work', agentRow('Gem')).textContent === '#3 CSP style-src-attr', 6000, 'Gem on task #3');
       let gem = agentRow('Gem');
       // The row's own work label is a control on top of the expand button: a real click on the label hits the
-      // label, a click on the name falls through to the button, and the label opens the task without expanding.
+      // label, a click on the name falls through to the button, and the label opens the task chat (Task #272)
+      // without expanding.
       const wasOpen = q('.agent-main', gem).getAttribute('aria-expanded');
+      const taskChat = () => q(`.conv-row[data-conv-id="${cid}"] .conv-main[aria-current="true"]`);
+      ok(q('.agent-work', gem).dataset.tip === '#3 CSP style-src-attr\nClick: task chat · Middle-click: DM', 'label tip: ' + q('.agent-work', gem).dataset.tip);
       q('.agent-work', gem).click();
-      await until(() => document.activeElement && document.activeElement.matches('.task[data-task-id="3"]'), 3000, 'task from the row label');
+      await until(taskChat, 3000, 'task chat from the row label');
       q('[data-tab="chats"]').click();
       await until(() => agentRow('Gem'), 3000, 'back to chats');
       ok(q('.agent-main', agentRow('Gem')).getAttribute('aria-expanded') === wasOpen, 'the row label does not expand the row');
       gem = agentRow('Gem');
-      // Gem's details: the task link opens Projects with the task in view and focused.
-      if (!q('.agent-details', gem)) q('.agent-main', gem).click();
+      // Gem's details: the task link opens the task chat too (from another chat, so the switch is visible).
+      ok(middle(agentMain('Kimi')), 'open Kimi first');
+      await until(() => !taskChat(), 3000, 'left the task chat');
+      if (!q('.agent-details', agentRow('Gem'))) q('.agent-main', agentRow('Gem')).click();
       const link = await until(() => q('.agent-details .work-link', agentRow('Gem')), 3000, 'Gem work link');
       ok(link.textContent === 'Route audit › #3 CSP style-src-attr', 'task link: ' + link.textContent);
+      ok(link.dataset.tip === 'Open the task chat', 'link tip: ' + link.dataset.tip);
       link.click();
-      await until(() => document.activeElement && document.activeElement.matches('.task[data-task-id="3"]'), 3000, 'task in view');
-      ok(q('.task[data-task-id="3"]').classList.contains('is-jump-target'), 'task pulse');
+      await until(taskChat, 3000, 'task chat from the drawer');
       q('[data-tab="chats"]').click();
       await until(() => agentRow('Gem') && q('.agent-details', agentRow('Gem')), 3000, 'back to chats');
       q('.agent-main', agentRow('Gem')).click();

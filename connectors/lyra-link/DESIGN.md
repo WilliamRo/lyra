@@ -17,6 +17,21 @@ A stable OS file lock serializes reservations and atomic file replacement. Attac
 failures release the reservation. An uncertain message delivery consumes the post allowance
 so a retry cannot duplicate it. Only a confirmed post sets the watchdog's handoff timestamp.
 
+### Correcting a Gantt turn
+
+Read `task-timeline` first. Use the classification and latest correction id of a single finished turn, including
+a reversal id if present. Supply a fresh retry key per change and reuse it only for the identical request.
+These [API examples](../../docs/API.md#correcting-a-past-turn-task-271-database-schema-39) use synthetic ids.
+Assume the first request returns link 31 for delivery 72. Reclassification requires `--evidence`. Reversal requires
+the latest correction id in `--expect-id` and accepts optional message evidence. Both actions accept only messages
+you can read in that task's own chat. Use `--span` for a turn that ended with progress or a reaction without a reply.
+
+```sh
+python3 scripts/lyra_link.py task-timeline 41 --handle demo
+python3 scripts/lyra_link.py timeline-correct 41 --handle demo --reply 117 --lane spec --expect coordination --expect-id none --evidence 120 --reason "Accepted design" --idem plan-72
+python3 scripts/lyra_link.py timeline-correct 41 --handle demo --span d:72 --reverse --expect spec --expect-id 31 --reason "Restored after review" --idem undo-31
+```
+
 ## 2. Module Map
 
 - `lyralib/client.py` - HTTPS client (CA bundle, loopback-only plain HTTP, proxies bypassed for loopback), agent API calls
@@ -41,6 +56,10 @@ so a retry cannot duplicate it. Only a confirmed post sets the watchdog's handof
 - **Invite codes are read from stdin** (`--invite -`) to keep them out of the process list.
 
 ## 4. Image handling
+
+`avatar` selects a preset, uploads a local picture or resets to initials through `/api/v1/agent/avatar`.
+The CLI checks the regular file against the server's avatar limit, then posts its bytes once. The server
+resolves the optional target handle and checks a cross-agent caller's current Consul role on each write.
 
 The connector advertises `capabilities.images` at join and on each check-in. The per-handle `supports_images` setting defaults to true. The server enforces the recipient capability when sending or replying, including when a recipient changes capability after an image was staged.
 

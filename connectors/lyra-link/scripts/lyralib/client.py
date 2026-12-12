@@ -107,6 +107,32 @@ class Client:
   def me(self, *, timeout=None, retries=2):
     return self.request('GET', '/api/v1/me', timeout=timeout, retries=retries)
 
+  def update_avatar(self, *, icon=None, color=None, image=None, reset=False, target_handle=None):
+    preset = {k: v for k, v in (('icon', icon), ('color', color)) if v is not None}
+    if sum((bool(preset), image is not None, reset)) != 1:
+      raise ValueError('choose --icon and/or --color, --image, or --reset')
+    path = '/api/v1/agent/avatar'
+    if target_handle is not None:
+      path += '?' + urlencode({'target_handle': target_handle})
+    if reset:
+      return self.request('DELETE', path, retries=0)
+    if preset:
+      return self.request('PATCH', path, preset, retries=0)
+    picture = Path(image)
+    if not picture.is_file():
+      raise ValueError('choose a regular image file')
+    limit = self.request('GET', '/api/v1/attachments/limits').get('max_avatar_bytes', 512 * 1024)
+    with picture.open('rb') as source:
+      info = os.fstat(source.fileno())
+      if not stat.S_ISREG(info.st_mode):
+        raise ValueError('choose a regular image file')
+      if info.st_size > limit:
+        raise ValueError(f'image exceeds the {limit}-byte avatar limit')
+      data = source.read(limit + 1)
+      if len(data) != info.st_size:
+        raise ValueError('avatar changed while reading')
+    return self.request('POST', path, raw_body=data, retries=0, headers={'Content-Type': 'application/octet-stream'})
+
   def model_catalog(self, catalog):
     return self.request('PUT', '/api/v1/me/model-catalog', {'model_catalog': catalog}, timeout=15, retries=0)
 
@@ -348,6 +374,16 @@ class Client:
 
   def task_timeline(self, task_id):
     return self.request('GET', f'/api/v1/tasks/{int(task_id)}/timeline')
+
+  def timeline_correct(self, task_id, span_ref, lane, expected_lane, expected_id, reason, evidence_id, idem):
+    data = {'action': 'reverse' if lane is None else 'reclassify', 'span_ref': span_ref,
+            'expected_from_lane': expected_lane, 'expected_correction_id': expected_id,
+            'reason': reason, 'idempotency_key': idem}
+    if evidence_id is not None:
+      data['evidence_message_id'] = evidence_id
+    if lane is not None:
+      data['to_lane'] = lane
+    return self.request('POST', f'/api/v1/tasks/{int(task_id)}/gantt-corrections', data)
 
   def ci_runs(self, task_id=None, branch=None, limit=None):
     """Fast-CI runs the caller may read (GET /api/v1/ci/runs): the newest per branch plus recent history."""

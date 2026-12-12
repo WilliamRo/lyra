@@ -555,9 +555,7 @@ class ServiceRecoveryTests(ServiceBase):
 # --- end to end, with real Git repositories and processes -------------------------------------------------------------
 
 def process_is_gone(pid):
-  """True when no such process exists any more. When this suite is itself the first process of a pid namespace (it is,
-  inside the runner's own sandbox), a killed grandchild is handed to us and stays a zombie until we reap it, and a zombie
-  still answers os.kill(pid, 0). Reaping what is ours first makes the answer the same there as on an ordinary host."""
+  """A zombie still answers os.kill(pid, 0). Reap our children first, including any orphans if run as PID 1."""
   try:
     os.waitpid(pid, os.WNOHANG)
   except ChildProcessError:                       # not ours: on an ordinary host init reaps it
@@ -1010,8 +1008,7 @@ class ProcessIsGoneTests(unittest.TestCase):
     self.assertTrue(process_is_gone(2 ** 22 + 12345), 'a process that never existed')
 
   def test_a_grandchild_is_judged_by_whether_it_exists_whoever_ends_up_owning_it(self):
-    # `sh` starts a sleeper and exits, so the sleeper is handed to init, or to us when we are the first process of a pid
-    # namespace (the runner's own sandbox). Either way: not gone while it runs, gone once it is killed.
+    # The sleeper is adopted by init (possibly this test process if run as PID 1) when the shell exits.
     out = subprocess.run(['sh', '-c', 'sleep 30 >/dev/null 2>&1 & echo $!'], capture_output=True, text=True, check=True).stdout
     grandchild = int(out.strip())
     self.addCleanup(lambda: os.kill(grandchild, 9) if not process_is_gone(grandchild) else None)
@@ -1277,6 +1274,11 @@ class RecordingKernel:
   def cap_last(self):
     return self.last
 
+  def clear_capabilities(self):
+    self.calls.append(('capset',))
+    if self.fail_on == 'capset':
+      raise OSError(1, 'Operation not permitted', 'capset')
+
 
 class LauncherTests(unittest.TestCase):
   def setUp(self):
@@ -1288,8 +1290,9 @@ class LauncherTests(unittest.TestCase):
     (self.tmp / 'install').mkdir()
     self.execs = []
 
-  def run_launcher(self, argv, kernel):
-    return self.exec.main(argv, kernel=kernel, execvp=lambda cmd, args: self.execs.append(args))
+  def run_launcher(self, argv, kernel, pid=42):
+    with mock.patch.object(os, 'getpid', return_value=pid):
+      return self.exec.main(argv, kernel=kernel, execvp=lambda cmd, args: self.execs.append(args))
 
   def test_it_hides_then_locks_down_then_runs_the_command(self):
     k = RecordingKernel()
@@ -1318,10 +1321,11 @@ class LauncherTests(unittest.TestCase):
     self.assertTrue(self.exec.SECUREBITS & 1 and self.exec.SECUREBITS & 2, 'root gets no capabilities from being root, permanently')
 
   def test_a_failure_before_the_exec_means_the_command_never_runs(self):
-    for fail_on, argv in (('mount', ['--hide', str(self.tmp / 'secrets')]), ('prctl', ['--lockdown'])):
-      with self.subTest(fail_on):
+    for fail_on, argv in (('mount', ['--hide', str(self.tmp / 'secrets')]), ('prctl', ['--lockdown']), ('capset', ['--lockdown'])):
+      with self.subTest(fail_on), mock.patch.object(self.exec, 'fork_and_reap') as fork:
         self.execs.clear()
-        rc = self.run_launcher([*argv, '--', 'echo', 'hi'], RecordingKernel(fail_on=fail_on))
+        rc = self.run_launcher([*argv, '--', 'echo', 'hi'], RecordingKernel(fail_on=fail_on), pid=1)
+        fork.assert_not_called()
         self.assertEqual(rc, 125)
         self.assertEqual(self.execs, [])
     for bad in (['--bogus', '--', 'x'], ['--hide'], ['--lockdown'], ['--cpu', 'abc', '--', 'x']):
@@ -1339,12 +1343,98 @@ class LauncherTests(unittest.TestCase):
     self.assertEqual(self.run_launcher(['--', 'true'], None), 125)
     self.assertEqual(self.execs, [['true']])
 
+  def test_pid_one_forks_only_after_lockdown_and_only_the_child_execs(self):
+    k = RecordingKernel()
+    def fork():
+      self.assertEqual(k.calls[-1], ('capset',))
+      return 23
+    with mock.patch.object(self.exec, 'fork_and_reap', side_effect=fork):
+      self.assertEqual(self.run_launcher(['--lockdown', '--', 'test'], k, pid=1), 23)
+    self.assertEqual(self.execs, [])
+    with mock.patch.object(self.exec, 'fork_and_reap', return_value=None):
+      self.run_launcher(['--', 'test', 'arg'], None, pid=1)
+    self.assertEqual(self.execs, [['test', 'arg']])
+
+  def test_fork_or_exec_failure_returns_125(self):
+    with mock.patch.object(self.exec, 'fork_and_reap', side_effect=OSError('fork failed')):
+      self.assertEqual(self.run_launcher(['--', 'test'], None, pid=1), 125)
+    self.assertEqual(self.execs, [])
+    with mock.patch.object(self.exec, 'fork_and_reap', return_value=None), mock.patch.object(os, 'getpid', return_value=1):
+      self.assertEqual(self.exec.main(['--', 'missing'], execvp=mock.Mock(side_effect=FileNotFoundError())), 125)
+
+  def test_only_the_pinned_probe_keeps_pid_one(self):
+    probe = [sys.executable, str(HELPERS / 'sandbox_probe.py'), '{}']
+    other = [sys.executable, str(self.tmp / 'sandbox_probe.py'), '{}']
+    with mock.patch.object(self.exec, 'fork_and_reap', return_value=0) as fork:
+      self.run_launcher(['--lockdown', '--', *probe], RecordingKernel(), pid=1)
+      fork.assert_not_called()
+      self.assertEqual(self.run_launcher(['--lockdown', '--', *other], RecordingKernel(), pid=1), 0)
+      fork.assert_called_once_with()
+    self.assertEqual(self.execs, [probe])
+
   def test_blocking_child_user_namespaces_warns_but_does_not_stop_the_run(self):
     seen = []
     self.assertTrue(self.exec.block_nested_userns(write=lambda: seen.append('0')))
     def refuse():
       raise OSError(13, 'Permission denied')
     self.assertFalse(self.exec.block_nested_userns(write=refuse))
+
+
+@unittest.skipUnless(hasattr(os, 'fork'), 'needs POSIX process control')
+class ReaperTests(unittest.TestCase):
+  def test_reaps_orphans_before_and_after_child_and_never_waits_on_a_live_straggler(self):
+    launcher = load_helper('sandbox_exec')
+    for status, expected, end in ((0, 0, ChildProcessError), (23 << 8, 23, (0, 0)), (signal.SIGKILL, 137, ChildProcessError)):
+      events = [InterruptedError, (7, 1 << 8), (2, status), (8, 0), end]
+      with self.subTest(status=status), mock.patch.object(os, 'fork', return_value=2), \
+           mock.patch.object(signal, 'signal'), mock.patch.object(signal, 'pthread_sigmask'), \
+           mock.patch.object(os, 'waitpid', side_effect=events) as wait:
+        self.assertEqual(launcher.fork_and_reap(), expected)
+        self.assertEqual(wait.call_args_list, [mock.call(-1, 0)] * 3 + [mock.call(-1, os.WNOHANG)] * 2)
+
+  def run_child(self, script):
+    # Use a dedicated interpreter: neither the signal handlers nor waitpid(-1) should affect the test process.
+    wrapper = """
+import ctypes, os, sys
+from sandbox_exec import fork_and_reap
+if sys.platform.startswith('linux'):
+  # PR_SET_CHILD_SUBREAPER lets this process adopt orphans without needing a new PID namespace.
+  if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:
+    raise RuntimeError('cannot become a subreaper')
+parent = os.getpid()
+result = fork_and_reap()
+if result is None:
+  os.execv(sys.executable, [sys.executable, '-c', sys.argv[1], str(parent)])
+sys.exit(result)
+"""
+    return subprocess.run([sys.executable, '-c', wrapper, script], cwd=HELPERS, capture_output=True, text=True, timeout=10)
+
+  def test_forwards_signals_to_the_command_and_returns_its_signal_status(self):
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+      with self.subTest(sig=sig):
+        proc = self.run_child(f"""
+import os, signal, sys, time
+signal.signal({int(sig)}, signal.SIG_DFL)
+os.kill(int(sys.argv[1]), {int(sig)})
+time.sleep(3)
+""")
+        self.assertEqual(proc.returncode, 128 + sig, proc.stderr)
+
+  @unittest.skipUnless(sys.platform.startswith('linux'), 'needs Linux child subreaping')
+  def test_orphan_disappears_while_the_test_command_is_still_running(self):
+    proc = self.run_child("""
+import os, signal, subprocess, sys, time
+pid = int(subprocess.check_output(['sh', '-c', 'sleep 15 >/dev/null 2>&1 & echo $!']))
+os.kill(pid, signal.SIGKILL)
+for _ in range(100):
+  try:
+    os.kill(pid, 0)  # As in test_legatus_claude, even a zombie would still be visible.
+  except ProcessLookupError:
+    sys.exit(23)
+  time.sleep(0.02)
+sys.exit('orphan still visible')
+""")
+    self.assertEqual(proc.returncode, 23, proc.stderr)
 
 
 class ProbeTests(unittest.TestCase):
@@ -1516,6 +1606,11 @@ class RealSandboxTests(unittest.TestCase):
     self.addCleanup(box.cleanup)
     code = (
       'import os\n'
+      'print("parent", os.getppid())\n'
+      'for pid in ("1", "self"):\n'
+      '  with open(f"/proc/{pid}/status") as status:\n'
+      '    for line in status:\n'
+      '      if line.startswith(("Cap", "NoNewPrivs:")): print(pid + "/" + line.strip())\n'
       'def tries(label, fn):\n  try:\n    print(label, "ALLOWED" if fn() else "BLOCKED")\n  except OSError:\n    print(label, "BLOCKED")\n'
       f'tries("token", lambda: open({str(self.etc / "token")!r}).read())\n'
       f'tries("creds", lambda: open({str(self.etc / "creds")!r}).read())\n'
@@ -1525,7 +1620,12 @@ class RealSandboxTests(unittest.TestCase):
       f'tries("install", lambda: open({str(REPO / "x.fastci")!r}, "w").write("x") > 0)\n'
       'tries("own", lambda: open("mine", "w").write("x") > 0)\n')
     res = box.run([sys.executable, '-c', code], run, 30, None)
-    out = dict(line.split() for line in res.output.strip().splitlines() if line.count(' ') == 1)
+    out = dict(line.split() for line in res.output.strip().splitlines() if len(line.split()) == 2)
+    self.assertEqual(out.get('parent'), '1', res.output)
+    for pid in ('1', 'self'):
+      self.assertEqual(out.get(f'{pid}/NoNewPrivs:'), '1', res.output)
+      for cap in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb'):
+        self.assertEqual(int(out.get(f'{pid}/{cap}:', '-1'), 16), 0, res.output)
     for label in ('token', 'creds', 'state', 'gitconfig', 'newfile', 'install'):
       self.assertEqual(out.get(label), 'BLOCKED', res.output)
     self.assertEqual(out.get('own'), 'ALLOWED', 'its own checkout stays writable')

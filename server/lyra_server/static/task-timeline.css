@@ -23,7 +23,8 @@ dialog.sheet.history-sheet {
   gap: .65rem;
   max-height: min(90vh, 880px);
   overflow: hidden;
-  padding: 1rem 1.1rem;
+  --sheet-x: 1.1rem;
+  padding: 1rem var(--sheet-x) 0;
   box-sizing: border-box;
 }
 
@@ -389,7 +390,8 @@ a.tl-chip:hover {
   .history-sheet .sheet-form {
     height: 100%;
     max-height: 100dvh;
-    padding: .75rem .8rem;
+    --sheet-x: .8rem;
+    padding: .75rem var(--sheet-x) 0;
   }
 
   .tl-kpis {

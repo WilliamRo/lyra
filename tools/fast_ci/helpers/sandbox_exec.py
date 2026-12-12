@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launcher run inside the sandbox: hide the runner's secrets, give up every privilege, then exec the command.
+"""Launcher run inside the sandbox: hide the runner's secrets, give up every privilege, then run the command.
 
 It runs as the first process of a fresh user, network, pid and mount namespace (see sandbox.py), where the service
 user is mapped to root. That root owns the namespace, so before it executes anything from the branch under test it:
@@ -11,7 +11,8 @@ user is mapped to root. That root owns the namespace, so before it executes anyt
      a child namespace of its own stays locked there;
   3. brings loopback up, sets resource limits, and stops child user namespaces being created (best effort; the probe
      in sandbox_probe.py checks the result);
-  4. drops every capability, forbids gaining any (no_new_privs, no-root secure bits), then execs.
+  4. drops every capability, forbids gaining any (no_new_privs, no-root secure bits), then runs the command as a
+     child so PID 1 can reap orphaned descendants while the command is still running.
 
 The command therefore runs as an unprivileged owner of the files it may touch and cannot mount, unmount or chown.
 Anything that fails before the exec ends the launcher with status 125 and the command never runs.
@@ -24,6 +25,7 @@ import ctypes
 import fcntl
 import os
 import resource
+import signal
 import socket
 import struct
 import sys
@@ -73,6 +75,16 @@ class Kernel:
   def mount_flags(self, path):
     flags = os.statvfs(path).f_flag
     return sum(ms for st, ms in STATVFS_TO_MS if flags & st)
+
+  def clear_capabilities(self):
+    # Linux capability ABI v3: (version, self), then two sets of (effective, permitted, inheritable) words.
+    header = (ctypes.c_uint32 * 2)(0x20080522, 0)
+    data = (ctypes.c_uint32 * 6)()
+    if not hasattr(self.libc, 'capset'):
+      raise SandboxError('capset unavailable')
+    if self.libc.capset(header, data) != 0:
+      err = ctypes.get_errno()
+      raise OSError(err, os.strerror(err), 'capset')
 
   def cap_last(self):
     try:
@@ -128,6 +140,7 @@ def drop_privileges(kernel):
     kernel.prctl(PR_CAPBSET_DROP, cap, ignore=(EINVAL,))           # EINVAL: a capability this kernel does not have
   kernel.prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL)
   kernel.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+  kernel.clear_capabilities()  # Dropping the bounding set alone takes effect on exec. PID 1 stays here.
 
 
 def set_limits(limits):
@@ -164,6 +177,51 @@ def parse(argv):
   return opts, argv[i + 1:]
 
 
+def fork_and_reap():
+  """Return None in the command child and its shell exit status in the namespace init."""
+  child = None
+
+  def forward(signum, frame):
+    if child:
+      try:
+        os.kill(child, signum)
+      except ProcessLookupError:  # The child exited as we forwarded the signal.
+        pass
+
+  # Neither process should handle a signal until it knows which side of the fork it is on.
+  signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+  previous = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+  try:
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    for sig in signals:
+      signal.signal(sig, forward)
+    child = os.fork()
+    if child == 0:
+      for sig in signals:
+        signal.signal(sig, signal.SIG_DFL)
+  finally:
+    signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+  if child == 0:
+    return None
+
+  # Once the command exits, drain zombies without waiting for live stragglers. Linux terminates the
+  # remaining namespace processes when PID 1 exits.
+  result = None
+  while True:
+    try:
+      pid, status = os.waitpid(-1, 0 if result is None else os.WNOHANG)
+    except InterruptedError:
+      continue
+    except ChildProcessError:
+      return 125 if result is None else result
+    if pid == 0:
+      return result
+    if pid == child:
+      child = None
+      code = os.waitstatus_to_exitcode(status)
+      result = 128 - code if code < 0 else code
+
+
 def main(argv, kernel=None, execvp=os.execvp):
   try:
     opts, cmd = parse(argv)
@@ -184,10 +242,17 @@ def main(argv, kernel=None, execvp=os.execvp):
       block_nested_userns()
     if opts['lockdown']:
       drop_privileges(kernel)
+    # The pinned startup probe checks that unshare made this process PID 1. Keep that check intact.
+    probe = os.path.join(os.path.dirname(__file__), 'sandbox_probe.py')
+    is_probe = len(cmd) == 3 and cmd[:2] == [sys.executable, probe]
+    if os.getpid() == 1 and not is_probe:
+      result = fork_and_reap()
+      if result is not None:
+        return result
+    execvp(cmd[0], cmd)
   except (OSError, ValueError, SandboxError) as exc:
     print(f'sandbox_exec: cannot prepare the sandbox: {exc}', file=sys.stderr)
     return 125
-  execvp(cmd[0], cmd)
   return 125
 
 

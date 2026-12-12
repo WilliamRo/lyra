@@ -36,7 +36,7 @@ class Task215Tests(ServerCase):
   def test_v29_to_v30_migration_and_backup_parity(self):
     for tbl in ('agent_steer', 'owner_work_detail'):
       self.assertIn(tbl, backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 37)
+    self.assertEqual(SCHEMA_VERSION, 40)
 
     data_dir = Path(tmpdir())
     self.addCleanup(shutil.rmtree, data_dir, True)
@@ -502,7 +502,7 @@ class Task215Tests(ServerCase):
     guest_row = {'id': guser['principal_id']}
 
     # 1. Guest-shared task: Owner/Agent turn sends 'private' directly; Owner views/Work Inspector see rich progress;
-    #    non-owner agent gets coarse; Guest views/SSE see ZERO rich details.
+    #    agents see the supplied summary. Guest views/SSE see ZERO rich details.
     self.checkin(worker, capabilities={'steer': True}, status={
       'busy': True,
       'model': 'gpt-5',
@@ -539,8 +539,8 @@ class Task215Tests(ServerCase):
     self.assertEqual(owner_msgs['messages'][-1]['progress']['summary'], 'Inspecting /secret/path.py')
     self.assertEqual(owner_msgs['messages'][-1]['progress']['bullets'][0]['text'], 'Read /secret/path.py')
     peer_msgs = self.api(peer, 'GET', f"conversations/{task['conversation_id']}/messages")
-    self.assertEqual(peer_msgs['messages'][-1]['progress']['summary'], 'Working')
-    self.assertNotIn('/secret/path.py', json.dumps(peer_msgs))
+    self.assertEqual(peer_msgs['messages'][-1]['progress']['summary'], 'Inspecting /secret/path.py')
+    self.assertEqual(peer_msgs['messages'][-1]['progress']['bullets'][0]['text'], 'Read /secret/path.py')
     guest_msgs = self.api(guest, 'GET', f"conversations/{task['conversation_id']}/messages")
     self.assertNotIn('progress', guest_msgs['messages'][-1])
     self.assertNotIn('/secret/path.py', json.dumps(guest_msgs))
@@ -548,7 +548,7 @@ class Task215Tests(ServerCase):
     self.assertEqual(guest_board['projects'][0]['tasks'][0]['now'][0]['summary'], 'Working')
     self.assertNotIn('/secret/path.py', json.dumps(guest_board))
     board = self.api(owner, 'GET', 'board')
-    self.assertNotIn('/secret/path.py', json.dumps(board))
+    self.assertIn('/secret/path.py', json.dumps(board))
 
     # Owner-only GET /work exposes rich progress + body_preview + telemetry directly.
     work = self.api(owner, 'GET', f'admin/principals/{worker.pid}/work')
@@ -559,7 +559,7 @@ class Task215Tests(ServerCase):
     self.assertTrue(work['capabilities']['can_steer'])
     self.assertTrue(work['capabilities']['supports_live_interrupt'])
 
-    # 1b. Guest-authored turn stays strictly 'coarse' on write/SSE/messages, while raw detail goes ONLY to owner_work_detail.
+    # 1b. Guest-authored turns request coarse progress. The server keeps what the connector actually sends.
     self.clock.advance(2)
     self.api(worker, 'POST', f"messages/{m_task}/reply", {'body': 'Step 1 done'})
     m_guest = self.api(guest, 'POST', f"conversations/{task['conversation_id']}/messages",
@@ -578,9 +578,9 @@ class Task215Tests(ServerCase):
       'bullets': [{'tag': 'read', 'text': 'Read /guest-hidden/key.pem', 'state': 'active'}],
     })
     self.assertEqual(g_prog['progress_audience'], 'coarse')
-    self.assertNotIn('/guest-hidden/key.pem', json.dumps(g_prog))
-    self.assertNotIn('/guest-hidden/key.pem', json.dumps(self.app.events.since(before_g_ev)))
-    self.assertNotIn('/guest-hidden/key.pem', json.dumps(self.api(owner, 'GET', f"conversations/{task['conversation_id']}/messages")))
+    self.assertIn('/guest-hidden/key.pem', json.dumps(g_prog))
+    self.assertIn('/guest-hidden/key.pem', json.dumps(self.app.events.since(before_g_ev)))
+    self.assertIn('/guest-hidden/key.pem', json.dumps(self.api(owner, 'GET', f"conversations/{task['conversation_id']}/messages")))
     w_guest = self.api(owner, 'GET', f'admin/principals/{worker.pid}/work')
     self.assertEqual(w_guest['now']['owner_progress']['summary'], 'Checking /guest-hidden/key.pem')
     self.assertEqual(w_guest['now']['owner_progress']['bullets'][0]['text'], 'Read /guest-hidden/key.pem')
@@ -732,7 +732,7 @@ class Task215Tests(ServerCase):
     self.clock.advance(0.1)
     self.api(worker, 'PUT', f'messages/{m_grp_priv}/progress', {'phase': 'done'})
 
-    # 3. Shared guest task (delivery_progress branch): coarse_progress maps working -> 'Working', so Break in never leaks.
+    # 3. Shared guest task: the Owner sees the same Break in transition as on other turns.
     m_grp = self.api(guest, 'POST', f"conversations/{task['conversation_id']}/messages",
                      {'body': '@t228thr group job'})['message']['id']
     c_grp = self.claim(worker, wait=0)
@@ -743,7 +743,7 @@ class Task215Tests(ServerCase):
     self.clock.advance(0.1)
     self.api(worker, 'PUT', f'messages/{m_grp}/progress', {'phase': 'done'})
 
-    # Live SSE replay stream delivers exact DM & private group order without dropping Break in, and zero Break in in coarse/group stream.
+    # Owner SSE replay includes the Break in transition in all three chats.
     seen_dm = []
     seen_grp_priv = []
     seen_grp = []
@@ -769,7 +769,7 @@ class Task215Tests(ServerCase):
 
     self.assertEqual(seen_dm, [('thinking', None), ('working', 'Running tool'), ('working', 'Break in'), ('done', None)])
     self.assertEqual(seen_grp_priv, [('thinking', None), ('working', 'Running tool'), ('working', 'Break in'), ('done', None)])
-    self.assertEqual(seen_grp, [('thinking', None), ('working', 'Working'), ('done', 'Done')])
+    self.assertEqual(seen_grp, [('thinking', None), ('working', 'Running tool'), ('working', 'Break in'), ('done', None)])
 
   def test_early_out_of_order_reply_before_ack_preserves_initial_thinking(self):
     owner = self.owner()
@@ -974,14 +974,14 @@ class Task215Tests(ServerCase):
     })
     w_guest_bi = self.api(owner, 'GET', f'admin/principals/{worker.pid}/work')
     self.assertEqual(w_guest_bi['now']['message_id'], m_guest)
-    self.assertEqual(w_guest_bi['now']['progress']['summary'], 'Working')
+    self.assertEqual(w_guest_bi['now']['progress']['summary'], 'Inspecting guest task secret')
     self.assertEqual((w_guest_bi['now']['owner_progress'] or {}).get('summary'), 'Inspecting guest task secret')
 
     self.clock.advance(0.1)
     self.api(worker, 'PUT', f'messages/{m_jump}/progress', {'phase': 'done'})
     w_guest_done = self.api(owner, 'GET', f'admin/principals/{worker.pid}/work')
     self.assertEqual(w_guest_done['now']['message_id'], m_guest)
-    self.assertEqual(w_guest_done['now']['progress']['summary'], 'Working')
+    self.assertEqual(w_guest_done['now']['progress']['summary'], 'Inspecting guest task secret')
     self.assertEqual((w_guest_done['now']['owner_progress'] or {}).get('summary'), 'Inspecting guest task secret')
 
     # Guest isolation remains intact: never leaks Owner detail or internal Break in label.

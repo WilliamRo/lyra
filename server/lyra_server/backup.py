@@ -21,14 +21,16 @@ TABLES = ('users', 'principals', 'credentials', 'invites', 'pools', 'presence', 
           'conversation_members', 'messages', 'message_mentions', 'message_deliveries', 'delivery_attempts', 'reactions',
           'events', 'attachments', 'message_attachments', 'conversation_reads', 'message_progress',
           'delivery_progress', 'projects', 'project_members', 'tasks', 'task_assignees',
-          'host_aliases', 'agent_controls', 'infra_nodes', 'task_history', 'agent_model_config', 'role_badges',
+          'host_aliases', 'agent_controls', 'infra_nodes', 'task_history', 'task_gantt_corrections', 'agent_model_config', 'role_badges',
           'guest_invites', 'guest_projects', 'guest_tasks', 'guest_reset_codes', 'guest_upload_chats', 'memories',
           'memory_notebooks', 'memory_reads', 'charter_revisions', 'agent_memory_revisions', 'agent_diary',
           'question_withdrawals', 'comment_threads', 'pinned_messages',
           'oauth_clients', 'oauth_pending_authorizations', 'oauth_auth_codes', 'oauth_refresh_tokens',
           'agent_steer', 'owner_work_detail', 'owner_prefs',
           'policy_hooks', 'policy_hook_audit', 'policy_wait_dismissals', 'mcp_read_all_audit',
-          'mcp_event_subscriptions', 'mcp_event_outbox', 'ci_reporters', 'ci_runs')
+          'mcp_event_subscriptions', 'mcp_event_outbox', 'ci_reporters', 'ci_runs',
+          'usage_ledger', 'price_overrides', 'billing_reconciliations', 'pool_currencies', 'pool_caps',
+          'rate_cards', 'billing_adjustments')
 
 
 def row_counts(path):

@@ -8,7 +8,7 @@ cheap, opt-in server timer. Neither spends model tokens to detect anything.
 
 ## 2. Files
 
-- `server/lyra_server/policy_hooks.py`: the `handoff_requires_mention` kind, `stage_verdict`, `HookContext`, `chat_context`.
+- `server/lyra_server/policy_hooks.py` defines `handoff_requires_mention`, `stage_verdict` and `HookContext`.
 - `server/lyra_server/watchdog.py`: `WatchdogMixin` (permissions, sweep, nudges, dismiss, views).
 - `server/lyra_server/db.py`: schema v36 (`_migrate_v36`), `seed_system_principal`, the seeded rule.
 - `server/lyra_server/projects.py`: `save_task` and `save_project` fields, gating and view stripping.
@@ -22,9 +22,8 @@ cheap, opt-in server timer. Neither spends model tokens to detect anything.
   the first four non-empty prose lines are, and matching is case-sensitive: a line that opens with `PASS`, `HOLD`, `FAIL` or
   `BLOCKED` as a whole word (an optional bullet, bold or `Verdict:` first), or one of `QA pass`, `QA passed`, `QA fail`,
   `CR PASS`, `CR HOLD`, `Deployed live`, `Released live`, `ready for review`, `ready for CR`, `ready for QA`.
-- A verdict is acceptable if `_extract_mentions` (the parser the board uses, which skips code spans) yields at least one handle
-  that reaches an admitted member of this chat: an agent, the Owner, or a guest granted the task. The sender's own handle, a
-  handle of someone outside the chat and a misspelling do not count. `hooks/test` has no chat, so any written handle counts.
+- A verdict hands off when group routing resolves at least one admitted agent target. Both a valid agent mention and an
+  agent reply target can route the message. `hooks/test` has no chat, so any extracted mention counts.
 - Skipped: non-agent senders, connector notices, tasks that are `done` or `cancelled`, and any message containing "no handoff".
 - Actions: `warn` or `repair_or_mark` only, empty config, `chat_kinds` exactly `["task"]`. It is seeded in `warn`; a Consul
   switches it after reading the warning counts. `server/tools/handoff_dryrun.py` reports counts and message ids (never text).

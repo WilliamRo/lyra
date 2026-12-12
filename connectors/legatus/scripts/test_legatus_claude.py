@@ -663,6 +663,40 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             return []
         return [json.loads(line) for line in self.trace_path.read_text(encoding="utf-8").splitlines() if line]
 
+    async def test_usage_snapshots_late_counts_subagents_and_measured_compact(self):
+        from fake_claude_cli import usage_frames
+        model = "deepseek-flash"
+        def frames(mid, usage, **kw):
+            return list(usage_frames(mid, model, {"input_tokens": 7, **usage}, **kw))
+        main = frames("main", {"output_tokens": 1}, output=3)
+        child = frames("child", {}, parent="tool-1", output=2)
+        trailing = frames("trailing", {"output_tokens": 0}) + [frames("trailing", {"output_tokens": 3})[1]]
+        ad = self.make_adapter({"turns": [
+            {"billing_frames": frames("absent", {})},
+            {"billing_frames": frames("zero", {"output_tokens": 0})},
+            {"billing_frames": frames("short", {"output_tokens": 0}, output=1)},
+            {"billing_frames": main[:2] + child + main[2:]},
+            {"billing_frames": frames("result", {}), "usage": {"input_tokens": 7, "output_tokens": 2}},
+            {"billing_frames": trailing},
+            {"billing_frames": frames("compact", {}, output=3)},
+            {"billing_frames": []},
+        ]})
+        with _isolated_managed_check():
+            await ad.open([str(self.wrapper)], log_path=None, profile_dir=self.profile)
+        ad.model = "default"
+        for _ in range(6):
+            await ad.prompt("short")
+        await ad.compact(timeout=5)
+        await ad.compact(timeout=5)
+        bills = [ev for ev in self.events if ev["kind"] == "billing"]
+        rows = [ev["rows"][0] for ev in bills]
+        self.assertEqual([r["output_tokens"] for r in rows], [None, 0, 1, 5, 2, 3, 3])
+        self.assertEqual([r["input_tokens"] for r in rows], [7, 7, 7, 14, 7, 7, 7])
+        self.assertEqual({r["model"] for r in rows}, {model})
+        self.assertEqual(bills[-1]["operation"], "compact")
+        self.assertEqual([e["operation"] for e in self.events if e["kind"] == "billing.missing"],
+                         ["prompt", "compact"])
+
     async def test_wire_line_cap_malformed_unknown_frames_control_and_eof(self):
         # Oversized (>8 MiB) line with pipe-holding grandchild kills tree immediately, wakes waiters,
         # and closes without hanging on open pipes.

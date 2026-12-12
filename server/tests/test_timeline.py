@@ -57,7 +57,7 @@ class TimelineTests(ServerCase):
     return proj, pm, dev, qa
 
   def test_v25_to_v26_migration_and_restart_idempotency(self):
-    self.assertEqual(SCHEMA_VERSION, 37)
+    self.assertEqual(SCHEMA_VERSION, 40)
     data_dir = Path(tmpdir())
     try:
       clock = Clock()
@@ -870,6 +870,7 @@ class TimelineTests(ServerCase):
     g_w1 = run_case('Write research paper draft', 'Papers', 4 * 86400, [(0, 300), (7500, 7800), (4 * 86400 - 300, 4 * 86400)])
     self.assertEqual(g_w1['schema_version'], 3)
     self.assertEqual(g_w1['view']['template'], 'general')
+    self.assertEqual(g_w1['view']['stage_labels']['spec'], 'Explore')
     self.assertEqual(g_w1['view']['stage_labels']['build'], 'Work')
     self.assertEqual(g_w1['view']['stage_labels']['review'], 'Review')
     self.assertEqual(g_w1['window']['fold_min_sec'], 10800)
@@ -911,6 +912,18 @@ class TimelineTests(ServerCase):
       if bare_stage == 'release':      # a hand-posted release stage names no bar; the turn is a neutral update
         self.assertEqual(g_bare['lanes'], [])
         self.assertEqual(g_bare['coordination']['count'], 1)
+
+    # Spec-stage turns: 'Explore' on general tasks, 'Plan' on software tasks.
+    g_gen_spec = run_case('Research static frameworks', 'Research', 1800, [(0, 300), (600, 900)], stage='spec')
+    self.assertEqual(g_gen_spec['view']['template'], 'general')
+    self.assertEqual(g_gen_spec['lanes'][0]['label'], 'Explore')
+    self.assertEqual([sp['label'] for sp in g_gen_spec['lanes'][0]['spans']], ['Explore', 'Explore v2'])
+    g_sw_spec = run_case('Plan server endpoint', 'Backend', 1800, [(0, 300), (600, 900)], stage='spec', extra=[{
+      'id': 91, 'kind': 'note', 'stage': 'build', 'verdict': None, 'summary': 'Committed', 'created_at': b + 910,
+      'actor': principals[2], 'workers': [principals[2]], 'artifact_refs': {'commit': 'def5678'}}])
+    self.assertEqual(g_sw_spec['view']['template'], 'software')
+    self.assertEqual(g_sw_spec['lanes'][0]['label'], 'Plan')
+    self.assertEqual([sp['label'] for sp in g_sw_spec['lanes'][0]['spans']], ['Plan', 'Plan v2'])
 
     # A commit reference is a software fact: the Plan / Build / Review / Test / Release labels, still not shipped.
     g_code = run_case('Fix server bug', 'Backend', 3600, [(0, 300)], extra=[{
@@ -1391,7 +1404,7 @@ class Task263TimelineFactTests(unittest.TestCase):
     g = compute_gantt_timeline({'id': 2, 'project_id': 1, 'title': 'Old', 'status': 'done', 'created_at': b, 'completed_at': b + 7200},
                                None, status_only, {}, b + 8000, principals={1: pm, 2: w}, coordinator_ids={1})
     self.assertEqual(g['data_source'], 'history_only')
-    self.assertEqual([(ln['label'], [p['handle'] for p in ln['people']]) for ln in g['lanes']], [('Plan', []), ('Work', ['w'])])
+    self.assertEqual([(ln['label'], [p['handle'] for p in ln['people']]) for ln in g['lanes']], [('Explore', []), ('Work', ['w'])])
     self.assertEqual(g['status_badge'], {'tone': 'done', 'text': 'Done'})
     self.assertIn('older tasks have no handoff times', g['footnote'])
     # A release record of an old task, nobody's turn contains it: a point on the Release lane, no invented Deploy time.
@@ -1543,6 +1556,6 @@ class Task263TimelineDatabaseTests(ServerCase):
     proj, pm, dev, qa = self._setup_project(o, 'g263empty')
     task = self.api(o, 'POST', f"projects/{proj['id']}/tasks", {'title': 'Nothing yet', 'assignee_ids': [dev.pid]})['task']
     g = self.api(o, 'GET', f"tasks/{task['id']}/timeline")['gantt']
-    self.assertEqual((g['schema_version'], g['data_source'], [ln['label'] for ln in g['lanes']]), (3, 'history_only', ['Plan']))
+    self.assertEqual((g['schema_version'], g['data_source'], [ln['label'] for ln in g['lanes']]), (3, 'history_only', ['Explore']))
     self.assertEqual([k['key'] for k in g['kpis']][:2], ['open_to_now', 'creation_work'])
     self.assertEqual(g['status_badge'], {'tone': 'muted', 'text': 'Open'})

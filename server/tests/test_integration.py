@@ -114,6 +114,38 @@ class ConnectorRoundTrip(ServerCase):
     self.assertEqual(json.loads(run.stdout), {'status':422, 'error':'dump_in_group_chat',
       'message':'Attach bundles or patches as files in a direct message; post only the commit, SHA-256 and test results here.'})
 
+  def test_avatar_cli_standalone_and_legatus_marker(self):
+    owner = self.owner()
+    invite = self.api(owner, 'POST', 'admin/invites', {'handle': 'portrait'})
+    joined = link.join('portrait', self.base, invite['code'], script=__file__, link_session=False)
+    peer = self.agent(owner, 'canvas')
+    def run(*args, expected=0):
+      cmd = [sys.executable, '-B', str(CONNECTOR / 'lyra_link.py'), 'avatar', *args]
+      result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+      self.assertEqual(result.returncode, expected, (result.stdout, result.stderr))
+      return json.loads(result.stdout) if expected == 0 else None
+    preset = run('--handle', 'portrait', '--icon', 'gem', '--color', '#123')
+    self.assertEqual(preset['avatar'], {'icon': 'gem', 'color': '#123'})
+    store.write_json(Path(self.state) / store.LEGATUS_MARKER, {'handle': 'portrait'})
+    run('--handle', 'canvas', '--reset', expected=1)
+    run('--target', 'canvas', '--reset', expected=1)
+    run('--icon', 'gem', '--reset', expected=1)
+    run('--image', self.state, expected=1)
+    image = Path(self.state) / 'my portrait.png'
+    image.write_bytes(bytes(self.settings.max_avatar_bytes + 1))
+    run('--image', str(image), expected=1)
+    for data in (b'\x89PNG\r\n\x1a\npic', b'\xff\xd8\xffpic', b'RIFF1234WEBPpic'):
+      image.write_bytes(data)
+      url = run('--image', str(image))['url']
+      self.assertEqual(owner.call('GET', url), (200, data))
+    self.assertEqual(run('--color', 'teal')['avatar'], {'icon': 'gem', 'color': 'teal'})
+    self.assertIsNone(run('--reset')['avatar'])
+    pid = joined['principal']['id']
+    self.api(owner, 'POST', 'senate/consuls', {'principal_id': pid})
+    self.addCleanup(owner.call, 'DELETE', f'/api/v1/senate/consuls/{pid}')
+    run('--target', '@canvas', '--icon', 'star')
+    self.assertEqual(self.board_agent(owner, peer.pid)['avatar'], {'icon': 'star'})
+
   def test_asker_withdraws_selected_card_through_cli(self):
     owner = self.owner()
     _, invite = owner.call('POST', '/api/v1/admin/invites', {'display_name': 'Asker', 'handle': 'asker'})

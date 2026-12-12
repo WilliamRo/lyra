@@ -109,6 +109,18 @@ def _handle_auth_status(script):
     sys.exit(int(script.get("auth_exit_code", 0)))
 
 
+def usage_frames(mid, model, usage, *, output=None, parent=None):
+    """Claude stream-json snapshots followed by the optional final cumulative count."""
+    message = {"id": mid, "model": model, "role": "assistant", "usage": usage, "content": []}
+    def event(kind, **data):
+        return {"type": "stream_event", "parent_tool_use_id": parent, "event": {"type": kind, **data}}
+    yield event("message_start", message=message)
+    yield {"type": "assistant", "parent_tool_use_id": parent, "message": message}
+    if output is not None:
+        yield event("message_delta", usage={"output_tokens": output})
+    yield event("message_stop")
+
+
 class FakeClaudeServer:
     def __init__(self, script, argv):
         self.script = script
@@ -680,6 +692,8 @@ class FakeClaudeServer:
         self.emit(frame)
 
     def _handle_compact(self, spec):
+        for frame in spec.get("billing_frames", []):
+            self.emit(frame)
         mode = spec.get("compact_mode", self.script.get("compact_mode", "normal"))
         mutate = self.script.get("probe_mutate")
         if mode == "hang":
@@ -696,7 +710,8 @@ class FakeClaudeServer:
         if mode == "error":
             self._emit_result(is_error=True, subtype="error_during_execution", errors=["compact failed"])
             return
-        self._emit_result(text="", context_window=int(spec.get("context_window", 200000)))
+        self._emit_result(text="", context_window=int(spec.get("context_window", 200000)),
+                          usage=spec.get("usage"), model_usage=spec.get("model_usage"))
 
     def _handle_turn(self, msg):
         text = ((msg.get("message") or {}).get("content")) or ""
@@ -715,6 +730,11 @@ class FakeClaudeServer:
 
         if text.strip() == "/compact":
             self._handle_compact(spec)
+            return
+        if "billing_frames" in spec:
+            for frame in spec["billing_frames"]:
+                self.emit(frame)
+            self._emit_result(text="OK", usage=spec.get("usage"), model_usage=spec.get("model_usage"))
             return
 
         if spec.get("emit_rate_limit"):

@@ -3,6 +3,7 @@
 import sqlite3
 
 from . import security
+from .guest_redact import guest_output
 from .accounts import PASSWORD_MIN
 from .db import loads
 from .projects import HISTORY_SELECT, TASK_STATES, _entries
@@ -207,6 +208,7 @@ class GuestsMixin:
       peers.add(r['principal_id'])
     return peers
 
+  @guest_output
   def guest_conversations(self, guest, *, conv_id=None, conv_ids=None):
     convs = self.conversations_for(guest, conv_id=conv_id, conv_ids=conv_ids)
     if not convs:
@@ -238,6 +240,7 @@ class GuestsMixin:
         raise ApiError(403, 'not_member', 'you are not in this conversation')
       return rows[0]
 
+  @guest_output
   def guest_board(self, guest):
     with self.db.lock:
       convs = self.guest_conversations(guest)
@@ -259,6 +262,7 @@ class GuestsMixin:
         'hosts': [], 'pools': [], 'needs': [], 'server_storage': None, 'last_event_id': self.events.latest_id(),
       }
 
+  @guest_output
   def guest_projects_view(self, guest, groups=None, *, project_id=None):
     with self.db.lock:
       if groups is None:
@@ -383,10 +387,12 @@ class GuestsMixin:
       'artifact_refs': art_out,
     }
 
+  @guest_output
   def guest_task_now(self, guest):
     chats = self.db.all('SELECT task_id,id FROM (' + GUEST_CHATS + ") WHERE kind='task'", (guest['id'],))
     return self.task_now({r['task_id']: r['id'] for r in chats}, guest=True)
 
+  @guest_output
   def guest_activity_slice(self, guest):
     with self.db.lock:
       live = self.guest_task_now(guest)
@@ -402,6 +408,7 @@ class GuestsMixin:
     ).fetchall()
     return {p['id']: {**dict(p), 'avatar': loads(p['avatar'])} for p in rows}
 
+  @guest_output
   def guest_task_history(self, guest, tid):
     with self.db.lock:
       c = self.db.conn
@@ -421,6 +428,7 @@ class GuestsMixin:
         'history': [self._guest_entry(c, guest['id'], e, people, allowed_att, conv_cache) for e in entries],
       }
 
+  @guest_output
   def guest_task_timeline(self, guest, tid):
     with self.db.lock:
       c = self.db.conn
@@ -540,11 +548,13 @@ class GuestsMixin:
                          (guest['id'], payload.get('project_id'), payload.get('task_id'), payload.get('task_id'))) is not None
     return False
 
+  @guest_output
   def guest_event_updates(self, guest, event):
     kind, data = event['type'], event['payload']
     if kind == 'favorite':
       if data.get('principal_id') == guest['id']:
-        return [('favorite', {'type': 'favorite', **data})]
+        keys = ('principal_id', 'item_type', 'item_id', 'action', 'created_at')
+        return [('favorite', {'type': 'favorite', **{k: data[k] for k in keys if k in data}})]
       return []
     if kind == 'principal' and data.get('action') == 'revoked':
       # Membership survives revocation. Invalidate only granted chats, including on replay.

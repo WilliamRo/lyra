@@ -56,6 +56,7 @@ class PurposeFilter:
   def __init__(self, text, *, rich=False):
     self.text = text
     self.rich = rich
+    self.operational = False
     self.secrets = set()
     self.reply_secrets = set()
     self.web_values = set()
@@ -64,6 +65,11 @@ class PurposeFilter:
     self.pending = None
     self.pending_id = None
     self.show_program_names = True
+
+  def inherit_credentials(self, prior):
+    # Recovery and hook repair are continuations of the same reply.
+    self.reply_opaque = prior.reply_opaque
+    self.remember_secrets(prior.reply_secrets)
 
   def _seal(self):
     # Only sensitive values count. Command lines and ordinary words do not.
@@ -277,7 +283,7 @@ class PurposeFilter:
       return ''
     if self.rich and private_progress.scrub(token, self) != token:
       return ''
-    cleaned = self.text.clean(token)
+    cleaned = self.text.hide_tag(token) if self.operational else self.text.clean(token)
     if cleaned != token:
       return ''
     scrubbed = self.redact_cleaned(cleaned)
@@ -294,6 +300,8 @@ class PurposeFilter:
     return HOST_RE.sub(keep_workspace_name, line)
 
   def _scrub(self, line):
+    if self.rich and self.operational:
+      return self.text.hide_tag(line)
     if self.rich:
       return self.text.clean(line, keep_paths=True,
                              prose_filter=lambda part: self._scrub_prose(private_progress.redact_host(part)))

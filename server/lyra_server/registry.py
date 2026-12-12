@@ -17,7 +17,10 @@ import time
 import unicodedata
 
 from . import security
+from .guest_redact import mask_credentials
 from .attachments import image_type
+from .billing import (API_ACCOUNT_RE, API_KEY_PREFIX, PROVIDER_NAMES, clean_billing_mode, clean_connector_release,
+                      is_api_pool_row)
 from .compaction import CompactionMixin, valid_percentage
 from .db import dumps, loads
 from .events import ApiError
@@ -141,6 +144,13 @@ def is_local_pool_row(row):
     return True
   raw = loads(row['usage'], None) if 'usage' in keys else None
   return isinstance(raw, dict) and raw.get('_kind') == 'local'
+
+
+def pool_kind_of(row):
+  """'local', 'api' or 'cloud' for a pools row (it needs account_key, and usage for older local pools), else None."""
+  if not row:
+    return None
+  return 'local' if is_local_pool_row(row) else 'api' if is_api_pool_row(row) else 'cloud'
 
 
 def extract_local_info(usage_text):
@@ -373,7 +383,7 @@ MCP_SEAT_CAPABILITIES = {'images': True, 'files': True}   # Remote MCP seats can
 
 def clean_capabilities(caps):
   result = {key: isinstance(caps, dict) and caps.get(key) is True for key in ('images', 'files')}
-  for opt in ('compact', 'steer', 'hook_repair', 'system_sender'):
+  for opt in ('compact', 'steer', 'hook_repair', 'system_sender', 'usage_ledger'):
     if isinstance(caps, dict) and caps.get(opt) is True:
       result[opt] = True
   return result
@@ -388,8 +398,31 @@ def pool_usage_stale(reporter_online, reported_at, now):
   return not reporter_online or not reported_at or now - reported_at > 600
 
 
+_DAY_WINDOW_RE = re.compile(r'daily|24\s*h', re.I)
+_WEEK_WINDOW_RE = re.compile(r'week|7\s*-?\s*d(?:ay)?s?\b', re.I)
+_SHORT_WINDOW_RE = re.compile(r'(^|[^0-9])5\s*-?\s*h(?:ou)?r?s?\b|\bfive[\s-]*hours?\b|\bsession\b', re.I)
+
+
+def window_seconds(m):
+  """Task #264: a quota window's length in seconds, from the connector's window_sec (one minute to 40 days) or a
+  known name (5-hour or session, daily, weekly, monthly), else None. The board paces the bar against it."""
+  w = m.get('window_sec')
+  if type(w) is int and 60 <= w <= 40 * 86400:
+    return w
+  name = str(m.get('name') or '')
+  if _SHORT_WINDOW_RE.search(name):
+    return 18000
+  if _DAY_WINDOW_RE.search(name):
+    return 86400
+  if _WEEK_WINDOW_RE.search(name):
+    return 604800
+  if re.search(r'month', name, re.I):
+    return 2592000
+  return None
+
+
 def clean_usage(usage):
-  """Provider-neutral metrics: [{name, group, used_pct, remaining_pct, resets_at, unit, note}]."""
+  """Provider-neutral metrics: [{name, group, used_pct, remaining_pct, resets_at, unit, note, win}]."""
   if not isinstance(usage, dict):
     return None
   metrics = []
@@ -407,6 +440,9 @@ def clean_usage(usage):
     for k in ('resets_at', 'unit', 'note'):
       if m.get(k) is not None:
         item[k] = _clip(m.get(k), 64)
+    win = window_seconds(m)
+    if win:
+      item['win'] = win
     metrics.append(item)
   return {'metrics': metrics} if metrics else None
 
@@ -611,6 +647,7 @@ def _validate_roster_order(raw):
 class RegistryMixin(CompactionMixin):
 
   def _init_registry(self):
+    self._avatar_upload_rl = security.LoginThrottle(10, 3600, self.now)
     self._claim_lock = threading.Lock()
     self._active_claimers = {}
     self._last_claim_at = {}
@@ -1454,8 +1491,7 @@ class RegistryMixin(CompactionMixin):
             or any(unicodedata.category(ch) == 'Cc' for ch in raw)):
           raise ApiError(422, 'bad_name', 'use 1 to 64 characters without control characters')
         name = raw.strip()
-      old = loads(p['avatar'])
-      avatar = dict(old) if isinstance(old, dict) else ({'icon': old} if old else {})
+      avatar = self._avatar_fields(p)
       for key in ('icon', 'color', 'image'):
         if key in data:
           if data[key] is None:
@@ -1467,6 +1503,54 @@ class RegistryMixin(CompactionMixin):
       self.events.append(c, 'principal', id=pid, action='updated')
     self.events.notify()
     return {'display_name': name, 'avatar': loads(encoded)}
+
+  @staticmethod
+  def _agent_avatar_target(c, actor_id, target_handle):
+    """Resolve both seats under the write lock. The authenticated snapshot may predate a demotion."""
+    actor = c.execute("SELECT id,handle,role,avatar FROM principals "
+                      "WHERE id=? AND kind='agent' AND status='admitted'", (actor_id,)).fetchone()
+    if not actor:
+      raise ApiError(403, 'agent_required', 'an admitted agent is required')
+    if target_handle is None:
+      return actor
+    handle = target_handle.strip().removeprefix('@').lower() if isinstance(target_handle, str) else ''
+    if not HANDLE_RE.fullmatch(handle):
+      raise ApiError(422, 'bad_handle', 'expected an agent handle')
+    target = c.execute("SELECT id,handle,status,avatar FROM principals WHERE handle=? AND kind='agent' "
+                       "ORDER BY (status='admitted') DESC, id DESC LIMIT 1", (handle,)).fetchone()
+    if not target:
+      raise ApiError(404, 'no_agent', 'unknown agent')
+    if target['status'] != 'admitted' or (target['id'] != actor_id and actor['role'] != 'consul'):
+      raise ApiError(403, 'avatar_forbidden', 'only a current Consul may edit another admitted agent')
+    return target
+
+  def update_agent_avatar(self, actor, target_handle, operation, value=None, *, mime=None):
+    """Avatar-only writes for agent REST and MCP clients. A preset takes precedence over a photo."""
+    actor_id = actor['id']
+    with self.db.tx() as c:
+      target = self._agent_avatar_target(c, actor_id, target_handle)
+      if operation == 'upload':
+        name = self._avatar_filename(value, mime)
+        # Serialize the check and charge across both interfaces, including Consul edits of other seats.
+        wait = self._avatar_upload_rl.retry_after([actor_id])
+        if wait:
+          raise ApiError(429, 'rate_limited', f'too many avatar uploads, retry in {wait}s')
+        result = self._save_avatar_picture(c, 'principals', target, name, value)
+        self._avatar_upload_rl.fail([actor_id])
+      else:
+        if operation == 'reset':
+          avatar = None
+        elif operation == 'preset' and value and set(value) <= {'icon', 'color'}:
+          avatar = self._avatar_fields(target)
+          avatar.pop('image', None)
+          avatar.update(value)
+        else:
+          raise ApiError(422, 'avatar_fields_only', 'supply an icon, a color or both')
+        c.execute('UPDATE principals SET avatar=? WHERE id=?', (clean_avatar(avatar), target['id']))
+        result = {'ok': True, 'avatar': avatar}
+      self.events.append(c, 'principal', id=target['id'], action='updated', by=actor_id, operation=operation)
+    self.events.notify()
+    return result
 
   def upload_avatar(self, pid, data):
     """Store an avatar under <data_dir>/avatars/<sha256_16>.<ext> and point the principal at it.
@@ -1485,6 +1569,17 @@ class RegistryMixin(CompactionMixin):
     change event in that transaction."""
     if table not in ('principals', 'projects'):
       raise ValueError('avatars belong to principals or projects')
+    name = self._avatar_filename(data)
+    with self.db.tx() as c:
+      row = c.execute(f'SELECT id,avatar FROM {table} WHERE id=?', (row_id,)).fetchone()
+      if not row:
+        raise missing
+      result = self._save_avatar_picture(c, table, row, name, data)
+      saved(c)
+    self.events.notify()
+    return result
+
+  def _avatar_filename(self, data, declared_mime=None):
     if not data:
       raise ApiError(422, 'empty_avatar', 'image is empty')
     if len(data) > self.settings.max_avatar_bytes:
@@ -1494,39 +1589,35 @@ class RegistryMixin(CompactionMixin):
     except ApiError:
       mime = None
     ext = AVATAR_TYPES.get(mime)
-    if ext is None:
+    if ext is None or (declared_mime is not None and declared_mime != mime):
       raise ApiError(415, 'unsupported_media_type', 'expected a PNG, JPEG, or WebP image')
-    name = f'{hashlib.sha256(data).hexdigest()[:16]}.{ext}'
+    return f'{hashlib.sha256(data).hexdigest()[:16]}.{ext}'
+
+  @staticmethod
+  def _avatar_fields(row):
+    old = loads(row['avatar'])
+    return dict(old) if isinstance(old, dict) else ({'icon': old} if isinstance(old, str) and old else {})
+
+  def _save_avatar_picture(self, c, table, row, name, data):
+    """Caller has authorized the target. Validate the merged value before creating even a temporary file."""
     url = f'/api/v1/avatars/{name}'
+    avatar = self._avatar_fields(row)
+    avatar['image'] = url
+    encoded = clean_avatar(avatar)
     root = self.settings.avatars_path
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = root / name
-    tmp = None
-    try:
-      if not path.is_file():
-        fd, tmp = tempfile.mkstemp(dir=root, prefix='.upload-')
+    if not path.is_file():
+      fd, tmp = tempfile.mkstemp(dir=root, prefix='.upload-')
+      try:
         with os.fdopen(fd, 'wb') as out:
           out.write(data)
           out.flush()
           os.fsync(out.fileno())
-      with self.db.tx() as c:
-        # The table name is one of the two above, never caller input.
-        row = c.execute(f'SELECT avatar FROM {table} WHERE id=?', (row_id,)).fetchone()
-        if not row:
-          raise missing
-        old = loads(row['avatar'])
-        avatar = dict(old) if isinstance(old, dict) else ({'icon': old} if isinstance(old, str) and old else {})
-        avatar['image'] = url
-        encoded = clean_avatar(avatar)
-        if tmp:
-          os.replace(tmp, path)
-          tmp = None
-        c.execute(f'UPDATE {table} SET avatar=? WHERE id=?', (encoded, row_id))
-        saved(c)
-    finally:
-      if tmp:
+        os.replace(tmp, path)
+      finally:
         Path(tmp).unlink(missing_ok=True)
-    self.events.notify()
+    c.execute(f'UPDATE {table} SET avatar=? WHERE id=?', (encoded, row['id']))
     return {'ok': True, 'avatar': loads(encoded), 'url': url}
 
   def read_avatar(self, name):
@@ -1595,25 +1686,29 @@ class RegistryMixin(CompactionMixin):
         ('state', act_state), ('idle_source', idle_src), ('since', act_since),
         ('last_activity_at', last_act), ('turn_started_at', turn_started),
       ) if v is not None}
+    provider = _clip(data.get('provider'), 40)
+    release = clean_connector_release(data.get('connector_release'))
     row = (
       pid, _clip(data.get('instance_id'), 120), _clip(data.get('host'), 120),
-      _clip(data.get('provider'), 40), _clip(data.get('runtime'), 40),
+      provider, _clip(data.get('runtime'), 40),
       _clip(data.get('connector'), 60), dumps(clean_modes(data.get('modes'))), dumps(status),
       dumps(capabilities), dumps(clean_host_metrics(data.get('host_metrics'))),
       now if online else None, 1 if online else 0,
       act_state, act_since, last_act, turn_started,
+      dumps(release) if release else None, clean_billing_mode(data.get('billing_mode')),
     )
     c.execute(
       'INSERT INTO presence(principal_id, instance_id, host, provider, runtime, connector, modes, '
       'status, capabilities, host_metrics, last_checkin_at, online, activity_state, activity_since, '
-      'last_activity_at, turn_started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+      'last_activity_at, turn_started_at, connector_release, billing_mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
       'ON CONFLICT(principal_id) DO UPDATE SET instance_id=excluded.instance_id, '
       'host=COALESCE(excluded.host, host), provider=COALESCE(excluded.provider, provider), '
       'runtime=COALESCE(excluded.runtime, runtime), connector=COALESCE(excluded.connector, connector), '
       'modes=excluded.modes, status=excluded.status, capabilities=excluded.capabilities, host_metrics=excluded.host_metrics, '
       'last_checkin_at=COALESCE(excluded.last_checkin_at, last_checkin_at), online=excluded.online, '
       'activity_state=excluded.activity_state, activity_since=excluded.activity_since, '
-      'last_activity_at=excluded.last_activity_at, turn_started_at=excluded.turn_started_at',
+      'last_activity_at=excluded.last_activity_at, turn_started_at=excluded.turn_started_at, '
+      'connector_release=excluded.connector_release, billing_mode=excluded.billing_mode',
       row,
     )
 
@@ -1925,6 +2020,8 @@ class RegistryMixin(CompactionMixin):
     )
 
   def checkin(self, principal, data):
+    data = {**data, 'status': mask_credentials(data.get('status')),
+            'owner_activity': mask_credentials(data.get('owner_activity'))}
     now = self.now()
     pid = principal['id']
     ttl = self.settings.checkin_ttl_sec
@@ -2018,11 +2115,16 @@ class RegistryMixin(CompactionMixin):
         'SELECT pool_id, pool_since, pool_account_key, hold_reason, hold_since FROM principals WHERE id=?',
         (pid,),
       ).fetchone()
-      if 'local_pool' in data and data.get('local_pool') is not None:
+      billing_mode = clean_billing_mode(data.get('billing_mode'))
+      if billing_mode == 'api':
+        # Task #264: a seat billed by API key joins its key's API pool; subscription account and usage do not apply.
+        current_pool_id, account_rejected = self._apply_checkin_api_account(c, pid, p_row, cur['provider'], data, now)
+      elif 'local_pool' in data and data.get('local_pool') is not None:
         current_pool_id, account_rejected, accepted_local_pool = self._apply_checkin_local_pool(
           c, pid, p_row, cur['provider'], cur['host'], data, now,
         )
       else:
+        p_row = self._leave_api_pool(c, pid, p_row)
         if 'local_pool' in data and data.get('local_pool') is None:
           p_row = self._leave_local_pool(c, pid, p_row)
         elif p_row['pool_id'] is not None:
@@ -2045,9 +2147,9 @@ class RegistryMixin(CompactionMixin):
       expected_pool = data.get('expected_usage_pool_id')
       pool_matches = ('expected_usage_pool_id' not in data or
                       (type(expected_pool) is int and expected_pool == current_pool_id))
-      if usage and pool_matches and current_pool_id and p_row['hold_since'] is None:
+      if usage and pool_matches and current_pool_id and p_row['hold_since'] is None and billing_mode != 'api':
         pool = c.execute('SELECT * FROM pools WHERE id=?', (current_pool_id,)).fetchone()
-        if pool and not is_local_pool_row(pool) and pool['reporter_principal_id'] == pid:
+        if pool and not is_local_pool_row(pool) and not is_api_pool_row(pool) and pool['reporter_principal_id'] == pid:
           previous = loads(pool['usage'], {}) or {}
           changed = clean_usage(previous) != usage
           receipt = native_usage_receipt(previous, data, cur['connector'], now)
@@ -2081,6 +2183,9 @@ class RegistryMixin(CompactionMixin):
       **({'compact_ack': compact_ack} if compact_ack is not None else {}),
       **({'steer_ack': steer_ack} if steer_ack is not None else {}),
       'account_secret': account_secret,
+      # Task #264: a connector posts usage rows only while usage_ledger says 1 (absent on older servers), and joins an
+      # API-key pool only while api_pools says 1: from then on /me and teammates report that pool as pool_kind 'api'.
+      'features': {'usage_ledger': 1 if self.settings.billing_ingest else 0, 'api_pools': 1, 'guest_read_redaction': 1},
       **({'account': 'rejected'} if account_rejected else {}),
       **({'model_config_ack': ack_result} if ack_result is not None else {}),
     }
@@ -2653,7 +2758,7 @@ class RegistryMixin(CompactionMixin):
       pools = {
         r['id']: {
           'id': r['id'], 'provider': r['provider'], 'label': r['label'],
-          'pool_kind': 'local' if is_local_pool_row(r) else 'cloud',
+          'pool_kind': pool_kind_of(r),
           **({'local_info': extract_local_info(r['usage'])} if is_local_pool_row(r) else {}),
         }
         for r in self.db.all('SELECT id, provider, COALESCE(name, label) AS label, account_key, usage FROM pools')
@@ -2928,6 +3033,62 @@ class RegistryMixin(CompactionMixin):
 
     return new_pool_id, False, accepted_local
 
+  def _apply_checkin_api_account(self, c, pid, p_row, checkin_provider, data, now):
+    """Task #264: a seat billed by API key joins the API pool of its key (account_key 'api:<hmac>'), created the first
+    time the key is seen. The connector sends only an HMAC of the key under this server's account_secret, never the
+    key. During feature negotiation an omitted account can keep an existing same-provider API binding."""
+    old_pool_id, old_key = p_row['pool_id'], p_row['pool_account_key']
+    acct = data.get('api_account')
+    prov = (_clip(checkin_provider, 40) or '').lower()
+    if 'api_account' not in data and old_pool_id is not None and prov:
+      old = c.execute('SELECT provider, account_key FROM pools WHERE id=?', (old_pool_id,)).fetchone()
+      if is_api_pool_row(old) and old['account_key'] == old_key and old['provider'].lower() == prov:
+        return old_pool_id, False
+    valid = (isinstance(acct, dict) and isinstance(acct.get('key'), str) and API_ACCOUNT_RE.fullmatch(acct['key']) is not None
+             and isinstance(acct.get('provider'), str) and acct['provider'].lower() == prov and bool(prov))
+    if not valid:
+      p_row = self._leave_api_pool(c, pid, p_row)
+      return p_row['pool_id'], acct is not None
+    key = API_KEY_PREFIX + acct['key']
+    target = c.execute('SELECT * FROM pools WHERE LOWER(provider)=? AND account_key=?', (prov, key)).fetchone()
+    created = False
+    if target is None:
+      try:
+        cur_pool = c.execute('INSERT INTO pools(provider, label, created_at, account_key, created_by) VALUES (?, ?, ?, ?, ?)',
+                             (prov, f'{PROVIDER_NAMES.get(prov, prov.title())} API', now, key, pid))
+        target = c.execute('SELECT * FROM pools WHERE id=?', (cur_pool.lastrowid,)).fetchone()
+        created = True
+        self.events.append(c, 'pool', id=target['id'], action='created')
+      except sqlite3.IntegrityError:
+        target = c.execute('SELECT * FROM pools WHERE LOWER(provider)=? AND account_key=?', (prov, key)).fetchone()
+        if target is None:
+          raise
+    if target['id'] != old_pool_id:
+      c.execute('UPDATE principals SET pool_id=?, pool_since=?, pool_account_key=? WHERE id=?', (target['id'], now, key, pid))
+      if old_pool_id is not None:
+        _, old_changed = self._fallback_pool_reporter(c, old_pool_id, only_if_reporter=pid)
+        if not old_changed:
+          self.events.append(c, 'pool', id=old_pool_id, action='updated')
+      if not created:
+        self.events.append(c, 'pool', id=target['id'], action='updated')
+      self.events.append(c, 'principal', id=pid, action='updated')
+    elif old_key != key or p_row['pool_since'] is None:
+      c.execute('UPDATE principals SET pool_since=COALESCE(pool_since, ?), pool_account_key=? WHERE id=?', (now, key, pid))
+    return target['id'], False
+
+  def _leave_api_pool(self, c, pid, p_row):
+    """A seat that no longer reports API billing leaves its API pool (Task #264)."""
+    if p_row['pool_id'] is None:
+      return p_row
+    pool = c.execute('SELECT id, account_key FROM pools WHERE id=?', (p_row['pool_id'],)).fetchone()
+    if not pool or not is_api_pool_row(pool):
+      return p_row
+    c.execute('UPDATE principals SET pool_id=NULL, pool_since=NULL, pool_account_key=NULL WHERE id=?', (pid,))
+    self.events.append(c, 'pool', id=pool['id'], action='updated')
+    self.events.append(c, 'principal', id=pid, action='updated')
+    return c.execute('SELECT pool_id, pool_since, pool_account_key, hold_reason, hold_since FROM principals WHERE id=?',
+                     (pid,)).fetchone()
+
   def _apply_checkin_account(self, c, pid, p_row, checkin_provider, data, now):
     old_pool_id = p_row['pool_id']
     old_pool_key = p_row['pool_account_key']
@@ -3150,6 +3311,7 @@ class RegistryMixin(CompactionMixin):
         if not members:
           continue
         is_local = is_local_pool_row(pool)
+        is_api = is_api_pool_row(pool)
         reporter = None
         if pool['reporter_principal_id']:
           rp = self.db.one('SELECT display_name FROM principals WHERE id=?',
@@ -3158,8 +3320,8 @@ class RegistryMixin(CompactionMixin):
           reporter = {'id': pool['reporter_principal_id'],
                       'display_name': rp['display_name'] if rp else None,
                       'online': pres['online']}
-        stale = self._pool_is_stale(self.db.conn, pool['id'], pool['reporter_principal_id'],
-                                    pool['reported_at'], is_local, now)
+        stale = False if is_api else self._pool_is_stale(self.db.conn, pool['id'], pool['reporter_principal_id'],
+                                                         pool['reported_at'], is_local, now)
         created_by = None
         if pool['created_by'] is not None:
           cb = self.db.one('SELECT id, display_name FROM principals WHERE id=?', (pool['created_by'],))
@@ -3171,13 +3333,13 @@ class RegistryMixin(CompactionMixin):
         entry = {
           'id': pool['id'], 'provider': pool['provider'],
           'label': display_label, 'name': pool['name'], 'detected_label': pool['label'],
-          'pool_kind': 'local' if is_local else 'cloud',
+          'pool_kind': 'local' if is_local else 'api' if is_api else 'cloud',
           'local_info': local_info,
           **({'account_label': pool['account_label']} if include_account_label else {}),
           'subscription': pool['subscription'], 'notes': pool['notes'],
           'detected': bool(pool_key), 'created_by': created_by, 'created_at': pool['created_at'],
           'reporter_principal_id': pool['reporter_principal_id'], 'reporter': reporter,
-          'usage': None if is_local else clean_usage(loads(pool['usage'], None)),
+          'usage': None if is_local or is_api else clean_usage(loads(pool['usage'], None)),
           'reported_at': pool['reported_at'], 'stale': stale,
           'members': [{
             'id': m['id'], 'display_name': m['display_name'], 'status': m['status'],

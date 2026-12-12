@@ -619,6 +619,26 @@ def _overlay(row, provider, key, default=None):
     return row[key] if key in row else provider.get(key, default)
 
 
+def _validate_api_key_env(row, provider):
+    name = _overlay(row, provider, "api_key_env")
+    if name is None:
+        return None
+    if not isinstance(name, str):
+        raise ValueError("api_key_env must be a string or null")
+    if (
+        not name
+        or name != name.strip()
+        or "=" in name
+        or any(ch.isspace() or ch == "\x00" for ch in name)
+        or not name.isprintable()
+        or name in RESERVED_ENV
+        or name.upper() in RESERVED_ENV
+        or name.upper().startswith("LYRA_LEGATUS_")
+    ):
+        raise ValueError("api_key_env must be a valid non-reserved environment variable name")
+    return name
+
+
 def _validate_openai_local(row, provider):
     for key in OPENAI_LOCAL_FORBIDDEN_KEYS:
         if key in provider or key in row:
@@ -636,25 +656,6 @@ def _validate_openai_local(row, provider):
         if not isinstance(raw_model, str) or not raw_model.strip() or len(raw_model.strip()) > 128 or not raw_model.strip().isprintable():
             raise ValueError("model must be a nonempty printable string of at most 128 characters")
         model = raw_model.strip()
-
-    raw_api_key_env = _overlay(row, provider, "api_key_env")
-    api_key_env = None
-    if raw_api_key_env is not None:
-        if not isinstance(raw_api_key_env, str):
-            raise ValueError("api_key_env must be a string or null")
-        name = raw_api_key_env.strip()
-        if (
-            not name
-            or name != raw_api_key_env
-            or "=" in name
-            or any(ch.isspace() or ch == "\x00" for ch in name)
-            or not name.isprintable()
-            or name in RESERVED_ENV
-            or name.upper() in RESERVED_ENV
-            or name.upper().startswith("LYRA_LEGATUS_")
-        ):
-            raise ValueError("api_key_env must be a valid non-reserved environment variable name")
-        api_key_env = name
 
     raw_effort = _overlay(row, provider, "default_effort")
     default_effort = "Medium" if raw_effort is None else raw_effort
@@ -724,7 +725,6 @@ def _validate_openai_local(row, provider):
     return {
         "base_url": base_url,
         "model": model,
-        "api_key_env": api_key_env,
         "default_effort": default_effort,
         "thinking_mode": thinking_mode,
         "thinking_budgets": thinking_budgets,
@@ -797,8 +797,16 @@ def validate(cfg, *, allow_empty=False):
             raise ValueError("auth_mode must be subscription or api_key")
         return mode
 
+    def billing_mode(settings, default=None):
+        # Task #264: how the seat is billed, reported at check-in. "api" seats post usage rows when instrumented.
+        mode = settings.get("billing_mode", default)
+        if mode is not None and mode not in ("subscription", "api", "local"):
+            raise ValueError("billing_mode must be subscription, api or local")
+        return mode
+
     for provider in cfg["providers"].values():
         auth_mode(provider, provider.get("kind", "acp"))
+        billing_mode(provider)
         add_extra_dirs(provider)
         if "teammate_unrestricted" in provider and type(provider["teammate_unrestricted"]) is not bool:
             raise ValueError("teammate_unrestricted must be a boolean")
@@ -816,6 +824,9 @@ def validate(cfg, *, allow_empty=False):
         provider = cfg["providers"][provider_key]
         kind = provider.get("kind", "acp")
         session_auth = auth_mode(row, kind, provider.get("auth_mode", "subscription"))
+        session_billing = billing_mode(row, provider.get("billing_mode"))
+        if session_billing is None and session_auth == "api_key":
+            session_billing = "api"
         if kind not in ("acp", "codex", "claude", "openai_local"):
             raise ValueError("unknown provider kind")
         if "profile" in provider or "profile" in row:
@@ -1104,7 +1115,8 @@ def validate(cfg, *, allow_empty=False):
             prov_local_activity if prov_local_activity is not None else
             host_report_local_activity if host_report_local_activity is not None else False
         )
-        sessions[handle] = dict(kind=kind, auth_mode=session_auth, handle=handle, drain_seconds=drain, provider=provider_key, lyra_provider=lyra_provider,
+        sessions[handle] = dict(kind=kind, auth_mode=session_auth, billing_mode=session_billing, handle=handle, drain_seconds=drain, provider=provider_key, lyra_provider=lyra_provider,
+                                api_key_env=_validate_api_key_env(row, provider),
                                 compact=allow_compact, compact_mode=compact_mode, auto_compact_pct=compact_pct,
                                 auto_compact_revision=row.get("auto_compact_revision"),
                                 auto_compact_min_turns=session_min_turns, compact_timeout_seconds=compact_timeout,

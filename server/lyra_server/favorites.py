@@ -1,6 +1,7 @@
 """Principal-owned bookmarks. Item visibility is evaluated again on every read."""
 from .db import loads
 from .events import ApiError
+from .guest_redact import for_viewer
 from .guests import GUEST_CHATS, GUEST_CONVS
 from .registry import can_read_all
 
@@ -33,13 +34,14 @@ def favorite_audience(event, pid):
   return event['type'] != 'favorite' or event['payload'].get('principal_id') == pid
 
 
-def summary(row, kind):
+def summary(row, kind, mask=None):
   item = dict(row)
   item.pop('chat_id', None)
   if kind == 'project':
     item['avatar'] = loads(item['avatar'])
   if kind == 'message':
-    item['excerpt'] = ' '.join(item.pop('body').split())[:180]
+    body = item.pop('body')
+    item['excerpt'] = ' '.join((mask.text(body) if mask else body).split())[:180]
     item['sender'] = {'id': item.pop('sender_id'), 'handle': item.pop('handle'),
                       'display_name': item.pop('display_name'), 'avatar': loads(item.pop('avatar'))}
   return item
@@ -72,6 +74,7 @@ class FavoritesMixin:
     with self.db.lock:
       c = self.db.conn
       actor = self._favorite_viewer(c, pid)
+      mask = for_viewer(self.db, actor)
       for key in kinds:
         scope, args = self._favorite_scope(actor, key)
         fields = 's.id' if compact else 's.*'
@@ -81,7 +84,7 @@ class FavoritesMixin:
         for row in rows:
           entry = {'item_type': key, 'item_id': row['id'], 'created_at': row['starred_at']}
           if not compact:
-            entry['item'] = summary({k: row[k] for k in row.keys() if k != 'starred_at'}, key)
+            entry['item'] = summary({k: row[k] for k in row.keys() if k != 'starred_at'}, key, mask)
           result.append(entry)
     return sorted(result, key=lambda f: (-f['created_at'], f['item_type'], f['item_id']))
 
@@ -105,7 +108,7 @@ class FavoritesMixin:
         stamp = c.execute('SELECT created_at FROM favorites WHERE principal_id=? AND item_type=? AND item_id=?',
                           key).fetchone()[0]
         event['created_at'] = stamp
-        result['favorite'] = {'item_type': kind, 'item_id': item_id, 'created_at': stamp, 'item': summary(row, kind)}
+        result['favorite'] = {'item_type': kind, 'item_id': item_id, 'created_at': stamp, 'item': summary(row, kind, for_viewer(self.db, actor))}
       else:
         changed = c.execute('DELETE FROM favorites WHERE principal_id=? AND item_type=? AND item_id=?', key).rowcount
       if changed:

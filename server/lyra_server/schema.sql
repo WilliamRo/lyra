@@ -37,7 +37,10 @@ CREATE TABLE IF NOT EXISTS pools (
   reported_at REAL,
   created_at REAL NOT NULL,
   account_key TEXT,
-  created_by INTEGER
+  created_by INTEGER,
+  monthly_cap_nusd INTEGER,
+  monthly_cap_nanos INTEGER,
+  monthly_cap_currency TEXT
 );
 
 -- Durable identities; conversations attach here, never to credentials.
@@ -177,7 +180,9 @@ CREATE TABLE IF NOT EXISTS presence (
   last_activity_at REAL,
   turn_started_at REAL,
   derived_status TEXT,
-  model_catalog TEXT              -- agent-reported model/effort catalog (JSON), v7
+  model_catalog TEXT,
+  connector_release TEXT,
+  billing_mode TEXT
 );
 
 CREATE TABLE IF NOT EXISTS conversations (
@@ -840,3 +845,203 @@ CREATE TABLE IF NOT EXISTS ci_runs (
 CREATE INDEX IF NOT EXISTS idx_ci_runs_task ON ci_runs(task_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_ci_runs_branch ON ci_runs(branch, updated_at);
 -- CI v37 end
+
+-- Usage v38 begin
+-- Task #264 (v38): API spend. usage_ledger is append-only: one row per model bucket of one model turn, keyed by the
+-- reporting seat, the connector's turn id and the line number; payload_hash is the whole turn's canonical hash, so a
+-- retry is a duplicate and a changed retry is a conflict. Token buckets are mutually exclusive (input excludes cache
+-- reads and writes; output excludes thinking when thinking is reported); NULL means not measured. cost_nusd is fixed
+-- at receipt (nano-USD) with its source and reference. pool_id is the billing scope: the seat's API pool at receipt.
+-- price_overrides and billing_reconciliations are append-only too (revoked_at / supersedes_id), with scrubbed notes.
+-- v38 also adds pools.monthly_cap_nusd (an optional soft monthly cap for an API pool, nano-USD, never a hold) and
+-- presence.connector_release (the Legatus release a seat runs, JSON {tag, legatus_tree, protocol}) and presence.billing_mode
+-- ('api' or 'subscription' as the connector reports it), both Owner-only. presence.model_catalog (v7) is the agent-reported
+-- model and effort catalog (JSON). These column lines carry no inline comments: older SQLite releases cannot rewrite a
+-- CREATE TABLE for ALTER TABLE ... DROP COLUMN when a dropped column sits next to one (scripts/downgrade_v38.py drops them).
+-- Keep this block and the v38 migration (db.py) in step; scripts/downgrade_v38.py exports and drops it.
+CREATE TABLE IF NOT EXISTS usage_ledger (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  principal_id INTEGER NOT NULL REFERENCES principals(id),
+  turn_id TEXT NOT NULL,
+  line_no INTEGER NOT NULL,
+  payload_hash TEXT NOT NULL,
+  pool_id INTEGER,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  task_id INTEGER,
+  conversation_id INTEGER,
+  message_id INTEGER,
+  input_tokens INTEGER,
+  cache_read_tokens INTEGER,
+  cache_write_tokens INTEGER,
+  output_tokens INTEGER,
+  thinking_tokens INTEGER,
+  long_context INTEGER NOT NULL DEFAULT 0 CHECK (long_context IN (0, 1)),
+  native_cost_nusd INTEGER,
+  native_verified INTEGER NOT NULL DEFAULT 0 CHECK (native_verified IN (0, 1)),
+  cost_nusd INTEGER,
+  cost_source TEXT NOT NULL CHECK (cost_source IN ('native', 'override', 'catalog', 'unpriced')),
+  price_ref TEXT,
+  outcome TEXT,
+  finished_at REAL NOT NULL,
+  received_at REAL NOT NULL,
+  currency TEXT NOT NULL DEFAULT 'USD',
+  cost_nanos INTEGER,
+  cost_amount_nanos INTEGER,
+  cost_currency TEXT,
+  usage_missing INTEGER NOT NULL DEFAULT 0 CHECK (usage_missing IN (0, 1)),
+  usage_source TEXT,
+  UNIQUE (principal_id, turn_id, line_no)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_principal_time ON usage_ledger(principal_id, finished_at);
+CREATE INDEX IF NOT EXISTS idx_usage_scope_time ON usage_ledger(pool_id, finished_at);
+CREATE INDEX IF NOT EXISTS idx_usage_task_time ON usage_ledger(task_id, finished_at) WHERE task_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS price_overrides (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  effective_from REAL NOT NULL,
+  input_nusd_mtok INTEGER NOT NULL,
+  output_nusd_mtok INTEGER NOT NULL,
+  cache_read_nusd_mtok INTEGER,
+  cache_write_nusd_mtok INTEGER,
+  thinking_nusd_mtok INTEGER,
+  lc_input_nusd_mtok INTEGER,
+  lc_output_nusd_mtok INTEGER,
+  note TEXT,
+  actor_id INTEGER NOT NULL REFERENCES principals(id),
+  created_at REAL NOT NULL,
+  revoked_at REAL,
+  revoked_by INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_price_overrides_model ON price_overrides(provider, model, effective_from);
+CREATE TABLE IF NOT EXISTS billing_reconciliations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pool_id INTEGER NOT NULL REFERENCES pools(id),
+  period_start REAL NOT NULL,
+  period_end REAL NOT NULL,
+  official_nusd INTEGER,
+  official_tokens INTEGER,
+  ledger_nusd INTEGER,
+  ledger_tokens INTEGER,
+  ledger_unpriced_tokens INTEGER,
+  ledger_max_id INTEGER NOT NULL,
+  delta_nusd INTEGER,
+  delta_tokens INTEGER,
+  note TEXT,
+  actor_id INTEGER NOT NULL REFERENCES principals(id),
+  created_at REAL NOT NULL,
+  supersedes_id INTEGER REFERENCES billing_reconciliations(id),
+  idempotency_key TEXT UNIQUE,
+  currency TEXT NOT NULL DEFAULT 'USD',
+  official_nanos INTEGER,
+  ledger_nanos INTEGER,
+  delta_nanos INTEGER,
+  ledger_missing_turns INTEGER NOT NULL DEFAULT 0,
+  ledger_unpriced_turns INTEGER NOT NULL DEFAULT 0,
+  not_comparable_rows INTEGER NOT NULL DEFAULT 0,
+  CHECK (official_nusd IS NOT NULL OR official_nanos IS NOT NULL OR official_tokens IS NOT NULL),
+  CHECK (ledger_nusd IS NOT NULL OR ledger_nanos IS NOT NULL),
+  CHECK (currency = 'USD' OR (official_nusd IS NULL AND ledger_nusd IS NULL AND delta_nusd IS NULL)),
+  CHECK (period_end > period_start)
+);
+CREATE INDEX IF NOT EXISTS idx_billing_recon_pool ON billing_reconciliations(pool_id, period_end);
+-- Usage v38 end
+
+-- Gantt corrections v39 begin
+-- A correction adds a link to a per-delivery chain. Activity and task history remain the source of time and attribution.
+CREATE TABLE IF NOT EXISTS task_gantt_corrections (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  target_kind TEXT NOT NULL CHECK (target_kind='delivery'),
+  target_id INTEGER NOT NULL REFERENCES message_deliveries(id),
+  actor_id INTEGER NOT NULL REFERENCES principals(id),
+  from_mid INTEGER NOT NULL REFERENCES messages(id),
+  to_mid INTEGER NOT NULL REFERENCES messages(id),
+  start REAL NOT NULL,
+  end REAL NOT NULL CHECK (end >= start),
+  original_lane TEXT NOT NULL,
+  original_source TEXT NOT NULL,
+  original_ref TEXT,
+  from_lane TEXT NOT NULL,
+  to_lane TEXT NOT NULL CHECK (to_lane IN ('spec','build','rework','review','qa','blocked','coordination')),
+  action TEXT NOT NULL CHECK (action IN ('reclassify','reverse')),
+  supersedes_id INTEGER UNIQUE REFERENCES task_gantt_corrections(id),
+  corrected_by INTEGER NOT NULL REFERENCES principals(id),
+  created_at REAL NOT NULL,
+  reason TEXT NOT NULL CHECK (length(reason) BETWEEN 1 AND 500),
+  evidence_message_id INTEGER REFERENCES messages(id),
+  idempotency_key TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  CHECK (action='reverse' OR evidence_message_id IS NOT NULL),
+  CHECK (action='reclassify' OR supersedes_id IS NOT NULL),
+  UNIQUE(task_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS ix_gantt_chain ON task_gantt_corrections(task_id, target_id, id);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_gantt_root ON task_gantt_corrections(target_id) WHERE supersedes_id IS NULL;
+CREATE TRIGGER IF NOT EXISTS tr_gantt_no_update BEFORE UPDATE ON task_gantt_corrections
+BEGIN
+  SELECT RAISE(ABORT, 'append a Gantt correction instead');
+END;
+CREATE TRIGGER IF NOT EXISTS tr_gantt_no_delete BEFORE DELETE ON task_gantt_corrections
+BEGIN
+  SELECT RAISE(ABORT, 'append a Gantt reversal instead');
+END;
+-- Gantt corrections v39 end
+
+-- Billing v40 begin
+-- Half-open currency intervals. NULL currency_id on a cap denotes the original implicit USD interval.
+CREATE TABLE IF NOT EXISTS pool_currencies (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pool_id INTEGER NOT NULL REFERENCES pools(id),
+  currency TEXT NOT NULL,
+  effective_from REAL NOT NULL,
+  actor_id INTEGER NOT NULL REFERENCES principals(id),
+  created_at REAL NOT NULL,
+  reason TEXT,
+  UNIQUE(pool_id, effective_from)
+);
+CREATE TABLE IF NOT EXISTS pool_caps (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pool_id INTEGER NOT NULL REFERENCES pools(id),
+  currency_id INTEGER REFERENCES pool_currencies(id),
+  currency TEXT NOT NULL,
+  cap_nanos INTEGER CHECK (cap_nanos > 0),
+  effective_from REAL NOT NULL,
+  actor_id INTEGER REFERENCES principals(id)
+);
+CREATE INDEX IF NOT EXISTS idx_pool_caps_time ON pool_caps(pool_id, currency_id, effective_from);
+CREATE TABLE IF NOT EXISTS rate_cards (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pool_id INTEGER REFERENCES pools(id),
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  currency TEXT NOT NULL,
+  effective_from REAL NOT NULL,
+  input_nanos_mtok INTEGER NOT NULL,
+  output_nanos_mtok INTEGER NOT NULL,
+  cache_read_nanos_mtok INTEGER,
+  cache_write_nanos_mtok INTEGER,
+  thinking_nanos_mtok INTEGER,
+  lc_input_nanos_mtok INTEGER,
+  lc_output_nanos_mtok INTEGER,
+  note TEXT,
+  actor_id INTEGER NOT NULL REFERENCES principals(id),
+  created_at REAL NOT NULL,
+  revoked_at REAL,
+  revoked_by INTEGER REFERENCES principals(id)
+);
+CREATE INDEX IF NOT EXISTS idx_rate_cards_model ON rate_cards(provider, model, currency, effective_from);
+CREATE TABLE IF NOT EXISTS billing_adjustments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pool_id INTEGER NOT NULL REFERENCES pools(id),
+  currency TEXT NOT NULL,
+  amount_nanos INTEGER NOT NULL CHECK (amount_nanos != 0),
+  effective_at REAL NOT NULL,
+  reason TEXT NOT NULL,
+  actor_id INTEGER NOT NULL REFERENCES principals(id),
+  created_at REAL NOT NULL,
+  idempotency_key TEXT UNIQUE
+);
+CREATE INDEX IF NOT EXISTS idx_adjustments_pool ON billing_adjustments(pool_id, effective_at);
+-- Billing v40 end

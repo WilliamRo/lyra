@@ -7,6 +7,7 @@ import re
 import threading
 
 from .events import ApiError
+from .gantt_corrections import apply_corrections
 from .registry import can_read_all
 
 
@@ -65,13 +66,13 @@ def validate_idempotency_key(value):
   return cleaned
 
 
-def validate_message_ref(c, app, caller, admin, value, field='source_message_id', *, allow_read_all=True):
+def validate_message_ref(c, app, caller, admin, value, field='source_message_id', *, allow_read_all=True, task_id=None):
   if value is None:
     return None
   if type(value) is not int or not 0 < value < 2**63:
     raise ApiError(422, 'bad_' + field, f'{field} must be a positive integer')
   row = c.execute(
-    'SELECT m.id, m.conversation_id, cv.kind FROM messages m '
+    'SELECT m.id, m.conversation_id, cv.kind, cv.task_id FROM messages m '
     'JOIN conversations cv ON cv.id=m.conversation_id WHERE m.id=?',
     (value,),
   ).fetchone()
@@ -82,6 +83,8 @@ def validate_message_ref(c, app, caller, admin, value, field='source_message_id'
       raise ApiError(403, 'not_member', 'message is outside your conversations')
   elif not ((allow_read_all and can_read_all(caller, admin)) or app._can_chat(c, row['conversation_id'], caller)):
     raise ApiError(403, 'not_member', 'message is outside your conversations')
+  if task_id is not None and (row['kind'] != 'task' or row['task_id'] != task_id):
+    raise ApiError(422, 'bad_' + field, f'{field} must reference a message in this task conversation')
   return row['id']
 
 
@@ -519,7 +522,7 @@ GANTT_TEMPLATES = {
     'build_word': 'Build',
   },
   'general': {
-    'stage_labels': {'spec': 'Plan', 'build': 'Work', 'review': 'Review', 'blocked': 'Blocked', 'other': 'Other'},
+    'stage_labels': {'spec': 'Explore', 'build': 'Work', 'review': 'Review', 'blocked': 'Blocked', 'other': 'Other'},
     'build_kpi_label': 'Work time',
     'review_kpi_label': 'Review time',
     'deploy_kpi_label': 'Deploy time',
@@ -836,7 +839,7 @@ def _bar_label(software, lane, verdict, raw_stage, counts, after_hold):
   if verdict in VERDICT_LABELS:
     return VERDICT_LABELS[verdict]
   if lane == 'spec':
-    base = 'Plan'
+    base = 'Plan' if software else 'Explore'
   elif lane == 'build':
     base = 'Rework' if (raw_stage == 'rework' or after_hold) else ('Build' if software else 'Work')
   elif lane == 'review':
@@ -873,6 +876,8 @@ def compute_gantt_timeline(
   allow_worker_meta=True,
   ci_runs=(),
   coordinator_ids=(),
+  corrections=(),
+  turn_sink=None,
 ):
   """Compute structured Gantt lanes, spans, markers, idle folds, and KPIs.
 
@@ -1106,7 +1111,7 @@ def compute_gantt_timeline(
 
     reply_body = (reply_msg or {}).get('body') or ''
     reply_id = reply_msg['id'] if reply_msg is not None else None
-    base = {'actor_id': rid, 'start': start, 'end': max(start, end), 'wait_start': rec['wait_start'], 'inferred': False,
+    base = {'delivery_id': dd.get('id'), 'actor_id': rid, 'start': start, 'end': max(start, end), 'wait_start': rec['wait_start'], 'inferred': False,
             'live': live, 'from_mid': mid, 'to_mid': to_mid, 'verdict': None, 'source': 'activity', 'ref': None}
 
     # (1) A release record written during this actor's turn: the bar is the turn up to each record.
@@ -1171,7 +1176,12 @@ def compute_gantt_timeline(
                       'wait_start': None, 'verdict': r['verdict'], 'inferred': False, 'live': False, 'from_mid': r.get('source_message_id'),
                       'to_mid': r.get('source_message_id'), 'source': 'record', 'ref': r})
 
-  # Merge consecutive turns by the same actor, lane, verdict and source less than 90 s apart. Releases never merge.
+  if turn_sink is not None:
+    # A writer needs the computed lane even when the display already has an overlay.
+    turn_sink.extend(dict(turn) for turn in raw_turns)
+  audit, corrected_count = apply_corrections(raw_turns, corrections, resolve_person, allow_release_ref)
+
+  # Merge like turns less than 90 s apart. Releases and active corrections stay separate.
   merged_turns = []
   by_actor_turns = {}
   for t in sorted(raw_turns, key=lambda x: (x['actor_id'] if x['actor_id'] is not None else -1, x['start'], x['end'])):
@@ -1180,7 +1190,10 @@ def compute_gantt_timeline(
     cur = None
     for t in t_list:
       if (cur is not None and t['lane'] != 'release' and cur['lane'] == t['lane'] and cur['verdict'] == t['verdict']
+          and not cur.get('correction') and not t.get('correction')
           and cur['source'] == t['source'] and (t['start'] - cur['end']) < GANTT_MERGE_GAP_SEC):
+        if t.get('turns'):
+          cur['turns'] = cur.get('turns', []) + t['turns']
         cur['end'] = max(cur['end'], t['end'])
         if t['to_mid'] is not None:
           cur['to_mid'] = t['to_mid']
@@ -1343,11 +1356,23 @@ def compute_gantt_timeline(
       ref = release_ref_text(ref)
     elif not allow_release_ref:
       ref = None                                  # guests get no reference of any kind
-    return {
+    span = {
       'start': s['start'], 'end': s['end'], 'wait_start': s['wait_start'], 'actor_id': visible_aid, 'label': label,
       'verdict': s['verdict'], 'inferred': bool(s['inferred']), 'live': bool(s['live']), 'from_mid': s['from_mid'],
       'to_mid': s['to_mid'], 'source': s['source'], 'ref': ref,
     }
+    if s.get('correction'):
+      span['correction'] = s['correction']
+      if not allow_release_ref:
+        span['from_mid'] = span['to_mid'] = None
+    turns = s.get('turns')
+    if turns:
+      if len(turns) == 1 and not s['live']:
+        span.update(turns[0])
+      else:
+        span['turn_refs'] = [t['span_ref'] for t in turns]
+        span['turns'] = turns
+    return span
 
   lanes = []
   all_final_spans = []
@@ -1371,7 +1396,7 @@ def compute_gantt_timeline(
                   'elapsed_sec': elapsed_sec, 'spans': out_spans, 'dots': ln['dots']})
 
   coordination = None
-  if coord_turns:
+  if coord_turns or (corrected_count and allow_release_ref):
     coord_out = []
     for s in sorted(coord_turns, key=lambda x: (x['start'], x['end']))[-GANTT_COORDINATION_MAX:]:
       coord_out.append(out_span(s, s.get('label_hint') or 'Update'))
@@ -1506,6 +1531,12 @@ def compute_gantt_timeline(
     'footnote': ' '.join(notes) if notes else None,
     'truncated': truncated,
   }
+  if allow_release_ref:
+    out.update(corrections=audit, audit_count=len(audit))
+    if coordination is not None:
+      coordination['corrected_count'] = corrected_count
+  if audit or any(s.get('correction') for s in raw_turns):
+    out['stage_elapsed_sec'] = {stage: lane_union({stage}) for stage in dict.fromkeys(ln['stage'] for ln in lanes)}
   if coordination is not None:
     out['coordination'] = coordination
   return out
@@ -1538,6 +1569,7 @@ def load_gantt_timeline(
   allow_release_ref=True,
   allow_worker_meta=True,
   include_ci=False,
+  turn_sink=None,
 ):
   """Load task-chat deliveries/attempts from SQLite (with 30s closed cache) and compute Gantt.
 
@@ -1552,7 +1584,11 @@ def load_gantt_timeline(
   if include_ci:
     ci_sig = tuple(c.execute('SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(updated_at), 0) FROM ci_runs WHERE task_id=?',
                              (task_meta['id'],)).fetchone())
-  entry_pids = set()
+  corrections = []
+  if conversation_id is not None:
+    corrections = c.execute('SELECT * FROM task_gantt_corrections WHERE task_id=? ORDER BY id',
+                            (task_meta['id'],)).fetchall()
+  entry_pids = {r[k] for r in corrections for k in ('actor_id', 'corrected_by')} if allow_release_ref else set()
   for e in entries or ():
     act = e.get('actor')
     if act and act.get('id') is not None:
@@ -1619,7 +1655,7 @@ def load_gantt_timeline(
     ).fetchone()[0]
     has_active_live = bool((sig_deliv[2] or 0) > 0 or (sig_prog[0] or 0) > 0)
 
-  if cache_ns is not None and not has_active_live:
+  if cache_ns is not None and turn_sink is None and not has_active_live:
     sig_pids = set(entry_pids)
     if origin and origin.get('actor') and origin['actor'].get('id') is not None:
       sig_pids.add(int(origin['actor']['id']))
@@ -1684,6 +1720,7 @@ def load_gantt_timeline(
       vis_sig,
       person_sig,
       ci_sig,
+      (len(corrections), corrections[-1]['id'] if corrections else 0),
       tuple(sorted(coordinator_ids)),
     )
     with _GANTT_CACHE_LOCK:
@@ -1754,6 +1791,8 @@ def load_gantt_timeline(
     now_ts,
     ci_runs=ci_rows,
     coordinator_ids=coordinator_ids,
+    corrections=corrections,
+    turn_sink=turn_sink,
     messages=msg_rows,
     deliveries=deliv_rows,
     attempts=att_rows,

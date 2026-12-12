@@ -26,8 +26,8 @@ from urllib.parse import parse_qs, urlsplit
 SERVER = Path(__file__).resolve().parents[1]
 STATIC = SERVER / 'lyra_server' / 'static'
 JS = SERVER / 'tests' / 'js'
-MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'work-pop.js', 'board.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'memory-notebook.js', 'agent-memory.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js', 'viewport-zoom.js']
-SCANNED = MODULES + ['favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js']
+MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'work-pop.js', 'board.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'memory-notebook.js', 'agent-memory.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js', 'viewport-zoom.js', 'chat-swipe.js']
+SCANNED = MODULES + ['favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js', 'spend.js']
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
 RESULT_RE = re.compile(r'<pre id="lyra-result">(.*?)</pre>', re.S)
 
@@ -99,6 +99,25 @@ class StaticHygieneTests(unittest.TestCase):
     self.assertRegex(css, r'\.work-pop::before \{ content: ""; position: absolute; inset: -8px;')
     self.assertRegex(css, r'\.work-pop-body \{[^}]*overflow-y: auto')
 
+  def test_rail_grid_items_never_take_a_percentage_min_height(self):
+    # A rail card fills its .rail-group row through the grid's default stretch. A percentage min-height on a grid item
+    # is cyclic: WebKit latches the expanded row height and never shrinks the group after a collapse (Task #265).
+    def grid_item(selector):
+      last = re.split(r'\s*[>+~]\s*|\s+', selector.strip())[-1]
+      return '.rail-card' in last or '.rail-group' in last or re.search(r'\.rail-group\s*>\s*\*$', selector.strip())
+    checked = 0
+    for path in sorted(STATIC.glob('*.css')):
+      css = re.sub(r'/\*.*?\*/', '', path.read_text(encoding='utf-8'), flags=re.S)
+      for selectors, body in re.findall(r'([^{}]+)\{([^{}]*)\}', css):
+        for selector in selectors.split(','):
+          if not grid_item(selector):
+            continue
+          checked += 1
+          with self.subTest(file=path.name, selector=selector.strip()):
+            self.assertIsNone(re.search(r'(?:^|;)\s*min-height:\s*[\d.]+%', body))
+    self.assertGreater(checked, 0)
+    self.assertRegex((STATIC / 'app.css').read_text(), r'\.rail-group \{ display: grid;')
+
   def test_modules_never_set_event_handler_attributes(self):
     for name in SCANNED:
       src = (STATIC / name).read_text(encoding='utf-8')
@@ -168,7 +187,8 @@ class StaticHygieneTests(unittest.TestCase):
                      '/static/members.js', '/static/imgpop.js', '/static/comments.js',
                      '/static/memory-citations.js', '/static/task-load.js', '/static/pins.js',
                      '/static/longpress.js', '/static/senate.js', '/static/roster-reorder.js',
-                     '/static/viewport-zoom.js', '/static/work-pop.js', '/static/agent-menu.js'):
+                     '/static/viewport-zoom.js', '/static/work-pop.js', '/static/agent-menu.js',
+                     '/static/chat-swipe.js', '/static/chat-swipe.css'):
       self.assertNotIn(deferred, stripped, f'{deferred} must be lazy-loaded, not eager in index.html')
 
   def test_static_asset_version_stamps_are_current(self):
@@ -231,6 +251,7 @@ class StaticHygieneTests(unittest.TestCase):
       ('memory-citations.js', 'memory-notebook.js'): {'LyraMemoryNotebook'},
       ('memory-citations.js', 'longpress.js'): {'LyraLongPress'},  # optional EXCLUDED_SELECTOR with inline fallback
       ('roster-reorder.js', 'longpress.js'): {'LyraLongPress'},  # optional EXCLUDED_SELECTOR with inline fallback
+      ('chat-swipe.js', 'longpress.js'): {'LyraLongPress'},  # optional cancel on lock, guarded when unloaded
       ('members.js', 'memory-citations.js'): {'openOrgMemory'},  # guarded via lazyOpenOrgMemory fallback
       # Task #246: the Senate notebooks moved into the lazy senate bundle; the call is typeof-guarded (no-op unloaded).
       ('memory-citations.js', 'senate-panel.js'): {'invalidateOrgNotebooks'},

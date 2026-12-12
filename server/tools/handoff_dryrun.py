@@ -6,8 +6,8 @@ Run it against a COPY of the database (a backup works), never the live file:
     python3 server/tools/handoff_dryrun.py /path/to/lyra.sqlite --days 30
 
 It opens the database read-only and prints counts and message ids, never message text. A hit is a message the rule
-would warn about (or repair) once it is on: an agent's top-level task-chat message that opens with a stage verdict and
-mentions nobody who can act. Task status is the status now, not when the message was written.
+would warn about (or repair) once it is on: an agent's top-level task-chat message that opens with a stage verdict
+and has no routed agent delivery. The report uses the recorded deliveries and the current task status.
 """
 import argparse
 import json
@@ -20,7 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from lyra_server.policy_hooks import (  # noqa: E402
-  ChatText, SYSTEM_NOTICES, _compile, chat_context, stage_verdict)
+  ChatText, HookContext, SYSTEM_NOTICES, _compile, stage_verdict)
 
 RULE = {'id': 0, 'name': 'Hand the baton on', 'kind': 'handoff_requires_mention', 'action': 'warn', 'project_id': None,
         'chat_kinds': ['task'], 'ignore_code_blocks': False, 'config_json': {}}
@@ -33,11 +33,13 @@ def dry_run(db_path, days=30, now=None, sample=10):
   try:
     rule = _compile(RULE)
     rows = conn.execute(
-      'SELECT m.id, m.body, m.sender_id, m.conversation_id, m.comment_thread_id, p.handle AS sender, '
-      'cv.project_id, cv.task_id FROM messages m JOIN conversations cv ON cv.id=m.conversation_id AND cv.kind=\'task\' '
+      'SELECT m.id, m.body, m.comment_thread_id, p.handle AS sender, cv.task_id, t.status AS task_status, '
+      'EXISTS (SELECT 1 FROM message_deliveries md JOIN principals target ON target.id=md.recipient_id '
+      "WHERE md.message_id=m.id AND target.kind='agent') AS has_agent_target "
+      "FROM messages m JOIN conversations cv ON cv.id=m.conversation_id AND cv.kind='task' "
+      'LEFT JOIN tasks t ON t.id=cv.task_id '
       "JOIN principals p ON p.id=m.sender_id AND p.kind='agent' WHERE m.created_at>=? AND m.state!='cancelled' "
       'ORDER BY m.id', (now - days * 86400,)).fetchall()
-    contexts = {}
     counts = Counter(dict.fromkeys(('scanned', 'verdict_like', 'would_warn', 'already_hands_on', 'skipped_connector_notice',
                                     'skipped_comment_thread', 'skipped_task_closed', 'skipped_no_handoff'), 0))
     by_sender, by_verdict, samples = Counter(), Counter(), []
@@ -54,11 +56,7 @@ def dry_run(db_path, days=30, now=None, sample=10):
       if token is None:
         continue
       counts['verdict_like'] += 1
-      key = (row['conversation_id'], row['sender_id'])
-      if key not in contexts:
-        contexts[key] = chat_context(conn, {'id': row['conversation_id'], 'project_id': row['project_id'],
-                                            'task_id': row['task_id']}, row['sender_id'])
-      ctx = contexts[key]
+      ctx = HookContext(task_status=row['task_status'], has_agent_target=bool(row['has_agent_target']))
       if ctx.task_status in ('done', 'cancelled'):
         counts['skipped_task_closed'] += 1
         continue

@@ -15,6 +15,7 @@
 
 import time
 
+from .guest_redact import projection
 from .progress import GUEST_CHATS
 
 AUTH_EVERY = 30.0
@@ -160,8 +161,10 @@ class GuestStream:
         self._load_scope()
         if self.live_tasks is None:
           self.live_tasks = app.guest_task_now(self.guest)
-      updates = [(ev['id'], kind, payload) for ev in batch if self._wants(ev)
-                 for kind, payload in app.guest_event_updates(self.guest, ev)]
+      # Project only the payload. Frame names and replay cursors are protocol fields.
+      with projection(app.db) as mask:
+        updates = [(ev['id'], kind, mask.project(payload)) for ev in batch if self._wants(ev)
+                   for kind, payload in app.guest_event_updates(self.guest, ev)]
       # Work can leave a shared task for a private chat. Send only an empty refresh,
       # and only when the guest's own task projection has actually changed.
       if batch and self._task_now_due(batch):

@@ -377,6 +377,9 @@ def doctor():
         live = inspect_session(root, handle)
         if creds is not None:
             saved = live or store.read_json(directory / "status.json") or {}
+            missing = saved.get("usage_missing")
+            if type(missing) is int and missing > 0:
+                print(f"WARN\t{handle}\tusage\t{missing} operations with missing or incomplete token counts")
             print(f"INFO\t{handle}\tpool reporting\t{diagnostic(saved.get('pool_reporting'))}")
             if row.get("lyra_provider") == "google" and not local_identity(row):
                 print(f"INFO\t{handle}\taccount identity\tno readable account email in profile files (possible OS keyring)")
@@ -422,6 +425,16 @@ def doctor():
             check(handle, "local endpoint", openai_local_check)
         if config.is_kimi(row):
             check(handle, "Kimi profile policy", lambda r=row: config.check_kimi_profile(r))
+        try:                               # Task #264: API usage rows not yet accepted by the server
+            from .usage_outbox import UsageOutbox
+            outbox = UsageOutbox(Path(root) / "sessions" / handle)      # read only: doctor never creates folders
+            pending, rejected = outbox.pending_count(), outbox.reject_count()
+        except OSError:
+            pending = rejected = 0
+        if rejected:
+            print(f"WARN\t{handle}\tusage outbox\t{pending} pending, {rejected} rejected by the server (usage-rejects.jsonl)")
+        elif pending:
+            print(f"INFO\t{handle}\tusage outbox\t{pending} pending")
         if commands is not None:
             roles = process_roles(handle, commands)
             legacy = sorted(roles - {"bridge"})

@@ -1012,9 +1012,10 @@
   function findModel(cat, key) {
     if (!cat || key == null) return null;
     var k = String(key).toLowerCase();
-    return cat.models.filter(function (m) { return m.id.toLowerCase() === k; })[0]
+    return cat.models.filter(function (m) { return m.id === key; })[0] || cat.models.filter(function (m) { return m.id.toLowerCase() === k; })[0]
       || cat.models.filter(function (m) { return m.label.toLowerCase() === k; })[0] || null;
   }
+
 
   // The effort to show for a model: the wanted one if the model supports it, else its default, else
   // its first non-Off effort (so a model-only switch never silently turns thinking off), else its
@@ -1937,6 +1938,7 @@
     readOnlyNote: readOnlyNote,
     MODEL_PENDING: MODEL_PENDING,
     modelCatalog: modelCatalog,
+    findModel: findModel,
     modelControl: modelControl,
     pickEffort: pickEffort,
     modelSelection: modelSelection,

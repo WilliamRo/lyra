@@ -428,6 +428,183 @@ window.LyraGuestAdmin = (() => {
     b.type = 'button'; b.onclick = action;
     return b;
   }
+  function expiryPicker() {
+    const field = el('div', null, 'guest-expiry');
+    const label = el('span', 'Expires (optional)');
+    label.id = 'guest-expiry-label';
+    const trigger = button('', 'guest-date-trigger', show);
+    trigger.setAttribute('aria-haspopup', 'dialog');
+    trigger.setAttribute('aria-controls', 'guest-expiry-calendar');
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('aria-labelledby', label.id + ' guest-expiry-value');
+    const value = el('span', 'Select date');
+    value.id = 'guest-expiry-value';
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '16');
+    svg.setAttribute('height', '16');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', 'M4 5h16v15H4zM8 3v4m8-4v4M4 10h16');
+    svg.append(path);
+    trigger.append(svg, value);
+
+    const dialog = el('dialog', null, 'guest-date-dialog');
+    dialog.id = 'guest-expiry-calendar';
+    dialog.setAttribute('aria-label', 'Select invite expiry date');
+    const hint = el('p', 'Use the arrow keys to move between dates, month controls, and actions.', 'sr-only');
+    hint.id = 'guest-expiry-hint';
+    dialog.setAttribute('aria-describedby', hint.id);
+    const head = el('div', null, 'guest-date-head');
+    const month = el('span', null, 'tnum');
+    month.id = 'guest-expiry-month';
+    month.setAttribute('aria-live', 'polite');
+    const prev = button('\u2039', 'ghost guest-date-nav', () => moveMonth(-1));
+    const next = button('\u203A', 'ghost guest-date-nav', () => moveMonth(1));
+    prev.setAttribute('aria-label', 'Previous month');
+    next.setAttribute('aria-label', 'Next month');
+    head.append(prev, month, next);
+
+    const grid = el('div', null, 'guest-date-grid');
+    grid.setAttribute('role', 'grid');
+    grid.setAttribute('aria-labelledby', month.id);
+    const weekdays = el('div', null, 'guest-date-weekdays');
+    weekdays.setAttribute('role', 'row');
+    for (const name of ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']) {
+      const day = el('span', name.slice(0, 2));
+      day.setAttribute('role', 'columnheader');
+      day.setAttribute('aria-label', name);
+      weekdays.append(day);
+    }
+    const foot = el('div', null, 'guest-date-foot');
+    const clearValue = button('Clear', 'ghost', () => select(null));
+    const close = button('Close', 'ghost', () => dialog.close());
+    foot.append(clearValue, close);
+    dialog.append(hint, head, grid, foot);
+    field.append(label, trigger, dialog);
+
+    // UTC stores a calendar day. The form converts it to the administrator's local end of day.
+    const dateFormat = new Intl.DateTimeFormat('en-GB', { dateStyle: 'full', timeZone: 'UTC' });
+    const shortDate = new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeZone: 'UTC' });
+    const monthFormat = new Intl.DateTimeFormat('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+    const iso = date => date.toISOString().slice(0, 10);
+    const dayAt = (date, amount) => new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + amount));
+    let picked = null, cursor, view, today, firstVisible, lastVisible;
+    function select(date) {
+      picked = date;
+      value.textContent = date ? shortDate.format(date) : 'Select date';
+      trigger.classList.toggle('is-selected', !!date);
+      dialog.close();
+    }
+    function show() {
+      const now = new Date();
+      today = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+      cursor = picked || today;
+      view = cursor;
+      clearValue.disabled = !picked;
+      const focused = render();
+      trigger.focus({ preventScroll: true });
+      dialog.showModal();
+      trigger.setAttribute('aria-expanded', 'true');
+      focused.focus({ preventScroll: true });
+    }
+    dialog.addEventListener('close', () => {
+      trigger.setAttribute('aria-expanded', 'false');
+    });
+    function render() {
+      month.textContent = monthFormat.format(view);
+      const year = view.getUTCFullYear(), m = view.getUTCMonth();
+      const first = new Date(Date.UTC(year, m, 1));
+      firstVisible = dayAt(first, -first.getUTCDay());
+      lastVisible = dayAt(firstVisible, 41);
+      let date = firstVisible, focused;
+      grid.replaceChildren(weekdays);
+      for (let week = 0; week < 6; week++) {
+        const row = el('div', null, 'guest-date-week');
+        row.setAttribute('role', 'row');
+        for (let day = 0; day < 7; day++, date = dayAt(date, 1)) {
+          const cell = el('span');
+          const selected = picked?.getTime() === date.getTime();
+          cell.setAttribute('role', 'gridcell');
+          cell.setAttribute('aria-selected', String(selected));
+          const current = date;
+          const btn = button(String(date.getUTCDate()), 'guest-date-day', () => select(current));
+          btn.setAttribute('aria-label', dateFormat.format(date));
+          if (date.getTime() === today.getTime()) btn.setAttribute('aria-current', 'date');
+          if (date.getUTCMonth() !== m) btn.classList.add('is-outside');
+          btn.tabIndex = date.getTime() === cursor.getTime() ? 0 : -1;
+          if (btn.tabIndex === 0) focused = btn;
+          cell.append(btn);
+          row.append(cell);
+        }
+        grid.append(row);
+      }
+      return focused;
+    }
+    function moveMonth(amount) {
+      const year = view.getUTCFullYear(), m = view.getUTCMonth() + amount;
+      const last = new Date(Date.UTC(year, m + 1, 0)).getUTCDate();
+      cursor = new Date(Date.UTC(year, m, Math.min(cursor.getUTCDate(), last)));
+      view = cursor;
+      return render();
+    }
+    dialog.addEventListener('keydown', ev => {
+      if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      const target = ev.target;
+      const week = target.closest('.guest-date-week');
+      let control;
+      if (week) {
+        if (ev.key === 'ArrowUp' && week === weekdays.nextElementSibling) control = prev;
+        if (ev.key === 'ArrowDown' && week === grid.lastElementChild) control = clearValue.disabled ? close : clearValue;
+      } else {
+        const inHead = head.contains(target);
+        if ((ev.key === 'ArrowDown' && inHead) || (ev.key === 'ArrowUp' && foot.contains(target))) {
+          control = grid.querySelector('[tabindex="0"]');
+        } else if (ev.key === 'ArrowLeft') {
+          control = inHead ? prev : clearValue;
+        } else if (ev.key === 'ArrowRight') {
+          control = inHead ? next : close;
+        }
+      }
+      if (control && !control.disabled) {
+        ev.preventDefault();
+        control.focus();
+        return;
+      }
+      if (!week) return;
+      const offset = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7,
+        Home: -cursor.getUTCDay(), End: 6 - cursor.getUTCDay() }[ev.key];
+      if (offset !== undefined) {
+        ev.preventDefault();
+        cursor = dayAt(cursor, offset);
+        if (cursor < firstVisible || cursor > lastVisible) view = cursor;
+        render().focus();
+      } else if (ev.key === 'PageUp' || ev.key === 'PageDown') {
+        ev.preventDefault();
+        moveMonth((ev.key === 'PageUp' ? -1 : 1) * (ev.shiftKey ? 12 : 1)).focus();
+      }
+    });
+    return { field, trigger, expiry: () => picked ? new Date(iso(picked) + 'T23:59:59').getTime() / 1000 : null };
+  }
+
+  const avatarKeys = new WeakMap();
+  function syncAvatar(row, username) {
+    const id = Number(row.dataset.guestId);
+    const face = S.board?.guest_faces?.find(p => p.id === id);
+    const person = face || { id, handle: username, display_name: username, kind: 'guest' };
+    const key = JSON.stringify([person.display_name, person.handle, person.avatar]);
+    if (avatarKeys.get(row) === key) return;
+    if (avatarKeys.has(row)) row.firstElementChild.remove();
+    row.prepend(avatar(person, 'sm'));
+    avatarKeys.set(row, key);
+  }
+
+  function syncAvatars() {
+    for (const row of root().querySelectorAll('[data-guest-id]')) {
+      syncAvatar(row, row.querySelector('.grow strong').textContent);
+    }
+  }
+
   function section(title, lede) {
     const node = el('section', null, 'admin-section');
     node.append(el('h2', title, 'pane-title'));
@@ -499,15 +676,27 @@ window.LyraGuestAdmin = (() => {
     }
     const form = el('form'), fields = el('div', null, 'form-row guest-fields');
     const name = el('input'); name.maxLength = 160;
-    const expires = el('input'); expires.type = 'date';
-    fields.append(label('Label', name), label('Expires (optional)', expires));
+    const expires = expiryPicker();
+    name.setAttribute('aria-keyshortcuts', 'ArrowDown');
+    expires.trigger.setAttribute('aria-keyshortcuts', 'ArrowUp');
+    fields.append(label('Label', name), expires.field);
+    fields.addEventListener('keydown', ev => {
+      if (ev.isComposing || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      let target;
+      if (ev.target === name && ev.key === 'ArrowDown') target = expires.trigger;
+      if (ev.target === expires.trigger && ev.key === 'ArrowUp') target = name;
+      if (!target) return;
+      ev.preventDefault();
+      target.focus();
+    });
     const grant = assignments(projects, {}), submit = el('button', 'Create invite', 'primary');
     submit.type = 'submit'; form.append(fields, grant.field, submit);
     invite.append(form);
     form.onsubmit = ev => {
       ev.preventDefault();
       const body = { label: name.value, ...grant.value() };
-      if (expires.value) body.expires_at = new Date(expires.value + 'T23:59:59').getTime() / 1000;
+      const expiry = expires.expiry();
+      if (expiry !== null) body.expires_at = expiry;
       apply(submit, 'POST', '/invites', body, '', { label: name.value || 'guest' });
     };
     const pending = data.invites.filter(i => !i.redeemed_at && !i.guest_id && i.expires_at * 1000 > Date.now());
@@ -604,7 +793,8 @@ window.LyraGuestAdmin = (() => {
       const row = el('div', null, 'list-row' + (active ? '' : ' is-disabled')), details = el('div', null, 'grow');
       details.append(el('strong', g.username), el('div', accessSummary(g, projects), 'muted'));
       row.dataset.guestId = g.guest_id;
-      row.append(avatar({ display_name:g.username }, 'sm'), details, el('span', active ? 'Active' : 'Disabled', active ? 'pill ok' : 'pill'));
+      row.append(details, el('span', active ? 'Active' : 'Disabled', active ? 'pill ok' : 'pill'));
+      syncAvatar(row, g.username);
       if (!active) {
         if (g.disabled_at != null) details.append(el('div', disabledDate(g.disabled_at), 'muted'));
         const enable = button('Re-enable', 'ghost', () => apply(enable, 'POST', '/' + g.guest_id + '/enable', {},
@@ -746,5 +936,5 @@ window.LyraGuestAdmin = (() => {
     if (changedWhileLoading) refreshAccounts();
     if (issued) showCode(issued.reset ? accounts : invite);
   }
-  return { open, clear, refresh() { if (refreshAccounts) return refreshAccounts(); } };
+  return { open, clear, syncAvatars, refresh() { if (refreshAccounts) return refreshAccounts(); } };
 })();

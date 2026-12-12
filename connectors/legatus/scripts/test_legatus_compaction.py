@@ -8,6 +8,7 @@ from test_legatus_host import Isolated, fixture
 from legatuslib import config, host
 from legatuslib.connector import store, LyraError
 from legatuslib.events import NO_TEXT, STEP_END, Summary
+from legatuslib.jsonrpc import Connection
 from legatuslib.session import Session, INTRODUCTION_VERSION
 
 
@@ -276,12 +277,31 @@ class ProviderTests(Isolated, unittest.IsolatedAsyncioTestCase):
         await self.open(compact=[{"update": AGY_COMPACT_USAGE}])
         self.board.queue()
         await w.beat(False)
+        acks = list(self.board.acks)
+        dispatch = Connection._dispatch
         for phase in ("before", "after"):
             await w.adapter.close()
-            await self.open(phase=phase, steps=[{"update": AGY_NEXT_USAGE}])
-            self.assertIsNone(w.context_pct)
-            self.assertIsNone(w.compaction.last["after_pct"])
-            self.assertTrue(w.presence(True, False)["capabilities"]["compact"])
+            opened = asyncio.Event()
+            replayed = asyncio.Event()
+
+            async def dispatch_replay(conn, frame, frame_bytes=None):
+                is_replay = frame.get("params", {}).get("update") == AGY_COMPACT_USAGE
+                if is_replay and phase == "after":
+                    # Force delivery after the load has returned and restored compaction state.
+                    await opened.wait()
+                await dispatch(conn, frame, frame_bytes)
+                if is_replay:
+                    replayed.set()
+
+            with self.subTest(phase=phase), patch.object(Connection, "_dispatch", dispatch_replay):
+                await self.open(phase=phase, steps=[{"update": AGY_NEXT_USAGE}])
+                opened.set()
+                await asyncio.wait_for(replayed.wait(), 5)
+                await w.beat(False)
+                self.assertEqual(self.board.acks, acks)
+                self.assertIsNone(w.context_pct)
+                self.assertIsNone(w.compaction.last["after_pct"])
+                self.assertTrue(w.presence(True, False)["capabilities"]["compact"])
         await w.adapter.prompt("[after load]\nfixture")
         self.assertEqual(w.compaction.last["after_pct"], 2)
         w.cfg["compact"] = False

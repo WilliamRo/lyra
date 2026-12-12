@@ -24,6 +24,7 @@ from .mcp import JsonRpcError, OAuthError
 from .ci import MAX_BODY_BYTES as CI_MAX_BODY_BYTES
 from .security import token_hash
 from .guest_stream import GuestStream
+from . import guest_redact
 from .guests import guest_person
 from .progress import strip_owner_bullet_fields
 from .registry import AVATAR_HASHED_RE, ROLE_TIERS, can_read_all
@@ -75,6 +76,7 @@ def _parse_sse_cursor(raw_last, oldest, latest, *, enforce_cap=False):
   return last, reset_reason
 
 
+@guest_redact.guest_fragment
 def guest_comment_thread(thread):
   if thread is None:
     return None
@@ -89,6 +91,7 @@ def guest_comment_thread(thread):
   return data
 
 
+@guest_redact.guest_fragment
 def guest_message(message):
   # Delivery diagnostics and progress can contain operational details.
   fields = ('id', 'conversation_id', 'body', 'created_at', 'reply_to', 'attachments', 'mentions', 'reactions')
@@ -109,6 +112,7 @@ def guest_message(message):
   return data
 
 
+@guest_redact.guest_fragment
 def guest_pin(pin):
   msg = pin.get('message') or {}
   return {
@@ -416,6 +420,37 @@ def h_self_picture(ctx):
     ctx.app.check_self_avatar_fields(ctx.principal, ctx.body())
     raise ApiError(415, 'unsupported_media_type', 'expected an image body')
   return ctx.app.upload_avatar(ctx.principal['id'], ctx.read_bytes(ctx.settings.max_avatar_bytes, 'avatar_too_large'))
+
+
+def _avatar_target_handle(ctx, fields):
+  query = parse_qs(urlsplit(ctx.h.path).query, keep_blank_values=True)
+  handles = query.pop('target_handle', [])
+  if 'target_handle' in fields:
+    handles.append(fields.pop('target_handle'))
+  if query or len(handles) > 1:
+    raise ApiError(422, 'avatar_fields_only', 'only one target_handle is allowed')
+  if handles and not isinstance(handles[0], str):
+    raise ApiError(422, 'bad_handle', 'expected an agent handle')
+  return handles[0] if handles else None
+
+
+@route('PATCH', r'/api/v1/agent/avatar', AGENT)
+@route('DELETE', r'/api/v1/agent/avatar', AGENT)
+def h_agent_avatar(ctx):
+  fields = dict(ctx.body())
+  target = _avatar_target_handle(ctx, fields)
+  if ctx.h.command == 'DELETE' and fields:
+    raise ApiError(422, 'avatar_fields_only', 'reset takes only a target_handle')
+  if ctx.h.command == 'DELETE' or fields == {'image': None}:
+    return ctx.app.update_agent_avatar(ctx.principal, target, 'reset')
+  return ctx.app.update_agent_avatar(ctx.principal, target, 'preset', fields)
+
+
+@route('POST', r'/api/v1/agent/avatar', AGENT)
+def h_agent_picture(ctx):
+  target = _avatar_target_handle(ctx, {})
+  raw = ctx.read_bytes(ctx.settings.max_avatar_bytes, 'avatar_too_large')
+  return ctx.app.update_agent_avatar(ctx.principal, target, 'upload', raw)
 
 
 def board_view(ctx, compact=False):
@@ -967,6 +1002,95 @@ def h_ci_reporter_revoke(ctx, rid):
   return ctx.app.ci_reporter_revoke(ctx.principal, ctx.is_admin, int(rid))
 
 
+# --- Task #264: API spend. A seat posts its own usage rows; everything else is the Owner or an admitted Consul (EITHER
+# lets an agent bearer in, billing.py refuses every agent but a sitting Consul, and guests never reach EITHER routes).
+
+@route('POST', r'/api/v1/usage/turns', AGENT)
+def h_usage_turns(ctx):
+  return ctx.app.ingest_usage(ctx.principal, ctx.body(256 * 1024))
+
+
+@route('GET', r'/api/v1/billing/usage', EITHER)
+def h_billing_usage(ctx):
+  return ctx.app.billing_usage(ctx.principal, ctx.is_admin, ctx.query())
+
+
+@route('GET', r'/api/v1/billing/prices', EITHER)
+def h_billing_prices(ctx):
+  return ctx.app.billing_prices(ctx.principal, ctx.is_admin)
+
+
+@route('POST', r'/api/v1/billing/prices', EITHER)
+def h_billing_price_create(ctx):
+  ctx.h._json(201, ctx.app.billing_price_create(ctx.principal, ctx.is_admin, ctx.body()))
+  return None
+
+
+@route('POST', r'/api/v1/billing/prices/(\d+)/revoke', EITHER)
+def h_billing_price_revoke(ctx, oid):
+  return ctx.app.billing_price_revoke(ctx.principal, ctx.is_admin, int(oid))
+
+
+@route('GET', r'/api/v1/billing/reconciliations', EITHER)
+def h_billing_reconciliations(ctx):
+  q = ctx.query()
+  try:
+    pool_id = int(q['pool']) if q.get('pool') not in (None, '') else None
+  except ValueError:
+    raise ApiError(422, 'bad_query', 'pool must be an integer') from None
+  return ctx.app.billing_reconciliations(ctx.principal, ctx.is_admin, pool_id)
+
+
+@route('POST', r'/api/v1/billing/reconciliations', EITHER)
+def h_billing_reconcile(ctx):
+  out = ctx.app.billing_reconcile(ctx.principal, ctx.is_admin, ctx.body())
+  ctx.h._json(200 if out['replayed'] else 201, out)
+  return None
+
+
+@route('PATCH', r'/api/v1/billing/pools/(\d+)', EITHER)
+def h_billing_pool_cap(ctx, pool_id):
+  return ctx.app.billing_set_cap(ctx.principal, ctx.is_admin, int(pool_id), ctx.body())
+
+
+@route('GET', r'/api/v1/billing/pools/(\d+)', EITHER)
+def h_billing_pool(ctx, pool_id):
+  return ctx.app.billing_pool(ctx.principal, ctx.is_admin, int(pool_id))
+
+
+@route('POST', r'/api/v1/billing/pools/(\d+)/currency', EITHER)
+def h_billing_currency(ctx, pool_id):
+  ctx.h._json(201, ctx.app.billing_pool(ctx.principal, ctx.is_admin, int(pool_id), ctx.body() or {}))
+  return None
+
+
+@route('POST', r'/api/v1/billing/rates/(\d+)/revoke', EITHER)
+def h_billing_rate_revoke(ctx, oid):
+  return ctx.app.billing_price_revoke(ctx.principal, ctx.is_admin, int(oid), rate=True)
+
+
+@route('POST', r'/api/v1/billing/adjustments', EITHER)
+def h_billing_adjustment(ctx):
+  out = ctx.app.billing_adjust(ctx.principal, ctx.is_admin, ctx.body())
+  ctx.h._json(200 if out['replayed'] else 201, out)
+  return None
+
+
+@route('GET', r'/api/v1/billing/settings', EITHER)
+def h_billing_settings(ctx):
+  return ctx.app.billing_settings(ctx.principal, ctx.is_admin)
+
+
+@route('PUT', r'/api/v1/billing/settings', EITHER)
+def h_billing_settings_put(ctx):
+  return ctx.app.billing_settings(ctx.principal, ctx.is_admin, ctx.body())
+
+
+@route('GET', r'/api/v1/admin/connectors', ADMIN_API)
+def h_admin_connectors(ctx):
+  return ctx.app.connector_health()
+
+
 @route('GET', r'/api/v1/tasks/(\d+)/history', SHARED)
 def h_task_history(ctx, tid):
   return (ctx.app.guest_task_history(ctx.principal, int(tid)) if ctx.is_guest
@@ -977,6 +1101,14 @@ def h_task_history(ctx, tid):
 def h_task_timeline(ctx, tid):
   return (ctx.app.guest_task_timeline(ctx.principal, int(tid)) if ctx.is_guest
           else ctx.app.task_timeline(int(tid), viewer=ctx.principal, include_all=ctx.can_read_all))
+
+
+@route('POST', r'/api/v1/tasks/(\d+)/gantt-corrections', EITHER)
+def h_correct_gantt(ctx, tid):
+  from .gantt_corrections import correct_gantt
+
+  out = correct_gantt(ctx.app, ctx.principal, ctx.is_admin, int(tid), ctx.body(object_status=422))
+  ctx.h._json(200 if out['idempotent'] else 201, out, ctx.cookie_out)
 
 
 @route('POST', r'/api/v1/tasks/(\d+)/history', EITHER)
@@ -1130,6 +1262,16 @@ def h_conv_pin_del(ctx, cid, mid):
   return ctx.app.unpin_message(ctx.principal, int(cid), int(mid))
 
 
+@route('GET', r'/api/v1/guest-redaction', EITHER)
+def h_guest_terms(ctx):
+  return guest_redact.terms(ctx.app, ctx.principal)
+
+
+@route('PUT', r'/api/v1/guest-redaction', EITHER)
+def h_guest_terms_put(ctx):
+  return guest_redact.terms(ctx.app, ctx.principal, ctx.body())
+
+
 @route('GET', r'/api/v1/hooks', EITHER)
 def h_hooks(ctx):
   return ctx.app.hooks_list(ctx.principal)
@@ -1261,8 +1403,11 @@ def h_msg_loc(ctx, mid):
 
 @route('GET', r'/api/v1/attachments/limits', SHARED)
 def h_attachment_limits(ctx):
-  return {'max_file_attachment_bytes': ctx.settings.max_file_attachment_bytes,
-          'max_attachment_bytes': ctx.settings.max_attachment_bytes}
+  limits = {'max_file_attachment_bytes': ctx.settings.max_file_attachment_bytes,
+            'max_attachment_bytes': ctx.settings.max_attachment_bytes}
+  if ctx.principal['kind'] == 'agent':
+    limits['max_avatar_bytes'] = ctx.settings.max_avatar_bytes
+  return limits
 
 
 @route('POST', r'/api/v1/attachments', SHARED)
@@ -1291,6 +1436,8 @@ def h_image(ctx, aid):
     return {'available': True}
   name = thumbnail_filename(row['filename']) if is_thumb else row['filename']
   mime = 'image/webp' if is_thumb else row['mime_type']
+  if ctx.is_guest:
+    name = guest_redact.for_viewer(ctx.app.db, ctx.principal).text(name)
   fallback = name.encode('ascii', 'replace').decode('ascii')
   disposition = f'inline; filename="{fallback}"; filename*=UTF-8\'\'{quote(name)}'
   if not is_thumb and row['mime_type'] in FILE_TYPES.values():
@@ -1412,8 +1559,8 @@ def h_agent_me(ctx):
     'SELECT id, reporter_principal_id, account_key, usage FROM pools WHERE id=?',
     (p['pool_id'],),
   ) if p['pool_id'] is not None else None
-  from .registry import is_local_pool_row
-  pool_kind = ('local' if is_local_pool_row(pool_row) else 'cloud') if pool_row else None
+  from .registry import pool_kind_of
+  pool_kind = pool_kind_of(pool_row)
   return {'principal': {'id': p['id'], 'handle': p['handle'], 'display_name': p['display_name'],
                         'address': p['address'], 'role': p['role'], 'pool_id': p['pool_id'],
                         'pool_kind': pool_kind,
@@ -1596,7 +1743,7 @@ class Ctx:
     self._body_read = True
     return raw
 
-  def body(self, limit=None):
+  def body(self, limit=None, *, object_status=400):
     if self._body is not None:
       return self._body
     raw = self.read_bytes(limit or self.settings.max_body_bytes, 'body_too_large')
@@ -1608,7 +1755,7 @@ class Ctx:
     except (UnicodeDecodeError, ValueError):
       raise ApiError(400, 'bad_json', 'request body must be JSON') from None
     if not isinstance(data, dict):
-      raise ApiError(400, 'bad_json', 'request body must be a JSON object')
+      raise ApiError(object_status, 'bad_json', 'request body must be a JSON object')
     self._body = data
     return data
 
@@ -1984,10 +2131,14 @@ class Handler(BaseHTTPRequestHandler):
           ctx.authenticate(auth, method, touch=not passive)
         # Keep the grant check and the JSON read in one snapshot. Image reads lock inside read_attachment.
         guard = ctx.app.db.lock if ctx.is_guest and method == 'GET' and fn not in (h_image, h_avatar) else nullcontext()
-        with guard:
+        guest = ctx.is_guest or fn in (h_guest_login, h_guest_signup, h_guest_reset)
+        with guard, guest_redact.projection(ctx.app.db) if guest else nullcontext() as mask:
           out = fn(ctx, *hit.groups())
           if ctx.is_guest and isinstance(out, dict) and 'message' in out:
             out['message'] = guest_message(out['message'])
+          # Final copy after shaping, including compact snapshots, write echoes and nested card replies.
+          if mask is not None:
+            out = mask.project(out)
         if out is not None:
           if ctx.revalidate and not ctx.is_guest:
             self._revalidated_json(out, ctx.cookie_out)
@@ -2001,7 +2152,10 @@ class Handler(BaseHTTPRequestHandler):
     except OAuthError as exc:
       return self._json(exc.status, exc.body(), ctx.cookie_out, extra=exc.headers)
     except ApiError as exc:
-      return self._json(exc.status, exc.body(), ctx.cookie_out)
+      error = exc.body()
+      if ctx.is_guest:
+        error = guest_redact.GuestRedactor(ctx.app.db).project(error)
+      return self._json(exc.status, error, ctx.cookie_out)
     except (BrokenPipeError, ConnectionResetError):
       return None
     except Exception:  # noqa: BLE001

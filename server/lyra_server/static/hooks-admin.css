@@ -16,6 +16,12 @@
 .hooks-rule { justify-content: space-between; padding-block: .55rem; border-bottom: 1px solid var(--line); }
 .hooks-rule div, .hooks-result { min-width: 0; overflow-wrap: anywhere; }
 .hooks-rule small { display: block; color: var(--muted); }
-.hooks-actions { flex-wrap: wrap; }
+.hooks-body:has(.hooks-actions) { padding-bottom: 0; }
+.hooks-actions {
+  flex-wrap: wrap; position: sticky; bottom: 0; z-index: 1; background: var(--card);
+  border-top: 1px solid var(--line); margin-inline: -1rem;
+  padding: .65rem 1rem calc(.65rem + env(safe-area-inset-bottom));
+}
+.hooks-body form :is(input, textarea, select, .error) { scroll-margin-bottom: calc(5rem + env(safe-area-inset-bottom)); }
 .hooks-dialog :is(button, input:not([type=checkbox]), select), .hooks-dialog summary { min-height: 2.75rem; }
 .hooks-dialog summary { cursor: pointer; font-weight: 600; }

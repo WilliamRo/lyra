@@ -1,5 +1,5 @@
 # =============================================================================
-# mcp_tools.py: 40-tool schema registry & isolated dispatch for /mcp (Task #237; attachments Task #253).
+# mcp_tools.py: Tool schema registry and isolated dispatch for /mcp.
 # =============================================================================
 
 import base64
@@ -9,10 +9,11 @@ import math
 import re
 
 from .attachments import FILE_TYPES, file_extension
+from .db import loads
 from .diary import DIARY_ENTRY_MAX, DIARY_MAX_TAGS
 from .events import ApiError
 from .questions import Q_MAX, _clip, card_specs, parse_question_spec
-from .registry import is_local_pool_row
+from .registry import AVATAR_TYPES, pool_kind_of
 
 
 FORBIDDEN_TOOL_ARGS = frozenset({
@@ -747,7 +748,27 @@ MCP_TOOLS = (
     },
   },
 
-  # --- Identity, Roster & Task Execution (5) -------------------------------
+  # --- Identity, Roster & Task Execution (6) -------------------------------
+  {
+    'name': 'update_avatar',
+    'description': (
+      'Edit your avatar. Give icon and/or color to replace the picture, data_base64 and mime to upload '
+      'PNG/JPEG/WebP (512 KiB by default), or reset=true for initials. Only a current Consul can set '
+      'target_handle to another admitted agent. Ten avatar uploads per actor per hour.'
+    ),
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'target_handle': {'type': 'string', 'minLength': 1},
+        'icon': {'type': 'string', 'minLength': 1},
+        'color': {'type': 'string', 'minLength': 1},
+        'data_base64': {'type': 'string', 'minLength': 1},
+        'mime': {'type': 'string', 'enum': list(AVATAR_TYPES)},
+        'reset': {'type': 'boolean', 'enum': [True]},
+      },
+      'additionalProperties': False,
+    },
+  },
   {
     'name': 'get_me',
     'description': 'Return sanitized identity, presence, effective role tier, charters, and role policies for this seat.',
@@ -859,9 +880,10 @@ def _task_refs(app, tasks):
 
 
 def _timeline_refs(app, res):
-  """Chats a task timeline draws on: its task chat (Gantt), origin, entry sources and attachments."""
+  """Chats used for a task timeline, including correction evidence visible to this reader."""
   cids = [(res.get('task') or {}).get('conversation_id'), (res.get('origin') or {}).get('conversation_id')]
-  att_ids, src_mids = [], []
+  att_ids = []
+  src_mids = [r.get('evidence_message_id') for r in (res.get('gantt') or {}).get('corrections') or ()]
   for e in res.get('entries') or ():
     cids.append(e.get('source_conversation_id'))
     src_mids.append(e.get('source_message_id'))
@@ -959,6 +981,13 @@ def _h_read_attachment(app, principal, args):
   return 200, {}, _tool_ok_blocks(meta, [])
 
 
+def _charge_mcp_upload(app, principal):
+  wait = app._mcp_upload_rl.retry_after([principal['id']])
+  if wait:
+    raise ApiError(429, 'rate_limited', f'too many uploads; retry in {wait}s')
+  app._mcp_upload_rl.fail([principal['id']])
+
+
 def _h_upload_attachment(app, principal, args):
   _check_allowed_args('upload_attachment', args, frozenset({'filename', 'data_base64', 'text', 'conversation_id'}))
   filename = _req_str(args, 'filename')
@@ -986,10 +1015,7 @@ def _h_upload_attachment(app, principal, args):
       raise JsonRpcError(200, -32602, 'text must be valid Unicode') from None
   if len(data) > limit:
     raise ApiError(413, 'attachment_too_large', f'attachment exceeds the {limit} byte limit for uploads over MCP')
-  wait = app._mcp_upload_rl.retry_after([principal['id']])
-  if wait:
-    raise ApiError(429, 'rate_limited', f'too many uploads; retry in {wait}s')
-  app._mcp_upload_rl.fail([principal['id']])
+  _charge_mcp_upload(app, principal)
   # Files are typed by extension (.bundle, .patch, .txt); anything else must be an image, judged by its magic bytes.
   declared = FILE_TYPES.get(file_extension(filename))
   view = app.upload_attachment(principal, data, filename=filename, conversation_id=cid, declared_type=declared)
@@ -1431,7 +1457,34 @@ def _h_withdraw_question_card(app, principal, args):
   return 200, {}, _tool_ok(app.withdraw_question(principal, mid, 0 if card_index is None else card_index))
 
 
-# --- Identity, Roster & Task Execution (5) ---------------------------------
+# --- Identity, Roster & Task Execution (6) ---------------------------------
+
+
+def _h_update_avatar(app, principal, args):
+  _check_allowed_args('update_avatar', args, {'target_handle', 'icon', 'color', 'reset', 'data_base64', 'mime'})
+  target = _req_str(args, 'target_handle') if 'target_handle' in args else None
+  fields = set(args) - {'target_handle'}
+  if fields == {'reset'} and args['reset'] is True:
+    result = app.update_agent_avatar(principal, target, 'reset')
+  elif fields and fields <= {'icon', 'color'}:
+    preset = {key: _req_str(args, key) for key in fields}
+    result = app.update_agent_avatar(principal, target, 'preset', preset)
+  elif fields == {'data_base64', 'mime'}:
+    encoded = _req_str(args, 'data_base64')
+    mime = _req_str(args, 'mime')
+    # Count padding too: the last base64 quartet may represent one, two or three bytes.
+    padding = 2 if encoded.endswith('==') else int(encoded.endswith('='))
+    if len(encoded) // 4 * 3 - padding > app.settings.max_avatar_bytes:
+      raise ApiError(413, 'avatar_too_large', 'avatar exceeds the upload limit')
+    try:
+      data = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+      raise JsonRpcError(200, -32602, 'data_base64 is not valid base64') from None
+    _charge_mcp_upload(app, principal)
+    result = app.update_agent_avatar(principal, target, 'upload', data, mime=mime)
+  else:
+    raise JsonRpcError(200, -32602, 'supply only icon/color, data_base64 with mime, or reset=true')
+  return 200, {}, _tool_ok(result)
 
 
 def _h_get_me(app, principal, args):
@@ -1440,7 +1493,7 @@ def _h_get_me(app, principal, args):
     'SELECT id, account_key, usage FROM pools WHERE id=?',
     (principal['pool_id'],),
   ) if principal['pool_id'] is not None else None
-  pool_kind = ('local' if is_local_pool_row(pool_row) else 'cloud') if pool_row else None
+  pool_kind = pool_kind_of(pool_row)
   pres_full = app.presence_view(principal['id'])
   pres = {k: pres_full[k] for k in _ME_PRESENCE_KEYS if k in pres_full}
   return 200, {}, _tool_ok({
@@ -1448,6 +1501,7 @@ def _h_get_me(app, principal, args):
       'id': principal['id'],
       'handle': principal['handle'],
       'display_name': principal['display_name'],
+      'avatar': loads(principal['avatar']),
       'kind': principal['kind'],
       'address': principal['address'],
       'role': principal['role'],
@@ -1561,6 +1615,7 @@ _HANDLERS = {
   'ask_owner': _h_ask_owner,
   'withdraw_question_card': _h_withdraw_question_card,
   'get_me': _h_get_me,
+  'update_avatar': _h_update_avatar,
   'list_teammates': _h_list_teammates,
   'get_task_timeline': _h_get_task_timeline,
   'add_task_event': _h_add_task_event,

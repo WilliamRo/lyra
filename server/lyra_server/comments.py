@@ -2,6 +2,7 @@
 
 from .db import loads
 from .events import ApiError
+from .guest_redact import reject_secrets
 from .guests import human_dm_peer_status
 from .messaging import _extract_mentions
 
@@ -324,6 +325,7 @@ class CommentsMixin:
 
   def create_comment_thread(self, actor, parent_mid, data):
     quote_text = _clean_quote(data.get('quote_text'))
+    reject_secrets(quote_text)
     anchor_kind = _clean_anchor_kind(data.get('anchor_kind'))
     body = str(data.get('body') or '')
     attachment_ids = self.validate_attachment_ids(data.get('attachment_ids'))

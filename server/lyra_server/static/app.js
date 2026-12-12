@@ -412,7 +412,7 @@ function initPinsUI() {
     onUnpin: (mid) => { if (S.conv && S.conv.id != null) setMessagePinned(S.conv.id, mid, false); },
     onBarArrow: (dir) => {
       if (dir < 0) {
-        const target = $('task-strip').getClientRects().length ? $('task-strip') : $('conv-header').querySelector('#chat-notify-toggle');
+        const target = $('task-strip').getClientRects().length ? $('task-strip') : $('conv-header').querySelector('.hdr-ctl button');
         if (target) { target.focus(); return true; }
         return false;
       }
@@ -1522,9 +1522,8 @@ async function openGuestAdmin() {
       const p = personById(g.guest_id) || {
         id: g.guest_id,
         handle: g.username,
-        display_name: S.board?.guest_faces?.find((x) => x.id === g.guest_id)?.display_name || g.username,
+        display_name: g.username,
         kind: 'guest',
-        avatar: S.board?.guest_faces?.find((x) => x.id === g.guest_id)?.avatar || null,
         shared: [],
       };
       openWithHuman(p);
@@ -1629,7 +1628,10 @@ function renderTabs() {
   });
   syncChatsTabPopup();
   document.querySelectorAll('.pane').forEach((p) => p.classList.toggle('active', p.dataset.pane === tab));
-  $('pane-chats').querySelector('.chats').dataset.view = S.view.mobileChatView === 'thread' && S.conv ? 'thread' : 'list';
+  chatsGrid.dataset.view = S.view.mobileChatView === 'thread' && S.conv ? 'thread' : 'list';
+  if (tab === 'chats' && chatsGrid.dataset.view === 'thread' && !mqWide.matches && matchMedia('(any-pointer: coarse)').matches) {
+    MOD.lazy?.load('chat-swipe').then(() => window.LyraChatSwipe.install()).catch(() => {});
+  }
   applySidebar();
   $('projects').dataset.view = S.view.projectView === 'detail' && activeProject() ? 'detail' : 'list';
   if (tab === 'senate') {
@@ -1917,6 +1919,7 @@ function commitBoard(board, seq, questionSeq, dismissedBeforeRead) {
   if (dismissedBeforeRead) reconcileQuotaDismissals(board, dismissedBeforeRead);
   favorites.snapshot(board.favorites);
   if (MOD.av && MOD.av.setRoleBadges) MOD.av.setRoleBadges(board.role_badges);
+  window.LyraGuestAdmin?.syncAvatars();
   if (typeof renderMembers === 'function') renderMembers();
   if (projectsChanged && S.conv && S.msgsConvId === S.conv.id
       && S.msgs.some(m => m.body && (/(?:projects?|\u9879\u76ee)[^\S\r\n\v\f\u2028\u2029]*#/i.test(m.body)))) {
@@ -2020,6 +2023,7 @@ async function loadBoardSlice(kind = 'activity', passive = true) {
       if ('current_work' in patch) a.current_work = patch.current_work;
       if (sliceKind === 'presence') {
         if ('pool' in patch) a.pool = patch.pool;
+        if ('legatus' in patch) a.legatus = patch.legatus;
         if ('presence' in patch) a.presence = hydratePresence(patch.presence, data.model_catalogs);
       } else if (patch.presence) {
         a.presence = { ...(a.presence || {}), ...patch.presence };
@@ -3046,12 +3050,12 @@ function repaintGroupSettings() {
   }
 }
 
-function updateGroupSetting(c) {
+function updateGroupSetting(c, mode) {
   const saved = store ? store.view.load() : S.view;
   const overrides = { ...saved.groupNotificationOverrides };
   let mentions = saved.groupMentionsOnly;
   if (c) {
-    const mentionsOnly = !B.groupMentionsOnly(c, saved);
+    const mentionsOnly = mode ?? !B.groupMentionsOnly(c, saved);
     if (mentionsOnly === mentions) delete overrides[c.id];
     else overrides[c.id] = mentionsOnly ? 'mentions' : 'all';
   } else mentions = !mentions;
@@ -3091,12 +3095,25 @@ function notificationTrack() {
     h('span', { class: 'mode-bell' }, icon('bell', 14)));
 }
 
-// Reuse the mounted switch and enhanced select so a live snapshot preserves focus and an open listbox.
 function chatSettings(c, group, existing, { full = false } = {}) {
-  const box = existing || h('div', { class: 'hdr-ctl', role: 'group', 'aria-label': 'Chat settings' });
-  let toggle = box.querySelector('#chat-notify-toggle');
+  const box = existing || h('div', { class: 'hdr-ctl' });
+  if (!isGuest()) {
+    const label = c.kind === 'task' ? 'Edit task' : 'Edit project';
+    if (!existing) box.append(h('button', { type: 'button', class: 'icon-btn chat-edit',
+      'aria-label': label, 'data-tip': label, 'data-focus': (full ? 'drawer-edit-' : 'chat-edit-') + c.id,
+      onclick: ev => {
+        ev.stopPropagation();
+        const { project, task } = B.groupContext(c, S.board.projects);
+        if (!project || (c.kind === 'task' && !task)) return;
+        ev.currentTarget.focus({preventScroll:true});
+        if (task) openTaskDialog(project, task); else openProjectDialog(project);
+      } }, icon('edit', 16)));
+    box.firstChild.disabled = !group.project || (c.kind === 'task' && !group.task);
+    return box;
+  }
+  let toggle = box.querySelector('button');
   if (!toggle) {
-    toggle = h('button', { type: 'button', id: 'chat-notify-toggle', role: 'switch',
+    toggle = h('button', { type: 'button', id: full ? 'drawer-notify-toggle' : 'chat-notify-toggle', role: 'switch',
       onclick: () => updateGroupSetting(c) }, notificationTrack());
     box.append(h('label', { class: 'hdr-field', for: toggle.id }, h('span', { class: 'hdr-cap', text: 'Notification' }), toggle));
   }
@@ -3104,19 +3121,6 @@ function chatSettings(c, group, existing, { full = false } = {}) {
   toggle.setAttribute('aria-checked', String(!B.groupMentionsOnly(c, S.view)));
   toggle.dataset.tip = notificationLabel(c);
   toggle.setAttribute('aria-label', toggle.dataset.tip);
-  const task = !isGuest() && group.task;
-  let status = box.querySelector('select');
-  if (task) {
-    if (!status) {
-      status = taskStatusSelect(group.project, task, { id: 'chat-task-status', 'data-focus': (full ? 'sheet-task-status-' : 'chat-task-status-') + task.id, 'data-size': 'compact' });
-      box.append(h('label', { class: 'hdr-field', for: status.id }, h('span', { class: 'hdr-cap', text: 'Status' }), status));
-    }
-    const name = 'Status of ' + task.title;
-    if (status.getAttribute('aria-label') !== name) status.setAttribute('aria-label', name);
-    if (status.value !== task.status) status.value = task.status;
-    status.closest('.hdr-field').dataset.status = taskStatusCls(task.status);
-    status.onchange = () => changeTaskStatus(group.project, task, status);
-  } else status?.closest('.hdr-field').remove();
   return box;
 }
 
@@ -3461,13 +3465,13 @@ function workText(a) {
 }
 
 function goToWork(w) {
-  if (w.kind === 'task' && w.task) jumpToTask(w.project && w.project.id, w.task.id);
+  if (w.kind === 'task' && w.task) openGroupChat(w.conversation_id, () => jumpToTask(w.project && w.project.id, w.task.id));
   else if (w.kind === 'project') openGroupChat(w.conversation_id);
   else jumpToMessage(w.message_id, { convId: w.conversation_id });
 }
 
 function workHint(w) {
-  return w.kind === 'task' && w.task ? 'Open this task in Projects' : w.kind === 'project' ? 'Open the project chat'
+  return w.kind === 'task' && w.task ? 'Open the task chat' : w.kind === 'project' ? 'Open the project chat'
     : `Open message #${w.message_id}`;
 }
 
@@ -4164,7 +4168,7 @@ function agentRow(a) {
   const conv = convWithAgent(a.id);
   const extras = [];
   const work = workText(a);
-  const model = st.model ? st.model + (st.effort ? ` (${st.effort})` : '') : '';
+  const model = (B.findModel(B.modelCatalog(a), st.model)?.label || st.model || '') + (st.model && st.effort ? ` (${st.effort})` : '');
   if (a.waiting) extras.push(`${a.waiting} waiting`);
   if (a.unconfirmed) extras.push(`${a.unconfirmed} unconfirmed`);
   const unread = B.ownerUnread(conv, S.view);
@@ -4182,10 +4186,14 @@ function agentRow(a) {
   // Task #22: the expand button lies under the row (it takes every click, middle-click and context menu);
   // the visible face sits on top and lets clicks through, except the work label, which is its own link.
   const role = roleName(a);
+  // Task #272: one fact per line, empty lines left out (a.legatus reaches only the Owner).
+  const tip = [[`@${a.handle}`, role, ctx && `ctx ${Math.round(st.context_pct)}%`].filter(Boolean).join(' · '),
+    model && model + (B.modelPending(a) ? ' · switching' : ''), a.legatus && 'Legatus: ' + (a.legatus.pill || a.legatus.text),
+    admitted && 'Middle-click to chat'].filter(Boolean).join('\n');
   const main = h('button', { type: 'button', class: 'agent-main', 'aria-expanded': String(expanded),
     'aria-controls': detailsId, 'data-focus': admitted ? 'agent-' + a.id : null,
     'aria-label': `${a.display_name}${role ? ', ' + role : ''}, details`,
-    'data-tip': admitted ? 'Click for details · Middle-click to chat' : 'Click for details',
+    'data-tip': tip, 'data-tip-full': '',
     onclick: () => {
       toggleIn(S.view.expandedAgentIds, a.id);
       if (admitted) {
@@ -4200,7 +4208,9 @@ function agentRow(a) {
     h('span', { class: 'agent-chev', 'aria-hidden': 'true' }, icon('chevron', 14)));
   // The work label opens the work; its secondary gestures match the row's: the context menu (right-click,
   // Shift+F10, the menu key) and middle-click to chat (Sama's review).
-  const workBtn = work ? h('button', { type: 'button', class: 'agent-work', 'data-tip': `${work}: ${workHint(a.current_work)}`,
+  const cw = a.current_work;
+  const workBtn = work ? h('button', { type: 'button', class: 'agent-work', 'data-tip-full': '',
+    'data-tip': `${work}\n${cw.task ? 'Click: task chat · Middle-click: DM' : workHint(cw)}`,
     onclick: () => goToWork(a.current_work),
     oncontextmenu: admitted ? (ev) => openAgentMenu(ev, a) : null,
     onkeydown: admitted ? (ev) => { if (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10')) openAgentMenu(ev, a); } : null },
@@ -4218,6 +4228,7 @@ function agentRow(a) {
           'aria-label': 'Model change pending' }, h('span', { class: 'model-pending-dot', 'aria-hidden': 'true' })) : null),
       h('span', { class: 'agent-line2' },
         a.hold ? h('span', { class: 'pill hold', 'data-tip': `Held${a.hold.reason ? ': ' + a.hold.reason : ''}`, text: 'held' }) : null,
+        a.legatus?.card && h('span', { class: 'pill bad', 'data-tip': a.legatus.tip, text: 'Update Legatus' }),
         statusPill(a),
         workBtn,
         extras.length ? h('span', { class: 'agent-extra', 'data-tip': extras.join(', '), text: extras.join(', ') }) : null)));
@@ -4284,10 +4295,14 @@ function agentDetails(a, id) {
       ]);
     }
   }
-  if (!mcp) add('Pool', a.pool
+  if (a.spend) add('Billing', h('button', { type: 'button', class: 'work-link', 'data-act': 'spend', 'data-focus': 'spend-' + a.id, text: a.spend.text,
+    onclick: (ev) => openSpend({ pool: pl?.id, agent: a.id }, ev.currentTarget) }));
+  else if (!mcp) add('Pool', a.pool
     ? (pl && isLocalPool(pl) ? `${poolDisplayName(pl)} (Local · Unlimited)`
       : `${pl ? poolDisplayName(pl) : a.pool.label}${a.pool.is_reporter ? ' (usage reporter)' : ''}`)
     : 'Not in a pool');
+  const lg = a.legatus;
+  if (lg) add('Legatus', [lg.text, lg.pill && ' ', lg.pill && h('span', { class: 'pill ' + lg.tone, 'data-tip': lg.tip, text: lg.pill })]);
 
   const links = h('div', { class: 'agent-links' },
     mcp ? null : h('button', { type: 'button', class: 'work-link', 'data-act': 'work-inspector', 'data-tip': 'Inspect live work and waiting queue',
@@ -5190,6 +5205,24 @@ function quotaBars(pool) {
   return h('span', { class: 'quota-bars' + (grouped ? ' is-grouped' : '') }, children);
 }
 
+// Task #264: the server formats the Owner's spend labels; the Spend Sheet loads with the Senate bundle.
+const openSpend = (q, el) => isGuest() ? Promise.resolve() : ensureSenate().then(() => window.LyraSpend.open(q, el), () => toast('Could not load spend details', 'bad'));
+function spendNode(pool) {
+  const s = pool.spend || {}, m = pool.month;
+  let cap = null;
+  if (m && m.cap_nanos) {
+    const cls = m.over_cap ? 'bad' : m.warning ? 'warn' : 'ok';
+    const text = quotaText(`Month ${m.amount_text} of ${m.cap_text} cap`, m.resets_at) + ' · a soft cap, nothing is held';
+    const fill = h('span', { class: 'fill ' + cls });
+    fill.style.width = pct(m.used_pct) + '%';
+    cap = h('span', { class: 'qbar cap-bar' + (cls === 'bad' ? ' is-low' : ''), 'data-tip': text },
+      h('span', { class: 'qbar-label', text: 'Cap' }), h('span', { class: 'track', role: 'img', 'aria-label': text }, fill),
+      h('span', { class: 'qbar-val tnum', text: Math.round(m.used_pct) + '%' }));
+  }
+  return h('span', { class: 'spend tnum' }, s.text, s.chip ? h('span', { class: 'rail-sub', text: s.chip }) : null,
+    s.warning ? h('span', { class: 'spend-warn', text: s.warning }) : null, cap);
+}
+
 const RUNTIME_LABELS = {
   antigravity: 'Antigravity CLI',
   codex: 'Codex CLI',
@@ -5231,27 +5264,28 @@ function poolGroup(pool, agents) {
     return v;
   };
   const runtimeSummary = poolRuntimeSummary(agents);
+  const api = pool.pool_kind === 'api';
   const runtimeSub = local ? distinct(localModelText(li) || runtimeSummary) : null;
   const plan = local ? null : distinct(pool.subscription);
   const low = !local && B.quotaLowInfo(pool)?.remaining < 10;
   const localSummary = local ? localRailSummary(li) : null;
   const tipParts = local
     ? [displayName, 'Local · Unlimited', localModelText(li), li.engine, localHardwareText(li), localSpeedText(li)]
-    : [displayName, runtimeSummary, pool.subscription].concat(low ? ['Quota low'] : []);
+    : [displayName, runtimeSummary, pool.subscription, api && pool.spend?.text, api && pool.spend?.warning].concat(low ? ['Quota low'] : []);
   const card = h('button', { type: 'button', class: 'rail-card pool-card' + (low ? ' is-low' : '') + (local ? ' is-local' : ''),
-    'aria-expanded': String(expanded), 'aria-controls': detailsId,
+    'aria-expanded': !api && String(expanded), 'aria-controls': !api && detailsId, 'aria-haspopup': api && 'dialog',
     'data-pool-id': pool.id, 'data-focus': 'pool-' + pool.id, 'data-tip': tipParts.filter(Boolean)
       .filter((v, i, arr) => arr.findIndex((x) => norm(x) === norm(v)) === i).join(', '),
-    onclick: () => { toggleIn(S.view.expandedPoolIds, pool.id); renderAgents(); } },
+    onclick: (ev) => api ? openSpend({ pool: pool.id }, ev.currentTarget) : (toggleIn(S.view.expandedPoolIds, pool.id), renderAgents()) },
     h('span', { class: 'rail-title' }, rosterGrip(), h('span', { class: 'rail-name', text: displayName }),
-      railChev(expanded)),
+      railChev(expanded && !api)),
     runtimeSub ? h('span', { class: 'rail-sub', text: runtimeSub }) : null,
     local ? h('span', { class: 'pill ok local-badge', text: 'Local · Unlimited' })
       : (plan ? h('span', { class: 'pill info', text: plan }) : null),
     local ? (localSummary ? h('span', { class: 'rail-sub local-summary tnum', text: localSummary }) : null)
-      : quotaBars(pool));
+      : api ? spendNode(pool) : quotaBars(pool));
   let details = null;
-  if (expanded) {
+  if (expanded && !api) {
     details = h('div', { class: 'rail-details', id: detailsId });
     if (local) {
       const vramBar = localVramBar(li);
@@ -6124,7 +6158,7 @@ function switchPhoneAvatar(view) {
   }
   AV.mobileView = view;
   syncAvatarLayout();
-  $('avatar-form').scrollTop = 0;
+  $('avatar-dialog').scrollTop = 0;
   focusPhoneAvatar(view === 'account');
 }
 
@@ -6712,7 +6746,7 @@ convPanel.addEventListener('keydown', ev => {
   if (ev.target.closest('.conv-kids-foot')) Object.assign(keys, { ArrowLeft: -1, ArrowRight: 1 });
   stepBoardControl(ev, convPanel, '.conv-seg .seg-btn[tabindex="0"], .conv-group-toggle, .conv-main, .conv-kids-foot button, #conv-resizer', keys);
   if (ev.target.id === 'conv-resizer' && ev.key === 'ArrowDown' && !ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
-    const next = $('conv-header').querySelector('#chat-notify-toggle, .conv-work-btn, .conv-mem-btn') || $('conv-header').querySelector('.conv-search-btn');
+    const next = $('conv-header').querySelector('.hdr-ctl button, .conv-work-btn, .conv-mem-btn') || $('conv-header').querySelector('.conv-search-btn');
     if (next) { ev.preventDefault(); next.focus(); }
   }
 });
@@ -6724,7 +6758,7 @@ $('conv-header').addEventListener('keydown', ev => {
     return;
   }
   if ($('conv-header').querySelector('.hdr-ctl, .conv-work-btn, .conv-mem-btn')) {
-    if (ev.target.id === 'chat-notify-toggle' && ev.key === 'ArrowDown' && !ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
+    if (ev.target.closest('.hdr-ctl') && ev.key === 'ArrowDown' && !ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
       ev.preventDefault();
       if ($('task-strip').getClientRects().length) $('task-strip').focus();
       else if (threadRows().length) focusRow(threadRows()[0]); else focusComposer();
@@ -6829,11 +6863,23 @@ function typingAgentsForConv(c) {
       }
     }
   }
-  if (!namesById.size) return null;
-  const names = Array.from(namesById.values()).filter(Boolean);
-  const tip = names.length === 1 ? `${names[0]} is replying`
-    : names.length > 1 ? `${names.length} replying: ${names.join(', ')}` : 'Replying…';
-  return { active: true, names, tip };
+  if (namesById.size) {
+    const names = Array.from(namesById.values()).filter(Boolean);
+    const tip = names.length === 1 ? `${names[0]} is replying`
+      : names.length > 1 ? `${names.length} replying: ${names.join(', ')}` : 'Replying…';
+    return { active: true, names, tip };
+  }
+  // Task #272: working here: the DM's agent is busy, or posted the latest message this stretch and owes no reply.
+  const busy = (S.board?.agents || []).filter((a) => {
+    const p = a.presence;
+    return a.status === 'admitted' && p?.effective_status === 'working' && a.id !== S.me?.principal_id
+      && ((c.kind === 'owner_agent' && c.members?.some((m) => m.id === a.id))
+        || (!a.current_work && c.last?.sender_id === a.id && c.last.created_at >= p.effective_since));
+  });
+  if (!busy.length) return null;
+  const names = busy.map((a) => a.display_name || a.handle), task = busy[0].current_work?.task;
+  return { active: true, kind: 'work', names, tip: names.length > 1 ? `${names.length} working: ${names.join(', ')}`
+    : `${names[0]} is working` + (task ? ` on Task #${task.id}` : '') };
 }
 
 function typingStateKey() {
@@ -6923,8 +6969,8 @@ function convRow(c, opts) {
       h('span', { class: 'conv-title' }, h('span', { text: convTitle(c) }),
         humanDm && humanPeer ? humanRolePill(humanPeer) : null,
         c.kind === 'project' && c.project_id != null ? h('span', { class: 'conv-proj-id tnum', 'aria-hidden': 'true', text: '#' + c.project_id }) : null,
-        typing ? h('span', { class: 'thinking-dots conv-typing', role: 'img', 'data-tip': typing.tip, 'aria-label': typing.tip },
-          h('span'), h('span'), h('span')) : null,
+        typing ? h('span', { class: typing.kind === 'work' ? 'conv-working' : 'thinking-dots conv-typing', role: 'img',
+          'data-tip': typing.tip, 'aria-label': typing.tip }, typing.kind === 'work' ? null : [h('span'), h('span'), h('span')]) : null,
         mode ? h('span', { class: 'group-override', role: 'img', 'data-tip': modeLabel, 'aria-label': modeLabel },
           mode === 'mentions' ? '@' : icon('bell', 12)) : null,
         group ? h('span', { class: 'sr-only', text: `, ${groupKindLabel(c.kind).toLowerCase()} chat` + (task ? ', ' + stateLabel(TASK_STATES, task.status) : '') }) : null),
@@ -7885,7 +7931,6 @@ function leaveConv() {
   closeRefChoiceMenu(false);
   closeTaskPriorityMenu(false);
   closeWorkPop();
-  $('conv-header').querySelector('#chat-task-status')?.dispatchEvent(new Event('lyra-select-dismiss', { bubbles: true }));
   cacheTail();
   saveConvScroll();
   S.navigation++;
@@ -8121,7 +8166,6 @@ function noteLoaded(list, id) {
 function lastMsgId() { return S.msgs.length ? S.msgs[S.msgs.length - 1].id : 0; }
 
 function clearSelectedThread() {
-  $('conv-header').querySelector('#chat-task-status')?.dispatchEvent(new Event('lyra-select-dismiss', { bubbles: true }));
   ++S.navigation;
   S.win = freshWindow(S.win.gen + 1);
   S.composeMode = 'queue';
@@ -8823,6 +8867,22 @@ $('messages').addEventListener('scroll', () => {
   }
 });
 
+function goBackToList() {
+  if (document.activeElement?.closest('.conv-view')) document.activeElement.blur();
+  closeMsgMenu(false);
+  closeRefChoiceMenu(false);
+  closeTaskPriorityMenu(false);
+  closeMention();
+  commentsUI?.hidePill();
+  if (S.ts.open) closeThreadSearch(false);
+  if (pinsUI) pinsUI.closePopover(false);
+  closeWorkPop();
+  S.view.mobileChatView = 'list';
+  saveView();
+  renderTabs();
+  trackRecentView();
+}
+
 function openWith(agent, opts) {
   if (isGuest()) return;
   const c = convWithAgent(agent.id);
@@ -8934,15 +8994,6 @@ function memberHandles() {
     if (g && g.handle && !handles.includes(g.handle.toLowerCase())) handles.push(g.handle.toLowerCase());
   }
   return handles;
-}
-
-function goBackToList() {
-  if (pinsUI) pinsUI.closePopover(false);
-  closeWorkPop();
-  S.view.mobileChatView = 'list';
-  saveView();
-  renderTabs();
-  trackRecentView();
 }
 
 // The composer first: its height (draft, reply bar, mode toggle) decides where the bottom of the
@@ -9123,11 +9174,11 @@ function renderThreadHeader() {
     }
     if (typeof drawerTriggers === 'function' && typeof reconcileMemberNodes === 'function') {
       const triggers = drawerTriggers(S.conv, g, face, title, subtitles, n);
-      reconcileMemberNodes(head, [back, ...triggers.title, ...(!mqPhone.matches ? [chatSettings(S.conv, g, head.querySelector('.hdr-ctl'))] : []),
+      reconcileMemberNodes(head, [back, ...triggers.title, chatSettings(S.conv, g, head.querySelector('.hdr-ctl')),
         triggers.pill, searchToggle()]);
     } else {
       const triggers = fallbackDrawerTriggers(S.conv, g, face, title, subtitles, n);
-      head.replaceChildren(back, ...triggers.title, ...(!mqPhone.matches ? [chatSettings(S.conv, g, head.querySelector('.hdr-ctl'))] : []),
+      head.replaceChildren(back, ...triggers.title, chatSettings(S.conv, g, head.querySelector('.hdr-ctl')),
         triggers.pill, searchToggle());
       ensureMembers().catch(() => {});
     }
@@ -9817,7 +9868,7 @@ function enterThread(ev) {
     ev.preventDefault(); $('pinned-bar').querySelector('.pinned-bar-jump').focus();
   }
   else if ($('task-strip').getClientRects().length) { ev.preventDefault(); $('task-strip').focus(); }
-  else if ($('conv-header').querySelector('#chat-notify-toggle')) { ev.preventDefault(); $('conv-header').querySelector('#chat-notify-toggle').focus(); }
+  else if ($('conv-header').querySelector('.hdr-ctl button')) { ev.preventDefault(); $('conv-header').querySelector('.hdr-ctl button').focus(); }
 }
 
 function onMsgKey(ev, m) {
@@ -9838,7 +9889,7 @@ function onMsgKey(ev, m) {
     const rows = threadRows();
     if (ev.key === 'ArrowUp' && row === rows[0]) {
       const pinJump = !$('pinned-bar').hidden ? $('pinned-bar').querySelector('.pinned-bar-jump') : null;
-      const above = pinJump || ($('task-strip').getClientRects().length ? $('task-strip') : $('conv-header').querySelector('#chat-notify-toggle'));
+      const above = pinJump || ($('task-strip').getClientRects().length ? $('task-strip') : $('conv-header').querySelector('.hdr-ctl button'));
       if (above) { ev.preventDefault(); above.focus(); return; }
     }
     const to = B.rowStep(rows.length, rows.indexOf(row), ev.key);
@@ -11850,24 +11901,20 @@ function taskStatusCls(status) {
 
 // --- Stage 4C: project and task group chats --------------------------------------------------
 
-async function openGroupChat(convId) {
-  if (convId == null) {
+async function openGroupChat(convId, onMissing) {
+  const miss = onMissing || (() => {
     toast('This chat is not ready yet. Try again in a moment.', 'bad');
     schedule({ convs: true });
-    return;
-  }
+  });
+  if (convId == null) return miss();
   if (!S.convs.some((c) => c.id === convId)) {
     const navBefore = S.navigation;
     let fetched = null;
     try { fetched = await fetchConvById(convId); } catch (e) { if (e.name === 'AbortError') return; }
     if (S.navigation !== navBefore) return;
-    if (!fetched) {
-      toast('This chat is not ready yet. Try again in a moment.', 'bad');
-      schedule({ convs: true });
-      return;
-    }
+    if (!fetched) return miss();
   }
-  openConv(convId, { user: true, reveal: true });     // explicit, from Projects: a hidden project comes back
+  openConv(convId, { user: true, reveal: true, onOpenFailed: onMissing });     // explicit, from Projects: a hidden project comes back
 }
 
 // A chat button for a project or task: the chat icon, an optional label and the unread count.
@@ -12082,13 +12129,17 @@ function projectsFocusMark(root) {
   const task = ae.closest('.task[data-task-id]');
   const card = ae.closest('.proj-card[data-project-id]');
   const projPager = ae.closest('[data-pager-scope="projects-list"]') ? ae.dataset.pagerDir : null;
-  return { task: task ? task.dataset.taskId : null, row: ae === task, card: card ? card.dataset.projectId : null,
+  return { key: ae.dataset.focus, task: task ? task.dataset.taskId : null, row: ae === task, card: card ? card.dataset.projectId : null,
     pager: ae.closest('[data-task-page-control]')?.dataset.taskPageControl, projPager, filter: ae.dataset.taskFilter,
     act: ae.dataset.act || null, tag: ae.tagName, cls: ae.className, label: ae.textContent };
 }
 
 function projectsFocusRestore(root, mark) {
   if (!mark || (document.activeElement && document.activeElement !== document.body)) return;
+  if (mark.key?.startsWith('edit-')) {
+    const opener = root.querySelector('[data-focus="' + mark.key + '"]');
+    if (opener) { opener.focus({preventScroll:true}); return; }
+  }
   if (mark.projPager) { focusListPager(root.querySelector('[data-pager-scope="projects-list"]'), mark.projPager, root.querySelector('.proj-card-main')); return; }
   if (mark.pager) { focusTaskPager(root, mark.pager); return; }
   if (mark.filter) { root.querySelector(`[data-task-filter="${CSS.escape(mark.filter)}"]`)?.focus({ preventScroll: true }); return; }
@@ -12363,7 +12414,7 @@ function projectDetail(p, detail) {
       projectAvatar(p, 'md'), h('h2', { class: 'pane-title', text: p.name }), projectPill(p.status),
       chatButton(p.conversation_id, `${p.name} project`, { cls: 'ghost', text: 'Project chat' }),
       isGuest() && p.access === 'task' ? null : favorites.button('project', p.id, p.name),
-      isGuest() ? null : h('button', { type: 'button', class: 'ghost', onclick: () => openProjectDialog(p) }, 'Edit project')),
+      isGuest() ? null : h('button', { type: 'button', class: 'ghost', 'data-focus': 'edit-project-' + p.id, onclick: ev => { ev.currentTarget.focus(); openProjectDialog(p); } }, 'Edit project')),
     guestTaskNote(p), p.description ? h('div', { class: 'msg-body' }, renderBody(p.description)) : null,
     h('div', { class: 'people' },
       h('span', { class: 'project-manager' }, p.pm ? 'Manager' : null, projectManager(p.pm)),
@@ -12415,7 +12466,7 @@ function projectDetail(p, detail) {
       h('span', { class: 'task-title', text: t.title }),
       h('span', { class: 'task-side' }, favorites.button('task', t.id, t.title), chatButton(t.conversation_id, `${t.title} task`, { cls: 'icon-btn task-chat' }), statusSel,
         historyButton(p, t),
-        isGuest() ? null : h('button', { type: 'button', class: 'quiet', onclick: () => openTaskDialog(p, t) }, 'Edit')),
+        isGuest() ? null : h('button', { type: 'button', class: 'quiet', 'data-focus': 'edit-task-' + t.id, onclick: ev => { ev.currentTarget.focus(); openTaskDialog(p, t); } }, 'Edit')),
       currentWorkLine(t),
       t.description || (t.status === 'blocked' && t.blocked_reason) ? h('span', { class: 'task-desc' },
         t.status === 'blocked' && t.blocked_reason ? h('span', { class: 'task-blocked', text: `Blocked: ${t.blocked_reason}` }) : null,
@@ -12486,8 +12537,9 @@ let conflictTask = null;
 let taskProject = null;
 let taskSavingSeq = null;
 
-let projectDialogSeq = 0;
+let projectDialogSeq = 0, projectSavingSeq = null;
 async function openProjectDialog(p) {
+  const opener = document.activeElement;
   const seq = ++projectDialogSeq;
   editingProject = p;
   $('project-dialog-title').textContent = p ? 'Edit project' : 'New project';
@@ -12512,6 +12564,7 @@ async function openProjectDialog(p) {
   }
   setMemberPicker('pf-members', agents, p?.members || [], p?.pm_principal_id, false);
   mountWatchdogSlot('pf-watchdog', 'mountProject', p ? 'watchdog_default' in p && { enabled: p.watchdog_default } : !isGuest() && {});
+  mountChatNotification('pf', p, opener);
   if (!$('project-dialog').open) $('project-dialog').showModal();
   $('pf-name').focus();
 }
@@ -12533,144 +12586,6 @@ $('pf-avatar').addEventListener('click', () => {
   if (editingProject) openProjectAvatarDialog(projectById(editingProject.id) || editingProject);
 });
 
-function textareaAtEdge(ta, dir) {
-  if (ta.selectionStart !== ta.selectionEnd) return false;
-  const pos = ta.selectionStart, val = ta.value;
-  if (!val) return true;
-  if (dir < 0 && pos === 0) return true;
-  if (dir < 0 && val.lastIndexOf('\n', pos - 1) !== -1) return false;
-  if (dir > 0 && pos === val.length) return true;
-  if (dir > 0 && val.indexOf('\n', pos) !== -1) return false;
-  const cs = getComputedStyle(ta);
-  const mirror = document.createElement('div');
-  const mark = () => h('span', { text: '\u200b' });
-  const first = mark(), caret = mark(), last = mark();
-  const s = mirror.style;
-  s.position = 'fixed'; s.left = '-9999px'; s.top = '0'; s.visibility = 'hidden';
-  s.boxSizing = 'content-box';
-  s.width = Math.max(1, ta.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight)) + 'px';
-  s.font = cs.font; s.letterSpacing = cs.letterSpacing; s.wordSpacing = cs.wordSpacing;
-  s.lineHeight = cs.lineHeight; s.tabSize = cs.tabSize;
-  s.whiteSpace = 'pre-wrap'; s.overflowWrap = 'break-word'; s.wordBreak = cs.wordBreak;
-  mirror.append(first, val.slice(0, pos), caret, val.slice(pos), last);
-  document.body.append(mirror);
-  try {
-    const targetTop = caret.getBoundingClientRect().top;
-    const edgeTop = (dir < 0 ? first : last).getBoundingClientRect().top;
-    return Math.abs(targetTop - edgeTop) < 2;
-  } finally {
-    mirror.remove();
-  }
-}
-
-// Task #100: shared keyboard route for .form-sheet dialogs (Up/Down step fields, Left/Right step rows,
-// Ctrl/Cmd+Enter submits; Tab stays suppressed globally per owner rule).
-function formRoute(dialog) {
-  if (!dialog) return;
-  const visible = el => !!el && !el.disabled && !el.hidden && !el.closest('[hidden]') && el.getClientRects().length > 0;
-  const controlFor = el => {
-    if (el.classList.contains('lyra-select')) {
-      const trigger = el.querySelector(':scope > .select-trigger:not([aria-hidden="true"])');
-      if (visible(trigger)) return trigger;
-      const native = el.querySelector(':scope > select');
-      return visible(native) ? native : null;
-    }
-    return visible(el) ? el : null;
-  };
-  const rowControls = container => {
-    const out = [], seen = new Set();
-    for (const el of container.querySelectorAll('.lyra-select, input:not([type="hidden"]), textarea, select, button')) {
-      if (!el.classList.contains('lyra-select') && el.closest('.lyra-select')) continue;
-      const target = controlFor(el);
-      if (target && !seen.has(target)) { seen.add(target); out.push(target); }
-    }
-    return out;
-  };
-  const formRows = form => {
-    const rows = [];
-    for (const child of form.children) {
-      if (!visible(child)) continue;
-      if (child.matches('.member-picker')) {
-        const modeGroup = child.querySelector(':scope > .assign-mode');
-        if (visible(modeGroup)) rows.push({ kind: 'radiogroup', el: modeGroup });
-        const autoPanel = child.querySelector(':scope > .auto-panel');
-        if (visible(autoPanel)) {
-          const fromEl = autoPanel.querySelector(':scope > .auto-controls .lyra-select') || autoPanel.querySelector('#tf-auto-from');
-          const fromCtrl = fromEl ? controlFor(fromEl) : null;
-          if (fromCtrl) rows.push({ kind: 'row', items: [fromCtrl] });
-          const counts = autoPanel.querySelector(':scope > .auto-controls .auto-count');
-          if (visible(counts)) rows.push({ kind: 'radiogroup', el: counts });
-          const emptyBtn = autoPanel.querySelector(':scope > .auto-preview .auto-empty button');
-          if (visible(emptyBtn)) rows.push({ kind: 'row', items: [emptyBtn] });
-        } else {
-          rows.push({ kind: 'picker', root: child });
-        }
-        continue;
-      }
-      const items = rowControls(child);
-      if (items.length) rows.push({ kind: 'row', items });
-    }
-    return rows;
-  };
-  const focusRow = (entry, dir) => {
-    if (!entry) return;
-    if (entry.kind === 'radiogroup') {
-      (entry.el.querySelector('[aria-checked="true"]') || entry.el.querySelector('[role="radio"]'))?.focus();
-    } else if (entry.kind === 'picker') {
-      const root = entry.root;
-      const strip = root.querySelector('.member-strip');
-      const filter = root.querySelector('input[type="search"]');
-      const grid = root.querySelector('.member-grid');
-      const stripLead = () => strip?.querySelector('.lead-radio[aria-checked="true"]') || strip?.querySelector('.lead-radio');
-      const gridButtons = grid ? [...grid.querySelectorAll('button:not(:disabled)')] : [];
-      if (dir > 0) {
-        (stripLead() || (visible(filter) ? filter : null) || gridButtons[0])?.focus();
-      } else if (gridButtons.length) {
-        const cols = Math.max(1, getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length);
-        gridButtons[Math.floor((gridButtons.length - 1) / cols) * cols]?.focus();
-      } else {
-        ((visible(filter) ? filter : null) || stripLead())?.focus();
-      }
-    } else {
-      entry.items[0]?.focus();
-    }
-  };
-  dialog.addEventListener('keydown', (ev) => {
-    if (ev.isComposing || ev.keyCode === 229) return;
-    const form = dialog.querySelector('form');
-    if (!form) return;
-    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key === 'Enter') {
-      ev.preventDefault();
-      const submit = form.querySelector('[type="submit"]');
-      if (!submit || !submit.disabled) form.requestSubmit();
-      return;
-    }
-    if (ev.defaultPrevented || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
-    if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(ev.key)) return;
-    if (ev.target.closest?.('[role="listbox"], [role="menu"]')) return;
-    const rows = formRows(form);
-    const rowIndex = rows.findIndex(r => r.items ? r.items.includes(ev.target)
-      : r.el ? r.el.contains(ev.target) : r.root.contains(ev.target));
-    if (rowIndex < 0) return;
-    const entry = rows[rowIndex];
-    if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
-      if (entry.kind !== 'row' || entry.items.length < 2 || ['INPUT', 'TEXTAREA'].includes(ev.target.tagName)) return;
-      const col = entry.items.indexOf(ev.target);
-      if (col < 0) return;
-      ev.preventDefault();
-      entry.items[col + (ev.key === 'ArrowRight' ? 1 : -1)]?.focus();
-      return;
-    }
-    const dir = ev.key === 'ArrowDown' ? 1 : -1;
-    if (ev.target.tagName === 'TEXTAREA' && !textareaAtEdge(ev.target, dir)) return;
-    ev.preventDefault();
-    if (rows[rowIndex + dir]) focusRow(rows[rowIndex + dir], dir);
-  });
-}
-
-formRoute($('project-dialog'));
-formRoute($('task-dialog'));
-
 // Back from the avatar editor to Edit project: its preview shows the saved avatar, focus on the button.
 $('avatar-dialog').addEventListener('close', () => {
   if (AV.kind !== 'project' || $('avatar-dialog').open || !$('project-dialog').open) return;
@@ -12681,15 +12596,21 @@ $('avatar-dialog').addEventListener('close', () => {
 $('project-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   if (typeof memberPickers === 'undefined' || !memberPickers.has('pf-members')) return;
+  const seq = projectDialogSeq;
+  if (projectSavingSeq === seq) return;
+  const notification = ev.currentTarget._notification?.pending();
+  if (notification?.only) { notification.apply(); $('project-dialog').close(); return; }
   const { ids, lead } = memberPickers.get('pf-members');
   const body = { name: $('pf-name').value.trim(), description: $('pf-desc').value.trim() || null,
     pm_principal_id: lead, member_ids: ids.slice() };
   if (!body.name) { $('pf-error').textContent = 'Enter a project name.'; return; }
   Object.assign(body, $('pf-watchdog')._wd?.fields());
+  projectSavingSeq = seq;
   try {
     let r;
     if (editingProject) {
       const latest = await freshMemberProject(editingProject.id);
+      if (seq !== projectDialogSeq || !$('project-dialog').open) return;
       const before = editingProject.members.map(m => m.id);
       body.member_ids = latest.members.map(m => m.id).filter(id => !before.includes(id) || ids.includes(id));
       for (const id of ids) if (!before.includes(id) && !body.member_ids.includes(id)) body.member_ids.push(id);
@@ -12699,15 +12620,22 @@ $('project-form').addEventListener('submit', async (ev) => {
       r = await api('PATCH', `/api/v1/projects/${editingProject.id}`, Object.assign(body, { status: $('pf-status').value }));
     }
     else r = await api('POST', '/api/v1/projects', body);
+    if (seq !== projectDialogSeq || !$('project-dialog').open) { schedule({ board: true }); return; }
+    notification?.apply();
     $('project-dialog').close();
-    S.view.activeProjectId = r.project.id;
-    S.pendingProjectPageId = r.project.id;
-    S.view.projectView = 'detail';
-    saveView();
+    if (!editingProject || currentTab() === 'projects') {
+      S.view.activeProjectId = r.project.id;
+      S.pendingProjectPageId = r.project.id;
+      S.view.projectView = 'detail';
+      saveView();
+    }
     schedule({ board: true });
   } catch (e) {
+    if (seq !== projectDialogSeq) return;
     $('pf-error').textContent = e.data && e.data.error === 'member_has_sole_task'
       ? 'A member you removed is the only assignee of an unfinished task. Reassign that task first.' : e.message;
+  } finally {
+    if (projectSavingSeq === seq) projectSavingSeq = null;
   }
 });
 
@@ -12733,6 +12661,7 @@ function mountWatchdogSlot(id, kind, st) {
 }
 
 async function openTaskDialog(p, t, preset) {
+  const opener = document.activeElement;
   const seq = ++taskDialogSeq;
   const request = { origin: taskEditOrigin() };
   pendingTaskEdit = request;
@@ -12788,6 +12717,7 @@ async function openTaskDialog(p, t, preset) {
     setMemberPicker('tf-assignees', p.members, t?.assignees || [], t ? taskLeaderId(t) : null, !!t);
     const wp = projectById(p.id) || p;
     mountWatchdogSlot('tf-watchdog', 'mountTask', t ? t.watchdog : 'watchdog_default' in wp && { enabled: wp.watchdog_default });
+    mountChatNotification('tf', t, opener);
     if (!t && typeof mountTaskAssignment === 'function') mountTaskAssignment(p);
     taskDialogOpenSeq = seq;
     if (!$('task-dialog').open) $('task-dialog').showModal();
@@ -12802,8 +12732,10 @@ $('tf-status').addEventListener('change', syncBlockedField);
 $('task-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   if (typeof memberPickers === 'undefined' || !memberPickers.has('tf-assignees')) return;
-  const { ids, lead } = memberPickers.get('tf-assignees');
   if (taskSavingSeq === taskDialogSeq) return;
+  const notification = ev.currentTarget._notification?.pending();
+  if (notification?.only) { notification.apply(); $('task-dialog').close(); return; }
+  const { ids, lead } = memberPickers.get('tf-assignees');
   const assignment = typeof taskAssignment !== 'undefined' ? taskAssignment : null;
   const body = { title: $('tf-title').value.trim(), description: $('tf-desc').value.trim() || null,
     status: $('tf-status').value, priority: Number($('tf-priority').value) };
@@ -12834,7 +12766,10 @@ $('task-form').addEventListener('submit', async (ev) => {
       }
     }
     schedule({ board: true });
-    if (seq === taskDialogSeq) $('task-dialog').close();     // never closes a dialog opened since
+    if (seq === taskDialogSeq && $('task-dialog').open) {
+      notification?.apply();
+      $('task-dialog').close();
+    }
   } catch (e) {
     if (seq !== taskDialogSeq) return;
     const liveAssignment = typeof taskAssignment !== 'undefined' ? taskAssignment : null;
@@ -13029,8 +12964,8 @@ $('task-strip').addEventListener('click', () => {
   if (project && task && String(task.id) === $('task-strip').dataset.taskId) openTaskHistory(project, task, true);
 });
 $('task-strip').addEventListener('keydown', ev => {
-  if (ev.key === 'ArrowUp' && !ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey && $('conv-header').querySelector('#chat-notify-toggle')) {
-    ev.preventDefault(); $('conv-header').querySelector('#chat-notify-toggle').focus(); return;
+  if (ev.key === 'ArrowUp' && !ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey && $('conv-header').querySelector('.hdr-ctl button')) {
+    ev.preventDefault(); $('conv-header').querySelector('.hdr-ctl button').focus(); return;
   }
   if (ev.key !== 'ArrowDown' || ev.shiftKey || ev.altKey || ev.ctrlKey || ev.metaKey) return;
   ev.preventDefault();
@@ -13188,10 +13123,26 @@ $('tf-use-latest').addEventListener('click', () => {
   syncBlockedField();
   taskProject = projectById(taskProject.id) || taskProject;
   setMemberPicker('tf-assignees', taskProject.members, t.assignees, taskLeaderId(t), true);
+  mountWatchdogSlot('tf-watchdog', 'mountTask', t.watchdog);
+  $('task-form')._notification?.resetRecord();
   $('tf-conflict').hidden = true;
   $('tf-submit').textContent = 'Save task';
   conflictTask = null;
 });
+
+// A field can be inside the scrollport but under the sticky action row.
+document.addEventListener('invalid', ev => {
+  if (ev.target.closest('.sheet-form') && ev.target.form?.querySelector(':invalid') === ev.target)
+    ev.target.scrollIntoView({block:'nearest'});
+}, true);
+const sheetErrors = new MutationObserver(changes => {
+  for (const {target} of changes) {
+    if (target.textContent && target.getClientRects().length)
+      target.scrollIntoView({block: target.id === 'tf-conflict' ? 'start' : 'nearest'});
+  }
+});
+document.querySelectorAll('.sheet-form .error, #tf-conflict').forEach(el =>
+  sheetErrors.observe(el, {childList:true, attributeFilter:['hidden']}));
 
 document.querySelectorAll('dialog [data-close]').forEach((b) => b.addEventListener('click',
   b.closest('#avatar-form') ? finishAvatarEdit : () => b.closest('dialog').close()));
@@ -14764,7 +14715,7 @@ document.addEventListener('keydown', (ev) => {
   if (ev.key !== 'Tab' || ev.isComposing || ev.keyCode === 229) return;
   const t = ev.target && ev.target.closest ? ev.target : null;
   const action = B.tabAction({ mentionOpen: S.mention.open || !!(commentsUI && commentsUI.isMentionOpen()), inComposer: ev.target === $('compose-body'), shift: ev.shiftKey,
-    typing: isTyping(ev.target), inMenu: !!(t && t.closest('[role="menu"], [role="listbox"]')),
+    typing: isTyping(t) || t?.matches('.guest-date-trigger'), inMenu: !!(t && t.closest('[role="menu"], [role="listbox"]')),
     dialogOpen: anyDialogOpen() || !!(MOD.senate && MOD.senate.isPopoverOpen()) || !!(t && t.closest('#senator-form')) || !!(pinsUI && pinsUI.isOpen()),
     modifier: ev.ctrlKey || ev.metaKey || ev.altKey, modeSwitch: canTabSwitchMode() });
   if (action === 'mention') return;
@@ -15250,7 +15201,7 @@ if (typeof document !== 'undefined') {
       startedAt: Date.now(),
     };
     const onMove = (me) => {
-      if (me.pointerId === p.pointerId && Math.hypot(me.clientX - p.clientX, me.clientY - p.clientY) > 10) cancel();
+      if (me.pointerId === p.pointerId && Math.hypot(me.clientX - p.clientX, me.clientY - p.clientY) >= 10) cancel();
     };
     const onEnd = (ee) => {
       if (ee.pointerId == null || ee.pointerId === p.pointerId) cancel();

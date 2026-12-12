@@ -103,9 +103,16 @@ async def run(root, configs, once=False, selection=None):
             )
         except (TypeError, ValueError):
             accepts_hb_exec = False
+        from .release import running_release
+        release_info = running_release(root, selection)        # Task #264: reported at check-in, None from a checkout
+        try:
+            accepts_release = "connector_release" in inspect.signature(Session).parameters
+        except (TypeError, ValueError):
+            accepts_release = False
         sessions = {
             h: Session(
                 cfg, stop, force_due=force_due, quota_cache=quota_cache, metrics_cache=metrics_cache,
+                **({"connector_release": release_info} if accepts_release else {}),
                 **({"heartbeat_executor": heartbeat_executor} if accepts_hb_exec else {}),
                 **({"local_pool_cache": local_pool_cache} if cfg.get("local_pool") else {}),
                 **({"watchdog_coordinator": watchdog_coordinator}

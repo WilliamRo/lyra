@@ -352,6 +352,14 @@ def main(argv=None):
   rs.add_argument('--provider', help='filter by pool/runtime provider (e.g. openai, anthropic, google)')
   rs.add_argument('--include-owner', action='store_true', help='include the owner entry alongside agents')
 
+  avatar = sub.add_parser('avatar', help='set a preset, upload a picture, or reset to initials')
+  avatar.add_argument('--handle', help='linked identity (defaults to this session)')
+  avatar.add_argument('--target', help='another admitted agent handle (Consul only)')
+  avatar.add_argument('--icon', help='preset icon')
+  avatar.add_argument('--color', help='palette color or hex value')
+  avatar.add_argument('--image', help='PNG, JPEG or WebP file')
+  avatar.add_argument('--reset', action='store_true', help='restore initials')
+
   withdraw = sub.add_parser('withdraw-card', help='withdraw one open question card you asked')
   withdraw.add_argument('handle', nargs='?')
   withdraw.add_argument('--message', type=int, required=True)
@@ -526,6 +534,23 @@ def main(argv=None):
   tt.add_argument('task_id', type=int)
   tt.add_argument('--handle', help='linked identity (defaults to this session)')
 
+  tc = sub.add_parser('timeline-correct', help='correct or reverse one finished task delivery on the Gantt')
+  tc.add_argument('task_id', type=int)
+  tc.add_argument('--handle', help='linked identity (defaults to this session)')
+  target = tc.add_mutually_exclusive_group(required=True)
+  target.add_argument('--reply', type=int, help='message id ending the turn')
+  target.add_argument('--span', help='delivery reference d:<id> from task-timeline')
+  lanes = ('spec', 'build', 'rework', 'review', 'qa', 'blocked', 'coordination')
+  change = tc.add_mutually_exclusive_group(required=True)
+  change.add_argument('--lane', choices=lanes)
+  change.add_argument('--reverse', action='store_true', help='restore the computed classification')
+  tc.add_argument('--expect', '--expect-from-lane', choices=lanes, required=True, help='current classification')
+  tc.add_argument('--expect-id', type=lambda v: None if v == 'none' else int(v), required=True,
+                  help='latest correction id (including a reversal), or none for the first change')
+  tc.add_argument('--reason', required=True)
+  tc.add_argument('--evidence', type=int, help='message id from this task chat (required with --lane)')
+  tc.add_argument('--idem', required=True, help='unique retry key within this task')
+
   ci = sub.add_parser('ci-status', help='read the fast-CI runs of a task or branch (read-only; no model tokens)')
   ci.add_argument('--task', type=int, help='task number')
   ci.add_argument('--branch', help='exact branch name, such as tasks/262-deni or main')
@@ -543,6 +568,11 @@ def main(argv=None):
   e.add_argument('--max', type=int, default=0)
 
   a = p.parse_args(argv)
+  if a.cmd == 'timeline-correct':
+    if a.reverse and (a.expect_id is None or a.expect_id <= 0):
+      tc.error('--reverse requires the correction record number in --expect-id')
+    if not a.reverse and a.evidence is None:
+      tc.error('--lane requires --evidence')
   try:
     access = None
     marker = store.state_root() / store.LEGATUS_MARKER
@@ -571,6 +601,9 @@ def main(argv=None):
                                  clear_account_id=a.clear_account_id, runtime=a.runtime))
     elif a.cmd == 'link':
       out(link.link(a.handle, SCRIPT))
+    elif a.cmd == 'avatar':
+      out(_client(_resolve(a.handle)).update_avatar(icon=a.icon, color=a.color, image=a.image,
+                                                   reset=a.reset, target_handle=a.target))
     elif a.cmd == 'withdraw-card':
       if a.message <= 0 or a.card < 0:
         raise ValueError('--message must be positive and --card must be non-negative')
@@ -624,6 +657,10 @@ def main(argv=None):
       out(_client(_resolve(a.handle)).react(a.to, a.emoji, remove=a.remove))
     elif a.cmd == 'history':
       out(_client(_resolve(a.handle)).history(a.with_, a.limit))
+    elif a.cmd == 'timeline-correct':
+      ref = a.span if a.span is not None else f'reply:{a.reply}'
+      out(_client(_resolve(a.handle)).timeline_correct(
+        a.task_id, ref, a.lane, a.expect, a.expect_id, a.reason, a.evidence, a.idem))
     elif a.cmd == 'task-timeline':
       out(_client(_resolve(a.handle)).task_timeline(a.task_id))
     elif a.cmd == 'ci-status':

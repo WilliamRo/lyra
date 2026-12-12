@@ -11,6 +11,7 @@ from .versions import Incompatible
 class Compaction:
     def __init__(self, worker):
         self.worker = worker
+        self.operation_id = None
         self.request = None
         self.supported = False
         self.task = None
@@ -190,7 +191,11 @@ class Compaction:
                 error = "The provider does not support compaction."
             else:
                 interval = max(1, min(10, answer.get("checkin_interval_sec", 10)))
-                error = await self.execute(interval)
+                self.operation_id = row["request_id"]
+                try:
+                    error = await self.execute(interval)
+                finally:
+                    self.operation_id = None
             rid = row["request_id"]
             if error:
                 self.pending_ack = dict(request_id=rid, status="failed", error=error)

@@ -1438,6 +1438,46 @@ class WiredBoardTests(unittest.TestCase):
     chrome.eval("chooseEffort('high')")
     self.assertFalse(chrome.eval("applyButton()?.disabled"))
 
+  def test_rows_name_the_running_model_by_its_menu_label_task_279(self):
+    # Task #279: Agents rows, their hover card and the Members drawer show the Model-menu label, not the raw id.
+    b = self.board
+    acp = {'hot_switch': True, 'source': 'acp', 'models': [
+      {'id': '["deepseek-official","deepseek-flash"]', 'label': 'DeepSeek-V4.1-Flash', 'efforts': ['Low', 'High'], 'default_effort': 'High'}]}
+    claude_code = {'hot_switch': True, 'source': 'claude-code', 'models': [
+      {'id': 'opus', 'label': 'Opus 5.5', 'efforts': ['high', 'max'], 'default_effort': 'high'}]}
+    b.agents['dario'].call('PUT', '/api/v1/me/model-catalog', {'model_catalog': acp})
+    b.checkin('dario', status={'model': '["deepseek-official","deepseek-flash"]', 'effort': 'High'})
+    b.agents['claude'].call('PUT', '/api/v1/me/model-catalog', {'model_catalog': claude_code})
+    b.checkin('claude', status={'model': 'opus', 'effort': 'high'})
+    nova = {'hot_switch': True, 'source': 'acp', 'models': [
+      {'id': 'nova', 'label': 'Nova Local', 'efforts': []}, {'id': 'NOVA', 'label': 'Nova Remote', 'efforts': []}]}
+    b.agents['gem'].call('PUT', '/api/v1/me/model-catalog', {'model_catalog': nova})
+    b.checkin('gem', status={'model': 'NOVA'})                   # an exact id beats an earlier case-insensitive one
+    b.agents['sage'].call('PUT', '/api/v1/me/model-catalog', {'model_catalog': None})
+    b.checkin('sage', status={'model': 'default'})              # no catalog: the reported id stays
+
+    c = Chrome().open_page(1440, 900)
+    self.addCleanup(c.close)
+    qa_shots._start(c, self.proxy.base)
+    c.eval("__qa.tab('agents')")
+    row = lambda h: "document.querySelector('.agent[data-agent-id=\"%d\"]')" % b.ids[h]
+    c.wait_for(f"{row('dario')}?.querySelector('.agent-model')?.textContent === 'DeepSeek-V4.1-Flash (High)'", timeout=8)
+    for handle, want in (('dario', 'DeepSeek-V4.1-Flash (High)'), ('claude', 'Opus 5.5 (high)'), ('gem', 'Nova Remote'), ('sage', 'default')):
+      got = c.eval(f"""(() => {{ const r = {row(handle)}, m = r.querySelector('.agent-model');
+        return [m.textContent, m.dataset.tip, r.querySelector('.agent-main').dataset.tip.split('\\n')[1]]; }})()""")
+      self.assertEqual(got, [want, want, want], handle)
+    self.assertFalse(c.eval("[...document.querySelectorAll('.agent-model')].some(m => m.textContent.includes('deepseek-official'))"))
+
+    # Members drawer of the project chat: the same labels.
+    c.eval(f"openConv({b.project_conv}, {{user:true}})")
+    c.wait_for(f"S.msgsConvId === {b.project_conv} && !!document.querySelector('#conv-header .gs-btn')", timeout=8)
+    self.board_click(c, '#conv-header .gs-btn')
+    c.wait_for("$('members-drawer').open && !!document.querySelector('#members-drawer .drawer-model')", timeout=6)
+    models = c.eval("[...document.querySelectorAll('#members-drawer .drawer-model')].map(m => m.textContent)")
+    self.assertIn('DeepSeek-V4.1-Flash', models)
+    self.assertFalse(any('deepseek-official' in m for m in models), models)
+    self.assertEqual(c.console_problems(), [])
+
   def test_model_only_switch_in_drawer_avoids_off_and_preserves_explicit_off(self):
     agent = self.board.agents['dario']
     catalog = {
@@ -1899,7 +1939,7 @@ class WiredBoardTests(unittest.TestCase):
             const h = el => Math.round(el.getBoundingClientRect().height);
             return {
               close: h($('members-close')),
-              toggle: h(document.querySelector('.drawer-settings .mode-toggle')),
+              edit: h(document.querySelector('.drawer-settings .chat-edit')),
               ctls: [...document.querySelectorAll('.drawer-row .member-controls button:not(.member-msg-btn)')].map(h),
               msgBtns: [...document.querySelectorAll('.drawer-row .member-controls .member-msg-btn')].map(h),
               overflow: document.documentElement.scrollWidth - innerWidth,
@@ -1907,7 +1947,7 @@ class WiredBoardTests(unittest.TestCase):
           })()""")
           self.assertEqual(mem['overflow'], 0)
           self.assertEqual(mem['close'], 34)
-          self.assertEqual(mem['toggle'], 34)
+          self.assertGreaterEqual(mem['edit'], 44)
           self.assertTrue(mem['ctls'] and all(hh == 34 for hh in mem['ctls']), mem['ctls'])
           self.assertTrue(mem['msgBtns'] and all(hh >= 44 for hh in mem['msgBtns']), mem['msgBtns'])
           self.board_click(c, '#members-close')
@@ -2200,12 +2240,12 @@ class WiredBoardTests(unittest.TestCase):
     enter_editor()
     # On a short viewport both ends of the editor remain visible as its fields scroll.
     c.send('Emulation.setDeviceMetricsOverride', {'width':390, 'height':510, 'deviceScaleFactor':1, 'mobile':True})
-    c.wait_for("innerHeight === 510 && $('avatar-form').scrollHeight > $('avatar-form').clientHeight")
+    c.wait_for("innerHeight === 510 && $('avatar-dialog').scrollHeight > $('avatar-dialog').clientHeight")
     bounds = """[...document.querySelectorAll('#avatar-form .av-preview,#avatar-form .sheet-actions')].map(e=>{
       const r=e.getBoundingClientRect(); return [r.top,r.bottom]; })"""
     before = c.eval(bounds)
-    c.eval("$('avatar-form').scrollTop=$('avatar-form').scrollHeight; true")
-    c.wait_for("$('avatar-form').scrollTop > 10")
+    c.eval("$('avatar-dialog').scrollTop=$('avatar-dialog').scrollHeight; true")
+    c.wait_for("$('avatar-dialog').scrollTop > 10")
     after = c.eval(bounds)
     for a, b in zip(before, after):
       self.assertAlmostEqual(a[0], b[0], delta=1)
@@ -2301,6 +2341,35 @@ class WiredBoardTests(unittest.TestCase):
             self.assertTrue(c.eval("!!document.querySelector('#msg-menu [data-act=message-person]')"))
           finally:
             c.close()
+
+  def test_agent_avatar_updates_owner_and_guest_without_reload(self):
+    fixture = self.board.seed_guests()
+    agent = self.board.agents['gem']
+    cid = fixture['task']['conversation_id']
+    mid = agent.call('POST', f'/api/v1/conversations/{cid}/messages', {'body': 'Portrait check'})['message']['id']
+    owner = Chrome().open_page(1440, 900)
+    self.addCleanup(owner.close)
+    owner.navigate(self.proxy.base + '/')
+    owner.wait_for("document.querySelectorAll('.conv-row').length >= 5 && $('live').classList.contains('on')")
+    self.open_chat(owner, 'Gem')
+    proxy = QAProxy(self.board, browser_auth=True)
+    self.addCleanup(proxy.close)
+    guest = self.guest_browser(proxy.base, 1440, 900, 'light')
+    self.board_signin(guest, 'alice')
+    self.board_click(guest, f'.conv-row[data-conv-id="{cid}"] .conv-main')
+    guest.wait_for(f"!!document.querySelector('.msg[data-msg-id=\"{mid}\"] .avatar')")
+    for c in (owner, guest):
+      c.eval('window.avatarDocument = true')
+    image = agent.call('POST', '/api/v1/agent/avatar', raw=png_bytes(48, 48), headers={'Content-Type': 'image/png'})
+    selectors = [(owner, '#conv-header'), (owner, '#roster .agent'), (guest, f'.msg[data-msg-id="{mid}"]')]
+    for c, parent in selectors:
+      selector = json.dumps(f'{parent} img.avatar-img[src="{image["url"]}"]')
+      c.wait_for(f'document.querySelector({selector})?.naturalWidth === 48', timeout=10)
+    agent.call('PATCH', '/api/v1/agent/avatar', {'icon': 'star'})
+    for c in (owner, guest):
+      c.wait_for(f'''!document.querySelector('img.avatar-img[src="{image["url"]}"]')''', timeout=10)
+      self.assertTrue(c.eval('window.avatarDocument === true'))
+      self.assertEqual([e for e in c.console_problems() if not expected_login_401(e)], [])
 
   def test_self_avatar_editor_and_shared_chat(self):
     fixture = self.board.seed_guests()
@@ -2840,8 +2909,8 @@ class WiredBoardTests(unittest.TestCase):
             const cardRect = card.getBoundingClientRect();
             const cardStyle = getComputedStyle(card);
             const cardInnerRight = cardRect.right - parseFloat(cardStyle.borderRightWidth) - parseFloat(cardStyle.paddingRight);
-            const dateInput = card.querySelector('.guest-fields input[type="date"]');
-            const dateLabel = dateInput.closest('label');
+            const dateInput = card.querySelector('.guest-date-trigger');
+            const dateLabel = card.querySelector('#guest-expiry-label');
             const dateRect = dateInput.getBoundingClientRect();
             const dateStyle = getComputedStyle(dateInput);
             const searchRect = card.querySelector('.grant-search').getBoundingClientRect();
@@ -2871,7 +2940,6 @@ class WiredBoardTests(unittest.TestCase):
               cardInnerRight,
               dateBoxSizing: dateStyle.boxSizing,
               dateMinWidth: dateStyle.minWidth,
-              dateAppearance: dateStyle.appearance || dateStyle.webkitAppearance,
               searchH: searchRect.height,
               toggleW: toggleRect.width,
               toggleH: toggleRect.height,
@@ -2895,7 +2963,6 @@ class WiredBoardTests(unittest.TestCase):
           self.assertLessEqual(metrics['dateRight'], metrics['cardInnerRight'] + 1)
           self.assertEqual(metrics['dateBoxSizing'], 'border-box')
           self.assertEqual(metrics['dateMinWidth'], '0px')
-          self.assertEqual(metrics['dateAppearance'], 'none')
           self.assertLessEqual(metrics['toggleRight'], metrics['checkLabelLeft'] + 0.5)
           if width < 960:
             min_btn = 34 if width < 640 else 44
@@ -3265,6 +3332,173 @@ class WiredBoardTests(unittest.TestCase):
           self.assertEqual(c.console_problems(), [])
         finally:
           c.close()
+
+  def test_guest_admin_calendar_avatars_and_disable_edge(self):
+    fixture = self.board.seed_guests()
+    alice, user = fixture['people']['alice']
+    disabled_id = fixture['people']['disabled-guest'][1]['principal_id']
+    avatar_prefix = '/api/v1/avatars/'
+    active_png = png_bytes(24, 24)
+    disabled_png = png_bytes(16, 16)
+    alice.call('POST', '/api/v1/me/avatar', raw=active_png)
+    self.board.owner.call('POST', f'/api/v1/admin/principals/{disabled_id}/avatar', raw=disabled_png)
+    with self.assertRaisesRegex(AssertionError, r'-> 403\b'):
+      alice.call('GET', '/api/v1/admin/guests')
+
+    account = f'[data-guest-id="{user["principal_id"]}"]'
+    label_input = '.guest-fields input'
+    trigger = '.guest-date-trigger'
+    dialog = 'document.getElementById("guest-expiry-calendar")'
+    shots = os.environ.get('LYRA_QA_SHOTS')
+
+    def activate_button(c, code='Enter'):
+      key, vk, text = (' ', 32, ' ') if code == 'Space' else ('Enter', 13, '\r')
+      event = {'key': key, 'code': code, 'windowsVirtualKeyCode': vk}
+      c.send('Input.dispatchKeyEvent', {**event, 'type': 'keyDown', 'text': text})
+      c.send('Input.dispatchKeyEvent', {**event, 'type': 'keyUp'})
+
+    def active(c, selector):
+      return c.eval(f"document.activeElement.matches({json.dumps(selector)})")
+
+    def assert_tab_keeps_focus(c, selector):
+      for modifiers in (0, 8):  # Tab and Shift+Tab
+        self.board_key(c, 'Tab', 9, modifiers=modifiers)
+        self.assertTrue(active(c, selector), (selector, modifiers))
+
+    def move_through_weeks(c, key, vk, destination):
+      for _ in range(6):
+        if active(c, destination):
+          break
+        self.board_key(c, key, vk)
+      self.assertTrue(active(c, destination), destination)
+
+    for width, height in ((1440, 900), (390, 844)):
+      for theme in ('light', 'dark'):
+        with self.subTest(width=width, theme=theme):
+          c = Chrome().open_page(width, height, mobile=width == 390)
+          try:
+            c.send('Emulation.setEmulatedMedia', {'features': [
+                {'name': 'prefers-color-scheme', 'value': theme},
+                {'name': 'prefers-reduced-motion', 'value': 'reduce'},
+            ]})
+            c.navigate(self.proxy.base)
+            c.wait_for("!!document.querySelector('#roster .agent')")
+            c.wait_for(f"effectiveTheme() === '{theme}'")
+            self.board_click(c, '[data-tab=guests]')
+            c.wait_for(f"!!document.querySelector('{trigger}')")
+            if width == 1440 and c.eval("document.querySelector('#sidebar-toggle').getAttribute('aria-expanded')") == 'true':
+              self.board_click(c, '#sidebar-toggle')
+              c.wait_for("document.querySelector('#layout').classList.contains('sidebar-collapsed')", timeout=8)
+            self.assertFalse(c.eval("!!document.querySelector('#guest-admin-content input[type=date]')"))
+            self.board_click(c, '.guest-disclosure')
+            for row, png in ((account, active_png), (f'[data-guest-id="{disabled_id}"]', disabled_png)):
+              img = f"document.querySelector('{row} img.avatar-img')"
+              url = avatar_prefix + hashlib.sha256(png).hexdigest()[:16] + '.png'
+              c.wait_for(f"{img}?.naturalWidth > 0 && {img}.getAttribute('src') === {json.dumps(url)}")
+
+            self.assertTrue(c.eval(f"""(() => {{
+              const row = document.querySelector('{account}');
+              const button = row.querySelector('button.danger');
+              button.scrollIntoView({{block: 'center', behavior: 'instant'}});
+              const bounds = button.getBoundingClientRect();
+              const pane = document.querySelector('#pane-guests');
+              const paneRight = pane.getBoundingClientRect().left + pane.clientWidth;
+              return bounds.right <= Math.min(row.getBoundingClientRect().right, paneRight, innerWidth) + 1
+                && button.contains(document.elementFromPoint(bounds.right - 3, bounds.top + bounds.height / 2));
+            }})()"""))
+            if shots:
+              c.screenshot(str(Path(shots) / f'guest-admin-{width}-{theme}.png'))
+
+            if width == 390:
+              c.tap(*self.board_point(c, trigger))
+            else:
+              self.board_click(c, trigger)
+            c.wait_for(f"{dialog}.open && document.activeElement.matches('.guest-date-day[aria-current=date]')", timeout=8)
+            self.assertTrue(c.eval(f"""(() => {{
+              const r = {dialog}.getBoundingClientRect();
+              return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight;
+            }})()"""))
+            if shots:
+              c.screenshot(str(Path(shots) / f'guest-calendar-{width}-{theme}.png'))
+
+            month_js = "document.querySelector('#guest-expiry-month').textContent"
+            month = c.eval(month_js)
+            assert_tab_keeps_focus(c, '.guest-date-day[aria-current=date]')
+            previous_month = '.guest-date-nav[aria-label="Previous month"]'
+            next_month = '.guest-date-nav[aria-label="Next month"]'
+            move_through_weeks(c, 'ArrowUp', 38, previous_month)
+            self.board_key(c, 'ArrowRight', 39)
+            self.assertTrue(active(c, next_month))
+            activate_button(c)
+            c.wait_for(f"{month_js} !== {json.dumps(month)}", timeout=8)
+            self.board_key(c, 'ArrowLeft', 37)
+            self.assertTrue(active(c, previous_month))
+            activate_button(c)
+            c.wait_for(f"{month_js} === {json.dumps(month)}", timeout=8)
+            self.board_key(c, 'ArrowDown', 40)
+            self.assertTrue(active(c, '.guest-date-day'))
+            close_date = '.guest-date-foot button:last-child'
+            move_through_weeks(c, 'ArrowDown', 40, close_date)
+            self.board_key(c, 'ArrowUp', 38)
+            self.assertTrue(active(c, '.guest-date-day'))
+            self.board_key(c, 'ArrowDown', 40)
+            self.assertTrue(active(c, close_date))
+            activate_button(c)
+            c.wait_for(f"!{dialog}.open && document.activeElement.matches('{trigger}')", timeout=8)
+
+            self.board_click(c, label_input)
+            assert_tab_keeps_focus(c, label_input)
+            self.board_key(c, 'ArrowDown', 40)
+            self.assertTrue(active(c, trigger))
+            assert_tab_keeps_focus(c, trigger)
+            self.board_key(c, 'ArrowUp', 38)
+            self.assertTrue(active(c, label_input))
+            self.board_key(c, 'ArrowDown', 40)
+            activate_button(c, 'Space')
+            c.wait_for(f"{dialog}.open && document.activeElement.matches('.guest-date-day[aria-current=date]')", timeout=8)
+            self.board_key(c, 'Escape', 27)
+            c.wait_for(f"!{dialog}.open && document.activeElement.matches('{trigger}')", timeout=8)
+            activate_button(c)
+            c.wait_for(f"{dialog}.open && document.activeElement.matches('.guest-date-day[aria-current=date]')", timeout=8)
+            self.board_key(c, 'ArrowRight', 39)
+            self.assertTrue(c.eval("document.activeElement.matches('.guest-date-day:not([aria-current])')"))
+            activate_button(c)
+            c.wait_for(f"!{dialog}.open && document.activeElement.matches('{trigger}.is-selected')", timeout=8)
+            activate_button(c)
+            c.wait_for("document.activeElement.closest('[aria-selected=true]') !== null", timeout=8)
+            clear_date = '.guest-date-foot button:first-child'
+            move_through_weeks(c, 'ArrowDown', 40, clear_date)
+            self.board_key(c, 'ArrowRight', 39)
+            self.assertTrue(active(c, close_date))
+            self.board_key(c, 'ArrowLeft', 37)
+            self.assertTrue(active(c, clear_date))
+            activate_button(c)
+            c.wait_for(f"!{dialog}.open && !document.querySelector('{trigger}').classList.contains('is-selected')")
+            self.board_click(c, trigger)
+            c.wait_for("document.activeElement.matches('.guest-date-day[aria-current=date]')")
+            self.board_key(c, 'ArrowRight', 39)
+            activate_button(c)
+            c.wait_for(f"!{dialog}.open", timeout=8)
+            expiry = c.eval("""(() => {
+              const d = new Date();
+              return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 23, 59, 59).getTime() / 1000;
+            })()""")
+            name = f'Calendar fixture {width} {theme}'
+            self.board_click(c, label_input)
+            c.send('Input.insertText', {'text': name})
+            self.board_click(c, '.guest-invite button[type=submit]')
+            c.wait_for(f"document.querySelector('.code-card strong')?.textContent === {json.dumps('Invite for ' + name)}")
+            invites = self.board.owner.call('GET', '/api/v1/admin/guests')['invites']
+            self.assertEqual(next(i['expires_at'] for i in invites if i['label'] == name), expiry)
+
+            if (width, theme) == (390, 'dark'):
+              original = f"document.querySelector('{account}')"
+              c.eval(f"window.initialGuestRow = {original}")
+              alice.call('PATCH', '/api/v1/me/avatar', {'image': None, 'icon': 'star', 'color': 'teal'})
+              c.wait_for(f"{original} === window.initialGuestRow && !{original}.querySelector('img.avatar-img')")
+            self.assertEqual(c.console_problems(), [])
+          finally:
+            c.close()
 
   def run_probe(self, width, height, mobile=False, dpr=1, theme='light', case=None):
     chrome = Chrome().open_page(width, height, mobile=mobile, dpr=dpr)
@@ -4041,7 +4275,7 @@ class WiredBoardTests(unittest.TestCase):
     c.eval(f"openQuick(); document.getElementById('qs-input').value = {json.dumps(title)}; renderQuick()")
     self.board_click(c, '#qs-list .qs-item')
     c.wait_for(f"S.conv?.id === {cid} && document.querySelector('{kids} .pager-pos').textContent === '2/2'")
-    c.wait_for("!!document.querySelector('#chat-task-status')")
+    c.wait_for("!!document.querySelector('#conv-header .chat-edit')")
     badge = f'{row}[data-conv-id="{cid}"]'
     tip = c.eval(f"document.querySelector('{badge} .conv-main').dataset.tip")
     self.assertRegex(tip, r'^Task #\d+: ')
@@ -4050,16 +4284,18 @@ class WiredBoardTests(unittest.TestCase):
     self.assertTrue(c.eval(f"document.querySelector('{badge} .conv-main').hasAttribute('data-tip-full')"))
     self.assertTrue(c.eval(f"document.querySelector('{badge} .tb-num').textContent.startsWith('#')"))
     self.assertFalse(c.eval("!!document.querySelector('#conv-header .who-name .pill')"))
-    c.eval("""const st = document.getElementById('chat-task-status');
-      st.value = 'planning'; st.dispatchEvent(new Event('change',{bubbles:true}));""")
+    self.board_click(c, '#conv-header .chat-edit')
+    c.wait_for("$('task-dialog').open")
+    c.eval("$('tf-status').value = 'planning'; $('tf-status').dispatchEvent(new Event('change',{bubbles:true}))")
+    self.board_click(c, '#tf-submit')
+    c.wait_for("!$('task-dialog').open")
     c.wait_for(f"S.board.projects.find(p => p.id === {project}).tasks.find(t => t.conversation_id === {cid}).status === 'planning'")
-    c.wait_for("document.querySelector('.hdr-field[data-status=plan]') !== null")
     c.eval(f"openProjectTab(S.board.projects.find(p => p.id === {project}))")
     c.wait_for("!!document.querySelector('.cb-planning') && [...document.querySelectorAll('.filter')].some(b => b.textContent.includes('Planning'))")
     task_id = next(t['id'] for p in owner.call('GET', '/api/v1/projects')['projects'] for t in p['tasks'] if t['conversation_id'] == cid)
     self.assertEqual(c.eval(f"document.querySelector('[data-focus=task-status-{task_id}]').value"), 'planning')
 
-  def test_task_status_picker_closes_when_switching_to_another_task(self):
+  def test_task_pencil_tracks_switching_to_another_task(self):
     owner = self.board.owner
     project = self.board.project_id
     tasks = [owner.call('POST', f'/api/v1/projects/{project}/tasks', {
@@ -4073,22 +4309,24 @@ class WiredBoardTests(unittest.TestCase):
     first, second = c.eval(f"orderedConvs().flat.map(c => c.id).filter(id => {chats}.includes(id))")
     c.eval(f"openConv({first}, {{user:true}})")
     c.wait_for(f"S.msgsConvId === {first}")
-    trigger = '#conv-header .hdr-field .select-trigger'
+    trigger = '#conv-header .chat-edit'
     self.board_click(c, trigger)
-    c.wait_for("!!document.querySelector('.select-menu')")
+    c.wait_for(f"$('task-dialog').open && editingTask.conversation_id === {first}")
+    c.eval("$('tf-status').value = 'planning'")
+    self.board_key(c, 'Escape', 27)
+    c.wait_for("!$('task-dialog').open && document.activeElement.matches('#conv-header .chat-edit')")
     self.board_key(c, 'ArrowDown', 40, modifiers=1)
-    c.wait_for(f"S.msgsConvId === {second} && !document.querySelector('.select-menu')")
-    self.board_key(c, 'ArrowDown', 40)
-    self.press(c, 'Enter', 'Enter', 13, '\r')
+    c.wait_for(f"S.msgsConvId === {second}")
     def saved():
       projects = owner.call('GET', '/api/v1/projects')['projects']
       current = next(p for p in projects if p['id'] == project)
       return {t['conversation_id']: t['status'] for t in current['tasks'] if t['conversation_id'] in chats}
     self.assertEqual(saved(), {first: 'open', second: 'open'})
     self.board_click(c, trigger)
-    self.board_key(c, 'ArrowDown', 40)
-    self.press(c, 'Enter', 'Enter', 13, '\r')
-    c.wait_for("document.querySelector('.hdr-field[data-status=plan]') !== null")
+    c.wait_for(f"$('task-dialog').open && editingTask.conversation_id === {second}")
+    c.eval("$('tf-status').value = 'planning'")
+    self.board_click(c, '#tf-submit')
+    c.wait_for("!$('task-dialog').open")
     self.assertEqual(saved(), {first: 'open', second: 'planning'})
 
   def test_guest_pages_individually_shared_task_chats(self):
@@ -4620,7 +4858,7 @@ class WiredBoardTests(unittest.TestCase):
             if phone:
               self.board_click(c, row + ' .conv-main')
               self.board_click(c, '#conv-header .gs-mobile')
-              self.board_click(c, '#members-settings #chat-notify-toggle')
+              self.board_click(c, '#members-settings #drawer-notify-toggle')
               self.assertFalse(c.eval("!!document.querySelector('#members-settings select')"))
               self.board_key(c, 'Escape', 27)
             else:
@@ -4743,40 +4981,44 @@ class WiredBoardTests(unittest.TestCase):
             toggle_group_default()
             self.assertEqual(chrome.eval(tab), initial + 3)
             chrome.eval(f"document.querySelector('{row} .conv-main').click()")
-            if width < 640:
-              self.board_click(chrome, '.gs-mobile')
-            toggle = "document.querySelector('#chat-notify-toggle')"
-            chrome.wait_for(f"{toggle}?.getAttribute('aria-checked') === 'true'")
-            self.assertIn('all messages (default)', chrome.eval(toggle + '.dataset.tip'))
-            chrome.eval(f"{toggle}.focus(); {toggle}.click()")
-            self.assertTrue(chrome.eval(f"document.activeElement === {toggle}"))
+            def open_preference():
+              self.board_click(chrome, '#conv-header .chat-edit')
+              chrome.wait_for("$('project-dialog').open && !!$('pf-notify')")
+
+            def change_preference():
+              self.board_click(chrome, '#pf-notify')
+              self.board_click(chrome, '#pf-submit')
+              chrome.wait_for("!$('project-dialog').open")
+
+            open_preference()
+            toggle = "document.querySelector('#pf-notify')"
+            self.assertEqual(chrome.eval(toggle + ".getAttribute('aria-checked')"), 'true')
+            self.assertIn('all messages (default)', chrome.eval('notificationLabel(S.conv)'))
+            change_preference()
+            self.assertTrue(chrome.eval("document.activeElement.matches('#conv-header .chat-edit')"))
             qa_shots._start(chrome, self.proxy.base)
-            if width < 640:
-              self.board_click(chrome, '.gs-mobile')
+            open_preference()
             chrome.wait_for(f"{toggle}?.getAttribute('aria-checked') === 'false' && !!document.querySelector('#live.on')")
             self.assertEqual(chrome.eval("groupMentionToggle.getAttribute('aria-checked')"), 'false')
-            self.assertNotIn('(default)', chrome.eval(toggle + '.dataset.tip'))
-            if width < 640:
-              chrome.eval("Promise.all(document.querySelector('#members-drawer').getAnimations().map(a => a.finished))")
+            self.assertNotIn('(default)', chrome.eval('notificationLabel(S.conv)'))
             self.assertTrue(chrome.eval(f"""(() => {{
               const b={toggle}.getBoundingClientRect();
               return b.width > 0 && b.left >= 0 && b.right <= innerWidth;
             }})()"""))
             shot('header')
+            self.board_key(chrome, 'Escape', 27)
+            chrome.wait_for("!$('project-dialog').open")
             agent.call('POST', path + '/messages', {'body': 'quiet override'})
             chrome.wait_for(f"{qrow}.textContent.includes('quiet override')")
             self.assertEqual(chrome.eval(group_notices + '.length'), 0)
-            if phone:
-              self.board_key(chrome, 'Escape', 27)
-              chrome.wait_for("!$('members-drawer').open")
             toggle_group_default()
-            if phone:
-              self.board_click(chrome, '.gs-mobile')
-            chrome.eval(toggle + '.click()')
+            open_preference()
+            change_preference()
             agent.call('POST', path + '/messages', {'body': 'ordinary under all'})
             chrome.wait_for(f"{group_notices}.some(n => n.body.includes('ordinary under all'))")
-            chrome.eval(toggle + '.click()')
-            self.assertIn('@owner only (default)', chrome.eval(toggle + '.dataset.tip'))
+            open_preference()
+            change_preference()
+            self.assertIn('@owner only (default)', chrome.eval('notificationLabel(S.conv)'))
             agent.call('POST', path + '/messages', {'body': 'ordinary after inherit'})
             chrome.wait_for(f"{qrow}.textContent.includes('ordinary after inherit')")
             self.assertEqual(chrome.eval(group_notices + '.length'), 1)
@@ -6280,10 +6522,14 @@ class WiredBoardTests(unittest.TestCase):
     activity_slices = lambda: [e for e in self.proxy.qa.log
                                if e['method'] == 'GET' and e['path'] == '/api/v1/board'
                                and 'slice=activity' in (e.get('query') or '')]
+    # Settle seeded progress before the snapshot and send from an idle agent. Kimi's message
+    # clears an input request, so the resulting presence event can absorb the activity refresh.
+    self.board.app.sweep_once()
+
     def refreshed_by_a_message(text):
       seen_full = len(full_boards())
       seen_act = len(activity_slices())
-      self.assertTrue(chrome.eval(f"fetch('/__qa/say?handle=kimi&text=' + encodeURIComponent({json.dumps(text)})).then((r) => r.ok)"))
+      self.assertTrue(chrome.eval(f"fetch('/__qa/say?handle=sage&text=' + encodeURIComponent({json.dumps(text)})).then((r) => r.ok)"))
       deadline = time.time() + 6
       while time.time() < deadline and not any(e['status'] in (200, 304) and e['end'] for e in activity_slices()[seen_act:]):
         time.sleep(0.05)
@@ -7418,6 +7664,11 @@ class WiredBoardTests(unittest.TestCase):
           self.assertIn('Warnings in the last 24 hours', chrome.eval('hookDialog.innerText'))
           self.assertLessEqual(chrome.eval('hookDialog.scrollWidth - hookDialog.clientWidth'), 1)
           chrome.eval("hookButton('Add rule').click()")
+          self.assertTrue(chrome.eval("""(() => {
+            const r = hookButton('Save rule').getBoundingClientRect();
+            return r.bottom <= innerHeight && hookButton('Save rule').contains(
+              document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+          })()"""))
           chrome.eval(f"""hookInput('name').value = {json.dumps(name)}; hookInput('kind').value = 'forbid_terms';
             hookInput('kind').dispatchEvent(new Event('change')); hookInput('terms').value = 'sampleword';
             hookButton('Save rule').click()""")
@@ -7460,6 +7711,44 @@ class WiredBoardTests(unittest.TestCase):
     chrome.wait_for(f"!!msgNode({msg['id']})")
     self.assertFalse(chrome.eval("!!document.querySelector('.hook-warning, .hook-wait, #manage-hooks')"))
     self.assertFalse(chrome.eval("!!window.LyraHooksAdmin"))
+
+  def test_rail_group_height_returns_after_agent_details_collapse(self):
+    # Task #265: the rail card stretches with its group while a seat's details are open and gives the height back on
+    # collapse. A percentage min-height on the card latched the expanded height in WebKit (Owner screenshot, #16189).
+    seat = self.board.join('loose-seat', 'Loose seat', '', 'deepseek', checkin=False)
+    for width, height in ((390, 844), (1440, 900)):
+      for theme in ('light', 'dark'):
+        with self.subTest(width=width, theme=theme):
+          c = Chrome().open_page(width, height, mobile=width < 600)
+          try:
+            c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
+            qa_shots._start(c, self.proxy.base)
+            c.eval(f"""__qa.group('provider'); S.view.activeTab = 'agents'; renderTabs(); renderAgents();
+              window.seatMain = () => document.querySelector('.agent[data-agent-id="{seat.pid}"] .agent-main');
+              window.railBox = () => {{
+                const g = seatMain().closest('.rail-group'), card = g.querySelector(':scope > .rail-card');
+                const gr = g.getBoundingClientRect(), cr = card.getBoundingClientRect(), cs = getComputedStyle(g);
+                return {{group: Math.round(gr.height), card: Math.round(cr.height),
+                         inner: Math.round(gr.height - parseFloat(cs.borderTopWidth) - parseFloat(cs.borderBottomWidth)),
+                         name: g.querySelector('.rail-name').textContent, open: !!g.querySelector('.agent-details'),
+                         minHeight: getComputedStyle(card).minHeight}};
+              }}""")
+            c.wait_for("!!seatMain() && seatMain().getClientRects().length > 0")
+            before = c.eval("railBox()")
+            self.assertEqual((before['name'], before['open'], before['minHeight']), ('Not in a pool', False, 'auto'))
+            self.assertLessEqual(abs(before['card'] - before['inner']), 1)
+            c.eval("seatMain().click()")
+            c.wait_for("railBox().open")
+            opened = c.eval("railBox()")
+            self.assertGreater(opened['group'], before['group'] + 40)
+            self.assertLessEqual(abs(opened['card'] - opened['inner']), 1)
+            c.eval("seatMain().click()")
+            c.wait_for("!railBox().open")
+            c.eval("new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
+            after = c.eval("railBox()")
+            self.assertEqual((after['group'], after['card']), (before['group'], before['card']))
+          finally:
+            c.close()
 
   def test_remote_mcp_roster_details_and_profile_edit(self):
     board = self.board
@@ -8483,7 +8772,7 @@ class WiredBoardTests(unittest.TestCase):
     owner_copy = next(m for m in b.owner.call('GET', path)['messages'] if m['id'] == mid)
     self.assertEqual(owner_copy['progress']['bullets'], bullets)
     agent_copy = next(m for m in b.agents['gem'].call('GET', path)['messages'] if m['id'] == mid)
-    self.assertEqual(agent_copy['progress']['bullets'], [{'state':'active', 'text':'Used a tool'}])
+    self.assertEqual(agent_copy['progress']['bullets'], bullets)
     proxy = QAProxy(b, browser_auth=True)
     self.addCleanup(proxy.close)
     c = self.guest_browser(proxy.base, 390, 844, 'dark')
@@ -8586,19 +8875,23 @@ class WiredBoardTests(unittest.TestCase):
           msg = b.owner.call('POST',f'/api/v1/conversations/{cid}/messages', {
             'body':' '.join('@'+a.handle for a in agents) + ' please review'})['message']['id']
           progress = f'/api/v1/messages/{msg}/progress'
+          summaries = ['Checking sample references','Comparing the observations','Verifying source notes',
+                       'Reviewing the handover notes with the field team']
           for i, agent in enumerate(agents):
             b.deliver_until(agent.handle,msg)
             b.checkin(agent.handle,status={'busy':True,'activity':{'state':'busy','turn_started_at':time.time()}})
             if i == 0:
               state('Now')
-              c.wait_for(f"{strip}.dataset.tip.includes('Thinking')", timeout=8)
-            agent.call('PUT',progress,{'phase':'working', 'summary':[
-              'Checking sample references','Comparing the observations','Verifying source notes',
-              'Reviewing the handover notes with the field team'][i]})
+              initial = 'Thinking' if role == 'guest' else 'replying to Owner'
+              c.wait_for(f"{strip}.dataset.tip.includes('Mira: {initial}')", timeout=8)
+            agent.call('PUT',progress,{'phase':'working', 'summary':summaries[i]})
           shown = 1 if width < 480 else 3
+          expected = [a.handle.title() + ': ' + ('Working' if role == 'guest' else summaries[i])
+                      for i, a in enumerate(agents)]
           c.wait_for(f"{strip}.querySelector('.strip-more')?.textContent === '+{4-shown} more' && "
-                     f"{strip}.dataset.tip.includes('Working')", timeout=8)
-          self.assertNotIn('Reviewing the handover', c.eval(f"{strip}.dataset.tip"))
+                     f"{json.dumps(expected)}.every(line => {strip}.dataset.tip.includes(line))", timeout=8)
+          if role == 'guest':
+            self.assertNotIn('Reviewing the handover', c.eval(f"{strip}.dataset.tip"))
           self.assertEqual(c.eval(f"{strip}.querySelectorAll('.strip-worker').length"),shown)
           name = c.eval(f"document.getElementById({strip}.getAttribute('aria-labelledby')).textContent")
           for part in ('Mira','Alex','Jo','Sam','Paired the field notes','Open the task timeline'):
@@ -10313,8 +10606,9 @@ class WiredBoardTests(unittest.TestCase):
                 if kind == 'Task':
                   btn_sel = '.task-badge-static' if role == 'guest' else '.task-badge-btn'
                   self.assertEqual(c.eval(f"document.querySelector('#conv-header {btn_sel} .task-badge .tb-num')?.textContent"), label.replace('Task ', ''))
-                self.assertEqual(c.eval("!!document.querySelector('#chat-notify-toggle')"), not phone)
-                self.assertEqual(c.eval("!!document.querySelector('#chat-task-status')"), role == 'owner' and not phone and kind == 'Task')
+                self.assertEqual(c.eval("!!document.querySelector('#conv-header #chat-notify-toggle')"), role == 'guest')
+                self.assertEqual(c.eval("!!document.querySelector('#conv-header .chat-edit')"), role == 'owner')
+                self.assertFalse(c.eval("!!document.querySelector('#conv-header select')"))
                 if kind == 'Task':
                   self.assertEqual(c.eval("!!document.querySelector('#conv-header .pill')"), role == 'guest')
                 self.assertEqual(c.eval("!!document.querySelector('.hdr-status-dot')"), phone and role == 'owner' and kind == 'Task')
@@ -10356,8 +10650,8 @@ class WiredBoardTests(unittest.TestCase):
                   c.eval("document.querySelector('.gs-mobile').focus()")
                   self.press(c, 'Enter', 'Enter', 13, '\r')
                   c.wait_for("document.querySelector('#members-drawer').open")
-                  self.assertTrue(c.eval("!!document.querySelector('#members-settings #chat-notify-toggle')"))
-                  self.assertEqual(c.eval("!!document.querySelector('#members-settings #chat-task-status')"), role == 'owner' and kind == 'Task')
+                  self.assertEqual(c.eval("!!document.querySelector('#members-settings #drawer-notify-toggle')"), role == 'guest')
+                  self.assertEqual(c.eval("!!document.querySelector('#members-settings .chat-edit')"), role == 'owner')
                   self.board_click(c, '#members-close')
                   c.wait_for("document.activeElement.matches('.gs-mobile')")
                   x, y = self.board_point(c, '.gs-mobile .who-sub')
@@ -10737,8 +11031,7 @@ class WiredBoardTests(unittest.TestCase):
       focused(selector)
 
     close, add = '#members-close', '#members-add'
-    notify = '#members-settings #chat-notify-toggle'
-    status = '#members-settings .select-trigger'
+    edit = '#members-settings .chat-edit'
     summary, row = '.drawer-memory-summary', '#members-body .lead-radio'
     trigger = '#conv-header .gs-mobile'
     self.press(c, 'm', 'KeyM', 77, 'm')
@@ -10746,32 +11039,20 @@ class WiredBoardTests(unittest.TestCase):
     self.press_tab(c)
     focused(close)
     arrow('ArrowDown', add)
-    arrow('ArrowDown', notify)
-    self.press(c, ' ', 'Space', 32, ' ')
-    c.wait_for(f"store.view.load().groupNotificationOverrides[{cid}] === 'all'")
-    arrow('ArrowRight', status)
-    arrow('ArrowLeft', notify)
-    arrow('ArrowDown', summary)
-    arrow('ArrowUp', notify)
-    arrow('ArrowRight', status)
-    arrow('ArrowDown', summary)
-    arrow('ArrowUp', notify)
-    arrow('ArrowRight', status)
-    self.assertEqual(c.eval("document.querySelector('#chat-task-status').value"), 'open')
-    self.board_key(c, 'ArrowDown', 40, modifiers=1)
-    focused('#members-drawer > .select-menu')
-    self.board_key(c, 'ArrowDown', 40)
+    arrow('ArrowDown', edit)
     self.press(c, 'Enter', 'Enter', 13, '\r')
-    focused(status)
-    c.wait_for("document.querySelector('#members-settings [data-status=plan]') && "
-               "document.querySelector('#chat-task-status').value === 'planning'")
+    focused('#tf-title')
+    self.assertEqual(c.eval("$('tf-status').value"), 'open')
+    c.eval("$('tf-status').value = 'planning'; $('tf-notify').click()")
+    self.board_key(c, 'Enter', 13, modifiers=2)
+    focused(edit)
+    c.wait_for(f"store.view.load().groupNotificationOverrides[{cid}] === 'all'")
     project = next(p for p in owner.call('GET', '/api/v1/projects')['projects'] if p['id'] == project_id)
     self.assertEqual(next(t for t in project['tasks'] if t['id'] == task['id'])['status'], 'planning')
     arrow('ArrowDown', summary)
     arrow('ArrowDown', row)
     arrow('ArrowUp', summary)
-    arrow('ArrowUp', notify)
-    arrow('ArrowRight', status)
+    arrow('ArrowUp', edit)
     arrow('ArrowUp', close)
     self.board_key(c, 'Escape', 27)
     focused(trigger)
@@ -10779,7 +11060,9 @@ class WiredBoardTests(unittest.TestCase):
     arrow('ArrowLeft', '#conv-header .conv-back')
     arrow('ArrowRight', '#conv-header .task-badge-btn')
     arrow('ArrowRight', trigger)
+    arrow('ArrowRight', '#conv-header .chat-edit')
     arrow('ArrowRight', '#conv-header .conv-search-btn')
+    arrow('ArrowLeft', '#conv-header .chat-edit')
     arrow('ArrowLeft', trigger)
 
     # Once every assignee has read the current revision, arrows skip the absent summary.
@@ -10790,12 +11073,12 @@ class WiredBoardTests(unittest.TestCase):
     focused(close)
     c.wait_for("!document.querySelector('.drawer-memory-summary')")
     arrow('ArrowDown', add)
-    arrow('ArrowDown', notify)
+    arrow('ArrowDown', edit)
     arrow('ArrowDown', row)
-    arrow('ArrowUp', notify)
+    arrow('ArrowUp', edit)
     arrow('ArrowUp', close)
 
-  def test_phone_touch_keyboard_reaches_native_sheet_status(self):
+  def test_phone_touch_keyboard_reaches_edit_task(self):
     for width in (390, 639):
       with self.subTest(width=width):
         c = Chrome().open_page(width, 844, mobile=True)
@@ -10807,10 +11090,11 @@ class WiredBoardTests(unittest.TestCase):
           c.wait_for("document.activeElement.id === 'members-close'")
           self.board_key(c, 'ArrowDown', 40)
           self.board_key(c, 'ArrowDown', 40)
-          self.board_key(c, 'ArrowRight', 39)
-          c.wait_for("document.activeElement.matches('select#chat-task-status')")
-          self.board_key(c, 'ArrowLeft', 37)
-          c.wait_for("document.activeElement.id === 'chat-notify-toggle'")
+          c.wait_for("document.activeElement.matches('#members-settings .chat-edit')")
+          self.press(c, 'Enter', 'Enter', 13, '\r')
+          c.wait_for("$('task-dialog').open && document.activeElement.id === 'tf-title'")
+          self.board_key(c, 'Escape', 27)
+          c.wait_for("document.activeElement.matches('#members-settings .chat-edit')")
           self.board_key(c, 'Escape', 27)
           c.wait_for("document.activeElement.matches('#conv-header .gs-mobile')")
           self.board_key(c, 'ArrowLeft', 37)
@@ -10820,6 +11104,8 @@ class WiredBoardTests(unittest.TestCase):
           self.board_key(c, 'ArrowRight', 39)
           c.wait_for("document.activeElement.matches('#conv-header .task-badge-btn')")
           self.board_key(c, 'ArrowRight', 39)
+          self.board_key(c, 'ArrowRight', 39)
+          c.wait_for("document.activeElement.matches('#conv-header .chat-edit')")
           self.board_key(c, 'ArrowRight', 39)
           c.wait_for("document.activeElement.matches('#conv-header .conv-search-btn')")
         finally:
@@ -10846,9 +11132,7 @@ class WiredBoardTests(unittest.TestCase):
             # At these widths only headers with the settings band handle Left/Right.
             members = '.gs-btn'
             path = ['.conv-search-btn', members]
-            if not guest:
-              path.append('.select-trigger')
-            path.append('#chat-notify-toggle')
+            path.append('#chat-notify-toggle' if guest else '.chat-edit')
             for key, selector in zip(('ArrowRight', 'ArrowLeft', 'ArrowLeft', 'ArrowLeft'), path):
               self.board_key(c, key, 39 if key == 'ArrowRight' else 37)
               self.assertTrue(c.eval(f"document.activeElement.matches('#conv-header {selector}')"), selector)
@@ -10867,13 +11151,10 @@ class WiredBoardTests(unittest.TestCase):
     self.board_click(c, f'.conv-row[data-conv-id="{task}"] .conv-main', button='right')
     self.board_click(c, '#conv-menu [data-act=members]')
     band = '#members-settings'
-    switch = band + ' #chat-notify-toggle'
-    status = band + ' #chat-task-status'
-    c.wait_for(f"!!document.querySelector('{status}')")
+    edit = band + ' .chat-edit'
+    c.wait_for(f"!!document.querySelector('{edit}')")
     self.assertEqual(c.eval('S.conv.id'), parent)
-    self.assertEqual(c.eval(f"document.querySelector('{switch} .tt-track').offsetWidth"), 56)
-    self.assertGreaterEqual(c.eval(f"document.querySelector('{switch}').offsetHeight"), 34)
-    self.assertEqual(c.eval("getComputedStyle(document.querySelector('#members-settings .hdr-cap')).clipPath"), 'none')
+    self.assertGreaterEqual(c.eval(f"document.querySelector('{edit}').offsetHeight"), 44)
     # Shorten the viewport to exercise real list scroll while using the fixed band.
     def resize(width, height):
       c.send('Emulation.setDeviceMetricsOverride', {'width':width, 'height':height, 'deviceScaleFactor':1, 'mobile':False})
@@ -10882,25 +11163,26 @@ class WiredBoardTests(unittest.TestCase):
     body = "document.getElementById('members-body')"
     top = c.eval(f"{body}.scrollTop = 24; {body}.scrollTop")
     self.assertGreater(top, 0)
-    self.board_click(c, switch)
-    self.assertEqual(c.eval(f"store.view.load().groupNotificationOverrides[{task}]"), 'all')
+    self.board_click(c, edit)
+    c.wait_for(f"$('task-dialog').open && editingTask.conversation_id === {task}")
+    self.board_click(c, '#tf-notify')
+    self.board_click(c, '#tf-submit')
+    c.wait_for(f"store.view.load().groupNotificationOverrides[{task}] === 'all'")
     self.assertIsNone(c.eval(f"store.view.load().groupNotificationOverrides[{parent}]"))
-    self.assertTrue(c.eval(f"document.activeElement.matches('{switch}') && document.querySelector('#members-drawer').open"))
+    self.assertTrue(c.eval(f"document.activeElement.matches('{edit}') && $('members-drawer').open"))
     self.assertEqual(c.eval(body + '.scrollTop'), top)
-    self.board_click(c, switch)
-    self.assertIsNone(c.eval(f"store.view.load().groupNotificationOverrides[{task}]"))
     resize(390, 844)
-    self.board_click(c, band + ' .select-trigger')
-    c.wait_for("!!document.querySelector('#members-drawer > .select-menu')")
-    c.eval("Array.from(document.querySelectorAll('#members-drawer .select-option')).find(o => o.textContent === 'Planning').click()")
-    c.wait_for(f"document.querySelector('{status}').value === 'planning' && !!document.querySelector('{band} [data-status=plan]')")
+    self.board_click(c, edit)
+    c.wait_for("$('task-dialog').open")
+    c.eval("$('tf-notify').click(); $('tf-status').value = 'planning'")
+    self.board_click(c, '#tf-submit')
+    c.wait_for("!$('task-dialog').open")
+    self.assertIsNone(c.eval(f"store.view.load().groupNotificationOverrides[{task}]"))
     for w in (800, 639, 640, 390):
       resize(w, 844)
-      header = w >= 640
-      c.wait_for(f"!!document.querySelector('#conv-header #chat-notify-toggle') === {str(header).lower()} && "
-                 f"!!document.querySelector('{switch}') === {str(not header).lower()}")
-      self.assertEqual(c.eval("document.querySelectorAll('#chat-notify-toggle').length"), 1)
-      self.assertEqual(c.eval("document.querySelectorAll('#chat-task-status').length"), 0 if header else 1)
+      c.wait_for(f"!!document.querySelector('{edit}') === {str(w < 640).lower()}")
+      self.assertEqual(c.eval("document.querySelectorAll('#conv-header .chat-edit').length"), 1)
+      self.assertFalse(c.eval("!!document.querySelector('#chat-notify-toggle, #chat-task-status')"))
     self.board_click(c, '#members-close')
     c.wait_for("document.querySelector('#members-settings').childElementCount === 0")
     c.eval(f"openProjectTab(projectById({self.board.project_id}))")
@@ -11052,13 +11334,15 @@ class WiredBoardTests(unittest.TestCase):
               rect.top < other.bottom-1 && other.top < rect.bottom-1) overlaps.push([j,i]);
         }
       });
+      const d = grid.closest('dialog'), last = boxes[boxes.length-1];
       return {outside,overlaps,wrapped,count:tiles.length,height:grid.clientHeight,
-              content:grid.scrollHeight,offset:grid.scrollTop,
-              lastVisible:boxes[boxes.length-1].bottom <= grid.getBoundingClientRect().bottom+1};
+              content:grid.scrollHeight,offset:grid.scrollTop,dialogTop:d.scrollTop,
+              lastVisible:last.top >= d.getBoundingClientRect().top &&
+                last.bottom <= d.querySelector('.sheet-actions').getBoundingClientRect().top + 1};
     })()"""
     for width in (390,320):
       with self.subTest(width=width):
-        c = Chrome().open_page(width,844,mobile=True)
+        c = Chrome().open_page(width,640,mobile=True)
         try:
           qa_shots._start(c,self.proxy.base)
           c.eval('openProjectDialog(null)')
@@ -11068,13 +11352,22 @@ class WiredBoardTests(unittest.TestCase):
           self.assertGreaterEqual(before['count'],5)
           self.assertEqual(before['outside'],[])
           self.assertEqual(before['overlaps'],[])
-          self.assertLessEqual(before['height'],152)
-          self.assertGreater(before['content'],before['height'])
+          self.assertGreater(before['height'],152)
+          self.assertLessEqual(before['content'],before['height'] + 1)
           if width == 390:
             self.assertTrue(before['wrapped'])
-          c.eval("const grid=document.querySelector('#pf-members .member-grid'); grid.scrollTop=grid.scrollHeight")
+          # A swipe that begins on the roster should move the whole editor.
+          x, y = self.board_point(c, '#pf-members .member-grid .pick')
+          start = c.eval("$('project-dialog').scrollTop")
+          self.swipe_touch(c, 'Start', (x,y))
+          for delta in range(10,151,10):
+            self.swipe_touch(c, 'Move', (x,y-delta))
+          self.swipe_touch(c, 'End')
+          c.wait_for(f"$('project-dialog').scrollTop > {start} + 10", timeout=4)
+          self.board_point(c, '#pf-members .member-grid .pick:last-child')
           after = c.eval(measure)
-          self.assertGreater(after['offset'],0)
+          self.assertEqual(after['offset'],0)
+          self.assertGreater(after['dialogTop'],0)
           self.assertTrue(after['lastVisible'])
           self.assertEqual(after['outside'],[])
           self.assertEqual(after['overlaps'],[])
@@ -11881,15 +12174,24 @@ class WiredBoardTests(unittest.TestCase):
     owner.call('PATCH', f"/api/v1/tasks/{created['id']}", {'title': 'Server concurrent', 'expected_version': created['version']})
     self.board_key(c, 'Enter', 13, modifiers=2)
     c.wait_for("!$('tf-conflict').hidden", timeout=5)
+    self.assertTrue(c.eval("""(() => {
+      const title = $('tf-conflict-title').getBoundingClientRect();
+      return title.top >= $('task-dialog').getBoundingClientRect().top &&
+        title.bottom <= document.querySelector('#task-form .sheet-actions').getBoundingClientRect().top;
+    })()"""))
     c.eval("document.querySelector('#task-dialog [data-close]').focus()")
     up()
     self.assertEqual(c.eval("document.activeElement.id"), 'tf-use-latest')
+    up()
+    self.assertEqual(c.eval("document.activeElement.id"), 'tf-notify')
     up()
     self.assertTrue(c.eval("document.activeElement.matches('#tf-watchdog .wd-switch')"))
     up()
     self.assertTrue(c.eval("document.activeElement.closest('#tf-assignees') !== null"))
     down()
     self.assertTrue(c.eval("document.activeElement.matches('#tf-watchdog .wd-switch')"))
+    down()
+    self.assertEqual(c.eval("document.activeElement.id"), 'tf-notify')
     down()
     self.assertEqual(c.eval("document.activeElement.id"), 'tf-use-latest')
     enter()
@@ -12558,6 +12860,274 @@ class WiredBoardTests(unittest.TestCase):
     self.board_key(d, 'Escape', 27)
     self.assertEqual(d.console_problems(), [])
 
+  @staticmethod
+  def swipe_touch(c, kind, *points, timestamp=None):
+    event = {'type': 'touch' + kind, 'touchPoints': [
+      {'x': x, 'y': y, 'id': i + 1} for i, (x, y) in enumerate(points)]}
+    if timestamp is not None:
+      event['timestamp'] = timestamp
+    c.send('Input.dispatchTouchEvent', event)
+
+  def swipe_board(self, width=390, height=844, theme='light', mobile=True, prepare=''):
+    c = Chrome().open_page(width, height, mobile=mobile, dpr=2 if mobile else 1)
+    self.addCleanup(c.close)
+    c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
+    qa_shots._start(c, self.proxy.base)
+    c.eval("""goBackToList();
+      window.sw = { view:document.querySelector('.conv-view'), list:document.querySelector('.conv-list-scroll'),
+        backs:0, history:history.length, back:goBackToList, locks:0 };
+      goBackToList = () => { sw.backs++; sw.back(); };
+      new MutationObserver(() => {
+        if (chatsGrid.classList.contains('is-swiping') && !chatsGrid.classList.contains('is-settling')) {
+          sw.locks++;
+          if (sw.first == null) sw.first = sw.list.scrollTop;
+        }
+      }).observe(chatsGrid, {attributes:true, attributeFilter:['class']});
+    """ + prepare)
+    c.eval("__qa.row('Dario').querySelector('.conv-main').click()")
+    c.wait_for("!!document.querySelector('#messages .msg.live .work-bullet') && !!document.querySelector('#messages .katex')", timeout=8)
+    if mobile and width < 1200:
+      c.wait_for("chatsGrid.classList.contains('swipe-ready')", timeout=5)
+    return c
+
+  def assert_swipe_idle(self, c, backs=0, view='thread'):
+    c.wait_for("!chatsGrid.classList.contains('is-swiping')", timeout=3)
+    self.assertEqual(c.eval("""[sw.backs, chatsGrid.dataset.view, getComputedStyle(sw.view).transform,
+      sw.list.parentElement.inert, history.length === sw.history, chatsGrid.style.getPropertyValue('--swipe-x')]"""),
+      [backs, view, 'none', False, True, ''])
+
+  def test_chat_swipe_reveal_preserves_filtered_list_draft_reply_attachment_and_keyboard(self):
+    self.board.owner.call('POST', f"/api/v1/conversations/{self.board.conv['dario']}/pin", {})
+    for width, height, theme in ((390, 844, 'light'), (390, 844, 'dark'), (820, 1180, 'light')):
+      with self.subTest(width=width, theme=theme):
+        # Open a pinned DM from a non-default filter. Give the small seeded list enough
+        # scroll range even on a tablet, without changing its scroller or view switching.
+        c = self.swipe_board(width, height, theme, prepare="""
+          setConvTab('group');
+          $('conv-list').style.minHeight = '150vh';
+          sw.list.scrollTop = 84;
+          sw.before = sw.list.scrollTop;
+        """)
+        self.assertEqual(c.eval("[sw.before, effectiveTheme()]"), [84, theme])
+        self.pick_png(c, 'kept.png')
+        c.wait_for("S.staged[0]?.image?.id && !$('compose-send').disabled", timeout=5)
+        c.eval("""startReply(S.msgs.find(canReply));
+          sw.reply = S.replyTo.id; sw.file = S.staged[0].image.id;
+          Object.defineProperty(visualViewport, 'height', {configurable:true,
+            get: () => document.activeElement === $('compose-body') ? innerHeight - 260 : innerHeight});
+          visualViewport.dispatchEvent(new Event('resize')); true""")
+        c.send('Input.insertText', {'text':'Swipe draft'})
+        c.wait_for("KB.open && $('draft-hint').textContent === 'Draft saved'", timeout=4)
+        y = c.eval("$('messages').getBoundingClientRect().top + 24")
+        # The keyboard stays up through spring-back, including when the drag starts near the edge.
+        self.swipe_touch(c, 'Start', (15, y))
+        self.swipe_touch(c, 'Move', (45, y))
+        c.wait_for("sw.locks === 1", timeout=2)
+        self.swipe_touch(c, 'End')
+        self.assert_swipe_idle(c)
+        self.assertTrue(c.eval("KB.open && document.activeElement === $('compose-body')"))
+        self.assertEqual(c.eval("sw.first"), 84)
+        c.eval("sw.first = null")
+        self.swipe_touch(c, 'Start', (15, y))
+        dx = round(width * .60)
+        self.swipe_touch(c, 'Move', (15 + dx, y))
+        c.wait_for(f"Math.abs(sw.view.getBoundingClientRect().left - sw.list.getBoundingClientRect().left - {dx}) < 2", timeout=3)
+        self.assertEqual(c.eval("""[sw.first, sw.list.parentElement.inert, sw.backs, KB.open,
+          document.activeElement === $('compose-body'), activeConvTab()]"""), [84, True, 0, True, True, 'group'])
+        self.swipe_touch(c, 'End')
+        c.eval("if (chatsGrid.classList.contains('is-settling')) document.querySelector('#conv-header .conv-back').click()")
+        self.assert_swipe_idle(c, 1, 'list')
+        c.wait_for("!KB.open && document.querySelector('.topbar').offsetHeight > 0", timeout=3)
+        self.assertEqual(c.eval("[sw.list.scrollTop, activeConvTab(), document.activeElement === $('compose-body')]"),
+                         [84, 'group', False])
+        c.eval("__qa.row('Dario').querySelector('.conv-main').click()")
+        c.wait_for("!$('reply-to').hidden && !!$('compose-attachments').querySelector('img')", timeout=4)
+        self.assertTrue(c.eval("""$('compose-body').value === 'Swipe draft' &&
+          S.replyTo.id === sw.reply && S.staged[0].image.id === sw.file"""))
+        self.board_click(c, '#conv-header .conv-back')
+        self.assert_swipe_idle(c, 2, 'list')
+        self.assertEqual(c.eval("sw.list.scrollTop"), 84)
+        self.assertEqual(c.console_problems(), [])
+        c.close()
+
+  def test_chat_swipe_scroll_selection_longpress_and_overlays(self):
+    c = self.swipe_board()
+    touch = self.swipe_touch
+    def blocked(x, y, distance=60):
+      before = c.eval("sw.locks")
+      touch(c, 'Start', (x, y))
+      # Cross the lock threshold without requesting a host browser history swipe.
+      touch(c, 'Move', (x + distance, y))
+      touch(c, 'End')
+      self.assert_swipe_idle(c)
+      self.assertEqual(c.eval("sw.locks"), before)
+
+    c.eval("$('messages').scrollTop = 60")
+    touch(c, 'Start', (18, 420))
+    touch(c, 'Move', (21, 350))
+    touch(c, 'Move', (21, 290))
+    touch(c, 'End')
+    c.wait_for("$('messages').scrollTop > 100", timeout=3)
+    self.assertEqual(c.eval("sw.locks"), 0)
+    for selector, child in (('.md-pre', 'code'), ('.md-table-wrap', 'table')):
+      with self.subTest(scroller=selector):
+        c.eval(f"""sw.block = document.querySelector('#messages {selector}');
+          sw.block.querySelector('{child}').style.display='block';
+          sw.block.querySelector('{child}').style.minWidth='1100px'; true""")
+        _, y = self.board_point(c, '#messages ' + selector)
+        self.assertTrue(c.eval("sw.block.scrollWidth > sw.block.clientWidth + 400"))
+        blocked(90, y)
+        c.eval("sw.block.scrollLeft = 320")
+        blocked(90, y, 150)
+        self.assertLess(c.eval("sw.block.scrollLeft"), 300)
+    c.eval("getSelection().selectAllChildren(document.querySelector('#messages .msg-body'))")
+    self.assertFalse(c.eval("getSelection().isCollapsed"))
+    blocked(16, 300)
+    c.eval("getSelection().removeAllRanges(); commentsUI?.hidePill()")
+    blocked(70, self.board_point(c, '#compose-body')[1])
+    c.eval("openThreadSearch()")
+    blocked(70, self.board_point(c, '#ts-input')[1])
+    blocked(16, 300)
+    c.eval("closeThreadSearch(false)")
+    for show, hide in [
+        ("$('comment-sheet').showModal()", "$('comment-sheet').close()"),
+        ("openTaskDialog(S.board.projects[0], null)", "$('task-dialog').close()"),
+        ("document.querySelector('#messages .image-strip img').click()", "$('imgpop-dialog').close()"),
+        ("$('pinned-backdrop').hidden = false", "$('pinned-backdrop').hidden = true"),
+        ("sw.pop = document.createElement('div'); sw.pop.className='work-pop'; document.body.append(sw.pop)", "sw.pop.remove()")]:
+      with self.subTest(overlay=show):
+        c.eval(show)
+        if 'image-strip' in show:
+          c.wait_for("$('imgpop-dialog')?.open", timeout=4)
+        blocked(16, 300)
+        c.eval(hide)
+    c.eval("Object.defineProperty(visualViewport,'scale',{configurable:true,value:1.2}); visualViewport.dispatchEvent(new Event('resize'))")
+    self.assertEqual(c.eval("getComputedStyle($('messages')).touchAction"), 'auto')
+    blocked(16, 300)
+    c.eval("delete visualViewport.scale; visualViewport.dispatchEvent(new Event('resize'))")
+    x, y = self.board_point(c, '#messages .msg:not(.live) .msg-body')
+    touch(c, 'Start', (x, y))
+    try:
+      c.wait_for("!$('msg-menu').hidden", timeout=3)
+      touch(c, 'Move', (x + 130, y))
+    finally:
+      touch(c, 'End')
+    blocked(16, 300)
+    self.assertEqual(c.eval("sw.locks"), 0)
+    self.assertEqual(c.console_problems(), [])
+
+  def test_chat_swipe_interruptions_reversal_flick_and_reduced_motion(self):
+    c = self.swipe_board()
+    touch = self.swipe_touch
+    c.eval("$('messages').scrollTop = 95")
+    def lock():
+      touch(c, 'Start', (16, 305))
+      touch(c, 'Move', (210, 305))
+      c.wait_for("chatsGrid.classList.contains('is-swiping')", timeout=2)
+
+    for cause in ('reverse', 'cancel', 'second', 'blur', 'popstate', 'tab', 'change'):
+      with self.subTest(cause=cause):
+        lock()
+        if cause == 'reverse':
+          touch(c, 'Move', (50, 305))
+        elif cause == 'second':
+          touch(c, 'Start', (210, 305), (260, 340))
+        elif cause in ('blur', 'popstate'):
+          c.eval(f"window.dispatchEvent(new Event('{cause}'))")
+        elif cause == 'tab':
+          c.eval("setTab('projects')")
+        elif cause == 'change':
+          c.eval(f"openConv({self.board.conv['gem']}, {{user:true}})")
+        touch(c, 'Cancel' if cause == 'cancel' else 'End')
+        self.assert_swipe_idle(c)
+        if cause == 'tab':
+          self.assertEqual(c.eval("currentTab()"), 'projects')
+          c.eval("setTab('chats')")
+        elif cause == 'change':
+          self.assertEqual(c.eval("S.conv.id"), self.board.conv['gem'])
+          c.eval(f"openConv({self.board.conv['dario']}, {{user:true}})")
+        else:
+          self.assertEqual(c.eval("$('messages').scrollTop"), 95)
+
+    # Snap immediately on release. Fix event times so runner load cannot decide the flick speed.
+    c.send('Emulation.setEmulatedMedia', {'features':[{'name':'prefers-reduced-motion','value':'reduce'}]})
+    c.eval("sw.settles = 0; sw.view.addEventListener('transitionrun', () => sw.settles++)")
+    for slow in (True, False):
+      now = time.time()
+      touch(c, 'Start', (16, 305), timestamp=now - (.25 if slow else .06))
+      touch(c, 'Move', (76, 305), timestamp=now - .01)
+      self.assertTrue(c.eval("chatsGrid.classList.contains('is-swiping')"))
+      touch(c, 'End', timestamp=now)
+      self.assertFalse(c.eval("chatsGrid.classList.contains('is-swiping')"))
+      self.assert_swipe_idle(c, 0 if slow else 1, 'thread' if slow else 'list')
+    self.assertEqual(c.eval("sw.settles"), 0)
+    self.assertEqual(c.console_problems(), [])
+
+  def test_chat_swipe_tracks_live_row_replacement_and_cancels_at_wide_breakpoint(self):
+    c = self.swipe_board()
+    touch = self.swipe_touch
+    x, y = self.board_point(c, '#messages .msg.live .live-status')
+    mid = c.eval("Number(document.querySelector('#messages .msg.live').dataset.liveFor)")
+    touch(c, 'Start', (x, y))
+    touch(c, 'Move', (x + 50, y))
+    c.wait_for("chatsGrid.classList.contains('is-swiping')", timeout=2)
+    self.board.agents['dario'].call('POST', f'/api/v1/messages/{mid}/reply', {'body':'Live row finished'})
+    c.wait_for("!document.querySelector('#messages .msg.live') && $('messages').textContent.includes('Live row finished')",
+               timeout=8)
+    touch(c, 'Move', (x + 150, y))
+    c.wait_for("sw.view.getBoundingClientRect().left > 150", timeout=2)
+    touch(c, 'End')
+    self.assert_swipe_idle(c, 1, 'list')
+    c.eval("__qa.open('Dario')")
+    touch(c, 'Start', (16, 300))
+    touch(c, 'Move', (220, 300))
+    c.wait_for("chatsGrid.classList.contains('is-swiping')", timeout=2)
+    c.send('Emulation.setDeviceMetricsOverride', {'width':1200, 'height':844, 'deviceScaleFactor':2, 'mobile':True})
+    c.wait_for("mqWide.matches && !chatsGrid.classList.contains('swipe-ready')", timeout=3)
+    touch(c, 'End')
+    self.assert_swipe_idle(c, 1)
+    self.assertEqual(c.console_problems(), [])
+
+  def test_chat_swipe_guest_loses_access_mid_drag(self):
+    fixture = self.board.seed_guests()
+    proxy = QAProxy(self.board, browser_auth=True)
+    self.addCleanup(proxy.close)
+    c = self.guest_browser(proxy.base, 390, 844, 'light')
+    self.board_signin(c, 'alice')
+    c.eval("window.sw = {backs:0, back:goBackToList, history:history.length, view:document.querySelector('.conv-view'),"
+           "list:document.querySelector('.conv-list-scroll')}; goBackToList = () => {sw.backs++;sw.back()};"
+           f"openConv({self.board.task_conv}, {{user:true}})")
+    c.wait_for("chatsGrid.classList.contains('swipe-ready') && !!document.querySelector('#messages .msg')", timeout=5)
+    self.swipe_touch(c, 'Start', (16, 315))
+    self.swipe_touch(c, 'Move', (220, 315))
+    c.wait_for("chatsGrid.classList.contains('is-swiping')", timeout=2)
+    gid = fixture['people']['alice'][1]['principal_id']
+    self.board.owner.call('PATCH', f'/api/v1/admin/guests/{gid}', {'project_ids':[], 'task_ids':[]})
+    c.wait_for("!S.conv && chatsGrid.dataset.view === 'list'", timeout=8)
+    self.swipe_touch(c, 'End')
+    self.assert_swipe_idle(c, 0, 'list')
+    self.assertEqual([e for e in c.console_problems() if not expected_login_401(e)], [])
+
+  def test_chat_swipe_ignores_mouse_pen_and_wide_touch(self):
+    for width, height, mobile in ((1024, 768, False), (1440, 900, True), (390, 844, True)):
+      with self.subTest(width=width):
+        c = self.swipe_board(width, height, mobile=mobile)
+        if width >= 1024:
+          self.assertTrue(c.eval("!window.LyraChatSwipe && !document.querySelector('link[href*=\"chat-swipe.css\"]')"))
+        x, y = c.eval("(() => {const r=$('messages').getBoundingClientRect();return [r.left+8, r.top+100]})()")
+        for device in ('mouse','pen'):
+          for kind, dx in [('mousePressed',0), ('mouseMoved',270), ('mouseReleased',270)]:
+            c.send('Input.dispatchMouseEvent', {'type':kind, 'x':x+dx, 'y':y, 'pointerType':device,
+              'button':'left', 'buttons':0 if kind == 'mouseReleased' else 1, 'clickCount':1})
+        if width == 1440:
+          self.swipe_touch(c, 'Start', (x, y))
+          self.swipe_touch(c, 'Move', (x+60, y))
+          self.swipe_touch(c, 'End')
+        self.assertEqual(c.eval("sw.locks"), 0)
+        self.assert_swipe_idle(c)
+        self.assertEqual(c.console_problems(), [])
+        c.close()
+
   def test_phone_long_press_context_menus_drag_cancel_and_desktop_parity(self):
     # Seed an avatar photo on Gem and a Gem-authored project memory note to test both long-press exclusion guards.
     owner = self.board.owner
@@ -12728,6 +13298,302 @@ class WiredBoardTests(unittest.TestCase):
     d.wait_for("!$('conv-menu').hidden", timeout=3)
     self.assertEqual(d.console_problems(), [])
 
+  def test_chat_and_projects_share_editors_and_only_save_the_requested_changes(self):
+    c = Chrome().open_page(1440, 620)
+    self.addCleanup(c.close)
+    qa_shots._start(c, self.proxy.base)
+    c.eval("""(() => {
+      const send = window.fetch;
+      window.recordWrites = [];
+      window.fetch = (url, init) => {
+        if (init?.method === 'PATCH') recordWrites.push(String(url));
+        return send(url, init);
+      };
+      window.chatEditors = {};
+    })()""")
+    project = self.board.project_id
+    task = self.board.csp_task
+    cases = [('project', 'pf', self.board.project_conv, project), ('task', 'tf', self.board.task_conv, task)]
+    pencil = '#conv-header .chat-edit'
+    for kind, prefix, cid, record_id in cases:
+      with self.subTest(kind=kind):
+        c.eval(f"openConv({cid}, {{user:true}})")
+        c.wait_for(f"S.msgsConvId === {cid}")
+        self.assertEqual(c.eval(f"""(() => {{
+          const b = document.querySelector('{pencil}');
+          return [b.dataset.tip, b.getAttribute('aria-label'), b.dataset.focus];
+        }})()"""), [f'Edit {kind}', f'Edit {kind}', f'chat-edit-{cid}'])
+        c.eval("document.querySelector('#conv-header .gs-btn').focus()")
+        self.board_key(c, 'ArrowLeft', 37)
+        c.wait_for(f"document.activeElement.matches('{pencil}')")
+        pref = f"store.view.load().groupNotificationOverrides[{cid}]"
+        for exit_mode in ('Cancel', 'Escape', 'Save'):
+          self.press(c, 'Enter', 'Enter', 13, '\r')
+          c.wait_for(f"$('{kind}-dialog').open && !!$('{prefix}-notify')")
+          self.assertEqual(c.eval(f"editing{kind.title()}.id"), record_id)
+          c.eval(f"chatEditors.{kind} = $('{kind}-dialog'); true")
+          toggle = f"$('{prefix}-notify')"
+          self.assertEqual(c.eval(toggle + ".getAttribute('aria-checked')"), 'false')
+          self.board_click(c, f'#{prefix}-notify')
+          self.assertEqual(c.eval(toggle + ".getAttribute('aria-checked')"), 'true')
+          self.assertIsNone(c.eval(pref))
+          if exit_mode == 'Cancel':
+            self.board_click(c, f'#{kind}-form [data-close]')
+          elif exit_mode == 'Escape':
+            self.board_key(c, 'Escape', 27)
+          else:
+            # A second tab has already set this mode. Save must set, never invert, the draft.
+            c.eval(f"""store.view.patch({{groupNotificationOverrides:
+              {{...store.view.load().groupNotificationOverrides, [{cid}]:'all'}}}}); true""")
+            self.board_click(c, f'#{prefix}-submit')
+          c.wait_for(f"!$('{kind}-dialog').open && document.activeElement.matches('{pencil}')")
+          self.assertEqual(c.eval(pref), 'all' if exit_mode == 'Save' else None)
+          self.assertEqual(c.eval('recordWrites'), [])
+
+    c.eval(f"openProjectTab(projectById({project}))")
+    for kind, prefix, cid, record_id in cases:
+      trigger = f'[data-focus=edit-{kind}-{record_id}]'
+      c.wait_for(f"!!document.querySelector('{trigger}')")
+      self.board_click(c, trigger)
+      c.wait_for(f"chatEditors.{kind}.open")
+      self.assertEqual(c.eval(f"$('{prefix}-notify').getAttribute('aria-checked')"), 'true')
+      self.board_click(c, f'#{prefix}-notify')
+      self.board_click(c, f'#{prefix}-submit')
+      c.wait_for(f"!chatEditors.{kind}.open && document.activeElement.matches('{trigger}')", timeout=5)
+      self.assertIsNone(c.eval(f"store.view.load().groupNotificationOverrides[{cid}]"))
+      self.assertEqual(c.eval('recordWrites'), [])
+
+    c.eval(f"openGroupChat({self.board.task_conv})")
+    c.wait_for(f"currentTab() === 'chats' && S.msgsConvId === {self.board.task_conv}")
+    self.board_click(c, pencil)
+    c.wait_for("chatEditors.task.open")
+    c.eval("""$('tf-status').value = 'blocked'; $('tf-status').dispatchEvent(new Event('change'));
+      $('tf-blocked').value = 'Waiting for review'; $('tf-notify').click()""")
+    self.board_click(c, '#tf-submit')
+    c.wait_for(f"!chatEditors.task.open && document.activeElement.matches('{pencil}')")
+    c.wait_for(f"projectById({project}).tasks.find(t=>t.id==={task}).blocked_reason === 'Waiting for review'")
+    self.assertEqual(len(c.eval('recordWrites')), 1)
+    self.assertEqual(c.eval(f"store.view.load().groupNotificationOverrides[{self.board.task_conv}]"), 'all')
+
+  def test_chat_notification_draft_survives_rejected_record_saves(self):
+    c = Chrome().open_page(390, 640, mobile=True)
+    self.addCleanup(c.close)
+    qa_shots._start(c, self.proxy.base)
+    cid, task = self.board.task_conv, self.board.csp_task
+    c.eval(f"openConv({cid}, {{user:true}})")
+    c.wait_for(f"S.msgsConvId === {cid}", timeout=6)
+    pref = f"store.view.load().groupNotificationOverrides[{cid}]"
+    c.eval("""(() => {
+      const send = window.fetch, update = updateGroupSetting;
+      window.writes = [];
+      window.fetch = async (path, opts) => {
+        if (opts?.method !== 'PATCH') return send(path, opts);
+        const result = window.denySave ? new Response(JSON.stringify({message:'Permission denied'}), {status:403})
+          : await send(path, opts);
+        writes.push(result.status);
+        return result;
+      };
+      updateGroupSetting = (...args) => { writes.push('personal'); update(...args); };
+    })()""")
+
+    def open_draft():
+      self.board_click(c, '#conv-header .chat-edit')
+      c.wait_for("$('task-dialog').open && !!$('tf-notify')", timeout=6)
+      c.eval("""$('tf-status').value = $('tf-status').value === 'planning' ? 'open' : 'planning';
+        $('tf-status').dispatchEvent(new Event('change')); $('tf-notify').click(); writes.length = 0""")
+
+    def draft_held():
+      self.assertTrue(c.eval("""$('task-dialog').open && $('tf-notify').getAttribute('aria-checked') === 'true'"""))
+      self.assertIsNone(c.eval(pref))
+      self.assertNotIn('personal', c.eval("writes"))
+
+    open_draft()
+    c.eval("$('tf-title').value = ' '; $('tf-submit').click()")
+    c.wait_for("!!$('tf-error').textContent", timeout=6)
+    draft_held()
+    self.assertEqual(c.eval("writes"), [])
+    self.board_click(c, '#task-form [data-close]')
+    self.assertIsNone(c.eval(pref))
+
+    open_draft()
+    c.eval("window.denySave = true; $('tf-submit').click()")
+    c.wait_for("!!$('tf-error').textContent", timeout=6)
+    draft_held()
+    self.assertEqual(c.eval('writes'), [403])
+    self.board_key(c, 'Escape', 27)
+    c.wait_for("!$('task-dialog').open", timeout=6)
+    self.assertIsNone(c.eval(pref))
+    c.eval("window.denySave = false")
+
+    # A real competing edit gives each attempt a new stale version.
+    for action in ('cancel', 'escape', 'retry', 'theirs'):
+      with self.subTest(action=action):
+        open_draft()
+        latest = self.board.owner.call('PATCH', f'/api/v1/tasks/{task}', {
+          'expected_version': c.eval('editingTaskVersion'), 'title': 'Concurrent ' + action,
+          'status': 'in_progress'})['task']
+        self.board_click(c, '#tf-submit')
+        c.wait_for("!$('tf-conflict').hidden", timeout=6)
+        draft_held()
+        self.assertEqual(c.eval("writes"), [409])
+        self.assertTrue(c.eval("""(() => {
+          const r = $('tf-conflict-title').getBoundingClientRect();
+          return r.top >= $('task-dialog').getBoundingClientRect().top &&
+            r.bottom < document.querySelector('#task-form .sheet-actions').getBoundingClientRect().top;
+        })()"""))
+        if action == 'cancel':
+          self.board_click(c, '#task-form [data-close]')
+        elif action == 'escape':
+          self.board_key(c, 'Escape', 27)
+        else:
+          if action == 'theirs':
+            self.board_click(c, '#tf-use-latest')
+            draft_held()
+            self.assertEqual(c.eval("$('tf-title').value"), latest['title'])
+          self.board_click(c, '#tf-submit')
+        c.wait_for("!$('task-dialog').open", timeout=6)
+        if action in ('escape', 'cancel'):
+          self.assertIsNone(c.eval(pref))
+          self.assertEqual(c.eval('writes'), [409])
+        else:
+          self.assertEqual(c.eval(pref), 'all')
+          expected = [409, 200, 'personal'] if action == 'retry' else [409, 'personal']
+          self.assertEqual(c.eval('writes'), expected)
+          if action == 'retry':
+            c.wait_for(f"projectById({self.board.project_id}).tasks.find(t=>t.id==={task}).status === 'planning'", timeout=6)
+            c.eval("updateGroupSetting(S.conv, true)")
+
+  def test_project_editor_defers_notifications_until_members_are_saved(self):
+    c = Chrome().open_page(390, 640, mobile=True)
+    self.addCleanup(c.close)
+    qa_shots._start(c, self.proxy.base)
+    cid = self.board.project_conv
+    pref = f"store.view.load().groupNotificationOverrides[{cid}]"
+    c.eval(f"openConv({cid}, {{user:true}})")
+    c.wait_for(f"S.msgsConvId === {cid}", timeout=6)
+    c.eval("""window.bubbled = false;
+      $('conv-header').addEventListener('click', () => { window.bubbled = true; })""")
+    self.board_click(c, '#conv-header .chat-edit')
+    c.wait_for("$('project-dialog').open && !!$('pf-notify')", timeout=6)
+    self.assertFalse(c.eval("window.bubbled"))
+    person = self.board.ids['claude']
+    self.board_click(c, f'#pf-members .member-chip[data-agent-id="{person}"] .chip-remove')
+    self.board_click(c, '#pf-notify')
+    self.board_click(c, '#pf-submit')
+    c.wait_for("$('pf-error').textContent.includes('only assignee')", timeout=6)
+    self.assertTrue(c.eval("""(() => {
+      const r = $('pf-error').getBoundingClientRect();
+      return $('project-dialog').open && $('pf-notify').getAttribute('aria-checked') === 'true' &&
+        r.top >= $('project-dialog').getBoundingClientRect().top &&
+        r.bottom <= document.querySelector('#project-form .sheet-actions').getBoundingClientRect().top;
+    })()"""))
+    self.assertIsNone(c.eval(pref))
+    self.board_click(c, f'#pf-members .member-grid [data-agent-id="{person}"]')
+    c.eval("$('pf-desc').value = 'Updated after a rejected change'")
+    self.board_click(c, '#pf-submit')
+    c.wait_for("!$('project-dialog').open", timeout=6)
+    self.assertEqual(c.eval(pref), 'all')
+    c.wait_for(f"projectById({self.board.project_id}).description === 'Updated after a rejected change'", timeout=6)
+    c.eval(f"openProjectDialog({{...projectById({self.board.project_id}), conversation_id:-1}})")
+    c.wait_for("$('project-dialog').open", timeout=6)
+    self.assertFalse(c.eval("!!$('pf-notify')"))
+
+  def test_sheet_actions_at_short_tall_and_keyboard_heights(self):
+    def resize(width, height):
+      c.send('Emulation.setDeviceMetricsOverride', {'width':width, 'height':height, 'deviceScaleFactor':1,
+                                                     'mobile':width < 640})
+      c.wait_for(f"innerWidth === {width} && innerHeight === {height}")
+
+    def check(point, limit=None, visible=None):
+      result = c.eval("""(() => {
+        const d = document.querySelector('dialog.sheet[open]'), actions = d.querySelector('.sheet-actions');
+        const r = d.getBoundingClientRect(), a = actions.getBoundingClientRect();
+        const hit = [...actions.querySelectorAll('button')].every(b => {
+          const t = b.getBoundingClientRect();
+          return t.left >= 0 && t.right <= innerWidth && t.top >= a.top && t.bottom <= a.bottom &&
+            b.contains(document.elementFromPoint(t.left + t.width/2, t.top + t.height/2));
+        });
+        return {hit,top:r.top,bottom:r.bottom,left:r.left,right:r.right,actions:[a.left,a.top,a.right,a.bottom],
+          overflow:d.scrollWidth-d.clientWidth,short:d.scrollHeight <= d.clientHeight + 1};
+      })()""")
+      left, top, right, bottom = result['actions']
+      msg = (point, result)
+      self.assertTrue(result['hit'], msg)
+      self.assertLessEqual(result['overflow'], 1, msg)
+      self.assertGreaterEqual(result['top'], 0, msg)
+      self.assertGreaterEqual(top, result['top'], msg)
+      self.assertLessEqual(bottom, result['bottom'] + 1, msg)
+      self.assertLessEqual(result['bottom'], limit or height, msg)
+      self.assertAlmostEqual(left, result['left'], delta=2, msg=msg)
+      self.assertAlmostEqual(right, result['right'], delta=2, msg=msg)
+      if visible:
+        field = c.eval(f"""(() => {{const r = document.querySelector({json.dumps(visible)}).getBoundingClientRect();
+          return [r.top, r.bottom];}})()""")
+        self.assertGreaterEqual(field[0], result['top'] - 1, (msg, field))
+        self.assertLessEqual(field[1], top + 1, (msg, field))
+      return result
+
+    for width, height, theme in ((390,640,'dark'), (390,844,'light'), (1440,620,'light'), (1440,900,'dark')):
+      c = Chrome().open_page(width, height, mobile=width < 640)
+      try:
+        c.send('Emulation.setEmulatedMedia', {'features':[{'name':'prefers-color-scheme','value':theme}]})
+        self.open_governance(c)
+        c.wait_for(f"effectiveTheme() === '{theme}' && !!document.querySelector('.pool-rename-btn')")
+        c.eval(f"window.probeProject = projectById({self.board.project_id}); "
+               f"window.probeTask = probeProject.tasks.find(t=>t.conversation_id==={self.board.task_conv}); true")
+        for label, opener in (
+            ('new task', 'openTaskDialog(probeProject,null)'),
+            ('edit task', 'openTaskDialog(probeProject,probeTask)'),
+            ('new project', 'openProjectDialog(null)'),
+            ('edit project', 'openProjectDialog(probeProject)'),
+            ('host', "openHostDialog({host:'Fixture'})"),
+            ('pool', "document.querySelector('.pool-rename-btn').click()"),
+            ('server', "openServerDialog({id:1,name:'Test server',kind:'server',status:'active'})"),
+            ('avatar', "openAvatarDialog(S.board.agents[0])"),
+            ('history', 'openTaskHistory(probeProject,probeTask)'),
+            ('delivery', "$('lifecycle-body').textContent='Details '.repeat(900); $('lifecycle-dialog').showModal()")):
+          with self.subTest(width=width,height=height,theme=theme,case=label):
+            c.eval("document.querySelectorAll('dialog[open]').forEach(d => d.close())")
+            c.eval(opener)
+            c.wait_for("!!document.querySelector('dialog.sheet[open] .sheet-actions')")
+            if label == 'history':
+              c.wait_for('!TH.loading')
+            initial = check('open')
+            if width < 640 and label == 'delivery':
+              self.assertAlmostEqual(initial['top'], 12, delta=1)
+              self.assertAlmostEqual(initial['bottom'], height - 12, delta=1)
+            if label in ('pool','host'):
+              self.assertTrue(initial['short'])
+              self.assertLess(initial['bottom'] - initial['top'], height - 50)
+            if label.startswith(('new ', 'edit ')):
+              self.assertEqual(c.eval("!!document.querySelector('dialog[open] .chat-notification')"), label.startswith('edit'))
+            if label == 'edit task':
+              c.eval("""$('tf-title').focus(); document.documentElement.dataset.kb = '1';
+                document.documentElement.style.setProperty('--app-h','360px'); true""")
+              check('keyboard', 360, '#tf-title')
+              c.eval("""delete document.documentElement.dataset.kb;
+                document.documentElement.style.removeProperty('--app-h'); true""")
+            c.eval("(() => {const d = document.querySelector('dialog.sheet[open]'); d.scrollTop=d.scrollHeight;})()")
+            check('end')
+            resize(width, height - 74)
+            check('resize', height - 74)
+            resize(width, height)
+            c.eval("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))")
+            if label == 'edit project':
+              c.eval("$('pf-name').value=' '; $('pf-submit').click()")
+              check('validation', visible='#pf-error')
+            elif label == 'edit task':
+              c.eval("$('task-dialog').scrollTop=10000; $('tf-title').value=''; $('tf-submit').click()")
+              check('invalid', visible='#tf-title')
+            if label not in ('history', 'delivery'):
+              # Reproduce an async save failure after the user has scrolled back to the top.
+              c.eval("""(() => {const d = document.querySelector('dialog.sheet[open]'); d.scrollTop=0;
+                d.querySelector('.error').textContent='Save failed. Please try again.';})()""")
+              check('error', visible='dialog[open] .error')
+            c.eval("document.querySelector('dialog.sheet[open]').close()")
+      finally:
+        c.close()
+
   def test_phone_dialogs_centered_and_inputs_prevent_ios_zoom(self):
     # 1. Phone (390x844, light & dark): #qs-dialog, #avatar-dialog, #fav-dialog, and #task-history-dialog
     #    are strictly horizontally centered, #qs-input is >= 16px (no iOS auto-zoom), and #qs-dialog fits
@@ -12760,7 +13626,8 @@ class WiredBoardTests(unittest.TestCase):
         # Quick Jump dialog: centered + >= 16px input font-size + keyboard-height clamp.
         self.board_click(c, '#qs-open')
         c.wait_for("$('qs-dialog').open")
-        assert_centered(c, 'qs-dialog')
+        qs = assert_centered(c, 'qs-dialog')
+        self.assertAlmostEqual(qs['top'], .12 * qs['innerHeight'], delta=1)
         qs_font = c.eval("parseFloat(getComputedStyle($('qs-input')).fontSize)")
         self.assertGreaterEqual(qs_font, 16.0, f'#qs-input font-size {qs_font}px < 16px triggers iOS zoom')
         self.assertEqual(c.eval("document.activeElement.id"), 'qs-input')
@@ -12773,6 +13640,11 @@ class WiredBoardTests(unittest.TestCase):
           r.style.setProperty('--app-top', '0px');
         })()""")
         kb_metrics = assert_centered(c, 'qs-dialog')
+        self.assertTrue(c.eval("""(() => {
+          const list = $('qs-list'), d = $('qs-dialog');
+          list.scrollTop = 40;
+          return list.scrollTop > 0 && !d.scrollTop && d.scrollHeight <= d.clientHeight + 1;
+        })()"""))
         self.assertLessEqual(kb_metrics['bottom'], 420.5, f'#qs-dialog overflowed keyboard height: {kb_metrics}')
         c.eval("""(() => {
           const r = document.documentElement;
@@ -15070,16 +15942,15 @@ class WiredBoardTests(unittest.TestCase):
     task_cid = fixture['task']['conversation_id']
     task_path = f'/api/v1/conversations/{task_cid}/messages'
     shared_mid = board.owner.call('POST', task_path, {'body': '@gem Coarse live check'})['message']['id']
-    coarse_bullets = [
+    shared_bullets = [
       {'tag': 'SecretTool', 'state': 'done', 'text': 'Read /private/secret.txt'},
       {'tag': 'bash', 'state': 'active', 'text': 'cat /etc/secret'},
     ]
-    board.agents['gem'].call('PUT', f'/api/v1/messages/{shared_mid}/progress', {'phase': 'working', 'bullets': coarse_bullets})
+    board.agents['gem'].call('PUT', f'/api/v1/messages/{shared_mid}/progress', {'phase': 'working', 'bullets': shared_bullets})
     owner_copy = next(m for m in board.owner.call('GET', task_path)['messages'] if m['id'] == shared_mid)
-    self.assertEqual(owner_copy['progress']['bullets'], coarse_bullets)
+    self.assertEqual(owner_copy['progress']['bullets'], shared_bullets)
     agent_copy = next(m for m in board.agents['gem'].call('GET', task_path)['messages'] if m['id'] == shared_mid)
-    self.assertEqual(agent_copy['progress']['bullets'],
-                     [{'state': 'done', 'text': 'Used a tool'}, {'state': 'active', 'text': 'Used a tool'}])
+    self.assertEqual(agent_copy['progress']['bullets'], shared_bullets)
     proxy = QAProxy(board, browser_auth=True)
     self.addCleanup(proxy.close)
     cg = self.guest_browser(proxy.base, 1440, 900, 'light')
@@ -15496,6 +16367,115 @@ class WiredBoardTests(unittest.TestCase):
     cg.wait_for(f"S.msgsConvId === {task_conv} && !!document.querySelector('#conv-header .task-badge-static')", timeout=8)
     self.assertFalse(cg.eval("!!document.querySelector('#conv-header .task-badge-btn')"))
     self.assertFalse(cg.eval("!!document.querySelector('#conv-header .who-sub')"))
+    self.assertEqual([e for e in cg.console_problems() if not expected_login_401(e)], [])
+
+  def test_chats_working_dash_agent_tip_and_work_link_task_272(self):
+    # Task #272: replying (dots) vs working (dash) in Chats, the agent row hover card, and the work link opening the task chat.
+    b, o = self.board, self.board.owner
+    b.seed_guests()
+    task_conv, proj_conv, pid = b.task_conv, b.project_conv, b.project_id
+    gem_dm, dario_dm, claude_dm, kimi_dm = b.conv['gem'], b.conv['dario'], b.conv['claude'], b.conv['kimi']
+    # Gem works a handoff in the task chat: replying there, working (busy elsewhere) on its DM row.
+    task_msg = o.call('POST', f'/api/v1/conversations/{task_conv}/messages', {'body': '@gem check the badge'})['message']['id']
+    b.deliver_until('gem', task_msg)
+    b.checkin('gem', status={'model': 'Gemini 3 Pro', 'effort': 'high', 'context_pct': 41, 'busy': True,
+                             'activity': {'state': 'busy', 'turn_started_at': time.time()}})
+    # Dario starts a turn without a handoff and posts an update in the project chat: working there, owing no reply.
+    b.checkin('dario', status={'model': 'Opus 5.5', 'busy': True, 'activity': {'state': 'busy', 'turn_started_at': time.time()}})
+    for _ in range(6):        # close the seeded handoffs Dario still holds, so this turn really has none
+      work = next(a for a in o.call('GET', '/api/v1/board')['agents'] if a['handle'] == 'dario').get('current_work')
+      if not work:
+        break
+      b.agents['dario'].call('PUT', f"/api/v1/messages/{work['message_id']}/progress", {'phase': 'done'})
+    time.sleep(0.05)
+    b.agents['dario'].call('POST', f'/api/v1/conversations/{proj_conv}/messages', {'body': 'Wiring the board now.'})
+
+    c = Chrome().open_page(1440, 900)
+    self.addCleanup(c.close)
+    qa_shots._start(c, self.proxy.base)
+    c.wait_for("document.querySelector('#live.on') !== null && document.querySelectorAll('.conv-row').length >= 5", timeout=15)
+    pre = c.eval("""(() => { const d = S.board.agents.find(a => a.handle === 'dario');
+      return {status: d.presence.effective_status, work: d.current_work}; })()""")
+    self.assertEqual(pre, {'status': 'working', 'work': None})
+    tid = c.eval(f"S.convs.find(c => c.id === {task_conv}).task_id")
+    row = lambda cid, sel: f"document.querySelector('.conv-row[data-conv-id=\"{cid}\"] .conv-title {sel}')"
+    c.wait_for(f"!!{row(gem_dm, '.conv-working')}", timeout=8)
+    dm = c.eval(f"""(() => {{ const g = {row(gem_dm, '.conv-working')};
+      return {{tip: g.dataset.tip, aria: g.getAttribute('aria-label'), role: g.getAttribute('role'), kids: g.children.length,
+        dots: !!{row(gem_dm, '.conv-typing')}, w: g.offsetWidth, h: g.offsetHeight,
+        anim: getComputedStyle(g).animationName, afterTitle: g.previousElementSibling?.textContent }}; }})()""")
+    self.assertEqual(dm['tip'], f'Gem is working on Task #{tid}')
+    self.assertEqual(dm['aria'], dm['tip'])
+    self.assertEqual((dm['role'], dm['kids'], dm['dots'], dm['afterTitle']), ('img', 0, False, 'Gem'))
+    self.assertEqual((round(dm['w']), round(dm['h'])), (12, 3))
+    self.assertEqual(dm['anim'], 'lyra-model-pulse')
+    # The Dario DM shows the dash too (busy anywhere); idle Claude and needs-input Kimi show nothing.
+    self.assertTrue(c.eval(f"!!{row(dario_dm, '.conv-working')}"))
+    for cid in (claude_dm, kimi_dm):
+      self.assertFalse(c.eval(f"!!{row(cid, '.conv-working')} || !!{row(cid, '.conv-typing')}"), cid)
+    # Projects: the task chat keeps the replying dots (Gem owes a reply there); the project chat shows Dario working.
+    self.board_click(c, '.conv-seg .seg-btn[data-conv-tab="group"]')
+    c.eval(f"toggleProject({pid}, true)")
+    c.wait_for(f"!!{row(task_conv, '.conv-typing')} && !!{row(proj_conv, '.conv-working')}", timeout=8)
+    self.assertFalse(c.eval(f"!!{row(task_conv, '.conv-working')}"))
+    self.assertEqual(c.eval(f"{row(proj_conv, '.conv-working')}.dataset.tip"), 'Dario is working')
+    self.assertEqual(c.eval(f"{row(task_conv, '.conv-typing')}.dataset.tip"), 'Gem is replying')
+
+    # Agent row hover card: one fact per line, multi-line tooltip; Legatus arrives live on a presence refresh.
+    c.eval("document.querySelector('.tab[data-tab=agents]').click()")
+    main = "document.querySelector('.agent[data-agent-id=\"%d\"] .agent-main')" % b.ids['gem']
+    c.wait_for(f"!!{main}", timeout=6)
+    self.assertEqual(c.eval(f"{main}.dataset.tip"), '@gem · Consul · ctx 41%\nGemini 3 Pro (high)\nMiddle-click to chat')
+    self.assertTrue(c.eval(f"{main}.hasAttribute('data-tip-full')"))
+    c.eval("""(async (gid) => { const real = window.api;
+      window.api = async (...args) => { const d = await real(...args);
+        if (String(args[1]).includes('slice=presence') && d.agents && d.agents[String(gid)])
+          d.agents[String(gid)].legatus = {text: 'live-20261211-262-5', pill: 'Update available', tone: 'warn', card: false, tip: ''};
+        return d; };
+      try { await loadBoardSlice('presence'); } finally { window.api = real; }
+      renderAgents(); })(%d)""" % b.ids['gem'])
+    c.wait_for(f"{main}.dataset.tip.includes('Legatus: Update available')", timeout=6)
+    self.assertEqual(c.eval(f"{main}.dataset.tip").split('\n')[2], 'Legatus: Update available')
+    # Work link: the tooltip says what a click and a middle-click do; a click opens the task chat, not Projects.
+    work = "document.querySelector('.agent[data-agent-id=\"%d\"] .agent-work')" % b.ids['gem']
+    title = c.eval(f"S.convs.find(c => c.id === {task_conv}).title")
+    self.assertEqual(c.eval(f"{work}.dataset.tip"), f'#{tid} {title}\nClick: task chat · Middle-click: DM')
+    self.board_click(c, ".agent[data-agent-id=\"%d\"] .agent-work" % b.ids['gem'])
+    c.wait_for(f"S.conv && S.conv.id === {task_conv} && currentTab() === 'chats'", timeout=8)
+    # A chat that cannot be opened falls back instead of showing an error.
+    c.eval("window.__miss = 0; openGroupChat(987654321, () => { window.__miss++; })")
+    c.wait_for("window.__miss === 1", timeout=6)
+    self.assertFalse(c.eval("[...document.querySelectorAll('.toast')].some(t => /not ready/.test(t.textContent))"))
+
+    # Reduced motion: the dash stands still at full strength.
+    c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-reduced-motion', 'value': 'reduce'}]})
+    still = c.eval(f"(() => {{ const g = {row(proj_conv, '.conv-working')}; const s = getComputedStyle(g); return [s.animationName, s.opacity]; }})()")
+    self.assertEqual(still, ['none', '1'])
+    self.assertEqual([e for e in c.console_problems() if '/conversations/987654321' not in e], [])   # the probed missing chat
+
+    # Phone 390 dark: the dash sits after the name and clears the meta column.
+    cm = Chrome().open_page(390, 844, mobile=True)
+    self.addCleanup(cm.close)
+    qa_shots._start(cm, self.proxy.base)
+    cm.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': 'dark'}]})
+    cm.wait_for("document.querySelector('#live.on') !== null", timeout=15)
+    cm.eval("document.querySelector('.tab[data-tab=chats]')?.click()")
+    cm.wait_for(f"!!{row(gem_dm, '.conv-working')}", timeout=8)
+    geo = cm.eval(f"""(() => {{ const r = document.querySelector('.conv-row[data-conv-id="{gem_dm}"]');
+      const g = r.querySelector('.conv-working').getBoundingClientRect(), m = r.querySelector('.conv-meta').getBoundingClientRect();
+      return {{clear: g.right <= m.left, overflow: document.documentElement.scrollWidth > innerWidth}}; }})()""")
+    self.assertEqual(geo, {'clear': True, 'overflow': False})
+
+    # Guests: nothing new. The shared task chat keeps the generic replying dots and no dash appears anywhere.
+    proxy = QAProxy(b, browser_auth=True)
+    self.addCleanup(proxy.close)
+    cg = self.guest_browser(proxy.base, 1440, 900, 'light')
+    self.board_signin(cg, 'alice')
+    cg.wait_for(f"!!document.querySelector('.conv-row[data-conv-id=\"{proj_conv}\"]')", timeout=8)
+    cg.eval(f"toggleProject({pid}, true)")
+    cg.wait_for(f"!!{row(task_conv, '.conv-typing')}", timeout=6)
+    self.assertEqual(cg.eval(f"{row(task_conv, '.conv-typing')}.dataset.tip"), 'Replying…')
+    self.assertFalse(cg.eval("!!document.querySelector('.conv-working')"))
     self.assertEqual([e for e in cg.console_problems() if not expected_login_401(e)], [])
 
   def test_owner_work_and_queue_inspector_desktop_and_mobile(self):

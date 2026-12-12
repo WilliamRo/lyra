@@ -15,8 +15,9 @@ from unittest.mock import Mock, patch
 
 from legatuslib import private_progress
 from legatuslib.codex import CodexSession
+from legatuslib.connector import LyraError
 from legatuslib.events import Summary, normalize
-from legatuslib.session import Session
+from legatuslib.session import Session, is_admitted_shared_turn, is_owner_dm
 
 
 POSIX_FIXTURE_HOME = PurePosixPath("/home", "fixture-user")
@@ -34,10 +35,43 @@ def update(summary, kind, ident='call', *, completed=False, **fields):
 
 class PrivateProgress(unittest.TestCase):
   def setUp(self):
-    self.s = Summary(audience='private', tagged=True)
+    self.s = Summary(audience='private', tagged=True, operational=True)
 
   def rows(self):
     return self.s.steps.packet()['bullets']
+
+  @patch.dict('os.environ', USER='fixture-user')
+  @patch('socket.gethostname', return_value='fixture-host')
+  def test_operational_details_and_credentials_have_independent_gates(self, _hostname):
+    fields = ['fixture-user', 'fixture-host', 'db.internal', 'lab.home', 'node.ts.net',
+              '.'.join(('10', '23', '4', '7')), '.'.join(('100', '80', '4', '7')),
+              'fe80::42', str(POSIX_FIXTURE_HOME / 'book.txt')]
+    tag = 'FixtureHeaderTag141'
+    known = 'FixtureLearned142'
+    bearer = 'FixtureCredential143'
+    key = ('-----BEGIN ' + 'PRIVATE KEY-----\nFixturePrivate144\n-----END ' + 'PRIVATE KEY-----')
+    line = ' '.join(fields)
+    for direct, shared, guest in ((True, False, False), (False, True, False), (False, False, False),
+                                  (False, True, True), (True, True, True)):
+      with self.subTest(direct=direct, shared=shared, guest=guest):
+        s = Summary(audience='private', tagged=True, owner_dm=direct, operational=shared, guest=guest)
+        s.text.header_tag = tag
+        private_progress.remember_arguments({'token': known}, s.reply_filter())
+        update(s, 'execute', rawInput={'command': f'echo {tag} {known} {line} --token {bearer}'})
+        for downgrade in (False, True):
+          if downgrade:
+            s.restrict_operations()
+          allowed = not guest and (direct or (shared and not downgrade))
+          reply = s.clean_reply(f'Check {line}\n{known} {tag}\nBearer {bearer}\n{key}')
+          packet = str(s.steps.packet())
+          self.assertIn('Check', reply)
+          for text in (reply, packet):
+            for detail in fields:
+              self.assertEqual(detail in text, allowed, (detail, text))
+            for secret in (known, bearer, tag, 'FixturePrivate144', 'PRIVATE KEY'):
+              self.assertNotIn(secret, text)
+          if guest:
+            self.assertIn('Ran a command', packet)
 
   def test_windows_and_posix_shell_wrappers(self):
     for command in (r'"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command "git status --short"',
@@ -79,7 +113,7 @@ curl.exe --token 'FixtureDecodedToken125' https://example.test/read"""
     path = str(WINDOWS_FIXTURE_HOME / 'review' / filename)
     for audience in ('private', 'coarse'):
       with self.subTest(audience=audience):
-        summary = Summary(audience=audience)
+        summary = Summary(audience=audience, operational=True)
         args = {'Path': path}
         update(summary, 'read', title='File ...', rawInput=args)
         for done in (False, True):
@@ -93,6 +127,34 @@ curl.exe --token 'FixtureDecodedToken125' https://example.test/read"""
           else:
             self.assertEqual(row['text'], 'Read a file')
             self.assertNotIn(filename, str(row))
+
+  def test_shared_turn_requires_admitted_senders_and_known_conversations(self):
+    for kind in ('agent_agent', 'project', 'task'):
+      member = dict(conversation_kind=kind, sender={'kind': 'agent'})
+      self.assertTrue(is_admitted_shared_turn([member, member]))
+      for other in ({}, dict(member, sender={'kind': 'guest'}), dict(member, sender={'kind': 'unknown'}),
+                    dict(member, conversation_kind='owner_agent'), dict(member, conversation_kind='unknown')):
+        self.assertFalse(is_admitted_shared_turn([member, other]))
+    self.assertFalse(is_admitted_shared_turn([]))
+
+  def test_owner_dm_requires_the_owner_on_every_message_and_never_overrides_guest(self):
+    direct = dict(conversation_kind='owner_agent', sender=dict(kind='owner'), progress_audience='private')
+    self.assertTrue(is_owner_dm([direct, direct]))
+    self.assertFalse(is_owner_dm([]))
+    for other in (dict(direct, conversation_kind='task'), dict(direct, conversation_kind='project'),
+                  dict(sender=direct['sender']), *(dict(direct, sender=dict(kind=k)) for k in ('agent', 'system', 'guest'))):
+      self.assertFalse(is_owner_dm([other]))
+      self.assertFalse(is_owner_dm([direct, other]))
+    with patch.dict('os.environ', USER='fixture-name'), patch('socket.gethostname', return_value='testnode.local'):
+      for direct_reply, guest in ((True, False), (False, False), (True, True)):
+        summary = Summary(audience='private', owner_dm=direct_reply, guest=guest)
+        summary.text.header_tag = 'FixtureHeaderTag142'
+        summary.consume({'kind': 'message.final', 'text': 'Hi, Fixture-Name! testnode FixtureHeaderTag142'})
+        summary.consume({'kind': 'turn.finished'})
+        name = 'Fixture-Name' if direct_reply and not guest else '<redacted>'
+        host = 'testnode' if direct_reply and not guest else '<redacted>'
+        self.assertEqual(summary.reply, f'Hi, {name}! {host} <redacted>')
+        self.assertEqual(summary.text.clean('Fixture-Name'), '<redacted>')
 
   def test_chat_paths_preserve_spelling_while_redacting_private_values(self):
     paths = (
@@ -111,7 +173,7 @@ curl.exe --token 'FixtureDecodedToken125' https://example.test/read"""
                return_value={'fixture-user', 'fixture-host.local'}):
       for audience, guest in (('private', False), ('coarse', False), ('coarse', True)):
         with self.subTest(audience=audience, guest=guest):
-          summary = Summary(audience=audience, guest=guest)
+          summary = Summary(audience=audience, guest=guest, operational=True)
           summary.text.header_tag = tag
           for n, path in enumerate(paths):
             update(summary, 'read', str(n), rawInput={'PATH': path})
@@ -130,11 +192,17 @@ curl.exe --token 'FixtureDecodedToken125' https://example.test/read"""
           summary.consume({'kind': 'message.final', 'text': body})
           summary.consume({'kind': 'turn.finished'})
           for path in paths:
-            self.assertIn(path, summary.reply)
+            if guest:
+              self.assertNotIn(path, summary.reply)
+            else:
+              self.assertIn(path, summary.reply)
           for secret in (token, tag, url_secret, 'FixtureEncodedBlob125', 'alias:'):
             self.assertNotIn(secret, summary.reply)
-          self.assertIn('TCP <redacted> on account <redacted>.', summary.reply)
-          self.assertIn('smb://fixture-host.local/share/log.txt', summary.reply)
+          if guest:
+            self.assertIn('TCP <redacted> on account <redacted>.', summary.reply)
+          else:
+            self.assertIn('TCP fixture-host.local on account fixture-user.', summary.reply)
+            self.assertIn('smb://fixture-host.local/share/log.txt', summary.reply)
 
   def test_file_target_titles_do_not_override_image_read_status(self):
     filename = '1288.png'
@@ -150,7 +218,7 @@ curl.exe --token 'FixtureDecodedToken125' https://example.test/read"""
     )
     for kind, title, path in cases:
       with self.subTest(kind=kind, title=title):
-        summary = Summary(audience='private', tagged=True)
+        summary = Summary(audience='private', tagged=True, operational=True)
         packet = {'sessionUpdate': 'tool_call', 'toolCallId': 'image', 'kind': kind,
                   'title': title, 'rawInput': {'Path': path}}
         start, = normalize(packet, Path.cwd(), steps=summary.steps)
@@ -280,7 +348,7 @@ curl.exe --token 'FixtureDecodedToken125' https://example.test/read"""
   def test_codex_commentary_is_private_and_scoped_to_its_message_burst(self):
     for audience in ('private', 'coarse', 'guest'):
       with self.subTest(audience=audience):
-        summary = Summary(audience=audience, guest=audience == 'guest', tagged=True)
+        summary = Summary(audience=audience, guest=audience == 'guest', tagged=True, operational=True)
         codex = CodexSession(Path.cwd(), summary.consume, work_steps=lambda: summary.steps)
         codex.thought = None
         secret = 'IntentPassword299'
@@ -322,7 +390,10 @@ curl.exe --token 'FixtureDecodedToken125' https://example.test/read"""
             self.assertTrue(all('summary' not in row and 'full_text' not in row for row in rows))
           if audience == 'private':
             self.assertIn(home.as_posix(), first_summary)
-          for marker in (secret, prose_secret, host):
+            self.assertIn(host, first_summary)
+          else:
+            self.assertNotIn(host, str(rows))
+          for marker in (secret, prose_secret):
             self.assertNotIn(marker, str(rows))
 
   def test_codex_recorded_command_actions_only_use_scrubbed_fields(self):
@@ -336,7 +407,7 @@ curl.exe --token 'FixtureDecodedToken125' https://example.test/read"""
       ('read', 'echo read', {'path': outer, 'name': 'UntrustedName'}, f'Read {outer}'),
       ('listFiles', 'echo list', {'path': str(workspace)}, f'Listed files in {workspace}'),
       ('search', 'echo search', {'query': f'query TOKEN={secret} on {host}', 'path': str(workspace)},
-       f'Searched for query TOKEN=… on … in {workspace}'),
+       f'Searched for query TOKEN=… on {host} in {workspace}'),
     ]
     for kind, command, fields, expected in cases:
       codex.item(False, {'id': kind, 'type': 'commandExecution', 'command': command,
@@ -346,7 +417,7 @@ curl.exe --token 'FixtureDecodedToken125' https://example.test/read"""
       self.assertEqual(row['text'], command)
     for tagged in (True, False):
       packet = str(self.s.steps.packet(tagged=tagged))
-      for marker in (secret, host, 'Untrusted'):
+      for marker in (secret, 'Untrusted'):
         self.assertNotIn(marker, packet)
 
   def test_private_intent_masks_prose_values_before_caching(self):
@@ -354,7 +425,7 @@ curl.exe --token 'FixtureDecodedToken125' https://example.test/read"""
     suffixes = ('local', 'internal', 'lan', 'corp', 'home.arpa')
     for suffix in suffixes:
       with self.subTest(suffix=suffix):
-        self.setUp()
+        self.s = Summary(audience='private', tagged=True)
         hostname = f'fixture.{suffix}'
         update(self.s, 'execute', 'intent', rawInput={
           'command': 'git status',
@@ -870,6 +941,34 @@ curl.exe --token 'FixtureDecodedToken125' https://example.test/read"""
       self.assertIn('/code/src', packet['bullets'][-1]['text'])
       self.assertIn(args.get('Query', args.get('pattern')), packet['bullets'][-1]['text'])
 
+  def test_capability_loss_discards_queued_or_rejected_shared_progress(self):
+    worker = Session.__new__(Session)
+    worker.progress_lock = threading.Lock()
+    worker.close_after_working = {}
+    worker.client = Mock()
+    worker.summary = self.s
+    worker._guest_read_redaction = True
+    update(self.s, 'execute', rawInput={'command': 'echo fixture.lan'})
+    rows = self.rows()
+    self.assertIn('fixture.lan', str(rows))
+    with patch('legatuslib.session.threading.Thread') as thread:
+      worker.report_working(55, 'Working', rows)
+      worker._guest_read_redaction = False
+      self.s.restrict_operations()
+      thread.call_args.kwargs['target']()
+    worker.client.progress.assert_not_called()
+    self.assertFalse(worker.working_in_flight(55))
+
+    worker.summary = Summary(audience='private', tagged=True, operational=True)
+    worker._guest_read_redaction = True
+    def reject(*args, **kwargs):
+      worker._guest_read_redaction = False
+      worker.summary.restrict_operations()
+      raise LyraError(422, 'bad_progress')
+    worker.client.progress.side_effect = reject
+    worker.publish_progress(56, 'Working', rows, owner_progress={'bullets': rows})
+    self.assertEqual(worker.client.progress.call_count, 1)
+
   def test_host_applies_midturn_downgrade_to_live_reducer(self):
     async def run():
       update(self.s, 'execute', rawInput={'command':'git status --short'})
@@ -879,6 +978,7 @@ curl.exe --token 'FixtureDecodedToken125' https://example.test/read"""
       worker.close_after_working = {}
       worker.active_mid = 55
       worker.summary = self.s
+      worker._guest_read_redaction = True
       worker._recovery_summary = None
       worker.client = Mock()
       worker.client.progress.return_value = {'progress_audience':'coarse'}

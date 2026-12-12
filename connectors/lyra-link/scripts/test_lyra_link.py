@@ -2906,6 +2906,39 @@ class TaskTimelineCLITests(Base):
       self.assertNotIn('first failure', line)
     self.assertIn('unknown time', lyra_link.ci_summary({'latest': [{**base, 'id': 2, 'state': 'queued'}], 'runs': []}, now=now))
 
+  def test_timeline_correction_guards_and_optional_reversal_evidence(self):
+    from lyralib.client import Client
+    cli = Client('http://127.0.0.1:8740', 'tok')
+    base = ['timeline-correct', '41', '--handle', 'demo', '--reason', 'agreed', '--idem', 'fix']
+    create = ['--reply', '17', '--lane', 'spec', '--expect', 'coordination', '--expect-id', 'none', '--evidence', '21']
+    with patch.object(cli, 'request', return_value={'idempotent': False}) as post, \
+         patch.object(lyra_link, '_client', return_value=cli), contextlib.redirect_stdout(io.StringIO()), \
+         contextlib.redirect_stderr(io.StringIO()):
+      self.assertEqual(lyra_link.main(base + create), 0)
+      path = '/api/v1/tasks/41/gantt-corrections'
+      post.assert_called_once_with('POST', path, {
+        'action': 'reclassify', 'span_ref': 'reply:17', 'to_lane': 'spec', 'expected_from_lane': 'coordination',
+        'expected_correction_id': None, 'reason': 'agreed', 'evidence_message_id': 21, 'idempotency_key': 'fix',
+      })
+      undo = ['--span', 'd:9', '--reverse', '--expect', 'spec', '--expect-id', '3', '--evidence', '22']
+      self.assertEqual(lyra_link.main(base[:-1] + ['undo'] + undo), 0)
+      post.assert_called_with('POST', path, {
+        'action': 'reverse', 'span_ref': 'd:9', 'expected_from_lane': 'spec', 'expected_correction_id': 3,
+        'reason': 'agreed', 'evidence_message_id': 22, 'idempotency_key': 'undo',
+      })
+      self.assertEqual(lyra_link.main(base + undo[:-2]), 0)
+      self.assertNotIn('evidence_message_id', post.call_args.args[2])
+      self.assertEqual(lyra_link.main(base + ['--reply', '17'] + undo[2:-2]), 0)
+      self.assertEqual(post.call_args.args[2]['span_ref'], 'reply:17')
+      for flag in ('--expect', '--expect-id', '--evidence'):
+        i = create.index(flag)
+        with self.assertRaises(SystemExit):
+          lyra_link.main(base + create[:i] + create[i + 2:])
+      for extra in (['--expect-id', 'none'], ['--expect-id', '0'], []):
+        with self.assertRaises(SystemExit):
+          lyra_link.main(base + undo[:5] + extra)
+      self.assertEqual(post.call_count, 4)
+
   def test_client_and_cli_task_event_and_timeline(self):
     from lyralib.client import Client
     calls = []

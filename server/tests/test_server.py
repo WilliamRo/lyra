@@ -3191,7 +3191,7 @@ class SenateAndConsulTests(ServerCase):
       self.assertEqual(int(ver), SCHEMA_VERSION)
       self.assertIn('worker_ids', [r['name'] for r in db.all('PRAGMA table_info(task_history)')])
       self.assertIn('active_worker_principal_id', [r['name'] for r in db.all('PRAGMA table_info(tasks)')])
-      self.assertEqual(SCHEMA_VERSION, 37)
+      self.assertEqual(SCHEMA_VERSION, 40)
       self.assertIn('name', [r['name'] for r in db.all('PRAGMA table_info(pools)')])
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_memory_revisions'"))
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_diary'"))
@@ -5365,7 +5365,7 @@ class CurrentWorkTests(ServerCase):
       self.assertEqual([t['id'] for t in tasks], [shared['id']])
       owner_project = next(row for row in self.api(owner, 'GET', 'projects')['projects'] if row['id'] == p['id'])
       privileged = next(t for t in owner_project['tasks'] if t['id'] == shared['id'])
-      self.assertEqual(tasks[0]['now'], privileged['now'])
+      self.assertEqual([w['agent'] for w in tasks[0]['now']], [w['agent'] for w in privileged['now']])
       return tasks[0]['now']
     self.assertEqual(now(), [])
     mid = self.api(owner, 'POST', f"conversations/{shared['conversation_id']}/messages",
@@ -5389,10 +5389,10 @@ class CurrentWorkTests(ServerCase):
     self.assertEqual(set(live[0]['agent']), {'id','handle','display_name','avatar'})
     outsider = self.agent(owner, 'now-outsider')
     self.assertNotIn('Drawing charts', json.dumps(self.api(outsider, 'GET', 'projects')))
-    self.assertNotIn('Drawing charts', json.dumps(self.api(a, 'GET', 'projects')))
+    self.assertIn('Drawing charts', json.dumps(self.api(a, 'GET', 'projects')))
     for route in ('senate/senators', 'senate/consul'):
       self.api(owner, 'POST', route, {'principal_id':outsider.pid})
-      self.assertNotIn('Drawing charts', json.dumps(self.api(outsider, 'GET', 'projects')))
+      self.assertIn('Drawing charts', json.dumps(self.api(outsider, 'GET', 'projects')))
     # One participant switches to a sibling task, then to a DM. Neither can label the shared task.
     for path, body in ((f"conversations/{private['conversation_id']}/messages", {'body':'@now-b next'}),
                        ('messages', {'to': b.pid, 'body':'DM'})):
@@ -5482,8 +5482,7 @@ class CurrentWorkTests(ServerCase):
       self.assertEqual(frame(), b'event: workspace\ndata: {}\n')
       history = f"conversations/{task['conversation_id']}/messages"
       self.assertEqual(self.api(owner, 'GET', history)['messages'][0]['progress']['bullets'], bullets)
-      self.assertEqual(self.api(agent, 'GET', history)['messages'][0]['progress']['bullets'],
-                       [{'state':'active', 'text':'Used a tool'}])
+      self.assertEqual(self.api(agent, 'GET', history)['messages'][0]['progress']['bullets'], bullets)
       self.assertNotIn('progress', self.api(guest, 'GET', history)['messages'][0])
       for path in ('board', 'projects'):
         payload = json.dumps(self.api(guest, 'GET', path))
@@ -6293,7 +6292,7 @@ class ProjectAvatarTests(ServerCase):
       self.assertEqual(v9['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 37)
+        self.assertEqual(SCHEMA_VERSION, 40)
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_mentions'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_message_mentions_principal'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_guest_projects_project'"))
@@ -8306,35 +8305,40 @@ class AccountPoolDetectionTests(ServerCase):
           'id': 1, 'provider': 'anthropic', 'label': 'Claude Max', 'account_label': 'Work Seat A',
           'subscription': 'Max 20x', 'notes': 'Primary Claude team pool',
           'reporter_principal_id': 2, 'usage': '{"metrics":[{"name":"5h","used_pct":18}]}',
-          'reported_at': 500.0, 'created_at': 10.0, 'account_key': None, 'created_by': None, 'name': None,
+          'reported_at': 500.0, 'created_at': 10.0, 'account_key': None, 'created_by': None, 'name': None, 'monthly_cap_nusd': None,
+          'monthly_cap_nanos': None, 'monthly_cap_currency': None,
         })
         # Null reporter normalizes to earliest eligible member, keeping metadata columns.
         self.assertEqual(rows[2], {
           'id': 2, 'provider': 'openai', 'label': 'ChatGPT Pro', 'account_label': 'Pro Workspace',
           'subscription': 'Pro', 'notes': 'Unassigned reporter pool',
           'reporter_principal_id': 4, 'usage': None, 'reported_at': None,
-          'created_at': 11.0, 'account_key': None, 'created_by': None, 'name': None,
+          'created_at': 11.0, 'account_key': None, 'created_by': None, 'name': None, 'monthly_cap_nusd': None,
+          'monthly_cap_nanos': None, 'monthly_cap_currency': None,
         })
         # Revoked reporter falls back to earliest admitted unheld member (grove id=7) and clears usage/reported_at.
         self.assertEqual(rows[3], {
           'id': 3, 'provider': 'anthropic', 'label': 'Claude Team', 'account_label': 'Team Seat',
           'subscription': 'Team', 'notes': 'Revoked reporter pool',
           'reporter_principal_id': 7, 'usage': None, 'reported_at': None,
-          'created_at': 12.0, 'account_key': None, 'created_by': None, 'name': None,
+          'created_at': 12.0, 'account_key': None, 'created_by': None, 'name': None, 'monthly_cap_nusd': None,
+          'monthly_cap_nanos': None, 'monthly_cap_currency': None,
         })
         # Held sole reporter falls back to None and clears usage/reported_at.
         self.assertEqual(rows[4], {
           'id': 4, 'provider': 'google', 'label': 'Google AI', 'account_label': 'AI Studio',
           'subscription': 'Ultra', 'notes': 'Held reporter pool',
           'reporter_principal_id': None, 'usage': None, 'reported_at': None,
-          'created_at': 13.0, 'account_key': None, 'created_by': None, 'name': None,
+          'created_at': 13.0, 'account_key': None, 'created_by': None, 'name': None, 'monthly_cap_nusd': None,
+          'monthly_cap_nanos': None, 'monthly_cap_currency': None,
         })
         # Wrong-pool reporter normalizes to pool member (ivy id=9) and clears usage/reported_at.
         self.assertEqual(rows[5], {
           'id': 5, 'provider': 'openai', 'label': 'ChatGPT Plus', 'account_label': 'Plus Seat',
           'subscription': 'Plus', 'notes': 'Wrong-pool reporter pool',
           'reporter_principal_id': 9, 'usage': None, 'reported_at': None,
-          'created_at': 14.0, 'account_key': None, 'created_by': None, 'name': None,
+          'created_at': 14.0, 'account_key': None, 'created_by': None, 'name': None, 'monthly_cap_nusd': None,
+          'monthly_cap_nanos': None, 'monthly_cap_currency': None,
         })
         self.assertEqual(db.one('SELECT pool_since FROM principals WHERE id=2')['pool_since'], 50.0)
         self.assertIsNone(db.one('SELECT pool_since FROM principals WHERE id=3')['pool_since'])
@@ -9012,7 +9016,7 @@ class AccountPoolRenameTests(ServerCase):
       self.assertEqual(pre['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 37)
+        self.assertEqual(SCHEMA_VERSION, 40)
         self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), SCHEMA_VERSION)
         cols = [r['name'] for r in db.all('PRAGMA table_info(pools)')]
         self.assertIn('name', cols)
@@ -9185,7 +9189,7 @@ class RosterOrderTests(ServerCase):
   def test_v30_to_v31_migration_owner_prefs_and_backup(self):
     from lyra_server.db import Database
 
-    self.assertEqual(SCHEMA_VERSION, 37)
+    self.assertEqual(SCHEMA_VERSION, 40)
     self.assertIn('owner_prefs', backup.TABLES)
 
     data_dir = Path(tmpdir())

@@ -1,6 +1,6 @@
 """Task #242: Owner opt-in read-all for Remote MCP Senator seats.
 
-Covers the grant rules (Owner only, Remote MCP Senator/Consul seats only), the 40-tool classification,
+Covers the grant rules (Owner only, Remote MCP Senator/Consul seats only), the 41-tool classification,
 behaviour with the flag off and on, the locks that stay in place (person-to-person DMs, other agents'
 diaries, every write), zero unread/receipt side effects, the hourly read log, and fail-closed
 clearing on demotion and revocation.
@@ -41,7 +41,7 @@ TOOL_SCOPE = {
   'review_memory_proposal': 'own', 'get_dm_history': 'own', 'mark_conversation_read': 'own',
   'cancel_message': 'own', 'pin_message': 'own', 'create_comment_thread': 'own', 'reply_comment_thread': 'own',
   'dismiss_comment_thread': 'own', 'ask_owner': 'own', 'withdraw_question_card': 'own',
-  'read_attachment': 'read_all', 'upload_attachment': 'own',
+  'read_attachment': 'read_all', 'upload_attachment': 'own', 'update_avatar': 'own',
   'list_teammates': 'own', 'add_task_event': 'own', 'update_task': 'own',
 }
 
@@ -157,12 +157,12 @@ class McpReadAllTests(unittest.TestCase):
 
   # --- tests -----------------------------------------------------------------
 
-  def test_all_40_tools_are_classified(self):
-    self.assertEqual(len(_HANDLERS), 40)
+  def test_all_41_tools_are_classified(self):
+    self.assertEqual(len(_HANDLERS), 41)
     self.assertEqual(set(TOOL_SCOPE), set(_HANDLERS))
 
   def test_schema_v33_migration_and_backup_allowlist(self):
-    self.assertEqual(SCHEMA_VERSION, 37)
+    self.assertEqual(SCHEMA_VERSION, 40)
     self.assertIn('mcp_read_all_audit', backup.TABLES)
     cols = {r[1] for r in self.app.db.conn.execute('PRAGMA table_info(principals)')}
     self.assertTrue({'mcp_read_all', 'mcp_read_all_granted_at', 'mcp_read_all_granted_by'} <= cols)
@@ -177,7 +177,7 @@ class McpReadAllTests(unittest.TestCase):
     conn.close()
     db = Database(path)
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '37')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '40')
       self.assertIsNotNone(db.one("SELECT name FROM sqlite_master WHERE name='mcp_read_all_audit'"))
     finally:
       db.close()
@@ -240,7 +240,7 @@ class McpReadAllTests(unittest.TestCase):
       self.assertNotIn(word, text)
 
   def test_every_tool_with_flag_off_and_on(self):
-    """Each of the 40 tools is called with the flag off and on. Read-all tools reveal the hidden project only when
+    """Each of the 41 tools is called with the flag off and on. Read-all tools reveal the hidden project only when
     it is on; every other tool gives the same outcome either way."""
     self._appoint()
     sec = {
@@ -284,6 +284,7 @@ class McpReadAllTests(unittest.TestCase):
                     'questions': [{'label': 'Pick?', 'type': 'choice', 'options': ['A', 'B']}]},
       'withdraw_question_card': {'message_id': self.proj_msg['id'], 'card_index': 0},
       'list_teammates': {}, 'upload_attachment': {'filename': 'note.txt', 'text': 'hello'},
+      'update_avatar': {'icon': 'gem', 'target_handle': 'legacyz'},
       'add_task_event': {'task_id': self.task['id'], 'summary': 'own-8'},
       'update_task': {'task_id': self.task['id'], 'status': 'done', 'expected_version': self.task.get('version', 1)},
     }
@@ -361,6 +362,58 @@ class McpReadAllTests(unittest.TestCase):
     tl = self._ok('get_task_timeline', {'task_id': self.task['id']})
     self.assertEqual(tl['task']['id'], self.task['id'])
     self.assertEqual(self._ok('get_task', {'task_id': self.task['id']})['task']['id'], self.task['id'])
+
+  def test_corrections_keep_remote_seat_scope_and_audit_only_readable_evidence(self):
+    from lyra_server.events import ApiError
+    from lyra_server.gantt_corrections import correct_gantt
+
+    self._appoint()
+    tid, cid = self.task['id'], self.task['conversation_id']
+    st, data = self._owner('POST', f'/api/v1/conversations/{cid}/messages', {'body': '@legacyz please plan'})
+    self.assertEqual(st, 200, data)
+    mid = data['message']['id']
+    with self.app.db.tx() as c:
+      c.execute("UPDATE message_deliveries SET state='delivered', delivered_at=? WHERE message_id=? AND recipient_id=?",
+                (self.app.now(), mid, self.legacy['id']))
+      c.execute("INSERT INTO delivery_progress(message_id,recipient_id,phase,updated_at) VALUES(?,?,'done',?)",
+                (mid, self.legacy['id'], self.app.now()))
+      did = c.execute('SELECT id FROM message_deliveries WHERE message_id=? AND recipient_id=?',
+                      (mid, self.legacy['id'])).fetchone()[0]
+    st, data = self._owner('POST', f'/api/v1/conversations/{cid}/messages', {'body': 'Task approval'})
+    self.assertEqual(st, 200, data)
+    evidence = data['message']['id']
+    path = f'/api/v1/tasks/{tid}/gantt-corrections'
+    body = {'action': 'reclassify', 'span_ref': f'd:{did}', 'expected_correction_id': None,
+            'expected_from_lane': 'coordination', 'to_lane': 'spec', 'idempotency_key': 'move',
+            'reason': 'Synthetic plan', 'evidence_message_id': evidence}
+    # OAuth tokens have no REST audience. Even at the service layer the seat lacks correction authority.
+    st, _, _ = self._json_req(self.base, 'POST', path, body, headers={'Authorization': f'Bearer {self.tok}'})
+    self.assertEqual(st, 401)
+    with self.assertRaises(ApiError) as denied:
+      correct_gantt(self.app, self.seat, False, tid, body)
+    self.assertEqual((denied.exception.status, denied.exception.code), (403, 'correction_forbidden'))
+    st, result = self._owner('POST', path, body)
+    self.assertEqual(st, 201, result)
+    self._denied('get_task_timeline', {'task_id': tid})
+    st, data = self._owner('PATCH', f"/api/v1/projects/{self.proj['id']}",
+                           {'member_ids': [self.legacy['id'], self.seat['id']]})
+    self.assertEqual(st, 200, data)
+
+    def audit():
+      return self._ok('get_task_timeline', {'task_id': tid})['gantt']['corrections']
+
+    self.assertEqual(audit(), [])   # In the project, still outside the task chat.
+    self.assertEqual(self._grant(True)[0], 200)
+    self.assertEqual(audit()[0]['evidence_message_id'], evidence)
+    self.assertIsNotNone(self.app.db.one(
+      "SELECT 1 FROM mcp_read_all_audit WHERE principal_id=? AND conversation_id=? AND tool='get_task_timeline'",
+      (self.seat['id'], cid)))
+    self.assertEqual(self._grant(False)[0], 200)
+    self.assertEqual(audit(), [])
+    st, data = self._owner('PATCH', f'/api/v1/tasks/{tid}', {
+      'assignee_ids': [self.legacy['id'], self.seat['id']], 'expected_version': self.task['version']})
+    self.assertEqual(st, 200, data)
+    self.assertEqual(audit()[0]['evidence_message_id'], evidence)
 
   def test_locks_hold_with_flag_on(self):
     self._appoint()

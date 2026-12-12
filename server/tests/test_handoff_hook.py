@@ -141,7 +141,7 @@ class HandoffHookTests(ServerCase):
     self.assertEqual([w['action'] for w in self.warned(marked)], ['warn'])
     self.assertEqual(self.warned(marked)[0]['hint'], HINT)
     self.assertFalse(self.warned(self.say(self.dev, 'PASS. @pmhook please decide.')))
-    self.assertFalse(self.warned(self.say(self.dev, 'PASS. @owner please look.')))
+    self.assertTrue(self.warned(self.say(self.dev, 'PASS. @owner please look.')))
     self.assertFalse(self.warned(self.say(self.rev, 'Looks fine to me, nothing to flag.')))
 
   def test_what_counts_as_a_mention_is_a_member_other_than_the_sender(self):
@@ -206,6 +206,8 @@ class HandoffHookTests(ServerCase):
     from tools.handoff_dryrun import dry_run
     hit = self.say(self.dev, 'PASS. DRYRUN-SECRET-WORDING all good.')
     fine = self.say(self.dev, 'PASS. @pmhook over to you, DRYRUN-SECRET-WORDING too.')
+    source = self.say(self.rev, 'Please check this change.')
+    reply = self.api(self.dev, 'POST', f"messages/{source['id']}/reply", {'body': 'PASS. Over to you.'})['message']
     chat = self.say(self.rev, 'Nothing to declare, DRYRUN-SECRET-WORDING.')
     closed = self.say(self.dev, 'FAIL, no handoff: closing out. DRYRUN-SECRET-WORDING')
     parent = self.say(self.dev, 'a parent for a thread')
@@ -218,7 +220,7 @@ class HandoffHookTests(ServerCase):
       self.assertEqual(snap.stat().st_mtime_ns, before)                      # opened read-only
     flagged = {s['message_id'] for s in report['samples']}
     self.assertIn(hit['id'], flagged)
-    self.assertFalse({fine['id'], chat['id'], closed['id']} & flagged)
+    self.assertFalse({fine['id'], reply['id'], chat['id'], closed['id']} & flagged)
     self.assertGreaterEqual(report['would_warn'], 1)
     self.assertGreaterEqual(report['skipped_no_handoff'], 1)
     self.assertGreaterEqual(report['skipped_comment_thread'], 1)

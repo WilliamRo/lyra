@@ -171,6 +171,9 @@ for raw in sys.stdin:
             behavior = script.get("compact", "completed")
             if behavior != "missing_item":
                 item("contextCompaction", "compact")
+            for total in script.get("compact_usage_totals") or []:
+                note("thread/tokenUsage/updated", turnId=turn,
+                     tokenUsage={"last": {"totalTokens": 21}, "modelContextWindow": 100, "total": total})
             if behavior != "hang":
                 end("completed" if behavior == "missing_item" else behavior)
             continue
@@ -222,7 +225,14 @@ for raw in sys.stdin:
             item("webSearch", "search", query="PRIVATE_QUERY", status="completed")
             note("turn/plan/updated", turnId=turn, plan=[{"step": "Check the result", "status": "completed"}])
         if not turn_script.get("skip_usage"):
-            note("thread/tokenUsage/updated", turnId=turn, tokenUsage={"last": {"totalTokens": 21}, "modelContextWindow": 100})
+            # Each listed cumulative total is one update. Without a list the update carries no total.
+            for total in turn_script.get("usage_totals") or [None]:
+                usage = {"last": {"totalTokens": 21}, "modelContextWindow": 100}
+                if total is not None:
+                    usage["total"] = total
+                note("thread/tokenUsage/updated", turnId=turn, tokenUsage=usage)
+        if turn_script.get("hang_after_usage"):
+            continue
         if turn_script.get("permission"):
             emit({"id": "permission", "method": "item/permissions/requestApproval",
                   "params": {"threadId": thread, "turnId": turn, "itemId": "perm"}})

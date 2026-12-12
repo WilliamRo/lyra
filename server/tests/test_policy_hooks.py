@@ -30,7 +30,7 @@ class HookMigrationTests(unittest.TestCase):
         conn.execute("INSERT INTO meta VALUES('schema_version','31')")
         conn.execute("INSERT INTO meta VALUES('account_secret','fixture')")
       db = Database(path)
-      self.assertEqual(db._version(), 37)
+      self.assertEqual(db._version(), 40)
       defaults = db.all('SELECT * FROM policy_hooks ORDER BY id')
       self.assertEqual({r['kind'] for r in defaults}, set(HINTS) - {'forbid_terms'})
       self.assertTrue(all(r['enabled'] and r['action'] == 'warn' for r in defaults))
@@ -69,6 +69,33 @@ class PolicyHookTests(ServerCase):
     return self.api(self.o, 'POST', 'projects', {
       'name': title, 'pm_principal_id': agent.pid, 'member_ids': [agent.pid],
     })['project']
+
+  def test_handoff_verdict_uses_task_delivery_targets(self):
+    builder = self.agent(self.o, 'batonbuilder')
+    reviewer = self.agent(self.o, 'batonreviewer')
+    project = self.api(self.o, 'POST', 'projects', {
+      'name': 'Task handoff routing', 'member_ids': [builder.pid, reviewer.pid],
+    })['project']
+    task = self.api(self.o, 'POST', f"projects/{project['id']}/tasks", {
+      'title': 'Review a change', 'assignee_ids': [builder.pid, reviewer.pid], 'status': 'in_progress',
+    })['task']
+    path = f"conversations/{task['conversation_id']}/messages"
+    agent_msg = self.api(builder, 'POST', path, {'body': 'The patch is ready.'})['message']
+    owner_msg = self.api(self.o, 'POST', path, {'body': 'Please post your verdict.'})['message']
+    for name, parent, text, recipients, warned in (
+        ('reply to builder', agent_msg, 'PASS. Proceed with QA.', [builder.pid], False),
+        ('reply to Owner', owner_msg, 'PASS. Proceed with QA.', [], True),
+        ('top-level verdict', None, 'PASS. Proceed with QA.', [], True),
+        ('no handoff', None, 'PASS. No handoff needed.', [], False),
+        ('human mention', None, 'PASS. @owner please look.', [], True),
+        ('agent mention', owner_msg, 'PASS. @batonbuilder please act next.', [builder.pid], False),
+        ('mention takes precedence over reply', agent_msg, 'PASS. @owner please look.', [], True),
+    ):
+      with self.subTest(name=name):
+        route = f"messages/{parent['id']}/reply" if parent else path
+        msg = self.api(reviewer, 'POST', route, {'body': text})['message']
+        self.assertEqual([d['recipient_id'] for d in msg['deliveries']], recipients)
+        self.assertEqual('Hand the baton on' in {w['rule_name'] for w in msg.get('hook_warnings', [])}, warned)
 
   def test_dry_run_scanners_and_fenced_examples(self):
     before = self.app.db.one('SELECT COUNT(*) FROM messages')[0]
@@ -159,7 +186,8 @@ class PolicyHookTests(ServerCase):
     self.checkin(a, instance_id='legatus-'+a.handle)
     rule = self.add('credential guard', 'no_chat_secrets', action='hard_block')
     text = 'ghp_' + 'testOnlyDemo' * 3
-    orig = self.api(self.o, 'POST', 'messages', {'to': a.handle, 'body': text})['message']
+    self.api(self.o, 'POST', 'messages', {'to': a.handle, 'body': text}, expected=422)
+    orig = self.api(self.o, 'POST', 'messages', {'to': a.handle, 'body': 'Review'})['message']
     path = f"messages/{orig['id']}/reply"
     key = f"legatus-{a.handle}-{orig['id']}"
     count = self.app.db.one('SELECT COUNT(*) FROM messages')[0]
@@ -179,11 +207,15 @@ class PolicyHookTests(ServerCase):
       logging.getLogger().removeHandler(handler)
     self.assertNotIn(text, '\n'.join(records))
     self.assertEqual(self.app.db.one('SELECT COUNT(*) FROM messages')[0], count)
-    accepted = self.api(a, 'POST', path, {'body': text, 'client_msg_id': key})['message']
-    legacy = next(w for w in accepted['hook_warnings'] if w['rule_id']==rule['id'])
+    self.api(a, 'POST', path, {'body': text, 'client_msg_id': key}, expected=422)
+    # Legacy final replies may downgrade configurable path rules, never the credential floor.
+    legacy_rule = self.add('legacy paths', 'no_local_paths', action='hard_block')
+    legacy_text = '/home/' + 'fixture/file.txt'
+    accepted = self.api(a, 'POST', path, {'body': legacy_text, 'client_msg_id': key})['message']
+    legacy = next(w for w in accepted['hook_warnings'] if w['rule_id']==legacy_rule['id'])
     self.assertEqual((legacy['action'], legacy['reason']), ('warn', 'legacy_host'))
     self.checkin(a, instance_id='legatus-'+a.handle, capabilities={'hook_repair': True})
-    retry = self.api(a, 'POST', path, {'body': text, 'client_msg_id': key})
+    retry = self.api(a, 'POST', path, {'body': legacy_text, 'client_msg_id': key})
     self.assertTrue(retry['duplicate'])
     self.assertEqual(retry['message']['hook_warnings'], accepted['hook_warnings'])
     orig2 = self.api(self.o, 'POST', 'messages', {'to': a.handle, 'body': 'another turn'})['message']
@@ -194,7 +226,7 @@ class PolicyHookTests(ServerCase):
     self.api(a, 'POST', path2, {'body': broken, 'client_msg_id': key2}, expected=422)
     marked = self.api(a, 'POST', path2, {'body': broken, 'client_msg_id': key2, 'hook_fallback': True})['message']
     self.assertIn('repair_fallback', [w.get('reason') for w in marked['hook_warnings']])
-    self.assertGreaterEqual(self.api(self.o, 'GET', 'hooks')['warning_counts'][str(rule['id'])], 1)
+    self.assertGreaterEqual(self.api(self.o, 'GET', 'hooks')['warning_counts'][str(legacy_rule['id'])], 1)
 
   def test_cli_comments_mcp_and_guest_exemption(self):
     a = self.agent(self.o, 'integrationhook')
@@ -221,7 +253,8 @@ class PolicyHookTests(ServerCase):
     guest = Client(self.base)
     self.api(guest, 'POST', 'auth/guest/signup', {'code': code, 'username': 'hookreader', 'password': PASSWORD, 'remember': True})
     msg = self.api(guest, 'POST', f'conversations/{cid}/messages', {'body': text})['message']
-    self.assertEqual(msg['body'], text)
+    self.assertEqual(msg['body'], '<redacted>')
+    self.assertEqual(self.app.db.one('SELECT body FROM messages WHERE id=?', (msg['id'],))[0], text)
     self.api(guest, 'GET', 'hooks', expected=403)
 
   def test_needs_you_visible_only_for_latest_owner_wait_and_dismissible(self):

@@ -12,6 +12,7 @@ import re
 
 from .db import loads
 from .events import ApiError
+from .guest_redact import for_viewer
 from .guests import GUEST_CHATS
 from .messaging import QUESTION_FENCE, QUESTION_QUOTE
 
@@ -51,7 +52,7 @@ def _option(value):
   return _clip(value, 300) if isinstance(value, str) else None
 
 
-def parse_question_spec(text):
+def parse_question_spec(text, *, keep_preview=False):
   """Returns {title, questions: [{label}], can_answer} or None when the client keeps it as code."""
   try:
     data = json.loads(str(text or ''), parse_constant=_reject_constant)
@@ -102,7 +103,11 @@ def parse_question_spec(text):
     permitted = seen
   else:
     permitted = 'guests' if permitted in ('all', 'guests') else 'owner'
-  return {'title': _clip(title or '', 160), 'questions': questions, 'can_answer': permitted}
+  spec = {'title': _clip(title or '', 160), 'questions': questions, 'can_answer': permitted}
+  if keep_preview:
+    # Mask before clipping. The client-length title can end in the middle of a hostname.
+    spec['preview_source'] = title if spec['title'] else items[0]['label']
+  return spec
 
 
 def card_specs(body, depth=0):
@@ -121,7 +126,7 @@ def card_specs(body, depth=0):
       while i < len(lines) and not close.match(lines[i]):
         i += 1
       if language.lower() == 'lyra-questions':
-        spec = parse_question_spec('\n'.join(lines[start:i]))
+        spec = parse_question_spec('\n'.join(lines[start:i]), keep_preview=True)
         if spec:
           yield depth, spec
       i += 1
@@ -294,7 +299,7 @@ class QuestionsMixin:
         'conversation_kind': row['conversation_kind'], 'project_id': row['project_id'],
         'task_id': row['task_id'], 'sender_id': row['sender_id'], 'created_at': row['created_at'],
         'title': spec['title'] or spec['questions'][0]['label'][:160], 'has_title': bool(spec['title']),
-        'norm_title': title,
+        'norm_title': title, 'preview_source': spec.pop('preview_source'),
         'question_count': len(spec['questions']), 'policy': spec['can_answer'], 'spec': spec,
       }
       self._questions[(row['id'], index)] = entry
@@ -471,6 +476,7 @@ class QuestionsMixin:
         mentioned = {r['message_id'] for r in self._batched(
           'SELECT message_id FROM message_mentions WHERE principal_id=? AND message_id IN ({marks})',
           message_ids, head=(viewer['id'],), c=c)}
+    mask = for_viewer(self.db, viewer)
     items = []
     for e in entries:
       msg, asker = states.get(e['message_id']), people.get(e['sender_id'])
@@ -489,7 +495,8 @@ class QuestionsMixin:
         'message_id': e['message_id'], 'card_index': e['card_index'],
         'conversation_id': e['conversation_id'], 'conversation_kind': e['conversation_kind'],
         'conversation_title': title, 'project_id': e['project_id'], 'task_id': e['task_id'],
-        'title': e['title'], 'has_title': e['has_title'], 'question_count': e['question_count'],
+        'title': _clip(mask.text(e['preview_source']), 160) if mask else e['title'],
+        'has_title': e['has_title'], 'question_count': e['question_count'],
         'created_at': e['created_at'],
         **({'mentions_me': e['message_id'] in mentioned} if allowed is not None else {}),
         'asker': {'id': asker['id'], 'handle': asker['handle'], 'display_name': asker['display_name'],

@@ -89,8 +89,12 @@ def _posix_roots():
   return UNIX_ROOTS
 
 
-def _local_identities(*, prose=False):
+def _local_hostnames():
   host = socket.gethostname()
+  return {name.casefold() for name in (host, host.partition('.')[0]) if name}
+
+
+def _local_identities(*, prose=False):
   names = [os.environ.get(key) for key in ('USER', 'USERNAME', 'LOGNAME')]
   names.append(Path.home().name)
   try:
@@ -105,7 +109,7 @@ def _local_identities(*, prose=False):
   accounts = {name.casefold() for name in names if name}
   if prose:
     accounts.difference_update(GENERIC_ACCOUNTS)
-  return accounts | {name.casefold() for name in (host, host.partition('.')[0]) if name}
+  return accounts | _local_hostnames()
 
 
 class OutboundText:
@@ -156,7 +160,7 @@ class OutboundText:
   def _render_path(self, raw, *, explicit):
     if not explicit:
       if self._roots is None:
-        self._roots = _posix_roots()
+        self._roots = _posix_roots() | UNIX_ROOTS
       # An unknown top-level component is commonly an API route or a regular expression.
       if raw[1:].partition('/')[0].casefold() not in self._roots:
         return raw
@@ -186,12 +190,16 @@ class OutboundText:
       mapped.append(offset - removed)
     return redacted, mapped
 
-  def clean(self, text, *, partial=False, keep_paths=False, prose_filter=None):
+  def clean(self, text, *, partial=False, keep_paths=False, prose_filter=None, keep_accounts=False):
     if not text:
       return ''
     text = self.hide_tag(text)
-    if self._names is None:
-      self._names = sorted(_local_identities(prose=True), key=len, reverse=True)
+    if keep_accounts:
+      names = sorted(_local_hostnames(), key=len, reverse=True)
+    else:
+      if self._names is None:
+        self._names = sorted(_local_identities(prose=True), key=len, reverse=True)
+      names = self._names
     if partial:
       # The last token can be half a path, account name or hex header tag. Wait for its delimiter.
       # Also hold prefixes of multiword identities when a chunk ends at an internal space.
@@ -200,14 +208,14 @@ class OutboundText:
         end -= 1
       text = text[:end]
       folded = text.casefold()
-      for name in self._names:
+      for name in names:
         for space in re.finditer(r'\s+', name):
           if folded.endswith(name[:space.end()]):
             text = text[:-space.end()]
             folded = text.casefold()
 
     def prose(value):
-      for name in self._names:
+      for name in names:
         pattern = r'(?<![A-Za-z0-9])' + re.escape(name) + r'(?![A-Za-z0-9])'
         value = re.sub(pattern, '<redacted>', value, flags=re.IGNORECASE)
       return prose_filter(value) if prose_filter is not None else value
@@ -801,7 +809,11 @@ def _bounded(text, units, *, tail=False):
 class Summary:
   """Per-turn filter. Only progress() and reply are intended for transmission."""
 
-  def __init__(self, clock=time.monotonic, *, workspace=None, guest=False, tagged=False, audience=None):
+  def __init__(self, clock=time.monotonic, *, workspace=None, guest=False, tagged=False, audience=None,
+               owner_dm=False, operational=False, prior_filter=None):
+    self.owner_dm = owner_dm and not guest
+    self.operational = not guest and (self.owner_dm or operational is True)
+    self._prior_filter = prior_filter
     self.guest = guest
     self.audience = audience
     if audience is not None and (guest or audience != 'private'):
@@ -826,6 +838,9 @@ class Summary:
   def _reset(self):
     self.steps = WorkSteps(self.text, self.guest or self.audience == 'coarse',
                            rich=self.audience == 'private', fixed_header=self.audience == 'coarse')
+    self.steps.filter.operational = self.operational
+    if self._prior_filter is not None:
+      self.steps.filter.inherit_credentials(self._prior_filter)
     self.steps.break_in_label = self._break_in_label
     if self._owner_sink is not None:
       self._owner_sink = (self._owner_sink[0], ThoughtHeadline())
@@ -846,6 +861,13 @@ class Summary:
     self._dirty = bool(self._break_in_label)
     self._closed = self._closed_by_error = False
 
+  def restrict_operations(self):
+    # A later check-in can withdraw the shared-chat capability during a running turn.
+    if self.operational and not self.owner_dm:
+      self.operational = self.steps.filter.operational = False
+      self._sent = None
+      self._dirty = True
+
   def restrict_progress(self):
     """Drop private display state, preserving active call identities for later completions."""
     if self.audience == 'coarse':
@@ -854,6 +876,7 @@ class Summary:
     self.audience = 'coarse'
     self._break_in_label = None
     self.steps = WorkSteps(self.text, True, fixed_header=True)
+    self.steps.filter.inherit_credentials(old.filter)
     self.steps.break_in_label = None
     if self._owner_sink is not None:
       self.steps._owner_sink = self._owner_sink
@@ -897,9 +920,12 @@ class Summary:
         return self.clean_reply(segment).rstrip()
     return ''
 
-  def clean_reply(self, value):
+  def reply_filter(self):
     source = self._owner_sink[0] if self._owner_sink else self
-    return private_progress.reply_text(value, source.steps.filter)
+    return source.steps.filter
+
+  def clean_reply(self, value):
+    return private_progress.reply_text(value, self.reply_filter(), operational=self.operational)
 
   def _resolve_reply(self, transcript, *, cancel_reason=None, stop_reason=None, steer=None):
     # One decision order for all providers: recorded cancel reason, then recorded denial,
