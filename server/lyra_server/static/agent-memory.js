@@ -209,13 +209,35 @@
     var headRole = dialog.querySelector('#agent-memory-role');
     var headHandle = dialog.querySelector('#agent-memory-handle');
     var closeBtn = dialog.querySelector('#agent-memory-close');
+    var tablist = dialog.querySelector('[role="tablist"]');
     var tabMemory = dialog.querySelector('#am-tab-memory');
+    var tabSkills = dialog.querySelector('#am-tab-skills');
+    var skillsBadge = dialog.querySelector('#am-skills-badge');
     var tabDiary = dialog.querySelector('#am-tab-diary');
     var bodyEl = dialog.querySelector('#agent-memory-body');
     var panelMemory = dialog.querySelector('#am-panel-memory');
+    var panelSkills = dialog.querySelector('#am-panel-skills');
     var panelDiary = dialog.querySelector('#am-panel-diary');
     var liveSr = dialog.querySelector('#agent-memory-live');
     var toastsEl = dialog.querySelector('.toasts');
+
+    if (tabMemory) tabMemory.textContent = 'Memory';
+    if (tabDiary) tabDiary.textContent = 'Diary';
+    if (tablist && tabMemory && tabDiary && !tabSkills && root.LyraSkills) {
+      skillsBadge = el(doc, 'span', { id: 'am-skills-badge', class: 'am-tab-badge tnum', hidden: true });
+      tabSkills = el(doc, 'button', {
+        type: 'button', role: 'tab', id: 'am-tab-skills', class: 'am-tab',
+        'aria-controls': 'am-panel-skills', 'aria-selected': 'false', tabindex: '-1',
+      }, 'Skills', skillsBadge);
+      tablist.insertBefore(tabSkills, tabDiary);
+    }
+    if (!panelSkills && tabSkills && panelDiary && panelDiary.parentNode) {
+      panelSkills = el(doc, 'div', {
+        id: 'am-panel-skills', class: 'am-panel am-skills', role: 'tabpanel',
+        'aria-labelledby': 'am-tab-skills', hidden: true,
+      });
+      panelDiary.parentNode.insertBefore(panelSkills, panelDiary);
+    }
 
     var reducedMotion = win.matchMedia ? win.matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
     var state = null;
@@ -229,12 +251,33 @@
       if (deps.toast) deps.toast(text, tone || 'ok', null, toastsEl || null);
     }
 
+    function updateSkillsBadge(count) {
+      if (!skillsBadge) return;
+      var n = Number(count) || 0;
+      if (n > 0) {
+        skillsBadge.textContent = String(n);
+        skillsBadge.hidden = false;
+      } else {
+        skillsBadge.hidden = true;
+        skillsBadge.textContent = '';
+      }
+    }
+
     function destroyNotebook(s) {
       if (s && s.nb) {
         try { s.nb.destroy(); } catch (_e) { /* ignore */ }
         s.nb = null;
       }
       clear(panelMemory);
+    }
+
+    function destroySkills(s) {
+      if (s && s.skills) {
+        try { s.skills.destroy(); } catch (_e) { /* ignore */ }
+        s.skills = null;
+      }
+      if (panelSkills) clear(panelSkills);
+      updateSkillsBadge(0);
     }
 
     function restoreTriggerFocus(btn) {
@@ -389,6 +432,7 @@
       state = null;
       stopTimers(s);
       destroyNotebook(s);
+      destroySkills(s);
       clearDiaryDom();
       if (deps.onStateChange) deps.onStateChange(s.agentId, false);
       if (s.navigating) return;
@@ -406,6 +450,7 @@
       dialog.classList.remove('closing');
       if (dialog.open) dialog.close();
       destroyNotebook(s);
+      destroySkills(s);
       clearDiaryDom();
       if (headAvatar) clear(headAvatar);
       if (headRole) { clear(headRole); headRole.hidden = true; }
@@ -480,6 +525,7 @@
         scopeId: s.agentId,
         title: 'Agent memory',
         mode: 'curate',
+        skills: false,
         listId: 'am-memory-list',
         statusId: 'am-memory-status',
         emptyText: 'No personal working notes yet.',
@@ -489,6 +535,25 @@
         },
       }));
       return s.nb;
+    }
+
+    function ensureAgentSkills(s) {
+      if (!panelSkills || !root.LyraSkills) return null;
+      if (s.skills && panelSkills.firstElementChild === s.skills.el) return s.skills;
+      destroySkills(s);
+      var adapters = deps.nbAdapters ? deps.nbAdapters() : { api: deps.api };
+      s.skills = root.LyraSkills.mountSkills(panelSkills, Object.assign({}, adapters, {
+        scope: 'agent',
+        scopeId: s.agentId,
+        onData: function (info) {
+          if (!state || state !== s || !info || !info.data) return;
+          updateSkillsBadge(info.data.used);
+        },
+        onMutate: function () {
+          if (deps.onMemoryMutate) deps.onMemoryMutate(s.agentId);
+        },
+      }));
+      return s.skills;
     }
 
     function applyDateRange(s, fromVal, toVal, restoreTarget) {
@@ -1338,27 +1403,39 @@
 
     function setTab(tab, opts) {
       if (!state) return;
-      var target = tab === 'diary' ? 'diary' : 'memory';
+      var target = tab === 'diary' ? 'diary' : (tab === 'skills' && tabSkills ? 'skills' : 'memory');
       state.activeTab = target;
       var memOn = target === 'memory';
+      var skillsOn = target === 'skills';
+      var diaryOn = target === 'diary';
       if (tabMemory) {
         tabMemory.setAttribute('aria-selected', String(memOn));
         tabMemory.tabIndex = memOn ? 0 : -1;
       }
+      if (tabSkills) {
+        tabSkills.setAttribute('aria-selected', String(skillsOn));
+        tabSkills.tabIndex = skillsOn ? 0 : -1;
+      }
       if (tabDiary) {
-        tabDiary.setAttribute('aria-selected', String(!memOn));
-        tabDiary.tabIndex = memOn ? -1 : 0;
+        tabDiary.setAttribute('aria-selected', String(diaryOn));
+        tabDiary.tabIndex = diaryOn ? 0 : -1;
       }
       if (panelMemory) panelMemory.hidden = !memOn;
-      if (panelDiary) panelDiary.hidden = memOn;
+      if (panelSkills) panelSkills.hidden = !skillsOn;
+      if (panelDiary) panelDiary.hidden = !diaryOn;
+      if (!skillsOn && state.skills) state.skills.deactivate();
       if (opts && opts.focus) {
-        var btn = memOn ? tabMemory : tabDiary;
+        var btn = memOn ? tabMemory : (skillsOn ? tabSkills : tabDiary);
         if (btn) btn.focus({ preventScroll: true });
       }
       if (memOn) {
         closeDiaryPopovers();
         var nb = ensureMemoryNotebook(state);
         if (nb) nb.refresh();
+      } else if (skillsOn) {
+        closeDiaryPopovers();
+        var sk = ensureAgentSkills(state);
+        if (sk) sk.activate();
       } else {
         ensureDiaryStructure();
         syncFilterInputs(state);
@@ -1378,13 +1455,14 @@
         ? optsOrTrigger
         : { trigger: optsOrTrigger || null };
       var trigger = opts.trigger || null;
-      var initialTab = opts.tab === 'diary' ? 'diary' : 'memory';
+      var initialTab = opts.tab === 'diary' ? 'diary' : (opts.tab === 'skills' && tabSkills ? 'skills' : 'memory');
 
       var sameAgent = !!(state && state.agentId === agentId);
       if (state) {
         stopTimers(state);
         if (!sameAgent) {
           destroyNotebook(state);
+          destroySkills(state);
           clearDiaryDom();
         }
       }
@@ -1396,6 +1474,7 @@
         trigger: trigger,
         navigating: false,
         nb: null,
+        skills: null,
         filters: { q: '', tag: null, taskId: null, from: '', to: '', page: 1 },
         diaryData: null,
         diaryLoading: false,
@@ -1446,16 +1525,21 @@
 
     if (closeBtn) closeBtn.addEventListener('click', function () { dismiss(); });
     if (tabMemory) tabMemory.addEventListener('click', function () { setTab('memory'); });
+    if (tabSkills) tabSkills.addEventListener('click', function () { setTab('skills'); });
     if (tabDiary) tabDiary.addEventListener('click', function () { setTab('diary'); });
-    var tablist = dialog.querySelector('[role="tablist"]');
     if (tablist) {
       tablist.addEventListener('keydown', function (ev) {
         if (!state) return;
         if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || ev.key === 'Home' || ev.key === 'End') {
+          var order = tabSkills ? ['memory', 'skills', 'diary'] : ['memory', 'diary'];
+          var idx = order.indexOf(state.activeTab);
+          if (idx < 0) idx = 0;
+          var next = ev.key === 'Home' ? order[0]
+            : ev.key === 'End' ? order[order.length - 1]
+              : ev.key === 'ArrowRight' ? order[(idx + 1) % order.length]
+                : order[(idx - 1 + order.length) % order.length];
           ev.preventDefault();
-          var next = ev.key === 'Home' ? 'memory'
-            : ev.key === 'End' ? 'diary'
-              : (state.activeTab === 'memory' ? 'diary' : 'memory');
+          ev.stopPropagation();
           setTab(next, { focus: true });
         }
       });

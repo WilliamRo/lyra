@@ -311,7 +311,9 @@ class Task259CE2ETests(unittest.TestCase):
     # 6. Sign-out in one tab ends the shared stream everywhere and frees the lock; signing in as someone else
     #    keys a new stream by that principal.
     owner_pid = self.on(c, b, "S.me.principal_id")
-    self.on(c, b, "document.getElementById('logout').click(), true")
+    self.on(c, b, "document.getElementById('guest-identity').click(), true")
+    self.until(c, b, "document.getElementById('avatar-dialog').open && document.getElementById('av-signout').offsetHeight > 0", timeout=5)
+    self.on(c, b, "document.getElementById('av-signout').click(), true")
     for sid in (b, t3):
       self.until(c, sid, "!document.querySelector('#login').hidden && !S.share && !S.es", timeout=8)
     held = self.on(c, t3, "navigator.locks.query().then(q => q.held.map(l => l.name))")

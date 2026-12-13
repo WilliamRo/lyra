@@ -1,13 +1,17 @@
 /* Lyra spend.css (Task #264 Batch D): the Owner's API Spend Sheet and the Senate Connectors and API spend rows.
    Lazy, with senate.css. */
-.spend-sheet { position: fixed; inset: 0 0 0 auto; margin: 0; padding: 0; width: min(440px, 92vw); max-width: 100%;
+.spend-sheet { position: fixed; inset: 0 0 0 auto; margin: 0; padding: 0;
+  width: var(--drawer-width, min(440px, 92vw)); min-width: min(400px, 100%); max-width: 100%;
   height: 100dvh; max-height: 100dvh; box-sizing: border-box; color: var(--text); background: var(--raised); border: 0;
   border-inline-start: 1px solid var(--line-strong); border-radius: 0; box-shadow: var(--shadow-float); overflow: hidden; }
 .spend-sheet[open] { display: flex; flex-direction: column; }
+.spend-sheet.is-resizing { user-select: none; transition: none; }
+.sp-shell { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
 .spend-sheet::backdrop { background: rgb(16 25 40 / .09); }
 @media (max-width: 599px) {
-  .spend-sheet { width: 100%; border: 0; padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left); }
+  .spend-sheet { width: 100%; min-width: 0; border: 0; padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left); }
   .spend-sheet::backdrop { background: var(--scrim); }
+  .spend-sheet .drawer-resize-handle { display: none; }
 }
 .sp-head { display: flex; align-items: center; gap: .6rem; padding: .9rem 1rem .6rem; border-bottom: 1px solid var(--line); flex: none; }
 .sp-head-text { display: grid; min-width: 0; flex: 1; }

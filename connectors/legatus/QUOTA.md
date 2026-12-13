@@ -35,6 +35,14 @@ Kimi runs with `profile_env: "KIMI_CODE_HOME"` (`profile_arg: null`). Operators 
 
 (Or invoke the configured Legatus entrypoint with `["legatus", "kimi-quota"]`.) The helper reads the region marker, `config.toml`, and `<KIMI_CODE_HOME>/credentials/<key>.json` in-process and issues `GET <region_base>/usages` without invoking an LLM turn, emitting metrics labeled `"5-hour window"`, `"Weekly window"`, and `"Monthly window"`. Bearer tokens and raw HTTP responses are never logged. Follow the staged cutover rule above: start with `"account_report": false` and retire the legacy bridge quota reporter only after the board accepts a fresh native sample for Pool #3.
 
+### Refresh and recovery
+
+Leave the CLI's region and profile settings in place. Each poll checks the selected OAuth credential's Unix `expires_at`. With less than 30 seconds remaining, it renews through the region's `/api/oauth/token` endpoint before reading usage. A token with no recorded expiry can still be used. If the first usage request returns HTTP 401, the helper renews and retries once. A configured API key is never sent to the token endpoint. The helper refuses redirects and requires HTTPS. Plain HTTP is reserved for loopback tests.
+
+The helper shares the Kimi CLI's refresh lock at `<KIMI_CODE_HOME>/credentials/<key>.lock`. If the lock is busy, the poll ends without requesting a grant or writing credentials. The next scheduled poll tries again. The helper rechecks the credential under the lock and before replacement. It saves a validated token pair in the same directory with owner-only permissions (0600 on POSIX, a private ACL on Windows). A newer CLI credential takes precedence. No model request is made.
+
+If quota stays stale after a rejected grant, sign in again as the profile owner, using the same `KIMI_CODE_HOME` and `kimi login --region mainland-cn` or `kimi login --region global` as appropriate. Run `legatus kimi-quota` in that profile and confirm the next scheduled sample is fresh on the board. A failed poll exits nonzero without printing credentials or response bodies. Never paste the credential file into a report.
+
 ## Grok / xAI unified credits
 
 Grok defaults to `profile_env: "GROK_HOME"` (`profile_arg: null`, falling back to `~/.grok`). Sign in with the Grok CLI first, then configure the zero-token quota helper on the `grok` / `xai` provider:

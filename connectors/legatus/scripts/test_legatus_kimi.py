@@ -15,6 +15,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
+from urllib.parse import parse_qs
 from unittest.mock import MagicMock, patch
 
 from legatuslib import (
@@ -1244,6 +1246,12 @@ class Pool3QuotaHelperTests(KimiIsolatedMixin, unittest.TestCase):
             {"name": "Monthly window", "remaining_pct": 60.0, "used_pct": 40.0, "resets_at": "2027-01-01T00:00:00Z"},
         ])
 
+    def test_reset_times_use_quota_timestamp_formats(self):
+        for stamp in ("1797138000", "2026-12-13T05:00:00.1Z", "2026-12-13T05:00:00.123456789+00:00"):
+            with self.subTest(stamp=stamp):
+                entry = {"used_ratio": 0.1, "reset_time": stamp}
+                self.assertEqual(kimi_quota.parse_kimi_usages({"limit_5h": entry})[0]["resets_at"], stamp)
+
     def test_fetch_usage_regions_redirect_refusal_and_zero_leakage(self):
         secret_tok = "kimi-super-secret-oauth-token-xyz"
         seen_auth = []
@@ -1337,6 +1345,307 @@ class Pool3QuotaHelperTests(KimiIsolatedMixin, unittest.TestCase):
         # Non-loopback plain HTTP URL rejected
         with self.assertRaises(ValueError):
             kimi_quota.resolve_profile_endpoint(self.kimi_home, env={"KIMI_CODE_BASE_URL": "http://api.kimi.com/coding/v1"})
+
+
+class KimiQuotaRefreshTests(KimiIsolatedMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.calls = []
+        self.before_response = None
+        self.status = 200
+        self.usage_statuses = []
+        self.marker = "private-response-marker"
+        self.original = {
+            "access_token": "previous-access", "refresh_token": "previous+grant/with&symbols=",
+            "expires_at": time.time() - 1, "expires_in": 900, "scope": "profile", "other": {"keep": True},
+        }
+        self.grant = {
+            "access_token": "renewed-access", "refresh_token": "renewed-grant",
+            "expires_in": 900, "debug": self.marker,
+        }
+        fixture = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def respond(self, status, data):
+                self.send_response(status)
+                if 300 <= status < 400:
+                    self.send_header("Location", "/redirect-target")
+                self.end_headers()
+                self.wfile.write(data if isinstance(data, bytes) else json.dumps(data).encode())
+
+            def do_GET(self):
+                fixture.calls.append(("GET", self.path, self.headers.get("Authorization")))
+                status = fixture.usage_statuses.pop(0) if fixture.usage_statuses else 200
+                self.respond(status, {"limit_5h": {"used_ratio": 0.1, "reset_time": fixture.marker},
+                                      "detail": fixture.marker})
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                fixture.calls.append(("POST", self.path, self.headers.get("Authorization"),
+                                      self.headers.get_content_type(), parse_qs(body.decode("ascii"))))
+                if fixture.before_response:
+                    fixture.before_response()
+                self.respond(fixture.status, fixture.grant)
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.shutdown)
+        self.host = f"http://127.0.0.1:{server.server_port}"
+        self.env = {"KIMI_CODE_HOME": str(self.kimi_home), "KIMI_CODE_BASE_URL": self.host + "/coding/v1",
+                    "KIMI_CODE_OAUTH_HOST": self.host}
+        url, names, key = kimi_quota.resolve_profile_endpoint(self.kimi_home, self.env)
+        self.assertEqual((url, key), (self.host + "/coding/v1/usages", None))
+        self.path = self.kimi_home / "credentials" / (names[0] + ".json")
+        self.lock = self.path.parent / (names[0] + ".lock")
+        _write_private_text(self.path, json.dumps(self.original))
+
+    def poll(self):
+        result = kimi_quota.fetch_usage(self.env, timeout=3)
+        self.assertEqual(result, [{"name": "5-hour window", "remaining_pct": 90.0, "used_pct": 10.0}])
+
+    def read(self):
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
+    def assert_clean_failure(self):
+        with self.assertRaises(ValueError) as failure:
+            kimi_quota.fetch_usage(self.env, timeout=3)
+        for private in (self.marker, self.original["access_token"], self.original["refresh_token"],
+                        "renewed-access", "renewed-grant", str(self.kimi_home)):
+            self.assertNotIn(private, repr(failure.exception))
+
+    def test_expired_rotation_private_atomic_and_reused_by_next_poll(self):
+        real_replace = os.replace
+        synced = []
+        def check_replace(src, dest):
+            self.assertEqual(Path(src).parent, self.path.parent)
+            self.assertEqual(dest, self.path)
+            self.assertEqual(self.read(), self.original)
+            config.check_private(Path(src))
+            if os.name != "nt":
+                self.assertEqual(os.stat(src).st_mode & 0o777, 0o600)
+            self.assertTrue(synced)
+            real_replace(src, dest)
+
+        start = time.time()
+        sync = os.fsync
+        def record(fd):
+            sync(fd)
+            synced.append(True)
+
+        with patch.object(os, "fsync", side_effect=record), patch.object(os, "replace", side_effect=check_replace):
+            self.poll()
+        config.check_private(self.path)
+        saved = self.read()
+        self.assertGreaterEqual(saved["expires_at"], start + 900)
+        self.assertLessEqual(saved["expires_at"], time.time() + 900)
+        self.assertEqual(saved, dict(self.original, access_token="renewed-access", refresh_token="renewed-grant",
+                                     expires_at=saved["expires_at"]))
+        self.poll()
+        self.assertEqual(self.calls, [
+            ("POST", "/api/oauth/token", None, "application/x-www-form-urlencoded",
+             {"grant_type": ["refresh_token"], "refresh_token": [self.original["refresh_token"]],
+              "client_id": [kimi_quota.OAUTH_CLIENT_ID]}),
+            ("GET", "/coding/v1/usages", "Bearer renewed-access"),
+            ("GET", "/coding/v1/usages", "Bearer renewed-access"),
+        ])
+        self.assertEqual(set(self.path.parent.iterdir()), {self.path, self.lock})
+
+    def test_expiry_margin_and_read_only_interface(self):
+        with patch.object(kimi_quota, "time") as clock:
+            clock.time.return_value = 1000
+            self.path.write_text(json.dumps(dict(self.original, expires_at=1030)), encoding="utf-8")
+            self.poll()
+            clock.time.return_value = 1001
+            self.assertEqual(kimi_quota.read_access_token(self.kimi_home, [self.path.stem]), "previous-access")
+            self.poll()
+        self.assertEqual([c[0] for c in self.calls], ["GET", "POST", "GET"])
+        self.assertEqual(self.read()["expires_at"], 1901)
+
+    def test_revoked_bearer_refreshes_and_retries_once_only(self):
+        for final in (200, 401):
+            with self.subTest(final=final):
+                self.calls.clear()
+                self.path.write_text(json.dumps(dict(self.original, expires_at=time.time() + 600)), encoding="utf-8")
+                self.usage_statuses = [401, final]
+                if final == 200:
+                    self.poll()
+                else:
+                    self.assert_clean_failure()
+                self.assertEqual([c[0] for c in self.calls], ["GET", "POST", "GET"])
+                self.assertEqual([c[2] for c in self.calls], ["Bearer previous-access", None, "Bearer renewed-access"])
+        self.calls.clear()
+        self.usage_statuses = [403]
+        self.assert_clean_failure()
+        self.assertEqual([c[0] for c in self.calls], ["GET"])
+
+    def test_401_after_preflight_uses_the_rotated_grant_then_stops(self):
+        self.usage_statuses = [401, 401]
+        self.assert_clean_failure()
+        self.assertEqual([c[0] for c in self.calls], ["POST", "GET", "POST", "GET"])
+        self.assertEqual(self.calls[2][4]["refresh_token"], ["renewed-grant"])
+
+    def test_busy_cli_lock_prevents_grant_and_write_across_processes(self):
+        from legatuslib.host import exclusive
+
+        with exclusive(self.lock):
+            for expired in (True, False):
+                with self.subTest(expired=expired):
+                    self.calls.clear()
+                    if not expired:
+                        live = dict(self.original, expires_at=time.time() + 600)
+                        self.path.write_text(json.dumps(live), encoding="utf-8")
+                        self.usage_statuses = [401]
+                    original = self.path.read_bytes()
+                    before = self.path.stat()
+                    proc = subprocess.run([sys.executable, str(KIMI_QUOTA_CLI)],
+                                          env={**os.environ, **self.env}, timeout=10, capture_output=True)
+                    self.assertEqual(self.calls, [] if expired else [
+                        ("GET", "/coding/v1/usages", "Bearer previous-access")])
+                    self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (1, b"", b""))
+                    self.assertEqual(self.path.read_bytes(), original)
+                    after = self.path.stat()
+                    self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+                    self.assertEqual(set(self.path.parent.iterdir()), {self.path, self.lock})
+        self.calls.clear()
+        self.usage_statuses = [401, 200]
+        self.poll()
+        self.assertEqual([c[0] for c in self.calls], ["GET", "POST", "GET"])
+
+    def test_concurrent_cli_wins_even_on_rejected_grant_or_during_fsync(self):
+        winner = dict(self.original, access_token="cli-access", refresh_token="cli-grant", expires_at=time.time() + 600)
+
+        def cli_write():
+            other = self.path.with_suffix(".new")
+            other.write_text(json.dumps(winner), encoding="utf-8")
+            os.replace(other, self.path)
+
+        sync = os.fsync
+        def cli_on_sync(fd):
+            sync(fd)
+            cli_write()
+
+        for phase in ("during-grant", "rejected-grant", "during-fsync"):
+            with self.subTest(phase=phase):
+                self.calls.clear()
+                self.path.write_text(json.dumps(self.original), encoding="utf-8")
+                self.status = 400 if phase == "rejected-grant" else 200
+                self.before_response = None if phase == "during-fsync" else cli_write
+                with patch.object(os, "fsync", side_effect=cli_on_sync if phase == "during-fsync" else sync):
+                    self.poll()
+                self.assertEqual(self.read(), winner)
+                self.assertEqual(self.calls[-1][2], "Bearer cli-access")
+                self.assertEqual(set(self.path.parent.iterdir()), {self.path, self.lock})
+
+    def test_metadata_only_update_keeps_metadata_and_renewed_pair(self):
+        sync = os.fsync
+        def edit_metadata():
+            self.path.write_text(json.dumps(dict(self.original, other={"revision": 2})), encoding="utf-8")
+
+        def edit_once(fd):
+            sync(fd)
+            if self.read()["other"] == self.original["other"]:
+                edit_metadata()
+
+        for phase in ("during-grant", "during-fsync"):
+            with self.subTest(phase=phase):
+                self.calls.clear()
+                self.path.write_text(json.dumps(self.original), encoding="utf-8")
+                self.before_response = edit_metadata if phase == "during-grant" else None
+                with patch.object(os, "fsync", side_effect=edit_once if phase == "during-fsync" else sync):
+                    self.poll()
+                saved = self.read()
+                self.assertEqual(saved["other"], {"revision": 2})
+                self.assertEqual(saved["access_token"], self.grant["access_token"])
+                self.assertEqual(saved["refresh_token"], self.grant["refresh_token"])
+                self.assertEqual([c[0] for c in self.calls], ["POST", "GET"])
+                self.assertEqual(self.calls[-1][2], "Bearer renewed-access")
+                self.assertEqual(set(self.path.parent.iterdir()), {self.path, self.lock})
+
+    def test_invalid_grant_and_redirects_never_replace_or_disclose(self):
+        good = self.grant
+        original = self.path.read_bytes()
+        cases = [(status, {"error": self.marker}) for status in (301, 302, 303, 307, 308, 400, 401, 500)]
+        cases += [(200, self.marker.encode()), (200, b"x" * (kimi_quota.MAX_RESPONSE_BYTES + 1)),
+                  (200, dict(good, error=self.marker)), (200, []),
+                  (200, {"access_token": "only", "expires_in": 30})]
+        for field, values in (("expires_in", (0, -1, True, None, "900", 1.5, float("inf"))),
+                              ("access_token", (None, "", "bad\r\nheader", 123)),
+                              ("refresh_token", ("", " ", "bad\x00grant", False))):
+            cases.extend((200, {**good, field: value}) for value in values)
+        for i, (self.status, self.grant) in enumerate(cases):
+            with self.subTest(i=i):
+                self.calls.clear()
+                self.assert_clean_failure()
+                self.assertEqual([c[1] for c in self.calls], ["/api/oauth/token"])
+                self.assertEqual(self.path.read_bytes(), original)
+        self.status = 400
+        self.grant = {"error_description": self.marker + str(self.kimi_home) + self.original["refresh_token"]}
+        proc = subprocess.run([sys.executable, str(KIMI_QUOTA_CLI)], env={**os.environ, **self.env},
+                              timeout=10, capture_output=True)
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (1, b"", b""))
+
+    def test_no_plain_http_grant_elsewhere_or_credential_leaks_from_failures(self):
+        for host in ("http://example.invalid", "https://user:password@example.invalid", "https://example.invalid/?x",
+                     "http://localhost.example.invalid", "http://127.0.0.1@other.invalid", "http://[::1]suffix"):
+            with self.subTest(host=host), patch.object(urllib.request, "build_opener") as opener:
+                with self.assertRaises(ValueError):
+                    kimi_quota.resolve_profile_endpoint(self.kimi_home, dict(self.env, KIMI_CODE_OAUTH_HOST=host))
+                opener.assert_not_called()
+        with self.assertRaises(ValueError):
+            kimi_quota.resolve_profile_endpoint(self.kimi_home, {"KIMI_CODE_OAUTH_HOST": self.host})
+        for function in ("fsync", "replace"):
+            with self.subTest(function=function), patch.object(os, function, side_effect=OSError(
+                    self.marker, str(self.path), self.original["access_token"])):
+                self.assert_clean_failure()
+                self.assertEqual(self.read(), self.original)
+                self.assertEqual(set(self.path.parent.iterdir()), {self.path, self.lock})
+
+    def test_no_write_on_ambiguous_credentials_or_concurrent_logout(self):
+        for bad in ("", None, "bad grant"):
+            invalid = dict(self.original, refresh_token=bad)
+            self.path.write_text(json.dumps(invalid), encoding="utf-8")
+            self.assert_clean_failure()
+            self.assertEqual(self.read(), invalid)
+        self.assertEqual(self.calls, [])
+        self.path.write_text(json.dumps(self.original), encoding="utf-8")
+        self.before_response = self.path.unlink
+        self.assert_clean_failure()
+        self.assertFalse(self.path.exists())
+        self.assertEqual([c[0] for c in self.calls], ["POST"])
+
+    def test_explicit_profile_key_and_api_fallback_stay_separate(self):
+        _write_private_text(self.kimi_home / "config.toml", (
+            '[providers."managed:kimi-code"]\n'
+            f'base_url = "{self.host}/coding/v1"\n'
+            'api_key = "api-fallback"\n'
+            '[providers."managed:kimi-code".oauth]\n'
+            f'oauth_host = "{self.host}"\nkey = "oauth/explicit"\n'
+        ))
+        self.env = {"KIMI_CODE_HOME": str(self.kimi_home)}
+        url, names, fallback = kimi_quota.resolve_profile_endpoint(self.kimi_home, self.env)
+        self.assertEqual(names, [self.path.stem, "explicit"])
+        self.assertEqual(fallback, "api-fallback")
+        explicit = self.path.with_name("explicit.json")
+        explicit.write_text(json.dumps(dict(self.original, access_token="second")), encoding="utf-8")
+        self.poll()
+        self.assertEqual(self.read()["access_token"], "renewed-access")
+        self.assertEqual(json.loads(explicit.read_text())["access_token"], "second")
+        self.path.unlink()
+        self.poll()
+        self.assertEqual(json.loads(explicit.read_text())["access_token"], "renewed-access")
+        self.assertFalse(self.path.exists())
+        explicit.unlink()
+        self.calls.clear()
+        self.usage_statuses = [401]
+        self.assert_clean_failure()
+        self.assertEqual(self.calls, [("GET", "/coding/v1/usages", "Bearer api-fallback")])
+        self.assertEqual(set(self.path.parent.iterdir()), {self.lock, explicit.with_suffix(".lock")})
 
 
 if __name__ == "__main__":

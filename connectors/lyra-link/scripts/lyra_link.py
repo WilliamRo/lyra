@@ -237,9 +237,34 @@ def memory_command(args):
       if args.project is not None or args.tier is not None:
         raise ValueError(f'--project and --tier are not allowed for {args.scope} scope')
   client = _client(handle)
-  if args.action == 'read-ack':
-    revision = args.revision if args.revision is not None else link.snapshot_revision(handle)
-    out(client.memory_read_ack(revision))
+  if args.action == 'delta':
+    raw = sys.stdin.read() if args.stdin else args.known
+    known = json.loads(raw) if raw is not None else {}
+    if not isinstance(known, dict):
+      raise ValueError('expected a JSON object mapping memory IDs to versions')
+    if args.known_skills is not None:
+      try:
+        known_skills = json.loads(args.known_skills)
+      except ValueError as exc:
+        raise ValueError('--known-skills must be a valid JSON object') from exc
+      if not isinstance(known_skills, dict):
+        raise ValueError('expected --known-skills to be a JSON object mapping skill IDs to versions')
+      out(client.memory_delta(known, known_skills))
+    else:
+      out(client.memory_delta(known))
+  elif args.action in ('ack', 'read-ack'):
+    if args.skill_revision is not None and args.skill_revision < 0:
+      raise ValueError('--skill-revision must be a non-negative integer')
+    ack_kwargs = {'skill_revision': args.skill_revision} if args.skill_revision is not None else {}
+    if args.scope == 'project':
+      if not args.project or args.project < 0 or args.revision is None:
+        raise ValueError('project confirmation requires --project N and --revision R')
+      out(client.memory_read_ack(args.revision, scope='project', project_id=args.project, **ack_kwargs))
+    else:
+      if args.project is not None:
+        raise ValueError('--project requires --scope project')
+      revision = args.revision if args.revision is not None else link.snapshot_revision(handle)
+      out(client.memory_read_ack(revision, **ack_kwargs))
   elif args.action == 'show':
     out(client.memory_show(args.scope, args.project, args.tier))
   elif args.action == 'add':
@@ -250,6 +275,81 @@ def memory_command(args):
     out(client.memory_remove(args.id, args.expected_version))
   else:
     out(client.memory_decide(args.id, args.action, expected_version=args.expected_version))
+
+
+def _validate_skill_scope(scope, project, tier, agent, *, required=False):
+  if scope is None:
+    if required:
+      raise ValueError('--scope is required')
+    if project is not None or tier is not None or agent is not None:
+      raise ValueError('--project, --tier and --agent require --scope')
+    return
+  if scope == 'project':
+    if project is None or project <= 0:
+      raise ValueError('--project N is required for project scope')
+    if tier is not None or agent is not None:
+      raise ValueError('--tier and --agent are not allowed for project scope')
+  elif scope == 'charter':
+    if project is not None or agent is not None:
+      raise ValueError('--project and --agent are not allowed for charter scope')
+  elif scope == 'agent':
+    if project is not None or tier is not None:
+      raise ValueError('--project and --tier are not allowed for agent scope')
+    if agent is not None and agent <= 0:
+      raise ValueError('--agent must be a positive integer')
+  else:
+    if project is not None or tier is not None or agent is not None:
+      raise ValueError(f'--project, --tier and --agent are not allowed for {scope} scope')
+
+
+def skill_command(args):
+  handle = store.memory_handle(_resolve(args.handle))
+  client = _client(handle)
+  if args.action == 'list':
+    _validate_skill_scope(args.scope, args.project, args.tier, args.agent)
+    out(client.skill_list(
+      scope=args.scope, project_id=args.project, tier=args.tier, agent_id=args.agent,
+      status=args.status, q=args.q, include_body=args.include_body,
+    ))
+  elif args.action == 'get':
+    if args.id is not None:
+      if args.id <= 0:
+        raise ValueError('--id must be a positive integer')
+      if any(v is not None for v in (args.slug, args.scope, args.project, args.tier, args.agent)):
+        raise ValueError('--id cannot be combined with --slug, --scope, --project, --tier or --agent')
+      out(client.skill_get(args.id))
+    else:
+      if not args.slug or args.scope is None:
+        raise ValueError('supply --id N or both --scope and --slug')
+      _validate_skill_scope(args.scope, args.project, args.tier, args.agent, required=True)
+      out(client.skill_get(
+        scope=args.scope, slug=args.slug, project_id=args.project, tier=args.tier, agent_id=args.agent,
+      ))
+  elif args.action == 'add':
+    _validate_skill_scope(args.scope, args.project, args.tier, args.agent, required=True)
+    body = sys.stdin.read() if args.stdin else args.body
+    out(client.skill_add(
+      args.scope, args.slug, args.title, args.when_to_use, body,
+      project_id=args.project, tier=args.tier, agent_id=args.agent,
+    ))
+  elif args.action == 'edit':
+    if args.id <= 0 or args.expected_version < 1:
+      raise ValueError('--id and --expected-version must be positive integers')
+    body = sys.stdin.read() if args.stdin else args.body
+    if all(v is None for v in (args.slug, args.title, args.when_to_use, body)):
+      raise ValueError('provide at least one field (--slug, --title, --when-to-use, --body or --stdin)')
+    out(client.skill_edit(
+      args.id, args.expected_version,
+      slug=args.slug, title=args.title, when_to_use=args.when_to_use, body=body,
+    ))
+  elif args.action == 'delete':
+    if args.id <= 0 or args.expected_version < 1:
+      raise ValueError('--id and --expected-version must be positive integers')
+    out(client.skill_delete(args.id, args.expected_version))
+  else:
+    if args.id <= 0 or args.expected_version < 1:
+      raise ValueError('--id and --expected-version must be positive integers')
+    out(client.skill_action(args.id, args.action, args.expected_version))
 
 
 def _parse_tags(tags_csv=None, tag_list=None):
@@ -367,11 +467,19 @@ def main(argv=None):
 
   memory = sub.add_parser('memory', help='read, propose or curate SPQR, Project, Senator and Agent memory')
   notes = memory.add_subparsers(dest='action', required=True)
-  for name in ('show', 'add', 'patch', 'edit', 'remove', 'delete', 'approve', 'reject', 'snapshot', 'read-ack'):
+  for name in ('show', 'add', 'patch', 'edit', 'remove', 'delete', 'approve', 'reject', 'snapshot', 'delta', 'ack', 'read-ack'):
     note = notes.add_parser(name)
     note.add_argument('handle', nargs='?')
-    if name == 'read-ack':
-      note.add_argument('--revision', type=int, help='org revision shown in the snapshot you read')
+    if name == 'delta':
+      versions = note.add_mutually_exclusive_group()
+      versions.add_argument('--known', help='JSON map of memory IDs to versions (default: full snapshot)')
+      versions.add_argument('--stdin', action='store_true', help='read the known map from stdin')
+      note.add_argument('--known-skills', help='optional JSON map of skill IDs to versions')
+    if name in ('ack', 'read-ack'):
+      note.add_argument('--scope', choices=('org', 'project'), default='org')
+      note.add_argument('--project', type=int)
+      note.add_argument('--revision', type=int, help='revision read (required for projects)')
+      note.add_argument('--skill-revision', type=int, help='optional skill catalog revision read atomically with memory')
     if name in ('show', 'add'):
       note.add_argument('--scope', choices=('org', 'project', 'charter', 'agent'), default='org', required=name == 'add')
       note.add_argument('--project', type=int)
@@ -417,6 +525,57 @@ def main(argv=None):
   d_del.add_argument('handle', nargs='?')
   d_del.add_argument('--id', type=int, required=True)
   d_del.add_argument('--expected-version', type=int, required=True)
+
+  skill = sub.add_parser('skill', help='browse, read, propose or curate on-demand managed skills')
+  ssubs = skill.add_subparsers(dest='action', required=True)
+  s_list = ssubs.add_parser('list', help='list skill catalog headers')
+  s_list.add_argument('handle', nargs='?')
+  s_list.add_argument('--scope', choices=('org', 'project', 'charter', 'agent'))
+  s_list.add_argument('--project', type=int)
+  s_list.add_argument('--tier', choices=('senator',))
+  s_list.add_argument('--agent', type=int)
+  s_list.add_argument('--status', choices=('active', 'proposed', 'archived'))
+  s_list.add_argument('--q', help='keyword filter across slug, title and when_to_use')
+  s_list.add_argument('--include-body', action='store_true', help='include full skill bodies')
+
+  s_get = ssubs.add_parser('get', help='read a single skill including its body')
+  s_get.add_argument('handle', nargs='?')
+  s_get.add_argument('--id', type=int)
+  s_get.add_argument('--slug')
+  s_get.add_argument('--scope', choices=('org', 'project', 'charter', 'agent'))
+  s_get.add_argument('--project', type=int)
+  s_get.add_argument('--tier', choices=('senator',))
+  s_get.add_argument('--agent', type=int)
+
+  s_add = ssubs.add_parser('add', help='create or propose a managed skill')
+  s_add.add_argument('handle', nargs='?')
+  s_add.add_argument('--scope', choices=('org', 'project', 'charter', 'agent'), required=True)
+  s_add.add_argument('--project', type=int)
+  s_add.add_argument('--tier', choices=('senator',))
+  s_add.add_argument('--agent', type=int)
+  s_add.add_argument('--slug', required=True)
+  s_add.add_argument('--title', required=True)
+  s_add.add_argument('--when', '--when-to-use', dest='when_to_use', required=True)
+  s_add_body = s_add.add_mutually_exclusive_group(required=True)
+  s_add_body.add_argument('--body', dest='body')
+  s_add_body.add_argument('--stdin', action='store_true', help='read skill body from stdin')
+
+  s_edit = ssubs.add_parser('edit', help='update a managed skill')
+  s_edit.add_argument('handle', nargs='?')
+  s_edit.add_argument('--id', type=int, required=True)
+  s_edit.add_argument('--expected-version', type=int, required=True)
+  s_edit.add_argument('--slug')
+  s_edit.add_argument('--title')
+  s_edit.add_argument('--when', '--when-to-use', dest='when_to_use')
+  s_edit_body = s_edit.add_mutually_exclusive_group()
+  s_edit_body.add_argument('--body', dest='body')
+  s_edit_body.add_argument('--stdin', action='store_true', help='read updated skill body from stdin')
+
+  for s_action in ('archive', 'restore', 'approve', 'reject', 'delete'):
+    sp = ssubs.add_parser(s_action, help=f'{s_action} a managed skill')
+    sp.add_argument('handle', nargs='?')
+    sp.add_argument('--id', type=int, required=True)
+    sp.add_argument('--expected-version', type=int, required=True)
 
   charter = sub.add_parser('charter', help='deprecated aliases; use memory --scope charter --tier <tier>')
   actions = charter.add_subparsers(dest='action', required=True)
@@ -612,6 +771,8 @@ def main(argv=None):
       memory_command(a)
     elif a.cmd == 'diary':
       diary_command(a)
+    elif a.cmd == 'skill':
+      skill_command(a)
     elif a.cmd == 'unlink':
       out(link.unlink(a.handle))
     elif a.cmd == 'check':

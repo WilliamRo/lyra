@@ -9,13 +9,15 @@ MAX_BULLET_SUMMARY = 240
 OWNER_ONLY_BULLET_FIELDS = frozenset(('full_text', 'summary'))
 
 
-GRANTED_CHATS = """SELECT cv.id,cv.project_id,cv.task_id,cv.kind FROM conversations cv
+_ASSIGNED_CHATS = """SELECT cv.id,cv.project_id,cv.task_id,cv.kind FROM conversations cv
   JOIN guest_invites i ON i.guest_id IS NOT NULL
-  JOIN users u ON u.principal_id=i.guest_id AND u.role='guest' AND u.status='active'
+  JOIN users u ON u.principal_id=i.guest_id AND u.role='guest'
   WHERE cv.kind IN ('project','task') AND (
     EXISTS (SELECT 1 FROM guest_projects gp WHERE gp.invite_id=i.id AND gp.project_id=cv.project_id)
     OR (cv.kind='task' AND EXISTS (SELECT 1 FROM guest_tasks gt
       WHERE gt.invite_id=i.id AND gt.task_id=cv.task_id)))"""
+GRANTED_CHATS = _ASSIGNED_CHATS + " AND u.status='active'"
+ASSIGNED_GUEST_CHATS = _ASSIGNED_CHATS + ' AND i.guest_id=?'
 GUEST_CHATS = GRANTED_CHATS + ' AND i.guest_id=?'
 AGENT_SHARED_GUESTS = """SELECT DISTINCT p.id FROM principals p
   JOIN users u ON u.principal_id=p.id AND u.role='guest' AND u.status='active'

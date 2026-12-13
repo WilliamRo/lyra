@@ -11,6 +11,7 @@
   var TIER_LABELS = { senator: 'Senator' };
   var CC_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/;
   var drafts = new Map();
+  var draftEpoch = 0;
   var draftListeners = new Set();
 
   function textLength(raw) {
@@ -141,10 +142,12 @@
       if (d.mode === 'add' && String(d.text || '').trim()) dirty = true;
       if (d.mode === 'edit' && normalizeBody(d.text) !== normalizeBody(d.baseBody)) dirty = true;
     });
-    return dirty;
+    return dirty || !!(root.LyraSkills && root.LyraSkills.hasUnsavedDrafts && root.LyraSkills.hasUnsavedDrafts());
   }
 
   function clearAllDrafts() {
+    draftEpoch++;
+    if (root.LyraSkills && root.LyraSkills.clearAllDrafts) root.LyraSkills.clearAllDrafts();
     if (!drafts.size) return;
     drafts.clear();
     notifyDraftChange(null);
@@ -232,9 +235,9 @@
       scope: 'org', scopeId: null, tier: null, title: 'Notes', mode: 'read',
       collapsible: false, collapsed: false, projectId: null, projectPmName: '',
       emptyText: 'No notes yet.', loadingText: '', editorHint: '',
-      listId: null, statusId: null, viewerId: null,
+      listId: null, statusId: null, viewerId: null, viewerIsOwner: null, skills: true,
       makeEl: null, icon: null, avatar: null, meter: null, agoNode: null, fullTime: null,
-      lookupPerson: null, api: null, copyText: null, toast: null,
+      lookupPerson: null, api: null, copyText: null, toast: null, renderMarkdown: null,
       onToggle: null, onData: null, onMutate: null, onRetry: null,
     }, opts || {});
 
@@ -245,14 +248,20 @@
       error: false,
       request: null,
       seq: 0,
-      saving: false,
+      destroyed: false,
+      savingKeys: new Set(),
       confirmDeleteId: null,
       busyIds: new Set(),
       collapsed: !!o.collapsed,
       hasRows: false,
       pendingJumpId: null,
       page: 1,
+      layer: 'memory',
     };
+
+    function isSaving() {
+      return state.savingKeys.has(dKey);
+    }
 
     var mkIcon = o.icon || function (name, sz) { return fallbackIcon(doc, name, sz); };
     var mkAvatar = o.avatar || function (p, sz) { return fallbackAvatar(doc, p, sz); };
@@ -313,13 +322,136 @@
       o.collapsible && toggle ? { id: toggle.getAttribute('aria-controls') } : {}),
       overCapBanner, addSlot, list, pagerSlot, empty, hint);
 
-    section.append(status, body);
+    var layerBar = null;
+    var tabMem = null;
+    var tabSkills = null;
+    var skillsBadge = null;
+    var skillsPanel = null;
+    var skillsInst = null;
+
+    if (o.skills !== false && root.LyraSkills) {
+      skillsBadge = h(doc, 'span', { class: 'nb-layer-badge tnum', hidden: true });
+      tabMem = h(doc, 'button', {
+        type: 'button', role: 'tab', class: 'nb-layer-tab', 'data-layer': 'memory', 'aria-selected': 'true',
+        onclick: function () { setLayer('memory'); },
+      }, 'Memory');
+      tabSkills = h(doc, 'button', {
+        type: 'button', role: 'tab', class: 'nb-layer-tab', 'data-layer': 'skills', 'aria-selected': 'false', tabindex: '-1',
+        onclick: function () { setLayer('skills'); },
+      }, 'Skills', skillsBadge);
+      var layerTabs = h(doc, 'div', { class: 'nb-layer-tabs', role: 'tablist', 'aria-label': 'Memory and skills' }, tabMem, tabSkills);
+      layerTabs.addEventListener('keydown', function (ev) {
+        if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || ev.key === 'Home' || ev.key === 'End') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          var next = ev.key === 'Home' ? 'memory' : ev.key === 'End' ? 'skills' : (state.layer === 'memory' ? 'skills' : 'memory');
+          setLayer(next, { focus: true });
+        }
+      });
+      layerBar = h(doc, 'div', { class: 'nb-layer-bar' }, layerTabs);
+      skillsPanel = h(doc, 'div', { class: 'nb-skills-panel', role: 'tabpanel', hidden: true });
+      skillsInst = root.LyraSkills.mountSkills(skillsPanel, {
+        scope: o.scope,
+        scopeId: o.scopeId,
+        tier: o.tier,
+        viewerId: o.viewerId,
+        viewerIsOwner: o.viewerIsOwner,
+        lookupPerson: o.lookupPerson,
+        api: o.api,
+        avatar: o.avatar,
+        meter: o.meter,
+        agoNode: o.agoNode,
+        fullTime: o.fullTime,
+        toast: o.toast,
+        renderMarkdown: o.renderMarkdown,
+        onData: function (info) {
+          if (!skillsBadge || !info || !info.data) return;
+          var total = Number(info.data.used) || 0;
+          var prop = Number(info.proposedCount) || 0;
+          var show = total + (o.scope === 'org' ? prop : 0);
+          if (show > 0) {
+            skillsBadge.textContent = String(show);
+            skillsBadge.hidden = false;
+          } else {
+            skillsBadge.hidden = true;
+          }
+        },
+        onMutate: function (skData, meta) {
+          if (o.onMutate) o.onMutate(skData, meta);
+        },
+      });
+    }
+
+    if (o.collapsible) {
+      if (layerBar && skillsPanel) {
+        body.insertBefore(layerBar, body.firstChild);
+        body.append(skillsPanel);
+      }
+      section.append(status, body);
+    } else {
+      if (layerBar) {
+        section.insertBefore(layerBar, head || null);
+      }
+      section.append(status, body);
+      if (skillsPanel) section.append(skillsPanel);
+    }
     host.replaceChildren(section);
+
+    function applyLayerVisibility() {
+      var isSkills = !!(skillsInst && state.layer === 'skills');
+      if (tabMem && tabSkills) {
+        tabMem.setAttribute('aria-selected', String(!isSkills));
+        tabMem.setAttribute('tabindex', isSkills ? '-1' : '0');
+        tabSkills.setAttribute('aria-selected', String(isSkills));
+        tabSkills.setAttribute('tabindex', isSkills ? '0' : '-1');
+      }
+      section.classList.toggle('is-skills-layer', isSkills);
+      if (skillsPanel) skillsPanel.hidden = !isSkills;
+      if (o.collapsible) {
+        if (isSkills) {
+          status.hidden = true;
+          overCapBanner.hidden = true;
+          addSlot.hidden = true;
+          list.hidden = true;
+          pagerSlot.hidden = true;
+          empty.hidden = true;
+          hint.hidden = true;
+        }
+      } else {
+        if (head) head.hidden = isSkills;
+        body.hidden = isSkills;
+        if (isSkills) status.hidden = true;
+      }
+    }
+
+    function setLayer(next, cfg) {
+      if (!skillsInst) return;
+      if (next !== 'memory' && next !== 'skills') return;
+      var changed = state.layer !== next;
+      state.layer = next;
+      if (next === 'skills') {
+        applyLayerVisibility();
+        skillsInst.activate();
+      } else {
+        skillsInst.deactivate();
+        if (changed) render();
+        else applyLayerVisibility();
+      }
+      if (cfg && cfg.focus) {
+        var tgt = next === 'skills' ? tabSkills : tabMem;
+        if (tgt) tgt.focus({ preventScroll: true });
+      }
+      if (changed && typeof o.onLayerChange === 'function') o.onLayerChange(next);
+    }
 
     function applyOpenState() {
       if (!o.collapsible || !toggle) return;
       toggle.setAttribute('aria-expanded', String(!state.collapsed));
       body.hidden = state.collapsed;
+      if (skillsInst) {
+        if (!state.collapsed && state.layer === 'skills') skillsInst.activate();
+        else if (state.collapsed) skillsInst.deactivate();
+      }
     }
 
     function viewerId() {
@@ -494,15 +626,16 @@
       errEl.textContent = msg;
       errEl.hidden = !msg;
 
-      var label = state.saving
+      var saving = isSaving();
+      var label = saving
         ? 'Saving...'
         : (useSplit ? ('Save ' + chunks.length + ' entries') : (canCurate ? 'Add entry' : 'Propose entry'));
       saveBtn.textContent = label;
-      saveBtn.disabled = !!(state.saving || emptyText || tooLongSingle || ctrlErr || overCap);
+      saveBtn.disabled = !!(saving || emptyText || tooLongSingle || ctrlErr || overCap);
       if (overCap) saveBtn.setAttribute('data-tip', 'Over character cap: remove or shorten existing entries first.');
       else saveBtn.removeAttribute('data-tip');
-      cancelBtn.disabled = !!state.saving;
-      ta.disabled = !!state.saving;
+      cancelBtn.disabled = saving;
+      ta.disabled = saving;
     }
 
     function openAddComposer() {
@@ -528,17 +661,24 @@
       return err.message || 'Could not save entry.';
     }
 
-    function addPayload(body) {
-      var p = { scope: o.scope, body: body };
-      if (o.scope === 'project') p.project_id = o.scopeId;
-      if (o.scope === 'charter') p.tier = o.tier;
-      if (o.scope === 'agent') p.agent_id = o.scopeId;
+    function addPayloadFor(body, scope, scopeId, tier) {
+      var p = { scope: scope, body: body };
+      if (scope === 'project') p.project_id = scopeId;
+      if (scope === 'charter') p.tier = tier;
+      if (scope === 'agent') p.agent_id = scopeId;
       return p;
     }
 
     async function submitAddForm(form) {
-      if (!o.api || state.saving) return;
-      var draft = getDraft(dKey);
+      var targetApi = o.api;
+      var targetKey = dKey;
+      var targetScope = o.scope;
+      var targetScopeId = o.scopeId;
+      var targetTier = o.tier;
+      var targetOnMutate = o.onMutate;
+      var myEpoch = draftEpoch;
+      if (!targetApi || state.destroyed || state.savingKeys.has(targetKey)) return;
+      var draft = getDraft(targetKey);
       if (!draft || draft.mode !== 'add') return;
       var norm = normalizeBody(draft.text || '');
       if (!norm) return;
@@ -546,7 +686,7 @@
       var useSplit = !!(chunks.length > 1 && (/[\r\n]/.test(draft.text || '') || textLength(norm) > ENTRY_MAX) && draft.splitAccepted);
       var batch = useSplit ? chunks : [draft.text];
 
-      state.saving = true;
+      state.savingKeys.add(targetKey);
       draft.error = '';
       syncAddFormState(form, draft);
       var savedAny = false;
@@ -554,27 +694,42 @@
       var idx = 0;
       try {
         for (; idx < batch.length; idx++) {
-          var created = await o.api('POST', '/api/v1/memory', addPayload(batch[idx]));
+          if (state.destroyed || myEpoch !== draftEpoch) return;
+          var created = await targetApi('POST', '/api/v1/memory', addPayloadFor(batch[idx], targetScope, targetScopeId, targetTier));
+          if (state.destroyed || myEpoch !== draftEpoch) return;
           if (created && created.entry && created.entry.id != null) lastCreatedId = created.entry.id;
           savedAny = true;
         }
-        clearDraft(dKey);
-        if (lastCreatedId != null) state.pendingJumpId = lastCreatedId;
-        await refresh();
-        if (savedAny && o.onMutate) o.onMutate(state.data);
+        if (state.destroyed || myEpoch !== draftEpoch) return;
+        if (getDraft(targetKey) === draft) clearDraft(targetKey);
+        if (dKey === targetKey) {
+          if (lastCreatedId != null) state.pendingJumpId = lastCreatedId;
+          await refresh();
+        }
+        if (savedAny && targetOnMutate) {
+          targetOnMutate(dKey === targetKey ? state.data : null, { scope: targetScope, scopeId: targetScopeId, tier: targetTier });
+        }
       } catch (err) {
+        if (state.destroyed || myEpoch !== draftEpoch || getDraft(targetKey) !== draft) return;
         var remaining = useSplit ? batch.slice(idx).join('\n\n') : draft.text;
         draft.text = remaining;
         draft.error = formatApiErr(err);
+        setDraft(targetKey, draft);
         if (savedAny) {
-          if (lastCreatedId != null) state.pendingJumpId = lastCreatedId;
-          await refresh();
-          if (o.onMutate) o.onMutate(state.data);
+          if (dKey === targetKey) {
+            if (lastCreatedId != null) state.pendingJumpId = lastCreatedId;
+            await refresh();
+          }
+          if (targetOnMutate) {
+            targetOnMutate(dKey === targetKey ? state.data : null, { scope: targetScope, scopeId: targetScopeId, tier: targetTier });
+          }
         }
       } finally {
-        state.saving = false;
-        if (getDraft(dKey)) renderAddSlot();
-        else render();
+        state.savingKeys.delete(targetKey);
+        if (!state.destroyed && myEpoch === draftEpoch && dKey === targetKey) {
+          if (getDraft(targetKey)) renderAddSlot();
+          else render();
+        }
       }
     }
 
@@ -727,35 +882,48 @@
         }
       }
 
-      saveBtn.textContent = state.saving ? 'Saving...' : 'Save';
-      saveBtn.disabled = !!(state.saving || !norm || len > ENTRY_MAX || ctrlErr || (conf && (conf.fromConflict || conf.removed)));
-      cancelBtn.disabled = !!state.saving;
-      ta.disabled = !!state.saving;
+      var saving = isSaving();
+      saveBtn.textContent = saving ? 'Saving...' : 'Save';
+      saveBtn.disabled = !!(saving || !norm || len > ENTRY_MAX || ctrlErr || (conf && (conf.fromConflict || conf.removed)));
+      cancelBtn.disabled = saving;
+      ta.disabled = saving;
     }
 
     async function submitEditForm(entry, form) {
-      if (!o.api || state.saving) return;
-      var draft = getDraft(dKey);
+      var targetApi = o.api;
+      var targetKey = dKey;
+      var targetScope = o.scope;
+      var targetScopeId = o.scopeId;
+      var targetTier = o.tier;
+      var targetOnMutate = o.onMutate;
+      var myEpoch = draftEpoch;
+      if (!targetApi || state.destroyed || state.savingKeys.has(targetKey)) return;
+      var draft = getDraft(targetKey);
       if (!draft || draft.mode !== 'edit' || draft.id !== entry.id) return;
-      state.saving = true;
+      state.savingKeys.add(targetKey);
       draft.error = '';
       syncEditFormState(form, entry, draft);
       try {
-        await o.api('PATCH', '/api/v1/memory/' + entry.id, {
+        await targetApi('PATCH', '/api/v1/memory/' + entry.id, {
           body: draft.text,
           expected_version: draft.baseVersion,
         });
-        clearDraft(dKey);
-        await refresh();
-        if (o.onMutate) o.onMutate(state.data);
+        if (state.destroyed || myEpoch !== draftEpoch) return;
+        if (getDraft(targetKey) === draft) clearDraft(targetKey);
+        if (dKey === targetKey) await refresh();
+        if (targetOnMutate) {
+          targetOnMutate(dKey === targetKey ? state.data : null, { scope: targetScope, scopeId: targetScopeId, tier: targetTier });
+        }
       } catch (err) {
+        if (state.destroyed || myEpoch !== draftEpoch || getDraft(targetKey) !== draft) return;
         var code = err && (err.code || (err.data && err.data.error));
         if (err && err.status === 409 && code === 'version_conflict') {
           var latest = null;
           try {
-            var fresh = await o.api('GET', notebookPath(o.scope, o.scopeId, o.tier));
+            var fresh = await targetApi('GET', notebookPath(targetScope, targetScopeId, targetTier));
             latest = (fresh && fresh.entries || []).find(function (e) { return e.id === entry.id; }) || null;
           } catch (_e) { /* keep draft even if fetch fails */ }
+          if (state.destroyed || myEpoch !== draftEpoch || getDraft(targetKey) !== draft) return;
           draft.conflict = latest
             ? { fromConflict: true, removed: false, latest: latest }
             : { fromConflict: true, removed: true, latest: null };
@@ -763,26 +931,40 @@
         } else {
           draft.error = formatApiErr(err);
         }
+        setDraft(targetKey, draft);
       } finally {
-        state.saving = false;
-        if (getDraft(dKey)) renderRows();
+        state.savingKeys.delete(targetKey);
+        if (!state.destroyed && myEpoch === draftEpoch && dKey === targetKey && getDraft(targetKey)) renderRows();
       }
     }
 
     async function runRowAction(actionFn, entryId) {
-      if (!o.api || state.busyIds.has(entryId)) return;
+      var targetKey = dKey;
+      var targetScope = o.scope;
+      var targetScopeId = o.scopeId;
+      var targetTier = o.tier;
+      var targetOnMutate = o.onMutate;
+      var targetToast = o.toast;
+      var myEpoch = draftEpoch;
+      if (!o.api || state.destroyed || state.busyIds.has(entryId)) return;
       state.busyIds.add(entryId);
       renderRows();
       try {
         await actionFn();
-        state.confirmDeleteId = null;
-        await refresh();
-        if (o.onMutate) o.onMutate(state.data);
+        if (state.destroyed || myEpoch !== draftEpoch) return;
+        if (dKey === targetKey) {
+          state.confirmDeleteId = null;
+          await refresh();
+        }
+        if (targetOnMutate) {
+          targetOnMutate(dKey === targetKey ? state.data : null, { scope: targetScope, scopeId: targetScopeId, tier: targetTier });
+        }
       } catch (err) {
-        if (o.toast) o.toast(formatApiErr(err), 'bad', null, toastTarget());
+        if (state.destroyed || myEpoch !== draftEpoch) return;
+        if (dKey === targetKey && targetToast) targetToast(formatApiErr(err), 'bad', null, toastTarget());
       } finally {
         state.busyIds.delete(entryId);
-        renderRows();
+        if (!state.destroyed && myEpoch === draftEpoch && dKey === targetKey) renderRows();
       }
     }
 
@@ -1176,6 +1358,7 @@
 
       renderAddSlot();
       applyOpenState();
+      applyLayerVisibility();
 
       if (state.pendingJumpId != null) {
         var jumpId = state.pendingJumpId;
@@ -1195,6 +1378,7 @@
 
     async function refresh() {
       if (!o.api) return null;
+      if (skillsInst && state.layer === 'skills') skillsInst.activate();
       if (state.request) state.request.abort();
       var ac = typeof AbortController === 'function' ? new AbortController() : null;
       state.request = ac;
@@ -1224,6 +1408,7 @@
 
     function highlightRow(entryId) {
       if (entryId == null) return false;
+      if (state.layer !== 'memory') setLayer('memory');
       var computed = computeVisibleRows(state.data, false);
       var idx = computed.rows.findIndex(function (e) { return String(e.id) === String(entryId); });
       if (idx >= 0) {
@@ -1277,6 +1462,11 @@
         state.error = false;
         state.loading = false;
         state.data = hasDataOpt ? (extra.data || null) : null;
+        if (skillsInst) {
+          if (skillsBadge) skillsBadge.hidden = true;
+          skillsInst.updateScope(o.scope, o.scopeId, o.tier);
+          setLayer('memory');
+        }
       } else if (hasDataOpt) {
         state.data = extra.data || null;
       }
@@ -1285,8 +1475,10 @@
     }
 
     function destroy() {
+      state.destroyed = true;
       if (state.request) state.request.abort();
       state.request = null;
+      if (skillsInst) skillsInst.destroy();
       host.replaceChildren();
     }
 
@@ -1304,6 +1496,9 @@
       empty: empty,
       hint: hint,
       body: body,
+      skills: skillsInst,
+      setLayer: setLayer,
+      getLayer: function () { return state.layer; },
       getData: function () { return state.data; },
       setData: setData,
       refresh: refresh,
@@ -1311,7 +1506,7 @@
       highlightRow: highlightRow,
       setJumpTarget: setJumpTarget,
       openAdd: openAddComposer,
-      hasDraft: function () { return !!getDraft(dKey); },
+      hasDraft: function () { return !!getDraft(dKey) || !!(skillsInst && skillsInst.hasDraft()); },
       updateOptions: updateOptions,
       destroy: destroy,
     };

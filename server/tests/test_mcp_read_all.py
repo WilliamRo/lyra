@@ -1,6 +1,6 @@
 """Task #242: Owner opt-in read-all for Remote MCP Senator seats.
 
-Covers the grant rules (Owner only, Remote MCP Senator/Consul seats only), the 41-tool classification,
+Covers the grant rules (Owner only, Remote MCP Senator/Consul seats only), the 48-tool classification,
 behaviour with the flag off and on, the locks that stay in place (person-to-person DMs, other agents'
 diaries, every write), zero unread/receipt side effects, the hourly read log, and fail-closed
 clearing on demotion and revocation.
@@ -31,13 +31,15 @@ PNG_1X1 = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlE
 # Every MCP tool, classified. 'read_all' tools widen to unjoined chats when the flag is on; 'own' tools
 # keep their member/own scope whatever the flag says. A new tool must be added here deliberately.
 TOOL_SCOPE = {
+  'list_skills': 'read_all', 'get_skill': 'read_all', 'propose_skill': 'own', 'edit_skill': 'own',
+  'archive_skill': 'own', 'review_skill_proposal': 'own',
   'list_conversations': 'read_all', 'read_conversation': 'read_all', 'list_tasks': 'read_all',
   'get_task': 'read_all', 'get_memory_snapshot': 'read_all', 'list_memory': 'read_all',
   'search_messages': 'read_all', 'get_message_location': 'read_all', 'list_pins': 'read_all',
   'get_comment_thread': 'read_all', 'get_task_timeline': 'read_all', 'get_me': 'read_all',
   'get_pending_messages': 'own', 'send_message': 'own', 'reply_message': 'own', 'react_message': 'own',
   'ack_message': 'own', 'read_diary': 'own', 'write_diary': 'own', 'edit_diary': 'own', 'delete_diary': 'own',
-  'ack_memory_read': 'own', 'add_memory': 'own', 'edit_memory': 'own', 'delete_memory': 'own',
+  'get_memory_delta': 'own', 'ack_memory_read': 'own', 'add_memory': 'own', 'edit_memory': 'own', 'delete_memory': 'own',
   'review_memory_proposal': 'own', 'get_dm_history': 'own', 'mark_conversation_read': 'own',
   'cancel_message': 'own', 'pin_message': 'own', 'create_comment_thread': 'own', 'reply_comment_thread': 'own',
   'dismiss_comment_thread': 'own', 'ask_owner': 'own', 'withdraw_question_card': 'own',
@@ -157,12 +159,92 @@ class McpReadAllTests(unittest.TestCase):
 
   # --- tests -----------------------------------------------------------------
 
-  def test_all_41_tools_are_classified(self):
-    self.assertEqual(len(_HANDLERS), 41)
+  def test_all_48_tools_are_classified(self):
+    self.assertEqual(len(_HANDLERS), 48)
     self.assertEqual(set(TOOL_SCOPE), set(_HANDLERS))
 
+  def test_memory_delta_member_scope_project_ack_and_behind_only_hints(self):
+    self._appoint()
+    self.assertEqual(self._grant(True)[0], 200)
+    self.assertIn('PROJECT_NOTE_SECRET', self._ok('get_memory_snapshot')['text'])
+    self.assertEqual(self._owner('POST', '/api/v1/memory', {'scope': 'org', 'body': 'Org note'})[0], 200)
+    st, data = self._owner('POST', '/api/v1/projects', {'name': 'Joined', 'member_ids': [self.seat['id']]})
+    self.assertEqual(st, 200, data)
+    pid = data['project']['id']
+    note = self._ok('add_memory', {'scope': 'project', 'project_id': pid, 'body': 'Member note'})['entry']
+    full = self._ok('get_memory_delta')
+    self.assertTrue(full['full'])
+    self.assertIn('Member note', full['text'])
+    self.assertNotIn('PROJECT_NOTE_SECRET', json.dumps(full))
+    self.assertEqual(full['revisions']['projects'], {str(pid): 1})
+    self.assertEqual(full['known'][str(note['id'])], 1)
+    self.assertEqual(self._ok('get_memory_delta', {'known': full['known']})['text'], '')
+    self.assertEqual(self._err('get_memory_delta', {'known': {'1': True}})['status'], 422)
+    self.assertEqual(self._err('ack_memory_read', {'scope': 'project', 'revision': 1})['status'], 422)
+    self.assertEqual(self._err('ack_memory_read', {'revision': 1, 'project_id': pid})['status'], 422)
+    self._denied('ack_memory_read', {'scope': 'project', 'project_id': self.proj['id'], 'revision': 1})
+    ack = {'scope': 'project', 'project_id': pid, 'revision': 1}
+    self.assertEqual(self._err('ack_memory_read', {**ack, 'revision': 0})['error'], 'stale_revision')
+    self.assertEqual(self._ok('ack_memory_read', ack), {'revision': 1, 'read_revision': 1})
+    reads = [('get_pending_messages', {}), ('read_conversation', {'conversation_id': self.own_cid})]
+    for name, args in reads:
+      self.assertEqual(self._ok(name, args)['memory_sync_hint'],
+                       {'org_revision': 1, 'org_read_revision': None, 'behind': True})
+      status, _, out = self._rpc(self.base, None, {
+        'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': name, 'arguments': args}
+      }, jar=self.guest_jar)
+      self.assertIn(status, (401, 403))
+      self.assertNotIn('memory_sync_hint', json.dumps(out))
+    self.assertNotIn('memory_sync_hint', self._ok('get_me'))
+    self.assertEqual(self._ok('ack_memory_read', {'revision': 1})['read_revision'], 1)
+    for name, args in reads:
+      self.assertNotIn('memory_sync_hint', self._ok(name, args))
+    self.assertEqual(self._owner('POST', '/api/v1/memory', {'scope': 'org', 'body': 'Next note'})[0], 200)
+    for name, args in reads:
+      self.assertEqual(self._ok(name, args)['memory_sync_hint'],
+                       {'org_revision': 2, 'org_read_revision': 1, 'behind': True})
+    delta = self._ok('get_memory_delta', {'known': full['known']})
+    self.assertIn('Next note', delta['text'])
+    self.assertNotIn('Member note', delta['text'])
+
+  def test_skill_tools_private_scopes_and_receipt_hint(self):
+    self._appoint()
+    self.assertEqual(self._grant(True)[0], 200)
+    fields = {'slug': 'examples', 'title': 'Examples', 'body': 'On demand only', 'when_to_use': 'When learning'}
+    peer = self.app.skill_add(self.app.owner_principal(), True,
+                              {**fields, 'scope': 'agent', 'agent_id': self.legacy['id']})['skill']
+    self._denied('get_skill', {'skill_id': peer['id']})
+    self.assertNotIn('On demand only', json.dumps(self._ok('list_skills', {'include_body': True})))
+    self._denied('edit_skill', {'skill_id': peer['id'], 'expected_version': 1, 'title': 'No'})
+    personal = self._ok('propose_skill', {**fields, 'scope': 'agent'})['skill']
+    self.assertEqual(personal['scope_id'], self.seat['id'])
+    body = self._ok('get_skill', {'scope': 'agent', 'slug': 'examples'})['skill']
+    self.assertEqual(body, personal)
+    self.assertIn('data_notice', body)
+    self.assertNotIn('body', self._ok('list_skills', {'scope': 'agent'})['skills'][0])
+    item = {'skill_id': personal['id'], 'expected_version': 1}
+    self.assertEqual(self._ok('edit_skill', {**item, 'title': 'Renamed'})['skill']['version'], 2)
+    self.assertEqual(self._ok('archive_skill', {**item, 'expected_version': 2})['skill']['status'], 'archived')
+    proposal = self._ok('propose_skill', {**fields, 'scope': 'org'})['skill']
+    review = {'skill_id': proposal['id'], 'expected_version': 1, 'decision': 'approve'}
+    self._denied('review_skill_proposal', review)
+    self._ok('ack_memory_read', {'revision': 0})
+    self.assertNotIn('memory_sync_hint', self._ok('get_pending_messages'))
+    self.assertEqual(self._owner('POST', '/api/v1/senate/consuls', {'principal_id': self.seat['id']})[0], 200)
+    self.assertEqual(self._ok('review_skill_proposal', review)['skill']['status'], 'active')
+    self._denied('get_skill', {'skill_id': peer['id']})
+    for method, args in [('get_pending_messages', {}), ('read_conversation', {'conversation_id': self.own_cid})]:
+      self.assertEqual(self._ok(method, args)['memory_sync_hint'],
+                       {'org_revision': 0, 'org_read_revision': 0, 'behind': False, 'skills_behind': True})
+    delta = self._ok('get_memory_delta')
+    self.assertNotIn('On demand only', json.dumps(delta))
+    self.assertEqual(delta['known_skills'], {str(proposal['id']): 2})
+    self.assertEqual(self._ok('get_memory_delta', {'known_skills': delta['known_skills']})['skills_changed'], [])
+    self.assertEqual(self._ok('ack_memory_read', {'revision': 0, 'skill_revision': 1})['skill_revision'], 1)
+    self.assertNotIn('memory_sync_hint', self._ok('get_pending_messages'))
+
   def test_schema_v33_migration_and_backup_allowlist(self):
-    self.assertEqual(SCHEMA_VERSION, 40)
+    self.assertEqual(SCHEMA_VERSION, 42)
     self.assertIn('mcp_read_all_audit', backup.TABLES)
     cols = {r[1] for r in self.app.db.conn.execute('PRAGMA table_info(principals)')}
     self.assertTrue({'mcp_read_all', 'mcp_read_all_granted_at', 'mcp_read_all_granted_by'} <= cols)
@@ -177,7 +259,7 @@ class McpReadAllTests(unittest.TestCase):
     conn.close()
     db = Database(path)
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '40')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '42')
       self.assertIsNotNone(db.one("SELECT name FROM sqlite_master WHERE name='mcp_read_all_audit'"))
     finally:
       db.close()
@@ -240,10 +322,16 @@ class McpReadAllTests(unittest.TestCase):
       self.assertNotIn(word, text)
 
   def test_every_tool_with_flag_off_and_on(self):
-    """Each of the 41 tools is called with the flag off and on. Read-all tools reveal the hidden project only when
+    """Each of the 48 tools is called with the flag off and on. Read-all tools reveal the hidden project only when
     it is on; every other tool gives the same outcome either way."""
     self._appoint()
+    project = {'scope': 'project', 'project_id': self.proj['id']}
+    fields = {'slug': 'hidden-project', 'title': 'Hidden project guide', 'when_to_use': 'Only here', 'body': 'Manual'}
+    skill = self.app.skill_add(self.app.owner_principal(), True, {**project, **fields})['skill']
+    target = {'skill_id': skill['id'], 'expected_version': 1}
     sec = {
+      'list_skills': (project, lambda r: 'Hidden project guide' in json.dumps(r)),
+      'get_skill': ({'skill_id': skill['id']}, lambda r: r['skill']['body'] == 'Manual'),
       'list_conversations': ({}, lambda r: str(self.proj_cid) in json.dumps([c['id'] for c in r['conversations']])),
       'read_conversation': ({'conversation_id': self.proj_cid}, lambda r: 'PROJ_SECRET_TEXT' in json.dumps(r)),
       'search_messages': ({'query': 'PROJ_SECRET_TEXT'}, lambda r: bool(r['results'])),
@@ -261,6 +349,10 @@ class McpReadAllTests(unittest.TestCase):
       'read_attachment': ({'attachment_id': self.proj_att['id']}, lambda r: r['id'] == self.proj_att['id']),
     }
     own = {
+      'propose_skill': {**project, **fields, 'slug': 'own-guide'},
+      'edit_skill': {**target, 'title': 'Own title'},
+      'archive_skill': target,
+      'review_skill_proposal': {**target, 'decision': 'approve'},
       'get_pending_messages': {'wait': 0}, 'send_message': {'conversation_id': self.proj_cid, 'body': 'own-1'},
       'reply_message': {'message_id': self.proj_msg['id'], 'body': 'own-2'},
       'react_message': {'message_id': self.proj_msg['id'], 'emoji': '\U0001f44d'},
@@ -268,7 +360,7 @@ class McpReadAllTests(unittest.TestCase):
       'read_diary': {}, 'write_diary': {'body': 'seat diary line'},
       'edit_diary': {'entry_id': self.legacy_diary_id, 'body': 'own-3', 'expected_version': 1},
       'delete_diary': {'entry_id': self.legacy_diary_id, 'expected_version': 1},
-      'ack_memory_read': {'revision': 0},
+      'get_memory_delta': {}, 'ack_memory_read': {'revision': 0},
       'add_memory': {'scope': 'project', 'project_id': self.proj['id'], 'body': 'own-4'},
       'edit_memory': {'entry_id': self.mem_id, 'body': 'own-5', 'expected_version': 1},
       'delete_memory': {'entry_id': self.mem_id, 'expected_version': 1},
@@ -314,6 +406,8 @@ class McpReadAllTests(unittest.TestCase):
     for name, args in own.items():
       with self.subTest(tool=name):
         self.assertEqual(outcome(name, args)[0], own_off[name])
+    self.assertEqual(self.app.db.one('SELECT version FROM skills WHERE id=?', (skill['id'],))[0], 1)
+    self.assertNotIn('Hidden project guide', json.dumps(self._ok('get_memory_delta')))
     # None of the own-scope calls landed anything in the hidden project.
     self.assertIsNone(self.app.db.one("SELECT 1 FROM messages WHERE body LIKE 'own-%'"))
     self.assertEqual(self.app.db.one('SELECT status FROM tasks WHERE id=?', (self.task['id'],))[0],

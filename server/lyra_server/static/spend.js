@@ -10,7 +10,7 @@
   const PERIODS = [['today', 'Today'], ['7d', '7 days'], ['30d', '30 days'], ['month', 'Month'], ['task', 'Task']];
   const SOURCES = [['native', 'runtime cost'], ['override', 'rate card'], ['catalog', 'bundled catalog']];
   const TTL = 60000;                                   // Senate sections refetch at most once a minute
-  const SP = { dlg: null, q: null, period: 'today', task: '', seq: 0, trigger: null };
+  const SP = { dlg: null, shell: null, q: null, period: 'today', task: '', seq: 0, trigger: null };
   const SEN = { conn: null, connAt: 0, spend: null, spendAt: 0, busy: false };
 
   // Task #281: an amount is integer nano-units of one currency, and every label names that currency. Amounts come
@@ -130,7 +130,8 @@
 
   function ensureDialog() {
     if (SP.dlg) return SP.dlg;
-    SP.dlg = h('dialog', { id: 'spend-dialog', class: 'spend-sheet', 'aria-labelledby': 'spend-title' });
+    SP.shell = h('div', { class: 'sp-shell' });
+    SP.dlg = h('dialog', { id: 'spend-dialog', class: 'spend-sheet', 'aria-labelledby': 'spend-title' }, SP.shell);
     SP.dlg.addEventListener('click', (ev) => { if (ev.target === SP.dlg) SP.dlg.close(); });
     // Focus goes back to the trigger, or to its re-rendered twin (same data-focus key) after a board refresh.
     SP.dlg.addEventListener('close', () => {
@@ -141,6 +142,7 @@
       if (el) el.focus();
     });
     document.body.append(SP.dlg);
+    if (typeof ensureDrawerResize === 'function') ensureDrawerResize(SP.dlg);
     return SP.dlg;
   }
 
@@ -150,6 +152,7 @@
     SP.trigger = trigger || null;
     if (SP.period === 'task' && !SP.task) SP.period = 'today';
     const dlg = ensureDialog();
+    if (typeof ensureDrawerResize === 'function') ensureDrawerResize(dlg);
     if (!dlg.open) dlg.showModal();
     load();
   }
@@ -217,13 +220,13 @@
   }
 
   function paint(st) {
-    const dlg = SP.dlg;
+    const dlg = SP.dlg, shell = SP.shell || dlg;
     if (!dlg) return;
     const focusPeriod = dlg.contains(document.activeElement) && document.activeElement.classList.contains('sp-tab');
-    clear(dlg);
-    dlg.append(head(st.pool, st.agent, st.detail), tabs());
+    clear(shell);
+    shell.append(head(st.pool, st.agent, st.detail), tabs());
     const body = h('div', { class: 'sp-body' });
-    dlg.append(body);
+    shell.append(body);
     if (SP.period === 'task') body.append(taskForm());
     if (st.loading) body.append(h('p', { class: 'muted', text: 'Loading spend…' }));
     else if (st.needTask) body.append(h('p', { class: 'muted', text: 'Enter a task number to see what its turns cost.' }));

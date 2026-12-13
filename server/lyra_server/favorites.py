@@ -65,7 +65,8 @@ class FavoritesMixin:
                 'SELECT 1 FROM conversation_members cm WHERE cm.conversation_id=s.chat_id AND cm.principal_id=?))'), [actor['id']]
       if not can_read_all(actor, False):
         return ' AND s.chat_id IN (SELECT conversation_id FROM conversation_members WHERE principal_id=?)', [actor['id']]
-      return " AND s.conversation_kind != 'human_dm'", []
+      return (" AND s.conversation_kind != 'human_dm' AND (s.conversation_kind != 'agent_guest' OR EXISTS ("
+              'SELECT 1 FROM conversation_members cm WHERE cm.conversation_id=s.chat_id AND cm.principal_id=?))'), [actor['id']]
     return '', []
 
   def favorites(self, pid, kind=None, compact=False):

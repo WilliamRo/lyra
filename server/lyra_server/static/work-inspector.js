@@ -1152,7 +1152,9 @@
       return hdl;
     }
 
-    list.forEach(function (dialog) {
+    function addDialog(dialog) {
+      handles = handles.filter(function (h) { return h.dialog && h.dialog.isConnected; });
+      if (!dialog || handles.some(function (h) { return h.dialog === dialog; })) return;
       var hdl = ensureHandle(dialog);
       handles.push({ dialog: dialog, handle: hdl });
 
@@ -1222,7 +1224,10 @@
         hdl.removeEventListener('keydown', onKeyDown);
         hdl.removeEventListener('focus', onFocus);
       });
-    });
+      syncAria();
+    }
+
+    list.forEach(addDialog);
 
     var onWinResize = function () {
       if (currentWidth != null) {
@@ -1245,6 +1250,7 @@
     else syncAria();
 
     return {
+      add: addDialog,
       applyWidth: applyWidth,
       reset: function () { applyWidth(null, true); },
       getWidth: function () { return currentWidth; },

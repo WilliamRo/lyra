@@ -509,6 +509,42 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 - The one-time introduction states the tag. Every genuine per-turn header carries it, and the body is closed by `--- End message body <tag> ---` (Serg #6845).
 - Legatus strips the tag from progress and replies, so it never reaches a chat. While streaming, it holds back a trailing partial match of the tag until the next chunk, so a tag split across chunks can't leak in part (Boris #6859).
 
+#### Memory on normal turns (Task #290)
+
+Check-in advertises notebook revisions. It never schedules a turn. A Guest
+anywhere in a delivery defers memory sync, including the snapshot fallback
+and all read receipts. The next normal turn without a Guest picks up any
+pending bootstrap or changes. This rule uses sender kinds. The connector
+cannot infer whether other readers of a chat include Guests.
+
+With integer capability `memory_delta=1`, an eligible delivery fetches a full delta on
+first use, after compaction or clearing, or on a new provider session. A resumed
+session fetches changes only when the revision vector or membership changes, or
+the org receipt is behind. Older servers supply a snapshot and an org receipt.
+
+When check-in also advertises strict integer capability `skills=1`, Legatus stores
+`skill_sync`, persists `memory_known_skills` and `memory_synced_skill_revisions`
+alongside memory state, sends `known_skills` in `POST /api/v1/memory/delta` so
+catalog headers (`slug`, `when_to_use`, `version`, never full bodies) travel in
+the delta block, and attaches `skill_revision` to `POST /api/v1/memory/read`
+receipts for org and each member project after provider acceptance. Unread
+`skill_sync` org/project receipts or any scoped skill revision drift trigger a
+sync; if returned `known_skills` exceeds the 2,048-entry request cap or a
+server returns `422 bad_known`, Legatus resets the sent `known_skills` cursor
+to `{}` while keeping `skill_revisions` so oversized catalogs never stall memory
+delivery; if a server downgrades away from `skills=1`, Legatus clears skill
+cursors and omits `known_skills` and `skill_revision`. Guest deliveries defer
+skill catalog sync and receipts together with memory.
+
+Legatus removes the private header tag from the returned text, wraps nonempty
+text in tagged begin and end markers, and places that block between the
+optional introduction and the message envelope. The same
+provider activity that confirms the introduction triggers receipts for org and
+each returned member project. After those succeed, the private session file
+saves entry versions and notebook revisions against the exact provider session
+ID. Fetch or receipt failures keep the old cursor for the next delivery.
+Hook repairs and empty-reply recovery prompts do not request memory.
+
 ### 13.12 Guest turns run read-only (R1, Dario #6825)
 
 - The policy is chosen per turn from the authenticated sender kind at claim, through one sender-tier selector in `session.py` (Gem #6840):
@@ -1480,6 +1516,7 @@ A provider release can rename a field, move a value or change a protocol (Grok 1
 ### 24.4 Q2=A Moonshot Pool #3 zero-token quota
 
 - `legatus kimi-quota` / `scripts/kimi_quota.py` (`legatuslib/kimi_quota.py`) runs as a profile-scoped `quota_cmd`, reading `<KIMI_CODE_HOME>` region markers/config and `<KIMI_CODE_HOME>/credentials/<key>.json` in-process and calling `GET <region_base>/usages` (`https://api.kimi.com/coding/v1/usages` or `https://api.kimi.ai/coding/v1/usages`) with redirects disabled and HTTPS enforced for non-loopback hosts.
+- Task #286 renews the selected CLI OAuth grant within 30 seconds of expiry or after a usage 401. The helper uses the same regional OAuth host as credential lookup, refuses redirects and never exchanges API keys. The helper shares the CLI's `credentials/<key>.lock` from the pre-grant read through atomic replacement. A busy lock defers renewal to the next poll. A changed token pair wins. Metadata edits are preserved, with one local retry if the file changes during `fsync`.
 - `quota.parse_metrics()` maps `limit_5h`, `limit_7d`, and `limit_month_total` (fallback `limit_month_code`) to `"5-hour window"`, `"Weekly window"`, and `"Monthly window"`. Tokens and raw HTTP responses are never logged, and native reporting starts with `account_report: false` (§19).
 
 ## 25. Claude idle zero-token quota poll (Task #207, Owner Choice A #12282)
@@ -1603,6 +1640,7 @@ Batch B gave the server a usage ledger, API pools and Legatus drift. This sectio
     - `input_tokens` excludes `cache_read_tokens`. `output_tokens` includes reasoning. Separate thinking and cache writes are unmeasured and remain null. Checkpoints have no call model. Neither checkpoints nor ACP occupancy (`used`, `size`, `totalTokens`) supply billing counts.
   - **DeepSeek Harness ACP (Task #282).** The `deepseek-harness-acp` handshake enables `session/resume` when advertised. Before each dispatch, record the file identity and append offset of that workspace and session's `session.v4.jsonl.zstd`. Decode only new frames using a local `zstd` executable from a standard system or Homebrew location. Limit the append to 32 MiB compressed and 64 MiB decoded.
     - Require a complete single turn. Count measured attempts, including retries, from their usage or terminal stream sample. Separate cache tokens from input and subtract reasoning from output. Use the response model, or the selected ACP route for interrupted attempts. Never send content or context occupancy.
+    - The last frame can arrive after the ACP reply. Retry from the original dispatch offset on same-file growth or incomplete reads, with up to four waits totaling 800 ms. Stop on replacement, shrinkage or overflow. Only a stable, complete append can emit rows. If two dispatches share an unchanged offset after a timeout, the next record cannot be attributed safely. Resume metering once the baseline advances.
     - Missing resume baselines, redirected paths, torn frames or ambiguous usage yield no rows. The missing-usage counter in `legatus doctor` and the log cover both dsh and Claude.
 - **Outbox** (`usage_outbox.py`, `sessions/<handle>/usage-outbox.jsonl`).
   - **Writing.** The session stamps the rows with turn id `<CLI turn id>:<n>` (a repair or recovery prompt in the same claim is its own turn), line numbers, the finish time and the anchor message. It appends them with fsync before anything is posted.

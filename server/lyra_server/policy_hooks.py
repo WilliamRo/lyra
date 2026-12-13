@@ -41,14 +41,21 @@ _KEY_START = r'-----BEGIN (?:[A-Z0-9 -]{1,40} )?PRIVATE KEY-----'
 _PREFIXED = (
   r'(?<![A-Za-z0-9_])(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}'
   r'|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[A-Z0-9]{16}'
-  r'|AIza[A-Za-z0-9_-]{30,}|lyra_[a-z0-9]{1,16}_[A-Za-z0-9_-]{12,})'
+  r'|AIza[A-Za-z0-9_-]{30,}|lyg_[A-Za-z0-9_-]{32,}|lyra_[a-z0-9]{1,16}_[A-Za-z0-9_-]{12,})'
 )
-# The advisory hook and Guest reads deliberately match more broadly than the mandatory write check.
+# Guest projection and rule names deliberately match more broadly than the mandatory write check.
 SECRET = re.compile(
   _KEY_START + '|' + _PREFIXED +
   r'|(?i:\bBearer[ \t]+[A-Za-z0-9._~+/=-]{8,}'
   r'|\bAuthorization[ \t]*:[ \t]*(?:(?:Basic|Token|ApiKey)[ \t]+[A-Za-z0-9._~+/=-]{4,}'
   r'|[A-Za-z0-9._~+/=-]{16,}))'
+)
+# In "Bearer authentication" the scheme modifies a noun. Only recognize the complete term
+# outside a header. Keep scanning the rest of the message, even on the same line.
+_BEARER_PROSE = r'(?ai:\bBearer[ \t]+authentication)\.?(?![A-Za-z0-9._~+/=-])'
+_CHAT_SECRET = re.compile(
+  r'(?i:\bAuthorization[ \t]*:[ \t]*Bearer[ \t]+[A-Za-z0-9._~+/=-]{8,})'
+  r'|(?!' + _BEARER_PROSE + ')(?:' + SECRET.pattern + ')'
 )
 # Consume the whole key when masking live text, including an unfinished block at the end of a packet.
 # An auth scheme in prose is common. Require a JWT shape or a long token containing a letter and digit.
@@ -254,7 +261,8 @@ def _validate(data):
 
 def _compile(data):
   kind = data['kind']
-  matcher = {'no_chat_secrets': SECRET.search, 'no_local_paths': LOCAL_PATH.search, 'no_private_ips': _private_ip}.get(kind)
+  matcher = {'no_chat_secrets': _CHAT_SECRET.search, 'no_local_paths': LOCAL_PATH.search,
+             'no_private_ips': _private_ip}.get(kind)
   if kind == 'forbid_terms':
     cfg = data['config_json']
     terms = '|'.join(re.escape(t) for t in cfg['terms'])
@@ -403,7 +411,9 @@ class PolicyHooksMixin:
       return []
     if type(fallback) is not bool:
       raise ApiError(422, 'bad_hook_fallback', 'hook_fallback must be boolean.')
-    hits = self._hook_hits(body, conv['kind'], conv['project_id'], comment, awaiting_owner,
+    # Existing direct-agent policies also apply to outgoing Guest DMs.
+    kind = 'agent_agent' if conv['kind'] == 'agent_guest' else conv['kind']
+    hits = self._hook_hits(body, kind, conv['project_id'], comment, awaiting_owner,
                            self._hook_context(c, conv, has_agent_target))
     notices = []
     # A privacy rejection wins even when a repairable formatting rule also matched.

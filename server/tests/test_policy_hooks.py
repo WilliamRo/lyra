@@ -11,6 +11,7 @@ from unittest.mock import patch
 from test_server import Client, PASSWORD, ServerCase
 from lyra_server import backup
 from lyra_server.db import Database
+from lyra_server.guest_redact import GuestRedactor
 from lyra_server.policy_hooks import HINTS
 
 CARD = '~~~lyra-questions\n%s\n~~~' % json.dumps({
@@ -30,7 +31,7 @@ class HookMigrationTests(unittest.TestCase):
         conn.execute("INSERT INTO meta VALUES('schema_version','31')")
         conn.execute("INSERT INTO meta VALUES('account_secret','fixture')")
       db = Database(path)
-      self.assertEqual(db._version(), 40)
+      self.assertEqual(db._version(), 42)
       defaults = db.all('SELECT * FROM policy_hooks ORDER BY id')
       self.assertEqual({r['kind'] for r in defaults}, set(HINTS) - {'forbid_terms'})
       self.assertTrue(all(r['enabled'] and r['action'] == 'warn' for r in defaults))
@@ -49,6 +50,54 @@ class HookMigrationTests(unittest.TestCase):
       self.assertEqual(info['rows'], res['rows'])
       for t in ('policy_hooks', 'policy_hook_audit', 'policy_wait_dismissals'):
         self.assertIn(t, res['rows'])
+
+
+class BlockingSecretHookTests(ServerCase):
+  def test_bearer_prose_and_credentials_in_preview_and_agent_replies(self):
+    owner = self.owner()
+    kinds = ['owner_agent', 'agent_agent', 'project', 'task']
+    rule = self.api(owner, 'PATCH', 'hooks/3', {'action': 'hard_block', 'chat_kinds': kinds})['hook']
+    self.assertEqual((rule['kind'], rule['enabled'], rule['scope']), ('no_chat_secrets', True, 'org'))
+    agent = self.agent(owner, 'proseworker', checkin=False)
+    self.checkin(agent, instance_id='legatus-' + agent.handle, capabilities={'hook_repair': True})
+    peer = self.agent(owner, 'prosepeer')
+    project = self.api(owner, 'POST', 'projects', {'name': 'Policy', 'member_ids': [agent.pid]})['project']
+    task = self.api(owner, 'POST', f"projects/{project['id']}/tasks",
+                    {'title': 'Review', 'assignee_ids': [agent.pid]})['task']
+    prose = 'We switched to Bearer authentication last week.'
+    self.assertEqual(GuestRedactor().text(prose), 'We switched to <redacted> last week.')
+    secrets = ('Bearer ' + 'Test1234', 'Bearer ' + 'sample' * 4, 'Authorization: Bearer ' + 'abcdefgh',
+               'Bearer ' + 'abcdefgh', 'Bearer ' + 'Sampletoken', 'Bearer ' + 'fixture' * 2 + 'value',
+               'Authorization: Bearer authentication', 'Bearer authentication.extension',
+               'Bearer authenticationx', 'Bearer authentication-2026',
+               'Bearer ' + 'sample' * 3 + '99', 'Bearer ' + 'example.more', 'Bearer ' + 'mixedCase',
+               'Authorization: Basic ' + 'abcd', 'Bearer ' + 'eyJabc.eyJdef.fake', 'ghp_' + 'sample' * 4,
+               '-----BEGIN ' + 'PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----')
+    for kind in kinds:
+      with self.subTest(kind=kind):
+        if kind in ('project', 'task'):
+          cid = (project if kind == 'project' else task)['conversation_id']
+          parent = self.api(owner, 'POST', f'conversations/{cid}/messages', {'body': '@proseworker check'})
+        else:
+          sender = owner if kind == 'owner_agent' else peer
+          parent = self.api(sender, 'POST', 'messages', {'to': agent.pid, 'body': 'Check'})
+        mid = parent['message']['id']
+        self.assertEqual(parent['message']['conversation_kind'], kind)
+        route = f'messages/{mid}/reply'
+        key = f'legatus-{agent.handle}-{mid}'
+        for secret in secrets:
+          text = prose + '\n~~~\n' + secret + '\n~~~'
+          hits = self.api(owner, 'POST', 'hooks/test', {'chat_kind': kind, 'body': text})['matches']
+          self.assertEqual([(h['rule_id'], h['action']) for h in hits], [(3, 'hard_block')])
+          error = self.api(agent, 'POST', route, {'client_msg_id': key, 'body': text}, expected=422)
+          self.assertEqual((error['error'], error['rule_id']), ('policy_rejected', 3))
+        for text in (prose, 'Fixing bearer authentication.', 'Bearer Authentication', 'BEARER\tauthentication, too'):
+          self.assertFalse(self.api(owner, 'POST', 'hooks/test', {'chat_kind': kind, 'body': text})['matches'])
+        reply = self.api(agent, 'POST', route, {'client_msg_id': key, 'body': prose})['message']
+        self.assertEqual(reply['body'], prose)
+        self.assertFalse(reply.get('hook_warnings'))
+        stored = self.app.db.all('SELECT body FROM messages WHERE reply_to_id=?', (mid,))
+        self.assertEqual([row['body'] for row in stored], [prose])
 
 
 class PolicyHookTests(ServerCase):

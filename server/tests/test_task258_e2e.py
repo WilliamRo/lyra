@@ -133,7 +133,7 @@ class Task258A1E2ETests(unittest.TestCase):
     self.assertEqual(info['order'][-3:], ['work-inspector', 'agent-memory', 'icon-btn conv-search-btn'], info['order'])
     self.assertEqual((info['work']['label'], info['work']['tip'], info['work']['badge']), ('Work and queue', 'Work and queue', None))
     self.assertTrue(info['work']['icon'] and info['mem']['icon'], info)
-    self.assertEqual((info['mem']['label'], info['mem']['tip'], info['mem']['text']), ('Memory and diary', 'Memory and diary', ''))
+    self.assertEqual((info['mem']['label'], info['mem']['tip'], info['mem']['text']), ('Knowledge & diary', 'Knowledge & diary', ''))
     self.assertEqual((info['mem']['controls'], info['mem']['popup'], info['mem']['expanded']), ('agent-memory-dialog', 'dialog', 'false'))
     self.assertEqual(info['work']['controls'], 'work-drawer')
     for n, shown, reserve in ((1, '1', '4px'), (12, '12', '10px'), (99, '99', '10px'), (150, '99+', '16px')):

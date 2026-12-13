@@ -468,7 +468,7 @@ class McpEventsMixin:
 
   def _mcp_events_enqueue_rows(self, c, conversation_id, message_id, sender_id, now, comment_thread_id=None):
     conv = c.execute('SELECT kind FROM conversations WHERE id=?', (conversation_id,)).fetchone()
-    if conv is None or conv['kind'] == 'human_dm':           # people's private chats never wake an agent
+    if conv is None or conv['kind'] in ('human_dm', 'agent_guest'):           # people's private chats never wake an agent
       return
     subs = c.execute(
       'SELECT s.id, s.principal_id, s.event_name, s.callback_url, p.handle FROM mcp_event_subscriptions s '
@@ -694,7 +694,7 @@ class McpEventsMixin:
         # Only here: the subscription, membership and message checks above have all passed, so a revoked seat, a lost
         # chat, a removed message or a people-to-people chat never has its text read, let alone sent.
         chat = c.execute('SELECT kind FROM conversations WHERE id=?', (row['conversation_id'],)).fetchone()
-        if chat is not None and chat['kind'] != 'human_dm':
+        if chat is not None and chat['kind'] not in ('human_dm', 'agent_guest'):
           for r in sorted(live, key=lambda x: x['message_id'])[-BURST_MESSAGES_MAX:]:
             details[r['message_id']] = self._mcp_events_message_detail(c, r['message_id'])
     if reason is not None:

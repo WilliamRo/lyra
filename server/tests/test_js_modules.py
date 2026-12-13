@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlsplit
 SERVER = Path(__file__).resolve().parents[1]
 STATIC = SERVER / 'lyra_server' / 'static'
 JS = SERVER / 'tests' / 'js'
-MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'work-pop.js', 'board.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'memory-notebook.js', 'agent-memory.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js', 'viewport-zoom.js', 'chat-swipe.js']
+MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'work-pop.js', 'board.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'skills.js', 'memory-notebook.js', 'agent-memory.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js', 'viewport-zoom.js', 'chat-swipe.js']
 SCANNED = MODULES + ['favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js', 'spend.js']
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
 RESULT_RE = re.compile(r'<pre id="lyra-result">(.*?)</pre>', re.S)
@@ -188,6 +188,7 @@ class StaticHygieneTests(unittest.TestCase):
                      '/static/memory-citations.js', '/static/task-load.js', '/static/pins.js',
                      '/static/longpress.js', '/static/senate.js', '/static/roster-reorder.js',
                      '/static/viewport-zoom.js', '/static/work-pop.js', '/static/agent-menu.js',
+                     '/static/skills.js', '/static/skills.css',
                      '/static/chat-swipe.js', '/static/chat-swipe.css'):
       self.assertNotIn(deferred, stripped, f'{deferred} must be lazy-loaded, not eager in index.html')
 
@@ -248,6 +249,7 @@ class StaticHygieneTests(unittest.TestCase):
     allowed_cross = {
       ('senate.js', 'hooks-admin.js'): {'LyraHooksAdmin'},  # accessed after await MOD.lazy.load('hooks-admin')
       ('agent-memory.js', 'memory-notebook.js'): {'LyraMemoryNotebook'},
+      ('agent-memory.js', 'skills.js'): {'LyraSkills'},  # ensureAgentMemoryDrawer() awaits ensureMemoryNotebook()
       ('memory-citations.js', 'memory-notebook.js'): {'LyraMemoryNotebook'},
       ('memory-citations.js', 'longpress.js'): {'LyraLongPress'},  # optional EXCLUDED_SELECTOR with inline fallback
       ('roster-reorder.js', 'longpress.js'): {'LyraLongPress'},  # optional EXCLUDED_SELECTOR with inline fallback
@@ -315,7 +317,7 @@ class StaticHygieneTests(unittest.TestCase):
     app_idx = css_order.index('app.css')
     self.assertLess(css_order.index('vendor/katex/katex.min.css'), app_idx)
     self.assertLess(css_order.index('imgpop.css'), app_idx)
-    for after in ('guest.css', 'members.css', 'work-inspector.css', 'agent-memory.css',
+    for after in ('guest.css', 'members.css', 'work-inspector.css', 'agent-memory.css', 'skills.css',
                   'comments.css', 'task-timeline.css', 'task-gantt.css', 'senate.css'):
       self.assertGreater(css_order.index(after), app_idx)
 

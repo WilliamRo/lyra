@@ -1,10 +1,13 @@
 import gzip
 import hashlib
+import io
 import json
+import os
 import sqlite3
 import struct
 import sys
 import tempfile
+import threading
 import types
 import unittest
 import zlib
@@ -29,6 +32,82 @@ def png_bytes(w=16, h=12):
           + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
           + chunk(b'IDAT', zlib.compress(raw))
           + chunk(b'IEND', b''))
+
+
+def _png_chunk(kind, data):
+  return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data) & 0xffffffff)
+
+
+def _png_rgb_trns_bytes(w=256, h=256, key=(1, 2, 3)):
+  rows = []
+  half = w // 2
+  kr, kg, kb = key
+  for y in range(h):
+    row = bytearray([0])
+    for x in range(w):
+      if x < half:
+        row.extend((kr, kg, kb))
+      else:
+        r = 100 + ((x + y) * 140 // (w + h))
+        g = 80 + ((x * 2 + y) * 150 // (2 * w + h))
+        b = 90 + ((x + y * 2) * 140 // (w + 2 * h))
+        if (r, g, b) == key:
+          b = (b + 1) % 256
+        row.extend((r, g, b))
+    rows.append(bytes(row))
+  return (b'\x89PNG\r\n\x1a\n'
+          + _png_chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
+          + _png_chunk(b'tRNS', struct.pack('>HHH', kr, kg, kb))
+          + _png_chunk(b'IDAT', zlib.compress(b''.join(rows), level=0))
+          + _png_chunk(b'IEND', b''))
+
+
+def _png_gray_trns_bytes(w=256, h=256, key=17):
+  rows = []
+  half = w // 2
+  for y in range(h):
+    row = bytearray([0])
+    for x in range(w):
+      if x < half:
+        row.append(key)
+      else:
+        v = 100 + ((x + y) * 140 // (w + h))
+        if v == key:
+          v = (v + 1) % 256
+        row.append(v)
+    rows.append(bytes(row))
+  return (b'\x89PNG\r\n\x1a\n'
+          + _png_chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 0, 0, 0, 0))
+          + _png_chunk(b'tRNS', struct.pack('>H', key))
+          + _png_chunk(b'IDAT', zlib.compress(b''.join(rows), level=0))
+          + _png_chunk(b'IEND', b''))
+
+
+def _png_palette_trns_bytes(w=256, h=256):
+  palette = bytearray()
+  for i in range(256):
+    palette.extend((i, (255 - i // 2) % 256, (80 + i // 2) % 256))
+  rows = []
+  half = w // 2
+  for y in range(h):
+    row = bytearray([0])
+    for x in range(w):
+      row.append(0 if x < half else 1 + ((x + y) * 240 // (w + h)))
+    rows.append(bytes(row))
+  return (b'\x89PNG\r\n\x1a\n'
+          + _png_chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 3, 0, 0, 0))
+          + _png_chunk(b'PLTE', bytes(palette))
+          + _png_chunk(b'tRNS', b'\x00')
+          + _png_chunk(b'IDAT', zlib.compress(b''.join(rows), level=0))
+          + _png_chunk(b'IEND', b''))
+
+
+def _has_real_pillow_webp():
+  try:
+    from PIL import Image, features
+    return bool(features.check('webp'))
+  except Exception:
+    return False
 
 
 class BootstrapSnapshotTests(ServerCase):
@@ -315,8 +394,9 @@ class BootstrapSnapshotTests(ServerCase):
     for p in g_one['principals'].values():
       self.assertNotIn('status', p)
       self.assertNotIn('role', p)
-    self.assertEqual(guest.call('GET', f"/api/v1/conversations/{t_priv_old['conversation_id']}")[0], 403)
-    self.assertEqual(guest.call('GET', f'/api/v1/conversations/{aa_old_cid}')[0], 403)
+    for cid in (t_priv_old['conversation_id'], aa_old_cid):
+      st, err = guest.call('GET', f'/api/v1/conversations/{cid}')
+      self.assertEqual((st, err['error']), (404, 'not_found'))
 
   def test_attachment_thumbnails_auth_fallback_webp_cache_backup_exclusion_and_cleanup(self):
     owner = self.owner()
@@ -359,7 +439,8 @@ class BootstrapSnapshotTests(ServerCase):
       st_o, body_o = owner.call('GET', f"/api/v1/attachments/{shared_att['id']}?thumb=1")
       self.assertEqual(st_o, 200)
       self.assertEqual(body_o, raw_png)
-      self.assertEqual(owner.last_headers['Cache-Control'], 'private, max-age=86400')
+      self.assertEqual(owner.last_headers['Cache-Control'], 'private, max-age=3600')
+      self.assertEqual(owner.last_headers['ETag'], f'"{shared_att["sha256"]}-thumb-fallback"')
 
     # Non-image .txt ignores ?thumb=1 and serves original text/plain attachment.
     st_t, body_t = owner.call('GET', f"/api/v1/attachments/{txt_att['id']}?thumb=1")
@@ -442,6 +523,8 @@ class BootstrapSnapshotTests(ServerCase):
       self.assertEqual((st1, b1), (200, fake_webp))
       self.assertEqual(owner.last_headers['Content-Type'], 'image/webp')
       self.assertIn('photo.webp', owner.last_headers['Content-Disposition'])
+      self.assertEqual(owner.last_headers['Cache-Control'], 'private, max-age=31536000, immutable')
+      self.assertEqual(owner.last_headers['ETag'], f'"{shared_att["sha256"]}-thumb-webp"')
       self.assertEqual(render_calls[0], 1)
 
       # Second request hits disk cache under <data_dir>/thumbs/<sha256>_240x144.webp without re-rendering.
@@ -486,6 +569,405 @@ class BootstrapSnapshotTests(ServerCase):
       rel = self.app.db.one('SELECT storage_relpath FROM attachments WHERE id=?', (priv_att['id'],))[0]
       (self.settings.attachments_path / rel).unlink()
       self.assertEqual(owner.call('GET', f"/api/v1/attachments/{priv_att['id']}?thumb=1")[0], 410)
+
+  def test_attachment_lock_release_viewer_webp_etag_304_and_guest_isolation(self):
+    owner = self.owner()
+    agent = self.agent(owner, 'view-agent', checkin=False)
+    self.api(agent, 'POST', 'checkin', {
+      'host': 'view-host', 'provider': 'test', 'instance_id': 'view-1',
+      'online': True, 'capabilities': {'images': True, 'files': True},
+    })
+    proj = self.api(owner, 'POST', 'projects', {'name': 'View Project', 'member_ids': [agent.pid]})['project']
+    inv = self.api(owner, 'POST', 'admin/guests/invites', {'label': 'View Guest', 'project_ids': [proj['id']]})
+    guest = Client(self.base)
+    self.api(guest, 'POST', 'auth/guest/signup', {'code': inv['code'], 'username': 'view-guest', 'password': PASSWORD})
+    guest_api = Client(self.base, origin=None)
+    guest_api.token = self.api(guest, 'PATCH', 'me/guest-token', {'enabled': True})['token']
+
+    raw_png = png_bytes(48, 36)
+    shared_att = owner.call('POST', '/api/v1/attachments', body=raw_png,
+                            headers={'Content-Type': 'image/png', 'X-Filename': 'secret-host.example.com-photo.png'})[1]['attachment']
+    self.api(owner, 'POST', f"conversations/{proj['conversation_id']}/messages",
+             {'body': 'shared pic', 'attachment_ids': [shared_att['id']]})
+    priv_att = owner.call('POST', '/api/v1/attachments', body=raw_png,
+                          headers={'Content-Type': 'image/png', 'X-Filename': 'priv.png'})[1]['attachment']
+    self.api(owner, 'POST', 'messages', {'to': agent.pid, 'body': 'private', 'attachment_ids': [priv_att['id']]})
+    txt_att = owner.call('POST', '/api/v1/attachments', body=b'plain text doc\n',
+                         headers={'Content-Type': 'text/plain', 'X-Filename': 'doc.txt'})[1]['attachment']
+    self.api(owner, 'POST', 'messages', {'to': agent.pid, 'body': 'doc', 'attachment_ids': [txt_att['id']]})
+
+    # 1. read_attachment releases db.lock BEFORE stat/read_bytes.
+    shared_rel = self.app.db.one('SELECT storage_relpath FROM attachments WHERE id=?', (shared_att['id'],))[0]
+    shared_path = (self.settings.attachments_path / shared_rel).resolve()
+    orig_stat = Path.stat
+    orig_read_bytes = Path.read_bytes
+    stat_lock_free = []
+    read_lock_free = []
+
+    def _probe_lock(records):
+      res = []
+      def _try():
+        got = self.app.db.lock.acquire(blocking=False)
+        res.append(got)
+        if got:
+          self.app.db.lock.release()
+      t = threading.Thread(target=_try)
+      t.start()
+      t.join(timeout=2)
+      records.append(bool(res and res[0]))
+
+    def _wrapped_stat(p, *args, **kwargs):
+      out = orig_stat(p, *args, **kwargs)
+      if os.path.realpath(os.fspath(p)) == str(shared_path):
+        _probe_lock(stat_lock_free)
+      return out
+
+    def _wrapped_read_bytes(p):
+      if os.path.realpath(os.fspath(p)) == str(shared_path):
+        _probe_lock(read_lock_free)
+      return orig_read_bytes(p)
+
+    with mock.patch.object(Path, 'stat', _wrapped_stat), mock.patch.object(Path, 'read_bytes', _wrapped_read_bytes):
+      st_m, body_m = owner.call('GET', f"/api/v1/attachments/{shared_att['id']}?metadata=1&view=1")
+      self.assertEqual((st_m, body_m), (200, {'available': True}))
+      st_r, body_r = owner.call('GET', f"/api/v1/attachments/{shared_att['id']}")
+      self.assertEqual((st_r, body_r), (200, raw_png))
+    self.assertTrue(stat_lock_free and all(stat_lock_free), stat_lock_free)
+    self.assertTrue(read_lock_free and all(read_lock_free), read_lock_free)
+
+    # 2. _render_webp_viewer checks: EXIF transpose+strip, 2048px thumbnail, no upscale, animated & size guards.
+    calls = []
+    small_webp = b'RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00view-webp!!!'
+    returned_webp = [small_webp]
+
+    class _FakeImg:
+      def __init__(self, w, h, mode='RGB', animated=False, n_frames=1):
+        self.width, self.height, self.mode = w, h, mode
+        self.is_animated = animated
+        self.n_frames = n_frames
+        self.info = {'exif': b'secret-exif'}
+      def __enter__(self): return self
+      def __exit__(self, *a): return False
+      def convert(self, mode):
+        calls.append(('convert', mode))
+        return _FakeImg(self.width, self.height, mode)
+      def thumbnail(self, size, resampling):
+        calls.append(('thumbnail', size))
+      def save(self, buf, **kwargs):
+        calls.append(('save', kwargs))
+        buf.write(returned_webp[0])
+
+    fake_pil = types.ModuleType('PIL')
+    fake_image = types.ModuleType('PIL.Image')
+    fake_ops = types.ModuleType('PIL.ImageOps')
+    fake_image.MAX_IMAGE_PIXELS = 89_478_485
+    fake_image.LANCZOS = 1
+    next_img = [_FakeImg(4000, 3000, 'RGB')]
+    fake_image.open = lambda _bio: next_img[0]
+    def _exif_transpose(im):
+      calls.append(('exif_transpose',))
+      return im
+    fake_ops.exif_transpose = _exif_transpose
+    fake_pil.Image = fake_image
+    fake_pil.ImageOps = fake_ops
+
+    with mock.patch.dict(sys.modules, {'PIL': fake_pil, 'PIL.Image': fake_image, 'PIL.ImageOps': fake_ops}):
+      out = attachments._render_webp_viewer(b'x' * 500)
+      self.assertEqual(out, small_webp)
+      self.assertIn(('exif_transpose',), calls)
+      self.assertIn(('thumbnail', (2048, 2048)), calls)
+      save_kwargs = next(c[1] for c in calls if c[0] == 'save')
+      self.assertEqual((save_kwargs['format'], save_kwargs['quality']), ('WEBP', 85))
+      self.assertNotIn('exif', save_kwargs)
+
+      # <= 2048px is NOT upscaled.
+      calls.clear()
+      next_img[0] = _FakeImg(96, 96)
+      self.assertEqual(attachments._render_webp_viewer(b'x' * 500), small_webp)
+      self.assertFalse(any(c[0] in ('fit', 'thumbnail') for c in calls))
+
+      # Animated GIF/WebP preserves original (returns None).
+      calls.clear()
+      next_img[0] = _FakeImg(800, 600, animated=True, n_frames=3)
+      self.assertIsNone(attachments._render_webp_viewer(b'x' * 500))
+      next_img[0] = _FakeImg(800, 600, animated=False, n_frames=2)
+      self.assertIsNone(attachments._render_webp_viewer(b'x' * 500))
+      self.assertEqual(calls, [])
+
+      # WebP output >= len(raw) fails soft to original.
+      next_img[0] = _FakeImg(800, 600)
+      returned_webp[0] = b'RIFF' + b'\x00' * 4 + b'WEBP' + b'x' * 600
+      self.assertIsNone(attachments._render_webp_viewer(b'x' * 500))
+      returned_webp[0] = small_webp
+
+    # 3. Auth/scope on ?view=1 and non-image passthrough.
+    self.assertEqual(Client(self.base).call('GET', f"/api/v1/attachments/{shared_att['id']}?view=1")[0], 401)
+    self.assertEqual(guest.call('GET', f"/api/v1/attachments/{priv_att['id']}?view=1")[0], 403)
+    self.assertEqual(owner.call('GET', '/api/v1/attachments/99999999?view=1')[0], 404)
+    st_t, body_t = owner.call('GET', f"/api/v1/attachments/{txt_att['id']}?view=1")
+    self.assertEqual((st_t, body_t), (200, b'plain text doc\n'))
+    self.assertEqual(owner.last_headers['Cache-Control'], 'private, max-age=3600')
+    self.assertEqual(owner.last_headers['ETag'], f'"{txt_att["sha256"]}-view-fallback"')
+
+    # 4. Variant ETags, 304 fast-path/invalidation, Pillow upgrade invalidation, and Guest isolation.
+    digest = shared_att['sha256']
+    with mock.patch.dict(sys.modules, {'PIL': None}):
+      # Original ETag + 304 skips read_bytes().
+      st_o, b_o = owner.call('GET', f"/api/v1/attachments/{shared_att['id']}")
+      self.assertEqual((st_o, b_o), (200, raw_png))
+      orig_etag = f'"{digest}-orig"'
+      self.assertEqual(owner.last_headers['ETag'], orig_etag)
+      self.assertEqual(owner.last_headers['Cache-Control'], 'private, max-age=31536000, immutable')
+      with mock.patch.object(Path, 'read_bytes', side_effect=AssertionError('304 orig must not read file')):
+        res_304 = owner.call('GET', f"/api/v1/attachments/{shared_att['id']}", headers={'If-None-Match': orig_etag})
+      self.assertEqual(res_304, (304, {}))
+      self.assertEqual(owner.last_headers['ETag'], orig_etag)
+      self.assertEqual(owner.last_headers['Cache-Control'], 'private, max-age=31536000, immutable')
+      self.assertIn('Cookie', owner.last_headers['Vary'])
+
+      # Fallback ?thumb=1 and ?view=1 get distinct fallback ETags + non-immutable max-age=3600.
+      st_vf, b_vf = owner.call('GET', f"/api/v1/attachments/{shared_att['id']}?view=1")
+      self.assertEqual((st_vf, b_vf), (200, raw_png))
+      view_fb_etag = f'"{digest}-view-fallback"'
+      self.assertEqual(owner.last_headers['ETag'], view_fb_etag)
+      self.assertEqual(owner.last_headers['Cache-Control'], 'private, max-age=3600')
+      self.assertEqual(owner.call('GET', f"/api/v1/attachments/{shared_att['id']}?view=1",
+                                  headers={'If-None-Match': view_fb_etag}), (304, {}))
+      self.assertEqual(owner.last_headers['Cache-Control'], 'private, max-age=3600')
+      # Distinct variant ETag misses.
+      self.assertEqual(owner.call('GET', f"/api/v1/attachments/{shared_att['id']}?view=1",
+                                  headers={'If-None-Match': orig_etag})[0], 200)
+
+    # Installing Pillow switches ?view=1 from view-fallback to view-webp, invalidating fallback ETag!
+    render_calls = [0]
+    def _stub_view(_raw):
+      render_calls[0] += 1
+      return small_webp
+
+    with mock.patch.object(attachments, '_render_webp_viewer', side_effect=_stub_view):
+      st_vw, b_vw = owner.call('GET', f"/api/v1/attachments/{shared_att['id']}?view=1",
+                               headers={'If-None-Match': view_fb_etag})
+      self.assertEqual((st_vw, b_vw), (200, small_webp))
+      view_webp_etag = f'"{digest}-view-webp"'
+      self.assertEqual(owner.last_headers['Content-Type'], 'image/webp')
+      self.assertEqual(owner.last_headers['ETag'], view_webp_etag)
+      self.assertEqual(owner.last_headers['Cache-Control'], 'private, max-age=31536000, immutable')
+      self.assertEqual(render_calls[0], 1)
+
+      # Disk cache file at <sha256>_view_2048.webp serves subsequent hit and 304.
+      view_cache = self.settings.thumbs_path / f'{digest}_view_{attachments.VIEW_MAX_EDGE}.webp'
+      self.assertTrue(view_cache.is_file())
+      self.assertEqual(owner.call('GET', f"/api/v1/attachments/{shared_att['id']}?view=1",
+                                  headers={'If-None-Match': view_webp_etag}), (304, {}))
+      self.assertEqual(owner.last_headers['ETag'], view_webp_etag)
+      self.assertEqual(owner.last_headers['Cache-Control'], 'private, max-age=31536000, immutable')
+      self.assertEqual(render_calls[0], 1)
+
+      # ?thumb=1&view=1 prioritizes thumb=1 over view=1.
+      with mock.patch.object(attachments, '_render_webp_thumbnail', return_value=small_webp):
+        st_tv, _ = owner.call('GET', f"/api/v1/attachments/{shared_att['id']}?thumb=1&view=1")
+        self.assertEqual(st_tv, 200)
+        self.assertEqual(owner.last_headers['ETag'], f'"{digest}-thumb-webp"')
+
+      # Guest (session AND guest API token) NEVER receives ETag or 304 and ALWAYS gets private, no-store.
+      for g_client, suffix in (
+        (guest, '?passive=1'),
+        (guest, '?view=1&passive=1'),
+        (guest, '?thumb=1&passive=1'),
+        (guest_api, ''),
+        (guest_api, '?view=1'),
+      ):
+        st_g, _ = g_client.call('GET', f"/api/v1/attachments/{shared_att['id']}{suffix}",
+                                headers={'If-None-Match': f'*, {orig_etag}, {view_webp_etag}'})
+        self.assertEqual(st_g, 200, (g_client.token, suffix))
+        self.assertEqual(g_client.last_headers['Cache-Control'], 'private, no-store')
+        self.assertIsNone(g_client.last_headers.get('ETag'))
+
+      # Auth precedes 304: unauthorized/unknown/deleted never return 304 even with wildcard If-None-Match.
+      self.assertEqual(Client(self.base).call('GET', f"/api/v1/attachments/{shared_att['id']}?view=1",
+                                              headers={'If-None-Match': '*'})[0], 401)
+      self.assertEqual(guest.call('GET', f"/api/v1/attachments/{priv_att['id']}?view=1",
+                                  headers={'If-None-Match': '*'})[0], 403)
+      self.assertEqual(owner.call('GET', '/api/v1/attachments/99999999?view=1',
+                                  headers={'If-None-Match': '*'})[0], 404)
+
+      # Orphan viewer cache cleanup removes <orphan>_view_2048.webp and preserves live <shared>_view_2048.webp.
+      orphan_raw = png_bytes(20, 20)
+      orphan_att = owner.call('POST', '/api/v1/attachments', body=orphan_raw,
+                              headers={'Content-Type': 'image/png', 'X-Filename': 'orphan-view.png'})[1]['attachment']
+      self.assertEqual(owner.call('GET', f"/api/v1/attachments/{orphan_att['id']}?view=1")[0], 200)
+      orphan_view = self.settings.thumbs_path / f"{orphan_att['sha256']}_view_{attachments.VIEW_MAX_EDGE}.webp"
+      self.assertTrue(orphan_view.is_file())
+      self.clock.advance(self.settings.orphan_attachment_ttl_sec + 10)
+      cleaned = self.app.cleanup_storage('sweep_orphans')
+      self.assertGreaterEqual(cleaned['cleaned']['thumbs_removed'], 1)
+      self.assertFalse(orphan_view.exists())
+      self.assertTrue(view_cache.is_file())
+
+      # Deleted original attachment returns 410 on ?view=1 even with If-None-Match and cached viewer WebP.
+      shared_path.unlink()
+      try:
+        self.assertEqual(owner.call('GET', f"/api/v1/attachments/{shared_att['id']}?view=1",
+                                    headers={'If-None-Match': view_webp_etag})[0], 410)
+      finally:
+        shared_path.write_bytes(raw_png)
+
+    # 5. Stubbed Pillow PNG tRNS keyed transparency checks (RGB, grayscale L, palette P, unsupported fallback).
+    trns_calls = []
+    trns_webp = b'RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00trns-webp!'
+
+    class _FakeMask:
+      def __init__(self, tag):
+        self.tag = tag
+
+    class _FakeTrnsImg:
+      def __init__(self, w, h, mode, info=None):
+        self.width, self.height, self.mode = w, h, mode
+        self.is_animated = False
+        self.n_frames = 1
+        self.info = dict(info or {})
+      def __enter__(self): return self
+      def __exit__(self, *a): return False
+      def split(self):
+        trns_calls.append(('split', self.mode))
+        return _FakeMask('R'), _FakeMask('G'), _FakeMask('B')
+      def point(self, lut):
+        trns_calls.append(('point', self.mode, lut[17] if self.mode == 'L' else None))
+        return _FakeMask(self.mode)
+      def convert(self, mode):
+        trns_calls.append(('convert', self.mode, mode, self.info.get('transparency')))
+        return _FakeTrnsImg(self.width, self.height, mode, self.info)
+      def putalpha(self, alpha):
+        trns_calls.append(('putalpha', getattr(alpha, 'tag', None)))
+      def thumbnail(self, size, resampling):
+        trns_calls.append(('thumbnail', self.mode, size))
+      def save(self, buf, **kwargs):
+        trns_calls.append(('save', self.mode))
+        buf.write(trns_webp)
+
+    class _FakeMaskWithTag(_FakeMask):
+      def point(self, lut):
+        zero_idx = [i for i, v in enumerate(lut) if v == 0]
+        trns_calls.append(('chan_point', self.tag, zero_idx))
+        return _FakeMask(f'{self.tag}-mask')
+
+    class _FakeRgbTrnsImg(_FakeTrnsImg):
+      def split(self):
+        trns_calls.append(('split', self.mode))
+        return _FakeMaskWithTag('R'), _FakeMaskWithTag('G'), _FakeMaskWithTag('B')
+
+    fake_pil = types.ModuleType('PIL')
+    fake_image = types.ModuleType('PIL.Image')
+    fake_ops = types.ModuleType('PIL.ImageOps')
+    fake_chops = types.ModuleType('PIL.ImageChops')
+    fake_image.MAX_IMAGE_PIXELS = 89_478_485
+    fake_image.LANCZOS = 1
+    next_trns = [None]
+    drop_trns_in_transpose = [False]
+    fake_image.open = lambda _bio: next_trns[0]
+    def _trns_transpose(im):
+      trns_calls.append(('exif_transpose',))
+      if drop_trns_in_transpose[0]:
+        return _FakeTrnsImg(im.width, im.height, im.mode, {})
+      return im
+    fake_ops.exif_transpose = _trns_transpose
+    fake_chops.lighter = lambda a, b: _FakeMask(f'lighter({a.tag},{b.tag})')
+    fake_pil.Image = fake_image
+    fake_pil.ImageOps = fake_ops
+    fake_pil.ImageChops = fake_chops
+
+    with mock.patch.dict(sys.modules, {'PIL': fake_pil, 'PIL.Image': fake_image,
+                                       'PIL.ImageOps': fake_ops, 'PIL.ImageChops': fake_chops}):
+      # RGB + tRNS converts to RGBA via channel masks BEFORE resizing.
+      trns_calls.clear()
+      next_trns[0] = _FakeRgbTrnsImg(3000, 3000, 'RGB', {'transparency': (1, 2, 3)})
+      self.assertEqual(attachments._render_webp_viewer(b'x' * 500), trns_webp)
+      self.assertIn(('chan_point', 'R', [1]), trns_calls)
+      self.assertIn(('chan_point', 'G', [2]), trns_calls)
+      self.assertIn(('chan_point', 'B', [3]), trns_calls)
+      self.assertIn(('convert', 'RGB', 'RGBA', (1, 2, 3)), trns_calls)
+      self.assertIn(('putalpha', 'lighter(lighter(R-mask,G-mask),B-mask)'), trns_calls)
+      self.assertIn(('thumbnail', 'RGBA', (2048, 2048)), trns_calls)
+      self.assertIn(('save', 'RGBA'), trns_calls)
+
+      # L grayscale + tRNS converts to RGBA via LUT alpha mask BEFORE resizing.
+      trns_calls.clear()
+      next_trns[0] = _FakeTrnsImg(3000, 3000, 'L', {'transparency': 17})
+      self.assertEqual(attachments._render_webp_viewer(b'x' * 500), trns_webp)
+      self.assertIn(('point', 'L', 0), trns_calls)
+      self.assertIn(('convert', 'L', 'RGBA', 17), trns_calls)
+      self.assertIn(('putalpha', 'L'), trns_calls)
+      self.assertIn(('thumbnail', 'RGBA', (2048, 2048)), trns_calls)
+
+      # Palette P + tRNS restores dropped info['transparency'] from opened image before RGBA convert.
+      trns_calls.clear()
+      drop_trns_in_transpose[0] = True
+      next_trns[0] = _FakeTrnsImg(800, 600, 'P', {'transparency': b'\x00'})
+      self.assertEqual(attachments._render_webp_viewer(b'x' * 500), trns_webp)
+      self.assertIn(('convert', 'P', 'RGBA', b'\x00'), trns_calls)
+      drop_trns_in_transpose[0] = False
+
+      # Unsupported keyed modes preserve original cleanly (return None).
+      next_trns[0] = _FakeTrnsImg(800, 600, 'I;16', {'transparency': 0})
+      self.assertIsNone(attachments._render_webp_viewer(b'x' * 500))
+      next_trns[0] = _FakeRgbTrnsImg(800, 600, 'RGB', {'transparency': (65535, 0, 0)})
+      self.assertIsNone(attachments._render_webp_viewer(b'x' * 500))
+
+  @unittest.skipUnless(_has_real_pillow_webp(), 'Pillow with WebP support required')
+  def test_real_pillow_webp_preserves_png_trns_transparency(self):
+    from PIL import Image
+
+    owner = self.owner()
+    agent = self.agent(owner, 'trns-agent', checkin=False)
+    self.api(agent, 'POST', 'checkin', {
+      'host': 'trns-host', 'provider': 'test', 'instance_id': 'trns-1',
+      'online': True, 'capabilities': {'images': True, 'files': True},
+    })
+    cases = [
+      ('rgb-trns.png', _png_rgb_trns_bytes(256, 256, key=(1, 2, 3))),
+      ('gray-trns.png', _png_gray_trns_bytes(256, 256, key=17)),
+      ('palette-trns.png', _png_palette_trns_bytes(256, 256)),
+    ]
+    for fname, raw in cases:
+      with self.subTest(fname=fname):
+        att = owner.call('POST', '/api/v1/attachments', body=raw,
+                         headers={'Content-Type': 'image/png', 'X-Filename': fname})[1]['attachment']
+        self.api(owner, 'POST', 'messages', {'to': agent.pid, 'body': fname, 'attachment_ids': [att['id']]})
+
+        # Fresh ?view=1 must return WebP and preserve alpha=0 on transparent half and alpha=255 on opaque half.
+        st1, b1 = owner.call('GET', f"/api/v1/attachments/{att['id']}?view=1")
+        self.assertEqual(st1, 200)
+        self.assertEqual(owner.last_headers['Content-Type'], 'image/webp')
+        with Image.open(io.BytesIO(b1)) as im1:
+          rgba1 = im1.convert('RGBA')
+          self.assertEqual(rgba1.size, (256, 256))
+          self.assertEqual(rgba1.getpixel((16, 128))[3], 0)
+          self.assertEqual(rgba1.getpixel((220, 128))[3], 255)
+
+        # Cached ?view=1 must serve identical WebP bytes with preserved alpha.
+        cache_file = self.settings.thumbs_path / f"{att['sha256']}_view_{attachments.VIEW_MAX_EDGE}.webp"
+        self.assertTrue(cache_file.is_file())
+        st2, b2 = owner.call('GET', f"/api/v1/attachments/{att['id']}?view=1")
+        self.assertEqual((st2, b2), (200, b1))
+        self.assertEqual(owner.last_headers['Content-Type'], 'image/webp')
+
+        # Resized ?thumb=1 (240x144) AND direct downscale resize MUST also preserve alpha=0 / alpha=255.
+        st_th, b_th = owner.call('GET', f"/api/v1/attachments/{att['id']}?thumb=1")
+        self.assertEqual(st_th, 200)
+        self.assertEqual(owner.last_headers['Content-Type'], 'image/webp')
+        with Image.open(io.BytesIO(b_th)) as im_th:
+          rgba_th = im_th.convert('RGBA')
+          self.assertEqual(rgba_th.size, (240, 144))
+          self.assertEqual(rgba_th.getpixel((16, 72))[3], 0)
+          self.assertEqual(rgba_th.getpixel((220, 72))[3], 255)
+
+        resized = attachments._render_webp(raw, size=(128, 128), quality=85)
+        self.assertIsNotNone(resized)
+        with Image.open(io.BytesIO(resized)) as im_rs:
+          rgba_rs = im_rs.convert('RGBA')
+          self.assertEqual(rgba_rs.size, (128, 128))
+          self.assertEqual(rgba_rs.getpixel((16, 64))[3], 0)
+          self.assertEqual(rgba_rs.getpixel((110, 64))[3], 255)
 
 
 class Phase2BArchiveBudgetTests(ServerCase):

@@ -160,3 +160,45 @@
   .guest-invite-table td.act { grid-column: 2; grid-row: 1 / span 3; align-self: center; }
 }
 
+/* Task #292 Batch 2: Owner per-Guest API controls and Guest self-service token dialog. */
+.guest-api-bar { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .6rem;
+  min-width: 0; padding: .45rem 0 .1rem; margin-top: .15rem; border-top: 1px dashed var(--line); }
+@container (min-width: 1240px) { #pane-guests .guest-accounts .guest-api-bar { grid-column: 1 / -1; } }
+.guest-api-field { display: inline-flex; align-items: center; gap: .4rem; min-width: 0; font-size: .8rem; font-weight: 500; color: var(--muted); }
+.guest-api-select { width: auto; min-height: 30px; padding: .2rem 1.8rem .2rem .55rem; font-size: .82rem; font-weight: 500;
+  border-radius: 7px; color: var(--text); }
+.guest-token-meta { flex: 1 1 9rem; min-width: 0; font-size: .78rem; overflow-wrap: anywhere; }
+.guest-api-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .35rem; margin-left: auto; }
+#pane-guests .guest-api-actions > button { min-height: 28px; padding: .2rem .55rem; font-size: .8rem; white-space: nowrap; }
+.guest-token-reveal-actions { display: flex; flex-wrap: wrap; gap: .35rem; align-items: center; }
+.guest-token-reveal code { word-break: break-all; user-select: text; -webkit-user-select: text; }
+@media (width < 640px) {
+  .guest-api-actions { margin-left: 0; flex-basis: 100%; }
+}
+
+.guest-token-sheet { width: min(490px, calc(100vw - 24px)); }
+.guest-token-body { display: grid; gap: .7rem; padding: 1.05rem var(--sheet-x) 1.1rem; }
+.guest-token-head { display: flex; align-items: center; justify-content: space-between; gap: .6rem; }
+.guest-token-close { min-height: 32px; min-width: 32px; padding: 0; font-size: 1.25rem; line-height: 1; }
+.guest-token-card { border: 1px solid var(--line); border-radius: var(--r-card); background: var(--bg-2); padding: .7rem .8rem;
+  display: grid; gap: .25rem; }
+.guest-token-ceiling { font-size: .9rem; font-weight: 600; color: var(--text); }
+.guest-token-desc, .guest-token-status, .guest-token-off { font-size: .82rem; color: var(--muted); margin: 0; overflow-wrap: anywhere; }
+.guest-token-switch { display: flex; align-items: center; justify-content: space-between; gap: .75rem; width: 100%;
+  padding: .6rem .75rem; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--bg-2);
+  color: var(--text); font-weight: 550; text-align: left; }
+.guest-token-switch:hover:not(:disabled) { background: var(--hover); }
+.guest-token-switch > span:first-child { display: grid; min-width: 0; }
+.guest-token-switch small { display: block; color: var(--muted); font-weight: 400; font-size: .78rem; }
+.guest-token-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; }
+.guest-token-helpers { display: grid; gap: .4rem; border-top: 1px solid var(--line); padding-top: .65rem; }
+.guest-token-helpers-label { font-size: .8rem; font-weight: 600; color: var(--muted); }
+.guest-token-copy-row { display: flex; flex-wrap: wrap; gap: .4rem; }
+.guest-token-feedback { min-height: 1.2em; font-size: .8rem; color: var(--accent); margin: 0; }
+.guest-token-off { border: 1px solid var(--line); border-radius: var(--r-card); background: var(--bg-2); padding: .8rem; color: var(--text); }
+@media (pointer: coarse), (width < 640px) {
+  #pane-guests .guest-api-actions > button, #pane-guests .guest-api-select,
+  .guest-token-close, .guest-token-switch, .guest-token-controls button, .guest-token-copy-row button,
+  .guest-token-reveal-actions button { min-height: 44px; }
+}
+

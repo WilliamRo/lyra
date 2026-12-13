@@ -81,7 +81,7 @@ class PinsTests(ServerCase):
 
   def test_v26_to_v27_migration_backup_and_restart_persistence(self):
     self.assertIn('pinned_messages', backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 40)
+    self.assertEqual(SCHEMA_VERSION, 42)
     data_dir = Path(tmpdir())
     try:
       clock = Clock()
@@ -223,7 +223,7 @@ class PinsTests(ServerCase):
     self.assertEqual(st, 200, aa_pin)
     self.assertEqual([p['message_id'] for p in self.api(owner, 'GET', f'conversations/{aa_cid}/pins')['pins']], [aa_mid])
 
-    # Guest ACLs: can read granted chat (filtered with guest_person), 403 on write, 403 on ungranted chat
+    # Guest ACLs: can read granted chat (filtered with guest_person), 403 on write, opaque 404 on ungranted chat
     guest_p = self._enroll_guest(owner, 'pin-guest-p', project_ids=[proj['id']])
     st, gp_res = guest_p.call('GET', f"/api/v1/conversations/{proj['conversation_id']}/pins")
     self.assertEqual(st, 200, gp_res)
@@ -239,7 +239,8 @@ class PinsTests(ServerCase):
     st, err = guest_p.call('DELETE', f"/api/v1/conversations/{proj['conversation_id']}/pins/{p_msg1['id']}")
     self.assertEqual(st, 403, err)
     st, err = guest_p.call('GET', f'/api/v1/conversations/{aa_cid}/pins')
-    self.assertEqual(st, 403, err)
+    self.assertEqual((st, err['error']), (404, 'not_found'))
+    self.assertEqual((st, err), guest_p.call('GET', '/api/v1/conversations/99999999/pins'))
 
     # Human DM ACLs: Owner + granted guest sharing project share a DM; writable while active, read-only if revoked
     st, dm = owner.call('POST', '/api/v1/messages', {'to': guest_p.handle, 'body': 'Welcome guest'})

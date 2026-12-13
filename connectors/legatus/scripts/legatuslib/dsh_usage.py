@@ -17,6 +17,7 @@ _ID = re.compile(r'[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}')
 _MODEL = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}')
 _MAX_COMPRESSED = 32 << 20
 _MAX_DECODED = 64 << 20
+_FLUSH_DELAYS = (0, .04, .12, .24, .4)
 _ERRORS = (ValueError, OSError, RuntimeError, OverflowError, subprocess.SubprocessError)
 
 
@@ -26,6 +27,23 @@ def _project(cwd):
   units = (chr(int.from_bytes(raw[i:i+2], 'little')) for i in range(0, len(raw), 2))
   text = ''.join(c if re.fullmatch(r'[A-Za-z0-9._-]', c) else '~%04X' % ord(c) for c in units)
   return '--' + (text.lstrip('-') or 'root')[:251] + '--'
+
+
+def _read_output(pipe):
+  # A short pipe read need not be EOF, including at a 64 KiB boundary.
+  raw = io.BytesIO()
+  while True:
+    chunk = pipe.read(min(65536, _MAX_DECODED + 1 - raw.tell()))
+    if not chunk:
+      return raw.getvalue()
+    raw.write(chunk)
+    if raw.tell() > _MAX_DECODED:
+      raise ValueError('oversized dsh log')
+
+
+def _same_append(previous, current, offset):
+  return ((previous[0] is None or current[:2] == previous[:2])
+          and previous[2] <= current[2] <= offset + _MAX_COMPRESSED)
 
 
 def _decode(stream):
@@ -40,8 +58,8 @@ def _decode(stream):
     timer = threading.Timer(3, proc.kill)
     timer.start()
     try:
-      raw = proc.stdout.read(_MAX_DECODED + 1)
-      if len(raw) > _MAX_DECODED or proc.wait(timeout=1) or not raw.endswith(b'\n'):
+      raw = _read_output(proc.stdout)
+      if proc.wait(timeout=1) or not raw.endswith(b'\n'):
         raise ValueError('incomplete dsh log')
       return raw
     finally:
@@ -153,6 +171,7 @@ class DshUsage:
   def __init__(self, session_id, cwd, env, *, resumed):
     self.supported = False
     self.pending = None
+    self._last_dispatch = None
     self.path = None
     self.session_id = session_id
     self.cwd = str(cwd)
@@ -179,7 +198,9 @@ class DshUsage:
     self.pending = None
     try:
       self.pending = self._stat()
-      if not self.pending[2]:
+      # Two dispatches at the same byte cannot distinguish a wholly late
+      # previous turn from a new one. Require a fresh boundary to re-arm.
+      if not self.pending[2] or self.pending == self._last_dispatch:
         self.pending = None
     except FileNotFoundError:
       if not self.resumed:
@@ -194,24 +215,39 @@ class DshUsage:
     if before is None or before is not self.pending:
       return []
     self.pending = None
+    self._last_dispatch = before
     self.resumed = True
-    for delay in (0, .04, .12):
+    # The ACP reply can beat the writer's last append. Keep the dispatch
+    # offset fixed and pin the first observed file even on session/new.
+    offset = before[2]
+    observed = before
+    deadline = time.monotonic() + 1
+    for delay in _FLUSH_DELAYS:
       if delay:
+        if time.monotonic() + delay > deadline:
+          break
         time.sleep(delay)
       try:
         after = self._stat()
-        offset = before[2]
-        if offset and after[:2] != before[:2]:
+        if not _same_append(observed, after, offset):
           break
-        if not 0 < after[2] - offset <= _MAX_COMPRESSED:
+        observed = after
+        if after[2] == offset:
           continue
         with self.path.open('rb', buffering=0) as stream:
           info = os.fstat(stream.fileno())
-          if (info.st_dev, info.st_ino, info.st_size) != after:
+          observed = (info.st_dev, info.st_ino, info.st_size)
+          if not stat.S_ISREG(info.st_mode) or not _same_append(after, observed, offset):
             break
+          if observed != after:
+            # Same file grew between lstat and open. Revalidate the new size.
+            continue
           stream.seek(offset)
           raw = _decode(stream)
-        if self._stat() != after:
+        observed = self._stat()
+        if not _same_append(after, observed, offset):
+          break
+        if observed != after:
           continue
         events = (json.loads(line) for line in io.BytesIO(raw) if line.strip())
         if not offset:

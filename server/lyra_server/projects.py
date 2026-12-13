@@ -757,7 +757,7 @@ class ProjectsMixin:
     if conv_kind is None:
       row = c.execute('SELECT kind FROM conversations WHERE id=?', (cid,)).fetchone()
       conv_kind = row['kind'] if row else None
-    if conv_kind is None or conv_kind == 'human_dm':
+    if conv_kind is None or conv_kind in ('human_dm', 'agent_guest'):
       return False
     read_all = (
       False if not allow_read_all
@@ -850,7 +850,7 @@ class ProjectsMixin:
         if not attached:
           if group[0]['uploader_id'] == viewer['id']:
             allowed_att.add(aid)
-        elif all(r['conv_kind'] != 'human_dm' for r in attached):
+        elif all(r['conv_kind'] not in ('human_dm', 'agent_guest') for r in attached):
           if read_all or any(self._can_chat(c, r['conversation_id'], viewer) for r in attached):
             allowed_att.add(aid)
     out = []

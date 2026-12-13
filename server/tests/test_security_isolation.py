@@ -145,9 +145,11 @@ class SecurityIsolationTests(ServerCase):
     msg_beta_secret_chat = self.api(worker_b, 'POST', f'conversations/{cid_beta}/messages', {
       'body': 'Private worker beta note',
     })['message']
-    # Warm cached thumbnails as authorized users before verifying unauthorized denials.
+    # Warm cached thumbnails and viewer WebPs as authorized users before verifying unauthorized denials.
     self.assertEqual(self._fetch_raw(alpha, f"/api/v1/attachments/{att_alpha['id']}?thumb=1")[0], 200)
+    self.assertEqual(self._fetch_raw(alpha, f"/api/v1/attachments/{att_alpha['id']}?view=1")[0], 200)
     self.assertEqual(self._fetch_raw(beta, f"/api/v1/attachments/{att_beta['id']}?thumb=1")[0], 200)
+    self.assertEqual(self._fetch_raw(beta, f"/api/v1/attachments/{att_beta['id']}?view=1")[0], 200)
 
     # Pin & inline comment thread in Task Beta.
     self.api(owner, 'POST', f'conversations/{cid_beta}/pins', {'message_id': msg_beta['id']})
@@ -198,6 +200,7 @@ class SecurityIsolationTests(ServerCase):
       f'/api/v1/conversations/{cid_alpha}/messages',
       f"/api/v1/attachments/{att_alpha['id']}",
       f"/api/v1/attachments/{att_alpha['id']}?thumb=1",
+      f"/api/v1/attachments/{att_alpha['id']}?view=1",
       f'/api/v1/avatars/{alpha_av}',
       f"/api/v1/tasks/{task_alpha['id']}/history",
       f"/api/v1/tasks/{task_alpha['id']}/timeline",
@@ -212,6 +215,7 @@ class SecurityIsolationTests(ServerCase):
     self.assertEqual(revoked_g.call('GET', '/api/v1/projects')[0], 401)
     self.assertEqual(self._fetch_raw(revoked_g, f'/api/v1/avatars/{alpha_av}')[0], 401)
     self.assertEqual(self._fetch_raw(revoked_g, f"/api/v1/attachments/{att_alpha['id']}?thumb=1")[0], 401)
+    self.assertEqual(self._fetch_raw(revoked_g, f"/api/v1/attachments/{att_alpha['id']}?view=1")[0], 401)
 
     # 3. Cross-guest isolation (alpha vs beta vs gamma).
     alpha_boot = self.api(alpha, 'GET', 'bootstrap')
@@ -229,15 +233,19 @@ class SecurityIsolationTests(ServerCase):
       (beta, cid_alpha, att_alpha['id'], alpha_av, task_alpha['id'], None),
       (gamma, cid_alpha, att_alpha['id'], alpha_av, task_alpha['id'], beta_thread['id']),
     ):
-      self.assertEqual(client.call('GET', f'/api/v1/conversations/{blocked_cid}/messages')[0], 403)
+      # D34 conceals conversation existence from Guests on both read surfaces.
+      for suffix in ('messages', 'pins'):
+        status, error = client.call('GET', f'/api/v1/conversations/{blocked_cid}/{suffix}')
+        self.assertEqual((status, error['error']), (404, 'not_found'))
+        self.assertEqual((status, error), client.call('GET', f'/api/v1/conversations/99999999/{suffix}'))
       self.assertEqual(self._fetch_raw(client, f'/api/v1/attachments/{blocked_att}')[0], 403)
       self.assertEqual(self._fetch_raw(client, f'/api/v1/attachments/{blocked_att}?thumb=1')[0], 403)
+      self.assertEqual(self._fetch_raw(client, f'/api/v1/attachments/{blocked_att}?view=1')[0], 403)
       self.assertEqual(self._fetch_raw(client, f'/api/v1/avatars/{blocked_av}')[0], 404)
       self.assertEqual(client.call('GET', f'/api/v1/tasks/{blocked_task}/history')[0], 404)
       self.assertEqual(client.call('GET', f'/api/v1/tasks/{blocked_task}/timeline')[0], 404)
       if blocked_thread is not None:
         self.assertEqual(client.call('GET', f'/api/v1/comments/{blocked_thread}')[0], 403)
-      self.assertEqual(client.call('GET', f'/api/v1/conversations/{blocked_cid}/pins')[0], 403)
     self.assertEqual(self._fetch_raw(beta, f'/api/v1/avatars/{revoked_av}')[0], 404)
     self.assertEqual(self._fetch_raw(gamma, f'/api/v1/avatars/{revoked_av}')[0], 404)
     self.assertEqual(self._fetch_raw(gamma, f'/api/v1/avatars/{worker_av}')[0], 404)

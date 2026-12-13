@@ -15,7 +15,7 @@ import socket
 import ssl
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from .attachments import FILE_TYPES, file_upload, thumbnail_filename
+from .attachments import FILE_TYPES, _SHA256_RE, file_upload, thumbnail_filename
 from .accounts import COOKIE_NAME
 from .config import is_loopback
 from .events import ApiError
@@ -25,7 +25,8 @@ from .ci import MAX_BODY_BYTES as CI_MAX_BODY_BYTES
 from .security import token_hash
 from .guest_stream import GuestStream
 from . import guest_redact
-from .guests import guest_person
+from .guest_views import guest_comment_thread, guest_message, guest_pin
+from .guest_tokens import guest_api_error, guest_identity, invalid_guest_token
 from .progress import strip_owner_bullet_fields
 from .registry import AVATAR_HASHED_RE, ROLE_TIERS, can_read_all
 from .snapshots import CompactSnapshot, json_bytes
@@ -76,63 +77,11 @@ def _parse_sse_cursor(raw_last, oldest, latest, *, enforce_cap=False):
   return last, reset_reason
 
 
-@guest_redact.guest_fragment
-def guest_comment_thread(thread):
-  if thread is None:
-    return None
-  fields = ('id', 'conversation_id', 'parent_message_id', 'quote_text', 'anchor_kind',
-            'dismissed_at', 'created_at', 'updated_at', 'message_count', 'latest_message_id',
-            'latest_body', 'latest_created_at')
-  data = {k: thread[k] for k in fields if k in thread}
-  for person_key in ('created_by', 'default_target', 'dismissed_by', 'latest_sender'):
-    if person_key in thread:
-      p = thread[person_key]
-      data[person_key] = guest_person(p) if p is not None else None
-  return data
-
-
-@guest_redact.guest_fragment
-def guest_message(message):
-  # Delivery diagnostics and progress can contain operational details.
-  fields = ('id', 'conversation_id', 'body', 'created_at', 'reply_to', 'attachments', 'mentions', 'reactions')
-  data = {**{k: message[k] for k in fields}, 'sender': guest_person(message['sender'])}
-  if 'comment_thread_id' in message:
-    data['comment_thread_id'] = message['comment_thread_id']
-  if 'comment_thread' in message:
-    data['comment_thread'] = message['comment_thread']
-  if 'comment_threads' in message:
-    data['comment_threads'] = [guest_comment_thread(t) for t in message['comment_threads']]
-  for field in ('question_states', 'closed_card_indices'):
-    if field in message:
-      data[field] = message[field]
-  if 'question_replies' in message:
-    data['question_replies'] = {
-      index: {**{k: reply[k] for k in ('id', 'reply_to', 'body')}, 'sender': guest_person(reply['sender'])}
-      for index, reply in message['question_replies'].items()}
-  return data
-
-
-@guest_redact.guest_fragment
-def guest_pin(pin):
-  msg = pin.get('message') or {}
-  return {
-    'conversation_id': pin['conversation_id'],
-    'message_id': pin['message_id'],
-    'pinned_at': pin['pinned_at'],
-    'pinned_by': guest_person(pin['pinned_by']),
-    'message': {
-      'id': msg['id'],
-      'conversation_id': msg['conversation_id'],
-      'created_at': msg['created_at'],
-      'excerpt': msg['excerpt'],
-      'sender': guest_person(msg['sender']),
-    },
-  }
-
-
 def personal_layer_audience(ev, principal):
   kind = ev.get('type')
   payload = ev.get('payload') or {}
+  if kind in ('skill', 'skill_read'):
+    return bool(principal and principal['kind'] == 'owner')
   if kind == 'memory' and payload.get('scope') == 'agent':
     if not principal:
       return False
@@ -387,6 +336,27 @@ def h_guest_cancel_invite(ctx, invite_id):
 @route('PATCH', r'/api/v1/admin/guests/(\d+)', ADMIN_API)
 def h_guest_assignments(ctx, guest_id):
   return ctx.app.change_guest_assignments(int(guest_id), ctx.body())
+
+
+@route('POST', r'/api/v1/admin/guests/(\d+)/token/(rotate|revoke)', ADMIN)
+def h_manage_guest_token(ctx, guest_id, action):
+  if ctx.h.headers.get('Authorization'):
+    raise ApiError(403, 'admin_only', 'administrator session required')
+  ctx.body()
+  ctx.response_status = 201 if action == 'rotate' else 200
+  return ctx.app.guest_token_control(ctx.principal, int(guest_id), action)
+
+
+@route('GET', r'/api/v1/me/guest-token', BROWSER)
+@route('PATCH', r'/api/v1/me/guest-token', BROWSER)
+@route('POST', r'/api/v1/me/guest-token/rotate', BROWSER)
+def h_guest_token(ctx):
+  if not ctx.is_guest or ctx.h.headers.get('Authorization'):
+    raise ApiError(403, 'forbidden', 'Guest browser session required')
+  action = {'GET': 'get', 'PATCH': 'toggle', 'POST': 'rotate'}[ctx.h.command]
+  ctx.response_status = 201 if action == 'rotate' else 200
+  return ctx.app.guest_token_control(ctx.principal, ctx.principal['id'], action,
+                                     ctx.body() if action != 'get' else None)
 
 
 @route('POST', r'/api/v1/admin/guests/(\d+)/reset', ADMIN_API)
@@ -1144,7 +1114,7 @@ def conversation_list(ctx):
 
 def _conv_archive_group(conv):
   kind = conv.get('kind')
-  if kind in ('owner_agent', 'human_dm'):
+  if kind in ('owner_agent', 'human_dm', 'agent_guest'):
     return 'dm'
   if kind == 'agent_agent':
     return 'team'
@@ -1230,8 +1200,11 @@ def conversation_window(ctx, cid, **page):
 @route('GET', r'/api/v1/conversations/(\d+)/messages', SHARED)
 def h_conv_msgs(ctx, cid):
   q = ctx.query()
+  limit = _int(q.get('limit')) or 200
+  if ctx.guest_api:
+    limit = min(limit, 50)
   out = conversation_window(ctx, int(cid), after=_int(q.get('after')) or 0, before=_int(q.get('before')),
-                            around=_int(q.get('around')), limit=_int(q.get('limit')) or 200)
+                            around=_int(q.get('around')), limit=limit)
   if not ctx.is_guest:
     out['last_event_id'] = ctx.app.events.latest_id()
   return out
@@ -1310,6 +1283,50 @@ def h_hook_dismiss(ctx, mid):
   return ctx.app.dismiss_policy_wait(ctx.principal, int(mid))
 
 
+def _skill_query(ctx):
+  q = ctx.query()
+  for key in ('id', 'project_id', 'agent_id'):
+    if key in q:
+      q[key] = _int(q[key])
+  if 'include_body' in q:
+    if q['include_body'] not in ('0', '1'):
+      raise ApiError(422, 'bad_skill', 'include_body must be 0 or 1')
+    q['include_body'] = q['include_body'] == '1'
+  return q
+
+
+@route('GET', r'/api/v1/skills', EITHER)
+def h_skill_list(ctx):
+  return ctx.app.skill_list(ctx.principal, ctx.is_admin, _skill_query(ctx))
+
+
+@route('GET', r'/api/v1/skills/lookup', EITHER)
+def h_skill_lookup(ctx):
+  return ctx.app.skill_get(ctx.principal, ctx.is_admin, lookup=_skill_query(ctx))
+
+
+@route('GET', r'/api/v1/skills/(\d+)', EITHER)
+def h_skill_get(ctx, skill_id):
+  return ctx.app.skill_get(ctx.principal, ctx.is_admin, _int(skill_id))
+
+
+@route('POST', r'/api/v1/skills', EITHER)
+def h_skill_add(ctx):
+  return ctx.app.skill_add(ctx.principal, ctx.is_admin, ctx.body(object_status=422))
+
+
+@route('PATCH', r'/api/v1/skills/(\d+)', EITHER)
+@route('POST', r'/api/v1/skills/(\d+)/(archive|restore|approve|reject)', EITHER)
+def h_skill_change(ctx, skill_id, action='edit'):
+  return ctx.app.skill_change(ctx.principal, ctx.is_admin, _int(skill_id), action, ctx.body(object_status=422))
+
+
+@route('DELETE', r'/api/v1/skills/(\d+)', EITHER)
+def h_skill_remove(ctx, skill_id):
+  return ctx.app.skill_change(ctx.principal, ctx.is_admin, _int(skill_id), 'delete',
+                              {'expected_version': _int(ctx.query().get('expected_version'))})
+
+
 @route('GET', r'/api/v1/memory', EITHER)
 def h_memory_list(ctx):
   q = ctx.query()
@@ -1325,6 +1342,13 @@ def h_memory_citations(ctx):
 @route('GET', r'/api/v1/memory/snapshot', EITHER)
 def h_memory_snapshot(ctx):
   return ctx.app.memory_snapshot(ctx.principal, ctx.is_admin)
+
+
+@route('POST', r'/api/v1/memory/delta', SHARED)
+def h_memory_delta(ctx):
+  if ctx.is_guest:
+    raise ApiError(403, 'memory_forbidden', 'memory is unavailable to guests')
+  return ctx.app.memory_delta(ctx.principal, ctx.body(1024 * 1024, object_status=422))
 
 
 @route('POST', r'/api/v1/memory/read', AGENT)
@@ -1426,24 +1450,57 @@ def h_image(ctx, aid):
   q = ctx.query()
   metadata_only = q.get('metadata') == '1'
   want_thumb = q.get('thumb') == '1' and not metadata_only
+  want_view = q.get('view') == '1' and not metadata_only and not want_thumb
+  inm = None if ctx.is_guest else ctx.h.headers.get('If-None-Match')
+  raw = None
   if want_thumb:
-    row, raw, is_thumb = ctx.app.read_attachment_thumbnail(ctx.principal, int(aid), include_all=ctx.can_read_all)
+    row, raw, is_webp = ctx.app.read_attachment_thumbnail(ctx.principal, int(aid), include_all=ctx.can_read_all)
+  elif want_view:
+    row, raw, is_webp = ctx.app.read_attachment_viewer(ctx.principal, int(aid), include_all=ctx.can_read_all)
+  elif not metadata_only and inm:
+    row, _ = ctx.app.read_attachment(ctx.principal, int(aid), include_all=ctx.can_read_all, metadata_only=True)
+    is_webp = False
   else:
     row, raw = ctx.app.read_attachment(ctx.principal, int(aid), include_all=ctx.can_read_all,
                                        metadata_only=metadata_only)
-    is_thumb = False
+    is_webp = False
   if metadata_only:
     return {'available': True}
-  name = thumbnail_filename(row['filename']) if is_thumb else row['filename']
-  mime = 'image/webp' if is_thumb else row['mime_type']
+  name = thumbnail_filename(row['filename']) if is_webp else row['filename']
+  mime = 'image/webp' if is_webp else row['mime_type']
   if ctx.is_guest:
     name = guest_redact.for_viewer(ctx.app.db, ctx.principal).text(name)
   fallback = name.encode('ascii', 'replace').decode('ascii')
   disposition = f'inline; filename="{fallback}"; filename*=UTF-8\'\'{quote(name)}'
-  if not is_thumb and row['mime_type'] in FILE_TYPES.values():
+  if not is_webp and row['mime_type'] in FILE_TYPES.values():
     disposition = "attachment; filename*=UTF-8''" + quote(name, safe='')
-  ctx.h._headers(200, mime, len(raw), {'Content-Disposition': disposition, 'Vary': 'Cookie, Authorization'},
-                 cache='private, no-store' if ctx.is_guest else 'private, max-age=86400')
+  if want_thumb:
+    variant = 'thumb-webp' if is_webp else 'thumb-fallback'
+  elif want_view:
+    variant = 'view-webp' if is_webp else 'view-fallback'
+  else:
+    variant = 'orig'
+  if ctx.is_guest:
+    cache = 'private, no-store'
+  elif variant in ('orig', 'thumb-webp', 'view-webp'):
+    cache = 'private, max-age=31536000, immutable'
+  else:
+    cache = 'private, max-age=3600'
+  extra = {'Content-Disposition': disposition, 'Vary': 'Cookie, Authorization'}
+  if not ctx.is_guest:
+    digest = row['sha256'] or ''
+    if _SHA256_RE.fullmatch(digest):
+      etag = f'"{digest}-{variant}"'
+      extra['ETag'] = etag
+      if etag_matches(inm, etag):
+        ctx.h._headers(304, mime, None, extra, cache=cache)
+        return
+  if raw is None:
+    try:
+      raw = (ctx.app.settings.attachments_path / row['storage_relpath']).read_bytes()
+    except FileNotFoundError:
+      raise ApiError(410, 'attachment_gone', 'No longer available') from None
+  ctx.h._headers(200, mime, len(raw), extra, cache=cache)
   ctx.h.wfile.write(raw)
 
 
@@ -1460,6 +1517,8 @@ def h_send(ctx):
 @route('POST', r'/api/v1/conversations/(\d+)/messages', SHARED)
 def h_conv_send(ctx, cid):
   b = ctx.body()
+  if ctx.guest_api:
+    return ctx.app.guest_post(ctx.principal, int(cid), b, 'guest_api')
   return ctx.app.send(ctx.principal, None, b.get('body'), mode=b.get('mode'),
                       awaiting_owner=b.get('awaiting_owner', False), hook_fallback=b.get('hook_fallback', False),
                       client_msg_id=b.get('client_msg_id'), attachment_ids=b.get('attachment_ids'),
@@ -1555,6 +1614,8 @@ def h_checkin(ctx):
 @route('GET', r'/api/v1/me', AGENT)
 def h_agent_me(ctx):
   p = ctx.principal
+  if ctx.guest_api:
+    return guest_identity(p)
   pool_row = ctx.app.db.one(
     'SELECT id, reporter_principal_id, account_key, usage FROM pools WHERE id=?',
     (p['pool_id'],),
@@ -1717,6 +1778,8 @@ class Ctx:
     self.user = None
     self.principal = None
     self.is_admin = False
+    self.guest_api = False
+    self.response_status = 200
     self._body = None
     self._body_read = False
     self.cookie_out = None
@@ -1837,11 +1900,16 @@ class Ctx:
 
   @property
   def is_guest(self):
-    return self.user is not None and self.user['role'] == 'guest'
+    return self.principal is not None and self.principal['kind'] == 'guest'
 
   @property
   def can_read_all(self):
-    return can_read_all(self.principal, self.is_admin)
+    return not self.is_guest and can_read_all(self.principal, self.is_admin)
+
+
+# Match resolved handlers (including HTTP method), never just a URL prefix.
+GUEST_API = frozenset((h_agent_me, h_convs, h_conv_get, h_conv_msgs, h_conv_pins_list, h_msg_search,
+                       h_msg_loc, h_task_timeline, h_image, h_attachment_limits, h_read, h_conv_send))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2065,7 +2133,7 @@ class Handler(BaseHTTPRequestHandler):
       ctx.check_origin()
     auth = self.headers.get('Authorization') or ''
     token = auth[7:].strip() if auth[:7].lower() == 'bearer ' else ''
-    principal = ctx.app.principal_for_token(token, allow_mcp=True) if token else None
+    principal = ctx.principal if ctx.guest_api else ctx.app.principal_for_token(token, allow_mcp=True) if token else None
     if not principal:
       www = ctx.app.mcp_www_authenticate(
         error='invalid_token' if token else None,
@@ -2086,11 +2154,16 @@ class Handler(BaseHTTPRequestHandler):
       return self._json(400, {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32600, 'message': 'Invalid Request'}})
     raw_id = req.get('id')
     safe_id = raw_id if (raw_id is None or (type(raw_id) in (str, int))) else None
+    if ctx.guest_api:
+      safe_id = guest_redact.GuestRedactor(ctx.app.db).project(safe_id)
+      if 'id' in req:
+        req['id'] = safe_id
     if req.get('jsonrpc') != '2.0' or not isinstance(req.get('method'), str) or not req['method']:
       return self._json(400, {'jsonrpc': '2.0', 'id': safe_id, 'error': {'code': -32600, 'message': 'Invalid Request'}})
     if 'id' in req and raw_id is not None and type(raw_id) not in (str, int):
       return self._json(400, {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32600, 'message': 'Invalid Request'}})
-    ctx.app.touch_mcp_presence(principal['id'])
+    if not ctx.guest_api:
+      ctx.app.touch_mcp_presence(principal['id'])
     if 'id' not in req:
       # JSON-RPC 2.0 notifications return 202 with empty body and no Mcp-Session-Id.
       self._headers(202, 'application/json; charset=utf-8', 0)
@@ -2101,6 +2174,22 @@ class Handler(BaseHTTPRequestHandler):
   def _dispatch(self, method):
     self._ctx = None
     path = urlsplit(self.path).path
+    # Do not fall through to public routes, SSE, or a more privileged ambient cookie.
+    ctx = Ctx(self)
+    self._ctx = ctx
+    guest_auth = [a.split(None, 1)[1].strip() for a in self.headers.get_all('Authorization', [])
+                  if re.match(r'(?i)^bearer\s+lyg_', a)]
+    if guest_auth:
+      ctx.guest_api = True
+      allowed = ((path == '/mcp' and method == 'POST') or
+                 any(m == method and fn in GUEST_API and rx.match(path) for m, rx, auth, fn in ROUTES))
+      try:
+        ctx.principal = ctx.app.guest_bearer(guest_auth[0], ctx.client_ip(),
+                                             allowed=allowed and len(self.headers.get_all('Authorization')) == 1)
+        if path != '/mcp' and (method == 'GET' or path.endswith('/read')):
+          ctx.app.charge_guest_read(ctx.principal)
+      except ApiError as exc:
+        return self._json(exc.status, exc.body())
     if method in ('GET', 'HEAD') and path in ('/', '/index.html', '/guest'):
       return self._static('index.html', head_only=(method == 'HEAD'))
     if method in ('GET', 'HEAD') and path.startswith('/static/'):
@@ -2115,8 +2204,6 @@ class Handler(BaseHTTPRequestHandler):
       return
     if method == 'GET' and path == '/api/v1/events':
       return self._sse()
-    ctx = Ctx(self)
-    self._ctx = ctx
     try:
       if path == '/mcp':
         return self._mcp(ctx)
@@ -2126,32 +2213,47 @@ class Handler(BaseHTTPRequestHandler):
         hit = rx.match(path)
         if not hit:
           continue
-        if auth != PUBLIC:
+        if ctx.guest_api:
+          if fn not in GUEST_API:
+            raise invalid_guest_token()
+        elif auth != PUBLIC:
           passive = method == 'GET' and ctx.query().get('passive') == '1'
           ctx.authenticate(auth, method, touch=not passive)
         # Keep the grant check and the JSON read in one snapshot. Image reads lock inside read_attachment.
         guard = ctx.app.db.lock if ctx.is_guest and method == 'GET' and fn not in (h_image, h_avatar) else nullcontext()
         guest = ctx.is_guest or fn in (h_guest_login, h_guest_signup, h_guest_reset)
         with guard, guest_redact.projection(ctx.app.db) if guest else nullcontext() as mask:
+          if ctx.guest_api and method == 'GET' and fn is not h_image:
+            ceiling = ctx.app.guest_ceiling_now(ctx.app.db.conn, ctx.principal)
+            ctx.principal = dict(ctx.principal, ceiling=ceiling)
           out = fn(ctx, *hit.groups())
           if ctx.is_guest and isinstance(out, dict) and 'message' in out:
             out['message'] = guest_message(out['message'])
           # Final copy after shaping, including compact snapshots, write echoes and nested card replies.
           if mask is not None:
+            # Only the browser management response may disclose a freshly issued credential.
+            issued = out.pop('token', None) if fn is h_guest_token else None
             out = mask.project(out)
+            if issued:
+              out['token'] = issued
         if out is not None:
           if ctx.revalidate and not ctx.is_guest:
             self._revalidated_json(out, ctx.cookie_out)
           else:
-            self._json(200, out, ctx.cookie_out)
+            self._json(ctx.response_status, out, ctx.cookie_out)
         return
       known = any(rx.match(path) for _m, rx, _a, _f in ROUTES)
       return self._json(405 if known else 404, {'error': 'method_not_allowed' if known else 'not_found'})
     except JsonRpcError as exc:
-      return self._json(exc.http_status, exc.payload(), ctx.cookie_out, extra=exc.headers)
+      payload = exc.payload()
+      if ctx.is_guest:
+        payload = guest_redact.GuestRedactor(ctx.app.db).project(payload)
+      return self._json(exc.http_status, payload, ctx.cookie_out, extra=exc.headers)
     except OAuthError as exc:
       return self._json(exc.status, exc.body(), ctx.cookie_out, extra=exc.headers)
     except ApiError as exc:
+      if ctx.guest_api or (ctx.is_guest and exc.code in ('not_member', 'no_message', 'no_conversation')):
+        exc = guest_api_error(exc)
       error = exc.body()
       if ctx.is_guest:
         error = guest_redact.GuestRedactor(ctx.app.db).project(error)

@@ -157,6 +157,8 @@ function syncSenateNotebooks() {
     SENATE_NB.charterDirty.delete('senator');
     chNb.refresh();
   }
+  if (orgNb && orgNb.getLayer && orgNb.getLayer() === 'skills' && orgNb.skills) orgNb.skills.activate();
+  if (chNb && chNb.getLayer && chNb.getLayer() === 'skills' && chNb.skills) chNb.skills.activate();
 }
 
 function finishCharterJump() {

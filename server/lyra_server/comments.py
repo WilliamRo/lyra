@@ -3,7 +3,8 @@
 from .db import loads
 from .events import ApiError
 from .guest_redact import reject_secrets
-from .guests import human_dm_peer_status
+from .guest_tokens import guest_not_found
+from .guests import guest_one_way, human_dm_peer_status
 from .messaging import _extract_mentions
 
 MAX_QUOTE_CHARS = 500
@@ -68,6 +69,12 @@ class CommentsMixin:
   def _require_comment_conv(self, c, actor, conv, *, write=False, include_all=False):
     if conv is None:
       raise ApiError(404, 'no_conversation', 'unknown conversation')
+    if conv['kind'] == 'agent_guest':
+      if not self._can_chat(c, conv['id'], actor) and actor['kind'] != 'owner':
+        raise guest_not_found()
+      if actor['kind'] == 'guest':
+        raise guest_one_way()
+      raise ApiError(403, 'read_only', 'comments unavailable in this chat')
     if not write:
       if conv['kind'] == 'human_dm':
         if actor['kind'] not in ('owner', 'guest') or not self._is_member(c, conv['id'], actor['id']):

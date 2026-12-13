@@ -16,7 +16,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 40
+SCHEMA_VERSION = 42
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
   'ON pools(provider, account_key) WHERE account_key IS NOT NULL'
@@ -770,6 +770,12 @@ COMMIT;""")
       if v == 39:
         self._migrate_v40()
         v = 40
+      if v == 40:
+        self._migrate_v41()
+        v = 41
+      if v == 41:
+        self._migrate_v42()
+        v = 42
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -882,6 +888,22 @@ COMMIT;""")
     steps.append(ddl)
     steps.append("UPDATE meta SET value='38' WHERE key='schema_version'; COMMIT;")
     self.conn.executescript(''.join(steps))
+
+  def _migrate_v42(self):
+    ddl = _schema_sql().split('-- Skills v42 begin', 1)[1].split('-- Skills v42 end', 1)[0]
+    self.conn.executescript('BEGIN IMMEDIATE;' + ddl + "UPDATE meta SET value='42' WHERE key='schema_version'; COMMIT;")
+
+  def _migrate_v41(self):
+    schema = _schema_sql()
+    ddl = schema.split('-- Guest API v41 begin', 1)[1].split('-- Guest API v41 end', 1)[0]
+    if 'source' not in {r[1] for r in self.conn.execute('PRAGMA table_info(messages)')}:
+      ddl += ("ALTER TABLE messages ADD COLUMN source TEXT NOT NULL DEFAULT 'human' "
+              "CHECK (source IN ('human','guest_api','guest_mcp'));")
+    self.conn.executescript('BEGIN IMMEDIATE;' + ddl + """
+      INSERT OR IGNORE INTO guest_tokens(principal_id, updated_at)
+        SELECT id, CAST(strftime('%s','now') AS REAL) FROM principals WHERE kind='guest';
+      UPDATE meta SET value='41' WHERE key='schema_version';
+      COMMIT;""")
 
   def _migrate_v40(self):
     """Keep v39 ledger rows in place. Rebuild only the bill table to allow NULL USD and token fields."""

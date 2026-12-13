@@ -135,7 +135,7 @@ def _validate_diary_refs(c, who, task_id, message_id, *, allow_read_all=True):
       'JOIN conversations cv ON cv.id=m.conversation_id WHERE m.id=?',
       (message_id,),
     ).fetchone()
-    visible = msg and msg['kind'] != 'human_dm' and (
+    visible = msg and msg['kind'] not in ('human_dm', 'agent_guest') and (
       c.execute('SELECT 1 FROM conversation_members WHERE conversation_id=? AND principal_id=?',
                 (msg['conv_id'], who['id'])).fetchone() is not None
       or (allow_read_all and is_senator(who))
@@ -191,7 +191,7 @@ class DiaryMixin:
         f'JOIN conversations cv ON cv.id=m.conversation_id WHERE m.id IN ({marks})',
         msg_ids,
       ):
-        if restrict and (m['kind'] == 'human_dm' or not self._can_chat(c, m['conversation_id'], viewer)):
+        if restrict and (m['kind'] in ('human_dm', 'agent_guest') or not self._can_chat(c, m['conversation_id'], viewer)):
           continue
         msgs_by_id[m['id']] = m['conversation_id']
     out = []

@@ -820,6 +820,9 @@ class McpMixin:
 
     Returns (http_status, extra_headers, response_dict).
     """
+    if principal['kind'] == 'guest':
+      from .guest_mcp import handle_guest_rpc
+      return handle_guest_rpc(self, principal, req, MCP_PROTOCOL_VERSION)
     rpc_id = req['id']
     method = req['method']
     params = req.get('params')
@@ -1049,6 +1052,27 @@ class McpMixin:
       else:
         self._mcp_waiters_by_seat[pid] = cur - 1
       self._mcp_waiters_total = max(0, self._mcp_waiters_total - 1)
+
+  def _mcp_memory_hint(self, principal):
+    """Check live admission and the receipt after any long poll. Never include memory content."""
+    if principal['kind'] != 'agent':
+      return {}
+    row = self.db.one(
+      'SELECT n.revision,r.revision AS read_revision,'
+      's.revision != COALESCE(sr.revision,0) AS skills_behind FROM principals p '
+      'JOIN memory_notebooks n ON n.notebook_id=0 '
+      'LEFT JOIN memory_reads r ON r.principal_id=p.id AND r.notebook_id=0 '
+      "JOIN skill_revisions s ON s.bucket='org' "
+      'LEFT JOIN skill_reads sr ON sr.principal_id=p.id AND sr.bucket=s.bucket '
+      "WHERE p.id=? AND p.kind='agent' AND p.status='admitted'",
+      (principal['id'],))
+    if not row or (row['read_revision'] == row['revision'] and not row['skills_behind']):
+      return {}
+    hint = {'org_revision': row['revision'], 'org_read_revision': row['read_revision'],
+            'behind': row['read_revision'] != row['revision']}
+    if row['skills_behind']:
+      hint['skills_behind'] = True
+    return {'memory_sync_hint': hint}
 
   def _mcp_call_tool(self, principal, name, args):
     return call_mcp_tool(self, principal, name, args)

@@ -15,12 +15,12 @@
     return el;
   }
   function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
-  function until(fn, ms) {
+  function until(fn, ms, msg) {
     var t0 = Date.now();
     return new Promise(function (resolve, reject) {
       (function poll() {
         if (fn()) return resolve();
-        if (Date.now() - t0 > (ms || 3000)) return reject(new Error('timed out'));
+        if (Date.now() - t0 > (ms || 3000)) return reject(new Error(msg ? 'timed out: ' + msg : 'timed out'));
         setTimeout(poll, 20);
       })();
     });
@@ -324,7 +324,7 @@
     var d = document.getElementById('imgpop-dialog');
     d.querySelector('.lyra-imgpop-close').click();
     return wait(20).then(function () {
-      assert.eq(I.isOpen(), false);
+      assert.eq(I.isOpen(), false, 'viewer closed after close click');
       assert.eq(I.state().zoom, 1);
       assert.eq(document.activeElement, thumb, 'focus restored to the thumbnail');
       thumb.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
@@ -335,6 +335,228 @@
     }).then(function () {
       assert.eq(I.isOpen(), false, 'backdrop click closes');
     });
+  });
+
+  test('dom imgpop: single image hides gallery controls; gallery navigates, zooms, swipes, previews and preloads', function () {
+    var d = document.getElementById('imgpop-dialog');
+    assert.ok(d.querySelector('.lyra-imgpop-nav.is-prev').hidden, 'single image hides prev');
+    assert.ok(d.querySelector('.lyra-imgpop-nav.is-next').hidden, 'single image hides next');
+    assert.ok(d.querySelector('.lyra-imgpop-pos').hidden, 'single image hides counter');
+
+    var el = stage();
+    var strip = document.createElement('div');
+    strip.className = 'image-strip';
+    var base = testImage(1600, 800);
+    var thumbBase = testImage(120, 72);
+    var bust = Date.now() + '-' + Math.floor(Math.random() * 1e6);
+    var srcs = [base + '?g=1', base + '?g=2', base + '?g=3'];
+    var thumbs = srcs.map(function (s, idx) {
+      var a = document.createElement('a');
+      a.href = s;
+      var im = document.createElement('img');
+      im.src = thumbBase;
+      im.dataset.fullSrc = s;
+      im.alt = 'Slide ' + (idx + 1);
+      im.width = 120;
+      im.height = 72;
+      a.appendChild(im);
+      strip.appendChild(a);
+      return im;
+    });
+    el.appendChild(strip);
+    I.bind(el);
+
+    var preloadedUrls = [];
+    var OrigImage = window.Image;
+    window.Image = function () {
+      var im = new OrigImage();
+      var desc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+      Object.defineProperty(im, 'src', {
+        get: function () { return desc.get.call(this); },
+        set: function (v) { preloadedUrls.push(String(v)); return desc.set.call(this, v); },
+        configurable: true,
+      });
+      return im;
+    };
+
+    var gal = I.collectGallery(thumbs[1]);
+    assert.eq(gal.items.length, 3, 'collects 3 sibling thumbs');
+    assert.eq(gal.index, 1, 'starts at clicked middle thumb');
+
+    return Promise.all(thumbs.map(function (im) {
+      return im.complete ? Promise.resolve() : new Promise(function (r) { im.addEventListener('load', r, { once: true }); im.addEventListener('error', r, { once: true }); });
+    })).then(function () {
+      thumbs[0].click();
+      return until(function () { return I.isOpen() && I.state().baseW > 0; }, 8000, 'open 1');
+    }).then(function () {
+      var prev = d.querySelector('.lyra-imgpop-nav.is-prev');
+      var next = d.querySelector('.lyra-imgpop-nav.is-next');
+      var pos = d.querySelector('.lyra-imgpop-pos');
+      var openLink = d.querySelector('.lyra-imgpop-bar a.lyra-imgpop-btn');
+      assert.eq(prev.hidden, false, 'multi prev button visible');
+      assert.eq(next.hidden, false, 'multi next button visible');
+      assert.eq(pos.hidden, false, 'multi counter visible');
+      assert.eq(pos.textContent, '1 / 3');
+      assert.eq(prev.disabled, true, 'prev disabled at boundary 0');
+      assert.eq(next.disabled, false, 'next enabled at index 0');
+      assert.ok(openLink.getAttribute('href').indexOf('?g=1') >= 0);
+      assert.ok(preloadedUrls.some(function (u) { return u.indexOf('?g=2') >= 0; }), 'adjacent image 2 preloaded');
+
+      // At boundary 0, pressing a / ArrowLeft is a silent no-op (no wrap).
+      d.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true }));
+      assert.eq(I.galleryState().index, 0);
+      d.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      assert.eq(I.galleryState().index, 0);
+
+      // Next button steps 0 -> 1.
+      next.click();
+      return until(function () { return I.galleryState().index === 1 && I.state().baseW > 0; }, 8000, 'step 1');
+    }).then(function () {
+      assert.eq(d.querySelector('.lyra-imgpop-pos').textContent, '2 / 3');
+      assert.eq(d.querySelector('.lyra-imgpop-nav.is-prev').disabled, false, 'prev enabled at index 1');
+      assert.eq(d.querySelector('.lyra-imgpop-img').alt, 'Slide 2');
+      assert.ok(preloadedUrls.some(function (u) { return u.indexOf('?g=3') >= 0; }), 'adjacent image 3 preloaded');
+
+      // Keyboard 'd' steps 1 -> 2, and ArrowRight at last index is a silent no-op.
+      d.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', bubbles: true, cancelable: true }));
+      return until(function () { return I.galleryState().index === 2 && I.state().baseW > 0; }, 8000, 'step 2');
+    }).then(function () {
+      assert.eq(d.querySelector('.lyra-imgpop-pos').textContent, '3 / 3');
+      assert.eq(d.querySelector('.lyra-imgpop-nav.is-next').disabled, true, 'next disabled at last');
+      d.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', bubbles: true, cancelable: true }));
+      assert.eq(I.galleryState().index, 2, 'no wrap past last');
+
+      // When zoomed in, ArrowLeft pans and lowercase 'a' still steps previous (resetting zoom to 1).
+      for (var zi = 0; zi < 4; zi++) d.dispatchEvent(new KeyboardEvent('keydown', { key: '+', bubbles: true, cancelable: true }));
+      assert.ok(I.state().zoom > 2, 'zoomed in above 200% for horizontal pan');
+      var beforePan = I.state().panX;
+      d.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      assert.eq(I.galleryState().index, 2, 'ArrowLeft pans instead of stepping when zoomed');
+      assert.ok(I.state().panX > beforePan, 'ArrowLeft panned image');
+
+      d.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true }));
+      return until(function () { return I.galleryState().index === 1 && I.state().baseW > 0; }, 3000, 'key a back');
+    }).then(function () {
+      assert.eq(I.state().zoom, 1, 'lowercase a steps even while zoomed and resets zoom');
+
+      // Touch swipe left/right at 100% fit steps; zoomed swipe pans instead of stepping.
+      var vp = d.querySelector('.lyra-imgpop-viewport');
+      var c = centre(vp);
+      vp.dispatchEvent(pe('pointerdown', 41, c.x + 40, c.y, 'touch'));
+      vp.dispatchEvent(pe('pointermove', 41, c.x - 40, c.y, 'touch'));
+      vp.dispatchEvent(pe('pointerup', 41, c.x - 40, c.y, 'touch'));
+      return until(function () { return I.galleryState().index === 2 && I.state().baseW > 0; }, 3000, 'touch swipe');
+    }).then(function () {
+      // Closing restores focus to currently viewed thumbnail (slide 3).
+      d.querySelector('.lyra-imgpop-close').click();
+      return wait(20);
+    }).then(function () {
+      assert.eq(I.isOpen(), false, 'viewer closed after close click');
+      assert.eq(document.activeElement, thumbs[2], 'Esc/close returns focus to last viewed slide');
+
+      // Preview placeholder + full-res dedup (naturalWidth > 240) + loadSeq monotonic guard.
+      var imgEl = d.querySelector('.lyra-imgpop-img');
+      var prevEl = d.querySelector('.lyra-imgpop-preview');
+      I.open(base + '?slow=1&b=' + bust, {
+        items: [
+          { src: base + '?slow=1&b=' + bust, thumbSrc: thumbBase, alt: 'Slow 1' },
+          { src: base, thumbSrc: thumbBase, alt: 'Fast 2' },
+        ],
+        index: 0,
+      });
+      var seqBefore = imgEl.dataset.loadSeq;
+      assert.eq(prevEl.hidden, false, 'immediate thumbnail placeholder shown while loading');
+      d.querySelector('.lyra-imgpop-nav.is-next').click();
+      assert.ok(Number(imgEl.dataset.loadSeq) > Number(seqBefore), 'loadSeq incremented on step');
+      return until(function () { return I.galleryState().index === 1 && !d.querySelector('.lyra-imgpop-viewport').classList.contains('is-loading'); }, 8000, 'loadSeq step 1');
+    }).then(function () {
+      assert.eq(I.galleryState().index, 1, 'stale step 0 never overwrites step 1');
+      // Full-res thumb (>240px wide): reuse thumbSrc without fetching full src or preloading adjacent full URLs.
+      preloadedUrls.length = 0;
+      var fullThumb = document.createElement('img');
+      fullThumb.width = 1600;
+      fullThumb.height = 800;
+      fullThumb.src = base;
+      strip.appendChild(fullThumb);
+      return until(function () { return fullThumb.complete && fullThumb.naturalWidth > 240; }, 3000, 'fullThumb').then(function () {
+        I.open('/api/v1/attachments/999', {
+          items: [
+            { src: '/api/v1/attachments/999', thumbSrc: fullThumb.currentSrc, thumbEl: fullThumb, href: '/api/v1/attachments/999', alt: 'Full' },
+            { src: '/api/v1/attachments/1000', thumbSrc: fullThumb.currentSrc, thumbEl: fullThumb, href: '/api/v1/attachments/1000', alt: 'Next Full' },
+          ],
+          index: 0,
+        });
+        assert.eq(d.querySelector('#imgpop-dialog .lyra-imgpop-img').getAttribute('src'), fullThumb.currentSrc, 'reuses full-res thumbSrc');
+        assert.ok(d.querySelector('.lyra-imgpop-bar a.lyra-imgpop-btn').getAttribute('href').indexOf('/api/v1/attachments/999') >= 0);
+        assert.eq(preloadedUrls.length, 0, 'skips adjacent preload when next thumb is already full-res');
+      }).then(function () {
+        fullThumb.remove();
+        I.close();
+        I.openThumb(thumbs[0]);
+        return wait(30).then(function () {
+          assert.eq(I.isOpen(), true, 'quick reopen stays open past async close event');
+          assert.eq(I.galleryState().length, 3, 'quick reopen keeps 3-item gallery');
+          assert.eq(d.querySelector('.lyra-imgpop-nav.is-prev').hidden, false, 'quick reopen keeps nav visible');
+        });
+      });
+    }).finally(function () {
+      window.Image = OrigImage;
+      I.reset();
+    });
+  });
+
+  test('dom imgpop: attachment viewer fetches ?view=1 on stage and preload while Open original keeps original href', function () {
+    assert.eq(I.math.viewerSrc('/api/v1/attachments/101'), '/api/v1/attachments/101?view=1', 'member view=1');
+    assert.eq(I.math.viewerSrc('/api/v1/attachments/201?passive=1'), '/api/v1/attachments/201?view=1&passive=1', 'guest view=1&passive=1');
+    assert.eq(I.math.viewerSrc('/api/v1/attachments/101?thumb=1'), '/api/v1/attachments/101?thumb=1', 'leaves thumb=1 untouched');
+    assert.eq(I.math.viewerSrc('/api/v1/attachments/101?view=1'), '/api/v1/attachments/101?view=1', 'idempotent view=1');
+    assert.eq(I.math.viewerSrc('fixtures/imgpop-1600x800.png'), 'fixtures/imgpop-1600x800.png', 'non-attachment untouched');
+
+    var d = document.getElementById('imgpop-dialog');
+    var preloadedUrls = [];
+    var OrigImage = window.Image;
+    window.Image = function () {
+      var im = new OrigImage();
+      var desc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+      Object.defineProperty(im, 'src', {
+        get: function () { return desc.get.call(this); },
+        set: function (v) { preloadedUrls.push(String(v)); return desc.set.call(this, v); },
+        configurable: true,
+      });
+      return im;
+    };
+    try {
+      I.open('/api/v1/attachments/101', {
+        items: [
+          { src: '/api/v1/attachments/101', thumbSrc: testImage(120, 72), href: '/api/v1/attachments/101', alt: 'Member 1' },
+          { src: '/api/v1/attachments/102', thumbSrc: testImage(120, 72), href: '/api/v1/attachments/102', alt: 'Member 2' },
+        ],
+        index: 0,
+      });
+      var imgEl = d.querySelector('.lyra-imgpop-img');
+      var openBtn = d.querySelector('.lyra-imgpop-bar a.lyra-imgpop-btn');
+      assert.eq(imgEl.getAttribute('src'), '/api/v1/attachments/101?view=1', 'stage loads ?view=1');
+      assert.eq(openBtn.getAttribute('href'), '/api/v1/attachments/101', 'Open original stays bare URL');
+      d.querySelector('.lyra-imgpop-nav.is-next').disabled = false;
+      imgEl.dispatchEvent(new Event('load'));
+      assert.ok(preloadedUrls.some(function (u) { return u.indexOf('/api/v1/attachments/102?view=1') >= 0; }), 'preloads ?view=1');
+
+      preloadedUrls.length = 0;
+      I.open('/api/v1/attachments/201?passive=1', {
+        items: [
+          { src: '/api/v1/attachments/201?passive=1', thumbSrc: testImage(120, 72), href: '/api/v1/attachments/201?passive=1', alt: 'Guest 1' },
+          { src: '/api/v1/attachments/202?passive=1', thumbSrc: testImage(120, 72), href: '/api/v1/attachments/202?passive=1', alt: 'Guest 2' },
+        ],
+        index: 0,
+      });
+      assert.eq(imgEl.getAttribute('src'), '/api/v1/attachments/201?view=1&passive=1', 'guest stage uses ?view=1&passive=1');
+      assert.eq(openBtn.getAttribute('href'), '/api/v1/attachments/201?passive=1', 'guest Open original preserves ?passive=1');
+      imgEl.dispatchEvent(new Event('load'));
+      assert.ok(preloadedUrls.some(function (u) { return u.indexOf('/api/v1/attachments/202?view=1&passive=1') >= 0; }), 'guest preloads ?view=1&passive=1');
+    } finally {
+      window.Image = OrigImage;
+      I.reset();
+    }
   });
 
   // ---------------------------------------------------------------------------
@@ -2363,7 +2585,8 @@
     return nb.refresh().then(function () {
       assert.eq(host.querySelectorAll('.nb-row').length, 10, '10 items render without paging');
       assert.eq(host.querySelector('.nb-pager').hidden, true, 'pager stays hidden at <= 10 entries');
-      assert.eq(host.querySelectorAll('button').length, 1, 'read-only <= 10 keeps single header toggle button');
+      assert.eq(host.querySelectorAll('.nb-toggle, .nb-list button, .nb-pager button').length, 1, 'read-only <= 10 keeps single header toggle button');
+      assert.eq(host.querySelectorAll('.nb-layer-tab').length, 2, 'Memory | Skills switcher rendered');
       nb.setData(Object.assign({}, payload, { entries: mkEntries(15), revision: 2 }));
       var pager = host.querySelector('.nb-pager');
       assert.eq(pager.hidden, false, 'pager visible when > 10 entries');
@@ -4834,5 +5057,734 @@
       dlg.remove();
       sheet.remove();
     }
+  });
+
+  test('skills DOM: Task #219 Batch C Memory | Skills switcher, catalog-only fetch, safe Markdown, conflict reload, Escape & SSE', async function () {
+    var NB = window.LyraMemoryNotebook;
+    var SK = window.LyraSkills;
+    NB.clearAllDrafts();
+    assert.ok(NB && SK, 'LyraMemoryNotebook and LyraSkills available');
+
+    var dlg = document.createElement('dialog');
+    dlg.id = 'test-skills-dlg';
+    var host = document.createElement('div');
+    dlg.appendChild(host);
+    document.body.appendChild(dlg);
+    dlg.showModal();
+
+    var calls = [];
+    var failConflict = true;
+    var db = [
+      {
+        id: 1, scope: 'org', scope_id: null, tier: null, slug: 'release-check', title: 'Release check',
+        when_to_use: 'Before merging to main', body: '### Checklist\n- Run CI\n\n<img src=x onerror=alert(1)>',
+        status: 'active', version: 2, author_id: 1, updated_by_id: 1, created_at: 100, updated_at: 200,
+        author: { id: 1, handle: 'owner', display_name: 'Owner', kind: 'owner' },
+      },
+      {
+        id: 2, scope: 'org', scope_id: null, tier: null, slug: 'proposed-note', title: 'Draft workflow',
+        when_to_use: 'On documentation updates', body: 'Keep guides short.',
+        status: 'proposed', version: 1, author_id: 2, updated_by_id: 2, created_at: 110, updated_at: 210,
+        author: { id: 2, handle: 'claude', display_name: 'Claude', kind: 'agent' },
+      },
+    ];
+
+    function api(method, path, body) {
+      calls.push([method, path, body]);
+      if (method === 'GET' && path.indexOf('/api/v1/memory') === 0) {
+        return Promise.resolve({
+          scope: 'org', scope_id: null, tier: null, entries: [], used: 0, cap: 6000,
+          over_cap: false, can_write: true, can_curate: true, revision: 1,
+        });
+      }
+      if (method === 'GET' && path.indexOf('/api/v1/skills?') === 0) {
+        var mStatus = /[?&]status=([^&]+)/.exec(path);
+        var st = mStatus ? decodeURIComponent(mStatus[1]) : 'active';
+        var mQ = /[?&]q=([^&]+)/.exec(path);
+        var q = mQ ? decodeURIComponent(mQ[1]).toLowerCase() : '';
+        var rows = db.filter(function (s) {
+          if (s.status !== st) return false;
+          if (!q) return true;
+          return (s.slug + ' ' + s.title + ' ' + s.when_to_use).toLowerCase().indexOf(q) !== -1;
+        }).map(function (s) {
+          // Catalog list omits body.
+          return {
+            id: s.id, scope: s.scope, scope_id: s.scope_id, tier: s.tier,
+            slug: s.slug, title: s.title, when_to_use: s.when_to_use, status: s.status,
+            version: s.version, author_id: s.author_id, updated_by_id: s.updated_by_id,
+            created_at: s.created_at, updated_at: s.updated_at,
+          };
+        });
+        var used = db.filter(function (s) { return s.status === 'active'; }).length;
+        return Promise.resolve({
+          scope: 'org', scope_id: null, tier: null, can_write: true, can_curate: true,
+          revision: 5, cap: 30, used: used, skills: rows,
+        });
+      }
+      if (method === 'GET' && /\/api\/v1\/skills\/(\d+)$/.test(path)) {
+        var sid = Number(RegExp.$1);
+        var item = db.find(function (s) { return s.id === sid; });
+        return item ? Promise.resolve({ skill: Object.assign({}, item) }) : Promise.reject({ status: 404, error: 'no_skill' });
+      }
+      if (method === 'PATCH' && /\/api\/v1\/skills\/(\d+)$/.test(path)) {
+        var pid = Number(RegExp.$1);
+        var sk = db.find(function (s) { return s.id === pid; });
+        if (failConflict) {
+          failConflict = false;
+          sk.version = 3;
+          sk.body = '### Checklist\n- Server v3 update';
+          return Promise.reject({ status: 409, error: 'version_conflict', current_version: 3 });
+        }
+        Object.assign(sk, body, { version: sk.version + 1, updated_at: 300 });
+        return Promise.resolve({ skill: Object.assign({}, sk) });
+      }
+      if (method === 'POST' && /\/api\/v1\/skills\/(\d+)\/(approve|archive)$/.test(path)) {
+        var aid = Number(RegExp.$1);
+        var act = RegExp.$2;
+        var ask = db.find(function (s) { return s.id === aid; });
+        ask.status = act === 'approve' ? 'active' : 'archived';
+        ask.version += 1;
+        return Promise.resolve({ skill: Object.assign({}, ask) });
+      }
+      return Promise.resolve({});
+    }
+
+    var nb = NB.mountNotebook(host, {
+      scope: 'org', title: 'SPQR notes', mode: 'curate', viewerId: 1, viewerIsOwner: true, api: api,
+    });
+    try {
+      await nb.refresh();
+      // Switching nothing yet: zero skills GET requests happened while staying on Memory.
+      assert.eq(calls.filter(function (c) { return c[1].indexOf('/api/v1/skills') === 0; }).length, 0);
+
+      // Switch to Skills tab -> catalog list (omits body) and proposed badge count.
+      host.querySelector('.nb-layer-tab[data-layer="skills"]').click();
+      await wait(30);
+      assert.eq(host.querySelectorAll('.skill-card').length, 1, 'shows active skill only');
+      assert.eq(host.querySelector('.skill-tab-badge').textContent, '1', 'curator sees proposed count badge');
+      assert.eq(calls.filter(function (c) { return c[1].indexOf('include_body') !== -1; }).length, 0, 'never passes include_body');
+
+      // Expand card -> lazy body fetch + safe Markdown renders without <img> tag execution.
+      host.querySelector('.skill-card[data-skill-id="1"] .skill-card-head').click();
+      await wait(30);
+      var bodyEl = host.querySelector('.skill-card[data-skill-id="1"] .skill-body');
+      assert.ok(bodyEl && bodyEl.textContent.indexOf('Run CI') !== -1, 'body loaded on demand');
+      assert.eq(bodyEl.querySelectorAll('img, script').length, 0, 'XSS markup neutralized');
+
+      // Open Create form -> live draft tracking -> Escape cancels without closing enclosing dialog.
+      host.querySelector('.skill-new-btn').click();
+      var titleIn = host.querySelector('.skill-in-title');
+      titleIn.value = 'Draft Title';
+      titleIn.dispatchEvent(new Event('input', { bubbles: true }));
+      assert.eq(host.querySelector('.skill-in-slug').value, 'draft-title', 'auto-slugified');
+      assert.eq(NB.hasUnsavedDrafts(), true, 'tracks unsaved skill draft');
+      titleIn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      assert.eq(dlg.open, true, 'Escape inside skill form keeps dialog open');
+      assert.eq(NB.hasUnsavedDrafts(), false, 'Escape clears skill draft');
+      assert.eq(document.activeElement, host.querySelector('.skill-new-btn'), 'restores focus to + New skill');
+
+      // Edit card -> 409 version_conflict -> Reload latest -> Save succeeds.
+      host.querySelector('.skill-card[data-skill-id="1"] .skill-act-edit').click();
+      var editTitle = host.querySelector('.skill-in-title');
+      editTitle.value = 'Release check edited';
+      editTitle.dispatchEvent(new Event('input', { bubbles: true }));
+      host.querySelector('.skill-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await wait(30);
+      assert.ok(!host.querySelector('.skill-form-conflict').hidden, 'shows 409 conflict reload box');
+      host.querySelector('.skill-reload-btn').click();
+      await wait(30);
+      assert.ok(host.querySelector('.skill-in-body').value.indexOf('Server v3 update') !== -1, 'reloaded latest body');
+      host.querySelector('.skill-in-title').value = 'Release check v4';
+      host.querySelector('.skill-in-title').dispatchEvent(new Event('input', { bubbles: true }));
+      host.querySelector('.skill-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await wait(30);
+      assert.eq(host.querySelector('.skill-card[data-skill-id="1"] .skill-ver').textContent, 'v4');
+
+      // SSE skill event triggers live refresh.
+      db.push({
+        id: 3, scope: 'org', scope_id: null, tier: null, slug: 'sse-skill', title: 'SSE added skill',
+        when_to_use: 'On SSE refresh', body: 'Fresh body', status: 'active', version: 1,
+        author_id: 1, updated_by_id: 1, created_at: 310, updated_at: 310,
+      });
+      SK.onEvent({ id: 3, scope: 'org', scope_id: null, action: 'added', version: 1, revision: 6 });
+      await wait(200);
+      assert.eq(host.querySelectorAll('.skill-card').length, 2, 'SSE refreshed catalog list');
+
+      // Collapsible notebook variant keeps toggle at top and puts layer bar inside .nb-body.
+      var colHost = document.createElement('div');
+      document.body.appendChild(colHost);
+      var colNb = NB.mountNotebook(colHost, {
+        scope: 'project', scopeId: 1, title: 'Memory', mode: 'read', collapsible: true, collapsed: false, viewerId: 1, api: api,
+      });
+      assert.ok(colHost.querySelector('.nb-toggle'), 'collapsible toggle preserved');
+      assert.ok(colHost.querySelector('.nb-body .nb-layer-bar'), 'layer switcher inside collapsible body');
+      colNb.destroy();
+      colHost.remove();
+    } finally {
+      NB.clearAllDrafts();
+      nb.destroy();
+      dlg.remove();
+    }
+  });
+
+  test('skills DOM: Task #219 Batch C CR regressions (stale confirm, draft guard, interrupted fetches, dialog reopen, Escape focus)', async function () {
+    var NB = window.LyraMemoryNotebook;
+    var SK = window.LyraSkills;
+    NB.clearAllDrafts();
+    assert.ok(NB && SK, 'LyraMemoryNotebook and LyraSkills available');
+
+    var dlg = document.createElement('dialog');
+    dlg.id = 'test-skills-cr-dlg';
+    var host = document.createElement('div');
+    dlg.appendChild(host);
+    document.body.appendChild(dlg);
+    dlg.showModal();
+
+    var db = [
+      {
+        id: 1, scope: 'org', scope_id: null, tier: null, slug: 'alpha-skill', title: 'Alpha Skill',
+        when_to_use: 'First check', body: 'Body v1',
+        status: 'active', version: 1, author_id: 1, updated_by_id: 1, created_at: 100, updated_at: 100,
+        author: { id: 1, handle: 'owner', display_name: 'Owner', kind: 'owner' },
+      },
+      {
+        id: 2, scope: 'org', scope_id: null, tier: null, slug: 'prop-skill', title: 'Proposed Skill',
+        when_to_use: 'Before deploy', body: 'Proposal body v1',
+        status: 'proposed', version: 1, author_id: 2, updated_by_id: 2, created_at: 110, updated_at: 110,
+        author: { id: 2, handle: 'dario', display_name: 'Dario', kind: 'agent' },
+      },
+      {
+        id: 3, scope: 'org', scope_id: null, tier: null, slug: 'old-skill', title: 'Old Archived',
+        when_to_use: 'Legacy runbook', body: 'Archived body',
+        status: 'archived', version: 1, author_id: 1, updated_by_id: 1, created_at: 90, updated_at: 95,
+        author: { id: 1, handle: 'owner', display_name: 'Owner', kind: 'owner' },
+      },
+    ];
+
+    var deleteVers = [];
+    var rejectVers = [];
+    var releasePatch = null;
+    var holdPatch = false;
+    var holdDetailCount = 0;
+    var holdArchivedCount = 0;
+    var detailFetchCount = 0;
+    var abortedDetail = false;
+    var abortedArchived = false;
+
+    function abortable(signal, onAbort) {
+      return new Promise(function (_resolve, reject) {
+        function fail() {
+          if (onAbort) onAbort();
+          reject(new DOMException('Aborted', 'AbortError'));
+        }
+        if (signal && signal.aborted) { fail(); return; }
+        if (signal) signal.addEventListener('abort', fail, { once: true });
+      });
+    }
+
+    function api(method, path, body, reqOpts) {
+      var sig = reqOpts && reqOpts.signal;
+      if (method === 'GET' && path.indexOf('/api/v1/memory') === 0) {
+        return Promise.resolve({
+          scope: 'org', scope_id: null, tier: null, entries: [], used: 0, cap: 6000,
+          over_cap: false, can_write: true, can_curate: true, revision: 1,
+        });
+      }
+      if (method === 'GET' && path.indexOf('/api/v1/skills?') === 0) {
+        var mStatus = /[?&]status=([^&]+)/.exec(path);
+        var st = mStatus ? decodeURIComponent(mStatus[1]) : 'active';
+        if (st === 'archived' && holdArchivedCount > 0) {
+          holdArchivedCount--;
+          return abortable(sig, function () { abortedArchived = true; });
+        }
+        var rows = db.filter(function (s) { return s.status === st; }).map(function (s) {
+          return {
+            id: s.id, scope: s.scope, scope_id: s.scope_id, tier: s.tier,
+            slug: s.slug, title: s.title, when_to_use: s.when_to_use, status: s.status,
+            version: s.version, author_id: s.author_id, updated_by_id: s.updated_by_id,
+            created_at: s.created_at, updated_at: s.updated_at,
+          };
+        });
+        return Promise.resolve({
+          scope: 'org', scope_id: null, tier: null, can_write: true, can_curate: true,
+          revision: 10, cap: 30, used: db.filter(function (s) { return s.status === 'active'; }).length, skills: rows,
+        });
+      }
+      if (method === 'GET' && /\/api\/v1\/skills\/(\d+)$/.test(path)) {
+        var sid = Number(RegExp.$1);
+        detailFetchCount++;
+        if (holdDetailCount > 0) {
+          holdDetailCount--;
+          return abortable(sig, function () { abortedDetail = true; });
+        }
+        var item = db.find(function (s) { return s.id === sid; });
+        return item ? Promise.resolve({ skill: Object.assign({}, item) }) : Promise.reject({ status: 404, error: 'no_skill' });
+      }
+      if (method === 'PATCH' && /\/api\/v1\/skills\/(\d+)$/.test(path)) {
+        var pid = Number(RegExp.$1);
+        var sk = db.find(function (s) { return s.id === pid; });
+        function applyPatch() {
+          Object.assign(sk, body, { version: sk.version + 1, updated_at: sk.updated_at + 10 });
+          return { skill: Object.assign({}, sk) };
+        }
+        if (holdPatch) {
+          holdPatch = false;
+          return new Promise(function (resolve) {
+            releasePatch = function () { resolve(applyPatch()); };
+          });
+        }
+        return Promise.resolve(applyPatch());
+      }
+      if (method === 'DELETE' && /\/api\/v1\/skills\/(\d+)\?expected_version=(\d+)$/.test(path)) {
+        var did = Number(RegExp.$1);
+        var ev = Number(RegExp.$2);
+        deleteVers.push(ev);
+        var dsk = db.find(function (s) { return s.id === did; });
+        if (!dsk) return Promise.reject({ status: 404, error: 'no_skill' });
+        if (dsk.version !== ev) return Promise.reject({ status: 409, error: 'version_conflict', current_version: dsk.version });
+        db = db.filter(function (s) { return s.id !== did; });
+        return Promise.resolve({ removed: true });
+      }
+      if (method === 'POST' && /\/api\/v1\/skills\/(\d+)\/reject$/.test(path)) {
+        var rid = Number(RegExp.$1);
+        var rev = body && body.expected_version;
+        rejectVers.push(rev);
+        var rsk = db.find(function (s) { return s.id === rid; });
+        if (!rsk) return Promise.reject({ status: 404, error: 'no_skill' });
+        if (rsk.version !== rev) return Promise.reject({ status: 409, error: 'version_conflict', current_version: rsk.version });
+        db = db.filter(function (s) { return s.id !== rid; });
+        return Promise.resolve({ removed: true });
+      }
+      return Promise.resolve({});
+    }
+
+    var nb = NB.mountNotebook(host, {
+      scope: 'org', title: 'SPQR notes', mode: 'curate', viewerId: 1, viewerIsOwner: true, api: api,
+    });
+    try {
+      await nb.refresh();
+      host.querySelector('.nb-layer-tab[data-layer="skills"]').click();
+      await until(function () { return !!host.querySelector('.skill-card[data-skill-id="1"]'); });
+
+      // 4. Escape focus restoration from Delete confirm and card collapse.
+      host.querySelector('.skill-card[data-skill-id="1"] .skill-card-head').click();
+      await until(function () { return !!host.querySelector('.skill-card[data-skill-id="1"] .skill-act-delete'); });
+      host.querySelector('.skill-card[data-skill-id="1"] .skill-act-delete').click();
+      assert.ok(host.querySelector('.skill-card[data-skill-id="1"] .skill-confirm-yes'), 'delete confirm shown');
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      assert.eq(dlg.open, true, 'dialog stays open on confirm Escape');
+      assert.eq(host.querySelector('.skill-card[data-skill-id="1"] .skill-confirm-yes'), null, 'confirm cleared');
+      var restoredDel = host.querySelector('.skill-card[data-skill-id="1"] .skill-act-delete');
+      assert.ok(restoredDel && restoredDel.isConnected, 'Delete button connected');
+      assert.eq(document.activeElement, restoredDel, 'focus restored to connected Delete button, not BODY');
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      var restoredHead = host.querySelector('.skill-card[data-skill-id="1"] .skill-card-head');
+      assert.eq(document.activeElement, restoredHead, 'second Escape restores focus to connected card head');
+
+      // 1a. P1: Open Delete on v1 -> SSE bumps version to v2 -> confirmation invalidated immediately.
+      restoredHead.click();
+      await until(function () { return !!host.querySelector('.skill-card[data-skill-id="1"] .skill-act-delete'); });
+      host.querySelector('.skill-card[data-skill-id="1"] .skill-act-delete').click();
+      db[0].version = 2;
+      db[0].body = 'Body v2';
+      SK.onEvent({ id: 1, scope: 'org', scope_id: null, action: 'updated', version: 2, revision: 11 });
+      assert.eq(host.querySelector('.skill-card[data-skill-id="1"] .skill-confirm-yes'), null, 'SSE version bump dismisses confirm');
+      assert.ok(host.querySelector('.skill-card[data-skill-id="1"] .skill-card-error').textContent.indexOf('v2') !== -1, 'warns user of v2');
+      assert.eq(db.some(function (s) { return s.id === 1; }), true, 'v2 preserved');
+
+      // 1b. P1: Open Delete on v2 -> pre-SSE external bump to v3 -> confirm sends expected_version=2 and fails safely with 409.
+      await wait(190);
+      host.querySelector('.skill-card[data-skill-id="1"] .skill-act-delete').click();
+      db[0].version = 3;
+      db[0].body = 'Body v3';
+      host.querySelector('.skill-card[data-skill-id="1"] .skill-confirm-yes').click();
+      await until(function () { return deleteVers.length === 1; });
+      await wait(30);
+      assert.eq(deleteVers[0], 2, 'DELETE pinned expected_version=2 from when confirm opened');
+      assert.eq(db[0].version, 3, 'v3 not deleted by stale v2 confirmation');
+      assert.eq(host.querySelector('.skill-card[data-skill-id="1"] .skill-ver').textContent, 'v3', 'reloaded to v3');
+
+      // 1c. P1: Reject confirmation also pins expected_version across pre-SSE updates.
+      host.querySelector('.skill-status-tab[data-status="proposed"]').click();
+      await until(function () { return !!host.querySelector('.skill-card[data-skill-id="2"]'); });
+      host.querySelector('.skill-card[data-skill-id="2"] .skill-card-head').click();
+      await until(function () { return !!host.querySelector('.skill-card[data-skill-id="2"] .skill-act-reject'); });
+      host.querySelector('.skill-card[data-skill-id="2"] .skill-act-reject').click();
+      var propItem = db.find(function (s) { return s.id === 2; });
+      propItem.version = 2;
+      host.querySelector('.skill-card[data-skill-id="2"] .skill-confirm-yes').click();
+      await until(function () { return rejectVers.length === 1; });
+      await wait(30);
+      assert.eq(rejectVers[0], 1, 'reject pinned expected_version=1');
+      assert.eq(propItem.version, 2, 'proposed v2 preserved');
+      host.querySelector('.skill-status-tab[data-status="active"]').click();
+      await until(function () { return !!host.querySelector('.skill-card[data-skill-id="1"]'); });
+      host.querySelector('.skill-card[data-skill-id="1"] .skill-card-head').click();
+      await until(function () { return !!host.querySelector('.skill-card[data-skill-id="1"] .skill-act-edit'); });
+
+      // 2. P2: Double-clicking New skill and Edit during dirty draft preserve draft; stale PATCH does not close newer draft.
+      host.querySelector('.skill-new-btn').click();
+      var newTitle = host.querySelector('.skill-in-title');
+      newTitle.value = 'First Draft';
+      newTitle.dispatchEvent(new Event('input', { bubbles: true }));
+      host.querySelector('.skill-new-btn').click();
+      assert.eq(host.querySelector('.skill-in-title').value, 'First Draft', 'second + New skill keeps draft');
+      host.querySelector('.skill-card[data-skill-id="1"] .skill-act-edit').click();
+      assert.eq(host.querySelector('.skill-in-title').value, 'First Draft', 'Edit refused while Create draft is dirty');
+      assert.ok(!host.querySelector('.skill-form-notice').hidden, 'warns to finish or cancel draft');
+      host.querySelector('.skill-cancel-btn').click();
+      assert.eq(NB.hasUnsavedDrafts(), false);
+
+      host.querySelector('.skill-card[data-skill-id="1"] .skill-act-edit').click();
+      var editTitle = host.querySelector('.skill-in-title');
+      editTitle.value = 'Edited Alpha';
+      editTitle.dispatchEvent(new Event('input', { bubbles: true }));
+      holdPatch = true;
+      host.querySelector('.skill-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await until(function () { return typeof releasePatch === 'function'; });
+      host.querySelector('.skill-new-btn').click();
+      assert.eq(host.querySelector('.skill-in-title').value, 'Edited Alpha', '+ New skill refused while save in flight');
+      assert.ok(!host.querySelector('.skill-form-notice').hidden, 'shows draft notice during in-flight save');
+      host.querySelector('.skill-form').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      host.querySelector('.skill-new-btn').click();
+      var newerTitle = host.querySelector('.skill-in-title');
+      newerTitle.value = 'Newer Draft';
+      newerTitle.dispatchEvent(new Event('input', { bubbles: true }));
+      assert.eq(NB.hasUnsavedDrafts(), true);
+      releasePatch();
+      await wait(40);
+      assert.eq(host.querySelector('.skill-in-title').value, 'Newer Draft', 'old PATCH did not close newer draft');
+      assert.eq(NB.hasUnsavedDrafts(), true, 'unload protection preserved for newer draft');
+      host.querySelector('.skill-cancel-btn').click();
+
+      // 3a. P2: Switching to Memory during pending detail fetch does not leave Loading skill... stuck.
+      host.querySelector('.skill-card[data-skill-id="1"] .skill-card-head').click();
+      await until(function () { return !host.querySelector('.skill-card[data-skill-id="1"] .skill-card-detail'); });
+      db[0].version = 5;
+      db[0].body = 'Body v5 after abort';
+      await nb.refresh();
+      // Force fresh uncached detail fetch by collapsing and reopening after switching version on server without cache.
+      await nb.skills.refresh();
+      SK.onEvent({ id: 1, scope: 'org', scope_id: null, action: 'updated', version: 6, revision: 12 });
+      db[0].version = 6;
+      db[0].body = 'Body v6 fresh';
+      await wait(190);
+      holdDetailCount = 1;
+      host.querySelector('.skill-card[data-skill-id="1"] .skill-card-head').click();
+      assert.ok(host.querySelector('.skill-card[data-skill-id="1"] .skill-detail-loading'), 'shows loading while detail pending');
+      host.querySelector('.nb-layer-tab[data-layer="memory"]').click();
+      await until(function () { return abortedDetail; });
+      host.querySelector('.nb-layer-tab[data-layer="skills"]').click();
+      await until(function () {
+        var b = host.querySelector('.skill-card[data-skill-id="1"] .skill-body');
+        return b && b.textContent.indexOf('Body v6 fresh') !== -1;
+      });
+      assert.eq(host.querySelector('.skill-detail-loading'), null, 'detail re-fetched on return to Skills');
+
+      // 3b. P2: Interrupting Archived request does not show Active cards under Archived; restarts Archived cleanly.
+      holdArchivedCount = 1;
+      host.querySelector('.skill-status-tab[data-status="archived"]').click();
+      assert.eq(host.querySelectorAll('.skill-card').length, 0, 'Active cards cleared immediately when switching to Archived');
+      host.querySelector('.nb-layer-tab[data-layer="memory"]').click();
+      await until(function () { return abortedArchived; });
+      host.querySelector('.nb-layer-tab[data-layer="skills"]').click();
+      await until(function () { return !!host.querySelector('.skill-card[data-skill-id="3"]'); });
+      assert.eq(host.querySelectorAll('.skill-card').length, 1, 'Archived tab shows archived skill');
+      assert.eq(host.querySelector('.skill-card[data-skill-id="1"]'), null, 'Active skill absent under Archived');
+
+      // 3c. P2: Closing dialog -> external edit (without relying on active SSE) -> reopening refetches fresh body.
+      host.querySelector('.skill-status-tab[data-status="active"]').click();
+      await until(function () { return !!host.querySelector('.skill-card[data-skill-id="1"]'); });
+      host.querySelector('.skill-card[data-skill-id="1"] .skill-card-head').click();
+      await until(function () { return !!host.querySelector('.skill-card[data-skill-id="1"] .skill-body'); });
+      dlg.close();
+      await wait(10);
+      db[0].version = 7;
+      db[0].body = 'Body v7 after reopen';
+      dlg.showModal();
+      await nb.refresh();
+      await until(function () {
+        var b = host.querySelector('.skill-card[data-skill-id="1"] .skill-body');
+        return b && b.textContent.indexOf('Body v7 after reopen') !== -1;
+      });
+      assert.eq(host.querySelector('.skill-card[data-skill-id="1"] .skill-ver').textContent, 'v7');
+    } finally {
+      NB.clearAllDrafts();
+      nb.destroy();
+      dlg.remove();
+    }
+  });
+
+  test('skills DOM: server SSE removal actions (delete, reject, archive) clear confirm immediately', async function () {
+    var NB = window.LyraMemoryNotebook;
+    var SK = window.LyraSkills;
+    NB.clearAllDrafts();
+    var dlg = document.createElement('dialog');
+    var host = document.createElement('div');
+    dlg.appendChild(host);
+    document.body.appendChild(dlg);
+    dlg.showModal();
+
+    var db = [
+      {
+        id: 10, scope: 'org', scope_id: null, tier: null, slug: 'del-act', title: 'Delete Target',
+        when_to_use: 'Delete SSE check', body: 'Body v1',
+        status: 'active', version: 1, author_id: 1, updated_by_id: 1, created_at: 100, updated_at: 100,
+        author: { id: 1, handle: 'owner', display_name: 'Owner', kind: 'owner' },
+      },
+      {
+        id: 11, scope: 'org', scope_id: null, tier: null, slug: 'arch-act', title: 'Archive Target',
+        when_to_use: 'Archive SSE check', body: 'Body v1',
+        status: 'active', version: 1, author_id: 1, updated_by_id: 1, created_at: 100, updated_at: 100,
+        author: { id: 1, handle: 'owner', display_name: 'Owner', kind: 'owner' },
+      },
+      {
+        id: 12, scope: 'org', scope_id: null, tier: null, slug: 'rej-act', title: 'Reject Target',
+        when_to_use: 'Reject SSE check', body: 'Body v1',
+        status: 'proposed', version: 1, author_id: 2, updated_by_id: 2, created_at: 100, updated_at: 100,
+        author: { id: 2, handle: 'dario', display_name: 'Dario', kind: 'agent' },
+      },
+    ];
+
+    function api(method, path) {
+      if (method === 'GET' && path.indexOf('/api/v1/skills?') === 0) {
+        var mStatus = /[?&]status=([^&]+)/.exec(path);
+        var st = mStatus ? decodeURIComponent(mStatus[1]) : 'active';
+        var rows = db.filter(function (s) { return s.status === st; }).map(function (s) {
+          return {
+            id: s.id, scope: s.scope, scope_id: s.scope_id, tier: s.tier,
+            slug: s.slug, title: s.title, when_to_use: s.when_to_use, status: s.status,
+            version: s.version, author_id: s.author_id, updated_by_id: s.updated_by_id,
+            created_at: s.created_at, updated_at: s.updated_at,
+          };
+        });
+        return Promise.resolve({
+          scope: 'org', scope_id: null, tier: null, can_write: true, can_curate: true,
+          revision: 1, cap: 30, used: db.filter(function (s) { return s.status === 'active'; }).length, skills: rows,
+        });
+      }
+      if (method === 'GET' && /\/api\/v1\/skills\/(\d+)$/.test(path)) {
+        var sid = Number(RegExp.$1);
+        var item = db.find(function (s) { return s.id === sid; });
+        return item ? Promise.resolve({ skill: Object.assign({}, item) }) : Promise.reject({ status: 404, error: 'no_skill' });
+      }
+      return Promise.resolve({});
+    }
+
+    var sk = SK.mountSkills(host, { scope: 'org', viewerId: 1, viewerIsOwner: true, api: api });
+    try {
+      sk.activate();
+      await until(function () { return !!host.querySelector('.skill-card[data-skill-id="10"]'); });
+
+      // Server action 'delete' arrives with the SAME version (1) and clears confirm immediately.
+      host.querySelector('.skill-card[data-skill-id="10"] .skill-card-head').click();
+      await until(function () { return !!host.querySelector('.skill-card[data-skill-id="10"] .skill-act-delete'); });
+      host.querySelector('.skill-card[data-skill-id="10"] .skill-act-delete').click();
+      assert.ok(host.querySelector('.skill-card[data-skill-id="10"] .skill-confirm-yes'));
+      db = db.filter(function (s) { return s.id !== 10; });
+      SK.onEvent({ id: 10, scope: 'org', scope_id: null, action: 'delete', version: 1, revision: 2 });
+      assert.eq(host.querySelector('.skill-card[data-skill-id="10"] .skill-confirm-yes'), null, 'action delete clears confirm immediately');
+
+      await wait(190);
+      // Server action 'archive' clears Delete confirm immediately.
+      host.querySelector('.skill-card[data-skill-id="11"] .skill-card-head').click();
+      await until(function () { return !!host.querySelector('.skill-card[data-skill-id="11"] .skill-act-delete'); });
+      host.querySelector('.skill-card[data-skill-id="11"] .skill-act-delete').click();
+      assert.ok(host.querySelector('.skill-card[data-skill-id="11"] .skill-confirm-yes'));
+      db.find(function (s) { return s.id === 11; }).status = 'archived';
+      SK.onEvent({ id: 11, scope: 'org', scope_id: null, action: 'archive', version: 2, revision: 3 });
+      assert.eq(host.querySelector('.skill-card[data-skill-id="11"] .skill-confirm-yes'), null, 'action archive clears confirm immediately');
+
+      await wait(190);
+      // Server action 'reject' arrives with SAME version (1) and clears Reject confirm immediately.
+      host.querySelector('.skill-status-tab[data-status="proposed"]').click();
+      await until(function () { return !!host.querySelector('.skill-card[data-skill-id="12"]'); });
+      host.querySelector('.skill-card[data-skill-id="12"] .skill-card-head').click();
+      await until(function () { return !!host.querySelector('.skill-card[data-skill-id="12"] .skill-act-reject'); });
+      host.querySelector('.skill-card[data-skill-id="12"] .skill-act-reject').click();
+      assert.ok(host.querySelector('.skill-card[data-skill-id="12"] .skill-confirm-yes'));
+      db = db.filter(function (s) { return s.id !== 12; });
+      SK.onEvent({ id: 12, scope: 'org', scope_id: null, action: 'reject', version: 1 });
+      assert.eq(host.querySelector('.skill-card[data-skill-id="12"] .skill-confirm-yes'), null, 'action reject clears confirm immediately');
+    } finally {
+      NB.clearAllDrafts();
+      sk.destroy();
+      dlg.remove();
+    }
+  });
+
+  test('agent-memory DOM: flat 3-tab Memory | Skills | Diary drawer, keyboard nav & draft guards', async function () {
+    var NB = window.LyraMemoryNotebook;
+    var AM = window.LyraAgentMemory;
+    NB.clearAllDrafts();
+    var dlg = document.createElement('dialog');
+    dlg.id = 'agent-memory-dialog';
+    var hAvatar = document.createElement('span'); hAvatar.id = 'agent-memory-avatar';
+    var hTitle = document.createElement('h2'); hTitle.id = 'agent-memory-heading';
+    var hRole = document.createElement('span'); hRole.id = 'agent-memory-role';
+    var hHandle = document.createElement('span'); hHandle.id = 'agent-memory-handle';
+    var closeBtn = document.createElement('button'); closeBtn.id = 'agent-memory-close'; closeBtn.type = 'button';
+    var tabMem = document.createElement('button'); tabMem.id = 'am-tab-memory'; tabMem.type = 'button'; tabMem.setAttribute('role', 'tab');
+    tabMem.setAttribute('aria-controls', 'am-panel-memory'); tabMem.setAttribute('aria-selected', 'true'); tabMem.textContent = 'Agent Memory';
+    var tabDiary = document.createElement('button'); tabDiary.id = 'am-tab-diary'; tabDiary.type = 'button'; tabDiary.setAttribute('role', 'tab');
+    tabDiary.setAttribute('aria-controls', 'am-panel-diary'); tabDiary.setAttribute('aria-selected', 'false'); tabDiary.textContent = 'Agent Diary';
+    var tablist = document.createElement('div'); tablist.setAttribute('role', 'tablist');
+    tablist.append(tabMem, tabDiary);
+    var bodyWrap = document.createElement('div'); bodyWrap.id = 'agent-memory-body';
+    var pMem = document.createElement('div'); pMem.id = 'am-panel-memory';
+    var pDiary = document.createElement('div'); pDiary.id = 'am-panel-diary'; pDiary.hidden = true;
+    bodyWrap.append(pMem, pDiary);
+    var toasts = document.createElement('div'); toasts.className = 'toasts';
+    var live = document.createElement('p'); live.id = 'agent-memory-live';
+    dlg.append(hAvatar, hTitle, hRole, hHandle, closeBtn, tablist, bodyWrap, toasts, live);
+    document.body.appendChild(dlg);
+
+    var calls = [];
+    var agentSkills = [
+      {
+        id: 71, scope: 'agent', scope_id: 9, tier: null, slug: 'flat-tab-habit', title: 'Flat Tab Habit',
+        when_to_use: 'When opening agent drawer', body: 'Use one flat tab bar.',
+        status: 'active', version: 1, author_id: 1, updated_by_id: 1, created_at: 100, updated_at: 100,
+        author: { id: 1, handle: 'owner', display_name: 'Owner', kind: 'owner' },
+      },
+    ];
+    function mockApi(method, path) {
+      calls.push([method, path]);
+      if (method === 'GET' && path === '/api/v1/memory?scope=agent&agent_id=9') {
+        return Promise.resolve({
+          scope: 'agent', scope_id: 9, tier: null, entries: [], used: 0, cap: 2500,
+          over_cap: false, can_write: true, can_curate: true, revision: 1,
+        });
+      }
+      if (method === 'GET' && path.indexOf('/api/v1/skills?') === 0) {
+        var mStatus = /[?&]status=([^&]+)/.exec(path);
+        var st = mStatus ? decodeURIComponent(mStatus[1]) : 'active';
+        var rows = agentSkills.filter(function (s) { return s.status === st; }).map(function (s) {
+          return {
+            id: s.id, scope: s.scope, scope_id: s.scope_id, tier: s.tier,
+            slug: s.slug, title: s.title, when_to_use: s.when_to_use, status: s.status,
+            version: s.version, author_id: s.author_id, updated_by_id: s.updated_by_id,
+            created_at: s.created_at, updated_at: s.updated_at,
+          };
+        });
+        return Promise.resolve({
+          scope: 'agent', scope_id: 9, tier: null, can_write: true, can_curate: true,
+          revision: 1, cap: 25, used: agentSkills.length, skills: rows,
+        });
+      }
+      if (method === 'GET' && path === '/api/v1/skills/71') {
+        return Promise.resolve({ skill: Object.assign({}, agentSkills[0]) });
+      }
+      if (method === 'GET' && path.indexOf('/api/v1/diary?') === 0) {
+        return Promise.resolve({
+          agent_id: 9, entries: [], page: 1, limit: 10, pages: 1,
+          total: 0, total_all: 0, available_tags: [], tag_counts: {}, can_write: false, can_delete: true,
+        });
+      }
+      return Promise.resolve({});
+    }
+
+    var drawer = AM.create({
+      dialog: dlg,
+      api: mockApi,
+      getAgent: function () { return { id: 9, handle: 'gem', display_name: 'Gem', role: 'consul', online: true }; },
+      isGuest: function () { return false; },
+      nbAdapters: function () { return { api: mockApi, viewerId: function () { return 1; }, viewerIsOwner: function () { return true; } }; },
+    });
+    try {
+      var tabs = Array.prototype.slice.call(tablist.querySelectorAll('[role="tab"]'));
+      assert.eq(tabs.length, 3, 'flat 3-tab bar injected');
+      assert.eq(tabs.map(function (t) { return t.id; }).join(','), 'am-tab-memory,am-tab-skills,am-tab-diary');
+      assert.eq(tabMem.textContent, 'Memory');
+      assert.eq(tabDiary.textContent, 'Diary');
+      var tabSkills = dlg.querySelector('#am-tab-skills');
+      var pSkills = dlg.querySelector('#am-panel-skills');
+      assert.ok(tabSkills && pSkills, 'injected flat Skills tab and panel');
+
+      drawer.open(9);
+      await wait(30);
+      assert.eq(pMem.querySelector('.nb-layer-bar'), null, 'no nested layer switcher inside Memory panel');
+      assert.eq(calls.filter(function (c) { return c[1].indexOf('/api/v1/skills') === 0; }).length, 0, 'lazy until Skills tab opened');
+
+      tabMem.focus();
+      tablist.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+      assert.eq(document.activeElement, tabSkills, 'ArrowRight moves to Skills');
+      assert.ok(pMem.hidden && !pSkills.hidden && pDiary.hidden);
+      await until(function () { return !!pSkills.querySelector('.skill-card[data-skill-slug="flat-tab-habit"]'); });
+      assert.eq(dlg.querySelector('#am-skills-badge').textContent, '1', 'badge shows active skills count');
+
+      tablist.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+      assert.eq(document.activeElement, tabDiary, 'ArrowRight moves to Diary');
+      assert.ok(pMem.hidden && pSkills.hidden && !pDiary.hidden);
+
+      tablist.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      assert.eq(document.activeElement, tabSkills, 'ArrowLeft returns to Skills');
+
+      // Draft guard and Escape inside flat Skills tab keep drawer open.
+      pSkills.querySelector('.skill-new-btn').click();
+      var titleIn = pSkills.querySelector('.skill-in-title');
+      titleIn.value = 'Agent Skill Draft';
+      titleIn.dispatchEvent(new Event('input', { bubbles: true }));
+      assert.eq(NB.hasUnsavedDrafts(), true, 'tracks draft in Agent Skills tab');
+      titleIn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      assert.eq(dlg.open, true, 'Escape closes skill form while keeping drawer open');
+      assert.eq(NB.hasUnsavedDrafts(), false, 'Escape clears draft');
+
+      tablist.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }));
+      assert.eq(document.activeElement, tabMem, 'Home moves to Memory');
+      tablist.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }));
+      assert.eq(document.activeElement, tabDiary, 'End moves to Diary');
+
+      drawer.close({ immediate: true });
+      assert.eq(pSkills.childElementCount, 0, 'close clears Skills panel DOM');
+      assert.ok(dlg.querySelector('#am-skills-badge').hidden, 'close hides Skills badge');
+    } finally {
+      NB.clearAllDrafts();
+      drawer.close({ immediate: true });
+      dlg.remove();
+    }
+  });
+
+  test('Task #296 DOM: LyraDrawerResize.add idempotency and buildListPager hover (A)/(D) tips + focus guard', function () {
+    var DR = window.LyraDrawerResize;
+    var LB = window.LyraBoard;
+    var host = stage();
+    var dlg = document.createElement('dialog');
+    dlg.className = 'drawer-sheet';
+    dlg.appendChild(document.createElement('div'));
+    host.appendChild(dlg);
+    var ctl = DR.attach([]);
+    ctl.add(dlg);
+    ctl.add(dlg);
+    assert.eq(dlg.querySelectorAll('.drawer-resize-handle').length, 1, 'add() is idempotent');
+    assert.eq(dlg.querySelector('.drawer-resize-handle').getAttribute('role'), 'separator');
+
+    var fine = !!(window.matchMedia && window.matchMedia('(hover: hover) and (pointer: fine)').matches);
+    var pagerWrap = LB.buildListPager(document, {
+      page: 1, pages: 3, total: 25, pageSize: 10, label: 'Test pages',
+      onPage: function () {},
+    });
+    host.appendChild(pagerWrap);
+    var btns = pagerWrap.querySelectorAll('.pager-btn');
+    assert.eq(btns[0].dataset.pagerDir, 'prev');
+    assert.eq(btns[1].dataset.pagerDir, 'next');
+    if (fine) {
+      assert.eq(btns[0].dataset.tip, 'Previous page (A)');
+      assert.eq(btns[1].dataset.tip, 'Next page (D)');
+    }
+    var fb = document.createElement('button');
+    fb.textContent = 'Fallback';
+    host.appendChild(fb);
+    LB._hoverPaging = true;
+    try {
+      LB.restoreListPagerFocus(pagerWrap, 'next', fb);
+      assert.ok(document.activeElement !== btns[1], '_hoverPaging skips moving focus');
+      assert.ok(document.activeElement !== fb, '_hoverPaging does not focus fallback when nothing disappeared');
+    } finally {
+      LB._hoverPaging = false;
+    }
+    LB.restoreListPagerFocus(pagerWrap, 'next', fb);
+    assert.eq(document.activeElement, btns[1], 'normal paging moves focus to active pager button');
+    btns[1].blur();
   });
 })();

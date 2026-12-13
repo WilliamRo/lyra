@@ -1023,10 +1023,10 @@
       { id: 5, kind: 'agent_agent', unread_count: 4, last: { created_at: 70 } },
       { id: 6, kind: 'task', pinned: true, unread_count: 0, last: { created_at: 5 } },
     ];
-    for (var i = 7; i < 13; i++) convs.push({ id: i, kind: 'task', unread_count: 0, last: { created_at: i } });
+    for (var i = 7; i < 18; i++) convs.push({ id: i, kind: 'task', unread_count: 0, last: { created_at: i } });
     var g = LB.convGroups(convs, { groupPage: 1 });
-    assert.deep(g.group.map(function (c) { return c.id; }), [4, 2, 12, 11, 10], 'newest activity first, five per page');
-    assert.eq(g.groupAll.length, 9, 'pinned group chats stay in Pinned');
+    assert.deep(g.group.map(function (c) { return c.id; }), [4, 2, 17, 16, 15, 14, 13, 12, 11, 10], 'newest activity first, ten per page');
+    assert.eq(g.groupAll.length, 14, 'pinned group chats stay in Pinned');
     assert.eq(g.groupPages, 2);
     assert.deep(LB.convGroups(convs, { groupPage: 2 }).group.map(function (c) { return c.id; }), [9, 8, 7, 3]);
     assert.eq(LB.convGroups(convs, { groupPage: 9 }).groupPage, 2, 'clamped');
@@ -2940,7 +2940,7 @@
     assert.eq(LB.LIST_PAGE_SIZE, 10);
     assert.eq(LB.DM_PAGE_SIZE, 10);
     assert.eq(LB.TEAM_PAGE_SIZE, 5);
-    assert.eq(LB.GROUP_PAGE_SIZE, 5);
+    assert.eq(LB.GROUP_PAGE_SIZE, 10);
     assert.eq(LB.pageForIndex(0, 10), 1);
     assert.eq(LB.pageForIndex(9, 10), 1);
     assert.eq(LB.pageForIndex(10, 10), 2);
@@ -3941,5 +3941,128 @@
     // One ship keeps its tag; markers that already fit are not touched.
     var one = TG.layoutMarkers([{ kind: 'live', at: t0 + 6 * 3600, text: 'Shipped \u00b7 live-1' }], phoneAxis, 330);
     assert.eq(one[0].text, 'Shipped \u00b7 live-1');
+  });
+
+  // ---------------------------------------------------------------------------
+  // agent_guest one-way DM & Owner audit (Task #292 Batch 2)
+  // ---------------------------------------------------------------------------
+
+  test('board: agent_guest audit helpers, ownerUnread, ownerOpenQuestions, convGroups and readOnlyNote', function () {
+    var members = [
+      { id: 2, handle: 'demis', display_name: 'Demis', kind: 'agent' },
+      { id: 10, handle: 'alice', display_name: 'Alice', kind: 'guest' },
+    ];
+    var guestView = {
+      id: 201,
+      kind: 'agent_guest',
+      read_only: true,
+      read_only_reason: 'guest_dm_one_way',
+      members: members,
+      unread_count: 3,
+      unread_mention_count: 1,
+      open_questions: 2,
+      last: { created_at: 300, excerpt: 'Update from agent' },
+    };
+    var ownerAudit = {
+      id: 201,
+      kind: 'agent_guest',
+      read_only: true,
+      read_only_reason: null,
+      members: members,
+      unread_count: 3,
+      unread_mention_count: 1,
+      open_questions: 2,
+      last: { created_at: 300, excerpt: 'Update from agent' },
+    };
+    var teamConv = { id: 202, kind: 'agent_agent', members: members, unread_count: 4, open_questions: 1, last: { created_at: 100 } };
+
+    assert.eq(LB.isAgentGuestAudit(ownerAudit), true);
+    assert.eq(LB.isAgentGuestAudit(guestView), false);
+    assert.eq(LB.isAgentGuestAudit(teamConv), false);
+
+    assert.eq(LB.isTeam(ownerAudit), true);
+    assert.eq(LB.isTeam(guestView), false);
+    assert.eq(LB.isTeam(teamConv), true);
+
+    assert.eq(LB.ownerUnread(ownerAudit), 0);
+    assert.eq(LB.ownerOpenQuestions(ownerAudit), 0);
+    assert.eq(LB.ownerUnread(guestView), 3);
+    assert.eq(LB.ownerUnread(guestView, { groupMentionsOnly: false }), 3);
+    assert.eq(LB.ownerOpenQuestions(guestView), 2);
+
+    var guestGroups = LB.convGroups([guestView]);
+    assert.deep(guestGroups.dm.map(function (c) { return c.id; }), [201]);
+    assert.deep(guestGroups.team.map(function (c) { return c.id; }), []);
+
+    var ownerGroups = LB.convGroups([ownerAudit, teamConv]);
+    assert.deep(ownerGroups.dm.map(function (c) { return c.id; }), []);
+    assert.deep(ownerGroups.team.map(function (c) { return c.id; }), [201, 202]);
+
+    assert.eq(LB.readOnlyNote(guestView, 10), 'Only Demis can write here.');
+    assert.eq(
+      LB.readOnlyNote({ kind: 'agent_guest', read_only: true, read_only_reason: 'no_shared_scope', members: members }, 10),
+      'You no longer share a project with Demis.'
+    );
+    assert.eq(LB.readOnlyNote(ownerAudit, 1), 'Agent-to-guest conversation: read-only for the owner.');
+  });
+
+  test('skills: Task #219 Batch C field validation, scope queries, edit patches, and API error messages', function () {
+    var SK = g.LyraSkills;
+    assert.ok(SK && SK.CAPS.org === 30 && SK.LIMITS.body === 10000 && SK.LIMITS.when_to_use === 140);
+
+    assert.eq(SK.slugifyTitle('Release Train Checklist (v2)!'), 'release-train-checklist-v2');
+    assert.eq(SK.skillsQueryPath({ scope: 'org', status: 'active', q: 'deploy' }),
+      '/api/v1/skills?scope=org&status=active&q=deploy');
+    assert.eq(SK.skillsQueryPath({ scope: 'project', scopeId: 7, status: 'archived' }),
+      '/api/v1/skills?scope=project&id=7&status=archived');
+    assert.eq(SK.skillsQueryPath({ scope: 'charter', tier: 'senator', status: 'active' }),
+      '/api/v1/skills?scope=charter&tier=senator&status=active');
+    assert.eq(SK.skillsQueryPath({ scope: 'agent', scopeId: 21, status: 'active' }),
+      '/api/v1/skills?scope=agent&agent_id=21&status=active');
+
+    assert.deep(SK.skillScopePayload('org'), { scope: 'org' });
+    assert.deep(SK.skillScopePayload('project', 3), { scope: 'project', project_id: 3 });
+    assert.deep(SK.skillScopePayload('charter', null, 'senator'), { scope: 'charter', tier: 'senator' });
+    assert.deep(SK.skillScopePayload('agent', 19), { scope: 'agent', agent_id: 19 });
+
+    var valid = SK.validateSkillFields({
+      title: ' Release Deploy ',
+      slug: 'lyra-release-deploy',
+      when_to_use: 'Run before merging main',
+      body: 'Step 1\r\nStep 2',
+    });
+    assert.eq(valid.ok, true);
+    assert.eq(valid.normalized.title, 'Release Deploy');
+    assert.eq(valid.normalized.body, 'Step 1\nStep 2');
+
+    var badSlug = SK.validateSkillFields({
+      title: 'T', slug: '-Bad_Slug', when_to_use: 'W', body: 'B',
+    });
+    assert.eq(badSlug.ok, false);
+    assert.ok(badSlug.errors.slug);
+
+    var badWhen = SK.validateSkillFields({
+      title: 'T', slug: 'ok-slug', when_to_use: 'line1\nline2', body: 'B',
+    });
+    assert.eq(badWhen.ok, false);
+    assert.ok(badWhen.errors.when_to_use);
+
+    assert.eq(SK.buildEditPatch(
+      { slug: 'a-b', title: 'T', when_to_use: 'W', body: 'B\nC' },
+      { slug: 'a-b', title: 'T', when_to_use: 'W', body: 'B\r\nC' },
+      4
+    ), null);
+    assert.deep(SK.buildEditPatch(
+      { slug: 'a-b', title: 'T', when_to_use: 'W', body: 'Old' },
+      { slug: 'a-b', title: 'T2', when_to_use: 'W', body: 'New' },
+      4
+    ), { expected_version: 4, title: 'T2', body: 'New' });
+
+    assert.ok(SK.formatApiError({ error: 'version_conflict', current_version: 5 }).indexOf('v5') !== -1);
+    assert.ok(SK.formatApiError({ error: 'skill_limit_reached', used: 30, cap: 30 }).indexOf('30 / 30') !== -1);
+    assert.ok(SK.formatApiError({ error: 'duplicate_skill' }).indexOf('slug') !== -1);
+    assert.ok(SK.formatApiError({ error: 'secret_rejected' }).indexOf('tokens') !== -1);
+    assert.ok(SK.formatApiError({ data: { error: 'version_conflict', current_version: 9 } }).indexOf('v9') !== -1);
+    assert.ok(SK.formatApiError({ data: { error: 'secret_rejected' } }).indexOf('tokens') !== -1);
   });
 })(typeof window !== 'undefined' ? window : globalThis);

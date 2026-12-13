@@ -2944,14 +2944,17 @@
       ok(document.activeElement === q('#compose-body') || q('#composer').hidden, 'composer focus');
     });
     await step('notifications: explicit toggle turns on once permission is granted', async () => {
-      const b = q('#notifyToggle');
+      const b = q('#guest-identity');
+      b.focus();
       b.click();
-      const desktop = q('#desktopNotify');
+      await until(() => q('#avatar-dialog').open && !q('#av-account').hidden, 2000, 'account sheet');
+      const desktop = q('#av-desktop-notify');
       ok(desktop.getAttribute('aria-checked') === 'false', 'off by default');
       desktop.click();
       await until(() => desktop.getAttribute('aria-checked') === 'true', 3000, 'on (permission ' + Notification.permission + ')');
-      key(desktop, 'Escape');
-      ok(document.activeElement === b, 'Escape restores bell focus');
+      q('#av-account-close').click();
+      await until(() => !q('#avatar-dialog').open, 2000, 'account sheet closed');
+      ok(document.activeElement === b, 'closing account sheet restores chip focus');
       ok(JSON.parse(localStorage.getItem('lyra.ui.v2.state')).notify === true, 'persisted');
     });
     await step('projects: counts bar, six task states, blocked reason, cancelled', async () => {

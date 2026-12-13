@@ -71,6 +71,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_principal_active_address
 CREATE UNIQUE INDEX IF NOT EXISTS uq_principal_active_handle
   ON principals(handle) WHERE status = 'admitted' AND handle IS NOT NULL;
 
+-- Guest API v41 begin
+CREATE TABLE IF NOT EXISTS guest_tokens (
+  principal_id INTEGER PRIMARY KEY REFERENCES principals(id) ON DELETE CASCADE,
+  token_hash TEXT,
+  token_prefix TEXT,
+  ceiling TEXT NOT NULL DEFAULT 'read_only' CHECK (ceiling IN ('disabled','read_only','read_post')),
+  enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0,1)),
+  rotated_at REAL,
+  last_used_at REAL,
+  updated_at REAL NOT NULL,
+  updated_by_principal_id INTEGER REFERENCES principals(id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_guest_tokens_hash ON guest_tokens(token_hash) WHERE token_hash IS NOT NULL;
+-- Guest API v41 end
+
 -- Project/task grants are attached to the invitation before signup. Redemption
 -- binds that same grant set to a guest; editing it does not require new credentials.
 CREATE TABLE IF NOT EXISTS guest_invites (
@@ -187,7 +202,7 @@ CREATE TABLE IF NOT EXISTS presence (
 
 CREATE TABLE IF NOT EXISTS conversations (
   id INTEGER PRIMARY KEY,
-  kind TEXT NOT NULL,              -- owner_agent | agent_agent | project | task
+  kind TEXT NOT NULL,              -- owner_agent | agent_agent | human_dm | agent_guest | project | task
   dm_pair_key TEXT NOT NULL UNIQUE,
   pinned INTEGER NOT NULL DEFAULT 0,
   pinned_at REAL,
@@ -226,6 +241,7 @@ CREATE TABLE IF NOT EXISTS messages (
   delivered_at REAL,
   failed_at REAL,
   cancelled_at REAL,
+  source TEXT NOT NULL DEFAULT 'human' CHECK (source IN ('human','guest_api','guest_mcp')),
   UNIQUE (sender_id, client_msg_id)
 );
 CREATE INDEX IF NOT EXISTS ix_messages_queue ON messages(recipient_id, state, priority DESC, created_at);
@@ -1045,3 +1061,59 @@ CREATE TABLE IF NOT EXISTS billing_adjustments (
 );
 CREATE INDEX IF NOT EXISTS idx_adjustments_pool ON billing_adjustments(pool_id, effective_at);
 -- Billing v40 end
+
+-- Skills v42 begin
+CREATE TABLE IF NOT EXISTS skills (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope TEXT NOT NULL CHECK (scope IN ('org','project','charter','agent')),
+  scope_id INTEGER,
+  tier TEXT CHECK (tier IN ('senator')),
+  slug TEXT NOT NULL CHECK (length(slug) BETWEEN 2 AND 48 AND slug GLOB '[a-z0-9]*'
+                            AND slug NOT GLOB '*[^a-z0-9-]*'),
+  title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 80),
+  when_to_use TEXT NOT NULL CHECK (length(when_to_use) BETWEEN 1 AND 140),
+  body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 10000),
+  status TEXT NOT NULL CHECK (status IN ('active','proposed','archived')),
+  version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+  author_id INTEGER NOT NULL REFERENCES principals(id),
+  updated_by_id INTEGER REFERENCES principals(id),
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  CHECK (
+    (scope='org' AND scope_id IS NULL AND tier IS NULL)
+    OR (scope='project' AND scope_id IS NOT NULL AND tier IS NULL)
+    OR (scope='charter' AND scope_id IS NULL AND tier IS 'senator')
+    OR (scope='agent' AND scope_id IS NOT NULL AND tier IS NULL AND status!='proposed')
+  )
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_skills_org_slug ON skills(slug) WHERE scope='org' AND status!='archived';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_skills_project_slug ON skills(scope_id, slug) WHERE scope='project' AND status!='archived';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_skills_charter_slug ON skills(tier, slug) WHERE scope='charter' AND status!='archived';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_skills_agent_slug ON skills(scope_id, slug) WHERE scope='agent' AND status!='archived';
+CREATE INDEX IF NOT EXISTS ix_skills_scope_status ON skills(scope, scope_id, status, id);
+
+CREATE TABLE IF NOT EXISTS skill_revisions (
+  bucket TEXT PRIMARY KEY NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0)
+);
+INSERT OR IGNORE INTO skill_revisions(bucket) VALUES ('org'), ('charter:senator');
+CREATE TABLE IF NOT EXISTS skill_reads (
+  principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  bucket TEXT NOT NULL,
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  read_at REAL NOT NULL,
+  PRIMARY KEY (principal_id, bucket)
+);
+
+-- The polymorphic scope_id cannot point at both tables through one foreign key.
+CREATE TRIGGER IF NOT EXISTS tr_project_skills_delete AFTER DELETE ON projects BEGIN
+  DELETE FROM skills WHERE scope='project' AND scope_id=OLD.id;
+  DELETE FROM skill_reads WHERE bucket='p:' || OLD.id;
+  DELETE FROM skill_revisions WHERE bucket='p:' || OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS tr_agent_skills_delete AFTER DELETE ON principals WHEN OLD.kind='agent' BEGIN
+  DELETE FROM skills WHERE scope='agent' AND scope_id=OLD.id;
+  DELETE FROM skill_reads WHERE bucket='a:' || OLD.id;
+  DELETE FROM skill_revisions WHERE bucket='a:' || OLD.id;
+END;
+-- Skills v42 end

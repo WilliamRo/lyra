@@ -3,12 +3,13 @@
 import sqlite3
 
 from . import security
+from .guest_tokens import GuestTokensMixin
 from .guest_redact import guest_output
 from .accounts import PASSWORD_MIN
 from .db import loads
 from .projects import HISTORY_SELECT, TASK_STATES, _entries
 from .events import ApiError
-from .progress import GUEST_CHATS
+from .progress import ASSIGNED_GUEST_CHATS, GUEST_CHATS
 from .registry import HANDLE_RE, RESERVED_HANDLES
 from .timeline import compute_timeline_metrics, load_gantt_timeline
 
@@ -27,7 +28,7 @@ GUEST_VISIBLE_PEOPLE = """WITH granted AS (""" + GUEST_CHATS + """), visible(id)
       EXISTS (SELECT 1 FROM guest_projects gp WHERE gp.invite_id=i2.id AND gp.project_id=g.project_id)
       OR (g.kind='task' AND EXISTS (SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i2.id AND gt.task_id=g.task_id)))
   UNION SELECT cm2.principal_id FROM conversation_members cm1
-    JOIN conversations cv ON cv.id=cm1.conversation_id AND cv.kind='human_dm'
+    JOIN conversations cv ON cv.id=cm1.conversation_id AND cv.kind IN ('human_dm','agent_guest')
     JOIN conversation_members cm2 ON cm2.conversation_id=cv.id
     WHERE cm1.principal_id=?) """
 
@@ -35,7 +36,7 @@ GUEST_CONVS = (
   'SELECT id FROM (' + GUEST_CHATS + ') '
   'UNION SELECT cv.id FROM conversations cv '
   'JOIN conversation_members cm ON cm.conversation_id=cv.id '
-  "WHERE cv.kind='human_dm' AND cm.principal_id=?"
+  "WHERE cv.kind IN ('human_dm','agent_guest') AND cm.principal_id=?"
 )
 
 
@@ -48,6 +49,22 @@ def guest_conv_allowed(c, guest_id, cid):
     return False
   return c.execute('SELECT 1 FROM (' + GUEST_CONVS + ') WHERE id=?',
                    (guest_id, guest_id, cid)).fetchone() is not None
+
+
+def require_agent_guest_scope(c, agent, guest, *, existing=False):
+  # A disabled account keeps its assignments. Reveal that status only to a shared sender.
+  if not c.execute('SELECT 1 FROM (' + ASSIGNED_GUEST_CHATS + ') g JOIN conversation_members cm '
+                   'ON cm.conversation_id=g.id WHERE cm.principal_id=? LIMIT 1',
+                   (guest['id'], agent['id'])).fetchone():
+    if existing:
+      raise ApiError(403, 'no_shared_scope', 'no current shared project or task')
+    raise ApiError(404, 'no_recipient', 'unknown recipient')
+  if not is_active_human(c, guest):
+    raise ApiError(409, 'recipient_not_admitted', 'recipient is revoked')
+
+
+def guest_one_way():
+  return ApiError(403, 'guest_dm_one_way', 'direct messaging is unavailable here')
 
 
 def is_active_human(c, principal):
@@ -99,7 +116,7 @@ def guest_person(person):
   return {k: person[k] for k in ('id', 'display_name', 'handle', 'kind', 'avatar') if k in person}
 
 
-class GuestsMixin:
+class GuestsMixin(GuestTokensMixin):
   def _shared_scopes_map(self, c, viewer, peer_ids):
     peer_ids = list(dict.fromkeys(int(pid) for pid in peer_ids if pid is not None))
     out = {pid: [] for pid in peer_ids}
@@ -220,7 +237,7 @@ class GuestsMixin:
       # Pinning is an owner-only workspace preference; guests never render a Pinned group.
       conv['pinned'] = False
       conv['pinned_at'] = None
-      if conv['kind'] == 'human_dm':
+      if conv['kind'] in ('human_dm', 'agent_guest'):
         conv['members'] = [guest_person(p) for p in conv['members']]
         conv['default_lead'] = None
         continue
@@ -654,6 +671,12 @@ class GuestsMixin:
         'FROM guest_invites i LEFT JOIN users u ON u.principal_id=i.guest_id '
         'LEFT JOIN principals p ON p.id=i.guest_id ORDER BY i.id DESC')
       items = {r['invite_id']: {**dict(r), 'project_ids': [], 'task_ids': []} for r in rows}
+      for r in self.db.all('SELECT i.id, t.ceiling, t.enabled, t.token_hash IS NOT NULL AS present, '
+                           't.token_prefix, t.rotated_at, t.last_used_at FROM guest_invites i '
+                           'JOIN guest_tokens t ON t.principal_id=i.guest_id'):
+        items[r['id']].update(api_ceiling=r['ceiling'], token_enabled=bool(r['enabled']), has_token=bool(r['present']),
+                              token_prefix=r['token_prefix'], token_rotated_at=r['rotated_at'],
+                              token_last_used_at=r['last_used_at'])
       for table, column in (('guest_projects', 'project_id'), ('guest_tasks', 'task_id')):
         for r in self.db.all(f'SELECT invite_id,{column} FROM {table} ORDER BY invite_id,{column}'):
           items[r['invite_id']][column + 's'].append(r[column])
@@ -666,6 +689,8 @@ class GuestsMixin:
       if not row:
         raise ApiError(404, 'no_guest', 'unknown guest')
       before = self._affected_guest_peers(c, guest_id)
+      if 'api_ceiling' in data:
+        self._guest_ceiling(c, guest_id, data['api_ceiling'], self.owner_principal()['id'])
       self._guest_assignments(c, row['id'], data)
       after = self._affected_guest_peers(c, guest_id)
       for gid in sorted({guest_id} | before | after):
@@ -692,6 +717,7 @@ class GuestsMixin:
       if not u:
         raise ApiError(404, 'no_guest', 'unknown guest')
       before = self._affected_guest_peers(c, guest_id)
+      self._clear_guest_token(c, guest_id, self.owner_principal()['id'])
       c.execute("UPDATE users SET status='disabled' WHERE id=?", (u['id'],))
       c.execute("UPDATE principals SET status='revoked',revoked_at=COALESCE(revoked_at,?) WHERE id=?",
                 (self.now(), guest_id))
@@ -773,6 +799,7 @@ class GuestsMixin:
                         "VALUES ('guest',?,?,'admitted',?,?)", (username, username, now, now)).lastrowid
         uid = c.execute("INSERT INTO users(username,password_hash,role,status,principal_id,created_at) "
                         "VALUES (?,?,'guest','active',?,?)", (username, password_hash, pid, now)).lastrowid
+        c.execute('INSERT INTO guest_tokens(principal_id,updated_at) VALUES (?,?)', (pid, now))
         c.execute('UPDATE guest_invites SET guest_id=?,redeemed_at=? WHERE id=?', (pid, now, row['id']))
         self.events.append(c, 'principal', id=pid, action='admitted')
         for gid in sorted(self._affected_guest_peers(c, pid)):

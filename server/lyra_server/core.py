@@ -27,6 +27,7 @@ from .policy_hooks import PolicyHooksMixin
 from .diary import DiaryMixin
 from .questions import QuestionsMixin
 from .memory import MemoryMixin
+from .skills import SkillsMixin
 from .security import LoginThrottle
 from .watchdog import WatchdogMixin
 from .work_inspector import WorkInspectorMixin
@@ -35,7 +36,7 @@ from .work_inspector import WorkInspectorMixin
 log = logging.getLogger('lyra')
 
 
-class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin, DiaryMixin, AccountsMixin, GuestsMixin,
+class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin, SkillsMixin, DiaryMixin, AccountsMixin, GuestsMixin,
            RegistryMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, CiMixin, BillingMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
@@ -46,6 +47,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Questions
     self.events = EventLog(self.db, clock)
     self.throttle = LoginThrottle(settings.login_max_failures, settings.login_window_sec, clock)
     self._policy_hooks = self._compiled_hooks(self.db.conn)
+    self._init_guest_limits()
     self._init_messaging()
     self._init_registry()
     self._init_questions()

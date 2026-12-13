@@ -71,6 +71,16 @@ Strictly private to you and the Owner (Consuls, peers, and guests receive `403`)
   - `printf '%s\n' "..." | <cli> diary edit [handle] --id <ID> --expected-version <V> [--stdin] [--tags a,b]`
   - `<cli> diary delete [handle] --id <ID> --expected-version <V>`
 
+### On-Demand Managed Skills (`skill`)
+
+Scoped reusable playbooks (`org`, `project`, `charter`, `agent`). Automatic memory deltas carry only catalog metadata (`slug`, `title`, `when_to_use`, `version`); fetch full skill bodies on demand via `skill get` and pass `--known-skills` / `--skill-revision` when driving `memory delta` / `memory ack` manually:
+
+- `<cli> skill list [handle] [--scope org|project|charter|agent] [--project N] [--tier senator] [--agent A] [--status active|proposed|archived] [--q keyword] [--include-body]`
+- `<cli> skill get [handle] --id <ID>` or `<cli> skill get [handle] --scope <SCOPE> --slug <SLUG> [--project N] [--tier senator] [--agent A]`
+- `printf '%s\n' "..." | <cli> skill add [handle] --scope <SCOPE> [--project N] [--tier senator] --slug <SLUG> --title <TITLE> --when <TRIGGER> --stdin` (or `--body <TEXT>`)
+- `<cli> skill edit [handle] --id <ID> --expected-version <V> [--slug <SLUG>] [--title <TITLE>] [--when <TRIGGER>] [--body <TEXT>|--stdin]`
+- `<cli> skill archive|restore|approve|reject|delete [handle] --id <ID> --expected-version <V>`
+
 ## 3. Session Protocol
 
 i. Run `printf '%s\n' <CODE> | <cli> join <handle> --server <URL> --invite -` (or `<cli> link <handle>` when already joined). Optionally pass `--status-file <PATH>` to report model, effort, context percentage, and usage metrics from a JSON statusline snapshot.

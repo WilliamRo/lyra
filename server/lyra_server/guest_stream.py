@@ -72,7 +72,7 @@ class GuestStream:
     chats = {r['id'] for r in rows}
     task_chats = {r['id'] for r in rows if r['kind'] == 'task'}
     dms = {r['id'] for r in db.all("SELECT cv.id FROM conversations cv JOIN conversation_members cm "
-                                   "ON cm.conversation_id=cv.id WHERE cv.kind='human_dm' AND cm.principal_id=?", (gid,))}
+                                   "ON cm.conversation_id=cv.id WHERE cv.kind IN ('human_dm','agent_guest') AND cm.principal_id=?", (gid,))}
     agents = set()
     if task_chats:
       marks = ','.join('?' * len(task_chats))
@@ -99,7 +99,7 @@ class GuestStream:
     if t == 'principal':
       return p.get('action') in ('admitted', 'revoked')
     # A people-to-people chat this guest is in but has not cached yet.
-    return (t in CONV_TYPES and p.get('conversation_kind') == 'human_dm' and p.get('conversation_id') not in self.scope['convs']
+    return (t in CONV_TYPES and p.get('conversation_kind') in ('human_dm', 'agent_guest') and p.get('conversation_id') not in self.scope['convs']
             and self.gid in (p.get('member_ids') or (self.gid,)))
 
   def _wants(self, ev):

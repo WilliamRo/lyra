@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Chat policy (Task #275).** Agents can discuss Bearer authentication with the credential hook set
+  to hard block. Explicit authorization headers and Guest masking keep their existing checks.
+
 - **Sheet actions and chat editors (Task #277, Tier 0).** Save and Cancel stay visible as the form scrolls.
   A pencil in a project or task chat opens the same editor as Projects. A personal notification change
   waits for the record save to succeed, or saves directly if it is the only change. Guests keep

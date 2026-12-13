@@ -16,6 +16,8 @@ THUMB_WIDTH = 240
 THUMB_HEIGHT = 144
 THUMB_MAX_PIXELS = 40_000_000
 THUMB_QUALITY = 80
+VIEW_MAX_EDGE = 2048
+VIEW_QUALITY = 85
 _SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 
 
@@ -62,8 +64,48 @@ def thumbnail_filename(name):
   return safe_filename(name, 'webp')
 
 
-def _render_webp_thumbnail(raw):
-  """Generate a 240x144 WebP thumbnail using optional Pillow; return None to fall back cleanly."""
+def _normalize_webp_mode(opened, img):
+  """Convert image to RGB or RGBA before resizing, preserving PNG tRNS keyed transparency."""
+  opened_info = getattr(opened, 'info', None) or {}
+  img_info = getattr(img, 'info', None) or {}
+  trns = opened_info.get('transparency')
+  if trns is None:
+    trns = img_info.get('transparency')
+  has_trns = (
+    bool(getattr(opened, 'has_transparency_data', False))
+    or bool(getattr(img, 'has_transparency_data', False))
+    or trns is not None
+  )
+  mode = img.mode
+  if mode in ('RGBA', 'LA', 'PA', 'RGBa', 'La'):
+    return img if mode == 'RGBA' else img.convert('RGBA')
+  if has_trns:
+    if mode == 'P':
+      if trns is not None and 'transparency' not in img_info:
+        img.info['transparency'] = trns
+      return img.convert('RGBA')
+    if mode == 'L' and type(trns) is int and 0 <= trns <= 255:
+      alpha = img.point([0 if i == trns else 255 for i in range(256)])
+      rgba = img.convert('RGBA')
+      rgba.putalpha(alpha)
+      return rgba
+    if mode == 'RGB' and isinstance(trns, tuple) and len(trns) == 3 \
+        and all(type(v) is int and 0 <= v <= 255 for v in trns):
+      from PIL import ImageChops
+      r, g, b = img.split()
+      mr = r.point([0 if i == trns[0] else 255 for i in range(256)])
+      mg = g.point([0 if i == trns[1] else 255 for i in range(256)])
+      mb = b.point([0 if i == trns[2] else 255 for i in range(256)])
+      alpha = ImageChops.lighter(ImageChops.lighter(mr, mg), mb)
+      rgba = img.convert('RGBA')
+      rgba.putalpha(alpha)
+      return rgba
+    return None
+  return img if mode == 'RGB' else img.convert('RGB')
+
+
+def _render_webp(raw, *, size, quality, fit_exact=False, reject_animated=False, require_smaller=False):
+  """Generate a resized WebP rendition using optional Pillow; return None to fall back cleanly."""
   try:
     from PIL import Image, ImageOps
   except ImportError:
@@ -75,26 +117,39 @@ def _render_webp_thumbnail(raw):
       if opened.width <= 0 or opened.height <= 0 or (opened.width * opened.height) > THUMB_MAX_PIXELS:
         return None
       if getattr(opened, 'is_animated', False) or getattr(opened, 'n_frames', 1) > 1:
+        if reject_animated:
+          return None
         opened.seek(0)
-      img = ImageOps.exif_transpose(opened)
-      has_alpha = img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info)
-      if has_alpha:
-        if img.mode != 'RGBA':
-          img = img.convert('RGBA')
-      elif img.mode != 'RGB':
-        img = img.convert('RGB')
+      img = _normalize_webp_mode(opened, ImageOps.exif_transpose(opened))
+      if img is None:
+        return None
       resampling = getattr(getattr(Image, 'Resampling', Image), 'LANCZOS')
-      if img.width > THUMB_WIDTH or img.height > THUMB_HEIGHT:
-        if img.width >= THUMB_WIDTH and img.height >= THUMB_HEIGHT:
-          img = ImageOps.fit(img, (THUMB_WIDTH, THUMB_HEIGHT), method=resampling)
+      max_w, max_h = size
+      if img.width > max_w or img.height > max_h:
+        if fit_exact and img.width >= max_w and img.height >= max_h:
+          img = ImageOps.fit(img, (max_w, max_h), method=resampling)
         else:
-          img.thumbnail((THUMB_WIDTH, THUMB_HEIGHT), resampling)
+          img.thumbnail((max_w, max_h), resampling)
       buf = io.BytesIO()
       # Strip EXIF/ICC metadata by omitting exif/icc_profile kwargs.
-      img.save(buf, format='WEBP', quality=THUMB_QUALITY, method=4)
-      return buf.getvalue()
+      img.save(buf, format='WEBP', quality=quality, method=4)
+      out = buf.getvalue()
+      if require_smaller and (not out or len(out) >= len(raw)):
+        return None
+      return out
   except Exception:
     return None
+
+
+def _render_webp_thumbnail(raw):
+  """Generate a 240x144 WebP thumbnail using optional Pillow; return None to fall back cleanly."""
+  return _render_webp(raw, size=(THUMB_WIDTH, THUMB_HEIGHT), quality=THUMB_QUALITY, fit_exact=True)
+
+
+def _render_webp_viewer(raw):
+  """Generate a <=2048px WebP viewer rendition using optional Pillow; return None to fall back cleanly."""
+  return _render_webp(raw, size=(VIEW_MAX_EDGE, VIEW_MAX_EDGE), quality=VIEW_QUALITY,
+                      reject_animated=True, require_smaller=True)
 
 
 def attachment_view(row, root):
@@ -154,6 +209,12 @@ class AttachmentMixin:
           raise ApiError(403, 'attachment_forbidden', 'choose an assigned chat for this attachment')
         if conversation_id is not None:
           conv = c.execute('SELECT kind FROM conversations WHERE id=?', (conversation_id,)).fetchone()
+          if conv and conv['kind'] == 'agent_guest':
+            if uploader['kind'] == 'guest':
+              from .guests import guest_one_way
+              raise guest_one_way()
+            if not self._is_member(c, conversation_id, uploader['id']):
+              raise ApiError(403, 'attachment_forbidden', 'you are not in this conversation')
           if conv and conv['kind'] == 'human_dm':
             if uploader['kind'] not in ('owner', 'guest') or not self._is_member(c, conversation_id, uploader['id']):
               raise ApiError(403, 'attachment_forbidden', 'you are not in this conversation')
@@ -183,6 +244,8 @@ class AttachmentMixin:
 
   def read_attachment(self, viewer, aid, include_all=False, *, metadata_only=False):
     with self.db.lock:
+      if 'guest_digest' in viewer.keys():
+        self.guest_ceiling_now(self.db.conn, viewer)
       row = self.db.one('SELECT a.*, m.conversation_id, cv.kind AS conversation_kind FROM attachments a '
                         'LEFT JOIN message_attachments ma ON ma.attachment_id=a.id '
                         'LEFT JOIN messages m ON m.id=ma.message_id '
@@ -191,7 +254,9 @@ class AttachmentMixin:
         raise ApiError(404, 'no_attachment', 'unknown attachment')
       cid = row['conversation_id']
       if cid is None:
-        allowed = row['uploader_id'] == viewer['id']
+        allowed = row['uploader_id'] == viewer['id'] and 'guest_digest' not in viewer.keys()
+      elif row['conversation_kind'] == 'agent_guest':
+        allowed = viewer['kind'] == 'owner' or self._can_chat(self.db.conn, cid, viewer)
       elif row['conversation_kind'] == 'human_dm':
         allowed = viewer['kind'] in ('owner', 'guest') and self._is_member(self.db.conn, cid, viewer['id'])
       else:
@@ -201,18 +266,18 @@ class AttachmentMixin:
         allowed = staged and self._can_chat(self.db.conn, staged[0], viewer)
       if not allowed:
         raise ApiError(403, 'attachment_forbidden', 'attachment is private')
-      try:
-        path = self.settings.attachments_path / row['storage_relpath']
-        if metadata_only:
-          path.stat()
-          return row, None
-        data = path.read_bytes()
-      except FileNotFoundError:
-        raise ApiError(410, 'attachment_gone', 'No longer available') from None
-      return row, data
+      path = self.settings.attachments_path / row['storage_relpath']
+    # Release db.lock before stat/read_bytes so attachment I/O never stalls API or SSE traffic.
+    try:
+      if metadata_only:
+        path.stat()
+        return row, None
+      data = path.read_bytes()
+    except FileNotFoundError:
+      raise ApiError(410, 'attachment_gone', 'No longer available') from None
+    return row, data
 
-  def read_attachment_thumbnail(self, viewer, aid, include_all=False):
-    """Return (row, bytes, is_webp_thumb) after exact read_attachment auth/scope & existence checks."""
+  def _read_cached_webp(self, viewer, aid, include_all, suffix, renderer, *, require_smaller=False):
     row, _ = self.read_attachment(viewer, aid, include_all=include_all, metadata_only=True)
     orig_path = self.settings.attachments_path / row['storage_relpath']
     if row['mime_type'] in FILE_TYPES.values():
@@ -223,8 +288,7 @@ class AttachmentMixin:
     digest = row['sha256'] or ''
     cache_path = None
     if _SHA256_RE.fullmatch(digest):
-      thumbs_dir = self.settings.thumbs_path
-      cache_path = thumbs_dir / f'{digest}_{THUMB_WIDTH}x{THUMB_HEIGHT}.webp'
+      cache_path = self.settings.thumbs_path / f'{digest}_{suffix}.webp'
       try:
         if cache_path.is_file():
           cached = cache_path.read_bytes()
@@ -236,8 +300,8 @@ class AttachmentMixin:
       raw = orig_path.read_bytes()
     except FileNotFoundError:
       raise ApiError(410, 'attachment_gone', 'No longer available') from None
-    thumb = _render_webp_thumbnail(raw)
-    if thumb is None:
+    rendered = renderer(raw)
+    if rendered is None or (require_smaller and len(rendered) >= len(raw)):
       return row, raw, False
     if cache_path is not None:
       tmp = None
@@ -245,7 +309,7 @@ class AttachmentMixin:
         cache_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=cache_path.parent, suffix='.tmp')
         with os.fdopen(fd, 'wb') as out:
-          out.write(thumb)
+          out.write(rendered)
         os.replace(tmp, cache_path)
         tmp = None
       except OSError:
@@ -256,7 +320,19 @@ class AttachmentMixin:
             os.unlink(tmp)
           except OSError:
             pass
-    return row, thumb, True
+    return row, rendered, True
+
+  def read_attachment_thumbnail(self, viewer, aid, include_all=False):
+    """Return (row, bytes, is_webp_thumb) after exact read_attachment auth/scope & existence checks."""
+    return self._read_cached_webp(
+      viewer, aid, include_all, f'{THUMB_WIDTH}x{THUMB_HEIGHT}', _render_webp_thumbnail,
+    )
+
+  def read_attachment_viewer(self, viewer, aid, include_all=False):
+    """Return (row, bytes, is_webp_view) after exact read_attachment auth/scope & existence checks."""
+    return self._read_cached_webp(
+      viewer, aid, include_all, f'view_{VIEW_MAX_EDGE}', _render_webp_viewer, require_smaller=True,
+    )
 
   def prune_orphan_thumbs(self, c=None):
     """Delete cached thumbnails whose content hash is no longer referenced by any attachment."""

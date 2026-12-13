@@ -46,6 +46,8 @@ class PinsMixin:
       return False, 'forbidden', 'not allowed'
     if actor['status'] != 'admitted':
       return False, 'revoked', 'account access revoked'
+    if conv['kind'] == 'agent_guest':
+      return False, 'read_only', 'pinning unavailable in this chat'
     if actor['kind'] == 'guest':
       return False, 'pin_forbidden', 'guests cannot pin or unpin messages'
     if conv['kind'] == 'human_dm':
@@ -77,7 +79,7 @@ class PinsMixin:
         if viewer['kind'] not in ('owner', 'guest') or not self._is_member(c, conv_id, viewer['id']):
           raise ApiError(403, 'not_member', 'you are not in this conversation')
       member = self._can_chat(c, conv_id, viewer)
-      if not member and not include_all:
+      if not member and (not include_all or (conv['kind'] == 'agent_guest' and viewer['kind'] != 'owner')):
         raise ApiError(403, 'not_member', 'you are not in this conversation')
       return conv
     ok, code, msg = self._can_pin_in_conv(c, conv, viewer)

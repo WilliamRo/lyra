@@ -68,6 +68,76 @@ class MentionFallbackTests(ServerCase):
 
 
 class MentionDeliveryTests(ServerCase):
+  def test_direct_owner_replies_notify_once_without_changing_group_routing(self):
+    owner = self.owner()
+    agent = self.agent(owner, 'responder')
+    peer = self.agent(owner, 'peer')
+    project = self.api(owner, 'POST', 'projects', {
+      'name': 'Replies', 'pm_principal_id': agent.pid, 'member_ids': [peer.pid]})['project']
+    task = self.api(owner, 'POST', f"projects/{project['id']}/tasks", {
+      'title': 'Replies', 'assignee_ids': [agent.pid, peer.pid]})['task']
+    guest = Client(self.base)
+    invite = self.api(owner, 'POST', 'admin/guests/invites', {'project_ids': [project['id']]})
+    self.api(guest, 'POST', 'auth/guest/signup', {
+      'code': invite['code'], 'username': 'reply-guest', 'password': PASSWORD})
+
+    def summary(viewer, cid):
+      return next(c for c in self.api(viewer, 'GET', 'conversations')['conversations'] if c['id'] == cid)
+
+    for group in (project, task):
+      cid = group['conversation_id']
+      path = f'conversations/{cid}/messages'
+      parent = self.api(owner, 'POST', path, {'body': 'Please confirm'})['message']
+      reply = f"messages/{parent['id']}/reply"
+      self.api(owner, 'POST', reply, {'body': 'Self reply'})
+      self.api(agent, 'POST', path, {'body': '> @owner Please confirm'})
+      other = self.api(peer, 'POST', path, {'body': 'Unrelated'})['message']
+      self.api(agent, 'POST', f"messages/{other['id']}/reply", {'body': 'For peer'})
+      self.assertEqual(summary(owner, cid)['unread_mention_count'], 0)
+      for body, handles in [('Confirmed', []), ('@peer check', ['peer']), ('@OWNER @owner', ['owner'])]:
+        with self.subTest(cid=cid, body=body):
+          self.api(owner, 'POST', f'conversations/{cid}/read', {})
+          data = {'body': body, 'client_msg_id': f'reply-{cid}-{body}'}
+          cursor = self.app.events.latest_id()
+          msg = self.api(agent, 'POST', reply, data)['message']
+          self.assertEqual((msg['body'], msg['mentions']), (body, handles))
+          self.assertEqual([d['handle'] for d in msg['deliveries']], ['peer'] if 'peer' in handles else [])
+          self.assertTrue(self.api(agent, 'POST', reply, data)['duplicate'])
+          events = [e['payload'] for e in self.app.events.since(cursor) if e['type'] == 'message']
+          self.assertEqual([(e['id'], e['mentions_owner']) for e in events], [(msg['id'], True)])
+          row = summary(owner, cid)
+          self.assertEqual((row['unread_count'], row['unread_mention_count'],
+                            row['first_unread_mention_id']), (1, 1, msg['id']))
+          self.assertTrue(row['last']['mentions_me'] and row['last']['mentions_owner'])
+          guest_row = summary(guest, cid)
+          self.assertEqual(guest_row['unread_mention_count'], 0)
+          self.assertFalse(guest_row['last']['mentions_me'])
+          self.assertNotIn('mentions_owner', guest_row['last'])
+          self.api(owner, 'POST', f'conversations/{cid}/read', {'last_read_message_id': msg['id']})
+          self.assertTrue(self.api(agent, 'POST', reply, data)['duplicate'])
+          self.assertEqual(summary(owner, cid)['unread_mention_count'], 0)
+
+      self.api(owner, 'POST', f'conversations/{cid}/read', {})
+      self.api(guest, 'POST', reply, {'body': 'Guest reply'})
+      self.assertEqual(summary(owner, cid)['unread_mention_count'], 1)
+
+  def test_owner_comment_and_dm_replies_do_not_create_implicit_mentions(self):
+    owner = self.owner()
+    agent = self.agent(owner, 'commenter')
+    project = self.api(owner, 'POST', 'projects', {
+      'name': 'Comments', 'pm_principal_id': agent.pid})['project']
+    root = self.api(agent, 'POST', f"conversations/{project['conversation_id']}/messages",
+                    {'body': 'Proposal'})['message']
+    comment = self.api(owner, 'POST', f"messages/{root['id']}/comments",
+                       {'quote_text': 'Proposal', 'body': 'Any update?'})['message']
+    dm = self.api(owner, 'POST', 'messages', {'to': 'commenter', 'body': 'Update?'})['message']
+    for parent in (comment, dm):
+      cursor = self.app.events.latest_id()
+      msg = self.api(agent, 'POST', f"messages/{parent['id']}/reply", {'body': 'Updated'})['message']
+      self.assertIsNone(self.app.db.one('SELECT 1 FROM message_mentions WHERE message_id=?', (msg['id'],)))
+      event = next(e for e in self.app.events.since(cursor) if e['type'] in ('comment', 'message'))
+      self.assertFalse(event['payload'].get('mentions_owner'))
+
   def test_group_mentions_queue_and_owner_notifications(self):
     owner = self.owner()
     writer = self.agent(owner, 'writer')

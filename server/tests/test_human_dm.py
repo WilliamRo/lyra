@@ -296,9 +296,9 @@ class HumanDmAndMentionsTests(ServerCase):
     self.assertEqual(guest_a.call('POST', '/api/v1/messages', {'to': 'rbac-helper', 'body': 'nope'})[0], 403)
     self.assertEqual(guest_a.call('POST', '/api/v1/messages', {'to': helper.pid, 'body': 'nope'})[0], 403)
 
-    # Regular Agent (shares project -> 403) & unshared Consul (anti-enumeration -> 404), and BOTH
+    # Regular Agent (shares project -> 200) & unshared Consul (anti-enumeration -> 404), and BOTH
     # (including Consul can_read_all=True) are strictly 403 on ALL direct human_dm endpoints.
-    self.assertEqual(helper.call('POST', '/api/v1/messages', {'to': 'iso-a', 'body': 'agent to guest'})[0], 403)
+    self.assertEqual(helper.call('POST', '/api/v1/messages', {'to': 'iso-a', 'body': 'agent to guest'})[0], 200)
     st_con, err_con = consul.call('POST', '/api/v1/messages', {'to': 'iso-a', 'body': 'consul to guest'})
     self.assertEqual((st_con, err_con.get('error')), (404, 'no_recipient'))
     for actor, label in ((helper, 'agent'), (consul, 'consul')):
@@ -553,7 +553,7 @@ class HumanDmAndMentionsTests(ServerCase):
 
   def test_v22_to_v23_migration_and_restart_persistence(self):
     self.assertIn('message_mentions', backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 40)
+    self.assertEqual(SCHEMA_VERSION, 42)
 
     data_dir = Path(tmpdir())
     try:

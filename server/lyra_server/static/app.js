@@ -376,15 +376,7 @@ if (typeof document !== 'undefined') {
     const img = ev.target && ev.target.closest && ev.target.closest(IMGPOP_THUMBS_SEL);
     if (!img) return;
     ev.preventDefault();
-    const link = img.closest('a');
-    const src = img.dataset.fullSrc || img.currentSrc || img.src;
-    const href = link ? link.href : (img.dataset.fullSrc || img.src);
-    ensureImgPop().then((pop) => {
-      if (pop && pop.open) {
-        pop.enhance(img);
-        pop.open(src, { alt: img.alt, href, trigger: img });
-      }
-    }).catch(() => {});
+    ensureImgPop().then((pop) => { if (pop?.openThumb) { pop.enhance(img); pop.openThumb(img); } }).catch(() => {});
   }, true);
 }
 const B = window.LyraBoard;          // pure board rules (board.js)
@@ -769,7 +761,7 @@ const ICONS = {
   more: 'M6 12h.01M12 12h.01M18 12h.01',
   archive: 'M4 5.5h16v4H4zM5.5 9.5V19h13V9.5M10 13h4',
   check: 'M5 12.5l4.5 4.5L19 7.5',
-  edit: 'M4 20h4l10.5-10.5-4-4L4 16v4zM13.5 6.5l4 4',
+  edit: 'M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z',
   newTab: 'M14 4h6v6M10 14L20 4M18 14v5a1 1 0 01-1 1H5a1 1 0 01-1-1V7a1 1 0 011-1h5',
   reply: 'M9 14L4 9l5-5M4 9h10.5a5.5 5.5 0 010 11H12',
   star: 'M12 3.5l2.6 5.3 5.9.8-4.2 4.1 1 5.8L12 16.7 6.7 19.5l1-5.8-4.2-4.1 5.9-.8z',
@@ -789,8 +781,8 @@ const ICONS = {
   insert: 'M10 4h4M12 4v16M10 20h4',
   grip: 'M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01',
   warn: 'M12 3.6L2.6 20h18.8zM12 9.6v4.6M12 16.8v.3',
-  tray: 'M3.5 13h5l1.5 2.5h4l1.5-2.5h5M6 5.5h12l2.5 7.5v5a1.5 1.5 0 01-1.5 1.5H5A1.5 1.5 0 013.5 18v-5z',
-  book: 'M6 4.5h12v15H6zM9.5 4.5v15M12.5 9h3',
+  tray: 'M22 12h-6l-2 3h-4l-2-3H2M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z',
+  book: 'M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20M8 11h8M8 7h6',
   clock: 'M12 21a9 9 0 100-18 9 9 0 000 18zM12 7.5V12l3 2',
 };
 function icon(name, size) {
@@ -804,7 +796,7 @@ function icon(name, size) {
   p.setAttribute('d', ICONS[name]);
   p.setAttribute('fill', 'none');
   p.setAttribute('stroke', 'currentColor');
-  p.setAttribute('stroke-width', '2');
+  p.setAttribute('stroke-width', name === 'tray' || name === 'book' || name === 'edit' ? '1.65' : '2');
   p.setAttribute('stroke-linecap', 'round');
   p.setAttribute('stroke-linejoin', 'round');
   svg.append(p);
@@ -1156,6 +1148,7 @@ function showLogin(ended = false) {
   $('hash-menu')?.querySelectorAll('.hash-menu-header span, .hash-menu-header code').forEach((n) => { n.textContent = ''; });
   _zapText(['unread-note', 'sv-error', 'host-dialog-host', 'host-error', 'pool-dialog-detected', 'pool-dialog-error', 'av-preview-name', 'av-preview-handle', 'av-error']);
   if (window.LyraGuestAdmin && document.getElementById('guest-admin-content')) window.LyraGuestAdmin.clear();
+  window.LyraGuestToken?.clear();
   favorites.reset();
   S.focusedAgentId = null;
   S.lastEditable = null;
@@ -1199,7 +1192,8 @@ function showLogin(ended = false) {
   convScrollPos.clear();
   lastScrolledChatTabKey = null;
   renderChatTabs();
-  clearProjectMemory();
+  if (typeof clearProjectMemory === 'function') clearProjectMemory();
+  else { clearRefTipMemoryCache(); S.memoryCollapsed.clear(); }
   projectDetails = null;
   storageSnapshot = null;
   window.clearSenateNotebooks?.();             // senate-panel.js, only once the Senate bundle has loaded
@@ -1252,9 +1246,9 @@ function showLogin(ended = false) {
 function renderIdentityChip() {
   const chip = $('guest-identity');
   const face = viewer();
-  const hint = face.display_name + ', ' + face.kind + (mqPhone.matches ? '. Open account.' : '. Change your avatar.');
+  const hint = face.display_name + ', ' + face.kind + '. Open account.';
   chip.hidden = false;
-  chip.disabled = !S.board && !mqPhone.matches;
+  chip.disabled = false;
   chip.setAttribute('aria-label', hint);
   chip.dataset.tip = hint;
   chip.replaceChildren(avatar(face, 'sm'), h('span', {class: 'me-name', text: face.display_name}));
@@ -1542,6 +1536,14 @@ async function openGuestAdmin() {
   openNow();
 }
 
+$('av-guest-api').addEventListener('click', () => {
+  if (!isGuest()) return;
+  if ($('avatar-dialog').open) $('avatar-dialog').close();
+  MOD.lazy?.load('guest-token').then(
+    () => isGuest() && window.LyraGuestToken?.open({ api, copyText, returnFocus: $('guest-identity') }),
+    (e) => toast(e.message || 'Load failed.', 'bad'));
+});
+
 function loadView() {
   S.view = store ? store.view.load(viewCtx()) : {
     activeTab: 'chats', agentGroupMode: 'machine', expandedAgentIds: [], expandedMachineIds: [],
@@ -1607,6 +1609,7 @@ function setTab(tab, readThread = false) {
   trackRecentView();
   if (tab === 'agents' && !isGuest() && !MOD.lazy?.isSaveData?.()) ensureRosterReorder().catch(() => {});
   if (tab === 'guests') openGuestAdmin();
+  else window.LyraGuestAdmin?.clearReveal();
   if (tab === 'projects') renderProjects(true);
   if (tab === 'chats') {
     if (readThread) allowDisplayedThreadRead();
@@ -1639,7 +1642,7 @@ function renderTabs() {
     loadStorageSnapshot();
     if (S.board) renderSenate(true);
   }
-  syncProjectMemory();
+  if (typeof syncProjectMemory === 'function') syncProjectMemory();
   window.syncSenateNotebooks?.();
 }
 
@@ -1972,8 +1975,8 @@ function applyConvArchiveMeta(meta, { replace = false } = {}) {
 
 function convArchiveGroup(c) {
   if (!c) return 'group';
-  if (c.kind === 'owner_agent' || c.kind === 'human_dm') return 'dm';
-  if (c.kind === 'agent_agent') return 'team';
+  if (B.isTeam(c)) return 'team';
+  if (c.kind === 'owner_agent' || c.kind === 'human_dm' || c.kind === 'agent_guest') return 'dm';
   return 'group';
 }
 
@@ -2549,7 +2552,7 @@ function invalidate(flags) {
 
 const EVENT_TYPES = ['favorite', 'presence', 'principal', 'guest_scope', 'invite', 'pool', 'host', 'roster_order', 'project', 'message', 'message_state',
   'message_progress', 'queue_reordered', 'reaction', 'question', 'comment', 'pin', 'conversation', 'server', 'role_badge', 'memory', 'memory_read',
-  'diary', 'consul_wake', 'task_work', 'ci', 'replay_end', 'reset', 'tick'];
+  'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'replay_end', 'reset', 'tick'];
 
 function stopEvents() {
   if (S.es) { S.es.close(); S.es = null; }
@@ -2566,6 +2569,7 @@ function sseEvent(t, ev) {
   S.conn.lastBeat = Date.now();
   clearTimeout(S.resync.replayTimer);
   S.resync.replayTimer = null;
+  if (isGuest()) window.LyraGuestToken?.refresh();
   startResync(ev.lastEventId || null);
 }
 
@@ -2723,7 +2727,8 @@ async function startResync(latest, opts) {
   r.mode = 'full';
   S.cache.clear();                          // events may have been missed: no cached tail is trusted
   S.pinsCache.clear();
-  invalidateProjectMemory();
+  clearRefTipMemoryCache();
+  if (typeof invalidateProjectMemory === 'function') invalidateProjectMemory();
   if (!isGuest()) {
     window.invalidateOrgNotebooks?.();
     window.invalidateCharterNotebooks?.();
@@ -2887,10 +2892,13 @@ function onEvent(type, ev) {
         break;
       }
       safeRefreshMemoryCitations();
-      if (d.scope === 'project') invalidateProjectMemory(d.scope_id);
+      if (d.scope === 'project') { clearRefTipMemoryCache(d.scope_id); if (typeof invalidateProjectMemory === 'function') invalidateProjectMemory(d.scope_id); }
       if (d.scope === 'org') window.invalidateOrgNotebooks?.();
       if (d.scope === 'charter') window.invalidateCharterNotebooks?.(d.tier);
       if ((d.scope === 'org' || d.scope === 'charter') && Number.isInteger(d.revision)) invalidate({ board: true });
+      break;
+    case 'skill':
+      window.LyraSkills?.onEvent(d);
       break;
     case 'diary':
       if (agentMemoryDrawer) agentMemoryDrawer.onDiaryEvent(d);
@@ -2948,7 +2956,8 @@ function onEvent(type, ev) {
       if (!isGuest() && currentTab() === 'guests' && window.LyraGuestAdmin) window.LyraGuestAdmin.refresh();
       break;
     case 'principal': {
-      invalidateProjectMemory();
+      clearRefTipMemoryCache();
+  if (typeof invalidateProjectMemory === 'function') invalidateProjectMemory();
       window.invalidateOrgNotebooks?.();
       window.invalidateCharterNotebooks?.();
       safeRefreshMemoryCitations();
@@ -3143,29 +3152,12 @@ function syncComposerPlaceholder() {
 }
 syncComposerPlaceholder();
 mqHideKbdHints.addEventListener('change', syncComposerPlaceholder);
-const wordmark = document.querySelector('.topbar .wordmark');
-const phoneWordmark = [...wordmark.childNodes];
-function renderWordmark() {
-  // One text run preserves the desktop font's original glyph spacing.
-  if (mqPhone.matches) wordmark.replaceChildren(...phoneWordmark);
-  else wordmark.textContent = 'Lyra';
-}
-renderWordmark();
 mqPhone.addEventListener('change', () => {
-  renderWordmark();
-  const focusAccount = mqPhone.matches && $('notify-menu').contains(document.activeElement);
   closeNotifyMenu(false);
-  if (S.me) renderIdentityChip();
-  if (focusAccount) $('guest-identity').focus({ preventScroll: true });
-  if ($('avatar-dialog').open && !mqPhone.matches && !AV.target) {
-    $('avatar-dialog').close();
-    (S.board ? $('guest-identity') : $('logout')).focus({ preventScroll: true });
-  } else if ($('avatar-dialog').open) {
-    const wasPhoneSelf = !!$('avatar-dialog').dataset.view;
-    const phoneFieldFocused = document.activeElement === $('avatar-dialog-title') || $('av-account').contains(document.activeElement);
+  if ($('avatar-dialog').open && !$('avatar-dialog').dataset.view) {
+    const titleFocused = document.activeElement === $('avatar-dialog-title');
     syncAvatarLayout();
-    if ($('avatar-dialog').dataset.view) focusPhoneAvatar();
-    else if (!mqPhone.matches && (phoneFieldFocused || wasPhoneSelf)) focusAvatarField(avatarFields()[0]);
+    if (!mqPhone.matches && titleFocused) focusAvatarField(avatarFields()[0]);
   }
   if (!S.view) return;
   if (!mqPhone.matches && typeof clearMemberSettings === 'function') clearMemberSettings();
@@ -3358,7 +3350,7 @@ async function noticeMessage(c, event) {
   }
   if (sender == null || sender === viewer().id || isMuted(sender)) return null;
   if (!group) {
-    if (c.kind === 'human_dm') return { id: event.id, sender, mention: false, preview: preview && B.plainExcerpt(preview) };
+    if (c.kind === 'human_dm' || (c.kind === 'agent_guest' && !B.isTeam(c))) return { id: event.id, sender, mention: false, preview: preview && B.plainExcerpt(preview) };
     if (c.kind !== 'owner_agent' || event.state !== 'delivered') return null;
   }
   return { id: event.id, sender, mention, preview: preview && B.plainExcerpt(preview) };
@@ -3416,7 +3408,7 @@ function notifyNewMessages() {
     }
     await Promise.all(Array.from(burst, ([id, events]) => {
       const c = S.convs.find(x => x.id === id);
-      if (c && (B.isGroup(c) || c.kind === 'owner_agent' || c.kind === 'human_dm')) return notifyBurst(c, events, epoch);
+      if (c && (B.isGroup(c) || c.kind === 'owner_agent' || c.kind === 'human_dm' || (c.kind === 'agent_guest' && !B.isTeam(c)))) return notifyBurst(c, events, epoch);
     }));
   };
   S.noticeDrain = S.noticeDrain.then(drain, drain);
@@ -3813,7 +3805,7 @@ function findMemoryEntryNow(id, scopeId) {
   const mc = getMemoryCitationsState();
   if (scopeId === 'org') return (mc?.org || []).find((e) => e.id === id) || null;
   if (String(scopeId).startsWith('charter:')) return (mc?.charter || []).find((e) => e.id === id) || null;
-  const cached = projectMemory.cache.get(scopeId);
+  const cached = typeof projectMemory !== 'undefined' ? projectMemory.cache.get(scopeId) : null;
   if (cached && !cached.dirty && cached.data && Array.isArray(cached.data.entries)) {
     const hit = cached.data.entries.find((e) => e.id === id);
     if (hit) return hit;
@@ -4308,7 +4300,7 @@ function agentDetails(a, id) {
     mcp ? null : h('button', { type: 'button', class: 'work-link', 'data-act': 'work-inspector', 'data-tip': 'Inspect live work and waiting queue',
       onclick: (ev) => openWorkInspector(a.id, ev.currentTarget) },
     'Queue', h('span', { class: 'muted', text: ` · ${a.waiting || 0} waiting${a.unconfirmed ? `, ${a.unconfirmed} unconfirmed` : ''}` })),
-    h('button', { type: 'button', class: 'work-link', 'data-act': 'agent-memory', 'data-tip': 'Inspect agent memory and private diary',
+    h('button', { type: 'button', class: 'work-link', 'data-act': 'agent-memory', 'data-tip': 'Inspect agent knowledge and private diary',
       onclick: (ev) => openAgentMemoryDrawer(a.id, ev.currentTarget) }, 'Memory & diary'));
 
   const supportsCompact = a.status === 'admitted' && p.capabilities?.compact === true;
@@ -5206,7 +5198,7 @@ function quotaBars(pool) {
 }
 
 // Task #264: the server formats the Owner's spend labels; the Spend Sheet loads with the Senate bundle.
-const openSpend = (q, el) => isGuest() ? Promise.resolve() : ensureSenate().then(() => window.LyraSpend.open(q, el), () => toast('Could not load spend details', 'bad'));
+const openSpend = (q, el) => isGuest() ? Promise.resolve() : Promise.all([ensureSenate(), ensureDrawerResize()]).then(() => window.LyraSpend.open(q, el), () => toast('Could not load spend details', 'bad'));
 function spendNode(pool) {
   const s = pool.spend || {}, m = pool.month;
   let cap = null;
@@ -5259,7 +5251,7 @@ function poolGroup(pool, agents) {
   const phrase = (hay, needle) => (' ' + hay + ' ').includes(' ' + needle + ' ');
   const distinct = (v) => {
     const k = norm(v);
-    if (!k || seen.some((x) => x === k || phrase(x, k))) return null;   // also "Ultra" inside "Google AI Ultra"
+    if (!k || seen.some((x) => x === k || phrase(x, k) || (k.length >= 3 && x.includes(k)))) return null;   // also "Ultra" / "Grok" inside "SuperGrok Heavy"
     seen.push(k);
     return v;
   };
@@ -6071,9 +6063,10 @@ const [accountContent, editHeader] = $('av-phone-layout').content.children;
 function mountPhoneAvatar(phone) {
   const form = $('avatar-form'), account = $('av-account');
   if (phone === (account.parentElement === $('avatar-dialog'))) return;
-  const desktop = $('av-desktop-notify'), group = $('av-group-mentions'), exit = $('av-signout');
+  const desktop = $('av-desktop-notify'), group = $('av-group-mentions'), exit = $('av-signout'), apiBtn = $('av-guest-api');
   if (phone) {
     accountContent.querySelector('#av-notify-rows').prepend(group, desktop);
+    accountContent.querySelector('#av-profile').after(apiBtn);
     accountContent.querySelector('#av-exit-group').append(exit);
     account.append(accountContent);
     form.before(account, editHeader);
@@ -6086,7 +6079,7 @@ function mountPhoneAvatar(phone) {
     account.append(exit);
     accountContent.remove();
     editHeader.remove();
-    form.querySelector('.av-preview').after(account);
+    form.querySelector('.av-preview').after(apiBtn, account);
   }
 }
 
@@ -6105,22 +6098,23 @@ function focusPhoneAvatar(returning = false) {
 
 function syncAvatarLayout() {
   const dialog = $('avatar-dialog'), form = $('avatar-form');
-  const phoneSelf = mqPhone.matches && AV.kind === 'self';
-  mountPhoneAvatar(phoneSelf);
+  const selfView = AV.kind === 'self';
+  mountPhoneAvatar(selfView);
   const title = $('avatar-dialog-title');
   if (mqPhone.matches) title.tabIndex = -1;
   else title.removeAttribute('tabindex');
-  title.toggleAttribute('autofocus', mqPhone.matches && !phoneSelf);
-  const overview = phoneSelf && AV.mobileView === 'account';
-  // Account can cover an active desktop edit. Reuse that draft when Profile opens again.
+  title.toggleAttribute('autofocus', mqPhone.matches && !selfView);
+  const overview = selfView && AV.mobileView === 'account';
+  // Account can cover an active edit. Reuse that draft when Profile opens again.
   if (!overview && AV.target && !AV.draft) {
     if (AV.kind === 'self') AV.target = viewer();
     prepareAvatarDraft();
   }
   form.hidden = overview;
   $('av-account').hidden = !overview;
-  dialog.setAttribute('aria-labelledby', phoneSelf ? (overview ? 'av-account-title' : 'av-edit-title') : title.id);
-  if (!phoneSelf) { delete dialog.dataset.view; return; }
+  $('av-guest-api').hidden = !(AV.kind === 'self' && !!AV.target && isGuest());
+  dialog.setAttribute('aria-labelledby', selfView ? (overview ? 'av-account-title' : 'av-edit-title') : title.id);
+  if (!selfView) { delete dialog.dataset.view; return; }
   dialog.dataset.view = AV.mobileView;
   editHeader.hidden = overview;
   $('av-edit-title').textContent = isGuest() ? 'Edit avatar' : 'Your avatar';
@@ -6302,7 +6296,7 @@ function avatarFields() {
   if (view === 'account') return [$('av-account-title'), ...$('av-account').querySelectorAll('button')]
     .filter(el => !el.closest('[hidden]') && !el.disabled);
   const phone = view === 'edit' ? [$('av-back'), $('av-edit-close')] : mqPhone.matches ? [$('avatar-dialog-title')] : [];
-  return [...phone, $('av-name'), ...$('av-mcp').querySelectorAll('select:not([aria-hidden="true"]),.select-trigger:not([aria-hidden="true"]),input,#av-readall'),
+  return [...phone, $('av-guest-api'), $('av-name'), ...$('av-mcp').querySelectorAll('select:not([aria-hidden="true"]),.select-trigger:not([aria-hidden="true"]),input,#av-readall'),
     $('av-icons'), $('av-colors'), $('av-upload'), $('av-remove'),
     $('avatar-form').querySelector('[data-close]'), $('av-save')].filter((el) => !el.closest('[hidden]') && !el.disabled);
 }
@@ -6661,11 +6655,16 @@ function humanSharedText(conv, peer) {
 
 function convAgents(c) { return (c.members || []).filter((m) => m.kind === 'agent'); }
 
+function teamPeople(c) {
+  return c.kind === 'agent_guest' ? [...convAgents(c), ...(c.members || []).filter((m) => m.kind === 'guest')] : convAgents(c);
+}
+
 function convTitle(c) {
   if (B.isGroup(c)) return c.title || (c.kind === 'task' ? 'Task chat' : 'Project chat');
   if (c.kind === 'human_dm') return convHumanPeer(c)?.display_name || 'Direct message';
-  const names = convAgents(c).map((m) => m.display_name);
-  return c.kind === 'agent_agent' ? names.join(' and ') : (names[0] || 'Conversation');
+  const team = B.isTeam(c);
+  const names = (team ? teamPeople(c) : convAgents(c)).map((m) => m.display_name);
+  return team ? names.join(' and ') : (names[0] || 'Conversation');
 }
 
 // A square glyph tile for task chats (a checkbox; project chats show their project's avatar, Task #24, and
@@ -6808,8 +6807,9 @@ function taskBadge(task, opts) {
   const prio = task.priority ?? 1;
   const status = task.status || 'open';
   const lg = opts && opts.size === 'lg';
-  return h('span', { class: `task-badge p${prio} st-${status}${lg ? ' is-lg' : ''}`,
-    'data-priority': String(prio), 'data-status': status, 'aria-hidden': 'true' },
+  // Task #288: opts.tip marks a Chats row whose task an agent is on; the priority bar breathes and says who.
+  return h('span', { class: `task-badge p${prio} st-${status}${lg ? ' is-lg' : ''}${opts?.tip ? ' is-live' : ''}`,
+    'data-priority': String(prio), 'data-status': status, 'data-tip': opts?.tip, 'aria-hidden': 'true' },
     h('span', { class: 'tb-prio' }),
     h('span', { class: 'tb-num tnum' + (Number(task.id) >= 1000 ? ' long' : ''), text: '#' + task.id }),
     h('span', { class: 'tb-status st-' + status }, taskStatusIcon(status)));
@@ -6817,7 +6817,7 @@ function taskBadge(task, opts) {
 
 // Item (1): Conversations typing indicator from live board agents and active open-thread progress.
 function typingAgentsForConv(c) {
-  if (!c || c.kind === 'agent_agent') return null;
+  if (!c || c.kind === 'agent_agent' || c.kind === 'agent_guest') return null;
   const liveProgressOnMsg = (m, agentStatus) => {
     if (!m || !MOD.life) return null;
     const info = MOD.life.live(m, {
@@ -6923,26 +6923,27 @@ function convRow(c, opts) {
   const agents = convAgents(c);
   const group = B.isGroup(c);
   const humanDm = c.kind === 'human_dm';
+  const audit = B.isTeam(c);
   const humanPeer = humanDm ? convHumanPeer(c) : null;
   const consul = c.kind === 'owner_agent' && agents.some((m) => m.role === 'consul');
   const active = S.conv && S.conv.id === c.id;
   const unread = B.ownerUnread(c, S.view);
   const commentCount = isGuest() && B.groupMentionsOnly(c, S.view) ? c.unread_comment_mention_count : c.unread_comment_count;
-  const commentUnread = c.kind === 'agent_agent' ? 0 : commentCount || 0;
+  const commentUnread = audit ? 0 : commentCount || 0;
   const qCount = B.ownerOpenQuestions(c) + (node && !projectExpanded(node) ? (node.taskQuestions || 0) : 0);
   const task = c.kind === 'task' && B.groupContext(c, S.board?.projects).task;
   const typing = humanDm ? null : typingAgentsForConv(c);
   const lead = c.kind === 'project' ? projectAvatar(convProject(c), 'md')
-    : task ? taskBadge(task) : group ? groupTile(c.kind, o.child ? 'sm' : null)
+    : task ? taskBadge(task, typing && { tip: typing.tip }) : group ? groupTile(c.kind, o.child ? 'sm' : null)
       : humanDm ? avatar(humanPeer || {}, 'md', { status: null })
-      : c.kind === 'agent_agent' && MOD.av ? avatarStack(agents, 'xs')
+      : audit && MOD.av ? avatarStack(teamPeople(c), 'xs')
       : avatar(agents[0] || {}, 'md', { status: null });
   const mode = group && S.view.groupNotificationOverrides[c.id];
   const modeLabel = mode && 'Notifications: ' + (mode === 'all' ? 'all messages' : mentionsModeLabel()) + ' (set for this chat)';
   const quiet = !isGuest() && group && c.unread_count > 0 && !unread;
   const quietLabel = quiet && c.unread_count + (c.unread_count === 1 ? ' new message' : ' new messages') + ', none mention you';
-  const dm = c.kind === 'owner_agent' || humanDm;
-  const menu = group || (!isGuest() && (dm || (c.kind === 'agent_agent' && canUseChatTabs())));
+  const dm = c.kind === 'owner_agent' || humanDm || (c.kind === 'agent_guest' && !audit);
+  const menu = group || (!isGuest() && (dm || (audit && canUseChatTabs())));
   const members = groupMembersCount(c);
   const main = h('button', { type: 'button', class: 'conv-main', 'aria-current': active ? 'true' : null,
     'aria-haspopup': menu ? 'menu' : null,
@@ -6969,7 +6970,8 @@ function convRow(c, opts) {
       h('span', { class: 'conv-title' }, h('span', { text: convTitle(c) }),
         humanDm && humanPeer ? humanRolePill(humanPeer) : null,
         c.kind === 'project' && c.project_id != null ? h('span', { class: 'conv-proj-id tnum', 'aria-hidden': 'true', text: '#' + c.project_id }) : null,
-        typing ? h('span', { class: typing.kind === 'work' ? 'conv-working' : 'thinking-dots conv-typing', role: 'img',
+        typing && task ? h('span', { class: 'sr-only', text: ', ' + typing.tip }) : typing ? h('span', {
+          class: typing.kind === 'work' ? 'conv-working' : 'thinking-dots conv-typing', role: 'img',
           'data-tip': typing.tip, 'aria-label': typing.tip }, typing.kind === 'work' ? null : [h('span'), h('span'), h('span')]) : null,
         mode ? h('span', { class: 'group-override', role: 'img', 'data-tip': modeLabel, 'aria-label': modeLabel },
           mode === 'mentions' ? '@' : icon('bell', 12)) : null,
@@ -7192,12 +7194,17 @@ function toggleConvGroup(id) {
   if (t) t.focus();
 }
 
+const mqFineDesktop = matchMedia('(hover: hover) and (pointer: fine)');
+
 function pager(page, pages, label, go) {
+  const fine = mqFineDesktop.matches;
   return h('span', { class: 'pager', role: 'group', 'aria-label': label },
-    h('button', { type: 'button', class: 'pager-btn', 'aria-label': 'Previous page', disabled: page <= 1,
+    h('button', { type: 'button', class: 'pager-btn', 'data-pager-dir': 'prev', 'aria-label': 'Previous page',
+      'data-tip': fine ? 'Previous page (A)' : null, disabled: page <= 1,
       onclick: (ev) => { ev.stopPropagation(); go(page - 1); } }, icon('back', 14)),
     h('span', { class: 'pager-pos tnum', 'aria-live': 'polite', text: `${page}/${pages}` }),
-    h('button', { type: 'button', class: 'pager-btn', 'aria-label': 'Next page', disabled: page >= pages,
+    h('button', { type: 'button', class: 'pager-btn', 'data-pager-dir': 'next', 'aria-label': 'Next page',
+      'data-tip': fine ? 'Next page (D)' : null, disabled: page >= pages,
       onclick: (ev) => { ev.stopPropagation(); go(page + 1); } }, icon('chevron', 14)));
 }
 
@@ -7362,13 +7369,13 @@ function renderConvList(pagerFocus) {
     root.append(h('p', { class: 'conv-empty', text: 'No conversations yet. Middle-click an agent, or open it and choose Message.' }));
   }
   reconcile(live, root.childNodes);
-  if (pagerFocus?.project != null) {
+  if (!B._hoverPaging && pagerFocus?.project != null) {
     const kids = live.querySelector(`[data-task-project="${CSS.escape(String(pagerFocus.project))}"]`);
     const preferred = kids?.querySelectorAll('.pager-btn')[pagerFocus.direction];
     // At a page boundary use the other arrow. If only one page remains, focus its first chat.
     const target = preferred && !preferred.disabled ? preferred : kids?.querySelector('.pager-btn:enabled') || kids?.querySelector('.conv-main');
     target?.focus({ preventScroll: true });
-  } else if (pagerFocus?.group) {
+  } else if (!B._hoverPaging && pagerFocus?.group) {
     const grp = live.querySelector(`.conv-group[data-group="${CSS.escape(String(pagerFocus.group))}"]`);
     focusListPager(grp, pagerFocus.dir, grp?.querySelector('.conv-main'));
   }
@@ -7379,7 +7386,7 @@ function renderConvList(pagerFocus) {
 // --- right-click menu on Direct Message rows ----------------------------------------------
 
 function openConvMenu(ev, c) {
-  if ((isGuest() && !B.isGroup(c)) || (c.kind === 'agent_agent' && !canUseChatTabs())) return;
+  if ((isGuest() && !B.isGroup(c)) || (B.isTeam(c) && !canUseChatTabs())) return;
   closeNotifyMenu(false);
   closeTaskPriorityMenu(false);
   ev.preventDefault();
@@ -7404,7 +7411,7 @@ function renderConvMenu(focusSel) {
       onclick: () => { closeConvMenu(false); openConvInNewTab(c.id, { background: false }); },
     }, ctxIcon('newTab'), h('span', { class: 'ctx-label', text: 'Open in new tab' })));
   }
-  if (!isGuest() && c.kind !== 'agent_agent') {
+  if (!isGuest() && !B.isTeam(c)) {
     if (menu.firstChild) menu.append(h('div', { class: 'ctx-sep', role: 'separator' }));
     if (c.kind === 'owner_agent') renderAgentDmSection(menu, m, c);
     else if (B.isGroup(c)) renderGroupSection(menu, c);
@@ -7573,7 +7580,7 @@ function renderUnreadMenu(opts) {
     h('span', { 'aria-hidden': 'true', text: 'Unread' }),
     paged.pages > 1
       ? listPagerFor(paged.page, paged.pages, list.length, B.LIST_PAGE_SIZE, 'Unread menu pages',
-          (p) => { m.page = p; renderUnreadMenu({ focusFirst: true }); }, { compact: true, keepFocus: true })
+          (p) => { m.page = p; renderUnreadMenu({ focusFirst: !B._hoverPaging }); }, { compact: true, keepFocus: true })
       : h('span', { class: 'um-hint kbd-hint', 'aria-hidden': 'true', text: 'Enter to open, Esc to close' })));
   for (const c of paged.items) {
     const unread = B.ownerUnread(c, S.view);
@@ -8966,7 +8973,7 @@ function openWithHuman(person, opts) {
 
 function recipientAgent() {
   if (!S.conv || !S.board) return null;
-  if (S.conv.kind === 'human_dm') return null;
+  if (S.conv.kind === 'human_dm' || S.conv.kind === 'agent_guest') return null;
   if (S.conv.pendingTo) return agentById(S.conv.pendingTo.id) || S.conv.pendingTo;
   if (B.isGroup(S.conv)) return null;                   // groups route by @mention or to the leader
   const m = (S.conv.members || []).find((x) => x.kind === 'agent');
@@ -9097,6 +9104,7 @@ function renderThreadHeader() {
   const focusedGroup = document.activeElement?.closest('#conv-header [aria-controls="members-drawer"]')?.dataset.convId;
   const focusedWork = document.activeElement?.closest('#conv-header [aria-controls="work-drawer"]')?.dataset.agentId;
   const focusedMem = document.activeElement?.closest('#conv-header [aria-controls="agent-memory-dialog"]')?.dataset.agentId;
+  const focusedProjMem = document.activeElement?.closest('#conv-header [aria-controls="project-memory-dialog"]')?.dataset.projectId;
   const head = $('conv-header');
   const group = B.isGroup(S.conv) ? groupInfo() : null;
   if (!group || head.querySelector('.gs-btn')?.dataset.convId !== String(S.conv.id)) clear(head);
@@ -9109,22 +9117,24 @@ function renderThreadHeader() {
     return;
   }
   if (!group) head.append(back);
-  if (S.conv.kind === 'agent_agent') {
-    const agents = convAgents(S.conv);
-    head.append(MOD.av ? avatarStack(agents, 'sm') : null,
+  if (B.isTeam(S.conv)) {
+    const people = teamPeople(S.conv);
+    head.append(MOD.av ? avatarStack(people, 'sm') : null,
       h('div', { class: 'conv-who' },
-        h('div', { class: 'who-name' }, h('span', { text: agents.map((a) => a.display_name).join(' and ') })),
-        h('div', { class: 'who-sub', text: 'DM between agents, read only' })), searchToggle());
+        h('div', { class: 'who-name' }, h('span', { text: people.map((a) => a.display_name).join(' and ') })),
+        h('div', { class: 'who-sub', text: S.conv.kind === 'agent_guest' ? 'DM to guest, read only' : 'DM between agents, read only' })), searchToggle());
     return;
   }
-  if (S.conv.kind === 'human_dm') {
-    const peer = convHumanPeer(S.conv);
+  if (S.conv.kind === 'human_dm' || S.conv.kind === 'agent_guest') {
+    const ag = S.conv.kind === 'agent_guest';
+    const peer = ag ? convAgents(S.conv)[0] : convHumanPeer(S.conv);
     if (!peer) { head.append(h('span', { class: 'muted conv-who', text: 'Direct message' }), searchToggle()); return; }
-    const subParts = [peer.handle ? '@' + peer.handle : null, humanSharedText(S.conv, peer)].filter(Boolean);
+    const sub = ag ? 'Direct message · read only'
+      : [peer.handle ? '@' + peer.handle : null, humanSharedText(S.conv, peer)].filter(Boolean).join(' · ');
     head.append(avatar(peer, 'md', { status: null }),
       h('div', { class: 'conv-who' },
-        h('div', { class: 'who-name' }, h('span', { text: peer.display_name }), humanRolePill(peer)),
-        h('div', { class: 'who-sub', text: subParts.join(' · ') })),
+        h('div', { class: 'who-name' }, h('span', { text: peer.display_name }), ag ? null : humanRolePill(peer)),
+        h('div', { class: 'who-sub', text: sub })),
       searchToggle());
     return;
   }
@@ -9172,19 +9182,21 @@ function renderThreadHeader() {
     } else {
       face = groupTile(kind);
     }
+    const pk = projectKnowledgeTrigger(S.conv, g), st = searchToggle();
     if (typeof drawerTriggers === 'function' && typeof reconcileMemberNodes === 'function') {
       const triggers = drawerTriggers(S.conv, g, face, title, subtitles, n);
-      reconcileMemberNodes(head, [back, ...triggers.title, chatSettings(S.conv, g, head.querySelector('.hdr-ctl')),
-        triggers.pill, searchToggle()]);
+      reconcileMemberNodes(head, [back, ...triggers.title, chatSettings(S.conv, g, head.querySelector('.hdr-ctl')), triggers.pill, pk, st].filter(Boolean));
     } else {
       const triggers = fallbackDrawerTriggers(S.conv, g, face, title, subtitles, n);
-      head.replaceChildren(back, ...triggers.title, chatSettings(S.conv, g, head.querySelector('.hdr-ctl')),
-        triggers.pill, searchToggle());
+      head.replaceChildren(...[back, ...triggers.title, chatSettings(S.conv, g, head.querySelector('.hdr-ctl')), triggers.pill, pk, st].filter(Boolean));
       ensureMembers().catch(() => {});
     }
     if (focusedGroup === String(S.conv.id)) {
       const visible = [...head.querySelectorAll('[aria-controls="members-drawer"]')].find(el=>el.getClientRects().length);
       if (visible && visible !== document.activeElement) visible.focus({preventScroll:true});
+    } else if (focusedProjMem && focusedProjMem === String(g.project?.id ?? S.conv.project_id ?? '')) {
+      const kb = head.querySelector('[aria-controls="project-memory-dialog"]');
+      if (kb && !kb.disabled && kb !== document.activeElement) kb.focus({preventScroll:true});
     }
     return;
   }
@@ -9517,7 +9529,7 @@ function draftCardConfig(message, spec, index, config) {
 function messageNode(m, ctx, questions) {
   const mine = isMine(m);
   const sys = m.sender?.kind === 'system', last = sys && /^Lyra watchdog, last automatic nudge:/.test(m.body);
-  const team = S.conv.kind === 'agent_agent';
+  const team = B.isTeam(S.conv);
   const group = B.isGroup(S.conv);
   const humanSender = !mine && !m.local && m.sender && (m.sender.kind === 'owner' || m.sender.kind === 'guest');
   const canDmSender = humanSender && canMessagePerson(m.sender);
@@ -9535,7 +9547,7 @@ function messageNode(m, ctx, questions) {
           onclick: (ev) => openMsgMenu(ev, m) }, h('strong', { text: senderLabel }))
       : h('strong', { text: senderLabel }),
     m.sender.kind === 'guest' ? h('span', { class: 'pill', text: 'Guest' }) : null,
-    team ? h('span', { text: `to ${m.recipient.display_name}` }) : null,
+    team && m.recipient ? h('span', { text: `to ${m.recipient.display_name}` }) : null,
     h('time', { datetime: new Date((m.created_at || now()) * 1000).toISOString(), 'data-tip': fullTime(m.created_at),
       text: shortTime(m.created_at) }),
     pinInfo ? h('span', { class: 'msg-pin-badge', role: 'img', 'aria-label': `Pinned by ${pinnedBy}`,
@@ -10281,11 +10293,8 @@ function openAttachmentCitation(id, name, triggerEl) {
     a.click();
     return;
   }
-  const url = attachmentUrl(id);
   ensureImgPop().then((pop) => {
-    if (pop && pop.open) {
-      pop.open(url, { alt: info.filename || ('Attachment #' + id), href: url, trigger: triggerEl || null });
-    }
+    pop?.openCitation?.(id, attachmentUrl(id), info.filename || ('Attachment #' + id), triggerEl || null);
   }).catch(() => {});
 }
 
@@ -11977,148 +11986,31 @@ function countBar(counts) {
   return bar;
 }
 
-// Keep one mounted notebook. Only the visible project's request can commit to it.
-const projectMemory = { cache: new Map(), panel: null, request: null, sequence: 0 };
-
-function cancelMemoryRequest() {
-  if (projectMemory.request) projectMemory.request.abort();
-  projectMemory.request = null;
-  projectMemory.sequence++;
-}
-
-function clearProjectMemory() {
-  cancelMemoryRequest();
-  projectMemory.cache.clear();
-  clearRefTipMemoryCache();
-  S.memoryCollapsed.clear();
-  projectMemory.panel = null;
-}
-
-function setMemoryOpen(panel) {
-  const collapsed = S.memoryCollapsed.get(panel.id);
-  const open = collapsed == null ? mqDesktop.matches && panel.hasRows : !collapsed;
-  panel.nb.setCollapsed(!open);
-}
-
-function paintMemory(panel) {
-  const item = projectMemory.cache.get(panel.id);
-  const data = item?.data || null;
-  const entries = data?.entries || [];
-  const vid = S.me?.principal_id;
-  panel.hasRows = entries.some(
-    e => e.status === 'active' || (e.status === 'proposed' && (data?.can_curate || e.author?.id === vid)));
-  panel.nb.setData(data, { error: !!item?.error, loading: !!projectMemory.request });
-  setMemoryOpen(panel);
-  if (typeof finishMemoryJump === 'function') finishMemoryJump(panel);
-}
-
 let projMemoryLoading = false;
-function projectMemorySection(p) {
-  if (!window.LyraMemoryNotebook || typeof nbSharedAdapters !== 'function') {
-    const placeholder = h('section', { class: 'memory-section', 'data-project-id': String(p.id) },
-      h('p', { class: 'muted', text: 'Loading project memory\u2026' }));
-    if (!projMemoryLoading) {
-      projMemoryLoading = true;
-      ensureMemoryNotebook().then(() => {
-        projMemoryLoading = false;
-        const ph = $('projects')?.querySelector('.proj-detail > section.memory-section[data-project-id]');
+function lazyProjectMemorySection(p) {
+  if (typeof projectMemorySection === 'function' && window.LyraMemoryNotebook) return projectMemorySection(p);
+  const ph = h('section', { class: 'memory-section', 'data-project-id': String(p.id) },
+    h('p', { class: 'muted', text: 'Loading project memory\u2026' }));
+  if (!projMemoryLoading) {
+    projMemoryLoading = true;
+    ensureMemoryNotebook().then(() => {
+      projMemoryLoading = false;
+      const box = ph.isConnected ? ph : $('projects')?.querySelector('.proj-detail > section.memory-section[data-project-id]');
+      const cur = activeProject();
+      if (box && cur && String(cur.id) === box.dataset.projectId && typeof projectMemorySection === 'function') {
+        box.replaceWith(projectMemorySection(cur));
+        syncProjectMemory();
+      }
+    }, (err) => {
+      projMemoryLoading = false;
+      const box = ph.isConnected ? ph : $('projects')?.querySelector('.proj-detail > section.memory-section[data-project-id]');
+      if (box) renderLazyError(box, () => {
         const cur = activeProject();
-        if (ph && cur && String(cur.id) === ph.dataset.projectId) {
-          ph.replaceWith(projectMemorySection(cur));
-          syncProjectMemory();
-        }
-      }, (err) => {
-        projMemoryLoading = false;
-        const ph = placeholder.isConnected ? placeholder : $('projects')?.querySelector('.proj-detail > section.memory-section[data-project-id]');
-        if (ph) renderLazyError(ph, () => {
-          const cur = activeProject();
-          if (cur && ph.isConnected) ph.replaceWith(projectMemorySection(cur));
-        }, err);
-      });
-    }
-    return placeholder;
-  }
-  let panel = projectMemory.panel;
-  if (panel?.id !== p.id) {
-    cancelMemoryRequest();
-    const mount = h('div');
-    const nb = window.LyraMemoryNotebook.mountNotebook(mount, {
-      ...nbSharedAdapters(),
-      scope: 'project',
-      scopeId: p.id,
-      title: 'Memory',
-      mode: 'read',
-      collapsible: true,
-      collapsed: true,
-      bodyId: 'project-memory-' + p.id,
-      emptyText: 'No notes yet.',
-      loadingText: 'Loading project memory\u2026',
-      projectPmName: p.pm ? p.pm.display_name : '',
-      onToggle: (collapsed) => { S.memoryCollapsed.set(p.id, collapsed); },
-      onRetry: () => { if (!projectMemory.request) invalidateProjectMemory(p.id); },
-    });
-    panel = {
-      id: p.id, nb, section: nb.el, toggle: nb.toggle, count: nb.count, usage: nb.usage,
-      status: nb.status, statusText: nb.statusText, retry: nb.retry,
-      list: nb.list, empty: nb.empty, hint: nb.hint, body: nb.body, hasRows: false,
-    };
-    projectMemory.panel = panel;
-    paintMemory(panel);
-  } else {
-    panel.nb.updateOptions({
-      projectPmName: p.pm ? p.pm.display_name : '',
-      editorHint: window.LyraMemoryNotebook.editorHintText('project', null, p.pm ? p.pm.display_name : ''),
+        if (cur && box.isConnected) box.replaceWith(lazyProjectMemorySection(cur));
+      }, err);
     });
   }
-  return panel.section;
-}
-
-function invalidateProjectMemory(id) {
-  clearRefTipMemoryCache(id);
-  for (const [pid, item] of projectMemory.cache) {
-    if (id == null || id === pid) item.dirty = true;
-  }
-  if (id == null || id === projectMemory.panel?.id) {
-    cancelMemoryRequest();
-    syncProjectMemory();
-  }
-}
-
-async function syncProjectMemory() {
-  const mc = getMemoryCitationsState();
-  const pending = mc ? mc.jump : null;
-  if (pending && (currentTab() !== 'projects' || activeProject()?.id !== pending.project ||
-      (!mqWide.matches && S.view.projectView !== 'detail'))) mc.jump = null;
-  const panel = projectMemory.panel;
-  if (!panel?.section.isConnected || S.role !== 'owner' || currentTab() !== 'projects' ||
-      activeProject()?.id !== panel.id || (!mqWide.matches && S.view.projectView !== 'detail')) {
-    if (projectMemory.request) cancelMemoryRequest();
-    return;
-  }
-  setMemoryOpen(panel);
-  let item = projectMemory.cache.get(panel.id);
-  if (!item) {
-    item = { data: null, dirty: true, error: false };
-    projectMemory.cache.set(panel.id, item);
-  }
-  if (!item.dirty || projectMemory.request) return;
-  const controller = new AbortController();
-  const sequence = ++projectMemory.sequence;
-  projectMemory.request = controller;
-  if (!item.data || item.error) paintMemory(panel);
-  try {
-    const data = await api('GET', '/api/v1/memory?scope=project&id=' + panel.id, undefined, {}, { signal: controller.signal });
-    if (sequence !== projectMemory.sequence) return;
-    item.data = data;
-    item.error = false;
-  } catch (e) {
-    if (sequence !== projectMemory.sequence || e.name === 'AbortError') return;
-    item.error = true;
-  } finally {
-    if (sequence === projectMemory.sequence) projectMemory.request = null;
-  }
-  item.dirty = false;
-  paintMemory(panel);
+  return ph;
 }
 
 // A refresh (an SSE board reload, a saved task) rebuilds the pane: the keyboard stays on the same control of
@@ -12192,7 +12084,7 @@ function taskPager(project, filter, page, pages, total) {
     const offset = pane.querySelector('.proj-toolbar .filters').getBoundingClientRect().top
       - pane.getBoundingClientRect().top - pane.clientTop;
     if (offset < 0) pane.scrollBy({ top: offset, behavior: 'instant' });
-    focusTaskPager(root, control);
+    if (!B._hoverPaging) focusTaskPager(root, control);
   }
   function step(next) {
     const forward = next > page, label = forward ? 'Next' : 'Previous', key = forward ? 'next' : 'prev';
@@ -12200,6 +12092,7 @@ function taskPager(project, filter, page, pages, total) {
     const words = h('span', { class: 'task-pager-step-text', text: label });
     return h('button', { type: 'button', class: 'filter task-pager-step',
       disabled: next < 1 || next > pages, 'aria-label': label + ' page', 'data-task-page-control': key,
+      'data-pager-dir': key, 'data-tip': mqFineDesktop.matches ? label + ' page (' + (forward ? 'D' : 'A') + ')' : null,
       onclick: () => change(next, key) }, ...(forward ? [words, arrow] : [arrow, words]));
   }
   const numbers = B.pagerSlots(page, pages).map(n => n
@@ -12270,12 +12163,12 @@ function renderProjects(passive = false) {
     S.convs.filter(B.isGroup).map(conv => [conv.id, B.ownerUnread(conv, S.view), conv.last?.created_at])]);
   const pageKey = () => signature + ':' + (S.view.taskPage?.page || 1) + ':' + (S.projectsPage || 1);
   if (passive && root.firstElementChild && paneRenderKeys.get(root) === pageKey()) {
-    syncProjectMemory();
+    if (typeof syncProjectMemory === 'function') syncProjectMemory();
     syncOpenHistory();
     return;
   }
   const mark = projectsFocusMark(root);
-  const oldPanel = projectMemory.panel;
+  const oldPanel = typeof projectMemory !== 'undefined' ? projectMemory.panel : null;
   const memoryFocus = oldPanel && oldPanel.section.contains(document.activeElement) ? document.activeElement : null;
   const memoryScroll = oldPanel?.list.scrollTop;
   const list = document.createDocumentFragment();
@@ -12376,7 +12269,7 @@ function renderProjects(passive = false) {
     oldPanel.list.scrollTop = memoryScroll;
     if (memoryFocus?.isConnected) memoryFocus.focus({ preventScroll: true });
   }
-  syncProjectMemory();
+  if (typeof syncProjectMemory === 'function') syncProjectMemory();
   projectsFocusRestore(root, mark);
   paneRenderKeys.set(root, pageKey());
   syncOpenHistory();
@@ -12427,7 +12320,7 @@ function projectDetail(p, detail) {
         h('span', { text: person.display_name }),
         humanRolePill(person)))) : null),
     countBar(counts)));
-  if (S.role === 'owner') frag.append(projectMemorySection(p));
+  if (S.role === 'owner') frag.append(lazyProjectMemorySection(p));
   frag.append(h('div', { class: 'proj-toolbar' },
     h('div', { class: 'filters', role: 'group', 'aria-label': 'Filter tasks by status' },
       [['all', 'All']].concat(TASK_STATES).map(([k, label]) => h('button', { type: 'button', class: 'filter',
@@ -12520,7 +12413,7 @@ function loadBadges(agent) {
   if (!info) return null;
   const statusCls = info.status === 'idle' ? 'is-idle'
     : (info.status === 'offline' || info.status === 'detached' || info.status === 'held' ? 'is-off' : 'is-busy');
-  const chips = [h('span', { class: 'load-pill ' + statusCls, text: info.status })];
+  const chips = [h('span', { class: 'load-pill ' + statusCls, text: STATUS[info.status]?.label || info.status })];
   if (info.waiting > 0) chips.push(h('span', { class: 'load-pill is-wait tnum', text: `${info.waiting} waiting` }));
   if (info.activeTasks > 0) chips.push(h('span', { class: 'load-pill tnum', text: `${info.activeTasks} task${info.activeTasks === 1 ? '' : 's'}` }));
   if (info.waiting >= 3) chips.push(h('span', { class: 'load-pill is-hot', text: 'Hot queue' }));
@@ -13490,8 +13383,9 @@ function renderThreadSearch() {
     (p) => {
       t.page = p;
       t.sel = (p - 1) * B.LIST_PAGE_SIZE;
+      const keep = !!B._hoverPaging;
       renderThreadSearch();
-      input.focus({ preventScroll: true });
+      if (!keep) input.focus({ preventScroll: true });
     }, { compact: true, keepFocus: true });
   input.setAttribute('aria-activedescendant', 'ts-opt-' + t.sel);
   const active = $('ts-opt-' + t.sel);
@@ -14000,10 +13894,11 @@ function chatTabMeta(entry) {
         return a?.current_work && a.current_work.conversation_id === c.id;
       });
     }
+    const audit = B.isTeam(c);
     return {
       title, iconNode, consul, live,
-      unread: Number(c.unread_count || 0),
-      mentions: c.kind === 'human_dm' ? 0 : Number(c.unread_mention_count || 0),
+      unread: audit ? 0 : Number(c.unread_count || 0),
+      mentions: (c.kind === 'human_dm' || audit) ? 0 : Number(c.unread_mention_count || 0),
     };
   }
   if (entry.type === 'agent') {
@@ -14429,7 +14324,7 @@ function quickItems() {
     const humanDm = c.kind === 'human_dm';
     const peer = humanDm ? convHumanPeer(c) : null;
     items.push({ key: 'conv:' + c.id,
-      kind: group ? `${groupKindLabel(c.kind)} chat` : (humanDm ? 'Direct message' : 'Conversation'),
+      kind: group ? `${groupKindLabel(c.kind)} chat` : (humanDm || (c.kind === 'agent_guest' && !B.isTeam(c))) ? 'Direct message' : 'Conversation',
       label: peer ? `${peer.display_name}${peer.handle ? ' @' + peer.handle : ''}` : convTitle(c),
       sub: c.last ? B.plainExcerpt(c.last.excerpt) : '',
       avatar: group ? null : (humanDm ? peer : convAgents(c)[0]),
@@ -14582,8 +14477,9 @@ function renderQuick() {
       S.qs.sel = (p - 1) * B.LIST_PAGE_SIZE;
       S.qs.userMoved = true;
       S.qs.selKey = S.qs.items[S.qs.sel]?.key || null;
+      const keep = !!B._hoverPaging;
       renderQuick();
-      $('qs-input').focus({ preventScroll: true });
+      if (!keep) $('qs-input').focus({ preventScroll: true });
     }, { compact: true, keepFocus: true });
   S.qs.selKey = total ? S.qs.items[S.qs.sel].key || null : null;
   $('qs-input').setAttribute('aria-activedescendant', total ? 'qs-opt-' + S.qs.sel : '');
@@ -14724,9 +14620,64 @@ document.addEventListener('keydown', (ev) => {
   if (action === 'unread' && !$('main').hidden && !ev.repeat) openUnreadMenu({ back: document.activeElement });
 }, true);
 
+const hoverPt = { x: 0, y: 0, ok: 0 };
+const PAGER_SCOPE = '.conv-kids,.conv-group,.pool-tile,.pool-loose,.provider-section,.member-picker,.nb-root,.skill-root,.am-diary,.wi-section,#members-body,.invites-closed,#invites,.admin-section,.servers-list-col,.proj-list,.proj-detail,#thread-search,#unread-menu,#pinned-popover,#needs,#guest-needs,#roster-groups,.rail-group,.drawer-section-box,.ga-panel,dialog[open]';
+for (const ev of ['pointermove', 'pointerdown']) document.addEventListener(ev, (e) => {
+  hoverPt.ok = e.pointerType !== 'touch' && (hoverPt.x = e.clientX, hoverPt.y = e.clientY, 1);
+}, { passive: true, capture: true });
+document.addEventListener('pointerleave', () => { hoverPt.ok = 0; });
+window.addEventListener('blur', () => { hoverPt.ok = 0; });
+
+function hoveredPagerAt(x, y) {
+  if ([...document.querySelectorAll('.ctx-menu:not(#unread-menu):not([hidden]),[role="listbox"]:not([hidden]),#lightbox:not([hidden])')].some((e) => e.getClientRects().length)) return null;
+  const scope = [...document.querySelectorAll('dialog[open]')].filter((d) => d.getClientRects().length).pop()
+    || [$('unread-menu'), $('pinned-popover')].find((e) => e && !e.hidden && e.getClientRects().length);
+  if (scope) {
+    const r = scope.getBoundingClientRect();
+    if (x < r.left || x > r.right || y < r.top || y > r.bottom) return null;
+  }
+  const root = scope || document.body;
+  const top = (document.elementsFromPoint(x, y) || []).find((e) => e instanceof Element && root.contains(e));
+  if (!top) return null;
+  const dir = top.closest('.pager,.task-pager');
+  if (dir && root.contains(dir) && dir.getClientRects().length) return { pager: dir, host: dir.closest(PAGER_SCOPE) || root };
+  for (let n = top; n && root.contains(n); n = n.parentElement) {
+    if (n.matches?.(PAGER_SCOPE)) {
+      const list = [...n.querySelectorAll('.pager,.task-pager')].filter((p) => {
+        if (!p.getClientRects().length) return false;
+        for (let c = p.parentElement; c && c !== n; c = c.parentElement) if (c.matches?.(PAGER_SCOPE) && !c.contains(top)) return false;
+        return true;
+      });
+      if (list.length) {
+        const dy = (p) => Math.abs(p.getBoundingClientRect().top - y);
+        return { pager: list.reduce((a, b) => (dy(a) <= dy(b) ? a : b)), host: n };
+      }
+    }
+    if (n === root) break;
+  }
+  return null;
+}
+
 document.addEventListener('keydown', (ev) => {
   if ($('main').hidden) return;
   const key = ev.key;
+  if ((key === 'a' || key === 'd') && !ev.defaultPrevented && !ev.ctrlKey && !ev.metaKey && !ev.altKey
+      && !ev.shiftKey && !ev.repeat && !ev.isComposing && ev.keyCode !== 229
+      && mqFineDesktop.matches && !isPhoneViewport() && hoverPt.ok
+      && !isTyping(ev.target) && !isTyping(document.activeElement)) {
+    const hit = hoveredPagerAt(hoverPt.x, hoverPt.y);
+    const btn = hit?.pager.querySelector(`[data-pager-dir="${key === 'a' ? 'prev' : 'next'}"]`);
+    if (btn && !btn.disabled) {
+      ev.preventDefault();
+      const prev = document.activeElement, inHost = !!(prev && prev !== document.body && hit.host.contains(prev));
+      B._hoverPaging = true;
+      try { btn.click(); } finally { B._hoverPaging = false; }
+      if (inHost && !prev.isConnected) hit.host.querySelector('.pager-btn:not(:disabled),.task-pager-step:not(:disabled),button:not(:disabled)')?.focus({ preventScroll: true });
+      else if (prev?.isConnected && document.activeElement !== prev) prev.focus({ preventScroll: true });
+      else if ((!prev || prev === document.body) && document.activeElement !== document.body) document.activeElement?.blur();
+    }
+    return;
+  }
   if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && key.toLowerCase() === 'k') {
     ev.preventDefault();
     openQuick();
@@ -14957,6 +14908,15 @@ function initDrawerResize() {
   return drawerResize;
 }
 
+function drawerCloseFallback(ctl, aid, trigger) {
+  if (trigger?.matches?.(`[aria-controls="${ctl}"]`)) {
+    const btn = $('conv-header').querySelector(`[aria-controls="${ctl}"][data-agent-id="${CSS.escape(String(aid))}"]`);
+    if (btn && btn.getClientRects().length) { btn.focus({ preventScroll: true }); return; }
+  }
+  const row = Array.from(document.querySelectorAll('.agent-main')).find((b) => b.closest('[data-agent-id]')?.dataset.agentId === String(aid));
+  if (row && row.getClientRects().length) row.focus({ preventScroll: true });
+}
+
 function initWorkInspector() {
   if (workInspector) return workInspector;
   if (!window.LyraWorkInspector) return null;
@@ -14975,20 +14935,7 @@ function initWorkInspector() {
     jumpToMessage: (mid, opts) => jumpToMessage(mid, opts),
     staleSec: () => (S.board && S.board.settings && S.board.settings.progress_stale_sec) || 120,
     onStateChange: () => syncWorkDrawerTriggers(),
-    onCloseFocusFallback: (aid, trigger) => {
-      if (trigger && trigger.matches && trigger.matches('[aria-controls="work-drawer"]')) {
-        const liveHeaderBtn = $('conv-header').querySelector(`[aria-controls="work-drawer"][data-agent-id="${CSS.escape(String(aid))}"]`);
-        if (liveHeaderBtn && liveHeaderBtn.getClientRects().length) {
-          liveHeaderBtn.focus({ preventScroll: true });
-          return;
-        }
-      }
-      const row = Array.from(document.querySelectorAll('.agent-main')).find((b) => {
-        const card = b.closest('[data-agent-id]');
-        return card && card.dataset.agentId === String(aid);
-      });
-      if (row && row.getClientRects().length) row.focus({ preventScroll: true });
-    },
+    onCloseFocusFallback: (aid, trigger) => drawerCloseFallback('work-drawer', aid, trigger),
   });
   initDrawerResize();
   return workInspector;
@@ -15016,29 +14963,17 @@ function initAgentMemoryDrawer() {
     renderRefs: (text, before) => (MOD.md ? MOD.md.renderInline(text, {
       ...chipCtx(before), onJumpMessage: (id) => { before(); jumpToMessage(id); } }) : null),
     onStateChange: () => syncAgentMemoryTriggers(),
-    onCloseFocusFallback: (aid, trigger) => {
-      if (trigger && trigger.matches && trigger.matches('[aria-controls="agent-memory-dialog"]')) {
-        const liveHeaderBtn = $('conv-header').querySelector(`[aria-controls="agent-memory-dialog"][data-agent-id="${CSS.escape(String(aid))}"]`);
-        if (liveHeaderBtn && liveHeaderBtn.getClientRects().length) {
-          liveHeaderBtn.focus({ preventScroll: true });
-          return;
-        }
-      }
-      const row = Array.from(document.querySelectorAll('.agent-main')).find((b) => {
-        const card = b.closest('[data-agent-id]');
-        return card && card.dataset.agentId === String(aid);
-      });
-      if (row && row.getClientRects().length) row.focus({ preventScroll: true });
-    },
+    onCloseFocusFallback: (aid, trigger) => drawerCloseFallback('agent-memory-dialog', aid, trigger),
   });
   initDrawerResize();
   return agentMemoryDrawer;
 }
 
-async function ensureDrawerResize() {
-  if (drawerResize) return drawerResize;
-  if (!window.LyraDrawerResize && MOD.lazy) await MOD.lazy.load('work-inspector');
-  return initDrawerResize();
+async function ensureDrawerResize(dlg) {
+  if (!drawerResize && !window.LyraDrawerResize && MOD.lazy) await MOD.lazy.load('work-inspector');
+  const ctl = drawerResize || initDrawerResize();
+  if (dlg && ctl) { ctl.add?.(dlg); ctl.syncAria?.(); }
+  return ctl;
 }
 
 async function ensureWorkInspector() {
@@ -15097,22 +15032,47 @@ function workInspectorTrigger(a) {
   waiting > 0 ? h('span', { class: 'count-badge tnum conv-work-badge', 'aria-hidden': 'true', text: badge }) : null);
 }
 
-// Task #258 R2: Memory and diary sits between Work and queue and Search; MCP seats get it too, guests never.
+function memBookBtn(act, ctl, key, val, label, open, disabled, onclick) {
+  return h('button', {
+    type: 'button', class: 'icon-btn conv-mem-btn', 'data-act': act, [key]: val,
+    'aria-haspopup': 'dialog', 'aria-controls': ctl, 'aria-expanded': String(open),
+    'aria-label': label, 'data-tip': label, disabled, onclick,
+  }, icon('book', 17));
+}
+
+// Task #258 R2: Knowledge & diary sits between Work and queue and Search; MCP seats get it too, guests never.
 function agentMemoryTrigger(a) {
   if (isGuest() || !a) return null;
-  const open = !!(agentMemoryDrawer && agentMemoryDrawer.isOpen() && agentMemoryDrawer.currentAgentId() === a.id);
-  return h('button', {
-    type: 'button',
-    class: 'icon-btn conv-mem-btn',
-    'data-act': 'agent-memory',
-    'data-agent-id': String(a.id),
-    'aria-haspopup': 'dialog',
-    'aria-controls': 'agent-memory-dialog',
-    'aria-expanded': String(open),
-    'aria-label': 'Memory and diary',
-    'data-tip': 'Memory and diary',
-    onclick: (ev) => openAgentMemoryDrawer(a.id, ev.currentTarget),
-  }, icon('book', 17));
+  return memBookBtn('agent-memory', 'agent-memory-dialog', 'data-agent-id', String(a.id), 'Knowledge & diary',
+    !!(agentMemoryDrawer?.isOpen() && agentMemoryDrawer.currentAgentId() === a.id), false,
+    (ev) => openAgentMemoryDrawer(a.id, ev.currentTarget));
+}
+
+function projectKnowledgeTrigger(c, g) {
+  if (isGuest() || !c) return null;
+  const pid = g.project?.id ?? c.project_id ?? null, dlg = $('project-memory-dialog');
+  return memBookBtn('project-knowledge', 'project-memory-dialog', 'data-project-id', pid == null ? '' : String(pid),
+    'Project knowledge', !!(dlg?.open && pid != null && dlg.dataset.projectId === String(pid)), !g.project,
+    (ev) => lazyOpenProjectKnowledge(Number(ev.currentTarget.dataset.projectId), ev.currentTarget));
+}
+
+const lazyOpenSeq = {};
+async function lazyDrawer(k, ready, load, run, onErr) {
+  if (isGuest()) return;
+  const seq = (lazyOpenSeq[k] = (lazyOpenSeq[k] || 0) + 1);
+  if (ready()) { run(); return; }
+  try { await load(); } catch (err) {
+    if (seq === lazyOpenSeq[k] && !isGuest() && !$('main')?.hidden) onErr(err);
+    return;
+  }
+  if (seq === lazyOpenSeq[k] && !isGuest() && !$('main')?.hidden && ready()) run();
+}
+
+function lazyOpenProjectKnowledge(projectId, trigger) {
+  return lazyDrawer('pk', () => typeof openProjectKnowledge === 'function' && window.LyraMemoryNotebook,
+    () => Promise.all([ensureMemoryNotebook(), ensureDrawerResize()]),
+    () => openProjectKnowledge(projectId, trigger),
+    () => toast('Could not load project knowledge.', 'bad'));
 }
 
 function syncAgentMemoryTriggers() {
@@ -15131,44 +15091,18 @@ function syncWorkDrawerTriggers() {
   if (drawerResize) drawerResize.syncAria();
 }
 
-let workInspectorOpenSeq = 0;
-async function openWorkInspector(agentId, trigger) {
-  if (isGuest()) return;
-  const seq = ++workInspectorOpenSeq;
-  if (workInspector) { workInspector.open(agentId, trigger); return; }
-  try {
-    await ensureWorkInspector();
-  } catch (err) {
-    if (seq !== workInspectorOpenSeq || isGuest() || $('main')?.hidden) return;
+function openWorkInspector(agentId, trigger) {
+  return lazyDrawer('wi', () => !!workInspector, ensureWorkInspector, () => workInspector.open(agentId, trigger), (err) => {
     const dlg = $('work-drawer'), body = $('work-body');
-    if (dlg) {
-      if (body) renderLazyError(body, () => openWorkInspector(agentId, trigger), err);
-      if (!dlg.open) dlg.showModal();
-    }
-    return;
-  }
-  if (seq !== workInspectorOpenSeq || isGuest() || $('main')?.hidden) return;
-  if (workInspector) workInspector.open(agentId, trigger);
+    if (dlg) { if (body) renderLazyError(body, () => openWorkInspector(agentId, trigger), err); if (!dlg.open) dlg.showModal(); }
+  });
 }
 
-let agentMemoryOpenSeq = 0;
-async function openAgentMemoryDrawer(agentId, optsOrTrigger) {
-  if (isGuest()) return;
-  const seq = ++agentMemoryOpenSeq;
-  if (agentMemoryDrawer) { agentMemoryDrawer.open(agentId, optsOrTrigger); return; }
-  try {
-    await ensureAgentMemoryDrawer();
-  } catch (err) {
-    if (seq !== agentMemoryOpenSeq || isGuest() || $('main')?.hidden) return;
+function openAgentMemoryDrawer(agentId, optsOrTrigger) {
+  return lazyDrawer('am', () => !!agentMemoryDrawer, ensureAgentMemoryDrawer, () => agentMemoryDrawer.open(agentId, optsOrTrigger), (err) => {
     const dlg = $('agent-memory-dialog'), body = $('am-panel-memory');
-    if (dlg) {
-      if (body) renderLazyError(body, () => openAgentMemoryDrawer(agentId, optsOrTrigger), err);
-      if (!dlg.open) dlg.showModal();
-    }
-    return;
-  }
-  if (seq !== agentMemoryOpenSeq || isGuest() || $('main')?.hidden) return;
-  if (agentMemoryDrawer) agentMemoryDrawer.open(agentId, optsOrTrigger);
+    if (dlg) { if (body) renderLazyError(body, () => openAgentMemoryDrawer(agentId, optsOrTrigger), err); if (!dlg.open) dlg.showModal(); }
+  });
 }
 
 if (MOD.lazy && (matchMedia('(pointer: coarse)').matches || (navigator.maxTouchPoints || 0) > 0)) {

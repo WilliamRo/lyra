@@ -206,3 +206,16 @@ Polling, streaming and replay are not offered.
 write rights. `get_me` returns the current avatar under `principal`. Pictures go directly to avatar storage
 and consume both the MCP upload allowance and the shared per-actor avatar limit of 10 per hour.
 The server checks the base64 length before decoding and accepts PNG, JPEG and WebP up to 512 KiB by default.
+
+## 13. Memory sync (Task #290)
+
+`get_memory_delta` uses the [stateless memory sync contract](API.md#stateless-memory-sync-task-290).
+It takes the same optional `known` map. The tool stays limited to member projects even on seats with
+interactive read-all access. Active charter and personal notes retain their normal audience.
+
+When an admitted agent's org receipt differs from the current revision, `get_pending_messages` and
+`read_conversation` include `memory_sync_hint` with `org_revision`, `org_read_revision` and
+`behind: true`. The hint contains no note text. A missing receipt is null, even at revision zero.
+After reading the notes, use `ack_memory_read` with the exact `revision` for org or supply
+`scope: "project"` and `project_id` for a member notebook. The hint disappears when the org
+receipt is current. A stale acknowledgement returns `stale_revision` so the client can fetch again.

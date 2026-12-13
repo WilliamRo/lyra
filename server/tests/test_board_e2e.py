@@ -538,7 +538,7 @@ class WiredBoardTests(unittest.TestCase):
         const caption = document.getElementById('compose-body'); caption.value = 'Saved caption';
         caption.dispatchEvent(new Event('input', {bubbles:true})); pickNotes('pending.txt'); true""")
       c.wait_for("!!document.querySelector('#compose-attachments .file-progress.is-checking')")
-      c.eval("document.getElementById('logout').click()")
+      self.board_signout(c)
       c.wait_for("window.uploadAborted === true && document.getElementById('main').hidden")
     finally:
       release.set()
@@ -613,7 +613,8 @@ class WiredBoardTests(unittest.TestCase):
     for name, opener, visible in (
         ('viewer', "LyraImgPop.open('/static/favicon.svg')", "document.querySelector('#imgpop-dialog')?.open"),
         ('dialog', "document.getElementById('help-dialog').showModal()", "document.getElementById('help-dialog').open"),
-        ('menu', "document.getElementById('notifyToggle').click()", "!document.getElementById('notify-menu').hidden")):
+        ('menu', "document.querySelector('.conv-row .conv-main').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true}))",
+                 "!document.getElementById('conv-menu').hidden")):
       with self.subTest(layer=name):
         enter()
         chrome.eval(opener)
@@ -1736,6 +1737,11 @@ class WiredBoardTests(unittest.TestCase):
     chrome.wait_for(f"document.body?.dataset?.role === '{role}' && !document.querySelector('#main')?.hidden && "
                     "document.querySelector('#live')?.classList.contains('on')", timeout=8)
 
+  def board_signout(self, chrome):
+    self.board_click(chrome, '#guest-identity')
+    chrome.wait_for("$('avatar-dialog').open && $('av-signout').offsetHeight > 0", timeout=5)
+    self.board_click(chrome, '#av-signout')
+
   def test_phone_topbar_live_dot_and_search(self):
     c = Chrome().open_page(390, 844, mobile=True)
     self.addCleanup(c.close)
@@ -1790,8 +1796,8 @@ class WiredBoardTests(unittest.TestCase):
             for got, expected in zip(actual, (top, row, composer)):
               self.assertAlmostEqual(got, expected, delta=1)
             self.assertEqual(c.eval("getComputedStyle($('qs-open')).flexGrow"), '1' if width == 640 else '0')
-            self.assertTrue(c.eval("""$('notifyToggle').offsetHeight > 0 && $('logout').offsetHeight > 0 &&
-              $('live').offsetWidth > 1 && !document.querySelector('.wm-live') &&
+            self.assertTrue(c.eval("""!$('notifyToggle').offsetHeight && !$('logout').offsetHeight &&
+              $('live').offsetWidth === 1 && document.querySelector('.wm-live')?.offsetWidth === 6 &&
               getComputedStyle($('qs-open')).backgroundColor !== 'rgba(0, 0, 0, 0)'"""))
       finally:
         c.close()
@@ -2047,23 +2053,22 @@ class WiredBoardTests(unittest.TestCase):
     def resize(width):
       c.send('Emulation.setDeviceMetricsOverride', {'width':width, 'height':844, 'deviceScaleFactor':1, 'mobile':False})
       c.wait_for(f"innerWidth === {width}")
-    self.board_click(c, '#notifyToggle')
-    c.wait_for("document.activeElement === $('desktopNotify')", timeout=5)
-    resize(639)
-    c.wait_for("$('notify-menu').hidden && $('notifyToggle').getAttribute('aria-expanded') === 'false'")
-    self.assertEqual(c.eval("document.activeElement.id"), 'guest-identity')
+    self.assertTrue(c.eval("!$('notifyToggle').offsetHeight && !$('logout').offsetHeight"))
     self.board_click(c, '#guest-identity')
-    c.wait_for("!$('av-account').hidden && document.activeElement.id === 'av-account-title'")
-    self.board_key(c,'ArrowDown',40)
+    c.wait_for("!$('av-account').hidden && $('avatar-dialog').dataset.view === 'account' && document.activeElement.id === 'av-account-title'")
+    resize(639)
+    self.assertTrue(c.eval("!$('notifyToggle').offsetHeight && !$('logout').offsetHeight"))
+    c.wait_for("!$('av-account').hidden && $('avatar-dialog').dataset.view === 'account'")
     resize(640)
-    c.wait_for("$('av-account').hidden && document.activeElement.id === 'av-name'")
+    c.wait_for("!$('av-account').hidden && $('avatar-dialog').dataset.view === 'account'")
     resize(390)
-    c.wait_for("$('avatar-dialog').dataset.view === 'account' && document.activeElement.id === 'av-account-title'")
+    c.wait_for("$('avatar-dialog').dataset.view === 'account'")
     self.board_click(c, '#av-profile')
-    c.wait_for("document.activeElement.id === 'av-back'")
+    c.wait_for("$('avatar-dialog').dataset.view === 'edit' && document.activeElement.id === 'av-back'")
     c.eval("$('av-name').value='Breakpoint draft'; $('av-name').dispatchEvent(new Event('input')); true")
     resize(640)
-    c.wait_for("!$('avatar-dialog').dataset.view && !document.querySelector('#av-back') && document.activeElement.id === 'av-name'")
+    c.wait_for("$('avatar-dialog').dataset.view === 'edit' && !!document.querySelector('#av-back')")
+    self.assertEqual(c.eval("$('av-name').value"), 'Breakpoint draft')
     resize(390)
     c.wait_for("$('avatar-dialog').dataset.view === 'edit' && document.activeElement.id === 'av-back'")
     self.assertEqual(c.eval("$('av-name').value"), 'Breakpoint draft')
@@ -2083,14 +2088,14 @@ class WiredBoardTests(unittest.TestCase):
     self.addCleanup(c.close)
     qa_shots._start(c, self.proxy.base)
     self.board_click(c, '#guest-identity')
-    c.wait_for("document.activeElement === $('av-name')")
-    original_name = c.eval("$('av-name').value")
+    c.wait_for("$('avatar-dialog').dataset.view === 'account' && document.activeElement.id === 'av-account-title'")
+    original_name = c.eval("$('av-profile-name').textContent")
+    self.board_click(c, '#av-profile')
+    c.wait_for("$('avatar-dialog').dataset.view === 'edit' && document.activeElement.id === 'av-back'")
     c.eval("$('av-name').value='Desktop draft test'; $('av-name').dispatchEvent(new Event('input')); true")
     self.board_click(c, '#av-colors [data-color="teal"]')
     c.send('Emulation.setDeviceMetricsOverride', {'width':390, 'height':844, 'deviceScaleFactor':1, 'mobile':False})
-    c.wait_for("$('avatar-dialog').dataset.view === 'account'")
-    self.assertEqual(c.eval("$('av-profile-name').textContent"), original_name)
-    self.board_click(c, '#av-profile')
+    c.wait_for("innerWidth === 390 && $('avatar-dialog').dataset.view === 'edit'")
     self.assertEqual(c.eval("$('av-name').value"), 'Desktop draft test')
     self.assertEqual(c.eval("document.querySelector('#av-colors [aria-checked=true]').dataset.color"), 'teal')
     self.assertEqual(c.eval("$('guest-identity').getAttribute('aria-label')"), original_name + ', owner. Open account.')
@@ -2100,7 +2105,7 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual((saved['display_name'], saved['avatar']['color']), ('Desktop draft test', 'teal'))
     self.assertEqual(c.eval("$('guest-identity').getAttribute('aria-label')"), 'Desktop draft test, owner. Open account.')
     c.send('Emulation.setDeviceMetricsOverride', {'width':900, 'height':844, 'deviceScaleFactor':1, 'mobile':False})
-    c.wait_for("$('guest-identity').getAttribute('aria-label') === 'Desktop draft test, owner. Change your avatar.'")
+    c.wait_for("innerWidth === 900 && $('guest-identity').getAttribute('aria-label') === 'Desktop draft test, owner. Open account.'")
 
   def test_phone_account_signout_before_first_board_snapshot(self):
     self.board.seed_guests()
@@ -2178,6 +2183,9 @@ class WiredBoardTests(unittest.TestCase):
           for field in ('av-account-close', 'av-profile'):
             self.board_key(c,'ArrowDown',40)
             self.assertEqual(c.eval("document.activeElement.id"), field)
+          if guest:
+            self.board_key(c,'ArrowDown',40)
+            self.assertEqual(c.eval("document.activeElement.id"), 'av-guest-api')
           self.board_key(c,'ArrowDown',40)
           self.assertEqual(c.eval("document.activeElement.id"), 'av-group-mentions')
           before = c.eval("S.view.groupMentionsOnly")
@@ -2398,14 +2406,13 @@ class WiredBoardTests(unittest.TestCase):
               self.board_click(c, row)
               c.wait_for(f"""!!document.querySelector('.msg[data-msg-id="{mid}"] .avatar .is-owner')""")
               self.assertTrue(c.eval("document.querySelector('.group-stack .avatar')?.dataset.role === 'owner'"))
-            hint = ('Alice, guest' if guest else 'William, owner') + ('. Open account.' if width < 640 else '. Change your avatar.')
+            hint = ('Alice, guest' if guest else 'William, owner') + '. Open account.'
             self.assertEqual(c.eval("$('guest-identity').getAttribute('aria-label')"), hint)
             self.assertEqual(c.eval("$('guest-identity').dataset.tip"), hint)
             self.assertTrue(c.eval("document.documentElement.scrollWidth <= innerWidth + 1 && "
                                    "document.querySelector('.topbar').scrollWidth <= innerWidth + 1"))
-            neighbor = '#themeToggle' if width < 640 else '#logout'
             self.assertTrue(c.eval("Math.abs(document.querySelector('#guest-identity').getBoundingClientRect().y - "
-                                   f"document.querySelector('{neighbor}').getBoundingClientRect().y) <= 8"))
+                                   "document.querySelector('#themeToggle').getBoundingClientRect().y) <= 8"))
             if width < 960:
               self.assertTrue(c.eval(f"document.querySelector('#guest-identity').offsetHeight>={34 if width < 640 else 44} && "
                                      "!document.querySelector('.me-name').offsetWidth"))
@@ -2421,21 +2428,18 @@ class WiredBoardTests(unittest.TestCase):
             self.assertEqual(c.eval("document.querySelector('#avatar-dialog-title').textContent"), 'Your avatar')
             self.assertEqual(c.eval("document.querySelector('#av-name').disabled"), guest)
             self.assertEqual(c.eval("document.querySelector('#av-name-field').hidden"), guest)
-            self.assertEqual(c.eval("document.querySelector('#av-account').hidden"), width >= 640)
-            focus = '#av-account-title' if width < 640 else '#av-icons [aria-checked=true]' if guest else '#av-name'
-            self.assertTrue(c.eval(f"document.activeElement.matches('{focus}')"), focus)
-            if width < 640:
-              self.assertEqual(c.eval("document.querySelector('#av-profile-sub').textContent"),
-                               'Guest · Edit avatar' if guest else 'Owner · Edit name & avatar')
-              self.assertTrue(c.eval("!!document.querySelector('#av-notifications').offsetHeight"))
-              self.assertEqual(c.eval("document.querySelector('#av-account').getAttribute('aria-label')"),
-                               'Notifications and account')
-            if width < 640:
-              capture('account')
-              self.board_click(c, '#av-profile')
-              self.assertEqual(c.eval("document.activeElement.id"), 'av-back')
-              self.assertEqual(c.eval("document.querySelector('#av-edit-title').textContent"), 'Edit avatar' if guest else 'Your avatar')
-              self.assertEqual(c.eval("!!document.querySelector('#av-name').offsetHeight"), not guest)
+            self.assertFalse(c.eval("document.querySelector('#av-account').hidden"))
+            self.assertEqual(c.eval("document.activeElement.id"), 'av-account-title')
+            self.assertEqual(c.eval("document.querySelector('#av-profile-sub').textContent"),
+                             'Guest · Edit avatar' if guest else 'Owner · Edit name & avatar')
+            self.assertTrue(c.eval("!!document.querySelector('#av-notifications').offsetHeight"))
+            self.assertEqual(c.eval("document.querySelector('#av-account').getAttribute('aria-label')"),
+                             'Notifications and account')
+            capture('account')
+            self.board_click(c, '#av-profile')
+            self.assertEqual(c.eval("document.activeElement.id"), 'av-back')
+            self.assertEqual(c.eval("document.querySelector('#av-edit-title').textContent"), 'Edit avatar' if guest else 'Your avatar')
+            self.assertEqual(c.eval("!!document.querySelector('#av-name').offsetHeight"), not guest)
             capture('dialog')
             if guest and width == 390 and theme == 'light':
               self.board_click(c, '#av-icons [data-icon="star"]')
@@ -2446,6 +2450,7 @@ class WiredBoardTests(unittest.TestCase):
             if not guest and width == 1440 and theme == 'light':
               self.press(c, ' ', 'Space', 32, ' ')
               c.wait_for("document.querySelector('#avatar-dialog').open")
+              self.board_click(c, '#av-profile')
               root = c.send('DOM.getDocument', {'depth': 0})['root']['nodeId']
               field = c.send('DOM.querySelector', {'nodeId': root, 'selector': '#av-file'})['nodeId']
               image = JS / 'fixtures' / 'imgpop-1600x800.png'
@@ -2457,16 +2462,22 @@ class WiredBoardTests(unittest.TestCase):
                      "name.dispatchEvent(new Event('input', {bubbles:true})); true")
               self.board_click(c, '#av-save')
               c.wait_for("document.querySelector('#guest-identity .me-name').textContent === 'William R' && "
-                         "!document.querySelector('#guest-identity img') && !document.querySelector('#avatar-dialog').open")
+                         "!document.querySelector('#guest-identity img') && document.querySelector('#avatar-dialog').dataset.view === 'account' && "
+                         "document.querySelector('#av-profile-name').textContent === 'William R'")
+              self.board_key(c, 'Escape', 27)
+              c.wait_for("!document.querySelector('#avatar-dialog').open")
               self.assertEqual(owner.call('GET', '/api/v1/board')['owner']['avatar'], {'color': 'teal'})
               owner.call('PATCH', endpoint, {'display_name': 'William', 'color': None})
               owner.call('POST', endpoint, raw=png_bytes(64, 64), headers={'Content-Type': 'image/png'})
             if guest and width == 1440 and theme == 'light':
               self.board_click(c, chip)
+              self.board_click(c, '#av-profile')
               self.board_click(c, '#av-icons [data-icon="leaf"]')
               self.board_click(c, '#av-save')
-              c.wait_for("!document.querySelector('#avatar-dialog').open && "
+              c.wait_for("document.querySelector('#avatar-dialog').dataset.view === 'account' && "
                          "document.querySelector('#guest-identity .avatar-text')?.textContent === '❦'")
+              self.board_key(c, 'Escape', 27)
+              c.wait_for("!document.querySelector('#avatar-dialog').open")
               owner.call('PATCH', endpoint, {'display_name': 'William updated'})
               c.wait_for("document.querySelector('.group-stack').getAttribute('aria-label').includes('William updated (owner)') && "
                          "document.querySelector('#messages').textContent.includes('William updated')")
@@ -2616,7 +2627,7 @@ class WiredBoardTests(unittest.TestCase):
     self.board_key(c,'Enter',13)
     c.wait_for("document.querySelector('[data-tab=projects]').getAttribute('aria-current')==='page'")
     self.assertIn('No projects are shared with you yet.',c.eval("document.querySelector('#projects').textContent"))
-    self.board_click(c,'#logout')
+    self.board_signout(c)
     c.wait_for("!document.querySelector('#login').hidden")
     self.board_signin(c,'alice')
     self.board_click(c,'[data-tab=projects]')
@@ -2692,7 +2703,7 @@ class WiredBoardTests(unittest.TestCase):
         try { return await realApi(...args); }
         finally { await new Promise(resolve => { window.finishLogout = resolve; }); }
       }; true""")
-    self.board_click(c, '#logout')
+    self.board_signout(c)
     c.wait_for("typeof window.finishLogout === 'function'", timeout=8)
     c.eval("previousStream.dispatchEvent(new Event('signed-out')); true")
     c.wait_for("!document.getElementById('login').hidden", timeout=8)
@@ -2727,7 +2738,7 @@ class WiredBoardTests(unittest.TestCase):
       };
       window.oldRead = api('GET', '/api/v1/board?old-read').catch(() => {});
       true""")
-    self.board_click(c, '#logout')
+    self.board_signout(c)
     c.wait_for("!document.getElementById('login').hidden", timeout=8)
     c.eval("document.getElementById('login-user').value='alice';"
            "document.getElementById('login-pass').value=" + json.dumps(PASSWORD))
@@ -2767,7 +2778,7 @@ class WiredBoardTests(unittest.TestCase):
     c = self.guest_browser(proxy.base, 1440, 900, 'light')
     self.assertTrue(c.eval("document.getElementById('login-error').hidden"), 'ordinary signed-out visit')
     self.board_signin(c, 'alice')
-    self.board_click(c, '#logout')
+    self.board_signout(c)
     c.wait_for("!document.getElementById('login').hidden", timeout=8)
     # Bob's login POST succeeds. The new document's first identity check is interrupted.
     script = c.send('Page.addScriptToEvaluateOnNewDocument', {'source': """
@@ -4820,9 +4831,9 @@ class WiredBoardTests(unittest.TestCase):
             self.board_signin(c, 'alice')
             c.wait_for("S.noticeSeeded && !!document.querySelector('#live.on')")
             c.eval("window.tones = 0; chime = () => { tones++; }; true")
-            trigger = '#guest-identity' if phone else '#notifyToggle'
-            global_switch = '#av-group-mentions' if phone else '#groupMentionToggle'
-            desktop_switch = '#av-desktop-notify' if phone else '#desktopNotify'
+            trigger = '#guest-identity'
+            global_switch = '#av-group-mentions'
+            desktop_switch = '#av-desktop-notify'
             self.board_click(c, trigger)
             self.assertEqual(c.eval(f"document.querySelector('{global_switch}').getAttribute('aria-checked')"), 'true')
             self.board_click(c, desktop_switch)
@@ -4915,10 +4926,10 @@ class WiredBoardTests(unittest.TestCase):
             chrome.wait_for("document.querySelector('#live.on') !== null && !!document.querySelector('.conv-seg [data-conv-tab=\"group\"]')")
             chrome.eval("document.querySelector('.conv-seg [data-conv-tab=\"group\"]').click(), true")
             phone = width < 640
-            trigger = '#guest-identity' if phone else '#notifyToggle'
-            surface = '#av-account' if phone else '#notify-menu'
-            desktop_switch = '#av-desktop-notify' if phone else '#desktopNotify'
-            group_switch = '#av-group-mentions' if phone else '#groupMentionToggle'
+            trigger = '#guest-identity'
+            surface = '#av-account'
+            desktop_switch = '#av-desktop-notify'
+            group_switch = '#av-group-mentions'
 
             def open_settings():
               self.board_click(chrome, trigger)
@@ -5071,7 +5082,7 @@ class WiredBoardTests(unittest.TestCase):
           """})
           qa_shots._start(chrome, self.proxy.base)
           chrome.wait_for("!!document.querySelector('#live.on')")
-          chrome.eval(f"S.view.mutedAgentIds=[{self.board.ids['dario']}]; notifyToggle.click(); desktopNotify.click(); notifyToggle.click()")
+          chrome.eval(f"S.view.mutedAgentIds=[{self.board.ids['dario']}]; $('guest-identity').click(); $('av-desktop-notify').click(); $('av-account-close').click()")
           chrome.eval("window.holdSnapshot=true; frame('reset',{latest_id:300})")
           chrome.wait_for("typeof releaseSnapshot === 'function'", timeout=6)
           target = send(guest, '@owner @owner @gem please review')
@@ -5210,26 +5221,27 @@ class WiredBoardTests(unittest.TestCase):
       self.assertTrue(chrome.eval(f"document.activeElement === {item} && {item}.getAttribute('aria-checked') === 'true'"))
       chrome.eval(f"{item}.dispatchEvent(new KeyboardEvent('keydown',{{key:'Escape',bubbles:true}}))")
       chrome.wait_for(f"!!{row(b)}.querySelector('.group-override')")
-      chrome.eval("notifyToggle.click()")
-      self.assertEqual(chrome.eval("desktopNotify.getAttribute('aria-disabled')"), 'true')
-      self.assertIn("Blocked", chrome.eval("desktopNotify.textContent"))
+      chrome.eval("$('guest-identity').click()")
+      self.assertEqual(chrome.eval("$('av-desktop-notify').hasAttribute('role')"), False)
+      self.assertTrue(chrome.eval("$('av-desktop-notify').hidden && !$('av-notify-state').hidden"))
+      self.assertIn("Blocked", chrome.eval("$('av-notify-state').textContent"))
       self.assertTrue(chrome.eval("document.documentElement.scrollWidth <= innerWidth"))
-      chrome.eval("groupMentionToggle.click()")
+      chrome.eval("$('av-group-mentions').click()")
       chrome.wait_for(f"!!{row(a)}.querySelector('.count-badge') && !!{row(b)}.querySelector('.count-badge')")
       chrome.session = one
-      chrome.wait_for("groupMentionToggle.getAttribute('aria-checked') === 'false'")
+      chrome.wait_for("$('av-group-mentions').getAttribute('aria-checked') === 'false'")
       self.assertFalse(chrome.eval(f"!!{row(a)}.querySelector('.group-override')"))
       self.assertEqual(chrome.eval(f"{row(a)}.querySelector('.count-badge').textContent"), '3')
       # Neither an incoming preference update nor the resulting repaint may persist it back.
       writes = chrome.eval('prefWrites')
       chrome.session = two
-      chrome.eval("groupMentionToggle.click()")
+      chrome.eval("$('av-group-mentions').click()")
       chrome.session = one
       chrome.wait_for(f"!!{row(a)}.querySelector('.quiet-unread-dot')")
       self.assertEqual(chrome.eval('prefWrites'), writes)
       self.assertEqual(chrome.eval(f"{row(a)}.querySelector('.quiet-unread-dot').dataset.tip"), '3 new messages, none mention you')
-      chrome.eval("notifyToggle.click()")
-      self.assertTrue(chrome.eval("document.querySelector('#notify-menu').getBoundingClientRect().right <= innerWidth"))
+      chrome.session = two
+      self.assertTrue(chrome.eval("document.querySelector('#avatar-dialog').getBoundingClientRect().right <= innerWidth"))
       self.assertTrue(chrome.eval("document.documentElement.scrollWidth <= innerWidth"))
       self.assertEqual(cursors(), before)
     finally:
@@ -10310,7 +10322,9 @@ class WiredBoardTests(unittest.TestCase):
             self.assertEqual(c.eval("mem.querySelector('.proj-mem-usage').innerText"),usage)
             self.assertTrue(c.eval("""mem.previousElementSibling.matches('.proj-head') && mem.nextElementSibling.matches('.proj-toolbar')
               && rows().length===4 && rows()[3].classList.contains('proposed')
-              && !mem.querySelector('a,input,textarea,select,.proj-mem-text b') && mem.querySelectorAll('button').length===1
+              && !mem.querySelector('.proj-mem-list a, .proj-mem-list input, .proj-mem-list textarea, .proj-mem-list select, .proj-mem-text b, .nb-composer')
+              && mem.querySelectorAll('.nb-toggle, .proj-mem-list button, .nb-pager button').length===1
+              && mem.querySelectorAll('.nb-layer-tab').length===2
               && rows()[1].querySelector('.proj-mem-text').textContent.includes('<b>plain text</b> readable\\n')
               && mem.querySelector('.proj-mem-hint').textContent.includes('ask the PM (Dario)')
               && mem.scrollWidth<=mem.clientWidth+1 && document.documentElement.scrollWidth<=innerWidth
@@ -16136,9 +16150,11 @@ class WiredBoardTests(unittest.TestCase):
 
     # Item 1 (task chat typing + active name tip) & Item 3 (task header priority popover + no desktop who-sub).
     c.eval(f"toggleProject({pid}, true)")
-    c.wait_for(f"!!document.querySelector('.conv-row[data-conv-id=\"{task_conv}\"] .conv-typing')", timeout=6)
-    task_tip = c.eval(f"document.querySelector('.conv-row[data-conv-id=\"{task_conv}\"] .conv-typing')?.dataset.tip || ''")
+    # Task #288: a task row says it through its breathing priority bar, not dots in the title.
+    c.wait_for(f"!!document.querySelector('.conv-row[data-conv-id=\"{task_conv}\"] .task-badge.is-live')", timeout=6)
+    task_tip = c.eval(f"document.querySelector('.conv-row[data-conv-id=\"{task_conv}\"] .task-badge.is-live')?.dataset.tip || ''")
     self.assertIn('Gem', task_tip)
+    self.assertFalse(c.eval(f"!!document.querySelector('.conv-row[data-conv-id=\"{task_conv}\"] .conv-title .conv-typing')"))
 
     c.eval(f"openConv({c1234}, {{user:true}})")
     c.wait_for(f"S.msgsConvId === {c1234} && !!document.querySelector('#conv-header .task-badge-btn')", timeout=8)
@@ -16361,13 +16377,78 @@ class WiredBoardTests(unittest.TestCase):
     cg.wait_for(f"!!document.querySelector('.conv-row[data-conv-id=\"{proj_conv}\"]')", timeout=8)
     self.assertFalse(cg.eval("!!document.querySelector('.conv-seg')"))
     cg.eval(f"toggleProject({pid}, true)")
-    cg.wait_for(f"!!document.querySelector('.conv-row[data-conv-id=\"{task_conv}\"] .conv-typing')", timeout=6)
-    self.assertEqual(cg.eval(f"document.querySelector('.conv-row[data-conv-id=\"{task_conv}\"] .conv-typing').dataset.tip"), 'Replying…')
+    cg.wait_for(f"!!document.querySelector('.conv-row[data-conv-id=\"{task_conv}\"] .task-badge.is-live')", timeout=6)
+    self.assertEqual(cg.eval(f"document.querySelector('.conv-row[data-conv-id=\"{task_conv}\"] .task-badge.is-live').dataset.tip"), 'Replying…')
     cg.eval(f"openConv({task_conv}, {{user:true}})")
     cg.wait_for(f"S.msgsConvId === {task_conv} && !!document.querySelector('#conv-header .task-badge-static')", timeout=8)
     self.assertFalse(cg.eval("!!document.querySelector('#conv-header .task-badge-btn')"))
     self.assertFalse(cg.eval("!!document.querySelector('#conv-header .who-sub')"))
     self.assertEqual([e for e in cg.console_problems() if not expected_login_401(e)], [])
+
+  def test_task_rows_breathe_their_priority_bar_task_288(self):
+    # Task #288: an active task row animates its badge's priority bar (p0/p1 widen to 14 px in the accent colour,
+    # p2/p3 keep their colours), the tip moves onto the badge, the title loses its dots, DMs and the header stay as they were.
+    b, o = self.board, self.board.owner
+    pid = b.project_id
+    convs = []
+    for prio in range(4):
+      t = o.call('POST', f'/api/v1/projects/{pid}/tasks', {'title': f'Breathing bar p{prio}', 'status': 'open', 'priority': prio,
+                                                        'assignee_ids': [b.ids['gem']]})['task']
+      convs.append(t['conversation_id'])
+    c = Chrome().open_page(1440, 900)
+    self.addCleanup(c.close)
+    qa_shots._start(c, self.proxy.base)
+    c.wait_for("document.querySelector('#live.on') !== null", timeout=15)
+    c.eval("""(() => { window.__live = {}; const real = window.typingAgentsForConv;
+      window.typingAgentsForConv = (cv) => (cv && window.__live[cv.id]) || real(cv); return true; })()""")
+    self.board_click(c, '.conv-seg .seg-btn[data-conv-tab="group"]')
+    c.eval(f"toggleProject({pid}, true)")
+    c.wait_for(" && ".join(f"!!document.querySelector('.conv-row[data-conv-id=\"{cid}\"] .task-badge')" for cid in convs), timeout=8)
+    probe = f"""(() => {{ const acc = document.createElement('span'); acc.style.background = 'var(--accent)'; document.body.append(acc);
+      const accent = getComputedStyle(acc).backgroundColor; acc.remove();
+      return {json.dumps(convs)}.map(id => {{ const r = document.querySelector('.conv-row[data-conv-id="' + id + '"]');
+        const badge = r.querySelector('.task-badge'), bar = badge.querySelector('.tb-prio'), s = getComputedStyle(bar);
+        return {{ live: badge.classList.contains('is-live'), tip: badge.dataset.tip || null, w: bar.offsetWidth, bw: badge.offsetWidth,
+          bh: badge.offsetHeight, anim: s.animationName, color: s.backgroundColor, accent: s.backgroundColor === accent,
+          inTitle: !!r.querySelector('.conv-title .conv-typing, .conv-title .conv-working'),
+          sr: [...r.querySelectorAll('.conv-title .sr-only')].map(x => x.textContent).join('|') }}; }}); }})()"""
+    idle = c.eval(probe)
+    self.assertEqual([x['w'] for x in idle], [8, 12, 18, 24])
+    self.assertEqual({(x['live'], x['anim'], x['bw'], x['bh']) for x in idle}, {(False, 'none', 38, 28)})
+    tips = ['Gem is replying', 'Dario is working', '2 replying: Gem, Dario', 'Claude is replying']
+    c.eval("(t => { " + "; ".join(f"window.__live[{cid}] = {{active: true, kind: 'reply', names: [], tip: t[{i}]}}" for i, cid in enumerate(convs))
+           + "; renderConvList(); return true; })(" + json.dumps(tips) + ")")
+    live = c.eval(probe)
+    self.assertEqual([x['w'] for x in live], [14, 14, 18, 24])
+    self.assertEqual([x['tip'] for x in live], tips)
+    self.assertEqual({(x['live'], x['anim'], x['bw'], x['bh'], x['inTitle']) for x in live}, {(True, 'lyra-model-pulse', 38, 28, False)})
+    self.assertEqual([x['accent'] for x in live], [True, True, False, False])
+    self.assertEqual([x['color'] for x in live[2:]], [x['color'] for x in idle[2:]])     # p2 amber and p3 red keep their colour
+    self.assertNotEqual(live[2]['color'], live[3]['color'])
+    self.assertTrue(all(t in x['sr'] for t, x in zip(tips, live)))
+    # Hovering the badge shows the activity; the rest of the row keeps its task tip.
+    r = c.eval(f"(() => {{ const b = document.querySelector('.conv-row[data-conv-id=\"{convs[0]}\"] .task-badge').getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; }})()")
+    c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': r[0], 'y': r[1]})
+    c.wait_for("!document.getElementById('lyra-tip').hidden && document.getElementById('lyra-tip').textContent === 'Gem is replying'", timeout=5)
+    self.assertNotEqual(c.eval(f"document.querySelector('.conv-row[data-conv-id=\"{convs[0]}\"] .conv-main').dataset.tip || ''"), 'Gem is replying')
+    # The open chat's header badge stays still.
+    c.eval(f"openConv({convs[3]}, {{user:true}})")
+    c.wait_for(f"S.msgsConvId === {convs[3]} && !!document.querySelector('#conv-header .task-badge')", timeout=8)
+    self.assertEqual(c.eval("""(() => { const b = document.querySelector('#conv-header .task-badge');
+      return [b.classList.contains('is-live'), getComputedStyle(b.querySelector('.tb-prio')).animationName]; })()"""), [False, 'none'])
+    # Direct messages keep the dash beside the name.
+    gem_dm = b.conv['gem']
+    c.eval(f"window.__live[{gem_dm}] = {{active: true, kind: 'work', names: ['Gem'], tip: 'Gem is working'}}; renderConvList(); true")
+    self.board_click(c, '.conv-seg .seg-btn[data-conv-tab="dm"]')
+    c.wait_for(f"!!document.querySelector('.conv-row[data-conv-id=\"{gem_dm}\"] .conv-title .conv-working')", timeout=6)
+    self.board_click(c, '.conv-seg .seg-btn[data-conv-tab="group"]')
+    c.wait_for(f"!!document.querySelector('.conv-row[data-conv-id=\"{convs[0]}\"] .task-badge.is-live')", timeout=6)
+    # Reduced motion: the bar stands still at full strength and stays wide and bright.
+    c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-reduced-motion', 'value': 'reduce'}]})
+    still = c.eval(probe)
+    self.assertEqual([(x['anim'], x['w']) for x in still], [('none', 14), ('none', 14), ('none', 18), ('none', 24)])
+    self.assertEqual(c.eval(f"getComputedStyle(document.querySelector('.conv-row[data-conv-id=\"{convs[0]}\"] .tb-prio')).opacity"), '1')
+    self.assertEqual(c.console_problems(), [])
 
   def test_chats_working_dash_agent_tip_and_work_link_task_272(self):
     # Task #272: replying (dots) vs working (dash) in Chats, the agent row hover card, and the work link opening the task chat.
@@ -16416,10 +16497,11 @@ class WiredBoardTests(unittest.TestCase):
     # Projects: the task chat keeps the replying dots (Gem owes a reply there); the project chat shows Dario working.
     self.board_click(c, '.conv-seg .seg-btn[data-conv-tab="group"]')
     c.eval(f"toggleProject({pid}, true)")
-    c.wait_for(f"!!{row(task_conv, '.conv-typing')} && !!{row(proj_conv, '.conv-working')}", timeout=8)
-    self.assertFalse(c.eval(f"!!{row(task_conv, '.conv-working')}"))
+    badge = f"document.querySelector('.conv-row[data-conv-id=\"{task_conv}\"] .task-badge.is-live')"
+    c.wait_for(f"!!{badge} && !!{row(proj_conv, '.conv-working')}", timeout=8)
+    self.assertFalse(c.eval(f"!!{row(task_conv, '.conv-working')} || !!{row(task_conv, '.conv-typing')}"))
     self.assertEqual(c.eval(f"{row(proj_conv, '.conv-working')}.dataset.tip"), 'Dario is working')
-    self.assertEqual(c.eval(f"{row(task_conv, '.conv-typing')}.dataset.tip"), 'Gem is replying')
+    self.assertEqual(c.eval(f"{badge}.dataset.tip"), 'Gem is replying')      # Task #288: on the task badge
 
     # Agent row hover card: one fact per line, multi-line tooltip; Legatus arrives live on a presence refresh.
     c.eval("document.querySelector('.tab[data-tab=agents]').click()")
@@ -16473,8 +16555,9 @@ class WiredBoardTests(unittest.TestCase):
     self.board_signin(cg, 'alice')
     cg.wait_for(f"!!document.querySelector('.conv-row[data-conv-id=\"{proj_conv}\"]')", timeout=8)
     cg.eval(f"toggleProject({pid}, true)")
-    cg.wait_for(f"!!{row(task_conv, '.conv-typing')}", timeout=6)
-    self.assertEqual(cg.eval(f"{row(task_conv, '.conv-typing')}.dataset.tip"), 'Replying…')
+    guest_badge = f"document.querySelector('.conv-row[data-conv-id=\"{task_conv}\"] .task-badge.is-live')"
+    cg.wait_for(f"!!{guest_badge}", timeout=6)
+    self.assertEqual(cg.eval(f"{guest_badge}.dataset.tip"), 'Replying…')
     self.assertFalse(cg.eval("!!document.querySelector('.conv-working')"))
     self.assertEqual([e for e in cg.console_problems() if not expected_login_401(e)], [])
 
@@ -18642,14 +18725,13 @@ class WiredBoardTests(unittest.TestCase):
     self.board_key(c, 'Escape', 27)
     c.wait_for("document.getElementById('host-menu').hidden", timeout=3)
 
-    # #notify-menu.
-    self.board_click(c, '#notifyToggle')
-    c.wait_for("!document.getElementById('notify-menu').hidden", timeout=4)
-    notify_items = check_menu(c, '#notify-menu')
-    self.assertEqual(len(notify_items), 2, notify_items)
-    self.assertTrue(all(x['hasSvg'] and x['hasPath'] and x['icoText'] == '' for x in notify_items), notify_items)
+    # Topbar #notifyToggle/#logout are hidden and Notifications live inside #avatar-dialog.
+    self.assertTrue(c.eval("!$('notifyToggle').offsetHeight && !$('logout').offsetHeight"))
+    self.board_click(c, '#guest-identity')
+    c.wait_for("document.getElementById('avatar-dialog').open && !document.getElementById('av-account').hidden", timeout=4)
+    self.assertEqual(len(c.eval("Array.from(document.querySelectorAll('#av-notify-rows [role=\"switch\"]'))")), 2)
     self.board_key(c, 'Escape', 27)
-    c.wait_for("document.getElementById('notify-menu').hidden", timeout=3)
+    c.wait_for("!document.getElementById('avatar-dialog').open", timeout=3)
 
     # Dark theme contrast check on #agent-menu (comparing explicit Light vs Dark computed color).
     c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': 'dark'}]})
@@ -19898,12 +19980,12 @@ class WiredBoardTests(unittest.TestCase):
 
       self.open_governance(c)
       self.assertEqual(c.eval("document.querySelectorAll('.role-tab').length"), 0)
-      self.assertEqual(c.eval("document.getElementById('org-memory-title')?.textContent"), 'SPQR Memory')
-      self.assertEqual(c.eval("document.getElementById('roles-title')?.textContent"), 'Senator Memory')
+      self.assertEqual(c.eval("document.getElementById('org-memory-title')?.textContent"), 'SPQR Knowledge')
+      self.assertEqual(c.eval("document.getElementById('roles-title')?.textContent"), 'Senator Knowledge')
 
-      # Verify SPQR Memory dialog & heading, then open Claude context menu in Chats sidebar -> Agent Memory & diary drawer.
+      # Verify SPQR Knowledge dialog & heading, then open Claude context menu in Chats sidebar -> Agent Memory & diary drawer.
       c.eval("openOrgMemory(); true")
-      c.wait_for("$('org-memory-dialog').open && $('org-memory-heading')?.textContent === 'SPQR Memory'", timeout=5)
+      c.wait_for("$('org-memory-dialog').open && $('org-memory-heading')?.textContent === 'SPQR Knowledge'", timeout=5)
       self.board_click(c, '#org-memory-close')
       c.wait_for("!$('org-memory-dialog').open", timeout=3)
 
@@ -22909,7 +22991,7 @@ class WiredBoardTests(unittest.TestCase):
     c.wait_for("!document.getElementById('work-drawer').open", timeout=4)
 
     # Explicit sign-out must wipe rendered and hidden DOM completely.
-    self.board_click(c, '#logout')
+    self.board_signout(c)
     c.wait_for("!document.getElementById('login').hidden && document.getElementById('main').hidden", timeout=8)
     wiped = c.eval("""(() => ({
       openDialogs: document.querySelectorAll('dialog[open]').length,
@@ -23067,7 +23149,7 @@ class WiredBoardTests(unittest.TestCase):
     c.wait_for("document.getElementById('task-dialog').open", timeout=5)
     c.eval("$('tf-title').value = 'Owner Only Task Form Leak Check'; $('task-dialog').close(); true")
 
-    self.board_click(c, '#logout')
+    self.board_signout(c)
     c.wait_for("!document.getElementById('login').hidden && document.getElementById('main').hidden", timeout=8)
     self.assertEqual(c.eval("[$('pf-name').value, $('tf-title').value, $('projects').childElementCount]"), ['', '', 0])
 
@@ -23093,7 +23175,7 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(c.eval("$('compose-body').value"), 'Alpha private draft 236')
 
     # Switch same tab to sec-beta: zero Alpha data or draft leaks into sec-beta.
-    self.board_click(c, '#logout')
+    self.board_signout(c)
     c.wait_for("!document.getElementById('login').hidden", timeout=8)
     self.assertEqual(c.eval("[$('compose-body').value, $('messages').childElementCount]"), ['', 0])
     self.board_signin(c, 'sec-beta', guest=True)
@@ -23109,7 +23191,7 @@ class WiredBoardTests(unittest.TestCase):
     self.assertNotIn('Alpha private draft 236', beta_dom['body'])
 
     # Switch back to sec-alpha: same-account draft restores cleanly with zero Beta data.
-    self.board_click(c, '#logout')
+    self.board_signout(c)
     c.wait_for("!document.getElementById('login').hidden", timeout=8)
     self.board_signin(c, 'sec-alpha', guest=True)
     self.board_click(c, '[data-tab=projects]')
@@ -23260,6 +23342,237 @@ class WiredBoardTests(unittest.TestCase):
           self.assertEqual(c.console_problems(), [])
         finally:
           c.close()
+
+  def test_desktop_ui_subtraction_live_dot_account_sheet_and_agents_header_task_295(self):
+    self.board.seed_guests()
+    proxy = QAProxy(self.board, browser_auth=True)
+    self.addCleanup(proxy.close)
+    shots = os.environ.get('LYRA_TASK295_SHOTS')
+
+    # Seed custom roster order + realistic on-demand seat so Reset + count render naturally on desktop & mobile.
+    seat = self.board.join('pull-seat', 'Pull seat', '', 'example', checkin=False)
+    with self.board.app.db.tx() as db:
+      db.execute("UPDATE presence SET connector='mcp' WHERE principal_id=?", (seat.pid,))
+    self.board.owner.call('PUT', '/api/v1/admin/roster-order',
+                          {'version': 1, 'agents': [seat.pid], 'hosts': [], 'providers': [], 'pools': {}})
+
+    for width, height, mobile in ((1440, 900, False), (390, 844, True)):
+      for theme in ('light', 'dark'):
+        with self.subTest(width=width, theme=theme):
+          c = Chrome().open_page(width, height, mobile=mobile, dpr=2 if shots else 1)
+          try:
+            c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
+            c.grant(self.proxy.base, ['notifications'])
+            qa_shots._start(c, self.proxy.base)
+            c.wait_for("document.querySelector('.topbar .brand')?.dataset.live === 'on' && !document.getElementById('roster-reset-order').hidden", timeout=8)
+            c.eval("document.fonts.ready.then(()=>true)")
+            if mobile:
+              c.eval("document.querySelector('.tab[data-tab=\"agents\"]').click()")
+              c.wait_for("!!document.getElementById('pane-agents').offsetHeight", timeout=4)
+
+            # 1. Raised breathing live dot above 'a' of Lyra; sr-only #live keeps color/status; tooltip on .wm-a.
+            dot = c.eval("""(() => {
+              const top = document.querySelector('.topbar').getBoundingClientRect();
+              const a = document.querySelector('.wm-a'), dot = a.querySelector('.wm-live');
+              const b = a.getBoundingClientRect(), d = dot.getBoundingClientRect();
+              const mark = document.createElement('span');
+              mark.style.display = 'inline-block'; a.append(mark);
+              const baseline = mark.getBoundingClientRect().bottom; mark.remove();
+              const ctx = document.createElement('canvas').getContext('2d'), style = getComputedStyle(a);
+              ctx.font = style.fontWeight + ' ' + style.fontSize + ' ' + style.fontFamily;
+              const gap = (baseline - ctx.measureText('a').actualBoundingBoxAscent) - d.bottom;
+              return {
+                word: document.querySelector('.topbar .wordmark').textContent,
+                aTip: a.dataset.tip,
+                brandTip: document.querySelector('.topbar .brand').dataset.tip || null,
+                liveW: $('live').offsetWidth, liveText: $('live').textContent,
+                liveColor: getComputedStyle($('live')).color, dotBg: getComputedStyle(dot).backgroundColor,
+                anim: getComputedStyle(dot).animationName,
+                w: d.width, h: d.height, top: d.top, topbarTop: top.top, gap,
+                centerDiff: Math.abs((d.left + d.right - b.left - b.right) / 2),
+                notifyH: $('notifyToggle').offsetHeight, logoutH: $('logout').offsetHeight,
+              };
+            })()""")
+            self.assertEqual(dot['word'], 'Lyra', dot)
+            self.assertEqual(dot['aTip'], 'Live connection', dot)
+            self.assertEqual(dot['brandTip'], None if mobile else 'Double-click for full screen', dot)
+            self.assertEqual((dot['liveW'], dot['liveText']), (1, 'live'), dot)
+            self.assertEqual(dot['dotBg'], dot['liveColor'], dot)
+            self.assertEqual(dot['anim'], 'wm-breathe', dot)
+            self.assertEqual((dot['w'], dot['h']), (6, 6), dot)
+            self.assertGreaterEqual(dot['top'], dot['topbarTop'] + 2, dot)
+            self.assertLess(dot['centerDiff'], 1, dot)
+            self.assertGreaterEqual(dot['gap'], 1.5, dot)
+            self.assertEqual((dot['notifyH'], dot['logoutH']), (0, 0), dot)
+
+            # 2. Agents pane header: unified typography & single-line alignment with Reset + count.
+            c.eval("document.getElementById('agents-count').textContent = '31/32 online \\u00b7 1 on-demand'; true")
+            agents_hdr = c.eval("""(() => {
+              const row = document.querySelector('#pane-agents .pane-title-row');
+              const btn = document.getElementById('roster-reset-order');
+              const cnt = document.getElementById('agents-count');
+              const rr = row.getBoundingClientRect(), br = btn.getBoundingClientRect(), cr = cnt.getBoundingClientRect();
+              return {
+                rowOverflow: row.scrollWidth - row.clientWidth,
+                cntOverflow: cnt.scrollWidth - cnt.clientWidth,
+                btnFont: getComputedStyle(btn).fontSize,
+                cntFont: getComputedStyle(cnt).fontSize,
+                centerDelta: Math.abs((br.top + br.height / 2) - (cr.top + cr.height / 2)),
+                cntLeftDelta: cr.left - br.right,
+                rightClip: cr.right <= rr.right + 1,
+                rowH: rr.height,
+              };
+            })()""")
+            self.assertLessEqual(agents_hdr['rowOverflow'], 0, agents_hdr)
+            self.assertLessEqual(agents_hdr['cntOverflow'], 0, agents_hdr)
+            self.assertEqual(agents_hdr['btnFont'], agents_hdr['cntFont'], agents_hdr)
+            self.assertLessEqual(agents_hdr['centerDelta'], 2, agents_hdr)
+            self.assertGreater(agents_hdr['cntLeftDelta'], 4, agents_hdr)
+            self.assertTrue(agents_hdr['rightClip'], agents_hdr)
+
+            if shots:
+              Path(shots).mkdir(parents=True, exist_ok=True)
+              c.screenshot(Path(shots) / f'task295-board-{width}-{theme}.png')
+
+            # 3. Trigger sticky :focus-visible via keyboard in Agents pane, then pointer-click #guest-identity -> zero highlight on open.
+            c.eval("document.querySelector('#pane-agents .seg-btn[aria-checked=\"true\"]').focus(); true")
+            self.board_key(c, 'ArrowRight', 39)
+            c.wait_for("document.activeElement.matches('#pane-agents .seg-btn:focus-visible')", timeout=3)
+            self.board_key(c, 'ArrowLeft', 37)
+            c.wait_for("document.activeElement.matches('#pane-agents .seg-btn:focus-visible')", timeout=3)
+            chip = c.eval("(()=>{const r=$('guest-identity').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()")
+            self.board_click(c, '#guest-identity')
+            c.wait_for("$('avatar-dialog').open && $('avatar-dialog').dataset.view === 'account' && document.activeElement.id === 'av-account-title'", timeout=5)
+            sheet = c.eval(f"""(() => {{
+              const d = $('avatar-dialog'), dr = d.getBoundingClientRect();
+              const closeBtn = $('av-account-close').getBoundingClientRect();
+              const notifyRow = $('av-group-mentions').getBoundingClientRect();
+              const signout = $('av-signout');
+              const ae = document.activeElement;
+              const aeStyle = getComputedStyle(ae);
+              const prof = $('av-profile').getBoundingClientRect();
+              const px = {chip['x']}, py = {chip['y']};
+              return {{
+                focusedId: ae.id,
+                focusOutline: aeStyle.outlineStyle,
+                focusShadow: aeStyle.boxShadow,
+                width: dr.width, top: dr.top, right: dr.right, left: dr.left, innerW: innerWidth,
+                pointerOutsideSheet: py < dr.top || py > dr.bottom || px < dr.left || px > dr.right,
+                pointerOutsideProfile: py < prof.top,
+                closeW: closeBtn.width, closeH: closeBtn.height,
+                notifyRowH: notifyRow.height,
+                signoutColor: getComputedStyle(signout).color,
+                signoutBorder: getComputedStyle(signout).borderTopWidth,
+              }};
+            }})()""")
+            self.assertEqual(sheet['focusedId'], 'av-account-title', sheet)
+            self.assertEqual(sheet['focusOutline'], 'none', sheet)
+            self.assertEqual(sheet['focusShadow'], 'none', sheet)
+            self.assertLessEqual(sheet['width'], 400.5, sheet)
+            if mobile:
+              self.assertAlmostEqual(sheet['left'], sheet['innerW'] - sheet['right'], delta=2, msg=sheet)
+            else:
+              self.assertGreaterEqual(sheet['top'], 56, sheet)
+              self.assertLessEqual(sheet['innerW'] - sheet['right'], 20, sheet)
+              self.assertTrue(sheet['pointerOutsideSheet'] and sheet['pointerOutsideProfile'], sheet)
+              self.assertEqual((round(sheet['closeW']), round(sheet['closeH'])), (36, 36), sheet)
+              self.assertGreaterEqual(sheet['notifyRowH'], 44, sheet)
+            self.assertEqual(sheet['signoutBorder'], '0px', sheet)
+
+            if shots:
+              c.screenshot(Path(shots) / f'task295-account-{width}-{theme}.png')
+
+            # Keyboard policy intact: Tab is inert, ArrowDown/Up navigates, Escape closes & restores focus to chip.
+            self.press_tab(c)
+            self.assertEqual(c.eval("document.activeElement.id"), 'av-account-title')
+            self.board_key(c, 'ArrowDown', 40)
+            self.assertEqual(c.eval("document.activeElement.id"), 'av-account-close')
+            self.board_key(c, 'Escape', 27)
+            c.wait_for("!$('avatar-dialog').open && document.activeElement === $('guest-identity')", timeout=4)
+
+            # 3b. Addendum (#17820): Option A icons (tray/book/edit @ 1.65px) & 'Knowledge & diary' labels.
+            c.eval(f"document.querySelector('.agent[data-agent-id=\"{self.board.ids['dario']}\"] .agent-main').click()")
+            c.wait_for("!!document.querySelector('.agent [data-act=\"agent-memory\"]')", timeout=4)
+            drawer_tip = c.eval("document.querySelector('.agent [data-act=\"agent-memory\"]').dataset.tip")
+            self.assertEqual(drawer_tip, 'Inspect agent knowledge and private diary')
+            self.assertEqual(c.eval("document.getElementById('agent-memory-close').getAttribute('aria-label')"),
+                             'Close agent knowledge and diary')
+            edit_path = ('M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z')
+            tray_path = 'M22 12h-6l-2 3h-4l-2-3H2M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z'
+            book_path = 'M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20M8 11h8M8 7h6'
+            host_edit = c.eval("""(() => {
+              const p = document.querySelector('#host-menu [data-act="rename"] svg path');
+              return p ? [p.getAttribute('d'), p.getAttribute('stroke-width')] : null;
+            })()""")
+            self.assertEqual(host_edit, [edit_path, '1.65'])
+
+            c.eval(f"openConv({self.board.conv['dario']}, {{user: true}})")
+            c.wait_for(f"S.conv?.id === {self.board.conv['dario']} && document.querySelector('#conv-header .conv-mem-btn')?.offsetHeight > 0", timeout=6)
+            dm_icons = c.eval("""(() => {
+              const work = document.querySelector('#conv-header .conv-work-btn');
+              const mem = document.querySelector('#conv-header .conv-mem-btn');
+              const wp = work?.querySelector('svg path'), mp = mem?.querySelector('svg path');
+              return {
+                wp: wp ? [wp.getAttribute('d'), wp.getAttribute('stroke-width')] : null,
+                mp: mp ? [mp.getAttribute('d'), mp.getAttribute('stroke-width')] : null,
+                memLabel: mem?.getAttribute('aria-label'),
+                memTip: mem?.dataset.tip,
+              };
+            })()""")
+            self.assertEqual(dm_icons['wp'], [tray_path, '1.65'], dm_icons)
+            self.assertEqual(dm_icons['mp'], [book_path, '1.65'], dm_icons)
+            self.assertEqual((dm_icons['memLabel'], dm_icons['memTip']), ('Knowledge & diary', 'Knowledge & diary'))
+            if shots:
+              c.screenshot(Path(shots) / f'task295-dm-icons-{width}-{theme}.png')
+
+            c.eval(f"openConv({self.board.project_conv}, {{user: true}})")
+            c.wait_for(f"S.conv?.id === {self.board.project_conv} && document.querySelector('#conv-header .chat-edit')?.offsetHeight > 0", timeout=6)
+            proj_edit = c.eval("""(() => {
+              const p = document.querySelector('#conv-header .chat-edit svg path');
+              return p ? [p.getAttribute('d'), p.getAttribute('stroke-width')] : null;
+            })()""")
+            self.assertEqual(proj_edit, [edit_path, '1.65'])
+            if shots:
+              c.screenshot(Path(shots) / f'task295-edit-icon-{width}-{theme}.png')
+            self.assertEqual(c.console_problems(), [])
+          finally:
+            c.close()
+
+    # 4. Desktop Guest self-service + Sign out before S.board snapshot loads.
+    gc = self.guest_browser(proxy.base, 1440, 900, 'light', '/guest')
+    try:
+      self.board_signin(gc, 'alice')
+      gc.wait_for("$('guest-identity').offsetHeight > 0 && !$('guest-identity').disabled")
+      self.board_click(gc, '#guest-identity')
+      gc.wait_for("$('avatar-dialog').open && !$('av-guest-api').hidden && !$('av-signout').hidden", timeout=5)
+      self.board_click(gc, '#av-profile')
+      gc.wait_for("$('avatar-dialog').dataset.view === 'edit' && document.activeElement.id === 'av-back' && $('av-name-field').hidden", timeout=4)
+      self.board_click(gc, '#av-back')
+      gc.wait_for("$('avatar-dialog').dataset.view === 'account' && document.activeElement.id === 'av-profile'", timeout=4)
+      self.board_click(gc, '#av-signout')
+      gc.wait_for("!$('avatar-dialog').open && !$('login').hidden", timeout=8)
+    finally:
+      gc.close()
+
+    # Desktop Owner: #guest-identity stays enabled and allows Sign out before first /api/v1/board resolves.
+    dc = self.guest_browser(proxy.base, 1440, 900, 'light', '/')
+    try:
+      dc.eval("""const realFetch = window.fetch;
+        window.fetch = async (url, opts) => {
+          if (url.split('?')[0] === '/api/v1/bootstrap') return new Response('{}', {status: 503});
+          if (url.split('?')[0] === '/api/v1/board') await new Promise(r => { window.releaseFirstBoard = r; });
+          return realFetch(url, opts);
+        }; true""")
+      dc.eval("$('login-user').value='owner'; $('login-pass').value=" + json.dumps(PASSWORD))
+      self.board_click(dc, '#login-submit')
+      dc.wait_for("document.body.dataset.role === 'owner' && !$('main').hidden && typeof releaseFirstBoard === 'function'", timeout=8)
+      self.assertFalse(dc.eval("$('guest-identity').disabled || !!S.board"))
+      self.board_click(dc, '#guest-identity')
+      dc.wait_for("$('avatar-dialog').open && $('av-signout').offsetHeight > 0 && document.activeElement.id === 'av-account-title'", timeout=5)
+      self.board_click(dc, '#av-signout')
+      dc.wait_for("!$('avatar-dialog').open && !$('login').hidden", timeout=8)
+    finally:
+      dc.close()
 
 class QAProxyKeepAliveTests(unittest.TestCase):
   """Guard against HTTP/1.1 keep-alive response smuggling on QAProxy /__qa/* hooks."""

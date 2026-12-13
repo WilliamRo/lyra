@@ -281,6 +281,34 @@ def drift_state(release, capabilities, manifest):
   return 'unknown', missing_req, missing_rec        # unrecognised (a local or newer build): no alarm
 
 
+def legatus_release_target(release, capabilities, manifest=None):
+  """Compact manifest-target summary piggybacked onto Legatus check-ins (Task #301 Batch 1)."""
+  m = legatus_manifest() if manifest is None else manifest
+  state, _, _ = drift_state(release, capabilities, m)
+  tree = release.get('legatus_tree') if isinstance(release, dict) else None
+  seat_info = m['known'].get(tree) if isinstance(tree, str) else None
+  seat_epoch = seat_info['epoch'] if isinstance(seat_info, dict) and type(seat_info.get('epoch')) is int else None
+  target_epoch = m['legatus_epoch']
+  eligible = bool(
+    state in ('behind', 'floor')
+    and isinstance(tree, str) and TREE_RE.fullmatch(tree)
+    and tree != m['legatus_tree']
+    and seat_epoch is not None
+    and seat_epoch < target_epoch
+  )
+  return {
+    'target_tag': m['target_tag'],
+    'root_tree': m['root_tree'],
+    'legatus_tree': m['legatus_tree'],
+    'legatus_epoch': target_epoch,
+    'min_protocol': m['min_protocol'],
+    'seat_epoch': seat_epoch,
+    'drift': state,
+    'eligible': eligible,
+    'required': state == 'floor',
+  }
+
+
 # --- the mixin --------------------------------------------------------------------------------------------------------
 
 class BillingMixin:
@@ -921,6 +949,30 @@ class BillingMixin:
 
   # --- Owner board projections ------------------------------------------------------------------------------------
 
+  @staticmethod
+  def _zero_billed_usd(c, today):
+    """Today's estimates covered by a zero USD bill, including rows received after reconciliation.
+
+    Only a zero bill has an unambiguous per-seat allocation. Match the pool at completion even if a
+    seat has since moved. Count each row once in case legacy reconciliation intervals overlap.
+    """
+    pools, seats = {}, {}
+    # Keep the small bill table outermost. SQLite can otherwise scan the entire ledger on every refresh.
+    rows = c.execute("""
+      SELECT pool_id, principal_id, SUM(amount) AS covered FROM (
+        SELECT DISTINCT u.id, u.pool_id, u.principal_id, COALESCE(u.cost_nanos, u.cost_nusd) AS amount
+        FROM billing_reconciliations r CROSS JOIN usage_ledger u ON u.pool_id=r.pool_id AND u.currency=r.currency
+          AND u.finished_at>=MAX(r.period_start, ?) AND u.finished_at<r.period_end
+        WHERE r.currency='USD' AND r.period_end>? AND COALESCE(r.official_nanos, r.official_nusd)=0
+          AND NOT EXISTS (SELECT 1 FROM billing_reconciliations s WHERE s.supersedes_id=r.id)
+      ) GROUP BY pool_id, principal_id
+    """, (today, today))
+    for pid, sid, covered in rows:
+      if covered:
+        pools[pid] = pools.get(pid, 0) + covered
+        seats[sid] = seats.get(sid, 0) + covered
+    return pools, seats
+
   def owner_billing_projection(self, c, agents, pools, now):
     """Adds the Owner-only labels the board shows: pool.spend and pool.month on API pools, agent.spend on API seats and
     agent.legatus when a seat's Legatus is behind or below the floor. Formatted here, so the cold board stays small."""
@@ -930,6 +982,7 @@ class BillingMixin:
     pres = {r['principal_id']: r for r in c.execute(
       'SELECT principal_id, billing_mode, connector_release, capabilities FROM presence').fetchall()}
     labels = {}
+    pool_zero, seat_zero = self._zero_billed_usd(c, today)
     reporting = {mid for mid, p in pres.items() if (loads(p['capabilities'], {}) or {}).get('usage_ledger') is True}
     for pool in pools:
       if pool.get('pool_kind') != 'api':
@@ -938,7 +991,8 @@ class BillingMixin:
       missing = len(set(members) - reporting)
       t = self._totals(c, 'pool_id=? AND finished_at>=?', [pool['id'], today])
       measured = bool(t['rows']) or missing < len(members)
-      pool['spend'] = self._spend_label(t, measured, self._covered(c, pool['id'], today, now))
+      pool['spend'] = self._spend_label(t, measured, self._covered(c, pool['id'], today, now),
+                                        pool_zero.get(pool['id'], 0))
       if missing and measured:  # Task #281: what the total cannot count is a warning line, not part of the text
         note = f"{missing} seat{'' if missing == 1 else 's'} without telemetry"
         pool['spend']['warning'] = ' · '.join(filter(None, (pool['spend']['warning'], note)))
@@ -955,7 +1009,7 @@ class BillingMixin:
       if pool_id in labels:
         t = self._totals(c, 'principal_id=? AND finished_at>=?', [a['id'], today])
         measured = a['id'] in reporting
-        label = self._spend_label(t, True, False) if measured or t['rows'] else {}
+        label = self._spend_label(t, True, False, seat_zero.get(a['id'], 0)) if measured or t['rows'] else {}
         a['spend'] = {'text': ' · '.join(filter(None, (labels[pool_id], label.get('text'), label.get('warning'),
                                                     None if measured else 'No telemetry')))}
       elif p is not None and p['billing_mode'] == 'api':
@@ -973,7 +1027,7 @@ class BillingMixin:
                           (pool_id, start, now)).fetchone())
 
   @staticmethod
-  def _spend_label(t, telemetry, reconciled):
+  def _spend_label(t, telemetry, reconciled, covered_usd=0):
     """`warning` (unpriced or missing usage) stays apart from `text`, so a narrow pool card gives it its own line."""
     if not telemetry:
       return {'text': 'API · No telemetry', 'chip': None, 'warning': None, 'tone': ''}
@@ -981,14 +1035,23 @@ class BillingMixin:
       return {'text': 'Today · no usage', 'chip': 'Reconciled' if reconciled else None, 'warning': None, 'tone': ''}
     groups = list(t['totals_by_currency'].values())
     tokens = '—' if t['tokens'] is None else tok_text(t['tokens']) + ' tok'
-    parts = [('' if reconciled else '~') + g['amount_text'] for g in groups if g['priced_rows']]
+    priced = [g for g in groups if g['priced_rows']]
+    parts = []
+    for g in priced:
+      code, value = g['currency'], g['amount_nanos']
+      if code == 'USD':
+        value -= covered_usd
+        if value == 0:
+          continue
+      amount_text = money(value, code) if value != g['amount_nanos'] else g['amount_text']
+      parts.append(('' if reconciled else '~') + amount_text)
     turns = lambda n: f"{n} turn{'' if n == 1 else 's'}"
     warnings = []
-    if t['unpriced_turns'] and parts:  # with nothing priced, the text itself says "unpriced"
+    if t['unpriced_turns'] and priced:  # a hidden zero is still priced
       warnings.append(f"{turns(t['unpriced_turns'])} unpriced ({tok_text(t['unpriced_tokens'])} tok)")
     if t['missing_turns']:
       warnings.append(f"{turns(t['missing_turns'])} without usage")
-    if not parts and t['unpriced_turns']:
+    if not priced and t['unpriced_turns']:
       text, chip = f'Today {tokens} · unpriced', 'API · no price for this model'
     else:
       text = 'Today ' + ' · '.join([*parts, tokens])

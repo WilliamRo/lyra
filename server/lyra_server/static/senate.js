@@ -1385,7 +1385,10 @@
     $('manage-hooks').addEventListener('click', async () => {
       const session = S.session;
       try {
-        await MOD.lazy.load('hooks-admin');
+        await Promise.all([
+          MOD.lazy.load('hooks-admin'),
+          typeof ensureDrawerResize === 'function' ? ensureDrawerResize() : Promise.resolve(),
+        ]);
         if (session === S.session && B.canManageHooks(S.me?.role)) root.LyraHooksAdmin.open();
       } catch (err) { if (session === S.session) toast(err.message, 'bad'); }
     });

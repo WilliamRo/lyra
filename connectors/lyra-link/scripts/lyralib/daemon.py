@@ -127,7 +127,13 @@ def run(handle, once=False):
           _log(handle, 'account report rejected by server')
         if isinstance(resp.get('org_memory'), dict):
           try:
-            store.write_json(store.hdir(handle) / 'memory-status.json', resp['org_memory'])
+            # Older stream readers consume the two org fields at the top level.
+            memory_status = dict(resp['org_memory'])
+            if isinstance(resp.get('memory_sync'), dict):
+              memory_status.update(org_memory=resp['org_memory'], memory_sync=resp['memory_sync'])
+            if isinstance(resp.get('skill_sync'), dict):
+              memory_status['skill_sync'] = resp['skill_sync']
+            store.write_json(store.hdir(handle) / 'memory-status.json', memory_status)
           except (OSError, subprocess.SubprocessError) as exc:
             _log(handle, f'memory status write failed: {exc}')
         try:

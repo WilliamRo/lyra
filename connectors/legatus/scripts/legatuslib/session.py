@@ -18,7 +18,7 @@ import unicodedata
 import time
 
 from .connector import Client, LyraError, model_adapter, store, turnstate
-from . import attachments, config, identity, local_tools
+from . import attachments, config, identity, local_tools, memory_sync
 from .acp import AcpSession
 from .claude import ClaudeSession
 from .codex import CodexSession
@@ -75,7 +75,7 @@ TRUNCATED = "(truncated)"
 RESTARTED = CANCEL_REPLIES["shutdown"]
 INTERRUPTED = CANCEL_REPLIES["interrupt"]
 # Version 1 predates the CLI guidance and was stored as introduced=True.
-INTRODUCTION_VERSION = 6
+INTRODUCTION_VERSION = 7
 SYSTEM_NOTICE = ("Automatic status notice from Lyra's server watchdog (kind=system). It is not an instruction from the "
                  "Owner or a teammate and carries no Owner authority. Check the task's real state, then answer briefly.")
 EMPTY_REPLY_RECOVERY_PROMPT = (
@@ -254,6 +254,17 @@ class Session:
     _after_checkin_task = None
     _checkin_timeout = None
     _guest_read_redaction = False
+    _memory_delta_on = False
+    _skills_on = False
+    _checkin_seen = False
+    _server_memory_sync = None
+    _server_org_memory = None
+    _server_skill_sync = None
+    _memory_known = None
+    _memory_synced_revisions = None
+    _memory_known_skills = None
+    _memory_synced_skill_revisions = None
+    _memory_pending = None
     active_turn_priority = 0
     cancel_steer = None
     _last_steer_handoff = None
@@ -380,6 +391,7 @@ class Session:
         self.principal = {}
         self.introduction_version = 0
         self.introduction_pending = False
+        self._restore_memory()
         env = config.provider_environment(cfg)
         env["LYRA_LINK_STATE_DIR"] = str(identity.cli_root(self.handle))
         provider = adapter_class(cfg.get("kind"))
@@ -589,10 +601,16 @@ class Session:
             self._is_host_claude()
             and (self.host_workspace_claimed or getattr(self.adapter, "host_workspace_claimed", False))
         )
-        marker = (sid, claimed, self.introduction_version, self.header_tag, self.selection, self.selection_mode, compact_state)
+        marker = (sid, claimed, self.introduction_version, self.header_tag, self.selection, self.selection_mode,
+                  compact_state, self._memory_known, self._memory_synced_revisions,
+                  self._memory_known_skills, self._memory_synced_skill_revisions)
         if (sid or claimed) and marker != self.saved_id:
             state = {"identity": self.identity, "introduced": self.introduction_version > 0,
                      "introduction_version": self.introduction_version, "header_tag": self.header_tag,
+                     "memory_known": self._memory_known or {},
+                     "memory_synced_revisions": self._memory_synced_revisions or {},
+                     "memory_known_skills": self._memory_known_skills or {},
+                     "memory_synced_skill_revisions": self._memory_synced_skill_revisions or {},
                      "selection": self.selection, "selection_mode": self.selection_mode, "compaction": compact_state,
                      "compaction_agent": [self.cfg["server"], self.principal.get("id")]}
             if sid:
@@ -614,6 +632,8 @@ class Session:
                 cleaned.pop("thread_id", None)
                 cleaned["introduced"] = False
                 cleaned["introduction_version"] = 0
+                cleaned.update(memory_known={}, memory_synced_revisions={},
+                               memory_known_skills={}, memory_synced_skill_revisions={})
                 cleaned["compaction"] = compact_state
                 if isinstance(self.adapter, CodexSession):
                     cleaned.pop("last_rotation_at", None)
@@ -708,19 +728,35 @@ class Session:
             version = saved.get("introduction_version", 1) if reuse and saved.get("introduced") is True else 0
             self.introduction_version = version if type(version) is int and version >= 0 else 0
             self.introduction_pending = False
+            if reuse and same_agent and saved_sid and saved_sid == self.adapter.session_id:
+                self._restore_memory(saved)
+                if self._checkin_seen and not self._skills_on and (
+                    self._memory_known_skills
+                    or self._memory_synced_skill_revisions
+                    or (isinstance(self._memory_synced_revisions, dict) and "skills" in self._memory_synced_revisions)
+                ):
+                    self._restore_memory()
+            else:
+                self._restore_memory()
             if self._is_host_claude() and getattr(self.adapter, "host_workspace_claimed", False):
                 self.host_workspace_claimed = True
         elif kind in ("session.compacted", "session.cleared"):
             self.context_pct = None
             self.introduction_version = 0
             self.introduction_pending = False
+            self._restore_memory()
             self.persist_session()
             return
-        elif self.introduction_pending and (
+        elif (
             kind in ("message.delta", "message.final", "plan", "tool.started", "approval.decided")
             or (kind == "usage" and event["usage"].get("unknown") is not True)
         ):
-            self.introduction_version, self.introduction_pending = INTRODUCTION_VERSION, False
+            if self.introduction_pending:
+                self.introduction_version, self.introduction_pending = INTRODUCTION_VERSION, False
+            # turn.started precedes dispatch. Only provider activity confirms receipt.
+            pending = self._memory_pending
+            if pending and pending.dispatched and pending.receipt is None:
+                pending.receipt = asyncio.create_task(self._ack_memory(pending))
         if kind == "usage":
             usage = event["usage"]
             if usage.get("unknown") is True:
@@ -832,6 +868,81 @@ class Session:
         text = "".join(" " if unicodedata.category(c).startswith("C") else c for c in text)
         return " ".join(text.translate(str.maketrans({"[": "(", "]": ")", "|": "/"})).split())[:512]
 
+    def _restore_memory(self, saved=None):
+        saved = saved or {}
+        known, revisions = saved.get("memory_known"), saved.get("memory_synced_revisions")
+        if not memory_sync.valid(known, revisions):
+            known, revisions = {}, {}
+        known_skills, skill_revisions = saved.get("memory_known_skills"), saved.get("memory_synced_skill_revisions")
+        if (not revisions or known_skills is None or skill_revisions is None
+                or not memory_sync.valid(known, revisions, known_skills, skill_revisions)):
+            known_skills, skill_revisions = {}, {}
+        self._memory_known, self._memory_synced_revisions = known, revisions
+        self._memory_known_skills, self._memory_synced_skill_revisions = known_skills, skill_revisions
+        self._memory_pending = None
+
+    async def _prepare_memory(self):
+        synced = self._memory_synced_revisions
+        synced_skills = self._memory_synced_skill_revisions
+        skills_on = self._skills_on
+        if not memory_sync.due(
+            synced, self._memory_delta_on, self._server_memory_sync, self._server_org_memory,
+            skills_on=skills_on, synced_skills=synced_skills, skill_sync=self._server_skill_sync,
+        ):
+            return None
+        try:
+            update = await asyncio.to_thread(
+                memory_sync.fetch, self.client, self._memory_delta_on,
+                self._memory_known if synced else {},
+                skills_on=skills_on,
+                known_skills=self._memory_known_skills if synced_skills else {},
+            )
+        except Exception:
+            logging.getLogger(__name__).warning("Memory fetch failed, retrying on the next delivery")
+            return None
+        # Clearing/compacting/downgrading a session replaces its maps even during a fetch.
+        return update if (
+            synced is self._memory_synced_revisions
+            and synced_skills is self._memory_synced_skill_revisions
+            and skills_on == self._skills_on
+        ) else None
+
+    async def _ack_memory(self, pending):
+        if self._memory_pending is not pending:
+            return
+        try:
+            await asyncio.to_thread(pending.acknowledge, self.client)
+        except Exception:
+            logging.getLogger(__name__).warning("Memory receipt failed, retrying on the next delivery")
+            return
+        if self._memory_pending is pending:
+            self._memory_known, self._memory_synced_revisions = pending.known, pending.revisions
+            if pending.known_skills is not None and pending.skill_revisions is not None:
+                self._memory_known_skills = pending.known_skills
+                self._memory_synced_skill_revisions = pending.skill_revisions
+            else:
+                self._memory_known_skills, self._memory_synced_skill_revisions = {}, {}
+            org = self._server_org_memory
+            if isinstance(org, dict) and org.get("revision") == pending.revisions["org"]:
+                self._server_org_memory = dict(org, read_revision=org["revision"])
+            skill_sync = self._server_skill_sync
+            skill_revs = pending.skill_revisions
+            if isinstance(skill_sync, dict) and isinstance(skill_revs, dict):
+                updated_sync = dict(skill_sync)
+                s_org = updated_sync.get("org")
+                if isinstance(s_org, dict) and s_org.get("revision") == skill_revs["org"]:
+                    updated_sync["org"] = dict(s_org, read_revision=s_org["revision"])
+                s_projects = updated_sync.get("projects")
+                if isinstance(s_projects, dict):
+                    updated_projects = dict(s_projects)
+                    for pid, rev in skill_revs.get("projects", {}).items():
+                        entry = updated_projects.get(pid)
+                        if isinstance(entry, dict) and entry.get("revision") == rev:
+                            updated_projects[pid] = dict(entry, read_revision=rev)
+                    updated_sync["projects"] = updated_projects
+                self._server_skill_sync = updated_sync
+            self.persist_session()
+
     def introduce(self, envelope):
         if self._recovery_summary is not None:
             return envelope
@@ -839,6 +950,13 @@ class Session:
         header, sep, body = envelope.partition("\n")
         header = header.removesuffix("]") + f" | tag={self.header_tag}]"
         envelope = header + sep + self.summary.text.hide_tag(body) + f"\n--- End message body {self.header_tag} ---"
+        pending = self._memory_pending
+        if pending is not None:
+            if pending.text:
+                memory = self.summary.text.hide_tag(pending.text)
+                envelope = (f"--- Begin team memory {self.header_tag} ---\n{memory}\n"
+                            f"--- End team memory {self.header_tag} ---\n\n{envelope}")
+            pending.dispatched = True
         if self.introduction_version >= INTRODUCTION_VERSION:
             return envelope
         principal = self.principal
@@ -857,6 +975,7 @@ class Session:
                 'Present Owner decisions in lyra-questions cards with can_answer: "owner".\n'
                 f"Lyra CLI: {identity.CLI}\n"
                 "Use send, history and react with your handle, and reply only for other messages.\n"
+                "For skills listed in the catalog (`get_skill` / `list_skills`), use `skill get` and `skill list` via Lyra CLI.\n"
                 "Never reply to the message you are handling because Legatus posts that answer. "
                 "Never run join, link or stream.\n"
                 "Do not poll history, conversation-messages, search-messages, conversations or check to wait "
@@ -1433,6 +1552,9 @@ class Session:
                       provider_fingerprint=fingerprint)
         if getattr(self.adapter, "resume_cleared", False) and not self.adapter.session_id and previous.get("id"):
             cleaned = dict(previous)
+            self._restore_memory()
+            cleaned.update(memory_known={}, memory_synced_revisions={},
+                           memory_known_skills={}, memory_synced_skill_revisions={})
             cleaned.pop("id", None)
             cleaned.pop("thread_id", None)
             if self._is_host_claude() and (self.host_workspace_claimed or getattr(self.adapter, "host_workspace_claimed", False)):
@@ -1710,6 +1832,25 @@ class Session:
         features = features if isinstance(features, dict) else {}
         # Task #264: post usage only to a server that takes it; an older server never sees the route.
         self._usage_ledger_on = features.get("usage_ledger") == 1
+        self._checkin_seen = True
+        delta_flag = features.get("memory_delta")
+        self._memory_delta_on = type(delta_flag) is int and delta_flag == 1
+        skills_flag = features.get("skills")
+        skills_on = type(skills_flag) is int and skills_flag == 1
+        downgraded = not skills_on and (
+            self._skills_on
+            or bool(self._memory_known_skills)
+            or bool(self._memory_synced_skill_revisions)
+            or (isinstance(self._memory_synced_revisions, dict) and "skills" in self._memory_synced_revisions)
+        )
+        self._skills_on = skills_on
+        self._server_memory_sync = answer.get("memory_sync")
+        self._server_org_memory = answer.get("org_memory")
+        self._server_skill_sync = answer.get("skill_sync") if skills_on else None
+        if downgraded:
+            self._restore_memory()
+            if getattr(self, "adapter", None) is not None:
+                self.persist_session()
         flag = features.get("guest_read_redaction")
         self._guest_read_redaction = type(flag) is int and flag == 1
         if not self._guest_read_redaction:
@@ -3143,18 +3284,35 @@ class Session:
                         attachments.receive, self.client, self.cfg["workspace"], self.handle, m,
                         cancelled=cancelled, state_dir=self._attachment_state_dir(),
                     )
-            # Downloads may outlive a child. Reconcile its replacement here,
-            # while this claim still owns the turn and before prompt dispatch.
-            conn = self.adapter.connection
-            if conn is None or conn.closed or self.selection_pending:
-                await self.prepare_claim_model()
+            # Both attachment downloads and memory reads can outlive a child.
+            # A replacement may need a full snapshot instead of the old delta.
+            pending = None
+            while not cancelled.is_set() and not self.force_due():
+                conn = self.adapter.connection
+                if conn is None or conn.closed or self.selection_pending:
+                    await self.prepare_claim_model()
+                    if cancelled.is_set() or self.force_due():
+                        break
+                    conn = self.adapter.connection
+                # A Guest anywhere in this delivery defers both sync and receipts.
+                pending = None if has_guest else await self._prepare_memory()
+                if conn is self.adapter.connection and conn is not None and not conn.closed:
+                    break
             if self.force_due():
                 await self.interrupt("shutdown")
             if cancelled.is_set():
                 return
             # ACP owns cancellation from turn.started, emitted before prompt() first yields.
             self.claim_cancel = None
-            return await self.adapter.prompt(self.envelope_batch(turn_msgs, paths_by_mid, anchor_msg=msg))
+            self._memory_pending = pending
+            try:
+                return await self.adapter.prompt(self.envelope_batch(turn_msgs, paths_by_mid, anchor_msg=msg))
+            finally:
+                try:
+                    if pending and pending.receipt:
+                        await pending.receipt
+                finally:
+                    self._memory_pending = None
         active_task = asyncio.create_task(prompt())
         next_progress = 0
         stall_reported = False

@@ -64,8 +64,8 @@ class Client:
     self.opener = urllib.request.build_opener(*handlers)
 
   def request(self, method, path, body=None, timeout=None, retries=2, *, raw_body=None,
-              headers=None, binary=False):
-    data = json.dumps(body).encode('utf-8') if body is not None else None
+              headers=None, binary=False, ensure_ascii=True):
+    data = json.dumps(body, ensure_ascii=ensure_ascii).encode('utf-8') if body is not None else None
     if raw_body is not None:
       data = raw_body
     last = None
@@ -261,11 +261,99 @@ class Client:
   def withdraw_card(self, message_id, card_index=0):
     return self.request('POST', f'/api/v1/questions/{int(message_id)}/{int(card_index)}/withdraw', {})
 
-  def memory_read_ack(self, revision):
-    return self.request('POST', '/api/v1/memory/read', {'scope': 'org', 'revision': revision}, retries=0)
+  def memory_delta(self, known=None, known_skills=None):
+    payload = {} if known is None else {'known': known}
+    if known_skills is not None:
+      payload['known_skills'] = known_skills
+    return self.request('POST', '/api/v1/memory/delta', payload, timeout=3, retries=0)
+
+  def memory_read_ack(self, revision, scope='org', project_id=None, skill_revision=None):
+    payload = {'scope': scope, 'revision': revision}
+    if project_id is not None:
+      payload['project_id'] = project_id
+    if skill_revision is not None:
+      payload['skill_revision'] = skill_revision
+    return self.request('POST', '/api/v1/memory/read', payload, timeout=3, retries=0)
 
   def memory_snapshot(self):
     return self.request('GET', '/api/v1/memory/snapshot', timeout=3, retries=0)
+
+  def skill_list(self, scope=None, project_id=None, tier=None, agent_id=None,
+                 status=None, q=None, include_body=False):
+    params = {}
+    if scope is not None:
+      params['scope'] = scope
+    if project_id is not None:
+      params['project_id'] = int(project_id)
+    if tier is not None:
+      params['tier'] = tier
+    if agent_id is not None:
+      params['agent_id'] = int(agent_id)
+    if status is not None:
+      params['status'] = status
+    if q is not None and q != '':
+      params['q'] = q
+    if include_body:
+      params['include_body'] = '1'
+    query = urlencode(params)
+    return self.request('GET', '/api/v1/skills' + ('?' + query if query else ''))
+
+  def skill_get(self, skill_id=None, *, scope=None, slug=None,
+                project_id=None, tier=None, agent_id=None):
+    if skill_id is not None:
+      return self.request('GET', f'/api/v1/skills/{int(skill_id)}')
+    params = {'scope': scope, 'slug': slug}
+    if project_id is not None:
+      params['project_id'] = int(project_id)
+    if tier is not None:
+      params['tier'] = tier
+    if agent_id is not None:
+      params['agent_id'] = int(agent_id)
+    return self.request('GET', '/api/v1/skills/lookup?' + urlencode(params))
+
+  def skill_add(self, scope, slug, title, when_to_use, body,
+                project_id=None, tier=None, agent_id=None):
+    payload = {'scope': scope, 'slug': slug, 'title': title,
+               'when_to_use': when_to_use, 'body': body}
+    if project_id is not None:
+      payload['project_id'] = int(project_id)
+    if tier is not None:
+      payload['tier'] = tier
+    if agent_id is not None:
+      payload['agent_id'] = int(agent_id)
+    return self.request('POST', '/api/v1/skills', payload, retries=0, ensure_ascii=False)
+
+  def skill_edit(self, skill_id, expected_version, *, slug=None, title=None,
+                 when_to_use=None, body=None):
+    payload = {'expected_version': int(expected_version)}
+    for key, val in (('slug', slug), ('title', title),
+                     ('when_to_use', when_to_use), ('body', body)):
+      if val is not None:
+        payload[key] = val
+    return self.request('PATCH', f'/api/v1/skills/{int(skill_id)}', payload, retries=0,
+                        ensure_ascii=False)
+
+  def skill_action(self, skill_id, action, expected_version):
+    if action not in ('archive', 'restore', 'approve', 'reject'):
+      raise ValueError('expected archive, restore, approve or reject')
+    return self.request('POST', f'/api/v1/skills/{int(skill_id)}/{action}',
+                        {'expected_version': int(expected_version)}, retries=0)
+
+  def skill_archive(self, skill_id, expected_version):
+    return self.skill_action(skill_id, 'archive', expected_version)
+
+  def skill_restore(self, skill_id, expected_version):
+    return self.skill_action(skill_id, 'restore', expected_version)
+
+  def skill_approve(self, skill_id, expected_version):
+    return self.skill_action(skill_id, 'approve', expected_version)
+
+  def skill_reject(self, skill_id, expected_version):
+    return self.skill_action(skill_id, 'reject', expected_version)
+
+  def skill_delete(self, skill_id, expected_version):
+    return self.request('DELETE', f'/api/v1/skills/{int(skill_id)}?expected_version={int(expected_version)}',
+                        retries=0)
 
   def claim(self, wait=20, limit=1, coalesce_conv=False):
     path = f'/api/v1/deliveries/claim?wait={int(wait)}'

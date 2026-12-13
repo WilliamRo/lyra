@@ -2,7 +2,9 @@
 //
 //   LyraImgPop.bind(root)            delegate clicks / Enter / Space on thumbnails
 //   LyraImgPop.enhance(img)          mark one thumbnail as an accessible zoom trigger
-//   LyraImgPop.open(src, options)    { alt, href, trigger }
+//   LyraImgPop.collectGallery(img)   collect ordered sibling strip images around thumb
+//   LyraImgPop.openThumb(img)        open viewer with collected gallery from thumb
+//   LyraImgPop.open(src, options)    { alt, href, trigger, items, index, thumbSrc, thumbEl }
 //   LyraImgPop.close()
 //
 // Zoom runs from 100% (image fitted to the frame) to 800%. Wheel zoom is anchored at the
@@ -79,9 +81,22 @@
 
   function initial() { return { zoom: 1, panX: 0, panY: 0, baseW: 0, baseH: 0, vpW: 0, vpH: 0 }; }
 
+  function viewerSrc(src) {
+    var s = String(src || '');
+    var m = /^((?:https?:\/\/[^/?#]+)?\/api\/v1\/attachments\/\d+)(\?[^#]*)?(#.*)?$/i.exec(s);
+    if (!m) return s;
+    var base = m[1];
+    var q = m[2] || '';
+    var hash = m[3] || '';
+    if (/[?&](?:thumb|view|metadata)=/i.test(q)) return s;
+    if (!q || q === '?') return base + '?view=1' + hash;
+    return base + '?view=1&' + q.slice(1) + hash;
+  }
+
   var math = { MIN: MIN, MAX: MAX, DOUBLE_ZOOM: DOUBLE_ZOOM, clamp: clamp, fit: fit,
                clampPan: clampPan, zoomAt: zoomAt, panBy: panBy, wheelDelta: wheelDelta,
-               wheelZoom: wheelZoom, toggleTarget: toggleTarget, initial: initial };
+               wheelZoom: wheelZoom, toggleTarget: toggleTarget, initial: initial,
+               viewerSrc: viewerSrc };
 
   // ===========================================================================
   // DOM viewer (singleton dialog, built on first use)
@@ -94,8 +109,17 @@
   var lastTap = null;
   var justDragged = false;
   var trigger = null;
+  var initialTrigger = null;
+  var gallery = [];
+  var galleryIndex = 0;
+  var loadSeq = 0;
+  var loadedSeq = 0;
+  var preloaded = new Set();
   var natural = { w: 0, h: 0 };
   var touchToggleAt = 0;          // browsers may also fire dblclick after a double-tap
+  var SWIPE_MIN = 56;
+  var THUMB_W = 240;
+  var THUMB_H = 144;
 
   function icon(doc, d) {
     var svg = doc.createElementNS(SVG_NS, 'svg');
@@ -130,17 +154,48 @@
     img.setAttribute('alt', '');
     img.setAttribute('draggable', 'false');
     img.setAttribute('decoding', 'async');
+    var preview = doc.createElement('img');
+    preview.className = 'lyra-imgpop-preview';
+    preview.setAttribute('alt', '');
+    preview.setAttribute('aria-hidden', 'true');
+    preview.setAttribute('draggable', 'false');
+    preview.hidden = true;
+    var spin = doc.createElement('span');
+    spin.className = 'lyra-imgpop-spin';
+    spin.setAttribute('aria-hidden', 'true');
+    spin.hidden = true;
     var error = doc.createElement('p');
     error.className = 'lyra-imgpop-error';
     error.hidden = true;
     error.textContent = 'This image could not be loaded.';
     viewport.appendChild(img);
+    viewport.appendChild(preview);
+    viewport.appendChild(spin);
     viewport.appendChild(error);
+
+    var prevBtn = doc.createElement('button');
+    prevBtn.type = 'button';
+    prevBtn.className = 'lyra-imgpop-nav is-prev';
+    prevBtn.setAttribute('aria-label', 'Previous image');
+    prevBtn.dataset.tip = 'Previous image (A)';
+    prevBtn.hidden = true;
+    prevBtn.appendChild(icon(doc, 'M15 18l-6-6 6-6'));
+    var nextBtn = doc.createElement('button');
+    nextBtn.type = 'button';
+    nextBtn.className = 'lyra-imgpop-nav is-next';
+    nextBtn.setAttribute('aria-label', 'Next image');
+    nextBtn.dataset.tip = 'Next image (D)';
+    nextBtn.hidden = true;
+    nextBtn.appendChild(icon(doc, 'M9 18l6-6-6-6'));
 
     var bar = doc.createElement('div');
     bar.className = 'lyra-imgpop-bar';
     bar.setAttribute('role', 'toolbar');
     bar.setAttribute('aria-label', 'Image controls');
+    var pos = doc.createElement('span');
+    pos.className = 'lyra-imgpop-pos tnum';
+    pos.setAttribute('aria-live', 'polite');
+    pos.hidden = true;
     var readout = doc.createElement('output');
     readout.className = 'lyra-imgpop-zoom';
     readout.textContent = '100%';
@@ -163,19 +218,25 @@
     close.setAttribute('aria-label', 'Close image viewer');
     close.dataset.tip = 'Close (Esc)';
     close.appendChild(icon(doc, 'M6 6l12 12M18 6L6 18'));
+    bar.appendChild(pos);
     bar.appendChild(readout);
     bar.appendChild(reset);
     bar.appendChild(open);
     bar.appendChild(close);
 
     frame.appendChild(viewport);
+    frame.appendChild(prevBtn);
+    frame.appendChild(nextBtn);
     frame.appendChild(bar);
     dialog.appendChild(frame);
     doc.body.appendChild(dialog);
 
-    ui = { doc: doc, dialog: dialog, viewport: viewport, img: img, error: error, readout: readout,
+    ui = { doc: doc, dialog: dialog, viewport: viewport, img: img, preview: preview, spin: spin,
+           error: error, prev: prevBtn, next: nextBtn, pos: pos, readout: readout,
            reset: reset, open: open, close: close };
 
+    prevBtn.addEventListener('click', function () { step(-1); });
+    nextBtn.addEventListener('click', function () { step(1); });
     reset.addEventListener('click', function () { setState(zoomAt(st, MIN, 0, 0)); });
     close.addEventListener('click', function () { closeViewer(); });
     dialog.addEventListener('click', function (ev) {
@@ -195,11 +256,20 @@
     viewport.addEventListener('pointercancel', onPointerUp);
     viewport.addEventListener('dblclick', onDblClick);
     img.addEventListener('load', function () {
-      natural = { w: img.naturalWidth, h: img.naturalHeight };
-      ui.error.hidden = true;
-      relayout(true);
+      var seq = Number(img.dataset.loadSeq || 0);
+      if (seq !== loadSeq) return;
+      finishLoad(seq);
     });
-    img.addEventListener('error', function () { ui.error.hidden = false; });
+    img.addEventListener('error', function () {
+      var seq = Number(img.dataset.loadSeq || 0);
+      if (seq !== loadSeq) return;
+      if (ui) {
+        ui.viewport.classList.remove('is-loading');
+        ui.spin.hidden = true;
+        ui.preview.hidden = true;
+        ui.error.hidden = false;
+      }
+    });
     var win = doc.defaultView || root;
     if (typeof win.ResizeObserver === 'function') {
       new win.ResizeObserver(function () { if (dialog.open) relayout(false); }).observe(viewport);
@@ -270,11 +340,11 @@
     justDragged = false;
     if (pointers.size === 1) {
       gesture = { kind: 'drag', x: ev.clientX, y: ev.clientY, panX: st.panX, panY: st.panY, moved: 0,
-                  t: Date.now(), touch: ev.pointerType !== 'mouse' };
+                  t: Date.now(), touch: ev.pointerType !== 'mouse', fromPinch: false };
       ui.viewport.classList.toggle('is-dragging', st.zoom > 1.001);
     } else if (pointers.size === 2) {
       var info = pinchInfo();
-      gesture = { kind: 'pinch', dist: info.dist, mid: info.mid, moved: 99 };
+      gesture = { kind: 'pinch', dist: info.dist, mid: info.mid, moved: 99, fromPinch: true };
     }
   }
 
@@ -310,12 +380,21 @@
 
   function onPointerUp(ev) {
     if (!pointers.has(ev.pointerId)) return;
-    var wasTap = gesture && gesture.kind === 'drag' && gesture.touch && gesture.moved <= DRAG_SLOP &&
+    var isSwipe = ev.type === 'pointerup' && gesture && gesture.kind === 'drag' && gesture.touch &&
+      !gesture.fromPinch && pointers.size === 1 && st.zoom <= 1.001 && gallery.length > 1;
+    var sdx = isSwipe ? (ev.clientX - gesture.x) : 0;
+    var sdy = isSwipe ? (ev.clientY - gesture.y) : 0;
+    var swiped = isSwipe && Math.abs(sdx) >= SWIPE_MIN && Math.abs(sdx) > Math.abs(sdy) * 1.5;
+    var wasTap = !swiped && gesture && gesture.kind === 'drag' && gesture.touch && gesture.moved <= DRAG_SLOP &&
       Date.now() - gesture.t < TAP_MS;
     pointers.delete(ev.pointerId);
     try { ui.viewport.releasePointerCapture(ev.pointerId); } catch (_e) { /* already released */ }
     ui.viewport.classList.remove('is-dragging');
-    if (wasTap) {
+    if (swiped) {
+      justDragged = true;
+      lastTap = null;
+      step(sdx < 0 ? 1 : -1);
+    } else if (wasTap) {
       var now = Date.now();
       if (lastTap && now - lastTap.t <= TAP_MS &&
           Math.hypot(ev.clientX - lastTap.x, ev.clientY - lastTap.y) <= TAP_SLOP) {
@@ -330,7 +409,7 @@
     if (pointers.size === 1) {
       // Pinch ended with one finger still down: continue as a drag from here.
       var rest = Array.from(pointers.values())[0];
-      gesture = { kind: 'drag', x: rest.x, y: rest.y, panX: st.panX, panY: st.panY, moved: 99, t: 0, touch: true };
+      gesture = { kind: 'drag', x: rest.x, y: rest.y, panX: st.panX, panY: st.panY, moved: 99, t: 0, touch: true, fromPinch: true };
     } else if (pointers.size === 0) {
       gesture = null;
       // Let the click that follows a drag pass without closing the dialog.
@@ -340,29 +419,55 @@
 
   function onKey(ev) {
     var handled = true;
+    var bare = !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && !ev.repeat && !ev.isComposing && ev.keyCode !== 229;
     switch (ev.key) {
       case '+': case '=': setState(zoomAt(st, st.zoom * KEY_STEP, 0, 0)); break;
       case '-': case '_': setState(zoomAt(st, st.zoom / KEY_STEP, 0, 0)); break;
       case '0': setState(zoomAt(st, MIN, 0, 0)); break;
-      case 'ArrowLeft': setState(panBy(st, PAN_STEP, 0)); break;
-      case 'ArrowRight': setState(panBy(st, -PAN_STEP, 0)); break;
+      case 'a': case 'd':
+        if (bare && gallery.length > 1) {
+          ev.stopPropagation();
+          step(ev.key === 'a' ? -1 : 1);
+        } else handled = false;
+        break;
+      case 'ArrowLeft':
+        if (st.zoom <= 1.001 && gallery.length > 1) step(-1);
+        else setState(panBy(st, PAN_STEP, 0));
+        break;
+      case 'ArrowRight':
+        if (st.zoom <= 1.001 && gallery.length > 1) step(1);
+        else setState(panBy(st, -PAN_STEP, 0));
+        break;
       case 'ArrowUp': setState(panBy(st, 0, PAN_STEP)); break;
       case 'ArrowDown': setState(panBy(st, 0, -PAN_STEP)); break;
+      case 'Escape': ev.stopPropagation(); closeViewer(); break;
       default: handled = false;
     }
     if (handled) ev.preventDefault();
   }
 
   function onClosed() {
+    if (ui && ui.dialog.open) return;
+    loadSeq++;
+    loadedSeq = 0;
     pointers.clear();
     gesture = null;
     lastTap = null;
     justDragged = false;
+    gallery = [];
+    galleryIndex = 0;
+    initialTrigger = null;
     st = initial();
     if (ui) {
       ui.img.removeAttribute('src');
       ui.img.style.transform = '';
-      ui.viewport.classList.remove('is-zoomed', 'is-dragging');
+      ui.preview.hidden = true;
+      ui.preview.removeAttribute('src');
+      ui.spin.hidden = true;
+      ui.prev.hidden = true;
+      ui.next.hidden = true;
+      ui.pos.hidden = true;
+      ui.viewport.classList.remove('is-zoomed', 'is-dragging', 'is-loading');
     }
     var t = trigger;
     trigger = null;
@@ -374,29 +479,170 @@
     return /^(https?:\/\/|\/(?!\/))/i.test(s) ? s : null;
   }
 
+  function isThumbFullRes(item) {
+    var el = item && item.thumbEl;
+    return !!(el && el.complete && (el.naturalWidth > THUMB_W || el.naturalHeight > THUMB_H) && item.thumbSrc);
+  }
+
+  function preloadAdjacent(idx) {
+    if (gallery.length < 2 || !ui) return;
+    var win = (ui.doc && ui.doc.defaultView) || root;
+    var ImgCtor = win.Image || root.Image;
+    if (typeof ImgCtor !== 'function') return;
+    [1, -1].forEach(function (d) {
+      var it = gallery[idx + d];
+      var target = it && it.src ? viewerSrc(it.src) : '';
+      if (!target || isThumbFullRes(it) || preloaded.has(target)) return;
+      preloaded.add(target);
+      var pre = new ImgCtor();
+      pre.src = target;
+    });
+  }
+
+  function finishLoad(seq) {
+    if (seq !== loadSeq || seq === loadedSeq || !ui || !ui.dialog.open) return;
+    loadedSeq = seq;
+    natural = { w: ui.img.naturalWidth, h: ui.img.naturalHeight };
+    ui.error.hidden = true;
+    ui.viewport.classList.remove('is-loading');
+    ui.spin.hidden = true;
+    ui.preview.hidden = true;
+    ui.preview.removeAttribute('src');
+    relayout(true);
+    preloadAdjacent(galleryIndex);
+  }
+
+  function showItem(idx, isInitial) {
+    if (!ui || idx < 0 || idx >= gallery.length) return false;
+    galleryIndex = idx;
+    var item = gallery[idx];
+    var seq = ++loadSeq;
+    loadedSeq = 0;
+    if (isInitial && initialTrigger) trigger = initialTrigger;
+    else if (item.trigger) trigger = item.trigger;
+    natural = { w: 0, h: 0 };
+    st = initial();
+    setState(st);
+    ui.error.hidden = true;
+    ui.img.setAttribute('alt', item.alt || '');
+    var href = safeHref(item.href || item.src);
+    if (href) { ui.open.setAttribute('href', href); ui.open.hidden = false; }
+    else { ui.open.removeAttribute('href'); ui.open.hidden = true; }
+    var multi = gallery.length > 1;
+    ui.prev.hidden = !multi;
+    ui.next.hidden = !multi;
+    ui.pos.hidden = !multi;
+    if (multi) {
+      var activeEl = ui.doc.activeElement;
+      ui.pos.textContent = (idx + 1) + ' / ' + gallery.length;
+      ui.prev.disabled = idx <= 0;
+      ui.next.disabled = idx >= gallery.length - 1;
+      if (!isInitial) {
+        if (activeEl === ui.prev && ui.prev.disabled) (!ui.next.disabled ? ui.next : ui.close).focus({ preventScroll: true });
+        else if (activeEl === ui.next && ui.next.disabled) (!ui.prev.disabled ? ui.prev : ui.close).focus({ preventScroll: true });
+      }
+    }
+    var dedup = isThumbFullRes(item);
+    var displaySrc = dedup ? item.thumbSrc : viewerSrc(item.src);
+    if (!dedup && item.thumbSrc && item.thumbSrc !== displaySrc) {
+      ui.preview.setAttribute('src', item.thumbSrc);
+      ui.preview.hidden = false;
+    } else {
+      ui.preview.hidden = true;
+      ui.preview.removeAttribute('src');
+    }
+    ui.viewport.classList.add('is-loading');
+    ui.spin.hidden = false;
+    ui.img.dataset.loadSeq = String(seq);
+    ui.img.setAttribute('src', displaySrc);
+    if (ui.img.complete && ui.img.naturalWidth > 0) finishLoad(seq);
+    return true;
+  }
+
+  function step(delta) {
+    if (gallery.length <= 1) return false;
+    return showItem(galleryIndex + delta, false);
+  }
+
+  function itemFromThumb(el) {
+    var link = el.closest ? el.closest('a') : null;
+    var full = (el.dataset && el.dataset.fullSrc) || el.currentSrc || el.getAttribute('src') || el.src || '';
+    var tSrc = el.currentSrc || el.getAttribute('src') || el.src || '';
+    return { src: full, thumbSrc: tSrc, thumbEl: el, alt: el.alt || '', href: link ? link.href : full, trigger: el };
+  }
+
+  function collectGallery(img) {
+    if (!img) return { items: [], index: 0 };
+    var strip = (img.closest && img.closest('.image-strip')) ||
+      (img.closest && img.closest('.staged-image') && img.closest('.staged-image').parentElement);
+    if (!strip) return { items: [itemFromThumb(img)], index: 0 };
+    var raw = strip.matches && strip.matches('.image-strip')
+      ? strip.querySelectorAll('img')
+      : strip.querySelectorAll('.staged-image img, .image-strip img');
+    var els = Array.prototype.filter.call(raw, function (el) {
+      return el === img || (el.matches && el.matches(THUMBS));
+    });
+    if (!els.length) els = [img];
+    var idx = Math.max(0, els.indexOf(img));
+    return { items: els.map(itemFromThumb), index: idx };
+  }
+
+  function openCitation(id, url, alt, triggerEl) {
+    var doc = (triggerEl && triggerEl.ownerDocument) || root.document;
+    var numId = Number(id);
+    var sel = '.image-strip img[data-attachment-id="' + numId + '"], .staged-image img[data-attachment-id="' + numId + '"]';
+    var scoped = triggerEl && triggerEl.closest ? triggerEl.closest('.msg') : null;
+    var thumbEl = (scoped && scoped.querySelector(sel)) || (doc && doc.querySelector(sel)) || null;
+    if (thumbEl) {
+      var gal = collectGallery(thumbEl);
+      if (gal.items.length > 1) {
+        return open(gal.items[gal.index].src, { items: gal.items, index: gal.index, trigger: triggerEl || thumbEl });
+      }
+    }
+    return open(url, {
+      alt: alt, href: url, trigger: triggerEl || null,
+      thumbEl: thumbEl, thumbSrc: thumbEl ? (thumbEl.currentSrc || thumbEl.getAttribute('src') || '') : '',
+    });
+  }
+
+  function openThumb(img) {
+    if (!img) return false;
+    var gal = collectGallery(img);
+    var cur = gal.items[gal.index] || itemFromThumb(img);
+    return open(cur.src, {
+      alt: cur.alt, href: cur.href, thumbSrc: cur.thumbSrc, thumbEl: cur.thumbEl,
+      trigger: img, items: gal.items, index: gal.index,
+    });
+  }
+
   function open(src, options) {
     var o = options || {};
     var doc = o.document || (o.trigger && o.trigger.ownerDocument) || root.document;
     var u = ensure(doc);
-    trigger = o.trigger || null;
-    natural = { w: 0, h: 0 };
-    st = initial();
-    u.error.hidden = true;
-    u.img.setAttribute('alt', o.alt || '');
-    var href = safeHref(o.href || src);
-    if (href) { u.open.setAttribute('href', href); u.open.hidden = false; }
-    else { u.open.removeAttribute('href'); u.open.hidden = true; }
+    initialTrigger = o.trigger || null;
+    if (Array.isArray(o.items) && o.items.length) {
+      gallery = o.items.map(function (it) {
+        return {
+          src: it.src, thumbSrc: it.thumbSrc || '', thumbEl: it.thumbEl || null,
+          alt: it.alt || '', href: it.href || it.src, trigger: it.trigger || null,
+        };
+      });
+      galleryIndex = Math.max(0, Math.min(gallery.length - 1, Number(o.index) || 0));
+    } else {
+      gallery = [{
+        src: src, thumbSrc: o.thumbSrc || '', thumbEl: o.thumbEl || null,
+        alt: o.alt || '', href: o.href || src, trigger: o.trigger || null,
+      }];
+      galleryIndex = 0;
+    }
+    var cur = gallery[galleryIndex];
+    var href = safeHref(cur.href || cur.src);
     if (typeof u.dialog.showModal !== 'function') {
       if (href) (doc.defaultView || root).open(href, '_blank', 'noopener');
       return false;
     }
     if (!u.dialog.open) u.dialog.showModal();
-    setState(st);
-    u.img.setAttribute('src', src);
-    if (u.img.complete && u.img.naturalWidth) {
-      natural = { w: u.img.naturalWidth, h: u.img.naturalHeight };
-      relayout(true);
-    }
+    showItem(galleryIndex, true);
     u.close.focus();
     return true;
   }
@@ -421,16 +667,17 @@
   }
 
   function openFromThumb(img, ev) {
-    var link = img.closest('a');
-    var full = (img.dataset && img.dataset.fullSrc) || img.currentSrc || img.src;
     if (ev) ev.preventDefault();
-    open(full, { alt: img.alt, href: link ? link.href : full, trigger: img });
+    openThumb(img);
   }
 
   function bind(container, selector) {
     var rootEl = container || root.document;
     var sel = selector || THUMBS;
     Array.prototype.forEach.call(rootEl.querySelectorAll(sel), enhance);
+    var key = 'imgpopBound' + (selector ? '_' + selector : '');
+    if (rootEl.dataset && rootEl.dataset[key]) return rootEl;
+    if (rootEl.dataset) rootEl.dataset[key] = '1';
     rootEl.addEventListener('click', function (ev) {
       var img = ev.target && ev.target.closest ? ev.target.closest(sel) : null;
       if (!img || !rootEl.contains(img)) return;
@@ -448,7 +695,11 @@
   }
 
   function resetViewer() {
+    loadSeq++;
+    loadedSeq = 0;
+    preloaded.clear();
     trigger = null;
+    initialTrigger = null;
     natural = { w: 0, h: 0 };
     if (ui) {
       ui.img.setAttribute('alt', '');
@@ -461,14 +712,18 @@
   }
 
   root.LyraImgPop = {
-    version: '2.0.0',
+    version: '2.1.0',
     math: math,
     open: open,
+    openThumb: openThumb,
+    openCitation: openCitation,
+    collectGallery: collectGallery,
     close: closeViewer,
     reset: resetViewer,
     bind: bind,
     enhance: enhance,
     isOpen: function () { return !!(ui && ui.dialog.open); },
     state: function () { return copy(st); },
+    galleryState: function () { return { index: galleryIndex, length: gallery.length }; },
   };
 })(typeof window !== 'undefined' ? window : globalThis);

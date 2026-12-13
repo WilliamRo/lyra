@@ -204,6 +204,8 @@ class Compaction:
                                  at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
                 self.turns, self.attempted_turn, self.paused = 0, None, False
                 worker.introduction_version, worker.introduction_pending = 0, False
+                # Explicit maintenance can complete without a session.compacted event.
+                worker._restore_memory()
                 worker.context_pct = None
                 self.pending_ack = dict(request_id=rid, status="applied", after_pct=None)
                 worker.persist_session()

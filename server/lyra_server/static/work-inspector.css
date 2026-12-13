@@ -489,3 +489,48 @@
   margin: .15rem 0 0;
   font-size: .78rem;
 }
+
+.drawer-sheet {
+  position: fixed; inset: 0 0 0 auto; margin: 0; padding: 0;
+  width: var(--drawer-width, min(360px, 86vw)); max-width: 100%;
+  height: 100dvh; max-height: 100dvh; box-sizing: border-box; color: var(--text);
+  background: var(--raised); border: 0; border-inline-start: 1px solid var(--line-strong);
+  border-radius: 0; box-shadow: var(--shadow-float); overflow: hidden;
+}
+.drawer-sheet[open] { display: flex; flex-direction: column; animation: drawer-in 180ms cubic-bezier(.2,0,0,1); }
+.drawer-sheet::backdrop { background: var(--scrim); backdrop-filter: none; }
+.drawer-sheet[open].closing { animation: drawer-out 140ms ease-in both; }
+.drawer-sheet.is-resizing { user-select: none; transition: none; }
+@keyframes drawer-out { to { opacity: .7; transform: translateX(100%); } }
+@keyframes drawer-in { from { opacity: .7; transform: translateX(100%); } }
+@keyframes drawer-fade { from { opacity: 0; } }
+.drawer-resize-handle {
+  position: absolute; inset-block: 0; inset-inline-start: 0; width: 8px; z-index: 6;
+  cursor: ew-resize; touch-action: none; background: transparent;
+}
+.drawer-resize-handle::after {
+  content: ""; position: absolute; inset-block: 0; inset-inline-start: 0; width: 2px;
+  background: transparent; transition: background-color 120ms ease;
+}
+.drawer-resize-handle:hover::after,
+.drawer-resize-handle:focus-visible::after,
+dialog.is-resizing .drawer-resize-handle::after { background: var(--accent); }
+.drawer-resize-handle:focus-visible { outline: none; }
+dialog.is-resizing,
+html.is-drawer-resizing { user-select: none; }
+html.is-drawer-resizing { cursor: ew-resize; }
+@media (min-width: 1280px) {
+  .drawer-sheet { width: var(--drawer-width, min(384px, 36vw)); }
+  .drawer-sheet::backdrop { background: rgb(16 25 40 / .09); }
+}
+@media (max-width: 599px) {
+  .drawer-sheet {
+    width: 100%; border: 0;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  .drawer-resize-handle { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .drawer-sheet[open] { animation: drawer-fade 120ms ease; }
+  .drawer-sheet[open].closing { animation: drawer-fade 120ms ease reverse both; }
+}

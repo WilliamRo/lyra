@@ -1,18 +1,33 @@
 .hooks-dialog {
-  width: min(38rem, 100%); max-width: 100%; height: 100%; max-height: 100dvh;
+  position: fixed; inset: 0 0 0 auto; overflow: hidden;
+  width: var(--drawer-width, min(38rem, 100%)); max-width: 100%; height: 100%; max-height: 100dvh;
   margin: 0 0 0 auto; padding: 0; box-sizing: border-box; color: var(--text);
   background: var(--card); border: 0; border-left: 1px solid var(--line);
 }
 .hooks-dialog[open] { display: flex; flex-direction: column; }
 .hooks-dialog > header, .hooks-actions, .hooks-rule { display: flex; align-items: center; gap: .65rem; }
-.hooks-dialog > header { justify-content: space-between; border-bottom: 1px solid var(--line); padding: .8rem 1rem; }
+.hooks-dialog > header { flex: none; justify-content: space-between; min-height: 56px; border-bottom: 1px solid var(--line); padding: .5rem .85rem; }
+#hooks-title { font-family: var(--font-display); font-weight: 400; font-size: 1.05rem; }
+.hooks-dialog .hooks-close.icon-btn { flex: none; width: 36px; height: 36px; min-width: 36px; min-height: 36px; }
 .hooks-dialog h2, .hooks-dialog h3, .hooks-dialog p { margin: 0; }
-.hooks-body { overflow: auto; padding: 1rem 1rem max(1rem, env(safe-area-inset-bottom)); }
+.hooks-body { flex: 1; min-height: 0; overflow: auto; padding: 1rem 1rem max(1rem, env(safe-area-inset-bottom)); }
 .hooks-body, .hooks-body form, .hooks-list, .hooks-result { display: grid; gap: .8rem; align-content: start; }
+.hooks-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .7rem .75rem; }
+.hooks-flags { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; }
 .hooks-body label { display: grid; gap: .25rem; min-width: 0; }
 .hooks-body :is(input:not([type=checkbox]), textarea, select) { width: 100%; box-sizing: border-box; }
-.hooks-body label:has(input[type=checkbox]) { display: flex; align-items: center; gap: .5rem; min-height: 2.25rem; }
-.hooks-body fieldset { margin: 0; padding: .5rem .75rem; min-width: 0; border: 1px solid var(--line); }
+.hooks-body input[type="checkbox"] {
+  width: 1.05rem; height: 1.05rem; min-height: 0; padding: 0; margin: 0; flex: none;
+  accent-color: var(--accent);
+}
+.hooks-body label:has(input[type=checkbox]) {
+  display: flex; flex-direction: row-reverse; justify-content: flex-end;
+  align-items: center; gap: .5rem; min-height: 1.75rem; color: var(--text); cursor: pointer;
+}
+.hooks-body fieldset { margin: 0; padding: .55rem .75rem; min-width: 0; border: 1px solid var(--line); border-radius: var(--r-ctl, 8px); }
+.hooks-body fieldset:not([hidden]) { display: grid; gap: .3rem; }
+.hooks-body .hooks-chats:not([hidden]) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 1rem; padding: .3rem .75rem .45rem; }
+.hooks-body fieldset legend { padding-inline: .25rem; font-weight: 400; font-size: .82rem; color: var(--muted); }
 .hooks-rule { justify-content: space-between; padding-block: .55rem; border-bottom: 1px solid var(--line); }
 .hooks-rule div, .hooks-result { min-width: 0; overflow-wrap: anywhere; }
 .hooks-rule small { display: block; color: var(--muted); }
@@ -23,5 +38,13 @@
   padding: .65rem 1rem calc(.65rem + env(safe-area-inset-bottom));
 }
 .hooks-body form :is(input, textarea, select, .error) { scroll-margin-bottom: calc(5rem + env(safe-area-inset-bottom)); }
-.hooks-dialog :is(button, input:not([type=checkbox]), select), .hooks-dialog summary { min-height: 2.75rem; }
+.hooks-dialog :is(button, input:not([type=checkbox]), select), .hooks-dialog summary { min-height: 36px; }
 .hooks-dialog summary { cursor: pointer; font-weight: 600; }
+@media (pointer: coarse), (max-width: 959px) {
+  .hooks-dialog :is(button, input:not([type=checkbox]), select), .hooks-dialog summary,
+  .hooks-body label:has(input[type=checkbox]) { min-height: 44px; }
+  .hooks-dialog .hooks-close.icon-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+}
+@media (max-width: 599px) {
+  .hooks-dialog { width: 100%; border-left: 0; }
+}

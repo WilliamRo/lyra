@@ -7,6 +7,7 @@ check-in (never the key, only to a server with API pools), the running release, 
 server, a seat's check-in fields and an end-to-end drain that an older server would never see."""
 import asyncio
 import hmac
+import io
 import json
 import os
 from pathlib import Path
@@ -541,21 +542,22 @@ class AgyUsageTests(unittest.IsolatedAsyncioTestCase):
 DSH_ROUTE = '["deepseek-official","deepseek-flash"]'
 
 
-def dsh_turn(turn=1, first=0, retry=False):
+def dsh_turn(turn=1, first=0, retry=False, steps=1):
     usage = dict(inputTokens=5, outputTokens=3, reasoningTokens=1, cacheReadTokens=11, cacheWriteTokens=0, totalTokens=19)
     chunk = dict(type="chunk", chunk=dict(type="usage", usage=usage))
     items = []
     def emit(kind, **data):
         items.append(dict(type=kind, seq=first + len(items), data=dict(turn=turn, **data)))
     emit("turn/start")
-    emit("step/start", step=turn)
-    if retry:
-        emit("assistant/attempt", step=turn, stream=[chunk, chunk])
-        emit("llm/retry", step=turn)
-        emit("llm/retry-started", step=turn)
-    emit("assistant/message", step=turn, message=dict(source=dict(provider="deepseek-official", model="deepseek-flash")),
-         usage=usage, stream=[chunk])
-    emit("step/end", step=turn)
+    for step in range(turn, turn + steps):
+        emit("step/start", step=step)
+        if retry:
+            emit("assistant/attempt", step=step, stream=[chunk, chunk])
+            emit("llm/retry", step=step)
+            emit("llm/retry-started", step=step)
+        emit("assistant/message", step=step, message=dict(source=dict(provider="deepseek-official", model="deepseek-flash")),
+             usage=usage, stream=[chunk])
+        emit("step/end", step=step)
     emit("turn/end")
     return items
 
@@ -564,6 +566,30 @@ def zstd_frame(items):
     # RFC 8878 single-segment frame with one raw block. No build-time codec dependency.
     raw = b"".join(json.dumps(item).encode() + b"\n" for item in items)
     return b"\x28\xb5\x2f\xfd\xa0" + len(raw).to_bytes(4, "little") + (len(raw)*8+1).to_bytes(3, "little") + raw
+
+
+def dsh_late_frames():
+    # Synthetic #291 append. Non-accounting events fill the four gaps in the sequence.
+    events = dsh_turn(42)
+    events[2:2] = [dict(type="progress", data={}) for _ in range(4)]
+    for seq, event in enumerate(events, 486):
+        event["seq"] = seq
+    data = events[6]["data"]
+    del data["stream"]
+    data["usage"] = dict(inputTokens=1117, cacheReadTokens=40192, cacheWriteTokens=0,
+                         outputTokens=3419, totalTokens=44728)
+    # A raw block and a run of spaces in the assistant JSON, then a final raw
+    # block. Exactly 17,420 bytes on disk, 68,052 bytes after decompression.
+    data["message"]["text"] = "PAD"
+    prefix, suffix = zstd_frame(events[6:])[12:].split(b"PAD")
+    overhead = 9 + 3 * 3 + 1  # frame header, three block headers, repeated byte
+    prefix += b"x" * (17420 - overhead - len(prefix) - len(suffix))
+    run = 68052 - len(prefix) - len(suffix)
+    tail = (b"\x28\xb5\x2f\xfd\xa0" + (68052).to_bytes(4, "little")
+            + (len(prefix) * 8).to_bytes(3, "little") + prefix
+            + (run * 8 + 2).to_bytes(3, "little") + b" "
+            + (len(suffix) * 8 + 1).to_bytes(3, "little") + suffix)
+    return zstd_frame(events[:3]), zstd_frame(events[3:5]), zstd_frame(events[5:6]), tail
 
 
 class DshUsageTests(_IsolatedEnv, unittest.IsolatedAsyncioTestCase):
@@ -577,10 +603,26 @@ class DshUsageTests(_IsolatedEnv, unittest.IsolatedAsyncioTestCase):
         if not any(Path(p).is_file() for p in ("/usr/bin/zstd", "/opt/homebrew/bin/zstd", "/usr/local/bin/zstd")):
             # Platforms without a zstd executable still exercise the watermark and real ACP subprocess.
             def decode(stream):
-                encoded = stream.read()
-                if len(encoded) < 12 or len(encoded) != int.from_bytes(encoded[5:9], "little") + 12:
-                    raise ValueError("torn")
-                return encoded[12:]
+                raw = bytearray()
+                while header := stream.read(9):
+                    if len(header) != 9 or header[:5] != b"\x28\xb5\x2f\xfd\xa0":
+                        raise ValueError("frame")
+                    start = len(raw)
+                    while True:
+                        block = stream.read(3)
+                        tag = int.from_bytes(block, "little")
+                        if len(block) != 3 or tag & 4:
+                            raise ValueError("block")
+                        size = tag >> 3
+                        data = stream.read(1) * size if tag & 2 else stream.read(size)
+                        if len(data) != size:
+                            raise ValueError("torn")
+                        raw.extend(data)
+                        if tag & 1:
+                            break
+                    if len(raw) - start != int.from_bytes(header[5:], "little"):
+                        raise ValueError("length")
+                return bytes(raw)
             patch = mock.patch.object(dsh_usage, "_decode", decode)
             patch.start()
             self.addCleanup(patch.stop)
@@ -589,8 +631,99 @@ class DshUsageTests(_IsolatedEnv, unittest.IsolatedAsyncioTestCase):
         with self.path.open("ab") as out:
             out.write(data)
 
-    async def test_resume_occupancy_then_one_new_dispatch(self):
-        self.append(zstd_frame([self.header] + dsh_turn()))
+    def append_after_stat(self, meter, data):
+        original = meter._stat
+        def racing_stat():
+            snapshot = original()
+            meter._stat = original
+            self.append(data)
+            return snapshot
+        meter._stat = racing_stat
+
+    def test_four_frames_growing_between_stat_and_open(self):
+        self.append(zstd_frame([self.header] + dsh_turn(41, 481)))
+        before = self.meter.start()
+        first, second, third, tail = dsh_late_frames()
+        self.assertEqual(len(tail), 17420)
+        self.append(first + second + third)
+        self.append_after_stat(self.meter, tail)
+        rows = self.meter.finish(before, DSH_ROUTE)
+        self.assertEqual(rows, [clean_row(dict(model="deepseek-flash", input_tokens=1117, cache_read_tokens=40192,
+                                               cache_write_tokens=0, output_tokens=3419))])
+        self.assertTrue(self.meter.supported)
+        self.assertEqual(self.meter.finish(before, DSH_ROUTE), [])
+        next_turn = self.meter.start()
+        self.append(zstd_frame(dsh_turn(43, 495, retry=True)))
+        self.assertEqual([row["input_tokens"] for row in self.meter.finish(next_turn, DSH_ROUTE)], [5, 5])
+
+    def test_delayed_torn_tail_recovers_once(self):
+        self.append(zstd_frame([self.header]))
+        first, second, third, tail = dsh_late_frames()
+        before = self.meter.start()
+        self.append(first + second + third + tail[:200])
+        elapsed = 0
+        def flush(delay):
+            nonlocal elapsed
+            if elapsed < .25 <= elapsed + delay:
+                self.append(tail[200:])
+            elapsed += delay
+        with mock.patch.object(dsh_usage, "time", sleep=flush, monotonic=lambda: elapsed):
+            rows = self.meter.finish(before, DSH_ROUTE)
+        self.assertEqual([row["output_tokens"] for row in rows], [3419])
+        self.assertEqual(self.meter.finish(before, DSH_ROUTE), [])
+
+    def test_second_turn_arriving_during_decode_invalidates_the_whole_append(self):
+        self.append(zstd_frame([self.header]))
+        before = self.meter.start()
+        self.append(zstd_frame(dsh_turn(43, 495)))
+        decode = dsh_usage._decode
+        pending = [zstd_frame(dsh_turn(44, 500))]
+        def concurrent_turn(stream):
+            data = decode(stream)
+            if pending:
+                self.append(pending.pop())
+            return data
+        with mock.patch.object(dsh_usage, "_decode", concurrent_turn), mock.patch.object(dsh_usage.time, "sleep"):
+            self.assertEqual(self.meter.finish(before, DSH_ROUTE), [])
+        self.assertFalse(self.meter.supported)
+
+    def test_unchanged_watermark_after_timeout_cannot_borrow_a_whole_late_turn(self):
+        self.append(zstd_frame([self.header]))
+        before = self.meter.start()
+        with mock.patch.object(dsh_usage.time, "sleep") as pause:
+            self.assertEqual(self.meter.finish(before), [])
+        self.assertLessEqual(sum(call.args[0] for call in pause.call_args_list), 1)
+        ambiguous = self.meter.start()
+        self.append(b"".join(dsh_late_frames()))
+        self.assertEqual(self.meter.finish(ambiguous), [])
+        self.assertFalse(self.meter.supported)
+        clean = self.meter.start()
+        self.append(zstd_frame(dsh_turn(43, 495)))
+        self.assertEqual([row["input_tokens"] for row in self.meter.finish(clean)], [5])
+
+    def test_short_pipe_reads_and_decoded_limit(self):
+        raw = b"x" * 68051 + b"\n"
+        class ShortPipe(io.BytesIO):
+            def read(self, n):
+                return super().read(min(n, 4093))
+        with mock.patch.object(dsh_usage, "_MAX_DECODED", len(raw)):
+            self.assertEqual(dsh_usage._read_output(ShortPipe(raw)), raw)
+            with self.assertRaises(ValueError):
+                dsh_usage._read_output(ShortPipe(raw + b"x"))
+
+    def test_growth_above_compressed_limit_never_reaches_decoder(self):
+        self.append(zstd_frame([self.header]))
+        before = self.meter.start()
+        first, second, third, tail = dsh_late_frames()
+        self.append(first + second + third)
+        self.append_after_stat(self.meter, tail)
+        with mock.patch.object(dsh_usage, "_decode") as decode, \
+                mock.patch.object(dsh_usage, "_MAX_COMPRESSED", len(tail)):
+            self.assertEqual(self.meter.finish(before), [])
+        decode.assert_not_called()
+
+    async def test_resume_occupancy_measured_then_late_then_missing(self):
+        self.append(zstd_frame([self.header] + dsh_turn(40, 473)))
         update = {"sessionUpdate": "usage_update", "used": 99999, "size": 100000}
         self.fake([{"update": update}, {"stop": "end_turn"}], agentInfo={"name": "deepseek-harness-acp"},
                   agentCapabilities={"sessionCapabilities": {"resume": {}}},
@@ -606,17 +739,28 @@ class DshUsageTests(_IsolatedEnv, unittest.IsolatedAsyncioTestCase):
         original = ad.connection.request
         async def dispatch(method, *args, **kw):
             if method == "session/prompt":
-                self.append(zstd_frame(dsh_turn(2, 5)))
+                self.append(zstd_frame(dsh_turn(41, 478, steps=2)))
             return await original(method, *args, **kw)
         with mock.patch.object(ad.connection, "request", dispatch):
             await ad.prompt("new")
         self.assertTrue(ad.supports_billing)
         self.assertEqual([e["rows"] for e in events if e["kind"] == "billing"], [[clean_row(dict(
             model="deepseek-flash", input_tokens=5, output_tokens=2, thinking_tokens=1,
-            cache_read_tokens=11, cache_write_tokens=0))]])
+            cache_read_tokens=11, cache_write_tokens=0))] * 2])
+        async def late(method, *args, **kw):
+            if method == "session/prompt":
+                first, second, third, tail = dsh_late_frames()
+                self.append(first + second + third)
+                self.append_after_stat(ad._meter, tail)
+            return await original(method, *args, **kw)
+        with mock.patch.object(ad.connection, "request", late):
+            await ad.prompt("late")
+        self.assertTrue(ad.supports_billing)
+        self.assertEqual([e["rows"][0]["output_tokens"] for e in events if e["kind"] == "billing"], [2, 3419])
         await ad.prompt("occupancy only")
+        self.assertFalse(ad.supports_billing)
         self.assertEqual([e["kind"] for e in events if e["kind"].startswith("billing")],
-                         ["billing", "billing.missing"])
+                         ["billing", "billing", "billing.missing"])
 
     async def test_dsh_cancel_and_error_account_before_outcome(self):
         self.append(zstd_frame([self.header]))
@@ -735,7 +879,10 @@ class SeatUsageTests(_IsolatedEnv, fixture.ServerCase):
                 self.assertEqual((payload["connector_release"], payload["billing_mode"]), (release_info, "api"))
                 self.assertFalse(w._guest_read_redaction)
                 answer = await w.checkin(payload)
-                self.assertEqual(answer["features"], {"usage_ledger": 1, "api_pools": 1, "guest_read_redaction": 1})
+                self.assertEqual(answer["features"], {"usage_ledger": 1, "api_pools": 1, "guest_read_redaction": 1,
+                                                     "memory_delta": 1, "skills": 1, "legatus_release": 1})
+                self.assertIs(w._memory_delta_on, True)
+                self.assertIs(w._skills_on, True)
                 self.assertTrue(w._usage_ledger_on)
                 self.assertTrue(w.pool.api_pools)
                 self.assertTrue(w._guest_read_redaction)
@@ -743,9 +890,12 @@ class SeatUsageTests(_IsolatedEnv, fixture.ServerCase):
                 w._recovery_summary = Summary(audience="private", operational=True)
                 with mock.patch.object(w.client, "checkin") as post:
                     for flag in (0, 1, None, "1", True, 1, 0):
-                        post.return_value = {} if flag is None else {"features": {"guest_read_redaction": flag}}
+                        post.return_value = {} if flag is None else {
+                            "features": {"guest_read_redaction": flag, "memory_delta": flag, "skills": flag}}
                         await w.checkin(payload)
                         self.assertIs(w._guest_read_redaction, type(flag) is int and flag == 1)
+                        self.assertIs(w._memory_delta_on, type(flag) is int and flag == 1)
+                        self.assertIs(w._skills_on, type(flag) is int and flag == 1)
                         # Once downgraded, a turn and its repair stay restricted until the next turn.
                         self.assertFalse(w.summary.operational)
                         self.assertFalse(w._recovery_summary.operational)

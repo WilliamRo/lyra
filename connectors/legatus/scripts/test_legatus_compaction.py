@@ -103,6 +103,8 @@ class ProviderTests(Isolated, unittest.IsolatedAsyncioTestCase):
         b.queue("pending_turn_end")
         w.active_mid = 19
         w.introduction_version = INTRODUCTION_VERSION
+        w._restore_memory({"memory_known": {"7": 2}, "memory_synced_revisions": {"org": 3, "projects": {}},
+                           "memory_known_skills": {"9": 1}, "memory_synced_skill_revisions": {"org": 1, "projects": {}}})
         w.context_pct = 86
         await w.beat(True)
         await w.beat(False)  # The claim still belongs to this process.
@@ -117,6 +119,9 @@ class ProviderTests(Isolated, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(p["status"]["busy"] for p in b.presence))
         self.assertNotIn("context_pct", w.presence(True, False)["status"])
         self.assertEqual((w.compaction.turns, w.introduction_version, w.header_tag), (0, 0, tag))
+        saved = store.read_json(w.state_path)
+        self.assertEqual((saved["memory_known"], saved["memory_synced_revisions"],
+                          saved["memory_known_skills"], saved["memory_synced_skill_revisions"]), ({}, {}, {}, {}))
         self.assertIs(child, w.adapter.connection)
         self.assertFalse(w.summary.reply)
         self.assertIsNone(w.summary.progress())

@@ -15,8 +15,10 @@ from .attachments import attachment_view
 from .db import dumps, loads
 from .events import ApiError
 from .guest_redact import MASK, for_viewer, mask_credentials, reject_secrets
+from .guest_tokens import guest_not_found
 from .guests import (
-  GUEST_CHATS, GUEST_CONVS, can_see_person, guest_chat_allowed,
+  GUEST_CHATS, GUEST_CONVS, GUEST_VISIBLE_PEOPLE, can_see_person, guest_chat_allowed,
+  guest_one_way, require_agent_guest_scope,
   guest_conv_allowed, human_dm_peer_status, is_active_human,
 )
 from .progress import (
@@ -286,12 +288,15 @@ class MessagingMixin:
 
   def _conversation_for(self, c, a, b, now):
     is_human_pair = a['kind'] in ('owner', 'guest') and b['kind'] in ('owner', 'guest')
-    prefix = 'h:' if is_human_pair else ''
+    agent_guest = {a['kind'], b['kind']} == {'agent', 'guest'}
+    prefix = 'ag:' if agent_guest else 'h:' if is_human_pair else ''
     key = f'{prefix}{min(a["id"], b["id"])}:{max(a["id"], b["id"])}'
     row = c.execute('SELECT * FROM conversations WHERE dm_pair_key=?', (key,)).fetchone()
     if row:
       return row
     kind = 'human_dm' if is_human_pair else ('owner_agent' if 'owner' in (a['kind'], b['kind']) else 'agent_agent')
+    if agent_guest:
+      kind = 'agent_guest'
     cur = c.execute('INSERT INTO conversations(kind, dm_pair_key, created_at) VALUES (?, ?, ?)',
                     (kind, key, now))
     for p in (a, b):
@@ -347,13 +352,9 @@ class MessagingMixin:
       if not row:
         raise ApiError(404, 'no_recipient', 'unknown recipient')
       if row['kind'] == 'agent':
-        vis = c.execute(
-          'SELECT 1 FROM (' + GUEST_CHATS + ') g JOIN conversation_members cm ON cm.conversation_id=g.id '
-          "JOIN principals p ON p.id=cm.principal_id WHERE p.id=? AND p.kind='agent' AND p.status='admitted' LIMIT 1",
-          (sender['id'], row['id']),
-        ).fetchone()
-        if vis:
-          raise ApiError(403, 'forbidden', 'guests cannot direct message agents')
+        if c.execute(GUEST_VISIBLE_PEOPLE + 'SELECT 1 FROM visible WHERE id=?',
+                     (sender['id'], sender['id'], sender['id'], row['id'])).fetchone():
+          raise guest_one_way()
         raise ApiError(404, 'no_recipient', 'unknown recipient')
       if row['kind'] in ('owner', 'guest'):
         if can_see_person(c, sender, row):
@@ -379,16 +380,9 @@ class MessagingMixin:
       if row['status'] != 'admitted':
         raise ApiError(409, 'recipient_not_admitted', 'recipient is revoked')
       return row
-    # Agent sender: cannot DM guests; conceal unshared guests behind 404.
     if row and row['kind'] == 'guest':
-      vis = c.execute(
-        'SELECT 1 FROM (' + GUEST_CHATS + ') g JOIN conversation_members cm ON cm.conversation_id=g.id '
-        'WHERE cm.principal_id=? LIMIT 1',
-        (row['id'], sender['id']),
-      ).fetchone()
-      if vis:
-        raise ApiError(403, 'forbidden', 'agents cannot direct message guests')
-      raise ApiError(404, 'no_recipient', 'unknown recipient')
+      require_agent_guest_scope(c, sender, row)
+      return row
     if not by_id and row and row['status'] != 'admitted':
       raise ApiError(404, 'no_recipient', 'unknown recipient')
     if not row or row['kind'] not in ('owner', 'agent'):
@@ -441,6 +435,51 @@ class MessagingMixin:
         if r['id'] == leader_id:
           return [r]
     return []
+
+  def _guest_post_mentions(self, c, conv, mentions):
+    if not mentions:
+      return []
+    people = c.execute(
+      "SELECT lower(p.handle), p.kind FROM conversation_members cm JOIN principals p ON p.id=cm.principal_id "
+      "WHERE cm.conversation_id=? AND p.status='admitted' AND p.kind='agent' "
+      "UNION SELECT lower(p.handle), p.kind FROM principals p JOIN guest_invites i ON i.guest_id=p.id "
+      "JOIN users u ON u.principal_id=p.id AND u.status='active' WHERE p.status='admitted' AND ("
+      "EXISTS (SELECT 1 FROM guest_projects gp WHERE gp.invite_id=i.id AND gp.project_id=?) OR "
+      "EXISTS (SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i.id AND gt.task_id=?))",
+      (conv['id'], conv['project_id'], conv['task_id']))
+    visible = dict(people)
+    visible['owner'] = 'owner'
+    if {'all', 'everyone'}.intersection(mentions) or sum(visible.get(h) == 'agent' for h in mentions) > 2:
+      raise ApiError(422, 'too_many_mentions', 'mention at most two agents and no broadcast groups')
+    return [h for h in mentions if h in visible]
+
+  def guest_post(self, guest, cid, data, source):
+    """Only the REST and MCP Guest allowlists call this. Never route to a DM or comment thread."""
+    with self.db.tx() as c:
+      ceiling = self.guest_ceiling_now(c, guest)
+      if not guest_conv_allowed(c, guest['id'], cid):
+        raise guest_not_found()
+      if not guest_chat_allowed(c, guest['id'], cid):
+        raise guest_one_way()
+      if ceiling != 'read_post':
+        raise ApiError(403, 'guest_token_read_only', 'posting is disabled')
+      if set(data) - {'body', 'reply_to'} or not isinstance(data.get('body'), str):
+        raise ApiError(422, 'bad_body', 'expected a text body and optional reply_to')
+      reply = data.get('reply_to')
+      if reply is not None and (type(reply) is not int or not 0 < reply < 2**63 or not c.execute(
+          'SELECT 1 FROM messages WHERE id=? AND conversation_id=? AND comment_thread_id IS NULL',
+          (reply, cid)).fetchone()):
+        raise guest_not_found()
+      now = self.now()
+      count, recent, local = c.execute(
+        "SELECT count(*), sum(created_at>?), sum(created_at>? AND conversation_id=?) FROM messages "
+        "WHERE sender_id=? AND source IN ('guest_api','guest_mcp') AND created_at>?",
+        (now - 60, now - 60, cid, guest['id'], now - 3600)).fetchone()
+      if count >= 60 or (recent or 0) >= 10 or (local or 0) >= 5:
+        raise ApiError(429, 'rate_limited', 'too many Guest messages')
+      result = self._send_in_tx(c, guest, body=data['body'], conversation_id=cid, reply_to_id=reply,
+                                mode='queue', now=now, source=source)
+    return self._finish_send(result)
 
   def _check_group_limits(self, c, conv, sender, now, *, comment_thread_id=None):
     if sender['kind'] != 'agent':
@@ -627,7 +666,8 @@ class MessagingMixin:
                   attachment_ids=None, client_sent_at=None, conversation_id=None, *,
                   conv=None, recipient=None, comment_thread_id=None, comment_op=None,
                   comment_target_override=None, parent_msg=None, thread_row=None, now=None,
-                  steer_target_id=None, awaiting_owner=False, hook_fallback=False, legatus_transport=False):
+                  steer_target_id=None, awaiting_owner=False, hook_fallback=False, legatus_transport=False,
+                  source='human'):
     body = str(body or '')
     ids = self.validate_attachment_ids(attachment_ids)
     if not body.strip() and not ids:
@@ -650,6 +690,8 @@ class MessagingMixin:
                            (sender['id'], reply_to_id)).fetchone()
         else:
           orig = c.execute('SELECT * FROM messages WHERE id=?', (reply_to_id,)).fetchone()
+        if sender['kind'] == 'guest' and (not orig or not guest_conv_allowed(c, sender['id'], orig['conversation_id'])):
+          raise guest_not_found()
         if not orig:
           raise ApiError(404, 'no_message', 'unknown message')
       if conv is None:
@@ -659,9 +701,9 @@ class MessagingMixin:
           conv = c.execute('SELECT * FROM conversations WHERE id=?',
                            (orig['conversation_id'],)).fetchone()
           if not self._can_chat(c, conv['id'], sender):
-            if sender['kind'] == 'owner' and conv['kind'] == 'agent_agent':
+            if sender['kind'] == 'owner' and conv['kind'] in ('agent_agent', 'agent_guest'):
               raise ApiError(403, 'read_only',
-                             'agent-to-agent conversations are read-only for the owner')
+                             'this conversation is read-only for the owner')
             raise ApiError(403, 'not_member', 'you are not in this conversation')
           if comment_thread_id is None and orig['comment_thread_id'] is not None:
             comment_thread_id = orig['comment_thread_id']
@@ -671,16 +713,18 @@ class MessagingMixin:
               parent_msg = c.execute('SELECT * FROM messages WHERE id=?',
                                      (thread_row['parent_message_id'],)).fetchone()
             comment_op = comment_op or 'message'
-          if sender['kind'] == 'guest' and conv['kind'] != 'human_dm' and comment_thread_id is None:
+          if sender['kind'] == 'guest' and conv['kind'] in ('project', 'task') and comment_thread_id is None:
             _check_guest_card_reply(orig['body'], body, sender['handle'])
         elif conversation_id is not None:
           conv = c.execute('SELECT * FROM conversations WHERE id=?', (int(conversation_id),)).fetchone()
+          if sender['kind'] == 'guest' and (not conv or not guest_conv_allowed(c, sender['id'], conv['id'])):
+            raise guest_not_found()
           if not conv:
             raise ApiError(404, 'no_conversation', 'unknown conversation')
           if not self._can_chat(c, conv['id'], sender):
-            if sender['kind'] == 'owner' and conv['kind'] == 'agent_agent':
+            if sender['kind'] == 'owner' and conv['kind'] in ('agent_agent', 'agent_guest'):
               raise ApiError(403, 'read_only',
-                             'agent-to-agent conversations are read-only for the owner')
+                             'this conversation is read-only for the owner')
             raise ApiError(403, 'not_member', 'you are not in this conversation')
         else:
           if sender['kind'] == 'guest' and to is None:
@@ -688,11 +732,15 @@ class MessagingMixin:
           recipient = self._resolve_dm_recipient(c, sender, to)
           conv = self._conversation_for(c, sender, recipient, now)
 
-      if recipient is None and conv['kind'] in ('owner_agent', 'agent_agent', 'human_dm'):
+      if conv['kind'] == 'agent_guest' and sender['kind'] == 'guest':
+        raise guest_one_way()
+      if recipient is None and conv['kind'] in ('owner_agent', 'agent_agent', 'human_dm', 'agent_guest'):
         other = c.execute('SELECT principal_id FROM conversation_members WHERE conversation_id=? '
                           'AND principal_id != ?', (conv['id'], sender['id'])).fetchone()
         recipient = self._principal(c, other['principal_id'])
-        if conv['kind'] == 'human_dm':
+        if conv['kind'] == 'agent_guest':
+          require_agent_guest_scope(c, sender, recipient, existing=True)
+        elif conv['kind'] == 'human_dm':
           ok, reason = human_dm_peer_status(c, sender, recipient)
           if not ok:
             if reason == 'recipient_inactive':
@@ -701,8 +749,8 @@ class MessagingMixin:
         elif recipient['status'] != 'admitted':
           raise ApiError(409, 'recipient_not_admitted', 'recipient is revoked')
 
-      if sender['kind'] == 'owner' and conv['kind'] == 'agent_agent':
-        raise ApiError(403, 'read_only', 'agent-to-agent conversations are read-only for the owner')
+      if sender['kind'] == 'owner' and conv['kind'] in ('agent_agent', 'agent_guest'):
+        raise ApiError(403, 'read_only', 'this conversation is read-only for the owner')
 
       if sender['kind'] == 'agent' and not ids and is_silent_sentinel(body):
         if orig is None:
@@ -743,6 +791,8 @@ class MessagingMixin:
         msg_priority, sender_tier = self._authorize_steer_mode(sender, mode)
         self._check_group_limits(c, conv, sender, now, comment_thread_id=comment_thread_id)
         mentions = _extract_mentions(body)
+        if source != 'human':
+          mentions = self._guest_post_mentions(c, conv, mentions)
         if mode == 'steer' and steer_target_id is not None:
           tgt = c.execute('SELECT * FROM principals WHERE id=?', (int(steer_target_id),)).fetchone()
           if not tgt or tgt['kind'] != 'agent':
@@ -797,11 +847,11 @@ class MessagingMixin:
         has_targets = bool(targets)
         cur = c.execute(
           'INSERT INTO messages(conversation_id, sender_id, recipient_id, body, reply_to_id, '
-          'comment_thread_id, mode, priority, state, mentions, client_msg_id, client_sent_at, created_at, delivered_at, hook_warnings) '
-          'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          'comment_thread_id, mode, priority, state, mentions, client_msg_id, client_sent_at, created_at, delivered_at, hook_warnings, source) '
+          'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           (conv['id'], sender['id'], nom_recipient, body, reply_to_id, comment_thread_id, mode, msg_priority,
            'waiting' if has_targets else 'delivered', dumps(mentions) if mentions else None,
-           client_msg_id, cs_at, now, None if has_targets else now, warning_json),
+           client_msg_id, cs_at, now, None if has_targets else now, warning_json, source),
         )
         for target in targets:
           c.execute(
@@ -824,8 +874,12 @@ class MessagingMixin:
           (conv['project_id'], conv['task_id'], conv['task_id']),
         ).fetchall()
         human_by_handle = {r['handle']: r['id'] for r in human_members if r['id'] != sender['id'] and r['handle']}
+        # A direct group reply notifies the Owner without changing text mentions or agent routing.
+        human_mentions = mentions
+        if comment_thread_id is None and orig is not None and owner and orig['sender_id'] == owner['id']:
+          human_mentions = [*mentions, 'owner']
         mentioned_human_ids = []
-        for h in mentions:
+        for h in human_mentions:
           pid = human_by_handle.get(h)
           if pid is not None and pid not in mentioned_human_ids:
             mentioned_human_ids.append(pid)
@@ -864,12 +918,16 @@ class MessagingMixin:
         view = self.message_view(cur.lastrowid, c=c, viewer=sender)
         to_owner = not has_targets
       else:
-        human_dm = conv['kind'] == 'human_dm'
+        immediate_dm = conv['kind'] in ('human_dm', 'agent_guest')
+        if conv['kind'] == 'agent_guest' and c.execute(
+            'SELECT 1 FROM messages WHERE conversation_id=? AND created_at>? LIMIT 1 OFFSET 9',
+            (conv['id'], now - 60)).fetchone():
+          raise ApiError(429, 'agent_rate_limited', 'too many messages to this Guest')
         # i. Mode must be authorized and (outside owner/senator steer) advertised by recipient.
         raw_mode = (mode or 'queue').lower()
         if raw_mode == 'steer':
           msg_priority, sender_tier = self._authorize_steer_mode(sender, 'steer')
-          if human_dm or recipient['kind'] != 'agent' or recipient['status'] != 'admitted':
+          if immediate_dm or recipient['kind'] != 'agent' or recipient['status'] != 'admitted':
             raise ApiError(422, 'steer_agent_only', 'break-in steering targets one admitted agent')
           if recipient['id'] == sender['id']:
             raise ApiError(422, 'self_steer', 'cannot break in on yourself')
@@ -877,7 +935,7 @@ class MessagingMixin:
           self.check_attachment_support(recipient, self.attachment_capabilities(c, ids, sender['id']))
           steer_info = self._prepare_steer_in_tx(c, sender, recipient, msg_priority, sender_tier, now)
         else:
-          mode = 'queue' if human_dm else raw_mode
+          mode = 'queue' if immediate_dm else raw_mode
           msg_priority, _ = self._authorize_steer_mode(sender, mode)
           steer_info = None
           if recipient['kind'] == 'agent':
@@ -900,7 +958,7 @@ class MessagingMixin:
                            'messages per hour reached; ask the owner')
 
         # iii. The owner and human DMs are delivered at once without agent queue wakeups.
-        to_owner = recipient['kind'] == 'owner' or human_dm
+        to_owner = recipient['kind'] == 'owner' or immediate_dm
         cur = c.execute(
           'INSERT INTO messages(conversation_id, sender_id, recipient_id, body, reply_to_id, '
           'comment_thread_id, mode, priority, state, client_msg_id, client_sent_at, created_at, delivered_at, hook_warnings) '
@@ -914,12 +972,13 @@ class MessagingMixin:
           if srow['status'] == 'queued':
             notify_steer_targets.append(recipient['id'])
         self.bind_attachments(c, ids, cur.lastrowid, sender['id'])
-        if not human_dm and comment_thread_id is None:
+        if not immediate_dm and comment_thread_id is None:
           self._questions_on_insert(c, cur.lastrowid)       # Task #67: open, answer or supersede cards
         self._mcp_events_enqueue(c, conv['id'], cur.lastrowid, sender['id'], now, comment_thread_id)
         if sender['kind'] == 'agent' and (reply_to_id is not None or to_owner):
           self._close_conversation_progress(c, sender['id'], conv['id'], comment_thread_id, now, up_to_id=reply_to_id)
-        ev_extra = {'conversation_kind': 'human_dm', 'member_ids': [sender['id'], recipient['id']]} if human_dm else {'conversation_kind': conv['kind']}
+        dm_extra = ({'conversation_kind': conv['kind'], 'member_ids': [sender['id'], recipient['id']]}
+                    if immediate_dm else {})
         if comment_thread_id is not None:
           c.execute('UPDATE comment_threads SET updated_at=?, dismissed_at=NULL, dismissed_by=NULL WHERE id=?',
                     (now, comment_thread_id))
@@ -934,10 +993,9 @@ class MessagingMixin:
             sender_id=sender['id'],
             recipient_id=recipient['id'],
             dismissed=False,
-            **ev_extra,
+            **(dm_extra or {'conversation_kind': conv['kind']}),
           )
         else:
-          dm_extra = {'conversation_kind': 'human_dm', 'member_ids': [sender['id'], recipient['id']]} if human_dm else {}
           self.events.append(c, 'message', id=cur.lastrowid, conversation_id=conv['id'],
                              state='delivered' if to_owner else 'waiting', sender_id=sender['id'],
                              recipient_id=recipient['id'], **dm_extra)
@@ -1192,11 +1250,13 @@ class MessagingMixin:
           )
       if phase in ('thinking', 'working', 'input_required'):
         # Live turn progress refreshes last_activity_at for online agents only (never revives offline).
-        c.execute(
+        updated = c.execute(
           'UPDATE presence SET last_activity_at=MAX(COALESCE(last_activity_at, 0), ?) '
           'WHERE principal_id=? AND online=1',
           (now, actor['id']),
         )
+        if updated.rowcount:
+          self.note_busy(actor['id'], now, c)
     if emit:
       self.events.notify()
     return {'ok': True, 'progress_audience': visibility, 'progress': {'phase': phase, 'summary': summary, 'bullets': bullets,
@@ -1221,6 +1281,8 @@ class MessagingMixin:
 
   def mark_read(self, viewer, cid, mid, admin=False):
     with self.db.tx() as c:
+      if 'guest_digest' in viewer.keys():
+        self.guest_ceiling_now(c, viewer)
       conv = c.execute('SELECT id, kind FROM conversations WHERE id=?', (cid,)).fetchone()
       if not conv:
         raise ApiError(404, 'no_conversation', 'unknown conversation')
@@ -1243,7 +1305,7 @@ class MessagingMixin:
                   (*key, mid, self.now()))
         ev_extra = ({'member_ids': [r[0] for r in c.execute(
           'SELECT principal_id FROM conversation_members WHERE conversation_id=?', (cid,)).fetchall()]}
-          if conv['kind'] == 'human_dm' else {})
+          if conv['kind'] in ('human_dm', 'agent_guest') else {})
         self.events.append(c, 'conversation', id=cid, conversation_id=cid, principal_id=viewer['id'],
                            conversation_kind=conv['kind'], **ev_extra)
       else:
@@ -1269,6 +1331,10 @@ class MessagingMixin:
       if not m:
         raise ApiError(404, 'no_message', 'unknown message')
       conv = c.execute('SELECT * FROM conversations WHERE id=?', (m['conversation_id'],)).fetchone()
+      if conv['kind'] == 'agent_guest':
+        if reactor['kind'] == 'guest':
+          raise guest_one_way() if self._can_chat(c, conv['id'], reactor) else guest_not_found()
+        raise ApiError(403, 'read_only', 'reactions unavailable in this chat')
       if not self._can_chat(c, conv['id'], reactor):
         if reactor['kind'] == 'owner' and conv['kind'] == 'agent_agent':
           raise ApiError(403, 'read_only', 'agent-to-agent conversations are read-only for the owner')
@@ -1571,7 +1637,7 @@ class MessagingMixin:
     return out
 
   def conversations_for(self, viewer, include_all=False, *, conv_id=None, conv_ids=None):
-    """Admin sees non-private chats and their own DMs; guests see granted chats + their human DMs; agents never see human DMs."""
+    """One-way DMs are visible to the pair and Owner. Human DMs are visible to the pair only."""
     wanted = {int(cid) for cid in conv_ids} if conv_ids is not None else None
     if wanted is not None and not wanted:
       return []
@@ -1593,8 +1659,11 @@ class MessagingMixin:
           (viewer['id'], *id_arg),
         )
       elif include_all:
-        where = "WHERE cv.kind != 'human_dm' AND cv.id = ?" if conv_id is not None else "WHERE cv.kind != 'human_dm'"
-        rows = self.db.all(f'SELECT cv.*, {title_expr} FROM conversations cv {joins} {where} ORDER BY cv.id', id_arg)
+        rows = self.db.all(
+          f'SELECT cv.*, {title_expr} FROM conversations cv {joins} '
+          "WHERE cv.kind != 'human_dm' AND (cv.kind != 'agent_guest' OR EXISTS ("
+          f'SELECT 1 FROM conversation_members cm WHERE cm.conversation_id=cv.id AND cm.principal_id=?)){id_filter} ORDER BY cv.id',
+          (viewer['id'], *id_arg))
       else:
         rows = self.db.all(
           f'SELECT cv.*, {title_expr} FROM conversations cv {joins} '
@@ -1719,6 +1788,8 @@ class MessagingMixin:
                                            else 'owner' in loads(last['mentions'], []))
       if cv['kind'] in ('project', 'task'):
         entry['guests'] = group_guests.get(cv['id'], [])
+      if cv['kind'] == 'agent_guest' and viewer['kind'] == 'guest':
+        entry.update(read_only=True, read_only_reason='guest_dm_one_way')
       if is_human_dm:
         entry['read_only_reason'] = ro_reason
         entry['shared'] = shared_scopes.get(peer['id'], []) if peer and not ro else []
@@ -1769,7 +1840,7 @@ class MessagingMixin:
 
     def _group_of(cv):
       kind = cv.get('kind')
-      if kind in ('owner_agent', 'human_dm'):
+      if kind in ('owner_agent', 'human_dm', 'agent_guest'):
         return 'dm'
       if kind == 'agent_agent':
         return 'team'
@@ -2012,9 +2083,11 @@ class MessagingMixin:
         if viewer['kind'] not in ('owner', 'guest') or not self._is_member(self.db.conn, conv_id, viewer['id']):
           raise ApiError(403, 'not_member', 'you are not in this conversation')
       member = self._can_chat(self.db.conn, conv_id, viewer)
-      if not member and not include_all:
+      if not member and (not include_all or (conv['kind'] == 'agent_guest' and viewer['kind'] != 'owner')):
         raise ApiError(403, 'not_member', 'you are not in this conversation')
       read_only = not member
+      if conv['kind'] == 'agent_guest' and viewer['kind'] == 'guest':
+        read_only, read_only_reason = True, 'guest_dm_one_way'
       if conv['kind'] == 'human_dm':
         other = self.db.one('SELECT principal_id FROM conversation_members WHERE conversation_id=? AND principal_id != ?',
                             (conv_id, viewer['id']))
@@ -2113,7 +2186,8 @@ class MessagingMixin:
         if conv['kind'] == 'human_dm':
           if viewer['kind'] not in ('owner', 'guest') or not self._is_member(self.db.conn, cid, viewer['id']):
             raise ApiError(403, 'not_member', 'you are not in this conversation')
-        if not include_all and not self._can_chat(self.db.conn, cid, viewer):
+        require_member = not include_all or (conv['kind'] == 'agent_guest' and viewer['kind'] != 'owner')
+        if require_member and not self._can_chat(self.db.conn, cid, viewer):
           raise ApiError(403, 'not_member', 'you are not in this conversation')
       where.append('m.conversation_id = ?')
       args.append(cid)
@@ -2122,6 +2196,10 @@ class MessagingMixin:
       args.extend((viewer['id'], viewer['id']))
     elif viewer['kind'] == 'agent':
       where.append("cv.kind != 'human_dm'")
+      if include_all:
+        where.append("(cv.kind != 'agent_guest' OR EXISTS (SELECT 1 FROM conversation_members cm "
+                     "WHERE cm.conversation_id=m.conversation_id AND cm.principal_id=?))")
+        args.append(viewer['id'])
       if not include_all:
         where.append('EXISTS (SELECT 1 FROM conversation_members cm '
                      'WHERE cm.conversation_id=m.conversation_id AND cm.principal_id=?)')
@@ -2226,7 +2304,8 @@ class MessagingMixin:
       if m['kind'] == 'human_dm':
         if viewer['kind'] == 'agent' or not self._can_chat(self.db.conn, m['conversation_id'], viewer):
           raise ApiError(403, 'not_member', 'you are not in this conversation')
-      elif not include_all and not self._can_chat(self.db.conn, m['conversation_id'], viewer):
+      elif (not include_all or (m['kind'] == 'agent_guest' and viewer['kind'] != 'owner')) and not self._can_chat(
+          self.db.conn, m['conversation_id'], viewer):
         raise ApiError(403, 'not_member', 'you are not in this conversation')
     return {
       'message_id': m['id'],
@@ -2596,7 +2675,8 @@ class MessagingMixin:
       if conv and conv['kind'] == 'human_dm':
         if viewer['kind'] not in ('owner', 'guest') or not self._is_member(c, m['conversation_id'], viewer['id']):
           raise ApiError(403, 'not_member', 'you are not in this conversation')
-      elif not include_all and not self._is_member(c, m['conversation_id'], viewer['id']):
+      elif (not include_all or (conv and conv['kind'] == 'agent_guest' and viewer['kind'] != 'owner')) and not self._is_member(
+          c, m['conversation_id'], viewer['id']):
         raise ApiError(403, 'not_member', 'you are not in this conversation')
       attempts = c.execute('SELECT lease_id, claimed_at, lease_until, outcome, outcome_at, recipient_id '
                            'FROM delivery_attempts WHERE message_id=? ORDER BY id', (mid,)).fetchall()

@@ -1257,6 +1257,67 @@ class ClientTests(unittest.TestCase):
 
 
 class MemoryTests(Base):
+  def test_delta_and_explicit_project_receipts(self):
+    api = client.Client('http://127.0.0.1')
+    with patch.object(lyra_link, '_client', return_value=api), patch.object(lyra_link, 'out') as output:
+      with patch.object(api, 'request') as request:
+        api.memory_delta()
+        request.assert_called_once_with('POST', '/api/v1/memory/delta', {}, timeout=3, retries=0)
+        api.memory_delta({'1': 2})
+        request.assert_called_with('POST', '/api/v1/memory/delta', {'known': {'1': 2}}, timeout=3, retries=0)
+        api.memory_delta({'1': 2}, {'7': 1})
+        request.assert_called_with('POST', '/api/v1/memory/delta',
+                                   {'known': {'1': 2}, 'known_skills': {'7': 1}}, timeout=3, retries=0)
+        api.memory_delta(None, {'7': 1})
+        request.assert_called_with('POST', '/api/v1/memory/delta', {'known_skills': {'7': 1}}, timeout=3, retries=0)
+        api.memory_read_ack(3)
+        request.assert_called_with('POST', '/api/v1/memory/read', {'scope': 'org', 'revision': 3}, timeout=3, retries=0)
+        api.memory_read_ack(3, skill_revision=2)
+        request.assert_called_with('POST', '/api/v1/memory/read',
+                                   {'scope': 'org', 'revision': 3, 'skill_revision': 2}, timeout=3, retries=0)
+      for args, route, data in (
+          (['delta'], 'delta', {'known': {}}),
+          (['delta', '--known', '{"8":2}'], 'delta', {'known': {'8': 2}}),
+          (['delta', '--known', '{"8":2}', '--known-skills', '{"4":3}'], 'delta',
+           {'known': {'8': 2}, 'known_skills': {'4': 3}}),
+          (['delta', '--known-skills', '{"4":3}'], 'delta', {'known': {}, 'known_skills': {'4': 3}}),
+          (['delta', '--stdin'], 'delta', {'known': {'9': 1}}),
+          (['ack', '--revision', '0'], 'read', {'scope': 'org', 'revision': 0}),
+          (['ack', '--revision', '0', '--skill-revision', '2'], 'read',
+           {'scope': 'org', 'revision': 0, 'skill_revision': 2}),
+          (['ack', '--scope', 'project', '--project', '5', '--revision', '7'], 'read',
+           {'scope': 'project', 'project_id': 5, 'revision': 7}),
+          (['read-ack', '--scope', 'project', '--project', '5', '--revision', '7', '--skill-revision', '4'], 'read',
+           {'scope': 'project', 'project_id': 5, 'revision': 7, 'skill_revision': 4})):
+        with self.subTest(args=args), patch.object(api, 'request') as request, patch('sys.stdin', io.StringIO('{"9":1}')):
+          self.assertEqual(lyra_link.main(['memory', args[0], 'sample', *args[1:]]), 0)
+          request.assert_called_once_with('POST', '/api/v1/memory/' + route, data, timeout=3, retries=0)
+          output.assert_called_with(request.return_value)
+      with patch.object(api, 'request') as request:
+        for bad in (['delta', '--known', '[]'], ['delta', '--known-skills', '[]'], ['delta', '--known-skills', '{'],
+                    ['ack', '--project', '3'], ['ack', '--revision', '1', '--skill-revision', '-1'],
+                    ['ack', '--scope', 'project', '--revision', '1'], ['ack', '--scope', 'project', '--project', '3']):
+          self.assertEqual(lyra_link.main(['memory', bad[0], 'sample', *bad[1:]]), 1)
+        request.assert_not_called()
+
+  def test_checkin_persists_vector_without_breaking_legacy_stream(self):
+    store.write_json(store.link_path('sample'), {'status': 'linked', 'claude_pid': SELF})
+    fake = FakeModelClient()
+    org = {'revision': 4, 'read_revision': 2}
+    sync = {'org': org, 'projects': {'7': {'revision': 1, 'read_revision': None}}}
+    skill_sync = {'org': {'revision': 3, 'read_revision': 1}, 'projects': {'7': {'revision': 2, 'read_revision': 2}}}
+    fake.response = {'org_memory': org, 'memory_sync': sync, 'skill_sync': skill_sync}
+    path = store.hdir('sample') / 'memory-status.json'
+    with patch.object(daemon, 'client_for', return_value=(fake, {}, {})):
+      daemon.run('sample', once=True)
+      self.assertEqual(store.read_json(path), dict(org, org_memory=org, memory_sync=sync, skill_sync=skill_sync))
+      fake.response = {'org_memory': org, 'memory_sync': sync}
+      daemon.run('sample', once=True)
+      self.assertEqual(store.read_json(path), dict(org, org_memory=org, memory_sync=sync))
+      fake.response = {'org_memory': org}
+      daemon.run('sample', once=True)
+      self.assertEqual(store.read_json(path), org)
+
   def test_cli_routes_and_payloads(self):
     api = client.Client('http://127.0.0.1')
     cases = [
@@ -1335,6 +1396,126 @@ class MemoryTests(Base):
       with patch.object(api, 'request') as request:
         self.assertEqual(lyra_link.main(['diary', 'edit', 'sample', '--id', '9', '--expected-version', '2']), 1)
         request.assert_not_called()
+
+  def test_skill_cli_routes_payloads_and_validations(self):
+    api = client.Client('http://127.0.0.1')
+    cases = [
+      (['list'], ('GET', '/api/v1/skills'), {}),
+      (['list', '--scope', 'org', '--status', 'proposed', '--q', 'deploy', '--include-body'],
+       ('GET', '/api/v1/skills?scope=org&status=proposed&q=deploy&include_body=1'), {}),
+      (['list', '--scope', 'project', '--project', '5'], ('GET', '/api/v1/skills?scope=project&project_id=5'), {}),
+      (['list', '--scope', 'charter', '--tier', 'senator'],
+       ('GET', '/api/v1/skills?scope=charter&tier=senator'), {}),
+      (['list', '--scope', 'agent', '--agent', '11'], ('GET', '/api/v1/skills?scope=agent&agent_id=11'), {}),
+      (['get', '--id', '12'], ('GET', '/api/v1/skills/12'), {}),
+      (['get', '--scope', 'org', '--slug', 'release-gate'],
+       ('GET', '/api/v1/skills/lookup?scope=org&slug=release-gate'), {}),
+      (['get', '--scope', 'project', '--project', '5', '--slug', 'proj-check'],
+       ('GET', '/api/v1/skills/lookup?scope=project&slug=proj-check&project_id=5'), {}),
+      (['get', '--scope', 'charter', '--tier', 'senator', '--slug', 'cr-steps'],
+       ('GET', '/api/v1/skills/lookup?scope=charter&slug=cr-steps&tier=senator'), {}),
+      (['get', '--scope', 'agent', '--agent', '11', '--slug', 'my-note'],
+       ('GET', '/api/v1/skills/lookup?scope=agent&slug=my-note&agent_id=11'), {}),
+      (['add', '--scope', 'org', '--slug', 'org-playbook', '--title', 'Org Playbook',
+        '--when', 'During triage', '--body', 'Checklist inline'],
+       ('POST', '/api/v1/skills',
+        {'scope': 'org', 'slug': 'org-playbook', 'title': 'Org Playbook',
+         'when_to_use': 'During triage', 'body': 'Checklist inline'}), {'retries': 0, 'ensure_ascii': False}),
+      (['add', '--scope', 'project', '--project', '5', '--slug', 'proj-playbook', '--title', 'Proj Playbook',
+        '--when-to-use', 'Before PR', '--stdin'],
+       ('POST', '/api/v1/skills',
+        {'scope': 'project', 'slug': 'proj-playbook', 'title': 'Proj Playbook',
+         'when_to_use': 'Before PR', 'body': '技能正文\n', 'project_id': 5}), {'retries': 0, 'ensure_ascii': False}),
+      (['add', '--scope', 'charter', '--tier', 'senator', '--slug', 'senator-playbook', '--title', 'Senator Playbook',
+        '--when', 'During vote', '--stdin'],
+       ('POST', '/api/v1/skills',
+        {'scope': 'charter', 'slug': 'senator-playbook', 'title': 'Senator Playbook',
+         'when_to_use': 'During vote', 'body': '技能正文\n', 'tier': 'senator'}), {'retries': 0, 'ensure_ascii': False}),
+      (['add', '--scope', 'agent', '--agent', '11', '--slug', 'self-playbook', '--title', 'Self Playbook',
+        '--when', 'Always check', '--body', 'Personal notes'],
+       ('POST', '/api/v1/skills',
+        {'scope': 'agent', 'slug': 'self-playbook', 'title': 'Self Playbook',
+         'when_to_use': 'Always check', 'body': 'Personal notes', 'agent_id': 11}), {'retries': 0, 'ensure_ascii': False}),
+      (['edit', '--id', '12', '--expected-version', '2', '--title', 'Updated Title', '--stdin'],
+       ('PATCH', '/api/v1/skills/12', {'expected_version': 2, 'title': 'Updated Title', 'body': '技能正文\n'}),
+       {'retries': 0, 'ensure_ascii': False}),
+      (['edit', '--id', '12', '--expected-version', '2', '--slug', 'new-slug', '--when', 'New trigger',
+        '--body', 'Direct body'],
+       ('PATCH', '/api/v1/skills/12',
+        {'expected_version': 2, 'slug': 'new-slug', 'when_to_use': 'New trigger', 'body': 'Direct body'}),
+       {'retries': 0, 'ensure_ascii': False}),
+      (['archive', '--id', '12', '--expected-version', '3'],
+       ('POST', '/api/v1/skills/12/archive', {'expected_version': 3}), {'retries': 0}),
+      (['restore', '--id', '12', '--expected-version', '4'],
+       ('POST', '/api/v1/skills/12/restore', {'expected_version': 4}), {'retries': 0}),
+      (['approve', '--id', '12', '--expected-version', '1'],
+       ('POST', '/api/v1/skills/12/approve', {'expected_version': 1}), {'retries': 0}),
+      (['reject', '--id', '12', '--expected-version', '1'],
+       ('POST', '/api/v1/skills/12/reject', {'expected_version': 1}), {'retries': 0}),
+      (['delete', '--id', '12', '--expected-version', '5'],
+       ('DELETE', '/api/v1/skills/12?expected_version=5'), {'retries': 0}),
+    ]
+    with patch.object(lyra_link, '_client', return_value=api), patch.object(lyra_link, 'out') as output:
+      for args, positional, keywords in cases:
+        with self.subTest(args=args), patch.object(api, 'request') as request, patch('sys.stdin', io.StringIO('技能正文\n')):
+          self.assertEqual(lyra_link.main(['skill', args[0], 'sample', *args[1:]]), 0)
+          request.assert_called_once_with(*positional, **keywords)
+          output.assert_called_with(request.return_value)
+      with patch.object(api, 'request') as request:
+        for bad in (
+            ['list', '--project', '5'],
+            ['list', '--scope', 'org', '--project', '5'],
+            ['list', '--scope', 'project'],
+            ['list', '--scope', 'charter', '--project', '5'],
+            ['list', '--scope', 'agent', '--tier', 'senator'],
+            ['list', '--scope', 'agent', '--agent', '0'],
+            ['get'],
+            ['get', '--id', '0'],
+            ['get', '--id', '12', '--slug', 'foo'],
+            ['get', '--id', '12', '--scope', 'org'],
+            ['get', '--scope', 'project', '--slug', 'foo'],
+            ['add', '--scope', 'project', '--slug', 'a', '--title', 'A', '--when', 'W', '--body', 'B'],
+            ['edit', '--id', '12', '--expected-version', '2'],
+            ['edit', '--id', '12', '--expected-version', '0', '--title', 'X'],
+            ['archive', '--id', '0', '--expected-version', '1'],
+            ['delete', '--id', '12', '--expected-version', '0'],
+        ):
+          with self.subTest(bad=bad):
+            self.assertEqual(lyra_link.main(['skill', bad[0], 'sample', *bad[1:]]), 1)
+        request.assert_not_called()
+      with self.assertRaises(ValueError):
+        api.skill_action(12, 'unknown', 1)
+      with patch.object(api, 'request') as request:
+        for bad_tier in ('member', 'consul', 'owner'):
+          for sub_args in (['list', '--scope', 'charter', '--tier', bad_tier],
+                           ['get', '--scope', 'charter', '--tier', bad_tier, '--slug', 's'],
+                           ['add', '--scope', 'charter', '--tier', bad_tier, '--slug', 's',
+                            '--title', 'T', '--when', 'W', '--body', 'B']):
+            with self.assertRaises(SystemExit) as exited:
+              lyra_link.main(['skill', sub_args[0], 'sample', *sub_args[1:]])
+            self.assertEqual(exited.exception.code, 2)
+        request.assert_not_called()
+
+  def test_client_sends_utf8_json_without_ascii_escaping_on_skill_writes(self):
+    c = client.Client('http://127.0.0.1:8740', token='fixture')
+    body_text = '\u6d4b' * 10000
+    seen = []
+
+    def respond(req, **kwargs):
+      seen.append((req.get_method(), req.full_url, req.data))
+      return io.BytesIO(b'{"skill":{"id":9}}')
+
+    c.opener.open = Mock(side_effect=respond)
+    c.skill_add('org', 'cjk-skill', 'Unicode Title', 'When used', body_text)
+    c.skill_edit(9, 1, body=body_text)
+    c.reply(1, '\u6d4b')
+    self.assertEqual(len(seen), 3)
+    for _method, _url, raw in seen[:2]:
+      self.assertLess(len(raw), 35000)
+      self.assertNotIn(b'\\u6d4b', raw)
+      self.assertEqual(json.loads(raw.decode('utf-8'))['body'], body_text)
+    self.assertIn(b'\\u6d4b', seen[2][2])
+    self.assertEqual(json.loads(seen[2][2].decode('utf-8'))['body'], '\u6d4b')
 
   def test_snapshot_text_formats_role_charter_and_agent_memory_sections(self):
     rendered = link._snapshot_text({

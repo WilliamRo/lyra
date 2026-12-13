@@ -84,7 +84,7 @@
 
   var ATTACHMENT_CAP = 10485760;          // 10 MB, the board's hard cap for one image
   var TEAM_PAGE_SIZE = 5;
-  var GROUP_PAGE_SIZE = 5;
+  var GROUP_PAGE_SIZE = 10;
   var LIST_PAGE_SIZE = 10;
   var DM_PAGE_SIZE = 10;
   var GROUP_KINDS = ['project', 'task'];
@@ -224,12 +224,17 @@
     return !view || view.groupMentionsOnly !== false;
   }
 
+  function agAudit(c) {
+    return !!c && c.kind === 'agent_guest' && !!c.read_only && !c.read_only_reason;
+  }
+  function isTeam(c) { return !!c && (c.kind === 'agent_agent' || agAudit(c)); }
+
   function ownerUnread(c, view) {
-    if (!c || c.kind === 'agent_agent') return 0;
+    if (!c || isTeam(c)) return 0;
     return (groupMentionsOnly(c, view) ? c.unread_mention_count : c.unread_count) || 0;
   }
 
-  function ownerOpenQuestions(c) { return !c || c.kind === 'agent_agent' ? 0 : (Number(c.open_questions) || 0); }
+  function ownerOpenQuestions(c) { return !c || isTeam(c) ? 0 : (Number(c.open_questions) || 0); }
 
   function questionKey(q) { return 'q:' + q.message_id + ':' + q.card_index; }
 
@@ -340,6 +345,11 @@
     return svg;
   }
 
+  function isFineDesktop(doc) {
+    var w = (doc && doc.defaultView) || root;
+    return !!(w && w.matchMedia && w.matchMedia('(hover: hover) and (pointer: fine)').matches);
+  }
+
   function buildListPager(doc, opts) {
     var o = opts || {};
     var page = o.page || 1;
@@ -359,6 +369,9 @@
       btn.className = 'pager-btn';
       btn.setAttribute('data-pager-dir', dir);
       btn.setAttribute('aria-label', text);
+      if (o.hoverKeys !== false && isFineDesktop(doc) && (dir === 'prev' || dir === 'next')) {
+        btn.setAttribute('data-tip', dir === 'prev' ? 'Previous page (A)' : 'Next page (D)');
+      }
       btn.disabled = !!disabled;
       if (o.keepFocus) {
         btn.addEventListener('pointerdown', function (ev) { ev.preventDefault(); });
@@ -386,6 +399,7 @@
   }
 
   function restoreListPagerFocus(container, dir, fallback) {
+    if (LyraBoard._hoverPaging) return;
     if (!container) {
       if (fallback && typeof fallback.focus === 'function') fallback.focus({ preventScroll: true });
       return;
@@ -445,7 +459,7 @@
     var pinnedAll = list.filter(function (c) { return c.pinned; });
     var pinnedPaged = paginate(pinnedAll, o.pinnedPage, o.pinnedPageSize || LIST_PAGE_SIZE);
     var dmAll = list.filter(function (c) {
-      return !c.pinned && (c.kind === 'owner_agent' || c.kind === 'human_dm') && hidden.indexOf(String(c.id)) === -1;
+      return !c.pinned && (c.kind === 'owner_agent' || c.kind === 'human_dm' || (c.kind === 'agent_guest' && !agAudit(c))) && hidden.indexOf(String(c.id)) === -1;
     });
     var dmPaged = paginate(dmAll, o.dmPage, o.dmPageSize || DM_PAGE_SIZE);
     var tree = projectTree(list, o.projects, { hiddenIds: o.hiddenIds, activeId: o.activeId, view: o.view, taskPages: o.taskPages });
@@ -453,7 +467,7 @@
     var conv = function (n) { return n.conv; };
     var groupAll = tree.nodes.map(conv);
     var groupPaged = { items: nodesPaged.items.map(conv), page: nodesPaged.page, pages: nodesPaged.pages };
-    var teamAll = list.filter(function (c) { return !c.pinned && c.kind === 'agent_agent'; }).slice().sort(byActivity);
+    var teamAll = list.filter(function (c) { return !c.pinned && isTeam(c); }).slice().sort(byActivity);
     var paged = paginate(teamAll, o.page, o.pageSize || TEAM_PAGE_SIZE);
     return { pinned: pinnedPaged.items, pinnedAll: pinnedAll, pinnedPage: pinnedPaged.page, pinnedPages: pinnedPaged.pages,
              dm: dmPaged.items, dmAll: dmAll, dmPage: dmPaged.page, dmPages: dmPaged.pages,
@@ -1213,10 +1227,13 @@
 
   function readOnlyNote(conv, viewerId) {
     if (!conv) return '';
-    if (conv.kind === 'agent_agent') return 'Agent-to-agent conversation: read-only for the owner.';
-    if (conv.kind === 'human_dm' && conv.read_only) {
-      var peer = humanDmPeer(conv, viewerId);
+    if (isTeam(conv)) return (conv.kind === 'agent_guest' ? 'Agent-to-guest' : 'Agent-to-agent') + ' conversation: read-only for the owner.';
+    if ((conv.kind === 'human_dm' || conv.kind === 'agent_guest') && conv.read_only) {
+      var peer = conv.read_only_reason === 'guest_dm_one_way'
+        ? (conv.members || []).find(function (m) { return m && m.kind === 'agent'; }) || humanDmPeer(conv, viewerId)
+        : humanDmPeer(conv, viewerId);
       var name = (peer && (peer.display_name || peer.handle)) || 'this person';
+      if (conv.read_only_reason === 'guest_dm_one_way') return 'Only ' + name + ' can write here.';
       if (conv.read_only_reason === 'no_shared_scope') return 'You no longer share a project with ' + name + '.';
       if (conv.read_only_reason === 'recipient_inactive') return name + "'s account is inactive. History is preserved.";
       return 'Read only: you can no longer message ' + name + '.';
@@ -1915,7 +1932,7 @@
     return list;
   }
 
-  root.LyraBoard = {
+  var LyraBoard = {
     shortTime: shortTime,
     favoriteKey: favoriteKey,
     favoriteRows: favoriteRows,
@@ -1933,6 +1950,8 @@
     textLength: textLength,
     roleTag: roleTag,
     tierLabel: tierLabel,
+    isAgentGuestAudit: agAudit,
+    isTeam: isTeam,
     senatorRoster: senatorRoster,
     senatorCandidates: senatorCandidates,
     readOnlyNote: readOnlyNote,
@@ -2074,5 +2093,7 @@
     comparePoolFallback: comparePoolFallback,
     sortWithOrder: sortWithOrder,
     commitRosterMove: commitRosterMove,
+    _hoverPaging: false,
   };
+  root.LyraBoard = LyraBoard;
 })(typeof window !== 'undefined' ? window : globalThis);

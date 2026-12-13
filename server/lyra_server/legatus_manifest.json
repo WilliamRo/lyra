@@ -1,8 +1,8 @@
 {
- "target_tag": "live-20261212-264-4",
- "root_tree": "3e737ea110e26c06d2a4b304dbd2513951d78870",
- "legatus_tree": "eaac023cadcbd1602ada099e48e13f6662509fad",
- "legatus_epoch": 60,
+ "target_tag": "live-20261213-290-2",
+ "root_tree": "759207a43801cc50d11b4b0a908622d443b2ad74",
+ "legatus_tree": "390ec92fb686dd88f57aa43d0703947d27dbb8cb",
+ "legatus_epoch": 69,
  "min_protocol": 1,
  "required_capabilities": [],
  "recommended_capabilities": [
@@ -248,6 +248,42 @@
   "eaac023cadcbd1602ada099e48e13f6662509fad": {
    "tag": "live-20261212-264-4",
    "epoch": 60
+  },
+  "ff8337bf16a35c1bcc47e8ae49609d42ced860f5": {
+   "tag": "live-20261212-268-1",
+   "epoch": 61
+  },
+  "edfcec823f22136b87a8c51822805b9063c2dd00": {
+   "tag": "live-20261212-273-1",
+   "epoch": 62
+  },
+  "14848ad0455043393e72dbd5279191292f14fa40": {
+   "tag": "live-20261212-274-1",
+   "epoch": 63
+  },
+  "02f261f070f370acebf7acc45e413823a1d73422": {
+   "tag": "live-20261212-276-1",
+   "epoch": 64
+  },
+  "ddd2efaadeacea7b87c537554565447741b0a91b": {
+   "tag": "live-20261212-275-2",
+   "epoch": 65
+  },
+  "295d665925d5ca7a3658506a9b71cb483e0f86c1": {
+   "tag": "live-20261213-282-1",
+   "epoch": 66
+  },
+  "2793b8e704c57555d853ecac75b17a2f2662b070": {
+   "tag": "live-20261213-285-1",
+   "epoch": 67
+  },
+  "aa2639cba0712225b2fb928117d821d6042c339c": {
+   "tag": "live-20261213-291-1",
+   "epoch": 68
+  },
+  "390ec92fb686dd88f57aa43d0703947d27dbb8cb": {
+   "tag": "live-20261213-290-2",
+   "epoch": 69
   }
  }
 }

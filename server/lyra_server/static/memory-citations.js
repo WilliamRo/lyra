@@ -4,6 +4,130 @@
 // Its index includes active notes and proposals across org, project, and role charter notebooks.
 const memoryCitations = { index: null, org: [], charter: [], request: null, error: false, retryAfter: 0, jump: null };
 let orgDialogNb = null;
+let projectDialogNb = null;
+let projectDialogId = null;
+let projectDialogTrigger = null;
+let projectDialogTab = 'memory';
+let projectDialogSuppressFocus = false;
+let projectKnowledgeSeq = 0;
+
+const projectMemory = { cache: new Map(), panel: null, request: null, sequence: 0 };
+
+function cancelMemoryRequest() {
+  if (projectMemory.request) projectMemory.request.abort();
+  projectMemory.request = null;
+  projectMemory.sequence++;
+}
+
+function clearProjectMemory() {
+  cancelMemoryRequest();
+  projectMemory.cache.clear();
+  if (typeof clearRefTipMemoryCache === 'function') clearRefTipMemoryCache();
+  S.memoryCollapsed.clear();
+  projectMemory.panel = null;
+}
+
+function setMemoryOpen(panel) {
+  const collapsed = S.memoryCollapsed.get(panel.id);
+  const open = collapsed == null ? mqDesktop.matches && panel.hasRows : !collapsed;
+  panel.nb.setCollapsed(!open);
+}
+
+function paintMemory(panel) {
+  const item = projectMemory.cache.get(panel.id);
+  const data = item?.data || null;
+  const entries = data?.entries || [];
+  const vid = S.me?.principal_id;
+  panel.hasRows = entries.some(
+    e => e.status === 'active' || (e.status === 'proposed' && (data?.can_curate || e.author?.id === vid)));
+  panel.nb.setData(data, { error: !!item?.error, loading: !!projectMemory.request });
+  setMemoryOpen(panel);
+  if (typeof finishMemoryJump === 'function') finishMemoryJump(panel);
+}
+
+function projectMemorySection(p) {
+  let panel = projectMemory.panel;
+  if (panel?.id !== p.id) {
+    cancelMemoryRequest();
+    const mount = h('div');
+    const nb = window.LyraMemoryNotebook.mountNotebook(mount, {
+      ...nbSharedAdapters(),
+      scope: 'project',
+      scopeId: p.id,
+      title: 'Knowledge',
+      mode: 'read',
+      collapsible: true,
+      collapsed: true,
+      bodyId: 'project-memory-' + p.id,
+      emptyText: 'No notes yet.',
+      loadingText: 'Loading project memory\u2026',
+      projectPmName: p.pm ? p.pm.display_name : '',
+      onToggle: (collapsed) => { S.memoryCollapsed.set(p.id, collapsed); },
+      onRetry: () => { if (!projectMemory.request) invalidateProjectMemory(p.id); },
+    });
+    panel = {
+      id: p.id, nb, section: nb.el, toggle: nb.toggle, count: nb.count, usage: nb.usage,
+      status: nb.status, statusText: nb.statusText, retry: nb.retry,
+      list: nb.list, empty: nb.empty, hint: nb.hint, body: nb.body, hasRows: false,
+    };
+    projectMemory.panel = panel;
+    paintMemory(panel);
+  } else {
+    panel.nb.updateOptions({
+      projectPmName: p.pm ? p.pm.display_name : '',
+      editorHint: window.LyraMemoryNotebook.editorHintText('project', null, p.pm ? p.pm.display_name : ''),
+    });
+  }
+  return panel.section;
+}
+
+function invalidateProjectMemory(id) {
+  if (typeof clearRefTipMemoryCache === 'function') clearRefTipMemoryCache(id);
+  for (const [pid, item] of projectMemory.cache) {
+    if (id == null || id === pid) item.dirty = true;
+  }
+  if (id == null || id === projectMemory.panel?.id) {
+    cancelMemoryRequest();
+    syncProjectMemory();
+  }
+  refreshOpenProjectKnowledge(id);
+}
+
+async function syncProjectMemory() {
+  const pending = memoryCitations.jump;
+  if (pending && (currentTab() !== 'projects' || activeProject()?.id !== pending.project ||
+      (!mqWide.matches && S.view.projectView !== 'detail'))) memoryCitations.jump = null;
+  const panel = projectMemory.panel;
+  if (!panel?.section.isConnected || S.role !== 'owner' || currentTab() !== 'projects' ||
+      activeProject()?.id !== panel.id || (!mqWide.matches && S.view.projectView !== 'detail')) {
+    if (projectMemory.request) cancelMemoryRequest();
+    return;
+  }
+  setMemoryOpen(panel);
+  let item = projectMemory.cache.get(panel.id);
+  if (!item) {
+    item = { data: null, dirty: true, error: false };
+    projectMemory.cache.set(panel.id, item);
+  }
+  if (!item.dirty || projectMemory.request) return;
+  const controller = new AbortController();
+  const sequence = ++projectMemory.sequence;
+  projectMemory.request = controller;
+  if (!item.data || item.error) paintMemory(panel);
+  try {
+    const data = await api('GET', '/api/v1/memory?scope=project&id=' + panel.id, undefined, {}, { signal: controller.signal });
+    if (sequence !== projectMemory.sequence) return;
+    item.data = data;
+    item.error = false;
+  } catch (e) {
+    if (sequence !== projectMemory.sequence || e.name === 'AbortError') return;
+    item.error = true;
+  } finally {
+    if (sequence === projectMemory.sequence) projectMemory.request = null;
+  }
+  item.dirty = false;
+  paintMemory(panel);
+}
 
 function nbSharedAdapters() {
   return {
@@ -11,11 +135,13 @@ function nbSharedAdapters() {
     copyText,
     toast,
     viewerId: () => viewer().id,
+    viewerIsOwner: () => S.role === 'owner',
     lookupPerson: (pid) => (S.board?.owner?.id === pid ? { ...S.board.owner, kind: 'owner' } : agentById(pid)),
     avatar: (person, size, opts) => avatar(person, size, opts),
     meter: (label, used, amount, opts) => meter(label, used, amount, opts),
     agoNode: (ts, prefix) => agoNode(ts, prefix),
     fullTime: (ts) => fullTime(ts),
+    renderMarkdown: (text) => renderBody(text),
   };
 }
 
@@ -35,6 +161,27 @@ function resetMemoryCitations() {
     orgDialogNb.destroy();
     orgDialogNb = null;
   }
+  const pdlg = $('project-memory-dialog');
+  projectKnowledgeSeq++;
+  projectDialogTrigger = null;
+  if (pdlg) {
+    delete pdlg.dataset.projectId;
+    const pHead = $('project-memory-heading');
+    if (pHead) pHead.textContent = 'Project knowledge';
+    if (pdlg.open) {
+      projectDialogSuppressFocus = true;
+      pdlg.close();
+    }
+    const pToasts = pdlg.querySelector('.toasts');
+    if (pToasts) clear(pToasts);
+  }
+  if (projectDialogNb) {
+    projectDialogNb.destroy();
+    projectDialogNb = null;
+  }
+  projectDialogId = null;
+  projectDialogTab = 'memory';
+  syncProjectKnowledgeTriggers();
 }
 
 function refreshMemoryCitations() {
@@ -176,6 +323,147 @@ async function openOrgMemory(id) {
   loadMemoryCitations();
 }
 
+function ensureProjectMemoryDialog() {
+  const existing = $('project-memory-dialog');
+  if (existing) return existing;
+  const title = h('h2', { id: 'project-memory-heading', class: 'pane-title', text: 'Knowledge' });
+  const closeBtn = h('button', {
+    id: 'project-memory-close', type: 'button', class: 'icon-btn',
+    'aria-label': 'Close project knowledge', 'data-tip': 'Close', text: '×',
+    onclick: () => dlg.close(),
+  });
+  const host = h('div', { id: 'project-memory-host' });
+  const spqrBtn = h('button', {
+    type: 'button', class: 'pk-spqr-link', text: 'Org-wide rules live in SPQR memory',
+    onclick: () => {
+      projectDialogSuppressFocus = true;
+      projectDialogTrigger = null;
+      openOrgMemory();
+      if (dlg.open) dlg.close();
+    },
+  });
+  const dlg = h('dialog', {
+    id: 'project-memory-dialog', class: 'drawer-sheet',
+    'aria-labelledby': 'project-memory-heading',
+  },
+  h('header', { class: 'members-heading' }, h('div', {}, title), closeBtn),
+  host,
+  h('footer', { class: 'pk-spqr-foot' }, spqrBtn),
+  h('div', { class: 'toasts', 'aria-live': 'polite' }));
+  dlg.addEventListener('click', ev => {
+    if (ev.target !== dlg) return;
+    const r = dlg.getBoundingClientRect();
+    if (ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom) dlg.close();
+  });
+  dlg.addEventListener('close', () => {
+    if (dlg.contains($('memory-menu'))) closeMemoryMenu();
+    const trigger = projectDialogTrigger;
+    const suppress = projectDialogSuppressFocus;
+    projectDialogTrigger = null;
+    projectDialogSuppressFocus = false;
+    syncProjectKnowledgeTriggers();
+    if (suppress || $('main')?.hidden || anyDialogOpen()) return;
+    const live = $('conv-header')?.querySelector('[aria-controls="project-memory-dialog"]');
+    const target = trigger?.isConnected && trigger.getClientRects().length ? trigger
+      : (live && live.getClientRects().length ? live : null);
+    if (target && !target.disabled) target.focus({ preventScroll: true });
+  });
+  document.body.append(dlg);
+  return dlg;
+}
+
+function refreshOpenProjectKnowledge(projectId) {
+  const dlg = $('project-memory-dialog');
+  if (dlg?.open && projectDialogNb && (projectId == null || Number(projectDialogId) === Number(projectId))) {
+    projectDialogNb.refresh();
+  }
+}
+
+function syncProjectKnowledgeTriggers() {
+  const dlg = $('project-memory-dialog');
+  const openId = dlg?.open ? dlg.dataset.projectId : null;
+  document.querySelectorAll('#conv-header [aria-controls="project-memory-dialog"]').forEach((el) => {
+    el.setAttribute('aria-expanded', String(openId != null && el.dataset.projectId === openId));
+  });
+  if (typeof drawerResize !== 'undefined' && drawerResize) drawerResize.syncAria();
+}
+
+async function openProjectKnowledge(projectId, trigger) {
+  if (isGuest()) return;
+  const seq = ++projectKnowledgeSeq;
+  const project = typeof projectById === 'function' ? projectById(Number(projectId)) : null;
+  if (!project) return;
+  if (!window.LyraMemoryNotebook && typeof ensureMemoryNotebook === 'function') {
+    try {
+      await Promise.all([ensureMemoryNotebook(), typeof ensureDrawerResize === 'function' ? ensureDrawerResize() : Promise.resolve()]);
+    } catch (err) {
+      if (seq !== projectKnowledgeSeq || isGuest() || $('main')?.hidden) return;
+      const dlg = ensureProjectMemoryDialog(), host = $('project-memory-host');
+      if (host && typeof renderLazyError === 'function') renderLazyError(host, () => openProjectKnowledge(projectId, trigger), err);
+      if (!dlg.open) dlg.showModal();
+      return;
+    }
+    if (seq !== projectKnowledgeSeq || isGuest() || $('main')?.hidden) return;
+  }
+  const liveProject = (typeof projectById === 'function' ? projectById(Number(projectId)) : null) || project;
+  const dlg = ensureProjectMemoryDialog();
+  if (typeof ensureDrawerResize === 'function') await ensureDrawerResize(dlg);
+  if (seq !== projectKnowledgeSeq || isGuest() || $('main')?.hidden) return;
+  const host = $('project-memory-host');
+  if (!host || !window.LyraMemoryNotebook) return;
+  const prevTrigger = trigger || $('conv-header')?.querySelector('[aria-controls="project-memory-dialog"]');
+  projectDialogTrigger = prevTrigger || null;
+  projectDialogId = liveProject.id;
+  dlg.dataset.projectId = String(liveProject.id);
+  const heading = $('project-memory-heading');
+  if (heading) heading.textContent = 'Knowledge \u00b7 ' + liveProject.name;
+  const pmName = liveProject.pm ? liveProject.pm.display_name : '';
+  const pid = liveProject.id;
+  const onMutate = (_data, meta) => {
+    refreshMemoryCitations();
+    invalidateProjectMemory(meta?.scopeId ?? pid);
+    schedule({ board: true });
+  };
+  const opts = {
+    ...nbSharedAdapters(),
+    scope: 'project',
+    scopeId: liveProject.id,
+    title: 'Knowledge',
+    mode: 'curate',
+    listId: 'project-memory-drawer-list',
+    statusId: 'project-memory-drawer-status',
+    emptyText: 'No project notes yet.',
+    loadingText: 'Loading project memory\u2026',
+    projectPmName: pmName,
+    onLayerChange: (layer) => { projectDialogTab = layer; },
+    onMutate,
+    onRetry: () => { projectDialogNb?.refresh(); },
+  };
+  const wantTab = projectDialogTab;
+  if (projectDialogNb && host.firstElementChild === projectDialogNb.el) {
+    projectDialogNb.updateOptions({
+      scope: 'project',
+      scopeId: liveProject.id,
+      projectPmName: pmName,
+      onMutate,
+    });
+  } else {
+    projectDialogNb = window.LyraMemoryNotebook.mountNotebook(host, opts);
+  }
+  if (projectDialogNb.getLayer() !== wantTab) {
+    projectDialogNb.setLayer(wantTab);
+  }
+  projectDialogTab = wantTab;
+  projectDialogSuppressFocus = false;
+  dlg.classList.remove('closing');
+  if (!dlg.open) dlg.showModal();
+  const mDlg = $('members-drawer');
+  if (mDlg?.open) mDlg.close();
+  syncProjectKnowledgeTriggers();
+  projectDialogNb.refresh();
+  $('project-memory-close')?.focus({ preventScroll: true });
+}
+
 function highlightMemoryRow(list, id) {
   const row = list?.querySelector('[data-memory-id="' + id + '"]');
   if (!row) return false;
@@ -261,7 +549,7 @@ function openMemoryMenu(row, x, y) {
     toast(ok ? 'Copied ' + id : 'Could not copy ' + id, ok ? 'ok' : 'bad', null, box);
   };
   memoryMenuRow = row;
-  memoryMenuHost = row.closest('#org-memory-dialog, .proj-memory, #senate-org-memory-host, #role-charter-panel, .nb-root') || document.body;
+  memoryMenuHost = row.closest('#org-memory-dialog, #project-memory-dialog, .proj-memory, #senate-org-memory-host, #role-charter-panel, .nb-root') || document.body;
   memoryMenuObserver.observe(document.body, { childList: true, subtree: true });
   (row.closest('dialog[open]') || document.body).append(menu);
   menu.replaceChildren(...['Copy citation', 'Copy citation with text'].map((label, i) =>
@@ -317,10 +605,12 @@ function initMemoryCitationsDom() {
     if (ev.target.closest?.('textarea, input, select, form.nb-composer')) return;
     const row = citationRow(ev.target);
     if (!ev.altKey && !ev.ctrlKey && !ev.metaKey && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) {
-      const notebook = ev.target.closest?.('#org-memory-dialog, .proj-memory') || ev.target.closest?.('.nb-root');
+      const notebook = ev.target.closest?.('#org-memory-dialog, #project-memory-dialog, .proj-memory') || ev.target.closest?.('.nb-root');
       const header = notebook?.matches('#org-memory-dialog')
         ? notebook.querySelector('#org-memory-close')
-        : notebook?.querySelector('.proj-mem-toggle, .nb-add-btn');
+        : notebook?.matches('#project-memory-dialog')
+          ? notebook.querySelector('#project-memory-close')
+          : notebook?.querySelector('.proj-mem-toggle, .nb-add-btn');
       const list = notebook?.querySelector('.proj-mem-list');
       if (list?.getClientRects().length && ((row && ev.target === row) || ev.target === header)) {
         const next = ev.key === 'ArrowDown' ? (row ? row.nextElementSibling : list.firstElementChild)

@@ -67,10 +67,15 @@ function setMemberPicker(rootId, people, selected, lead, editing) {
     clear(grid);
     for (const p of paged.items) {
       const a = agentById(p.id) || p;
+      const badges = loadBadges(a);
+      const load = B.agentLoad(a);
+      const extra = badges ? [...badges.children].slice(1).map((c) => c.textContent).filter(Boolean) : [];
+      const tip = 'Add ' + p.display_name + (p.handle ? ' (@' + p.handle + ')' : '')
+        + (extra.length ? ' — ' + extra.join(' · ') : '');
       grid.append(memberButton('Add ' + p.display_name, () => select(p.id),
         {class: 'pick', role: 'checkbox', 'aria-checked': 'false', 'data-agent-id': p.id,
-         'data-load-hot': B.agentLoad(a)?.hot ? '1' : '0'},
-        avatar(a, 'xs', {status: presenceDot(a)}), h('span', {class: 'pick-name', text: p.display_name}), loadBadges(a)));
+         'data-tip': tip, 'data-load-hot': load?.hot ? '1' : '0'},
+        avatar(a, 'xs', {status: presenceDot(a)}), h('span', {class: 'pick-name', text: p.display_name}), badges));
     }
     if (!grid.childElementCount) grid.append(h('p', {class: 'muted note',
       text: q ? 'No matching agents.' : task ? 'All project members are assigned.' : 'Every agent is already a member.'}));
@@ -236,6 +241,8 @@ function openMembers(cid, trigger) {
     clearMemberSettings();
     $('members-drawer').classList.remove('closing');
     $('members-drawer').showModal();
+    const pkDlg = $('project-memory-dialog');
+    if (pkDlg?.open) pkDlg.close();
     renderMembers();
     $('members-close').focus({preventScroll:true});
     $('conv-header').querySelectorAll('[aria-controls="members-drawer"]').forEach(el => el.setAttribute('aria-expanded','true'));
@@ -349,6 +356,12 @@ function reconcileMemberNodes(parent, nodes) {
       old.setAttribute('aria-expanded', node.getAttribute('aria-expanded') || 'false');
       old.dataset.tip = node.dataset.tip || '';
       reconcileMemberNodes(old, [...node.children]);
+    } else if (old.matches('.conv-mem-btn[aria-controls="project-memory-dialog"]') && node.matches('.conv-mem-btn[aria-controls="project-memory-dialog"]')) {
+      old.disabled = node.disabled;
+      old.dataset.projectId = node.dataset.projectId || '';
+      old.setAttribute('aria-expanded', node.getAttribute('aria-expanded') || 'false');
+      old.setAttribute('aria-label', node.getAttribute('aria-label') || '');
+      old.dataset.tip = node.dataset.tip || '';
     } else if (old.matches('.drawer-row-top, .conv-who') && old.className === node.className) {
       reconcileMemberNodes(old, [...node.children]);
     } else if (old.matches('.who-sub') && node.matches('.who-sub')) {

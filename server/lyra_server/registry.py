@@ -20,7 +20,7 @@ from . import security
 from .guest_redact import mask_credentials
 from .attachments import image_type
 from .billing import (API_ACCOUNT_RE, API_KEY_PREFIX, PROVIDER_NAMES, clean_billing_mode, clean_connector_release,
-                      is_api_pool_row)
+                      is_api_pool_row, legatus_release_target)
 from .compaction import CompactionMixin, valid_percentage
 from .db import dumps, loads
 from .events import ApiError
@@ -41,6 +41,7 @@ WIN_DRIVE_RE = re.compile(r'^[A-Za-z]:')
 ACCOUNT_TEXT_MAX_LEN = 64
 ACCOUNT_TEXT_FORBIDDEN = ('@', '/', '\\')
 ROSTER_ORDER_KEY = 'roster_order'
+BUSY_GRACE_META_PREFIX = 'presence_busy_at:'
 ROSTER_ORDER_MAX_ITEMS = 500
 ROSTER_ORDER_MAX_PROVIDERS = 100
 ROSTER_ORDER_SAFE_INT_MAX = (1 << 53) - 1
@@ -651,6 +652,8 @@ class RegistryMixin(CompactionMixin):
     self._claim_lock = threading.Lock()
     self._active_claimers = {}
     self._last_claim_at = {}
+    self._last_busy_at = {}
+    self._load_busy_grace()
     self._control_lock = threading.Lock()
     self._control_waiters = {}
 
@@ -842,6 +845,59 @@ class RegistryMixin(CompactionMixin):
   def _last_claim_ts(self, pid):
     with self._claim_lock:
       return self._last_claim_at.get(pid)
+
+  def _load_busy_grace(self):
+    loaded = {}
+    with self.db.lock:
+      rows = self.db.conn.execute(
+        'SELECT key, value FROM meta WHERE key LIKE ?', (f'{BUSY_GRACE_META_PREFIX}%',)
+      ).fetchall()
+    for r in rows:
+      suffix = r['key'][len(BUSY_GRACE_META_PREFIX):]
+      if not suffix.isdigit():
+        continue
+      try:
+        ts = float(r['value'])
+      except (TypeError, ValueError):
+        continue
+      if math.isfinite(ts):
+        loaded[int(suffix)] = ts
+    with self._claim_lock:
+      self._last_busy_at = loaded
+
+  def note_busy(self, pid, now=None, c=None):
+    """Persist recent working activity or working-to-idle transition for inter-turn consumer grace."""
+    ts = float(self.now() if now is None else now)
+    with self._claim_lock:
+      prev = self._last_busy_at.get(pid)
+      ts = max(prev, ts) if prev is not None else ts
+    key = f'{BUSY_GRACE_META_PREFIX}{int(pid)}'
+    val = repr(ts)
+    if c is not None:
+      c.execute('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)', (key, val))
+    else:
+      with self.db.tx() as tx:
+        tx.execute('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)', (key, val))
+    with self._claim_lock:
+      prev = self._last_busy_at.get(pid)
+      self._last_busy_at[pid] = max(prev, ts) if prev is not None else ts
+
+  def _clear_busy(self, pid, c=None):
+    key = f'{BUSY_GRACE_META_PREFIX}{int(pid)}'
+    if c is not None:
+      c.execute('DELETE FROM meta WHERE key=?', (key,))
+    else:
+      with self.db.tx() as tx:
+        tx.execute('DELETE FROM meta WHERE key=?', (key,))
+    with self._claim_lock:
+      self._last_busy_at.pop(pid, None)
+
+  def _recently_busy(self, pid, r, now):
+    if r['derived_status'] == 'detached':
+      return False
+    with self._claim_lock:
+      last = self._last_busy_at.get(pid)
+    return last is not None and 0 <= (now - last) <= self.settings.consumer_stale_sec
 
   # --- invites -------------------------------------------------------------
 
@@ -1815,7 +1871,8 @@ class RegistryMixin(CompactionMixin):
     #     stream is re-armed between turns, so a working agent never reads as detached.
     if status.get('attached') is False and not is_working:
       return False, 'detached', act_since or last_at
-    if r['connector'] != 'mcp' and stale_waiting and not is_working and not self.is_consumer_active(pid, now):
+    if r['connector'] != 'mcp' and stale_waiting and not is_working \
+        and not self.is_consumer_active(pid, now) and not self._recently_busy(pid, r, now):
       return False, 'detached', act_since or last_at
     if act_state == 'waiting_input' or prog_phase == 'input_required':
       return True, 'needs_input', act_since or prog_updated or last_at
@@ -2087,9 +2144,29 @@ class RegistryMixin(CompactionMixin):
       if stop_at is not None:
         self.close_stopped_progress(c, pid, stop_at, now)
       active = self._active_progress_row(c, pid)
+      if cur['connector'] != 'mcp':
+        cur_status = loads(cur['status'], {})
+        cur_left_over = progress_left_over(
+          active['phase'] if active else None, active['updated_at'] if active else None,
+          cur_status.get('busy'), cur['activity_state'], cur['activity_since'],
+          now, self.settings.progress_stale_sec,
+        )
+        cur_working = bool(cur_status.get('busy') is True or cur['activity_state'] == 'busy'
+                           or (active is not None and not cur_left_over))
+        prev_working = bool(
+          prev and prev['connector'] != 'mcp' and prev['online'] and prev['last_checkin_at'] is not None
+          and (now - prev['last_checkin_at']) <= max(ttl, self.settings.checkin_busy_grace_sec)
+          and (old_derived in WORKING_STATUSES or old_status.get('busy') is True or prev['activity_state'] == 'busy')
+        )
+        if cur_status.get('attached') is False and not cur_working:
+          self._clear_busy(pid, c)
+        elif cur_working or prev_working:
+          self.note_busy(pid, now, c)
       stale_waiting = self._has_stale_waiting(c, pid, now)
       online_eff, eff, eff_since = self._derive_presence(cur, now, active, stale_waiting=stale_waiting)
       c.execute('UPDATE presence SET derived_status=? WHERE principal_id=?', (eff, pid))
+      if cur['connector'] != 'mcp' and eff == 'detached':
+        self._clear_busy(pid, c)
       steer_ack = None
       if data.get('steer_ack') is not None:
         try:
@@ -2162,13 +2239,18 @@ class RegistryMixin(CompactionMixin):
             self.events.append(c, 'pool', id=pool['id'], action='usage')
       recovery = recovery_coverage(c, recovery_key, now) if verify_pool else {}
       account_secret = self._account_secret(c)
-      org_memory = self._org_memory_status(c, pid)
+      memory_sync = self._memory_sync(c, principal)
+      skill_sync = self._skill_sync(c, principal, memory_sync)
+    legatus_rel = (
+      legatus_release_target(loads(cur['connector_release']), loads(cur['capabilities'], {}))
+      if cur['connector'] == 'legatus' else None
+    )
     self.events.notify()
     if steer_ack and steer_ack.get('ok'):
       self._notify_control_waiters(pid)
     return {
       'ok': True, 'accepted_usage': accepted_usage, 'accepted_local_pool': accepted_local_pool,
-      'org_memory': org_memory,
+      'org_memory': memory_sync['org'], 'memory_sync': memory_sync, 'skill_sync': skill_sync,
       **({'usage_pool_id': current_pool_id} if accepted_usage else {}),
       **({'local_pool_id': current_pool_id} if accepted_local_pool else {}),
       **recovery,
@@ -2185,7 +2267,9 @@ class RegistryMixin(CompactionMixin):
       'account_secret': account_secret,
       # Task #264: a connector posts usage rows only while usage_ledger says 1 (absent on older servers), and joins an
       # API-key pool only while api_pools says 1: from then on /me and teammates report that pool as pool_kind 'api'.
-      'features': {'usage_ledger': 1 if self.settings.billing_ingest else 0, 'api_pools': 1, 'guest_read_redaction': 1},
+      'features': {'usage_ledger': 1 if self.settings.billing_ingest else 0, 'api_pools': 1,
+                   'guest_read_redaction': 1, 'memory_delta': 1, 'skills': 1, 'legatus_release': 1},
+      **({'legatus_release': legatus_rel} if legatus_rel is not None else {}),
       **({'account': 'rejected'} if account_rejected else {}),
       **({'model_config_ack': ack_result} if ack_result is not None else {}),
     }
@@ -2202,6 +2286,7 @@ class RegistryMixin(CompactionMixin):
         continue
       c.execute("UPDATE presence SET online=0, derived_status='offline' WHERE principal_id=?",
                 (r['principal_id'],))
+      self._clear_busy(r['principal_id'], c)
       self._clear_owner_work_detail(c, r['principal_id'])
       self._close_running_steer(c, r['principal_id'], now)
       self.events.append(c, 'presence', id=r['principal_id'], online=False, effective_status='offline')
@@ -2217,6 +2302,11 @@ class RegistryMixin(CompactionMixin):
       stale_waiting = self._has_stale_waiting(c, r['principal_id'], now)
       online, eff, since = self._derive_presence(r, now, active, stale_waiting=stale_waiting)
       if eff != r['derived_status']:
+        if r['connector'] != 'mcp':
+          if eff == 'detached':
+            self._clear_busy(r['principal_id'], c)
+          elif r['derived_status'] in WORKING_STATUSES and online and eff not in WORKING_STATUSES:
+            self.note_busy(r['principal_id'], now, c)
         if r['connector'] == 'mcp':
           c.execute('UPDATE presence SET online=?, derived_status=?, activity_since=? WHERE principal_id=?',
                     (1 if online else 0, eff, since, r['principal_id']))

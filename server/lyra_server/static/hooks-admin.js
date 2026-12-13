@@ -27,7 +27,9 @@
     if (!B.canManageHooks(S.me?.role) || document.querySelector('.hooks-dialog[open]')) return;
     const body = h('div', { class: 'hooks-body' });
     const dialog = h('dialog', { class: 'hooks-dialog', 'aria-labelledby': 'hooks-title' },
-      h('header', {}, h('h2', { id: 'hooks-title' }, 'Policy hooks'), button('Close', () => dialog.close())), body);
+      h('header', {}, h('h2', { id: 'hooks-title', class: 'pane-title' }, 'Policy hooks'),
+        h('button', { type: 'button', class: 'icon-btn hooks-close', 'aria-label': 'Close policy hooks',
+          'data-tip': 'Close', onclick: () => dialog.close() }, '×')), body);
     const trigger = document.activeElement;
     const session = S.session;
     const close = () => dialog.close();
@@ -106,9 +108,11 @@
       const save = h('button', { type: 'submit', class: 'primary' }, 'Save rule');
       const controls = h('div', { class: 'hooks-actions' }, save, button('Cancel', load));
       const form = h('form', {}, h('h3', {}, rule ? 'Edit rule' : 'New rule'), label('Rule name', name),
-        label('Rule type', kind), label('Scope', project), label('Action', action),
-        h('fieldset', {}, h('legend', {}, 'Apply in'), chatInputs.map(input => label(chats[input.name], input))),
-        config, label('Ignore fenced code', ignoreCode), label('Enabled', enabled), feedback, controls);
+        label('Rule type', kind), h('div', { class: 'hooks-pair' }, label('Scope', project), label('Action', action)),
+        h('fieldset', { class: 'hooks-chats' }, h('legend', {}, 'Apply in'),
+          chatInputs.map(input => label(chats[input.name], input))),
+        config, h('div', { class: 'hooks-flags' }, label('Ignore fenced code', ignoreCode), label('Enabled', enabled)),
+        feedback, controls);
       let busy = false;
       async function change(method, endpoint, payload) {
         if (busy) return;
@@ -171,6 +175,7 @@
     }
 
     document.body.append(dialog);
+    if (typeof ensureDrawerResize === 'function') ensureDrawerResize(dialog);
     dialog.showModal();
     load();
   }

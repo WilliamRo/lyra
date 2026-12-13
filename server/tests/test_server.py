@@ -1608,7 +1608,8 @@ class AttachmentTests(ServerCase):
         self.assertEqual(o.last_headers['X-Content-Type-Options'], 'nosniff')
         self.assertIn("img-src 'self';", o.last_headers['Content-Security-Policy'])
         self.assertTrue(o.last_headers['Content-Disposition'].startswith('inline; filename="'))
-        self.assertEqual(o.last_headers['Cache-Control'], 'private, max-age=86400')
+        self.assertEqual(o.last_headers['Cache-Control'], 'private, max-age=31536000, immutable')
+        self.assertEqual(o.last_headers['ETag'], f'"{image["sha256"]}-orig"')
     for data, status, code in [(b'', 422, 'empty_attachment'), (self.png * 2, 413, 'attachment_too_large'),
                                (b'<svg/>', 415, 'unsupported_media_type'), (b'<html>', 415, 'unsupported_media_type'),
                                (b'RIFF1234FAKE', 415, 'unsupported_media_type')]:
@@ -3191,7 +3192,7 @@ class SenateAndConsulTests(ServerCase):
       self.assertEqual(int(ver), SCHEMA_VERSION)
       self.assertIn('worker_ids', [r['name'] for r in db.all('PRAGMA table_info(task_history)')])
       self.assertIn('active_worker_principal_id', [r['name'] for r in db.all('PRAGMA table_info(tasks)')])
-      self.assertEqual(SCHEMA_VERSION, 40)
+      self.assertEqual(SCHEMA_VERSION, 42)
       self.assertIn('name', [r['name'] for r in db.all('PRAGMA table_info(pools)')])
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_memory_revisions'"))
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_diary'"))
@@ -3383,6 +3384,194 @@ class Stage4BackendTests(ServerCase):
     self.api(a, 'POST', f"messages/{m['id']}/reply", {'body': 'handled'})
     self.checkin(a, status={'busy': False, 'attached': True})
     self.assertEqual(self.app.presence_view(a.pid)['effective_status'], 'idle')
+
+  def test_inter_turn_busy_to_idle_grace_avoids_false_detached_and_still_detaches_when_stuck(self):
+    o = self.owner()
+    a = self.agent(o, 'turner')
+    stale_sec = self.settings.consumer_stale_sec
+
+    # 1. Long Turn 1 (> consumer_stale_sec) while Turn 2 waits > consumer_stale_sec:
+    #    busy -> idle heartbeat before /deliveries/claim must stay idle, not false detached.
+    self.checkin(a, status={'busy': True, 'attached': True, 'activity': {'state': 'busy', 'last_activity_at': self.clock()}})
+    m1 = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': 'turn 1'})['message']
+    lease1 = self.claim(a)['lease_id']
+    self.api(a, 'POST', f'deliveries/{lease1}/delivered', {})
+    self.clock.advance(5)
+    m2 = self.api(o, 'POST', 'messages', {'to': a.pid, 'body': 'turn 2 waiting'})['message']
+    for _ in range(4):
+      self.clock.advance(max(10, stale_sec // 3))
+      self.checkin(a, status={'busy': True, 'attached': True, 'activity': {'state': 'busy', 'last_activity_at': self.clock()}})
+    self.assertFalse(self.app.is_consumer_active(a.pid, self.clock()))
+    self.api(a, 'POST', f"messages/{m1['id']}/reply", {'body': 'turn 1 done'})
+    ev_before = self.app.events.latest_id()
+    self.checkin(a, status={'busy': False, 'attached': True})
+    pv = self.app.presence_view(a.pid)
+    self.assertTrue(pv['online'])
+    self.assertEqual(pv['effective_status'], 'idle')
+    new_evs = [e for e in self.app.events.since(ev_before) if e.get('type') == 'presence' and e.get('id') == a.pid]
+    self.assertTrue(all(e.get('effective_status') != 'detached' for e in new_evs), new_evs)
+    # Next /deliveries/claim succeeds seamlessly after the idle check-in.
+    c2 = self.claim(a)
+    self.assertEqual(c2['message']['id'], m2['id'])
+    self.api(a, 'POST', f"deliveries/{c2['lease_id']}/delivered", {})
+    self.api(a, 'POST', f"messages/{m2['id']}/reply", {'body': 'turn 2 done'})
+    self.checkin(a, status={'busy': False, 'attached': True})
+
+    # 2. If agent becomes idle after long work and does NOT call /claim within consumer_stale_sec:
+    #    it stays idle during the grace window, then transitions to detached via check-in and sweeper.
+    self.checkin(a, status={'busy': True, 'attached': True})
+    self.clock.advance(stale_sec + 5)
+    self.checkin(a, status={'busy': True, 'attached': True})
+    self.api(o, 'POST', 'messages', {'to': a.pid, 'body': 'turn 3 waiting'})
+    self.clock.advance(stale_sec + 5)
+    self.checkin(a, status={'busy': True, 'attached': True})
+    self.checkin(a, status={'busy': False, 'attached': True})
+    self.assertEqual(self.app.presence_view(a.pid)['effective_status'], 'idle')
+    self.clock.advance(max(5, stale_sec // 2))
+    self.checkin(a, status={'busy': False, 'attached': True})
+    self.assertEqual(self.app.presence_view(a.pid)['effective_status'], 'idle')
+    self.clock.advance(stale_sec + 5)
+    self.checkin(a, status={'busy': False, 'attached': True})
+    self.assertEqual(self.app.presence_view(a.pid)['effective_status'], 'detached')
+
+    # Same grace expiry verified on sweep_derived_presence without a final check-in at expiry.
+    b = self.agent(o, 'swept-worker')
+    self.checkin(b, status={'busy': True, 'attached': True})
+    self.api(o, 'POST', 'messages', {'to': b.pid, 'body': 'swept wait'})
+    self.clock.advance(stale_sec + 5)
+    self.checkin(b, status={'busy': False, 'attached': True})
+    self.assertEqual(self.app.presence_view(b.pid)['effective_status'], 'idle')
+    self.clock.advance(max(5, stale_sec // 2))
+    self.checkin(b, status={'busy': False, 'attached': True})
+    self.assertEqual(self.app.presence_view(b.pid)['effective_status'], 'idle')
+    self.clock.advance(stale_sec - max(5, stale_sec // 2) + 5)
+    with self.app.db.tx() as conn:
+      self.app.sweep_derived_presence(conn, self.clock())
+    self.assertEqual(self.app.presence_view(b.pid)['effective_status'], 'detached')
+
+    # 3. Explicit attached=False while not working detaches immediately and clears grace.
+    self.checkin(b, status={'busy': True, 'attached': True})
+    self.checkin(b, status={'busy': False, 'attached': False})
+    self.assertEqual(self.app.presence_view(b.pid)['effective_status'], 'detached')
+    self.checkin(b, status={'busy': False, 'attached': True})
+    self.assertEqual(self.app.presence_view(b.pid)['effective_status'], 'detached')
+
+    # 4. Restart recovery across a real SQLite DB reopen (Legatus omits status.activity):
+    #    busy -> idle survives DB reopen 1s later and expires after consumer_stale_sec via both checkin & sweeper.
+    restart_dir = Path(tmpdir())
+    re_clock = Clock()
+    re_settings = config.validate(config.load(env={'LYRA_DATA_DIR': str(restart_dir), 'LYRA_PORT': '0'}))
+    app1 = None
+    app2 = None
+    app3 = None
+    try:
+      app1 = Lyra(re_settings, clock=re_clock)
+      app1.init_admin('owner', PASSWORD, display_name='Owner')
+      owner_row = app1.owner_principal()
+      def _join_legatus(handle, key, inst):
+        inv = app1.create_invite(display_name=handle, handle=handle)
+        joined = app1.join({'invite_code': inv['code'], 'client_key': key,
+                            'handle': handle, 'display_name': handle, 'host': 'leg-host'})
+        row = app1.db.one('SELECT * FROM principals WHERE id=?', (joined['principal']['id'],))
+        app1.checkin(row, {'instance_id': inst, 'host': 'leg-host', 'connector': 'legatus',
+                           'online': True, 'status': {'busy': True, 'attached': True}})
+        return row
+      r_chk = _join_legatus('leg-checkin', 'leg-checkin-client-key-0001', 'inst-chk')
+      r_swp = _join_legatus('leg-sweep', 'leg-sweep-client-key-0002', 'inst-swp')
+      app1.send(owner_row, r_chk['id'], 'waiting check-in')
+      app1.send(owner_row, r_swp['id'], 'waiting sweep')
+      re_clock.advance(stale_sec + 5)
+      app1.checkin(r_chk, {'instance_id': 'inst-chk', 'host': 'leg-host', 'connector': 'legatus',
+                           'online': True, 'status': {'busy': True, 'attached': True}})
+      app1.checkin(r_swp, {'instance_id': 'inst-swp', 'host': 'leg-host', 'connector': 'legatus',
+                           'online': True, 'status': {'busy': True, 'attached': True}})
+      t_idle = re_clock()
+      app1.checkin(r_chk, {'instance_id': 'inst-chk', 'host': 'leg-host', 'connector': 'legatus',
+                           'online': True, 'status': {'busy': False, 'attached': True}})
+      app1.checkin(r_swp, {'instance_id': 'inst-swp', 'host': 'leg-host', 'connector': 'legatus',
+                           'online': True, 'status': {'busy': False, 'attached': True}})
+      self.assertEqual(app1.presence_view(r_chk['id'])['effective_status'], 'idle')
+      self.assertEqual(app1.presence_view(r_swp['id'])['effective_status'], 'idle')
+      k_chk = f"{registry.BUSY_GRACE_META_PREFIX}{r_chk['id']}"
+      k_swp = f"{registry.BUSY_GRACE_META_PREFIX}{r_swp['id']}"
+      self.assertAlmostEqual(float(app1.db.one('SELECT value FROM meta WHERE key=?', (k_chk,))[0]), t_idle, places=3)
+      self.assertAlmostEqual(float(app1.db.one('SELECT value FROM meta WHERE key=?', (k_swp,))[0]), t_idle, places=3)
+      app1.stop()
+      app1.db.close()
+      app1 = None
+
+      # Reopen 1 second after busy -> idle: both Legatus seats stay idle (NOT false detached).
+      re_clock.advance(1)
+      app2 = Lyra(re_settings, clock=re_clock)
+      self.assertEqual(app2.presence_view(r_chk['id'])['effective_status'], 'idle')
+      self.assertEqual(app2.presence_view(r_swp['id'])['effective_status'], 'idle')
+      # Routine idle check-ins (including last_activity_at without since) do NOT extend grace.
+      re_clock.advance(max(5, stale_sec // 2))
+      app2.checkin(r_chk, {'instance_id': 'inst-chk', 'host': 'leg-host', 'connector': 'legatus',
+                           'online': True,
+                           'status': {'busy': False, 'attached': True,
+                                      'activity': {'state': 'idle', 'last_activity_at': re_clock()}}})
+      app2.checkin(r_swp, {'instance_id': 'inst-swp', 'host': 'leg-host', 'connector': 'legatus',
+                           'online': True, 'status': {'busy': False, 'attached': True}})
+      self.assertEqual(app2.presence_view(r_chk['id'])['effective_status'], 'idle')
+      self.assertEqual(app2.presence_view(r_swp['id'])['effective_status'], 'idle')
+      self.assertAlmostEqual(float(app2.db.one('SELECT value FROM meta WHERE key=?', (k_chk,))[0]), t_idle, places=3)
+      self.assertAlmostEqual(float(app2.db.one('SELECT value FROM meta WHERE key=?', (k_swp,))[0]), t_idle, places=3)
+      # Advance past original grace window: check-in path and sweeper path both detach & clear persisted keys.
+      re_clock.t = t_idle + stale_sec + 2
+      app2.checkin(r_chk, {'instance_id': 'inst-chk', 'host': 'leg-host', 'connector': 'legatus',
+                           'online': True,
+                           'status': {'busy': False, 'attached': True,
+                                      'activity': {'state': 'idle', 'last_activity_at': re_clock()}}})
+      self.assertEqual(app2.presence_view(r_chk['id'])['effective_status'], 'detached')
+      self.assertIsNone(app2.db.one('SELECT value FROM meta WHERE key=?', (k_chk,)))
+      with app2.db.tx() as conn:
+        app2.sweep_derived_presence(conn, re_clock())
+      self.assertEqual(app2.presence_view(r_swp['id'])['effective_status'], 'detached')
+      self.assertIsNone(app2.db.one('SELECT value FROM meta WHERE key=?', (k_swp,)))
+
+      # Explicit attached=False while not working clears persisted grace across DB reopen too.
+      app2.checkin(r_chk, {'instance_id': 'inst-chk', 'host': 'leg-host', 'connector': 'legatus',
+                           'online': True, 'status': {'busy': True, 'attached': True}})
+      self.assertIsNotNone(app2.db.one('SELECT value FROM meta WHERE key=?', (k_chk,)))
+      app2.checkin(r_chk, {'instance_id': 'inst-chk', 'host': 'leg-host', 'connector': 'legatus',
+                           'online': True, 'status': {'busy': False, 'attached': False}})
+      self.assertIsNone(app2.db.one('SELECT value FROM meta WHERE key=?', (k_chk,)))
+      app2.stop()
+      app2.db.close()
+      app2 = None
+      app3 = Lyra(re_settings, clock=re_clock)
+      app3.checkin(r_chk, {'instance_id': 'inst-chk', 'host': 'leg-host', 'connector': 'legatus',
+                           'online': True, 'status': {'busy': False, 'attached': True}})
+      self.assertEqual(app3.presence_view(r_chk['id'])['effective_status'], 'detached')
+    finally:
+      for inst_app in (app1, app2, app3):
+        if inst_app is not None:
+          try:
+            inst_app.stop()
+          except Exception:
+            pass
+          try:
+            inst_app.db.close()
+          except Exception:
+            pass
+      shutil.rmtree(restart_dir, ignore_errors=True)
+
+    # 5. Unclaimed idle seat refreshing last_activity_at without `since` MUST still detach at consumer_stale_sec
+    #    (never extending idle grace to 121s+).
+    idle_only = self.agent(o, 'idle-refresh-only')
+    self.checkin(idle_only, status={'busy': False, 'attached': True,
+                                    'activity': {'state': 'idle', 'last_activity_at': self.clock()}})
+    self.api(o, 'POST', 'messages', {'to': idle_only.pid, 'body': 'unclaimed wait'})
+    statuses = []
+    for _ in range(6):
+      self.clock.advance(15)
+      self.checkin(idle_only, status={'busy': False, 'attached': True,
+                                      'activity': {'state': 'idle', 'last_activity_at': self.clock()}})
+      statuses.append(self.app.presence_view(idle_only.pid)['effective_status'])
+    # Detaches immediately once waiting age > consumer_stale_sec (at t=75s, NOT staying idle at 90s/105s/120s).
+    self.assertEqual(statuses[-1], 'detached', statuses)
+    self.assertIn('detached', statuses[:-1], statuses)
 
   def test_agent_control_consul_wake_and_servers_rbac(self):
     o = self.owner()
@@ -6292,7 +6481,7 @@ class ProjectAvatarTests(ServerCase):
       self.assertEqual(v9['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 40)
+        self.assertEqual(SCHEMA_VERSION, 42)
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_mentions'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_message_mentions_principal'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_guest_projects_project'"))
@@ -9016,7 +9205,7 @@ class AccountPoolRenameTests(ServerCase):
       self.assertEqual(pre['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 40)
+        self.assertEqual(SCHEMA_VERSION, 42)
         self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), SCHEMA_VERSION)
         cols = [r['name'] for r in db.all('PRAGMA table_info(pools)')]
         self.assertIn('name', cols)
@@ -9189,7 +9378,7 @@ class RosterOrderTests(ServerCase):
   def test_v30_to_v31_migration_owner_prefs_and_backup(self):
     from lyra_server.db import Database
 
-    self.assertEqual(SCHEMA_VERSION, 40)
+    self.assertEqual(SCHEMA_VERSION, 42)
     self.assertIn('owner_prefs', backup.TABLES)
 
     data_dir = Path(tmpdir())

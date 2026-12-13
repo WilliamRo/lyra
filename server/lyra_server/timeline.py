@@ -78,6 +78,8 @@ def validate_message_ref(c, app, caller, admin, value, field='source_message_id'
   ).fetchone()
   if not row:
     raise ApiError(404, 'no_message', 'unknown message')
+  if row['kind'] == 'agent_guest':
+    raise ApiError(403, 'not_member', 'private messages are unavailable as task references')
   if row['kind'] == 'human_dm':
     if caller['kind'] == 'agent' or not app._can_chat(c, row['conversation_id'], caller):
       raise ApiError(403, 'not_member', 'message is outside your conversations')
@@ -103,6 +105,8 @@ def _validate_attachment_ref(c, app, caller, admin, aid):
   cid = row['conversation_id']
   if cid is None:
     allowed = row['uploader_id'] == caller['id']
+  elif row['conversation_kind'] == 'agent_guest':
+    allowed = False
   elif row['conversation_kind'] == 'human_dm':
     allowed = caller['kind'] in ('owner', 'guest') and app._is_member(c, cid, caller['id'])
   else:

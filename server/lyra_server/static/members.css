@@ -52,11 +52,13 @@
     vertical-align: .04em; user-select: none; }
   .hdr-status-dot::before { display: block; }
   .conv-header.is-group .conv-search-btn { margin-inline-start: auto; }
+  .conv-header.is-group .conv-mem-btn { margin-inline-start: auto; }
+  .conv-header.is-group .conv-mem-btn + .conv-search-btn { margin-inline-start: 0; }
   .conv-header .gs-mobile, .gs-mobile .conv-who { min-width: min-content; }
   .gs-mobile .who-name { contain: inline-size; }
   .gs-mobile .who-sub { min-width: max-content; }
 }
-@media (max-width: 389px) {
+@media (max-width: 479px) {
   .conv-header.is-group { gap: .125rem; padding-inline: .25rem; }
   /* The subtitle can use the space beneath the avatar as well as the title. */
   .conv-header .gs-mobile { display: grid; grid-template-columns: auto 1fr; gap: 0 .375rem; }
@@ -153,6 +155,7 @@ html.is-drawer-resizing { user-select: none; cursor: ew-resize; }
 .picker-heading button { padding: 0 .3rem; }
 .member-strip { display: flex; align-items: center; align-content: start; gap: .35rem; flex-wrap: wrap; min-height: 48px;
   padding: .4rem; border-radius: 9px; background: var(--bg); }
+.member-strip:empty::before { content: 'No one selected'; color: var(--muted); font-size: .8rem; padding-inline: .25rem; }
 .member-chip { gap: .3rem; padding: .13rem .18rem .13rem .45rem; border: 1px solid var(--line-strong); background: var(--card);
   border-radius: var(--r-pill); max-width: 100%; min-width: 0; }
 .member-chip.is-lead { background: var(--selected); border-color: var(--accent); }
@@ -228,3 +231,11 @@ html.is-drawer-resizing { user-select: none; cursor: ew-resize; }
 .chat-notification { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
 .chat-notification small { display: block; font-weight: 400; }
 .chat-notification .mode-toggle { min-height: 44px; }
+
+@media (min-width: 640px) and (hover: hover) and (pointer: fine) {
+  .member-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 200px), 1fr)); max-height: none; overflow: visible; }
+  .member-grid .pick { grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: .45rem; padding: .25rem .5rem; min-height: 32px; }
+  .member-grid .pick-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .member-grid .load-badges { grid-column: auto; margin-left: auto; flex-wrap: nowrap; }
+  .member-grid .load-pill:nth-child(n + 2) { display: none; }
+}

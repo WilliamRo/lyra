@@ -62,7 +62,7 @@ class BillingSchemaTests(unittest.TestCase):
     return path
 
   def test_v37_database_migrates_to_38_and_is_idempotent(self):
-    self.assertEqual(SCHEMA_VERSION, 40)
+    self.assertEqual(SCHEMA_VERSION, 42)
     for table in ('usage_ledger', 'price_overrides', 'billing_reconciliations'):
       self.assertIn(table, backup.TABLES)
     path = self.fresh()
@@ -75,7 +75,7 @@ class BillingSchemaTests(unittest.TestCase):
     for _ in range(2):                                       # the second open is a no-op on a v38 database
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '40')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '42')
         self.assertIn('monthly_cap_nusd', [r[1] for r in db.conn.execute('PRAGMA table_info(pools)')])
         cols = [r[1] for r in db.conn.execute('PRAGMA table_info(presence)')]
         self.assertTrue({'connector_release', 'billing_mode'} <= set(cols))
@@ -105,6 +105,10 @@ class BillingSchemaTests(unittest.TestCase):
       c.execute("INSERT INTO meta(key, value) VALUES ('billing_timezone', 'Asia/Kuala_Lumpur')")
       c.execute("INSERT INTO principals(id, kind, handle, display_name, status, created_at) VALUES (51, 'agent', 'later', 'Later', 'admitted', ?)", (now,))
     db.close()
+    self.assertEqual(load_script('downgrade_v42').main(
+      [str(path), '--export', str(path.parent / 'path-v42.json'), '--yes']), 0)
+    self.assertEqual(load_script('downgrade_v41').main(
+      [str(path), '--export', str(path.parent / 'path-v41.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v40').main(
       [str(path), '--export', str(path.parent / 'billing.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v39').main(
@@ -134,12 +138,16 @@ class BillingSchemaTests(unittest.TestCase):
     self.assertEqual(script.main([str(path), '--export', str(path.parent / 'again.json'), '--yes']), 2)   # not v38 any more
     db = Database(path)                                     # the current server migrates it again
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '40')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '42')
     finally:
       db.close()
 
   def test_v40_migrates_populated_v39_replays_old_hash_and_round_trips(self):
     path = self.fresh()
+    self.assertEqual(load_script('downgrade_v42').main(
+      [str(path), '--export', str(path.parent / 'path-v42.json'), '--yes']), 0)
+    self.assertEqual(load_script('downgrade_v41').main(
+      [str(path), '--export', str(path.parent / 'path-v41.json'), '--yes']), 0)
     script = load_script('downgrade_v40')
     args = [str(path), '--export', str(path.parent / 'empty.json'), '--yes']
     self.assertEqual(script.main(args), 0)
@@ -167,7 +175,7 @@ class BillingSchemaTests(unittest.TestCase):
       c.close()
     db = Database(path)
     try:
-      self.assertEqual(db._version(), 40)
+      self.assertEqual(db._version(), 42)
       self.assertEqual(tuple(db.one('SELECT * FROM usage_ledger'))[:len(old)], old)
       self.assertEqual(db.one('SELECT cap_nanos FROM pool_caps')[0], 5000000000)
       self.assertEqual(db.one('SELECT supersedes_id FROM billing_reconciliations WHERE id=2')[0], 1)
@@ -190,6 +198,10 @@ class BillingSchemaTests(unittest.TestCase):
     snap, dest = path.parent/'snap.sqlite', path.parent/'restored.sqlite'
     self.assertEqual(backup.backup(path,snap)['rows'], backup.restore(snap,dest)['rows'])
     self.assertTrue(set(script.TABLES) <= backup.row_counts(dest).keys())
+    self.assertEqual(load_script('downgrade_v42').main(
+      [str(dest), '--export', str(dest.parent / 'dest-v42.json'), '--yes']), 0)
+    self.assertEqual(load_script('downgrade_v41').main(
+      [str(dest), '--export', str(dest.parent / 'dest-v41.json'), '--yes']), 0)
     before = backup.row_counts(dest)
     args = [str(dest),'--export',str(path.parent/'export.json')]
     self.assertEqual(script.main(args), 0)
@@ -222,11 +234,14 @@ class BillingSchemaTests(unittest.TestCase):
     self.assertRegex(cat['as_of'], r'^\d{4}-\d{2}-\d{2}$')
     self.assertIn('anthropic/claude-opus-5-5', cat['models'])
     m = billing.legatus_manifest()
-    # Batch D promotes the published Batch C connector (live-20261212-264-4) with a soft recommendation only.
+    # Task #293 Track A promotes live-20261213-290-2 with a soft usage_ledger recommendation only.
     self.assertEqual((m['target_tag'], m['root_tree'], m['legatus_tree']),
-                     ('live-20261212-264-4', '3e737ea110e26c06d2a4b304dbd2513951d78870',
-                      'eaac023cadcbd1602ada099e48e13f6662509fad'))
-    self.assertEqual(m['known']['5a294f6f5031e07ec33bb9a224271a1991f97411']['epoch'], m['legatus_epoch'] - 1)
+                     ('live-20261213-290-2', '759207a43801cc50d11b4b0a908622d443b2ad74',
+                      '390ec92fb686dd88f57aa43d0703947d27dbb8cb'))
+    for older in ('eaac023cadcbd1602ada099e48e13f6662509fad', '295d665925d5ca7a3658506a9b71cb483e0f86c1',
+                  '2793b8e704c57555d853ecac75b17a2f2662b070'):
+      self.assertLess(m['known'][older]['epoch'], m['legatus_epoch'])
+    self.assertEqual(m['known']['aa2639cba0712225b2fb928117d821d6042c339c']['epoch'], m['legatus_epoch'] - 1)
     self.assertEqual((m['min_protocol'], m['required_capabilities'], m['recommended_capabilities']), (1, [], ['usage_ledger']))
     self.assertEqual(m['legatus_epoch'], max(i['epoch'] for i in m['known'].values()))
     self.assertEqual(len({i['epoch'] for i in m['known'].values()}), len(m['known']))      # epochs are distinct
@@ -437,9 +452,10 @@ class BillingApiTests(ServerCase):
     self.post(self.seat, self.rows(101, turn='big'), expected=413)
     self.app.settings.billing_ingest = False
     self.post(self.seat, self.rows(1, turn='off'), expected=503)
-    self.assertEqual(self.checkin(self.seat)['features'], {'usage_ledger': 0, 'api_pools': 1, 'guest_read_redaction': 1})
+    common = {'api_pools': 1, 'guest_read_redaction': 1, 'memory_delta': 1, 'skills': 1, 'legatus_release': 1}
+    self.assertEqual(self.checkin(self.seat)['features'], {**common, 'usage_ledger': 0})
     self.app.settings.billing_ingest = True
-    self.assertEqual(self.checkin(self.seat)['features'], {'usage_ledger': 1, 'api_pools': 1, 'guest_read_redaction': 1})
+    self.assertEqual(self.checkin(self.seat)['features'], {**common, 'usage_ledger': 1})
 
   def test_attribution_comes_from_the_seats_own_delivery(self):
     mine = self.api(self.o, 'POST', 'messages', {'to': self.seat.pid, 'body': 'please work'})['message']
@@ -595,6 +611,86 @@ class BillingApiTests(ServerCase):
     self.assertEqual((spend['chip'], spend['warning'], spend['tone']),
                      ('API Est.', '1 turn unpriced (310K tok) · 2 turns without usage', 'warn'))
     self.assertEqual(seat()['spend']['text'], f"Anthropic API · {spend['text']} · {spend['warning']}")
+
+  def board_spend(self):
+    board = self.api(self.o, 'GET', 'board')
+    pool = next(p for p in board['pools'] if p['id'] == self.pool_id)
+    return pool, {a['id']: a['spend']['text'] for a in board['agents'] if 'spend' in a}
+
+  def test_board_zero_usd_keeps_tokens_cache_and_warnings(self):
+    self.post(self.seat, self.rows(turn='free', cost_usd='0', cost_verified=True,
+                                   input_tokens=50, cache_read_tokens=50, output_tokens=0))
+    pool, seats = self.board_spend()
+    self.assertEqual(pool['spend']['text'], 'Today 100 tok')
+    self.assertIn('50% cached', pool['spend']['chip'])
+    self.assertEqual(seats[self.seat.pid], 'Anthropic API · Today 100 tok')
+    self.post(self.seat, self.rows(turn='unknown', model='no-card-285', input_tokens=5, output_tokens=0))
+    self.post(self.seat, [{'turn_id': 'missing', 'line_no': 0, 'model': 'no-card-285',
+                           'usage_missing': True, 'finished_at': self.clock()}])
+    pool, seats = self.board_spend()
+    self.assertEqual(pool['spend']['text'], 'Today 105 tok')
+    self.assertEqual(pool['spend']['warning'], '1 turn unpriced (5 tok) · 1 turn without usage')
+    self.assertEqual(seats[self.seat.pid], 'Anthropic API · Today 105 tok · ' + pool['spend']['warning'])
+
+  def test_board_zero_usd_all_day_and_token_only_correction(self):
+    now = self.clock()
+    self.post(self.seat, self.rows(turn='yesterday', finished_at=now-86400, cost_usd='7'))
+    self.post(self.seat, self.rows(turn='today', cost_usd='0.000000001'))
+    body = dict(pool_id=self.pool_id, period_start=now-86400, period_end=now)
+    rec = self.api(self.o, 'POST', 'billing/reconciliations', dict(body, official_usd='0'), 201)['reconciliation']
+    pool, seats = self.board_spend()
+    self.assertEqual((pool['spend']['text'], pool['spend']['chip']), ('Today 1K tok', 'Reconciled'))
+    self.assertEqual(seats[self.seat.pid], 'Anthropic API · Today 1K tok')
+    sliced = self.api(self.o, 'GET', 'board?slice=presence')
+    self.assertEqual(sliced['agents'][str(self.seat.pid)]['spend']['text'], seats[self.seat.pid])
+    self.api(self.o, 'POST', 'billing/reconciliations', dict(body, supersedes_id=rec['id'], official_tokens=0), 201)
+    pool, seats = self.board_spend()
+    self.assertIn('~< US$0.01', pool['spend']['text'])
+    self.assertIn('~< US$0.01', seats[self.seat.pid])
+
+  def test_board_zero_usd_before_currency_switch_keeps_cny_and_audit(self):
+    now = self.clock()
+    self.addCleanup(setattr, self.clock, 't', now)
+    pid = self.pool_id
+    self.post(self.seat, self.rows(turn='old-usd', cost_usd='3.25'))
+    self.api(self.o, 'POST', f'billing/pools/{pid}/currency', {'currency': 'CNY'}, 201)
+    self.api(self.o, 'POST', 'billing/reconciliations',
+             dict(pool_id=pid, currency='USD', period_start=now-86400, period_end=now, official_amount='0.00'), 201)
+    self.clock.advance(30)
+    self.post(self.seat, self.rows(turn='late-usd', finished_at=now-1, cost_usd='1.25'))
+    pool, seats = self.board_spend()
+    self.assertEqual(pool['spend']['text'], 'Today 2K tok')
+    self.assertEqual(seats[self.seat.pid], 'Anthropic API · Today 2K tok')
+    self.api(self.o, 'POST', 'billing/adjustments', dict(pool_id=pid, currency='CNY', amount='0.50', reason='test'), 201)
+    self.post(self.seat, self.rows(turn='cny', finished_at=now, cost_amount='1.60', cost_currency='CNY', cost_verified=True))
+    pool, seats = self.board_spend()
+    self.assertEqual(pool['spend']['text'], 'Today ~CN¥1.60 · 3K tok')
+    self.assertEqual(seats[self.seat.pid], 'Anthropic API · Today ~CN¥1.60 · 3K tok')
+    self.assertEqual(pool['month']['amount_text'], 'CN¥2.10')
+    self.assertEqual(pool['month']['previous'][0]['amount_text'], 'US$0.00')
+    audit = self.api(self.o, 'GET', f'billing/usage?period=today&pool={pid}')
+    self.assertEqual(audit['totals_by_currency']['USD']['amount_text'], 'US$4.50')
+    bill, = self.api(self.o, 'GET', f'billing/reconciliations?pool={pid}')['reconciliations']
+    self.assertEqual((bill['official_nanos'], bill['late_rows']), (0, 1))
+
+  def test_board_zero_usd_only_excludes_covered_rows_and_respects_corrections(self):
+    now = self.clock()
+    peer = self.agent(self.o, f'peer285{self._n}', provider='anthropic')
+    self.api_checkin(peer, self.key)
+    self.post(self.seat, self.rows(turn='covered', finished_at=now-300, cost_usd='2'))
+    self.post(peer, self.rows(turn='covered-peer', finished_at=now-200, cost_usd='4'))
+    self.post(peer, self.rows(turn='cutoff', finished_at=now-100, cost_usd='0.01'))
+    body = dict(pool_id=self.pool_id, period_start=now-300, period_end=now-100, official_usd='0')
+    bill = self.api(self.o, 'POST', 'billing/reconciliations', body, 201)['reconciliation']
+    pool, seats = self.board_spend()
+    self.assertEqual(pool['spend']['text'], 'Today ~US$0.01 · 3K tok')
+    self.assertEqual(seats[self.seat.pid], 'Anthropic API · Today 1K tok')
+    self.assertEqual(seats[peer.pid], 'Anthropic API · Today ~US$0.01 · 2K tok')
+    self.api(self.o, 'POST', 'billing/reconciliations', dict(body, supersedes_id=bill['id'], official_usd='6'), 201)
+    pool, seats = self.board_spend()
+    self.assertEqual(pool['spend']['text'], 'Today ~US$6.01 · 3K tok')
+    self.assertIn('~US$2.00', seats[self.seat.pid])
+    self.assertIn('~US$4.01', seats[peer.pid])
 
   def test_currency_history_late_bills_caps_adjustments_and_switch_back(self):
     pid = self.pool_id
@@ -792,6 +888,125 @@ class BillingApiTests(ServerCase):
     a = self.agent(self.o, f'agy{self._n}', provider='google')
     self.checkin(a, provider='google', runtime='acp', connector='legatus')
     self.assertEqual(self.app.presence_view(a.pid)['runtime'], 'acp')
+
+  def test_checkin_legatus_release_target_monotonic_matrix_and_zero_extra_sql(self):
+    manifest = billing.legatus_manifest()
+    target_tree = manifest['legatus_tree']
+    base_fields = {
+      'target_tag': manifest['target_tag'],
+      'root_tree': manifest['root_tree'],
+      'legatus_tree': target_tree,
+      'legatus_epoch': manifest['legatus_epoch'],
+      'min_protocol': manifest['min_protocol'],
+    }
+    expected_keys = set(base_fields) | {'seat_epoch', 'drift', 'eligible', 'required'}
+
+    # Helper contract covers full monotonic matrix with zero extra SQL queries.
+    sql_calls = []
+    self.app.db.conn.set_trace_callback(sql_calls.append)
+    try:
+      cur = billing.legatus_release_target({'tag': manifest['target_tag'], 'legatus_tree': target_tree, 'protocol': 1}, {})
+      behind = billing.legatus_release_target({'tag': 'live-old', 'legatus_tree': OLD_TREE, 'protocol': 1}, {})
+      unk = billing.legatus_release_target({'tag': 'dev', 'legatus_tree': 'f' * 40, 'protocol': 1}, {})
+      unrep = billing.legatus_release_target(None, {})
+      floor_proto = billing.legatus_release_target(
+        {'tag': 'live-old', 'legatus_tree': OLD_TREE, 'protocol': 1}, {},
+        manifest={**manifest, 'min_protocol': 2},
+      )
+      floor_cur = billing.legatus_release_target(
+        {'tag': manifest['target_tag'], 'legatus_tree': target_tree, 'protocol': 1}, {},
+        manifest={**manifest, 'required_capabilities': ['steer']},
+      )
+      floor_unk = billing.legatus_release_target(
+        {'tag': 'dev', 'legatus_tree': 'f' * 40, 'protocol': 1}, {},
+        manifest={**manifest, 'min_protocol': 2},
+      )
+      higher_epoch = billing.legatus_release_target(
+        {'tag': 'live-future', 'legatus_tree': 'e' * 40, 'protocol': 1}, {},
+        manifest={**manifest, 'known': {**manifest['known'], 'e' * 40: {'tag': 'live-future', 'epoch': manifest['legatus_epoch'] + 1}}},
+      )
+    finally:
+      self.app.db.conn.set_trace_callback(None)
+    self.assertEqual(sql_calls, [])
+    self.assertEqual(cur, {**base_fields, 'seat_epoch': manifest['legatus_epoch'], 'drift': 'current', 'eligible': False, 'required': False})
+    self.assertEqual(behind, {**base_fields, 'seat_epoch': 1, 'drift': 'behind', 'eligible': True, 'required': False})
+    self.assertEqual(unk, {**base_fields, 'seat_epoch': None, 'drift': 'unknown', 'eligible': False, 'required': False})
+    self.assertEqual(unrep, {**base_fields, 'seat_epoch': None, 'drift': 'unreported', 'eligible': False, 'required': False})
+    self.assertEqual(floor_proto, {**base_fields, 'min_protocol': 2, 'seat_epoch': 1, 'drift': 'floor', 'eligible': True, 'required': True})
+    self.assertEqual(floor_cur, {**base_fields, 'seat_epoch': manifest['legatus_epoch'], 'drift': 'floor', 'eligible': False, 'required': True})
+    self.assertEqual(floor_unk, {**base_fields, 'min_protocol': 2, 'seat_epoch': None, 'drift': 'floor', 'eligible': False, 'required': True})
+    self.assertEqual(higher_epoch, {**base_fields, 'seat_epoch': manifest['legatus_epoch'] + 1, 'drift': 'unknown', 'eligible': False, 'required': False})
+
+    # Live POST /api/v1/checkin responses for Legatus vs non-Legatus / MCP.
+    res_cur = self.api_checkin(self.seat, self.key, connector_release={'tag': 'live-now', 'legatus_tree': target_tree, 'protocol': 1})
+    self.assertIs(type(res_cur['features']['legatus_release']), int)
+    self.assertEqual(res_cur['features']['legatus_release'], 1)
+    self.assertEqual(set(res_cur['legatus_release']), expected_keys)
+    self.assertEqual(res_cur['legatus_release'], {**base_fields, 'seat_epoch': manifest['legatus_epoch'], 'drift': 'current', 'eligible': False, 'required': False})
+    serialized = json.dumps(res_cur['legatus_release'])
+    self.assertNotIn('http', serialized)
+    self.assertNotIn('refs/', serialized)
+    self.assertNotIn('origin/', serialized)
+
+    # Older known release is behind and eligible via POST /api/v1/checkin.
+    st, res_behind = self.seat.call('POST', '/api/v1/checkin', {
+      'instance_id': f'inst-{self.seat.handle}', 'modes': ['queue'], 'provider': 'anthropic',
+      'connector': 'legatus', 'billing_mode': 'api',
+      'api_account': {'provider': 'anthropic', 'key': self.key},
+      'capabilities': {'usage_ledger': True},
+      'connector_release': {'tag': 'live-old', 'legatus_tree': OLD_TREE, 'protocol': 1},
+    })
+    self.assertEqual(st, 200, res_behind)
+    self.assertEqual(res_behind['legatus_release']['drift'], 'behind')
+    self.assertEqual(res_behind['legatus_release']['seat_epoch'], 1)
+    self.assertTrue(res_behind['legatus_release']['eligible'])
+    self.assertFalse(res_behind['legatus_release']['required'])
+
+    # Floor + known older remains eligible & required=True; floor + unknown or current is ineligible & required=True.
+    with mock.patch.object(billing, 'legatus_manifest', return_value={**manifest, 'min_protocol': 2}):
+      res_floor_old = self.api_checkin(self.seat, self.key, connector_release={'tag': 'live-old', 'legatus_tree': OLD_TREE, 'protocol': 1})
+      self.assertEqual((res_floor_old['legatus_release']['drift'], res_floor_old['legatus_release']['seat_epoch'],
+                        res_floor_old['legatus_release']['eligible'], res_floor_old['legatus_release']['required']),
+                       ('floor', 1, True, True))
+      res_floor_unk = self.api_checkin(self.seat, self.key, connector_release={'tag': 'dev', 'legatus_tree': 'f' * 40, 'protocol': 1})
+      self.assertEqual((res_floor_unk['legatus_release']['drift'], res_floor_unk['legatus_release']['seat_epoch'],
+                        res_floor_unk['legatus_release']['eligible'], res_floor_unk['legatus_release']['required']),
+                       ('floor', None, False, True))
+    with mock.patch.object(billing, 'legatus_manifest', return_value={**manifest, 'required_capabilities': ['steer']}):
+      res_floor_cur = self.api_checkin(self.seat, self.key, connector_release={'tag': 'live-now', 'legatus_tree': target_tree, 'protocol': 1})
+      self.assertEqual((res_floor_cur['legatus_release']['drift'], res_floor_cur['legatus_release']['seat_epoch'],
+                        res_floor_cur['legatus_release']['eligible'], res_floor_cur['legatus_release']['required']),
+                       ('floor', manifest['legatus_epoch'], False, True))
+
+    # Unknown (local/newer) and unreported (no connector_release) remain ineligible.
+    res_unk = self.api_checkin(self.seat, self.key, connector_release={'tag': 'dev', 'legatus_tree': 'f' * 40, 'protocol': 1})
+    self.assertEqual((res_unk['legatus_release']['drift'], res_unk['legatus_release']['eligible']), ('unknown', False))
+    res_unrep = self.api_checkin(self.seat, self.key)
+    self.assertEqual((res_unrep['legatus_release']['drift'], res_unrep['legatus_release']['eligible']), ('unreported', False))
+
+    # Non-Legatus and MCP check-ins still report features.legatus_release == 1 and omit legatus_release.
+    res_other = self.checkin(self.plain, connector='custom')
+    self.assertEqual(res_other['features']['legatus_release'], 1)
+    self.assertNotIn('legatus_release', res_other)
+    mcp_seat = self.agent(self.o, f'mcpseat{self._n}', checkin=False)
+    res_mcp = self.checkin(mcp_seat, connector='mcp')
+    self.assertEqual(res_mcp['features']['legatus_release'], 1)
+    self.assertNotIn('legatus_release', res_mcp)
+
+    # Identical SQL trace count for Legatus vs non-Legatus check-in (zero extra queries).
+    leg_row = self.app.db.one('SELECT * FROM principals WHERE id=?', (self.plain.pid,))
+    def _trace_checkin(connector_name):
+      queries = []
+      self.app.db.conn.set_trace_callback(queries.append)
+      try:
+        self.app.checkin(leg_row, {'instance_id': f'inst-{self.plain.handle}', 'modes': ['queue'],
+                                   'connector': connector_name, 'capabilities': {}})
+      finally:
+        self.app.db.conn.set_trace_callback(None)
+      return queries
+    q_custom = _trace_checkin('custom')
+    q_legatus = _trace_checkin('legatus')
+    self.assertEqual(len(q_legatus), len(q_custom))
 
 
 if __name__ == '__main__':

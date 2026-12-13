@@ -1088,8 +1088,8 @@ class Loopback(Isolated, fixture.ServerCase):
         msg = self.send("one")
         payloads = []
         original = fixture.web.Ctx.body
-        def capture(ctx, *args):
-            data = original(ctx, *args)
+        def capture(ctx, *args, **kwargs):
+            data = original(ctx, *args, **kwargs)
             payloads.append(data)
             return data
         with patch.object(fixture.web.Ctx, "body", capture):
@@ -1143,6 +1143,395 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(self.answers(normal), [RESTARTED])
         self.assertEqual(self.prompt_count(), 3)
 
+    def test_memguest_defers_bootstrap_and_skips_mixed_and_legacy_turns(self):
+        self.definition["sessions"][0]["guest_policy"] = "read_only"
+        self.definition["providers"]["agy"]["enforces_read_permission"] = True
+        self.save_config()
+        owner = self.owner_client
+        pid = self.api(owner, "POST", "projects", {"name": "Shared task", "member_ids": [self.pid]})["project"]["id"]
+        task = self.api(owner, "POST", f"projects/{pid}/tasks", {
+            "title": "Guest request", "assignee_ids": [self.pid]})["task"]
+        code = self.api(owner, "POST", "admin/guests/invites", {
+            "label": "Memory guest", "task_ids": [task["id"]]})["code"]
+        guest = fixture.Client(self.base)
+        self.api(guest, "POST", "auth/guest/signup", {
+            "code": code, "username": "memory_guest", "password": fixture.PASSWORD})
+        chat = f"conversations/{task['conversation_id']}/messages"
+        self.api(owner, "POST", "memory", {"scope": "org", "body": "Org canary"})
+        self.api(owner, "POST", "memory", {"scope": "project", "project_id": pid, "body": "Project canary"})
+        self.api(owner, "POST", "skills", {
+            "scope": "org", "slug": "org-skill-canary", "title": "Org skill",
+            "when_to_use": "Org skill canary", "body": "Org skill secret body"})
+        self.api(owner, "POST", "skills", {
+            "scope": "project", "project_id": pid, "slug": "proj-skill-canary", "title": "Project skill",
+            "when_to_use": "Project skill canary", "body": "Project skill secret body"})
+        self.fake([{"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "OK"}}}])
+
+        def post(sender, body):
+            return self.api(sender, "POST", chat, {"body": f"@{self.h} {body}"})["message"]
+
+        async def verify():
+            worker = self.session()
+            await worker.connect()
+            client = worker.client
+            try:
+                with patch.object(client, "memory_delta", wraps=client.memory_delta) as fetch, \
+                     patch.object(client, "memory_snapshot", wraps=client.memory_snapshot) as snapshot, \
+                     patch.object(client, "memory_read_ack", wraps=client.memory_read_ack) as ack:
+                    question = post(guest, "first question")
+                    await worker.step(once=True)
+                    fetch.assert_not_called()
+                    ack.assert_not_called()
+                    replies = [m["body"] for m in self.api(guest, "GET", chat)["messages"]
+                               if (m.get("reply_to") or {}).get("id") == question["id"]]
+                    self.assertEqual(replies, ["OK"])
+                    saved = store.read_json(worker.state_path)
+                    self.assertEqual((saved["memory_known"], saved["memory_synced_revisions"],
+                                      saved["memory_known_skills"], saved["memory_synced_skill_revisions"]),
+                                     ({}, {}, {}, {}))
+                    self.send("private follow-up")
+                    await worker.step(once=True)
+                    fetch.assert_called_once_with({}, {})
+                    self.assertEqual(ack.call_count, 2)
+                    fetch.reset_mock()
+                    ack.reset_mock()
+
+                    # Normal coalescing separates sender kinds. Exercise a mixed
+                    # batch explicitly so an Owner anchor cannot override a Guest.
+                    self.api(owner, "POST", "memory", {"scope": "org", "body": "New canary"})
+                    self.api(owner, "POST", "skills", {
+                        "scope": "org", "slug": "new-skill-canary", "title": "New skill",
+                        "when_to_use": "New skill canary", "body": "Hidden skill body"})
+                    previous = worker._memory_synced_revisions
+                    previous_skills = worker._memory_synced_skill_revisions
+                    post(guest, "group question")
+                    post(owner, "owner anchor")
+                    items = client.claim(wait=0, limit=2)["items"]
+                    self.assertEqual([i["message"]["sender"]["kind"] for i in items], ["guest", "owner"])
+                    await worker.handle_claim_batch([(i["message"], i["lease_id"]) for i in items], once=True)
+                    self.assertGreater(worker._server_org_memory["revision"], previous["org"])
+                    self.assertEqual(worker._memory_synced_revisions, previous)
+                    self.assertEqual(worker._memory_synced_skill_revisions, previous_skills)
+                    worker.on_event({"kind": "session.compacted"})
+                    checkin = self.app.checkin
+
+                    def legacy(*args, **kwargs):
+                        result = checkin(*args, **kwargs)
+                        result["features"].pop("memory_delta", None)
+                        result["features"].pop("skills", None)
+                        result.pop("skill_sync", None)
+                        return result
+
+                    with patch.object(self.app, "checkin", legacy):
+                        post(guest, "after compact")
+                        await worker.step(once=True)
+                        self.assertFalse(worker._memory_delta_on)
+                        self.assertFalse(worker._skills_on)
+                    fetch.assert_not_called()
+                    snapshot.assert_not_called()
+                    ack.assert_not_called()
+                    self.assertEqual(worker._memory_synced_revisions, {})
+                    self.assertEqual(worker._memory_synced_skill_revisions, {})
+            finally:
+                await worker.disconnect()
+
+        asyncio.run(verify())
+        first, private, mixed, legacy = [
+            event["params"]["prompt"][0]["text"] for line in self.trace.read_text(encoding="utf-8").splitlines()
+            if (event := json.loads(line)).get("method") == "session/prompt"]
+        self.assertIn("Org canary", private)
+        self.assertIn("Project canary", private)
+        self.assertIn("Org skill canary", private)
+        self.assertIn("Project skill canary", private)
+        self.assertNotIn("secret body", private)
+        self.assertIn("group question", mixed)
+        self.assertIn("owner anchor", mixed)
+        for prompt in (first, mixed, legacy):
+            self.assertNotIn("canary", prompt)
+            self.assertNotIn("Begin team memory", prompt)
+
+    def test_memdelta_only_normal_deliveries_sync_member_notes_and_receipts(self):
+        owner, agent = self.owner_client, self.agent_client
+        pid = self.api(owner, "POST", "projects", {"name": "Memory sync", "member_ids": [self.pid]})["project"]["id"]
+        org = self.api(owner, "POST", "memory", {"scope": "org", "body": "Initial org note"})["entry"]
+        project = self.api(owner, "POST", "memory", {
+            "scope": "project", "project_id": pid, "body": "Initial member note"})["entry"]
+        org_skill = self.api(owner, "POST", "skills", {
+            "scope": "org", "slug": "org-playbook", "title": "Org playbook",
+            "when_to_use": "Org skill trigger", "body": "Org skill private body"})["skill"]
+        proj_skill = self.api(owner, "POST", "skills", {
+            "scope": "project", "project_id": pid, "slug": "proj-playbook", "title": "Member playbook",
+            "when_to_use": "Member skill trigger", "body": "Member skill private body"})["skill"]
+
+        async def verify():
+            worker = self.session()
+            await worker.connect()
+            try:
+                with patch.object(worker.client, "memory_delta", wraps=worker.client.memory_delta) as fetch, \
+                     patch.object(worker.client, "memory_read_ack", wraps=worker.client.memory_read_ack) as ack:
+                    async def heartbeat():
+                        return await worker.checkin(worker.presence(True, False))
+                    await heartbeat()
+                    fetch.assert_not_called()
+                    ack.assert_not_called()
+                    self.send("bootstrap")
+                    await worker.step(once=True)
+                    fetch.assert_called_once_with({}, {})
+                    saved = store.read_json(worker.state_path)
+                    known = saved["memory_known"]
+                    known_skills = saved["memory_known_skills"]
+                    self.assertEqual(known[str(project["id"])], 1)
+                    self.assertEqual(known_skills[str(proj_skill["id"])], 1)
+                    self.assertNotIn("Initial member note", json.dumps(saved))
+                    self.assertNotIn("private body", json.dumps(saved))
+                    vector = saved["memory_synced_revisions"]
+                    skill_vector = saved["memory_synced_skill_revisions"]
+                    self.assertEqual(ack.call_count, 2)
+                    ack.assert_any_call(vector["org"], skill_revision=skill_vector["org"])
+                    ack.assert_any_call(vector["projects"][str(pid)], scope="project", project_id=pid,
+                                        skill_revision=skill_vector["projects"][str(pid)])
+                    check = await heartbeat()
+                    for status_key in ("memory_sync", "skill_sync"):
+                        status = check[status_key]
+                        for scope in (status["org"], status["projects"][str(pid)]):
+                            self.assertEqual(scope["revision"], scope["read_revision"])
+                    self.send("unchanged")
+                    await worker.step(once=True)
+                    self.assertEqual((fetch.call_count, ack.call_count), (1, 2))
+                    self.api(owner, "PATCH", f"memory/{org['id']}", {"body": "Updated org note", "expected_version": 1})
+                    self.api(owner, "DELETE", f"memory/{project['id']}?expected_version=1")
+                    self.api(owner, "PATCH", f"skills/{org_skill['id']}", {
+                        "when_to_use": "Updated org skill trigger", "expected_version": 1})
+                    self.api(owner, "POST", f"skills/{proj_skill['id']}/archive", {"expected_version": 1})
+                    await heartbeat()
+                    self.assertEqual(fetch.call_count, 1)
+                    self.send("incremental")
+                    await worker.step(once=True)
+                    fetch.assert_called_with(known, known_skills)
+                    self.assertEqual((fetch.call_count, ack.call_count), (2, 4))
+                    saved_after = store.read_json(worker.state_path)
+                    latest = saved_after["memory_known"]
+                    self.assertNotIn(str(project["id"]), latest)
+                    self.assertEqual(latest[str(org["id"])], 2)
+                    latest_skills = saved_after["memory_known_skills"]
+                    self.assertNotIn(str(proj_skill["id"]), latest_skills)
+                    self.assertEqual(latest_skills[str(org_skill["id"])], 2)
+            finally:
+                await worker.disconnect()
+            # The same live session resumes without paying for a second snapshot.
+            worker = self.session()
+            await worker.connect()
+            try:
+                with patch.object(worker.client, "memory_delta", wraps=worker.client.memory_delta) as fetch:
+                    self.send("resumed")
+                    await worker.step(once=True)
+                    fetch.assert_not_called()
+                    for kind in ("session.compacted", "session.cleared"):
+                        worker.on_event({"kind": kind})
+                        saved = store.read_json(worker.state_path)
+                        self.assertEqual((saved["memory_known"], saved["memory_synced_revisions"],
+                                          saved["memory_known_skills"], saved["memory_synced_skill_revisions"]),
+                                         ({}, {}, {}, {}))
+                        self.send(kind)
+                        await worker.step(once=True)
+                        fetch.assert_called_once_with({}, {})
+                        fetch.reset_mock()
+            finally:
+                await worker.disconnect()
+        asyncio.run(verify())
+        first, warm, changed, resumed, compacted, cleared = [
+            event["params"]["prompt"][0]["text"] for line in self.trace.read_text(encoding="utf-8").splitlines()
+            if (event := json.loads(line)).get("method") == "session/prompt"]
+        self.assertLess(first.index("Lyra session identity:"), first.index("Initial org note"))
+        self.assertLess(first.index("Initial member note"), first.index("[Lyra message #"))
+        self.assertIn("Org skill trigger", first)
+        self.assertIn("Member skill trigger", first)
+        for text in (warm, resumed):
+            self.assertTrue(text.startswith("[Lyra message #"))
+        self.assertIn("Updated org note", changed)
+        self.assertIn("Updated org skill trigger", changed)
+        self.assertIn("## Removed", changed)
+        self.assertIn(f"- Removed S{proj_skill['id']}", changed)
+        self.assertNotIn("Initial member note", changed)
+        self.assertNotIn("Member skill trigger", changed)
+        for text in (first, warm, changed, resumed, compacted, cleared):
+            self.assertNotIn("private body", text)
+        for text in (compacted, cleared):
+            self.assertIn("Updated org note", text)
+            self.assertIn("Updated org skill trigger", text)
+            self.assertNotIn("## Removed", text)
+            self.assertNotIn(f"- Removed S{proj_skill['id']}", text)
+
+    def test_skillsync_downgrade_omits_skill_payload_and_clears_state(self):
+        owner = self.owner_client
+        self.api(owner, "POST", "memory", {"scope": "org", "body": "Downgrade org note"})
+        self.api(owner, "POST", "skills", {
+            "scope": "org", "slug": "downgrade-skill", "title": "Downgrade skill",
+            "when_to_use": "Downgrade trigger", "body": "Downgrade secret body"})
+
+        async def verify():
+            worker = self.session()
+            await worker.connect()
+            try:
+                with patch.object(worker.client, "memory_delta", wraps=worker.client.memory_delta) as fetch, \
+                     patch.object(worker.client, "memory_read_ack", wraps=worker.client.memory_read_ack) as ack:
+                    self.send("with-skills")
+                    await worker.step(once=True)
+                    fetch.assert_called_once_with({}, {})
+                    self.assertIn("skill_revision", ack.call_args.kwargs)
+                    self.assertTrue(worker._skills_on)
+                    self.assertTrue(worker._memory_known_skills)
+                    fetch.reset_mock()
+                    ack.reset_mock()
+
+                    orig_checkin = self.app.checkin
+
+                    def no_skills(*args, **kwargs):
+                        result = orig_checkin(*args, **kwargs)
+                        result["features"].pop("skills", None)
+                        result.pop("skill_sync", None)
+                        if isinstance(result.get("memory_sync"), dict):
+                            result["memory_sync"].pop("skills", None)
+                        return result
+
+                    with patch.object(self.app, "checkin", no_skills):
+                        await worker.checkin(worker.presence(True, False))
+                        self.assertFalse(worker._skills_on)
+                        self.assertIsNone(worker._server_skill_sync)
+                        self.assertEqual((worker._memory_known, worker._memory_synced_revisions,
+                                          worker._memory_known_skills, worker._memory_synced_skill_revisions),
+                                         ({}, {}, {}, {}))
+                        saved = store.read_json(worker.state_path)
+                        self.assertEqual((saved["memory_known_skills"], saved["memory_synced_skill_revisions"]), ({}, {}))
+                        self.send("downgraded")
+                        await worker.step(once=True)
+                        fetch.assert_called_once_with({})
+                        self.assertEqual(ack.call_count, 1)
+                        self.assertNotIn("skill_revision", ack.call_args.kwargs)
+                        fetch.reset_mock()
+                        ack.reset_mock()
+
+                    # When features.skills turns back on, skills re-sync incrementally atop preserved memory cursors.
+                    await worker.checkin(worker.presence(True, False))
+                    self.assertTrue(worker._skills_on)
+                    expected_known = dict(worker._memory_known)
+                    self.send("upgraded")
+                    await worker.step(once=True)
+                    fetch.assert_called_once_with(expected_known, {})
+                    self.assertIn("skill_revision", ack.call_args.kwargs)
+            finally:
+                await worker.disconnect()
+
+        asyncio.run(verify())
+
+    def test_skillcap_oversized_catalog_and_unicode_skill_writes(self):
+        owner = self.owner_client
+        unicode_pid = self.api(owner, "POST", "projects", {"name": "Unicode skill", "member_ids": [self.pid]})["project"]["id"]
+        now = 1797156000.0
+        owner_id = self.app.db.one("SELECT id FROM principals WHERE kind='owner' ORDER BY id LIMIT 1")[0]
+        with self.app.db.tx() as c:
+            for p_idx in range(82):
+                pid = c.execute(
+                    "INSERT INTO projects(slug,name,status,created_at,updated_at) VALUES (?,?,'active',?,?)",
+                    (f"cap-proj-{p_idx}", f"Cap Proj {p_idx}", now, now),
+                ).lastrowid
+                c.execute(
+                    "INSERT INTO project_members(project_id,principal_id,role,joined_at) VALUES (?,?,'member',?)",
+                    (pid, self.pid, now),
+                )
+                c.execute("INSERT INTO skill_revisions(bucket,revision) VALUES (?,25)", (f"p:{pid}",))
+                for s_idx in range(25):
+                    c.execute(
+                        "INSERT INTO skills(scope,scope_id,tier,slug,title,when_to_use,body,status,version,"
+                        "author_id,updated_by_id,created_at,updated_at) "
+                        "VALUES ('project',?,NULL,?,?,?,'Short body','active',1,?,?,?,?)",
+                        (pid, f"cap-{s_idx}", f"Cap {s_idx}", "At check", owner_id, owner_id, now, now),
+                    )
+        self.fake([{"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "OK"}}}])
+
+        async def verify():
+            worker = self.session()
+            await worker.connect()
+            try:
+                created = worker.client.skill_add(
+                    "project", "unicode-body", "Unicode Skill", "Unicode test",
+                    "\u6d4b" * 10000, project_id=unicode_pid,
+                )["skill"]
+                self.assertEqual(len(created["body"]), 10000)
+                edited = worker.client.skill_edit(
+                    created["id"], 1, body="\u7f16" * 10000,
+                )["skill"]
+                self.assertEqual((edited["version"], len(edited["body"])), (2, 10000))
+
+                with patch.object(worker.client, "memory_delta", wraps=worker.client.memory_delta) as fetch:
+                    self.send("bootstrap-2050")
+                    await worker.step(once=True)
+                    fetch.assert_called_once_with({}, {})
+                    saved = store.read_json(worker.state_path)
+                    self.assertEqual(saved["memory_known_skills"], {})
+                    self.assertEqual(len(saved["memory_synced_skill_revisions"]["projects"]), 83)
+
+                    self.send("warm-after-2050")
+                    await worker.step(once=True)
+                    self.assertEqual(fetch.call_count, 1)
+
+                    self.api(owner, "POST", "memory", {"scope": "org", "body": "Org note after 2050 skills"})
+                    await worker.checkin(worker.presence(True, False))
+                    self.send("after-note")
+                    await worker.step(once=True)
+                    self.assertEqual(fetch.call_count, 2)
+                    self.assertEqual(fetch.call_args.args[1], {})
+            finally:
+                await worker.disconnect()
+
+        asyncio.run(verify())
+        prompts = [
+            event["params"]["prompt"][0]["text"] for line in self.trace.read_text(encoding="utf-8").splitlines()
+            if (event := json.loads(line)).get("method") == "session/prompt"
+        ]
+        self.assertIn("Org note after 2050 skills", prompts[-1])
+
+    def test_memreplace_new_provider_during_fetch_bootstraps_before_dispatch(self):
+        self.fake([{"update": {"sessionUpdate": "agent_message_chunk",
+                               "content": {"type": "text", "text": "hello world"}}}],
+                  agentCapabilities={"loadSession": False})
+        note = self.api(self.owner_client, "POST", "memory", {"scope": "org", "body": "Replacement note"})["entry"]
+
+        async def verify():
+            worker = self.session()
+            await worker.connect()
+            try:
+                self.send("initial")
+                await worker.step(once=True)
+                known = worker._memory_known
+                self.assertIn(str(note["id"]), known)
+                self.api(self.owner_client, "POST", "memory", {"scope": "org", "body": "Second note"})
+                await worker.checkin(worker.presence(True, False))
+                prepare = worker._prepare_memory
+                calls = []
+
+                async def replace_once():
+                    calls.append(worker._memory_known)
+                    result = await prepare()
+                    if len(calls) == 1:
+                        await worker.adapter.close()
+                    return result
+
+                self.send("after replacement")
+                with patch.object(worker, "_prepare_memory", side_effect=replace_once):
+                    await asyncio.wait_for(worker.step(once=True), 20)
+                self.assertEqual(calls, [known, {}])
+                self.assertEqual(len(worker._memory_known), len(known) + 1)
+            finally:
+                await worker.disconnect()
+
+        asyncio.run(verify())
+        first, second = [event["params"]["prompt"][0]["text"] for line in self.trace.read_text(encoding="utf-8").splitlines()
+                         if (event := json.loads(line)).get("method") == "session/prompt"]
+        self.assertNotIn("Second note", first)
+        self.assertIn("Replacement note", second)
+        self.assertIn("Second note", second)
+
     def test_prompt_identity_once_per_session_and_guest_envelope(self):
         first = self.send("first message")
         async def verify():
@@ -1194,6 +1583,7 @@ class Loopback(Isolated, fixture.ServerCase):
         prompts = [event["params"]["prompt"][0]["text"] for line in self.trace.read_text().splitlines()
                    if (event := json.loads(line)).get("method") == "session/prompt"]
         self.assertEqual(["Lyra session identity:" in text for text in prompts], [True, False, False, True])
+        self.assertEqual(["# Team memory (" in text for text in prompts], [True, False, False, True])
         bodies = [p.split("--- Message body ---\n", 1)[1] for p in prompts]
         intro, header = prompts[0].split("[Lyra message #", 1)
         self.assertIn(f"@{self.h}, principal_id={self.pid}, role=", intro)
@@ -2244,8 +2634,8 @@ class Loopback(Isolated, fixture.ServerCase):
                            {"update": {"sessionUpdate":"agent_message_chunk",
                                        "content":{"type":"text","text":"Finished."}}}])
                 packets = []
-                def capture(ctx, *args):
-                    data = original_body(ctx, *args)
+                def capture(ctx, *args, **kwargs):
+                    data = original_body(ctx, *args, **kwargs)
                     if data.get("phase") == "working" and data.get("bullets"):
                         packets.append(data)
                     return data
@@ -2274,8 +2664,8 @@ class Loopback(Isolated, fixture.ServerCase):
         packets = []
         original_body = fixture.web.Ctx.body
 
-        def capture(ctx, *args):
-            body = original_body(ctx, *args)
+        def capture(ctx, *args, **kwargs):
+            body = original_body(ctx, *args, **kwargs)
             if body.get("phase") in ("working", "done"):
                 packets.append(body)
             return body
@@ -2387,8 +2777,8 @@ class Loopback(Isolated, fixture.ServerCase):
                    chunk("agent_message_chunk", "All clear.")])
         payloads = []
         original = fixture.web.Ctx.body
-        def capture(ctx, *args):
-            data = original(ctx, *args)
+        def capture(ctx, *args, **kwargs):
+            data = original(ctx, *args, **kwargs)
             payloads.append(data)
             return data
         with patch.object(fixture.web.Ctx, "body", capture):
@@ -2588,8 +2978,8 @@ class Loopback(Isolated, fixture.ServerCase):
                    {"stderr": sensitive}])
         payloads = []
         original = fixture.web.Ctx.body
-        def capture(ctx, *args):
-            data = original(ctx, *args)
+        def capture(ctx, *args, **kwargs):
+            data = original(ctx, *args, **kwargs)
             payloads.append(data)
             return data
         with patch.dict(os.environ, {"USER": "SYNTHETIC-LOGIN", "LOGNAME": "imaginary-host"}), \
@@ -3514,6 +3904,9 @@ class Loopback(Isolated, fixture.ServerCase):
     def test_legacy_introduction_upgrades_once_on_load(self):
         self.check_introduction_upgrade({})
 
+    def test_v6_introduction_upgrades_once_on_load(self):
+        self.check_introduction_upgrade({"introduction_version": 6})
+
     def test_v3_introduction_upgrades_once_on_load(self):
         self.check_introduction_upgrade({"introduction_version": 3})
 
@@ -3544,6 +3937,11 @@ class Loopback(Isolated, fixture.ServerCase):
                     "`<no-reply>`; Legatus will react 👍 instead of replying. Never use it for a question, a request or a decision.")
         self.assertEqual([guidance in prompt for prompt in prompts], [True, False])
         self.assertEqual(["Never run join, link or stream." in prompt for prompt in prompts], [True, False])
+        self.assertEqual(
+            ["For skills listed in the catalog (`get_skill` / `list_skills`), use `skill get` and `skill list` via Lyra CLI."
+             in prompt for prompt in prompts],
+            [True, False],
+        )
         self.assertTrue(all(f" | tag={tag}]" in prompt for prompt in prompts))
 
     def test_claimed_message_can_be_interrupted_before_ack(self):
@@ -4247,8 +4645,8 @@ class Loopback(Isolated, fixture.ServerCase):
         progress = []
         original = fixture.web.Ctx.body
 
-        def spy(ctx, *args):
-            payload = original(ctx, *args)
+        def spy(ctx, *args, **kwargs):
+            payload = original(ctx, *args, **kwargs)
             if ctx.h.path.endswith("/progress") and payload.get("phase") == "working":
                 progress.append(payload)
             return payload

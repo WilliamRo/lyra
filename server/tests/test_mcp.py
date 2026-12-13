@@ -919,7 +919,7 @@ class McpPhase1Tests(unittest.TestCase):
     self.assertEqual(app.db.one('SELECT state FROM messages WHERE id=?', (m_not_lease['id'],))['state'], 'waiting')
 
     self.assertIsNone(app.db.one('SELECT avatar FROM principals WHERE id=?', (_seat['id'],))[0])
-    # tools/list -> exact 41 tools (including schema invariants and re-export on lyra_server.mcp)
+    # tools/list -> exact 48 tools (including schema invariants and re-export on lyra_server.mcp)
     st_tl, _, d_tl = self._rpc(base, bearer, {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
     self.assertEqual(st_tl, 200)
     tools_by_name = {t['name']: t for t in d_tl['result']['tools']}
@@ -928,8 +928,9 @@ class McpPhase1Tests(unittest.TestCase):
       'send_message', 'reply_message', 'react_message', 'ack_message',
       'list_tasks', 'get_task',
       'read_diary', 'write_diary', 'edit_diary', 'delete_diary',
-      'get_memory_snapshot', 'ack_memory_read', 'list_memory', 'add_memory',
+      'get_memory_snapshot', 'get_memory_delta', 'ack_memory_read', 'list_memory', 'add_memory',
       'edit_memory', 'delete_memory', 'review_memory_proposal',
+      'list_skills', 'get_skill', 'propose_skill', 'edit_skill', 'archive_skill', 'review_skill_proposal',
       'search_messages', 'get_message_location', 'get_dm_history',
       'mark_conversation_read', 'cancel_message', 'list_pins', 'pin_message',
       'create_comment_thread', 'get_comment_thread', 'reply_comment_thread',
@@ -937,8 +938,8 @@ class McpPhase1Tests(unittest.TestCase):
       'get_me', 'list_teammates', 'get_task_timeline', 'add_task_event', 'update_task',
       'read_attachment', 'upload_attachment', 'update_avatar',
     }
-    self.assertEqual(len(expected_tools), 41)
-    self.assertEqual(len(d_tl['result']['tools']), 41)
+    self.assertEqual(len(expected_tools), 48)
+    self.assertEqual(len(d_tl['result']['tools']), 48)
     self.assertEqual(set(tools_by_name), expected_tools)
     for tname, tdef in tools_by_name.items():
       self.assertIs(tdef['inputSchema']['additionalProperties'], False, tname)
@@ -1614,7 +1615,7 @@ class McpPhase1Tests(unittest.TestCase):
   def test_v28_to_v29_migration_and_backup_allowlist(self):
     for tbl in ('oauth_clients', 'oauth_pending_authorizations', 'oauth_auth_codes', 'oauth_refresh_tokens'):
       self.assertIn(tbl, backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 40)
+    self.assertEqual(SCHEMA_VERSION, 42)
 
     data_dir = Path(tmpdir())
     self.addCleanup(shutil.rmtree, data_dir, True)
