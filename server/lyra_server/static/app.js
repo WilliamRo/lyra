@@ -289,6 +289,32 @@ async function ensureTaskLoad() {
   await ensureMembers();
 }
 
+let fedHostPromise = null;
+const fedHost = {
+  api, toast, setTab, renderTabs, setGuestsTab,
+  getLocalHandles: () => (S.board?.agents || []).map((a) => a.handle).filter(Boolean),
+  enterRemoteThread: () => {
+    if (S.conv) {
+      leaveConv(true);
+      S.conv = S.view.selectedConvId = S.view.pendingAgentId = S.view.pendingHumanId = null;
+      renderConvList();
+    }
+    S.view.mobileChatView = 'thread'; saveView(); renderTabs();
+  },
+  exitRemoteThread: () => {
+    if (S.view.mobileChatView === 'thread' && !S.conv) {
+      S.view.mobileChatView = 'list'; saveView(); renderTabs();
+    }
+  },
+};
+function ensureFederation() {
+  if (isGuest()) return Promise.resolve(null);
+  if (window.LyraFederation) { window.LyraFederation.init(fedHost); return Promise.resolve(window.LyraFederation); }
+  return fedHostPromise || (fedHostPromise = (MOD.lazy ? MOD.lazy.load('federation') : Promise.resolve())
+    .then(() => { window.LyraFederation?.init?.(fedHost); return window.LyraFederation || null; })
+    .finally(() => { fedHostPromise = null; }));
+}
+
 let orgMemoryOpenSeq = 0;
 async function lazyOpenOrgMemory(id) {
   const seq = ++orgMemoryOpenSeq;
@@ -1099,7 +1125,12 @@ function resetTaskDialog() {
   _zapText(['tf-project', 'tf-error']);
 }
 
-let previousPrincipal = null, signingOut = null;
+let previousPrincipal = null, signingOut = null, bootedSignedOut = false;
+function reloadForOwnerCsp(guestsTab) {
+  if (guestsTab) { S.view.activeTab = 'guests'; saveView(); }
+  history.replaceState({ lyraSigninReload: true, lyraGuestsTab: guestsTab || null, previousState: history.state }, '');
+  location.reload();
+}
 function showLogin(ended = false) {
   const guest = isGuest();
   const guestAccessEnded = guest && ended && signingOut !== S.session;
@@ -1108,6 +1139,7 @@ function showLogin(ended = false) {
   if (guest) history.replaceState(null, '', '/guest');
   workInspector?.reset?.();
   window.LyraImgPop?.reset?.();
+  window.LyraFederation?.onSignOut?.();
   for (const d of document.querySelectorAll('dialog[open]')) d.close();
   closeWorkPop();
   document.querySelectorAll('select').forEach((sel) => sel.dispatchEvent(new Event('lyra-select-dismiss', { bubbles: true })));
@@ -1133,6 +1165,7 @@ function showLogin(ended = false) {
   _zapVal(['compose-body', 'compose-files', 'qs-input', 'members-filter', 'av-name', 'av-file']);
   setComposeError('');
   _zapText(['compose-fit', 'compose-route', 'compose-image-note'], true);
+  if (typeof setGuestsTab === 'function') setGuestsTab('mine', { openPanel: false });
   if ($('compose-route')) { delete $('compose-route').dataset.tip; delete $('compose-route').dataset.route; }
   // Drafts and view state stay in localStorage (namespaced per account), so the same account restores cleanly.
   // The ended session's work stops: no resync retries, no requests still in flight.
@@ -1305,6 +1338,7 @@ async function boot(fromSignin = false) {
     }
   } catch (e) {
     if (seq !== loginAttempt) return;
+    if (!fromSignin && e.status === 401 && !S.me) bootedSignedOut = true;
     showLogin();
     if (fromSignin) showSigninError(e);
     return;
@@ -1314,7 +1348,10 @@ async function boot(fromSignin = false) {
   try {
     await refreshAll(true, snapshot);
     if (seq !== loginAttempt) return;
-    if (currentTab() === 'guests') openGuestAdmin();
+    const openOrgs = reloadGuestsTab === 'orgs';
+    reloadGuestsTab = null;
+    if (openOrgs && !isGuest() && currentTab() !== 'guests') setTab('guests');
+    else if (currentTab() === 'guests') openGuestAdmin();
     scheduleIdlePrefetch();
   } catch (e) {
     if (seq !== loginAttempt || e.status === 401) return;
@@ -1507,8 +1544,48 @@ function viewCtx() {
 }
 
 let guestAdminSeq = 0;
+let activeGuestsTab = 'mine';
+function setGuestsTab(tab, { focus = false, openPanel = true } = {}) {
+  const next = tab === 'orgs' ? 'orgs' : 'mine';
+  activeGuestsTab = next;
+  document.querySelectorAll('.guests-nav-tab').forEach((b) => {
+    const on = b.dataset.guestsTab === next;
+    b.setAttribute('aria-selected', String(on));
+    b.tabIndex = on ? 0 : -1;
+  });
+  if ($('guest-admin-content')) $('guest-admin-content').hidden = next !== 'mine';
+  if ($('guest-joined-orgs')) $('guest-joined-orgs').hidden = next !== 'orgs';
+  if (next !== 'mine') window.LyraGuestAdmin?.clearReveal?.();
+  if (focus) document.querySelector(`.guests-nav-tab[data-guests-tab="${next}"]`)?.focus();
+  if (openPanel && currentTab() === 'guests' && !isGuest()) {
+    if (next === 'mine') openGuestAdmin();
+    else openJoinedOrgs();
+  }
+}
+
+document.querySelectorAll('.guests-nav-tab').forEach((b) =>
+  b.addEventListener('click', () => setGuestsTab(b.dataset.guestsTab)));
+$('guests-nav')?.addEventListener('keydown', (ev) => {
+  const act = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1, Home: 'mine', End: 'orgs' }[ev.key];
+  if (!act) return;
+  ev.preventDefault();
+  setGuestsTab(typeof act === 'string' ? act : (activeGuestsTab === 'mine' ? 'orgs' : 'mine'), { focus: true });
+});
+
+function openJoinedOrgs() {
+  const host = $('guest-joined-orgs');
+  if (!host || isGuest()) return;
+  if (bootedSignedOut) return reloadForOwnerCsp('orgs');
+  if (!window.LyraFederation) host.replaceChildren(h('p', { class: 'muted', text: 'Loading\u2026' }));
+  ensureFederation().then((f) => {
+    if (!isGuest() && currentTab() === 'guests' && activeGuestsTab === 'orgs') f?.renderJoinedOrgs?.(host);
+  }, (err) => renderLazyError(host, () => openJoinedOrgs(), err));
+}
+
 async function openGuestAdmin() {
   if (isGuest()) return;
+  setGuestsTab(activeGuestsTab, { openPanel: false });
+  if (activeGuestsTab === 'orgs') { openJoinedOrgs(); return; }
   const seq = ++guestAdminSeq;
   const openNow = () => window.LyraGuestAdmin.open(api, S.board?.projects || [], null, {
     onMessage: (g) => {
@@ -1630,14 +1707,13 @@ function renderTabs() {
   });
   syncChatsTabPopup();
   document.querySelectorAll('.pane').forEach((p) => p.classList.toggle('active', p.dataset.pane === tab));
-  chatsGrid.dataset.view = S.view.mobileChatView === 'thread' && S.conv ? 'thread' : 'list';
+  chatsGrid.dataset.view = S.view.mobileChatView === 'thread' && (S.conv || window.LyraFederation?.hasActiveThread?.()) ? 'thread' : 'list';
   if (tab === 'chats' && chatsGrid.dataset.view === 'thread' && !mqWide.matches && matchMedia('(any-pointer: coarse)').matches) {
     MOD.lazy?.load('chat-swipe').then(() => window.LyraChatSwipe.install()).catch(() => {});
   }
   applySidebar();
   $('projects').dataset.view = S.view.projectView === 'detail' && activeProject() ? 'detail' : 'list';
   if (tab === 'senate') {
-    if (!S.servers.loaded && !S.servers.loading) loadServers().catch(() => {});
     loadStorageSnapshot();
     if (S.board) renderSenate(true);
   }
@@ -1932,6 +2008,11 @@ function commitBoard(board, seq, questionSeq, dismissedBeforeRead) {
   if (permChanged && S.conv) {
     renderRoute();
     if (S.mention.open || document.activeElement === $('compose-body')) updateMention();
+  }
+  if (!isGuest() && board.has_saved_orgs) {
+    if (bootedSignedOut) { reloadForOwnerCsp(); return false; }
+    if (window.LyraFederation) window.LyraFederation.onBoardSync?.();
+    else requestAnimationFrame(() => setTimeout(() => { if (!isGuest() && S.board?.has_saved_orgs) ensureFederation().catch(() => {}); }, 0));
   }
   if (S.lastEventId == null && board.last_event_id != null) S.lastEventId = String(board.last_event_id);
   pruneChatTabs();
@@ -2384,7 +2465,7 @@ async function refreshAll(initial, snapshot = null) {
   // timeline too (only its list is redrawn; the draft, kind, focus and caret stay).
   if (!initial && TH.taskId != null && $('task-history-dialog').open) await loadTaskHistory(true);
   if (!initial && !isGuest()) {
-    if (S.servers.loaded || currentTab() === 'senate') loadServers();
+    if (S.servers.loaded) loadServers();
     if (currentTab() === 'guests' && window.LyraGuestAdmin) window.LyraGuestAdmin.refresh();
     if (typeof refreshDrawerGuests === 'function') refreshDrawerGuests();
   }
@@ -7171,6 +7252,7 @@ function syncActiveProjectPage(projectId) {
 }
 
 function openProjectTab(p) {
+  window.LyraFederation?.setProjectScope?.('mine');
   if (!p) { setTab('projects'); return; }
   S.view.activeProjectId = p.id;
   S.view.projectView = 'detail';
@@ -7276,21 +7358,7 @@ function renderConvList(pagerFocus) {
     group: g.groupPages > 1 ? pager(g.groupPage, g.groupPages, 'Project and task chat pages', (p) => { S.groupPage = p; renderConvList(); }) : null,
     team: g.pages > 1 ? pager(g.page, g.pages, 'DM Between Agents pages', (p) => { S.teamPage = p; renderConvList(); }) : null,
   };
-  const groupRowsFor = () => {
-    const rows = [].concat(...g.groupNodes.map(projectBranch));
-    if (g.elsewhere && g.groupPage >= g.groupPages) {
-      // One quiet row at the end of the group, aligned with the chat rows: it opens Projects, where the
-      // chats of paused or finished work live. The full sentence is its accessible name and tooltip.
-      const what = `${g.elsewhere} chat${g.elsewhere === 1 ? '' : 's'} of paused or finished work`;
-      rows.push(h('button', { type: 'button', class: 'conv-elsewhere', 'data-tip': `${what}. Open Projects`,
-        'aria-label': `${what}. Open Projects`, onclick: () => openProjectTab(null) },
-        h('span', { class: 'conv-elsewhere-icon', 'aria-hidden': 'true' }, icon('archive', 16)),
-        h('span', { class: 'conv-elsewhere-label', text: 'Paused or finished work' }),
-        h('span', { class: 'conv-elsewhere-n tnum', 'aria-hidden': 'true', text: String(g.elsewhere) }),
-        h('span', { class: 'conv-elsewhere-go', 'aria-hidden': 'true' }, icon('chevron', 12))));
-    }
-    return rows;
-  };
+  const groupRowsFor = () => [].concat(...g.groupNodes.map(projectBranch));
   const appendGroupSection = (id, title, { collapsible = true } = {}) => {
     const collapsed = collapsible && S.view.collapsedConvGroups.includes(id);
     const bodyId = 'conv-group-' + id;
@@ -7306,24 +7374,13 @@ function renderConvList(pagerFocus) {
     const rows = id === 'group' ? groupRowsFor()
       : id === 'pinned' ? [].concat(...lists.pinned.map((c) => g.pinnedTasks[c.id] ? projectBranch(g.pinnedTasks[c.id]) : [convRow(c)]))
       : lists[id].map((c) => convRow(c));
-    const nArch = archCount(id);
-    if (!collapsed && nArch > 0 && onLastPage[id]) {
-      const loadingArch = !!(S.convArchive && S.convArchive.loadingGroups.has(id));
-      const label = loadingArch ? 'Loading older chats…' : `Load ${nArch} older ${nArch === 1 ? 'chat' : 'chats'}`;
-      rows.push(h('button', { type: 'button', class: 'conv-elsewhere conv-load-archived',
-        'data-archive-group': id, disabled: loadingArch, 'aria-label': label,
-        onclick: () => loadArchivedGroup(id) },
-        h('span', { class: 'conv-elsewhere-icon', 'aria-hidden': 'true' }, icon('archive', 16)),
-        h('span', { class: 'conv-elsewhere-label', text: label }),
-        h('span', { class: 'conv-elsewhere-n tnum', 'aria-hidden': 'true', text: String(nArch) })));
-    }
     const body = h('div', { class: 'conv-group-body', id: bodyId, role: 'group', 'aria-label': title, hidden: collapsed }, rows);
     root.append(h('section', { class: 'conv-group', 'data-group': id }, head, body));
   };
 
   if (isGuest()) {
     if (totals.dm) appendGroupSection('dm', 'Direct');
-    if (totals.group || g.elsewhere) appendGroupSection('group', 'Project & task chats');
+    if (totals.group) appendGroupSection('group', 'Project & task chats');
   } else {
     if (totals.pinned) appendGroupSection('pinned', 'Pinned');
     if (S.convs.length || (S.convArchive && S.convArchive.archived_count > 0)) {
@@ -7361,7 +7418,7 @@ function renderConvList(pagerFocus) {
           root.append(h('p', { class: 'conv-empty', text: 'No direct messages yet.' }));
         }
       } else {
-        if (totals.group || g.elsewhere) appendGroupSection('group', 'Project & task chats', { collapsible: false });
+        if (totals.group) appendGroupSection('group', 'Project & task chats', { collapsible: false });
         else root.append(h('p', { class: 'conv-empty', text: 'No active project chats.' }));
       }
     }
@@ -7844,6 +7901,7 @@ function applyReadCursor(c, through) {
 }
 
 function maybeMarkRead() {
+  if (!isGuest()) window.LyraFederation?.onChatsVisible?.();
   if (isGuest() && performance.now() - guestReadGesture > 2000) return;
   const c = S.conv && S.conv.id != null ? S.convs.find((x) => x.id === S.conv.id) : null;
   if (!c || !threadReadable()) return;
@@ -7934,7 +7992,7 @@ function cancelComposerFocus() {
   }
 }
 
-function leaveConv() {
+function leaveConv(keepRemote = false) {
   cancelComposerFocus();
   closeRefChoiceMenu(false);
   closeTaskPriorityMenu(false);
@@ -7957,6 +8015,7 @@ function leaveConv() {
   $('new-pill').hidden = true;
   $('latest-pill').hidden = true;
   closeThreadSearch(false, true);
+  if (!keepRemote) window.LyraFederation?.closeRemoteThread?.();
 }
 
 // opts.around: open the conversation on a window centred on that message (a jump), not the newest 25.
@@ -12018,7 +12077,7 @@ function countBar(counts) {
 let projMemoryLoading = false;
 function lazyProjectMemorySection(p) {
   if (typeof projectMemorySection === 'function' && window.LyraMemoryNotebook) return projectMemorySection(p);
-  const ph = h('section', { class: 'memory-section', 'data-project-id': String(p.id) },
+  const ph = h('section', { class: 'proj-memory memory-section', 'data-project-id': String(p.id) },
     h('p', { class: 'muted', text: 'Loading project memory\u2026' }));
   if (!projMemoryLoading) {
     projMemoryLoading = true;
@@ -12194,6 +12253,7 @@ function renderProjects(passive = false) {
   if (passive && root.firstElementChild && paneRenderKeys.get(root) === pageKey()) {
     if (typeof syncProjectMemory === 'function') syncProjectMemory();
     syncOpenHistory();
+    window.LyraFederation?.syncProjectsScope?.();
     return;
   }
   const mark = projectsFocusMark(root);
@@ -12302,6 +12362,7 @@ function renderProjects(passive = false) {
   projectsFocusRestore(root, mark);
   paneRenderKeys.set(root, pageKey());
   syncOpenHistory();
+  window.LyraFederation?.syncProjectsScope?.();
 }
 
 function guestTaskNote(p) {
@@ -13146,68 +13207,19 @@ document.addEventListener('submit', (ev) => {
   if (!MOD.senate && LAZY_SENATE_FORMS.has(ev.target?.id)) { ev.preventDefault(); ensureSenate().catch(() => {}); }
 }, true);
 
-// --- Senate tabs: Governance and Servers (Servers hides when GET /servers answers 403) -----------
+function serversAvailable() { return false; }
 
-// The Servers tab appears only once /servers has answered (a 403 never flashes it on screen).
-function serversAvailable() { return S.servers.loaded && !S.servers.forbidden; }
+function senateTab() { return 'governance'; }
 
-function senateTab() { return serversAvailable() ? (S.view.senateTab || 'governance') : 'governance'; }
-
-// Board refreshes repaint the tabs only; the Servers view rebuilds when it opens or its data
-// changes (force), so presence traffic never moves focus out of the node list.
-function renderSenateTabs(force) {
-  const tab = senateTab();
-  const wasHidden = $('senate-servers').hidden;
-  $('senate-tab-servers').hidden = !serversAvailable();
-  document.querySelectorAll('.senate-tab').forEach((b) => {
-    const on = b.dataset.senateTab === tab;
-    b.setAttribute('aria-selected', String(on));
-    b.tabIndex = on ? 0 : -1;
-  });
-  $('senate-governance').hidden = tab !== 'governance';
-  $('senate-servers').hidden = tab !== 'servers';
-  if (tab !== 'servers' || !(wasHidden || force)) return;
-  if (window.renderServers) renderServers();
-  else ensureSenate().then(() => { if (senateTab() === 'servers') renderServers(); }, () => {});
+function renderSenateTabs() {
+  $('senate-governance').hidden = false;
+  $('senate-servers').hidden = true;
 }
 
-function openSenateSubtab(subtab) {
-  if (isGuest()) return;
-  S.view.activeTab = 'senate';
-  S.view.senateTab = subtab;
-  saveView();
-  renderTabs();
-  renderSenateTabs();
-  trackRecentView();
-  if (subtab === 'servers' && !S.servers.loaded) loadServers().catch(() => {});
-}
-
-function setSenateTab(tab, focus) {
-  S.view.senateTab = tab;
-  saveView();
-  renderSenateTabs();
-  loadStorageSnapshot();
-  if (tab !== 'servers' && currentTab() === 'senate' && S.board) renderSenate(true);
-  trackRecentView();
-  if (tab === 'servers' && !S.servers.loaded) loadServers().catch(() => {});
-  if (focus) document.querySelector(`.senate-tab[data-senate-tab="${tab}"]`).focus();
-}
-
-document.querySelectorAll('.senate-tab').forEach((b) => b.addEventListener('click', () => setSenateTab(b.dataset.senateTab)));
+function setSenateTab() { if (isGuest()) return; S.view.senateTab = 'governance'; setTab('senate'); }
+const openSenateSubtab = setSenateTab;
 
 const mqReduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-document.querySelector('.senate-tabs').addEventListener('keydown', (ev) => {
-  const tabs = Array.from(document.querySelectorAll('.senate-tab:not([hidden])'));
-  const at = tabs.findIndex((t) => t.dataset.senateTab === senateTab());
-  const keys = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
-  let next = null;
-  if (keys[ev.key]) next = tabs[(at + keys[ev.key] + tabs.length) % tabs.length];
-  else if (ev.key === 'Home') next = tabs[0];
-  else if (ev.key === 'End') next = tabs[tabs.length - 1];
-  if (!next) return;
-  ev.preventDefault();
-  setSenateTab(next.dataset.senateTab, true);
-});
 
 
 function boardConsuls() {
@@ -13636,8 +13648,7 @@ function openRosterAgent(agentId) {
 }
 
 function openSectionFromQuick(section) {
-  if (section === 'senate') { openSenateSubtab('governance'); return; }
-  if (section === 'servers') { openSenateSubtab('servers'); return; }
+  if (section === 'senate' || section === 'servers') { openSenateSubtab('governance'); return; }
   if (section === 'chats') {
     S.view.activeTab = 'chats';
     S.view.mobileChatView = 'list';
@@ -13691,7 +13702,7 @@ function currentView() {
     return { type: 'section', id: 'agents' };
   }
   if (tab === 'senate') {
-    return { type: 'section', id: S.view.senateTab === 'servers' && !isGuest() && !S.servers.forbidden ? 'servers' : 'senate' };
+    return { type: 'section', id: 'senate' };
   }
   return { type: 'section', id: tab };
 }
@@ -14378,9 +14389,6 @@ function quickItems() {
   if (!isGuest()) sections.push(['senate','Senate'], ['guests','Guests'], ['agents','Agents']);
   sections.forEach(([k, label]) =>
     items.push({ key: 'section:' + k, kind: 'Section', label, sub: '', run: () => openSectionFromQuick(k) }));
-  if (!isGuest() && serversAvailable()) {
-    items.push({ key: 'section:servers', kind: 'Section', label: 'Servers', sub: 'Senate', run: () => openSectionFromQuick('servers') });
-  }
   return items;
 }
 
@@ -14410,9 +14418,7 @@ function quickRecentItems(all) {
   const entries = recentViews.list({
     excludeKey: activeKey,
     keep: (entry) => {
-      if (entry.type === 'section' && entry.id === 'servers') {
-        return !isGuest() && !(S.servers.loaded && S.servers.forbidden);
-      }
+      if (entry.type === 'section' && entry.id === 'servers') return false;
       return resolveRecentItem(entry, byKey) != null;
     },
   });
@@ -15209,5 +15215,7 @@ if (typeof document !== 'undefined') {
 }
 // Only the reload following an account switch is completing an interactive sign-in.
 const signinReload = history.state?.lyraSigninReload === true;
+let reloadGuestsTab = signinReload ? history.state?.lyraGuestsTab : null;
 if (signinReload) history.replaceState(history.state.previousState, '');
+if (reloadGuestsTab) activeGuestsTab = reloadGuestsTab;
 boot(signinReload);

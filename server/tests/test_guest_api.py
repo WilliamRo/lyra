@@ -421,6 +421,8 @@ class GuestApiTests(ServerCase):
     with self.app.db.lock:
       self.app.db.conn.backup(db)
     db.close()
+    self.assertEqual(load_script('downgrade_v44').main(
+      [str(path), '--export', str(path.with_suffix('.v44.json')), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v43').main(
       [str(path), '--export', str(path.with_suffix('.v43.json')), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v42').main(
@@ -457,13 +459,15 @@ class GuestApiTests(ServerCase):
     for _ in range(2):
       db = Database(path)
       try:
-        self.assertEqual(db._version(), 43)
+        self.assertEqual(db._version(), 44)
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
         self.assertEqual(db.one("SELECT count(*) FROM messages WHERE source!='human'")[0], 0)
         self.assertEqual(tuple(db.one('SELECT enabled,ceiling,token_hash FROM guest_tokens WHERE principal_id=?',
                                       (self.g.pid,))), (0, 'read_only', None))
       finally:
         db.close()
+    self.assertEqual(load_script('downgrade_v44').main(
+      [str(path), '--export', str(path.with_suffix('.repeat-v44.json')), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v43').main(
       [str(path), '--export', str(path.with_suffix('.repeat-v43.json')), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v42').main(

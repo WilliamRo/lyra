@@ -15,6 +15,7 @@ from .ci import CiMixin
 from .db import Database, loads
 from .events import ApiError, EventLog
 from .favorites import FavoritesMixin
+from .federation import FederationMixin
 from .guests import GuestsMixin
 from .mcp import McpMixin
 from .mcp_events import McpEventsMixin
@@ -36,7 +37,7 @@ from .work_inspector import WorkInspectorMixin
 log = logging.getLogger('lyra')
 
 
-class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, QuestionsMixin, MemoryMixin, SkillsMixin, DiaryMixin, AccountsMixin, GuestsMixin,
+class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, FederationMixin, QuestionsMixin, MemoryMixin, SkillsMixin, DiaryMixin, AccountsMixin, GuestsMixin,
            RegistryMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, CiMixin, BillingMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
@@ -53,6 +54,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Questions
     self._init_questions()
     self._init_mcp()
     self._init_mcp_events()
+    self._init_federation()
     self._init_watchdog()
     self._sync_servers_file()
     self._started_at = self.now()
@@ -293,6 +295,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Questions
       needs_you = self.policy_needs_you(owner) if owner else []
       comment_needs = self.owner_comment_needs(self.db.conn, owner['id']) if owner else []
       roster_order = self.roster_order_view(self.db.conn)
+      has_saved_orgs = self.has_saved_orgs(self.db.conn)
       last_event_id = self.events.latest_id()
     hosts = self._hosts_view(agents, aliases)
     return {
@@ -308,6 +311,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Questions
       'pools': pools,
       'comment_needs': comment_needs, 'needs_you': needs_you,
       'roster_order': roster_order,
+      'has_saved_orgs': has_saved_orgs,
       'server_storage': self.storage_view() if include_storage else None,
       'settings': {'question_legacy_cutoff_id': self.settings.question_legacy_cutoff_id,
                    'max_attachment_bytes': self.settings.max_attachment_bytes,

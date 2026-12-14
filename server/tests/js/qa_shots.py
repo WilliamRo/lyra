@@ -184,16 +184,10 @@ def desktop(c, base, outdir, theme):
   c.eval("""(() => { const b = document.getElementById('compose-body'); b.value = '';
     b.dispatchEvent(new Event('input', { bubbles: true })); b.blur(); return true; })()""")
   c.eval("__qa.tab('senate')")
-  _ready(c, "!document.getElementById('senate-tab-servers').hidden")
-  c.eval("document.getElementById('senate-tab-governance').click(); document.getElementById('control-title').scrollIntoView({ block: 'start' })")
   _ready(c, "document.querySelectorAll('#senate-control .control-row').length >= 7")
+  c.eval("document.getElementById('control-title').scrollIntoView({ block: 'start' })")
   shots.append(_shot(c, outdir, 'desktop-agent-control' + sfx))
-  c.eval("document.getElementById('senate-tab-servers').click()")
-  _ready(c, "document.querySelectorAll('.wmap-pin').length === 5")
-  c.eval("document.querySelector('.wmap-pin[aria-label^=\"Aurora edge\"]').click(); document.getElementById('pane-senate').scrollTop = 0")
-  _ready(c, "!!document.querySelector('.server-row.is-selected')")
-  shots.append(_shot(c, outdir, 'desktop-servers' + sfx))
-  c.eval("document.getElementById('senate-tab-governance').click(); __qa.tab('chats')")
+  c.eval("__qa.tab('chats')")
   # xi. Stage 4F: Kimi's 40-message thread opens on the newest 25 (#id chips, a reply quote), then the
   #     start of the history, a jump with Back to latest, Search chat, and messages in the switcher.
   shots += stage4f_desktop(c, outdir, sfx)
@@ -492,13 +486,6 @@ def mobile(c, base, outdir, theme):
   _ready(c, "document.querySelector('.chats').dataset.view === 'thread' && !!document.querySelector('#messages .md-q.is-active')")
   c.eval("document.querySelector('#messages .md-q.is-active').scrollIntoView({ block: 'start' })")
   shots.append(_shot(c, outdir, 'mobile-question-card' + sfx))
-  c.eval("__qa.tab('senate')")
-  _ready(c, "!document.getElementById('senate-tab-servers').hidden")
-  c.eval("document.getElementById('senate-tab-servers').click()")
-  _ready(c, "document.querySelectorAll('.wmap-pin').length === 5")
-  c.eval("document.getElementById('pane-senate').scrollTop = 0")
-  shots.append(_shot(c, outdir, 'mobile-servers' + sfx))
-  c.eval("document.getElementById('senate-tab-governance').click()")
   # Stage 4F on the phone: a jump into Kimi's history with Back to latest, then Search chat.
   c.eval("__qa.tab('chats'); __qa.open('Kimi')")
   _ready(c, "document.querySelector('.chats').dataset.view === 'thread' && __qa.plain().length === 25")

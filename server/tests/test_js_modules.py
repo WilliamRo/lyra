@@ -27,7 +27,7 @@ SERVER = Path(__file__).resolve().parents[1]
 STATIC = SERVER / 'lyra_server' / 'static'
 JS = SERVER / 'tests' / 'js'
 MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'work-pop.js', 'board.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'skills.js', 'memory-notebook.js', 'agent-memory.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js', 'viewport-zoom.js', 'chat-swipe.js']
-SCANNED = MODULES + ['favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js', 'spend.js']
+SCANNED = MODULES + ['favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js', 'spend.js', 'federation.js']
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
 RESULT_RE = re.compile(r'<pre id="lyra-result">(.*?)</pre>', re.S)
 
@@ -189,7 +189,8 @@ class StaticHygieneTests(unittest.TestCase):
                      '/static/longpress.js', '/static/senate.js', '/static/roster-reorder.js',
                      '/static/viewport-zoom.js', '/static/viewport-zoom.css', '/static/work-pop.js', '/static/agent-menu.js',
                      '/static/skills.js', '/static/skills.css',
-                     '/static/chat-swipe.js', '/static/chat-swipe.css'):
+                     '/static/chat-swipe.js', '/static/chat-swipe.css',
+                     '/static/federation.js', '/static/federation.css'):
       self.assertNotIn(deferred, stripped, f'{deferred} must be lazy-loaded, not eager in index.html')
 
   def test_static_asset_version_stamps_are_current(self):

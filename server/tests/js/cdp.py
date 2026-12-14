@@ -341,7 +341,7 @@ def _wait_for_exit(proc, terminate=False):
 class _BrowserProcess:
   """One headless Chrome process and its browser-level CDP connection."""
 
-  def __init__(self, binary, tmp_dir=None, scrollbars=False):
+  def __init__(self, binary, tmp_dir=None, scrollbars=False, ignore_cert_errors=False):
     self.binary = binary
     self.tmp_dir = tmp_dir or None
     self.profile = tempfile.mkdtemp(prefix='lyra-cdp-', dir=self.tmp_dir)
@@ -357,6 +357,8 @@ class _BrowserProcess:
             # (hover: hover) and (pointer: fine) must navigate/reload or open a new desktop target.
             '--blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2,maxTouchPoints=0',
             f'--user-data-dir={self.profile}', 'about:blank']
+    if ignore_cert_errors:
+      args.insert(1, '--ignore-certificate-errors')
     if scrollbars:            # a browser that draws scrollbars, for tests that measure them (the others hide them)
       args.remove('--hide-scrollbars')
     try:
@@ -588,7 +590,7 @@ atexit.register(close_shared_browsers)
 class Chrome:
   """One isolated browser context (backing one or more tabs) on a headless Chrome."""
 
-  def __init__(self, binary=None, reuse=None, scrollbars=False):
+  def __init__(self, binary=None, reuse=None, scrollbars=False, ignore_cert_errors=False):
     binary = binary or find_chrome()
     if not binary:
       raise CDPError('Chrome not found')
@@ -602,7 +604,7 @@ class Chrome:
     self._closed = False
     self.browser_context_id = None
     self._browser = None
-    self._pooled = _reuse_enabled(reuse) and not scrollbars     # the shared browsers hide scrollbars
+    self._pooled = _reuse_enabled(reuse) and not scrollbars and not ignore_cert_errors     # the shared browsers hide scrollbars
 
     if self._pooled:
       for attempt in range(2):
@@ -618,7 +620,8 @@ class Chrome:
           if attempt == 1:
             raise
     else:
-      self._browser = _BrowserProcess(binary, tmp_dir=os.environ.get('LYRA_TEST_TMP') or None, scrollbars=scrollbars)
+      self._browser = _BrowserProcess(binary, tmp_dir=os.environ.get('LYRA_TEST_TMP') or None,
+                                      scrollbars=scrollbars, ignore_cert_errors=ignore_cert_errors)
       self._browser._default_owner = self
 
   @property
@@ -730,7 +733,14 @@ class Chrome:
   def wait_for(self, expr, timeout=60, interval=0.1):
     t0 = time.time()
     while time.time() - t0 < timeout:
-      v = self.eval(expr)
+      try:
+        v = self.eval(expr)
+      except CDPError as exc:
+        msg = str(exc)
+        if 'Execution context was destroyed' in msg or 'Cannot find context' in msg:
+          time.sleep(interval)
+          continue
+        raise
       if v:
         return v
       time.sleep(interval)

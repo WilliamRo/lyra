@@ -230,6 +230,9 @@ class Settings:
   # MCP Events (Task #251): webhook subscriptions for lyra.dm.received. The signing-secret key lives in a 0600 file
   # beside the database unless LYRA_MCP_EVENTS_KEY (64+ hex characters) is set.
   mcp_events_key: str = ''
+  # Multi-org federation (Task #310): encryption key for saved_guest_orgs sealed credentials. Lives in a 0600 file
+  # beside the database unless LYRA_FEDERATION_KEY (64+ hex characters) is set.
+  federation_key: str = ''
   mcp_events_default_ttl_sec: int = 86400
   mcp_events_min_ttl_sec: int = 300
   mcp_events_max_ttl_sec: int = 7 * 86400

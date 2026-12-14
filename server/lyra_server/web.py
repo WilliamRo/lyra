@@ -38,6 +38,9 @@ CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 
        "style-src-attr 'unsafe-inline'; img-src 'self'; "
        "connect-src 'self'; font-src 'self'; manifest-src 'self'; frame-ancestors 'none'; "
        "base-uri 'none'; form-action 'self'")
+
+
+OWNER_INDEX_CSP = CSP.replace("img-src 'self';", "img-src 'self' blob:; worker-src 'self';")
 STATIC_TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
                 '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml',
                 '.json': 'application/json', '.woff2': 'font/woff2', '.woff': 'font/woff',
@@ -406,6 +409,46 @@ def h_guest_trusted_origins_del(ctx):
   if not data and 'origin' in ctx.query():
     data = {'origin': ctx.query()['origin']}
   return ctx.app.remove_trusted_guest_origin(data)
+
+
+@route('GET', r'/api/v1/federation/saved-orgs', ADMIN)
+def h_federation_orgs_list(ctx):
+  return ctx.app.list_saved_orgs()
+
+
+@route('POST', r'/api/v1/federation/saved-orgs', ADMIN)
+def h_federation_orgs_save(ctx):
+  res = ctx.app.save_saved_org(ctx.body())
+  ctx.response_status = 201 if res.get('created') else 200
+  return res
+
+
+@route('PATCH', r'/api/v1/federation/saved-orgs/(\d{1,19})', ADMIN)
+def h_federation_orgs_patch(ctx, oid):
+  return ctx.app.update_saved_org(int(oid), ctx.body())
+
+
+@route('DELETE', r'/api/v1/federation/saved-orgs/(\d{1,19})', ADMIN)
+def h_federation_orgs_delete(ctx, oid):
+  return ctx.app.delete_saved_org(int(oid))
+
+
+@route('POST', r'/api/v1/federation/saved-orgs/(\d{1,19})/unlock', ADMIN)
+def h_federation_orgs_unlock(ctx, oid):
+  return ctx.app.unlock_saved_org(int(oid))
+
+
+@route('GET', r'/api/v1/federation/worker.js', ADMIN)
+def h_federation_worker(ctx):
+  q = ctx.query()
+  raw_id = q.get('org_id')
+  origin = ctx.app.resolve_worker_origin(_int(raw_id) if raw_id not in (None, '') else None, q.get('origin'))
+  data = ctx.app.federation_worker_bytes()
+  worker_csp = f"default-src 'none'; script-src 'self'; connect-src 'self' {origin};"
+  ctx.h._headers(200, 'application/javascript; charset=utf-8', len(data),
+                 {'Vary': 'Cookie'}, cache='private, no-store', csp=worker_csp)
+  ctx.h.wfile.write(data)
+  return None
 
 
 @route('GET', r'/api/v1/auth/me', BROWSER)
@@ -2164,21 +2207,28 @@ class Handler(BaseHTTPRequestHandler):
       #    a full download when unchanged: a strong ETag over the exact bytes served.
       cache = 'no-cache'
       use_etag = True
+    csp = CSP
     extra = {'X-Lyra-Asset-Version': digest8}
     if name == 'index.html':
+      extra['Vary'] = 'Cookie'
       lazy_entry = static_asset('lazy.js')
       if lazy_entry is not None:
         extra['X-Lyra-Lazy-Version'] = lazy_entry[1]
+      tok = Ctx(self).cookie()
+      user = self.server.app.user_for_cookie(tok, touch=False) if tok else None
+      if user and user['role'] == 'admin':
+        csp = OWNER_INDEX_CSP
+        etag = etag[:-1] + '-owner"'
     if use_etag:
       extra['ETag'] = etag
       if etag_matches(self.headers.get('If-None-Match'), etag):
-        self._headers(304, ctype, None, extra, cache=cache)
+        self._headers(304, ctype, None, extra, cache=cache, csp=csp)
         return
-      self._headers(200, ctype, len(data), extra, cache=cache)
+      self._headers(200, ctype, len(data), extra, cache=cache, csp=csp)
       if not head_only:
         self.wfile.write(data)
       return
-    self._headers(200, ctype, len(data), extra, cache=cache)
+    self._headers(200, ctype, len(data), extra, cache=cache, csp=csp)
     if not head_only:
       self.wfile.write(data)
 

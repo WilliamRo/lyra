@@ -687,18 +687,57 @@ window.LyraGuestAdmin = (() => {
     const base = '/api/v1/admin/guests';
     let changedWhileLoading = false;
     refreshAccounts = () => { changedWhileLoading = true; };
-    let data;
-    try { data = await api('GET', base); }
-    catch (e) { if (rev === revision) status().textContent = e.message; return; }
+    let data, originsData;
+    try {
+      [data, originsData] = await Promise.all([
+        api('GET', base),
+        api('GET', base + '/trusted-origins'),
+      ]);
+    } catch (e) {
+      if (rev === revision) {
+        status().textContent = e.message;
+        const errEl = el('p', e.message, 'error');
+        errEl.setAttribute('role', 'alert');
+        root().replaceChildren(errEl);
+      }
+      return;
+    }
     if (rev !== revision) return;
     const invite = section('Invite a guest', "Guests sign in at /guest. They see only the projects and tasks you share, can post and react in those chats, and can’t edit anything. Their messages don't wake agents unless you allow it on their account.");
     const invites = section('Open invites');
     const accounts = section('Guest accounts');
-    invite.classList.add('guest-invite'); invites.classList.add('guest-open'); accounts.classList.add('guest-accounts');   // Task #77 §9
-    root().replaceChildren(invite, invites, accounts);
+    const originsSec = section('Trusted Lyra origins',
+      'HTTPS origins allowed to sign in to this Lyra server as a guest shell from another host.');
+    invite.classList.add('guest-invite'); invites.classList.add('guest-open'); accounts.classList.add('guest-accounts');
+    originsSec.classList.add('guest-origins');
+    root().replaceChildren(invite, invites, accounts, originsSec);
     status().replaceChildren();
+    function showInlineError(anchor, msg) {
+      const box = anchor?.closest('.guest-access-editor, form, .admin-section') || root();
+      let err = box.querySelector(':scope > .guest-inline-error');
+      if (!err) {
+        err = el('p', null, 'error guest-inline-error');
+        err.setAttribute('role', 'alert');
+        box.append(err);
+      }
+      err.textContent = msg;
+      err.hidden = false;
+    }
+    function clearInlineErrors(scope) {
+      for (const err of (scope || root()).querySelectorAll('.guest-inline-error')) err.remove();
+    }
+    function pulseGuestRow(gid) {
+      if (gid == null) return;
+      const row = root().querySelector(`[data-guest-id="${gid}"]`);
+      if (!row) return;
+      row.classList.remove('is-saved-pulse');
+      void row.offsetWidth;
+      row.classList.add('is-saved-pulse');
+      row.addEventListener('animationend', () => row.classList.remove('is-saved-pulse'), { once: true });
+    }
     async function apply(b, method, suffix, body, success, issuedFor, after, conflictMessage) {
       b.disabled = true;
+      clearInlineErrors(b.closest('.guest-access-editor, form, .admin-section') || root());
       const isTokenRotate = !!(issuedFor && issuedFor.guestId != null);
       if (isTokenRotate) bumpGuestRev(issuedFor.guestId);
       const pRev = paneRev;
@@ -721,6 +760,7 @@ window.LyraGuestAdmin = (() => {
           await open(api, projects, candidate);
           if (revision === next) {
             status().textContent = success;
+            if (success && typeof toast === 'function') toast(success);
             if (after && isVisible()) after();
           }
           return true;
@@ -734,14 +774,24 @@ window.LyraGuestAdmin = (() => {
         await open(api, projects, reveal);
         if (revision === next && !result.code) {
           status().textContent = success;
+          if (success && typeof toast === 'function') toast(success);
           if (after && isVisible()) after();
         }
         return true;
       } catch (e) {
-        if (revision === rev) status().textContent = conflictMessage && e.data?.error === 'handle_taken' ? conflictMessage : e.message;
+        const msg = conflictMessage && e.data?.error === 'handle_taken' ? conflictMessage : e.message;
+        if (revision === rev) {
+          status().textContent = msg;
+          showInlineError(b, msg);
+          if (typeof toast === 'function') toast(msg, 'bad');
+        }
         return false;
       }
-      finally { b.disabled = false; }
+      finally {
+        const wasFocused = document.activeElement === b || document.activeElement === document.body;
+        b.disabled = false;
+        if (wasFocused && b.isConnected && !b.disabled) b.focus({ preventScroll: true });
+      }
     }
     function clearGuestReveal(guestId, invalidate) {
       if (invalidate && guestId != null) bumpGuestRev(guestId);
@@ -955,7 +1005,11 @@ window.LyraGuestAdmin = (() => {
         if (editor.childElementCount) { editor.replaceChildren(); edit.setAttribute('aria-expanded','false'); return; }
         const picker = assignments(projects, guests.find(person => person.guest_id === g.guest_id) || g);
         const cancel = button('Cancel', 'quiet', () => { editor.replaceChildren(); edit.setAttribute('aria-expanded','false'); edit.focus(); });
-        const save = button('Save access', 'primary', () => apply(save,'PATCH','/' + g.guest_id,picker.value(),'Access saved.'));
+        const save = button('Save access', 'primary', () => apply(save, 'PATCH', '/' + g.guest_id, picker.value(),
+          'Access saved.', null, () => {
+            pulseGuestRow(g.guest_id);
+            root().querySelector(`[data-guest-id="${g.guest_id}"] .guest-edit`)?.focus();
+          }));
         editor.append(picker.field, cancel, save); edit.setAttribute('aria-expanded','true'); picker.field.querySelector('input').focus();
       });
       edit.setAttribute('aria-expanded','false');
@@ -1192,6 +1246,90 @@ window.LyraGuestAdmin = (() => {
       } catch (_e) { /* Keep the current view until the next refresh. */ }
     };
     renderAccounts();
+    const originForm = el('form', null, 'guest-origin-form');
+    const originInput = el('input');
+    originInput.type = 'url';
+    originInput.id = 'guest-origin-input';
+    originInput.placeholder = 'https://\u2026';
+    originInput.autocomplete = 'off';
+    originInput.spellcheck = false;
+    originInput.setAttribute('aria-label', 'Trusted HTTPS origin');
+    const originSubmit = button('Add origin', 'primary');
+    originSubmit.type = 'submit';
+    const originErr = el('p', null, 'error guest-inline-error');
+    originErr.setAttribute('role', 'alert');
+    originErr.hidden = true;
+    originForm.append(originInput, originSubmit);
+    const originsList = el('div', null, 'guest-origins-list');
+    originsSec.append(originForm, originErr, originsList);
+
+    function renderOrigins(view) {
+      originsList.replaceChildren();
+      const envSet = new Set(view.env_origins || []);
+      const allOrigins = view.origins || [];
+      if (!allOrigins.length) {
+        originsList.append(el('p', 'No trusted cross-origin shells configured.', 'muted'));
+        return;
+      }
+      for (const orig of allOrigins) {
+        const row = el('div', null, 'guest-origin-row');
+        row.dataset.origin = orig;
+        row.append(el('code', orig, 'guest-origin-val'));
+        if (envSet.has(orig)) {
+          row.append(el('span', 'Environment', 'pill'));
+        } else {
+          const rm = button('Remove', 'danger guest-origin-remove', async () => {
+            rm.disabled = true;
+            originErr.hidden = true;
+            try {
+              const updated = await api('DELETE', base + '/trusted-origins', { origin: orig });
+              if (rev !== revision) return;
+              renderOrigins(updated);
+              status().textContent = 'Trusted origin removed.';
+              if (typeof toast === 'function') toast('Trusted origin removed.');
+              originInput.focus();
+            } catch (e) {
+              if (rev === revision) {
+                originErr.textContent = e.message;
+                originErr.hidden = false;
+                status().textContent = e.message;
+                if (typeof toast === 'function') toast(e.message, 'bad');
+                rm.disabled = false;
+                rm.focus();
+              }
+            }
+          });
+          rm.setAttribute('aria-label', 'Remove trusted origin ' + orig);
+          row.append(rm);
+        }
+        originsList.append(row);
+      }
+    }
+    renderOrigins(originsData);
+    originForm.onsubmit = async (ev) => {
+      ev.preventDefault();
+      originSubmit.disabled = true;
+      originErr.hidden = true;
+      try {
+        const updated = await api('POST', base + '/trusted-origins', { origin: originInput.value.trim() });
+        if (rev !== revision) return;
+        originInput.value = '';
+        renderOrigins(updated);
+        status().textContent = 'Trusted origin added.';
+        if (typeof toast === 'function') toast('Trusted origin added.');
+        originInput.focus();
+      } catch (e) {
+        if (rev === revision) {
+          originErr.textContent = e.message;
+          originErr.hidden = false;
+          status().textContent = e.message;
+          if (typeof toast === 'function') toast(e.message, 'bad');
+          originInput.focus();
+        }
+      } finally {
+        originSubmit.disabled = false;
+      }
+    };
     if (changedWhileLoading) refreshAccounts();
     const pendingReveal = (issued && issued.token) ? issued : activeTokenReveal;
     if (issued && issued.code) {

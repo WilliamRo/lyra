@@ -1118,3 +1118,20 @@ CREATE TRIGGER IF NOT EXISTS tr_agent_skills_delete AFTER DELETE ON principals W
   DELETE FROM skill_revisions WHERE bucket='a:' || OLD.id;
 END;
 -- Skills v42 end
+
+-- Federation v44 begin
+CREATE TABLE IF NOT EXISTS saved_guest_orgs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  memo_name TEXT NOT NULL DEFAULT '',
+  server_url TEXT NOT NULL,
+  username TEXT NOT NULL DEFAULT '',
+  cred_kind TEXT NOT NULL DEFAULT 'none' CHECK (cred_kind IN ('none','shell_token')),
+  cred_box TEXT,
+  cred_expires_at REAL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  collapsed INTEGER NOT NULL DEFAULT 0 CHECK (collapsed IN (0, 1)),
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  UNIQUE(server_url, username)
+);
+-- Federation v44 end

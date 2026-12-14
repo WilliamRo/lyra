@@ -37,7 +37,9 @@ import json
 import os
 import re
 from pathlib import Path
+import select
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -836,6 +838,35 @@ class _ProxyHandler(BaseHTTPRequestHandler):
       self.close_connection = True
       with self.sse_lock:
         self.sse.add(self.connection)
+      up_sock = getattr(getattr(resp.fp, 'raw', None), '_sock', None) or getattr(conn, 'sock', None)
+      wake_r, wake_w = socket.socketpair()
+      watcher = None
+      if self.connection is not None and up_sock is not None:
+        def _watch_client():
+          while True:
+            try:
+              rlist, _, _ = select.select([self.connection, wake_r], [], [])
+            except (OSError, ValueError):
+              break
+            if wake_r in rlist:
+              break
+            if self.connection in rlist:
+              try:
+                if not self.connection.recv(1, socket.MSG_PEEK):
+                  try:
+                    up_sock.shutdown(socket.SHUT_RDWR)
+                  except OSError:
+                    pass
+                  break
+              except OSError:
+                try:
+                  up_sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                  pass
+                break
+              break
+        watcher = threading.Thread(target=_watch_client, daemon=True)
+        watcher.start()
       try:
         while True:
           chunk = resp.read1(4096)
@@ -846,6 +877,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
       except (OSError, ValueError):
         pass
       finally:
+        try:
+          wake_w.send(b'1')
+        except OSError:
+          pass
+        if watcher is not None:
+          watcher.join(timeout=1.0)
+        for s in (wake_r, wake_w):
+          try:
+            s.close()
+          except OSError:
+            pass
         with self.sse_lock:
           self.sse.discard(self.connection)
       return

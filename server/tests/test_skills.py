@@ -202,6 +202,8 @@ class SkillMigrationTests(SkillCase):
 
     notes = [tuple(row) for row in self.app.db.all('SELECT * FROM memories')]
     copy()
+    self.assertEqual(load_script('downgrade_v44').main(
+      [str(path), '--export', str(path.with_suffix('.v44-a.json')), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v43').main(
       [str(path), '--export', str(path.with_suffix('.v43-a.json')), '--yes']), 0)
     self.assertEqual(script.main([str(path), '--export', str(path.with_suffix('.empty')), '--yes']), 0)
@@ -210,7 +212,7 @@ class SkillMigrationTests(SkillCase):
     for i in range(2):
       db = Database(path)
       try:
-        self.assertEqual(db._version(), 43)
+        self.assertEqual(db._version(), 44)
         db._migrate_v42()
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
         self.assertEqual(db.one('PRAGMA integrity_check')[0], 'ok')
@@ -223,12 +225,14 @@ class SkillMigrationTests(SkillCase):
     self.add(self.o, 'org')
     self.api(self.a, 'POST', 'memory/read', {'scope': 'org', 'revision': 1, 'skill_revision': 1})
     copy()
-    counts = backup.row_counts(path)
-    self.assertEqual([counts[t] for t in script.TABLES], [1, 2, 1])
     out = path.with_suffix('.skills.json')
     args = [str(path), '--export', str(out)]
+    self.assertEqual(load_script('downgrade_v44').main(
+      [str(path), '--export', str(path.with_suffix('.v44-b.json')), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v43').main(
       [str(path), '--export', str(path.with_suffix('.v43-b.json')), '--yes']), 0)
+    counts = backup.row_counts(path)
+    self.assertEqual([counts[t] for t in script.TABLES], [1, 2, 1])
     self.assertEqual(script.main(args), 0)
     self.assertFalse(out.exists())
     args.append('--yes')

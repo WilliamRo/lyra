@@ -56,11 +56,11 @@ class SecretBox:
 
   VERSION = 'v1'
 
-  def __init__(self, master):
+  def __init__(self, master, *, enc_domain=b'lyra/mcp-events/enc/v1', mac_domain=b'lyra/mcp-events/mac/v1'):
     if not isinstance(master, (bytes, bytearray)) or len(master) < 32:
       raise ValueError('master key must be at least 32 bytes')
-    self._enc = hmac.new(bytes(master), b'lyra/mcp-events/enc/v1', hashlib.sha256).digest()
-    self._mac = hmac.new(bytes(master), b'lyra/mcp-events/mac/v1', hashlib.sha256).digest()
+    self._enc = hmac.new(bytes(master), enc_domain, hashlib.sha256).digest()
+    self._mac = hmac.new(bytes(master), mac_domain, hashlib.sha256).digest()
 
   def _stream(self, nonce, n):
     out = bytearray()

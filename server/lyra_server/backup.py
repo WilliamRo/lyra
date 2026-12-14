@@ -30,7 +30,7 @@ TABLES = ('users', 'principals', 'credentials', 'invites', 'pools', 'presence', 
           'policy_hooks', 'policy_hook_audit', 'policy_wait_dismissals', 'mcp_read_all_audit',
           'mcp_event_subscriptions', 'mcp_event_outbox', 'ci_reporters', 'ci_runs',
           'usage_ledger', 'price_overrides', 'billing_reconciliations', 'pool_currencies', 'pool_caps',
-          'rate_cards', 'billing_adjustments', 'skills', 'skill_revisions', 'skill_reads')
+          'rate_cards', 'billing_adjustments', 'skills', 'skill_revisions', 'skill_reads', 'saved_guest_orgs')
 
 
 def row_counts(path):

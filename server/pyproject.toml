@@ -18,5 +18,5 @@ lyra-server = "lyra_server.cli:main"
 packages = ["lyra_server", "lyra_server.static"]
 
 [tool.setuptools.package-data]
-lyra_server = ["schema.sql", "pricing_catalog.json", "currencies.json", "legatus_manifest.json"]
+lyra_server = ["schema.sql", "pricing_catalog.json", "currencies.json", "legatus_manifest.json", "federation_worker.js"]
 "lyra_server.static" = ["*.html", "*.js", "*.css", "*.svg", "avatars/*", "vendor/katex/LICENSE", "vendor/katex/*.css", "vendor/katex/*.js", "vendor/katex/fonts/*.woff2"]

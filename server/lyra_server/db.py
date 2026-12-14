@@ -16,7 +16,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 43
+SCHEMA_VERSION = 44
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
   'ON pools(provider, account_key) WHERE account_key IS NOT NULL'
@@ -779,6 +779,9 @@ COMMIT;""")
       if v == 42:
         self._migrate_v43()
         v = 43
+      if v == 43:
+        self._migrate_v44()
+        v = 44
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -901,6 +904,10 @@ COMMIT;""")
           'INTEGER NOT NULL DEFAULT 0 CHECK (can_message_agents IN (0, 1))'
         )
       c.execute("UPDATE meta SET value='43' WHERE key='schema_version'")
+
+  def _migrate_v44(self):
+    ddl = _schema_sql().split('-- Federation v44 begin', 1)[1].split('-- Federation v44 end', 1)[0]
+    self.conn.executescript('BEGIN IMMEDIATE;' + ddl + "UPDATE meta SET value='44' WHERE key='schema_version'; COMMIT;")
 
   def _migrate_v42(self):
     ddl = _schema_sql().split('-- Skills v42 begin', 1)[1].split('-- Skills v42 end', 1)[0]

@@ -62,7 +62,7 @@ class BillingSchemaTests(unittest.TestCase):
     return path
 
   def test_v37_database_migrates_to_38_and_is_idempotent(self):
-    self.assertEqual(SCHEMA_VERSION, 43)
+    self.assertEqual(SCHEMA_VERSION, 44)
     for table in ('usage_ledger', 'price_overrides', 'billing_reconciliations'):
       self.assertIn(table, backup.TABLES)
     path = self.fresh()
@@ -75,7 +75,7 @@ class BillingSchemaTests(unittest.TestCase):
     for _ in range(2):                                       # the second open is a no-op on a v38 database
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '43')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '44')
         self.assertIn('monthly_cap_nusd', [r[1] for r in db.conn.execute('PRAGMA table_info(pools)')])
         cols = [r[1] for r in db.conn.execute('PRAGMA table_info(presence)')]
         self.assertTrue({'connector_release', 'billing_mode'} <= set(cols))
@@ -105,6 +105,8 @@ class BillingSchemaTests(unittest.TestCase):
       c.execute("INSERT INTO meta(key, value) VALUES ('billing_timezone', 'Asia/Kuala_Lumpur')")
       c.execute("INSERT INTO principals(id, kind, handle, display_name, status, created_at) VALUES (51, 'agent', 'later', 'Later', 'admitted', ?)", (now,))
     db.close()
+    self.assertEqual(load_script('downgrade_v44').main(
+      [str(path), '--export', str(path.parent / 'path-v44.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v43').main(
       [str(path), '--export', str(path.parent / 'path-v43.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v42').main(
@@ -140,12 +142,14 @@ class BillingSchemaTests(unittest.TestCase):
     self.assertEqual(script.main([str(path), '--export', str(path.parent / 'again.json'), '--yes']), 2)   # not v38 any more
     db = Database(path)                                     # the current server migrates it again
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '43')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '44')
     finally:
       db.close()
 
   def test_v40_migrates_populated_v39_replays_old_hash_and_round_trips(self):
     path = self.fresh()
+    self.assertEqual(load_script('downgrade_v44').main(
+      [str(path), '--export', str(path.parent / 'path-v44-b.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v43').main(
       [str(path), '--export', str(path.parent / 'path-v43.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v42').main(
@@ -179,7 +183,7 @@ class BillingSchemaTests(unittest.TestCase):
       c.close()
     db = Database(path)
     try:
-      self.assertEqual(db._version(), 43)
+      self.assertEqual(db._version(), 44)
       self.assertEqual(tuple(db.one('SELECT * FROM usage_ledger'))[:len(old)], old)
       self.assertEqual(db.one('SELECT cap_nanos FROM pool_caps')[0], 5000000000)
       self.assertEqual(db.one('SELECT supersedes_id FROM billing_reconciliations WHERE id=2')[0], 1)
@@ -202,6 +206,8 @@ class BillingSchemaTests(unittest.TestCase):
     snap, dest = path.parent/'snap.sqlite', path.parent/'restored.sqlite'
     self.assertEqual(backup.backup(path,snap)['rows'], backup.restore(snap,dest)['rows'])
     self.assertTrue(set(script.TABLES) <= backup.row_counts(dest).keys())
+    self.assertEqual(load_script('downgrade_v44').main(
+      [str(dest), '--export', str(dest.parent / 'dest-v44.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v43').main(
       [str(dest), '--export', str(dest.parent / 'dest-v43.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v42').main(

@@ -13,8 +13,8 @@
 <link rel="stylesheet" href="/static/avatar.css?v=dc1b801d">
 <link rel="stylesheet" href="/static/lifecycle.css?v=bdd0d6ad">
 <link rel="stylesheet" href="/static/reactions.css?v=f3b1bdec">
-<link rel="stylesheet" href="/static/app.css?v=c45b2474">
-<script src="/static/lazy.js?v=66d79e61" defer></script>
+<link rel="stylesheet" href="/static/app.css?v=ca58570e">
+<script src="/static/lazy.js?v=3d25d248" defer></script>
 <script src="/static/markdown.js?v=feeee5e8" defer></script>
 <script src="/static/store.js?v=910884ae" defer></script>
 <script src="/static/avatar.js?v=54edd38d" defer></script>
@@ -26,7 +26,7 @@
 <script src="/static/hash-chips.js?v=9f9f22ed" defer></script>
 <script src="/static/recent-views.js?v=447f96e6" defer></script>
 <script src="/static/tooltip.js?v=0342dc13" defer></script>
-<script src="/static/app.js?v=338ebd6c" defer></script>
+<script src="/static/app.js?v=08d4260b" defer></script>
 </head>
 <body>
 <div id="app">
@@ -92,7 +92,7 @@ To use the board from other devices on your LAN or the web later, follow deploy/
       <span class="brand" data-live=""><span class="logo-slot" data-size="28"></span><strong class="wordmark">Lyr<span class="wm-a" data-tip="Live connection">a<span class="wm-live" aria-hidden="true"></span></span></strong></span>
       <nav class="tabs" aria-label="Sections">
         <button type="button" data-tab="agents" class="tab tab-agents">Agents <span id="tab-needs" class="count-badge is-needs" hidden></span></button>
-        <button type="button" data-tab="chats" class="tab">Chats <span id="tab-unread" class="count-badge" hidden></span> <span id="tab-mentions" class="count-badge mention-badge" role="img" hidden></span> <span id="tab-questions" class="count-badge is-needs question-badge" role="img" hidden></span></button>
+        <button type="button" data-tab="chats" class="tab">Chats <span id="tab-unread" class="count-badge" hidden></span> <span id="tab-mentions" class="count-badge mention-badge" role="img" hidden></span> <span id="tab-questions" class="count-badge is-needs question-badge" role="img" hidden></span><span id="tab-ext-unread" class="tab-ext-dot" hidden aria-hidden="true"></span></button>
         <button type="button" data-tab="projects" class="tab">Projects</button>
         <button type="button" data-tab="senate" class="tab">Senate</button>
         <button type="button" data-tab="guests" class="tab">Guests</button>
@@ -162,6 +162,7 @@ To use the board from other devices on your LAN or the web later, follow deploy/
               <h2 class="pane-title">Conversations</h2>
               <section id="guest-needs" class="needs guest-needs" aria-labelledby="guest-needs-title" hidden></section>
               <div id="conv-list" class="conv-list"></div>
+              <div id="ext-orgs-sidebar" class="ext-orgs-sidebar" hidden></div>
             </div>
             <div id="conv-resizer" class="resizer" role="separator" aria-orientation="vertical" tabindex="0"
                  aria-controls="conv-list" aria-label="Resize conversations panel" aria-valuemin="240" aria-valuemax="440"
@@ -237,22 +238,38 @@ To use the board from other devices on your LAN or the web later, follow deploy/
               </div>
             </form>
             <p id="read-only" class="read-only muted" hidden></p>
+            <div id="ext-thread-view" class="ext-thread-view" hidden></div>
           </div>
         </div>
       </section>
 
       <section id="pane-projects" class="pane pane-projects" data-pane="projects" aria-label="Projects">
+        <div id="projects-scope-bar" class="projects-scope-bar" hidden></div>
         <div id="projects" class="projects"></div>
+        <div id="ext-projects" class="ext-projects" hidden></div>
         <span id="task-page-status" class="sr-only" role="status" aria-live="polite"></span>
       </section>
 
       <section id="pane-guests" class="pane pane-admin scroll" data-pane="guests" aria-label="Guests">
-        <div class="admin-wrap"><div id="guest-admin-content"></div>
-          <p id="guest-admin-status" role="status"></p></div>
+        <div class="admin-wrap guests-layout">
+          <nav id="guests-nav" class="gov-nav guests-nav" aria-label="Guest sections">
+            <div class="gov-nav-list guests-nav-list" role="tablist" aria-label="Guest sections">
+              <button type="button" role="tab" id="guests-tab-mine" class="gov-link guests-nav-tab" data-guests-tab="mine"
+                      aria-selected="true" aria-controls="guest-admin-content">My guests</button>
+              <button type="button" role="tab" id="guests-tab-orgs" class="gov-link guests-nav-tab" data-guests-tab="orgs"
+                      aria-selected="false" aria-controls="guest-joined-orgs" tabindex="-1">Joined orgs</button>
+            </div>
+          </nav>
+          <div class="guests-body">
+            <div id="guest-admin-content" role="tabpanel" aria-labelledby="guests-tab-mine"></div>
+            <div id="guest-joined-orgs" role="tabpanel" aria-labelledby="guests-tab-orgs" hidden></div>
+            <p id="guest-admin-status" class="sr-only" role="status" aria-live="polite"></p>
+          </div>
+        </div>
       </section>
       <section id="pane-senate" class="pane pane-admin scroll" data-pane="senate" aria-label="Senate">
         <div class="admin-wrap">
-          <div class="senate-tabs" role="tablist" aria-label="Senate sections">
+          <div class="senate-tabs" role="tablist" aria-label="Senate sections" hidden>
             <button type="button" role="tab" id="senate-tab-governance" class="senate-tab" data-senate-tab="governance"
                     aria-controls="senate-governance" aria-selected="true">Governance</button>
             <button type="button" role="tab" id="senate-tab-servers" class="senate-tab" data-senate-tab="servers"
@@ -311,22 +328,6 @@ To use the board from other devices on your LAN or the web later, follow deploy/
             <p id="senator-error" class="error" role="alert"></p>
           </section>
 
-          <section id="senate-org-memory-section" class="admin-section" aria-labelledby="org-memory-title">
-            <h2 id="org-memory-title" class="pane-title">SPQR Knowledge</h2>
-            <p class="muted lede">Org-wide memory (Senatus Populusque Romanus) shared at every admitted agent's session start. Agents propose additions; Consuls and the Owner curate them.</p>
-            <div id="senate-org-memory-host" class="senate-org-memory-host"></div>
-          </section>
-
-          <section id="role-charters-section" class="admin-section" aria-labelledby="roles-title">
-            <h2 id="roles-title" class="pane-title">Senator Knowledge</h2>
-            <p class="muted lede">Shared leadership memory read and curated directly by Senators, Consuls, and the Owner.</p>
-            <div id="charter-migration-banner" class="nb-migration-banner" role="status" hidden>
-              <span id="charter-migration-text">Imported from legacy Info and Charter texts: please review the entry split.</span>
-              <button id="charter-migration-dismiss" type="button" class="ghost">Dismiss</button>
-            </div>
-            <div id="role-charter-panel" class="role-charter-panel"></div>
-          </section>
-
           <section class="admin-section" aria-labelledby="control-title">
             <h2 id="control-title" class="pane-title">Agent control</h2>
             <p class="muted lede">How each agent is woken, and whether a consumer is taking its messages. Wake sends a signal through the agent's registered wake method.</p>
@@ -347,6 +348,22 @@ To use the board from other devices on your LAN or the web later, follow deploy/
             <h3>Revoked agents</h3>
             <div id="revoked" class="list"></div>
             <p id="admin-error" class="error" role="alert"></p>
+          </section>
+
+          <section id="senate-org-memory-section" class="admin-section" aria-labelledby="org-memory-title">
+            <h2 id="org-memory-title" class="pane-title">SPQR Knowledge</h2>
+            <p class="muted lede">Org-wide memory (Senatus Populusque Romanus) shared at every admitted agent's session start. Agents propose additions; Consuls and the Owner curate them.</p>
+            <div id="senate-org-memory-host" class="senate-org-memory-host"></div>
+          </section>
+
+          <section id="role-charters-section" class="admin-section" aria-labelledby="roles-title">
+            <h2 id="roles-title" class="pane-title">Senator Knowledge</h2>
+            <p class="muted lede">Shared leadership memory read and curated directly by Senators, Consuls, and the Owner.</p>
+            <div id="charter-migration-banner" class="nb-migration-banner" role="status" hidden>
+              <span id="charter-migration-text">Imported from legacy Info and Charter texts: please review the entry split.</span>
+              <button id="charter-migration-dismiss" type="button" class="ghost">Dismiss</button>
+            </div>
+            <div id="role-charter-panel" class="role-charter-panel"></div>
           </section>
 
           <section class="admin-section" aria-labelledby="pools-title">

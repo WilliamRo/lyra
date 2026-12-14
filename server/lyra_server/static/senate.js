@@ -189,7 +189,17 @@
   // heading; a section picked that way stays current even when it is too short to reach the reading line,
   // until the reader scrolls by themselves.
   const GOV = { links: [], key: '', io: null, pinned: null, current: null };
+  const GOV_GROUPS = [
+    ['People', new Set(['senate-title', 'senators-title', 'control-title', 'invite-title'])],
+    ['Knowledge', new Set(['org-memory-title', 'roles-title'])],
+    ['Infrastructure', new Set(['connectors-title', 'api-spend-title', 'pools-title', 'storage-title'])],
+    ['Rules', new Set(['policy-hooks-title'])],
+  ];
 
+  function govGroupFor(id) {
+    for (const [label, ids] of GOV_GROUPS) if (ids.has(id)) return label;
+    return null;
+  }
 
   function govSections() {
     return Array.from(document.querySelectorAll('#senate-governance > .gov-body > section.admin-section'))
@@ -203,10 +213,16 @@
     GOV.key = key;
     GOV.current = null;
     const list = clear($('gov-nav-list'));
+    let prevGroup = null;
     GOV.links = secs.map((sec, i) => {
       const h2 = sec.querySelector(':scope > h2');
       if (!h2.id) h2.id = 'gov-section-' + (i + 1);
       h2.setAttribute('tabindex', '-1');                    // the link's focus target
+      const grp = govGroupFor(h2.id);
+      if (grp && grp !== prevGroup) {
+        prevGroup = grp;
+        list.append(h('li', { class: 'gov-nav-group', role: 'presentation', 'aria-hidden': 'true', text: grp }));
+      }
       const a = h('a', { class: 'gov-link', href: '#' + h2.id, 'data-section': h2.id, text: h2.textContent.trim(),
         onclick: (ev) => { ev.preventDefault(); goToGovSection(entry); } });
       const entry = { sec, h2, a };

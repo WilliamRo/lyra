@@ -307,6 +307,7 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .tabs::-webkit-scrollbar { display: none; }
 .tab { color: var(--muted); white-space: nowrap; display: inline-flex; align-items: center; gap: .35rem; font-weight: 500;
   border-radius: 10px; }
+.tab-ext-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); display: inline-block; flex: none; }
 .tab:hover { color: var(--text); background: var(--hover); }
 .tab.active { color: var(--text); background: var(--card); font-weight: 600; box-shadow: var(--shadow-1);
   border-color: var(--line); }
@@ -865,17 +866,6 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .conv-row.active .task-badge { outline: 1px solid color-mix(in srgb, var(--accent) 45%, transparent); }
 .conv-more { justify-self: start; min-height: 28px; padding: .15rem .5rem; font-size: .76rem; color: var(--muted); }
 .conv-more:hover { color: var(--text); }
-/* The end of "Project & task chats": one quiet row into the paused and finished work kept in Projects.
-   Same grid as a chat row (icon in the 32 px tile column, label where titles start), the count styled
-   like a group count, a chevron because it goes somewhere. One line at every sidebar width. */
-.conv-elsewhere { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto auto; align-items: center; gap: .6rem;
-  width: 100%; min-height: 38px; margin-top: .15rem; padding: .2rem .5rem; border: 0; border-radius: 10px;
-  background: none; color: var(--muted); font-size: .82rem; font-weight: 500; text-align: left; }
-.conv-elsewhere:hover { color: var(--text); background: var(--hover); }
-.conv-elsewhere-icon, .conv-elsewhere-go { display: grid; place-items: center; }
-.conv-elsewhere-label { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.conv-elsewhere-n { font-size: .68rem; font-weight: 600; padding: 0 .4rem; border-radius: var(--r-pill); background: var(--code); }
-.conv-elsewhere-go { margin-left: -.3rem; opacity: .75; }
 .guest-disclosure, .quiet-disclosure {
   display: grid; grid-template-columns: 32px auto auto 1fr; align-items: center; gap: .6rem;
   width: 100%; min-height: 38px; padding: .2rem .5rem; border: 0; border-radius: 10px;
@@ -1442,7 +1432,7 @@ html[data-kb-fit] #compose-error { margin-top: 0; white-space: nowrap; overflow:
   .task-pager-num { min-width: 44px; }
 }
 .proj-memory { margin: .7rem 0 .9rem; border: 1px solid var(--line); border-radius: var(--r-ctl); background: var(--bg); }
-.proj-mem-toggle { display: flex; width: 100%; align-items: center; gap: .45rem; min-height: 36px; padding: .35rem .65rem;
+.proj-mem-toggle, .proj-memory > p { display: flex; width: 100%; align-items: center; gap: .45rem; min-height: 36px; padding: .35rem .65rem;
   font-size: .85rem; background: transparent; text-align: left; }
 .proj-mem-toggle:hover { background: var(--hover); }
 .proj-mem-toggle > svg { flex: none; color: var(--muted); }
@@ -1520,7 +1510,7 @@ html[data-kb-fit] #compose-error { margin-top: 0; white-space: nowrap; overflow:
 .proj-mem-status, .proj-mem-empty, .proj-mem-hint { padding: .45rem .65rem; margin: 0; border-top: 1px solid var(--line); }
 .proj-mem-status, .proj-mem-empty { font-size: .85rem; }
 @media (pointer: coarse), (max-width: 959px) {
-  .proj-mem-toggle, .proj-mem-retry, .nb-add-btn, .nb-actions button,
+  .proj-mem-toggle, .proj-memory > p, .proj-mem-retry, .nb-add-btn, .nb-actions button,
   .nb-composer-btns button, .nb-conflict-btns button, #charter-migration-dismiss { min-height: 44px; }
 }
 @media (max-width: 640px) {
@@ -1909,31 +1899,44 @@ dialog.sheet .sheet-form .sheet-actions {
 .senate-panel[hidden] { display: none; }
 /* Task #31: Governance navigation. Desktop: a sticky table of contents beside the sections, built from their
    h2s; the current section carries aria-current="location". Phones: the same links as a sticky jump bar. */
-#senate-governance { grid-template-columns: 12.5rem minmax(0, 1fr); column-gap: 1.1rem; align-items: start; }
-.gov-body { display: grid; gap: .8rem; min-width: 0; }
+#senate-governance, .guests-layout { grid-template-columns: 12.5rem minmax(0, 1fr); column-gap: 1.1rem; align-items: start; }
+.gov-body, .guests-body { display: grid; gap: .8rem; min-width: 0; }
 .gov-body > .admin-section { scroll-margin-top: .75rem; }
 .gov-nav { position: sticky; top: .75rem; z-index: 2; min-width: 0; }
 .gov-nav-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 1px; border-left: 1px solid var(--line); }
+.gov-nav-group { padding: .6rem .7rem .2rem; font-size: .7rem; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.gov-nav-group:first-child { padding-top: .15rem; }
 .gov-link { display: block; margin-left: -1px; padding: .38rem .7rem; border-left: 2px solid transparent; border-radius: 0 7px 7px 0;
   color: var(--muted); font-size: .86rem; font-weight: 500; line-height: 1.3; text-decoration: none; }
+.guests-nav-tab { width: 100%; border-block: 0; border-right: 0; text-align: left; }
 .gov-link:hover { color: var(--text); background: var(--hover); }
-.gov-link[aria-current="location"] { color: var(--accent); border-left-color: var(--accent); background: var(--info-wash); font-weight: 600; }
+.gov-link[aria-current="location"], .guests-nav-tab[aria-selected="true"] { color: var(--accent); border-left-color: var(--accent); background: var(--info-wash); font-weight: 600; }
 .gov-body > .admin-section > h2:focus { outline: none; }
 /* Task #31 review: no child of a Senate section may widen its column on a phone (the pane scrolled sideways
    by 8 px at 360 px before #31): the tracks shrink, the data directory path wraps, the role tabs slim down. */
-.admin-wrap, .gov-body, .storage { grid-template-columns: minmax(0, 1fr); }
+.admin-wrap:not(.guests-layout), .gov-body, .guests-body, .storage { grid-template-columns: minmax(0, 1fr); }
 .storage .note { overflow-wrap: anywhere; }
 .gov-body > .admin-section > h2:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; border-radius: 4px; }
 @media (max-width: 959px) {
-  #senate-governance { grid-template-columns: minmax(0, 1fr); }
+  #senate-governance, .guests-layout { grid-template-columns: minmax(0, 1fr); }
   .gov-nav { top: 0; padding: .3rem 0; background: var(--bg); }        /* no negative margin: it widened the pane (review) */
   .gov-nav-list { display: flex; gap: .35rem; overflow-x: auto; border-left: 0; scrollbar-width: none; overscroll-behavior-x: contain; }
   .gov-nav-list::-webkit-scrollbar { display: none; }
   .gov-nav-list > li { flex: none; }
-  .gov-link { display: inline-flex; align-items: center; min-height: 44px; margin: 0; padding: 0 .85rem; white-space: nowrap;
+  .gov-nav-group { display: none; }
+  .gov-link, .guests-nav-tab { width: auto; display: inline-flex; align-items: center; min-height: 44px; margin: 0; padding: 0 .85rem; white-space: nowrap;
     border: 1px solid var(--line); border-radius: var(--r-pill); background: var(--card); }
-  .gov-link[aria-current="location"] { border-color: var(--accent); }
+  .gov-link[aria-current="location"], .guests-nav-tab[aria-selected="true"] { border-color: var(--accent); }
   .gov-body > .admin-section { scroll-margin-top: 3.6rem; }
+}
+@container (max-width: 719px) {
+  .guests-layout { grid-template-columns: minmax(0, 1fr); }
+  .guests-nav { top: 0; padding: .3rem 0; background: var(--bg); }
+  .guests-nav-list { display: flex; gap: .35rem; overflow-x: auto; border-left: 0; scrollbar-width: none; overscroll-behavior-x: contain; }
+  .guests-nav-list::-webkit-scrollbar { display: none; }
+  .guests-nav-tab { width: auto; display: inline-flex; align-items: center; min-height: 44px; margin: 0; padding: 0 .85rem; white-space: nowrap;
+    border: 1px solid var(--line); border-radius: var(--r-pill); background: var(--card); }
+  .guests-nav-tab[aria-selected="true"] { border-color: var(--accent); }
 }
 .control-list { display: grid; }
 .control-row { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 7rem) minmax(0, 8.5rem) minmax(0, 1.3fr) auto;
@@ -2883,7 +2886,7 @@ button.senate-count:hover, .senate-count[aria-expanded="true"] { box-shadow: 0 0
   .ts-item,
   .senate-tab,
   .gov-link,
-  .proj-mem-toggle,
+  .proj-mem-toggle, .proj-memory > p,
   .proj-mem-retry,
   .control-row .wake-btn,
   .toast-action,

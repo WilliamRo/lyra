@@ -1961,13 +1961,7 @@
         && q('.conv-excerpt', top).textContent.indexOf('Gem: ') === 0, 'busiest task first, unread');
       ok(!kids.some((r) => ['Segment-wise static path checks', 'Port the legacy migration script'].includes(q('.conv-title span', r).textContent)),
         'finished tasks are not listed');
-      const note = q('.conv-elsewhere', group('group'));
-      ok(note && q('.conv-elsewhere-label', note).textContent === 'Paused or finished work' && q('.conv-elsewhere-n', note).textContent === '2'
-        && note.getAttribute('aria-label') === '2 chats of paused or finished work. Open Projects', 'note: ' + (note && note.textContent));
-      const box = note.getBoundingClientRect();
-      ok(box.height < 48 && Math.abs(q('.conv-elsewhere-label', note).getBoundingClientRect().left
-        - q('.conv-title', q('.conv-row[data-kind="project"]', group('group'))).getBoundingClientRect().left) < 1.5,
-        'one line, its label aligned with the chat titles above');
+      ok(!q('.conv-elsewhere', group('group')), '#1623 footer row removed');
       ok(state().expandedProjectIds.includes(route.id), 'expanded state is kept in the view');
       // Middle-click on a desktop conversation row opens it in a background tab without switching chats (Task #178).
       const main = q('.conv-main', q('.conv-row[data-kind="project"]', group('group')));
@@ -2195,91 +2189,9 @@
       await until(() => toastSays('Wake signal sent to Dario through Claim wait.', 'is-ok'), 4000, 'toast');
       await noCrossing('agent control');
     });
-    await step('servers: the Servers tab draws an offline map; pins sync with the list; filters narrow both', async () => {
-      ok(qa('.senate-tab').map((t) => t.textContent).join() === 'Governance,Servers' && !q('#senate-tab-servers').hidden, 'tabs');
-      q('#senate-tab-servers').click();
-      await until(() => !q('#senate-servers').hidden && q('#senate-governance').hidden && qa('.wmap-pin').length === 5, 3000, 'map');
-      ok(state().senateTab === 'servers' && q('#senate-tab-servers').getAttribute('aria-selected') === 'true', 'tab persisted');
-      ok(q('.wmap-land').getAttribute('d').length > 2000 && q('.wmap-land').getAttribute('fill-rule') === 'evenodd', 'outlines');
-      ok(!qa('#servers-map [href], #servers-map [src], #servers-map image, #servers-map img, #servers-map foreignObject').length,
-        'no tiles or external references');
-      ok(q('.servers-unplaced').textContent.indexOf('1 node has no coordinates') === 0, 'unplaced note');
-      ok(qa('.server-row').length === 6 && q('#servers-count').textContent === '6 nodes, 3 active', q('#servers-count').textContent);
-      const map = q('.wmap').getBoundingClientRect();
-      const at = (name) => { const r = q(`.wmap-pin[aria-label^="${name}"]`).getBoundingClientRect();
-        return [(r.left + r.width / 2 - map.left) / map.width, (r.top + r.height / 2 - map.top) / map.height]; };
-      const [x, y] = at('Aurora edge');
-      ok(Math.abs(x - (103.82 + 180) / 360) < 0.01 && Math.abs(y - (84 - 1.35) / 142) < 0.01, `equirectangular ${x}, ${y}`);
-      ok(at('Dune archive')[1] > at('Aurora edge')[1] && at('Cedar build')[0] < at('Boreal relay')[0], 'south below, west left');
-      ok(q('.wmap-pin[aria-label^="Cedar build"]').classList.contains('is-maintenance')
-        && q('.wmap-pin[aria-label^="Dune archive"]').classList.contains('is-offline')
-        && q('.wmap-pin[aria-label^="Ember lab"]').classList.contains('is-retired'), 'status pins');
-      q('.wmap-pin[aria-label^="Aurora edge"]').click();
-      await until(() => q('.server-row.is-selected') && q('.server-row.is-selected').textContent.indexOf('Aurora edge') !== -1, 2000, 'map selects the row');
-      ok(q('.wmap-pin[aria-label^="Aurora edge"]').getAttribute('aria-pressed') === 'true'
-        && q('#servers-detail .sv-detail-name').textContent === 'Aurora edge', 'detail');
-      ok(['203.0.113.10', '1.35° N, 103.82° E', 'Edge relay for the APAC agents'].every((t) => q('#servers-detail').textContent.indexOf(t) !== -1), 'fields');
-      const boreal = qa('.server-row').find((r) => r.textContent.indexOf('Boreal relay') !== -1);
-      boreal.dispatchEvent(new PointerEvent('pointerenter'));
-      ok(q('.wmap-pin[aria-label^="Boreal relay"]').classList.contains('is-hover'), 'row hover lights its pin');
-      boreal.dispatchEvent(new PointerEvent('pointerleave'));
-      boreal.click();
-      ok(q('.wmap-pin[aria-label^="Boreal relay"]').classList.contains('is-selected'), 'row selects its pin');
-      const filter = q('#servers-filter');
-      typeIn(filter, 'sydney');
-      ok(qa('.server-row').length === 1 && qa('.wmap-pin').length === 1, 'text filter narrows the list and the map');
-      typeIn(filter, '');
-      qa('#servers-status .filter').find((f) => f.dataset.status === 'maintenance').click();
-      ok(qa('.server-row').length === 1 && qa('.server-row')[0].textContent.indexOf('Cedar build') !== -1, 'status filter');
-      qa('#servers-status .filter').find((f) => f.dataset.status === 'all').click();
-      await noCrossing('servers');
-    });
-    await step('servers: add with validation, edit, refuse a duplicate slug, delete', async () => {
-      const set = (id, v) => { q('#' + id).value = v; };
-      q('#server-add').click();
-      await until(() => q('#server-dialog').open, 2000, 'dialog');
-      ok(document.activeElement === q('#sv-name') && q('#server-dialog-title').textContent === 'Add server', 'add dialog');
-      q('#server-form').requestSubmit();
-      ok(q('#sv-name').getAttribute('aria-invalid') === 'true' && q('#sv-slug').getAttribute('aria-invalid') === 'true'
-        && q('#sv-error').textContent.indexOf('Enter a name.') !== -1, 'required fields');
-      set('sv-name', 'Gale probe'); set('sv-slug', 'Gale-HEL-01'); set('sv-city', 'Helsinki'); set('sv-lat', '95'); set('sv-lon', '24.94');
-      set('sv-address', '198.51.100.99');
-      q('#server-form').requestSubmit();
-      ok(q('#sv-lat').getAttribute('aria-invalid') === 'true' && q('#sv-error').textContent.indexOf('Latitude runs from -90 to 90.') !== -1, 'latitude');
-      set('sv-lat', '60.17');
-      q('#server-form').requestSubmit();
-      await until(() => !q('#server-dialog').open, 3000, 'saved');
-      await until(() => qa('.wmap-pin').length === 6 && q('.server-row.is-selected')
-        && q('.server-row.is-selected').textContent.indexOf('Gale probe') !== -1, 3000, 'pin and selection');
-      ok(toastSays('Added Gale probe.', 'is-ok') && q('.server-row.is-selected .sv-slug').textContent === 'gale-hel-01', 'toast, slug lowercased');
-      qa('#servers-detail button').find((b) => b.textContent === 'Edit server').click();
-      await until(() => q('#server-dialog').open && q('#sv-name').value === 'Gale probe' && q('#sv-lat').value === '60.17', 2000, 'edit dialog');
-      q('#sv-status').value = 'maintenance';
-      q('#server-form').requestSubmit();
-      await until(() => q('.wmap-pin[aria-label^="Gale probe"]') && q('.wmap-pin[aria-label^="Gale probe"]').classList.contains('is-maintenance'),
-        3000, 'status follows to the pin');
-      await hook('expect?path=/api/v1/servers');
-      q('#server-add').click();
-      await until(() => q('#server-dialog').open, 2000, 'dialog');
-      set('sv-name', 'Copy'); set('sv-slug', 'aurora-sg-01');
-      q('#server-form').requestSubmit();
-      await until(() => q('#sv-error').textContent === 'A server with this slug already exists. Choose another slug.', 3000, '409');
-      q('#server-dialog').close();
-      qa('#servers-detail button').find((b) => b.textContent === 'Delete').click();
-      await until(() => qa('.wmap-pin').length === 5 && !qa('.server-row').some((r) => r.textContent.indexOf('Gale probe') !== -1), 3000, 'deleted');
-      ok(q('#servers-detail .servers-hint') && toastSays('Deleted Gale probe.', 'is-ok'), 'selection cleared');
-    });
-    await step('servers: a 403 from /servers hides the tab cleanly; it returns when allowed', async () => {
-      const node = (await api('GET', '/api/v1/servers')).data.servers.find((n) => n.slug === 'dune-syd-01');
-      await hook('fail?path=/api/v1/servers&status=403&count=1');
-      await api('PATCH', `/api/v1/servers/${node.id}`, { notes: 'Probe touch' });       // a server event makes the board re-read
-      await until(() => q('#senate-tab-servers').hidden && !q('#senate-governance').hidden && q('#senate-servers').hidden, 4000, 'hidden on 403');
-      ok(q('#senate-tab-governance').getAttribute('aria-selected') === 'true', 'governance selected');
-      await api('PATCH', `/api/v1/servers/${node.id}`, { notes: 'Probe touch again' });
-      await until(() => !q('#senate-tab-servers').hidden && !q('#senate-servers').hidden, 4000, 'back when allowed');
-      q('#senate-tab-servers').focus();
-      key(q('#senate-tab-servers'), 'ArrowLeft');
-      ok(q('#senate-tab-governance').getAttribute('aria-selected') === 'true' && document.activeElement === q('#senate-tab-governance'), 'arrow keys');
+    await step('senate: tabs hidden, Governance locked, nav groups shown', async () => {
+      ok(q('.senate-tabs').hidden && q('#senate-servers').hidden && !q('#senate-governance').hidden, 'tabs hidden');
+      ok(qa('#gov-nav-list .gov-nav-group').map((el) => el.textContent).join() === 'People,Knowledge,Infrastructure,Rules', 'gov groups');
     });
   }
 
@@ -3488,16 +3400,10 @@
       await noCrossing('mobile groups');
       await ensureConvTab('dm');
     });
-    await step('mobile: Servers map, list and agent control fit the phone', async () => {
+    await step('mobile: Senate governance and agent control fit the phone', async () => {
       q('[data-tab="senate"]').click();
-      await until(() => !q('#senate-tab-servers').hidden, 4000, 'servers tab');
-      ok(tall(q('#senate-tab-servers')), 'tab target');
-      q('#senate-tab-servers').click();
-      await until(() => qa('.wmap-pin').length === 5, 3000, 'pins');
-      qa('.wmap-pin').forEach((p) => ok(p.getBoundingClientRect().width >= 43.5, 'pin target'));
-      qa('.server-row').forEach((r) => ok(tall(r), 'row target'));
-      await noCrossing('mobile servers');
-      q('#senate-tab-governance').click();
+      await until(() => !q('#senate-governance').hidden && q('#senate-servers').hidden, 4000, 'senate');
+      ok(qa('#gov-nav-list .gov-nav-group').every((g) => getComputedStyle(g).display === 'none'), 'mobile captions hidden');
       q('#control-title').scrollIntoView();
       qa('.control-row .wake-btn').forEach((b) => ok(tall(b), 'wake target'));
       await noCrossing('mobile control');

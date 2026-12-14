@@ -2496,40 +2496,43 @@ class WiredBoardTests(unittest.TestCase):
     for width, height, theme in ((1440,900,'light'),(1440,900,'dark'),(390,844,'light'),(360,780,'dark'),(320,700,'dark')):
       with self.subTest(width=width, theme=theme):
         chrome = self.guest_browser(proxy.base, width, height, theme)
-        self.board_signin(chrome, 'alice')
-        chrome.wait_for("!!document.querySelector('.conv-row') && !!document.querySelector('.proj-card')", timeout=8)
-        tabs = chrome.eval("Array.from(document.querySelectorAll('.tabs .tab')).filter(b=>b.getClientRects().length).map(b=>b.dataset.tab)")
-        self.assertEqual(tabs, ['chats','projects'])
-        self.assertTrue(chrome.eval("""['#pane-agents','#sidebar-toggle','#pane-senate','#pane-guests',
-                                  '.conv-pin','#agent-menu','#compose-mode'].every(s=>!document.querySelector(s))"""))
-        self.assertTrue(chrome.eval("document.querySelector('.shared-project-title').textContent.includes("
-                                    + json.dumps(fixture['partial_project']['name']) + ")"))
-        self.assertTrue(chrome.eval("getComputedStyle(document.querySelector('.shared-project-title')).fontSize === "
-                                    "getComputedStyle(document.querySelector('.conv-row:not(.is-child) .conv-title')).fontSize"))
-        self.board_click(chrome, '[data-tab=projects]')
-        # A task-only guest has neither project action. The title gets both empty columns back.
-        selector = f'.proj-card[data-project-id="{partial}"]'
-        chrome.eval("var partialCard = document.querySelector(" + json.dumps(selector) + ")")
-        self.assertFalse(chrome.eval("!!partialCard.querySelector('.fav-btn, .proj-chat')"))
-        self.assertTrue(chrome.eval("Math.abs(partialCard.querySelector('.proj-card-top').offsetWidth - "
-                                    "partialCard.querySelector('.count-bar').offsetWidth) <= 1"))
-        self.board_click(chrome, f'.proj-card[data-project-id="{partial}"] .proj-card-main')
-        chrome.wait_for("document.querySelector('.proj-detail').textContent.includes('Only the tasks shared with you')", timeout=5)
-        self.assertFalse(chrome.eval("!!document.querySelector('.proj-detail select,.proj-detail .task-edit,.proj-detail .proj-chat')"))
-        self.board_click(chrome, f'.task[data-task-id="{task["id"]}"] .task-history')
-        chrome.wait_for("document.querySelector('#task-history-dialog').open && document.querySelector('#th-list').getAttribute('aria-busy')==='false'", timeout=6)
-        self.board_key(chrome, 'Escape', 27)
-        self.board_click(chrome, f'.task[data-task-id="{task["id"]}"] .task-chat')
-        chrome.wait_for("!document.querySelector('#composer').hidden", timeout=6)
-        post = json.dumps(f'Guest board check {width} {theme}')
-        chrome.eval(f"const ta=document.querySelector('#compose-body');ta.value={post};ta.dispatchEvent(new Event('input'))")
-        self.board_click(chrome, '#compose-send')
-        chrome.wait_for(f"document.querySelector('#messages').textContent.includes({post})", timeout=8)
-        self.assertFalse(chrome.eval("!!document.querySelector('#messages .dlv-row')"))
-        self.assertTrue(chrome.eval("""[document.documentElement,...document.querySelectorAll('#main .pane,.topbar')]
-          .every(e=>!e.clientWidth || e.scrollWidth<=e.clientWidth+1)"""))
-        self.assertEqual([err for err in chrome.console_problems()
-                          if not expected_login_401(err)], [])
+        try:
+          self.board_signin(chrome, 'alice')
+          chrome.wait_for("!!document.querySelector('.conv-row') && !!document.querySelector('.proj-card')", timeout=8)
+          tabs = chrome.eval("Array.from(document.querySelectorAll('.tabs .tab')).filter(b=>b.getClientRects().length).map(b=>b.dataset.tab)")
+          self.assertEqual(tabs, ['chats','projects'])
+          self.assertTrue(chrome.eval("""['#pane-agents','#sidebar-toggle','#pane-senate','#pane-guests',
+                                    '.conv-pin','#agent-menu','#compose-mode'].every(s=>!document.querySelector(s))"""))
+          self.assertTrue(chrome.eval("document.querySelector('.shared-project-title').textContent.includes("
+                                      + json.dumps(fixture['partial_project']['name']) + ")"))
+          self.assertTrue(chrome.eval("getComputedStyle(document.querySelector('.shared-project-title')).fontSize === "
+                                      "getComputedStyle(document.querySelector('.conv-row:not(.is-child) .conv-title')).fontSize"))
+          self.board_click(chrome, '[data-tab=projects]')
+          # A task-only guest has neither project action. The title gets both empty columns back.
+          selector = f'.proj-card[data-project-id="{partial}"]'
+          chrome.eval("var partialCard = document.querySelector(" + json.dumps(selector) + ")")
+          self.assertFalse(chrome.eval("!!partialCard.querySelector('.fav-btn, .proj-chat')"))
+          self.assertTrue(chrome.eval("Math.abs(partialCard.querySelector('.proj-card-top').offsetWidth - "
+                                      "partialCard.querySelector('.count-bar').offsetWidth) <= 1"))
+          self.board_click(chrome, f'.proj-card[data-project-id="{partial}"] .proj-card-main')
+          chrome.wait_for("document.querySelector('.proj-detail').textContent.includes('Only the tasks shared with you')", timeout=5)
+          self.assertFalse(chrome.eval("!!document.querySelector('.proj-detail select,.proj-detail .task-edit,.proj-detail .proj-chat')"))
+          self.board_click(chrome, f'.task[data-task-id="{task["id"]}"] .task-history')
+          chrome.wait_for("document.querySelector('#task-history-dialog').open && document.querySelector('#th-list').getAttribute('aria-busy')==='false'", timeout=6)
+          self.board_key(chrome, 'Escape', 27)
+          self.board_click(chrome, f'.task[data-task-id="{task["id"]}"] .task-chat')
+          chrome.wait_for("!document.querySelector('#composer').hidden", timeout=6)
+          post = json.dumps(f'Guest board check {width} {theme}')
+          chrome.eval(f"const ta=document.querySelector('#compose-body');ta.value={post};ta.dispatchEvent(new Event('input'))")
+          self.board_click(chrome, '#compose-send')
+          chrome.wait_for(f"document.querySelector('#messages').textContent.includes({post})", timeout=8)
+          self.assertFalse(chrome.eval("!!document.querySelector('#messages .dlv-row')"))
+          self.assertTrue(chrome.eval("""[document.documentElement,...document.querySelectorAll('#main .pane,.topbar')]
+            .every(e=>!e.clientWidth || e.scrollWidth<=e.clientWidth+1)"""))
+          self.assertEqual([err for err in chrome.console_problems()
+                            if not expected_login_401(err)], [])
+        finally:
+          chrome.close()
     paths = [row['path'] for row in proxy.qa.log]
     self.assertFalse(any(p.startswith(('/api/v1/admin/','/api/v1/servers','/api/v1/usage')) for p in paths), paths)
 
@@ -3135,7 +3138,7 @@ class WiredBoardTests(unittest.TestCase):
     c=self.guest_browser(proxy.base,390,844,'dark','/')
     self.board_signin(c,'owner',guest=False)
     self.board_click(c,'[data-tab=guests]')
-    c.wait_for("document.querySelectorAll('#guest-admin-content .admin-section').length===3")
+    c.wait_for("document.querySelectorAll('#guest-admin-content .admin-section').length===4")
     c.grant(proxy.base,['clipboardReadWrite','clipboardSanitizedWrite'])
     form='#guest-admin-content form '
     c.eval("document.querySelector('.guest-fields input').value='Workshop'")
@@ -3210,6 +3213,7 @@ class WiredBoardTests(unittest.TestCase):
         const el = document.querySelector(sel);
         if (el && el.scrollWidth > el.clientWidth + 1) overflow.push({ sel, sw: el.scrollWidth, cw: el.clientWidth });
       }
+      const layoutCols = getComputedStyle(document.querySelector('.guests-layout')).gridTemplateColumns.trim().split(/\\s+/).filter(Boolean).length;
       const cols = getComputedStyle(content).gridTemplateColumns.trim().split(/\\s+/).filter(Boolean).length;
       const rows = [...document.querySelectorAll('#pane-guests .guest-accounts .list-row')].map(row => {
         const rr = row.getBoundingClientRect();
@@ -3246,14 +3250,14 @@ class WiredBoardTests(unittest.TestCase):
           btns,
         };
       });
-      return { paneCw: pane.clientWidth, paneSw: pane.scrollWidth, cols, overflow, rows };
+      return { paneCw: pane.clientWidth, paneSw: pane.scrollWidth, layoutCols, cols, overflow, rows };
     })()"""
 
     def assert_rows(data, wide, width, mobile, expected_active_btns):
       self.assertEqual(data['overflow'], [])
       self.assertLessEqual(data['paneSw'], data['paneCw'] + 1)
-      expected_cols = 2 if wide else 1
-      self.assertEqual(data['cols'], expected_cols)
+      self.assertEqual(data['cols'], 1)
+      self.assertEqual(data['layoutCols'], 2 if data['paneCw'] >= 720 else 1)
       if width == 1270 and wide:
         self.assertGreaterEqual(data['paneCw'], 1240)
         self.assertLess(data['paneCw'], 1265)
@@ -3319,8 +3323,7 @@ class WiredBoardTests(unittest.TestCase):
           c.wait_for("document.querySelectorAll('#pane-guests .guest-accounts .list-row').length >= 3 && !!document.querySelector('.guest-disclosure')")
           if wide and c.eval("document.querySelector('#sidebar-toggle')?.getAttribute('aria-expanded')") == 'true':
             self.board_click(c, '#sidebar-toggle')
-            c.wait_for("document.querySelector('#layout').classList.contains('sidebar-collapsed') && "
-                       "getComputedStyle(document.querySelector('#guest-admin-content')).gridTemplateColumns.trim().split(/\\s+/).length === 2")
+            c.wait_for("document.querySelector('#layout').classList.contains('sidebar-collapsed')")
           self.board_click(c, '.guest-disclosure')
           c.wait_for("!!document.querySelector('#guest-disabled-list .list-row')")
           c.eval("document.fonts.ready.then(()=>true)")
@@ -3540,10 +3543,10 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(result['overflow'], [], 'elements crossing their containers')
 
   def test_desktop_board_light(self):
-    self.check(self.run_probe(1440, 900), 'desktop', 116)        # +2 Task #51 tonal buttons & Option B drawer
+    self.check(self.run_probe(1440, 900), 'desktop', 114)
 
   def test_desktop_board_dark(self):
-    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 116, theme='dark')
+    self.check(self.run_probe(1440, 900, theme='dark'), 'desktop', 114, theme='dark')
 
   def test_phone_board_light(self):
     r = self.run_probe(390, 844, mobile=True, dpr=2)
@@ -4738,35 +4741,22 @@ class WiredBoardTests(unittest.TestCase):
     finally:
       chrome.close()
 
-  def test_servers_tab_hidden_when_forbidden_at_load(self):
-    # The first GET /api/v1/servers after a reload answers 403: Senate never shows the Servers tab,
-    # even when the stored view asked for it, and Governance stays usable. The next allowed read
-    # (after a server event) brings the tab and the stored choice back.
+  def test_servers_tab_hidden_and_governance_locked_on_reload(self):
+    # Task #310 Batch 2: .senate-tabs and #senate-servers stay hidden even if localStorage asks for servers.
     chrome = Chrome().open_page(1440, 900)
     try:
       chrome.navigate(self.proxy.base + '/')
       chrome.wait_for("document.querySelectorAll('#roster .agent').length >= 6", timeout=20)
       chrome.eval("(() => { const s = JSON.parse(localStorage.getItem('lyra.ui.v2.state') || '{}'); s.activeTab = 'senate';"
                   " s.senateTab = 'servers'; localStorage.setItem('lyra.ui.v2.state', JSON.stringify(s)); return true; })()")
-      self.arm('fail', '/api/v1/servers', status=403, count=1)
-      start = len(self.proxy.qa.log)
       chrome.navigate(self.proxy.base + '/')
-      deadline = time.monotonic() + 20
-      while not any(e['path'] == '/api/v1/servers' and e['status'] == 403 for e in self.proxy.qa.log[start:]):
-        self.assertLess(time.monotonic(), deadline, 'the board never read /api/v1/servers')
-        time.sleep(0.05)
       chrome.wait_for("!!document.querySelector('#senate-status.has-consul')", timeout=20)
-      time.sleep(0.3)                     # the 403 has been answered: the tab must stay hidden
-      self.assertTrue(chrome.eval("document.getElementById('senate-tab-servers').hidden"))
+      self.assertTrue(chrome.eval("document.querySelector('.senate-tabs').hidden"))
       self.assertFalse(chrome.eval("document.getElementById('senate-governance').hidden"))
       self.assertTrue(chrome.eval("document.getElementById('senate-servers').hidden"))
-      self.assertEqual(chrome.eval("document.getElementById('senate-tab-governance').getAttribute('aria-selected')"), 'true')
-      statuses = [e['status'] for e in self.proxy.qa.log if e['path'] == '/api/v1/servers']
-      self.assertEqual(statuses[-1], 403)
-      sid = self.board.owner.call('GET', '/api/v1/servers')['servers'][0]['id']
-      self.board.owner.call('PATCH', f'/api/v1/servers/{sid}', {'notes': 'touched'})
-      chrome.wait_for("!document.getElementById('senate-tab-servers').hidden && !document.getElementById('senate-servers').hidden"
-                      " && document.querySelectorAll('.wmap-pin').length === 5", timeout=10)
+      self.assertEqual(chrome.eval("senateTab()"), 'governance')
+      groups = chrome.eval("[...document.querySelectorAll('#gov-nav-list .gov-nav-group')].map(el => el.textContent)")
+      self.assertEqual(groups, ['People', 'Knowledge', 'Infrastructure', 'Rules'])
       expected = set(self.proxy.qa.expected)
       self.assertEqual([p for p in chrome.console_problems() if not any(e in p for e in expected)], [])
     finally:
@@ -9403,7 +9393,7 @@ class WiredBoardTests(unittest.TestCase):
                    'mobile-pools', 'mobile-project-detail', 'mobile-senate', 'mobile-senate-pools', 'mobile-storage',
                    # Wave 2
                    'desktop-typography', 'desktop-question-card', 'desktop-group-chat', 'desktop-agent-control',
-                   'desktop-servers', 'mobile-question-card', 'mobile-servers',
+                   'mobile-question-card',
                    # Stage 4F
                    'desktop-long-thread', 'desktop-history-start', 'desktop-jump-latest', 'desktop-thread-search',
                    'desktop-quick-messages', 'mobile-jump-latest', 'mobile-thread-search',
@@ -9426,7 +9416,7 @@ class WiredBoardTests(unittest.TestCase):
         for view in ('desktop-senate-senators', 'desktop-senate-roles', 'mobile-senate-senators', 'mobile-senate-roles'):
           self.assertIn(f'{view}-{theme}.png', names)
     self.assertIn('favicon-sizes.png', names)
-    self.assertEqual(len(paths), 127 + (8 if v11 else 0))
+    self.assertEqual(len(paths), 123 + (8 if v11 else 0))
     for p in paths:
       data = Path(p).read_bytes()
       self.assertTrue(data.startswith(b'\x89PNG') and len(data) > 10_000, p)
@@ -12817,9 +12807,7 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(c.eval("document.querySelector('#projects').dataset.view"), 'list')
     self.assertEqual(c.console_problems(), [])
 
-    # 5. Desktop (1440px): /api/v1/servers defers past cold Chats boot, Quick Jump loads it on demand,
-    #    Senate governance <-> Servers subtabs restore properly, direct jump skips phantom Senate stop,
-    #    and a saved Servers entry is kept while GET /servers permissions are pending.
+    # 5. Desktop (1440px): Servers tab retired in Task #310 B2, Quick Jump omits section:servers and prunes saved servers entry.
     d = Chrome().open_page(1440, 900)
     self.addCleanup(d.close)
     qa_shots._start(d, self.proxy.base)
@@ -12828,52 +12816,17 @@ class WiredBoardTests(unittest.TestCase):
     self.board_key(d, 'k', 75, modifiers=2)
     d.wait_for("$('qs-dialog').open")
     d.send('Input.insertText', {'text': 'Servers'})
-    d.wait_for("serversAvailable() && !!document.querySelector('#qs-list .qs-item[data-qs-key=\"section:servers\"]')", timeout=8)
+    self.assertIsNone(d.eval("document.querySelector('#qs-list .qs-item[data-qs-key=\"section:servers\"]')"))
     self.board_click(d, '#qs-close')
     d.wait_for("!$('qs-dialog').open")
     self.board_click(d, '.tab[data-tab="senate"]')
-    d.wait_for("currentTab() === 'senate' && !$('senate-governance').hidden && serversAvailable()")
-    self.board_click(d, '#senate-tab-servers')
-    d.wait_for("currentTab() === 'senate' && !$('senate-servers').hidden")
-    self.board_key(d, 'k', 75, modifiers=2)
-    d.wait_for("$('qs-dialog').open")
-    self.assertEqual(recent_keys_and_all(d)['recent'][0], 'section:senate')
-    self.board_click(d, '#qs-list .qs-item[data-qs-key="section:senate"]')
-    d.wait_for("!$('qs-dialog').open && currentTab() === 'senate' && !$('senate-governance').hidden && $('senate-servers').hidden")
-
-    # Direct Chats -> Quick Jump -> Servers must NOT push a phantom section:senate stop.
-    d.eval(f"openConv({conv_a}, {{user: true}})")
-    d.wait_for(f"currentTab() === 'chats' && S.conv?.id === {conv_a}")
-    d.eval("localStorage.setItem('lyra.ui.v2.recent', '[]'); true")
-    self.board_key(d, 'k', 75, modifiers=2)
-    d.wait_for("$('qs-dialog').open")
-    d.send('Input.insertText', {'text': 'Servers'})
-    d.wait_for("!!document.querySelector('#qs-list .qs-item[data-qs-key=\"section:servers\"]')")
-    self.board_click(d, '#qs-list .qs-item[data-qs-key="section:servers"]')
-    d.wait_for("!$('qs-dialog').open && currentTab() === 'senate' && !$('senate-servers').hidden")
-    self.board_key(d, 'k', 75, modifiers=2)
-    d.wait_for("$('qs-dialog').open")
-    snap_srv = recent_keys_and_all(d)
-    self.assertEqual(snap_srv['recent'], [f'conv:{conv_a}'])
-    self.assertNotIn('section:senate', snap_srv['recent'])
-    self.board_key(d, 'Escape', 27)
-    d.wait_for("!$('qs-dialog').open")
-
-    # Keep saved section:servers entry while /servers permissions request is pending; prune only when forbidden.
-    d.eval(f"openConv({conv_b}, {{user: true}})")
-    d.wait_for(f"currentTab() === 'chats' && S.conv?.id === {conv_b}")
-    d.eval("S.servers.loaded = false; S.servers.forbidden = false; true")
-    self.board_key(d, 'k', 75, modifiers=2)
-    d.wait_for("$('qs-dialog').open")
-    self.assertTrue(d.eval("JSON.parse(localStorage.getItem('lyra.ui.v2.recent') || '[]').some(e => e.type === 'section' && e.id === 'servers')"))
-    self.board_key(d, 'Escape', 27)
-    d.wait_for("!$('qs-dialog').open")
-    d.wait_for("!S.servers.loading")
-    d.eval("S.servers.loaded = true; S.servers.forbidden = true; true")
+    d.wait_for("currentTab() === 'senate' && !$('senate-governance').hidden && $('senate-servers').hidden")
+    d.eval("localStorage.setItem('lyra.ui.v2.recent', JSON.stringify([{type:'section',id:'servers',at:Date.now()}])); true")
     self.board_key(d, 'k', 75, modifiers=2)
     d.wait_for("$('qs-dialog').open")
     self.assertFalse(d.eval("JSON.parse(localStorage.getItem('lyra.ui.v2.recent') || '[]').some(e => e.type === 'section' && e.id === 'servers')"))
     self.board_key(d, 'Escape', 27)
+    d.wait_for("!$('qs-dialog').open")
     self.assertEqual(d.console_problems(), [])
 
   @staticmethod
@@ -20772,11 +20725,9 @@ class WiredBoardTests(unittest.TestCase):
     self.board_click(c, '.tab[data-tab="guests"]')
     c.wait_for("!!window.LyraGuestAdmin && !!document.querySelector('#guest-admin-content .admin-section')", timeout=8)
 
-    # 5. Opening Senate -> Servers lazily loads worldmap.js and renders the map.
+    # 5. Opening Senate loads senate bundle cleanly with Governance locked and Servers hidden.
     self.board_click(c, '.tab[data-tab="senate"]')
-    c.wait_for("currentTab() === 'senate' && !$('senate-tab-servers').hidden", timeout=5)
-    self.board_click(c, '#senate-tab-servers')
-    c.wait_for("!!window.LyraWorldMap && !!document.querySelector('#servers-map .wmap')", timeout=8)
+    c.wait_for("currentTab() === 'senate' && !!window.LyraSenate && !$('senate-governance').hidden && $('senate-servers').hidden", timeout=8)
 
     # 6. Warm reload serves stamped critical static assets from immutable HTTP cache (transferSize === 0).
     self.board_click(c, '.tab[data-tab="chats"]')
@@ -20868,10 +20819,10 @@ class WiredBoardTests(unittest.TestCase):
       self.board_click(c, '.tab[data-tab="guests"]')
       c.wait_for("!!window.LyraGuestAdmin && !!document.querySelector('#guest-admin-content .admin-section')", timeout=8)
 
-    # 5. worldmap (strictly isolated: open Senate to trigger deferred /servers and load worldmap.js)
+    # 5. senate bundle (strictly isolated)
     with isolated_page() as c:
-      c.eval("setSenateTab('servers'); setTab('senate', true);")
-      c.wait_for("serversAvailable() && !!window.LyraWorldMap && !!document.querySelector('#servers-map .wmap')", timeout=8)
+      c.eval("setTab('senate', true);")
+      c.wait_for("!!window.LyraSenate && !$('senate-governance').hidden && $('senate-servers').hidden", timeout=8)
 
     # 6. connect-prompt (isolated)
     with isolated_page() as c:
@@ -21185,36 +21136,34 @@ class WiredBoardTests(unittest.TestCase):
         })
         qa_shots._start(c, self.proxy.base)
         c.wait_for("document.querySelector('.topbar .brand').dataset.live === 'on'", timeout=8)
-        # Open Senate governance first so 1B's deferred /servers and initial Senate notebooks settle cleanly.
+        # Open Senate governance first so initial Senate notebooks settle cleanly.
         c.eval("setTab('senate', true);")
         c.wait_for(
-          "serversAvailable() && typeof storageSnapshot !== 'undefined' && !!storageSnapshot && !storageSnapshot.loading"
+          "typeof storageSnapshot !== 'undefined' && !!storageSnapshot && !storageSnapshot.loading"
           " && !!window.LyraMemoryNotebook && !!$('senate-org-memory-host').querySelector('.nb-root')"
           " && !!$('role-charter-panel').querySelector('.nb-root')",
           timeout=8,
         )
-        self.assertTrue(c.eval("$('build-skew-banner').hidden && !window.LyraWorldMap && !window.LyraLazy.isSkewed()"))
+        self.assertTrue(c.eval("$('build-skew-banner').hidden && !window.LyraHooksAdmin && !window.LyraLazy.isSkewed()"))
 
-        # Swap worldmap.js bytes on the server (simulating a deploy with zero API calls in between).
-        wm = tmp_static / 'worldmap.js'
-        wm.write_bytes(b'window.__SWAPPED_WORLDMAP_RAN = true;\n' + wm.read_bytes())
+        # Swap hooks-admin.js bytes on the server (simulating a deploy with zero API calls in between).
+        ha = tmp_static / 'hooks-admin.js'
+        ha.write_bytes(b'window.__SWAPPED_HOOKS_RAN = true;\n' + ha.read_bytes())
 
-        # Switch to Servers directly without making any API call in between.
+        # Open Manage rules directly without making any API call in between.
         before_log = len(self.proxy.qa.log)
-        c.eval("setSenateTab('servers');")
+        c.eval("MOD.lazy.load('hooks-admin').catch(() => {});")
         c.wait_for("!$('build-skew-banner').hidden && window.LyraLazy.isSkewed()", timeout=8)
         self.assertIn('Lyra was updated. Reload to continue.', c.eval("$('build-skew-text').textContent"))
-        self.assertIsNone(c.eval("window.__SWAPPED_WORLDMAP_RAN ?? null"))
-        self.assertIsNone(c.eval("window.LyraWorldMap ?? null"))
+        self.assertIsNone(c.eval("window.__SWAPPED_HOOKS_RAN ?? null"))
+        self.assertIsNone(c.eval("window.LyraHooksAdmin ?? null"))
         after_entries = list(self.proxy.qa.log[before_log:])
         api_calls = [e for e in after_entries if e['path'].startswith('/api/')]
-        wm_409 = [e for e in after_entries if e['path'] == '/static/worldmap.js' and e['status'] == 409]
+        ha_409 = [e for e in after_entries if e['path'] == '/static/hooks-admin.js' and e['status'] == 409]
         head_root = [e for e in after_entries if e['method'] == 'HEAD' and e['path'] == '/' and e['status'] == 200]
         self.assertEqual(api_calls, [], f'expected zero API calls in between, got: {api_calls}')
-        self.assertTrue(wm_409, f'expected 409 for stale worldmap.js, got: {after_entries}')
+        self.assertTrue(ha_409, f'expected 409 for stale hooks-admin.js, got: {after_entries}')
         self.assertTrue(head_root, f'expected HEAD / probe after 409, got: {after_entries}')
-        # Verify the panel itself shows the inline Reload prompt instead of crashing.
-        self.assertIn('Lyra was updated. Reload to continue.', c.eval("$('servers-map').textContent"))
       web._STATIC_CACHE.clear()
       web._STATIC_BUILD_CACHE = None
 
@@ -21277,11 +21226,9 @@ class WiredBoardTests(unittest.TestCase):
     self.assertGreaterEqual(boot_state['arch']['by_group']['group'], 1)
     self.assertGreaterEqual(boot_state['arch']['by_group']['team'], 1)
 
-    # 2. Expanding / clicking "Load older" for DM Between Agents fetches scope=archived&group=team.
-    if c.eval("S.view.collapsedConvGroups.includes('team')"):
-      self.board_click(c, '.conv-group-toggle[data-group="team"]')
-    else:
-      self.board_click(c, '.conv-load-archived[data-archive-group="team"]')
+    # 2. Retired #1623 footer button stays absent; loading archived group on demand fetches scope=archived&group=team.
+    self.assertIsNone(c.eval("document.querySelector('.conv-elsewhere, .conv-load-archived')"))
+    c.eval("loadArchivedGroup('team')")
     c.wait_for(f"S.convs.some(x => x.id === {aa_cid}) && S.convArchive.by_group.team === 0", timeout=8)
 
     # 3. Deep-linking (jumpToMessage) to a message in the still-archived done task fetches /conversations/<id>.
@@ -21310,7 +21257,7 @@ class WiredBoardTests(unittest.TestCase):
     self.board_click(c, thumb_sel)
     c.wait_for("!!document.querySelector('#imgpop-dialog[open]')", timeout=8)
     viewer_src = c.eval("document.querySelector('#imgpop-dialog img')?.getAttribute('src') || ''")
-    self.assertEqual(viewer_src, f"/api/v1/attachments/{att['id']}")
+    self.assertEqual(viewer_src, f"/api/v1/attachments/{att['id']}?view=1")
     self.assertNotIn('thumb=1', viewer_src)
     self.assertEqual(c.console_problems(), [])
 
