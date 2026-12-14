@@ -179,8 +179,26 @@ def _iter_fs_files(root):
             continue
 
 
-def audit_history(root, git_ref='HEAD'):
+def _commit(root, rev, option):
+    result = subprocess.run(
+        ['git', '-C', str(root), 'rev-parse', '--verify', '--end-of-options', f'{rev}^{{commit}}'],
+        capture_output=True, text=True,
+    )
+    if not rev or result.returncode:
+        raise ValueError(f'{option} must name an existing commit')
+    return result.stdout.strip()
+
+
+def audit_history(root, git_ref='HEAD', *, history_base=None):
     """Check commit author/committer emails and subjects on git_ref."""
+    if history_base is not None:
+        base = _commit(root, history_base, '--history-base')
+        tip = _commit(root, git_ref, '--git-ref')
+        check = subprocess.run(['git', '-C', str(root), 'merge-base', '--is-ancestor', base, tip],
+                               capture_output=True)
+        if check.returncode:
+            raise ValueError('--history-base must be an ancestor of the audited commit')
+        git_ref = f'{base}..{tip}'
     findings = []
     res = subprocess.run(
         ['git', '-C', str(root), 'log', '--format=%H\t%ae\t%ce\t%s', git_ref],
@@ -197,14 +215,20 @@ def audit_history(root, git_ref='HEAD'):
     return findings
 
 
-def audit_repo(root=REPO_ROOT, *, git_ref=None, check_history=False):
+def audit_repo(root=REPO_ROOT, *, git_ref=None, check_history=False, history_base=None):
     root = Path(root).resolve()
+    if history_base is not None:
+        if not check_history:
+            raise ValueError('--history-base requires --check-history')
+        if git_ref is not None:
+            # Pin a moving ref once for both scans. Only the metadata scan takes a range.
+            git_ref = _commit(root, git_ref, '--git-ref')
     files = list(_iter_git_files(root, git_ref) if git_ref else _iter_fs_files(root))
     findings = []
     for relpath, text in files:
         findings.extend(scan_text(relpath, text))
     if check_history:
-        findings.extend(audit_history(root, git_ref or 'HEAD'))
+        findings.extend(audit_history(root, git_ref or 'HEAD', history_base=history_base))
     return len(files), findings
 
 
@@ -215,10 +239,15 @@ def main(argv=None):
     parser.add_argument('--root', type=Path, default=REPO_ROOT, help='Repository root directory')
     parser.add_argument('--git-ref', help='Optional git ref/tree to scan instead of working tree')
     parser.add_argument('--check-history', action='store_true', help='Also verify commit author/committer emails and subjects')
+    parser.add_argument('--history-base', help='Exclude this verified ancestor and its history from metadata checks only')
     parser.add_argument('--json', action='store_true', help='Emit machine-readable JSON output')
     args = parser.parse_args(argv)
 
-    scanned, findings = audit_repo(args.root, git_ref=args.git_ref, check_history=args.check_history)
+    try:
+        scanned, findings = audit_repo(args.root, git_ref=args.git_ref, check_history=args.check_history,
+                                       history_base=args.history_base)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.json:
         print(json.dumps({'scanned_files': scanned, 'findings': findings}, indent=2))
     elif findings:

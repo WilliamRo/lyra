@@ -130,16 +130,50 @@ def advertised(repo, url, pins):
     return refs
 
 
-def fetch(repo, url, refs):
-    git(repo, 'fetch', '--no-tags', '--no-write-fetch-head', '--', url, *(r + ':' + r for r in refs))
+def cache_path(value):
+    if value is None:
+        return None
+    path = Path(value)
+    require(path.is_absolute() and not path.drive.startswith('\\\\'), 'expected an absolute local cache path')
+    try:
+        path = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise Refused('public cache directory unavailable') from None
+    require(path.is_dir(), 'public cache must be a directory')
+    return path
+
+
+def seed(repo, cache, base):
+    # A cache can hold unrelated private refs or even the future release. Request only the
+    # old public main by object ID, including when filling the independent verification repo.
+    try:
+        cached = read(cache, 'rev-parse', '--verify', '--quiet', base + '^{commit}',
+                      extra={'GIT_NO_LAZY_FETCH': '1'})
+    except Refused:
+        return False  # Cache miss. The authoritative fetch still runs.
+    if cached != base:
+        return False
+    ref = 'refs/cache/seed'
+    git(repo, 'fetch', '--no-tags', '--no-write-fetch-head', '--', str(cache), base + ':' + ref,
+        extra={'GIT_NO_LAZY_FETCH': '1'}, failure='public cache seed failed')
+    git(repo, 'update-ref', '-d', ref, base)
+    return True
+
+
+def fetch(repo, url, refs, *, cache=None, base=None):
+    # Once the seed ref is gone, give Git the exact negotiation tip so it can advertise
+    # the objects it already has without retaining any cache refs.
+    tips = ['--negotiation-tip=' + base] if cache is not None and seed(repo, cache, base) else []
+    git(repo, 'fetch', '--no-tags', '--no-write-fetch-head', *tips, '--', url, *(r + ':' + r for r in refs))
     require(read(repo, 'rev-parse', '--is-shallow-repository') == 'false', 'incomplete history')
     for ref, oid in refs.items():
         require(read(repo, 'rev-parse', '--verify', ref) == oid, 'remote ref changed during fetch')
 
 
-def audit(repo, ref):
+def audit(repo, ref, *, history_base=None):
+    options = [] if history_base is None else ['--history-base', history_base]
     report = json.loads(run([sys.executable, '-B', str(AUDIT), '--root', str(repo),
-                             '--git-ref', ref, '--check-history', '--json'], failure='public audit failed'))
+                             '--git-ref', ref, '--check-history', *options, '--json'], failure='public audit failed'))
     require(report['scanned_files'] > 0 and report['findings'] == [], 'public audit failed')
 
 
@@ -204,10 +238,13 @@ def snapshot(source, public, pin, parent):
 def stage(source, public, existing, release, pins, expected, private):
     # An approved tree may already be a public snapshot without a tag.
     by_tree = {}
+    published = set()
     for line in read(public, 'log', '--format=%H %T', MAIN).splitlines():
         commit, tree = line.split()
         by_tree.setdefault(tree, commit)
+        published.add(commit)
     base = parent = existing[MAIN]
+    bases = {MAIN: base}
     desired = dict(existing)
     for p in pins:  # target first, then the server release carrying its manifest
         if p.ref in existing:
@@ -222,6 +259,9 @@ def stage(source, public, existing, release, pins, expected, private):
             git(public, 'update-ref', p.ref, commit)
             desired[p.ref] = commit
         require(trees(public, p.ref) == expected[p.ref], 'public tag tree conflict')
+        # On retry or tag repair the connector can predate main. If the commit is
+        # provably in the old main's history, its new metadata range is empty.
+        bases[p.ref] = commit if commit in published else base
         if p == release:
             git(public, 'merge-base', '--is-ancestor', parent, commit, failure='public main would not fast-forward')
             git(public, 'update-ref', MAIN, commit, base)
@@ -229,7 +269,7 @@ def stage(source, public, existing, release, pins, expected, private):
 
     require(not history(public, *desired).intersection(private), 'public and private commit histories overlap')
     for ref in desired:
-        audit(public, ref)
+        audit(public, ref, history_base=bases[ref])
     return desired
 
 
@@ -247,6 +287,7 @@ def sync(args):
         pin.validate()
     require(len({p.tag for p in pins}) == len(pins), 'inconsistent pins for one tag')
     require(OID.fullmatch(args.expected_public_main), 'expected a full public main pin')
+    cache = cache_path(args.public_cache)
     private_url = endpoint(args.private, public=False)
     public_url = endpoint(args.public, public=True)
     require(private_url != public_url, 'source and destination must differ')
@@ -260,7 +301,7 @@ def sync(args):
         require(set(approved) == {MAIN, *(p.ref for p in pins)}, 'missing private main or tag')
         fetch(source, private_url, approved)
         expected, private = verify_source(source, release, target, pins)
-        fetch(public, public_url, existing)
+        fetch(public, public_url, existing, cache=cache, base=existing[MAIN])
         desired = stage(source, public, existing, release, pins, expected, private)
         expected[MAIN] = expected[release.ref]
         for ref, oid in desired.items():
@@ -273,7 +314,7 @@ def sync(args):
             publish(public, public_url, existing, desired)
         try:
             verify = init_bare(root / 'verify', public_url)
-            fetch(verify, public_url, desired)
+            fetch(verify, public_url, desired, cache=cache, base=existing[MAIN])
             for ref, want in expected.items():
                 require(trees(verify, ref) == want, 'unexpected public trees')
         except (Refused, OSError, ValueError, subprocess.SubprocessError):
@@ -286,6 +327,7 @@ def parse_args(argv):
     parser.add_argument('--private', default='origin')
     parser.add_argument('--public', required=True, help='public GitHub mirror remote/URL or absolute local path')
     parser.add_argument('--expected-public-main', required=True)
+    parser.add_argument('--public-cache', help='absolute local Git directory to seed the verified old public main')
     for name in ('release', 'target'):
         parser.add_argument('--' + name, nargs=3, required=True, metavar=('TAG', 'COMMIT', 'ROOT_TREE'))
     mode = parser.add_mutually_exclusive_group()

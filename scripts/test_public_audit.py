@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -12,6 +15,55 @@ REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 
 import public_audit  # noqa: E402
+
+
+class HistoryBaseTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
+        self.env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL='file',
+                        GIT_AUTHOR_NAME='Test', GIT_COMMITTER_NAME='Test',
+                        GIT_AUTHOR_EMAIL='test@lyra.invalid', GIT_COMMITTER_EMAIL='test@lyra.invalid')
+        self.git('init', '-q', '--template=', '-b', 'main')
+        (self.root / 'unchanged.txt').write_text('ghp_' + 'A' * 24, encoding='utf-8')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Previous snapshot', '--author=Test <old@other.invalid>')
+        self.git('tag', '-a', 'previous', '-m', 'Legacy base')
+        (self.root / 'new.txt').write_text('clean', encoding='utf-8')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'New snapshot')
+
+    def git(self, *args):
+        return subprocess.check_output(['git', *args], cwd=self.root, env=self.env, text=True).strip()
+
+    def audit(self, *args):
+        return subprocess.run([sys.executable, '-B', str(HERE / 'public_audit.py'), '--root', str(self.root),
+                               '--json', *args], capture_output=True, text=True, env=self.env)
+
+    def test_base_excludes_only_legacy_metadata(self):
+        args = ['--git-ref', 'main', '--check-history']
+        report = json.loads(self.audit(*args).stdout)
+        self.assertEqual({f['rule'] for f in report['findings']}, {'author_email', 'secret_token'})
+        for base in ('previous', 'HEAD'):
+            ranged = self.audit(*args, '--history-base', base)
+            self.assertEqual(ranged.returncode, 1, ranged.stderr)
+            report = json.loads(ranged.stdout)
+            self.assertEqual(report['scanned_files'], 2)
+            self.assertEqual([(f['path'], f['rule']) for f in report['findings']],
+                             [('unchanged.txt', 'secret_token')])
+
+    def test_history_base_requires_check_and_verified_ancestor(self):
+        for args in (['--history-base', 'previous'],
+                     ['--check-history', '--history-base', 'bad-revision'],
+                     ['--check-history', '--history-base', 'HEAD^{tree}'],
+                     ['--check-history', '--history-base', 'main', '--git-ref', 'previous']):
+            with self.subTest(args=args):
+                result = self.audit(*args)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('--history-base', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
 
 
 class PublicAuditTests(unittest.TestCase):

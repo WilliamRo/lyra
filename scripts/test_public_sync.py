@@ -123,6 +123,9 @@ class PublicSyncTests(unittest.TestCase):
         self.assertCountEqual([(call.args[0].name, call.args[1]) for call in audit.call_args_list],
                               [('source', self.connector.ref), ('source', self.server.ref),
                                ('public', self.connector.ref), ('public', self.server.ref), ('public', sync.MAIN)])
+        for call in audit.call_args_list:
+            base = self.original if call.args[0].name == 'public' else None
+            self.assertEqual(call.kwargs.get('history_base'), base)
 
     def test_protocol_allowlist_can_only_be_narrowed(self):
         with mock.patch.dict(os.environ):
@@ -354,12 +357,92 @@ class PublicSyncTests(unittest.TestCase):
         self.alternate_release({'unsafe.txt': 'ghp_' + 'X' * 24})
         self.rejected('^public audit failed$')
 
-    def test_public_history_audit_fails(self):
+    def test_legacy_public_author_allows_clean_snapshots_and_retry(self):
         with mock.patch.dict(IDENTITY, GIT_AUTHOR_EMAIL='fixture@unapproved.invalid'):
             tip = git(self.public, 'commit-tree', self.v1.tree, '-p', self.original, '-m', 'Bad public author')
         git(self.public, 'update-ref', sync.MAIN, tip)
         self.args.expected_public_main = tip
-        self.rejected('public audit failed')
+        with self.assertRaisesRegex(sync.Refused, 'public audit failed'):
+            sync.audit(self.public, sync.MAIN)
+        self.execute()
+        self.assertEqual(git(self.public, 'rev-parse', 'main^^'), tip)
+        published = self.refs()
+        self.args.expected_public_main = published[sync.MAIN]
+        self.execute()
+        self.assertEqual(self.refs(), published)
+
+    def test_new_public_author_or_subject_fails(self):
+        snapshot = sync.snapshot
+
+        def altered(source, public, approved, parent):
+            result = snapshot(source, public, approved, parent)
+            if approved != self.connector:
+                return result
+            with mock.patch.dict(IDENTITY, GIT_AUTHOR_EMAIL=email):
+                return git(public, 'commit-tree', approved.tree, '-p', parent, '-m', subject)
+
+        for email, subject in [('fixture@unapproved.invalid', 'Snapshot'),
+                               ('fixture@lyra.invalid', 'ghp_' + 'Y' * 24)]:
+            with self.subTest(email=email), mock.patch.object(sync, 'snapshot', side_effect=altered):
+                self.rejected('^public audit failed$')
+
+    def test_public_tree_is_scanned_even_when_no_new_commits(self):
+        self.alternate_release({'unsafe.txt': 'ghp_' + 'Z' * 24})
+        staged = self.root / 'staged.git'
+        git(self.root, 'init', '--bare', '-q', str(staged))
+        git(staged, 'fetch', '--no-tags', str(self.public), sync.MAIN + ':' + sync.MAIN)
+        pin = self.args.release
+        tip = sync.snapshot(self.private, staged, pin, self.original)
+        git(staged, 'update-ref', pin.ref, tip)
+        for base in (self.original, tip):
+            with self.subTest(base=base), self.assertRaisesRegex(sync.Refused, '^public audit failed$'):
+                sync.audit(staged, pin.ref, history_base=base)
+
+    def test_mixed_public_cache_seeds_only_the_old_public_tip(self):
+        # Even if the cache contains the future snapshots, verify must get them from the public remote.
+        cache = self.root / 'mixed.git'
+        shutil.copytree(self.public, cache)
+        self.args.public = str(cache)
+        self.execute()
+        git(cache, 'fetch', '--no-tags', str(self.private), sync.MAIN + ':refs/heads/private')
+        self.assertEqual(git(cache, 'rev-parse', 'private'), self.server.commit)
+        original_refs = git(cache, 'show-ref')
+        self.args.public = str(self.public)
+        self.args.public_cache = str(cache)
+        expected = set(git(self.public, 'rev-list', '--objects', '--no-object-names', self.original).splitlines())
+        real_git = sync.git
+        seeds, remotes = [], []
+
+        def inspect(repo, *args, **kwargs):
+            if args[0] == 'fetch' and str(cache) in args:
+                self.assertEqual(args[args.index(str(cache)) + 1:], (self.original + ':refs/cache/seed',))
+                self.assertIn('--no-tags', args)
+                self.assertIn('--no-write-fetch-head', args)
+                seeds.append(repo.name)
+            if args[0] == 'fetch' and str(self.public) in args:
+                self.assertEqual(git(repo, 'for-each-ref'), '')
+                self.assertFalse((repo / 'objects/info/alternates').exists())
+                objects = git(repo, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)')
+                self.assertEqual(set(objects.splitlines()), expected)
+                remotes.append(repo.name)
+            return real_git(repo, *args, **kwargs)
+
+        with mock.patch.object(sync, 'git', side_effect=inspect):
+            self.execute()
+        self.assertEqual(seeds, ['public', 'verify'])
+        self.assertEqual(remotes, seeds)
+        self.assertEqual(git(cache, 'show-ref'), original_refs)
+        self.assertEqual(self.refs()[sync.MAIN], git(cache, 'rev-parse', 'main'))
+
+    def test_cache_miss_and_invalid_paths(self):
+        for value in ('relative', str(self.root / 'missing'), str(self.private / 'HEAD')):
+            with self.subTest(value=value):
+                self.args.public_cache = value
+                self.rejected('cache')
+        # A cache with no verified public base cannot supply any refs.
+        self.args.public_cache = str(self.private)
+        self.execute()
+        self.assertEqual(git(self.public, 'rev-parse', 'main^^'), self.original)
 
     def test_manifest_validation(self):
         for field, value, error in (

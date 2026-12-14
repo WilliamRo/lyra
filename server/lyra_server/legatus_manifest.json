@@ -1,8 +1,8 @@
 {
- "target_tag": "live-20261214-314-1",
- "root_tree": "e0a24bc777fb56dfd32130128b6874525817f74c",
- "legatus_tree": "c9eca85acc0a3a7b7a8e3cc96198968d7cc69f89",
- "legatus_epoch": 76,
+ "target_tag": "live-20261214-315-1",
+ "root_tree": "4c9c43ff6f3e2aabfd3bd8ba207ad67d0409ee77",
+ "legatus_tree": "462a6b82aedd18ce6b6e54771fd3adcfd1c5c276",
+ "legatus_epoch": 77,
  "min_protocol": 1,
  "required_capabilities": [],
  "recommended_capabilities": [
@@ -312,6 +312,10 @@
   "c9eca85acc0a3a7b7a8e3cc96198968d7cc69f89": {
    "tag": "live-20261214-314-1",
    "epoch": 76
+  },
+  "462a6b82aedd18ce6b6e54771fd3adcfd1c5c276": {
+   "tag": "live-20261214-315-1",
+   "epoch": 77
   }
  }
 }

@@ -240,21 +240,22 @@ class BillingSchemaTests(unittest.TestCase):
     self.assertRegex(cat['as_of'], r'^\d{4}-\d{2}-\d{2}$')
     self.assertIn('anthropic/claude-opus-5-5', cat['models'])
     m = billing.legatus_manifest()
-    # Task #312 Track A-v2 promotes live-20261214-314-1 with a soft usage_ledger recommendation only.
+    # Task #316 Track A1 promotes live-20261214-315-1 with a soft usage_ledger recommendation only.
     self.assertEqual((m['target_tag'], m['root_tree'], m['legatus_tree']),
-                     ('live-20261214-314-1', 'e0a24bc777fb56dfd32130128b6874525817f74c',
-                      'c9eca85acc0a3a7b7a8e3cc96198968d7cc69f89'))
-    self.assertEqual(m['legatus_epoch'], 76)
+                     ('live-20261214-315-1', '4c9c43ff6f3e2aabfd3bd8ba207ad67d0409ee77',
+                      '462a6b82aedd18ce6b6e54771fd3adcfd1c5c276'))
+    self.assertEqual(m['legatus_epoch'], 77)
     for older in ('eaac023cadcbd1602ada099e48e13f6662509fad', '295d665925d5ca7a3658506a9b71cb483e0f86c1',
                   '2793b8e704c57555d853ecac75b17a2f2662b070', '390ec92fb686dd88f57aa43d0703947d27dbb8cb',
                   'bdad8fe811b28ba0474b55a2e8e5ad5d57394b30', 'b28e11fff400ad42b72693d4e74af7b7e9359bc6',
                   '01c373469cb654f1040a2c75a9b41ff9de9647fa', '1247cf9c5b32ab93e1701febe2191f5c298f6f3d',
-                  '425d395b56681958d150c23631e2b668f214dc52'):
+                  '425d395b56681958d150c23631e2b668f214dc52', '31bb8df983c3c07314893f5ba6a22c53c5d9e5fe'):
       self.assertLess(m['known'][older]['epoch'], m['legatus_epoch'])
-    self.assertEqual(m['known']['31bb8df983c3c07314893f5ba6a22c53c5d9e5fe']['epoch'], m['legatus_epoch'] - 1)
+    self.assertEqual(m['known']['c9eca85acc0a3a7b7a8e3cc96198968d7cc69f89']['epoch'], m['legatus_epoch'] - 1)
     self.assertEqual((m['min_protocol'], m['required_capabilities'], m['recommended_capabilities']), (1, [], ['usage_ledger']))
     self.assertEqual(m['legatus_epoch'], max(i['epoch'] for i in m['known'].values()))
     self.assertEqual(len({i['epoch'] for i in m['known'].values()}), len(m['known']))      # epochs are distinct
+    self.assertEqual(sorted(i['epoch'] for i in m['known'].values()), list(range(1, m['legatus_epoch'] + 1)))
 
 
 # --- pricing -----------------------------------------------------------------------------------------------------------
